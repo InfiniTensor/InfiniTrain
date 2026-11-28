@@ -16,16 +16,18 @@ void Fill(std::shared_ptr<Tensor> tensor, Scalar scalar) {
       [=]<typename T>() {
         auto data = reinterpret_cast<T *>(tensor->DataPtr());
         const T casted_value = scalar.to<T>();
-        std::fill(data, data + tensor->NumElements(), casted_value);
+        if (tensor->IsContiguous()) {
+          std::fill_n(data, tensor->NumElements(), casted_value);
+        } else {
+          for (size_t index = 0; index < tensor->NumElements(); ++index) {
+            data[tensor->LogicalOffset(index)] = casted_value;
+          }
+        }
       },
       "CPU Fill");
 }
+
+REGISTER_KERNEL_WITH_LAYOUT(Device::DeviceType::kCPU, Fill, Fill,
+                            OperandLayout::kStrided)
+
 }  // namespace infini_train::kernels::cpu
-
-#define REGISTER_CPU_FILL_KERNEL(kernel_name)                          \
-  REGISTER_KERNEL(infini_train::Device::DeviceType::kCPU, kernel_name, \
-                  infini_train::kernels::cpu::kernel_name)
-
-REGISTER_CPU_FILL_KERNEL(Fill)
-
-#undef REGISTER_CPU_FILL_KERNEL

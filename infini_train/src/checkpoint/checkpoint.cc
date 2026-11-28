@@ -385,6 +385,9 @@ Checkpoint::SavedTensorLocations Checkpoint::SaveStateDict(
     }
 
     Tensor cpu_tensor = tensor->To(Device());
+    if (!cpu_tensor.IsContiguous()) {
+      cpu_tensor = *cpu_tensor.ContiguousCopy();
+    }
     uint64_t bytes = static_cast<uint64_t>(cpu_tensor.SizeInBytes());
     ofs.write(reinterpret_cast<const char *>(&bytes), sizeof(bytes));
     const auto data_offset = ofs.tellp();

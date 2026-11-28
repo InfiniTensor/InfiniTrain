@@ -12,9 +12,11 @@
 #include "infini_train/include/autograd/function.h"
 #include "infini_train/include/autograd/grad_mode.h"
 #include "infini_train/include/datatype.h"
+#include "infini_train/include/device.h"
 #include "infini_train/include/tensor.h"
 #include "infini_train/include/utils/checkpoint.h"
 
+#include "infini_train/src/tensor_view_options.h"
 #include "tests/common/test_utils.h"
 
 using namespace infini_train;
@@ -24,8 +26,11 @@ namespace {
 // Both saved tensors are needed to detect a shifted pack/unpack sequence.
 class NestedSquare : public autograd::Function {
  public:
-  explicit NestedSquare(bool nested_setup = false)
-      : Function("NestedSquare"), nested_setup_(nested_setup) {}
+  explicit NestedSquare(bool nested_setup = false,
+                        uintptr_t *grad_storage = nullptr)
+      : Function("NestedSquare"),
+        nested_setup_(nested_setup),
+        grad_storage_(grad_storage) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &inputs) override {
@@ -43,11 +48,17 @@ class NestedSquare : public autograd::Function {
       const std::vector<std::shared_ptr<Tensor>> &grads) override {
     auto saved = ctx_.GetSavedTensors();
     // Test inputs are nonzero. This equals 2*x and uses both saved tensors.
-    return {grads[0] * (saved[1] / saved[0]) * 2.0f};
+    auto grad_input = grads[0] * (saved[1] / saved[0]) * 2.0f;
+    if (grad_storage_) {
+      *grad_storage_ =
+          reinterpret_cast<uintptr_t>(grad_input->StorageIdentity());
+    }
+    return {std::move(grad_input)};
   }
 
  private:
   bool nested_setup_;
+  uintptr_t *grad_storage_;
 };
 
 class SaveScalarAndNull : public autograd::Function {
@@ -121,6 +132,50 @@ TEST_P(ActivationCheckpointTest, ScalarAndNullSavedEntriesRemainDistinct) {
                                                  determinism_check);
     outputs[0]->Backward();
     test::ExpectTensorFloatEqual(input->grad(), 1.0f);
+  }
+}
+
+TEST_P(ActivationCheckpointTest, ReusesLeafGradientWithInternalHooksOnly) {
+  const auto device = GetDevice();
+  if (!device.IsCUDA()) {
+    GTEST_SKIP() << "CUDA-only first gradient reuse";
+  }
+  const bool reuse_enabled = view_options::ReuseFirstGrad();
+  const std::vector<int64_t> shape{2};
+  const float data[] = {2.0f, 3.0f};
+  for (bool external_hooks : {false, true}) {
+    SCOPED_TRACE(external_hooks);
+    auto input =
+        std::make_shared<Tensor>(data, shape, DataType::kFLOAT32, device);
+    input->RequiresGrad();
+    uintptr_t produced = 0;
+    auto forward = [&produced](const auto &inputs) {
+      return std::make_shared<NestedSquare>(false, &produced)->Apply(inputs);
+    };
+    auto output =
+        utils::checkpoint::Checkpoint(forward, {input}, false, false).front();
+    if (external_hooks) {
+      autograd::FunctionCtx::SavedTensorHooks hooks;
+      hooks.pack = [](const auto &tensor) -> std::shared_ptr<void> {
+        return tensor;
+      };
+      hooks.unpack = [](const auto &state) {
+        return std::static_pointer_cast<Tensor>(state);
+      };
+      autograd::FunctionCtx::SavedTensorHooksGuard guard(std::move(hooks));
+      output = std::make_shared<NestedSquare>()->Apply({output}).front();
+    }
+    auto upstream = std::make_shared<Tensor>(shape, DataType::kFLOAT32, device);
+    upstream->Fill(1.0f);
+    output->Backward(upstream);
+    ASSERT_NE(input->grad(), nullptr);
+    ASSERT_NE(produced, 0u);
+    const auto stored =
+        reinterpret_cast<uintptr_t>(input->grad()->StorageIdentity());
+    EXPECT_EQ(stored == produced, reuse_enabled && !external_hooks);
+    test::ExpectTensorFloatEqual(input->grad(),
+                                 external_hooks ? std::vector<float>{32, 108}
+                                                : std::vector<float>{4, 6});
   }
 }
 

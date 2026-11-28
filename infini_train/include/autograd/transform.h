@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "infini_train/include/autograd/function.h"
+#include "infini_train/include/device.h"
 
 namespace infini_train {
 class Tensor;
@@ -63,6 +64,9 @@ class Mask : public Function {
       : Function(kType), mask_(mask), value_(value) {}
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
+  void SetupContext(
+      const std::vector<std::shared_ptr<Tensor>> &input_tensors,
+      const std::vector<std::shared_ptr<Tensor>> &output_tensors) override;
   std::vector<std::shared_ptr<Tensor>> Backward(
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
@@ -110,6 +114,8 @@ class Split : public Function {
  private:
   const int64_t split_size_ = 0;
   const int dim_ = 0;
+  Device input_device_;
+  std::vector<int64_t> sizes_;
   std::vector<int64_t> input_dims_;
 };
 
@@ -170,6 +176,7 @@ class Slice : public Function {
   const std::vector<int64_t> starts_;
   const std::vector<int64_t> ends_;
   const std::vector<int64_t> steps_;
+  std::vector<int64_t> input_dims_;
 };
 
 }  // namespace infini_train::autograd

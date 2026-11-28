@@ -29,6 +29,13 @@ std::shared_ptr<Tensor> Cast(std::shared_ptr<Tensor> input, DataType dtype) {
       [=]<typename Tdst, typename Tsrc>() {
         auto dst = static_cast<Tdst *>(dst_tensor->DataPtr());
         auto src = static_cast<const Tsrc *>(input->DataPtr());
+        if (!input->IsContiguous()) {
+          for (size_t index = 0; index < dst_tensor->NumElements(); ++index) {
+            dst[index] =
+                common::cpu::Cast<Tdst>(src[input->LogicalOffset(index)]);
+          }
+          return;
+        }
 #pragma omp parallel for simd
         for (size_t i = 0; i < dst_tensor->NumElements(); ++i) {
           dst[i] = common::cpu::Cast<Tdst>(src[i]);
@@ -38,12 +45,8 @@ std::shared_ptr<Tensor> Cast(std::shared_ptr<Tensor> input, DataType dtype) {
 
   return {dst_tensor};
 }
+
+REGISTER_KERNEL_WITH_LAYOUT(Device::DeviceType::kCPU, Cast, Cast,
+                            OperandLayout::kStrided)
+
 }  // namespace infini_train::kernels::cpu
-
-#define REGISTER_CPU_CAST_KERNEL(kernel_name)                          \
-  REGISTER_KERNEL(infini_train::Device::DeviceType::kCPU, kernel_name, \
-                  infini_train::kernels::cpu::kernel_name)
-
-REGISTER_CPU_CAST_KERNEL(Cast)
-
-#undef REGISTER_CPU_CAST_KERNEL

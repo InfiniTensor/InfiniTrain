@@ -1,6 +1,8 @@
 #include "infini_train/include/autograd/function.h"
 
+#include <algorithm>
 #include <ostream>
+#include <unordered_map>
 
 #include "glog/logging.h"
 
@@ -9,11 +11,14 @@
 #include "infini_train/include/autograd/grad_mode.h"
 #include "infini_train/include/common/hook.h"  // IWYU pragma: keep
 #include "infini_train/include/core/runtime/device_guard.h"
+#include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
 #include "infini_train/include/utils/precision_check_config.h"
 #include "infini_train/include/utils/precision_checker.h"
+
+#include "infini_train/src/tensor_view_options.h"
 
 namespace infini_train::autograd {
 
@@ -45,7 +50,14 @@ std::vector<std::shared_ptr<Tensor>> FunctionCtx::GetSavedTensors() const {
   std::vector<std::shared_ptr<Tensor>> saved_tensors;
   saved_tensors.reserve(saved_tensor_entries_.size());
   for (const auto &entry : saved_tensor_entries_) {
+    if (entry.version) {
+      CHECK_EQ(entry.version->load(std::memory_order_relaxed),
+               entry.saved_version)
+          << "A tensor saved for backward was modified in place";
+    }
     if (entry.tensor) {
+      CHECK(entry.tensor->Version() == entry.version)
+          << "A tensor saved for backward was rebound to another storage";
       saved_tensors.push_back(entry.tensor);
     } else if (entry.unpack) {
       saved_tensors.push_back(entry.unpack(entry.hook_state));
@@ -109,12 +121,15 @@ void FunctionCtx::SaveVariables(
       }
     }
     auto tensor_to_save = is_output ? tensor->Detach() : tensor;
+    entry.version = tensor->Version();
+    entry.saved_version = entry.version->load(std::memory_order_relaxed);
     if (tls_saved_tensor_hooks.empty()) {
       entry.tensor = std::move(tensor_to_save);
     } else {
       const auto &hooks = tls_saved_tensor_hooks.back();
       entry.hook_state = hooks.pack(tensor_to_save);
       entry.unpack = hooks.unpack;
+      entry.allow_leaf_gradient_transfer = hooks.allow_leaf_gradient_transfer;
     }
     saved_tensor_entries_.push_back(std::move(entry));
   }
@@ -249,35 +264,17 @@ std::vector<std::shared_ptr<Tensor>> Function::Apply(
     has_differentiable_output |= differentiable_outputs[output_idx];
   }
 
-  // Metadata-only recomputation must not change graph dependency counters.
   if (grad_enabled) {
-    grad_outputs_reached_ = 0;
-    grad_outputs_.resize(output_tensors.size(), nullptr);
-    for (bool differentiable : differentiable_outputs) {
-      if (!differentiable) {
-        ++grad_outputs_reached_;
-      }
-    }
-
-    if (!has_differentiable_output) {
-      next_functions_.clear();
-    } else {
-      for (int idx = 0; idx < input_tensors.size(); ++idx) {
-        const auto &input_tensor = input_tensors[idx];
-        if (!input_tensor) {
+    num_outputs_ = output_tensors.size();
+    next_functions_.clear();
+    if (has_differentiable_output) {
+      for (const auto &input : input_tensors) {
+        if (!input) {
           next_functions_.emplace_back(nullptr, 0);
-          continue;
-        }
-        if (input_tensor->requires_grad() && input_tensor->is_leaf()) {
-          next_functions_.emplace_back(input_tensor->grad_accumulator(),
-                                       input_tensor->output_idx());
-          input_tensor->grad_accumulator()->IncreaseDependenciesNumber();
+        } else if (input->requires_grad() && input->is_leaf()) {
+          next_functions_.emplace_back(input->grad_accumulator(), 0);
         } else {
-          next_functions_.emplace_back(input_tensor->grad_fn(),
-                                       input_tensor->output_idx());
-          if (input_tensor->grad_fn()) {
-            input_tensor->grad_fn()->IncreaseDependenciesNumber();
-          }
+          next_functions_.emplace_back(input->grad_fn(), input->output_idx());
         }
       }
     }
@@ -302,90 +299,160 @@ std::vector<std::shared_ptr<Tensor>> Function::Apply(
   return output_tensors;
 }
 
+struct Function::BackwardState {
+  struct Pending {
+    size_t edges = 0;
+    std::vector<std::shared_ptr<Tensor>> gradients;
+    std::vector<bool> owns_gradient;
+  };
+
+  std::unordered_map<Function *, Pending> pending;
+  // Graph-wide permission only. Hooks can keep aliases or observe a later
+  // in-place update. Only checkpoint entries that explicitly permit transfer
+  // may bypass the saved-tensor hook restriction. Leaf hooks are checked
+  // separately by AccumulateGrad before it installs the first gradient.
+  bool can_reuse_gradient_storage = false;
+};
+
 void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
                                int grad_output_idx) {
-  auto device = grad_output->GetDevice();
-  core::DeviceGuard guard(device);
-
-  // NOTE(dcj): The accumulate autograd function has no grad_outputs.
-  // Temporarily resize the vector to hold one nullptr as a buffer.
-  if (grad_outputs_.empty()) {
-    grad_outputs_.resize(1, nullptr);
+  BackwardState state;
+  state.can_reuse_gradient_storage =
+      grad_output && grad_output->GetDevice().IsCUDA() &&
+      view_options::ReuseFirstGrad() && tls_saved_tensor_hooks.empty();
+  state.pending[this].edges = 1;
+  std::vector<Function *> reachable{this};
+  while (!reachable.empty()) {
+    auto *function = reachable.back();
+    reachable.pop_back();
+    if (state.can_reuse_gradient_storage) {
+      // Hooks can retain or observe gradients outside the engine's queues.
+      state.can_reuse_gradient_storage =
+          function->backward_pre_hooks_.empty() &&
+          function->backward_post_hooks_.empty() &&
+          std::none_of(function->ctx_.saved_tensor_entries_.begin(),
+                       function->ctx_.saved_tensor_entries_.end(),
+                       [](const auto &entry) {
+                         return entry.unpack &&
+                                !entry.allow_leaf_gradient_transfer;
+                       });
+    }
+    for (const auto &[next, output_idx] : function->next_functions_) {
+      if (!next) {
+        continue;
+      }
+      auto [entry, inserted] = state.pending.try_emplace(next.get());
+      ++entry->second.edges;
+      if (inserted) {
+        reachable.push_back(next.get());
+      }
+    }
   }
-  if (!grad_outputs_.at(grad_output_idx)) {
-    grad_outputs_[grad_output_idx] = std::move(grad_output);
-    ++grad_outputs_reached_;
-  } else {
-    auto kernel =
-        Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
-    kernel.Call<void>(grad_output, 1.0f, grad_outputs_.at(grad_output_idx));
-  }
-  ++dependencies_reached_;
-  if (grad_outputs_reached_ == grad_outputs_.size() &&
-      (dependencies_reached_ == dependencies_number_ ||
-       dependencies_number_ == 0)) {
-    // Call backward pre-hooks
-    for (const auto &hook : backward_pre_hooks_) {
-      if (hook) {
-        hook(this, grad_outputs_);
-      }
-    }
-
-    std::vector<std::shared_ptr<Tensor>> grad_inputs;
-    {
-      autograd::NoGradGuard no_grad;
-      // no_grad in autograd.Function.Backward()
-      grad_inputs = Backward(grad_outputs_);
-    }
-
-    // Call backward post-hooks
-    for (const auto &hook : backward_post_hooks_) {
-      if (hook) {
-        hook(this, grad_inputs, grad_outputs_);
-      }
-    }
-
-    ctx_.ReleaseVariables();
-    grad_outputs_.clear();
-    grad_outputs_reached_ = 0;
-    dependencies_reached_ = 0;
-
-    CHECK_EQ(grad_inputs.size(), next_functions_.size());
-    auto propagate_grad_input = [&](size_t idx) {
-      auto grad_input = std::move(grad_inputs[idx]);
-      auto &[next_function, output_idx] = next_functions_[idx];
-      if (grad_input && next_function) {
-        next_function->BackwardPartial(std::move(grad_input), output_idx);
-      }
-      grad_inputs[idx].reset();
-    };
-
-    // Send leaf gradients out first. This recursive engine keeps the
-    // current function's full grad_inputs vector alive while traversing
-    // earlier inputs; for ops like Linear(input, weight, bias), visiting
-    // input first would retain weight/bias gradients across all preceding
-    // layers. PyTorch's non-recursive engine does not have that stack
-    // retention pattern, so flush AccumulateGrad edges before recursing
-    // into non-leaf activation edges.
-    for (size_t idx = 0; idx < grad_inputs.size(); ++idx) {
-      const auto &next_function = next_functions_[idx].first;
-      if (next_function &&
-          std::dynamic_pointer_cast<AccumulateGrad>(next_function)) {
-        propagate_grad_input(idx);
-      }
-    }
-    for (size_t idx = 0; idx < grad_inputs.size(); ++idx) {
-      const auto &next_function = next_functions_[idx].first;
-      if (next_function &&
-          !std::dynamic_pointer_cast<AccumulateGrad>(next_function)) {
-        propagate_grad_input(idx);
-      }
-    }
-    next_functions_.clear();
-  }
+  ReceiveGradient(state, std::move(grad_output), grad_output_idx);
 }
 
-void Function::IncreaseDependenciesNumber() { ++dependencies_number_; }
+void Function::ReceiveGradient(BackwardState &state,
+                               std::shared_ptr<Tensor> gradient,
+                               int output_idx) {
+  auto &pending = state.pending.at(this);
+  if (state.can_reuse_gradient_storage &&
+      (!backward_pre_hooks_.empty() || !backward_post_hooks_.empty())) {
+    state.can_reuse_gradient_storage = false;
+  }
+  if (gradient) {
+    if (pending.gradients.empty()) {
+      pending.gradients.resize(num_outputs_);
+      pending.owns_gradient.resize(num_outputs_);
+    }
+    auto &sum = pending.gradients.at(output_idx);
+    if (!sum) {
+      sum = std::move(gradient);
+    } else {
+      const auto device = gradient->GetDevice();
+      core::DeviceGuard guard(device);
+      if (sum->Dtype() != gradient->Dtype()) {
+        const auto dtype = PromoteDataTypes(sum->Dtype(), gradient->Dtype());
+        if (sum->Dtype() != dtype) {
+          sum = std::make_shared<Tensor>(sum->To(dtype));
+          pending.owns_gradient[output_idx] = true;
+        } else {
+          gradient = std::make_shared<Tensor>(gradient->To(dtype));
+        }
+      }
+      if (!pending.owns_gradient[output_idx]) {
+        // A queued gradient can gain aliases while sibling branches run.
+        // Recheck both Tensor and Storage ownership at the first write.
+        // CanReuseAsCudaGradient also requires a full contiguous allocation
+        // ordered on the current stream with no recorded foreign stream use.
+        // A promoted or copied sum already belongs to this pending slot.
+        const bool can_reuse = state.can_reuse_gradient_storage &&
+                               device.IsCUDA() && sum->GetDevice() == device &&
+                               sum.use_count() == 1 &&
+                               sum->CanReuseAsCudaGradient();
+        if (!can_reuse) {
+          sum = sum->ContiguousCopy();
+        }
+        pending.owns_gradient[output_idx] = true;
+      }
+      Dispatcher::Instance().Call<void>({device.type(), "AccumulateGrad"},
+                                        gradient, 1.0f, sum);
+    }
+  }
+  if (--pending.edges != 0) {
+    return;
+  }
+
+  auto grad_outputs = std::move(pending.gradients);
+  state.pending.erase(this);
+  auto next_functions = std::move(next_functions_);
+  std::vector<std::shared_ptr<Tensor>> grad_inputs(next_functions.size());
+  auto first =
+      std::find_if(grad_outputs.begin(), grad_outputs.end(),
+                   [](const auto &output) { return output != nullptr; });
+  if (first != grad_outputs.end()) {
+    core::DeviceGuard guard((*first)->GetDevice());
+    for (const auto &hook : backward_pre_hooks_) {
+      if (hook) {
+        hook(this, grad_outputs);
+      }
+    }
+
+    {
+      autograd::NoGradGuard no_grad;
+      auto *accumulator = state.can_reuse_gradient_storage
+                              ? dynamic_cast<AccumulateGrad *>(this)
+                              : nullptr;
+      if (accumulator) {
+        CHECK_EQ(grad_outputs.size(), 1);
+        accumulator->Accumulate(std::move(grad_outputs.front()), true);
+      } else {
+        grad_inputs = Backward(grad_outputs);
+      }
+    }
+    CHECK_EQ(grad_inputs.size(), next_functions.size());
+    for (const auto &hook : backward_post_hooks_) {
+      if (hook) {
+        hook(this, grad_inputs, grad_outputs);
+      }
+    }
+  }
+  ctx_.ReleaseVariables();
+  grad_outputs.clear();
+
+  auto propagate = [&](bool leaf) {
+    for (size_t index = 0; index < next_functions.size(); ++index) {
+      const auto &[next, next_output] = next_functions[index];
+      if (next &&
+          (dynamic_cast<AccumulateGrad *>(next.get()) != nullptr) == leaf) {
+        next->ReceiveGradient(state, std::move(grad_inputs[index]),
+                              next_output);
+      }
+    }
+  };
+  // Release leaf gradients before recursively visiting activation inputs.
+  propagate(true);
+  propagate(false);
+}
 
 std::shared_ptr<infini_train::HookHandle> Function::RegisterForwardPreHook(
     FunctionPreHook hook) {

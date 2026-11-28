@@ -22,9 +22,11 @@ namespace {
 std::shared_ptr<Tensor> UnaryForward(const std::shared_ptr<Tensor> &input,
                                      std::function<float(float)> unary_fn) {
   auto output = std::make_shared<Tensor>(input->Dims(), DataType::kFLOAT32);
+  const bool contiguous = input->IsContiguous();
   for (int64_t idx = 0; idx < output->NumElements(); ++idx) {
     static_cast<float *>(output->DataPtr())[idx] =
-        unary_fn(static_cast<float *>(input->DataPtr())[idx]);
+        unary_fn(static_cast<const float *>(
+            input->DataPtr())[contiguous ? idx : input->LogicalOffset(idx)]);
   }
   return output;
 }
@@ -47,14 +49,19 @@ std::shared_ptr<Tensor> BinaryForward(
     std::function<float(float, float)> binary_fn) {
   // Currently a and b should have the same data type and only one-way
   // broadcasting from b to a is assumed by default
-  CHECK(a->Dtype() == b->Dtype() && a->NumElements() >= b->NumElements() &&
-        a->NumElements() % b->NumElements() == 0);
+  CHECK(a->Dtype() == b->Dtype());
   auto out_dims = a->Dims();
+  CHECK_GE(out_dims.size(), b->Dims().size());
+  for (size_t axis = 0; axis < b->Dims().size(); ++axis) {
+    const auto out_axis = out_dims.size() - b->Dims().size() + axis;
+    CHECK(b->Dims()[axis] == 1 || b->Dims()[axis] == out_dims[out_axis]);
+  }
   auto output = std::make_shared<Tensor>(out_dims, DataType::kFLOAT32);
   int64_t num_elements = output->NumElements();
 
   auto out_strides = ComputeStrides(out_dims);
-  auto b_strides = ComputeStrides(b->Dims());
+  auto b_strides = b->Strides();
+  const bool a_contiguous = a->IsContiguous();
 
   int ndim = out_dims.size();
   std::vector<int64_t> b_padded_dims = b->Dims();
@@ -72,7 +79,8 @@ std::shared_ptr<Tensor> BinaryForward(
       tmp %= out_strides[i];
       b_offset += (b_padded_dims[i] == 1 ? 0 : index) * b_strides[i];
     }
-    out_ptr[idx] = binary_fn(a_ptr[idx], b_ptr[b_offset]);
+    out_ptr[idx] = binary_fn(a_ptr[a_contiguous ? idx : a->LogicalOffset(idx)],
+                             b_ptr[b_offset]);
   }
 
   return output;
@@ -382,53 +390,54 @@ std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> DivBackward(
       [](float x, float y) { return -x / (y * y); });
 }
 
-}  // namespace infini_train::kernels::cpu
+constexpr auto kPointwiseInput = OperandLayout::kStridedFloat32;
 
-#define REGISTER_CPU_ELEMENTWISE_KERNEL(kernel_name)                   \
-  REGISTER_KERNEL(infini_train::Device::DeviceType::kCPU, kernel_name, \
-                  infini_train::kernels::cpu::kernel_name)
+#define REGISTER_CPU_ELEMENTWISE_KERNEL(name, ...) \
+  REGISTER_KERNEL_WITH_LAYOUT(Device::DeviceType::kCPU, name, name, __VA_ARGS__)
 
-REGISTER_CPU_ELEMENTWISE_KERNEL(NegForward)
+REGISTER_CPU_ELEMENTWISE_KERNEL(NegForward, kPointwiseInput)
 REGISTER_CPU_ELEMENTWISE_KERNEL(NegBackward)
-REGISTER_CPU_ELEMENTWISE_KERNEL(ReciprocalForward)
+REGISTER_CPU_ELEMENTWISE_KERNEL(ReciprocalForward, kPointwiseInput)
 REGISTER_CPU_ELEMENTWISE_KERNEL(ReciprocalBackward)
-REGISTER_CPU_ELEMENTWISE_KERNEL(SinForward)
+REGISTER_CPU_ELEMENTWISE_KERNEL(SinForward, kPointwiseInput)
 REGISTER_CPU_ELEMENTWISE_KERNEL(SinBackward)
-REGISTER_CPU_ELEMENTWISE_KERNEL(CosForward)
+REGISTER_CPU_ELEMENTWISE_KERNEL(CosForward, kPointwiseInput)
 REGISTER_CPU_ELEMENTWISE_KERNEL(CosBackward)
-REGISTER_CPU_ELEMENTWISE_KERNEL(TanhForward)
+REGISTER_CPU_ELEMENTWISE_KERNEL(TanhForward, kPointwiseInput)
 REGISTER_CPU_ELEMENTWISE_KERNEL(TanhBackward)
-REGISTER_CPU_ELEMENTWISE_KERNEL(PowForward)
+REGISTER_CPU_ELEMENTWISE_KERNEL(PowForward, kPointwiseInput)
 REGISTER_CPU_ELEMENTWISE_KERNEL(PowBackward)
-REGISTER_CPU_ELEMENTWISE_KERNEL(RsqrtForward)
+REGISTER_CPU_ELEMENTWISE_KERNEL(RsqrtForward, kPointwiseInput)
 REGISTER_CPU_ELEMENTWISE_KERNEL(RsqrtBackward)
-REGISTER_CPU_ELEMENTWISE_KERNEL(ExpForward)
+REGISTER_CPU_ELEMENTWISE_KERNEL(ExpForward, kPointwiseInput)
 REGISTER_CPU_ELEMENTWISE_KERNEL(ExpBackward)
-REGISTER_CPU_ELEMENTWISE_KERNEL(LogForward)
+REGISTER_CPU_ELEMENTWISE_KERNEL(LogForward, kPointwiseInput)
 REGISTER_CPU_ELEMENTWISE_KERNEL(LogBackward)
-REGISTER_CPU_ELEMENTWISE_KERNEL(EqualsForward)
-REGISTER_CPU_ELEMENTWISE_KERNEL(EqualsScalarForward)
-REGISTER_CPU_ELEMENTWISE_KERNEL(LtForward)
-REGISTER_CPU_ELEMENTWISE_KERNEL(LtScalarForward)
-REGISTER_CPU_ELEMENTWISE_KERNEL(LeForward)
-REGISTER_CPU_ELEMENTWISE_KERNEL(LeScalarForward)
-REGISTER_CPU_ELEMENTWISE_KERNEL(GtForward)
-REGISTER_CPU_ELEMENTWISE_KERNEL(GtScalarForward)
-REGISTER_CPU_ELEMENTWISE_KERNEL(GeForward)
-REGISTER_CPU_ELEMENTWISE_KERNEL(GeScalarForward)
-REGISTER_CPU_ELEMENTWISE_KERNEL(OrForward)
-REGISTER_CPU_ELEMENTWISE_KERNEL(AndForward)
-REGISTER_CPU_ELEMENTWISE_KERNEL(AddForward)
+REGISTER_CPU_ELEMENTWISE_KERNEL(EqualsForward, kPointwiseInput, kPointwiseInput)
+REGISTER_CPU_ELEMENTWISE_KERNEL(EqualsScalarForward, kPointwiseInput)
+REGISTER_CPU_ELEMENTWISE_KERNEL(LtForward, kPointwiseInput, kPointwiseInput)
+REGISTER_CPU_ELEMENTWISE_KERNEL(LtScalarForward, kPointwiseInput)
+REGISTER_CPU_ELEMENTWISE_KERNEL(LeForward, kPointwiseInput, kPointwiseInput)
+REGISTER_CPU_ELEMENTWISE_KERNEL(LeScalarForward, kPointwiseInput)
+REGISTER_CPU_ELEMENTWISE_KERNEL(GtForward, kPointwiseInput, kPointwiseInput)
+REGISTER_CPU_ELEMENTWISE_KERNEL(GtScalarForward, kPointwiseInput)
+REGISTER_CPU_ELEMENTWISE_KERNEL(GeForward, kPointwiseInput, kPointwiseInput)
+REGISTER_CPU_ELEMENTWISE_KERNEL(GeScalarForward, kPointwiseInput)
+REGISTER_CPU_ELEMENTWISE_KERNEL(OrForward, kPointwiseInput, kPointwiseInput)
+REGISTER_CPU_ELEMENTWISE_KERNEL(AndForward, kPointwiseInput, kPointwiseInput)
+REGISTER_CPU_ELEMENTWISE_KERNEL(AddForward, kPointwiseInput, kPointwiseInput)
 REGISTER_CPU_ELEMENTWISE_KERNEL(AddBackward)
-REGISTER_CPU_ELEMENTWISE_KERNEL(AddScalarForward)
+REGISTER_CPU_ELEMENTWISE_KERNEL(AddScalarForward, kPointwiseInput)
 REGISTER_CPU_ELEMENTWISE_KERNEL(AddScalarBackward)
-REGISTER_CPU_ELEMENTWISE_KERNEL(SubForward)
+REGISTER_CPU_ELEMENTWISE_KERNEL(SubForward, kPointwiseInput, kPointwiseInput)
 REGISTER_CPU_ELEMENTWISE_KERNEL(SubBackward)
-REGISTER_CPU_ELEMENTWISE_KERNEL(MulForward)
+REGISTER_CPU_ELEMENTWISE_KERNEL(MulForward, kPointwiseInput, kPointwiseInput)
 REGISTER_CPU_ELEMENTWISE_KERNEL(MulBackward)
-REGISTER_CPU_ELEMENTWISE_KERNEL(MulScalarForward)
+REGISTER_CPU_ELEMENTWISE_KERNEL(MulScalarForward, kPointwiseInput)
 REGISTER_CPU_ELEMENTWISE_KERNEL(MulScalarBackward)
-REGISTER_CPU_ELEMENTWISE_KERNEL(DivForward)
+REGISTER_CPU_ELEMENTWISE_KERNEL(DivForward, kPointwiseInput, kPointwiseInput)
 REGISTER_CPU_ELEMENTWISE_KERNEL(DivBackward)
 
 #undef REGISTER_CPU_ELEMENTWISE_KERNEL
+
+}  // namespace infini_train::kernels::cpu

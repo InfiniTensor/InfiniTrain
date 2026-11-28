@@ -106,6 +106,9 @@ DEFINE_uint32(sample_every, 0, "how often to sample from the model?");
 // debugging
 DEFINE_bool(overfit_single_batch, true, "overfit just one batch of data");
 // memory management
+DEFINE_bool(cumulative_mem_pool_peaks, false,
+            "Track memory pool peaks from startup through the end of training "
+            "instead of resetting them for each step.");
 DEFINE_string(device, "cuda",
               "device type (cpu/cuda/privateuse1/<registered privateuse1 "
               "backend name>), useless if using parallel "
@@ -606,7 +609,9 @@ void Train(const nn::parallel::Rank &rank) {
 
     const bool last_step = step == FLAGS_num_iteration;
 
-    impl->ResetMemPoolHighWatermarks(device);
+    if (!FLAGS_cumulative_mem_pool_peaks) {
+      impl->ResetMemPoolHighWatermarks(device);
+    }
 
     const auto iter_start = std::chrono::high_resolution_clock::now();
 
@@ -765,6 +770,13 @@ void Train(const nn::parallel::Rank &rank) {
   if (lora_enabled && !FLAGS_lora_save_path.empty()) {
     LOG(INFO) << "Saving LoRA weights to: " << FLAGS_lora_save_path;
     nn::lora::SaveLoRAWeights(model, FLAGS_lora_save_path);
+  }
+
+  if (FLAGS_cumulative_mem_pool_peaks && rank.IsLastRank()) {
+    impl->SynchronizeDevice(device);
+    const auto [used, reserved] = impl->GetMemPoolPeakMB(device);
+    LOG(INFO) << std::format("Run mempool peak used_mib={} reserved_mib={}",
+                             used, reserved);
   }
 
 #ifdef PROFILE_MODE

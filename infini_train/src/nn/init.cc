@@ -1,5 +1,7 @@
 #include "infini_train/include/nn/init.h"
 
+#include <stddef.h>
+
 #include <algorithm>
 #include <cmath>
 #include <functional>
@@ -17,14 +19,10 @@
 
 #include "glog/logging.h"
 
-#include "infini_train/include/core/runtime/device_guard.h"
+#include "infini_train/include/autograd/grad_mode.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/tensor.h"
-
-namespace infini_train::core {
-class Stream;
-}  // namespace infini_train::core
 
 namespace infini_train::nn::init {
 namespace {
@@ -47,8 +45,13 @@ static std::mt19937 gen(kRandomSeed);
 std::shared_ptr<Tensor> Normal(const std::shared_ptr<Tensor> &tensor,
                                float mean, float std,
                                std::optional<std::mt19937> generator) {
-  const int64_t num_elements = tensor->NumElements();
-  std::vector<float> buffer(num_elements);
+  CHECK(tensor->Dtype() == DataType::kFLOAT32);
+  const auto num_elements = tensor->NumElements();
+  if (num_elements == 0) {
+    return tensor;
+  }
+  Tensor values(tensor->Dims(), DataType::kFLOAT32);
+  auto *data = static_cast<float *>(values.DataPtr());
 
 #ifdef USE_OMP
 #pragma omp parallel
@@ -56,27 +59,19 @@ std::shared_ptr<Tensor> Normal(const std::shared_ptr<Tensor> &tensor,
     std::mt19937 local_gen(kRandomSeed + omp_get_thread_num());
     std::normal_distribution<float> local_dis(mean, std);
 #pragma omp for
-    for (int i = 0; i < buffer.size(); ++i) {
-      buffer[i] =
-          generator ? local_dis(generator.value()) : local_dis(local_gen);
+    for (size_t i = 0; i < num_elements; ++i) {
+      data[i] = generator ? local_dis(generator.value()) : local_dis(local_gen);
     }
   }
 #else
   std::normal_distribution<float> dis(mean, std);
-  std::generate(buffer.begin(), buffer.end(), [&]() {
+  std::generate_n(data, num_elements, [&]() {
     return generator ? dis(generator.value()) : dis(gen);
   });
 #endif
 
-  auto device = tensor->GetDevice();
-  core::DeviceGuard guard(device);
-  auto impl = core::GetDeviceGuardImpl(device.type());
-
-  impl->MemcpyAsync(
-      tensor->DataPtr(), buffer.data(), num_elements * sizeof(float),
-      device.type() == Device::DeviceType::kCPU ? core::MemcpyKind::kD2D
-                                                : core::MemcpyKind::kH2D,
-      impl->GetStream(device));
+  autograd::NoGradGuard no_grad;
+  tensor->CopyFrom(values);
   return tensor;
 }
 
@@ -157,8 +152,13 @@ std::shared_ptr<Tensor> KaimingUniform(const std::shared_ptr<Tensor> &tensor,
 std::shared_ptr<Tensor> Uniform(const std::shared_ptr<Tensor> &tensor, float a,
                                 float b,
                                 std::optional<std::mt19937> generator) {
-  const int64_t num_elements = tensor->NumElements();
-  std::vector<float> buffer(num_elements);
+  CHECK(tensor->Dtype() == DataType::kFLOAT32);
+  const auto num_elements = tensor->NumElements();
+  if (num_elements == 0) {
+    return tensor;
+  }
+  Tensor values(tensor->Dims(), DataType::kFLOAT32);
+  auto *data = static_cast<float *>(values.DataPtr());
 
 #ifdef USE_OMP
 #pragma omp parallel
@@ -166,95 +166,51 @@ std::shared_ptr<Tensor> Uniform(const std::shared_ptr<Tensor> &tensor, float a,
     std::mt19937 local_gen(kRandomSeed + omp_get_thread_num());
     std::uniform_real_distribution<float> local_dis(a, b);
 #pragma omp for
-    for (int i = 0; i < buffer.size(); ++i) {
-      buffer[i] =
-          generator ? local_dis(generator.value()) : local_dis(local_gen);
+    for (size_t i = 0; i < num_elements; ++i) {
+      data[i] = generator ? local_dis(generator.value()) : local_dis(local_gen);
     }
   }
 #else
   std::uniform_real_distribution<float> dis(a, b);
-  std::generate(buffer.begin(), buffer.end(), [&]() {
+  std::generate_n(data, num_elements, [&]() {
     return generator ? dis(generator.value()) : dis(gen);
   });
 #endif
 
-  auto device = tensor->GetDevice();
-
-  core::DeviceGuard guard(device);
-  auto impl = core::GetDeviceGuardImpl(device.type());
-
-  impl->MemcpyAsync(
-      tensor->DataPtr(), buffer.data(), num_elements * sizeof(float),
-      device.type() == Device::DeviceType::kCPU ? core::MemcpyKind::kD2D
-                                                : core::MemcpyKind::kH2D,
-      impl->GetStream(device));
-
+  autograd::NoGradGuard no_grad;
+  tensor->CopyFrom(values);
   return tensor;
 }
 
 std::shared_ptr<Tensor> Ones(const std::shared_ptr<Tensor> &tensor) {
-  // TODO(dcj): Support other data types later.
-  CHECK_EQ(static_cast<int>(tensor->Dtype()),
-           static_cast<int>(DataType::kFLOAT32));
-  const int64_t num_elements = tensor->NumElements();
-  std::vector<float> buffer(num_elements, 1.0f);
-
-  auto device = tensor->GetDevice();
-  core::DeviceGuard guard(device);
-
-  auto impl = core::GetDeviceGuardImpl(device.type());
-
-  impl->MemcpyAsync(
-      tensor->DataPtr(), buffer.data(), num_elements * sizeof(float),
-      device.type() == Device::DeviceType::kCPU ? core::MemcpyKind::kD2D
-                                                : core::MemcpyKind::kH2D,
-      impl->GetStream(device));
-
+  CHECK(tensor->Dtype() == DataType::kFLOAT32);
+  autograd::NoGradGuard no_grad;
+  tensor->Fill(1.0f);
   return tensor;
 }
 
 std::shared_ptr<Tensor> Zeros(const std::shared_ptr<Tensor> &tensor) {
-  // TODO(dcj): Support other data types later.
-  CHECK_EQ(static_cast<int>(tensor->Dtype()),
-           static_cast<int>(DataType::kFLOAT32));
-  const int64_t num_elements = tensor->NumElements();
-  std::vector<float> buffer(num_elements, 0.0f);
-
-  auto device = tensor->GetDevice();
-  core::DeviceGuard guard(device);
-
-  auto impl = core::GetDeviceGuardImpl(device.type());
-
-  impl->MemcpyAsync(
-      tensor->DataPtr(), buffer.data(), num_elements * sizeof(float),
-      device.type() == Device::DeviceType::kCPU ? core::MemcpyKind::kD2D
-                                                : core::MemcpyKind::kH2D,
-      impl->GetStream(device));
-
+  CHECK(tensor->Dtype() == DataType::kFLOAT32);
+  autograd::NoGradGuard no_grad;
+  tensor->Fill(0.0f);
   return tensor;
 }
 
-#define ARANGE_CASE(DATA_TYPE, TYPE)                                   \
-  case DATA_TYPE: {                                                    \
-    std::vector<TYPE> buffer(num_elements);                            \
-    std::iota(buffer.begin(), buffer.end(), static_cast<TYPE>(start)); \
-    impl->MemcpyAsync(tensor->DataPtr(), buffer.data(),                \
-                      num_elements * sizeof(TYPE), kind, stream);      \
-    break;                                                             \
+#define ARANGE_CASE(DATA_TYPE, TYPE)                                \
+  case DATA_TYPE: {                                                 \
+    auto *data = static_cast<TYPE *>(tensor->DataPtr());            \
+    std::iota(data, data + num_elements, static_cast<TYPE>(start)); \
+    break;                                                          \
   }
 
 std::shared_ptr<Tensor> Arange(int64_t start, int64_t end, DataType dtype,
                                Device device) {
   const int64_t num_elements = end - start;
-  auto tensor = std::make_shared<Tensor>(std::vector<int64_t>{num_elements},
-                                         dtype, device);
-
-  core::DeviceGuard guard(device);
-  auto *impl = core::GetDeviceGuardImpl(device.type());
-
-  const core::MemcpyKind kind =
-      device.IsCPU() ? core::MemcpyKind::kD2D : core::MemcpyKind::kH2D;
-  core::Stream *stream = impl->GetStream(device);
+  const std::vector<int64_t> dims{num_elements};
+  if (num_elements == 0) {
+    return std::make_shared<Tensor>(dims, dtype, device);
+  }
+  auto tensor = std::make_shared<Tensor>(dims, dtype);
 
   switch (dtype) {
     ARANGE_CASE(DataType::kUINT8, uint8_t)
@@ -275,7 +231,7 @@ std::shared_ptr<Tensor> Arange(int64_t start, int64_t end, DataType dtype,
       break;
   }
 
-  return tensor;
+  return device.IsCPU() ? tensor : std::make_shared<Tensor>(tensor->To(device));
 }
 
 #undef ARANGE_CASE

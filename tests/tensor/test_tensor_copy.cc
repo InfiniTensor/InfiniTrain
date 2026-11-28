@@ -1,12 +1,16 @@
 #include <stdint.h>
 
+#include <algorithm>
+#include <cstddef>
 #include <initializer_list>
 #include <memory>
+#include <numeric>
 #include <vector>
 
 #include "gtest/gtest.h"
 
 #include "infini_train/include/datatype.h"
+#include "infini_train/include/device.h"
 #include "infini_train/include/tensor.h"
 
 #include "tests/common/test_utils.h"
@@ -33,6 +37,41 @@ TEST_P(TensorCopyTest, CopiesPreservesDataType) {
   EXPECT_EQ(source->Dtype(), target->Dtype());
   target->CopyFrom(source);
   EXPECT_EQ(target->Dtype(), DataType::kFLOAT32);
+}
+
+TEST_P(TensorCopyTest, StridedCopyPreservesElementBitsAndDestinationGaps) {
+  for (auto dtype : {DataType::kBFLOAT16, DataType::kFLOAT32, DataType::kUINT8,
+                     DataType::kINT64}) {
+    SCOPED_TRACE(static_cast<int>(dtype));
+    Tensor host_src({9}, dtype);
+    Tensor host_dst({9}, dtype);
+    const size_t width = host_src.SizeInBytes() / host_src.NumElements();
+    auto *src_bytes = static_cast<uint8_t *>(host_src.DataPtr());
+    auto *dst_bytes = static_cast<uint8_t *>(host_dst.DataPtr());
+    std::iota(src_bytes, src_bytes + host_src.SizeInBytes(), 1);
+    std::fill_n(src_bytes + width, width, 0xff);  // NaN bits for BF16 and FP32.
+    std::fill_n(dst_bytes, host_dst.SizeInBytes(), 0xa5);
+    std::vector<uint8_t> expected(dst_bytes,
+                                  dst_bytes + host_dst.SizeInBytes());
+    for (size_t i = 0; i < 3; ++i) {
+      std::copy_n(src_bytes + (1 + 2 * i) * width, width,
+                  expected.data() + (2 + 3 * i) * width);
+    }
+
+    auto src = std::make_shared<Tensor>(host_src.To(GetDevice()));
+    auto dst = std::make_shared<Tensor>(host_dst.To(GetDevice()));
+    auto from = src->Slice(0, 1, 7, 2);
+    auto to = dst->Slice(0, 2, 9, 3);
+    ASSERT_EQ(from->StorageOffset(), 1);
+    ASSERT_EQ(to->StorageOffset(), 2);
+    ASSERT_EQ(reinterpret_cast<uintptr_t>(from->DataPtr()) % width, 0u);
+    ASSERT_EQ(reinterpret_cast<uintptr_t>(to->DataPtr()) % width, 0u);
+    to->CopyFrom(*from);
+    auto result = dst->To(Device());
+    const auto *actual = static_cast<const uint8_t *>(result.DataPtr());
+    EXPECT_EQ(std::vector<uint8_t>(actual, actual + result.SizeInBytes()),
+              expected);
+  }
 }
 
 TEST_P(TensorCopyTest, NoOpConversionsPreserveParameterMetadataAndViews) {

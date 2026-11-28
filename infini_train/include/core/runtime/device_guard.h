@@ -110,6 +110,7 @@ class DeviceGuardImpl {
 
   virtual void EventDestroy(Event *event) const;
 
+  // Event-capable backends must report submission failures before returning.
   virtual void EventRecord(Event *event, Stream *stream) const;
 
   virtual void StreamWaitEvent(Stream *stream, Event *event,

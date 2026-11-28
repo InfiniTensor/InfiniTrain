@@ -1,5 +1,8 @@
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <thread>
 #include <type_traits>
@@ -22,6 +25,40 @@ static_assert(!std::is_copy_constructible_v<core::StreamGuard>);
 static_assert(!std::is_copy_assignable_v<core::StreamGuard>);
 static_assert(!std::is_move_constructible_v<core::StreamGuard>);
 static_assert(!std::is_move_assignable_v<core::StreamGuard>);
+
+class PendingStream {
+ public:
+  explicit PendingStream(core::Stream *stream)
+      : stream_(static_cast<core::cuda::CudaStream *>(stream)->cuda_stream()) {
+    EXPECT_EQ(cudaLaunchHostFunc(stream_, WaitForRelease, this), cudaSuccess);
+  }
+
+  ~PendingStream() {
+    {
+      std::lock_guard lock(mutex_);
+      released_ = true;
+    }
+    release_.notify_one();
+    EXPECT_EQ(cudaStreamSynchronize(stream_), cudaSuccess);
+    std::lock_guard lock(mutex_);
+    EXPECT_FALSE(timed_out_) << "CUDA stream gate expired before host release";
+  }
+
+ private:
+  static void WaitForRelease(void *data) {
+    auto &pending = *static_cast<PendingStream *>(data);
+    std::unique_lock lock(pending.mutex_);
+    pending.timed_out_ =
+        !pending.release_.wait_for(lock, std::chrono::seconds(10),
+                                   [&pending] { return pending.released_; });
+  }
+
+  cudaStream_t stream_;
+  std::mutex mutex_;
+  std::condition_variable release_;
+  bool released_ = false;
+  bool timed_out_ = false;
+};
 
 class StreamGuardTest : public ::testing::Test {
  protected:
@@ -278,6 +315,90 @@ TEST_F(StreamGuardTest, AllocationAndGemmFollowGuardedStream) {
   for (size_t i = 0; i < cpu.NumElements(); ++i) {
     EXPECT_FLOAT_EQ(values[i], 8.0f);
   }
+}
+
+TEST_F(StreamGuardTest,
+       SharedStorageRejectsUnorderedWritesAndAllowsEventHandoff) {
+  auto base = std::make_shared<Tensor>(std::vector<int64_t>{8},
+                                       DataType::kFLOAT32, device0_);
+  base->Fill(0.0f);
+  auto left = base->Narrow(0, 0, 4);
+  auto right = base->Narrow(0, 4, 4);
+  // Load the kernels before the writer stream is deliberately held pending.
+  (void)left->Mul(2.0f);
+  impl_->SynchronizeStream(original_stream0_);
+  std::unique_ptr<core::Stream> writer(
+      impl_->CreateStreamWithPriority(device0_, 0));
+  std::unique_ptr<core::Stream> reader(
+      impl_->CreateStreamWithPriority(device0_, 0));
+  core::Event *ready = nullptr;
+  impl_->EventCreateWithFlags(&ready, core::EventFlag::kDisableTiming);
+  std::shared_ptr<Tensor> result;
+
+  {
+    PendingStream pending(writer.get());
+    {
+      core::StreamGuard guard(device0_, writer.get());
+      left->Fill(3.0f);
+      impl_->EventRecord(ready, writer.get());
+    }
+    {
+      core::StreamGuard guard(device0_, reader.get());
+      EXPECT_THROW(left->Mul(2.0f), std::runtime_error);
+      EXPECT_THROW(left->Fill(1.0f), std::runtime_error);
+      EXPECT_THROW(right->CopyFrom(*left), std::runtime_error);
+      EXPECT_NO_THROW(right->Fill(4.0f));
+      impl_->StreamWaitEvent(reader.get(), ready, 0);
+      EXPECT_NO_THROW(result = left->Mul(2.0f));
+    }
+    base.reset();
+    left.reset();
+    right.reset();
+    impl_->EventDestroy(ready);
+  }
+
+  ASSERT_NE(result, nullptr);
+  core::StreamGuard guard(device0_, reader.get());
+  auto cpu = result->To(Device());
+  const auto *values = static_cast<const float *>(cpu.DataPtr());
+  for (size_t i = 0; i < cpu.NumElements(); ++i) {
+    EXPECT_FLOAT_EQ(values[i], 6.0f);
+  }
+}
+
+TEST_F(StreamGuardTest, ReadReadIsAllowedAndWaitCoversOnlyRecordedWork) {
+  auto tensor = std::make_shared<Tensor>(std::vector<int64_t>{4},
+                                         DataType::kFLOAT32, device0_);
+  tensor->Fill(1.0f);
+  (void)tensor->Mul(2.0f);
+  impl_->SynchronizeStream(original_stream0_);
+  std::unique_ptr<core::Stream> first(
+      impl_->CreateStreamWithPriority(device0_, 0));
+  std::unique_ptr<core::Stream> second(
+      impl_->CreateStreamWithPriority(device0_, 0));
+  core::Event *read_done = nullptr;
+  impl_->EventCreateWithFlags(&read_done, core::EventFlag::kDisableTiming);
+  {
+    PendingStream pending(first.get());
+    {
+      core::StreamGuard guard(device0_, first.get());
+      EXPECT_NO_THROW(tensor->Mul(2.0f));
+      impl_->EventRecord(read_done, first.get());
+      EXPECT_NO_THROW(tensor->Mul(3.0f));
+    }
+    {
+      core::StreamGuard guard(device0_, second.get());
+      EXPECT_NO_THROW(tensor->Mul(4.0f));
+      impl_->StreamWaitEvent(second.get(), read_done, 0);
+      EXPECT_THROW(tensor->Fill(5.0f), std::runtime_error);
+    }
+  }
+  impl_->EventDestroy(read_done);
+  {
+    core::StreamGuard guard(device0_, second.get());
+    EXPECT_NO_THROW(tensor->Fill(6.0f));
+  }
+  impl_->SynchronizeStream(second.get());
 }
 
 }  // namespace

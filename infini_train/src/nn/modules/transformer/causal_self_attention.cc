@@ -24,6 +24,8 @@
 #include "infini_train/include/nn/parallel/tensor_parallel.h"
 #include "infini_train/include/tensor.h"
 
+#include "infini_train/src/tensor_view_options.h"
+
 namespace infini_train::nn {
 
 CausalSelfAttention::CausalSelfAttention(const TransformerConfig &config)
@@ -207,29 +209,28 @@ std::vector<std::shared_ptr<infini_train::Tensor>> CausalSelfAttention::Forward(
   if (use_context_parallel && !mask) {
     mask = parallel::MakeCausalMaskAlongCPRegionFunc(T, x[0]->GetDevice());
   }
-  // NOTE(zbl): torch script uses torch.split({...}, dim) to split tensors into
-  // sub-tensors in different sizes
-  //            use Slice() to work around here
   const int64_t q_size_local = H_local * D;
   const int64_t kv_size_local = KV_local * D;
-  // -> Split into q, k, v
-  // q: (B, T, H_local, D)
-  auto q = qkv->Slice(2, 0, q_size_local)->View({B, T, H_local, D});
-  // k: (B, T, KV_local, D)
-  auto k = qkv->Slice(2, q_size_local, q_size_local + kv_size_local)
-               ->View({B, T, KV_local, D});
-  // v: (B, T, KV_local, D)
-  auto v = qkv->Slice(2, q_size_local + kv_size_local,
-                      q_size_local + 2 * kv_size_local)
-               ->View({B, T, KV_local, D});
+  std::shared_ptr<Tensor> q, k, v;
+  if (view_options::FuseQkvSplit() && qkv->GetDevice().IsCUDA()) {
+    const auto parts =
+        qkv->Split({q_size_local, kv_size_local, kv_size_local}, 2,
+                   /*fuse_backward=*/true);
+    q = parts[0];
+    k = parts[1];
+    v = parts[2];
+  } else {
+    q = qkv->Slice(2, 0, q_size_local);
+    k = qkv->Slice(2, q_size_local, q_size_local + kv_size_local);
+    v = qkv->Slice(2, q_size_local + kv_size_local,
+                   q_size_local + 2 * kv_size_local);
+  }
+  q = q->View({B, T, H_local, D});
+  k = k->View({B, T, KV_local, D});
+  v = v->View({B, T, KV_local, D});
   if (config_.qk_layernorm) {
-    auto q_shape = q->Dims();
-    q = (*modules_[kQNormLayerName])({q->View({B * T * H_local, D})})[0]->View(
-        q_shape);
-
-    auto k_shape = k->Dims();
-    k = (*modules_[kKNormLayerName])({k->View({B * T * KV_local, D})})[0]->View(
-        k_shape);
+    q = (*modules_[kQNormLayerName])({q})[0];
+    k = (*modules_[kKNormLayerName])({k})[0];
   }
 
   if (config_.position_embedding_type == PositionEmbeddingType::kRoPE) {

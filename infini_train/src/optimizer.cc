@@ -2,6 +2,10 @@
 
 #include <stddef.h>
 
+#include <algorithm>
+#include <functional>
+#include <iterator>
+#include <memory>
 #include <ostream>
 #include <string>
 #include <unordered_map>
@@ -9,6 +13,7 @@
 
 #include "glog/logging.h"
 
+#include "infini_train/include/autograd/grad_mode.h"
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
@@ -77,6 +82,76 @@ void Optimizer::set_initial_learning_rate(float lr) {
 }
 
 namespace optimizers {
+namespace {
+
+void CheckParameterWrites(const std::vector<std::shared_ptr<Tensor>> &params) {
+  struct WriteRange {
+    const TensorBuffer *storage;
+    size_t begin;
+    size_t end;
+  };
+  const auto range_of = [](const Tensor &tensor) {
+    const auto begin =
+        tensor.StorageOffset() * kDataTypeToSize.at(tensor.Dtype());
+    return WriteRange{tensor.StorageIdentity(), begin,
+                      begin + tensor.StorageSpanBytes()};
+  };
+  const auto starts_before = [](const WriteRange &a, const WriteRange &b) {
+    if (a.storage != b.storage) {
+      return std::less<const TensorBuffer *>{}(a.storage, b.storage);
+    }
+    return a.begin < b.begin;
+  };
+
+  std::vector<WriteRange> ranges;
+  ranges.reserve(params.size());
+  for (const auto &param : params) {
+    if (!param->grad() || param->NumElements() == 0) {
+      continue;
+    }
+    CHECK(param->IsNonOverlapping())
+        << "Optimizer cannot update a parameter with internal overlap";
+    ranges.push_back(range_of(*param));
+  }
+
+  std::sort(ranges.begin(), ranges.end(), starts_before);
+  for (size_t i = 1; i < ranges.size(); ++i) {
+    const auto &previous = ranges[i - 1];
+    const auto &current = ranges[i];
+    if (previous.storage == current.storage) {
+      CHECK_LE(previous.end, current.begin)
+          << "Optimizer parameters may overlap in shared storage. "
+          << "Byte ranges [" << previous.begin << ", " << previous.end
+          << ") and [" << current.begin << ", " << current.end << ")";
+    }
+  }
+
+  for (const auto &param : params) {
+    const auto grad = param->grad();
+    if (!grad || grad->NumElements() == 0) {
+      continue;
+    }
+    if (grad->SharesStorage(*param) &&
+        grad->StorageOffset() == param->StorageOffset() &&
+        grad->Strides() == param->Strides()) {
+      // Each kernel reads this gradient at the same index it updates.
+      continue;
+    }
+    const auto read = range_of(*grad);
+    const WriteRange read_end{read.storage, read.end, read.end};
+    // Writes on this storage are disjoint. Only the last write starting
+    // before the end of the gradient can establish an overlap.
+    const auto next =
+        std::lower_bound(ranges.begin(), ranges.end(), read_end, starts_before);
+    if (next != ranges.begin()) {
+      const auto &last = *std::prev(next);
+      CHECK(last.storage != read.storage || last.end <= read.begin)
+          << "Optimizer gradient may overlap a parameter write";
+    }
+  }
+}
+
+}  // namespace
 
 SGD::SGD(const std::vector<std::shared_ptr<Tensor>> &params,
          float learning_rate)
@@ -86,6 +161,8 @@ SGD::SGD(const NamedParameterList &named_params, float learning_rate)
     : Optimizer(named_params, learning_rate) {}
 
 void SGD::Step() {
+  autograd::NoGradGuard no_grad;
+  CheckParameterWrites(params_);
   for (auto param : params_) {
     if (!param->grad()) {
       LOG(INFO) << "Skipping param with null grad.";
@@ -95,7 +172,11 @@ void SGD::Step() {
     core::DeviceGuard guard(device);
     auto kernel =
         Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
-    kernel.Call<void>(param->grad(), -learning_rate_, param);
+    auto update = param->IsContiguous() ? param : param->ContiguousCopy();
+    kernel.Call<void>(param->grad(), -learning_rate_, update);
+    if (update.get() != param.get()) {
+      param->CopyFrom(*update);
+    }
   }
 }
 
@@ -146,6 +227,8 @@ Adam::Adam(const NamedParameterList &named_params, float learning_rate,
 }
 
 void Adam::Step() {
+  autograd::NoGradGuard no_grad;
+  CheckParameterWrites(params_);
   ++t_;
 
   for (size_t i = 0; i < params_.size(); ++i) {
@@ -162,8 +245,12 @@ void Adam::Step() {
     core::DeviceGuard guard(device);
     auto kernel =
         Dispatcher::Instance().GetKernel({device.type(), "AdamAccumulateGrad"});
-    kernel.Call<void>(grad, param, m, v, learning_rate_, beta1_, beta2_, eps_,
+    auto update = param->IsContiguous() ? param : param->ContiguousCopy();
+    kernel.Call<void>(grad, update, m, v, learning_rate_, beta1_, beta2_, eps_,
                       t_);
+    if (update.get() != param.get()) {
+      param->CopyFrom(*update);
+    }
   }
 }
 

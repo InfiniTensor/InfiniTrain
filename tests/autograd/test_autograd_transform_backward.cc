@@ -18,6 +18,37 @@ using namespace infini_train;
 class AutogradTransformBackwardTest
     : public infini_train::test::InfiniTrainTest {};
 
+TEST_P(AutogradTransformBackwardTest, MaskedFillUsesStridedMask) {
+  const float values[] = {9, 1, 9, 0};
+  auto base = std::make_shared<Tensor>(values, std::vector<int64_t>{4},
+                                       DataType::kFLOAT32, GetDevice());
+  auto input = std::make_shared<Tensor>(std::vector<int64_t>{2},
+                                        DataType::kFLOAT32, GetDevice(), true);
+  input->Fill(3.0f);
+  auto output = input->MaskedFill(base->Slice(0, 1, 4, 2), -1.0f);
+  test::ExpectTensorFloatEqual(output, {-1.0f, 3.0f});
+  auto grad =
+      std::make_shared<Tensor>(input->Dims(), input->Dtype(), GetDevice());
+  grad->Fill(2.0f);
+  output->Backward(grad);
+  test::ExpectTensorFloatEqual(input->grad(), {0.0f, 2.0f});
+}
+
+TEST(AutogradTransformDeathTest, MaskedFillRejectsModifiedMaskStorage) {
+  const float values[] = {9, 1, 9, 0};
+  auto base = std::make_shared<Tensor>(values, std::vector<int64_t>{4},
+                                       DataType::kFLOAT32);
+  auto input =
+      std::make_shared<Tensor>(std::vector<int64_t>{2}, DataType::kFLOAT32);
+  input->Fill(3.0f);
+  input->RequiresGrad();
+  auto output = input->MaskedFill(base->Slice(0, 1, 4, 2), -1.0f);
+  base->Fill(0.0f);
+  auto grad = std::make_shared<Tensor>(input->Dims(), input->Dtype());
+  grad->Fill(1.0f);
+  EXPECT_DEATH(output->Backward(grad), "saved for backward was modified");
+}
+
 TEST_P(AutogradTransformBackwardTest, TransposeBackward) {
   auto a = std::make_shared<Tensor>(std::vector<int64_t>{2, 3},
                                     DataType::kFLOAT32, GetDevice(), true);
@@ -50,6 +81,32 @@ TEST_P(AutogradTransformBackwardTest, SplitBackwardValues) {
   ASSERT_EQ(grad_inputs.size(), 1);
   test::ExpectTensorFloatEqual(grad_inputs[0], {1.0f, 1.0f, 2.0f, 2.0f, 3.0f,
                                                 1.0f, 1.0f, 2.0f, 2.0f, 3.0f});
+}
+
+TEST_P(AutogradTransformBackwardTest,
+       SplitBackwardPromotesAcrossMissingBranches) {
+  auto input = std::make_shared<Tensor>(std::vector<int64_t>{1, 5},
+                                        DataType::kFLOAT32, GetDevice(), true);
+  auto split = std::make_shared<autograd::Split>(2, -1);
+  auto outputs = split->Apply({input});
+  ASSERT_EQ(outputs.size(), 3);
+  const float values[] = {1.0f, 2.0f};
+  auto first = std::make_shared<Tensor>(values, outputs.front()->Dims(),
+                                        DataType::kFLOAT32, GetDevice());
+  // The last value would round to 1 if the first gradient dictated the dtype.
+  const float last[] = {1.001f};
+  const std::vector<std::shared_ptr<Tensor>> gradients{
+      std::make_shared<Tensor>(first->To(DataType::kBFLOAT16)), nullptr,
+      std::make_shared<Tensor>(last, outputs.back()->Dims(), DataType::kFLOAT32,
+                               GetDevice())};
+  auto views = input->Split({2, 2, 1}, -1, /*fuse_backward=*/true);
+  ASSERT_NE(views.front()->grad_fn(), nullptr);
+  for (const auto &result : {split->Backward(gradients),
+                             views.front()->grad_fn()->Backward(gradients)}) {
+    ASSERT_EQ(result.size(), 1);
+    EXPECT_EQ(result[0]->Dtype(), DataType::kFLOAT32);
+    test::ExpectTensorFloatEqual(result[0], {1, 2, 0, 0, 1.001f});
+  }
 }
 
 TEST_P(AutogradTransformBackwardTest, StackBackwardValues) {
