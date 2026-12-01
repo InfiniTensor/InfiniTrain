@@ -8,6 +8,9 @@
 #include "infini_train/include/tensor.h"
 
 namespace infini_train {
+std::vector<std::shared_ptr<Tensor>> SplitAttentionQKV(
+    const std::shared_ptr<Tensor> &input, int64_t heads, int64_t groups,
+    int64_t dim);
 // RoPE helper method
 std::shared_ptr<Tensor> PrecomputeFreqsCis(int64_t dim, int64_t end,
                                            float theta = 10000.0f,

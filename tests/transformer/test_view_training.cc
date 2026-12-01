@@ -9,6 +9,9 @@
 
 #include "infini_train/include/autocast.h"
 #include "infini_train/include/autograd/function.h"
+#include "infini_train/include/autograd/function_hook.h"
+#include "infini_train/include/autograd/matmul.h"
+#include "infini_train/include/nn/modules/transformer/utils.h"
 
 #include "example/llama3/config.h"
 
@@ -31,6 +34,104 @@
 namespace infini_train::test {
 namespace {
 class ViewTrainingTest : public InfiniTrainTest {};
+std::shared_ptr<Tensor> Pattern(const Device &device,
+                                std::vector<int64_t> shape,
+                                DataType dtype = DataType::kFLOAT32) {
+  Tensor host(shape, DataType::kFLOAT32);
+  for (size_t index = 0; index < host.NumElements(); ++index)
+    static_cast<float *>(host.DataPtr())[index] =
+        (int(index % 23) - 11) * 0.0625f;
+  auto result = std::make_shared<Tensor>(host.To(device));
+  if (dtype != result->Dtype())
+    result = std::make_shared<Tensor>(result->To(dtype));
+  result->set_requires_grad(true);
+  return result;
+}
+std::vector<float> Values(const std::shared_ptr<Tensor> &tensor) {
+  auto host =
+      tensor->Detach()->Contiguous()->To(DataType::kFLOAT32).To(Device());
+  auto data = static_cast<const float *>(host.DataPtr());
+  return {data, data + host.NumElements()};
+}
+TEST_P(ViewTrainingTest, RotaryVsComposition) {
+  struct Capture : autograd::PreAccumulateGradHook {
+    std::shared_ptr<Tensor> gradient;
+    void operator()(const std::shared_ptr<Tensor> &) override {}
+    bool TryBypassAccumulate(const std::shared_ptr<Tensor> &,
+                             const std::shared_ptr<Tensor> &incoming, bool,
+                             float) override {
+      gradient = incoming;
+      return true;
+    }
+  };
+  auto device = GetDevice();
+  if (device.type() != Device::DeviceType::kCUDA) GTEST_SKIP();
+  for (auto dtype : {DataType::kFLOAT32, DataType::kBFLOAT16})
+    for (bool interleaved : {false, true}) {
+      auto run = [&](bool composite) {
+        auto query = Pattern(device, {2, 4, 3, 8}, dtype);
+        auto key = Pattern(device, {2, 2, 3, 8}, dtype);
+        auto dq = std::make_shared<Capture>(), dk = std::make_shared<Capture>();
+        query->RegisterPreAccumulateGradHook(dq);
+        key->RegisterPreAccumulateGradHook(dk);
+        auto freqs = PrecomputeFreqsCis(8, 3, 10000.f, false, device)->Detach();
+        freqs->set_requires_grad(composite);
+        auto [rotated_q, rotated_k] = ApplyRotaryEmbedding(
+            query->Transpose(1, 2), key->Transpose(1, 2), freqs, interleaved);
+        rotated_q->Backward(Pattern(device, rotated_q->Dims()));
+        rotated_k->Backward(Pattern(device, rotated_k->Dims()));
+        return std::vector{Values(rotated_q), Values(rotated_k),
+                           Values(dq->gradient), Values(dk->gradient)};
+      };
+      auto ref = run(true), actual = run(false);
+      for (size_t part = 0; part < ref.size(); ++part) {
+        float peak = 0;
+        for (float value : ref[part]) peak = std::max(peak, std::abs(value));
+        ASSERT_EQ(actual[part].size(), ref[part].size());
+        for (size_t index = 0; index < ref[part].size(); ++index)
+          EXPECT_NEAR(actual[part][index], ref[part][index],
+                      dtype == DataType::kFLOAT32
+                          ? 1e-6f * std::abs(ref[part][index])
+                          : 0.004f * peak);
+      }
+    }
+}
+TEST_P(ViewTrainingTest, SplitQKVMissingGradients) {
+  auto device = GetDevice();
+  if (device.type() != Device::DeviceType::kCUDA) GTEST_SKIP();
+  auto input = Pattern(device, {2, 3, 16});
+  auto parts = SplitAttentionQKV(input, 2, 1, 4);
+  auto grad = Pattern(device, {2, 3, 1, 4});
+  parts[1]->Backward(grad);
+  auto values = Values(input), key = Values(parts[1]), upstream = Values(grad),
+       result = Values(input->grad());
+  for (size_t index = 0; index < result.size(); ++index) {
+    auto column = index % 16;
+    bool selected = column >= 8 && column < 12;
+    auto offset = index / 16 * 4 + column - 8;
+    if (selected) EXPECT_EQ(key[offset], values[index]);
+    EXPECT_EQ(result[index], selected ? upstream[offset] : 0.f);
+  }
+}
+TEST_P(ViewTrainingTest, AttentionTimeMajorWrites) {
+  auto device = GetDevice();
+  if (device.type() != Device::DeviceType::kCUDA) GTEST_SKIP();
+  auto run = [&](bool direct) {
+    auto prob = Pattern(device, {2, 3, 4, 4}),
+         value = Pattern(device, {2, 3, 4, 8});
+    auto function = std::make_shared<autograd::Matmul>(direct);
+    auto result = function->Apply({prob, value})[0];
+    auto grads = function->Backward({Pattern(device, result->Dims())});
+    auto &feedback = StrideFeedback::Instance();
+    feedback.Reset();
+    auto merged = result->Transpose(1, 2)->Reshape({2, 4, 24});
+    auto restored = grads[1]->Transpose(1, 2)->Reshape({2, 4, 24});
+    if (direct) EXPECT_EQ(feedback.Copies(), 0u);
+    return std::vector{Values(merged), Values(restored), Values(grads[0])};
+  };
+  auto reference = run(false);
+  EXPECT_EQ(reference, run(!StrideFeedback::ForceContiguous()));
+}
 TEST_P(ViewTrainingTest, GroupedMatmulAndStridedSum) {
   auto device = GetDevice();
   if (device.type() != Device::DeviceType::kCUDA) GTEST_SKIP();

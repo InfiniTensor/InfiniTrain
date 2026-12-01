@@ -51,7 +51,8 @@ inline MatrixOperand Matrix(const char *kernel, std::shared_ptr<Tensor> tensor,
  */
 void Gemm(Device device, GemmParams p);
 void BatchGemm(Device device, const MatrixOperand &left,
-               const MatrixOperand &right, GemmParams params);
+               const MatrixOperand &right, GemmParams params,
+               const Tensor *output = nullptr);
 
 /**
  * Parameter bundle for a single SGEMV call (fp32 only):

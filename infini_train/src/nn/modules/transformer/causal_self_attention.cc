@@ -13,6 +13,7 @@
 
 #include "glog/logging.h"
 
+#include "infini_train/include/autograd/matmul.h"
 #include "infini_train/include/nn/functional.h"
 #include "infini_train/include/nn/lora/lora_parallel_linear.h"
 #include "infini_train/include/nn/modules/normalization.h"
@@ -207,21 +208,8 @@ std::vector<std::shared_ptr<infini_train::Tensor>> CausalSelfAttention::Forward(
   if (use_context_parallel && !mask) {
     mask = parallel::MakeCausalMaskAlongCPRegionFunc(T, x[0]->GetDevice());
   }
-  // NOTE(zbl): torch script uses torch.split({...}, dim) to split tensors into
-  // sub-tensors in different sizes
-  //            use Slice() to work around here
-  const int64_t q_size_local = H_local * D;
-  const int64_t kv_size_local = KV_local * D;
-  // -> Split into q, k, v
-  // q: (B, T, H_local, D)
-  auto q = qkv->Slice(2, 0, q_size_local)->View({B, T, H_local, D});
-  // k: (B, T, KV_local, D)
-  auto k = qkv->Slice(2, q_size_local, q_size_local + kv_size_local)
-               ->View({B, T, KV_local, D});
-  // v: (B, T, KV_local, D)
-  auto v = qkv->Slice(2, q_size_local + kv_size_local,
-                      q_size_local + 2 * kv_size_local)
-               ->View({B, T, KV_local, D});
+  auto parts = SplitAttentionQKV(qkv, H_local, KV_local, D);
+  auto &q = parts[0], &k = parts[1], &v = parts[2];
   if (config_.qk_layernorm) {
     auto q_shape = q->Dims();
     q = (*modules_[kQNormLayerName])({q->Reshape({B * T * H_local, D})})[0]
@@ -279,7 +267,10 @@ std::vector<std::shared_ptr<infini_train::Tensor>> CausalSelfAttention::Forward(
     }
     att = nn::function::Softmax(att, -1);
     if (grouped) att = att->View({B, KV_local, n_rep_, T, T});
-    y = att->Matmul(v);
+    y = att->GetDevice().type() == Device::DeviceType::kCUDA &&
+                att->UseViewPath()
+            ? std::make_shared<autograd::Matmul>(true)->Apply({att, v})[0]
+            : att->Matmul(v);
     if (grouped) y = y->View({B, H_local, T, D});
   }
   // (B, H_local, T, D) -> Transpose(1, 2) -> (B, T, H_local, D) -> (B, T,
