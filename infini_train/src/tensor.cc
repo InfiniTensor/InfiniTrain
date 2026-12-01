@@ -137,11 +137,14 @@ void Tensor::SetData(const Tensor &tensor, size_t offset, bool preserve_data) {
   offset_ = tensor.offset_ + offset;
   empty_storage_offset_ = -1;
   strides_ = ComputeStrides(dims_);
+  ++buffer_->version;
 }
 
 Device Tensor::GetDevice() const { return buffer_->GetDevice(); }
 
 void *Tensor::DataPtr() {
+  if (!buffer_->mutable_pointer_exposed.load(std::memory_order_relaxed))
+    buffer_->mutable_pointer_exposed.store(true, std::memory_order_relaxed);
   if (!num_elements_) return buffer_->DataPtr();
   return reinterpret_cast<uint8_t *>(buffer_->DataPtr()) + offset_;
 }
@@ -219,6 +222,7 @@ std::shared_ptr<Tensor> Tensor::Detach() const {
 }
 
 void Tensor::Fill(Scalar value) {
+  ++buffer_->version;
   auto device = GetDevice();
   core::DeviceGuard guard(device);
   Dispatcher::Instance().Call<void>(
@@ -301,6 +305,7 @@ Tensor Tensor::To(DataType dtype) {
 }
 
 void Tensor::CopyFrom(const Tensor &src) {
+  ++buffer_->version;
   CHECK(Dtype() == src.Dtype())
       << "Tensor::CopyFrom dtype mismatch: dst=" << static_cast<int>(Dtype())
       << " src=" << static_cast<int>(src.Dtype());
@@ -322,31 +327,33 @@ void Tensor::CopyFrom(const Tensor &src) {
     return;
   }
   const size_t nbytes = SizeInBytes();
+  auto *destination =
+      const_cast<void *>(static_cast<const Tensor &>(*this).DataPtr());
   const Device dst_dev = GetDevice();
   const Device src_dev = src.GetDevice();
 
   if (buffer_ == src.buffer_ && dst_dev.IsCPU()) {
-    std::memmove(DataPtr(), src.DataPtr(), nbytes);
+    std::memmove(destination, src.DataPtr(), nbytes);
     return;
   }
 
   if (dst_dev == src_dev) {
     core::DeviceGuard guard(dst_dev);
     auto *impl = core::GetDeviceGuardImpl(dst_dev.type());
-    impl->MemcpyAsync(DataPtr(), src.DataPtr(), nbytes, core::MemcpyKind::kD2D,
-                      impl->GetStream(dst_dev));
+    impl->MemcpyAsync(destination, src.DataPtr(), nbytes,
+                      core::MemcpyKind::kD2D, impl->GetStream(dst_dev));
   } else if (dst_dev.type() == Device::DeviceType::kCPU) {
     // D2H
     core::DeviceGuard guard(src_dev);
     auto *impl = core::GetDeviceGuardImpl(src_dev.type());
-    impl->MemcpyAsync(DataPtr(), src.DataPtr(), nbytes, core::MemcpyKind::kD2H,
-                      impl->GetStream(src_dev));
+    impl->MemcpyAsync(destination, src.DataPtr(), nbytes,
+                      core::MemcpyKind::kD2H, impl->GetStream(src_dev));
   } else if (src_dev.type() == Device::DeviceType::kCPU) {
     // H2D
     core::DeviceGuard guard(dst_dev);
     auto *impl = core::GetDeviceGuardImpl(dst_dev.type());
-    impl->MemcpyAsync(DataPtr(), src.DataPtr(), nbytes, core::MemcpyKind::kH2D,
-                      impl->GetStream(dst_dev));
+    impl->MemcpyAsync(destination, src.DataPtr(), nbytes,
+                      core::MemcpyKind::kH2D, impl->GetStream(dst_dev));
   } else {
     // TODO(dcj): maybe support p2p api later
     // P2P
@@ -356,7 +363,7 @@ void Tensor::CopyFrom(const Tensor &src) {
     //  2. H2D
     core::DeviceGuard guard(dst_dev);
     auto *impl = core::GetDeviceGuardImpl(dst_dev.type());
-    impl->MemcpyAsync(DataPtr(), cpu_tensor.DataPtr(), nbytes,
+    impl->MemcpyAsync(destination, cpu_tensor.DataPtr(), nbytes,
                       core::MemcpyKind::kH2D, impl->GetStream(dst_dev));
   }
 }
@@ -583,6 +590,11 @@ std::shared_ptr<Tensor> Tensor::Expand(const std::vector<int64_t>& sizes) {
 std::shared_ptr<Tensor> Tensor::RepeatInterleave(int64_t repeat, int64_t dim) {
   if (dim < 0) {
     dim += dims_.size();
+  }
+  if (UseViewPath() && repeat > 0 && dims_.at(dim) == 1) {
+    auto shape = dims_;
+    shape[dim] = repeat;
+    return Expand(shape);
   }
   return std::make_shared<autograd::RepeatInterleave>(repeat, dim)
       ->Apply({shared_from_this()})[0];

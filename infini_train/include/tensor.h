@@ -2,6 +2,7 @@
 
 #include <stddef.h>
 
+#include <atomic>
 #include <cstdint>
 #include <iostream>
 #include <memory>
@@ -48,6 +49,8 @@ class TensorBuffer {
 
   Device GetDevice() const;
   size_t Size() const;
+  std::atomic<uint64_t> version{0};
+  std::atomic<bool> mutable_pointer_exposed{false};
 
  private:
   Device device_;
@@ -83,6 +86,11 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   const std::vector<int64_t> &Dims() const;
   const std::vector<int64_t> &Strides() const;
   int64_t StorageOffset() const;
+  bool SharesStorage(const Tensor &other) const {
+    return buffer_ == other.buffer_;
+  }
+  uint64_t Version() const { return buffer_->version.load(); }
+  bool CanCacheCast() const { return !buffer_->mutable_pointer_exposed.load(); }
   std::shared_ptr<Tensor> AsStrided(const std::vector<int64_t> &sizes,
                                     const std::vector<int64_t> &strides,
                                     int64_t storage_offset) const;

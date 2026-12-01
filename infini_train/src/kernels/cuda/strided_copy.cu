@@ -17,23 +17,26 @@ namespace {
 
 template <typename T>
 __global__ void StridedCopyKernel(const T *input, T *output, size_t count,
-                                  StrideLayout layout) {
+                                  StrideLayout layout,
+                                  StrideLayout destination) {
   for (size_t index = blockIdx.x * blockDim.x + threadIdx.x; index < count;
        index += gridDim.x * blockDim.x) {
-    output[index] = input[layout.Offset(index)];
+    output[destination.Offset(index)] = input[layout.Offset(index)];
   }
 }
 }  // namespace
 
-std::shared_ptr<Tensor> StridedCopy(const std::shared_ptr<Tensor> &input) {
+void StridedCopyInto(const std::shared_ptr<Tensor> &input,
+                     const std::shared_ptr<Tensor> &output) {
+  CHECK(input->Dims() == output->Dims() && input->Dtype() == output->Dtype() &&
+        input->GetDevice() == output->GetDevice());
   const auto &dims = input->Dims();
   CHECK_LE(dims.size(), 8) << "CUDA StridedCopy rank exceeds limit";
   const auto device = input->GetDevice();
   core::DeviceGuard guard(device);
-  auto output = std::make_shared<Tensor>(dims, input->Dtype(), device);
   StrideFeedback::Instance().RecordCopy();
   const size_t count = input->NumElements();
-  if (!count) return output;
+  if (!count) return;
   auto layout = LayoutOf(input);
   auto stream = static_cast<core::cuda::CudaStream *>(
                     core::GetDeviceGuardImpl(device.type())->GetStream(device))
@@ -44,10 +47,17 @@ std::shared_ptr<Tensor> StridedCopy(const std::shared_ptr<Tensor> &input) {
       [&]<typename T>() {
         StridedCopyKernel<<<blocks, 256, 0, stream>>>(
             static_cast<const T *>(input->DataPtr()),
-            static_cast<T *>(output->DataPtr()), count, layout);
+            static_cast<T *>(output->DataPtr()), count, layout,
+            LayoutOf(output));
         CUDA_CHECK(cudaGetLastError());
       },
       "CUDA StridedCopy");
+}
+
+std::shared_ptr<Tensor> StridedCopy(const std::shared_ptr<Tensor> &input) {
+  auto output = std::make_shared<Tensor>(input->Dims(), input->Dtype(),
+                                         input->GetDevice());
+  StridedCopyInto(input, output);
   return output;
 }
 }  // namespace infini_train::kernels::cuda
@@ -55,3 +65,6 @@ std::shared_ptr<Tensor> StridedCopy(const std::shared_ptr<Tensor> &input) {
 REGISTER_KERNEL(infini_train::Device::DeviceType::kCUDA, StridedCopy,
                 infini_train::kernels::cuda::StridedCopy)
 REGISTER_STRIDE_AWARE(infini_train::Device::DeviceType::kCUDA, StridedCopy)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kCUDA, StridedCopyInto,
+                infini_train::kernels::cuda::StridedCopyInto)
+REGISTER_STRIDE_AWARE(infini_train::Device::DeviceType::kCUDA, StridedCopyInto)

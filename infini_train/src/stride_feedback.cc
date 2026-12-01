@@ -21,6 +21,7 @@ StrideFeedback &StrideFeedback::Instance() {
   static const bool registered = [] {
     for (auto device : {Device::DeviceType::kCPU, Device::DeviceType::kCUDA}) {
       feedback.RegisterWrites({device, "Fill"}, {0});
+      feedback.RegisterWrites({device, "StridedCopyInto"}, {1});
       feedback.RegisterWrites({device, "AccumulateGrad"}, {2});
       feedback.RegisterWrites({device, "AdamAccumulateGrad"}, {1, 2, 3});
     }

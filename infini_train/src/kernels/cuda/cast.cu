@@ -46,7 +46,8 @@ std::shared_ptr<Tensor> Cast(std::shared_ptr<Tensor> input, DataType dtype) {
       {dtype, input->Dtype()},
       [=]<typename Tdst, typename Tsrc>() {
         auto dst = static_cast<Tdst *>(dst_tensor->DataPtr());
-        auto src = static_cast<const Tsrc *>(input->DataPtr());
+        auto src = static_cast<const Tsrc *>(
+            static_cast<const Tensor &>(*input).DataPtr());
 
         for (size_t offset = 0; offset < num_elements; offset += step) {
           if (!input->IsContiguous()) {

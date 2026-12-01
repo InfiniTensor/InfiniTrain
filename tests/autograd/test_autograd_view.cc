@@ -1,6 +1,9 @@
 #include <cmath>
 
+#include "infini_train/include/autocast.h"
+#include "infini_train/include/nn/functional.h"
 #include "infini_train/include/optimizer.h"
+#include "infini_train/include/stride_feedback.h"
 
 #include "tests/common/test_utils.h"
 #include "tests/tensor/data/view_reference.h"
@@ -74,6 +77,42 @@ TEST_P(AutogradViewTest, UnusedChunkHasZeroGradient) {
   for (size_t index = 0; index < expected.size(); ++index)
     expected[index] = index % 4 >= 2;
   Check(param->grad(), expected);
+}
+
+TEST_P(AutogradViewTest, StackRepeatedSlice) {
+  auto param = Parameter(GetDevice());
+  auto slice = param->Slice(0, 0, 1);
+  auto& feedback = StrideFeedback::Instance();
+  feedback.Reset();
+  auto repeated = slice->RepeatInterleave(2, 0);
+  auto stacked = nn::function::Stack({repeated, repeated}, 0);
+  EXPECT_TRUE(feedback.Summary().empty());
+  EXPECT_EQ(stacked->SharesStorage(*param), param->UseViewPath());
+  auto ones = std::make_shared<Tensor>(stacked->Dims(), DataType::kFLOAT32,
+                                       GetDevice());
+  ones->Fill(1);
+  stacked->Backward(ones);
+  std::vector<float> expected(24, 0);
+  std::fill_n(expected.begin(), 12, 4);
+  Check(param->grad(), expected);
+}
+
+TEST_P(AutogradViewTest, AutocastWeightMutation) {
+  auto param = Parameter(GetDevice());
+  AutocastGuard guard(GetDevice().type(), DataType::kBFLOAT16);
+  auto& feedback = StrideFeedback::Instance();
+  feedback.Reset();
+  auto first = AutocastTensor(param, DataType::kBFLOAT16);
+  auto second = AutocastTensor(param, DataType::kBFLOAT16);
+  const char* cache = std::getenv("INFINI_TRAIN_AUTOCAST_CACHE");
+  EXPECT_EQ(first.get() == second.get(),
+            !cache || std::string_view(cache) != "0");
+  param->Detach()->Fill(3);
+  auto changed = AutocastTensor(param, DataType::kBFLOAT16);
+  EXPECT_NE(first.get(), changed.get());
+  Check(std::make_shared<Tensor>(changed->To(DataType::kFLOAT32)),
+        std::vector<float>(24, 3));
+  EXPECT_TRUE(feedback.Summary().empty());
 }
 
 TEST_P(AutogradViewTest, SharedParameterOptimizers) {

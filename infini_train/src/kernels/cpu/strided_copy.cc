@@ -8,11 +8,14 @@
 #include "infini_train/src/core/runtime/cpu/cpu_dispatch.h"
 
 namespace infini_train::kernels::cpu {
-std::shared_ptr<Tensor> StridedCopy(const std::shared_ptr<Tensor> &input) {
+void StridedCopyInto(const std::shared_ptr<Tensor> &input,
+                     const std::shared_ptr<Tensor> &output) {
+  CHECK(input->Dims() == output->Dims() && input->Dtype() == output->Dtype() &&
+        input->GetDevice() == output->GetDevice());
   StrideFeedback::Instance().RecordCopy();
   const auto &dims = input->Dims();
   const auto &strides = input->Strides();
-  auto output = std::make_shared<Tensor>(dims, input->Dtype(), input->GetDevice());
+  const auto &destination = output->Strides();
   core::cpu::DispatchCpuFunc<INFINI_ALL_NUMERIC_TYPES, INFINI_LOGICAL_TYPES>(
       input->Dtype(), [&]<typename T>() {
         const auto *src = static_cast<const T *>(input->DataPtr());
@@ -20,13 +23,21 @@ std::shared_ptr<Tensor> StridedCopy(const std::shared_ptr<Tensor> &input) {
         for (size_t index = 0; index < output->NumElements(); ++index) {
           size_t remaining = index;
           size_t offset = 0;
+          size_t target = 0;
           for (size_t dim = dims.size(); dim-- > 0;) {
             offset += remaining % dims[dim] * strides[dim];
+            target += remaining % dims[dim] * destination[dim];
             remaining /= dims[dim];
           }
-          dst[index] = src[offset];
+          dst[target] = src[offset];
         }
       }, "CPU StridedCopy");
+}
+
+std::shared_ptr<Tensor> StridedCopy(const std::shared_ptr<Tensor> &input) {
+  auto output = std::make_shared<Tensor>(input->Dims(), input->Dtype(),
+                                         input->GetDevice());
+  StridedCopyInto(input, output);
   return output;
 }
 }  // namespace infini_train::kernels::cpu
@@ -34,3 +45,6 @@ std::shared_ptr<Tensor> StridedCopy(const std::shared_ptr<Tensor> &input) {
 REGISTER_KERNEL(infini_train::Device::DeviceType::kCPU, StridedCopy,
                 infini_train::kernels::cpu::StridedCopy)
 REGISTER_STRIDE_AWARE(infini_train::Device::DeviceType::kCPU, StridedCopy)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kCPU, StridedCopyInto,
+                infini_train::kernels::cpu::StridedCopyInto)
+REGISTER_STRIDE_AWARE(infini_train::Device::DeviceType::kCPU, StridedCopyInto)

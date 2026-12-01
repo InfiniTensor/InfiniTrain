@@ -1,17 +1,21 @@
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <random>
 
+#include "infini_train/include/autocast.h"
+#include "infini_train/include/autograd/function.h"
+
+#include "example/llama3/config.h"
+
 #ifdef USE_CUDA
 #include <cuda_runtime_api.h>
 
-#include "infini_train/include/autocast.h"
 #include "infini_train/include/core/runtime/device_guard.h"
-
-#include "example/llama3/config.h"
 
 #include <cuda_profiler_api.h>
 #endif
@@ -27,6 +31,96 @@
 namespace infini_train::test {
 namespace {
 class ViewTrainingTest : public InfiniTrainTest {};
+TEST_P(ViewTrainingTest, FixedStepDiagnostics) {
+  const auto *destination = std::getenv("S5_DUMP");
+  if (!destination) GTEST_SKIP() << "Set S5_DUMP to a fresh directory";
+  const auto device = GetDevice();
+  const bool large = device.type() != Device::DeviceType::kCPU;
+  auto config = large ? llama3::LLaMA3Config() : gpt2::GPT2Config();
+  config.n_layer = large ? 8 : 1;
+  config.n_embd = large ? 1024 : 8;
+  config.n_head = large ? 16 : 2;
+  config.n_kv_head = large ? 8 : 2;
+  config.ffn_hidden_size = large ? 2816 : 32;
+  config.block_size = large ? 32 : 4;
+  config.vocab_size = config.original_vocab_size = large ? 256 : 16;
+  auto model = std::make_shared<nn::TransformerModel>(config);
+  std::mt19937 engine(1729);
+  std::normal_distribution<float> weights(0, 0.02);
+  for (const auto &[name, param] : model->NamedParameters()) {
+    auto *data = static_cast<float *>(param->DataPtr());
+    for (size_t index = 0; index < param->NumElements(); ++index)
+      data[index] = weights(engine) + (param->Dims().size() == 1 ? 1 : 0);
+  }
+  model->To(device);
+  auto tokens = [&] {
+    Tensor host({2, config.block_size}, DataType::kINT64);
+    std::uniform_int_distribution<int> token(0, config.vocab_size - 1);
+    for (size_t index = 0; index < host.NumElements(); ++index)
+      static_cast<int64_t *>(host.DataPtr())[index] = token(engine);
+    return std::make_shared<Tensor>(host.To(device));
+  };
+  auto inputs = tokens();
+  auto targets = tokens();
+  ASSERT_TRUE(std::filesystem::create_directory(destination));
+  std::ofstream manifest(std::filesystem::path(destination) / "manifest");
+  int step = 0;
+  auto dump = [&](const std::string &name,
+                  const std::shared_ptr<Tensor> &value) {
+    auto host =
+        value->Detach()->Contiguous()->To(DataType::kFLOAT32).To(Device());
+    auto key = std::to_string(step) + "-" + name;
+    std::ofstream file(std::filesystem::path(destination) / key,
+                       std::ios::binary);
+    file.write(static_cast<const char *>(host.DataPtr()),
+               host.NumElements() * sizeof(float));
+    file.close();
+    ASSERT_TRUE(file.good());
+    manifest << key;
+    for (auto dim : host.Dims()) manifest << ' ' << dim;
+    manifest << std::endl;
+    ASSERT_TRUE(manifest.good());
+  };
+  for (const auto &[name, module] : model->NamedModules()) {
+    if (name.ends_with(".attn") || name.ends_with(".mlp") ||
+        name.ends_with(".ln_1") || name.ends_with(".ln_2") ||
+        name.ends_with(".ln_f"))
+      module->RegisterForwardPostHook(
+          [&, name](auto *, const auto &, const auto &out) {
+            if (step) return;
+            dump(name, out.at(0));
+            if (large && name.ends_with(".ln_f")) {
+              out.at(0)->grad_fn()->RegisterBackwardPostHook(
+                  [&](auto *function, const auto &inputs, const auto &outputs) {
+                    dump(function->type() + "-upstream", outputs.at(0));
+                    dump(function->type() + "-input-grad", inputs.at(0));
+                    dump(function->type() + "-weight-grad", inputs.at(1));
+                  });
+            }
+          });
+  }
+  nn::CrossEntropyLoss criterion;
+  optimizers::Adam optimizer(model->Parameters(), 0.002f);
+  for (; step < 5; ++step) {
+    optimizer.ZeroGrad();
+    std::shared_ptr<Tensor> loss;
+    {
+      AutocastGuard guard(device.type(), DataType::kBFLOAT16);
+      if (!std::getenv("S5_BF16")) guard.Disable();
+      auto logits = (*model)({inputs, targets})[0];
+      loss = criterion({logits, targets})[0];
+    }
+    dump("loss", loss);
+    loss->Backward();
+    if (!step) {
+      for (const auto &[name, param] : model->NamedParameters()) {
+        ASSERT_NE(param->grad(), nullptr) << name;
+        dump("grad-" + name, param->grad());
+      }
+    }
+    optimizer.Step();
+  }
+}
 TEST_P(ViewTrainingTest, TinyGPT2) {
   auto config = gpt2::GPT2Config();
   config.n_layer = 1;
@@ -115,6 +209,15 @@ TEST_P(ViewTrainingTest, DISABLED_ProfileTinyLlama) {
   }
   config.block_size = 32;
   config.vocab_size = config.original_vocab_size = 256;
+  if (std::getenv("S5_1B")) {
+    config.n_layer = 4;
+    config.n_embd = 2048;
+    config.n_head = 32;
+    config.n_kv_head = 8;
+    config.ffn_hidden_size = 8192;
+    config.vocab_size = config.original_vocab_size =
+        std::getenv("S5_SMALL_VOCAB") ? 256 : 128256;
+  }
   auto model = std::make_shared<nn::TransformerModel>(config);
   std::mt19937 engine(1729);
   std::normal_distribution<float> weights(0, 0.02);

@@ -20,6 +20,8 @@
 
 namespace infini_train {
 class Tensor;
+std::shared_ptr<Tensor> AutocastTensor(const std::shared_ptr<Tensor> &tensor,
+                                       DataType dtype);
 
 namespace {
 inline std::string_view GetBaseOpName(std::string_view op) {
@@ -161,7 +163,7 @@ struct AutocastContext {
           if (is_floating_point(current_dtype)) {
             DataType target_dtype = get_target_dtype();
             if (current_dtype != target_dtype) {
-              arg = std::make_shared<Tensor>(arg->To(target_dtype));
+              arg = AutocastTensor(arg, target_dtype);
             }
           }
         }

@@ -246,7 +246,12 @@ std::vector<std::shared_ptr<infini_train::Tensor>> CausalSelfAttention::Forward(
   k = k->Transpose(1, 2);
   v = v->Transpose(1, 2);
 
-  if (!use_context_parallel) {
+  const bool grouped = !use_context_parallel && n_rep_ > 1 && q->UseViewPath();
+  if (grouped) {
+    q = q->View({B, KV_local, n_rep_, T, D});
+    k = k->Unsqueeze(2)->Expand({B, KV_local, n_rep_, T, D});
+    v = v->Unsqueeze(2)->Expand({B, KV_local, n_rep_, T, D});
+  } else if (!use_context_parallel) {
     // align n_head in GQA
     k = RepeatKVHeads(k, n_rep_);
     v = RepeatKVHeads(v, n_rep_);
@@ -263,6 +268,7 @@ std::vector<std::shared_ptr<infini_train::Tensor>> CausalSelfAttention::Forward(
     // implementation; the shared helper is only for CP backends.
     auto att = q->Matmul(k->Transpose(-2, -1)) *
                (1.0f / std::sqrt(static_cast<float>(D)));
+    if (grouped) att = att->View({B, H_local, T, T});
     if (mask) {
       att = att->MaskedFill(mask, std::numeric_limits<float>::lowest());
     } else {
@@ -272,7 +278,9 @@ std::vector<std::shared_ptr<infini_train::Tensor>> CausalSelfAttention::Forward(
                             -std::numeric_limits<float>::infinity());
     }
     att = nn::function::Softmax(att, -1);
+    if (grouped) att = att->View({B, KV_local, n_rep_, T, T});
     y = att->Matmul(v);
+    if (grouped) y = y->View({B, H_local, T, D});
   }
   // (B, H_local, T, D) -> Transpose(1, 2) -> (B, T, H_local, D) -> (B, T,
   // C_local)

@@ -229,6 +229,23 @@ std::vector<std::shared_ptr<Tensor>> Split::Backward(
       *std::find_if(blocks.begin(), blocks.end(),
                     [](const auto& grad) { return grad != nullptr; });
   const auto device = first->GetDevice();
+  if (first->UseViewPath()) {
+    int64_t consumed = 0;
+    bool adjacent = true;
+    for (const auto &block : blocks) {
+      if (!block || !first->SharesStorage(*block) ||
+          first->Strides() != block->Strides() ||
+          block->StorageOffset() - first->StorageOffset() !=
+              consumed * first->Strides()[dim_]) {
+        adjacent = false;
+        break;
+      }
+      consumed += block->Dims()[dim_];
+    }
+    if (adjacent)
+      return {first->AsStrided(input_dims_, first->Strides(),
+                               first->StorageOffset())};
+  }
   if (!input_dims_[dim_])
     return {std::make_shared<Tensor>(input_dims_, first->Dtype(), device)};
   for (int64_t index = 0; index < blocks.size(); ++index) {
@@ -248,6 +265,29 @@ std::vector<std::shared_ptr<Tensor>> Stack::Forward(
   CHECK_GE(input_tensors.size(), 2);
   const auto device = input_tensors[0]->GetDevice().type();
 
+  const auto &first = input_tensors.front();
+  if (first->UseViewPath()) {
+    auto dims = first->Dims(), strides = first->Strides();
+    const int64_t axis =
+        dim_ < 0 ? dim_ + static_cast<int64_t>(dims.size()) + 1 : dim_;
+    CHECK_GE(axis, 0);
+    CHECK_LE(axis, dims.size());
+    const auto gap = input_tensors[1]->StorageOffset() - first->StorageOffset();
+    bool affine = gap >= 0;
+    auto previous = first;
+    for (size_t index = 1; affine && index < input_tensors.size(); ++index) {
+      const auto &next = input_tensors[index];
+      affine = first->SharesStorage(*next) && dims == next->Dims() &&
+               strides == next->Strides() &&
+               next->StorageOffset() - previous->StorageOffset() == gap;
+      previous = next;
+    }
+    if (affine) {
+      dims.insert(dims.begin() + axis, input_tensors.size());
+      strides.insert(strides.begin() + axis, gap);
+      return {first->AsStrided(dims, strides, first->StorageOffset())};
+    }
+  }
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
       {device, "StackForward"}, input_tensors, dim_)};
 }
@@ -264,6 +304,18 @@ std::vector<std::shared_ptr<Tensor>> Stack::Backward(
   const auto &grad_output = grad_outputs[0];
 
   auto device = grad_output->GetDevice().type();
+  if (grad_output->UseViewPath()) {
+    const auto rank = static_cast<int64_t>(grad_output->Dims().size());
+    const auto axis = dim_ < 0 ? dim_ + rank : dim_;
+    auto strides = grad_output->Strides();
+    const auto gap = strides.at(axis);
+    strides.erase(strides.begin() + axis);
+    TensorList grads;
+    for (int64_t index = 0; index < grad_output->Dims()[axis]; ++index)
+      grads.push_back(grad_output->AsStrided(
+          input_dims_, strides, grad_output->StorageOffset() + index * gap));
+    return grads;
+  }
   return {Dispatcher::Instance().Call<std::vector<std::shared_ptr<Tensor>>>(
       {device, "StackBackward"}, input_dims_, dim_, grad_output)};
 }
@@ -344,6 +396,18 @@ std::vector<std::shared_ptr<Tensor>> Slice::Backward(
   const auto &grad_output = grad_outputs[0];
 
   auto device = input->GetDevice().type();
+  if (input->UseViewPath()) {
+    if (input->Dims() == grad_output->Dims()) return {grad_output->Detach()};
+    auto result = std::make_shared<Tensor>(input->Dims(), grad_output->Dtype(),
+                                           input->GetDevice());
+    if (result->NumElements()) result->Fill(0);
+    if (grad_output->NumElements()) {
+      auto target = result->Slice(starts_, ends_, steps_);
+      Dispatcher::Instance().Call<void>({device, "StridedCopyInto"},
+                                        grad_output, target);
+    }
+    return {result};
+  }
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
       {device, "SliceBackward"}, grad_output, input, starts_, ends_, steps_)};
 }
