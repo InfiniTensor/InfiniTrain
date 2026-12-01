@@ -31,6 +31,54 @@
 namespace infini_train::test {
 namespace {
 class ViewTrainingTest : public InfiniTrainTest {};
+TEST_P(ViewTrainingTest, GroupedMatmulAndStridedSum) {
+  auto device = GetDevice();
+  if (device.type() != Device::DeviceType::kCUDA) GTEST_SKIP();
+  using Shape = std::vector<int64_t>;
+  auto parameter = [&](Shape shape) {
+    Tensor host(shape, DataType::kFLOAT32);
+    for (size_t index = 0; index < host.NumElements(); ++index)
+      static_cast<float *>(host.DataPtr())[index] =
+          (int(index % 17) - 7) * 0.25f;
+    auto tensor = std::make_shared<Tensor>(host.To(device));
+    tensor->set_requires_grad(true);
+    return tensor;
+  };
+  for (int groups : {1, 3})
+    for (int repeats : {1, 2, 4}) {
+      const int heads = groups * repeats;
+      auto run = [&](bool grouped) {
+        auto query = parameter({2, heads, 2, 4}),
+             key = parameter({2, groups, 3, 4});
+        auto output =
+            grouped ? query->View({2, groups, repeats, 2, 4})
+                          ->Matmul(key->Unsqueeze(2)
+                                       ->Expand({2, groups, repeats, 3, 4})
+                                       ->Transpose(-2, -1))
+                          ->Reshape({2, heads, 2, 3})
+                    : query->Matmul(
+                          key->RepeatInterleave(repeats, 1)->Transpose(-2, -1));
+        output->Backward(parameter({2, heads, 2, 3}));
+        std::vector<std::vector<float>> values;
+        for (auto tensor : {output, query->grad(), key->grad()}) {
+          auto host = tensor->Detach()->Contiguous()->To(Device());
+          auto data = static_cast<const float *>(host.DataPtr());
+          values.emplace_back(data, data + host.NumElements());
+        }
+        return values;
+      };
+      EXPECT_EQ(run(false), run(true));
+    }
+  auto input = parameter({2, 3, 4})->Transpose(0, 1);
+  auto expected = input->Contiguous()->Sum(1, false)->To(Device());
+  auto &feedback = StrideFeedback::Instance();
+  feedback.Reset();
+  auto actual = input->Sum(1, false)->To(Device());
+  EXPECT_EQ(feedback.Copies(), 0u);
+  for (size_t index = 0; index < expected.NumElements(); ++index)
+    EXPECT_EQ(static_cast<const float *>(actual.DataPtr())[index],
+              static_cast<const float *>(expected.DataPtr())[index]);
+}
 TEST_P(ViewTrainingTest, FixedStepDiagnostics) {
   const auto *destination = std::getenv("S5_DUMP");
   if (!destination) GTEST_SKIP() << "Set S5_DUMP to a fresh directory";

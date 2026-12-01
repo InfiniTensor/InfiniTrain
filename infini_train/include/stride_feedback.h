@@ -13,6 +13,7 @@
 #include "infini_train/include/device.h"
 
 namespace infini_train {
+class Tensor;
 class StrideFeedback {
  public:
   using Key = std::pair<Device::DeviceType, std::string>;
@@ -27,10 +28,16 @@ class StrideFeedback {
                       const std::vector<int64_t> &strides);
   std::string Summary() const;
   void Reset();
-  void RecordCopy() { ++copies_; }
+  void RecordCopy(const Tensor &input) {
+    ++copies_;
+    if (trace_copies_) TraceCopy(input);
+  }
   size_t Copies() const { return copies_.load(); }
 
  private:
+  StrideFeedback();
+  void TraceCopy(const Tensor &input);
+  const bool trace_copies_;
   mutable std::mutex mutex_;
   std::atomic<size_t> copies_{0};
   std::set<Key> aware_;

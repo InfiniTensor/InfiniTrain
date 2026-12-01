@@ -13,14 +13,22 @@ struct StrideLayout {
   int64_t sizes[8];
   int64_t strides[8];
 
+  template <typename Index>
+  __device__ size_t PhysicalOffset(Index index) const {
+    size_t offset = 0;
+    for (int axis = rank - 1; axis > 0; --axis) {
+      const Index size = static_cast<Index>(sizes[axis]);
+      offset += index % size * strides[axis];
+      index /= size;
+    }
+    return offset + index * strides[0];
+  }
+
+  bool small;
   __device__ size_t Offset(size_t index) const {
     if (!rank) return index;
-    size_t offset = 0;
-    for (int axis = rank - 1; axis >= 0; --axis) {
-      offset += index % sizes[axis] * strides[axis];
-      index /= sizes[axis];
-    }
-    return offset;
+    return small ? PhysicalOffset(static_cast<uint32_t>(index))
+                 : PhysicalOffset(index);
   }
 };
 
@@ -29,10 +37,21 @@ inline StrideLayout LayoutOf(const std::shared_ptr<Tensor> &tensor) {
   if (!tensor || tensor->IsContiguous()) return layout;
   const auto &dims = tensor->Dims();
   CHECK_LE(dims.size(), 8);
-  layout.rank = static_cast<int>(dims.size());
-  std::copy(dims.begin(), dims.end(), layout.sizes);
+  layout.small = tensor->NumElements() <= INT32_MAX;
   const auto &strides = tensor->Strides();
-  std::copy(strides.begin(), strides.end(), layout.strides);
+  for (size_t axis = 0; axis < dims.size(); ++axis) {
+    if (dims[axis] == 1) continue;
+    const int previous = layout.rank - 1;
+    if (previous >= 0 && dims[axis] &&
+        layout.strides[previous] / dims[axis] == strides[axis] &&
+        layout.strides[previous] % dims[axis] == 0) {
+      layout.sizes[previous] *= dims[axis];
+      layout.strides[previous] = strides[axis];
+    } else {
+      layout.sizes[layout.rank] = dims[axis];
+      layout.strides[layout.rank++] = strides[axis];
+    }
+  }
   return layout;
 }
 

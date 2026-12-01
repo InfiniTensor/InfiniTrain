@@ -12,7 +12,7 @@ void StridedCopyInto(const std::shared_ptr<Tensor> &input,
                      const std::shared_ptr<Tensor> &output) {
   CHECK(input->Dims() == output->Dims() && input->Dtype() == output->Dtype() &&
         input->GetDevice() == output->GetDevice());
-  StrideFeedback::Instance().RecordCopy();
+  StrideFeedback::Instance().RecordCopy(*input);
   const auto &dims = input->Dims();
   const auto &strides = input->Strides();
   const auto &destination = output->Strides();

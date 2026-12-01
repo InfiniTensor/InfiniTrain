@@ -1,5 +1,6 @@
 #include <cstddef>
 
+#include <cub/block/block_reduce.cuh>
 #include <cub/warp/warp_reduce.cuh>
 
 #include "infini_train/include/common/common.h"
@@ -172,7 +173,7 @@ template <typename T, int VecSize, typename FuncA, typename FuncB>
 __global__ void BinaryBackwardKernelNoBroadcastVectorized(
     T *__restrict__ outA, T *__restrict__ outB, FuncA fn_a, FuncB fn_b,
     size_t numel, const T *__restrict__ grad_out, const T *__restrict__ inA,
-    const T *__restrict__ inB) {
+    const T *__restrict__ inB, StrideLayout layout) {
   using VecT = aligned_vector<T, VecSize>;
   const size_t num_vecs = numel / VecSize;
   const size_t grid_stride = static_cast<size_t>(gridDim.x) * blockDim.x;
@@ -182,7 +183,8 @@ __global__ void BinaryBackwardKernelNoBroadcastVectorized(
     const size_t base = vid * VecSize;
 
     // 128-bit vectorized loads
-    VecT g_vec = *reinterpret_cast<const VecT *>(&grad_out[base]);
+    VecT g_vec =
+        *reinterpret_cast<const VecT *>(&grad_out[layout.Offset(base)]);
     VecT a_vec, b_vec;
     if (inA) {
       a_vec = *reinterpret_cast<const VecT *>(&inA[base]);
@@ -575,6 +577,37 @@ void BinaryBackwardBhistLaunch(FuncA fn_a, FuncB fn_b, T *outA, T *outB,
   CUDA_CHECK(cudaFreeAsync(work, stream));
 }
 
+template <bool Row, typename FuncA, typename FuncB>
+__global__ void BinaryBackwardKernelReduceAxis(float *output_a, float *output_b,
+                                               FuncA fn_a, FuncB fn_b,
+                                               BroadcastMeta meta, size_t width,
+                                               size_t rows, const float *grad,
+                                               const float *left,
+                                               const float *right) {
+  const size_t target =
+      Row ? blockIdx.x
+          : static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (target >= (Row ? rows : width)) return;
+  const float rhs = right ? right[meta.right.Offset(target)] : 0.0f;
+  float sum = 0.0f;
+  for (size_t pos = Row ? threadIdx.x : 0; pos < (Row ? width : rows);
+       pos += Row ? blockDim.x : 1) {
+    const size_t index = Row ? target * width + pos : pos * width + target;
+    const float lhs = left ? left[meta.left.Offset(index)] : 0.0f;
+    const float upstream = grad[meta.grad.Offset(index)];
+    output_a[index] = upstream * fn_a(lhs, rhs);
+    sum += upstream * fn_b(lhs, rhs);
+  }
+  if constexpr (Row) {
+    using Reduce = cub::BlockReduce<float, 128>;
+    __shared__ typename Reduce::TempStorage storage;
+    sum = Reduce(storage).Sum(sum);
+    if (threadIdx.x == 0) output_b[target] = sum;
+  } else {
+    output_b[target] = sum;
+  }
+}
+
 // Backward kernel for binary operators
 // TODO(lzm): determining and passing b_is_broadcasted from the caller; optimize
 // further
@@ -791,12 +824,8 @@ void LaunchBackward(FuncA fun_a, FuncB fun_b,
   const auto &out_dims = grad_output->Dims();
   const size_t num_elements = grad_output->NumElements();
 
-  // Fast path: no broadcast, contiguous — skip cudaMalloc/Memcpy/CalcOffset.
-  // The IsContiguous() guard ensures non-contiguous grad_output falls back to
-  // the broadcast path, keeping the fast path correct when non-contiguous
-  // support is added later.
+  const auto grad_layout = LayoutOf(grad_output);
   if (ShapesEqual(a_dims, b_dims) && ShapesEqual(a_dims, out_dims) &&
-      grad_output->IsContiguous() &&
       ((!inputs || inputs->IsContiguous()) && ...)) {
     auto extract_ptrs = [](const auto &...ts) {
       return std::make_tuple(
@@ -808,6 +837,12 @@ void LaunchBackward(FuncA fun_a, FuncB fun_b,
     // Use vectorized kernel if all pointers are 16-byte aligned and numel is
     // large enough
     const bool can_vectorize =
+        (!grad_layout.rank ||
+         (grad_layout.strides[grad_layout.rank - 1] == 1 &&
+          grad_layout.sizes[grad_layout.rank - 1] % VecSize == 0 &&
+          std::all_of(grad_layout.strides,
+                      grad_layout.strides + grad_layout.rank - 1,
+                      [](int64_t stride) { return stride % VecSize == 0; }))) &&
         (num_elements >= static_cast<size_t>(VecSize)) &&
         (reinterpret_cast<uintptr_t>(output_a_ptr) % (sizeof(T) * VecSize) ==
          0) &&
@@ -830,16 +865,17 @@ void LaunchBackward(FuncA fun_a, FuncB fun_b,
       BinaryBackwardKernelNoBroadcastVectorized<T, VecSize>
           <<<grid_dims, block_dims, 0, stream>>>(
               output_a_ptr, output_b_ptr, fun_a, fun_b, num_elements,
-              grad_output_ptr, input_a_ptr, input_b_ptr);
-    } else {
+              grad_output_ptr, input_a_ptr, input_b_ptr, grad_layout);
+      return;
+    } else if (!grad_layout.rank) {
       dim3 block_dims = ChooseBlockDims(num_elements);
       dim3 grid_dims(std::min(CEIL_DIV(num_elements, block_dims.x),
                               static_cast<size_t>(65535)));
       BinaryBackwardKernelNoBroadcastFast<<<grid_dims, block_dims, 0, stream>>>(
           output_a_ptr, output_b_ptr, fun_a, fun_b, num_elements,
           grad_output_ptr, input_a_ptr, input_b_ptr);
+      return;
     }
-    return;
   }
 
   // Broadcast path: pass strides/shapes by value via kernel parameter memory.
@@ -850,7 +886,7 @@ void LaunchBackward(FuncA fun_a, FuncB fun_b,
   auto [left, right] = std::make_tuple(inputs...);
   meta.left = LayoutOf(left);
   meta.right = LayoutOf(right);
-  meta.grad = LayoutOf(grad_output);
+  meta.grad = grad_layout;
   if (ShapesEqual(a_dims, b_dims) && ShapesEqual(a_dims, out_dims)) {
     LaunchKernel<T>(
         [&](dim3 grid, dim3 block, size_t, auto... ptrs) {
@@ -863,6 +899,27 @@ void LaunchBackward(FuncA fun_a, FuncB fun_b,
   }
 
   if constexpr (std::is_same_v<T, float>) {
+    if (a_dims == out_dims && num_elements && !out_dims.empty()) {
+      const size_t width = out_dims.back(), rows = num_elements / width;
+      const auto lhs = left ? static_cast<const T *>(left->DataPtr()) : nullptr;
+      const auto rhs =
+          right ? static_cast<const T *>(right->DataPtr()) : nullptr;
+      if (b_dims.size() == 1 && b_dims.back() == width && rows <= 256) {
+        BinaryBackwardKernelReduceAxis<false>
+            <<<CEIL_DIV(width, 128), 128, 0, stream>>>(
+                output_a_ptr, output_b_ptr, fun_a, fun_b, meta, width, rows,
+                grad_output_ptr, lhs, rhs);
+        return;
+      }
+      if (b_dims.size() == out_dims.size() && b_dims.back() == 1 &&
+          std::equal(b_dims.begin(), b_dims.end() - 1, out_dims.begin()) &&
+          rows <= INT32_MAX) {
+        BinaryBackwardKernelReduceAxis<true><<<rows, 128, 0, stream>>>(
+            output_a_ptr, output_b_ptr, fun_a, fun_b, meta, width, rows,
+            grad_output_ptr, lhs, rhs);
+        return;
+      }
+    }
     LaunchKernel<T>(
         [=](dim3 grid, dim3 block, size_t /*offset*/, auto... ptrs) {
           const int block_threads = static_cast<int>(block.x);

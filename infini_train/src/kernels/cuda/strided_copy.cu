@@ -34,7 +34,7 @@ void StridedCopyInto(const std::shared_ptr<Tensor> &input,
   CHECK_LE(dims.size(), 8) << "CUDA StridedCopy rank exceeds limit";
   const auto device = input->GetDevice();
   core::DeviceGuard guard(device);
-  StrideFeedback::Instance().RecordCopy();
+  StrideFeedback::Instance().RecordCopy(*input);
   const size_t count = input->NumElements();
   if (!count) return;
   auto layout = LayoutOf(input);

@@ -9,6 +9,7 @@
 
 #include "infini_train/src/core/runtime/cuda/cuda_dispatch.h"
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
+#include "infini_train/src/kernels/cuda/common/stride.cuh"
 
 namespace infini_train::kernels::cuda {
 namespace {
@@ -59,7 +60,8 @@ struct IdentityFinalize {
 template <typename T, typename ReduceFunc, typename FinalizeOp, int BLOCK_SIZE>
 __global__ void GenericReduceKernel(const T *input, T *output, int64_t N,
                                     int64_t H, int64_t W,
-                                    FinalizeOp finalize_op) {
+                                    FinalizeOp finalize_op,
+                                    StrideLayout layout) {
   using BlockReduce = cub::BlockReduce<T, BLOCK_SIZE>;
   __shared__ typename BlockReduce::TempStorage temp_storage;
 
@@ -73,8 +75,8 @@ __global__ void GenericReduceKernel(const T *input, T *output, int64_t N,
 
   T acc = CubOp<T, ReduceFunc>::Init();
   for (int64_t h = threadIdx.x; h < H; h += blockDim.x) {
-    int input_idx = (n * H + h) * W + w;
-    acc = CubOp<T, ReduceFunc>::Reduce(acc, input[input_idx]);
+    int64_t input_idx = (n * H + h) * W + w;
+    acc = CubOp<T, ReduceFunc>::Reduce(acc, input[layout.Offset(input_idx)]);
   }
 
   T reduced = BlockReduce(temp_storage).Reduce(acc, CubOp<T, ReduceFunc>::Op());
@@ -167,7 +169,8 @@ std::shared_ptr<Tensor> ReduceOpForward(const std::shared_ptr<Tensor> &input,
         GenericReduceKernel<T, ReduceFunc, FinalizeOp<T>, BLOCK_SIZE>
             <<<num_blocks, threads_per_block, 0, cuda_stream>>>(
                 static_cast<const T *>(input->DataPtr()),
-                static_cast<T *>(output->DataPtr()), N, H, W, FinalizeOp<T>{});
+                static_cast<T *>(output->DataPtr()), N, H, W, FinalizeOp<T>{},
+                LayoutOf(input));
       },
       "CUDA ReductionForward");
   return output;
@@ -280,6 +283,7 @@ std::shared_ptr<Tensor> MinBackward(const std::shared_ptr<Tensor> &grad_output,
 
 REGISTER_CUDA_REDUCTION_KERNEL(MeanForward)
 REGISTER_CUDA_REDUCTION_KERNEL(SumForward)
+REGISTER_STRIDE_AWARE(infini_train::Device::DeviceType::kCUDA, SumForward)
 REGISTER_CUDA_REDUCTION_KERNEL(MaxForward)
 REGISTER_CUDA_REDUCTION_KERNEL(MinForward)
 REGISTER_CUDA_REDUCTION_KERNEL(MeanBackward)

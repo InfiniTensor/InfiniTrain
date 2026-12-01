@@ -50,6 +50,8 @@ inline MatrixOperand Matrix(const char *kernel, std::shared_ptr<Tensor> tensor,
  * Arguments are passed by value to match Dispatcher function erasure reliably.
  */
 void Gemm(Device device, GemmParams p);
+void BatchGemm(Device device, const MatrixOperand &left,
+               const MatrixOperand &right, GemmParams params);
 
 /**
  * Parameter bundle for a single SGEMV call (fp32 only):

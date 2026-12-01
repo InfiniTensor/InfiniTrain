@@ -12,33 +12,6 @@
 #include "infini_train/src/kernels/cuda/common/gemm.cuh"
 
 namespace infini_train::kernels::cuda {
-namespace {
-void BatchGemm(Device device, const MatrixOperand &left,
-               const MatrixOperand &right, GemmParams params) {
-  const auto &shape = left.tensor->Dims();
-  if (shape.size() != 5 || params.batch_count <= 1) return Gemm(device, params);
-  const auto &ls = left.tensor->Strides(), &rs = right.tensor->Strides();
-  const auto input_width = kDataTypeToSize.at(params.input_dtype);
-  const auto output_width = kDataTypeToSize.at(params.output_dtype);
-  const auto output_stride = params.stride_c;
-  const auto base = params;
-  params.batch_count = shape[2];
-  if (params.batch_count == 1)
-    params.stride_a = params.stride_b = params.stride_c = 0;
-  for (int64_t batch = 0; batch < shape[0]; ++batch) {
-    for (int64_t head = 0; head < shape[1]; ++head) {
-      params.A = static_cast<const char *>(base.A) +
-                 (batch * ls[0] + head * ls[1]) * input_width;
-      params.B = static_cast<const char *>(base.B) +
-                 (batch * rs[0] + head * rs[1]) * input_width;
-      params.C = static_cast<char *>(base.C) + (batch * shape[1] + head) *
-                                                   shape[2] * output_stride *
-                                                   output_width;
-      Gemm(device, params);
-    }
-  }
-}
-}  // namespace
 
 std::shared_ptr<Tensor> MatmulForward(const std::shared_ptr<Tensor> &input,
                                       const std::shared_ptr<Tensor> &other) {

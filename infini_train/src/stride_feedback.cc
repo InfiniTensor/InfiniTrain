@@ -1,11 +1,17 @@
 #include "infini_train/include/stride_feedback.h"
 
 #include <cstdlib>
+#if defined(__APPLE__) || defined(__linux__)
+#include <dlfcn.h>
+
+#include <execinfo.h>
+#endif
 #include <sstream>
 #include <string_view>
 
 #include "glog/logging.h"
 
+#include "infini_train/include/tensor.h"
 #include "infini_train/include/utils/string_utils.h"
 
 namespace infini_train {
@@ -15,6 +21,30 @@ bool Enabled(const char *name) {
   return value && std::string_view(value) == "1";
 }
 }  // namespace
+
+StrideFeedback::StrideFeedback()
+    : trace_copies_(Enabled("INFINI_TRAIN_COPY_TRACE")) {}
+
+void StrideFeedback::TraceCopy(const Tensor &input) {
+  std::ostringstream site;
+  site << "copy_trace dims=" << utils::DimsToString(input.Dims())
+       << " strides=" << utils::DimsToString(input.Strides());
+#if defined(__APPLE__) || defined(__linux__)
+  void *frames[32];
+  const int count = backtrace(frames, 32);
+  for (int index = 1; index < count; ++index) {
+    Dl_info info{};
+    if (dladdr(frames[index], &info)) {
+      site << ' ' << info.dli_fname << "+0x" << std::hex
+           << reinterpret_cast<uintptr_t>(frames[index]) -
+                  reinterpret_cast<uintptr_t>(info.dli_fbase) - 1
+           << std::dec;
+    }
+  }
+#endif
+  std::lock_guard lock(mutex_);
+  ++stats_[site.str()].first;
+}
 
 StrideFeedback &StrideFeedback::Instance() {
   static StrideFeedback feedback;
