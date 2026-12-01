@@ -31,7 +31,13 @@ const Tensor *FirstNonContiguous(const Arg &) {
   return nullptr;
 }
 
+int64_t FlattenedStride(const Tensor &tensor, int end,
+                        int64_t singleton_stride);
+TensorPtr PrepareNormRows(const char *name, const TensorPtr &tensor,
+                          int64_t &row_stride);
 TensorPtr Copy(const Tensor &tensor);
+TensorPtr MaterializeInKernel(const std::string &name, const TensorPtr &tensor,
+                              const std::string &reason);
 TensorPtr Prepare(const TensorPtr &tensor);
 TensorList Prepare(const TensorList &tensors);
 template <typename Arg>
@@ -109,13 +115,12 @@ class Dispatcher {
   RetT Call(const KeyT &key, const ArgsT &...args) const {
     const Tensor *first = nullptr;
     if (((first = stride::FirstNonContiguous(args)) || ...) &&
-        !StrideFeedback::Instance().IsStrideAware(key.second)) {
+        !StrideFeedback::Instance().IsStrideAware(key)) {
       if constexpr (std::is_void_v<RetT>) {
         size_t index = 0;
         auto validate = [&](const auto& arg) {
           const auto* tensor = stride::FirstNonContiguous(arg);
-          if (tensor &&
-              StrideFeedback::Instance().MayWrite(key.second, index)) {
+          if (tensor && StrideFeedback::Instance().MayWrite(key, index)) {
             stride::Report(key.second, *tensor, true);
           }
           ++index;

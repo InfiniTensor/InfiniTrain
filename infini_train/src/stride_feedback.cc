@@ -19,38 +19,39 @@ bool Enabled(const char *name) {
 StrideFeedback &StrideFeedback::Instance() {
   static StrideFeedback feedback;
   static const bool registered = [] {
-    feedback.RegisterWrites("Fill", {0});
-    feedback.RegisterWrites("AccumulateGrad", {2});
-    feedback.RegisterWrites("AdamAccumulateGrad", {1, 2, 3});
+    for (auto device : {Device::DeviceType::kCPU, Device::DeviceType::kCUDA}) {
+      feedback.RegisterWrites({device, "Fill"}, {0});
+      feedback.RegisterWrites({device, "AccumulateGrad"}, {2});
+      feedback.RegisterWrites({device, "AdamAccumulateGrad"}, {1, 2, 3});
+    }
     return true;
   }();
   return feedback;
 }
 
-void StrideFeedback::RegisterWrites(const std::string& name,
-                                    std::set<size_t> indices) {
+void StrideFeedback::RegisterWrites(const Key &key, std::set<size_t> indices) {
   std::lock_guard lock(mutex_);
-  writes_[name] = std::move(indices);
+  writes_[key] = std::move(indices);
 }
 
-bool StrideFeedback::MayWrite(const std::string& name, size_t index) const {
+bool StrideFeedback::MayWrite(const Key &key, size_t index) const {
   std::lock_guard lock(mutex_);
-  const auto it = writes_.find(name);
+  const auto it = writes_.find(key);
   return it == writes_.end() || it->second.contains(index);
 }
 
-void StrideFeedback::RegisterStrideAware(const std::string &name) {
+void StrideFeedback::RegisterStrideAware(const Key &key) {
   std::lock_guard lock(mutex_);
-  aware_.insert(name);
+  aware_.insert(key);
 }
 
 bool StrideFeedback::ForceContiguous() {
   return Enabled("INFINI_TRAIN_FORCE_CONTIGUOUS");
 }
 
-bool StrideFeedback::IsStrideAware(const std::string &name) const {
+bool StrideFeedback::IsStrideAware(const Key &key) const {
   std::lock_guard lock(mutex_);
-  return !ForceContiguous() && aware_.contains(name);
+  return !ForceContiguous() && aware_.contains(key);
 }
 
 void StrideFeedback::RecordFallback(const std::string &name,

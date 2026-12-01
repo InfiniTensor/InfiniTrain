@@ -52,31 +52,32 @@ std::shared_ptr<Tensor> MatmulForward(const std::shared_ptr<Tensor> &input,
   // B = input.T[*, k, m]
   // NOTE(zbl): the last cublasGemmAlgo_t param has no effect on GPU arch >=
   // sm_80(Ampere)
-  CHECK(input->IsContiguous()) << __func__;
-  CHECK(other->IsContiguous()) << __func__;
+  auto operand_a = Matrix(__func__, other, false);
+  auto operand_b = Matrix(__func__, input, false);
   CHECK(output->IsContiguous()) << __func__;
-  Dispatcher::Instance().Call<void>({device.type(), "Gemm"}, device,
-                                    GemmParams{
-                                        .trans_a = GemmTranspose::kNoTranspose,
-                                        .trans_b = GemmTranspose::kNoTranspose,
-                                        .m = static_cast<int>(n),
-                                        .n = static_cast<int>(m),
-                                        .k = static_cast<int>(k),
-                                        .A = other->DataPtr(),
-                                        .lda = static_cast<int>(n),
-                                        .B = input->DataPtr(),
-                                        .ldb = static_cast<int>(k),
-                                        .C = output->DataPtr(),
-                                        .ldc = static_cast<int>(n),
-                                        .alpha = 1.0f,
-                                        .beta = 0.0f,
-                                        .batch_count = static_cast<int>(bs),
-                                        .stride_a = bs > 1 ? n * k : 0,
-                                        .stride_b = bs > 1 ? k * m : 0,
-                                        .stride_c = bs > 1 ? m * n : 0,
-                                        .input_dtype = dtype,
-                                        .output_dtype = dtype,
-                                    });
+  Dispatcher::Instance().Call<void>(
+      {device.type(), "Gemm"}, device,
+      GemmParams{
+          .trans_a = operand_a.Op(false),
+          .trans_b = operand_b.Op(false),
+          .m = static_cast<int>(n),
+          .n = static_cast<int>(m),
+          .k = static_cast<int>(k),
+          .A = operand_a.tensor->DataPtr(),
+          .lda = operand_a.ld,
+          .B = operand_b.tensor->DataPtr(),
+          .ldb = operand_b.ld,
+          .C = output->DataPtr(),
+          .ldc = static_cast<int>(n),
+          .alpha = 1.0f,
+          .beta = 0.0f,
+          .batch_count = static_cast<int>(bs),
+          .stride_a = bs > 1 ? operand_a.batch_stride : 0,
+          .stride_b = bs > 1 ? operand_b.batch_stride : 0,
+          .stride_c = bs > 1 ? m * n : 0,
+          .input_dtype = dtype,
+          .output_dtype = dtype,
+      });
 
   return output;
 }
@@ -134,31 +135,32 @@ std::shared_ptr<Tensor> MatmulBackwardInput(
   // C = A.T * B ==> grad_input.T[*, k, m] = other[*, k, n] * grad_output.T[*,
   // n, m] C = grad_input.T[*, k, m] A = other.T[*, n, k] B = grad_output.T[*,
   // n, m]
-  CHECK(other->IsContiguous()) << __func__;
-  CHECK(grad_output_promoted->IsContiguous()) << __func__;
+  auto operand_a = Matrix(__func__, other, false);
+  auto operand_b = Matrix(__func__, grad_output_promoted, false);
   CHECK(grad_input->IsContiguous()) << __func__;
-  Dispatcher::Instance().Call<void>({device.type(), "Gemm"}, device,
-                                    GemmParams{
-                                        .trans_a = GemmTranspose::kTranspose,
-                                        .trans_b = GemmTranspose::kNoTranspose,
-                                        .m = static_cast<int>(k),
-                                        .n = static_cast<int>(m),
-                                        .k = static_cast<int>(n),
-                                        .A = other->DataPtr(),
-                                        .lda = static_cast<int>(n),
-                                        .B = grad_output_promoted->DataPtr(),
-                                        .ldb = static_cast<int>(n),
-                                        .C = grad_input->DataPtr(),
-                                        .ldc = static_cast<int>(k),
-                                        .alpha = 1.0f,
-                                        .beta = 0.0f,
-                                        .batch_count = static_cast<int>(bs),
-                                        .stride_a = bs > 1 ? k * n : 0,
-                                        .stride_b = bs > 1 ? n * m : 0,
-                                        .stride_c = bs > 1 ? m * k : 0,
-                                        .input_dtype = compute_dtype,
-                                        .output_dtype = output_dtype,
-                                    });
+  Dispatcher::Instance().Call<void>(
+      {device.type(), "Gemm"}, device,
+      GemmParams{
+          .trans_a = operand_a.Op(true),
+          .trans_b = operand_b.Op(false),
+          .m = static_cast<int>(k),
+          .n = static_cast<int>(m),
+          .k = static_cast<int>(n),
+          .A = operand_a.tensor->DataPtr(),
+          .lda = operand_a.ld,
+          .B = operand_b.tensor->DataPtr(),
+          .ldb = operand_b.ld,
+          .C = grad_input->DataPtr(),
+          .ldc = static_cast<int>(k),
+          .alpha = 1.0f,
+          .beta = 0.0f,
+          .batch_count = static_cast<int>(bs),
+          .stride_a = bs > 1 ? operand_a.batch_stride : 0,
+          .stride_b = bs > 1 ? operand_b.batch_stride : 0,
+          .stride_c = bs > 1 ? m * k : 0,
+          .input_dtype = compute_dtype,
+          .output_dtype = output_dtype,
+      });
 
   return grad_input;
 }
@@ -215,39 +217,41 @@ std::shared_ptr<Tensor> MatmulBackwardOther(
   // C = A * B.T ==> grad_other.T[*, n, k] = grad_output.T[*, n, m] * input[*,
   // m, k] C = grad_other.T[*, n, k] A = grad_output.T[*, n, m] B = input.T[*,
   // k, m]
-  CHECK(input1->IsContiguous()) << __func__;
-  CHECK(grad_output_promoted->IsContiguous()) << __func__;
+  auto operand_a = Matrix(__func__, grad_output_promoted, false);
+  auto operand_b = Matrix(__func__, input1, false);
   CHECK(grad_other->IsContiguous()) << __func__;
-  Dispatcher::Instance().Call<void>({device.type(), "Gemm"}, device,
-                                    GemmParams{
-                                        .trans_a = GemmTranspose::kNoTranspose,
-                                        .trans_b = GemmTranspose::kTranspose,
-                                        .m = static_cast<int>(n),
-                                        .n = static_cast<int>(k),
-                                        .k = static_cast<int>(m),
-                                        .A = grad_output_promoted->DataPtr(),
-                                        .lda = static_cast<int>(n),
-                                        .B = input1->DataPtr(),
-                                        .ldb = static_cast<int>(k),
-                                        .C = grad_other->DataPtr(),
-                                        .ldc = static_cast<int>(n),
-                                        .alpha = 1.0f,
-                                        .beta = 0.0f,
-                                        .batch_count = static_cast<int>(bs),
-                                        .stride_a = bs > 1 ? n * m : 0,
-                                        .stride_b = bs > 1 ? k * m : 0,
-                                        .stride_c = bs > 1 ? n * k : 0,
-                                        .input_dtype = compute_dtype,
-                                        .output_dtype = output_dtype,
-                                    });
+  Dispatcher::Instance().Call<void>(
+      {device.type(), "Gemm"}, device,
+      GemmParams{
+          .trans_a = operand_a.Op(false),
+          .trans_b = operand_b.Op(true),
+          .m = static_cast<int>(n),
+          .n = static_cast<int>(k),
+          .k = static_cast<int>(m),
+          .A = operand_a.tensor->DataPtr(),
+          .lda = operand_a.ld,
+          .B = operand_b.tensor->DataPtr(),
+          .ldb = operand_b.ld,
+          .C = grad_other->DataPtr(),
+          .ldc = static_cast<int>(n),
+          .alpha = 1.0f,
+          .beta = 0.0f,
+          .batch_count = static_cast<int>(bs),
+          .stride_a = bs > 1 ? operand_a.batch_stride : 0,
+          .stride_b = bs > 1 ? operand_b.batch_stride : 0,
+          .stride_c = bs > 1 ? n * k : 0,
+          .input_dtype = compute_dtype,
+          .output_dtype = output_dtype,
+      });
 
   return grad_other;
 }
 
 }  // namespace infini_train::kernels::cuda
 
-#define REGISTER_CUDA_MATMUL_KERNEL(kernel_name)                        \
-  REGISTER_KERNEL(infini_train::Device::DeviceType::kCUDA, kernel_name, \
+#define REGISTER_CUDA_MATMUL_KERNEL(kernel_name)                              \
+  REGISTER_STRIDE_AWARE(infini_train::Device::DeviceType::kCUDA, kernel_name) \
+  REGISTER_KERNEL(infini_train::Device::DeviceType::kCUDA, kernel_name,       \
                   infini_train::kernels::cuda::kernel_name)
 
 REGISTER_CUDA_MATMUL_KERNEL(MatmulForward)

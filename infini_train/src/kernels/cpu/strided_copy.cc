@@ -33,4 +33,4 @@ std::shared_ptr<Tensor> StridedCopy(const std::shared_ptr<Tensor> &input) {
 
 REGISTER_KERNEL(infini_train::Device::DeviceType::kCPU, StridedCopy,
                 infini_train::kernels::cpu::StridedCopy)
-REGISTER_STRIDE_AWARE(StridedCopy)
+REGISTER_STRIDE_AWARE(infini_train::Device::DeviceType::kCPU, StridedCopy)

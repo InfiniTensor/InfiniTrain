@@ -1,4 +1,6 @@
+#include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <iomanip>
 #include <iostream>
 #include <random>
@@ -7,6 +9,7 @@
 #include <cuda_runtime_api.h>
 
 #include "infini_train/include/autocast.h"
+#include "infini_train/include/core/runtime/device_guard.h"
 
 #include "example/llama3/config.h"
 
@@ -103,6 +106,13 @@ TEST_P(ViewTrainingTest, DISABLED_ProfileTinyLlama) {
   config.n_kv_head = 2;
   config.n_embd = 128;
   config.ffn_hidden_size = 256;
+  if (std::getenv("S4_LARGE")) {
+    config.n_layer = 8;
+    config.n_embd = 1024;
+    config.n_head = 16;
+    config.n_kv_head = 8;
+    config.ffn_hidden_size = 2816;
+  }
   config.block_size = 32;
   config.vocab_size = config.original_vocab_size = 256;
   auto model = std::make_shared<nn::TransformerModel>(config);
@@ -142,10 +152,35 @@ TEST_P(ViewTrainingTest, DISABLED_ProfileTinyLlama) {
   auto &feedback = StrideFeedback::Instance();
   feedback.Reset();
   ASSERT_EQ(cudaProfilerStart(), cudaSuccess);
+  auto started = std::chrono::steady_clock::now();
   auto loss = step();
   ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  double first_ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - started)
+                        .count();
   ASSERT_EQ(cudaProfilerStop(), cudaSuccess);
+  auto elapsed = [&] {
+    return std::chrono::duration<double, std::milli>(
+               std::chrono::steady_clock::now() - started)
+        .count();
+  };
   std::cout << "fallbacks\n" << feedback.Summary();
+  const int steps = std::getenv("S4_TIMING") ? 20 : 1;
+  for (int iteration = 0; iteration < steps; ++iteration) {
+    if (iteration) {
+      started = std::chrono::steady_clock::now();
+      loss = step();
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    }
+    double ms = iteration ? elapsed() : first_ms;
+    float value = *static_cast<float *>(
+        loss->To(DataType::kFLOAT32).To(Device()).DataPtr());
+    auto peak =
+        core::GetDeviceGuardImpl(device.type())->GetMemPoolPeakMB(device);
+    std::cout << "s4_step " << iteration + 1 << ' ' << std::setprecision(9)
+              << ms << ' ' << value << ' ' << peak.first << ' ' << peak.second
+              << '\n';
+  }
   EXPECT_TRUE(std::isfinite(*static_cast<float *>(
       loss->To(DataType::kFLOAT32).To(Device()).DataPtr())));
 }

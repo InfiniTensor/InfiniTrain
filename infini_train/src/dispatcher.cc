@@ -45,6 +45,39 @@ TensorPtr Copy(const Tensor &tensor) {
       .Call<TensorPtr>(tensor.Detach());
 }
 
+TensorPtr MaterializeInKernel(const std::string &name, const TensorPtr &tensor,
+                              const std::string &reason) {
+  StrideFeedback::Instance().RecordFallback(name, reason, tensor->Dims(),
+                                            tensor->Strides());
+  return tensor->Contiguous();
+}
+
+int64_t FlattenedStride(const Tensor &tensor, int end,
+                        int64_t singleton_stride) {
+  int64_t step = -1;
+  int64_t count = 1;
+  for (int axis = end - 1; axis >= 0; --axis) {
+    if (tensor.Dims()[axis] <= 1) continue;
+    if (step < 0) step = tensor.Strides()[axis];
+    if (tensor.Strides()[axis] != step * count) return -1;
+    count *= tensor.Dims()[axis];
+  }
+  return step < 0 ? singleton_stride : step;
+}
+TensorPtr PrepareNormRows(const char *name, const TensorPtr &tensor,
+                          int64_t &row_stride) {
+  const auto &dims = tensor->Dims();
+  row_stride = dims.back();
+  if (tensor->IsContiguous()) return tensor;
+  if (tensor->Strides().back() == 1) {
+    row_stride = FlattenedStride(*tensor, static_cast<int>(dims.size()) - 1,
+                                 dims.back());
+    if (row_stride >= 0) return tensor;
+  }
+  row_stride = dims.back();
+  return MaterializeInKernel(name, tensor, "non-affine normalization rows");
+}
+
 TensorPtr Prepare(const TensorPtr &tensor) {
   return FirstNonContiguous(tensor) ? Copy(*tensor) : tensor;
 }

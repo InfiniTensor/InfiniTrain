@@ -10,45 +10,31 @@
 
 #include "infini_train/src/core/runtime/cuda/cuda_dispatch.h"
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
+#include "infini_train/src/kernels/cuda/common/stride.cuh"
 
 namespace infini_train::kernels::cuda {
 namespace {
-constexpr int kMaxDims = 8;
-struct Layout {
-  int rank;
-  int64_t sizes[kMaxDims];
-  int64_t strides[kMaxDims];
-};
 
 template <typename T>
 __global__ void StridedCopyKernel(const T *input, T *output, size_t count,
-                                  Layout layout) {
+                                  StrideLayout layout) {
   for (size_t index = blockIdx.x * blockDim.x + threadIdx.x; index < count;
        index += gridDim.x * blockDim.x) {
-    size_t remaining = index;
-    size_t offset = 0;
-    for (int axis = layout.rank - 1; axis >= 0; --axis) {
-      offset += remaining % layout.sizes[axis] * layout.strides[axis];
-      remaining /= layout.sizes[axis];
-    }
-    output[index] = input[offset];
+    output[index] = input[layout.Offset(index)];
   }
 }
 }  // namespace
 
 std::shared_ptr<Tensor> StridedCopy(const std::shared_ptr<Tensor> &input) {
   const auto &dims = input->Dims();
-  CHECK_LE(dims.size(), kMaxDims) << "CUDA StridedCopy rank exceeds limit";
+  CHECK_LE(dims.size(), 8) << "CUDA StridedCopy rank exceeds limit";
   const auto device = input->GetDevice();
   core::DeviceGuard guard(device);
   auto output = std::make_shared<Tensor>(dims, input->Dtype(), device);
   StrideFeedback::Instance().RecordCopy();
   const size_t count = input->NumElements();
   if (!count) return output;
-  Layout layout{static_cast<int>(dims.size())};
-  std::copy(dims.begin(), dims.end(), layout.sizes);
-  const auto &strides = input->Strides();
-  std::copy(strides.begin(), strides.end(), layout.strides);
+  auto layout = LayoutOf(input);
   auto stream = static_cast<core::cuda::CudaStream *>(
                     core::GetDeviceGuardImpl(device.type())->GetStream(device))
                     ->cuda_stream();
@@ -68,4 +54,4 @@ std::shared_ptr<Tensor> StridedCopy(const std::shared_ptr<Tensor> &input) {
 
 REGISTER_KERNEL(infini_train::Device::DeviceType::kCUDA, StridedCopy,
                 infini_train::kernels::cuda::StridedCopy)
-REGISTER_STRIDE_AWARE(StridedCopy)
+REGISTER_STRIDE_AWARE(infini_train::Device::DeviceType::kCUDA, StridedCopy)

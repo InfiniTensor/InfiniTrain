@@ -20,13 +20,13 @@ namespace infini_train::kernels::cuda {
 
 template <typename T>
 __global__ void BiasCopyKernel(T *output, const T *bias, int bs,
-                               int out_features) {
+                               int out_features, int64_t bias_stride) {
   int idx = blockIdx.x * blockDim.x + threadIdx.x;
   if (idx >= bs * out_features) {
     return;
   }
   int j = idx % out_features;
-  output[idx] = bias[j];
+  output[idx] = bias[j * bias_stride];
 }
 
 std::shared_ptr<Tensor> LinearForward(const std::shared_ptr<Tensor> &input,
@@ -87,7 +87,8 @@ std::shared_ptr<Tensor> LinearForward(const std::shared_ptr<Tensor> &input,
         [=]<typename T>() {
           BiasCopyKernel<<<num_blocks, threads_per_block, 0, cuda_stream>>>(
               static_cast<T *>(output->DataPtr()),
-              static_cast<const T *>(bias->DataPtr()), bs, out_features);
+              static_cast<const T *>(bias->DataPtr()), bs, out_features,
+              bias->Strides().back());
         },
         "CUDA LinearForward");
   }
@@ -97,10 +98,11 @@ std::shared_ptr<Tensor> LinearForward(const std::shared_ptr<Tensor> &input,
   // When bs==1 and fp32, use cublasSgemv (more efficient than GEMM for
   // matrix-vector). cublasSgemv does not support bf16, so bf16 falls through to
   // Gemm.
-  CHECK(input->IsContiguous()) << __func__;
-  CHECK(weight->IsContiguous()) << __func__;
+  auto input_matrix = Matrix(__func__, input, true);
+  auto weight_matrix = Matrix(__func__, weight, true);
   CHECK(output->IsContiguous()) << __func__;
-  if (bs == 1 && dtype == DataType::kFLOAT32) {
+  if (bs == 1 && weight->IsContiguous() && input->IsContiguous() &&
+      dtype == DataType::kFLOAT32) {
     SgemvCuda(
         device,
         SgemvParams{
@@ -108,9 +110,9 @@ std::shared_ptr<Tensor> LinearForward(const std::shared_ptr<Tensor> &input,
                                : GemmTranspose::kNoTranspose,
             .m = static_cast<int>(transpose ? in_features : out_features),
             .n = static_cast<int>(transpose ? out_features : in_features),
-            .A = static_cast<const float *>(weight->DataPtr()),
-            .lda = static_cast<int>(transpose ? in_features : out_features),
-            .x = static_cast<const float *>(input->DataPtr()),
+            .A = static_cast<const float *>(weight_matrix.tensor->DataPtr()),
+            .lda = weight_matrix.ld,
+            .x = static_cast<const float *>(input_matrix.tensor->DataPtr()),
             .y = static_cast<float *>(output->DataPtr()),
             .alpha = 1.0f,
             .beta = beta,
@@ -132,16 +134,15 @@ std::shared_ptr<Tensor> LinearForward(const std::shared_ptr<Tensor> &input,
     Dispatcher::Instance().Call<void>(
         {device.type(), "Gemm"}, device,
         GemmParams{
-            .trans_a = transpose ? GemmTranspose::kTranspose
-                                 : GemmTranspose::kNoTranspose,
-            .trans_b = GemmTranspose::kNoTranspose,
+            .trans_a = weight_matrix.Op(transpose),
+            .trans_b = input_matrix.Op(false),
             .m = static_cast<int>(out_features),
             .n = static_cast<int>(bs),
             .k = static_cast<int>(in_features),
-            .A = weight->DataPtr(),
-            .lda = static_cast<int>(transpose ? in_features : out_features),
-            .B = input->DataPtr(),
-            .ldb = static_cast<int>(in_features),
+            .A = weight_matrix.tensor->DataPtr(),
+            .lda = weight_matrix.ld,
+            .B = input_matrix.tensor->DataPtr(),
+            .ldb = input_matrix.ld,
             .C = output->DataPtr(),
             .ldc = static_cast<int>(out_features),
             .alpha = 1.0f,
@@ -158,7 +159,7 @@ std::shared_ptr<Tensor> LinearForward(const std::shared_ptr<Tensor> &input,
 template <int BLOCK_SIZE, typename TIn, typename TOut>
 __global__ void ReduceRowsKernel(const TIn *__restrict__ input,
                                  TOut *__restrict__ output, int64_t num_rows,
-                                 int64_t num_cols) {
+                                 int64_t row_stride, int64_t col_stride) {
   using BlockReduce = cub::BlockReduce<float, BLOCK_SIZE>;
   __shared__ typename BlockReduce::TempStorage temp_storage;
 
@@ -166,7 +167,8 @@ __global__ void ReduceRowsKernel(const TIn *__restrict__ input,
   float sum = 0.0f;
 
   for (int64_t row = threadIdx.x; row < num_rows; row += blockDim.x) {
-    sum += common::cuda::Cast<float>(input[row * num_cols + col]);
+    sum +=
+        common::cuda::Cast<float>(input[row * row_stride + col * col_stride]);
   }
 
   float reduced = BlockReduce(temp_storage).Sum(sum);
@@ -205,10 +207,13 @@ std::shared_ptr<Tensor> LinearBackwardInput(
   // When bs==1 and fp32, use cublasSgemv (more efficient than GEMM for
   // matrix-vector). cublasSgemv does not support bf16, so bf16 falls through to
   // Gemm.
-  CHECK(weight->IsContiguous()) << __func__;
-  CHECK(grad_output_promoted->IsContiguous()) << __func__;
+  auto weight_matrix = Matrix(__func__, weight, true);
+  auto grad_output_promoted_matrix =
+      Matrix(__func__, grad_output_promoted, true);
   CHECK(grad_input->IsContiguous()) << __func__;
-  if (bs == 1 && compute_dtype == DataType::kFLOAT32) {
+  if (bs == 1 && weight->IsContiguous() &&
+      grad_output_promoted->IsContiguous() &&
+      compute_dtype == DataType::kFLOAT32) {
     SgemvCuda(
         grad_output->GetDevice(),
         SgemvParams{
@@ -216,9 +221,10 @@ std::shared_ptr<Tensor> LinearBackwardInput(
                                : GemmTranspose::kTranspose,
             .m = static_cast<int>(transpose ? in_features : out_features),
             .n = static_cast<int>(transpose ? out_features : in_features),
-            .A = static_cast<const float *>(weight->DataPtr()),
-            .lda = static_cast<int>(transpose ? in_features : out_features),
-            .x = static_cast<const float *>(grad_output_promoted->DataPtr()),
+            .A = static_cast<const float *>(weight_matrix.tensor->DataPtr()),
+            .lda = weight_matrix.ld,
+            .x = static_cast<const float *>(
+                grad_output_promoted_matrix.tensor->DataPtr()),
             .y = static_cast<float *>(grad_input->DataPtr()),
             .alpha = 1.0f,
             .beta = 0.0f,
@@ -240,16 +246,15 @@ std::shared_ptr<Tensor> LinearBackwardInput(
     Dispatcher::Instance().Call<void>(
         {grad_output->GetDevice().type(), "Gemm"}, grad_output->GetDevice(),
         GemmParams{
-            .trans_a = transpose ? GemmTranspose::kNoTranspose
-                                 : GemmTranspose::kTranspose,
-            .trans_b = GemmTranspose::kNoTranspose,
+            .trans_a = weight_matrix.Op(!transpose),
+            .trans_b = grad_output_promoted_matrix.Op(false),
             .m = static_cast<int>(in_features),
             .n = static_cast<int>(bs),
             .k = static_cast<int>(out_features),
-            .A = weight->DataPtr(),
-            .lda = static_cast<int>(transpose ? in_features : out_features),
-            .B = grad_output_promoted->DataPtr(),
-            .ldb = static_cast<int>(out_features),
+            .A = weight_matrix.tensor->DataPtr(),
+            .lda = weight_matrix.ld,
+            .B = grad_output_promoted_matrix.tensor->DataPtr(),
+            .ldb = grad_output_promoted_matrix.ld,
             .C = grad_input->DataPtr(),
             .ldc = static_cast<int>(in_features),
             .alpha = 1.0f,
@@ -303,28 +308,25 @@ std::shared_ptr<Tensor> LinearBackwardWeight(
   // C = d_weight.T[out_features, in_features]
   // A = d_output.T[out_features, bs]
   // B = input.T[in_features, bs]
-  CHECK(input->IsContiguous()) << __func__;
-  CHECK(grad_output_promoted->IsContiguous()) << __func__;
+  auto input_matrix = Matrix(__func__, input, true);
+  auto grad_output_promoted_matrix =
+      Matrix(__func__, grad_output_promoted, true);
   CHECK(grad_weight->IsContiguous()) << __func__;
-  const void *a =
-      transpose ? input->DataPtr() : grad_output_promoted->DataPtr();
-  const void *b =
-      transpose ? grad_output_promoted->DataPtr() : input->DataPtr();
-  const int lda = static_cast<int>(transpose ? in_features : out_features);
-  const int ldb = static_cast<int>(transpose ? out_features : in_features);
+  const auto &left = transpose ? input_matrix : grad_output_promoted_matrix;
+  const auto &right = transpose ? grad_output_promoted_matrix : input_matrix;
 
   Dispatcher::Instance().Call<void>(
       {grad_output->GetDevice().type(), "Gemm"}, grad_output->GetDevice(),
       GemmParams{
-          .trans_a = GemmTranspose::kNoTranspose,
-          .trans_b = GemmTranspose::kTranspose,
+          .trans_a = left.Op(false),
+          .trans_b = right.Op(true),
           .m = static_cast<int>(transpose ? in_features : out_features),
           .n = static_cast<int>(transpose ? out_features : in_features),
           .k = static_cast<int>(bs),
-          .A = a,
-          .lda = lda,
-          .B = b,
-          .ldb = ldb,
+          .A = left.tensor->DataPtr(),
+          .lda = left.ld,
+          .B = right.tensor->DataPtr(),
+          .ldb = right.ld,
           .C = grad_weight->DataPtr(),
           .ldc = static_cast<int>(transpose ? in_features : out_features),
           .alpha = 1.0f,
@@ -355,6 +357,9 @@ std::shared_ptr<Tensor> LinearBackwardBias(
       std::make_shared<Tensor>(std::vector<int64_t>{out_features}, output_dtype,
                                grad_output->GetDevice());
 
+  auto matrix = Matrix(__func__, grad_output, true);
+  const int64_t row_stride = matrix.swapped ? 1 : matrix.ld;
+  const int64_t col_stride = matrix.swapped ? matrix.ld : 1;
   auto device = grad_output->GetDevice();
   const auto cuda_stream =
       dynamic_cast<infini_train::core::cuda::CudaStream *>(
@@ -366,20 +371,22 @@ std::shared_ptr<Tensor> LinearBackwardBias(
   // TODO(dcj): use thrust::fill or reduce kernel do this
   constexpr int BLOCK_SIZE = 256;
   switch (compute_dtype) {
-    DISPATCH_CASE(WRAP({
-                    ReduceRowsKernel<BLOCK_SIZE>
-                        <<<out_features, BLOCK_SIZE, 0, cuda_stream>>>(
-                            static_cast<const float *>(grad_output->DataPtr()),
-                            static_cast<float *>(grad_bias->DataPtr()), bs,
-                            out_features);
-                  }),
-                  DataType::kFLOAT32)
     DISPATCH_CASE(
         WRAP({
           ReduceRowsKernel<BLOCK_SIZE>
               <<<out_features, BLOCK_SIZE, 0, cuda_stream>>>(
-                  static_cast<const nv_bfloat16 *>(grad_output->DataPtr()),
-                  static_cast<float *>(grad_bias->DataPtr()), bs, out_features);
+                  static_cast<const float *>(matrix.tensor->DataPtr()),
+                  static_cast<float *>(grad_bias->DataPtr()), bs, row_stride,
+                  col_stride);
+        }),
+        DataType::kFLOAT32)
+    DISPATCH_CASE(
+        WRAP({
+          ReduceRowsKernel<BLOCK_SIZE>
+              <<<out_features, BLOCK_SIZE, 0, cuda_stream>>>(
+                  static_cast<const nv_bfloat16 *>(matrix.tensor->DataPtr()),
+                  static_cast<float *>(grad_bias->DataPtr()), bs, row_stride,
+                  col_stride);
         }),
         DataType::kBFLOAT16)
   }
@@ -388,8 +395,9 @@ std::shared_ptr<Tensor> LinearBackwardBias(
 }
 }  // namespace infini_train::kernels::cuda
 
-#define REGISTER_CUDA_LINEAR_KERNEL(kernel_name)                        \
-  REGISTER_KERNEL(infini_train::Device::DeviceType::kCUDA, kernel_name, \
+#define REGISTER_CUDA_LINEAR_KERNEL(kernel_name)                              \
+  REGISTER_STRIDE_AWARE(infini_train::Device::DeviceType::kCUDA, kernel_name) \
+  REGISTER_KERNEL(infini_train::Device::DeviceType::kCUDA, kernel_name,       \
                   infini_train::kernels::cuda::kernel_name)
 
 REGISTER_CUDA_LINEAR_KERNEL(LinearForward)

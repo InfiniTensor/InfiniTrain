@@ -8,20 +8,30 @@
 
 #include "infini_train/src/core/runtime/cuda/cuda_dispatch.h"
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
+#include "infini_train/src/kernels/cuda/common/stride.cuh"
 
 namespace infini_train::kernels::cuda {
 
-template <typename T>
-__global__ void FillKernel(T *data, T value, size_t size) {
+template <bool strided, typename T>
+__global__ void FillKernel(T *data, T value, size_t size,
+                           StrideLayout layout = {}) {
   size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
   if (idx < size) {
-    data[idx] = value;
+    data[strided ? layout.Offset(idx) : idx] = value;
   }
 }
 
 // TODO(dcj): refactor Fill kernel with elementwise template
 void Fill(std::shared_ptr<Tensor> tensor, Scalar scalar) {
-  const int num_tokens = tensor->NumElements();
+  size_t num_tokens = tensor->NumElements();
+  if (!num_tokens) return;
+  auto layout = LayoutOf(tensor);
+  for (int axis = 0; axis < layout.rank; ++axis) {
+    if (!layout.strides[axis]) {
+      num_tokens /= layout.sizes[axis];
+      layout.sizes[axis] = 1;
+    }
+  }
   const int threads_per_block = 256;
   const int num_blocks =
       (num_tokens + threads_per_block - 1) / threads_per_block;
@@ -36,16 +46,22 @@ void Fill(std::shared_ptr<Tensor> tensor, Scalar scalar) {
       tensor->Dtype(),
       [=]<typename T>() {
         const T casted_value = scalar.to<T>();
-        FillKernel<T><<<num_blocks, threads_per_block, 0, cuda_stream>>>(
-            static_cast<T *>(tensor->DataPtr()), casted_value,
-            tensor->NumElements());
+        if (layout.rank) {
+          FillKernel<true><<<num_blocks, threads_per_block, 0, cuda_stream>>>(
+              static_cast<T *>(tensor->DataPtr()), casted_value, num_tokens,
+              layout);
+        } else
+          FillKernel<false><<<num_blocks, threads_per_block, 0, cuda_stream>>>(
+              static_cast<T *>(tensor->DataPtr()), casted_value,
+              tensor->NumElements());
       },
       "CUDA Fill");
 }
 }  // namespace infini_train::kernels::cuda
 
-#define REGISTER_CUDA_FILL_KERNEL(kernel_name)                          \
-  REGISTER_KERNEL(infini_train::Device::DeviceType::kCUDA, kernel_name, \
+#define REGISTER_CUDA_FILL_KERNEL(kernel_name)                                \
+  REGISTER_STRIDE_AWARE(infini_train::Device::DeviceType::kCUDA, kernel_name) \
+  REGISTER_KERNEL(infini_train::Device::DeviceType::kCUDA, kernel_name,       \
                   infini_train::kernels::cuda::kernel_name)
 
 REGISTER_CUDA_FILL_KERNEL(Fill)

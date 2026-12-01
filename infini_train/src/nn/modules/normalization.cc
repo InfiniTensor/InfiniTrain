@@ -8,6 +8,7 @@
 #include "infini_train/include/autograd/normalization.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
+#include "infini_train/include/dispatcher.h"
 #include "infini_train/include/nn/functional.h"
 #include "infini_train/include/nn/init.h"
 #include "infini_train/include/nn/parallel/global.h"
@@ -60,9 +61,15 @@ RMSNorm::RMSNorm(int64_t dim, float eps, Device device)
 std::vector<std::shared_ptr<Tensor>> RMSNorm::Forward(
     const std::vector<std::shared_ptr<Tensor>> &x) {
   // broadcasted Mul([4, 64, 2048] * [4, 64, 1])
+  auto input = x[0];
+  if (input->GetDevice().type() == Device::DeviceType::kCUDA &&
+      !input->IsContiguous() && !StrideFeedback::ForceContiguous()) {
+    int64_t row_stride;
+    input = stride::PrepareNormRows("RMSNorm", input, row_stride);
+  }
   auto norm =
-      x[0] *
-      function::Rsqrt(function::Mean(function::Pow(x[0], 2), -1, true) + eps_);
+      input *
+      function::Rsqrt(function::Mean(function::Pow(input, 2), -1, true) + eps_);
   return {norm * parameters_[kParamWeightName]};
 }
 }  // namespace infini_train::nn

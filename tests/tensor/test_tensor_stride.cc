@@ -1,3 +1,5 @@
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -11,6 +13,7 @@
 
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/nn/modules/normalization.h"
 #ifdef USE_NCCL
 #include "infini_train/include/nn/parallel/process_group.h"
 #include "infini_train/include/nn/parallel/work.h"
@@ -151,7 +154,15 @@ TEST_P(TensorStrideTest, FallbackAndRawMemoryBoundaries) {
   packed->CopyFrom(view);
   ExpectTensorFloatEqual(packed, {7, 7, 7, 7});
   EXPECT_DEATH(view->CopyFrom(packed), "CopyFrom destination dims=.*strides=");
-  EXPECT_DEATH(view->Fill(3), "Fill.*dims=.*strides=");
+  const bool direct = GetDevice().type() == Device::DeviceType::kCUDA &&
+                      !StrideFeedback::ForceContiguous();
+  if (direct) {
+    view->Fill(3);
+    ExpectTensorFloatEqual(base.Detach(), 3.f);
+    view->Fill(7);
+  } else {
+    EXPECT_DEATH(view->Fill(3), "Fill.*dims=.*strides=");
+  }
   std::ostringstream actual, expected;
   view->Print(actual);
   packed->Print(expected);
@@ -163,7 +174,8 @@ TEST_P(TensorStrideTest, FallbackAndRawMemoryBoundaries) {
   auto device = GetDevice().type();
   auto sum = dispatcher.Call<TensorPtr>({device, "AddForward"}, packed, view);
   ExpectTensorFloatEqual(sum, {14, 14, 14, 14});
-  EXPECT_EQ(feedback.Summary(), "AddForward: 1 (non-contiguous input)\n");
+  EXPECT_EQ(feedback.Summary(),
+            direct ? "" : "AddForward: 1 (non-contiguous input)\n");
   auto stacked = dispatcher.Call<TensorPtr>({device, "StackForward"},
       std::vector<TensorPtr>{packed, view}, int64_t{0});
   ExpectTensorFloatEqual(stacked, {7, 7, 7, 7, 7, 7, 7, 7});
@@ -203,6 +215,147 @@ TEST_P(TensorStrideTest, SingleRankAllGatherFromView) {
 }
 #endif
 
+TEST_P(TensorStrideTest, CudaOperandLayouts) {
+  if (GetDevice().type() != Device::DeviceType::kCUDA) GTEST_SKIP();
+  const auto device = GetDevice();
+  std::vector<float> values(96);
+  for (size_t index = 0; index < values.size(); ++index)
+    values[index] = (int(index % 17) - 7) * 0.25f;
+  Tensor base(values.data(), {96}, DataType::kFLOAT32, device);
+  auto view = [&](Shape dims, Shape strides) {
+    return base.AsStrided(dims, strides, 1);
+  };
+  using Outputs = std::vector<TensorPtr>;
+  auto &feedback = StrideFeedback::Instance();
+  auto check = [&](const char *label, auto run,
+                   std::string expected_feedback = "") {
+    SCOPED_TRACE(label);
+    const char *key = "INFINI_TRAIN_FORCE_CONTIGUOUS";
+    const char *previous = std::getenv(key);
+    std::string saved = previous ? previous : "";
+    bool present = previous != nullptr;
+    setenv(key, "1", 1);
+    auto reference = run();
+    setenv(key, "0", 1);
+    feedback.Reset();
+    auto actual = run();
+    auto report = feedback.Summary();
+    if (present)
+      setenv(key, saved.c_str(), 1);
+    else
+      unsetenv(key);
+    feedback.Reset();
+    EXPECT_EQ(report, expected_feedback);
+    ASSERT_EQ(actual.size(), reference.size());
+    for (size_t item = 0; item < actual.size(); ++item) {
+      ASSERT_NE(actual[item], nullptr);
+      ASSERT_NE(reference[item], nullptr);
+      EXPECT_EQ(actual[item]->Dims(), reference[item]->Dims());
+      EXPECT_TRUE(actual[item]->IsContiguous());
+      auto left = actual[item]->To(DataType::kFLOAT32).To(Device());
+      auto right = reference[item]->To(DataType::kFLOAT32).To(Device());
+      ASSERT_EQ(left.NumElements(), right.NumElements());
+      for (size_t index = 0; index < left.NumElements(); ++index) {
+        float expected = static_cast<float *>(right.DataPtr())[index];
+        EXPECT_NEAR(static_cast<float *>(left.DataPtr())[index], expected,
+                    1e-5f * std::max(1.f, std::abs(expected)));
+      }
+    }
+  };
+  auto &dispatcher = Dispatcher::Instance();
+  auto call = [&](const char *kernel, const auto &...args) {
+    return dispatcher.Call<TensorPtr>({device.type(), kernel}, args...);
+  };
+  check("fill column slice", [&] {
+    Tensor storage(values.data(), {96}, DataType::kFLOAT32, device);
+    auto slice = storage.AsStrided({2, 3}, {5, 1}, 1);
+    if (StrideFeedback::ForceContiguous()) {
+      storage.AsStrided({3}, {1}, 1)->Fill(9);
+      storage.AsStrided({3}, {1}, 6)->Fill(9);
+    } else
+      slice->Fill(9);
+    return Outputs{storage.Detach()};
+  });
+  auto matrices = [&](TensorPtr left, TensorPtr right, TensorPtr grad,
+                      std::string expected = "") {
+    check(
+        "matmul",
+        [&] {
+          return Outputs{
+              call("MatmulForward", left, right),
+              call("MatmulBackwardInput", right, grad, left->Dims()),
+              call("MatmulBackwardOther", left, grad, right->Dims())};
+        },
+        expected);
+  };
+  matrices(view({2, 3}, {1, 2}), view({3, 4}, {1, 3}), view({2, 4}, {5, 1}));
+  matrices(view({2, 2, 3}, {0, 1, 2}), view({2, 3, 4}, {15, 1, 3}),
+           view({2, 2, 4}, {12, 6, 1}));
+  matrices(view({2, 2, 2, 3}, {0, 6, 3, 1}), view({2, 2, 3, 4}, {24, 12, 4, 1}),
+           view({2, 2, 2, 4}, {16, 8, 4, 1}),
+           "MatmulBackwardOther: 1 (non-affine GEMM layout)\nMatmulForward: 1 "
+           "(non-affine GEMM layout)\n");
+  auto input = view({2, 3}, {5, 1});
+  auto grad = view({2, 4}, {6, 1});
+  auto bias = view({4}, {2});
+  for (bool transpose : {false, true}) {
+    auto weight = transpose ? view({4, 3}, {1, 4}) : view({3, 4}, {1, 3});
+    check("linear", [&] {
+      return Outputs{call("LinearForward", input, weight, transpose, bias),
+                     call("LinearBackwardInput", weight, grad, transpose,
+                          int64_t{3}, int64_t{4}, input->Dims()),
+                     call("LinearBackwardWeight", input, grad, transpose,
+                          int64_t{3}, int64_t{4}),
+                     call("LinearBackwardBias", grad, int64_t{4})};
+    });
+  }
+  for (auto operand : {view({2, 3}, {3, 1}), input}) {
+    auto expanded = view({2, 3}, {0, 1});
+    check("elementwise and cast", [&] {
+      auto grads = dispatcher.Call<std::pair<TensorPtr, TensorPtr>>(
+          {device.type(), "MulBackward"}, input, operand, expanded);
+      return Outputs{call("MulForward", operand, expanded),
+                     grads.first,
+                     grads.second,
+                     call("NegForward", operand),
+                     call("NegBackward", input),
+                     call("Cast", operand, DataType::kBFLOAT16)};
+    });
+  }
+  for (Shape strides : {Shape{12, 4, 1}, Shape{3, 9, 1}, Shape{12, 1, 3}}) {
+    auto rows = view({2, 3, 3}, strides);
+    bool direct = strides.front() == 12 && strides.back() == 1;
+    auto weight = view({3}, {2});
+    using Triple = std::tuple<TensorPtr, TensorPtr, TensorPtr>;
+    check(
+        "layernorm",
+        [&] {
+          auto [output, mean, rstd] = dispatcher.Call<Triple>(
+              {device.type(), "LayerNormForward"}, rows, weight, weight, 1e-5f);
+          auto [dx, dw, db] =
+              dispatcher.Call<Triple>({device.type(), "LayerNormBackward"},
+                                      rows, weight, weight, mean, rstd, rows);
+          return Outputs{output, mean, rstd, dx, dw, db};
+        },
+        direct
+            ? ""
+            : "LayerNormBackward: 2 (non-affine normalization "
+              "rows)\nLayerNormForward: 1 (non-affine normalization rows)\n");
+    check(
+        "rmsnorm",
+        [&] {
+          auto leaf = rows->Detach()->RequiresGrad();
+          nn::RMSNorm module(3, 1e-5f, device);
+          auto output = module.Forward({leaf})[0];
+          output->Backward(stride::Copy(*rows));
+          return Outputs{
+              output, leaf->grad(),
+              module.parameter(nn::RMSNorm::kParamWeightName)->grad()};
+        },
+        direct ? "" : "RMSNorm: 1 (non-affine normalization rows)\n");
+  }
+}
+
 TEST_P(TensorStrideTest, ForceContiguous) {
   auto &feedback = StrideFeedback::Instance();
   const char *name = "INFINI_TRAIN_FORCE_CONTIGUOUS";
@@ -210,9 +363,9 @@ TEST_P(TensorStrideTest, ForceContiguous) {
   const bool present = original != nullptr;
   const std::string previous = present ? original : "";
   unsetenv(name);
-  EXPECT_TRUE(feedback.IsStrideAware("StridedCopy"));
+  EXPECT_TRUE(feedback.IsStrideAware({GetDevice().type(), "StridedCopy"}));
   setenv(name, "1", 1);
-  EXPECT_FALSE(feedback.IsStrideAware("StridedCopy"));
+  EXPECT_FALSE(feedback.IsStrideAware({GetDevice().type(), "StridedCopy"}));
   feedback.Reset();
   const float value = 3;
   Tensor base(&value, {1}, DataType::kFLOAT32, GetDevice());

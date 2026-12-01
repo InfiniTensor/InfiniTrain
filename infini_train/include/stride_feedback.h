@@ -10,16 +10,18 @@
 #include <vector>
 
 #include "infini_train/include/common/common.h"
+#include "infini_train/include/device.h"
 
 namespace infini_train {
 class StrideFeedback {
  public:
+  using Key = std::pair<Device::DeviceType, std::string>;
   static StrideFeedback &Instance();
-  void RegisterStrideAware(const std::string &name);
+  void RegisterStrideAware(const Key &key);
   static bool ForceContiguous();
-  bool IsStrideAware(const std::string &name) const;
-  void RegisterWrites(const std::string& name, std::set<size_t> indices);
-  bool MayWrite(const std::string& name, size_t index) const;
+  bool IsStrideAware(const Key &key) const;
+  void RegisterWrites(const Key &key, std::set<size_t> indices);
+  bool MayWrite(const Key &key, size_t index) const;
   void RecordFallback(const std::string &name, const std::string &reason,
                       const std::vector<int64_t> &dims,
                       const std::vector<int64_t> &strides);
@@ -31,14 +33,15 @@ class StrideFeedback {
  private:
   mutable std::mutex mutex_;
   std::atomic<size_t> copies_{0};
-  std::set<std::string> aware_;
-  std::map<std::string, std::set<size_t>> writes_;
+  std::set<Key> aware_;
+  std::map<Key, std::set<size_t>> writes_;
   std::map<std::string, std::pair<size_t, std::string>> stats_;
 };
 }  // namespace infini_train
 
-#define REGISTER_STRIDE_AWARE(name)                                       \
-  [[maybe_unused]] static const bool CAT(stride_aware_, name) = [] {       \
-    infini_train::StrideFeedback::Instance().RegisterStrideAware(#name);  \
-    return true;                                                          \
+#define REGISTER_STRIDE_AWARE(device, name)                          \
+  [[maybe_unused]] static const bool CAT(stride_aware_, name) = [] { \
+    infini_train::StrideFeedback::Instance().RegisterStrideAware(    \
+        {device, #name});                                            \
+    return true;                                                     \
   }();
