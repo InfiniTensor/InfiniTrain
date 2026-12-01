@@ -44,7 +44,9 @@ const Tensor *FirstNonContiguous(const TensorList &tensors) {
 }
 
 TensorPtr Copy(const Tensor &tensor) {
-  CHECK(tensor.GetDevice().IsCPU()) << "StridedCopy: CUDA 阶段 3 实现";
+  CHECK(Dispatcher::Instance().HasKernel(
+      {tensor.GetDevice().type(), "StridedCopy"}))
+      << "StridedCopy: CUDA 阶段 3 实现";
   return Dispatcher::Instance().GetKernel({tensor.GetDevice().type(), "StridedCopy"})
       .Call<TensorPtr>(tensor.Detach());
 }

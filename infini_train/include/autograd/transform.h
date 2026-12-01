@@ -96,8 +96,11 @@ class Split : public Function {
  public:
   static constexpr char kType[] = "SplitFunction";
 
-  Split(int64_t split_size, int dim = 0)
-      : Function(kType), split_size_(split_size), dim_(dim) {}
+  Split(int64_t split_size, int dim = 0, int empty_chunks = 1)
+      : Function(kType),
+        split_size_(split_size),
+        dim_(dim),
+        empty_chunks_(empty_chunks) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
@@ -108,8 +111,10 @@ class Split : public Function {
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
  private:
+  bool AcceptsMissingOutputGrads() const override { return true; }
   const int64_t split_size_ = 0;
   const int dim_ = 0;
+  const int empty_chunks_;
   std::vector<int64_t> input_dims_;
 };
 
@@ -151,6 +156,19 @@ class Concat : public Function {
   std::vector<std::vector<int64_t>> input_dims_list_;
 };
 
+class Expand : public Function {
+ public:
+  explicit Expand(std::vector<int64_t> sizes)
+      : Function("ExpandFunction"), sizes_(std::move(sizes)) {}
+  std::vector<std::shared_ptr<Tensor>> Forward(
+      const std::vector<std::shared_ptr<Tensor>>& inputs) override;
+  std::vector<std::shared_ptr<Tensor>> Backward(
+      const std::vector<std::shared_ptr<Tensor>>& grads) override;
+
+ private:
+  std::vector<int64_t> sizes_, input_dims_;
+};
+
 class Slice : public Function {
  public:
   static constexpr char kType[] = "SliceFunction";
@@ -167,8 +185,8 @@ class Slice : public Function {
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
  private:
-  const std::vector<int64_t> starts_;
-  const std::vector<int64_t> ends_;
+  std::vector<int64_t> starts_;
+  std::vector<int64_t> ends_;
   const std::vector<int64_t> steps_;
 };
 

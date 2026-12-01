@@ -316,12 +316,18 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
     grad_outputs_[grad_output_idx] = std::move(grad_output);
     ++grad_outputs_reached_;
   } else {
+    auto& pending = grad_outputs_.at(grad_output_idx);
+    auto owned =
+        std::make_shared<Tensor>(pending->Dims(), pending->Dtype(), device);
+    owned->CopyFrom(pending);
+    pending = std::move(owned);
     Dispatcher::Instance().Call<void>(
         {device.type(), "AccumulateGrad"}, grad_output, 1.0f,
         grad_outputs_.at(grad_output_idx));
   }
   ++dependencies_reached_;
-  if (grad_outputs_reached_ == grad_outputs_.size() &&
+  if ((grad_outputs_reached_ == grad_outputs_.size() ||
+       AcceptsMissingOutputGrads()) &&
       (dependencies_reached_ == dependencies_number_ ||
        dependencies_number_ == 0)) {
     // Call backward pre-hooks

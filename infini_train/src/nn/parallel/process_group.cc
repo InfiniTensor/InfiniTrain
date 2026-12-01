@@ -626,6 +626,9 @@ std::vector<std::shared_ptr<Tensor>> ProcessGroup::Scatter_(
     int64_t dim) const {
   std::vector<std::shared_ptr<Tensor>> outputs;
   auto split_tensors = tensor->Split(tensor->Dims()[dim] / devices.size(), dim);
+  for (auto& shard : split_tensors) {
+    if (!shard->IsContiguous()) shard = shard->Contiguous();
+  }
   std::vector<core::Stream *> streams;
   std::vector<core::CclComm *> comms;
   int src_rank = -1;

@@ -9,6 +9,7 @@
 
 namespace infini_train::kernels::cpu {
 std::shared_ptr<Tensor> StridedCopy(const std::shared_ptr<Tensor> &input) {
+  StrideFeedback::Instance().RecordCopy();
   const auto &dims = input->Dims();
   const auto &strides = input->Strides();
   auto output = std::make_shared<Tensor>(dims, input->Dtype(), input->GetDevice());

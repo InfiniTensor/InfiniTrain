@@ -32,7 +32,7 @@ inline std::vector<int64_t> ComputeStrides(const std::vector<int64_t> &dims) {
     if (size > 0) {
       CHECK_LE(strides[dim - 1], std::numeric_limits<int64_t>::max() / size);
     }
-    strides[dim - 2] = strides[dim - 1] * size;
+    strides[dim - 2] = size ? strides[dim - 1] * size : strides[dim - 1];
   }
   return strides;
 }

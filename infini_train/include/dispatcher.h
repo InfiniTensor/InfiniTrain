@@ -110,13 +110,20 @@ class Dispatcher {
     const Tensor *first = nullptr;
     if (((first = stride::FirstNonContiguous(args)) || ...) &&
         !StrideFeedback::Instance().IsStrideAware(key.second)) {
-      stride::Report(key.second, *first, std::is_void_v<RetT>);
-      if constexpr (!std::is_void_v<RetT>) {
-        auto invoke = [&](const auto &...prepared) {
-          return GetKernel(key).Call<RetT>(prepared...);
+      if constexpr (std::is_void_v<RetT>) {
+        size_t index = 0;
+        auto validate = [&](const auto& arg) {
+          const auto* tensor = stride::FirstNonContiguous(arg);
+          if (tensor &&
+              StrideFeedback::Instance().MayWrite(key.second, index)) {
+            stride::Report(key.second, *tensor, true);
+          }
+          ++index;
         };
-        return invoke(stride::Prepare(args)...);
+        (validate(args), ...);
       }
+      stride::Report(key.second, *first, false);
+      return GetKernel(key).Call<RetT>(stride::Prepare(args)...);
     }
     return GetKernel(key).Call<RetT>(args...);
   }

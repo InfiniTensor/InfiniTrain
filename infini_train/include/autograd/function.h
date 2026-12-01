@@ -125,6 +125,7 @@ class Function : public std::enable_shared_from_this<Function> {
   const std::string &type() const;
 
  protected:
+  virtual bool AcceptsMissingOutputGrads() const { return false; }
   FunctionCtx ctx_;
 
  private:

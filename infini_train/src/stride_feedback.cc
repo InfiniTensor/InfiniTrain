@@ -18,7 +18,25 @@ bool Enabled(const char *name) {
 
 StrideFeedback &StrideFeedback::Instance() {
   static StrideFeedback feedback;
+  static const bool registered = [] {
+    feedback.RegisterWrites("Fill", {0});
+    feedback.RegisterWrites("AccumulateGrad", {2});
+    feedback.RegisterWrites("AdamAccumulateGrad", {1, 2, 3});
+    return true;
+  }();
   return feedback;
+}
+
+void StrideFeedback::RegisterWrites(const std::string& name,
+                                    std::set<size_t> indices) {
+  std::lock_guard lock(mutex_);
+  writes_[name] = std::move(indices);
+}
+
+bool StrideFeedback::MayWrite(const std::string& name, size_t index) const {
+  std::lock_guard lock(mutex_);
+  const auto it = writes_.find(name);
+  return it == writes_.end() || it->second.contains(index);
 }
 
 void StrideFeedback::RegisterStrideAware(const std::string &name) {
@@ -26,9 +44,13 @@ void StrideFeedback::RegisterStrideAware(const std::string &name) {
   aware_.insert(name);
 }
 
+bool StrideFeedback::ForceContiguous() {
+  return Enabled("INFINI_TRAIN_FORCE_CONTIGUOUS");
+}
+
 bool StrideFeedback::IsStrideAware(const std::string &name) const {
   std::lock_guard lock(mutex_);
-  return !Enabled("INFINI_TRAIN_FORCE_CONTIGUOUS") && aware_.contains(name);
+  return !ForceContiguous() && aware_.contains(name);
 }
 
 void StrideFeedback::RecordFallback(const std::string &name,
@@ -57,5 +79,6 @@ std::string StrideFeedback::Summary() const {
 void StrideFeedback::Reset() {
   std::lock_guard lock(mutex_);
   stats_.clear();
+  copies_ = 0;
 }
 }  // namespace infini_train

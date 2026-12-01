@@ -3,6 +3,7 @@
 #include <stdint.h>
 
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "infini_train/include/autograd/function.h"
@@ -17,8 +18,11 @@ class NoOp : public Function {
  public:
   static constexpr char kType[] = "NoOpFunction";
 
-  explicit NoOp(const std::vector<int64_t> &output_dims)
-      : Function(kType), output_dims_(output_dims) {}
+  explicit NoOp(const std::vector<int64_t>& output_dims,
+                std::optional<std::vector<int64_t>> strides = std::nullopt)
+      : Function(kType),
+        output_dims_(output_dims),
+        strides_(std::move(strides)) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
@@ -30,6 +34,7 @@ class NoOp : public Function {
 
  private:
   const std::vector<int64_t> output_dims_;
+  std::optional<std::vector<int64_t>> strides_;
   std::vector<int64_t> input_dims_;
 };
 

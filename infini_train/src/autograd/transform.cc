@@ -1,12 +1,79 @@
 #include "infini_train/include/autograd/transform.h"
 
+#include <algorithm>
+
 #include "glog/logging.h"
 
+#include "infini_train/include/autograd/grad_mode.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
 
 namespace infini_train::autograd {
+namespace {
+using TensorPtr = std::shared_ptr<Tensor>;
+using TensorList = std::vector<TensorPtr>;
+using Shape = std::vector<int64_t>;
+TensorPtr Transposed(const TensorPtr& input, int64_t first, int64_t second) {
+  auto sizes = input->Dims(), strides = input->Strides();
+  if (first < 0) first += sizes.size();
+  if (second < 0) second += sizes.size();
+  std::swap(sizes.at(first), sizes.at(second));
+  std::swap(strides.at(first), strides.at(second));
+  return input->AsStrided(sizes, strides, input->StorageOffset());
+}
+}  // namespace
+
+TensorList Expand::Forward(const TensorList& inputs) {
+  auto input = inputs.at(0);
+  input_dims_ = input->Dims();
+  CHECK_GE(sizes_.size(), input_dims_.size());
+  const size_t extra = sizes_.size() - input_dims_.size();
+  Shape strides(sizes_.size());
+  auto result = input;
+  for (size_t axis = sizes_.size(); axis-- > 0;) {
+    const bool added = axis < extra;
+    const auto size = added ? 1 : input_dims_[axis - extra];
+    if (sizes_[axis] == -1 && !added) sizes_[axis] = size;
+    CHECK_GE(sizes_[axis], 0);
+    CHECK(size == sizes_[axis] || size == 1)
+        << "Expand non-singleton dimension";
+    if (!added)
+      strides[axis] = input->Strides()[axis - extra];
+    else if (axis + 1 < sizes_.size())
+      CHECK(!__builtin_mul_overflow(strides[axis + 1], sizes_[axis + 1],
+                                    &strides[axis]));
+    if (size != sizes_[axis]) strides[axis] = 0;
+  }
+  if (input->UseViewPath())
+    return {input->AsStrided(sizes_, strides, input->StorageOffset())};
+  NoGradGuard guard;
+  if (std::find(sizes_.begin(), sizes_.end(), 0) != sizes_.end())
+    return {
+        std::make_shared<Tensor>(sizes_, input->Dtype(), input->GetDevice())};
+  for (size_t axis = 0; axis < extra; ++axis) result = result->Unsqueeze(0);
+  for (size_t axis = 0; axis < sizes_.size(); ++axis) {
+    if (result->Dims()[axis] != sizes_[axis])
+      result = result->RepeatInterleave(sizes_[axis], axis);
+  }
+  return {result->Detach()};
+}
+
+TensorList Expand::Backward(const TensorList& grads) {
+  auto grad = grads.at(0);
+  if (!grad->NumElements()) {
+    auto result =
+        std::make_shared<Tensor>(input_dims_, grad->Dtype(), grad->GetDevice());
+    if (result->NumElements()) result->Fill(0);
+    return {result};
+  }
+  const size_t extra = sizes_.size() - input_dims_.size();
+  for (size_t axis = sizes_.size(); axis-- > 0;) {
+    if (sizes_[axis] != (axis < extra ? 1 : input_dims_[axis - extra]))
+      grad = grad->Sum(axis, true);
+  }
+  return {grad->Reshape(input_dims_)};
+}
 std::vector<std::shared_ptr<Tensor>> Tril::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
@@ -49,6 +116,7 @@ std::vector<std::shared_ptr<Tensor>> Transpose::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
   const auto &input = input_tensors[0];
+  if (input->UseViewPath()) return {Transposed(input, dim0_, dim1_)};
 
   auto device = input->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
@@ -58,6 +126,8 @@ std::vector<std::shared_ptr<Tensor>> Transpose::Forward(
 std::vector<std::shared_ptr<Tensor>> Transpose::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
   const auto &grad_output = grad_outputs[0];
+  if (grad_output->UseViewPath())
+    return {Transposed(grad_output, dim0_, dim1_)};
 
   auto device = grad_output->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
@@ -113,6 +183,32 @@ std::vector<std::shared_ptr<Tensor>> Split::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
   const auto &input = input_tensors[0];
+  const auto size = input->Dims().at(dim_);
+  CHECK(split_size_ > 0 || (size == 0 && split_size_ == 0));
+  TensorList outputs;
+  if (!size) {
+    for (int index = 0; index < empty_chunks_; ++index) {
+      outputs.push_back(input->UseViewPath()
+                            ? input->AsStrided(input->Dims(), input->Strides(),
+                                               input->StorageOffset())
+                            : std::make_shared<Tensor>(input->Dims(),
+                                                       input->Dtype(),
+                                                       input->GetDevice()));
+    }
+    return outputs;
+  }
+  if (input->UseViewPath()) {
+    for (int64_t start = 0; start < size;) {
+      auto shape = input->Dims();
+      shape[dim_] = std::min(split_size_, size - start);
+      int64_t delta, offset;
+      CHECK(!__builtin_mul_overflow(start, input->Strides()[dim_], &delta));
+      CHECK(!__builtin_add_overflow(input->StorageOffset(), delta, &offset));
+      outputs.push_back(input->AsStrided(shape, input->Strides(), offset));
+      start += shape[dim_];
+    }
+    return outputs;
+  }
 
   auto device = input->GetDevice().type();
   return {Dispatcher::Instance().Call<std::vector<std::shared_ptr<Tensor>>>(
@@ -128,10 +224,23 @@ void Split::SetupContext(
 
 std::vector<std::shared_ptr<Tensor>> Split::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
-  auto device = grad_outputs[0]->GetDevice();
+  auto blocks = grad_outputs;
+  const auto first =
+      *std::find_if(blocks.begin(), blocks.end(),
+                    [](const auto& grad) { return grad != nullptr; });
+  const auto device = first->GetDevice();
+  if (!input_dims_[dim_])
+    return {std::make_shared<Tensor>(input_dims_, first->Dtype(), device)};
+  for (int64_t index = 0; index < blocks.size(); ++index) {
+    if (blocks[index]) continue;
+    auto shape = input_dims_;
+    shape[dim_] = std::min(split_size_, shape[dim_] - index * split_size_);
+    blocks[index] = std::make_shared<Tensor>(shape, first->Dtype(), device);
+    blocks[index]->Fill(0);
+  }
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
       {device.type(), "SplitBackward"}, input_dims_, split_size_, dim_,
-      grad_outputs)};
+      blocks)};
 }
 
 std::vector<std::shared_ptr<Tensor>> Stack::Forward(
@@ -189,6 +298,30 @@ std::vector<std::shared_ptr<Tensor>> Slice::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
   const auto &input = input_tensors[0];
+  auto sizes = input->Dims(), strides = input->Strides();
+  CHECK_EQ(sizes.size(), starts_.size());
+  CHECK_EQ(sizes.size(), ends_.size());
+  CHECK_EQ(sizes.size(), steps_.size());
+  const bool view = input->UseViewPath();
+  int64_t offset = view ? input->StorageOffset() : 0;
+  for (size_t axis = 0; axis < sizes.size(); ++axis) {
+    CHECK_GT(steps_[axis], 0);
+    const auto normalize = [&](int64_t value) {
+      return std::clamp<int64_t>(value < 0 ? value + sizes[axis] : value, 0,
+                                 sizes[axis]);
+    };
+    const auto start = starts_[axis] = normalize(starts_[axis]);
+    const auto end = ends_[axis] = std::max(start, normalize(ends_[axis]));
+    sizes[axis] = end == start ? 0 : 1 + (end - start - 1) / steps_[axis];
+    if (view) {
+      int64_t delta;
+      CHECK(!__builtin_mul_overflow(start, strides[axis], &delta));
+      CHECK(!__builtin_add_overflow(offset, delta, &offset));
+      CHECK(
+          !__builtin_mul_overflow(strides[axis], steps_[axis], &strides[axis]));
+    }
+  }
+  if (view) return {input->AsStrided(sizes, strides, offset)};
 
   auto device = input->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(

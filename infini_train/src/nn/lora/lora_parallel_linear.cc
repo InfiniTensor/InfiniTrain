@@ -413,6 +413,7 @@ void LoRARowParallelLinear::InitLoRAWeights() {
         init::Normal(full_lora_A, 0.0f, 0.02f);
       }
       scatter_inputs = full_lora_A->Split(in_features_per_partition_, 1);
+      for (auto& shard : scatter_inputs) shard = shard->Contiguous();
     }
     tp_group->Scatter({parameters_[kParamLoraAName]}, scatter_inputs, 0);
   } else {
