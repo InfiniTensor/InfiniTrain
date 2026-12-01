@@ -86,6 +86,19 @@ __global__ void GenericReduceKernel(const T *input, T *output, int64_t N,
   }
 }
 
+template <typename T>
+__global__ void ShortSumKernel(const T *input, T *output, int64_t count,
+                               int64_t width, int64_t inner,
+                               StrideLayout layout) {
+  const int64_t index = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (index >= count) return;
+  const int64_t start = index / inner * width * inner + index % inner;
+  T sum = T(0);
+  for (int64_t repeat = 0; repeat < width; ++repeat)
+    sum += input[layout.Offset(start + repeat * inner)];
+  output[index] = sum;
+}
+
 // Unified backward kernel for Mean, Sum, Max, and Min
 template <typename T>
 __global__ void GenericReduceBackwardKernel(T *grad_input, const T *grad_output,
@@ -166,6 +179,18 @@ std::shared_ptr<Tensor> ReduceOpForward(const std::shared_ptr<Tensor> &input,
   core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
       dtype,
       [=]<typename T>() {
+        if constexpr (std::is_same_v<ReduceFunc, CubSumOp> &&
+                      std::is_same_v<FinalizeOp<T>, IdentityFinalize<T>>) {
+          if (H > 0 && H <= 4 && num_blocks > 0) {
+            ShortSumKernel<<<(int64_t(num_blocks) + BLOCK_SIZE - 1) /
+                                 BLOCK_SIZE,
+                             BLOCK_SIZE, 0, cuda_stream>>>(
+                static_cast<const T *>(input->DataPtr()),
+                static_cast<T *>(output->DataPtr()), N * W, H, W,
+                LayoutOf(input));
+            return;
+          }
+        }
         GenericReduceKernel<T, ReduceFunc, FinalizeOp<T>, BLOCK_SIZE>
             <<<num_blocks, threads_per_block, 0, cuda_stream>>>(
                 static_cast<const T *>(input->DataPtr()),

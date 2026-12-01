@@ -3,9 +3,12 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iomanip>
 #include <iostream>
+#include <map>
 #include <random>
+#include <string_view>
 
 #include "infini_train/include/autocast.h"
 #include "infini_train/include/autograd/function.h"
@@ -171,6 +174,17 @@ TEST_P(ViewTrainingTest, GroupedMatmulAndStridedSum) {
       EXPECT_EQ(run(false), run(true));
     }
   auto input = parameter({2, 3, 4})->Transpose(0, 1);
+  Tensor upstream({4, 4}, DataType::kFLOAT32);
+  const float terms[] = {1.e8f, 1.f, -1.e8f, 1.f};
+  auto *data = static_cast<float *>(upstream.DataPtr());
+  for (int row = 0; row < 4; ++row)
+    for (int col = 0; col < 4; ++col)
+      data[row * 4 + col] = terms[(row + col) % 4];
+  auto seed = std::make_shared<Tensor>(upstream.To(device));
+  auto expanded = parameter({1, 4}), repeated = parameter({1, 4});
+  expanded->Expand({4, 4})->Backward(seed);
+  repeated->RepeatInterleave(4, 0)->Backward(seed);
+  EXPECT_EQ(Values(expanded->grad()), Values(repeated->grad()));
   auto expected = input->Contiguous()->Sum(1, false)->To(Device());
   auto &feedback = StrideFeedback::Instance();
   feedback.Reset();
@@ -180,12 +194,12 @@ TEST_P(ViewTrainingTest, GroupedMatmulAndStridedSum) {
     EXPECT_EQ(static_cast<const float *>(actual.DataPtr())[index],
               static_cast<const float *>(expected.DataPtr())[index]);
 }
-TEST_P(ViewTrainingTest, FixedStepDiagnostics) {
-  const auto *destination = std::getenv("S5_DUMP");
-  if (!destination) GTEST_SKIP() << "Set S5_DUMP to a fresh directory";
-  const auto device = GetDevice();
-  const bool large = device.type() != Device::DeviceType::kCPU;
-  auto config = large ? llama3::LLaMA3Config() : gpt2::GPT2Config();
+template <typename Record>
+void FixedSteps(const Device &device, bool small, int steps, bool bf16,
+                bool all_steps, Record record) {
+  const bool cuda = device.type() == Device::DeviceType::kCUDA;
+  const bool large = cuda && !small;
+  auto config = cuda ? llama3::LLaMA3Config() : gpt2::GPT2Config();
   config.n_layer = large ? 8 : 1;
   config.n_embd = large ? 1024 : 8;
   config.n_head = large ? 16 : 2;
@@ -193,6 +207,20 @@ TEST_P(ViewTrainingTest, FixedStepDiagnostics) {
   config.ffn_hidden_size = large ? 2816 : 32;
   config.block_size = large ? 32 : 4;
   config.vocab_size = config.original_vocab_size = large ? 256 : 16;
+  if (cuda && small) {
+    config.n_head = 4;
+    config.n_kv_head = 1;
+    config.n_embd = 64;
+  }
+  const bool billion = large && std::getenv("S5_1B");
+  if (billion) {
+    config.n_layer = 4;
+    config.n_embd = 2048;
+    config.n_head = 32;
+    config.n_kv_head = 8;
+    config.ffn_hidden_size = 8192;
+    config.vocab_size = config.original_vocab_size = 128256;
+  }
   auto model = std::make_shared<nn::TransformerModel>(config);
   std::mt19937 engine(1729);
   std::normal_distribution<float> weights(0, 0.02);
@@ -204,31 +232,20 @@ TEST_P(ViewTrainingTest, FixedStepDiagnostics) {
   model->To(device);
   auto tokens = [&] {
     Tensor host({2, config.block_size}, DataType::kINT64);
-    std::uniform_int_distribution<int> token(0, config.vocab_size - 1);
+    std::uniform_int_distribution<int> token(
+        0, billion ? 255 : config.vocab_size - 1);
     for (size_t index = 0; index < host.NumElements(); ++index)
       static_cast<int64_t *>(host.DataPtr())[index] = token(engine);
     return std::make_shared<Tensor>(host.To(device));
   };
   auto inputs = tokens();
   auto targets = tokens();
-  ASSERT_TRUE(std::filesystem::create_directory(destination));
-  std::ofstream manifest(std::filesystem::path(destination) / "manifest");
   int step = 0;
   auto dump = [&](const std::string &name,
                   const std::shared_ptr<Tensor> &value) {
     auto host =
         value->Detach()->Contiguous()->To(DataType::kFLOAT32).To(Device());
-    auto key = std::to_string(step) + "-" + name;
-    std::ofstream file(std::filesystem::path(destination) / key,
-                       std::ios::binary);
-    file.write(static_cast<const char *>(host.DataPtr()),
-               host.NumElements() * sizeof(float));
-    file.close();
-    ASSERT_TRUE(file.good());
-    manifest << key;
-    for (auto dim : host.Dims()) manifest << ' ' << dim;
-    manifest << std::endl;
-    ASSERT_TRUE(manifest.good());
+    record(std::to_string(step) + "-" + name, host);
   };
   for (const auto &[name, module] : model->NamedModules()) {
     if (name.ends_with(".attn") || name.ends_with(".mlp") ||
@@ -236,7 +253,7 @@ TEST_P(ViewTrainingTest, FixedStepDiagnostics) {
         name.ends_with(".ln_f"))
       module->RegisterForwardPostHook(
           [&, name](auto *, const auto &, const auto &out) {
-            if (step) return;
+            if (step && !all_steps) return;
             dump(name, out.at(0));
             if (large && name.ends_with(".ln_f")) {
               out.at(0)->grad_fn()->RegisterBackwardPostHook(
@@ -250,25 +267,85 @@ TEST_P(ViewTrainingTest, FixedStepDiagnostics) {
   }
   nn::CrossEntropyLoss criterion;
   optimizers::Adam optimizer(model->Parameters(), 0.002f);
-  for (; step < 5; ++step) {
+  for (; step < steps; ++step) {
     optimizer.ZeroGrad();
     std::shared_ptr<Tensor> loss;
     {
       AutocastGuard guard(device.type(), DataType::kBFLOAT16);
-      if (!std::getenv("S5_BF16")) guard.Disable();
+      if (!bf16) guard.Disable();
       auto logits = (*model)({inputs, targets})[0];
       loss = criterion({logits, targets})[0];
     }
     dump("loss", loss);
     loss->Backward();
-    if (!step) {
+    if (!step || all_steps) {
       for (const auto &[name, param] : model->NamedParameters()) {
         ASSERT_NE(param->grad(), nullptr) << name;
         dump("grad-" + name, param->grad());
       }
     }
     optimizer.Step();
+    if (all_steps) {
+      for (const auto &[name, param] : model->NamedParameters())
+        dump("param-" + name, param);
+      for (const auto &[name, state] : optimizer.StateDict()) dump(name, state);
+    }
   }
+}
+TEST_P(ViewTrainingTest, FixedStepDiagnostics) {
+  const auto *destination = std::getenv("S5_DUMP");
+  if (!destination) GTEST_SKIP() << "Set S5_DUMP to a fresh directory";
+  ASSERT_TRUE(std::filesystem::create_directory(destination));
+  std::ofstream manifest(std::filesystem::path(destination) / "manifest");
+  const auto *count = std::getenv("S8_STEPS");
+  const int steps = count ? std::stoi(count) : 5;
+  ASSERT_GE(steps, 1);
+  ASSERT_LE(steps, 20);
+  FixedSteps(GetDevice(), false, steps, std::getenv("S5_BF16"), count,
+             [&](const std::string &key, const Tensor &host) {
+               std::string_view bytes(static_cast<const char *>(host.DataPtr()),
+                                      host.NumElements() * sizeof(float));
+               manifest << key;
+               for (auto dim : host.Dims()) manifest << ' ' << dim;
+               if (count)
+                 manifest << " hash " << std::hash<std::string_view>{}(bytes);
+               if (!count || key.ends_with("-loss")) {
+                 std::ofstream file(std::filesystem::path(destination) / key,
+                                    std::ios::binary);
+                 file.write(bytes.data(), bytes.size());
+                 file.close();
+                 ASSERT_TRUE(file.good());
+               }
+               manifest << std::endl;
+               ASSERT_TRUE(manifest.good());
+             });
+}
+TEST_P(ViewTrainingTest, ThreeStepModeParity) {
+  const char *key = "INFINI_TRAIN_FORCE_CONTIGUOUS";
+  const auto *previous = std::getenv(key);
+  const std::string saved = previous ? previous : "";
+  std::map<std::string, std::string> expected;
+  for (bool forced : {true, false}) {
+    setenv(key, forced ? "1" : "0", 1);
+    FixedSteps(GetDevice(), true, 3,
+               GetDevice().type() == Device::DeviceType::kCUDA, true,
+               [&](const std::string &name, const Tensor &host) {
+                 std::string bytes(static_cast<const char *>(host.DataPtr()),
+                                   host.NumElements() * sizeof(float));
+                 if (forced) {
+                   EXPECT_TRUE(expected.emplace(name, bytes).second) << name;
+                 } else {
+                   ASSERT_TRUE(expected.contains(name)) << name;
+                   EXPECT_TRUE(expected.at(name) == bytes) << name;
+                   expected.erase(name);
+                 }
+               });
+  }
+  if (previous)
+    setenv(key, saved.c_str(), 1);
+  else
+    unsetenv(key);
+  EXPECT_TRUE(expected.empty());
 }
 TEST_P(ViewTrainingTest, TinyGPT2) {
   auto config = gpt2::GPT2Config();
