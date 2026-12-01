@@ -9,12 +9,14 @@
 #include <string>
 #include <unordered_map>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "glog/logging.h"
 
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
+#include "infini_train/include/lr_scheduler.h"
 #include "infini_train/include/nn/modules/module.h"
 #include "infini_train/include/optimizer.h"
 #include "infini_train/include/tensor.h"
@@ -151,6 +153,23 @@ std::unordered_map<std::string, std::shared_ptr<Tensor>> LoadTensorMap(
   return result;
 }
 
+namespace {
+
+std::shared_ptr<Tensor> MakeScalarTensor(int64_t value) {
+  auto t = std::make_shared<Tensor>(std::vector<int64_t>{1}, DataType::kINT64);
+  *static_cast<int64_t *>(t->DataPtr()) = value;
+  return t;
+}
+
+std::shared_ptr<Tensor> MakeScalarTensor(float value) {
+  auto t =
+      std::make_shared<Tensor>(std::vector<int64_t>{1}, DataType::kFLOAT32);
+  *static_cast<float *>(t->DataPtr()) = value;
+  return t;
+}
+
+}  // namespace
+
 void SaveTrainingCheckpoint(const std::string &path, const nn::Module &model,
                             const Optimizer &optimizer,
                             const CheckpointMetadata &meta) {
@@ -176,6 +195,45 @@ void SaveTrainingCheckpoint(const std::string &path, const nn::Module &model,
   *static_cast<float *>(lr_t->DataPtr()) = meta.learning_rate;
   all.emplace("meta.learning_rate", lr_t);
 
+  SaveTensorMap(path, all);
+}
+
+void SaveTrainingCheckpoint(const std::string &path, const nn::Module &model,
+                            const Optimizer &optimizer,
+                            const LRScheduler *scheduler,
+                            const CheckpointMetadata &meta) {
+  std::unordered_map<std::string, std::shared_ptr<Tensor>> all;
+  for (const auto &[k, v] : model.StateDict()) {
+    all.emplace("model." + k, v);
+  }
+  for (const auto &[k, v] : optimizer.StateDict()) {
+    all.emplace("opt." + k, v);
+  }
+  all.emplace("meta.epoch", MakeScalarTensor(meta.epoch));
+  all.emplace("meta.global_step", MakeScalarTensor(meta.global_step));
+  all.emplace("meta.learning_rate", MakeScalarTensor(meta.learning_rate));
+  if (scheduler != nullptr) {
+    auto sd = scheduler->StateDict();
+    for (const auto &[k, v] : sd) {
+      if (std::holds_alternative<int64_t>(v)) {
+        all.emplace("sched." + k, MakeScalarTensor(std::get<int64_t>(v)));
+      } else if (std::holds_alternative<float>(v)) {
+        all.emplace("sched." + k, MakeScalarTensor(std::get<float>(v)));
+      }
+      // double/string/vector<float> states are not produced by the CIFAR-10
+      // cosine scheduler; skip them rather than silently mis-serialize.
+    }
+    all.emplace("meta.has_scheduler_state", MakeScalarTensor(int64_t{1}));
+  }
+  if (meta.has_rng_state && !meta.aug_rng_state.empty()) {
+    auto rng_t = std::make_shared<Tensor>(
+        std::vector<int64_t>{static_cast<int64_t>(meta.aug_rng_state.size())},
+        DataType::kUINT8);
+    std::memcpy(rng_t->DataPtr(), meta.aug_rng_state.data(),
+                meta.aug_rng_state.size() * sizeof(uint8_t));
+    all.emplace("meta.aug_rng_state", rng_t);
+    all.emplace("meta.has_rng_state", MakeScalarTensor(int64_t{1}));
+  }
   SaveTensorMap(path, all);
 }
 
@@ -213,6 +271,32 @@ CheckpointMetadata LoadTrainingCheckpoint(const std::string &path,
   if (all.contains("meta.learning_rate")) {
     meta.learning_rate =
         *static_cast<const float *>(all.at("meta.learning_rate")->DataPtr());
+  }
+  if (all.contains("meta.has_scheduler_state")) {
+    meta.has_scheduler_state = true;
+    auto read_i64 = [&](const char *k, int64_t &out) {
+      const std::string key = std::string("sched.") + k;
+      if (all.contains(key)) {
+        out = *static_cast<const int64_t *>(all.at(key)->DataPtr());
+      }
+    };
+    auto read_f32 = [&](const char *k, float &out) {
+      const std::string key = std::string("sched.") + k;
+      if (all.contains(key)) {
+        out = *static_cast<const float *>(all.at(key)->DataPtr());
+      }
+    };
+    read_i64("last_step", meta.sched_last_step);
+    read_f32("recover_lr", meta.sched_recover_lr);
+    read_f32("base_lr", meta.sched_base_lr);
+  }
+  if (all.contains("meta.has_rng_state") &&
+      all.contains("meta.aug_rng_state")) {
+    meta.has_rng_state = true;
+    const auto &rt = all.at("meta.aug_rng_state");
+    const size_t n = rt->NumElements();
+    const auto *raw = static_cast<const uint8_t *>(rt->DataPtr());
+    meta.aug_rng_state.assign(raw, raw + n);
   }
   return meta;
 }

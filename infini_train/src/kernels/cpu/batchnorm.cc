@@ -12,16 +12,24 @@
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
 
+#include "infini_train/src/kernels/cpu/amp_compat.h"
+
 namespace infini_train::kernels::cpu {
 
 std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
            std::shared_ptr<Tensor>>
-BatchNorm2dForward(const std::shared_ptr<Tensor> &input,
-                   const std::shared_ptr<Tensor> &weight,
-                   const std::shared_ptr<Tensor> &bias,
-                   const std::shared_ptr<Tensor> &running_mean,
-                   const std::shared_ptr<Tensor> &running_var, bool training,
+BatchNorm2dForward(std::shared_ptr<Tensor> input,
+                   std::shared_ptr<Tensor> weight, std::shared_ptr<Tensor> bias,
+                   std::shared_ptr<Tensor> running_mean,
+                   std::shared_ptr<Tensor> running_var, bool training,
                    float momentum, float eps) {
+  // AMP: widen autocast inputs to FP32 for CPU reference kernels.
+  input = ToFloat32(input);
+  weight = ToFloat32(weight);
+  bias = ToFloat32(bias);
+  running_mean = ToFloat32(running_mean);
+  running_var = ToFloat32(running_var);
+
   CHECK_EQ(input->Dims().size(), 4);
   CHECK_EQ(static_cast<int>(input->Dtype()),
            static_cast<int>(DataType::kFLOAT32));
@@ -110,11 +118,18 @@ BatchNorm2dForward(const std::shared_ptr<Tensor> &input,
 
 std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
            std::shared_ptr<Tensor>>
-BatchNorm2dBackward(const std::shared_ptr<Tensor> &grad_output,
-                    const std::shared_ptr<Tensor> &input,
-                    const std::shared_ptr<Tensor> &weight,
-                    const std::shared_ptr<Tensor> &save_mean,
-                    const std::shared_ptr<Tensor> &save_invstd, bool training) {
+BatchNorm2dBackward(std::shared_ptr<Tensor> grad_output,
+                    std::shared_ptr<Tensor> input,
+                    std::shared_ptr<Tensor> weight,
+                    std::shared_ptr<Tensor> save_mean,
+                    std::shared_ptr<Tensor> save_invstd, bool training) {
+  // AMP: widen autocast inputs to FP32 for CPU reference kernels.
+  grad_output = ToFloat32(grad_output);
+  input = ToFloat32(input);
+  weight = ToFloat32(weight);
+  save_mean = ToFloat32(save_mean);
+  save_invstd = ToFloat32(save_invstd);
+
   CHECK_EQ(input->Dims().size(), 4);
   CHECK_EQ(static_cast<int>(input->Dtype()),
            static_cast<int>(DataType::kFLOAT32));

@@ -13,6 +13,8 @@
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
 
+#include "infini_train/src/kernels/cpu/amp_compat.h"
+
 namespace infini_train::kernels::cpu {
 namespace {
 
@@ -29,8 +31,11 @@ inline int64_t AdaptiveEndIndex(int64_t out_idx, int64_t out_size,
 }  // namespace
 
 std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> MaxPool2dForward(
-    const std::shared_ptr<Tensor> &input, int64_t kernel_h, int64_t kernel_w,
+    std::shared_ptr<Tensor> input, int64_t kernel_h, int64_t kernel_w,
     int64_t stride_h, int64_t stride_w, int64_t pad_h, int64_t pad_w) {
+  // AMP: widen autocast inputs to FP32 for CPU reference kernels.
+  input = ToFloat32(input);
+
   CHECK_EQ(input->Dims().size(), 4);
   CHECK_EQ(static_cast<int>(input->Dtype()),
            static_cast<int>(DataType::kFLOAT32));
@@ -88,9 +93,12 @@ std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> MaxPool2dForward(
 }
 
 std::shared_ptr<Tensor> MaxPool2dBackward(
-    const std::shared_ptr<Tensor> &grad_output,
-    const std::shared_ptr<Tensor> &indices,
+    std::shared_ptr<Tensor> grad_output, std::shared_ptr<Tensor> indices,
     const std::vector<int64_t> &input_dims) {
+  // AMP: widen autocast inputs to FP32 for CPU reference kernels.
+  grad_output = ToFloat32(grad_output);
+  indices = ToFloat32(indices);
+
   CHECK_EQ(input_dims.size(), 4);
   CHECK_EQ(static_cast<int>(grad_output->Dtype()),
            static_cast<int>(DataType::kFLOAT32));
@@ -122,8 +130,11 @@ std::shared_ptr<Tensor> MaxPool2dBackward(
   return grad_input;
 }
 
-std::shared_ptr<Tensor> AdaptiveAvgPool2dForward(
-    const std::shared_ptr<Tensor> &input, int64_t out_h, int64_t out_w) {
+std::shared_ptr<Tensor> AdaptiveAvgPool2dForward(std::shared_ptr<Tensor> input,
+                                                 int64_t out_h, int64_t out_w) {
+  // AMP: widen autocast inputs to FP32 for CPU reference kernels.
+  input = ToFloat32(input);
+
   CHECK_EQ(input->Dims().size(), 4);
   CHECK_EQ(static_cast<int>(input->Dtype()),
            static_cast<int>(DataType::kFLOAT32));
@@ -166,8 +177,11 @@ std::shared_ptr<Tensor> AdaptiveAvgPool2dForward(
 }
 
 std::shared_ptr<Tensor> AdaptiveAvgPool2dBackward(
-    const std::shared_ptr<Tensor> &grad_output,
+    std::shared_ptr<Tensor> grad_output,
     const std::vector<int64_t> &input_dims) {
+  // AMP: widen autocast inputs to FP32 for CPU reference kernels.
+  grad_output = ToFloat32(grad_output);
+
   CHECK_EQ(input_dims.size(), 4);
   CHECK_EQ(static_cast<int>(grad_output->Dtype()),
            static_cast<int>(DataType::kFLOAT32));

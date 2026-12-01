@@ -10,9 +10,14 @@
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
 
+#include "infini_train/src/kernels/cpu/amp_compat.h"
+
 namespace infini_train::kernels::cpu {
 
-std::shared_ptr<Tensor> ReLUForward(const std::shared_ptr<Tensor> &input) {
+std::shared_ptr<Tensor> ReLUForward(std::shared_ptr<Tensor> input) {
+  // AMP: widen autocast inputs to FP32 for CPU reference kernels.
+  input = ToFloat32(input);
+
   CHECK_EQ(static_cast<int>(input->Dtype()),
            static_cast<int>(DataType::kFLOAT32));
   auto output = std::make_shared<Tensor>(input->Dims(), DataType::kFLOAT32);
@@ -27,9 +32,12 @@ std::shared_ptr<Tensor> ReLUForward(const std::shared_ptr<Tensor> &input) {
   return output;
 }
 
-std::shared_ptr<Tensor> ReLUBackward(
-    const std::shared_ptr<Tensor> &input,
-    const std::shared_ptr<Tensor> &grad_output) {
+std::shared_ptr<Tensor> ReLUBackward(std::shared_ptr<Tensor> input,
+                                     std::shared_ptr<Tensor> grad_output) {
+  // AMP: widen autocast inputs to FP32 for CPU reference kernels.
+  input = ToFloat32(input);
+  grad_output = ToFloat32(grad_output);
+
   CHECK_EQ(static_cast<int>(input->Dtype()),
            static_cast<int>(DataType::kFLOAT32));
   auto grad_input = std::make_shared<Tensor>(input->Dims(), DataType::kFLOAT32);
@@ -45,7 +53,10 @@ std::shared_ptr<Tensor> ReLUBackward(
   return grad_input;
 }
 
-std::shared_ptr<Tensor> ReLU6Forward(const std::shared_ptr<Tensor> &input) {
+std::shared_ptr<Tensor> ReLU6Forward(std::shared_ptr<Tensor> input) {
+  // AMP: widen autocast inputs to FP32 for CPU reference kernels.
+  input = ToFloat32(input);
+
   CHECK_EQ(static_cast<int>(input->Dtype()),
            static_cast<int>(DataType::kFLOAT32));
   auto output = std::make_shared<Tensor>(input->Dims(), DataType::kFLOAT32);
@@ -60,9 +71,12 @@ std::shared_ptr<Tensor> ReLU6Forward(const std::shared_ptr<Tensor> &input) {
   return output;
 }
 
-std::shared_ptr<Tensor> ReLU6Backward(
-    const std::shared_ptr<Tensor> &input,
-    const std::shared_ptr<Tensor> &grad_output) {
+std::shared_ptr<Tensor> ReLU6Backward(std::shared_ptr<Tensor> input,
+                                      std::shared_ptr<Tensor> grad_output) {
+  // AMP: widen autocast inputs to FP32 for CPU reference kernels.
+  input = ToFloat32(input);
+  grad_output = ToFloat32(grad_output);
+
   CHECK_EQ(static_cast<int>(input->Dtype()),
            static_cast<int>(DataType::kFLOAT32));
   auto grad_input = std::make_shared<Tensor>(input->Dims(), DataType::kFLOAT32);

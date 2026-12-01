@@ -9,6 +9,7 @@
 #include <optional>
 #include <ostream>
 #include <random>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -18,6 +19,7 @@
 #include "gflags/gflags.h"
 #include "glog/logging.h"
 
+#include "infini_train/include/autocast.h"
 #include "infini_train/include/autograd/grad_mode.h"
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/datatype.h"
@@ -67,6 +69,11 @@ DEFINE_bool(print_shard_indices, false,
 DEFINE_int32(benchmark_steps, 0,
              "If > 0, run N synthetic train steps (plus 5 warmup) and report "
              "throughput");
+DEFINE_bool(amp, false,
+            "Enable BF16 automatic mixed precision for the forward pass "
+            "(parameters/gradients/optimizer stay FP32)");
+DEFINE_string(amp_dtype, "bfloat16",
+              "Autocast compute dtype: bfloat16 | float16");
 
 // Alignment verification flags (used by verify_pytorch_alignment.py)
 DEFINE_string(align_weights_in, "", "Input initial model weights (.bin)");
@@ -80,6 +87,35 @@ DEFINE_bool(align_eval_mode, false, "Run alignment forward in eval() mode");
 using namespace infini_train;
 
 namespace {
+
+// Serialize an mt19937 engine to raw bytes via its stream operators so a
+// resumed run continues the exact same augmentation sequence.
+std::vector<uint8_t> SerializeRng(const std::mt19937 &rng) {
+  std::ostringstream oss;
+  oss << rng;
+  const std::string s = oss.str();
+  return std::vector<uint8_t>(s.begin(), s.end());
+}
+
+void RestoreRng(std::mt19937 &rng, const std::vector<uint8_t> &bytes) {
+  if (bytes.empty()) {
+    return;
+  }
+  std::istringstream iss(std::string(bytes.begin(), bytes.end()));
+  iss >> rng;
+}
+
+DataType ParseAmpDtype(const std::string &name) {
+  if (name == "bfloat16") {
+    return DataType::kBFLOAT16;
+  }
+  if (name == "float16") {
+    return DataType::kFLOAT16;
+  }
+  LOG(FATAL) << "Unsupported --amp_dtype: " << name
+             << " (expected bfloat16 or float16)";
+  return DataType::kBFLOAT16;
+}
 
 std::shared_ptr<nn::Module> CreateModel(const std::string &model_name,
                                         float width_mult, Device device) {
@@ -268,11 +304,17 @@ void RunBenchmarkMode(const nn::parallel::Rank &rank, Device device,
   auto y = std::make_shared<Tensor>(y_cpu->To(device));
 
   model->Train();
+  const DataType amp_dtype = ParseAmpDtype(FLAGS_amp_dtype);
   constexpr int kWarmup = 5;
   for (int i = 0; i < kWarmup; ++i) {
     optimizer->ZeroGrad();
+    AutocastGuard guard(device.type(), amp_dtype);
+    if (!FLAGS_amp) {
+      guard.Disable();
+    }
     auto logits = (*model)({x})[0];
     auto loss = loss_fn->Forward({logits, y})[0];
+    guard.Disable();
     loss->Backward();
     if (ddp_model) {
       ddp_model->FinishGradSync();
@@ -284,8 +326,13 @@ void RunBenchmarkMode(const nn::parallel::Rank &rank, Device device,
   const auto t0 = std::chrono::high_resolution_clock::now();
   for (int i = 0; i < FLAGS_benchmark_steps; ++i) {
     optimizer->ZeroGrad();
+    AutocastGuard guard(device.type(), amp_dtype);
+    if (!FLAGS_amp) {
+      guard.Disable();
+    }
     auto logits = (*model)({x})[0];
     auto loss = loss_fn->Forward({logits, y})[0];
+    guard.Disable();
     loss->Backward();
     if (ddp_model) {
       ddp_model->FinishGradSync();
@@ -430,6 +477,7 @@ void TrainWorker(const nn::parallel::Rank &rank) {
       static_cast<float>(FLAGS_momentum),
       static_cast<float>(FLAGS_weight_decay));
 
+  const DataType amp_dtype = ParseAmpDtype(FLAGS_amp_dtype);
   const size_t samples_per_rank =
       train_dataset.Size() / static_cast<size_t>(ddp_world_size);
   const int64_t steps_per_epoch = static_cast<int64_t>(
@@ -450,12 +498,22 @@ void TrainWorker(const nn::parallel::Rank &rank) {
 
   int start_epoch = 0;
   int64_t global_step = 0;
+  example::cifar10::CheckpointMetadata resumed_meta;
   if (!FLAGS_load_ckpt.empty()) {
-    auto meta = example::cifar10::LoadTrainingCheckpoint(
+    resumed_meta = example::cifar10::LoadTrainingCheckpoint(
         FLAGS_load_ckpt, raw_model.get(), optimizer.get());
+    const auto &meta = resumed_meta;
     start_epoch = static_cast<int>(meta.epoch);
     global_step = meta.global_step;
-    scheduler->Step(global_step);
+    if (meta.has_scheduler_state) {
+      LRSchedulerStateDict sched_state;
+      sched_state["last_step"] = meta.sched_last_step;
+      sched_state["recover_lr"] = meta.sched_recover_lr;
+      sched_state["base_lr"] = meta.sched_base_lr;
+      scheduler->LoadStateDict(sched_state);
+    } else {
+      scheduler->Step(global_step);
+    }
     if (ddp_rank == 0) {
       LOG(ERROR) << std::format(
           "Resumed checkpoint {} from epoch={} global_step={} lr={:.5f}",
@@ -488,6 +546,9 @@ void TrainWorker(const nn::parallel::Rank &rank) {
 
     std::mt19937 aug_rng(static_cast<uint32_t>(FLAGS_seed * 10007 +
                                                epoch * 997 + ddp_rank * 131));
+    if (resumed_meta.has_rng_state && epoch == start_epoch) {
+      RestoreRng(aug_rng, resumed_meta.aug_rng_state);
+    }
 
     double epoch_loss = 0.0;
     int64_t epoch_steps = 0;
@@ -510,8 +571,13 @@ void TrainWorker(const nn::parallel::Rank &rank) {
       auto lbls = std::make_shared<Tensor>(lbls_cpu->To(device));
 
       optimizer->ZeroGrad();
+      AutocastGuard guard(device.type(), amp_dtype);
+      if (!FLAGS_amp) {
+        guard.Disable();
+      }
       auto logits = (*model)({imgs})[0];
       auto loss = loss_fn->Forward({logits, lbls})[0];
+      guard.Disable();
       loss->Backward();
       if (ddp_model) {
         ddp_model->FinishGradSync();
@@ -556,11 +622,19 @@ void TrainWorker(const nn::parallel::Rank &rank) {
           ((FLAGS_save_every > 0 && (epoch + 1) % FLAGS_save_every == 0) ||
            (epoch + 1 == FLAGS_epochs));
       if (should_save) {
-        example::cifar10::SaveTrainingCheckpoint(
-            FLAGS_save_ckpt, *raw_model, *optimizer,
-            {.epoch = epoch + 1,
-             .global_step = global_step,
-             .learning_rate = optimizer->learning_rate()});
+        example::cifar10::CheckpointMetadata ckpt_meta{
+            .epoch = epoch + 1,
+            .global_step = global_step,
+            .learning_rate = optimizer->learning_rate(),
+            .has_scheduler_state = true,
+            .sched_last_step = scheduler->last_step(),
+            .sched_recover_lr = scheduler->learning_rate(),
+            .sched_base_lr = scheduler->base_lr(),
+            .has_rng_state = true,
+            .aug_rng_state = SerializeRng(aug_rng)};
+        example::cifar10::SaveTrainingCheckpoint(FLAGS_save_ckpt, *raw_model,
+                                                 *optimizer, scheduler.get(),
+                                                 ckpt_meta);
         LOG(ERROR) << "Saved checkpoint to: " << FLAGS_save_ckpt;
       }
     }

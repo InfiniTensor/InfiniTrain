@@ -12,6 +12,8 @@
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
 
+#include "infini_train/src/kernels/cpu/amp_compat.h"
+
 namespace infini_train::kernels::cpu {
 namespace {
 
@@ -79,12 +81,17 @@ void Col2ImSingleGroup(const float *col, int64_t C_in_g, int64_t H_in,
 
 }  // namespace
 
-std::shared_ptr<Tensor> Conv2dForward(const std::shared_ptr<Tensor> &input,
-                                      const std::shared_ptr<Tensor> &weight,
-                                      const std::shared_ptr<Tensor> &bias,
+std::shared_ptr<Tensor> Conv2dForward(std::shared_ptr<Tensor> input,
+                                      std::shared_ptr<Tensor> weight,
+                                      std::shared_ptr<Tensor> bias,
                                       int64_t stride_h, int64_t stride_w,
                                       int64_t pad_h, int64_t pad_w,
                                       int64_t groups) {
+  // AMP: widen autocast inputs to FP32 for CPU reference kernels.
+  input = ToFloat32(input);
+  weight = ToFloat32(weight);
+  bias = ToFloat32(bias);
+
   CHECK_EQ(input->Dims().size(), 4);
   CHECK_EQ(weight->Dims().size(), 4);
   CHECK_EQ(static_cast<int>(input->Dtype()),
@@ -177,10 +184,13 @@ std::shared_ptr<Tensor> Conv2dForward(const std::shared_ptr<Tensor> &input,
 }
 
 std::shared_ptr<Tensor> Conv2dBackwardInput(
-    const std::shared_ptr<Tensor> &weight,
-    const std::shared_ptr<Tensor> &grad_output,
+    std::shared_ptr<Tensor> weight, std::shared_ptr<Tensor> grad_output,
     const std::vector<int64_t> &input_dims, int64_t stride_h, int64_t stride_w,
     int64_t pad_h, int64_t pad_w, int64_t groups) {
+  // AMP: widen autocast inputs to FP32 for CPU reference kernels.
+  weight = ToFloat32(weight);
+  grad_output = ToFloat32(grad_output);
+
   CHECK_EQ(input_dims.size(), 4);
   CHECK_EQ(weight->Dims().size(), 4);
   CHECK_EQ(static_cast<int>(grad_output->Dtype()),
@@ -257,10 +267,13 @@ std::shared_ptr<Tensor> Conv2dBackwardInput(
 }
 
 std::shared_ptr<Tensor> Conv2dBackwardWeight(
-    const std::shared_ptr<Tensor> &input,
-    const std::shared_ptr<Tensor> &grad_output,
+    std::shared_ptr<Tensor> input, std::shared_ptr<Tensor> grad_output,
     const std::vector<int64_t> &weight_dims, int64_t stride_h, int64_t stride_w,
     int64_t pad_h, int64_t pad_w, int64_t groups) {
+  // AMP: widen autocast inputs to FP32 for CPU reference kernels.
+  input = ToFloat32(input);
+  grad_output = ToFloat32(grad_output);
+
   CHECK_EQ(input->Dims().size(), 4);
   CHECK_EQ(weight_dims.size(), 4);
   CHECK_EQ(static_cast<int>(input->Dtype()),
@@ -338,7 +351,10 @@ std::shared_ptr<Tensor> Conv2dBackwardWeight(
 }
 
 std::shared_ptr<Tensor> Conv2dBackwardBias(
-    const std::shared_ptr<Tensor> &grad_output) {
+    std::shared_ptr<Tensor> grad_output) {
+  // AMP: widen autocast inputs to FP32 for CPU reference kernels.
+  grad_output = ToFloat32(grad_output);
+
   CHECK_EQ(grad_output->Dims().size(), 4);
   CHECK_EQ(static_cast<int>(grad_output->Dtype()),
            static_cast<int>(DataType::kFLOAT32));

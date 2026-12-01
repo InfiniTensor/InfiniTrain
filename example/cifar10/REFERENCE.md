@@ -19,3 +19,21 @@
    - **é“¾æ¥**ï¼šhttps://www.cs.toronto.edu/~kriz/cifar.html
    - **å‚è€ƒå†…å®¹**ï¼š`data_batch_{1..5}.bin` / `test_batch.bin` æ¯æ¡æ ·æœ¬ `1 byte label + 3072 bytes CHW uint8` çš„æ ‡å‡†äºŒè¿›åˆ¶æ ¼å¼è¯´æ˜ã€‚
    - **ç‹¬ç«‹å¼€å‘è¯´æ˜**ï¼šåœ¨ `example/cifar10/dataset.{h,cc}` ä¸­ç‹¬ç«‹å®ç° OpenMP æ‰¹æ„å»ºã€æ•°æ®å¢å¼ºä¸æ— é‡å ç¡®å®šæ€§ DDP åˆ†ç‰‡é€»è¾‘ã€‚
+## 4. ±¾ PR ÔöÁ¿¹±Ï×Óë»ù´¡À´Ô´ÅûÂ¶£¨ÁºÁ¦Ùâ / `lkhhfd1`£©
+
+±¾ PR »ùÓÚ **PR#278£¨×÷ÕßãÆ³¬ÃÀ£¬`yanchaomei`£¬commit `f0df15c`£©** µÄ CIFAR-10 vision ÑµÁ·ÊµÏÖ£¬·ÖÖ§´Ó `pr278` checkout ºóÔÚÔöÁ¿ÎÄ¼şÖĞµş¼ÓÒÔÏÂ¹¤×÷£¬**»ù´¡ÊµÏÖ°æÈ¨ÓëÊğÃû¹éÔ­×÷ÕßËùÓĞ**£º
+
+| À´Ô´ | Ğí¿É/ĞÔÖÊ | ÔÚ±¾ PR ÖĞµÄ½ÇÉ« |
+| --- | --- | --- |
+| PR#278£¨`InfiniTensor/InfiniTrain` pull/278£¬ãÆ³¬ÃÀ£© | ÈüÊÂ²ÎÈüÊµÏÖ / Apache-2.0 ²Ö¿â | »ù´¡´úÂë£ºvision ops¡¢ResNet-18/MobileNetV2¡¢CIFAR-10 ¼ÓÔØÓë DDP¡¢Checkpoint ³õ°æ |
+| InfiniTrain ×Ô´ø `autocast.h` / `gpt2/main.cc` | ±¾²Ö¿â¼ÈÓĞ Apache-2.0 ´úÂë | »ìºÏ¾«¶È»úÖÆ²Î¿¼£º`AutocastGuard`¡¢`kOpCastPolicyMap`¡¢`Function::Apply` ×Ô¶¯×ª»»Á´ |
+| PyTorch autocast ¹Ù·½ÎÄµµ£¨BSD-3-Clause£¬¼û [1]£© | ¹«¿ªÊıÑ§¶¨Òå | Ëã×Ó¾«¶È²ßÂÔ²Î¿¼£ºConv2d¡úµÍ¾«¶È£¬BN/ReLU/ReLU6/MaxPool/AdaptiveAvgPool¡úFP32 |
+
+ÔöÁ¿ÊµÏÖ£¨¾ùÎª±¾ÈË¶ÀÁ¢Íê³É£©£º
+- `infini_train/include/autocast.h`£ºĞÂÔöÊÓ¾õËã×Ó cast-policy Ó³Éä¡£
+- `example/cifar10/main.cc`£º`--amp` / `--amp_dtype` ¿ª¹ØÓë `AutocastGuard`£¨Ç°Ïò¿ª¡¢·´ÏòÇ° Disable£©¡£
+- `infini_train/src/kernels/cpu/amp_compat.h` + 7 ¸ö CPU kernel£ºBF16/FP16 ¡ú FP32 Éı¿í¼æÈİ²ã£¨CUDA Ô­ÉúÂ·¾¶Î´¸Ä£©¡£
+- `example/cifar10/checkpoint_io.{h,cc}` / `main.cc`£ºscheduler ×´Ì¬Óë `std::mt19937` RNG ×Ö½ÚÁ÷³Ö¾Ã»¯Óë»Ö¸´¡£
+- `ÆôÔª´óÈüµ÷ÑĞ/T2-2-2_»ìºÏ¾«¶ÈÓëCheckpoint²îÒì»¯_Êµ²â±¨¸æ.md`£ºÊµ²âÊı¾İÓë²îÒìËµÃ÷£¨´æÓÚ±¾µØ¹¤×÷Çø£¬·Ç²Ö¿âÎÄ¼ş£©¡£
+
+ÔöÁ¿¹±Ï×Õß£ºÁºÁ¦Ùâ£¨GitHub ID: `lkhhfd1`£©£¬ÈÕÆÚ£º2026Äê12ÔÂ1ÈÕ

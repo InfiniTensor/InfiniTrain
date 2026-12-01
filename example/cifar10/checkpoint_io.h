@@ -1,11 +1,15 @@
 #pragma once
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 namespace infini_train {
+class LRScheduler;
 class Optimizer;
 class Tensor;
 namespace nn {
@@ -19,6 +23,15 @@ struct CheckpointMetadata {
   int64_t epoch = 0;
   int64_t global_step = 0;
   float learning_rate = 0.0f;
+  // Scheduler state (last_step / recover_lr / base_lr) and data-augmentation
+  // RNG state are persisted so a resumed run follows the same trajectory.
+  bool has_scheduler_state = false;
+  int64_t sched_last_step = -1;
+  float sched_recover_lr = 0.0f;
+  float sched_base_lr = 0.0f;
+  bool has_rng_state = false;
+  // Raw bytes of `std::ostringstream << mt19937` (operator>> round-trips it).
+  std::vector<uint8_t> aug_rng_state;
 };
 
 // Saves/loads named tensor maps in a simple portable binary format:
@@ -40,6 +53,13 @@ LoadTensorMap(const std::string &path);
 void SaveTrainingCheckpoint(const std::string &path,
                             const infini_train::nn::Module &model,
                             const infini_train::Optimizer &optimizer,
+                            const CheckpointMetadata &meta);
+
+// Extended form: also serializes LRScheduler state and augmentation RNG.
+void SaveTrainingCheckpoint(const std::string &path,
+                            const infini_train::nn::Module &model,
+                            const infini_train::Optimizer &optimizer,
+                            const infini_train::LRScheduler *scheduler,
                             const CheckpointMetadata &meta);
 
 CheckpointMetadata LoadTrainingCheckpoint(const std::string &path,
