@@ -895,7 +895,7 @@ std::shared_ptr<Tensor> Conv2dBackwardInput(
         static_cast<int>(stride_w), static_cast<int>(pad_h),
         static_cast<int>(pad_w), static_cast<int>(groups));
     void *ws = plan.bwd_data_ws > 0
-                   ? GetReusableWorkspace(device, 2, plan.bwd_data_ws)
+                   ? GetReusableWorkspace(device, 3, plan.bwd_data_ws)
                    : nullptr;
     const float alpha = 1.0f;
     const float beta = 0.0f;
@@ -1085,7 +1085,7 @@ std::shared_ptr<Tensor> Conv2dBackwardWeight(
         static_cast<int>(stride_w), static_cast<int>(pad_h),
         static_cast<int>(pad_w), static_cast<int>(groups));
     void *ws = plan.bwd_filt_ws > 0
-                   ? GetReusableWorkspace(device, 2, plan.bwd_filt_ws)
+                   ? GetReusableWorkspace(device, 4, plan.bwd_filt_ws)
                    : nullptr;
     const float alpha = 1.0f;
     const float beta = 0.0f;

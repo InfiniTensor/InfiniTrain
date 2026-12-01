@@ -586,7 +586,7 @@ void TrainWorker(const nn::parallel::Rank &rank) {
       scheduler->Step();
       ++global_step;
 
-      auto loss_cpu = loss->To(Device());
+      auto loss_cpu = loss->To(DataType::kFLOAT32).To(Device());
       const float loss_val = static_cast<const float *>(loss_cpu.DataPtr())[0];
       epoch_loss += loss_val;
       ++epoch_steps;

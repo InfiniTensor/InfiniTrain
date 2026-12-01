@@ -75,26 +75,64 @@ std::vector<std::shared_ptr<Tensor>> Conv2d::Backward(
                               ctx_.needs_input_grad()[2];
 
   auto device = grad_output->GetDevice().type();
+
+  // Mixed-precision (autocast) fix:
+  //   The conv inputs saved for backward (input/weight) are in the autocast
+  //   compute dtype (e.g. BF16), while grad_output arrives in FP32 because the
+  //   FP32-policy ops that follow conv (BatchNorm2d/ReLU/MaxPool2d/...) promote
+  //   gradients back to FP32.  The conv backward kernels (cuDNN in particular)
+  //   derive their tensor descriptor dtype from grad_output, so passing an FP32
+  //   dy together with BF16 saved w/x makes cuDNN reinterpret BF16 buffers as
+  //   FP32 -> garbage gradients and out-of-bounds reads (illegal memory
+  //   access). Cast dy back to the saved compute dtype before the conv
+  //   backward, then promote the resulting grads to FP32 so they match the FP32
+  //   master parameters and the earlier FP32-policy layers.
+  DataType compute_dtype =
+      (weight != nullptr) ? weight->Dtype() : input->Dtype();
+  if (need_grad_input && input != nullptr && input->Dtype() != compute_dtype) {
+    compute_dtype = input->Dtype();
+  }
+  const DataType return_dtype = (compute_dtype == DataType::kBFLOAT16 ||
+                                 compute_dtype == DataType::kFLOAT16)
+                                    ? DataType::kFLOAT32
+                                    : compute_dtype;
+
+  std::shared_ptr<Tensor> grad_output_compute = grad_output;
+  if (grad_output->Dtype() != compute_dtype) {
+    grad_output_compute =
+        std::make_shared<Tensor>(grad_output->To(compute_dtype));
+  }
+
+  auto promote_grad = [&](std::shared_ptr<Tensor> &g) {
+    if (g && g->Dtype() != return_dtype) {
+      g = std::make_shared<Tensor>(g->To(return_dtype));
+    }
+  };
+
   std::shared_ptr<Tensor> grad_input = nullptr;
   std::shared_ptr<Tensor> grad_weight = nullptr;
   std::shared_ptr<Tensor> grad_bias = nullptr;
 
   if (need_grad_input) {
     grad_input = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-        {device, "Conv2dBackwardInput"}, weight->Contiguous(), grad_output,
-        input_dims_, stride_.first, stride_.second, padding_.first,
-        padding_.second, groups_);
+        {device, "Conv2dBackwardInput"}, weight->Contiguous(),
+        grad_output_compute, input_dims_, stride_.first, stride_.second,
+        padding_.first, padding_.second, groups_);
   }
   if (need_grad_weight) {
     grad_weight = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-        {device, "Conv2dBackwardWeight"}, input->Contiguous(), grad_output,
-        weight_dims_, stride_.first, stride_.second, padding_.first,
-        padding_.second, groups_);
+        {device, "Conv2dBackwardWeight"}, input->Contiguous(),
+        grad_output_compute, weight_dims_, stride_.first, stride_.second,
+        padding_.first, padding_.second, groups_);
   }
   if (need_grad_bias) {
     grad_bias = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-        {device, "Conv2dBackwardBias"}, grad_output);
+        {device, "Conv2dBackwardBias"}, grad_output_compute);
   }
+
+  promote_grad(grad_input);
+  promote_grad(grad_weight);
+  promote_grad(grad_bias);
 
   if (has_bias_) {
     return {grad_input, grad_weight, grad_bias};
