@@ -12,9 +12,9 @@ using Ptr = std::shared_ptr<Tensor>;
 namespace ref = view_reference;
 class AutogradViewTest : public InfiniTrainTest {};
 
-Ptr Parameter() {
+Ptr Parameter(Device device) {
   auto value = std::make_shared<Tensor>(ref::source.data(), Shape{2, 3, 4},
-                                        DataType::kFLOAT32);
+                                        DataType::kFLOAT32, device);
   value->set_requires_grad(true);
   return value;
 }
@@ -23,7 +23,8 @@ void Check(const Ptr& tensor, const std::vector<float>& reference) {
   ASSERT_NE(tensor, nullptr);
   auto packed = tensor->Detach()->Contiguous();
   ASSERT_EQ(packed->NumElements(), reference.size());
-  auto* values = static_cast<const float*>(packed->DataPtr());
+  auto host = packed->To(Device());
+  auto* values = static_cast<const float*>(host.DataPtr());
   for (size_t index = 0; index < reference.size(); ++index)
     EXPECT_NEAR(values[index], reference[index],
                 1e-6f + 1e-5f * std::abs(reference[index]))
@@ -33,30 +34,28 @@ void Check(const Ptr& tensor, const std::vector<float>& reference) {
 Ptr Weighted(const Ptr& tensor, const std::vector<float>& reference,
              const std::vector<float>& weights) {
   Check(tensor, reference);
-  auto weight = std::make_shared<Tensor>(weights.data(), tensor->Dims(),
-                                         DataType::kFLOAT32);
+  auto weight = std::make_shared<Tensor>(
+      weights.data(), tensor->Dims(), DataType::kFLOAT32, tensor->GetDevice());
   return tensor->Mul(weight)->Flatten()->Sum(0);
 }
 
 TEST_P(AutogradViewTest, ChainAndExpand) {
-  ONLY_CPU();
-  auto param = Parameter();
+  auto param = Parameter(GetDevice());
   auto output = param->Transpose(0, 1)
                     ->Permute({2, 1, 0})
                     ->Slice(0, 0, 4, 2)
                     ->Reshape({-1});
   Weighted(output, ref::chain_out0, ref::chain_weight0)->Backward();
   Check(param->grad(), ref::chain_grad);
-  param = Parameter();
+  param = Parameter(GetDevice());
   output = param->Slice({0, 0, 0}, {1, 1, 4}, {1, 1, 1})->Expand({3, 2, 5, -1});
   Weighted(output, ref::expand_out0, ref::expand_weight0)->Backward();
   Check(param->grad(), ref::expand_grad);
 }
 
 TEST_P(AutogradViewTest, SplitAndChunk) {
-  ONLY_CPU();
   for (bool chunk : {false, true}) {
-    auto param = Parameter();
+    auto param = Parameter(GetDevice());
     auto blocks = chunk ? param->Chunk(3, -1) : param->Split(2, 1);
     ASSERT_EQ(blocks.size(), 2);
     auto first = Weighted(blocks[0], chunk ? ref::chunk_out0 : ref::split_out0,
@@ -69,8 +68,7 @@ TEST_P(AutogradViewTest, SplitAndChunk) {
 }
 
 TEST_P(AutogradViewTest, UnusedChunkHasZeroGradient) {
-  ONLY_CPU();
-  auto param = Parameter();
+  auto param = Parameter(GetDevice());
   param->Chunk(3, -1).back()->Flatten()->Sum(0)->Backward();
   std::vector<float> expected(param->NumElements());
   for (size_t index = 0; index < expected.size(); ++index)
@@ -79,9 +77,8 @@ TEST_P(AutogradViewTest, UnusedChunkHasZeroGradient) {
 }
 
 TEST_P(AutogradViewTest, SharedParameterOptimizers) {
-  ONLY_CPU();
   for (bool adam : {false, true}) {
-    auto param = Parameter();
+    auto param = Parameter(GetDevice());
     auto first =
         Weighted(param->Transpose(0, 1), ref::shared_out0, ref::shared_weight0);
     auto second =

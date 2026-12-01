@@ -1,5 +1,6 @@
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <sstream>
@@ -10,6 +11,10 @@
 
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/dispatcher.h"
+#ifdef USE_NCCL
+#include "infini_train/include/nn/parallel/process_group.h"
+#include "infini_train/include/nn/parallel/work.h"
+#endif
 #include "infini_train/include/stride_feedback.h"
 #include "infini_train/include/tensor.h"
 #include "tests/common/test_utils.h"
@@ -22,7 +27,6 @@ using TensorPtr = std::shared_ptr<Tensor>;
 class TensorStrideTest : public InfiniTrainTest {};
 
 TEST_P(TensorStrideTest, ConstructorsAndSetData) {
-  ONLY_CPU();
   const float values[6] = {};
   Tensor empty;
   EXPECT_TRUE(empty.IsContiguous());
@@ -30,7 +34,7 @@ TEST_P(TensorStrideTest, ConstructorsAndSetData) {
   EXPECT_EQ(empty.StorageOffset(), 0);
   Tensor storage(values, {2, 3}, DataType::kFLOAT32, GetDevice());
   Tensor slice(storage, sizeof(float), {2, 2});
-  Tensor destination({2, 2}, DataType::kFLOAT32);
+  Tensor destination({2, 2}, DataType::kFLOAT32, GetDevice());
   EXPECT_TRUE(storage.IsContiguous());
   EXPECT_EQ(storage.Strides(), (Shape{3, 1}));
   EXPECT_EQ(storage.StorageOffset(), 0);
@@ -41,7 +45,7 @@ TEST_P(TensorStrideTest, ConstructorsAndSetData) {
   EXPECT_TRUE(destination.IsContiguous());
   EXPECT_EQ(destination.Strides(), slice.Strides());
   EXPECT_EQ(destination.StorageOffset(), 2);
-  Tensor scalar({}, DataType::kINT64);
+  Tensor scalar({}, DataType::kINT64, GetDevice());
   EXPECT_TRUE(scalar.IsContiguous());
   EXPECT_TRUE(scalar.Strides().empty());
   EXPECT_EQ(scalar.StorageOffset(), 0);
@@ -49,14 +53,13 @@ TEST_P(TensorStrideTest, ConstructorsAndSetData) {
 }
 
 TEST_P(TensorStrideTest, SharedStorageAndBounds) {
-  ONLY_CPU();
-  Tensor storage({6}, DataType::kINT64);
+  Tensor storage({6}, DataType::kINT64, GetDevice());
   storage.set_requires_grad(true);
   auto view = storage.AsStrided({3}, {2}, 1);
   auto *data = static_cast<int64_t *>(storage.DataPtr());
   EXPECT_EQ(view->DataPtr(), data + 1);
-  data[1] = 42;
-  EXPECT_EQ(*static_cast<int64_t *>(view->DataPtr()), 42);
+  storage.Detach()->Fill(42);
+  EXPECT_EQ(*static_cast<int64_t *>(view->To(Device()).DataPtr()), 42);
   EXPECT_EQ(view->AsStrided({1}, {1}, 0)->DataPtr(), data);
   EXPECT_FALSE(view->requires_grad());
   EXPECT_DEATH(storage.AsStrided({3}, {3}, 0), "Check failed");
@@ -70,8 +73,7 @@ TEST_P(TensorStrideTest, SharedStorageAndBounds) {
 }
 
 TEST_P(TensorStrideTest, Layouts) {
-  ONLY_CPU();
-  Tensor storage({2, 3}, DataType::kFLOAT32);
+  Tensor storage({2, 3}, DataType::kFLOAT32, GetDevice());
   EXPECT_FALSE(storage.AsStrided({3, 2}, {1, 3}, 0)->IsContiguous());
   EXPECT_FALSE(storage.AsStrided({3}, {2}, 0)->IsContiguous());
   EXPECT_TRUE(storage.AsStrided({2, 1, 3}, {3, 99, 1}, 0)->IsContiguous());
@@ -80,10 +82,11 @@ TEST_P(TensorStrideTest, Layouts) {
 }
 
 template <typename Value>
-void CheckCopies(DataType dtype) {
-  Tensor storage({16}, dtype);
-  auto *data = static_cast<Value *>(storage.DataPtr());
+void CheckCopies(DataType dtype, Device device) {
+  Tensor host({16}, dtype);
+  auto *data = static_cast<Value *>(host.DataPtr());
   for (int index = 0; index < 16; ++index) data[index] = Value(index);
+  auto storage = host.To(device);
   auto check = [&](Shape sizes, Shape strides, int64_t offset, Shape expected) {
     auto view = storage.AsStrided(sizes, strides, offset);
     auto direct = Dispatcher::Instance().Call<TensorPtr>(
@@ -94,12 +97,14 @@ void CheckCopies(DataType dtype) {
       ASSERT_EQ(result->NumElements(), expected.size());
       ASSERT_TRUE(result->IsContiguous());
       EXPECT_NE(result->DataPtr(), view->DataPtr());
-      const auto *packed = static_cast<const Value *>(result->DataPtr());
+      auto copied = result->To(Device());
+      const auto *packed = static_cast<const Value *>(copied.DataPtr());
       for (size_t index = 0; index < expected.size(); ++index) {
         EXPECT_EQ(static_cast<double>(packed[index]), expected[index]);
       }
     }
   };
+  check({1, 1, 1, 1, 1, 1, 2, 2}, {0, 0, 0, 0, 0, 0, 1, 2}, 1, {1, 3, 2, 4});
   check({3, 2}, {1, 3}, 0, {0, 3, 1, 4, 2, 5});
   check({2, 2}, {4, 2}, 1, {1, 3, 5, 7});
   check({2, 3}, {0, 1}, 2, {2, 3, 4, 2, 3, 4});
@@ -110,18 +115,39 @@ void CheckCopies(DataType dtype) {
 }
 
 TEST_P(TensorStrideTest, Materialize) {
-  ONLY_CPU();
-  CheckCopies<float>(DataType::kFLOAT32);
-  CheckCopies<BF16>(DataType::kBFLOAT16);
-  CheckCopies<int64_t>(DataType::kINT64);
+  CheckCopies<float>(DataType::kFLOAT32, GetDevice());
+  CheckCopies<BF16>(DataType::kBFLOAT16, GetDevice());
+  CheckCopies<int64_t>(DataType::kINT64, GetDevice());
+}
+
+TEST_P(TensorStrideTest, CopyPreservesEveryDtype) {
+  for (const auto &[dtype, bytes] : kDataTypeToSize) {
+    Tensor host({3}, dtype);
+    auto *source = static_cast<unsigned char *>(host.DataPtr());
+    for (size_t index = 0; index < 3 * bytes; ++index)
+      source[index] = dtype == DataType::kBOOL ? index % 2 : 173 + index;
+    auto storage = host.To(GetDevice());
+    auto view = storage.AsStrided({2, 2}, {0, 1}, 1);
+    auto copy = stride::Copy(*view)->To(Device());
+    const auto *result = static_cast<const unsigned char *>(copy.DataPtr());
+    EXPECT_EQ(copy.Dtype(), dtype);
+    for (size_t index = 0; index < 4; ++index)
+      EXPECT_EQ(std::memcmp(result + index * bytes,
+                            source + (1 + index % 2) * bytes, bytes),
+                0);
+    EXPECT_EQ(stride::Copy(*storage.AsStrided({0}, {0}, 3))->NumElements(), 0);
+    auto scalar = stride::Copy(*storage.AsStrided({}, {}, 2))->To(Device());
+    EXPECT_EQ(std::memcmp(scalar.DataPtr(), source + 2 * bytes, bytes), 0);
+  }
 }
 
 TEST_P(TensorStrideTest, FallbackAndRawMemoryBoundaries) {
-  ONLY_CPU();
+  if (IsAccelerator()) GTEST_FLAG_SET(death_test_style, "threadsafe");
   const float value = 7;
-  Tensor base(&value, {1}, DataType::kFLOAT32);
+  Tensor base(&value, {1}, DataType::kFLOAT32, GetDevice());
   auto view = base.AsStrided({4}, {0}, 0);
-  auto packed = std::make_shared<Tensor>(Shape{4}, DataType::kFLOAT32);
+  auto packed =
+      std::make_shared<Tensor>(Shape{4}, DataType::kFLOAT32, GetDevice());
   packed->CopyFrom(view);
   ExpectTensorFloatEqual(packed, {7, 7, 7, 7});
   EXPECT_DEATH(view->CopyFrom(packed), "CopyFrom destination dims=.*strides=");
@@ -146,9 +172,8 @@ TEST_P(TensorStrideTest, FallbackAndRawMemoryBoundaries) {
 }
 
 TEST_P(TensorStrideTest, ContiguousBackward) {
-  ONLY_CPU();
   const float values[] = {1, 2, 3, 4, 5, 6};
-  Tensor storage(values, {2, 3}, DataType::kFLOAT32);
+  Tensor storage(values, {2, 3}, DataType::kFLOAT32, GetDevice());
   auto input = storage.AsStrided({3, 2}, {1, 3}, 0);
   input->set_requires_grad(true);
   input->Contiguous()->Sum(1)->Sum(0)->Backward();
@@ -158,8 +183,27 @@ TEST_P(TensorStrideTest, ContiguousBackward) {
   EXPECT_EQ(storage.grad(), nullptr);
 }
 
+#ifdef USE_NCCL
+TEST_P(TensorStrideTest, SingleRankAllGatherFromView) {
+  SKIP_CPU();
+  auto device = GetDevice();
+  const float data[] = {1, 2, 3, 4};
+  Tensor storage(data, {2, 2}, DataType::kFLOAT32, device);
+  auto view = storage.AsStrided({2, 2}, {1, 2}, 0);
+  auto output = std::make_shared<Tensor>(view->Dims(), view->Dtype(), device);
+  nn::parallel::ProcessGroup group(device.type(), "stride-single",
+                                   {device.index()});
+  auto &feedback = StrideFeedback::Instance();
+  feedback.Reset();
+  auto work = group.AllGather(output, view, true);
+  ASSERT_TRUE(work->WaitBlocking());
+  ExpectTensorFloatEqual(output, {1, 3, 2, 4});
+  EXPECT_EQ(feedback.Summary(), "AllGather: 1 (non-contiguous input)\n");
+  feedback.Reset();
+}
+#endif
+
 TEST_P(TensorStrideTest, ForceContiguous) {
-  ONLY_CPU();
   auto &feedback = StrideFeedback::Instance();
   const char *name = "INFINI_TRAIN_FORCE_CONTIGUOUS";
   const char *original = std::getenv(name);
@@ -171,7 +215,7 @@ TEST_P(TensorStrideTest, ForceContiguous) {
   EXPECT_FALSE(feedback.IsStrideAware("StridedCopy"));
   feedback.Reset();
   const float value = 3;
-  Tensor base(&value, {1}, DataType::kFLOAT32);
+  Tensor base(&value, {1}, DataType::kFLOAT32, GetDevice());
   auto output = base.AsStrided({3}, {0}, 0)->Contiguous();
   ExpectTensorFloatEqual(output, {3, 3, 3});
   EXPECT_EQ(feedback.Summary(), "StridedCopy: 1 (non-contiguous input)\n");

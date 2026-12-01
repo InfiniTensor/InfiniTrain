@@ -21,10 +21,7 @@ bool Dispatcher::HasKernel(const KeyT &key) const {
 const KernelFunction &Dispatcher::GetKernel(const KeyT &key) const {
   CHECK(key_to_kernel_map_.contains(key))
       << "Kernel not found: " << key.second
-      << " on device: " << static_cast<int>(key.first)
-      << (key.first == Device::DeviceType::kCUDA && key.second == "StridedCopy"
-              ? " (CUDA 阶段 3 实现)"
-              : "");
+      << " on device: " << static_cast<int>(key.first);
 #ifdef PROFILE_MODE
   SetProfileContext(key.second, key.first);
 #endif
@@ -44,9 +41,6 @@ const Tensor *FirstNonContiguous(const TensorList &tensors) {
 }
 
 TensorPtr Copy(const Tensor &tensor) {
-  CHECK(Dispatcher::Instance().HasKernel(
-      {tensor.GetDevice().type(), "StridedCopy"}))
-      << "StridedCopy: CUDA 阶段 3 实现";
   return Dispatcher::Instance().GetKernel({tensor.GetDevice().type(), "StridedCopy"})
       .Call<TensorPtr>(tensor.Detach());
 }

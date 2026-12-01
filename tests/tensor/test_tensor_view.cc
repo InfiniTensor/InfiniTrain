@@ -13,9 +13,15 @@ using Shape = std::vector<int64_t>;
 class TensorViewTest : public InfiniTrainTest {};
 
 TEST_P(TensorViewTest, MetadataAndCopyBoundary) {
-  ONLY_CPU();
-  auto base = std::make_shared<Tensor>(Shape{2, 3}, DataType::kFLOAT32);
-  if (!base->UseViewPath()) GTEST_SKIP() << "Checks default view metadata";
+  if (IsAccelerator()) GTEST_FLAG_SET(death_test_style, "threadsafe");
+  auto base =
+      std::make_shared<Tensor>(Shape{2, 3}, DataType::kFLOAT32, GetDevice());
+  if (!base->UseViewPath()) {
+    auto transpose = base->Transpose(0, 1);
+    EXPECT_TRUE(transpose->IsContiguous());
+    EXPECT_NE(transpose->DataPtr(), base->DataPtr());
+    return;
+  }
   auto& feedback = StrideFeedback::Instance();
   feedback.Reset();
   auto check = [&](auto tensor, Shape shape, Shape strides, int64_t offset,
@@ -42,9 +48,11 @@ TEST_P(TensorViewTest, MetadataAndCopyBoundary) {
   EXPECT_TRUE(feedback.Summary().empty());
   EXPECT_EQ(feedback.Copies(), 0);
   base->Fill(17);
-  EXPECT_EQ(*static_cast<float*>(transpose->DataPtr()), 17);
+  EXPECT_EQ(*static_cast<float*>(
+                transpose->AsStrided({1}, {1}, 0)->To(Device()).DataPtr()),
+            17);
   base->Narrow(0, 1, 1)->Fill(9);
-  EXPECT_EQ(static_cast<float*>(base->DataPtr())[3], 9);
+  EXPECT_EQ(static_cast<float*>(base->To(Device()).DataPtr())[3], 9);
   EXPECT_DEATH(transpose->View({6}), "strides=");
   EXPECT_DEATH(base->Expand({2, 4}), "non-singleton");
   auto packed = transpose->Reshape({6});
@@ -65,19 +73,20 @@ TEST_P(TensorViewTest, MetadataAndCopyBoundary) {
 }
 
 TEST_P(TensorViewTest, VoidKernelReadAndWriteBoundaries) {
-  ONLY_CPU();
   auto input = std::make_shared<Tensor>(Shape{2, 3}, DataType::kFLOAT32);
   for (int index = 0; index < 6; ++index)
     static_cast<float*>(input->DataPtr())[index] = index;
+  input = std::make_shared<Tensor>(input->To(GetDevice()));
   auto gradient = input->AsStrided({3, 2}, {1, 3}, 0);
-  auto target = std::make_shared<Tensor>(gradient->Dims(), gradient->Dtype());
+  auto target = std::make_shared<Tensor>(gradient->Dims(), gradient->Dtype(),
+                                         GetDevice());
   target->Fill(0);
   auto& feedback = StrideFeedback::Instance();
   feedback.Reset();
   auto& dispatcher = Dispatcher::Instance();
   auto cpu = target->GetDevice().type();
   dispatcher.Call<void>({cpu, "AccumulateGrad"}, gradient, 1.0f, target);
-  EXPECT_EQ(static_cast<float*>(target->DataPtr())[1], 3);
+  EXPECT_EQ(static_cast<float*>(target->To(Device()).DataPtr())[1], 3);
   EXPECT_NE(feedback.Summary().find("AccumulateGrad: 1"), std::string::npos);
   EXPECT_DEATH(
       dispatcher.Call<void>({cpu, "AccumulateGrad"}, gradient, 1.0f, gradient),
@@ -87,16 +96,18 @@ TEST_P(TensorViewTest, VoidKernelReadAndWriteBoundaries) {
 }
 
 TEST_P(TensorViewTest, TypedSplitChunkAndEmptyAxis) {
-  ONLY_CPU();
   auto base = std::make_shared<Tensor>(Shape{2, 5}, DataType::kINT64);
   for (int index = 0; index < 10; ++index)
     static_cast<int64_t*>(base->DataPtr())[index] = (1LL << 40) + index;
-  auto empty = std::make_shared<Tensor>(Shape{2, 0}, DataType::kFLOAT32);
+  base = std::make_shared<Tensor>(base->To(GetDevice()));
+  auto empty =
+      std::make_shared<Tensor>(Shape{2, 0}, DataType::kFLOAT32, GetDevice());
   const auto max_offset = std::numeric_limits<int64_t>::max();
   auto far = base->AsStrided({0}, {1}, max_offset)->Contiguous();
   EXPECT_EQ(far->StorageOffset(), max_offset);
   EXPECT_EQ(far->DataPtr(), base->DataPtr());
-  auto scalar = std::make_shared<Tensor>(Shape{}, DataType::kFLOAT32);
+  auto scalar =
+      std::make_shared<Tensor>(Shape{}, DataType::kFLOAT32, GetDevice());
   EXPECT_EQ(scalar->Squeeze(0)->Transpose(0, -1)->Dims(), Shape{});
   ASSERT_EQ(base->Split(std::numeric_limits<int64_t>::max(), 1).size(), 1);
   for (bool chunk : {false, true}) {
@@ -105,7 +116,8 @@ TEST_P(TensorViewTest, TypedSplitChunkAndEmptyAxis) {
     for (const auto& block : blocks) {
       ASSERT_EQ(block->Dtype(), DataType::kINT64);
       auto packed = block->Contiguous();
-      auto* ptr = static_cast<int64_t*>(packed->DataPtr());
+      auto host = packed->To(Device());
+      auto* ptr = static_cast<int64_t*>(host.DataPtr());
       values.insert(values.end(), ptr, ptr + packed->NumElements());
     }
     EXPECT_EQ(values,
@@ -116,7 +128,8 @@ TEST_P(TensorViewTest, TypedSplitChunkAndEmptyAxis) {
     for (const auto& block : zero) EXPECT_EQ(block->Dims(), (Shape{2, 0}));
   }
   auto sliced = base->Transpose(0, 1)->Slice(0, 2, 4)->Contiguous();
-  EXPECT_EQ(*static_cast<int64_t*>(sliced->DataPtr()), (1LL << 40) + 2);
+  EXPECT_EQ(*static_cast<int64_t*>(sliced->To(Device()).DataPtr()),
+            (1LL << 40) + 2);
 }
 INFINI_TRAIN_REGISTER_TEST(TensorViewTest);
 }  // namespace
