@@ -52,6 +52,9 @@ std::shared_ptr<Tensor> MatmulForward(const std::shared_ptr<Tensor> &input,
   // B = input.T[*, k, m]
   // NOTE(zbl): the last cublasGemmAlgo_t param has no effect on GPU arch >=
   // sm_80(Ampere)
+  CHECK(input->IsContiguous()) << __func__;
+  CHECK(other->IsContiguous()) << __func__;
+  CHECK(output->IsContiguous()) << __func__;
   Dispatcher::Instance().Call<void>({device.type(), "Gemm"}, device,
                                     GemmParams{
                                         .trans_a = GemmTranspose::kNoTranspose,
@@ -131,6 +134,9 @@ std::shared_ptr<Tensor> MatmulBackwardInput(
   // C = A.T * B ==> grad_input.T[*, k, m] = other[*, k, n] * grad_output.T[*,
   // n, m] C = grad_input.T[*, k, m] A = other.T[*, n, k] B = grad_output.T[*,
   // n, m]
+  CHECK(other->IsContiguous()) << __func__;
+  CHECK(grad_output_promoted->IsContiguous()) << __func__;
+  CHECK(grad_input->IsContiguous()) << __func__;
   Dispatcher::Instance().Call<void>({device.type(), "Gemm"}, device,
                                     GemmParams{
                                         .trans_a = GemmTranspose::kTranspose,
@@ -209,6 +215,9 @@ std::shared_ptr<Tensor> MatmulBackwardOther(
   // C = A * B.T ==> grad_other.T[*, n, k] = grad_output.T[*, n, m] * input[*,
   // m, k] C = grad_other.T[*, n, k] A = grad_output.T[*, n, m] B = input.T[*,
   // k, m]
+  CHECK(input1->IsContiguous()) << __func__;
+  CHECK(grad_output_promoted->IsContiguous()) << __func__;
+  CHECK(grad_other->IsContiguous()) << __func__;
   Dispatcher::Instance().Call<void>({device.type(), "Gemm"}, device,
                                     GemmParams{
                                         .trans_a = GemmTranspose::kNoTranspose,

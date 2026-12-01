@@ -167,6 +167,7 @@ std::shared_ptr<Work> ProcessGroup::AllReduce(
   auto work = std::make_shared<Work>(device, comm);
   runtime_impl_->EventRecord(work->ready_event(), compute_stream);
   runtime_impl_->StreamWaitEvent(comm_stream, work->ready_event(), 0);
+  CHECK(tensor->IsContiguous()) << __func__;
   ccl_impl_->AllReduce(tensor->DataPtr(), tensor->DataPtr(),
                        tensor->NumElements(), tensor->Dtype(), reduce_op, comm,
                        comm_stream);
@@ -200,6 +201,8 @@ std::shared_ptr<Work> ProcessGroup::Reduce(
   auto work = std::make_shared<Work>(device, comm);
   runtime_impl_->EventRecord(work->ready_event(), compute_stream);
   runtime_impl_->StreamWaitEvent(comm_stream, work->ready_event(), 0);
+  CHECK(input->IsContiguous()) << __func__;
+  CHECK(output->IsContiguous()) << __func__;
   ccl_impl_->Reduce(input->DataPtr(), output->DataPtr(), input->NumElements(),
                     input->Dtype(), reduce_op, root_rank_in_group, comm,
                     comm_stream);
@@ -224,6 +227,8 @@ std::shared_ptr<Work> ProcessGroup::AllGather(
   auto work = std::make_shared<Work>(device, comm);
   runtime_impl_->EventRecord(work->ready_event(), compute_stream);
   runtime_impl_->StreamWaitEvent(comm_stream, work->ready_event(), 0);
+  CHECK(input->IsContiguous()) << __func__;
+  CHECK(output->IsContiguous()) << __func__;
   ccl_impl_->AllGather(input->DataPtr(), output->DataPtr(),
                        input->NumElements(), input->Dtype(), comm, comm_stream);
   runtime_impl_->EventRecord(work->done_event(), comm_stream);
@@ -248,6 +253,8 @@ std::shared_ptr<Work> ProcessGroup::ReduceScatter(
   auto work = std::make_shared<Work>(device, comm);
   runtime_impl_->EventRecord(work->ready_event(), compute_stream);
   runtime_impl_->StreamWaitEvent(comm_stream, work->ready_event(), 0);
+  CHECK(input->IsContiguous()) << __func__;
+  CHECK(output->IsContiguous()) << __func__;
   ccl_impl_->ReduceScatter(input->DataPtr(), output->DataPtr(),
                            output->NumElements(), input->Dtype(), reduce_op,
                            comm, comm_stream);
@@ -282,6 +289,7 @@ std::shared_ptr<Work> ProcessGroup::Broadcast(
   for (const auto &tensor : tensors) {
     CHECK_NOTNULL(tensor);
     CHECK_EQ(device, tensor->GetDevice());
+    CHECK(tensor->IsContiguous()) << __func__;
     const void *send_buffer =
         (group_rank == root_rank_in_group) ? tensor->DataPtr() : nullptr;
     ccl_impl_->Broadcast(send_buffer, tensor->DataPtr(), tensor->NumElements(),
@@ -349,6 +357,8 @@ std::shared_ptr<Work> ProcessGroup::Scatter(
       const auto &input_tensor =
           input_tensors[static_cast<size_t>(group_rank) * num_outputs +
                         tensor_idx];
+      CHECK(output_tensors[tensor_idx]->IsContiguous()) << __func__;
+      CHECK(input_tensor->IsContiguous()) << __func__;
       runtime_impl_->MemcpyAsync(
           output_tensors[tensor_idx]->DataPtr(), input_tensor->DataPtr(),
           input_tensor->SizeInBytes(), core::MemcpyKind::kD2D, comm_stream);
@@ -362,6 +372,7 @@ std::shared_ptr<Work> ProcessGroup::Scatter(
       for (size_t tensor_idx = 0; tensor_idx < num_outputs; ++tensor_idx) {
         const auto &input_tensor =
             input_tensors[static_cast<size_t>(rank) * num_outputs + tensor_idx];
+        CHECK(input_tensor->IsContiguous()) << __func__;
         ccl_impl_->Send(input_tensor->DataPtr(), input_tensor->NumElements(),
                         input_tensor->Dtype(), rank, comm, comm_stream);
       }
@@ -369,6 +380,7 @@ std::shared_ptr<Work> ProcessGroup::Scatter(
   } else {
     core::CclGroupGuard ccl_group_guard(device.type());
     for (const auto &output_tensor : output_tensors) {
+      CHECK(output_tensor->IsContiguous()) << __func__;
       ccl_impl_->Recv(output_tensor->DataPtr(), output_tensor->NumElements(),
                       output_tensor->Dtype(), root_rank_in_group, comm,
                       comm_stream);
@@ -401,6 +413,8 @@ std::shared_ptr<Work> ProcessGroup::AlltoAll(
   auto work = std::make_shared<Work>(device, comm);
   runtime_impl_->EventRecord(work->ready_event(), compute_stream);
   runtime_impl_->StreamWaitEvent(comm_stream, work->ready_event(), 0);
+  CHECK(input->IsContiguous()) << __func__;
+  CHECK(output->IsContiguous()) << __func__;
   ccl_impl_->AlltoAll(input->DataPtr(), output->DataPtr(),
                       input->NumElements() / world_size_, input->Dtype(), comm,
                       comm_stream);
@@ -430,6 +444,7 @@ std::shared_ptr<Work> ProcessGroup::Send(
   for (const auto &tensor : tensors) {
     CHECK_NOTNULL(tensor);
     CHECK_EQ(device, tensor->GetDevice());
+    CHECK(tensor->IsContiguous()) << __func__;
     ccl_impl_->Send(tensor->DataPtr(), tensor->NumElements(), tensor->Dtype(),
                     dest_rank, comm, comm_stream);
   }
@@ -459,6 +474,7 @@ std::shared_ptr<Work> ProcessGroup::Recv(
   for (const auto &tensor : tensors) {
     CHECK_NOTNULL(tensor);
     CHECK_EQ(device, tensor->GetDevice());
+    CHECK(tensor->IsContiguous()) << __func__;
     ccl_impl_->Recv(tensor->DataPtr(), tensor->NumElements(), tensor->Dtype(),
                     src_rank, comm, comm_stream);
   }
@@ -493,6 +509,7 @@ std::shared_ptr<Work> ProcessGroup::BatchSendRecv(const std::vector<P2POp> &ops,
       CHECK_EQ(device, op.tensor->GetDevice());
       CHECK_GE(op.peer_rank, 0);
       CHECK_LT(op.peer_rank, world_size_);
+      CHECK(op.tensor->IsContiguous()) << __func__;
       if (op.type == P2POpType::kSend) {
         ccl_impl_->Send(op.tensor->DataPtr(), op.tensor->NumElements(),
                         op.tensor->Dtype(), op.peer_rank, comm, comm_stream);
@@ -546,6 +563,8 @@ std::vector<std::shared_ptr<Tensor>> ProcessGroup::BroadCast_(
     core::DeviceGuard guard(devices[i]);
     for (size_t j = 0; j < input_tensors.size(); ++j) {
       const auto &input_tensor = input_tensors[j];
+      CHECK(input_tensor->IsContiguous()) << __func__;
+      CHECK(outputs[i * input_tensors.size() + j]->IsContiguous()) << __func__;
       const void *send_buffer =
           (static_cast<int>(i) == root ? input_tensor->DataPtr() : nullptr);
       ccl_impl_->Broadcast(send_buffer,
@@ -591,6 +610,8 @@ std::vector<std::shared_ptr<Tensor>> ProcessGroup::ReduceAddCoalesced(
     core::DeviceGuard guard(devices[i]);
     for (size_t j = 0; j < grads[i].size(); ++j) {
       const auto &grad = grads[i][j];
+      CHECK(grad->IsContiguous()) << __func__;
+      CHECK(outputs[j]->IsContiguous()) << __func__;
       ccl_impl_->Reduce(grad->DataPtr(), outputs[j]->DataPtr(),
                         grad->NumElements(), grad->Dtype(),
                         comm::ReduceOpType::kSum, root, comms[i], streams[i]);
@@ -623,6 +644,8 @@ std::vector<std::shared_ptr<Tensor>> ProcessGroup::Scatter_(
   core::CclGroupGuard ccl_group_guard(devices[0].type());
   for (size_t i = 0; i < devices.size(); ++i) {
     core::DeviceGuard guard(devices[i]);
+    CHECK(split_tensors[i]->IsContiguous()) << __func__;
+    CHECK(outputs[i]->IsContiguous()) << __func__;
     ccl_impl_->Send(split_tensors[i]->DataPtr(),
                     split_tensors[i]->NumElements(), tensor->Dtype(), i,
                     comms[src_rank], streams[src_rank]);
@@ -667,6 +690,8 @@ std::shared_ptr<Tensor> ProcessGroup::Gather(
     core::DeviceGuard guard(devices[i]);
     auto &tensor = tensors[i];
     size_t num_elements = tensor->NumElements();
+    CHECK(tensor->IsContiguous()) << __func__;
+    CHECK(output->IsContiguous()) << __func__;
     void *send_ptr = tensor->DataPtr();
     auto *recv_ptr = static_cast<int8_t *>(output->DataPtr()) + offset;
     ccl_impl_->Send(send_ptr, num_elements, dtype, dest_rank, comms[i],

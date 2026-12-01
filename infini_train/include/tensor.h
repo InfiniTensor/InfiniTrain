@@ -81,6 +81,11 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   size_t SizeInBytes() const;
 
   const std::vector<int64_t> &Dims() const;
+  const std::vector<int64_t> &Strides() const;
+  int64_t StorageOffset() const;
+  std::shared_ptr<Tensor> AsStrided(const std::vector<int64_t> &sizes,
+                                    const std::vector<int64_t> &strides,
+                                    int64_t storage_offset) const;
   size_t NumElements() const;
   DataType Dtype() const;
 
@@ -153,10 +158,6 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
 
   std::shared_ptr<Tensor> View(const std::vector<int64_t> &dims);
   std::shared_ptr<Tensor> Contiguous();
-  // FIXME: Currently returns true unconditionally. Requires stride tracking in
-  // the Tensor class before this can be implemented correctly. The guard in
-  // elementwise.cu ensures non-contiguous tensors fall back to the broadcast
-  // path until this is resolved.
   bool IsContiguous() const;
   std::shared_ptr<Tensor> Flatten(int64_t start = 0, int64_t end = -1);
   std::shared_ptr<Tensor> Squeeze(int64_t dim);
@@ -246,8 +247,9 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   std::shared_ptr<TensorBuffer> buffer_;
   size_t offset_ = 0;
   std::vector<int64_t> dims_;
+  std::vector<int64_t> strides_;
   size_t num_elements_ = 0;
-  DataType dtype_;
+  DataType dtype_ = DataType::kFLOAT32;
 
   // autograd related
  public:

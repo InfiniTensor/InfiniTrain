@@ -41,6 +41,9 @@ std::shared_ptr<Tensor> OuterForward(const std::shared_ptr<Tensor> &input,
   // output[M, N] = input[M, 1] * other.T[1, N]
   // output.T[N, M] = other[N, 1] * input.T[1, M]
   // This is a GEMM with k=1: C[N,M] = A[N,1] * B[1,M]
+  CHECK(input->IsContiguous()) << __func__;
+  CHECK(other->IsContiguous()) << __func__;
+  CHECK(output->IsContiguous()) << __func__;
   Dispatcher::Instance().Call<void>({device.type(), "Gemm"}, device,
                                     GemmParams{
                                         .trans_a = GemmTranspose::kNoTranspose,
@@ -110,6 +113,11 @@ std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> OuterBackward(
 
   auto device = input->GetDevice();
 
+  CHECK(input_promoted->IsContiguous()) << __func__;
+  CHECK(other_promoted->IsContiguous()) << __func__;
+  CHECK(grad_output_promoted->IsContiguous()) << __func__;
+  CHECK(grad_input->IsContiguous()) << __func__;
+  CHECK(grad_other->IsContiguous()) << __func__;
   switch (promoted_type) {
     case DataType::kFLOAT32: {
       // grad_input[M] = grad_output[M, N] × other[N]

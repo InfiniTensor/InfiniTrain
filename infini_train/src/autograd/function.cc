@@ -316,9 +316,9 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
     grad_outputs_[grad_output_idx] = std::move(grad_output);
     ++grad_outputs_reached_;
   } else {
-    auto kernel =
-        Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
-    kernel.Call<void>(grad_output, 1.0f, grad_outputs_.at(grad_output_idx));
+    Dispatcher::Instance().Call<void>(
+        {device.type(), "AccumulateGrad"}, grad_output, 1.0f,
+        grad_outputs_.at(grad_output_idx));
   }
   ++dependencies_reached_;
   if (grad_outputs_reached_ == grad_outputs_.size() &&

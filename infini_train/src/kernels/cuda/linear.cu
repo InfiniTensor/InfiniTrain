@@ -97,6 +97,9 @@ std::shared_ptr<Tensor> LinearForward(const std::shared_ptr<Tensor> &input,
   // When bs==1 and fp32, use cublasSgemv (more efficient than GEMM for
   // matrix-vector). cublasSgemv does not support bf16, so bf16 falls through to
   // Gemm.
+  CHECK(input->IsContiguous()) << __func__;
+  CHECK(weight->IsContiguous()) << __func__;
+  CHECK(output->IsContiguous()) << __func__;
   if (bs == 1 && dtype == DataType::kFLOAT32) {
     SgemvCuda(
         device,
@@ -202,6 +205,9 @@ std::shared_ptr<Tensor> LinearBackwardInput(
   // When bs==1 and fp32, use cublasSgemv (more efficient than GEMM for
   // matrix-vector). cublasSgemv does not support bf16, so bf16 falls through to
   // Gemm.
+  CHECK(weight->IsContiguous()) << __func__;
+  CHECK(grad_output_promoted->IsContiguous()) << __func__;
+  CHECK(grad_input->IsContiguous()) << __func__;
   if (bs == 1 && compute_dtype == DataType::kFLOAT32) {
     SgemvCuda(
         grad_output->GetDevice(),
@@ -297,6 +303,9 @@ std::shared_ptr<Tensor> LinearBackwardWeight(
   // C = d_weight.T[out_features, in_features]
   // A = d_output.T[out_features, bs]
   // B = input.T[in_features, bs]
+  CHECK(input->IsContiguous()) << __func__;
+  CHECK(grad_output_promoted->IsContiguous()) << __func__;
+  CHECK(grad_weight->IsContiguous()) << __func__;
   const void *a =
       transpose ? input->DataPtr() : grad_output_promoted->DataPtr();
   const void *b =

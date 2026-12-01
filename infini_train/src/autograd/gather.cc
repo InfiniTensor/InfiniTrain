@@ -14,8 +14,8 @@ std::vector<std::shared_ptr<Tensor>> Gather::Forward(
   const auto &index = input_tensors[1];
 
   auto device = input->GetDevice().type();
-  auto kernel = Dispatcher::Instance().GetKernel({device, "GatherForward"});
-  return {kernel.Call<std::shared_ptr<Tensor>>(input, index, dim_)};
+  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+      {device, "GatherForward"}, input, index, dim_)};
 }
 
 void Gather::SetupContext(
@@ -35,11 +35,9 @@ std::vector<std::shared_ptr<Tensor>> Gather::Backward(
   const auto &index = saved_tensors[0];
 
   auto device = grad_outputs[0]->GetDevice();
-  auto kernel =
-      Dispatcher::Instance().GetKernel({device.type(), "GatherBackward"});
-  return {kernel.Call<std::shared_ptr<Tensor>>(grad_output, index, dim_,
-                                               input_dims_),
-          nullptr};
+  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+      {device.type(), "GatherBackward"}, grad_output, index, dim_, input_dims_),
+      nullptr};
 }
 
 }  // namespace infini_train::autograd

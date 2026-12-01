@@ -93,9 +93,9 @@ void SGD::Step() {
     }
     auto device = param->GetDevice();
     core::DeviceGuard guard(device);
-    auto kernel =
-        Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
-    kernel.Call<void>(param->grad(), -learning_rate_, param);
+    Dispatcher::Instance().Call<void>(
+        {device.type(), "AccumulateGrad"}, param->grad(), -learning_rate_,
+        param);
   }
 }
 
@@ -160,10 +160,9 @@ void Adam::Step() {
 
     auto device = param->GetDevice();
     core::DeviceGuard guard(device);
-    auto kernel =
-        Dispatcher::Instance().GetKernel({device.type(), "AdamAccumulateGrad"});
-    kernel.Call<void>(grad, param, m, v, learning_rate_, beta1_, beta2_, eps_,
-                      t_);
+    Dispatcher::Instance().Call<void>(
+        {device.type(), "AdamAccumulateGrad"}, grad, param, m, v,
+        learning_rate_, beta1_, beta2_, eps_, t_);
   }
 }
 
@@ -194,6 +193,7 @@ std::unordered_map<std::string, std::shared_ptr<Tensor>> Adam::StateDict()
 
   auto t_tensor = std::make_shared<Tensor>(std::vector<int64_t>{},
                                            DataType::kINT64, Device());
+  CHECK(t_tensor->IsContiguous()) << __func__;
   *static_cast<int64_t *>(t_tensor->DataPtr()) = t_;
   state.emplace(std::string(kAdamStepKey), t_tensor);
   return state;
@@ -217,6 +217,7 @@ void Adam::LoadStateDict(
   CHECK(state_dict.contains(step_key))
       << "Missing optimizer state: " << step_key;
   const Tensor t_cpu = state_dict.at(step_key)->To(Device());
+  CHECK(t_cpu.IsContiguous()) << __func__;
   t_ = *static_cast<const int64_t *>(t_cpu.DataPtr());
 }
 }  // namespace optimizers

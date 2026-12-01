@@ -164,8 +164,8 @@ std::vector<std::shared_ptr<Tensor>> Concat::Forward(
   CHECK_GE(input_tensors.size(), 2);
   const auto device = input_tensors[0]->GetDevice().type();
 
-  auto kernel = Dispatcher::Instance().GetKernel({device, "ConcatForward"});
-  return {kernel.Call<std::shared_ptr<Tensor>>(input_tensors, dim_)};
+  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+      {device, "ConcatForward"}, input_tensors, dim_)};
 }
 
 void Concat::SetupContext(
@@ -181,9 +181,8 @@ std::vector<std::shared_ptr<Tensor>> Concat::Backward(
   const auto &grad_output = grad_outputs[0];
 
   auto device = grad_output->GetDevice().type();
-  auto kernel = Dispatcher::Instance().GetKernel({device, "ConcatBackward"});
-  return kernel.Call<std::vector<std::shared_ptr<Tensor>>>(
-      grad_output, input_dims_list_, dim_);
+  return Dispatcher::Instance().Call<std::vector<std::shared_ptr<Tensor>>>(
+      {device, "ConcatBackward"}, grad_output, input_dims_list_, dim_);
 }
 
 std::vector<std::shared_ptr<Tensor>> Slice::Forward(

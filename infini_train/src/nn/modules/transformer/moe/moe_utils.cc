@@ -85,6 +85,7 @@ PermutationMetadata BuildPermutationMetadata(
 
   Tensor routing_map_cpu_storage = routing_map->To(Device());
   auto routing_map_cpu = std::make_shared<Tensor>(routing_map_cpu_storage);
+  CHECK(routing_map_cpu->IsContiguous()) << __func__;
   const auto *routing_map_ptr =
       static_cast<const bool *>(routing_map_cpu->DataPtr());
 
@@ -119,6 +120,10 @@ PermutationMetadata BuildPermutationMetadata(
                                DataType::kINT64, Device());
   auto tokens_per_expert_cpu = std::make_shared<Tensor>(
       std::vector<int64_t>{num_experts}, DataType::kINT64, Device());
+  CHECK(sorted_indices_cpu->IsContiguous()) << __func__;
+  CHECK(selected_probs_indices_cpu->IsContiguous()) << __func__;
+  CHECK(expanded_sorted_indices_cpu->IsContiguous()) << __func__;
+  CHECK(tokens_per_expert_cpu->IsContiguous()) << __func__;
   auto *sorted_indices_ptr =
       static_cast<int64_t *>(sorted_indices_cpu->DataPtr());
   auto *selected_probs_indices_ptr =

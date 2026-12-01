@@ -33,4 +33,16 @@ class NoOp : public Function {
   std::vector<int64_t> input_dims_;
 };
 
+class StridedCopy : public Function {
+ public:
+  StridedCopy();
+  std::vector<std::shared_ptr<Tensor>> Forward(
+      const std::vector<std::shared_ptr<Tensor>> &inputs) override;
+  std::vector<std::shared_ptr<Tensor>> Backward(
+      const std::vector<std::shared_ptr<Tensor>> &grads) override;
+
+ private:
+  std::vector<int64_t> dims_;
+};
+
 }  // namespace infini_train::autograd

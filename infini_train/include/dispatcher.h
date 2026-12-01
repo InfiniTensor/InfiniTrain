@@ -1,20 +1,55 @@
 #pragma once
 
 #include <map>
+#include <memory>
 #include <ostream>
 #include <string>
 #include <type_traits>  // IWYU pragma: keep
 #include <utility>
+#include <vector>
 
 #include "glog/logging.h"
 
 #include "infini_train/include/common/common.h"
 #include "infini_train/include/device.h"
+#include "infini_train/include/stride_feedback.h"
 #ifdef PROFILE_MODE
 #include "infini_train/include/profiler.h"
 #endif
 
 namespace infini_train {
+class Tensor;
+
+namespace stride {
+using TensorPtr = std::shared_ptr<Tensor>;
+using TensorList = std::vector<TensorPtr>;
+
+const Tensor *FirstNonContiguous(const TensorPtr &tensor);
+const Tensor *FirstNonContiguous(const TensorList &tensors);
+template <typename Arg>
+const Tensor *FirstNonContiguous(const Arg &) {
+  return nullptr;
+}
+
+TensorPtr Copy(const Tensor &tensor);
+TensorPtr Prepare(const TensorPtr &tensor);
+TensorList Prepare(const TensorList &tensors);
+template <typename Arg>
+const Arg &Prepare(const Arg &arg) {
+  return arg;
+}
+void Report(const std::string &name, const Tensor &tensor, bool writes);
+}  // namespace stride
+
+template <typename Arg>
+using KernelArg = std::conditional_t<std::is_class_v<std::decay_t<Arg>>,
+                                     const std::decay_t<Arg> &,
+                                     std::decay_t<Arg>>;
+
+template <auto Kernel, typename Ret, typename... Args>
+auto AdaptKernel(Ret (*)(Args...)) {
+  return +[](KernelArg<Args>... args) -> Ret { return Kernel(args...); };
+}
 
 class KernelFunction {
  public:
@@ -24,23 +59,23 @@ class KernelFunction {
 
   // TODO(dcj): support auto-deduction of return type and parameter types
   template <typename RetT, class... ArgsT>
-  RetT Call(ArgsT... args) const {
+  RetT Call(const ArgsT &...args) const {
 #ifdef PROFILE_MODE
     const auto &ctx = GetProfileContext();
     Profiler::Instance().StartRecord(ctx.name, ctx.device);
 #endif
 
-    using FuncT = RetT (*)(ArgsT...);
+    using FuncT = RetT (*)(KernelArg<ArgsT>...);
     auto fn = reinterpret_cast<FuncT>(func_ptr_);
 
     if constexpr (std::is_void_v<RetT>) {
-      fn(std::forward<ArgsT>(args)...);
+      fn(args...);
 #ifdef PROFILE_MODE
       Profiler::Instance().EndRecord(ctx.name, ctx.device);
 #endif
       return;
     } else {
-      RetT ret = fn(std::forward<ArgsT>(args)...);
+      RetT ret = fn(args...);
 #ifdef PROFILE_MODE
       Profiler::Instance().EndRecord(ctx.name, ctx.device);
 #endif
@@ -60,7 +95,7 @@ class Dispatcher {
 
   bool HasKernel(const KeyT &key) const;
 
-  const KernelFunction &GetKernel(KeyT key) const;
+  const KernelFunction &GetKernel(const KeyT &key) const;
 
   template <typename FuncT>
   void Register(const KeyT &key, FuncT &&kernel) {
@@ -71,12 +106,19 @@ class Dispatcher {
   }
 
   template <typename RetT, class... ArgsT>
-  RetT Call(KeyT key, ArgsT... args) const {
-    auto kernel = this->GetKernel(key);
-#ifdef PROFILE_MODE
-    SetProfileContext(key.second, key.first);
-#endif
-    return kernel.Call<RetT>(std::forward<ArgsT>(args)...);
+  RetT Call(const KeyT &key, const ArgsT &...args) const {
+    const Tensor *first = nullptr;
+    if (((first = stride::FirstNonContiguous(args)) || ...) &&
+        !StrideFeedback::Instance().IsStrideAware(key.second)) {
+      stride::Report(key.second, *first, std::is_void_v<RetT>);
+      if constexpr (!std::is_void_v<RetT>) {
+        auto invoke = [&](const auto &...prepared) {
+          return GetKernel(key).Call<RetT>(prepared...);
+        };
+        return invoke(stride::Prepare(args)...);
+      }
+    }
+    return GetKernel(key).Call<RetT>(args...);
   }
 
  private:
@@ -90,6 +132,6 @@ class Dispatcher {
       infini_train_kernel_,                                               \
       CAT(kernel_name, CAT(_registered_, __COUNTER__))) = []() {          \
     infini_train::Dispatcher::Instance().Register({device, #kernel_name}, \
-                                                  kernel_func);           \
+        infini_train::AdaptKernel<kernel_func>(kernel_func));             \
     return true;                                                          \
   }();

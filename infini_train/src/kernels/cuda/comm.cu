@@ -40,16 +40,11 @@ std::vector<std::shared_ptr<Tensor>> ReduceAddCoalesced(
           std::make_shared<Tensor>(grads[i][j]->To(destination)));
     }
   }
-  // NOTE(zbl): To ensure Profiler works correctly, there should not be any
-  // other kernel calls
-  //            between GetKernel and kernel.Call, otherwise ProfileContext
-  //            would be tainted
-  auto kernel =
-      Dispatcher::Instance().GetKernel({destination.type(), "AccumulateGrad"});
   for (int i = 0; i < grads.size(); ++i) {
     for (int j = 0; j < grads[i].size(); ++j) {
-      kernel.Call<void>(to_destination_grads[i][j], static_cast<float>(1.0),
-                        outputs[j]);
+      Dispatcher::Instance().Call<void>(
+          {destination.type(), "AccumulateGrad"}, to_destination_grads[i][j],
+          static_cast<float>(1.0), outputs[j]);
     }
   }
   return outputs;
@@ -76,17 +71,15 @@ std::shared_ptr<Tensor> Gather(
   for (const auto &tensor : tensors) {
     outputs.push_back(std::make_shared<Tensor>(tensor->To(destination)));
   }
-  auto kernel = Dispatcher::Instance().GetKernel(
-      {tensors[0]->GetDevice().type(), "StackForward"});
-  auto gathered_tensor = kernel.Call<std::shared_ptr<Tensor>>(outputs, dim);
+  auto gathered_tensor = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+      {tensors[0]->GetDevice().type(), "StackForward"}, outputs, dim);
   auto old_dims = gathered_tensor->Dims();
   std::vector<int64_t> new_dims{old_dims[0] * old_dims[1]};
   for (int i = 2; i < old_dims.size(); ++i) {
     new_dims.push_back(old_dims[i]);
   }
-  auto view_kernel =
-      Dispatcher::Instance().GetKernel({destination.type(), "NoOpForward"});
-  return view_kernel.Call<std::shared_ptr<Tensor>>(gathered_tensor, new_dims);
+  return Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+      {destination.type(), "NoOpForward"}, gathered_tensor, new_dims);
 }
 }  // namespace infini_train::kernels::cuda::comm
 

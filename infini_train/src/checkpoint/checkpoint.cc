@@ -394,6 +394,7 @@ Checkpoint::SavedTensorLocations Checkpoint::SaveStateDict(
         name, SavedTensorLocation{.data_offset = static_cast<uint64_t>(
                                       static_cast<std::streamoff>(data_offset)),
                                   .byte_size = bytes});
+    CHECK(cpu_tensor.IsContiguous()) << __func__;
     ofs.write(reinterpret_cast<const char *>(cpu_tensor.DataPtr()),
               static_cast<std::streamsize>(bytes));
   }
@@ -436,6 +437,7 @@ Checkpoint::LoadStateDict(const std::filesystem::path &path) {
     auto tensor = std::make_shared<Tensor>(dims, dtype, Device());
     CHECK_EQ(bytes, tensor->SizeInBytes())
         << "Tensor bytes mismatch for key: " << name;
+    CHECK(tensor->IsContiguous()) << __func__;
     ifs.read(reinterpret_cast<char *>(tensor->DataPtr()),
              static_cast<std::streamsize>(bytes));
     state.emplace(name, tensor);

@@ -7,6 +7,24 @@
 #include "infini_train/include/tensor.h"
 
 namespace infini_train::autograd {
+StridedCopy::StridedCopy() : Function("StridedCopyFunction") {}
+
+std::vector<std::shared_ptr<Tensor>> StridedCopy::Forward(
+    const std::vector<std::shared_ptr<Tensor>> &inputs) {
+  const auto &input = inputs.at(0);
+  dims_ = input->Dims();
+  CHECK(input->GetDevice().IsCPU()) << "StridedCopy: CUDA 阶段 3 实现";
+  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+      {input->GetDevice().type(), "StridedCopy"}, input)};
+}
+
+std::vector<std::shared_ptr<Tensor>> StridedCopy::Backward(
+    const std::vector<std::shared_ptr<Tensor>> &grads) {
+  const auto &grad = grads.at(0);
+  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+      {grad->GetDevice().type(), "NoOpBackward"}, dims_, grad)};
+}
+
 std::vector<std::shared_ptr<Tensor>> NoOp::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
