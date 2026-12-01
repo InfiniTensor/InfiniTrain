@@ -181,7 +181,7 @@ std::shared_ptr<Tensor> ReduceOpForward(const std::shared_ptr<Tensor> &input,
       [=]<typename T>() {
         if constexpr (std::is_same_v<ReduceFunc, CubSumOp> &&
                       std::is_same_v<FinalizeOp<T>, IdentityFinalize<T>>) {
-          if (H > 0 && H <= 4 && num_blocks > 0) {
+          if (H > 0 && H <= 16 && num_blocks > 0) {
             ShortSumKernel<<<(int64_t(num_blocks) + BLOCK_SIZE - 1) /
                                  BLOCK_SIZE,
                              BLOCK_SIZE, 0, cuda_stream>>>(

@@ -97,13 +97,20 @@ std::vector<std::shared_ptr<Tensor>> Linear::Backward(
   std::shared_ptr<Tensor> grad_weight = nullptr;
   std::shared_ptr<Tensor> grad_bias = nullptr;
 
+  auto gemm_grad = grad_output;
+  if (need_grad_input && need_grad_weight &&
+      grad_output->GetDevice().type() == Device::DeviceType::kCUDA &&
+      input->Dtype() == weight->Dtype() &&
+      grad_output->Dtype() != input->Dtype()) {
+    gemm_grad = std::make_shared<Tensor>(grad_output->To(input->Dtype()));
+  }
   if (need_grad_input) {
     grad_input =
-        linear::BackwardInput(weight, grad_output, /*transpose=*/true,
+        linear::BackwardInput(weight, gemm_grad, /*transpose=*/true,
                               in_features_, out_features_, input_dims_);
   }
   if (need_grad_weight) {
-    grad_weight = linear::BackwardWeight(input, grad_output, /*transpose=*/true,
+    grad_weight = linear::BackwardWeight(input, gemm_grad, /*transpose=*/true,
                                          in_features_, out_features_);
   }
   if (need_grad_bias) {

@@ -149,7 +149,7 @@ TEST_P(ViewTrainingTest, GroupedMatmulAndStridedSum) {
     return tensor;
   };
   for (int groups : {1, 3})
-    for (int repeats : {1, 2, 4}) {
+    for (int repeats : {1, 2, 4, 8, 16}) {
       const int heads = groups * repeats;
       auto run = [&](bool grouped) {
         auto query = parameter({2, heads, 2, 4}),
@@ -195,10 +195,10 @@ TEST_P(ViewTrainingTest, GroupedMatmulAndStridedSum) {
               static_cast<const float *>(expected.DataPtr())[index]);
 }
 template <typename Record>
-void FixedSteps(const Device &device, bool small, int steps, bool bf16,
+void FixedSteps(const Device &device, int repeats, int steps, bool bf16,
                 bool all_steps, Record record) {
   const bool cuda = device.type() == Device::DeviceType::kCUDA;
-  const bool large = cuda && !small;
+  const bool large = cuda && !repeats;
   auto config = cuda ? llama3::LLaMA3Config() : gpt2::GPT2Config();
   config.n_layer = large ? 8 : 1;
   config.n_embd = large ? 1024 : 8;
@@ -207,10 +207,10 @@ void FixedSteps(const Device &device, bool small, int steps, bool bf16,
   config.ffn_hidden_size = large ? 2816 : 32;
   config.block_size = large ? 32 : 4;
   config.vocab_size = config.original_vocab_size = large ? 256 : 16;
-  if (cuda && small) {
-    config.n_head = 4;
+  if (repeats) {
+    config.n_head = repeats;
     config.n_kv_head = 1;
-    config.n_embd = 64;
+    config.n_embd = 16 * repeats;
   }
   const bool billion = large && std::getenv("S5_1B");
   if (billion) {
@@ -301,7 +301,7 @@ TEST_P(ViewTrainingTest, FixedStepDiagnostics) {
   const int steps = count ? std::stoi(count) : 5;
   ASSERT_GE(steps, 1);
   ASSERT_LE(steps, 20);
-  FixedSteps(GetDevice(), false, steps, std::getenv("S5_BF16"), count,
+  FixedSteps(GetDevice(), 0, steps, std::getenv("S5_BF16"), count,
              [&](const std::string &key, const Tensor &host) {
                std::string_view bytes(static_cast<const char *>(host.DataPtr()),
                                       host.NumElements() * sizeof(float));
@@ -320,15 +320,16 @@ TEST_P(ViewTrainingTest, FixedStepDiagnostics) {
                ASSERT_TRUE(manifest.good());
              });
 }
-TEST_P(ViewTrainingTest, ThreeStepModeParity) {
+void CheckModeParity(const Device &device, int repeats, int steps) {
+  SCOPED_TRACE(repeats);
   const char *key = "INFINI_TRAIN_FORCE_CONTIGUOUS";
   const auto *previous = std::getenv(key);
   const std::string saved = previous ? previous : "";
   std::map<std::string, std::string> expected;
   for (bool forced : {true, false}) {
     setenv(key, forced ? "1" : "0", 1);
-    FixedSteps(GetDevice(), true, 3,
-               GetDevice().type() == Device::DeviceType::kCUDA, true,
+    FixedSteps(device, repeats, steps,
+               device.type() == Device::DeviceType::kCUDA, true,
                [&](const std::string &name, const Tensor &host) {
                  std::string bytes(static_cast<const char *>(host.DataPtr()),
                                    host.NumElements() * sizeof(float));
@@ -346,6 +347,13 @@ TEST_P(ViewTrainingTest, ThreeStepModeParity) {
   else
     unsetenv(key);
   EXPECT_TRUE(expected.empty());
+}
+TEST_P(ViewTrainingTest, ThreeStepModeParity) {
+  for (int repeats : {1, 2, 4, 8, 16}) CheckModeParity(GetDevice(), repeats, 3);
+}
+TEST_P(ViewTrainingTest, TwentyStepModeParity) {
+  SKIP_CPU();
+  CheckModeParity(GetDevice(), 8, 20);
 }
 TEST_P(ViewTrainingTest, TinyGPT2) {
   auto config = gpt2::GPT2Config();
