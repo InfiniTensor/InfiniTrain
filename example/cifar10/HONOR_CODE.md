@@ -54,3 +54,10 @@
 本 PR 在本轮（2026-12-01）追加的 BF16 AMP 训练数值失效修复（`infini_train/src/autograd/conv.cc` 的 conv 反向 dtype 对齐）、cuDNN workspace slot 分离（`infini_train/src/kernels/cuda/conv.cu`）、以及 RTX 5090 sm_120 上的 BF16 AMP 完整 5 epoch 精度（79.53%）与吞吐（1.58×）实测验证，仍属本 PR 增量贡献者**梁力兮（GitHub ID: `lkhhfd1`）** 的同一增量工作，与第一节基础实现作者闫超美的署名（见第五节）互不冲突，其署名保持不变。
 
 补充签署日期：2026年12月1日
+
+## 六、本轮（2026-12-02，MobileNetV2 DDP + profiling 验证）补充签署
+
+本轮由本人（GitHub ID: `lkhhfd1`）独立完成 RTX5090 容器上的 MobileNetV2 CUDA 训练 81.43%（5ep）验证、DDP 数据分片与梯度平均数学验证、nsys 算子级 profiling 与 24 项兼容性矩阵实测；所有数字均来自容器实测，未验证项（真·双卡 NCCL 吞吐加速比、ncu 计数器）已在报告中如实标注。本章节为新增验证工作的署名补充，前文闫超美（GitHub ID: `yanchaomei`）签署内容与日期保持不变。
+
+补充签署人：lkhhfd1
+补充签署日期：2026年12月2日

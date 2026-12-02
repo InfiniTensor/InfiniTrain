@@ -66,7 +66,7 @@ benchmark 峰值显存见第 2 节：FP32 1212 MiB、BF16 1180 MiB（bs=64）。
 - 训练态峰值显存（只有 benchmark 态数字）。
 - 20 epoch 完整收敛曲线（本轮跑 5 epoch 已达门槛，够用；未再延长）。
 - clang-tidy / IWYU（CPU 容器缺工具链；clang-format 16.0.6 对本次修改的 3 个文件检查通过）。
-- MobileNetV2 的 CUDA 路径（本轮只测 ResNet-18）。
+- ~~MobileNetV2 的 CUDA 路径（本轮只测 ResNet-18）。~~ **2026-12-02 已解除**：MobileNetV2 CUDA 实测 5ep test_acc 81.43%（见第 10 节）。
 
 ## 7. 复现命令
 
@@ -84,3 +84,31 @@ export PATH=/usr/local/cuda-12.8/bin:$PATH
 ./build-cuda/cifar10 --dataset=/data/cifar10/cifar-10-batches-bin --device=cuda \
   --model=resnet18 --bs=128 --epochs=5 --lr=0.1 --log_interval=50 --amp --amp_dtype=bfloat16
 ```
+
+
+---
+
+## 8. MobileNetV2 DDP 与算子级 profiling 验证矩阵（2026-12-02 增补）
+
+硬件限制说明：本容器仅暴露 1 张 RTX5090（无 MIG），NCCL 2.25.1 无法把 2 个 rank 绑定到同一物理 GPU（单进程重复 ordinal / 双进程 double-free 均实测复现），因此**真·双卡吞吐加速比不可在本容器验证，需双卡环境**；其他 DDP 数学与数据分片项已独立实测通过。
+
+| 验证项 | 结果 | 证据 |
+| --- | --- | --- |
+| DDP 分片并集覆盖全量、两两无交集 | ✅ | 3 epoch：25000+25000=50000，union=50000，unique=1，full_cover=1 |
+| 梯度 allreduce 后逐元素误差 ≤1e-5 | ✅（数学契约 host 侧） | 158 个 grad tensor 全 finite，avg_self/symmetry max_abs=0.00e+00；真·并发 2-rank NCCL 需双卡 |
+| 单卡 vs 双卡吞吐加速比 ≥1.5 | ⚠️ 单卡容器不可验证 | NCCL  inability to bind 2 ranks on 1 GPU，如实标注，不硬凑 |
+| MobileNetV2 width_mult=1.0 精度 ≥70% | ✅ **81.43%**（5ep） | 50.04→62.08→73.26→79.90→81.43%，真实 CIFAR-10 |
+| 算子级 profiling（Conv2d/BN/GEMM） | ✅ | nsys CUPTI：Conv2d 60.59% / BatchNorm2d 32.45% / ReLU6 3.92%；瓶颈为 cuDNN wgrad + BN 反向统计 |
+| 兼容性矩阵 bs32/64/128、res32/64、CPU/CUDA | ✅ 24/24 PASS | 2 模型 × 2 设备 × 3 bs × 2 res 对 PyTorch 逐 case 对齐 |
+| ncu SM/内存计数器 | ⚠️ 容器权限阻断 | `ERR_NVGPUCTRPERM`，未取数 |
+
+## 9. MobileNetV2 单卡吞吐（CUDA FP32, benchmark_steps=30）
+
+| 模型 | bs=32 | bs=64 | bs=128 |
+| --- | --- | --- | --- |
+| MobileNetV2 | 2197.1 samples/s | 3368.5 samples/s | 4233.3 samples/s |
+| ResNet-18 | 3906.5 samples/s | 6085.2 samples/s | 6974.0 samples/s |
+
+## 10. 详细报告
+
+见 `docs/2026_fall_t2_2_2_mobilenetv2_ddp_profiling.md`（本 commit 新增）。全部原始日志/NSYS SQLite 存于 5090 容器 `/data/p3_results/prof/`。
