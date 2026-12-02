@@ -16,9 +16,9 @@
 
 namespace infini_train::kernels::cpu {
 std::shared_ptr<Tensor> ReduceOpForward(
-    const std::shared_ptr<Tensor>& input, const int64_t dim,
+    const std::shared_ptr<Tensor> &input, const int64_t dim,
     const bool keep_dim,
-    const std::function<float(const float*, int64_t, int64_t)>& reduce_fn) {
+    const std::function<float(const float *, int64_t, int64_t)> &reduce_fn) {
   const auto &input_dims = input->Dims();
   int64_t actual_dim = dim < 0 ? dim + input_dims.size() : dim;
   CHECK_GE(actual_dim, 0);
@@ -134,7 +134,7 @@ std::shared_ptr<Tensor> ReduceOpBackward(
 std::shared_ptr<Tensor> MeanForward(const std::shared_ptr<Tensor> &input,
                                     const int64_t dim, const bool keep_dim) {
   return ReduceOpForward(input, dim, keep_dim,
-                         [](const float* data, int64_t len, int64_t stride) {
+                         [](const float *data, int64_t len, int64_t stride) {
                            float sum = 0.0f;
                            for (int64_t i = 0; i < len; ++i) {
                              sum += data[i * stride];
@@ -154,7 +154,7 @@ std::shared_ptr<Tensor> MeanBackward(const std::shared_ptr<Tensor> &grad_output,
 std::shared_ptr<Tensor> SumForward(const std::shared_ptr<Tensor> &input,
                                    const int64_t dim, const bool keep_dim) {
   return ReduceOpForward(input, dim, keep_dim,
-                         [](const float* data, int64_t len, int64_t stride) {
+                         [](const float *data, int64_t len, int64_t stride) {
                            float sum = 0.0f;
                            for (int64_t i = 0; i < len; ++i) {
                              sum += data[i * stride];
@@ -173,7 +173,7 @@ std::shared_ptr<Tensor> SumBackward(const std::shared_ptr<Tensor> &grad_output,
 std::shared_ptr<Tensor> MaxForward(const std::shared_ptr<Tensor> &input,
                                    const int64_t dim, const bool keep_dim) {
   return ReduceOpForward(
-      input, dim, keep_dim, [](const float* data, int64_t len, int64_t stride) {
+      input, dim, keep_dim, [](const float *data, int64_t len, int64_t stride) {
         float max_val = -std::numeric_limits<float>::infinity();
         for (int64_t i = 0; i < len; ++i) {
           max_val = std::max(max_val, data[i * stride]);
@@ -194,7 +194,7 @@ std::shared_ptr<Tensor> MaxBackward(const std::shared_ptr<Tensor> &grad_output,
 std::shared_ptr<Tensor> MinForward(const std::shared_ptr<Tensor> &input,
                                    const int64_t dim, const bool keep_dim) {
   return ReduceOpForward(
-      input, dim, keep_dim, [](const float* data, int64_t len, int64_t stride) {
+      input, dim, keep_dim, [](const float *data, int64_t len, int64_t stride) {
         float min_val = std::numeric_limits<float>::infinity();
         for (int64_t i = 0; i < len; ++i) {
           min_val = std::min(min_val, data[i * stride]);

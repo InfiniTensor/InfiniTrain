@@ -242,7 +242,7 @@ std::shared_ptr<Tensor> Zeros(const std::shared_ptr<Tensor> &tensor) {
   case DATA_TYPE: {                                                    \
     std::vector<TYPE> buffer(num_elements);                            \
     std::iota(buffer.begin(), buffer.end(), static_cast<TYPE>(start)); \
-    CHECK(tensor->IsContiguous()) << __func__; \
+    CHECK(tensor->IsContiguous()) << __func__;                         \
     impl->MemcpyAsync(tensor->DataPtr(), buffer.data(),                \
                       num_elements * sizeof(TYPE), kind, stream);      \
     break;                                                             \

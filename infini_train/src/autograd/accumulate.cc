@@ -64,9 +64,8 @@ std::vector<std::shared_ptr<Tensor>> AccumulateGrad::Backward(
         // NOTE(zbl): must copy, cannot change grad buffer address
         grad->CopyFrom(grad_output);
       } else {
-        Dispatcher::Instance().Call<void>(
-            {device.type(), "AccumulateGrad"}, grad_output, learning_rate_,
-            grad);
+        Dispatcher::Instance().Call<void>({device.type(), "AccumulateGrad"},
+                                          grad_output, learning_rate_, grad);
       }
     } else {
       auto new_grad = std::make_shared<Tensor>(grad_output->Dims(),

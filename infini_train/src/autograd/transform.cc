@@ -14,7 +14,7 @@ namespace {
 using TensorPtr = std::shared_ptr<Tensor>;
 using TensorList = std::vector<TensorPtr>;
 using Shape = std::vector<int64_t>;
-TensorPtr Transposed(const TensorPtr& input, int64_t first, int64_t second) {
+TensorPtr Transposed(const TensorPtr &input, int64_t first, int64_t second) {
   auto sizes = input->Dims(), strides = input->Strides();
   if (first < 0) first += sizes.size();
   if (second < 0) second += sizes.size();
@@ -24,7 +24,7 @@ TensorPtr Transposed(const TensorPtr& input, int64_t first, int64_t second) {
 }
 }  // namespace
 
-TensorList Expand::Forward(const TensorList& inputs) {
+TensorList Expand::Forward(const TensorList &inputs) {
   auto input = inputs.at(0);
   input_dims_ = input->Dims();
   CHECK_GE(sizes_.size(), input_dims_.size());
@@ -59,7 +59,7 @@ TensorList Expand::Forward(const TensorList& inputs) {
   return {result->Detach()};
 }
 
-TensorList Expand::Backward(const TensorList& grads) {
+TensorList Expand::Backward(const TensorList &grads) {
   auto grad = grads.at(0);
   if (!grad->NumElements()) {
     auto result =
@@ -227,7 +227,7 @@ std::vector<std::shared_ptr<Tensor>> Split::Backward(
   auto blocks = grad_outputs;
   const auto first =
       *std::find_if(blocks.begin(), blocks.end(),
-                    [](const auto& grad) { return grad != nullptr; });
+                    [](const auto &grad) { return grad != nullptr; });
   const auto device = first->GetDevice();
   if (first->UseViewPath()) {
     int64_t consumed = 0;

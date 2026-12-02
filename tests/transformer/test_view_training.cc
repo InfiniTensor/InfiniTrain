@@ -365,8 +365,8 @@ TEST_P(ViewTrainingTest, TinyGPT2) {
   auto model = std::make_shared<nn::TransformerModel>(config);
   std::mt19937 engine(1729);
   std::normal_distribution<float> random(0, 0.02);
-  for (const auto& [name, param] : model->NamedParameters()) {
-    auto* values = static_cast<float*>(param->DataPtr());
+  for (const auto &[name, param] : model->NamedParameters()) {
+    auto *values = static_cast<float *>(param->DataPtr());
     for (size_t index = 0; index < param->NumElements(); ++index)
       values[index] =
           random(engine) +
@@ -378,12 +378,12 @@ TEST_P(ViewTrainingTest, TinyGPT2) {
   model->To(GetDevice());
   auto criterion = std::make_shared<nn::CrossEntropyLoss>();
   optimizers::Adam optimizer(model->Parameters(), 0.002f);
-  auto& feedback = StrideFeedback::Instance();
+  auto &feedback = StrideFeedback::Instance();
   feedback.Reset();
   for (int step = 0; step < 20; ++step) {
     for (size_t index = 0; index < tokens->NumElements(); ++index) {
-      static_cast<int64_t*>(tokens->DataPtr())[index] = (index + step) % 16;
-      static_cast<int64_t*>(targets->DataPtr())[index] =
+      static_cast<int64_t *>(tokens->DataPtr())[index] = (index + step) % 16;
+      static_cast<int64_t *>(targets->DataPtr())[index] =
           (index + step + 1) % 16;
     }
     optimizer.ZeroGrad();
@@ -399,7 +399,7 @@ TEST_P(ViewTrainingTest, TinyGPT2) {
     size_t tracked_index = 0;
     float before = 0;
     if (step == 0) {
-      for (const auto& param : params) {
+      for (const auto &param : params) {
         if (!param->grad()) continue;
         auto gradient = param->grad()->To(Device());
         for (size_t index = 0; index < param->NumElements(); ++index) {

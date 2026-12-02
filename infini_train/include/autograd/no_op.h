@@ -18,7 +18,7 @@ class NoOp : public Function {
  public:
   static constexpr char kType[] = "NoOpFunction";
 
-  explicit NoOp(const std::vector<int64_t>& output_dims,
+  explicit NoOp(const std::vector<int64_t> &output_dims,
                 std::optional<std::vector<int64_t>> strides = std::nullopt)
       : Function(kType),
         output_dims_(output_dims),

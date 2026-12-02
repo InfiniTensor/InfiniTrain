@@ -43,7 +43,8 @@ size_t ElementCount(const std::vector<int64_t> &dims, size_t width) {
     CHECK_LE(count, std::numeric_limits<int64_t>::max() / dim);
     count *= dim;
   }
-  CHECK_LE(static_cast<size_t>(count), std::numeric_limits<size_t>::max() / width);
+  CHECK_LE(static_cast<size_t>(count),
+           std::numeric_limits<size_t>::max() / width);
   return count;
 }
 }  // namespace
@@ -76,8 +77,10 @@ size_t TensorBuffer::Size() const { return size_; }
 // Tensor implementation
 Tensor::Tensor(const std::vector<int64_t> &dims, DataType dtype, Device device,
                bool requires_grad)
-    : dims_(dims), num_elements_(ElementCount(dims, kDataTypeToSize.at(dtype))),
-      dtype_(dtype), requires_grad_(requires_grad) {
+    : dims_(dims),
+      num_elements_(ElementCount(dims, kDataTypeToSize.at(dtype))),
+      dtype_(dtype),
+      requires_grad_(requires_grad) {
   strides_ = ComputeStrides(dims);
   buffer_ = std::make_shared<TensorBuffer>(
       device, kDataTypeToSize.at(dtype) * num_elements_);
@@ -171,8 +174,8 @@ int64_t Tensor::StorageOffset() const {
 }
 
 std::shared_ptr<Tensor> Tensor::AsStrided(const std::vector<int64_t> &sizes,
-                                         const std::vector<int64_t> &strides,
-                                         int64_t storage_offset) const {
+                                          const std::vector<int64_t> &strides,
+                                          int64_t storage_offset) const {
   CHECK(buffer_);
   CHECK_EQ(sizes.size(), strides.size());
   CHECK_GE(storage_offset, 0);
@@ -225,8 +228,8 @@ void Tensor::Fill(Scalar value) {
   ++buffer_->version;
   auto device = GetDevice();
   core::DeviceGuard guard(device);
-  Dispatcher::Instance().Call<void>(
-      {device.type(), "Fill"}, shared_from_this(), value);
+  Dispatcher::Instance().Call<void>({device.type(), "Fill"}, shared_from_this(),
+                                    value);
 }
 
 Eigen::Map<
@@ -290,9 +293,8 @@ Tensor Tensor::To(DataType dtype) {
   auto device = GetDevice();
   core::DeviceGuard guard(device);
 
-  auto new_tensor =
-      *Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-          {device.type(), "Cast"}, shared_from_this(), dtype);
+  auto new_tensor = *Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+      {device.type(), "Cast"}, shared_from_this(), dtype);
 
   if (grad_) {
     new_tensor.grad_ = std::make_unique<Tensor>(grad_->To(dtype));
@@ -314,7 +316,8 @@ void Tensor::CopyFrom(const Tensor &src) {
   CHECK(Dims() == src.Dims()) << "Tensor::CopyFrom shape mismatch";
   if (!num_elements_) return;
 
-  CHECK(IsContiguous()) << "CopyFrom destination dims=" << utils::DimsToString(dims_)
+  CHECK(IsContiguous()) << "CopyFrom destination dims="
+                        << utils::DimsToString(dims_)
                         << " strides=" << utils::DimsToString(strides_);
   if (!src.IsContiguous()) {
     auto packed = stride::Copy(src);
@@ -564,7 +567,7 @@ std::shared_ptr<Tensor> Tensor::Narrow(int64_t dim, int64_t start,
   return Slice(dim, start, start + length);
 }
 
-std::shared_ptr<Tensor> Tensor::Permute(const std::vector<int64_t>& dims) {
+std::shared_ptr<Tensor> Tensor::Permute(const std::vector<int64_t> &dims) {
   CHECK_EQ(dims.size(), dims_.size());
   std::vector<int64_t> order(dims.size());
   std::iota(order.begin(), order.end(), 0);
@@ -582,7 +585,7 @@ std::shared_ptr<Tensor> Tensor::Permute(const std::vector<int64_t>& dims) {
   return result.get() == this ? View(dims_) : result;
 }
 
-std::shared_ptr<Tensor> Tensor::Expand(const std::vector<int64_t>& sizes) {
+std::shared_ptr<Tensor> Tensor::Expand(const std::vector<int64_t> &sizes) {
   return std::make_shared<autograd::Expand>(sizes)->Apply(
       {shared_from_this()})[0];
 }
@@ -622,9 +625,9 @@ Shape ResolveShape(Shape dims, size_t elements) {
   return dims;
 }
 
-std::optional<Shape> ViewStrides(const Tensor& input, const Shape& target) {
-  const auto& sizes = input.Dims();
-  const auto& strides = input.Strides();
+std::optional<Shape> ViewStrides(const Tensor &input, const Shape &target) {
+  const auto &sizes = input.Dims();
+  const auto &strides = input.Strides();
   if (sizes == target) return strides;
   Shape result(target.size(), 1);
   if (!input.NumElements() || sizes.empty()) {
@@ -655,7 +658,7 @@ std::optional<Shape> ViewStrides(const Tensor& input, const Shape& target) {
 }
 }  // namespace
 
-std::shared_ptr<Tensor> Tensor::View(const Shape& dims) {
+std::shared_ptr<Tensor> Tensor::View(const Shape &dims) {
   auto shape = ResolveShape(dims, NumElements());
   std::optional<Shape> strides;
   if (UseViewPath()) {
@@ -667,7 +670,7 @@ std::shared_ptr<Tensor> Tensor::View(const Shape& dims) {
       ->Apply({shared_from_this()})[0];
 }
 
-std::shared_ptr<Tensor> Tensor::Reshape(const Shape& dims) {
+std::shared_ptr<Tensor> Tensor::Reshape(const Shape &dims) {
   auto shape = ResolveShape(dims, NumElements());
   if (UseViewPath() && !ViewStrides(*this, shape))
     return Contiguous()->View(shape);
@@ -676,7 +679,8 @@ std::shared_ptr<Tensor> Tensor::Reshape(const Shape& dims) {
 
 std::shared_ptr<Tensor> Tensor::Contiguous() {
   if (!IsContiguous()) {
-    return std::make_shared<autograd::StridedCopy>()->Apply({shared_from_this()})[0];
+    return std::make_shared<autograd::StridedCopy>()->Apply(
+        {shared_from_this()})[0];
   }
   return View(dims_);
 }

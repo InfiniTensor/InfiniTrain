@@ -20,6 +20,7 @@
 #endif
 #include "infini_train/include/stride_feedback.h"
 #include "infini_train/include/tensor.h"
+
 #include "tests/common/test_utils.h"
 
 namespace infini_train::test {
@@ -176,8 +177,9 @@ TEST_P(TensorStrideTest, FallbackAndRawMemoryBoundaries) {
   ExpectTensorFloatEqual(sum, {14, 14, 14, 14});
   EXPECT_EQ(feedback.Summary(),
             direct ? "" : "AddForward: 1 (non-contiguous input)\n");
-  auto stacked = dispatcher.Call<TensorPtr>({device, "StackForward"},
-      std::vector<TensorPtr>{packed, view}, int64_t{0});
+  auto stacked = dispatcher.Call<TensorPtr>(
+      {device, "StackForward"}, std::vector<TensorPtr>{packed, view},
+      int64_t{0});
   ExpectTensorFloatEqual(stacked, {7, 7, 7, 7, 7, 7, 7, 7});
   EXPECT_NE(feedback.Summary().find("StackForward: 1"), std::string::npos);
   feedback.Reset();

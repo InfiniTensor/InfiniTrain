@@ -42,8 +42,8 @@ std::vector<std::shared_ptr<Tensor>> SplitForward(
       const int64_t H_in = input_dims[dim];
       const int64_t H_out = output_dims[dim];
       if (W)
-        memcpy(static_cast<char*>(output->DataPtr()) + n * H_out * W * width,
-               static_cast<const char*>(input->DataPtr()) +
+        memcpy(static_cast<char *>(output->DataPtr()) + n * H_out * W * width,
+               static_cast<const char *>(input->DataPtr()) +
                    (n * H_in + start) * W * width,
                H_out * W * width);
     }
@@ -84,9 +84,9 @@ std::shared_ptr<Tensor> SplitBackward(
       const int64_t H_in = input_dims[dim];
       const int64_t H_out = output_dims[dim];
       if (W)
-        memcpy(static_cast<char*>(grad_input->DataPtr()) +
+        memcpy(static_cast<char *>(grad_input->DataPtr()) +
                    (n * H_in + start) * W * width,
-               static_cast<const char*>(grad_output->DataPtr()) +
+               static_cast<const char *>(grad_output->DataPtr()) +
                    n * H_out * W * width,
                H_out * W * width);
     }

@@ -42,9 +42,9 @@ std::vector<std::shared_ptr<Tensor>> ReduceAddCoalesced(
   }
   for (int i = 0; i < grads.size(); ++i) {
     for (int j = 0; j < grads[i].size(); ++j) {
-      Dispatcher::Instance().Call<void>(
-          {destination.type(), "AccumulateGrad"}, to_destination_grads[i][j],
-          static_cast<float>(1.0), outputs[j]);
+      Dispatcher::Instance().Call<void>({destination.type(), "AccumulateGrad"},
+                                        to_destination_grads[i][j],
+                                        static_cast<float>(1.0), outputs[j]);
     }
   }
   return outputs;

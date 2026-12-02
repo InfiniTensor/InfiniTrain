@@ -48,9 +48,9 @@ void Report(const std::string &name, const Tensor &tensor, bool writes);
 }  // namespace stride
 
 template <typename Arg>
-using KernelArg = std::conditional_t<std::is_class_v<std::decay_t<Arg>>,
-                                     const std::decay_t<Arg> &,
-                                     std::decay_t<Arg>>;
+using KernelArg =
+    std::conditional_t<std::is_class_v<std::decay_t<Arg>>,
+                       const std::decay_t<Arg> &, std::decay_t<Arg>>;
 
 template <auto Kernel, typename Ret, typename... Args>
 auto AdaptKernel(Ret (*)(Args...)) {
@@ -118,8 +118,8 @@ class Dispatcher {
         !StrideFeedback::Instance().IsStrideAware(key)) {
       if constexpr (std::is_void_v<RetT>) {
         size_t index = 0;
-        auto validate = [&](const auto& arg) {
-          const auto* tensor = stride::FirstNonContiguous(arg);
+        auto validate = [&](const auto &arg) {
+          const auto *tensor = stride::FirstNonContiguous(arg);
           if (tensor && StrideFeedback::Instance().MayWrite(key, index)) {
             stride::Report(key.second, *tensor, true);
           }
@@ -139,11 +139,12 @@ class Dispatcher {
 
 }  // namespace infini_train
 
-#define REGISTER_KERNEL(device, kernel_name, kernel_func)                 \
-  [[maybe_unused]] static const bool CAT(                                 \
-      infini_train_kernel_,                                               \
-      CAT(kernel_name, CAT(_registered_, __COUNTER__))) = []() {          \
-    infini_train::Dispatcher::Instance().Register({device, #kernel_name}, \
-        infini_train::AdaptKernel<kernel_func>(kernel_func));             \
-    return true;                                                          \
+#define REGISTER_KERNEL(device, kernel_name, kernel_func)        \
+  [[maybe_unused]] static const bool CAT(                        \
+      infini_train_kernel_,                                      \
+      CAT(kernel_name, CAT(_registered_, __COUNTER__))) = []() { \
+    infini_train::Dispatcher::Instance().Register(               \
+        {device, #kernel_name},                                  \
+        infini_train::AdaptKernel<kernel_func>(kernel_func));    \
+    return true;                                                 \
   }();

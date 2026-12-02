@@ -301,9 +301,8 @@ void ParamAndGradBucketGroup::AccumulateParamGrad(
     bucket_grad_view->CopyFrom(*grad);
   } else {
     auto device = parameter->GetDevice();
-    Dispatcher::Instance().Call<void>(
-        {device.type(), "AccumulateGrad"}, grad, learning_rate,
-        bucket_grad_view);
+    Dispatcher::Instance().Call<void>({device.type(), "AccumulateGrad"}, grad,
+                                      learning_rate, bucket_grad_view);
   }
 }
 

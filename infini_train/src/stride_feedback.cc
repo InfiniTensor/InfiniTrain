@@ -25,6 +25,13 @@ bool Enabled(const char *name) {
 StrideFeedback::StrideFeedback()
     : trace_copies_(Enabled("INFINI_TRAIN_COPY_TRACE")) {}
 
+void StrideFeedback::RecordCopy(const Tensor &input) {
+  ++copies_;
+  if (trace_copies_) TraceCopy(input);
+}
+
+size_t StrideFeedback::Copies() const { return copies_.load(); }
+
 void StrideFeedback::TraceCopy(const Tensor &input) {
   std::ostringstream site;
   site << "copy_trace dims=" << utils::DimsToString(input.Dims())
@@ -86,9 +93,9 @@ bool StrideFeedback::IsStrideAware(const Key &key) const {
 }
 
 void StrideFeedback::RecordFallback(const std::string &name,
-                                   const std::string &reason,
-                                   const std::vector<int64_t> &dims,
-                                   const std::vector<int64_t> &strides) {
+                                    const std::string &reason,
+                                    const std::vector<int64_t> &dims,
+                                    const std::vector<int64_t> &strides) {
   std::lock_guard lock(mutex_);
   auto &[count, last] = stats_[name];
   ++count;

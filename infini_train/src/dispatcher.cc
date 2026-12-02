@@ -41,7 +41,8 @@ const Tensor *FirstNonContiguous(const TensorList &tensors) {
 }
 
 TensorPtr Copy(const Tensor &tensor) {
-  return Dispatcher::Instance().GetKernel({tensor.GetDevice().type(), "StridedCopy"})
+  return Dispatcher::Instance()
+      .GetKernel({tensor.GetDevice().type(), "StridedCopy"})
       .Call<TensorPtr>(tensor.Detach());
 }
 

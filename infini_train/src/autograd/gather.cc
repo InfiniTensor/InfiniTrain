@@ -36,8 +36,9 @@ std::vector<std::shared_ptr<Tensor>> Gather::Backward(
 
   auto device = grad_outputs[0]->GetDevice();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device.type(), "GatherBackward"}, grad_output, index, dim_, input_dims_),
-      nullptr};
+              {device.type(), "GatherBackward"}, grad_output, index, dim_,
+              input_dims_),
+          nullptr};
 }
 
 }  // namespace infini_train::autograd

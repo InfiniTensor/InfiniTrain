@@ -59,8 +59,8 @@ std::shared_ptr<Tensor> SliceForward(const std::shared_ptr<Tensor> &input,
       }
       const auto width = kDataTypeToSize.at(input->Dtype());
       std::memcpy(
-          static_cast<char*>(new_tensor->DataPtr()) + dst_offset * width,
-          static_cast<const char*>(input->DataPtr()) + src_offset * width,
+          static_cast<char *>(new_tensor->DataPtr()) + dst_offset * width,
+          static_cast<const char *>(input->DataPtr()) + src_offset * width,
           width);
       return;
     }
@@ -125,8 +125,9 @@ std::shared_ptr<Tensor> SliceBackward(
       }
       const auto width = kDataTypeToSize.at(input->Dtype());
       std::memcpy(
-          static_cast<char*>(new_tensor->DataPtr()) + src_offset * width,
-          static_cast<const char*>(grad_output->DataPtr()) + dst_offset * width,
+          static_cast<char *>(new_tensor->DataPtr()) + src_offset * width,
+          static_cast<const char *>(grad_output->DataPtr()) +
+              dst_offset * width,
           width);
       return;
     }

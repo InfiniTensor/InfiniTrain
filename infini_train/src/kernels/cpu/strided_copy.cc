@@ -5,6 +5,7 @@
 #include "infini_train/include/dtype_dispatch.h"
 #include "infini_train/include/stride_feedback.h"
 #include "infini_train/include/tensor.h"
+
 #include "infini_train/src/core/runtime/cpu/cpu_dispatch.h"
 
 namespace infini_train::kernels::cpu {
@@ -17,7 +18,8 @@ void StridedCopyInto(const std::shared_ptr<Tensor> &input,
   const auto &strides = input->Strides();
   const auto &destination = output->Strides();
   core::cpu::DispatchCpuFunc<INFINI_ALL_NUMERIC_TYPES, INFINI_LOGICAL_TYPES>(
-      input->Dtype(), [&]<typename T>() {
+      input->Dtype(),
+      [&]<typename T>() {
         const auto *src = static_cast<const T *>(input->DataPtr());
         auto *dst = static_cast<T *>(output->DataPtr());
         for (size_t index = 0; index < output->NumElements(); ++index) {
@@ -31,7 +33,8 @@ void StridedCopyInto(const std::shared_ptr<Tensor> &input,
           }
           dst[target] = src[offset];
         }
-      }, "CPU StridedCopy");
+      },
+      "CPU StridedCopy");
 }
 
 std::shared_ptr<Tensor> StridedCopy(const std::shared_ptr<Tensor> &input) {

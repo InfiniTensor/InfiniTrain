@@ -108,8 +108,8 @@ std::shared_ptr<Tensor> TransposeForward(const std::shared_ptr<Tensor> &input,
       std::make_shared<Tensor>(out_dims, input->Dtype(), input->GetDevice());
 
   const auto width = kDataTypeToSize.at(input->Dtype());
-  const auto* in_ptr = static_cast<const char*>(input->DataPtr());
-  auto* out_ptr = static_cast<char*>(output->DataPtr());
+  const auto *in_ptr = static_cast<const char *>(input->DataPtr());
+  auto *out_ptr = static_cast<char *>(output->DataPtr());
 
   // compute strides of in_dims and out_dims
   std::vector<int64_t> in_strides(in_dims.size(), 1);

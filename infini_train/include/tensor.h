@@ -155,9 +155,9 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   std::vector<std::shared_ptr<Tensor>> Split(int64_t split_size, int dim = 0);
   std::vector<std::shared_ptr<Tensor>> Chunk(int chunks, int dim = 0);
   std::shared_ptr<Tensor> Narrow(int64_t dim, int64_t start, int64_t length);
-  std::shared_ptr<Tensor> Permute(const std::vector<int64_t>& dims);
-  std::shared_ptr<Tensor> Expand(const std::vector<int64_t>& sizes);
-  std::shared_ptr<Tensor> Reshape(const std::vector<int64_t>& dims);
+  std::shared_ptr<Tensor> Permute(const std::vector<int64_t> &dims);
+  std::shared_ptr<Tensor> Expand(const std::vector<int64_t> &sizes);
+  std::shared_ptr<Tensor> Reshape(const std::vector<int64_t> &dims);
   bool UseViewPath() const;
   std::shared_ptr<Tensor> Gather(int dim, const std::shared_ptr<Tensor> &index);
 

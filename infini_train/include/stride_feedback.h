@@ -28,11 +28,8 @@ class StrideFeedback {
                       const std::vector<int64_t> &strides);
   std::string Summary() const;
   void Reset();
-  void RecordCopy(const Tensor &input) {
-    ++copies_;
-    if (trace_copies_) TraceCopy(input);
-  }
-  size_t Copies() const { return copies_.load(); }
+  void RecordCopy(const Tensor &input);
+  size_t Copies() const;
 
  private:
   StrideFeedback();

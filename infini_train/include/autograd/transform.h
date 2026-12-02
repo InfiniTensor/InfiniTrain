@@ -161,9 +161,9 @@ class Expand : public Function {
   explicit Expand(std::vector<int64_t> sizes)
       : Function("ExpandFunction"), sizes_(std::move(sizes)) {}
   std::vector<std::shared_ptr<Tensor>> Forward(
-      const std::vector<std::shared_ptr<Tensor>>& inputs) override;
+      const std::vector<std::shared_ptr<Tensor>> &inputs) override;
   std::vector<std::shared_ptr<Tensor>> Backward(
-      const std::vector<std::shared_ptr<Tensor>>& grads) override;
+      const std::vector<std::shared_ptr<Tensor>> &grads) override;
 
  private:
   std::vector<int64_t> sizes_, input_dims_;
