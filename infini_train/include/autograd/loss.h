@@ -23,5 +23,8 @@ class CrossEntropy : public Function {
       const std::vector<std::shared_ptr<Tensor>> &output_tensors) override;
   std::vector<std::shared_ptr<Tensor>> Backward(
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
+
+ protected:
+  explicit CrossEntropy(const char *type) : Function(type) {}
 };
 }  // namespace infini_train::autograd

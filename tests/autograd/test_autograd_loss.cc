@@ -1,13 +1,19 @@
 #include <stdint.h>
 
 #include <cmath>
+#include <cstring>
 #include <memory>
 #include <vector>
 
 #include "gtest/gtest.h"
 
+#include "infini_train/include/autocast.h"
+#include "infini_train/include/autograd/function.h"
 #include "infini_train/include/autograd/loss.h"
 #include "infini_train/include/datatype.h"
+#include "infini_train/include/device.h"
+#include "infini_train/include/dispatcher.h"
+#include "infini_train/include/nn/modules/loss.h"
 #include "infini_train/include/tensor.h"
 
 #include "tests/common/test_utils.h"
@@ -54,6 +60,73 @@ TEST_P(AutogradLossTest, CrossEntropyForwardAndBackwardValues) {
     }
   }
   test::ExpectTensorNear(grad_inputs[0], expected_grad, 1e-5f);
+}
+
+TEST_P(AutogradLossTest, CompactLossPreservesLogitsAcrossAliasWrites) {
+  const auto dev = GetDevice();
+  if (!Dispatcher::Instance().HasKernel(
+          {dev.type(), "CrossEntropyBackwardBF16ToFP32"}))
+    GTEST_SKIP();
+  std::vector<float> data{0.31f, 1.75f, 2.25f, -1.5f, 0.1f, 3.125f};
+  auto fp = std::make_shared<Tensor>(data.data(), std::vector<int64_t>{3, 2},
+                                     DataType::kFLOAT32, dev);
+  auto parent = std::make_shared<Tensor>(fp->To(DataType::kBFLOAT16));
+  auto input = parent->Transpose(0, 1)->RequiresGrad();
+  auto targets =
+      std::make_shared<Tensor>(std::vector<int64_t>{2}, DataType::kINT64, dev);
+  targets->Fill(1);
+  auto scale =
+      std::make_shared<Tensor>(std::vector<int64_t>{}, DataType::kFLOAT32, dev);
+  scale->Fill(0.375f);
+  auto ref = std::make_shared<autograd::CrossEntropy>();
+  AutocastGuard amp(dev.type(), DataType::kBFLOAT16);
+  auto baseline = ref->Apply({input, targets}).at(0);
+  nn::CrossEntropyLoss module;
+  auto result = module.Forward({input, targets}).at(0);
+  ASSERT_EQ(result->Dtype(), DataType::kFLOAT32);
+  ASSERT_NE(result->grad_fn(), nullptr);
+  ASSERT_EQ(result->grad_fn()->type(), "CompactCrossEntropyFunction");
+  amp.Disable();
+  parent->Fill(-8);
+  auto ref_loss = baseline->To(Device()), got_loss = result->To(Device());
+  EXPECT_EQ(std::memcmp(ref_loss.DataPtr(), got_loss.DataPtr(), sizeof(float)),
+            0);
+  auto dx = result->grad_fn()->Backward({scale}).at(0);
+  auto expected = ref->Backward({scale}).at(0);
+  ASSERT_EQ(dx->Dims(), expected->Dims());
+  ASSERT_EQ(dx->Dtype(), DataType::kFLOAT32);
+  auto reference = expected->To(Device()), actual = dx->To(Device());
+  EXPECT_EQ(
+      std::memcmp(reference.DataPtr(), actual.DataPtr(), dx->SizeInBytes()), 0);
+}
+
+TEST_P(AutogradLossTest, CrossEntropySavedHooksRetainAutocastDtype) {
+  const auto dev = GetDevice();
+  if (!Dispatcher::Instance().HasKernel(
+          {dev.type(), "CrossEntropyBackwardBF16ToFP32"}))
+    GTEST_SKIP();
+  auto input = std::make_shared<Tensor>(std::vector<int64_t>{2, 3},
+                                        DataType::kBFLOAT16, dev)
+                   ->RequiresGrad();
+  input->Fill(0.5f);
+  auto target =
+      std::make_shared<Tensor>(std::vector<int64_t>{2}, DataType::kINT64, dev);
+  target->Fill(1);
+  std::vector<DataType> saved;
+  autograd::FunctionCtx::SavedTensorHooksGuard guard(
+      {[&](const std::shared_ptr<Tensor>& t) -> std::shared_ptr<void> {
+         saved.push_back(t->Dtype());
+         return t;
+       },
+       [](const std::shared_ptr<void>& state) {
+         return std::static_pointer_cast<Tensor>(state);
+       }});
+  AutocastGuard amp(dev.type(), DataType::kBFLOAT16);
+  nn::CrossEntropyLoss module;
+  auto result = module.Forward({input, target}).at(0);
+  EXPECT_EQ(result->grad_fn()->type(), autograd::CrossEntropy::kType);
+  EXPECT_EQ(saved,
+            (std::vector<DataType>{DataType::kFLOAT32, DataType::kINT64}));
 }
 
 INFINI_TRAIN_REGISTER_TEST(AutogradLossTest);

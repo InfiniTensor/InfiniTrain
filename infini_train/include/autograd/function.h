@@ -45,6 +45,7 @@ class FunctionCtx {
   };
 
   FunctionCtx();
+  static bool HasSavedTensorHooks();
 
   void SaveForBackward(const std::vector<std::shared_ptr<Tensor>> &tensors);
 

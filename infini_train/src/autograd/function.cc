@@ -42,6 +42,10 @@ FunctionCtx::SavedTensorHooksGuard::~SavedTensorHooksGuard() {
 
 FunctionCtx::FunctionCtx() = default;
 
+bool FunctionCtx::HasSavedTensorHooks() {
+  return !tls_saved_tensor_hooks.empty();
+}
+
 std::vector<std::shared_ptr<Tensor>> FunctionCtx::GetSavedTensors() const {
   std::vector<std::shared_ptr<Tensor>> saved_tensors;
   saved_tensors.reserve(saved_tensor_entries_.size());

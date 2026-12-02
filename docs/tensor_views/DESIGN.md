@@ -51,3 +51,12 @@ MACA 插件随核心源码放在 `integrations/maca`。使用 Backends 的 CMake
 学习位置编码的注意力将 Q、K、V 作为同一投影的别名。按头排列的地址表允许一次 batched GEMM 处理整个批次。Q、V 直接读取，转置 K 单独物化一次。输入末维必须连续；快路径要求矩阵起点、头偏移及行和批次步长满足 16 字节对齐。测试分别覆盖带 padding 的对齐子视图和无法进入快路径的偏移。RoPE 和分组 KV 有专用前后向 kernel，其输出含实际数值运算，应在性能报告中单列。
 
 在进程启动前设置 INFINITRAIN_LAYOUT_FEEDBACK=1、GLOG_logtostderr=1 和 GLOG_minloglevel=0。PackedSelfAttention.qkv 报告直接读取或对齐回退，PackedSelfAttention.key 报告转置 K 的物化，分派器报告要求连续输入的 kernel 及其可写参数的回写。日志中的 dims、strides 和 offset 描述触发该决策的逻辑张量；调用统计以设备 trace 为准。
+
+## 新算子接入
+
+1. 只接受连续输入的只读 kernel 沿现有 Dispatcher 注册。传入非连续张量时，分派器按逻辑顺序物化，Feedback 会记录 kernel 名、形状、步长和存储偏移。
+2. 支持原生 Stride 的实现注册独立的设备 kernel，由算子入口用 HasKernel 查询能力，并检查 dtype、秩、广播、矩阵对齐及后端限制。传给设备的数据指针已包含视图偏移；索引使用元素步长。入口用 layout::Report 说明直接执行、物化或回退的原因。
+3. 原位算子需声明哪些参数会被写入。当前在 KernelLayoutArguments::Prepare 中登记位置，WriteBack 将同一份临时结果写回目的视图。接入测试应检查基张量上的改动、未选元素、重叠写语义和反向梯度。
+4. 对照测试使用同一输入的密集独立实现。直接路径至少覆盖转置、带孔或带偏移的正步长布局；另用无法满足直接入口约束的布局检查回退。数值、是否共享底层存储、设备搬运次数分别核验。
+
+MACA 上的 BF16 自动混合精度交叉熵将前向运算保留为 FP32。后端声明支持相应反向实现时，核心保存独立 BF16 logits 快照，并在反向加载时转为 FP32，返回 FP32 梯度。前向后改写父张量不会改变梯度；注册 saved-tensor hooks 时仍向钩子提供原来的 FP32 保存张量。两种行为由 autograd 的交叉熵测试分别验证。
