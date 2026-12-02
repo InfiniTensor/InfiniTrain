@@ -1,3 +1,4 @@
+#include <stddef.h>
 #include <stdint.h>
 
 #include <map>
@@ -15,6 +16,8 @@
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
+#include "infini_train/include/dispatcher.h"
+#include "infini_train/include/nn/functional.h"
 #include "infini_train/include/nn/modules/module.h"
 #include "infini_train/include/nn/modules/normalization.h"
 #include "infini_train/include/nn/modules/sparse.h"
@@ -98,6 +101,58 @@ TEST_P(TransformerModuleTest, RMSNorm) {
                                         DataType::kFLOAT32, GetDevice());
   auto output = (*rmsnorm)({input});
   EXPECT_EQ(output[0]->Dims(), input->Dims());
+}
+
+TEST_P(TransformerModuleTest, RmsNormMatchesUnfusedForwardAndGradient) {
+  auto device = GetDevice();
+  if (!Dispatcher::Instance().HasKernel({device.type(), "RMSNormViewForward"}))
+    GTEST_SKIP();
+  constexpr int64_t width = 259;
+  const std::vector<int64_t> dims{2, 3, width};
+  std::vector<float> values(6 * width), grad(values.size()), weight(width);
+  for (size_t i = 0; i < values.size(); ++i) {
+    values[i] = (static_cast<int>((i * 59) % 251) - 125) * 0.0037f;
+    grad[i] = (static_cast<int>((i * 17) % 43) - 21) * 0.0121f;
+  }
+  for (int64_t i = 0; i < width; ++i) weight[i] = (i % 13 - 5) * 0.11f;
+  auto input =
+      std::make_shared<Tensor>(values.data(), dims, DataType::kFLOAT32, device)
+          ->RequiresGrad();
+  auto ref_input =
+      std::make_shared<Tensor>(values.data(), dims, DataType::kFLOAT32, device)
+          ->RequiresGrad();
+  auto w = std::make_shared<Tensor>(weight.data(), std::vector<int64_t>{width},
+                                    DataType::kFLOAT32, device)
+               ->RequiresGrad();
+  auto dy =
+      std::make_shared<Tensor>(grad.data(), dims, DataType::kFLOAT32, device);
+  const float eps = 1e-5f;
+  auto norm = std::make_shared<nn::RMSNorm>(width, eps);
+  norm->To(device);
+  auto param = norm->parameter(nn::RMSNorm::kParamWeightName);
+  param->CopyFrom(*w);
+  auto fused = (*norm)({input})[0];
+  auto reference =
+      (ref_input *
+       nn::function::Rsqrt(
+           nn::function::Mean(nn::function::Pow(ref_input, 2), -1, true) +
+           eps)) *
+      w;
+  fused->Backward(dy);
+  reference->Backward(dy);
+  auto compare = [](const std::shared_ptr<Tensor> &got,
+                    const std::shared_ptr<Tensor> &want) {
+    ASSERT_TRUE(got && want);
+    ASSERT_EQ(got->Dims(), want->Dims());
+    auto a = got->To(Device()), b = want->To(Device());
+    const auto *x = static_cast<const float *>(a.DataPtr()),
+               *y = static_cast<const float *>(b.DataPtr());
+    for (size_t i = 0; i < got->NumElements(); ++i)
+      EXPECT_NEAR(x[i], y[i], 1e-5f) << i;
+  };
+  compare(fused, reference);
+  compare(input->grad(), ref_input->grad());
+  compare(param->grad(), w->grad());
 }
 
 TEST_P(TransformerModuleTest, GPT2MLP) {

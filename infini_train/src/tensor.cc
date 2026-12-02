@@ -10,6 +10,7 @@
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <sstream>
 #include <stdexcept>
@@ -42,6 +43,46 @@ PrintOptions &PrintOptions::Get() {
   return instance;
 }
 
+namespace {
+class IndexedRowBuffer final : public TensorBuffer {
+ public:
+  IndexedRowBuffer(size_t bytes, const std::shared_ptr<Tensor> &index,
+                   const std::shared_ptr<Tensor> &values)
+      : TensorBuffer(values->GetDevice(), bytes, nullptr),
+        rows_(index, values) {}
+  IndexedRows Rows() const {
+    std::lock_guard lock(mutex_);
+    return rows_;
+  }
+  void *DataPtr() override { return Dense()->DataPtr(); }
+  const void *DataPtr() const override { return Dense()->DataPtr(); }
+
+ private:
+  std::shared_ptr<Tensor> Dense() const {
+    std::lock_guard lock(mutex_);
+    if (!dense_) {
+      const auto device = GetDevice();
+      core::DeviceGuard guard(device);
+      const auto &[index, values] = rows_;
+      auto result = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+          {GetDevice().type(), "MaterializeIndexedRows"}, index, values);
+      // DataPtr may be used on another stream as soon as the lock is released.
+      auto *runtime = core::GetDeviceGuardImpl(device.type());
+      runtime->SynchronizeStream(runtime->GetStream(device));
+      dense_ = std::move(result);
+      rows_ = {};
+    }
+    return dense_;
+  }
+  mutable std::mutex mutex_;
+  mutable IndexedRows rows_;
+  mutable std::shared_ptr<Tensor> dense_;
+};
+}  // namespace
+
+TensorBuffer::TensorBuffer(Device device, size_t size, std::nullptr_t)
+    : device_(device), size_(size) {}
+
 TensorBuffer::TensorBuffer(Device device, size_t size)
     : device_(device), size_(size) {
   core::DeviceGuard guard(device);
@@ -50,6 +91,7 @@ TensorBuffer::TensorBuffer(Device device, size_t size)
 }
 
 TensorBuffer::~TensorBuffer() {
+  if (!data_) return;
   core::DeviceGuard guard(device_);
   auto *impl = core::GetDeviceGuardImpl(device_.type());
   impl->FreeAsync(data_, impl->GetStream(device_));
@@ -64,6 +106,38 @@ Device TensorBuffer::GetDevice() const { return device_; }
 size_t TensorBuffer::Size() const { return size_; }
 
 // Tensor implementation
+std::shared_ptr<Tensor> Tensor::FromIndexedRows(
+    const std::shared_ptr<Tensor> &row_index,
+    const std::shared_ptr<Tensor> &values) {
+  CHECK(row_index && values);
+  CHECK(row_index->Dtype() == DataType::kINT32 &&
+        values->Dtype() == DataType::kFLOAT32);
+  CHECK_EQ(row_index->Dims().size(), 1);
+  CHECK_EQ(values->Dims().size(), 2);
+  CHECK(row_index->GetDevice() == values->GetDevice());
+  auto result = std::make_shared<Tensor>();
+  result->dims_ = {row_index->Dims()[0], values->Dims()[1]};
+  result->strides_ = layout::DenseStrides(result->dims_);
+  result->num_elements_ = layout::Numel(result->dims_);
+  result->dtype_ = DataType::kFLOAT32;
+  CHECK_LE(result->num_elements_,
+           std::numeric_limits<size_t>::max() / sizeof(float));
+  result->buffer_ = std::make_shared<IndexedRowBuffer>(result->SizeInBytes(),
+                                                       row_index, values);
+  return result;
+}
+
+IndexedRows Tensor::TryGetIndexedRows() const {
+  if (offset_ || !IsContiguous() || dims_.size() != 2) return {};
+  auto *storage = dynamic_cast<IndexedRowBuffer *>(buffer_.get());
+  if (!storage) return {};
+  auto rows = storage->Rows();
+  if (!rows.first || dims_[0] != rows.first->Dims()[0] ||
+      dims_[1] != rows.second->Dims()[1])
+    return {};
+  return rows;
+}
+
 Tensor::Tensor(const std::vector<int64_t> &dims, DataType dtype, Device device,
                bool requires_grad)
     : dims_(dims),

@@ -8,6 +8,8 @@
 #include "infini_train/include/dispatcher.h"
 
 #include "common/common_maca.h"
+#include "common/cub_compat.cuh"
+#include "common/kernel_helper.cuh"
 #include "runtime/maca_runtime_common.h"
 
 namespace infini_train::nn {
@@ -29,19 +31,21 @@ mcStream_t NormStream(Device device) {
 }
 using Reduce = cub::BlockReduce<float, kThreads>;
 __global__ void RmsForward(Layout m, int64_t ws, float eps, const float* x,
-                           const float* w, float* y, float* inv) {
+                           const float* w, float* y, float* mean_eps,
+                           float exponent) {
   __shared__ Reduce::TempStorage scratch;
   __shared__ float scale;
   for (int64_t row = blockIdx.x; row < m.batch * m.time; row += gridDim.x) {
     float sum = 0;
     for (int64_t col = threadIdx.x; col < m.width; col += blockDim.x) {
       float z = x[m.Offset(row, col)];
-      sum += __fmul_rn(z, z);
+      sum += common::maca::Pow(z, exponent);
     }
-    float total = Reduce(scratch).Sum(sum);
+    float total = Reduce(scratch).Reduce(sum, kernels::maca::CubSumOp());
     if (threadIdx.x == 0) {
-      scale = rsqrtf(total / m.width + eps);
-      inv[row] = scale;
+      const float shifted = total / static_cast<float>(m.width) + eps;
+      mean_eps[row] = shifted;
+      scale = rsqrtf(shifted);
     }
     __syncthreads();
     for (int64_t col = threadIdx.x; col < m.width; col += blockDim.x)
@@ -53,8 +57,9 @@ __global__ void RmsForward(Layout m, int64_t ws, float eps, const float* x,
 // Each row owns its input gradient. Each weight element has a separate
 // reduction owner, so neither half needs atomics or an intermediate tensor.
 __global__ void RmsBackward(Layout m, Layout gm, int64_t ws, const float* x,
-                            const float* w, const float* inv, const float* dy,
-                            float* dx, float* dw) {
+                            const float* w, const float* mean_eps,
+                            const float* dy, float* dx, float* dw,
+                            float exponent) {
   __shared__ Reduce::TempStorage scratch;
   __shared__ float correction;
   const int64_t rows = m.batch * m.time;
@@ -64,23 +69,32 @@ __global__ void RmsBackward(Layout m, Layout gm, int64_t ws, const float* x,
     float sum = 0.f;
     if (task < row_tasks) {
       const auto row = task;
-      const float scale = inv[row];
+      const float shifted = mean_eps[row];
+      const float scale = rsqrtf(shifted);
       for (int64_t col = threadIdx.x; col < m.width; col += blockDim.x) {
         const float u = __fmul_rn(dy[gm.Offset(row, col)], w[col * ws]);
         sum += __fmul_rn(u, x[m.Offset(row, col)]);
       }
       float total = Reduce(scratch).Sum(sum);
-      if (threadIdx.x == 0) correction = (total / m.width) * scale * scale;
+      if (threadIdx.x == 0) {
+        const float derivative =
+            __fmul_rn(-0.5f, __fmul_rn(1.f / shifted, scale));
+        correction = __fmul_rn(total, derivative) / static_cast<float>(m.width);
+      }
       __syncthreads();
       for (int64_t col = threadIdx.x; col < m.width; col += blockDim.x) {
         const float u = __fmul_rn(dy[gm.Offset(row, col)], w[col * ws]);
+        const float z = x[m.Offset(row, col)];
+        const float dpow =
+            __fmul_rn(exponent, common::maca::Pow(z, exponent - 1.f));
         dx[row * m.width + col] =
-            (u - __fmul_rn(x[m.Offset(row, col)], correction)) * scale;
+            __fmul_rn(u, scale) + __fmul_rn(correction, dpow);
       }
     } else {
       const auto col = task - row_tasks;
       for (int64_t row = threadIdx.x; row < rows; row += blockDim.x) {
-        const float normalized = __fmul_rn(x[m.Offset(row, col)], inv[row]);
+        const float normalized =
+            __fmul_rn(x[m.Offset(row, col)], rsqrtf(mean_eps[row]));
         sum += __fmul_rn(normalized, dy[gm.Offset(row, col)]);
       }
       float total = Reduce(scratch).Sum(sum);
@@ -91,17 +105,17 @@ __global__ void RmsBackward(Layout m, Layout gm, int64_t ws, const float* x,
 }
 void RMSNormViewForward(Device device, const int64_t* dims, const int64_t* xs,
                         int64_t ws, float eps, const void* x, const void* w,
-                        void* y, void* inv) {
+                        void* y, void* mean_eps) {
   auto m = MakeLayout(dims, xs);
   auto grid = static_cast<int>(std::min<int64_t>(m.batch * m.time, 65535));
   RmsForward<<<grid, kThreads, 0, NormStream(device)>>>(
       m, ws, eps, static_cast<const float*>(x), static_cast<const float*>(w),
-      static_cast<float*>(y), static_cast<float*>(inv));
+      static_cast<float*>(y), static_cast<float*>(mean_eps), 2.f);
   MACA_CHECK(mcGetLastError());
 }
 void RMSNormViewBackward(Device device, const int64_t* dims, const int64_t* xs,
                          const int64_t* gs, int64_t ws, const void* x,
-                         const void* w, const void* inv, const void* dy,
+                         const void* w, const void* mean_eps, const void* dy,
                          void* dx, void* dw) {
   auto m = MakeLayout(dims, xs);
   const auto tasks = (dx ? m.batch * m.time : 0) + (dw ? m.width : 0);
@@ -109,9 +123,9 @@ void RMSNormViewBackward(Device device, const int64_t* dims, const int64_t* xs,
   const auto grid = static_cast<int>(std::min<int64_t>(tasks, 65535));
   RmsBackward<<<grid, kThreads, 0, NormStream(device)>>>(
       m, MakeLayout(dims, gs), ws, static_cast<const float*>(x),
-      static_cast<const float*>(w), static_cast<const float*>(inv),
+      static_cast<const float*>(w), static_cast<const float*>(mean_eps),
       static_cast<const float*>(dy), static_cast<float*>(dx),
-      static_cast<float*>(dw));
+      static_cast<float*>(dw), 2.f);
   MACA_CHECK(mcGetLastError());
 }
 }  // namespace

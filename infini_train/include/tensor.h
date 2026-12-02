@@ -8,6 +8,7 @@
 #include <optional>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "Eigen/Dense"
@@ -19,6 +20,7 @@
 namespace infini_train {
 namespace autograd {
 class Function;
+class Embedding;
 class AccumulateGrad;
 class PreAccumulateGradHook;
 class PostAccumulateGradHook;
@@ -38,16 +40,26 @@ struct PrintOptions {
 };
 }  // namespace
 
+namespace optimizers {
+class Adam;
+}
+class Tensor;
+using IndexedRows = std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>;
+
 class TensorBuffer {
  public:
   TensorBuffer(Device device, size_t size);
-  ~TensorBuffer();
+  virtual ~TensorBuffer();
 
-  void *DataPtr();
-  const void *DataPtr() const;
+  virtual void *DataPtr();
+  virtual const void *DataPtr() const;
 
   Device GetDevice() const;
   size_t Size() const;
+
+ protected:
+  // Derived storage owns the allocation and provides its data pointer.
+  TensorBuffer(Device device, size_t size, std::nullptr_t);
 
  private:
   Device device_;
@@ -254,6 +266,13 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
                               std::optional<bool> sci_mode = std::nullopt);
 
  private:
+  friend class autograd::Embedding;
+  friend class optimizers::Adam;
+  // The dense gradient is materialized on first ordinary pointer access.
+  static std::shared_ptr<Tensor> FromIndexedRows(
+      const std::shared_ptr<Tensor> &row_index,
+      const std::shared_ptr<Tensor> &values);
+  IndexedRows TryGetIndexedRows() const;
   std::shared_ptr<TensorBuffer> buffer_;
   size_t offset_ = 0;
   std::vector<int64_t> dims_;

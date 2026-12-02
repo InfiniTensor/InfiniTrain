@@ -30,14 +30,15 @@ class StridedRMSNorm final : public autograd::Function {
     auto dev = x->GetDevice();
     const auto &dims = x->Dims();
     auto y = std::make_shared<Tensor>(dims, DataType::kFLOAT32, dev);
-    auto inv = std::make_shared<Tensor>(std::vector<int64_t>{dims[0], dims[1]},
-                                        DataType::kFLOAT32, dev);
-    Dispatcher::Instance().Call<void>(
-        {dev.type(), "RMSNormViewForward"}, dev, dims.data(),
-        x->Strides().data(), w->Strides().back(), eps_,
-        static_cast<const void *>(x->DataPtr()),
-        static_cast<const void *>(w->DataPtr()), y->DataPtr(), inv->DataPtr());
-    return {y, inv};
+    auto mean_eps = std::make_shared<Tensor>(
+        std::vector<int64_t>{dims[0], dims[1]}, DataType::kFLOAT32, dev);
+    Dispatcher::Instance().Call<void>({dev.type(), "RMSNormViewForward"}, dev,
+                                      dims.data(), x->Strides().data(),
+                                      w->Strides().back(), eps_,
+                                      static_cast<const void *>(x->DataPtr()),
+                                      static_cast<const void *>(w->DataPtr()),
+                                      y->DataPtr(), mean_eps->DataPtr());
+    return {y, mean_eps};
   }
   void SetupContext(const Tensors &in, const Tensors &out) override {
     ctx_.MarkNonDifferentiable({out[1]});
@@ -45,7 +46,7 @@ class StridedRMSNorm final : public autograd::Function {
   }
   Tensors Backward(const Tensors &grads) override {
     const auto saved = ctx_.GetSavedTensors();
-    const auto &x = saved.at(0), &w = saved.at(1), &inv = saved.at(2);
+    const auto &x = saved.at(0), &w = saved.at(1), &mean_eps = saved.at(2);
     auto dev = x->GetDevice();
     auto dy = grads.at(0);
     if (dy->Dtype() != DataType::kFLOAT32)
@@ -62,7 +63,7 @@ class StridedRMSNorm final : public autograd::Function {
         x->Strides().data(), dy->Strides().data(), w->Strides().back(),
         static_cast<const void *>(x->DataPtr()),
         static_cast<const void *>(w->DataPtr()),
-        static_cast<const void *>(inv->DataPtr()),
+        static_cast<const void *>(mean_eps->DataPtr()),
         static_cast<const void *>(dy->DataPtr()), dx ? dx->DataPtr() : nullptr,
         dw ? dw->DataPtr() : nullptr);
     return {dx, dw};
