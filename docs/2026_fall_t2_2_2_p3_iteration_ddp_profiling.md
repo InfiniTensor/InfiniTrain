@@ -1,3 +1,10 @@
+> ## 后续更新（2026-12-02，双卡容器实测）：本报告的「真·双卡 DDP 结构性不可行 / 需双卡宿主验证」结论**已被后续实测取代**。
+> 用户新租 2×RTX5090 物理卡容器后，用 2 进程 NCCL 真跑通：吞吐 ResNet18 **1.784×** / MobileNetV2 **1.927×**（≥1.5× 达标），分片无交集全覆盖、梯度 158 tensor 误差 0、两卡利用率确认；MobileNetV2 DDP 5ep **82.43%**；ResNet18 DDP 5ep **72.26%**（低于单卡 80.60%，根因 DDP 不同步 BN running stats，如实标注）。单卡失败根因为**重复 device ordinal**，双卡上 `init_process_group` 直接成功。
+> 新报告（含全部实数、6 组对照实验与源码级根因分析）：`docs/2026_fall_t2_2_2_p3_dual_gpu_ddp.md`。
+> NCCL 2.25.1 在 sm_120 上 `ncclMaxSharedMem 82240 > 79856` 的 bug 用运行时 `LD_PRELOAD` 升级 NCCL 2.27.3 绕过（不改仓库代码）。
+
+<!-- P3_DUAL_GPU_SUPERSEDE_2026_12_02 -->
+
 # P3 · 多轮迭代补强：真·双卡 DDP 不可行性定论 + 更大 shape 算子级 profiling（2026-12-02）
 
 > 本轮是 PR#281（head `1b1657f`）验收后的续轮升级。目标：在 RTX5090 单物理卡容器上冲之前未达成的「真·双卡 DDP 吞吐加速比」，并补更大 batch 的算子级 profiling。

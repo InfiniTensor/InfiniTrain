@@ -76,3 +76,17 @@
 
 署名：lkhhfd1
 日期：2026-12-02
+
+## 追加：2026-12-02 双卡 RTX5090 容器 · 真·双卡 DDP 吞吐与精度实测
+
+本轮在用户新租的 **2×RTX5090 物理卡容器**上，用 2 进程 NCCL 真跑通此前在单物理卡容器被判定「结构性不可行」的真·双卡 DDP 加分项，全部数字均为实测、未臆造：
+- **吞吐**：ResNet18 1.784×、MobileNetV2 1.927×（bs64/卡，均超 1.5× 目标）；单卡基线 6110.6 / 3427.9，双卡 DDP 10903.4 / 6602.8 samples/s。
+- **DDP 正确性**：数据分片 rank0/rank1 各 25000、交集 0、并集 50000 全覆盖；158 tensor 梯度 allreduce max_abs=0（≤1e-5）；nvidia-smi 采样确认两卡均参与。
+- **精度**：MobileNetV2 DDP 5ep 82.43%（超单卡 81.43%）；ResNet18 DDP 5ep 72.26%，低于单卡 80.60%（差 8.3pp），如实标注为未达成，并通过 6 组同二进制对照实验与源码级分析定位根因为 **DDP 默认不同步 BN running_mean/running_var buffers**（`ddp/distributed_data_parallel.cc` 只同步 requires_grad 参数、Buffers 仅 validate_device），非 NCCL 通信或分片 bug；正解为 SyncBatchNorm 或更大 per-rank batch，本轮未实现、不硬凑数字。
+- 双卡 NCCL 可用性：镜像 NCCL 2.25.1 在 sm_120 上因 `ncclMaxSharedMem 82240 > 79856` 报 invalid argument，用运行时 `LD_PRELOAD` 升级到 2.27.3 绕过，属运行环境变量、未改仓库任何代码。单卡时代的 double-free 根因为重复 device ordinal，双卡上 `init_process_group` 直接成功。
+
+新增报告 `docs/2026_fall_t2_2_2_p3_dual_gpu_ddp.md`；旧报告 `docs/2026_fall_t2_2_2_p3_iteration_ddp_profiling.md` 已加后续更新说明。此前 HONOR 中 `yanchaomei`（闫超美）的署名与日期（第五节）保持不变。
+
+署名：lkhhfd1
+日期：2026-12-02
+<!-- P3_DUAL_GPU_DDP_2026_12_02 -->
