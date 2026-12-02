@@ -4,7 +4,6 @@
 
 #include <cmath>
 #include <limits>
-#include <unordered_map>
 #include <vector>
 
 #include "infini_train/include/autocast.h"
@@ -36,61 +35,42 @@ Ptr AsType(const Ptr& x, DataType type) {
 void Multiply(const Ptr& left, bool tl, const Ptr& right, bool tr,
               const Ptr& out) {
   const auto& shape = out->Dims();
-  const int group = shape[0] > shape[1] ? 0 : 1;
-  const int outer = 1 - group;
-  const auto pointer = [&](const Ptr& x, int64_t index) {
-    return static_cast<char*>(x->DataPtr()) +
-           index * x->Strides()[outer] * kDataTypeToSize.at(x->Dtype());
-  };
-  const auto stride = [&](const Ptr& x) {
-    return shape[group] == 1 ? 0LL
-                             : static_cast<long long>(x->Strides()[group]);
-  };
   const auto device = out->GetDevice();
-  for (int64_t i = 0; i < shape[outer]; ++i) {
-    GemmParams p{
-        .trans_a = tr ? GemmTranspose::kTranspose : GemmTranspose::kNoTranspose,
-        .trans_b = tl ? GemmTranspose::kTranspose : GemmTranspose::kNoTranspose,
-        .m = static_cast<int>(shape[3]),
-        .n = static_cast<int>(shape[2]),
-        .k = static_cast<int>(left->Dims()[tl ? 2 : 3]),
-        .A = pointer(right, i),
-        .lda = static_cast<int>(right->Strides()[2]),
-        .B = pointer(left, i),
-        .ldb = static_cast<int>(left->Strides()[2]),
-        .C = pointer(out, i),
-        .ldc = static_cast<int>(out->Strides()[2]),
-        .batch_count = static_cast<int>(shape[group]),
-        .stride_a = stride(right),
-        .stride_b = stride(left),
-        .stride_c = stride(out),
-        .input_dtype = left->Dtype(),
-        .output_dtype = out->Dtype()};
-    if (left->Dtype() == DataType::kBFLOAT16) {
-      int64_t bs[] = {right->Strides()[0], left->Strides()[0],
-                      out->Strides()[0]};
-      int64_t hs[] = {right->Strides()[1], left->Strides()[1],
-                      out->Strides()[1]};
-      p.batch_count = shape[0] * shape[1];
-      Dispatcher::Instance().Call<void>(
-          {device.type(), "HeadBatchGemm"}, device, p, shape[1],
-          static_cast<const int64_t*>(bs), static_cast<const int64_t*>(hs));
-      return;
-    }
-    Dispatcher::Instance().Call<void>({device.type(), "Gemm"}, device, p);
-  }
+  GemmParams p{
+      .trans_a = tr ? GemmTranspose::kTranspose : GemmTranspose::kNoTranspose,
+      .trans_b = tl ? GemmTranspose::kTranspose : GemmTranspose::kNoTranspose,
+      .m = static_cast<int>(shape[3]),
+      .n = static_cast<int>(shape[2]),
+      .k = static_cast<int>(left->Dims()[tl ? 2 : 3]),
+      .A = right->DataPtr(),
+      .lda = static_cast<int>(right->Strides()[2]),
+      .B = left->DataPtr(),
+      .ldb = static_cast<int>(left->Strides()[2]),
+      .C = out->DataPtr(),
+      .ldc = static_cast<int>(out->Strides()[2]),
+      .batch_count = static_cast<int>(shape[0] * shape[1]),
+      .input_dtype = left->Dtype(),
+      .output_dtype = out->Dtype()};
+  const int64_t batch[] = {right->Strides()[0], left->Strides()[0],
+                           out->Strides()[0]};
+  const int64_t head[] = {right->Strides()[1], left->Strides()[1],
+                          out->Strides()[1]};
+  Dispatcher::Instance().Call<void>(
+      {device.type(), "HeadBatchGemm"}, device, p, shape[1],
+      static_cast<const int64_t*>(batch), static_cast<const int64_t*>(head));
 }
 
 struct PackedSelfAttention : autograd::Function {
   explicit PackedSelfAttention(int64_t h)
       : Function("PackedSelfAttentionFunction"), heads(h) {}
 
-  // x is contiguous [batch,tokens,parts*heads*width]; select one whole
+  // x has adjacent features in [batch,tokens,parts*heads*width]; select one
   // projection without collapsing the gap between adjacent tokens.
   Ptr Heads(const Ptr& x, int parts, int index) const {
     const auto& s = x->Dims();
     int64_t width = s[2] / parts / heads;
-    return x->Alias({s[0], heads, s[1], width}, {s[1] * s[2], width, s[2], 1},
+    return x->Alias({s[0], heads, s[1], width},
+                    {x->Strides()[0], width, x->Strides()[1], 1},
                     index * heads * width);
   }
 
@@ -101,7 +81,10 @@ struct PackedSelfAttention : autograd::Function {
     const auto& s = q->Dims();
     auto device = x->GetDevice();
     const auto t = s[2];
-    auto kt = layout::Transpose(*k, 2, 3)->DenseCopy();
+    auto key_transpose = layout::Transpose(*k, 2, 3);
+    layout::Report("PackedSelfAttention.key", *key_transpose,
+                   "materialize transposed key for GEMM");
+    auto kt = key_transpose->DenseCopy();
     auto scores =
         std::make_shared<Tensor>(Shape{s[0], heads, t, t}, x->Dtype(), device);
     Multiply(q, false, kt, false, scores);
@@ -157,22 +140,35 @@ Ptr TryPackedSelfAttention(const Ptr& projection, const Ptr& mask,
                            int64_t heads) {
   const auto& s = projection->Dims();
   if (!mask || mask->requires_grad() || layout::LegacyViews() ||
-      !projection->IsContiguous() || s.size() != 3 || heads <= 0 ||
-      heads > INT_MAX || s[0] <= 0 || s[0] > INT_MAX / heads || s[1] <= 0 ||
-      s[1] > INT_MAX || s[2] <= 0 || s[2] > INT_MAX || s[2] % (3 * heads) ||
-      mask->GetDevice() != projection->GetDevice() ||
+      s.size() != 3 || projection->Strides()[2] != 1 ||
+      projection->Strides()[1] < s[2] || projection->Strides()[1] > INT_MAX ||
+      heads <= 0 || heads > INT_MAX || s[0] <= 0 || s[0] > INT_MAX / heads ||
+      s[1] <= 0 || s[1] > INT_MAX || s[2] <= 0 || s[2] > INT_MAX ||
+      s[2] % (3 * heads) || mask->GetDevice() != projection->GetDevice() ||
       mask->Dtype() != DataType::kFLOAT32 || mask->Dims().size() != 4 ||
       mask->Dims()[0] != 1 || mask->Dims()[1] != 1 || mask->Dims()[2] < s[1] ||
       mask->Dims()[3] < s[1] ||
       (projection->Dtype() != DataType::kFLOAT32 &&
        projection->Dtype() != DataType::kBFLOAT16) ||
       !Dispatcher::Instance().HasKernel(
+          {projection->GetDevice().type(), "HeadBatchGemm"}) ||
+      !Dispatcher::Instance().HasKernel(
           {projection->GetDevice().type(), "AttentionMaskEqualsZero"}))
     return nullptr;
+  // The vectorized MACA batched kernels require aligned matrix bases.
+  const int64_t align = projection->Dtype() == DataType::kBFLOAT16 ? 8 : 4;
+  if (projection->StorageOffset() % align || projection->Strides()[0] % align ||
+      projection->Strides()[1] % align || (s[2] / (3 * heads)) % align) {
+    layout::Report("PackedSelfAttention.qkv", *projection,
+                   "fallback: unaligned matrix rows");
+    return nullptr;
+  }
   auto amp = GetCurrentAutocastContext();
   if (amp.enabled && amp.device_type == projection->GetDevice().type() &&
       amp.autocast_dtype != projection->Dtype())
     return nullptr;
+  layout::Report("PackedSelfAttention.qkv", *projection,
+                 "alias packed heads; direct batch GEMM");
   return std::make_shared<PackedSelfAttention>(heads)->Apply(
       {projection, mask})[0];
 }

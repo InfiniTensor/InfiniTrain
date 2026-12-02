@@ -52,7 +52,22 @@ TEST_P(PackedAttentionTest, ForwardAndPackedProjectionGradient) {
         auto raw = values(shape, .1f);
         return std::make_shared<Tensor>(raw->To(type))->RequiresGrad();
       };
-      auto x = make_x(), ref = make_x();
+      auto ref = make_x();
+      auto x = ref->Detach()->RequiresGrad();
+      if (b > 1) {
+        auto backing = values({b, t + 1, 3 * c + 16}, .3f);
+        auto typed = std::make_shared<Tensor>(backing->To(type));
+        auto tokens = typed->Slice(1, 1, t + 1);
+        auto odd = tokens->Slice(2, 1, 3 * c + 1);
+        ASSERT_EQ(nn::TryPackedSelfAttention(odd, mask, h), nullptr);
+        auto view = tokens->Slice(2, 8, 3 * c + 8);
+        view->CopyFrom(ref);
+        x = view->Detach()->RequiresGrad();
+        ASSERT_FALSE(x->IsContiguous());
+        ASSERT_GT(x->StorageOffset(), 0u);
+        ASSERT_EQ(nn::TryPackedSelfAttention(x->Transpose(1, 2), mask, h),
+                  nullptr);
+      }
       auto out = nn::TryPackedSelfAttention(x, mask, h);
       ASSERT_NE(out, nullptr);
       auto head = [&](int i) {

@@ -31,7 +31,10 @@ void KernelLayoutArguments::Prepare(std::vector<std::shared_ptr<Tensor>> &ts,
   for (auto &t : ts) Prepare(t, pos);
 }
 void KernelLayoutArguments::WriteBack() {
-  for (const auto &[dst, packed] : outputs_) dst->CopyFrom(*packed);
+  for (const auto &[dst, packed] : outputs_) {
+    layout::Report(name_, *dst, "write back materialized output");
+    dst->CopyFrom(*packed);
+  }
 }
 
 Dispatcher &Dispatcher::Instance() {
