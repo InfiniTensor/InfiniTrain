@@ -90,3 +90,12 @@
 署名：lkhhfd1
 日期：2026-12-02
 <!-- P3_DUAL_GPU_DDP_2026_12_02 -->
+
+
+---
+
+## 2026-12-02 续轮追加（SyncBN 修复 DDP 精度 + DDP×BF16 AMP）
+
+本人（梁力兮，lkhhfd1）在本轮双卡 RTX5090 容器中实现 SyncBatchNorm2d（4 新文件 + models.cc/main.cc 开关，复用框架现有 BN kernel 与 Tensor 算子 + 对 [C] 统计张量做 NCCL AllReduce，未改 CUDA 内核与 DDP reducer），实测把 ResNet18 DDP 5ep 精度从 72.26% 拉回 77.91%（+5.65pp，距单卡 80.60% 2.69pp）；并补测 DDP+BF16 AMP 组合吞吐（ResNet18 1.39× / MobileNetV2 1.36×）与精度（74.56% / 81.73%）。所有数字来自真实双卡容器实测，未测项（SyncBN+MNV2、SyncBN+AMP）如实标注。默认路径 `--sync_bn=false` 5ep 逐 epoch bit-identical 回归通过，既有结论不受影响。
+
+保留 PR#278 原作者闫超美（yanchaomei）署名不变，本段为增量追加。

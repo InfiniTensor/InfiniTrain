@@ -38,3 +38,10 @@
 - `启元大赛调研/T2-2-2_混合精度与Checkpoint差异化_实测报告.md`：实测数据与差异说明（存于本地工作区，非仓库文件）。
 
 增量贡献者：梁力兮（GitHub ID: `lkhhfd1`），日期：2026年12月1日
+
+
+## 2026-12-02 续轮补充来源
+
+- SyncBatchNorm2d 设计参考 PyTorch `torch.nn.SyncBatchNorm` 的标准语义（跨 DP 组 all-reduce per-channel mean/var）；实现为本项目自研最小实现，复用 InfiniTrain 现有 BN kernel/Tensor 算子/ProcessGroup AllReduce API，未复制第三方代码。
+- 双卡 NCCL 2.27.3 `LD_PRELOAD` 绕过 2.25.1 sm_120 共享内存 bug 的做法沿用本 PR 上一轮双卡 DDP 验证（见 `docs/2026_fall_t2_2_2_p3_dual_gpu_ddp.md`）。
+- 本轮 AI 辅助（DeepSeek Harness）用于代码编写排版与实验脚本生成；所有精度/吞吐数字来自真实硬件实测。
