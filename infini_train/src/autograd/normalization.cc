@@ -7,6 +7,7 @@
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
+#include "infini_train/include/tensor_layout.h"
 
 namespace infini_train::autograd {
 
@@ -18,11 +19,17 @@ std::vector<std::shared_ptr<Tensor>> LayerNorm::Forward(
   const auto &bias = input_tensors[2];
 
   auto device = input->GetDevice().type();
+  const bool strided =
+      !input->IsContiguous() &&
+      Dispatcher::Instance().HasKernel({device, "LayerNormStridedForward"});
+  if (strided) layout::Report("LayerNorm", *input, "direct strided input");
   auto [output, mean, rstd] =
       Dispatcher::Instance()
           .Call<std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
                            std::shared_ptr<Tensor>>>(
-              {device, "LayerNormForward"}, input, weight, bias, eps_);
+              {device,
+               strided ? "LayerNormStridedForward" : "LayerNormForward"},
+              input, weight, bias, eps_);
   return {output, mean, rstd};
 }
 

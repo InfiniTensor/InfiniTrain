@@ -1,6 +1,7 @@
 #include "infini_train/include/autograd/function.h"
 
 #include <ostream>
+#include <unordered_map>
 
 #include "glog/logging.h"
 
@@ -302,6 +303,31 @@ std::vector<std::shared_ptr<Tensor>> Function::Apply(
   return output_tensors;
 }
 
+void Function::PrepareSingleRootBackward() {
+  // Edges counted during Forward include other consumers of a view, even when
+  // their outputs never contribute to this loss. Count incoming edges of the
+  // reachable graph once so repeated uses add and unused siblings do not block.
+  std::unordered_map<Function *, int> incoming{{this, 0}};
+  std::vector<Function *> pending{this};
+  while (!pending.empty()) {
+    auto *node = pending.back();
+    pending.pop_back();
+    // Preserve the existing protocol for nodes waiting on separate roots.
+    if (node->dependencies_reached_ ||
+        static_cast<int>(node->grad_outputs_.size()) -
+                node->grad_outputs_reached_ >
+            1)
+      return;
+    for (const auto &[parent, output_idx] : node->next_functions_) {
+      if (!parent) continue;
+      auto [entry, fresh] = incoming.try_emplace(parent.get(), 0);
+      ++entry->second;
+      if (fresh) pending.push_back(parent.get());
+    }
+  }
+  for (const auto &[node, count] : incoming) node->dependencies_number_ = count;
+}
+
 void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
                                int grad_output_idx) {
   auto device = grad_output->GetDevice();
@@ -319,6 +345,9 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
     auto kernel =
         Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
     kernel.Call<void>(grad_output, 1.0f, grad_outputs_.at(grad_output_idx));
+    // The merged buffer now owns the result. Drop this contribution before
+    // recursing through upstream nodes on the same stream.
+    grad_output.reset();
   }
   ++dependencies_reached_;
   if (grad_outputs_reached_ == grad_outputs_.size() &&
