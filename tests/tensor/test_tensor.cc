@@ -86,6 +86,31 @@ TEST_P(TensorOpTest, StridedViewSharesStorageAndPreservesLogicalOrder) {
   EXPECT_THROW(x->Slice(1, 0, 3, 0), std::invalid_argument);
 }
 
+TEST_P(TensorOpTest, CopyOverlappingSlicesAndKeepParentStorageAlive) {
+  const float raw[]{0, 1, 2, 3, 4, 5};
+  auto base = std::make_shared<Tensor>(raw, std::vector<int64_t>{6},
+                                       DataType::kFLOAT32, GetDevice());
+  auto src = base->Narrow(0, 0, 4);
+  auto dst = base->Narrow(0, 1, 4);
+  dst->CopyFrom(src);
+  test::ExpectTensorFloatEqual(base, {0, 0, 1, 2, 3, 5});
+  src->CopyFrom(dst);
+  test::ExpectTensorFloatEqual(base, {0, 1, 2, 3, 3, 5});
+
+  auto broadcast = base->Narrow(0, 1, 1)->Expand({4});
+  EXPECT_THROW(broadcast->CopyFrom(src), std::invalid_argument);
+  EXPECT_THROW(base->Alias({3}, {3}), std::out_of_range);
+  EXPECT_THROW(base->Alias({2}, {-1}), std::invalid_argument);
+  EXPECT_THROW(base->Alias({2, 2}, {1}), std::out_of_range);
+  EXPECT_THROW(base->Narrow(0, 6, 1), std::out_of_range);
+  auto child = base->Slice(0, 1, 6, 2)->Detach();
+  src.reset();
+  dst.reset();
+  broadcast.reset();
+  base.reset();
+  test::ExpectTensorFloatEqual(child->Contiguous(), {1, 3, 5});
+}
+
 TEST_P(TensorOpTest, BroadcastViewAccumulatesGradientsAndUpdatesParameter) {
   float values[]{2, 7, 3, 11};
   auto param = std::make_shared<Tensor>(values, std::vector<int64_t>{2, 2},
