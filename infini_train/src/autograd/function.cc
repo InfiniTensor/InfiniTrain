@@ -317,10 +317,14 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
     ++grad_outputs_reached_;
   } else {
     auto &pending = grad_outputs_.at(grad_output_idx);
-    auto owned =
-        std::make_shared<Tensor>(pending->Dims(), pending->Dtype(), device);
-    owned->CopyFrom(pending);
-    pending = std::move(owned);
+    if (Dispatcher::Instance().HasStridedCopy(device.type()) ||
+        pending.use_count() != 1 || !pending->HasUniqueStorage() ||
+        !pending->IsContiguous()) {
+      auto owned =
+          std::make_shared<Tensor>(pending->Dims(), pending->Dtype(), device);
+      owned->CopyFrom(pending);
+      pending = std::move(owned);
+    }
     Dispatcher::Instance().Call<void>({device.type(), "AccumulateGrad"},
                                       grad_output, 1.0f,
                                       grad_outputs_.at(grad_output_idx));

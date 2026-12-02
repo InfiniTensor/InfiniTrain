@@ -2,6 +2,7 @@
 
 #include <cstdlib>
 
+#include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
 
 namespace infini_train {
@@ -20,6 +21,7 @@ std::shared_ptr<Tensor> AutocastTensor(const std::shared_ptr<Tensor> &tensor,
   const char *setting = std::getenv("INFINI_TRAIN_AUTOCAST_CACHE");
   if (dtype != DataType::kBFLOAT16 || tensor->Dtype() != DataType::kFLOAT32 ||
       !tensor->is_leaf() || !tensor->requires_grad() ||
+      !Dispatcher::Instance().HasStridedCopy(tensor->GetDevice().type()) ||
       !tensor->CanCacheCast() || (setting && std::string_view(setting) == "0"))
     return std::make_shared<Tensor>(tensor->To(dtype));
   auto &entry = cache[tensor.get()];
@@ -52,7 +54,10 @@ AutocastGuard::~AutocastGuard() {
 
 void AutocastGuard::Enable() const { tls_autocast_context.enabled = true; }
 
-void AutocastGuard::Disable() const { tls_autocast_context.enabled = false; }
+void AutocastGuard::Disable() const {
+  tls_autocast_context.enabled = false;
+  if (!saved_context_.enabled) cache.clear();
+}
 
 bool AutocastGuard::IsEnabled() const { return tls_autocast_context.enabled; }
 

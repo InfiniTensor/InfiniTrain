@@ -56,7 +56,8 @@ void StrideFeedback::TraceCopy(const Tensor &input) {
 StrideFeedback &StrideFeedback::Instance() {
   static StrideFeedback feedback;
   static const bool registered = [] {
-    for (auto device : {Device::DeviceType::kCPU, Device::DeviceType::kCUDA}) {
+    for (auto device : {Device::DeviceType::kCPU, Device::DeviceType::kCUDA,
+                        Device::DeviceType::kPrivateUse1}) {
       feedback.RegisterWrites({device, "Fill"}, {0});
       feedback.RegisterWrites({device, "StridedCopyInto"}, {1});
       feedback.RegisterWrites({device, "AccumulateGrad"}, {2});

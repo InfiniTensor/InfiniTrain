@@ -604,8 +604,7 @@ std::shared_ptr<Tensor> Tensor::RepeatInterleave(int64_t repeat, int64_t dim) {
 }
 
 bool Tensor::UseViewPath() const {
-  return Dispatcher::Instance().HasKernel(
-             {GetDevice().type(), "StridedCopy"}) &&
+  return Dispatcher::Instance().HasStridedCopy(GetDevice().type()) &&
          !StrideFeedback::ForceContiguous();
 }
 

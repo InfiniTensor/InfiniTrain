@@ -93,8 +93,7 @@ void CheckCopies(DataType dtype, Device device) {
   auto storage = host.To(device);
   auto check = [&](Shape sizes, Shape strides, int64_t offset, Shape expected) {
     auto view = storage.AsStrided(sizes, strides, offset);
-    auto direct = Dispatcher::Instance().Call<TensorPtr>(
-        {storage.GetDevice().type(), "StridedCopy"}, view);
+    auto direct = stride::Copy(*view);
     for (const auto &result : {direct, view->Contiguous()}) {
       EXPECT_EQ(result->Dims(), sizes);
       ASSERT_EQ(result->Dtype(), dtype);
@@ -175,8 +174,12 @@ TEST_P(TensorStrideTest, FallbackAndRawMemoryBoundaries) {
   auto device = GetDevice().type();
   auto sum = dispatcher.Call<TensorPtr>({device, "AddForward"}, packed, view);
   ExpectTensorFloatEqual(sum, {14, 14, 14, 14});
+  const bool native = dispatcher.HasKernel({device, "StridedCopy"});
   EXPECT_EQ(feedback.Summary(),
-            direct ? "" : "AddForward: 1 (non-contiguous input)\n");
+            direct   ? ""
+            : native ? "AddForward: 1 (non-contiguous input)\n"
+                     : "AddForward: 1 (non-contiguous input)\nHostStridedCopy: "
+                       "1 (missing device kernel)\n");
   auto stacked = dispatcher.Call<TensorPtr>(
       {device, "StackForward"}, std::vector<TensorPtr>{packed, view},
       int64_t{0});
@@ -365,7 +368,10 @@ TEST_P(TensorStrideTest, ForceContiguous) {
   const bool present = original != nullptr;
   const std::string previous = present ? original : "";
   unsetenv(name);
-  EXPECT_TRUE(feedback.IsStrideAware({GetDevice().type(), "StridedCopy"}));
+  const bool native =
+      Dispatcher::Instance().HasKernel({GetDevice().type(), "StridedCopy"});
+  EXPECT_EQ(feedback.IsStrideAware({GetDevice().type(), "StridedCopy"}),
+            native);
   setenv(name, "1", 1);
   EXPECT_FALSE(feedback.IsStrideAware({GetDevice().type(), "StridedCopy"}));
   feedback.Reset();
@@ -373,7 +379,9 @@ TEST_P(TensorStrideTest, ForceContiguous) {
   Tensor base(&value, {1}, DataType::kFLOAT32, GetDevice());
   auto output = base.AsStrided({3}, {0}, 0)->Contiguous();
   ExpectTensorFloatEqual(output, {3, 3, 3});
-  EXPECT_EQ(feedback.Summary(), "StridedCopy: 1 (non-contiguous input)\n");
+  EXPECT_EQ(feedback.Summary(),
+            native ? "StridedCopy: 1 (non-contiguous input)\n"
+                   : "HostStridedCopy: 1 (missing device kernel)\n");
   feedback.Reset();
   if (present) {
     setenv(name, previous.c_str(), 1);

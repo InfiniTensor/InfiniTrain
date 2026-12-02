@@ -1,5 +1,6 @@
 #include "infini_train/include/dispatcher.h"
 
+#include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/tensor.h"
 #include "infini_train/include/utils/string_utils.h"
 
@@ -19,13 +20,14 @@ bool Dispatcher::HasKernel(const KeyT &key) const {
 }
 
 const KernelFunction &Dispatcher::GetKernel(const KeyT &key) const {
-  CHECK(key_to_kernel_map_.contains(key))
+  const auto it = key_to_kernel_map_.find(key);
+  CHECK(it != key_to_kernel_map_.end())
       << "Kernel not found: " << key.second
       << " on device: " << static_cast<int>(key.first);
 #ifdef PROFILE_MODE
   SetProfileContext(key.second, key.first);
 #endif
-  return key_to_kernel_map_.at(key);
+  return it->second;
 }
 
 namespace stride {
@@ -41,6 +43,29 @@ const Tensor *FirstNonContiguous(const TensorList &tensors) {
 }
 
 TensorPtr Copy(const Tensor &tensor) {
+  const auto device = tensor.GetDevice();
+  if (!Dispatcher::Instance().HasStridedCopy(device.type())) {
+    StrideFeedback::Instance().RecordFallback("HostStridedCopy",
+                                              "missing device kernel",
+                                              tensor.Dims(), tensor.Strides());
+    if (!tensor.NumElements())
+      return std::make_shared<Tensor>(tensor.Dims(), tensor.Dtype(), device);
+    int64_t span = 1;
+    for (size_t axis = 0; axis < tensor.Dims().size(); ++axis)
+      span += (tensor.Dims()[axis] - 1) * tensor.Strides()[axis];
+    core::DeviceGuard guard(device);
+    auto *impl = core::GetDeviceGuardImpl(device.type());
+    auto host =
+        tensor.AsStrided({span}, {1}, tensor.StorageOffset())->To(Device());
+    impl->SynchronizeStream(impl->GetStream(device));
+    auto packed = Dispatcher::Instance()
+                      .GetKernel({Device::DeviceType::kCPU, "StridedCopy"})
+                      .Call<TensorPtr>(
+                          host.AsStrided(tensor.Dims(), tensor.Strides(), 0));
+    auto result = std::make_shared<Tensor>(packed->To(device));
+    impl->SynchronizeStream(impl->GetStream(device));
+    return result;
+  }
   return Dispatcher::Instance()
       .GetKernel({tensor.GetDevice().type(), "StridedCopy"})
       .Call<TensorPtr>(tensor.Detach());

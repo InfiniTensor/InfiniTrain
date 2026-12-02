@@ -1,6 +1,7 @@
 #include <cmath>
 
 #include "infini_train/include/autocast.h"
+#include "infini_train/include/dispatcher.h"
 #include "infini_train/include/nn/functional.h"
 #include "infini_train/include/optimizer.h"
 #include "infini_train/include/stride_feedback.h"
@@ -105,12 +106,28 @@ TEST_P(AutogradViewTest, AutocastWeightMutation) {
   auto first = AutocastTensor(param, DataType::kBFLOAT16);
   auto second = AutocastTensor(param, DataType::kBFLOAT16);
   const char* cache = std::getenv("INFINI_TRAIN_AUTOCAST_CACHE");
-  EXPECT_EQ(first.get() == second.get(),
-            !cache || std::string_view(cache) != "0");
+  const bool cache_enabled =
+      Dispatcher::Instance().HasKernel({GetDevice().type(), "StridedCopy"}) &&
+      (!cache || std::string_view(cache) != "0");
+  EXPECT_EQ(first.get() == second.get(), cache_enabled);
   param->Detach()->Fill(3);
   auto changed = AutocastTensor(param, DataType::kBFLOAT16);
   EXPECT_NE(first.get(), changed.get());
   Check(std::make_shared<Tensor>(changed->To(DataType::kFLOAT32)),
+        std::vector<float>(24, 3));
+  auto unmodified = Parameter(GetDevice());
+  std::weak_ptr<Tensor> cached =
+      AutocastTensor(unmodified, DataType::kBFLOAT16);
+  {
+    AutocastGuard nested(GetDevice().type(), DataType::kBFLOAT16);
+    nested.Disable();
+    EXPECT_EQ(!cached.expired(), cache_enabled);
+  }
+  guard.Disable();
+  EXPECT_TRUE(cached.expired());
+  guard.Enable();
+  auto enabled = AutocastTensor(param, DataType::kBFLOAT16);
+  Check(std::make_shared<Tensor>(enabled->To(DataType::kFLOAT32)),
         std::vector<float>(24, 3));
   EXPECT_TRUE(feedback.Summary().empty());
 }

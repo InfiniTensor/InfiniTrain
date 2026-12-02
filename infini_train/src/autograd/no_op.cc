@@ -13,6 +13,8 @@ std::vector<std::shared_ptr<Tensor>> StridedCopy::Forward(
     const std::vector<std::shared_ptr<Tensor>> &inputs) {
   const auto &input = inputs.at(0);
   dims_ = input->Dims();
+  if (!Dispatcher::Instance().HasStridedCopy(input->GetDevice().type()))
+    return {stride::Copy(*input)};
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
       {input->GetDevice().type(), "StridedCopy"}, input)};
 }

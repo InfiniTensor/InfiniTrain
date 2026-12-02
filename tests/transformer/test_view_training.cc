@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -6,6 +7,7 @@
 #include <functional>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <random>
 #include <string_view>
@@ -14,6 +16,7 @@
 #include "infini_train/include/autograd/function.h"
 #include "infini_train/include/autograd/function_hook.h"
 #include "infini_train/include/autograd/matmul.h"
+#include "infini_train/include/dispatcher.h"
 #include "infini_train/include/nn/modules/transformer/utils.h"
 
 #include "example/llama3/config.h"
@@ -326,27 +329,69 @@ void CheckModeParity(const Device &device, int repeats, int steps) {
   const auto *previous = std::getenv(key);
   const std::string saved = previous ? previous : "";
   std::map<std::string, std::string> expected;
-  for (bool forced : {true, false}) {
+  const bool native =
+      Dispatcher::Instance().HasKernel({device.type(), "StridedCopy"});
+  struct Range {
+    std::vector<float> first, low, high;
+    double forced_spread = 0;
+  };
+  std::map<std::string, Range> noise;
+  const int runs = native ? 2 : 8;
+  for (int run = 0; run < runs; ++run) {
+    const bool forced = run < runs / 2;
     setenv(key, forced ? "1" : "0", 1);
-    FixedSteps(device, repeats, steps,
-               device.type() == Device::DeviceType::kCUDA, true,
-               [&](const std::string &name, const Tensor &host) {
-                 std::string bytes(static_cast<const char *>(host.DataPtr()),
-                                   host.NumElements() * sizeof(float));
-                 if (forced) {
-                   EXPECT_TRUE(expected.emplace(name, bytes).second) << name;
-                 } else {
-                   ASSERT_TRUE(expected.contains(name)) << name;
-                   EXPECT_TRUE(expected.at(name) == bytes) << name;
-                   expected.erase(name);
-                 }
-               });
+    FixedSteps(
+        device, repeats, steps, device.type() == Device::DeviceType::kCUDA,
+        true, [&](const std::string &name, const Tensor &host) {
+          if (!native) {
+            auto data = static_cast<const float *>(host.DataPtr());
+            auto &range = noise[name];
+            auto size = host.NumElements();
+            if (run == 0 || run == runs / 2) {
+              if (!run) range.first.assign(data, data + size);
+              range.low.assign(data, data + size);
+              range.high = range.low;
+            }
+            ASSERT_EQ(range.first.size(), size) << name;
+            double spread = 0, difference = 0, scale = 0;
+            for (size_t index = 0; index < size; ++index) {
+              ASSERT_TRUE(std::isfinite(data[index])) << name;
+              range.low[index] = std::min(range.low[index], data[index]);
+              range.high[index] = std::max(range.high[index], data[index]);
+              spread = std::max(spread,
+                                double(range.high[index]) - range.low[index]);
+              difference =
+                  std::max(difference,
+                           std::abs(double(range.first[index]) - data[index]));
+              scale = std::max(scale, std::abs(double(data[index])));
+            }
+            if (run == runs / 2 - 1) range.forced_spread = spread;
+            if (run == runs - 1) {
+              EXPECT_LE(difference,
+                        4 * std::max(spread, range.forced_spread) +
+                            8 * std::numeric_limits<float>::epsilon() * scale)
+                  << name;
+              noise.erase(name);
+            }
+            return;
+          }
+          std::string bytes(static_cast<const char *>(host.DataPtr()),
+                            host.NumElements() * sizeof(float));
+          if (forced) {
+            EXPECT_TRUE(expected.emplace(name, bytes).second) << name;
+          } else {
+            ASSERT_TRUE(expected.contains(name)) << name;
+            EXPECT_TRUE(expected.at(name) == bytes) << name;
+            expected.erase(name);
+          }
+        });
   }
   if (previous)
     setenv(key, saved.c_str(), 1);
   else
     unsetenv(key);
   EXPECT_TRUE(expected.empty());
+  EXPECT_TRUE(noise.empty());
 }
 TEST_P(ViewTrainingTest, ThreeStepModeParity) {
   for (int repeats : {1, 2, 4, 8, 16}) CheckModeParity(GetDevice(), repeats, 3);

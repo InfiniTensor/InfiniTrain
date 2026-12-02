@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <map>
 #include <memory>
 #include <ostream>
@@ -100,6 +101,9 @@ class Dispatcher {
   static Dispatcher &Instance();
 
   bool HasKernel(const KeyT &key) const;
+  bool HasStridedCopy(Device::DeviceType device) const {
+    return has_strided_copy_.at(static_cast<size_t>(device));
+  }
 
   const KernelFunction &GetKernel(const KeyT &key) const;
 
@@ -109,6 +113,8 @@ class Dispatcher {
         << "Kernel already registered: " << key.second
         << " on device: " << static_cast<int>(key.first);
     key_to_kernel_map_.emplace(key, kernel);
+    if (key.second == "StridedCopy")
+      has_strided_copy_.at(static_cast<size_t>(key.first)) = true;
   }
 
   template <typename RetT, class... ArgsT>
@@ -134,6 +140,8 @@ class Dispatcher {
   }
 
  private:
+  std::array<bool, static_cast<size_t>(Device::DeviceType::kCount)>
+      has_strided_copy_{};
   std::map<KeyT, KernelFunction> key_to_kernel_map_;
 };
 

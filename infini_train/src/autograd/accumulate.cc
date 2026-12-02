@@ -27,7 +27,7 @@ std::vector<std::shared_ptr<Tensor>> AccumulateGrad::Forward(
 std::vector<std::shared_ptr<Tensor>> AccumulateGrad::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
   CHECK_EQ(grad_outputs.size(), 1);
-  auto grad_output = grad_outputs[0];
+  const auto &grad_output = grad_outputs[0];
 
   auto device = tensor_->GetDevice();
   core::DeviceGuard guard(device);
@@ -67,6 +67,10 @@ std::vector<std::shared_ptr<Tensor>> AccumulateGrad::Backward(
         Dispatcher::Instance().Call<void>({device.type(), "AccumulateGrad"},
                                           grad_output, learning_rate_, grad);
       }
+    } else if (!Dispatcher::Instance().HasStridedCopy(device.type()) &&
+               grad_output.use_count() == 1 &&
+               grad_output->HasUniqueStorage() && grad_output->IsContiguous()) {
+      tensor_->set_grad(grad_output);
     } else {
       auto new_grad = std::make_shared<Tensor>(grad_output->Dims(),
                                                grad_output->Dtype(), device);
