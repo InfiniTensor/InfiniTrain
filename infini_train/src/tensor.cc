@@ -13,6 +13,7 @@
 #include <numeric>
 #include <sstream>
 #include <unordered_map>
+#include <utility>
 
 #include "Eigen/Dense"
 #include "glog/logging.h"
@@ -26,11 +27,13 @@
 #include "infini_train/include/autograd/outer.h"
 #include "infini_train/include/autograd/reduction.h"
 #include "infini_train/include/autograd/transform.h"
+#include "infini_train/include/common/common.h"
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/nn/init.h"
+#include "infini_train/include/stride_feedback.h"
 #include "infini_train/include/utils/string_utils.h"
 
 namespace infini_train {
@@ -601,6 +604,18 @@ std::shared_ptr<Tensor> Tensor::RepeatInterleave(int64_t repeat, int64_t dim) {
   }
   return std::make_shared<autograd::RepeatInterleave>(repeat, dim)
       ->Apply({shared_from_this()})[0];
+}
+
+bool Tensor::SharesStorage(const Tensor &other) const {
+  return buffer_ == other.buffer_;
+}
+
+bool Tensor::HasUniqueStorage() const { return buffer_.use_count() == 1; }
+
+uint64_t Tensor::Version() const { return buffer_->version.load(); }
+
+bool Tensor::CanCacheCast() const {
+  return !buffer_->mutable_pointer_exposed.load();
 }
 
 bool Tensor::UseViewPath() const {

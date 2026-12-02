@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <utility>
 #include <vector>
 
 #include "infini_train/include/autograd/function.h"
@@ -111,7 +112,7 @@ class Split : public Function {
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
  private:
-  bool AcceptsMissingOutputGrads() const override { return true; }
+  bool AcceptsMissingOutputGrads() const override;
   const int64_t split_size_ = 0;
   const int dim_ = 0;
   const int empty_chunks_;

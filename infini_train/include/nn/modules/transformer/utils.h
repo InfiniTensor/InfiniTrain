@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <memory>
 #include <tuple>
+#include <vector>
 
 #include "infini_train/include/device.h"
 #include "infini_train/include/tensor.h"

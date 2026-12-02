@@ -1,6 +1,7 @@
 #include "infini_train/include/nn/modules/transformer/utils.h"
 
 #include <cmath>
+#include <initializer_list>
 #include <limits>
 #include <memory>
 #include <ostream>

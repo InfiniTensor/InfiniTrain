@@ -1,6 +1,9 @@
 #include "infini_train/include/autograd/transform.h"
 
+#include <stddef.h>
+
 #include <algorithm>
+#include <ostream>
 
 #include "glog/logging.h"
 
@@ -23,6 +26,8 @@ TensorPtr Transposed(const TensorPtr &input, int64_t first, int64_t second) {
   return input->AsStrided(sizes, strides, input->StorageOffset());
 }
 }  // namespace
+
+bool Split::AcceptsMissingOutputGrads() const { return true; }
 
 TensorList Expand::Forward(const TensorList &inputs) {
   auto input = inputs.at(0);

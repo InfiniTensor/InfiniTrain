@@ -41,6 +41,8 @@ FunctionCtx::SavedTensorHooksGuard::~SavedTensorHooksGuard() {
 
 FunctionCtx::FunctionCtx() = default;
 
+bool Function::AcceptsMissingOutputGrads() const { return false; }
+
 std::vector<std::shared_ptr<Tensor>> FunctionCtx::GetSavedTensors() const {
   std::vector<std::shared_ptr<Tensor>> saved_tensors;
   saved_tensors.reserve(saved_tensor_entries_.size());

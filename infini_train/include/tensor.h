@@ -86,12 +86,10 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   const std::vector<int64_t> &Dims() const;
   const std::vector<int64_t> &Strides() const;
   int64_t StorageOffset() const;
-  bool SharesStorage(const Tensor &other) const {
-    return buffer_ == other.buffer_;
-  }
-  bool HasUniqueStorage() const { return buffer_.use_count() == 1; }
-  uint64_t Version() const { return buffer_->version.load(); }
-  bool CanCacheCast() const { return !buffer_->mutable_pointer_exposed.load(); }
+  bool SharesStorage(const Tensor &other) const;
+  bool HasUniqueStorage() const;
+  uint64_t Version() const;
+  bool CanCacheCast() const;
   std::shared_ptr<Tensor> AsStrided(const std::vector<int64_t> &sizes,
                                     const std::vector<int64_t> &strides,
                                     int64_t storage_offset) const;

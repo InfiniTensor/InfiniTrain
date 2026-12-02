@@ -1,8 +1,20 @@
-#include <limits>
-#include <sstream>
+#include <stdint.h>
 
+#include <algorithm>
+#include <initializer_list>
+#include <limits>
+#include <memory>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include "gtest/gtest.h"
+
+#include "infini_train/include/datatype.h"
+#include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/stride_feedback.h"
+#include "infini_train/include/tensor.h"
 
 #include "tests/common/test_utils.h"
 #include "tests/tensor/data/view_reference.h"

@@ -6,6 +6,7 @@
 #include <memory>
 #include <numeric>
 #include <ostream>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 

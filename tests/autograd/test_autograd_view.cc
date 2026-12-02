@@ -1,10 +1,23 @@
+#include <stdint.h>
+
+#include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <initializer_list>
+#include <memory>
+#include <string_view>
+#include <vector>
+
+#include "gtest/gtest.h"
 
 #include "infini_train/include/autocast.h"
+#include "infini_train/include/datatype.h"
+#include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/nn/functional.h"
 #include "infini_train/include/optimizer.h"
 #include "infini_train/include/stride_feedback.h"
+#include "infini_train/include/tensor.h"
 
 #include "tests/common/test_utils.h"
 #include "tests/tensor/data/view_reference.h"

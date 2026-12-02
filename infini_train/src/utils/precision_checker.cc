@@ -16,6 +16,8 @@
 #include <unordered_map>
 #include <utility>
 
+#include "glog/logging.h"
+
 #include "infini_train/include/autograd/function.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"

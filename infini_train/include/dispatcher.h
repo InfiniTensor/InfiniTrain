@@ -1,5 +1,9 @@
 #pragma once
 
+#include <stddef.h>
+#include <stdint.h>
+
+#include <algorithm>
 #include <array>
 #include <map>
 #include <memory>
@@ -101,9 +105,7 @@ class Dispatcher {
   static Dispatcher &Instance();
 
   bool HasKernel(const KeyT &key) const;
-  bool HasStridedCopy(Device::DeviceType device) const {
-    return has_strided_copy_.at(static_cast<size_t>(device));
-  }
+  bool HasStridedCopy(Device::DeviceType device) const;
 
   const KernelFunction &GetKernel(const KeyT &key) const;
 

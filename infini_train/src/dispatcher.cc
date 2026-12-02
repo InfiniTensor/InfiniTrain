@@ -15,6 +15,10 @@ Dispatcher &Dispatcher::Instance() {
   return instance;
 }
 
+bool Dispatcher::HasStridedCopy(Device::DeviceType device) const {
+  return has_strided_copy_.at(static_cast<size_t>(device));
+}
+
 bool Dispatcher::HasKernel(const KeyT &key) const {
   return key_to_kernel_map_.contains(key);
 }

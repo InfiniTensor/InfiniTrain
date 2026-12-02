@@ -1,6 +1,7 @@
 #include "infini_train/include/stride_feedback.h"
 
 #include <cstdlib>
+#include <initializer_list>
 #if defined(__APPLE__) || defined(__linux__)
 #include <dlfcn.h>
 
@@ -55,7 +56,7 @@ void StrideFeedback::TraceCopy(const Tensor &input) {
 
 StrideFeedback &StrideFeedback::Instance() {
   static StrideFeedback feedback;
-  static const bool registered = [] {
+  [[maybe_unused]] static const bool registered = [] {
     for (auto device : {Device::DeviceType::kCPU, Device::DeviceType::kCUDA,
                         Device::DeviceType::kPrivateUse1}) {
       feedback.RegisterWrites({device, "Fill"}, {0});
