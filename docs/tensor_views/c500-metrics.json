@@ -1,0 +1,2697 @@
+{
+  "platform": "MetaX C500, MACA 3.5.3.20, one device",
+  "upstream_core": "bf8d20836ba800084e78caface3022bcb282f964",
+  "upstream_backend": "4ef053dcca757df2d114081357a6b3a839032aa4",
+  "candidate_core": "85d286c0507cb3005ad38aa60363693e6c9a9213",
+  "candidate_backend": "469745902acc3f8fd18ec98cb27e9c9296f960b9",
+  "binary_sha256": {
+    "gpt2": {
+      "measured": "ae7b4f290270a69483dc9ae505f55d82a190e73b54bb4a8b980c1349379ce03c",
+      "relinked": "ae7b4f290270a69483dc9ae505f55d82a190e73b54bb4a8b980c1349379ce03c"
+    },
+    "llama3": {
+      "measured": "8f616409b2992a41743e84896776e0a2ba7f1c6b0cc0170e07c478442e80ac3e",
+      "relinked": "8f616409b2992a41743e84896776e0a2ba7f1c6b0cc0170e07c478442e80ac3e"
+    }
+  },
+  "input_sha256": {
+    "data/llama3/llama3.2_1B_fp32.bin": "a3ca341afb7c10f73c034e243c09c6a7508da7307352806bf1a0b52d16c3c463",
+    "data/llama3/tiny_shakespeare_train.bin": "815e09bd8a6c6308b1c0dadcc01bda23bd46e3f8a38630a982b3a62e38cda80d",
+    "data/gpt2/gpt2_124M.bin": "3da8b207584030bcdcd207cf7a99952e3421dce92da218b351071857511bf162",
+    "data/gpt2/tiny_shakespeare_train.bin": "8a70606be574040c26d225694f5f9759973b419852d22f7fe5c118e1b359dcc8",
+    "singlecard/gpt2-reference-adapter.bin": "5771d8fc4b3544d80711131cd1a832467c097dc5b7a28160407d1f39978baf63",
+    "singlecard/llama3-reference-adapter.bin": "0e3e54c98a841a05390a6e8412e9eae821f2a56e52b17912d7fad106394857f9"
+  },
+  "training_columns": [
+    "step",
+    "loss",
+    "ms",
+    "tokens_per_second",
+    "peak_used_MB",
+    "peak_reserved_MB"
+  ],
+  "basic": {
+    "gpt2/b4-bf": {
+      "training": {
+        "base": [
+          [
+            1,
+            5.310231,
+            763.62,
+            335,
+            1397,
+            1476
+          ],
+          [
+            2,
+            5.015203,
+            55.99,
+            4573,
+            1397,
+            1478
+          ],
+          [
+            3,
+            4.871859,
+            55.85,
+            4584,
+            1397,
+            1478
+          ],
+          [
+            4,
+            4.930856,
+            55.96,
+            4575,
+            1397,
+            1480
+          ],
+          [
+            5,
+            4.901823,
+            55.74,
+            4593,
+            1397,
+            1480
+          ],
+          [
+            6,
+            5.054396,
+            55.86,
+            4583,
+            1397,
+            1480
+          ],
+          [
+            7,
+            4.849213,
+            55.85,
+            4584,
+            1397,
+            1480
+          ],
+          [
+            8,
+            4.897213,
+            55.54,
+            4609,
+            1397,
+            1478
+          ],
+          [
+            9,
+            5.126514,
+            58.9,
+            4347,
+            1397,
+            1478
+          ],
+          [
+            10,
+            5.213614,
+            56.02,
+            4570,
+            1397,
+            1478
+          ]
+        ],
+        "candidate": [
+          [
+            1,
+            5.310231,
+            722.83,
+            354,
+            1326,
+            1434
+          ],
+          [
+            2,
+            5.015203,
+            38.42,
+            6663,
+            1326,
+            1436
+          ],
+          [
+            3,
+            4.871859,
+            38.24,
+            6695,
+            1326,
+            1436
+          ],
+          [
+            4,
+            4.930856,
+            38.41,
+            6665,
+            1326,
+            1436
+          ],
+          [
+            5,
+            4.901823,
+            38.01,
+            6735,
+            1326,
+            1436
+          ],
+          [
+            6,
+            5.054396,
+            38.1,
+            6719,
+            1326,
+            1436
+          ],
+          [
+            7,
+            4.849213,
+            37.77,
+            6778,
+            1326,
+            1436
+          ],
+          [
+            8,
+            4.897213,
+            38.1,
+            6720,
+            1326,
+            1436
+          ],
+          [
+            9,
+            5.126514,
+            38.18,
+            6704,
+            1326,
+            1436
+          ],
+          [
+            10,
+            5.213614,
+            38.07,
+            6724,
+            1326,
+            1436
+          ]
+        ]
+      },
+      "traces": {
+        "baseline": {
+          "sha256": "7eda81f6bcc4dc35d0882c3ce8980aa6e11ee556990b84eca4faec100c964711",
+          "steps": [
+            {
+              "step": 2,
+              "layout": 204,
+              "groups": {
+                "SliceForwardKernel": 48,
+                "SliceBackwardKernel": 36,
+                "TransposeForwardKernel": 120,
+                "LayoutCopyKernel": 0,
+                "RotateProjection<": 0,
+                "RotaryProjectionGrad": 0,
+                "RepeatInterleave": 0,
+                "StackForwardKernel": 0,
+                "StackBackwardKernel": 0
+              },
+              "total_kernels": 1797,
+              "dma": {
+                "memcpy HTOD(pinned,device)": 544,
+                "memcpy DTOH(device,pageable)": 2
+              }
+            },
+            {
+              "step": 3,
+              "layout": 204,
+              "groups": {
+                "SliceForwardKernel": 48,
+                "SliceBackwardKernel": 36,
+                "TransposeForwardKernel": 120,
+                "LayoutCopyKernel": 0,
+                "RotateProjection<": 0,
+                "RotaryProjectionGrad": 0,
+                "RepeatInterleave": 0,
+                "StackForwardKernel": 0,
+                "StackBackwardKernel": 0
+              },
+              "total_kernels": 1795,
+              "dma": {
+                "memcpy HTOD(pinned,device)": 544,
+                "memcpy DTOH(device,pageable)": 2
+              }
+            }
+          ]
+        },
+        "candidate": {
+          "sha256": "c94363aeac9e5b9d1688b0ea1a197e60d3cf8a902336eca56214c25085c4386b",
+          "steps": [
+            {
+              "step": 2,
+              "layout": 12,
+              "groups": {
+                "SliceForwardKernel": 0,
+                "SliceBackwardKernel": 0,
+                "TransposeForwardKernel": 0,
+                "LayoutCopyKernel": 12,
+                "RotateProjection<": 0,
+                "RotaryProjectionGrad": 0,
+                "RepeatInterleave": 0,
+                "StackForwardKernel": 0,
+                "StackBackwardKernel": 0
+              },
+              "total_kernels": 1373,
+              "dma": {
+                "memcpy HTOD(pinned,device)": 4,
+                "memcpy DTOH(device,pageable)": 2,
+                "memcpy DTOD(device,device)": 1
+              }
+            },
+            {
+              "step": 3,
+              "layout": 12,
+              "groups": {
+                "SliceForwardKernel": 0,
+                "SliceBackwardKernel": 0,
+                "TransposeForwardKernel": 0,
+                "LayoutCopyKernel": 12,
+                "RotateProjection<": 0,
+                "RotaryProjectionGrad": 0,
+                "RepeatInterleave": 0,
+                "StackForwardKernel": 0,
+                "StackBackwardKernel": 0
+              },
+              "total_kernels": 1378,
+              "dma": {
+                "memcpy HTOD(pinned,device)": 4,
+                "memcpy DTOH(device,pageable)": 2,
+                "memcpy DTOD(device,device)": 1
+              }
+            }
+          ]
+        }
+      },
+      "max_loss_diff": 0.0
+    },
+    "gpt2/b4-fp": {
+      "training": {
+        "base": [
+          [
+            1,
+            5.356193,
+            743.54,
+            344,
+            1422,
+            1446
+          ],
+          [
+            2,
+            5.060538,
+            52.68,
+            4860,
+            1422,
+            1446
+          ],
+          [
+            3,
+            4.860391,
+            52.8,
+            4848,
+            1422,
+            1446
+          ],
+          [
+            4,
+            4.961349,
+            52.68,
+            4860,
+            1422,
+            1446
+          ],
+          [
+            5,
+            4.88825,
+            52.87,
+            4842,
+            1422,
+            1446
+          ],
+          [
+            6,
+            5.099221,
+            52.7,
+            4858,
+            1422,
+            1446
+          ],
+          [
+            7,
+            4.860508,
+            52.65,
+            4862,
+            1422,
+            1446
+          ],
+          [
+            8,
+            4.94508,
+            52.65,
+            4862,
+            1422,
+            1446
+          ],
+          [
+            9,
+            5.12123,
+            52.66,
+            4861,
+            1422,
+            1446
+          ],
+          [
+            10,
+            5.270922,
+            52.43,
+            4883,
+            1422,
+            1446
+          ]
+        ],
+        "candidate": [
+          [
+            1,
+            5.356193,
+            700.47,
+            365,
+            1292,
+            1336
+          ],
+          [
+            2,
+            5.060538,
+            36.85,
+            6947,
+            1292,
+            1336
+          ],
+          [
+            3,
+            4.860391,
+            36.88,
+            6940,
+            1292,
+            1336
+          ],
+          [
+            4,
+            4.961349,
+            36.85,
+            6947,
+            1292,
+            1336
+          ],
+          [
+            5,
+            4.88825,
+            36.7,
+            6975,
+            1292,
+            1336
+          ],
+          [
+            6,
+            5.099221,
+            36.82,
+            6953,
+            1292,
+            1336
+          ],
+          [
+            7,
+            4.860507,
+            36.59,
+            6996,
+            1292,
+            1336
+          ],
+          [
+            8,
+            4.945081,
+            36.89,
+            6940,
+            1292,
+            1336
+          ],
+          [
+            9,
+            5.121229,
+            36.63,
+            6990,
+            1292,
+            1336
+          ],
+          [
+            10,
+            5.270922,
+            36.78,
+            6960,
+            1292,
+            1336
+          ]
+        ]
+      },
+      "traces": {
+        "baseline": {
+          "sha256": "f93eec481b492d153ed0bfaccb8a536d44919c9829ca294b06faa4b5fa4e9b49",
+          "steps": [
+            {
+              "step": 2,
+              "layout": 204,
+              "groups": {
+                "SliceForwardKernel": 48,
+                "SliceBackwardKernel": 36,
+                "TransposeForwardKernel": 120,
+                "LayoutCopyKernel": 0,
+                "RotateProjection<": 0,
+                "RotaryProjectionGrad": 0,
+                "RepeatInterleave": 0,
+                "StackForwardKernel": 0,
+                "StackBackwardKernel": 0
+              },
+              "total_kernels": 1418,
+              "dma": {
+                "memcpy HTOD(pinned,device)": 544,
+                "memcpy DTOH(device,pageable)": 2
+              }
+            },
+            {
+              "step": 3,
+              "layout": 204,
+              "groups": {
+                "SliceForwardKernel": 48,
+                "SliceBackwardKernel": 36,
+                "TransposeForwardKernel": 120,
+                "LayoutCopyKernel": 0,
+                "RotateProjection<": 0,
+                "RotaryProjectionGrad": 0,
+                "RepeatInterleave": 0,
+                "StackForwardKernel": 0,
+                "StackBackwardKernel": 0
+              },
+              "total_kernels": 1420,
+              "dma": {
+                "memcpy HTOD(pinned,device)": 544,
+                "memcpy DTOH(device,pageable)": 2
+              }
+            }
+          ]
+        },
+        "candidate": {
+          "sha256": "709da74b4063e3e67c5c7b0afe1b1e2a4d13dbe7e201df99c2ed833c75fc20a5",
+          "steps": [
+            {
+              "step": 2,
+              "layout": 12,
+              "groups": {
+                "SliceForwardKernel": 0,
+                "SliceBackwardKernel": 0,
+                "TransposeForwardKernel": 0,
+                "LayoutCopyKernel": 12,
+                "RotateProjection<": 0,
+                "RotaryProjectionGrad": 0,
+                "RepeatInterleave": 0,
+                "StackForwardKernel": 0,
+                "StackBackwardKernel": 0
+              },
+              "total_kernels": 1069,
+              "dma": {
+                "memcpy HTOD(pinned,device)": 4,
+                "memcpy DTOH(device,pageable)": 2
+              }
+            },
+            {
+              "step": 3,
+              "layout": 12,
+              "groups": {
+                "SliceForwardKernel": 0,
+                "SliceBackwardKernel": 0,
+                "TransposeForwardKernel": 0,
+                "LayoutCopyKernel": 12,
+                "RotateProjection<": 0,
+                "RotaryProjectionGrad": 0,
+                "RepeatInterleave": 0,
+                "StackForwardKernel": 0,
+                "StackBackwardKernel": 0
+              },
+              "total_kernels": 1074,
+              "dma": {
+                "memcpy HTOD(pinned,device)": 4,
+                "memcpy DTOH(device,pageable)": 2
+              }
+            }
+          ]
+        }
+      },
+      "max_loss_diff": 1.000000000139778e-06
+    },
+    "gpt2/b80-bf": {
+      "training": {
+        "base": [
+          [
+            1,
+            5.208551,
+            980.68,
+            5221,
+            7523,
+            8038
+          ],
+          [
+            2,
+            5.070196,
+            286.7,
+            17858,
+            7523,
+            7792
+          ],
+          [
+            3,
+            4.989189,
+            284.9,
+            17971,
+            7523,
+            7792
+          ],
+          [
+            4,
+            4.662288,
+            284.4,
+            18003,
+            7523,
+            7792
+          ],
+          [
+            5,
+            4.762178,
+            284.28,
+            18010,
+            7523,
+            7792
+          ],
+          [
+            6,
+            4.703368,
+            288.19,
+            17766,
+            7523,
+            7792
+          ],
+          [
+            7,
+            4.744925,
+            286.16,
+            17892,
+            7523,
+            7792
+          ],
+          [
+            8,
+            4.642663,
+            283.68,
+            18048,
+            7523,
+            7792
+          ],
+          [
+            9,
+            4.76487,
+            283.99,
+            18029,
+            7523,
+            7792
+          ],
+          [
+            10,
+            4.754756,
+            284.14,
+            18020,
+            7523,
+            7792
+          ]
+        ],
+        "candidate": [
+          [
+            1,
+            5.208551,
+            946.09,
+            5412,
+            6523,
+            7628
+          ],
+          [
+            2,
+            5.070196,
+            252.84,
+            20250,
+            6523,
+            7136
+          ],
+          [
+            3,
+            4.989189,
+            252.34,
+            20290,
+            6523,
+            7136
+          ],
+          [
+            4,
+            4.662288,
+            252.33,
+            20291,
+            6523,
+            7136
+          ],
+          [
+            5,
+            4.762178,
+            253.14,
+            20226,
+            6523,
+            7136
+          ],
+          [
+            6,
+            4.703368,
+            252.68,
+            20262,
+            6523,
+            7136
+          ],
+          [
+            7,
+            4.742956,
+            252.98,
+            20239,
+            6523,
+            7136
+          ],
+          [
+            8,
+            4.645472,
+            252.14,
+            20306,
+            6523,
+            7136
+          ],
+          [
+            9,
+            4.765435,
+            252.47,
+            20280,
+            6523,
+            7136
+          ],
+          [
+            10,
+            4.750978,
+            256.08,
+            19994,
+            6523,
+            7136
+          ]
+        ]
+      },
+      "traces": {
+        "baseline": {
+          "sha256": "2fb5d8a25cdc949768d68d163bd71666506337b6609af8d28ddc40c1a91f9306",
+          "steps": [
+            {
+              "step": 2,
+              "layout": 204,
+              "groups": {
+                "SliceForwardKernel": 48,
+                "SliceBackwardKernel": 36,
+                "TransposeForwardKernel": 120,
+                "LayoutCopyKernel": 0,
+                "RotateProjection<": 0,
+                "RotaryProjectionGrad": 0,
+                "RepeatInterleave": 0,
+                "StackForwardKernel": 0,
+                "StackBackwardKernel": 0
+              },
+              "total_kernels": 1819,
+              "dma": {
+                "memcpy HTOD(pinned,device)": 544,
+                "memcpy DTOH(device,pageable)": 2
+              }
+            },
+            {
+              "step": 3,
+              "layout": 204,
+              "groups": {
+                "SliceForwardKernel": 48,
+                "SliceBackwardKernel": 36,
+                "TransposeForwardKernel": 120,
+                "LayoutCopyKernel": 0,
+                "RotateProjection<": 0,
+                "RotaryProjectionGrad": 0,
+                "RepeatInterleave": 0,
+                "StackForwardKernel": 0,
+                "StackBackwardKernel": 0
+              },
+              "total_kernels": 1821,
+              "dma": {
+                "memcpy HTOD(pinned,device)": 544,
+                "memcpy DTOH(device,pageable)": 2
+              }
+            }
+          ]
+        },
+        "candidate": {
+          "sha256": "e88022bdd9926acf4af980af43c5c3fd26437e7554268317f9e59023709bfad7",
+          "steps": [
+            {
+              "step": 2,
+              "layout": 12,
+              "groups": {
+                "SliceForwardKernel": 0,
+                "SliceBackwardKernel": 0,
+                "TransposeForwardKernel": 0,
+                "LayoutCopyKernel": 12,
+                "RotateProjection<": 0,
+                "RotaryProjectionGrad": 0,
+                "RepeatInterleave": 0,
+                "StackForwardKernel": 0,
+                "StackBackwardKernel": 0
+              },
+              "total_kernels": 1414,
+              "dma": {
+                "memcpy HTOD(pinned,device)": 4,
+                "memcpy DTOH(device,pageable)": 2,
+                "memcpy DTOD(device,device)": 1
+              }
+            },
+            {
+              "step": 3,
+              "layout": 12,
+              "groups": {
+                "SliceForwardKernel": 0,
+                "SliceBackwardKernel": 0,
+                "TransposeForwardKernel": 0,
+                "LayoutCopyKernel": 12,
+                "RotateProjection<": 0,
+                "RotaryProjectionGrad": 0,
+                "RepeatInterleave": 0,
+                "StackForwardKernel": 0,
+                "StackBackwardKernel": 0
+              },
+              "total_kernels": 1415,
+              "dma": {
+                "memcpy HTOD(pinned,device)": 4,
+                "memcpy DTOH(device,pageable)": 2,
+                "memcpy DTOD(device,device)": 1
+              }
+            }
+          ]
+        }
+      },
+      "max_loss_diff": 0.003778000000000503
+    },
+    "gpt2/b80-fp": {
+      "training": {
+        "base": [
+          [
+            1,
+            5.219545,
+            1031.84,
+            4962,
+            8586,
+            8784
+          ],
+          [
+            2,
+            5.110859,
+            355.52,
+            14401,
+            8586,
+            8684
+          ],
+          [
+            3,
+            5.022467,
+            355.31,
+            14410,
+            8586,
+            8684
+          ],
+          [
+            4,
+            4.687339,
+            355.07,
+            14420,
+            8586,
+            8684
+          ],
+          [
+            5,
+            4.798812,
+            356.77,
+            14351,
+            8586,
+            8684
+          ],
+          [
+            6,
+            4.736483,
+            355.52,
+            14401,
+            8586,
+            8684
+          ],
+          [
+            7,
+            4.794772,
+            359.53,
+            14241,
+            8586,
+            8684
+          ],
+          [
+            8,
+            4.686354,
+            356.58,
+            14359,
+            8586,
+            8684
+          ],
+          [
+            9,
+            4.795815,
+            356.02,
+            14381,
+            8586,
+            8684
+          ],
+          [
+            10,
+            4.800727,
+            355.81,
+            14390,
+            8586,
+            8684
+          ]
+        ],
+        "candidate": [
+          [
+            1,
+            5.219545,
+            1031.48,
+            4964,
+            8064,
+            8556
+          ],
+          [
+            2,
+            5.110859,
+            338.89,
+            15108,
+            8064,
+            8328
+          ],
+          [
+            3,
+            5.022467,
+            337.75,
+            15159,
+            8064,
+            8328
+          ],
+          [
+            4,
+            4.687339,
+            339.07,
+            15100,
+            8064,
+            8328
+          ],
+          [
+            5,
+            4.798813,
+            339.42,
+            15085,
+            8064,
+            8328
+          ],
+          [
+            6,
+            4.736482,
+            339.49,
+            15082,
+            8064,
+            8328
+          ],
+          [
+            7,
+            4.794771,
+            338.91,
+            15107,
+            8064,
+            8328
+          ],
+          [
+            8,
+            4.686354,
+            337.93,
+            15151,
+            8064,
+            8328
+          ],
+          [
+            9,
+            4.795815,
+            338.11,
+            15143,
+            8064,
+            8328
+          ],
+          [
+            10,
+            4.800727,
+            339.91,
+            15063,
+            8064,
+            8328
+          ]
+        ]
+      },
+      "traces": {
+        "baseline": {
+          "sha256": "488ff76bd1da6c5fc8c9e04dd4c46a573a617f544f97847809422310142422a2",
+          "steps": [
+            {
+              "step": 2,
+              "layout": 204,
+              "groups": {
+                "SliceForwardKernel": 48,
+                "SliceBackwardKernel": 36,
+                "TransposeForwardKernel": 120,
+                "LayoutCopyKernel": 0,
+                "RotateProjection<": 0,
+                "RotaryProjectionGrad": 0,
+                "RepeatInterleave": 0,
+                "StackForwardKernel": 0,
+                "StackBackwardKernel": 0
+              },
+              "total_kernels": 1412,
+              "dma": {
+                "memcpy HTOD(pinned,device)": 544,
+                "memcpy DTOH(device,pageable)": 2
+              }
+            },
+            {
+              "step": 3,
+              "layout": 204,
+              "groups": {
+                "SliceForwardKernel": 48,
+                "SliceBackwardKernel": 36,
+                "TransposeForwardKernel": 120,
+                "LayoutCopyKernel": 0,
+                "RotateProjection<": 0,
+                "RotaryProjectionGrad": 0,
+                "RepeatInterleave": 0,
+                "StackForwardKernel": 0,
+                "StackBackwardKernel": 0
+              },
+              "total_kernels": 1426,
+              "dma": {
+                "memcpy HTOD(pinned,device)": 544,
+                "memcpy DTOH(device,pageable)": 2
+              }
+            }
+          ]
+        },
+        "candidate": {
+          "sha256": "62577f4c8e8cdff7ecc2e67a12e369f0d1700a0c7839788a28c7f8440880d1ee",
+          "steps": [
+            {
+              "step": 2,
+              "layout": 12,
+              "groups": {
+                "SliceForwardKernel": 0,
+                "SliceBackwardKernel": 0,
+                "TransposeForwardKernel": 0,
+                "LayoutCopyKernel": 12,
+                "RotateProjection<": 0,
+                "RotaryProjectionGrad": 0,
+                "RepeatInterleave": 0,
+                "StackForwardKernel": 0,
+                "StackBackwardKernel": 0
+              },
+              "total_kernels": 1085,
+              "dma": {
+                "memcpy HTOD(pinned,device)": 4,
+                "memcpy DTOH(device,pageable)": 2
+              }
+            },
+            {
+              "step": 3,
+              "layout": 12,
+              "groups": {
+                "SliceForwardKernel": 0,
+                "SliceBackwardKernel": 0,
+                "TransposeForwardKernel": 0,
+                "LayoutCopyKernel": 12,
+                "RotateProjection<": 0,
+                "RotaryProjectionGrad": 0,
+                "RepeatInterleave": 0,
+                "StackForwardKernel": 0,
+                "StackBackwardKernel": 0
+              },
+              "total_kernels": 1081,
+              "dma": {
+                "memcpy HTOD(pinned,device)": 4,
+                "memcpy DTOH(device,pageable)": 2
+              }
+            }
+          ]
+        }
+      },
+      "max_loss_diff": 1.000000000139778e-06
+    },
+    "llama3/b4-bf": {
+      "training": {
+        "base": [
+          [
+            1,
+            4.898173,
+            852.03,
+            300,
+            23047,
+            23136
+          ],
+          [
+            2,
+            4.547835,
+            191.62,
+            1336,
+            23047,
+            23148
+          ],
+          [
+            3,
+            4.140008,
+            191.81,
+            1335,
+            23047,
+            23148
+          ],
+          [
+            4,
+            4.322262,
+            191.76,
+            1335,
+            23047,
+            23148
+          ],
+          [
+            5,
+            3.969909,
+            192.18,
+            1332,
+            23047,
+            23148
+          ],
+          [
+            6,
+            3.995957,
+            191.23,
+            1339,
+            23047,
+            23148
+          ],
+          [
+            7,
+            4.033249,
+            194.95,
+            1313,
+            23047,
+            23148
+          ],
+          [
+            8,
+            3.492886,
+            192.2,
+            1332,
+            23047,
+            23148
+          ],
+          [
+            9,
+            3.62338,
+            191.64,
+            1336,
+            23047,
+            23148
+          ],
+          [
+            10,
+            3.710688,
+            191.55,
+            1336,
+            23047,
+            23148
+          ]
+        ],
+        "candidate": [
+          [
+            1,
+            4.899496,
+            779.19,
+            329,
+            22871,
+            23258
+          ],
+          [
+            2,
+            4.549156,
+            102.67,
+            2493,
+            22871,
+            23258
+          ],
+          [
+            3,
+            4.142876,
+            102.69,
+            2493,
+            22871,
+            23204
+          ],
+          [
+            4,
+            4.319433,
+            102.22,
+            2504,
+            22871,
+            23204
+          ],
+          [
+            5,
+            3.972914,
+            102.15,
+            2506,
+            22871,
+            23204
+          ],
+          [
+            6,
+            3.992344,
+            102.8,
+            2490,
+            22871,
+            23204
+          ],
+          [
+            7,
+            4.034503,
+            102.7,
+            2493,
+            22871,
+            23204
+          ],
+          [
+            8,
+            3.497017,
+            102.8,
+            2490,
+            22871,
+            23204
+          ],
+          [
+            9,
+            3.618212,
+            102.86,
+            2489,
+            22871,
+            23204
+          ],
+          [
+            10,
+            3.710579,
+            102.77,
+            2491,
+            22871,
+            23204
+          ]
+        ]
+      },
+      "traces": {
+        "baseline": {
+          "sha256": "47abb9ff32d32ffbe99d2d550ef2017bb9d120ed94030bfae8d0269343c0ed3e",
+          "steps": [
+            {
+              "step": 2,
+              "layout": 417,
+              "groups": {
+                "SliceForwardKernel": 145,
+                "SliceBackwardKernel": 112,
+                "TransposeForwardKernel": 160,
+                "LayoutCopyKernel": 0,
+                "RotateProjection<": 0,
+                "RotaryProjectionGrad": 0,
+                "RepeatInterleave": 64,
+                "StackForwardKernel": 32,
+                "StackBackwardKernel": 32
+              },
+              "total_kernels": 3495,
+              "dma": {
+                "memcpy HTOD(pinned,device)": 1513,
+                "memcpy DTOH(device,pageable)": 2
+              }
+            },
+            {
+              "step": 3,
+              "layout": 417,
+              "groups": {
+                "SliceForwardKernel": 145,
+                "SliceBackwardKernel": 112,
+                "TransposeForwardKernel": 160,
+                "LayoutCopyKernel": 0,
+                "RotateProjection<": 0,
+                "RotaryProjectionGrad": 0,
+                "RepeatInterleave": 64,
+                "StackForwardKernel": 32,
+                "StackBackwardKernel": 32
+              },
+              "total_kernels": 3495,
+              "dma": {
+                "memcpy HTOD(pinned,device)": 1513,
+                "memcpy DTOH(device,pageable)": 2
+              }
+            }
+          ]
+        },
+        "candidate": {
+          "sha256": "e71c994362dc3288c46e0f35b8961c969948a5bc73c6cb13c13cecb3356cde45",
+          "steps": [
+            {
+              "step": 2,
+              "layout": 32,
+              "groups": {
+                "SliceForwardKernel": 0,
+                "SliceBackwardKernel": 0,
+                "TransposeForwardKernel": 0,
+                "LayoutCopyKernel": 32,
+                "RotateProjection<": 16,
+                "RotaryProjectionGrad": 16,
+                "RepeatInterleave": 0,
+                "StackForwardKernel": 0,
+                "StackBackwardKernel": 0
+              },
+              "total_kernels": 1096,
+              "dma": {
+                "memcpy HTOD(pinned,device)": 4,
+                "memcpy DTOH(device,pageable)": 2,
+                "memcpy DTOD(device,device)": 1
+              }
+            },
+            {
+              "step": 3,
+              "layout": 32,
+              "groups": {
+                "SliceForwardKernel": 0,
+                "SliceBackwardKernel": 0,
+                "TransposeForwardKernel": 0,
+                "LayoutCopyKernel": 32,
+                "RotateProjection<": 16,
+                "RotaryProjectionGrad": 16,
+                "RepeatInterleave": 0,
+                "StackForwardKernel": 0,
+                "StackBackwardKernel": 0
+              },
+              "total_kernels": 1096,
+              "dma": {
+                "memcpy HTOD(pinned,device)": 4,
+                "memcpy DTOH(device,pageable)": 2,
+                "memcpy DTOD(device,device)": 1
+              }
+            }
+          ]
+        }
+      },
+      "max_loss_diff": 0.005167999999999839
+    },
+    "llama3/b4-fp": {
+      "training": {
+        "base": [
+          [
+            1,
+            4.89945,
+            898.67,
+            285,
+            23110,
+            23174
+          ],
+          [
+            2,
+            4.086974,
+            223.44,
+            1146,
+            23110,
+            23174
+          ],
+          [
+            3,
+            3.873843,
+            223.54,
+            1145,
+            23110,
+            23174
+          ],
+          [
+            4,
+            3.9176,
+            223.53,
+            1145,
+            23110,
+            23174
+          ],
+          [
+            5,
+            3.868792,
+            224.59,
+            1140,
+            23110,
+            23174
+          ],
+          [
+            6,
+            3.94577,
+            224.91,
+            1138,
+            23110,
+            23174
+          ],
+          [
+            7,
+            4.02809,
+            224.48,
+            1140,
+            23110,
+            23174
+          ],
+          [
+            8,
+            3.513991,
+            224.64,
+            1140,
+            23110,
+            23174
+          ],
+          [
+            9,
+            3.602803,
+            225.81,
+            1134,
+            23110,
+            23174
+          ],
+          [
+            10,
+            3.716955,
+            225.38,
+            1136,
+            23110,
+            23174
+          ]
+        ],
+        "candidate": [
+          [
+            1,
+            4.89945,
+            801.96,
+            319,
+            22871,
+            23106
+          ],
+          [
+            2,
+            4.086974,
+            143.89,
+            1779,
+            22871,
+            23106
+          ],
+          [
+            3,
+            3.873844,
+            144.21,
+            1775,
+            22871,
+            23048
+          ],
+          [
+            4,
+            3.9176,
+            144.23,
+            1775,
+            22871,
+            23048
+          ],
+          [
+            5,
+            3.868793,
+            143.96,
+            1778,
+            22871,
+            23048
+          ],
+          [
+            6,
+            3.945772,
+            143.77,
+            1781,
+            22871,
+            23048
+          ],
+          [
+            7,
+            4.02809,
+            143.93,
+            1779,
+            22871,
+            23048
+          ],
+          [
+            8,
+            3.513991,
+            144.0,
+            1778,
+            22871,
+            23048
+          ],
+          [
+            9,
+            3.602803,
+            144.13,
+            1776,
+            22871,
+            23048
+          ],
+          [
+            10,
+            3.716955,
+            144.44,
+            1772,
+            22871,
+            23048
+          ]
+        ]
+      },
+      "traces": {
+        "baseline": {
+          "sha256": "7074b5d529370ad73e57fdd2d2f0a786002d9ee895b6c4e605a034451536131a",
+          "steps": [
+            {
+              "step": 2,
+              "layout": 417,
+              "groups": {
+                "SliceForwardKernel": 145,
+                "SliceBackwardKernel": 112,
+                "TransposeForwardKernel": 160,
+                "LayoutCopyKernel": 0,
+                "RotateProjection<": 0,
+                "RotaryProjectionGrad": 0,
+                "RepeatInterleave": 64,
+                "StackForwardKernel": 32,
+                "StackBackwardKernel": 32
+              },
+              "total_kernels": 2817,
+              "dma": {
+                "memcpy HTOD(pinned,device)": 1513,
+                "memcpy DTOH(device,pageable)": 2
+              }
+            },
+            {
+              "step": 3,
+              "layout": 417,
+              "groups": {
+                "SliceForwardKernel": 145,
+                "SliceBackwardKernel": 112,
+                "TransposeForwardKernel": 160,
+                "LayoutCopyKernel": 0,
+                "RotateProjection<": 0,
+                "RotaryProjectionGrad": 0,
+                "RepeatInterleave": 64,
+                "StackForwardKernel": 32,
+                "StackBackwardKernel": 32
+              },
+              "total_kernels": 2817,
+              "dma": {
+                "memcpy HTOD(pinned,device)": 1513,
+                "memcpy DTOH(device,pageable)": 2
+              }
+            }
+          ]
+        },
+        "candidate": {
+          "sha256": "9a2578726df89c79f98f3db58961d86b95cfe00051b73ef6f6557b5c58b8161b",
+          "steps": [
+            {
+              "step": 2,
+              "layout": 32,
+              "groups": {
+                "SliceForwardKernel": 0,
+                "SliceBackwardKernel": 0,
+                "TransposeForwardKernel": 0,
+                "LayoutCopyKernel": 32,
+                "RotateProjection<": 16,
+                "RotaryProjectionGrad": 16,
+                "RepeatInterleave": 0,
+                "StackForwardKernel": 0,
+                "StackBackwardKernel": 0
+              },
+              "total_kernels": 771,
+              "dma": {
+                "memcpy HTOD(pinned,device)": 4,
+                "memcpy DTOH(device,pageable)": 2
+              }
+            },
+            {
+              "step": 3,
+              "layout": 32,
+              "groups": {
+                "SliceForwardKernel": 0,
+                "SliceBackwardKernel": 0,
+                "TransposeForwardKernel": 0,
+                "LayoutCopyKernel": 32,
+                "RotateProjection<": 16,
+                "RotaryProjectionGrad": 16,
+                "RepeatInterleave": 0,
+                "StackForwardKernel": 0,
+                "StackBackwardKernel": 0
+              },
+              "total_kernels": 771,
+              "dma": {
+                "memcpy HTOD(pinned,device)": 4,
+                "memcpy DTOH(device,pageable)": 2
+              }
+            }
+          ]
+        }
+      },
+      "max_loss_diff": 1.9999999998354667e-06
+    },
+    "llama3/b80-bf": {
+      "training": {
+        "base": [
+          [
+            1,
+            4.727474,
+            1619.44,
+            3162,
+            35793,
+            36778
+          ],
+          [
+            2,
+            4.376307,
+            947.16,
+            5406,
+            35793,
+            37184
+          ],
+          [
+            3,
+            3.782122,
+            954.07,
+            5366,
+            35793,
+            37184
+          ],
+          [
+            4,
+            3.850432,
+            957.67,
+            5346,
+            35793,
+            37184
+          ],
+          [
+            5,
+            3.56388,
+            944.51,
+            5421,
+            35793,
+            37184
+          ],
+          [
+            6,
+            3.513147,
+            945.68,
+            5414,
+            35793,
+            37184
+          ],
+          [
+            7,
+            3.465495,
+            947.04,
+            5406,
+            35793,
+            37184
+          ],
+          [
+            8,
+            3.592189,
+            946.27,
+            5411,
+            35793,
+            37184
+          ],
+          [
+            9,
+            3.607759,
+            947.77,
+            5402,
+            35793,
+            37184
+          ],
+          [
+            10,
+            3.409378,
+            946.18,
+            5411,
+            35793,
+            37184
+          ]
+        ],
+        "candidate": [
+          [
+            1,
+            4.727813,
+            1237.19,
+            4138,
+            31250,
+            32366
+          ],
+          [
+            2,
+            4.375866,
+            537.55,
+            9525,
+            31250,
+            32750
+          ],
+          [
+            3,
+            3.781301,
+            536.89,
+            9536,
+            31250,
+            32750
+          ],
+          [
+            4,
+            3.848769,
+            536.09,
+            9551,
+            31250,
+            32750
+          ],
+          [
+            5,
+            3.561741,
+            535.07,
+            9569,
+            31250,
+            32750
+          ],
+          [
+            6,
+            3.511618,
+            535.44,
+            9562,
+            31250,
+            32750
+          ],
+          [
+            7,
+            3.464145,
+            537.89,
+            9519,
+            31250,
+            32750
+          ],
+          [
+            8,
+            3.591344,
+            538.64,
+            9505,
+            31250,
+            32750
+          ],
+          [
+            9,
+            3.606673,
+            537.76,
+            9521,
+            31250,
+            32750
+          ],
+          [
+            10,
+            3.409032,
+            537.14,
+            9532,
+            31250,
+            32750
+          ]
+        ]
+      },
+      "traces": {
+        "baseline": {
+          "sha256": "410091a6be34f45fca1e4dc15eba249bd58e0420ac4d0cfd071ad4d4ba264bda",
+          "steps": [
+            {
+              "step": 2,
+              "layout": 417,
+              "groups": {
+                "SliceForwardKernel": 145,
+                "SliceBackwardKernel": 112,
+                "TransposeForwardKernel": 160,
+                "LayoutCopyKernel": 0,
+                "RotateProjection<": 0,
+                "RotaryProjectionGrad": 0,
+                "RepeatInterleave": 64,
+                "StackForwardKernel": 32,
+                "StackBackwardKernel": 32
+              },
+              "total_kernels": 3462,
+              "dma": {
+                "memcpy HTOD(pinned,device)": 1513,
+                "memcpy DTOH(device,pageable)": 2
+              }
+            },
+            {
+              "step": 3,
+              "layout": 417,
+              "groups": {
+                "SliceForwardKernel": 145,
+                "SliceBackwardKernel": 112,
+                "TransposeForwardKernel": 160,
+                "LayoutCopyKernel": 0,
+                "RotateProjection<": 0,
+                "RotaryProjectionGrad": 0,
+                "RepeatInterleave": 64,
+                "StackForwardKernel": 32,
+                "StackBackwardKernel": 32
+              },
+              "total_kernels": 3462,
+              "dma": {
+                "memcpy HTOD(pinned,device)": 1513,
+                "memcpy DTOH(device,pageable)": 2
+              }
+            }
+          ]
+        },
+        "candidate": {
+          "sha256": "d6f230f925b5294655d0b3a52635ff5488fe34b3c1a6fe37b043695fc711d5d6",
+          "steps": [
+            {
+              "step": 2,
+              "layout": 32,
+              "groups": {
+                "SliceForwardKernel": 0,
+                "SliceBackwardKernel": 0,
+                "TransposeForwardKernel": 0,
+                "LayoutCopyKernel": 32,
+                "RotateProjection<": 16,
+                "RotaryProjectionGrad": 16,
+                "RepeatInterleave": 0,
+                "StackForwardKernel": 0,
+                "StackBackwardKernel": 0
+              },
+              "total_kernels": 1075,
+              "dma": {
+                "memcpy HTOD(pinned,device)": 4,
+                "memcpy DTOH(device,pageable)": 2,
+                "memcpy DTOD(device,device)": 1
+              }
+            },
+            {
+              "step": 3,
+              "layout": 32,
+              "groups": {
+                "SliceForwardKernel": 0,
+                "SliceBackwardKernel": 0,
+                "TransposeForwardKernel": 0,
+                "LayoutCopyKernel": 32,
+                "RotateProjection<": 16,
+                "RotaryProjectionGrad": 16,
+                "RepeatInterleave": 0,
+                "StackForwardKernel": 0,
+                "StackBackwardKernel": 0
+              },
+              "total_kernels": 1075,
+              "dma": {
+                "memcpy HTOD(pinned,device)": 4,
+                "memcpy DTOH(device,pageable)": 2,
+                "memcpy DTOD(device,device)": 1
+              }
+            }
+          ]
+        }
+      },
+      "max_loss_diff": 0.002139000000000113
+    },
+    "llama3/b80-fp": {
+      "training": {
+        "base": [
+          [
+            1,
+            4.72665,
+            2596.78,
+            1972,
+            40606,
+            41186
+          ],
+          [
+            2,
+            4.11763,
+            1912.64,
+            2677,
+            40606,
+            41208
+          ],
+          [
+            3,
+            3.613332,
+            1913.73,
+            2675,
+            40606,
+            41208
+          ],
+          [
+            4,
+            3.654256,
+            1911.47,
+            2679,
+            40606,
+            41208
+          ],
+          [
+            5,
+            3.519656,
+            1912.21,
+            2678,
+            40606,
+            41208
+          ],
+          [
+            6,
+            3.483835,
+            1911.3,
+            2679,
+            40606,
+            41208
+          ],
+          [
+            7,
+            3.432076,
+            1912.87,
+            2677,
+            40606,
+            41208
+          ],
+          [
+            8,
+            3.572589,
+            1915.36,
+            2673,
+            40606,
+            41208
+          ],
+          [
+            9,
+            3.57806,
+            1913.45,
+            2676,
+            40606,
+            41208
+          ],
+          [
+            10,
+            3.383971,
+            1912.38,
+            2677,
+            40606,
+            41208
+          ]
+        ],
+        "candidate": [
+          [
+            1,
+            4.72665,
+            2204.04,
+            2323,
+            34723,
+            36206
+          ],
+          [
+            2,
+            4.11763,
+            1585.8,
+            3229,
+            34723,
+            36796
+          ],
+          [
+            3,
+            3.613333,
+            1583.3,
+            3234,
+            34723,
+            36796
+          ],
+          [
+            4,
+            3.654256,
+            1560.13,
+            3282,
+            34723,
+            36796
+          ],
+          [
+            5,
+            3.519656,
+            1560.07,
+            3282,
+            34723,
+            36796
+          ],
+          [
+            6,
+            3.483835,
+            1581.82,
+            3237,
+            34723,
+            36796
+          ],
+          [
+            7,
+            3.432076,
+            1626.09,
+            3149,
+            34723,
+            36796
+          ],
+          [
+            8,
+            3.572589,
+            1621.51,
+            3158,
+            34723,
+            36796
+          ],
+          [
+            9,
+            3.57806,
+            1597.99,
+            3204,
+            34723,
+            36796
+          ],
+          [
+            10,
+            3.383971,
+            1599.94,
+            3200,
+            34723,
+            36796
+          ]
+        ]
+      },
+      "traces": {
+        "baseline": {
+          "sha256": "a23fa222a20587d1e96b6013a80aadd8c07ff9ab4c6fd440e6130b3dbff7aad5",
+          "steps": [
+            {
+              "step": 2,
+              "layout": 417,
+              "groups": {
+                "SliceForwardKernel": 145,
+                "SliceBackwardKernel": 112,
+                "TransposeForwardKernel": 160,
+                "LayoutCopyKernel": 0,
+                "RotateProjection<": 0,
+                "RotaryProjectionGrad": 0,
+                "RepeatInterleave": 64,
+                "StackForwardKernel": 32,
+                "StackBackwardKernel": 32
+              },
+              "total_kernels": 2817,
+              "dma": {
+                "memcpy HTOD(pinned,device)": 1513,
+                "memcpy DTOH(device,pageable)": 2
+              }
+            },
+            {
+              "step": 3,
+              "layout": 417,
+              "groups": {
+                "SliceForwardKernel": 145,
+                "SliceBackwardKernel": 112,
+                "TransposeForwardKernel": 160,
+                "LayoutCopyKernel": 0,
+                "RotateProjection<": 0,
+                "RotaryProjectionGrad": 0,
+                "RepeatInterleave": 64,
+                "StackForwardKernel": 32,
+                "StackBackwardKernel": 32
+              },
+              "total_kernels": 2817,
+              "dma": {
+                "memcpy HTOD(pinned,device)": 1513,
+                "memcpy DTOH(device,pageable)": 2
+              }
+            }
+          ]
+        },
+        "candidate": {
+          "sha256": "a92228abae20021937a4077b74ec6462c335a486003806736806bc2619d91b53",
+          "steps": [
+            {
+              "step": 2,
+              "layout": 32,
+              "groups": {
+                "SliceForwardKernel": 0,
+                "SliceBackwardKernel": 0,
+                "TransposeForwardKernel": 0,
+                "LayoutCopyKernel": 32,
+                "RotateProjection<": 16,
+                "RotaryProjectionGrad": 16,
+                "RepeatInterleave": 0,
+                "StackForwardKernel": 0,
+                "StackBackwardKernel": 0
+              },
+              "total_kernels": 783,
+              "dma": {
+                "memcpy HTOD(pinned,device)": 4,
+                "memcpy DTOH(device,pageable)": 2
+              }
+            },
+            {
+              "step": 3,
+              "layout": 32,
+              "groups": {
+                "SliceForwardKernel": 0,
+                "SliceBackwardKernel": 0,
+                "TransposeForwardKernel": 0,
+                "LayoutCopyKernel": 32,
+                "RotateProjection<": 16,
+                "RotaryProjectionGrad": 16,
+                "RepeatInterleave": 0,
+                "StackForwardKernel": 0,
+                "StackBackwardKernel": 0
+              },
+              "total_kernels": 783,
+              "dma": {
+                "memcpy HTOD(pinned,device)": 4,
+                "memcpy DTOH(device,pageable)": 2
+              }
+            }
+          ]
+        }
+      },
+      "max_loss_diff": 9.999999996956888e-07
+    }
+  },
+  "extended": {
+    "gpt2/recompute/2_recompute_uniform2": {
+      "complete": true,
+      "steps": 10,
+      "dtype": "float32",
+      "loss_tolerance": 1e-05,
+      "max_abs": 1.000000000139778e-06,
+      "loss_failed_steps": 0,
+      "first_exceeds": null,
+      "base_tps": 9665.111111111111,
+      "candidate_tps": 10762.888888888889,
+      "tps_delta": 0.11358149587289905,
+      "tps_pass": true
+    },
+    "gpt2/recompute/2_recompute_block2_bfloat16": {
+      "complete": true,
+      "steps": 10,
+      "dtype": "bfloat16",
+      "loss_tolerance": 0.01,
+      "max_abs": 0.0007409999999996586,
+      "loss_failed_steps": 0,
+      "first_exceeds": null,
+      "base_tps": 13756.555555555555,
+      "candidate_tps": 15931.666666666666,
+      "tps_delta": 0.1581145150998716,
+      "tps_pass": true
+    },
+    "gpt2/lora/1_lora": {
+      "complete": true,
+      "steps": 10,
+      "dtype": "float32",
+      "loss_tolerance": 1e-05,
+      "max_abs": 1.000000000139778e-06,
+      "loss_failed_steps": 0,
+      "first_exceeds": null,
+      "base_tps": 2757.3333333333335,
+      "candidate_tps": 3749.222222222222,
+      "tps_delta": 0.35972759509993546,
+      "tps_pass": true
+    },
+    "gpt2/lora/1_lora_bfloat16": {
+      "complete": true,
+      "steps": 10,
+      "dtype": "bfloat16",
+      "loss_tolerance": 0.01,
+      "max_abs": 0.0,
+      "loss_failed_steps": 0,
+      "first_exceeds": null,
+      "base_tps": 2408.0,
+      "candidate_tps": 3244.6666666666665,
+      "tps_delta": 0.3474529346622369,
+      "tps_pass": true
+    },
+    "gpt2/lora/2_lora": {
+      "complete": true,
+      "steps": 10,
+      "dtype": "float32",
+      "loss_tolerance": 1e-05,
+      "max_abs": 0.0,
+      "loss_failed_steps": 0,
+      "first_exceeds": null,
+      "base_tps": 13814.222222222223,
+      "candidate_tps": 14994.333333333334,
+      "tps_delta": 0.08542725693327329,
+      "tps_pass": true
+    },
+    "gpt2/lora/2_lora_bfloat16": {
+      "complete": true,
+      "steps": 10,
+      "dtype": "bfloat16",
+      "loss_tolerance": 0.01,
+      "max_abs": 0.0,
+      "loss_failed_steps": 0,
+      "first_exceeds": null,
+      "base_tps": 14571.0,
+      "candidate_tps": 16330.555555555555,
+      "tps_delta": 0.1207573643233515,
+      "tps_pass": true
+    },
+    "gpt2/checkpoint/ckpt_no_resume": {
+      "complete": true,
+      "steps": 50,
+      "dtype": "float32",
+      "loss_tolerance": 1e-05,
+      "max_abs": 2.000000000279556e-06,
+      "loss_failed_steps": 0,
+      "first_exceeds": null,
+      "base_tps": 2900.5102040816328,
+      "candidate_tps": 4144.040816326531,
+      "tps_delta": 0.4287282321899737,
+      "tps_pass": true
+    },
+    "gpt2/checkpoint/ckpt_resume": {
+      "complete": true,
+      "steps": 20,
+      "dtype": "float32",
+      "loss_tolerance": 1e-05,
+      "max_abs": 1.000000000139778e-06,
+      "loss_failed_steps": 0,
+      "first_exceeds": null,
+      "base_tps": 2806.55,
+      "candidate_tps": 3975.35,
+      "tps_delta": 0.4164543656802835,
+      "tps_pass": true
+    },
+    "gpt2/checkpoint/ckpt_bfloat16": {
+      "complete": true,
+      "steps": 50,
+      "dtype": "bfloat16",
+      "loss_tolerance": 0.01,
+      "max_abs": 0.02801400000000065,
+      "loss_failed_steps": 7,
+      "first_exceeds": 42,
+      "base_tps": 2602.816326530612,
+      "candidate_tps": 3716.5102040816328,
+      "tps_delta": 0.4278803180228639,
+      "tps_pass": true
+    },
+    "gpt2/checkpoint/ckpt_bfloat16_resume": {
+      "complete": true,
+      "steps": 20,
+      "dtype": "bfloat16",
+      "loss_tolerance": 0.01,
+      "max_abs": 0.02801400000000065,
+      "loss_failed_steps": 7,
+      "first_exceeds": 42,
+      "base_tps": 2491.7,
+      "candidate_tps": 3520.4,
+      "tps_delta": 0.41285066420516126,
+      "tps_pass": true
+    },
+    "llama3/recompute/2_recompute_uniform2": {
+      "complete": true,
+      "steps": 10,
+      "dtype": "float32",
+      "loss_tolerance": 1e-05,
+      "max_abs": 9.999999996956888e-07,
+      "loss_failed_steps": 0,
+      "first_exceeds": null,
+      "base_tps": 1957.2222222222222,
+      "candidate_tps": 2523.4444444444443,
+      "tps_delta": 0.28929889298892986,
+      "tps_pass": true
+    },
+    "llama3/recompute/2_recompute_block2_bfloat16": {
+      "complete": true,
+      "steps": 10,
+      "dtype": "bfloat16",
+      "loss_tolerance": 0.01,
+      "max_abs": 0.0018929999999999225,
+      "loss_failed_steps": 0,
+      "first_exceeds": null,
+      "base_tps": 3980.0,
+      "candidate_tps": 8379.222222222223,
+      "tps_delta": 1.1053322166387494,
+      "tps_pass": true
+    },
+    "llama3/lora/1_lora": {
+      "complete": true,
+      "steps": 10,
+      "dtype": "float32",
+      "loss_tolerance": 1e-05,
+      "max_abs": 2.000000000279556e-06,
+      "loss_failed_steps": 0,
+      "first_exceeds": null,
+      "base_tps": 886.8888888888889,
+      "candidate_tps": 1885.888888888889,
+      "tps_delta": 1.1264094211976947,
+      "tps_pass": true
+    },
+    "llama3/lora/1_lora_bfloat16": {
+      "complete": true,
+      "steps": 10,
+      "dtype": "bfloat16",
+      "loss_tolerance": 0.01,
+      "max_abs": 0.008901999999999965,
+      "loss_failed_steps": 0,
+      "first_exceeds": null,
+      "base_tps": 986.8888888888889,
+      "candidate_tps": 2103.1111111111113,
+      "tps_delta": 1.1310515649628463,
+      "tps_pass": true
+    },
+    "llama3/lora/2_lora": {
+      "complete": true,
+      "steps": 10,
+      "dtype": "float32",
+      "loss_tolerance": 1e-05,
+      "max_abs": 0.0,
+      "loss_failed_steps": 0,
+      "first_exceeds": null,
+      "base_tps": 3018.222222222222,
+      "candidate_tps": 4274.777777777777,
+      "tps_delta": 0.416323074657635,
+      "tps_pass": true
+    },
+    "llama3/lora/2_lora_bfloat16": {
+      "complete": true,
+      "steps": 10,
+      "dtype": "bfloat16",
+      "loss_tolerance": 0.01,
+      "max_abs": 0.0010859999999999204,
+      "loss_failed_steps": 0,
+      "first_exceeds": null,
+      "base_tps": 4547.777777777777,
+      "candidate_tps": 9104.888888888889,
+      "tps_delta": 1.0020522843879796,
+      "tps_pass": true
+    },
+    "llama3/checkpoint/ckpt_no_resume": {
+      "complete": true,
+      "steps": 50,
+      "dtype": "float32",
+      "loss_tolerance": 1e-05,
+      "max_abs": 8.999999999481645e-06,
+      "loss_failed_steps": 0,
+      "first_exceeds": null,
+      "base_tps": 830.9387755102041,
+      "candidate_tps": 1457.591836734694,
+      "tps_delta": 0.7541507024265646,
+      "tps_pass": true
+    },
+    "llama3/checkpoint/ckpt_resume": {
+      "complete": true,
+      "steps": 20,
+      "dtype": "float32",
+      "loss_tolerance": 1e-05,
+      "max_abs": 8.999999999481645e-06,
+      "loss_failed_steps": 0,
+      "first_exceeds": null,
+      "base_tps": 816.35,
+      "candidate_tps": 1404.95,
+      "tps_delta": 0.7210142708397134,
+      "tps_pass": true
+    },
+    "llama3/checkpoint/ckpt_bfloat16": {
+      "complete": true,
+      "steps": 50,
+      "dtype": "bfloat16",
+      "loss_tolerance": 0.01,
+      "max_abs": 0.011190000000000033,
+      "loss_failed_steps": 1,
+      "first_exceeds": 39,
+      "base_tps": 925.2244897959183,
+      "candidate_tps": 1854.591836734694,
+      "tps_delta": 1.00447767778366,
+      "tps_pass": true
+    },
+    "llama3/checkpoint/ckpt_bfloat16_resume": {
+      "complete": true,
+      "steps": 20,
+      "dtype": "bfloat16",
+      "loss_tolerance": 0.01,
+      "max_abs": 0.011695000000000011,
+      "loss_failed_steps": 1,
+      "first_exceeds": 43,
+      "base_tps": 896.55,
+      "candidate_tps": 1775.25,
+      "tps_delta": 0.9800903463275892,
+      "tps_pass": true
+    }
+  },
+  "same_backend_long": {
+    "gpt2/async": {
+      "steps": 50,
+      "max_abs": 0.0,
+      "first_over": null
+    },
+    "gpt2/continuous": {
+      "steps": 50,
+      "max_abs": 0.0,
+      "first_over": null
+    },
+    "gpt2/resume-shared": {
+      "steps": 20,
+      "max_abs": 0.0,
+      "first_over": null
+    },
+    "gpt2/reference-self-resume": {
+      "steps": 20,
+      "max_abs": 0.0,
+      "first_over": null
+    },
+    "llama3/async": {
+      "steps": 50,
+      "max_abs": 0.007696999999999399,
+      "first_over": null
+    },
+    "llama3/continuous": {
+      "steps": 50,
+      "max_abs": 0.00819599999999987,
+      "first_over": null
+    },
+    "llama3/resume-shared": {
+      "steps": 20,
+      "max_abs": 0.008359000000000005,
+      "first_over": null
+    },
+    "llama3/reference-self-resume": {
+      "steps": 20,
+      "max_abs": 0.0067070000000000185,
+      "first_over": null
+    },
+    "gpt2/separate-resume": {
+      "steps": 20,
+      "max_abs": 0.0,
+      "first_over": null
+    },
+    "gpt2/candidate-self-resume": {
+      "steps": 20,
+      "max_abs": 0.0,
+      "first_over": null
+    },
+    "llama3/separate-resume": {
+      "steps": 20,
+      "max_abs": 0.010466999999999782,
+      "first_over": 43
+    },
+    "llama3/candidate-self-resume": {
+      "steps": 20,
+      "max_abs": 0.0,
+      "first_over": null
+    }
+  },
+  "native_device_groups_B80_BF16": {
+    "gpt2": {
+      "base": [
+        {
+          "other": [
+            772,
+            131.88889599999982
+          ],
+          "DMA": [
+            546,
+            2.616320000000001
+          ],
+          "cast": [
+            353,
+            42.90892800000008
+          ],
+          "gemm": [
+            219,
+            36.86732800000001
+          ],
+          "explicit_layout": [
+            204,
+            24.881920000000022
+          ],
+          "fill": [
+            271,
+            16.939776000000005
+          ]
+        },
+        {
+          "other": [
+            774,
+            131.67104000000012
+          ],
+          "DMA": [
+            546,
+            2.6524160000000068
+          ],
+          "cast": [
+            353,
+            43.379200000000026
+          ],
+          "gemm": [
+            219,
+            36.81587200000003
+          ],
+          "explicit_layout": [
+            204,
+            24.912128000000006
+          ],
+          "fill": [
+            271,
+            16.895999999999994
+          ]
+        }
+      ],
+      "candidate": [
+        {
+          "other": [
+            766,
+            163.58758399999994
+          ],
+          "DMA": [
+            7,
+            0.8296959999999999
+          ],
+          "cast": [
+            280,
+            31.892224000000002
+          ],
+          "gemm": [
+            219,
+            36.71091200000003
+          ],
+          "explicit_layout": [
+            12,
+            1.9089919999999998
+          ],
+          "address_tables": [
+            72,
+            0.3269120000000001
+          ],
+          "fill": [
+            65,
+            1.4732800000000001
+          ]
+        },
+        {
+          "other": [
+            767,
+            163.79750399999998
+          ],
+          "DMA": [
+            7,
+            0.831232
+          ],
+          "cast": [
+            280,
+            31.926272
+          ],
+          "gemm": [
+            219,
+            36.73267200000002
+          ],
+          "explicit_layout": [
+            12,
+            1.8846720000000001
+          ],
+          "address_tables": [
+            72,
+            0.32281600000000005
+          ],
+          "fill": [
+            65,
+            1.5111680000000005
+          ]
+        }
+      ]
+    },
+    "llama3": {
+      "base": [
+        {
+          "other": [
+            1399,
+            354.6007039999993
+          ],
+          "DMA": [
+            1515,
+            9.843711999999991
+          ],
+          "explicit_layout": [
+            417,
+            109.46201600000005
+          ],
+          "cast": [
+            645,
+            130.37619200000006
+          ],
+          "gemm": [
+            291,
+            209.4274560000001
+          ],
+          "fill": [
+            710,
+            60.90060799999978
+          ]
+        },
+        {
+          "other": [
+            1399,
+            354.9168639999997
+          ],
+          "DMA": [
+            1515,
+            9.768191999999974
+          ],
+          "explicit_layout": [
+            417,
+            109.3882880000001
+          ],
+          "cast": [
+            645,
+            130.58432000000005
+          ],
+          "gemm": [
+            291,
+            208.47871999999998
+          ],
+          "fill": [
+            710,
+            61.10003199999986
+          ]
+        }
+      ],
+      "candidate": [
+        {
+          "other": [
+            410,
+            214.93324800000005
+          ],
+          "DMA": [
+            7,
+            1.9660799999999998
+          ],
+          "cast": [
+            292,
+            78.66342400000002
+          ],
+          "gemm": [
+            291,
+            197.57747200000003
+          ],
+          "rotary": [
+            32,
+            9.990400000000001
+          ],
+          "explicit_layout": [
+            32,
+            8.486144
+          ],
+          "fill": [
+            18,
+            6.162175999999999
+          ]
+        },
+        {
+          "other": [
+            410,
+            215.16851199999996
+          ],
+          "DMA": [
+            7,
+            1.9799039999999999
+          ],
+          "cast": [
+            292,
+            78.80652799999999
+          ],
+          "gemm": [
+            291,
+            198.58483199999998
+          ],
+          "rotary": [
+            32,
+            9.978880000000002
+          ],
+          "explicit_layout": [
+            32,
+            8.50048
+          ],
+          "fill": [
+            18,
+            6.155264
+          ]
+        }
+      ]
+    }
+  },
+  "native_group_columns": [
+    "event_count",
+    "sum_of_device_durations_ms"
+  ]
+}
