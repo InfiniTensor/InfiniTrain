@@ -19,21 +19,22 @@
    - **é“¾æ¥**ï¼šhttps://www.cs.toronto.edu/~kriz/cifar.html
    - **å‚è€ƒå†…å®¹**ï¼š`data_batch_{1..5}.bin` / `test_batch.bin` æ¯æ¡æ ·æœ¬ `1 byte label + 3072 bytes CHW uint8` çš„æ ‡å‡†äºŒè¿›åˆ¶æ ¼å¼è¯´æ˜ã€‚
    - **ç‹¬ç«‹å¼€å‘è¯´æ˜**ï¼šåœ¨ `example/cifar10/dataset.{h,cc}` ä¸­ç‹¬ç«‹å®ç° OpenMP æ‰¹æ„å»ºã€æ•°æ®å¢å¼ºä¸æ— é‡å ç¡®å®šæ€§ DDP åˆ†ç‰‡é€»è¾‘ã€‚
-## 4. ±¾ PR ÔöÁ¿¹±Ï×Óë»ù´¡À´Ô´ÅûÂ¶£¨ÁºÁ¦Ùâ / `lkhhfd1`£©
 
-±¾ PR »ùÓÚ **PR#278£¨×÷ÕßãÆ³¬ÃÀ£¬`yanchaomei`£¬commit `f0df15c`£©** µÄ CIFAR-10 vision ÑµÁ·ÊµÏÖ£¬·ÖÖ§´Ó `pr278` checkout ºóÔÚÔöÁ¿ÎÄ¼şÖĞµş¼ÓÒÔÏÂ¹¤×÷£¬**»ù´¡ÊµÏÖ°æÈ¨ÓëÊğÃû¹éÔ­×÷ÕßËùÓĞ**£º
+## 4. æœ¬ PR å¢é‡è´¡çŒ®ä¸åŸºç¡€æ¥æºæŠ«éœ²ï¼ˆæ¢åŠ›å…® / `lkhhfd1`ï¼‰
 
-| À´Ô´ | Ğí¿É/ĞÔÖÊ | ÔÚ±¾ PR ÖĞµÄ½ÇÉ« |
+æœ¬ PR åŸºäº **PR#278ï¼ˆä½œè€…é—«è¶…ç¾ï¼Œ`yanchaomei`ï¼Œcommit `f0df15c`ï¼‰** çš„ CIFAR-10 vision è®­ç»ƒå®ç°ï¼Œåˆ†æ”¯ä» `pr278` checkout ååœ¨å¢é‡æ–‡ä»¶ä¸­å åŠ ä»¥ä¸‹å·¥ä½œï¼Œ**åŸºç¡€å®ç°ç‰ˆæƒä¸ç½²åå½’åŸä½œè€…æ‰€æœ‰**ï¼š
+
+| æ¥æº | è®¸å¯/æ€§è´¨ | åœ¨æœ¬ PR ä¸­çš„è§’è‰² |
 | --- | --- | --- |
-| PR#278£¨`InfiniTensor/InfiniTrain` pull/278£¬ãÆ³¬ÃÀ£© | ÈüÊÂ²ÎÈüÊµÏÖ / Apache-2.0 ²Ö¿â | »ù´¡´úÂë£ºvision ops¡¢ResNet-18/MobileNetV2¡¢CIFAR-10 ¼ÓÔØÓë DDP¡¢Checkpoint ³õ°æ |
-| InfiniTrain ×Ô´ø `autocast.h` / `gpt2/main.cc` | ±¾²Ö¿â¼ÈÓĞ Apache-2.0 ´úÂë | »ìºÏ¾«¶È»úÖÆ²Î¿¼£º`AutocastGuard`¡¢`kOpCastPolicyMap`¡¢`Function::Apply` ×Ô¶¯×ª»»Á´ |
-| PyTorch autocast ¹Ù·½ÎÄµµ£¨BSD-3-Clause£¬¼û [1]£© | ¹«¿ªÊıÑ§¶¨Òå | Ëã×Ó¾«¶È²ßÂÔ²Î¿¼£ºConv2d¡úµÍ¾«¶È£¬BN/ReLU/ReLU6/MaxPool/AdaptiveAvgPool¡úFP32 |
+| PR#278ï¼ˆ`InfiniTensor/InfiniTrain` pull/278ï¼Œé—«è¶…ç¾ï¼‰ | èµ›äº‹å‚èµ›å®ç° / Apache-2.0 ä»“åº“ | åŸºç¡€ä»£ç ï¼švision opsã€ResNet-18/MobileNetV2ã€CIFAR-10 åŠ è½½ä¸ DDPã€Checkpoint åˆç‰ˆ |
+| InfiniTrain è‡ªå¸¦ `autocast.h` / `gpt2/main.cc` | æœ¬ä»“åº“æ—¢æœ‰ Apache-2.0 ä»£ç  | æ··åˆç²¾åº¦æœºåˆ¶å‚è€ƒï¼š`AutocastGuard`ã€`kOpCastPolicyMap`ã€`Function::Apply` è‡ªåŠ¨è½¬æ¢é“¾ |
+| PyTorch autocast å®˜æ–¹æ–‡æ¡£ï¼ˆBSD-3-Clauseï¼Œè§ [1]ï¼‰ | å…¬å¼€æ•°å­¦å®šä¹‰ | ç®—å­ç²¾åº¦ç­–ç•¥å‚è€ƒï¼šConv2dâ†’ä½ç²¾åº¦ï¼ŒBN/ReLU/ReLU6/MaxPool/AdaptiveAvgPoolâ†’FP32 |
 
-ÔöÁ¿ÊµÏÖ£¨¾ùÎª±¾ÈË¶ÀÁ¢Íê³É£©£º
-- `infini_train/include/autocast.h`£ºĞÂÔöÊÓ¾õËã×Ó cast-policy Ó³Éä¡£
-- `example/cifar10/main.cc`£º`--amp` / `--amp_dtype` ¿ª¹ØÓë `AutocastGuard`£¨Ç°Ïò¿ª¡¢·´ÏòÇ° Disable£©¡£
-- `infini_train/src/kernels/cpu/amp_compat.h` + 7 ¸ö CPU kernel£ºBF16/FP16 ¡ú FP32 Éı¿í¼æÈİ²ã£¨CUDA Ô­ÉúÂ·¾¶Î´¸Ä£©¡£
-- `example/cifar10/checkpoint_io.{h,cc}` / `main.cc`£ºscheduler ×´Ì¬Óë `std::mt19937` RNG ×Ö½ÚÁ÷³Ö¾Ã»¯Óë»Ö¸´¡£
-- `ÆôÔª´óÈüµ÷ÑĞ/T2-2-2_»ìºÏ¾«¶ÈÓëCheckpoint²îÒì»¯_Êµ²â±¨¸æ.md`£ºÊµ²âÊı¾İÓë²îÒìËµÃ÷£¨´æÓÚ±¾µØ¹¤×÷Çø£¬·Ç²Ö¿âÎÄ¼ş£©¡£
+å¢é‡å®ç°ï¼ˆå‡ä¸ºæœ¬äººç‹¬ç«‹å®Œæˆï¼‰ï¼š
+- `infini_train/include/autocast.h`ï¼šæ–°å¢è§†è§‰ç®—å­ cast-policy æ˜ å°„ã€‚
+- `example/cifar10/main.cc`ï¼š`--amp` / `--amp_dtype` å¼€å…³ä¸ `AutocastGuard`ï¼ˆå‰å‘å¼€ã€åå‘å‰ Disableï¼‰ã€‚
+- `infini_train/src/kernels/cpu/amp_compat.h` + 7 ä¸ª CPU kernelï¼šBF16/FP16 â†’ FP32 å‡å®½å…¼å®¹å±‚ï¼ˆCUDA åŸç”Ÿè·¯å¾„æœªæ”¹ï¼‰ã€‚
+- `example/cifar10/checkpoint_io.{h,cc}` / `main.cc`ï¼šscheduler çŠ¶æ€ä¸ `std::mt19937` RNG å­—èŠ‚æµæŒä¹…åŒ–ä¸æ¢å¤ã€‚
+- `å¯å…ƒå¤§èµ›è°ƒç ”/T2-2-2_æ··åˆç²¾åº¦ä¸Checkpointå·®å¼‚åŒ–_å®æµ‹æŠ¥å‘Š.md`ï¼šå®æµ‹æ•°æ®ä¸å·®å¼‚è¯´æ˜ï¼ˆå­˜äºæœ¬åœ°å·¥ä½œåŒºï¼Œéä»“åº“æ–‡ä»¶ï¼‰ã€‚
 
-ÔöÁ¿¹±Ï×Õß£ºÁºÁ¦Ùâ£¨GitHub ID: `lkhhfd1`£©£¬ÈÕÆÚ£º2026Äê12ÔÂ1ÈÕ
+å¢é‡è´¡çŒ®è€…ï¼šæ¢åŠ›å…®ï¼ˆGitHub ID: `lkhhfd1`ï¼‰ï¼Œæ—¥æœŸï¼š2026å¹´12æœˆ1æ—¥
