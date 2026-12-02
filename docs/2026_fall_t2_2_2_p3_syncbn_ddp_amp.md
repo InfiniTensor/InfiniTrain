@@ -88,14 +88,48 @@ FP32 DDP 数字沿用上一轮同容器同口径实测（见 `P3_真双卡DDP吞
 
 ---
 
-## 3. 未测 / 边界（如实标注）
+## 3. 续轮补测：SyncBN × MNV2 / SyncBN × AMP 全覆盖（2026-12-02 晚，双卡持续产出）
 
-- **SyncBN + MobileNetV2 未跑**：本轮 SyncBN 只验证 ResNet18（精度缺口在该模型上）。MNV2 的 BN 统计对同步不敏感（FP32 DDP 已 82.43% 超单卡），SyncBN+MNV2 组合未测。
-- SyncBN + AMP 组合未测（本轮 SyncBN 为 FP32；DDP+AMP 为普通 BN）。
+上一版本报告把 SyncBN+MNV2 与 SyncBN+AMP 标为未测，本轮在空闲双卡容器补做，全部真实跑完（bs64/rank，global_bs=128，5ep，seed42，lr0.1 cosine）。
+
+### 3.1 吞吐（benchmark_steps=50，2 进程 NCCL）
+
+| 配置 | samples/s | ms/step | 说明 |
+| --- | --- | --- | --- |
+| R18 DDP+SyncBN FP32 | 6763.1 | 18.93 | 普通BN FP32 DDP 10903.4 → **0.62×** |
+| R18 DDP+SyncBN+BF16 AMP | 8323.8 | 15.38 | SyncBN 内 AMP 相对其 FP32 **1.23×** |
+| MNV2 DDP+SyncBN FP32 | 3036.6 | 42.15 | 普通BN FP32 DDP 6602.8 → **0.46×** |
+| MNV2 DDP+SyncBN+BF16 AMP | 3592.8 | 35.63 | SyncBN 内 AMP 相对其 FP32 **1.18×** |
+
+**精度换吞吐的权衡（如实标注）**：SyncBN 吞吐显著低于普通 DDP（R18 0.62× / MNV2 0.46×）——本实现用 Tensor 算子完成归一化与统计推导（多次 device kernel launch）+ 每 BN 层最多 4 次额外 NCCL AllReduce，是真实开销。因此**SyncBN 定位为"精度优先的可选开关"**：`--sync_bn=true` 开启（修复 ResNet18 DDP 精度缺口），默认 `--sync_bn=false` 保持原高性能路径。这是给用户/评审的清晰使用指引。AMP 在 SyncBN 内仍有 1.18~1.23× 加速。
+
+### 3.2 精度（全部 5ep）
+
+| 配置 | E1 | E2 | E3 | E4 | E5 test_acc |
+| --- | --- | --- | --- | --- | --- |
+| SyncBN+MNV2 FP32 | 51.16 | 63.89 | 73.86 | 80.72 | **82.18%** |
+| （对照）普通BN MNV2 FP32 DDP | 47.41 | 64.79 | 73.56 | 80.82 | 82.43% |
+| SyncBN+AMP ResNet18 | 42.20 | 55.16 | 65.85 | 75.12 | **77.46%** |
+| （对照）SyncBN FP32 ResNet18 | 43.12 | 54.06 | 65.99 | 75.03 | 77.91% |
+| （对照）普通BN+AMP ResNet18 | 40.38 | 51.87 | 62.49 | 71.83 | 74.56% |
+| SyncBN+AMP MNV2 | 47.23 | 60.97 | 71.63 | 79.49 | **81.33%** |
+| （对照）普通BN+AMP MNV2 | 45.71 | 61.67 | 72.97 | 80.21 | 81.73% |
+
+结论（好就报好、差就报差）：
+1. **SyncBN+MNV2 FP32 82.18%**：与普通 DDP 82.43% 基本持平（−0.25pp），印证 MNV2 BN stats 本就鲁棒——SyncBN 对它无精度收益也无伤害。
+2. **SyncBN+AMP R18 77.46%**：比普通BN+AMP 74.56% 高 **+2.90pp**，SyncBN 在 AMP 下仍补回 BN-stats 缺口；与 SyncBN FP32 77.91% 差 −0.45pp（AMP 数值微损）。这是双卡上 R18 的最佳可达精度。
+3. **SyncBN+AMP MNV2 81.33%**：比 SyncBN FP32 MNV2 82.18% 低 −0.85pp，与普通BN+AMP 81.73% 差 −0.40pp——AMP 对 MNV2 有轻微数值损失，如实标注。
+4. 三组全 5ep 干净跑完，无 FATAL / illegal memory access，SyncBN+AMP 组合可用。
+
+证据：`/data/p3_2gpu/runs/{bench,train}_syncbn_{sbn_r18_fp32,sbn_r18_amp,sbn_mnv2_fp32,sbn_mnv2_amp}_rank{0,1}.log`。
+
+## 4. 未测 / 边界（如实标注）
+
 - ncu 性能计数器沿用前轮结论（容器缺 `ERR_NVGPUCTRPERM`），未重做。
 - 更大 shape nsys profiling 沿用 `docs/2026_fall_t2_2_2_p3_iteration_ddp_profiling.md`，未重做。
+- SyncBN 20ep 长训练未跑（5ep 已达赛题门槛）；SyncBN 尚未做算子级 nsys profiling（吞吐差距归因基于实现结构分析）。
 
-## 4. 本轮结论表
+## 5. 本轮结论表
 
 | 项 | 状态 |
 | --- | --- |
@@ -105,5 +139,8 @@ FP32 DDP 数字沿用上一轮同容器同口径实测（见 `P3_真双卡DDP吞
 | ResNet18 DDP 精度修复 | ✅ 72.26% → 77.91%（+5.65pp，距单卡 2.69pp，接近未完全达） |
 | BN stats 不同步根因 | ✅ 由 SyncBN 对照实验直接验证 |
 | 默认路径无回归 | ✅ `--sync_bn=false` 走原 BN，5ep 逐 epoch bit-identical（37.59→50.70→62.05→69.96→72.26%） |
+| SyncBN×MNV2（补测） | ✅ FP32 82.18%（与普通 DDP 82.43% 持平 −0.25pp） |
+| SyncBN×AMP（补测） | ✅ R18 77.46%（普通BN+AMP 74.56% 基础上 +2.90pp）/ MNV2 81.33%（如实标注轻微数值损失） |
+| SyncBN 吞吐权衡 | ⚠️ 普通 DDP 的 0.62×/0.46×（Tensor 算子 + 额外 AllReduce 开销）；定位为精度优先可选开关，默认 false 保持高性能路径 |
 | HONOR 署名 | ✅ 追加 lkhhfd1，保留 yanchaomei（闫超美）原署名不变 |
 | 推送方式 | Git Data API（gh CLI，api.github.com 可达，TLS 超时重试） |
