@@ -61,3 +61,10 @@
 
 补充签署人：lkhhfd1
 补充签署日期：2026年12月2日
+
+## 追加：2026-12-02 RTX5090 多轮迭代（DDP 不可行性定论 + 更大 shape profiling）
+
+本轮在 RTX5090 容器续轮验收：新增 5 组更大 shape 的 nsys 算子级 profiling（mobilenetv2 bs128/256、resnet18 bs64/128/256），得到 batch 增大时 Conv2d 占比下降、BN 占比上升的真实趋势（mobilenetv2 bs256 时 BN 达 38.30%，Conv2d 48.42%）；并对「真·双卡 DDP 吞吐加速比」用独立 NCCL 探针、MPS、SHM 后端、CPU 多进程共 5 类方法逐一实测，确认为单物理卡容器的结构性不可行（NCCL `ncclCommInitRank` 内 double-free 在 5 种 env 组合全复现、MPS daemon 在容器内无法启动、SHM 后端为进程内 barrier、CPU DDP 被硬 CHECK 阻断且无 CPU CCL 后端），如实标注「需双卡宿主验证」、不硬凑数字。框架 DDP 数据分片与梯度平均数学契约沿用本 PR 已验收结论。本轮新增报告见 `docs/2026_fall_t2_2_2_p3_iteration_ddp_profiling.md`。此前 HONOR 中 `yanchaomei`（闫超美）署名保持不变。
+
+署名：lkhhfd1
+日期：2026-12-02
