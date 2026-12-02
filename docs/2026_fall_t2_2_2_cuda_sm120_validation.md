@@ -112,3 +112,29 @@ export PATH=/usr/local/cuda-12.8/bin:$PATH
 ## 10. 详细报告
 
 见 `docs/2026_fall_t2_2_2_mobilenetv2_ddp_profiling.md`（本 commit 新增）。全部原始日志/NSYS SQLite 存于 5090 容器 `/data/p3_results/prof/`。
+
+
+---
+
+## 11. MobileNetV2 BF16 AMP 补充验收（2026-12-02 增补）
+
+在同一份 conv.cc BF16 dtype 修复后的二进制（`build-cuda-nccl/cifar10`）上，把混合精度加分项的覆盖从 ResNet18 扩展到 MobileNetV2（深度可分离卷积）。全部为 RTX5090 真实实测，详见 `docs/2026_fall_t2_2_2_mobilenetv2_bf16_amp.md`。
+
+### 11.1 BF16 AMP 精度（真实 CIFAR-10，bs128，5ep，seed42，lr0.1 cosine）
+
+| 模型 / 模式 | E1 | E2 | E3 | E4 | E5 test_acc | 备注 |
+| --- | --- | --- | --- | --- | --- | --- |
+| MobileNetV2 FP32 | 50.04% | 62.08% | 73.26% | 79.90% | **81.43%** | PR#281 已有 |
+| **MobileNetV2 BF16 AMP** | 48.92% | 62.32% | 72.53% | 78.80% | **80.25%（8025/10000）** | 本轮新增；差距 1.18pp，≥78% 目标；exit=0、无 illegal memory access |
+| ResNet18 FP32 | 46.05% | 56.12% | 69.67% | 77.70% | 80.60% | 对照 |
+| ResNet18 BF16 AMP | 46.59% | 54.92% | 68.63% | 76.62% | 79.53% | 对照；差距 1.07pp（1.58×） |
+
+### 11.2 吞吐（benchmark_steps=30，5 warmup）
+
+| 模型 | bs | FP32 samples/s | BF16 AMP samples/s | 加速比 |
+| --- | --- | --- | --- | --- |
+| MobileNetV2 | 64 | 3435.6（18.63 ms） | 4980.1（12.85 ms） | **1.45×** |
+| MobileNetV2 | 128 | 4246.1（30.15 ms） | 6138.7（20.85 ms） | **1.45×** |
+| ResNet18（对照） | 64 | 6105.2（10.48 ms） | 9638.1（6.64 ms） | **1.58×** |
+
+**与 ResNet18 差异原因（如实记录）**：MobileNetV2 的深度可分离卷积中 BN/ReLU6 等 FP32-policy 层占比更高（nsys：BN 32.45% + ReLU6 3.92%，合计 >36%），这些层在 autocast 下保持 FP32 计算，限制了低精度路径收益；ResNet18 计算更集中于可降精度的标准卷积/GEMM，故加速比更高（1.58×）。1.45× 是架构差异的真实结果，不硬凑到 1.58×。FP16 AMP 仍不支持（CUDA LinearForward 无 fp16 分派）。

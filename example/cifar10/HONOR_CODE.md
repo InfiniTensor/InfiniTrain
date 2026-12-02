@@ -68,3 +68,10 @@
 
 署名：lkhhfd1
 日期：2026-12-02
+
+## 追加：2026-12-02 RTX5090 MobileNetV2 BF16 AMP 精度与吞吐补充验收
+
+在 RTX5090 容器补做赛题加分项「FP16/BF16 混合精度训练并给出精度与吞吐对比」在第二个模型（MobileNetV2）上的覆盖：用 conv.cc BF16 dtype 修复后的同分支二进制，真实 CIFAR-10 上以 bs128 / 5ep / seed42 / lr0.1 cosine 跑通 MobileNetV2 BF16 AMP 训练，验证深度可分离卷积路径不再触发 AMP 数值失效；同时给出 MobileNetV2 FP32 vs BF16 AMP 的 bs64/bs128 吞吐对照（benchmark_steps=30）。所有数字为实测，未臆造；详见 `docs/2026_fall_t2_2_2_mobilenetv2_bf16_amp.md`。此前 HONOR 中 `yanchaomei`（闫超美）署名保持不变。
+
+署名：lkhhfd1
+日期：2026-12-02
