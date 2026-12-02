@@ -67,8 +67,7 @@ std::vector<std::shared_ptr<Tensor>> AccumulateGrad::Backward(
         Dispatcher::Instance().Call<void>({device.type(), "AccumulateGrad"},
                                           grad_output, learning_rate_, grad);
       }
-    } else if (!Dispatcher::Instance().HasStridedCopy(device.type()) &&
-               grad_output.use_count() == 1 &&
+    } else if (grad_output.use_count() == 1 &&
                grad_output->HasUniqueStorage() && grad_output->IsContiguous()) {
       tensor_->set_grad(grad_output);
     } else {

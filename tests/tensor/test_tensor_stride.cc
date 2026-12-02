@@ -11,6 +11,7 @@
 
 #include "gtest/gtest.h"
 
+#include "infini_train/include/autograd/accumulate.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/nn/modules/normalization.h"
@@ -74,6 +75,20 @@ TEST_P(TensorStrideTest, SharedStorageAndBounds) {
   EXPECT_DEATH(storage.AsStrided({4}, {std::numeric_limits<int64_t>::max()}, 1),
                "Check failed");
   EXPECT_DEATH(Tensor(*view, 0, {1}), "IsContiguous");
+}
+
+TEST_P(TensorStrideTest, LeafGradientDoesNotAdoptSharedStorage) {
+  auto leaf =
+      std::make_shared<Tensor>(Shape{2}, DataType::kFLOAT32, GetDevice());
+  Tensor storage({2}, DataType::kFLOAT32, GetDevice());
+  storage.Detach()->Fill(3);
+  autograd::AccumulateGrad accumulate(leaf);
+  accumulate.Backward({storage.AsStrided({2}, {1}, 0)});
+  ASSERT_NE(leaf->grad(), nullptr);
+  EXPECT_FALSE(leaf->grad()->SharesStorage(storage));
+  accumulate.Backward({storage.AsStrided({2}, {1}, 0)});
+  ExpectTensorFloatEqual(leaf->grad(), {6, 6});
+  ExpectTensorFloatEqual(storage.Detach(), {3, 3});
 }
 
 TEST_P(TensorStrideTest, Layouts) {
