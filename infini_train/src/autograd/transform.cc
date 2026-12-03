@@ -216,4 +216,23 @@ std::vector<std::shared_ptr<Tensor>> Slice::Backward(
       {device, "SliceBackward"}, grad_output, input, starts_, ends_, steps_)};
 }
 
+std::vector<std::shared_ptr<Tensor>> Contiguous::Forward(
+    const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
+  CHECK_EQ(input_tensors.size(), 1);
+  const auto &input = input_tensors[0];
+  if (input->IsContiguous()) {
+    return {std::make_shared<Tensor>(input->Impl(), false)};
+  }
+  auto output = std::make_shared<Tensor>(input->Dims(), input->Dtype(),
+                                         input->GetDevice());
+  output->CopyFrom(input);
+  return {output};
+}
+
+std::vector<std::shared_ptr<Tensor>> Contiguous::Backward(
+    const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
+  CHECK_EQ(grad_outputs.size(), 1);
+  return {grad_outputs[0]};
+}
+
 }  // namespace infini_train::autograd
