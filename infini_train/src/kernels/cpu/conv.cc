@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -166,11 +167,98 @@ bool IsPointwise(const ConvGeometry &g) {
          g.stride_w == 1 && g.pad_h == 0 && g.pad_w == 0;
 }
 
+constexpr int64_t kMinPackedPositions = 16;
+
+bool UseSmallPointwise(const ConvGeometry &g) {
+  return IsPointwise(g) && g.out_height * g.out_width < kMinPackedPositions &&
+         g.in_per_group >= 8 && g.out_per_group >= 8;
+}
+
 bool UseGemm(const ConvGeometry &g) {
   // With little reuse (e.g. depthwise or tiny tensors), packing is unlikely
   // to pay for itself. Keep a direct path on every supported CPU.
-  return g.out_per_group >= 8 && g.out_height * g.out_width >= 16 &&
+  return g.out_per_group >= 8 &&
+         g.out_height * g.out_width >= kMinPackedPositions &&
          (FanIn(g) >= 16 || (IsPointwise(g) && g.in_per_group >= 8));
+}
+
+#ifdef USE_OMP
+bool ParallelSmallPointwise(const ConvGeometry &g) {
+  return g.batch * g.out_channels * g.out_height * g.out_width >= 4096;
+}
+#endif
+
+// For tiny maps, use contiguous channel planes with no bounds checks in the
+// tap loop. Each thread owns disjoint output, input-gradient, or weight rows.
+// Accumulation precision and order for each element match the direct kernels.
+void ForwardSmallPointwise(const ConvGeometry &g, const float *x,
+                           const float *w, const float *bias, float *y) {
+  const int64_t area = g.out_height * g.out_width;
+#ifdef USE_OMP
+#pragma omp parallel for schedule(static) if (ParallelSmallPointwise(g))
+#endif
+  for (int64_t row = 0; row < g.batch * g.out_channels; ++row) {
+    const auto n = row / g.out_channels;
+    const auto oc = row % g.out_channels;
+    const auto first_ic = oc / g.out_per_group * g.in_per_group;
+    const auto *input_plane = x + (n * g.in_channels + first_ic) * area;
+    const auto *weights = w + oc * g.in_per_group;
+    std::array<double, kMinPackedPositions> sums;
+    std::fill_n(sums.data(), area, bias ? bias[oc] : 0.0);
+    for (int64_t ic = 0; ic < g.in_per_group; ++ic) {
+      const auto *values = input_plane + ic * area;
+      const double weight = weights[ic];
+      for (int64_t p = 0; p < area; ++p) sums[p] += values[p] * weight;
+    }
+    for (int64_t p = 0; p < area; ++p) y[row * area + p] = sums[p];
+  }
+}
+
+void BackwardInputSmallPointwise(const ConvGeometry &g, const float *dy,
+                                 const float *w, float *dx) {
+  const int64_t area = g.out_height * g.out_width;
+#ifdef USE_OMP
+#pragma omp parallel for schedule(static) if (ParallelSmallPointwise(g))
+#endif
+  for (int64_t row = 0; row < g.batch * g.in_channels; ++row) {
+    const auto n = row / g.in_channels;
+    const auto ic = row % g.in_channels;
+    const auto first_oc = ic / g.in_per_group * g.out_per_group;
+    const auto *grad_plane = dy + (n * g.out_channels + first_oc) * area;
+    const auto *weights = w + first_oc * g.in_per_group + ic % g.in_per_group;
+    auto *result = dx + row * area;
+    for (int64_t oc = 0; oc < g.out_per_group; ++oc) {
+      const auto *values = grad_plane + oc * area;
+      const float weight = weights[oc * g.in_per_group];
+      for (int64_t p = 0; p < area; ++p) result[p] += values[p] * weight;
+    }
+  }
+}
+
+void BackwardWeightSmallPointwise(const ConvGeometry &g, const float *dy,
+                                  const float *x, float *dw) {
+  const int64_t area = g.out_height * g.out_width;
+  std::vector<double> sums(g.out_channels * g.in_per_group, 0.0);
+#ifdef USE_OMP
+#pragma omp parallel for schedule(static) if (ParallelSmallPointwise(g))
+#endif
+  for (int64_t oc = 0; oc < g.out_channels; ++oc) {
+    const auto first_ic = oc / g.out_per_group * g.in_per_group;
+    auto *row = sums.data() + oc * g.in_per_group;
+    for (int64_t n = 0; n < g.batch; ++n) {
+      const auto *values = x + (n * g.in_channels + first_ic) * area;
+      const auto *grads = dy + (n * g.out_channels + oc) * area;
+      for (int64_t ic = 0; ic < g.in_per_group; ++ic) {
+        const auto *input = values + ic * area;
+        double sum = row[ic];
+        for (int64_t p = 0; p < area; ++p) {
+          sum += static_cast<double>(grads[p]) * input[p];
+        }
+        row[ic] = sum;
+      }
+    }
+    std::copy_n(row, g.in_per_group, dw + oc * g.in_per_group);
+  }
 }
 
 int64_t TileWidth(const ConvGeometry &g) {
@@ -353,6 +441,10 @@ std::shared_ptr<Tensor> Conv2dForward(const std::shared_ptr<Tensor> &input,
   const auto *w = static_cast<const float *>(weight->DataPtr());
   const auto *b = bias ? static_cast<const float *>(bias->DataPtr()) : nullptr;
   auto *y = static_cast<float *>(output->DataPtr());
+  if (UseSmallPointwise(g)) {
+    ForwardSmallPointwise(g, x, w, b, y);
+    return output;
+  }
   if (UseGemm(g)) {
     ForwardGemm(g, x, w, b, y);
     return output;
@@ -381,6 +473,10 @@ std::shared_ptr<Tensor> Conv2dBackwardInput(
   const auto *w = static_cast<const float *>(weight->DataPtr());
   auto *dx = static_cast<float *>(grad_input->DataPtr());
   std::fill_n(dx, grad_input->NumElements(), 0.0f);
+  if (UseSmallPointwise(g)) {
+    BackwardInputSmallPointwise(g, dy, w, dx);
+    return grad_input;
+  }
   if (UseGemm(g)) {
     BackwardInputGemm(g, dy, w, dx);
     return grad_input;
@@ -405,6 +501,10 @@ std::shared_ptr<Tensor> Conv2dBackwardWeight(
   const auto *dy = static_cast<const float *>(grad_output->DataPtr());
   const auto *x = static_cast<const float *>(input->DataPtr());
   auto *dw = static_cast<float *>(grad_weight->DataPtr());
+  if (UseSmallPointwise(g)) {
+    BackwardWeightSmallPointwise(g, dy, x, dw);
+    return grad_weight;
+  }
   if (UseGemm(g)) {
     std::fill_n(dw, grad_weight->NumElements(), 0.0f);
     BackwardWeightGemm(g, dy, x, dw);

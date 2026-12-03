@@ -1,4 +1,5 @@
 #include <cstdint>
+#include <initializer_list>
 #include <memory>
 #include <vector>
 
@@ -93,6 +94,62 @@ TEST_P(AutogradConv2dTest, PointwiseWithBias) {
        -0.109375},
       {0.3125, -0.421875, 0, 1.59375}, {-0.375, 0},
       {-0.7890625, 0.17773438, 1, -0.44921875}, {-0.453125, -0.125});
+}
+
+TEST_P(AutogradConv2dTest, SmallSpatialPointwiseMatchesScalarReference) {
+  ONLY_CPU();
+  // Area 1 exercises the serial fast path; area 6 also crosses its OpenMP
+  // threshold when the CPU suite is run with multiple OpenMP threads.
+  constexpr int64_t batch = 48;
+  constexpr int64_t groups = 2;
+  constexpr int64_t inputs = 8;
+  constexpr int64_t outputs = 9;
+  for (const auto width : {1, 3}) {
+    const int64_t height = width == 1 ? 1 : 2;
+    const int64_t area = height * width;
+    const std::vector<int64_t> x_shape{batch, groups * inputs, height, width};
+    const std::vector<int64_t> w_shape{groups * outputs, inputs, 1, 1};
+    const std::vector<int64_t> y_shape{batch, groups * outputs, height, width};
+    auto x = MakeTensor(x_shape, 5, 3);
+    auto w = MakeTensor(w_shape, 7, 2);
+    auto b = MakeTensor({groups * outputs}, 3, 4);
+    auto dy = MakeTensor(y_shape, 11, 1, false);
+    const auto *x_values = static_cast<const float *>(x->DataPtr());
+    const auto *w_values = static_cast<const float *>(w->DataPtr());
+    const auto *b_values = static_cast<const float *>(b->DataPtr());
+    const auto *dy_values = static_cast<const float *>(dy->DataPtr());
+    std::vector<float> y_ref(dy->NumElements(), 0);
+    std::vector<float> dx_ref(x->NumElements(), 0);
+    std::vector<float> dw_ref(w->NumElements(), 0);
+    std::vector<float> db_ref(b->NumElements(), 0);
+
+    for (int64_t n = 0; n < batch; ++n) {
+      for (int64_t oc = 0; oc < groups * outputs; ++oc) {
+        for (int64_t pos = 0; pos < area; ++pos) {
+          const auto yi = (n * groups * outputs + oc) * area + pos;
+          y_ref[yi] = b_values[oc];
+          db_ref[oc] += dy_values[yi];
+          for (int64_t ic = 0; ic < inputs; ++ic) {
+            const auto global_ic = oc / outputs * inputs + ic;
+            const auto xi = (n * groups * inputs + global_ic) * area + pos;
+            const auto wi = oc * inputs + ic;
+            y_ref[yi] += x_values[xi] * w_values[wi];
+            dx_ref[xi] += dy_values[yi] * w_values[wi];
+            dw_ref[wi] += dy_values[yi] * x_values[xi];
+          }
+        }
+      }
+    }
+    auto fn = std::make_shared<autograd::Conv2d>(
+        std::vector<int64_t>{1, 1}, std::vector<int64_t>{0, 0}, groups);
+    auto y = fn->Apply({x, w, b})[0];
+    ASSERT_EQ(y->Dims(), y_shape);
+    test::ExpectTensorNear(y, y_ref, 1e-5f);
+    y->Backward(dy);
+    test::ExpectTensorNear(x->grad(), dx_ref, 1e-5f);
+    test::ExpectTensorNear(w->grad(), dw_ref, 1e-5f);
+    test::ExpectTensorNear(b->grad(), db_ref, 1e-5f);
+  }
 }
 
 TEST_P(AutogradConv2dTest, GroupedStridedPadded) {

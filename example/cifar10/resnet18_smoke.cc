@@ -53,6 +53,31 @@ bool IsFinite(const std::shared_ptr<Tensor> &tensor) {
   }
   return true;
 }
+
+void InitializeMobileFixture(nn::Module *model) {
+  uint32_t rng = 2026;
+  for (const auto &[name, param] : model->NamedParameters()) {
+    const auto &dims = param->Dims();
+    auto *values = static_cast<float *>(param->DataPtr());
+    if (dims.size() > 1) {
+      int64_t fan_in = 1;
+      for (size_t axis = 1; axis < dims.size(); ++axis) fan_in *= dims[axis];
+      const float bound = 1.0f / std::sqrt(static_cast<float>(fan_in));
+      for (size_t i = 0; i < param->NumElements(); ++i) {
+        rng = rng * 1664525u + 1013904223u;
+        values[i] =
+            (static_cast<int32_t>(rng >> 16) - 32768) * (bound / 32768.0f);
+      }
+    } else {
+      const bool bias = name.ends_with(".bias");
+      const bool mobile_bn = !name.starts_with("features.21.");
+      // Keep MobileNetV2's saved activations away from the ReLU6 kinks.
+      std::fill_n(
+          values, param->NumElements(),
+          bias ? (mobile_bn ? 1.5f : 0.0f) : (mobile_bn ? 0.25f : 1.0f));
+    }
+  }
+}
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -87,18 +112,7 @@ int main(int argc, char **argv) {
     model =
         std::make_shared<infini_train::example::cifar10::CifarMobileNetV2>();
   }
-  // Keep the alignment fixture away from ReLU6 kinks, where tiny FP32
-  // differences can select different subgradients across backends.
-  if (arch == "mobilenetv2") {
-    for (const auto &[name, param] : model->NamedParameters()) {
-      if (param->Dims().size() == 1 && !name.starts_with("fc.") &&
-          !name.starts_with("features.21.")) {
-        auto *values = static_cast<float *>(param->DataPtr());
-        std::fill_n(values, param->NumElements(),
-                    name.ends_with(".bias") ? 3.0f : 0.25f);
-      }
-    }
-  }
+  if (arch == "mobilenetv2") InitializeMobileFixture(model.get());
   auto loss_fn = std::make_shared<nn::CrossEntropyLoss>();
   auto optimizer =
       infini_train::optimizers::SGD(model->Parameters(), kLearningRate);
