@@ -492,73 +492,8 @@ void ScatterTile(const ConvGeometry &g, const Matrix &scratch, int64_t start,
                   });
 }
 
-// Mid-size pointwise maps can merge several independent samples into the
-// columns of the same GEMM. Bound the temporary to one small panel per
-// group; keep the original per-sample weight-gradient reduction.
-bool UsePointwiseBatchPanel(const ConvGeometry &g) {
-  const int64_t area = g.out_height * g.out_width;
-  return IsPointwise(g) && g.batch >= 4 && area >= 16 && area <= 64;
-}
-
-template <bool kBackward>
-void PointwiseBatchPanel(const ConvGeometry &g, const float *input,
-                         const float *weights, const float *bias,
-                         float *output) {
-  constexpr int64_t kMaxPositions = 128;
-  const int64_t area = g.out_height * g.out_width;
-  const int64_t batch_panel = std::min(g.batch, kMaxPositions / area);
-  const int64_t src_per_group = kBackward ? g.out_per_group : g.in_per_group;
-  const int64_t dst_per_group = kBackward ? g.in_per_group : g.out_per_group;
-  const int64_t src_channels = kBackward ? g.out_channels : g.in_channels;
-  const int64_t dst_channels = kBackward ? g.in_channels : g.out_channels;
-  Matrix packed_input(src_per_group, batch_panel * area);
-  Matrix packed_output(dst_per_group, batch_panel * area);
-  for (int64_t group = 0; group < g.out_channels / g.out_per_group; ++group) {
-    const auto first_src = group * src_per_group;
-    const auto first_dst = group * dst_per_group;
-    const auto *filter = weights + group * g.in_per_group * g.out_per_group;
-    const ConstMatrixMap w(filter, g.out_per_group, g.in_per_group,
-                           Eigen::OuterStride<>(g.in_per_group));
-    for (int64_t first_n = 0; first_n < g.batch; first_n += batch_panel) {
-      const auto samples = std::min(batch_panel, g.batch - first_n);
-      const auto cols = samples * area;
-      for (int64_t c = 0; c < src_per_group; ++c) {
-        auto *row = packed_input.data() + c * packed_input.outerStride();
-        for (int64_t n = 0; n < samples; ++n) {
-          const auto offset =
-              ((first_n + n) * src_channels + first_src + c) * area;
-          std::copy_n(input + offset, area, row + n * area);
-        }
-      }
-      auto values = packed_output.leftCols(cols);
-      if constexpr (kBackward) {
-        values.noalias() = w.transpose() * packed_input.leftCols(cols);
-      } else {
-        values.noalias() = w * packed_input.leftCols(cols);
-        if (bias) {
-          values.colwise() += Eigen::Map<const Eigen::VectorXf>(
-              bias + first_dst, dst_per_group);
-        }
-      }
-      for (int64_t c = 0; c < dst_per_group; ++c) {
-        const auto *row =
-            packed_output.data() + c * packed_output.outerStride();
-        for (int64_t n = 0; n < samples; ++n) {
-          const auto offset =
-              ((first_n + n) * dst_channels + first_dst + c) * area;
-          std::copy_n(row + n * area, area, output + offset);
-        }
-      }
-    }
-  }
-}
-
 void ForwardGemm(const ConvGeometry &g, const float *x, const float *w,
                  const float *bias, float *y) {
-  if (UsePointwiseBatchPanel(g)) {
-    PointwiseBatchPanel<false>(g, x, w, bias, y);
-    return;
-  }
   const int64_t fan_in = FanIn(g);
   const bool pointwise = IsPointwise(g);
   Matrix scratch(fan_in, pointwise ? 0 : TileWidth(g));
@@ -585,10 +520,6 @@ void ForwardGemm(const ConvGeometry &g, const float *x, const float *w,
 
 void BackwardInputGemm(const ConvGeometry &g, const float *dy, const float *w,
                        float *dx) {
-  if (UsePointwiseBatchPanel(g)) {
-    PointwiseBatchPanel<true>(g, dy, w, nullptr, dx);
-    return;
-  }
   const int64_t fan_in = FanIn(g);
   const bool pointwise = IsPointwise(g);
   Matrix scratch(fan_in, pointwise ? 0 : TileWidth(g));
