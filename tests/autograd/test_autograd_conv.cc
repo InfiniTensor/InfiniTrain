@@ -345,4 +345,52 @@ TEST_P(AutogradConv2dTest, TiledGroupedConvCoversPaddingAndTail) {
   test::ExpectTensorNear(w->grad(), expected_dw, 1e-5f);
 }
 
+TEST_P(AutogradConv2dTest, TiledPointwiseGradientsMatchScalarReference) {
+  ONLY_CPU();
+  constexpr int64_t batch = 2;
+  constexpr int64_t in_channels = 12;
+  constexpr int64_t out_channels = 16;
+  constexpr int64_t h = 9;
+  constexpr int64_t w = 15;
+  constexpr int64_t spatial = h * w;
+  const std::vector<int64_t> y_shape{batch, out_channels, h, w};
+  auto x = MakeTensor({batch, in_channels, h, w}, 5, 3);
+  auto weights = MakeTensor({out_channels, in_channels, 1, 1}, 7, 2);
+  auto bias = MakeTensor({out_channels}, 3, 4);
+  auto dy = MakeTensor(y_shape, 11, 1, false);
+  const auto *xv = static_cast<const float *>(x->DataPtr());
+  const auto *wv = static_cast<const float *>(weights->DataPtr());
+  const auto *bv = static_cast<const float *>(bias->DataPtr());
+  const auto *dyv = static_cast<const float *>(dy->DataPtr());
+  std::vector<float> y_ref(dy->NumElements(), 0.0f);
+  std::vector<float> dx_ref(x->NumElements(), 0.0f);
+  std::vector<float> dw_ref(weights->NumElements(), 0.0f);
+  std::vector<float> db_ref(bias->NumElements(), 0.0f);
+  for (int64_t n = 0; n < batch; ++n) {
+    for (int64_t oc = 0; oc < out_channels; ++oc) {
+      for (int64_t pos = 0; pos < spatial; ++pos) {
+        const int64_t yi = (n * out_channels + oc) * spatial + pos;
+        y_ref[yi] = bv[oc];
+        db_ref[oc] += dyv[yi];
+        for (int64_t ic = 0; ic < in_channels; ++ic) {
+          const int64_t xi = (n * in_channels + ic) * spatial + pos;
+          const int64_t wi = oc * in_channels + ic;
+          y_ref[yi] += xv[xi] * wv[wi];
+          dx_ref[xi] += dyv[yi] * wv[wi];
+          dw_ref[wi] += dyv[yi] * xv[xi];
+        }
+      }
+    }
+  }
+  auto fn = std::make_shared<autograd::Conv2d>(std::vector<int64_t>{1, 1},
+                                               std::vector<int64_t>{0, 0}, 1);
+  auto y = fn->Apply({x, weights, bias})[0];
+  ASSERT_EQ(y->Dims(), y_shape);
+  test::ExpectTensorNear(y, y_ref, 1e-5f);
+  y->Backward(dy);
+  test::ExpectTensorNear(x->grad(), dx_ref, 1e-5f);
+  test::ExpectTensorNear(weights->grad(), dw_ref, 1e-5f);
+  test::ExpectTensorNear(bias->grad(), db_ref, 1e-5f);
+}
+
 INFINI_TRAIN_REGISTER_TEST(AutogradConv2dTest);

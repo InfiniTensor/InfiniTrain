@@ -3,6 +3,7 @@ cmake_minimum_required(VERSION 3.28)
 option(USE_CUDA "Support NVIDIA CUDA" OFF)
 option(PROFILE_MODE "ENABLE PROFILE MODE" OFF)
 option(USE_OMP "Use OpenMP as backend for Eigen" ON)
+option(USE_ONEDNN_CONV_GEMM "Use oneDNN for CPU Conv2d backward GEMM" OFF)
 option(USE_NCCL "Build project for distributed running on CUDA using NCCL" ON)
 option(BUILD_TEST "Build InfiniTrain tests" OFF)
 
@@ -92,6 +93,12 @@ file(GLOB_RECURSE CPU_KERNELS ${PROJECT_SOURCE_DIR}/infini_train/src/kernels/cpu
 
 add_library(infini_train_cpu_kernels STATIC ${CPU_KERNELS})
 target_link_libraries(infini_train_cpu_kernels PUBLIC glog Eigen3::Eigen)
+
+if(USE_ONEDNN_CONV_GEMM)
+  find_package(dnnl 3 CONFIG REQUIRED)
+  target_compile_definitions(infini_train_cpu_kernels PRIVATE USE_ONEDNN_CONV_GEMM=1)
+  target_link_libraries(infini_train_cpu_kernels PRIVATE DNNL::dnnl)
+endif()
 
 if(USE_OMP)
   add_compile_definitions(USE_OMP=1)

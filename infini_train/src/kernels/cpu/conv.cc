@@ -10,6 +10,11 @@
 #include "Eigen/Dense"
 #include "glog/logging.h"
 
+#ifdef USE_ONEDNN_CONV_GEMM
+#include "oneapi/dnnl/dnnl.h"
+#include <oneapi/dnnl/dnnl_common_types.h>
+#endif
+
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
@@ -492,6 +497,33 @@ void ScatterTile(const ConvGeometry &g, const Matrix &scratch, int64_t start,
                   });
 }
 
+// Keep the existing row-major tiles and the Eigen forward pass. The optional
+// backend accelerates only large, packed backward products, so it cannot change
+// the forward activation mask for identical input and weights.
+template <bool WeightGradient, typename Left, typename Right, typename Output>
+void BackwardProduct(int64_t in_channels_per_group, const Left &left,
+                     const Right &right, Output &&output) {
+#ifdef USE_ONEDNN_CONV_GEMM
+  // Thin products (including the RGB stem) do not amortize a backend call.
+  if (in_channels_per_group >= 8) {
+    const auto status = dnnl_sgemm(
+        WeightGradient ? 'N' : 'T', WeightGradient ? 'T' : 'N', output.rows(),
+        output.cols(), WeightGradient ? left.cols() : left.rows(), 1.0f,
+        left.data(), left.outerStride(), right.data(), right.outerStride(),
+        WeightGradient ? 1.0f : 0.0f, output.data(), output.outerStride());
+    CHECK_EQ(status, dnnl_success) << "oneDNN Conv2d backward GEMM failed";
+    return;
+  }
+#else
+  static_cast<void>(in_channels_per_group);
+#endif
+  if constexpr (WeightGradient) {
+    output.noalias() += left * right.transpose();
+  } else {
+    output.noalias() = left.transpose() * right;
+  }
+}
+
 void ForwardGemm(const ConvGeometry &g, const float *x, const float *w,
                  const float *bias, float *y) {
   const int64_t fan_in = FanIn(g);
@@ -534,7 +566,8 @@ void BackwardInputGemm(const ConvGeometry &g, const float *dy, const float *w,
                            Eigen::OuterStride<>(spatial));
       grad_input.noalias() = weights.transpose() * grad_out;
     } else {
-      scratch.leftCols(count).noalias() = weights.transpose() * grad_out;
+      BackwardProduct<false>(g.in_per_group, weights, grad_out,
+                             scratch.leftCols(count));
       ScatterTile(g, scratch, start, count, dx + xb);
     }
   });
@@ -557,7 +590,8 @@ void BackwardWeightGemm(const ConvGeometry &g, const float *dy, const float *x,
       grad_weight.noalias() += grad_out * input.transpose();
     } else {
       PackTile(g, x + xb, start, count, &scratch);
-      grad_weight.noalias() += grad_out * scratch.leftCols(count).transpose();
+      BackwardProduct<true>(g.in_per_group, grad_out, scratch.leftCols(count),
+                            grad_weight);
     }
   });
 }

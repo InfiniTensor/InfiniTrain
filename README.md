@@ -50,6 +50,25 @@ Build Options:
 
 > Both options are optional and can be disabled for CPU-only builds.
 
+For CPU vision workloads, CPU Conv2d backward matrix products can optionally
+use oneDNN 3 instead of Eigen. The forward pass still uses Eigen. The default
+build needs no oneDNN dependency.
+
+```bash
+cmake -S . -B build-onednn -DCMAKE_BUILD_TYPE=Release \
+  -DUSE_CUDA=OFF -DUSE_NCCL=OFF -DUSE_ONEDNN_CONV_GEMM=ON
+cmake --build build-onednn --parallel --target cifar10_benchmark_cpu
+OMP_NUM_THREADS=4 ./build-onednn/cifar10_benchmark_cpu \
+  --arch=resnet18 --batch_size=128 --warmup=1 --steps=3
+```
+
+Install the oneDNN development package first. If CMake does not find it,
+set `-Ddnnl_DIR=<directory containing dnnl-config.cmake>`.
+When using an OpenMP build of oneDNN, control the CPU thread count with
+`OMP_NUM_THREADS`. This option keeps FP32 and the existing tensor layouts,
+but the two libraries may accumulate products in different orders. Do not
+expect bit-for-bit equality when switching backends mid-training.
+
 ## ✨ InfiniTrain Overview
 
 ### ✔ Support Matrix
