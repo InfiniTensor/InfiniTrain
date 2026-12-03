@@ -1,0 +1,117 @@
+#include "example/cifar10/grad_scaler.h"
+
+#include <algorithm>
+#include <cstdint>
+#include <memory>
+#include <ostream>
+#include <utility>
+#include <vector>
+
+#include "glog/logging.h"
+
+#include "infini_train/include/core/runtime/device_guard.h"
+#include "infini_train/include/datatype.h"
+#include "infini_train/include/device.h"
+#include "infini_train/include/dispatcher.h"
+#include "infini_train/include/nn/parallel/comm.h"
+#include "infini_train/include/nn/parallel/reduce_op_type.h"
+#include "infini_train/include/optimizer.h"
+#include "infini_train/include/tensor.h"
+
+namespace infini_train::vision {
+
+GradScaler::GradScaler(bool enabled, float init_scale, float growth_factor,
+                       float backoff_factor, int64_t growth_interval,
+                       float min_scale, float max_scale)
+    : enabled_(enabled),
+      scale_(init_scale),
+      growth_factor_(growth_factor),
+      backoff_factor_(backoff_factor),
+      growth_interval_(growth_interval),
+      min_scale_(min_scale),
+      max_scale_(max_scale) {
+  CHECK_GT(scale_, 0.0f) << "GradScaler: init_scale must be > 0";
+  CHECK_GT(growth_factor_, 1.0f) << "GradScaler: growth_factor must be > 1";
+  CHECK_GT(backoff_factor_, 0.0f) << "GradScaler: backoff_factor must be > 0";
+  CHECK_LT(backoff_factor_, 1.0f) << "GradScaler: backoff_factor must be < 1";
+  CHECK_GT(growth_interval_, 0) << "GradScaler: growth_interval must be > 0";
+  CHECK_GT(min_scale_, 0.0f) << "GradScaler: min_scale must be > 0";
+  CHECK_GE(max_scale_, min_scale_) << "GradScaler: max_scale must >= min_scale";
+}
+
+void GradScaler::ScaleAndBackward(const std::shared_ptr<Tensor> &loss) {
+  CHECK(loss != nullptr) << "GradScaler: loss must not be null";
+  if (!enabled_) {
+    loss->Backward();
+    return;
+  }
+  const auto device = loss->GetDevice();
+  if (scale_tensor_ == nullptr || scale_tensor_->GetDevice() != device ||
+      scale_tensor_->Dtype() != loss->Dtype()) {
+    scale_tensor_ =
+        std::make_shared<Tensor>(std::vector<int64_t>{}, loss->Dtype(), device);
+  }
+  scale_tensor_->Fill(scale_);
+  loss->Backward(scale_tensor_);
+}
+
+bool GradScaler::UnscaleAndStep(Optimizer &optimizer, Device device,
+                                int ddp_world_size,
+                                const nn::parallel::ProcessGroup *ddp_pg) {
+  if (!enabled_) {
+    optimizer.Step();
+    return true;
+  }
+
+  if (found_inf_ == nullptr || found_inf_->GetDevice() != device) {
+    found_inf_ = std::make_shared<Tensor>(std::vector<int64_t>{1},
+                                          DataType::kFLOAT32, device);
+  }
+  found_inf_->Fill(0.0f);
+
+  const float inv_scale = 1.0f / scale_;
+  {
+    core::DeviceGuard guard(device);
+    auto unscale_kernel = Dispatcher::Instance().GetKernel(
+        {device.type(), "UnscaleGradAndCheckInf"});
+    for (const auto &[name, param] : optimizer.NamedParameters()) {
+      (void)name;
+      if (param->grad() != nullptr) {
+        unscale_kernel.Call<void>(param->grad(), inv_scale, found_inf_);
+      }
+    }
+  }
+
+  if (ddp_world_size > 1 && ddp_pg != nullptr) {
+    nn::parallel::comm::AllReduce(
+        found_inf_, nn::parallel::comm::ReduceOpType::kSum, ddp_pg);
+  }
+
+  Tensor found_inf_cpu = found_inf_->To(Device());
+  core::GetDeviceGuardImpl(device.type())->SynchronizeDevice(device);
+  const float found_inf_val =
+      static_cast<const float *>(found_inf_cpu.DataPtr())[0];
+
+  if (found_inf_val > 0.0f) {
+    scale_ = std::max(min_scale_, scale_ * backoff_factor_);
+    growth_tracker_ = 0;
+    ++skipped_steps_;
+    return false;
+  }
+
+  optimizer.Step();
+  ++growth_tracker_;
+  if (growth_tracker_ >= growth_interval_) {
+    scale_ = std::min(max_scale_, scale_ * growth_factor_);
+    growth_tracker_ = 0;
+  }
+  return true;
+}
+
+bool GradScaler::enabled() const { return enabled_; }
+
+float GradScaler::scale() const { return scale_; }
+
+int64_t GradScaler::skipped_steps() const { return skipped_steps_; }
+
+}  // namespace infini_train::vision

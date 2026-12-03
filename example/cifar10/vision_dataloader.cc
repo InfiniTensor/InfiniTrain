@@ -1,0 +1,234 @@
+#include "example/cifar10/vision_dataloader.h"
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <future>
+#include <memory>
+#include <numeric>
+#include <random>
+#include <sstream>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "glog/logging.h"
+
+#include "infini_train/include/datatype.h"
+#include "infini_train/include/device.h"
+#include "infini_train/include/tensor.h"
+
+#include "example/cifar10/dataset.h"
+
+namespace infini_train::vision {
+
+namespace {
+
+uint32_t MixSampleSeed(uint64_t base_seed, int64_t epoch, size_t sample_pos) {
+  uint64_t z = base_seed ^
+               (static_cast<uint64_t>(epoch) * 0x9E3779B97F4A7C15ULL) ^
+               (static_cast<uint64_t>(sample_pos) * 0xBF58476D1CE4E5B9ULL);
+  z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+  z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+  z = z ^ (z >> 31);
+  return static_cast<uint32_t>(z & 0xFFFFFFFFULL);
+}
+
+}  // namespace
+
+VisionDataLoader::VisionDataLoader(std::shared_ptr<Cifar10Dataset> dataset,
+                                   size_t batch_size, bool shuffle,
+                                   bool drop_last, int ddp_rank,
+                                   int ddp_world_size, uint64_t base_seed,
+                                   bool prefetch)
+    : dataset_(std::move(dataset)),
+      batch_size_(batch_size),
+      shuffle_(shuffle),
+      drop_last_(drop_last),
+      ddp_rank_(ddp_rank),
+      ddp_world_size_(ddp_world_size),
+      base_seed_(base_seed),
+      prefetch_(prefetch),
+      rng_(static_cast<uint32_t>(base_seed)) {
+  CHECK(dataset_ != nullptr) << "VisionDataLoader: dataset must not be null";
+  CHECK_GT(batch_size_, 0U) << "VisionDataLoader: batch_size must be > 0";
+  CHECK_GT(ddp_world_size_, 0)
+      << "VisionDataLoader: ddp_world_size must be > 0";
+  CHECK_GE(ddp_rank_, 0);
+  CHECK_LT(ddp_rank_, ddp_world_size_);
+  SetEpoch(0);
+}
+
+VisionDataLoader::~VisionDataLoader() { CancelPrefetch(); }
+
+void VisionDataLoader::CancelPrefetch() {
+  if (has_prefetched_) {
+    if (prefetched_batch_.valid()) {
+      prefetched_batch_.wait();
+    }
+    has_prefetched_ = false;
+  }
+}
+
+void VisionDataLoader::LaunchPrefetch(size_t batch_idx) {
+  if (!prefetch_ || batch_idx >= NumBatches()) {
+    return;
+  }
+  prefetched_idx_ = batch_idx;
+  prefetched_batch_ = std::async(std::launch::async, [this, batch_idx]() {
+    return LoadBatchAt(batch_idx);
+  });
+  has_prefetched_ = true;
+}
+
+void VisionDataLoader::SetEpoch(int64_t epoch) {
+  CancelPrefetch();
+  epoch_ = epoch;
+  rng_.seed(static_cast<uint32_t>(base_seed_ +
+                                  static_cast<uint64_t>(epoch_) * 1000003ULL));
+  BuildEpochIndices();
+  batch_cursor_ = 0;
+}
+
+void VisionDataLoader::BuildEpochIndices() {
+  const size_t total = dataset_->Size();
+  std::vector<size_t> perm(total);
+  std::iota(perm.begin(), perm.end(), 0U);
+  if (shuffle_) {
+    std::shuffle(perm.begin(), perm.end(), rng_);
+  }
+
+  rank_indices_.clear();
+  if (ddp_world_size_ == 1) {
+    rank_indices_ = std::move(perm);
+    return;
+  }
+
+  // Exact strided partition: pairwise disjoint across ranks and union covers
+  // every sample in [0, total).
+  rank_indices_.reserve((total + static_cast<size_t>(ddp_world_size_) - 1U) /
+                        static_cast<size_t>(ddp_world_size_));
+  for (size_t i = static_cast<size_t>(ddp_rank_); i < total;
+       i += static_cast<size_t>(ddp_world_size_)) {
+    rank_indices_.push_back(perm[i]);
+  }
+}
+
+void VisionDataLoader::Reset() {
+  CancelPrefetch();
+  batch_cursor_ = 0;
+}
+
+size_t VisionDataLoader::NumRankSamples() const { return rank_indices_.size(); }
+
+size_t VisionDataLoader::NumBatches() const {
+  const size_t n = rank_indices_.size();
+  if (drop_last_) {
+    return n / batch_size_;
+  }
+  return (n + batch_size_ - 1U) / batch_size_;
+}
+
+bool VisionDataLoader::HasNext() const { return batch_cursor_ < NumBatches(); }
+
+size_t VisionDataLoader::BatchCursor() const { return batch_cursor_; }
+
+void VisionDataLoader::SetBatchCursor(size_t batch_idx) {
+  CancelPrefetch();
+  CHECK_LE(batch_idx, NumBatches());
+  batch_cursor_ = batch_idx;
+}
+
+VisionBatch VisionDataLoader::LoadBatchAt(size_t batch_idx) const {
+  const size_t start = batch_idx * batch_size_;
+  const size_t end = std::min(start + batch_size_, rank_indices_.size());
+  const size_t cur_bs = end - start;
+
+  auto images = std::make_shared<Tensor>(
+      std::vector<int64_t>{static_cast<int64_t>(cur_bs),
+                           Cifar10Dataset::kChannels, Cifar10Dataset::kHeight,
+                           Cifar10Dataset::kWidth},
+      DataType::kFLOAT32, Device());
+  auto labels = std::make_shared<Tensor>(
+      std::vector<int64_t>{static_cast<int64_t>(cur_bs)}, DataType::kINT64,
+      Device());
+
+  float *img_ptr = static_cast<float *>(images->DataPtr());
+  int64_t *lbl_ptr = static_cast<int64_t *>(labels->DataPtr());
+  const size_t sample_floats = Cifar10Dataset::kImageBytes;
+  const bool do_aug = dataset_->augment();
+
+#pragma omp parallel for if (cur_bs >= 8)
+  for (size_t i = 0; i < cur_bs; ++i) {
+    const size_t global_idx = rank_indices_[start + i];
+    if (do_aug) {
+      std::mt19937 sample_rng(MixSampleSeed(base_seed_, epoch_, global_idx));
+      dataset_->WriteSampleTo(global_idx, img_ptr + i * sample_floats,
+                              lbl_ptr + i, &sample_rng);
+    } else {
+      dataset_->WriteSampleTo(global_idx, img_ptr + i * sample_floats,
+                              lbl_ptr + i, nullptr);
+    }
+  }
+
+  return VisionBatch{
+      .images = std::move(images),
+      .labels = std::move(labels),
+      .batch_size = cur_bs,
+  };
+}
+
+VisionBatch VisionDataLoader::NextBatch() {
+  CHECK(HasNext()) << "VisionDataLoader: NextBatch called past end of epoch";
+  const size_t cur_idx = batch_cursor_;
+  ++batch_cursor_;
+
+  VisionBatch batch;
+  if (has_prefetched_ && prefetched_idx_ == cur_idx) {
+    batch = prefetched_batch_.get();
+    has_prefetched_ = false;
+  } else {
+    CancelPrefetch();
+    batch = LoadBatchAt(cur_idx);
+  }
+
+  if (prefetch_ && batch_cursor_ < NumBatches()) {
+    LaunchPrefetch(batch_cursor_);
+  }
+  return batch;
+}
+
+const std::vector<size_t> &VisionDataLoader::RankIndices() const {
+  return rank_indices_;
+}
+
+void VisionDataLoader::DumpRankIndices(
+    const std::filesystem::path &output_path) const {
+  if (output_path.has_parent_path()) {
+    std::filesystem::create_directories(output_path.parent_path());
+  }
+  std::ofstream ofs(output_path);
+  CHECK(ofs.is_open()) << "VisionDataLoader: failed to open " << output_path;
+  for (const size_t idx : rank_indices_) {
+    ofs << idx << "\n";
+  }
+}
+
+std::string VisionDataLoader::SerializeRngState() const {
+  std::ostringstream oss;
+  oss << rng_;
+  return oss.str();
+}
+
+void VisionDataLoader::DeserializeRngState(const std::string &state) {
+  if (state.empty()) {
+    return;
+  }
+  std::istringstream iss(state);
+  iss >> rng_;
+  CHECK(!iss.fail()) << "VisionDataLoader: failed to deserialize RNG state";
+}
+
+}  // namespace infini_train::vision

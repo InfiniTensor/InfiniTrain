@@ -1,0 +1,678 @@
+#include "example/cifar10/eval_and_align.h"
+
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <format>
+#include <fstream>
+#include <initializer_list>
+#include <memory>
+#include <optional>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include "glog/logging.h"
+
+#include "infini_train/include/autocast.h"
+#include "infini_train/include/autograd/grad_mode.h"
+#include "infini_train/include/checkpoint/checkpoint.h"
+#include "infini_train/include/core/runtime/device_guard.h"
+#include "infini_train/include/datatype.h"
+#include "infini_train/include/device.h"
+#include "infini_train/include/dispatcher.h"
+#include "infini_train/include/nn/modules/activations.h"
+#include "infini_train/include/nn/modules/conv.h"
+#include "infini_train/include/nn/modules/loss.h"
+#include "infini_train/include/nn/modules/module.h"
+#include "infini_train/include/nn/modules/normalization.h"
+#include "infini_train/include/nn/modules/pooling.h"
+#include "infini_train/include/nn/parallel/comm.h"
+#include "infini_train/include/nn/parallel/ddp/distributed_data_parallel.h"
+#include "infini_train/include/nn/parallel/ddp/distributed_data_parallel_config.h"
+#include "infini_train/include/nn/parallel/rank.h"
+#include "infini_train/include/nn/parallel/reduce_op_type.h"
+#include "infini_train/include/nn/parallel/utils.h"
+#include "infini_train/include/optimizer.h"
+#ifdef PROFILE_MODE
+#include "infini_train/include/profiler.h"
+#endif
+#include "infini_train/include/tensor.h"
+
+#include "example/cifar10/dataset.h"
+#include "example/cifar10/grad_scaler.h"
+#include "example/cifar10/net.h"
+#include "example/cifar10/vision_dataloader.h"
+
+namespace infini_train::vision {
+
+namespace {
+
+std::shared_ptr<Tensor> SliceBatchOnHost(const std::shared_ptr<Tensor> &src,
+                                         int64_t start_row, int64_t num_rows) {
+  CHECK(src->GetDevice().IsCPU()) << "SliceBatchOnHost expects CPU tensor";
+  const auto &dims = src->Dims();
+  CHECK(!dims.empty());
+  CHECK_GE(start_row, 0);
+  CHECK_GT(num_rows, 0);
+  CHECK_LE(start_row + num_rows, dims[0]);
+
+  std::vector<int64_t> out_dims = dims;
+  out_dims[0] = num_rows;
+  auto dst = std::make_shared<Tensor>(out_dims, src->Dtype(), Device());
+  const size_t row_bytes = src->SizeInBytes() / static_cast<size_t>(dims[0]);
+  const uint8_t *src_bytes = static_cast<const uint8_t *>(src->DataPtr()) +
+                             static_cast<size_t>(start_row) * row_bytes;
+  std::memcpy(dst->DataPtr(), src_bytes,
+              static_cast<size_t>(num_rows) * row_bytes);
+  return dst;
+}
+
+}  // namespace
+
+DataType ParseVisionDtype(const std::string &dtype_str) {
+  if (dtype_str == "float32") {
+    return DataType::kFLOAT32;
+  }
+  if (dtype_str == "bfloat16") {
+    return DataType::kBFLOAT16;
+  }
+  if (dtype_str == "float16") {
+    return DataType::kFLOAT16;
+  }
+  LOG(FATAL) << "Unsupported dtype: " << dtype_str;
+  return DataType::kFLOAT32;
+}
+
+float ReadScalarFloat(const std::shared_ptr<Tensor> &tensor, Device device) {
+  Tensor cpu = tensor->To(Device());
+  core::GetDeviceGuardImpl(device.type())->SynchronizeDevice(device);
+  return static_cast<const float *>(cpu.DataPtr())[0];
+}
+
+void AppendJsonLine(const std::filesystem::path &path,
+                    const std::string &json_line) {
+  if (path.empty()) {
+    return;
+  }
+  if (path.has_parent_path()) {
+    std::filesystem::create_directories(path.parent_path());
+  }
+  std::ofstream ofs(path, std::ios::app);
+  CHECK(ofs.is_open()) << "Failed to open metrics jsonl file: " << path;
+  ofs << json_line << "\n";
+}
+
+std::shared_ptr<Tensor> CloneToHost(const std::shared_ptr<Tensor> &src,
+                                    Device device) {
+  auto *impl = core::GetDeviceGuardImpl(device.type());
+  if (src->GetDevice().IsCPU()) {
+    auto copy = std::make_shared<Tensor>(src->Dims(), src->Dtype(), Device());
+    if (src->SizeInBytes() > 0) {
+      std::memcpy(copy->DataPtr(), src->DataPtr(), src->SizeInBytes());
+    }
+    return copy;
+  }
+  auto host = std::make_shared<Tensor>(src->To(Device()));
+  impl->SynchronizeDevice(device);
+  return host;
+}
+
+void BroadcastInitialModelFromRank0(
+    const std::shared_ptr<nn::Module> &raw_model, int ddp_rank,
+    const nn::parallel::ProcessGroup *ddp_pg, Device device) {
+  for (const auto &[name, param] : raw_model->NamedParameters()) {
+    (void)name;
+    if (ddp_rank != 0) {
+      param->Fill(0.0f);
+    }
+    nn::parallel::comm::AllReduce(param, nn::parallel::comm::ReduceOpType::kSum,
+                                  ddp_pg);
+  }
+  for (const auto &[name, buf] : raw_model->NamedBuffers()) {
+    (void)name;
+    if (!IsFloatingPointDType(buf->Dtype())) {
+      continue;
+    }
+    if (ddp_rank != 0) {
+      buf->Fill(0.0f);
+    }
+    nn::parallel::comm::AllReduce(buf, nn::parallel::comm::ReduceOpType::kSum,
+                                  ddp_pg);
+  }
+  core::GetDeviceGuardImpl(device.type())->SynchronizeDevice(device);
+}
+
+EvalMetrics Evaluate(const std::shared_ptr<nn::Module> &model,
+                     const std::shared_ptr<nn::Module> &loss_fn,
+                     VisionDataLoader &loader, Device device,
+                     DataType compute_dtype, int ddp_world_size,
+                     const nn::parallel::ProcessGroup *ddp_pg) {
+  model->Eval();
+  autograd::NoGradGuard no_grad;
+  loader.Reset();
+
+  auto stats_dev = std::make_shared<Tensor>(std::vector<int64_t>{2},
+                                            DataType::kFLOAT32, device);
+  stats_dev->Fill(0.0f);
+  auto stats_kernel = Dispatcher::Instance().GetKernel(
+      {device.type(), "AccumulateClassificationStats"});
+
+  int64_t total = 0;
+
+  while (loader.HasNext()) {
+    auto batch = loader.NextBatch();
+    auto x_dev = std::make_shared<Tensor>(batch.images->To(device));
+    auto y_dev = std::make_shared<Tensor>(batch.labels->To(device));
+
+    std::shared_ptr<Tensor> logits;
+    std::shared_ptr<Tensor> loss;
+    {
+      std::optional<AutocastGuard> autocast_guard;
+      if (compute_dtype != DataType::kFLOAT32) {
+        autocast_guard.emplace(device.type(), compute_dtype);
+      }
+      logits = (*model)({x_dev})[0];
+      loss = (*loss_fn)({logits, y_dev})[0];
+    }
+
+    {
+      core::DeviceGuard guard(device);
+      stats_kernel.Call<void>(logits, y_dev, loss, stats_dev);
+    }
+    total += static_cast<int64_t>(batch.batch_size);
+  }
+
+  Tensor stats_cpu = stats_dev->To(Device());
+  core::GetDeviceGuardImpl(device.type())->SynchronizeDevice(device);
+  const float *local_stats = static_cast<const float *>(stats_cpu.DataPtr());
+  double loss_sum = static_cast<double>(local_stats[0]);
+  int64_t correct = static_cast<int64_t>(std::llround(local_stats[1]));
+
+  if (ddp_world_size > 1 && ddp_pg != nullptr) {
+    float stats[3] = {static_cast<float>(loss_sum), static_cast<float>(correct),
+                      static_cast<float>(total)};
+    auto stats_tensor = std::make_shared<Tensor>(stats, std::vector<int64_t>{3},
+                                                 DataType::kFLOAT32, device);
+    nn::parallel::comm::AllReduce(
+        stats_tensor, nn::parallel::comm::ReduceOpType::kSum, ddp_pg);
+    Tensor reduced_cpu = stats_tensor->To(Device());
+    core::GetDeviceGuardImpl(device.type())->SynchronizeDevice(device);
+    const float *ptr = static_cast<const float *>(reduced_cpu.DataPtr());
+    loss_sum = static_cast<double>(ptr[0]);
+    correct = static_cast<int64_t>(std::llround(ptr[1]));
+    total = static_cast<int64_t>(std::llround(ptr[2]));
+  }
+
+  model->Train();
+  EvalMetrics metrics;
+  metrics.total_samples = total;
+  if (total > 0) {
+    metrics.loss = loss_sum / static_cast<double>(total);
+    metrics.accuracy =
+        static_cast<double>(correct) / static_cast<double>(total);
+  }
+  return metrics;
+}
+
+void RunAlignMode(const Cifar10Config &cfg, Device device) {
+  CHECK(!cfg.align_ref_dir.empty()) << "--align_ref_dir is required";
+  CHECK(!cfg.align_out_dir.empty()) << "--align_out_dir is required";
+
+  const std::filesystem::path ref_dir(cfg.align_ref_dir);
+  const std::filesystem::path out_dir(cfg.align_out_dir);
+  std::filesystem::create_directories(out_dir);
+
+  auto model =
+      CreateVisionModel(cfg.model, Cifar10Dataset::kNumClasses, device);
+  const auto init_sd =
+      Checkpoint::LoadStateDictFile(ref_dir / "init_weights.bin");
+  model->LoadStateDict(init_sd);
+
+  const auto inputs_sd = Checkpoint::LoadStateDictFile(ref_dir / "inputs.bin");
+  CHECK(inputs_sd.contains("step_0.input") &&
+        inputs_sd.contains("step_0.target"))
+      << "inputs.bin missing step_0.input or step_0.target";
+
+  std::unordered_map<std::string, std::shared_ptr<Tensor>> actual_step0;
+
+  // 1. Eval-mode forward on step 0 input.
+  {
+    model->Eval();
+    autograd::NoGradGuard no_grad;
+    auto x0 =
+        std::make_shared<Tensor>(inputs_sd.at("step_0.input")->To(device));
+    auto eval_logits = (*model)({x0})[0];
+    actual_step0["eval_logits"] = CloneToHost(eval_logits, device);
+  }
+
+  // 2. Train-mode multi-step SGD trace matching export_pytorch_ref.py.
+  model->Train();
+  nn::CrossEntropyLoss loss_fn;
+  loss_fn.To(device);
+  optimizers::SGD optimizer(
+      model->NamedParameters(), static_cast<float>(cfg.lr),
+      static_cast<float>(cfg.momentum), static_cast<float>(cfg.weight_decay));
+
+  std::vector<float> step_losses;
+  for (int step = 0; step < cfg.align_steps; ++step) {
+    const std::string x_key = "step_" + std::to_string(step) + ".input";
+    const std::string y_key = "step_" + std::to_string(step) + ".target";
+    if (!inputs_sd.contains(x_key) || !inputs_sd.contains(y_key)) {
+      break;
+    }
+
+    auto x = std::make_shared<Tensor>(inputs_sd.at(x_key)->To(device));
+    auto y = std::make_shared<Tensor>(inputs_sd.at(y_key)->To(device));
+
+    optimizer.ZeroGrad();
+    auto logits = (*model)({x})[0];
+    auto loss = loss_fn({logits, y})[0];
+    loss->Backward();
+
+    const float loss_val = ReadScalarFloat(loss, device);
+    step_losses.push_back(loss_val);
+
+    if (step == 0) {
+      actual_step0["train_logits"] = CloneToHost(logits, device);
+      actual_step0["loss"] = CloneToHost(loss, device);
+      for (const auto &[name, param] : model->NamedParameters()) {
+        if (param->grad() != nullptr) {
+          actual_step0["grad." + name] = CloneToHost(param->grad(), device);
+        }
+      }
+    }
+
+    optimizer.Step();
+
+    if (step == 0) {
+      for (const auto &[name, param] : model->NamedParameters()) {
+        actual_step0["step1_param." + name] = CloneToHost(param, device);
+      }
+      for (const auto &[name, buf] : model->NamedBuffers()) {
+        if (name.ends_with("running_mean") || name.ends_with("running_var") ||
+            name.ends_with("num_batches_tracked")) {
+          actual_step0["step1_bn." + name] = CloneToHost(buf, device);
+        }
+      }
+    }
+  }
+
+  Checkpoint::SaveStateDictFile(out_dir / "actual_step0.bin", actual_step0);
+
+  std::ofstream meta(out_dir / "actual_meta.json");
+  CHECK(meta.is_open()) << "Failed to open actual_meta.json";
+  meta << "{\n";
+  meta << "  \"model\": \"" << cfg.model << "\",\n";
+  meta << "  \"device\": \"" << cfg.device << "\",\n";
+  meta << "  \"step_losses\": [";
+  for (size_t i = 0; i < step_losses.size(); ++i) {
+    meta << std::format("{:.9g}", step_losses[i])
+         << (i + 1 < step_losses.size() ? ", " : "");
+  }
+  meta << "]\n}\n";
+  LOG(ERROR) << "Alignment trace exported to " << out_dir << " ("
+             << step_losses.size() << " steps, step0_loss="
+             << (step_losses.empty() ? 0.0f : step_losses[0]) << ")";
+}
+
+void RunAlignOpsMode(const Cifar10Config &cfg, Device device) {
+  CHECK(!cfg.align_ref_dir.empty()) << "--align_ref_dir is required";
+  CHECK(!cfg.align_out_dir.empty()) << "--align_out_dir is required";
+
+  const std::filesystem::path ref_dir(cfg.align_ref_dir);
+  const std::filesystem::path out_dir(cfg.align_out_dir);
+  std::filesystem::create_directories(out_dir);
+  auto *impl = core::GetDeviceGuardImpl(device.type());
+
+  struct ConvSpec {
+    const char *name;
+    int64_t out_c;
+    int64_t k;
+    int64_t s;
+    int64_t p;
+    int64_t g;
+    bool bias;
+    bool optional;
+  };
+  const std::vector<ConvSpec> conv_specs = {
+      {"conv2d_std_s1_p1_bias", 8, 3, 1, 1, 1, true, false},
+      {"conv2d_s2_p1_nobias", 16, 3, 2, 1, 1, false, false},
+      {"conv2d_pointwise_1x1", 32, 1, 1, 0, 1, true, false},
+      {"conv2d_depthwise_3x3_s2", 16, 3, 2, 1, 16, false, false},
+      {"conv2d_grouped_g4", 12, 3, 1, 1, 4, true, false},
+      {"conv2d_winograd_3x3_s1_p1", 16, 3, 1, 1, 1, true, true},
+      {"conv2d_depthwise_3x3_s1", 24, 3, 1, 1, 24, false, true},
+      {"conv2d_vit_patch_embed_k4_s4", 64, 4, 4, 0, 1, true, true},
+  };
+
+  for (const auto &spec : conv_specs) {
+    const auto case_path = ref_dir / (std::string("op_") + spec.name + ".bin");
+    if (spec.optional && !std::filesystem::exists(case_path)) {
+      continue;
+    }
+    const auto sd = Checkpoint::LoadStateDictFile(case_path);
+    auto x =
+        std::make_shared<Tensor>(sd.at("input")->To(device))->RequiresGrad();
+    auto dy = std::make_shared<Tensor>(sd.at("grad_output")->To(device));
+
+    nn::Conv2d conv(x->Dims()[1], spec.out_c, spec.k, spec.s, spec.p, spec.g,
+                    spec.bias, device);
+    (*conv.mutable_parameter("weight"))->CopyFrom(*sd.at("weight"));
+    if (spec.bias) {
+      (*conv.mutable_parameter("bias"))->CopyFrom(*sd.at("bias"));
+    }
+
+    auto out = conv({x})[0];
+    out->Backward(dy);
+    impl->SynchronizeDevice(device);
+
+    std::unordered_map<std::string, std::shared_ptr<Tensor>> res;
+    res["output"] = std::make_shared<Tensor>(out->To(Device()));
+    res["grad_input"] = std::make_shared<Tensor>(x->grad()->To(Device()));
+    res["grad_weight"] = std::make_shared<Tensor>(
+        conv.parameter("weight")->grad()->To(Device()));
+    if (spec.bias) {
+      res["grad_bias"] = std::make_shared<Tensor>(
+          conv.parameter("bias")->grad()->To(Device()));
+    }
+    impl->SynchronizeDevice(device);
+    Checkpoint::SaveStateDictFile(
+        out_dir / (std::string("actual_op_") + spec.name + ".bin"), res);
+  }
+
+  for (const bool is_train : {true, false}) {
+    const std::string name =
+        is_train ? "batchnorm2d_train" : "batchnorm2d_eval";
+    const auto sd =
+        Checkpoint::LoadStateDictFile(ref_dir / ("op_" + name + ".bin"));
+    auto x =
+        std::make_shared<Tensor>(sd.at("input")->To(device))->RequiresGrad();
+    auto dy = std::make_shared<Tensor>(sd.at("grad_output")->To(device));
+
+    nn::BatchNorm2d bn(x->Dims()[1], 1e-5f, 0.1f, /*affine=*/true,
+                       /*track_running_stats=*/true, device);
+    (*bn.mutable_parameter("weight"))->CopyFrom(*sd.at("weight"));
+    (*bn.mutable_parameter("bias"))->CopyFrom(*sd.at("bias"));
+    (*bn.mutable_buffer("running_mean"))->CopyFrom(*sd.at("running_mean_in"));
+    (*bn.mutable_buffer("running_var"))->CopyFrom(*sd.at("running_var_in"));
+    bn.Train(is_train);
+
+    auto out = bn({x})[0];
+    out->Backward(dy);
+    impl->SynchronizeDevice(device);
+
+    std::unordered_map<std::string, std::shared_ptr<Tensor>> res;
+    res["output"] = std::make_shared<Tensor>(out->To(Device()));
+    res["grad_input"] = std::make_shared<Tensor>(x->grad()->To(Device()));
+    res["grad_weight"] =
+        std::make_shared<Tensor>(bn.parameter("weight")->grad()->To(Device()));
+    res["grad_bias"] =
+        std::make_shared<Tensor>(bn.parameter("bias")->grad()->To(Device()));
+    res["running_mean_out"] =
+        std::make_shared<Tensor>(bn.buffer("running_mean")->To(Device()));
+    res["running_var_out"] =
+        std::make_shared<Tensor>(bn.buffer("running_var")->To(Device()));
+    impl->SynchronizeDevice(device);
+    Checkpoint::SaveStateDictFile(out_dir / ("actual_op_" + name + ".bin"),
+                                  res);
+  }
+
+  {
+    const auto sd =
+        Checkpoint::LoadStateDictFile(ref_dir / "op_maxpool2d_k3_s2_p1.bin");
+    auto x =
+        std::make_shared<Tensor>(sd.at("input")->To(device))->RequiresGrad();
+    auto dy = std::make_shared<Tensor>(sd.at("grad_output")->To(device));
+    nn::MaxPool2d pool(3, 2, 1);
+    auto out = pool({x})[0];
+    out->Backward(dy);
+    impl->SynchronizeDevice(device);
+    std::unordered_map<std::string, std::shared_ptr<Tensor>> res{
+        {"output", std::make_shared<Tensor>(out->To(Device()))},
+        {"grad_input", std::make_shared<Tensor>(x->grad()->To(Device()))},
+    };
+    impl->SynchronizeDevice(device);
+    Checkpoint::SaveStateDictFile(out_dir / "actual_op_maxpool2d_k3_s2_p1.bin",
+                                  res);
+  }
+
+  {
+    const auto sd = Checkpoint::LoadStateDictFile(
+        ref_dir / "op_adaptive_avg_pool2d_gap.bin");
+    auto x =
+        std::make_shared<Tensor>(sd.at("input")->To(device))->RequiresGrad();
+    auto dy = std::make_shared<Tensor>(sd.at("grad_output")->To(device));
+    nn::AdaptiveAvgPool2d pool(1, 1);
+    auto out = pool({x})[0];
+    out->Backward(dy);
+    impl->SynchronizeDevice(device);
+    std::unordered_map<std::string, std::shared_ptr<Tensor>> res{
+        {"output", std::make_shared<Tensor>(out->To(Device()))},
+        {"grad_input", std::make_shared<Tensor>(x->grad()->To(Device()))},
+    };
+    impl->SynchronizeDevice(device);
+    Checkpoint::SaveStateDictFile(
+        out_dir / "actual_op_adaptive_avg_pool2d_gap.bin", res);
+  }
+
+  for (const std::string op : {"relu", "relu6"}) {
+    const auto sd =
+        Checkpoint::LoadStateDictFile(ref_dir / ("op_" + op + ".bin"));
+    auto x =
+        std::make_shared<Tensor>(sd.at("input")->To(device))->RequiresGrad();
+    auto dy = std::make_shared<Tensor>(sd.at("grad_output")->To(device));
+    std::shared_ptr<Tensor> out;
+    if (op == "relu") {
+      nn::ReLU act;
+      out = act({x})[0];
+    } else {
+      nn::ReLU6 act;
+      out = act({x})[0];
+    }
+    out->Backward(dy);
+    impl->SynchronizeDevice(device);
+    std::unordered_map<std::string, std::shared_ptr<Tensor>> res{
+        {"output", std::make_shared<Tensor>(out->To(Device()))},
+        {"grad_input", std::make_shared<Tensor>(x->grad()->To(Device()))},
+    };
+    impl->SynchronizeDevice(device);
+    Checkpoint::SaveStateDictFile(out_dir / ("actual_op_" + op + ".bin"), res);
+  }
+
+  LOG(ERROR) << "Standalone operator alignment outputs exported to " << out_dir;
+}
+
+void RunVerifyDdpGradMode(const Cifar10Config &cfg,
+                          const nn::parallel::Rank &rank, Device device,
+                          int ddp_rank, int ddp_world_size) {
+  CHECK(!cfg.align_ref_dir.empty()) << "--align_ref_dir is required";
+  CHECK(!cfg.align_out_dir.empty()) << "--align_out_dir is required";
+
+  const std::filesystem::path ref_dir(cfg.align_ref_dir);
+  const std::filesystem::path out_dir(cfg.align_out_dir);
+  std::filesystem::create_directories(out_dir);
+
+  const auto init_sd =
+      Checkpoint::LoadStateDictFile(ref_dir / "init_weights.bin");
+  const auto inputs_sd = Checkpoint::LoadStateDictFile(ref_dir / "inputs.bin");
+  auto x_host = inputs_sd.at("step_0.input");
+  auto y_host = inputs_sd.at("step_0.target");
+
+  if (ddp_world_size > 1 && cfg.verify_ddp_split_batch) {
+    const int64_t full_bs = x_host->Dims()[0];
+    CHECK_EQ(full_bs % ddp_world_size, 0)
+        << "verify_ddp_grad: step_0 batch_size (" << full_bs
+        << ") must be divisible by ddp_world_size (" << ddp_world_size << ")";
+    const int64_t local_bs = full_bs / ddp_world_size;
+    x_host = SliceBatchOnHost(x_host, ddp_rank * local_bs, local_bs);
+    y_host = SliceBatchOnHost(y_host, ddp_rank * local_bs, local_bs);
+  }
+
+  auto x = std::make_shared<Tensor>(x_host->To(device));
+  auto y = std::make_shared<Tensor>(y_host->To(device));
+
+  nn::CrossEntropyLoss loss_fn;
+  loss_fn.To(device);
+
+  // 1. Export pure single-GPU local gradients on this rank's micro-batch
+  //    (before DDP hook/AllReduce) to prove AllReduce computes the exact mean
+  //    of distinct per-rank gradients.
+  if (ddp_world_size > 1) {
+    auto local_model =
+        CreateVisionModel(cfg.model, Cifar10Dataset::kNumClasses, device);
+    local_model->LoadStateDict(init_sd);
+    local_model->Train();
+    auto local_logits = (*local_model)({x})[0];
+    auto local_loss = loss_fn({local_logits, y})[0];
+    local_loss->Backward();
+
+    std::unordered_map<std::string, std::shared_ptr<Tensor>> local_grads;
+    for (const auto &[name, param] : local_model->NamedParameters()) {
+      CHECK(param->grad() != nullptr) << "Missing local gradient for " << name;
+      local_grads["grad." + name] =
+          std::make_shared<Tensor>(param->grad()->To(Device()));
+    }
+    core::GetDeviceGuardImpl(device.type())->SynchronizeDevice(device);
+    Checkpoint::SaveStateDictFile(
+        out_dir / std::format("ddp_rank_{}_local_grads.bin", ddp_rank),
+        local_grads);
+  }
+
+  // 2. Run DDP forward/backward + AllReduce and export synchronized gradients.
+  auto raw_model =
+      CreateVisionModel(cfg.model, Cifar10Dataset::kNumClasses, device);
+  raw_model->LoadStateDict(init_sd);
+
+  std::shared_ptr<nn::Module> model = raw_model;
+  if (ddp_world_size > 1) {
+    nn::parallel::DistributedDataParallelConfig ddp_config;
+    ddp_config.zero_stage = 0;
+    model = std::make_shared<nn::parallel::DistributedDataParallel>(
+        raw_model, rank, ddp_config);
+  }
+
+  model->Train();
+  auto logits = (*model)({x})[0];
+  auto loss = loss_fn({logits, y})[0];
+  loss->Backward();
+  if (ddp_world_size > 1) {
+    nn::parallel::FinalizeModelGrads({model});
+  }
+
+  std::unordered_map<std::string, std::shared_ptr<Tensor>> grads;
+  for (const auto &[name, param] : raw_model->NamedParameters()) {
+    CHECK(param->grad() != nullptr) << "Missing gradient for " << name;
+    grads["grad." + name] =
+        std::make_shared<Tensor>(param->grad()->To(Device()));
+  }
+  core::GetDeviceGuardImpl(device.type())->SynchronizeDevice(device);
+  const auto out_file =
+      out_dir / std::format("ddp_rank_{}_grads.bin", ddp_rank);
+  Checkpoint::SaveStateDictFile(out_file, grads);
+  LOG(ERROR) << "Rank " << ddp_rank << "/" << ddp_world_size
+             << " wrote synchronized gradients to " << out_file;
+}
+
+void RunBenchMode(const Cifar10Config &cfg, const nn::parallel::Rank &rank,
+                  Device device, DataType compute_dtype, int ddp_rank,
+                  int ddp_world_size,
+                  const nn::parallel::ProcessGroup *ddp_pg) {
+  auto *impl = core::GetDeviceGuardImpl(device.type());
+  auto raw_model =
+      CreateVisionModel(cfg.model, Cifar10Dataset::kNumClasses, device);
+  if (ddp_world_size > 1) {
+    BroadcastInitialModelFromRank0(raw_model, ddp_rank, ddp_pg, device);
+  }
+  std::shared_ptr<nn::Module> model = raw_model;
+  if (ddp_world_size > 1) {
+    nn::parallel::DistributedDataParallelConfig ddp_config;
+    ddp_config.zero_stage = 0;
+    model = std::make_shared<nn::parallel::DistributedDataParallel>(
+        raw_model, rank, ddp_config);
+  }
+
+  auto optimizer = std::make_shared<optimizers::SGD>(
+      model->NamedParameters(), static_cast<float>(cfg.lr),
+      static_cast<float>(cfg.momentum), static_cast<float>(cfg.weight_decay));
+  GradScaler scaler(compute_dtype == DataType::kFLOAT16 && cfg.grad_scaler,
+                    static_cast<float>(cfg.grad_scaler_init_scale),
+                    /*growth_factor=*/2.0f,
+                    /*backoff_factor=*/0.5f, cfg.grad_scaler_growth_interval);
+  nn::CrossEntropyLoss loss_fn;
+  loss_fn.To(device);
+
+  auto x = std::make_shared<Tensor>(
+      std::vector<int64_t>{cfg.batch_size, 3, cfg.image_size, cfg.image_size},
+      DataType::kFLOAT32, device);
+  x->Fill(0.25f);
+  auto y = std::make_shared<Tensor>(std::vector<int64_t>{cfg.batch_size},
+                                    DataType::kINT64, device);
+  y->Fill(static_cast<int64_t>(1));
+
+  auto run_step = [&]() {
+    optimizer->ZeroGrad();
+    std::shared_ptr<Tensor> loss;
+    {
+      std::optional<AutocastGuard> autocast_guard;
+      if (compute_dtype != DataType::kFLOAT32) {
+        autocast_guard.emplace(device.type(), compute_dtype);
+      }
+      auto logits = (*model)({x})[0];
+      loss = loss_fn({logits, y})[0];
+    }
+    scaler.ScaleAndBackward(loss);
+    if (ddp_world_size > 1) {
+      nn::parallel::FinalizeModelGrads({model});
+    }
+    scaler.UnscaleAndStep(*optimizer, device, ddp_world_size, ddp_pg);
+  };
+
+  for (int i = 0; i < cfg.warmup_steps; ++i) {
+    run_step();
+  }
+  impl->SynchronizeDevice(device);
+  impl->ResetMemPoolHighWatermarks(device);
+
+  const auto start = std::chrono::high_resolution_clock::now();
+  for (int i = 0; i < cfg.bench_steps; ++i) {
+#ifdef PROFILE_MODE
+    Profiler::Instance().SetTag("BenchStep_" + std::to_string(i));
+#endif
+    run_step();
+  }
+  impl->SynchronizeDevice(device);
+  const auto end = std::chrono::high_resolution_clock::now();
+
+  const double elapsed_ms =
+      std::chrono::duration<double, std::milli>(end - start).count();
+  const double ms_per_step = elapsed_ms / static_cast<double>(cfg.bench_steps);
+  const double global_bs =
+      static_cast<double>(cfg.batch_size) * static_cast<double>(ddp_world_size);
+  const double images_per_sec = global_bs / (ms_per_step / 1000.0);
+  const auto [peak_used_mb, peak_reserved_mb] = impl->GetMemPoolPeakMB(device);
+
+  if (rank.IsMainRank()) {
+    LOG(ERROR) << std::format(
+        "[BENCH] model={} device={} dtype={} bs={}x{} img={} | {:.2f} ms/step "
+        "| {:.1f} img/s | peak used: {} MB | peak reserved: {} MB",
+        cfg.model, cfg.device, cfg.dtype, cfg.batch_size, ddp_world_size,
+        cfg.image_size, ms_per_step, images_per_sec, peak_used_mb,
+        peak_reserved_mb);
+    AppendJsonLine(
+        cfg.metrics_jsonl,
+        std::format("{{\"mode\":\"bench\",\"model\":\"{}\",\"device\":\"{}\","
+                    "\"dtype\":\"{}\",\"batch_size\":{},\"world_size\":{},"
+                    "\"image_size\":{},\"ms_per_step\":{:.4f},\"images_per_"
+                    "sec\":{:.2f},"
+                    "\"peak_used_mb\":{},\"peak_reserved_mb\":{}}}",
+                    cfg.model, cfg.device, cfg.dtype, cfg.batch_size,
+                    ddp_world_size, cfg.image_size, ms_per_step, images_per_sec,
+                    peak_used_mb, peak_reserved_mb));
+  }
+}
+
+}  // namespace infini_train::vision
