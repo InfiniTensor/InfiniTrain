@@ -10,6 +10,16 @@ class Tensor;
 }
 
 namespace infini_train::nn {
+// FP32 CPU reference path. CUDA support is not yet registered.
+class ReLU : public CloneableModule<ReLU> {
+ public:
+  static constexpr char kType[] = "ReLU";
+  ReLU() : CloneableModule(kType) {}
+
+  std::vector<std::shared_ptr<Tensor>> Forward(
+      const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
+};
+
 class Sigmoid : public CloneableModule<Sigmoid> {
  public:
   static constexpr char kType[] = "Sigmoid";

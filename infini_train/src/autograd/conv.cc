@@ -59,22 +59,26 @@ std::vector<std::shared_ptr<Tensor>> Conv2d::Backward(
   const auto &input = saved[0];
   const auto &weight = saved[1];
 
-  auto device = grad_output->GetDevice().type();
-  auto grad_input = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "Conv2dBackwardInput"}, grad_output, weight, input, stride_,
-      padding_, groups_);
+  const auto &needs_grad = ctx_.needs_input_grad();
+  CHECK(needs_grad.size() == 2 || needs_grad.size() == 3);
+  const auto device = grad_output->GetDevice().type();
+  auto &dispatcher = Dispatcher::Instance();
+  std::vector<std::shared_ptr<Tensor>> grads(needs_grad.size());
 
-  std::vector<std::shared_ptr<Tensor>> grads{grad_input};
-
-  // Gradient w.r.t. the weight is only needed when the weight itself requires
-  // gradients, and grads must stay positionally aligned with the inputs.
-  grads.push_back(Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "Conv2dBackwardWeight"}, grad_output, input, weight, stride_,
-      padding_, groups_));
-
-  if (ctx_.needs_input_grad().size() == 3) {
-    grads.push_back(Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-        {device, "Conv2dBackwardBias"}, grad_output));
+  // Preserve one backward slot per forward input even for frozen tensors.
+  if (needs_grad[0]) {
+    grads[0] = dispatcher.Call<std::shared_ptr<Tensor>>(
+        {device, "Conv2dBackwardInput"}, grad_output, weight, input, stride_,
+        padding_, groups_);
+  }
+  if (needs_grad[1]) {
+    grads[1] = dispatcher.Call<std::shared_ptr<Tensor>>(
+        {device, "Conv2dBackwardWeight"}, grad_output, input, weight, stride_,
+        padding_, groups_);
+  }
+  if (needs_grad.size() == 3 && needs_grad[2]) {
+    grads[2] = dispatcher.Call<std::shared_ptr<Tensor>>(
+        {device, "Conv2dBackwardBias"}, grad_output);
   }
   return grads;
 }

@@ -1,0 +1,145 @@
+"""Compare the CPU smoke step with an independently constructed PyTorch model."""
+
+import argparse
+from pathlib import Path
+
+import numpy as np
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+
+class BasicBlock(nn.Module):
+    def __init__(self, cin, cout, stride):
+        super().__init__()
+        self.conv1 = nn.Conv2d(cin, cout, 3, stride, 1, bias=False)
+        self.bn1 = nn.BatchNorm2d(cout)
+        self.conv2 = nn.Conv2d(cout, cout, 3, 1, 1, bias=False)
+        self.bn2 = nn.BatchNorm2d(cout)
+        self.downsample = (
+            nn.Sequential(
+                nn.Conv2d(cin, cout, 1, stride, bias=False), nn.BatchNorm2d(cout)
+            )
+            if cin != cout or stride != 1
+            else None
+        )
+
+    def forward(self, x):
+        residual = x if self.downsample is None else self.downsample(x)
+        y = self.bn2(self.conv2(F.relu(self.bn1(self.conv1(x)))))
+        return F.relu(y + residual)
+
+
+class CifarResNet18(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.conv1 = nn.Conv2d(3, 64, 3, 1, 1, bias=False)
+        self.bn1 = nn.BatchNorm2d(64)
+        self.layer1 = nn.Sequential(BasicBlock(64, 64, 1), BasicBlock(64, 64, 1))
+        self.layer2 = nn.Sequential(BasicBlock(64, 128, 2), BasicBlock(128, 128, 1))
+        self.layer3 = nn.Sequential(BasicBlock(128, 256, 2), BasicBlock(256, 256, 1))
+        self.layer4 = nn.Sequential(BasicBlock(256, 512, 2), BasicBlock(512, 512, 1))
+        self.fc = nn.Linear(512, 10)
+
+    def forward(self, x):
+        x = F.relu(self.bn1(self.conv1(x)))
+        x = self.layer4(self.layer3(self.layer2(self.layer1(x))))
+        return self.fc(x.mean(dim=(2, 3)))
+
+
+def read(path):
+    return torch.from_numpy(np.load(path, allow_pickle=False))
+
+
+def errors(actual, expected):
+    if actual.shape != expected.shape:
+        raise AssertionError(f"shape mismatch: {actual.shape} != {expected.shape}")
+    expected = expected.detach()
+    delta = actual - expected
+    return delta.abs().max().item(), (delta.norm() / (expected.norm() + 1e-12)).item()
+
+
+def check_group(items, *, abs_limit=None, rel_limit=None):
+    worst_abs = (0.0, "")
+    worst_rel = (0.0, "")
+    count = 0
+    for name, actual, expected in items:
+        absolute, relative = errors(actual, expected)
+        if not torch.isfinite(actual).all() or not torch.isfinite(expected).all():
+            raise AssertionError(f"{name}: non-finite comparison")
+        worst_abs = max(worst_abs, (absolute, name))
+        worst_rel = max(worst_rel, (relative, name))
+        count += 1
+        if (abs_limit is not None and absolute > abs_limit) or (
+            rel_limit is not None and relative > rel_limit
+        ):
+            raise AssertionError(
+                f"{name}: max_abs={absolute:.8g} rel_l2={relative:.8g}"
+            )
+    assert count > 0
+    print(
+        f"{count} tensor(s): max_abs={worst_abs[0]:.8g} ({worst_abs[1]}), "
+        f"max_rel_l2={worst_rel[0]:.8g} ({worst_rel[1]})"
+    )
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("dump", type=Path)
+    dump = parser.parse_args().dump
+    torch.set_num_threads(1)
+    model = CifarResNet18()
+    state = model.state_dict()
+    floats = {name for name, t in state.items() if t.is_floating_point()}
+    assert {path.stem for path in (dump / "before").glob("*.npy")} == floats
+    for name in floats:
+        state[name] = read(dump / "before" / f"{name}.npy")
+    model.load_state_dict(state, strict=True)
+    assert {path.stem for path in (dump / "after").glob("*.npy")} == floats
+    assert {path.stem for path in (dump / "grads").glob("*.npy")} == dict(
+        model.named_parameters()
+    ).keys()
+    x = read(dump / "input.npy")
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.001)
+    logits = model(x)
+    loss = F.cross_entropy(logits, torch.tensor([1, 7]))
+    loss.backward()
+    print(f"PyTorch {torch.__version__}, loss={loss.item():.8f}")
+    check_group([("train logits", read(dump / "logits.npy"), logits)], abs_limit=1e-4)
+    check_group([("loss", read(dump / "loss.npy"), loss)], abs_limit=1e-5)
+    print("Gradients:")
+    check_group(
+        [
+            (name, read(dump / "grads" / f"{name}.npy"), param.grad)
+            for name, param in model.named_parameters()
+        ],
+        rel_limit=1e-4,
+    )
+    optimizer.step()
+    print("Updated parameters:")
+    check_group(
+        [
+            (name, read(dump / "after" / f"{name}.npy"), param)
+            for name, param in model.named_parameters()
+        ],
+        abs_limit=1e-5,
+    )
+    print("BN running statistics:")
+    check_group(
+        [
+            (name, read(dump / "after" / f"{name}.npy"), buf)
+            for name, buf in model.named_buffers()
+            if name.endswith(("running_mean", "running_var"))
+        ],
+        abs_limit=1e-5,
+    )
+    model.eval()
+    with torch.no_grad():
+        eval_logits = model(x)
+    check_group(
+        [("eval logits", read(dump / "eval_logits.npy"), eval_logits)], abs_limit=1e-4
+    )
+
+
+if __name__ == "__main__":
+    main()

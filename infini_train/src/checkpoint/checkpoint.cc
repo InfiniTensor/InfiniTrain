@@ -397,6 +397,8 @@ Checkpoint::SavedTensorLocations Checkpoint::SaveStateDict(
     ofs.write(reinterpret_cast<const char *>(cpu_tensor.DataPtr()),
               static_cast<std::streamsize>(bytes));
   }
+  ofs.close();
+  CHECK(ofs.good()) << "Could not finish writing checkpoint file: " << path;
   return locations;
 }
 

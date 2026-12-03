@@ -1,0 +1,219 @@
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <iomanip>
+#include <iostream>
+#include <limits>
+#include <memory>
+#include <random>
+#include <vector>
+
+#include "gflags/gflags.h"
+#include "glog/logging.h"
+
+#include "infini_train/include/autograd/grad_mode.h"
+#include "infini_train/include/dataloader.h"
+#include "infini_train/include/lr_scheduler.h"
+#include "infini_train/include/nn/init.h"
+#include "infini_train/include/nn/modules/loss.h"
+#include "infini_train/include/optimizer.h"
+#include "infini_train/include/tensor.h"
+
+#include "example/cifar10/dataset.h"
+#include "example/cifar10/resnet18.h"
+#include "example/cifar10/training_checkpoint.h"
+
+DEFINE_string(dataset, "", "Path to the extracted cifar-10-batches-bin");
+DEFINE_int32(batch_size, 8, "CPU mini-batch size");
+DEFINE_int32(train_steps, 16, "Training steps to run in this invocation");
+DEFINE_int32(eval_batches, 16, "Number of held-out batches per evaluation");
+DEFINE_double(lr, 0.01, "Initial SGD learning rate");
+DEFINE_double(momentum, 0.9, "SGD momentum; set 0 for plain SGD");
+DEFINE_double(weight_decay, 0.0005, "Coupled SGD weight decay");
+DEFINE_int32(schedule_steps, 0,
+             "Cosine decay horizon in steps; 0 is constant LR");
+DEFINE_string(save_checkpoint, "", "Save final state to a new local file");
+DEFINE_string(resume_checkpoint, "", "Resume from a local CIFAR checkpoint");
+DEFINE_uint32(seed, 2026,
+              "Seed for weight initialization, shuffle, augmentation");
+
+namespace {
+using infini_train::Tensor;
+using infini_train::example::cifar10::CifarResNet18;
+namespace nn = infini_train::nn;
+
+std::shared_ptr<Tensor> AsNchw(const std::shared_ptr<Tensor> &batch) {
+  // Existing DataLoader stacks examples into contiguous [N, 3072].
+  CHECK_EQ(batch->Dims().size(), 2);
+  CHECK_EQ(batch->Dims()[1], 3 * 32 * 32);
+  return batch->View({batch->Dims()[0], 3, 32, 32});
+}
+
+void SeedWeights(CifarResNet18 *model, uint32_t seed) {
+  std::mt19937 generator(seed);
+  for (const auto &[name, param] : model->NamedParameters()) {
+    const auto &dims = param->Dims();
+    if (dims.size() == 4) {
+      const auto fan_out = static_cast<float>(dims[0] * dims[2] * dims[3]);
+      nn::init::Normal(param, 0.0f, std::sqrt(2.0f / fan_out),
+                       std::mt19937(generator()));
+    } else if (name == "fc.weight" || name == "fc.bias") {
+      const float bound = 1.0f / std::sqrt(512.0f);
+      nn::init::Uniform(param, -bound, bound, std::mt19937(generator()));
+    }
+  }
+}
+
+struct Metrics {
+  double loss_sum = 0.0;
+  int64_t correct = 0;
+  int64_t samples = 0;
+};
+
+Metrics Eval(CifarResNet18 *model, nn::CrossEntropyLoss *loss_fn,
+             const infini_train::DataLoader &loader, int max_batches) {
+  model->Eval();
+  const infini_train::autograd::NoGradGuard no_grad;
+  Metrics result;
+  int batches = 0;
+  for (auto it = loader.begin(); it != loader.end() && batches < max_batches;
+       ++it, ++batches) {
+    const auto [batch, labels] = *it;
+    const auto logits = (*model)({AsNchw(batch)})[0];
+    const auto loss = (*loss_fn)({logits, labels})[0];
+    const float value = *static_cast<const float *>(loss->DataPtr());
+    CHECK(std::isfinite(value));
+    const auto n = logits->Dims()[0];
+    const auto *scores = static_cast<const float *>(logits->DataPtr());
+    const auto *targets = static_cast<const int64_t *>(labels->DataPtr());
+    for (int64_t i = 0; i < n; ++i) {
+      const auto *row = scores + i * 10;
+      result.correct += std::max_element(row, row + 10) - row == targets[i];
+    }
+    result.samples += n;
+    result.loss_sum += static_cast<double>(value) * n;
+  }
+  CHECK_GT(result.samples, 0);
+  return result;
+}
+
+void PrintEval(const char *label, const Metrics &metrics) {
+  std::cout << label << " samples=" << metrics.samples
+            << " eval_loss=" << metrics.loss_sum / metrics.samples
+            << " eval_accuracy_pct="
+            << (100.0 * metrics.correct / metrics.samples) << '\n';
+}
+}  // namespace
+
+int main(int argc, char **argv) {
+  gflags::ParseCommandLineFlags(&argc, &argv, true);
+  google::InitGoogleLogging(argv[0]);
+  CHECK(!FLAGS_dataset.empty()) << "Pass --dataset=cifar-10-batches-bin";
+  CHECK_GT(FLAGS_batch_size, 0);
+  CHECK_GT(FLAGS_train_steps, 0);
+  CHECK_GT(FLAGS_eval_batches, 0);
+  CHECK(std::isfinite(FLAGS_lr) && FLAGS_lr > 0.0);
+  auto train = std::make_shared<infini_train::example::cifar10::Cifar10Dataset>(
+      std::filesystem::path(FLAGS_dataset), true, FLAGS_seed);
+  auto test = std::make_shared<infini_train::example::cifar10::Cifar10Dataset>(
+      std::filesystem::path(FLAGS_dataset), false, FLAGS_seed);
+  infini_train::DataLoader train_loader(train, FLAGS_batch_size);
+  const infini_train::DataLoader test_loader(test, FLAGS_batch_size);
+
+  CHECK_GE(FLAGS_schedule_steps, 0);
+  const auto batch_size = static_cast<int64_t>(FLAGS_batch_size);
+  const auto batches_per_epoch =
+      (static_cast<int64_t>(train->Size()) - 1) / batch_size + 1;
+  const bool uses_checkpoint =
+      !FLAGS_save_checkpoint.empty() || !FLAGS_resume_checkpoint.empty();
+  const infini_train::example::cifar10::RunConfig config{
+      .batch_size = batch_size,
+      .batches_per_epoch = batches_per_epoch,
+      .seed = FLAGS_seed,
+      .schedule_steps = FLAGS_schedule_steps,
+      .train_fingerprint = uses_checkpoint ? train->Fingerprint() : 0,
+      .base_lr = static_cast<float>(FLAGS_lr),
+      .momentum = static_cast<float>(FLAGS_momentum),
+      .weight_decay = static_cast<float>(FLAGS_weight_decay),
+  };
+  auto model = std::make_shared<CifarResNet18>();
+  auto optimizer = std::make_shared<infini_train::optimizers::SGD>(
+      model->NamedParameters(), config.base_lr, config.momentum,
+      config.weight_decay);
+  auto scheduler = infini_train::CreateLRScheduler(
+      optimizer,
+      {.lr_decay_style = config.schedule_steps > 0 ? "cosine" : "constant",
+       .lr = config.base_lr,
+       .lr_decay_iters = std::max<int64_t>(config.schedule_steps, 1)});
+  int64_t step = 0;
+  if (FLAGS_resume_checkpoint.empty()) {
+    SeedWeights(model.get(), FLAGS_seed);
+  } else {
+    step = infini_train::example::cifar10::LoadTrainingCheckpoint(
+        FLAGS_resume_checkpoint, model.get(), optimizer.get(), scheduler.get(),
+        config);
+  }
+  CHECK_LE(step, std::numeric_limits<int64_t>::max() - FLAGS_train_steps);
+  const int64_t end_step = step + FLAGS_train_steps;
+  nn::CrossEntropyLoss loss_fn;
+  std::cout << std::setprecision(std::numeric_limits<float>::max_digits10)
+            << "train_split=" << train->Size() << " test_split=" << test->Size()
+            << " batch_size=" << FLAGS_batch_size << " lr=" << FLAGS_lr
+            << " momentum=" << FLAGS_momentum
+            << " weight_decay=" << FLAGS_weight_decay
+            << " schedule_steps=" << FLAGS_schedule_steps
+            << " seed=" << FLAGS_seed << " start_step=" << step << '\n';
+  PrintEval("before",
+            Eval(model.get(), &loss_fn, test_loader, FLAGS_eval_batches));
+  using Clock = std::chrono::steady_clock;
+  const auto begin = Clock::now();
+  int64_t trained = 0;
+  model->Train();
+  while (step < end_step) {
+    const int64_t epoch = step / batches_per_epoch;
+    CHECK_LE(epoch, std::numeric_limits<uint32_t>::max());
+    train->SetEpoch(static_cast<uint32_t>(epoch));
+    int64_t batch_index = step % batches_per_epoch;
+    auto it = train_loader.begin();
+    for (int64_t skip = 0; skip < batch_index; ++skip) {
+      ++it;  // No decoding or augmentation on skipped samples.
+    }
+    for (; it != train_loader.end() && step < end_step; ++it, ++batch_index) {
+      const auto [batch, target] = *it;
+      const auto sample_count = batch->Dims()[0];
+      const auto offset = batch_index * batch_size;
+      uint64_t order_hash = 14695981039346656037ull;
+      for (int64_t j = 0; j < sample_count; ++j) {
+        order_hash =
+            (order_hash ^ train->SampleIndex(offset + j)) * 1099511628211ull;
+      }
+      const float lr = optimizer->learning_rate();
+      optimizer->ZeroGrad();
+      const auto logits = (*model)({AsNchw(batch)})[0];
+      const auto loss = loss_fn({logits, target})[0];
+      const float value = *static_cast<const float *>(loss->DataPtr());
+      CHECK(std::isfinite(value)) << "Non-finite loss at step " << step;
+      loss->Backward();
+      optimizer->Step();
+      scheduler->Step();
+      trained += sample_count;
+      std::cout << "step=" << ++step << " epoch=" << epoch
+                << " sample_order_hash=" << order_hash << " lr=" << lr
+                << " train_loss=" << value << '\n';
+    }
+  }
+  const double duration =
+      std::chrono::duration<double>(Clock::now() - begin).count();
+  std::cout << "train_samples=" << trained << " train_seconds=" << duration
+            << " images_per_second=" << trained / duration << '\n';
+  if (!FLAGS_save_checkpoint.empty()) {
+    infini_train::example::cifar10::SaveTrainingCheckpoint(
+        FLAGS_save_checkpoint, *model, *optimizer, *scheduler, config, step);
+    std::cout << "checkpoint_saved_at_step=" << step << '\n';
+  }
+  PrintEval("after",
+            Eval(model.get(), &loss_fn, test_loader, FLAGS_eval_batches));
+}

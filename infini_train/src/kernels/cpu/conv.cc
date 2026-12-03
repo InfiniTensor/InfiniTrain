@@ -1,57 +1,447 @@
+#include <algorithm>
+#include <cstdint>
+#include <limits>
 #include <memory>
 #include <vector>
 
+#include "Eigen/Dense"
 #include "glog/logging.h"
 
+#include "infini_train/include/datatype.h"
+#include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
 
 namespace infini_train::kernels::cpu {
-// Contract (shared by every backend, identical to torch.nn.Conv2d):
-//   input  [N, in_channels, H, W]
-//   weight [out_channels, in_channels / groups, kh, kw]
-//   bias   [out_channels] or nullptr
-//   output [N, out_channels, H_out, W_out]
-//   H_out = (H + 2 * padding_h - kh) / stride_h + 1
-//
-// Implementation is intentionally left open: a direct loop nest, im2col +
-// GEMM, a Winograd transform or a vendor library are all valid. Whatever is
-// chosen must not leak buffers into the public interface.
+namespace {
+void CheckCpuFloat(const std::shared_ptr<Tensor> &tensor) {
+  CHECK(tensor != nullptr);
+  CHECK(tensor->GetDevice().type() == Device::DeviceType::kCPU);
+  CHECK(tensor->Dtype() == DataType::kFLOAT32)
+      << "CPU Conv2d supports only FP32";
+  CHECK(tensor->IsContiguous()) << "CPU Conv2d requires contiguous tensors";
+}
+
+int64_t OutputSize(int64_t input, int64_t kernel, int64_t stride,
+                   int64_t padding) {
+  CHECK_GT(input, 0);
+  CHECK_GT(kernel, 0);
+  CHECK_GT(stride, 0);
+  CHECK_GE(padding, 0);
+  CHECK_LE(padding, (std::numeric_limits<int64_t>::max() - input) / 2);
+  const int64_t padded = input + 2 * padding;
+  CHECK_GE(padded, kernel) << "Conv2d kernel exceeds padded input";
+  return (padded - kernel) / stride + 1;
+}
+
+// Shared geometry for the FP32 reference kernels. Public tensor layouts are
+// NCHW and [C_out, C_in / groups, KH, KW]; no private workspace escapes.
+struct ConvGeometry {
+  int64_t batch;
+  int64_t in_channels;
+  int64_t in_height;
+  int64_t in_width;
+  int64_t out_channels;
+  int64_t in_per_group;
+  int64_t out_per_group;
+  int64_t kernel_height;
+  int64_t kernel_width;
+  int64_t out_height;
+  int64_t out_width;
+  int64_t stride_h;
+  int64_t stride_w;
+  int64_t pad_h;
+  int64_t pad_w;
+
+  std::vector<int64_t> OutputDims() const {
+    return {batch, out_channels, out_height, out_width};
+  }
+
+  template <typename Fn>
+  void ForEachOutput(Fn fn) const {
+    int64_t index = 0;
+    for (int64_t n = 0; n < batch; ++n) {
+      for (int64_t oc = 0; oc < out_channels; ++oc) {
+        for (int64_t oh = 0; oh < out_height; ++oh) {
+          for (int64_t ow = 0; ow < out_width; ++ow) {
+            fn(index++, n, oc, oh, ow);
+          }
+        }
+      }
+    }
+  }
+
+  template <typename Fn>
+  void ForEachTap(int64_t n, int64_t oc, int64_t oh, int64_t ow, Fn fn) const {
+    const int64_t input_group_start = (oc / out_per_group) * in_per_group;
+    const int64_t first_h = oh * stride_h - pad_h;
+    const int64_t first_w = ow * stride_w - pad_w;
+    for (int64_t ic = 0; ic < in_per_group; ++ic) {
+      const int64_t input_channel = input_group_start + ic;
+      for (int64_t kh = 0; kh < kernel_height; ++kh) {
+        const int64_t h = first_h + kh;
+        if (h < 0 || h >= in_height) {
+          continue;
+        }
+        for (int64_t kw = 0; kw < kernel_width; ++kw) {
+          const int64_t w = first_w + kw;
+          if (w < 0 || w >= in_width) {
+            continue;
+          }
+          const int64_t x_index =
+              ((n * in_channels + input_channel) * in_height + h) * in_width +
+              w;
+          const int64_t w_index =
+              ((oc * in_per_group + ic) * kernel_height + kh) * kernel_width +
+              kw;
+          fn(x_index, w_index);
+        }
+      }
+    }
+  }
+};
+
+ConvGeometry CheckGeometry(const std::shared_ptr<Tensor> &input,
+                           const std::shared_ptr<Tensor> &weight,
+                           const std::vector<int64_t> &stride,
+                           const std::vector<int64_t> &padding,
+                           int64_t groups) {
+  CheckCpuFloat(input);
+  CheckCpuFloat(weight);
+  CHECK(input->GetDevice() == weight->GetDevice());
+  const auto &x = input->Dims();
+  const auto &w = weight->Dims();
+  CHECK_EQ(x.size(), 4);
+  CHECK_EQ(w.size(), 4);
+  CHECK_EQ(stride.size(), 2);
+  CHECK_EQ(padding.size(), 2);
+  CHECK_GT(groups, 0);
+  CHECK_GT(x[0], 0);
+  CHECK_GT(x[1], 0);
+  CHECK_GT(w[0], 0);
+  CHECK_EQ(x[1] % groups, 0);
+  CHECK_EQ(w[0] % groups, 0);
+  CHECK_EQ(w[1], x[1] / groups);
+  return {x[0],
+          x[1],
+          x[2],
+          x[3],
+          w[0],
+          w[1],
+          w[0] / groups,
+          w[2],
+          w[3],
+          OutputSize(x[2], w[2], stride[0], padding[0]),
+          OutputSize(x[3], w[3], stride[1], padding[1]),
+          stride[0],
+          stride[1],
+          padding[0],
+          padding[1]};
+}
+
+void CheckGradOutput(const std::shared_ptr<Tensor> &grad_output,
+                     const std::shared_ptr<Tensor> &input,
+                     const ConvGeometry &geometry) {
+  CheckCpuFloat(grad_output);
+  CHECK(grad_output->GetDevice() == input->GetDevice());
+  CHECK(grad_output->Dims() == geometry.OutputDims())
+      << "Conv2d upstream gradient does not match output shape";
+}
+
+// The public layout stays NCHW. Only a small tile of receptive fields is
+// packed as K x tile (K = channels/group * kernel height * kernel width).
+using Matrix =
+    Eigen::Matrix<float, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
+using MatrixMap = Eigen::Map<Matrix, Eigen::Unaligned, Eigen::OuterStride<>>;
+using ConstMatrixMap =
+    Eigen::Map<const Matrix, Eigen::Unaligned, Eigen::OuterStride<>>;
+
+int64_t FanIn(const ConvGeometry &g) {
+  return g.in_per_group * g.kernel_height * g.kernel_width;
+}
+
+bool IsPointwise(const ConvGeometry &g) {
+  return g.kernel_height == 1 && g.kernel_width == 1 && g.stride_h == 1 &&
+         g.stride_w == 1 && g.pad_h == 0 && g.pad_w == 0;
+}
+
+bool UseGemm(const ConvGeometry &g) {
+  // With little reuse (e.g. depthwise or tiny tensors), packing is unlikely
+  // to pay for itself. Keep a direct path on every supported CPU.
+  return g.out_per_group >= 8 && g.out_height * g.out_width >= 16 &&
+         (FanIn(g) >= 16 || (IsPointwise(g) && g.in_per_group >= 8));
+}
+
+int64_t TileWidth(const ConvGeometry &g) {
+  constexpr int64_t kMaxPositions = 128;
+  constexpr int64_t kBufferFloats = 128 * 1024;
+  return std::min(kMaxPositions,
+                  std::max<int64_t>(1, kBufferFloats / FanIn(g)));
+}
+
+template <typename Fn>
+void ForEachTile(const ConvGeometry &g, Fn fn) {
+  const int64_t spatial = g.out_height * g.out_width;
+  const int64_t tile_width = TileWidth(g);
+  for (int64_t n = 0; n < g.batch; ++n) {
+    for (int64_t group = 0; group < g.out_channels / g.out_per_group; ++group) {
+      const int64_t x_base = (n * g.in_channels + group * g.in_per_group) *
+                             g.in_height * g.in_width;
+      const int64_t w_base = group * g.out_per_group * FanIn(g);
+      const int64_t y_base =
+          (n * g.out_channels + group * g.out_per_group) * spatial;
+      for (int64_t start = 0; start < spatial; start += tile_width) {
+        const int64_t count = std::min(tile_width, spatial - start);
+        fn(x_base, w_base, y_base, group * g.out_per_group, start, count,
+           spatial);
+      }
+    }
+  }
+}
+
+// Visit valid image spans only, using the same mapping for both im2col and
+// its adjoint (col2im). A span never crosses an output row.
+template <typename Fn>
+void ForEachTileSpan(const ConvGeometry &g, int64_t start, int64_t count,
+                     Fn fn) {
+  int64_t k = 0;
+  for (int64_t ic = 0; ic < g.in_per_group; ++ic) {
+    for (int64_t kh = 0; kh < g.kernel_height; ++kh) {
+      for (int64_t kw = 0; kw < g.kernel_width; ++kw, ++k) {
+        for (int64_t t = 0; t < count;) {
+          const int64_t pos = start + t;
+          const int64_t oh = pos / g.out_width;
+          const int64_t ow = pos % g.out_width;
+          const int64_t len = std::min(count - t, g.out_width - ow);
+          const int64_t ih = oh * g.stride_h - g.pad_h + kh;
+          const int64_t iw = ow * g.stride_w - g.pad_w + kw;
+          if (ih >= 0 && ih < g.in_height) {
+            const int64_t row = (ic * g.in_height + ih) * g.in_width;
+            if (g.stride_w == 1) {
+              const int64_t first = std::clamp<int64_t>(-iw, 0, len);
+              const int64_t last = std::clamp<int64_t>(g.in_width - iw, 0, len);
+              if (first < last) {
+                fn(k, t + first, row + iw + first, last - first);
+              }
+            } else {
+              for (int64_t j = 0; j < len; ++j) {
+                const int64_t w = iw + j * g.stride_w;
+                if (w >= 0 && w < g.in_width) {
+                  fn(k, t + j, row + w, 1);
+                }
+              }
+            }
+          }
+          t += len;
+        }
+      }
+    }
+  }
+}
+
+void PackTile(const ConvGeometry &g, const float *input, int64_t start,
+              int64_t count, Matrix *scratch) {
+  scratch->leftCols(count).setZero();
+  const int64_t stride = scratch->outerStride();
+  ForEachTileSpan(
+      g, start, count, [&](int64_t k, int64_t t, int64_t x, int64_t len) {
+        std::copy_n(input + x, len, scratch->data() + k * stride + t);
+      });
+}
+
+void ScatterTile(const ConvGeometry &g, const Matrix &scratch, int64_t start,
+                 int64_t count, float *grad_input) {
+  const int64_t stride = scratch.outerStride();
+  ForEachTileSpan(g, start, count,
+                  [&](int64_t k, int64_t t, int64_t x, int64_t len) {
+                    const float *src = scratch.data() + k * stride + t;
+                    for (int64_t j = 0; j < len; ++j) {
+                      grad_input[x + j] += src[j];
+                    }
+                  });
+}
+
+void ForwardGemm(const ConvGeometry &g, const float *x, const float *w,
+                 const float *bias, float *y) {
+  const int64_t fan_in = FanIn(g);
+  const bool pointwise = IsPointwise(g);
+  Matrix scratch(fan_in, pointwise ? 0 : TileWidth(g));
+  ForEachTile(g, [&](int64_t xb, int64_t wb, int64_t yb, int64_t channel,
+                     int64_t start, int64_t count, int64_t spatial) {
+    const ConstMatrixMap weights(w + wb, g.out_per_group, fan_in,
+                                 Eigen::OuterStride<>(fan_in));
+    MatrixMap output(y + yb + start, g.out_per_group, count,
+                     Eigen::OuterStride<>(spatial));
+    if (pointwise) {
+      const ConstMatrixMap input(x + xb + start, fan_in, count,
+                                 Eigen::OuterStride<>(spatial));
+      output.noalias() = weights * input;
+    } else {
+      PackTile(g, x + xb, start, count, &scratch);
+      output.noalias() = weights * scratch.leftCols(count);
+    }
+    if (bias != nullptr) {
+      output.colwise() +=
+          Eigen::Map<const Eigen::VectorXf>(bias + channel, g.out_per_group);
+    }
+  });
+}
+
+void BackwardInputGemm(const ConvGeometry &g, const float *dy, const float *w,
+                       float *dx) {
+  const int64_t fan_in = FanIn(g);
+  const bool pointwise = IsPointwise(g);
+  Matrix scratch(fan_in, pointwise ? 0 : TileWidth(g));
+  ForEachTile(g, [&](int64_t xb, int64_t wb, int64_t yb, int64_t /*channel*/,
+                     int64_t start, int64_t count, int64_t spatial) {
+    const ConstMatrixMap weights(w + wb, g.out_per_group, fan_in,
+                                 Eigen::OuterStride<>(fan_in));
+    const ConstMatrixMap grad_out(dy + yb + start, g.out_per_group, count,
+                                  Eigen::OuterStride<>(spatial));
+    if (pointwise) {
+      MatrixMap grad_input(dx + xb + start, fan_in, count,
+                           Eigen::OuterStride<>(spatial));
+      grad_input.noalias() = weights.transpose() * grad_out;
+    } else {
+      scratch.leftCols(count).noalias() = weights.transpose() * grad_out;
+      ScatterTile(g, scratch, start, count, dx + xb);
+    }
+  });
+}
+
+void BackwardWeightGemm(const ConvGeometry &g, const float *dy, const float *x,
+                        float *dw) {
+  const int64_t fan_in = FanIn(g);
+  const bool pointwise = IsPointwise(g);
+  Matrix scratch(fan_in, pointwise ? 0 : TileWidth(g));
+  ForEachTile(g, [&](int64_t xb, int64_t wb, int64_t yb, int64_t /*channel*/,
+                     int64_t start, int64_t count, int64_t spatial) {
+    MatrixMap grad_weight(dw + wb, g.out_per_group, fan_in,
+                          Eigen::OuterStride<>(fan_in));
+    const ConstMatrixMap grad_out(dy + yb + start, g.out_per_group, count,
+                                  Eigen::OuterStride<>(spatial));
+    if (pointwise) {
+      const ConstMatrixMap input(x + xb + start, fan_in, count,
+                                 Eigen::OuterStride<>(spatial));
+      grad_weight.noalias() += grad_out * input.transpose();
+    } else {
+      PackTile(g, x + xb, start, count, &scratch);
+      grad_weight.noalias() += grad_out * scratch.leftCols(count).transpose();
+    }
+  });
+}
+
+}  // namespace
+
 std::shared_ptr<Tensor> Conv2dForward(const std::shared_ptr<Tensor> &input,
                                       const std::shared_ptr<Tensor> &weight,
                                       const std::shared_ptr<Tensor> &bias,
                                       const std::vector<int64_t> &stride,
                                       const std::vector<int64_t> &padding,
                                       int64_t groups) {
-  LOG(FATAL) << "Conv2dForward: CPU kernel is not implemented yet";
-  return nullptr;
+  const auto g = CheckGeometry(input, weight, stride, padding, groups);
+  if (bias) {
+    CheckCpuFloat(bias);
+    CHECK(bias->GetDevice() == input->GetDevice());
+    CHECK_EQ(bias->Dims().size(), 1);
+    CHECK_EQ(bias->Dims()[0], g.out_channels);
+  }
+  auto output = std::make_shared<Tensor>(g.OutputDims(), DataType::kFLOAT32,
+                                         input->GetDevice());
+  const auto *x = static_cast<const float *>(input->DataPtr());
+  const auto *w = static_cast<const float *>(weight->DataPtr());
+  const auto *b = bias ? static_cast<const float *>(bias->DataPtr()) : nullptr;
+  auto *y = static_cast<float *>(output->DataPtr());
+  if (UseGemm(g)) {
+    ForwardGemm(g, x, w, b, y);
+    return output;
+  }
+  g.ForEachOutput(
+      [&](int64_t index, int64_t n, int64_t oc, int64_t oh, int64_t ow) {
+        double sum = b ? b[oc] : 0.0;
+        g.ForEachTap(n, oc, oh, ow, [&](int64_t xi, int64_t wi) {
+          sum += static_cast<double>(x[xi]) * w[wi];
+        });
+        y[index] = static_cast<float>(sum);
+      });
+  return output;
 }
 
-// grad_input has the same shape as input.
 std::shared_ptr<Tensor> Conv2dBackwardInput(
     const std::shared_ptr<Tensor> &grad_output,
     const std::shared_ptr<Tensor> &weight, const std::shared_ptr<Tensor> &input,
     const std::vector<int64_t> &stride, const std::vector<int64_t> &padding,
     int64_t groups) {
-  LOG(FATAL) << "Conv2dBackwardInput: CPU kernel is not implemented yet";
-  return nullptr;
+  const auto g = CheckGeometry(input, weight, stride, padding, groups);
+  CheckGradOutput(grad_output, input, g);
+  auto grad_input = std::make_shared<Tensor>(input->Dims(), DataType::kFLOAT32,
+                                             input->GetDevice());
+  const auto *dy = static_cast<const float *>(grad_output->DataPtr());
+  const auto *w = static_cast<const float *>(weight->DataPtr());
+  auto *dx = static_cast<float *>(grad_input->DataPtr());
+  std::fill_n(dx, grad_input->NumElements(), 0.0f);
+  if (UseGemm(g)) {
+    BackwardInputGemm(g, dy, w, dx);
+    return grad_input;
+  }
+  g.ForEachOutput([&](int64_t index, int64_t n, int64_t oc, int64_t oh,
+                      int64_t ow) {
+    g.ForEachTap(n, oc, oh, ow,
+                 [&](int64_t xi, int64_t wi) { dx[xi] += dy[index] * w[wi]; });
+  });
+  return grad_input;
 }
 
-// grad_weight has the same shape as weight, accumulated over the batch.
 std::shared_ptr<Tensor> Conv2dBackwardWeight(
     const std::shared_ptr<Tensor> &grad_output,
     const std::shared_ptr<Tensor> &input, const std::shared_ptr<Tensor> &weight,
     const std::vector<int64_t> &stride, const std::vector<int64_t> &padding,
     int64_t groups) {
-  LOG(FATAL) << "Conv2dBackwardWeight: CPU kernel is not implemented yet";
-  return nullptr;
+  const auto g = CheckGeometry(input, weight, stride, padding, groups);
+  CheckGradOutput(grad_output, input, g);
+  auto grad_weight = std::make_shared<Tensor>(
+      weight->Dims(), DataType::kFLOAT32, weight->GetDevice());
+  const auto *dy = static_cast<const float *>(grad_output->DataPtr());
+  const auto *x = static_cast<const float *>(input->DataPtr());
+  auto *dw = static_cast<float *>(grad_weight->DataPtr());
+  if (UseGemm(g)) {
+    std::fill_n(dw, grad_weight->NumElements(), 0.0f);
+    BackwardWeightGemm(g, dy, x, dw);
+    return grad_weight;
+  }
+  std::vector<double> sums(grad_weight->NumElements(), 0.0);
+  g.ForEachOutput(
+      [&](int64_t index, int64_t n, int64_t oc, int64_t oh, int64_t ow) {
+        g.ForEachTap(n, oc, oh, ow, [&](int64_t xi, int64_t wi) {
+          sums[wi] += static_cast<double>(dy[index]) * x[xi];
+        });
+      });
+  std::copy(sums.begin(), sums.end(), dw);
+  return grad_weight;
 }
 
-// grad_bias[out_channels] = sum over (N, H_out, W_out) of grad_output.
 std::shared_ptr<Tensor> Conv2dBackwardBias(
     const std::shared_ptr<Tensor> &grad_output) {
-  LOG(FATAL) << "Conv2dBackwardBias: CPU kernel is not implemented yet";
-  return nullptr;
+  CheckCpuFloat(grad_output);
+  const auto &dims = grad_output->Dims();
+  CHECK_EQ(dims.size(), 4);
+  auto grad_bias =
+      std::make_shared<Tensor>(std::vector<int64_t>{dims[1]},
+                               DataType::kFLOAT32, grad_output->GetDevice());
+  const auto *dy = static_cast<const float *>(grad_output->DataPtr());
+  auto *db = static_cast<float *>(grad_bias->DataPtr());
+  const int64_t area = dims[2] * dims[3];
+  for (int64_t c = 0; c < dims[1]; ++c) {
+    double sum = 0.0;
+    for (int64_t n = 0; n < dims[0]; ++n) {
+      const int64_t offset = (n * dims[1] + c) * area;
+      for (int64_t i = 0; i < area; ++i) {
+        sum += dy[offset + i];
+      }
+    }
+    db[c] = static_cast<float>(sum);
+  }
+  return grad_bias;
 }
 }  // namespace infini_train::kernels::cpu
 

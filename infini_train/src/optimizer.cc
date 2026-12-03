@@ -2,6 +2,7 @@
 
 #include <stddef.h>
 
+#include <cmath>
 #include <ostream>
 #include <string>
 #include <unordered_map>
@@ -9,6 +10,7 @@
 
 #include "glog/logging.h"
 
+#include "infini_train/include/autograd/grad_mode.h"
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
@@ -78,15 +80,41 @@ void Optimizer::set_initial_learning_rate(float lr) {
 
 namespace optimizers {
 
-SGD::SGD(const std::vector<std::shared_ptr<Tensor>> &params,
-         float learning_rate)
-    : Optimizer(params, learning_rate) {}
+namespace {
+void CheckSGDOptions(float momentum, float weight_decay) {
+  CHECK(std::isfinite(momentum) && momentum >= 0.0f && momentum < 1.0f);
+  CHECK(std::isfinite(weight_decay) && weight_decay >= 0.0f);
+}
+}  // namespace
 
-SGD::SGD(const NamedParameterList &named_params, float learning_rate)
-    : Optimizer(named_params, learning_rate) {}
+SGD::SGD(const std::vector<std::shared_ptr<Tensor>> &params,
+         float learning_rate, float momentum, float weight_decay)
+    : Optimizer(params, learning_rate),
+      momentum_(momentum),
+      weight_decay_(weight_decay),
+      momentum_buffers_(params_.size()) {
+  CheckSGDOptions(momentum_, weight_decay_);
+}
+
+SGD::SGD(const NamedParameterList &named_params, float learning_rate,
+         float momentum, float weight_decay)
+    : Optimizer(named_params, learning_rate),
+      momentum_(momentum),
+      weight_decay_(weight_decay),
+      momentum_buffers_(params_.size()) {
+  CheckSGDOptions(momentum_, weight_decay_);
+}
+
+std::string SGD::MomentumKey(size_t index) const {
+  const auto name = parameter_names_.empty() ? std::to_string(index)
+                                             : parameter_names_[index];
+  return std::string(kSGDMomentumPrefix) + name;
+}
 
 void SGD::Step() {
-  for (auto param : params_) {
+  const autograd::NoGradGuard no_grad;
+  for (size_t i = 0; i < params_.size(); ++i) {
+    const auto &param = params_[i];
     if (!param->grad()) {
       LOG(INFO) << "Skipping param with null grad.";
       continue;
@@ -95,8 +123,64 @@ void SGD::Step() {
     core::DeviceGuard guard(device);
     auto kernel =
         Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
-    kernel.Call<void>(param->grad(), -learning_rate_, param);
+    auto direction = param->grad();
+
+    if (weight_decay_ != 0.0f) {
+      direction = direction + weight_decay_ * param;
+    }
+    if (momentum_ != 0.0f) {
+      auto &buffer = momentum_buffers_[i];
+      if (!buffer) {
+        // The first buffer is the effective gradient, not an alias to grad.
+        buffer =
+            std::make_shared<Tensor>(param->Dims(), param->Dtype(), device);
+        buffer->CopyFrom(direction);
+      } else {
+        buffer = momentum_ * buffer;
+        kernel.Call<void>(direction, 1.0f, buffer);
+      }
+      direction = buffer;
+    }
+    kernel.Call<void>(direction, -learning_rate_, param);
   }
+}
+
+std::unordered_map<std::string, std::shared_ptr<Tensor>> SGD::StateDict()
+    const {
+  std::unordered_map<std::string, std::shared_ptr<Tensor>> state;
+  for (size_t i = 0; i < momentum_buffers_.size(); ++i) {
+    if (momentum_buffers_[i]) {
+      CHECK(state.emplace(MomentumKey(i), momentum_buffers_[i]).second)
+          << "Duplicate SGD momentum state key: " << MomentumKey(i);
+    }
+  }
+  return state;
+}
+
+void SGD::LoadStateDict(
+    const std::unordered_map<std::string, std::shared_ptr<Tensor>> &state) {
+  CHECK(momentum_ != 0.0f || state.empty())
+      << "Cannot load momentum buffers into SGD without momentum";
+  std::vector<std::shared_ptr<Tensor>> restored(params_.size());
+  size_t loaded = 0;
+  for (size_t i = 0; i < params_.size(); ++i) {
+    const auto it = state.find(MomentumKey(i));
+    if (it == state.end()) {
+      continue;
+    }
+    const auto &param = params_[i];
+    const auto &source = it->second;
+    CHECK(source != nullptr);
+    CHECK(source->Dims() == param->Dims()) << it->first;
+    CHECK(source->Dtype() == param->Dtype()) << it->first;
+    core::DeviceGuard guard(param->GetDevice());
+    restored[i] = std::make_shared<Tensor>(param->Dims(), param->Dtype(),
+                                           param->GetDevice());
+    restored[i]->CopyFrom(source);
+    ++loaded;
+  }
+  CHECK_EQ(loaded, state.size()) << "Unexpected SGD optimizer state key";
+  momentum_buffers_ = std::move(restored);
 }
 
 OptimizerCreator SGD::Create(float learning_rate) {

@@ -240,6 +240,20 @@ add_executable(mnist
 )
 link_infini_train_exe(mnist)
 
+add_executable(cifar10_resnet18_smoke
+  example/cifar10/resnet18_smoke.cc
+  example/cifar10/resnet18.cc
+)
+link_infini_train_exe(cifar10_resnet18_smoke)
+
+add_executable(cifar10_resnet18_cpu
+  example/cifar10/train_cpu.cc
+  example/cifar10/training_checkpoint.cc
+  example/cifar10/dataset.cc
+  example/cifar10/resnet18.cc
+)
+link_infini_train_exe(cifar10_resnet18_cpu)
+
 add_executable(gpt2
   example/gpt2/main.cc
   example/common/tiny_shakespeare_dataset.cc

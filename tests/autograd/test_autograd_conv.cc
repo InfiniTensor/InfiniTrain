@@ -1,0 +1,228 @@
+#include <cstdint>
+#include <memory>
+#include <vector>
+
+#include "gtest/gtest.h"
+
+#include "infini_train/include/autograd/conv.h"
+#include "infini_train/include/datatype.h"
+#include "infini_train/include/device.h"
+#include "infini_train/include/optimizer.h"
+#include "infini_train/include/tensor.h"
+
+#include "tests/common/test_utils.h"
+
+using namespace infini_train;
+
+namespace {
+// Reference values were exported with PyTorch 2.8 CPU FP32:
+// make inputs as ((arange(n) * multiplier + shift) % 17 - 8) / 8,
+// call torch.nn.functional.conv2d, backward(dy), then SGD(lr=0.125).
+std::shared_ptr<Tensor> MakeTensor(const std::vector<int64_t> &dims,
+                                   int multiplier, int shift,
+                                   bool requires_grad = true) {
+  int64_t count = 1;
+  for (auto dim : dims) {
+    count *= dim;
+  }
+  std::vector<float> values(count);
+  for (int64_t i = 0; i < count; ++i) {
+    values[i] = ((i * multiplier + shift) % 17 - 8) / 8.0f;
+  }
+  auto tensor = std::make_shared<Tensor>(values.data(), dims,
+                                         DataType::kFLOAT32, Device());
+  if (requires_grad) {
+    tensor->RequiresGrad();
+  }
+  return tensor;
+}
+
+void ExpectReference(const std::vector<int64_t> &x_shape,
+                     const std::vector<int64_t> &w_shape,
+                     const std::vector<int64_t> &stride,
+                     const std::vector<int64_t> &padding, int64_t groups,
+                     bool use_bias, const std::vector<int64_t> &output_shape,
+                     const std::vector<float> &expected_y,
+                     const std::vector<float> &expected_dx,
+                     const std::vector<float> &expected_dw,
+                     const std::vector<float> &expected_db,
+                     const std::vector<float> &expected_w_after,
+                     const std::vector<float> &expected_b_after) {
+  auto x = MakeTensor(x_shape, 5, 3);
+  auto w = MakeTensor(w_shape, 7, 2);
+  std::vector<std::shared_ptr<Tensor>> inputs{x, w};
+  std::vector<std::shared_ptr<Tensor>> params{w};
+  if (use_bias) {
+    auto b = MakeTensor({w_shape[0]}, 3, 4);
+    inputs.push_back(b);
+    params.push_back(b);
+  }
+  auto fn = std::make_shared<autograd::Conv2d>(stride, padding, groups);
+  auto outputs = fn->Apply(inputs);
+  ASSERT_EQ(outputs.size(), 1u);
+  const auto &y = outputs[0];
+  ASSERT_EQ(y->Dims(), output_shape);
+  test::ExpectTensorNear(y, expected_y, 1e-5f);
+  y->Backward(MakeTensor(output_shape, 11, 1, false));
+  ASSERT_NE(x->grad(), nullptr);
+  ASSERT_NE(w->grad(), nullptr);
+  test::ExpectTensorNear(x->grad(), expected_dx, 1e-5f);
+  test::ExpectTensorNear(w->grad(), expected_dw, 1e-5f);
+  if (use_bias) {
+    ASSERT_NE(inputs[2]->grad(), nullptr);
+    test::ExpectTensorNear(inputs[2]->grad(), expected_db, 1e-5f);
+  }
+  optimizers::SGD optimizer(params, 0.125f);
+  optimizer.Step();
+  test::ExpectTensorNear(w, expected_w_after, 1e-5f);
+  if (use_bias) {
+    test::ExpectTensorNear(inputs[2], expected_b_after, 1e-5f);
+  }
+}
+}  // namespace
+
+class AutogradConv2dTest : public test::InfiniTrainTest {};
+
+TEST_P(AutogradConv2dTest, PointwiseWithBias) {
+  ONLY_CPU();
+  ExpectReference(
+      {2, 2, 1, 2}, {2, 2, 1, 1}, {1, 1}, {0, 0}, 1, true, {2, 2, 1, 2},
+      {0.046875, -0.609375, -0.90625, 0.09375, -0.1875, -0.84375, -0.625,
+       0.375},
+      {0.40625, -1.375, -0.046875, 0.3125, 0.71875, 0.53125, -0.203125,
+       -0.109375},
+      {0.3125, -0.421875, 0, 1.59375}, {-0.375, 0},
+      {-0.7890625, 0.17773438, 1, -0.44921875}, {-0.453125, -0.125});
+}
+
+TEST_P(AutogradConv2dTest, GroupedStridedPadded) {
+  ONLY_CPU();
+  ExpectReference(
+      {1, 4, 3, 3}, {4, 2, 2, 2}, {2, 1}, {1, 0}, 2, false, {1, 4, 2, 2},
+      {0.3125, -0.21875, 1.875, 0.15625, 1.25, -0.375, -1.3125, 2.484375,
+       1.0625, -0.59375, -1.03125, 0.84375, -0.421875, 1.34375, -0.828125,
+       -1.140625},
+      {-1.0625,   1.046875,  -0.265625, 0.0625,    1.4375,    0.0625,
+       -0.75,     -0.6875,   0.34375,   0.109375,  0.53125,   -0.359375,
+       -1.03125,  -0.6875,   0.625,     0.8125,    -0.15625,  0.90625,
+       0.5,       -0.765625, 0.875,     0.8125,    -0.9375,   0.390625,
+       -0.546875, 0.890625,  -0.9375,   0.3125,    -0.015625, 0.21875,
+       -0.3125,   1.125,     -0.9375,   -0.078125, -0.234375, 0.390625},
+      {0.46875,   -0.3125,  0.796875,  0.3125,    0.875,     0.625,    -1.96875,
+       1,         -0.9375,  -0.15625,  0.640625,  -0.703125, 0.25,     -1.09375,
+       1.03125,   0.484375, -0.265625, -0.578125, 0.40625,   -1.53125, 0.109375,
+       -0.203125, 0.765625, 0.421875,  0.421875,  0.34375,   0.453125, 0.84375,
+       0.515625,  0.4375,   -1.609375, 0.375},
+      {}, {-0.80859375, 0.1640625,  0.90039062,  -0.2890625, 0.515625,
+           -0.703125,   0.49609375, -1.125,      -0.0078125, 0.76953125,
+           -0.58007812, 0.46289062, -0.90625,    0.13671875, 0.74609375,
+           -0.43554688, 0.53320312, -0.67773438, 0.07421875, 1.19140625,
+           -0.26367188, 0.65039062, -0.72070312, 0.19726562, -1.05273438,
+           -0.16796875, 0.69335938, -0.60546875, 0.31054688, -0.9296875,
+           0.20117188,  0.828125},
+      {});
+}
+
+TEST_P(AutogradConv2dTest, DepthwiseMultiplierTwo) {
+  ONLY_CPU();
+  ExpectReference(
+      {1, 2, 2, 3}, {4, 1, 2, 2}, {1, 2}, {0, 1}, 2, true, {1, 4, 1, 2},
+      {-0.359375, -0.765625, 1.140625, -0.953125, 1.28125, 0.734375, 0.34375,
+       0.453125},
+      {0.046875, -1, 0.6875, 0.46875, 0.25, 0.875, 0.28125, -0.171875, -0.28125,
+       -0.234375, 0.40625, -0.234375},
+      {0, 0.859375, -0.125, 0.953125, 0, -0.46875, 0.25, -0.15625, 0.1875,
+       0.328125, 0.28125, 0.328125, -0.125, 1.03125, -0.1875, 0.71875},
+      {-0.375, -1.25, 0, 1.25},
+      {-0.75, 0.01757812, 1.015625, -0.36914062, 0.625, -0.56640625, 0.21875,
+       -0.98046875, -0.1484375, 0.70898438, -0.53515625, 0.33398438, -0.859375,
+       -0.12890625, 0.8984375, -0.46484375},
+      {-0.453125, 0.03125, 0.25, 0.46875});
+}
+
+TEST_P(AutogradConv2dTest, FrozenInputsPreserveGradientSlots) {
+  ONLY_CPU();
+  const std::vector<int64_t> stride{1, 1};
+  const std::vector<int64_t> padding{0, 0};
+  auto x = MakeTensor({1, 1, 2, 2}, 5, 3, false);
+  auto w = MakeTensor({1, 1, 1, 1}, 7, 2);
+  auto b = MakeTensor({1}, 3, 4, false);
+  auto fn = std::make_shared<autograd::Conv2d>(stride, padding, 1);
+  const auto outputs = fn->Apply({x, w, b});
+  auto grads = fn->Backward({MakeTensor(outputs[0]->Dims(), 11, 1, false)});
+  ASSERT_EQ(grads.size(), 3u);
+  EXPECT_EQ(grads[0], nullptr);
+  EXPECT_NE(grads[1], nullptr);
+  EXPECT_EQ(grads[2], nullptr);
+}
+
+TEST_P(AutogradConv2dTest, TiledGroupedConvCoversPaddingAndTail) {
+  ONLY_CPU();
+  // Two groups, stride two on width and 153 positions: the fast path
+  // must handle both a partial final tile and padded boundary positions.
+  std::vector<float> x_values(16 * 9 * 33);
+  for (int64_t c = 0; c < 16; ++c) {
+    for (int64_t i = 0; i < 9 * 33; ++i) {
+      x_values[c * 9 * 33 + i] = static_cast<float>(c + 1);
+    }
+  }
+  const std::vector<float> w_values(16 * 8 * 3 * 3, 0.125f);
+  auto x = std::make_shared<Tensor>(x_values.data(),
+                                    std::vector<int64_t>{1, 16, 9, 33},
+                                    DataType::kFLOAT32, Device())
+               ->RequiresGrad();
+  auto w = std::make_shared<Tensor>(w_values.data(),
+                                    std::vector<int64_t>{16, 8, 3, 3},
+                                    DataType::kFLOAT32, Device())
+               ->RequiresGrad();
+  const std::vector<int64_t> stride{1, 2};
+  const std::vector<int64_t> padding{1, 1};
+  auto fn = std::make_shared<autograd::Conv2d>(stride, padding, 2);
+  auto y = fn->Apply({x, w})[0];
+  const std::vector<int64_t> dims{1, 16, 9, 17};
+  ASSERT_EQ(y->Dims(), dims);
+
+  std::vector<float> expected_y;
+  for (int64_t c = 0; c < 16; ++c) {
+    const float sum = c < 8 ? 36.0f : 100.0f;
+    for (int64_t h = 0; h < 9; ++h) {
+      for (int64_t col = 0; col < 17; ++col) {
+        const int nh = h == 0 || h == 8 ? 2 : 3;
+        const int nw = col == 0 || col == 16 ? 2 : 3;
+        expected_y.push_back(sum * nh * nw * 0.125f);
+      }
+    }
+  }
+  test::ExpectTensorNear(y, expected_y, 1e-5f);
+  const std::vector<float> ones(expected_y.size(), 1.0f);
+  y->Backward(std::make_shared<Tensor>(ones.data(), dims, DataType::kFLOAT32,
+                                       Device()));
+  std::vector<float> expected_dx;
+  for (int64_t c = 0; c < 16; ++c) {
+    for (int64_t h = 0; h < 9; ++h) {
+      for (int64_t col = 0; col < 33; ++col) {
+        const int nh = h == 0 || h == 8 ? 2 : 3;
+        const int nw = col % 2 == 0 ? 1 : 2;
+        expected_dx.push_back(static_cast<float>(nh * nw));
+      }
+    }
+  }
+  test::ExpectTensorNear(x->grad(), expected_dx, 1e-5f);
+
+  std::vector<float> expected_dw;
+  for (int64_t oc = 0; oc < 16; ++oc) {
+    for (int64_t ic = 0; ic < 8; ++ic) {
+      const int64_t input_value = oc < 8 ? ic + 1 : ic + 9;
+      for (int64_t kh = 0; kh < 3; ++kh) {
+        for (int64_t kw = 0; kw < 3; ++kw) {
+          const int nh = kh == 1 ? 9 : 8;
+          const int nw = kw == 1 ? 17 : 16;
+          expected_dw.push_back(static_cast<float>(input_value * nh * nw));
+        }
+      }
+    }
+  }
+  test::ExpectTensorNear(w->grad(), expected_dw, 1e-5f);
+}
+
+INFINI_TRAIN_REGISTER_TEST(AutogradConv2dTest);
