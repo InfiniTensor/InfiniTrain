@@ -207,21 +207,17 @@ std::vector<std::shared_ptr<infini_train::Tensor>> CausalSelfAttention::Forward(
   if (use_context_parallel && !mask) {
     mask = parallel::MakeCausalMaskAlongCPRegionFunc(T, x[0]->GetDevice());
   }
-  // NOTE(zbl): torch script uses torch.split({...}, dim) to split tensors into
-  // sub-tensors in different sizes
-  //            use Slice() to work around here
   const int64_t q_size_local = H_local * D;
   const int64_t kv_size_local = KV_local * D;
-  // -> Split into q, k, v
+  // -> Split into q, k, v using zero-copy vector-sizes Split
+  auto qkv_chunks = qkv->Split(
+      std::vector<int64_t>{q_size_local, kv_size_local, kv_size_local}, 2);
   // q: (B, T, H_local, D)
-  auto q = qkv->Slice(2, 0, q_size_local)->View({B, T, H_local, D});
+  auto q = qkv_chunks[0]->View({B, T, H_local, D});
   // k: (B, T, KV_local, D)
-  auto k = qkv->Slice(2, q_size_local, q_size_local + kv_size_local)
-               ->View({B, T, KV_local, D});
+  auto k = qkv_chunks[1]->View({B, T, KV_local, D});
   // v: (B, T, KV_local, D)
-  auto v = qkv->Slice(2, q_size_local + kv_size_local,
-                      q_size_local + 2 * kv_size_local)
-               ->View({B, T, KV_local, D});
+  auto v = qkv_chunks[2]->View({B, T, KV_local, D});
   if (config_.qk_layernorm) {
     auto q_shape = q->Dims();
     q = (*modules_[kQNormLayerName])({q->View({B * T * H_local, D})})[0]->View(

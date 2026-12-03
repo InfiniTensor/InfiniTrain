@@ -61,7 +61,8 @@ ApplyRotaryEmbedding(const std::shared_ptr<Tensor> &xq,
     if (rotary_interleaved) {
       return std::make_pair(x->Slice(-1, 0, dim, 2), x->Slice(-1, 1, dim, 2));
     }
-    return std::make_pair(x->Slice(-1, 0, dim / 2), x->Slice(-1, dim / 2, dim));
+    auto chunks = x->Chunk(2, -1);
+    return std::make_pair(chunks[0], chunks[1]);
   };
 
   auto rotate = [&](const std::shared_ptr<Tensor> &x) {
