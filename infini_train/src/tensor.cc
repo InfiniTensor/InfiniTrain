@@ -334,9 +334,9 @@ void Tensor::Fill(Scalar value) {
         .detail = "PrivateUse1 Fill materialized via temporary buffer + "
                   "strided copy",
     });
-    Tensor tmp(Dims(), Dtype(), device);
-    tmp.Fill(value);
-    CopyFrom(tmp);
+    auto tmp = std::make_shared<Tensor>(Dims(), Dtype(), device);
+    tmp->Fill(value);
+    CopyFrom(*tmp);
     return;
   }
   if (!IsContiguous()) {
