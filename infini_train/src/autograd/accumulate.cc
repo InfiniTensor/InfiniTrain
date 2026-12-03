@@ -70,6 +70,9 @@ std::vector<std::shared_ptr<Tensor>> AccumulateGrad::Backward(
     } else if (grad_output.use_count() == 1 &&
                grad_output->HasUniqueStorage() && grad_output->IsContiguous()) {
       tensor_->set_grad(grad_output);
+    } else if (!grad_output->IsContiguous() &&
+               grad_output->GetDevice() == device) {
+      tensor_->set_grad(stride::Copy(*grad_output));
     } else {
       auto new_grad = std::make_shared<Tensor>(grad_output->Dims(),
                                                grad_output->Dtype(), device);

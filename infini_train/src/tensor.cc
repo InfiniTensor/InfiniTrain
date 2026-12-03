@@ -143,6 +143,7 @@ void Tensor::SetData(const Tensor &tensor, size_t offset, bool preserve_data) {
   offset_ = tensor.offset_ + offset;
   empty_storage_offset_ = -1;
   strides_ = ComputeStrides(dims_);
+  contiguous_ = true;
   ++buffer_->version;
 }
 
@@ -205,6 +206,17 @@ std::shared_ptr<Tensor> Tensor::AsStrided(const std::vector<int64_t> &sizes,
   view->dims_ = sizes;
   view->strides_ = strides;
   view->num_elements_ = count;
+  if (count) {
+    int64_t expected = 1;
+    for (size_t axis = sizes.size(); axis-- > 0;) {
+      if (sizes[axis] == 1) continue;
+      if (strides[axis] != expected) {
+        view->contiguous_ = false;
+        break;
+      }
+      expected *= sizes[axis];
+    }
+  }
   view->dtype_ = dtype_;
   view->sequence_parallel_ = sequence_parallel_;
   view->is_expert_parallel_ = is_expert_parallel_;
@@ -323,6 +335,14 @@ void Tensor::CopyFrom(const Tensor &src) {
                         << utils::DimsToString(dims_)
                         << " strides=" << utils::DimsToString(strides_);
   if (!src.IsContiguous()) {
+    const auto device = GetDevice();
+    if (device == src.GetDevice() && buffer_ != src.buffer_ &&
+        Dispatcher::Instance().HasKernel({device.type(), "StridedCopyInto"})) {
+      Dispatcher::Instance()
+          .GetKernel({device.type(), "StridedCopyInto"})
+          .Call<void>(src.Detach(), Detach());
+      return;
+    }
     auto packed = stride::Copy(src);
     CopyFrom(*packed);
     if (!GetDevice().IsCPU()) {
@@ -699,16 +719,7 @@ std::shared_ptr<Tensor> Tensor::Contiguous() {
   return View(dims_);
 }
 
-bool Tensor::IsContiguous() const {
-  if (!num_elements_) return true;
-  int64_t expected = 1;
-  for (size_t dim = dims_.size(); dim-- > 0;) {
-    if (dims_[dim] == 1) continue;
-    if (strides_[dim] != expected) return false;
-    expected *= dims_[dim];
-  }
-  return true;
-}
+bool Tensor::IsContiguous() const { return contiguous_; }
 
 std::shared_ptr<Tensor> Tensor::Flatten(int64_t start, int64_t end) {
   const int64_t ndim = dims_.size();

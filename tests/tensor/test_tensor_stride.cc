@@ -55,6 +55,10 @@ TEST_P(TensorStrideTest, ConstructorsAndSetData) {
   EXPECT_TRUE(destination.IsContiguous());
   EXPECT_EQ(destination.Strides(), slice.Strides());
   EXPECT_EQ(destination.StorageOffset(), 2);
+  auto transposed = storage.AsStrided({3, 2}, {1, 3}, 0);
+  ASSERT_FALSE(transposed->IsContiguous());
+  transposed->SetData(storage, 0);
+  EXPECT_TRUE(transposed->IsContiguous());
   Tensor scalar({}, DataType::kINT64, GetDevice());
   EXPECT_TRUE(scalar.IsContiguous());
   EXPECT_TRUE(scalar.Strides().empty());
@@ -94,6 +98,11 @@ TEST_P(TensorStrideTest, LeafGradientDoesNotAdoptSharedStorage) {
   accumulate.Backward({storage.AsStrided({2}, {1}, 0)});
   ExpectTensorFloatEqual(leaf->grad(), {6, 6});
   ExpectTensorFloatEqual(storage.Detach(), {3, 3});
+  leaf->ZeroGrad(true);
+  accumulate.Backward({storage.AsStrided({2}, {0}, 1)});
+  ASSERT_TRUE(leaf->grad()->IsContiguous());
+  EXPECT_FALSE(leaf->grad()->SharesStorage(storage));
+  ExpectTensorFloatEqual(leaf->grad(), {3, 3});
 }
 
 TEST_P(TensorStrideTest, Layouts) {

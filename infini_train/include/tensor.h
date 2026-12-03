@@ -262,6 +262,7 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   int64_t empty_storage_offset_ = -1;
   std::vector<int64_t> dims_;
   std::vector<int64_t> strides_;
+  bool contiguous_ = true;
   size_t num_elements_ = 0;
   DataType dtype_ = DataType::kFLOAT32;
 
