@@ -1,0 +1,105 @@
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "gtest/gtest.h"
+
+#include "infini_train/include/datatype.h"
+#include "infini_train/include/device.h"
+#include "infini_train/include/optimizer.h"
+#include "infini_train/include/tensor.h"
+
+#include "tests/common/test_utils.h"
+
+using namespace infini_train;
+
+class SGDMomentumWeightDecayTest : public test::InfiniTrainTest {};
+
+TEST_P(SGDMomentumWeightDecayTest, MatchesPyTorchFormulaMultiStep) {
+  // Single scalar parameter w0 = 2.0, constant grad g = 0.5,
+  // lr = 0.1, momentum = 0.9, weight_decay = 0.01.
+  // Step 1: d_p = 0.5 + 0.01 * 2.0 = 0.52; buf1 = 0.52; w1 = 2.0 - 0.1 * 0.52 =
+  // 1.948 Step 2: d_p = 0.5 + 0.01 * 1.948 = 0.51948; buf2 = 0.9 * 0.52 +
+  // 0.51948 = 0.98748;
+  //         w2 = 1.948 - 0.1 * 0.98748 = 1.849252
+  auto param = std::make_shared<Tensor>(std::vector<int64_t>{4},
+                                        DataType::kFLOAT32, GetDevice());
+  param->set_requires_grad(true);
+  param->Fill(2.0f);
+
+  auto grad = std::make_shared<Tensor>(std::vector<int64_t>{4},
+                                       DataType::kFLOAT32, GetDevice());
+  grad->Fill(0.5f);
+
+  optimizers::SGD opt(NamedParameterList{{"w", param}}, /*learning_rate=*/0.1f,
+                      /*momentum=*/0.9f, /*weight_decay=*/0.01f);
+
+  param->set_grad(grad);
+  opt.Step();
+  test::ExpectTensorNear(param, 1.948f, 1e-5f);
+
+  param->set_grad(grad);
+  opt.Step();
+  test::ExpectTensorNear(param, 1.849252f, 1e-5f);
+
+  const auto state = opt.StateDict();
+  ASSERT_TRUE(state.contains("sgd.momentum_buffer.w"));
+  ASSERT_TRUE(state.contains("sgd.t"));
+  test::ExpectTensorNear(state.at("sgd.momentum_buffer.w"), 0.98748f, 1e-5f);
+  const Tensor t_cpu = state.at("sgd.t")->To(Device());
+  EXPECT_EQ(*static_cast<const int64_t *>(t_cpu.DataPtr()), 2);
+}
+
+TEST_P(SGDMomentumWeightDecayTest, StateDictRoundTripMatchesUninterruptedRun) {
+  auto make_param = [&](float init) {
+    auto p = std::make_shared<Tensor>(std::vector<int64_t>{8},
+                                      DataType::kFLOAT32, GetDevice());
+    p->set_requires_grad(true);
+    p->Fill(init);
+    return p;
+  };
+  auto make_grad = [&](float val) {
+    auto g = std::make_shared<Tensor>(std::vector<int64_t>{8},
+                                      DataType::kFLOAT32, GetDevice());
+    g->Fill(val);
+    return g;
+  };
+
+  auto p_ref = make_param(1.5f);
+  auto p_resumed = make_param(1.5f);
+
+  optimizers::SGD opt_ref(NamedParameterList{{"layer.weight", p_ref}}, 0.1f,
+                          0.9f, 5e-4f);
+  optimizers::SGD opt_part1(NamedParameterList{{"layer.weight", p_resumed}},
+                            0.1f, 0.9f, 5e-4f);
+
+  for (int step = 0; step < 2; ++step) {
+    auto g = make_grad(0.25f * static_cast<float>(step + 1));
+    p_ref->set_grad(g);
+    opt_ref.Step();
+
+    p_resumed->set_grad(g);
+    opt_part1.Step();
+  }
+
+  const auto saved_state = opt_part1.StateDict();
+  optimizers::SGD opt_part2(NamedParameterList{{"layer.weight", p_resumed}},
+                            0.1f, 0.9f, 5e-4f);
+  opt_part2.LoadStateDict(saved_state);
+
+  auto g3 = make_grad(-0.4f);
+  p_ref->set_grad(g3);
+  opt_ref.Step();
+
+  p_resumed->set_grad(g3);
+  opt_part2.Step();
+
+  const Tensor ref_cpu = p_ref->To(Device());
+  const float *ref_ptr = static_cast<const float *>(ref_cpu.DataPtr());
+  std::vector<float> expected(ref_ptr, ref_ptr + ref_cpu.NumElements());
+  test::ExpectTensorNear(p_resumed, expected, 1e-6f);
+}
+
+INFINI_TRAIN_REGISTER_TEST(SGDMomentumWeightDecayTest);
