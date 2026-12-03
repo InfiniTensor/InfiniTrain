@@ -430,11 +430,19 @@ void Module::To(Device device) {
 void Module::To(DataType dtype) {
   std::unordered_map<std::string, std::shared_ptr<Tensor>> new_parameters;
   std::unordered_map<std::string, std::shared_ptr<Tensor>> new_buffers;
+  // torch.nn.Module.to(dtype) only casts floating point tensors. Integer
+  // buffers such as BatchNorm2d.num_batches_tracked must keep their dtype,
+  // otherwise the StateDict contract with PyTorch breaks.
   for (auto &[name, param] : parameters_) {
-    new_parameters.emplace(name, std::make_shared<Tensor>(param->To(dtype)));
+    new_parameters.emplace(name,
+                           IsFloatingPointDType(param->Dtype())
+                               ? std::make_shared<Tensor>(param->To(dtype))
+                               : param);
   }
   for (auto &[name, buffer] : buffers_) {
-    new_buffers.emplace(name, std::make_shared<Tensor>(buffer->To(dtype)));
+    new_buffers.emplace(name, IsFloatingPointDType(buffer->Dtype())
+                                  ? std::make_shared<Tensor>(buffer->To(dtype))
+                                  : buffer);
   }
   parameters_ = std::move(new_parameters);
   buffers_ = std::move(new_buffers);
@@ -450,6 +458,17 @@ void Module::Apply(std::function<void(Module *)> fn) {
   }
   fn(this);
 }
+
+void Module::Train(bool mode) {
+  training_ = mode;
+  for (auto &[_, module] : modules_) {
+    module->Train(mode);
+  }
+}
+
+void Module::Eval() { Train(false); }
+
+bool Module::is_training() const { return training_; }
 
 std::shared_ptr<Module> Module::ReplicateForDataParallel(int device_idx) const {
   // TODO(dcj): use device_idx later
