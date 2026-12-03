@@ -1,12 +1,16 @@
 #include "infini_train/include/autograd/linear.h"
 
 #include <ostream>
+#include <string>
 
 #include "glog/logging.h"
 
+#include "infini_train/include/core/privateuse1_backend.h"
+#include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
+#include "infini_train/include/tensor_layout.h"
 
 namespace infini_train::autograd {
 namespace linear {
@@ -14,6 +18,15 @@ std::shared_ptr<Tensor> Forward(const std::shared_ptr<Tensor> &input,
                                 const std::shared_ptr<Tensor> &weight,
                                 bool transpose,
                                 const std::shared_ptr<Tensor> &bias) {
+  if (!weight->IsContiguous() && weight->Dims().size() == 2) {
+    auto physical = layout::Transpose(*weight, 0, 1);
+    if (physical->IsContiguous()) {
+      layout::Report("Linear", *weight, "direct transposed weight");
+      return Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+          {input->GetDevice().type(), "LinearForward"}, input, physical,
+          !transpose, bias);
+    }
+  }
   return Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
       {input->GetDevice().type(), "LinearForward"}, input, weight, transpose,
       bias);
@@ -97,13 +110,26 @@ std::vector<std::shared_ptr<Tensor>> Linear::Backward(
   std::shared_ptr<Tensor> grad_weight = nullptr;
   std::shared_ptr<Tensor> grad_bias = nullptr;
 
+  // Both MACA GEMMs consume BF16, while bias reduction reads the original
+  // gradient. Share the conversion only when both GEMMs will use it.
+  auto gemm_grad = grad_output;
+  if (need_grad_input && need_grad_weight &&
+      grad_output->Dtype() == DataType::kFLOAT32 &&
+      input->Dtype() == DataType::kBFLOAT16 &&
+      weight->Dtype() == input->Dtype() &&
+      grad_output->GetDevice().type() == Device::DeviceType::kPrivateUse1 &&
+      core::GetPrivateUse1BackendName() == "maca") {
+    gemm_grad =
+        std::make_shared<Tensor>(grad_output->CastValues(input->Dtype()));
+  }
+
   if (need_grad_input) {
     grad_input =
-        linear::BackwardInput(weight, grad_output, /*transpose=*/true,
+        linear::BackwardInput(weight, gemm_grad, /*transpose=*/true,
                               in_features_, out_features_, input_dims_);
   }
   if (need_grad_weight) {
-    grad_weight = linear::BackwardWeight(input, grad_output, /*transpose=*/true,
+    grad_weight = linear::BackwardWeight(input, gemm_grad, /*transpose=*/true,
                                          in_features_, out_features_);
   }
   if (need_grad_bias) {

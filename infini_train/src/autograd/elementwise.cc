@@ -1,20 +1,63 @@
 #include "infini_train/include/autograd/elementwise.h"
 
+#include <stddef.h>
+
+#include <algorithm>
 #include <ostream>
 #include <utility>
 
 #include "glog/logging.h"
 
+#include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/strided_kernel.h"
 #include "infini_train/include/tensor.h"
+#include "infini_train/include/tensor_layout.h"
 
 namespace infini_train::autograd {
+namespace {
+// The existing elementwise backend accepts a right-hand operand broadcast to
+// the left-hand shape. Preserve that contract when either operand is a view.
+std::shared_ptr<Tensor> TryPointwise(const Tensor &a, const Tensor &b,
+                                     layout::Pointwise op) {
+  if (a.IsContiguous() && b.IsContiguous()) return nullptr;
+  const auto device = a.GetDevice();
+  const auto rank = a.Dims().size();
+  if (b.GetDevice() != device || a.Dtype() != b.Dtype() ||
+      !IsFloatingPointDType(a.Dtype()) || rank > layout::kDeviceLayoutRank ||
+      b.Dims().size() > rank ||
+      !Dispatcher::Instance().HasKernel({device.type(), "PointwiseStrided"}))
+    return nullptr;
+  layout::IndexMap map{};
+  map.rank = static_cast<int>(rank);
+  map.count = a.NumElements();
+  std::copy(a.Dims().begin(), a.Dims().end(), map.size);
+  std::copy(a.Strides().begin(), a.Strides().end(), map.left);
+  const auto leading = rank - b.Dims().size();
+  for (size_t j = 0; j < b.Dims().size(); ++j) {
+    if (b.Dims()[j] == 1) continue;
+    if (b.Dims()[j] != a.Dims()[leading + j]) return nullptr;
+    map.right[leading + j] = b.Strides()[j];
+  }
+  auto out = std::make_shared<Tensor>(a.Dims(), a.Dtype(), device);
+  if (map.count)
+    Dispatcher::Instance().Call<void>({device.type(), "PointwiseStrided"},
+                                      device, a.Dtype(), map, op, a.DataPtr(),
+                                      b.DataPtr(), out->DataPtr());
+  layout::Report("Pointwise", a.IsContiguous() ? b : a,
+                 "direct strided operands");
+  return out;
+}
+}  // namespace
+
 std::vector<std::shared_ptr<Tensor>> Neg::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
   const auto &input = input_tensors[0];
 
+  if (auto out = TryPointwise(*input, *input, layout::Pointwise::kNeg))
+    return {out};
   auto device = input->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
       {device, "NegForward"}, input)};
@@ -475,6 +518,7 @@ std::vector<std::shared_ptr<Tensor>> Add::Forward(
   const auto &a = input_tensors[0];
   const auto &b = input_tensors[1];
 
+  if (auto out = TryPointwise(*a, *b, layout::Pointwise::kAdd)) return {out};
   auto device = a->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
       {device, "AddForward"}, a, b)};
@@ -526,6 +570,7 @@ std::vector<std::shared_ptr<Tensor>> Sub::Forward(
   const auto &a = input_tensors[0];
   const auto &b = input_tensors[1];
 
+  if (auto out = TryPointwise(*a, *b, layout::Pointwise::kSub)) return {out};
   auto device = a->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
       {device, "SubForward"}, a, b)};
@@ -557,6 +602,7 @@ std::vector<std::shared_ptr<Tensor>> Mul::Forward(
   const auto &a = input_tensors[0];
   const auto &b = input_tensors[1];
 
+  if (auto out = TryPointwise(*a, *b, layout::Pointwise::kMul)) return {out};
   auto device = a->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
       {device, "MulForward"}, a, b)};
@@ -613,6 +659,7 @@ std::vector<std::shared_ptr<Tensor>> Div::Forward(
   const auto &a = input_tensors[0];
   const auto &b = input_tensors[1];
 
+  if (auto out = TryPointwise(*a, *b, layout::Pointwise::kDiv)) return {out};
   auto device = a->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
       {device, "DivForward"}, a, b)};

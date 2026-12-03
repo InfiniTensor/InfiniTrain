@@ -64,6 +64,31 @@ class SaveOutputForBackwardFunction : public autograd::Function {
   }
 };
 
+TEST_P(AutogradBackwardTest, ReleasesMergedContributionBeforeBackwardHooks) {
+  const float values[] = {1.f, 2.f};
+  auto leaf = std::make_shared<Tensor>(values, std::vector<int64_t>{2},
+                                       DataType::kFLOAT32, GetDevice());
+  leaf->RequiresGrad();
+  auto fn = std::make_shared<SaveOutputForBackwardFunction>();
+  fn->Apply({leaf});
+  fn->IncreaseDependenciesNumber();
+  fn->IncreaseDependenciesNumber();
+
+  auto incoming = leaf->DenseCopy();
+  std::weak_ptr<Tensor> contribution = incoming;
+  bool visited = false;
+  auto hook = fn->RegisterBackwardPreHook(
+      [&](autograd::Function *, const std::vector<std::shared_ptr<Tensor>> &) {
+        visited = true;
+        EXPECT_TRUE(contribution.expired());
+      });
+  fn->BackwardPartial(leaf->DenseCopy(), 0);
+  EXPECT_FALSE(visited);
+  fn->BackwardPartial(std::move(incoming), 0);
+  EXPECT_TRUE(visited);
+  test::ExpectTensorFloatEqual(leaf->grad(), {2.f, 4.f});
+}
+
 class NeedsInputGradFunction : public autograd::Function {
  public:
   static constexpr char kType[] = "NeedsInputGradFunction";

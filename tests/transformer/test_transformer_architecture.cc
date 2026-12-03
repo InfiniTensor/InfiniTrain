@@ -1,3 +1,4 @@
+#include <stddef.h>
 #include <stdint.h>
 
 #include <map>
@@ -12,7 +13,11 @@
 #include "gtest/gtest.h"
 
 #include "infini_train/include/autograd/topk.h"
+#include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/datatype.h"
+#include "infini_train/include/device.h"
+#include "infini_train/include/dispatcher.h"
+#include "infini_train/include/nn/functional.h"
 #include "infini_train/include/nn/modules/module.h"
 #include "infini_train/include/nn/modules/normalization.h"
 #include "infini_train/include/nn/modules/sparse.h"
@@ -96,6 +101,58 @@ TEST_P(TransformerModuleTest, RMSNorm) {
                                         DataType::kFLOAT32, GetDevice());
   auto output = (*rmsnorm)({input});
   EXPECT_EQ(output[0]->Dims(), input->Dims());
+}
+
+TEST_P(TransformerModuleTest, RmsNormMatchesUnfusedForwardAndGradient) {
+  auto device = GetDevice();
+  if (!Dispatcher::Instance().HasKernel({device.type(), "RMSNormViewForward"}))
+    GTEST_SKIP();
+  constexpr int64_t width = 259;
+  const std::vector<int64_t> dims{2, 3, width};
+  std::vector<float> values(6 * width), grad(values.size()), weight(width);
+  for (size_t i = 0; i < values.size(); ++i) {
+    values[i] = (static_cast<int>((i * 59) % 251) - 125) * 0.0037f;
+    grad[i] = (static_cast<int>((i * 17) % 43) - 21) * 0.0121f;
+  }
+  for (int64_t i = 0; i < width; ++i) weight[i] = (i % 13 - 5) * 0.11f;
+  auto input =
+      std::make_shared<Tensor>(values.data(), dims, DataType::kFLOAT32, device)
+          ->RequiresGrad();
+  auto ref_input =
+      std::make_shared<Tensor>(values.data(), dims, DataType::kFLOAT32, device)
+          ->RequiresGrad();
+  auto w = std::make_shared<Tensor>(weight.data(), std::vector<int64_t>{width},
+                                    DataType::kFLOAT32, device)
+               ->RequiresGrad();
+  auto dy =
+      std::make_shared<Tensor>(grad.data(), dims, DataType::kFLOAT32, device);
+  const float eps = 1e-5f;
+  auto norm = std::make_shared<nn::RMSNorm>(width, eps);
+  norm->To(device);
+  auto param = norm->parameter(nn::RMSNorm::kParamWeightName);
+  param->CopyFrom(*w);
+  auto fused = (*norm)({input})[0];
+  auto reference =
+      (ref_input *
+       nn::function::Rsqrt(
+           nn::function::Mean(nn::function::Pow(ref_input, 2), -1, true) +
+           eps)) *
+      w;
+  fused->Backward(dy);
+  reference->Backward(dy);
+  auto compare = [](const std::shared_ptr<Tensor> &got,
+                    const std::shared_ptr<Tensor> &want) {
+    ASSERT_TRUE(got && want);
+    ASSERT_EQ(got->Dims(), want->Dims());
+    auto a = got->To(Device()), b = want->To(Device());
+    const auto *x = static_cast<const float *>(a.DataPtr()),
+               *y = static_cast<const float *>(b.DataPtr());
+    for (size_t i = 0; i < got->NumElements(); ++i)
+      EXPECT_NEAR(x[i], y[i], 1e-5f) << i;
+  };
+  compare(fused, reference);
+  compare(input->grad(), ref_input->grad());
+  compare(param->grad(), w->grad());
 }
 
 TEST_P(TransformerModuleTest, GPT2MLP) {
@@ -339,11 +396,22 @@ TEST_P(TransformerModuleTest, TopKRouterMegatronOutputs) {
   EXPECT_EQ(output[1]->Dtype(), DataType::kBOOL);
 }
 
+namespace {
+Tensor ReadOnHost(const std::shared_ptr<Tensor> &tensor) {
+  auto host = tensor->To(Device());
+  auto device = tensor->GetDevice();
+  if (device.type() != Device::DeviceType::kCPU) {
+    auto *guard = core::GetDeviceGuardImpl(device.type());
+    guard->SynchronizeStream(guard->GetStream(device));
+  }
+  return host;
+}
+}  // namespace
+
 TEST_P(TransformerModuleTest, TopKTorchInterface) {
-  ONLY_CPU();
   const float data[] = {1.0f, 5.0f, 2.0f, 4.0f, 3.0f, 0.0f};
   auto input = std::make_shared<Tensor>(data, std::vector<int64_t>{2, 3},
-                                        DataType::kFLOAT32);
+                                        DataType::kFLOAT32, GetDevice());
 
   auto largest_topk = std::make_shared<autograd::TopK>(2, 1, true, true);
   auto largest_output = largest_topk->Apply({input});
@@ -352,10 +420,14 @@ TEST_P(TransformerModuleTest, TopKTorchInterface) {
   auto largest_indices = largest_output[1];
   ASSERT_EQ(largest_values->Dims(), (std::vector<int64_t>{2, 2}));
   ASSERT_EQ(largest_indices->Dims(), (std::vector<int64_t>{2, 2}));
+  ASSERT_EQ(largest_values->GetDevice(), GetDevice());
+  ASSERT_EQ(largest_indices->GetDevice(), GetDevice());
+  auto largest_values_host = ReadOnHost(largest_values);
+  auto largest_indices_host = ReadOnHost(largest_indices);
   const auto *largest_values_ptr =
-      static_cast<const float *>(largest_values->DataPtr());
+      static_cast<const float *>(largest_values_host.DataPtr());
   const auto *largest_indices_ptr =
-      static_cast<const int64_t *>(largest_indices->DataPtr());
+      static_cast<const int64_t *>(largest_indices_host.DataPtr());
   EXPECT_FLOAT_EQ(largest_values_ptr[0], 5.0f);
   EXPECT_FLOAT_EQ(largest_values_ptr[1], 2.0f);
   EXPECT_FLOAT_EQ(largest_values_ptr[2], 4.0f);
@@ -372,10 +444,12 @@ TEST_P(TransformerModuleTest, TopKTorchInterface) {
   auto smallest_indices = smallest_output[1];
   ASSERT_EQ(smallest_values->Dims(), (std::vector<int64_t>{1, 3}));
   ASSERT_EQ(smallest_indices->Dims(), (std::vector<int64_t>{1, 3}));
+  auto smallest_values_host = ReadOnHost(smallest_values);
+  auto smallest_indices_host = ReadOnHost(smallest_indices);
   const auto *smallest_values_ptr =
-      static_cast<const float *>(smallest_values->DataPtr());
+      static_cast<const float *>(smallest_values_host.DataPtr());
   const auto *smallest_indices_ptr =
-      static_cast<const int64_t *>(smallest_indices->DataPtr());
+      static_cast<const int64_t *>(smallest_indices_host.DataPtr());
   EXPECT_FLOAT_EQ(smallest_values_ptr[0], 1.0f);
   EXPECT_FLOAT_EQ(smallest_values_ptr[1], 3.0f);
   EXPECT_FLOAT_EQ(smallest_values_ptr[2], 0.0f);
@@ -385,9 +459,8 @@ TEST_P(TransformerModuleTest, TopKTorchInterface) {
 }
 
 TEST_P(TransformerModuleTest, TopKRouterNormalization) {
-  ONLY_CPU();
-  auto make_router = [](nn::MoEConfig::RouterScoreFunction score_function,
-                        bool pre_softmax) {
+  auto make_router = [this](nn::MoEConfig::RouterScoreFunction score_function,
+                            bool pre_softmax) {
     nn::TransformerConfig config;
     config.n_embd = 2;
     config.add_bias_linear = false;
@@ -398,26 +471,27 @@ TEST_P(TransformerModuleTest, TopKRouterNormalization) {
     config.moe_config->router_score_function = score_function;
     config.moe_config->router_pre_softmax = pre_softmax;
     auto router = std::make_shared<nn::moe::TopKRouter>(config);
+    router->To(GetDevice());
     auto weight = router->parameter(nn::moe::TopKRouter::kParamWeightName);
-    auto *weight_ptr = static_cast<float *>(weight->DataPtr());
-    weight_ptr[0] = 1.0f;
-    weight_ptr[1] = 0.0f;
-    weight_ptr[2] = 2.0f;
-    weight_ptr[3] = 0.0f;
-    weight_ptr[4] = 0.0f;
-    weight_ptr[5] = 0.0f;
+    static constexpr float values[] = {1, 0, 2, 0, 0, 0};
+    auto fixture = std::make_shared<Tensor>(values, weight->Dims(),
+                                            DataType::kFLOAT32, GetDevice());
+    weight->CopyFrom(fixture);
     return router;
   };
 
   const float input_data[] = {1.0f, 1.0f};
-  auto input = std::make_shared<Tensor>(
-      input_data, std::vector<int64_t>{1, 1, 2}, DataType::kFLOAT32);
+  auto input =
+      std::make_shared<Tensor>(input_data, std::vector<int64_t>{1, 1, 2},
+                               DataType::kFLOAT32, GetDevice());
 
   auto softmax_router =
       make_router(nn::MoEConfig::RouterScoreFunction::kSoftmax, false);
   auto softmax_output = (*softmax_router)({input});
+  ASSERT_EQ(softmax_output[0]->GetDevice(), GetDevice());
+  auto softmax_host = ReadOnHost(softmax_output[0]);
   const auto *softmax_probs =
-      static_cast<const float *>(softmax_output[0]->DataPtr());
+      static_cast<const float *>(softmax_host.DataPtr());
   EXPECT_NEAR(softmax_probs[0] + softmax_probs[1] + softmax_probs[2], 1.0f,
               1e-5f);
   EXPECT_GT(softmax_probs[1], softmax_probs[0]);
@@ -426,12 +500,34 @@ TEST_P(TransformerModuleTest, TopKRouterNormalization) {
   auto sigmoid_router =
       make_router(nn::MoEConfig::RouterScoreFunction::kSigmoid, true);
   auto sigmoid_output = (*sigmoid_router)({input});
+  ASSERT_EQ(sigmoid_output[0]->GetDevice(), GetDevice());
+  auto sigmoid_host = ReadOnHost(sigmoid_output[0]);
   const auto *sigmoid_probs =
-      static_cast<const float *>(sigmoid_output[0]->DataPtr());
+      static_cast<const float *>(sigmoid_host.DataPtr());
   EXPECT_NEAR(sigmoid_probs[0] + sigmoid_probs[1] + sigmoid_probs[2], 1.0f,
               1e-5f);
   EXPECT_GT(sigmoid_probs[1], sigmoid_probs[0]);
   EXPECT_FLOAT_EQ(sigmoid_probs[2], 0.0f);
+}
+
+TEST_P(TransformerModuleTest, TopKOnStridedInputScattersGradientToBase) {
+  const float values[] = {9, 1, 8, 5, 7, 2, 6, 4, 5, 3, 4, 0};
+  auto base = std::make_shared<Tensor>(values, std::vector<int64_t>{2, 6},
+                                       DataType::kFLOAT32, GetDevice());
+  base->RequiresGrad();
+  auto view = base->Slice(1, 1, 6, 2);
+  ASSERT_FALSE(view->IsContiguous());
+  auto output =
+      std::make_shared<autograd::TopK>(2, -1, true, true)->Apply({view});
+  ASSERT_EQ(output[0]->GetDevice(), GetDevice());
+  test::ExpectTensorFloatEqual(output[0], {5, 2, 4, 3});
+  const float gradient[] = {1, -2, 3, 4};
+  auto dy = std::make_shared<Tensor>(gradient, output[0]->Dims(),
+                                     DataType::kFLOAT32, GetDevice());
+  output[0]->Backward(dy);
+  ASSERT_NE(base->grad(), nullptr);
+  test::ExpectTensorFloatEqual(base->grad(),
+                               {0, 0, 0, 1, 0, -2, 0, 3, 0, 4, 0, 0});
 }
 
 INFINI_TRAIN_REGISTER_TEST(TransformerModuleTest);

@@ -160,6 +160,16 @@ void Adam::Step() {
 
     auto device = param->GetDevice();
     core::DeviceGuard guard(device);
+    auto rows = grad->TryGetIndexedRows();
+    if (rows.first && param->IsContiguous() && m->IsContiguous() &&
+        v->IsContiguous() &&
+        Dispatcher::Instance().HasKernel(
+            {device.type(), "AdamAccumulateIndexedRows"})) {
+      Dispatcher::Instance().Call<void>(
+          {device.type(), "AdamAccumulateIndexedRows"}, rows.first, rows.second,
+          param, m, v, learning_rate_, beta1_, beta2_, eps_, t_);
+      continue;
+    }
     auto kernel =
         Dispatcher::Instance().GetKernel({device.type(), "AdamAccumulateGrad"});
     kernel.Call<void>(grad, param, m, v, learning_rate_, beta1_, beta2_, eps_,

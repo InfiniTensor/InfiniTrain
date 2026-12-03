@@ -7,11 +7,15 @@
 #include <fstream>
 #include <functional>
 #include <iomanip>
+#include <iterator>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <sstream>
+#include <stdexcept>
 #include <unordered_map>
+#include <utility>
 
 #include "Eigen/Dense"
 #include "glog/logging.h"
@@ -30,12 +34,54 @@
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/nn/init.h"
+#include "infini_train/include/strided_kernel.h"
+#include "infini_train/include/tensor_layout.h"
 
 namespace infini_train {
 PrintOptions &PrintOptions::Get() {
   static PrintOptions instance;
   return instance;
 }
+
+namespace {
+class IndexedRowBuffer final : public TensorBuffer {
+ public:
+  IndexedRowBuffer(size_t bytes, const std::shared_ptr<Tensor> &index,
+                   const std::shared_ptr<Tensor> &values)
+      : TensorBuffer(values->GetDevice(), bytes, nullptr),
+        rows_(index, values) {}
+  IndexedRows Rows() const {
+    std::lock_guard lock(mutex_);
+    return rows_;
+  }
+  void *DataPtr() override { return Dense()->DataPtr(); }
+  const void *DataPtr() const override { return Dense()->DataPtr(); }
+
+ private:
+  std::shared_ptr<Tensor> Dense() const {
+    std::lock_guard lock(mutex_);
+    if (!dense_) {
+      const auto device = GetDevice();
+      core::DeviceGuard guard(device);
+      const auto &[index, values] = rows_;
+      auto result = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+          {GetDevice().type(), "MaterializeIndexedRows"}, index, values);
+      // DataPtr may be used on another stream as soon as the lock is released.
+      auto *runtime = core::GetDeviceGuardImpl(device.type());
+      runtime->SynchronizeStream(runtime->GetStream(device));
+      dense_ = std::move(result);
+      rows_ = {};
+    }
+    return dense_;
+  }
+  mutable std::mutex mutex_;
+  mutable IndexedRows rows_;
+  mutable std::shared_ptr<Tensor> dense_;
+};
+}  // namespace
+
+TensorBuffer::TensorBuffer(Device device, size_t size, std::nullptr_t)
+    : device_(device), size_(size) {}
 
 TensorBuffer::TensorBuffer(Device device, size_t size)
     : device_(device), size_(size) {
@@ -45,6 +91,7 @@ TensorBuffer::TensorBuffer(Device device, size_t size)
 }
 
 TensorBuffer::~TensorBuffer() {
+  if (!data_) return;
   core::DeviceGuard guard(device_);
   auto *impl = core::GetDeviceGuardImpl(device_.type());
   impl->FreeAsync(data_, impl->GetStream(device_));
@@ -59,11 +106,45 @@ Device TensorBuffer::GetDevice() const { return device_; }
 size_t TensorBuffer::Size() const { return size_; }
 
 // Tensor implementation
+std::shared_ptr<Tensor> Tensor::FromIndexedRows(
+    const std::shared_ptr<Tensor> &row_index,
+    const std::shared_ptr<Tensor> &values) {
+  CHECK(row_index && values);
+  CHECK(row_index->Dtype() == DataType::kINT32 &&
+        values->Dtype() == DataType::kFLOAT32);
+  CHECK_EQ(row_index->Dims().size(), 1);
+  CHECK_EQ(values->Dims().size(), 2);
+  CHECK(row_index->GetDevice() == values->GetDevice());
+  auto result = std::make_shared<Tensor>();
+  result->dims_ = {row_index->Dims()[0], values->Dims()[1]};
+  result->strides_ = layout::DenseStrides(result->dims_);
+  result->num_elements_ = layout::Numel(result->dims_);
+  result->dtype_ = DataType::kFLOAT32;
+  CHECK_LE(result->num_elements_,
+           std::numeric_limits<size_t>::max() / sizeof(float));
+  result->buffer_ = std::make_shared<IndexedRowBuffer>(result->SizeInBytes(),
+                                                       row_index, values);
+  return result;
+}
+
+IndexedRows Tensor::TryGetIndexedRows() const {
+  if (offset_ || !IsContiguous() || dims_.size() != 2) return {};
+  auto *storage = dynamic_cast<IndexedRowBuffer *>(buffer_.get());
+  if (!storage) return {};
+  auto rows = storage->Rows();
+  if (!rows.first || dims_[0] != rows.first->Dims()[0] ||
+      dims_[1] != rows.second->Dims()[1])
+    return {};
+  return rows;
+}
+
 Tensor::Tensor(const std::vector<int64_t> &dims, DataType dtype, Device device,
                bool requires_grad)
-    : dims_(dims), dtype_(dtype), requires_grad_(requires_grad) {
-  num_elements_ =
-      std::accumulate(dims.begin(), dims.end(), 1, std::multiplies<int64_t>());
+    : dims_(dims),
+      strides_(layout::DenseStrides(dims)),
+      dtype_(dtype),
+      requires_grad_(requires_grad) {
+  num_elements_ = layout::Numel(dims);
   buffer_ = std::make_shared<TensorBuffer>(
       device, kDataTypeToSize.at(dtype) * num_elements_);
 }
@@ -73,21 +154,26 @@ Tensor::Tensor(const Tensor &tensor, size_t offset,
     : buffer_(tensor.buffer_),
       offset_(tensor.offset_ + offset),
       dims_(dims),
-      num_elements_(std::accumulate(dims.begin(), dims.end(), 1,
-                                    std::multiplies<int64_t>())),
+      strides_(offset == 0 && dims == tensor.dims_
+                   ? tensor.strides_
+                   : layout::DenseStrides(dims)),
+      num_elements_(layout::Numel(dims)),
       dtype_(tensor.dtype_),
       is_expert_parallel_(tensor.is_expert_parallel_) {
-  CHECK_LE(offset_ + kDataTypeToSize.at(dtype_) * num_elements_,
-           buffer_->Size());
+  contiguous_ = layout::IsContiguous(dims_, strides_);
+  CHECK(tensor.IsContiguous() || (offset == 0 && dims == tensor.dims_))
+      << "Raw storage subrange requires a contiguous tensor";
+  layout::CheckBounds(dims_, strides_, offset_, kDataTypeToSize.at(dtype_),
+                      buffer_->Size());
   sequence_parallel_ = tensor.sequence_parallel_;
 }
 
 Tensor::Tensor(const float *data, const std::vector<int64_t> &dims,
                DataType dtype, Device device)
     : dims_(dims),
-      dtype_(dtype),
-      num_elements_(std::accumulate(dims.begin(), dims.end(), 1,
-                                    std::multiplies<int64_t>())) {
+      strides_(layout::DenseStrides(dims)),
+      num_elements_(layout::Numel(dims)),
+      dtype_(dtype) {
   // TODO(dcj): support more datatype
   CHECK(dtype == DataType::kFLOAT32);
 
@@ -104,6 +190,8 @@ Tensor::Tensor(const float *data, const std::vector<int64_t> &dims,
 }
 
 void Tensor::SetData(const Tensor &tensor, size_t offset, bool preserve_data) {
+  CHECK(IsContiguous() && tensor.IsContiguous())
+      << "SetData requires contiguous buffers";
   CHECK(tensor.GetDevice() == GetDevice());
   CHECK(tensor.Dtype() == Dtype());
   CHECK_LE(tensor.offset_ + offset + SizeInBytes(), tensor.buffer_->Size());
@@ -152,6 +240,10 @@ std::shared_ptr<Tensor> Tensor::Detach() const {
 void Tensor::Fill(Scalar value) {
   auto device = GetDevice();
   core::DeviceGuard guard(device);
+  if (!IsContiguous()) {
+    layout::Fill(*this, value);
+    return;
+  }
   auto kernel = Dispatcher::Instance().GetKernel({device.type(), "Fill"});
   kernel.Call<void>(shared_from_this(), value);
 }
@@ -174,6 +266,12 @@ Tensor::EigenVector() {
 }
 
 Tensor Tensor::To(Device device) {
+  if (!IsContiguous() && device != GetDevice()) {
+    auto packed = DenseCopy();
+    packed->requires_grad_ = requires_grad_;
+    packed->grad_ = grad_;
+    return packed->To(device);
+  }
   const auto buffer_device = buffer_->GetDevice();
   if (device == buffer_device) {
     auto new_tensor = Tensor(*this, 0, dims_);
@@ -229,27 +327,48 @@ Tensor Tensor::To(Device device) {
 }
 
 Tensor Tensor::To(DataType dtype) {
+  auto result = CastValues(dtype);
+  if (grad_) {
+    result.grad_ = dtype == dtype_
+                       ? std::make_shared<Tensor>(*grad_, 0, grad_->dims_)
+                       : std::make_shared<Tensor>(grad_->To(dtype));
+  }
+  return result;
+}
+
+Tensor Tensor::CastValues(DataType dtype) {
   if (dtype == dtype_) {
     auto new_tensor = Tensor(*this, 0, dims_);
     new_tensor.requires_grad_ = requires_grad_;
     new_tensor.sequence_parallel_ = sequence_parallel_;
     new_tensor.is_expert_parallel_ = is_expert_parallel_;
-    if (grad_) {
-      new_tensor.grad_ =
-          std::make_unique<Tensor>(*grad_.get(), 0, grad_->dims_);
-    }
     return new_tensor;
   }
 
   auto device = GetDevice();
   core::DeviceGuard guard(device);
 
-  auto kernel = Dispatcher::Instance().GetKernel({device.type(), "Cast"});
-  auto new_tensor =
-      *kernel.Call<std::shared_ptr<Tensor>>(shared_from_this(), dtype);
-
-  if (grad_) {
-    new_tensor.grad_ = std::make_unique<Tensor>(grad_->To(dtype));
+  const bool strided_cast =
+      !IsContiguous() && dims_.size() <= layout::kDeviceLayoutRank &&
+      (dtype_ == DataType::kFLOAT32 || dtype_ == DataType::kBFLOAT16) &&
+      (dtype == DataType::kFLOAT32 || dtype == DataType::kBFLOAT16) &&
+      Dispatcher::Instance().HasKernel({device.type(), "CastStrided"});
+  Tensor new_tensor;
+  if (strided_cast) {
+    layout::IndexMap map{};
+    map.rank = static_cast<int>(dims_.size());
+    map.count = NumElements();
+    std::copy(dims_.begin(), dims_.end(), map.size);
+    std::copy(strides_.begin(), strides_.end(), map.left);
+    new_tensor = Tensor(dims_, dtype, device);
+    if (map.count)
+      Dispatcher::Instance().Call<void>(
+          {device.type(), "CastStrided"}, device, dtype_, dtype, map,
+          static_cast<const void *>(DataPtr()), new_tensor.DataPtr());
+    layout::Report("Cast", *this, "direct strided input");
+  } else {
+    new_tensor = *Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+        {device.type(), "Cast"}, shared_from_this(), dtype);
   }
 
   new_tensor.requires_grad_ = requires_grad_;
@@ -266,7 +385,13 @@ void Tensor::CopyFrom(const Tensor &src) {
       << "Tensor::CopyFrom element count mismatch";
   CHECK(Dims() == src.Dims()) << "Tensor::CopyFrom shape mismatch";
 
+  if (!IsContiguous() || !src.IsContiguous() ||
+      (SharesStorage(src) && offset_ != src.offset_)) {
+    layout::Copy(*this, src);
+    return;
+  }
   const size_t nbytes = SizeInBytes();
+  if (nbytes == 0 || (SharesStorage(src) && offset_ == src.offset_)) return;
   const Device dst_dev = GetDevice();
   const Device src_dev = src.GetDevice();
 
@@ -461,8 +586,18 @@ std::shared_ptr<Tensor> Tensor::Max(int64_t dim, bool keep_dim) {
 }
 
 std::vector<std::shared_ptr<Tensor>> Tensor::Split(int split_size, int dim) {
-  if (dim < 0) {
-    dim += dims_.size();
+  dim = layout::Axis(dim, dims_.size());
+  if (!layout::LegacyViews()) {
+    if (split_size <= 0)
+      throw std::invalid_argument("split size must be positive");
+    if (!dims_[dim]) return {Narrow(dim, 0, 0)};
+    std::vector<std::shared_ptr<Tensor>> parts;
+    for (int64_t start = 0; start < dims_[dim];) {
+      auto length = std::min<int64_t>(split_size, dims_[dim] - start);
+      parts.push_back(Narrow(dim, start, length));
+      start += length;
+    }
+    return parts;
   }
   return std::make_shared<autograd::Split>(split_size, dim)
       ->Apply({shared_from_this()});
@@ -484,20 +619,71 @@ std::shared_ptr<Tensor> Tensor::RepeatInterleave(int64_t repeat, int64_t dim) {
       ->Apply({shared_from_this()})[0];
 }
 
+std::shared_ptr<Tensor> Tensor::Expand(const std::vector<int64_t> &sizes) {
+  return std::make_shared<autograd::Expand>(sizes)->Apply(
+      {shared_from_this()})[0];
+}
+std::shared_ptr<Tensor> Tensor::Permute(const std::vector<int64_t> &order) {
+  if (order.size() != dims_.size())
+    throw std::invalid_argument("permute rank mismatch");
+  std::vector<int64_t> current(order.size());
+  std::iota(current.begin(), current.end(), 0);
+  auto output = View(dims_);
+  for (size_t i = 0; i < order.size(); ++i) {
+    auto next = layout::Axis(order[i], order.size());
+    auto pos = std::find(current.begin() + i, current.end(), next);
+    if (pos == current.end())
+      throw std::invalid_argument("duplicate permute axis");
+    size_t j = std::distance(current.begin(), pos);
+    if (i != j) {
+      output = output->Transpose(i, j);
+      std::swap(current[i], current[j]);
+    }
+  }
+  return output;
+}
+std::shared_ptr<Tensor> Tensor::Narrow(int64_t dim, int64_t start,
+                                       int64_t length) {
+  dim = layout::Axis(dim, dims_.size());
+  if (start < 0) start += dims_[dim];
+  if (start < 0 || start > dims_[dim] || length < 0 ||
+      length > dims_[dim] - start)
+    throw std::out_of_range("narrow outside dimension");
+  return Slice(dim, start, start + length);
+}
+std::vector<std::shared_ptr<Tensor>> Tensor::Chunk(int64_t chunks,
+                                                   int64_t dim) {
+  dim = layout::Axis(dim, dims_.size());
+  if (chunks <= 0) throw std::invalid_argument("chunks must be positive");
+  std::vector<std::shared_ptr<Tensor>> outputs;
+  if (!dims_[dim]) {
+    for (int64_t i = 0; i < chunks; ++i) outputs.push_back(Narrow(dim, 0, 0));
+  } else {
+    const auto width = 1 + (dims_[dim] - 1) / chunks;
+    for (int64_t i = 0; i < dims_[dim];) {
+      auto count = std::min(width, dims_[dim] - i);
+      outputs.push_back(Narrow(dim, i, count));
+      i += count;
+    }
+  }
+  return outputs;
+}
+std::shared_ptr<Tensor> Tensor::Reshape(const std::vector<int64_t> &dims) {
+  return std::make_shared<autograd::NoOp>(dims, true)
+      ->Apply({shared_from_this()})[0];
+}
+
 std::shared_ptr<Tensor> Tensor::View(const std::vector<int64_t> &dims) {
   return std::make_shared<autograd::NoOp>(dims)->Apply({shared_from_this()})[0];
 }
 
 std::shared_ptr<Tensor> Tensor::Contiguous() {
-  return std::make_shared<autograd::NoOp>(dims_)->Apply(
-      {shared_from_this()})[0];
+  if (IsContiguous()) return shared_from_this();
+  return std::make_shared<autograd::NoOp>(dims_, true, true)
+      ->Apply({shared_from_this()})[0];
 }
 
-// FIXME: Requires stride tracking in the Tensor class before this can be
-// implemented correctly. Currently always returns true as a placeholder. The
-// contiguous guard in elementwise.cu ensures non-contiguous tensors fall back
-// to the broadcast path.
-bool Tensor::IsContiguous() const { return true; }
+bool Tensor::IsContiguous() const { return contiguous_; }
 
 std::shared_ptr<Tensor> Tensor::Flatten(int64_t start, int64_t end) {
   auto ndim = dims_.size();
@@ -518,7 +704,7 @@ std::shared_ptr<Tensor> Tensor::Flatten(int64_t start, int64_t end) {
     }
   }
 
-  return Contiguous()->View(new_shape);
+  return Reshape(new_shape);
 }
 
 std::shared_ptr<Tensor> Tensor::Squeeze(int64_t dim) {
@@ -534,7 +720,7 @@ std::shared_ptr<Tensor> Tensor::Squeeze(int64_t dim) {
 
   new_shape.erase(new_shape.begin() + dim);
 
-  return Contiguous()->View(new_shape);
+  return Reshape(new_shape);
 }
 
 std::shared_ptr<Tensor> Tensor::Unsqueeze(int64_t dim) {
@@ -547,7 +733,7 @@ std::shared_ptr<Tensor> Tensor::Unsqueeze(int64_t dim) {
   std::vector<int64_t> new_shape = dims_;
   new_shape.insert(new_shape.begin() + dim, 1);
 
-  return Contiguous()->View(new_shape);
+  return Reshape(new_shape);
 }
 
 std::shared_ptr<Tensor> Tensor::Slice(const std::vector<int64_t> &starts,
@@ -678,6 +864,7 @@ void Tensor::Backward(std::shared_ptr<Tensor> gradient, bool retain_graph,
         CHECK_EQ(dims_[idx], gradient->Dims()[idx]);
       }
     }
+    grad_fn_->PrepareSingleRootBackward();
     grad_fn_->BackwardPartial(gradient, output_idx_);
   }
 }
@@ -892,6 +1079,10 @@ std::shared_ptr<Tensor> operator/(const std::shared_ptr<Tensor> &t,
 }
 
 void Tensor::SaveAsNpy(const std::string &path) const {
+  if (!IsContiguous()) {
+    DenseCopy()->SaveAsNpy(path);
+    return;
+  }
   // TODO(zbl): support other dtypes
   CHECK(dtype_ == DataType::kFLOAT32);
 

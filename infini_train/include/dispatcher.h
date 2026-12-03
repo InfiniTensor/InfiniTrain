@@ -1,10 +1,15 @@
 #pragma once
 
+#include <stddef.h>
+
 #include <map>
+#include <memory>
 #include <ostream>
 #include <string>
+#include <string_view>
 #include <type_traits>  // IWYU pragma: keep
 #include <utility>
+#include <vector>
 
 #include "glog/logging.h"
 
@@ -16,11 +21,29 @@
 
 namespace infini_train {
 
+class Tensor;
+class KernelLayoutArguments {
+ public:
+  explicit KernelLayoutArguments(std::string_view name) : name_(name) {}
+  template <class T>
+  void Prepare(T &, size_t) {}
+  void Prepare(std::shared_ptr<Tensor> &tensor, size_t position);
+  void Prepare(std::vector<std::shared_ptr<Tensor>> &tensors, size_t position);
+  void WriteBack();
+
+ private:
+  std::string_view name_;
+  std::vector<std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>>
+      outputs_;
+};
+
 class KernelFunction {
  public:
   template <typename FuncT>
   explicit KernelFunction(FuncT &&func)
       : func_ptr_(reinterpret_cast<void *>(func)) {}
+
+  void SetName(std::string_view name);
 
   // TODO(dcj): support auto-deduction of return type and parameter types
   template <typename RetT, class... ArgsT>
@@ -30,11 +53,15 @@ class KernelFunction {
     Profiler::Instance().StartRecord(ctx.name, ctx.device);
 #endif
 
+    KernelLayoutArguments layout(name_);
+    size_t position = 0;
+    (layout.Prepare(args, position++), ...);
     using FuncT = RetT (*)(ArgsT...);
     auto fn = reinterpret_cast<FuncT>(func_ptr_);
 
     if constexpr (std::is_void_v<RetT>) {
       fn(std::forward<ArgsT>(args)...);
+      layout.WriteBack();
 #ifdef PROFILE_MODE
       Profiler::Instance().EndRecord(ctx.name, ctx.device);
 #endif
@@ -50,6 +77,7 @@ class KernelFunction {
 
  private:
   void *func_ptr_ = nullptr;
+  std::string_view name_;  // References the immutable dispatcher map key.
 };
 
 class Dispatcher {
@@ -67,12 +95,13 @@ class Dispatcher {
     CHECK(!key_to_kernel_map_.contains(key))
         << "Kernel already registered: " << key.second
         << " on device: " << static_cast<int>(key.first);
-    key_to_kernel_map_.emplace(key, kernel);
+    auto entry = key_to_kernel_map_.emplace(key, kernel).first;
+    entry->second.SetName(entry->first.second);
   }
 
   template <typename RetT, class... ArgsT>
   RetT Call(KeyT key, ArgsT... args) const {
-    auto kernel = this->GetKernel(key);
+    const auto &kernel = this->GetKernel(key);
 #ifdef PROFILE_MODE
     SetProfileContext(key.second, key.first);
 #endif

@@ -1,8 +1,6 @@
 #include "infini_train/include/autograd/accumulate.h"
 
 #include <ostream>
-#include <string>
-#include <unordered_map>
 
 #include "glog/logging.h"
 
@@ -33,17 +31,6 @@ std::vector<std::shared_ptr<Tensor>> AccumulateGrad::Backward(
   core::DeviceGuard guard(device);
 
   if (grad_output) {
-    if (grad_output->Dtype() != tensor_->Dtype()) {
-      LOG(WARNING) << "AccumulateGrad: grad dtype ("
-                   << kDataTypeToDesc.at(grad_output->Dtype())
-                   << ") does not match parameter dtype ("
-                   << kDataTypeToDesc.at(tensor_->Dtype())
-                   << "). This indicates a dtype mismatch in the autograd "
-                      "graph (e.g. autocast "
-                      "running before autograd). The grad is not cast and will "
-                      "be used as-is.";
-    }
-
     const bool overwrite = tensor_->ConsumeGradOverwriteFlag();
     auto pre_hook = tensor_->pre_accumulate_grad_hook();
     if (pre_hook) {
@@ -55,6 +42,13 @@ std::vector<std::shared_ptr<Tensor>> AccumulateGrad::Backward(
       (*pre_hook)(grad_output);
     }
 
+    // Mixed-precision kernels can propagate FP32 gradients all the way to
+    // a lower-precision leaf. Its persistent gradient has the leaf dtype.
+    if (grad_output->Dtype() == DataType::kFLOAT32 &&
+        (tensor_->Dtype() == DataType::kBFLOAT16 ||
+         tensor_->Dtype() == DataType::kFLOAT16)) {
+      grad_output = std::make_shared<Tensor>(grad_output->To(tensor_->Dtype()));
+    }
     auto grad = tensor_->grad();
     if (grad) {
       if (overwrite) {

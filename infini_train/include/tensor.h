@@ -8,6 +8,7 @@
 #include <optional>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "Eigen/Dense"
@@ -19,6 +20,7 @@
 namespace infini_train {
 namespace autograd {
 class Function;
+class Embedding;
 class AccumulateGrad;
 class PreAccumulateGradHook;
 class PostAccumulateGradHook;
@@ -38,16 +40,26 @@ struct PrintOptions {
 };
 }  // namespace
 
+namespace optimizers {
+class Adam;
+}
+class Tensor;
+using IndexedRows = std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>;
+
 class TensorBuffer {
  public:
   TensorBuffer(Device device, size_t size);
-  ~TensorBuffer();
+  virtual ~TensorBuffer();
 
-  void *DataPtr();
-  const void *DataPtr() const;
+  virtual void *DataPtr();
+  virtual const void *DataPtr() const;
 
   Device GetDevice() const;
   size_t Size() const;
+
+ protected:
+  // Derived storage owns the allocation and provides its data pointer.
+  TensorBuffer(Device device, size_t size, std::nullptr_t);
 
  private:
   Device device_;
@@ -81,6 +93,14 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   size_t SizeInBytes() const;
 
   const std::vector<int64_t> &Dims() const;
+  const std::vector<int64_t> &Strides() const;
+  size_t StorageOffset() const;
+  bool SharesStorage(const Tensor &other) const;
+  // Metadata-only primitives used inside autograd Functions.
+  std::shared_ptr<Tensor> Alias(const std::vector<int64_t> &sizes,
+                                const std::vector<int64_t> &strides,
+                                size_t element_offset = 0) const;
+  std::shared_ptr<Tensor> DenseCopy() const;
   size_t NumElements() const;
   DataType Dtype() const;
 
@@ -100,6 +120,8 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   // TODO(dcj): return shared_ptr<Tensor> instead of Tensor later
   Tensor To(Device device);
   Tensor To(DataType dtype);
+  // Convert operator inputs without copying the leaf's accumulated gradient.
+  Tensor CastValues(DataType dtype);
 
   void CopyFrom(const Tensor &src);
   void CopyFrom(const std::shared_ptr<Tensor> &src);
@@ -152,11 +174,12 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   std::shared_ptr<Tensor> RepeatInterleave(int64_t repeat, int64_t dim);
 
   std::shared_ptr<Tensor> View(const std::vector<int64_t> &dims);
+  std::shared_ptr<Tensor> Reshape(const std::vector<int64_t> &dims);
+  std::shared_ptr<Tensor> Permute(const std::vector<int64_t> &order);
+  std::shared_ptr<Tensor> Expand(const std::vector<int64_t> &sizes);
+  std::shared_ptr<Tensor> Narrow(int64_t dim, int64_t start, int64_t length);
+  std::vector<std::shared_ptr<Tensor>> Chunk(int64_t chunks, int64_t dim = 0);
   std::shared_ptr<Tensor> Contiguous();
-  // FIXME: Currently returns true unconditionally. Requires stride tracking in
-  // the Tensor class before this can be implemented correctly. The guard in
-  // elementwise.cu ensures non-contiguous tensors fall back to the broadcast
-  // path until this is resolved.
   bool IsContiguous() const;
   std::shared_ptr<Tensor> Flatten(int64_t start = 0, int64_t end = -1);
   std::shared_ptr<Tensor> Squeeze(int64_t dim);
@@ -243,9 +266,18 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
                               std::optional<bool> sci_mode = std::nullopt);
 
  private:
+  friend class autograd::Embedding;
+  friend class optimizers::Adam;
+  // The dense gradient is materialized on first ordinary pointer access.
+  static std::shared_ptr<Tensor> FromIndexedRows(
+      const std::shared_ptr<Tensor> &row_index,
+      const std::shared_ptr<Tensor> &values);
+  IndexedRows TryGetIndexedRows() const;
   std::shared_ptr<TensorBuffer> buffer_;
   size_t offset_ = 0;
   std::vector<int64_t> dims_;
+  std::vector<int64_t> strides_;
+  bool contiguous_ = true;
   size_t num_elements_ = 0;
   DataType dtype_;
 

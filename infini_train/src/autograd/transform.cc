@@ -1,12 +1,57 @@
 #include "infini_train/include/autograd/transform.h"
 
+#include <stddef.h>
+
+#include <stdexcept>
+
 #include "glog/logging.h"
 
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
+#include "infini_train/include/tensor_layout.h"
 
 namespace infini_train::autograd {
+std::vector<std::shared_ptr<Tensor>> Expand::Forward(
+    const std::vector<std::shared_ptr<Tensor>> &inputs) {
+  const auto &input = inputs.at(0);
+  original_ = input->Dims();
+  if (sizes_.size() < original_.size())
+    throw std::invalid_argument("expand cannot remove axes");
+  const size_t leading = sizes_.size() - original_.size();
+  auto result = sizes_;
+  std::vector<int64_t> strides(result.size(), 0);
+  for (size_t i = result.size(); i-- > 0;) {
+    const int64_t old = i < leading ? 1 : original_[i - leading];
+    if (result[i] == -1 && i >= leading) result[i] = old;
+    if (result[i] < 0 || (old != 1 && old != result[i]))
+      throw std::invalid_argument("incompatible expand dimensions");
+    if (old == result[i]) {
+      if (i >= leading)
+        strides[i] = input->Strides()[i - leading];
+      else if (i + 1 < result.size())
+        strides[i] = result[i + 1] * strides[i + 1];
+    }
+  }
+  layout::Report("Expand", *input, "shared storage");
+  return {input->Alias(result, strides)};
+}
+std::vector<std::shared_ptr<Tensor>> Expand::Backward(
+    const std::vector<std::shared_ptr<Tensor>> &grads) {
+  auto g = grads.at(0);
+  if (!g->NumElements()) {
+    auto zeros =
+        std::make_shared<Tensor>(original_, g->Dtype(), g->GetDevice());
+    if (zeros->NumElements()) zeros->Fill(0.f);
+    return {zeros};
+  }
+  const size_t leading = g->Dims().size() - original_.size();
+  for (size_t i = g->Dims().size(); i-- > 0;)
+    if ((i < leading || original_[i - leading] == 1) && g->Dims()[i] != 1)
+      g = g->Sum(i, true);
+  return {g->Reshape(original_)};
+}
+
 std::vector<std::shared_ptr<Tensor>> Tril::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
@@ -50,6 +95,11 @@ std::vector<std::shared_ptr<Tensor>> Transpose::Forward(
   CHECK_EQ(input_tensors.size(), 1);
   const auto &input = input_tensors[0];
 
+  if (!layout::LegacyViews()) {
+    auto view = layout::Transpose(*input, dim0_, dim1_);
+    layout::Report("Transpose", *view, "shared storage");
+    return {view};
+  }
   auto device = input->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
       {device, "TransposeForward"}, input, dim0_, dim1_)};
@@ -59,6 +109,8 @@ std::vector<std::shared_ptr<Tensor>> Transpose::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
   const auto &grad_output = grad_outputs[0];
 
+  if (!layout::LegacyViews())
+    return {layout::Transpose(*grad_output, dim0_, dim1_)};
   auto device = grad_output->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
       {device, "TransposeBackward"}, grad_output, dim0_, dim1_)};
@@ -191,6 +243,11 @@ std::vector<std::shared_ptr<Tensor>> Slice::Forward(
   CHECK_EQ(input_tensors.size(), 1);
   const auto &input = input_tensors[0];
 
+  if (!layout::LegacyViews()) {
+    auto view = layout::Slice(*input, starts_, ends_, steps_);
+    layout::Report("Slice", *view, "shared storage");
+    return {view};
+  }
   auto device = input->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
       {device, "SliceForward"}, input, starts_, ends_, steps_)};
@@ -199,18 +256,24 @@ std::vector<std::shared_ptr<Tensor>> Slice::Forward(
 void Slice::SetupContext(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors,
     const std::vector<std::shared_ptr<Tensor>> &) {
-  // FIXME(dcj): only input's dim need to be saved
-  const auto &input = input_tensors[0];
-  ctx_.SaveForBackward({input});
+  input_dims_ = input_tensors[0]->Dims();
+  if (layout::LegacyViews()) ctx_.SaveForBackward({input_tensors[0]});
 }
 
 std::vector<std::shared_ptr<Tensor>> Slice::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
+  const auto &grad_output = grad_outputs[0];
+
+  if (!layout::LegacyViews()) {
+    auto grad = std::make_shared<Tensor>(input_dims_, grad_output->Dtype(),
+                                         grad_output->GetDevice());
+    if (grad->NumElements()) grad->Fill(0.f);
+    layout::Slice(*grad, starts_, ends_, steps_)->CopyFrom(*grad_output);
+    return {grad};
+  }
   auto saved_tensors = ctx_.GetSavedTensors();
   CHECK_EQ(saved_tensors.size(), 1);
   const auto &input = saved_tensors[0];
-  const auto &grad_output = grad_outputs[0];
-
   auto device = input->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
       {device, "SliceBackward"}, grad_output, input, starts_, ends_, steps_)};
