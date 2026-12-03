@@ -169,4 +169,38 @@ TEST_P(AutogradBatchNorm2dTest, EvalUsesRunningStatistics) {
   test::ExpectTensorNear(grad_inputs[2], {4.0f}, 1e-5f);
 }
 
+TEST_P(AutogradBatchNorm2dTest, LargeBatchKeepsChannelStatisticsIndependent) {
+  ONLY_CPU();
+  constexpr int64_t batch = 8;
+  constexpr int64_t channels = 32;
+  constexpr int64_t area = 16 * 8;
+  const std::vector<int64_t> shape{batch, channels, 16, 8};
+  std::vector<float> values(batch * channels * area);
+  std::vector<float> reference(values.size());
+  std::vector<float> means(channels);
+  for (int64_t n = 0; n < batch; ++n) {
+    for (int64_t c = 0; c < channels; ++c) {
+      means[c] = static_cast<float>(c);
+      for (int64_t i = 0; i < area; ++i) {
+        const auto index = (n * channels + c) * area + i;
+        reference[index] = (i % 2 == 0) ? -1.0f : 1.0f;
+        values[index] = means[c] + reference[index];
+      }
+    }
+  }
+  auto input = MakeTensor(shape, values);
+  auto weight = MakeTensor({channels}, std::vector<float>(channels, 1.0f));
+  auto bias = MakeTensor({channels}, std::vector<float>(channels, 0.0f));
+  auto fn = std::make_shared<autograd::BatchNorm2d>(0.0f, 0.1f, true);
+  auto outputs = fn->Apply({input, weight, bias, nullptr, nullptr});
+  test::ExpectTensorNear(outputs[0], reference, 0.0f);
+  test::ExpectTensorNear(outputs[1], means, 0.0f);
+  test::ExpectTensorNear(outputs[2], std::vector<float>(channels, 1.0f), 0.0f);
+  auto grad = MakeTensor(shape, std::vector<float>(values.size(), 0.5f), false);
+  auto grads = fn->Backward({grad, nullptr, nullptr});
+  test::ExpectTensorNear(grads[0], 0.0f, 0.0f);
+  test::ExpectTensorNear(grads[1], 0.0f, 0.0f);
+  test::ExpectTensorNear(grads[2], static_cast<float>(batch * area) / 2, 0.0f);
+}
+
 INFINI_TRAIN_REGISTER_TEST(AutogradBatchNorm2dTest);

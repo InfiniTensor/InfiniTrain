@@ -64,7 +64,8 @@ BatchNorm2dForward(const std::shared_ptr<Tensor> &input,
   const int64_t channels = input->Dims()[1];
   const int64_t height = input->Dims()[2];
   const int64_t width = input->Dims()[3];
-  const int64_t count = batch * height * width;
+  const int64_t area = height * width;
+  const int64_t count = batch * area;
   CHECK_GT(channels, 0);
   CHECK_GT(count, 0);
 
@@ -107,17 +108,21 @@ BatchNorm2dForward(const std::shared_ptr<Tensor> &input,
   float *running_var_ptr =
       running_var ? static_cast<float *>(running_var->DataPtr()) : nullptr;
 
+  // Each channel owns its reductions, affine parameters and running state.
+  // The reduction within a channel remains in N, then H/W order.
+#ifdef USE_OMP
+#pragma omp parallel for schedule( \
+        static) if (channels >= 8 && input->NumElements() >= 32768)
+#endif
   for (int64_t channel = 0; channel < channels; ++channel) {
     double mean = 0.0;
     double variance = 0.0;
     if (training) {
       double sum = 0.0;
       for (int64_t n = 0; n < batch; ++n) {
-        for (int64_t h = 0; h < height; ++h) {
-          const int64_t row = ((n * channels + channel) * height + h) * width;
-          for (int64_t w = 0; w < width; ++w) {
-            sum += input_ptr[row + w];
-          }
+        const auto plane = (n * channels + channel) * area;
+        for (int64_t i = 0; i < area; ++i) {
+          sum += input_ptr[plane + i];
         }
       }
       mean = sum / static_cast<double>(count);
@@ -125,12 +130,10 @@ BatchNorm2dForward(const std::shared_ptr<Tensor> &input,
       // Second pass keeps the variance accurate for large activations.
       double squared_sum = 0.0;
       for (int64_t n = 0; n < batch; ++n) {
-        for (int64_t h = 0; h < height; ++h) {
-          const int64_t row = ((n * channels + channel) * height + h) * width;
-          for (int64_t w = 0; w < width; ++w) {
-            const double diff = input_ptr[row + w] - mean;
-            squared_sum += diff * diff;
-          }
+        const auto plane = (n * channels + channel) * area;
+        for (int64_t i = 0; i < area; ++i) {
+          const double diff = input_ptr[plane + i] - mean;
+          squared_sum += diff * diff;
         }
       }
       variance = squared_sum / static_cast<double>(count);
@@ -157,15 +160,13 @@ BatchNorm2dForward(const std::shared_ptr<Tensor> &input,
     const float channel_mean = mean_ptr[channel];
     const float channel_invstd = invstd_ptr[channel];
     for (int64_t n = 0; n < batch; ++n) {
-      for (int64_t h = 0; h < height; ++h) {
-        const int64_t row = ((n * channels + channel) * height + h) * width;
-        for (int64_t w = 0; w < width; ++w) {
-          const float normalized =
-              (input_ptr[row + w] - channel_mean) * channel_invstd;
-          output_ptr[row + w] =
-              weight_ptr ? weight_ptr[channel] * normalized + bias_ptr[channel]
-                         : normalized;
-        }
+      const auto plane = (n * channels + channel) * area;
+      for (int64_t i = 0; i < area; ++i) {
+        const float normalized =
+            (input_ptr[plane + i] - channel_mean) * channel_invstd;
+        output_ptr[plane + i] =
+            weight_ptr ? weight_ptr[channel] * normalized + bias_ptr[channel]
+                       : normalized;
       }
     }
   }
@@ -200,7 +201,8 @@ BatchNorm2dBackward(const std::shared_ptr<Tensor> &grad_output,
   const int64_t channels = input->Dims()[1];
   const int64_t height = input->Dims()[2];
   const int64_t width = input->Dims()[3];
-  const int64_t count = batch * height * width;
+  const int64_t area = height * width;
+  const int64_t count = batch * area;
   CHECK_GT(count, 0);
   CheckChannelVector(weight, channels, "weight");
   CheckChannelVector(bias, channels, "bias");
@@ -232,18 +234,22 @@ BatchNorm2dBackward(const std::shared_ptr<Tensor> &grad_output,
   const float *invstd_ptr = static_cast<const float *>(save_invstd->DataPtr());
 
   const double inv_count = 1.0 / static_cast<double>(count);
+#ifdef USE_OMP
+#pragma omp parallel for schedule( \
+        static) if (channels >= 8 && input->NumElements() >= 32768)
+#endif
   for (int64_t channel = 0; channel < channels; ++channel) {
     const float mean = mean_ptr[channel];
     const float invstd = invstd_ptr[channel];
 
     double sum_grad = 0.0;
     double sum_grad_xhat = 0.0;
-    for (int64_t n = 0; n < batch; ++n) {
-      for (int64_t h = 0; h < height; ++h) {
-        const int64_t row = ((n * channels + channel) * height + h) * width;
-        for (int64_t w = 0; w < width; ++w) {
-          const double grad = grad_ptr[row + w];
-          const double xhat = (input_ptr[row + w] - mean) * invstd;
+    if (training || grad_weight_ptr) {
+      for (int64_t n = 0; n < batch; ++n) {
+        const auto plane = (n * channels + channel) * area;
+        for (int64_t i = 0; i < area; ++i) {
+          const double grad = grad_ptr[plane + i];
+          const double xhat = (input_ptr[plane + i] - mean) * invstd;
           sum_grad += grad;
           sum_grad_xhat += grad * xhat;
         }
@@ -258,24 +264,22 @@ BatchNorm2dBackward(const std::shared_ptr<Tensor> &grad_output,
     const double mean_grad = sum_grad * inv_count;
     const double mean_grad_xhat = sum_grad_xhat * inv_count;
     for (int64_t n = 0; n < batch; ++n) {
-      for (int64_t h = 0; h < height; ++h) {
-        const int64_t row = ((n * channels + channel) * height + h) * width;
-        for (int64_t w = 0; w < width; ++w) {
-          const double grad = grad_ptr[row + w];
-          double value = 0.0;
-          if (training) {
-            const double xhat = (input_ptr[row + w] - mean) * invstd;
-            value = (grad - mean_grad - xhat * mean_grad_xhat) * invstd;
-          } else {
-            // Evaluation statistics are constants, so the cross-sample terms
-            // of the training formula do not apply.
-            value = grad * invstd;
-          }
-          if (weight_ptr) {
-            value *= weight_ptr[channel];
-          }
-          grad_input_ptr[row + w] = static_cast<float>(value);
+      const auto plane = (n * channels + channel) * area;
+      for (int64_t i = 0; i < area; ++i) {
+        const double grad = grad_ptr[plane + i];
+        double value = 0.0;
+        if (training) {
+          const double xhat = (input_ptr[plane + i] - mean) * invstd;
+          value = (grad - mean_grad - xhat * mean_grad_xhat) * invstd;
+        } else {
+          // Evaluation statistics are constants, so the cross-sample terms
+          // of the training formula do not apply.
+          value = grad * invstd;
         }
+        if (weight_ptr) {
+          value *= weight_ptr[channel];
+        }
+        grad_input_ptr[plane + i] = static_cast<float>(value);
       }
     }
   }

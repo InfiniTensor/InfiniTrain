@@ -4,6 +4,7 @@
 #include <limits>
 #include <memory>
 #include <ostream>
+#include <utility>
 #include <vector>
 
 #include "Eigen/Dense"
@@ -165,6 +166,147 @@ int64_t FanIn(const ConvGeometry &g) {
 bool IsPointwise(const ConvGeometry &g) {
   return g.kernel_height == 1 && g.kernel_width == 1 && g.stride_h == 1 &&
          g.stride_w == 1 && g.pad_h == 0 && g.pad_w == 0;
+}
+
+bool UseDepthwise3x3(const ConvGeometry &g) {
+  return g.in_per_group == 1 && g.out_per_group == 1 && g.kernel_height == 3 &&
+         g.kernel_width == 3 && g.pad_h == 1 && g.pad_w == 1 &&
+         g.stride_h == g.stride_w && (g.stride_h == 1 || g.stride_h == 2);
+}
+
+#ifdef USE_OMP
+bool ParallelDepthwise(const ConvGeometry &g) {
+  return g.batch * g.out_channels * g.out_height * g.out_width >= 8192;
+}
+#endif
+
+// Valid output positions for one tap with unit padding. Keeping the range
+// outside the inner loop avoids per-element bounds checks.
+template <int64_t Stride>
+std::pair<int64_t, int64_t> DepthwiseTapSpan(int64_t input_size,
+                                             int64_t output_size, int64_t tap) {
+  const auto last_numerator = input_size - tap;
+  return {tap == 0 ? 1 : 0,
+          last_numerator < 0
+              ? 0
+              : std::min(output_size, last_numerator / Stride + 1)};
+}
+
+template <int64_t Stride>
+void ForwardDepthwise3x3(const ConvGeometry &g, const float *x, const float *w,
+                         const float *bias, float *y) {
+  const auto in_area = g.in_height * g.in_width;
+  const auto out_area = g.out_height * g.out_width;
+  constexpr int64_t kTile = 64;
+  std::array<std::pair<int64_t, int64_t>, 3> col_span;
+  for (int64_t kw = 0; kw < 3; ++kw) {
+    col_span[kw] = DepthwiseTapSpan<Stride>(g.in_width, g.out_width, kw);
+  }
+#ifdef USE_OMP
+#pragma omp parallel for schedule(static) if (ParallelDepthwise(g))
+#endif
+  for (int64_t plane = 0; plane < g.batch * g.out_channels; ++plane) {
+    const auto channel = plane % g.out_channels;
+    const auto *src = x + plane * in_area;
+    const auto *weights = w + channel * 9;
+    auto *dst = y + plane * out_area;
+    std::array<double, kTile> sums;
+    const double initial = bias ? bias[channel] : 0.0;
+    for (int64_t oh = 0; oh < g.out_height; ++oh) {
+      const auto first_h = oh * Stride - 1;
+      for (int64_t tile = 0; tile < g.out_width; tile += kTile) {
+        const auto end = std::min(tile + kTile, g.out_width);
+        std::fill_n(sums.data(), end - tile, initial);
+        for (int64_t kh = 0; kh < 3; ++kh) {
+          const auto ih = first_h + kh;
+          if (ih < 0 || ih >= g.in_height) continue;
+          const auto *row = src + ih * g.in_width;
+          for (int64_t kw = 0; kw < 3; ++kw) {
+            const auto [first, last] = col_span[kw];
+            const auto stop = std::min(end, last);
+            const double weight = weights[kh * 3 + kw];
+            for (int64_t ow = std::max(tile, first); ow < stop; ++ow) {
+              sums[ow - tile] +=
+                  static_cast<double>(row[ow * Stride + kw - 1]) * weight;
+            }
+          }
+        }
+        for (int64_t ow = tile; ow < end; ++ow) {
+          dst[oh * g.out_width + ow] = static_cast<float>(sums[ow - tile]);
+        }
+      }
+    }
+  }
+}
+
+template <int64_t Stride>
+void BackwardInputDepthwise3x3(const ConvGeometry &g, const float *dy,
+                               const float *w, float *dx) {
+  const auto in_area = g.in_height * g.in_width;
+  const auto out_area = g.out_height * g.out_width;
+#ifdef USE_OMP
+#pragma omp parallel for schedule(static) if (ParallelDepthwise(g))
+#endif
+  for (int64_t plane = 0; plane < g.batch * g.out_channels; ++plane) {
+    const auto *weights = w + (plane % g.out_channels) * 9;
+    const auto *src = dy + plane * out_area;
+    auto *dst = dx + plane * in_area;
+    // Gather in ascending (oh, ow) order, exactly as the reference
+    // scatter visits each destination. Each plane is independently owned.
+    for (int64_t ih = 0; ih < g.in_height; ++ih) {
+      const auto first_h = ih == 0 ? 0 : (ih + Stride - 2) / Stride;
+      const auto last_h = std::min(g.out_height, (ih + 1) / Stride + 1);
+      for (int64_t iw = 0; iw < g.in_width; ++iw) {
+        const auto first_w = iw == 0 ? 0 : (iw + Stride - 2) / Stride;
+        const auto last_w = std::min(g.out_width, (iw + 1) / Stride + 1);
+        float sum = 0.0f;
+        for (int64_t oh = first_h; oh < last_h; ++oh) {
+          const auto *grad_row = src + oh * g.out_width;
+          const auto *kernel_row = weights + (ih - oh * Stride + 1) * 3;
+          for (int64_t ow = first_w; ow < last_w; ++ow) {
+            sum += grad_row[ow] * kernel_row[iw - ow * Stride + 1];
+          }
+        }
+        dst[ih * g.in_width + iw] = sum;
+      }
+    }
+  }
+}
+
+template <int64_t Stride>
+void BackwardWeightDepthwise3x3(const ConvGeometry &g, const float *dy,
+                                const float *x, float *dw) {
+  const auto in_area = g.in_height * g.in_width;
+  const auto out_area = g.out_height * g.out_width;
+#ifdef USE_OMP
+#pragma omp parallel for schedule(static) if (ParallelDepthwise(g))
+#endif
+  for (int64_t c = 0; c < g.out_channels; ++c) {
+    // Each filter weight retains the reference (n, oh, ow) reduction order.
+    for (int64_t kh = 0; kh < 3; ++kh) {
+      const auto [first_h, last_h] =
+          DepthwiseTapSpan<Stride>(g.in_height, g.out_height, kh);
+      for (int64_t kw = 0; kw < 3; ++kw) {
+        const auto [first_w, last_w] =
+            DepthwiseTapSpan<Stride>(g.in_width, g.out_width, kw);
+        double sum = 0.0;
+        for (int64_t n = 0; n < g.batch; ++n) {
+          const auto plane = n * g.out_channels + c;
+          const auto *input = x + plane * in_area;
+          const auto *grad = dy + plane * out_area;
+          for (int64_t oh = first_h; oh < last_h; ++oh) {
+            const auto *input_row = input + (oh * Stride + kh - 1) * g.in_width;
+            const auto *grad_row = grad + oh * g.out_width;
+            for (int64_t ow = first_w; ow < last_w; ++ow) {
+              sum += static_cast<double>(grad_row[ow]) *
+                     input_row[ow * Stride + kw - 1];
+            }
+          }
+        }
+        dw[c * 9 + kh * 3 + kw] = static_cast<float>(sum);
+      }
+    }
+  }
 }
 
 constexpr int64_t kMinPackedPositions = 16;
@@ -441,6 +583,14 @@ std::shared_ptr<Tensor> Conv2dForward(const std::shared_ptr<Tensor> &input,
   const auto *w = static_cast<const float *>(weight->DataPtr());
   const auto *b = bias ? static_cast<const float *>(bias->DataPtr()) : nullptr;
   auto *y = static_cast<float *>(output->DataPtr());
+  if (UseDepthwise3x3(g)) {
+    if (g.stride_h == 1) {
+      ForwardDepthwise3x3<1>(g, x, w, b, y);
+    } else {
+      ForwardDepthwise3x3<2>(g, x, w, b, y);
+    }
+    return output;
+  }
   if (UseSmallPointwise(g)) {
     ForwardSmallPointwise(g, x, w, b, y);
     return output;
@@ -472,6 +622,14 @@ std::shared_ptr<Tensor> Conv2dBackwardInput(
   const auto *dy = static_cast<const float *>(grad_output->DataPtr());
   const auto *w = static_cast<const float *>(weight->DataPtr());
   auto *dx = static_cast<float *>(grad_input->DataPtr());
+  if (UseDepthwise3x3(g)) {
+    if (g.stride_h == 1) {
+      BackwardInputDepthwise3x3<1>(g, dy, w, dx);
+    } else {
+      BackwardInputDepthwise3x3<2>(g, dy, w, dx);
+    }
+    return grad_input;
+  }
   std::fill_n(dx, grad_input->NumElements(), 0.0f);
   if (UseSmallPointwise(g)) {
     BackwardInputSmallPointwise(g, dy, w, dx);
@@ -501,6 +659,14 @@ std::shared_ptr<Tensor> Conv2dBackwardWeight(
   const auto *dy = static_cast<const float *>(grad_output->DataPtr());
   const auto *x = static_cast<const float *>(input->DataPtr());
   auto *dw = static_cast<float *>(grad_weight->DataPtr());
+  if (UseDepthwise3x3(g)) {
+    if (g.stride_h == 1) {
+      BackwardWeightDepthwise3x3<1>(g, dy, x, dw);
+    } else {
+      BackwardWeightDepthwise3x3<2>(g, dy, x, dw);
+    }
+    return grad_weight;
+  }
   if (UseSmallPointwise(g)) {
     BackwardWeightSmallPointwise(g, dy, x, dw);
     return grad_weight;

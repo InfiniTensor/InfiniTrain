@@ -53,4 +53,36 @@ TEST_P(AutogradReLUTest, ReLU6BoundariesAndNaN) {
   test::ExpectTensorNear(input->grad(), {0, 0, 3, 0, 0, 6}, 0.0f);
 }
 
+TEST_P(AutogradReLUTest, ReLU6LargeTensorPreservesBoundsAndNaN) {
+  ONLY_CPU();
+  constexpr int64_t count = 6 * 32768;
+  const std::vector<int64_t> dims{count};
+  const std::vector<float> pattern{
+      -1, 0, 2, 6, 7, std::numeric_limits<float>::quiet_NaN()};
+  const std::vector<float> expected{0, 0, 2, 6, 6};
+  std::vector<float> x(count);
+  std::vector<float> expected_dx(count);
+  for (int64_t i = 0; i < count; ++i) {
+    x[i] = pattern[i % 6];
+    expected_dx[i] = i % 6 == 2 || i % 6 == 5 ? 1.0f : 0.0f;
+  }
+  auto input =
+      std::make_shared<Tensor>(x.data(), dims, DataType::kFLOAT32, Device())
+          ->RequiresGrad();
+  nn::ReLU6 activation;
+  auto output = activation({input})[0];
+  const auto *y = static_cast<const float *>(output->DataPtr());
+  for (int64_t i = 0; i < count; ++i) {
+    if (i % 6 == 5) {
+      ASSERT_TRUE(std::isnan(y[i]));
+    } else {
+      ASSERT_EQ(y[i], expected[i % 6]);
+    }
+  }
+  const std::vector<float> dy(count, 1.0f);
+  output->Backward(
+      std::make_shared<Tensor>(dy.data(), dims, DataType::kFLOAT32, Device()));
+  test::ExpectTensorNear(input->grad(), expected_dx, 0.0f);
+}
+
 INFINI_TRAIN_REGISTER_TEST(AutogradReLUTest);

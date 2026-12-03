@@ -18,6 +18,14 @@ void CheckReLUTensor(const std::shared_ptr<Tensor> &tensor) {
   CHECK(tensor->Dtype() == DataType::kFLOAT32);
   CHECK(tensor->IsContiguous());
 }
+// The kernels read disjoint elements and write a freshly allocated tensor.
+template <typename Fn>
+void ForEachActivationElement(size_t size, Fn fn) {
+#ifdef USE_OMP
+#pragma omp parallel for simd schedule(static) if (size >= 131072)
+#endif
+  for (size_t i = 0; i < size; ++i) fn(i);
+}
 }  // namespace
 
 std::shared_ptr<Tensor> ReLUForward(const std::shared_ptr<Tensor> &input) {
@@ -55,10 +63,10 @@ std::shared_ptr<Tensor> ReLU6Forward(const std::shared_ptr<Tensor> &input) {
                                          input->GetDevice());
   const auto *x = static_cast<const float *>(input->DataPtr());
   auto *y = static_cast<float *>(output->DataPtr());
-  for (size_t i = 0; i < input->NumElements(); ++i) {
+  ForEachActivationElement(input->NumElements(), [&](size_t i) {
     // Use the same threshold convention as PyTorch (preserve input NaN).
     y[i] = x[i] <= 0.0f ? 0.0f : std::min(x[i], 6.0f);
-  }
+  });
   return output;
 }
 
@@ -74,9 +82,9 @@ std::shared_ptr<Tensor> ReLU6Backward(
   const auto *dy = static_cast<const float *>(grad_output->DataPtr());
   const auto *y = static_cast<const float *>(output->DataPtr());
   auto *dx = static_cast<float *>(grad_input->DataPtr());
-  for (size_t i = 0; i < output->NumElements(); ++i) {
+  ForEachActivationElement(output->NumElements(), [&](size_t i) {
     dx[i] = (y[i] <= 0.0f || y[i] >= 6.0f) ? 0.0f : dy[i];
-  }
+  });
   return grad_input;
 }
 }  // namespace infini_train::kernels::cpu

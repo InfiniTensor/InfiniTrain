@@ -197,6 +197,69 @@ TEST_P(AutogradConv2dTest, DepthwiseMultiplierTwo) {
       {-0.453125, 0.03125, 0.25, 0.46875});
 }
 
+TEST_P(AutogradConv2dTest, Depthwise3x3MatchesScalarReference) {
+  ONLY_CPU();
+  constexpr int64_t batch = 3;
+  constexpr int64_t channels = 16;
+  const std::vector<int64_t> pad{1, 1};
+  for (const int64_t stride : {1, 2}) {
+    for (const int64_t width : {1, 70}) {
+      const int64_t height = width == 1 ? 1 : 5;
+      const int64_t oh = (height - 1) / stride + 1;
+      const int64_t ow = (width - 1) / stride + 1;
+      const std::vector<int64_t> x_shape{batch, channels, height, width};
+      const std::vector<int64_t> w_shape{channels, 1, 3, 3};
+      const std::vector<int64_t> y_shape{batch, channels, oh, ow};
+      auto x = MakeTensor(x_shape, 5, 3);
+      auto w = MakeTensor(w_shape, 7, 2);
+      auto b = MakeTensor({channels}, 3, 4);
+      auto dy = MakeTensor(y_shape, 11, 1, false);
+      const auto *xv = static_cast<const float *>(x->DataPtr());
+      const auto *wv = static_cast<const float *>(w->DataPtr());
+      const auto *bv = static_cast<const float *>(b->DataPtr());
+      const auto *dyv = static_cast<const float *>(dy->DataPtr());
+      std::vector<float> y_ref(dy->NumElements(), 0);
+      std::vector<float> dx_ref(x->NumElements(), 0);
+      std::vector<float> dw_ref(w->NumElements(), 0);
+      std::vector<float> db_ref(b->NumElements(), 0);
+      for (int64_t n = 0; n < batch; ++n) {
+        for (int64_t c = 0; c < channels; ++c) {
+          for (int64_t out_h = 0; out_h < oh; ++out_h) {
+            for (int64_t out_w = 0; out_w < ow; ++out_w) {
+              const auto yi = ((n * channels + c) * oh + out_h) * ow + out_w;
+              y_ref[yi] = bv[c];
+              db_ref[c] += dyv[yi];
+              for (int64_t kh = 0; kh < 3; ++kh) {
+                const auto in_h = out_h * stride + kh - 1;
+                if (in_h < 0 || in_h >= height) continue;
+                for (int64_t kw = 0; kw < 3; ++kw) {
+                  const auto in_w = out_w * stride + kw - 1;
+                  if (in_w < 0 || in_w >= width) continue;
+                  const auto xi =
+                      ((n * channels + c) * height + in_h) * width + in_w;
+                  const auto wi = c * 9 + kh * 3 + kw;
+                  y_ref[yi] += xv[xi] * wv[wi];
+                  dx_ref[xi] += dyv[yi] * wv[wi];
+                  dw_ref[wi] += dyv[yi] * xv[xi];
+                }
+              }
+            }
+          }
+        }
+      }
+      auto fn = std::make_shared<autograd::Conv2d>(
+          std::vector<int64_t>{stride, stride}, pad, channels);
+      auto y = fn->Apply({x, w, b})[0];
+      ASSERT_EQ(y->Dims(), y_shape);
+      test::ExpectTensorNear(y, y_ref, 1e-5f);
+      y->Backward(dy);
+      test::ExpectTensorNear(x->grad(), dx_ref, 1e-5f);
+      test::ExpectTensorNear(w->grad(), dw_ref, 1e-5f);
+      test::ExpectTensorNear(b->grad(), db_ref, 1e-5f);
+    }
+  }
+}
+
 TEST_P(AutogradConv2dTest, FrozenInputsPreserveGradientSlots) {
   ONLY_CPU();
   const std::vector<int64_t> stride{1, 1};
