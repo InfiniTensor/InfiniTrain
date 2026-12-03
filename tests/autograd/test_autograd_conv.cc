@@ -96,16 +96,17 @@ TEST_P(AutogradConv2dTest, PointwiseWithBias) {
       {-0.7890625, 0.17773438, 1, -0.44921875}, {-0.453125, -0.125});
 }
 
-TEST_P(AutogradConv2dTest, SmallSpatialPointwiseMatchesScalarReference) {
+TEST_P(AutogradConv2dTest, PointwiseSmallMapsAndBatchTailMatchScalarReference) {
   ONLY_CPU();
   // Area 1 exercises the serial fast path; area 6 also crosses its OpenMP
   // threshold when the CPU suite is run with multiple OpenMP threads.
-  constexpr int64_t batch = 48;
+  constexpr int64_t batch = 49;
   constexpr int64_t groups = 2;
   constexpr int64_t inputs = 8;
   constexpr int64_t outputs = 9;
-  for (const auto width : {1, 3}) {
-    const int64_t height = width == 1 ? 1 : 2;
+  for (const auto width : {1, 3, 4}) {
+    // The 4x4 case also exercises the partial final batch panel.
+    const int64_t height = width == 3 ? 2 : width;
     const int64_t area = height * width;
     const std::vector<int64_t> x_shape{batch, groups * inputs, height, width};
     const std::vector<int64_t> w_shape{groups * outputs, inputs, 1, 1};

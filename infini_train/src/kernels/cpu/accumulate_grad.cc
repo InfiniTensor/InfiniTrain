@@ -11,9 +11,11 @@
 namespace infini_train::kernels::cpu {
 void AccumulateGrad(const std::shared_ptr<Tensor> &gradient, float rate,
                     const std::shared_ptr<Tensor> &tensor) {
-  for (int64_t idx = 0; idx < gradient->NumElements(); ++idx) {
-    static_cast<float *>(tensor->DataPtr())[idx] +=
-        rate * static_cast<const float *>(gradient->DataPtr())[idx];
+  const auto count = gradient->NumElements();
+  const auto *src = static_cast<const float *>(gradient->DataPtr());
+  auto *dst = static_cast<float *>(tensor->DataPtr());
+  for (size_t idx = 0; idx < count; ++idx) {
+    dst[idx] += rate * src[idx];
   }
 }
 
