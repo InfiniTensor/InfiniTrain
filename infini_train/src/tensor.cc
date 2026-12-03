@@ -698,6 +698,33 @@ std::vector<std::shared_ptr<Tensor>> Tensor::Split(int split_size, int dim) {
       ->Apply({shared_from_this()});
 }
 
+std::vector<std::shared_ptr<Tensor>> Tensor::Split(
+    const std::vector<int64_t> &split_sizes, int dim) {
+  if (dim < 0) {
+    dim += static_cast<int>(Dims().size());
+  }
+  return std::make_shared<autograd::Split>(split_sizes, dim)
+      ->Apply({shared_from_this()});
+}
+
+std::vector<std::shared_ptr<Tensor>> Tensor::Chunk(int64_t chunks, int dim) {
+  CHECK_GT(chunks, 0) << "Chunk count must be > 0.";
+  const auto &dims = Dims();
+  if (dim < 0) {
+    dim += static_cast<int>(dims.size());
+  }
+  CHECK_GE(dim, 0);
+  CHECK_LT(dim, static_cast<int>(dims.size()));
+  const int64_t dim_size = dims[dim];
+  const int64_t split_size =
+      dim_size == 0 ? 1 : std::max<int64_t>(1, (dim_size + chunks - 1) / chunks);
+  if (dim_size == 0) {
+    std::vector<int64_t> zero_sizes(static_cast<size_t>(chunks), 0);
+    return Split(zero_sizes, dim);
+  }
+  return Split(split_size, dim);
+}
+
 std::shared_ptr<Tensor> Tensor::Gather(int dim,
                                        const std::shared_ptr<Tensor> &index) {
   CHECK(GetDevice() == index->GetDevice())
@@ -715,7 +742,26 @@ std::shared_ptr<Tensor> Tensor::RepeatInterleave(int64_t repeat, int64_t dim) {
 }
 
 std::shared_ptr<Tensor> Tensor::View(const std::vector<int64_t> &dims) {
-  return std::make_shared<autograd::NoOp>(dims)->Apply({shared_from_this()})[0];
+  if (FeedbackManager::Instance().ShouldForceLegacy("View")) {
+    auto inferred =
+        TensorImpl::InferViewShape(static_cast<int64_t>(NumElements()), dims);
+    auto input_contig = FeedbackManager::Instance().EnsureContiguous(
+        shared_from_this(), "View", "input",
+        FallbackReason::kForcedLegacyFallback, "Forced legacy NoOp View");
+    return std::make_shared<autograd::NoOp>(inferred)->Apply(
+        {input_contig})[0];
+  }
+  return std::make_shared<autograd::View>(dims)->Apply({shared_from_this()})[0];
+}
+
+std::shared_ptr<Tensor> Tensor::Reshape(const std::vector<int64_t> &dims) {
+  return std::make_shared<autograd::Reshape>(dims)->Apply(
+      {shared_from_this()})[0];
+}
+
+std::shared_ptr<Tensor> Tensor::Expand(const std::vector<int64_t> &dims) {
+  return std::make_shared<autograd::Expand>(dims)->Apply(
+      {shared_from_this()})[0];
 }
 
 std::shared_ptr<Tensor> Tensor::AsStrided(
@@ -741,7 +787,7 @@ std::shared_ptr<Tensor> Tensor::Flatten(int64_t start, int64_t end) {
   auto ndim = dims.size();
   auto start_dim = start >= 0 ? start : start + ndim;
   auto end_dim = end >= 0 ? end : end + ndim;
-  CHECK(start_dim >= 0 && end_dim >= start_dim && end_dim <= ndim);
+  CHECK(start_dim >= 0 && end_dim >= start_dim && end_dim < ndim);
 
   std::vector<int64_t> new_shape;
   int64_t flatten_size = 1;
@@ -756,7 +802,7 @@ std::shared_ptr<Tensor> Tensor::Flatten(int64_t start, int64_t end) {
     }
   }
 
-  return Contiguous()->View(new_shape);
+  return Reshape(new_shape);
 }
 
 std::shared_ptr<Tensor> Tensor::Squeeze(int64_t dim) {
@@ -772,7 +818,7 @@ std::shared_ptr<Tensor> Tensor::Squeeze(int64_t dim) {
 
   new_shape.erase(new_shape.begin() + dim);
 
-  return Contiguous()->View(new_shape);
+  return View(new_shape);
 }
 
 std::shared_ptr<Tensor> Tensor::Unsqueeze(int64_t dim) {
@@ -786,7 +832,7 @@ std::shared_ptr<Tensor> Tensor::Unsqueeze(int64_t dim) {
   std::vector<int64_t> new_shape = dims;
   new_shape.insert(new_shape.begin() + dim, 1);
 
-  return Contiguous()->View(new_shape);
+  return View(new_shape);
 }
 
 std::shared_ptr<Tensor> Tensor::Slice(const std::vector<int64_t> &starts,
@@ -815,8 +861,31 @@ std::shared_ptr<Tensor> Tensor::Slice(int64_t dim, int64_t start, int64_t end,
   return Slice(starts, ends, steps);
 }
 
+std::shared_ptr<Tensor> Tensor::Narrow(int64_t dim, int64_t start,
+                                       int64_t length) {
+  const auto &dims = Dims();
+  const int64_t ndim = static_cast<int64_t>(dims.size());
+  if (dim < 0) {
+    dim += ndim;
+  }
+  CHECK_GE(dim, 0);
+  CHECK_LT(dim, ndim);
+  if (start < 0) {
+    start += dims[dim];
+  }
+  CHECK_GE(start, 0);
+  CHECK_GE(length, 0);
+  CHECK_LE(start + length, dims[dim]);
+  return Slice(dim, start, start + length, 1);
+}
+
 std::shared_ptr<Tensor> Tensor::Transpose(int dim0, int dim1) {
   return std::make_shared<autograd::Transpose>(dim0, dim1)
+      ->Apply({shared_from_this()})[0];
+}
+
+std::shared_ptr<Tensor> Tensor::Permute(const std::vector<int64_t> &dims) {
+  return std::make_shared<autograd::Permute>(dims)
       ->Apply({shared_from_this()})[0];
 }
 

@@ -15,16 +15,60 @@
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
+#include "infini_train/include/tensor_impl.h"
 
 namespace infini_train::kernels::cpu {
 namespace {
 
+std::vector<int64_t> ComputeStridedOffsetTable(
+    const std::vector<int64_t> &out_dims, const std::vector<int64_t> &in_dims,
+    const std::vector<int64_t> &in_strides) {
+  const int ndim = static_cast<int>(out_dims.size());
+  std::vector<int64_t> padded_dims(ndim, 1);
+  std::vector<int64_t> padded_strides(ndim, 0);
+  std::copy_backward(in_dims.begin(), in_dims.end(), padded_dims.end());
+  std::copy_backward(in_strides.begin(), in_strides.end(), padded_strides.end());
+  for (int i = 0; i < ndim; ++i) {
+    if (padded_dims[i] == 1 && out_dims[i] > 1) {
+      padded_strides[i] = 0;
+    }
+  }
+  return padded_strides;
+}
+
+int64_t StridedOffsetFromLinear(int64_t idx, int ndim,
+                                const std::vector<int64_t> &out_strides,
+                                const std::vector<int64_t> &in_strides) {
+  int64_t rem = idx;
+  int64_t offset = 0;
+  for (int i = 0; i < ndim; ++i) {
+    const int64_t coord = rem / out_strides[i];
+    rem %= out_strides[i];
+    offset += coord * in_strides[i];
+  }
+  return offset;
+}
+
 std::shared_ptr<Tensor> UnaryForward(const std::shared_ptr<Tensor> &input,
                                      std::function<float(float)> unary_fn) {
   auto output = std::make_shared<Tensor>(input->Dims(), DataType::kFLOAT32);
-  for (int64_t idx = 0; idx < output->NumElements(); ++idx) {
-    static_cast<float *>(output->DataPtr())[idx] =
-        unary_fn(static_cast<float *>(input->DataPtr())[idx]);
+  const float *in_ptr = static_cast<const float *>(input->DataPtr());
+  float *out_ptr = static_cast<float *>(output->DataPtr());
+  const int64_t numel = static_cast<int64_t>(output->NumElements());
+  if (input->IsContiguous()) {
+    for (int64_t idx = 0; idx < numel; ++idx) {
+      out_ptr[idx] = unary_fn(in_ptr[idx]);
+    }
+  } else {
+    const auto &dims = input->Dims();
+    const auto &in_strides = input->Strides();
+    const auto out_strides = TensorImpl::ComputeContiguousStrides(dims);
+    const int ndim = static_cast<int>(dims.size());
+    for (int64_t idx = 0; idx < numel; ++idx) {
+      const int64_t in_off =
+          StridedOffsetFromLinear(idx, ndim, out_strides, in_strides);
+      out_ptr[idx] = unary_fn(in_ptr[in_off]);
+    }
   }
   return output;
 }
@@ -34,10 +78,30 @@ std::shared_ptr<Tensor> UnaryBackward(
     const std::shared_ptr<Tensor> &a, std::function<float(float)> unary_fn) {
   auto grad_input =
       std::make_shared<Tensor>(grad_output->Dims(), DataType::kFLOAT32);
-  for (int idx = 0; idx < grad_input->NumElements(); ++idx) {
-    const float x = a ? static_cast<float *>(a->DataPtr())[idx] : 0.0f;
-    const float grad = static_cast<float *>(grad_output->DataPtr())[idx];
-    static_cast<float *>(grad_input->DataPtr())[idx] = grad * unary_fn(x);
+  const float *grad_ptr = static_cast<const float *>(grad_output->DataPtr());
+  const float *a_ptr = a ? static_cast<const float *>(a->DataPtr()) : nullptr;
+  float *out_ptr = static_cast<float *>(grad_input->DataPtr());
+  const int64_t numel = static_cast<int64_t>(grad_input->NumElements());
+
+  if (grad_output->IsContiguous() && (!a || a->IsContiguous())) {
+    for (int64_t idx = 0; idx < numel; ++idx) {
+      const float x = a_ptr ? a_ptr[idx] : 0.0f;
+      out_ptr[idx] = grad_ptr[idx] * unary_fn(x);
+    }
+  } else {
+    const auto &dims = grad_output->Dims();
+    const int ndim = static_cast<int>(dims.size());
+    const auto out_strides = TensorImpl::ComputeContiguousStrides(dims);
+    const auto &grad_strides = grad_output->Strides();
+    const auto a_strides = a ? a->Strides() : std::vector<int64_t>(ndim, 0);
+    for (int64_t idx = 0; idx < numel; ++idx) {
+      const int64_t g_off =
+          StridedOffsetFromLinear(idx, ndim, out_strides, grad_strides);
+      const int64_t a_off =
+          a ? StridedOffsetFromLinear(idx, ndim, out_strides, a_strides) : 0;
+      const float x = a_ptr ? a_ptr[a_off] : 0.0f;
+      out_ptr[idx] = grad_ptr[g_off] * unary_fn(x);
+    }
   }
   return grad_input;
 }
@@ -49,30 +113,33 @@ std::shared_ptr<Tensor> BinaryForward(
   // broadcasting from b to a is assumed by default
   CHECK(a->Dtype() == b->Dtype() && a->NumElements() >= b->NumElements() &&
         a->NumElements() % b->NumElements() == 0);
-  auto out_dims = a->Dims();
+  const auto &out_dims = a->Dims();
   auto output = std::make_shared<Tensor>(out_dims, DataType::kFLOAT32);
-  int64_t num_elements = output->NumElements();
-
-  auto out_strides = ComputeStrides(out_dims);
-  auto b_strides = ComputeStrides(b->Dims());
-
-  int ndim = out_dims.size();
-  std::vector<int64_t> b_padded_dims = b->Dims();
-  b_padded_dims.insert(b_padded_dims.begin(), ndim - b_padded_dims.size(), 1);
-  b_strides.insert(b_strides.begin(), ndim - b_strides.size(), 0);
+  const int64_t num_elements = static_cast<int64_t>(output->NumElements());
 
   float *out_ptr = static_cast<float *>(output->DataPtr());
-  const float *a_ptr = static_cast<float *>(a->DataPtr());
-  const float *b_ptr = static_cast<float *>(b->DataPtr());
+  const float *a_ptr = static_cast<const float *>(a->DataPtr());
+  const float *b_ptr = static_cast<const float *>(b->DataPtr());
+
+  if (out_dims == b->Dims() && a->IsContiguous() && b->IsContiguous()) {
+    for (int64_t idx = 0; idx < num_elements; ++idx) {
+      out_ptr[idx] = binary_fn(a_ptr[idx], b_ptr[idx]);
+    }
+    return output;
+  }
+
+  const int ndim = static_cast<int>(out_dims.size());
+  const auto out_strides = TensorImpl::ComputeContiguousStrides(out_dims);
+  const auto &a_strides = a->Strides();
+  const auto b_strides =
+      ComputeStridedOffsetTable(out_dims, b->Dims(), b->Strides());
 
   for (int64_t idx = 0; idx < num_elements; ++idx) {
-    int64_t tmp = idx, b_offset = 0;
-    for (int i = 0; i < ndim; ++i) {
-      int64_t index = tmp / out_strides[i];
-      tmp %= out_strides[i];
-      b_offset += (b_padded_dims[i] == 1 ? 0 : index) * b_strides[i];
-    }
-    out_ptr[idx] = binary_fn(a_ptr[idx], b_ptr[b_offset]);
+    const int64_t a_offset =
+        StridedOffsetFromLinear(idx, ndim, out_strides, a_strides);
+    const int64_t b_offset =
+        StridedOffsetFromLinear(idx, ndim, out_strides, b_strides);
+    out_ptr[idx] = binary_fn(a_ptr[a_offset], b_ptr[b_offset]);
   }
 
   return output;
@@ -93,12 +160,12 @@ std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> BinaryBackward(
   const int64_t b_num_elements = std::accumulate(
       b_dims.begin(), b_dims.end(), 1LL, std::multiplies<int64_t>());
 
-  CHECK(a_num_elements == grad_output->NumElements());
+  CHECK(a_num_elements == static_cast<int64_t>(grad_output->NumElements()));
   if (a) {
-    CHECK_EQ(a_num_elements, a->NumElements());
+    CHECK_EQ(a_num_elements, static_cast<int64_t>(a->NumElements()));
   }
   if (b) {
-    CHECK_EQ(b_num_elements, b->NumElements());
+    CHECK_EQ(b_num_elements, static_cast<int64_t>(b->NumElements()));
   }
 
   auto grad_a = std::make_shared<Tensor>(a_dims, DataType::kFLOAT32);
@@ -106,28 +173,39 @@ std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> BinaryBackward(
   grad_a->Fill(0.0);
   grad_b->Fill(0.0);
 
-  int ndim = a_dims.size();
-  auto out_strides = ComputeStrides(a_dims);
-  auto b_strides = ComputeStrides(b_dims);
-  std::vector<int64_t> b_padded_dims = b_dims;
-  b_padded_dims.insert(b_padded_dims.begin(), ndim - b_dims.size(), 1);
-  b_strides.insert(b_strides.begin(), ndim - b_strides.size(), 0);
+  const int ndim = static_cast<int>(a_dims.size());
+  const auto out_strides = TensorImpl::ComputeContiguousStrides(a_dims);
+  const auto grad_strides = grad_output->Strides();
+  const auto a_strides = a ? a->Strides() : std::vector<int64_t>(ndim, 0);
+  const auto in_b_strides =
+      b ? ComputeStridedOffsetTable(a_dims, b_dims, b->Strides())
+        : std::vector<int64_t>(ndim, 0);
+  const auto out_b_strides = ComputeStridedOffsetTable(
+      a_dims, b_dims, TensorImpl::ComputeContiguousStrides(b_dims));
+
+  const float *a_ptr = a ? static_cast<const float *>(a->DataPtr()) : nullptr;
+  const float *b_ptr = b ? static_cast<const float *>(b->DataPtr()) : nullptr;
+  const float *grad_ptr = static_cast<const float *>(grad_output->DataPtr());
+  float *ga_ptr = static_cast<float *>(grad_a->DataPtr());
+  float *gb_ptr = static_cast<float *>(grad_b->DataPtr());
 
   for (int64_t idx = 0; idx < a_num_elements; ++idx) {
-    int64_t tmp = idx, b_offset = 0;
-    for (size_t i = 0; i < ndim; ++i) {
-      int64_t index = tmp / out_strides[i];
-      tmp %= out_strides[i];
-      b_offset += (b_padded_dims[i] == 1 ? 0 : index) * b_strides[i];
-    }
+    const int64_t g_off =
+        StridedOffsetFromLinear(idx, ndim, out_strides, grad_strides);
+    const int64_t a_off =
+        a_ptr ? StridedOffsetFromLinear(idx, ndim, out_strides, a_strides) : 0;
+    const int64_t b_in_off =
+        b_ptr ? StridedOffsetFromLinear(idx, ndim, out_strides, in_b_strides)
+              : 0;
+    const int64_t b_out_off =
+        StridedOffsetFromLinear(idx, ndim, out_strides, out_b_strides);
 
-    const float x = a ? static_cast<const float *>(a->DataPtr())[idx] : 0.0f;
-    const float y =
-        b ? static_cast<const float *>(b->DataPtr())[b_offset] : 0.0f;
-    const float grad = static_cast<const float *>(grad_output->DataPtr())[idx];
+    const float x = a_ptr ? a_ptr[a_off] : 0.0f;
+    const float y = b_ptr ? b_ptr[b_in_off] : 0.0f;
+    const float grad = grad_ptr[g_off];
 
-    static_cast<float *>(grad_a->DataPtr())[idx] = grad * fn_a(x, y);
-    static_cast<float *>(grad_b->DataPtr())[b_offset] += grad * fn_b(x, y);
+    ga_ptr[idx] = grad * fn_a(x, y);
+    gb_ptr[b_out_off] += grad * fn_b(x, y);
   }
   return {grad_a, grad_b};
 }

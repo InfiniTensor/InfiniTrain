@@ -1,10 +1,19 @@
 #include "infini_train/include/autograd/transform.h"
 
+#include <algorithm>
+#include <cstdint>
+#include <memory>
+#include <numeric>
+#include <utility>
+#include <vector>
+
 #include "glog/logging.h"
 
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/feedback.h"
 #include "infini_train/include/tensor.h"
+#include "infini_train/include/tensor_impl.h"
 
 namespace infini_train::autograd {
 std::vector<std::shared_ptr<Tensor>> Tril::Forward(
@@ -49,19 +58,66 @@ std::vector<std::shared_ptr<Tensor>> Transpose::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
   const auto &input = input_tensors[0];
-
   auto device = input->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "TransposeForward"}, input, dim0_, dim1_)};
+
+  if (FeedbackManager::Instance().ShouldForceLegacy("Transpose")) {
+    used_legacy_ = true;
+    auto input_contig = FeedbackManager::Instance().EnsureContiguous(
+        input, "TransposeForward", "input",
+        FallbackReason::kForcedLegacyFallback, "Forced legacy Transpose");
+    FeedbackManager::Instance().Record(FeedbackEvent{
+        .op_name = "TransposeForward",
+        .device_type = device,
+        .status = StrideSupportStatus::kLegacyKernelFallback,
+        .reason = FallbackReason::kForcedLegacyFallback,
+        .tensor_role = "input",
+        .dims = input->Dims(),
+        .strides = input->Strides(),
+        .storage_offset = input->StorageOffset(),
+        .is_contiguous = input->IsContiguous(),
+        .detail = "Forced legacy TransposeForward kernel",
+    });
+    return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+        {device, "TransposeForward"}, input_contig, dim0_, dim1_)};
+  }
+
+  used_legacy_ = false;
+  const int64_t ndim = static_cast<int64_t>(input->Dims().size());
+  int64_t d0 = dim0_ < 0 ? dim0_ + ndim : dim0_;
+  int64_t d1 = dim1_ < 0 ? dim1_ + ndim : dim1_;
+  CHECK_GE(d0, 0);
+  CHECK_LT(d0, ndim);
+  CHECK_GE(d1, 0);
+  CHECK_LT(d1, ndim);
+
+  std::vector<int64_t> new_sizes = input->Dims();
+  std::vector<int64_t> new_strides = input->Strides();
+  std::swap(new_sizes[d0], new_sizes[d1]);
+  std::swap(new_strides[d0], new_strides[d1]);
+
+  auto output = std::make_shared<Tensor>(input->Storage(), input->StorageOffset(),
+                                         std::move(new_sizes),
+                                         std::move(new_strides), input->Dtype());
+  FeedbackManager::Instance().RecordZeroCopyView("Transpose", device, *output);
+  return {output};
 }
 
 std::vector<std::shared_ptr<Tensor>> Transpose::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
+  CHECK_EQ(grad_outputs.size(), 1);
   const auto &grad_output = grad_outputs[0];
-
   auto device = grad_output->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "TransposeBackward"}, grad_output, dim0_, dim1_)};
+
+  if (used_legacy_) {
+    auto grad_contig = FeedbackManager::Instance().EnsureContiguous(
+        grad_output, "TransposeBackward", "grad_output",
+        FallbackReason::kForcedLegacyFallback,
+        "Forced legacy TransposeBackward");
+    return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+        {device, "TransposeBackward"}, grad_contig, dim0_, dim1_)};
+  }
+
+  return {grad_output->Transpose(dim0_, dim1_)};
 }
 
 std::vector<std::shared_ptr<Tensor>> Mask::Forward(
@@ -113,10 +169,77 @@ std::vector<std::shared_ptr<Tensor>> Split::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
   const auto &input = input_tensors[0];
+  const auto &input_dims = input->Dims();
+  const int64_t ndim = static_cast<int64_t>(input_dims.size());
+  const int64_t actual_dim = dim_ < 0 ? dim_ + ndim : dim_;
+  CHECK_GE(actual_dim, 0);
+  CHECK_LT(actual_dim, ndim);
 
   auto device = input->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::vector<std::shared_ptr<Tensor>>>(
-      {device, "SplitForward"}, input, split_size_, dim_)};
+  if (!use_sizes_list_ &&
+      FeedbackManager::Instance().ShouldForceLegacy("Split")) {
+    used_legacy_ = true;
+    auto input_contig = FeedbackManager::Instance().EnsureContiguous(
+        input, "SplitForward", "input", FallbackReason::kForcedLegacyFallback,
+        "Forced legacy Split");
+    FeedbackManager::Instance().Record(FeedbackEvent{
+        .op_name = "SplitForward",
+        .device_type = device,
+        .status = StrideSupportStatus::kLegacyKernelFallback,
+        .reason = FallbackReason::kForcedLegacyFallback,
+        .tensor_role = "input",
+        .dims = input->Dims(),
+        .strides = input->Strides(),
+        .storage_offset = input->StorageOffset(),
+        .is_contiguous = input->IsContiguous(),
+        .detail = "Forced legacy SplitForward kernel",
+    });
+    return Dispatcher::Instance().Call<std::vector<std::shared_ptr<Tensor>>>(
+        {device, "SplitForward"}, input_contig, split_size_,
+        static_cast<int>(actual_dim));
+  }
+
+  used_legacy_ = false;
+  chunk_sizes_.clear();
+  const int64_t dim_size = input_dims[actual_dim];
+  if (use_sizes_list_) {
+    int64_t total = 0;
+    for (int64_t sz : split_sizes_) {
+      CHECK_GE(sz, 0) << "Split size must be non-negative.";
+      total += sz;
+      chunk_sizes_.push_back(sz);
+    }
+    CHECK_EQ(total, dim_size)
+        << "Split sizes sum (" << total << ") must equal dimension size ("
+        << dim_size << ").";
+  } else {
+    CHECK_GT(split_size_, 0) << "split_size must be > 0.";
+    if (dim_size == 0) {
+      chunk_sizes_.push_back(0);
+    } else {
+      for (int64_t start = 0; start < dim_size; start += split_size_) {
+        chunk_sizes_.push_back(std::min(split_size_, dim_size - start));
+      }
+    }
+  }
+
+  std::vector<std::shared_ptr<Tensor>> outputs;
+  outputs.reserve(chunk_sizes_.size());
+  const auto &in_strides = input->Strides();
+  const int64_t base_offset = input->StorageOffset();
+  int64_t start = 0;
+  for (int64_t len : chunk_sizes_) {
+    auto out_dims = input_dims;
+    out_dims[actual_dim] = len;
+    const int64_t out_offset = base_offset + start * in_strides[actual_dim];
+    auto chunk = std::make_shared<Tensor>(
+        input->Storage(), out_offset, std::move(out_dims), in_strides,
+        input->Dtype());
+    FeedbackManager::Instance().RecordZeroCopyView("Split", device, *chunk);
+    outputs.push_back(std::move(chunk));
+    start += len;
+  }
+  return outputs;
 }
 
 void Split::SetupContext(
@@ -124,14 +247,68 @@ void Split::SetupContext(
     const std::vector<std::shared_ptr<Tensor>> &) {
   const auto &input = input_tensors[0];
   input_dims_ = input->Dims();
+  input_dtype_ = input->Dtype();
+  input_device_ = input->GetDevice();
 }
 
 std::vector<std::shared_ptr<Tensor>> Split::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
-  auto device = grad_outputs[0]->GetDevice();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device.type(), "SplitBackward"}, input_dims_, split_size_, dim_,
-      grad_outputs)};
+  CHECK_EQ(grad_outputs.size(), chunk_sizes_.size());
+  const int64_t ndim = static_cast<int64_t>(input_dims_.size());
+  const int64_t actual_dim = dim_ < 0 ? dim_ + ndim : dim_;
+
+  if (used_legacy_) {
+    std::vector<std::shared_ptr<Tensor>> contig_grads;
+    contig_grads.reserve(grad_outputs.size());
+    for (size_t i = 0; i < grad_outputs.size(); ++i) {
+      contig_grads.push_back(FeedbackManager::Instance().EnsureContiguous(
+          grad_outputs[i], "SplitBackward", "grad_output",
+          FallbackReason::kForcedLegacyFallback,
+          "Forced legacy SplitBackward"));
+    }
+    return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+        {input_device_.type(), "SplitBackward"}, input_dims_, split_size_,
+        static_cast<int>(actual_dim), contig_grads)};
+  }
+
+  bool any_null = false;
+  for (const auto &g : grad_outputs) {
+    if (!g) {
+      any_null = true;
+      break;
+    }
+  }
+
+  if (!any_null && grad_outputs.size() >= 2 &&
+      input_device_.type() == Device::DeviceType::kPrivateUse1 &&
+      Dispatcher::Instance().HasKernel(
+          {input_device_.type(), "ConcatForward"})) {
+    std::vector<std::shared_ptr<Tensor>> contig_grads;
+    contig_grads.reserve(grad_outputs.size());
+    for (const auto &g : grad_outputs) {
+      contig_grads.push_back(FeedbackManager::Instance().EnsureContiguous(
+          g, "SplitBackward(Concat)", "grad_output",
+          FallbackReason::kBackendUnsupportedLayout,
+          "PrivateUse1 ConcatForward requires contiguous chunks"));
+    }
+    return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+        {input_device_.type(), "ConcatForward"}, contig_grads, actual_dim)};
+  }
+
+  auto grad_input =
+      std::make_shared<Tensor>(input_dims_, input_dtype_, input_device_);
+  if (any_null) {
+    grad_input->Fill(0.0);
+  }
+  int64_t start = 0;
+  for (size_t i = 0; i < chunk_sizes_.size(); ++i) {
+    const int64_t len = chunk_sizes_[i];
+    if (grad_outputs[i] && len > 0) {
+      grad_input->Narrow(actual_dim, start, len)->CopyFrom(*grad_outputs[i]);
+    }
+    start += len;
+  }
+  return {grad_input};
 }
 
 std::vector<std::shared_ptr<Tensor>> Stack::Forward(
@@ -139,8 +316,19 @@ std::vector<std::shared_ptr<Tensor>> Stack::Forward(
   CHECK_GE(input_tensors.size(), 2);
   const auto device = input_tensors[0]->GetDevice().type();
 
+  std::vector<std::shared_ptr<Tensor>> contig_inputs;
+  contig_inputs.reserve(input_tensors.size());
+  const auto reason = device == Device::DeviceType::kPrivateUse1
+                          ? FallbackReason::kBackendUnsupportedLayout
+                          : FallbackReason::kKernelNotStrideAware;
+  for (const auto &t : input_tensors) {
+    contig_inputs.push_back(FeedbackManager::Instance().EnsureContiguous(
+        t, "StackForward", "input", reason,
+        "StackForward currently requires contiguous inputs"));
+  }
+
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "StackForward"}, input_tensors, dim_)};
+      {device, "StackForward"}, contig_inputs, dim_)};
 }
 
 void Stack::SetupContext(
@@ -155,8 +343,14 @@ std::vector<std::shared_ptr<Tensor>> Stack::Backward(
   const auto &grad_output = grad_outputs[0];
 
   auto device = grad_output->GetDevice().type();
+  const auto reason = device == Device::DeviceType::kPrivateUse1
+                          ? FallbackReason::kBackendUnsupportedLayout
+                          : FallbackReason::kKernelNotStrideAware;
+  auto grad_contig = FeedbackManager::Instance().EnsureContiguous(
+      grad_output, "StackBackward", "grad_output", reason,
+      "StackBackward currently requires contiguous grad_output");
   return {Dispatcher::Instance().Call<std::vector<std::shared_ptr<Tensor>>>(
-      {device, "StackBackward"}, input_dims_, dim_, grad_output)};
+      {device, "StackBackward"}, input_dims_, dim_, grad_contig)};
 }
 
 std::vector<std::shared_ptr<Tensor>> Concat::Forward(
@@ -164,8 +358,19 @@ std::vector<std::shared_ptr<Tensor>> Concat::Forward(
   CHECK_GE(input_tensors.size(), 2);
   const auto device = input_tensors[0]->GetDevice().type();
 
+  std::vector<std::shared_ptr<Tensor>> contig_inputs;
+  contig_inputs.reserve(input_tensors.size());
+  const auto reason = device == Device::DeviceType::kPrivateUse1
+                          ? FallbackReason::kBackendUnsupportedLayout
+                          : FallbackReason::kKernelNotStrideAware;
+  for (const auto &t : input_tensors) {
+    contig_inputs.push_back(FeedbackManager::Instance().EnsureContiguous(
+        t, "ConcatForward", "input", reason,
+        "ConcatForward currently requires contiguous inputs"));
+  }
+
   auto kernel = Dispatcher::Instance().GetKernel({device, "ConcatForward"});
-  return {kernel.Call<std::shared_ptr<Tensor>>(input_tensors, dim_)};
+  return {kernel.Call<std::shared_ptr<Tensor>>(contig_inputs, dim_)};
 }
 
 void Concat::SetupContext(
@@ -181,39 +386,276 @@ std::vector<std::shared_ptr<Tensor>> Concat::Backward(
   const auto &grad_output = grad_outputs[0];
 
   auto device = grad_output->GetDevice().type();
+  const auto reason = device == Device::DeviceType::kPrivateUse1
+                          ? FallbackReason::kBackendUnsupportedLayout
+                          : FallbackReason::kKernelNotStrideAware;
+  auto grad_contig = FeedbackManager::Instance().EnsureContiguous(
+      grad_output, "ConcatBackward", "grad_output", reason,
+      "ConcatBackward currently requires contiguous grad_output");
   auto kernel = Dispatcher::Instance().GetKernel({device, "ConcatBackward"});
   return kernel.Call<std::vector<std::shared_ptr<Tensor>>>(
-      grad_output, input_dims_list_, dim_);
+      grad_contig, input_dims_list_, dim_);
 }
 
 std::vector<std::shared_ptr<Tensor>> Slice::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
   const auto &input = input_tensors[0];
+  const auto &dims = input->Dims();
+  CHECK_EQ(starts_.size(), dims.size());
+  CHECK_EQ(ends_.size(), dims.size());
+  CHECK_EQ(steps_.size(), dims.size());
 
   auto device = input->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "SliceForward"}, input, starts_, ends_, steps_)};
+  if (FeedbackManager::Instance().ShouldForceLegacy("Slice")) {
+    used_legacy_ = true;
+    auto input_contig = FeedbackManager::Instance().EnsureContiguous(
+        input, "SliceForward", "input", FallbackReason::kForcedLegacyFallback,
+        "Forced legacy Slice");
+    FeedbackManager::Instance().Record(FeedbackEvent{
+        .op_name = "SliceForward",
+        .device_type = device,
+        .status = StrideSupportStatus::kLegacyKernelFallback,
+        .reason = FallbackReason::kForcedLegacyFallback,
+        .tensor_role = "input",
+        .dims = input->Dims(),
+        .strides = input->Strides(),
+        .storage_offset = input->StorageOffset(),
+        .is_contiguous = input->IsContiguous(),
+        .detail = "Forced legacy SliceForward kernel",
+    });
+    return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+        {device, "SliceForward"}, input_contig, starts_, ends_, steps_)};
+  }
+
+  used_legacy_ = false;
+  std::vector<int64_t> new_dims(dims.size());
+  std::vector<int64_t> new_strides(dims.size());
+  const auto &old_strides = input->Strides();
+  int64_t new_offset = input->StorageOffset();
+  int64_t numel = 1;
+
+  for (size_t i = 0; i < dims.size(); ++i) {
+    CHECK_GE(starts_[i], 0);
+    CHECK_LE(starts_[i], ends_[i]);
+    CHECK_LE(ends_[i], dims[i]);
+    CHECK_GT(steps_[i], 0);
+    new_dims[i] = (ends_[i] - starts_[i] + steps_[i] - 1) / steps_[i];
+    new_strides[i] = old_strides[i] * steps_[i];
+    numel *= new_dims[i];
+  }
+  if (numel > 0) {
+    for (size_t i = 0; i < dims.size(); ++i) {
+      new_offset += starts_[i] * old_strides[i];
+    }
+  }
+
+  auto output = std::make_shared<Tensor>(input->Storage(), new_offset,
+                                         std::move(new_dims),
+                                         std::move(new_strides), input->Dtype());
+  FeedbackManager::Instance().RecordZeroCopyView("Slice", device, *output);
+  return {output};
 }
 
 void Slice::SetupContext(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors,
     const std::vector<std::shared_ptr<Tensor>> &) {
-  // FIXME(dcj): only input's dim need to be saved
   const auto &input = input_tensors[0];
-  ctx_.SaveForBackward({input});
+  input_dims_ = input->Dims();
+  if (used_legacy_ ||
+      input->GetDevice().type() == Device::DeviceType::kPrivateUse1) {
+    ctx_.SaveForBackward({input});
+  }
 }
 
 std::vector<std::shared_ptr<Tensor>> Slice::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
-  auto saved_tensors = ctx_.GetSavedTensors();
-  CHECK_EQ(saved_tensors.size(), 1);
-  const auto &input = saved_tensors[0];
+  CHECK_EQ(grad_outputs.size(), 1);
   const auto &grad_output = grad_outputs[0];
+  auto device = grad_output->GetDevice().type();
 
-  auto device = input->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "SliceBackward"}, grad_output, input, starts_, ends_, steps_)};
+  if (used_legacy_ ||
+      (device == Device::DeviceType::kPrivateUse1 &&
+       Dispatcher::Instance().HasKernel({device, "SliceBackward"}))) {
+    auto saved_tensors = ctx_.GetSavedTensors();
+    CHECK_EQ(saved_tensors.size(), 1);
+    const auto &input = saved_tensors[0];
+    const auto reason = used_legacy_ ? FallbackReason::kForcedLegacyFallback
+                                     : FallbackReason::kBackendUnsupportedLayout;
+    auto grad_contig = FeedbackManager::Instance().EnsureContiguous(
+        grad_output, "SliceBackward", "grad_output", reason,
+        "SliceBackward kernel requires contiguous grad_output");
+    return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+        {device, "SliceBackward"}, grad_contig, input, starts_, ends_, steps_)};
+  }
+
+  auto grad_input = std::make_shared<Tensor>(input_dims_, grad_output->Dtype(),
+                                             grad_output->GetDevice());
+  grad_input->Fill(0.0);
+  if (grad_output->NumElements() > 0) {
+    grad_input->Slice(starts_, ends_, steps_)->CopyFrom(*grad_output);
+  }
+  return {grad_input};
+}
+
+std::vector<std::shared_ptr<Tensor>> Permute::Forward(
+    const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
+  CHECK_EQ(input_tensors.size(), 1);
+  const auto &input = input_tensors[0];
+  const auto &old_dims = input->Dims();
+  const auto &old_strides = input->Strides();
+  const int64_t ndim = static_cast<int64_t>(old_dims.size());
+  CHECK_EQ(static_cast<int64_t>(dims_.size()), ndim)
+      << "Permute dims rank must match tensor rank.";
+
+  std::vector<bool> seen(ndim, false);
+  std::vector<int64_t> norm_dims(ndim);
+  std::vector<int64_t> new_dims(ndim);
+  std::vector<int64_t> new_strides(ndim);
+  for (int64_t i = 0; i < ndim; ++i) {
+    int64_t d = dims_[i] < 0 ? dims_[i] + ndim : dims_[i];
+    CHECK_GE(d, 0);
+    CHECK_LT(d, ndim);
+    CHECK(!seen[d]) << "Duplicate dimension in Permute: " << d;
+    seen[d] = true;
+    norm_dims[i] = d;
+    new_dims[i] = old_dims[d];
+    new_strides[i] = old_strides[d];
+  }
+  dims_ = std::move(norm_dims);
+
+  auto output = std::make_shared<Tensor>(input->Storage(), input->StorageOffset(),
+                                         std::move(new_dims),
+                                         std::move(new_strides), input->Dtype());
+  FeedbackManager::Instance().RecordZeroCopyView("Permute",
+                                                 input->GetDevice().type(),
+                                                 *output);
+  return {output};
+}
+
+std::vector<std::shared_ptr<Tensor>> Permute::Backward(
+    const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
+  CHECK_EQ(grad_outputs.size(), 1);
+  const auto &grad_output = grad_outputs[0];
+  std::vector<int64_t> inv_perm(dims_.size());
+  for (size_t i = 0; i < dims_.size(); ++i) {
+    inv_perm[dims_[i]] = static_cast<int64_t>(i);
+  }
+  return {grad_output->Permute(inv_perm)};
+}
+
+std::vector<std::shared_ptr<Tensor>> View::Forward(
+    const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
+  CHECK_EQ(input_tensors.size(), 1);
+  const auto &input = input_tensors[0];
+  auto inferred_dims =
+      TensorImpl::InferViewShape(static_cast<int64_t>(input->NumElements()),
+                                 output_dims_);
+  auto new_strides = TensorImpl::ComputeViewStrides(
+      input->Dims(), input->Strides(), inferred_dims);
+  CHECK(new_strides.has_value())
+      << "View size is not compatible with input tensor's size and stride "
+         "(at least one dimension spans across two contiguous subspaces). "
+         "Use Reshape() or Contiguous()->View() instead.";
+
+  auto output = std::make_shared<Tensor>(input->Storage(), input->StorageOffset(),
+                                         std::move(inferred_dims),
+                                         std::move(*new_strides),
+                                         input->Dtype());
+  FeedbackManager::Instance().RecordZeroCopyView("View",
+                                                 input->GetDevice().type(),
+                                                 *output);
+  return {output};
+}
+
+void View::SetupContext(
+    const std::vector<std::shared_ptr<Tensor>> &input_tensors,
+    const std::vector<std::shared_ptr<Tensor>> &) {
+  input_dims_ = input_tensors[0]->Dims();
+}
+
+std::vector<std::shared_ptr<Tensor>> View::Backward(
+    const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
+  CHECK_EQ(grad_outputs.size(), 1);
+  return {grad_outputs[0]->Reshape(input_dims_)};
+}
+
+std::vector<std::shared_ptr<Tensor>> Reshape::Forward(
+    const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
+  CHECK_EQ(input_tensors.size(), 1);
+  const auto &input = input_tensors[0];
+  auto inferred_dims =
+      TensorImpl::InferViewShape(static_cast<int64_t>(input->NumElements()),
+                                 output_dims_);
+  auto new_strides = TensorImpl::ComputeViewStrides(
+      input->Dims(), input->Strides(), inferred_dims);
+  if (new_strides.has_value()) {
+    auto output = std::make_shared<Tensor>(
+        input->Storage(), input->StorageOffset(), std::move(inferred_dims),
+        std::move(*new_strides), input->Dtype());
+    FeedbackManager::Instance().RecordZeroCopyView("Reshape",
+                                                   input->GetDevice().type(),
+                                                   *output);
+    return {output};
+  }
+
+  auto contig = FeedbackManager::Instance().EnsureContiguous(
+      input, "Reshape", "input", FallbackReason::kKernelNotStrideAware,
+      "Reshape materialized non-viewable tensor via Contiguous");
+  auto output = std::make_shared<Tensor>(
+      contig->Storage(), contig->StorageOffset(), std::move(inferred_dims),
+      TensorImpl::ComputeContiguousStrides(inferred_dims), contig->Dtype());
+  return {output};
+}
+
+void Reshape::SetupContext(
+    const std::vector<std::shared_ptr<Tensor>> &input_tensors,
+    const std::vector<std::shared_ptr<Tensor>> &) {
+  input_dims_ = input_tensors[0]->Dims();
+}
+
+std::vector<std::shared_ptr<Tensor>> Reshape::Backward(
+    const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
+  CHECK_EQ(grad_outputs.size(), 1);
+  return {grad_outputs[0]->Reshape(input_dims_)};
+}
+
+std::vector<std::shared_ptr<Tensor>> Expand::Forward(
+    const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
+  CHECK_EQ(input_tensors.size(), 1);
+  const auto &input = input_tensors[0];
+  auto [expanded_sizes, expanded_strides] =
+      TensorImpl::ComputeExpandSizesAndStrides(input->Dims(), input->Strides(),
+                                               target_dims_);
+  auto output = std::make_shared<Tensor>(
+      input->Storage(), input->StorageOffset(), std::move(expanded_sizes),
+      std::move(expanded_strides), input->Dtype());
+  FeedbackManager::Instance().RecordZeroCopyView("Expand",
+                                                 input->GetDevice().type(),
+                                                 *output);
+  return {output};
+}
+
+void Expand::SetupContext(
+    const std::vector<std::shared_ptr<Tensor>> &input_tensors,
+    const std::vector<std::shared_ptr<Tensor>> &) {
+  input_dims_ = input_tensors[0]->Dims();
+}
+
+std::vector<std::shared_ptr<Tensor>> Expand::Backward(
+    const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
+  CHECK_EQ(grad_outputs.size(), 1);
+  auto grad = grad_outputs[0];
+  const int64_t in_ndim = static_cast<int64_t>(input_dims_.size());
+  while (static_cast<int64_t>(grad->Dims().size()) > in_ndim) {
+    grad = grad->Sum(0, /*keep_dim=*/false);
+  }
+  for (int64_t i = 0; i < in_ndim; ++i) {
+    if (input_dims_[i] == 1 && grad->Dims()[i] > 1) {
+      grad = grad->Sum(i, /*keep_dim=*/true);
+    }
+  }
+  return {grad};
 }
 
 std::vector<std::shared_ptr<Tensor>> Contiguous::Forward(
