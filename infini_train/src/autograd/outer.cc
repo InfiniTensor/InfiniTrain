@@ -8,6 +8,7 @@
 
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/feedback.h"
 #include "infini_train/include/tensor.h"
 
 namespace infini_train::autograd {
@@ -18,8 +19,14 @@ std::vector<std::shared_ptr<Tensor>> Outer::Forward(
   const auto &input2 = input_tensors[1];
 
   auto device = input1->GetDevice().type();
+  auto prep1 = FeedbackManager::Instance().EnsureContiguous(
+      input1, "OuterForward", "input1", FallbackReason::kKernelNotStrideAware,
+      "Outer kernel requires contiguous input1");
+  auto prep2 = FeedbackManager::Instance().EnsureContiguous(
+      input2, "OuterForward", "input2", FallbackReason::kKernelNotStrideAware,
+      "Outer kernel requires contiguous input2");
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "OuterForward"}, input1, input2)};
+      {device, "OuterForward"}, prep1, prep2)};
 }
 
 void Outer::SetupContext(
@@ -40,10 +47,20 @@ std::vector<std::shared_ptr<Tensor>> Outer::Backward(
   const auto &grad_output = grad_outputs[0];
 
   auto device = input1->GetDevice().type();
+  auto prep1 = FeedbackManager::Instance().EnsureContiguous(
+      input1, "OuterBackward", "input1", FallbackReason::kKernelNotStrideAware,
+      "Outer backward requires contiguous input1");
+  auto prep2 = FeedbackManager::Instance().EnsureContiguous(
+      input2, "OuterBackward", "input2", FallbackReason::kKernelNotStrideAware,
+      "Outer backward requires contiguous input2");
+  auto prep_grad = FeedbackManager::Instance().EnsureContiguous(
+      grad_output, "OuterBackward", "grad_output",
+      FallbackReason::kKernelNotStrideAware,
+      "Outer backward requires contiguous grad_output");
   auto [grad_input1, grad_input2] =
       Dispatcher::Instance()
           .Call<std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>>(
-              {device, "OuterBackward"}, input1, input2, grad_output);
+              {device, "OuterBackward"}, prep1, prep2, prep_grad);
   return {grad_input1, grad_input2};
 }
 }  // namespace infini_train::autograd

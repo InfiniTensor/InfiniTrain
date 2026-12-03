@@ -6,9 +6,19 @@
 
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/feedback.h"
 #include "infini_train/include/tensor.h"
 
 namespace infini_train::autograd {
+namespace {
+std::shared_ptr<Tensor> EnsureContiguousAct(
+    const std::shared_ptr<Tensor> &tensor, const char *op_name,
+    const char *role) {
+  return FeedbackManager::Instance().EnsureContiguous(
+      tensor, op_name, role, FallbackReason::kKernelNotStrideAware,
+      "Activation kernel requires contiguous tensor");
+}
+}  // namespace
 std::vector<std::shared_ptr<Tensor>> Sigmoid::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
@@ -16,7 +26,8 @@ std::vector<std::shared_ptr<Tensor>> Sigmoid::Forward(
 
   auto device = input->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "SigmoidForward"}, input)};
+      {device, "SigmoidForward"},
+      EnsureContiguousAct(input, "SigmoidForward", "input"))};
 }
 
 void Sigmoid::SetupContext(
@@ -36,7 +47,9 @@ std::vector<std::shared_ptr<Tensor>> Sigmoid::Backward(
 
   auto device = output->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "SigmoidBackward"}, output, grad_output)};
+      {device, "SigmoidBackward"},
+      EnsureContiguousAct(output, "SigmoidBackward", "output"),
+      EnsureContiguousAct(grad_output, "SigmoidBackward", "grad_output"))};
 }
 
 std::vector<std::shared_ptr<Tensor>> SwiGLU::Forward(
@@ -49,7 +62,8 @@ std::vector<std::shared_ptr<Tensor>> SwiGLU::Forward(
 
   auto device = input->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "SwiGLUForward"}, input)};
+      {device, "SwiGLUForward"},
+      EnsureContiguousAct(input, "SwiGLUForward", "input"))};
 }
 
 void SwiGLU::SetupContext(
@@ -68,6 +82,8 @@ std::vector<std::shared_ptr<Tensor>> SwiGLU::Backward(
 
   auto device = input->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "SwiGLUBackward"}, input, grad_output)};
+      {device, "SwiGLUBackward"},
+      EnsureContiguousAct(input, "SwiGLUBackward", "input"),
+      EnsureContiguousAct(grad_output, "SwiGLUBackward", "grad_output"))};
 }
 }  // namespace infini_train::autograd

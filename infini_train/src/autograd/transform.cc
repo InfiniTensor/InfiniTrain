@@ -22,8 +22,11 @@ std::vector<std::shared_ptr<Tensor>> Tril::Forward(
   const auto &input = input_tensors[0];
 
   auto device = input->GetDevice().type();
+  auto prep_input = FeedbackManager::Instance().EnsureContiguous(
+      input, "TrilForward", "input", FallbackReason::kKernelNotStrideAware,
+      "Tril kernel requires contiguous input");
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "TrilForward"}, input, diagonal_)};
+      {device, "TrilForward"}, prep_input, diagonal_)};
 }
 
 std::vector<std::shared_ptr<Tensor>> Tril::Backward(
@@ -31,8 +34,12 @@ std::vector<std::shared_ptr<Tensor>> Tril::Backward(
   const auto &grad_output = grad_outputs[0];
 
   auto device = grad_output->GetDevice().type();
+  auto prep_grad = FeedbackManager::Instance().EnsureContiguous(
+      grad_output, "TrilBackward", "grad_output",
+      FallbackReason::kKernelNotStrideAware,
+      "Tril backward requires contiguous grad_output");
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "TrilBackward"}, grad_output, diagonal_)};
+      {device, "TrilBackward"}, prep_grad, diagonal_)};
 }
 
 std::vector<std::shared_ptr<Tensor>> Triu::Forward(
@@ -41,8 +48,11 @@ std::vector<std::shared_ptr<Tensor>> Triu::Forward(
   const auto &input = input_tensors[0];
 
   auto device = input->GetDevice().type();
+  auto prep_input = FeedbackManager::Instance().EnsureContiguous(
+      input, "TriuForward", "input", FallbackReason::kKernelNotStrideAware,
+      "Triu kernel requires contiguous input");
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "TriuForward"}, input, diagonal_)};
+      {device, "TriuForward"}, prep_input, diagonal_)};
 }
 
 std::vector<std::shared_ptr<Tensor>> Triu::Backward(
@@ -50,8 +60,12 @@ std::vector<std::shared_ptr<Tensor>> Triu::Backward(
   const auto &grad_output = grad_outputs[0];
 
   auto device = grad_output->GetDevice().type();
+  auto prep_grad = FeedbackManager::Instance().EnsureContiguous(
+      grad_output, "TriuBackward", "grad_output",
+      FallbackReason::kKernelNotStrideAware,
+      "Triu backward requires contiguous grad_output");
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "TriuBackward"}, grad_output, diagonal_)};
+      {device, "TriuBackward"}, prep_grad, diagonal_)};
 }
 
 std::vector<std::shared_ptr<Tensor>> Transpose::Forward(
@@ -126,8 +140,14 @@ std::vector<std::shared_ptr<Tensor>> Mask::Forward(
   const auto &input = input_tensors[0];
 
   auto device = input->GetDevice().type();
+  auto prep_input = FeedbackManager::Instance().EnsureContiguous(
+      input, "MaskForward", "input", FallbackReason::kKernelNotStrideAware,
+      "Mask kernel requires contiguous input");
+  auto prep_mask = FeedbackManager::Instance().EnsureContiguous(
+      mask_, "MaskForward", "mask", FallbackReason::kKernelNotStrideAware,
+      "Mask kernel requires contiguous mask");
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "MaskForward"}, input, mask_, value_)};
+      {device, "MaskForward"}, prep_input, prep_mask, value_)};
 }
 
 std::vector<std::shared_ptr<Tensor>> Mask::Backward(
@@ -135,8 +155,15 @@ std::vector<std::shared_ptr<Tensor>> Mask::Backward(
   const auto &grad_output = grad_outputs[0];
 
   auto device = grad_output->GetDevice().type();
+  auto prep_grad = FeedbackManager::Instance().EnsureContiguous(
+      grad_output, "MaskBackward", "grad_output",
+      FallbackReason::kKernelNotStrideAware,
+      "Mask backward requires contiguous grad_output");
+  auto prep_mask = FeedbackManager::Instance().EnsureContiguous(
+      mask_, "MaskBackward", "mask", FallbackReason::kKernelNotStrideAware,
+      "Mask backward requires contiguous mask");
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "MaskBackward"}, grad_output, mask_)};
+      {device, "MaskBackward"}, prep_grad, prep_mask)};
 }
 
 std::vector<std::shared_ptr<Tensor>> RepeatInterleave::Forward(
@@ -145,8 +172,12 @@ std::vector<std::shared_ptr<Tensor>> RepeatInterleave::Forward(
   const auto &input = input_tensors[0];
 
   auto device = input->GetDevice().type();
+  auto prep_input = FeedbackManager::Instance().EnsureContiguous(
+      input, "RepeatInterleaveForward", "input",
+      FallbackReason::kKernelNotStrideAware,
+      "RepeatInterleave kernel requires contiguous input");
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "RepeatInterleaveForward"}, input, repeat_, dim_)};
+      {device, "RepeatInterleaveForward"}, prep_input, repeat_, dim_)};
 }
 
 void RepeatInterleave::SetupContext(
@@ -161,8 +192,12 @@ std::vector<std::shared_ptr<Tensor>> RepeatInterleave::Backward(
   const auto &grad_output = grad_outputs[0];
 
   auto device = grad_output->GetDevice().type();
+  auto prep_grad = FeedbackManager::Instance().EnsureContiguous(
+      grad_output, "RepeatInterleaveBackward", "grad_output",
+      FallbackReason::kKernelNotStrideAware,
+      "RepeatInterleave backward requires contiguous grad_output");
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "RepeatInterleaveBackward"}, grad_output, input_dims_, dim_)};
+      {device, "RepeatInterleaveBackward"}, prep_grad, input_dims_, dim_)};
 }
 
 std::vector<std::shared_ptr<Tensor>> Split::Forward(

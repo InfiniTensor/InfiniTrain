@@ -11,6 +11,7 @@
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/feedback.h"
 #include "infini_train/include/tensor.h"
 
 namespace infini_train::autograd {
@@ -52,6 +53,10 @@ std::vector<std::shared_ptr<Tensor>> AccumulateGrad::Backward(
         tensor_->ResetAccumulator();
         return {};
       }
+      grad_output = FeedbackManager::Instance().EnsureContiguous(
+          grad_output, "AccumulateGradPreHook", "grad_output",
+          FallbackReason::kKernelNotStrideAware,
+          "AccumulateGrad pre-hook requires contiguous grad_output");
       (*pre_hook)(grad_output);
     }
 
@@ -64,11 +69,26 @@ std::vector<std::shared_ptr<Tensor>> AccumulateGrad::Backward(
         // NOTE(zbl): must copy, cannot change grad buffer address
         grad->CopyFrom(grad_output);
       } else {
+        grad_output = FeedbackManager::Instance().EnsureContiguous(
+            grad_output, "AccumulateGrad", "grad_output",
+            FallbackReason::kKernelNotStrideAware,
+            "AccumulateGrad kernel requires contiguous grad_output");
+        if (!grad->IsContiguous()) {
+          grad = FeedbackManager::Instance().EnsureContiguous(
+              grad, "AccumulateGrad", "grad",
+              FallbackReason::kKernelNotStrideAware,
+              "AccumulateGrad kernel requires contiguous target grad");
+          tensor_->set_grad(grad);
+        }
         auto kernel =
             Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
         kernel.Call<void>(grad_output, learning_rate_, grad);
       }
     } else {
+      grad_output = FeedbackManager::Instance().EnsureContiguous(
+          grad_output, "AccumulateGrad", "grad_output",
+          FallbackReason::kKernelNotStrideAware,
+          "Leaf gradient buffer materialized to contiguous storage");
       // FIXME(zbl): check whether need to do copying instead of slicing
       auto new_grad =
           std::make_shared<Tensor>(*grad_output.get(), 0, grad_output->Dims());

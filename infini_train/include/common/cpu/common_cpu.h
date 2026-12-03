@@ -1,11 +1,25 @@
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
 #include <type_traits>
 #include <utility>
 
 #include "infini_train/include/datatype.h"
 
 namespace infini_train::common::cpu {
+
+inline int64_t LinearToStridedOffset(int64_t linear_idx, size_t ndim,
+                                     const int64_t *dims,
+                                     const int64_t *contiguous_strides,
+                                     const int64_t *tensor_strides) {
+  int64_t offset = 0;
+  for (size_t d = 0; d < ndim; ++d) {
+    const int64_t coord = (linear_idx / contiguous_strides[d]) % dims[d];
+    offset += coord * tensor_strides[d];
+  }
+  return offset;
+}
 
 namespace detail {
 

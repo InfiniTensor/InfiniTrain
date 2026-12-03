@@ -6,9 +6,30 @@
 
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/feedback.h"
 #include "infini_train/include/tensor.h"
 
 namespace infini_train::autograd {
+namespace {
+std::shared_ptr<Tensor> PrepareLayerNormTensor(
+    const std::shared_ptr<Tensor> &tensor, const char *op_name,
+    const char *role) {
+  if (!tensor || tensor->IsContiguous()) {
+    return tensor;
+  }
+  const auto device = tensor->GetDevice().type();
+  if (device != Device::DeviceType::kCPU &&
+      device != Device::DeviceType::kCUDA) {
+    return FeedbackManager::Instance().EnsureContiguous(
+        tensor, op_name, role, FallbackReason::kBackendUnsupportedLayout,
+        "LayerNorm backend kernel requires contiguous tensor");
+  }
+  FeedbackManager::Instance().RecordNativeStride(
+      op_name, device, *tensor, role,
+      "Native strided LayerNorm kernel execution");
+  return tensor;
+}
+}  // namespace
 
 std::vector<std::shared_ptr<Tensor>> LayerNorm::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
@@ -22,7 +43,10 @@ std::vector<std::shared_ptr<Tensor>> LayerNorm::Forward(
       Dispatcher::Instance()
           .Call<std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
                            std::shared_ptr<Tensor>>>(
-              {device, "LayerNormForward"}, input, weight, bias, eps_);
+              {device, "LayerNormForward"},
+              PrepareLayerNormTensor(input, "LayerNormForward", "input"),
+              PrepareLayerNormTensor(weight, "LayerNormForward", "weight"),
+              PrepareLayerNormTensor(bias, "LayerNormForward", "bias"), eps_);
   return {output, mean, rstd};
 }
 
@@ -56,8 +80,14 @@ std::vector<std::shared_ptr<Tensor>> LayerNorm::Backward(
       Dispatcher::Instance()
           .Call<std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
                            std::shared_ptr<Tensor>>>(
-              {device, "LayerNormBackward"}, input, weight, bias, mean, rstd,
-              grad_output);
+              {device, "LayerNormBackward"},
+              PrepareLayerNormTensor(input, "LayerNormBackward", "input"),
+              PrepareLayerNormTensor(weight, "LayerNormBackward", "weight"),
+              PrepareLayerNormTensor(bias, "LayerNormBackward", "bias"),
+              PrepareLayerNormTensor(mean, "LayerNormBackward", "mean"),
+              PrepareLayerNormTensor(rstd, "LayerNormBackward", "rstd"),
+              PrepareLayerNormTensor(grad_output, "LayerNormBackward",
+                                     "grad_output"));
   return {grad_input, grad_weight, grad_bias};
 }
 }  // namespace infini_train::autograd

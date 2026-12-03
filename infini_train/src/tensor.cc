@@ -339,6 +339,11 @@ void Tensor::Fill(Scalar value) {
     CopyFrom(tmp);
     return;
   }
+  if (!IsContiguous()) {
+    FeedbackManager::Instance().RecordNativeStride(
+        "Fill", device.type(), *this, "self",
+        "Native strided Fill execution");
+  }
   auto kernel = Dispatcher::Instance().GetKernel({device.type(), "Fill"});
   kernel.Call<void>(shared_from_this(), value);
 }
@@ -443,6 +448,16 @@ Tensor Tensor::To(DataType dtype) {
         input_for_cast, "Cast", "input",
         FallbackReason::kBackendUnsupportedLayout,
         "PrivateUse1 Cast requires contiguous input");
+  } else if (device.type() == Device::DeviceType::kCUDA &&
+             Dims().size() > 8 && !IsContiguous()) {
+    input_for_cast = FeedbackManager::Instance().EnsureContiguous(
+        input_for_cast, "Cast", "input",
+        FallbackReason::kRankOrDimExceedsKernelLimit,
+        "CUDA Cast strided kernel supports at most 8 dims");
+  } else if (!IsContiguous()) {
+    FeedbackManager::Instance().RecordNativeStride(
+        "Cast", device.type(), *input_for_cast, "input",
+        "Native strided Cast execution");
   }
   auto kernel = Dispatcher::Instance().GetKernel({device.type(), "Cast"});
   auto new_tensor = *kernel.Call<std::shared_ptr<Tensor>>(input_for_cast, dtype);

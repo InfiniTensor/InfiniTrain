@@ -6,11 +6,30 @@
 
 #include "glog/logging.h"
 
+#include "infini_train/include/feedback.h"
 #include "infini_train/include/nn/parallel/process_group.h"
 #include "infini_train/include/nn/parallel/reduce_op_type.h"
 #include "infini_train/include/tensor.h"
 
 namespace infini_train::autograd::comm {
+namespace {
+std::shared_ptr<Tensor> EnsureCommContiguous(
+    const std::shared_ptr<Tensor> &tensor, const char *op_name) {
+  return FeedbackManager::Instance().EnsureContiguous(
+      tensor, op_name, "input", FallbackReason::kCommunicationRequiresContiguous,
+      "Collective/communication boundary requires contiguous tensor");
+}
+
+std::vector<std::shared_ptr<Tensor>> EnsureCommVecContiguous(
+    const std::vector<std::shared_ptr<Tensor>> &tensors, const char *op_name) {
+  std::vector<std::shared_ptr<Tensor>> out;
+  out.reserve(tensors.size());
+  for (const auto &t : tensors) {
+    out.push_back(EnsureCommContiguous(t, op_name));
+  }
+  return out;
+}
+}  // namespace
 
 AllGather::AllGather(const nn::parallel::ProcessGroup *pg)
     : autograd::Function(kType), pg_(pg) {
@@ -24,9 +43,10 @@ std::vector<std::shared_ptr<Tensor>> AllGather::Forward(
   auto output_shape = input->Dims();
   CHECK(!output_shape.empty());
   output_shape[0] *= pg_->GetGroupSize();
-  auto output = std::make_shared<Tensor>(output_shape, input->Dtype(),
-                                         input->GetDevice());
-  pg_->AllGather(output, input, false);
+  auto prep = EnsureCommContiguous(input, "AllGather");
+  auto output = std::make_shared<Tensor>(output_shape, prep->Dtype(),
+                                         prep->GetDevice());
+  pg_->AllGather(output, prep, false);
   return {output};
 }
 
@@ -52,9 +72,10 @@ std::vector<std::shared_ptr<Tensor>> ReduceScatter::Forward(
   CHECK(!output_shape.empty());
   CHECK_EQ(output_shape[0] % pg_->GetGroupSize(), 0);
   output_shape[0] /= pg_->GetGroupSize();
-  auto output = std::make_shared<Tensor>(output_shape, input->Dtype(),
-                                         input->GetDevice());
-  pg_->ReduceScatter(output, input, reduce_op_, false);
+  auto prep = EnsureCommContiguous(input, "ReduceScatter");
+  auto output = std::make_shared<Tensor>(output_shape, prep->Dtype(),
+                                         prep->GetDevice());
+  pg_->ReduceScatter(output, prep, reduce_op_, false);
   return {output};
 }
 
@@ -75,9 +96,10 @@ std::vector<std::shared_ptr<Tensor>> AlltoAll::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
   const auto &input = input_tensors[0];
-  auto output = std::make_shared<Tensor>(input->Dims(), input->Dtype(),
-                                         input->GetDevice());
-  pg_->AlltoAll(output, input, false);
+  auto prep = EnsureCommContiguous(input, "AlltoAll");
+  auto output = std::make_shared<Tensor>(prep->Dims(), prep->Dtype(),
+                                         prep->GetDevice());
+  pg_->AlltoAll(output, prep, false);
   return {output};
 }
 
@@ -99,8 +121,9 @@ Scatter::Scatter(const std::vector<Device> &target_gpus, int64_t dim,
 std::vector<std::shared_ptr<Tensor>> Scatter::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   const auto &input = input_tensors[0];
+  auto prep = EnsureCommContiguous(input, "CommScatter");
   std::vector<std::shared_ptr<Tensor>> output_tensors;
-  output_tensors = pg_->Scatter_(input, target_gpus_, dim_);
+  output_tensors = pg_->Scatter_(prep, target_gpus_, dim_);
   return output_tensors;
 }
 
@@ -143,7 +166,8 @@ std::vector<std::shared_ptr<Tensor>> Gather::Forward(
     unsqueezed_scalar_ = false;
   }
 
-  return {pg_->Gather(input_tensors, target_device_, dim_)};
+  return {pg_->Gather(EnsureCommVecContiguous(input_tensors, "CommGather"),
+                      target_device_, dim_)};
 }
 
 void Gather::SetupContext(
@@ -186,7 +210,7 @@ std::vector<std::shared_ptr<Tensor>> Broadcast::Forward(
   }
 
   // TODO(dcj): mark non differentiable
-  return pg_->BroadCast_(input_tensors);
+  return pg_->BroadCast_(EnsureCommVecContiguous(input_tensors, "Broadcast"));
 }
 
 void Broadcast::SetupContext(
@@ -220,7 +244,9 @@ std::vector<std::shared_ptr<Tensor>> ReduceAddCoalesced::Forward(
     tensor_reshaped[device_idx].resize(num_inputs_);
     for (auto tensor_idx = 0; tensor_idx < num_inputs_; ++tensor_idx) {
       tensor_reshaped[device_idx][tensor_idx] =
-          input_tensors[device_idx * num_inputs_ + tensor_idx];
+          EnsureCommContiguous(
+              input_tensors[device_idx * num_inputs_ + tensor_idx],
+              "ReduceAddCoalesced");
     }
   }
 

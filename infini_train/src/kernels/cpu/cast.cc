@@ -9,6 +9,7 @@
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/dtype_dispatch.h"
 #include "infini_train/include/tensor.h"
+#include "infini_train/include/tensor_impl.h"
 
 #include "infini_train/src/core/runtime/cpu/cpu_dispatch.h"
 
@@ -29,9 +30,23 @@ std::shared_ptr<Tensor> Cast(std::shared_ptr<Tensor> input, DataType dtype) {
       [=]<typename Tdst, typename Tsrc>() {
         auto dst = static_cast<Tdst *>(dst_tensor->DataPtr());
         auto src = static_cast<const Tsrc *>(input->DataPtr());
+        const size_t num_elements = dst_tensor->NumElements();
+        if (input->IsContiguous()) {
 #pragma omp parallel for simd
-        for (size_t i = 0; i < dst_tensor->NumElements(); ++i) {
-          dst[i] = common::cpu::Cast<Tdst>(src[i]);
+          for (size_t i = 0; i < num_elements; ++i) {
+            dst[i] = common::cpu::Cast<Tdst>(src[i]);
+          }
+        } else {
+          const auto &dims = input->Dims();
+          const auto &strides = input->Strides();
+          const auto contig_strides = TensorImpl::ComputeContiguousStrides(dims);
+#pragma omp parallel for
+          for (size_t i = 0; i < num_elements; ++i) {
+            const auto off = common::cpu::LinearToStridedOffset(
+                static_cast<int64_t>(i), dims.size(), dims.data(),
+                contig_strides.data(), strides.data());
+            dst[i] = common::cpu::Cast<Tdst>(src[off]);
+          }
         }
       },
       "CPU Cast");

@@ -11,6 +11,7 @@
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/feedback.h"
 #include "infini_train/include/tensor.h"
 #include "infini_train/include/utils/precision_check_config.h"
 #include "infini_train/include/utils/precision_checker.h"
@@ -316,9 +317,20 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
     grad_outputs_[grad_output_idx] = std::move(grad_output);
     ++grad_outputs_reached_;
   } else {
+    auto &acc_grad = grad_outputs_.at(grad_output_idx);
+    if (!acc_grad->IsContiguous()) {
+      acc_grad = FeedbackManager::Instance().EnsureContiguous(
+          acc_grad, "BackwardPartialAccumulate", "grad_accum",
+          FallbackReason::kKernelNotStrideAware,
+          "AccumulateGrad destination materialized to contiguous buffer");
+    }
+    auto prep_grad = FeedbackManager::Instance().EnsureContiguous(
+        grad_output, "BackwardPartialAccumulate", "grad_output",
+        FallbackReason::kKernelNotStrideAware,
+        "AccumulateGrad source requires contiguous buffer");
     auto kernel =
         Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
-    kernel.Call<void>(grad_output, 1.0f, grad_outputs_.at(grad_output_idx));
+    kernel.Call<void>(prep_grad, 1.0f, acc_grad);
   }
   ++dependencies_reached_;
   if (grad_outputs_reached_ == grad_outputs_.size() &&

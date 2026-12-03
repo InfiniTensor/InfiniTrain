@@ -7,9 +7,38 @@
 
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/feedback.h"
 #include "infini_train/include/tensor.h"
 
 namespace infini_train::autograd {
+namespace {
+constexpr size_t kMaxCudaReductionNdim = 8;
+
+std::shared_ptr<Tensor> PrepareReductionTensor(
+    const std::shared_ptr<Tensor> &tensor, const char *op_name,
+    const char *role) {
+  if (!tensor || tensor->IsContiguous()) {
+    return tensor;
+  }
+  const auto device = tensor->GetDevice().type();
+  if (device != Device::DeviceType::kCPU &&
+      device != Device::DeviceType::kCUDA) {
+    return FeedbackManager::Instance().EnsureContiguous(
+        tensor, op_name, role, FallbackReason::kBackendUnsupportedLayout,
+        "Reduction backend kernel requires contiguous tensor");
+  }
+  if (device == Device::DeviceType::kCUDA &&
+      tensor->Dims().size() > kMaxCudaReductionNdim) {
+    return FeedbackManager::Instance().EnsureContiguous(
+        tensor, op_name, role, FallbackReason::kRankOrDimExceedsKernelLimit,
+        "CUDA reduction strided kernel supports at most 8 dims");
+  }
+  FeedbackManager::Instance().RecordNativeStride(
+      op_name, device, *tensor, role,
+      "Native strided reduction kernel execution");
+  return tensor;
+}
+}  // namespace
 std::vector<std::shared_ptr<Tensor>> Mean::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
@@ -17,7 +46,8 @@ std::vector<std::shared_ptr<Tensor>> Mean::Forward(
 
   auto device = input->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "MeanForward"}, input, dim_, keep_dim_)};
+      {device, "MeanForward"},
+      PrepareReductionTensor(input, "MeanForward", "input"), dim_, keep_dim_)};
 }
 
 void Mean::SetupContext(
@@ -34,7 +64,9 @@ std::vector<std::shared_ptr<Tensor>> Mean::Backward(
 
   auto device = grad_output->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "MeanBackward"}, grad_output, input_dims_, dim_, keep_dim_)};
+      {device, "MeanBackward"},
+      PrepareReductionTensor(grad_output, "MeanBackward", "grad_output"),
+      input_dims_, dim_, keep_dim_)};
 }
 
 std::vector<std::shared_ptr<Tensor>> Sum::Forward(
@@ -44,7 +76,8 @@ std::vector<std::shared_ptr<Tensor>> Sum::Forward(
 
   auto device = input->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "SumForward"}, input, dim_, keep_dim_)};
+      {device, "SumForward"},
+      PrepareReductionTensor(input, "SumForward", "input"), dim_, keep_dim_)};
 }
 
 void Sum::SetupContext(
@@ -61,7 +94,9 @@ std::vector<std::shared_ptr<Tensor>> Sum::Backward(
 
   auto device = grad_output->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "SumBackward"}, grad_output, input_dims_, dim_, keep_dim_)};
+      {device, "SumBackward"},
+      PrepareReductionTensor(grad_output, "SumBackward", "grad_output"),
+      input_dims_, dim_, keep_dim_)};
 }
 
 std::vector<std::shared_ptr<Tensor>> Max::Forward(
@@ -71,7 +106,8 @@ std::vector<std::shared_ptr<Tensor>> Max::Forward(
 
   auto device = input->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "MaxForward"}, input, dim_, keep_dim_)};
+      {device, "MaxForward"},
+      PrepareReductionTensor(input, "MaxForward", "input"), dim_, keep_dim_)};
 }
 
 void Max::SetupContext(
@@ -93,7 +129,11 @@ std::vector<std::shared_ptr<Tensor>> Max::Backward(
 
   auto device = input->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "MaxBackward"}, grad_output, input, reduced, dim_, keep_dim_)};
+      {device, "MaxBackward"},
+      PrepareReductionTensor(grad_output, "MaxBackward", "grad_output"),
+      PrepareReductionTensor(input, "MaxBackward", "input"),
+      PrepareReductionTensor(reduced, "MaxBackward", "reduced"), dim_,
+      keep_dim_)};
 }
 
 std::vector<std::shared_ptr<Tensor>> Min::Forward(
@@ -103,7 +143,8 @@ std::vector<std::shared_ptr<Tensor>> Min::Forward(
 
   auto device = input->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "MinForward"}, input, dim_, keep_dim_)};
+      {device, "MinForward"},
+      PrepareReductionTensor(input, "MinForward", "input"), dim_, keep_dim_)};
 }
 
 void Min::SetupContext(
@@ -125,6 +166,10 @@ std::vector<std::shared_ptr<Tensor>> Min::Backward(
 
   auto device = input->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "MinBackward"}, grad_output, input, reduced, dim_, keep_dim_)};
+      {device, "MinBackward"},
+      PrepareReductionTensor(grad_output, "MinBackward", "grad_output"),
+      PrepareReductionTensor(input, "MinBackward", "input"),
+      PrepareReductionTensor(reduced, "MinBackward", "reduced"), dim_,
+      keep_dim_)};
 }
 }  // namespace infini_train::autograd
