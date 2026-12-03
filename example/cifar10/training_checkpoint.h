@@ -13,6 +13,7 @@ class Module;
 
 namespace infini_train::example::cifar10 {
 struct RunConfig {
+  int64_t architecture = 0;
   int64_t batch_size;
   int64_t batches_per_epoch;
   int64_t seed;

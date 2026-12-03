@@ -1,9 +1,9 @@
-# CIFAR-10 版 ResNet-18：CPU 单步检查
+# CIFAR-10 CPU 训练检查
 
 此示例使用 `[2, 3, 32, 32]` 合成输入和两个固定类别，运行训练态前向、
-交叉熵、反向、一次普通 SGD 更新，再切到 eval 检查 BN 状态。Stem 不下采样，
-四个 stage 的通道数为 64/128/256/512，每个 stage 有两个 BasicBlock。
-全局平均池化使用现有的两次空间维 Mean；这不等于通用 AdaptiveAvgPool2d 已实现。
+交叉熵、反向、一次普通 SGD 更新，再切到 eval 检查 BN 状态。默认模型为
+CIFAR 版 ResNet-18，也可选择 MobileNetV2（width multiplier 1.0），两者的
+stem 均不下采样。示例通过两次空间维 Mean 做全局平均池化。
 
 在已初始化依赖子模块的仓库根目录运行：
 
@@ -21,10 +21,12 @@ PyTorch 不参与 InfiniTrain 的前向或反向。
 ```sh
 OMP_NUM_THREADS=2 ./build-cpu/cifar10_resnet18_smoke ./resnet18-step-dump
 OMP_NUM_THREADS=1 python example/cifar10/verify_resnet18_step.py ./resnet18-step-dump
+OMP_NUM_THREADS=1 ./build-cpu/cifar10_resnet18_smoke ./mobilenetv2-step-dump mobilenetv2
+OMP_NUM_THREADS=1 python example/cifar10/verify_resnet18_step.py ./mobilenetv2-step-dump --arch mobilenetv2
 ```
 
-这是整网正确性检查，不使用 CIFAR-10 真数据，不代表训练精度或性能验收。
 这是合成数据单步对拍；真实数据短训练和 CPU 断点验证见下文。
+MobileNetV2 对拍让初始 BN 输出避开 ReLU6 转折点；边界上的梯度由独立单测验证。
 
 ## Real CIFAR-10 short CPU run
 
@@ -49,6 +51,7 @@ only. Both evaluations use the same deterministic prefix of the held-out split.
 Seeded weights, shuffling, and augmentation make a run repeatable in the same
 toolchain. The output reports step loss, held-out loss/accuracy, and throughput
 for the bounded training loop.
+Pass `--arch=mobilenetv2` to train MobileNetV2 instead of ResNet-18.
 
 This short run is a real-data pipeline check, not the 20-epoch score or a
 controlled PyTorch performance comparison. Current defaults use momentum 0.9
@@ -66,7 +69,7 @@ Optional flags:
   in an existing directory. A checkpoint already at PATH is never replaced.
 - `--resume_checkpoint=PATH`: restore a checkpoint produced locally by this
   example. Use the same training split, batch size, seed, momentum,
-  weight decay, base LR, and scheduler horizon.
+  weight decay, base LR, scheduler horizon, and model architecture.
 
 The checkpoint stores model parameters and BatchNorm buffers, named SGD
 momentum buffers, scheduler state, and the global step, epoch, and batch cursor.
@@ -82,5 +85,27 @@ a process restart), including sample-order traces, LR, loss, and every tensor
 payload in the final checkpoints. The output directory must not exist.
 
 ```sh
-python example/cifar10/verify_cpu_resume.py   ./build-cpu/cifar10_resnet18_cpu /path/to/cifar-10-batches-bin ./resume-check
+python example/cifar10/verify_cpu_resume.py \
+  ./build-cpu/cifar10_resnet18_cpu /path/to/cifar-10-batches-bin ./resume-check
+python example/cifar10/verify_cpu_resume.py \
+  ./build-cpu/cifar10_resnet18_cpu /path/to/cifar-10-batches-bin \
+  ./resume-check-mobilenetv2 --arch mobilenetv2
 ```
+
+## CPU training-step benchmark
+
+Run both models with InfiniTrain and the PyTorch reference on the same machine:
+
+```sh
+cmake --build build-cpu --parallel 4 --target cifar10_benchmark_cpu
+python example/cifar10/benchmark_cpu.py ./build-cpu/cifar10_benchmark_cpu \
+  ./cpu-benchmark --threads 4 --batches 32 64 128 256 --warmup 1 --steps 3
+```
+
+The runner writes raw logs and `summary.csv` with median step time, aggregate
+throughput and status. Each case runs in a separate process. Both frameworks
+use the same resident synthetic FP32 NCHW batch, starting parameter values,
+cross-entropy loss and plain SGD. Timing includes gradient reset, forward,
+backward and parameter update; it excludes input preparation, data loading,
+evaluation and checkpoints. The result is a training-step benchmark, not a
+CIFAR-10 epoch time or a leaderboard score.

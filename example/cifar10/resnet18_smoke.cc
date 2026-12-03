@@ -1,11 +1,14 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <iostream>
 #include <memory>
 #include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "glog/logging.h"
@@ -18,6 +21,7 @@
 #include "infini_train/include/optimizer.h"
 #include "infini_train/include/tensor.h"
 
+#include "example/cifar10/mobilenetv2.h"
 #include "example/cifar10/resnet18.h"
 
 namespace {
@@ -53,8 +57,9 @@ bool IsFinite(const std::shared_ptr<Tensor> &tensor) {
 
 int main(int argc, char **argv) {
   google::InitGoogleLogging(argv[0]);
-  CHECK_LE(argc, 2) << "usage: cifar10_resnet18_smoke [new_dump_directory]";
-  const fs::path dump = argc == 2 ? fs::path(argv[1]) : fs::path{};
+  CHECK_LE(argc, 3) << "usage: cifar10_resnet18_smoke [new_dump_directory "
+                       "[resnet18|mobilenetv2]]";
+  const fs::path dump = argc >= 2 ? fs::path(argv[1]) : fs::path{};
   if (!dump.empty()) {
     CHECK(fs::create_directory(dump)) << "Dump directory must be new";
   }
@@ -73,11 +78,32 @@ int main(int argc, char **argv) {
   std::copy(labels.begin(), labels.end(),
             static_cast<int64_t *>(target->DataPtr()));
 
-  auto model = std::make_shared<CifarResNet18>();
+  const std::string arch = argc == 3 ? argv[2] : "resnet18";
+  std::shared_ptr<nn::Module> model;
+  if (arch == "resnet18")
+    model = std::make_shared<CifarResNet18>();
+  else {
+    CHECK_EQ(arch, "mobilenetv2");
+    model =
+        std::make_shared<infini_train::example::cifar10::CifarMobileNetV2>();
+  }
+  // Keep the alignment fixture away from ReLU6 kinks, where tiny FP32
+  // differences can select different subgradients across backends.
+  if (arch == "mobilenetv2") {
+    for (const auto &[name, param] : model->NamedParameters()) {
+      if (param->Dims().size() == 1 && !name.starts_with("fc.") &&
+          !name.starts_with("features.21.")) {
+        auto *values = static_cast<float *>(param->DataPtr());
+        std::fill_n(values, param->NumElements(),
+                    name.ends_with(".bias") ? 3.0f : 0.25f);
+      }
+    }
+  }
   auto loss_fn = std::make_shared<nn::CrossEntropyLoss>();
   auto optimizer =
       infini_train::optimizers::SGD(model->Parameters(), kLearningRate);
-  const auto &stem = model->module("conv1").parameter("weight");
+  const auto stem = model->StateDict().at(
+      arch == "resnet18" ? "conv1.weight" : "features.0.weight");
   const float first_weight = static_cast<const float *>(stem->DataPtr())[0];
   if (!dump.empty()) {
     SaveFloatState(*model, dump / "before");
@@ -118,9 +144,11 @@ int main(int argc, char **argv) {
       eval_logits->SaveAsNpy((dump / "eval_logits.npy").string());
     }
   }
-  const auto count = model->StateDict().at("bn1.num_batches_tracked");
+  const auto count = model->StateDict().at(
+      arch == "resnet18" ? "bn1.num_batches_tracked"
+                         : "features.1.num_batches_tracked");
   CHECK_EQ(*static_cast<const int64_t *>(count->DataPtr()), 1);
-  std::cout << "CPU ResNet-18 smoke: batch=" << kBatchSize
+  std::cout << "CPU " << arch << " smoke: batch=" << kBatchSize
             << ", loss=" << *static_cast<const float *>(loss->DataPtr())
             << ", first stem weight " << first_weight << " -> " << next_weight
             << ", named parameter tensors=" << model->NamedParameters().size()

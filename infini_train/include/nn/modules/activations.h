@@ -20,6 +20,15 @@ class ReLU : public CloneableModule<ReLU> {
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
 };
 
+class ReLU6 : public CloneableModule<ReLU6> {
+ public:
+  static constexpr char kType[] = "ReLU6";
+  ReLU6() : CloneableModule(kType) {}
+
+  std::vector<std::shared_ptr<Tensor>> Forward(
+      const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
+};
+
 class Sigmoid : public CloneableModule<Sigmoid> {
  public:
   static constexpr char kType[] = "Sigmoid";

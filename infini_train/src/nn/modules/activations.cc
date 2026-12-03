@@ -14,6 +14,11 @@ std::vector<std::shared_ptr<Tensor>> ReLU::Forward(
   return std::make_shared<autograd::ReLU>()->Apply(input_tensors);
 }
 
+std::vector<std::shared_ptr<Tensor>> ReLU6::Forward(
+    const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
+  return std::make_shared<autograd::ReLU6>()->Apply(input_tensors);
+}
+
 std::vector<std::shared_ptr<Tensor>> Sigmoid::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   return std::make_shared<autograd::Sigmoid>()->Apply(input_tensors);

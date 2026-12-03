@@ -7,9 +7,10 @@ import struct
 import subprocess
 
 
-def run(executable, dataset, output, name, steps, resume=None):
+def run(executable, dataset, output, name, steps, arch, resume=None):
     options = [
         str(executable),
+        f"--arch={arch}",
         f"--dataset={dataset}",
         "--batch_size=4",
         "--eval_batches=1",
@@ -63,14 +64,19 @@ def main():
     parser.add_argument("executable", type=Path)
     parser.add_argument("dataset", type=Path)
     parser.add_argument("new_output_directory", type=Path)
+    parser.add_argument(
+        "--arch", choices=("resnet18", "mobilenetv2"), default="resnet18"
+    )
     args = parser.parse_args()
     exe = args.executable.resolve(strict=True)
     data = args.dataset.resolve(strict=True)
     output = args.new_output_directory.resolve()
     output.mkdir()
-    full = run(exe, data, output, "continuous", 6)
-    first = run(exe, data, output, "before_restart", 3)
-    rest = run(exe, data, output, "after_restart", 3, output / "before_restart.bin")
+    full = run(exe, data, output, "continuous", 6, args.arch)
+    first = run(exe, data, output, "before_restart", 3, args.arch)
+    rest = run(
+        exe, data, output, "after_restart", 3, args.arch, output / "before_restart.bin"
+    )
     assert len(full) == 6 and len(first) == len(rest) == 3
     if full != first + rest:
         for a, b in zip(full, first + rest, strict=True):

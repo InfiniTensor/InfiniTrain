@@ -1,14 +1,17 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <iomanip>
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <random>
+#include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "gflags/gflags.h"
@@ -19,13 +22,16 @@
 #include "infini_train/include/lr_scheduler.h"
 #include "infini_train/include/nn/init.h"
 #include "infini_train/include/nn/modules/loss.h"
+#include "infini_train/include/nn/modules/module.h"
 #include "infini_train/include/optimizer.h"
 #include "infini_train/include/tensor.h"
 
 #include "example/cifar10/dataset.h"
+#include "example/cifar10/mobilenetv2.h"
 #include "example/cifar10/resnet18.h"
 #include "example/cifar10/training_checkpoint.h"
 
+DEFINE_string(arch, "resnet18", "Architecture: resnet18 or mobilenetv2");
 DEFINE_string(dataset, "", "Path to the extracted cifar-10-batches-bin");
 DEFINE_int32(batch_size, 8, "CPU mini-batch size");
 DEFINE_int32(train_steps, 16, "Training steps to run in this invocation");
@@ -52,7 +58,7 @@ std::shared_ptr<Tensor> AsNchw(const std::shared_ptr<Tensor> &batch) {
   return batch->View({batch->Dims()[0], 3, 32, 32});
 }
 
-void SeedWeights(CifarResNet18 *model, uint32_t seed) {
+void SeedWeights(nn::Module *model, uint32_t seed) {
   std::mt19937 generator(seed);
   for (const auto &[name, param] : model->NamedParameters()) {
     const auto &dims = param->Dims();
@@ -61,7 +67,9 @@ void SeedWeights(CifarResNet18 *model, uint32_t seed) {
       nn::init::Normal(param, 0.0f, std::sqrt(2.0f / fan_out),
                        std::mt19937(generator()));
     } else if (name == "fc.weight" || name == "fc.bias") {
-      const float bound = 1.0f / std::sqrt(512.0f);
+      const float bound =
+          1.0f / std::sqrt(static_cast<float>(
+                     model->StateDict().at("fc.weight")->Dims()[1]));
       nn::init::Uniform(param, -bound, bound, std::mt19937(generator()));
     }
   }
@@ -73,7 +81,7 @@ struct Metrics {
   int64_t samples = 0;
 };
 
-Metrics Eval(CifarResNet18 *model, nn::CrossEntropyLoss *loss_fn,
+Metrics Eval(nn::Module *model, nn::CrossEntropyLoss *loss_fn,
              const infini_train::DataLoader &loader, int max_batches) {
   model->Eval();
   const infini_train::autograd::NoGradGuard no_grad;
@@ -111,6 +119,7 @@ void PrintEval(const char *label, const Metrics &metrics) {
 int main(int argc, char **argv) {
   gflags::ParseCommandLineFlags(&argc, &argv, true);
   google::InitGoogleLogging(argv[0]);
+  CHECK(FLAGS_arch == "resnet18" || FLAGS_arch == "mobilenetv2");
   CHECK(!FLAGS_dataset.empty()) << "Pass --dataset=cifar-10-batches-bin";
   CHECK_GT(FLAGS_batch_size, 0);
   CHECK_GT(FLAGS_train_steps, 0);
@@ -130,6 +139,7 @@ int main(int argc, char **argv) {
   const bool uses_checkpoint =
       !FLAGS_save_checkpoint.empty() || !FLAGS_resume_checkpoint.empty();
   const infini_train::example::cifar10::RunConfig config{
+      .architecture = FLAGS_arch == "resnet18" ? 0 : 1,
       .batch_size = batch_size,
       .batches_per_epoch = batches_per_epoch,
       .seed = FLAGS_seed,
@@ -139,7 +149,12 @@ int main(int argc, char **argv) {
       .momentum = static_cast<float>(FLAGS_momentum),
       .weight_decay = static_cast<float>(FLAGS_weight_decay),
   };
-  auto model = std::make_shared<CifarResNet18>();
+  std::shared_ptr<nn::Module> model;
+  if (FLAGS_arch == "resnet18")
+    model = std::make_shared<CifarResNet18>();
+  else
+    model =
+        std::make_shared<infini_train::example::cifar10::CifarMobileNetV2>();
   auto optimizer = std::make_shared<infini_train::optimizers::SGD>(
       model->NamedParameters(), config.base_lr, config.momentum,
       config.weight_decay);

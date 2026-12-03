@@ -3,9 +3,11 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <ostream>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -101,6 +103,8 @@ void SaveTrainingCheckpoint(const fs::path &path, const nn::Module &model,
   staging += ".staging";
   CHECK(fs::create_directory(staging)) << "Cannot create " << staging;
   Tensors state = ConfigState(config);
+  PutScalar<int64_t, DataType::kINT64>(&state, "run.architecture",
+                                       config.architecture);
   PutScalar<int64_t, DataType::kINT64>(&state, "progress.global_step",
                                        global_step);
   PutScalar<int64_t, DataType::kINT64>(&state, "progress.epoch",
@@ -131,6 +135,12 @@ int64_t LoadTrainingCheckpoint(const fs::path &path, nn::Module *model,
                                Optimizer *optimizer, LRScheduler *scheduler,
                                const RunConfig &config) {
   const auto state = Checkpoint::LoadStateDictFile(path);
+  const int64_t architecture =
+      state.contains("run.architecture")
+          ? GetScalar<int64_t, DataType::kINT64>(state, "run.architecture")
+          : 0;
+  CHECK_EQ(architecture, config.architecture)
+      << "Checkpoint architecture mismatch";
   CheckConfig(state, config);
   const auto step =
       GetScalar<int64_t, DataType::kINT64>(state, "progress.global_step");
@@ -144,7 +154,7 @@ int64_t LoadTrainingCheckpoint(const fs::path &path, nn::Module *model,
   const auto optimizer_state = ExtractSection(state, kOptimizer);
   if (config.momentum > 0.0f && step > 0) {
     CHECK_EQ(optimizer_state.size(), model->Parameters().size())
-        << "CIFAR ResNet-18 expects a momentum buffer for every parameter";
+        << "CIFAR training expects a momentum buffer for every parameter";
   }
   optimizer->LoadStateDict(optimizer_state);
   LRSchedulerStateDict lr_state;

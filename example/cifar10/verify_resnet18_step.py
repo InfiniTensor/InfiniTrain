@@ -47,6 +47,55 @@ class CifarResNet18(nn.Module):
         return self.fc(x.mean(dim=(2, 3)))
 
 
+def conv_bn(cin, cout, kernel, stride, groups=1, activate=True):
+    layers = [
+        nn.Conv2d(cin, cout, kernel, stride, kernel // 2, groups=groups, bias=False),
+        nn.BatchNorm2d(cout),
+    ]
+    return layers + ([nn.ReLU6()] if activate else [])
+
+
+class InvertedResidual(nn.Module):
+    def __init__(self, cin, cout, expansion, stride):
+        super().__init__()
+        hidden = cin * expansion
+        layers = conv_bn(cin, hidden, 1, 1) if expansion != 1 else []
+        layers += conv_bn(hidden, hidden, 3, stride, hidden)
+        layers += conv_bn(hidden, cout, 1, 1, activate=False)
+        self.conv = nn.Sequential(*layers)
+        self.skip = stride == 1 and cin == cout
+
+    def forward(self, x):
+        y = self.conv(x)
+        return x + y if self.skip else y
+
+
+class CifarMobileNetV2(nn.Module):
+    def __init__(self):
+        super().__init__()
+        layers = conv_bn(3, 32, 3, 1)
+        cin = 32
+        for expansion, cout, count, stride in [
+            (1, 16, 1, 1),
+            (6, 24, 2, 2),
+            (6, 32, 3, 2),
+            (6, 64, 4, 2),
+            (6, 96, 3, 1),
+            (6, 160, 3, 2),
+            (6, 320, 1, 1),
+        ]:
+            for i in range(count):
+                layers.append(
+                    InvertedResidual(cin, cout, expansion, stride if i == 0 else 1)
+                )
+                cin = cout
+        self.features = nn.Sequential(*layers, *conv_bn(cin, 1280, 1, 1))
+        self.fc = nn.Linear(1280, 10)
+
+    def forward(self, x):
+        return self.fc(self.features(x).mean((2, 3)))
+
+
 def read(path):
     return torch.from_numpy(np.load(path, allow_pickle=False))
 
@@ -59,7 +108,7 @@ def errors(actual, expected):
     return delta.abs().max().item(), (delta.norm() / (expected.norm() + 1e-12)).item()
 
 
-def check_group(items, *, abs_limit=None, rel_limit=None):
+def check_group(items, *, abs_limit=None, rel_limit=None, abs_floor=0.0):
     worst_abs = (0.0, "")
     worst_rel = (0.0, "")
     count = 0
@@ -71,7 +120,7 @@ def check_group(items, *, abs_limit=None, rel_limit=None):
         worst_rel = max(worst_rel, (relative, name))
         count += 1
         if (abs_limit is not None and absolute > abs_limit) or (
-            rel_limit is not None and relative > rel_limit
+            rel_limit is not None and relative > rel_limit and absolute > abs_floor
         ):
             raise AssertionError(
                 f"{name}: max_abs={absolute:.8g} rel_l2={relative:.8g}"
@@ -86,9 +135,13 @@ def check_group(items, *, abs_limit=None, rel_limit=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dump", type=Path)
-    dump = parser.parse_args().dump
+    parser.add_argument(
+        "--arch", choices=("resnet18", "mobilenetv2"), default="resnet18"
+    )
+    args = parser.parse_args()
+    dump = args.dump
     torch.set_num_threads(1)
-    model = CifarResNet18()
+    model = CifarResNet18() if args.arch == "resnet18" else CifarMobileNetV2()
     state = model.state_dict()
     floats = {name for name, t in state.items() if t.is_floating_point()}
     assert {path.stem for path in (dump / "before").glob("*.npy")} == floats
@@ -113,7 +166,8 @@ def main():
             (name, read(dump / "grads" / f"{name}.npy"), param.grad)
             for name, param in model.named_parameters()
         ],
-        rel_limit=1e-4,
+        rel_limit=3e-4 if args.arch == "mobilenetv2" else 1e-4,
+        abs_floor=1e-5 if args.arch == "mobilenetv2" else 0.0,
     )
     optimizer.step()
     print("Updated parameters:")
