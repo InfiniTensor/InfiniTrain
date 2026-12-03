@@ -39,7 +39,7 @@ TEST(CpuPooling, AdaptiveExpandsSingleton) {
   auto y = pool({x})[0];
   test::ExpectTensorNear(y, {3, 3, 3, 3, 3, 3}, 0);
   y->Backward(Input({1, 2, 3, 4, 5, 6}, 2, 3));
-  test::ExpectTensorNear(x->grad(), {21}, 0);
+  test::ExpectTensorNear(x->grad(), std::vector<float>{21}, 0);
 }
 TEST(CpuPooling, MaxPaddingFirstTieAndOverlappingGradients) {
   auto x = Input({-1, -1, -3, -4}, 2, 2);

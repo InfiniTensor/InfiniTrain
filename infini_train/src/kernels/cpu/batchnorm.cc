@@ -1,5 +1,7 @@
 #include <cmath>
+#include <cstdint>
 #include <memory>
+#include <ostream>
 #include <tuple>
 #include <vector>
 

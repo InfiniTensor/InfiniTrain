@@ -1,7 +1,5 @@
 #include "infini_train/include/optimizer.h"
 
-#include <stddef.h>
-
 #include <cmath>
 #include <ostream>
 #include <string>

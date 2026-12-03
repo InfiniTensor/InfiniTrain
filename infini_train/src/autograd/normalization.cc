@@ -1,5 +1,6 @@
 #include "infini_train/include/autograd/normalization.h"
 
+#include <ostream>
 #include <tuple>
 
 #include "glog/logging.h"

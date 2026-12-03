@@ -9,6 +9,10 @@
 
 #include "infini_train/include/dataset.h"
 
+namespace infini_train {
+class Tensor;
+}
+
 namespace infini_train::example::cifar10 {
 class Cifar10Dataset : public Dataset {
  public:
