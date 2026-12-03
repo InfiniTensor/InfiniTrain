@@ -4,6 +4,9 @@
 #include <cstddef>
 #include <memory>
 
+#include "glog/logging.h"
+
+#include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
@@ -14,6 +17,36 @@ void AccumulateGrad(const std::shared_ptr<Tensor> &gradient, float rate,
   for (int64_t idx = 0; idx < gradient->NumElements(); ++idx) {
     static_cast<float *>(tensor->DataPtr())[idx] +=
         rate * static_cast<const float *>(gradient->DataPtr())[idx];
+  }
+}
+
+void SGDAccumulateGrad(const std::shared_ptr<Tensor> &grad,
+                       const std::shared_ptr<Tensor> &param,
+                       const std::shared_ptr<Tensor> &momentum_buffer,
+                       float learning_rate, float momentum, float weight_decay,
+                       int64_t t) {
+  const float *grad_data = static_cast<const float *>(grad->DataPtr());
+  float *param_data = static_cast<float *>(param->DataPtr());
+  float *buf_data = momentum_buffer != nullptr
+                        ? static_cast<float *>(momentum_buffer->DataPtr())
+                        : nullptr;
+  const int64_t numel = static_cast<int64_t>(grad->NumElements());
+
+#pragma omp parallel for
+  for (int64_t idx = 0; idx < numel; ++idx) {
+    float d_p = grad_data[idx];
+    if (weight_decay != 0.0f) {
+      d_p += weight_decay * param_data[idx];
+    }
+    if (momentum != 0.0f && buf_data != nullptr) {
+      if (t == 1) {
+        buf_data[idx] = d_p;
+      } else {
+        buf_data[idx] = momentum * buf_data[idx] + d_p;
+      }
+      d_p = buf_data[idx];
+    }
+    param_data[idx] -= learning_rate * d_p;
   }
 }
 
@@ -43,6 +76,36 @@ void AdamAccumulateGrad(const std::shared_ptr<Tensor> &grad,
   }
 }
 
+void UnscaleGradAndCheckInf(const std::shared_ptr<Tensor> &grad,
+                            float inv_scale,
+                            const std::shared_ptr<Tensor> &found_inf) {
+  CHECK(grad != nullptr);
+  CHECK(found_inf != nullptr);
+  CHECK_EQ(static_cast<int>(grad->Dtype()),
+           static_cast<int>(DataType::kFLOAT32));
+  CHECK_EQ(static_cast<int>(found_inf->Dtype()),
+           static_cast<int>(DataType::kFLOAT32));
+  CHECK_GE(found_inf->NumElements(), 1U);
+
+  const int64_t numel = static_cast<int64_t>(grad->NumElements());
+  float *grad_data = static_cast<float *>(grad->DataPtr());
+  int has_nonfinite = 0;
+
+#pragma omp parallel for reduction(| : has_nonfinite)
+  for (int64_t idx = 0; idx < numel; ++idx) {
+    const float raw = grad_data[idx];
+    const float val = raw * inv_scale;
+    if (!std::isfinite(raw) || !std::isfinite(val)) {
+      has_nonfinite = 1;
+    } else {
+      grad_data[idx] = val;
+    }
+  }
+  if (has_nonfinite != 0) {
+    static_cast<float *>(found_inf->DataPtr())[0] = 1.0f;
+  }
+}
+
 }  // namespace infini_train::kernels::cpu
 
 #define REGISTER_CPU_ACCUMULATE_GRAD_KERNEL(kernel_name)               \
@@ -50,6 +113,8 @@ void AdamAccumulateGrad(const std::shared_ptr<Tensor> &grad,
                   infini_train::kernels::cpu::kernel_name)
 
 REGISTER_CPU_ACCUMULATE_GRAD_KERNEL(AccumulateGrad)
+REGISTER_CPU_ACCUMULATE_GRAD_KERNEL(SGDAccumulateGrad)
 REGISTER_CPU_ACCUMULATE_GRAD_KERNEL(AdamAccumulateGrad)
+REGISTER_CPU_ACCUMULATE_GRAD_KERNEL(UnscaleGradAndCheckInf)
 
 #undef REGISTER_CPU_ACCUMULATE_GRAD_KERNEL

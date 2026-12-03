@@ -124,6 +124,55 @@ std::shared_ptr<Tensor> CrossEntropyBackward(
   }
   return {grad_input};
 }
+
+void AccumulateClassificationStats(const std::shared_ptr<Tensor> &logits,
+                                   const std::shared_ptr<Tensor> &target,
+                                   const std::shared_ptr<Tensor> &loss,
+                                   const std::shared_ptr<Tensor> &stats) {
+  const auto &dims = logits->Dims();
+  CHECK_EQ(dims.size(), 2U);
+  const int64_t bs = dims[0];
+  const int64_t num_classes = dims[1];
+  CHECK_GT(num_classes, 0);
+  CHECK_EQ(static_cast<int>(logits->Dtype()),
+           static_cast<int>(DataType::kFLOAT32));
+  CHECK_EQ(static_cast<int>(loss->Dtype()),
+           static_cast<int>(DataType::kFLOAT32));
+  CHECK_EQ(static_cast<int>(stats->Dtype()),
+           static_cast<int>(DataType::kFLOAT32));
+  CHECK_GE(stats->NumElements(), 2U);
+
+  const float *logit_ptr = static_cast<const float *>(logits->DataPtr());
+  int64_t correct = 0;
+  for (int64_t i = 0; i < bs; ++i) {
+    const float *row = logit_ptr + i * num_classes;
+    int64_t pred = 0;
+    float best = row[0];
+    for (int64_t c = 1; c < num_classes; ++c) {
+      if (row[c] > best) {
+        best = row[c];
+        pred = c;
+      }
+    }
+    int64_t label = 0;
+    if (target->Dtype() == DataType::kINT64) {
+      label = static_cast<const int64_t *>(target->DataPtr())[i];
+    } else if (target->Dtype() == DataType::kUINT8) {
+      label = static_cast<int64_t>(
+          static_cast<const uint8_t *>(target->DataPtr())[i]);
+    } else {
+      LOG(FATAL) << "Unsupported target data type: "
+                 << static_cast<int>(target->Dtype());
+    }
+    if (pred == label) {
+      ++correct;
+    }
+  }
+  float *stats_ptr = static_cast<float *>(stats->DataPtr());
+  stats_ptr[0] +=
+      static_cast<const float *>(loss->DataPtr())[0] * static_cast<float>(bs);
+  stats_ptr[1] += static_cast<float>(correct);
+}
 }  // namespace infini_train::kernels::cpu
 
 #define REGISTER_CPU_CROSS_ENTROPY_KERNEL(kernel_name)                 \
@@ -132,5 +181,6 @@ std::shared_ptr<Tensor> CrossEntropyBackward(
 
 REGISTER_CPU_CROSS_ENTROPY_KERNEL(CrossEntropyForward)
 REGISTER_CPU_CROSS_ENTROPY_KERNEL(CrossEntropyBackward)
+REGISTER_CPU_CROSS_ENTROPY_KERNEL(AccumulateClassificationStats)
 
 #undef REGISTER_CPU_CROSS_ENTROPY_KERNEL
