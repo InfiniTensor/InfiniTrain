@@ -10,6 +10,7 @@
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/nn/modules/activations.h"
+#include "infini_train/include/nn/modules/module.h"
 #include "infini_train/include/tensor.h"
 
 #include "tests/common/test_utils.h"

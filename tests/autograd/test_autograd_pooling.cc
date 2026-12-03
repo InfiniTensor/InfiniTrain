@@ -9,6 +9,7 @@
 
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
+#include "infini_train/include/nn/modules/module.h"
 #include "infini_train/include/nn/modules/pooling.h"
 #include "infini_train/include/tensor.h"
 
