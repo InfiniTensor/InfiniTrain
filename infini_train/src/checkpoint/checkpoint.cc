@@ -543,6 +543,13 @@ void Checkpoint::SaveTrainerState(const std::filesystem::path &path,
   ofs << "  \"pp_size\": " << state.pp_size << ",\n";
   ofs << "  \"vpp_size\": " << state.vpp_size << ",\n";
   ofs << "  \"epoch\": " << state.epoch << ",\n";
+  ofs << "  \"batch_cursor\": " << state.batch_cursor << ",\n";
+  ofs << "  \"grad_scaler_scale\": "
+      << std::format("{:.9g}", state.grad_scaler_scale) << ",\n";
+  ofs << "  \"grad_scaler_growth_tracker\": "
+      << state.grad_scaler_growth_tracker << ",\n";
+  ofs << "  \"grad_scaler_skipped_steps\": " << state.grad_scaler_skipped_steps
+      << ",\n";
   ofs << "  \"rng_state\": \"" << EscapeJsonString(state.rng_state) << "\"\n";
   ofs << "}\n";
 }
@@ -576,6 +583,13 @@ TrainerState Checkpoint::LoadTrainerState(const std::filesystem::path &path) {
   state.pp_size = ExtractNumberField<int>(content, "pp_size", 1);
   state.vpp_size = ExtractNumberField<int>(content, "vpp_size", 1);
   state.epoch = ExtractNumberField<int64_t>(content, "epoch", 0);
+  state.batch_cursor = ExtractNumberField<int64_t>(content, "batch_cursor", 0);
+  state.grad_scaler_scale =
+      ExtractNumberField<float>(content, "grad_scaler_scale", 0.0f);
+  state.grad_scaler_growth_tracker =
+      ExtractNumberField<int64_t>(content, "grad_scaler_growth_tracker", 0);
+  state.grad_scaler_skipped_steps =
+      ExtractNumberField<int64_t>(content, "grad_scaler_skipped_steps", 0);
   state.rng_state = ExtractEscapedJsonString(content, "rng_state");
   return state;
 }

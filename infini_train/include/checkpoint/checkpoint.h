@@ -39,6 +39,10 @@ struct TrainerState {
   int vpp_size = 1;
   int64_t epoch = 0;
   std::string rng_state;
+  int64_t batch_cursor = 0;
+  float grad_scaler_scale = 0.0f;
+  int64_t grad_scaler_growth_tracker = 0;
+  int64_t grad_scaler_skipped_steps = 0;
 };
 
 class Checkpoint {

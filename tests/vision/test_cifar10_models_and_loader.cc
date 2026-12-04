@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <limits>
 #include <memory>
 #include <set>
@@ -267,6 +268,125 @@ TEST_P(VisionModelsAndLoaderTest, Cifar10DatasetAndDdpDisjointSharding) {
   std::filesystem::remove_all(tmp_dir);
 }
 
+TEST_P(VisionModelsAndLoaderTest,
+       DdpEqualizedShardingMatchesBatchCountsAcrossRanks) {
+  const auto tmp_dir =
+      std::filesystem::temp_directory_path() / "test_cifar10_ddp_equalize_bins";
+  std::filesystem::remove_all(tmp_dir);
+  std::filesystem::create_directories(tmp_dir);
+
+  for (int shard = 1; shard <= 5; ++shard) {
+    WriteSyntheticCifarShard(
+        tmp_dir / ("data_batch_" + std::to_string(shard) + ".bin"), 20,
+        static_cast<uint8_t>(shard));
+  }
+  WriteSyntheticCifarShard(tmp_dir / "test_batch.bin", 2, 9);
+
+  auto train_ds = std::make_shared<vision::Cifar10Dataset>(
+      tmp_dir, /*train=*/true, /*augment=*/true);
+  auto tiny_ds = std::make_shared<vision::Cifar10Dataset>(
+      tmp_dir, /*train=*/false, /*augment=*/false);
+  ASSERT_EQ(train_ds->Size(), 100U);
+  ASSERT_EQ(tiny_ds->Size(), 2U);
+
+  // 100 samples across 3 ranks with batch_size=3 straddles a batch boundary
+  // without equalization (34->12 batches vs 33->11 batches). Equalized sharding
+  // must give all ranks identical sample and batch counts for both
+  // drop_last=false and drop_last=true.
+  for (const bool drop_last : {false, true}) {
+    std::vector<size_t> counts;
+    std::vector<size_t> batches;
+    std::set<size_t> covered;
+    for (int r = 0; r < 3; ++r) {
+      vision::VisionDataLoader loader(train_ds, /*batch_size=*/3,
+                                      /*shuffle=*/true, drop_last,
+                                      /*ddp_rank=*/r, /*ddp_world_size=*/3,
+                                      /*base_seed=*/42, /*prefetch=*/false,
+                                      /*equalize_ddp_shards=*/true);
+      loader.SetEpoch(1);
+      counts.push_back(loader.NumRankSamples());
+      batches.push_back(loader.NumBatches());
+      for (size_t idx : loader.RankIndices()) {
+        EXPECT_LT(idx, 100U);
+        covered.insert(idx);
+      }
+    }
+    EXPECT_EQ(counts[0], counts[1]);
+    EXPECT_EQ(counts[1], counts[2]);
+    EXPECT_EQ(batches[0], batches[1]);
+    EXPECT_EQ(batches[1], batches[2]);
+    if (!drop_last) {
+      EXPECT_EQ(counts[0], 34U);
+      EXPECT_EQ(batches[0], 12U);
+      EXPECT_EQ(covered.size(), 100U);
+    } else {
+      EXPECT_EQ(counts[0], 33U);
+      EXPECT_EQ(batches[0], 11U);
+      EXPECT_EQ(covered.size(), 99U);
+    }
+  }
+
+  // Non-equalized evaluation sharding scores every sample once with no dupes.
+  std::set<size_t> eval_union;
+  size_t eval_total = 0;
+  for (int r = 0; r < 3; ++r) {
+    vision::VisionDataLoader eval_loader(train_ds, /*batch_size=*/3,
+                                         /*shuffle=*/false, /*drop_last=*/false,
+                                         /*ddp_rank=*/r, /*ddp_world_size=*/3,
+                                         /*base_seed=*/42, /*prefetch=*/false,
+                                         /*equalize_ddp_shards=*/false);
+    eval_total += eval_loader.NumRankSamples();
+    for (size_t idx : eval_loader.RankIndices()) {
+      EXPECT_EQ(eval_union.count(idx), 0U);
+      eval_union.insert(idx);
+    }
+  }
+  EXPECT_EQ(eval_total, 100U);
+  EXPECT_EQ(eval_union.size(), 100U);
+
+  // Edge case: dataset smaller than world_size (2 samples, 3 ranks).
+  for (int r = 0; r < 3; ++r) {
+    vision::VisionDataLoader tiny_loader(tiny_ds, /*batch_size=*/1,
+                                         /*shuffle=*/false, /*drop_last=*/false,
+                                         /*ddp_rank=*/r, /*ddp_world_size=*/3,
+                                         /*base_seed=*/7, /*prefetch=*/false,
+                                         /*equalize_ddp_shards=*/true);
+    EXPECT_EQ(tiny_loader.NumRankSamples(), 1U);
+    EXPECT_EQ(tiny_loader.NumBatches(), 1U);
+    auto b = tiny_loader.NextBatch();
+    EXPECT_EQ(b.batch_size, 1U);
+  }
+
+  // Mid-epoch cursor resume must reproduce the exact remaining batches.
+  vision::VisionDataLoader full_loader(train_ds, /*batch_size=*/16,
+                                       /*shuffle=*/true, /*drop_last=*/false,
+                                       /*ddp_rank=*/0, /*ddp_world_size=*/1,
+                                       /*base_seed=*/77, /*prefetch=*/false,
+                                       /*equalize_ddp_shards=*/true);
+  full_loader.SetEpoch(3);
+  std::vector<std::vector<float>> ref_batches;
+  while (full_loader.HasNext()) {
+    ref_batches.push_back(ReadFloatVector(full_loader.NextBatch().images));
+  }
+  ASSERT_GT(ref_batches.size(), 3U);
+
+  vision::VisionDataLoader resumed_loader(train_ds, /*batch_size=*/16,
+                                          /*shuffle=*/true, /*drop_last=*/false,
+                                          /*ddp_rank=*/0, /*ddp_world_size=*/1,
+                                          /*base_seed=*/77, /*prefetch=*/true,
+                                          /*equalize_ddp_shards=*/true);
+  resumed_loader.SetEpoch(3);
+  resumed_loader.SetBatchCursor(3);
+  for (size_t idx = 3; idx < ref_batches.size(); ++idx) {
+    ASSERT_TRUE(resumed_loader.HasNext());
+    test::ExpectTensorFloatEqual(resumed_loader.NextBatch().images,
+                                 ref_batches[idx]);
+  }
+  EXPECT_FALSE(resumed_loader.HasNext());
+
+  std::filesystem::remove_all(tmp_dir);
+}
+
 TEST_P(VisionModelsAndLoaderTest, TinyResNetCheckpointResumeEquivalence) {
   const auto ckpt_dir =
       std::filesystem::temp_directory_path() / "test_tiny_resnet_ckpt_resume";
@@ -468,6 +588,74 @@ TEST_P(VisionModelsAndLoaderTest, GradScalerUnscaleBackoffAndGrowth) {
     EXPECT_TRUE(scaler.UnscaleAndStep(opt, GetDevice(), 1, nullptr));
   }
   EXPECT_FLOAT_EQ(scaler.scale(), 1024.0f);
+}
+
+TEST_P(VisionModelsAndLoaderTest,
+       GradScalerLoadStateMatchesUninterruptedTrajectory) {
+  auto make_param = [&]() {
+    auto p = std::make_shared<Tensor>(std::vector<int64_t>{4},
+                                      DataType::kFLOAT32, GetDevice(),
+                                      /*requires_grad=*/true);
+    p->Fill(1.0f);
+    return p;
+  };
+  auto p_ref = make_param();
+  auto p_res = make_param();
+  optimizers::SGD opt_ref({p_ref}, 0.1f, 0.0f, 0.0f);
+  optimizers::SGD opt_res({p_res}, 0.1f, 0.0f, 0.0f);
+
+  vision::GradScaler scaler_ref(/*enabled=*/true, /*init_scale=*/1024.0f,
+                                /*growth_factor=*/2.0f, /*backoff_factor=*/0.5f,
+                                /*growth_interval=*/3, /*min_scale=*/1.0f);
+
+  // Trigger 1 overflow (scale -> 512, tracker -> 0, skipped -> 1), then 2
+  // finite steps (tracker -> 2).
+  auto inf_grad = std::make_shared<Tensor>(std::vector<int64_t>{4},
+                                           DataType::kFLOAT32, GetDevice());
+  inf_grad->Fill(std::numeric_limits<float>::infinity());
+  p_ref->set_grad(inf_grad);
+  EXPECT_FALSE(scaler_ref.UnscaleAndStep(opt_ref, GetDevice(), 1, nullptr));
+  EXPECT_FLOAT_EQ(scaler_ref.scale(), 512.0f);
+  EXPECT_EQ(scaler_ref.growth_tracker(), 0);
+  EXPECT_EQ(scaler_ref.skipped_steps(), 1);
+
+  for (int i = 0; i < 2; ++i) {
+    auto g = std::make_shared<Tensor>(std::vector<int64_t>{4},
+                                      DataType::kFLOAT32, GetDevice());
+    g->Fill(512.0f);
+    p_ref->set_grad(g);
+    EXPECT_TRUE(scaler_ref.UnscaleAndStep(opt_ref, GetDevice(), 1, nullptr));
+  }
+  EXPECT_FLOAT_EQ(scaler_ref.scale(), 512.0f);
+  EXPECT_EQ(scaler_ref.growth_tracker(), 2);
+  EXPECT_EQ(scaler_ref.skipped_steps(), 1);
+
+  // Restore into a fresh GradScaler constructed with a different init_scale.
+  vision::GradScaler scaler_res(/*enabled=*/true, /*init_scale=*/65536.0f,
+                                /*growth_factor=*/2.0f, /*backoff_factor=*/0.5f,
+                                /*growth_interval=*/3, /*min_scale=*/1.0f);
+  scaler_res.LoadState(scaler_ref.scale(), scaler_ref.growth_tracker(),
+                       scaler_ref.skipped_steps());
+  p_res->CopyFrom(*p_ref);
+
+  // Next finite step must grow BOTH scalers from 512 to 1024 with identical
+  // parameter updates.
+  auto g_ref = std::make_shared<Tensor>(std::vector<int64_t>{4},
+                                        DataType::kFLOAT32, GetDevice());
+  g_ref->Fill(512.0f);
+  auto g_res = std::make_shared<Tensor>(std::vector<int64_t>{4},
+                                        DataType::kFLOAT32, GetDevice());
+  g_res->Fill(512.0f);
+  p_ref->set_grad(g_ref);
+  p_res->set_grad(g_res);
+
+  EXPECT_TRUE(scaler_ref.UnscaleAndStep(opt_ref, GetDevice(), 1, nullptr));
+  EXPECT_TRUE(scaler_res.UnscaleAndStep(opt_res, GetDevice(), 1, nullptr));
+  EXPECT_FLOAT_EQ(scaler_res.scale(), scaler_ref.scale());
+  EXPECT_FLOAT_EQ(scaler_res.scale(), 1024.0f);
+  EXPECT_EQ(scaler_res.growth_tracker(), 0);
+  EXPECT_EQ(scaler_res.skipped_steps(), 1);
+  test::ExpectTensorNear(p_res, ReadFloatVector(p_ref), 1e-6f);
 }
 
 TEST_P(VisionModelsAndLoaderTest, GradScalerMultiTensorBatchAcrossChunks) {

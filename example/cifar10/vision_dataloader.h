@@ -33,7 +33,8 @@ class VisionDataLoader {
   VisionDataLoader(std::shared_ptr<Cifar10Dataset> dataset, size_t batch_size,
                    bool shuffle = true, bool drop_last = false,
                    int ddp_rank = 0, int ddp_world_size = 1,
-                   uint64_t base_seed = 42, bool prefetch = false);
+                   uint64_t base_seed = 42, bool prefetch = false,
+                   bool equalize_ddp_shards = true);
   ~VisionDataLoader();
 
   VisionDataLoader(const VisionDataLoader &) = delete;
@@ -74,6 +75,7 @@ class VisionDataLoader {
   int ddp_world_size_ = 1;
   uint64_t base_seed_ = 42;
   bool prefetch_ = false;
+  bool equalize_ddp_shards_ = true;
   int64_t epoch_ = 0;
   std::mt19937 rng_;
   std::vector<size_t> rank_indices_;

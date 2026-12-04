@@ -146,12 +146,31 @@ void BroadcastInitialModelFromRank0(
   core::GetDeviceGuardImpl(device.type())->SynchronizeDevice(device);
 }
 
+void SynchronizeModelBuffers(const std::shared_ptr<nn::Module> &model,
+                             int ddp_world_size,
+                             const nn::parallel::ProcessGroup *ddp_pg,
+                             Device device) {
+  if (ddp_world_size <= 1 || ddp_pg == nullptr) {
+    return;
+  }
+  for (const auto &[name, buf] : model->NamedBuffers()) {
+    (void)name;
+    if (!IsFloatingPointDType(buf->Dtype())) {
+      continue;
+    }
+    nn::parallel::comm::AllReduce(buf, nn::parallel::comm::ReduceOpType::kAvg,
+                                  ddp_pg);
+  }
+  core::GetDeviceGuardImpl(device.type())->SynchronizeDevice(device);
+}
+
 EvalMetrics Evaluate(const std::shared_ptr<nn::Module> &model,
                      const std::shared_ptr<nn::Module> &loss_fn,
                      VisionDataLoader &loader, Device device,
                      DataType compute_dtype, int ddp_world_size,
                      const nn::parallel::ProcessGroup *ddp_pg) {
   model->Eval();
+  SynchronizeModelBuffers(model, ddp_world_size, ddp_pg, device);
   autograd::NoGradGuard no_grad;
   loader.Reset();
 

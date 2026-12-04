@@ -1,5 +1,6 @@
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <random>
 #include <sstream>
@@ -81,6 +82,10 @@ TEST_P(SgdAndVisionCheckpointTest, RoundTripSgdMomentumBuffersEpochAndRng) {
       .consumed_train_samples = 50000,
       .epoch = 5,
       .rng_state = oss.str(),
+      .batch_cursor = 17,
+      .grad_scaler_scale = 32768.5f,
+      .grad_scaler_growth_tracker = 42,
+      .grad_scaler_skipped_steps = 3,
   };
 
   Checkpoint::Save(ckpt_dir, *model_save, opt_save.get(), state_save, nullptr);
@@ -105,6 +110,10 @@ TEST_P(SgdAndVisionCheckpointTest, RoundTripSgdMomentumBuffersEpochAndRng) {
   EXPECT_EQ(state_load.consumed_train_samples, 50000);
   EXPECT_EQ(state_load.epoch, 5);
   EXPECT_EQ(state_load.rng_state, state_save.rng_state);
+  EXPECT_EQ(state_load.batch_cursor, 17);
+  EXPECT_FLOAT_EQ(state_load.grad_scaler_scale, 32768.5f);
+  EXPECT_EQ(state_load.grad_scaler_growth_tracker, 42);
+  EXPECT_EQ(state_load.grad_scaler_skipped_steps, 3);
 
   // Verify restored RNG produces the exact same sequence.
   std::mt19937 rng_load;
@@ -142,6 +151,49 @@ TEST_P(SgdAndVisionCheckpointTest, RoundTripSgdMomentumBuffersEpochAndRng) {
   test::ExpectTensorNear(
       model_load->parameter("weight"),
       std::vector<float>(w2_ptr, w2_ptr + w2_ref_cpu.NumElements()), 1e-6f);
+
+  std::filesystem::remove_all(ckpt_dir);
+}
+
+TEST_P(SgdAndVisionCheckpointTest, LoadsLegacyTrainerStateWithDefaults) {
+  const auto ckpt_dir =
+      std::filesystem::temp_directory_path() / "test_sgd_vision_legacy_state";
+  std::filesystem::remove_all(ckpt_dir);
+
+  auto model = std::make_shared<VisionStateModule>(GetDevice());
+  TrainerState state_save{
+      .global_step = 10,
+      .consumed_train_samples = 640,
+      .epoch = 2,
+      .rng_state = "",
+  };
+  Checkpoint::Save(ckpt_dir, *model, nullptr, state_save, nullptr);
+
+  // Overwrite trainer_state.json with a legacy payload lacking cursor/scaler.
+  {
+    std::ofstream ofs(ckpt_dir / "trainer_state.json");
+    ASSERT_TRUE(ofs.is_open());
+    ofs << "{\n"
+        << "  \"global_step\": 10,\n"
+        << "  \"consumed_train_samples\": 640,\n"
+        << "  \"epoch\": 2,\n"
+        << "  \"rng_state\": \"\"\n"
+        << "}\n";
+  }
+
+  TrainerState state_load;
+  state_load.batch_cursor = 99;
+  state_load.grad_scaler_scale = 123.0f;
+  state_load.grad_scaler_growth_tracker = 7;
+  state_load.grad_scaler_skipped_steps = 4;
+  Checkpoint::Load(ckpt_dir, *model, nullptr, state_load, nullptr);
+
+  EXPECT_EQ(state_load.global_step, 10);
+  EXPECT_EQ(state_load.epoch, 2);
+  EXPECT_EQ(state_load.batch_cursor, 0);
+  EXPECT_FLOAT_EQ(state_load.grad_scaler_scale, 0.0f);
+  EXPECT_EQ(state_load.grad_scaler_growth_tracker, 0);
+  EXPECT_EQ(state_load.grad_scaler_skipped_steps, 0);
 
   std::filesystem::remove_all(ckpt_dir);
 }

@@ -83,6 +83,11 @@ void BroadcastInitialModelFromRank0(
     const std::shared_ptr<nn::Module> &raw_model, int ddp_rank,
     const nn::parallel::ProcessGroup *ddp_pg, Device device);
 
+void SynchronizeModelBuffers(const std::shared_ptr<nn::Module> &model,
+                             int ddp_world_size,
+                             const nn::parallel::ProcessGroup *ddp_pg,
+                             Device device);
+
 EvalMetrics Evaluate(const std::shared_ptr<nn::Module> &model,
                      const std::shared_ptr<nn::Module> &loss_fn,
                      VisionDataLoader &loader, Device device,

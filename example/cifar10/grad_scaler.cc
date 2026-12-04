@@ -1,6 +1,7 @@
 #include "example/cifar10/grad_scaler.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <memory>
 #include <ostream>
@@ -151,6 +152,21 @@ bool GradScaler::enabled() const { return enabled_; }
 
 float GradScaler::scale() const { return scale_; }
 
+int64_t GradScaler::growth_tracker() const { return growth_tracker_; }
+
 int64_t GradScaler::skipped_steps() const { return skipped_steps_; }
+
+void GradScaler::LoadState(float scale, int64_t growth_tracker,
+                           int64_t skipped_steps) {
+  CHECK(std::isfinite(scale) && scale > 0.0f)
+      << "GradScaler: loaded scale must be positive and finite";
+  CHECK_GE(growth_tracker, 0)
+      << "GradScaler: loaded growth_tracker must be >= 0";
+  CHECK_GE(skipped_steps, 0) << "GradScaler: loaded skipped_steps must be >= 0";
+  scale_ = std::clamp(scale, min_scale_, max_scale_);
+  growth_tracker_ = growth_tracker;
+  skipped_steps_ = skipped_steps;
+  cached_scale_value_ = -1.0f;
+}
 
 }  // namespace infini_train::vision

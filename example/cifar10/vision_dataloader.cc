@@ -44,7 +44,7 @@ VisionDataLoader::VisionDataLoader(std::shared_ptr<Cifar10Dataset> dataset,
                                    size_t batch_size, bool shuffle,
                                    bool drop_last, int ddp_rank,
                                    int ddp_world_size, uint64_t base_seed,
-                                   bool prefetch)
+                                   bool prefetch, bool equalize_ddp_shards)
     : dataset_(std::move(dataset)),
       batch_size_(batch_size),
       shuffle_(shuffle),
@@ -53,6 +53,7 @@ VisionDataLoader::VisionDataLoader(std::shared_ptr<Cifar10Dataset> dataset,
       ddp_world_size_(ddp_world_size),
       base_seed_(base_seed),
       prefetch_(prefetch),
+      equalize_ddp_shards_(equalize_ddp_shards),
       rng_(static_cast<uint32_t>(base_seed)) {
   CHECK(dataset_ != nullptr) << "VisionDataLoader: dataset must not be null";
   CHECK_GT(batch_size_, 0U) << "VisionDataLoader: batch_size must be > 0";
@@ -152,12 +153,32 @@ void VisionDataLoader::BuildEpochIndices() {
     return;
   }
 
-  // Exact strided partition: pairwise disjoint across ranks and union covers
-  // every sample in [0, total).
-  rank_indices_.reserve((total + static_cast<size_t>(ddp_world_size_) - 1U) /
-                        static_cast<size_t>(ddp_world_size_));
-  for (size_t i = static_cast<size_t>(ddp_rank_); i < total;
-       i += static_cast<size_t>(ddp_world_size_)) {
+  if (total == 0U) {
+    return;
+  }
+
+  const size_t world_size = static_cast<size_t>(ddp_world_size_);
+  const size_t rank = static_cast<size_t>(ddp_rank_);
+
+  if (equalize_ddp_shards_) {
+    // Match PyTorch DistributedSampler semantics so every DDP rank executes the
+    // exact same number of batches per epoch (preventing collective hangs on
+    // uneven tails). When total % world_size == 0, no padding or truncation
+    // occurs and shards remain strictly pairwise disjoint over [0, total).
+    const size_t shard_total =
+        drop_last_ ? (total / world_size) * world_size
+                   : ((total + world_size - 1U) / world_size) * world_size;
+    rank_indices_.reserve(shard_total / world_size);
+    for (size_t i = rank; i < shard_total; i += world_size) {
+      rank_indices_.push_back(perm[i % total]);
+    }
+    return;
+  }
+
+  // Exact strided partition without padding (used for evaluation so every
+  // sample in [0, total) is scored exactly once).
+  rank_indices_.reserve((total + world_size - 1U) / world_size);
+  for (size_t i = rank; i < total; i += world_size) {
     rank_indices_.push_back(perm[i]);
   }
 }

@@ -36,7 +36,10 @@ class GradScaler {
 
   bool enabled() const;
   float scale() const;
+  int64_t growth_tracker() const;
   int64_t skipped_steps() const;
+
+  void LoadState(float scale, int64_t growth_tracker, int64_t skipped_steps);
 
  private:
   bool enabled_ = false;

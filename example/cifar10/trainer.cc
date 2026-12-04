@@ -113,7 +113,8 @@ void RunTrainMode(const Cifar10Config &cfg, const nn::parallel::Rank &rank,
   VisionDataLoader test_loader(
       test_dataset, static_cast<size_t>(cfg.eval_batch_size),
       /*shuffle=*/false, /*drop_last=*/false, ddp_rank, ddp_world_size,
-      static_cast<uint64_t>(cfg.seed), use_prefetch);
+      static_cast<uint64_t>(cfg.seed), use_prefetch,
+      /*equalize_ddp_shards=*/false);
 
   if (cfg.eval_only) {
     if (!cfg.load.empty()) {
@@ -136,7 +137,8 @@ void RunTrainMode(const Cifar10Config &cfg, const nn::parallel::Rank &rank,
   VisionDataLoader train_loader(
       train_dataset, static_cast<size_t>(cfg.batch_size),
       /*shuffle=*/true, /*drop_last=*/false, ddp_rank, ddp_world_size,
-      static_cast<uint64_t>(cfg.seed), use_prefetch);
+      static_cast<uint64_t>(cfg.seed), use_prefetch,
+      /*equalize_ddp_shards=*/true);
 
   auto optimizer = std::make_shared<optimizers::SGD>(
       model->NamedParameters(), static_cast<float>(cfg.lr),
@@ -163,6 +165,7 @@ void RunTrainMode(const Cifar10Config &cfg, const nn::parallel::Rank &rank,
 
   TrainerState state;
   int64_t start_epoch = 0;
+  int64_t start_batch_cursor = 0;
   int64_t global_step = 0;
   int64_t consumed_samples = 0;
 
@@ -170,15 +173,24 @@ void RunTrainMode(const Cifar10Config &cfg, const nn::parallel::Rank &rank,
     const auto ckpt_dir = ResolveCheckpointDir(cfg.load);
     Checkpoint::Load(ckpt_dir, *model, optimizer.get(), state, scheduler.get());
     start_epoch = state.epoch;
+    start_batch_cursor = state.batch_cursor;
+    CHECK_GE(start_batch_cursor, 0)
+        << "Checkpoint batch_cursor must be non-negative";
     global_step = state.global_step;
     consumed_samples = state.consumed_train_samples;
     train_loader.DeserializeRngState(state.rng_state);
+    if (scaler.enabled() && state.grad_scaler_scale > 0.0f) {
+      scaler.LoadState(state.grad_scaler_scale,
+                       state.grad_scaler_growth_tracker,
+                       state.grad_scaler_skipped_steps);
+    }
     if (rank.IsMainRank()) {
       LOG(ERROR) << std::format(
-          "Resumed checkpoint from {}: start_epoch={}, global_step={}, "
-          "consumed_samples={}, lr={:.6g}",
-          ckpt_dir.string(), start_epoch, global_step, consumed_samples,
-          optimizer->learning_rate());
+          "Resumed checkpoint from {}: start_epoch={}, start_batch_cursor={}, "
+          "global_step={}, consumed_samples={}, lr={:.6g}, grad_scale={:.0f}",
+          ckpt_dir.string(), start_epoch, start_batch_cursor, global_step,
+          consumed_samples, optimizer->learning_rate(),
+          scaler.enabled() ? scaler.scale() : 1.0f);
     }
   }
 
@@ -193,6 +205,13 @@ void RunTrainMode(const Cifar10Config &cfg, const nn::parallel::Rank &rank,
     }
 
     train_loader.SetEpoch(epoch);
+    if (start_batch_cursor > 0) {
+      CHECK_LE(static_cast<size_t>(start_batch_cursor),
+               train_loader.NumBatches())
+          << "Checkpoint batch_cursor exceeds current epoch NumBatches";
+      train_loader.SetBatchCursor(static_cast<size_t>(start_batch_cursor));
+      start_batch_cursor = 0;
+    }
     if (!cfg.dump_indices_dir.empty()) {
       const auto dump_path =
           std::filesystem::path(cfg.dump_indices_dir) /
@@ -206,7 +225,7 @@ void RunTrainMode(const Cifar10Config &cfg, const nn::parallel::Rank &rank,
     const auto epoch_start = std::chrono::high_resolution_clock::now();
 
     int64_t train_samples = 0;
-    int64_t step_in_epoch = 0;
+    int64_t step_in_epoch = static_cast<int64_t>(train_loader.BatchCursor());
 
     while (train_loader.HasNext()) {
       if (cfg.max_steps > 0 && global_step >= cfg.max_steps) {
@@ -346,12 +365,21 @@ void RunTrainMode(const Cifar10Config &cfg, const nn::parallel::Rank &rank,
          (epoch + 1 == cfg.num_epoch) ||
          (cfg.max_steps > 0 && global_step >= cfg.max_steps));
     if (should_save) {
+      const bool epoch_completed = !train_loader.HasNext();
+      const int64_t cur_cursor =
+          static_cast<int64_t>(train_loader.BatchCursor());
       TrainerState save_state;
       save_state.global_step = global_step;
       save_state.consumed_train_samples = consumed_samples;
       save_state.ddp_size = ddp_world_size;
-      save_state.epoch = epoch + 1;
+      save_state.epoch = epoch_completed ? (epoch + 1) : epoch;
+      save_state.batch_cursor = epoch_completed ? 0 : cur_cursor;
       save_state.rng_state = train_loader.SerializeRngState();
+      if (scaler.enabled()) {
+        save_state.grad_scaler_scale = scaler.scale();
+        save_state.grad_scaler_growth_tracker = scaler.growth_tracker();
+        save_state.grad_scaler_skipped_steps = scaler.skipped_steps();
+      }
       const auto iter_dir = std::filesystem::path(cfg.save) /
                             std::format("iter_{:07d}", global_step);
       Checkpoint::Save(iter_dir, *model, optimizer.get(), save_state,
