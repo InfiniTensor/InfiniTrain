@@ -1,0 +1,64 @@
+name: basic-model-tests
+
+# Trigger on new and updated pull requests. workflow_dispatch is for manual debugging.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    # Enable path filtering if only relevant changes should run:
+    # paths-ignore:
+    #   - "**.md"
+    #   - "docs/**"
+  workflow_dispatch:
+
+# Serialize full-node jobs globally. Pending runs remain visible as Queued on GitHub.
+concurrency:
+  group: gpu-62-full-gpu
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  basic_model_tests:
+    name: basic-model-tests             # Branch protection should require this check name.
+    runs-on: [self-hosted, gpu, gpu-62]
+    timeout-minutes: 180
+    steps:
+      - name: 环境信息
+        run: |
+          echo "runner=$RUNNER_NAME"
+          nvidia-smi --query-gpu=index,name,memory.used --format=csv
+
+      - name: Configure Git network
+        run: git config --global http.version HTTP/1.1
+
+      - name: 检出代码
+        uses: actions/checkout@v7
+        env:
+          GIT_CONFIG_COUNT: 1
+          GIT_CONFIG_KEY_0: protocol.file.allow
+          GIT_CONFIG_VALUE_0: always
+        with:
+          clean: true                   # Run git clean -ffdx to avoid stale build outputs.
+          submodules: recursive         # CMake requires third_party/googletest and other submodules.
+          set-safe-directory: false     # Avoid printing the runner's temporary HOME path.
+          persist-credentials: false    # The test workflow does not need persistent git credentials.
+          # lfs: true                   # Enable this if the repository uses Git LFS.
+
+      - name: Run basic model tests
+        run: >-
+          scripts/ci/with_gpus.sh 8 --timeout 21600 --
+          bash scripts/run_models_and_profile.bash
+          --test-config scripts/test_config.json
+          --only-run basic
+
+      - name: 上传日志
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: basic-model-tests-logs-pr${{ github.event.pull_request.number || 'manual' }}-${{ github.run_id }}
+          path: |
+            logs/
+            **/*.log
+          if-no-files-found: ignore
+          retention-days: 14
