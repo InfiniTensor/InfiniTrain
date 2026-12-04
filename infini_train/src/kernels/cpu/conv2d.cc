@@ -165,36 +165,39 @@ std::shared_ptr<Tensor> Conv2dForward(const std::shared_ptr<Tensor> &input,
        padding_w == 0);
   const int64_t k_per_g = in_c_per_g * kh * kw;
 
-#pragma omp parallel for
-  for (int64_t ni = 0; ni < n; ++ni) {
+#pragma omp parallel
+  {
     std::vector<float> col_buf;
     if (!is_1x1_direct) {
       col_buf.resize(static_cast<size_t>(k_per_g * out_hw));
     }
-    for (int64_t g = 0; g < groups; ++g) {
-      const float *x_ng = x_ptr + (ni * in_c + g * in_c_per_g) * in_hw;
-      const float *w_g = w_ptr + g * out_c_per_g * k_per_g;
-      float *y_ng = y_ptr + (ni * out_c + g * out_c_per_g) * out_hw;
+#pragma omp for schedule(static)
+    for (int64_t ni = 0; ni < n; ++ni) {
+      for (int64_t g = 0; g < groups; ++g) {
+        const float *x_ng = x_ptr + (ni * in_c + g * in_c_per_g) * in_hw;
+        const float *w_g = w_ptr + g * out_c_per_g * k_per_g;
+        float *y_ng = y_ptr + (ni * out_c + g * out_c_per_g) * out_hw;
 
-      const float *col_ptr = x_ng;
-      if (!is_1x1_direct) {
-        Im2ColCpu(x_ng, in_c_per_g, in_h, in_w, kh, kw, stride_h, stride_w,
-                  padding_h, padding_w, out_h, out_w, col_buf.data());
-        col_ptr = col_buf.data();
-      }
+        const float *col_ptr = x_ng;
+        if (!is_1x1_direct) {
+          Im2ColCpu(x_ng, in_c_per_g, in_h, in_w, kh, kw, stride_h, stride_w,
+                    padding_h, padding_w, out_h, out_w, col_buf.data());
+          col_ptr = col_buf.data();
+        }
 
-      ConstRowMatrixMap w_mat(w_g, out_c_per_g, k_per_g);
-      ConstRowMatrixMap col_mat(col_ptr, k_per_g, out_hw);
-      RowMatrixMap y_mat(y_ng, out_c_per_g, out_hw);
-      y_mat.noalias() = w_mat * col_mat;
+        ConstRowMatrixMap w_mat(w_g, out_c_per_g, k_per_g);
+        ConstRowMatrixMap col_mat(col_ptr, k_per_g, out_hw);
+        RowMatrixMap y_mat(y_ng, out_c_per_g, out_hw);
+        y_mat.noalias() = w_mat * col_mat;
 
-      if (b_ptr != nullptr) {
-        const float *b_g = b_ptr + g * out_c_per_g;
-        for (int64_t oc = 0; oc < out_c_per_g; ++oc) {
-          const float bias_val = b_g[oc];
-          float *y_row = y_ng + oc * out_hw;
-          for (int64_t s = 0; s < out_hw; ++s) {
-            y_row[s] += bias_val;
+        if (b_ptr != nullptr) {
+          const float *b_g = b_ptr + g * out_c_per_g;
+          for (int64_t oc = 0; oc < out_c_per_g; ++oc) {
+            const float bias_val = b_g[oc];
+            float *y_row = y_ng + oc * out_hw;
+            for (int64_t s = 0; s < out_hw; ++s) {
+              y_row[s] += bias_val;
+            }
           }
         }
       }
@@ -276,28 +279,31 @@ std::shared_ptr<Tensor> Conv2dBackwardInput(
        padding_w == 0);
   const int64_t k_per_g = in_c_per_g * kh * kw;
 
-#pragma omp parallel for
-  for (int64_t ni = 0; ni < n; ++ni) {
+#pragma omp parallel
+  {
     std::vector<float> col_buf;
     if (!is_1x1_direct) {
       col_buf.resize(static_cast<size_t>(k_per_g * out_hw));
     }
-    for (int64_t g = 0; g < groups; ++g) {
-      const float *w_g = w_ptr + g * out_c_per_g * k_per_g;
-      const float *dy_ng = dy_ptr + (ni * out_c + g * out_c_per_g) * out_hw;
-      float *dx_ng = dx_ptr + (ni * in_c + g * in_c_per_g) * in_hw;
+#pragma omp for schedule(static)
+    for (int64_t ni = 0; ni < n; ++ni) {
+      for (int64_t g = 0; g < groups; ++g) {
+        const float *w_g = w_ptr + g * out_c_per_g * k_per_g;
+        const float *dy_ng = dy_ptr + (ni * out_c + g * out_c_per_g) * out_hw;
+        float *dx_ng = dx_ptr + (ni * in_c + g * in_c_per_g) * in_hw;
 
-      ConstRowMatrixMap w_mat(w_g, out_c_per_g, k_per_g);
-      ConstRowMatrixMap dy_mat(dy_ng, out_c_per_g, out_hw);
+        ConstRowMatrixMap w_mat(w_g, out_c_per_g, k_per_g);
+        ConstRowMatrixMap dy_mat(dy_ng, out_c_per_g, out_hw);
 
-      if (is_1x1_direct) {
-        RowMatrixMap dx_mat(dx_ng, in_c_per_g, out_hw);
-        dx_mat.noalias() = w_mat.transpose() * dy_mat;
-      } else {
-        RowMatrixMap col_mat(col_buf.data(), k_per_g, out_hw);
-        col_mat.noalias() = w_mat.transpose() * dy_mat;
-        Col2ImCpu(col_buf.data(), in_c_per_g, in_h, in_w, kh, kw, stride_h,
-                  stride_w, padding_h, padding_w, out_h, out_w, dx_ng);
+        if (is_1x1_direct) {
+          RowMatrixMap dx_mat(dx_ng, in_c_per_g, out_hw);
+          dx_mat.noalias() = w_mat.transpose() * dy_mat;
+        } else {
+          RowMatrixMap col_mat(col_buf.data(), k_per_g, out_hw);
+          col_mat.noalias() = w_mat.transpose() * dy_mat;
+          Col2ImCpu(col_buf.data(), in_c_per_g, in_h, in_w, kh, kw, stride_h,
+                    stride_w, padding_h, padding_w, out_h, out_w, dx_ng);
+        }
       }
     }
   }

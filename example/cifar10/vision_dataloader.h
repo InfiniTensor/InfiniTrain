@@ -1,12 +1,14 @@
 #pragma once
 
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
-#include <future>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace infini_train {
@@ -60,6 +62,7 @@ class VisionDataLoader {
  private:
   void BuildEpochIndices();
   VisionBatch LoadBatchAt(size_t batch_idx) const;
+  void PrefetchWorkerLoop();
   void CancelPrefetch();
   void LaunchPrefetch(size_t batch_idx);
 
@@ -75,9 +78,16 @@ class VisionDataLoader {
   std::mt19937 rng_;
   std::vector<size_t> rank_indices_;
   size_t batch_cursor_ = 0;
-  std::future<VisionBatch> prefetched_batch_;
-  size_t prefetched_idx_ = 0;
-  bool has_prefetched_ = false;
+  std::mutex prefetch_mu_;
+  std::condition_variable prefetch_cv_;
+  std::condition_variable prefetch_done_cv_;
+  std::thread prefetch_thread_;
+  bool prefetch_stop_ = false;
+  bool prefetch_requested_ = false;
+  bool prefetch_busy_ = false;
+  bool prefetch_ready_ = false;
+  size_t prefetch_target_idx_ = 0;
+  VisionBatch prefetched_batch_;
 };
 
 }  // namespace infini_train::vision

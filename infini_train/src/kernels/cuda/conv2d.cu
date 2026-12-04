@@ -27,9 +27,24 @@ namespace infini_train::kernels::cuda {
 
 namespace {
 
-// Upper bound on temporary conv workspace bytes per batch chunk (64 MiB).
-constexpr int64_t kMaxWorkspaceChunkBytes = 64LL * 1024 * 1024;
+// Default upper bound on temporary conv workspace bytes per batch chunk
+// (32 MiB keeps Winograd/packed buffers L2-resident on modern GPUs).
+constexpr int64_t kDefaultWorkspaceChunkMB = 32;
 constexpr int kThreads = 256;
+
+int64_t GetMaxWorkspaceChunkBytes() {
+  static const int64_t bytes = []() {
+    const char *env = std::getenv("INFINI_CONV2D_WORKSPACE_MB");
+    if (env != nullptr && env[0] != '\0') {
+      const long long mb = std::atoll(env);
+      if (mb > 0 && mb <= 1024) {
+        return static_cast<int64_t>(mb) * 1024LL * 1024LL;
+      }
+    }
+    return kDefaultWorkspaceChunkMB * 1024LL * 1024LL;
+  }();
+  return bytes;
+}
 
 enum class Conv2dAlgo {
   kAuto = 0,
@@ -83,7 +98,7 @@ int64_t ComputeBatchChunkSize(int64_t n, int64_t elems_per_sample,
     return n;
   }
   const int64_t max_chunk =
-      std::max<int64_t>(1, kMaxWorkspaceChunkBytes / bytes_per_sample);
+      std::max<int64_t>(1, GetMaxWorkspaceChunkBytes() / bytes_per_sample);
   return std::min(n, max_chunk);
 }
 
@@ -383,6 +398,118 @@ void LaunchUnpackCBStoBCS(const T *src, const T *bias, T *dst, int64_t b,
                                                         s_log2, c_log2);
 }
 
+// Specialized parity-unrolled packed col2im for 3x3 stride=2 pad=1:
+// each input pixel touches only 1, 2, or 4 output taps with zero divisions.
+template <typename T>
+__global__ void Col2ImPacked3x3S2P1Kernel(const T *__restrict__ data_col,
+                                          T *__restrict__ data_im, int64_t b,
+                                          int64_t c, int64_t in_h, int64_t in_w,
+                                          int64_t out_h, int64_t out_w,
+                                          int in_w_log2, int in_h_log2,
+                                          int c_log2) {
+  const int64_t total = b * c * in_h * in_w;
+  const int64_t idx =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total) {
+    return;
+  }
+
+  int64_t tmp1 = 0;
+  int64_t iw = 0;
+  if (in_w_log2 >= 0) {
+    tmp1 = idx >> in_w_log2;
+    iw = idx & ((int64_t{1} << in_w_log2) - 1);
+  } else {
+    tmp1 = idx / in_w;
+    iw = idx - tmp1 * in_w;
+  }
+  int64_t tmp2 = 0;
+  int64_t ih = 0;
+  if (in_h_log2 >= 0) {
+    tmp2 = tmp1 >> in_h_log2;
+    ih = tmp1 & ((int64_t{1} << in_h_log2) - 1);
+  } else {
+    tmp2 = tmp1 / in_h;
+    ih = tmp1 - tmp2 * in_h;
+  }
+  int64_t ni = 0;
+  int64_t ch = 0;
+  if (c_log2 >= 0) {
+    ni = tmp2 >> c_log2;
+    ch = tmp2 & ((int64_t{1} << c_log2) - 1);
+  } else {
+    ni = tmp2 / c;
+    ch = tmp2 - ni * c;
+  }
+
+  const int64_t out_hw = out_h * out_w;
+  const int64_t bs = b * out_hw;
+  const int64_t n_base = ni * out_hw;
+  const int64_t ch_row_base = ch * 9;
+  const int64_t oh0 = ih >> 1;
+  const int64_t ow0 = iw >> 1;
+
+  float acc = 0.0f;
+  if ((ih & 1) == 0) {
+    if (oh0 < out_h) {
+      const int64_t col_h = n_base + oh0 * out_w;
+      if ((iw & 1) == 0) {
+        if (ow0 < out_w) {
+          acc = common::cuda::Cast<float>(
+              data_col[(ch_row_base + 4) * bs + col_h + ow0]);
+        }
+      } else {
+        if (ow0 < out_w) {
+          acc += common::cuda::Cast<float>(
+              data_col[(ch_row_base + 5) * bs + col_h + ow0]);
+        }
+        if (ow0 + 1 < out_w) {
+          acc += common::cuda::Cast<float>(
+              data_col[(ch_row_base + 3) * bs + col_h + ow0 + 1]);
+        }
+      }
+    }
+  } else {
+    if ((iw & 1) == 0) {
+      if (ow0 < out_w) {
+        if (oh0 < out_h) {
+          acc += common::cuda::Cast<float>(
+              data_col[(ch_row_base + 7) * bs + n_base + oh0 * out_w + ow0]);
+        }
+        if (oh0 + 1 < out_h) {
+          acc += common::cuda::Cast<float>(
+              data_col[(ch_row_base + 1) * bs + n_base + (oh0 + 1) * out_w +
+                       ow0]);
+        }
+      }
+    } else {
+      if (oh0 < out_h) {
+        const int64_t col_h0 = n_base + oh0 * out_w;
+        if (ow0 < out_w) {
+          acc += common::cuda::Cast<float>(
+              data_col[(ch_row_base + 8) * bs + col_h0 + ow0]);
+        }
+        if (ow0 + 1 < out_w) {
+          acc += common::cuda::Cast<float>(
+              data_col[(ch_row_base + 6) * bs + col_h0 + ow0 + 1]);
+        }
+      }
+      if (oh0 + 1 < out_h) {
+        const int64_t col_h1 = n_base + (oh0 + 1) * out_w;
+        if (ow0 < out_w) {
+          acc += common::cuda::Cast<float>(
+              data_col[(ch_row_base + 2) * bs + col_h1 + ow0]);
+        }
+        if (ow0 + 1 < out_w) {
+          acc += common::cuda::Cast<float>(
+              data_col[(ch_row_base + 0) * bs + col_h1 + ow0 + 1]);
+        }
+      }
+    }
+  }
+  data_im[idx] = common::cuda::Cast<T>(acc);
+}
+
 // Gather-style atomic-free packed col2im:
 // maps [C * kh * kw, B * out_h * out_w] -> [B, C, in_h, in_w].
 template <typename T>
@@ -528,9 +655,11 @@ __global__ void WinogradF2x3FilterTransformKernel(const T *__restrict__ weight,
   if (idx >= total) {
     return;
   }
-  const int64_t oc = idx / in_c;
-  const int64_t ic = idx - oc * in_c;
-  const T *w_ptr = weight + idx * 9;
+  // Traverse in output-coalesced order so all 16 plane writes to u_buf are
+  // contiguous across the warp for both forward and backward-input transforms.
+  const int64_t oc = kForBackwardInput ? (idx % out_c) : (idx / in_c);
+  const int64_t ic = kForBackwardInput ? (idx / out_c) : (idx - oc * in_c);
+  const T *w_ptr = weight + (oc * in_c + ic) * 9;
 
   float g[3][3];
 #pragma unroll
@@ -563,15 +692,13 @@ __global__ void WinogradF2x3FilterTransformKernel(const T *__restrict__ weight,
     u[i][3] = t[i][2];
   }
 
-  const int64_t dst_offset =
-      kForBackwardInput ? (ic * out_c + oc) : (oc * in_c + ic);
   const int64_t plane_stride = total;
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
       const int p = i * 4 + j;
-      u_buf[static_cast<int64_t>(p) * plane_stride + dst_offset] =
+      u_buf[static_cast<int64_t>(p) * plane_stride + idx] =
           common::cuda::Cast<T>(u[i][j]);
     }
   }
@@ -579,11 +706,12 @@ __global__ void WinogradF2x3FilterTransformKernel(const T *__restrict__ weight,
 
 // Input transform V = B^T * d * B.
 // Maps [B, C, H, W] -> V[16, C, B * tiles_h * tiles_w] with coalesced writes
-// along the tile dimension.
+// along the tile dimension and shift/mask decoding for power-of-two shapes.
 template <typename T>
 __global__ void WinogradF2x3InputTransformKernel(
     const T *__restrict__ input, T *__restrict__ v_buf, int64_t b, int64_t c,
-    int64_t h, int64_t w, int64_t tiles_h, int64_t tiles_w) {
+    int64_t h, int64_t w, int64_t tiles_h, int64_t tiles_w, int tiles_w_log2,
+    int tiles_hw_log2, int p_total_log2) {
   const int64_t tiles_hw = tiles_h * tiles_w;
   const int64_t p_total = b * tiles_hw;
   const int64_t total = c * p_total;
@@ -593,12 +721,33 @@ __global__ void WinogradF2x3InputTransformKernel(
     return;
   }
 
-  const int64_t ch = idx / p_total;
-  const int64_t tile_idx = idx - ch * p_total;
-  const int64_t ni = tile_idx / tiles_hw;
-  const int64_t t_rem = tile_idx - ni * tiles_hw;
-  const int64_t ty = t_rem / tiles_w;
-  const int64_t tx = t_rem - ty * tiles_w;
+  int64_t ch = 0;
+  int64_t tile_idx = 0;
+  if (p_total_log2 >= 0) {
+    ch = idx >> p_total_log2;
+    tile_idx = idx & ((int64_t{1} << p_total_log2) - 1);
+  } else {
+    ch = idx / p_total;
+    tile_idx = idx - ch * p_total;
+  }
+  int64_t ni = 0;
+  int64_t t_rem = 0;
+  if (tiles_hw_log2 >= 0) {
+    ni = tile_idx >> tiles_hw_log2;
+    t_rem = tile_idx & ((int64_t{1} << tiles_hw_log2) - 1);
+  } else {
+    ni = tile_idx / tiles_hw;
+    t_rem = tile_idx - ni * tiles_hw;
+  }
+  int64_t ty = 0;
+  int64_t tx = 0;
+  if (tiles_w_log2 >= 0) {
+    ty = t_rem >> tiles_w_log2;
+    tx = t_rem & ((int64_t{1} << tiles_w_log2) - 1);
+  } else {
+    ty = t_rem / tiles_w;
+    tx = t_rem - ty * tiles_w;
+  }
 
   const int64_t ih0 = ty * 2 - 1;
   const int64_t iw0 = tx * 2 - 1;
@@ -658,7 +807,8 @@ template <typename T>
 __global__ void WinogradF2x3OutputTransformKernel(
     const T *__restrict__ m_buf, const T *__restrict__ bias,
     T *__restrict__ output, int64_t b, int64_t out_c, int64_t h, int64_t w,
-    int64_t tiles_h, int64_t tiles_w) {
+    int64_t tiles_h, int64_t tiles_w, int tiles_w_log2, int tiles_hw_log2,
+    int p_total_log2) {
   const int64_t tiles_hw = tiles_h * tiles_w;
   const int64_t p_total = b * tiles_hw;
   const int64_t total = out_c * p_total;
@@ -668,12 +818,33 @@ __global__ void WinogradF2x3OutputTransformKernel(
     return;
   }
 
-  const int64_t oc = idx / p_total;
-  const int64_t tile_idx = idx - oc * p_total;
-  const int64_t ni = tile_idx / tiles_hw;
-  const int64_t t_rem = tile_idx - ni * tiles_hw;
-  const int64_t ty = t_rem / tiles_w;
-  const int64_t tx = t_rem - ty * tiles_w;
+  int64_t oc = 0;
+  int64_t tile_idx = 0;
+  if (p_total_log2 >= 0) {
+    oc = idx >> p_total_log2;
+    tile_idx = idx & ((int64_t{1} << p_total_log2) - 1);
+  } else {
+    oc = idx / p_total;
+    tile_idx = idx - oc * p_total;
+  }
+  int64_t ni = 0;
+  int64_t t_rem = 0;
+  if (tiles_hw_log2 >= 0) {
+    ni = tile_idx >> tiles_hw_log2;
+    t_rem = tile_idx & ((int64_t{1} << tiles_hw_log2) - 1);
+  } else {
+    ni = tile_idx / tiles_hw;
+    t_rem = tile_idx - ni * tiles_hw;
+  }
+  int64_t ty = 0;
+  int64_t tx = 0;
+  if (tiles_w_log2 >= 0) {
+    ty = t_rem >> tiles_w_log2;
+    tx = t_rem & ((int64_t{1} << tiles_w_log2) - 1);
+  } else {
+    ty = t_rem / tiles_w;
+    tx = t_rem - ty * tiles_w;
+  }
 
   const int64_t plane_stride = total;
   float m[4][4];
@@ -726,7 +897,8 @@ __global__ void WinogradF2x3OutputTransformKernel(
 template <typename T>
 __global__ void WinogradF2x3GradOutputTransformKernel(
     const T *__restrict__ grad_output, T *__restrict__ e_buf, int64_t b,
-    int64_t out_c, int64_t h, int64_t w, int64_t tiles_h, int64_t tiles_w) {
+    int64_t out_c, int64_t h, int64_t w, int64_t tiles_h, int64_t tiles_w,
+    int tiles_w_log2, int tiles_hw_log2, int p_total_log2) {
   const int64_t tiles_hw = tiles_h * tiles_w;
   const int64_t p_total = b * tiles_hw;
   const int64_t total = out_c * p_total;
@@ -736,12 +908,33 @@ __global__ void WinogradF2x3GradOutputTransformKernel(
     return;
   }
 
-  const int64_t oc = idx / p_total;
-  const int64_t tile_idx = idx - oc * p_total;
-  const int64_t ni = tile_idx / tiles_hw;
-  const int64_t t_rem = tile_idx - ni * tiles_hw;
-  const int64_t ty = t_rem / tiles_w;
-  const int64_t tx = t_rem - ty * tiles_w;
+  int64_t oc = 0;
+  int64_t tile_idx = 0;
+  if (p_total_log2 >= 0) {
+    oc = idx >> p_total_log2;
+    tile_idx = idx & ((int64_t{1} << p_total_log2) - 1);
+  } else {
+    oc = idx / p_total;
+    tile_idx = idx - oc * p_total;
+  }
+  int64_t ni = 0;
+  int64_t t_rem = 0;
+  if (tiles_hw_log2 >= 0) {
+    ni = tile_idx >> tiles_hw_log2;
+    t_rem = tile_idx & ((int64_t{1} << tiles_hw_log2) - 1);
+  } else {
+    ni = tile_idx / tiles_hw;
+    t_rem = tile_idx - ni * tiles_hw;
+  }
+  int64_t ty = 0;
+  int64_t tx = 0;
+  if (tiles_w_log2 >= 0) {
+    ty = t_rem >> tiles_w_log2;
+    tx = t_rem & ((int64_t{1} << tiles_w_log2) - 1);
+  } else {
+    ty = t_rem / tiles_w;
+    tx = t_rem - ty * tiles_w;
+  }
 
   const int64_t oh0 = ty * 2;
   const int64_t ow0 = tx * 2;
@@ -905,6 +1098,74 @@ __global__ void Depthwise3x3ForwardTiledKernel(
   output[(plane * out_h + oh) * out_w + ow] = common::cuda::Cast<T>(acc);
 }
 
+// Multi-plane tiled Depthwise 3x3 Forward for small spatial maps (<=8x8 or
+// <=4x4): packs kPlanes (4 or 16) planes per 256-thread block for full warp
+// utilization instead of wasting 75%-94% threads in a 16x16 block.
+template <typename T, int kStride, int kTile, int kPlanes>
+__global__ void Depthwise3x3ForwardSmallTiledKernel(
+    const T *__restrict__ input, const T *__restrict__ weight,
+    const T *__restrict__ bias, T *__restrict__ output, int64_t total_planes,
+    int64_t c, int64_t in_h, int64_t in_w, int64_t out_h, int64_t out_w) {
+  constexpr int kTileElems = kTile * kTile;
+  constexpr int kSmemSide = (kTile - 1) * kStride + 3;
+  constexpr int kSmemTotal = kSmemSide * kSmemSide;
+
+  __shared__ float smem_in[kPlanes][kSmemSide][kSmemSide];
+  __shared__ float smem_w[kPlanes][9];
+
+  const int p_local = static_cast<int>(threadIdx.y);
+  const int t_local = static_cast<int>(threadIdx.x);
+  const int64_t plane = static_cast<int64_t>(blockIdx.x) * kPlanes +
+                        static_cast<int64_t>(p_local);
+
+  if (plane < total_planes) {
+    const int64_t ch = plane % c;
+    if (t_local < 9) {
+      smem_w[p_local][t_local] =
+          common::cuda::Cast<float>(weight[ch * 9 + t_local]);
+    }
+    const T *x_plane = input + plane * in_h * in_w;
+    for (int load_idx = t_local; load_idx < kSmemTotal;
+         load_idx += kTileElems) {
+      const int sy = load_idx / kSmemSide;
+      const int sx = load_idx - sy * kSmemSide;
+      const int64_t ih = sy - 1;
+      const int64_t iw = sx - 1;
+      if (ih >= 0 && ih < in_h && iw >= 0 && iw < in_w) {
+        smem_in[p_local][sy][sx] =
+            common::cuda::Cast<float>(x_plane[ih * in_w + iw]);
+      } else {
+        smem_in[p_local][sy][sx] = 0.0f;
+      }
+    }
+  }
+  __syncthreads();
+
+  if (plane >= total_planes) {
+    return;
+  }
+  const int oh = t_local / kTile;
+  const int ow = t_local - oh * kTile;
+  if (oh >= out_h || ow >= out_w) {
+    return;
+  }
+
+  const int64_t ch = plane % c;
+  const int sy0 = oh * kStride;
+  const int sx0 = ow * kStride;
+  float acc = bias != nullptr ? common::cuda::Cast<float>(bias[ch]) : 0.0f;
+  acc = fmaf(smem_in[p_local][sy0 + 0][sx0 + 0], smem_w[p_local][0], acc);
+  acc = fmaf(smem_in[p_local][sy0 + 0][sx0 + 1], smem_w[p_local][1], acc);
+  acc = fmaf(smem_in[p_local][sy0 + 0][sx0 + 2], smem_w[p_local][2], acc);
+  acc = fmaf(smem_in[p_local][sy0 + 1][sx0 + 0], smem_w[p_local][3], acc);
+  acc = fmaf(smem_in[p_local][sy0 + 1][sx0 + 1], smem_w[p_local][4], acc);
+  acc = fmaf(smem_in[p_local][sy0 + 1][sx0 + 2], smem_w[p_local][5], acc);
+  acc = fmaf(smem_in[p_local][sy0 + 2][sx0 + 0], smem_w[p_local][6], acc);
+  acc = fmaf(smem_in[p_local][sy0 + 2][sx0 + 1], smem_w[p_local][7], acc);
+  acc = fmaf(smem_in[p_local][sy0 + 2][sx0 + 2], smem_w[p_local][8], acc);
+  output[(plane * out_h + oh) * out_w + ow] = common::cuda::Cast<T>(acc);
+}
+
 // Shared-Memory Halo-Tiled Depthwise 3x3 BackwardInput (stride=1, pad=1).
 template <typename T>
 __global__ void Depthwise3x3S1BackwardInputTiledKernel(
@@ -965,6 +1226,151 @@ __global__ void Depthwise3x3S1BackwardInputTiledKernel(
   acc = fmaf(smem_dy[sy0 + 2][sx0 + 2], smem_w[8], acc);
 
   grad_input[(plane * h + ih) * w + iw] = common::cuda::Cast<T>(acc);
+}
+
+// Multi-plane tiled Depthwise 3x3 BackwardInput (stride=1, pad=1) for <=8x8 /
+// <=4x4 spatial maps.
+template <typename T, int kTile, int kPlanes>
+__global__ void Depthwise3x3S1BackwardInputSmallTiledKernel(
+    const T *__restrict__ weight, const T *__restrict__ grad_output,
+    T *__restrict__ grad_input, int64_t total_planes, int64_t c, int64_t h,
+    int64_t w) {
+  constexpr int kTileElems = kTile * kTile;
+  constexpr int kSmemSide = kTile + 2;
+  constexpr int kSmemTotal = kSmemSide * kSmemSide;
+
+  __shared__ float smem_dy[kPlanes][kSmemSide][kSmemSide];
+  __shared__ float smem_w[kPlanes][9];
+
+  const int p_local = static_cast<int>(threadIdx.y);
+  const int t_local = static_cast<int>(threadIdx.x);
+  const int64_t plane = static_cast<int64_t>(blockIdx.x) * kPlanes +
+                        static_cast<int64_t>(p_local);
+
+  if (plane < total_planes) {
+    const int64_t ch = plane % c;
+    if (t_local < 9) {
+      smem_w[p_local][t_local] =
+          common::cuda::Cast<float>(weight[ch * 9 + (8 - t_local)]);
+    }
+    const T *dy_plane = grad_output + plane * h * w;
+    for (int load_idx = t_local; load_idx < kSmemTotal;
+         load_idx += kTileElems) {
+      const int sy = load_idx / kSmemSide;
+      const int sx = load_idx - sy * kSmemSide;
+      const int64_t oh = sy - 1;
+      const int64_t ow = sx - 1;
+      if (oh >= 0 && oh < h && ow >= 0 && ow < w) {
+        smem_dy[p_local][sy][sx] =
+            common::cuda::Cast<float>(dy_plane[oh * w + ow]);
+      } else {
+        smem_dy[p_local][sy][sx] = 0.0f;
+      }
+    }
+  }
+  __syncthreads();
+
+  if (plane >= total_planes) {
+    return;
+  }
+  const int ih = t_local / kTile;
+  const int iw = t_local - ih * kTile;
+  if (ih >= h || iw >= w) {
+    return;
+  }
+
+  float acc = 0.0f;
+  acc = fmaf(smem_dy[p_local][ih + 0][iw + 0], smem_w[p_local][0], acc);
+  acc = fmaf(smem_dy[p_local][ih + 0][iw + 1], smem_w[p_local][1], acc);
+  acc = fmaf(smem_dy[p_local][ih + 0][iw + 2], smem_w[p_local][2], acc);
+  acc = fmaf(smem_dy[p_local][ih + 1][iw + 0], smem_w[p_local][3], acc);
+  acc = fmaf(smem_dy[p_local][ih + 1][iw + 1], smem_w[p_local][4], acc);
+  acc = fmaf(smem_dy[p_local][ih + 1][iw + 2], smem_w[p_local][5], acc);
+  acc = fmaf(smem_dy[p_local][ih + 2][iw + 0], smem_w[p_local][6], acc);
+  acc = fmaf(smem_dy[p_local][ih + 2][iw + 1], smem_w[p_local][7], acc);
+  acc = fmaf(smem_dy[p_local][ih + 2][iw + 2], smem_w[p_local][8], acc);
+  grad_input[(plane * h + ih) * w + iw] = common::cuda::Cast<T>(acc);
+}
+
+// Parity-unrolled shared-memory tiled Depthwise 3x3 BackwardInput (stride=2,
+// pad=1). Each input pixel evaluates only 1, 2, or 4 FMAs from a compact dy
+// tile of side (kTile/2 + 1).
+template <typename T, int kTile, int kPlanes>
+__global__ void Depthwise3x3S2BackwardInputTiledKernel(
+    const T *__restrict__ weight, const T *__restrict__ grad_output,
+    T *__restrict__ grad_input, int64_t total_planes, int64_t c, int64_t in_h,
+    int64_t in_w, int64_t out_h, int64_t out_w) {
+  constexpr int kTileElems = kTile * kTile;
+  constexpr int kDySide = (kTile / 2) + 1;
+  constexpr int kDyTotal = kDySide * kDySide;
+
+  __shared__ float smem_dy[kPlanes][kDySide][kDySide];
+  __shared__ float smem_w[kPlanes][9];
+
+  const int p_local = static_cast<int>(threadIdx.y);
+  const int t_local = static_cast<int>(threadIdx.x);
+  const int64_t plane = static_cast<int64_t>(blockIdx.x) * kPlanes +
+                        static_cast<int64_t>(p_local);
+  const int64_t tile_x0 = static_cast<int64_t>(blockIdx.y) * kTile;
+  const int64_t tile_y0 = static_cast<int64_t>(blockIdx.z) * kTile;
+  const int64_t dy_x0 = tile_x0 >> 1;
+  const int64_t dy_y0 = tile_y0 >> 1;
+
+  if (plane < total_planes) {
+    const int64_t ch = plane % c;
+    if (t_local < 9) {
+      smem_w[p_local][t_local] =
+          common::cuda::Cast<float>(weight[ch * 9 + t_local]);
+    }
+    const T *dy_plane = grad_output + plane * out_h * out_w;
+    for (int load_idx = t_local; load_idx < kDyTotal; load_idx += kTileElems) {
+      const int sy = load_idx / kDySide;
+      const int sx = load_idx - sy * kDySide;
+      const int64_t oh = dy_y0 + sy;
+      const int64_t ow = dy_x0 + sx;
+      if (oh < out_h && ow < out_w) {
+        smem_dy[p_local][sy][sx] =
+            common::cuda::Cast<float>(dy_plane[oh * out_w + ow]);
+      } else {
+        smem_dy[p_local][sy][sx] = 0.0f;
+      }
+    }
+  }
+  __syncthreads();
+
+  if (plane >= total_planes) {
+    return;
+  }
+  const int ly = t_local / kTile;
+  const int lx = t_local - ly * kTile;
+  const int64_t ih = tile_y0 + ly;
+  const int64_t iw = tile_x0 + lx;
+  if (ih >= in_h || iw >= in_w) {
+    return;
+  }
+
+  const int yh = ly >> 1;
+  const int xh = lx >> 1;
+  float acc = 0.0f;
+  if ((ly & 1) == 0) {
+    if ((lx & 1) == 0) {
+      acc = smem_dy[p_local][yh][xh] * smem_w[p_local][4];
+    } else {
+      acc = fmaf(smem_dy[p_local][yh][xh], smem_w[p_local][5],
+                 smem_dy[p_local][yh][xh + 1] * smem_w[p_local][3]);
+    }
+  } else {
+    if ((lx & 1) == 0) {
+      acc = fmaf(smem_dy[p_local][yh][xh], smem_w[p_local][7],
+                 smem_dy[p_local][yh + 1][xh] * smem_w[p_local][1]);
+    } else {
+      acc = fmaf(smem_dy[p_local][yh][xh], smem_w[p_local][8], acc);
+      acc = fmaf(smem_dy[p_local][yh][xh + 1], smem_w[p_local][6], acc);
+      acc = fmaf(smem_dy[p_local][yh + 1][xh], smem_w[p_local][2], acc);
+      acc = fmaf(smem_dy[p_local][yh + 1][xh + 1], smem_w[p_local][0], acc);
+    }
+  }
+  grad_input[(plane * in_h + ih) * in_w + iw] = common::cuda::Cast<T>(acc);
 }
 
 // Fused 9-accumulator Halo-Tiled Split-N Depthwise 3x3 BackwardWeight.
@@ -1037,6 +1443,102 @@ __global__ void Depthwise3x3BackwardWeightTiledKernel(
         __syncthreads();
       }
     }
+  }
+
+  const int warp_id = tid >> 5;
+  const int lane_id = tid & 31;
+#pragma unroll
+  for (int k = 0; k < 9; ++k) {
+    float v = acc[k];
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      v += __shfl_down_sync(0xffffffffu, v, offset);
+    }
+    if (lane_id == 0) {
+      warp_sums[warp_id][k] = v;
+    }
+  }
+  __syncthreads();
+
+  if (tid < 9) {
+    float total = 0.0f;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+      total += warp_sums[w][tid];
+    }
+    partial_grad_weight[(ch * num_splits + split_id) * 9 + tid] = total;
+  }
+}
+
+// Multi-image-per-block Split-N Depthwise 3x3 BackwardWeight for small spatial
+// maps (<=8x8 or <=4x4): processes kImgsPerBlock (4 or 16) batch images
+// simultaneously per block with 4x-16x fewer barriers and full warp activity.
+template <typename TIn, int kStride, int kTile, int kImgsPerBlock>
+__global__ void Depthwise3x3BackwardWeightSmallTiledKernel(
+    const TIn *__restrict__ input, const TIn *__restrict__ grad_output,
+    float *__restrict__ partial_grad_weight, int64_t n, int64_t c, int64_t in_h,
+    int64_t in_w, int64_t out_h, int64_t out_w, int num_splits) {
+  constexpr int kTileElems = kTile * kTile;
+  constexpr int kSmemSide = (kTile - 1) * kStride + 3;
+  constexpr int kSmemTotal = kSmemSide * kSmemSide;
+
+  __shared__ float smem_in[kImgsPerBlock][kSmemSide][kSmemSide];
+  __shared__ float warp_sums[8][9];
+
+  const int64_t ch = static_cast<int64_t>(blockIdx.x);
+  const int split_id = static_cast<int>(blockIdx.y);
+  const int64_t n_per_split = (n + num_splits - 1) / num_splits;
+  const int64_t n_begin = static_cast<int64_t>(split_id) * n_per_split;
+  const int64_t n_end =
+      (n_begin + n_per_split) < n ? (n_begin + n_per_split) : n;
+
+  const int img_local = static_cast<int>(threadIdx.y);
+  const int t_local = static_cast<int>(threadIdx.x);
+  const int tid = img_local * kTileElems + t_local;
+  const int oh = t_local / kTile;
+  const int ow = t_local - oh * kTile;
+  const bool valid_out = (oh < out_h && ow < out_w);
+  const int sy0 = oh * kStride;
+  const int sx0 = ow * kStride;
+
+  const int64_t in_hw = in_h * in_w;
+  const int64_t out_hw = out_h * out_w;
+  float acc[9] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+  for (int64_t ni_base = n_begin; ni_base < n_end; ni_base += kImgsPerBlock) {
+    const int64_t ni = ni_base + static_cast<int64_t>(img_local);
+    if (ni < n_end) {
+      const TIn *x_plane = input + (ni * c + ch) * in_hw;
+      for (int load_idx = t_local; load_idx < kSmemTotal;
+           load_idx += kTileElems) {
+        const int sy = load_idx / kSmemSide;
+        const int sx = load_idx - sy * kSmemSide;
+        const int64_t ih = sy - 1;
+        const int64_t iw = sx - 1;
+        if (ih >= 0 && ih < in_h && iw >= 0 && iw < in_w) {
+          smem_in[img_local][sy][sx] =
+              common::cuda::Cast<float>(x_plane[ih * in_w + iw]);
+        } else {
+          smem_in[img_local][sy][sx] = 0.0f;
+        }
+      }
+    }
+    __syncthreads();
+
+    if (ni < n_end && valid_out) {
+      const TIn *dy_plane = grad_output + (ni * c + ch) * out_hw;
+      const float dy = common::cuda::Cast<float>(dy_plane[oh * out_w + ow]);
+      acc[0] = fmaf(dy, smem_in[img_local][sy0 + 0][sx0 + 0], acc[0]);
+      acc[1] = fmaf(dy, smem_in[img_local][sy0 + 0][sx0 + 1], acc[1]);
+      acc[2] = fmaf(dy, smem_in[img_local][sy0 + 0][sx0 + 2], acc[2]);
+      acc[3] = fmaf(dy, smem_in[img_local][sy0 + 1][sx0 + 0], acc[3]);
+      acc[4] = fmaf(dy, smem_in[img_local][sy0 + 1][sx0 + 1], acc[4]);
+      acc[5] = fmaf(dy, smem_in[img_local][sy0 + 1][sx0 + 2], acc[5]);
+      acc[6] = fmaf(dy, smem_in[img_local][sy0 + 2][sx0 + 0], acc[6]);
+      acc[7] = fmaf(dy, smem_in[img_local][sy0 + 2][sx0 + 1], acc[7]);
+      acc[8] = fmaf(dy, smem_in[img_local][sy0 + 2][sx0 + 2], acc[8]);
+    }
+    __syncthreads();
   }
 
   const int warp_id = tid >> 5;
@@ -1306,33 +1808,75 @@ std::shared_ptr<Tensor> Conv2dForward(const std::shared_ptr<Tensor> &input,
          kh == 3 && kw == 3 && padding_h == 1 && padding_w == 1 &&
          stride_h == stride_w && (stride_h == 1 || stride_h == 2));
     if (can_tiled_dw3x3) {
-      constexpr int kTile = 16;
-      const dim3 block(kTile, kTile);
-      const dim3 grid(static_cast<unsigned int>(n * out_c),
-                      static_cast<unsigned int>((out_w + kTile - 1) / kTile),
-                      static_cast<unsigned int>((out_h + kTile - 1) / kTile));
+      const int64_t total_planes = n * out_c;
       core::cuda::DispatchCudaFunc<DataType::kFLOAT32, DataType::kFLOAT16,
                                    DataType::kBFLOAT16>(
           dtype,
           [=]<typename T>() {
-            if (stride_h == 1) {
-              Depthwise3x3ForwardTiledKernel<T, 1>
-                  <<<grid, block, 0, cuda_stream>>>(
-                      static_cast<const T *>(input->DataPtr()),
-                      static_cast<const T *>(weight->DataPtr()),
-                      bias != nullptr ? static_cast<const T *>(bias->DataPtr())
-                                      : nullptr,
-                      static_cast<T *>(output->DataPtr()), out_c, in_h, in_w,
-                      out_h, out_w);
+            const auto *in_ptr = static_cast<const T *>(input->DataPtr());
+            const auto *w_ptr = static_cast<const T *>(weight->DataPtr());
+            const auto *b_ptr =
+                bias != nullptr ? static_cast<const T *>(bias->DataPtr())
+                                : nullptr;
+            auto *out_ptr = static_cast<T *>(output->DataPtr());
+            if (out_h <= 4 && out_w <= 4) {
+              constexpr int kTile = 4;
+              constexpr int kPlanes = 16;
+              const dim3 block(kTile * kTile, kPlanes);
+              const dim3 grid(
+                  static_cast<unsigned int>((total_planes + kPlanes - 1) /
+                                            kPlanes));
+              if (stride_h == 1) {
+                Depthwise3x3ForwardSmallTiledKernel<T, 1, kTile, kPlanes>
+                    <<<grid, block, 0, cuda_stream>>>(in_ptr, w_ptr, b_ptr,
+                                                      out_ptr, total_planes,
+                                                      out_c, in_h, in_w, out_h,
+                                                      out_w);
+              } else {
+                Depthwise3x3ForwardSmallTiledKernel<T, 2, kTile, kPlanes>
+                    <<<grid, block, 0, cuda_stream>>>(in_ptr, w_ptr, b_ptr,
+                                                      out_ptr, total_planes,
+                                                      out_c, in_h, in_w, out_h,
+                                                      out_w);
+              }
+            } else if (out_h <= 8 && out_w <= 8) {
+              constexpr int kTile = 8;
+              constexpr int kPlanes = 4;
+              const dim3 block(kTile * kTile, kPlanes);
+              const dim3 grid(
+                  static_cast<unsigned int>((total_planes + kPlanes - 1) /
+                                            kPlanes));
+              if (stride_h == 1) {
+                Depthwise3x3ForwardSmallTiledKernel<T, 1, kTile, kPlanes>
+                    <<<grid, block, 0, cuda_stream>>>(in_ptr, w_ptr, b_ptr,
+                                                      out_ptr, total_planes,
+                                                      out_c, in_h, in_w, out_h,
+                                                      out_w);
+              } else {
+                Depthwise3x3ForwardSmallTiledKernel<T, 2, kTile, kPlanes>
+                    <<<grid, block, 0, cuda_stream>>>(in_ptr, w_ptr, b_ptr,
+                                                      out_ptr, total_planes,
+                                                      out_c, in_h, in_w, out_h,
+                                                      out_w);
+              }
             } else {
-              Depthwise3x3ForwardTiledKernel<T, 2>
-                  <<<grid, block, 0, cuda_stream>>>(
-                      static_cast<const T *>(input->DataPtr()),
-                      static_cast<const T *>(weight->DataPtr()),
-                      bias != nullptr ? static_cast<const T *>(bias->DataPtr())
-                                      : nullptr,
-                      static_cast<T *>(output->DataPtr()), out_c, in_h, in_w,
-                      out_h, out_w);
+              constexpr int kTile = 16;
+              const dim3 block(kTile, kTile);
+              const dim3 grid(
+                  static_cast<unsigned int>(total_planes),
+                  static_cast<unsigned int>((out_w + kTile - 1) / kTile),
+                  static_cast<unsigned int>((out_h + kTile - 1) / kTile));
+              if (stride_h == 1) {
+                Depthwise3x3ForwardTiledKernel<T, 1>
+                    <<<grid, block, 0, cuda_stream>>>(in_ptr, w_ptr, b_ptr,
+                                                      out_ptr, out_c, in_h,
+                                                      in_w, out_h, out_w);
+              } else {
+                Depthwise3x3ForwardTiledKernel<T, 2>
+                    <<<grid, block, 0, cuda_stream>>>(in_ptr, w_ptr, b_ptr,
+                                                      out_ptr, out_c, in_h,
+                                                      in_w, out_h, out_w);
+              }
             }
           },
           "CUDA Depthwise3x3ForwardTiled");
@@ -1404,9 +1948,12 @@ std::shared_ptr<Tensor> Conv2dForward(const std::shared_ptr<Tensor> &input,
     auto m_buf = std::make_shared<Tensor>(
         std::vector<int64_t>{16, out_c, chunk_n * tiles_hw}, dtype, device);
 
+    const int tiles_w_log2 = Log2IfPowerOfTwo(tiles_w);
+    const int tiles_hw_log2 = Log2IfPowerOfTwo(tiles_hw);
     for (int64_t n_start = 0; n_start < n; n_start += chunk_n) {
       const int64_t cur_n = std::min(chunk_n, n - n_start);
       const int64_t p_total = cur_n * tiles_hw;
+      const int p_total_log2 = Log2IfPowerOfTwo(p_total);
       const void *x_chunk = x_bytes + n_start * x_sample_bytes;
       void *y_chunk = y_bytes + n_start * y_sample_bytes;
 
@@ -1420,7 +1967,7 @@ std::shared_ptr<Tensor> Conv2dForward(const std::shared_ptr<Tensor> &input,
                                                cuda_stream>>>(
                 static_cast<const T *>(x_chunk),
                 static_cast<T *>(v_buf->DataPtr()), cur_n, in_c, in_h, in_w,
-                tiles_h, tiles_w);
+                tiles_h, tiles_w, tiles_w_log2, tiles_hw_log2, p_total_log2);
           },
           "CUDA WinogradInputTransform Forward");
 
@@ -1460,7 +2007,7 @@ std::shared_ptr<Tensor> Conv2dForward(const std::shared_ptr<Tensor> &input,
                 bias != nullptr ? static_cast<const T *>(bias->DataPtr())
                                 : nullptr,
                 static_cast<T *>(y_chunk), cur_n, out_c, out_h, out_w, tiles_h,
-                tiles_w);
+                tiles_w, tiles_w_log2, tiles_hw_log2, p_total_log2);
           },
           "CUDA WinogradOutputTransform Forward");
     }
@@ -1844,22 +2391,92 @@ std::shared_ptr<Tensor> Conv2dBackwardInput(
          kh == 3 && kw == 3 && padding_h == 1 && padding_w == 1 &&
          stride_h == 1 && stride_w == 1 && in_h == out_h && in_w == out_w);
     if (can_tiled_dw3x3_s1) {
-      constexpr int kTile = 16;
-      const dim3 block(kTile, kTile);
-      const dim3 grid(static_cast<unsigned int>(n * in_c),
-                      static_cast<unsigned int>((in_w + kTile - 1) / kTile),
-                      static_cast<unsigned int>((in_h + kTile - 1) / kTile));
+      const int64_t total_planes = n * in_c;
       core::cuda::DispatchCudaFunc<DataType::kFLOAT32, DataType::kFLOAT16,
                                    DataType::kBFLOAT16>(
           compute_dtype,
           [=]<typename T>() {
-            Depthwise3x3S1BackwardInputTiledKernel<T>
-                <<<grid, block, 0, cuda_stream>>>(
-                    static_cast<const T *>(weight->DataPtr()),
-                    static_cast<const T *>(grad_out_promoted->DataPtr()),
-                    static_cast<T *>(grad_input->DataPtr()), in_c, in_h, in_w);
+            const auto *w_ptr = static_cast<const T *>(weight->DataPtr());
+            const auto *dy_ptr =
+                static_cast<const T *>(grad_out_promoted->DataPtr());
+            auto *dx_ptr = static_cast<T *>(grad_input->DataPtr());
+            if (in_h <= 4 && in_w <= 4) {
+              constexpr int kTile = 4;
+              constexpr int kPlanes = 16;
+              const dim3 block(kTile * kTile, kPlanes);
+              const dim3 grid(
+                  static_cast<unsigned int>((total_planes + kPlanes - 1) /
+                                            kPlanes));
+              Depthwise3x3S1BackwardInputSmallTiledKernel<T, kTile, kPlanes>
+                  <<<grid, block, 0, cuda_stream>>>(
+                      w_ptr, dy_ptr, dx_ptr, total_planes, in_c, in_h, in_w);
+            } else if (in_h <= 8 && in_w <= 8) {
+              constexpr int kTile = 8;
+              constexpr int kPlanes = 4;
+              const dim3 block(kTile * kTile, kPlanes);
+              const dim3 grid(
+                  static_cast<unsigned int>((total_planes + kPlanes - 1) /
+                                            kPlanes));
+              Depthwise3x3S1BackwardInputSmallTiledKernel<T, kTile, kPlanes>
+                  <<<grid, block, 0, cuda_stream>>>(
+                      w_ptr, dy_ptr, dx_ptr, total_planes, in_c, in_h, in_w);
+            } else {
+              constexpr int kTile = 16;
+              const dim3 block(kTile, kTile);
+              const dim3 grid(
+                  static_cast<unsigned int>(total_planes),
+                  static_cast<unsigned int>((in_w + kTile - 1) / kTile),
+                  static_cast<unsigned int>((in_h + kTile - 1) / kTile));
+              Depthwise3x3S1BackwardInputTiledKernel<T>
+                  <<<grid, block, 0, cuda_stream>>>(w_ptr, dy_ptr, dx_ptr, in_c,
+                                                    in_h, in_w);
+            }
           },
           "CUDA Depthwise3x3S1BackwardInputTiled");
+      return grad_input;
+    }
+
+    const bool can_tiled_dw3x3_s2 =
+        (algo != Conv2dAlgo::kNaive && algo != Conv2dAlgo::kBatched &&
+         kh == 3 && kw == 3 && padding_h == 1 && padding_w == 1 &&
+         stride_h == 2 && stride_w == 2);
+    if (can_tiled_dw3x3_s2) {
+      const int64_t total_planes = n * in_c;
+      core::cuda::DispatchCudaFunc<DataType::kFLOAT32, DataType::kFLOAT16,
+                                   DataType::kBFLOAT16>(
+          compute_dtype,
+          [=]<typename T>() {
+            const auto *w_ptr = static_cast<const T *>(weight->DataPtr());
+            const auto *dy_ptr =
+                static_cast<const T *>(grad_out_promoted->DataPtr());
+            auto *dx_ptr = static_cast<T *>(grad_input->DataPtr());
+            if (in_h <= 8 && in_w <= 8) {
+              constexpr int kTile = 8;
+              constexpr int kPlanes = 4;
+              const dim3 block(kTile * kTile, kPlanes);
+              const dim3 grid(
+                  static_cast<unsigned int>((total_planes + kPlanes - 1) /
+                                            kPlanes),
+                  1U, 1U);
+              Depthwise3x3S2BackwardInputTiledKernel<T, kTile, kPlanes>
+                  <<<grid, block, 0, cuda_stream>>>(w_ptr, dy_ptr, dx_ptr,
+                                                    total_planes, in_c, in_h,
+                                                    in_w, out_h, out_w);
+            } else {
+              constexpr int kTile = 16;
+              constexpr int kPlanes = 1;
+              const dim3 block(kTile * kTile, kPlanes);
+              const dim3 grid(
+                  static_cast<unsigned int>(total_planes),
+                  static_cast<unsigned int>((in_w + kTile - 1) / kTile),
+                  static_cast<unsigned int>((in_h + kTile - 1) / kTile));
+              Depthwise3x3S2BackwardInputTiledKernel<T, kTile, kPlanes>
+                  <<<grid, block, 0, cuda_stream>>>(w_ptr, dy_ptr, dx_ptr,
+                                                    total_planes, in_c, in_h,
+                                                    in_w, out_h, out_w);
+            }
+          },
+          "CUDA Depthwise3x3S2BackwardInputTiled");
       return grad_input;
     }
 
@@ -1931,9 +2548,12 @@ std::shared_ptr<Tensor> Conv2dBackwardInput(
         std::vector<int64_t>{16, in_c, chunk_n * tiles_hw}, compute_dtype,
         device);
 
+    const int tiles_w_log2 = Log2IfPowerOfTwo(tiles_w);
+    const int tiles_hw_log2 = Log2IfPowerOfTwo(tiles_hw);
     for (int64_t n_start = 0; n_start < n; n_start += chunk_n) {
       const int64_t cur_n = std::min(chunk_n, n - n_start);
       const int64_t p_total = cur_n * tiles_hw;
+      const int p_total_log2 = Log2IfPowerOfTwo(p_total);
       const void *dy_chunk = dy_bytes + n_start * dy_sample_bytes;
       void *dx_chunk = dx_bytes + n_start * dx_sample_bytes;
 
@@ -1947,7 +2567,7 @@ std::shared_ptr<Tensor> Conv2dBackwardInput(
                                                cuda_stream>>>(
                 static_cast<const T *>(dy_chunk),
                 static_cast<T *>(v_buf->DataPtr()), cur_n, out_c, out_h, out_w,
-                tiles_h, tiles_w);
+                tiles_h, tiles_w, tiles_w_log2, tiles_hw_log2, p_total_log2);
           },
           "CUDA WinogradInputTransform BackwardInput");
 
@@ -1985,7 +2605,8 @@ std::shared_ptr<Tensor> Conv2dBackwardInput(
                                                 cuda_stream>>>(
                 static_cast<const T *>(m_buf->DataPtr()),
                 static_cast<const T *>(nullptr), static_cast<T *>(dx_chunk),
-                cur_n, in_c, in_h, in_w, tiles_h, tiles_w);
+                cur_n, in_c, in_h, in_w, tiles_h, tiles_w, tiles_w_log2,
+                tiles_hw_log2, p_total_log2);
           },
           "CUDA WinogradOutputTransform BackwardInput");
     }
@@ -2149,15 +2770,26 @@ std::shared_ptr<Tensor> Conv2dBackwardInput(
       const int64_t dx_total = cur_n * in_c * in_h * in_w;
       const int num_blocks =
           static_cast<int>((dx_total + kThreads - 1) / kThreads);
+      const bool is_3x3_s2_p1 =
+          (kh == 3 && kw == 3 && stride_h == 2 && stride_w == 2 &&
+           padding_h == 1 && padding_w == 1);
       core::cuda::DispatchCudaFunc<DataType::kFLOAT32, DataType::kFLOAT16,
                                    DataType::kBFLOAT16>(
           output_dtype,
           [=]<typename T>() {
-            Col2ImPackedKernel<<<num_blocks, kThreads, 0, cuda_stream>>>(
-                static_cast<const T *>(col_packed->DataPtr()),
-                static_cast<T *>(dx_chunk), cur_n, in_c, in_h, in_w, kh, kw,
-                stride_h, stride_w, padding_h, padding_w, out_h, out_w,
-                in_w_log2, in_h_log2, in_c_log2);
+            if (is_3x3_s2_p1) {
+              Col2ImPacked3x3S2P1Kernel<<<num_blocks, kThreads, 0,
+                                          cuda_stream>>>(
+                  static_cast<const T *>(col_packed->DataPtr()),
+                  static_cast<T *>(dx_chunk), cur_n, in_c, in_h, in_w, out_h,
+                  out_w, in_w_log2, in_h_log2, in_c_log2);
+            } else {
+              Col2ImPackedKernel<<<num_blocks, kThreads, 0, cuda_stream>>>(
+                  static_cast<const T *>(col_packed->DataPtr()),
+                  static_cast<T *>(dx_chunk), cur_n, in_c, in_h, in_w, kh, kw,
+                  stride_h, stride_w, padding_h, padding_w, out_h, out_w,
+                  in_w_log2, in_h_log2, in_c_log2);
+            }
           },
           "CUDA Col2ImPacked BackwardInput");
     }
@@ -2335,9 +2967,9 @@ std::shared_ptr<Tensor> Conv2dBackwardWeight(
          output_dtype == DataType::kFLOAT32);
     if (can_tiled_dw3x3) {
       int num_splits = 1;
-      if (out_c < 512 && n > 1) {
+      if (out_c < 2048 && n > 1) {
         num_splits = static_cast<int>(
-            std::min<int64_t>({n, 32, (512 + out_c - 1) / out_c}));
+            std::min<int64_t>({n, 32, (2048 + out_c - 1) / out_c}));
       }
       std::shared_ptr<Tensor> partial_buf =
           num_splits > 1 ? std::make_shared<Tensor>(
@@ -2348,28 +2980,59 @@ std::shared_ptr<Tensor> Conv2dBackwardWeight(
                                ? static_cast<float *>(partial_buf->DataPtr())
                                : static_cast<float *>(grad_weight->DataPtr());
 
-      constexpr int kTile = 16;
-      const dim3 block(kTile, kTile);
       const dim3 grid(static_cast<unsigned int>(out_c),
                       static_cast<unsigned int>(num_splits));
       core::cuda::DispatchCudaFunc<DataType::kFLOAT32, DataType::kFLOAT16,
                                    DataType::kBFLOAT16>(
           compute_dtype,
           [=]<typename T>() {
-            if (stride_h == 1) {
-              Depthwise3x3BackwardWeightTiledKernel<T, 1>
-                  <<<grid, block, 0, cuda_stream>>>(
-                      static_cast<const T *>(input->DataPtr()),
-                      static_cast<const T *>(grad_out_promoted->DataPtr()),
-                      partial_ptr, n, out_c, in_h, in_w, out_h, out_w,
-                      num_splits);
+            const auto *in_ptr = static_cast<const T *>(input->DataPtr());
+            const auto *dy_ptr =
+                static_cast<const T *>(grad_out_promoted->DataPtr());
+            if (out_h <= 4 && out_w <= 4) {
+              constexpr int kTile = 4;
+              constexpr int kImgs = 16;
+              const dim3 block(kTile * kTile, kImgs);
+              if (stride_h == 1) {
+                Depthwise3x3BackwardWeightSmallTiledKernel<T, 1, kTile, kImgs>
+                    <<<grid, block, 0, cuda_stream>>>(
+                        in_ptr, dy_ptr, partial_ptr, n, out_c, in_h, in_w,
+                        out_h, out_w, num_splits);
+              } else {
+                Depthwise3x3BackwardWeightSmallTiledKernel<T, 2, kTile, kImgs>
+                    <<<grid, block, 0, cuda_stream>>>(
+                        in_ptr, dy_ptr, partial_ptr, n, out_c, in_h, in_w,
+                        out_h, out_w, num_splits);
+              }
+            } else if (out_h <= 8 && out_w <= 8) {
+              constexpr int kTile = 8;
+              constexpr int kImgs = 4;
+              const dim3 block(kTile * kTile, kImgs);
+              if (stride_h == 1) {
+                Depthwise3x3BackwardWeightSmallTiledKernel<T, 1, kTile, kImgs>
+                    <<<grid, block, 0, cuda_stream>>>(
+                        in_ptr, dy_ptr, partial_ptr, n, out_c, in_h, in_w,
+                        out_h, out_w, num_splits);
+              } else {
+                Depthwise3x3BackwardWeightSmallTiledKernel<T, 2, kTile, kImgs>
+                    <<<grid, block, 0, cuda_stream>>>(
+                        in_ptr, dy_ptr, partial_ptr, n, out_c, in_h, in_w,
+                        out_h, out_w, num_splits);
+              }
             } else {
-              Depthwise3x3BackwardWeightTiledKernel<T, 2>
-                  <<<grid, block, 0, cuda_stream>>>(
-                      static_cast<const T *>(input->DataPtr()),
-                      static_cast<const T *>(grad_out_promoted->DataPtr()),
-                      partial_ptr, n, out_c, in_h, in_w, out_h, out_w,
-                      num_splits);
+              constexpr int kTile = 16;
+              const dim3 block(kTile, kTile);
+              if (stride_h == 1) {
+                Depthwise3x3BackwardWeightTiledKernel<T, 1>
+                    <<<grid, block, 0, cuda_stream>>>(
+                        in_ptr, dy_ptr, partial_ptr, n, out_c, in_h, in_w,
+                        out_h, out_w, num_splits);
+              } else {
+                Depthwise3x3BackwardWeightTiledKernel<T, 2>
+                    <<<grid, block, 0, cuda_stream>>>(
+                        in_ptr, dy_ptr, partial_ptr, n, out_c, in_h, in_w,
+                        out_h, out_w, num_splits);
+              }
             }
           },
           "CUDA Depthwise3x3BackwardWeightTiled");
@@ -2450,9 +3113,12 @@ std::shared_ptr<Tensor> Conv2dBackwardWeight(
     auto m_dw = std::make_shared<Tensor>(std::vector<int64_t>{16, out_c, in_c},
                                          DataType::kFLOAT32, device);
 
+    const int tiles_w_log2 = Log2IfPowerOfTwo(tiles_w);
+    const int tiles_hw_log2 = Log2IfPowerOfTwo(tiles_hw);
     for (int64_t n_start = 0; n_start < n; n_start += chunk_n) {
       const int64_t cur_n = std::min(chunk_n, n - n_start);
       const int64_t p_total = cur_n * tiles_hw;
+      const int p_total_log2 = Log2IfPowerOfTwo(p_total);
       const void *x_chunk = x_bytes + n_start * x_sample_bytes;
       const void *dy_chunk = dy_bytes + n_start * dy_sample_bytes;
 
@@ -2468,12 +3134,12 @@ std::shared_ptr<Tensor> Conv2dBackwardWeight(
                                                cuda_stream>>>(
                 static_cast<const T *>(x_chunk),
                 static_cast<T *>(v_buf->DataPtr()), cur_n, in_c, in_h, in_w,
-                tiles_h, tiles_w);
+                tiles_h, tiles_w, tiles_w_log2, tiles_hw_log2, p_total_log2);
             WinogradF2x3GradOutputTransformKernel<<<e_blocks, kThreads, 0,
                                                     cuda_stream>>>(
                 static_cast<const T *>(dy_chunk),
                 static_cast<T *>(e_buf->DataPtr()), cur_n, out_c, out_h, out_w,
-                tiles_h, tiles_w);
+                tiles_h, tiles_w, tiles_w_log2, tiles_hw_log2, p_total_log2);
           },
           "CUDA WinogradTransform BackwardWeight");
 

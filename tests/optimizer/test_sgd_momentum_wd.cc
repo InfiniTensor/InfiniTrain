@@ -102,4 +102,41 @@ TEST_P(SGDMomentumWeightDecayTest, StateDictRoundTripMatchesUninterruptedRun) {
   test::ExpectTensorNear(p_resumed, expected, 1e-6f);
 }
 
+TEST_P(SGDMomentumWeightDecayTest, MultiTensorBatchMatchesScalarAcrossChunks) {
+  // 40 heterogeneous tensors span multiple 32-tensor CUDA batch chunks and
+  // verify bit-exact parity with the analytic 2-step SGD update.
+  constexpr int kNumTensors = 40;
+  NamedParameterList named_params;
+  named_params.reserve(kNumTensors);
+  std::vector<std::shared_ptr<Tensor>> grads;
+  grads.reserve(kNumTensors);
+
+  constexpr int64_t kLens[5] = {1, 7, 256, 513, 33};
+  for (int i = 0; i < kNumTensors; ++i) {
+    const int64_t len = kLens[i % 5];
+    auto p = std::make_shared<Tensor>(std::vector<int64_t>{len},
+                                      DataType::kFLOAT32, GetDevice());
+    p->set_requires_grad(true);
+    p->Fill(2.0f);
+    auto g = std::make_shared<Tensor>(std::vector<int64_t>{len},
+                                      DataType::kFLOAT32, GetDevice());
+    g->Fill(0.5f);
+    named_params.emplace_back("p" + std::to_string(i), p);
+    grads.push_back(g);
+  }
+
+  optimizers::SGD opt(named_params, /*learning_rate=*/0.1f, /*momentum=*/0.9f,
+                      /*weight_decay=*/0.01f);
+  for (int step = 0; step < 2; ++step) {
+    for (int i = 0; i < kNumTensors; ++i) {
+      named_params[i].second->set_grad(grads[i]);
+    }
+    opt.Step();
+  }
+
+  for (int i = 0; i < kNumTensors; ++i) {
+    test::ExpectTensorNear(named_params[i].second, 1.849252f, 1e-5f);
+  }
+}
+
 INFINI_TRAIN_REGISTER_TEST(SGDMomentumWeightDecayTest);

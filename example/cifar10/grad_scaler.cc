@@ -4,7 +4,6 @@
 #include <cstdint>
 #include <memory>
 #include <ostream>
-#include <utility>
 #include <vector>
 
 #include "glog/logging.h"
@@ -50,8 +49,12 @@ void GradScaler::ScaleAndBackward(const std::shared_ptr<Tensor> &loss) {
       scale_tensor_->Dtype() != loss->Dtype()) {
     scale_tensor_ =
         std::make_shared<Tensor>(std::vector<int64_t>{}, loss->Dtype(), device);
+    cached_scale_value_ = -1.0f;
   }
-  scale_tensor_->Fill(scale_);
+  if (cached_scale_value_ != scale_) {
+    scale_tensor_->Fill(scale_);
+    cached_scale_value_ = scale_;
+  }
   loss->Backward(scale_tensor_);
 }
 
@@ -70,14 +73,43 @@ bool GradScaler::UnscaleAndStep(Optimizer &optimizer, Device device,
   found_inf_->Fill(0.0f);
 
   const float inv_scale = 1.0f / scale_;
-  {
+  active_grads_.clear();
+  const auto &params = optimizer.Parameters();
+  if (active_grads_.capacity() < params.size()) {
+    active_grads_.reserve(params.size());
+  }
+  bool can_batch = true;
+  DataType batch_dtype = DataType::kFLOAT32;
+  for (const auto &param : params) {
+    const auto &grad = param->grad();
+    if (grad == nullptr) {
+      continue;
+    }
+    if (active_grads_.empty()) {
+      batch_dtype = grad->Dtype();
+    } else if (grad->Dtype() != batch_dtype) {
+      can_batch = false;
+    }
+    if (grad->GetDevice() != device) {
+      can_batch = false;
+    }
+    active_grads_.push_back(grad);
+  }
+
+  if (!active_grads_.empty()) {
     core::DeviceGuard guard(device);
-    auto unscale_kernel = Dispatcher::Instance().GetKernel(
-        {device.type(), "UnscaleGradAndCheckInf"});
-    for (const auto &[name, param] : optimizer.NamedParameters()) {
-      (void)name;
-      if (param->grad() != nullptr) {
-        unscale_kernel.Call<void>(param->grad(), inv_scale, found_inf_);
+    if (can_batch && active_grads_.size() > 1 &&
+        Dispatcher::Instance().HasKernel(
+            {device.type(), "UnscaleGradsAndCheckInfBatch"})) {
+      auto batch_kernel = Dispatcher::Instance().GetKernel(
+          {device.type(), "UnscaleGradsAndCheckInfBatch"});
+      const auto *grads_ptr = &active_grads_;
+      batch_kernel.Call<void>(grads_ptr, inv_scale, found_inf_);
+    } else {
+      auto unscale_kernel = Dispatcher::Instance().GetKernel(
+          {device.type(), "UnscaleGradAndCheckInf"});
+      for (const auto &grad : active_grads_) {
+        unscale_kernel.Call<void>(grad, inv_scale, found_inf_);
       }
     }
   }
@@ -87,10 +119,17 @@ bool GradScaler::UnscaleAndStep(Optimizer &optimizer, Device device,
         found_inf_, nn::parallel::comm::ReduceOpType::kSum, ddp_pg);
   }
 
-  Tensor found_inf_cpu = found_inf_->To(Device());
-  core::GetDeviceGuardImpl(device.type())->SynchronizeDevice(device);
-  const float found_inf_val =
-      static_cast<const float *>(found_inf_cpu.DataPtr())[0];
+  float found_inf_val = 0.0f;
+  if (device.IsCPU()) {
+    found_inf_val = static_cast<const float *>(found_inf_->DataPtr())[0];
+  } else {
+    core::DeviceGuard guard(device);
+    auto *impl = core::GetDeviceGuardImpl(device.type());
+    auto *stream = impl->GetStream(device);
+    impl->MemcpyAsync(&found_inf_val, found_inf_->DataPtr(), sizeof(float),
+                      core::MemcpyKind::kD2H, stream);
+    impl->SynchronizeStream(stream);
+  }
 
   if (found_inf_val > 0.0f) {
     scale_ = std::max(min_scale_, scale_ * backoff_factor_);

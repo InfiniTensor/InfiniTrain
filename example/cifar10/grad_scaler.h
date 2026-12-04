@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <vector>
 
 namespace infini_train {
 class Device;
@@ -49,7 +50,9 @@ class GradScaler {
   int64_t skipped_steps_ = 0;
 
   std::shared_ptr<Tensor> scale_tensor_;
+  float cached_scale_value_ = -1.0f;
   std::shared_ptr<Tensor> found_inf_;
+  std::vector<std::shared_ptr<Tensor>> active_grads_;
 };
 
 }  // namespace infini_train::vision

@@ -1,16 +1,18 @@
 #include "example/cifar10/vision_dataloader.h"
 
 #include <algorithm>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
-#include <future>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <random>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -59,28 +61,72 @@ VisionDataLoader::VisionDataLoader(std::shared_ptr<Cifar10Dataset> dataset,
   CHECK_GE(ddp_rank_, 0);
   CHECK_LT(ddp_rank_, ddp_world_size_);
   SetEpoch(0);
+  if (prefetch_) {
+    prefetch_thread_ = std::thread(&VisionDataLoader::PrefetchWorkerLoop, this);
+  }
 }
 
-VisionDataLoader::~VisionDataLoader() { CancelPrefetch(); }
+VisionDataLoader::~VisionDataLoader() {
+  if (prefetch_thread_.joinable()) {
+    {
+      std::lock_guard<std::mutex> lock(prefetch_mu_);
+      prefetch_stop_ = true;
+      prefetch_requested_ = false;
+    }
+    prefetch_cv_.notify_one();
+    prefetch_thread_.join();
+  }
+}
+
+void VisionDataLoader::PrefetchWorkerLoop() {
+  while (true) {
+    size_t target_idx = 0;
+    {
+      std::unique_lock<std::mutex> lock(prefetch_mu_);
+      prefetch_cv_.wait(
+          lock, [this]() { return prefetch_stop_ || prefetch_requested_; });
+      if (prefetch_stop_) {
+        return;
+      }
+      target_idx = prefetch_target_idx_;
+      prefetch_requested_ = false;
+      prefetch_busy_ = true;
+    }
+
+    VisionBatch batch = LoadBatchAt(target_idx);
+
+    {
+      std::lock_guard<std::mutex> lock(prefetch_mu_);
+      prefetched_batch_ = std::move(batch);
+      prefetch_ready_ = true;
+      prefetch_busy_ = false;
+    }
+    prefetch_done_cv_.notify_all();
+  }
+}
 
 void VisionDataLoader::CancelPrefetch() {
-  if (has_prefetched_) {
-    if (prefetched_batch_.valid()) {
-      prefetched_batch_.wait();
-    }
-    has_prefetched_ = false;
+  if (!prefetch_) {
+    return;
   }
+  std::unique_lock<std::mutex> lock(prefetch_mu_);
+  prefetch_requested_ = false;
+  prefetch_done_cv_.wait(lock, [this]() { return !prefetch_busy_; });
+  prefetch_ready_ = false;
+  prefetched_batch_ = VisionBatch{};
 }
 
 void VisionDataLoader::LaunchPrefetch(size_t batch_idx) {
   if (!prefetch_ || batch_idx >= NumBatches()) {
     return;
   }
-  prefetched_idx_ = batch_idx;
-  prefetched_batch_ = std::async(std::launch::async, [this, batch_idx]() {
-    return LoadBatchAt(batch_idx);
-  });
-  has_prefetched_ = true;
+  {
+    std::lock_guard<std::mutex> lock(prefetch_mu_);
+    prefetch_target_idx_ = batch_idx;
+    prefetch_ready_ = false;
+    prefetch_requested_ = true;
+  }
+  prefetch_cv_.notify_one();
 }
 
 void VisionDataLoader::SetEpoch(int64_t epoch) {
@@ -160,7 +206,9 @@ VisionBatch VisionDataLoader::LoadBatchAt(size_t batch_idx) const {
   const size_t sample_floats = Cifar10Dataset::kImageBytes;
   const bool do_aug = dataset_->augment();
 
-#pragma omp parallel for if (cur_bs >= 8)
+  // Run batch materialization on a single thread (either caller or persistent
+  // prefetch worker) to avoid uncapped OpenMP thread-team storms on high-core
+  // cgroup-throttled hosts for tiny CIFAR-10 batches (~384 KB).
   for (size_t i = 0; i < cur_bs; ++i) {
     const size_t global_idx = rank_indices_[start + i];
     if (do_aug) {
@@ -186,10 +234,20 @@ VisionBatch VisionDataLoader::NextBatch() {
   ++batch_cursor_;
 
   VisionBatch batch;
-  if (has_prefetched_ && prefetched_idx_ == cur_idx) {
-    batch = prefetched_batch_.get();
-    has_prefetched_ = false;
-  } else {
+  bool got_prefetched = false;
+  if (prefetch_) {
+    std::unique_lock<std::mutex> lock(prefetch_mu_);
+    if ((prefetch_requested_ || prefetch_busy_ || prefetch_ready_) &&
+        prefetch_target_idx_ == cur_idx) {
+      prefetch_done_cv_.wait(
+          lock, [this]() { return prefetch_ready_ && !prefetch_busy_; });
+      batch = std::move(prefetched_batch_);
+      prefetched_batch_ = VisionBatch{};
+      prefetch_ready_ = false;
+      got_prefetched = true;
+    }
+  }
+  if (!got_prefetched) {
     CancelPrefetch();
     batch = LoadBatchAt(cur_idx);
   }

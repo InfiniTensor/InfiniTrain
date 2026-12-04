@@ -383,6 +383,52 @@ def verify_ddp_grads(
     return passed, summary
 
 
+def verify_pytorch_self_diff(
+    ref_a_dir: Path,
+    ref_b_dir: Path,
+) -> list[MetricRecord]:
+    """Compare two PyTorch reference bundles (e.g., CPU vs CUDA) as noise baseline."""
+    sd_a = load_infinitrain_state_dict(ref_a_dir / "ref_step0.bin")
+    sd_b = load_infinitrain_state_dict(ref_b_dir / "ref_step0.bin")
+    common_keys = sorted(set(sd_a.keys()).intersection(sd_b.keys()))
+    records: list[MetricRecord] = []
+
+    def classify(key: str) -> str | None:
+        if key in ("train_logits", "eval_logits"):
+            return "forward_logits"
+        if key == "loss":
+            return "loss"
+        if key.startswith("grad."):
+            return "param_grad"
+        if key.startswith("step1_param."):
+            return "param_after_step"
+        if key.startswith("step1_bn.") and not key.endswith("num_batches_tracked"):
+            return "bn_running_stats"
+        return None
+
+    for key in common_keys:
+        cat = classify(key)
+        if cat is None:
+            continue
+        max_abs, mean_abs, p95_abs, p99_abs, rel_l2 = compute_error_stats(
+            sd_a[key], sd_b[key]
+        )
+        records.append(
+            MetricRecord(
+                category=cat,
+                name=key,
+                max_abs=max_abs,
+                mean_abs=mean_abs,
+                p95_abs=p95_abs,
+                p99_abs=p99_abs,
+                rel_l2=rel_l2,
+                passed=True,
+                rule="pytorch_self_diff",
+            )
+        )
+    return records
+
+
 def format_markdown_summary(
     records: list[MetricRecord], multi_step_report: list[dict[str, Any]]
 ) -> str:
@@ -469,6 +515,14 @@ def parse_args() -> argparse.Namespace:
     p_ddp_grads.add_argument("--avg-tol", type=float, default=1e-4)
     p_ddp_grads.add_argument("--min-local-diff", type=float, default=1e-4)
 
+    p_self = sub.add_parser(
+        "self-diff",
+        help="Compute PyTorch cross-device self-diff baseline between two ref dirs.",
+    )
+    p_self.add_argument("--ref-a-dir", type=Path, required=True)
+    p_self.add_argument("--ref-b-dir", type=Path, required=True)
+    p_self.add_argument("--json-out", type=Path, default=None)
+
     return parser.parse_args()
 
 
@@ -519,6 +573,19 @@ def main() -> None:
         print(json.dumps(summary, indent=2))
         sys.exit(0 if passed else 1)
 
+    if args.command == "self-diff":
+        records = verify_pytorch_self_diff(args.ref_a_dir, args.ref_b_dir)
+        print(format_markdown_summary(records, []))
+        if args.json_out is not None:
+            payload = {
+                "ref_a_dir": str(args.ref_a_dir),
+                "ref_b_dir": str(args.ref_b_dir),
+                "records": [asdict(r) for r in records],
+            }
+            args.json_out.parent.mkdir(parents=True, exist_ok=True)
+            args.json_out.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        sys.exit(0)
+
     if args.command == "ddp-grads":
         passed, summary = verify_ddp_grads(
             args.dir,
@@ -529,6 +596,19 @@ def main() -> None:
         )
         print(json.dumps(summary, indent=2))
         sys.exit(0 if passed else 1)
+
+    if args.command == "self-diff":
+        records = verify_pytorch_self_diff(args.ref_a_dir, args.ref_b_dir)
+        print(format_markdown_summary(records, []))
+        if args.json_out is not None:
+            payload = {
+                "ref_a_dir": str(args.ref_a_dir),
+                "ref_b_dir": str(args.ref_b_dir),
+                "records": [asdict(r) for r in records],
+            }
+            args.json_out.parent.mkdir(parents=True, exist_ok=True)
+            args.json_out.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        sys.exit(0)
 
 
 if __name__ == "__main__":

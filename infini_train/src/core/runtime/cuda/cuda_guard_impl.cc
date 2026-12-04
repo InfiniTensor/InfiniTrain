@@ -1,6 +1,7 @@
 #include "infini_train/src/core/runtime/cuda/cuda_guard_impl.h"
 
 #include <array>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -62,6 +63,15 @@ void CudaGuardImpl::InitSingleStream(Device device) {
 
   cuda_streams[device.index()] = std::make_unique<CudaStream>();
   current_streams[device.index()] = cuda_streams[device.index()].get();
+
+  // Retain cached stream-ordered allocations across synchronizations instead of
+  // returning pages to the OS on every sync (which causes ms-scale
+  // cudaMallocAsync stalls on the next step).
+  cudaMemPool_t pool;
+  CUDA_CHECK(cudaDeviceGetDefaultMemPool(&pool, device.index()));
+  cuuint64_t release_threshold = std::numeric_limits<cuuint64_t>::max();
+  CUDA_CHECK(cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold,
+                                     &release_threshold));
 
   CUDA_CHECK(cudaSetDevice(current_device));
 }

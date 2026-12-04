@@ -46,6 +46,10 @@ std::unordered_map<std::string, std::shared_ptr<Tensor>> Optimizer::StateDict()
   return {};
 }
 
+const std::vector<std::shared_ptr<Tensor>> &Optimizer::Parameters() const {
+  return params_;
+}
+
 NamedParameterList Optimizer::NamedParameters() const {
   NamedParameterList result;
   result.reserve(params_.size());
@@ -129,6 +133,17 @@ void SGD::Step() {
   }
 
   ++t_;
+  std::vector<std::shared_ptr<Tensor>> active_grads;
+  std::vector<std::shared_ptr<Tensor>> active_params;
+  std::vector<std::shared_ptr<Tensor>> active_bufs;
+  active_grads.reserve(params_.size());
+  active_params.reserve(params_.size());
+  active_bufs.reserve(params_.size());
+
+  bool uniform_device_dtype = true;
+  Device batch_device;
+  DataType batch_dtype = DataType::kFLOAT32;
+
   for (size_t i = 0; i < params_.size(); ++i) {
     auto &param = params_[i];
     const auto &grad = param->grad();
@@ -138,12 +153,49 @@ void SGD::Step() {
     }
     std::shared_ptr<Tensor> momentum_buffer =
         momentum_ != 0.0f ? momentum_buffers_[i] : nullptr;
-    auto device = param->GetDevice();
+    if (active_grads.empty()) {
+      batch_device = param->GetDevice();
+      batch_dtype = grad->Dtype();
+    } else if (param->GetDevice() != batch_device ||
+               grad->Dtype() != batch_dtype) {
+      uniform_device_dtype = false;
+    }
+    if (grad->GetDevice() != batch_device || param->Dtype() != grad->Dtype() ||
+        (momentum_buffer != nullptr &&
+         (momentum_buffer->GetDevice() != batch_device ||
+          momentum_buffer->Dtype() != grad->Dtype()))) {
+      uniform_device_dtype = false;
+    }
+    active_grads.push_back(grad);
+    active_params.push_back(param);
+    active_bufs.push_back(momentum_buffer);
+  }
+
+  if (active_grads.empty()) {
+    return;
+  }
+
+  if (uniform_device_dtype && active_grads.size() > 1 &&
+      Dispatcher::Instance().HasKernel(
+          {batch_device.type(), "SGDAccumulateGradBatch"})) {
+    core::DeviceGuard guard(batch_device);
+    auto kernel = Dispatcher::Instance().GetKernel(
+        {batch_device.type(), "SGDAccumulateGradBatch"});
+    const auto *grads_ptr = &active_grads;
+    const auto *params_ptr = &active_params;
+    const auto *bufs_ptr = &active_bufs;
+    kernel.Call<void>(grads_ptr, params_ptr, bufs_ptr, learning_rate_,
+                      momentum_, weight_decay_, t_);
+    return;
+  }
+
+  for (size_t i = 0; i < active_grads.size(); ++i) {
+    auto device = active_params[i]->GetDevice();
     core::DeviceGuard guard(device);
     auto kernel =
         Dispatcher::Instance().GetKernel({device.type(), "SGDAccumulateGrad"});
-    kernel.Call<void>(grad, param, momentum_buffer, learning_rate_, momentum_,
-                      weight_decay_, t_);
+    kernel.Call<void>(active_grads[i], active_params[i], active_bufs[i],
+                      learning_rate_, momentum_, weight_decay_, t_);
   }
 }
 

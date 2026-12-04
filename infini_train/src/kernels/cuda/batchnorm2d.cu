@@ -28,7 +28,7 @@ namespace {
 constexpr int kReduceBlockSize = 256;
 constexpr int kApplyBlockSize = 256;
 constexpr int kMaxSplits = 32;
-constexpr int64_t kMinElemsPerSplit = 2048;
+constexpr int64_t kMinElemsPerSplit = 8192;
 constexpr int kTargetBlocks = 1024;
 constexpr int kChunkElems = 64;
 
@@ -64,7 +64,7 @@ int Log2IfPowerOfTwo(int64_t v) {
 }
 
 int ChooseNumSplits(int64_t c, int64_t m) {
-  if (c <= 0 || m <= kMinElemsPerSplit) {
+  if (c <= 0 || m <= kMinElemsPerSplit || (c >= 192 && m <= 16384)) {
     return 1;
   }
   const int by_work = static_cast<int>(std::min<int64_t>(
@@ -252,8 +252,9 @@ __global__ void BatchNorm2dForwardStatsVecKernel(
     float *__restrict__ save_invstd, WelfordData *__restrict__ partial_welford,
     int64_t n, int64_t c, int64_t hw_vec, int hw_vec_log2, int64_t m,
     int num_splits, bool update_running_stats, float momentum, float eps) {
-  using BlockReduce = cub::BlockReduce<DoublePair, kBlockSize>;
-  __shared__ typename BlockReduce::TempStorage temp_storage;
+  constexpr int kNumWarps = kBlockSize / 32;
+  __shared__ double warp_d[kNumWarps];
+  __shared__ double warp_d2[kNumWarps];
   __shared__ float block_shift;
 
   const int64_t ch = blockIdx.x;
@@ -285,12 +286,8 @@ __global__ void BatchNorm2dForwardStatsVecKernel(
   __syncthreads();
   const float shift = block_shift;
 
-  double total_d = 0.0;
-  double total_d2 = 0.0;
-  float chunk_d = 0.0f;
-  float chunk_d2 = 0.0f;
-  int chunk_cnt = 0;
-
+  float sum_d = 0.0f;
+  float sum_d2 = 0.0f;
   for (int64_t idx = start + threadIdx.x; idx < end; idx += kBlockSize) {
     int64_t ni = 0;
     int64_t sp_vec = 0;
@@ -305,27 +302,35 @@ __global__ void BatchNorm2dForwardStatsVecKernel(
 #pragma unroll
     for (int i = 0; i < kVec; ++i) {
       const float d = common::cuda::Cast<float>(pack.val[i]) - shift;
-      chunk_d += d;
-      chunk_d2 = fmaf(d, d, chunk_d2);
+      sum_d += d;
+      sum_d2 = fmaf(d, d, sum_d2);
     }
-    chunk_cnt += kVec;
-    if (chunk_cnt >= kChunkElems) {
-      total_d += static_cast<double>(chunk_d);
-      total_d2 += static_cast<double>(chunk_d2);
-      chunk_d = 0.0f;
-      chunk_d2 = 0.0f;
-      chunk_cnt = 0;
-    }
-  }
-  if (chunk_cnt > 0) {
-    total_d += static_cast<double>(chunk_d);
-    total_d2 += static_cast<double>(chunk_d2);
   }
 
-  const DoublePair reduced =
-      BlockReduce(temp_storage)
-          .Reduce(DoublePair{total_d, total_d2}, DoublePairSumOp());
+  // Fast warp-level FP32 shuffle reduction + FP64 cross-warp merge avoids
+  // 1/64-rate FP64 warp reductions on consumer Blackwell/Ada GPUs.
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    sum_d += __shfl_down_sync(0xffffffffu, sum_d, offset);
+    sum_d2 += __shfl_down_sync(0xffffffffu, sum_d2, offset);
+  }
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int warp_id = static_cast<int>(threadIdx.x) >> 5;
+  if (lane == 0) {
+    warp_d[warp_id] = static_cast<double>(sum_d);
+    warp_d2[warp_id] = static_cast<double>(sum_d2);
+  }
+  __syncthreads();
+
   if (threadIdx.x == 0) {
+    double red_d = 0.0;
+    double red_d2 = 0.0;
+#pragma unroll
+    for (int w = 0; w < kNumWarps; ++w) {
+      red_d += warp_d[w];
+      red_d2 += warp_d2[w];
+    }
+    const DoublePair reduced{red_d, red_d2};
     const int64_t split_elems = start < end ? (end - start) * kVec : 0;
     WelfordData block_w{0.0, 0.0, 0.0};
     if (split_elems > 0) {
@@ -543,8 +548,9 @@ __global__ void BatchNorm2dBackwardReduceVecKernel(
     float *__restrict__ sum_dy_out, float *__restrict__ sum_dy_xhat_out,
     DoublePair *__restrict__ partial_sums, int64_t n, int64_t c, int64_t hw_vec,
     int hw_vec_log2, int num_splits) {
-  using BlockReduce = cub::BlockReduce<DoublePair, kBlockSize>;
-  __shared__ typename BlockReduce::TempStorage temp_storage;
+  constexpr int kNumWarps = kBlockSize / 32;
+  __shared__ double warp_dy[kNumWarps];
+  __shared__ double warp_dy_xc[kNumWarps];
 
   const int64_t ch = blockIdx.x;
   const int split = blockIdx.y;
@@ -558,12 +564,8 @@ __global__ void BatchNorm2dBackwardReduceVecKernel(
   const float mean_val = save_mean[ch];
   const float invstd_val = save_invstd[ch];
 
-  double total_dy = 0.0;
-  double total_dy_xc = 0.0;
-  float chunk_dy = 0.0f;
-  float chunk_dy_xc = 0.0f;
-  int chunk_cnt = 0;
-
+  float sum_dy = 0.0f;
+  float sum_dy_xc = 0.0f;
   for (int64_t idx = start + threadIdx.x; idx < end; idx += kBlockSize) {
     int64_t ni = 0;
     int64_t sp_vec = 0;
@@ -581,27 +583,33 @@ __global__ void BatchNorm2dBackwardReduceVecKernel(
     for (int i = 0; i < kVec; ++i) {
       const float dy = common::cuda::Cast<float>(dy_pack.val[i]);
       const float xc = common::cuda::Cast<float>(x_pack.val[i]) - mean_val;
-      chunk_dy += dy;
-      chunk_dy_xc = fmaf(dy, xc, chunk_dy_xc);
+      sum_dy += dy;
+      sum_dy_xc = fmaf(dy, xc, sum_dy_xc);
     }
-    chunk_cnt += kVec;
-    if (chunk_cnt >= kChunkElems) {
-      total_dy += static_cast<double>(chunk_dy);
-      total_dy_xc += static_cast<double>(chunk_dy_xc);
-      chunk_dy = 0.0f;
-      chunk_dy_xc = 0.0f;
-      chunk_cnt = 0;
-    }
-  }
-  if (chunk_cnt > 0) {
-    total_dy += static_cast<double>(chunk_dy);
-    total_dy_xc += static_cast<double>(chunk_dy_xc);
   }
 
-  const DoublePair reduced =
-      BlockReduce(temp_storage)
-          .Reduce(DoublePair{total_dy, total_dy_xc}, DoublePairSumOp());
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    sum_dy += __shfl_down_sync(0xffffffffu, sum_dy, offset);
+    sum_dy_xc += __shfl_down_sync(0xffffffffu, sum_dy_xc, offset);
+  }
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int warp_id = static_cast<int>(threadIdx.x) >> 5;
+  if (lane == 0) {
+    warp_dy[warp_id] = static_cast<double>(sum_dy);
+    warp_dy_xc[warp_id] = static_cast<double>(sum_dy_xc);
+  }
+  __syncthreads();
+
   if (threadIdx.x == 0) {
+    double red_dy = 0.0;
+    double red_dy_xc = 0.0;
+#pragma unroll
+    for (int w = 0; w < kNumWarps; ++w) {
+      red_dy += warp_dy[w];
+      red_dy_xc += warp_dy_xc[w];
+    }
+    const DoublePair reduced{red_dy, red_dy_xc};
     if (num_splits == 1) {
       const float sum_dy_f = static_cast<float>(reduced.first);
       const float sum_dy_xhat_f =

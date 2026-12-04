@@ -470,6 +470,54 @@ TEST_P(VisionModelsAndLoaderTest, GradScalerUnscaleBackoffAndGrowth) {
   EXPECT_FLOAT_EQ(scaler.scale(), 1024.0f);
 }
 
+TEST_P(VisionModelsAndLoaderTest, GradScalerMultiTensorBatchAcrossChunks) {
+  // 40 parameters span multiple 32-tensor CUDA chunks; test both finite batch
+  // unscale+step and non-finite detection inside the second chunk (index 37).
+  constexpr int kNumTensors = 40;
+  constexpr int64_t kLens[4] = {1, 5, 256, 300};
+  std::vector<std::shared_ptr<Tensor>> params;
+  params.reserve(kNumTensors);
+  for (int i = 0; i < kNumTensors; ++i) {
+    auto p = std::make_shared<Tensor>(std::vector<int64_t>{kLens[i % 4]},
+                                      DataType::kFLOAT32, GetDevice(),
+                                      /*requires_grad=*/true);
+    p->Fill(1.0f);
+    params.push_back(p);
+  }
+
+  optimizers::SGD opt(params, /*learning_rate=*/0.1f, /*momentum=*/0.0f,
+                      /*weight_decay=*/0.0f);
+  vision::GradScaler scaler(/*enabled=*/true, /*init_scale=*/512.0f,
+                            /*growth_factor=*/2.0f, /*backoff_factor=*/0.5f,
+                            /*growth_interval=*/4, /*min_scale=*/1.0f);
+
+  for (int i = 0; i < kNumTensors; ++i) {
+    auto g = std::make_shared<Tensor>(std::vector<int64_t>{kLens[i % 4]},
+                                      DataType::kFLOAT32, GetDevice());
+    g->Fill(1024.0f);
+    params[i]->set_grad(g);
+  }
+  EXPECT_TRUE(scaler.UnscaleAndStep(opt, GetDevice(), 1, nullptr));
+  EXPECT_EQ(scaler.skipped_steps(), 0);
+  for (int i = 0; i < kNumTensors; ++i) {
+    test::ExpectTensorNear(params[i], 0.8f, 1e-5f);
+  }
+
+  // Inject Inf into tensor 37 (in the second 32-tensor chunk).
+  for (int i = 0; i < kNumTensors; ++i) {
+    auto g = std::make_shared<Tensor>(std::vector<int64_t>{kLens[i % 4]},
+                                      DataType::kFLOAT32, GetDevice());
+    g->Fill(i == 37 ? std::numeric_limits<float>::infinity() : 512.0f);
+    params[i]->set_grad(g);
+  }
+  EXPECT_FALSE(scaler.UnscaleAndStep(opt, GetDevice(), 1, nullptr));
+  EXPECT_EQ(scaler.skipped_steps(), 1);
+  EXPECT_FLOAT_EQ(scaler.scale(), 256.0f);
+  for (int i = 0; i < kNumTensors; ++i) {
+    test::ExpectTensorNear(params[i], 0.8f, 1e-5f);
+  }
+}
+
 TEST_P(VisionModelsAndLoaderTest, AccumulateClassificationStatsMatchesRef) {
   auto stats = std::make_shared<Tensor>(std::vector<int64_t>{2},
                                         DataType::kFLOAT32, GetDevice());
