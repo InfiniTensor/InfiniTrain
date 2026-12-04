@@ -256,6 +256,75 @@ std::shared_ptr<Tensor> CrossEntropyBackward(
 
   return {grad_input};
 }
+
+template <size_t BLOCK_SIZE, typename TargetType, typename InputType>
+__global__ void AccumulateClassificationStatsKernel(
+    const InputType *__restrict__ logits, const TargetType *__restrict__ target,
+    const float *__restrict__ loss, float *__restrict__ stats, int64_t bs,
+    int64_t num_classes) {
+  __shared__ typename cub::BlockReduce<int, BLOCK_SIZE>::TempStorage reduce;
+  int local_correct = 0;
+  for (int64_t i = threadIdx.x; i < bs; i += BLOCK_SIZE) {
+    const InputType *row = logits + i * num_classes;
+    int64_t pred = 0;
+    float best = common::cuda::Cast<float>(row[0]);
+    for (int64_t c = 1; c < num_classes; ++c) {
+      const float val = common::cuda::Cast<float>(row[c]);
+      if (val > best) {
+        best = val;
+        pred = c;
+      }
+    }
+    if (pred == static_cast<int64_t>(target[i])) {
+      ++local_correct;
+    }
+  }
+  const int block_correct =
+      cub::BlockReduce<int, BLOCK_SIZE>(reduce).Sum(local_correct);
+  if (threadIdx.x == 0) {
+    stats[0] += loss[0] * static_cast<float>(bs);
+    stats[1] += static_cast<float>(block_correct);
+  }
+}
+
+void AccumulateClassificationStats(const std::shared_ptr<Tensor> &logits,
+                                   const std::shared_ptr<Tensor> &target,
+                                   const std::shared_ptr<Tensor> &loss,
+                                   const std::shared_ptr<Tensor> &stats) {
+  const auto &dims = logits->Dims();
+  CHECK_EQ(dims.size(), 2U);
+  const int64_t bs = dims[0];
+  const int64_t num_classes = dims[1];
+  CHECK_GT(num_classes, 0);
+  CHECK_EQ(static_cast<int>(stats->Dtype()),
+           static_cast<int>(DataType::kFLOAT32));
+  CHECK_GE(stats->NumElements(), 2U);
+
+  auto loss_fp32 = loss->Dtype() == DataType::kFLOAT32
+                       ? loss
+                       : std::make_shared<Tensor>(loss->To(DataType::kFLOAT32));
+
+  const auto device = logits->GetDevice();
+  const auto cuda_stream =
+      dynamic_cast<infini_train::core::cuda::CudaStream *>(
+          infini_train::core::GetDeviceGuardImpl(device.type())
+              ->GetStream(device))
+          ->cuda_stream();
+
+  constexpr size_t kThreads = 256;
+  core::cuda::DispatchCudaFunc<DataTypeList<DataType::kUINT8, DataType::kINT64>,
+                               DataTypeList<INFINI_ALL_FLOATING_TYPES>>(
+      {target->Dtype(), logits->Dtype()},
+      [=]<typename Ttarget, typename Tinput>() {
+        AccumulateClassificationStatsKernel<kThreads, Ttarget, Tinput>
+            <<<1, kThreads, 0, cuda_stream>>>(
+                static_cast<const Tinput *>(logits->DataPtr()),
+                static_cast<const Ttarget *>(target->DataPtr()),
+                static_cast<const float *>(loss_fp32->DataPtr()),
+                static_cast<float *>(stats->DataPtr()), bs, num_classes);
+      },
+      "CUDA AccumulateClassificationStats");
+}
 }  // namespace infini_train::kernels::cuda
 
 #define REGISTER_CUDA_CROSS_ENTROPY_KERNEL(kernel_name)                 \
@@ -264,5 +333,6 @@ std::shared_ptr<Tensor> CrossEntropyBackward(
 
 REGISTER_CUDA_CROSS_ENTROPY_KERNEL(CrossEntropyForward)
 REGISTER_CUDA_CROSS_ENTROPY_KERNEL(CrossEntropyBackward)
+REGISTER_CUDA_CROSS_ENTROPY_KERNEL(AccumulateClassificationStats)
 
 #undef REGISTER_CUDA_CROSS_ENTROPY_KERNEL

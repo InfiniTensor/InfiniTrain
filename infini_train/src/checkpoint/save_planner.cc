@@ -13,6 +13,11 @@
 
 namespace infini_train::checkpoint {
 
+bool IsOptimizerStateKey(std::string_view key) {
+  return key.starts_with(optimizers::kAdamOptimizerPrefix) ||
+         key.starts_with(optimizers::kSgdOptimizerPrefix);
+}
+
 ShardedStateDict BuildOptimizerShardedStateDict(
     const ShardedStateDict &model_state,
     const std::unordered_map<std::string, std::shared_ptr<Tensor>>
@@ -34,7 +39,8 @@ ShardedStateDict BuildOptimizerShardedStateDict(
 
   ShardedStateDict result;
   for (const auto &[local_key, tensor] : optimizer_state) {
-    if (local_key == optimizers::kAdamStepKey) {
+    if (local_key == optimizers::kAdamStepKey ||
+        local_key == optimizers::kSgdStepKey) {
       auto info = MakeShardedTensor(local_key, tensor->Dtype(), tensor->Dims());
       info.local_key = local_key;
       result.tensors.emplace(local_key, std::move(info));
@@ -46,6 +52,8 @@ ShardedStateDict BuildOptimizerShardedStateDict(
       state_prefix = optimizers::kAdamFirstMomentPrefix;
     } else if (local_key.starts_with(optimizers::kAdamSecondMomentPrefix)) {
       state_prefix = optimizers::kAdamSecondMomentPrefix;
+    } else if (local_key.starts_with(optimizers::kSgdMomentumBufferPrefix)) {
+      state_prefix = optimizers::kSgdMomentumBufferPrefix;
     } else {
       CHECK(false) << "Unsupported optimizer state key: " << local_key;
     }
@@ -82,7 +90,7 @@ ShardedStateDict BuildOptimizerShardedStateDict(
 std::vector<WriteItem> SavePlanner::Plan(const ShardedStateDict &sd, int rank) {
   std::vector<WriteItem> items;
   for (auto &[key, info] : sd.tensors) {
-    bool is_optimizer = key.starts_with(optimizers::kAdamOptimizerPrefix);
+    bool is_optimizer = IsOptimizerStateKey(key);
     WriteItem item;
     item.key = key;
     item.filename =
