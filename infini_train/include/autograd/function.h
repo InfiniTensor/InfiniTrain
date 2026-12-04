@@ -2,6 +2,8 @@
 
 #include <stddef.h>
 
+#include <atomic>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -59,6 +61,8 @@ class FunctionCtx {
 
  private:
   struct SavedTensorEntry {
+    std::shared_ptr<const std::atomic<uint64_t>> version;
+    uint64_t version_snapshot = 0;
     std::shared_ptr<Tensor> tensor;
     std::shared_ptr<void> hook_state;
     SavedTensorUnpackHook unpack;
@@ -110,6 +114,9 @@ class Function : public std::enable_shared_from_this<Function> {
   std::vector<std::shared_ptr<Tensor>> Apply(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors);
   virtual void BackwardPartial(std::shared_ptr<Tensor> grad_output, int idx);
+  // Count only edges reachable from the requested output, excluding unused
+  // views.
+  void PrepareForBackward(int output_idx);
 
   void IncreaseDependenciesNumber();
 

@@ -1,6 +1,10 @@
 #include "infini_train/include/autograd/function.h"
 
+#include <atomic>
 #include <ostream>
+#include <stdexcept>
+#include <unordered_map>
+#include <unordered_set>
 
 #include "glog/logging.h"
 
@@ -45,6 +49,10 @@ std::vector<std::shared_ptr<Tensor>> FunctionCtx::GetSavedTensors() const {
   std::vector<std::shared_ptr<Tensor>> saved_tensors;
   saved_tensors.reserve(saved_tensor_entries_.size());
   for (const auto &entry : saved_tensor_entries_) {
+    if (entry.version && entry.version->load(std::memory_order_relaxed) !=
+                             entry.version_snapshot)
+      throw std::runtime_error(
+          "A tensor saved for backward was modified through a storage alias");
     if (entry.tensor) {
       saved_tensors.push_back(entry.tensor);
     } else if (entry.unpack) {
@@ -109,6 +117,8 @@ void FunctionCtx::SaveVariables(
       }
     }
     auto tensor_to_save = is_output ? tensor->Detach() : tensor;
+    entry.version = tensor_to_save->Storage().VersionCounter();
+    entry.version_snapshot = entry.version->load(std::memory_order_relaxed);
     if (tls_saved_tensor_hooks.empty()) {
       entry.tensor = std::move(tensor_to_save);
     } else {
@@ -313,6 +323,9 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
     grad_outputs_.resize(1, nullptr);
   }
   if (!grad_outputs_.at(grad_output_idx)) {
+    // Each branch owns its accumulation buffer; a view gradient may alias the
+    // seed used by a sibling branch.
+    if (dependencies_number_ > 1) grad_output = grad_output->DenseCopy();
     grad_outputs_[grad_output_idx] = std::move(grad_output);
     ++grad_outputs_reached_;
   } else {
@@ -382,6 +395,37 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
       }
     }
     next_functions_.clear();
+  }
+}
+
+void Function::PrepareForBackward(int output_idx) {
+  std::vector<Function *> pending{this};
+  std::unordered_set<Function *> visited;
+  std::unordered_map<Function *, int> incoming;
+  std::unordered_map<Function *, std::unordered_set<int>> outputs;
+  outputs[this].insert(output_idx);
+  while (!pending.empty()) {
+    auto *node = pending.back();
+    pending.pop_back();
+    if (!visited.insert(node).second) continue;
+    for (const auto &[next, index] : node->next_functions_) {
+      if (!next) continue;
+      ++incoming[next.get()];
+      outputs[next.get()].insert(index);
+      pending.push_back(next.get());
+    }
+  }
+  for (auto *node : visited) {
+    if (node->grad_outputs_.empty()) node->grad_outputs_.resize(1);
+    for (auto &grad : node->grad_outputs_) grad.reset();
+    node->dependencies_number_ = incoming[node];
+    node->dependencies_reached_ = 0;
+    node->grad_outputs_reached_ =
+        node->grad_outputs_.size() - outputs[node].size();
+    for (int index : outputs[node]) {
+      CHECK_GE(index, 0);
+      CHECK_LT(index, node->grad_outputs_.size());
+    }
   }
 }
 

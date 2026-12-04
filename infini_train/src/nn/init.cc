@@ -47,6 +47,13 @@ static std::mt19937 gen(kRandomSeed);
 std::shared_ptr<Tensor> Normal(const std::shared_ptr<Tensor> &tensor,
                                float mean, float std,
                                std::optional<std::mt19937> generator) {
+  if (!tensor->IsContiguous()) {
+    auto dense = std::make_shared<Tensor>(tensor->Dims(), tensor->Dtype(),
+                                          tensor->GetDevice());
+    Normal(dense, mean, std, generator);
+    tensor->CopyFrom(*dense);
+    return tensor;
+  }
   const int64_t num_elements = tensor->NumElements();
   std::vector<float> buffer(num_elements);
 
@@ -72,6 +79,7 @@ std::shared_ptr<Tensor> Normal(const std::shared_ptr<Tensor> &tensor,
   core::DeviceGuard guard(device);
   auto impl = core::GetDeviceGuardImpl(device.type());
 
+  tensor->BumpVersion();
   impl->MemcpyAsync(
       tensor->DataPtr(), buffer.data(), num_elements * sizeof(float),
       device.type() == Device::DeviceType::kCPU ? core::MemcpyKind::kD2D
@@ -157,6 +165,13 @@ std::shared_ptr<Tensor> KaimingUniform(const std::shared_ptr<Tensor> &tensor,
 std::shared_ptr<Tensor> Uniform(const std::shared_ptr<Tensor> &tensor, float a,
                                 float b,
                                 std::optional<std::mt19937> generator) {
+  if (!tensor->IsContiguous()) {
+    auto dense = std::make_shared<Tensor>(tensor->Dims(), tensor->Dtype(),
+                                          tensor->GetDevice());
+    Uniform(dense, a, b, generator);
+    tensor->CopyFrom(*dense);
+    return tensor;
+  }
   const int64_t num_elements = tensor->NumElements();
   std::vector<float> buffer(num_elements);
 
@@ -183,6 +198,7 @@ std::shared_ptr<Tensor> Uniform(const std::shared_ptr<Tensor> &tensor, float a,
   core::DeviceGuard guard(device);
   auto impl = core::GetDeviceGuardImpl(device.type());
 
+  tensor->BumpVersion();
   impl->MemcpyAsync(
       tensor->DataPtr(), buffer.data(), num_elements * sizeof(float),
       device.type() == Device::DeviceType::kCPU ? core::MemcpyKind::kD2D
@@ -193,6 +209,13 @@ std::shared_ptr<Tensor> Uniform(const std::shared_ptr<Tensor> &tensor, float a,
 }
 
 std::shared_ptr<Tensor> Ones(const std::shared_ptr<Tensor> &tensor) {
+  if (!tensor->IsContiguous()) {
+    auto dense = std::make_shared<Tensor>(tensor->Dims(), tensor->Dtype(),
+                                          tensor->GetDevice());
+    Ones(dense);
+    tensor->CopyFrom(*dense);
+    return tensor;
+  }
   // TODO(dcj): Support other data types later.
   CHECK_EQ(static_cast<int>(tensor->Dtype()),
            static_cast<int>(DataType::kFLOAT32));
@@ -204,6 +227,7 @@ std::shared_ptr<Tensor> Ones(const std::shared_ptr<Tensor> &tensor) {
 
   auto impl = core::GetDeviceGuardImpl(device.type());
 
+  tensor->BumpVersion();
   impl->MemcpyAsync(
       tensor->DataPtr(), buffer.data(), num_elements * sizeof(float),
       device.type() == Device::DeviceType::kCPU ? core::MemcpyKind::kD2D
@@ -214,6 +238,13 @@ std::shared_ptr<Tensor> Ones(const std::shared_ptr<Tensor> &tensor) {
 }
 
 std::shared_ptr<Tensor> Zeros(const std::shared_ptr<Tensor> &tensor) {
+  if (!tensor->IsContiguous()) {
+    auto dense = std::make_shared<Tensor>(tensor->Dims(), tensor->Dtype(),
+                                          tensor->GetDevice());
+    Zeros(dense);
+    tensor->CopyFrom(*dense);
+    return tensor;
+  }
   // TODO(dcj): Support other data types later.
   CHECK_EQ(static_cast<int>(tensor->Dtype()),
            static_cast<int>(DataType::kFLOAT32));
@@ -225,6 +256,7 @@ std::shared_ptr<Tensor> Zeros(const std::shared_ptr<Tensor> &tensor) {
 
   auto impl = core::GetDeviceGuardImpl(device.type());
 
+  tensor->BumpVersion();
   impl->MemcpyAsync(
       tensor->DataPtr(), buffer.data(), num_elements * sizeof(float),
       device.type() == Device::DeviceType::kCPU ? core::MemcpyKind::kD2D

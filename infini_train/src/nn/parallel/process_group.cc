@@ -9,6 +9,7 @@
 #include <numeric>
 #include <ostream>
 #include <ranges>
+#include <stdexcept>
 #include <vector>
 
 #include "glog/logging.h"
@@ -18,6 +19,7 @@
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/core/runtime/runtime_common.h"
 #include "infini_train/include/device.h"
+#include "infini_train/include/kernel_layout.h"
 #include "infini_train/include/nn/parallel/global.h"
 #include "infini_train/include/nn/parallel/rank.h"
 #include "infini_train/include/nn/parallel/work.h"
@@ -25,6 +27,17 @@
 
 namespace infini_train::nn::parallel {
 namespace {
+// NCCL-style raw buffers do not encode strides. Reject unsupported asynchronous
+// layouts before submitting work; callers can materialize explicitly.
+void RequireContiguousCommunication(const std::shared_ptr<Tensor> &tensor) {
+  if (tensor && !tensor->IsContiguous())
+    throw std::invalid_argument("Communication requires Contiguous() tensors");
+}
+void RequireContiguousCommunication(
+    const std::vector<std::shared_ptr<Tensor>> &tensors) {
+  for (const auto &tensor : tensors) RequireContiguousCommunication(tensor);
+}
+
 core::Stream *CreateOwnedStream(
     core::DeviceGuardImpl *runtime_impl, Device device, int priority,
     std::vector<std::unique_ptr<core::Stream>> &owned_streams) {
@@ -158,6 +171,8 @@ void ProcessGroup::InitStreams() {
 std::shared_ptr<Work> ProcessGroup::AllReduce(
     const std::shared_ptr<Tensor> &tensor, comm::ReduceOpType reduce_op,
     bool async_op) const {
+  RequireContiguousCommunication(tensor);
+
   auto device = tensor->GetDevice();
   core::DeviceGuard guard(device);
   auto *compute_stream = runtime_impl_->GetStream(device);
@@ -183,6 +198,9 @@ std::shared_ptr<Work> ProcessGroup::AllReduce(
 std::shared_ptr<Work> ProcessGroup::Reduce(
     const std::shared_ptr<Tensor> &output, const std::shared_ptr<Tensor> &input,
     int root_rank_in_group, comm::ReduceOpType reduce_op, bool async_op) const {
+  RequireContiguousCommunication(output);
+  RequireContiguousCommunication(input);
+
   CHECK_NOTNULL(output);
   CHECK_NOTNULL(input);
   CHECK(output->GetDevice() == input->GetDevice());
@@ -215,6 +233,9 @@ std::shared_ptr<Work> ProcessGroup::Reduce(
 std::shared_ptr<Work> ProcessGroup::AllGather(
     const std::shared_ptr<Tensor> &output, const std::shared_ptr<Tensor> &input,
     bool async_op) const {
+  RequireContiguousCommunication(output);
+  RequireContiguousCommunication(input);
+
   auto device = input->GetDevice();
   core::DeviceGuard guard(device);
   auto *compute_stream = runtime_impl_->GetStream(device);
@@ -239,6 +260,9 @@ std::shared_ptr<Work> ProcessGroup::AllGather(
 std::shared_ptr<Work> ProcessGroup::ReduceScatter(
     const std::shared_ptr<Tensor> &output, const std::shared_ptr<Tensor> &input,
     comm::ReduceOpType reduce_op, bool async_op) const {
+  RequireContiguousCommunication(output);
+  RequireContiguousCommunication(input);
+
   auto device = input->GetDevice();
   core::DeviceGuard guard(device);
   auto *compute_stream = runtime_impl_->GetStream(device);
@@ -264,6 +288,8 @@ std::shared_ptr<Work> ProcessGroup::ReduceScatter(
 std::shared_ptr<Work> ProcessGroup::Broadcast(
     const std::vector<std::shared_ptr<Tensor>> &tensors, int root_rank_in_group,
     bool async_op) const {
+  RequireContiguousCommunication(tensors);
+
   CHECK_GE(root_rank_in_group, 0);
   CHECK_LT(root_rank_in_group, world_size_);
   CHECK_GT(tensors.size(), 0);
@@ -302,6 +328,9 @@ std::shared_ptr<Work> ProcessGroup::Scatter(
     const std::vector<std::shared_ptr<Tensor>> &output_tensors,
     const std::vector<std::shared_ptr<Tensor>> &input_tensors,
     int root_rank_in_group, bool async_op) const {
+  RequireContiguousCommunication(output_tensors);
+  RequireContiguousCommunication(input_tensors);
+
   CHECK_GE(root_rank_in_group, 0);
   CHECK_LT(root_rank_in_group, world_size_);
   CHECK_GT(output_tensors.size(), 0);
@@ -387,6 +416,9 @@ std::shared_ptr<Work> ProcessGroup::Scatter(
 std::shared_ptr<Work> ProcessGroup::AlltoAll(
     const std::shared_ptr<Tensor> &output, const std::shared_ptr<Tensor> &input,
     bool async_op) const {
+  RequireContiguousCommunication(output);
+  RequireContiguousCommunication(input);
+
   auto device = input->GetDevice();
   CHECK_EQ(device, output->GetDevice());
   CHECK(input->Dtype() == output->Dtype());
@@ -417,6 +449,8 @@ std::shared_ptr<Work> ProcessGroup::AlltoAll(
 std::shared_ptr<Work> ProcessGroup::Send(
     std::vector<std::shared_ptr<Tensor>> tensors, int dest_rank,
     bool async_op) const {
+  RequireContiguousCommunication(tensors);
+
   CHECK_GT(tensors.size(), 0);
   auto device = tensors[0]->GetDevice();
   core::DeviceGuard guard(device);
@@ -446,6 +480,8 @@ std::shared_ptr<Work> ProcessGroup::Send(
 std::shared_ptr<Work> ProcessGroup::Recv(
     std::vector<std::shared_ptr<Tensor>> tensors, int src_rank,
     bool async_op) const {
+  RequireContiguousCommunication(tensors);
+
   CHECK_GT(tensors.size(), 0);
   auto device = tensors[0]->GetDevice();
   core::DeviceGuard guard(device);
@@ -474,6 +510,8 @@ std::shared_ptr<Work> ProcessGroup::Recv(
 
 std::shared_ptr<Work> ProcessGroup::BatchSendRecv(const std::vector<P2POp> &ops,
                                                   bool async_op) const {
+  for (const auto &op : ops) RequireContiguousCommunication(op.tensor);
+
   CHECK_GT(ops.size(), 0);
   CHECK_NOTNULL(ops[0].tensor);
   auto device = ops[0].tensor->GetDevice();
@@ -515,6 +553,8 @@ std::shared_ptr<Work> ProcessGroup::BatchSendRecv(const std::vector<P2POp> &ops,
 
 std::vector<std::shared_ptr<Tensor>> ProcessGroup::BroadCast_(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) const {
+  RequireContiguousCommunication(input_tensors);
+
   std::vector<std::shared_ptr<Tensor>> outputs;
   std::vector<core::Stream *> streams;
   std::vector<core::CclComm *> comms;
@@ -561,6 +601,8 @@ std::vector<std::shared_ptr<Tensor>> ProcessGroup::BroadCast_(
 std::vector<std::shared_ptr<Tensor>> ProcessGroup::ReduceAddCoalesced(
     const std::vector<std::vector<std::shared_ptr<Tensor>>> &grads,
     Device destination) const {
+  for (const auto &group : grads) RequireContiguousCommunication(group);
+
   std::vector<std::shared_ptr<Tensor>> outputs;
   std::vector<core::Stream *> streams;
   std::vector<core::CclComm *> comms;
@@ -605,6 +647,8 @@ std::vector<std::shared_ptr<Tensor>> ProcessGroup::Scatter_(
     int64_t dim) const {
   std::vector<std::shared_ptr<Tensor>> outputs;
   auto split_tensors = tensor->Split(tensor->Dims()[dim] / devices.size(), dim);
+  KernelLayoutGuard layout("CCL.Scatter", false);
+  layout.Prepare(0, split_tensors);
   std::vector<core::Stream *> streams;
   std::vector<core::CclComm *> comms;
   int src_rank = -1;
@@ -635,6 +679,8 @@ std::vector<std::shared_ptr<Tensor>> ProcessGroup::Scatter_(
 std::shared_ptr<Tensor> ProcessGroup::Gather(
     const std::vector<std::shared_ptr<Tensor>> &tensors, Device destination,
     int64_t dim) const {
+  RequireContiguousCommunication(tensors);
+
   int64_t num_devices = static_cast<int64_t>(tensors.size());
   auto dtype = tensors[0]->Dtype();
   int64_t total_dim = 0;

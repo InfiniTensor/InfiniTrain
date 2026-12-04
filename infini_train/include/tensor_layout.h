@@ -25,6 +25,13 @@ class TensorLayout {
   bool IsContiguous() const;
   // Convert a row-major logical index to an absolute element index in storage.
   size_t StorageIndex(size_t logical_index) const;
+  bool IsNonOverlapping() const;
+  TensorLayout Transpose(int64_t dim0, int64_t dim1) const;
+  TensorLayout Slice(const std::vector<int64_t> &starts,
+                     const std::vector<int64_t> &ends,
+                     const std::vector<int64_t> &steps) const;
+  TensorLayout View(const std::vector<int64_t> &sizes) const;
+  TensorLayout Expand(const std::vector<int64_t> &sizes) const;
 
  private:
   std::vector<int64_t> sizes_;
