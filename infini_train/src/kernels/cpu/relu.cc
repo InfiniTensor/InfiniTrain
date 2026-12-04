@@ -34,10 +34,10 @@ std::shared_ptr<Tensor> ReLUForward(const std::shared_ptr<Tensor> &input) {
                                          input->GetDevice());
   const auto *x = static_cast<const float *>(input->DataPtr());
   auto *y = static_cast<float *>(output->DataPtr());
-  for (size_t i = 0; i < input->NumElements(); ++i) {
+  ForEachActivationElement(input->NumElements(), [&](size_t i) {
     // Use the same threshold convention as PyTorch (preserve input NaN).
     y[i] = x[i] <= 0.0f ? 0.0f : x[i];
-  }
+  });
   return output;
 }
 
@@ -52,9 +52,9 @@ std::shared_ptr<Tensor> ReLUBackward(const std::shared_ptr<Tensor> &grad_output,
   const auto *dy = static_cast<const float *>(grad_output->DataPtr());
   const auto *y = static_cast<const float *>(output->DataPtr());
   auto *dx = static_cast<float *>(grad_input->DataPtr());
-  for (size_t i = 0; i < output->NumElements(); ++i) {
+  ForEachActivationElement(output->NumElements(), [&](size_t i) {
     dx[i] = y[i] <= 0.0f ? 0.0f : dy[i];
-  }
+  });
   return grad_input;
 }
 std::shared_ptr<Tensor> ReLU6Forward(const std::shared_ptr<Tensor> &input) {

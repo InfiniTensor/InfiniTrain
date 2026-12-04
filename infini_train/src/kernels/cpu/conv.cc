@@ -623,7 +623,7 @@ using dnnl::stream;
 using Desc = memory::desc;
 using Dims = memory::dims;
 using Format = memory::format_tag;
-using Key = std::array<int64_t, 9>;
+using Key = std::array<int64_t, 11>;
 
 const engine &Engine() {
   static const engine cpu(engine::kind::cpu, 0);
@@ -741,9 +741,9 @@ std::optional<Plan> MakePlan(const ConvGeometry &g) {
 }
 
 const std::optional<Plan> &GetPlan(const ConvGeometry &g) {
-  const Key key{g.batch,     g.in_channels, g.out_channels,
-                g.in_height, g.in_width,    g.stride_h,
-                g.stride_w,  g.pad_h,       g.pad_w};
+  const Key key{g.batch,    g.in_channels,   g.out_channels, g.in_height,
+                g.in_width, g.stride_h,      g.stride_w,     g.pad_h,
+                g.pad_w,    g.kernel_height, g.kernel_width};
   thread_local std::map<Key, std::optional<Plan>> cache;
   auto it = cache.find(key);
   if (it != cache.end()) return it->second;
@@ -752,11 +752,19 @@ const std::optional<Plan> &GetPlan(const ConvGeometry &g) {
 }
 
 bool Eligible(const ConvGeometry &g, int64_t groups) {
-  return groups == 1 && g.kernel_height == 3 && g.kernel_width == 3 &&
-         g.in_channels >= 8 && g.out_channels >= 8 && g.batch >= 2 &&
-         g.pad_h == 1 && g.pad_w == 1 && g.stride_h == g.stride_w &&
-         (g.stride_h == 1 || g.stride_h == 2) && g.in_height <= 64 &&
-         g.in_width <= 64;
+  if (groups != 1 || g.batch < 2 || g.in_height > 64 || g.in_width > 64 ||
+      g.stride_h != g.stride_w) {
+    return false;
+  }
+  if (g.kernel_height == 3 && g.kernel_width == 3) {
+    return g.in_channels >= 8 && g.out_channels >= 8 && g.pad_h == 1 &&
+           g.pad_w == 1 && (g.stride_h == 1 || g.stride_h == 2);
+  }
+  // Strided projections would otherwise lower even a 1x1 kernel into
+  // im2col/col2im tiles. Leave ordinary stride-one pointwise kernels alone.
+  return g.kernel_height == 1 && g.kernel_width == 1 && g.stride_h == 2 &&
+         g.pad_h == 0 && g.pad_w == 0 && g.in_channels >= 16 &&
+         g.out_channels >= 32;
 }
 }  // namespace direct_conv
 #endif

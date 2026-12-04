@@ -450,4 +450,50 @@ TEST_P(AutogradConv2dTest, Dense3x3MatchesScalarReferenceAtBothStrides) {
   }
 }
 
+TEST_P(AutogradConv2dTest, StridedPointwiseProjectionMatchesScalarReference) {
+  ONLY_CPU();
+  constexpr int64_t batch = 2;
+  constexpr int64_t inputs = 16;
+  constexpr int64_t outputs = 32;
+  constexpr int64_t height = 6;
+  constexpr int64_t width = 9;
+  constexpr int64_t oh = (height + 1) / 2;
+  constexpr int64_t ow = (width + 1) / 2;
+  const std::vector<int64_t> shape{batch, outputs, oh, ow};
+  auto x = MakeTensor({batch, inputs, height, width}, 5, 3);
+  auto w = MakeTensor({outputs, inputs, 1, 1}, 7, 2);
+  auto dy = MakeTensor(shape, 11, 1, false);
+  const auto *xv = static_cast<const float *>(x->DataPtr());
+  const auto *wv = static_cast<const float *>(w->DataPtr());
+  const auto *dyv = static_cast<const float *>(dy->DataPtr());
+  std::vector<float> y_ref(dy->NumElements(), 0.0f);
+  std::vector<float> dx_ref(x->NumElements(), 0.0f);
+  std::vector<float> dw_ref(w->NumElements(), 0.0f);
+  for (int64_t n = 0; n < batch; ++n) {
+    for (int64_t oc = 0; oc < outputs; ++oc) {
+      for (int64_t row = 0; row < oh; ++row) {
+        for (int64_t col = 0; col < ow; ++col) {
+          const int64_t yi = ((n * outputs + oc) * oh + row) * ow + col;
+          for (int64_t ic = 0; ic < inputs; ++ic) {
+            const int64_t xi =
+                ((n * inputs + ic) * height + 2 * row) * width + 2 * col;
+            const int64_t wi = oc * inputs + ic;
+            y_ref[yi] += xv[xi] * wv[wi];
+            dx_ref[xi] += dyv[yi] * wv[wi];
+            dw_ref[wi] += dyv[yi] * xv[xi];
+          }
+        }
+      }
+    }
+  }
+  auto fn = std::make_shared<autograd::Conv2d>(std::vector<int64_t>{2, 2},
+                                               std::vector<int64_t>{0, 0}, 1);
+  auto y = fn->Apply({x, w})[0];
+  ASSERT_EQ(y->Dims(), shape);
+  test::ExpectTensorNear(y, y_ref, 1e-5f);
+  y->Backward(dy);
+  test::ExpectTensorNear(x->grad(), dx_ref, 1e-5f);
+  test::ExpectTensorNear(w->grad(), dw_ref, 1e-5f);
+}
+
 INFINI_TRAIN_REGISTER_TEST(AutogradConv2dTest);
