@@ -393,4 +393,61 @@ TEST_P(AutogradConv2dTest, TiledPointwiseGradientsMatchScalarReference) {
   test::ExpectTensorNear(bias->grad(), db_ref, 1e-5f);
 }
 
+TEST_P(AutogradConv2dTest, Dense3x3MatchesScalarReferenceAtBothStrides) {
+  ONLY_CPU();
+  constexpr int64_t batch = 2;
+  constexpr int64_t inputs = 8;
+  constexpr int64_t outputs = 16;
+  constexpr int64_t height = 7;
+  constexpr int64_t width = 11;
+  for (const int64_t stride : {1, 2}) {
+    SCOPED_TRACE(stride);
+    const int64_t oh = (height - 1) / stride + 1;
+    const int64_t ow = (width - 1) / stride + 1;
+    const std::vector<int64_t> output_dims{batch, outputs, oh, ow};
+    auto x = MakeTensor({batch, inputs, height, width}, 5, 3);
+    auto w = MakeTensor({outputs, inputs, 3, 3}, 7, 2);
+    auto dy = MakeTensor(output_dims, 11, 1, false);
+    const auto *xv = static_cast<const float *>(x->DataPtr());
+    const auto *wv = static_cast<const float *>(w->DataPtr());
+    const auto *dyv = static_cast<const float *>(dy->DataPtr());
+    std::vector<float> y_ref(dy->NumElements(), 0.0f);
+    std::vector<float> dx_ref(x->NumElements(), 0.0f);
+    std::vector<float> dw_ref(w->NumElements(), 0.0f);
+    for (int64_t n = 0; n < batch; ++n) {
+      for (int64_t oc = 0; oc < outputs; ++oc) {
+        for (int64_t row = 0; row < oh; ++row) {
+          for (int64_t col = 0; col < ow; ++col) {
+            const int64_t yi = ((n * outputs + oc) * oh + row) * ow + col;
+            for (int64_t ic = 0; ic < inputs; ++ic) {
+              for (int64_t kh = 0; kh < 3; ++kh) {
+                const int64_t ih = stride * row + kh - 1;
+                if (ih < 0 || ih >= height) continue;
+                for (int64_t kw = 0; kw < 3; ++kw) {
+                  const int64_t iw = stride * col + kw - 1;
+                  if (iw < 0 || iw >= width) continue;
+                  const int64_t xi =
+                      ((n * inputs + ic) * height + ih) * width + iw;
+                  const int64_t wi = ((oc * inputs + ic) * 3 + kh) * 3 + kw;
+                  y_ref[yi] += xv[xi] * wv[wi];
+                  dx_ref[xi] += dyv[yi] * wv[wi];
+                  dw_ref[wi] += dyv[yi] * xv[xi];
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    auto fn = std::make_shared<autograd::Conv2d>(
+        std::vector<int64_t>{stride, stride}, std::vector<int64_t>{1, 1}, 1);
+    auto y = fn->Apply({x, w})[0];
+    ASSERT_EQ(y->Dims(), output_dims);
+    test::ExpectTensorNear(y, y_ref, 1e-5f);
+    y->Backward(dy);
+    test::ExpectTensorNear(x->grad(), dx_ref, 1e-5f);
+    test::ExpectTensorNear(w->grad(), dw_ref, 1e-5f);
+  }
+}
+
 INFINI_TRAIN_REGISTER_TEST(AutogradConv2dTest);

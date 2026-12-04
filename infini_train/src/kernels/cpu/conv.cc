@@ -15,6 +15,18 @@
 #include <oneapi/dnnl/dnnl_common_types.h>
 #endif
 
+#ifdef USE_ONEDNN_DIRECT_CONV
+#include <cstddef>
+#include <map>
+#include <new>
+#include <optional>
+#include <unordered_map>
+
+#include "oneapi/dnnl/dnnl.hpp"
+#include <oneapi/dnnl/dnnl_common.hpp>
+#include <oneapi/dnnl/dnnl_types.h>
+#endif
+
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
@@ -596,6 +608,159 @@ void BackwardWeightGemm(const ConvGeometry &g, const float *dy, const float *x,
   });
 }
 
+#ifdef USE_ONEDNN_DIRECT_CONV
+namespace direct_conv {
+using dnnl::algorithm;
+using dnnl::convolution_backward_data;
+using dnnl::convolution_backward_weights;
+using dnnl::convolution_forward;
+using dnnl::engine;
+using dnnl::memory;
+using dnnl::primitive;
+using dnnl::prop_kind;
+using dnnl::reorder;
+using dnnl::stream;
+using Desc = memory::desc;
+using Dims = memory::dims;
+using Format = memory::format_tag;
+using Key = std::array<int64_t, 9>;
+
+const engine &Engine() {
+  static const engine cpu(engine::kind::cpu, 0);
+  return cpu;
+}
+
+struct Arg {
+  int id;
+  Desc plain;
+  Desc preferred;
+};
+
+struct Operation {
+  primitive kernel;
+  std::array<Arg, 3> args;
+};
+
+// Reuse a bounded number of temporary allocations across layers, not weights
+// or activations. Wait for the stream before returning these buffers to reuse.
+struct AlignedDelete {
+  void operator()(void *ptr) const {
+    ::operator delete(ptr, std::align_val_t{64});
+  }
+};
+
+struct Scratch {
+  std::unique_ptr<void, AlignedDelete> data;
+  std::size_t capacity = 0;
+
+  void *Get(std::size_t bytes) {
+    if (capacity < bytes) {
+      data.reset(::operator new(bytes, std::align_val_t{64}));
+      capacity = bytes;
+    }
+    return data.get();
+  }
+};
+
+void Run(const Operation &op, const float *first, const float *second,
+         float *out) {
+  const auto &e = Engine();
+  stream s(e);
+  const std::array<void *, 3> data{const_cast<float *>(first),
+                                   const_cast<float *>(second), out};
+  thread_local std::array<Scratch, 3> scratch;
+  std::array<memory, 3> plain;
+  std::array<memory, 3> buffers;
+  for (std::size_t i = 0; i < op.args.size(); ++i) {
+    const auto &arg = op.args[i];
+    plain[i] = memory(arg.plain, e, data[i]);
+    if (arg.plain == arg.preferred) {
+      buffers[i] = plain[i];
+    } else {
+      constexpr std::size_t kRetainLimit = 64 * 1024 * 1024;
+      const auto bytes = arg.preferred.get_size();
+      buffers[i] = bytes <= kRetainLimit
+                       ? memory(arg.preferred, e, scratch[i].Get(bytes))
+                       : memory(arg.preferred, e);
+      if (i != 2)
+        reorder(plain[i], buffers[i]).execute(s, plain[i], buffers[i]);
+    }
+  }
+  op.kernel.execute(s, {{op.args[0].id, buffers[0]},
+                        {op.args[1].id, buffers[1]},
+                        {op.args[2].id, buffers[2]}});
+  if (op.args[2].plain != op.args[2].preferred) {
+    reorder(buffers[2], plain[2]).execute(s, buffers[2], plain[2]);
+  }
+  s.wait();
+}
+
+struct Plan {
+  Operation fwd;
+  Operation dx;
+  Operation dw;
+};
+
+std::optional<Plan> MakePlan(const ConvGeometry &g) {
+  const auto &e = Engine();
+  const Dims x{g.batch, g.in_channels, g.in_height, g.in_width};
+  const Dims w{g.out_channels, g.in_channels, g.kernel_height, g.kernel_width};
+  const Dims y{g.batch, g.out_channels, g.out_height, g.out_width};
+  const Dims stride{g.stride_h, g.stride_w};
+  const Dims pad{g.pad_h, g.pad_w};
+  constexpr auto fp32 = memory::data_type::f32;
+  constexpr auto algo = algorithm::convolution_direct;
+  const Desc xplain(x, fp32, Format::nchw);
+  const Desc wplain(w, fp32, Format::oihw);
+  const Desc yplain(y, fp32, Format::nchw);
+  const Desc xa(x, fp32, Format::any);
+  const Desc ya(y, fp32, Format::any);
+  const Desc wa(w, fp32, Format::any);
+  const dnnl::primitive_attr attr;
+  const convolution_forward::primitive_desc fpd(e, prop_kind::forward_training,
+                                                algo, xa, wa, ya, stride, pad,
+                                                pad, attr, true);
+  if (!fpd) return std::nullopt;
+  const convolution_backward_data::primitive_desc xpd(
+      e, algo, xa, wa, ya, stride, pad, pad, fpd, attr, true);
+  const convolution_backward_weights::primitive_desc wpd(
+      e, algo, xa, wa, ya, stride, pad, pad, fpd, attr, true);
+  if (!xpd || !wpd) return std::nullopt;
+  return Plan{{convolution_forward(fpd),
+               {{{DNNL_ARG_SRC, xplain, fpd.src_desc()},
+                 {DNNL_ARG_WEIGHTS, wplain, fpd.weights_desc()},
+                 {DNNL_ARG_DST, yplain, fpd.dst_desc()}}}},
+              {convolution_backward_data(xpd),
+               {{{DNNL_ARG_DIFF_DST, yplain, xpd.diff_dst_desc()},
+                 {DNNL_ARG_WEIGHTS, wplain, xpd.weights_desc()},
+                 {DNNL_ARG_DIFF_SRC, xplain, xpd.diff_src_desc()}}}},
+              {convolution_backward_weights(wpd),
+               {{{DNNL_ARG_SRC, xplain, wpd.src_desc()},
+                 {DNNL_ARG_DIFF_DST, yplain, wpd.diff_dst_desc()},
+                 {DNNL_ARG_DIFF_WEIGHTS, wplain, wpd.diff_weights_desc()}}}}};
+}
+
+const std::optional<Plan> &GetPlan(const ConvGeometry &g) {
+  const Key key{g.batch,     g.in_channels, g.out_channels,
+                g.in_height, g.in_width,    g.stride_h,
+                g.stride_w,  g.pad_h,       g.pad_w};
+  thread_local std::map<Key, std::optional<Plan>> cache;
+  auto it = cache.find(key);
+  if (it != cache.end()) return it->second;
+  if (cache.size() >= 64) cache.clear();
+  return cache.emplace(key, MakePlan(g)).first->second;
+}
+
+bool Eligible(const ConvGeometry &g, int64_t groups) {
+  return groups == 1 && g.kernel_height == 3 && g.kernel_width == 3 &&
+         g.in_channels >= 8 && g.out_channels >= 8 && g.batch >= 2 &&
+         g.pad_h == 1 && g.pad_w == 1 && g.stride_h == g.stride_w &&
+         (g.stride_h == 1 || g.stride_h == 2) && g.in_height <= 64 &&
+         g.in_width <= 64;
+}
+}  // namespace direct_conv
+#endif
+
 }  // namespace
 
 std::shared_ptr<Tensor> Conv2dForward(const std::shared_ptr<Tensor> &input,
@@ -617,6 +782,14 @@ std::shared_ptr<Tensor> Conv2dForward(const std::shared_ptr<Tensor> &input,
   const auto *w = static_cast<const float *>(weight->DataPtr());
   const auto *b = bias ? static_cast<const float *>(bias->DataPtr()) : nullptr;
   auto *y = static_cast<float *>(output->DataPtr());
+#ifdef USE_ONEDNN_DIRECT_CONV
+  if (!b && direct_conv::Eligible(g, groups)) {
+    if (const auto &plan = direct_conv::GetPlan(g)) {
+      direct_conv::Run(plan->fwd, x, w, y);
+      return output;
+    }
+  }
+#endif
   if (UseDepthwise3x3(g)) {
     if (g.stride_h == 1) {
       ForwardDepthwise3x3<1>(g, x, w, b, y);
@@ -656,6 +829,14 @@ std::shared_ptr<Tensor> Conv2dBackwardInput(
   const auto *dy = static_cast<const float *>(grad_output->DataPtr());
   const auto *w = static_cast<const float *>(weight->DataPtr());
   auto *dx = static_cast<float *>(grad_input->DataPtr());
+#ifdef USE_ONEDNN_DIRECT_CONV
+  if (direct_conv::Eligible(g, groups)) {
+    if (const auto &plan = direct_conv::GetPlan(g)) {
+      direct_conv::Run(plan->dx, dy, w, dx);
+      return grad_input;
+    }
+  }
+#endif
   if (UseDepthwise3x3(g)) {
     if (g.stride_h == 1) {
       BackwardInputDepthwise3x3<1>(g, dy, w, dx);
@@ -693,6 +874,14 @@ std::shared_ptr<Tensor> Conv2dBackwardWeight(
   const auto *dy = static_cast<const float *>(grad_output->DataPtr());
   const auto *x = static_cast<const float *>(input->DataPtr());
   auto *dw = static_cast<float *>(grad_weight->DataPtr());
+#ifdef USE_ONEDNN_DIRECT_CONV
+  if (direct_conv::Eligible(g, groups)) {
+    if (const auto &plan = direct_conv::GetPlan(g)) {
+      direct_conv::Run(plan->dw, x, dy, dw);
+      return grad_weight;
+    }
+  }
+#endif
   if (UseDepthwise3x3(g)) {
     if (g.stride_h == 1) {
       BackwardWeightDepthwise3x3<1>(g, dy, x, dw);

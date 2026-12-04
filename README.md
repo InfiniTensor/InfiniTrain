@@ -69,6 +69,12 @@ When using an OpenMP build of oneDNN, control the CPU thread count with
 but the two libraries may accumulate products in different orders. Do not
 expect bit-for-bit equality when switching backends mid-training.
 
+For CIFAR-sized dense 3×3 convolutions, add `-DUSE_ONEDNN_DIRECT_CONV=ON`
+to the oneDNN build to bypass the framework's im2col/col2im tiles. The option
+is off by default. NCHW tensors are unchanged at the public boundary; only
+the convolution uses temporary private layouts. Eligible layers use direct
+convolution first; the GEMM option still applies to its other shapes.
+
 ## ✨ InfiniTrain Overview
 
 ### ✔ Support Matrix
