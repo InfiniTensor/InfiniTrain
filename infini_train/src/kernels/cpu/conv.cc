@@ -32,6 +32,10 @@
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
 
+#ifdef USE_ONEDNN_WINOGRAD_CPU
+#include "infini_train/src/kernels/cpu/conv_winograd.h"
+#endif
+
 namespace infini_train::kernels::cpu {
 namespace {
 void CheckCpuFloat(const std::shared_ptr<Tensor> &tensor) {
@@ -769,6 +773,21 @@ bool Eligible(const ConvGeometry &g, int64_t groups) {
 }  // namespace direct_conv
 #endif
 
+#ifdef USE_ONEDNN_WINOGRAD_CPU
+bool UseWinogradBackward(const ConvGeometry &g, int64_t groups) {
+  static const bool has_avx512f = __builtin_cpu_supports("avx512f");
+  if (!has_avx512f || groups != 1 || g.batch != 128 ||
+      g.in_channels != g.out_channels || g.in_height != g.in_width ||
+      g.kernel_height != 3 || g.kernel_width != 3 || g.stride_h != 1 ||
+      g.stride_w != 1 || g.pad_h != 1 || g.pad_w != 1) {
+    return false;
+  }
+  return (g.in_channels == 64 && g.in_height == 32) ||
+         (g.in_channels == 128 && g.in_height == 16) ||
+         (g.in_channels == 256 && g.in_height == 8);
+}
+#endif
+
 }  // namespace
 
 std::shared_ptr<Tensor> Conv2dForward(const std::shared_ptr<Tensor> &input,
@@ -837,6 +856,13 @@ std::shared_ptr<Tensor> Conv2dBackwardInput(
   const auto *dy = static_cast<const float *>(grad_output->DataPtr());
   const auto *w = static_cast<const float *>(weight->DataPtr());
   auto *dx = static_cast<float *>(grad_input->DataPtr());
+#ifdef USE_ONEDNN_WINOGRAD_CPU
+  if (UseWinogradBackward(g, groups)) {
+    Winograd4InputGradient(dy, w, dx, static_cast<int>(g.in_channels),
+                           static_cast<int>(g.in_width));
+    return grad_input;
+  }
+#endif
 #ifdef USE_ONEDNN_DIRECT_CONV
   if (direct_conv::Eligible(g, groups)) {
     if (const auto &plan = direct_conv::GetPlan(g)) {
@@ -882,6 +908,13 @@ std::shared_ptr<Tensor> Conv2dBackwardWeight(
   const auto *dy = static_cast<const float *>(grad_output->DataPtr());
   const auto *x = static_cast<const float *>(input->DataPtr());
   auto *dw = static_cast<float *>(grad_weight->DataPtr());
+#ifdef USE_ONEDNN_WINOGRAD_CPU
+  if (UseWinogradBackward(g, groups)) {
+    Winograd4WeightGradient(dy, x, dw, static_cast<int>(g.in_channels),
+                            static_cast<int>(g.in_width));
+    return grad_weight;
+  }
+#endif
 #ifdef USE_ONEDNN_DIRECT_CONV
   if (direct_conv::Eligible(g, groups)) {
     if (const auto &plan = direct_conv::GetPlan(g)) {

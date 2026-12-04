@@ -496,4 +496,68 @@ TEST_P(AutogradConv2dTest, StridedPointwiseProjectionMatchesScalarReference) {
   test::ExpectTensorNear(w->grad(), dw_ref, 1e-5f);
 }
 
+#ifdef INFINI_TRAIN_TEST_WINOGRAD
+TEST_P(AutogradConv2dTest, CifarDenseGradientsMatchSparseReference) {
+  ONLY_CPU();
+  if (!__builtin_cpu_supports("avx512f")) GTEST_SKIP();
+  constexpr int64_t batch = 128;
+  constexpr int64_t channels = 64;
+  constexpr int64_t side = 32;
+  const std::vector<int64_t> dims{batch, channels, side, side};
+  const std::vector<int64_t> wdims{channels, channels, 3, 3};
+  const auto index = [](int64_t n, int64_t c, int64_t h, int64_t w) {
+    return ((n * channels + c) * side + h) * side + w;
+  };
+  constexpr int64_t count = batch * channels * side * side;
+  std::vector<float> x(count, 0.0f);
+  std::vector<float> grad(count, 0.0f);
+  std::vector<float> weights(channels * channels * 9, 0.0f);
+  x[index(0, 0, 0, 1)] = 0.25f;
+  x[index(0, 63, 15, 16)] = -0.5f;
+  x[index(127, 31, 30, 31)] = 0.75f;
+  weights[(63 * channels + 0) * 9 + 5] = -0.25f;
+  weights[(63 * channels + 63) * 9 + 4] = 0.5f;
+  weights[(32 * channels + 31) * 9 + 1] = 0.75f;
+  struct Entry {
+    int64_t n, c, h, w;
+    float value;
+  };
+  const std::vector<Entry> upstream{
+      {0, 63, 0, 0, 0.5f}, {0, 63, 15, 16, -1.0f}, {127, 32, 31, 31, 1.5f}};
+  std::vector<float> dx(count, 0.0f);
+  std::vector<float> dw(weights.size(), 0.0f);
+  for (const auto &e : upstream) {
+    grad[index(e.n, e.c, e.h, e.w)] = e.value;
+    for (int64_t ic = 0; ic < channels; ++ic) {
+      for (int64_t kh = 0; kh < 3; ++kh) {
+        for (int64_t kw = 0; kw < 3; ++kw) {
+          const int64_t h = e.h + kh - 1;
+          const int64_t w = e.w + kw - 1;
+          if (h < 0 || h >= side || w < 0 || w >= side) continue;
+          const int64_t xi = index(e.n, ic, h, w);
+          const int64_t wi = (e.c * channels + ic) * 9 + kh * 3 + kw;
+          dx[xi] += e.value * weights[wi];
+          dw[wi] += e.value * x[xi];
+        }
+      }
+    }
+  }
+  auto input =
+      std::make_shared<Tensor>(x.data(), dims, DataType::kFLOAT32, Device())
+          ->RequiresGrad();
+  auto weight = std::make_shared<Tensor>(weights.data(), wdims,
+                                         DataType::kFLOAT32, Device())
+                    ->RequiresGrad();
+  auto dy =
+      std::make_shared<Tensor>(grad.data(), dims, DataType::kFLOAT32, Device());
+  auto conv = std::make_shared<autograd::Conv2d>(std::vector<int64_t>{1, 1},
+                                                 std::vector<int64_t>{1, 1}, 1);
+  auto output = conv->Apply({input, weight})[0];
+  ASSERT_EQ(output->Dims(), dims);
+  output->Backward(dy);
+  test::ExpectTensorNear(input->grad(), dx, 1e-5f);
+  test::ExpectTensorNear(weight->grad(), dw, 1e-5f);
+}
+#endif
+
 INFINI_TRAIN_REGISTER_TEST(AutogradConv2dTest);

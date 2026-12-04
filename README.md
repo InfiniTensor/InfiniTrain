@@ -75,6 +75,13 @@ The option is off by default. NCHW tensors are unchanged at the public
 boundary; only the convolution uses temporary private layouts. Eligible layers use direct
 convolution first; the GEMM option still applies to its other shapes.
 
+For an experimental FP32 backward path on AVX-512F CPUs, additionally
+enable `-DUSE_ONEDNN_WINOGRAD_CPU=ON`. This only changes the input and
+weight gradients for selected dense 3×3, stride-one CIFAR ResNet shapes at
+batch 128. All other shapes and CPUs without AVX-512F use the existing
+paths; the forward pass is unchanged. Reuse the same build options when
+resuming a bitwise-reproducible run.
+
 ## ✨ InfiniTrain Overview
 
 ### ✔ Support Matrix
