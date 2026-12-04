@@ -14,6 +14,7 @@
 #include "glog/logging.h"
 
 #include "infini_train/include/checkpoint/checkpoint.h"
+#include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/lr_scheduler.h"
@@ -47,7 +48,14 @@ T GetScalar(const Tensors &state, const std::string &name) {
 
 void InsertSection(Tensors *state, const char *prefix, const Tensors &section) {
   for (const auto &[key, tensor] : section) {
-    CHECK(state->emplace(prefix + key, tensor).second) << key;
+    const auto device = tensor->GetDevice();
+    if (device.IsCUDA()) {
+      auto cpu = std::make_shared<Tensor>(tensor->To(Device()));
+      core::GetDeviceGuardImpl(device.type())->SynchronizeDevice(device);
+      CHECK(state->emplace(prefix + key, std::move(cpu)).second) << key;
+    } else {
+      CHECK(state->emplace(prefix + key, tensor).second) << key;
+    }
   }
 }
 
@@ -157,6 +165,20 @@ int64_t LoadTrainingCheckpoint(const fs::path &path, nn::Module *model,
         << "CIFAR training expects a momentum buffer for every parameter";
   }
   optimizer->LoadStateDict(optimizer_state);
+  // The checkpoint's host buffers must outlive asynchronous copies.
+  const auto params = model->Parameters();
+  if (!params.empty()) {
+    const auto device = params.front()->GetDevice();
+    if (device.IsCUDA())
+      core::GetDeviceGuardImpl(device.type())->SynchronizeDevice(device);
+  }
+  for (const auto &parameter : model->Parameters()) {
+    const auto device = parameter->GetDevice();
+    if (device.IsCUDA()) {
+      core::GetDeviceGuardImpl(device.type())->SynchronizeDevice(device);
+      break;  // This CIFAR-10 entry point uses one device.
+    }
+  }
   LRSchedulerStateDict lr_state;
   for (const auto &[key, tensor] : ExtractSection(state, kScheduler)) {
     CHECK(tensor->Dims().empty()) << key;

@@ -97,6 +97,8 @@ std::shared_ptr<Tensor> CrossEntropyForward(
   int num_blocks = bs;
 
   auto device = target->GetDevice();
+  CHECK(input->GetDevice() == device);
+  core::DeviceGuard guard(device);
   const auto &cuda_stream =
       dynamic_cast<infini_train::core::cuda::CudaStream *>(
           infini_train::core::GetDeviceGuardImpl(device.type())
@@ -121,6 +123,8 @@ std::shared_ptr<Tensor> CrossEntropyForward(
                 input_ptr, target_ptr, batched_loss_ptr, bs, num_classes);
 
         auto loss_cpu = batched_output->To(Device());
+        const auto *impl = core::GetDeviceGuardImpl(device.type());
+        impl->SynchronizeStream(impl->GetStream(device));
         auto loss = std::make_shared<Tensor>(std::vector<int64_t>{},
                                              input->Dtype(), Device());
         auto loss_cpu_typed_ptr =
@@ -134,7 +138,9 @@ std::shared_ptr<Tensor> CrossEntropyForward(
             static_cast<float>(loss_sum / static_cast<double>(bs));
         static_cast<Tinput *>(loss->DataPtr())[0] = loss_mean;
 
-        return std::make_shared<Tensor>(loss->To(input->GetDevice()));
+        auto result = std::make_shared<Tensor>(loss->To(device));
+        impl->SynchronizeStream(impl->GetStream(device));
+        return result;
       },
       "CUDA CrossEntropyForward");
 }

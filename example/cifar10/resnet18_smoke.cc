@@ -14,10 +14,12 @@
 #include "glog/logging.h"
 
 #include "infini_train/include/autograd/grad_mode.h"
+#include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/nn/modules/loss.h"
 #include "infini_train/include/nn/modules/module.h"
+#include "infini_train/include/nn/modules/pooling.h"
 #include "infini_train/include/optimizer.h"
 #include "infini_train/include/tensor.h"
 
@@ -44,14 +46,71 @@ void SaveFloatState(const nn::Module &model, const fs::path &dir) {
   }
 }
 
-bool IsFinite(const std::shared_ptr<Tensor> &tensor) {
-  const auto *values = static_cast<const float *>(tensor->DataPtr());
-  for (size_t i = 0; i < tensor->NumElements(); ++i) {
+void Synchronize(Device device) {
+  if (device.IsCUDA())
+    infini_train::core::GetDeviceGuardImpl(device.type())
+        ->SynchronizeDevice(device);
+}
+
+Tensor Host(const Tensor &tensor) {
+  Tensor host(tensor.Dims(), tensor.Dtype(), Device());
+  host.CopyFrom(tensor);
+  Synchronize(tensor.GetDevice());
+  return host;
+}
+
+bool IsFinite(const Tensor &tensor) {
+  const auto host = Host(tensor);
+  const auto *values = static_cast<const float *>(host.DataPtr());
+  for (size_t i = 0; i < tensor.NumElements(); ++i) {
     if (!std::isfinite(values[i])) {
       return false;
     }
   }
   return true;
+}
+
+template <size_t N>
+void CheckValues(const Tensor &tensor, const std::array<float, N> &expected) {
+  const auto host = Host(tensor);
+  CHECK_EQ(host.NumElements(), N);
+  const auto *values = static_cast<const float *>(host.DataPtr());
+  for (size_t i = 0; i < N; ++i) CHECK_EQ(values[i], expected[i]) << i;
+}
+
+template <size_t N>
+std::shared_ptr<Tensor> Spatial(const std::array<float, N> &values,
+                                int64_t height, int64_t width, Device device) {
+  const Tensor cpu(values.data(), std::vector<int64_t>{1, 1, height, width},
+                   DataType::kFLOAT32, Device());
+  auto tensor = std::make_shared<Tensor>(cpu.Dims(), cpu.Dtype(), device);
+  tensor->CopyFrom(cpu);
+  Synchronize(device);
+  return tensor;
+}
+
+void CheckPooling(Device device) {
+  auto x = Spatial(std::array{1.f, 2.f, 3.f, 4.f, 5.f, 6.f, 7.f, 8.f, 9.f}, 3,
+                   3, device);
+  x->RequiresGrad();
+  nn::AdaptiveAvgPool2d avg({2, 2});
+  auto y = avg({x})[0];
+  CHECK(y->GetDevice() == device);
+  CheckValues(*y, std::array{3.f, 4.f, 6.f, 7.f});
+  y->Backward(Spatial(std::array{1.f, 2.f, 3.f, 4.f}, 2, 2, device));
+  CheckValues(*x->grad(),
+              std::array{.25f, .75f, .5f, 1.f, 2.5f, 1.5f, .75f, 1.75f, 1.f});
+
+  x = Spatial(std::array{-1.f, -1.f, -3.f, -4.f}, 2, 2, device);
+  x->RequiresGrad();
+  nn::MaxPool2d max({2, 2}, {1, 1}, {1, 1});
+  y = max({x})[0];
+  CHECK(y->GetDevice() == device);
+  CheckValues(*y,
+              std::array{-1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -3.f, -3.f, -4.f});
+  y->Backward(Spatial(std::array{1.f, 2.f, 3.f, 4.f, 5.f, 6.f, 7.f, 8.f, 9.f},
+                      3, 3, device));
+  CheckValues(*x->grad(), std::array{12.f, 9.f, 15.f, 9.f});
 }
 
 void InitializeMobileFixture(nn::Module *model) {
@@ -82,8 +141,8 @@ void InitializeMobileFixture(nn::Module *model) {
 
 int main(int argc, char **argv) {
   google::InitGoogleLogging(argv[0]);
-  CHECK_LE(argc, 3) << "usage: cifar10_resnet18_smoke [new_dump_directory "
-                       "[resnet18|mobilenetv2]]";
+  CHECK_LE(argc, 4) << "usage: cifar10_resnet18_smoke [new_dump_directory "
+                       "[resnet18|mobilenetv2 [cpu|cuda]]]";
   const fs::path dump = argc >= 2 ? fs::path(argv[1]) : fs::path{};
   if (!dump.empty()) {
     CHECK(fs::create_directory(dump)) << "Dump directory must be new";
@@ -103,7 +162,15 @@ int main(int argc, char **argv) {
   std::copy(labels.begin(), labels.end(),
             static_cast<int64_t *>(target->DataPtr()));
 
-  const std::string arch = argc == 3 ? argv[2] : "resnet18";
+  const std::string arch = argc >= 3 ? argv[2] : "resnet18";
+  const std::string backend = argc >= 4 ? argv[3] : "cpu";
+  CHECK(backend == "cpu" || backend == "cuda");
+#ifndef USE_CUDA
+  CHECK_NE(backend, "cuda") << "Build with USE_CUDA=ON first";
+#endif
+  const Device device =
+      backend == "cuda" ? Device(Device::DeviceType::kCUDA, 0) : Device();
+  CheckPooling(device);
   std::shared_ptr<nn::Module> model;
   if (arch == "resnet18")
     model = std::make_shared<CifarResNet18>();
@@ -113,12 +180,21 @@ int main(int argc, char **argv) {
         std::make_shared<infini_train::example::cifar10::CifarMobileNetV2>();
   }
   if (arch == "mobilenetv2") InitializeMobileFixture(model.get());
+  model->To(device);
+  auto device_input = std::make_shared<Tensor>(input->To(device));
+  auto device_target = std::make_shared<Tensor>(target->To(device));
+  Synchronize(device);
+  input = std::move(device_input);
+  target = std::move(device_target);
+  for (const auto &[name, t] : model->StateDict())
+    CHECK(t->GetDevice() == device) << name;
   auto loss_fn = std::make_shared<nn::CrossEntropyLoss>();
   auto optimizer =
       infini_train::optimizers::SGD(model->Parameters(), kLearningRate);
   const auto stem = model->StateDict().at(
       arch == "resnet18" ? "conv1.weight" : "features.0.weight");
-  const float first_weight = static_cast<const float *>(stem->DataPtr())[0];
+  const float first_weight =
+      static_cast<const float *>(Host(*stem).DataPtr())[0];
   if (!dump.empty()) {
     SaveFloatState(*model, dump / "before");
     input->SaveAsNpy((dump / "input.npy").string());
@@ -127,13 +203,16 @@ int main(int argc, char **argv) {
   optimizer.ZeroGrad();
   const auto logits = (*model)({input})[0];
   const std::vector<int64_t> logits_shape{kBatchSize, 10};
-  CHECK(logits->Dims() == logits_shape);
+  CHECK(logits->Dims() == logits_shape && logits->GetDevice() == device);
   const auto loss = (*loss_fn)({logits, target})[0];
-  CHECK(IsFinite(logits));
-  CHECK(IsFinite(loss));
+  CHECK(loss->GetDevice() == device);
+  CHECK(IsFinite(*logits));
+  CHECK(IsFinite(*loss));
   loss->Backward();
   for (const auto &[name, param] : model->NamedParameters()) {
-    CHECK(param->grad() != nullptr && IsFinite(param->grad())) << name;
+    CHECK(param->grad() != nullptr && param->grad()->GetDevice() == device &&
+          IsFinite(*param->grad()))
+        << name;
   }
   if (!dump.empty()) {
     logits->SaveAsNpy((dump / "logits.npy").string());
@@ -144,7 +223,8 @@ int main(int argc, char **argv) {
     }
   }
   optimizer.Step();
-  const float next_weight = static_cast<const float *>(stem->DataPtr())[0];
+  const float next_weight =
+      static_cast<const float *>(Host(*stem).DataPtr())[0];
   CHECK_NE(first_weight, next_weight) << "Stem weight was not updated";
   if (!dump.empty()) {
     SaveFloatState(*model, dump / "after");
@@ -153,7 +233,7 @@ int main(int argc, char **argv) {
   {
     const infini_train::autograd::NoGradGuard no_grad;
     const auto eval_logits = (*model)({input})[0];
-    CHECK(IsFinite(eval_logits));
+    CHECK(eval_logits->GetDevice() == device && IsFinite(*eval_logits));
     if (!dump.empty()) {
       eval_logits->SaveAsNpy((dump / "eval_logits.npy").string());
     }
@@ -161,9 +241,9 @@ int main(int argc, char **argv) {
   const auto count = model->StateDict().at(
       arch == "resnet18" ? "bn1.num_batches_tracked"
                          : "features.1.num_batches_tracked");
-  CHECK_EQ(*static_cast<const int64_t *>(count->DataPtr()), 1);
-  std::cout << "CPU " << arch << " smoke: batch=" << kBatchSize
-            << ", loss=" << *static_cast<const float *>(loss->DataPtr())
+  CHECK_EQ(*static_cast<const int64_t *>(Host(*count).DataPtr()), 1);
+  std::cout << backend << " " << arch << " smoke: batch=" << kBatchSize
+            << ", loss=" << *static_cast<const float *>(Host(*loss).DataPtr())
             << ", first stem weight " << first_weight << " -> " << next_weight
             << ", named parameter tensors=" << model->NamedParameters().size()
             << ", bn1 training batches=1\n";

@@ -1,4 +1,4 @@
-"""Compare the CPU smoke step with an independently constructed PyTorch model."""
+"""Compare the CIFAR-10 smoke step with an independently constructed PyTorch model."""
 
 import argparse
 from pathlib import Path

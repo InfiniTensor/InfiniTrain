@@ -2,6 +2,7 @@
 
 #include <memory>
 #include <tuple>
+#include <vector>
 
 #include "glog/logging.h"
 
@@ -12,50 +13,156 @@
 #include "infini_train/include/tensor.h"
 
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
+#include "infini_train/src/kernels/cuda/vision_common.cuh"
 
 namespace infini_train::kernels::cuda {
-// Contract (identical to torch.nn.BatchNorm2d):
-//   input        [N, C, H, W]
-//   weight       [C] or nullptr (affine = false)
-//   bias         [C] or nullptr
-//   running_mean [C] or nullptr (track_running_stats = false)
-//   running_var  [C] or nullptr
-// Output: {output [N, C, H, W], save_mean [C], save_invstd [C]}
-//
-// While training, the kernel normalizes with the current batch statistics,
-// writes the updated running statistics back into running_mean / running_var
-// in place, and returns the statistics used for the forward pass so that the
-// backward pass does not recompute them. While evaluating, it reads the running
-// statistics and leaves them untouched.
-//
-// Statistical detail to get right: normalization uses the biased variance
-// (divide by N), while the running variance update uses the unbiased variance
-// (divide by N - 1), exactly like PyTorch.
-std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
-           std::shared_ptr<Tensor>>
-BatchNorm2dForward(const std::shared_ptr<Tensor> &input,
-                   const std::shared_ptr<Tensor> &weight,
-                   const std::shared_ptr<Tensor> &bias,
-                   const std::shared_ptr<Tensor> &running_mean,
-                   const std::shared_ptr<Tensor> &running_var, bool training,
-                   float momentum, float eps) {
-  LOG(FATAL) << "BatchNorm2dForward: CUDA kernel is not implemented yet";
-  return {};
+namespace {
+using namespace vision;
+using Triple = std::tuple<TensorPtr, TensorPtr, TensorPtr>;
+using Dims = std::vector<int64_t>;
+
+__device__ int64_t Offset(int64_t i, int64_t c, int64_t channels, int64_t hw) {
+  return ((i / hw) * channels + c) * hw + i % hw;
 }
 
-// Returns {grad_input, grad_weight, grad_bias}; grad_weight / grad_bias are
-// nullptr when affine is disabled.
-std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
-           std::shared_ptr<Tensor>>
-BatchNorm2dBackward(const std::shared_ptr<Tensor> &grad_output,
-                    const std::shared_ptr<Tensor> &input,
-                    const std::shared_ptr<Tensor> &weight,
-                    const std::shared_ptr<Tensor> &bias,
-                    const std::shared_ptr<Tensor> &save_mean,
-                    const std::shared_ptr<Tensor> &save_invstd, bool training,
-                    float eps) {
-  LOG(FATAL) << "BatchNorm2dBackward: CUDA kernel is not implemented yet";
-  return {};
+__global__ void NormForward(const float *x, const float *weight,
+                            const float *bias, float *running_mean,
+                            float *running_var, float *y, float *mean,
+                            float *inv, int64_t channels, int64_t hw, int64_t n,
+                            bool training, float momentum, float eps) {
+  __shared__ float scratch[kThreads];
+  const int64_t c = blockIdx.x;
+  float m, v;
+  if (training) {
+    float sum = 0;
+    for (int64_t i = threadIdx.x; i < n; i += blockDim.x)
+      sum += x[Offset(i, c, channels, hw)];
+    m = Sum(sum, scratch) / static_cast<float>(n);
+    sum = 0;
+    for (int64_t i = threadIdx.x; i < n; i += blockDim.x) {
+      const float delta = x[Offset(i, c, channels, hw)] - m;
+      sum = fmaf(delta, delta, sum);
+    }
+    const float square = Sum(sum, scratch);
+    v = square / static_cast<float>(n);
+    if (running_mean && !threadIdx.x) {
+      running_mean[c] = (1.0f - momentum) * running_mean[c] + momentum * m;
+      running_var[c] = (1.0f - momentum) * running_var[c] +
+                       momentum * (square / static_cast<float>(n - 1));
+    }
+  } else {
+    m = running_mean[c];
+    v = running_var[c];
+  }
+  const float r = rsqrtf(v + eps);
+  if (!threadIdx.x) {
+    mean[c] = m;
+    inv[c] = r;
+  }
+  const float w = weight ? weight[c] : 1.0f, b = bias ? bias[c] : 0.0f;
+  for (int64_t i = threadIdx.x; i < n; i += blockDim.x) {
+    const auto j = Offset(i, c, channels, hw);
+    y[j] = ((x[j] - m) * r) * w + b;
+  }
+}
+
+__global__ void NormBackward(const float *dy, const float *x,
+                             const float *weight, const float *mean,
+                             const float *inv, float *dx, float *dw, float *db,
+                             int64_t channels, int64_t hw, int64_t n,
+                             bool training) {
+  __shared__ float scratch[kThreads];
+  const int64_t c = blockIdx.x;
+  const float m = mean[c], r = inv[c];
+  float ds = 0, gs = 0;
+  for (int64_t i = threadIdx.x; i < n; i += blockDim.x) {
+    const auto j = Offset(i, c, channels, hw);
+    ds += dy[j];
+    gs = fmaf(dy[j], (x[j] - m) * r, gs);
+  }
+  ds = Sum(ds, scratch);
+  gs = Sum(gs, scratch);
+  if (!threadIdx.x && dw) {
+    dw[c] = gs;
+    db[c] = ds;
+  }
+  const float factor = r * (weight ? weight[c] : 1.0f);
+  const float ds_mean = ds / static_cast<float>(n);
+  const float gs_mean = gs / static_cast<float>(n);
+  for (int64_t i = threadIdx.x; i < n; i += blockDim.x) {
+    const auto j = Offset(i, c, channels, hw);
+    dx[j] = factor *
+            (training ? dy[j] - ds_mean - ((x[j] - m) * r) * gs_mean : dy[j]);
+  }
+}
+void Channel(const TensorPtr &x, Device d, int64_t c) {
+  if (x) {
+    Check(x, d, 1);
+    CHECK_EQ(x->Dims()[0], c);
+  }
+}
+}  // namespace
+
+Triple BatchNorm2dForward(const TensorPtr &x, const TensorPtr &weight,
+                          const TensorPtr &bias, const TensorPtr &running_mean,
+                          const TensorPtr &running_var, bool training,
+                          float momentum, float eps) {
+  CHECK(x);
+  const auto d = x->GetDevice();
+  Check(x, d, 4);
+  const auto &a = x->Dims();
+  const auto c = a[1], hw = a[2] * a[3], n = a[0] * hw;
+  CHECK_EQ(bool(weight), bool(bias));
+  CHECK_EQ(bool(running_mean), bool(running_var));
+  if (training) {
+    CHECK_GT(n, 1);
+  } else {
+    CHECK(running_mean);
+  }
+  Channel(weight, d, c);
+  Channel(bias, d, c);
+  Channel(running_mean, d, c);
+  Channel(running_var, d, c);
+  core::DeviceGuard guard(d);
+  auto y = std::make_shared<Tensor>(a, DataType::kFLOAT32, d);
+  auto mean = std::make_shared<Tensor>(Dims{c}, DataType::kFLOAT32, d);
+  auto inv = std::make_shared<Tensor>(Dims{c}, DataType::kFLOAT32, d);
+  NormForward<<<c, kThreads, 0, Stream(d)>>>(
+      Data(x), Data(weight), Data(bias), Data(running_mean), Data(running_var),
+      Data(y), Data(mean), Data(inv), c, hw, n, training, momentum, eps);
+  CheckLaunch();
+  return {y, mean, inv};
+}
+
+Triple BatchNorm2dBackward(const TensorPtr &dy, const TensorPtr &x,
+                           const TensorPtr &weight, const TensorPtr &bias,
+                           const TensorPtr &mean, const TensorPtr &inv,
+                           bool training, float /*eps*/) {
+  CHECK(x);
+  const auto d = x->GetDevice();
+  Check(x, d, 4);
+  Check(dy, d, 4);
+  const auto &a = x->Dims();
+  CHECK(dy->Dims() == a);
+  const auto c = a[1], hw = a[2] * a[3], n = a[0] * hw;
+  CHECK(mean && inv);
+  CHECK_EQ(bool(weight), bool(bias));
+  Channel(weight, d, c);
+  Channel(bias, d, c);
+  Channel(mean, d, c);
+  Channel(inv, d, c);
+  core::DeviceGuard guard(d);
+  auto dx = std::make_shared<Tensor>(a, DataType::kFLOAT32, d);
+  TensorPtr dw, db;
+  if (weight) {
+    dw = std::make_shared<Tensor>(Dims{c}, DataType::kFLOAT32, d);
+    db = std::make_shared<Tensor>(Dims{c}, DataType::kFLOAT32, d);
+  }
+  NormBackward<<<c, kThreads, 0, Stream(d)>>>(
+      Data(dy), Data(x), Data(weight), Data(mean), Data(inv), Data(dx),
+      Data(dw), Data(db), c, hw, n, training);
+  CheckLaunch();
+  return {dx, dw, db};
 }
 
 __global__ void IncrementNumBatchesTrackedKernel(int64_t *value) {

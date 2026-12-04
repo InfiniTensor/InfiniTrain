@@ -109,3 +109,45 @@ cross-entropy loss and plain SGD. Timing includes gradient reset, forward,
 backward and parameter update; it excludes input preparation, data loading,
 evaluation and checkpoints. The result is a training-step benchmark, not a
 CIFAR-10 epoch time or a leaderboard score.
+
+## RTX 5090: single-GPU correctness gate
+
+This CUDA path is a correctness baseline for contiguous NCHW FP32, not a claim
+about cuDNN-relative throughput. CUDA execution and 20-epoch accuracy must be
+measured on the target GPU. The smoke runner checks that model tensors, logits,
+loss, and gradients are on CUDA. It also checks overlapping max and adaptive
+average pools, then compares the two models' train/eval logits, loss, all
+parameter gradients and SGD updates, and BN statistics against PyTorch CPU.
+The same tolerances used on CPU are used here; retain the logs if a check fails.
+It deliberately stops at the first failing stage.
+
+On a Linux instance with an RTX 5090, NVIDIA driver, CUDA Toolkit 12.8 or
+newer, initialized Git submodules, Python 3, NumPy and PyTorch:
+
+```sh
+nvidia-smi
+nvcc --version
+cmake -S . -B build-5090 -DUSE_CUDA=ON -DUSE_NCCL=OFF \
+  -DCMAKE_CUDA_ARCHITECTURES=120 -DCMAKE_BUILD_TYPE=Release
+cmake --build build-5090 --parallel 6 --target cifar10_resnet18_smoke cifar10_resnet18_cpu
+bash example/cifar10/run_cuda_smoke.sh build-5090 /data/vision-cuda-smoke
+```
+
+Once the smoke checks pass, use the existing training binary (legacy name;
+`--device=cuda` explicitly selects the GPU). First verify a bounded run with
+the real dataset, at the intended batch size:
+
+```sh
+for arch in resnet18 mobilenetv2; do
+  ./build-5090/cifar10_resnet18_cpu --device=cuda --arch="$arch" \
+    --dataset=/data/cifar-10-batches-bin --batch_size=128 \
+    --train_steps=2 --eval_batches=2
+done
+```
+
+For the default augmentation and standard 50,000-example training split, the
+loader includes the last partial batch: 391 steps per epoch, or 7,820 for 20
+epochs. Run each model separately with `--train_steps=7820 --eval_batches=79`
+for a full test split evaluation; record the exact training flags, final
+accuracy and images/sec. The smoke check is not the 20-epoch result. This entry
+point is single-device only; DDP requires separate testing.

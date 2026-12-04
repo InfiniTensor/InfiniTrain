@@ -18,7 +18,9 @@
 #include "glog/logging.h"
 
 #include "infini_train/include/autograd/grad_mode.h"
+#include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/dataloader.h"
+#include "infini_train/include/device.h"
 #include "infini_train/include/lr_scheduler.h"
 #include "infini_train/include/nn/init.h"
 #include "infini_train/include/nn/modules/loss.h"
@@ -33,7 +35,8 @@
 
 DEFINE_string(arch, "resnet18", "Architecture: resnet18 or mobilenetv2");
 DEFINE_string(dataset, "", "Path to the extracted cifar-10-batches-bin");
-DEFINE_int32(batch_size, 8, "CPU mini-batch size");
+DEFINE_int32(batch_size, 8, "Mini-batch size");
+DEFINE_string(device, "cpu", "Training backend: cpu or cuda (device 0)");
 DEFINE_int32(train_steps, 16, "Training steps to run in this invocation");
 DEFINE_int32(eval_batches, 16, "Number of held-out batches per evaluation");
 DEFINE_double(lr, 0.01, "Initial SGD learning rate");
@@ -47,6 +50,7 @@ DEFINE_uint32(seed, 2026,
               "Seed for weight initialization, shuffle, augmentation");
 
 namespace {
+using infini_train::Device;
 using infini_train::Tensor;
 using infini_train::example::cifar10::CifarResNet18;
 namespace nn = infini_train::nn;
@@ -56,6 +60,20 @@ std::shared_ptr<Tensor> AsNchw(const std::shared_ptr<Tensor> &batch) {
   CHECK_EQ(batch->Dims().size(), 2);
   CHECK_EQ(batch->Dims()[1], 3 * 32 * 32);
   return batch->View({batch->Dims()[0], 3, 32, 32});
+}
+
+std::shared_ptr<Tensor> On(const std::shared_ptr<Tensor> &source,
+                           Device device) {
+  if (source->GetDevice() == device) return source;
+  auto out = std::make_shared<Tensor>(source->Dims(), source->Dtype(), device);
+  out->CopyFrom(*source);
+  return out;
+}
+
+void Sync(Device device) {
+  if (device.IsCUDA())
+    infini_train::core::GetDeviceGuardImpl(device.type())
+        ->SynchronizeDevice(device);
 }
 
 void SeedWeights(nn::Module *model, uint32_t seed) {
@@ -82,7 +100,8 @@ struct Metrics {
 };
 
 Metrics Eval(nn::Module *model, nn::CrossEntropyLoss *loss_fn,
-             const infini_train::DataLoader &loader, int max_batches) {
+             const infini_train::DataLoader &loader, int max_batches,
+             Device device) {
   model->Eval();
   const infini_train::autograd::NoGradGuard no_grad;
   Metrics result;
@@ -90,12 +109,18 @@ Metrics Eval(nn::Module *model, nn::CrossEntropyLoss *loss_fn,
   for (auto it = loader.begin(); it != loader.end() && batches < max_batches;
        ++it, ++batches) {
     const auto [batch, labels] = *it;
-    const auto logits = (*model)({AsNchw(batch)})[0];
-    const auto loss = (*loss_fn)({logits, labels})[0];
-    const float value = *static_cast<const float *>(loss->DataPtr());
+    const auto x = On(AsNchw(batch), device);
+    const auto target = On(labels, device);
+    const auto logits = (*model)({x})[0];
+    CHECK(logits->GetDevice() == device);
+    const auto loss = (*loss_fn)({logits, target})[0];
+    const auto host_loss = On(loss, Device());
+    const auto host_logits = On(logits, Device());
+    Sync(device);
+    const float value = *static_cast<const float *>(host_loss->DataPtr());
     CHECK(std::isfinite(value));
     const auto n = logits->Dims()[0];
-    const auto *scores = static_cast<const float *>(logits->DataPtr());
+    const auto *scores = static_cast<const float *>(host_logits->DataPtr());
     const auto *targets = static_cast<const int64_t *>(labels->DataPtr());
     for (int64_t i = 0; i < n; ++i) {
       const auto *row = scores + i * 10;
@@ -120,6 +145,12 @@ int main(int argc, char **argv) {
   gflags::ParseCommandLineFlags(&argc, &argv, true);
   google::InitGoogleLogging(argv[0]);
   CHECK(FLAGS_arch == "resnet18" || FLAGS_arch == "mobilenetv2");
+  CHECK(FLAGS_device == "cpu" || FLAGS_device == "cuda");
+#ifndef USE_CUDA
+  CHECK_NE(FLAGS_device, "cuda") << "Build with USE_CUDA=ON first";
+#endif
+  const Device device =
+      FLAGS_device == "cuda" ? Device(Device::DeviceType::kCUDA, 0) : Device();
   CHECK(!FLAGS_dataset.empty()) << "Pass --dataset=cifar-10-batches-bin";
   CHECK_GT(FLAGS_batch_size, 0);
   CHECK_GT(FLAGS_train_steps, 0);
@@ -155,6 +186,9 @@ int main(int argc, char **argv) {
   else
     model =
         std::make_shared<infini_train::example::cifar10::CifarMobileNetV2>();
+  if (FLAGS_resume_checkpoint.empty()) SeedWeights(model.get(), FLAGS_seed);
+  model->To(device);
+  Sync(device);
   auto optimizer = std::make_shared<infini_train::optimizers::SGD>(
       model->NamedParameters(), config.base_lr, config.momentum,
       config.weight_decay);
@@ -164,12 +198,11 @@ int main(int argc, char **argv) {
        .lr = config.base_lr,
        .lr_decay_iters = std::max<int64_t>(config.schedule_steps, 1)});
   int64_t step = 0;
-  if (FLAGS_resume_checkpoint.empty()) {
-    SeedWeights(model.get(), FLAGS_seed);
-  } else {
+  if (!FLAGS_resume_checkpoint.empty()) {
     step = infini_train::example::cifar10::LoadTrainingCheckpoint(
         FLAGS_resume_checkpoint, model.get(), optimizer.get(), scheduler.get(),
         config);
+    Sync(device);
   }
   CHECK_LE(step, std::numeric_limits<int64_t>::max() - FLAGS_train_steps);
   const int64_t end_step = step + FLAGS_train_steps;
@@ -181,8 +214,9 @@ int main(int argc, char **argv) {
             << " weight_decay=" << FLAGS_weight_decay
             << " schedule_steps=" << FLAGS_schedule_steps
             << " seed=" << FLAGS_seed << " start_step=" << step << '\n';
-  PrintEval("before",
-            Eval(model.get(), &loss_fn, test_loader, FLAGS_eval_batches));
+  std::cout << "device=" << FLAGS_device << '\n';
+  PrintEval("before", Eval(model.get(), &loss_fn, test_loader,
+                           FLAGS_eval_batches, device));
   using Clock = std::chrono::steady_clock;
   const auto begin = Clock::now();
   int64_t trained = 0;
@@ -207,13 +241,18 @@ int main(int argc, char **argv) {
       }
       const float lr = optimizer->learning_rate();
       optimizer->ZeroGrad();
-      const auto logits = (*model)({AsNchw(batch)})[0];
-      const auto loss = loss_fn({logits, target})[0];
-      const float value = *static_cast<const float *>(loss->DataPtr());
-      CHECK(std::isfinite(value)) << "Non-finite loss at step " << step;
+      const auto x = On(AsNchw(batch), device);
+      const auto labels = On(target, device);
+      const auto logits = (*model)({x})[0];
+      CHECK(logits->GetDevice() == device);
+      const auto loss = loss_fn({logits, labels})[0];
       loss->Backward();
       optimizer->Step();
       scheduler->Step();
+      const auto host_loss = On(loss, Device());
+      Sync(device);
+      const float value = *static_cast<const float *>(host_loss->DataPtr());
+      CHECK(std::isfinite(value)) << "Non-finite loss at step " << step;
       trained += sample_count;
       std::cout << "step=" << ++step << " epoch=" << epoch
                 << " sample_order_hash=" << order_hash << " lr=" << lr
@@ -229,6 +268,6 @@ int main(int argc, char **argv) {
         FLAGS_save_checkpoint, *model, *optimizer, *scheduler, config, step);
     std::cout << "checkpoint_saved_at_step=" << step << '\n';
   }
-  PrintEval("after",
-            Eval(model.get(), &loss_fn, test_loader, FLAGS_eval_batches));
+  PrintEval("after", Eval(model.get(), &loss_fn, test_loader,
+                          FLAGS_eval_batches, device));
 }
