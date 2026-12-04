@@ -1815,49 +1815,44 @@ std::shared_ptr<Tensor> Conv2dForward(const std::shared_ptr<Tensor> &input,
           [=]<typename T>() {
             const auto *in_ptr = static_cast<const T *>(input->DataPtr());
             const auto *w_ptr = static_cast<const T *>(weight->DataPtr());
-            const auto *b_ptr =
-                bias != nullptr ? static_cast<const T *>(bias->DataPtr())
-                                : nullptr;
+            const T *b_ptr = nullptr;
+            if (bias != nullptr) {
+              b_ptr = static_cast<const T *>(bias->DataPtr());
+            }
             auto *out_ptr = static_cast<T *>(output->DataPtr());
             if (out_h <= 4 && out_w <= 4) {
               constexpr int kTile = 4;
               constexpr int kPlanes = 16;
               const dim3 block(kTile * kTile, kPlanes);
-              const dim3 grid(
-                  static_cast<unsigned int>((total_planes + kPlanes - 1) /
-                                            kPlanes));
+              const int64_t blocks = (total_planes + kPlanes - 1) / kPlanes;
+              const dim3 grid(static_cast<unsigned int>(blocks));
               if (stride_h == 1) {
                 Depthwise3x3ForwardSmallTiledKernel<T, 1, kTile, kPlanes>
-                    <<<grid, block, 0, cuda_stream>>>(in_ptr, w_ptr, b_ptr,
-                                                      out_ptr, total_planes,
-                                                      out_c, in_h, in_w, out_h,
-                                                      out_w);
+                    <<<grid, block, 0, cuda_stream>>>(
+                        in_ptr, w_ptr, b_ptr, out_ptr, total_planes, out_c,
+                        in_h, in_w, out_h, out_w);
               } else {
                 Depthwise3x3ForwardSmallTiledKernel<T, 2, kTile, kPlanes>
-                    <<<grid, block, 0, cuda_stream>>>(in_ptr, w_ptr, b_ptr,
-                                                      out_ptr, total_planes,
-                                                      out_c, in_h, in_w, out_h,
-                                                      out_w);
+                    <<<grid, block, 0, cuda_stream>>>(
+                        in_ptr, w_ptr, b_ptr, out_ptr, total_planes, out_c,
+                        in_h, in_w, out_h, out_w);
               }
             } else if (out_h <= 8 && out_w <= 8) {
               constexpr int kTile = 8;
               constexpr int kPlanes = 4;
               const dim3 block(kTile * kTile, kPlanes);
-              const dim3 grid(
-                  static_cast<unsigned int>((total_planes + kPlanes - 1) /
-                                            kPlanes));
+              const int64_t blocks = (total_planes + kPlanes - 1) / kPlanes;
+              const dim3 grid(static_cast<unsigned int>(blocks));
               if (stride_h == 1) {
                 Depthwise3x3ForwardSmallTiledKernel<T, 1, kTile, kPlanes>
-                    <<<grid, block, 0, cuda_stream>>>(in_ptr, w_ptr, b_ptr,
-                                                      out_ptr, total_planes,
-                                                      out_c, in_h, in_w, out_h,
-                                                      out_w);
+                    <<<grid, block, 0, cuda_stream>>>(
+                        in_ptr, w_ptr, b_ptr, out_ptr, total_planes, out_c,
+                        in_h, in_w, out_h, out_w);
               } else {
                 Depthwise3x3ForwardSmallTiledKernel<T, 2, kTile, kPlanes>
-                    <<<grid, block, 0, cuda_stream>>>(in_ptr, w_ptr, b_ptr,
-                                                      out_ptr, total_planes,
-                                                      out_c, in_h, in_w, out_h,
-                                                      out_w);
+                    <<<grid, block, 0, cuda_stream>>>(
+                        in_ptr, w_ptr, b_ptr, out_ptr, total_planes, out_c,
+                        in_h, in_w, out_h, out_w);
               }
             } else {
               constexpr int kTile = 16;
@@ -2404,9 +2399,8 @@ std::shared_ptr<Tensor> Conv2dBackwardInput(
               constexpr int kTile = 4;
               constexpr int kPlanes = 16;
               const dim3 block(kTile * kTile, kPlanes);
-              const dim3 grid(
-                  static_cast<unsigned int>((total_planes + kPlanes - 1) /
-                                            kPlanes));
+              const int64_t blocks = (total_planes + kPlanes - 1) / kPlanes;
+              const dim3 grid(static_cast<unsigned int>(blocks));
               Depthwise3x3S1BackwardInputSmallTiledKernel<T, kTile, kPlanes>
                   <<<grid, block, 0, cuda_stream>>>(
                       w_ptr, dy_ptr, dx_ptr, total_planes, in_c, in_h, in_w);
@@ -2414,9 +2408,8 @@ std::shared_ptr<Tensor> Conv2dBackwardInput(
               constexpr int kTile = 8;
               constexpr int kPlanes = 4;
               const dim3 block(kTile * kTile, kPlanes);
-              const dim3 grid(
-                  static_cast<unsigned int>((total_planes + kPlanes - 1) /
-                                            kPlanes));
+              const int64_t blocks = (total_planes + kPlanes - 1) / kPlanes;
+              const dim3 grid(static_cast<unsigned int>(blocks));
               Depthwise3x3S1BackwardInputSmallTiledKernel<T, kTile, kPlanes>
                   <<<grid, block, 0, cuda_stream>>>(
                       w_ptr, dy_ptr, dx_ptr, total_planes, in_c, in_h, in_w);
@@ -2454,10 +2447,8 @@ std::shared_ptr<Tensor> Conv2dBackwardInput(
               constexpr int kTile = 8;
               constexpr int kPlanes = 4;
               const dim3 block(kTile * kTile, kPlanes);
-              const dim3 grid(
-                  static_cast<unsigned int>((total_planes + kPlanes - 1) /
-                                            kPlanes),
-                  1U, 1U);
+              const int64_t blocks = (total_planes + kPlanes - 1) / kPlanes;
+              const dim3 grid(static_cast<unsigned int>(blocks), 1U, 1U);
               Depthwise3x3S2BackwardInputTiledKernel<T, kTile, kPlanes>
                   <<<grid, block, 0, cuda_stream>>>(w_ptr, dy_ptr, dx_ptr,
                                                     total_planes, in_c, in_h,
