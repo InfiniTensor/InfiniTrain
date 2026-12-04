@@ -151,3 +151,73 @@ epochs. Run each model separately with `--train_steps=7820 --eval_batches=79`
 for a full test split evaluation; record the exact training flags, final
 accuracy and images/sec. The smoke check is not the 20-epoch result. This entry
 point is single-device only; DDP requires separate testing.
+
+## Unified correctness, performance and observability
+
+Build the three entry points from the same checkout. On the 5090, the timing
+build must use CUDA Toolkit 12.8+, `sm_120`, Release, and `PROFILE_MODE=OFF`.
+Use the same Python environment for PyTorch and the validation program.
+
+```sh
+cmake -S . -B build-5090 -DUSE_CUDA=ON -DUSE_NCCL=OFF \
+  -DCMAKE_CUDA_ARCHITECTURES=120 -DCMAKE_BUILD_TYPE=Release -DPROFILE_MODE=OFF
+cmake --build build-5090 --parallel 6 --target \
+  cifar10_resnet18_smoke cifar10_resnet18_cpu cifar10_vision_perf
+
+# Gate 1: both training models and four convolution shapes against PyTorch.
+python3 example/cifar10/vision_validation.py correctness \
+  --build build-5090 --out /data/vision-correctness
+
+# Gate 2: pilot first. Add --dataset to collect a separate real-data result.
+python3 example/cifar10/vision_validation.py performance \
+  --build build-5090 --out /data/vision-perf-pilot --batch 128 \
+  --scopes resident conv --models resnet18 --convs dense --pairs 2 --samples 4
+
+# Gate 3: synchronized phases + independent PyTorch trace; optional Nsight Systems.
+python3 example/cifar10/vision_validation.py diagnose \
+  --build build-5090 --out /data/vision-diagnose --batch 128 \
+  --scopes transfer --models mobilenetv2 --warmup 2 --samples 2 --nsys
+```
+
+Remove the pilot filters to include both models, three timing scopes and four
+operator shapes, with four independently launched AB/BA pairs by default.
+For repeatable scores, give the run exclusive use of one GPU (use `--gpu` with
+the index or UUID if necessary). Do not condition the test set after seeing
+the first performance numbers. `--cudnn-tune` lets PyTorch select a fastest
+cuDNN algorithm during warmup; record that setting when comparing reports.
+The selected PyTorch convolution backend is recorded when available. **That is
+a PyTorch/cuDNN-dispatch comparison, not a standalone cuDNN reference or an
+assertion of the official contest threshold.** The latter needs the organizer's
+shapes, execution boundaries and agreed baseline.
+
+- **resident**: FP32 NCHW inputs on the selected device, forward/loss,
+  backward, plain SGD. Internal backend copies/synchronizations still count.
+- **transfer**: same synthetic step with pageable H2D input/target copies and
+  scalar D2H loss readout; no data decoding/augmentation.
+- **conv**: fixed dense, pointwise, grouped and depthwise shapes, forward plus
+  input and weight gradients, no SGD or bias. A separate untimed correctness
+  path verifies outputs and gradients with the independent CPU oracle.
+- **real training**: optional `--dataset /path/to/cifar-10-batches-bin` in
+  performance mode runs the InfiniTrain trainer with real preprocessing,
+  transfers and logging, but has **no paired PyTorch baseline**. It records
+  sample count, elapsed training-loop time, images/s, and post-run accuracy.
+  Defaults are only a pilot; set `--real-steps` and `--real-eval-batches`
+  explicitly for a full run.
+
+Each new result directory contains `manifest.json` (Git revision and dirty
+state, executable fingerprints, environment, device and toolchain),
+`commands.jsonl`, `raw/`, and, where applicable, `samples.csv`, `runs.json`,
+`performance.json`, `real_training.json` or `diagnostic.json`. The performance
+summary includes P50/P95, throughput and the median of separately timed paired
+ratios. The per-backend memory figures are allocator-specific high-water marks,
+not interchangeable measures of total process VRAM. Phase timing serializes
+boundaries deliberately and **must not** be used as the formal score.
+`--nsys` uses [Nsight Systems](https://docs.nvidia.com/nsight-systems/UserGuide/)
+for separate CUDA/cuDNN traces and GPU kernel/transfer CSV summaries.
+
+For InfiniTrain dispatch names, build a **separate** `build-5090-profile` with
+the same CUDA options and `-DPROFILE_MODE=ON`, target `cifar10_vision_perf`.
+Add `--profile-build build-5090-profile` to the diagnostic command. The
+profiling binary writes per-dispatch host/device times and rejects entry into
+unprofiled benchmarking; the regular binary still produces the diagnostic
+phase table. Traces can be collected without altering production calls.

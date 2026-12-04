@@ -297,6 +297,13 @@ add_executable(cifar10_benchmark_cpu
 )
 link_infini_train_exe(cifar10_benchmark_cpu)
 
+add_executable(cifar10_vision_perf
+  example/cifar10/vision_perf.cc
+  example/cifar10/mobilenetv2.cc
+  example/cifar10/resnet18.cc
+)
+link_infini_train_exe(cifar10_vision_perf)
+
 add_executable(gpt2
   example/gpt2/main.cc
   example/common/tiny_shakespeare_dataset.cc
