@@ -700,6 +700,9 @@ std::vector<std::shared_ptr<Tensor>> Contiguous::Forward(
   if (input->IsContiguous()) {
     return {std::make_shared<Tensor>(input->Impl(), false)};
   }
+  if (auto on_dev = TryMaterializeContiguousOnDevice(*input)) {
+    return {on_dev};
+  }
   auto output = std::make_shared<Tensor>(input->Dims(), input->Dtype(),
                                          input->GetDevice());
   output->CopyFrom(input);

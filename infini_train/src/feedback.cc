@@ -1,5 +1,6 @@
 #include "infini_train/include/feedback.h"
 
+#include <atomic>
 #include <cstdlib>
 #include <fstream>
 #include <iomanip>
@@ -45,7 +46,19 @@ std::string DeviceTypeToString(Device::DeviceType type) {
   return "unknown";
 }
 
+std::atomic<bool> &FeedbackManagerAliveFlag() {
+  static std::atomic<bool> alive{false};
+  return alive;
+}
+
+struct FeedbackLifetimeGuard {
+  ~FeedbackLifetimeGuard() { FeedbackManagerAliveFlag().store(false); }
+};
+
 void DumpFeedbackReportOnExit() {
+  if (!FeedbackManagerAliveFlag().load()) {
+    return;
+  }
   const char *report_path = std::getenv("INFINITRAIN_FEEDBACK_REPORT_PATH");
   if (report_path != nullptr && report_path[0] != '\0') {
     FeedbackManager::Instance().ReportToFile(report_path);
@@ -106,12 +119,18 @@ FeedbackManager::FeedbackManager() {
   const char *legacy_env = std::getenv("INFINITRAIN_FORCE_LEGACY_VIEW");
   force_legacy_fallback_ =
       legacy_env != nullptr && std::string(legacy_env) == "1";
-
-  std::atexit(DumpFeedbackReportOnExit);
 }
 
 FeedbackManager &FeedbackManager::Instance() {
   static FeedbackManager instance;
+  static FeedbackLifetimeGuard lifetime_guard;
+  static const bool registered = []() {
+    FeedbackManagerAliveFlag().store(true);
+    std::atexit(DumpFeedbackReportOnExit);
+    return true;
+  }();
+  (void)registered;
+  (void)lifetime_guard;
   return instance;
 }
 
@@ -286,8 +305,8 @@ std::vector<FeedbackAggregateEntry> FeedbackManager::GetSummary() const {
   std::lock_guard<std::mutex> lock(mutex_);
   std::vector<FeedbackAggregateEntry> result;
   result.reserve(aggregates_.size());
-  for (const auto &[_, entry] : aggregates_) {
-    result.push_back(entry);
+  for (const auto &kv : aggregates_) {
+    result.push_back(kv.second);
   }
   return result;
 }
@@ -341,12 +360,13 @@ std::string FeedbackManager::FormatReport() const {
 void FeedbackManager::Report(std::ostream &os) const { os << FormatReport(); }
 
 void FeedbackManager::ReportToFile(const std::string &file_path) const {
+  const std::string report = FormatReport();
   std::ofstream ofs(file_path);
   if (!ofs) {
     LOG(ERROR) << "Failed to open feedback report file: " << file_path;
     return;
   }
-  Report(ofs);
+  ofs << report;
 }
 
 void FeedbackManager::Reset() {

@@ -1,6 +1,7 @@
 #include "infini_train/include/autograd/matmul.h"
 
 #include <numeric>
+#include <optional>
 #include <ostream>
 
 #include "glog/logging.h"
@@ -125,6 +126,16 @@ std::vector<std::shared_ptr<Tensor>> Matmul::Backward(
 
   std::shared_ptr<Tensor> grad_input = nullptr;
   std::shared_ptr<Tensor> grad_other = nullptr;
+  std::shared_ptr<Tensor> cached_g_prom = nullptr;
+  std::optional<DataType> cached_g_dtype;
+  auto promote_grad_once = [&](DataType target_dtype) {
+    if (cached_g_prom && cached_g_dtype == target_dtype) {
+      return cached_g_prom;
+    }
+    cached_g_prom = PromoteDtypeIfNeeded(grad_output, target_dtype);
+    cached_g_dtype = target_dtype;
+    return cached_g_prom;
+  };
 
   if (need_grad_input1) {
     CHECK(input2 != nullptr) << "input2 not saved but need_grad_input1 is true";
@@ -153,7 +164,7 @@ std::vector<std::shared_ptr<Tensor>> Matmul::Backward(
       const auto output_dtype = (compute_dtype == DataType::kBFLOAT16)
                                     ? DataType::kFLOAT32
                                     : compute_dtype;
-      auto g_prom = PromoteDtypeIfNeeded(grad_output, compute_dtype);
+      auto g_prom = promote_grad_once(compute_dtype);
       core::GemmMatrixLayout g_layout, other_layout;
       auto prep_g = core::PrepareGemmOperand(g_prom, /*allow_batched=*/true, 0,
                                              "MatmulBackwardInput",
@@ -200,7 +211,7 @@ std::vector<std::shared_ptr<Tensor>> Matmul::Backward(
       const auto output_dtype = (compute_dtype == DataType::kBFLOAT16)
                                     ? DataType::kFLOAT32
                                     : compute_dtype;
-      auto g_prom = PromoteDtypeIfNeeded(grad_output, compute_dtype);
+      auto g_prom = promote_grad_once(compute_dtype);
       core::GemmMatrixLayout in_layout, g_layout;
       auto prep_in = core::PrepareGemmOperand(
           input1, /*allow_batched=*/true, 0, "MatmulBackwardOther", "input1",

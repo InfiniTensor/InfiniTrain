@@ -135,6 +135,17 @@ void CopySameDeviceStrided(const Tensor &src, Tensor *dst) {
   }
 
   // Fallback for PrivateUse1 backends without a registered StridedCopy kernel.
+  if (dst->IsContiguous()) {
+    if (auto materialized = TryMaterializeContiguousOnDevice(src)) {
+      core::DeviceGuard guard(dev);
+      auto *impl = core::GetDeviceGuardImpl(dev.type());
+      impl->MemcpyAsync(dst->DataPtr(), materialized->DataPtr(),
+                        dst->SizeInBytes(), core::MemcpyKind::kD2D,
+                        impl->GetStream(dev));
+      return;
+    }
+  }
+
   // Fast path: when trailing dims are contiguous in both src and dst and there
   // are few outer chunks, copy chunks directly on device via MemcpyAsync(kD2D).
   const auto &dims = src.Dims();
@@ -793,6 +804,165 @@ std::shared_ptr<Tensor> Tensor::Contiguous() {
   }
   return std::make_shared<autograd::Contiguous>()->Apply(
       {shared_from_this()})[0];
+}
+
+std::shared_ptr<Tensor> TryMaterializeContiguousOnDevice(const Tensor &src) {
+  const Device dev = src.GetDevice();
+  if (dev.type() != Device::DeviceType::kPrivateUse1 || src.IsContiguous() ||
+      src.NumElements() == 0 || src.StorageOffset() < 0) {
+    return nullptr;
+  }
+  if (!Dispatcher::Instance().HasKernel(
+          {Device::DeviceType::kPrivateUse1, "TransposeForward"}) ||
+      !Dispatcher::Instance().HasKernel(
+          {Device::DeviceType::kPrivateUse1, "SliceForward"})) {
+    return nullptr;
+  }
+
+  const auto &dims = src.Dims();
+  const auto &strides = src.Strides();
+  std::vector<int64_t> eff_dims;
+  std::vector<int64_t> eff_strides;
+  eff_dims.reserve(dims.size());
+  eff_strides.reserve(dims.size());
+  for (size_t i = 0; i < dims.size(); ++i) {
+    if (dims[i] <= 1) {
+      continue;
+    }
+    if (strides[i] <= 0) {
+      return nullptr;
+    }
+    if (!eff_dims.empty() && eff_strides.back() == dims[i] * strides[i]) {
+      eff_dims.back() *= dims[i];
+      eff_strides.back() = strides[i];
+    } else {
+      eff_dims.push_back(dims[i]);
+      eff_strides.push_back(strides[i]);
+    }
+  }
+
+  if (eff_dims.empty()) {
+    auto out = std::make_shared<Tensor>(dims, src.Dtype(), dev);
+    core::DeviceGuard guard(dev);
+    auto *impl = core::GetDeviceGuardImpl(dev.type());
+    impl->MemcpyAsync(out->DataPtr(), src.DataPtr(), out->SizeInBytes(),
+                      core::MemcpyKind::kD2D, impl->GetStream(dev));
+    return out;
+  }
+
+  const size_t k = eff_dims.size();
+  std::vector<size_t> order(k);
+  std::iota(order.begin(), order.end(), 0);
+  std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+    return eff_strides[a] > eff_strides[b];
+  });
+
+  std::vector<int64_t> sorted_dims(k);
+  std::vector<int64_t> sorted_strides(k);
+  for (size_t j = 0; j < k; ++j) {
+    sorted_dims[j] = eff_dims[order[j]];
+    sorted_strides[j] = eff_strides[order[j]];
+    if (j > 0 && sorted_strides[j - 1] <= sorted_strides[j]) {
+      return nullptr;
+    }
+  }
+
+  bool is_pure_permute = (sorted_strides.back() == 1);
+  if (is_pure_permute) {
+    for (size_t j = k - 1; j > 0; --j) {
+      if (sorted_strides[j - 1] != sorted_dims[j] * sorted_strides[j]) {
+        is_pure_permute = false;
+        break;
+      }
+    }
+  }
+
+  std::shared_ptr<Tensor> cur;
+  if (is_pure_permute) {
+    cur = std::make_shared<Tensor>(src.Storage(), src.StorageOffset(),
+                                   sorted_dims, sorted_strides, src.Dtype());
+  } else {
+    std::vector<int64_t> parent_strides(k, 1);
+    std::vector<int64_t> parent_dims(k, 1);
+    std::vector<int64_t> starts(k, 0);
+    std::vector<int64_t> ends(k, 0);
+    std::vector<int64_t> steps(k, 1);
+    steps[k - 1] = sorted_strides[k - 1];
+    for (int64_t j = static_cast<int64_t>(k) - 2; j >= 0; --j) {
+      if (sorted_strides[j] % parent_strides[j + 1] != 0) {
+        return nullptr;
+      }
+      parent_strides[j] = sorted_strides[j];
+      parent_dims[j + 1] = sorted_strides[j] / parent_strides[j + 1];
+      steps[j] = 1;
+    }
+
+    int64_t rem = src.StorageOffset();
+    for (size_t j = 0; j < k; ++j) {
+      starts[j] = rem / parent_strides[j];
+      rem %= parent_strides[j];
+    }
+    if (rem != 0) {
+      return nullptr;
+    }
+
+    for (size_t j = 1; j < k; ++j) {
+      ends[j] = starts[j] + (sorted_dims[j] - 1) * steps[j] + 1;
+      if (ends[j] > parent_dims[j]) {
+        return nullptr;
+      }
+    }
+    ends[0] = starts[0] + (sorted_dims[0] - 1) * steps[0] + 1;
+    parent_dims[0] = ends[0];
+
+    const size_t elem_size = kDataTypeToSize.at(src.Dtype());
+    const size_t storage_numel = src.Storage()->Nbytes() / elem_size;
+    int64_t parent_numel = 1;
+    for (int64_t d : parent_dims) {
+      parent_numel *= d;
+    }
+    if (parent_numel <= 0 ||
+        static_cast<size_t>(parent_numel) > storage_numel) {
+      return nullptr;
+    }
+
+    auto parent_alias = std::make_shared<Tensor>(
+        src.Storage(), 0, parent_dims, parent_strides, src.Dtype());
+    cur = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+        {Device::DeviceType::kPrivateUse1, "SliceForward"}, parent_alias,
+        starts, ends, steps);
+  }
+
+  std::vector<size_t> cur_pos = order;
+  for (size_t a = 0; a < k; ++a) {
+    if (cur_pos[a] == a) {
+      continue;
+    }
+    size_t b = a + 1;
+    while (b < k && cur_pos[b] != a) {
+      ++b;
+    }
+    cur = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+        {Device::DeviceType::kPrivateUse1, "TransposeForward"}, cur,
+        static_cast<int64_t>(a), static_cast<int64_t>(b));
+    std::swap(cur_pos[a], cur_pos[b]);
+  }
+
+  if (cur->Storage() == src.Storage()) {
+    auto out = std::make_shared<Tensor>(dims, src.Dtype(), dev);
+    core::DeviceGuard guard(dev);
+    auto *impl = core::GetDeviceGuardImpl(dev.type());
+    impl->MemcpyAsync(out->DataPtr(), cur->DataPtr(), out->SizeInBytes(),
+                      core::MemcpyKind::kD2D, impl->GetStream(dev));
+    return out;
+  }
+
+  if (cur->Dims() != dims) {
+    return std::make_shared<Tensor>(
+        cur->Storage(), cur->StorageOffset(), dims,
+        TensorImpl::ComputeContiguousStrides(dims), src.Dtype());
+  }
+  return cur;
 }
 
 bool Tensor::IsContiguous() const { return impl_->IsContiguous(); }

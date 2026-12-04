@@ -321,4 +321,5 @@ std::shared_ptr<Tensor> operator*(float scalar,
                                   const std::shared_ptr<Tensor> &t);
 std::shared_ptr<Tensor> operator*(const std::shared_ptr<Tensor> &t,
                                   float scalar);
+std::shared_ptr<Tensor> TryMaterializeContiguousOnDevice(const Tensor &src);
 }  // namespace infini_train

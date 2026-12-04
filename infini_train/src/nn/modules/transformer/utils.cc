@@ -53,13 +53,31 @@ ApplyRotaryEmbedding(const std::shared_ptr<Tensor> &xq,
   std::vector<int64_t> target_shape = {1, T, 1, D / 2, 2};
   auto cos_sin = freqs_cis->View(target_shape);  // -> (1, T, 1, D/2, 2)
 
-  auto cos = cos_sin->Slice(-1, 0, 1, 1)->Squeeze(-1);  // (1, T, 1, D/2)
-  auto sin = cos_sin->Slice(-1, 1, 2, 1)->Squeeze(-1);  // (1, T, 1, D/2)
+  auto cos = cos_sin->Slice(-1, 0, 1, 1)
+                 ->Squeeze(-1)
+                 ->Contiguous();  // (1, T, 1, D/2)
+  auto sin = cos_sin->Slice(-1, 1, 2, 1)
+                 ->Squeeze(-1)
+                 ->Contiguous();  // (1, T, 1, D/2)
 
   auto slice_pair = [rotary_interleaved](const std::shared_ptr<Tensor> &x) {
     const auto dim = x->Dims().back();
     if (rotary_interleaved) {
-      return std::make_pair(x->Slice(-1, 0, dim, 2), x->Slice(-1, 1, dim, 2));
+      auto pair_dims = x->Dims();
+      pair_dims.back() = dim / 2;
+      pair_dims.push_back(2);
+      auto chunks = x->View(pair_dims)->Chunk(2, -1);
+      auto left = chunks[0]->Squeeze(-1);
+      auto right = chunks[1]->Squeeze(-1);
+      if (x->GetDevice().type() == Device::DeviceType::kPrivateUse1) {
+        if (!left->IsContiguous()) {
+          left = left->Contiguous();
+        }
+        if (!right->IsContiguous()) {
+          right = right->Contiguous();
+        }
+      }
+      return std::make_pair(left, right);
     }
     auto chunks = x->Chunk(2, -1);
     return std::make_pair(chunks[0], chunks[1]);
