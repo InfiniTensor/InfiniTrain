@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <utility>
 #include <vector>
 
 namespace infini_train {
@@ -205,5 +206,34 @@ std::shared_ptr<Tensor> Stack(
 //   Concatenation of the input tensors.
 std::shared_ptr<Tensor> Concat(
     const std::vector<std::shared_ptr<Tensor>> &inputs, int64_t dim = 0);
+
+std::shared_ptr<Tensor> ReLU(const std::shared_ptr<Tensor> &input);
+
+std::shared_ptr<Tensor> ReLU6(const std::shared_ptr<Tensor> &input);
+
+std::shared_ptr<Tensor> Conv2d(const std::shared_ptr<Tensor> &input,
+                               const std::shared_ptr<Tensor> &weight,
+                               const std::shared_ptr<Tensor> &bias = nullptr,
+                               std::pair<int64_t, int64_t> stride = {1, 1},
+                               std::pair<int64_t, int64_t> padding = {0, 0},
+                               std::pair<int64_t, int64_t> dilation = {1, 1},
+                               int64_t groups = 1);
+
+std::shared_ptr<Tensor> BatchNorm2d(
+    const std::shared_ptr<Tensor> &input,
+    const std::shared_ptr<Tensor> &running_mean,
+    const std::shared_ptr<Tensor> &running_var,
+    const std::shared_ptr<Tensor> &weight = nullptr,
+    const std::shared_ptr<Tensor> &bias = nullptr, bool training = false,
+    float momentum = 0.1f, float eps = 1e-5f);
+
+std::shared_ptr<Tensor> MaxPool2d(const std::shared_ptr<Tensor> &input,
+                                  std::pair<int64_t, int64_t> kernel_size,
+                                  std::pair<int64_t, int64_t> stride = {-1, -1},
+                                  std::pair<int64_t, int64_t> padding = {0, 0});
+
+std::shared_ptr<Tensor> AdaptiveAvgPool2d(
+    const std::shared_ptr<Tensor> &input,
+    std::pair<int64_t, int64_t> output_size = {1, 1});
 
 }  // namespace infini_train::nn::function

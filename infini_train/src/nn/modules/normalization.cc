@@ -5,6 +5,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include "glog/logging.h"
+
 #include "infini_train/include/autograd/normalization.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
@@ -64,5 +66,61 @@ std::vector<std::shared_ptr<Tensor>> RMSNorm::Forward(
       x[0] *
       function::Rsqrt(function::Mean(function::Pow(x[0], 2), -1, true) + eps_);
   return {norm * parameters_[kParamWeightName]};
+}
+
+BatchNorm2d::BatchNorm2d(int64_t num_features, float eps, float momentum,
+                         bool affine, Device device)
+    : CloneableModule(kType),
+      num_features_(num_features),
+      eps_(eps),
+      momentum_(momentum),
+      affine_(affine) {
+  CHECK_GT(num_features_, 0);
+  device_ = device;
+  if (affine_) {
+    parameters_[kParamWeightName] =
+        std::make_shared<Tensor>(std::vector<int64_t>{num_features_},
+                                 DataType::kFLOAT32, device_)
+            ->RequiresGrad();
+    parameters_[kParamBiasName] =
+        std::make_shared<Tensor>(std::vector<int64_t>{num_features_},
+                                 DataType::kFLOAT32, device_)
+            ->RequiresGrad();
+  }
+  buffers_[kBufferRunningMeanName] = std::make_shared<Tensor>(
+      std::vector<int64_t>{num_features_}, DataType::kFLOAT32, device_);
+  buffers_[kBufferRunningVarName] = std::make_shared<Tensor>(
+      std::vector<int64_t>{num_features_}, DataType::kFLOAT32, device_);
+  ResetParameters();
+}
+
+std::vector<std::shared_ptr<Tensor>> BatchNorm2d::Forward(
+    const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
+  CHECK_EQ(input_tensors.size(), 1U);
+  auto fn = std::make_shared<autograd::BatchNorm2d>(
+      buffers_[kBufferRunningMeanName], buffers_[kBufferRunningVarName],
+      is_training(), momentum_, eps_);
+  auto outputs =
+      affine_ ? fn->Apply({input_tensors[0], parameters_[kParamWeightName],
+                           parameters_[kParamBiasName]})
+              : fn->Apply({input_tensors[0]});
+  return {outputs[0]};
+}
+
+int64_t BatchNorm2d::num_features() const { return num_features_; }
+
+float BatchNorm2d::eps() const { return eps_; }
+
+float BatchNorm2d::momentum() const { return momentum_; }
+
+bool BatchNorm2d::affine() const { return affine_; }
+
+void BatchNorm2d::ResetParameters() {
+  if (affine_) {
+    init::Ones(parameters_[kParamWeightName]);
+    init::Zeros(parameters_[kParamBiasName]);
+  }
+  init::Zeros(buffers_[kBufferRunningMeanName]);
+  init::Ones(buffers_[kBufferRunningVarName]);
 }
 }  // namespace infini_train::nn
