@@ -209,6 +209,64 @@ T ExtractNumberField(const std::string &content, const std::string &key,
   return value;
 }
 
+std::string EscapeJsonString(const std::string &input) {
+  std::string out;
+  out.reserve(input.size());
+  for (char c : input) {
+    if (c == '\\' || c == '"') {
+      out.push_back('\\');
+      out.push_back(c);
+    } else if (c == '\n') {
+      out += "\\n";
+    } else if (c == '\r') {
+      out += "\\r";
+    } else if (c == '\t') {
+      out += "\\t";
+    } else {
+      out.push_back(c);
+    }
+  }
+  return out;
+}
+
+std::string ExtractStringField(const std::string &content,
+                               const std::string &key,
+                               const std::string &fallback = "") {
+  const auto token = std::string("\"") + key + "\"";
+  const auto key_pos = content.find(token);
+  if (key_pos == std::string::npos) {
+    return fallback;
+  }
+  const auto colon_pos = content.find(':', key_pos + token.size());
+  if (colon_pos == std::string::npos) {
+    return fallback;
+  }
+  const auto first_quote = content.find('"', colon_pos + 1);
+  if (first_quote == std::string::npos) {
+    return fallback;
+  }
+  std::string out;
+  for (size_t i = first_quote + 1; i < content.size(); ++i) {
+    if (content[i] == '\\' && i + 1 < content.size()) {
+      const char next = content[++i];
+      if (next == 'n') {
+        out.push_back('\n');
+      } else if (next == 'r') {
+        out.push_back('\r');
+      } else if (next == 't') {
+        out.push_back('\t');
+      } else {
+        out.push_back(next);
+      }
+    } else if (content[i] == '"') {
+      return out;
+    } else {
+      out.push_back(content[i]);
+    }
+  }
+  return fallback;
+}
+
 std::unordered_map<std::string, std::shared_ptr<Tensor>>
 MapCheckpointStateToLocal(
     const ShardedStateDict &target,
@@ -449,6 +507,7 @@ void Checkpoint::SaveTrainerState(const std::filesystem::path &path,
   std::ofstream ofs(path);
   CHECK(ofs.is_open()) << "Failed to open trainer state file: " << path;
   ofs << "{\n";
+  ofs << "  \"epoch\": " << state.epoch << ",\n";
   ofs << "  \"n_layer\": " << state.n_layer << ",\n";
   ofs << "  \"n_head\": " << state.n_head << ",\n";
   ofs << "  \"n_kv_head\": " << state.n_kv_head << ",\n";
@@ -458,6 +517,7 @@ void Checkpoint::SaveTrainerState(const std::filesystem::path &path,
   ofs << "  \"global_step\": " << state.global_step << ",\n";
   ofs << "  \"consumed_train_samples\": " << state.consumed_train_samples
       << ",\n";
+  ofs << "  \"rng_state\": \"" << EscapeJsonString(state.rng_state) << "\",\n";
   ofs << "  \"ddp_size\": " << state.ddp_size << ",\n";
   ofs << "  \"tp_size\": " << state.tp_size << ",\n";
   ofs << "  \"sp_size\": " << state.sp_size << ",\n";
@@ -476,6 +536,7 @@ TrainerState Checkpoint::LoadTrainerState(const std::filesystem::path &path) {
                             std::istreambuf_iterator<char>());
 
   TrainerState state;
+  state.epoch = ExtractNumberField<int64_t>(content, "epoch", 0);
   state.n_layer = ExtractNumberField<int64_t>(content, "n_layer", 0);
   state.n_head = ExtractNumberField<int64_t>(content, "n_head", 0);
   state.n_kv_head = ExtractNumberField<int64_t>(content, "n_kv_head", 0);
@@ -489,6 +550,7 @@ TrainerState Checkpoint::LoadTrainerState(const std::filesystem::path &path) {
   state.global_step = ExtractNumberField<int64_t>(content, "global_step", 0);
   state.consumed_train_samples =
       ExtractNumberField<int64_t>(content, "consumed_train_samples", 0);
+  state.rng_state = ExtractStringField(content, "rng_state", "");
   state.ddp_size = ExtractNumberField<int>(content, "ddp_size", 1);
   state.tp_size = ExtractNumberField<int>(content, "tp_size", 1);
   state.sp_size = ExtractNumberField<int>(content, "sp_size", 1);
@@ -537,7 +599,7 @@ void Checkpoint::SaveLocalShard(
     std::unordered_map<std::string, std::shared_ptr<Tensor>> filtered_sd;
     for (const auto &[key, info] : sharded_sd.tensors) {
       // Optimizer tensors are serialized separately.
-      if (key.starts_with(optimizers::kAdamOptimizerPrefix)) {
+      if (optimizers::IsOptimizerStateKey(key)) {
         continue;
       }
       CHECK(!info.local_key.empty())
@@ -561,7 +623,7 @@ void Checkpoint::SaveLocalShard(
     std::unordered_map<std::string, std::shared_ptr<Tensor>>
         global_optimizer_state;
     for (const auto &[key, info] : sharded_sd.tensors) {
-      if (!key.starts_with(optimizers::kAdamOptimizerPrefix)) {
+      if (!optimizers::IsOptimizerStateKey(key)) {
         continue;
       }
       CHECK(!info.local_key.empty())

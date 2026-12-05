@@ -137,6 +137,71 @@ std::vector<std::shared_ptr<Tensor>> Module::Buffers() const {
   return buffers;
 }
 
+std::vector<std::pair<std::string, std::shared_ptr<Tensor>>>
+Module::NamedBuffers(const std::string &prefix, bool recurse,
+                     bool remove_duplicate) const {
+  std::vector<std::pair<std::string, std::shared_ptr<Tensor>>> named_buffers;
+  std::unordered_set<const Tensor *> visited_buffers;
+
+  std::vector<std::pair<std::string, std::shared_ptr<Module>>> named_modules;
+  if (recurse) {
+    named_modules = const_cast<Module *>(this)->NamedModules(
+        /*memory=*/nullptr, prefix, remove_duplicate);
+  } else {
+    named_modules.emplace_back(
+        prefix, std::const_pointer_cast<Module>(shared_from_this()));
+  }
+
+  for (const auto &[module_prefix, module] : named_modules) {
+    std::vector<std::pair<std::string, std::shared_ptr<Tensor>>> local_buffers;
+    local_buffers.reserve(module->buffers_.size());
+    for (const auto &[name, buffer] : module->buffers_) {
+      if (buffer != nullptr) {
+        local_buffers.emplace_back(name, buffer);
+      }
+    }
+    std::sort(
+        local_buffers.begin(), local_buffers.end(),
+        [](const auto &lhs, const auto &rhs) { return lhs.first < rhs.first; });
+    for (const auto &[name, buffer] : local_buffers) {
+      if (remove_duplicate && !visited_buffers.insert(buffer.get()).second) {
+        continue;
+      }
+      const std::string full_name =
+          module_prefix.empty() ? name : module_prefix + "." + name;
+      named_buffers.emplace_back(full_name, buffer);
+    }
+  }
+  return named_buffers;
+}
+
+bool Module::has_buffer(const std::string &name) const {
+  return buffers_.find(name) != buffers_.end();
+}
+
+std::shared_ptr<Tensor> *Module::mutable_buffer(const std::string &name) {
+  CHECK(buffers_.find(name) != buffers_.end());
+  return &buffers_.at(name);
+}
+
+const std::shared_ptr<Tensor> &Module::buffer(const std::string &name) const {
+  CHECK(buffers_.find(name) != buffers_.end());
+  return buffers_.at(name);
+}
+
+void Module::train(bool mode) {
+  training_ = mode;
+  for (auto &[_, module] : modules_) {
+    if (module) {
+      module->train(mode);
+    }
+  }
+}
+
+void Module::eval() { train(false); }
+
+bool Module::is_training() const { return training_; }
+
 std::vector<std::shared_ptr<Module>> Module::modules() {
   std::vector<std::shared_ptr<Module>> modules;
   auto named_modules = NamedModules();
@@ -434,7 +499,11 @@ void Module::To(DataType dtype) {
     new_parameters.emplace(name, std::make_shared<Tensor>(param->To(dtype)));
   }
   for (auto &[name, buffer] : buffers_) {
-    new_buffers.emplace(name, std::make_shared<Tensor>(buffer->To(dtype)));
+    if (IsFloatingPointDType(buffer->Dtype())) {
+      new_buffers.emplace(name, std::make_shared<Tensor>(buffer->To(dtype)));
+    } else {
+      new_buffers.emplace(name, buffer);
+    }
   }
   parameters_ = std::move(new_parameters);
   buffers_ = std::move(new_buffers);
