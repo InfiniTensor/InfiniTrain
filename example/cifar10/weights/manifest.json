@@ -1,0 +1,1316 @@
+{
+  "resnet18": {
+    "seed": 42,
+    "tensor_sha256": "f1daa0a9af9bf9f79359f5d6599c88a98a0ddd819a62e18c2da59aaafc098d77",
+    "shapes": {
+      "features.0.weight": [
+        64,
+        3,
+        3,
+        3
+      ],
+      "fc.weight": [
+        10,
+        512
+      ]
+    },
+    "fixture_checks": [
+      {
+        "case": "resnet18",
+        "tensor": "logits",
+        "check": "max_abs",
+        "limit": 0.0001,
+        "max_abs": 0.0,
+        "mean_abs": 0.0,
+        "p50": 0.0,
+        "p95": 0.0,
+        "p99": 0.0,
+        "relative_l2": 0.0,
+        "passed": true
+      },
+      {
+        "case": "resnet18",
+        "tensor": "loss",
+        "check": "max_abs",
+        "limit": 1e-05,
+        "max_abs": 0.0,
+        "mean_abs": 0.0,
+        "p50": 0.0,
+        "p95": 0.0,
+        "p99": 0.0,
+        "relative_l2": 0.0,
+        "passed": true
+      },
+      {
+        "case": "resnet18",
+        "tensor": "stem.grad",
+        "check": "relative_l2",
+        "limit": 0.0001,
+        "max_abs": 4.470348358154297e-07,
+        "mean_abs": 7.622569729324755e-08,
+        "p50": 5.960464477539063e-08,
+        "p95": 1.9371509552001953e-07,
+        "p99": 2.685887739062311e-07,
+        "relative_l2": 9.937169866950542e-07,
+        "passed": true
+      }
+    ],
+    "activation_shapes": {
+      "fc": [
+        1,
+        10
+      ],
+      "features.0": [
+        1,
+        64,
+        32,
+        32
+      ],
+      "features.1": [
+        1,
+        64,
+        32,
+        32
+      ],
+      "features.10.body.0": [
+        1,
+        512,
+        4,
+        4
+      ],
+      "features.10.body.1": [
+        1,
+        512,
+        4,
+        4
+      ],
+      "features.10.body.2": [
+        1,
+        512,
+        4,
+        4
+      ],
+      "features.10.body.3": [
+        1,
+        512,
+        4,
+        4
+      ],
+      "features.10.body.4": [
+        1,
+        512,
+        4,
+        4
+      ],
+      "features.10.relu": [
+        1,
+        512,
+        4,
+        4
+      ],
+      "features.2": [
+        1,
+        64,
+        32,
+        32
+      ],
+      "features.3.body.0": [
+        1,
+        64,
+        32,
+        32
+      ],
+      "features.3.body.1": [
+        1,
+        64,
+        32,
+        32
+      ],
+      "features.3.body.2": [
+        1,
+        64,
+        32,
+        32
+      ],
+      "features.3.body.3": [
+        1,
+        64,
+        32,
+        32
+      ],
+      "features.3.body.4": [
+        1,
+        64,
+        32,
+        32
+      ],
+      "features.3.relu": [
+        1,
+        64,
+        32,
+        32
+      ],
+      "features.4.body.0": [
+        1,
+        64,
+        32,
+        32
+      ],
+      "features.4.body.1": [
+        1,
+        64,
+        32,
+        32
+      ],
+      "features.4.body.2": [
+        1,
+        64,
+        32,
+        32
+      ],
+      "features.4.body.3": [
+        1,
+        64,
+        32,
+        32
+      ],
+      "features.4.body.4": [
+        1,
+        64,
+        32,
+        32
+      ],
+      "features.4.relu": [
+        1,
+        64,
+        32,
+        32
+      ],
+      "features.5.body.0": [
+        1,
+        128,
+        16,
+        16
+      ],
+      "features.5.body.1": [
+        1,
+        128,
+        16,
+        16
+      ],
+      "features.5.body.2": [
+        1,
+        128,
+        16,
+        16
+      ],
+      "features.5.body.3": [
+        1,
+        128,
+        16,
+        16
+      ],
+      "features.5.body.4": [
+        1,
+        128,
+        16,
+        16
+      ],
+      "features.5.relu": [
+        1,
+        128,
+        16,
+        16
+      ],
+      "features.5.skip.0": [
+        1,
+        128,
+        16,
+        16
+      ],
+      "features.5.skip.1": [
+        1,
+        128,
+        16,
+        16
+      ],
+      "features.6.body.0": [
+        1,
+        128,
+        16,
+        16
+      ],
+      "features.6.body.1": [
+        1,
+        128,
+        16,
+        16
+      ],
+      "features.6.body.2": [
+        1,
+        128,
+        16,
+        16
+      ],
+      "features.6.body.3": [
+        1,
+        128,
+        16,
+        16
+      ],
+      "features.6.body.4": [
+        1,
+        128,
+        16,
+        16
+      ],
+      "features.6.relu": [
+        1,
+        128,
+        16,
+        16
+      ],
+      "features.7.body.0": [
+        1,
+        256,
+        8,
+        8
+      ],
+      "features.7.body.1": [
+        1,
+        256,
+        8,
+        8
+      ],
+      "features.7.body.2": [
+        1,
+        256,
+        8,
+        8
+      ],
+      "features.7.body.3": [
+        1,
+        256,
+        8,
+        8
+      ],
+      "features.7.body.4": [
+        1,
+        256,
+        8,
+        8
+      ],
+      "features.7.relu": [
+        1,
+        256,
+        8,
+        8
+      ],
+      "features.7.skip.0": [
+        1,
+        256,
+        8,
+        8
+      ],
+      "features.7.skip.1": [
+        1,
+        256,
+        8,
+        8
+      ],
+      "features.8.body.0": [
+        1,
+        256,
+        8,
+        8
+      ],
+      "features.8.body.1": [
+        1,
+        256,
+        8,
+        8
+      ],
+      "features.8.body.2": [
+        1,
+        256,
+        8,
+        8
+      ],
+      "features.8.body.3": [
+        1,
+        256,
+        8,
+        8
+      ],
+      "features.8.body.4": [
+        1,
+        256,
+        8,
+        8
+      ],
+      "features.8.relu": [
+        1,
+        256,
+        8,
+        8
+      ],
+      "features.9.body.0": [
+        1,
+        512,
+        4,
+        4
+      ],
+      "features.9.body.1": [
+        1,
+        512,
+        4,
+        4
+      ],
+      "features.9.body.2": [
+        1,
+        512,
+        4,
+        4
+      ],
+      "features.9.body.3": [
+        1,
+        512,
+        4,
+        4
+      ],
+      "features.9.body.4": [
+        1,
+        512,
+        4,
+        4
+      ],
+      "features.9.relu": [
+        1,
+        512,
+        4,
+        4
+      ],
+      "features.9.skip.0": [
+        1,
+        512,
+        4,
+        4
+      ],
+      "features.9.skip.1": [
+        1,
+        512,
+        4,
+        4
+      ],
+      "pool": [
+        1,
+        512,
+        1,
+        1
+      ]
+    }
+  },
+  "mobilenetv2": {
+    "seed": 42,
+    "tensor_sha256": "880193f69e41396041daacf0669e17b18277c9a8e4e841fee3be1f63705afb63",
+    "shapes": {
+      "features.0.weight": [
+        32,
+        3,
+        3,
+        3
+      ],
+      "fc.weight": [
+        10,
+        1280
+      ]
+    },
+    "fixture_checks": [
+      {
+        "case": "mobilenetv2",
+        "tensor": "logits",
+        "check": "max_abs",
+        "limit": 0.0001,
+        "max_abs": 0.0,
+        "mean_abs": 0.0,
+        "p50": 0.0,
+        "p95": 0.0,
+        "p99": 0.0,
+        "relative_l2": 0.0,
+        "passed": true
+      },
+      {
+        "case": "mobilenetv2",
+        "tensor": "loss",
+        "check": "max_abs",
+        "limit": 1e-05,
+        "max_abs": 0.0,
+        "mean_abs": 0.0,
+        "p50": 0.0,
+        "p95": 0.0,
+        "p99": 0.0,
+        "relative_l2": 0.0,
+        "passed": true
+      },
+      {
+        "case": "mobilenetv2",
+        "tensor": "stem.grad",
+        "check": "relative_l2",
+        "limit": 0.0001,
+        "max_abs": 0.0,
+        "mean_abs": 0.0,
+        "p50": 0.0,
+        "p95": 0.0,
+        "p99": 0.0,
+        "relative_l2": 0.0,
+        "passed": true
+      }
+    ],
+    "activation_shapes": {
+      "fc": [
+        1,
+        10
+      ],
+      "features.0": [
+        1,
+        32,
+        32,
+        32
+      ],
+      "features.1": [
+        1,
+        32,
+        32,
+        32
+      ],
+      "features.10.body.0": [
+        1,
+        384,
+        8,
+        8
+      ],
+      "features.10.body.1": [
+        1,
+        384,
+        8,
+        8
+      ],
+      "features.10.body.2": [
+        1,
+        384,
+        8,
+        8
+      ],
+      "features.10.body.3": [
+        1,
+        384,
+        8,
+        8
+      ],
+      "features.10.body.4": [
+        1,
+        384,
+        8,
+        8
+      ],
+      "features.10.body.5": [
+        1,
+        384,
+        8,
+        8
+      ],
+      "features.10.body.6": [
+        1,
+        64,
+        8,
+        8
+      ],
+      "features.10.body.7": [
+        1,
+        64,
+        8,
+        8
+      ],
+      "features.11.body.0": [
+        1,
+        384,
+        8,
+        8
+      ],
+      "features.11.body.1": [
+        1,
+        384,
+        8,
+        8
+      ],
+      "features.11.body.2": [
+        1,
+        384,
+        8,
+        8
+      ],
+      "features.11.body.3": [
+        1,
+        384,
+        8,
+        8
+      ],
+      "features.11.body.4": [
+        1,
+        384,
+        8,
+        8
+      ],
+      "features.11.body.5": [
+        1,
+        384,
+        8,
+        8
+      ],
+      "features.11.body.6": [
+        1,
+        64,
+        8,
+        8
+      ],
+      "features.11.body.7": [
+        1,
+        64,
+        8,
+        8
+      ],
+      "features.12.body.0": [
+        1,
+        384,
+        8,
+        8
+      ],
+      "features.12.body.1": [
+        1,
+        384,
+        8,
+        8
+      ],
+      "features.12.body.2": [
+        1,
+        384,
+        8,
+        8
+      ],
+      "features.12.body.3": [
+        1,
+        384,
+        8,
+        8
+      ],
+      "features.12.body.4": [
+        1,
+        384,
+        8,
+        8
+      ],
+      "features.12.body.5": [
+        1,
+        384,
+        8,
+        8
+      ],
+      "features.12.body.6": [
+        1,
+        64,
+        8,
+        8
+      ],
+      "features.12.body.7": [
+        1,
+        64,
+        8,
+        8
+      ],
+      "features.13.body.0": [
+        1,
+        384,
+        8,
+        8
+      ],
+      "features.13.body.1": [
+        1,
+        384,
+        8,
+        8
+      ],
+      "features.13.body.2": [
+        1,
+        384,
+        8,
+        8
+      ],
+      "features.13.body.3": [
+        1,
+        384,
+        8,
+        8
+      ],
+      "features.13.body.4": [
+        1,
+        384,
+        8,
+        8
+      ],
+      "features.13.body.5": [
+        1,
+        384,
+        8,
+        8
+      ],
+      "features.13.body.6": [
+        1,
+        96,
+        8,
+        8
+      ],
+      "features.13.body.7": [
+        1,
+        96,
+        8,
+        8
+      ],
+      "features.14.body.0": [
+        1,
+        576,
+        8,
+        8
+      ],
+      "features.14.body.1": [
+        1,
+        576,
+        8,
+        8
+      ],
+      "features.14.body.2": [
+        1,
+        576,
+        8,
+        8
+      ],
+      "features.14.body.3": [
+        1,
+        576,
+        8,
+        8
+      ],
+      "features.14.body.4": [
+        1,
+        576,
+        8,
+        8
+      ],
+      "features.14.body.5": [
+        1,
+        576,
+        8,
+        8
+      ],
+      "features.14.body.6": [
+        1,
+        96,
+        8,
+        8
+      ],
+      "features.14.body.7": [
+        1,
+        96,
+        8,
+        8
+      ],
+      "features.15.body.0": [
+        1,
+        576,
+        8,
+        8
+      ],
+      "features.15.body.1": [
+        1,
+        576,
+        8,
+        8
+      ],
+      "features.15.body.2": [
+        1,
+        576,
+        8,
+        8
+      ],
+      "features.15.body.3": [
+        1,
+        576,
+        8,
+        8
+      ],
+      "features.15.body.4": [
+        1,
+        576,
+        8,
+        8
+      ],
+      "features.15.body.5": [
+        1,
+        576,
+        8,
+        8
+      ],
+      "features.15.body.6": [
+        1,
+        96,
+        8,
+        8
+      ],
+      "features.15.body.7": [
+        1,
+        96,
+        8,
+        8
+      ],
+      "features.16.body.0": [
+        1,
+        576,
+        8,
+        8
+      ],
+      "features.16.body.1": [
+        1,
+        576,
+        8,
+        8
+      ],
+      "features.16.body.2": [
+        1,
+        576,
+        8,
+        8
+      ],
+      "features.16.body.3": [
+        1,
+        576,
+        4,
+        4
+      ],
+      "features.16.body.4": [
+        1,
+        576,
+        4,
+        4
+      ],
+      "features.16.body.5": [
+        1,
+        576,
+        4,
+        4
+      ],
+      "features.16.body.6": [
+        1,
+        160,
+        4,
+        4
+      ],
+      "features.16.body.7": [
+        1,
+        160,
+        4,
+        4
+      ],
+      "features.17.body.0": [
+        1,
+        960,
+        4,
+        4
+      ],
+      "features.17.body.1": [
+        1,
+        960,
+        4,
+        4
+      ],
+      "features.17.body.2": [
+        1,
+        960,
+        4,
+        4
+      ],
+      "features.17.body.3": [
+        1,
+        960,
+        4,
+        4
+      ],
+      "features.17.body.4": [
+        1,
+        960,
+        4,
+        4
+      ],
+      "features.17.body.5": [
+        1,
+        960,
+        4,
+        4
+      ],
+      "features.17.body.6": [
+        1,
+        160,
+        4,
+        4
+      ],
+      "features.17.body.7": [
+        1,
+        160,
+        4,
+        4
+      ],
+      "features.18.body.0": [
+        1,
+        960,
+        4,
+        4
+      ],
+      "features.18.body.1": [
+        1,
+        960,
+        4,
+        4
+      ],
+      "features.18.body.2": [
+        1,
+        960,
+        4,
+        4
+      ],
+      "features.18.body.3": [
+        1,
+        960,
+        4,
+        4
+      ],
+      "features.18.body.4": [
+        1,
+        960,
+        4,
+        4
+      ],
+      "features.18.body.5": [
+        1,
+        960,
+        4,
+        4
+      ],
+      "features.18.body.6": [
+        1,
+        160,
+        4,
+        4
+      ],
+      "features.18.body.7": [
+        1,
+        160,
+        4,
+        4
+      ],
+      "features.19.body.0": [
+        1,
+        960,
+        4,
+        4
+      ],
+      "features.19.body.1": [
+        1,
+        960,
+        4,
+        4
+      ],
+      "features.19.body.2": [
+        1,
+        960,
+        4,
+        4
+      ],
+      "features.19.body.3": [
+        1,
+        960,
+        4,
+        4
+      ],
+      "features.19.body.4": [
+        1,
+        960,
+        4,
+        4
+      ],
+      "features.19.body.5": [
+        1,
+        960,
+        4,
+        4
+      ],
+      "features.19.body.6": [
+        1,
+        320,
+        4,
+        4
+      ],
+      "features.19.body.7": [
+        1,
+        320,
+        4,
+        4
+      ],
+      "features.2": [
+        1,
+        32,
+        32,
+        32
+      ],
+      "features.20": [
+        1,
+        1280,
+        4,
+        4
+      ],
+      "features.21": [
+        1,
+        1280,
+        4,
+        4
+      ],
+      "features.22": [
+        1,
+        1280,
+        4,
+        4
+      ],
+      "features.3.body.0": [
+        1,
+        32,
+        32,
+        32
+      ],
+      "features.3.body.1": [
+        1,
+        32,
+        32,
+        32
+      ],
+      "features.3.body.2": [
+        1,
+        32,
+        32,
+        32
+      ],
+      "features.3.body.3": [
+        1,
+        16,
+        32,
+        32
+      ],
+      "features.3.body.4": [
+        1,
+        16,
+        32,
+        32
+      ],
+      "features.4.body.0": [
+        1,
+        96,
+        32,
+        32
+      ],
+      "features.4.body.1": [
+        1,
+        96,
+        32,
+        32
+      ],
+      "features.4.body.2": [
+        1,
+        96,
+        32,
+        32
+      ],
+      "features.4.body.3": [
+        1,
+        96,
+        32,
+        32
+      ],
+      "features.4.body.4": [
+        1,
+        96,
+        32,
+        32
+      ],
+      "features.4.body.5": [
+        1,
+        96,
+        32,
+        32
+      ],
+      "features.4.body.6": [
+        1,
+        24,
+        32,
+        32
+      ],
+      "features.4.body.7": [
+        1,
+        24,
+        32,
+        32
+      ],
+      "features.5.body.0": [
+        1,
+        144,
+        32,
+        32
+      ],
+      "features.5.body.1": [
+        1,
+        144,
+        32,
+        32
+      ],
+      "features.5.body.2": [
+        1,
+        144,
+        32,
+        32
+      ],
+      "features.5.body.3": [
+        1,
+        144,
+        32,
+        32
+      ],
+      "features.5.body.4": [
+        1,
+        144,
+        32,
+        32
+      ],
+      "features.5.body.5": [
+        1,
+        144,
+        32,
+        32
+      ],
+      "features.5.body.6": [
+        1,
+        24,
+        32,
+        32
+      ],
+      "features.5.body.7": [
+        1,
+        24,
+        32,
+        32
+      ],
+      "features.6.body.0": [
+        1,
+        144,
+        32,
+        32
+      ],
+      "features.6.body.1": [
+        1,
+        144,
+        32,
+        32
+      ],
+      "features.6.body.2": [
+        1,
+        144,
+        32,
+        32
+      ],
+      "features.6.body.3": [
+        1,
+        144,
+        16,
+        16
+      ],
+      "features.6.body.4": [
+        1,
+        144,
+        16,
+        16
+      ],
+      "features.6.body.5": [
+        1,
+        144,
+        16,
+        16
+      ],
+      "features.6.body.6": [
+        1,
+        32,
+        16,
+        16
+      ],
+      "features.6.body.7": [
+        1,
+        32,
+        16,
+        16
+      ],
+      "features.7.body.0": [
+        1,
+        192,
+        16,
+        16
+      ],
+      "features.7.body.1": [
+        1,
+        192,
+        16,
+        16
+      ],
+      "features.7.body.2": [
+        1,
+        192,
+        16,
+        16
+      ],
+      "features.7.body.3": [
+        1,
+        192,
+        16,
+        16
+      ],
+      "features.7.body.4": [
+        1,
+        192,
+        16,
+        16
+      ],
+      "features.7.body.5": [
+        1,
+        192,
+        16,
+        16
+      ],
+      "features.7.body.6": [
+        1,
+        32,
+        16,
+        16
+      ],
+      "features.7.body.7": [
+        1,
+        32,
+        16,
+        16
+      ],
+      "features.8.body.0": [
+        1,
+        192,
+        16,
+        16
+      ],
+      "features.8.body.1": [
+        1,
+        192,
+        16,
+        16
+      ],
+      "features.8.body.2": [
+        1,
+        192,
+        16,
+        16
+      ],
+      "features.8.body.3": [
+        1,
+        192,
+        16,
+        16
+      ],
+      "features.8.body.4": [
+        1,
+        192,
+        16,
+        16
+      ],
+      "features.8.body.5": [
+        1,
+        192,
+        16,
+        16
+      ],
+      "features.8.body.6": [
+        1,
+        32,
+        16,
+        16
+      ],
+      "features.8.body.7": [
+        1,
+        32,
+        16,
+        16
+      ],
+      "features.9.body.0": [
+        1,
+        192,
+        16,
+        16
+      ],
+      "features.9.body.1": [
+        1,
+        192,
+        16,
+        16
+      ],
+      "features.9.body.2": [
+        1,
+        192,
+        16,
+        16
+      ],
+      "features.9.body.3": [
+        1,
+        192,
+        8,
+        8
+      ],
+      "features.9.body.4": [
+        1,
+        192,
+        8,
+        8
+      ],
+      "features.9.body.5": [
+        1,
+        192,
+        8,
+        8
+      ],
+      "features.9.body.6": [
+        1,
+        64,
+        8,
+        8
+      ],
+      "features.9.body.7": [
+        1,
+        64,
+        8,
+        8
+      ],
+      "pool": [
+        1,
+        1280,
+        1,
+        1
+      ]
+    }
+  }
+}

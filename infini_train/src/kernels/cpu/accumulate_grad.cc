@@ -4,11 +4,33 @@
 #include <cstddef>
 #include <memory>
 
+#include "glog/logging.h"
+
+#include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
 
 namespace infini_train::kernels::cpu {
+void SGDUpdate(std::shared_ptr<Tensor> parameter,
+               std::shared_ptr<Tensor> gradient,
+               std::shared_ptr<Tensor> velocity, float lr, float momentum,
+               float decay) {
+  CHECK(parameter->Dtype() == DataType::kFLOAT32);
+  auto *p = static_cast<float *>(parameter->DataPtr());
+  const auto *g = static_cast<const float *>(gradient->DataPtr());
+  auto *v = velocity ? static_cast<float *>(velocity->DataPtr()) : nullptr;
+  const auto size = parameter->NumElements();
+  for (size_t j = 0; j < size; ++j) {
+    float update = g[j] + decay * p[j];
+    if (v) {
+      v[j] = momentum * v[j] + update;
+      update = v[j];
+    }
+    p[j] -= lr * update;
+  }
+}
+
 void AccumulateGrad(const std::shared_ptr<Tensor> &gradient, float rate,
                     const std::shared_ptr<Tensor> &tensor) {
   for (int64_t idx = 0; idx < gradient->NumElements(); ++idx) {
@@ -49,6 +71,7 @@ void AdamAccumulateGrad(const std::shared_ptr<Tensor> &grad,
   REGISTER_KERNEL(infini_train::Device::DeviceType::kCPU, kernel_name, \
                   infini_train::kernels::cpu::kernel_name)
 
+REGISTER_CPU_ACCUMULATE_GRAD_KERNEL(SGDUpdate)
 REGISTER_CPU_ACCUMULATE_GRAD_KERNEL(AccumulateGrad)
 REGISTER_CPU_ACCUMULATE_GRAD_KERNEL(AdamAccumulateGrad)
 

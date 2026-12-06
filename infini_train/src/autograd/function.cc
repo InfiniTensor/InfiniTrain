@@ -8,6 +8,7 @@
 #include "infini_train/include/autograd/accumulate.h"
 #include "infini_train/include/autograd/grad_mode.h"
 #include "infini_train/include/common/hook.h"  // IWYU pragma: keep
+#include "infini_train/include/common/nvtx.h"
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
@@ -214,6 +215,7 @@ std::vector<std::shared_ptr<Tensor>> Function::Apply(
     // before saving this Function's tensors and propagating output metadata.
     autograd::PropagateRequiresGradGuard no_propagate(false);
     // no_grad in autograd.Function.Forward()
+    INFINI_TRACE_RANGE(type_.c_str());
     output_tensors = Forward(compute_inputs);
     SetupContext(compute_inputs, output_tensors);
   }
@@ -335,6 +337,7 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
     {
       autograd::NoGradGuard no_grad;
       // no_grad in autograd.Function.Backward()
+      INFINI_TRACE_RANGE(type_.c_str());
       grad_inputs = Backward(grad_outputs_);
     }
 

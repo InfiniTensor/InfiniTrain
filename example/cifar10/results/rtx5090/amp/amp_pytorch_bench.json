@@ -1,0 +1,42 @@
+[
+  {
+    "model": "resnet18",
+    "amp": "bf16",
+    "world": 1,
+    "batch": 128,
+    "images_s": 11662.750010227048,
+    "ms_step": 10.975113064050674,
+    "peak_mib": 482.90185546875,
+    "cudnn_deterministic": false
+  },
+  {
+    "model": "resnet18",
+    "amp": "fp16",
+    "world": 1,
+    "batch": 128,
+    "images_s": 9639.62502740202,
+    "ms_step": 13.278524801135063,
+    "peak_mib": 485.1533203125,
+    "cudnn_deterministic": false
+  },
+  {
+    "model": "mobilenetv2",
+    "amp": "bf16",
+    "world": 1,
+    "batch": 128,
+    "images_s": 3760.24310091093,
+    "ms_step": 34.04035232961178,
+    "peak_mib": 1458.0009765625,
+    "cudnn_deterministic": false
+  },
+  {
+    "model": "mobilenetv2",
+    "amp": "fp16",
+    "world": 1,
+    "batch": 128,
+    "images_s": 3436.327991635474,
+    "ms_step": 37.24906362593174,
+    "peak_mib": 1458.00244140625,
+    "cudnn_deterministic": false
+  }
+]

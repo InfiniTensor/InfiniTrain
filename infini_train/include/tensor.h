@@ -87,6 +87,9 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   void set_sequence_parallel(bool enabled);
   bool sequence_parallel() const;
 
+  void set_nhwc(bool enabled) { is_nhwc_ = enabled; }
+  bool is_nhwc() const { return is_nhwc_; }
+
   std::shared_ptr<Tensor> Detach() const;
 
   void Fill(Scalar value);
@@ -308,6 +311,7 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
       nullptr;
 
   bool grad_overwrite_once_ = false;
+  bool is_nhwc_ = false;
 };
 
 std::shared_ptr<Tensor> operator==(const std::shared_ptr<Tensor> &t,

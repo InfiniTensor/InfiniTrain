@@ -80,6 +80,9 @@ Tensor::Tensor(const Tensor &tensor, size_t offset,
   CHECK_LE(offset_ + kDataTypeToSize.at(dtype_) * num_elements_,
            buffer_->Size());
   sequence_parallel_ = tensor.sequence_parallel_;
+  if (dims.size() == 4) {
+    is_nhwc_ = tensor.is_nhwc_;
+  }
 }
 
 Tensor::Tensor(const float *data, const std::vector<int64_t> &dims,
@@ -195,6 +198,7 @@ Tensor Tensor::To(Device device) {
     auto impl = core::GetDeviceGuardImpl(buffer_device.type());
     impl->MemcpyAsync(new_tensor.DataPtr(), DataPtr(), SizeInBytes(),
                       core::MemcpyKind::kD2H, impl->GetStream(buffer_device));
+    impl->SynchronizeStream(impl->GetStream(buffer_device));
 
   } else if (buffer_device.type() == Device::DeviceType::kCPU) {
     new_tensor = Tensor(dims_, dtype_, device);
@@ -224,6 +228,7 @@ Tensor Tensor::To(Device device) {
   new_tensor.requires_grad_ = requires_grad_;
   new_tensor.sequence_parallel_ = sequence_parallel_;
   new_tensor.is_expert_parallel_ = is_expert_parallel_;
+  new_tensor.is_nhwc_ = is_nhwc_;
 
   return new_tensor;
 }
@@ -234,6 +239,7 @@ Tensor Tensor::To(DataType dtype) {
     new_tensor.requires_grad_ = requires_grad_;
     new_tensor.sequence_parallel_ = sequence_parallel_;
     new_tensor.is_expert_parallel_ = is_expert_parallel_;
+    new_tensor.is_nhwc_ = is_nhwc_;
     if (grad_) {
       new_tensor.grad_ =
           std::make_unique<Tensor>(*grad_.get(), 0, grad_->dims_);
@@ -255,6 +261,7 @@ Tensor Tensor::To(DataType dtype) {
   new_tensor.requires_grad_ = requires_grad_;
   new_tensor.sequence_parallel_ = sequence_parallel_;
   new_tensor.is_expert_parallel_ = is_expert_parallel_;
+  new_tensor.is_nhwc_ = is_nhwc_;
   return new_tensor;
 }
 
@@ -281,6 +288,7 @@ void Tensor::CopyFrom(const Tensor &src) {
     auto *impl = core::GetDeviceGuardImpl(src_dev.type());
     impl->MemcpyAsync(DataPtr(), src.DataPtr(), nbytes, core::MemcpyKind::kD2H,
                       impl->GetStream(src_dev));
+    impl->SynchronizeStream(impl->GetStream(src_dev));
   } else if (src_dev.type() == Device::DeviceType::kCPU) {
     // H2D
     core::DeviceGuard guard(dst_dev);

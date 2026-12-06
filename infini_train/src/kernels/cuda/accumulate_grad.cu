@@ -1,5 +1,9 @@
 #include <cmath>
+#include <cstdint>
 #include <memory>
+
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
 
 #include "infini_train/include/common/cuda/kernel_helper.cuh"
 #include "infini_train/include/core/runtime/device_guard.h"
@@ -21,13 +25,75 @@ __global__ void AccumulateGradKernel(const T *grad_ptr, float rate,
   }
 }
 
+__global__ void AccumulateGradFloat4Kernel(const float *__restrict__ grad_ptr,
+                                           float rate,
+                                           float *__restrict__ tensor_ptr,
+                                           size_t num_elements) {
+  const size_t num_vecs = num_elements >> 2;
+  const size_t vid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (vid < num_vecs) {
+    const float4 g = reinterpret_cast<const float4 *>(grad_ptr)[vid];
+    float4 t = reinterpret_cast<float4 *>(tensor_ptr)[vid];
+    t.x += g.x * rate;
+    t.y += g.y * rate;
+    t.z += g.z * rate;
+    t.w += g.w * rate;
+    reinterpret_cast<float4 *>(tensor_ptr)[vid] = t;
+  }
+  const size_t tail = num_vecs << 2;
+  if (vid < num_elements - tail) {
+    const size_t idx = tail + vid;
+    tensor_ptr[idx] += grad_ptr[idx] * rate;
+  }
+}
+
+template <typename T16>
+__global__ void AccumulateGradLow16Vec8Kernel(const T16 *__restrict__ grad_ptr,
+                                              float rate,
+                                              T16 *__restrict__ tensor_ptr,
+                                              size_t num_elements) {
+  const size_t n8 = num_elements >> 3;
+  const size_t vid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (vid < n8) {
+    const uint4 gv = reinterpret_cast<const uint4 *>(grad_ptr)[vid];
+    uint4 tv = reinterpret_cast<const uint4 *>(tensor_ptr)[vid];
+    auto accum_pair = [rate](unsigned int gbits, unsigned int tbits) {
+      if constexpr (std::is_same_v<T16, __nv_bfloat16>) {
+        float2 g = __bfloat1622float2(
+            *reinterpret_cast<const __nv_bfloat162 *>(&gbits));
+        float2 t = __bfloat1622float2(
+            *reinterpret_cast<const __nv_bfloat162 *>(&tbits));
+        __nv_bfloat162 r = __float22bfloat162_rn(
+            make_float2(fmaf(g.x, rate, t.x), fmaf(g.y, rate, t.y)));
+        return *reinterpret_cast<unsigned int *>(&r);
+      } else {
+        float2 g = __half22float2(*reinterpret_cast<const __half2 *>(&gbits));
+        float2 t = __half22float2(*reinterpret_cast<const __half2 *>(&tbits));
+        __half2 r = __float22half2_rn(
+            make_float2(fmaf(g.x, rate, t.x), fmaf(g.y, rate, t.y)));
+        return *reinterpret_cast<unsigned int *>(&r);
+      }
+    };
+    tv.x = accum_pair(gv.x, tv.x);
+    tv.y = accum_pair(gv.y, tv.y);
+    tv.z = accum_pair(gv.z, tv.z);
+    tv.w = accum_pair(gv.w, tv.w);
+    reinterpret_cast<uint4 *>(tensor_ptr)[vid] = tv;
+  }
+  const size_t tail = n8 << 3;
+  if (vid < num_elements - tail) {
+    const size_t idx = tail + vid;
+    const float g = common::cuda::Cast<float>(grad_ptr[idx]);
+    const float t = common::cuda::Cast<float>(tensor_ptr[idx]);
+    tensor_ptr[idx] = common::cuda::Cast<T16>(fmaf(g, rate, t));
+  }
+}
+
 void AccumulateGrad(const std::shared_ptr<Tensor> &gradient, float rate,
                     const std::shared_ptr<Tensor> &tensor) {
   size_t num_elements = gradient->NumElements();
 
   int threads_per_block = 256;
-  int num_blocks = (num_elements + threads_per_block - 1) / threads_per_block;
-
   auto device = tensor->GetDevice();
   const auto &cuda_stream =
       dynamic_cast<infini_train::core::cuda::CudaStream *>(
@@ -35,6 +101,41 @@ void AccumulateGrad(const std::shared_ptr<Tensor> &gradient, float rate,
               ->GetStream(device))
           ->cuda_stream();
 
+  if (gradient->Dtype() == DataType::kFLOAT32 && num_elements >= 4 &&
+      (reinterpret_cast<uintptr_t>(gradient->DataPtr()) & 15) == 0 &&
+      (reinterpret_cast<uintptr_t>(tensor->DataPtr()) & 15) == 0) {
+    const size_t num_vecs = num_elements >> 2;
+    const int num_blocks = static_cast<int>((num_vecs + threads_per_block - 1) /
+                                            threads_per_block);
+    AccumulateGradFloat4Kernel<<<num_blocks, threads_per_block, 0,
+                                 cuda_stream>>>(
+        static_cast<const float *>(gradient->DataPtr()), rate,
+        static_cast<float *>(tensor->DataPtr()), num_elements);
+    return;
+  }
+  if ((gradient->Dtype() == DataType::kBFLOAT16 ||
+       gradient->Dtype() == DataType::kFLOAT16) &&
+      gradient->Dtype() == tensor->Dtype() && num_elements >= 8 &&
+      (reinterpret_cast<uintptr_t>(gradient->DataPtr()) & 15) == 0 &&
+      (reinterpret_cast<uintptr_t>(tensor->DataPtr()) & 15) == 0) {
+    const size_t num_vecs = num_elements >> 3;
+    const int num_blocks = static_cast<int>((num_vecs + threads_per_block - 1) /
+                                            threads_per_block);
+    if (gradient->Dtype() == DataType::kBFLOAT16) {
+      AccumulateGradLow16Vec8Kernel<__nv_bfloat16>
+          <<<num_blocks, threads_per_block, 0, cuda_stream>>>(
+              static_cast<const __nv_bfloat16 *>(gradient->DataPtr()), rate,
+              static_cast<__nv_bfloat16 *>(tensor->DataPtr()), num_elements);
+    } else {
+      AccumulateGradLow16Vec8Kernel<__half>
+          <<<num_blocks, threads_per_block, 0, cuda_stream>>>(
+              static_cast<const __half *>(gradient->DataPtr()), rate,
+              static_cast<__half *>(tensor->DataPtr()), num_elements);
+    }
+    return;
+  }
+
+  int num_blocks = (num_elements + threads_per_block - 1) / threads_per_block;
   core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
       gradient->Dtype(),
       [=]<typename T>() {

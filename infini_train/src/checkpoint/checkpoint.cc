@@ -397,6 +397,8 @@ Checkpoint::SavedTensorLocations Checkpoint::SaveStateDict(
     ofs.write(reinterpret_cast<const char *>(cpu_tensor.DataPtr()),
               static_cast<std::streamsize>(bytes));
   }
+  ofs.close();
+  CHECK(ofs) << "Failed to write state dictionary: " << path;
   return locations;
 }
 
@@ -438,7 +440,9 @@ Checkpoint::LoadStateDict(const std::filesystem::path &path) {
         << "Tensor bytes mismatch for key: " << name;
     ifs.read(reinterpret_cast<char *>(tensor->DataPtr()),
              static_cast<std::streamsize>(bytes));
-    state.emplace(name, tensor);
+    CHECK(ifs) << "Truncated checkpoint tensor: " << name;
+    CHECK(state.emplace(name, tensor).second)
+        << "Duplicate checkpoint tensor: " << name;
   }
 
   return state;
@@ -537,7 +541,7 @@ void Checkpoint::SaveLocalShard(
     std::unordered_map<std::string, std::shared_ptr<Tensor>> filtered_sd;
     for (const auto &[key, info] : sharded_sd.tensors) {
       // Optimizer tensors are serialized separately.
-      if (key.starts_with(optimizers::kAdamOptimizerPrefix)) {
+      if (optimizers::IsOptimizerStateKey(key)) {
         continue;
       }
       CHECK(!info.local_key.empty())
@@ -561,7 +565,7 @@ void Checkpoint::SaveLocalShard(
     std::unordered_map<std::string, std::shared_ptr<Tensor>>
         global_optimizer_state;
     for (const auto &[key, info] : sharded_sd.tensors) {
-      if (!key.starts_with(optimizers::kAdamOptimizerPrefix)) {
+      if (!optimizers::IsOptimizerStateKey(key)) {
         continue;
       }
       CHECK(!info.local_key.empty())

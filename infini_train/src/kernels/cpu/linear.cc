@@ -1,7 +1,11 @@
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <vector>
 
+#ifdef __APPLE__
+#include <Accelerate/Accelerate.h>
+#endif
 #include "Eigen/Dense"
 #include "glog/logging.h"
 
@@ -45,6 +49,21 @@ std::shared_ptr<Tensor> LinearForward(const std::shared_ptr<Tensor> &input,
   *output_dims.rbegin() = out_features;
   auto output = std::make_shared<Tensor>(output_dims, DataType::kFLOAT32);
 
+#ifdef __APPLE__
+  const int rows = input->NumElements() / in_features;
+  float *dst = static_cast<float *>(output->DataPtr());
+  if (bias) {
+    auto *b = static_cast<const float *>(bias->DataPtr());
+    for (int i = 0; i < rows; ++i)
+      std::copy_n(b, out_features, dst + i * out_features);
+  }
+  cblas_sgemm(CblasRowMajor, CblasNoTrans,
+              transpose ? CblasTrans : CblasNoTrans, rows, out_features,
+              in_features, 1.f, static_cast<const float *>(input->DataPtr()),
+              in_features, static_cast<const float *>(weight->DataPtr()),
+              transpose ? in_features : out_features, bias ? 1.f : 0.f, dst,
+              out_features);
+#else
   if (transpose) {
     output->EigenMatrix() =
         input->EigenMatrix() * weight->EigenMatrix().transpose();
@@ -56,6 +75,7 @@ std::shared_ptr<Tensor> LinearForward(const std::shared_ptr<Tensor> &input,
     output->EigenMatrix().rowwise() += bias->EigenVector();
   }
 
+#endif
   return output;
 }
 
@@ -75,6 +95,15 @@ std::shared_ptr<Tensor> LinearBackwardInput(
   */
   CHECK_GE(input_dims.size(), 2);
   auto grad_input = std::make_shared<Tensor>(input_dims, DataType::kFLOAT32);
+#ifdef __APPLE__
+  cblas_sgemm(
+      CblasRowMajor, CblasNoTrans, transpose ? CblasNoTrans : CblasTrans,
+      grad_output->NumElements() / out_features, in_features, out_features, 1.f,
+      static_cast<const float *>(grad_output->DataPtr()), out_features,
+      static_cast<const float *>(weight->DataPtr()),
+      transpose ? in_features : out_features, 0.f,
+      static_cast<float *>(grad_input->DataPtr()), in_features);
+#else
   if (transpose) {
     grad_input->EigenMatrix() =
         grad_output->EigenMatrix() * weight->EigenMatrix();
@@ -82,6 +111,7 @@ std::shared_ptr<Tensor> LinearBackwardInput(
     grad_input->EigenMatrix() =
         grad_output->EigenMatrix() * weight->EigenMatrix().transpose();
   }
+#endif
   return grad_input;
 }
 
@@ -102,6 +132,16 @@ std::shared_ptr<Tensor> LinearBackwardWeight(
       transpose ? std::vector<int64_t>{out_features, in_features}
                 : std::vector<int64_t>{in_features, out_features};
   auto grad_weight = std::make_shared<Tensor>(weight_dims, DataType::kFLOAT32);
+#ifdef __APPLE__
+  const auto &lhs = transpose ? grad_output : input;
+  const auto &rhs = transpose ? input : grad_output;
+  int m = weight_dims[0], n = weight_dims[1],
+      k = input->NumElements() / in_features;
+  cblas_sgemm(CblasRowMajor, CblasTrans, CblasNoTrans, m, n, k, 1.f,
+              static_cast<const float *>(lhs->DataPtr()), m,
+              static_cast<const float *>(rhs->DataPtr()), n, 0.f,
+              static_cast<float *>(grad_weight->DataPtr()), n);
+#else
   if (transpose) {
     grad_weight->EigenMatrix() =
         grad_output->EigenMatrix().transpose() * input->EigenMatrix();
@@ -109,6 +149,7 @@ std::shared_ptr<Tensor> LinearBackwardWeight(
     grad_weight->EigenMatrix() =
         input->EigenMatrix().transpose() * grad_output->EigenMatrix();
   }
+#endif
   return grad_weight;
 }
 

@@ -1,0 +1,131 @@
+{
+  "source": "cupti.sqlite",
+  "mode": "training_steps",
+  "activity_counts": {
+    "Kernel": 836,
+    "Memcpy": 201,
+    "Memset": 18
+  },
+  "first_step": 11,
+  "step_count": 3,
+  "ranks": [
+    {
+      "rank": 0,
+      "step": 11,
+      "activities": 695,
+      "kernels": 553,
+      "active_ns": 22508946,
+      "sum_activity_ns": 22543377,
+      "copy_bytes": 90965600,
+      "wall_ns": 11528240,
+      "gpu_ids": [
+        0
+      ],
+      "unattributed": 343,
+      "phases": [
+        {
+          "phase": "Unattributed",
+          "device": 0,
+          "span_ns": 11064910,
+          "activities": 343,
+          "kernels": 274,
+          "active_ns": 11013455,
+          "sum_activity_ns": 11030862,
+          "copy_bytes": 44695852
+        },
+        {
+          "phase": "Input",
+          "device": 0,
+          "span_ns": 46527,
+          "activities": 4,
+          "kernels": 0,
+          "active_ns": 32319,
+          "sum_activity_ns": 32319,
+          "copy_bytes": 1573896
+        },
+        {
+          "phase": "GraphReplay",
+          "device": 0,
+          "span_ns": 11512964,
+          "activities": 348,
+          "kernels": 279,
+          "active_ns": 11463172,
+          "sum_activity_ns": 11480196,
+          "copy_bytes": 44695852
+        }
+      ]
+    },
+    {
+      "rank": 0,
+      "step": 12,
+      "activities": 352,
+      "kernels": 279,
+      "active_ns": 11517768,
+      "sum_activity_ns": 11534790,
+      "copy_bytes": 46269748,
+      "wall_ns": 11567323,
+      "gpu_ids": [
+        0
+      ],
+      "unattributed": 0,
+      "phases": [
+        {
+          "phase": "Input",
+          "device": 0,
+          "span_ns": 47391,
+          "activities": 4,
+          "kernels": 0,
+          "active_ns": 34079,
+          "sum_activity_ns": 34079,
+          "copy_bytes": 1573896
+        },
+        {
+          "phase": "GraphReplay",
+          "device": 0,
+          "span_ns": 11531556,
+          "activities": 348,
+          "kernels": 279,
+          "active_ns": 11483689,
+          "sum_activity_ns": 11500711,
+          "copy_bytes": 44695852
+        }
+      ]
+    },
+    {
+      "rank": 0,
+      "step": 13,
+      "activities": 8,
+      "kernels": 4,
+      "active_ns": 412406,
+      "sum_activity_ns": 412406,
+      "copy_bytes": 1573896,
+      "wall_ns": 11562000,
+      "gpu_ids": [
+        0
+      ],
+      "unattributed": 0,
+      "phases": [
+        {
+          "phase": "Input",
+          "device": 0,
+          "span_ns": 50655,
+          "activities": 4,
+          "kernels": 0,
+          "active_ns": 32991,
+          "sum_activity_ns": 32991,
+          "copy_bytes": 1573896
+        },
+        {
+          "phase": "GraphReplay",
+          "device": 0,
+          "span_ns": 379671,
+          "activities": 4,
+          "kernels": 4,
+          "active_ns": 379415,
+          "sum_activity_ns": 379415,
+          "copy_bytes": 0
+        }
+      ]
+    }
+  ]
+}

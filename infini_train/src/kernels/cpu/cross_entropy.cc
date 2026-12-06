@@ -1,12 +1,8 @@
-#include <stdint.h>
-
 #include <algorithm>
+#include <array>
 #include <cmath>
-#include <functional>
-#include <limits>
+#include <cstdint>
 #include <memory>
-#include <numeric>
-#include <ostream>
 #include <vector>
 
 #include "glog/logging.h"
@@ -18,119 +14,88 @@
 
 namespace infini_train::kernels::cpu {
 namespace {
-constexpr float kNegativeInfinity = -std::numeric_limits<float>::infinity();
-}
+using RowChunk = std::array<float, 4>;
 
+RowChunk Exp(RowChunk values) {
+  for (auto &value : values) value = std::exp(value);
+  return values;
+}
+float Log(float x) { return std::log(x); }
+struct RowNormalizer {
+  float maximum, log_sum;
+};
+RowNormalizer Normalize(const float *row, int width) {
+  const float maximum = *std::max_element(row, row + width);
+  RowChunk sum{};
+  for (int start = 0; start < width; start += 4) {
+    RowChunk shifted{};
+    int count = std::min(4, width - start);
+    for (int i = 0; i < count; ++i) shifted[i] = row[start + i] - maximum;
+    auto terms = Exp(shifted);
+    for (int i = 0; i < count; ++i) sum[i] += terms[i];
+  }
+  return {maximum, Log((sum[0] + sum[2]) + (sum[1] + sum[3]))};
+}
+int64_t Label(const Tensor &target, int row, int width) {
+  int64_t label = target.Dtype() == DataType::kINT64
+                      ? static_cast<const int64_t *>(target.DataPtr())[row]
+                      : static_cast<const uint8_t *>(target.DataPtr())[row];
+  CHECK_GE(label, 0);
+  CHECK_LT(label, width);
+  return label;
+}
+int CheckBatch(const Tensor &input, const Tensor &target) {
+  CHECK_GE(input.Dims().size(), 2);
+  CHECK(input.Dtype() == DataType::kFLOAT32);
+  CHECK(target.Dtype() == DataType::kINT64 ||
+        target.Dtype() == DataType::kUINT8);
+  int width = input.Dims().back();
+  CHECK_GT(width, 0);
+  CHECK_EQ(input.NumElements() / width, target.NumElements());
+  return width;
+}
+}  // namespace
 std::shared_ptr<Tensor> CrossEntropyForward(
     const std::shared_ptr<Tensor> &input,
     const std::shared_ptr<Tensor> &target) {
-  const auto &input_dims = input->Dims();
-  CHECK_GE(input_dims.size(), 2);
-  const int64_t bs = std::accumulate(input_dims.rbegin() + 1, input_dims.rend(),
-                                     1, std::multiplies<int64_t>{});
-  const int num_classes = *input_dims.rbegin();
-
-  auto output =
-      std::make_shared<Tensor>(std::vector<int64_t>{}, DataType::kFLOAT32);
-  static_cast<float *>(output->DataPtr())[0] = 0.0f;
-  for (int64_t i = 0; i < bs; ++i) {
-    float max_logit = kNegativeInfinity;
-    for (int64_t j = 0; j < num_classes; ++j) {
-      max_logit = std::max(
-          max_logit,
-          static_cast<const float *>(input->DataPtr())[i * num_classes + j]);
-    }
-    float sum_exp = 0.0f;
-    for (int64_t j = 0; j < num_classes; ++j) {
-      sum_exp += exp(
-          static_cast<const float *>(input->DataPtr())[i * num_classes + j] -
-          max_logit);
-    }
-    // TODO(dcj): support multi datatypes later
-    if (target->Dtype() == DataType::kUINT8) {
-      static_cast<float *>(output->DataPtr())[0] -=
-          log(exp(static_cast<const float *>(
-                      input->DataPtr())[i * num_classes +
-                                        static_cast<const uint8_t *>(
-                                            target->DataPtr())[i]] -
-                  max_logit) /
-              sum_exp);
-    } else if (target->Dtype() == DataType::kINT64) {
-      static_cast<float *>(output->DataPtr())[0] -=
-          log(exp(static_cast<const float *>(
-                      input->DataPtr())[i * num_classes +
-                                        static_cast<const int64_t *>(
-                                            target->DataPtr())[i]] -
-                  max_logit) /
-              sum_exp);
-    } else {
-      LOG(FATAL) << "Unsupported target data type: "
-                 << static_cast<int>(target->Dtype());
-    }
+  const int width = CheckBatch(*input, *target), n = target->NumElements();
+  const auto *row = static_cast<const float *>(input->DataPtr());
+  double total = 0;
+  for (int b = 0; b < n; ++b, row += width) {
+    auto norm = Normalize(row, width);
+    total -= ((row[Label(*target, b, width)] - norm.maximum) - norm.log_sum);
   }
-  static_cast<float *>(output->DataPtr())[0] /= bs;
-  return {output};
+  auto loss =
+      std::make_shared<Tensor>(std::vector<int64_t>{}, DataType::kFLOAT32);
+  *static_cast<float *>(loss->DataPtr()) = total / n;
+  return loss;
 }
-
 std::shared_ptr<Tensor> CrossEntropyBackward(
     const std::shared_ptr<Tensor> &input, const std::shared_ptr<Tensor> &target,
     const std::shared_ptr<Tensor> &grad_output) {
-  const auto &input_dims = input->Dims();
-  CHECK_GE(input_dims.size(), 2);
-  const int64_t bs = std::accumulate(input_dims.rbegin() + 1, input_dims.rend(),
-                                     1, std::multiplies<int64_t>{});
-  const int num_classes = *input_dims.rbegin();
-
-  CHECK_EQ(grad_output->Dims().size(), 0);
-  auto grad_input = std::make_shared<Tensor>(input->Dims(), DataType::kFLOAT32);
-  std::vector<float> softmax(bs * num_classes, 0.0f);
-  for (int64_t i = 0; i < bs; ++i) {
-    float max_logit = kNegativeInfinity;
-    for (int64_t j = 0; j < num_classes; ++j) {
-      max_logit = std::max(
-          max_logit,
-          static_cast<const float *>(input->DataPtr())[i * num_classes + j]);
-    }
-    float sum_exp = 0.0f;
-    for (int64_t j = 0; j < num_classes; ++j) {
-      sum_exp += exp(
-          static_cast<const float *>(input->DataPtr())[i * num_classes + j] -
-          max_logit);
-    }
-    for (int64_t j = 0; j < num_classes; ++j) {
-      const auto idx = i * num_classes + j;
-      softmax[idx] =
-          exp(static_cast<const float *>(input->DataPtr())[idx] - max_logit) /
-          sum_exp;
+  const int width = CheckBatch(*input, *target), n = target->NumElements();
+  CHECK(grad_output->Dims().empty());
+  const float scale = *static_cast<const float *>(grad_output->DataPtr()) / n;
+  const auto *row = static_cast<const float *>(input->DataPtr());
+  auto grad = std::make_shared<Tensor>(input->Dims(), DataType::kFLOAT32);
+  auto *dst = static_cast<float *>(grad->DataPtr());
+  for (int b = 0; b < n; ++b, row += width, dst += width) {
+    auto norm = Normalize(row, width);
+    auto label = Label(*target, b, width);
+    for (int start = 0; start < width; start += 4) {
+      RowChunk logp{};
+      int count = std::min(4, width - start);
+      for (int i = 0; i < count; ++i)
+        logp[i] = (row[start + i] - norm.maximum) - norm.log_sum;
+      auto probs = Exp(logp);
+      for (int i = 0; i < count; ++i)
+        dst[start + i] = probs[i] * scale - (start + i == label ? scale : 0.f);
     }
   }
-  for (int64_t i = 0; i < bs; ++i) {
-    auto target_idx = 0;
-    // TODO(dcj): support multi datatypes later
-    if (target->Dtype() == DataType::kUINT8) {
-      target_idx = static_cast<const uint8_t *>(target->DataPtr())[i];
-    } else if (target->Dtype() == DataType::kINT64) {
-      target_idx = static_cast<const int64_t *>(target->DataPtr())[i];
-    } else {
-      LOG(FATAL) << "Unsupported target data type: "
-                 << static_cast<int>(target->Dtype());
-    }
-    for (int64_t j = 0; j < num_classes; ++j) {
-      const auto idx = i * num_classes + j;
-      static_cast<float *>(grad_input->DataPtr())[idx] =
-          static_cast<const float *>(grad_output->DataPtr())[0] *
-          (softmax[idx] - (j == target_idx ? 1.0f : 0.0f)) / bs;
-    }
-  }
-  return {grad_input};
+  return grad;
 }
+REGISTER_KERNEL(Device::DeviceType::kCPU, CrossEntropyForward,
+                CrossEntropyForward)
+REGISTER_KERNEL(Device::DeviceType::kCPU, CrossEntropyBackward,
+                CrossEntropyBackward)
 }  // namespace infini_train::kernels::cpu
-
-#define REGISTER_CPU_CROSS_ENTROPY_KERNEL(kernel_name)                 \
-  REGISTER_KERNEL(infini_train::Device::DeviceType::kCPU, kernel_name, \
-                  infini_train::kernels::cpu::kernel_name)
-
-REGISTER_CPU_CROSS_ENTROPY_KERNEL(CrossEntropyForward)
-REGISTER_CPU_CROSS_ENTROPY_KERNEL(CrossEntropyBackward)
-
-#undef REGISTER_CPU_CROSS_ENTROPY_KERNEL

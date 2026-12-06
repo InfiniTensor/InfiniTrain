@@ -77,37 +77,155 @@ void Optimizer::set_initial_learning_rate(float lr) {
 }
 
 namespace optimizers {
+bool IsOptimizerStateKey(std::string_view key) {
+  return key.starts_with(kAdamOptimizerPrefix) ||
+         key.starts_with(kSgdMomentumPrefix);
+}
 
 SGD::SGD(const std::vector<std::shared_ptr<Tensor>> &params,
-         float learning_rate)
-    : Optimizer(params, learning_rate) {}
+         float learning_rate, float momentum, float weight_decay)
+    : Optimizer(params, learning_rate),
+      momentum_(momentum),
+      weight_decay_(weight_decay) {
+  InitMomentum();
+}
 
-SGD::SGD(const NamedParameterList &named_params, float learning_rate)
-    : Optimizer(named_params, learning_rate) {}
+SGD::SGD(const NamedParameterList &params, float learning_rate, float momentum,
+         float weight_decay)
+    : Optimizer(params, learning_rate),
+      momentum_(momentum),
+      weight_decay_(weight_decay) {
+  InitMomentum();
+}
 
-void SGD::Step() {
-  for (auto param : params_) {
+void SGD::InitMomentum() {
+  CHECK_GE(momentum_, 0.f);
+  CHECK_GE(weight_decay_, 0.f);
+  if (momentum_ == 0) return;
+  for (const auto &param : params_) {
+    auto v = std::make_shared<Tensor>(param->Dims(), param->Dtype(),
+                                      param->GetDevice());
+    v->Fill(0.f);
+    velocity_.push_back(v);
+  }
+}
+
+std::unordered_map<std::string, std::shared_ptr<Tensor>> SGD::StateDict()
+    const {
+  std::unordered_map<std::string, std::shared_ptr<Tensor>> result;
+  for (size_t i = 0; i < velocity_.size(); ++i) {
+    auto name =
+        parameter_names_.empty() ? std::to_string(i) : parameter_names_[i];
+    result.emplace(std::string(kSgdMomentumPrefix) + name, velocity_[i]);
+  }
+  return result;
+}
+
+void SGD::LoadStateDict(
+    const std::unordered_map<std::string, std::shared_ptr<Tensor>> &state) {
+  for (const auto &[name, v] : StateDict()) {
+    const auto &src = state.at(name);
+    CHECK(src->Dims() == v->Dims() && src->Dtype() == v->Dtype());
+    v->CopyFrom(src);
+  }
+}
+
+void SGD::Step() { StepImpl(nullptr); }
+
+void SGD::StepWithDeviceLR(const std::shared_ptr<Tensor> &lr_device) {
+  StepImpl(lr_device);
+}
+
+void SGD::StepImpl(const std::shared_ptr<Tensor> &lr_device) {
+  if (params_.empty()) return;
+  auto first_device = params_[0]->GetDevice();
+  if (first_device.IsCUDA() &&
+      (momentum_ != 0 || weight_decay_ != 0 || lr_device)) {
+    // Check if all active FP32 parameters live on the same CUDA device.
+    bool can_fuse = true;
+    std::vector<std::shared_ptr<Tensor>> active_params, active_grads,
+        active_vels;
+    active_params.reserve(params_.size());
+    active_grads.reserve(params_.size());
+    active_vels.reserve(params_.size());
+    for (size_t i = 0; i < params_.size(); ++i) {
+      const auto &param = params_[i];
+      if (!param->grad()) {
+        LOG(INFO) << "Skipping param with null grad.";
+        continue;
+      }
+      if (param->GetDevice() != first_device ||
+          param->Dtype() != DataType::kFLOAT32) {
+        can_fuse = false;
+        break;
+      }
+      active_params.push_back(param);
+      active_grads.push_back(param->grad());
+      active_vels.push_back(momentum_ != 0 ? velocity_[i] : nullptr);
+    }
+    if (can_fuse && !active_params.empty()) {
+      core::DeviceGuard guard(first_device);
+      std::vector<const void *> sig;
+      sig.reserve(active_params.size() * 3);
+      for (size_t i = 0; i < active_params.size(); ++i) {
+        sig.push_back(active_params[i]->DataPtr());
+        sig.push_back(active_grads[i]->DataPtr());
+        sig.push_back(active_vels[i] ? active_vels[i]->DataPtr() : nullptr);
+      }
+      if (!fused_meta_ || sig != fused_sig_) {
+        auto built = Dispatcher::Instance()
+                         .Call<std::pair<std::shared_ptr<Tensor>, int>>(
+                             {first_device.type(), "SGDBuildFusedMeta"},
+                             active_params, active_grads, active_vels);
+        fused_meta_ = std::move(built.first);
+        fused_total_blocks_ = built.second;
+        fused_num_tensors_ = static_cast<int>(active_params.size());
+        fused_sig_ = std::move(sig);
+      }
+      Dispatcher::Instance().Call<void>(
+          {first_device.type(), "SGDFusedUpdate"}, fused_meta_,
+          fused_num_tensors_, fused_total_blocks_, lr_device, learning_rate_,
+          momentum_, weight_decay_);
+      return;
+    }
+  }
+  CHECK(!lr_device) << "StepWithDeviceLR requires all active FP32 parameters "
+                       "on one CUDA device";
+  for (size_t i = 0; i < params_.size(); ++i) {
+    const auto &param = params_[i];
     if (!param->grad()) {
       LOG(INFO) << "Skipping param with null grad.";
       continue;
     }
     auto device = param->GetDevice();
     core::DeviceGuard guard(device);
+    if (momentum_ != 0 || weight_decay_ != 0) {
+      auto v = momentum_ != 0 ? velocity_[i] : nullptr;
+      Dispatcher::Instance().Call<void>({device.type(), "SGDUpdate"}, param,
+                                        param->grad(), v, learning_rate_,
+                                        momentum_, weight_decay_);
+      continue;
+    }
     auto kernel =
         Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
     kernel.Call<void>(param->grad(), -learning_rate_, param);
   }
 }
 
-OptimizerCreator SGD::Create(float learning_rate) {
-  return [learning_rate](const std::vector<std::shared_ptr<Tensor>> &params) {
-    return std::make_shared<SGD>(params, learning_rate);
+OptimizerCreator SGD::Create(float learning_rate, float momentum,
+                             float weight_decay) {
+  return [learning_rate, momentum,
+          weight_decay](const std::vector<std::shared_ptr<Tensor>> &params) {
+    return std::make_shared<SGD>(params, learning_rate, momentum, weight_decay);
   };
 }
 
-OptimizerCreatorNamed SGD::CreateNamed(float learning_rate) {
-  return [learning_rate](const NamedParameterList &named_params) {
-    return std::make_shared<SGD>(named_params, learning_rate);
+OptimizerCreatorNamed SGD::CreateNamed(float learning_rate, float momentum,
+                                       float weight_decay) {
+  return [learning_rate, momentum,
+          weight_decay](const NamedParameterList &named_params) {
+    return std::make_shared<SGD>(named_params, learning_rate, momentum,
+                                 weight_decay);
   };
 }
 

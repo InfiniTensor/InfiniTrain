@@ -24,7 +24,7 @@ find_path(NCCL_INCLUDE_DIR
 
 # Find library
 find_library(NCCL_LIBRARY
-    NAMES nccl
+    NAMES nccl libnccl.so.2
     PATHS ${_NCCL_PATHS}
     PATH_SUFFIXES lib lib64
 )

@@ -405,6 +405,18 @@ std::vector<std::shared_ptr<Tensor>> Module::operator()(
   return output_tensors;
 }
 
+void Module::Train(bool training) {
+  Apply([training](Module *module) { module->training_ = training; });
+}
+
+void Module::Eval() { Train(false); }
+
+bool Module::IsTraining() const { return training_; }
+
+bool Module::HasForwardHooks() const {
+  return !forward_pre_hooks_.empty() || !forward_post_hooks_.empty();
+}
+
 void Module::To(Device device) {
   if (device == device_) {
     return;
@@ -434,7 +446,11 @@ void Module::To(DataType dtype) {
     new_parameters.emplace(name, std::make_shared<Tensor>(param->To(dtype)));
   }
   for (auto &[name, buffer] : buffers_) {
-    new_buffers.emplace(name, std::make_shared<Tensor>(buffer->To(dtype)));
+    if (IsFloatingPointDType(dtype) && !IsFloatingPointDType(buffer->Dtype())) {
+      new_buffers.emplace(name, buffer);
+    } else {
+      new_buffers.emplace(name, std::make_shared<Tensor>(buffer->To(dtype)));
+    }
   }
   parameters_ = std::move(new_parameters);
   buffers_ = std::move(new_buffers);
