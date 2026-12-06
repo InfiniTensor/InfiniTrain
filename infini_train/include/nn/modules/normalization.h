@@ -30,6 +30,27 @@ class LayerNorm : public CloneableModule<LayerNorm> {
   const float eps_ = 1e-5f;
 };
 
+class BatchNorm2d : public CloneableModule<BatchNorm2d> {
+ public:
+  static constexpr char kType[] = "BatchNorm2d";
+  static constexpr char kParamWeightName[] = "weight";
+  static constexpr char kParamBiasName[] = "bias";
+  static constexpr char kRunningMeanName[] = "running_mean";
+  static constexpr char kRunningVarName[] = "running_var";
+
+  BatchNorm2d(int64_t num_features, float eps = 1e-5f, float momentum = 0.1f,
+              Device device = Device());
+
+  std::vector<std::shared_ptr<Tensor>> Forward(
+      const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
+
+ private:
+  void ResetParameters();
+
+  const float eps_ = 1e-5f;
+  const float momentum_ = 0.1f;
+};
+
 class RMSNorm : public CloneableModule<RMSNorm> {
  public:
   static constexpr char kType[] = "RMSNorm";

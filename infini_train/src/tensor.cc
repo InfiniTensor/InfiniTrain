@@ -12,6 +12,17 @@
 #include <numeric>
 #include <sstream>
 #include <unordered_map>
+#include <vector>
+
+#ifdef USE_CUDA
+#include <mutex>
+
+#include <cuda_runtime_api.h>
+
+#include "infini_train/include/common/cuda/common_cuda.h"
+
+#include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
+#endif
 
 #include "Eigen/Dense"
 #include "glog/logging.h"
@@ -37,16 +48,102 @@ PrintOptions &PrintOptions::Get() {
   return instance;
 }
 
+#ifdef USE_CUDA
+namespace {
+// A small CUDA block cache. Calling cudaMalloc/cudaMallocAsync for every
+// temporary tensor costs ~0.85 ms per 32 MB on a 3090, which dominates
+// convolution / normalization kernels. PyTorch avoids this with a caching
+// allocator; we reuse exact-size blocks here. A CUDA event recorded on the
+// freeing stream is waited on by the reusing stream so stream-ordered reuse
+// stays correct.
+struct CachedBlock {
+  void *ptr;
+  // Stream the block was last released on. Reuse on the same stream needs no
+  // event: stream order already guarantees the previous kernels are done.
+  cudaStream_t stream;
+};
+
+struct CudaBlockCache {
+  std::mutex mutex;
+  std::unordered_map<int, std::unordered_map<size_t, std::vector<CachedBlock>>>
+      blocks;
+
+  ~CudaBlockCache() {
+    for (auto &[dev, by_size] : blocks) {
+      for (auto &[size, list] : by_size) {
+        for (auto &block : list) {
+          cudaFree(block.ptr);
+        }
+      }
+    }
+  }
+
+  void *Alloc(size_t size, cudaStream_t stream, int device_index) {
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      auto &list = blocks[device_index][size];
+      if (!list.empty()) {
+        auto block = list.back();
+        list.pop_back();
+        if (block.stream != stream) {
+          // Cross-stream reuse: record an event on the releasing stream now.
+          // Recording after the fact is safe because every prior use of the
+          // block was enqueued before this point in that stream.
+          cudaEvent_t event = nullptr;
+          CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
+          CUDA_CHECK(cudaEventRecord(event, block.stream));
+          CUDA_CHECK(cudaStreamWaitEvent(stream, event, 0));
+          CUDA_CHECK(cudaEventDestroy(event));
+        }
+        return block.ptr;
+      }
+    }
+    void *ptr = nullptr;
+    CUDA_CHECK(cudaMalloc(&ptr, size));
+    return ptr;
+  }
+
+  void Free(void *ptr, size_t size, cudaStream_t stream, int device_index) {
+    std::lock_guard<std::mutex> lock(mutex);
+    blocks[device_index][size].push_back({ptr, stream});
+  }
+};
+
+CudaBlockCache &GetCudaBlockCache() {
+  static CudaBlockCache cache;
+  return cache;
+}
+}  // namespace
+#endif
+
 TensorBuffer::TensorBuffer(Device device, size_t size)
     : device_(device), size_(size) {
   core::DeviceGuard guard(device);
   auto *impl = core::GetDeviceGuardImpl(device.type());
+#ifdef USE_CUDA
+  if (device.type() == Device::DeviceType::kCUDA) {
+    auto *stream = dynamic_cast<infini_train::core::cuda::CudaStream *>(
+        impl->GetStream(device));
+    data_ =
+        GetCudaBlockCache().Alloc(size, stream->cuda_stream(), device.index());
+    return;
+  }
+#endif
   impl->MallocAsync(&data_, size, impl->GetStream(device));
 }
 
 TensorBuffer::~TensorBuffer() {
   core::DeviceGuard guard(device_);
   auto *impl = core::GetDeviceGuardImpl(device_.type());
+#ifdef USE_CUDA
+  if (data_ && device_.type() == Device::DeviceType::kCUDA) {
+    auto *stream = dynamic_cast<infini_train::core::cuda::CudaStream *>(
+        impl->GetStream(device_));
+    GetCudaBlockCache().Free(data_, size_, stream->cuda_stream(),
+                             device_.index());
+    return;
+  }
+#endif
   impl->FreeAsync(data_, impl->GetStream(device_));
 }
 
@@ -614,7 +711,22 @@ void Tensor::set_grad(const std::shared_ptr<Tensor> &grad) {
   if (grad) {
     CHECK(grad->GetDevice() == GetDevice());
     CHECK(grad->Dtype() == Dtype());
-    CHECK(grad->Dims() == Dims());
+    if (grad->Dims() != Dims()) {
+      auto format_dims = [](const std::vector<int64_t> &dims) {
+        std::ostringstream ss;
+        ss << "[";
+        for (size_t i = 0; i < dims.size(); ++i) {
+          if (i) {
+            ss << ",";
+          }
+          ss << dims[i];
+        }
+        ss << "]";
+        return ss.str();
+      };
+      LOG(FATAL) << "gradient dims " << format_dims(grad->Dims())
+                 << " do not match tensor dims " << format_dims(Dims());
+    }
     grad_ = grad;
   } else {
     grad_.reset();

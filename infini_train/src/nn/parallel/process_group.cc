@@ -279,14 +279,23 @@ std::shared_ptr<Work> ProcessGroup::Broadcast(
   auto work = std::make_shared<Work>(device, comm);
   runtime_impl_->EventRecord(work->ready_event(), compute_stream);
   runtime_impl_->StreamWaitEvent(comm_stream, work->ready_event(), 0);
-  for (const auto &tensor : tensors) {
-    CHECK_NOTNULL(tensor);
-    CHECK_EQ(device, tensor->GetDevice());
-    const void *send_buffer =
-        (group_rank == root_rank_in_group) ? tensor->DataPtr() : nullptr;
-    ccl_impl_->Broadcast(send_buffer, tensor->DataPtr(), tensor->NumElements(),
-                         tensor->Dtype(), root_rank_in_group, comm,
-                         comm_stream);
+  {
+    // Batch per-buffer broadcasts into one NCCL group. Module buffers (such
+    // as every BatchNorm running statistic) are numerous and small; grouping
+    // them avoids serial host launch overhead on every DDP forward.
+    std::unique_ptr<core::CclGroupGuard> ccl_group_guard;
+    if (device.type() == Device::DeviceType::kCUDA) {
+      ccl_group_guard = std::make_unique<core::CclGroupGuard>(device.type());
+    }
+    for (const auto &tensor : tensors) {
+      CHECK_NOTNULL(tensor);
+      CHECK_EQ(device, tensor->GetDevice());
+      const void *send_buffer =
+          (group_rank == root_rank_in_group) ? tensor->DataPtr() : nullptr;
+      ccl_impl_->Broadcast(send_buffer, tensor->DataPtr(),
+                           tensor->NumElements(), tensor->Dtype(),
+                           root_rank_in_group, comm, comm_stream);
+    }
   }
   runtime_impl_->EventRecord(work->done_event(), comm_stream);
 

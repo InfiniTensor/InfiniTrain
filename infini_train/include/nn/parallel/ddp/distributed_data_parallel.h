@@ -45,6 +45,10 @@ class DistributedDataParallel : public nn::Module {
 
   void FinishGradSync();
 
+  // Broadcast module buffers from the data-parallel root rank to all ranks.
+  // Called at the start of Forward when `broadcast_buffers` is enabled.
+  void BroadcastBuffers();
+
   DistributedDataParallelConfig ddp_config() const;
 
   const std::vector<std::shared_ptr<ParamAndGradBuffer>> &param_grad_buffers()

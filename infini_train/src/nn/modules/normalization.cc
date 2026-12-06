@@ -5,6 +5,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include "glog/logging.h"
+
 #include "infini_train/include/autograd/normalization.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
@@ -43,6 +45,50 @@ std::vector<std::shared_ptr<Tensor>> LayerNorm::Forward(
 void LayerNorm::ResetParameters() {
   init::Ones(parameters_[kParamWeightName]);
   init::Zeros(parameters_[kParamBiasName]);
+}
+
+BatchNorm2d::BatchNorm2d(int64_t num_features, float eps, float momentum,
+                         Device device)
+    : CloneableModule(kType), eps_(eps), momentum_(momentum) {
+  CHECK_GT(num_features, 0);
+  device_ = device;
+
+  parameters_[kParamWeightName] =
+      std::make_shared<Tensor>(std::vector<int64_t>{num_features},
+                               DataType::kFLOAT32, device_)
+          ->RequiresGrad();
+  parameters_[kParamBiasName] =
+      std::make_shared<Tensor>(std::vector<int64_t>{num_features},
+                               DataType::kFLOAT32, device_)
+          ->RequiresGrad();
+
+  // Running statistics are buffers: they live in StateDict and follow To(),
+  // but are never handed to an Optimizer.
+  RegisterBuffer(kRunningMeanName,
+                 std::make_shared<Tensor>(std::vector<int64_t>{num_features},
+                                          DataType::kFLOAT32, device_));
+  RegisterBuffer(kRunningVarName,
+                 std::make_shared<Tensor>(std::vector<int64_t>{num_features},
+                                          DataType::kFLOAT32, device_));
+  ResetParameters();
+}
+
+void BatchNorm2d::ResetParameters() {
+  init::Ones(parameters_[kParamWeightName]);
+  init::Zeros(parameters_[kParamBiasName]);
+  buffers_[kRunningMeanName]->Fill(0.0f);
+  buffers_[kRunningVarName]->Fill(1.0f);
+}
+
+std::vector<std::shared_ptr<Tensor>> BatchNorm2d::Forward(
+    const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
+  CHECK_EQ(input_tensors.size(), 1);
+  auto outputs =
+      std::make_shared<autograd::BatchNorm>(eps_, momentum_, IsTraining())
+          ->Apply({input_tensors[0], parameters_[kParamWeightName],
+                   parameters_[kParamBiasName], buffers_[kRunningMeanName],
+                   buffers_[kRunningVarName]});
+  return {outputs[0]};
 }
 
 RMSNorm::RMSNorm(int64_t dim, float eps, Device device)

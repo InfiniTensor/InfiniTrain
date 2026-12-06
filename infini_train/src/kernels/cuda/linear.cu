@@ -82,7 +82,8 @@ std::shared_ptr<Tensor> LinearForward(const std::shared_ptr<Tensor> &input,
     int num_blocks =
         (bs * out_features + threads_per_block - 1) / threads_per_block;
 
-    core::cuda::DispatchCudaFunc<DataType::kFLOAT32, DataType::kBFLOAT16>(
+    core::cuda::DispatchCudaFunc<DataType::kFLOAT32, DataType::kFLOAT16,
+                                 DataType::kBFLOAT16>(
         dtype,
         [=]<typename T>() {
           BiasCopyKernel<<<num_blocks, threads_per_block, 0, cuda_stream>>>(

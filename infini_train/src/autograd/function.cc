@@ -9,6 +9,7 @@
 #include "infini_train/include/autograd/grad_mode.h"
 #include "infini_train/include/common/hook.h"  // IWYU pragma: keep
 #include "infini_train/include/core/runtime/device_guard.h"
+#include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
@@ -202,7 +203,10 @@ std::vector<std::shared_ptr<Tensor>> Function::Apply(
   // FunctionCtx if needed.
   ctx_.set_forward_autocast_context(GetCurrentAutocastContext());
   auto compute_inputs = input_tensors;
+  original_input_dtypes_.clear();
+  original_input_dtypes_.reserve(input_tensors.size());
   for (auto &t : compute_inputs) {
+    original_input_dtypes_.push_back(t ? t->Dtype() : DataType::kBOOL);
     tls_autocast_context.Autocast(type_, t);
   }
 
@@ -336,6 +340,15 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
       autograd::NoGradGuard no_grad;
       // no_grad in autograd.Function.Backward()
       grad_inputs = Backward(grad_outputs_);
+    }
+
+    CHECK_EQ(grad_inputs.size(), original_input_dtypes_.size());
+    for (size_t idx = 0; idx < grad_inputs.size(); ++idx) {
+      if (grad_inputs[idx] &&
+          grad_inputs[idx]->Dtype() != original_input_dtypes_[idx]) {
+        grad_inputs[idx] = std::make_shared<Tensor>(
+            grad_inputs[idx]->To(original_input_dtypes_[idx]));
+      }
     }
 
     // Call backward post-hooks

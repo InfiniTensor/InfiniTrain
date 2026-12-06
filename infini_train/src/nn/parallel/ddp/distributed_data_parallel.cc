@@ -339,6 +339,7 @@ ShardedStateDict DistributedDataParallel::BuildShardedStateDict(
 std::vector<std::shared_ptr<Tensor>> DistributedDataParallel::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   deferred_sync_pending_ = !deferred_sync_params_.empty();
+  BroadcastBuffers();
   auto outputs = (*modules_[kModuleName])(input_tensors);
   for (auto &reducer : reducers_) {
     reducer->PrepareForBackward();
@@ -374,6 +375,20 @@ std::unique_ptr<nn::NoSyncGuard> DistributedDataParallel::no_sync() {
   SetIsLastMicrobatch(false);
   return std::make_unique<nn::NoSyncGuard>(
       [this, previous] { SetIsLastMicrobatch(previous); });
+}
+
+void DistributedDataParallel::BroadcastBuffers() {
+  if (!ddp_config_.broadcast_buffers || dense_dp_pg_ == nullptr) {
+    return;
+  }
+  const auto buffers = modules_.at(kModuleName)->Buffers();
+  if (buffers.empty()) {
+    return;
+  }
+  // All buffers must be on the same device; validate at construction. Broadcast
+  // in place from group rank 0 so every data-parallel replica starts the
+  // forward with identical BatchNorm running statistics.
+  dense_dp_pg_->Broadcast(buffers, /*root_rank_in_group=*/0);
 }
 
 void DistributedDataParallel::FinishGradSync() {

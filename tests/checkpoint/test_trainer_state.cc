@@ -29,6 +29,7 @@ TEST_P(TrainerStateTest, DefaultValues) {
   TrainerState state;
   EXPECT_EQ(state.global_step, 0);
   EXPECT_EQ(state.consumed_train_samples, 0);
+  EXPECT_EQ(state.rng_state, 0U);
   EXPECT_EQ(state.n_layer, 0);
   EXPECT_EQ(state.n_head, 0);
   EXPECT_EQ(state.n_kv_head, 0);
@@ -75,6 +76,7 @@ TEST_P(TrainerStateTest, RoundTrip) {
   TrainerState saved{
       .global_step = 99,
       .consumed_train_samples = 5000,
+      .rng_state = 0xDEADBEEFCAFEBABEULL,
       .n_layer = 24,
       .n_head = 16,
       .n_kv_head = 8,
@@ -109,6 +111,7 @@ TEST_P(TrainerStateTest, RoundTrip) {
 
   EXPECT_EQ(loaded.global_step, 99);
   EXPECT_EQ(loaded.consumed_train_samples, 5000);
+  EXPECT_EQ(loaded.rng_state, 0xDEADBEEFCAFEBABEULL);
   EXPECT_EQ(loaded.n_layer, 24);
   EXPECT_EQ(loaded.n_head, 16);
   EXPECT_EQ(loaded.n_kv_head, 8);

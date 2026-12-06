@@ -85,6 +85,50 @@ DataLoaderIterator::operator*() const {
       << ", batch_size=" << batch_size_ << ", ddp_rank=" << ddp_rank_
       << ", ddp_world_size=" << ddp_world_size_;
   const size_t end_idx = std::min(start_idx + batch_size_, dataset_->Size());
+
+  // Fast path: datasets that support concurrent reads assemble the batch in
+  // place, in parallel, and write straight into the stacked tensors. This
+  // avoids the serial per-sample allocation + memcpy pass in Stack(), which
+  // otherwise dominates the CIFAR-10 training loop.
+  const size_t count = end_idx - start_idx;
+  if (dataset_->ThreadSafeRead() && count > 1) {
+    auto [probe_image, probe_label] = (*dataset_)[start_idx];
+    const auto &image_dims = probe_image->Dims();
+    const auto &label_dims = probe_label->Dims();
+    const int64_t image_flat =
+        std::accumulate(image_dims.begin(), image_dims.end(), int64_t{1},
+                        std::multiplies<int64_t>());
+    const int64_t label_flat =
+        std::accumulate(label_dims.begin(), label_dims.end(), int64_t{1},
+                        std::multiplies<int64_t>());
+    auto images = std::make_shared<Tensor>(
+        std::vector<int64_t>{static_cast<int64_t>(count), image_flat},
+        probe_image->Dtype());
+    auto labels = std::make_shared<Tensor>(
+        std::vector<int64_t>{static_cast<int64_t>(count), label_flat},
+        probe_label->Dtype());
+    const size_t image_bytes = probe_image->SizeInBytes();
+    const size_t label_bytes = probe_label->SizeInBytes();
+    auto *image_dst = static_cast<uint8_t *>(images->DataPtr());
+    auto *label_dst = static_cast<uint8_t *>(labels->DataPtr());
+    const int64_t n = static_cast<int64_t>(count);
+#ifdef USE_OMP
+    // Cap the team size: a batch is small, and waking one worker per core on a
+    // many-core host costs far more than the work itself.
+    const int workers =
+        static_cast<int>(std::min<int64_t>(8, std::max<int64_t>(1, n / 16)));
+#pragma omp parallel for schedule(static) num_threads(workers)
+#endif
+    for (int64_t i = 0; i < n; ++i) {
+      auto [data, label] = (*dataset_)[start_idx + i];
+      std::memcpy(image_dst + static_cast<size_t>(i) * image_bytes,
+                  data->DataPtr(), image_bytes);
+      std::memcpy(label_dst + static_cast<size_t>(i) * label_bytes,
+                  label->DataPtr(), label_bytes);
+    }
+    return {std::move(images), std::move(labels)};
+  }
+
   for (size_t idx = start_idx; idx < end_idx; ++idx) {
     auto &&[data, label] = dataset_->operator[](idx);
     data_vec.push_back(std::move(data));

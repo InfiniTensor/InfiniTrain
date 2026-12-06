@@ -81,6 +81,22 @@ __global__ void CrossEntropyForwardKernel(
   }
 }
 
+// Reduce the per-sample losses to their mean entirely on the device.
+template <size_t BLOCK_SIZE, typename InputType>
+__global__ void CrossEntropyMeanKernel(const InputType *__restrict__ losses,
+                                       InputType *__restrict__ out, int n) {
+  __shared__ typename cub::BlockReduce<float, BLOCK_SIZE>::TempStorage reduce;
+  float thread_sum = 0.0f;
+  for (int i = threadIdx.x; i < n; i += BLOCK_SIZE) {
+    thread_sum += common::cuda::Cast<float>(losses[i]);
+  }
+  const float total =
+      cub::BlockReduce<float, BLOCK_SIZE>(reduce).Sum(thread_sum);
+  if (threadIdx.x == 0) {
+    *out = common::cuda::Cast<InputType>(total / static_cast<float>(n));
+  }
+}
+
 std::shared_ptr<Tensor> CrossEntropyForward(
     const std::shared_ptr<Tensor> &input,
     const std::shared_ptr<Tensor> &target) {
@@ -120,21 +136,15 @@ std::shared_ptr<Tensor> CrossEntropyForward(
             <<<num_blocks, threads_per_block, 0, cuda_stream>>>(
                 input_ptr, target_ptr, batched_loss_ptr, bs, num_classes);
 
-        auto loss_cpu = batched_output->To(Device());
-        auto loss = std::make_shared<Tensor>(std::vector<int64_t>{},
-                                             input->Dtype(), Device());
-        auto loss_cpu_typed_ptr =
-            static_cast<const Tinput *>(loss_cpu.DataPtr());
-        const double loss_sum = std::accumulate(
-            loss_cpu_typed_ptr, loss_cpu_typed_ptr + bs, 0.0,
-            [](double acc, const Tinput &val) {
-              return acc + static_cast<double>(common::cuda::Cast<float>(val));
-            });
-        const float loss_mean =
-            static_cast<float>(loss_sum / static_cast<double>(bs));
-        static_cast<Tinput *>(loss->DataPtr())[0] = loss_mean;
-
-        return std::make_shared<Tensor>(loss->To(input->GetDevice()));
+        // Reduce the per-sample losses on the device. The previous host-side
+        // FP64 accumulation forced a D2H sync in the middle of every forward
+        // pass; this keeps the whole step asynchronous.
+        auto loss = std::make_shared<Tensor>(
+            std::vector<int64_t>{}, input->Dtype(), input->GetDevice());
+        CrossEntropyMeanKernel<threads_per_block, Tinput>
+            <<<1, threads_per_block, 0, cuda_stream>>>(
+                batched_loss_ptr, static_cast<Tinput *>(loss->DataPtr()), bs);
+        return loss;
       },
       "CUDA CrossEntropyForward");
 }
