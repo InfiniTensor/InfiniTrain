@@ -1,10 +1,12 @@
 #include "infini_train/include/core/ccl/ccl_utils.h"
 
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <stdint.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <compare>
@@ -20,12 +22,20 @@
 #include "infini_train/include/core/ccl/rendezvous_protocol.h"
 
 #include <netdb.h>
+#include <poll.h>
 
 namespace infini_train::core {
 namespace {
 int GetEnvInt(const char *name, int fallback) {
   const char *value = std::getenv(name);
-  return value == nullptr ? fallback : std::stoi(value);
+  if (value == nullptr) return fallback;
+  char *end = nullptr;
+  errno = 0;
+  const long parsed = std::strtol(value, &end, 10);
+  CHECK(errno == 0 && end != value && *end == '\0' && parsed > 0 &&
+        parsed <= std::numeric_limits<int>::max())
+      << name << " must be a positive integer, got: " << value;
+  return static_cast<int>(parsed);
 }
 
 bool ReadAll(int fd, void *buffer, size_t size) {
@@ -73,9 +83,42 @@ int ConnectRendezvous() {
       const int candidate = socket(address->ai_family, address->ai_socktype,
                                    address->ai_protocol);
       if (candidate < 0) continue;
+      const int flags = fcntl(candidate, F_GETFL, 0);
+      if (flags < 0 || fcntl(candidate, F_SETFL, flags | O_NONBLOCK) < 0) {
+        close(candidate);
+        continue;
+      }
       if (connect(candidate, address->ai_addr, address->ai_addrlen) == 0) {
+        if (fcntl(candidate, F_SETFL, flags) < 0) {
+          close(candidate);
+          continue;
+        }
         fd = candidate;
         break;
+      }
+      if (errno == EINPROGRESS) {
+        const auto remaining =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                deadline - std::chrono::steady_clock::now());
+        if (remaining.count() > 0) {
+          pollfd poll_fd{candidate, POLLOUT, 0};
+          const auto poll_timeout = std::min<long long>(
+              remaining.count(), std::numeric_limits<int>::max());
+          if (poll(&poll_fd, 1, static_cast<int>(poll_timeout)) == 1) {
+            int error = 0;
+            socklen_t error_size = sizeof(error);
+            if (getsockopt(candidate, SOL_SOCKET, SO_ERROR, &error,
+                           &error_size) == 0 &&
+                error == 0) {
+              if (fcntl(candidate, F_SETFL, flags) < 0) {
+                close(candidate);
+                continue;
+              }
+              fd = candidate;
+              break;
+            }
+          }
+        }
       }
       close(candidate);
     }
