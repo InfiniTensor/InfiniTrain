@@ -160,7 +160,6 @@ class Run:
                         "USE_CUDA:",
                         "USE_NCCL:",
                         "USE_OMP:",
-                        "USE_ONEDNN_",
                     )
                 )
             ]

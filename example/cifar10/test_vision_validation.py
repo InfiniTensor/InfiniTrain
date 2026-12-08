@@ -36,8 +36,7 @@ class ReportTests(unittest.TestCase):
             "sample,0,total,0.5\nsample,0,total,0.5\n",
             "sample,1,total,0.5\n",
             "sample,0,forward,0.5\n",
-            "sample,0,total,0.5\n"
-            "memory,cuda_pool_used_MiB,-13\n",
+            "sample,0,total,0.5\n" "memory,cuda_pool_used_MiB,-13\n",
         )
         for content in cases:
             with self.subTest(content=content), self.assertRaises(ValueError):

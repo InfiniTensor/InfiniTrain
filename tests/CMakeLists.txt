@@ -55,10 +55,6 @@ _infini_train_instantiate_test_suites(
   LABELS cpu
 )
 
-if(USE_ONEDNN_WINOGRAD_CPU AND TARGET test_autograd_cpu)
-  target_compile_definitions(test_autograd_cpu PRIVATE INFINI_TRAIN_TEST_WINOGRAD=1)
-endif()
-
 if(USE_CUDA)
   _infini_train_instantiate_test_suites(
     SUITE_REGISTRY INFINI_TRAIN_CUDA_TEST_SUITES

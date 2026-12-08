@@ -60,38 +60,6 @@ Build Options:
 
 > For CPU-only builds, set `USE_CUDA=OFF` and `USE_NCCL=OFF`.
 
-For CPU vision workloads, CPU Conv2d backward matrix products can optionally
-use oneDNN 3 instead of Eigen. The forward pass still uses Eigen. The default
-build needs no oneDNN dependency.
-
-```bash
-cmake -S . -B build-onednn -DCMAKE_BUILD_TYPE=Release \
-  -DUSE_CUDA=OFF -DUSE_NCCL=OFF -DUSE_ONEDNN_CONV_GEMM=ON
-cmake --build build-onednn --parallel --target cifar10_benchmark_cpu
-OMP_NUM_THREADS=4 ./build-onednn/cifar10_benchmark_cpu \
-  --arch=resnet18 --batch_size=128 --warmup=1 --steps=3
-```
-
-Install the oneDNN development package first. If CMake does not find it,
-set `-Ddnnl_DIR=<directory containing dnnl-config.cmake>`.
-When using an OpenMP build of oneDNN, control the CPU thread count with
-`OMP_NUM_THREADS`. This option keeps FP32 and the existing tensor layouts,
-but the two libraries may accumulate products in different orders. Do not
-expect bit-for-bit equality when switching backends mid-training.
-
-For CIFAR-sized dense 3×3 convolutions and stride-2 1×1 projections, add
-`-DUSE_ONEDNN_DIRECT_CONV=ON` to bypass the framework's im2col/col2im tiles.
-The option is off by default. NCHW tensors are unchanged at the public
-boundary; only the convolution uses temporary private layouts. Eligible layers use direct
-convolution first; the GEMM option still applies to its other shapes.
-
-For an experimental FP32 backward path on AVX-512F CPUs, additionally
-enable `-DUSE_ONEDNN_WINOGRAD_CPU=ON`. This only changes the input and
-weight gradients for selected dense 3×3, stride-one CIFAR ResNet shapes at
-batch 128. All other shapes and CPUs without AVX-512F use the existing
-paths; the forward pass is unchanged. Reuse the same build options when
-resuming a bitwise-reproducible run.
-
 ## ✨ InfiniTrain Overview
 
 ### ✔ Support Matrix
