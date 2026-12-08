@@ -100,6 +100,31 @@ TEST_P(ViewStrideTransposeTest, ViewReshapeAndInvalidViewError) {
   EXPECT_TRUE(x_res->IsContiguous());
   EXPECT_EQ(x_res->Dims(), (std::vector<int64_t>{2, 60}));
   EXPECT_NE(x_res->DataPtr(), x->DataPtr());
+
+  // Invalid stride / out-of-bounds view must throw explicitly
+  EXPECT_THROW(
+      Tensor(*x, 0, {2, 3}, {1000, 1}), std::out_of_range);
+  EXPECT_THROW(
+      Tensor(*x, 0, {2, 3}, {1}), std::invalid_argument);
+}
+
+TEST_P(ViewStrideTransposeTest, ZeroCopySliceStorageOffsetAndErrors) {
+  std::vector<float> vals(4 * 5);
+  std::iota(vals.begin(), vals.end(), 0.0f);
+  auto x = std::make_shared<Tensor>(vals.data(), std::vector<int64_t>{4, 5},
+                                    DataType::kFLOAT32, GetDevice());
+
+  // Slice [1:4:2, 1:5:2] -> shape (2, 2), strides (10, 2), storage_offset = 6
+  auto s = x->Slice({1, 1}, {4, 5}, {2, 2});
+  EXPECT_EQ(s->Dims(), (std::vector<int64_t>{2, 2}));
+  EXPECT_EQ(s->Strides(), (std::vector<int64_t>{10, 2}));
+  EXPECT_EQ(s->StorageOffset(), 6);
+  EXPECT_FALSE(s->IsContiguous());
+  test::ExpectTensorFloatEqual(s->Contiguous(), {6.0f, 8.0f, 16.0f, 18.0f});
+
+  // Negative step and out-of-bounds slice must throw explicitly
+  EXPECT_THROW(x->Slice({0, 0}, {4, 5}, {-1, 1}), std::invalid_argument);
+  EXPECT_THROW(x->Slice({0, 0}, {5, 5}, {1, 1}), std::out_of_range);
 }
 
 TEST_P(ViewStrideTransposeTest, TransposeViewMatmulForwardBackward) {

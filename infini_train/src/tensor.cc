@@ -156,7 +156,14 @@ Tensor::Tensor(const Tensor &tensor, size_t byte_offset,
                                     std::multiplies<int64_t>())),
       dtype_(tensor.dtype_),
       is_expert_parallel_(tensor.is_expert_parallel_) {
-  CHECK_EQ(dims_.size(), strides_.size());
+  if (dims_.size() != strides_.size()) {
+    throw std::invalid_argument("Tensor: dims and strides rank mismatch");
+  }
+  for (int64_t d : dims_) {
+    if (d < 0) {
+      throw std::invalid_argument("Tensor: negative dimension size");
+    }
+  }
   if (num_elements_ > 0) {
     int64_t max_elem_off = 0;
     int64_t min_elem_off = 0;
@@ -171,9 +178,12 @@ Tensor::Tensor(const Tensor &tensor, size_t byte_offset,
       }
     }
     const int64_t elem_sz = static_cast<int64_t>(kDataTypeToSize.at(dtype_));
-    CHECK_GE(static_cast<int64_t>(offset_) + min_elem_off * elem_sz, 0);
-    CHECK_LE(static_cast<int64_t>(offset_) + (max_elem_off + 1) * elem_sz,
-             static_cast<int64_t>(buffer_->Size()));
+    if (static_cast<int64_t>(offset_) + min_elem_off * elem_sz < 0 ||
+        static_cast<int64_t>(offset_) + (max_elem_off + 1) * elem_sz >
+            static_cast<int64_t>(buffer_->Size())) {
+      throw std::out_of_range(
+          "Tensor: strided view exceeds underlying TensorBuffer bounds");
+    }
   }
   sequence_parallel_ = tensor.sequence_parallel_;
 }
