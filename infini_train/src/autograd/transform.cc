@@ -138,9 +138,18 @@ std::vector<std::shared_ptr<Tensor>> Stack::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_GE(input_tensors.size(), 2);
   const auto device = input_tensors[0]->GetDevice().type();
+  std::vector<std::shared_ptr<Tensor>> contig_inputs;
+  contig_inputs.reserve(input_tensors.size());
+  for (const auto &t : input_tensors) {
+    contig_inputs.push_back(
+        t->IsContiguous()
+            ? t
+            : Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+                  {device, "ContiguousForward"}, t));
+  }
 
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "StackForward"}, input_tensors, dim_)};
+      {device, "StackForward"}, contig_inputs, dim_)};
 }
 
 void Stack::SetupContext(
@@ -163,9 +172,18 @@ std::vector<std::shared_ptr<Tensor>> Concat::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_GE(input_tensors.size(), 2);
   const auto device = input_tensors[0]->GetDevice().type();
+  std::vector<std::shared_ptr<Tensor>> contig_inputs;
+  contig_inputs.reserve(input_tensors.size());
+  for (const auto &t : input_tensors) {
+    contig_inputs.push_back(
+        t->IsContiguous()
+            ? t
+            : Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+                  {device, "ContiguousForward"}, t));
+  }
 
   auto kernel = Dispatcher::Instance().GetKernel({device, "ConcatForward"});
-  return {kernel.Call<std::shared_ptr<Tensor>>(input_tensors, dim_)};
+  return {kernel.Call<std::shared_ptr<Tensor>>(contig_inputs, dim_)};
 }
 
 void Concat::SetupContext(

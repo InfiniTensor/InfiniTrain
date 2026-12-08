@@ -387,6 +387,14 @@ void Tensor::CopyFrom(const Tensor &src) {
       << "Tensor::CopyFrom element count mismatch";
   CHECK(Dims() == src.Dims()) << "Tensor::CopyFrom shape mismatch";
 
+  if (!src.IsContiguous()) {
+    auto src_copy = std::make_shared<Tensor>(src, 0, src.Dims(), src.Strides());
+    auto src_c = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+        {src.GetDevice().type(), "ContiguousForward"}, src_copy);
+    CopyFrom(*src_c);
+    return;
+  }
+
   const size_t nbytes = SizeInBytes();
   const Device dst_dev = GetDevice();
   const Device src_dev = src.GetDevice();

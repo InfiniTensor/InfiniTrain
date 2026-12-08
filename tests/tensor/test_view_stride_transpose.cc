@@ -163,4 +163,4 @@ TEST_P(ViewStrideTransposeTest, TransposeViewMatmulForwardBackward) {
                          {7.0f, 10.0f, 15.0f, 22.0f, 23.0f, 34.0f}, 1e-5f);
 }
 
-INFINI_TRAIN_INSTANTIATE_TEST_SUITE_P(ViewStrideTransposeTest);
+INFINI_TRAIN_REGISTER_TEST(ViewStrideTransposeTest);
