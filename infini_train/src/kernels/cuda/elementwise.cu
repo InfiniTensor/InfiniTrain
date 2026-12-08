@@ -593,7 +593,11 @@ __global__ void BinaryBackwardKernel(T *output_a, T *output_b, FuncA fn_a,
         common::cuda::Cast<float>(Mul<T>(grad_output[idx], fn_b(a_val, b_val)));
   }
 
+#if defined(USE_COREX) || defined(__ILUVATAR__)
+  using WarpMask = unsigned;
+#else
   using WarpMask = decltype(__ballot_sync(~uint64_t{0}, true));
+#endif
   const WarpMask full_mask = ~WarpMask{0};
   const WarpMask physical_active_mask = __ballot_sync(full_mask, in_bounds);
   const int physical_lane = tid % warpSize;

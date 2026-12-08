@@ -127,7 +127,12 @@ std::shared_ptr<Tensor> EmbeddingBackward(
   const int num_blocks =
       (num_tokens + threads_per_block - 1) / threads_per_block;
 
+#if defined(USE_COREX) || defined(__ILUVATAR__)
+  core::cuda::DispatchCudaFunc<DataType::kFLOAT32, DataType::kBFLOAT16,
+                               DataType::kFLOAT16>(
+#else
   core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
+#endif
       dtype,
       [=]<typename T>() {
         grad_weight->Fill(0.0);

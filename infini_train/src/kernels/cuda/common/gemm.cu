@@ -64,7 +64,11 @@ void Gemm(Device device, GemmParams p) {
   const cudaDataType_t type_c = ToCudaDataType(p.output_dtype);
   // Always use CUBLAS_COMPUTE_32F: required for bf16/fp16 correctness,
   // and fine for fp32 (same compute path).
+#if defined(USE_COREX) || defined(__ILUVATAR__)
+  const cudaDataType_t compute_type = CUDA_R_32F;
+#else
   const cublasComputeType_t compute_type = CUBLAS_COMPUTE_32F;
+#endif
 
   if (p.batch_count == 1) {
     CUBLAS_CHECK(cublasGemmEx(blas_handle, trans_a, trans_b, p.m, p.n, p.k,

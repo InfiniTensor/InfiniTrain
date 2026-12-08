@@ -1,6 +1,12 @@
 #pragma once
 
+#if defined(__has_include)
+#if __has_include(<cub/version.cuh>)
 #include <cub/version.cuh>
+#endif
+#else
+#include <cub/version.cuh>
+#endif
 
 namespace infini_train::kernels::cuda {
 
