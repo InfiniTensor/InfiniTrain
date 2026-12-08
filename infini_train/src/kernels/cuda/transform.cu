@@ -2,6 +2,7 @@
 #include <functional>
 #include <memory>
 #include <numeric>
+#include <stdexcept>
 #include <vector>
 
 #include "infini_train/include/common/cuda/common_cuda.h"
@@ -250,70 +251,18 @@ __global__ void TransposeForwardKernel(const T *input, T *output,
 
 std::shared_ptr<Tensor> TransposeForward(const std::shared_ptr<Tensor> &input,
                                          int64_t dim0, int64_t dim1) {
-  // TODO(zbl): assume ndim <= 8 here
-  CHECK_LE(input->Dims().size(), 8);
-  dim0 = dim0 < 0 ? dim0 + input->Dims().size() : dim0;
-  dim1 = dim1 < 0 ? dim1 + input->Dims().size() : dim1;
-  CHECK(dim0 >= 0 && dim0 < input->Dims().size() && dim1 >= 0 &&
-        dim1 < input->Dims().size());
-
-  auto in_dims = input->Dims();
-  std::vector<int64_t> out_dims = in_dims;
-  std::swap(out_dims[dim0], out_dims[dim1]);
-
-  auto dtype = input->Dtype();
-  auto output = std::make_shared<Tensor>(out_dims, dtype, input->GetDevice());
-  int64_t ndim = in_dims.size();
-  int64_t num_elements = output->NumElements();
-
-  // compute strides of in_dims and out_dims
-  std::vector<int64_t> in_strides(ndim, 1);
-  std::vector<int64_t> out_strides(ndim, 1);
-  for (int i = ndim - 2; i >= 0; --i) {
-    in_strides[i] = in_strides[i + 1] * in_dims[i + 1];
-    out_strides[i] = out_strides[i + 1] * out_dims[i + 1];
+  const int64_t ndim = static_cast<int64_t>(input->Dims().size());
+  dim0 = dim0 < 0 ? dim0 + ndim : dim0;
+  dim1 = dim1 < 0 ? dim1 + ndim : dim1;
+  if (dim0 < 0 || dim0 >= ndim || dim1 < 0 || dim1 >= ndim) {
+    throw std::out_of_range("TransposeForward: dimension out of range");
   }
 
-  auto device = input->GetDevice();
-  const auto &stream = dynamic_cast<infini_train::core::cuda::CudaStream *>(
-                           infini_train::core::GetDeviceGuardImpl(device.type())
-                               ->GetStream(device))
-                           ->cuda_stream();
-
-  // Allocate device memory for dims and strides
-  // TODO(zbl): avoid using cudaMalloc?
-  int64_t *device_buffer;
-  cudaMallocAsync(&device_buffer, 3 * ndim * sizeof(int64_t), stream);
-
-  int64_t *in_dims_dev = device_buffer;
-  int64_t *in_strides_dev = device_buffer + ndim;
-  int64_t *out_strides_dev = device_buffer + 2 * ndim;
-
-  std::vector<int64_t> host_buffer;
-  host_buffer.insert(host_buffer.end(), in_dims.begin(), in_dims.end());
-  host_buffer.insert(host_buffer.end(), in_strides.begin(), in_strides.end());
-  host_buffer.insert(host_buffer.end(), out_strides.begin(), out_strides.end());
-
-  cudaMemcpyAsync(device_buffer, host_buffer.data(), 3 * ndim * sizeof(int64_t),
-                  cudaMemcpyHostToDevice, stream);
-
-  int threads_per_block = 256;
-  int num_blocks = (num_elements + threads_per_block - 1) / threads_per_block;
-
-  core::cuda::DispatchCudaFunc<INFINI_ALL_NUMERIC_TYPES>(
-      dtype,
-      [=]<typename T>() {
-        output->Fill(0.0);
-        TransposeForwardKernel<<<num_blocks, threads_per_block, 0, stream>>>(
-            static_cast<const T *>(input->DataPtr()),
-            static_cast<T *>(output->DataPtr()), in_dims_dev, in_strides_dev,
-            out_strides_dev, ndim, dim0, dim1, num_elements);
-      },
-      "CUDA TransposeForward");
-
-  cudaFreeAsync(device_buffer, stream);
-
-  return output;
+  std::vector<int64_t> out_dims = input->Dims();
+  std::vector<int64_t> out_strides = input->Strides();
+  std::swap(out_dims[dim0], out_dims[dim1]);
+  std::swap(out_strides[dim0], out_strides[dim1]);
+  return std::make_shared<Tensor>(*input, 0, out_dims, out_strides);
 }
 
 std::shared_ptr<Tensor> TransposeBackward(

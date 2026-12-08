@@ -65,6 +65,9 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
       : Tensor(dims, dtype, Device()) {}
 
   Tensor(const Tensor &tensor, size_t offset, const std::vector<int64_t> &dims);
+  Tensor(const Tensor &tensor, size_t byte_offset,
+         const std::vector<int64_t> &dims,
+         const std::vector<int64_t> &strides);
 
   void SetData(const Tensor &tensor, size_t offset, bool preserve_data = false);
 
@@ -81,8 +84,18 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   size_t SizeInBytes() const;
 
   const std::vector<int64_t> &Dims() const;
+  const std::vector<int64_t> &Strides() const;
+  int64_t StorageOffset() const;
+  size_t ByteOffset() const;
   size_t NumElements() const;
   DataType Dtype() const;
+
+  static std::vector<int64_t> ComputeContiguousStrides(
+      const std::vector<int64_t> &dims);
+  static std::optional<std::vector<int64_t>> ComputeViewStrides(
+      const std::vector<int64_t> &old_dims,
+      const std::vector<int64_t> &old_strides,
+      const std::vector<int64_t> &new_dims);
 
   void set_sequence_parallel(bool enabled);
   bool sequence_parallel() const;
@@ -152,11 +165,8 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   std::shared_ptr<Tensor> RepeatInterleave(int64_t repeat, int64_t dim);
 
   std::shared_ptr<Tensor> View(const std::vector<int64_t> &dims);
+  std::shared_ptr<Tensor> Reshape(const std::vector<int64_t> &dims);
   std::shared_ptr<Tensor> Contiguous();
-  // FIXME: Currently returns true unconditionally. Requires stride tracking in
-  // the Tensor class before this can be implemented correctly. The guard in
-  // elementwise.cu ensures non-contiguous tensors fall back to the broadcast
-  // path until this is resolved.
   bool IsContiguous() const;
   std::shared_ptr<Tensor> Flatten(int64_t start = 0, int64_t end = -1);
   std::shared_ptr<Tensor> Squeeze(int64_t dim);
@@ -246,6 +256,7 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   std::shared_ptr<TensorBuffer> buffer_;
   size_t offset_ = 0;
   std::vector<int64_t> dims_;
+  std::vector<int64_t> strides_;
   size_t num_elements_ = 0;
   DataType dtype_;
 

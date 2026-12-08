@@ -6,6 +6,7 @@
 #include <functional>
 #include <memory>
 #include <numeric>
+#include <stdexcept>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -95,51 +96,18 @@ std::shared_ptr<Tensor> TriuBackward(const std::shared_ptr<Tensor> &grad_output,
 
 std::shared_ptr<Tensor> TransposeForward(const std::shared_ptr<Tensor> &input,
                                          int64_t dim0, int64_t dim1) {
-  dim0 = dim0 < 0 ? dim0 + input->Dims().size() : dim0;
-  dim1 = dim1 < 0 ? dim1 + input->Dims().size() : dim1;
-  CHECK(dim0 >= 0 && dim0 < input->Dims().size() && dim1 >= 0 &&
-        dim1 < input->Dims().size());
+  const int64_t ndim = static_cast<int64_t>(input->Dims().size());
+  dim0 = dim0 < 0 ? dim0 + ndim : dim0;
+  dim1 = dim1 < 0 ? dim1 + ndim : dim1;
+  if (dim0 < 0 || dim0 >= ndim || dim1 < 0 || dim1 >= ndim) {
+    throw std::out_of_range("TransposeForward: dimension out of range");
+  }
 
-  auto in_dims = input->Dims();
-  std::vector<int64_t> out_dims = in_dims;
+  std::vector<int64_t> out_dims = input->Dims();
+  std::vector<int64_t> out_strides = input->Strides();
   std::swap(out_dims[dim0], out_dims[dim1]);
-
-  auto output =
-      std::make_shared<Tensor>(out_dims, input->Dtype(), input->GetDevice());
-
-  const float *in_ptr = static_cast<const float *>(input->DataPtr());
-  float *out_ptr = static_cast<float *>(output->DataPtr());
-
-  // compute strides of in_dims and out_dims
-  std::vector<int64_t> in_strides(in_dims.size(), 1);
-  std::vector<int64_t> out_strides(out_dims.size(), 1);
-  for (int i = in_dims.size() - 2; i >= 0; --i) {
-    in_strides[i] = in_strides[i + 1] * in_dims[i + 1];
-    out_strides[i] = out_strides[i + 1] * out_dims[i + 1];
-  }
-
-  for (int64_t idx = 0; idx < output->NumElements(); ++idx) {
-    // multi-dimensional indices from flat index of input
-    int64_t temp = idx;
-    std::vector<int64_t> in_index(in_dims.size());
-    for (int i = 0; i < in_dims.size(); ++i) {
-      in_index[i] = temp / in_strides[i];
-      temp %= in_strides[i];
-    }
-
-    // swap indices at dim0 and dim1
-    std::swap(in_index[dim0], in_index[dim1]);
-
-    // flat index of output
-    int64_t out_idx = 0;
-    for (int i = 0; i < out_dims.size(); ++i) {
-      out_idx += in_index[i] * out_strides[i];
-    }
-
-    out_ptr[out_idx] = in_ptr[idx];
-  }
-
-  return output;
+  std::swap(out_strides[dim0], out_strides[dim1]);
+  return std::make_shared<Tensor>(*input, 0, out_dims, out_strides);
 }
 
 std::shared_ptr<Tensor> TransposeBackward(
