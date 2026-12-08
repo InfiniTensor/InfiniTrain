@@ -28,11 +28,18 @@ constexpr size_t kRecordBytes = 1 + kChannels * kPlane;
 constexpr size_t kRecordsPerFile = 10000;
 constexpr std::array<float, 3> kMean{0.4914f, 0.4822f, 0.4465f};
 constexpr std::array<float, 3> kStd{0.2470f, 0.2435f, 0.2616f};
+
+uint64_t SplitMix64(uint64_t &state) {
+  uint64_t z = (state += 0x9e3779b97f4a7c15ull);
+  z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+  z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+  return z ^ (z >> 31);
+}
 }  // namespace
 
 Cifar10Dataset::Cifar10Dataset(const std::filesystem::path &root, bool train,
-                               uint32_t seed)
-    : train_(train), seed_(seed) {
+                               uint32_t seed, bool augment)
+    : train_(train), augment_(augment), seed_(seed) {
   if (train_) {
     records_.reserve(5 * kRecordsPerFile * kRecordBytes);
     for (int batch = 1; batch <= 5; ++batch) {
@@ -92,13 +99,13 @@ Cifar10Dataset::operator[](size_t index) const {
   int64_t top = 0;
   int64_t left = 0;
   bool flip = false;
-  if (train_) {
-    std::seed_seq seed{seed_, epoch_, static_cast<uint32_t>(sample)};
-    std::mt19937 engine(seed);
-    std::uniform_int_distribution<int> shift(-4, 4);
-    top = shift(engine);
-    left = shift(engine);
-    flip = std::bernoulli_distribution(0.5)(engine);
+  if (train_ && augment_) {
+    uint64_t state = (static_cast<uint64_t>(seed_) * 0x9e3779b97f4a7c15ull) ^
+                     (static_cast<uint64_t>(epoch_) * 0xbf58476d1ce4e5b9ull) ^
+                     (static_cast<uint64_t>(sample) * 0x94d049bb133111ebull);
+    top = static_cast<int64_t>(SplitMix64(state) % 9) - 4;
+    left = static_cast<int64_t>(SplitMix64(state) % 9) - 4;
+    flip = (SplitMix64(state) & 1ull) != 0;
   }
   auto image =
       std::make_shared<Tensor>(std::vector<int64_t>{kChannels, kSide, kSide},

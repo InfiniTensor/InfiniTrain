@@ -1,0 +1,26 @@
+{
+  "num_classes": 10,
+  "input_channels": 3,
+  "resnet18": {
+    "stem_channels": 64,
+    "stages": [
+      {"name": "layer1", "out_channels": 64, "blocks": 2, "stride": 1},
+      {"name": "layer2", "out_channels": 128, "blocks": 2, "stride": 2},
+      {"name": "layer3", "out_channels": 256, "blocks": 2, "stride": 2},
+      {"name": "layer4", "out_channels": 512, "blocks": 2, "stride": 2}
+    ]
+  },
+  "mobilenetv2": {
+    "stem_channels": 32,
+    "last_channels": 1280,
+    "stages": [
+      {"expansion": 1, "out_channels": 16, "blocks": 1, "stride": 1},
+      {"expansion": 6, "out_channels": 24, "blocks": 2, "stride": 2},
+      {"expansion": 6, "out_channels": 32, "blocks": 3, "stride": 2},
+      {"expansion": 6, "out_channels": 64, "blocks": 4, "stride": 2},
+      {"expansion": 6, "out_channels": 96, "blocks": 3, "stride": 1},
+      {"expansion": 6, "out_channels": 160, "blocks": 3, "stride": 2},
+      {"expansion": 6, "out_channels": 320, "blocks": 1, "stride": 1}
+    ]
+  }
+}

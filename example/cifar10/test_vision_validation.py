@@ -1,5 +1,7 @@
 """Fast report-format checks. Run: python3 example/cifar10/test_vision_validation.py."""
 
+import json
+import re
 import tempfile
 from pathlib import Path
 import unittest
@@ -45,6 +47,56 @@ class ReportTests(unittest.TestCase):
     def test_reject_phase_in_formal_measurement(self):
         with self.assertRaises(ValueError):
             self.parse("sample,0,total,0.5\nsample,0,forward,0.4\n")
+
+    def test_model_specs_match_cpp_header(self):
+        root = Path(__file__).resolve().parent
+        spec = json.loads((root / "model_specs.json").read_text())
+        header = (root / "model_specs.h").read_text()
+
+        def read_int(name):
+            match = re.search(rf"constexpr int64_t {name}\s*=\s*(\d+);", header)
+            self.assertIsNotNone(match, f"Missing {name} in model_specs.h")
+            return int(match.group(1))
+
+        self.assertEqual(read_int("kNumClasses"), spec["num_classes"])
+        self.assertEqual(read_int("kInputChannels"), spec["input_channels"])
+        self.assertEqual(
+            read_int("kResNet18StemChannels"), spec["resnet18"]["stem_channels"]
+        )
+        self.assertEqual(
+            read_int("kMobileNetV2StemChannels"), spec["mobilenetv2"]["stem_channels"]
+        )
+        self.assertEqual(
+            read_int("kMobileNetV2LastChannels"), spec["mobilenetv2"]["last_channels"]
+        )
+
+        resnet_rows = [
+            {
+                "name": name,
+                "out_channels": int(out_c),
+                "blocks": int(blocks),
+                "stride": int(stride),
+            }
+            for name, out_c, blocks, stride in re.findall(
+                r'\{"(layer\d+)",\s*(\d+),\s*(\d+),\s*(\d+)\}', header
+            )
+        ]
+        self.assertEqual(resnet_rows, spec["resnet18"]["stages"])
+
+        mbv2_block = re.search(r"kMobileNetV2Stages\{\{(.*?)\}\};", header, re.DOTALL)
+        self.assertIsNotNone(mbv2_block)
+        mbv2_rows = [
+            {
+                "expansion": int(exp),
+                "out_channels": int(out_c),
+                "blocks": int(blocks),
+                "stride": int(stride),
+            }
+            for exp, out_c, blocks, stride in re.findall(
+                r"\{(\d+),\s*(\d+),\s*(\d+),\s*(\d+)\}", mbv2_block.group(1)
+            )
+        ]
+        self.assertEqual(mbv2_rows, spec["mobilenetv2"]["stages"])
 
 
 if __name__ == "__main__":

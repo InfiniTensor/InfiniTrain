@@ -1,65 +1,137 @@
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 
 #include "glog/logging.h"
 
+#include "infini_train/include/common/cuda/common_cuda.h"
+#include "infini_train/include/common/cuda/kernel_helper.cuh"
+#include "infini_train/include/core/runtime/device_guard.h"
+#include "infini_train/include/datatype.h"
+#include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/tensor.h"
 
-#include "infini_train/src/kernels/cuda/vision_common.cuh"
+#include "infini_train/src/core/runtime/cuda/cuda_dispatch.h"
+#include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
 
 namespace infini_train::kernels::cuda {
 namespace {
-using namespace vision;
-template <bool Clip>
-__global__ void Activation(const float *x, const float *dy, float *out,
-                           int64_t n) {
-  const int64_t i = int64_t{blockIdx.x} * blockDim.x + threadIdx.x;
-  if (i >= n) return;
-  const float v = x[i];
-  if (dy) {
-    const bool blocked = v <= 0.0f || (Clip && v >= 6.0f);
-    out[i] = blocked ? 0.0f : dy[i];
-  } else {
-    out[i] = v <= 0.0f ? 0.0f : (Clip && v >= 6.0f ? 6.0f : v);
-  }
+
+using TensorPtr = std::shared_ptr<Tensor>;
+
+cudaStream_t GetCudaStream(Device device) {
+  return dynamic_cast<core::cuda::CudaStream *>(
+             core::GetDeviceGuardImpl(device.type())->GetStream(device))
+      ->cuda_stream();
 }
 
-template <bool Clip>
-TensorPtr Run(const TensorPtr &x, const TensorPtr &dy) {
-  CHECK(x);
-  const auto d = x->GetDevice();
-  const auto n = x->NumElements();
-  CHECK(d.IsCUDA() && x->Dtype() == DataType::kFLOAT32 && x->IsContiguous());
-  if (dy) {
-    CHECK(dy->Dims() == x->Dims() && dy->GetDevice() == d);
-    CHECK(dy->Dtype() == DataType::kFLOAT32 && dy->IsContiguous());
+template <typename T, bool kClip>
+__global__ void ActivationForwardKernel(const T *__restrict__ x,
+                                        T *__restrict__ out, int64_t count) {
+  const int64_t idx =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= count) {
+    return;
   }
-  core::DeviceGuard guard(d);
-  auto y = std::make_shared<Tensor>(x->Dims(), DataType::kFLOAT32, d);
-  if (n > 0) {
-    Activation<Clip>
-        <<<Blocks(n), kThreads, 0, Stream(d)>>>(Data(x), Data(dy), Data(y), n);
-    CheckLaunch();
+  const float val = common::cuda::Cast<float>(x[idx]);
+  float result = val <= 0.0f ? 0.0f : val;
+  if constexpr (kClip) {
+    if (result >= 6.0f) {
+      result = 6.0f;
+    }
   }
-  return y;
+  out[idx] = common::cuda::Cast<T>(result);
 }
+
+template <typename T, bool kClip>
+__global__ void ActivationBackwardKernel(const T *__restrict__ y,
+                                         const T *__restrict__ dy,
+                                         T *__restrict__ dx, int64_t count) {
+  const int64_t idx =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= count) {
+    return;
+  }
+  const float val = common::cuda::Cast<float>(y[idx]);
+  const bool blocked = val <= 0.0f || (kClip && val >= 6.0f);
+  dx[idx] = blocked ? common::cuda::Cast<T>(0.0f) : dy[idx];
+}
+
+template <bool kClip>
+TensorPtr RunActivation(const TensorPtr &x, const TensorPtr &dy,
+                        const char *context) {
+  DCHECK(x != nullptr);
+  const auto device = x->GetDevice();
+  DCHECK(device.IsCUDA());
+  DCHECK(x->IsContiguous());
+  const auto dtype = x->Dtype();
+  if (dy != nullptr) {
+    DCHECK(dy->GetDevice() == device);
+    DCHECK(dy->IsContiguous());
+    CHECK(dy->Dims() == x->Dims());
+    CHECK(dy->Dtype() == dtype);
+  }
+
+  core::DeviceGuard guard(device);
+  auto out = std::make_shared<Tensor>(x->Dims(), dtype, device);
+  const int64_t count = x->NumElements();
+  if (count <= 0) {
+    return out;
+  }
+
+  const size_t threads =
+      common::cuda::ChooseBlockSize(static_cast<size_t>(count));
+  const size_t blocks = (static_cast<size_t>(count) + threads - 1) / threads;
+  const cudaStream_t stream = GetCudaStream(device);
+
+  core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
+      dtype,
+      [=]<typename T>() {
+        if (dy != nullptr) {
+          ActivationBackwardKernel<T, kClip><<<blocks, threads, 0, stream>>>(
+              static_cast<const T *>(x->DataPtr()),
+              static_cast<const T *>(dy->DataPtr()),
+              static_cast<T *>(out->DataPtr()), count);
+        } else {
+          ActivationForwardKernel<T, kClip><<<blocks, threads, 0, stream>>>(
+              static_cast<const T *>(x->DataPtr()),
+              static_cast<T *>(out->DataPtr()), count);
+        }
+        CUDA_CHECK(cudaGetLastError());
+      },
+      context);
+
+  return out;
+}
+
 }  // namespace
 
-TensorPtr ReLUForward(const TensorPtr &x) { return Run<false>(x, nullptr); }
+TensorPtr ReLUForward(const TensorPtr &x) {
+  return RunActivation<false>(x, nullptr, "CUDA ReLUForward");
+}
+
 TensorPtr ReLUBackward(const TensorPtr &dy, const TensorPtr &y) {
-  return Run<false>(y, dy);
+  return RunActivation<false>(y, dy, "CUDA ReLUBackward");
 }
-TensorPtr ReLU6Forward(const TensorPtr &x) { return Run<true>(x, nullptr); }
+
+TensorPtr ReLU6Forward(const TensorPtr &x) {
+  return RunActivation<true>(x, nullptr, "CUDA ReLU6Forward");
+}
+
 TensorPtr ReLU6Backward(const TensorPtr &dy, const TensorPtr &y) {
-  return Run<true>(y, dy);
+  return RunActivation<true>(y, dy, "CUDA ReLU6Backward");
 }
+
 }  // namespace infini_train::kernels::cuda
 
-#define REGISTER_VISION(name)                                    \
-  REGISTER_KERNEL(infini_train::Device::DeviceType::kCUDA, name, \
-                  infini_train::kernels::cuda::name)
-REGISTER_VISION(ReLUForward)
-REGISTER_VISION(ReLUBackward)
-REGISTER_VISION(ReLU6Forward)
-REGISTER_VISION(ReLU6Backward)
-#undef REGISTER_VISION
+#define REGISTER_CUDA_ACTIVATION_KERNEL(kernel_name)                    \
+  REGISTER_KERNEL(infini_train::Device::DeviceType::kCUDA, kernel_name, \
+                  infini_train::kernels::cuda::kernel_name)
+
+REGISTER_CUDA_ACTIVATION_KERNEL(ReLUForward)
+REGISTER_CUDA_ACTIVATION_KERNEL(ReLUBackward)
+REGISTER_CUDA_ACTIVATION_KERNEL(ReLU6Forward)
+REGISTER_CUDA_ACTIVATION_KERNEL(ReLU6Backward)
+
+#undef REGISTER_CUDA_ACTIVATION_KERNEL

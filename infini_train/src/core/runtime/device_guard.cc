@@ -100,6 +100,11 @@ BlasHandle *DeviceGuardImpl::GetBlasHandle(Device device) const {
   return nullptr;  // unreachable
 }
 
+DnnHandle *DeviceGuardImpl::GetDnnHandle(Device device) const {
+  LOG(FATAL) << "DeviceGuardImpl::GetDnnHandle is not implemented.";
+  return nullptr;  // unreachable
+}
+
 void DeviceGuardImpl::MallocAsync(void **dev_ptr, size_t size, Stream *stream) {
   LOG(FATAL) << "DeviceGuardImpl::MallocAsync is not implemented.";
 }

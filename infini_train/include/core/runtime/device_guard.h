@@ -130,10 +130,12 @@ class DeviceGuardImpl {
   virtual void SynchronizeStream(Stream *) const;
 
   // ----------------------------------------------------------------------
-  // BLAS handle
+  // BLAS / DNN handle
   // ----------------------------------------------------------------------
 
   virtual BlasHandle *GetBlasHandle(Device) const;
+
+  virtual DnnHandle *GetDnnHandle(Device) const;
 
   // ----------------------------------------------------------------------
   // Memory operations

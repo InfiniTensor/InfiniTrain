@@ -18,6 +18,8 @@
 #include "infini_train/include/nn/modules/pooling.h"
 #include "infini_train/include/tensor.h"
 
+#include "example/cifar10/model_specs.h"
+
 namespace infini_train::example::cifar10 {
 using Tensors = std::vector<std::shared_ptr<Tensor>>;
 
@@ -67,24 +69,22 @@ Tensors InvertedResidual::Forward(const Tensors &inputs) {
 
 CifarMobileNetV2::CifarMobileNetV2() : CloneableModule("CifarMobileNetV2") {
   Layers layers;
-  AddConvBN(layers, 3, 32, 3, 1, 1, true);
-  constexpr int64_t stages[][4] = {{1, 16, 1, 1}, {6, 24, 2, 2}, {6, 32, 3, 2},
-                                   {6, 64, 4, 2}, {6, 96, 3, 1}, {6, 160, 3, 2},
-                                   {6, 320, 1, 1}};
-  int64_t in = 32;
-  for (const auto &[expansion, out, count, stride] : stages) {
-    for (int64_t i = 0; i < count; ++i) {
-      layers.push_back(std::make_shared<InvertedResidual>(in, out, expansion,
-                                                          i == 0 ? stride : 1));
-      in = out;
+  AddConvBN(layers, kInputChannels, kMobileNetV2StemChannels, 3, 1, 1, true);
+  int64_t in = kMobileNetV2StemChannels;
+  for (const auto &stage : kMobileNetV2Stages) {
+    for (int64_t i = 0; i < stage.blocks; ++i) {
+      layers.push_back(std::make_shared<InvertedResidual>(
+          in, stage.out_channels, stage.expansion, i == 0 ? stage.stride : 1));
+      in = stage.out_channels;
     }
   }
-  AddConvBN(layers, in, 1280, 1, 1, 1, true);
+  AddConvBN(layers, in, kMobileNetV2LastChannels, 1, 1, 1, true);
   modules_["features"] = std::make_shared<nn::Sequential>(std::move(layers));
   modules_["avgpool"] =
       std::make_shared<nn::AdaptiveAvgPool2d>(std::make_pair(1, 1));
   modules_["flatten"] = std::make_shared<nn::Flatten>(1);
-  modules_["fc"] = std::make_shared<nn::Linear>(1280, 10);
+  modules_["fc"] =
+      std::make_shared<nn::Linear>(kMobileNetV2LastChannels, kNumClasses);
 }
 
 Tensors CifarMobileNetV2::Forward(const Tensors &inputs) {

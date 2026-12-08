@@ -6,6 +6,7 @@
 namespace infini_train::core {
 class Stream;
 class BlasHandle;
+class DnnHandle;
 }  // namespace infini_train::core
 
 namespace infini_train::core::cuda {
@@ -15,6 +16,8 @@ class CudaGuardImpl final : public DeviceGuardImpl {
   static void InitSingleStream(Device device);
 
   static void InitSingleHandle(Device device);
+
+  static void InitSingleDnnHandle(Device device);
 
   CudaGuardImpl();
 
@@ -66,8 +69,10 @@ class CudaGuardImpl final : public DeviceGuardImpl {
   void SynchronizeDevice(Device device) const override;
   void SynchronizeStream(Stream *stream) const override;
 
-  // blas
+  // blas / dnn
   BlasHandle *GetBlasHandle(Device device) const override;
+
+  DnnHandle *GetDnnHandle(Device device) const override;
 
   // memory
   void Malloc(void **dev_ptr, size_t size) override;

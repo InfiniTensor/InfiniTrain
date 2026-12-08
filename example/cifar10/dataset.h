@@ -16,7 +16,8 @@ class Tensor;
 namespace infini_train::example::cifar10 {
 class Cifar10Dataset : public Dataset {
  public:
-  Cifar10Dataset(const std::filesystem::path &root, bool train, uint32_t seed);
+  Cifar10Dataset(const std::filesystem::path &root, bool train, uint32_t seed,
+                 bool augment = true);
 
   std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> operator[](
       size_t index) const override;
@@ -31,6 +32,7 @@ class Cifar10Dataset : public Dataset {
   void ReadBatch(const std::filesystem::path &path);
 
   bool train_;
+  bool augment_;
   uint32_t seed_;
   uint32_t epoch_ = 0;
   std::vector<uint8_t> records_;

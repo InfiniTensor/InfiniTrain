@@ -1,6 +1,5 @@
 #include "example/cifar10/resnet18.h"
 
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -19,6 +18,8 @@
 #include "infini_train/include/nn/modules/normalization.h"
 #include "infini_train/include/nn/modules/pooling.h"
 #include "infini_train/include/tensor.h"
+
+#include "example/cifar10/model_specs.h"
 
 namespace infini_train::example::cifar10 {
 using Tensors = std::vector<std::shared_ptr<Tensor>>;
@@ -66,31 +67,28 @@ Tensors BasicBlock::Forward(const Tensors &inputs) {
   return (*modules_.at("relu"))({x[0] + shortcut});
 }
 
-const std::array<std::string, 4> kStageNames{"layer1", "layer2", "layer3",
-                                             "layer4"};
-
 }  // namespace
 
 CifarResNet18::CifarResNet18() : CloneableModule("CifarResNet18") {
-  modules_["conv1"] = MakeConv(3, 64, 3, 1);
-  modules_["bn1"] = std::make_shared<nn::BatchNorm2d>(64);
+  modules_["conv1"] = MakeConv(kInputChannels, kResNet18StemChannels, 3, 1);
+  modules_["bn1"] = std::make_shared<nn::BatchNorm2d>(kResNet18StemChannels);
   modules_["relu"] = std::make_shared<nn::ReLU>();
-  constexpr std::array<int64_t, 4> kChannels{64, 128, 256, 512};
-  int64_t in = 64;
-  for (size_t stage = 0; stage < kStageNames.size(); ++stage) {
-    const int64_t out = kChannels[stage];
-    const int64_t stride = stage == 0 ? 1 : 2;
-    std::vector<std::shared_ptr<nn::Module>> blocks{
-        std::make_shared<BasicBlock>(in, out, stride),
-        std::make_shared<BasicBlock>(out, out, 1)};
-    modules_[kStageNames[stage]] =
+  int64_t in = kResNet18StemChannels;
+  for (const auto &stage : kResNet18Stages) {
+    std::vector<std::shared_ptr<nn::Module>> blocks;
+    blocks.reserve(static_cast<size_t>(stage.blocks));
+    for (int64_t i = 0; i < stage.blocks; ++i) {
+      blocks.push_back(std::make_shared<BasicBlock>(in, stage.out_channels,
+                                                    i == 0 ? stage.stride : 1));
+      in = stage.out_channels;
+    }
+    modules_[std::string(stage.name)] =
         std::make_shared<nn::Sequential>(std::move(blocks));
-    in = out;
   }
   modules_["avgpool"] =
       std::make_shared<nn::AdaptiveAvgPool2d>(std::make_pair(1, 1));
   modules_["flatten"] = std::make_shared<nn::Flatten>(1);
-  modules_["fc"] = std::make_shared<nn::Linear>(512, 10);
+  modules_["fc"] = std::make_shared<nn::Linear>(in, kNumClasses);
 }
 
 Tensors CifarResNet18::Forward(const Tensors &inputs) {
@@ -98,10 +96,10 @@ Tensors CifarResNet18::Forward(const Tensors &inputs) {
   auto x = (*modules_.at("conv1"))(inputs);
   x = (*modules_.at("bn1"))(x);
   x = (*modules_.at("relu"))(x);
-  for (const auto &name : kStageNames) {
+  for (const auto &stage : kResNet18Stages) {
     // Sequential operates on its local vector; it must not overwrite a
     // caller-owned residual input.
-    x = (*modules_.at(name))(Tensors{x});
+    x = (*modules_.at(std::string(stage.name)))(Tensors{x});
   }
   x = (*modules_.at("avgpool"))(x);
   x = (*modules_.at("flatten"))(x);

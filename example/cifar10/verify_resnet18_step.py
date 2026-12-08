@@ -1,12 +1,15 @@
 """Compare the CIFAR-10 smoke step with an independently constructed PyTorch model."""
 
 import argparse
+import json
 from pathlib import Path
 
 import numpy as np
 import torch
 from torch import nn
 from torch.nn import functional as F
+
+MODEL_SPECS = json.loads((Path(__file__).with_name("model_specs.json")).read_text())
 
 
 class BasicBlock(nn.Module):
@@ -33,19 +36,32 @@ class BasicBlock(nn.Module):
 class CifarResNet18(nn.Module):
     def __init__(self):
         super().__init__()
-        self.conv1 = nn.Conv2d(3, 64, 3, 1, 1, bias=False)
-        self.bn1 = nn.BatchNorm2d(64)
-        self.layer1 = nn.Sequential(BasicBlock(64, 64, 1), BasicBlock(64, 64, 1))
-        self.layer2 = nn.Sequential(BasicBlock(64, 128, 2), BasicBlock(128, 128, 1))
-        self.layer3 = nn.Sequential(BasicBlock(128, 256, 2), BasicBlock(256, 256, 1))
-        self.layer4 = nn.Sequential(BasicBlock(256, 512, 2), BasicBlock(512, 512, 1))
+        spec = MODEL_SPECS["resnet18"]
+        cin = spec["stem_channels"]
+        self.conv1 = nn.Conv2d(MODEL_SPECS["input_channels"], cin, 3, 1, 1, bias=False)
+        self.bn1 = nn.BatchNorm2d(cin)
+        self.stage_names = []
+        for stage in spec["stages"]:
+            blocks = []
+            for i in range(stage["blocks"]):
+                blocks.append(
+                    BasicBlock(
+                        cin,
+                        stage["out_channels"],
+                        stage["stride"] if i == 0 else 1,
+                    )
+                )
+                cin = stage["out_channels"]
+            setattr(self, stage["name"], nn.Sequential(*blocks))
+            self.stage_names.append(stage["name"])
         self.avgpool = nn.AdaptiveAvgPool2d((1, 1))
         self.flatten = nn.Flatten(1)
-        self.fc = nn.Linear(512, 10)
+        self.fc = nn.Linear(cin, MODEL_SPECS["num_classes"])
 
     def forward(self, x):
         x = F.relu(self.bn1(self.conv1(x)))
-        x = self.layer4(self.layer3(self.layer2(self.layer1(x))))
+        for name in self.stage_names:
+            x = getattr(self, name)(x)
         return self.fc(self.flatten(self.avgpool(x)))
 
 
@@ -75,26 +91,25 @@ class InvertedResidual(nn.Module):
 class CifarMobileNetV2(nn.Module):
     def __init__(self):
         super().__init__()
-        layers = conv_bn(3, 32, 3, 1)
-        cin = 32
-        for expansion, cout, count, stride in [
-            (1, 16, 1, 1),
-            (6, 24, 2, 2),
-            (6, 32, 3, 2),
-            (6, 64, 4, 2),
-            (6, 96, 3, 1),
-            (6, 160, 3, 2),
-            (6, 320, 1, 1),
-        ]:
-            for i in range(count):
+        spec = MODEL_SPECS["mobilenetv2"]
+        cin = spec["stem_channels"]
+        layers = conv_bn(MODEL_SPECS["input_channels"], cin, 3, 1)
+        for stage in spec["stages"]:
+            for i in range(stage["blocks"]):
                 layers.append(
-                    InvertedResidual(cin, cout, expansion, stride if i == 0 else 1)
+                    InvertedResidual(
+                        cin,
+                        stage["out_channels"],
+                        stage["expansion"],
+                        stage["stride"] if i == 0 else 1,
+                    )
                 )
-                cin = cout
-        self.features = nn.Sequential(*layers, *conv_bn(cin, 1280, 1, 1))
+                cin = stage["out_channels"]
+        last_channels = spec["last_channels"]
+        self.features = nn.Sequential(*layers, *conv_bn(cin, last_channels, 1, 1))
         self.avgpool = nn.AdaptiveAvgPool2d((1, 1))
         self.flatten = nn.Flatten(1)
-        self.fc = nn.Linear(1280, 10)
+        self.fc = nn.Linear(last_channels, MODEL_SPECS["num_classes"])
 
     def forward(self, x):
         return self.fc(self.flatten(self.avgpool(self.features(x))))
