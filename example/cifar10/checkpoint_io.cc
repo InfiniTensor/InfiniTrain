@@ -176,6 +176,21 @@ void SaveTrainingCheckpoint(const std::string &path, const nn::Module &model,
   *static_cast<float *>(lr_t->DataPtr()) = meta.learning_rate;
   all.emplace("meta.learning_rate", lr_t);
 
+  if (meta.grad_scale > 0.0f) {
+    auto gs_t =
+        std::make_shared<Tensor>(std::vector<int64_t>{1}, DataType::kFLOAT32);
+    *static_cast<float *>(gs_t->DataPtr()) = meta.grad_scale;
+    all.emplace("meta.grad_scale", gs_t);
+  }
+  if (!meta.aug_rng_state.empty()) {
+    auto rng_t = std::make_shared<Tensor>(
+        std::vector<int64_t>{static_cast<int64_t>(meta.aug_rng_state.size())},
+        DataType::kUINT8);
+    std::memcpy(rng_t->DataPtr(), meta.aug_rng_state.data(),
+                meta.aug_rng_state.size());
+    all.emplace("meta.aug_rng_state", rng_t);
+  }
+
   SaveTensorMap(path, all);
 }
 
@@ -213,6 +228,15 @@ CheckpointMetadata LoadTrainingCheckpoint(const std::string &path,
   if (all.contains("meta.learning_rate")) {
     meta.learning_rate =
         *static_cast<const float *>(all.at("meta.learning_rate")->DataPtr());
+  }
+  if (all.contains("meta.grad_scale")) {
+    meta.grad_scale =
+        *static_cast<const float *>(all.at("meta.grad_scale")->DataPtr());
+  }
+  if (all.contains("meta.aug_rng_state")) {
+    const auto &rng_t = all.at("meta.aug_rng_state");
+    meta.aug_rng_state.assign(static_cast<const char *>(rng_t->DataPtr()),
+                              rng_t->SizeInBytes());
   }
   return meta;
 }

@@ -72,6 +72,25 @@ void AdamAccumulateGrad(const std::shared_ptr<Tensor> &grad,
   }
 }
 
+void UnscaleGradAndCheckInf(const std::shared_ptr<Tensor> &grad,
+                            float inv_scale,
+                            const std::shared_ptr<Tensor> &found_inf) {
+  float *grad_data = static_cast<float *>(grad->DataPtr());
+  float *inf_ptr = static_cast<float *>(found_inf->DataPtr());
+  bool has_inf = false;
+#pragma omp parallel for reduction(|| : has_inf)
+  for (size_t idx = 0; idx < grad->NumElements(); ++idx) {
+    const float v = grad_data[idx] * inv_scale;
+    if (!std::isfinite(v)) {
+      has_inf = true;
+    }
+    grad_data[idx] = v;
+  }
+  if (has_inf) {
+    *inf_ptr = 1.0f;
+  }
+}
+
 }  // namespace infini_train::kernels::cpu
 
 #define REGISTER_CPU_ACCUMULATE_GRAD_KERNEL(kernel_name)               \
@@ -81,5 +100,6 @@ void AdamAccumulateGrad(const std::shared_ptr<Tensor> &grad,
 REGISTER_CPU_ACCUMULATE_GRAD_KERNEL(AccumulateGrad)
 REGISTER_CPU_ACCUMULATE_GRAD_KERNEL(SGDAccumulateGrad)
 REGISTER_CPU_ACCUMULATE_GRAD_KERNEL(AdamAccumulateGrad)
+REGISTER_CPU_ACCUMULATE_GRAD_KERNEL(UnscaleGradAndCheckInf)
 
 #undef REGISTER_CPU_ACCUMULATE_GRAD_KERNEL

@@ -1,8 +1,11 @@
 #include <cmath>
 #include <memory>
 
+#include "glog/logging.h"
+
 #include "infini_train/include/common/cuda/kernel_helper.cuh"
 #include "infini_train/include/core/runtime/device_guard.h"
+#include "infini_train/include/datatype.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
 
@@ -162,6 +165,44 @@ void AdamAccumulateGrad(const std::shared_ptr<Tensor> &grad,
       },
       "CUDA AdamAccumulateGrad");
 }
+__global__ void UnscaleGradAndCheckInfKernel(float *grad_data,
+                                             size_t num_elements,
+                                             float inv_scale,
+                                             float *found_inf) {
+  size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx < num_elements) {
+    float v = grad_data[idx] * inv_scale;
+    if (!isfinite(v)) {
+      *found_inf = 1.0f;
+    }
+    grad_data[idx] = v;
+  }
+}
+
+void UnscaleGradAndCheckInf(const std::shared_ptr<Tensor> &grad,
+                            float inv_scale,
+                            const std::shared_ptr<Tensor> &found_inf) {
+  CHECK_EQ(static_cast<int>(grad->Dtype()),
+           static_cast<int>(DataType::kFLOAT32));
+  CHECK_EQ(static_cast<int>(found_inf->Dtype()),
+           static_cast<int>(DataType::kFLOAT32));
+  const size_t num_elements = grad->NumElements();
+  if (num_elements == 0) {
+    return;
+  }
+  constexpr int kThreads = 256;
+  const int num_blocks =
+      static_cast<int>((num_elements + kThreads - 1) / kThreads);
+  auto device = grad->GetDevice();
+  const auto &cuda_stream =
+      dynamic_cast<infini_train::core::cuda::CudaStream *>(
+          infini_train::core::GetDeviceGuardImpl(device.type())
+              ->GetStream(device))
+          ->cuda_stream();
+  UnscaleGradAndCheckInfKernel<<<num_blocks, kThreads, 0, cuda_stream>>>(
+      static_cast<float *>(grad->DataPtr()), num_elements, inv_scale,
+      static_cast<float *>(found_inf->DataPtr()));
+}
 }  // namespace infini_train::kernels::cuda
 
 #define REGISTER_CUDA_ACCUMULATE_GRAD_KERNEL(kernel_name)               \
@@ -171,5 +212,6 @@ void AdamAccumulateGrad(const std::shared_ptr<Tensor> &grad,
 REGISTER_CUDA_ACCUMULATE_GRAD_KERNEL(AccumulateGrad)
 REGISTER_CUDA_ACCUMULATE_GRAD_KERNEL(SGDAccumulateGrad)
 REGISTER_CUDA_ACCUMULATE_GRAD_KERNEL(AdamAccumulateGrad)
+REGISTER_CUDA_ACCUMULATE_GRAD_KERNEL(UnscaleGradAndCheckInf)
 
 #undef REGISTER_CUDA_ACCUMULATE_GRAD_KERNEL

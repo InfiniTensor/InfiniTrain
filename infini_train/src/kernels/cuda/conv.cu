@@ -247,12 +247,14 @@ const CudnnConvPlan &GetOrCreateCudnnPlan(cudnnHandle_t handle,
     CUDNN_CHECK(cudnnGetConvolutionBackwardDataAlgorithm_v7(
         handle, plan->w_desc, plan->y_desc, plan->conv_desc, plan->x_desc, 8,
         &returned, perfs));
+    const bool require_det = (dtype == DataType::kFLOAT32);
     bool found = false;
     for (int pass = 0; pass < 2 && !found; ++pass) {
       for (int i = 0; i < returned; ++i) {
         if (perfs[i].status == CUDNN_STATUS_SUCCESS &&
             perfs[i].memory <= kMaxCudnnWs &&
-            (pass == 1 || perfs[i].determinism == CUDNN_DETERMINISTIC)) {
+            (!require_det || pass == 1 ||
+             perfs[i].determinism == CUDNN_DETERMINISTIC)) {
           plan->bwd_data_algo = perfs[i].algo;
           plan->bwd_data_ws = perfs[i].memory;
           found = true;
@@ -267,12 +269,14 @@ const CudnnConvPlan &GetOrCreateCudnnPlan(cudnnHandle_t handle,
     CUDNN_CHECK(cudnnGetConvolutionBackwardFilterAlgorithm_v7(
         handle, plan->x_desc, plan->y_desc, plan->conv_desc, plan->w_desc, 8,
         &returned, perfs));
+    const bool require_det = (dtype == DataType::kFLOAT32);
     bool found = false;
     for (int pass = 0; pass < 2 && !found; ++pass) {
       for (int i = 0; i < returned; ++i) {
         if (perfs[i].status == CUDNN_STATUS_SUCCESS &&
             perfs[i].memory <= kMaxCudnnWs &&
-            (pass == 1 || perfs[i].determinism == CUDNN_DETERMINISTIC)) {
+            (!require_det || pass == 1 ||
+             perfs[i].determinism == CUDNN_DETERMINISTIC)) {
           plan->bwd_filt_algo = perfs[i].algo;
           plan->bwd_filt_ws = perfs[i].memory;
           found = true;
@@ -879,10 +883,20 @@ std::shared_ptr<Tensor> Conv2dBackwardInput(
   const int64_t HW_out = H_out * W_out;
 
   auto device = grad_output->GetDevice();
-  auto dtype = grad_output->Dtype();
+  const auto dtype = weight->Dtype();
+  const auto go = (grad_output->Dtype() == dtype)
+                      ? grad_output
+                      : std::make_shared<Tensor>(grad_output->To(dtype));
   auto grad_input = std::make_shared<Tensor>(input_dims, dtype, device);
   const auto stream = GetCudaStream(device);
   const int threads = 256;
+
+  auto promote_out = [&](std::shared_ptr<Tensor> out) {
+    if (dtype == DataType::kBFLOAT16 || dtype == DataType::kFLOAT16) {
+      return std::make_shared<Tensor>(out->To(DataType::kFLOAT32));
+    }
+    return out;
+  };
 
 #ifdef USE_CUDNN
   {
@@ -901,9 +915,9 @@ std::shared_ptr<Tensor> Conv2dBackwardInput(
     const float beta = 0.0f;
     CUDNN_CHECK(cudnnConvolutionBackwardData(
         handle, &alpha, plan.w_desc, weight->DataPtr(), plan.y_desc,
-        grad_output->DataPtr(), plan.conv_desc, plan.bwd_data_algo, ws,
-        plan.bwd_data_ws, &beta, plan.x_desc, grad_input->DataPtr()));
-    return grad_input;
+        go->DataPtr(), plan.conv_desc, plan.bwd_data_algo, ws, plan.bwd_data_ws,
+        &beta, plan.x_desc, grad_input->DataPtr()));
+    return promote_out(std::move(grad_input));
   }
 #endif
 
@@ -917,7 +931,7 @@ std::shared_ptr<Tensor> Conv2dBackwardInput(
         [=]<typename T>() {
           DepthwiseConv2dBackwardInputKernel<<<blocks, threads, 0, stream>>>(
               static_cast<const T *>(weight->DataPtr()),
-              static_cast<const T *>(grad_output->DataPtr()),
+              static_cast<const T *>(go->DataPtr()),
               static_cast<T *>(grad_input->DataPtr()), static_cast<int>(N),
               static_cast<int>(C_in), static_cast<int>(H_in),
               static_cast<int>(W_in), static_cast<int>(H_out),
@@ -927,7 +941,7 @@ std::shared_ptr<Tensor> Conv2dBackwardInput(
               static_cast<int>(pad_w));
         },
         "CUDA DepthwiseConv2dBackwardInput");
-    return grad_input;
+    return promote_out(std::move(grad_input));
   }
 
   // Fast Path 2: Pointwise 1x1 Conv2d (stride=1, pad=0, groups=1)
@@ -941,7 +955,7 @@ std::shared_ptr<Tensor> Conv2dBackwardInput(
             .m = static_cast<int>(HW_out),
             .n = static_cast<int>(C_in),
             .k = static_cast<int>(C_out),
-            .A = grad_output->DataPtr(),
+            .A = go->DataPtr(),
             .lda = static_cast<int>(HW_out),
             .B = weight->DataPtr(),
             .ldb = static_cast<int>(C_in),
@@ -956,7 +970,7 @@ std::shared_ptr<Tensor> Conv2dBackwardInput(
             .input_dtype = dtype,
             .output_dtype = dtype,
         });
-    return grad_input;
+    return promote_out(std::move(grad_input));
   }
 
   // General Path: Chunked Batched GEMM + Deterministic Gather Col2Im
@@ -970,7 +984,7 @@ std::shared_ptr<Tensor> Conv2dBackwardInput(
   void *go_packed_ptr = GetReusableWorkspace(
       device, 1, static_cast<size_t>(C_out * chunk_b * HW_out) * elem_size);
 
-  const uint8_t *go_base = static_cast<const uint8_t *>(grad_output->DataPtr());
+  const uint8_t *go_base = static_cast<const uint8_t *>(go->DataPtr());
   uint8_t *gi_base = static_cast<uint8_t *>(grad_input->DataPtr());
   const size_t go_sample_bytes =
       static_cast<size_t>(C_out * HW_out) * elem_size;
@@ -1044,7 +1058,7 @@ std::shared_ptr<Tensor> Conv2dBackwardInput(
         },
         "CUDA BatchedCol2ImGather");
   }
-  return grad_input;
+  return promote_out(std::move(grad_input));
 }
 
 std::shared_ptr<Tensor> Conv2dBackwardWeight(
@@ -1069,10 +1083,20 @@ std::shared_ptr<Tensor> Conv2dBackwardWeight(
   const int64_t HW_out = H_out * W_out;
 
   auto device = grad_output->GetDevice();
-  auto dtype = grad_output->Dtype();
+  const auto dtype = input->Dtype();
+  const auto go = (grad_output->Dtype() == dtype)
+                      ? grad_output
+                      : std::make_shared<Tensor>(grad_output->To(dtype));
   auto grad_weight = std::make_shared<Tensor>(weight_dims, dtype, device);
   const auto stream = GetCudaStream(device);
   const int threads = 256;
+
+  auto promote_out = [&](std::shared_ptr<Tensor> out) {
+    if (dtype == DataType::kBFLOAT16 || dtype == DataType::kFLOAT16) {
+      return std::make_shared<Tensor>(out->To(DataType::kFLOAT32));
+    }
+    return out;
+  };
 
 #ifdef USE_CUDNN
   {
@@ -1091,9 +1115,9 @@ std::shared_ptr<Tensor> Conv2dBackwardWeight(
     const float beta = 0.0f;
     CUDNN_CHECK(cudnnConvolutionBackwardFilter(
         handle, &alpha, plan.x_desc, input->DataPtr(), plan.y_desc,
-        grad_output->DataPtr(), plan.conv_desc, plan.bwd_filt_algo, ws,
-        plan.bwd_filt_ws, &beta, plan.w_desc, grad_weight->DataPtr()));
-    return grad_weight;
+        go->DataPtr(), plan.conv_desc, plan.bwd_filt_algo, ws, plan.bwd_filt_ws,
+        &beta, plan.w_desc, grad_weight->DataPtr()));
+    return promote_out(std::move(grad_weight));
   }
 #endif
 
@@ -1107,7 +1131,7 @@ std::shared_ptr<Tensor> Conv2dBackwardWeight(
           DepthwiseConv2dBackwardWeightKernel<kBlockSize>
               <<<num_blocks, kBlockSize, 0, stream>>>(
                   static_cast<const T *>(input->DataPtr()),
-                  static_cast<const T *>(grad_output->DataPtr()),
+                  static_cast<const T *>(go->DataPtr()),
                   static_cast<T *>(grad_weight->DataPtr()), static_cast<int>(N),
                   static_cast<int>(C_in), static_cast<int>(H_in),
                   static_cast<int>(W_in), static_cast<int>(H_out),
@@ -1117,7 +1141,7 @@ std::shared_ptr<Tensor> Conv2dBackwardWeight(
                   static_cast<int>(pad_w));
         },
         "CUDA DepthwiseConv2dBackwardWeight");
-    return grad_weight;
+    return promote_out(std::move(grad_weight));
   }
 
   // Fast Path 2: Pointwise 1x1 Conv2d (stride=1, pad=0, groups=1) -> single
@@ -1127,7 +1151,7 @@ std::shared_ptr<Tensor> Conv2dBackwardWeight(
     const int64_t N_HW = N * HW_out;
     const size_t elem_size = kDataTypeToSize.at(dtype);
     const void *in_packed_ptr = input->DataPtr();
-    const void *go_packed_ptr = grad_output->DataPtr();
+    const void *go_packed_ptr = go->DataPtr();
     if (N > 1) {
       void *in_ws = GetReusableWorkspace(
           device, 0, static_cast<size_t>(C_in * N_HW) * elem_size);
@@ -1145,9 +1169,9 @@ std::shared_ptr<Tensor> Conv2dBackwardWeight(
                 static_cast<T *>(in_ws), static_cast<int>(N),
                 static_cast<int>(C_in), static_cast<int>(HW_out));
             PackNCHWToCNHWKernel<<<go_blocks, threads, 0, stream>>>(
-                static_cast<const T *>(grad_output->DataPtr()),
-                static_cast<T *>(go_ws), static_cast<int>(N),
-                static_cast<int>(C_out), static_cast<int>(HW_out));
+                static_cast<const T *>(go->DataPtr()), static_cast<T *>(go_ws),
+                static_cast<int>(N), static_cast<int>(C_out),
+                static_cast<int>(HW_out));
           },
           "CUDA Pack1x1BackwardWeight");
       in_packed_ptr = in_ws;
@@ -1176,7 +1200,7 @@ std::shared_ptr<Tensor> Conv2dBackwardWeight(
             .input_dtype = dtype,
             .output_dtype = dtype,
         });
-    return grad_weight;
+    return promote_out(std::move(grad_weight));
   }
 
   // General Path: Chunked Batched Im2Col + Accumulating cuBLAS GEMM
@@ -1191,7 +1215,7 @@ std::shared_ptr<Tensor> Conv2dBackwardWeight(
       device, 1, static_cast<size_t>(C_out * chunk_b * HW_out) * elem_size);
 
   const uint8_t *in_base = static_cast<const uint8_t *>(input->DataPtr());
-  const uint8_t *go_base = static_cast<const uint8_t *>(grad_output->DataPtr());
+  const uint8_t *go_base = static_cast<const uint8_t *>(go->DataPtr());
   const size_t in_sample_bytes =
       static_cast<size_t>(C_in * H_in * W_in) * elem_size;
   const size_t go_sample_bytes =
@@ -1265,7 +1289,7 @@ std::shared_ptr<Tensor> Conv2dBackwardWeight(
             .output_dtype = dtype,
         });
   }
-  return grad_weight;
+  return promote_out(std::move(grad_weight));
 }
 
 std::shared_ptr<Tensor> Conv2dBackwardBias(
@@ -1292,6 +1316,9 @@ std::shared_ptr<Tensor> Conv2dBackwardBias(
                 static_cast<int>(C_out), static_cast<int>(HW_out));
       },
       "CUDA Conv2dBackwardBias");
+  if (dtype == DataType::kBFLOAT16 || dtype == DataType::kFLOAT16) {
+    return std::make_shared<Tensor>(grad_bias->To(DataType::kFLOAT32));
+  }
   return grad_bias;
 }
 

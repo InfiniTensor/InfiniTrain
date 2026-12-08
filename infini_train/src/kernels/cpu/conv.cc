@@ -87,8 +87,16 @@ std::shared_ptr<Tensor> Conv2dForward(const std::shared_ptr<Tensor> &input,
                                       int64_t groups) {
   CHECK_EQ(input->Dims().size(), 4);
   CHECK_EQ(weight->Dims().size(), 4);
-  CHECK_EQ(static_cast<int>(input->Dtype()),
-           static_cast<int>(DataType::kFLOAT32));
+  const DataType orig_dtype = input->Dtype();
+  if (orig_dtype != DataType::kFLOAT32) {
+    auto in_f32 = std::make_shared<Tensor>(input->To(DataType::kFLOAT32));
+    auto w_f32 = std::make_shared<Tensor>(weight->To(DataType::kFLOAT32));
+    std::shared_ptr<Tensor> b_f32 =
+        bias ? std::make_shared<Tensor>(bias->To(DataType::kFLOAT32)) : nullptr;
+    auto out_f32 = Conv2dForward(in_f32, w_f32, b_f32, stride_h, stride_w,
+                                 pad_h, pad_w, groups);
+    return std::make_shared<Tensor>(out_f32->To(orig_dtype));
+  }
 
   const int64_t N = input->Dims()[0];
   const int64_t C_in = input->Dims()[1];
@@ -183,8 +191,18 @@ std::shared_ptr<Tensor> Conv2dBackwardInput(
     int64_t pad_h, int64_t pad_w, int64_t groups) {
   CHECK_EQ(input_dims.size(), 4);
   CHECK_EQ(weight->Dims().size(), 4);
-  CHECK_EQ(static_cast<int>(grad_output->Dtype()),
-           static_cast<int>(DataType::kFLOAT32));
+  if (weight->Dtype() != DataType::kFLOAT32 ||
+      grad_output->Dtype() != DataType::kFLOAT32) {
+    auto w_f32 = (weight->Dtype() == DataType::kFLOAT32)
+                     ? weight
+                     : std::make_shared<Tensor>(weight->To(DataType::kFLOAT32));
+    auto go_f32 =
+        (grad_output->Dtype() == DataType::kFLOAT32)
+            ? grad_output
+            : std::make_shared<Tensor>(grad_output->To(DataType::kFLOAT32));
+    return Conv2dBackwardInput(w_f32, go_f32, input_dims, stride_h, stride_w,
+                               pad_h, pad_w, groups);
+  }
 
   const int64_t N = input_dims[0];
   const int64_t C_in = input_dims[1];
@@ -263,8 +281,18 @@ std::shared_ptr<Tensor> Conv2dBackwardWeight(
     int64_t pad_h, int64_t pad_w, int64_t groups) {
   CHECK_EQ(input->Dims().size(), 4);
   CHECK_EQ(weight_dims.size(), 4);
-  CHECK_EQ(static_cast<int>(input->Dtype()),
-           static_cast<int>(DataType::kFLOAT32));
+  if (input->Dtype() != DataType::kFLOAT32 ||
+      grad_output->Dtype() != DataType::kFLOAT32) {
+    auto in_f32 = (input->Dtype() == DataType::kFLOAT32)
+                      ? input
+                      : std::make_shared<Tensor>(input->To(DataType::kFLOAT32));
+    auto go_f32 =
+        (grad_output->Dtype() == DataType::kFLOAT32)
+            ? grad_output
+            : std::make_shared<Tensor>(grad_output->To(DataType::kFLOAT32));
+    return Conv2dBackwardWeight(in_f32, go_f32, weight_dims, stride_h, stride_w,
+                                pad_h, pad_w, groups);
+  }
 
   const int64_t N = input->Dims()[0];
   const int64_t C_in = input->Dims()[1];
@@ -340,8 +368,10 @@ std::shared_ptr<Tensor> Conv2dBackwardWeight(
 std::shared_ptr<Tensor> Conv2dBackwardBias(
     const std::shared_ptr<Tensor> &grad_output) {
   CHECK_EQ(grad_output->Dims().size(), 4);
-  CHECK_EQ(static_cast<int>(grad_output->Dtype()),
-           static_cast<int>(DataType::kFLOAT32));
+  if (grad_output->Dtype() != DataType::kFLOAT32) {
+    auto go_f32 = std::make_shared<Tensor>(grad_output->To(DataType::kFLOAT32));
+    return Conv2dBackwardBias(go_f32);
+  }
 
   const int64_t N = grad_output->Dims()[0];
   const int64_t C_out = grad_output->Dims()[1];

@@ -19,6 +19,8 @@ struct CheckpointMetadata {
   int64_t epoch = 0;
   int64_t global_step = 0;
   float learning_rate = 0.0f;
+  float grad_scale = 0.0f;
+  std::string aug_rng_state;
 };
 
 // Saves/loads named tensor maps in a simple portable binary format:

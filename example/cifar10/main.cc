@@ -9,6 +9,7 @@
 #include <optional>
 #include <ostream>
 #include <random>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -18,10 +19,12 @@
 #include "gflags/gflags.h"
 #include "glog/logging.h"
 
+#include "infini_train/include/autocast.h"
 #include "infini_train/include/autograd/grad_mode.h"
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
+#include "infini_train/include/dispatcher.h"
 #include "infini_train/include/lr_scheduler.h"
 #include "infini_train/include/nn/modules/loss.h"
 #include "infini_train/include/nn/modules/module.h"
@@ -67,6 +70,10 @@ DEFINE_bool(print_shard_indices, false,
 DEFINE_int32(benchmark_steps, 0,
              "If > 0, run N synthetic train steps (plus 5 warmup) and report "
              "throughput");
+DEFINE_bool(amp, false, "Enable automatic mixed precision (BF16/FP16)");
+DEFINE_string(amp_dtype, "bf16", "Autocast dtype when --amp is set: bf16|fp16");
+DEFINE_double(init_grad_scale, 65536.0,
+              "Initial loss scale for FP16 GradScaler");
 
 // Alignment verification flags (used by verify_pytorch_alignment.py)
 DEFINE_string(align_weights_in, "", "Input initial model weights (.bin)");
@@ -122,6 +129,88 @@ void SynchronizeDeviceIfAccelerator(Device device) {
     core::GetDeviceGuardImpl(device.type())->SynchronizeDevice(device);
   }
 }
+
+DataType ResolveAmpDtype() {
+  if (FLAGS_amp_dtype == "bf16" || FLAGS_amp_dtype == "bfloat16") {
+    return DataType::kBFLOAT16;
+  }
+  if (FLAGS_amp_dtype == "fp16" || FLAGS_amp_dtype == "float16") {
+    return DataType::kFLOAT16;
+  }
+  LOG(FATAL) << "Unsupported --amp_dtype: " << FLAGS_amp_dtype
+             << " (expected bf16 or fp16)";
+  return DataType::kBFLOAT16;
+}
+
+class DynamicGradScaler {
+ public:
+  DynamicGradScaler(bool enabled, float init_scale, Device device)
+      : enabled_(enabled), scale_(init_scale), device_(device) {
+    if (enabled_) {
+      found_inf_ = std::make_shared<Tensor>(std::vector<int64_t>{1},
+                                            DataType::kFLOAT32, device_);
+    }
+  }
+
+  bool enabled() const { return enabled_; }
+  float scale() const { return scale_; }
+  void set_scale(float s) {
+    if (s > 0.0f) {
+      scale_ = s;
+    }
+  }
+
+  std::shared_ptr<Tensor> Scale(const std::shared_ptr<Tensor> &loss) const {
+    if (!enabled_) {
+      return loss;
+    }
+    return loss * scale_;
+  }
+
+  // Unscales gradients in-place and returns true if all gradients are finite.
+  bool UnscaleAndCheck(const std::vector<std::shared_ptr<Tensor>> &params,
+                       const nn::parallel::ProcessGroup *ddp_pg) {
+    if (!enabled_) {
+      return true;
+    }
+    found_inf_->Fill(0.0f);
+    const float inv_scale = 1.0f / scale_;
+    auto dev_type = device_.type();
+    for (const auto &p : params) {
+      auto g = p->grad();
+      if (g) {
+        Dispatcher::Instance().Call<void>({dev_type, "UnscaleGradAndCheckInf"},
+                                          g, inv_scale, found_inf_);
+      }
+    }
+    if (ddp_pg != nullptr) {
+      nn::parallel::comm::AllReduce(
+          found_inf_, nn::parallel::comm::ReduceOpType::kSum, ddp_pg);
+    }
+    auto inf_cpu = found_inf_->To(Device());
+    const bool overflow =
+        static_cast<const float *>(inf_cpu.DataPtr())[0] > 0.0f;
+    if (overflow) {
+      scale_ = std::max(1.0f, scale_ * 0.5f);
+      growth_tracker_ = 0;
+      return false;
+    }
+    ++growth_tracker_;
+    if (growth_tracker_ >= kGrowthInterval) {
+      scale_ = std::min(65536.0f, scale_ * 2.0f);
+      growth_tracker_ = 0;
+    }
+    return true;
+  }
+
+ private:
+  static constexpr int kGrowthInterval = 2000;
+  bool enabled_ = false;
+  float scale_ = 65536.0f;
+  int growth_tracker_ = 0;
+  Device device_;
+  std::shared_ptr<Tensor> found_inf_;
+};
 
 void RunAlignmentMode(const nn::parallel::Rank &rank, Device device,
                       int ddp_rank, int ddp_world_size,
@@ -268,29 +357,41 @@ void RunBenchmarkMode(const nn::parallel::Rank &rank, Device device,
   auto y = std::make_shared<Tensor>(y_cpu->To(device));
 
   model->Train();
-  constexpr int kWarmup = 5;
-  for (int i = 0; i < kWarmup; ++i) {
+  const DataType amp_dtype = FLAGS_amp ? ResolveAmpDtype() : DataType::kFLOAT32;
+  const bool use_fp16_scaler = FLAGS_amp && amp_dtype == DataType::kFLOAT16;
+  DynamicGradScaler grad_scaler(
+      use_fp16_scaler, static_cast<float>(FLAGS_init_grad_scale), device);
+  auto bench_params = raw_model->Parameters();
+
+  auto run_bench_step = [&]() {
     optimizer->ZeroGrad();
-    auto logits = (*model)({x})[0];
-    auto loss = loss_fn->Forward({logits, y})[0];
-    loss->Backward();
+    std::shared_ptr<Tensor> loss;
+    {
+      std::optional<AutocastGuard> amp_guard;
+      if (FLAGS_amp) {
+        amp_guard.emplace(device.type(), amp_dtype);
+      }
+      auto logits = (*model)({x})[0];
+      loss = loss_fn->Forward({logits, y})[0];
+    }
+    grad_scaler.Scale(loss)->Backward();
     if (ddp_model) {
       ddp_model->FinishGradSync();
     }
-    optimizer->Step();
+    if (grad_scaler.UnscaleAndCheck(bench_params, ddp_pg)) {
+      optimizer->Step();
+    }
+  };
+
+  constexpr int kWarmup = 5;
+  for (int i = 0; i < kWarmup; ++i) {
+    run_bench_step();
   }
   SynchronizeDeviceIfAccelerator(device);
 
   const auto t0 = std::chrono::high_resolution_clock::now();
   for (int i = 0; i < FLAGS_benchmark_steps; ++i) {
-    optimizer->ZeroGrad();
-    auto logits = (*model)({x})[0];
-    auto loss = loss_fn->Forward({logits, y})[0];
-    loss->Backward();
-    if (ddp_model) {
-      ddp_model->FinishGradSync();
-    }
-    optimizer->Step();
+    run_bench_step();
   }
   SynchronizeDeviceIfAccelerator(device);
   const auto t1 = std::chrono::high_resolution_clock::now();
@@ -302,11 +403,11 @@ void RunBenchmarkMode(const nn::parallel::Rank &rank, Device device,
     const double ms_per_step = (secs * 1e3) / FLAGS_benchmark_steps;
     const double samples_per_sec = total_samples / secs;
     LOG(ERROR) << std::format(
-        "[BENCH] model={} device={} world_size={} bs_per_rank={} "
+        "[BENCH] model={} device={} amp={} world_size={} bs_per_rank={} "
         "global_bs={} steps={} | {:.2f} ms/step | {:.1f} samples/s",
-        FLAGS_model, FLAGS_device, ddp_world_size, FLAGS_bs,
-        FLAGS_bs * ddp_world_size, FLAGS_benchmark_steps, ms_per_step,
-        samples_per_sec);
+        FLAGS_model, FLAGS_device, FLAGS_amp ? FLAGS_amp_dtype : "fp32",
+        ddp_world_size, FLAGS_bs, FLAGS_bs * ddp_world_size,
+        FLAGS_benchmark_steps, ms_per_step, samples_per_sec);
   }
 }
 
@@ -448,19 +549,31 @@ void TrainWorker(const nn::parallel::Rank &rank) {
   sched_cfg.lr_warmup_iters = 0;
   auto scheduler = CreateLRScheduler(optimizer, sched_cfg);
 
+  const DataType amp_dtype = FLAGS_amp ? ResolveAmpDtype() : DataType::kFLOAT32;
+  const bool use_fp16_scaler = FLAGS_amp && amp_dtype == DataType::kFLOAT16;
+  DynamicGradScaler grad_scaler(
+      use_fp16_scaler, static_cast<float>(FLAGS_init_grad_scale), device);
+  auto train_params = raw_model->Parameters();
+
   int start_epoch = 0;
   int64_t global_step = 0;
+  std::string resumed_rng_state;
   if (!FLAGS_load_ckpt.empty()) {
     auto meta = example::cifar10::LoadTrainingCheckpoint(
         FLAGS_load_ckpt, raw_model.get(), optimizer.get());
     start_epoch = static_cast<int>(meta.epoch);
     global_step = meta.global_step;
+    if (meta.grad_scale > 0.0f) {
+      grad_scaler.set_scale(meta.grad_scale);
+    }
+    resumed_rng_state = meta.aug_rng_state;
     scheduler->Step(global_step);
     if (ddp_rank == 0) {
       LOG(ERROR) << std::format(
-          "Resumed checkpoint {} from epoch={} global_step={} lr={:.5f}",
-          FLAGS_load_ckpt, start_epoch, global_step,
-          optimizer->learning_rate());
+          "Resumed checkpoint {} from epoch={} global_step={} lr={:.5f} "
+          "grad_scale={:.1f}",
+          FLAGS_load_ckpt, start_epoch, global_step, optimizer->learning_rate(),
+          grad_scaler.scale());
     }
   }
 
@@ -488,6 +601,11 @@ void TrainWorker(const nn::parallel::Rank &rank) {
 
     std::mt19937 aug_rng(static_cast<uint32_t>(FLAGS_seed * 10007 +
                                                epoch * 997 + ddp_rank * 131));
+    if (epoch == start_epoch && !resumed_rng_state.empty()) {
+      std::istringstream iss(resumed_rng_state);
+      iss >> aug_rng;
+      resumed_rng_state.clear();
+    }
 
     double epoch_loss = 0.0;
     int64_t epoch_steps = 0;
@@ -510,13 +628,22 @@ void TrainWorker(const nn::parallel::Rank &rank) {
       auto lbls = std::make_shared<Tensor>(lbls_cpu->To(device));
 
       optimizer->ZeroGrad();
-      auto logits = (*model)({imgs})[0];
-      auto loss = loss_fn->Forward({logits, lbls})[0];
-      loss->Backward();
+      std::shared_ptr<Tensor> loss;
+      {
+        std::optional<AutocastGuard> amp_guard;
+        if (FLAGS_amp) {
+          amp_guard.emplace(device.type(), amp_dtype);
+        }
+        auto logits = (*model)({imgs})[0];
+        loss = loss_fn->Forward({logits, lbls})[0];
+      }
+      grad_scaler.Scale(loss)->Backward();
       if (ddp_model) {
         ddp_model->FinishGradSync();
       }
-      optimizer->Step();
+      if (grad_scaler.UnscaleAndCheck(train_params, ddp_pg)) {
+        optimizer->Step();
+      }
       scheduler->Step();
       ++global_step;
 
@@ -556,11 +683,15 @@ void TrainWorker(const nn::parallel::Rank &rank) {
           ((FLAGS_save_every > 0 && (epoch + 1) % FLAGS_save_every == 0) ||
            (epoch + 1 == FLAGS_epochs));
       if (should_save) {
+        std::ostringstream oss;
+        oss << aug_rng;
         example::cifar10::SaveTrainingCheckpoint(
             FLAGS_save_ckpt, *raw_model, *optimizer,
             {.epoch = epoch + 1,
              .global_step = global_step,
-             .learning_rate = optimizer->learning_rate()});
+             .learning_rate = optimizer->learning_rate(),
+             .grad_scale = grad_scaler.enabled() ? grad_scaler.scale() : 0.0f,
+             .aug_rng_state = oss.str()});
         LOG(ERROR) << "Saved checkpoint to: " << FLAGS_save_ckpt;
       }
     }
