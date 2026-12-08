@@ -106,4 +106,29 @@ TEST_P(OptimizerStepTest, SGDMomentumWithDecayRestoresSecondStep) {
                          {1.140625f}, 0.0f);
 }
 
+TEST_P(OptimizerStepTest, SGDCreateOverloadsSupportMomentumAndDecay) {
+  auto make_on_device = [&](float value) {
+    auto host = std::make_shared<Tensor>(&value, std::vector<int64_t>{1},
+                                         DataType::kFLOAT32, Device());
+    return std::make_shared<Tensor>(host->To(GetDevice()));
+  };
+  auto p1 = make_on_device(2.0f);
+  p1->set_requires_grad(true);
+  p1->set_grad(make_on_device(3.0f));
+  auto opt1 = optimizers::SGD::Create(0.125f, 0.5f, 0.25f)({p1});
+  opt1->Step();
+  test::ExpectTensorNear(p1, {1.5625f}, 1e-6f);
+  test::ExpectTensorNear(opt1->StateDict().at("sgd.momentum.0"), {3.5f}, 1e-6f);
+
+  auto p2 = make_on_device(2.0f);
+  p2->set_requires_grad(true);
+  p2->set_grad(make_on_device(3.0f));
+  auto opt2 =
+      optimizers::SGD::CreateNamed(0.125f, 0.5f, 0.25f)({{"layer.weight", p2}});
+  opt2->Step();
+  test::ExpectTensorNear(p2, {1.5625f}, 1e-6f);
+  test::ExpectTensorNear(opt2->StateDict().at("sgd.momentum.layer.weight"),
+                         {3.5f}, 1e-6f);
+}
+
 INFINI_TRAIN_REGISTER_TEST(OptimizerStepTest);

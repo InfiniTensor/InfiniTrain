@@ -25,8 +25,10 @@
 #include "infini_train/include/device.h"
 #include "infini_train/include/nn/lora/lora_config.h"
 #include "infini_train/include/nn/lora/lora_parallel_linear.h"
+#include "infini_train/include/nn/modules/conv.h"
 #include "infini_train/include/nn/modules/linear.h"
 #include "infini_train/include/nn/modules/module.h"
+#include "infini_train/include/nn/modules/normalization.h"
 #include "infini_train/include/nn/modules/transformer/mlp.h"
 #include "infini_train/include/nn/modules/transformer/transformer_config.h"
 #include "infini_train/include/nn/parallel/tensor_parallel.h"
@@ -237,6 +239,101 @@ TEST_P(CheckpointSerializationTest, SaveAndLoadModelFP32) {
   EXPECT_EQ(loaded.consumed_train_samples, 100);
 
   test::ExpectTensorNear(model2->parameter("weight"), 0.42f, 1e-6f);
+
+  std::filesystem::remove_all(dir);
+}
+
+TEST_P(CheckpointSerializationTest, SaveAndLoadSGDWithBatchNormBuffers) {
+  auto dir = std::filesystem::temp_directory_path() / "test_ckpt_sgd_bn";
+  std::filesystem::remove_all(dir);
+
+  auto make_model = [&](Device device) {
+    auto model = std::make_shared<NamedParameterModule>();
+    model->AddModule("conv",
+                     std::make_shared<nn::Conv2d>(
+                         2, 3, std::make_pair(3, 3), std::make_pair(1, 1),
+                         std::make_pair(1, 1), false, 1, device));
+    model->AddModule("bn", std::make_shared<nn::BatchNorm2d>(
+                               3, 1e-5f, 0.1f, true, true, device));
+    return model;
+  };
+
+  auto model1 = make_model(GetDevice());
+  auto opt1 = std::make_shared<optimizers::SGD>(model1->NamedParameters(), 0.1f,
+                                                0.9f, 5e-4f);
+  std::vector<float> input_vals(2 * 2 * 4 * 4);
+  for (size_t i = 0; i < input_vals.size(); ++i) {
+    input_vals[i] = static_cast<float>(i + 1) * 0.1f;
+  }
+  auto input_cpu = std::make_shared<Tensor>(input_vals.data(),
+                                            std::vector<int64_t>{2, 2, 4, 4},
+                                            DataType::kFLOAT32, Device());
+  auto input = std::make_shared<Tensor>(input_cpu->To(GetDevice()));
+
+  auto h = (*model1->mutable_module("conv"))({input});
+  auto y = (*model1->mutable_module("bn"))(h)[0];
+  auto loss = y->Sum(3)->Sum(2)->Sum(1)->Sum(0);
+  loss->Backward();
+  opt1->Step();
+
+  TrainerState saved{
+      .global_step = 7,
+      .consumed_train_samples = 28,
+      .epoch = 2,
+      .rng_seed = 2026,
+  };
+  Checkpoint::Save(dir, *model1, opt1.get(), saved, nullptr);
+
+  auto model2 = make_model(GetDevice());
+  auto opt2 = std::make_shared<optimizers::SGD>(model2->NamedParameters(), 0.1f,
+                                                0.9f, 5e-4f);
+  EXPECT_TRUE(opt2->StateDict().empty());
+
+  TrainerState loaded;
+  Checkpoint::Load(dir, *model2, opt2.get(), loaded, nullptr);
+
+  EXPECT_EQ(loaded.global_step, 7);
+  EXPECT_EQ(loaded.consumed_train_samples, 28);
+  EXPECT_EQ(loaded.epoch, 2);
+  EXPECT_EQ(loaded.rng_seed, 2026u);
+
+  const auto expected_sd = model1->StateDict();
+  const auto restored_sd = model2->StateDict();
+  ASSERT_EQ(expected_sd.size(), restored_sd.size());
+  for (const auto &[key, expected_tensor] : expected_sd) {
+    ASSERT_TRUE(restored_sd.contains(key)) << "Missing key: " << key;
+    const auto exp_cpu = expected_tensor->To(Device());
+    const auto res_cpu = restored_sd.at(key)->To(Device());
+    ASSERT_EQ(exp_cpu.Dims(), res_cpu.Dims()) << key;
+    ASSERT_EQ(exp_cpu.Dtype(), res_cpu.Dtype()) << key;
+    if (exp_cpu.Dtype() == DataType::kINT64) {
+      EXPECT_EQ(*static_cast<const int64_t *>(exp_cpu.DataPtr()),
+                *static_cast<const int64_t *>(res_cpu.DataPtr()))
+          << key;
+      EXPECT_EQ(*static_cast<const int64_t *>(res_cpu.DataPtr()), 1);
+    } else {
+      const auto *e = static_cast<const float *>(exp_cpu.DataPtr());
+      const auto *r = static_cast<const float *>(res_cpu.DataPtr());
+      for (size_t i = 0; i < exp_cpu.NumElements(); ++i) {
+        EXPECT_FLOAT_EQ(e[i], r[i]) << key << "[" << i << "]";
+      }
+    }
+  }
+
+  const auto expected_opt = opt1->StateDict();
+  const auto restored_opt = opt2->StateDict();
+  ASSERT_EQ(expected_opt.size(), restored_opt.size());
+  ASSERT_GT(restored_opt.size(), 0u);
+  for (const auto &[key, expected_tensor] : expected_opt) {
+    ASSERT_TRUE(restored_opt.contains(key)) << "Missing opt key: " << key;
+    const auto exp_cpu = expected_tensor->To(Device());
+    const auto res_cpu = restored_opt.at(key)->To(Device());
+    const auto *e = static_cast<const float *>(exp_cpu.DataPtr());
+    const auto *r = static_cast<const float *>(res_cpu.DataPtr());
+    for (size_t i = 0; i < exp_cpu.NumElements(); ++i) {
+      EXPECT_FLOAT_EQ(e[i], r[i]) << key << "[" << i << "]";
+    }
+  }
 
   std::filesystem::remove_all(dir);
 }
@@ -584,6 +681,42 @@ TEST(CheckpointOptimizerShardingTest, AdamMomentUsesOptimizerStateDtype) {
       model, {{"adam.m.weight", moment}, {"adam.v.weight", moment}});
   EXPECT_EQ(optimizer.tensors.at("adam.m.weight").dtype, DataType::kFLOAT32);
   EXPECT_EQ(optimizer.tensors.at("adam.v.weight").dtype, DataType::kFLOAT32);
+}
+
+TEST(CheckpointOptimizerShardingTest, SGDMomentumReusesModelShardMetadata) {
+  auto parameter = std::make_shared<Tensor>(std::vector<int64_t>{4, 4},
+                                            DataType::kFLOAT32, Device());
+  auto momentum = std::make_shared<Tensor>(std::vector<int64_t>{4, 4},
+                                           DataType::kFLOAT32, Device());
+  ShardedStateDict model;
+  model.tensors["conv.weight"] = {.key = "conv.weight",
+                                  .local_key = "module.conv.weight",
+                                  .local_tensor = parameter.get(),
+                                  .dtype = DataType::kFLOAT32,
+                                  .global_shape = {4, 4},
+                                  .local_shape = {4, 4},
+                                  .global_offset = {0, 0},
+                                  .axis_fragmentations = {1, 1}};
+
+  const auto optimizer = checkpoint::BuildOptimizerShardedStateDict(
+      model, {{"sgd.momentum.module.conv.weight", momentum}},
+      {{"module.conv.weight", parameter}});
+  ASSERT_EQ(optimizer.tensors.size(), 1u);
+  ASSERT_TRUE(optimizer.tensors.contains("sgd.momentum.conv.weight"));
+  EXPECT_EQ(optimizer.tensors.at("sgd.momentum.conv.weight").local_key,
+            "sgd.momentum.module.conv.weight");
+
+  ShardedStateDict merged = model;
+  merged.Merge(ShardedStateDict(optimizer));
+  const auto items = checkpoint::SavePlanner::Plan(merged, 0);
+  ASSERT_EQ(items.size(), 2u);
+  for (const auto &item : items) {
+    if (item.key == "sgd.momentum.conv.weight") {
+      EXPECT_EQ(item.filename, checkpoint::kOptimizerCheckpointFilename);
+    } else {
+      EXPECT_EQ(item.filename, checkpoint::kModelCheckpointFilename);
+    }
+  }
 }
 
 TEST(CheckpointLoadPlannerTest, RejectsUnknownCheckpointDtype) {

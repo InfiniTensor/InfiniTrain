@@ -1,6 +1,7 @@
 """Verify that a separate CIFAR-10 CPU process can exactly resume training."""
 
 import argparse
+import json
 import os
 from pathlib import Path
 import struct
@@ -20,22 +21,23 @@ def run(executable, dataset, output, name, steps, arch, resume=None):
         "--schedule_steps=6",
         "--seed=2026",
         f"--train_steps={steps}",
-        f"--save_checkpoint={output / (name + '.bin')}",
+        f"--save_checkpoint={output / name}",
     ]
     if resume is not None:
         options.append(f"--resume_checkpoint={resume}")
     env = {**os.environ, "OMP_NUM_THREADS": "1"}
     log = output / (name + ".log")
-    with log.open("w") as stream:
+    err_log = output / (name + ".stderr.log")
+    with log.open("w") as out_stream, err_log.open("w") as err_stream:
         subprocess.run(
-            options, env=env, stdout=stream, stderr=subprocess.STDOUT, check=True
+            options, env=env, stdout=out_stream, stderr=err_stream, check=True
         )
     lines = log.read_text().splitlines()
     return [line for line in lines if line.startswith("step=")]
 
 
-def read_checkpoint(path):
-    """Read only the files this verifier just created; compare full payloads."""
+def read_state_dict(path):
+    """Read an InfiniTrain binary state-dict file and return raw payloads."""
     tensors = {}
 
     def read_exact(stream, size):
@@ -59,6 +61,51 @@ def read_checkpoint(path):
     return tensors
 
 
+def read_lr_scheduler(path):
+    """Read an InfiniTrain lr_scheduler.ckpt file and return key -> raw bytes."""
+    values = {}
+
+    def read_exact(stream, size):
+        value = stream.read(size)
+        if len(value) != size:
+            raise ValueError(f"truncated scheduler checkpoint: {path}")
+        return value
+
+    with path.open("rb") as stream:
+        magic, version, count = struct.unpack("<III", read_exact(stream, 12))
+        assert (magic, version) == (0x53524C53, 1)
+        for _ in range(count):
+            size = struct.unpack("<I", read_exact(stream, 4))[0]
+            name = read_exact(stream, size).decode("utf-8")
+            value_type = struct.unpack("<B", read_exact(stream, 1))[0]
+            if value_type == 1:
+                payload = read_exact(stream, 8)
+            elif value_type == 2:
+                payload = read_exact(stream, 4)
+            elif value_type == 3:
+                payload = read_exact(stream, 8)
+            elif value_type == 4:
+                str_len = struct.unpack("<I", read_exact(stream, 4))[0]
+                payload = read_exact(stream, str_len)
+            elif value_type == 5:
+                vec_len = struct.unpack("<Q", read_exact(stream, 8))[0]
+                payload = read_exact(stream, 4 * vec_len)
+            else:
+                raise ValueError(f"unknown scheduler value type: {value_type}")
+            assert name not in values
+            values[name] = (value_type, payload)
+        assert stream.read(1) == b""
+    return values
+
+
+def read_checkpoint_dir(directory):
+    model = read_state_dict(directory / "rank_000000" / "model.ckpt")
+    optimizer = read_state_dict(directory / "rank_000000" / "optimizer.ckpt")
+    scheduler = read_lr_scheduler(directory / "lr_scheduler.ckpt")
+    trainer_state = json.loads((directory / "trainer_state.json").read_text())
+    return model, optimizer, scheduler, trainer_state
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("executable", type=Path)
@@ -75,27 +122,39 @@ def main():
     full = run(exe, data, output, "continuous", 6, args.arch)
     first = run(exe, data, output, "before_restart", 3, args.arch)
     rest = run(
-        exe, data, output, "after_restart", 3, args.arch, output / "before_restart.bin"
+        exe, data, output, "after_restart", 3, args.arch, output / "before_restart"
     )
     assert len(full) == 6 and len(first) == len(rest) == 3
     if full != first + rest:
         for a, b in zip(full, first + rest, strict=True):
             if a != b:
                 raise AssertionError(f"Training trace differs: {a!r} vs {b!r}")
-    expected = read_checkpoint(output / "continuous.bin")
-    restored = read_checkpoint(output / "after_restart.bin")
-    assert expected.keys() == restored.keys()
-    differences = [key for key, value in expected.items() if restored[key] != value]
-    if differences:
-        raise AssertionError(f"Checkpoint payload differs: {differences}")
-    model = sum(key.startswith("model.") for key in expected)
-    momentum = sum(key.startswith("optimizer.sgd.momentum.") for key in expected)
-    scheduler = sum(key.startswith("scheduler.") for key in expected)
-    assert model > 0 and momentum > 0 and scheduler == 3
+
+    exp_model, exp_opt, exp_sched, exp_state = read_checkpoint_dir(
+        output / "continuous"
+    )
+    res_model, res_opt, res_sched, res_state = read_checkpoint_dir(
+        output / "after_restart"
+    )
+    assert exp_model.keys() == res_model.keys()
+    model_diffs = [k for k, v in exp_model.items() if res_model[k] != v]
+    if model_diffs:
+        raise AssertionError(f"Model checkpoint payload differs: {model_diffs}")
+    assert exp_opt.keys() == res_opt.keys()
+    opt_diffs = [k for k, v in exp_opt.items() if res_opt[k] != v]
+    if opt_diffs:
+        raise AssertionError(f"Optimizer checkpoint payload differs: {opt_diffs}")
+    assert exp_sched == res_sched, "LR scheduler checkpoint differs"
+    assert exp_state == res_state, f"TrainerState differs: {exp_state} vs {res_state}"
+
+    momentum = sum(key.startswith("sgd.momentum.") for key in exp_opt)
+    assert len(exp_model) > 0 and momentum > 0 and len(exp_sched) == 3
+    assert exp_state["global_step"] == 6 and exp_state["rng_seed"] == 2026
     print("First step after restart matches:", rest[0])
     print(
-        f"All six step logs match. {model} model tensors, {momentum} momentum "
-        f"buffers, and {scheduler} scheduler values match bit for bit."
+        f"All six step logs match. {len(exp_model)} model tensors, {momentum} "
+        f"momentum buffers, {len(exp_sched)} scheduler values, and trainer_state "
+        "match bit for bit."
     )
 
 

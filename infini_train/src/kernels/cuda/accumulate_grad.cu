@@ -1,6 +1,9 @@
 #include <cmath>
 #include <memory>
 
+#include "glog/logging.h"
+
+#include "infini_train/include/common/cuda/common_cuda.h"
 #include "infini_train/include/common/cuda/kernel_helper.cuh"
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/dispatcher.h"
@@ -106,6 +109,76 @@ void AdamAccumulateGrad(const std::shared_ptr<Tensor> &grad,
       },
       "CUDA AdamAccumulateGrad");
 }
+template <typename T>
+__global__ void SGDAccumulateGradKernel(const T *grad_data, T *param_data,
+                                        T *momentum_data, size_t num_elements,
+                                        float learning_rate, float momentum,
+                                        float weight_decay,
+                                        bool has_momentum_buffer) {
+  const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx < num_elements) {
+    float direction = common::cuda::Cast<float>(grad_data[idx]);
+    float param_val = common::cuda::Cast<float>(param_data[idx]);
+    if (weight_decay != 0.0f) {
+      direction += weight_decay * param_val;
+    }
+    if (momentum != 0.0f) {
+      if (has_momentum_buffer) {
+        direction = momentum * common::cuda::Cast<float>(momentum_data[idx]) +
+                    direction;
+      }
+      momentum_data[idx] = common::cuda::Cast<T>(direction);
+    }
+    param_data[idx] =
+        common::cuda::Cast<T>(param_val - learning_rate * direction);
+  }
+}
+
+void SGDAccumulateGrad(const std::shared_ptr<Tensor> &grad,
+                       const std::shared_ptr<Tensor> &param,
+                       const std::shared_ptr<Tensor> &momentum_buffer,
+                       float learning_rate, float momentum, float weight_decay,
+                       bool has_momentum_buffer) {
+  CHECK(grad != nullptr);
+  CHECK(param != nullptr);
+  const size_t num_elements = grad->NumElements();
+  CHECK_EQ(param->NumElements(), num_elements);
+  CHECK(grad->Dtype() == param->Dtype());
+  if (momentum != 0.0f) {
+    CHECK(momentum_buffer != nullptr);
+    CHECK_EQ(momentum_buffer->NumElements(), num_elements);
+    CHECK(momentum_buffer->Dtype() == param->Dtype());
+  }
+  if (num_elements == 0) {
+    return;
+  }
+
+  const size_t threads_per_block = common::cuda::ChooseBlockSize(num_elements);
+  const size_t num_blocks =
+      (num_elements + threads_per_block - 1) / threads_per_block;
+
+  auto device = param->GetDevice();
+  const auto &cuda_stream =
+      dynamic_cast<infini_train::core::cuda::CudaStream *>(
+          infini_train::core::GetDeviceGuardImpl(device.type())
+              ->GetStream(device))
+          ->cuda_stream();
+
+  core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
+      param->Dtype(),
+      [=]<typename T>() {
+        T *buf_ptr = momentum != 0.0f
+                         ? static_cast<T *>(momentum_buffer->DataPtr())
+                         : nullptr;
+        SGDAccumulateGradKernel<<<num_blocks, threads_per_block, 0,
+                                  cuda_stream>>>(
+            static_cast<const T *>(grad->DataPtr()),
+            static_cast<T *>(param->DataPtr()), buf_ptr, num_elements,
+            learning_rate, momentum, weight_decay, has_momentum_buffer);
+        CUDA_CHECK(cudaGetLastError());
+      },
+      "CUDA SGDAccumulateGrad");
+}
 }  // namespace infini_train::kernels::cuda
 
 #define REGISTER_CUDA_ACCUMULATE_GRAD_KERNEL(kernel_name)               \
@@ -114,5 +187,6 @@ void AdamAccumulateGrad(const std::shared_ptr<Tensor> &grad,
 
 REGISTER_CUDA_ACCUMULATE_GRAD_KERNEL(AccumulateGrad)
 REGISTER_CUDA_ACCUMULATE_GRAD_KERNEL(AdamAccumulateGrad)
+REGISTER_CUDA_ACCUMULATE_GRAD_KERNEL(SGDAccumulateGrad)
 
 #undef REGISTER_CUDA_ACCUMULATE_GRAD_KERNEL

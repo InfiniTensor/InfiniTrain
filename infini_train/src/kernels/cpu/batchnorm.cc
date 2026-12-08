@@ -15,6 +15,8 @@
 namespace infini_train::kernels::cpu {
 namespace {
 void CheckFloat32(const std::shared_ptr<Tensor> &tensor, const char *name) {
+  DCHECK(tensor != nullptr) << name << ": must not be null";
+  DCHECK(tensor->IsContiguous()) << name << ": expected contiguous tensor";
   CHECK(tensor->Dtype() == DataType::kFLOAT32) << name << ": expected float32";
 }
 
@@ -55,9 +57,8 @@ BatchNorm2dForward(const std::shared_ptr<Tensor> &input,
                    const std::shared_ptr<Tensor> &running_mean,
                    const std::shared_ptr<Tensor> &running_var, bool training,
                    float momentum, float eps) {
-  CHECK(input != nullptr) << "BatchNorm2dForward: input must not be null";
   CheckFloat32(input, "input");
-  CHECK_EQ(input->Dims().size(), 4)
+  DCHECK_EQ(input->Dims().size(), 4)
       << "BatchNorm2dForward: input must be [N, C, H, W]";
 
   const int64_t batch = input->Dims()[0];
@@ -185,17 +186,11 @@ BatchNorm2dBackward(const std::shared_ptr<Tensor> &grad_output,
                     const std::shared_ptr<Tensor> &save_mean,
                     const std::shared_ptr<Tensor> &save_invstd, bool training,
                     float eps) {
-  CHECK(input != nullptr) << "BatchNorm2dBackward: input must not be null";
-  CHECK(grad_output != nullptr)
-      << "BatchNorm2dBackward: grad_output must not be null";
-  CHECK(save_mean != nullptr) << "BatchNorm2dBackward: save_mean is required";
-  CHECK(save_invstd != nullptr)
-      << "BatchNorm2dBackward: save_invstd is required";
   CheckFloat32(input, "input");
   CheckFloat32(grad_output, "grad_output");
   CHECK(input->Dims() == grad_output->Dims())
       << "BatchNorm2dBackward: grad_output shape must match input";
-  CHECK_EQ(input->Dims().size(), 4);
+  DCHECK_EQ(input->Dims().size(), 4);
 
   const int64_t batch = input->Dims()[0];
   const int64_t channels = input->Dims()[1];

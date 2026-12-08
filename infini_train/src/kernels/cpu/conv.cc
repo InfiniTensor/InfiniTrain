@@ -18,11 +18,11 @@
 namespace infini_train::kernels::cpu {
 namespace {
 void CheckCpuFloat(const std::shared_ptr<Tensor> &tensor) {
-  CHECK(tensor != nullptr);
-  CHECK(tensor->GetDevice().type() == Device::DeviceType::kCPU);
+  DCHECK(tensor != nullptr);
+  DCHECK(tensor->GetDevice().type() == Device::DeviceType::kCPU);
+  DCHECK(tensor->IsContiguous()) << "CPU Conv2d requires contiguous tensors";
   CHECK(tensor->Dtype() == DataType::kFLOAT32)
       << "CPU Conv2d supports only FP32";
-  CHECK(tensor->IsContiguous()) << "CPU Conv2d requires contiguous tensors";
 }
 
 int64_t OutputSize(int64_t input, int64_t kernel, int64_t stride,
@@ -111,11 +111,11 @@ ConvGeometry CheckGeometry(const std::shared_ptr<Tensor> &input,
                            int64_t groups) {
   CheckCpuFloat(input);
   CheckCpuFloat(weight);
-  CHECK(input->GetDevice() == weight->GetDevice());
+  DCHECK(input->GetDevice() == weight->GetDevice());
   const auto &x = input->Dims();
   const auto &w = weight->Dims();
-  CHECK_EQ(x.size(), 4);
-  CHECK_EQ(w.size(), 4);
+  DCHECK_EQ(x.size(), 4);
+  DCHECK_EQ(w.size(), 4);
   CHECK_EQ(stride.size(), 2);
   CHECK_EQ(padding.size(), 2);
   CHECK_GT(groups, 0);
@@ -146,7 +146,7 @@ void CheckGradOutput(const std::shared_ptr<Tensor> &grad_output,
                      const std::shared_ptr<Tensor> &input,
                      const ConvGeometry &geometry) {
   CheckCpuFloat(grad_output);
-  CHECK(grad_output->GetDevice() == input->GetDevice());
+  DCHECK(grad_output->GetDevice() == input->GetDevice());
   CHECK(grad_output->Dims() == geometry.OutputDims())
       << "Conv2d upstream gradient does not match output shape";
 }
@@ -573,7 +573,7 @@ std::shared_ptr<Tensor> Conv2dForward(const std::shared_ptr<Tensor> &input,
   const auto g = CheckGeometry(input, weight, stride, padding, groups);
   if (bias) {
     CheckCpuFloat(bias);
-    CHECK(bias->GetDevice() == input->GetDevice());
+    DCHECK(bias->GetDevice() == input->GetDevice());
     CHECK_EQ(bias->Dims().size(), 1);
     CHECK_EQ(bias->Dims()[0], g.out_channels);
   }
@@ -691,7 +691,7 @@ std::shared_ptr<Tensor> Conv2dBackwardBias(
     const std::shared_ptr<Tensor> &grad_output) {
   CheckCpuFloat(grad_output);
   const auto &dims = grad_output->Dims();
-  CHECK_EQ(dims.size(), 4);
+  DCHECK_EQ(dims.size(), 4);
   auto grad_bias =
       std::make_shared<Tensor>(std::vector<int64_t>{dims[1]},
                                DataType::kFLOAT32, grad_output->GetDevice());

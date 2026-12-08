@@ -67,7 +67,11 @@ inline constexpr std::string_view kAdamFirstMomentPrefix = "adam.m.";
 inline constexpr std::string_view kAdamSecondMomentPrefix = "adam.v.";
 inline constexpr std::string_view kAdamStepKey = "adam.t";
 
+inline constexpr std::string_view kSGDOptimizerPrefix = "sgd.";
 inline constexpr std::string_view kSGDMomentumPrefix = "sgd.momentum.";
+
+bool IsOptimizerStateKey(std::string_view key);
+std::string_view OptimizerStatePrefix(std::string_view key);
 
 class SGD : public Optimizer {
  public:
@@ -85,7 +89,11 @@ class SGD : public Optimizer {
           &state_dict) override;
 
   static OptimizerCreator Create(float learning_rate);
+  static OptimizerCreator Create(float learning_rate, float momentum,
+                                 float weight_decay = 0.0f);
   static OptimizerCreatorNamed CreateNamed(float learning_rate);
+  static OptimizerCreatorNamed CreateNamed(float learning_rate, float momentum,
+                                           float weight_decay = 0.0f);
 
  private:
   std::string MomentumKey(size_t index) const;

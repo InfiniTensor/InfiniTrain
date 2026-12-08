@@ -19,10 +19,11 @@ using Spatial = std::pair<int64_t, int64_t>;
 using TensorPtr = std::shared_ptr<Tensor>;
 
 void CheckTensor(const TensorPtr &tensor) {
-  CHECK(tensor);
-  CHECK(tensor->GetDevice().type() == Device::DeviceType::kCPU);
-  CHECK(tensor->Dtype() == DataType::kFLOAT32 && tensor->IsContiguous());
-  CHECK_EQ(tensor->Dims().size(), 4);
+  DCHECK(tensor != nullptr);
+  DCHECK(tensor->GetDevice().type() == Device::DeviceType::kCPU);
+  DCHECK(tensor->IsContiguous());
+  DCHECK_EQ(tensor->Dims().size(), 4);
+  CHECK(tensor->Dtype() == DataType::kFLOAT32);
   for (auto dim : tensor->Dims()) CHECK_GT(dim, 0);
 }
 

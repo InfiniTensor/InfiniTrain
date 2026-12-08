@@ -8,11 +8,13 @@
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
 
+#include "infini_train/src/autograd/vision_utils.h"
+
 namespace infini_train::autograd {
 std::vector<std::shared_ptr<Tensor>> ReLU::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
-  const auto &input = input_tensors[0];
+  const auto input = EnsureContiguous(input_tensors[0], "ReLU input");
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
       {input->GetDevice().type(), "ReLUForward"}, input)};
 }
@@ -28,15 +30,18 @@ std::vector<std::shared_ptr<Tensor>> ReLU::Backward(
   CHECK_EQ(grad_outputs.size(), 1);
   auto saved = ctx_.GetSavedTensors();
   CHECK_EQ(saved.size(), 1);
-  const auto &output = saved[0];
+  const auto output = EnsureContiguous(saved[0], "ReLU output");
+  const auto grad_output =
+      EnsureContiguous(grad_outputs[0], "ReLU grad_output");
+  CheckSameDevice(output, grad_output, "ReLU output", "ReLU grad_output");
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {output->GetDevice().type(), "ReLUBackward"}, grad_outputs[0], output)};
+      {output->GetDevice().type(), "ReLUBackward"}, grad_output, output)};
 }
 
 std::vector<std::shared_ptr<Tensor>> ReLU6::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
-  const auto &input = input_tensors[0];
+  const auto input = EnsureContiguous(input_tensors[0], "ReLU6 input");
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
       {input->GetDevice().type(), "ReLU6Forward"}, input)};
 }
@@ -52,9 +57,12 @@ std::vector<std::shared_ptr<Tensor>> ReLU6::Backward(
   CHECK_EQ(grad_outputs.size(), 1);
   auto saved = ctx_.GetSavedTensors();
   CHECK_EQ(saved.size(), 1);
-  const auto &output = saved[0];
+  const auto output = EnsureContiguous(saved[0], "ReLU6 output");
+  const auto grad_output =
+      EnsureContiguous(grad_outputs[0], "ReLU6 grad_output");
+  CheckSameDevice(output, grad_output, "ReLU6 output", "ReLU6 grad_output");
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {output->GetDevice().type(), "ReLU6Backward"}, grad_outputs[0], output)};
+      {output->GetDevice().type(), "ReLU6Backward"}, grad_output, output)};
 }
 
 std::vector<std::shared_ptr<Tensor>> Sigmoid::Forward(

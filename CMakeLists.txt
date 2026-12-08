@@ -253,7 +253,6 @@ link_infini_train_exe(cifar10_resnet18_smoke)
 add_executable(cifar10_resnet18_cpu
   example/cifar10/mobilenetv2.cc
   example/cifar10/train_cpu.cc
-  example/cifar10/training_checkpoint.cc
   example/cifar10/dataset.cc
   example/cifar10/resnet18.cc
 )

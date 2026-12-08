@@ -4,6 +4,9 @@
 #include <cstddef>
 #include <memory>
 
+#include "glog/logging.h"
+
+#include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
@@ -45,6 +48,45 @@ void AdamAccumulateGrad(const std::shared_ptr<Tensor> &grad,
   }
 }
 
+void SGDAccumulateGrad(const std::shared_ptr<Tensor> &grad,
+                       const std::shared_ptr<Tensor> &param,
+                       const std::shared_ptr<Tensor> &momentum_buffer,
+                       float learning_rate, float momentum, float weight_decay,
+                       bool has_momentum_buffer) {
+  CHECK(grad != nullptr);
+  CHECK(param != nullptr);
+  CHECK(grad->Dtype() == DataType::kFLOAT32);
+  CHECK(param->Dtype() == DataType::kFLOAT32);
+  const size_t count = grad->NumElements();
+  CHECK_EQ(param->NumElements(), count);
+  float *buf_data = nullptr;
+  if (momentum != 0.0f) {
+    CHECK(momentum_buffer != nullptr);
+    CHECK(momentum_buffer->Dtype() == DataType::kFLOAT32);
+    CHECK_EQ(momentum_buffer->NumElements(), count);
+    buf_data = static_cast<float *>(momentum_buffer->DataPtr());
+  }
+  const float *grad_data = static_cast<const float *>(grad->DataPtr());
+  float *param_data = static_cast<float *>(param->DataPtr());
+
+#ifdef USE_OMP
+#pragma omp parallel for schedule(static) if (count >= 32768)
+#endif
+  for (size_t idx = 0; idx < count; ++idx) {
+    float direction = grad_data[idx];
+    if (weight_decay != 0.0f) {
+      direction += weight_decay * param_data[idx];
+    }
+    if (momentum != 0.0f) {
+      if (has_momentum_buffer) {
+        direction = momentum * buf_data[idx] + direction;
+      }
+      buf_data[idx] = direction;
+    }
+    param_data[idx] -= learning_rate * direction;
+  }
+}
+
 }  // namespace infini_train::kernels::cpu
 
 #define REGISTER_CPU_ACCUMULATE_GRAD_KERNEL(kernel_name)               \
@@ -53,5 +95,6 @@ void AdamAccumulateGrad(const std::shared_ptr<Tensor> &grad,
 
 REGISTER_CPU_ACCUMULATE_GRAD_KERNEL(AccumulateGrad)
 REGISTER_CPU_ACCUMULATE_GRAD_KERNEL(AdamAccumulateGrad)
+REGISTER_CPU_ACCUMULATE_GRAD_KERNEL(SGDAccumulateGrad)
 
 #undef REGISTER_CPU_ACCUMULATE_GRAD_KERNEL

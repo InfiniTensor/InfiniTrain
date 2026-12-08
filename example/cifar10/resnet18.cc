@@ -14,8 +14,10 @@
 #include "infini_train/include/nn/modules/activations.h"
 #include "infini_train/include/nn/modules/container.h"
 #include "infini_train/include/nn/modules/conv.h"
+#include "infini_train/include/nn/modules/flatten.h"
 #include "infini_train/include/nn/modules/linear.h"
 #include "infini_train/include/nn/modules/normalization.h"
+#include "infini_train/include/nn/modules/pooling.h"
 #include "infini_train/include/tensor.h"
 
 namespace infini_train::example::cifar10 {
@@ -85,6 +87,9 @@ CifarResNet18::CifarResNet18() : CloneableModule("CifarResNet18") {
         std::make_shared<nn::Sequential>(std::move(blocks));
     in = out;
   }
+  modules_["avgpool"] =
+      std::make_shared<nn::AdaptiveAvgPool2d>(std::make_pair(1, 1));
+  modules_["flatten"] = std::make_shared<nn::Flatten>(1);
   modules_["fc"] = std::make_shared<nn::Linear>(512, 10);
 }
 
@@ -98,8 +103,9 @@ Tensors CifarResNet18::Forward(const Tensors &inputs) {
     // caller-owned residual input.
     x = (*modules_.at(name))(Tensors{x});
   }
-  // Global average pooling (output size 1) and flatten in one expression.
-  return (*modules_.at("fc"))({x[0]->Mean(3)->Mean(2)});
+  x = (*modules_.at("avgpool"))(x);
+  x = (*modules_.at("flatten"))(x);
+  return (*modules_.at("fc"))(x);
 }
 
 }  // namespace infini_train::example::cifar10

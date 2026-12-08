@@ -7,10 +7,8 @@
 #include <iostream>
 #include <limits>
 #include <memory>
-#include <optional>
 #include <random>
 #include <string>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -18,6 +16,7 @@
 #include "glog/logging.h"
 
 #include "infini_train/include/autograd/grad_mode.h"
+#include "infini_train/include/checkpoint/checkpoint.h"
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/dataloader.h"
 #include "infini_train/include/device.h"
@@ -25,13 +24,14 @@
 #include "infini_train/include/nn/init.h"
 #include "infini_train/include/nn/modules/loss.h"
 #include "infini_train/include/nn/modules/module.h"
+#include "infini_train/include/nn/parallel/global.h"
+#include "infini_train/include/nn/parallel/model_parallel_config.h"
 #include "infini_train/include/optimizer.h"
 #include "infini_train/include/tensor.h"
 
 #include "example/cifar10/dataset.h"
 #include "example/cifar10/mobilenetv2.h"
 #include "example/cifar10/resnet18.h"
-#include "example/cifar10/training_checkpoint.h"
 
 DEFINE_string(arch, "resnet18", "Architecture: resnet18 or mobilenetv2");
 DEFINE_string(dataset, "", "Path to the extracted cifar-10-batches-bin");
@@ -44,8 +44,10 @@ DEFINE_double(momentum, 0.9, "SGD momentum; set 0 for plain SGD");
 DEFINE_double(weight_decay, 0.0005, "Coupled SGD weight decay");
 DEFINE_int32(schedule_steps, 0,
              "Cosine decay horizon in steps; 0 is constant LR");
-DEFINE_string(save_checkpoint, "", "Save final state to a new local file");
-DEFINE_string(resume_checkpoint, "", "Resume from a local CIFAR checkpoint");
+DEFINE_string(save_checkpoint, "",
+              "Save final state to a framework checkpoint directory");
+DEFINE_string(resume_checkpoint, "",
+              "Resume from a framework checkpoint directory");
 DEFINE_uint32(seed, 2026,
               "Seed for weight initialization, shuffle, augmentation");
 
@@ -144,6 +146,9 @@ void PrintEval(const char *label, const Metrics &metrics) {
 int main(int argc, char **argv) {
   gflags::ParseCommandLineFlags(&argc, &argv, true);
   google::InitGoogleLogging(argv[0]);
+  infini_train::nn::parallel::ModelParallelConfig model_parallel_config;
+  infini_train::nn::parallel::global::GlobalEnv::Instance().Init(
+      /*nthread_per_process=*/1, model_parallel_config);
   CHECK(FLAGS_arch == "resnet18" || FLAGS_arch == "mobilenetv2");
   CHECK(FLAGS_device == "cpu" || FLAGS_device == "cuda");
 #ifndef USE_CUDA
@@ -167,19 +172,9 @@ int main(int argc, char **argv) {
   const auto batch_size = static_cast<int64_t>(FLAGS_batch_size);
   const auto batches_per_epoch =
       (static_cast<int64_t>(train->Size()) - 1) / batch_size + 1;
-  const bool uses_checkpoint =
-      !FLAGS_save_checkpoint.empty() || !FLAGS_resume_checkpoint.empty();
-  const infini_train::example::cifar10::RunConfig config{
-      .architecture = FLAGS_arch == "resnet18" ? 0 : 1,
-      .batch_size = batch_size,
-      .batches_per_epoch = batches_per_epoch,
-      .seed = FLAGS_seed,
-      .schedule_steps = FLAGS_schedule_steps,
-      .train_fingerprint = uses_checkpoint ? train->Fingerprint() : 0,
-      .base_lr = static_cast<float>(FLAGS_lr),
-      .momentum = static_cast<float>(FLAGS_momentum),
-      .weight_decay = static_cast<float>(FLAGS_weight_decay),
-  };
+  const auto base_lr = static_cast<float>(FLAGS_lr);
+  const auto momentum = static_cast<float>(FLAGS_momentum);
+  const auto weight_decay = static_cast<float>(FLAGS_weight_decay);
   std::shared_ptr<nn::Module> model;
   if (FLAGS_arch == "resnet18")
     model = std::make_shared<CifarResNet18>();
@@ -190,18 +185,23 @@ int main(int argc, char **argv) {
   model->To(device);
   Sync(device);
   auto optimizer = std::make_shared<infini_train::optimizers::SGD>(
-      model->NamedParameters(), config.base_lr, config.momentum,
-      config.weight_decay);
+      model->NamedParameters(), base_lr, momentum, weight_decay);
   auto scheduler = infini_train::CreateLRScheduler(
       optimizer,
-      {.lr_decay_style = config.schedule_steps > 0 ? "cosine" : "constant",
-       .lr = config.base_lr,
-       .lr_decay_iters = std::max<int64_t>(config.schedule_steps, 1)});
+      {.lr_decay_style = FLAGS_schedule_steps > 0 ? "cosine" : "constant",
+       .lr = base_lr,
+       .lr_decay_iters = std::max<int64_t>(FLAGS_schedule_steps, 1)});
   int64_t step = 0;
+  int64_t consumed_samples = 0;
   if (!FLAGS_resume_checkpoint.empty()) {
-    step = infini_train::example::cifar10::LoadTrainingCheckpoint(
-        FLAGS_resume_checkpoint, model.get(), optimizer.get(), scheduler.get(),
-        config);
+    infini_train::TrainerState trainer_state;
+    infini_train::Checkpoint::Load(FLAGS_resume_checkpoint, *model,
+                                   optimizer.get(), trainer_state,
+                                   scheduler.get());
+    CHECK_EQ(trainer_state.rng_seed, static_cast<uint64_t>(FLAGS_seed))
+        << "Checkpoint rng_seed does not match --seed";
+    step = trainer_state.global_step;
+    consumed_samples = trainer_state.consumed_train_samples;
     Sync(device);
   }
   CHECK_LE(step, std::numeric_limits<int64_t>::max() - FLAGS_train_steps);
@@ -254,6 +254,7 @@ int main(int argc, char **argv) {
       const float value = *static_cast<const float *>(host_loss->DataPtr());
       CHECK(std::isfinite(value)) << "Non-finite loss at step " << step;
       trained += sample_count;
+      consumed_samples += sample_count;
       std::cout << "step=" << ++step << " epoch=" << epoch
                 << " sample_order_hash=" << order_hash << " lr=" << lr
                 << " train_loss=" << value << '\n';
@@ -264,8 +265,14 @@ int main(int argc, char **argv) {
   std::cout << "train_samples=" << trained << " train_seconds=" << duration
             << " images_per_second=" << trained / duration << '\n';
   if (!FLAGS_save_checkpoint.empty()) {
-    infini_train::example::cifar10::SaveTrainingCheckpoint(
-        FLAGS_save_checkpoint, *model, *optimizer, *scheduler, config, step);
+    infini_train::TrainerState trainer_state;
+    trainer_state.global_step = step;
+    trainer_state.consumed_train_samples = consumed_samples;
+    trainer_state.epoch = step / batches_per_epoch;
+    trainer_state.rng_seed = FLAGS_seed;
+    infini_train::Checkpoint::Save(FLAGS_save_checkpoint, *model,
+                                   optimizer.get(), trainer_state,
+                                   scheduler.get());
     std::cout << "checkpoint_saved_at_step=" << step << '\n';
   }
   PrintEval("after", Eval(model.get(), &loss_fn, test_loader,

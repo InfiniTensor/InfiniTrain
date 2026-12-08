@@ -13,10 +13,10 @@
 namespace infini_train::kernels::cpu {
 namespace {
 void CheckReLUTensor(const std::shared_ptr<Tensor> &tensor) {
-  CHECK(tensor != nullptr);
-  CHECK(tensor->GetDevice().type() == Device::DeviceType::kCPU);
+  DCHECK(tensor != nullptr);
+  DCHECK(tensor->GetDevice().type() == Device::DeviceType::kCPU);
+  DCHECK(tensor->IsContiguous());
   CHECK(tensor->Dtype() == DataType::kFLOAT32);
-  CHECK(tensor->IsContiguous());
 }
 // The kernels read disjoint elements and write a freshly allocated tensor.
 template <typename Fn>
@@ -46,7 +46,7 @@ std::shared_ptr<Tensor> ReLUBackward(const std::shared_ptr<Tensor> &grad_output,
   CheckReLUTensor(grad_output);
   CheckReLUTensor(output);
   CHECK(grad_output->Dims() == output->Dims());
-  CHECK(grad_output->GetDevice() == output->GetDevice());
+  DCHECK(grad_output->GetDevice() == output->GetDevice());
   auto grad_input = std::make_shared<Tensor>(output->Dims(), DataType::kFLOAT32,
                                              output->GetDevice());
   const auto *dy = static_cast<const float *>(grad_output->DataPtr());
@@ -76,7 +76,7 @@ std::shared_ptr<Tensor> ReLU6Backward(
   CheckReLUTensor(grad_output);
   CheckReLUTensor(output);
   CHECK(grad_output->Dims() == output->Dims());
-  CHECK(grad_output->GetDevice() == output->GetDevice());
+  DCHECK(grad_output->GetDevice() == output->GetDevice());
   auto grad_input = std::make_shared<Tensor>(output->Dims(), DataType::kFLOAT32,
                                              output->GetDevice());
   const auto *dy = static_cast<const float *>(grad_output->DataPtr());

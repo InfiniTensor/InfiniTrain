@@ -9,6 +9,8 @@
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
 
+#include "infini_train/src/autograd/vision_utils.h"
+
 namespace infini_train::autograd {
 
 std::vector<std::shared_ptr<Tensor>> LayerNorm::Forward(
@@ -73,12 +75,28 @@ std::vector<std::shared_ptr<Tensor>> BatchNorm2d::Forward(
       << "BatchNorm2d expects five inputs "
          "(input, weight, bias, running_mean, running_var); use nullptr for "
          "disabled entries.";
-  const auto &input = input_tensors[0];
-  const auto &weight = input_tensors[1];
-  const auto &bias = input_tensors[2];
-  const auto &running_mean = input_tensors[3];
-  const auto &running_var = input_tensors[4];
-  CHECK(input != nullptr) << "BatchNorm2d input must not be null";
+  const auto input =
+      EnsureContiguousNCHW(input_tensors[0], "BatchNorm2d input");
+  const auto weight = input_tensors[1] ? EnsureContiguous(input_tensors[1],
+                                                          "BatchNorm2d weight")
+                                       : nullptr;
+  const auto bias = input_tensors[2]
+                        ? EnsureContiguous(input_tensors[2], "BatchNorm2d bias")
+                        : nullptr;
+  const auto running_mean =
+      input_tensors[3]
+          ? EnsureContiguous(input_tensors[3], "BatchNorm2d running_mean")
+          : nullptr;
+  const auto running_var =
+      input_tensors[4]
+          ? EnsureContiguous(input_tensors[4], "BatchNorm2d running_var")
+          : nullptr;
+  CheckSameDevice(input, weight, "BatchNorm2d input", "BatchNorm2d weight");
+  CheckSameDevice(input, bias, "BatchNorm2d input", "BatchNorm2d bias");
+  CheckSameDevice(input, running_mean, "BatchNorm2d input",
+                  "BatchNorm2d running_mean");
+  CheckSameDevice(input, running_var, "BatchNorm2d input",
+                  "BatchNorm2d running_var");
   CHECK_EQ(weight != nullptr, bias != nullptr)
       << "weight and bias must either both be present (affine = true) or both "
          "be nullptr (affine = false)";
@@ -113,18 +131,34 @@ void BatchNorm2d::SetupContext(
 std::vector<std::shared_ptr<Tensor>> BatchNorm2d::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
   CHECK_EQ(grad_outputs.size(), 3);
-  CHECK(grad_outputs[0] != nullptr)
-      << "BatchNorm2d output gradient must not be null";
+  const auto grad_output =
+      EnsureContiguousNCHW(grad_outputs[0], "BatchNorm2d output gradient");
 
   auto saved_tensors = ctx_.GetSavedTensors();
   CHECK_EQ(saved_tensors.size(), 5);
-  const auto &input = saved_tensors[0];
-  const auto &weight = saved_tensors[1];
-  const auto &bias = saved_tensors[2];
-  const auto &save_mean = saved_tensors[3];
-  const auto &save_invstd = saved_tensors[4];
+  const auto input =
+      EnsureContiguousNCHW(saved_tensors[0], "BatchNorm2d input");
+  const auto weight = saved_tensors[1] ? EnsureContiguous(saved_tensors[1],
+                                                          "BatchNorm2d weight")
+                                       : nullptr;
+  const auto bias = saved_tensors[2]
+                        ? EnsureContiguous(saved_tensors[2], "BatchNorm2d bias")
+                        : nullptr;
+  const auto save_mean =
+      EnsureContiguous(saved_tensors[3], "BatchNorm2d save_mean");
+  const auto save_invstd =
+      EnsureContiguous(saved_tensors[4], "BatchNorm2d save_invstd");
+  CheckSameDevice(grad_output, input, "BatchNorm2d grad_output",
+                  "BatchNorm2d input");
+  CheckSameDevice(grad_output, weight, "BatchNorm2d grad_output",
+                  "BatchNorm2d weight");
+  CheckSameDevice(grad_output, bias, "BatchNorm2d grad_output",
+                  "BatchNorm2d bias");
+  CheckSameDevice(grad_output, save_mean, "BatchNorm2d grad_output",
+                  "BatchNorm2d save_mean");
+  CheckSameDevice(grad_output, save_invstd, "BatchNorm2d grad_output",
+                  "BatchNorm2d save_invstd");
 
-  const auto &grad_output = grad_outputs[0];
   auto device = grad_output->GetDevice().type();
   auto grads =
       Dispatcher::Instance()

@@ -39,12 +39,14 @@ class CifarResNet18(nn.Module):
         self.layer2 = nn.Sequential(BasicBlock(64, 128, 2), BasicBlock(128, 128, 1))
         self.layer3 = nn.Sequential(BasicBlock(128, 256, 2), BasicBlock(256, 256, 1))
         self.layer4 = nn.Sequential(BasicBlock(256, 512, 2), BasicBlock(512, 512, 1))
+        self.avgpool = nn.AdaptiveAvgPool2d((1, 1))
+        self.flatten = nn.Flatten(1)
         self.fc = nn.Linear(512, 10)
 
     def forward(self, x):
         x = F.relu(self.bn1(self.conv1(x)))
         x = self.layer4(self.layer3(self.layer2(self.layer1(x))))
-        return self.fc(x.mean(dim=(2, 3)))
+        return self.fc(self.flatten(self.avgpool(x)))
 
 
 def conv_bn(cin, cout, kernel, stride, groups=1, activate=True):
@@ -90,10 +92,12 @@ class CifarMobileNetV2(nn.Module):
                 )
                 cin = cout
         self.features = nn.Sequential(*layers, *conv_bn(cin, 1280, 1, 1))
+        self.avgpool = nn.AdaptiveAvgPool2d((1, 1))
+        self.flatten = nn.Flatten(1)
         self.fc = nn.Linear(1280, 10)
 
     def forward(self, x):
-        return self.fc(self.features(x).mean((2, 3)))
+        return self.fc(self.flatten(self.avgpool(self.features(x))))
 
 
 def read(path):

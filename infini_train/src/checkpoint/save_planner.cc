@@ -41,14 +41,10 @@ ShardedStateDict BuildOptimizerShardedStateDict(
       continue;
     }
 
-    std::string_view state_prefix;
-    if (local_key.starts_with(optimizers::kAdamFirstMomentPrefix)) {
-      state_prefix = optimizers::kAdamFirstMomentPrefix;
-    } else if (local_key.starts_with(optimizers::kAdamSecondMomentPrefix)) {
-      state_prefix = optimizers::kAdamSecondMomentPrefix;
-    } else {
-      CHECK(false) << "Unsupported optimizer state key: " << local_key;
-    }
+    const std::string_view state_prefix =
+        optimizers::OptimizerStatePrefix(local_key);
+    CHECK(!state_prefix.empty())
+        << "Unsupported optimizer state key: " << local_key;
     const auto local_parameter_name = local_key.substr(state_prefix.size());
     std::string global_parameter_key;
     if (!optimizer_parameters.empty()) {
@@ -82,7 +78,7 @@ ShardedStateDict BuildOptimizerShardedStateDict(
 std::vector<WriteItem> SavePlanner::Plan(const ShardedStateDict &sd, int rank) {
   std::vector<WriteItem> items;
   for (auto &[key, info] : sd.tensors) {
-    bool is_optimizer = key.starts_with(optimizers::kAdamOptimizerPrefix);
+    bool is_optimizer = optimizers::IsOptimizerStateKey(key);
     WriteItem item;
     item.key = key;
     item.filename =

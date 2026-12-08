@@ -12,6 +12,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -339,9 +340,48 @@ void Checkpoint::Load(const std::filesystem::path &checkpoint_dir,
   state.vpp_size = nn::parallel::global::GetVirtualPipelineParallelSize();
 
   if (optimizer != nullptr) {
+    auto optimizer_state = optimizer->StateDict();
+    const auto optimizer_parameters = optimizer->NamedParameters();
+    const bool is_sgd_or_empty =
+        optimizer_state.empty() || optimizer_state.begin()->first.starts_with(
+                                       optimizers::kSGDOptimizerPrefix);
+    if (is_sgd_or_empty) {
+      // Lazy optimizers such as SGD allocate momentum buffers on demand, so
+      // match saved sgd.momentum.* tensors in metadata against the current
+      // optimizer parameters before planning the load.
+      optimizer_state.clear();
+      std::map<const Tensor *, std::string> global_key_by_tensor;
+      for (const auto &[key, info] : model_sharded_state.tensors) {
+        if (info.local_tensor != nullptr &&
+            !global_key_by_tensor.contains(info.local_tensor)) {
+          global_key_by_tensor.emplace(info.local_tensor, key);
+        }
+      }
+      std::unordered_set<std::string> saved_keys;
+      for (const auto &entry : metadata.tensors) {
+        CHECK(!entry.key.starts_with(optimizers::kAdamOptimizerPrefix))
+            << "Checkpoint contains Adam optimizer state (" << entry.key
+            << "), which cannot be loaded into a non-Adam optimizer";
+        saved_keys.insert(entry.key);
+      }
+      for (const auto &[local_name, parameter] : optimizer_parameters) {
+        CHECK(parameter != nullptr)
+            << "Null optimizer parameter: " << local_name;
+        const auto it = global_key_by_tensor.find(parameter.get());
+        if (it == global_key_by_tensor.end()) {
+          continue;
+        }
+        const std::string global_key =
+            std::string(optimizers::kSGDMomentumPrefix) + it->second;
+        if (saved_keys.contains(global_key)) {
+          const std::string local_key =
+              std::string(optimizers::kSGDMomentumPrefix) + local_name;
+          optimizer_state.emplace(local_key, parameter);
+        }
+      }
+    }
     auto optimizer_sharded_state = checkpoint::BuildOptimizerShardedStateDict(
-        model_sharded_state, optimizer->StateDict(),
-        optimizer->NamedParameters());
+        model_sharded_state, optimizer_state, optimizer_parameters);
     auto optimizer_plan =
         checkpoint::LoadPlanner::PlanReshard(metadata, optimizer_sharded_state);
     auto optimizer_result = strategy.Execute(checkpoint_dir, optimizer_plan);
@@ -465,7 +505,9 @@ void Checkpoint::SaveTrainerState(const std::filesystem::path &path,
   ofs << "  \"sp_size\": " << state.sp_size << ",\n";
   ofs << "  \"cp_size\": " << state.cp_size << ",\n";
   ofs << "  \"pp_size\": " << state.pp_size << ",\n";
-  ofs << "  \"vpp_size\": " << state.vpp_size << "\n";
+  ofs << "  \"vpp_size\": " << state.vpp_size << ",\n";
+  ofs << "  \"epoch\": " << state.epoch << ",\n";
+  ofs << "  \"rng_seed\": " << state.rng_seed << "\n";
   ofs << "}\n";
 }
 
@@ -497,6 +539,8 @@ TrainerState Checkpoint::LoadTrainerState(const std::filesystem::path &path) {
   state.cp_size = ExtractNumberField<int>(content, "cp_size", 1);
   state.pp_size = ExtractNumberField<int>(content, "pp_size", 1);
   state.vpp_size = ExtractNumberField<int>(content, "vpp_size", 1);
+  state.epoch = ExtractNumberField<int64_t>(content, "epoch", 0);
+  state.rng_seed = ExtractNumberField<uint64_t>(content, "rng_seed", 0);
   return state;
 }
 
@@ -539,7 +583,7 @@ void Checkpoint::SaveLocalShard(
     std::unordered_map<std::string, std::shared_ptr<Tensor>> filtered_sd;
     for (const auto &[key, info] : sharded_sd.tensors) {
       // Optimizer tensors are serialized separately.
-      if (key.starts_with(optimizers::kAdamOptimizerPrefix)) {
+      if (optimizers::IsOptimizerStateKey(key)) {
         continue;
       }
       CHECK(!info.local_key.empty())
@@ -563,7 +607,7 @@ void Checkpoint::SaveLocalShard(
     std::unordered_map<std::string, std::shared_ptr<Tensor>>
         global_optimizer_state;
     for (const auto &[key, info] : sharded_sd.tensors) {
-      if (!key.starts_with(optimizers::kAdamOptimizerPrefix)) {
+      if (!optimizers::IsOptimizerStateKey(key)) {
         continue;
       }
       CHECK(!info.local_key.empty())

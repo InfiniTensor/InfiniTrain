@@ -78,6 +78,24 @@ void Optimizer::set_initial_learning_rate(float lr) {
 
 namespace optimizers {
 
+bool IsOptimizerStateKey(std::string_view key) {
+  return key.starts_with(kAdamOptimizerPrefix) ||
+         key.starts_with(kSGDOptimizerPrefix);
+}
+
+std::string_view OptimizerStatePrefix(std::string_view key) {
+  if (key.starts_with(kAdamFirstMomentPrefix)) {
+    return kAdamFirstMomentPrefix;
+  }
+  if (key.starts_with(kAdamSecondMomentPrefix)) {
+    return kAdamSecondMomentPrefix;
+  }
+  if (key.starts_with(kSGDMomentumPrefix)) {
+    return kSGDMomentumPrefix;
+  }
+  return {};
+}
+
 namespace {
 void CheckSGDOptions(float momentum, float weight_decay) {
   CHECK(std::isfinite(momentum) && momentum >= 0.0f && momentum < 1.0f);
@@ -113,33 +131,27 @@ void SGD::Step() {
   const autograd::NoGradGuard no_grad;
   for (size_t i = 0; i < params_.size(); ++i) {
     const auto &param = params_[i];
-    if (!param->grad()) {
+    const auto &grad = param->grad();
+    if (!grad) {
       LOG(INFO) << "Skipping param with null grad.";
       continue;
     }
     auto device = param->GetDevice();
     core::DeviceGuard guard(device);
-    auto kernel =
-        Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
-    auto direction = param->grad();
-
-    if (weight_decay_ != 0.0f) {
-      direction = direction + weight_decay_ * param;
-    }
+    std::shared_ptr<Tensor> buffer = nullptr;
+    bool has_momentum_buffer = false;
     if (momentum_ != 0.0f) {
-      auto &buffer = momentum_buffers_[i];
-      if (!buffer) {
-        // The first buffer is the effective gradient, not an alias to grad.
-        buffer =
-            std::make_shared<Tensor>(param->Dims(), param->Dtype(), device);
-        buffer->CopyFrom(direction);
-      } else {
-        buffer = momentum_ * buffer;
-        kernel.Call<void>(direction, 1.0f, buffer);
+      auto &slot = momentum_buffers_[i];
+      has_momentum_buffer = (slot != nullptr);
+      if (!slot) {
+        slot = std::make_shared<Tensor>(param->Dims(), param->Dtype(), device);
       }
-      direction = buffer;
+      buffer = slot;
     }
-    kernel.Call<void>(direction, -learning_rate_, param);
+    auto kernel =
+        Dispatcher::Instance().GetKernel({device.type(), "SGDAccumulateGrad"});
+    kernel.Call<void>(grad, param, buffer, learning_rate_, momentum_,
+                      weight_decay_, has_momentum_buffer);
   }
 }
 
@@ -182,14 +194,27 @@ void SGD::LoadStateDict(
 }
 
 OptimizerCreator SGD::Create(float learning_rate) {
-  return [learning_rate](const std::vector<std::shared_ptr<Tensor>> &params) {
-    return std::make_shared<SGD>(params, learning_rate);
+  return Create(learning_rate, 0.0f, 0.0f);
+}
+
+OptimizerCreator SGD::Create(float learning_rate, float momentum,
+                             float weight_decay) {
+  return [learning_rate, momentum,
+          weight_decay](const std::vector<std::shared_ptr<Tensor>> &params) {
+    return std::make_shared<SGD>(params, learning_rate, momentum, weight_decay);
   };
 }
 
 OptimizerCreatorNamed SGD::CreateNamed(float learning_rate) {
-  return [learning_rate](const NamedParameterList &named_params) {
-    return std::make_shared<SGD>(named_params, learning_rate);
+  return CreateNamed(learning_rate, 0.0f, 0.0f);
+}
+
+OptimizerCreatorNamed SGD::CreateNamed(float learning_rate, float momentum,
+                                       float weight_decay) {
+  return [learning_rate, momentum,
+          weight_decay](const NamedParameterList &named_params) {
+    return std::make_shared<SGD>(named_params, learning_rate, momentum,
+                                 weight_decay);
   };
 }
 

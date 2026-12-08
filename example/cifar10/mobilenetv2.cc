@@ -12,8 +12,10 @@
 #include "infini_train/include/nn/modules/activations.h"
 #include "infini_train/include/nn/modules/container.h"
 #include "infini_train/include/nn/modules/conv.h"
+#include "infini_train/include/nn/modules/flatten.h"
 #include "infini_train/include/nn/modules/linear.h"
 #include "infini_train/include/nn/modules/normalization.h"
+#include "infini_train/include/nn/modules/pooling.h"
 #include "infini_train/include/tensor.h"
 
 namespace infini_train::example::cifar10 {
@@ -79,13 +81,18 @@ CifarMobileNetV2::CifarMobileNetV2() : CloneableModule("CifarMobileNetV2") {
   }
   AddConvBN(layers, in, 1280, 1, 1, 1, true);
   modules_["features"] = std::make_shared<nn::Sequential>(std::move(layers));
+  modules_["avgpool"] =
+      std::make_shared<nn::AdaptiveAvgPool2d>(std::make_pair(1, 1));
+  modules_["flatten"] = std::make_shared<nn::Flatten>(1);
   modules_["fc"] = std::make_shared<nn::Linear>(1280, 10);
 }
 
 Tensors CifarMobileNetV2::Forward(const Tensors &inputs) {
   CHECK_EQ(inputs.size(), 1);
   auto features = (*modules_.at("features"))(Tensors{inputs});
-  return (*modules_.at("fc"))({features[0]->Mean(3)->Mean(2)});
+  features = (*modules_.at("avgpool"))(features);
+  features = (*modules_.at("flatten"))(features);
+  return (*modules_.at("fc"))(features);
 }
 
 }  // namespace infini_train::example::cifar10
