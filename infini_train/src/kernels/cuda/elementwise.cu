@@ -899,9 +899,19 @@ void LaunchBackward(FuncA fun_a, FuncB fun_b,
   }
 }
 
+inline std::shared_ptr<Tensor> EnsureContiguous(
+    const std::shared_ptr<Tensor> &t) {
+  if (t == nullptr || t->IsContiguous()) {
+    return t;
+  }
+  return Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+      {t->GetDevice().type(), "ContiguousForward"}, t);
+}
+
 template <typename Func>
-std::shared_ptr<Tensor> UnaryForward(const std::shared_ptr<Tensor> &input,
+std::shared_ptr<Tensor> UnaryForward(const std::shared_ptr<Tensor> &input_in,
                                      Func unary_fn) {
+  auto input = EnsureContiguous(input_in);
   auto dtype = input->Dtype();
   auto output =
       std::make_shared<Tensor>(input->Dims(), dtype, input->GetDevice());
@@ -922,8 +932,10 @@ std::shared_ptr<Tensor> UnaryForward(const std::shared_ptr<Tensor> &input,
 
 template <typename Func>
 std::shared_ptr<Tensor> UnaryBackward(
-    const std::shared_ptr<Tensor> &grad_output,
-    const std::shared_ptr<Tensor> &a, Func unary_fn) {
+    const std::shared_ptr<Tensor> &grad_output_in,
+    const std::shared_ptr<Tensor> &a_in, Func unary_fn) {
+  auto grad_output = EnsureContiguous(grad_output_in);
+  auto a = EnsureContiguous(a_in);
   auto dtype = grad_output->Dtype();
   auto a_dtype = a ? a->Dtype() : dtype;
   DataType promoted_type = PromoteDataTypes(dtype, a_dtype);
@@ -962,9 +974,11 @@ std::shared_ptr<Tensor> UnaryBackward(
 }
 
 template <typename Func>
-std::shared_ptr<Tensor> BinaryForward(const std::shared_ptr<Tensor> &a,
-                                      const std::shared_ptr<Tensor> &b,
+std::shared_ptr<Tensor> BinaryForward(const std::shared_ptr<Tensor> &a_in,
+                                      const std::shared_ptr<Tensor> &b_in,
                                       Func binary_fn) {
+  auto a = EnsureContiguous(a_in);
+  auto b = EnsureContiguous(b_in);
   auto a_dtype = a->Dtype();
   auto b_dtype = b->Dtype();
 
@@ -1012,9 +1026,9 @@ std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> BinaryBackward(
   const auto b_num_elements = std::accumulate(b_dims.begin(), b_dims.end(), 1,
                                               std::multiplies<int64_t>());
 
-  std::shared_ptr<Tensor> a_promoted = a;
-  std::shared_ptr<Tensor> b_promoted = b;
-  std::shared_ptr<Tensor> grad_output_promoted = grad_output;
+  std::shared_ptr<Tensor> a_promoted = EnsureContiguous(a);
+  std::shared_ptr<Tensor> b_promoted = EnsureContiguous(b);
+  std::shared_ptr<Tensor> grad_output_promoted = EnsureContiguous(grad_output);
 
   auto dtype = grad_output_promoted->Dtype();
   auto device = grad_output->GetDevice();

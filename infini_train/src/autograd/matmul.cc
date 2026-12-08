@@ -9,21 +9,11 @@
 #include "infini_train/include/tensor.h"
 
 namespace infini_train::autograd {
-namespace {
-std::shared_ptr<Tensor> EnsureContiguous(const std::shared_ptr<Tensor> &t) {
-  if (t == nullptr || t->IsContiguous()) {
-    return t;
-  }
-  return Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {t->GetDevice().type(), "ContiguousForward"}, t);
-}
-}  // namespace
-
 std::vector<std::shared_ptr<Tensor>> Matmul::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 2);
-  const auto input1 = EnsureContiguous(input_tensors[0]);
-  const auto input2 = EnsureContiguous(input_tensors[1]);
+  const auto &input1 = input_tensors[0];
+  const auto &input2 = input_tensors[1];
 
   auto device = input1->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
@@ -68,7 +58,6 @@ std::vector<std::shared_ptr<Tensor>> Matmul::Backward(
       ctx_.needs_input_grad().size() > 1 && ctx_.needs_input_grad()[1];
 
   auto device = grad_output->GetDevice().type();
-  const auto grad_out_c = EnsureContiguous(grad_output);
 
   std::shared_ptr<Tensor> grad_input = nullptr;
   std::shared_ptr<Tensor> grad_other = nullptr;
@@ -76,14 +65,12 @@ std::vector<std::shared_ptr<Tensor>> Matmul::Backward(
   if (need_grad_input1) {
     CHECK(input2 != nullptr) << "input2 not saved but need_grad_input1 is true";
     grad_input = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-        {device, "MatmulBackwardInput"}, EnsureContiguous(input2), grad_out_c,
-        input1_dims_);
+        {device, "MatmulBackwardInput"}, input2, grad_output, input1_dims_);
   }
   if (need_grad_input2) {
     CHECK(input1 != nullptr) << "input1 not saved but need_grad_input2 is true";
     grad_other = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-        {device, "MatmulBackwardOther"}, EnsureContiguous(input1), grad_out_c,
-        input2_dims_);
+        {device, "MatmulBackwardOther"}, input1, grad_output, input2_dims_);
   }
 
   return {grad_input, grad_other};

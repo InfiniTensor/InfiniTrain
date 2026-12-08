@@ -1,3 +1,5 @@
+#include <algorithm>
+#include <cstdlib>
 #include <functional>
 #include <memory>
 #include <numeric>
@@ -12,6 +14,116 @@
 #include "infini_train/src/kernels/cuda/common/gemm.cuh"
 
 namespace infini_train::kernels::cuda {
+namespace {
+
+struct BlasMatrixView {
+  std::shared_ptr<Tensor> owner;
+  const void *ptr = nullptr;
+  GemmTranspose trans = GemmTranspose::kNoTranspose;
+  int ld = 1;
+  int64_t batch_stride = 0;
+};
+
+bool DisableZeroCopyMatmul() {
+  static const bool kDisabled = []() {
+    const char *env = std::getenv("INFINI_TRAIN_DISABLE_ZERO_COPY_MATMUL");
+    return env != nullptr && env[0] == '1';
+  }();
+  return kDisabled;
+}
+
+std::shared_ptr<Tensor> EnsureContiguous(const std::shared_ptr<Tensor> &t) {
+  if (t == nullptr || t->IsContiguous()) {
+    return t;
+  }
+  return Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+      {t->GetDevice().type(), "ContiguousForward"}, t);
+}
+
+// Prepares a row-major tensor X[*, rows, cols] for column-major cuBLAS.
+// If `want_transpose_of_X` is true, cuBLAS needs op(M_col) == X^T (cols x rows).
+// If `want_transpose_of_X` is false, cuBLAS needs op(M_col) == X (rows x cols).
+BlasMatrixView PrepareBlasMatrix(const std::shared_ptr<Tensor> &t, int64_t bs,
+                                 bool want_transpose_of_X) {
+  const auto &dims = t->Dims();
+  const auto &strides = t->Strides();
+  const size_t rank = dims.size();
+  const int64_t rows = dims[rank - 2];
+  const int64_t cols = dims[rank - 1];
+  const int64_t s_row = strides[rank - 2];
+  const int64_t s_col = strides[rank - 1];
+
+  bool can_direct = !DisableZeroCopyMatmul();
+  bool is_row_major = false;
+  int64_t ld = 1;
+
+  if (can_direct) {
+    if (s_col == 1 && (rows <= 1 || s_row >= cols)) {
+      // M_col == X^T (cols x rows), leading dim = s_row (or max(cols, 1) if rows<=1)
+      is_row_major = true;
+      ld = (rows > 1) ? s_row : std::max<int64_t>(cols, 1);
+    } else if (s_row == 1 && (cols <= 1 || s_col >= rows)) {
+      // M_col == X (rows x cols), leading dim = s_col (or max(rows, 1) if cols<=1)
+      is_row_major = false;
+      ld = (cols > 1) ? s_col : std::max<int64_t>(rows, 1);
+    } else {
+      can_direct = false;
+    }
+  }
+
+  int64_t batch_stride = 0;
+  if (can_direct && bs > 1) {
+    bool found_batch_dim = false;
+    int64_t expected_stride = 0;
+    for (int64_t d = static_cast<int64_t>(rank) - 3; d >= 0; --d) {
+      if (dims[d] == 1) {
+        continue;
+      }
+      if (!found_batch_dim) {
+        if (strides[d] < 0) {
+          can_direct = false;
+          break;
+        }
+        batch_stride = strides[d];
+        expected_stride = batch_stride * dims[d];
+        found_batch_dim = true;
+      } else {
+        if (strides[d] != expected_stride) {
+          can_direct = false;
+          break;
+        }
+        expected_stride *= dims[d];
+      }
+    }
+  }
+
+  if (can_direct) {
+    // If is_row_major: M_col == X^T -> need N for X^T, T for X
+    // If !is_row_major: M_col == X  -> need T for X^T, N for X
+    const bool need_op_t = (is_row_major != want_transpose_of_X);
+    return BlasMatrixView{
+        .owner = t,
+        .ptr = t->DataPtr(),
+        .trans = need_op_t ? GemmTranspose::kTranspose
+                           : GemmTranspose::kNoTranspose,
+        .ld = static_cast<int>(ld),
+        .batch_stride = bs > 1 ? batch_stride : 0,
+    };
+  }
+
+  // Fallback: materialize contiguous row-major copy (M_col == X^T, ld = cols).
+  auto c = EnsureContiguous(t);
+  return BlasMatrixView{
+      .owner = c,
+      .ptr = c->DataPtr(),
+      .trans = want_transpose_of_X ? GemmTranspose::kNoTranspose
+                                   : GemmTranspose::kTranspose,
+      .ld = static_cast<int>(std::max<int64_t>(cols, 1)),
+      .batch_stride = bs > 1 ? rows * cols : 0,
+  };
+}
+
+}  // namespace
 
 std::shared_ptr<Tensor> MatmulForward(const std::shared_ptr<Tensor> &input,
                                       const std::shared_ptr<Tensor> &other) {
@@ -44,32 +156,29 @@ std::shared_ptr<Tensor> MatmulForward(const std::shared_ptr<Tensor> &input,
 
   auto device = input->GetDevice();
 
-  // cuBLAS is colmun-major
-  // output = input * other --> output.T = other.T * input.T
-  // C = A * B ==> output.T[*, n, m] = other.T[*, n, k] * input.T[*, k, m]
-  // C = output.T[*, n, m]
-  // A = other.T[*, n, k]
-  // B = input.T[*, k, m]
-  // NOTE(zbl): the last cublasGemmAlgo_t param has no effect on GPU arch >=
-  // sm_80(Ampere)
+  // cuBLAS is column-major:
+  // output^T[*, n, m] = other^T[*, n, k] * input^T[*, k, m]
+  auto view_a = PrepareBlasMatrix(other, bs, /*want_transpose_of_X=*/true);
+  auto view_b = PrepareBlasMatrix(input, bs, /*want_transpose_of_X=*/true);
+
   Dispatcher::Instance().Call<void>({device.type(), "Gemm"}, device,
                                     GemmParams{
-                                        .trans_a = GemmTranspose::kNoTranspose,
-                                        .trans_b = GemmTranspose::kNoTranspose,
+                                        .trans_a = view_a.trans,
+                                        .trans_b = view_b.trans,
                                         .m = static_cast<int>(n),
                                         .n = static_cast<int>(m),
                                         .k = static_cast<int>(k),
-                                        .A = other->DataPtr(),
-                                        .lda = static_cast<int>(n),
-                                        .B = input->DataPtr(),
-                                        .ldb = static_cast<int>(k),
+                                        .A = view_a.ptr,
+                                        .lda = view_a.ld,
+                                        .B = view_b.ptr,
+                                        .ldb = view_b.ld,
                                         .C = output->DataPtr(),
                                         .ldc = static_cast<int>(n),
                                         .alpha = 1.0f,
                                         .beta = 0.0f,
                                         .batch_count = static_cast<int>(bs),
-                                        .stride_a = bs > 1 ? n * k : 0,
-                                        .stride_b = bs > 1 ? k * m : 0,
+                                        .stride_a = view_a.batch_stride,
+                                        .stride_b = view_b.batch_stride,
                                         .stride_c = bs > 1 ? m * n : 0,
                                         .input_dtype = dtype,
                                         .output_dtype = dtype,
@@ -121,34 +230,32 @@ std::shared_ptr<Tensor> MatmulBackwardInput(
   auto grad_input = std::make_shared<Tensor>(input_dims, output_dtype,
                                              grad_output->GetDevice());
 
-  // No Fill(0) needed: cuBLAS beta=0.0f means C is fully overwritten, never
-  // read.
-
   auto device = grad_output->GetDevice();
 
-  // cuBLAS is colmun-major
-  // grad_input = grad_output * other.T --> grad_input.T = other * grad_output.T
-  // C = A.T * B ==> grad_input.T[*, k, m] = other[*, k, n] * grad_output.T[*,
-  // n, m] C = grad_input.T[*, k, m] A = other.T[*, n, k] B = grad_output.T[*,
-  // n, m]
+  // cuBLAS is column-major:
+  // grad_input^T[*, k, m] = other[*, k, n] * grad_output^T[*, n, m]
+  auto view_a = PrepareBlasMatrix(other, bs, /*want_transpose_of_X=*/false);
+  auto view_b =
+      PrepareBlasMatrix(grad_output_promoted, bs, /*want_transpose_of_X=*/true);
+
   Dispatcher::Instance().Call<void>({device.type(), "Gemm"}, device,
                                     GemmParams{
-                                        .trans_a = GemmTranspose::kTranspose,
-                                        .trans_b = GemmTranspose::kNoTranspose,
+                                        .trans_a = view_a.trans,
+                                        .trans_b = view_b.trans,
                                         .m = static_cast<int>(k),
                                         .n = static_cast<int>(m),
                                         .k = static_cast<int>(n),
-                                        .A = other->DataPtr(),
-                                        .lda = static_cast<int>(n),
-                                        .B = grad_output_promoted->DataPtr(),
-                                        .ldb = static_cast<int>(n),
+                                        .A = view_a.ptr,
+                                        .lda = view_a.ld,
+                                        .B = view_b.ptr,
+                                        .ldb = view_b.ld,
                                         .C = grad_input->DataPtr(),
                                         .ldc = static_cast<int>(k),
                                         .alpha = 1.0f,
                                         .beta = 0.0f,
                                         .batch_count = static_cast<int>(bs),
-                                        .stride_a = bs > 1 ? k * n : 0,
-                                        .stride_b = bs > 1 ? n * m : 0,
+                                        .stride_a = view_a.batch_stride,
+                                        .stride_b = view_b.batch_stride,
                                         .stride_c = bs > 1 ? m * k : 0,
                                         .input_dtype = compute_dtype,
                                         .output_dtype = output_dtype,
@@ -199,34 +306,32 @@ std::shared_ptr<Tensor> MatmulBackwardOther(
   auto grad_other = std::make_shared<Tensor>(other_dims, output_dtype,
                                              grad_output->GetDevice());
 
-  // No Fill(0) needed: cuBLAS beta=0.0f means C is fully overwritten, never
-  // read.
-
   auto device = grad_output->GetDevice();
 
-  // cuBLAS is colmun-major
-  // grad_other = input.T * grad_output --> grad_other.T = grad_output.T * input
-  // C = A * B.T ==> grad_other.T[*, n, k] = grad_output.T[*, n, m] * input[*,
-  // m, k] C = grad_other.T[*, n, k] A = grad_output.T[*, n, m] B = input.T[*,
-  // k, m]
+  // cuBLAS is column-major:
+  // grad_other^T[*, n, k] = grad_output^T[*, n, m] * input1[*, m, k]
+  auto view_a =
+      PrepareBlasMatrix(grad_output_promoted, bs, /*want_transpose_of_X=*/true);
+  auto view_b = PrepareBlasMatrix(input1, bs, /*want_transpose_of_X=*/false);
+
   Dispatcher::Instance().Call<void>({device.type(), "Gemm"}, device,
                                     GemmParams{
-                                        .trans_a = GemmTranspose::kNoTranspose,
-                                        .trans_b = GemmTranspose::kTranspose,
+                                        .trans_a = view_a.trans,
+                                        .trans_b = view_b.trans,
                                         .m = static_cast<int>(n),
                                         .n = static_cast<int>(k),
                                         .k = static_cast<int>(m),
-                                        .A = grad_output_promoted->DataPtr(),
-                                        .lda = static_cast<int>(n),
-                                        .B = input1->DataPtr(),
-                                        .ldb = static_cast<int>(k),
+                                        .A = view_a.ptr,
+                                        .lda = view_a.ld,
+                                        .B = view_b.ptr,
+                                        .ldb = view_b.ld,
                                         .C = grad_other->DataPtr(),
                                         .ldc = static_cast<int>(n),
                                         .alpha = 1.0f,
                                         .beta = 0.0f,
                                         .batch_count = static_cast<int>(bs),
-                                        .stride_a = bs > 1 ? n * m : 0,
-                                        .stride_b = bs > 1 ? k * m : 0,
+                                        .stride_a = view_a.batch_stride,
+                                        .stride_b = view_b.batch_stride,
                                         .stride_c = bs > 1 ? n * k : 0,
                                         .input_dtype = compute_dtype,
                                         .output_dtype = output_dtype,
