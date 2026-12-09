@@ -352,12 +352,13 @@ TEST_P(ViewStrideTransposeTest, SharedStorageAndExpandOptimizerUpdate) {
                                       DataType::kFLOAT32, GetDevice());
     auto b = std::make_shared<Tensor>(b_init.data(), std::vector<int64_t>{1, 2},
                                       DataType::kFLOAT32, GetDevice());
-    w->RequiresGrad();
-    b->RequiresGrad();
-
-    // Persistent zero-copy view sharing storage with `w`.
+    // Persistent zero-copy view sharing storage with `w` (created before
+    // RequiresGrad so it does not register a dangling autograd consumer).
     auto w_shared_view = w->Transpose(0, 1);
     EXPECT_EQ(w_shared_view->DataPtr(), w->DataPtr());
+
+    w->RequiresGrad();
+    b->RequiresGrad();
 
     optimizers::SGD sgd({w, b}, /*learning_rate=*/0.1f);
     const std::vector<float> go_vals = {1.0f, 1.0f, 1.0f, 1.0f};
@@ -398,9 +399,9 @@ TEST_P(ViewStrideTransposeTest, SharedStorageAndExpandOptimizerUpdate) {
                                       DataType::kFLOAT32, GetDevice());
     auto b = std::make_shared<Tensor>(b_init.data(), std::vector<int64_t>{1, 2},
                                       DataType::kFLOAT32, GetDevice());
+    auto w_view = w->Transpose(0, 1);
     w->RequiresGrad();
     b->RequiresGrad();
-    auto w_view = w->Transpose(0, 1);
 
     optimizers::Adam adam({w, b}, /*learning_rate=*/0.05f);
     const std::vector<float> go_vals = {1.0f, -1.0f, 1.0f, -1.0f};
