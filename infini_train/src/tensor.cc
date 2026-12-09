@@ -358,8 +358,8 @@ Tensor Tensor::To(DataType dtype) {
     new_tensor.sequence_parallel_ = sequence_parallel_;
     new_tensor.is_expert_parallel_ = is_expert_parallel_;
     if (grad_) {
-      new_tensor.grad_ = std::make_unique<Tensor>(*grad_.get(), 0,
-                                                  grad_->dims_, grad_->strides_);
+      new_tensor.grad_ = std::make_unique<Tensor>(*grad_.get(), 0, grad_->dims_,
+                                                  grad_->strides_);
     }
     return new_tensor;
   }

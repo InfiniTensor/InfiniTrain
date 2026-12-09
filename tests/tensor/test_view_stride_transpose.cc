@@ -362,9 +362,8 @@ TEST_P(ViewStrideTransposeTest, SharedStorageAndExpandOptimizerUpdate) {
 
     optimizers::SGD sgd({w, b}, /*learning_rate=*/0.1f);
     const std::vector<float> go_vals = {1.0f, 1.0f, 1.0f, 1.0f};
-    auto go = std::make_shared<Tensor>(
-        go_vals.data(), std::vector<int64_t>{2, 2}, DataType::kFLOAT32,
-        GetDevice());
+    auto go = std::make_shared<Tensor>(go_vals.data(), std::vector<int64_t>{2, 2},
+                                       DataType::kFLOAT32, GetDevice());
 
     for (int step = 0; step < 2; ++step) {
       sgd.ZeroGrad();
@@ -385,9 +384,9 @@ TEST_P(ViewStrideTransposeTest, SharedStorageAndExpandOptimizerUpdate) {
         w->Contiguous(), {-0.5f, -1.9f, -0.8f, -0.75f, -0.65f, -2.05f}, 1e-5f);
     // Shared-storage view must observe the updated weights without copying.
     EXPECT_EQ(w_shared_view->DataPtr(), w->DataPtr());
-    test::ExpectTensorNear(
-        w_shared_view->Contiguous(),
-        {-0.5f, -0.75f, -1.9f, -0.65f, -0.8f, -2.05f}, 1e-5f);
+    test::ExpectTensorNear(w_shared_view->Contiguous(),
+                           {-0.5f, -0.75f, -1.9f, -0.65f, -0.8f, -2.05f},
+                           1e-5f);
   }
 
   // 2) Adam: 3 steps with zero-copy Transpose + Expand, verify parameter motion
@@ -405,9 +404,8 @@ TEST_P(ViewStrideTransposeTest, SharedStorageAndExpandOptimizerUpdate) {
 
     optimizers::Adam adam({w, b}, /*learning_rate=*/0.05f);
     const std::vector<float> go_vals = {1.0f, -1.0f, 1.0f, -1.0f};
-    auto go = std::make_shared<Tensor>(
-        go_vals.data(), std::vector<int64_t>{2, 2}, DataType::kFLOAT32,
-        GetDevice());
+    auto go = std::make_shared<Tensor>(go_vals.data(), std::vector<int64_t>{2, 2},
+                                       DataType::kFLOAT32, GetDevice());
 
     for (int step = 0; step < 3; ++step) {
       adam.ZeroGrad();
@@ -436,11 +434,25 @@ TEST_P(ViewStrideTransposeTest, SharedStorageAndExpandOptimizerUpdate) {
   }
 }
 
-TEST_P(ViewStrideTransposeTest, PackedQKVOuterBatchMatmulAndStridedElementwise) {
+TEST_P(ViewStrideTransposeTest,
+       PackedQKVOuterBatchMatmulAndStridedElementwise) {
   // Verify 4D non-merged outer-batch Matmul (packed-QKV [B, T, 3*H*D] ->
   // Slice -> View -> Transpose(1,2) -> strides [T*3*H*D, D, 3*H*D, 1]),
   // non-contiguous Unary/Binary Elementwise (causal mask == 0, strided Mul),
   // and non-contiguous To(DataType) / Cast correctness.
+  auto expect_tensors_close = [](const std::shared_ptr<Tensor> &lhs,
+                                 const std::shared_ptr<Tensor> &rhs,
+                                 float abs_error) {
+    ASSERT_EQ(lhs->NumElements(), rhs->NumElements());
+    auto lhs_cpu = lhs->Contiguous()->To(Device());
+    auto rhs_cpu = rhs->Contiguous()->To(Device());
+    const auto *lp = static_cast<const float *>(lhs_cpu.DataPtr());
+    const auto *rp = static_cast<const float *>(rhs_cpu.DataPtr());
+    for (size_t i = 0; i < lhs_cpu.NumElements(); ++i) {
+      EXPECT_NEAR(lp[i], rp[i], abs_error) << "Mismatch at index " << i;
+    }
+  };
+
   const int64_t B = 2, T = 4, H = 2, D = 3;
   const int64_t C3 = 3 * H * D;
   std::vector<float> qkv_vals(B * T * C3);
@@ -453,8 +465,9 @@ TEST_P(ViewStrideTransposeTest, PackedQKVOuterBatchMatmulAndStridedElementwise) 
   qkv->RequiresGrad();
 
   auto q = qkv->Slice(2, 0, H * D)->View({B, T, H, D})->Transpose(1, 2);
-  auto k =
-      qkv->Slice(2, H * D, 2 * H * D)->View({B, T, H, D})->Transpose(1, 2);
+  auto k = qkv->Slice(2, H * D, 2 * H * D)
+               ->View({B, T, H, D})
+               ->Transpose(1, 2);
   auto v = qkv->Slice(2, 2 * H * D, C3)->View({B, T, H, D})->Transpose(1, 2);
 
   EXPECT_EQ(q->Dims(), (std::vector<int64_t>{B, H, T, D}));
@@ -476,15 +489,14 @@ TEST_P(ViewStrideTransposeTest, PackedQKVOuterBatchMatmulAndStridedElementwise) 
       mask_vals[r * 8 + c] = 1.0f;
     }
   }
-  auto big_mask = std::make_shared<Tensor>(
-      mask_vals.data(), std::vector<int64_t>{1, 1, 8, 8}, DataType::kFLOAT32,
-      GetDevice());
-  auto causal =
-      big_mask->Slice({0, 0, 0, 0}, {1, 1, T, T}, {1, 1, 1, 1});
+  auto big_mask = std::make_shared<Tensor>(mask_vals.data(),
+                                           std::vector<int64_t>{1, 1, 8, 8},
+                                           DataType::kFLOAT32, GetDevice());
+  auto causal = big_mask->Slice({0, 0, 0, 0}, {1, 1, T, T}, {1, 1, 1, 1});
   EXPECT_FALSE(causal->IsContiguous());
   auto inverted_strided = (causal == 0.0f);
   auto inverted_ref = (causal->Contiguous() == 0.0f);
-  test::ExpectTensorNear(inverted_strided->Contiguous(), inverted_ref, 1e-6f);
+  expect_tensors_close(inverted_strided, inverted_ref, 1e-6f);
 
   // Strided To(same_dtype) & To(different_dtype) on non-contiguous Slice view.
   auto same_dtype_view = causal->To(DataType::kFLOAT32);
@@ -492,11 +504,11 @@ TEST_P(ViewStrideTransposeTest, PackedQKVOuterBatchMatmulAndStridedElementwise) 
   auto cast_bf16 = causal->To(DataType::kBFLOAT16);
   EXPECT_EQ(cast_bf16.Dims(), causal->Dims());
 
-  // Non-contiguous BinaryForward on (causal + q-slice-like strided broadcast).
+  // Non-contiguous BinaryForward on (causal + att).
   auto masked_att = att + inverted_strided;
   auto y = masked_att->Matmul(v);
   auto y_ref = (att_ref + inverted_ref)->Matmul(v_ref);
-  test::ExpectTensorNear(y->Contiguous(), y_ref->Contiguous(), 1e-5f);
+  expect_tensors_close(y, y_ref, 1e-5f);
 
   // Backward parity through 4D packed-QKV Matmul.
   std::vector<float> go_vals(B * H * T * D, 0.25f);

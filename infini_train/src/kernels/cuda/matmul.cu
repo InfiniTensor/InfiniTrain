@@ -175,8 +175,7 @@ BlasMatrixView PrepareBlasMatrix(const std::shared_ptr<Tensor> &t, int64_t bs,
                                    : GemmTranspose::kTranspose,
       .ld = static_cast<int>(std::max<int64_t>(cols, 1)),
       .batch_stride = bs > 1 ? rows * cols : 0,
-      .inner_batch_stride =
-          (rank >= 3 && dims[rank - 3] > 1) ? rows * cols : 0,
+      .inner_batch_stride = (rank >= 3 && dims[rank - 3] > 1) ? rows * cols : 0,
       .uses_outer_loop = false,
   };
 }
@@ -222,8 +221,10 @@ void DispatchBatchedGemm(const Device &device, const BlasMatrixView &view_a,
   const int64_t inner_bs = (rank >= 3) ? out_dims[rank - 3] : 1;
   const int64_t outer_bs = bs / std::max<int64_t>(inner_bs, 1);
   const int64_t c_mat_elems = static_cast<int64_t>(m_gemm) * n_gemm;
-  const int64_t elem_sz_a = static_cast<int64_t>(kDataTypeToSize.at(input_dtype));
-  const int64_t elem_sz_b = static_cast<int64_t>(kDataTypeToSize.at(input_dtype));
+  const int64_t elem_sz_a =
+      static_cast<int64_t>(kDataTypeToSize.at(input_dtype));
+  const int64_t elem_sz_b =
+      static_cast<int64_t>(kDataTypeToSize.at(input_dtype));
   const int64_t elem_sz_c =
       static_cast<int64_t>(kDataTypeToSize.at(output_dtype));
 

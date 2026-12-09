@@ -61,8 +61,7 @@ inline StridedMeta MakeStridedMeta(const std::vector<int64_t> &dims,
   StridedMeta m{};
   const int ndim = static_cast<int>(dims.size());
   CHECK_LE(ndim, kMaxBroadcastDims)
-      << "Strided ndim exceeds kMaxBroadcastDims (" << kMaxBroadcastDims
-      << ")";
+      << "Strided ndim exceeds " << kMaxBroadcastDims;
   m.ndim = ndim;
   auto out_str = ComputeStrides(dims);
   for (int i = 0; i < ndim; ++i) {
@@ -99,12 +98,10 @@ inline BroadcastMeta MakeBroadcastMeta(const std::vector<int64_t> &a_dims,
     m.out_strides[i] = out_str[i];
     m.a_shape[i] = a_shape[i];
     m.b_shape[i] = b_shape[i];
-    m.a_strides[i] = (i >= a_shift && a_shape[i] > 1)
-                         ? a_in_strides[i - a_shift]
-                         : 0;
-    m.b_strides[i] = (i >= b_shift && b_shape[i] > 1)
-                         ? b_in_strides[i - b_shift]
-                         : 0;
+    m.a_strides[i] =
+        (i >= a_shift && a_shape[i] > 1) ? a_in_strides[i - a_shift] : 0;
+    m.b_strides[i] =
+        (i >= b_shift && b_shape[i] > 1) ? b_in_strides[i - b_shift] : 0;
   }
   return m;
 }
