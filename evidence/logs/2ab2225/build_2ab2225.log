@@ -1,0 +1,215 @@
+[  2%] Built target gflags_nothreads_static
+[  4%] Built target gtest
+[  8%] Built target glog_internal
+[  8%] Built target test_main
+[ 10%] Built target glog
+[ 12%] Building CXX object CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/accumulate_grad.cc.o
+[ 12%] Building CXX object CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/cast.cc.o
+[ 12%] Building CXX object CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/concat.cc.o
+[ 14%] Building CXX object CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/cross_entropy.cc.o
+[ 14%] Building CXX object CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/elementwise.cc.o
+[ 14%] Building CXX object CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/layernorm.cc.o
+[ 14%] Building CXX object CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/embedding.cc.o
+[ 14%] Building CXX object CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/fill.cc.o
+[ 16%] Building CXX object CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/gather.cc.o
+[ 16%] Building CXX object CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/linear.cc.o
+[ 18%] Building CXX object CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/outer.cc.o
+[ 18%] Building CXX object CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/matmul.cc.o
+[ 18%] Building CXX object CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/no_op.cc.o
+[ 20%] Building CXX object CMakeFiles/infini_train_cuda_kernels.dir/infini_train/src/kernels/cuda/accumulate_grad.cu.o
+[ 20%] Building CXX object CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/reduction.cc.o
+[ 20%] Building CXX object CMakeFiles/infini_train_cuda_kernels.dir/infini_train/src/kernels/cuda/cast.cu.o
+[ 20%] Building CXX object CMakeFiles/infini_train_cuda_kernels.dir/infini_train/src/kernels/cuda/comm.cu.o
+[ 22%] Building CXX object CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/scatter.cc.o
+[ 22%] Building CXX object CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/sigmoid.cc.o
+[ 22%] Building CXX object CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/slice.cc.o
+[ 24%] Building CXX object CMakeFiles/infini_train_cuda_kernels.dir/infini_train/src/kernels/cuda/concat.cu.o
+[ 26%] Building CXX object CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/softmax.cc.o
+[ 26%] Building CXX object CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/split.cc.o
+[ 26%] Building CXX object CMakeFiles/infini_train_cuda_kernels.dir/infini_train/src/kernels/cuda/cross_entropy.cu.o
+[ 26%] Building CXX object CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/stack.cc.o
+[ 28%] Building CXX object CMakeFiles/infini_train_cuda_kernels.dir/infini_train/src/kernels/cuda/embedding.cu.o
+[ 28%] Building CXX object CMakeFiles/infini_train_cuda_kernels.dir/infini_train/src/kernels/cuda/elementwise.cu.o
+[ 28%] Building CXX object CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/swiglu.cc.o
+[ 28%] Building CXX object CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/transform.cc.o
+[ 28%] Building CXX object CMakeFiles/infini_train_cuda_kernels.dir/infini_train/src/kernels/cuda/gather.cu.o
+[ 30%] Building CXX object CMakeFiles/infini_train_cuda_kernels.dir/infini_train/src/kernels/cuda/fill.cu.o
+[ 30%] Building CXX object CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/topk.cc.o
+[ 32%] Building CXX object CMakeFiles/infini_train_cuda_kernels.dir/infini_train/src/kernels/cuda/layernorm.cu.o
+[ 32%] Building CXX object CMakeFiles/infini_train_cuda_kernels.dir/infini_train/src/kernels/cuda/linear.cu.o
+[ 32%] Building CXX object CMakeFiles/infini_train_cuda_kernels.dir/infini_train/src/kernels/cuda/no_op.cu.o
+[ 32%] Building CXX object CMakeFiles/infini_train_cuda_kernels.dir/infini_train/src/kernels/cuda/matmul.cu.o
+[ 34%] Building CXX object CMakeFiles/infini_train_cuda_kernels.dir/infini_train/src/kernels/cuda/outer.cu.o
+[ 34%] Building CXX object CMakeFiles/infini_train_cuda_kernels.dir/infini_train/src/kernels/cuda/reduction.cu.o
+[ 34%] Building CXX object CMakeFiles/infini_train_cuda_kernels.dir/infini_train/src/kernels/cuda/scatter.cu.o
+[ 34%] Building CXX object CMakeFiles/infini_train_cuda_kernels.dir/infini_train/src/kernels/cuda/slice.cu.o
+[ 36%] Building CXX object CMakeFiles/infini_train_cuda_kernels.dir/infini_train/src/kernels/cuda/softmax.cu.o
+[ 36%] Building CXX object CMakeFiles/infini_train_cuda_kernels.dir/infini_train/src/kernels/cuda/split.cu.o
+[ 36%] Building CXX object CMakeFiles/infini_train_cuda_kernels.dir/infini_train/src/kernels/cuda/stack.cu.o
+[ 38%] Building CXX object CMakeFiles/infini_train_cuda_kernels.dir/infini_train/src/kernels/cuda/swiglu.cu.o
+[ 38%] Building CXX object CMakeFiles/infini_train_cuda_kernels.dir/infini_train/src/kernels/cuda/topk.cu.o
+[ 38%] Building CXX object CMakeFiles/infini_train_cuda_kernels.dir/infini_train/src/kernels/cuda/transform.cu.o
+[ 40%] Building CXX object CMakeFiles/infini_train_cuda_kernels.dir/infini_train/src/kernels/cuda/vocab_parallel_cross_entropy.cu.o
+[ 42%] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/autograd/activations.cc.o
+[ 42%] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/autograd/accumulate.cc.o
+[ 42%] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/autograd/comm.cc.o
+[ 42%] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/autograd/elementwise.cc.o
+[ 44%] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/autograd/function.cc.o
+[ 44%] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/autograd/function_hook.cc.o
+[ 44%] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/autograd/gather.cc.o
+[ 46%] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/autograd/linear.cc.o
+[ 46%] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/autograd/loss.cc.o
+[ 46%] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/autograd/matmul.cc.o
+[ 48%] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/autograd/no_op.cc.o
+[ 48%] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/autograd/normalization.cc.o
+[ 48%] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/autograd/outer.cc.o
+[ 48%] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/autograd/reduction.cc.o
+[ 51%] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/autograd/scatter.cc.o
+[ 51%] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/autograd/scatter_add.cc.o
+[ 51%] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/autograd/softmax.cc.o
+[ 53%] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/autograd/sparse.cc.o
+[ 53%] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/autograd/topk.cc.o
+[ 53%] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/checkpoint/checkpoint.cc.o
+[ 55%] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/checkpoint/checkpoint_manager.cc.o
+[ 55%] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/autograd/transform.cc.o
+[ 55%] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/checkpoint/load_strategy.cc.o
+[ 57%] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/checkpoint/save_planner.cc.o
+[ 57%] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/dataloader.cc.o
+[ 59%] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/functional.cc.o
+[ 59%] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/init.cc.o
+[ 59%] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/lora/lora_linear.cc.o
+[ 59%] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/modules/linear.cc.o
+[ 59%] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/lora/lora_utils.cc.o
+[ 59%] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/modules/activations.cc.o
+[ 59%] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/modules/loss.cc.o
+[ 59%] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/modules/module.cc.o
+[ 61%] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/modules/normalization.cc.o
+[ 61%] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/modules/transformer/causal_self_attention.cc.o
+[ 61%] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/modules/sparse.cc.o
+[ 63%] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/modules/transformer/mlp.cc.o
+[ 65%] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/modules/transformer/moe/experts.cc.o
+[ 65%] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/lora/lora_parallel_linear.cc.o
+[ 65%] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/modules/transformer/moe/moe_layer.cc.o
+[ 65%] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/modules/transformer/moe/moe_utils.cc.o
+[ 67%] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/modules/transformer/moe/router.cc.o
+[ 67%] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/modules/transformer/moe/token_dispatcher.cc.o
+[ 67%] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/modules/transformer/transformer.cc.o
+[ 67%] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/modules/transformer/utils.cc.o
+[ 67%] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/parallel/comm.cc.o
+[ 69%] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/parallel/cp/cp_common.cc.o
+[ 69%] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/parallel/cp/context_parallel.cc.o
+[ 69%] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/parallel/data_parallel.cc.o
+[ 69%] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/parallel/ddp/distributed_data_parallel.cc.o
+[ 71%] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/parallel/ddp/distributed_optimizer.cc.o
+[ 71%] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/parallel/ddp/param_and_grad_buffer.cc.o
+[ 71%] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/parallel/ddp/reducer.cc.o
+[ 71%] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/parallel/pp/pipeline_schedule.cc.o
+[ 73%] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/parallel/parallel_functional.cc.o
+[ 73%] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/parallel/pp/send_recv.cc.o
+[ 73%] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/parallel/process_group.cc.o
+[ 73%] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/parallel/utils.cc.o
+[ 75%] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/optimizer.cc.o
+[ 77%] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/parallel/tensor_parallel.cc.o
+[ 77%] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/tensor.cc.o
+[ 79%] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/utils/checkpoint.cc.o
+[ 79%] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/utils/global_module_hook_registry.cc.o
+[ 79%] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/utils/precision_checker.cc.o
+/data/work/train1_stage1/InfiniTrain/infini_train/src/kernels/cuda/reduction.cu:15:1: warning: 'host' attribute only applies to functions [-Wignored-attributes]
+   15 | __host__ __device__ constexpr float kInfinity =
+      | ^
+/usr/local/corex/include/IX/crt/host_defines.h:113:31: note: expanded from macro '__host__'
+  113 | #define __host__ __location__(host)
+      |                               ^
+/data/work/train1_stage1/InfiniTrain/infini_train/src/kernels/cuda/linear.cu:359:11: warning: 11 enumeration values not handled in switch: 'kBOOL', 'kUINT8', 'kINT8'... [-Wswitch]
+  359 |   switch (compute_dtype) {
+      |           ^~~~~~~~~~~~~
+1 warning generated when compiling for ivcore11.
+1 warning generated when compiling for ivcore11.
+/data/work/train1_stage1/InfiniTrain/infini_train/src/kernels/cuda/elementwise.cu:565:17: warning: loop with constant trip count not unrolled [-Wpass-failed=loop-unroll]
+  565 | __global__ void BinaryBackwardKernel(T *output_a, T *output_b, FuncA fn_a,
+      |                 ^
+/data/work/train1_stage1/InfiniTrain/infini_train/src/kernels/cuda/elementwise.cu:565:17: warning: loop with constant trip count not unrolled [-Wpass-failed=loop-unroll]
+/data/work/train1_stage1/InfiniTrain/infini_train/src/kernels/cuda/elementwise.cu:565:17: warning: loop with constant trip count not unrolled [-Wpass-failed=loop-unroll]
+/data/work/train1_stage1/InfiniTrain/infini_train/src/kernels/cuda/elementwise.cu:565:17: warning: loop with constant trip count not unrolled [-Wpass-failed=loop-unroll]
+/data/work/train1_stage1/InfiniTrain/infini_train/src/kernels/cuda/elementwise.cu:565:17: warning: loop with constant trip count not unrolled [-Wpass-failed=loop-unroll]
+/data/work/train1_stage1/InfiniTrain/infini_train/src/kernels/cuda/elementwise.cu:565:17: warning: loop with constant trip count not unrolled [-Wpass-failed=loop-unroll]
+/data/work/train1_stage1/InfiniTrain/infini_train/src/kernels/cuda/elementwise.cu:565:17: warning: loop with constant trip count not unrolled [-Wpass-failed=loop-unroll]
+/data/work/train1_stage1/InfiniTrain/infini_train/src/kernels/cuda/elementwise.cu:565:17: warning: loop with constant trip count not unrolled [-Wpass-failed=loop-unroll]
+8 warnings generated when compiling for ivcore11.
+[ 79%] Linking CXX static library libinfini_train_cpu_kernels.a
+[ 79%] Built target infini_train_cpu_kernels
+/data/work/train1_stage1/InfiniTrain/infini_train/src/kernels/cuda/reduction.cu:15:1: warning: 'host' attribute only applies to functions [-Wignored-attributes]
+   15 | __host__ __device__ constexpr float kInfinity =
+      | ^
+/usr/local/corex/include/IX/crt/host_defines.h:113:31: note: expanded from macro '__host__'
+  113 | #define __host__ __location__(host)
+      |                               ^
+/data/work/train1_stage1/InfiniTrain/infini_train/src/kernels/cuda/linear.cu:359:11: warning: 11 enumeration values not handled in switch: 'kBOOL', 'kUINT8', 'kINT8'... [-Wswitch]
+  359 |   switch (compute_dtype) {
+      |           ^~~~~~~~~~~~~
+[ 79%] Linking CXX static library libinfini_train.a
+[ 93%] Built target infini_train
+1 warning generated when compiling for host.
+1 warning generated when compiling for host.
+[ 93%] Linking CXX static library libinfini_train_cuda_kernels.a
+[ 93%] Built target infini_train_cuda_kernels
+[ 93%] Building CXX object tests/CMakeFiles/test_tensor_cuda.dir/common/test_utils.cc.o
+[ 95%] Building CXX object tests/CMakeFiles/test_tensor_cuda.dir/tensor/test_tensor.cc.o
+[ 95%] Building CXX object tests/CMakeFiles/test_tensor_cuda.dir/tensor/test_tensor_accelerator_copy.cc.o
+[ 95%] Building CXX object tests/CMakeFiles/test_tensor_cuda.dir/tensor/test_tensor_copy.cc.o
+[ 95%] Building CXX object tests/CMakeFiles/test_tensor_cuda.dir/tensor/test_tensor_create.cc.o
+[ 97%] Building CXX object tests/CMakeFiles/test_tensor_cuda.dir/tensor/test_tensor_delete.cc.o
+[ 97%] Building CXX object tests/CMakeFiles/test_tensor_cuda.dir/tensor/test_view_stride_transpose.cc.o
+[ 97%] Building CXX object tests/CMakeFiles/test_tensor_cuda.dir/tensor/test_view_stride_transpose_bench.cc.o
+[100%] Building CXX object tests/CMakeFiles/test_tensor_cuda.dir/tensor/test_view_stride_transpose_golden.cc.o
+[100%] Linking CXX executable tensor/test_tensor_cuda
+/usr/bin/ld: CMakeFiles/test_tensor_cuda.dir/tensor/test_view_stride_transpose.cc.o: in function `ViewStrideTransposeTest_StridedFeedbackCountersAndFallbackSwitch_Test::TestBody()':
+test_view_stride_transpose.cc:(.text+0xbc01): undefined reference to `infini_train::utils::StridedFeedback::Instance()'
+/usr/bin/ld: test_view_stride_transpose.cc:(.text+0xbc0c): undefined reference to `infini_train::utils::StridedFeedback::ResetForTest()'
+/usr/bin/ld: test_view_stride_transpose.cc:(.text+0xbc14): undefined reference to `infini_train::utils::StridedFeedback::TotalHits() const'
+/usr/bin/ld: test_view_stride_transpose.cc:(.text+0xbcf6): undefined reference to `infini_train::utils::StridedFeedback::TotalFallbacks() const'
+/usr/bin/ld: test_view_stride_transpose.cc:(.text+0xbe6f): undefined reference to `infini_train::utils::StridedFeedback::RecordHit(std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const&, std::vector<long, std::allocator<long> > const&, std::vector<long, std::allocator<long> > const&)'
+/usr/bin/ld: test_view_stride_transpose.cc:(.text+0xbebb): undefined reference to `infini_train::utils::StridedFeedback::RecordHit(std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const&, std::vector<long, std::allocator<long> > const&, std::vector<long, std::allocator<long> > const&)'
+/usr/bin/ld: test_view_stride_transpose.cc:(.text+0xbf82): undefined reference to `infini_train::utils::StridedFeedback::RecordFallback(std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const&, std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const&, std::vector<long, std::allocator<long> > const&, std::vector<long, std::allocator<long> > const&)'
+/usr/bin/ld: test_view_stride_transpose.cc:(.text+0xbfce): undefined reference to `infini_train::utils::StridedFeedback::TotalHits() const'
+/usr/bin/ld: test_view_stride_transpose.cc:(.text+0xc0ab): undefined reference to `infini_train::utils::StridedFeedback::TotalFallbacks() const'
+/usr/bin/ld: test_view_stride_transpose.cc:(.text+0xc188): undefined reference to `infini_train::utils::StridedFeedback::Counters[abi:cxx11]() const'
+/usr/bin/ld: test_view_stride_transpose.cc:(.text+0xc62b): undefined reference to `infini_train::utils::StridedFeedback::ShouldForceFallback() const'
+/usr/bin/ld: test_view_stride_transpose.cc:(.text+0xc633): undefined reference to `infini_train::utils::StridedFeedback::DumpSummary() const'
+/usr/bin/ld: test_view_stride_transpose.cc:(.text+0xc63b): undefined reference to `infini_train::utils::StridedFeedback::DumpSummary() const'
+/usr/bin/ld: test_view_stride_transpose.cc:(.text+0xc643): undefined reference to `infini_train::utils::StridedFeedback::ResetForTest()'
+/usr/bin/ld: test_view_stride_transpose.cc:(.text+0xc64b): undefined reference to `infini_train::utils::StridedFeedback::TotalHits() const'
+/usr/bin/ld: ../libinfini_train_cpu_kernels.a(elementwise.cc.o): in function `infini_train::kernels::cpu::(anonymous namespace)::EnsureContiguous(std::shared_ptr<infini_train::Tensor> const&)':
+elementwise.cc:(.text+0x33bb): undefined reference to `infini_train::utils::StridedFeedback::Instance()'
+/usr/bin/ld: elementwise.cc:(.text+0x3454): undefined reference to `infini_train::utils::StridedFeedback::RecordFallback(std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const&, std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const&, std::vector<long, std::allocator<long> > const&, std::vector<long, std::allocator<long> > const&)'
+/usr/bin/ld: ../libinfini_train_cuda_kernels.a(elementwise.cu.o): in function `infini_train::kernels::cuda::(anonymous namespace)::EnsureContiguous(std::shared_ptr<infini_train::Tensor> const&)':
+elementwise.cu:(.text+0x34ba9): undefined reference to `infini_train::utils::StridedFeedback::Instance()'
+/usr/bin/ld: elementwise.cu:(.text+0x34c49): undefined reference to `infini_train::utils::StridedFeedback::RecordFallback(std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const&, std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const&, std::vector<long, std::allocator<long> > const&, std::vector<long, std::allocator<long> > const&)'
+/usr/bin/ld: ../libinfini_train_cuda_kernels.a(matmul.cu.o): in function `infini_train::kernels::cuda::(anonymous namespace)::PrepareBlasMatrix(std::shared_ptr<infini_train::Tensor> const&, long, bool)':
+matmul.cu:(.text+0xa8c): undefined reference to `infini_train::utils::StridedFeedback::Instance()'
+/usr/bin/ld: matmul.cu:(.text+0xa94): undefined reference to `infini_train::utils::StridedFeedback::ShouldForceFallback() const'
+/usr/bin/ld: matmul.cu:(.text+0xb02): undefined reference to `infini_train::utils::StridedFeedback::Instance()'
+/usr/bin/ld: matmul.cu:(.text+0xb0a): undefined reference to `infini_train::utils::StridedFeedback::ShouldForceFallback() const'
+/usr/bin/ld: matmul.cu:(.text+0xb23): undefined reference to `infini_train::utils::StridedFeedback::Instance()'
+/usr/bin/ld: matmul.cu:(.text+0xbdd): undefined reference to `infini_train::utils::StridedFeedback::RecordFallback(std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const&, std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const&, std::vector<long, std::allocator<long> > const&, std::vector<long, std::allocator<long> > const&)'
+/usr/bin/ld: matmul.cu:(.text+0xfa1): undefined reference to `infini_train::utils::StridedFeedback::Instance()'
+/usr/bin/ld: matmul.cu:(.text+0xfdd): undefined reference to `infini_train::utils::StridedFeedback::RecordHit(std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const&, std::vector<long, std::allocator<long> > const&, std::vector<long, std::allocator<long> > const&)'
+/usr/bin/ld: ../libinfini_train_cuda_kernels.a(slice.cu.o): in function `infini_train::kernels::cuda::SliceForward(std::shared_ptr<infini_train::Tensor> const&, std::vector<long, std::allocator<long> > const&, std::vector<long, std::allocator<long> > const&, std::vector<long, std::allocator<long> > const&)':
+slice.cu:(.text+0x314): undefined reference to `infini_train::utils::StridedFeedback::Instance()'
+/usr/bin/ld: slice.cu:(.text+0x324): undefined reference to `infini_train::utils::StridedFeedback::ShouldForceFallback() const'
+/usr/bin/ld: slice.cu:(.text+0x331): undefined reference to `infini_train::utils::StridedFeedback::Instance()'
+/usr/bin/ld: slice.cu:(.text+0x3c7): undefined reference to `infini_train::utils::StridedFeedback::RecordFallback(std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const&, std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const&, std::vector<long, std::allocator<long> > const&, std::vector<long, std::allocator<long> > const&)'
+/usr/bin/ld: slice.cu:(.text+0x4a8): undefined reference to `infini_train::utils::StridedFeedback::Instance()'
+/usr/bin/ld: slice.cu:(.text+0x4e8): undefined reference to `infini_train::utils::StridedFeedback::RecordHit(std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const&, std::vector<long, std::allocator<long> > const&, std::vector<long, std::allocator<long> > const&)'
+/usr/bin/ld: ../libinfini_train_cuda_kernels.a(transform.cu.o): in function `infini_train::kernels::cuda::TransposeForward(std::shared_ptr<infini_train::Tensor> const&, long, long)':
+transform.cu:(.text+0x4f2e): undefined reference to `infini_train::utils::StridedFeedback::Instance()'
+/usr/bin/ld: transform.cu:(.text+0x4f3e): undefined reference to `infini_train::utils::StridedFeedback::ShouldForceFallback() const'
+/usr/bin/ld: transform.cu:(.text+0x4f4b): undefined reference to `infini_train::utils::StridedFeedback::Instance()'
+/usr/bin/ld: transform.cu:(.text+0x4fdc): undefined reference to `infini_train::utils::StridedFeedback::RecordFallback(std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const&, std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const&, std::vector<long, std::allocator<long> > const&, std::vector<long, std::allocator<long> > const&)'
+/usr/bin/ld: transform.cu:(.text+0x506d): undefined reference to `infini_train::utils::StridedFeedback::Instance()'
+/usr/bin/ld: transform.cu:(.text+0x50b7): undefined reference to `infini_train::utils::StridedFeedback::RecordHit(std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const&, std::vector<long, std::allocator<long> > const&, std::vector<long, std::allocator<long> > const&)'
+clang++: error: linker command failed with exit code 1 (use -v to see invocation)
+gmake[3]: *** [tests/CMakeFiles/test_tensor_cuda.dir/build.make:241: tests/tensor/test_tensor_cuda] Error 1
+gmake[2]: *** [CMakeFiles/Makefile2:1726: tests/CMakeFiles/test_tensor_cuda.dir/all] Error 2
+gmake[1]: *** [CMakeFiles/Makefile2:1733: tests/CMakeFiles/test_tensor_cuda.dir/rule] Error 2
+gmake: *** [Makefile:563: test_tensor_cuda] Error 2
