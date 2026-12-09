@@ -654,7 +654,7 @@ __global__ void BinaryBackwardKernel(T *output_a, T *output_b, FuncA fn_a,
   }
 
 #if defined(USE_COREX) || defined(__ILUVATAR__)
-  using WarpMask = unsigned;
+  using WarpMask = unsigned long long;
 #else
   using WarpMask = decltype(__ballot_sync(~uint64_t{0}, true));
 #endif
@@ -676,8 +676,9 @@ __global__ void BinaryBackwardKernel(T *output_a, T *output_b, FuncA fn_a,
   // All lanes in a nonempty logical warp participate, including out-of-bounds
   // lanes with zero gradients. Use the active mask only to select valid offsets
   // so warp_uniform agrees across all lanes before Sum.
+  constexpr unsigned kFullLogicalMask = 0xffffffffU;
   const int64_t common_offset =
-      __shfl_sync(logical_lane_mask, b_offset, leader, kLogicalWarpSize);
+      __shfl_sync(kFullLogicalMask, b_offset, leader, kLogicalWarpSize);
 
   bool warp_uniform = true;
   for (int i = 0; i < kLogicalWarpSize; ++i) {
@@ -685,7 +686,7 @@ __global__ void BinaryBackwardKernel(T *output_a, T *output_b, FuncA fn_a,
       continue;
     }
     const int64_t offset_i =
-        __shfl_sync(logical_lane_mask, b_offset, i, kLogicalWarpSize);
+        __shfl_sync(kFullLogicalMask, b_offset, i, kLogicalWarpSize);
     if (offset_i != common_offset) {
       warp_uniform = false;
       break;
