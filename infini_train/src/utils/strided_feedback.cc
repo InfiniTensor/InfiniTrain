@@ -45,9 +45,8 @@ void StridedFeedback::LoadEnv() {
   const bool force = (fb != nullptr && std::string(fb) == "1");
   force_fallback_.store(force, std::memory_order_relaxed);
   const char *log = std::getenv("INFINI_TRAIN_STRIDED_FEEDBACK_LOG");
-  const bool enable_log =
-      log != nullptr &&
-      (std::string(log) == "1" || std::string(log) == "summary");
+  const std::string log_val = log != nullptr ? log : "";
+  const bool enable_log = (log_val == "1" || log_val == "summary");
   log_enabled_.store(enable_log, std::memory_order_relaxed);
 }
 
