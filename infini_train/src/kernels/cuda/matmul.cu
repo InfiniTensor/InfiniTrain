@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cstdint>
 #include <cstdlib>
 #include <functional>
 #include <memory>
@@ -8,6 +9,7 @@
 #include <cublas_v2.h>
 
 #include "infini_train/include/common/cuda/common_cuda.h"
+#include "infini_train/include/datatype.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
 #include "infini_train/include/utils/strided_feedback.h"
@@ -23,6 +25,8 @@ struct BlasMatrixView {
   GemmTranspose trans = GemmTranspose::kNoTranspose;
   int ld = 1;
   int64_t batch_stride = 0;
+  int64_t inner_batch_stride = 0;
+  bool uses_outer_loop = false;
 };
 
 bool DisableZeroCopyMatmul() {
@@ -44,10 +48,26 @@ std::shared_ptr<Tensor> EnsureContiguous(const std::shared_ptr<Tensor> &t) {
       {t->GetDevice().type(), "ContiguousForward"}, t);
 }
 
+int64_t OuterBatchElemOffset(const std::vector<int64_t> &dims,
+                             const std::vector<int64_t> &strides,
+                             int64_t outer_idx) {
+  int64_t offset = 0;
+  int64_t rem = outer_idx;
+  for (int64_t d = static_cast<int64_t>(dims.size()) - 4; d >= 0; --d) {
+    if (dims[d] <= 1) {
+      continue;
+    }
+    const int64_t coord = rem % dims[d];
+    rem /= dims[d];
+    offset += coord * strides[d];
+  }
+  return offset;
+}
+
 // Prepares a row-major tensor X[*, rows, cols] for column-major cuBLAS.
-// If `want_transpose_of_X` is true, cuBLAS needs op(M_col) == X^T (cols x
-// rows). If `want_transpose_of_X` is false, cuBLAS needs op(M_col) == X (rows x
-// cols).
+// Supports 2D/3D/4D+ merged batch strides directly, and also supports 4D+
+// non-merged outer batch strides (e.g. packed-QKV [B, H, T, D] where H is
+// uniform and only B has a larger stride) without copying via Contiguous().
 BlasMatrixView PrepareBlasMatrix(const std::shared_ptr<Tensor> &t, int64_t bs,
                                  bool want_transpose_of_X) {
   const auto &dims = t->Dims();
@@ -58,28 +78,31 @@ BlasMatrixView PrepareBlasMatrix(const std::shared_ptr<Tensor> &t, int64_t bs,
   const int64_t s_row = strides[rank - 2];
   const int64_t s_col = strides[rank - 1];
 
-  bool can_direct = !DisableZeroCopyMatmul();
+  bool can_direct_2d = !DisableZeroCopyMatmul();
   bool is_row_major = false;
   int64_t ld = 1;
 
-  if (can_direct) {
+  if (can_direct_2d) {
     if (s_col == 1 && (rows <= 1 || s_row >= cols)) {
-      // M_col == X^T (cols x rows), leading dim = s_row (or max(cols, 1) if
-      // rows<=1)
+      // M_col == X^T (cols x rows), leading dim = s_row
       is_row_major = true;
       ld = (rows > 1) ? s_row : std::max<int64_t>(cols, 1);
     } else if (s_row == 1 && (cols <= 1 || s_col >= rows)) {
-      // M_col == X (rows x cols), leading dim = s_col (or max(rows, 1) if
-      // cols<=1)
+      // M_col == X (rows x cols), leading dim = s_col
       is_row_major = false;
       ld = (cols > 1) ? s_col : std::max<int64_t>(rows, 1);
     } else {
-      can_direct = false;
+      can_direct_2d = false;
     }
   }
 
+  bool merged_batch_ok = can_direct_2d;
+  bool outer_loop_ok = false;
   int64_t batch_stride = 0;
-  if (can_direct && bs > 1) {
+  int64_t inner_batch_stride =
+      (rank >= 3 && dims[rank - 3] > 1) ? strides[rank - 3] : 0;
+
+  if (can_direct_2d && bs > 1) {
     bool found_batch_dim = false;
     int64_t expected_stride = 0;
     for (int64_t d = static_cast<int64_t>(rank) - 3; d >= 0; --d) {
@@ -88,7 +111,7 @@ BlasMatrixView PrepareBlasMatrix(const std::shared_ptr<Tensor> &t, int64_t bs,
       }
       if (!found_batch_dim) {
         if (strides[d] < 0) {
-          can_direct = false;
+          merged_batch_ok = false;
           break;
         }
         batch_stride = strides[d];
@@ -96,19 +119,33 @@ BlasMatrixView PrepareBlasMatrix(const std::shared_ptr<Tensor> &t, int64_t bs,
         found_batch_dim = true;
       } else {
         if (strides[d] != expected_stride) {
-          can_direct = false;
+          merged_batch_ok = false;
           break;
         }
         expected_stride *= dims[d];
       }
     }
+
+    if (!merged_batch_ok && rank >= 4) {
+      // Allow arbitrary non-negative outer batch strides [0 .. rank-4] when
+      // the innermost batch dimension (rank - 3) has a valid non-negative
+      // stride (so each outer step can launch BatchedGemm over inner_bs).
+      const int64_t inner_dim = dims[rank - 3];
+      if (inner_dim == 1 || strides[rank - 3] >= 0) {
+        outer_loop_ok = true;
+        for (int64_t d = 0; d <= static_cast<int64_t>(rank) - 4; ++d) {
+          if (dims[d] > 1 && strides[d] < 0) {
+            outer_loop_ok = false;
+            break;
+          }
+        }
+      }
+    }
   }
 
-  if (can_direct) {
+  if (merged_batch_ok || outer_loop_ok) {
     infini_train::utils::StridedFeedback::Instance().RecordHit("Matmul", dims,
                                                                strides);
-    // If is_row_major: M_col == X^T -> need N for X^T, T for X
-    // If !is_row_major: M_col == X  -> need T for X^T, N for X
     const bool need_op_t = (is_row_major != want_transpose_of_X);
     return BlasMatrixView{
         .owner = t,
@@ -116,7 +153,9 @@ BlasMatrixView PrepareBlasMatrix(const std::shared_ptr<Tensor> &t, int64_t bs,
         .trans =
             need_op_t ? GemmTranspose::kTranspose : GemmTranspose::kNoTranspose,
         .ld = static_cast<int>(ld),
-        .batch_stride = bs > 1 ? batch_stride : 0,
+        .batch_stride = merged_batch_ok ? (bs > 1 ? batch_stride : 0) : 0,
+        .inner_batch_stride = inner_batch_stride,
+        .uses_outer_loop = !merged_batch_ok && outer_loop_ok,
     };
   }
 
@@ -136,7 +175,99 @@ BlasMatrixView PrepareBlasMatrix(const std::shared_ptr<Tensor> &t, int64_t bs,
                                    : GemmTranspose::kTranspose,
       .ld = static_cast<int>(std::max<int64_t>(cols, 1)),
       .batch_stride = bs > 1 ? rows * cols : 0,
+      .inner_batch_stride =
+          (rank >= 3 && dims[rank - 3] > 1) ? rows * cols : 0,
+      .uses_outer_loop = false,
   };
+}
+
+void DispatchBatchedGemm(const Device &device, const BlasMatrixView &view_a,
+                         const BlasMatrixView &view_b,
+                         const std::shared_ptr<Tensor> &output, int m_gemm,
+                         int n_gemm, int k_gemm, int64_t bs,
+                         DataType input_dtype, DataType output_dtype) {
+  const auto &out_dims = output->Dims();
+  const size_t rank = out_dims.size();
+
+  if (!view_a.uses_outer_loop && !view_b.uses_outer_loop) {
+    Dispatcher::Instance().Call<void>(
+        {device.type(), "Gemm"}, device,
+        GemmParams{
+            .trans_a = view_a.trans,
+            .trans_b = view_b.trans,
+            .m = m_gemm,
+            .n = n_gemm,
+            .k = k_gemm,
+            .A = view_a.ptr,
+            .lda = view_a.ld,
+            .B = view_b.ptr,
+            .ldb = view_b.ld,
+            .C = output->DataPtr(),
+            .ldc = m_gemm,
+            .alpha = 1.0f,
+            .beta = 0.0f,
+            .batch_count = static_cast<int>(bs),
+            .stride_a = view_a.batch_stride,
+            .stride_b = view_b.batch_stride,
+            .stride_c = bs > 1 ? static_cast<int64_t>(m_gemm) * n_gemm : 0,
+            .input_dtype = input_dtype,
+            .output_dtype = output_dtype,
+        });
+    return;
+  }
+
+  // Outer-batch zero-copy path for rank >= 4 tensors whose inner batch dim
+  // (rank - 3) and 2D matrix dims are BLAS-compatible while outer dims [0..R-4]
+  // have non-merged strides (e.g. sliced Q/K/V [B, H, T, D]).
+  const int64_t inner_bs = (rank >= 3) ? out_dims[rank - 3] : 1;
+  const int64_t outer_bs = bs / std::max<int64_t>(inner_bs, 1);
+  const int64_t c_mat_elems = static_cast<int64_t>(m_gemm) * n_gemm;
+  const int64_t elem_sz_a = static_cast<int64_t>(kDataTypeToSize.at(input_dtype));
+  const int64_t elem_sz_b = static_cast<int64_t>(kDataTypeToSize.at(input_dtype));
+  const int64_t elem_sz_c =
+      static_cast<int64_t>(kDataTypeToSize.at(output_dtype));
+
+  const auto *base_a = static_cast<const uint8_t *>(view_a.ptr);
+  const auto *base_b = static_cast<const uint8_t *>(view_b.ptr);
+  auto *base_c = static_cast<uint8_t *>(output->DataPtr());
+
+  const auto &a_dims = view_a.owner->Dims();
+  const auto &a_strides = view_a.owner->Strides();
+  const auto &b_dims = view_b.owner->Dims();
+  const auto &b_strides = view_b.owner->Strides();
+
+  const int64_t stride_a = inner_bs > 1 ? view_a.inner_batch_stride : 0;
+  const int64_t stride_b = inner_bs > 1 ? view_b.inner_batch_stride : 0;
+  const int64_t stride_c = inner_bs > 1 ? c_mat_elems : 0;
+
+  for (int64_t o = 0; o < outer_bs; ++o) {
+    const int64_t off_a = OuterBatchElemOffset(a_dims, a_strides, o);
+    const int64_t off_b = OuterBatchElemOffset(b_dims, b_strides, o);
+    const int64_t off_c = o * inner_bs * c_mat_elems;
+    Dispatcher::Instance().Call<void>(
+        {device.type(), "Gemm"}, device,
+        GemmParams{
+            .trans_a = view_a.trans,
+            .trans_b = view_b.trans,
+            .m = m_gemm,
+            .n = n_gemm,
+            .k = k_gemm,
+            .A = base_a + off_a * elem_sz_a,
+            .lda = view_a.ld,
+            .B = base_b + off_b * elem_sz_b,
+            .ldb = view_b.ld,
+            .C = base_c + off_c * elem_sz_c,
+            .ldc = m_gemm,
+            .alpha = 1.0f,
+            .beta = 0.0f,
+            .batch_count = static_cast<int>(inner_bs),
+            .stride_a = stride_a,
+            .stride_b = stride_b,
+            .stride_c = stride_c,
+            .input_dtype = input_dtype,
+            .output_dtype = output_dtype,
+        });
+  }
 }
 
 }  // namespace
@@ -177,28 +308,9 @@ std::shared_ptr<Tensor> MatmulForward(const std::shared_ptr<Tensor> &input,
   auto view_a = PrepareBlasMatrix(other, bs, /*want_transpose_of_X=*/true);
   auto view_b = PrepareBlasMatrix(input, bs, /*want_transpose_of_X=*/true);
 
-  Dispatcher::Instance().Call<void>({device.type(), "Gemm"}, device,
-                                    GemmParams{
-                                        .trans_a = view_a.trans,
-                                        .trans_b = view_b.trans,
-                                        .m = static_cast<int>(n),
-                                        .n = static_cast<int>(m),
-                                        .k = static_cast<int>(k),
-                                        .A = view_a.ptr,
-                                        .lda = view_a.ld,
-                                        .B = view_b.ptr,
-                                        .ldb = view_b.ld,
-                                        .C = output->DataPtr(),
-                                        .ldc = static_cast<int>(n),
-                                        .alpha = 1.0f,
-                                        .beta = 0.0f,
-                                        .batch_count = static_cast<int>(bs),
-                                        .stride_a = view_a.batch_stride,
-                                        .stride_b = view_b.batch_stride,
-                                        .stride_c = bs > 1 ? m * n : 0,
-                                        .input_dtype = dtype,
-                                        .output_dtype = dtype,
-                                    });
+  DispatchBatchedGemm(device, view_a, view_b, output, static_cast<int>(n),
+                      static_cast<int>(m), static_cast<int>(k), bs, dtype,
+                      dtype);
 
   return output;
 }
@@ -254,28 +366,9 @@ std::shared_ptr<Tensor> MatmulBackwardInput(
   auto view_b =
       PrepareBlasMatrix(grad_output_promoted, bs, /*want_transpose_of_X=*/true);
 
-  Dispatcher::Instance().Call<void>({device.type(), "Gemm"}, device,
-                                    GemmParams{
-                                        .trans_a = view_a.trans,
-                                        .trans_b = view_b.trans,
-                                        .m = static_cast<int>(k),
-                                        .n = static_cast<int>(m),
-                                        .k = static_cast<int>(n),
-                                        .A = view_a.ptr,
-                                        .lda = view_a.ld,
-                                        .B = view_b.ptr,
-                                        .ldb = view_b.ld,
-                                        .C = grad_input->DataPtr(),
-                                        .ldc = static_cast<int>(k),
-                                        .alpha = 1.0f,
-                                        .beta = 0.0f,
-                                        .batch_count = static_cast<int>(bs),
-                                        .stride_a = view_a.batch_stride,
-                                        .stride_b = view_b.batch_stride,
-                                        .stride_c = bs > 1 ? m * k : 0,
-                                        .input_dtype = compute_dtype,
-                                        .output_dtype = output_dtype,
-                                    });
+  DispatchBatchedGemm(device, view_a, view_b, grad_input, static_cast<int>(k),
+                      static_cast<int>(m), static_cast<int>(n), bs,
+                      compute_dtype, output_dtype);
 
   return grad_input;
 }
@@ -330,28 +423,9 @@ std::shared_ptr<Tensor> MatmulBackwardOther(
       PrepareBlasMatrix(grad_output_promoted, bs, /*want_transpose_of_X=*/true);
   auto view_b = PrepareBlasMatrix(input1, bs, /*want_transpose_of_X=*/false);
 
-  Dispatcher::Instance().Call<void>({device.type(), "Gemm"}, device,
-                                    GemmParams{
-                                        .trans_a = view_a.trans,
-                                        .trans_b = view_b.trans,
-                                        .m = static_cast<int>(n),
-                                        .n = static_cast<int>(k),
-                                        .k = static_cast<int>(m),
-                                        .A = view_a.ptr,
-                                        .lda = view_a.ld,
-                                        .B = view_b.ptr,
-                                        .ldb = view_b.ld,
-                                        .C = grad_other->DataPtr(),
-                                        .ldc = static_cast<int>(n),
-                                        .alpha = 1.0f,
-                                        .beta = 0.0f,
-                                        .batch_count = static_cast<int>(bs),
-                                        .stride_a = view_a.batch_stride,
-                                        .stride_b = view_b.batch_stride,
-                                        .stride_c = bs > 1 ? n * k : 0,
-                                        .input_dtype = compute_dtype,
-                                        .output_dtype = output_dtype,
-                                    });
+  DispatchBatchedGemm(device, view_a, view_b, grad_other, static_cast<int>(n),
+                      static_cast<int>(k), static_cast<int>(m), bs,
+                      compute_dtype, output_dtype);
 
   return grad_other;
 }

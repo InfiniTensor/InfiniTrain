@@ -24,6 +24,9 @@ __global__ void CastKernel(Tdst *dst, const Tsrc *src, size_t num_elements,
 }
 
 std::shared_ptr<Tensor> Cast(std::shared_ptr<Tensor> input, DataType dtype) {
+  if (input && !input->IsContiguous()) {
+    input = input->Contiguous();
+  }
   auto dst_tensor =
       std::make_shared<Tensor>(input->Dims(), dtype, input->GetDevice());
   auto device = input->GetDevice();
