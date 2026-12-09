@@ -53,9 +53,8 @@ std::shared_ptr<Tensor> ContiguousForward(
 
 std::shared_ptr<Tensor> NoOpForward(const std::shared_ptr<Tensor> &input,
                                     const std::vector<int64_t> &dims) {
-  const int64_t num_elements =
-      std::accumulate(dims.begin(), dims.end(), int64_t{1},
-                      std::multiplies<int64_t>());
+  const int64_t num_elements = std::accumulate(
+      dims.begin(), dims.end(), int64_t{1}, std::multiplies<int64_t>());
   CHECK_EQ(static_cast<int64_t>(input->NumElements()), num_elements);
 
   auto new_strides =
@@ -72,13 +71,12 @@ std::shared_ptr<Tensor> NoOpForward(const std::shared_ptr<Tensor> &input,
 std::shared_ptr<Tensor> NoOpBackward(
     const std::vector<int64_t> &dims,
     const std::shared_ptr<Tensor> &grad_output) {
-  const int64_t num_elements =
-      std::accumulate(dims.begin(), dims.end(), int64_t{1},
-                      std::multiplies<int64_t>());
+  const int64_t num_elements = std::accumulate(
+      dims.begin(), dims.end(), int64_t{1}, std::multiplies<int64_t>());
   CHECK_EQ(num_elements, static_cast<int64_t>(grad_output->NumElements()));
 
-  auto new_strides = Tensor::ComputeViewStrides(
-      grad_output->Dims(), grad_output->Strides(), dims);
+  auto new_strides = Tensor::ComputeViewStrides(grad_output->Dims(),
+                                                grad_output->Strides(), dims);
   if (new_strides.has_value()) {
     return std::make_shared<Tensor>(*grad_output, 0, dims, *new_strides);
   }

@@ -12,6 +12,7 @@
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/tensor.h"
+
 #include "tests/common/test_utils.h"
 
 namespace {
@@ -49,8 +50,7 @@ BenchStats RunTimed(Device dev, int warmup, int iters, Fn &&fn) {
     fn();
     SyncDevice(dev);
     auto t1 = std::chrono::high_resolution_clock::now();
-    times.push_back(
-        std::chrono::duration<double, std::milli>(t1 - t0).count());
+    times.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
   }
   std::sort(times.begin(), times.end());
   double sum = 0.0;
@@ -136,10 +136,11 @@ TEST_P(ViewStrideTransposeBench, ProfileTransposeMatmulAndContiguous) {
     });
     const double flops = 2.0 * 64.0 * 512.0 * 512.0 * 64.0;
     const double tflops = (flops / (s.p50_ms * 1e-3)) / 1e12;
-    std::cout << "[BENCH_JSON] {\"case\":\"4d_attn_qkT_4x16x512x64\",\"mode\":\""
-              << mode << "\",\"mean_ms\":" << s.mean_ms
-              << ",\"p50_ms\":" << s.p50_ms << ",\"min_ms\":" << s.min_ms
-              << ",\"tflops\":" << tflops << "}" << std::endl;
+    std::cout
+        << "[BENCH_JSON] {\"case\":\"4d_attn_qkT_4x16x512x64\",\"mode\":\""
+        << mode << "\",\"mean_ms\":" << s.mean_ms << ",\"p50_ms\":" << s.p50_ms
+        << ",\"min_ms\":" << s.min_ms << ",\"tflops\":" << tflops << "}"
+        << std::endl;
   }
 
   // 4. 4D Attention QK^T Forward + Backward
@@ -161,13 +162,14 @@ TEST_P(ViewStrideTransposeBench, ProfileTransposeMatmulAndContiguous) {
       auto y = q->Matmul(k->Transpose(-1, -2));
       y->Backward(go);
     });
-    std::cout << "[BENCH_JSON] {\"case\":\"4d_attn_fwd_bwd_4x16x256x64\",\"mode\":\""
-              << mode << "\",\"mean_ms\":" << s.mean_ms
-              << ",\"p50_ms\":" << s.p50_ms << ",\"min_ms\":" << s.min_ms << "}"
-              << std::endl;
+    std::cout
+        << "[BENCH_JSON] {\"case\":\"4d_attn_fwd_bwd_4x16x256x64\",\"mode\":\""
+        << mode << "\",\"mean_ms\":" << s.mean_ms << ",\"p50_ms\":" << s.p50_ms
+        << ",\"min_ms\":" << s.min_ms << "}" << std::endl;
   }
 
-  // 5. Pure Contiguous() bandwidth on transposed 64 MiB tensor (4096 x 4096 fp32)
+  // 5. Pure Contiguous() bandwidth on transposed 64 MiB tensor (4096 x 4096
+  // fp32)
   {
     auto x = std::make_shared<Tensor>(std::vector<int64_t>{4096, 4096},
                                       DataType::kFLOAT32, dev);

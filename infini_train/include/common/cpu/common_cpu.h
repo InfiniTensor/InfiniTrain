@@ -18,7 +18,8 @@ DST CastImpl(SRC &&x) {
   } else if constexpr (std::is_same_v<DST, FP16> || std::is_same_v<DST, BF16> ||
                        (std::is_arithmetic_v<SrcBase> &&
                         !std::is_arithmetic_v<DST>)) {
-    // Destination is a 16-bit/non-arithmetic type (FP16/BF16/__half/__ix_bfloat16): convert via float
+    // Destination is a 16-bit/non-arithmetic type
+    // (FP16/BF16/__half/__ix_bfloat16): convert via float
     return DST(static_cast<float>(std::forward<SRC>(x)));
   } else if constexpr (std::is_same_v<SrcBase, FP16> ||
                        std::is_same_v<SrcBase, BF16> ||

@@ -76,8 +76,8 @@ std::optional<std::vector<int64_t>> Tensor::ComputeViewStrides(
   if (old_dims.empty()) {
     return std::vector<int64_t>(new_dims.size(), 1);
   }
-  const int64_t numel = std::accumulate(
-      old_dims.begin(), old_dims.end(), int64_t{1}, std::multiplies<int64_t>());
+  const int64_t numel = std::accumulate(old_dims.begin(), old_dims.end(),
+                                        int64_t{1}, std::multiplies<int64_t>());
   if (numel == 0) {
     return ComputeContiguousStrides(new_dims);
   }
@@ -298,8 +298,8 @@ Tensor Tensor::To(Device device) {
     new_tensor.sequence_parallel_ = sequence_parallel_;
     new_tensor.is_expert_parallel_ = is_expert_parallel_;
     if (grad_) {
-      new_tensor.grad_ = std::make_unique<Tensor>(
-          *grad_.get(), 0, grad_->dims_, grad_->strides_);
+      new_tensor.grad_ = std::make_unique<Tensor>(*grad_.get(), 0, grad_->dims_,
+                                                  grad_->strides_);
     }
     return new_tensor;
   }
@@ -631,7 +631,8 @@ std::shared_ptr<Tensor> Tensor::View(const std::vector<int64_t> &dims) {
     CHECK_EQ(static_cast<int64_t>(num_elements_) % known_prod, 0);
     resolved[infer_idx] = static_cast<int64_t>(num_elements_) / known_prod;
   }
-  return std::make_shared<autograd::NoOp>(resolved)->Apply({shared_from_this()})[0];
+  return std::make_shared<autograd::NoOp>(resolved)->Apply(
+      {shared_from_this()})[0];
 }
 
 std::shared_ptr<Tensor> Tensor::Reshape(const std::vector<int64_t> &dims) {

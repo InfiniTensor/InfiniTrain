@@ -11,6 +11,7 @@
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
+
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
 
 namespace infini_train::kernels::cuda {
@@ -29,8 +30,7 @@ __global__ void ContiguousStridedCopyKernel(const ElemT *__restrict__ in_ptr,
                                             ElemT *__restrict__ out_ptr,
                                             size_t numel,
                                             StridedCopyMeta meta) {
-  const size_t idx =
-      static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx >= numel) {
     return;
   }
@@ -80,29 +80,24 @@ std::shared_ptr<Tensor> ContiguousForward(
           ->cuda_stream();
 
   constexpr int kThreads = 256;
-  const int blocks =
-      static_cast<int>((numel + kThreads - 1) / kThreads);
+  const int blocks = static_cast<int>((numel + kThreads - 1) / kThreads);
   const size_t elem_size = kDataTypeToSize.at(input->Dtype());
   if (elem_size == 1) {
-    ContiguousStridedCopyKernel<uint8_t>
-        <<<blocks, kThreads, 0, cuda_stream>>>(
-            static_cast<const uint8_t *>(input->DataPtr()),
-            static_cast<uint8_t *>(output->DataPtr()), numel, meta);
+    ContiguousStridedCopyKernel<uint8_t><<<blocks, kThreads, 0, cuda_stream>>>(
+        static_cast<const uint8_t *>(input->DataPtr()),
+        static_cast<uint8_t *>(output->DataPtr()), numel, meta);
   } else if (elem_size == 2) {
-    ContiguousStridedCopyKernel<uint16_t>
-        <<<blocks, kThreads, 0, cuda_stream>>>(
-            static_cast<const uint16_t *>(input->DataPtr()),
-            static_cast<uint16_t *>(output->DataPtr()), numel, meta);
+    ContiguousStridedCopyKernel<uint16_t><<<blocks, kThreads, 0, cuda_stream>>>(
+        static_cast<const uint16_t *>(input->DataPtr()),
+        static_cast<uint16_t *>(output->DataPtr()), numel, meta);
   } else if (elem_size == 4) {
-    ContiguousStridedCopyKernel<uint32_t>
-        <<<blocks, kThreads, 0, cuda_stream>>>(
-            static_cast<const uint32_t *>(input->DataPtr()),
-            static_cast<uint32_t *>(output->DataPtr()), numel, meta);
+    ContiguousStridedCopyKernel<uint32_t><<<blocks, kThreads, 0, cuda_stream>>>(
+        static_cast<const uint32_t *>(input->DataPtr()),
+        static_cast<uint32_t *>(output->DataPtr()), numel, meta);
   } else if (elem_size == 8) {
-    ContiguousStridedCopyKernel<uint64_t>
-        <<<blocks, kThreads, 0, cuda_stream>>>(
-            static_cast<const uint64_t *>(input->DataPtr()),
-            static_cast<uint64_t *>(output->DataPtr()), numel, meta);
+    ContiguousStridedCopyKernel<uint64_t><<<blocks, kThreads, 0, cuda_stream>>>(
+        static_cast<const uint64_t *>(input->DataPtr()),
+        static_cast<uint64_t *>(output->DataPtr()), numel, meta);
   } else {
     LOG(FATAL) << "Unsupported element size in ContiguousForward: "
                << elem_size;
@@ -112,9 +107,8 @@ std::shared_ptr<Tensor> ContiguousForward(
 
 std::shared_ptr<Tensor> NoOpForward(const std::shared_ptr<Tensor> &input,
                                     const std::vector<int64_t> &dims) {
-  const int64_t num_elements =
-      std::accumulate(dims.begin(), dims.end(), int64_t{1},
-                      std::multiplies<int64_t>());
+  const int64_t num_elements = std::accumulate(
+      dims.begin(), dims.end(), int64_t{1}, std::multiplies<int64_t>());
   CHECK_EQ(static_cast<int64_t>(input->NumElements()), num_elements);
 
   auto new_strides =
@@ -131,13 +125,12 @@ std::shared_ptr<Tensor> NoOpForward(const std::shared_ptr<Tensor> &input,
 std::shared_ptr<Tensor> NoOpBackward(
     const std::vector<int64_t> &dims,
     const std::shared_ptr<Tensor> &grad_output) {
-  const int64_t num_elements =
-      std::accumulate(dims.begin(), dims.end(), int64_t{1},
-                      std::multiplies<int64_t>());
+  const int64_t num_elements = std::accumulate(
+      dims.begin(), dims.end(), int64_t{1}, std::multiplies<int64_t>());
   CHECK_EQ(num_elements, static_cast<int64_t>(grad_output->NumElements()));
 
-  auto new_strides = Tensor::ComputeViewStrides(
-      grad_output->Dims(), grad_output->Strides(), dims);
+  auto new_strides = Tensor::ComputeViewStrides(grad_output->Dims(),
+                                                grad_output->Strides(), dims);
   if (new_strides.has_value()) {
     return std::make_shared<Tensor>(*grad_output, 0, dims, *new_strides);
   }

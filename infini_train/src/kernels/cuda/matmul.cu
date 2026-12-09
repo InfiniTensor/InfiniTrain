@@ -41,8 +41,9 @@ std::shared_ptr<Tensor> EnsureContiguous(const std::shared_ptr<Tensor> &t) {
 }
 
 // Prepares a row-major tensor X[*, rows, cols] for column-major cuBLAS.
-// If `want_transpose_of_X` is true, cuBLAS needs op(M_col) == X^T (cols x rows).
-// If `want_transpose_of_X` is false, cuBLAS needs op(M_col) == X (rows x cols).
+// If `want_transpose_of_X` is true, cuBLAS needs op(M_col) == X^T (cols x
+// rows). If `want_transpose_of_X` is false, cuBLAS needs op(M_col) == X (rows x
+// cols).
 BlasMatrixView PrepareBlasMatrix(const std::shared_ptr<Tensor> &t, int64_t bs,
                                  bool want_transpose_of_X) {
   const auto &dims = t->Dims();
@@ -59,11 +60,13 @@ BlasMatrixView PrepareBlasMatrix(const std::shared_ptr<Tensor> &t, int64_t bs,
 
   if (can_direct) {
     if (s_col == 1 && (rows <= 1 || s_row >= cols)) {
-      // M_col == X^T (cols x rows), leading dim = s_row (or max(cols, 1) if rows<=1)
+      // M_col == X^T (cols x rows), leading dim = s_row (or max(cols, 1) if
+      // rows<=1)
       is_row_major = true;
       ld = (rows > 1) ? s_row : std::max<int64_t>(cols, 1);
     } else if (s_row == 1 && (cols <= 1 || s_col >= rows)) {
-      // M_col == X (rows x cols), leading dim = s_col (or max(rows, 1) if cols<=1)
+      // M_col == X (rows x cols), leading dim = s_col (or max(rows, 1) if
+      // cols<=1)
       is_row_major = false;
       ld = (cols > 1) ? s_col : std::max<int64_t>(rows, 1);
     } else {
@@ -104,8 +107,8 @@ BlasMatrixView PrepareBlasMatrix(const std::shared_ptr<Tensor> &t, int64_t bs,
     return BlasMatrixView{
         .owner = t,
         .ptr = t->DataPtr(),
-        .trans = need_op_t ? GemmTranspose::kTranspose
-                           : GemmTranspose::kNoTranspose,
+        .trans =
+            need_op_t ? GemmTranspose::kTranspose : GemmTranspose::kNoTranspose,
         .ld = static_cast<int>(ld),
         .batch_stride = bs > 1 ? batch_stride : 0,
     };

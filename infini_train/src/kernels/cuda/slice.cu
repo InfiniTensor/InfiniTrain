@@ -24,7 +24,8 @@ std::shared_ptr<Tensor> SliceForward(const std::shared_ptr<Tensor> &input,
   const auto &in_strides = input->Strides();
   if (starts.size() != dims.size() || ends.size() != dims.size() ||
       steps.size() != dims.size()) {
-    throw std::invalid_argument("SliceForward: starts/ends/steps rank mismatch");
+    throw std::invalid_argument(
+        "SliceForward: starts/ends/steps rank mismatch");
   }
 
   std::vector<int64_t> new_dims(dims.size());
@@ -49,8 +50,8 @@ std::shared_ptr<Tensor> SliceForward(const std::shared_ptr<Tensor> &input,
   if (byte_offset < 0) {
     throw std::out_of_range("SliceForward: negative byte offset");
   }
-  return std::make_shared<Tensor>(
-      *input, static_cast<size_t>(byte_offset), new_dims, new_strides);
+  return std::make_shared<Tensor>(*input, static_cast<size_t>(byte_offset),
+                                  new_dims, new_strides);
 }
 
 template <typename T>
@@ -90,12 +91,12 @@ std::shared_ptr<Tensor> SliceBackward(
     new_dims.push_back((ends[i] - starts[i] + steps[i] - 1) / steps[i]);
   }
 
-  auto grad_out_c = grad_output->IsContiguous()
-                        ? grad_output
-                        : Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-                              {grad_output->GetDevice().type(),
-                               "ContiguousForward"},
-                              grad_output);
+  auto grad_out_c =
+      grad_output->IsContiguous()
+          ? grad_output
+          : Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+                {grad_output->GetDevice().type(), "ContiguousForward"},
+                grad_output);
   auto grad_output_dtype = grad_out_c->Dtype();
   auto grad_input = std::make_shared<Tensor>(input->Dims(), grad_output_dtype,
                                              grad_out_c->GetDevice());
@@ -117,7 +118,6 @@ std::shared_ptr<Tensor> SliceBackward(
 
   int64_t total_elements = stride;
 
-  int dims_size = dims.size();
   int64_t *new_dims_dev, *starts_dev, *steps_dev, *input_strides_dev,
       *output_strides_dev;
 

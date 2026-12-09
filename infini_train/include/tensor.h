@@ -66,8 +66,7 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
 
   Tensor(const Tensor &tensor, size_t offset, const std::vector<int64_t> &dims);
   Tensor(const Tensor &tensor, size_t byte_offset,
-         const std::vector<int64_t> &dims,
-         const std::vector<int64_t> &strides);
+         const std::vector<int64_t> &dims, const std::vector<int64_t> &strides);
 
   void SetData(const Tensor &tensor, size_t offset, bool preserve_data = false);
 

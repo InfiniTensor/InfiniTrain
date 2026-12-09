@@ -10,6 +10,7 @@
 
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/tensor.h"
+
 #include "tests/common/test_utils.h"
 #include "tests/tensor/pytorch_golden_data.h"
 
@@ -100,16 +101,15 @@ std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> RunMatmulTransforms(
     return {a->Transpose(1, 2), b->Transpose(1, 2)->Transpose(-1, -2)};
   }
   if (name == "matmul_2d_sliced_noncontig") {
-    return {a->Slice({1, 0}, {5, 8}, {2, 2}),
-            b->Slice({0, 1}, {8, 6}, {2, 2})};
+    return {a->Slice({1, 0}, {5, 8}, {2, 2}), b->Slice({0, 1}, {8, 6}, {2, 2})};
   }
   return {nullptr, nullptr};
 }
 
 }  // namespace
 
-class ViewStrideTransposeGoldenTest : public infini_train::test::InfiniTrainTest {
-};
+class ViewStrideTransposeGoldenTest
+    : public infini_train::test::InfiniTrainTest {};
 
 TEST_P(ViewStrideTransposeGoldenTest, UnaryForwardBackwardParityVsPyTorch) {
   int verified = 0;
@@ -128,9 +128,9 @@ TEST_P(ViewStrideTransposeGoldenTest, UnaryForwardBackwardParityVsPyTorch) {
     VerifyMeta(tc.name, y, x, tc.out_meta);
     test::ExpectTensorNear(y->Contiguous(), tc.out_flat, 1e-5f);
 
-    auto grad_out = std::make_shared<Tensor>(
-        tc.grad_out_flat.data(), tc.out_meta.shape, DataType::kFLOAT32,
-        GetDevice());
+    auto grad_out =
+        std::make_shared<Tensor>(tc.grad_out_flat.data(), tc.out_meta.shape,
+                                 DataType::kFLOAT32, GetDevice());
     y->Backward(grad_out);
     ASSERT_NE(x->grad(), nullptr) << "Missing grad for case=" << tc.name;
     test::ExpectTensorNear(x->grad()->Contiguous(), tc.grad_in_flat, 1e-5f);
@@ -160,9 +160,9 @@ TEST_P(ViewStrideTransposeGoldenTest, MatmulForwardBackwardParityVsPyTorch) {
     VerifyMeta(tc.name + ":out", y, y, tc.out_meta);
     test::ExpectTensorNear(y->Contiguous(), tc.out_flat, 1e-4f);
 
-    auto grad_out = std::make_shared<Tensor>(
-        tc.grad_out_flat.data(), tc.out_meta.shape, DataType::kFLOAT32,
-        GetDevice());
+    auto grad_out =
+        std::make_shared<Tensor>(tc.grad_out_flat.data(), tc.out_meta.shape,
+                                 DataType::kFLOAT32, GetDevice());
     y->Backward(grad_out);
 
     ASSERT_NE(a->grad(), nullptr) << "Missing grad_a for case=" << tc.name;
