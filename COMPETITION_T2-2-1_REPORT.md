@@ -1,9 +1,11 @@
 # [2026秋季][T2-2-1] determine123 — InfiniTrain View / Stride / Transpose 期中初版 PR 正文
 
 > **目标仓库**：`InfiniTensor/InfiniTrain`（基线 `master @ 9df8a0c`）  
-> **正式 Fork 分支**：`determine123/InfiniTrain` @ `2026-autumn-determine123-train-1`（HEAD **`4f44dd0a96e9099af2fa9f889af98d578791ef80`**）  
-> **正式 PR 分支命名**：待登录官网“赛题报名 → 我的赛题”核实本题正式赛题号后，按官方规则重命名为 `2026-fall-determine123-<赛题号>`，PR 标题设为 `[2026秋季][<赛题号>] determine123`（*核实前不使用示例编号 `T2-2-1` 创建正式 PR*）  
-> **交付阶段定位**：**期中初版 PR（Midterm Initial PR）**——聚焦核心 `Tensor` 元数据模型、零拷贝 View/Transpose/Slice、非连续算子安全保护、CUDA 算子级 `CUBLAS_OP_T` 优化与 PyTorch 2.10.0 黄金对拍；官网飞书详规中的 `Expand` 梯度累加、Feedback 诊断回退接口与 `run_models_and_profile.bash` 端到端模型验证作为下一阶段核心交付（详见第 4 节）。  
+> **正式 Fork 分支**：`determine123/InfiniTrain` @ `2026-fall-determine123-T2-2-1`（正式 PR #289 的源分支）
+>
+> **赛题编号**：`T2-2-1`（以选手官网“我的赛题”报名记录为准）
+>
+> **交付阶段定位**：期中阶段 PR；已包含 Tensor 元数据、零拷贝 View/Transpose/Slice、非连续算子保护、CUDA 算子级 `CUBLAS_OP_T`、`Expand`/梯度归约与 `StridedFeedback` 初版。模型级训练 Loss/TPS/显存及搬运 kernel 次数验证仍待完成，不声称端到端训练加速。
 > **仓库隔离声明**：本 PR 与九齿开发赛道 `InfiniTensor/InfiniOps#1064` 完全隔离，互不改动。
 
 ---
@@ -39,9 +41,9 @@
 
 | 能力类别 | 已对齐 PyTorch 2.10.0 行为 | 当前期中初版 PR 暂未覆盖 / 后续计划 |
 |---|---|---|
-| 元数据与零拷贝视图 | `Strides()`、`StorageOffset()`、`IsContiguous()`、`View()`（含局部连续合并）、`Reshape()`、`Transpose()`（2D/3D/4D/负维/链式）、`Slice()`（正步长） | `Expand`（`stride=0` 广播视图）与 `Expand` 反向梯度归约累加（计划下一阶段实现） |
+| 元数据与零拷贝视图 | `Strides()`、`StorageOffset()`、`IsContiguous()`、`View()`（含局部连续合并）、`Reshape()`、`Transpose()`、`Slice()`（正步长）、`Expand`（`stride=0` 广播视图与反向梯度归约） | 共享 Storage 的优化器多步更新（Adam/SGD）仍需额外端到端测试 |
 | 异常与边界契约 | 非法非连续 `View` 抛 `std::runtime_error`；负步长 `Slice` 抛 `std::invalid_argument`；越界 `Slice`/`Transpose`/strided 构造抛 `std::out_of_range` | 负步长切片（与 PyTorch 一致显式报错）；`torch.flip` 未在 InfiniTrain 暴露故黄金矩阵跳过该项 |
-| 非连续算子直通 | CUDA `Matmul`（前向 + 双反向）对 BLAS 兼容转置输入直传 `CUBLAS_OP_T`；其余算子通过 `EnsureContiguous` 安全兜底 | Feedback 回退与诊断计数接口；非连续 `Elementwise` 融合直读核（避免兜底拷贝） |
+| 非连续算子直通 | CUDA `Matmul` 对 BLAS 兼容转置输入直传 `CUBLAS_OP_T`；`StridedFeedback` 提供统一回退开关与计数，并已接入 CUDA Matmul、CPU Elementwise | Feedback 尚未覆盖所有非连续算子入口；非连续 `Elementwise` 融合直读核仍未实现 |
 | 端到端模型验证 | 新增 3 步多头注意力（MHA）前反向闭环单测（CPU 已通过） | `run_models_and_profile.bash` + `test_config`（如 Llama-3.2-1B BF16）端到端训练 Loss/TPS 对比与 `mcTracer`/`nsys` Profile（计划下一阶段补齐） |
 
 ---
@@ -74,12 +76,13 @@
 
 | 测试套件 | 运行平台 | 验证 Commit | 通过 / 跳过 | 备注与跳过项说明 |
 |---|---|---|---:|---|
-| `ctest -L cpu` 全量 | CPU（无卡） | `9e50744` | **315 / 315 PASS**（18 Skipped） | 18 项为框架标注的纯加速卡用例；含 `SliceForward`、`RotaryEmbedding`、`test_context_parallel` |
-| `CPU/ViewStrideTranspose*`（含 3 步 MHA 闭环 + PyTorch 黄金对拍） | CPU（无卡） | `711eb2b` | **8 / 8 PASS**（1 Skipped） | 跳过 `ViewStrideTransposeBench`（需 `INFINI_TRAIN_RUN_BENCH=1`）；PyTorch 20 组黄金矩阵中跳过 `neg_stride_flip_2d`（无 `torch.flip`），其余 **19 / 19 组**前向/反向/元数据全部一致 |
+| `ctest -L cpu` 全量 | CPU（GitHub Fork Actions） | `7f82bbf` | **321 / 321 PASS** | Fork 自检工作流 `CPU Verify (train1)` run `48216084031`；不是上游 PR 工作流结果 |
+| `CPU/ViewStrideTranspose*`（含 MHA、Expand 和 Feedback 测试） | CPU（GitHub Fork Actions） | `7f82bbf` | **8 / 8 PASS** | PyTorch 黄金矩阵 20 组中 `neg_stride_flip_2d` 因无 `torch.flip` API 明确跳过，其余 **19 / 19 组**前向/反向/元数据对照通过 |
 | `CUDA/ViewStrideTranspose*`（PyTorch 黄金对拍） | BI-V150 (`ivcore11`) | `0f192f8` | **7 / 7 PASS**（1 Skipped） | 冷启单独运行 `28 ms`（预热后 `6 ms`）；**19 / 19 组**黄金用例全绿；*注：`711eb2b` 新增的 MHA 闭环测试与 `4f44dd0` 的 2 处头文件清理尚未在 BI-V150 CUDA 上重跑复验* |
 | `test_tensor_cuda` 全量 | BI-V150 (`ivcore11`) | `0f192f8` | **26 / 26 PASS**（2 Skipped） | 跳过单卡多设备拷贝 `CopiesAcrossAcceleratorDevices` 与 `ViewStrideTransposeBench` |
 | `test_autograd_cuda` (`*Transform*:*Matmul*:*Slice*`) | BI-V150 (`ivcore11`) | `0f192f8` | **20 / 20 PASS**（0 Skipped） | `29 ms`，覆盖 Transform/Slice/Matmul 前反向回归 |
-| `clang-format-16 --dry-run --Werror` | Linux CPU | `711eb2b` | **28 / 28 PASS** | 覆盖全部 27 个改动 C++/CUDA 文件；`4f44dd0` 仅调整 2 个测试文件的字母序 `#include` 行，待 CI 开启后自动重验 |
+| Fork GitHub Actions：Format / IWYU / clang-tidy | Linux CPU | `7f82bbf` | **3 / 3 PASS** | Runs `48216089937` / `48216089840` / `48216089641`。上游 PR #289 对应工作流仍为 `action_required`，尚未实际运行 |
+| `clang-format-16 --dry-run --Werror` | Linux CPU | `711eb2b` | **28 / 28 PASS** | 覆盖当时的 27 个改动 C++/CUDA 文件；最新头文件修整另由 `7f82bbf` Fork Format Check 覆盖 |
 
 ### 3.3 BI-V150 **算子级微基准** A/B Profile（非模型级端到端收益）
 > **严格口径声明**：下表均为单算子微基准（`test_view_stride_transpose_bench.cc`，30 次迭代 + 5 次 warmup，同二进制切换 `INFINI_TRAIN_DISABLE_ZERO_COPY_MATMUL=1` vs `0`）在 BI-V150（`0f192f8`）上的**算子级实测数据**，**不代表端到端大模型训练吞吐收益**；端到端模型级收益待下一阶段以 `run_models_and_profile.bash`（Llama-3.2-1B BF16）实测后单独报告。
@@ -95,11 +98,11 @@
 ---
 
 ## 四、期中后至最终验收的后续计划（Roadmap）
-详见随附的 [ACCEPTANCE_CHECKLIST_InfiniTrain.md](./ACCEPTANCE_CHECKLIST_InfiniTrain.md)，下一阶段将在 Reviewer 意见基础上依次补齐：
-1. **`Expand` 零拷贝视图与反向梯度累加**：支持 `stride=0` 广播视图及反向沿广播维 `Sum` 归约累加，与 PyTorch 对拍；
-2. **Feedback 诊断与回退接口**：提供统一开关（可回退原连续拷贝路径）与非连续命中/回退原因统计输出；
-3. **统一 Runner 端到端模型验证与 Profile**：使用 `test_config` 与 `run_models_and_profile.bash`（配合 `COMPARE_LOG_DIR`）完成 Llama-3.2-1B BF16 等多配置 Loss/TPS/显存峰值对比及 `mcTracer`/`nsys` 搬运 Kernel 调用次数分析（目标减少 90%+）；
-4. **最终提交前在目标 GPU 上复验最新 HEAD**（含 `MultiHeadAttentionTrainingStepLoop` 与 `4f44dd0` 之后的所有新增测试）并附平台运行截图。
+详见 [ACCEPTANCE_CHECKLIST_InfiniTrain.md](./ACCEPTANCE_CHECKLIST_InfiniTrain.md)。下一阶段待补：
+1. 共享 Storage + Adam/SGD 多步更新的梯度与参数对拍；
+2. 按官方 `test_config` / `run_models_and_profile.bash` 运行 Llama-3.2-1B BF16，报告 Loss、TPS 与峰值显存；
+3. 用 `nsys` / `mcTracer` 对比 Slice/Transpose/Contiguous 数据搬运 kernel 调用次数；
+4. 在目标 GPU 上复验当前正式 PR HEAD 的新增 `Expand`、`StridedFeedback` 与 MHA 测试。当前 BI-V150 结果来自较早 commit `0f192f8`，不能代表最新 PR HEAD 的设备端验证。
 
 ---
 
