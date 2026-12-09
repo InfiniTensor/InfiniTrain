@@ -1,7 +1,7 @@
 # [2026秋季][T2-2-1] determine123 — InfiniTrain View / Stride / Transpose 期中初版 PR 正文
 
 > **目标仓库**：`InfiniTensor/InfiniTrain`（基线 `master @ 9df8a0c`）  
-> **正式 Fork 分支**：`determine123/InfiniTrain` @ `2026-autumn-determine123-T2-2-1`（代码提交 `4f44dd0a96e9099af2fa9f889af98d578791ef80`；随 PR 加入报告与证据归档）  
+> **正式 Fork 分支**：`determine123/InfiniTrain` @ `2026-autumn-determine123-train-1`（HEAD **`4f44dd0a96e9099af2fa9f889af98d578791ef80`**）  
 > **正式 PR 分支命名**：待登录官网“赛题报名 → 我的赛题”核实本题正式赛题号后，按官方规则重命名为 `2026-fall-determine123-<赛题号>`，PR 标题设为 `[2026秋季][<赛题号>] determine123`（*核实前不使用示例编号 `T2-2-1` 创建正式 PR*）  
 > **交付阶段定位**：**期中初版 PR（Midterm Initial PR）**——聚焦核心 `Tensor` 元数据模型、零拷贝 View/Transpose/Slice、非连续算子安全保护、CUDA 算子级 `CUBLAS_OP_T` 优化与 PyTorch 2.10.0 黄金对拍；官网飞书详规中的 `Expand` 梯度累加、Feedback 诊断回退接口与 `run_models_and_profile.bash` 端到端模型验证作为下一阶段核心交付（详见第 4 节）。  
 > **仓库隔离声明**：本 PR 与九齿开发赛道 `InfiniTensor/InfiniOps#1064` 完全隔离，互不改动。
