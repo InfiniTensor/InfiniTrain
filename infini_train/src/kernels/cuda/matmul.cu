@@ -32,8 +32,8 @@ bool DisableZeroCopyMatmul() {
   }();
   // Unified Feedback: global one-click fallback supersedes the operator-local
   // switch so reviewers can force the original contiguous path at runtime.
-  return kDisabled || infini_train::utils::StridedFeedback::Instance()
-                          .ShouldForceFallback();
+  return kDisabled ||
+         infini_train::utils::StridedFeedback::Instance().ShouldForceFallback();
 }
 
 std::shared_ptr<Tensor> EnsureContiguous(const std::shared_ptr<Tensor> &t) {
@@ -105,8 +105,8 @@ BlasMatrixView PrepareBlasMatrix(const std::shared_ptr<Tensor> &t, int64_t bs,
   }
 
   if (can_direct) {
-    infini_train::utils::StridedFeedback::Instance().RecordHit(
-        "Matmul", dims, strides);
+    infini_train::utils::StridedFeedback::Instance().RecordHit("Matmul", dims,
+                                                               strides);
     // If is_row_major: M_col == X^T -> need N for X^T, T for X
     // If !is_row_major: M_col == X  -> need T for X^T, N for X
     const bool need_op_t = (is_row_major != want_transpose_of_X);

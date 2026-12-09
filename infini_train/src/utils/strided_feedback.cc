@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <sstream>
+#include <utility>
 
 namespace infini_train {
 namespace utils {
@@ -43,8 +44,8 @@ void StridedFeedback::LoadEnv() {
   const char *fb = std::getenv("INFINI_TRAIN_FORCE_CONTIGUOUS_FALLBACK");
   force_fallback_ = (fb != nullptr && std::string(fb) == "1");
   const char *log = std::getenv("INFINI_TRAIN_STRIDED_FEEDBACK_LOG");
-  log_enabled_ =
-      (log != nullptr && (std::string(log) == "1" || std::string(log) == "summary"));
+  log_enabled_ = (log != nullptr &&
+                  (std::string(log) == "1" || std::string(log) == "summary"));
 }
 
 bool StridedFeedback::ShouldForceFallback() const { return force_fallback_; }
@@ -116,8 +117,8 @@ void StridedFeedback::ResetForTest() {
   LoadEnv();
 }
 
-const std::unordered_map<std::string, StridedFeedback::Counter>
-    &StridedFeedback::Counters() const {
+const std::unordered_map<std::string, StridedFeedback::Counter> &
+StridedFeedback::Counters() const {
   return counters_;
 }
 

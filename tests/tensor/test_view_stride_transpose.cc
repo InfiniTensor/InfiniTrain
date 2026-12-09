@@ -1,8 +1,12 @@
 #include <stdint.h>
 
+#include <atomic>
+#include <exception>
 #include <memory>
 #include <numeric>
 #include <stdexcept>
+#include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "gtest/gtest.h"
@@ -180,9 +184,8 @@ TEST_P(ViewStrideTransposeTest, ExpandZeroCopyAndGradientAccumulation) {
 
   // Backward: sum grad over broadcast dim -> grad_a = row0 + row1
   std::vector<float> go = {1, 2, 3, 10, 20, 30};
-  auto grad_out =
-      std::make_shared<Tensor>(go.data(), std::vector<int64_t>{2, 3},
-                               DataType::kFLOAT32, GetDevice());
+  auto grad_out = std::make_shared<Tensor>(
+      go.data(), std::vector<int64_t>{2, 3}, DataType::kFLOAT32, GetDevice());
   ab->Backward(grad_out);
   ASSERT_NE(a->grad(), nullptr);
   test::ExpectTensorNear(a->grad()->Contiguous(), {11, 22, 33}, 1e-5f);
@@ -221,9 +224,8 @@ TEST_P(ViewStrideTransposeTest, ExpandZeroCopyAndGradientAccumulation) {
   // [1,2,3,4] @ w = [4,5], repeated over 3 rows
   test::ExpectTensorNear(prod, {4, 5, 4, 5, 4, 5}, 1e-5f);
   std::vector<float> go3(6, 1.0f);
-  auto grad_out3 =
-      std::make_shared<Tensor>(go3.data(), std::vector<int64_t>{3, 2},
-                               DataType::kFLOAT32, GetDevice());
+  auto grad_out3 = std::make_shared<Tensor>(
+      go3.data(), std::vector<int64_t>{3, 2}, DataType::kFLOAT32, GetDevice());
   prod->Backward(grad_out3);
   ASSERT_NE(m->grad(), nullptr);
   // grad_me per row = [1,1] @ w^T = [1,1,2,0]; summed over 3 rows

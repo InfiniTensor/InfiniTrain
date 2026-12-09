@@ -12,6 +12,7 @@
 #include <numeric>
 #include <sstream>
 #include <stdexcept>
+#include <string>
 #include <unordered_map>
 
 #include "Eigen/Dense"
@@ -768,13 +769,18 @@ std::shared_ptr<Tensor> Tensor::Transpose(int dim0, int dim1) {
 }
 
 std::shared_ptr<Tensor> Tensor::Expand(const std::vector<int64_t> &dims) {
-  CHECK_GE(dims.size(), dims_.size())
-      << "Expand cannot reduce the number of dimensions";
+  if (dims.size() < dims_.size()) {
+    throw std::invalid_argument(
+        "Expand cannot reduce the number of dimensions");
+  }
   const size_t lead = dims.size() - dims_.size();
   for (size_t i = 0; i < dims_.size(); ++i) {
-    CHECK(dims_[i] == dims[lead + i] || dims_[i] == 1)
-        << "Expand dim mismatch at axis " << i << ": input " << dims_[i]
-        << " cannot expand to " << dims[lead + i];
+    if (dims_[i] != dims[lead + i] && dims_[i] != 1) {
+      throw std::invalid_argument(
+          "Expand dim mismatch at axis " + std::to_string(i) + ": input " +
+          std::to_string(dims_[i]) + " cannot expand to " +
+          std::to_string(dims[lead + i]));
+    }
   }
   return std::make_shared<autograd::Expand>(dims)->Apply(
       {shared_from_this()})[0];

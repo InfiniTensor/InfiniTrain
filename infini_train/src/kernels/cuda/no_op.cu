@@ -129,7 +129,7 @@ struct ExpandBwdMeta {
   int64_t out_dims[kMaxExpandDims];
   int64_t out_strides[kMaxExpandDims];  // contiguous strides of grad_output
   int64_t in_dims[kMaxExpandDims];
-  int64_t in_strides[kMaxExpandDims];   // contiguous strides of grad_input
+  int64_t in_strides[kMaxExpandDims];  // contiguous strides of grad_input
   int out_rank;
   int in_rank;
   int lead;
@@ -140,8 +140,8 @@ __global__ void ExpandBackwardKernel(const T *__restrict__ src,
                                      T *__restrict__ dst, int64_t in_numel,
                                      int64_t broadcast_factor,
                                      ExpandBwdMeta meta) {
-  const int64_t in_linear = static_cast<int64_t>(blockIdx.x) * blockDim.x +
-                            threadIdx.x;
+  const int64_t in_linear =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (in_linear >= in_numel) {
     return;
   }
@@ -234,8 +234,8 @@ std::shared_ptr<Tensor> ExpandBackward(
   if (elem_size == 4) {
     ExpandBackwardKernel<float><<<blocks, kThreads, 0, cuda_stream>>>(
         static_cast<const float *>(contig->DataPtr()),
-        static_cast<float *>(grad_input->DataPtr()), in_numel,
-        broadcast_factor, meta);
+        static_cast<float *>(grad_input->DataPtr()), in_numel, broadcast_factor,
+        meta);
   } else if (elem_size == 8) {
     ExpandBackwardKernel<double><<<blocks, kThreads, 0, cuda_stream>>>(
         static_cast<const double *>(contig->DataPtr()),

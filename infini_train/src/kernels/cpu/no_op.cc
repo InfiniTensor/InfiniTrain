@@ -5,6 +5,7 @@
 #include <memory>
 #include <numeric>
 #include <optional>
+#include <ostream>
 #include <stdexcept>
 #include <unordered_map>
 #include <vector>
@@ -14,6 +15,7 @@
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/scalar.h"
 #include "infini_train/include/tensor.h"
 
 namespace infini_train::kernels::cpu {
@@ -98,8 +100,7 @@ std::shared_ptr<Tensor> ExpandBackward(
       return output;
     }
     const size_t elem_size = kDataTypeToSize.at(grad_output->Dtype());
-    const auto *in_bytes =
-        static_cast<const uint8_t *>(grad_output->DataPtr());
+    const auto *in_bytes = static_cast<const uint8_t *>(grad_output->DataPtr());
     auto *out_bytes = static_cast<uint8_t *>(output->DataPtr());
     const auto out_strides = Tensor::ComputeContiguousStrides(dims);
     const size_t ndim = dims.size();
@@ -118,9 +119,8 @@ std::shared_ptr<Tensor> ExpandBackward(
     return output;
   }();
 
-  auto grad_input =
-      std::make_shared<Tensor>(input_dims, grad_output->Dtype(),
-                               grad_output->GetDevice());
+  auto grad_input = std::make_shared<Tensor>(input_dims, grad_output->Dtype(),
+                                             grad_output->GetDevice());
   grad_input->Fill(Scalar(0.0f));
 
   const size_t elem_size = kDataTypeToSize.at(grad_output->Dtype());
@@ -148,9 +148,8 @@ std::shared_ptr<Tensor> ExpandBackward(
     int64_t rem = in_linear;
     std::vector<int64_t> in_coord(in_rank);
     for (size_t i = 0; i < in_rank; ++i) {
-      in_coord[i] = (in_contig_strides[i] > 0)
-                        ? (rem / in_contig_strides[i])
-                        : 0;
+      in_coord[i] =
+          (in_contig_strides[i] > 0) ? (rem / in_contig_strides[i]) : 0;
       rem = (in_contig_strides[i] > 0) ? (rem % in_contig_strides[i]) : 0;
     }
 
