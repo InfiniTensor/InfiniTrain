@@ -78,9 +78,9 @@
 |---|---|---|---:|---|
 | `ctest -L cpu` 全量 | CPU（GitHub Fork Actions） | `2ab2225` | **322 / 322 PASS** | Fork 工作流 `CPU Verify (train1)` run `48233142801`（含新增 `SharedStorageAndExpandOptimizerUpdate` SGD/Adam 多步更新）；不是上游 PR 工作流结果 |
 | `CPU/ViewStrideTranspose*`（含 MHA、Expand、Feedback、SGD/Adam） | CPU（GitHub Fork Actions） | `2ab2225` | **9 / 9 PASS** | PyTorch 黄金矩阵 20 组中 `neg_stride_flip_2d` 因无 `torch.flip` API 明确跳过，其余 **19 / 19 组**前向/反向/元数据对照通过 |
-| `CUDA/ViewStrideTranspose*`（全套 CUDA 黄金对拍 + Expand + MHA + SGD/Adam） | BI-V150 (`ivcore11`) | `2ab2225` | **11 PASS / 1 Skipped** | `35 ms`；**9 / 9** 功能测试 + **2 / 2** 黄金套件全通过，`Bench` 跳过；`evidence/logs/gtest_cuda_vst_2ab2225.log` |
-| `test_tensor_cuda` 全量 | BI-V150 (`ivcore11`) | `2ab2225` | **30 PASS / 2 Skipped** | `35 ms`；跳过单卡多设备 `CopiesAcrossAcceleratorDevices` 与 `Bench`；`evidence/logs/gtest_cuda_all_tensor_2ab2225.log` |
-| `test_autograd_cuda` (`*Transform*:*Matmul*:*Slice*`) | BI-V150 (`ivcore11`) | `2ab2225` | **20 / 20 PASS** | `29 ms`，覆盖 Transform/Slice/Matmul 前反向回归；`evidence/logs/gtest_autograd_cuda_2ab2225.log` |
+| `CUDA/ViewStrideTranspose*`（全套 CUDA 黄金对拍 + Expand + MHA + SGD/Adam） | BI-V150 (`ivcore11`) | `2ab2225` | **11 PASS / 1 Skipped** | `35 ms`；**9 / 9** 功能测试 + **2 / 2** 黄金套件全通过，`Bench` 跳过；`evidence/logs/2ab2225/gtest_cuda_vst_2ab2225.log` |
+| `test_tensor_cuda` 全量 | BI-V150 (`ivcore11`) | `2ab2225` | **30 PASS / 2 Skipped** | `35 ms`；跳过单卡多设备 `CopiesAcrossAcceleratorDevices` 与 `Bench`；`evidence/logs/2ab2225/gtest_cuda_all_tensor_2ab2225.log` |
+| `test_autograd_cuda` (`*Transform*:*Matmul*:*Slice*`) | BI-V150 (`ivcore11`) | `2ab2225` | **20 / 20 PASS** | `29 ms`，覆盖 Transform/Slice/Matmul 前反向回归；`evidence/logs/2ab2225/gtest_autograd_cuda_2ab2225.log` |
 | Fork GitHub Actions：Format / IWYU / clang-tidy | Linux CPU | `7e2b94e` | **3 / 3 PASS** | `Check Code Format` (27s) / `IWYU` (3m28s) / `clang-tidy` (3m44s) 均通过（runs `48222655127/062/092`） |
 
 ### 3.3 BI-V150 **算子级微基准** A/B Profile（`INFINI_TRAIN_DISABLE_ZERO_COPY_MATMUL=1` vs `0`）
@@ -94,7 +94,7 @@
 | 64 MiB `Transpose(0,1)` vs `Contiguous()` | 1.467 ms (91.5 GB/s) | **0.00285 ms (2.85 µs)** | **514×** | — | 64 MiB → **0 B** |
 
 ### 3.4 BI-V150 **端到端 Transformer 训练** A/B 实测（GPT-2 `d12` 124M，HEAD `2ab2225`）
-> **严格实验条件说明**：同二进制 `build_cuda/gpt2 --model=d12 --device=cuda --batch_size=8 --sequence_length=128 --total_batch_size=1024 --num_iteration=10`，确定性合成 token 序列（`ntok=65536`），在 BI-V150 (`ivcore11`) 上同机连续对比 `INFINI_TRAIN_FORCE_CONTIGUOUS_FALLBACK=1`（强制全路径连续化回退基线）与 `=0`（默认零拷贝优化）；原始日志均归档于 `evidence/logs/gpt2_e2e_*.log`。
+> **严格实验条件说明**：同二进制 `build_cuda/gpt2 --model=d12 --device=cuda --batch_size=8 --sequence_length=128 --total_batch_size=1024 --num_iteration=10`，确定性合成 token 序列（`ntok=65536`），在 BI-V150 (`ivcore11`) 上同机连续对比 `INFINI_TRAIN_FORCE_CONTIGUOUS_FALLBACK=1`（强制全路径连续化回退基线）与 `=0`（默认零拷贝优化）；原始日志均归档于 `evidence/logs/2ab2225/gpt2_e2e_*.log`。
 
 | 精度与配置 | 平均单步耗时（全部 10 步 / 稳态 2–10 步） | 稳态吞吐 (tok/s) | 峰值显存 (`peak used` / `reserved`) | Loss 数值一致性 | `StridedFeedback` 数据搬运回退消减 |
 |---|---|---:|---:|---:|---|
