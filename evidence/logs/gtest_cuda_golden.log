@@ -1,0 +1,37 @@
+Note: Google Test filter = CUDA/ViewStrideTranspose*
+[==========] Running 8 tests from 3 test suites.
+[----------] Global test environment set-up.
+[----------] 5 tests from CUDA/ViewStrideTransposeTest
+[ RUN      ] CUDA/ViewStrideTransposeTest.ContiguousAndNonContiguousMetadata/0
+[       OK ] CUDA/ViewStrideTransposeTest.ContiguousAndNonContiguousMetadata/0 (20 ms)
+[ RUN      ] CUDA/ViewStrideTransposeTest.Transpose2D3D4DAndNegativeDims/0
+[       OK ] CUDA/ViewStrideTransposeTest.Transpose2D3D4DAndNegativeDims/0 (0 ms)
+[ RUN      ] CUDA/ViewStrideTransposeTest.ViewReshapeAndInvalidViewError/0
+[       OK ] CUDA/ViewStrideTransposeTest.ViewReshapeAndInvalidViewError/0 (0 ms)
+[ RUN      ] CUDA/ViewStrideTransposeTest.ZeroCopySliceStorageOffsetAndErrors/0
+[       OK ] CUDA/ViewStrideTransposeTest.ZeroCopySliceStorageOffsetAndErrors/0 (0 ms)
+[ RUN      ] CUDA/ViewStrideTransposeTest.TransposeViewMatmulForwardBackward/0
+[       OK ] CUDA/ViewStrideTransposeTest.TransposeViewMatmulForwardBackward/0 (4 ms)
+[----------] 5 tests from CUDA/ViewStrideTransposeTest (25 ms total)
+
+[----------] 1 test from CUDA/ViewStrideTransposeBench
+[ RUN      ] CUDA/ViewStrideTransposeBench.ProfileTransposeMatmulAndContiguous/0
+/data/work/train1_stage1/InfiniTrain/tests/tensor/test_view_stride_transpose_bench.cc:73: Skipped
+Set INFINI_TRAIN_RUN_BENCH=1 to run performance profile.
+
+[  SKIPPED ] CUDA/ViewStrideTransposeBench.ProfileTransposeMatmulAndContiguous/0 (0 ms)
+[----------] 1 test from CUDA/ViewStrideTransposeBench (0 ms total)
+
+[----------] 2 tests from CUDA/ViewStrideTransposeGoldenTest
+[ RUN      ] CUDA/ViewStrideTransposeGoldenTest.UnaryForwardBackwardParityVsPyTorch/0
+[       OK ] CUDA/ViewStrideTransposeGoldenTest.UnaryForwardBackwardParityVsPyTorch/0 (1 ms)
+[ RUN      ] CUDA/ViewStrideTransposeGoldenTest.MatmulForwardBackwardParityVsPyTorch/0
+[       OK ] CUDA/ViewStrideTransposeGoldenTest.MatmulForwardBackwardParityVsPyTorch/0 (1 ms)
+[----------] 2 tests from CUDA/ViewStrideTransposeGoldenTest (3 ms total)
+
+[----------] Global test environment tear-down
+[==========] 8 tests from 3 test suites ran. (28 ms total)
+[  PASSED  ] 7 tests.
+[  SKIPPED ] 1 test, listed below:
+[  SKIPPED ] CUDA/ViewStrideTransposeBench.ProfileTransposeMatmulAndContiguous/0
+
