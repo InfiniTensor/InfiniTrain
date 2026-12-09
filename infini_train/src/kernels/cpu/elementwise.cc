@@ -98,11 +98,14 @@ std::shared_ptr<Tensor> BinaryForward(
 }
 
 std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> BinaryBackward(
-    const std::shared_ptr<Tensor> &grad_output,
-    const std::shared_ptr<Tensor> &a, const std::shared_ptr<Tensor> &b,
+    const std::shared_ptr<Tensor> &grad_output_in,
+    const std::shared_ptr<Tensor> &a_in, const std::shared_ptr<Tensor> &b_in,
     const std::vector<int64_t> &a_dims, const std::vector<int64_t> &b_dims,
     std::function<float(float, float)> fn_a,
     std::function<float(float, float)> fn_b) {
+  auto grad_output = EnsureContiguous(grad_output_in);
+  auto a = EnsureContiguous(a_in);
+  auto b = EnsureContiguous(b_in);
   // Currently a and b should have the same data type and only one-way
   // broadcasting from b to a is assumed by default
   CHECK(a_dims.size() >= b_dims.size());

@@ -12,6 +12,7 @@
 
 #include "gtest/gtest.h"
 
+#include "infini_train/include/autograd/grad_mode.h"
 #include "infini_train/include/autograd/linear.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
@@ -32,6 +33,7 @@ void ExpectTensorsClose(const std::shared_ptr<Tensor> &lhs,
   ASSERT_NE(lhs, nullptr);
   ASSERT_NE(rhs, nullptr);
   ASSERT_EQ(lhs->NumElements(), rhs->NumElements());
+  autograd::NoGradGuard no_grad;
   auto lhs_cpu = lhs->Contiguous()->To(Device());
   auto rhs_cpu = rhs->Contiguous()->To(Device());
   const auto *lp = static_cast<const float *>(lhs_cpu.DataPtr());
@@ -820,15 +822,15 @@ TEST_P(ViewStrideTransposeTest,
   ExpectTensorsClose(k_rep, k_rep_ref, 1e-5f);
 
   // Softmax, Mean, and MaskedFill on non-contiguous transposed tensor.
-  auto k_fwd_src = std::make_shared<Tensor>(vals.data(), Dims{B, T, KV, D},
-                                            f32, dev);
+  auto k_fwd_src = make_t(vals, {B, T, KV, D});
   auto k_fwd = k_fwd_src->Transpose(1, 2);
+  auto k_fwd_ref = k_fwd->Contiguous();
   auto sm = nn::function::Softmax(k_fwd, -1);
-  auto sm_ref = nn::function::Softmax(k_t_ref, -1);
+  auto sm_ref = nn::function::Softmax(k_fwd_ref, -1);
   ExpectTensorsClose(sm, sm_ref, 1e-5f);
 
   auto m = k_fwd->Mean(-1, true);
-  auto m_ref = k_t_ref->Mean(-1, true);
+  auto m_ref = k_fwd_ref->Mean(-1, true);
   ExpectTensorsClose(m, m_ref, 1e-5f);
 
   std::vector<float> mk_vals(D * T, 0.0f);
@@ -839,7 +841,7 @@ TEST_P(ViewStrideTransposeTest,
                 ->Transpose(0, 1);
   ASSERT_FALSE(mk->IsContiguous());
   auto masked = k_fwd->MaskedFill(mk, -100.0f);
-  auto masked_ref = k_t_ref->MaskedFill(mk->Contiguous(), -100.0f);
+  auto masked_ref = k_fwd_ref->MaskedFill(mk->Contiguous(), -100.0f);
   ExpectTensorsClose(masked, masked_ref, 1e-5f);
 
   auto total = (k_rep->Transpose(0, 1) * 1.0f);
