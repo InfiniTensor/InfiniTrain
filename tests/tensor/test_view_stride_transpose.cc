@@ -9,6 +9,7 @@
 
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/tensor.h"
+#include "infini_train/include/utils/strided_feedback.h"
 
 #include "tests/common/test_utils.h"
 
@@ -164,6 +165,74 @@ TEST_P(ViewStrideTransposeTest, TransposeViewMatmulForwardBackward) {
                          {7.0f, 10.0f, 15.0f, 22.0f, 23.0f, 34.0f}, 1e-5f);
 }
 
+TEST_P(ViewStrideTransposeTest, ExpandZeroCopyAndGradientAccumulation) {
+  // 1) 2D broadcast: (1,3) -> (2,3), broadcast dim stride == 0, shared storage
+  std::vector<float> a_vals = {1.0f, 2.0f, 3.0f};
+  auto a = std::make_shared<Tensor>(a_vals.data(), std::vector<int64_t>{1, 3},
+                                    DataType::kFLOAT32, GetDevice());
+  a->RequiresGrad();
+  auto ab = a->Expand({2, 3});
+  EXPECT_EQ(ab->Dims(), (std::vector<int64_t>{2, 3}));
+  EXPECT_EQ(ab->Strides(), (std::vector<int64_t>{0, 1}));
+  EXPECT_EQ(ab->DataPtr(), a->DataPtr());  // zero-copy
+  EXPECT_FALSE(ab->IsContiguous());
+  test::ExpectTensorFloatEqual(ab->Contiguous(), {1, 2, 3, 1, 2, 3});
+
+  // Backward: sum grad over broadcast dim -> grad_a = row0 + row1
+  std::vector<float> go = {1, 2, 3, 10, 20, 30};
+  auto grad_out =
+      std::make_shared<Tensor>(go.data(), std::vector<int64_t>{2, 3},
+                               DataType::kFLOAT32, GetDevice());
+  ab->Backward(grad_out);
+  ASSERT_NE(a->grad(), nullptr);
+  test::ExpectTensorNear(a->grad()->Contiguous(), {11, 22, 33}, 1e-5f);
+
+  // 2) 3D + leading new dim: (3,1) -> (2,4,3)
+  std::vector<float> b_vals = {1, 2, 3, 4, 5, 6};
+  auto b = std::make_shared<Tensor>(b_vals.data(), std::vector<int64_t>{2, 3},
+                                    DataType::kFLOAT32, GetDevice());
+  b->RequiresGrad();
+  auto bb = b->Expand({2, 2, 3});  // leading new dim
+  EXPECT_EQ(bb->Dims(), (std::vector<int64_t>{2, 2, 3}));
+  EXPECT_EQ(bb->Strides(), (std::vector<int64_t>{0, 3, 1}));
+  EXPECT_EQ(bb->DataPtr(), b->DataPtr());
+  test::ExpectTensorFloatEqual(bb->Contiguous(),
+                               {1, 2, 3, 4, 5, 6, 1, 2, 3, 4, 5, 6});
+
+  std::vector<float> go2(12, 1.0f);
+  auto grad_out2 =
+      std::make_shared<Tensor>(go2.data(), std::vector<int64_t>{2, 2, 3},
+                               DataType::kFLOAT32, GetDevice());
+  bb->Backward(grad_out2);
+  ASSERT_NE(b->grad(), nullptr);
+  // Each of 6 elements received 2 contributions of 1.0
+  test::ExpectTensorNear(b->grad()->Contiguous(), {2, 2, 2, 2, 2, 2}, 1e-5f);
+
+  // 3) Expand -> Matmul: (1,4) -> (3,4) @ (4,2)
+  std::vector<float> m_vals = {1, 2, 3, 4};
+  std::vector<float> w_vals = {1, 0, 0, 1, 1, 1, 0, 0};
+  auto m = std::make_shared<Tensor>(m_vals.data(), std::vector<int64_t>{1, 4},
+                                    DataType::kFLOAT32, GetDevice());
+  auto w = std::make_shared<Tensor>(w_vals.data(), std::vector<int64_t>{4, 2},
+                                    DataType::kFLOAT32, GetDevice());
+  m->RequiresGrad();
+  auto me = m->Expand({3, 4});
+  auto prod = me->Matmul(w);
+  // [1,2,3,4] @ w = [4,5], repeated over 3 rows
+  test::ExpectTensorNear(prod, {4, 5, 4, 5, 4, 5}, 1e-5f);
+  std::vector<float> go3(6, 1.0f);
+  auto grad_out3 =
+      std::make_shared<Tensor>(go3.data(), std::vector<int64_t>{3, 2},
+                               DataType::kFLOAT32, GetDevice());
+  prod->Backward(grad_out3);
+  ASSERT_NE(m->grad(), nullptr);
+  // grad_me per row = [1,1] @ w^T = [1,1,2,0]; summed over 3 rows
+  test::ExpectTensorNear(m->grad()->Contiguous(), {3, 3, 6, 0}, 1e-5f);
+
+  // 4) Illegal broadcast must throw
+  EXPECT_THROW(b->Expand({2, 2}), std::exception);
+}
+
 TEST_P(ViewStrideTransposeTest, MultiHeadAttentionTrainingStepLoop) {
   // End-to-end 3-step training loop exercising zero-copy View -> Transpose ->
   // Q @ K^T -> Matmul(V) -> Transpose -> Reshape -> Backward -> Grad check.
@@ -227,6 +296,40 @@ TEST_P(ViewStrideTransposeTest, MultiHeadAttentionTrainingStepLoop) {
     EXPECT_EQ(k->grad()->Dims(), k->Dims());
     EXPECT_EQ(v->grad()->Dims(), v->Dims());
   }
+}
+
+TEST_P(ViewStrideTransposeTest, StridedFeedbackCountersAndFallbackSwitch) {
+  using infini_train::utils::StridedFeedback;
+  auto &fb = StridedFeedback::Instance();
+
+  fb.ResetForTest();
+  EXPECT_EQ(fb.TotalHits(), 0);
+  EXPECT_EQ(fb.TotalFallbacks(), 0);
+
+  std::vector<int64_t> dims = {2, 3};
+  std::vector<int64_t> strides = {3, 1};
+  fb.RecordHit("Matmul", dims, strides);
+  fb.RecordHit("Matmul", dims, strides);
+  fb.RecordFallback("Elementwise", "elementwise_non_contiguous", dims,
+                    std::vector<int64_t>{1, 1});
+
+  EXPECT_EQ(fb.TotalHits(), 2);
+  EXPECT_EQ(fb.TotalFallbacks(), 1);
+  const auto &counters = fb.Counters();
+  ASSERT_TRUE(counters.count("Matmul"));
+  EXPECT_EQ(counters.at("Matmul").hits.load(), 2);
+  ASSERT_TRUE(counters.count("Elementwise"));
+  EXPECT_EQ(counters.at("Elementwise").fallbacks.load(), 1);
+
+  // ShouldForceFallback reflects the environment (default off in CI).
+  // Only assert type-stability here; the exact value depends on env.
+  (void)fb.ShouldForceFallback();
+
+  // DumpSummary must be safe to call and idempotent.
+  fb.DumpSummary();
+  fb.DumpSummary();
+  fb.ResetForTest();
+  EXPECT_EQ(fb.TotalHits(), 0);
 }
 
 INFINI_TRAIN_REGISTER_TEST(ViewStrideTransposeTest);

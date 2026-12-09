@@ -155,6 +155,11 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   std::shared_ptr<Tensor> Gather(int dim, const std::shared_ptr<Tensor> &index);
 
   std::shared_ptr<Tensor> Transpose(int dim0, int dim1);
+  // Expand to `dims` via a zero-copy broadcast view (broadcast dims get
+  // stride == 0). Broadcast compatibility is validated from the trailing
+  // dimension: in_dim == out_dim || in_dim == 1, and leading new dims are
+  // allowed. Gradients are summed back over broadcast dims in Backward.
+  std::shared_ptr<Tensor> Expand(const std::vector<int64_t> &dims);
   std::shared_ptr<Tensor> Slice(const std::vector<int64_t> &starts,
                                 const std::vector<int64_t> &ends,
                                 const std::vector<int64_t> &steps);

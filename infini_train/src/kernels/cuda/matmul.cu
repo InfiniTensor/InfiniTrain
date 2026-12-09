@@ -10,6 +10,7 @@
 #include "infini_train/include/common/cuda/common_cuda.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
+#include "infini_train/include/utils/strided_feedback.h"
 
 #include "infini_train/src/kernels/cuda/common/gemm.cuh"
 
@@ -29,7 +30,10 @@ bool DisableZeroCopyMatmul() {
     const char *env = std::getenv("INFINI_TRAIN_DISABLE_ZERO_COPY_MATMUL");
     return env != nullptr && env[0] == '1';
   }();
-  return kDisabled;
+  // Unified Feedback: global one-click fallback supersedes the operator-local
+  // switch so reviewers can force the original contiguous path at runtime.
+  return kDisabled || infini_train::utils::StridedFeedback::Instance()
+                          .ShouldForceFallback();
 }
 
 std::shared_ptr<Tensor> EnsureContiguous(const std::shared_ptr<Tensor> &t) {
@@ -101,6 +105,8 @@ BlasMatrixView PrepareBlasMatrix(const std::shared_ptr<Tensor> &t, int64_t bs,
   }
 
   if (can_direct) {
+    infini_train::utils::StridedFeedback::Instance().RecordHit(
+        "Matmul", dims, strides);
     // If is_row_major: M_col == X^T -> need N for X^T, T for X
     // If !is_row_major: M_col == X  -> need T for X^T, N for X
     const bool need_op_t = (is_row_major != want_transpose_of_X);
@@ -115,6 +121,13 @@ BlasMatrixView PrepareBlasMatrix(const std::shared_ptr<Tensor> &t, int64_t bs,
   }
 
   // Fallback: materialize contiguous row-major copy (M_col == X^T, ld = cols).
+  const char *reason =
+      (std::getenv("INFINI_TRAIN_DISABLE_ZERO_COPY_MATMUL") != nullptr ||
+       infini_train::utils::StridedFeedback::Instance().ShouldForceFallback())
+          ? "forced_contiguous_fallback"
+          : "non_blas_batch_stride";
+  infini_train::utils::StridedFeedback::Instance().RecordFallback(
+      "Matmul", reason, dims, strides);
   auto c = EnsureContiguous(t);
   return BlasMatrixView{
       .owner = c,

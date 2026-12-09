@@ -767,6 +767,19 @@ std::shared_ptr<Tensor> Tensor::Transpose(int dim0, int dim1) {
       ->Apply({shared_from_this()})[0];
 }
 
+std::shared_ptr<Tensor> Tensor::Expand(const std::vector<int64_t> &dims) {
+  CHECK_GE(dims.size(), dims_.size())
+      << "Expand cannot reduce the number of dimensions";
+  const size_t lead = dims.size() - dims_.size();
+  for (size_t i = 0; i < dims_.size(); ++i) {
+    CHECK(dims_[i] == dims[lead + i] || dims_[i] == 1)
+        << "Expand dim mismatch at axis " << i << ": input " << dims_[i]
+        << " cannot expand to " << dims[lead + i];
+  }
+  return std::make_shared<autograd::Expand>(dims)->Apply(
+      {shared_from_this()})[0];
+}
+
 std::shared_ptr<Tensor> Tensor::MaskedFill(const std::shared_ptr<Tensor> &mask,
                                            float value) {
   return std::make_shared<autograd::Mask>(mask, value)

@@ -64,6 +64,32 @@ std::vector<std::shared_ptr<Tensor>> Transpose::Backward(
       {device, "TransposeBackward"}, grad_output, dim0_, dim1_)};
 }
 
+std::vector<std::shared_ptr<Tensor>> Expand::Forward(
+    const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
+  CHECK_EQ(input_tensors.size(), 1);
+  const auto &input = input_tensors[0];
+
+  auto device = input->GetDevice().type();
+  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+      {device, "ExpandForward"}, input, dims_)};
+}
+
+void Expand::SetupContext(
+    const std::vector<std::shared_ptr<Tensor>> &input_tensors,
+    const std::vector<std::shared_ptr<Tensor>> &) {
+  const auto &input = input_tensors[0];
+  input_dims_ = input->Dims();
+}
+
+std::vector<std::shared_ptr<Tensor>> Expand::Backward(
+    const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
+  const auto &grad_output = grad_outputs[0];
+
+  auto device = grad_output->GetDevice().type();
+  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+      {device, "ExpandBackward"}, grad_output, input_dims_)};
+}
+
 std::vector<std::shared_ptr<Tensor>> Mask::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);

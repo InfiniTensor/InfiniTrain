@@ -15,14 +15,20 @@
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
+#include "infini_train/include/utils/strided_feedback.h"
 
 namespace infini_train::kernels::cpu {
 namespace {
 
 std::shared_ptr<Tensor> EnsureContiguous(const std::shared_ptr<Tensor> &t) {
-  if (t == nullptr || t->IsContiguous()) {
+  if (t == nullptr) {
     return t;
   }
+  if (t->IsContiguous()) {
+    return t;
+  }
+  infini_train::utils::StridedFeedback::Instance().RecordFallback(
+      "Elementwise", "elementwise_non_contiguous", t->Dims(), t->Strides());
   return Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
       {t->GetDevice().type(), "ContiguousForward"}, t);
 }
