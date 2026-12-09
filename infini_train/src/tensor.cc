@@ -599,6 +599,24 @@ std::vector<std::shared_ptr<Tensor>> Tensor::Split(int split_size, int dim) {
       ->Apply({shared_from_this()});
 }
 
+std::vector<std::shared_ptr<Tensor>> Tensor::Chunk(int64_t chunks,
+                                                   int64_t dim) {
+  if (chunks <= 0) {
+    throw std::invalid_argument("Chunk: chunks must be > 0");
+  }
+  const int64_t ndim = static_cast<int64_t>(dims_.size());
+  const int64_t norm_dim = dim < 0 ? dim + ndim : dim;
+  if (norm_dim < 0 || norm_dim >= ndim) {
+    throw std::out_of_range("Chunk: dimension out of range");
+  }
+  const int64_t dim_size = dims_[norm_dim];
+  if (dim_size == 0) {
+    return {};
+  }
+  const int64_t split_size = (dim_size + chunks - 1) / chunks;
+  return Split(static_cast<int>(split_size), static_cast<int>(norm_dim));
+}
+
 std::shared_ptr<Tensor> Tensor::Gather(int dim,
                                        const std::shared_ptr<Tensor> &index) {
   CHECK(GetDevice() == index->GetDevice())
@@ -706,7 +724,7 @@ std::shared_ptr<Tensor> Tensor::Flatten(int64_t start, int64_t end) {
     }
   }
 
-  return Contiguous()->View(new_shape);
+  return Reshape(new_shape);
 }
 
 std::shared_ptr<Tensor> Tensor::Squeeze(int64_t dim) {
@@ -722,7 +740,7 @@ std::shared_ptr<Tensor> Tensor::Squeeze(int64_t dim) {
 
   new_shape.erase(new_shape.begin() + dim);
 
-  return Contiguous()->View(new_shape);
+  return Reshape(new_shape);
 }
 
 std::shared_ptr<Tensor> Tensor::Unsqueeze(int64_t dim) {
@@ -735,7 +753,7 @@ std::shared_ptr<Tensor> Tensor::Unsqueeze(int64_t dim) {
   std::vector<int64_t> new_shape = dims_;
   new_shape.insert(new_shape.begin() + dim, 1);
 
-  return Contiguous()->View(new_shape);
+  return Reshape(new_shape);
 }
 
 std::shared_ptr<Tensor> Tensor::Slice(const std::vector<int64_t> &starts,
@@ -766,6 +784,28 @@ std::shared_ptr<Tensor> Tensor::Slice(int64_t dim, int64_t start, int64_t end,
 std::shared_ptr<Tensor> Tensor::Transpose(int dim0, int dim1) {
   return std::make_shared<autograd::Transpose>(dim0, dim1)
       ->Apply({shared_from_this()})[0];
+}
+
+std::shared_ptr<Tensor> Tensor::Permute(const std::vector<int64_t> &dims) {
+  return std::make_shared<autograd::Permute>(dims)->Apply(
+      {shared_from_this()})[0];
+}
+
+std::shared_ptr<Tensor> Tensor::Narrow(int64_t dim, int64_t start,
+                                       int64_t length) {
+  const int64_t ndim = static_cast<int64_t>(dims_.size());
+  const int64_t norm_dim = dim < 0 ? dim + ndim : dim;
+  if (norm_dim < 0 || norm_dim >= ndim) {
+    throw std::out_of_range("Narrow: dimension out of range");
+  }
+  if (length < 0) {
+    throw std::invalid_argument("Narrow: length must be non-negative");
+  }
+  const int64_t dim_size = dims_[norm_dim];
+  if (start < 0 || start > dim_size || start + length > dim_size) {
+    throw std::out_of_range("Narrow: start + length exceeds dimension size");
+  }
+  return Slice(norm_dim, start, start + length, 1);
 }
 
 std::shared_ptr<Tensor> Tensor::Expand(const std::vector<int64_t> &dims) {

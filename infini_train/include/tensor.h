@@ -152,9 +152,12 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   std::shared_ptr<Tensor> Max(int64_t dim, bool keep_dim = false);
 
   std::vector<std::shared_ptr<Tensor>> Split(int split_size, int dim = 0);
+  std::vector<std::shared_ptr<Tensor>> Chunk(int64_t chunks, int64_t dim = 0);
   std::shared_ptr<Tensor> Gather(int dim, const std::shared_ptr<Tensor> &index);
 
   std::shared_ptr<Tensor> Transpose(int dim0, int dim1);
+  std::shared_ptr<Tensor> Permute(const std::vector<int64_t> &dims);
+  std::shared_ptr<Tensor> Narrow(int64_t dim, int64_t start, int64_t length);
   // Expand to `dims` via a zero-copy broadcast view (broadcast dims get
   // stride == 0). Broadcast compatibility is validated from the trailing
   // dimension: in_dim == out_dim || in_dim == 1, and leading new dims are

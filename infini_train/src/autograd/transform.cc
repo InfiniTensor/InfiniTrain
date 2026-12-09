@@ -64,6 +64,25 @@ std::vector<std::shared_ptr<Tensor>> Transpose::Backward(
       {device, "TransposeBackward"}, grad_output, dim0_, dim1_)};
 }
 
+std::vector<std::shared_ptr<Tensor>> Permute::Forward(
+    const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
+  CHECK_EQ(input_tensors.size(), 1);
+  const auto &input = input_tensors[0];
+
+  auto device = input->GetDevice().type();
+  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+      {device, "PermuteForward"}, input, dims_)};
+}
+
+std::vector<std::shared_ptr<Tensor>> Permute::Backward(
+    const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
+  const auto &grad_output = grad_outputs[0];
+
+  auto device = grad_output->GetDevice().type();
+  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+      {device, "PermuteBackward"}, grad_output, dims_)};
+}
+
 std::vector<std::shared_ptr<Tensor>> Expand::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);

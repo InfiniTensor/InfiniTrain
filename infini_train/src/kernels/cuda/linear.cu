@@ -1,22 +1,83 @@
+#include <algorithm>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <numeric>
+#include <string>
 #include <vector>
 
 #include <cub/block/block_reduce.cuh>
 #include <cublas_v2.h>
 
+#include "glog/logging.h"
+
 #include "infini_train/include/common/cuda/common_cuda.h"
 #include "infini_train/include/common/cuda/kernel_helper.cuh"
 #include "infini_train/include/core/runtime/device_guard.h"
+#include "infini_train/include/datatype.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
+#include "infini_train/include/utils/strided_feedback.h"
 
 #include "infini_train/src/core/runtime/cuda/cuda_dispatch.h"
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
+#include "infini_train/src/kernels/common/strided_helper.h"
 #include "infini_train/src/kernels/cuda/common/gemm.cuh"
 
 namespace infini_train::kernels::cuda {
+namespace {
+
+struct LinearBlasView {
+  std::shared_ptr<Tensor> owner;
+  const void *ptr = nullptr;
+  bool physical_transposed = false;
+  int ld = 1;
+};
+
+LinearBlasView PrepareLinearBlasMatrix(const std::shared_ptr<Tensor> &t,
+                                       int64_t rows, int64_t cols,
+                                       const std::string &op_name) {
+  if (t->IsContiguous()) {
+    return {t, t->DataPtr(), false, static_cast<int>(std::max<int64_t>(cols, 1))};
+  }
+  const auto &dims = t->Dims();
+  const auto &strides = t->Strides();
+  const size_t rank = dims.size();
+  const int64_t s_row = strides[rank - 2];
+  const int64_t s_col = strides[rank - 1];
+
+  bool outer_contiguous = true;
+  for (size_t d = 0; d + 2 < rank; ++d) {
+    if (dims[d] > 1 && strides[d] != dims[d + 1] * strides[d + 1]) {
+      outer_contiguous = false;
+      break;
+    }
+  }
+
+  const bool force_fallback = utils::StridedForceFallback();
+  if (!force_fallback && outer_contiguous) {
+    if (s_col == 1 && (rows <= 1 || s_row >= cols)) {
+      utils::StridedFeedback::Instance().RecordHit(op_name, dims, strides);
+      const int ld = static_cast<int>(
+          rows > 1 ? s_row : std::max<int64_t>(cols, 1));
+      return {t, t->DataPtr(), false, ld};
+    }
+    if (rank == 2 && s_row == 1 && (cols <= 1 || s_col >= rows)) {
+      utils::StridedFeedback::Instance().RecordHit(op_name, dims, strides);
+      const int ld = static_cast<int>(
+          cols > 1 ? s_col : std::max<int64_t>(rows, 1));
+      return {t, t->DataPtr(), true, ld};
+    }
+  }
+
+  auto contig = common::EnsureContiguousWithFeedback(
+      t, op_name,
+      force_fallback ? "force_contiguous_fallback" : "non_blas_linear_layout");
+  return {contig, contig->DataPtr(), false,
+          static_cast<int>(std::max<int64_t>(cols, 1))};
+}
+
+}  // namespace
 
 template <typename T>
 __global__ void BiasCopyKernel(T *output, const T *bias, int bs,
@@ -32,7 +93,7 @@ __global__ void BiasCopyKernel(T *output, const T *bias, int bs,
 std::shared_ptr<Tensor> LinearForward(const std::shared_ptr<Tensor> &input,
                                       const std::shared_ptr<Tensor> &weight,
                                       bool transpose,
-                                      const std::shared_ptr<Tensor> &bias) {
+                                      const std::shared_ptr<Tensor> &bias_in) {
   /*
       !transpose: output = input * weight + bias
       output[*, out_features] = input[*, in_features] * weight[in_features,
@@ -74,8 +135,10 @@ std::shared_ptr<Tensor> LinearForward(const std::shared_ptr<Tensor> &input,
               ->GetStream(device))
           ->cuda_stream();
 
-  const float beta = bias ? 1.0f : 0.0f;
-  if (bias) {
+  const float beta = bias_in ? 1.0f : 0.0f;
+  if (bias_in) {
+    auto bias = common::EnsureContiguousWithFeedback(
+        bias_in, "CudaLinearForward", "non_contiguous_bias");
     CHECK_EQ(bias->Dims().size(), 1);
     CHECK_EQ(bias->Dims()[0], out_features);
     int threads_per_block = 256;
@@ -94,51 +157,50 @@ std::shared_ptr<Tensor> LinearForward(const std::shared_ptr<Tensor> &input,
   // In the no-bias path, beta=0 makes cuBLAS fully overwrite output; no Fill is
   // needed.
 
+  const auto w_view = PrepareLinearBlasMatrix(
+      weight, weight_dims[0], weight_dims[1], "CudaLinearForward");
+  const bool eff_w_trans = (transpose != w_view.physical_transposed);
+
   // When bs==1 and fp32, use cublasSgemv (more efficient than GEMM for
   // matrix-vector). cublasSgemv does not support bf16, so bf16 falls through to
   // Gemm.
   if (bs == 1 && dtype == DataType::kFLOAT32) {
+    auto input_contig = common::EnsureContiguousWithFeedback(
+        input, "CudaLinearForward", "non_contiguous_sgemv_input");
     SgemvCuda(
         device,
         SgemvParams{
-            .trans = transpose ? GemmTranspose::kTranspose
-                               : GemmTranspose::kNoTranspose,
-            .m = static_cast<int>(transpose ? in_features : out_features),
-            .n = static_cast<int>(transpose ? out_features : in_features),
-            .A = static_cast<const float *>(weight->DataPtr()),
-            .lda = static_cast<int>(transpose ? in_features : out_features),
-            .x = static_cast<const float *>(input->DataPtr()),
+            .trans = eff_w_trans ? GemmTranspose::kTranspose
+                                 : GemmTranspose::kNoTranspose,
+            .m = static_cast<int>(w_view.physical_transposed ? weight_dims[0]
+                                                             : weight_dims[1]),
+            .n = static_cast<int>(w_view.physical_transposed ? weight_dims[1]
+                                                             : weight_dims[0]),
+            .A = static_cast<const float *>(w_view.ptr),
+            .lda = w_view.ld,
+            .x = static_cast<const float *>(input_contig->DataPtr()),
             .y = static_cast<float *>(output->DataPtr()),
             .alpha = 1.0f,
             .beta = beta,
         });
   } else {
-    // cuBLAS is colmun-major
-    // - if a is transposed:
-    // weight is [out_features, in_features] here
-    // output = input * weight.T --> output.T = weight * input.T
-    // C = output.T[out_features, bs]
-    // A = weight.T[in_features, out_features]
-    // B = input.T[in_features, bs]
-    //
-    // - if a is not transposed:
-    // output = input * weight --> output.T =  weight.T * input.T
-    // C = output.T[out_features, bs]
-    // A = weight.T[out_features, in_features]
-    // B = input.T[in_features, bs]
+    const auto in_view = PrepareLinearBlasMatrix(
+        input, bs, in_features, "CudaLinearForward");
     Dispatcher::Instance().Call<void>(
         {device.type(), "Gemm"}, device,
         GemmParams{
-            .trans_a = transpose ? GemmTranspose::kTranspose
-                                 : GemmTranspose::kNoTranspose,
-            .trans_b = GemmTranspose::kNoTranspose,
+            .trans_a = eff_w_trans ? GemmTranspose::kTranspose
+                                   : GemmTranspose::kNoTranspose,
+            .trans_b = in_view.physical_transposed
+                           ? GemmTranspose::kTranspose
+                           : GemmTranspose::kNoTranspose,
             .m = static_cast<int>(out_features),
             .n = static_cast<int>(bs),
             .k = static_cast<int>(in_features),
-            .A = weight->DataPtr(),
-            .lda = static_cast<int>(transpose ? in_features : out_features),
-            .B = input->DataPtr(),
-            .ldb = static_cast<int>(in_features),
+            .A = w_view.ptr,
+            .lda = w_view.ld,
+            .B = in_view.ptr,
+            .ldb = in_view.ld,
             .C = output->DataPtr(),
             .ldc = static_cast<int>(out_features),
             .alpha = 1.0f,
@@ -199,51 +261,53 @@ std::shared_ptr<Tensor> LinearBackwardInput(
   auto grad_input = std::make_shared<Tensor>(input_dims, output_dtype,
                                              grad_output->GetDevice());
 
+  const auto w_view = PrepareLinearBlasMatrix(
+      weight, weight->Dims()[0], weight->Dims()[1], "CudaLinearBackwardInput");
+  const bool eff_w_trans = (transpose == w_view.physical_transposed);
+
   // When bs==1 and fp32, use cublasSgemv (more efficient than GEMM for
   // matrix-vector). cublasSgemv does not support bf16, so bf16 falls through to
   // Gemm.
   if (bs == 1 && compute_dtype == DataType::kFLOAT32) {
+    auto go_contig = common::EnsureContiguousWithFeedback(
+        grad_output_promoted, "CudaLinearBackwardInput",
+        "non_contiguous_sgemv_grad_output");
     SgemvCuda(
         grad_output->GetDevice(),
         SgemvParams{
-            .trans = transpose ? GemmTranspose::kNoTranspose
-                               : GemmTranspose::kTranspose,
-            .m = static_cast<int>(transpose ? in_features : out_features),
-            .n = static_cast<int>(transpose ? out_features : in_features),
-            .A = static_cast<const float *>(weight->DataPtr()),
-            .lda = static_cast<int>(transpose ? in_features : out_features),
-            .x = static_cast<const float *>(grad_output_promoted->DataPtr()),
+            .trans = eff_w_trans ? GemmTranspose::kTranspose
+                                 : GemmTranspose::kNoTranspose,
+            .m = static_cast<int>(w_view.physical_transposed
+                                      ? weight->Dims()[0]
+                                      : weight->Dims()[1]),
+            .n = static_cast<int>(w_view.physical_transposed
+                                      ? weight->Dims()[1]
+                                      : weight->Dims()[0]),
+            .A = static_cast<const float *>(w_view.ptr),
+            .lda = w_view.ld,
+            .x = static_cast<const float *>(go_contig->DataPtr()),
             .y = static_cast<float *>(grad_input->DataPtr()),
             .alpha = 1.0f,
             .beta = 0.0f,
         });
   } else {
-    // - if transpose:
-    // weight is [out_features, in_features] here
-    // d_input = d_output * weight --> d_input.T = weight.T * d_output.T
-    // C = d_input.T[in_features, bs]
-    // A = weight.T[in_features, out_features]
-    // B = d_output.T[out_features, bs]
-    //
-    // - if not transpose:
-    // weight is [in_features, out_features] here
-    // d_input = d_output * weight.T --> d_input.T = weight * d_output.T
-    // C = d_input.T[in_features, bs]
-    // A = weight.T[out_features, in_features]
-    // B = d_output.T[out_features, bs]
+    const auto go_view = PrepareLinearBlasMatrix(
+        grad_output_promoted, bs, out_features, "CudaLinearBackwardInput");
     Dispatcher::Instance().Call<void>(
         {grad_output->GetDevice().type(), "Gemm"}, grad_output->GetDevice(),
         GemmParams{
-            .trans_a = transpose ? GemmTranspose::kNoTranspose
-                                 : GemmTranspose::kTranspose,
-            .trans_b = GemmTranspose::kNoTranspose,
+            .trans_a = eff_w_trans ? GemmTranspose::kTranspose
+                                   : GemmTranspose::kNoTranspose,
+            .trans_b = go_view.physical_transposed
+                           ? GemmTranspose::kTranspose
+                           : GemmTranspose::kNoTranspose,
             .m = static_cast<int>(in_features),
             .n = static_cast<int>(bs),
             .k = static_cast<int>(out_features),
-            .A = weight->DataPtr(),
-            .lda = static_cast<int>(transpose ? in_features : out_features),
-            .B = grad_output_promoted->DataPtr(),
-            .ldb = static_cast<int>(out_features),
+            .A = w_view.ptr,
+            .lda = w_view.ld,
+            .B = go_view.ptr,
+            .ldb = go_view.ld,
             .C = grad_input->DataPtr(),
             .ldc = static_cast<int>(in_features),
             .alpha = 1.0f,
@@ -297,25 +361,27 @@ std::shared_ptr<Tensor> LinearBackwardWeight(
   // C = d_weight.T[out_features, in_features]
   // A = d_output.T[out_features, bs]
   // B = input.T[in_features, bs]
-  const void *a =
-      transpose ? input->DataPtr() : grad_output_promoted->DataPtr();
-  const void *b =
-      transpose ? grad_output_promoted->DataPtr() : input->DataPtr();
-  const int lda = static_cast<int>(transpose ? in_features : out_features);
-  const int ldb = static_cast<int>(transpose ? out_features : in_features);
+  const auto in_view = PrepareLinearBlasMatrix(
+      input, bs, in_features, "CudaLinearBackwardWeight");
+  const auto go_view = PrepareLinearBlasMatrix(
+      grad_output_promoted, bs, out_features, "CudaLinearBackwardWeight");
+  const auto &a_view = transpose ? in_view : go_view;
+  const auto &b_view = transpose ? go_view : in_view;
 
   Dispatcher::Instance().Call<void>(
       {grad_output->GetDevice().type(), "Gemm"}, grad_output->GetDevice(),
       GemmParams{
-          .trans_a = GemmTranspose::kNoTranspose,
-          .trans_b = GemmTranspose::kTranspose,
+          .trans_a = a_view.physical_transposed ? GemmTranspose::kTranspose
+                                                : GemmTranspose::kNoTranspose,
+          .trans_b = b_view.physical_transposed ? GemmTranspose::kNoTranspose
+                                                : GemmTranspose::kTranspose,
           .m = static_cast<int>(transpose ? in_features : out_features),
           .n = static_cast<int>(transpose ? out_features : in_features),
           .k = static_cast<int>(bs),
-          .A = a,
-          .lda = lda,
-          .B = b,
-          .ldb = ldb,
+          .A = a_view.ptr,
+          .lda = a_view.ld,
+          .B = b_view.ptr,
+          .ldb = b_view.ld,
           .C = grad_weight->DataPtr(),
           .ldc = static_cast<int>(transpose ? in_features : out_features),
           .alpha = 1.0f,
@@ -329,7 +395,9 @@ std::shared_ptr<Tensor> LinearBackwardWeight(
 }
 
 std::shared_ptr<Tensor> LinearBackwardBias(
-    const std::shared_ptr<Tensor> &grad_output, int64_t out_features) {
+    const std::shared_ptr<Tensor> &grad_output_in, int64_t out_features) {
+  auto grad_output = common::EnsureContiguousWithFeedback(
+      grad_output_in, "CudaLinearBackwardBias", "non_contiguous_grad_output");
   const auto &dims = grad_output->Dims();
   CHECK_GE(dims.size(), 2);
   CHECK_EQ(dims.back(), out_features);

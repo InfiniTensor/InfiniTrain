@@ -18,10 +18,14 @@
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
 
+#include "infini_train/src/kernels/common/strided_helper.h"
+
 namespace infini_train::kernels::cpu {
 
-std::shared_ptr<Tensor> TrilForward(const std::shared_ptr<Tensor> &input,
+std::shared_ptr<Tensor> TrilForward(const std::shared_ptr<Tensor> &input_in,
                                     int64_t diagonal) {
+  auto input = common::EnsureContiguousWithFeedback(
+      input_in, "CpuTrilForward", "non_contiguous_input");
   CHECK_EQ(input->Dims().size(), 2);
 
   auto output = std::make_shared<Tensor>(input->Dims(), input->Dtype(),
@@ -39,8 +43,10 @@ std::shared_ptr<Tensor> TrilForward(const std::shared_ptr<Tensor> &input,
   return output;
 }
 
-std::shared_ptr<Tensor> TrilBackward(const std::shared_ptr<Tensor> &grad_output,
-                                     int64_t diagonal) {
+std::shared_ptr<Tensor> TrilBackward(
+    const std::shared_ptr<Tensor> &grad_output_in, int64_t diagonal) {
+  auto grad_output = common::EnsureContiguousWithFeedback(
+      grad_output_in, "CpuTrilBackward", "non_contiguous_grad_output");
   auto grad_input = std::make_shared<Tensor>(
       grad_output->Dims(), grad_output->Dtype(), grad_output->GetDevice());
   for (int i = 0; i < grad_output->NumElements(); ++i) {
@@ -56,8 +62,10 @@ std::shared_ptr<Tensor> TrilBackward(const std::shared_ptr<Tensor> &grad_output,
   return grad_input;
 }
 
-std::shared_ptr<Tensor> TriuForward(const std::shared_ptr<Tensor> &input,
+std::shared_ptr<Tensor> TriuForward(const std::shared_ptr<Tensor> &input_in,
                                     int64_t diagonal) {
+  auto input = common::EnsureContiguousWithFeedback(
+      input_in, "CpuTriuForward", "non_contiguous_input");
   CHECK_EQ(input->Dims().size(), 2);
 
   auto output = std::make_shared<Tensor>(input->Dims(), input->Dtype(),
@@ -75,8 +83,10 @@ std::shared_ptr<Tensor> TriuForward(const std::shared_ptr<Tensor> &input,
   return output;
 }
 
-std::shared_ptr<Tensor> TriuBackward(const std::shared_ptr<Tensor> &grad_output,
-                                     int64_t diagonal) {
+std::shared_ptr<Tensor> TriuBackward(
+    const std::shared_ptr<Tensor> &grad_output_in, int64_t diagonal) {
+  auto grad_output = common::EnsureContiguousWithFeedback(
+      grad_output_in, "CpuTriuBackward", "non_contiguous_grad_output");
   CHECK_EQ(grad_output->Dims().size(), 2);
 
   auto grad_input = std::make_shared<Tensor>(
@@ -115,9 +125,52 @@ std::shared_ptr<Tensor> TransposeBackward(
   return TransposeForward(grad_output, dim1, dim0);
 }
 
-std::shared_ptr<Tensor> MaskForward(const std::shared_ptr<Tensor> &input,
-                                    const std::shared_ptr<Tensor> &mask,
+std::shared_ptr<Tensor> PermuteForward(const std::shared_ptr<Tensor> &input,
+                                       const std::vector<int64_t> &dims) {
+  const auto &in_dims = input->Dims();
+  const auto &in_strides = input->Strides();
+  const int64_t ndim = static_cast<int64_t>(in_dims.size());
+  if (static_cast<int64_t>(dims.size()) != ndim) {
+    throw std::invalid_argument(
+        "PermuteForward: permutation rank mismatch");
+  }
+  std::vector<int64_t> out_dims(ndim);
+  std::vector<int64_t> out_strides(ndim);
+  std::vector<bool> seen(ndim, false);
+  for (int64_t i = 0; i < ndim; ++i) {
+    const int64_t axis = dims[i] < 0 ? dims[i] + ndim : dims[i];
+    if (axis < 0 || axis >= ndim) {
+      throw std::out_of_range("PermuteForward: dimension out of range");
+    }
+    if (seen[axis]) {
+      throw std::invalid_argument("PermuteForward: repeated axis in permute");
+    }
+    seen[axis] = true;
+    out_dims[i] = in_dims[axis];
+    out_strides[i] = in_strides[axis];
+  }
+  return std::make_shared<Tensor>(*input, 0, out_dims, out_strides);
+}
+
+std::shared_ptr<Tensor> PermuteBackward(
+    const std::shared_ptr<Tensor> &grad_output,
+    const std::vector<int64_t> &dims) {
+  const int64_t ndim = static_cast<int64_t>(dims.size());
+  std::vector<int64_t> inv_dims(ndim, 0);
+  for (int64_t i = 0; i < ndim; ++i) {
+    const int64_t axis = dims[i] < 0 ? dims[i] + ndim : dims[i];
+    inv_dims[axis] = i;
+  }
+  return PermuteForward(grad_output, inv_dims);
+}
+
+std::shared_ptr<Tensor> MaskForward(const std::shared_ptr<Tensor> &input_in,
+                                    const std::shared_ptr<Tensor> &mask_in,
                                     float value) {
+  auto input = common::EnsureContiguousWithFeedback(
+      input_in, "CpuMaskForward", "non_contiguous_input");
+  auto mask = common::EnsureContiguousWithFeedback(
+      mask_in, "CpuMaskForward", "non_contiguous_mask");
   CHECK_EQ(input->NumElements() % mask->NumElements(), 0);
   CHECK_EQ(static_cast<int>(input->Dtype()), static_cast<int>(mask->Dtype()));
   auto output = std::make_shared<Tensor>(input->Dims(), input->Dtype(),
@@ -138,8 +191,13 @@ std::shared_ptr<Tensor> MaskForward(const std::shared_ptr<Tensor> &input,
   return output;
 }
 
-std::shared_ptr<Tensor> MaskBackward(const std::shared_ptr<Tensor> &grad_output,
-                                     const std::shared_ptr<Tensor> &mask) {
+std::shared_ptr<Tensor> MaskBackward(
+    const std::shared_ptr<Tensor> &grad_output_in,
+    const std::shared_ptr<Tensor> &mask_in) {
+  auto grad_output = common::EnsureContiguousWithFeedback(
+      grad_output_in, "CpuMaskBackward", "non_contiguous_grad_output");
+  auto mask = common::EnsureContiguousWithFeedback(
+      mask_in, "CpuMaskBackward", "non_contiguous_mask");
   CHECK_EQ(grad_output->NumElements() % mask->NumElements(), 0);
   CHECK_EQ(static_cast<int>(grad_output->Dtype()),
            static_cast<int>(mask->Dtype()));
@@ -183,23 +241,43 @@ std::shared_ptr<Tensor> RepeatInterleaveForward(
   const auto *input_ptr = static_cast<const std::byte *>(input->DataPtr());
   auto *output_ptr = static_cast<std::byte *>(output->DataPtr());
 
-  for (int64_t o = 0; o < outer; ++o) {
-    for (int64_t i = 0; i < dim_size; ++i) {
-      for (int r = 0; r < repeat; ++r) {
-        std::memcpy(output_ptr + ((o * dim_size * repeat + i * repeat + r) *
-                                  inner * elem_size),
-                    input_ptr + ((o * dim_size + i) * inner * elem_size),
-                    elem_size * inner);
+  if (input->IsContiguous()) {
+    for (int64_t o = 0; o < outer; ++o) {
+      for (int64_t i = 0; i < dim_size; ++i) {
+        for (int64_t r = 0; r < repeat; ++r) {
+          std::memcpy(output_ptr + ((o * dim_size * repeat + i * repeat + r) *
+                                    inner * elem_size),
+                      input_ptr + ((o * dim_size + i) * inner * elem_size),
+                      elem_size * inner);
+        }
       }
     }
+    return output;
+  }
+
+  const auto &in_strides = input->Strides();
+  const int64_t total_elements = outer * dim_size * repeat * inner;
+  for (int64_t idx = 0; idx < total_elements; ++idx) {
+    const int64_t j = idx % inner;
+    const int64_t tmp = idx / inner;
+    const int64_t o = tmp / (dim_size * repeat);
+    const int64_t di = (tmp / repeat) % dim_size;
+    const int64_t in_linear = (o * dim_size + di) * inner + j;
+    const int64_t in_off = common::ComputeStridedElementOffset(
+        in_linear, input_dims, in_strides);
+    std::memcpy(output_ptr + idx * elem_size,
+                input_ptr + in_off * elem_size, elem_size);
   }
 
   return output;
 }
 
 std::shared_ptr<Tensor> RepeatInterleaveBackward(
-    const std::shared_ptr<Tensor> &grad_output,
+    const std::shared_ptr<Tensor> &grad_output_in,
     const std::vector<int64_t> &input_dims, int64_t dim) {
+  auto grad_output = common::EnsureContiguousWithFeedback(
+      grad_output_in, "CpuRepeatInterleaveBackward",
+      "non_contiguous_grad_output");
   CHECK_GE(dim, 0);
   CHECK_LT(dim, input_dims.size());
 
@@ -251,6 +329,8 @@ REGISTER_CPU_TRANSFORM_KERNEL(TriuForward)
 REGISTER_CPU_TRANSFORM_KERNEL(TriuBackward)
 REGISTER_CPU_TRANSFORM_KERNEL(TransposeForward)
 REGISTER_CPU_TRANSFORM_KERNEL(TransposeBackward)
+REGISTER_CPU_TRANSFORM_KERNEL(PermuteForward)
+REGISTER_CPU_TRANSFORM_KERNEL(PermuteBackward)
 REGISTER_CPU_TRANSFORM_KERNEL(MaskForward)
 REGISTER_CPU_TRANSFORM_KERNEL(MaskBackward)
 REGISTER_CPU_TRANSFORM_KERNEL(RepeatInterleaveForward)

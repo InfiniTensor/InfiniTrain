@@ -5,6 +5,8 @@
 #include <stdexcept>
 #include <vector>
 
+#include "glog/logging.h"
+
 #include "infini_train/include/common/cuda/common_cuda.h"
 #include "infini_train/include/common/cuda/kernel_helper.cuh"
 #include "infini_train/include/core/runtime/device_guard.h"
@@ -14,6 +16,8 @@
 
 #include "infini_train/src/core/runtime/cuda/cuda_dispatch.h"
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
+#include "infini_train/src/kernels/common/strided_helper.h"
+#include "infini_train/src/kernels/cuda/common/strided_meta.cuh"
 
 namespace infini_train::kernels::cuda {
 
@@ -279,6 +283,53 @@ std::shared_ptr<Tensor> TransposeBackward(
   return TransposeForward(grad_output, dim1, dim0);
 }
 
+std::shared_ptr<Tensor> PermuteForward(const std::shared_ptr<Tensor> &input,
+                                       const std::vector<int64_t> &dims) {
+  const auto &in_dims = input->Dims();
+  const auto &in_strides = input->Strides();
+  const int64_t ndim = static_cast<int64_t>(in_dims.size());
+  if (static_cast<int64_t>(dims.size()) != ndim) {
+    throw std::invalid_argument(
+        "PermuteForward: permutation rank mismatch");
+  }
+  std::vector<int64_t> out_dims(ndim);
+  std::vector<int64_t> out_strides(ndim);
+  std::vector<bool> seen(ndim, false);
+  for (int64_t i = 0; i < ndim; ++i) {
+    const int64_t axis = dims[i] < 0 ? dims[i] + ndim : dims[i];
+    if (axis < 0 || axis >= ndim) {
+      throw std::out_of_range("PermuteForward: dimension out of range");
+    }
+    if (seen[axis]) {
+      throw std::invalid_argument("PermuteForward: repeated axis in permute");
+    }
+    seen[axis] = true;
+    out_dims[i] = in_dims[axis];
+    out_strides[i] = in_strides[axis];
+  }
+  auto view = std::make_shared<Tensor>(*input, 0, out_dims, out_strides);
+  if (utils::StridedForceFallback()) {
+    utils::StridedFeedback::Instance().RecordFallback(
+        "CudaPermute", "force_contiguous_fallback", out_dims, out_strides);
+    return view->Contiguous();
+  }
+  utils::StridedFeedback::Instance().RecordHit("CudaPermute", out_dims,
+                                               out_strides);
+  return view;
+}
+
+std::shared_ptr<Tensor> PermuteBackward(
+    const std::shared_ptr<Tensor> &grad_output,
+    const std::vector<int64_t> &dims) {
+  const int64_t ndim = static_cast<int64_t>(dims.size());
+  std::vector<int64_t> inv_dims(ndim, 0);
+  for (int64_t i = 0; i < ndim; ++i) {
+    const int64_t axis = dims[i] < 0 ? dims[i] + ndim : dims[i];
+    inv_dims[axis] = i;
+  }
+  return PermuteForward(grad_output, inv_dims);
+}
+
 namespace {
 enum class MaskMode { kLead, kTail };
 
@@ -343,9 +394,13 @@ __global__ void MaskLeadsForwardKernel(const T *input, const T *mask, T *output,
   }
 }
 
-std::shared_ptr<Tensor> MaskForward(const std::shared_ptr<Tensor> &input,
-                                    const std::shared_ptr<Tensor> &mask,
+std::shared_ptr<Tensor> MaskForward(const std::shared_ptr<Tensor> &input_in,
+                                    const std::shared_ptr<Tensor> &mask_in,
                                     float value) {
+  auto input = common::EnsureContiguousWithFeedback(
+      input_in, "CudaMaskForward", "non_contiguous_input");
+  auto mask = common::EnsureContiguousWithFeedback(
+      mask_in, "CudaMaskForward", "non_contiguous_mask");
   auto input_shape = input->Dims();
   auto mask_shape = mask->Dims();
   auto dtype = input->Dtype();
@@ -427,8 +482,13 @@ __global__ void MaskLeadsBackwardKernel(const T *grad_output, const T *mask,
   }
 }
 
-std::shared_ptr<Tensor> MaskBackward(const std::shared_ptr<Tensor> &grad_output,
-                                     const std::shared_ptr<Tensor> &mask) {
+std::shared_ptr<Tensor> MaskBackward(
+    const std::shared_ptr<Tensor> &grad_output_in,
+    const std::shared_ptr<Tensor> &mask_in) {
+  auto grad_output = common::EnsureContiguousWithFeedback(
+      grad_output_in, "CudaMaskBackward", "non_contiguous_grad_output");
+  auto mask = common::EnsureContiguousWithFeedback(
+      mask_in, "CudaMaskBackward", "non_contiguous_mask");
   auto output_shape = grad_output->Dims();
   auto mask_shape = mask->Dims();
   auto dtype = grad_output->Dtype();
@@ -508,11 +568,46 @@ __global__ void RepeatInterleaveForwardKernel(const T *input, T *output,
   output[idx] = input[(o * dim_size + di) * inner + j];
 }
 
+template <typename T>
+__global__ void RepeatInterleaveForwardStridedKernel(
+    const T *input, T *output, common_strided::CudaStridedMeta meta,
+    int64_t outer, int64_t dim_size, int64_t inner, int64_t repeat) {
+  int64_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+  int64_t total = outer * dim_size * repeat * inner;
+  if (idx >= total) {
+    return;
+  }
+
+  int64_t i = idx / inner;
+  int64_t j = idx % inner;
+
+  int64_t o = i / (dim_size * repeat);
+  int64_t di = (i / repeat) % dim_size;
+  int64_t in_linear = (o * dim_size + di) * inner + j;
+  int64_t in_off = common_strided::CalcStridedIndex(in_linear, meta);
+  output[idx] = input[in_off];
+}
+
 std::shared_ptr<Tensor> RepeatInterleaveForward(
-    const std::shared_ptr<Tensor> &input, int64_t repeat, int64_t dim) {
+    const std::shared_ptr<Tensor> &input_in, int64_t repeat, int64_t dim) {
   CHECK_GT(repeat, 0);
   CHECK_GE(dim, 0);
-  CHECK_LT(dim, input->Dims().size());
+  CHECK_LT(dim, input_in->Dims().size());
+
+  std::shared_ptr<Tensor> input = input_in;
+  const bool is_strided = !input_in->IsContiguous();
+  const bool can_strided =
+      is_strided && !utils::StridedForceFallback() &&
+      input_in->Dims().size() <= common_strided::kMaxStridedDims;
+  if (is_strided && !can_strided) {
+    input = common::EnsureContiguousWithFeedback(
+        input_in, "CudaRepeatInterleave",
+        utils::StridedForceFallback() ? "force_contiguous_fallback"
+                                      : "rank_exceeds_limit");
+  } else if (is_strided) {
+    utils::StridedFeedback::Instance().RecordHit(
+        "CudaRepeatInterleave", input_in->Dims(), input_in->Strides());
+  }
 
   const auto &input_dims = input->Dims();
   const int64_t outer =
@@ -538,16 +633,31 @@ std::shared_ptr<Tensor> RepeatInterleaveForward(
               ->GetStream(device))
           ->cuda_stream();
 
-  core::cuda::DispatchCudaFunc<INFINI_ALL_NUMERIC_TYPES>(
-      input->Dtype(),
-      [=]<typename T>() {
-        RepeatInterleaveForwardKernel<<<num_blocks, threads_per_block, 0,
-                                        cuda_stream>>>(
-            static_cast<const T *>(input->DataPtr()),
-            static_cast<T *>(output->DataPtr()), outer, dim_size, inner,
-            repeat);
-      },
-      "CUDA RepeatInterleaveForward");
+  if (can_strided) {
+    const auto meta =
+        common_strided::MakeCudaStridedMeta(input_dims, input->Strides());
+    core::cuda::DispatchCudaFunc<INFINI_ALL_NUMERIC_TYPES>(
+        input->Dtype(),
+        [=]<typename T>() {
+          RepeatInterleaveForwardStridedKernel<<<num_blocks, threads_per_block,
+                                                 0, cuda_stream>>>(
+              static_cast<const T *>(input->DataPtr()),
+              static_cast<T *>(output->DataPtr()), meta, outer, dim_size, inner,
+              repeat);
+        },
+        "CUDA RepeatInterleaveForwardStrided");
+  } else {
+    core::cuda::DispatchCudaFunc<INFINI_ALL_NUMERIC_TYPES>(
+        input->Dtype(),
+        [=]<typename T>() {
+          RepeatInterleaveForwardKernel<<<num_blocks, threads_per_block, 0,
+                                          cuda_stream>>>(
+              static_cast<const T *>(input->DataPtr()),
+              static_cast<T *>(output->DataPtr()), outer, dim_size, inner,
+              repeat);
+        },
+        "CUDA RepeatInterleaveForward");
+  }
 
   return output;
 }
@@ -578,8 +688,11 @@ __global__ void RepeatInterleaveBackwardKernel(const T *grad_output,
 }
 
 std::shared_ptr<Tensor> RepeatInterleaveBackward(
-    const std::shared_ptr<Tensor> &grad_output,
+    const std::shared_ptr<Tensor> &grad_output_in,
     const std::vector<int64_t> &input_dims, int64_t dim) {
+  auto grad_output = common::EnsureContiguousWithFeedback(
+      grad_output_in, "CudaRepeatInterleaveBackward",
+      "non_contiguous_grad_output");
   CHECK_GE(dim, 0);
   CHECK_LT(dim, input_dims.size());
 
@@ -633,6 +746,8 @@ REGISTER_CUDA_TRANSFORM_KERNEL(TriuForward)
 REGISTER_CUDA_TRANSFORM_KERNEL(TriuBackward)
 REGISTER_CUDA_TRANSFORM_KERNEL(TransposeForward)
 REGISTER_CUDA_TRANSFORM_KERNEL(TransposeBackward)
+REGISTER_CUDA_TRANSFORM_KERNEL(PermuteForward)
+REGISTER_CUDA_TRANSFORM_KERNEL(PermuteBackward)
 REGISTER_CUDA_TRANSFORM_KERNEL(MaskForward)
 REGISTER_CUDA_TRANSFORM_KERNEL(MaskBackward)
 REGISTER_CUDA_TRANSFORM_KERNEL(RepeatInterleaveForward)

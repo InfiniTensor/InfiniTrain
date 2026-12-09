@@ -14,6 +14,7 @@
 
 #include "infini_train/src/core/runtime/cuda/cuda_dispatch.h"
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
+#include "infini_train/src/kernels/common/strided_helper.h"
 
 namespace infini_train::kernels::cuda {
 template <size_t BLOCK_SIZE, typename T>
@@ -112,8 +113,10 @@ void LaunchForward(const std::shared_ptr<Tensor> &output,
           output_ptr, input_ptr, outer_size, axis_size, inner_size);
 }
 
-std::shared_ptr<Tensor> SoftmaxForward(const std::shared_ptr<Tensor> &input,
+std::shared_ptr<Tensor> SoftmaxForward(const std::shared_ptr<Tensor> &input_in,
                                        int64_t dim) {
+  auto input = common::EnsureContiguousWithFeedback(
+      input_in, "CudaSoftmaxForward", "non_contiguous_input");
   auto dtype = input->Dtype();
   const auto &input_dims = input->Dims();
   dim = dim < 0 ? dim + input_dims.size() : dim;
@@ -212,8 +215,12 @@ void LaunchBackward(const std::shared_ptr<Tensor> &grad_input,
 }
 
 std::shared_ptr<Tensor> SoftmaxBackward(
-    const std::shared_ptr<Tensor> &grad_output,
-    const std::shared_ptr<Tensor> &output, int64_t dim) {
+    const std::shared_ptr<Tensor> &grad_output_in,
+    const std::shared_ptr<Tensor> &output_in, int64_t dim) {
+  auto grad_output = common::EnsureContiguousWithFeedback(
+      grad_output_in, "CudaSoftmaxBackward", "non_contiguous_grad_output");
+  auto output = common::EnsureContiguousWithFeedback(
+      output_in, "CudaSoftmaxBackward", "non_contiguous_output");
   auto grad_output_dtype = grad_output->Dtype();
   auto output_dtype = output->Dtype();
   DataType promoted_type = PromoteDataTypes(grad_output_dtype, output_dtype);

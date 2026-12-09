@@ -63,8 +63,10 @@ std::vector<std::shared_ptr<Tensor>> Scatter(
   std::vector<std::shared_ptr<Tensor>> split_tensors =
       tensor->Split(tensor->Dims()[dim] / devices.size(), dim);
   for (auto i = 0; i < devices.size(); ++i) {
-    outputs.push_back(
-        std::make_shared<Tensor>(split_tensors[i]->To(devices[i])));
+    const auto send_chunk = split_tensors[i]->IsContiguous()
+                                ? split_tensors[i]
+                                : split_tensors[i]->Contiguous();
+    outputs.push_back(std::make_shared<Tensor>(send_chunk->To(devices[i])));
   }
   return outputs;
 }
