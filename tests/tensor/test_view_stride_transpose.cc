@@ -1,11 +1,12 @@
+#include <stddef.h>
 #include <stdint.h>
 
-#include <atomic>
 #include <exception>
 #include <memory>
 #include <numeric>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -319,11 +320,11 @@ TEST_P(ViewStrideTransposeTest, StridedFeedbackCountersAndFallbackSwitch) {
 
   EXPECT_EQ(fb.TotalHits(), 2);
   EXPECT_EQ(fb.TotalFallbacks(), 1);
-  const auto &counters = fb.Counters();
+  const auto counters = fb.Counters();
   ASSERT_TRUE(counters.count("Matmul"));
-  EXPECT_EQ(counters.at("Matmul").hits.load(), 2);
+  EXPECT_EQ(counters.at("Matmul").hits, 2);
   ASSERT_TRUE(counters.count("Elementwise"));
-  EXPECT_EQ(counters.at("Elementwise").fallbacks.load(), 1);
+  EXPECT_EQ(counters.at("Elementwise").fallbacks, 1);
 
   // ShouldForceFallback reflects the environment (default off in CI).
   // Only assert type-stability here; the exact value depends on env.
@@ -362,8 +363,9 @@ TEST_P(ViewStrideTransposeTest, SharedStorageAndExpandOptimizerUpdate) {
 
     optimizers::SGD sgd({w, b}, /*learning_rate=*/0.1f);
     const std::vector<float> go_vals = {1.0f, 1.0f, 1.0f, 1.0f};
-    auto go = std::make_shared<Tensor>(go_vals.data(), std::vector<int64_t>{2, 2},
-                                       DataType::kFLOAT32, GetDevice());
+    auto go =
+        std::make_shared<Tensor>(go_vals.data(), std::vector<int64_t>{2, 2},
+                                 DataType::kFLOAT32, GetDevice());
 
     for (int step = 0; step < 2; ++step) {
       sgd.ZeroGrad();
@@ -404,8 +406,9 @@ TEST_P(ViewStrideTransposeTest, SharedStorageAndExpandOptimizerUpdate) {
 
     optimizers::Adam adam({w, b}, /*learning_rate=*/0.05f);
     const std::vector<float> go_vals = {1.0f, -1.0f, 1.0f, -1.0f};
-    auto go = std::make_shared<Tensor>(go_vals.data(), std::vector<int64_t>{2, 2},
-                                       DataType::kFLOAT32, GetDevice());
+    auto go =
+        std::make_shared<Tensor>(go_vals.data(), std::vector<int64_t>{2, 2},
+                                 DataType::kFLOAT32, GetDevice());
 
     for (int step = 0; step < 3; ++step) {
       adam.ZeroGrad();
@@ -465,22 +468,29 @@ TEST_P(ViewStrideTransposeTest,
   qkv->RequiresGrad();
 
   auto q = qkv->Slice(2, 0, H * D)->View({B, T, H, D})->Transpose(1, 2);
-  auto k = qkv->Slice(2, H * D, 2 * H * D)
-               ->View({B, T, H, D})
-               ->Transpose(1, 2);
+  auto k = qkv->Slice(2, H * D, 2 * H * D)->View({B, T, H, D});
+  k = k->Transpose(1, 2);
   auto v = qkv->Slice(2, 2 * H * D, C3)->View({B, T, H, D})->Transpose(1, 2);
 
   EXPECT_EQ(q->Dims(), (std::vector<int64_t>{B, H, T, D}));
   EXPECT_EQ(q->Strides(), (std::vector<int64_t>{T * C3, D, C3, 1}));
   EXPECT_FALSE(q->IsContiguous());
 
-  // Reference using explicit Contiguous copies.
-  auto q_ref = std::make_shared<Tensor>(*q->Contiguous());
-  auto k_ref = std::make_shared<Tensor>(*k->Contiguous());
-  auto v_ref = std::make_shared<Tensor>(*v->Contiguous());
+  // Independent reference graph using explicit Contiguous copies so autograd
+  // dependency counts on `q`/`k`/`v` are unaffected.
+  auto qkv_ref =
+      std::make_shared<Tensor>(qkv_vals.data(), std::vector<int64_t>{B, T, C3},
+                               DataType::kFLOAT32, GetDevice());
+  qkv_ref->RequiresGrad();
+  auto q_ref = qkv_ref->Slice(2, 0, H * D)->View({B, T, H, D});
+  q_ref = q_ref->Transpose(1, 2)->Contiguous();
+  auto k_ref = qkv_ref->Slice(2, H * D, 2 * H * D)->View({B, T, H, D});
+  k_ref = k_ref->Transpose(1, 2)->Contiguous();
+  auto v_ref = qkv_ref->Slice(2, 2 * H * D, C3)->View({B, T, H, D});
+  v_ref = v_ref->Transpose(1, 2)->Contiguous();
 
   auto att = q->Matmul(k->Transpose(-1, -2));
-  auto att_ref = q_ref->Matmul(k_ref->Transpose(-1, -2));
+  auto att_ref = q_ref->Matmul(k_ref->Transpose(-1, -2)->Contiguous());
 
   // Strided causal mask [1, 1, 8, 8] -> Slice [1, 1, T, T] -> (== 0) -> * 2.0f
   std::vector<float> mask_vals(64, 0.0f);
@@ -515,8 +525,68 @@ TEST_P(ViewStrideTransposeTest,
   auto go = std::make_shared<Tensor>(go_vals.data(), y->Dims(),
                                      DataType::kFLOAT32, GetDevice());
   y->Backward(go);
+  y_ref->Backward(go);
   ASSERT_NE(qkv->grad(), nullptr);
+  ASSERT_NE(qkv_ref->grad(), nullptr);
   EXPECT_EQ(qkv->grad()->Dims(), qkv->Dims());
+  expect_tensors_close(qkv->grad(), qkv_ref->grad(), 1e-4f);
+}
+
+TEST_P(ViewStrideTransposeTest, StridedFeedbackThreadSafety) {
+  using infini_train::utils::StridedFeedback;
+  auto &fb = StridedFeedback::Instance();
+  fb.ResetForTest();
+
+  constexpr int kThreads = 8;
+  constexpr int kIters = 200;
+  const std::vector<int64_t> dims = {2, 3};
+  const std::vector<int64_t> strides = {3, 1};
+
+  std::vector<std::thread> workers;
+  workers.reserve(kThreads);
+  for (int t = 0; t < kThreads; ++t) {
+    workers.emplace_back([&, t]() {
+      const std::string hit_op = "ConcurrentOp_" + std::to_string(t);
+      const std::string fb_op = "ConcurrentFallback_" + std::to_string(t);
+      for (int i = 0; i < kIters; ++i) {
+        fb.RecordHit("ConcurrentSharedOp", dims, strides);
+        fb.RecordFallback("ConcurrentSharedOp", "non_contiguous", dims,
+                          strides);
+        fb.RecordHit(hit_op, dims, strides);
+        fb.RecordFallback(fb_op, "fallback", dims, strides);
+        if ((i % 25) == 0) {
+          const auto snap = fb.Counters();
+          (void)snap.size();
+          (void)fb.TotalHits();
+          (void)fb.TotalFallbacks();
+        }
+      }
+    });
+  }
+  for (auto &worker : workers) {
+    worker.join();
+  }
+
+  const int64_t expected_per_op = static_cast<int64_t>(kThreads) * kIters;
+  EXPECT_EQ(fb.TotalHits(), expected_per_op * 2);
+  EXPECT_EQ(fb.TotalFallbacks(), expected_per_op * 2);
+
+  const auto counters = fb.Counters();
+  ASSERT_TRUE(counters.count("ConcurrentSharedOp"));
+  EXPECT_EQ(counters.at("ConcurrentSharedOp").hits, expected_per_op);
+  EXPECT_EQ(counters.at("ConcurrentSharedOp").fallbacks, expected_per_op);
+  for (int t = 0; t < kThreads; ++t) {
+    const std::string hit_op = "ConcurrentOp_" + std::to_string(t);
+    const std::string fb_op = "ConcurrentFallback_" + std::to_string(t);
+    ASSERT_TRUE(counters.count(hit_op));
+    EXPECT_EQ(counters.at(hit_op).hits, kIters);
+    ASSERT_TRUE(counters.count(fb_op));
+    EXPECT_EQ(counters.at(fb_op).fallbacks, kIters);
+  }
+
+  fb.ResetForTest();
+  EXPECT_EQ(fb.TotalHits(), 0);
+  EXPECT_EQ(fb.TotalFallbacks(), 0);
 }
 
 INFINI_TRAIN_REGISTER_TEST(ViewStrideTransposeTest);

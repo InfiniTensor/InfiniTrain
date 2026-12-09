@@ -23,8 +23,8 @@ namespace utils {
 //       "summary" a human-readable summary is printed on process exit (and
 //       can also be dumped explicitly via DumpSummary()).
 //
-// The class is header-light: all state lives in a single instance and counters
-// are atomics so it is safe to call from CPU kernels and host autograd code.
+// The class is header-light: all state lives in a single instance protected
+// by a mutex so it is safe to call concurrently from host threads.
 class StridedFeedback {
  public:
   static StridedFeedback &Instance();
@@ -56,11 +56,12 @@ class StridedFeedback {
   void ResetForTest();
 
   struct Counter {
-    std::atomic<int64_t> hits{0};
-    std::atomic<int64_t> fallbacks{0};
+    int64_t hits = 0;
+    int64_t fallbacks = 0;
   };
 
-  const std::unordered_map<std::string, Counter> &Counters() const;
+  // Returns a thread-safe snapshot copy of all per-operator counters.
+  std::unordered_map<std::string, Counter> Counters() const;
   int64_t TotalHits() const;
   int64_t TotalFallbacks() const;
 
@@ -70,8 +71,8 @@ class StridedFeedback {
   StridedFeedback();
   void LoadEnv();
 
-  bool force_fallback_ = false;
-  bool log_enabled_ = false;
+  std::atomic<bool> force_fallback_{false};
+  std::atomic<bool> log_enabled_{false};
   mutable std::mutex mu_;
   std::unordered_map<std::string, Counter> counters_;
   std::unordered_map<std::string, std::string> last_reason_;

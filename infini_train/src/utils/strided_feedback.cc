@@ -35,30 +35,36 @@ StridedFeedback &StridedFeedback::Instance() {
 StridedFeedback::StridedFeedback() { LoadEnv(); }
 
 StridedFeedback::~StridedFeedback() {
-  if (log_enabled_) {
+  if (LogEnabled()) {
     DumpSummary();
   }
 }
 
 void StridedFeedback::LoadEnv() {
   const char *fb = std::getenv("INFINI_TRAIN_FORCE_CONTIGUOUS_FALLBACK");
-  force_fallback_ = (fb != nullptr && std::string(fb) == "1");
+  const bool force = (fb != nullptr && std::string(fb) == "1");
+  force_fallback_.store(force, std::memory_order_relaxed);
   const char *log = std::getenv("INFINI_TRAIN_STRIDED_FEEDBACK_LOG");
-  log_enabled_ = (log != nullptr &&
-                  (std::string(log) == "1" || std::string(log) == "summary"));
+  const bool enable_log =
+      log != nullptr &&
+      (std::string(log) == "1" || std::string(log) == "summary");
+  log_enabled_.store(enable_log, std::memory_order_relaxed);
 }
 
-bool StridedFeedback::ShouldForceFallback() const { return force_fallback_; }
+bool StridedFeedback::ShouldForceFallback() const {
+  return force_fallback_.load(std::memory_order_relaxed);
+}
 
-bool StridedFeedback::LogEnabled() const { return log_enabled_; }
+bool StridedFeedback::LogEnabled() const {
+  return log_enabled_.load(std::memory_order_relaxed);
+}
 
 void StridedFeedback::RecordHit(const std::string &op,
                                 const std::vector<int64_t> &dims,
                                 const std::vector<int64_t> &strides) {
-  auto &counter = counters_[op];
-  counter.hits.fetch_add(1, std::memory_order_relaxed);
-  if (log_enabled_) {
-    std::lock_guard<std::mutex> lock(mu_);
+  std::lock_guard<std::mutex> lock(mu_);
+  ++counters_[op].hits;
+  if (log_enabled_.load(std::memory_order_relaxed)) {
     last_shape_snapshot_[op] = ShapeSnapshot(dims, strides);
   }
 }
@@ -67,10 +73,9 @@ void StridedFeedback::RecordFallback(const std::string &op,
                                      const std::string &reason,
                                      const std::vector<int64_t> &dims,
                                      const std::vector<int64_t> &strides) {
-  auto &counter = counters_[op];
-  counter.fallbacks.fetch_add(1, std::memory_order_relaxed);
-  if (log_enabled_) {
-    std::lock_guard<std::mutex> lock(mu_);
+  std::lock_guard<std::mutex> lock(mu_);
+  ++counters_[op].fallbacks;
+  if (log_enabled_.load(std::memory_order_relaxed)) {
     last_reason_[op] = reason;
     last_shape_snapshot_[op] = ShapeSnapshot(dims, strides);
   }
@@ -79,7 +84,7 @@ void StridedFeedback::RecordFallback(const std::string &op,
 void StridedFeedback::DumpSummary() const {
   std::lock_guard<std::mutex> lock(mu_);
   std::cout << "========== InfiniTrain StridedFeedback Summary ==========\n";
-  if (force_fallback_) {
+  if (force_fallback_.load(std::memory_order_relaxed)) {
     std::cout << "FORCE_CONTIGUOUS_FALLBACK: ON\n";
   }
   if (counters_.empty()) {
@@ -88,8 +93,8 @@ void StridedFeedback::DumpSummary() const {
   int64_t total_hits = 0;
   int64_t total_fb = 0;
   for (const auto &kv : counters_) {
-    const int64_t h = kv.second.hits.load(std::memory_order_relaxed);
-    const int64_t f = kv.second.fallbacks.load(std::memory_order_relaxed);
+    const int64_t h = kv.second.hits;
+    const int64_t f = kv.second.fallbacks;
     total_hits += h;
     total_fb += f;
     std::cout << "  [" << kv.first << "] zero_copy_hits=" << h
@@ -117,23 +122,26 @@ void StridedFeedback::ResetForTest() {
   LoadEnv();
 }
 
-const std::unordered_map<std::string, StridedFeedback::Counter> &
+std::unordered_map<std::string, StridedFeedback::Counter>
 StridedFeedback::Counters() const {
+  std::lock_guard<std::mutex> lock(mu_);
   return counters_;
 }
 
 int64_t StridedFeedback::TotalHits() const {
+  std::lock_guard<std::mutex> lock(mu_);
   int64_t total = 0;
   for (const auto &kv : counters_) {
-    total += kv.second.hits.load(std::memory_order_relaxed);
+    total += kv.second.hits;
   }
   return total;
 }
 
 int64_t StridedFeedback::TotalFallbacks() const {
+  std::lock_guard<std::mutex> lock(mu_);
   int64_t total = 0;
   for (const auto &kv : counters_) {
-    total += kv.second.fallbacks.load(std::memory_order_relaxed);
+    total += kv.second.fallbacks;
   }
   return total;
 }
