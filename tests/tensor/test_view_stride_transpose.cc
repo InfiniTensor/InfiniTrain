@@ -29,6 +29,8 @@ using namespace infini_train;
 namespace {
 void ExpectTensorsClose(const std::shared_ptr<Tensor> &lhs,
                         const std::shared_ptr<Tensor> &rhs, float abs_error) {
+  ASSERT_NE(lhs, nullptr);
+  ASSERT_NE(rhs, nullptr);
   ASSERT_EQ(lhs->NumElements(), rhs->NumElements());
   auto lhs_cpu = lhs->Contiguous()->To(Device());
   auto rhs_cpu = rhs->Contiguous()->To(Device());
@@ -602,7 +604,6 @@ TEST_P(ViewStrideTransposeTest,
   std::iota(vals.begin(), vals.end(), 0.0f);
   auto base = std::make_shared<Tensor>(vals.data(), Dims{2, 3, 4},
                                        DataType::kFLOAT32, dev);
-  base->RequiresGrad();
 
   // Narrow: zero-copy + invalid bounds checks.
   auto narrowed = base->Narrow(2, 1, 2);
@@ -616,10 +617,13 @@ TEST_P(ViewStrideTransposeTest,
   EXPECT_THROW(base->Narrow(5, 0, 1), std::out_of_range);
 
   // Permute: zero-copy multi-axis + inverse permutation backward parity.
-  auto permuted = base->Permute({2, 0, 1});
+  auto perm_in = std::make_shared<Tensor>(vals.data(), Dims{2, 3, 4},
+                                          DataType::kFLOAT32, dev);
+  perm_in->RequiresGrad();
+  auto permuted = perm_in->Permute({2, 0, 1});
   EXPECT_EQ(permuted->Dims(), (std::vector<int64_t>{4, 2, 3}));
   EXPECT_EQ(permuted->Strides(), (std::vector<int64_t>{1, 12, 4}));
-  EXPECT_EQ(permuted->DataPtr(), base->DataPtr());
+  EXPECT_EQ(permuted->DataPtr(), perm_in->DataPtr());
   EXPECT_THROW(base->Permute({0, 0, 1}), std::invalid_argument);
   EXPECT_THROW(base->Permute({0, 1}), std::invalid_argument);
   EXPECT_THROW(base->Permute({0, 1, 9}), std::out_of_range);
@@ -628,8 +632,8 @@ TEST_P(ViewStrideTransposeTest,
                                           GetDevice());
   go_perm->Fill(2.0f);
   permuted->Backward(go_perm);
-  ASSERT_NE(base->grad(), nullptr);
-  test::ExpectTensorFloatEqual(base->grad(), std::vector<float>(24, 2.0f));
+  ASSERT_NE(perm_in->grad(), nullptr);
+  test::ExpectTensorFloatEqual(perm_in->grad(), std::vector<float>(24, 2.0f));
 
   // Zero-copy Split & Chunk along non-zero axis.
   auto split_chunks = base->Split(2, -1);
@@ -653,10 +657,10 @@ TEST_P(ViewStrideTransposeTest,
   auto squeezed = sliced->Squeeze(-1);
   EXPECT_EQ(squeezed->DataPtr(), rope_pair->DataPtr());
   EXPECT_EQ(squeezed->Strides(), (std::vector<int64_t>{24, 12, 12, 2}));
-  auto unsqueezed = permuted->Unsqueeze(1);
+  auto unsqueezed = base->Permute({2, 0, 1})->Unsqueeze(1);
   EXPECT_EQ(unsqueezed->DataPtr(), base->DataPtr());
   EXPECT_EQ(unsqueezed->Dims(), (std::vector<int64_t>{4, 1, 2, 3}));
-  auto flat = permuted->Unsqueeze(0)->Flatten(0, 1);
+  auto flat = base->Permute({2, 0, 1})->Unsqueeze(0)->Flatten(0, 1);
   EXPECT_EQ(flat->DataPtr(), base->DataPtr());
 }
 
@@ -682,9 +686,11 @@ TEST_P(ViewStrideTransposeTest, StridedFillAndCastZeroCorruption) {
 
   // Strided Cast parity against contiguous Cast.
   auto xt = base->Transpose(0, 1);
-  auto cast_strided = xt->To(DataType::kBFLOAT16).To(DataType::kFLOAT32);
-  auto cast_ref =
-      xt->Contiguous()->To(DataType::kBFLOAT16).To(DataType::kFLOAT32);
+  auto xt_bf16 = std::make_shared<Tensor>(xt->To(DataType::kBFLOAT16));
+  auto cast_strided = xt_bf16->To(DataType::kFLOAT32);
+  auto ref_bf16 =
+      std::make_shared<Tensor>(xt->Contiguous()->To(DataType::kBFLOAT16));
+  auto cast_ref = ref_bf16->To(DataType::kFLOAT32);
   EXPECT_EQ(cast_strided.Dims(), cast_ref.Dims());
   ExpectTensorsClose(std::make_shared<Tensor>(cast_strided),
                      std::make_shared<Tensor>(cast_ref), 1e-6f);
@@ -704,25 +710,24 @@ TEST_P(ViewStrideTransposeTest, StridedLayerNormRMSNormAndLinearParity) {
   for (size_t i = 0; i < vals.size(); ++i) {
     vals[i] = 0.1f * static_cast<float>((i % 13) - 6);
   }
-  auto src_strided = make_t(vals, {B, T, C_full});
-  auto src_ref = make_t(vals, {B, T, C_full});
-
-  auto x = src_strided->Slice(2, 0, C);
-  auto x_ref = src_ref->Slice(2, 0, C)->Contiguous();
-  ASSERT_FALSE(x->IsContiguous());
-
   // 1. LayerNorm forward & backward parity on 3D strided tensor.
+  auto src_ln = make_t(vals, {B, T, C_full});
+  auto src_ln_ref = make_t(vals, {B, T, C_full});
+  auto x_ln = src_ln->Slice(2, 0, C);
+  auto x_ln_ref = src_ln_ref->Slice(2, 0, C)->Contiguous();
+  ASSERT_FALSE(x_ln->IsContiguous());
+
   auto ln = std::make_shared<nn::LayerNorm>(Dims{C}, 1e-5f, dev);
   auto ln_ref = std::make_shared<nn::LayerNorm>(Dims{C}, 1e-5f, dev);
-  auto y_ln = (*ln)({x})[0];
-  auto y_ln_ref = (*ln_ref)({x_ref})[0];
+  auto y_ln = (*ln)({x_ln})[0];
+  auto y_ln_ref = (*ln_ref)({x_ln_ref})[0];
   ExpectTensorsClose(y_ln, y_ln_ref, 1e-5f);
 
   std::vector<float> go_vals(B * T * C, 0.5f);
   auto go = std::make_shared<Tensor>(go_vals.data(), y_ln->Dims(), f32, dev);
   y_ln->Backward(go);
   y_ln_ref->Backward(go);
-  ExpectTensorsClose(src_strided->grad(), src_ref->grad(), 1e-4f);
+  ExpectTensorsClose(src_ln->grad(), src_ln_ref->grad(), 1e-4f);
   auto ln_w = ln->parameter(nn::LayerNorm::kParamWeightName);
   auto ln_ref_w = ln_ref->parameter(nn::LayerNorm::kParamWeightName);
   ExpectTensorsClose(ln_w->grad(), ln_ref_w->grad(), 1e-4f);
@@ -731,21 +736,27 @@ TEST_P(ViewStrideTransposeTest, StridedLayerNormRMSNormAndLinearParity) {
   ExpectTensorsClose(ln_b->grad(), ln_ref_b->grad(), 1e-4f);
 
   // 2. RMSNorm forward & backward parity on 3D strided tensor.
-  src_strided->ZeroGrad();
-  src_ref->ZeroGrad();
+  auto src_rms = make_t(vals, {B, T, C_full});
+  auto src_rms_ref = make_t(vals, {B, T, C_full});
+  auto x_rms = src_rms->Slice(2, 0, C);
+  auto x_rms_ref = src_rms_ref->Slice(2, 0, C)->Contiguous();
   auto rms = std::make_shared<nn::RMSNorm>(C, 1e-6f, dev);
   auto rms_ref = std::make_shared<nn::RMSNorm>(C, 1e-6f, dev);
-  auto y_rms = (*rms)({x})[0];
-  auto y_rms_ref = (*rms_ref)({x_ref})[0];
+  auto y_rms = (*rms)({x_rms})[0];
+  auto y_rms_ref = (*rms_ref)({x_rms_ref})[0];
   ExpectTensorsClose(y_rms, y_rms_ref, 1e-5f);
   y_rms->Backward(go);
   y_rms_ref->Backward(go);
-  ExpectTensorsClose(src_strided->grad(), src_ref->grad(), 1e-4f);
+  ExpectTensorsClose(src_rms->grad(), src_rms_ref->grad(), 1e-4f);
   ExpectTensorsClose(rms->parameter(nn::RMSNorm::kParamWeightName)->grad(),
                      rms_ref->parameter(nn::RMSNorm::kParamWeightName)->grad(),
                      1e-4f);
 
   // 3. Linear with both non-contiguous input and transposed weight.
+  auto src_lin = make_t(vals, {B, T, C_full});
+  auto src_lin_ref = make_t(vals, {B, T, C_full});
+  auto x_lin = src_lin->Slice(2, 0, C);
+  auto x_lin_ref = src_lin_ref->Slice(2, 0, C)->Contiguous();
   const int64_t O = 5;
   std::vector<float> w_vals(C * O);
   for (size_t i = 0; i < w_vals.size(); ++i) {
@@ -762,12 +773,10 @@ TEST_P(ViewStrideTransposeTest, StridedLayerNormRMSNormAndLinearParity) {
                                         DataType::kFLOAT32, GetDevice());
   b_ref->RequiresGrad();
 
-  src_strided->ZeroGrad();
-  src_ref->ZeroGrad();
   auto y_lin = std::make_shared<autograd::Linear>()->Apply(
-      {x, w_base->Transpose(0, 1), b})[0];
+      {x_lin, w_base->Transpose(0, 1), b})[0];
   auto y_lin_ref = std::make_shared<autograd::Linear>()->Apply(
-      {x_ref, w_base_ref->Transpose(0, 1)->Contiguous(), b_ref})[0];
+      {x_lin_ref, w_base_ref->Transpose(0, 1)->Contiguous(), b_ref})[0];
   ExpectTensorsClose(y_lin, y_lin_ref, 1e-5f);
 
   std::vector<float> go_lin_vals(B * T * O, 0.2f);
@@ -775,7 +784,7 @@ TEST_P(ViewStrideTransposeTest, StridedLayerNormRMSNormAndLinearParity) {
                                          DataType::kFLOAT32, GetDevice());
   y_lin->Backward(go_lin);
   y_lin_ref->Backward(go_lin);
-  ExpectTensorsClose(src_strided->grad(), src_ref->grad(), 1e-4f);
+  ExpectTensorsClose(src_lin->grad(), src_lin_ref->grad(), 1e-4f);
   ExpectTensorsClose(w_base->grad(), w_base_ref->grad(), 1e-4f);
   ExpectTensorsClose(b->grad(), b_ref->grad(), 1e-4f);
 }
@@ -810,12 +819,15 @@ TEST_P(ViewStrideTransposeTest,
                        ->Reshape({B, KV * n_rep, T, D});
   ExpectTensorsClose(k_rep, k_rep_ref, 1e-5f);
 
-  // Softmax, Mean, Sum, and MaskedFill on non-contiguous transposed tensor.
-  auto sm = nn::function::Softmax(k_t, -1);
+  // Softmax, Mean, and MaskedFill on non-contiguous transposed tensor.
+  auto k_fwd_src = std::make_shared<Tensor>(vals.data(), Dims{B, T, KV, D},
+                                            f32, dev);
+  auto k_fwd = k_fwd_src->Transpose(1, 2);
+  auto sm = nn::function::Softmax(k_fwd, -1);
   auto sm_ref = nn::function::Softmax(k_t_ref, -1);
   ExpectTensorsClose(sm, sm_ref, 1e-5f);
 
-  auto m = k_t->Mean(-1, true);
+  auto m = k_fwd->Mean(-1, true);
   auto m_ref = k_t_ref->Mean(-1, true);
   ExpectTensorsClose(m, m_ref, 1e-5f);
 
@@ -826,7 +838,7 @@ TEST_P(ViewStrideTransposeTest,
                                      DataType::kFLOAT32, GetDevice())
                 ->Transpose(0, 1);
   ASSERT_FALSE(mk->IsContiguous());
-  auto masked = k_t->MaskedFill(mk, -100.0f);
+  auto masked = k_fwd->MaskedFill(mk, -100.0f);
   auto masked_ref = k_t_ref->MaskedFill(mk->Contiguous(), -100.0f);
   ExpectTensorsClose(masked, masked_ref, 1e-5f);
 

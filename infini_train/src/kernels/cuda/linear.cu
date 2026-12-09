@@ -272,15 +272,13 @@ std::shared_ptr<Tensor> LinearBackwardInput(
         grad_output_promoted, "CudaLinearBackwardInput",
         "non_contiguous_sgemv_grad_output");
     const auto &w_dims = weight->Dims();
-    const int m_dim = static_cast<int>(
-        w_view.physical_transposed ? w_dims[0] : w_dims[1]);
-    const int n_dim = static_cast<int>(
-        w_view.physical_transposed ? w_dims[1] : w_dims[0]);
+    const int64_t m64 = w_view.physical_transposed ? w_dims[0] : w_dims[1];
+    const int64_t n64 = w_view.physical_transposed ? w_dims[1] : w_dims[0];
     SgemvParams params{
         .trans = eff_w_trans ? GemmTranspose::kTranspose
                              : GemmTranspose::kNoTranspose,
-        .m = m_dim,
-        .n = n_dim,
+        .m = static_cast<int>(m64),
+        .n = static_cast<int>(n64),
         .A = static_cast<const float *>(w_view.ptr),
         .lda = w_view.ld,
         .x = static_cast<const float *>(go_contig->DataPtr()),
