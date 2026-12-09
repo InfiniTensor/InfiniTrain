@@ -10,6 +10,7 @@
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
+#include "infini_train/include/utils/strided_feedback.h"
 
 #include "infini_train/src/core/runtime/cuda/cuda_dispatch.h"
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
@@ -50,8 +51,16 @@ std::shared_ptr<Tensor> SliceForward(const std::shared_ptr<Tensor> &input,
   if (byte_offset < 0) {
     throw std::out_of_range("SliceForward: negative byte offset");
   }
-  return std::make_shared<Tensor>(*input, static_cast<size_t>(byte_offset),
-                                  new_dims, new_strides);
+  auto view = std::make_shared<Tensor>(*input, static_cast<size_t>(byte_offset),
+                                       new_dims, new_strides);
+  if (utils::StridedForceFallback()) {
+    utils::StridedFeedback::Instance().RecordFallback(
+        "CudaSlice", "force_contiguous_fallback", new_dims, new_strides);
+    return view->Contiguous();
+  }
+  utils::StridedFeedback::Instance().RecordHit("CudaSlice", new_dims,
+                                               new_strides);
+  return view;
 }
 
 template <typename T>

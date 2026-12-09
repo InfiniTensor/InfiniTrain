@@ -12,6 +12,8 @@
 #include "gtest/gtest.h"
 
 #include "infini_train/include/datatype.h"
+#include "infini_train/include/device.h"
+#include "infini_train/include/optimizer.h"
 #include "infini_train/include/tensor.h"
 #include "infini_train/include/utils/strided_feedback.h"
 
@@ -332,6 +334,105 @@ TEST_P(ViewStrideTransposeTest, StridedFeedbackCountersAndFallbackSwitch) {
   fb.DumpSummary();
   fb.ResetForTest();
   EXPECT_EQ(fb.TotalHits(), 0);
+}
+
+TEST_P(ViewStrideTransposeTest, SharedStorageAndExpandOptimizerUpdate) {
+  // Verify B4: shared-storage views (Transpose/View/Expand) + multi-step SGD
+  // and Adam parameter updates reflect updated storage immediately and match
+  // exact analytical gradient accumulation.
+  const std::vector<float> x_vals = {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f};
+  auto x = std::make_shared<Tensor>(x_vals.data(), std::vector<int64_t>{2, 3},
+                                    DataType::kFLOAT32, GetDevice());
+
+  // 1) SGD: 2 steps with shared-storage transposed weight and expanded bias.
+  {
+    const std::vector<float> w_init = {0.5f, -0.5f, 1.0f, 0.25f, 0.75f, -0.25f};
+    const std::vector<float> b_init = {0.1f, -0.2f};
+    auto w = std::make_shared<Tensor>(w_init.data(), std::vector<int64_t>{2, 3},
+                                      DataType::kFLOAT32, GetDevice());
+    auto b = std::make_shared<Tensor>(b_init.data(), std::vector<int64_t>{1, 2},
+                                      DataType::kFLOAT32, GetDevice());
+    w->RequiresGrad();
+    b->RequiresGrad();
+
+    // Persistent zero-copy view sharing storage with `w`.
+    auto w_shared_view = w->Transpose(0, 1);
+    EXPECT_EQ(w_shared_view->DataPtr(), w->DataPtr());
+
+    optimizers::SGD sgd({w, b}, /*learning_rate=*/0.1f);
+    const std::vector<float> go_vals = {1.0f, 1.0f, 1.0f, 1.0f};
+    auto go = std::make_shared<Tensor>(
+        go_vals.data(), std::vector<int64_t>{2, 2}, DataType::kFLOAT32,
+        GetDevice());
+
+    for (int step = 0; step < 2; ++step) {
+      sgd.ZeroGrad();
+      auto wt = w->Transpose(0, 1);
+      auto be = b->Expand({2, 2});
+      EXPECT_EQ(wt->DataPtr(), w->DataPtr());
+      EXPECT_EQ(be->DataPtr(), b->DataPtr());
+      auto y = x->Matmul(wt) + be;
+      y->Backward(go);
+      sgd.Step();
+    }
+
+    // Analytical SGD update: grad_b = [2, 2] per step -> b -= 0.1 * 2 * 2 = 0.4
+    test::ExpectTensorNear(b->Contiguous(), {-0.3f, -0.6f}, 1e-5f);
+    // grad_w (2x3) = go^T @ x = [[5, 7, 9], [5, 7, 9]] per step
+    // w_after = w_init - 0.2 * [[5,7,9],[5,7,9]]
+    test::ExpectTensorNear(
+        w->Contiguous(), {-0.5f, -1.9f, -0.8f, -0.75f, -0.65f, -2.05f}, 1e-5f);
+    // Shared-storage view must observe the updated weights without copying.
+    EXPECT_EQ(w_shared_view->DataPtr(), w->DataPtr());
+    test::ExpectTensorNear(
+        w_shared_view->Contiguous(),
+        {-0.5f, -0.75f, -1.9f, -0.65f, -0.8f, -2.05f}, 1e-5f);
+  }
+
+  // 2) Adam: 3 steps with zero-copy Transpose + Expand, verify parameter motion
+  // and shared-storage consistency.
+  {
+    const std::vector<float> w_init = {0.2f, 0.3f, 0.4f, -0.1f, 0.5f, -0.2f};
+    const std::vector<float> b_init = {0.0f, 0.0f};
+    auto w = std::make_shared<Tensor>(w_init.data(), std::vector<int64_t>{2, 3},
+                                      DataType::kFLOAT32, GetDevice());
+    auto b = std::make_shared<Tensor>(b_init.data(), std::vector<int64_t>{1, 2},
+                                      DataType::kFLOAT32, GetDevice());
+    w->RequiresGrad();
+    b->RequiresGrad();
+    auto w_view = w->Transpose(0, 1);
+
+    optimizers::Adam adam({w, b}, /*learning_rate=*/0.05f);
+    const std::vector<float> go_vals = {1.0f, -1.0f, 1.0f, -1.0f};
+    auto go = std::make_shared<Tensor>(
+        go_vals.data(), std::vector<int64_t>{2, 2}, DataType::kFLOAT32,
+        GetDevice());
+
+    for (int step = 0; step < 3; ++step) {
+      adam.ZeroGrad();
+      auto y = x->Matmul(w->Transpose(0, 1)) + b->Expand({2, 2});
+      y->Backward(go);
+      adam.Step();
+    }
+
+    // With constant grad_b = [+2, -2], Adam moves b[0] < 0 and b[1] > 0 by
+    // ~3*lr.
+    auto b_cpu = b->To(Device());
+    const auto *b_ptr = static_cast<const float *>(b_cpu.DataPtr());
+    EXPECT_LT(b_ptr[0], -0.1f);
+    EXPECT_GT(b_ptr[1], 0.1f);
+    EXPECT_EQ(w_view->DataPtr(), w->DataPtr());
+    // Transposed view must match explicit transpose of updated w.
+    auto w_cpu = w->To(Device());
+    auto wv_cpu = w_view->Contiguous()->To(Device());
+    const auto *wp = static_cast<const float *>(w_cpu.DataPtr());
+    const auto *wvp = static_cast<const float *>(wv_cpu.DataPtr());
+    for (int r = 0; r < 2; ++r) {
+      for (int c = 0; c < 3; ++c) {
+        EXPECT_NEAR(wvp[c * 2 + r], wp[r * 3 + c], 1e-6f);
+      }
+    }
+  }
 }
 
 INFINI_TRAIN_REGISTER_TEST(ViewStrideTransposeTest);

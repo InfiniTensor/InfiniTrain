@@ -9,6 +9,7 @@
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/dtype_dispatch.h"
 #include "infini_train/include/tensor.h"
+#include "infini_train/include/utils/strided_feedback.h"
 
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
 
@@ -908,6 +909,8 @@ inline std::shared_ptr<Tensor> EnsureContiguous(
   if (t == nullptr || t->IsContiguous()) {
     return t;
   }
+  utils::StridedFeedback::Instance().RecordFallback(
+      "CudaElementwise", "elementwise_non_contiguous", t->Dims(), t->Strides());
   return Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
       {t->GetDevice().type(), "ContiguousForward"}, t);
 }

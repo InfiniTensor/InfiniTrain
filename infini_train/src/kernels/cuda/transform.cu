@@ -10,6 +10,7 @@
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
+#include "infini_train/include/utils/strided_feedback.h"
 
 #include "infini_train/src/core/runtime/cuda/cuda_dispatch.h"
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
@@ -262,7 +263,15 @@ std::shared_ptr<Tensor> TransposeForward(const std::shared_ptr<Tensor> &input,
   std::vector<int64_t> out_strides = input->Strides();
   std::swap(out_dims[dim0], out_dims[dim1]);
   std::swap(out_strides[dim0], out_strides[dim1]);
-  return std::make_shared<Tensor>(*input, 0, out_dims, out_strides);
+  auto view = std::make_shared<Tensor>(*input, 0, out_dims, out_strides);
+  if (utils::StridedForceFallback()) {
+    utils::StridedFeedback::Instance().RecordFallback(
+        "CudaTranspose", "force_contiguous_fallback", out_dims, out_strides);
+    return view->Contiguous();
+  }
+  utils::StridedFeedback::Instance().RecordHit("CudaTranspose", out_dims,
+                                               out_strides);
+  return view;
 }
 
 std::shared_ptr<Tensor> TransposeBackward(
