@@ -39,7 +39,7 @@ __global__ void FillStridedKernel(T *data, T value, size_t size,
 
 void Fill(std::shared_ptr<Tensor> tensor, Scalar scalar) {
   const bool is_contiguous = tensor->IsContiguous();
-  if (!is_contiguous && common::HasBroadcastZeroStride(*tensor)) {
+  if (!is_contiguous && strided::HasBroadcastZeroStride(*tensor)) {
     throw std::runtime_error(
         "CUDA Fill: cannot safely fill a broadcast tensor with zero stride");
   }
@@ -64,15 +64,16 @@ void Fill(std::shared_ptr<Tensor> tensor, Scalar scalar) {
     }
     utils::StridedFeedback::Instance().RecordHit("CudaFill", tensor->Dims(),
                                                  tensor->Strides());
-    const auto meta = common_strided::MakeCudaStridedMeta(tensor->Dims(),
-                                                          tensor->Strides());
+    const auto meta =
+        common_strided::MakeCudaStridedMeta(tensor->Dims(), tensor->Strides());
     core::cuda::DispatchCudaFunc<INFINI_ALL_NUMERIC_TYPES>(
         tensor->Dtype(),
         [=]<typename T>() {
           const T casted_value = scalar.to<T>();
-          FillStridedKernel<T><<<num_blocks, threads_per_block, 0, cuda_stream>>>(
-              static_cast<T *>(tensor->DataPtr()), casted_value, num_tokens,
-              meta);
+          auto *ptr = static_cast<T *>(tensor->DataPtr());
+          FillStridedKernel<T>
+              <<<num_blocks, threads_per_block, 0, cuda_stream>>>(
+                  ptr, casted_value, num_tokens, meta);
         },
         "CUDA FillStrided");
     return;

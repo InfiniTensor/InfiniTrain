@@ -21,7 +21,7 @@ std::shared_ptr<Tensor> ReduceOpForward(
     const std::shared_ptr<Tensor> &input_in, const int64_t dim,
     const bool keep_dim,
     const std::function<float(const float *, int64_t)> &reduce_fn) {
-  auto input = common::EnsureContiguousWithFeedback(
+  auto input = strided::EnsureContiguousWithFeedback(
       input_in, "CpuReduceForward", "non_contiguous_input");
   const auto &input_dims = input->Dims();
   int64_t actual_dim = dim < 0 ? dim + input_dims.size() : dim;
@@ -63,11 +63,11 @@ std::shared_ptr<Tensor> ReduceOpBackwardMask(
     const std::shared_ptr<Tensor> &reduced_in,
     const std::vector<int64_t> &input_dims, const int64_t dim,
     const bool keep_dim, const std::function<bool(float, float)> &mask_fn) {
-  auto input = common::EnsureContiguousWithFeedback(
+  auto input = strided::EnsureContiguousWithFeedback(
       input_in, "CpuReduceBackward", "non_contiguous_input");
-  auto grad_output = common::EnsureContiguousWithFeedback(
+  auto grad_output = strided::EnsureContiguousWithFeedback(
       grad_output_in, "CpuReduceBackward", "non_contiguous_grad_output");
-  auto reduced = common::EnsureContiguousWithFeedback(
+  auto reduced = strided::EnsureContiguousWithFeedback(
       reduced_in, "CpuReduceBackward", "non_contiguous_reduced");
   std::vector<int64_t> grad_output_dims = grad_output->Dims();
   int64_t actual_dim = dim < 0 ? dim + input_dims.size() : dim;
@@ -111,7 +111,7 @@ std::shared_ptr<Tensor> ReduceOpBackward(
     const std::shared_ptr<Tensor> &grad_output_in,
     const std::vector<int64_t> &input_dims, const int64_t dim,
     const bool keep_dim, const std::function<float(float, int64_t)> &scale_fn) {
-  auto grad_output = common::EnsureContiguousWithFeedback(
+  auto grad_output = strided::EnsureContiguousWithFeedback(
       grad_output_in, "CpuReduceBackward", "non_contiguous_grad_output");
   int64_t actual_dim = dim < 0 ? dim + input_dims.size() : dim;
   CHECK_GE(actual_dim, 0);

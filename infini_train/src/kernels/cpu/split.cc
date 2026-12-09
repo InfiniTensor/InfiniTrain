@@ -5,9 +5,8 @@
 #include <functional>
 #include <memory>
 #include <numeric>
-#include <ostream>
 #include <stdexcept>
-#include <utility>
+#include <unordered_map>
 #include <vector>
 
 #include "glog/logging.h"
@@ -70,7 +69,7 @@ std::shared_ptr<Tensor> SplitBackward(
        start += split_size, ++idx) {
     auto output_dims = input_dims;
     output_dims[dim] = std::min(split_size, input_dims[dim] - start);
-    const auto grad_output = common::EnsureContiguousWithFeedback(
+    const auto grad_output = strided::EnsureContiguousWithFeedback(
         grad_outputs[idx], "CpuSplitBackward", "non_contiguous_grad_output");
     for (int dim_idx = 0; dim_idx < grad_input->Dims().size(); ++dim_idx) {
       CHECK_EQ(output_dims[dim_idx], grad_output->Dims()[dim_idx]);

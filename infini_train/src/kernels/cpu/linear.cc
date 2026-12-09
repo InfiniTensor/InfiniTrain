@@ -18,12 +18,12 @@ std::shared_ptr<Tensor> LinearForward(const std::shared_ptr<Tensor> &input_in,
                                       const std::shared_ptr<Tensor> &weight_in,
                                       bool transpose,
                                       const std::shared_ptr<Tensor> &bias_in) {
-  auto input = common::EnsureContiguousWithFeedback(
+  auto input = strided::EnsureContiguousWithFeedback(
       input_in, "CpuLinearForward", "non_contiguous_input");
-  auto weight = common::EnsureContiguousWithFeedback(
+  auto weight = strided::EnsureContiguousWithFeedback(
       weight_in, "CpuLinearForward", "non_contiguous_weight");
-  auto bias = common::EnsureContiguousWithFeedback(
-      bias_in, "CpuLinearForward", "non_contiguous_bias");
+  auto bias = strided::EnsureContiguousWithFeedback(bias_in, "CpuLinearForward",
+                                                    "non_contiguous_bias");
   /*
   transpose:  output = input * weight^T + bias
   output[*, out_features] = input[*, in_features] * weight[out_features,
@@ -72,9 +72,9 @@ std::shared_ptr<Tensor> LinearBackwardInput(
     const std::shared_ptr<Tensor> &grad_output_in, bool transpose,
     int64_t in_features, int64_t out_features,
     const std::vector<int64_t> &input_dims) {
-  auto weight = common::EnsureContiguousWithFeedback(
+  auto weight = strided::EnsureContiguousWithFeedback(
       weight_in, "CpuLinearBackwardInput", "non_contiguous_weight");
-  auto grad_output = common::EnsureContiguousWithFeedback(
+  auto grad_output = strided::EnsureContiguousWithFeedback(
       grad_output_in, "CpuLinearBackwardInput", "non_contiguous_grad_output");
   /*
   transpose: grad_input = grad_output * weight
@@ -101,9 +101,9 @@ std::shared_ptr<Tensor> LinearBackwardWeight(
     const std::shared_ptr<Tensor> &input_in,
     const std::shared_ptr<Tensor> &grad_output_in, bool transpose,
     int64_t in_features, int64_t out_features) {
-  auto input = common::EnsureContiguousWithFeedback(
+  auto input = strided::EnsureContiguousWithFeedback(
       input_in, "CpuLinearBackwardWeight", "non_contiguous_input");
-  auto grad_output = common::EnsureContiguousWithFeedback(
+  auto grad_output = strided::EnsureContiguousWithFeedback(
       grad_output_in, "CpuLinearBackwardWeight", "non_contiguous_grad_output");
   /*
   transpose:
@@ -130,7 +130,7 @@ std::shared_ptr<Tensor> LinearBackwardWeight(
 
 std::shared_ptr<Tensor> LinearBackwardBias(
     const std::shared_ptr<Tensor> &grad_output_in, int64_t out_features) {
-  auto grad_output = common::EnsureContiguousWithFeedback(
+  auto grad_output = strided::EnsureContiguousWithFeedback(
       grad_output_in, "CpuLinearBackwardBias", "non_contiguous_grad_output");
   /*
   grad_bias[out_features] = grad_output[*, out_features].sum(axis=0)

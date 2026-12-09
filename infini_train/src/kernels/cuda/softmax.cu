@@ -115,7 +115,7 @@ void LaunchForward(const std::shared_ptr<Tensor> &output,
 
 std::shared_ptr<Tensor> SoftmaxForward(const std::shared_ptr<Tensor> &input_in,
                                        int64_t dim) {
-  auto input = common::EnsureContiguousWithFeedback(
+  auto input = strided::EnsureContiguousWithFeedback(
       input_in, "CudaSoftmaxForward", "non_contiguous_input");
   auto dtype = input->Dtype();
   const auto &input_dims = input->Dims();
@@ -217,9 +217,9 @@ void LaunchBackward(const std::shared_ptr<Tensor> &grad_input,
 std::shared_ptr<Tensor> SoftmaxBackward(
     const std::shared_ptr<Tensor> &grad_output_in,
     const std::shared_ptr<Tensor> &output_in, int64_t dim) {
-  auto grad_output = common::EnsureContiguousWithFeedback(
+  auto grad_output = strided::EnsureContiguousWithFeedback(
       grad_output_in, "CudaSoftmaxBackward", "non_contiguous_grad_output");
-  auto output = common::EnsureContiguousWithFeedback(
+  auto output = strided::EnsureContiguousWithFeedback(
       output_in, "CudaSoftmaxBackward", "non_contiguous_output");
   auto grad_output_dtype = grad_output->Dtype();
   auto output_dtype = output->Dtype();

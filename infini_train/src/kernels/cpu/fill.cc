@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <memory>
 #include <stdexcept>
+#include <vector>
 
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
@@ -18,7 +19,7 @@
 namespace infini_train::kernels::cpu {
 void Fill(std::shared_ptr<Tensor> tensor, Scalar scalar) {
   const bool is_contiguous = tensor->IsContiguous();
-  if (!is_contiguous && common::HasBroadcastZeroStride(*tensor)) {
+  if (!is_contiguous && strided::HasBroadcastZeroStride(*tensor)) {
     throw std::runtime_error(
         "CPU Fill: cannot safely fill a broadcast tensor with zero stride");
   }
@@ -37,7 +38,7 @@ void Fill(std::shared_ptr<Tensor> tensor, Scalar scalar) {
           std::fill(data, data + numel, casted_value);
         } else {
           for (size_t i = 0; i < numel; ++i) {
-            const int64_t off = common::ComputeStridedElementOffset(
+            const int64_t off = strided::ComputeStridedElementOffset(
                 static_cast<int64_t>(i), dims, strides);
             data[off] = casted_value;
           }

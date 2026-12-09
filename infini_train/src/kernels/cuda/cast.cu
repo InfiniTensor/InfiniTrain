@@ -48,7 +48,7 @@ std::shared_ptr<Tensor> Cast(std::shared_ptr<Tensor> input, DataType dtype) {
       is_strided && !utils::StridedForceFallback() &&
       input->Dims().size() <= common_strided::kMaxStridedDims;
   if (is_strided && !can_strided) {
-    input = common::EnsureContiguousWithFeedback(
+    input = strided::EnsureContiguousWithFeedback(
         input, "CudaCast",
         utils::StridedForceFallback() ? "force_contiguous_fallback"
                                       : "rank_exceeds_limit");

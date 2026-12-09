@@ -16,6 +16,7 @@
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/nn/functional.h"
+#include "infini_train/include/nn/modules/module.h"
 #include "infini_train/include/nn/modules/normalization.h"
 #include "infini_train/include/optimizer.h"
 #include "infini_train/include/tensor.h"
@@ -595,11 +596,12 @@ TEST_P(ViewStrideTransposeTest, StridedFeedbackThreadSafety) {
 
 TEST_P(ViewStrideTransposeTest,
        ZeroCopyNarrowPermuteChunkSplitSqueezeUnsqueeze) {
+  using Dims = std::vector<int64_t>;
+  const auto dev = GetDevice();
   std::vector<float> vals(24);
   std::iota(vals.begin(), vals.end(), 0.0f);
-  auto base = std::make_shared<Tensor>(vals.data(),
-                                       std::vector<int64_t>{2, 3, 4},
-                                       DataType::kFLOAT32, GetDevice());
+  auto base = std::make_shared<Tensor>(vals.data(), Dims{2, 3, 4},
+                                       DataType::kFLOAT32, dev);
   base->RequiresGrad();
 
   // Narrow: zero-copy + invalid bounds checks.
@@ -672,10 +674,10 @@ TEST_P(ViewStrideTransposeTest, StridedFillAndCastZeroCorruption) {
       base, {0, 1, 2, 3, 4, 99, 99, 7, 8, 99, 99, 11, 12, 13, 14, 15});
 
   // Broadcast Fill must fail cleanly rather than corrupting aliased slots.
-  auto expanded =
-      std::make_shared<Tensor>(std::vector<int64_t>{2, 1}, DataType::kFLOAT32,
-                               GetDevice())
-          ->Expand({2, 4});
+  using Dims = std::vector<int64_t>;
+  auto base21 =
+      std::make_shared<Tensor>(Dims{2, 1}, DataType::kFLOAT32, GetDevice());
+  auto expanded = base21->Expand({2, 4});
   EXPECT_THROW(expanded->Fill(1.0f), std::runtime_error);
 
   // Strided Cast parity against contiguous Cast.
@@ -689,51 +691,50 @@ TEST_P(ViewStrideTransposeTest, StridedFillAndCastZeroCorruption) {
 }
 
 TEST_P(ViewStrideTransposeTest, StridedLayerNormRMSNormAndLinearParity) {
+  using Dims = std::vector<int64_t>;
+  const auto dev = GetDevice();
+  const auto f32 = DataType::kFLOAT32;
+  auto make_t = [&](const std::vector<float> &d, const Dims &s) {
+    auto t = std::make_shared<Tensor>(d.data(), s, f32, dev);
+    t->RequiresGrad();
+    return t;
+  };
   const int64_t B = 2, T = 3, C = 4, C_full = 6;
   std::vector<float> vals(B * T * C_full);
   for (size_t i = 0; i < vals.size(); ++i) {
     vals[i] = 0.1f * static_cast<float>((i % 13) - 6);
   }
-  auto src_strided = std::make_shared<Tensor>(
-      vals.data(), std::vector<int64_t>{B, T, C_full}, DataType::kFLOAT32,
-      GetDevice());
-  src_strided->RequiresGrad();
-  auto src_ref = std::make_shared<Tensor>(
-      vals.data(), std::vector<int64_t>{B, T, C_full}, DataType::kFLOAT32,
-      GetDevice());
-  src_ref->RequiresGrad();
+  auto src_strided = make_t(vals, {B, T, C_full});
+  auto src_ref = make_t(vals, {B, T, C_full});
 
   auto x = src_strided->Slice(2, 0, C);
   auto x_ref = src_ref->Slice(2, 0, C)->Contiguous();
   ASSERT_FALSE(x->IsContiguous());
 
   // 1. LayerNorm forward & backward parity on 3D strided tensor.
-  auto ln = std::make_shared<nn::LayerNorm>(std::vector<int64_t>{C}, 1e-5f,
-                                            GetDevice());
-  auto ln_ref = std::make_shared<nn::LayerNorm>(std::vector<int64_t>{C}, 1e-5f,
-                                                GetDevice());
+  auto ln = std::make_shared<nn::LayerNorm>(Dims{C}, 1e-5f, dev);
+  auto ln_ref = std::make_shared<nn::LayerNorm>(Dims{C}, 1e-5f, dev);
   auto y_ln = (*ln)({x})[0];
   auto y_ln_ref = (*ln_ref)({x_ref})[0];
   ExpectTensorsClose(y_ln, y_ln_ref, 1e-5f);
 
   std::vector<float> go_vals(B * T * C, 0.5f);
-  auto go = std::make_shared<Tensor>(go_vals.data(), y_ln->Dims(),
-                                     DataType::kFLOAT32, GetDevice());
+  auto go = std::make_shared<Tensor>(go_vals.data(), y_ln->Dims(), f32, dev);
   y_ln->Backward(go);
   y_ln_ref->Backward(go);
   ExpectTensorsClose(src_strided->grad(), src_ref->grad(), 1e-4f);
-  ExpectTensorsClose(
-      ln->parameter(nn::LayerNorm::kParamWeightName)->grad(),
-      ln_ref->parameter(nn::LayerNorm::kParamWeightName)->grad(), 1e-4f);
-  ExpectTensorsClose(
-      ln->parameter(nn::LayerNorm::kParamBiasName)->grad(),
-      ln_ref->parameter(nn::LayerNorm::kParamBiasName)->grad(), 1e-4f);
+  auto ln_w = ln->parameter(nn::LayerNorm::kParamWeightName);
+  auto ln_ref_w = ln_ref->parameter(nn::LayerNorm::kParamWeightName);
+  ExpectTensorsClose(ln_w->grad(), ln_ref_w->grad(), 1e-4f);
+  auto ln_b = ln->parameter(nn::LayerNorm::kParamBiasName);
+  auto ln_ref_b = ln_ref->parameter(nn::LayerNorm::kParamBiasName);
+  ExpectTensorsClose(ln_b->grad(), ln_ref_b->grad(), 1e-4f);
 
   // 2. RMSNorm forward & backward parity on 3D strided tensor.
   src_strided->ZeroGrad();
   src_ref->ZeroGrad();
-  auto rms = std::make_shared<nn::RMSNorm>(C, 1e-6f, GetDevice());
-  auto rms_ref = std::make_shared<nn::RMSNorm>(C, 1e-6f, GetDevice());
+  auto rms = std::make_shared<nn::RMSNorm>(C, 1e-6f, dev);
+  auto rms_ref = std::make_shared<nn::RMSNorm>(C, 1e-6f, dev);
   auto y_rms = (*rms)({x})[0];
   auto y_rms_ref = (*rms_ref)({x_ref})[0];
   ExpectTensorsClose(y_rms, y_rms_ref, 1e-5f);
@@ -750,14 +751,8 @@ TEST_P(ViewStrideTransposeTest, StridedLayerNormRMSNormAndLinearParity) {
   for (size_t i = 0; i < w_vals.size(); ++i) {
     w_vals[i] = 0.05f * static_cast<float>((i % 7) - 3);
   }
-  auto w_base = std::make_shared<Tensor>(
-      w_vals.data(), std::vector<int64_t>{C, O}, DataType::kFLOAT32,
-      GetDevice());
-  w_base->RequiresGrad();
-  auto w_base_ref = std::make_shared<Tensor>(
-      w_vals.data(), std::vector<int64_t>{C, O}, DataType::kFLOAT32,
-      GetDevice());
-  w_base_ref->RequiresGrad();
+  auto w_base = make_t(w_vals, {C, O});
+  auto w_base_ref = make_t(w_vals, {C, O});
 
   std::vector<float> b_vals(O, 0.25f);
   auto b = std::make_shared<Tensor>(b_vals.data(), std::vector<int64_t>{O},
@@ -789,19 +784,21 @@ TEST_P(ViewStrideTransposeTest,
        NonContiguousRepeatInterleaveMaskSoftmaxAndReduce) {
   // Reproduces LLaMA-3 GQA pattern: Slice -> View -> Transpose(1,2) ->
   // View({B, H_kv, 1, T, D}) -> RepeatInterleave(n_rep, 2) -> Reshape.
+  using Dims = std::vector<int64_t>;
+  const auto dev = GetDevice();
+  const auto f32 = DataType::kFLOAT32;
+  auto make_t = [&](const std::vector<float> &d, const Dims &s) {
+    auto t = std::make_shared<Tensor>(d.data(), s, f32, dev);
+    t->RequiresGrad();
+    return t;
+  };
   const int64_t B = 2, T = 3, KV = 2, D = 4, n_rep = 2;
   std::vector<float> vals(B * T * KV * D);
   for (size_t i = 0; i < vals.size(); ++i) {
     vals[i] = 0.05f * static_cast<float>(static_cast<int>(i % 19) - 9);
   }
-  auto k_src = std::make_shared<Tensor>(
-      vals.data(), std::vector<int64_t>{B, T, KV, D}, DataType::kFLOAT32,
-      GetDevice());
-  k_src->RequiresGrad();
-  auto k_ref_src = std::make_shared<Tensor>(
-      vals.data(), std::vector<int64_t>{B, T, KV, D}, DataType::kFLOAT32,
-      GetDevice());
-  k_ref_src->RequiresGrad();
+  auto k_src = make_t(vals, {B, T, KV, D});
+  auto k_ref_src = make_t(vals, {B, T, KV, D});
 
   auto k_t = k_src->Transpose(1, 2);
   auto k_rep = k_t->View({B, KV, 1, T, D})
@@ -834,12 +831,10 @@ TEST_P(ViewStrideTransposeTest,
   ExpectTensorsClose(masked, masked_ref, 1e-5f);
 
   auto total = (k_rep->Transpose(0, 1) * 1.0f);
-  auto go = std::make_shared<Tensor>(total->Dims(), DataType::kFLOAT32,
-                                     GetDevice());
+  auto go = std::make_shared<Tensor>(total->Dims(), f32, dev);
   go->Fill(0.5f);
   total->Backward(go);
-  auto go_ref = std::make_shared<Tensor>(k_rep_ref->Dims(), DataType::kFLOAT32,
-                                         GetDevice());
+  auto go_ref = std::make_shared<Tensor>(k_rep_ref->Dims(), f32, dev);
   go_ref->Fill(0.5f);
   k_rep_ref->Backward(go_ref);
   ExpectTensorsClose(k_src->grad(), k_ref_src->grad(), 1e-4f);

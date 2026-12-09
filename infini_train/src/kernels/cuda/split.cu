@@ -127,7 +127,7 @@ std::shared_ptr<Tensor> LaunchSplitBackward(
   std::vector<std::shared_ptr<Tensor>> contig_grads;
   contig_grads.reserve(grad_outputs.size());
   for (const auto &grad_output : grad_outputs) {
-    contig_grads.push_back(common::EnsureContiguousWithFeedback(
+    contig_grads.push_back(strided::EnsureContiguousWithFeedback(
         grad_output, "CudaSplitBackward", "non_contiguous_grad_output"));
   }
 

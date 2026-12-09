@@ -38,7 +38,8 @@ LinearBlasView PrepareLinearBlasMatrix(const std::shared_ptr<Tensor> &t,
                                        int64_t rows, int64_t cols,
                                        const std::string &op_name) {
   if (t->IsContiguous()) {
-    return {t, t->DataPtr(), false, static_cast<int>(std::max<int64_t>(cols, 1))};
+    const int ld = static_cast<int>(std::max<int64_t>(cols, 1));
+    return {t, t->DataPtr(), false, ld};
   }
   const auto &dims = t->Dims();
   const auto &strides = t->Strides();
@@ -58,19 +59,17 @@ LinearBlasView PrepareLinearBlasMatrix(const std::shared_ptr<Tensor> &t,
   if (!force_fallback && outer_contiguous) {
     if (s_col == 1 && (rows <= 1 || s_row >= cols)) {
       utils::StridedFeedback::Instance().RecordHit(op_name, dims, strides);
-      const int ld = static_cast<int>(
-          rows > 1 ? s_row : std::max<int64_t>(cols, 1));
-      return {t, t->DataPtr(), false, ld};
+      const int64_t raw_ld = rows > 1 ? s_row : std::max<int64_t>(cols, 1);
+      return {t, t->DataPtr(), false, static_cast<int>(raw_ld)};
     }
     if (rank == 2 && s_row == 1 && (cols <= 1 || s_col >= rows)) {
       utils::StridedFeedback::Instance().RecordHit(op_name, dims, strides);
-      const int ld = static_cast<int>(
-          cols > 1 ? s_col : std::max<int64_t>(rows, 1));
-      return {t, t->DataPtr(), true, ld};
+      const int64_t raw_ld = cols > 1 ? s_col : std::max<int64_t>(rows, 1);
+      return {t, t->DataPtr(), true, static_cast<int>(raw_ld)};
     }
   }
 
-  auto contig = common::EnsureContiguousWithFeedback(
+  auto contig = strided::EnsureContiguousWithFeedback(
       t, op_name,
       force_fallback ? "force_contiguous_fallback" : "non_blas_linear_layout");
   return {contig, contig->DataPtr(), false,
@@ -137,7 +136,7 @@ std::shared_ptr<Tensor> LinearForward(const std::shared_ptr<Tensor> &input,
 
   const float beta = bias_in ? 1.0f : 0.0f;
   if (bias_in) {
-    auto bias = common::EnsureContiguousWithFeedback(
+    auto bias = strided::EnsureContiguousWithFeedback(
         bias_in, "CudaLinearForward", "non_contiguous_bias");
     CHECK_EQ(bias->Dims().size(), 1);
     CHECK_EQ(bias->Dims()[0], out_features);
@@ -165,7 +164,7 @@ std::shared_ptr<Tensor> LinearForward(const std::shared_ptr<Tensor> &input,
   // matrix-vector). cublasSgemv does not support bf16, so bf16 falls through to
   // Gemm.
   if (bs == 1 && dtype == DataType::kFLOAT32) {
-    auto input_contig = common::EnsureContiguousWithFeedback(
+    auto input_contig = strided::EnsureContiguousWithFeedback(
         input, "CudaLinearForward", "non_contiguous_sgemv_input");
     SgemvCuda(
         device,
@@ -184,8 +183,8 @@ std::shared_ptr<Tensor> LinearForward(const std::shared_ptr<Tensor> &input,
             .beta = beta,
         });
   } else {
-    const auto in_view = PrepareLinearBlasMatrix(
-        input, bs, in_features, "CudaLinearForward");
+    const auto in_view =
+        PrepareLinearBlasMatrix(input, bs, in_features, "CudaLinearForward");
     Dispatcher::Instance().Call<void>(
         {device.type(), "Gemm"}, device,
         GemmParams{
@@ -269,27 +268,27 @@ std::shared_ptr<Tensor> LinearBackwardInput(
   // matrix-vector). cublasSgemv does not support bf16, so bf16 falls through to
   // Gemm.
   if (bs == 1 && compute_dtype == DataType::kFLOAT32) {
-    auto go_contig = common::EnsureContiguousWithFeedback(
+    auto go_contig = strided::EnsureContiguousWithFeedback(
         grad_output_promoted, "CudaLinearBackwardInput",
         "non_contiguous_sgemv_grad_output");
-    SgemvCuda(
-        grad_output->GetDevice(),
-        SgemvParams{
-            .trans = eff_w_trans ? GemmTranspose::kTranspose
-                                 : GemmTranspose::kNoTranspose,
-            .m = static_cast<int>(w_view.physical_transposed
-                                      ? weight->Dims()[0]
-                                      : weight->Dims()[1]),
-            .n = static_cast<int>(w_view.physical_transposed
-                                      ? weight->Dims()[1]
-                                      : weight->Dims()[0]),
-            .A = static_cast<const float *>(w_view.ptr),
-            .lda = w_view.ld,
-            .x = static_cast<const float *>(go_contig->DataPtr()),
-            .y = static_cast<float *>(grad_input->DataPtr()),
-            .alpha = 1.0f,
-            .beta = 0.0f,
-        });
+    const auto &w_dims = weight->Dims();
+    const int m_dim = static_cast<int>(
+        w_view.physical_transposed ? w_dims[0] : w_dims[1]);
+    const int n_dim = static_cast<int>(
+        w_view.physical_transposed ? w_dims[1] : w_dims[0]);
+    SgemvParams params{
+        .trans = eff_w_trans ? GemmTranspose::kTranspose
+                             : GemmTranspose::kNoTranspose,
+        .m = m_dim,
+        .n = n_dim,
+        .A = static_cast<const float *>(w_view.ptr),
+        .lda = w_view.ld,
+        .x = static_cast<const float *>(go_contig->DataPtr()),
+        .y = static_cast<float *>(grad_input->DataPtr()),
+        .alpha = 1.0f,
+        .beta = 0.0f,
+    };
+    SgemvCuda(grad_output->GetDevice(), params);
   } else {
     const auto go_view = PrepareLinearBlasMatrix(
         grad_output_promoted, bs, out_features, "CudaLinearBackwardInput");
@@ -361,8 +360,8 @@ std::shared_ptr<Tensor> LinearBackwardWeight(
   // C = d_weight.T[out_features, in_features]
   // A = d_output.T[out_features, bs]
   // B = input.T[in_features, bs]
-  const auto in_view = PrepareLinearBlasMatrix(
-      input, bs, in_features, "CudaLinearBackwardWeight");
+  const auto in_view = PrepareLinearBlasMatrix(input, bs, in_features,
+                                               "CudaLinearBackwardWeight");
   const auto go_view = PrepareLinearBlasMatrix(
       grad_output_promoted, bs, out_features, "CudaLinearBackwardWeight");
   const auto &a_view = transpose ? in_view : go_view;
@@ -396,7 +395,7 @@ std::shared_ptr<Tensor> LinearBackwardWeight(
 
 std::shared_ptr<Tensor> LinearBackwardBias(
     const std::shared_ptr<Tensor> &grad_output_in, int64_t out_features) {
-  auto grad_output = common::EnsureContiguousWithFeedback(
+  auto grad_output = strided::EnsureContiguousWithFeedback(
       grad_output_in, "CudaLinearBackwardBias", "non_contiguous_grad_output");
   const auto &dims = grad_output->Dims();
   CHECK_GE(dims.size(), 2);

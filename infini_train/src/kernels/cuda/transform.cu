@@ -289,8 +289,7 @@ std::shared_ptr<Tensor> PermuteForward(const std::shared_ptr<Tensor> &input,
   const auto &in_strides = input->Strides();
   const int64_t ndim = static_cast<int64_t>(in_dims.size());
   if (static_cast<int64_t>(dims.size()) != ndim) {
-    throw std::invalid_argument(
-        "PermuteForward: permutation rank mismatch");
+    throw std::invalid_argument("PermuteForward: permutation rank mismatch");
   }
   std::vector<int64_t> out_dims(ndim);
   std::vector<int64_t> out_strides(ndim);
@@ -397,10 +396,10 @@ __global__ void MaskLeadsForwardKernel(const T *input, const T *mask, T *output,
 std::shared_ptr<Tensor> MaskForward(const std::shared_ptr<Tensor> &input_in,
                                     const std::shared_ptr<Tensor> &mask_in,
                                     float value) {
-  auto input = common::EnsureContiguousWithFeedback(
+  auto input = strided::EnsureContiguousWithFeedback(
       input_in, "CudaMaskForward", "non_contiguous_input");
-  auto mask = common::EnsureContiguousWithFeedback(
-      mask_in, "CudaMaskForward", "non_contiguous_mask");
+  auto mask = strided::EnsureContiguousWithFeedback(mask_in, "CudaMaskForward",
+                                                    "non_contiguous_mask");
   auto input_shape = input->Dims();
   auto mask_shape = mask->Dims();
   auto dtype = input->Dtype();
@@ -485,10 +484,10 @@ __global__ void MaskLeadsBackwardKernel(const T *grad_output, const T *mask,
 std::shared_ptr<Tensor> MaskBackward(
     const std::shared_ptr<Tensor> &grad_output_in,
     const std::shared_ptr<Tensor> &mask_in) {
-  auto grad_output = common::EnsureContiguousWithFeedback(
+  auto grad_output = strided::EnsureContiguousWithFeedback(
       grad_output_in, "CudaMaskBackward", "non_contiguous_grad_output");
-  auto mask = common::EnsureContiguousWithFeedback(
-      mask_in, "CudaMaskBackward", "non_contiguous_mask");
+  auto mask = strided::EnsureContiguousWithFeedback(mask_in, "CudaMaskBackward",
+                                                    "non_contiguous_mask");
   auto output_shape = grad_output->Dims();
   auto mask_shape = mask->Dims();
   auto dtype = grad_output->Dtype();
@@ -600,7 +599,7 @@ std::shared_ptr<Tensor> RepeatInterleaveForward(
       is_strided && !utils::StridedForceFallback() &&
       input_in->Dims().size() <= common_strided::kMaxStridedDims;
   if (is_strided && !can_strided) {
-    input = common::EnsureContiguousWithFeedback(
+    input = strided::EnsureContiguousWithFeedback(
         input_in, "CudaRepeatInterleave",
         utils::StridedForceFallback() ? "force_contiguous_fallback"
                                       : "rank_exceeds_limit");
@@ -690,7 +689,7 @@ __global__ void RepeatInterleaveBackwardKernel(const T *grad_output,
 std::shared_ptr<Tensor> RepeatInterleaveBackward(
     const std::shared_ptr<Tensor> &grad_output_in,
     const std::vector<int64_t> &input_dims, int64_t dim) {
-  auto grad_output = common::EnsureContiguousWithFeedback(
+  auto grad_output = strided::EnsureContiguousWithFeedback(
       grad_output_in, "CudaRepeatInterleaveBackward",
       "non_contiguous_grad_output");
   CHECK_GE(dim, 0);

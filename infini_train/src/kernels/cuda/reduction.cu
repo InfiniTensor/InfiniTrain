@@ -128,7 +128,7 @@ template <typename ReduceFunc, template <typename> class FinalizeOp>
 std::shared_ptr<Tensor> ReduceOpForward(const std::shared_ptr<Tensor> &input_in,
                                         const int64_t dim,
                                         const bool keep_dim) {
-  auto input = common::EnsureContiguousWithFeedback(
+  auto input = strided::EnsureContiguousWithFeedback(
       input_in, "CudaReduceForward", "non_contiguous_input");
   const auto &input_dims = input->Dims();
   int64_t actual_dim = dim < 0 ? dim + input_dims.size() : dim;
@@ -183,11 +183,11 @@ std::shared_ptr<Tensor> ReduceOpBackward(
     const std::shared_ptr<Tensor> &reduced_in,
     const std::vector<int64_t> &input_dims, const int64_t dim, bool keep_dim,
     bool is_mean, bool is_masked) {
-  auto grad_output = common::EnsureContiguousWithFeedback(
+  auto grad_output = strided::EnsureContiguousWithFeedback(
       grad_output_in, "CudaReduceBackward", "non_contiguous_grad_output");
-  auto input = common::EnsureContiguousWithFeedback(
+  auto input = strided::EnsureContiguousWithFeedback(
       input_in, "CudaReduceBackward", "non_contiguous_input");
-  auto reduced = common::EnsureContiguousWithFeedback(
+  auto reduced = strided::EnsureContiguousWithFeedback(
       reduced_in, "CudaReduceBackward", "non_contiguous_reduced");
   int64_t actual_dim = dim < 0 ? dim + input_dims.size() : dim;
   CHECK_GE(actual_dim, 0);

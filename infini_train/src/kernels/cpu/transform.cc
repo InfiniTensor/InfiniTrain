@@ -24,8 +24,8 @@ namespace infini_train::kernels::cpu {
 
 std::shared_ptr<Tensor> TrilForward(const std::shared_ptr<Tensor> &input_in,
                                     int64_t diagonal) {
-  auto input = common::EnsureContiguousWithFeedback(
-      input_in, "CpuTrilForward", "non_contiguous_input");
+  auto input = strided::EnsureContiguousWithFeedback(input_in, "CpuTrilForward",
+                                                     "non_contiguous_input");
   CHECK_EQ(input->Dims().size(), 2);
 
   auto output = std::make_shared<Tensor>(input->Dims(), input->Dtype(),
@@ -45,7 +45,7 @@ std::shared_ptr<Tensor> TrilForward(const std::shared_ptr<Tensor> &input_in,
 
 std::shared_ptr<Tensor> TrilBackward(
     const std::shared_ptr<Tensor> &grad_output_in, int64_t diagonal) {
-  auto grad_output = common::EnsureContiguousWithFeedback(
+  auto grad_output = strided::EnsureContiguousWithFeedback(
       grad_output_in, "CpuTrilBackward", "non_contiguous_grad_output");
   auto grad_input = std::make_shared<Tensor>(
       grad_output->Dims(), grad_output->Dtype(), grad_output->GetDevice());
@@ -64,8 +64,8 @@ std::shared_ptr<Tensor> TrilBackward(
 
 std::shared_ptr<Tensor> TriuForward(const std::shared_ptr<Tensor> &input_in,
                                     int64_t diagonal) {
-  auto input = common::EnsureContiguousWithFeedback(
-      input_in, "CpuTriuForward", "non_contiguous_input");
+  auto input = strided::EnsureContiguousWithFeedback(input_in, "CpuTriuForward",
+                                                     "non_contiguous_input");
   CHECK_EQ(input->Dims().size(), 2);
 
   auto output = std::make_shared<Tensor>(input->Dims(), input->Dtype(),
@@ -85,7 +85,7 @@ std::shared_ptr<Tensor> TriuForward(const std::shared_ptr<Tensor> &input_in,
 
 std::shared_ptr<Tensor> TriuBackward(
     const std::shared_ptr<Tensor> &grad_output_in, int64_t diagonal) {
-  auto grad_output = common::EnsureContiguousWithFeedback(
+  auto grad_output = strided::EnsureContiguousWithFeedback(
       grad_output_in, "CpuTriuBackward", "non_contiguous_grad_output");
   CHECK_EQ(grad_output->Dims().size(), 2);
 
@@ -131,8 +131,7 @@ std::shared_ptr<Tensor> PermuteForward(const std::shared_ptr<Tensor> &input,
   const auto &in_strides = input->Strides();
   const int64_t ndim = static_cast<int64_t>(in_dims.size());
   if (static_cast<int64_t>(dims.size()) != ndim) {
-    throw std::invalid_argument(
-        "PermuteForward: permutation rank mismatch");
+    throw std::invalid_argument("PermuteForward: permutation rank mismatch");
   }
   std::vector<int64_t> out_dims(ndim);
   std::vector<int64_t> out_strides(ndim);
@@ -167,10 +166,10 @@ std::shared_ptr<Tensor> PermuteBackward(
 std::shared_ptr<Tensor> MaskForward(const std::shared_ptr<Tensor> &input_in,
                                     const std::shared_ptr<Tensor> &mask_in,
                                     float value) {
-  auto input = common::EnsureContiguousWithFeedback(
-      input_in, "CpuMaskForward", "non_contiguous_input");
-  auto mask = common::EnsureContiguousWithFeedback(
-      mask_in, "CpuMaskForward", "non_contiguous_mask");
+  auto input = strided::EnsureContiguousWithFeedback(input_in, "CpuMaskForward",
+                                                     "non_contiguous_input");
+  auto mask = strided::EnsureContiguousWithFeedback(mask_in, "CpuMaskForward",
+                                                    "non_contiguous_mask");
   CHECK_EQ(input->NumElements() % mask->NumElements(), 0);
   CHECK_EQ(static_cast<int>(input->Dtype()), static_cast<int>(mask->Dtype()));
   auto output = std::make_shared<Tensor>(input->Dims(), input->Dtype(),
@@ -194,10 +193,10 @@ std::shared_ptr<Tensor> MaskForward(const std::shared_ptr<Tensor> &input_in,
 std::shared_ptr<Tensor> MaskBackward(
     const std::shared_ptr<Tensor> &grad_output_in,
     const std::shared_ptr<Tensor> &mask_in) {
-  auto grad_output = common::EnsureContiguousWithFeedback(
+  auto grad_output = strided::EnsureContiguousWithFeedback(
       grad_output_in, "CpuMaskBackward", "non_contiguous_grad_output");
-  auto mask = common::EnsureContiguousWithFeedback(
-      mask_in, "CpuMaskBackward", "non_contiguous_mask");
+  auto mask = strided::EnsureContiguousWithFeedback(mask_in, "CpuMaskBackward",
+                                                    "non_contiguous_mask");
   CHECK_EQ(grad_output->NumElements() % mask->NumElements(), 0);
   CHECK_EQ(static_cast<int>(grad_output->Dtype()),
            static_cast<int>(mask->Dtype()));
@@ -255,7 +254,8 @@ std::shared_ptr<Tensor> RepeatInterleaveForward(
     return output;
   }
 
-  const auto &in_strides = input->Strides();
+  const auto &d = input_dims;
+  const auto &s = input->Strides();
   const int64_t total_elements = outer * dim_size * repeat * inner;
   for (int64_t idx = 0; idx < total_elements; ++idx) {
     const int64_t j = idx % inner;
@@ -263,10 +263,9 @@ std::shared_ptr<Tensor> RepeatInterleaveForward(
     const int64_t o = tmp / (dim_size * repeat);
     const int64_t di = (tmp / repeat) % dim_size;
     const int64_t in_linear = (o * dim_size + di) * inner + j;
-    const int64_t in_off = common::ComputeStridedElementOffset(
-        in_linear, input_dims, in_strides);
-    std::memcpy(output_ptr + idx * elem_size,
-                input_ptr + in_off * elem_size, elem_size);
+    const int64_t off = strided::ComputeStridedElementOffset(in_linear, d, s);
+    std::memcpy(output_ptr + idx * elem_size, input_ptr + off * elem_size,
+                elem_size);
   }
 
   return output;
@@ -275,7 +274,7 @@ std::shared_ptr<Tensor> RepeatInterleaveForward(
 std::shared_ptr<Tensor> RepeatInterleaveBackward(
     const std::shared_ptr<Tensor> &grad_output_in,
     const std::vector<int64_t> &input_dims, int64_t dim) {
-  auto grad_output = common::EnsureContiguousWithFeedback(
+  auto grad_output = strided::EnsureContiguousWithFeedback(
       grad_output_in, "CpuRepeatInterleaveBackward",
       "non_contiguous_grad_output");
   CHECK_GE(dim, 0);

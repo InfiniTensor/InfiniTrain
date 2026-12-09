@@ -1,5 +1,6 @@
 #include "infini_train/src/kernels/common/strided_helper.h"
 
+#include <stddef.h>
 #include <stdint.h>
 
 #include <memory>
@@ -11,7 +12,7 @@
 #include "infini_train/include/tensor.h"
 #include "infini_train/include/utils/strided_feedback.h"
 
-namespace infini_train::kernels::common {
+namespace infini_train::kernels::strided {
 
 std::shared_ptr<Tensor> EnsureContiguousWithFeedback(
     const std::shared_ptr<Tensor> &t, const std::string &op_name,
@@ -53,4 +54,4 @@ int64_t ComputeStridedElementOffset(int64_t linear_idx,
   return offset;
 }
 
-}  // namespace infini_train::kernels::common
+}  // namespace infini_train::kernels::strided

@@ -13,7 +13,7 @@
 namespace infini_train::kernels::cpu {
 std::shared_ptr<Tensor> SoftmaxForward(const std::shared_ptr<Tensor> &input_in,
                                        int64_t dim) {
-  auto input = common::EnsureContiguousWithFeedback(
+  auto input = strided::EnsureContiguousWithFeedback(
       input_in, "CpuSoftmaxForward", "non_contiguous_input");
   dim = dim < 0 ? input->Dims().size() + dim : dim;
   auto output = std::make_shared<Tensor>(input->Dims(), input->Dtype(),
@@ -64,9 +64,9 @@ std::shared_ptr<Tensor> SoftmaxForward(const std::shared_ptr<Tensor> &input_in,
 std::shared_ptr<Tensor> SoftmaxBackward(
     const std::shared_ptr<Tensor> &grad_output_in,
     const std::shared_ptr<Tensor> &output_in, int64_t dim) {
-  auto grad_output = common::EnsureContiguousWithFeedback(
+  auto grad_output = strided::EnsureContiguousWithFeedback(
       grad_output_in, "CpuSoftmaxBackward", "non_contiguous_grad_output");
-  auto output = common::EnsureContiguousWithFeedback(
+  auto output = strided::EnsureContiguousWithFeedback(
       output_in, "CpuSoftmaxBackward", "non_contiguous_output");
   dim = dim < 0 ? output->Dims().size() + dim : dim;
   auto grad_input = std::make_shared<Tensor>(output->Dims(), output->Dtype(),

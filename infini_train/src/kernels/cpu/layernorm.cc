@@ -38,12 +38,12 @@ LayerNormForward(const std::shared_ptr<Tensor> &input_in,
   const bool has_strided = !input->IsContiguous() || !weight->IsContiguous() ||
                            !bias->IsContiguous();
   if (has_strided && utils::StridedForceFallback()) {
-    input = common::EnsureContiguousWithFeedback(input, "CpuLayerNormForward",
-                                                 "force_contiguous_fallback");
-    weight = common::EnsureContiguousWithFeedback(weight, "CpuLayerNormForward",
+    input = strided::EnsureContiguousWithFeedback(input, "CpuLayerNormForward",
                                                   "force_contiguous_fallback");
-    bias = common::EnsureContiguousWithFeedback(bias, "CpuLayerNormForward",
-                                                "force_contiguous_fallback");
+    weight = strided::EnsureContiguousWithFeedback(
+        weight, "CpuLayerNormForward", "force_contiguous_fallback");
+    bias = strided::EnsureContiguousWithFeedback(bias, "CpuLayerNormForward",
+                                                 "force_contiguous_fallback");
   } else if (has_strided) {
     utils::StridedFeedback::Instance().RecordHit(
         "CpuLayerNormForward", input->Dims(), input->Strides());
@@ -132,17 +132,17 @@ LayerNormBackward(const std::shared_ptr<Tensor> &input_in,
                            !rstd->IsContiguous() ||
                            !grad_output->IsContiguous();
   if (has_strided && utils::StridedForceFallback()) {
-    input = common::EnsureContiguousWithFeedback(input, "CpuLayerNormBackward",
-                                                 "force_contiguous_fallback");
-    weight = common::EnsureContiguousWithFeedback(
+    input = strided::EnsureContiguousWithFeedback(input, "CpuLayerNormBackward",
+                                                  "force_contiguous_fallback");
+    weight = strided::EnsureContiguousWithFeedback(
         weight, "CpuLayerNormBackward", "force_contiguous_fallback");
-    bias = common::EnsureContiguousWithFeedback(bias, "CpuLayerNormBackward",
-                                                "force_contiguous_fallback");
-    mean = common::EnsureContiguousWithFeedback(mean, "CpuLayerNormBackward",
-                                                "force_contiguous_fallback");
-    rstd = common::EnsureContiguousWithFeedback(rstd, "CpuLayerNormBackward",
-                                                "force_contiguous_fallback");
-    grad_output = common::EnsureContiguousWithFeedback(
+    bias = strided::EnsureContiguousWithFeedback(bias, "CpuLayerNormBackward",
+                                                 "force_contiguous_fallback");
+    mean = strided::EnsureContiguousWithFeedback(mean, "CpuLayerNormBackward",
+                                                 "force_contiguous_fallback");
+    rstd = strided::EnsureContiguousWithFeedback(rstd, "CpuLayerNormBackward",
+                                                 "force_contiguous_fallback");
+    grad_output = strided::EnsureContiguousWithFeedback(
         grad_output, "CpuLayerNormBackward", "force_contiguous_fallback");
   } else if (has_strided) {
     utils::StridedFeedback::Instance().RecordHit(
@@ -156,8 +156,12 @@ LayerNormBackward(const std::shared_ptr<Tensor> &input_in,
   const auto &go_strides = grad_output->Strides();
   const auto &m_strides = mean->Strides();
   const auto &r_strides = rstd->Strides();
-  const int64_t in_s0 = in_strides[0], in_s1 = in_strides[1], in_s2 = in_strides[2];
-  const int64_t go_s0 = go_strides[0], go_s1 = go_strides[1], go_s2 = go_strides[2];
+  const int64_t in_s0 = in_strides[0];
+  const int64_t in_s1 = in_strides[1];
+  const int64_t in_s2 = in_strides[2];
+  const int64_t go_s0 = go_strides[0];
+  const int64_t go_s1 = go_strides[1];
+  const int64_t go_s2 = go_strides[2];
   const int64_t w_s0 = weight->Strides()[0];
   const int64_t m_s0 = m_strides[0], m_s1 = m_strides[1];
   const int64_t r_s0 = r_strides[0], r_s1 = r_strides[1];
@@ -190,7 +194,8 @@ LayerNormBackward(const std::shared_ptr<Tensor> &input_in,
       float dnorm_mean = 0.0f;
       float dnorm_norm_mean = 0.0f;
       for (int i = 0; i < embed_dim; ++i) {
-        const float norm_bti = (in_ptr[in_base + i * in_s2] - mean_bt) * rstd_bt;
+        const float norm_bti =
+            (in_ptr[in_base + i * in_s2] - mean_bt) * rstd_bt;
         const float dnorm_i = w_ptr[i * w_s0] * go_ptr[go_base + i * go_s2];
         dnorm_mean += dnorm_i;
         dnorm_norm_mean += dnorm_i * norm_bti;
@@ -199,7 +204,8 @@ LayerNormBackward(const std::shared_ptr<Tensor> &input_in,
       dnorm_norm_mean = dnorm_norm_mean / embed_dim;
 
       for (int i = 0; i < embed_dim; ++i) {
-        const float norm_bti = (in_ptr[in_base + i * in_s2] - mean_bt) * rstd_bt;
+        const float norm_bti =
+            (in_ptr[in_base + i * in_s2] - mean_bt) * rstd_bt;
         const float go_val = go_ptr[go_base + i * go_s2];
         const float dnorm_i = w_ptr[i * w_s0] * go_val;
         gb_ptr[i] += go_val;

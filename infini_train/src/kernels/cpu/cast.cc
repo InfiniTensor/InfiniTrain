@@ -23,8 +23,8 @@ namespace infini_train::kernels::cpu {
 std::shared_ptr<Tensor> Cast(std::shared_ptr<Tensor> input, DataType dtype) {
   const bool is_strided = input && !input->IsContiguous();
   if (is_strided && utils::StridedForceFallback()) {
-    input = common::EnsureContiguousWithFeedback(input, "CpuCast",
-                                                 "force_contiguous_fallback");
+    input = strided::EnsureContiguousWithFeedback(input, "CpuCast",
+                                                  "force_contiguous_fallback");
   } else if (is_strided) {
     utils::StridedFeedback::Instance().RecordHit("CpuCast", input->Dims(),
                                                  input->Strides());
@@ -51,7 +51,7 @@ std::shared_ptr<Tensor> Cast(std::shared_ptr<Tensor> input, DataType dtype) {
         } else {
 #pragma omp parallel for
           for (size_t i = 0; i < numel; ++i) {
-            const int64_t off = common::ComputeStridedElementOffset(
+            const int64_t off = strided::ComputeStridedElementOffset(
                 static_cast<int64_t>(i), dims, strides);
             dst[i] = common::cpu::Cast<Tdst>(src[off]);
           }
