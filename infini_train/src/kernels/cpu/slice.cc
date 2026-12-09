@@ -1,8 +1,10 @@
+#include <stddef.h>
 #include <stdint.h>
 
 #include <functional>
 #include <memory>
 #include <stdexcept>
+#include <unordered_map>
 #include <vector>
 
 #include "glog/logging.h"
