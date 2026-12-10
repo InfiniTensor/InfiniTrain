@@ -1,0 +1,27 @@
+E20261210 01:33:41.312781 140221290086400 main.cc:754] step    1/20 | train loss 4.638884 | lr 1.00e-04 | (205.35 ms | 19946 tok/s | peak used:  6418 MB | peak reserved:  6720 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261210 01:33:41.407747 140221290086400 main.cc:754] step    2/20 | train loss 4.597893 | lr 1.00e-04 | (94.51 ms | 43338 tok/s | peak used:  6418 MB | peak reserved:  6720 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261210 01:33:41.502707 140221290086400 main.cc:754] step    3/20 | train loss 4.619952 | lr 1.00e-04 | (94.93 ms | 43149 tok/s | peak used:  6418 MB | peak reserved:  6720 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261210 01:33:41.598803 140221290086400 main.cc:754] step    4/20 | train loss 4.515414 | lr 1.00e-04 | (96.06 ms | 42638 tok/s | peak used:  6418 MB | peak reserved:  6720 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261210 01:33:41.693778 140221290086400 main.cc:754] step    5/20 | train loss 4.177652 | lr 1.00e-04 | (94.93 ms | 43146 tok/s | peak used:  6418 MB | peak reserved:  6720 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261210 01:33:41.788049 140221290086400 main.cc:754] step    6/20 | train loss 4.355225 | lr 1.00e-04 | (94.23 ms | 43470 tok/s | peak used:  6418 MB | peak reserved:  6720 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261210 01:33:41.883042 140221290086400 main.cc:754] step    7/20 | train loss 4.251441 | lr 1.00e-04 | (94.96 ms | 43133 tok/s | peak used:  6418 MB | peak reserved:  6720 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261210 01:33:41.978009 140221290086400 main.cc:754] step    8/20 | train loss 4.312381 | lr 1.00e-04 | (94.93 ms | 43147 tok/s | peak used:  6418 MB | peak reserved:  6720 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261210 01:33:42.073010 140221290086400 main.cc:754] step    9/20 | train loss 4.211323 | lr 1.00e-04 | (94.95 ms | 43136 tok/s | peak used:  6418 MB | peak reserved:  6720 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261210 01:33:42.167992 140221290086400 main.cc:754] step   10/20 | train loss 4.228105 | lr 1.00e-04 | (94.95 ms | 43138 tok/s | peak used:  6418 MB | peak reserved:  6720 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261210 01:33:42.262993 140221290086400 main.cc:754] step   11/20 | train loss 4.393016 | lr 1.00e-04 | (94.97 ms | 43130 tok/s | peak used:  6418 MB | peak reserved:  6720 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261210 01:33:42.357958 140221290086400 main.cc:754] step   12/20 | train loss 4.257225 | lr 1.00e-04 | (94.94 ms | 43144 tok/s | peak used:  6418 MB | peak reserved:  6720 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261210 01:33:42.452964 140221290086400 main.cc:754] step   13/20 | train loss 4.204463 | lr 1.00e-04 | (94.96 ms | 43132 tok/s | peak used:  6418 MB | peak reserved:  6720 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261210 01:33:42.548035 140221290086400 main.cc:754] step   14/20 | train loss 3.966495 | lr 1.00e-04 | (95.03 ms | 43101 tok/s | peak used:  6418 MB | peak reserved:  6720 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261210 01:33:42.643086 140221290086400 main.cc:754] step   15/20 | train loss 4.267285 | lr 1.00e-04 | (95.02 ms | 43108 tok/s | peak used:  6418 MB | peak reserved:  6720 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261210 01:33:42.738111 140221290086400 main.cc:754] step   16/20 | train loss 4.366868 | lr 1.00e-04 | (95.00 ms | 43117 tok/s | peak used:  6418 MB | peak reserved:  6720 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261210 01:33:42.833182 140221290086400 main.cc:754] step   17/20 | train loss 4.382294 | lr 1.00e-04 | (95.04 ms | 43097 tok/s | peak used:  6418 MB | peak reserved:  6720 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261210 01:33:42.928229 140221290086400 main.cc:754] step   18/20 | train loss 4.429502 | lr 1.00e-04 | (95.02 ms | 43108 tok/s | peak used:  6418 MB | peak reserved:  6720 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261210 01:33:43.023344 140221290086400 main.cc:754] step   19/20 | train loss 4.316917 | lr 1.00e-04 | (95.09 ms | 43076 tok/s | peak used:  6418 MB | peak reserved:  6720 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261210 01:33:43.118380 140221290086400 main.cc:754] step   20/20 | train loss 4.346103 | lr 1.00e-04 | (95.00 ms | 43115 tok/s | peak used:  6418 MB | peak reserved:  6720 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+========== InfiniTrain StridedFeedback Summary ==========
+FORCE_CONTIGUOUS_FALLBACK: ON
+  [Matmul] zero_copy_hits=0 contiguous_fallbacks=2880 last_reason=forced_contiguous_fallback dims=[16,12,256,64] strides=[196608,16384,64,1]
+  [CudaTranspose] zero_copy_hits=0 contiguous_fallbacks=2400 last_reason=force_contiguous_fallback dims=[16,256,12,64] strides=[196608,64,16384,1]
+  [CudaSlice] zero_copy_hits=0 contiguous_fallbacks=960 last_reason=force_contiguous_fallback dims=[1,1,256,256] strides=[1048576,1048576,1024,1]
+  TOTAL hits=0 fallbacks=6240
+=========================================================

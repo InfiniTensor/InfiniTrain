@@ -1,0 +1,17 @@
+E20261210 01:34:22.126954 139788122808320 main.cc:754] step    1/5 | train loss 4.638884 | lr 1.00e-04 | (551.15 ms | 7432 tok/s | peak used:  6418 MB | peak reserved:  6592 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261210 01:34:22.646874 139788122808320 main.cc:754] step    2/5 | train loss 4.597893 | lr 1.00e-04 | (519.44 ms | 7885 tok/s | peak used:  6418 MB | peak reserved:  6592 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261210 01:34:23.114019 139788122808320 main.cc:754] step    3/5 | train loss 4.619952 | lr 1.00e-04 | (467.10 ms | 8769 tok/s | peak used:  6418 MB | peak reserved:  6560 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261210 01:34:23.611563 139788122808320 main.cc:754] step    4/5 | train loss 4.515414 | lr 1.00e-04 | (497.49 ms | 8233 tok/s | peak used:  6418 MB | peak reserved:  6592 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261210 01:34:24.074370 139788122808320 main.cc:754] step    5/5 | train loss 4.177652 | lr 1.00e-04 | (462.76 ms | 8851 tok/s | peak used:  6418 MB | peak reserved:  6528 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+========== InfiniTrain StridedFeedback Summary ==========
+FORCE_CONTIGUOUS_FALLBACK: ON
+  [Matmul] zero_copy_hits=0 contiguous_fallbacks=720 last_reason=forced_contiguous_fallback dims=[16,12,256,64] strides=[196608,16384,64,1]
+  [CudaTranspose] zero_copy_hits=0 contiguous_fallbacks=600 last_reason=force_contiguous_fallback dims=[16,256,12,64] strides=[196608,64,16384,1]
+  [CudaSlice] zero_copy_hits=0 contiguous_fallbacks=240 last_reason=force_contiguous_fallback dims=[1,1,256,256] strides=[1048576,1048576,1024,1]
+  TOTAL hits=0 fallbacks=1560
+=========================================================
+total 884
+drwxr-xr-x 2 root root   4096 Dec 10 01:34 .
+drwxr-xr-x 3 root root   4096 Dec 10 01:34 ..
+-rw-r--r-- 1 root root 863966 Dec 10 01:34 gpt2.records.log.rank0
+-rw-r--r-- 1 root root  29346 Dec 10 01:34 gpt2.report.rank0

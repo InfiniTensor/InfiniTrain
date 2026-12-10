@@ -1,0 +1,81 @@
+Note: Google Test filter = *ViewStrideTranspose*
+[==========] Running 18 tests from 3 test suites.
+[----------] Global test environment set-up.
+[----------] 15 tests from CPU/ViewStrideTransposeTest
+[ RUN      ] CPU/ViewStrideTransposeTest.ContiguousAndNonContiguousMetadata/0
+[       OK ] CPU/ViewStrideTransposeTest.ContiguousAndNonContiguousMetadata/0 (0 ms)
+[ RUN      ] CPU/ViewStrideTransposeTest.Transpose2D3D4DAndNegativeDims/0
+[       OK ] CPU/ViewStrideTransposeTest.Transpose2D3D4DAndNegativeDims/0 (0 ms)
+[ RUN      ] CPU/ViewStrideTransposeTest.ViewReshapeAndInvalidViewError/0
+[       OK ] CPU/ViewStrideTransposeTest.ViewReshapeAndInvalidViewError/0 (0 ms)
+[ RUN      ] CPU/ViewStrideTransposeTest.ZeroCopySliceStorageOffsetAndErrors/0
+[       OK ] CPU/ViewStrideTransposeTest.ZeroCopySliceStorageOffsetAndErrors/0 (0 ms)
+[ RUN      ] CPU/ViewStrideTransposeTest.TransposeViewMatmulForwardBackward/0
+[       OK ] CPU/ViewStrideTransposeTest.TransposeViewMatmulForwardBackward/0 (0 ms)
+[ RUN      ] CPU/ViewStrideTransposeTest.ExpandZeroCopyAndGradientAccumulation/0
+[       OK ] CPU/ViewStrideTransposeTest.ExpandZeroCopyAndGradientAccumulation/0 (0 ms)
+[ RUN      ] CPU/ViewStrideTransposeTest.MultiHeadAttentionTrainingStepLoop/0
+[       OK ] CPU/ViewStrideTransposeTest.MultiHeadAttentionTrainingStepLoop/0 (0 ms)
+[ RUN      ] CPU/ViewStrideTransposeTest.StridedFeedbackCountersAndFallbackSwitch/0
+========== InfiniTrain StridedFeedback Summary ==========
+  [Elementwise] zero_copy_hits=0 contiguous_fallbacks=1 last_reason=elementwise_non_contiguous dims=[2,3] strides=[1,1]
+  [Matmul] zero_copy_hits=2 contiguous_fallbacks=0 dims=[2,3] strides=[3,1]
+  TOTAL hits=2 fallbacks=1
+=========================================================
+========== InfiniTrain StridedFeedback Summary ==========
+  [Elementwise] zero_copy_hits=0 contiguous_fallbacks=1 last_reason=elementwise_non_contiguous dims=[2,3] strides=[1,1]
+  [Matmul] zero_copy_hits=2 contiguous_fallbacks=0 dims=[2,3] strides=[3,1]
+  TOTAL hits=2 fallbacks=1
+=========================================================
+[       OK ] CPU/ViewStrideTransposeTest.StridedFeedbackCountersAndFallbackSwitch/0 (0 ms)
+[ RUN      ] CPU/ViewStrideTransposeTest.SharedStorageAndExpandOptimizerUpdate/0
+[       OK ] CPU/ViewStrideTransposeTest.SharedStorageAndExpandOptimizerUpdate/0 (76 ms)
+[ RUN      ] CPU/ViewStrideTransposeTest.PackedQKVOuterBatchMatmulAndStridedElementwise/0
+[       OK ] CPU/ViewStrideTransposeTest.PackedQKVOuterBatchMatmulAndStridedElementwise/0 (9 ms)
+[ RUN      ] CPU/ViewStrideTransposeTest.StridedFeedbackThreadSafety/0
+[       OK ] CPU/ViewStrideTransposeTest.StridedFeedbackThreadSafety/0 (9 ms)
+[ RUN      ] CPU/ViewStrideTransposeTest.ZeroCopyNarrowPermuteChunkSplitSqueezeUnsqueeze/0
+[       OK ] CPU/ViewStrideTransposeTest.ZeroCopyNarrowPermuteChunkSplitSqueezeUnsqueeze/0 (0 ms)
+[ RUN      ] CPU/ViewStrideTransposeTest.StridedFillAndCastZeroCorruption/0
+[       OK ] CPU/ViewStrideTransposeTest.StridedFillAndCastZeroCorruption/0 (34 ms)
+[ RUN      ] CPU/ViewStrideTransposeTest.StridedLayerNormRMSNormAndLinearParity/0
+[       OK ] CPU/ViewStrideTransposeTest.StridedLayerNormRMSNormAndLinearParity/0 (0 ms)
+[ RUN      ] CPU/ViewStrideTransposeTest.NonContiguousRepeatInterleaveMaskSoftmaxAndReduce/0
+[       OK ] CPU/ViewStrideTransposeTest.NonContiguousRepeatInterleaveMaskSoftmaxAndReduce/0 (0 ms)
+[----------] 15 tests from CPU/ViewStrideTransposeTest (130 ms total)
+
+[----------] 1 test from CPU/ViewStrideTransposeBench
+[ RUN      ] CPU/ViewStrideTransposeBench.ProfileTransposeMatmulAndContiguous/0
+/data/InfiniTrain/tests/tensor/test_view_stride_transpose_bench.cc:74: Skipped
+Set INFINI_TRAIN_RUN_BENCH=1 to run performance profile.
+
+[  SKIPPED ] CPU/ViewStrideTransposeBench.ProfileTransposeMatmulAndContiguous/0 (0 ms)
+[----------] 1 test from CPU/ViewStrideTransposeBench (0 ms total)
+
+[----------] 2 tests from CPU/ViewStrideTransposeGoldenTest
+[ RUN      ] CPU/ViewStrideTransposeGoldenTest.UnaryForwardBackwardParityVsPyTorch/0
+[       OK ] CPU/ViewStrideTransposeGoldenTest.UnaryForwardBackwardParityVsPyTorch/0 (0 ms)
+[ RUN      ] CPU/ViewStrideTransposeGoldenTest.MatmulForwardBackwardParityVsPyTorch/0
+[       OK ] CPU/ViewStrideTransposeGoldenTest.MatmulForwardBackwardParityVsPyTorch/0 (0 ms)
+[----------] 2 tests from CPU/ViewStrideTransposeGoldenTest (0 ms total)
+
+[----------] Global test environment tear-down
+[==========] 18 tests from 3 test suites ran. (130 ms total)
+[  PASSED  ] 17 tests.
+[  SKIPPED ] 1 test, listed below:
+[  SKIPPED ] CPU/ViewStrideTransposeBench.ProfileTransposeMatmulAndContiguous/0
+========== InfiniTrain StridedFeedback Summary ==========
+  [CpuReduceForward] zero_copy_hits=0 contiguous_fallbacks=1 last_reason=non_contiguous_input dims=[2,2,3,4] strides=[24,4,8,1]
+  [CpuSoftmaxForward] zero_copy_hits=0 contiguous_fallbacks=1 last_reason=non_contiguous_input dims=[2,2,3,4] strides=[24,4,8,1]
+  [CpuMaskForward] zero_copy_hits=0 contiguous_fallbacks=2 last_reason=non_contiguous_mask dims=[3,4] strides=[1,3]
+  [CpuLinearBackwardWeight] zero_copy_hits=0 contiguous_fallbacks=1 last_reason=non_contiguous_input dims=[2,3,4] strides=[18,6,1]
+  [CpuLinearBackwardInput] zero_copy_hits=0 contiguous_fallbacks=1 last_reason=non_contiguous_weight dims=[5,4] strides=[1,5]
+  [CpuLinearForward] zero_copy_hits=0 contiguous_fallbacks=2 last_reason=non_contiguous_weight dims=[5,4] strides=[1,5]
+  [Elementwise] zero_copy_hits=0 contiguous_fallbacks=5 last_reason=elementwise_non_contiguous dims=[4,2,3,4] strides=[12,48,4,1]
+  [CpuLayerNormBackward] zero_copy_hits=1 contiguous_fallbacks=0 dims=[2,3,4] strides=[18,6,1]
+  [CpuRepeatInterleaveBackward] zero_copy_hits=0 contiguous_fallbacks=1 last_reason=non_contiguous_grad_output dims=[2,2,2,3,4] strides=[12,48,24,4,1]
+  [CpuLayerNormForward] zero_copy_hits=1 contiguous_fallbacks=0 dims=[2,3,4] strides=[18,6,1]
+  [CpuCast] zero_copy_hits=1 contiguous_fallbacks=0 dims=[4,4] strides=[1,4]
+  [CpuFill] zero_copy_hits=1 contiguous_fallbacks=0 dims=[2,2] strides=[4,1]
+  TOTAL hits=4 fallbacks=14
+=========================================================

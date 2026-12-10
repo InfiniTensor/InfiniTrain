@@ -1,0 +1,17 @@
+E20261210 01:36:34.759757 140172433600512 main.cc:729] step    1/5 | train loss 4.898497 | lr 1.00e-05 | (335.92 ms | 762 tok/s | peak used: 23047 MB | peak reserved: 23168 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261210 01:36:35.071260 140172433600512 main.cc:729] step    2/5 | train loss 4.544492 | lr 1.00e-05 | (311.18 ms | 823 tok/s | peak used: 23047 MB | peak reserved: 23168 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261210 01:36:35.375158 140172433600512 main.cc:729] step    3/5 | train loss 4.141642 | lr 1.00e-05 | (303.85 ms | 843 tok/s | peak used: 23047 MB | peak reserved: 23168 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261210 01:36:35.678042 140172433600512 main.cc:729] step    4/5 | train loss 4.324594 | lr 1.00e-05 | (302.84 ms | 845 tok/s | peak used: 23047 MB | peak reserved: 23168 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261210 01:36:35.980995 140172433600512 main.cc:729] step    5/5 | train loss 3.969528 | lr 1.00e-05 | (302.90 ms | 845 tok/s | peak used: 23047 MB | peak reserved: 23168 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+========== InfiniTrain StridedFeedback Summary ==========
+FORCE_CONTIGUOUS_FALLBACK: ON
+  [Matmul] zero_copy_hits=0 contiguous_fallbacks=960 last_reason=forced_contiguous_fallback dims=[4,32,64,64] strides=[131072,4096,64,1]
+  [CudaTranspose] zero_copy_hits=0 contiguous_fallbacks=800 last_reason=force_contiguous_fallback dims=[4,64,8,64] strides=[32768,64,4096,1]
+  [CudaSlice] zero_copy_hits=0 contiguous_fallbacks=726 last_reason=force_contiguous_fallback dims=[4,64,8,32] strides=[32768,512,64,2]
+  TOTAL hits=0 fallbacks=2486
+=========================================================
+total 1764
+drwxr-xr-x 2 root root    4096 Dec 10 01:36 .
+drwxr-xr-x 5 root root    4096 Dec 10 01:36 ..
+-rw-r--r-- 1 root root 1758038 Dec 10 01:36 llama3.records.log.rank0
+-rw-r--r-- 1 root root   35504 Dec 10 01:36 llama3.report.rank0

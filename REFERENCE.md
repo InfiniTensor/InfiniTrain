@@ -8,7 +8,7 @@
 
 ## AI 辅助工程说明
 - 在本赛题开发与验证过程中，使用 AI 编码助手（Antigravity / Gemini）辅助完成部分 C++/CUDA 代码草拟、PyTorch 黄金测试脚本与 C++ GTest 脚手架生成、构建问题排查及技术文档整理。
-- 全部设计边界决策、代码人工审查与整理、PyTorch 2.10.0 黄金对拍验收、CPU/BI-V150 实机测试复核、算子级 A/B Profile 核验及最终 PR 提交均由本人（李天明 / `determine123`）主导并承担全部责任，不存在未经人工设计与审查直接提交的生成代码。
+- 全部设计边界决策、代码人工审查与整理、PyTorch 2.10.0 黄金对拍验收、CPU / BI-V150 / NVIDIA RTX 5090 & RTX 4090 实机测试复核、算子级与模型级 A/B 及 `nsys` Profile 核验与最终 PR 提交均由本人（李天明 / `determine123`）主导并承担全部责任，不存在未经人工设计与审查直接提交的生成代码。
 
 ---
 
@@ -50,6 +50,16 @@
 4. **本人对参考内容的修改与优化说明**：
    - 在 `CMakeLists.txt` 增加默认关闭的 `USE_COREX=OFF` 选项，并在 7 个头文件/CUDA 核中增加 `#if defined(USE_COREX) || defined(__ILUVATAR__)` 轻量编译兼容（`cub/version.cuh` 条件包含、`ixblasGemmEx` `CUDA_R_32F`、`__half`/`__ix_bfloat16` 经 `float` 桥接、`Tanh`、`WarpMask`、跳过 `ivcore11` 无硬件 FP64 `atomicAdd` 路径），完全不影响 NVIDIA `nvcc` 构建。
 5. **开源协议类型**：商业/平台预装 SDK（仅作为编译器与运行时链接库调用，未拷贝其任何源码或头文件进入仓库）。
+6. **其他补充说明**：无。
+
+### 参考资源 4
+1. **参考开源项目 / 资源名称**：GPT-2 (`karpathy/llmc-starter-pack`)、Llama-3.2-1B (`unsloth/Llama-3.2-1B`) 与 TinyShakespeare 公开评测数据及 NVIDIA CUDA 12.8 / Nsight Systems 工具链
+2. **参考资源链接**：https://huggingface.co/datasets/karpathy/llmc-starter-pack 、https://huggingface.co/unsloth/Llama-3.2-1B
+3. **参考的具体内容**：
+   - 仅作为端到端训练回归（B6/B7/B8）测试权重、分词语料及硬件 Profiler（`nsys stats`）测量对象使用，通过 InfiniTrain 仓库既有 `scripts/assets/prepare_llama3_assets.py` 转换为 LLMC FP32 二进制进行实机评测。
+4. **本人对参考内容的修改与优化说明**：
+   - 未向代码库引入任何模型权重大文件或第三方实现代码；全部端到端 A/B 实验、显存峰值统计及 `nsys` Kernel 分析均基于上述公开基准数据独立复现完成。
+5. **开源协议类型**：CC0 / MIT / Llama 3.2 Community License（仅作为本地验证集输入，不随 PR 分发权重）。
 6. **其他补充说明**：无。
 
 ---
