@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "infini_train/include/autograd/function.h"
+#include "infini_train/include/datatype.h"
 
 namespace infini_train {
 class Tensor;
@@ -53,6 +54,7 @@ class AdaptiveAvgPool2d : public Function {
  private:
   std::pair<int64_t, int64_t> output_size_;
   std::vector<int64_t> input_dims_;
+  DataType input_dtype_ = DataType::kFLOAT32;
 };
 
 }  // namespace infini_train::autograd

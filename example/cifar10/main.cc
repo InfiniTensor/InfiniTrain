@@ -175,11 +175,26 @@ class DynamicGradScaler {
     found_inf_->Fill(0.0f);
     const float inv_scale = 1.0f / scale_;
     auto dev_type = device_.type();
-    for (const auto &p : params) {
-      auto g = p->grad();
-      if (g) {
-        Dispatcher::Instance().Call<void>({dev_type, "UnscaleGradAndCheckInf"},
-                                          g, inv_scale, found_inf_);
+    if (dev_type == Device::DeviceType::kCUDA) {
+      std::vector<std::shared_ptr<Tensor>> grads;
+      grads.reserve(params.size());
+      for (const auto &p : params) {
+        if (auto g = p->grad()) {
+          grads.push_back(std::move(g));
+        }
+      }
+      if (!grads.empty()) {
+        Dispatcher::Instance().Call<void>(
+            {dev_type, "UnscaleGradAndCheckInfMultiTensor"}, grads, inv_scale,
+            found_inf_);
+      }
+    } else {
+      for (const auto &p : params) {
+        auto g = p->grad();
+        if (g) {
+          Dispatcher::Instance().Call<void>(
+              {dev_type, "UnscaleGradAndCheckInf"}, g, inv_scale, found_inf_);
+        }
       }
     }
     if (ddp_pg != nullptr) {
@@ -646,18 +661,24 @@ void TrainWorker(const nn::parallel::Rank &rank) {
       scheduler->Step();
       ++global_step;
 
-      auto loss_cpu = loss->To(Device());
-      const float loss_val = static_cast<const float *>(loss_cpu.DataPtr())[0];
-      epoch_loss += loss_val;
-      ++epoch_steps;
       epoch_samples += static_cast<int64_t>(batch_idx.size()) * ddp_world_size;
 
-      if (ddp_rank == 0 && FLAGS_log_interval > 0 &&
-          (step % FLAGS_log_interval == 0)) {
-        LOG(ERROR) << std::format(
-            "epoch {:2d}/{} step {:3d}/{} | loss {:.4f} | lr {:.5f}", epoch + 1,
-            FLAGS_epochs, step + 1, steps_per_epoch, loss_val,
-            optimizer->learning_rate());
+      const bool should_log_step =
+          (FLAGS_log_interval > 0 && (step % FLAGS_log_interval == 0)) ||
+          (step == steps_per_epoch - 1);
+      if (should_log_step) {
+        auto loss_cpu = loss->To(Device());
+        const float loss_val =
+            static_cast<const float *>(loss_cpu.DataPtr())[0];
+        epoch_loss += loss_val;
+        ++epoch_steps;
+        if (ddp_rank == 0 && FLAGS_log_interval > 0 &&
+            (step % FLAGS_log_interval == 0)) {
+          LOG(ERROR) << std::format(
+              "epoch {:2d}/{} step {:3d}/{} | loss {:.4f} | lr {:.5f}",
+              epoch + 1, FLAGS_epochs, step + 1, steps_per_epoch, loss_val,
+              optimizer->learning_rate());
+        }
       }
     }
 

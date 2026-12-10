@@ -126,6 +126,48 @@ void SGD::Step() {
     return;
   }
 
+  // Fast multi-tensor CUDA path: fuse all same-device FP32 SGD updates into
+  // chunked kernel launches (1 launch for ResNet-18, 3 for MobileNetV2).
+  if (!params_.empty() &&
+      params_[0]->GetDevice().type() == Device::DeviceType::kCUDA) {
+    const Device target_dev = params_[0]->GetDevice();
+    bool can_fuse = true;
+    std::vector<std::shared_ptr<Tensor>> grads;
+    std::vector<std::shared_ptr<Tensor>> params;
+    std::vector<std::shared_ptr<Tensor>> bufs;
+    grads.reserve(params_.size());
+    params.reserve(params_.size());
+    if (momentum_ != 0.0f) {
+      bufs.reserve(params_.size());
+    }
+    for (size_t i = 0; i < params_.size(); ++i) {
+      const auto &param = params_[i];
+      const auto &grad = param->grad();
+      if (!grad) {
+        continue;
+      }
+      if (param->GetDevice() != target_dev ||
+          grad->Dtype() != DataType::kFLOAT32 ||
+          param->Dtype() != DataType::kFLOAT32) {
+        can_fuse = false;
+        break;
+      }
+      grads.push_back(grad);
+      params.push_back(param);
+      if (momentum_ != 0.0f) {
+        bufs.push_back(momentum_buffers_[i]);
+      }
+    }
+    if (can_fuse && !grads.empty()) {
+      core::DeviceGuard guard(target_dev);
+      auto kernel = Dispatcher::Instance().GetKernel(
+          {target_dev.type(), "SGDAccumulateGradMultiTensor"});
+      kernel.Call<void>(grads, params, bufs, learning_rate_, momentum_,
+                        weight_decay_, is_first_step);
+      return;
+    }
+  }
+
   for (size_t i = 0; i < params_.size(); ++i) {
     auto &param = params_[i];
     const auto &grad = param->grad();

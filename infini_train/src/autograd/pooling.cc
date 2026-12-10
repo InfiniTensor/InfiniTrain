@@ -75,12 +75,16 @@ void AdaptiveAvgPool2d::SetupContext(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors,
     const std::vector<std::shared_ptr<Tensor>> &) {
   input_dims_ = input_tensors[0]->Dims();
+  input_dtype_ = input_tensors[0]->Dtype();
 }
 
 std::vector<std::shared_ptr<Tensor>> AdaptiveAvgPool2d::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
   CHECK_EQ(grad_outputs.size(), 1);
-  const auto &grad_output = grad_outputs[0]->Contiguous();
+  auto grad_output = grad_outputs[0]->Contiguous();
+  if (grad_output->Dtype() != input_dtype_) {
+    grad_output = std::make_shared<Tensor>(grad_output->To(input_dtype_));
+  }
   auto device = grad_output->GetDevice().type();
   auto grad_input = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
       {device, "AdaptiveAvgPool2dBackward"}, grad_output, input_dims_);

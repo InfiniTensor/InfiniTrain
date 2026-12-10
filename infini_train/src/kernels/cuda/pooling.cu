@@ -89,6 +89,23 @@ __global__ void MaxPool2dBackwardKernelFP32(const float *__restrict__ grad_out,
   }
 }
 
+template <typename T>
+__global__ void GlobalAvgPool2dSmallHWForwardKernel(const T *__restrict__ input,
+                                                    T *__restrict__ output,
+                                                    int64_t NC, int64_t HW) {
+  const int64_t nc =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (nc >= NC) {
+    return;
+  }
+  const T *in_nc = input + nc * HW;
+  float sum = 0.0f;
+  for (int64_t i = 0; i < HW; ++i) {
+    sum += common::cuda::Cast<float>(in_nc[i]);
+  }
+  output[nc] = common::cuda::Cast<T>(sum / static_cast<float>(HW));
+}
+
 template <int BLOCK_SIZE, typename T>
 __global__ void GlobalAvgPool2dForwardKernel(const T *__restrict__ input,
                                              T *__restrict__ output, int64_t NC,
@@ -291,15 +308,30 @@ std::shared_ptr<Tensor> AdaptiveAvgPool2dForward(
 
   if (out_h == 1 && out_w == 1) {
     constexpr int kBlockSize = 256;
-    core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
-        input->Dtype(),
-        [=]<typename T>() {
-          GlobalAvgPool2dForwardKernel<kBlockSize>
-              <<<static_cast<int>(N * C), kBlockSize, 0, stream>>>(
-                  static_cast<const T *>(input->DataPtr()),
-                  static_cast<T *>(output->DataPtr()), N * C, H * W);
-        },
-        "CUDA GlobalAvgPool2dForward");
+    const int64_t HW = H * W;
+    if (HW <= 64) {
+      const int blocks =
+          static_cast<int>((N * C + kBlockSize - 1) / kBlockSize);
+      core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
+          input->Dtype(),
+          [=]<typename T>() {
+            GlobalAvgPool2dSmallHWForwardKernel<<<blocks, kBlockSize, 0,
+                                                  stream>>>(
+                static_cast<const T *>(input->DataPtr()),
+                static_cast<T *>(output->DataPtr()), N * C, HW);
+          },
+          "CUDA GlobalAvgPool2dSmallHWForward");
+    } else {
+      core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
+          input->Dtype(),
+          [=]<typename T>() {
+            GlobalAvgPool2dForwardKernel<kBlockSize>
+                <<<static_cast<int>(N * C), kBlockSize, 0, stream>>>(
+                    static_cast<const T *>(input->DataPtr()),
+                    static_cast<T *>(output->DataPtr()), N * C, HW);
+          },
+          "CUDA GlobalAvgPool2dForward");
+    }
     return output;
   }
 

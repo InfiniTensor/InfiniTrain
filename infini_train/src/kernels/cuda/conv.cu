@@ -298,6 +298,193 @@ const CudnnConvPlan &GetOrCreateCudnnPlan(cudnnHandle_t handle,
 // ============================================================================
 
 template <typename T>
+__global__ void DepthwiseConv2d3x3ForwardWarpKernel(
+    const T *__restrict__ input, const T *__restrict__ weight,
+    const T *__restrict__ bias, T *__restrict__ output, int NC, int C, int H_in,
+    int W_in, int H_out, int W_out, int sH, int sW, int pH, int pW) {
+  const int warp_in_block = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int warps_per_block = blockDim.x >> 5;
+  const int nc = blockIdx.x * warps_per_block + warp_in_block;
+  if (nc >= NC) {
+    return;
+  }
+
+  const int c = nc % C;
+  const T *w_c = weight + c * 9;
+  float w[9];
+#pragma unroll
+  for (int i = 0; i < 9; ++i) {
+    w[i] = common::cuda::Cast<float>(w_c[i]);
+  }
+  const float b_val = bias ? common::cuda::Cast<float>(bias[c]) : 0.0f;
+
+  const int HW_in = H_in * W_in;
+  const int HW_out = H_out * W_out;
+  const T *x_nc = input + static_cast<int64_t>(nc) * HW_in;
+  T *out_nc = output + static_cast<int64_t>(nc) * HW_out;
+
+  for (int hw = lane; hw < HW_out; hw += 32) {
+    const int oh = hw / W_out;
+    const int ow = hw - oh * W_out;
+    const int ih0 = oh * sH - pH;
+    const int iw0 = ow * sW - pW;
+    float acc = b_val;
+#pragma unroll
+    for (int kh = 0; kh < 3; ++kh) {
+      const int ih = ih0 + kh;
+      if (static_cast<unsigned>(ih) < static_cast<unsigned>(H_in)) {
+        const T *x_row = x_nc + ih * W_in;
+#pragma unroll
+        for (int kw = 0; kw < 3; ++kw) {
+          const int iw = iw0 + kw;
+          if (static_cast<unsigned>(iw) < static_cast<unsigned>(W_in)) {
+            acc =
+                fmaf(common::cuda::Cast<float>(x_row[iw]), w[kh * 3 + kw], acc);
+          }
+        }
+      }
+    }
+    out_nc[hw] = common::cuda::Cast<T>(acc);
+  }
+}
+
+template <typename T>
+__global__ void DepthwiseConv2d3x3BackwardInputWarpKernel(
+    const T *__restrict__ weight, const T *__restrict__ grad_out,
+    T *__restrict__ grad_in, int NC, int C, int H_in, int W_in, int H_out,
+    int W_out, int sH, int sW, int pH, int pW) {
+  const int warp_in_block = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int warps_per_block = blockDim.x >> 5;
+  const int nc = blockIdx.x * warps_per_block + warp_in_block;
+  if (nc >= NC) {
+    return;
+  }
+
+  const int c = nc % C;
+  const T *w_c = weight + c * 9;
+  float w[9];
+#pragma unroll
+  for (int i = 0; i < 9; ++i) {
+    w[i] = common::cuda::Cast<float>(w_c[i]);
+  }
+
+  const int HW_in = H_in * W_in;
+  const int HW_out = H_out * W_out;
+  const T *go_nc = grad_out + static_cast<int64_t>(nc) * HW_out;
+  T *gi_nc = grad_in + static_cast<int64_t>(nc) * HW_in;
+
+  for (int hw = lane; hw < HW_in; hw += 32) {
+    const int ih = hw / W_in;
+    const int iw = hw - ih * W_in;
+    float acc = 0.0f;
+#pragma unroll
+    for (int kh = 0; kh < 3; ++kh) {
+      const int num_h = ih + pH - kh;
+      if (num_h < 0 || (sH != 1 && (num_h % sH != 0))) {
+        continue;
+      }
+      const int oh = (sH == 1) ? num_h : (num_h / sH);
+      if (oh >= H_out) {
+        continue;
+      }
+      const T *go_row = go_nc + oh * W_out;
+#pragma unroll
+      for (int kw = 0; kw < 3; ++kw) {
+        const int num_w = iw + pW - kw;
+        if (num_w < 0 || (sW != 1 && (num_w % sW != 0))) {
+          continue;
+        }
+        const int ow = (sW == 1) ? num_w : (num_w / sW);
+        if (ow >= W_out) {
+          continue;
+        }
+        acc = fmaf(common::cuda::Cast<float>(go_row[ow]), w[kh * 3 + kw], acc);
+      }
+    }
+    gi_nc[hw] = common::cuda::Cast<T>(acc);
+  }
+}
+
+template <int BLOCK_SIZE, typename T>
+__global__ void DepthwiseConv2d3x3BackwardWeightStage1Kernel(
+    const T *__restrict__ input, const T *__restrict__ grad_out,
+    float *__restrict__ partial_out, int N, int C, int H_in, int W_in,
+    int H_out, int W_out, int sH, int sW, int pH, int pW, int splits) {
+  using BlockReduce = cub::BlockReduce<float, BLOCK_SIZE>;
+  __shared__ typename BlockReduce::TempStorage temp_storage;
+
+  const int c = blockIdx.x;
+  const int s = blockIdx.y;
+  if (c >= C || s >= splits) {
+    return;
+  }
+
+  const int n_start = (s * N) / splits;
+  const int n_end = ((s + 1) * N) / splits;
+  const int HW_in = H_in * W_in;
+  const int HW_out = H_out * W_out;
+
+  float acc[9] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+  for (int n = n_start; n < n_end; ++n) {
+    const T *x_nc = input + (static_cast<int64_t>(n) * C + c) * HW_in;
+    const T *go_nc = grad_out + (static_cast<int64_t>(n) * C + c) * HW_out;
+    for (int hw = threadIdx.x; hw < HW_out; hw += BLOCK_SIZE) {
+      const int oh = hw / W_out;
+      const int ow = hw - oh * W_out;
+      const int ih0 = oh * sH - pH;
+      const int iw0 = ow * sW - pW;
+      const float go_val = common::cuda::Cast<float>(go_nc[hw]);
+#pragma unroll
+      for (int kh = 0; kh < 3; ++kh) {
+        const int ih = ih0 + kh;
+        if (static_cast<unsigned>(ih) < static_cast<unsigned>(H_in)) {
+          const T *x_row = x_nc + ih * W_in;
+#pragma unroll
+          for (int kw = 0; kw < 3; ++kw) {
+            const int iw = iw0 + kw;
+            if (static_cast<unsigned>(iw) < static_cast<unsigned>(W_in)) {
+              acc[kh * 3 + kw] = fmaf(common::cuda::Cast<float>(x_row[iw]),
+                                      go_val, acc[kh * 3 + kw]);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  float *out_base = partial_out + (c * splits + s) * 9;
+#pragma unroll
+  for (int k = 0; k < 9; ++k) {
+    const float reduced = BlockReduce(temp_storage).Sum(acc[k]);
+    if (threadIdx.x == 0) {
+      out_base[k] = reduced;
+    }
+    if (k < 8) {
+      __syncthreads();
+    }
+  }
+}
+
+template <typename T>
+__global__ void DepthwiseConv2d3x3BackwardWeightStage2Kernel(
+    const float *__restrict__ partial_in, T *__restrict__ grad_weight, int C,
+    int splits) {
+  const int w_idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (w_idx >= C * 9) {
+    return;
+  }
+  const int c = w_idx / 9;
+  const int k = w_idx % 9;
+  double sum = 0.0;
+  for (int s = 0; s < splits; ++s) {
+    sum += static_cast<double>(partial_in[(c * splits + s) * 9 + k]);
+  }
+  grad_weight[w_idx] = common::cuda::Cast<T>(static_cast<float>(sum));
+}
+
+template <typename T>
 __global__ void DepthwiseConv2dForwardKernel(
     const T *__restrict__ input, const T *__restrict__ weight,
     const T *__restrict__ bias, T *__restrict__ output, int N, int C, int H_in,
@@ -652,6 +839,32 @@ std::shared_ptr<Tensor> Conv2dForward(const std::shared_ptr<Tensor> &input,
   const int threads = 256;
   const int64_t HW_out = H_out * W_out;
 
+  // Fast Path 0: Direct 3x3 Depthwise Conv2d (beats cuDNN NCHW grouped kernels)
+  if (groups == C_in && C_out == C_in && kH == 3 && kW == 3) {
+    constexpr int kWarpsPerBlock = 8;
+    constexpr int kThreads = kWarpsPerBlock * 32;
+    const int64_t NC = N * C_out;
+    const int blocks =
+        static_cast<int>((NC + kWarpsPerBlock - 1) / kWarpsPerBlock);
+    core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
+        dtype,
+        [=]<typename T>() {
+          const T *b_ptr =
+              bias ? static_cast<const T *>(bias->DataPtr()) : nullptr;
+          DepthwiseConv2d3x3ForwardWarpKernel<<<blocks, kThreads, 0, stream>>>(
+              static_cast<const T *>(input->DataPtr()),
+              static_cast<const T *>(weight->DataPtr()), b_ptr,
+              static_cast<T *>(output->DataPtr()), static_cast<int>(NC),
+              static_cast<int>(C_in), static_cast<int>(H_in),
+              static_cast<int>(W_in), static_cast<int>(H_out),
+              static_cast<int>(W_out), static_cast<int>(stride_h),
+              static_cast<int>(stride_w), static_cast<int>(pad_h),
+              static_cast<int>(pad_w));
+        },
+        "CUDA DepthwiseConv2d3x3Forward");
+    return output;
+  }
+
 #ifdef USE_CUDNN
   {
     cudnnHandle_t handle = GetCudnnHandle(device, stream);
@@ -891,12 +1104,32 @@ std::shared_ptr<Tensor> Conv2dBackwardInput(
   const auto stream = GetCudaStream(device);
   const int threads = 256;
 
-  auto promote_out = [&](std::shared_ptr<Tensor> out) {
-    if (dtype == DataType::kBFLOAT16 || dtype == DataType::kFLOAT16) {
-      return std::make_shared<Tensor>(out->To(DataType::kFLOAT32));
-    }
-    return out;
-  };
+  // Keep activation gradients in compute dtype (BF16/FP16 when AMP is active)
+  // so downstream BatchNorm/ReLU/Add backward stay in low precision with zero
+  // intermediate activation casts.
+  if (groups == C_in && C_out == C_in && kH == 3 && kW == 3) {
+    constexpr int kWarpsPerBlock = 8;
+    constexpr int kThreads = kWarpsPerBlock * 32;
+    const int64_t NC = N * C_in;
+    const int blocks =
+        static_cast<int>((NC + kWarpsPerBlock - 1) / kWarpsPerBlock);
+    core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
+        dtype,
+        [=]<typename T>() {
+          DepthwiseConv2d3x3BackwardInputWarpKernel<<<blocks, kThreads, 0,
+                                                      stream>>>(
+              static_cast<const T *>(weight->DataPtr()),
+              static_cast<const T *>(go->DataPtr()),
+              static_cast<T *>(grad_input->DataPtr()), static_cast<int>(NC),
+              static_cast<int>(C_in), static_cast<int>(H_in),
+              static_cast<int>(W_in), static_cast<int>(H_out),
+              static_cast<int>(W_out), static_cast<int>(stride_h),
+              static_cast<int>(stride_w), static_cast<int>(pad_h),
+              static_cast<int>(pad_w));
+        },
+        "CUDA DepthwiseConv2d3x3BackwardInput");
+    return grad_input;
+  }
 
 #ifdef USE_CUDNN
   {
@@ -917,7 +1150,7 @@ std::shared_ptr<Tensor> Conv2dBackwardInput(
         handle, &alpha, plan.w_desc, weight->DataPtr(), plan.y_desc,
         go->DataPtr(), plan.conv_desc, plan.bwd_data_algo, ws, plan.bwd_data_ws,
         &beta, plan.x_desc, grad_input->DataPtr()));
-    return promote_out(std::move(grad_input));
+    return grad_input;
   }
 #endif
 
@@ -941,7 +1174,7 @@ std::shared_ptr<Tensor> Conv2dBackwardInput(
               static_cast<int>(pad_w));
         },
         "CUDA DepthwiseConv2dBackwardInput");
-    return promote_out(std::move(grad_input));
+    return grad_input;
   }
 
   // Fast Path 2: Pointwise 1x1 Conv2d (stride=1, pad=0, groups=1)
@@ -970,7 +1203,7 @@ std::shared_ptr<Tensor> Conv2dBackwardInput(
             .input_dtype = dtype,
             .output_dtype = dtype,
         });
-    return promote_out(std::move(grad_input));
+    return grad_input;
   }
 
   // General Path: Chunked Batched GEMM + Deterministic Gather Col2Im
@@ -1058,7 +1291,7 @@ std::shared_ptr<Tensor> Conv2dBackwardInput(
         },
         "CUDA BatchedCol2ImGather");
   }
-  return promote_out(std::move(grad_input));
+  return grad_input;
 }
 
 std::shared_ptr<Tensor> Conv2dBackwardWeight(
@@ -1097,6 +1330,41 @@ std::shared_ptr<Tensor> Conv2dBackwardWeight(
     }
     return out;
   };
+
+  // Fast Path 0: Direct 3x3 Depthwise BackwardWeight (9-in-1 single-pass)
+  if (groups == C_in && C_out == C_in && kH == 3 && kW == 3) {
+    constexpr int kBlockSize = 256;
+    const int64_t M = N * HW_out;
+    int by_work = static_cast<int>(std::max<int64_t>(1, M / 4096));
+    int by_sm = static_cast<int>(std::max<int64_t>(1, (512 + C_in - 1) / C_in));
+    int splits = std::min(std::max(by_work, by_sm), 32);
+    splits = std::max(1, std::min(splits, static_cast<int>(N)));
+    float *partial_buf = static_cast<float *>(GetReusableWorkspace(
+        device, 3, static_cast<size_t>(C_in * splits * 9) * sizeof(float)));
+    const dim3 grid(static_cast<unsigned int>(C_in),
+                    static_cast<unsigned int>(splits));
+    const int s2_blocks =
+        static_cast<int>((C_in * 9 + kBlockSize - 1) / kBlockSize);
+    core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
+        dtype,
+        [=]<typename T>() {
+          DepthwiseConv2d3x3BackwardWeightStage1Kernel<kBlockSize>
+              <<<grid, kBlockSize, 0, stream>>>(
+                  static_cast<const T *>(input->DataPtr()),
+                  static_cast<const T *>(go->DataPtr()), partial_buf,
+                  static_cast<int>(N), static_cast<int>(C_in),
+                  static_cast<int>(H_in), static_cast<int>(W_in),
+                  static_cast<int>(H_out), static_cast<int>(W_out),
+                  static_cast<int>(stride_h), static_cast<int>(stride_w),
+                  static_cast<int>(pad_h), static_cast<int>(pad_w), splits);
+          DepthwiseConv2d3x3BackwardWeightStage2Kernel<<<s2_blocks, kBlockSize,
+                                                         0, stream>>>(
+              partial_buf, static_cast<T *>(grad_weight->DataPtr()),
+              static_cast<int>(C_in), splits);
+        },
+        "CUDA DepthwiseConv2d3x3BackwardWeight");
+    return promote_out(std::move(grad_weight));
+  }
 
 #ifdef USE_CUDNN
   {
