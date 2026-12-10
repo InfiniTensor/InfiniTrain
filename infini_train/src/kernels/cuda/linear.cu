@@ -82,7 +82,8 @@ std::shared_ptr<Tensor> LinearForward(const std::shared_ptr<Tensor> &input,
     int num_blocks =
         (bs * out_features + threads_per_block - 1) / threads_per_block;
 
-    core::cuda::DispatchCudaFunc<DataType::kFLOAT32, DataType::kBFLOAT16>(
+    core::cuda::DispatchCudaFunc<DataType::kFLOAT32, DataType::kBFLOAT16,
+                                 DataType::kFLOAT16>(
         dtype,
         [=]<typename T>() {
           BiasCopyKernel<<<num_blocks, threads_per_block, 0, cuda_stream>>>(
@@ -192,7 +193,8 @@ std::shared_ptr<Tensor> LinearBackwardInput(
 
   // FIXME(cx): output dtype promotion is a temporary hack; revisit when
   // autograd/autocast is fixed.
-  auto output_dtype = (compute_dtype == DataType::kBFLOAT16)
+  auto output_dtype = (compute_dtype == DataType::kBFLOAT16 ||
+                       compute_dtype == DataType::kFLOAT16)
                           ? DataType::kFLOAT32
                           : compute_dtype;
   // No Fill(0) needed: cuBLAS beta=0.0f fully overwrites output.
@@ -276,7 +278,8 @@ std::shared_ptr<Tensor> LinearBackwardWeight(
 
   // FIXME(cx): output dtype promotion is a temporary hack; revisit when
   // autograd/autocast is fixed.
-  auto output_dtype = (compute_dtype == DataType::kBFLOAT16)
+  auto output_dtype = (compute_dtype == DataType::kBFLOAT16 ||
+                       compute_dtype == DataType::kFLOAT16)
                           ? DataType::kFLOAT32
                           : compute_dtype;
   const std::vector<int64_t> weight_dims =
@@ -339,7 +342,8 @@ std::shared_ptr<Tensor> LinearBackwardBias(
   auto compute_dtype = grad_output->Dtype();
   // FIXME(cx): output dtype promotion is a temporary hack; revisit when
   // autograd/autocast is fixed.
-  auto output_dtype = (compute_dtype == DataType::kBFLOAT16)
+  auto output_dtype = (compute_dtype == DataType::kBFLOAT16 ||
+                       compute_dtype == DataType::kFLOAT16)
                           ? DataType::kFLOAT32
                           : compute_dtype;
   auto grad_bias =
@@ -373,6 +377,14 @@ std::shared_ptr<Tensor> LinearBackwardBias(
                   static_cast<float *>(grad_bias->DataPtr()), bs, out_features);
         }),
         DataType::kBFLOAT16)
+    DISPATCH_CASE(WRAP({
+                    ReduceRowsKernel<BLOCK_SIZE>
+                        <<<out_features, BLOCK_SIZE, 0, cuda_stream>>>(
+                            static_cast<const half *>(grad_output->DataPtr()),
+                            static_cast<float *>(grad_bias->DataPtr()), bs,
+                            out_features);
+                  }),
+                  DataType::kFLOAT16)
   }
 
   return grad_bias;
