@@ -10,9 +10,9 @@ End-to-end vision training example for **InfiniTrain**, supporting **CIFAR-10 Re
   - `nn::init::KaimingNormal`
   - `optimizers::SGD(lr, momentum, weight_decay)` with backward-compatible empty `StateDict()` when `momentum == 0` and vectorized `SGDAccumulateGrad` kernels
   - `Checkpoint` / `SavePlanner` support for `sgd.` optimizer states and `TrainerState{epoch, rng_state}` for bit-exact checkpoint resume
-  - Mixed-precision `Autocast` (`Conv2d` in lower precision; `BatchNorm2d` preserves input activation dtype with FP32/FP64 internal statistics; `Linear` / `Elementwise` / `AccumulateGrad` extended with `kFLOAT16`)
+  - Mixed-precision `Autocast` (`Conv2d` in lower precision; `BatchNorm2d` preserves input activation dtype with FP32/FP64 internal statistics; `Linear` / `Elementwise` / `AccumulateGrad` extended with `kFLOAT16`). CPU vision execution supports `--dtype=float32` only (`bfloat16`/`float16` requires `--device=cuda` and is explicitly rejected on CPU).
 - **Vision Operators (CPU + CUDA, Forward + Backward Autograd)**:
-  - `Conv2d` with runtime algorithm selector `INFINI_CONV2D_ALGO=auto|winograd|packed|batched|naive` (default `auto`) and configurable L2-resident workspace chunking (`INFINI_CONV2D_WORKSPACE_MB`, default `32`):
+  - `Conv2d` (`infini_train/src/kernels/cuda/conv2d.cu`: `L1-637` algo/workspace & `1x1`/NHW-packed kernels, `L638-1035` Winograd `F(2x2, 3x3)`, `L1036-1761` tiled `3x3` depthwise & bias grad, `L1764-3371` host dispatch) with runtime algorithm selector `INFINI_CONV2D_ALGO=auto|winograd|packed|batched|naive` (default `auto`) and configurable L2-resident workspace chunking (`INFINI_CONV2D_WORKSPACE_MB`, default `32`):
     - **Winograd `F(2x2, 3x3)`** forward, backward-input (output-coalesced filter transform), and backward-weight transforms with power-of-two shift indexing for `3x3, stride=1, padding=1, groups=1`
     - **NHW-Packed single GEMM** with power-of-two bit-shift indexing and parity-unrolled `3x3 stride=2` `col2im`
     - **Shared-Memory Halo-Tiled 3x3 Depthwise** kernels with multi-plane small-spatial (`4x4`/`8x8`) packing, parity-unrolled `stride=2` tiled backward-input, and high-occupancy multi-image Split-N weight gradient reduction
@@ -22,7 +22,7 @@ End-to-end vision training example for **InfiniTrain**, supporting **CIFAR-10 Re
   - `MaxPool2d`, `AdaptiveAvgPool2d` (GAP fast path + general gather backward), 128-bit vectorized `ReLU` & `ReLU6`, `Flatten`
 - **Modular CIFAR-10 Pipeline (`example/cifar10/`)**:
   - Single-source model configuration: [model_config.json](model_config.json) shared by C++ ([net.h](net.h) / [net.cc](net.cc)) and PyTorch ([scripts/model_configs.py](scripts/model_configs.py))
-  - Modular runners: [main.cc](main.cc), [trainer.cc](trainer.cc), [eval_and_align.cc](eval_and_align.cc), [grad_scaler.cc](grad_scaler.cc) (dynamic FP16 `GradScaler`)
+  - Modular runners: [main.cc](main.cc), [trainer.cc](trainer.cc), [eval_and_align.cc](eval_and_align.cc) (end-of-epoch pooled-moment DDP BatchNorm buffer sync & read-only `Evaluate()`), [grad_scaler.cc](grad_scaler.cc) (dynamic FP16 `GradScaler`). `main.cc` defaults `INFINI_CUDA_MEMPOOL_RELEASE_THRESHOLD_MB=max` (if unset) so vision training retains stream-ordered CUDA pool allocations without changing the default memory-pool policy of other InfiniTrain workloads (override via `INFINI_CUDA_MEMPOOL_RELEASE_THRESHOLD_MB=0` or a custom MB limit).
   - Native CIFAR-10 binary loader + `RandomCrop(32, padding=4)` + `RandomHorizontalFlip(0.5)` + channel `Normalize`: [dataset.h](dataset.h) / [dataset.cc](dataset.cc)
   - Deterministic double-buffered persistent-worker async prefetch `VisionDataLoader` (`--prefetch=true|false`) with exact non-overlapping DDP sharding and per-sample deterministic seeding: [vision_dataloader.h](vision_dataloader.h) / [vision_dataloader.cc](vision_dataloader.cc)
 - **Extensibility & Unit Tests (`tests/`)**:
@@ -32,7 +32,7 @@ End-to-end vision training example for **InfiniTrain**, supporting **CIFAR-10 Re
 
 ### 1. Build & Unit Tests
 
-Specify `-DCMAKE_CUDA_ARCHITECTURES` to match your target GPU compute capability (e.g., `120` for NVIDIA RTX 5090 / RTX PRO 6000 Blackwell with CUDA >= 12.8, `89` for L4, `75` for T4). When omitted, `CMakeLists.txt` defaults to `80;86;90` and appends `120` automatically on CUDA >= 12.8.
+Specify `-DCMAKE_CUDA_ARCHITECTURES` to match your target GPU compute capability (e.g., `120` for NVIDIA RTX 5090 / RTX PRO 6000 Blackwell with CUDA >= 12.8, `89` for L4, `75` for T4). When omitted, `CMakeLists.txt` defaults to `75;80;90` and appends `120` automatically on CUDA >= 12.8.
 
 ```bash
 # CPU-only build with unit tests (CUDA tests auto-skipped)
@@ -140,9 +140,10 @@ python3 example/cifar10/scripts/verify_alignment.py ddp-indices \
   --files example/cifar10/weights/ddp_idx/rank_0_epoch_0.txt \
           example/cifar10/weights/ddp_idx/rank_1_epoch_0.txt --total 50000
 
-# 4. Conv2d algorithm ablation & TF32 benchmark toggles
+# 4. Conv2d algorithm ablation, TF32, & cuDNN benchmark reference toggles
 INFINI_CONV2D_ALGO=auto ./build/cifar10 --mode=bench --model=resnet18 --device=cuda --dtype=bfloat16 --batch_size=128 --image_size=32
 INFINI_ALLOW_TF32=1 ./build/cifar10 --mode=bench --model=resnet18 --device=cuda --dtype=float32 --batch_size=128 --image_size=32
+python3 example/cifar10/scripts/benchmark_pytorch.py --model resnet18 --device cuda --dtype float32 --cudnn-benchmark --batch-size 128 --image-size 32
 ```
 
 > **Blackwell (`sm_120`, RTX 5090) NCCL Troubleshooting**: Some CUDA 12.8 base container images ship system `libnccl2 2.25.1`, which may fail multi-GPU `ncclCommInitRank` on newer Blackwell drivers (e.g., Driver `610.43.02`) with `ncclUnhandledCudaError`. Upgrading to `nvidia-nccl-cu12 >= 2.32.7` (or preloading its `libnccl.so.2` via `LD_LIBRARY_PATH` / `LD_PRELOAD`) resolves `infini_run` DDP initialization cleanly.
@@ -160,9 +161,9 @@ bash example/cifar10/scripts/run_container_pipeline.sh --stage all --cuda-arch 1
 | --- | --- | --- |
 | Full CTest Suite (2x RTX 5090 / CPU-only) | **372/372** / **346/346 PASS** | Includes all upstream GPT-2/LLaMA3/MNIST + 94 vision/SGD/ckpt tests |
 | Standalone Ops Alignment (CPU & CUDA) | **49/49 PASS** | Worst `op_forward max_abs <= 5.7e-6`, `op_bn_stats <= 2.4e-7` |
-| 20-Epoch CIFAR-10 Accuracy (ResNet-18 / MobileNetV2) | **92.84%** (`BF16`) / **91.09%** (`FP16`) | End-to-end training: `20.5k` / `22.8k` (1-GPU), `33.8k` / `40.6k img/s` (2-GPU DDP); resume `0.000e+00` |
-| ResNet-18 Throughput (`FP32` / `TF32` / `BF16` / `FP16`) | **7,165** / **13,262** / **20,987** / **24,570 img/s** | `BF16` = **108.5%**, `FP16` = **158.1%** of PyTorch `torch.amp`; `2x DDP 224x224` = **1.995x** scaling |
-| MobileNetV2 Throughput (`FP32` / `TF32` / `BF16` / `FP16`) | **9,535** / **14,860** / **23,576** / **23,766 img/s** | `BF16` = **193.8%**, `FP16` = **203.9%** of PyTorch `torch.amp` without cuDNN; `2x DDP FP16` = **42,318 img/s** |
+| 20-Epoch CIFAR-10 Accuracy (ResNet-18 / MobileNetV2) | **92.84%** (`BF16`) / **91.09%** (`FP16`) | End-to-end training: `20.4k` / `22.6k` (1-GPU), `33.5k` / `40.0k img/s` (2-GPU DDP); resume `0.000e+00` |
+| ResNet-18 Throughput (`FP32` / `TF32` / `BF16` / `FP16`) | **7,165** / **13,262** / **20,966** / **24,570 img/s** | `BF16` = **108.4%**, `FP16` = **158.1%** of PyTorch `torch.amp` (default `cudnn.benchmark=False`); `2x DDP 224x224` = **1.995x** scaling |
+| MobileNetV2 Throughput (`FP32` / `TF32` / `BF16` / `FP16`) | **9,512** / **14,860** / **23,576** / **22,965 img/s** | `BF16` = **193.7%**, `FP16` = **197.1%** (DDP 1-GPU peak `23,766` = **203.9%**) of PyTorch `torch.amp` without cuDNN; `2x DDP FP16` = **42,318 img/s** |
 
 ## Compliance & Reference
 

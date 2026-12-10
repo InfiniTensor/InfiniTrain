@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -71,6 +72,10 @@ struct EvalMetrics {
 
 DataType ParseVisionDtype(const std::string &dtype_str);
 
+bool IsSupportedVisionDtype(Device device, DataType compute_dtype);
+
+void ValidateVisionDeviceAndDtype(Device device, DataType compute_dtype);
+
 float ReadScalarFloat(const std::shared_ptr<Tensor> &tensor, Device device);
 
 void AppendJsonLine(const std::filesystem::path &path,
@@ -82,6 +87,12 @@ std::shared_ptr<Tensor> CloneToHost(const std::shared_ptr<Tensor> &src,
 void BroadcastInitialModelFromRank0(
     const std::shared_ptr<nn::Module> &raw_model, int ddp_rank,
     const nn::parallel::ProcessGroup *ddp_pg, Device device);
+
+void AccumulatePooledVarianceContribution(const float *local_mean,
+                                          const float *global_mean,
+                                          const float *local_var,
+                                          float *var_contrib,
+                                          size_t num_channels);
 
 void SynchronizeModelBuffers(const std::shared_ptr<nn::Module> &model,
                              int ddp_world_size,

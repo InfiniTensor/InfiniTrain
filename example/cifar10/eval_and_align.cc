@@ -1,7 +1,9 @@
 #include "example/cifar10/eval_and_align.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -11,7 +13,9 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -87,6 +91,23 @@ DataType ParseVisionDtype(const std::string &dtype_str) {
   return DataType::kFLOAT32;
 }
 
+bool IsSupportedVisionDtype(Device device, DataType compute_dtype) {
+  if (device.IsCPU()) {
+    return compute_dtype == DataType::kFLOAT32;
+  }
+  return compute_dtype == DataType::kFLOAT32 ||
+         compute_dtype == DataType::kBFLOAT16 ||
+         compute_dtype == DataType::kFLOAT16;
+}
+
+void ValidateVisionDeviceAndDtype(Device device, DataType compute_dtype) {
+  CHECK(IsSupportedVisionDtype(device, compute_dtype))
+      << "Unsupported dtype '" << kDataTypeToDesc.at(compute_dtype)
+      << "' for vision backend '" << device.ToString()
+      << "': CPU vision kernels currently support float32 only; "
+         "use --dtype=float32 on CPU or --device=cuda for bfloat16/float16.";
+}
+
 float ReadScalarFloat(const std::shared_ptr<Tensor> &tensor, Device device) {
   Tensor cpu = tensor->To(Device());
   core::GetDeviceGuardImpl(device.type())->SynchronizeDevice(device);
@@ -146,6 +167,20 @@ void BroadcastInitialModelFromRank0(
   core::GetDeviceGuardImpl(device.type())->SynchronizeDevice(device);
 }
 
+void AccumulatePooledVarianceContribution(const float *local_mean,
+                                          const float *global_mean,
+                                          const float *local_var,
+                                          float *var_contrib,
+                                          size_t num_channels) {
+  for (size_t i = 0; i < num_channels; ++i) {
+    const double local_mu = static_cast<double>(local_mean[i]);
+    const double global_mu = static_cast<double>(global_mean[i]);
+    const double diff = local_mu - global_mu;
+    const double pooled_term = static_cast<double>(local_var[i]) + diff * diff;
+    var_contrib[i] = static_cast<float>(std::max(0.0, pooled_term));
+  }
+}
+
 void SynchronizeModelBuffers(const std::shared_ptr<nn::Module> &model,
                              int ddp_world_size,
                              const nn::parallel::ProcessGroup *ddp_pg,
@@ -153,15 +188,125 @@ void SynchronizeModelBuffers(const std::shared_ptr<nn::Module> &model,
   if (ddp_world_size <= 1 || ddp_pg == nullptr) {
     return;
   }
-  for (const auto &[name, buf] : model->NamedBuffers()) {
-    (void)name;
-    if (!IsFloatingPointDType(buf->Dtype())) {
+
+  constexpr std::string_view kMeanSuffix = "running_mean";
+  constexpr std::string_view kVarSuffix = "running_var";
+
+  const auto named_buffers = model->NamedBuffers();
+  std::unordered_map<std::string, std::shared_ptr<Tensor>> by_name;
+  by_name.reserve(named_buffers.size());
+  for (const auto &[name, buf] : named_buffers) {
+    by_name.emplace(name, buf);
+  }
+
+  struct BnStatPair {
+    std::shared_ptr<Tensor> mean;
+    std::shared_ptr<Tensor> var;
+    size_t offset = 0;
+    size_t numel = 0;
+  };
+  std::vector<BnStatPair> bn_pairs;
+  std::unordered_set<std::string> paired_names;
+  size_t total_channels = 0;
+
+  for (const auto &[name, buf] : named_buffers) {
+    if (!name.ends_with(kMeanSuffix) || buf->Dtype() != DataType::kFLOAT32) {
+      continue;
+    }
+    if (name.size() > kMeanSuffix.size() &&
+        name[name.size() - kMeanSuffix.size() - 1] != '.') {
+      continue;
+    }
+    const std::string var_name =
+        name.substr(0, name.size() - kMeanSuffix.size()) +
+        std::string(kVarSuffix);
+    const auto it = by_name.find(var_name);
+    if (it == by_name.end() || it->second->Dtype() != DataType::kFLOAT32 ||
+        it->second->Dims() != buf->Dims()) {
+      continue;
+    }
+    const size_t numel = buf->NumElements();
+    bn_pairs.push_back(BnStatPair{buf, it->second, total_channels, numel});
+    paired_names.insert(name);
+    paired_names.insert(var_name);
+    total_channels += numel;
+  }
+
+  auto *impl = core::GetDeviceGuardImpl(device.type());
+
+  if (total_channels > 0) {
+    // Pass 1: gather local running_mean / running_var onto host, then AllReduce
+    // packed running_mean across ranks to obtain global_mean = mean_r(mu_r).
+    std::vector<Tensor> local_mean_host;
+    std::vector<Tensor> local_var_host;
+    local_mean_host.reserve(bn_pairs.size());
+    local_var_host.reserve(bn_pairs.size());
+    for (const auto &pair : bn_pairs) {
+      local_mean_host.push_back(pair.mean->To(Device()));
+      local_var_host.push_back(pair.var->To(Device()));
+    }
+    impl->SynchronizeDevice(device);
+
+    std::vector<float> packed_local_mean(total_channels, 0.0f);
+    std::vector<float> packed_local_var(total_channels, 0.0f);
+    for (size_t i = 0; i < bn_pairs.size(); ++i) {
+      const auto &pair = bn_pairs[i];
+      if (pair.numel == 0) {
+        continue;
+      }
+      std::memcpy(packed_local_mean.data() + pair.offset,
+                  local_mean_host[i].DataPtr(), pair.numel * sizeof(float));
+      std::memcpy(packed_local_var.data() + pair.offset,
+                  local_var_host[i].DataPtr(), pair.numel * sizeof(float));
+    }
+
+    auto packed_mean_dev = std::make_shared<Tensor>(
+        packed_local_mean.data(),
+        std::vector<int64_t>{static_cast<int64_t>(total_channels)},
+        DataType::kFLOAT32, device);
+    nn::parallel::comm::AllReduce(
+        packed_mean_dev, nn::parallel::comm::ReduceOpType::kAvg, ddp_pg);
+    Tensor global_mean_host = packed_mean_dev->To(Device());
+    impl->SynchronizeDevice(device);
+
+    // Pass 2: compute per-rank variance contributions
+    // var_r + (mu_r - global_mean)^2 and AllReduce(kAvg) for pooled variance.
+    const float *global_mean_ptr =
+        static_cast<const float *>(global_mean_host.DataPtr());
+    std::vector<float> packed_var_contrib(total_channels, 0.0f);
+    AccumulatePooledVarianceContribution(
+        packed_local_mean.data(), global_mean_ptr, packed_local_var.data(),
+        packed_var_contrib.data(), total_channels);
+
+    auto packed_var_dev = std::make_shared<Tensor>(
+        packed_var_contrib.data(),
+        std::vector<int64_t>{static_cast<int64_t>(total_channels)},
+        DataType::kFLOAT32, device);
+    nn::parallel::comm::AllReduce(
+        packed_var_dev, nn::parallel::comm::ReduceOpType::kAvg, ddp_pg);
+
+    // Copy pooled means and variances back to each layer's device buffers.
+    for (const auto &pair : bn_pairs) {
+      if (pair.numel == 0) {
+        continue;
+      }
+      const size_t offset_bytes = pair.offset * sizeof(float);
+      Tensor mean_view(*packed_mean_dev, offset_bytes, pair.mean->Dims());
+      pair.mean->CopyFrom(mean_view);
+      Tensor var_view(*packed_var_dev, offset_bytes, pair.var->Dims());
+      pair.var->CopyFrom(var_view);
+    }
+    impl->SynchronizeDevice(device);
+  }
+
+  for (const auto &[name, buf] : named_buffers) {
+    if (paired_names.contains(name) || !IsFloatingPointDType(buf->Dtype())) {
       continue;
     }
     nn::parallel::comm::AllReduce(buf, nn::parallel::comm::ReduceOpType::kAvg,
                                   ddp_pg);
   }
-  core::GetDeviceGuardImpl(device.type())->SynchronizeDevice(device);
+  impl->SynchronizeDevice(device);
 }
 
 EvalMetrics Evaluate(const std::shared_ptr<nn::Module> &model,
@@ -169,8 +314,8 @@ EvalMetrics Evaluate(const std::shared_ptr<nn::Module> &model,
                      VisionDataLoader &loader, Device device,
                      DataType compute_dtype, int ddp_world_size,
                      const nn::parallel::ProcessGroup *ddp_pg) {
+  ValidateVisionDeviceAndDtype(device, compute_dtype);
   model->Eval();
-  SynchronizeModelBuffers(model, ddp_world_size, ddp_pg, device);
   autograd::NoGradGuard no_grad;
   loader.Reset();
 
@@ -600,6 +745,7 @@ void RunBenchMode(const Cifar10Config &cfg, const nn::parallel::Rank &rank,
                   Device device, DataType compute_dtype, int ddp_rank,
                   int ddp_world_size,
                   const nn::parallel::ProcessGroup *ddp_pg) {
+  ValidateVisionDeviceAndDtype(device, compute_dtype);
   auto *impl = core::GetDeviceGuardImpl(device.type());
   auto raw_model =
       CreateVisionModel(cfg.model, Cifar10Dataset::kNumClasses, device);

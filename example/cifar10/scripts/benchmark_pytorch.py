@@ -41,10 +41,12 @@ def run_benchmark(
     momentum: float,
     weight_decay: float,
     allow_tf32: bool,
+    cudnn_benchmark: bool = False,
 ) -> dict[str, Any]:
     if device_str == "cuda":
         torch.backends.cuda.matmul.allow_tf32 = allow_tf32
         torch.backends.cudnn.allow_tf32 = allow_tf32
+        torch.backends.cudnn.benchmark = cudnn_benchmark
 
     device = torch.device(device_str)
     amp_dtype = parse_dtype(dtype_str)
@@ -113,6 +115,7 @@ def run_benchmark(
         "images_per_sec": round(images_per_sec, 2),
         "peak_used_mb": peak_used_mb,
         "peak_reserved_mb": peak_reserved_mb,
+        "cudnn_benchmark": cudnn_benchmark,
     }
 
 
@@ -135,6 +138,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--momentum", type=float, default=0.9)
     parser.add_argument("--weight-decay", type=float, default=5e-4)
     parser.add_argument("--allow-tf32", action="store_true")
+    parser.add_argument("--cudnn-benchmark", action="store_true")
     parser.add_argument("--metrics-jsonl", type=Path, default=None)
     return parser.parse_args()
 
@@ -153,6 +157,7 @@ def main() -> None:
         momentum=args.momentum,
         weight_decay=args.weight_decay,
         allow_tf32=args.allow_tf32,
+        cudnn_benchmark=args.cudnn_benchmark,
     )
     print(
         f"[PYTORCH BENCH] model={record['model']} device={record['device']} "

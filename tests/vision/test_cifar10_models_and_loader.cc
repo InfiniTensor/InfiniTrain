@@ -28,6 +28,7 @@
 #include "infini_train/include/tensor.h"
 
 #include "example/cifar10/dataset.h"
+#include "example/cifar10/eval_and_align.h"
 #include "example/cifar10/grad_scaler.h"
 #include "example/cifar10/net.h"
 #include "example/cifar10/vision_dataloader.h"
@@ -741,6 +742,66 @@ TEST_P(VisionModelsAndLoaderTest, AccumulateClassificationStatsMatchesRef) {
   const auto out = ReadFloatVector(stats);
   EXPECT_NEAR(out[0], 2.0f * 3.0f * 1.25f, 1e-5f);
   EXPECT_NEAR(out[1], 4.0f, 1e-5f);
+}
+
+TEST_P(VisionModelsAndLoaderTest,
+       PooledBatchNormMomentMergeMatchesExactCombinedDistribution) {
+  constexpr size_t kChannels = 4;
+  const std::array<float, kChannels> rank0_mean = {4.0f, -2.0f, 10000.0f, 5.0f};
+  const std::array<float, kChannels> rank1_mean = {14.0f, 6.0f, 10002.0f, 5.0f};
+  const std::array<float, kChannels> rank0_var = {5.0f, 1.5f, 1.25f, -1e-7f};
+  const std::array<float, kChannels> rank1_var = {5.0f, 3.5f, 1.75f, -1e-7f};
+
+  std::array<float, kChannels> global_mean = {};
+  for (size_t c = 0; c < kChannels; ++c) {
+    global_mean[c] = 0.5f * (rank0_mean[c] + rank1_mean[c]);
+  }
+
+  std::array<float, kChannels> contrib0 = {};
+  std::array<float, kChannels> contrib1 = {};
+  vision::AccumulatePooledVarianceContribution(
+      rank0_mean.data(), global_mean.data(), rank0_var.data(), contrib0.data(),
+      kChannels);
+  vision::AccumulatePooledVarianceContribution(
+      rank1_mean.data(), global_mean.data(), rank1_var.data(), contrib1.data(),
+      kChannels);
+
+  const std::array<float, 4> expected_mean = {9.0f, 2.0f, 10001.0f, 5.0f};
+  const std::array<float, 4> expected_var = {30.0f, 18.5f, 2.5f, 0.0f};
+  for (size_t c = 0; c < kChannels; ++c) {
+    EXPECT_FLOAT_EQ(global_mean[c], expected_mean[c]);
+    const float pooled_var = 0.5f * (contrib0[c] + contrib1[c]);
+    EXPECT_NEAR(pooled_var, expected_var[c], 1e-5f);
+  }
+}
+
+TEST_P(VisionModelsAndLoaderTest, RejectsUnsupportedCpuAutocastDtypes) {
+  const Device cpu(Device::DeviceType::kCPU, 0);
+  const Device cuda(Device::DeviceType::kCUDA, 0);
+
+  EXPECT_TRUE(vision::IsSupportedVisionDtype(cpu, DataType::kFLOAT32));
+  EXPECT_FALSE(vision::IsSupportedVisionDtype(cpu, DataType::kBFLOAT16));
+  EXPECT_FALSE(vision::IsSupportedVisionDtype(cpu, DataType::kFLOAT16));
+  EXPECT_FALSE(vision::IsSupportedVisionDtype(cpu, DataType::kINT64));
+
+  EXPECT_TRUE(vision::IsSupportedVisionDtype(cuda, DataType::kFLOAT32));
+  EXPECT_TRUE(vision::IsSupportedVisionDtype(cuda, DataType::kBFLOAT16));
+  EXPECT_TRUE(vision::IsSupportedVisionDtype(cuda, DataType::kFLOAT16));
+  EXPECT_FALSE(vision::IsSupportedVisionDtype(cuda, DataType::kINT64));
+
+  EXPECT_NO_FATAL_FAILURE(
+      vision::ValidateVisionDeviceAndDtype(cpu, DataType::kFLOAT32));
+  EXPECT_NO_FATAL_FAILURE(
+      vision::ValidateVisionDeviceAndDtype(cuda, DataType::kBFLOAT16));
+  EXPECT_NO_FATAL_FAILURE(
+      vision::ValidateVisionDeviceAndDtype(cuda, DataType::kFLOAT16));
+
+  if (GetDevice().IsCPU()) {
+    EXPECT_DEATH(vision::ValidateVisionDeviceAndDtype(cpu, DataType::kBFLOAT16),
+                 "CPU vision kernels currently support float32 only");
+    EXPECT_DEATH(vision::ValidateVisionDeviceAndDtype(cpu, DataType::kFLOAT16),
+                 "CPU vision kernels currently support float32 only");
+  }
 }
 
 INFINI_TRAIN_REGISTER_TEST(VisionModelsAndLoaderTest);

@@ -84,6 +84,7 @@ void RunTrainMode(const Cifar10Config &cfg, const nn::parallel::Rank &rank,
                   Device device, DataType compute_dtype, int ddp_rank,
                   int ddp_world_size,
                   const nn::parallel::ProcessGroup *ddp_pg) {
+  ValidateVisionDeviceAndDtype(device, compute_dtype);
   CHECK(!cfg.dataset.empty()) << "--dataset is required in train mode";
   auto *impl = core::GetDeviceGuardImpl(device.type());
   const bool use_prefetch = cfg.prefetch && !device.IsCPU();
@@ -324,6 +325,7 @@ void RunTrainMode(const Cifar10Config &cfg, const nn::parallel::Rank &rank,
     const auto [peak_used_mb, peak_reserved_mb] =
         impl->GetMemPoolPeakMB(device);
 
+    SynchronizeModelBuffers(model, ddp_world_size, ddp_pg, device);
     const auto eval = Evaluate(model, loss_fn, test_loader, device,
                                compute_dtype, ddp_world_size, ddp_pg);
 

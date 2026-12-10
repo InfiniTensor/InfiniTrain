@@ -270,7 +270,9 @@ run_bench() {
     dev="cuda"
   fi
   local out_jsonl="${ARTIFACTS_DIR}/bench_${dev}.jsonl"
-  rm -f "${out_jsonl}"
+  local tf32_jsonl="${ARTIFACTS_DIR}/bench_cuda_tf32.jsonl"
+  local cudnn_bench_jsonl="${ARTIFACTS_DIR}/bench_cuda_cudnn_benchmark.jsonl"
+  rm -f "${out_jsonl}" "${tf32_jsonl}" "${cudnn_bench_jsonl}"
 
   for model in resnet18 mobilenetv2; do
     for bs in 32 64 128 256; do
@@ -292,10 +294,16 @@ run_bench() {
       done
       INFINI_ALLOW_TF32=1 "${BUILD_DIR}/cifar10" --mode=bench --model="${model}" --device=cuda \
         --dtype=float32 --batch_size=128 --image_size=32 \
-        --warmup_steps=5 --bench_steps=20 --metrics_jsonl="${ARTIFACTS_DIR}/bench_cuda_tf32.jsonl"
+        --warmup_steps=5 --bench_steps=20 --metrics_jsonl="${tf32_jsonl}"
       python3 "${SCRIPTS_DIR}/benchmark_pytorch.py" --model "${model}" \
         --device cuda --dtype float32 --allow-tf32 --batch-size 128 --image-size 32 \
-        --warmup-steps 5 --bench-steps 20 --metrics-jsonl "${ARTIFACTS_DIR}/bench_cuda_tf32.jsonl"
+        --warmup-steps 5 --bench-steps 20 --metrics-jsonl "${tf32_jsonl}"
+      for dtype in float32 bfloat16 float16; do
+        python3 "${SCRIPTS_DIR}/benchmark_pytorch.py" --model "${model}" \
+          --device cuda --dtype "${dtype}" --cudnn-benchmark --batch-size 128 \
+          --image-size 32 --warmup-steps 5 --bench-steps 20 \
+          --metrics-jsonl "${cudnn_bench_jsonl}"
+      done
     fi
   done
 }

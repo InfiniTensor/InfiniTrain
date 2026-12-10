@@ -597,19 +597,6 @@ def main() -> None:
         print(json.dumps(summary, indent=2))
         sys.exit(0 if passed else 1)
 
-    if args.command == "self-diff":
-        records = verify_pytorch_self_diff(args.ref_a_dir, args.ref_b_dir)
-        print(format_markdown_summary(records, []))
-        if args.json_out is not None:
-            payload = {
-                "ref_a_dir": str(args.ref_a_dir),
-                "ref_b_dir": str(args.ref_b_dir),
-                "records": [asdict(r) for r in records],
-            }
-            args.json_out.parent.mkdir(parents=True, exist_ok=True)
-            args.json_out.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-        sys.exit(0)
-
 
 if __name__ == "__main__":
     main()

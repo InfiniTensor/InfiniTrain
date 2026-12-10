@@ -1,4 +1,5 @@
 #include <cstdint>
+#include <cstdlib>
 #include <optional>
 #include <ostream>
 #include <string>
@@ -168,6 +169,8 @@ void RunWorker(const nn::parallel::Rank &rank) {
     device = Device(device_type, 0);
   }
 
+  vision::ValidateVisionDeviceAndDtype(device, compute_dtype);
+
   if (cfg.mode == "align") {
     vision::RunAlignMode(cfg, device);
   } else if (cfg.mode == "align_ops") {
@@ -210,6 +213,10 @@ int main(int argc, char *argv[]) {
       "[options]\nModel options: --help\nAll options: --helpfull");
   example::ParseModelFlags(&argc, &argv, "example/cifar10/");
   google::InitGoogleLogging(argv[0]);
+
+  // Retain CUDA stream-ordered memory pool allocations across steps for vision
+  // training unless the caller explicitly configured a release threshold.
+  setenv("INFINI_CUDA_MEMPOOL_RELEASE_THRESHOLD_MB", "max", /*overwrite=*/0);
 
   nn::parallel::ModelParallelConfig mp_config;
   nn::parallel::global::InitAllEnv(FLAGS_nthread_per_process, mp_config);
