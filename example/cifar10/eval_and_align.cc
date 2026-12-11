@@ -746,6 +746,14 @@ void RunBenchMode(const Cifar10Config &cfg, const nn::parallel::Rank &rank,
                   int ddp_world_size,
                   const nn::parallel::ProcessGroup *ddp_pg) {
   ValidateVisionDeviceAndDtype(device, compute_dtype);
+  CHECK_GT(cfg.batch_size, 0)
+      << "--batch_size must be > 0, got " << cfg.batch_size;
+  CHECK_GT(cfg.image_size, 0)
+      << "--image_size must be > 0, got " << cfg.image_size;
+  CHECK_GE(cfg.warmup_steps, 0)
+      << "--warmup_steps must be >= 0, got " << cfg.warmup_steps;
+  CHECK_GT(cfg.bench_steps, 0)
+      << "--bench_steps must be > 0, got " << cfg.bench_steps;
   auto *impl = core::GetDeviceGuardImpl(device.type());
   auto raw_model =
       CreateVisionModel(cfg.model, Cifar10Dataset::kNumClasses, device);

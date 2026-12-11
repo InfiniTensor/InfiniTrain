@@ -45,8 +45,6 @@
 
 namespace infini_train::vision {
 
-namespace {
-
 std::filesystem::path ResolveCheckpointDir(const std::filesystem::path &root) {
   const auto latest_path = root / checkpoint::kLatestIterationFilename;
   if (!std::filesystem::exists(latest_path)) {
@@ -55,7 +53,8 @@ std::filesystem::path ResolveCheckpointDir(const std::filesystem::path &root) {
   std::ifstream ifs(latest_path);
   CHECK(ifs.is_open()) << "Failed to open " << latest_path;
   int64_t iteration = 0;
-  ifs >> iteration;
+  CHECK(static_cast<bool>(ifs >> iteration))
+      << "Failed to parse checkpoint iteration from " << latest_path;
   const auto iter_dir = root / std::format("iter_{:07d}", iteration);
   CHECK(std::filesystem::exists(iter_dir))
       << "Resolved latest checkpoint directory does not exist: " << iter_dir;
@@ -68,17 +67,16 @@ void WriteLatestIterationFile(const std::filesystem::path &root,
   const auto latest = root / checkpoint::kLatestIterationFilename;
   const auto tmp = root / checkpoint::kTemporaryLatestIterationFilename;
   {
-    std::ofstream ofs(tmp);
+    std::ofstream ofs(tmp, std::ios::out | std::ios::trunc);
     CHECK(ofs.is_open()) << "Failed to open " << tmp;
     ofs << global_step;
+    ofs.flush();
+    CHECK(ofs.good()) << "Failed to write " << tmp;
   }
-  if (std::filesystem::exists(latest)) {
-    std::filesystem::remove(latest);
-  }
+  // Atomically replace any existing latest pointer so an interruption never
+  // leaves the checkpoint root without a valid pointer file.
   std::filesystem::rename(tmp, latest);
 }
-
-}  // namespace
 
 void RunTrainMode(const Cifar10Config &cfg, const nn::parallel::Rank &rank,
                   Device device, DataType compute_dtype, int ddp_rank,
@@ -86,6 +84,16 @@ void RunTrainMode(const Cifar10Config &cfg, const nn::parallel::Rank &rank,
                   const nn::parallel::ProcessGroup *ddp_pg) {
   ValidateVisionDeviceAndDtype(device, compute_dtype);
   CHECK(!cfg.dataset.empty()) << "--dataset is required in train mode";
+  CHECK_GT(cfg.batch_size, 0)
+      << "--batch_size must be > 0, got " << cfg.batch_size;
+  CHECK_GT(cfg.eval_batch_size, 0)
+      << "--eval_batch_size must be > 0, got " << cfg.eval_batch_size;
+  CHECK_GE(cfg.num_epoch, 0)
+      << "--num_epoch must be >= 0, got " << cfg.num_epoch;
+  CHECK_GE(cfg.max_steps, 0)
+      << "--max_steps must be >= 0, got " << cfg.max_steps;
+  CHECK_GE(cfg.save_every_epoch, 0)
+      << "--save_every_epoch must be >= 0, got " << cfg.save_every_epoch;
   auto *impl = core::GetDeviceGuardImpl(device.type());
   const bool use_prefetch = cfg.prefetch && !device.IsCPU();
 

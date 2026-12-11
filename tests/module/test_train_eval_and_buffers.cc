@@ -1,3 +1,6 @@
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -136,6 +139,45 @@ TEST_P(ModuleTrainEvalAndBuffersTest, KaimingNormalAndVisionUtils) {
       nn::vision::ComputePool2dOutputHW(32, 32, 3, 3, 2, 2, 1, 1);
   EXPECT_EQ(pool_h, 16);
   EXPECT_EQ(pool_w, 16);
+}
+
+TEST_P(ModuleTrainEvalAndBuffersTest,
+       KaimingNormalProducesIndependentStreamsAcrossCalls) {
+  auto read_floats = [&](const std::shared_ptr<Tensor> &t) {
+    Tensor cpu = t->To(Device());
+    core::GetDeviceGuardImpl(GetDevice().type())
+        ->SynchronizeDevice(GetDevice());
+    const float *ptr = static_cast<const float *>(cpu.DataPtr());
+    return std::vector<float>(ptr, ptr + cpu.NumElements());
+  };
+
+  auto w1 = std::make_shared<Tensor>(std::vector<int64_t>{16, 16, 3, 3},
+                                     DataType::kFLOAT32, GetDevice());
+  auto w2 = std::make_shared<Tensor>(std::vector<int64_t>{16, 16, 3, 3},
+                                     DataType::kFLOAT32, GetDevice());
+  nn::init::KaimingNormal(w1, 0.0f, nn::init::KaimingMode::kFanOut,
+                          nn::init::NonLinearityType::kReLU);
+  nn::init::KaimingNormal(w2, 0.0f, nn::init::KaimingMode::kFanOut,
+                          nn::init::NonLinearityType::kReLU);
+
+  const auto v1 = read_floats(w1);
+  const auto v2 = read_floats(w2);
+  ASSERT_EQ(v1.size(), v2.size());
+  double max_diff = 0.0;
+  for (size_t i = 0; i < v1.size(); ++i) {
+    max_diff =
+        std::max(max_diff, static_cast<double>(std::fabs(v1[i] - v2[i])));
+  }
+  EXPECT_GT(max_diff, 1e-3);
+
+  // Explicit identical generators remain bit-exact reproducible.
+  std::mt19937 g1(1234);
+  std::mt19937 g2(1234);
+  nn::init::KaimingNormal(w1, 0.0f, nn::init::KaimingMode::kFanOut,
+                          nn::init::NonLinearityType::kReLU, g1);
+  nn::init::KaimingNormal(w2, 0.0f, nn::init::KaimingMode::kFanOut,
+                          nn::init::NonLinearityType::kReLU, g2);
+  EXPECT_EQ(read_floats(w1), read_floats(w2));
 }
 
 INFINI_TRAIN_REGISTER_TEST(ModuleTrainEvalAndBuffersTest);

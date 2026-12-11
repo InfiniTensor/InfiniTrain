@@ -17,6 +17,7 @@
 
 #include "infini_train/include/autograd/grad_mode.h"
 #include "infini_train/include/checkpoint/checkpoint.h"
+#include "infini_train/include/checkpoint/constants.h"
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
@@ -24,6 +25,7 @@
 #include "infini_train/include/lr_scheduler.h"
 #include "infini_train/include/nn/modules/loss.h"
 #include "infini_train/include/nn/modules/module.h"
+#include "infini_train/include/nn/parallel/rank.h"
 #include "infini_train/include/optimizer.h"
 #include "infini_train/include/tensor.h"
 
@@ -31,6 +33,7 @@
 #include "example/cifar10/eval_and_align.h"
 #include "example/cifar10/grad_scaler.h"
 #include "example/cifar10/net.h"
+#include "example/cifar10/trainer.h"
 #include "example/cifar10/vision_dataloader.h"
 #include "tests/common/test_utils.h"
 
@@ -802,6 +805,82 @@ TEST_P(VisionModelsAndLoaderTest, RejectsUnsupportedCpuAutocastDtypes) {
     EXPECT_DEATH(vision::ValidateVisionDeviceAndDtype(cpu, DataType::kFLOAT16),
                  "CPU vision kernels currently support float32 only");
   }
+}
+
+TEST_P(VisionModelsAndLoaderTest,
+       ResNet18SameShapeConvLayersHaveDistinctWeights) {
+  auto model = std::make_shared<vision::CifarResNet18>(
+      vision::CifarResNet18Config{}, GetDevice());
+  const auto sd = model->StateDict();
+  const auto w1 = ReadFloatVector(sd.at("layer1.0.conv1.weight"));
+  const auto w2 = ReadFloatVector(sd.at("layer1.0.conv2.weight"));
+  ASSERT_EQ(w1.size(), w2.size());
+  EXPECT_NE(w1, w2);
+}
+
+TEST_P(VisionModelsAndLoaderTest,
+       WriteLatestIterationFileReplacesPointerAtomically) {
+  const std::string suffix = GetDevice().IsCPU() ? "cpu" : "cuda";
+  const auto root = std::filesystem::temp_directory_path() /
+                    ("test_cifar10_latest_ptr_" + suffix);
+  std::filesystem::remove_all(root);
+  const auto iter10 = root / "iter_0000010";
+  const auto iter20 = root / "iter_0000020";
+  std::filesystem::create_directories(iter10);
+  std::filesystem::create_directories(iter20);
+
+  vision::WriteLatestIterationFile(root, 10);
+  EXPECT_EQ(vision::ResolveCheckpointDir(root), iter10);
+  EXPECT_TRUE(
+      std::filesystem::exists(root / checkpoint::kLatestIterationFilename));
+  EXPECT_FALSE(std::filesystem::exists(
+      root / checkpoint::kTemporaryLatestIterationFilename));
+
+  vision::WriteLatestIterationFile(root, 20);
+  EXPECT_EQ(vision::ResolveCheckpointDir(root), iter20);
+  EXPECT_FALSE(std::filesystem::exists(
+      root / checkpoint::kTemporaryLatestIterationFilename));
+
+  std::filesystem::remove_all(root);
+}
+
+TEST_P(VisionModelsAndLoaderTest,
+       RejectsNegativeBatchSizesAndAvoidsNumBatchesWrap) {
+  const std::string suffix = GetDevice().IsCPU() ? "cpu" : "cuda";
+  const auto tmp_dir = std::filesystem::temp_directory_path() /
+                       ("test_cifar10_batch_bounds_" + suffix);
+  std::filesystem::remove_all(tmp_dir);
+  std::filesystem::create_directories(tmp_dir);
+  WriteSyntheticCifarShard(tmp_dir / "test_batch.bin", 8, 0);
+
+  auto ds = std::make_shared<vision::Cifar10Dataset>(tmp_dir, /*train=*/false,
+                                                     /*augment=*/false);
+  vision::VisionDataLoader huge_bs_loader(
+      ds, std::numeric_limits<size_t>::max(), /*shuffle=*/false,
+      /*drop_last=*/false, /*ddp_rank=*/0, /*ddp_world_size=*/1, /*seed=*/42,
+      /*prefetch=*/false, /*equalize_ddp_shards=*/false);
+  EXPECT_EQ(huge_bs_loader.NumBatches(), 1U);
+
+  if (GetDevice().IsCPU()) {
+    const nn::parallel::Rank rank(0, 0, 1, 1);
+    vision::Cifar10Config bad_train_cfg;
+    bad_train_cfg.dataset = tmp_dir.string();
+    bad_train_cfg.batch_size = -1;
+    bad_train_cfg.eval_batch_size = 4;
+    EXPECT_DEATH(vision::RunTrainMode(bad_train_cfg, rank, GetDevice(),
+                                      DataType::kFLOAT32, 0, 1, nullptr),
+                 "--batch_size must be > 0");
+
+    vision::Cifar10Config bad_eval_cfg;
+    bad_eval_cfg.dataset = tmp_dir.string();
+    bad_eval_cfg.batch_size = 4;
+    bad_eval_cfg.eval_batch_size = -1;
+    EXPECT_DEATH(vision::RunTrainMode(bad_eval_cfg, rank, GetDevice(),
+                                      DataType::kFLOAT32, 0, 1, nullptr),
+                 "--eval_batch_size must be > 0");
+  }
+
+  std::filesystem::remove_all(tmp_dir);
 }
 
 INFINI_TRAIN_REGISTER_TEST(VisionModelsAndLoaderTest);

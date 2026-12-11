@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <filesystem>
 
 namespace infini_train {
 class Device;
@@ -14,6 +15,11 @@ class Rank;
 namespace infini_train::vision {
 
 struct Cifar10Config;
+
+std::filesystem::path ResolveCheckpointDir(const std::filesystem::path &root);
+
+void WriteLatestIterationFile(const std::filesystem::path &root,
+                              int64_t global_step);
 
 void RunTrainMode(const Cifar10Config &cfg, const nn::parallel::Rank &rank,
                   Device device, DataType compute_dtype, int ddp_rank,

@@ -192,10 +192,13 @@ size_t VisionDataLoader::NumRankSamples() const { return rank_indices_.size(); }
 
 size_t VisionDataLoader::NumBatches() const {
   const size_t n = rank_indices_.size();
+  if (n == 0U) {
+    return 0U;
+  }
   if (drop_last_) {
     return n / batch_size_;
   }
-  return (n + batch_size_ - 1U) / batch_size_;
+  return ((n - 1U) / batch_size_) + 1U;
 }
 
 bool VisionDataLoader::HasNext() const { return batch_cursor_ < NumBatches(); }

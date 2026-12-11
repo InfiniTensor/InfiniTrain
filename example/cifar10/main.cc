@@ -203,6 +203,26 @@ DEFINE_validator(dtype, [](const char *, const std::string &value) {
 DEFINE_validator(lr_decay_style, [](const char *, const std::string &value) {
   return kSupportedLRStyles.contains(value);
 });
+DEFINE_validator(batch_size,
+                 [](const char *, int32_t value) { return value > 0; });
+DEFINE_validator(eval_batch_size,
+                 [](const char *, int32_t value) { return value > 0; });
+DEFINE_validator(num_epoch,
+                 [](const char *, int32_t value) { return value >= 0; });
+DEFINE_validator(max_steps,
+                 [](const char *, int64_t value) { return value >= 0; });
+DEFINE_validator(save_every_epoch,
+                 [](const char *, int32_t value) { return value >= 0; });
+DEFINE_validator(nthread_per_process,
+                 [](const char *, int32_t value) { return value > 0; });
+DEFINE_validator(image_size,
+                 [](const char *, int32_t value) { return value > 0; });
+DEFINE_validator(warmup_steps,
+                 [](const char *, int32_t value) { return value >= 0; });
+DEFINE_validator(bench_steps,
+                 [](const char *, int32_t value) { return value > 0; });
+DEFINE_validator(align_steps,
+                 [](const char *, int32_t value) { return value > 0; });
 
 int main(int argc, char *argv[]) {
   gflags::SetUsageMessage(
