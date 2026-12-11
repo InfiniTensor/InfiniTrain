@@ -1,8 +1,15 @@
 #include "infini_train/src/core/runtime/cuda/cuda_guard_impl.h"
 
 #include <array>
+#include <charconv>
+#include <cstdint>
+#include <cstdlib>
+#include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <string_view>
+#include <system_error>
 #include <vector>
 
 #include "infini_train/include/common/cuda/common_cuda.h"
@@ -51,6 +58,32 @@ inline cudaStream_t GetCudaStream(Stream *stream) {
   CHECK_NOTNULL(cuda_stream);
   return cuda_stream->cuda_stream();
 }
+
+std::optional<cuuint64_t> ParseMemPoolReleaseThresholdBytes() {
+  const char *env = std::getenv("INFINI_CUDA_MEMPOOL_RELEASE_THRESHOLD_MB");
+  if (env == nullptr || env[0] == '\0') {
+    return std::nullopt;
+  }
+  const std::string_view value(env);
+  if (value == "max" || value == "unlimited") {
+    return std::numeric_limits<cuuint64_t>::max();
+  }
+  uint64_t threshold_mb = 0;
+  const auto [ptr, ec] =
+      std::from_chars(value.data(), value.data() + value.size(), threshold_mb);
+  if (ec != std::errc{} || ptr != value.data() + value.size()) {
+    LOG(WARNING) << "Ignoring invalid INFINI_CUDA_MEMPOOL_RELEASE_THRESHOLD_MB="
+                 << value << " (expected non-negative integer MB, 'max', or "
+                 << "'unlimited')";
+    return std::nullopt;
+  }
+  constexpr uint64_t kMaxMB =
+      std::numeric_limits<uint64_t>::max() / kBytesPerMB;
+  if (threshold_mb > kMaxMB) {
+    return std::numeric_limits<cuuint64_t>::max();
+  }
+  return static_cast<cuuint64_t>(threshold_mb * kBytesPerMB);
+}
 }  // namespace
 
 void CudaGuardImpl::InitSingleStream(Device device) {
@@ -62,6 +95,17 @@ void CudaGuardImpl::InitSingleStream(Device device) {
 
   cuda_streams[device.index()] = std::make_unique<CudaStream>();
   current_streams[device.index()] = cuda_streams[device.index()].get();
+
+  if (const auto release_threshold = ParseMemPoolReleaseThresholdBytes();
+      release_threshold.has_value()) {
+    // Retain cached stream-ordered allocations across synchronizations when
+    // requested via INFINI_CUDA_MEMPOOL_RELEASE_THRESHOLD_MB.
+    cudaMemPool_t pool;
+    CUDA_CHECK(cudaDeviceGetDefaultMemPool(&pool, device.index()));
+    cuuint64_t threshold = *release_threshold;
+    CUDA_CHECK(cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold,
+                                       &threshold));
+  }
 
   CUDA_CHECK(cudaSetDevice(current_device));
 }

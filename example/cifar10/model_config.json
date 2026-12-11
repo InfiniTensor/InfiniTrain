@@ -1,0 +1,100 @@
+{
+  "dataset": {
+    "name": "cifar10",
+    "num_classes": 10,
+    "image_size": 32,
+    "in_channels": 3,
+    "train_samples": 50000,
+    "test_samples": 10000,
+    "normalize_mean": [0.4914, 0.4822, 0.4465],
+    "normalize_std": [0.2023, 0.1994, 0.2010],
+    "random_crop_padding": 4,
+    "horizontal_flip_prob": 0.5
+  },
+  "training_baseline": {
+    "batch_size": 128,
+    "epochs": 20,
+    "dtype": "float32",
+    "optimizer": "sgd",
+    "lr": 0.1,
+    "momentum": 0.9,
+    "weight_decay": 0.0005,
+    "lr_decay_style": "cosine",
+    "min_lr": 0.0
+  },
+  "models": {
+    "resnet18": {
+      "num_classes": 10,
+      "stem": {
+        "in_channels": 3,
+        "out_channels": 64,
+        "kernel_size": 3,
+        "stride": 1,
+        "padding": 1,
+        "bias": false
+      },
+      "stages": [
+        {"out_channels": 64, "num_blocks": 2, "stride": 1},
+        {"out_channels": 128, "num_blocks": 2, "stride": 2},
+        {"out_channels": 256, "num_blocks": 2, "stride": 2},
+        {"out_channels": 512, "num_blocks": 2, "stride": 2}
+      ],
+      "bn_eps": 1e-05,
+      "bn_momentum": 0.1
+    },
+    "mobilenetv2": {
+      "num_classes": 10,
+      "width_mult": 1.0,
+      "round_nearest": 8,
+      "stem": {
+        "in_channels": 3,
+        "out_channels": 32,
+        "kernel_size": 3,
+        "stride": 1,
+        "padding": 1,
+        "bias": false
+      },
+      "inverted_residual_setting": [
+        [1, 16, 1, 1],
+        [6, 24, 2, 1],
+        [6, 32, 3, 2],
+        [6, 64, 4, 2],
+        [6, 96, 3, 1],
+        [6, 160, 3, 2],
+        [6, 320, 1, 1]
+      ],
+      "last_channel": 1280,
+      "bn_eps": 1e-05,
+      "bn_momentum": 0.1
+    }
+  },
+  "alignment_thresholds": {
+    "forward_logits": {
+      "cpu": {"max_abs": 0.0001},
+      "cuda": {"max_abs": 0.001, "rel_l2": 0.0001}
+    },
+    "loss": {
+      "cpu": {"max_abs": 1e-05},
+      "cuda": {"max_abs": 1e-05}
+    },
+    "param_grad": {
+      "cpu": {"rel_l2": 0.0001},
+      "cuda": {"rel_l2": 0.001}
+    },
+    "param_after_step": {
+      "cpu": {"max_abs": 1e-05},
+      "cuda": {"max_abs": 1e-05}
+    },
+    "bn_running_stats": {
+      "cpu": {"max_abs": 1e-05},
+      "cuda": {"max_abs": 1e-05}
+    },
+    "multi_step_loss": {
+      "cpu": {"rel_diff": 0.01},
+      "cuda": {"rel_diff": 0.01}
+    },
+    "ddp_grad_sync": {
+      "cuda": {"max_abs": 1e-05}
+    }
+  }
+}

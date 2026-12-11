@@ -909,6 +909,8 @@ std::shared_ptr<Tensor> UnaryForward(const std::shared_ptr<Tensor> &input,
   switch (dtype) {
     DISPATCH_CASE(WRAP(LaunchForward<float>(unary_fn, output, input);),
                   DataType::kFLOAT32)
+    DISPATCH_CASE(WRAP(LaunchForward<__half>(unary_fn, output, input);),
+                  DataType::kFLOAT16)
     DISPATCH_CASE(WRAP(LaunchForward<nv_bfloat16>(unary_fn, output, input);),
                   DataType::kBFLOAT16)
     DISPATCH_CASE(WRAP(LaunchForward<int64_t>(unary_fn, output, input);),
@@ -944,6 +946,11 @@ std::shared_ptr<Tensor> UnaryBackward(
                                           grad_output_promoted, a_promoted);
                   }),
                   DataType::kFLOAT32)
+    DISPATCH_CASE(WRAP({
+                    LaunchBackward<__half>(unary_fn, output,
+                                           grad_output_promoted, a_promoted);
+                  }),
+                  DataType::kFLOAT16)
     DISPATCH_CASE(WRAP({
                     LaunchBackward<nv_bfloat16>(
                         unary_fn, output, grad_output_promoted, a_promoted);
@@ -988,6 +995,9 @@ std::shared_ptr<Tensor> BinaryForward(const std::shared_ptr<Tensor> &a,
     DISPATCH_CASE(
         WRAP(LaunchForward<float>(binary_fn, output, a_promoted, b_promoted);),
         DataType::kFLOAT32)
+    DISPATCH_CASE(
+        WRAP(LaunchForward<__half>(binary_fn, output, a_promoted, b_promoted);),
+        DataType::kFLOAT16)
     DISPATCH_CASE(WRAP(LaunchForward<nv_bfloat16>(binary_fn, output, a_promoted,
                                                   b_promoted);),
                   DataType::kBFLOAT16)
@@ -1063,6 +1073,16 @@ std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> BinaryBackward(
                                           a_promoted, b_promoted);
                   }),
                   DataType::kFLOAT32)
+    DISPATCH_CASE(WRAP({
+                    if (needs_broadcast) {
+                      grad_a->Fill(0.0f);
+                      grad_b->Fill(0.0f);
+                    }
+                    LaunchBackward<__half>(fn_a, fn_b, grad_a, grad_b, a_dims,
+                                           b_dims, grad_output_promoted,
+                                           a_promoted, b_promoted);
+                  }),
+                  DataType::kFLOAT16)
     DISPATCH_CASE(WRAP({
                     if (needs_broadcast) {
                       grad_a->Fill(0.0f);
