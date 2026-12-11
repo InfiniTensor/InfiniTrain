@@ -4,7 +4,6 @@
 #include <atomic>
 #include <cmath>
 #include <functional>
-#include <initializer_list>
 #include <memory>
 #include <numeric>
 #include <optional>
