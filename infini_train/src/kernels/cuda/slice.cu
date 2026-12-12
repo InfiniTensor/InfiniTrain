@@ -96,7 +96,7 @@ std::shared_ptr<Tensor> SliceBackward(
   std::vector<int64_t> new_dims;
   for (int i = 0; i < starts.size(); ++i) {
     CHECK_LE(starts[i], ends[i]);
-    CHECK_LE(0, steps[i]);
+    CHECK_GT(steps[i], 0);
     new_dims.push_back((ends[i] - starts[i] + steps[i] - 1) / steps[i]);
   }
 
