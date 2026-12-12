@@ -537,7 +537,8 @@ void Checkpoint::SaveLocalShard(
     std::unordered_map<std::string, std::shared_ptr<Tensor>> filtered_sd;
     for (const auto &[key, info] : sharded_sd.tensors) {
       // Optimizer tensors are serialized separately.
-      if (key.starts_with(optimizers::kAdamOptimizerPrefix)) {
+      if (key.starts_with(optimizers::kAdamOptimizerPrefix) ||
+          key.starts_with(optimizers::kSGDMomentumPrefix)) {
         continue;
       }
       CHECK(!info.local_key.empty())
@@ -561,7 +562,8 @@ void Checkpoint::SaveLocalShard(
     std::unordered_map<std::string, std::shared_ptr<Tensor>>
         global_optimizer_state;
     for (const auto &[key, info] : sharded_sd.tensors) {
-      if (!key.starts_with(optimizers::kAdamOptimizerPrefix)) {
+      if (!key.starts_with(optimizers::kAdamOptimizerPrefix) &&
+          !key.starts_with(optimizers::kSGDMomentumPrefix)) {
         continue;
       }
       CHECK(!info.local_key.empty())

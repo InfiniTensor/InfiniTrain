@@ -18,7 +18,7 @@ namespace infini_train::kernels::cpu {
 std::shared_ptr<Tensor> ReduceOpForward(
     const std::shared_ptr<Tensor> &input, const int64_t dim,
     const bool keep_dim,
-    const std::function<float(const float *, int64_t)> &reduce_fn) {
+    const std::function<float(const float *, int64_t, int64_t)> &reduce_fn) {
   const auto &input_dims = input->Dims();
   int64_t actual_dim = dim < 0 ? dim + input_dims.size() : dim;
   CHECK_GE(actual_dim, 0);
@@ -46,7 +46,7 @@ std::shared_ptr<Tensor> ReduceOpForward(
   for (int64_t n = 0; n < N; ++n) {
     for (int64_t w = 0; w < W; ++w) {
       const float *segment = &input_ptr[(n * H) * W + w];
-      output_ptr[n * W + w] = reduce_fn(segment, H);
+      output_ptr[n * W + w] = reduce_fn(segment, H, W);
     }
   }
 
@@ -133,14 +133,14 @@ std::shared_ptr<Tensor> ReduceOpBackward(
 
 std::shared_ptr<Tensor> MeanForward(const std::shared_ptr<Tensor> &input,
                                     const int64_t dim, const bool keep_dim) {
-  return ReduceOpForward(input, dim, keep_dim,
-                         [](const float *data, int64_t len) {
-                           float sum = 0.0f;
-                           for (int64_t i = 0; i < len; ++i) {
-                             sum += data[i];
-                           }
-                           return sum / static_cast<float>(len);
-                         });
+  return ReduceOpForward(
+      input, dim, keep_dim, [](const float *data, int64_t len, int64_t stride) {
+        double sum = 0.0;
+        for (int64_t i = 0; i < len; ++i) {
+          sum += static_cast<double>(data[i * stride]);
+        }
+        return static_cast<float>(sum / static_cast<double>(len));
+      });
 }
 
 std::shared_ptr<Tensor> MeanBackward(const std::shared_ptr<Tensor> &grad_output,
@@ -154,12 +154,12 @@ std::shared_ptr<Tensor> MeanBackward(const std::shared_ptr<Tensor> &grad_output,
 std::shared_ptr<Tensor> SumForward(const std::shared_ptr<Tensor> &input,
                                    const int64_t dim, const bool keep_dim) {
   return ReduceOpForward(input, dim, keep_dim,
-                         [](const float *data, int64_t len) {
-                           float sum = 0.0f;
+                         [](const float *data, int64_t len, int64_t stride) {
+                           double sum = 0.0;
                            for (int64_t i = 0; i < len; ++i) {
-                             sum += data[i];
+                             sum += static_cast<double>(data[i * stride]);
                            }
-                           return sum;
+                           return static_cast<float>(sum);
                          });
 }
 
@@ -173,10 +173,10 @@ std::shared_ptr<Tensor> SumBackward(const std::shared_ptr<Tensor> &grad_output,
 std::shared_ptr<Tensor> MaxForward(const std::shared_ptr<Tensor> &input,
                                    const int64_t dim, const bool keep_dim) {
   return ReduceOpForward(
-      input, dim, keep_dim, [](const float *data, int64_t len) {
+      input, dim, keep_dim, [](const float *data, int64_t len, int64_t stride) {
         float max_val = -std::numeric_limits<float>::infinity();
         for (int64_t i = 0; i < len; ++i) {
-          max_val = std::max(max_val, data[i]);
+          max_val = std::max(max_val, data[i * stride]);
         }
         return max_val;
       });
@@ -194,10 +194,10 @@ std::shared_ptr<Tensor> MaxBackward(const std::shared_ptr<Tensor> &grad_output,
 std::shared_ptr<Tensor> MinForward(const std::shared_ptr<Tensor> &input,
                                    const int64_t dim, const bool keep_dim) {
   return ReduceOpForward(
-      input, dim, keep_dim, [](const float *data, int64_t len) {
+      input, dim, keep_dim, [](const float *data, int64_t len, int64_t stride) {
         float min_val = std::numeric_limits<float>::infinity();
         for (int64_t i = 0; i < len; ++i) {
-          min_val = std::min(min_val, data[i]);
+          min_val = std::min(min_val, data[i * stride]);
         }
         return min_val;
       });

@@ -1,5 +1,6 @@
 #include <cstddef>
 
+#include <cub/block/block_reduce.cuh>
 #include <cub/warp/warp_reduce.cuh>
 
 #include "infini_train/include/common/common.h"
@@ -370,6 +371,32 @@ __global__ void BinaryBackwardKernelNoBroadcast(
     // Gradient for B also maps one-to-one; no atomics or reductions are
     // required.
     outB[b_off] = common::cuda::Cast<T>(Mul<T>(grad_out[idx], fn_b(a, b)));
+  }
+}
+
+// One block owns each channel's reduction. This fixes the summation order for
+// BatchNorm's NCHW broadcasts and Linear's two-dimensional bias broadcasts.
+template <typename FuncA, typename FuncB>
+__global__ void ChannelBroadcastBackwardKernel(
+    float *out_a, float *out_b, FuncA fn_a, FuncB fn_b, int64_t batch,
+    int64_t channels, int64_t spatial, const float *gradient,
+    const float *input_a, const float *input_b) {
+  const int64_t channel = blockIdx.x;
+  const float b = input_b ? input_b[channel] : 0.0f;
+  float sum = 0.0f;
+  for (int64_t sample = threadIdx.x; sample < batch * spatial;
+       sample += blockDim.x) {
+    const int64_t index =
+        (sample / spatial * channels + channel) * spatial + sample % spatial;
+    const float a = input_a ? input_a[index] : 0.0f;
+    out_a[index] = Mul<float>(gradient[index], fn_a(a, b));
+    sum += Mul<float>(gradient[index], fn_b(a, b));
+  }
+  using Reduction = cub::BlockReduce<float, 256>;
+  __shared__ typename Reduction::TempStorage temporary;
+  const float reduced = Reduction(temporary).Sum(sum);
+  if (threadIdx.x == 0) {
+    out_b[channel] = reduced;
   }
 }
 
@@ -821,6 +848,21 @@ void LaunchBackward(FuncA fun_a, FuncB fun_b,
   BroadcastMeta meta = MakeBroadcastMeta(a_dims, b_dims, out_dims);
 
   if constexpr (std::is_same_v<T, float>) {
+    const bool channel_broadcast =
+        ShapesEqual(a_dims, out_dims) && (meta.ndim == 2 || meta.ndim == 4) &&
+        meta.b_shape[0] == 1 && meta.b_shape[1] == out_dims[1] &&
+        output_b->NumElements() == static_cast<size_t>(out_dims[1]);
+    if (channel_broadcast) {
+      const auto [input_a, input_b] = std::make_tuple(inputs...);
+      const int64_t spatial = num_elements / (out_dims[0] * out_dims[1]);
+      ChannelBroadcastBackwardKernel<<<out_dims[1], 256, 0, stream>>>(
+          output_a_ptr, output_b_ptr, fun_a, fun_b, out_dims[0], out_dims[1],
+          spatial, grad_output_ptr,
+          input_a ? static_cast<const float *>(input_a->DataPtr()) : nullptr,
+          input_b ? static_cast<const float *>(input_b->DataPtr()) : nullptr);
+      CUDA_CHECK(cudaGetLastError());
+      return;
+    }
     LaunchKernel<T>(
         [=](dim3 grid, dim3 block, size_t /*offset*/, auto... ptrs) {
           const int block_threads = static_cast<int>(block.x);
@@ -1509,6 +1551,49 @@ std::shared_ptr<Tensor> SigmoidForward(const std::shared_ptr<Tensor> &input) {
       , INFINI_ALL_FLOATING_TYPES)
 }
 
+std::shared_ptr<Tensor> ReLUForward(const std::shared_ptr<Tensor> &input) {
+  DISPATCH(input->Dtype(), return UnaryForward(input,
+                                               [] __device__(auto x) {
+                                                 using T = decltype(x);
+                                                 return x < T(0) ? T(0) : x;
+                                               });
+           , INFINI_ALL_FLOATING_TYPES)
+}
+
+std::shared_ptr<Tensor> ReLUBackward(
+    const std::shared_ptr<Tensor> &input,
+    const std::shared_ptr<Tensor> &grad_output) {
+  DISPATCH(grad_output->Dtype(), return UnaryBackward(grad_output, input,
+                                                      [] __device__(auto x) {
+                                                        using T = decltype(x);
+                                                        return x <= T(0) ? T(0)
+                                                                         : T(1);
+                                                      });
+           , INFINI_ALL_FLOATING_TYPES)
+}
+
+std::shared_ptr<Tensor> ReLU6Forward(const std::shared_ptr<Tensor> &input) {
+  DISPATCH(input->Dtype(),
+           return UnaryForward(input,
+                               [] __device__(auto x) {
+                                 using T = decltype(x);
+                                 return x < T(0) ? T(0) : (x > T(6) ? T(6) : x);
+                               });
+           , INFINI_ALL_FLOATING_TYPES)
+}
+
+std::shared_ptr<Tensor> ReLU6Backward(
+    const std::shared_ptr<Tensor> &input,
+    const std::shared_ptr<Tensor> &grad_output) {
+  DISPATCH(grad_output->Dtype(),
+           return UnaryBackward(grad_output, input,
+                                [] __device__(auto x) {
+                                  using T = decltype(x);
+                                  return x > T(0) && x < T(6) ? T(1) : T(0);
+                                });
+           , INFINI_ALL_FLOATING_TYPES)
+}
+
 std::shared_ptr<Tensor> SigmoidBackward(
     const std::shared_ptr<Tensor> &output,
     const std::shared_ptr<Tensor> &grad_output) {
@@ -1569,5 +1654,9 @@ REGISTER_CUDA_ELEMENTWISE_KERNEL(DivForward)
 REGISTER_CUDA_ELEMENTWISE_KERNEL(DivBackward)
 REGISTER_CUDA_ELEMENTWISE_KERNEL(SigmoidForward)
 REGISTER_CUDA_ELEMENTWISE_KERNEL(SigmoidBackward)
+REGISTER_CUDA_ELEMENTWISE_KERNEL(ReLUForward)
+REGISTER_CUDA_ELEMENTWISE_KERNEL(ReLUBackward)
+REGISTER_CUDA_ELEMENTWISE_KERNEL(ReLU6Forward)
+REGISTER_CUDA_ELEMENTWISE_KERNEL(ReLU6Backward)
 
 #undef REGISTER_CUDA_ELEMENTWISE_KERNEL

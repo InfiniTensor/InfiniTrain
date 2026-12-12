@@ -434,7 +434,10 @@ void Module::To(DataType dtype) {
     new_parameters.emplace(name, std::make_shared<Tensor>(param->To(dtype)));
   }
   for (auto &[name, buffer] : buffers_) {
-    new_buffers.emplace(name, std::make_shared<Tensor>(buffer->To(dtype)));
+    const auto buffer_dtype =
+        IsFloatingPointDType(buffer->Dtype()) ? dtype : buffer->Dtype();
+    new_buffers.emplace(name,
+                        std::make_shared<Tensor>(buffer->To(buffer_dtype)));
   }
   parameters_ = std::move(new_parameters);
   buffers_ = std::move(new_buffers);
@@ -450,6 +453,14 @@ void Module::Apply(std::function<void(Module *)> fn) {
   }
   fn(this);
 }
+
+void Module::Train(bool mode) {
+  Apply([mode](Module *module) { module->training_ = mode; });
+}
+
+void Module::Eval() { Train(false); }
+
+bool Module::is_training() const { return training_; }
 
 std::shared_ptr<Module> Module::ReplicateForDataParallel(int device_idx) const {
   // TODO(dcj): use device_idx later
