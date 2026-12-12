@@ -1,83 +1,64 @@
 #include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
 #include <numeric>
+#include <stdexcept>
+#include <utility>
 #include <vector>
 
-#include "infini_train/include/common/cuda/common_cuda.h"
+#include "glog/logging.h"
+
 #include "infini_train/include/core/runtime/device_guard.h"
+#include "infini_train/include/datatype.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
+#include "infini_train/include/utils/strided_feedback.h"
 
 #include "infini_train/src/core/runtime/cuda/cuda_dispatch.h"
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
+#include "infini_train/src/kernels/common/strided_helper.h"
 
 namespace infini_train::kernels::cuda {
-template <typename T>
-__global__ void SplitForwardKernel(const T *input, T *output, int64_t N,
-                                   int64_t H_in, int64_t H_out, int64_t W,
-                                   int64_t start_idx) {
-  int idx = blockIdx.x * blockDim.x + threadIdx.x;
-  int total = N * H_out * W;
-
-  if (idx < total) {
-    int w = idx % W;
-    int h = (idx / W) % H_out;
-    int n = idx / (H_out * W);
-
-    int input_h = h + start_idx;
-    int input_idx = n * H_in * W + input_h * W + w;
-    int output_idx = n * H_out * W + h * W + w;
-
-    output[output_idx] = input[input_idx];
-  }
-}
 
 std::vector<std::shared_ptr<Tensor>> SplitForward(
     const std::shared_ptr<Tensor> &input, int64_t split_size, int dim) {
-  CHECK_GT(split_size, 0);
-  CHECK_GE(dim, 0) << "Currently we do not support negative dimension";
+  if (split_size <= 0) {
+    throw std::invalid_argument("SplitForward: split_size must be > 0");
+  }
   const auto &input_dims = input->Dims();
-  CHECK_LT(dim, input_dims.size());
+  const int64_t ndim = static_cast<int64_t>(input_dims.size());
+  if (dim < 0) {
+    dim += static_cast<int>(ndim);
+  }
+  if (dim < 0 || dim >= ndim) {
+    throw std::out_of_range("SplitForward: dimension out of range");
+  }
 
-  std::vector<std::shared_ptr<Tensor>> outputs;
-  auto dtype = input->Dtype();
-
-  const int64_t N =
-      std::accumulate(input_dims.begin(), input_dims.begin() + dim, 1,
-                      std::multiplies<int64_t>());
-  const int64_t W =
-      std::accumulate(input_dims.begin() + dim + 1, input_dims.end(), 1,
-                      std::multiplies<int64_t>());
+  const auto &in_strides = input->Strides();
+  const int64_t elem_size =
+      static_cast<int64_t>(kDataTypeToSize.at(input->Dtype()));
   const int64_t H_in = input_dims[dim];
 
+  std::vector<std::shared_ptr<Tensor>> outputs;
+  const bool force_fallback = utils::StridedForceFallback();
   for (int64_t start = 0; start < H_in; start += split_size) {
     auto output_dims = input_dims;
     const int64_t H_out = std::min(split_size, H_in - start);
     output_dims[dim] = H_out;
-
-    auto output =
-        std::make_shared<Tensor>(output_dims, dtype, input->GetDevice());
-
-    int64_t total = N * H_out * W;
-    int threads_per_block = 256;
-    int num_blocks = (total + threads_per_block - 1) / threads_per_block;
-
-    auto device = input->GetDevice();
-    const auto &cuda_stream =
-        dynamic_cast<infini_train::core::cuda::CudaStream *>(
-            infini_train::core::GetDeviceGuardImpl(device.type())
-                ->GetStream(device))
-            ->cuda_stream();
-
-    core::cuda::DispatchCudaFunc<INFINI_ALL_NUMERIC_TYPES>(
-        dtype,
-        [=]<typename T>() {
-          SplitForwardKernel<<<num_blocks, threads_per_block, 0, cuda_stream>>>(
-              static_cast<const T *>(input->DataPtr()),
-              static_cast<T *>(output->DataPtr()), N, H_in, H_out, W, start);
-        },
-        "CUDA SplitForward");
-
-    outputs.push_back(std::move(output));
+    const int64_t byte_offset =
+        (H_out > 0) ? (start * in_strides[dim] * elem_size) : 0;
+    auto view = std::make_shared<Tensor>(
+        *input, static_cast<size_t>(byte_offset), output_dims, in_strides);
+    if (force_fallback) {
+      utils::StridedFeedback::Instance().RecordFallback(
+          "CudaSplit", "force_contiguous_fallback", output_dims, in_strides);
+      outputs.push_back(view->Contiguous());
+    } else {
+      utils::StridedFeedback::Instance().RecordHit("CudaSplit", output_dims,
+                                                   in_strides);
+      outputs.push_back(std::move(view));
+    }
   }
 
   return outputs;
@@ -143,9 +124,16 @@ std::shared_ptr<Tensor> LaunchSplitBackward(
                            infini_train::core::GetDeviceGuardImpl(device.type())
                                ->GetStream(device))
                            ->cuda_stream();
+  std::vector<std::shared_ptr<Tensor>> contig_grads;
+  contig_grads.reserve(grad_outputs.size());
+  for (const auto &grad_output : grad_outputs) {
+    contig_grads.push_back(strided::EnsureContiguousWithFeedback(
+        grad_output, "CudaSplitBackward", "non_contiguous_grad_output"));
+  }
+
   // init the array of grad_output ptrs
   std::vector<const T *> host_grad_output_ptrs;
-  for (const auto &grad_output : grad_outputs) {
+  for (const auto &grad_output : contig_grads) {
     host_grad_output_ptrs.push_back(
         static_cast<const T *>(grad_output->DataPtr()));
   }
@@ -188,7 +176,10 @@ std::shared_ptr<Tensor> SplitBackward(
     const std::vector<int64_t> &input_dims, int64_t split_size, int dim,
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
   CHECK_GT(split_size, 0);
-  CHECK_GE(dim, 0) << "Currently we do not support negative dimension";
+  if (dim < 0) {
+    dim += static_cast<int>(input_dims.size());
+  }
+  CHECK_GE(dim, 0);
   CHECK_LT(dim, input_dims.size());
 
   return core::cuda::DispatchCudaFunc<INFINI_ALL_NUMERIC_TYPES>(

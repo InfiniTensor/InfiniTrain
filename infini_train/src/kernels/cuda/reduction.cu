@@ -9,6 +9,7 @@
 
 #include "infini_train/src/core/runtime/cuda/cuda_dispatch.h"
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
+#include "infini_train/src/kernels/common/strided_helper.h"
 
 namespace infini_train::kernels::cuda {
 namespace {
@@ -124,9 +125,11 @@ __global__ void GenericReduceBackwardKernel(T *grad_input, const T *grad_output,
 
 // Common forward implementation for reduce ops
 template <typename ReduceFunc, template <typename> class FinalizeOp>
-std::shared_ptr<Tensor> ReduceOpForward(const std::shared_ptr<Tensor> &input,
+std::shared_ptr<Tensor> ReduceOpForward(const std::shared_ptr<Tensor> &input_in,
                                         const int64_t dim,
                                         const bool keep_dim) {
+  auto input = strided::EnsureContiguousWithFeedback(
+      input_in, "CudaReduceForward", "non_contiguous_input");
   const auto &input_dims = input->Dims();
   int64_t actual_dim = dim < 0 ? dim + input_dims.size() : dim;
   CHECK_GE(actual_dim, 0);
@@ -175,11 +178,17 @@ std::shared_ptr<Tensor> ReduceOpForward(const std::shared_ptr<Tensor> &input,
 
 // Common backward implementation for reduce ops
 std::shared_ptr<Tensor> ReduceOpBackward(
-    const std::shared_ptr<Tensor> &grad_output,
-    const std::shared_ptr<Tensor> &input,
-    const std::shared_ptr<Tensor> &reduced,
+    const std::shared_ptr<Tensor> &grad_output_in,
+    const std::shared_ptr<Tensor> &input_in,
+    const std::shared_ptr<Tensor> &reduced_in,
     const std::vector<int64_t> &input_dims, const int64_t dim, bool keep_dim,
     bool is_mean, bool is_masked) {
+  auto grad_output = strided::EnsureContiguousWithFeedback(
+      grad_output_in, "CudaReduceBackward", "non_contiguous_grad_output");
+  auto input = strided::EnsureContiguousWithFeedback(
+      input_in, "CudaReduceBackward", "non_contiguous_input");
+  auto reduced = strided::EnsureContiguousWithFeedback(
+      reduced_in, "CudaReduceBackward", "non_contiguous_reduced");
   int64_t actual_dim = dim < 0 ? dim + input_dims.size() : dim;
   CHECK_GE(actual_dim, 0);
   CHECK_LT(actual_dim, input_dims.size());

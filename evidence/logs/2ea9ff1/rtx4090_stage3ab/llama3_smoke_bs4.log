@@ -1,0 +1,2 @@
+E20261210 01:35:26.511553 140043004071936 main.cc:729] step    1/2 | train loss 4.898497 | lr 1.00e-05 | (173.85 ms | 1473 tok/s | peak used: 23047 MB | peak reserved: 23456 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261210 01:35:26.599341 140043004071936 main.cc:729] step    2/2 | train loss 4.643091 | lr 1.00e-05 | (87.46 ms | 2927 tok/s | peak used: 23047 MB | peak reserved: 23456 MB, DP=1, TP=1, SP=1, CP=1, PP=1)

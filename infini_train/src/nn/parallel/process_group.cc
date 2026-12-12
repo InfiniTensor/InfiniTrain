@@ -623,9 +623,11 @@ std::vector<std::shared_ptr<Tensor>> ProcessGroup::Scatter_(
   core::CclGroupGuard ccl_group_guard(devices[0].type());
   for (size_t i = 0; i < devices.size(); ++i) {
     core::DeviceGuard guard(devices[i]);
-    ccl_impl_->Send(split_tensors[i]->DataPtr(),
-                    split_tensors[i]->NumElements(), tensor->Dtype(), i,
-                    comms[src_rank], streams[src_rank]);
+    const auto send_tensor = split_tensors[i]->IsContiguous()
+                                 ? split_tensors[i]
+                                 : split_tensors[i]->Contiguous();
+    ccl_impl_->Send(send_tensor->DataPtr(), send_tensor->NumElements(),
+                    tensor->Dtype(), i, comms[src_rank], streams[src_rank]);
     ccl_impl_->Recv(outputs[i]->DataPtr(), outputs[i]->NumElements(),
                     tensor->Dtype(), src_rank, comms[i], streams[i]);
   }

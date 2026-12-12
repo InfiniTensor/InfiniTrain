@@ -1,0 +1,10 @@
+E20261210 01:36:44.872324 139762350108672 main.cc:729] step    1/5 | train loss 4.898497 | lr 1.00e-05 | (214.16 ms | 1195 tok/s | peak used: 23047 MB | peak reserved: 23360 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261210 01:36:44.962188 139762350108672 main.cc:729] step    2/5 | train loss 4.549944 | lr 1.00e-05 | (89.51 ms | 2860 tok/s | peak used: 23047 MB | peak reserved: 23360 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261210 01:36:45.051741 139762350108672 main.cc:729] step    3/5 | train loss 4.145483 | lr 1.00e-05 | (89.51 ms | 2860 tok/s | peak used: 23047 MB | peak reserved: 23360 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261210 01:36:45.140648 139762350108672 main.cc:729] step    4/5 | train loss 4.321941 | lr 1.00e-05 | (88.86 ms | 2881 tok/s | peak used: 23047 MB | peak reserved: 23360 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261210 01:36:45.229560 139762350108672 main.cc:729] step    5/5 | train loss 3.964301 | lr 1.00e-05 | (88.87 ms | 2881 tok/s | peak used: 23047 MB | peak reserved: 23360 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+Collecting data...
+Generating '/tmp/nsys-report-2647.qdstrm'
+[1/1] [0%                          ] nsys_llama3_bf16_fb1.nsys-rep[1/1] [0%                          ] nsys_llama3_bf16_fb1.nsys-rep[1/1] [0%                          ] nsys_llama3_bf16_fb1.nsys-rep[1/1] [6%                          ] nsys_llama3_bf16_fb1.nsys-rep[1/1] [12%                         ] nsys_llama3_bf16_fb1.nsys-rep[1/1] [==18%                       ] nsys_llama3_bf16_fb1.nsys-rep[1/1] [====25%                     ] nsys_llama3_bf16_fb1.nsys-rep[1/1] [=======36%                  ] nsys_llama3_bf16_fb1.nsys-rep[1/1] [=========46%                ] nsys_llama3_bf16_fb1.nsys-rep[1/1] [============57%             ] nsys_llama3_bf16_fb1.nsys-rep[1/1] [===============67%          ] nsys_llama3_bf16_fb1.nsys-rep[1/1] [================68%         ] nsys_llama3_bf16_fb1.nsys-rep[1/1] [========================100%] nsys_llama3_bf16_fb1.nsys-rep[1/1] [========================100%] nsys_llama3_bf16_fb1.nsys-rep
+Generated:
+    /data/work/logs_2ea9ff1_4090/nsys_llama3_bf16_fb1.nsys-rep

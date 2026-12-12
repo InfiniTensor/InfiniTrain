@@ -1,0 +1,18 @@
+Note: Google Test filter = CUDA/ViewStrideTransposeBench.*
+[==========] Running 1 test from 1 test suite.
+[----------] Global test environment set-up.
+[----------] 1 test from CUDA/ViewStrideTransposeBench
+[ RUN      ] CUDA/ViewStrideTransposeBench.ProfileTransposeMatmulAndContiguous/0
+[BENCH_JSON] {"case":"2d_aT_b_2048","mode":"copy_contiguous","mean_ms":1.10736,"p50_ms":1.09164,"min_ms":1.08846,"tflops":15.7376}
+[BENCH_JSON] {"case":"3d_qkT_16x512x64","mode":"copy_contiguous","mean_ms":0.227392,"p50_ms":0.226789,"min_ms":0.225241,"tflops":2.36727}
+[BENCH_JSON] {"case":"4d_attn_qkT_4x16x512x64","mode":"copy_contiguous","mean_ms":0.586694,"p50_ms":0.586808,"min_ms":0.577599,"tflops":3.6596}
+[BENCH_JSON] {"case":"4d_attn_fwd_bwd_4x16x256x64","mode":"copy_contiguous","mean_ms":0.745156,"p50_ms":0.74505,"min_ms":0.739883}
+[BENCH_JSON] {"case":"transpose_meta_4096","mode":"copy_contiguous","p50_ms":0.00292}
+[BENCH_JSON] {"case":"contiguous_copy_64MB","mode":"copy_contiguous","p50_ms":1.46491,"eff_gb_s":91.6216}
+[       OK ] CUDA/ViewStrideTransposeBench.ProfileTransposeMatmulAndContiguous/0 (175 ms)
+[----------] 1 test from CUDA/ViewStrideTransposeBench (175 ms total)
+
+[----------] Global test environment tear-down
+[==========] 1 test from 1 test suite ran. (175 ms total)
+[  PASSED  ] 1 test.
+

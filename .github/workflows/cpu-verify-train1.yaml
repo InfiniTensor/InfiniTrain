@@ -1,0 +1,53 @@
+name: CPU Verify (train1)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - 2026-autumn-determine123-train-1
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cpu-verify-train1-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cpu-build-test:
+    name: Build and run CPU test suite
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.ref }}
+
+      - name: Init submodules (rewrite git@ to https)
+        run: |
+          git -c url."https://github.com/".insteadOf="git@github.com:" \
+            submodule update --init --recursive
+
+      - name: Install build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build libomp-dev
+
+      - name: Configure
+        run: |
+          cmake -S . -B build-cpu -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DUSE_CUDA=OFF -DUSE_NCCL=OFF -DUSE_OMP=ON -DBUILD_TEST=ON
+
+      - name: Build
+        run: cmake --build build-cpu -j2
+
+      - name: Run View/Stride/Transpose CPU tests
+        run: |
+          ctest --test-dir build-cpu -R ViewStrideTransposeTest --output-on-failure -V
+
+      - name: Run full CPU suite
+        run: |
+          ctest --test-dir build-cpu -L cpu --output-on-failure

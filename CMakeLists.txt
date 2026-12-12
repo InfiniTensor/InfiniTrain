@@ -1,6 +1,8 @@
 cmake_minimum_required(VERSION 3.28)
 
 option(USE_CUDA "Support NVIDIA CUDA" OFF)
+option(USE_COREX "Build CUDA backend with Iluvatar COREX clang++ (-x ivcore)" OFF)
+set(COREX_ARCH "ivcore11" CACHE STRING "Iluvatar COREX GPU architecture")
 option(PROFILE_MODE "ENABLE PROFILE MODE" OFF)
 option(USE_OMP "Use OpenMP as backend for Eigen" ON)
 option(USE_NCCL "Build project for distributed running on CUDA using NCCL" ON)
@@ -104,18 +106,36 @@ endif()
 
 if(USE_CUDA)
   add_compile_definitions(USE_CUDA=1)
-  enable_language(CUDA)
-  find_package(CUDAToolkit REQUIRED)
-  include_directories(${CUDAToolkit_INCLUDE_DIRS})
+  if(USE_COREX)
+    add_compile_definitions(USE_COREX=1)
+    find_package(CUDAToolkit REQUIRED)
+    include_directories(${CUDAToolkit_INCLUDE_DIRS})
 
-  # CUDA compilation options
-  set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} --expt-extended-lambda --expt-relaxed-constexpr")
+    file(GLOB_RECURSE CUDA_KERNELS ${PROJECT_SOURCE_DIR}/infini_train/src/*.cu)
+    set_source_files_properties(${CUDA_KERNELS} PROPERTIES LANGUAGE CXX)
 
-  # Only compile CUDA kernels / cuda sources here (your original used src/*.cu)
-  file(GLOB_RECURSE CUDA_KERNELS ${PROJECT_SOURCE_DIR}/infini_train/src/*.cu)
+    add_library(infini_train_cuda_kernels STATIC ${CUDA_KERNELS})
+    target_compile_options(infini_train_cuda_kernels PRIVATE
+      -x ivcore
+      --cuda-gpu-arch=${COREX_ARCH}
+      --cuda-path=${CUDAToolkit_ROOT}
+      -Wno-unused-command-line-argument
+    )
+    target_compile_features(infini_train_cuda_kernels PUBLIC cxx_std_20)
+  else()
+    enable_language(CUDA)
+    find_package(CUDAToolkit REQUIRED)
+    include_directories(${CUDAToolkit_INCLUDE_DIRS})
 
-  add_library(infini_train_cuda_kernels STATIC ${CUDA_KERNELS})
-  set_target_properties(infini_train_cuda_kernels PROPERTIES CUDA_ARCHITECTURES "75;80;90")
+    # CUDA compilation options
+    set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} --expt-extended-lambda --expt-relaxed-constexpr")
+
+    # Only compile CUDA kernels / cuda sources here (your original used src/*.cu)
+    file(GLOB_RECURSE CUDA_KERNELS ${PROJECT_SOURCE_DIR}/infini_train/src/*.cu)
+
+    add_library(infini_train_cuda_kernels STATIC ${CUDA_KERNELS})
+    set_target_properties(infini_train_cuda_kernels PROPERTIES CUDA_ARCHITECTURES "75;80;90")
+  endif()
 
   target_link_libraries(infini_train_cuda_kernels
     PUBLIC
