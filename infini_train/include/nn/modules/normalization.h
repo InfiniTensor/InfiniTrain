@@ -3,6 +3,7 @@
 #include <stdint.h>
 
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "infini_train/include/device.h"
@@ -13,6 +14,25 @@ class Tensor;
 }  // namespace infini_train
 
 namespace infini_train::nn {
+class BatchNorm2d : public CloneableModule<BatchNorm2d> {
+ public:
+  static constexpr char kType[] = "BatchNorm2d";
+
+  explicit BatchNorm2d(int64_t num_features, float eps = 1e-5f,
+                       std::optional<float> momentum = 0.1f, bool affine = true,
+                       bool track_running_stats = true,
+                       Device device = Device());
+  std::vector<std::shared_ptr<Tensor>> Forward(
+      const std::vector<std::shared_ptr<Tensor>> &inputs) override;
+
+ private:
+  int64_t num_features_;
+  float eps_;
+  std::optional<float> momentum_;
+  bool affine_;
+  bool track_running_stats_;
+};
+
 class LayerNorm : public CloneableModule<LayerNorm> {
  public:
   static constexpr char kType[] = "LayerNorm";

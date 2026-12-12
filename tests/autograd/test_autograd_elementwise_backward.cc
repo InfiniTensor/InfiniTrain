@@ -135,6 +135,55 @@ TEST_P(AutogradElementwiseBackwardTest, AddBackward) {
   EXPECT_NE(grad_inputs[0]->DataPtr(), grad_inputs[1]->DataPtr());
 }
 
+TEST_P(AutogradElementwiseBackwardTest,
+       ChannelBroadcastGradientsAreRepeatable) {
+  for (const auto &shape :
+       std::vector<std::vector<int64_t>>{{8, 7, 17, 19}, {257, 7}}) {
+    const int64_t spatial = shape.size() == 4 ? shape[2] * shape[3] : 1;
+    const int64_t count = shape[0] * shape[1] * spatial;
+    const std::vector<int64_t> channel_shape =
+        shape.size() == 4 ? std::vector<int64_t>{1, 7, 1, 1}
+                          : std::vector<int64_t>{7};
+    std::vector<float> values(count);
+    std::vector<float> gradients(count);
+    std::vector<float> expected_input(count);
+    std::vector<float> scales(7, 0.75f);
+    std::vector<double> expected(7, 0.0);
+    for (int64_t index = 0; index < count; ++index) {
+      values[index] = (index % 97 - 48) / 17.0f;
+      gradients[index] = (index % 53 - 26) / 13.0f;
+      expected_input[index] = gradients[index] * 0.75f;
+      expected[index / spatial % 7] += values[index] * gradients[index];
+    }
+    std::vector<float> baseline;
+    for (int repeat = 0; repeat < 12; ++repeat) {
+      auto input = std::make_shared<Tensor>(values.data(), shape,
+                                            DataType::kFLOAT32, GetDevice())
+                       ->RequiresGrad();
+      auto scale = std::make_shared<Tensor>(scales.data(), channel_shape,
+                                            DataType::kFLOAT32, GetDevice())
+                       ->RequiresGrad();
+      auto gradient = std::make_shared<Tensor>(gradients.data(), shape,
+                                               DataType::kFLOAT32, GetDevice());
+      auto multiply = std::make_shared<autograd::Mul>();
+      multiply->Apply({input, scale});
+      const auto result = multiply->Backward({gradient});
+      ASSERT_EQ(result.size(), 2);
+      test::ExpectTensorNear(result[0], expected_input, 1e-6f);
+      const auto host = result[1]->To(Device());
+      const auto *actual = static_cast<const float *>(host.DataPtr());
+      if (repeat == 0) {
+        baseline.assign(actual, actual + 7);
+      }
+      for (int channel = 0; channel < 7; ++channel) {
+        EXPECT_EQ(actual[channel], baseline[channel]);
+        EXPECT_NEAR(actual[channel], expected[channel],
+                    1e-4 + std::abs(expected[channel]) * 2e-5);
+      }
+    }
+  }
+}
+
 TEST_P(AutogradElementwiseBackwardTest, SubBackward) {
   auto a = std::make_shared<Tensor>(std::vector<int64_t>{2, 3},
                                     DataType::kFLOAT32, GetDevice(), true);
@@ -410,6 +459,67 @@ TEST_P(AutogradElementwiseBackwardTest, RsqrtBackward) {
   grad->Fill(1.0f);
   auto grad_inputs = rsqrt_fn->Backward({grad});
   EXPECT_EQ(grad_inputs.size(), 1);
+}
+
+TEST_P(AutogradElementwiseBackwardTest, BatchNormAffineBroadcastGradient) {
+  const std::vector<int64_t> input_dims{8, 64, 32, 32};
+  const std::vector<int64_t> parameter_dims{1, 64, 1, 1};
+  const int64_t batch = input_dims[0];
+  const int64_t channels = input_dims[1];
+  const int64_t spatial = input_dims[2] * input_dims[3];
+  const int64_t count = batch * channels * spatial;
+
+  std::vector<float> input_values(count);
+  std::vector<float> scale_values(channels);
+  std::vector<float> bias_values(channels);
+  std::vector<float> gradient_values(count);
+  std::vector<float> expected_scale_gradient(channels, 0.0f);
+  std::vector<float> expected_bias_gradient(channels, 0.0f);
+  std::vector<double> scale_accumulator(channels, 0.0);
+  std::vector<double> bias_accumulator(channels, 0.0);
+
+  for (int64_t channel = 0; channel < channels; ++channel) {
+    scale_values[channel] = 0.75f + static_cast<float>(channel) * 0.01f;
+    bias_values[channel] = -0.5f + static_cast<float>(channel) * 0.02f;
+  }
+  for (int64_t index = 0; index < count; ++index) {
+    input_values[index] =
+        static_cast<float>((index * 17 + 13) % 101 - 50) / 37.0f;
+    gradient_values[index] =
+        static_cast<float>((index * 29 + 7) % 97 - 48) / 53.0f;
+    const int64_t channel = index / spatial % channels;
+    scale_accumulator[channel] +=
+        static_cast<double>(input_values[index]) * gradient_values[index];
+    bias_accumulator[channel] += gradient_values[index];
+  }
+  for (int64_t channel = 0; channel < channels; ++channel) {
+    expected_scale_gradient[channel] =
+        static_cast<float>(scale_accumulator[channel]);
+    expected_bias_gradient[channel] =
+        static_cast<float>(bias_accumulator[channel]);
+  }
+
+  auto input = std::make_shared<Tensor>(input_values.data(), input_dims,
+                                        DataType::kFLOAT32, GetDevice());
+  auto scale = std::make_shared<Tensor>(scale_values.data(), parameter_dims,
+                                        DataType::kFLOAT32, GetDevice());
+  auto bias = std::make_shared<Tensor>(bias_values.data(), parameter_dims,
+                                       DataType::kFLOAT32, GetDevice());
+  auto gradient = std::make_shared<Tensor>(gradient_values.data(), input_dims,
+                                           DataType::kFLOAT32, GetDevice());
+  input->RequiresGrad();
+  scale->RequiresGrad();
+  bias->RequiresGrad();
+
+  auto multiply = std::make_shared<autograd::Mul>();
+  auto add = std::make_shared<autograd::Add>();
+  auto scaled = multiply->Apply({input, scale})[0];
+  add->Apply({scaled, bias});
+  const auto add_gradients = add->Backward({gradient});
+  const auto multiply_gradients = multiply->Backward({add_gradients[0]});
+
+  test::ExpectTensorNear(multiply_gradients[1], expected_scale_gradient, 1e-4f);
+  test::ExpectTensorNear(add_gradients[1], expected_bias_gradient, 1e-4f);
 }
 
 INFINI_TRAIN_REGISTER_TEST(AutogradElementwiseBackwardTest);
