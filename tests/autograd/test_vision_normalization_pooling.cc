@@ -239,4 +239,134 @@ TEST_P(VisionLayersTest,
   }
 }
 
+#ifdef USE_CUDA
+namespace {
+void ExpectVisionTensorNear(const std::shared_ptr<Tensor> &actual,
+                            const std::shared_ptr<Tensor> &reference,
+                            float absolute_error, float relative_error) {
+  ASSERT_NE(actual, nullptr);
+  ASSERT_NE(reference, nullptr);
+  ASSERT_EQ(actual->Dims(), reference->Dims());
+  const auto actual_host = actual->To(DataType::kFLOAT32).To(Device());
+  const auto reference_host = reference->To(DataType::kFLOAT32).To(Device());
+  const auto *values = static_cast<const float *>(actual_host.DataPtr());
+  const auto *expected = static_cast<const float *>(reference_host.DataPtr());
+  for (int64_t index = 0; index < actual_host.NumElements(); ++index) {
+    EXPECT_NEAR(values[index], expected[index],
+                absolute_error + relative_error * std::abs(expected[index]))
+        << "flat index " << index;
+  }
+}
+}  // namespace
+
+TEST_P(VisionLayersTest, CudaBfloat16BatchNormPreservesFp32AffineAndBuffers) {
+  SKIP_CPU();
+  const std::vector<float> values{1, 2, 3, 4, 5, 6, 7, 8};
+  const std::vector<float> gradients{1, -2, 3, -4, 2, 1, -1, 3};
+  for (const bool training : {true, false}) {
+    SCOPED_TRACE(training);
+    auto reference_input = std::make_shared<Tensor>(
+                               values.data(), std::vector<int64_t>{1, 2, 2, 2},
+                               DataType::kFLOAT32, GetDevice())
+                               ->RequiresGrad();
+    auto input =
+        std::make_shared<Tensor>(reference_input->To(DataType::kBFLOAT16));
+    nn::BatchNorm2d reference(2, 1e-5f, 0.1f, true, true, GetDevice());
+    nn::BatchNorm2d layer(2, 1e-5f, 0.1f, true, true, GetDevice());
+    for (auto *module : {&reference, &layer}) {
+      module->Train(training);
+      module->parameter("weight")->Fill(1.5f);
+      module->parameter("bias")->Fill(0.25f);
+      module->StateDict().at("running_mean")->Fill(0.5f);
+      module->StateDict().at("running_var")->Fill(1.25f);
+    }
+    auto reference_output = reference({reference_input})[0];
+    auto output = layer({input})[0];
+    ASSERT_EQ(output->Dtype(), DataType::kBFLOAT16);
+    auto gradient = std::make_shared<Tensor>(gradients.data(), input->Dims(),
+                                             DataType::kFLOAT32, GetDevice());
+    reference_output->Backward(gradient);
+    output->Backward(
+        std::make_shared<Tensor>(gradient->To(DataType::kBFLOAT16)));
+    ASSERT_NE(input->grad(), nullptr);
+    EXPECT_EQ(input->grad()->Dtype(), DataType::kBFLOAT16);
+    ExpectVisionTensorNear(output, reference_output, 0.01f, 0.01f);
+    ExpectVisionTensorNear(input->grad(), reference_input->grad(), 0.01f,
+                           0.01f);
+    for (const auto *name : {"weight", "bias"}) {
+      ASSERT_NE(layer.parameter(name)->grad(), nullptr);
+      EXPECT_EQ(layer.parameter(name)->Dtype(), DataType::kFLOAT32);
+      EXPECT_EQ(layer.parameter(name)->grad()->Dtype(), DataType::kFLOAT32);
+      ExpectVisionTensorNear(layer.parameter(name)->grad(),
+                             reference.parameter(name)->grad(), 1e-5f, 1e-5f);
+    }
+    for (const auto *name : {"running_mean", "running_var"}) {
+      const auto actual = layer.StateDict().at(name);
+      EXPECT_EQ(actual->Dtype(), DataType::kFLOAT32);
+      ExpectVisionTensorNear(actual, reference.StateDict().at(name), 1e-6f,
+                             1e-6f);
+    }
+    EXPECT_EQ(layer.StateDict().at("num_batches_tracked")->Dtype(),
+              DataType::kINT64);
+  }
+}
+
+TEST_P(VisionLayersTest,
+       CudaBfloat16MaxPoolMatchesFp32WithOverlapTiesAndPadding) {
+  SKIP_CPU();
+  const std::vector<float> values{-4, -2, -3, -1, -1, -6, -7, -8, -9};
+  auto reference_input =
+      std::make_shared<Tensor>(values.data(), std::vector<int64_t>{1, 1, 3, 3},
+                               DataType::kFLOAT32, GetDevice())
+          ->RequiresGrad();
+  auto input =
+      std::make_shared<Tensor>(reference_input->To(DataType::kBFLOAT16));
+  nn::MaxPool2d layer(2, 1, 1);
+  auto reference_output = layer({reference_input})[0];
+  auto output = layer({input})[0];
+  ASSERT_EQ(output->Dtype(), DataType::kBFLOAT16);
+  auto gradient =
+      std::make_shared<Tensor>(output->Dims(), DataType::kFLOAT32, GetDevice());
+  gradient->Fill(0.5f);
+  reference_output->Backward(gradient);
+  output->Backward(std::make_shared<Tensor>(gradient->To(DataType::kBFLOAT16)));
+  ASSERT_NE(input->grad(), nullptr);
+  EXPECT_EQ(input->grad()->Dtype(), DataType::kBFLOAT16);
+  // Inputs and accumulated half-unit gradients are exactly representable.
+  ExpectVisionTensorNear(output, reference_output, 0.0f, 0.0f);
+  ExpectVisionTensorNear(input->grad(), reference_input->grad(), 0.0f, 0.0f);
+}
+
+TEST_P(VisionLayersTest,
+       CudaBfloat16AdaptiveAveragePoolMatchesFp32WithOverlap) {
+  SKIP_CPU();
+  const std::vector<float> values{-3, -2, -1, 0, 1, 2,  3, 4,
+                                  5,  6,  7,  8, 9, 10, 11};
+  for (const int64_t output_size : {2, 4}) {
+    SCOPED_TRACE(output_size);
+    auto reference_input = std::make_shared<Tensor>(
+                               values.data(), std::vector<int64_t>{1, 1, 3, 5},
+                               DataType::kFLOAT32, GetDevice())
+                               ->RequiresGrad();
+    auto input =
+        std::make_shared<Tensor>(reference_input->To(DataType::kBFLOAT16));
+    nn::AdaptiveAvgPool2d layer(output_size);
+    auto reference_output = layer({reference_input})[0];
+    auto output = layer({input})[0];
+    ASSERT_EQ(output->Dtype(), DataType::kBFLOAT16);
+    auto gradient = std::make_shared<Tensor>(output->Dims(), DataType::kFLOAT32,
+                                             GetDevice());
+    gradient->Fill(0.5f);
+    reference_output->Backward(gradient);
+    output->Backward(
+        std::make_shared<Tensor>(gradient->To(DataType::kBFLOAT16)));
+    ASSERT_NE(input->grad(), nullptr);
+    EXPECT_EQ(input->grad()->Dtype(), DataType::kBFLOAT16);
+    ExpectVisionTensorNear(output, reference_output, 0.01f, 0.01f);
+    ExpectVisionTensorNear(input->grad(), reference_input->grad(), 0.01f,
+                           0.01f);
+  }
+}
+#endif
+
 INFINI_TRAIN_REGISTER_TEST(VisionLayersTest);

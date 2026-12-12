@@ -204,6 +204,18 @@ std::vector<std::shared_ptr<Tensor>> BatchNorm2dForward(
     const std::shared_ptr<Tensor> &running_var,
     const std::shared_ptr<Tensor> &num_batches_tracked, bool use_batch_stats,
     bool update_running_stats, float momentum_factor, float eps) {
+  auto input_float = input;
+  auto weight_float = weight;
+  auto bias_float = bias;
+  if (input->Dtype() == DataType::kBFLOAT16) {
+    input_float = std::make_shared<Tensor>(input->To(DataType::kFLOAT32));
+  }
+  if (weight && weight->Dtype() == DataType::kBFLOAT16) {
+    weight_float = std::make_shared<Tensor>(weight->To(DataType::kFLOAT32));
+  }
+  if (bias && bias->Dtype() == DataType::kBFLOAT16) {
+    bias_float = std::make_shared<Tensor>(bias->To(DataType::kFLOAT32));
+  }
   const auto &dims = input->Dims();
   CHECK_EQ(dims.size(), 4);
   const int64_t batch = dims[0];
@@ -222,7 +234,7 @@ std::vector<std::shared_ptr<Tensor>> BatchNorm2dForward(
   if (use_batch_stats) {
     CHECK_GT(batch * spatial, 1);
     BatchNorm2dStatsKernel<<<static_cast<int>(channels), kThreads, 0, stream>>>(
-        static_cast<const float *>(input->DataPtr()),
+        static_cast<const float *>(input_float->DataPtr()),
         static_cast<float *>(save_mean->DataPtr()),
         static_cast<float *>(save_invstd->DataPtr()),
         running_mean ? static_cast<float *>(running_mean->DataPtr()) : nullptr,
@@ -245,14 +257,18 @@ std::vector<std::shared_ptr<Tensor>> BatchNorm2dForward(
   CUDA_CHECK(cudaGetLastError());
 
   BatchNorm2dForwardApplyKernel<<<GridBlocks(total), kThreads, 0, stream>>>(
-      static_cast<const float *>(input->DataPtr()),
-      weight ? static_cast<const float *>(weight->DataPtr()) : nullptr,
-      bias ? static_cast<const float *>(bias->DataPtr()) : nullptr,
+      static_cast<const float *>(input_float->DataPtr()),
+      weight_float ? static_cast<const float *>(weight_float->DataPtr())
+                   : nullptr,
+      bias_float ? static_cast<const float *>(bias_float->DataPtr()) : nullptr,
       static_cast<const float *>(save_mean->DataPtr()),
       static_cast<const float *>(save_invstd->DataPtr()),
       static_cast<float *>(output->DataPtr()), channels, spatial, total);
   CUDA_CHECK(cudaGetLastError());
 
+  if (input->Dtype() == DataType::kBFLOAT16) {
+    output = std::make_shared<Tensor>(output->To(DataType::kBFLOAT16));
+  }
   return {output, save_mean, save_invstd};
 }
 
@@ -262,6 +278,19 @@ std::vector<std::shared_ptr<Tensor>> BatchNorm2dBackward(
     const std::shared_ptr<Tensor> &save_mean,
     const std::shared_ptr<Tensor> &save_invstd, bool use_batch_stats,
     std::array<bool, 3> requested) {
+  auto input_float = input;
+  auto grad_output_float = grad_output;
+  auto weight_float = weight;
+  if (input->Dtype() == DataType::kBFLOAT16) {
+    input_float = std::make_shared<Tensor>(input->To(DataType::kFLOAT32));
+  }
+  if (grad_output->Dtype() != DataType::kFLOAT32) {
+    grad_output_float =
+        std::make_shared<Tensor>(grad_output->To(DataType::kFLOAT32));
+  }
+  if (weight && weight->Dtype() == DataType::kBFLOAT16) {
+    weight_float = std::make_shared<Tensor>(weight->To(DataType::kFLOAT32));
+  }
   const auto &dims = input->Dims();
   CHECK_EQ(dims.size(), 4);
   const int64_t batch = dims[0];
@@ -293,8 +322,8 @@ std::vector<std::shared_ptr<Tensor>> BatchNorm2dBackward(
   if (requested[1] || requested[2] || (requested[0] && use_batch_stats)) {
     BatchNorm2dBackwardReduceKernel<<<static_cast<int>(channels), kThreads, 0,
                                       stream>>>(
-        static_cast<const float *>(grad_output->DataPtr()),
-        static_cast<const float *>(input->DataPtr()),
+        static_cast<const float *>(grad_output_float->DataPtr()),
+        static_cast<const float *>(input_float->DataPtr()),
         static_cast<const float *>(save_mean->DataPtr()),
         static_cast<const float *>(save_invstd->DataPtr()),
         grad_weight ? static_cast<float *>(grad_weight->DataPtr()) : nullptr,
@@ -305,9 +334,10 @@ std::vector<std::shared_ptr<Tensor>> BatchNorm2dBackward(
 
   if (requested[0]) {
     BatchNorm2dBackwardInputKernel<<<GridBlocks(total), kThreads, 0, stream>>>(
-        static_cast<const float *>(grad_output->DataPtr()),
-        static_cast<const float *>(input->DataPtr()),
-        weight ? static_cast<const float *>(weight->DataPtr()) : nullptr,
+        static_cast<const float *>(grad_output_float->DataPtr()),
+        static_cast<const float *>(input_float->DataPtr()),
+        weight_float ? static_cast<const float *>(weight_float->DataPtr())
+                     : nullptr,
         static_cast<const float *>(save_mean->DataPtr()),
         static_cast<const float *>(save_invstd->DataPtr()), sum_dy_ptr,
         sum_dy_xhat_ptr, static_cast<float *>(grad_input->DataPtr()), channels,
@@ -315,6 +345,18 @@ std::vector<std::shared_ptr<Tensor>> BatchNorm2dBackward(
     CUDA_CHECK(cudaGetLastError());
   }
 
+  if (grad_input && input->Dtype() == DataType::kBFLOAT16) {
+    grad_input = std::make_shared<Tensor>(grad_input->To(DataType::kBFLOAT16));
+  }
+  if (weight && weight->Dtype() == DataType::kBFLOAT16) {
+    if (grad_weight) {
+      grad_weight =
+          std::make_shared<Tensor>(grad_weight->To(DataType::kBFLOAT16));
+    }
+    if (grad_bias) {
+      grad_bias = std::make_shared<Tensor>(grad_bias->To(DataType::kBFLOAT16));
+    }
+  }
   result[0] = grad_input;
   result[1] = grad_weight;
   result[2] = grad_bias;

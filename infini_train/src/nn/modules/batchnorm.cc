@@ -61,14 +61,22 @@ std::vector<std::shared_ptr<Tensor>> BatchNorm2d::Forward(
   const auto &input = inputs[0];
   CHECK(input != nullptr);
   CHECK_EQ(input->Dims().size(), 4);
-  CHECK(input->Dtype() == DataType::kFLOAT32);
+  CHECK(input->Dtype() == DataType::kFLOAT32 ||
+        (input->GetDevice().type() == Device::DeviceType::kCUDA &&
+         input->Dtype() == DataType::kBFLOAT16));
   CHECK_EQ(input->Dims()[1], num_features_);
   for (const auto dim : input->Dims()) {
     CHECK_GT(dim, 0);
   }
   if (affine_) {
     CHECK(parameters_.at("weight")->GetDevice() == input->GetDevice());
-    CHECK(parameters_.at("weight")->Dtype() == input->Dtype());
+    const auto &weight = parameters_.at("weight");
+    const auto &bias = parameters_.at("bias");
+    CHECK(bias->GetDevice() == input->GetDevice());
+    CHECK(weight->Dtype() == DataType::kFLOAT32 ||
+          (input->GetDevice().type() == Device::DeviceType::kCUDA &&
+           weight->Dtype() == DataType::kBFLOAT16));
+    CHECK(bias->Dtype() == weight->Dtype());
   }
 
   const bool use_batch_stats = is_training() || !track_running_stats_;
@@ -85,6 +93,11 @@ std::vector<std::shared_ptr<Tensor>> BatchNorm2d::Forward(
       track_running_stats_ ? buffers_.at("running_var") : nullptr;
   std::shared_ptr<Tensor> num_batches_tracked =
       track_running_stats_ ? buffers_.at("num_batches_tracked") : nullptr;
+
+  if (track_running_stats_) {
+    CHECK(running_mean->Dtype() == DataType::kFLOAT32);
+    CHECK(running_var->Dtype() == DataType::kFLOAT32);
+  }
 
   if (update_running_stats) {
     if (momentum_.has_value()) {

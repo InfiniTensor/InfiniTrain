@@ -22,7 +22,9 @@ Conv2dGeometry::Conv2dGeometry(const std::shared_ptr<Tensor> &input,
   CHECK(weight != nullptr);
   CHECK_EQ(input->Dims().size(), 4);
   CHECK_EQ(weight->Dims().size(), 4);
-  CHECK(input->Dtype() == DataType::kFLOAT32);
+  CHECK(input->Dtype() == DataType::kFLOAT32 ||
+        (input->GetDevice().type() == Device::DeviceType::kCUDA &&
+         input->Dtype() == DataType::kBFLOAT16));
   CHECK(weight->Dtype() == input->Dtype());
   CHECK(weight->GetDevice() == input->GetDevice());
   CHECK(input->IsContiguous());

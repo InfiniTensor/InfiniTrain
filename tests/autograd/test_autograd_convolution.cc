@@ -13,6 +13,13 @@
 
 #include "tests/common/test_utils.h"
 
+#ifdef USE_CUDA
+#include <cmath>
+
+#include "infini_train/include/autocast.h"
+#include "infini_train/include/device.h"
+#endif
+
 using namespace infini_train;
 
 namespace {
@@ -188,5 +195,109 @@ TEST_P(Conv2dTest, FrozenWeightStillProducesInputGradientWithoutBias) {
   EXPECT_EQ(weight->grad(), nullptr);
   test::ExpectTensorFloatEqual(input->grad(), 6.0f);
 }
+
+#ifdef USE_CUDA
+namespace {
+void ExpectBfloat16ConvolutionNear(const std::shared_ptr<Tensor> &actual,
+                                   const std::vector<float> &expected) {
+  ASSERT_NE(actual, nullptr);
+  const auto host = actual->To(DataType::kFLOAT32).To(Device());
+  ASSERT_EQ(host.NumElements(), expected.size());
+  const auto *values = static_cast<const float *>(host.DataPtr());
+  for (int64_t index = 0; index < host.NumElements(); ++index) {
+    // BF16 rounds both GEMM output and intermediate gradients.
+    EXPECT_NEAR(values[index], expected[index],
+                0.01f + 0.01f * std::abs(expected[index]))
+        << "flat index " << index;
+  }
+}
+
+void CheckBfloat16Convolution(Device device, bool autocast) {
+  const std::vector<ConvCase> cases{
+      {2, 3, 4, 5, 7, {3, 3}, {1, 1}, {1, 1}, 1, true},
+      {2, 4, 3, 5, 7, {1, 1}, {1, 1}, {0, 0}, 1, false},
+      {2, 4, 6, 5, 7, {3, 3}, {2, 2}, {1, 1}, 2, true},
+      {2, 4, 4, 4, 6, {3, 3}, {1, 1}, {1, 1}, 4, true},
+  };
+  for (const auto &s : cases) {
+    SCOPED_TRACE(s.groups);
+    SCOPED_TRACE(s.kernel[0]);
+    const std::vector<int64_t> input_dims{s.batch, s.channels, s.height,
+                                          s.width};
+    const std::vector<int64_t> weight_dims{s.outputs, s.channels / s.groups,
+                                           s.kernel[0], s.kernel[1]};
+    const int64_t oh =
+        (s.height + 2 * s.padding[0] - s.kernel[0]) / s.stride[0] + 1;
+    const int64_t ow =
+        (s.width + 2 * s.padding[1] - s.kernel[1]) / s.stride[1] + 1;
+    const std::vector<int64_t> output_dims{s.batch, s.outputs, oh, ow};
+    // Multiples of 1/8 are exactly representable in FP32 and BF16.
+    const auto input_values = Values(s.batch * s.channels * s.height * s.width);
+    const auto weight_values =
+        Values(s.outputs * (s.channels / s.groups) * s.kernel[0] * s.kernel[1]);
+    const auto bias_values = Values(s.outputs);
+    const auto grad_values = Values(s.batch * s.outputs * oh * ow);
+    auto input = std::make_shared<Tensor>(input_values.data(), input_dims,
+                                          DataType::kFLOAT32, device)
+                     ->RequiresGrad();
+    nn::Conv2d module(s.channels, s.outputs, s.kernel, s.stride, s.padding,
+                      s.groups, s.bias, device);
+    module.parameter("weight")->CopyFrom(
+        Tensor(weight_values.data(), weight_dims, DataType::kFLOAT32));
+    if (s.bias) {
+      module.parameter("bias")->CopyFrom(
+          Tensor(bias_values.data(), {s.outputs}, DataType::kFLOAT32));
+    }
+    std::shared_ptr<Tensor> output;
+    if (autocast) {
+      AutocastGuard guard(Device::DeviceType::kCUDA, DataType::kBFLOAT16);
+      output = module({input})[0];
+    } else {
+      input = std::make_shared<Tensor>(input->To(DataType::kBFLOAT16));
+      module.To(DataType::kBFLOAT16);
+      output = module({input})[0];
+    }
+    ASSERT_EQ(output->Dtype(), DataType::kBFLOAT16);
+    EXPECT_EQ(output->Dims(), output_dims);
+    auto gradient = std::make_shared<Tensor>(grad_values.data(), output_dims,
+                                             DataType::kFLOAT32, device);
+    // Backward runs after the autocast guard has left scope.
+    output->Backward(
+        std::make_shared<Tensor>(gradient->To(DataType::kBFLOAT16)));
+    const auto original_dtype =
+        autocast ? DataType::kFLOAT32 : DataType::kBFLOAT16;
+    ASSERT_NE(input->grad(), nullptr);
+    EXPECT_EQ(input->Dtype(), original_dtype);
+    EXPECT_EQ(input->grad()->Dtype(), original_dtype);
+    ASSERT_NE(module.parameter("weight")->grad(), nullptr);
+    EXPECT_EQ(module.parameter("weight")->Dtype(), original_dtype);
+    EXPECT_EQ(module.parameter("weight")->grad()->Dtype(), original_dtype);
+    const auto expected =
+        Reference(s, input_values, weight_values, bias_values, grad_values);
+    ExpectBfloat16ConvolutionNear(output, expected[0]);
+    ExpectBfloat16ConvolutionNear(input->grad(), expected[1]);
+    ExpectBfloat16ConvolutionNear(module.parameter("weight")->grad(),
+                                  expected[2]);
+    if (s.bias) {
+      ASSERT_NE(module.parameter("bias")->grad(), nullptr);
+      EXPECT_EQ(module.parameter("bias")->Dtype(), original_dtype);
+      EXPECT_EQ(module.parameter("bias")->grad()->Dtype(), original_dtype);
+      ExpectBfloat16ConvolutionNear(module.parameter("bias")->grad(),
+                                    expected[3]);
+    }
+  }
+}
+}  // namespace
+
+TEST_P(Conv2dTest, CudaBfloat16ForwardAndBackwardMatchFp32Reference) {
+  SKIP_CPU();
+  CheckBfloat16Convolution(GetDevice(), false);
+}
+
+TEST_P(Conv2dTest, CudaAutocastRestoresFp32InputAndParameterGradientDtypes) {
+  SKIP_CPU();
+  CheckBfloat16Convolution(GetDevice(), true);
+}
+#endif
 
 INFINI_TRAIN_REGISTER_TEST(Conv2dTest);

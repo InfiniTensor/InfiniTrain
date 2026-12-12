@@ -33,8 +33,16 @@ def parse_args():
         default=["all"],
     )
     parser.add_argument("--grad-tol", type=float, default=1e-5)
+    parser.add_argument(
+        "--grad-single-bs",
+        type=int,
+        default=8,
+        help="Single-GPU gradient batch size; each DDP rank uses half (even, >= 2)",
+    )
     parser.add_argument("--min-speedup", type=float, default=1.5)
     args = parser.parse_args()
+    if args.grad_single_bs < 2 or args.grad_single_bs % 2:
+        parser.error("--grad-single-bs must be even and >= 2")
     if not math.isfinite(args.grad_tol) or args.grad_tol < 0:
         parser.error("--grad-tol must be finite and nonnegative")
     if not math.isfinite(args.min_speedup) or args.min_speedup <= 0:
@@ -147,7 +155,10 @@ class Verification:
             "--train_limit=64",
             "--test_limit=64",
         ]
-        for name, threads, batch in (("single", 1, 16), ("ddp", 2, 8)):
+        for name, threads, batch in (
+            ("single", 1, self.args.grad_single_bs),
+            ("ddp", 2, self.args.grad_single_bs // 2),
+        ):
             self.run(
                 f"grad_{model}_{name}",
                 model,
@@ -195,6 +206,8 @@ class Verification:
             }
         maximum = max(item["max_abs_err"] for item in parameters.values())
         result = {
+            "single_bs": self.args.grad_single_bs,
+            "ddp_local_bs": self.args.grad_single_bs // 2,
             "freeze_bn_stats": True,
             "protocol": "BN running statistics frozen for both runs",
             "global_max_abs_err": maximum,

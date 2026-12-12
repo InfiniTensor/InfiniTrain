@@ -6,6 +6,7 @@
 #include <memory>
 #include <vector>
 
+#include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
 #include "infini_train/include/common/cuda/common_cuda.h"
@@ -34,7 +35,8 @@ int PoolBlocks(int64_t count) {
       std::min<int64_t>((count + kThreads - 1) / kThreads, 4096));
 }
 
-__global__ void MaxPoolForwardKernel(const float *input, float *output,
+template <typename T>
+__global__ void MaxPoolForwardKernel(const T *input, T *output,
                                      int64_t *indices, Pool2dGeometry shape,
                                      int64_t count) {
   for (int64_t index =
@@ -64,18 +66,18 @@ __global__ void MaxPoolForwardKernel(const float *input, float *output,
   }
 }
 
-__global__ void MaxPoolBackwardKernel(const float *gradient,
-                                      const int64_t *indices, float *output,
-                                      int64_t count) {
+template <typename T>
+__global__ void MaxPoolBackwardKernel(const T *gradient, const int64_t *indices,
+                                      float *output, int64_t count) {
   for (int64_t index =
            static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
        index < count; index += static_cast<int64_t>(blockDim.x) * gridDim.x) {
-    atomicAdd(output + indices[index], gradient[index]);
+    atomicAdd(output + indices[index], static_cast<float>(gradient[index]));
   }
 }
 
-template <bool Backward>
-__global__ void AdaptiveAvgPoolKernel(const float *input, float *output,
+template <bool Backward, typename T>
+__global__ void AdaptiveAvgPoolKernel(const T *input, T *output,
                                       Pool2dGeometry shape, int64_t count) {
   for (int64_t index =
            static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -95,9 +97,9 @@ __global__ void AdaptiveAvgPoolKernel(const float *input, float *output,
       for (int64_t w = wstart; w < wend; ++w) {
         const int64_t offset = (plane * shape.height + h) * shape.width + w;
         if constexpr (Backward) {
-          atomicAdd(output + offset, input[index] / area);
+          atomicAdd(output + offset, static_cast<float>(input[index]) / area);
         } else {
-          sum += input[offset];
+          sum += static_cast<float>(input[offset]);
         }
       }
     }
@@ -115,14 +117,24 @@ std::vector<std::shared_ptr<Tensor>> MaxPool2dForward(
   const Pool2dGeometry shape(input->Dims(), kernel_size, stride, padding);
   const auto device = input->GetDevice();
   auto output =
-      std::make_shared<Tensor>(shape.OutputDims(), DataType::kFLOAT32, device);
+      std::make_shared<Tensor>(shape.OutputDims(), input->Dtype(), device);
   auto indices =
       std::make_shared<Tensor>(shape.OutputDims(), DataType::kINT64, device);
-  MaxPoolForwardKernel<<<PoolBlocks(output->NumElements()), kThreads, 0,
-                         PoolStream(device)>>>(
-      static_cast<const float *>(input->DataPtr()),
-      static_cast<float *>(output->DataPtr()),
-      static_cast<int64_t *>(indices->DataPtr()), shape, output->NumElements());
+  if (input->Dtype() == DataType::kBFLOAT16) {
+    MaxPoolForwardKernel<<<PoolBlocks(output->NumElements()), kThreads, 0,
+                           PoolStream(device)>>>(
+        static_cast<const __nv_bfloat16 *>(input->DataPtr()),
+        static_cast<__nv_bfloat16 *>(output->DataPtr()),
+        static_cast<int64_t *>(indices->DataPtr()), shape,
+        output->NumElements());
+  } else {
+    MaxPoolForwardKernel<<<PoolBlocks(output->NumElements()), kThreads, 0,
+                           PoolStream(device)>>>(
+        static_cast<const float *>(input->DataPtr()),
+        static_cast<float *>(output->DataPtr()),
+        static_cast<int64_t *>(indices->DataPtr()), shape,
+        output->NumElements());
+  }
   CUDA_CHECK(cudaGetLastError());
   return {output, indices};
 }
@@ -136,12 +148,23 @@ std::shared_ptr<Tensor> MaxPool2dBackward(
   auto result =
       std::make_shared<Tensor>(input_dims, DataType::kFLOAT32, device);
   result->Fill(0.0f);
-  MaxPoolBackwardKernel<<<PoolBlocks(gradient->NumElements()), kThreads, 0,
-                          PoolStream(device)>>>(
-      static_cast<const float *>(gradient->DataPtr()),
-      static_cast<const int64_t *>(indices->DataPtr()),
-      static_cast<float *>(result->DataPtr()), gradient->NumElements());
+  if (gradient->Dtype() == DataType::kBFLOAT16) {
+    MaxPoolBackwardKernel<<<PoolBlocks(gradient->NumElements()), kThreads, 0,
+                            PoolStream(device)>>>(
+        static_cast<const __nv_bfloat16 *>(gradient->DataPtr()),
+        static_cast<const int64_t *>(indices->DataPtr()),
+        static_cast<float *>(result->DataPtr()), gradient->NumElements());
+  } else {
+    MaxPoolBackwardKernel<<<PoolBlocks(gradient->NumElements()), kThreads, 0,
+                            PoolStream(device)>>>(
+        static_cast<const float *>(gradient->DataPtr()),
+        static_cast<const int64_t *>(indices->DataPtr()),
+        static_cast<float *>(result->DataPtr()), gradient->NumElements());
+  }
   CUDA_CHECK(cudaGetLastError());
+  if (gradient->Dtype() == DataType::kBFLOAT16) {
+    return std::make_shared<Tensor>(result->To(DataType::kBFLOAT16));
+  }
   return result;
 }
 
@@ -151,12 +174,19 @@ std::shared_ptr<Tensor> AdaptiveAvgPool2dForward(
   const Pool2dGeometry shape(input->Dims(), output_size);
   const auto device = input->GetDevice();
   auto output =
-      std::make_shared<Tensor>(shape.OutputDims(), DataType::kFLOAT32, device);
-  AdaptiveAvgPoolKernel<false>
-      <<<PoolBlocks(output->NumElements()), kThreads, 0, PoolStream(device)>>>(
-          static_cast<const float *>(input->DataPtr()),
-          static_cast<float *>(output->DataPtr()), shape,
-          output->NumElements());
+      std::make_shared<Tensor>(shape.OutputDims(), input->Dtype(), device);
+  if (input->Dtype() == DataType::kBFLOAT16) {
+    AdaptiveAvgPoolKernel<false><<<PoolBlocks(output->NumElements()), kThreads,
+                                   0, PoolStream(device)>>>(
+        static_cast<const __nv_bfloat16 *>(input->DataPtr()),
+        static_cast<__nv_bfloat16 *>(output->DataPtr()), shape,
+        output->NumElements());
+  } else {
+    AdaptiveAvgPoolKernel<false><<<PoolBlocks(output->NumElements()), kThreads,
+                                   0, PoolStream(device)>>>(
+        static_cast<const float *>(input->DataPtr()),
+        static_cast<float *>(output->DataPtr()), shape, output->NumElements());
+  }
   CUDA_CHECK(cudaGetLastError());
   return output;
 }
@@ -171,11 +201,19 @@ std::shared_ptr<Tensor> AdaptiveAvgPool2dBackward(
   auto result =
       std::make_shared<Tensor>(input_dims, DataType::kFLOAT32, device);
   result->Fill(0.0f);
+  auto accumulation_gradient = gradient;
+  if (gradient->Dtype() == DataType::kBFLOAT16) {
+    accumulation_gradient =
+        std::make_shared<Tensor>(gradient->To(DataType::kFLOAT32));
+  }
   AdaptiveAvgPoolKernel<true><<<PoolBlocks(gradient->NumElements()), kThreads,
                                 0, PoolStream(device)>>>(
-      static_cast<const float *>(gradient->DataPtr()),
+      static_cast<const float *>(accumulation_gradient->DataPtr()),
       static_cast<float *>(result->DataPtr()), shape, gradient->NumElements());
   CUDA_CHECK(cudaGetLastError());
+  if (gradient->Dtype() == DataType::kBFLOAT16) {
+    return std::make_shared<Tensor>(result->To(DataType::kBFLOAT16));
+  }
   return result;
 }
 }  // namespace infini_train::kernels::cuda

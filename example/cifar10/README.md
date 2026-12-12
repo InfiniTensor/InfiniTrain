@@ -157,13 +157,144 @@ InfiniTrain peak_pool_used_mb/reserved_mb use MiB divisors and measure its
 allocator pool. PyTorch peak allocated/reserved use its allocator.
 Driver/context allocations require a separate whole-device measurement.
 
-## Distributed and local verification scope
+## Dual-GPU DDP and distributed checkpoint recovery
 
-The upstream nn::parallel::ddp interfaces provide a path to rank-local model
-placement, deterministic rank-sharded input, gradient reduction and rank-aware
-checkpointing. The cifar10 executable currently runs the validated single-device
-path. Two-GPU DDP integration and recovery require implementation and real
-multi-GPU validation. The original RTX 5090 instance is powered off for unpaid
-balance. The Windows package rebuild verifies source preservation, formatting
-and Python entry points. Historical Linux logs provide compilation, CTest,
-clang-tidy, IWYU, numerical alignment and GPU performance evidence.
+Build with CUDA and NCCL enabled. The measured RTX 3080 Ti and RTX 3090 GPUs
+use compute capability 8.6. Select the architecture for the target GPU.
+
+```bash
+cmake -S . -B build/cuda-ddp -G Ninja \
+  -DCMAKE_CXX_COMPILER=g++-13 -DCMAKE_CXX_SCAN_FOR_MODULES=OFF \
+  -DCMAKE_CUDA_HOST_COMPILER=g++-13 \
+  -DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.8/bin/nvcc \
+  -DCMAKE_CUDA_ARCHITECTURES=86 \
+  -DUSE_CUDA=ON -DUSE_NCCL=ON -DUSE_OMP=ON -DBUILD_TEST=ON
+cmake --build build/cuda-ddp -j4
+ctest --test-dir build/cuda-ddp --output-on-failure
+
+OMP_NUM_THREADS=4 build/cuda-ddp/cifar10 \
+  --model=resnet18 --dataset=/path/to/datasets/cifar-10-batches-bin \
+  --device=cuda --nthread_per_process=2 --bs=64 --num_epoch=20 \
+  --lr=0.1 --momentum=0.9 --weight_decay=0.0005 --seed=42 --augment=1 \
+  --checkpoint_dir=example/cifar10/weights/resnet18-ddp
+
+OMP_NUM_THREADS=4 build/cuda-ddp/cifar10 \
+  --model=resnet18 --dataset=/path/to/datasets/cifar-10-batches-bin \
+  --device=cuda --nthread_per_process=2 --bs=64 --num_epoch=20 \
+  --lr=0.1 --momentum=0.9 --weight_decay=0.0005 --seed=42 --augment=1 \
+  --resume=example/cifar10/weights/resnet18-ddp \
+  --checkpoint_dir=example/cifar10/weights/resnet18-ddp
+```
+
+`--bs` is the local batch size. Two threads each use one GPU, so `--bs=64`
+gives a global batch of 128. InitAllEnv and ProcessGroupFactory initialize the
+native DDP environment and NCCL process group. DistributedDataLoader partitions
+complete global batches, DistributedDataParallel reduces and averages gradients
+through FinalizeModelGrads, and rank zero reports the aggregate metrics.
+Model construction and seeded initialization are serialized, with a single
+OpenMP worker during initialization. Each thread binds its CUDA device and
+broadcasts initial parameters and buffers from rank zero. BatchNorm then uses
+rank-local training statistics.
+
+Resume an interrupted run with its original total epoch count and configuration.
+The example saves at epoch boundaries and restores model/BN state, optimizer
+momentum and TrainerState. In the current replicated DDP configuration the
+directory contains metadata.json, trainer_state.json, rank_000000/model.ckpt and
+rank_000000/optimizer.ckpt. All ranks participate in checkpoint synchronization.
+
+## Automated dual-GPU acceptance checks
+
+Install NumPy and provide two visible CUDA GPUs, the NCCL-enabled executable
+and the full binary dataset. Each invocation needs a fresh result directory.
+
+```bash
+python3 example/cifar10/verify_ddp.py --help
+OMP_NUM_THREADS=4 python3 example/cifar10/verify_ddp.py \
+  --binary build/cuda-ddp/cifar10 \
+  --dataset /path/to/datasets/cifar-10-batches-bin \
+  --output-dir example/cifar10/weights/ddp-acceptance \
+  --models resnet18 mobilenetv2 --tests all
+
+# Reproduce the historical single bs16 versus DDP bs8/rank gradient protocol.
+OMP_NUM_THREADS=4 python3 example/cifar10/verify_ddp.py \
+  --binary build/cuda-ddp/cifar10 \
+  --dataset /path/to/datasets/cifar-10-batches-bin \
+  --output-dir example/cifar10/weights/ddp-grad-bs16 \
+  --models resnet18 mobilenetv2 --tests grad --grad-single-bs 16
+```
+
+The four checks cover exact sample sharding, first-step gradient agreement,
+weak/strong scaling and continuous-versus-resumed checkpoint metrics and hashes.
+`--grad-single-bs` defaults to 8 and accepts even integers of at least 2. Each
+DDP rank uses half this batch, giving the default single bs8 versus bs4/rank.
+The gradient test freezes BN statistics, disables augmentation and uses seed 42.
+Each `grad_*` result records `single_bs`, `ddp_local_bs` and per-parameter errors.
+The default absolute gradient tolerance remains `--grad-tol 1e-5`.
+
+The archived ResNet-18 seed42 bs8 comparison passed all 62 parameters at this
+threshold. Historical bs16 comparisons with seeds 42 and 43 exceeded it and
+remain disclosed. MobileNetV2's archived bs16 comparison passed 158 parameters.
+Changing batch size selects a different experiment, and the JSON retains that
+protocol. The script records commands, exit codes and stdout/stderr logs in its
+output directory, writes ddp_verification_summary.json and returns a nonzero
+status for a failed check. The ResNet-18 weak-scaling threshold defaults to 1.5x;
+a lower result includes a suggested nsys command for attribution.
+
+## CUDA BF16 autocast mixed precision
+
+```bash
+OMP_NUM_THREADS=4 build/cuda-ddp/cifar10 \
+  --model=resnet18 --dataset=/path/to/datasets/cifar-10-batches-bin \
+  --device=cuda --nthread_per_process=2 --bs=64 --dtype=bfloat16 \
+  --num_epoch=20 --lr=0.1 --momentum=0.9 --weight_decay=0.0005 \
+  --seed=42 --augment=1
+
+OMP_NUM_THREADS=4 build/cuda-ddp/cifar10 \
+  --model=mobilenetv2 --dataset=/path/to/datasets/cifar-10-batches-bin \
+  --device=cuda --nthread_per_process=1 --bs=128 --dtype=bfloat16 \
+  --num_epoch=20 --lr=0.1 --momentum=0.9 --weight_decay=0.0005 \
+  --seed=42 --augment=1
+```
+
+`--dtype` accepts `float32` (default) or `bfloat16`, with BF16 requiring CUDA.
+AutocastGuard selects BF16 Conv2d computation during training and evaluation.
+Master parameters and BN running buffers remain FP32, convolution GEMM
+accumulates in FP32, and BN statistics accumulate in double precision.
+BatchNorm accepts BF16 activations with FP32 affine parameters. Autograd restores
+each input's original gradient dtype before FP32 optimizer/DDP processing.
+Backward and optimizer steps execute after the autocast guard leaves scope.
+The host-side metric readers convert tensors to FP32 before reading values.
+
+The CUDA tests in test_autograd_convolution.cc and
+test_vision_normalization_pooling.cc cover BF16 convolution, normalization,
+pooling and autocast gradient dtypes. Their bodies are guarded by USE_CUDA.
+Run the relevant CUDA test cases from a CUDA-enabled build with a visible GPU.
+
+```bash
+build/cuda-ddp/tests/autograd/test_autograd_cuda \
+  --gtest_filter='CUDA/Conv2dTest.*Bfloat16*:CUDA/Conv2dTest.*Autocast*:CUDA/VisionLayersTest.*Bfloat16*'
+```
+
+## MixUp and CutMix augmentation
+
+Use one mixing flag per run, together with the regular crop/flip augmentation.
+The default zero value disables each mixing method.
+
+```bash
+OMP_NUM_THREADS=4 build/cuda-ddp/cifar10 \
+  --model=resnet18 --dataset=/path/to/datasets/cifar-10-batches-bin \
+  --device=cuda --nthread_per_process=2 --bs=64 --dtype=float32 \
+  --num_epoch=20 --lr=0.1 --momentum=0.9 --weight_decay=0.0005 \
+  --seed=42 --augment=1 --mixup_alpha=0.2
+
+OMP_NUM_THREADS=4 build/cuda-ddp/cifar10 \
+  --model=resnet18 --dataset=/path/to/datasets/cifar-10-batches-bin \
+  --device=cuda --nthread_per_process=2 --bs=64 --dtype=float32 \
+  --num_epoch=20 --lr=0.1 --momentum=0.9 --weight_decay=0.0005 \
+  --seed=42 --augment=1 --cutmix_alpha=1.0
+```
+
+MixUp interpolates image pairs and target losses. CutMix replaces a sampled
+rectangle and weights target losses by its realized area. Pairing and sampling
+derive from the seed, epoch and batch. The entry point validates that at
+most one mixing alpha is positive.

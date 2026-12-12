@@ -24,6 +24,7 @@
 #include "gflags/gflags.h"
 #include "glog/logging.h"
 
+#include "infini_train/include/autocast.h"
 #include "infini_train/include/autograd/grad_mode.h"
 #include "infini_train/include/checkpoint/checkpoint.h"
 #include "infini_train/include/core/runtime/device_guard.h"
@@ -54,6 +55,7 @@ DEFINE_string(model, "resnet18", "Model architecture: resnet18 or mobilenetv2");
 DEFINE_string(config, "example/cifar10/resnet18.cfg",
               "Shared ResNet configuration");
 DEFINE_string(device, "cpu", "Device (cpu/cuda)");
+DEFINE_string(dtype, "float32", "Training compute dtype: float32 or bfloat16");
 DEFINE_int32(bs, 128, "Batch size");
 DEFINE_int32(num_epoch, 20, "Number of epochs");
 DEFINE_double(lr, 0.1, "Initial learning rate for plain SGD with cosine decay");
@@ -136,7 +138,11 @@ void DumpGradients(const nn::Module &module, const std::filesystem::path &dir) {
 }
 
 float ReadLoss(const std::shared_ptr<Tensor> &loss) {
-  const auto host = loss->To(Device());
+  const auto float_loss =
+      loss->Dtype() == DataType::kFLOAT32
+          ? loss
+          : std::make_shared<Tensor>(loss->To(DataType::kFLOAT32));
+  const auto host = float_loss->To(Device());
   const float value = *static_cast<const float *>(host.DataPtr());
   CHECK(std::isfinite(value)) << "Non-finite loss";
   return value;
@@ -155,9 +161,23 @@ std::pair<double, double> Evaluate(nn::Module *network,
     auto input = std::make_shared<Tensor>(images->To(device));
     input = input->View({static_cast<int64_t>(batch), 3, 32, 32});
     auto target = std::make_shared<Tensor>(labels->To(device));
-    auto logits = (*network)({input})[0];
-    loss_sum += ReadLoss(criterion({logits, target})[0]) * batch;
-    const auto host = logits->To(Device());
+    std::shared_ptr<Tensor> logits;
+    std::shared_ptr<Tensor> loss;
+    {
+      std::unique_ptr<AutocastGuard> autocast;
+      if (FLAGS_dtype == "bfloat16") {
+        autocast =
+            std::make_unique<AutocastGuard>(device.type(), DataType::kBFLOAT16);
+      }
+      logits = (*network)({input})[0];
+      loss = criterion({logits, target})[0];
+    }
+    loss_sum += ReadLoss(loss) * batch;
+    const auto float_logits =
+        logits->Dtype() == DataType::kFLOAT32
+            ? logits
+            : std::make_shared<Tensor>(logits->To(DataType::kFLOAT32));
+    const auto host = float_logits->To(Device());
     const auto *values = static_cast<const float *>(host.DataPtr());
     const auto *classes = static_cast<const int64_t *>(labels->DataPtr());
     for (size_t index = 0; index < batch; ++index) {
@@ -262,7 +282,8 @@ void Train(const nn::parallel::Rank &rank) {
               << " weight_decay=" << FLAGS_weight_decay
               << " mixup_alpha=" << FLAGS_mixup_alpha
               << " cutmix_alpha=" << FLAGS_cutmix_alpha
-              << " device=" << FLAGS_device << std::endl;
+              << " device=" << FLAGS_device << " dtype=" << FLAGS_dtype
+              << std::endl;
   int64_t step = 0;
   int first_epoch = 0;
   if (!FLAGS_resume.empty()) {
@@ -439,11 +460,19 @@ void Train(const nn::parallel::Rank &rank) {
         mixed_targets = std::make_shared<Tensor>(mixed_targets->To(device));
       }
       optimizer.ZeroGrad();
-      auto logits = (*model)({input})[0];
-      auto loss = criterion({logits, target})[0];
-      if (mixed_targets != nullptr) {
-        auto paired_loss = criterion({logits, mixed_targets})[0];
-        loss = mixup_lambda * loss + (1.0f - mixup_lambda) * paired_loss;
+      std::shared_ptr<Tensor> loss;
+      {
+        std::unique_ptr<AutocastGuard> autocast;
+        if (FLAGS_dtype == "bfloat16") {
+          autocast = std::make_unique<AutocastGuard>(device.type(),
+                                                     DataType::kBFLOAT16);
+        }
+        auto logits = (*model)({input})[0];
+        loss = criterion({logits, target})[0];
+        if (mixed_targets != nullptr) {
+          auto paired_loss = criterion({logits, mixed_targets})[0];
+          loss = mixup_lambda * loss + (1.0f - mixup_lambda) * paired_loss;
+        }
       }
       loss->Backward();
       if (ddp_world_size > 1) nn::parallel::FinalizeModelGrads({model});
@@ -514,6 +543,8 @@ int main(int argc, char **argv) {
   example::ParseModelFlags(&argc, &argv, "example/cifar10/");
   google::InitGoogleLogging(argv[0]);
   CHECK(FLAGS_device == "cpu" || FLAGS_device == "cuda");
+  CHECK(FLAGS_dtype == "float32" || FLAGS_dtype == "bfloat16");
+  if (FLAGS_dtype == "bfloat16") CHECK_EQ(FLAGS_device, "cuda");
   CHECK_GT(FLAGS_bs, 0);
   CHECK_GT(FLAGS_num_epoch, 0);
   CHECK_GT(FLAGS_nthread_per_process, 0);

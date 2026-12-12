@@ -61,7 +61,9 @@ std::vector<int64_t> Pool2dGeometry::OutputDims() const {
 
 void ValidatePoolTensor(const std::shared_ptr<Tensor> &tensor) {
   CHECK(tensor != nullptr);
-  CHECK(tensor->Dtype() == DataType::kFLOAT32);
+  CHECK(tensor->Dtype() == DataType::kFLOAT32 ||
+        (tensor->GetDevice().type() == Device::DeviceType::kCUDA &&
+         tensor->Dtype() == DataType::kBFLOAT16));
   CHECK(tensor->IsContiguous());
   CHECK_EQ(tensor->Dims().size(), 4);
 }
