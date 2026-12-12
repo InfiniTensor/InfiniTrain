@@ -105,6 +105,11 @@ CIFAR10Dataset::operator[](size_t index) const {
 
 size_t CIFAR10Dataset::Size() const { return indices_.size(); }
 
+size_t CIFAR10Dataset::SampleIndex(size_t index) const {
+  CHECK_LT(index, indices_.size());
+  return indices_[index];
+}
+
 void CIFAR10Dataset::SetEpoch(uint32_t epoch) {
   epoch_ = epoch;
   if (train_) {

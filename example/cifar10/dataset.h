@@ -21,6 +21,7 @@ class CIFAR10Dataset : public Dataset {
   std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> operator[](
       size_t index) const override;
   size_t Size() const override;
+  size_t SampleIndex(size_t index) const;
   void SetEpoch(uint32_t epoch);
 
  private:

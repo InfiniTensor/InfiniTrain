@@ -1,17 +1,25 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <numbers>
 #include <numeric>
 #include <random>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
+
+#ifdef USE_OMP
+#include <omp.h>
+#endif
 
 #include "gflags/gflags.h"
 #include "glog/logging.h"
@@ -20,11 +28,20 @@
 #include "infini_train/include/checkpoint/checkpoint.h"
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/dataloader.h"
+#include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/nn/modules/loss.h"
 #include "infini_train/include/nn/modules/module.h"
+#include "infini_train/include/nn/parallel/comm.h"
+#include "infini_train/include/nn/parallel/ddp/distributed_data_parallel.h"
+#include "infini_train/include/nn/parallel/ddp/distributed_data_parallel_config.h"
 #include "infini_train/include/nn/parallel/global.h"
 #include "infini_train/include/nn/parallel/model_parallel_config.h"
+#include "infini_train/include/nn/parallel/process_group.h"
+#include "infini_train/include/nn/parallel/rank.h"
+#include "infini_train/include/nn/parallel/reduce_op_type.h"
+#include "infini_train/include/nn/parallel/utils.h"
+#include "infini_train/include/nn/parallel/work.h"
 #include "infini_train/include/optimizer.h"
 #include "infini_train/include/tensor.h"
 
@@ -55,10 +72,69 @@ DEFINE_uint64(test_limit, 0, "Test subset size, zero selects all 10000");
 DEFINE_uint64(validation_size, 0,
               "Hold out this many CIFAR-10 training samples for validation");
 DEFINE_int32(log_interval, 50, "Training steps between log messages");
+DEFINE_int32(nthread_per_process, 1,
+             "Number of threads (GPUs) per process for DDP");
+DEFINE_int64(max_steps, 0,
+             "Maximum training steps to run, zero means unlimited");
+DEFINE_string(
+    dump_sample_indices_dir, "",
+    "If non-empty, dump per-rank consumed original sample indices per epoch");
+DEFINE_string(dump_first_step_grads_dir, "",
+              "If non-empty, dump step-0 parameter gradients after "
+              "FinalizeModelGrads on main rank");
+DEFINE_bool(freeze_bn_stats, false,
+            "Keep model in eval mode during training steps for deterministic "
+            "DDP vs single-GPU gradient checks");
 
 using namespace infini_train;
 
 namespace {
+void SyncAllRanks(Device device) {
+  if (nn::parallel::global::GetWorldSize() > 1) {
+    auto token = std::make_shared<Tensor>(std::vector<int64_t>{1},
+                                          DataType::kFLOAT32, device);
+    token->Fill(1.0f);
+    nn::parallel::comm::AllReduce(token, nn::parallel::comm::ReduceOpType::kSum,
+                                  nullptr, true)
+        ->Synchronize();
+  }
+}
+
+void DumpGradients(const nn::Module &module, const std::filesystem::path &dir) {
+  std::filesystem::create_directories(dir);
+  std::ofstream manifest(dir / "manifest.json");
+  CHECK(manifest.is_open());
+  manifest << "{\"parameters\":[\n";
+  const auto parameters = module.NamedParameters();
+  for (size_t index = 0; index < parameters.size(); ++index) {
+    const auto &[name, parameter] = parameters[index];
+    const auto gradient = parameter->grad();
+    CHECK(gradient) << "Missing gradient for " << name;
+    CHECK(gradient->Dtype() == DataType::kFLOAT32);
+    auto contiguous = gradient->Contiguous();
+    const auto host = contiguous->To(Device());
+    const auto filename = std::to_string(index) + ".bin";
+    std::ofstream output(dir / filename, std::ios::binary);
+    CHECK(output.is_open());
+    output.write(
+        static_cast<const char *>(host.DataPtr()),
+        static_cast<std::streamsize>(host.NumElements() * sizeof(float)));
+    output.close();
+    CHECK(output.good());
+    if (index != 0) manifest << ",\n";
+    manifest << "{\"name\":" << std::quoted(name) << ",\"shape\":[";
+    for (size_t dim = 0; dim < host.Dims().size(); ++dim) {
+      if (dim != 0) manifest << ',';
+      manifest << host.Dims()[dim];
+    }
+    manifest << "],\"numel\":" << host.NumElements()
+             << ",\"file\":" << std::quoted(filename) << '}';
+  }
+  manifest << "\n]}\n";
+  manifest.close();
+  CHECK(manifest.good());
+}
+
 float ReadLoss(const std::shared_ptr<Tensor> &loss) {
   const auto host = loss->To(Device());
   const float value = *static_cast<const float *>(host.DataPtr());
@@ -92,25 +168,19 @@ std::pair<double, double> Evaluate(nn::Module *network,
   }
   return {loss_sum / count, static_cast<double>(correct) / count};
 }
-}  // namespace
-
-int main(int argc, char **argv) {
-  example::ParseModelFlags(&argc, &argv, "example/cifar10/");
-  google::InitGoogleLogging(argv[0]);
-  CHECK(FLAGS_device == "cpu" || FLAGS_device == "cuda");
-  CHECK_GT(FLAGS_bs, 0);
-  CHECK_GT(FLAGS_num_epoch, 0);
-  CHECK_GT(FLAGS_lr, 0.0);
-  CHECK_GE(FLAGS_mixup_alpha, 0.0);
-  CHECK_GE(FLAGS_cutmix_alpha, 0.0);
-  CHECK(!(FLAGS_mixup_alpha > 0.0 && FLAGS_cutmix_alpha > 0.0))
-      << "Enable either MixUp or CutMix in one training run";
-  CHECK_GT(FLAGS_log_interval, 0);
-  nn::parallel::ModelParallelConfig parallel_config;
-  nn::parallel::global::GlobalEnv::Instance().Init(1, parallel_config);
+void Train(const nn::parallel::Rank &rank) {
+  nn::parallel::global::thread_global_rank = rank.GlobalRank();
+  const int ddp_world_size = nn::parallel::global::GetWorldSize();
+  CHECK_EQ(ddp_world_size, nn::parallel::global::GetDataParallelSize());
+  const int ddp_rank = rank.GlobalRank();
+  if (ddp_world_size > 1) CHECK_EQ(FLAGS_device, "cuda");
   const Device device(FLAGS_device == "cuda" ? Device::DeviceType::kCUDA
                                              : Device::DeviceType::kCPU,
-                      0);
+                      ddp_world_size > 1 ? nn::parallel::global::GetDeviceIndex(
+                                               rank.thread_rank())
+                                         : 0);
+  auto *runtime = core::GetDeviceGuardImpl(device.type());
+  runtime->SetDevice(device);
   const bool use_validation = FLAGS_validation_size > 0;
   constexpr size_t kTrainingSampleCount = 50000;
   CHECK_LT(FLAGS_validation_size, kTrainingSampleCount);
@@ -128,55 +198,120 @@ int main(int argc, char **argv) {
                 training_limit)
           : std::make_shared<example::cifar10::CIFAR10Dataset>(
                 FLAGS_dataset, false, false, FLAGS_seed, FLAGS_test_limit);
-  const DataLoader train_loader(train, FLAGS_bs);
+  std::shared_ptr<DataLoader> train_loader;
+  if (ddp_world_size > 1) {
+    train_loader = std::make_shared<DistributedDataLoader>(
+        train, FLAGS_bs, ddp_rank, ddp_world_size);
+  } else {
+    train_loader = std::make_shared<DataLoader>(train, FLAGS_bs);
+  }
+  const size_t global_batch_size =
+      static_cast<size_t>(ddp_world_size) * FLAGS_bs;
+  const size_t samples_per_epoch =
+      ddp_world_size > 1 ? train->Size() / global_batch_size * global_batch_size
+                         : train->Size();
+  CHECK_GT(samples_per_epoch, 0U);
   const DataLoader evaluation_loader(evaluation, FLAGS_bs);
   CHECK(FLAGS_model == "resnet18" || FLAGS_model == "mobilenetv2")
       << "Unsupported model: " << FLAGS_model;
-  std::shared_ptr<nn::Module> network;
-  if (FLAGS_model == "resnet18") {
-    network = std::make_shared<example::cifar10::ResNet18>(
-        example::cifar10::ReadResNetConfig(FLAGS_config), FLAGS_seed);
-  } else {
-    auto mobilenet = std::make_shared<example::cifar10::MobileNetV2>(10);
-    mobilenet->InitializeWeights(FLAGS_seed);
-    network = std::move(mobilenet);
+  std::shared_ptr<nn::Module> base_module;
+  {
+    static std::mutex model_init_mutex;
+    std::lock_guard<std::mutex> lock(model_init_mutex);
+#ifdef USE_OMP
+    const int previous_threads = omp_get_max_threads();
+    omp_set_num_threads(1);
+#endif
+    if (FLAGS_model == "resnet18") {
+      base_module = std::make_shared<example::cifar10::ResNet18>(
+          example::cifar10::ReadResNetConfig(FLAGS_config), FLAGS_seed);
+    } else {
+      auto mobilenet = std::make_shared<example::cifar10::MobileNetV2>(10);
+      mobilenet->InitializeWeights(FLAGS_seed);
+      base_module = std::move(mobilenet);
+    }
+#ifdef USE_OMP
+    omp_set_num_threads(previous_threads);
+#endif
   }
-  network->To(device);
-  optimizers::SGD optimizer(network->NamedParameters(), FLAGS_lr,
-                            FLAGS_momentum, FLAGS_weight_decay);
+  base_module->To(device);
+  std::shared_ptr<nn::Module> model = base_module;
+  if (ddp_world_size > 1) {
+    const auto *process_group =
+        nn::parallel::ProcessGroupFactory::Instance()->GetOrCreate(
+            nn::parallel::GetDataParallelWithContextProcessGroupName(ddp_rank),
+            nn::parallel::GetDataParallelWithContextGroupRanks(ddp_rank));
+    process_group->Broadcast(base_module->Parameters(), 0, true)->Synchronize();
+    process_group->Broadcast(base_module->Buffers(), 0, true)->Synchronize();
+    nn::parallel::DistributedDataParallelConfig ddp_config{.zero_stage = 0};
+    model = std::make_shared<nn::parallel::DistributedDataParallel>(
+        base_module, rank, ddp_config);
+  }
+  optimizers::SGD optimizer(model->NamedParameters(), FLAGS_lr, FLAGS_momentum,
+                            FLAGS_weight_decay);
   nn::CrossEntropyLoss criterion;
-  auto *runtime = core::GetDeviceGuardImpl(device.type());
-  std::cout << std::setprecision(8) << "model=" << FLAGS_model
-            << " optimizer=sgd"
-            << " train_samples=" << train->Size()
-            << (use_validation ? " validation_samples=" : " test_samples=")
-            << evaluation->Size() << " bs=" << FLAGS_bs
-            << " validation_size=" << FLAGS_validation_size
-            << " augment=" << FLAGS_augment << " seed=" << FLAGS_seed
-            << " momentum=" << FLAGS_momentum
-            << " weight_decay=" << FLAGS_weight_decay
-            << " mixup_alpha=" << FLAGS_mixup_alpha
-            << " cutmix_alpha=" << FLAGS_cutmix_alpha
-            << " device=" << FLAGS_device << std::endl;
+  if (rank.IsMainRank())
+    std::cout << std::setprecision(8) << "model=" << FLAGS_model
+              << " optimizer=sgd"
+              << " train_samples=" << train->Size()
+              << (use_validation ? " validation_samples=" : " test_samples=")
+              << evaluation->Size() << " bs=" << FLAGS_bs
+              << " validation_size=" << FLAGS_validation_size
+              << " augment=" << FLAGS_augment << " seed=" << FLAGS_seed
+              << " momentum=" << FLAGS_momentum
+              << " weight_decay=" << FLAGS_weight_decay
+              << " mixup_alpha=" << FLAGS_mixup_alpha
+              << " cutmix_alpha=" << FLAGS_cutmix_alpha
+              << " device=" << FLAGS_device << std::endl;
   int64_t step = 0;
   int first_epoch = 0;
   if (!FLAGS_resume.empty()) {
     TrainerState trainer_state;
-    Checkpoint::Load(FLAGS_resume, *network, &optimizer, trainer_state,
-                     nullptr);
+    Checkpoint::Load(FLAGS_resume, *model, &optimizer, trainer_state, nullptr);
     step = trainer_state.global_step;
-    CHECK_GT(train->Size(), 0U);
-    CHECK_EQ(trainer_state.consumed_train_samples % train->Size(), 0)
+    CHECK_GE(trainer_state.consumed_train_samples, 0);
+    CHECK_EQ(trainer_state.consumed_train_samples % samples_per_epoch, 0)
         << "CIFAR-10 checkpoint must be saved at an epoch boundary";
-    first_epoch =
-        static_cast<int>(trainer_state.consumed_train_samples / train->Size());
+    first_epoch = static_cast<int>(trainer_state.consumed_train_samples /
+                                   samples_per_epoch);
     CHECK_LE(first_epoch, FLAGS_num_epoch);
-    std::cout << "resumed_epoch=" << first_epoch << " step=" << step
-              << std::endl;
+    if (rank.IsMainRank())
+      std::cout << "resumed_epoch=" << first_epoch << " step=" << step
+                << std::endl;
   }
-  for (int epoch = first_epoch; epoch < FLAGS_num_epoch; ++epoch) {
-    network->Train();
+  for (int epoch = first_epoch;
+       epoch < FLAGS_num_epoch &&
+       (FLAGS_max_steps == 0 || step < FLAGS_max_steps);
+       ++epoch) {
+    model->Train();
+    if (FLAGS_freeze_bn_stats) model->Eval();
     train->SetEpoch(epoch);
+    const size_t batches_per_epoch =
+        ddp_world_size > 1 ? samples_per_epoch / global_batch_size
+                           : (samples_per_epoch + FLAGS_bs - 1) / FLAGS_bs;
+    const size_t batches_to_run =
+        FLAGS_max_steps > 0
+            ? std::min(batches_per_epoch,
+                       static_cast<size_t>(FLAGS_max_steps - step))
+            : batches_per_epoch;
+    if (!FLAGS_dump_sample_indices_dir.empty()) {
+      std::filesystem::create_directories(FLAGS_dump_sample_indices_dir);
+      const auto path = std::filesystem::path(FLAGS_dump_sample_indices_dir) /
+                        ("rank_" + std::to_string(ddp_rank) + "_epoch_" +
+                         std::to_string(epoch) + ".txt");
+      std::ofstream output(path);
+      CHECK(output.is_open());
+      for (size_t b = 0; b < batches_to_run; ++b) {
+        const size_t start_index = (b * ddp_world_size + ddp_rank) * FLAGS_bs;
+        const size_t end_index =
+            std::min(start_index + FLAGS_bs, train->Size());
+        for (size_t index = start_index; index < end_index; ++index) {
+          output << train->SampleIndex(index) << '\n';
+        }
+      }
+      output.close();
+      CHECK(output.good());
+    }
     const float lr =
         FLAGS_lr * 0.5 *
         (1.0 + std::cos(std::numbers::pi * epoch / FLAGS_num_epoch));
@@ -185,11 +320,12 @@ int main(int argc, char **argv) {
     if (device.type() == Device::DeviceType::kCUDA) {
       runtime->ResetMemPoolHighWatermarks(device);
     }
+    SyncAllRanks(device);
     const auto start = std::chrono::steady_clock::now();
     double loss_sum = 0.0;
     size_t samples = 0;
     size_t batch_index = 0;
-    for (const auto &[images, labels] : train_loader) {
+    for (const auto &[images, labels] : *train_loader) {
       const int64_t batch = images->Dims()[0];
       std::shared_ptr<Tensor> input;
       float mixup_lambda = 1.0f;
@@ -303,25 +439,33 @@ int main(int argc, char **argv) {
         mixed_targets = std::make_shared<Tensor>(mixed_targets->To(device));
       }
       optimizer.ZeroGrad();
-      auto logits = (*network)({input})[0];
+      auto logits = (*model)({input})[0];
       auto loss = criterion({logits, target})[0];
       if (mixed_targets != nullptr) {
         auto paired_loss = criterion({logits, mixed_targets})[0];
         loss = mixup_lambda * loss + (1.0f - mixup_lambda) * paired_loss;
       }
       loss->Backward();
+      if (ddp_world_size > 1) nn::parallel::FinalizeModelGrads({model});
+      if (!FLAGS_dump_first_step_grads_dir.empty() && step == 0 &&
+          rank.IsMainRank()) {
+        runtime->SynchronizeDevice(device);
+        DumpGradients(*base_module, FLAGS_dump_first_step_grads_dir);
+      }
       optimizer.Step();
       const float current_loss = ReadLoss(loss);
       loss_sum += current_loss * batch;
       samples += batch;
       ++step;
-      if (step % FLAGS_log_interval == 0) {
+      if (rank.IsMainRank() && step % FLAGS_log_interval == 0) {
         std::cout << "epoch=" << epoch + 1 << " step=" << step << " lr=" << lr
                   << " train_loss=" << current_loss << std::endl;
       }
       ++batch_index;
+      if (FLAGS_max_steps > 0 && step >= FLAGS_max_steps) break;
     }
     runtime->SynchronizeDevice(device);
+    SyncAllRanks(device);
     const double seconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - start)
             .count();
@@ -332,30 +476,73 @@ int main(int argc, char **argv) {
       peak_used_mb = peaks.first;
       peak_reserved_mb = peaks.second;
     }
-    const auto [evaluation_loss, accuracy] =
-        Evaluate(network.get(), evaluation_loader, device);
-    std::cout << "epoch=" << epoch + 1 << " step=" << step << " lr=" << lr
-              << " train_loss=" << loss_sum / samples
-              << (use_validation ? " validation_loss=" : " test_loss=")
-              << evaluation_loss
-              << (use_validation ? " validation_accuracy=" : " test_accuracy=")
-              << accuracy << " train_seconds=" << seconds
-              << " train_samples_per_second=" << samples / seconds
-              << " mean_step_ms="
-              << seconds * 1000.0 / ((samples + FLAGS_bs - 1) / FLAGS_bs)
-              << " peak_pool_used_mb=" << peak_used_mb
-              << " peak_pool_reserved_mb=" << peak_reserved_mb << std::endl;
+    if (rank.IsMainRank()) {
+      const auto [evaluation_loss, accuracy] =
+          Evaluate(base_module.get(), evaluation_loader, device);
+      std::cout << "epoch=" << epoch + 1 << " step=" << step << " lr=" << lr
+                << " train_loss=" << loss_sum / samples
+                << (use_validation ? " validation_loss=" : " test_loss=")
+                << evaluation_loss
+                << (use_validation ? " validation_accuracy="
+                                   : " test_accuracy=")
+                << accuracy << " train_seconds=" << seconds
+                << " train_samples_per_second="
+                << samples * ddp_world_size / seconds << " mean_step_ms="
+                << seconds * 1000.0 / ((samples + FLAGS_bs - 1) / FLAGS_bs)
+                << " peak_pool_used_mb=" << peak_used_mb
+                << " peak_pool_reserved_mb=" << peak_reserved_mb
+                << " world_size=" << ddp_world_size << std::endl;
+    }
 
-    if (!FLAGS_checkpoint_dir.empty()) {
+    if (!FLAGS_checkpoint_dir.empty() && batch_index == batches_per_epoch) {
       TrainerState trainer_state;
       trainer_state.global_step = step;
       trainer_state.consumed_train_samples =
-          static_cast<int64_t>((epoch + 1) * train->Size());
-      Checkpoint::Save(FLAGS_checkpoint_dir, *network, &optimizer,
-                       trainer_state, nullptr);
-      std::cout << "checkpoint_saved=" << FLAGS_checkpoint_dir
-                << " completed_epoch=" << epoch + 1 << std::endl;
+          static_cast<int64_t>((epoch + 1) * samples_per_epoch);
+      trainer_state.ddp_size = ddp_world_size;
+      Checkpoint::Save(FLAGS_checkpoint_dir, *model, &optimizer, trainer_state,
+                       nullptr);
+      if (rank.IsMainRank())
+        std::cout << "checkpoint_saved=" << FLAGS_checkpoint_dir
+                  << " completed_epoch=" << epoch + 1 << std::endl;
     }
   }
 }
-#include <stddef.h>
+}  // namespace
+
+int main(int argc, char **argv) {
+  example::ParseModelFlags(&argc, &argv, "example/cifar10/");
+  google::InitGoogleLogging(argv[0]);
+  CHECK(FLAGS_device == "cpu" || FLAGS_device == "cuda");
+  CHECK_GT(FLAGS_bs, 0);
+  CHECK_GT(FLAGS_num_epoch, 0);
+  CHECK_GT(FLAGS_nthread_per_process, 0);
+  CHECK_GE(FLAGS_max_steps, 0);
+  CHECK_GT(FLAGS_lr, 0.0);
+  CHECK_GE(FLAGS_mixup_alpha, 0.0);
+  CHECK_GE(FLAGS_cutmix_alpha, 0.0);
+  CHECK(!(FLAGS_mixup_alpha > 0.0 && FLAGS_cutmix_alpha > 0.0))
+      << "Enable either MixUp or CutMix in one training run";
+  CHECK_GT(FLAGS_log_interval, 0);
+  nn::parallel::ModelParallelConfig parallel_config;
+  nn::parallel::global::InitAllEnv(FLAGS_nthread_per_process, parallel_config);
+  if (nn::parallel::global::GetWorldSize() > 1) {
+    CHECK_EQ(FLAGS_device, "cuda");
+    nn::parallel::ProcessGroupFactory::Instance(Device::DeviceType::kCUDA);
+  }
+  if (FLAGS_nthread_per_process > 1) {
+    std::vector<std::thread> threads;
+    for (int index = 0; index < FLAGS_nthread_per_process; ++index) {
+      nn::parallel::Rank rank(nn::parallel::global::GetGlobalProcRank(), index,
+                              nn::parallel::global::GetNprocPerNode(),
+                              FLAGS_nthread_per_process);
+      threads.emplace_back(Train, rank);
+    }
+    for (auto &thread : threads) thread.join();
+  } else {
+    nn::parallel::Rank rank(nn::parallel::global::GetGlobalProcRank(), 0,
+                            nn::parallel::global::GetNprocPerNode(),
+                            FLAGS_nthread_per_process);
+    Train(rank);
+  }
+}
