@@ -19,14 +19,16 @@ void StridedCopyInto(const std::shared_ptr<Tensor> &input,
                      const std::shared_ptr<Tensor> &output) {
   CHECK(input->Dims() == output->Dims() && input->Dtype() == output->Dtype() &&
         input->GetDevice() == output->GetDevice());
+  if (!input->NumElements()) return;
+  const auto source = stride::PrepareCopySource(input, output);
   StrideFeedback::Instance().RecordCopy(*input);
   const auto &dims = input->Dims();
-  const auto &strides = input->Strides();
+  const auto &strides = source->Strides();
   const auto &destination = output->Strides();
   core::cpu::DispatchCpuFunc<INFINI_ALL_NUMERIC_TYPES, INFINI_LOGICAL_TYPES>(
       input->Dtype(),
       [&]<typename T>() {
-        const auto *src = static_cast<const T *>(input->DataPtr());
+        const auto *src = static_cast<const T *>(source->DataPtr());
         auto *dst = static_cast<T *>(output->DataPtr());
         for (size_t index = 0; index < output->NumElements(); ++index) {
           size_t remaining = index;

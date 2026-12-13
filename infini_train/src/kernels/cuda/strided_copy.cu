@@ -34,10 +34,11 @@ void StridedCopyInto(const std::shared_ptr<Tensor> &input,
   CHECK_LE(dims.size(), 8) << "CUDA StridedCopy rank exceeds limit";
   const auto device = input->GetDevice();
   core::DeviceGuard guard(device);
-  StrideFeedback::Instance().RecordCopy(*input);
   const size_t count = input->NumElements();
   if (!count) return;
-  auto layout = LayoutOf(input);
+  const auto source = stride::PrepareCopySource(input, output);
+  StrideFeedback::Instance().RecordCopy(*source);
+  auto layout = LayoutOf(source);
   auto stream = static_cast<core::cuda::CudaStream *>(
                     core::GetDeviceGuardImpl(device.type())->GetStream(device))
                     ->cuda_stream();
@@ -46,7 +47,7 @@ void StridedCopyInto(const std::shared_ptr<Tensor> &input,
       input->Dtype(),
       [&]<typename T>() {
         StridedCopyKernel<<<blocks, 256, 0, stream>>>(
-            static_cast<const T *>(input->DataPtr()),
+            static_cast<const T *>(source->DataPtr()),
             static_cast<T *>(output->DataPtr()), count, layout,
             LayoutOf(output));
         CUDA_CHECK(cudaGetLastError());

@@ -362,6 +362,16 @@ void Tensor::CopyFrom(const Tensor &src) {
     std::memmove(destination, src.DataPtr(), nbytes);
     return;
   }
+  if (buffer_ == src.buffer_) {
+    if (offset_ == src.offset_) return;
+    if (std::max(offset_, src.offset_) - std::min(offset_, src.offset_) <
+        nbytes) {
+      Tensor snapshot(dims_, dtype_, dst_dev);
+      snapshot.CopyFrom(src);
+      CopyFrom(snapshot);
+      return;
+    }
+  }
 
   if (dst_dev == src_dev) {
     core::DeviceGuard guard(dst_dev);

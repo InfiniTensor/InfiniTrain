@@ -1,5 +1,10 @@
 #include "infini_train/include/dispatcher.h"
 
+#include <algorithm>
+#include <numeric>
+#include <unordered_set>
+#include <vector>
+
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/tensor.h"
 #include "infini_train/include/utils/string_utils.h"
@@ -106,6 +111,52 @@ TensorPtr PrepareNormRows(const char *name, const TensorPtr &tensor,
   }
   row_stride = dims.back();
   return MaterializeInKernel(name, tensor, "non-affine normalization rows");
+}
+
+static bool HasUniqueOffsets(const Tensor &output) {
+  const auto &dims = output.Dims();
+  const auto &strides = output.Strides();
+  std::unordered_set<size_t> offsets;
+  for (size_t index = 0; index < output.NumElements(); ++index) {
+    size_t remaining = index;
+    size_t offset = 0;
+    for (size_t axis = dims.size(); axis-- > 0;) {
+      offset += remaining % dims[axis] * strides[axis];
+      remaining /= dims[axis];
+    }
+    if (!offsets.insert(offset).second) return false;
+  }
+  return true;
+}
+
+TensorPtr PrepareCopySource(const TensorPtr &input, const TensorPtr &output) {
+  if (output->IsContiguous() && !input->SharesStorage(*output)) return input;
+  const auto &dims = output->Dims();
+  const auto &strides = output->Strides();
+  std::vector<size_t> axes;
+  for (size_t axis = 0; axis < dims.size(); ++axis)
+    if (dims[axis] > 1) axes.push_back(axis);
+  std::sort(axes.begin(), axes.end(), [&](size_t left, size_t right) {
+    return strides[left] < strides[right];
+  });
+  size_t span = 1;
+  for (auto axis : axes) {
+    if (static_cast<size_t>(strides[axis]) < span) {
+      const auto first = axes.front();
+      CHECK_GT(strides[first], 0) << "overlapping copy destination";
+      if (axes.size() > 2) {
+        CHECK(HasUniqueOffsets(*output)) << "overlapping copy destination";
+        break;
+      }
+      const auto divisor = std::gcd(strides[first], strides[axis]);
+      CHECK(strides[axis] / divisor >= dims[first] ||
+            strides[first] / divisor >= dims[axis])
+          << "overlapping copy destination";
+      break;
+    }
+    span += static_cast<size_t>(dims[axis] - 1) * strides[axis];
+  }
+  return input->SharesStorage(*output) ? Copy(*input) : input;
 }
 
 TensorPtr Prepare(const TensorPtr &tensor) {

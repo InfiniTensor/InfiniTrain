@@ -36,6 +36,75 @@ using TensorPtr = std::shared_ptr<Tensor>;
 
 class TensorStrideTest : public InfiniTrainTest {};
 
+TEST_P(TensorStrideTest, StridedWriteSafety) {
+  const float values[] = {1, 2, 3, 4, 5};
+  Tensor storage(values, {5}, DataType::kFLOAT32, GetDevice());
+  auto source = storage.AsStrided({4}, {1}, 0);
+  auto target = storage.AsStrided({4}, {1}, 1);
+  auto copy = [&](const TensorPtr &src, const TensorPtr &dst) {
+    Dispatcher::Instance()
+        .GetKernel({GetDevice().type(), "StridedCopyInto"})
+        .Call<void>(src, dst);
+  };
+  Tensor other({4}, DataType::kFLOAT32, GetDevice());
+  EXPECT_DEATH(copy(source, other.AsStrided({4}, {0}, 0)), "overlap");
+  EXPECT_DEATH(copy(storage.AsStrided({2, 2}, {2, 1}, 0),
+                    other.AsStrided({2, 2}, {1, 1}, 0)),
+               "overlap");
+  copy(source, target);
+  ExpectTensorFloatEqual(target, {1, 2, 3, 4});
+}
+
+TEST_P(TensorStrideTest, InterleavedCopyDestination) {
+  const float values[] = {1, 2, 3, 4, 5, 6};
+  Tensor source(values, {3, 2}, DataType::kFLOAT32, GetDevice());
+  Tensor storage({8}, DataType::kFLOAT32, GetDevice());
+  storage.Detach()->Fill(-1);
+  auto copy = [&](const Shape &dims, const Shape &strides) {
+    Dispatcher::Instance()
+        .GetKernel({GetDevice().type(), "StridedCopyInto"})
+        .Call<void>(source.AsStrided(dims, Shape(dims.size(), 0), 0),
+                    storage.AsStrided(dims, strides, 0));
+  };
+  EXPECT_DEATH(copy({3, 2}, {2, 2}), "overlap");
+  Dispatcher::Instance()
+      .GetKernel({GetDevice().type(), "StridedCopyInto"})
+      .Call<void>(source.Detach(), storage.AsStrided({3, 2}, {2, 3}, 0));
+  ExpectTensorFloatEqual(storage.Detach(), {1, -1, 3, 2, 5, 4, -1, 6});
+  EXPECT_DEATH(copy({2, 2, 2}, {1, 2, 3}), "overlap");
+  Tensor larger({11}, DataType::kFLOAT32, GetDevice());
+  larger.Detach()->Fill(-1);
+  Dispatcher::Instance()
+      .GetKernel({GetDevice().type(), "StridedCopyInto"})
+      .Call<void>(source.AsStrided({2, 2, 2}, {0, 0, 0}, 0),
+                  larger.AsStrided({2, 2, 2}, {2, 3, 4}, 0));
+  ExpectTensorFloatEqual(larger.Detach(), {1, -1, 1, 1, 1, 1, 1, 1, -1, 1, -1});
+}
+
+TEST_P(TensorStrideTest, TwoAxisSeparation) {
+  const float values[] = {1, 2, 3, 4, 5, 6, 7, 8, 9};
+  auto check = [&](const Shape &dims, const std::vector<float> &expected) {
+    Tensor source(values, dims, DataType::kFLOAT32, GetDevice());
+    Tensor storage({static_cast<int64_t>(expected.size())}, DataType::kFLOAT32,
+                   GetDevice());
+    storage.Detach()->Fill(-1);
+    Dispatcher::Instance()
+        .GetKernel({GetDevice().type(), "StridedCopyInto"})
+        .Call<void>(source.Detach(), storage.AsStrided(dims, {2, 3}, 0));
+    ExpectTensorFloatEqual(storage.Detach(), expected);
+  };
+  check({4, 2}, {1, -1, 3, 2, 5, 4, 7, 6, -1, 8});
+  check({3, 3}, {1, -1, 4, 2, 7, 5, 3, 8, 6, -1, 9});
+}
+
+TEST_P(TensorStrideTest, CudaCopyOverlap) {
+  if (GetDevice().type() != Device::DeviceType::kCUDA) GTEST_SKIP();
+  const float values[] = {1, 2, 3, 4, 5};
+  Tensor storage(values, {5}, DataType::kFLOAT32, GetDevice());
+  storage.AsStrided({4}, {1}, 1)->CopyFrom(*storage.AsStrided({4}, {1}, 0));
+  ExpectTensorFloatEqual(storage.Detach(), {1, 1, 2, 3, 4});
+}
+
 template <class... Args>
 TensorPtr CallCpu(const char *name, const Args &...args) {
   return Dispatcher::Instance().Call<TensorPtr>(
