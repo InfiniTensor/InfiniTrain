@@ -16,12 +16,13 @@
 #include "gtest/gtest.h"
 
 #include "infini_train/include/autograd/accumulate.h"
+#include "infini_train/include/autograd/comm.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/nn/modules/normalization.h"
-#ifdef USE_NCCL
 #include "infini_train/include/nn/parallel/process_group.h"
+#ifdef USE_NCCL
 #include "infini_train/include/nn/parallel/work.h"
 #endif
 #include "infini_train/include/stride_feedback.h"
@@ -35,6 +36,61 @@ using Shape = std::vector<int64_t>;
 using TensorPtr = std::shared_ptr<Tensor>;
 
 class TensorStrideTest : public InfiniTrainTest {};
+
+class TwoRankGroup : public nn::parallel::ProcessGroup {
+ public:
+  TwoRankGroup() : ProcessGroup(2, "size-check") {}
+};
+
+TEST(CollectiveLayout, RejectOverflowBeforeDeviceAccess) {
+  const TwoRankGroup group;
+  auto part =
+      std::make_shared<Tensor>(Shape{int64_t{1} << 62, 0}, DataType::kFLOAT32);
+  EXPECT_DEATH(autograd::comm::AllGather(&group).Forward({part}),
+               "AllGather row overflow");
+  EXPECT_DEATH(group.Gather({part, part}, Device(), 0), "Gather row overflow");
+}
+
+TEST(CollectiveLayout, RejectInvalidSplitAndGather) {
+  const TwoRankGroup group;
+  const std::vector<Device> devices(2);
+  auto make = [](Shape dims, DataType dtype = DataType::kFLOAT32) {
+    return std::make_shared<Tensor>(dims, dtype);
+  };
+  auto part = make({1, 2});
+  EXPECT_DEATH(group.Scatter_(part, {}, 0), "devices.empty");
+  EXPECT_DEATH(group.Scatter_(part, devices, -1), "dim");
+  EXPECT_DEATH(group.Scatter_(part, devices, 2), "dim");
+  EXPECT_DEATH(group.Scatter_(make({0, 2}), devices, 0), "Dims");
+  EXPECT_DEATH(group.Scatter_(make({5, 2}), devices, 0), "devices.size");
+  EXPECT_DEATH(group.Gather({}, Device(), 0), "tensors.empty");
+  EXPECT_DEATH(group.Gather({make({})}, Device(), 0), "Unsqueeze scalars");
+  EXPECT_DEATH(group.Gather({part, part}, Device(), 1), "dim=0");
+  EXPECT_DEATH(group.Gather({part, make({2})}, Device(), 0), "first_dims");
+  EXPECT_DEATH(group.Gather({part, make({1, 3})}, Device(), 0), "first_dims");
+  EXPECT_DEATH(
+      group.Gather({part, make({1, 2}, DataType::kBFLOAT16)}, Device(), 0),
+      "Dtype");
+}
+
+TEST(CollectiveLayout, RejectInvalidCollectiveBuffers) {
+  const TwoRankGroup group;
+  auto part = std::make_shared<Tensor>(Shape{4}, DataType::kFLOAT32);
+  Tensor storage({10}, DataType::kFLOAT32);
+  for (int64_t count : {6, 7, 9}) {
+    auto whole = storage.AsStrided({count}, {1}, 1);
+    EXPECT_DEATH(group.AllGather(whole, part), "NumElements");
+    EXPECT_DEATH(group.ReduceScatter(part, whole), "NumElements");
+  }
+  auto other = std::make_shared<Tensor>(Shape{8}, DataType::kBFLOAT16);
+  EXPECT_DEATH(group.AllGather(other, part), "Dtype");
+  EXPECT_DEATH(group.ReduceScatter(part, other), "Dtype");
+  EXPECT_DEATH(group.AllGather(storage.AsStrided({4, 2}, {1, 4}, 1), part),
+               "IsContiguous");
+  EXPECT_DEATH(group.ReduceScatter(storage.AsStrided({2, 2}, {3, 1}, 1),
+                                   storage.AsStrided({8}, {1}, 1)),
+               "IsContiguous");
+}
 
 TEST_P(TensorStrideTest, RejectMisalignedStorage) {
   Tensor storage({4}, DataType::kFLOAT32, GetDevice());

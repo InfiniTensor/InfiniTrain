@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <functional>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <ostream>
@@ -34,6 +35,17 @@ core::Stream *CreateOwnedStream(
       runtime_impl->CreateStreamWithPriority(device, priority);
   owned_streams.emplace_back(stream_raw);
   return stream_raw;
+}
+
+void CheckCollectiveSize(const std::shared_ptr<Tensor> &whole,
+                         const std::shared_ptr<Tensor> &part, int world_size) {
+  CHECK_NOTNULL(whole);
+  CHECK_NOTNULL(part);
+  CHECK(whole->GetDevice() == part->GetDevice());
+  CHECK(whole->Dtype() == part->Dtype());
+  CHECK_GT(world_size, 0);
+  CHECK_EQ(whole->NumElements() % world_size, 0);
+  CHECK_EQ(whole->NumElements() / world_size, part->NumElements());
 }
 
 class SendBuffers {
@@ -242,6 +254,8 @@ std::shared_ptr<Work> ProcessGroup::Reduce(
 std::shared_ptr<Work> ProcessGroup::AllGather(
     const std::shared_ptr<Tensor> &output, const std::shared_ptr<Tensor> &input,
     bool async_op) const {
+  CheckCollectiveSize(output, input, world_size_);
+  CHECK(output->IsContiguous()) << __func__;
   auto device = input->GetDevice();
   core::DeviceGuard guard(device);
   auto *compute_stream = runtime_impl_->GetStream(device);
@@ -253,7 +267,6 @@ std::shared_ptr<Work> ProcessGroup::AllGather(
   auto work = std::make_shared<Work>(device, comm);
   runtime_impl_->EventRecord(work->ready_event(), compute_stream);
   runtime_impl_->StreamWaitEvent(comm_stream, work->ready_event(), 0);
-  CHECK(output->IsContiguous()) << __func__;
   ccl_impl_->AllGather(send->DataPtr(), output->DataPtr(), input->NumElements(),
                        input->Dtype(), comm, comm_stream);
   runtime_impl_->EventRecord(work->done_event(), comm_stream);
@@ -270,6 +283,8 @@ std::shared_ptr<Work> ProcessGroup::AllGather(
 std::shared_ptr<Work> ProcessGroup::ReduceScatter(
     const std::shared_ptr<Tensor> &output, const std::shared_ptr<Tensor> &input,
     comm::ReduceOpType reduce_op, bool async_op) const {
+  CheckCollectiveSize(input, output, world_size_);
+  CHECK(output->IsContiguous()) << __func__;
   auto device = input->GetDevice();
   core::DeviceGuard guard(device);
   auto *compute_stream = runtime_impl_->GetStream(device);
@@ -281,7 +296,6 @@ std::shared_ptr<Work> ProcessGroup::ReduceScatter(
   auto work = std::make_shared<Work>(device, comm);
   runtime_impl_->EventRecord(work->ready_event(), compute_stream);
   runtime_impl_->StreamWaitEvent(comm_stream, work->ready_event(), 0);
-  CHECK(output->IsContiguous()) << __func__;
   ccl_impl_->ReduceScatter(send->DataPtr(), output->DataPtr(),
                            output->NumElements(), input->Dtype(), reduce_op,
                            comm, comm_stream);
@@ -678,8 +692,15 @@ std::vector<std::shared_ptr<Tensor>> ProcessGroup::ReduceAddCoalesced(
 std::vector<std::shared_ptr<Tensor>> ProcessGroup::Scatter_(
     const std::shared_ptr<Tensor> &tensor, std::vector<Device> devices,
     int64_t dim) const {
+  CHECK_NOTNULL(tensor);
+  CHECK(!devices.empty());
+  CHECK_GE(dim, 0);
+  CHECK_LT(static_cast<size_t>(dim), tensor->Dims().size());
+  CHECK_GT(tensor->Dims()[dim], 0);
+  CHECK_EQ(tensor->Dims()[dim] % devices.size(), 0);
   std::vector<std::shared_ptr<Tensor>> outputs;
   auto split_tensors = tensor->Split(tensor->Dims()[dim] / devices.size(), dim);
+  CHECK_EQ(split_tensors.size(), devices.size());
   std::vector<core::Stream *> streams;
   std::vector<core::CclComm *> comms;
   int src_rank = -1;
@@ -714,9 +735,25 @@ std::vector<std::shared_ptr<Tensor>> ProcessGroup::Scatter_(
 std::shared_ptr<Tensor> ProcessGroup::Gather(
     const std::vector<std::shared_ptr<Tensor>> &tensors, Device destination,
     int64_t dim) const {
+  CHECK(!tensors.empty());
+  CHECK_NOTNULL(tensors.front());
+  CHECK_EQ(dim, 0) << "Gather requires dim=0 for contiguous rank blocks";
+  const auto &first_dims = tensors.front()->Dims();
+  CHECK(!first_dims.empty()) << "Unsqueeze scalars before Gather";
   int64_t num_devices = static_cast<int64_t>(tensors.size());
   auto dtype = tensors[0]->Dtype();
   int64_t total_dim = 0;
+  for (const auto &part : tensors) {
+    CHECK_NOTNULL(part);
+    CHECK(part->Dtype() == dtype);
+    CHECK_EQ(part->Dims().size(), first_dims.size());
+    for (size_t axis = 1; axis < first_dims.size(); ++axis) {
+      CHECK_EQ(part->Dims()[axis], first_dims[axis]);
+    }
+    CHECK_LE(part->Dims()[0], std::numeric_limits<int64_t>::max() - total_dim)
+        << "Gather row overflow";
+    total_dim += part->Dims()[0];
+  }
 
   std::vector<core::Stream *> streams;
   std::vector<core::CclComm *> comms;
@@ -731,7 +768,6 @@ std::shared_ptr<Tensor> ProcessGroup::Gather(
     streams.push_back(runtime_impl_->GetStream(device));
     comms.push_back(device_comm_map_.at(device.index()));
     devices.push_back(device);
-    total_dim += tensors[i]->Dims()[dim];
   }
 
   std::vector<int64_t> out_dims = tensors[0]->Dims();

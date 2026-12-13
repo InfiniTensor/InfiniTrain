@@ -1,5 +1,6 @@
 #include "infini_train/include/autograd/comm.h"
 
+#include <limits>
 #include <memory>
 #include <ostream>
 #include <vector>
@@ -23,7 +24,11 @@ std::vector<std::shared_ptr<Tensor>> AllGather::Forward(
   const auto &input = input_tensors[0];
   auto output_shape = input->Dims();
   CHECK(!output_shape.empty());
-  output_shape[0] *= pg_->GetGroupSize();
+  const int world_size = pg_->GetGroupSize();
+  CHECK_GT(world_size, 0);
+  CHECK_LE(output_shape[0], std::numeric_limits<int64_t>::max() / world_size)
+      << "AllGather row overflow";
+  output_shape[0] *= world_size;
   auto output = std::make_shared<Tensor>(output_shape, input->Dtype(),
                                          input->GetDevice());
   pg_->AllGather(output, input, false);
