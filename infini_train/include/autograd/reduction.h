@@ -50,6 +50,7 @@ class Sum : public Function {
 
  private:
   std::vector<int64_t> input_dims_;
+  bool broadcast_grad_ = false;
   int64_t dim_ = 0;
   bool keep_dim_ = false;
 };

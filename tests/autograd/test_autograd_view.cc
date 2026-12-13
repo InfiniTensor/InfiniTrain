@@ -11,6 +11,7 @@
 #include "gtest/gtest.h"
 
 #include "infini_train/include/autocast.h"
+#include "infini_train/include/autograd/reduction.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
@@ -54,6 +55,31 @@ Ptr Weighted(const Ptr& tensor, const std::vector<float>& reference,
   auto weight = std::make_shared<Tensor>(
       weights.data(), tensor->Dims(), DataType::kFLOAT32, tensor->GetDevice());
   return tensor->Mul(weight)->Flatten()->Sum(0);
+}
+
+void CheckDenseReference(const Ptr& actual, const Ptr& dense) {
+  ASSERT_EQ(actual->Dims(), dense->Dims());
+  auto host = dense->To(Device());
+  const auto* values = static_cast<const float*>(host.DataPtr());
+  ExpectTensorFloatEqual(
+      actual, std::vector<float>(values, values + host.NumElements()));
+}
+
+TEST_P(AutogradViewTest, StridedSumBackward) {
+  auto input = Parameter(GetDevice())->AsStrided({2, 4, 3}, {12, 1, 4}, 0);
+  input->set_requires_grad(true);
+  auto dense = input->Contiguous();
+  for (bool keep : {false, true}) {
+    auto view_sum = std::make_shared<autograd::Sum>(-1, keep);
+    auto dense_sum = std::make_shared<autograd::Sum>(-1, keep);
+    auto output = view_sum->Apply({input}).front();
+    dense_sum->Apply({dense});
+    auto seed = std::make_shared<Tensor>(ref::source.data(), output->Dims(),
+                                         DataType::kFLOAT32, GetDevice());
+    auto grad = view_sum->Backward({seed}).front();
+    EXPECT_EQ(grad->SharesStorage(*seed), input->UseViewPath());
+    CheckDenseReference(grad, dense_sum->Backward({seed}).front());
+  }
 }
 
 TEST_P(AutogradViewTest, ChainAndExpand) {
