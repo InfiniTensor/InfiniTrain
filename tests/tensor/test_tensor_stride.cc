@@ -17,6 +17,7 @@
 
 #include "infini_train/include/autograd/accumulate.h"
 #include "infini_train/include/autograd/comm.h"
+#include "infini_train/include/autograd/grad_mode.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
@@ -49,6 +50,33 @@ TEST(CollectiveLayout, RejectOverflowBeforeDeviceAccess) {
   EXPECT_DEATH(autograd::comm::AllGather(&group).Forward({part}),
                "AllGather row overflow");
   EXPECT_DEATH(group.Gather({part, part}, Device(), 0), "Gather row overflow");
+}
+
+TEST(CollectiveLayout, ValidateBackwardBeforeCommunication) {
+  const TwoRankGroup group;
+  const std::vector<Device> devices(2);
+  auto first = std::make_shared<Tensor>(Shape{1, 4}, DataType::kFLOAT32);
+  auto second = std::make_shared<Tensor>(Shape{2, 4}, DataType::kFLOAT32);
+  autograd::comm::Scatter scatter(devices, 1, &group);
+  autograd::comm::Gather gather(Device(), 0, &group);
+  second->set_requires_grad(true);
+  EXPECT_DEATH(scatter.Forward({second}), "Scatter backward requires dim=0");
+  EXPECT_DEATH(gather.Forward({first, second}), "equal splits");
+  autograd::NoGradGuard guard;
+  EXPECT_DEATH(gather.Forward({first, second}), "not implemented for CPU");
+  second->set_requires_grad(false);
+  EXPECT_DEATH(gather.Forward({first, second}), "not implemented for CPU");
+}
+
+TEST(CollectiveLayout, InversesKeepExplicitGroup) {
+  const TwoRankGroup group;
+  auto part = std::make_shared<Tensor>(Shape{1, 2}, DataType::kFLOAT32);
+  autograd::comm::Scatter scatter({Device(), Device()}, 0, &group);
+  autograd::comm::Gather gather(Device(), 0, &group);
+  scatter.SetupContext({part}, {});
+  gather.SetupContext({part, part}, {});
+  EXPECT_DEATH(scatter.Backward({part, part}), "not implemented for CPU");
+  EXPECT_DEATH(gather.Backward({part}), "devices.size");
 }
 
 TEST(CollectiveLayout, RejectInvalidSplitAndGather) {

@@ -19,7 +19,7 @@ infini_train_add_test(test_context_parallel
 
 add_test(NAME TensorParallelView.ReduceLogicalColumns
   COMMAND test_context_parallel --context-parallel=1 --tensor-parallel=2
-    --gtest_filter=TensorParallelViewTest.ReduceLogicalColumns)
+    --gtest_filter=TensorParallelViewTest.*)
 set_tests_properties(TensorParallelView.ReduceLogicalColumns PROPERTIES
   RUN_SERIAL TRUE TIMEOUT 60 SKIP_REGULAR_EXPRESSION "\\[  SKIPPED \\]")
 

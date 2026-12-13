@@ -23,6 +23,7 @@
 #include <cuda_runtime_api.h>
 
 #include "infini_train/include/autocast.h"
+#include "infini_train/include/autograd/comm.h"
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/nn/functional.h"
 #include "infini_train/include/nn/parallel/process_group.h"
@@ -110,6 +111,61 @@ TEST(TensorParallelViewTest, ReduceLogicalColumns) {
     });
   }
   for (auto &worker : workers) worker.join();
+#else
+  GTEST_SKIP() << "Requires CUDA and NCCL";
+#endif
+}
+
+TEST(TensorParallelViewTest, ExplicitGroupRoundTrip) {
+#if defined(USE_CUDA) && defined(USE_NCCL)
+  int count = 0;
+  if (global::GetWorldSize() != 2 ||
+      cudaGetDeviceCount(&count) != cudaSuccess || count < 2) {
+    GTEST_SKIP() << "Requires two CUDA devices";
+  }
+  class TrackedGroup final : public parallel::ProcessGroup {
+   public:
+    TrackedGroup()
+        : ProcessGroup(Device::DeviceType::kCUDA, "view-round-trip", {0, 1}) {}
+    std::vector<std::shared_ptr<Tensor>> Scatter_(
+        const std::shared_ptr<Tensor> &tensor, std::vector<Device> devices,
+        int64_t dim) const override {
+      ++scatters;
+      return ProcessGroup::Scatter_(tensor, devices, dim);
+    }
+    std::shared_ptr<Tensor> Gather(
+        const std::vector<std::shared_ptr<Tensor>> &parts, Device destination,
+        int64_t dim) const override {
+      ++gathers;
+      return ProcessGroup::Gather(parts, destination, dim);
+    }
+    mutable int scatters = 0;
+    mutable int gathers = 0;
+  } group;
+  const std::vector<Device> devices{Device(Device::DeviceType::kCUDA, 0),
+                                    Device(Device::DeviceType::kCUDA, 1)};
+  core::DeviceGuard guard(devices.front());
+  const std::vector<float> values{1, 2, 3, 4};
+  auto whole =
+      std::make_shared<Tensor>(values.data(), std::vector<int64_t>{2, 2},
+                               DataType::kFLOAT32, devices.front());
+  auto scatter = std::make_shared<autograd::comm::Scatter>(devices, 0, &group);
+  auto gather =
+      std::make_shared<autograd::comm::Gather>(devices.front(), 0, &group);
+  auto parts = scatter->Apply({whole});
+  auto unequal = gather->Forward({whole, parts.at(1)}).at(0);
+  EXPECT_EQ(unequal->Dims(), (std::vector<int64_t>{3, 2}));
+  whole->set_requires_grad(true);
+  parts = scatter->Apply({whole});
+  auto result = gather->Apply(parts);
+  auto gradients = gather->Backward(result);
+  auto restored = scatter->Backward(gradients).at(0)->To(Device());
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  ASSERT_EQ(restored.Dims(), whole->Dims());
+  const auto *data = static_cast<const float *>(restored.DataPtr());
+  EXPECT_EQ(std::vector<float>(data, data + 4), values);
+  EXPECT_EQ(group.scatters, 3);
+  EXPECT_EQ(group.gathers, 3);
 #else
   GTEST_SKIP() << "Requires CUDA and NCCL";
 #endif
