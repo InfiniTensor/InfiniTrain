@@ -42,8 +42,10 @@ void Fill(std::shared_ptr<Tensor> tensor, Scalar scalar) {
       layout.sizes[axis] = 1;
     }
   }
-  const int threads_per_block = kFillThreads;
-  const int num_blocks = FillBlocks(num_tokens);
+  const bool parallel =
+      CanFillInParallel(layout.rank, layout.sizes, layout.strides);
+  const int threads_per_block = parallel ? kFillThreads : 1;
+  const int num_blocks = parallel ? FillBlocks(num_tokens) : 1;
   auto device = tensor->GetDevice();
   const auto &cuda_stream =
       dynamic_cast<infini_train::core::cuda::CudaStream *>(

@@ -105,5 +105,23 @@ TEST(CudaLaunch, FillGridBounds) {
   EXPECT_EQ(FillBlocks(65535 * 256 + 1), 65535);
   EXPECT_EQ(FillBlocks(size_t{1} << 40), 65535);
 }
+
+TEST(CudaLaunch, FillWriterSeparation) {
+  using kernels::cuda::CanFillInParallel;
+  const int64_t sizes[] = {2, 2};
+  const int64_t alias[] = {1, 1};
+  const int64_t transpose[] = {1, 2};
+  const int64_t collapsed[] = {1, 3};
+  const int64_t broadcast[] = {0, 2};
+  EXPECT_FALSE(CanFillInParallel(2, sizes, alias));
+  EXPECT_TRUE(CanFillInParallel(2, sizes, transpose));
+  EXPECT_TRUE(CanFillInParallel(2, collapsed, broadcast));
+  EXPECT_TRUE(CanFillInParallel(0, sizes, alias));
+  const int64_t volume[] = {2, 2, 2};
+  const int64_t combined[] = {2, 3, 5};
+  const int64_t gapped[] = {2, 3, 6};
+  EXPECT_FALSE(CanFillInParallel(3, volume, combined));
+  EXPECT_TRUE(CanFillInParallel(3, volume, gapped));
+}
 }  // namespace
 }  // namespace infini_train::test

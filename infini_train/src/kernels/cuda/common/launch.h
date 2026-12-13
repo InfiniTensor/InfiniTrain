@@ -1,9 +1,11 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <numeric>
 
 #include "glog/logging.h"
 
@@ -55,5 +57,25 @@ inline int FillBlocks(size_t count) {
   if (!count) return 0;
   return static_cast<int>(
       std::min<size_t>(1 + (count - 1) / kFillThreads, 65535));
+}
+
+template <size_t Capacity>
+bool CanFillInParallel(int rank, const int64_t (&sizes)[Capacity],
+                       const int64_t (&strides)[Capacity]) {
+  if (!rank) return true;
+  std::array<int, Capacity> order{};
+  std::iota(order.begin(), order.begin() + rank, 0);
+  std::sort(order.begin(), order.begin() + rank, [&](int left, int right) {
+    return strides[left] < strides[right];
+  });
+  size_t span = 1;
+  for (int index = 0; index < rank; ++index) {
+    const int axis = order[index];
+    if (sizes[axis] <= 1) continue;
+    const auto step = static_cast<size_t>(strides[axis]);
+    if (step < span) return false;
+    span += static_cast<size_t>(sizes[axis] - 1) * step;
+  }
+  return true;
 }
 }  // namespace infini_train::kernels::cuda

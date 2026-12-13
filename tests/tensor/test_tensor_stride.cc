@@ -205,6 +205,23 @@ TEST_P(TensorStrideTest, CudaCopyOverlap) {
   ExpectTensorFloatEqual(storage.Detach(), {1, 1, 2, 3, 4});
 }
 
+TEST_P(TensorStrideTest, CudaFillWriters) {
+  if (!GetDevice().IsCUDA()) GTEST_SKIP();
+  const float values[] = {-1, -1, -1, -1};
+  Tensor storage(values, {4}, DataType::kFLOAT32, GetDevice());
+  auto run = [&](const Shape &strides, int threads) {
+    kernels::cuda::last_fill = {};
+    storage.AsStrided({2, 2}, strides, 0)->Fill(7);
+    EXPECT_TRUE(kernels::cuda::last_fill.strided);
+    EXPECT_EQ(kernels::cuda::last_fill.blocks, 1);
+    EXPECT_EQ(kernels::cuda::last_fill.threads, threads);
+  };
+  run({1, 1}, 1);
+  ExpectTensorFloatEqual(storage.Detach(), {7, 7, 7, -1});
+  run({1, 2}, 256);
+  ExpectTensorFloatEqual(storage.Detach(), {7, 7, 7, 7});
+}
+
 TEST_P(TensorStrideTest, CudaFillGridStride) {
   if (GetDevice().type() != Device::DeviceType::kCUDA) GTEST_SKIP();
   constexpr int64_t count = 65535 * 256 + 1;
