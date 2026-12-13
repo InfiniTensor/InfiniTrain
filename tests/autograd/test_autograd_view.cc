@@ -6,6 +6,7 @@
 #include <initializer_list>
 #include <memory>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "gtest/gtest.h"
@@ -218,6 +219,72 @@ TEST_P(AutogradViewTest, AutocastWeightMutation) {
   Check(std::make_shared<Tensor>(enabled->To(DataType::kFLOAT32)),
         std::vector<float>(24, 3));
   EXPECT_TRUE(feedback.Summary().empty());
+}
+
+bool CacheEnabled(Device device) {
+  const char* setting = std::getenv("INFINI_TRAIN_AUTOCAST_CACHE");
+  return Dispatcher::Instance().HasStridedCopy(device.type()) &&
+         (!setting || std::string_view(setting) != "0");
+}
+
+void CheckDiscardedCast(Device device, bool move_result) {
+  const std::vector<float> weights{1, 2, 3, 4};
+  auto param = std::make_shared<Tensor>(weights.data(), Shape{4},
+                                        DataType::kFLOAT32, device);
+  param->set_requires_grad(true);
+  AutocastGuard guard(device.type(), DataType::kBFLOAT16);
+  auto cast = [&] { return AutocastTensor(param, DataType::kBFLOAT16); };
+  auto first = cast();
+  ASSERT_EQ(cast().get() == first.get(), CacheEnabled(device));
+  if (move_result) {
+    Tensor owned(std::move(*first));
+    EXPECT_EQ(owned.Dims(), param->Dims());
+  } else {
+    *first = Tensor{};
+  }
+  auto next = cast();
+  ASSERT_NE(next.get(), first.get());
+  EXPECT_EQ(cast().get() == next.get(), CacheEnabled(device));
+  Check(std::make_shared<Tensor>(next->To(DataType::kFLOAT32)), weights);
+}
+
+TEST_P(AutogradViewTest, ClearedCast) {
+  CheckDiscardedCast(GetDevice(), false);
+}
+
+TEST_P(AutogradViewTest, MovedCast) { CheckDiscardedCast(GetDevice(), true); }
+
+TEST_P(AutogradViewTest, MutatedCastIsNotReused) {
+  const std::vector<float> weights{1, 2, 3, 4};
+  AutocastGuard guard(GetDevice().type(), DataType::kBFLOAT16);
+  auto replacement =
+      std::make_shared<Tensor>(Shape{4}, DataType::kBFLOAT16, GetDevice());
+  replacement->Fill(9);
+  auto check = [&](const auto& mutate) {
+    auto param = std::make_shared<Tensor>(weights.data(), Shape{4},
+                                          DataType::kFLOAT32, GetDevice());
+    param->set_requires_grad(true);
+    auto first = AutocastTensor(param, DataType::kBFLOAT16);
+    ASSERT_EQ(first.get() == AutocastTensor(param, DataType::kBFLOAT16).get(),
+              CacheEnabled(GetDevice()));
+    mutate(first->Detach());
+    auto second = AutocastTensor(param, DataType::kBFLOAT16);
+    Check(param, weights);
+    EXPECT_NE(first.get(), second.get());
+    Check(std::make_shared<Tensor>(second->To(DataType::kFLOAT32)), weights);
+  };
+  check([](const Ptr& alias) { alias->Fill(9); });
+  check([&](const Ptr& alias) { alias->CopyFrom(*replacement); });
+  check([&](const Ptr& alias) {
+    Dispatcher::Instance()
+        .GetKernel({GetDevice().type(), "StridedCopyInto"})
+        .Call<void>(replacement, alias);
+  });
+  if (GetDevice().type() == Device::DeviceType::kCPU)
+    check([](const Ptr& alias) {
+      std::fill_n(static_cast<unsigned char*>(alias->DataPtr()),
+                  alias->SizeInBytes(), 0);
+    });
 }
 
 TEST_P(AutogradViewTest, SharedParameterOptimizers) {

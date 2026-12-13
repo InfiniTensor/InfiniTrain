@@ -12,6 +12,7 @@ struct CachedCast {
   std::shared_ptr<Tensor> storage_view;
   uint64_t version;
   std::shared_ptr<Tensor> cast;
+  std::shared_ptr<Tensor> cast_view;
 };
 thread_local std::unordered_map<const Tensor *, CachedCast> cache;
 }  // namespace
@@ -27,9 +28,11 @@ std::shared_ptr<Tensor> AutocastTensor(const std::shared_ptr<Tensor> &tensor,
   auto &entry = cache[tensor.get()];
   if (entry.source.lock().get() != tensor.get() ||
       !tensor->SharesStorage(*entry.storage_view) ||
-      entry.version != tensor->Version()) {
-    entry = {tensor, tensor->Detach(), tensor->Version(),
-             std::make_shared<Tensor>(tensor->To(dtype))};
+      entry.version != tensor->Version() || !entry.cast || !entry.cast_view ||
+      !entry.cast->SharesStorage(*entry.cast_view) ||
+      entry.cast->Version() != 0 || !entry.cast->CanCacheCast()) {
+    auto cast = std::make_shared<Tensor>(tensor->To(dtype));
+    entry = {tensor, tensor->Detach(), tensor->Version(), cast, cast->Detach()};
   }
   return entry.cast;
 }
