@@ -1,6 +1,7 @@
 #include "infini_train/include/autocast.h"
 
 #include <cstdlib>
+#include <vector>
 
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
@@ -15,22 +16,32 @@ struct CachedCast {
   std::shared_ptr<Tensor> cast_view;
 };
 thread_local std::unordered_map<const Tensor *, CachedCast> cache;
+
+bool SameView(const Tensor &value, const Tensor &snapshot) {
+  return value.SharesStorage(snapshot) && value.Dims() == snapshot.Dims() &&
+         value.StorageOffset() == snapshot.StorageOffset() &&
+         value.Strides() == snapshot.Strides();
+}
 }  // namespace
 
 std::shared_ptr<Tensor> AutocastTensor(const std::shared_ptr<Tensor> &tensor,
                                        DataType dtype) {
   const char *setting = std::getenv("INFINI_TRAIN_AUTOCAST_CACHE");
   if (dtype != DataType::kBFLOAT16 || tensor->Dtype() != DataType::kFLOAT32 ||
-      !tensor->is_leaf() || !tensor->requires_grad() ||
+      !tensor->is_leaf() || !tensor->requires_grad() || tensor->grad() ||
       !Dispatcher::Instance().HasStridedCopy(tensor->GetDevice().type()) ||
       !tensor->CanCacheCast() || (setting && std::string_view(setting) == "0"))
     return std::make_shared<Tensor>(tensor->To(dtype));
   auto &entry = cache[tensor.get()];
   if (entry.source.lock().get() != tensor.get() ||
-      !tensor->SharesStorage(*entry.storage_view) ||
+      !SameView(*tensor, *entry.storage_view) ||
       entry.version != tensor->Version() || !entry.cast || !entry.cast_view ||
-      !entry.cast->SharesStorage(*entry.cast_view) ||
-      entry.cast->Version() != 0 || !entry.cast->CanCacheCast()) {
+      !SameView(*entry.cast, *entry.cast_view) || entry.cast->Version() != 0 ||
+      !entry.cast->CanCacheCast() || entry.cast->grad() ||
+      !entry.cast->requires_grad() || !entry.cast->is_leaf() ||
+      entry.cast->grad_fn() ||
+      entry.cast->sequence_parallel() != tensor->sequence_parallel() ||
+      entry.cast->is_expert_parallel() != tensor->is_expert_parallel()) {
     auto cast = std::make_shared<Tensor>(tensor->To(dtype));
     entry = {tensor, tensor->Detach(), tensor->Version(), cast, cast->Detach()};
   }

@@ -304,6 +304,95 @@ TEST_P(AutogradViewTest, SharedParameterOptimizers) {
     Check(param, adam ? ref::Adam : ref::SGD);
   }
 }
+Ptr Converted(const Ptr& input, DataType dtype = DataType::kFLOAT32) {
+  return std::make_shared<Tensor>(input->To(dtype));
+}
+
+Ptr Samples(Device device, const std::vector<float>& values) {
+  return std::make_shared<Tensor>(values.data(),
+                                  Shape{static_cast<int64_t>(values.size())},
+                                  DataType::kFLOAT32, device);
+}
+
+TEST_P(AutogradViewTest, CacheSameStorageRebind) {
+  AutocastGuard guard(GetDevice().type(), DataType::kBFLOAT16);
+  auto base = Samples(GetDevice(), {1, 2, 3, 4, 5, 6});
+  auto input = base->AsStrided({2}, {1}, 0)->RequiresGrad();
+  auto first = AutocastTensor(input, DataType::kBFLOAT16);
+  *input = *base->AsStrided({2}, {2}, 1);
+  input->set_requires_grad(true);
+  auto second = AutocastTensor(input, DataType::kBFLOAT16);
+  EXPECT_NE(first.get(), second.get());
+  Check(Converted(second), {2, 4});
+}
+
+TEST_P(AutogradViewTest, CacheOutputRebind) {
+  AutocastGuard guard(GetDevice().type(), DataType::kBFLOAT16);
+  auto input = Samples(GetDevice(), {1, 2, 3, 4})
+                   ->AsStrided({2, 2}, {2, 1}, 0)
+                   ->RequiresGrad();
+  auto cast = [&] { return AutocastTensor(input, DataType::kBFLOAT16); };
+  auto first = cast();
+  ASSERT_EQ(cast().get() == first.get(), CacheEnabled(GetDevice()));
+  *first = *first->AsStrided({2, 2}, {1, 2}, 0);
+  first->set_requires_grad(true);
+  auto second = cast();
+  EXPECT_NE(first.get(), second.get());
+  Check(Converted(second), {1, 2, 3, 4});
+  Check(input, {1, 2, 3, 4});
+}
+
+TEST_P(AutogradViewTest, CacheGradientState) {
+  AutocastGuard guard(GetDevice().type(), DataType::kBFLOAT16);
+  auto input = Samples(GetDevice(), {1})->RequiresGrad();
+  auto cast = [&] { return AutocastTensor(input, DataType::kBFLOAT16); };
+  auto first = cast();
+  first->set_grad(Converted(Samples(GetDevice(), {7}), DataType::kBFLOAT16));
+  EXPECT_FALSE(cast()->grad());
+  first->set_grad(nullptr);
+  input->set_grad(Samples(GetDevice(), {3}));
+  auto second = cast();
+  ASSERT_TRUE(second->grad());
+  Check(Converted(second->grad()), {3});
+  second->grad()->Fill(7);
+  Check(Converted(cast()->grad()), {3});
+  input->grad()->Fill(5);
+  Check(Converted(cast()->grad()), {5});
+}
+
+TEST_P(AutogradViewTest, CacheMetadata) {
+  AutocastGuard guard(GetDevice().type(), DataType::kBFLOAT16);
+  auto input = Samples(GetDevice(), {1})->RequiresGrad();
+  auto cast = [&] { return AutocastTensor(input, DataType::kBFLOAT16); };
+  auto first = cast();
+  ASSERT_EQ(cast().get() == first.get(), CacheEnabled(GetDevice()));
+  input->set_sequence_parallel(true);
+  EXPECT_TRUE(cast()->sequence_parallel());
+  input->set_is_expert_parallel(true);
+  EXPECT_TRUE(cast()->is_expert_parallel());
+  auto second = cast();
+  *second = *second->Detach();
+  EXPECT_TRUE(cast()->requires_grad());
+  cast()->set_is_leaf(false);
+  EXPECT_TRUE(cast()->is_leaf());
+}
+
+TEST_P(AutogradViewTest, CacheMutableCastAlias) {
+  if (!GetDevice().IsCPU()) GTEST_SKIP();
+  AutocastGuard guard(GetDevice().type(), DataType::kBFLOAT16);
+  auto input = Samples(GetDevice(), {1, 2})->RequiresGrad();
+  auto first = AutocastTensor(input, DataType::kBFLOAT16);
+  *static_cast<uint16_t*>(first->Detach()->DataPtr()) = 0;
+  Check(Converted(AutocastTensor(input, DataType::kBFLOAT16)), {1, 2});
+}
+
+TEST_P(AutogradViewTest, ViewCastRoundTrip) {
+  auto input =
+      Samples(GetDevice(), {0, 1, 2, 3, 4})->AsStrided({2, 2}, {0, 2}, 1);
+  for (auto dtype : {DataType::kBFLOAT16, DataType::kFLOAT16})
+    Check(Converted(Converted(input, dtype)), {1, 3, 1, 3});
+}
+
 INFINI_TRAIN_REGISTER_TEST(AutogradViewTest);
 }  // namespace
 }  // namespace infini_train::test
