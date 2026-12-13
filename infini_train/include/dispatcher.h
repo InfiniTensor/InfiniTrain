@@ -29,10 +29,11 @@ namespace stride {
 using TensorPtr = std::shared_ptr<Tensor>;
 using TensorList = std::vector<TensorPtr>;
 
-const Tensor *FirstNonContiguous(const TensorPtr &tensor);
-const Tensor *FirstNonContiguous(const TensorList &tensors);
+const Tensor *FirstNonContiguous(const TensorPtr &tensor, size_t min_rank = 0);
+const Tensor *FirstNonContiguous(const TensorList &tensors,
+                                 size_t min_rank = 0);
 template <typename Arg>
-const Tensor *FirstNonContiguous(const Arg &) {
+const Tensor *FirstNonContiguous(const Arg &, size_t = 0) {
   return nullptr;
 }
 
@@ -124,7 +125,10 @@ class Dispatcher {
   RetT Call(const KeyT &key, const ArgsT &...args) const {
     const Tensor *first = nullptr;
     if (((first = stride::FirstNonContiguous(args)) || ...) &&
-        !StrideFeedback::Instance().IsStrideAware(key)) {
+        (!StrideFeedback::Instance().IsStrideAware(key) ||
+         (key.first == Device::DeviceType::kCUDA && !std::is_void_v<RetT> &&
+          key.second != "StridedCopy" &&
+          (stride::FirstNonContiguous(args, 9) || ...)))) {
       if constexpr (std::is_void_v<RetT>) {
         size_t index = 0;
         auto validate = [&](const auto &arg) {

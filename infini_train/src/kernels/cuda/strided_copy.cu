@@ -31,12 +31,16 @@ void StridedCopyInto(const std::shared_ptr<Tensor> &input,
   CHECK(input->Dims() == output->Dims() && input->Dtype() == output->Dtype() &&
         input->GetDevice() == output->GetDevice());
   const auto &dims = input->Dims();
-  CHECK_LE(dims.size(), 8) << "CUDA StridedCopy rank exceeds limit";
   const auto device = input->GetDevice();
   core::DeviceGuard guard(device);
   const size_t count = input->NumElements();
   if (!count) return;
   const auto source = stride::PrepareCopySource(input, output);
+  if (dims.size() > 8 && (!source->IsContiguous() || !output->IsContiguous())) {
+    for (int64_t index = 0; index < dims.front(); ++index)
+      StridedCopyInto(LeadingSlice(source, index), LeadingSlice(output, index));
+    return;
+  }
   StrideFeedback::Instance().RecordCopy(*source);
   auto layout = LayoutOf(source);
   auto stream = static_cast<core::cuda::CudaStream *>(

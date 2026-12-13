@@ -105,6 +105,31 @@ TEST_P(TensorStrideTest, CudaCopyOverlap) {
   ExpectTensorFloatEqual(storage.Detach(), {1, 1, 2, 3, 4});
 }
 
+TEST_P(TensorStrideTest, CudaHighRank) {
+  if (GetDevice().type() != Device::DeviceType::kCUDA) GTEST_SKIP();
+  const float values[] = {1, 2, 3, 4, 5};
+  Tensor storage(values, {5}, DataType::kFLOAT32, GetDevice());
+  auto view = storage.AsStrided({2, 1, 1, 1, 1, 1, 1, 1, 2},
+                                {1, 0, 0, 0, 0, 0, 0, 0, 2}, 1);
+  ExpectTensorFloatEqual(view->Contiguous(), {2, 4, 3, 5});
+  ExpectTensorFloatEqual(
+      std::make_shared<Tensor>(
+          view->To(DataType::kBFLOAT16).Detach()->To(DataType::kFLOAT32)),
+      {2, 4, 3, 5});
+  if (!view->UseViewPath()) return;
+  view->Fill(7);
+  ExpectTensorFloatEqual(storage.Detach(), {1, 7, 7, 7, 7});
+  Tensor source(values, view->Dims(), DataType::kFLOAT32, GetDevice());
+  Dispatcher::Instance()
+      .GetKernel({GetDevice().type(), "StridedCopyInto"})
+      .Call<void>(source.Detach(), view);
+  ExpectTensorFloatEqual(storage.Detach(), {1, 1, 3, 2, 4});
+  auto overlap = storage.AsStrided({1, 1, 1, 1, 1, 1, 1, 2, 2},
+                                   {0, 0, 0, 0, 0, 0, 0, 1, 1}, 1);
+  overlap->Fill(8);
+  ExpectTensorFloatEqual(storage.Detach(), {1, 8, 8, 8, 4});
+}
+
 template <class... Args>
 TensorPtr CallCpu(const char *name, const Args &...args) {
   return Dispatcher::Instance().Call<TensorPtr>(

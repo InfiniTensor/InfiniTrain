@@ -40,13 +40,15 @@ const KernelFunction &Dispatcher::GetKernel(const KeyT &key) const {
 }
 
 namespace stride {
-const Tensor *FirstNonContiguous(const TensorPtr &tensor) {
-  return tensor && !tensor->IsContiguous() ? tensor.get() : nullptr;
+const Tensor *FirstNonContiguous(const TensorPtr &tensor, size_t min_rank) {
+  return tensor && !tensor->IsContiguous() && tensor->Dims().size() >= min_rank
+             ? tensor.get()
+             : nullptr;
 }
 
-const Tensor *FirstNonContiguous(const TensorList &tensors) {
+const Tensor *FirstNonContiguous(const TensorList &tensors, size_t min_rank) {
   for (const auto &tensor : tensors) {
-    if (auto *first = FirstNonContiguous(tensor)) return first;
+    if (auto *first = FirstNonContiguous(tensor, min_rank)) return first;
   }
   return nullptr;
 }

@@ -25,6 +25,12 @@ __global__ void FillKernel(T *data, T value, size_t size,
 void Fill(std::shared_ptr<Tensor> tensor, Scalar scalar) {
   size_t num_tokens = tensor->NumElements();
   if (!num_tokens) return;
+  if (!tensor->IsContiguous() && tensor->Dims().size() > 8) {
+    const auto slices = tensor->Strides().front() ? tensor->Dims().front() : 1;
+    for (int64_t index = 0; index < slices; ++index)
+      Fill(LeadingSlice(tensor, index), scalar);
+    return;
+  }
   auto layout = LayoutOf(tensor);
   for (int axis = 0; axis < layout.rank; ++axis) {
     if (!layout.strides[axis]) {

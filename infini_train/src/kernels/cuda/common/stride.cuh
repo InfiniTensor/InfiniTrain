@@ -8,6 +8,15 @@
 #include "infini_train/include/tensor.h"
 
 namespace infini_train::kernels::cuda {
+inline std::shared_ptr<Tensor> LeadingSlice(
+    const std::shared_ptr<Tensor> &tensor, int64_t index) {
+  const auto &dims = tensor->Dims();
+  const auto &strides = tensor->Strides();
+  return tensor->AsStrided({dims.begin() + 1, dims.end()},
+                           {strides.begin() + 1, strides.end()},
+                           tensor->StorageOffset() + index * strides.front());
+}
+
 struct StrideLayout {
   int rank;
   int64_t sizes[8];
