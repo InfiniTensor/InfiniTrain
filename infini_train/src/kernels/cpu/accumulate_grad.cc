@@ -13,6 +13,7 @@
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/dtype_dispatch.h"
+#include "infini_train/include/optimizer.h"
 #include "infini_train/include/tensor.h"
 
 #include "infini_train/src/core/runtime/cpu/cpu_dispatch.h"
@@ -42,25 +43,38 @@ void AdamAccumulateGrad(const std::shared_ptr<Tensor> &grad,
                         const std::shared_ptr<Tensor> &m,
                         const std::shared_ptr<Tensor> &v, float learning_rate,
                         float beta1, float beta2, float eps, int64_t t) {
-  const float *grad_data = static_cast<const float *>(grad->DataPtr());
-  float *m_data = static_cast<float *>(m->DataPtr());
-  float *v_data = static_cast<float *>(v->DataPtr());
-  float *param_data = static_cast<float *>(param->DataPtr());
+  CHECK(grad->Dtype() == param->Dtype() &&
+        m->Dtype() == optimizers::AdamMomentType(param->Dtype()) &&
+        v->Dtype() == m->Dtype());
+  core::cpu::DispatchCpuFunc<INFINI_ALL_FLOATING_TYPES>(
+      param->Dtype(),
+      [&]<typename T>() {
+        using Acc = std::conditional_t<sizeof(T) < sizeof(float), float, T>;
+        const auto *grad_data = static_cast<const T *>(
+            static_cast<const Tensor &>(*grad).DataPtr());
+        auto *m_data = static_cast<Acc *>(m->DataPtr());
+        auto *v_data = static_cast<Acc *>(v->DataPtr());
+        auto *param_data = static_cast<T *>(param->DataPtr());
 
-  const float bias_correction_m = 1.0f - std::pow(beta1, t);
-  const float bias_correction_v = 1.0f - std::pow(beta2, t);
+        const float bias_correction_m = 1.0f - std::pow(beta1, t);
+        const float bias_correction_v = 1.0f - std::pow(beta2, t);
 
 #pragma omp parallel for
-  for (size_t idx = 0; idx < grad->NumElements(); ++idx) {
-    m_data[idx] = beta1 * m_data[idx] + (1 - beta1) * grad_data[idx];
-    v_data[idx] =
-        beta2 * v_data[idx] + (1 - beta2) * grad_data[idx] * grad_data[idx];
-
-    const float m_hat = m_data[idx] / bias_correction_m;
-    const float v_hat = v_data[idx] / bias_correction_v;
-
-    param_data[idx] -= learning_rate * m_hat / (std::sqrt(v_hat) + eps);
-  }
+        for (size_t idx = 0; idx < grad->NumElements(); ++idx) {
+          const Acc gradient = common::cpu::Cast<Acc>(grad_data[idx]);
+          const Acc moment = beta1 * m_data[idx] + (1 - beta1) * gradient;
+          const Acc variance =
+              beta2 * v_data[idx] + (1 - beta2) * gradient * gradient;
+          m_data[idx] = moment;
+          v_data[idx] = variance;
+          const Acc m_hat = moment / bias_correction_m;
+          const Acc v_hat = variance / bias_correction_v;
+          param_data[idx] = common::cpu::Cast<T>(
+              common::cpu::Cast<Acc>(param_data[idx]) -
+              learning_rate * m_hat / (std::sqrt(v_hat) + eps));
+        }
+      },
+      "CPU AdamAccumulateGrad");
 }
 
 }  // namespace infini_train::kernels::cpu

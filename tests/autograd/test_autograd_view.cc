@@ -5,7 +5,9 @@
 #include <cstdlib>
 #include <initializer_list>
 #include <memory>
+#include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -435,6 +437,83 @@ TEST_P(AutogradViewTest, ViewSGD) {
     param->set_grad(Converted(Samples(GetDevice(), {2, 4}), dtype));
     optimizers::SGD(std::vector<Ptr>{param}, 0.5f).Step();
     Check(Converted(base), {-1, 3, -1, 6, -1});
+  }
+}
+
+TEST_P(AutogradViewTest, ViewAdam) {
+  for (auto dtype :
+       {DataType::kFLOAT32, DataType::kBFLOAT16, DataType::kFLOAT16}) {
+    auto base = Converted(Samples(GetDevice(), {-1, 4, -1, 8, -1}), dtype);
+    auto param = base->AsStrided({2}, {2}, 1);
+    param->set_grad(Converted(Samples(GetDevice(), {2, -4}), dtype));
+    optimizers::Adam(std::vector<Ptr>{param}, 0.5f, 0.f, 0.f, 1e-8f).Step();
+    Check(Converted(base), {-1, 3.5, -1, 8.5, -1});
+  }
+}
+
+TEST_P(AutogradViewTest, AdamMomentsAndResume) {
+  for (auto dtype :
+       {DataType::kFLOAT16, DataType::kBFLOAT16, DataType::kFLOAT32}) {
+    for (bool view : {false, true}) {
+      for (float scale : {16384.f, 1.f / 1024.f}) {
+        auto base = Converted(Samples(GetDevice(), {-1, 4, -1, 8, -1}), dtype);
+        auto param = view ? base->AsStrided({2}, {2}, 1)
+                          : Converted(Samples(GetDevice(), {4, 8}), dtype);
+        constexpr float beta1 = .9f, beta2 = .999f;
+        optimizers::Adam optimizer(std::vector<Ptr>{param}, .5f, beta1, beta2,
+                                   1e-8f);
+        param->set_grad(
+            Converted(Samples(GetDevice(), {scale, -scale}), dtype));
+        optimizer.Step();
+        auto saved = optimizer.StateDict();
+        auto resumed_param =
+            Converted(Samples(GetDevice(), {3.5f, 8.5f}), dtype);
+        optimizers::Adam resumed(NamedParameterList{{"0", resumed_param}}, .5f,
+                                 beta1, beta2, 1e-8f);
+        resumed.LoadStateDict(saved);
+        auto check_state = [&](const optimizers::Adam& adam, float first,
+                               float second) {
+          const auto state = adam.StateDict();
+          EXPECT_EQ(state.at("adam.m.0")->Dtype(), DataType::kFLOAT32);
+          EXPECT_EQ(state.at("adam.v.0")->Dtype(), DataType::kFLOAT32);
+          Check(Converted(state.at("adam.m.0")), {first, -first});
+          auto variance = Converted(state.at("adam.v.0"))->To(Device());
+          const auto* data = static_cast<const float*>(variance.DataPtr());
+          for (int index = 0; index < 2; ++index)
+            EXPECT_NEAR(data[index], second, second * 1e-5f);
+        };
+        const float moment = (1 - beta1) * scale;
+        const float variance = (1 - beta2) * scale * scale;
+        check_state(optimizer, moment, variance);
+        check_state(resumed, moment, variance);
+        auto grad =
+            Converted(Samples(GetDevice(), {scale / 2, -scale / 2}), dtype);
+        param->set_grad(grad);
+        resumed_param->set_grad(grad);
+        optimizer.Step();
+        resumed.Step();
+        const float next_moment = (beta1 + .5f) * moment;
+        const float next_variance = (beta2 + .25f) * variance;
+        check_state(optimizer, next_moment, next_variance);
+        check_state(resumed, next_moment, next_variance);
+        const float delta =
+            .5f * (next_moment / (1 - beta1 * beta1)) /
+            (std::sqrt(next_variance / (1 - beta2 * beta2)) + 1e-8f);
+        auto expected = Converted(
+            Samples(GetDevice(), {3.5f - delta, 8.5f + delta}), dtype);
+        auto host = Converted(expected)->To(Device());
+        const auto* data = static_cast<const float*>(host.DataPtr());
+        Check(Converted(param), {data[0], data[1]});
+        Check(Converted(resumed_param), {data[0], data[1]});
+        if (view) Check(Converted(base), {-1, data[0], -1, data[1], -1});
+        saved["adam.m.0"] = Converted(Samples(GetDevice(), {1, 2}), dtype);
+        saved["adam.v.0"] = Converted(Samples(GetDevice(), {3, 4}), dtype);
+        resumed.LoadStateDict(saved);
+        EXPECT_EQ(resumed.StateDict().at("adam.v.0")->Dtype(),
+                  DataType::kFLOAT32);
+        Check(Converted(resumed.StateDict().at("adam.v.0")), {3, 4});
+      }
+    }
   }
 }
 

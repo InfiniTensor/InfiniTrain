@@ -122,10 +122,11 @@ Adam::Adam(const std::vector<std::shared_ptr<Tensor>> &params,
       beta2_(beta2),
       eps_(eps) {
   for (const auto &param : params_) {
-    m_.emplace_back(std::make_shared<Tensor>(param->Dims(), param->Dtype(),
-                                             param->GetDevice()));
-    v_.emplace_back(std::make_shared<Tensor>(param->Dims(), param->Dtype(),
-                                             param->GetDevice()));
+    const auto dtype = AdamMomentType(param->Dtype());
+    m_.emplace_back(
+        std::make_shared<Tensor>(param->Dims(), dtype, param->GetDevice()));
+    v_.emplace_back(
+        std::make_shared<Tensor>(param->Dims(), dtype, param->GetDevice()));
     m_.back()->Fill(0.0);
     v_.back()->Fill(0.0);
   }
@@ -139,10 +140,11 @@ Adam::Adam(const NamedParameterList &named_params, float learning_rate,
       beta2_(beta2),
       eps_(eps) {
   for (const auto &[name, param] : named_params) {
-    m_.emplace_back(std::make_shared<Tensor>(param->Dims(), param->Dtype(),
-                                             param->GetDevice()));
-    v_.emplace_back(std::make_shared<Tensor>(param->Dims(), param->Dtype(),
-                                             param->GetDevice()));
+    const auto dtype = AdamMomentType(param->Dtype());
+    m_.emplace_back(
+        std::make_shared<Tensor>(param->Dims(), dtype, param->GetDevice()));
+    v_.emplace_back(
+        std::make_shared<Tensor>(param->Dims(), dtype, param->GetDevice()));
     m_.back()->Fill(0.0);
     v_.back()->Fill(0.0);
   }
@@ -215,8 +217,18 @@ void Adam::LoadStateDict(
     const auto v_key = std::string(kAdamSecondMomentPrefix) + suffix;
     CHECK(state_dict.contains(m_key)) << "Missing optimizer state: " << m_key;
     CHECK(state_dict.contains(v_key)) << "Missing optimizer state: " << v_key;
-    m_[i]->CopyFrom(state_dict.at(m_key));
-    v_[i]->CopyFrom(state_dict.at(v_key));
+    auto restore = [&](const std::shared_ptr<Tensor> &dest,
+                       const std::string &key) {
+      const auto &saved = state_dict.at(key);
+      if (saved->Dtype() == params_[i]->Dtype() &&
+          saved->Dtype() != dest->Dtype()) {
+        dest->CopyFrom(saved->To(dest->Dtype()));
+      } else {
+        dest->CopyFrom(saved);
+      }
+    };
+    restore(m_[i], m_key);
+    restore(v_[i], v_key);
   }
 
   const std::string step_key(kAdamStepKey);
