@@ -243,6 +243,9 @@ TEST(CpuStridedMatmul, RejectInvalidArguments) {
   const auto grad = make({2, 1, 3});
   const auto bad_grad = make({2, 1, 2});
   const auto bf16 = make(grad->Dims(), DataType::kBFLOAT16);
+  EXPECT_DEATH(CallCpu("MatmulForward", make(left->Dims(), DataType::kINT32),
+                       make(right->Dims(), DataType::kINT32)),
+               "Dtype");
   const auto bad_left = make(left->Dims(), DataType::kBFLOAT16);
   const auto bad_right = make(right->Dims(), DataType::kBFLOAT16);
   EXPECT_DEATH(CallCpu("MatmulForward", bad_left, right), "Dtype");
@@ -272,31 +275,36 @@ TEST(CpuStridedMatmul, RejectInvalidArguments) {
 }
 
 TEST(CpuStridedMatmul, EmptyBatchAndContractions) {
-  auto make = [](Shape dims) {
-    auto tensor = std::make_shared<Tensor>(dims, DataType::kFLOAT32);
-    tensor->Fill(1);
-    return tensor;
-  };
-  auto check = [](const Shape &dims, float value, const char *name,
-                  const auto &...args) {
-    auto result = CallCpu(name, args...);
-    ASSERT_EQ(result->Dims(), dims);
-    for (size_t index = 0; index < result->NumElements(); ++index)
-      EXPECT_EQ(static_cast<const float *>(result->DataPtr())[index], value);
-  };
-  for (int batch : {0, 2})
-    for (int rows : {0, 1, 3})
-      for (int inner : {0, 1, 3})
-        for (int cols : {0, 1, 3}) {
-          auto left = make({batch, rows, inner});
-          auto right = make({batch, inner, cols});
-          auto grad = make({batch, rows, cols});
-          check(grad->Dims(), inner, "MatmulForward", left, right);
-          check(left->Dims(), cols, "MatmulBackwardInput", right, grad,
-                left->Dims());
-          check(right->Dims(), rows, "MatmulBackwardOther", left, grad,
-                right->Dims());
-        }
+  for (auto dtype :
+       {DataType::kFLOAT32, DataType::kFLOAT16, DataType::kBFLOAT16}) {
+    auto make = [dtype](Shape dims) {
+      auto tensor = std::make_shared<Tensor>(dims, dtype);
+      tensor->Fill(1);
+      return tensor;
+    };
+    auto check = [dtype](const Shape &dims, float value, const char *name,
+                         const auto &...args) {
+      auto result = CallCpu(name, args...);
+      ASSERT_EQ(result->Dims(), dims);
+      ASSERT_EQ(result->Dtype(), dtype);
+      const auto values = result->To(DataType::kFLOAT32);
+      for (size_t index = 0; index < result->NumElements(); ++index)
+        EXPECT_EQ(static_cast<const float *>(values.DataPtr())[index], value);
+    };
+    for (int batch : {0, 2})
+      for (int rows : {0, 1, 3})
+        for (int inner : {0, 1, 3})
+          for (int cols : {0, 1, 3}) {
+            auto left = make({batch, rows, inner});
+            auto right = make({batch, inner, cols});
+            auto grad = make({batch, rows, cols});
+            check(grad->Dims(), inner, "MatmulForward", left, right);
+            check(left->Dims(), cols, "MatmulBackwardInput", right, grad,
+                  left->Dims());
+            check(right->Dims(), rows, "MatmulBackwardOther", left, grad,
+                  right->Dims());
+          }
+  }
 }
 
 TEST(CpuStridedMatmul, ForwardAndBothGradients) {

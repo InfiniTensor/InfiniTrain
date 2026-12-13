@@ -517,6 +517,27 @@ TEST_P(AutogradViewTest, AdamMomentsAndResume) {
   }
 }
 
+TEST_P(AutogradViewTest, ReducedMatmul) {
+  if (!GetDevice().IsCPU()) GTEST_SKIP();
+  for (auto dtype : {DataType::kBFLOAT16, DataType::kFLOAT16}) {
+    auto lhs =
+        Converted(Samples(GetDevice(), {4096, 0, 1, 0, -4096, 0, 0, 0, 0, 0}),
+                  dtype)
+            ->AsStrided({1, 3}, {6, 2}, 0)
+            ->RequiresGrad();
+    auto rhs = Converted(Samples(GetDevice(), {1, 1, 1, 0, 0, 0}), dtype)
+                   ->AsStrided({3, 1}, {1, 1}, 0)
+                   ->RequiresGrad();
+    auto result = lhs->Matmul(rhs);
+    ASSERT_EQ(result->Dtype(), dtype);
+    Check(Converted(result), {1});
+    result->Backward(Converted(Samples(GetDevice(), {1}), dtype)
+                         ->AsStrided({1, 1}, {1, 1}, 0));
+    Check(Converted(lhs->grad()), {1, 1, 1});
+    Check(Converted(rhs->grad()), {4096, 1, -4096});
+  }
+}
+
 TEST_P(AutogradViewTest, ReducedLeafAdd) {
   for (auto dtype : {DataType::kBFLOAT16, DataType::kFLOAT16}) {
     auto leaf = Converted(Samples(GetDevice(), {0, 0}), dtype)->RequiresGrad();
