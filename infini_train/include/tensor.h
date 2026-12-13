@@ -15,6 +15,8 @@
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/scalar.h"
+#include "infini_train/include/storage.h"
+#include "infini_train/include/tensor_impl.h"
 
 namespace infini_train {
 namespace autograd {
@@ -37,23 +39,6 @@ struct PrintOptions {
   static PrintOptions &Get();
 };
 }  // namespace
-
-class TensorBuffer {
- public:
-  TensorBuffer(Device device, size_t size);
-  ~TensorBuffer();
-
-  void *DataPtr();
-  const void *DataPtr() const;
-
-  Device GetDevice() const;
-  size_t Size() const;
-
- private:
-  Device device_;
-  size_t size_ = 0;
-  void *data_ = nullptr;
-};
 
 class Tensor : public std::enable_shared_from_this<Tensor> {
  public:
@@ -81,8 +66,17 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   size_t SizeInBytes() const;
 
   const std::vector<int64_t> &Dims() const;
+  const std::vector<int64_t> &Strides() const;
+  int64_t StorageOffset() const;
+  const std::shared_ptr<StorageImpl> &Storage() const;
   size_t NumElements() const;
   DataType Dtype() const;
+  bool IsNonOverlappingAndDense() const;
+
+  static std::shared_ptr<Tensor> MakeView(const Tensor &base,
+                                          int64_t storage_offset,
+                                          std::vector<int64_t> sizes,
+                                          std::vector<int64_t> strides);
 
   void set_sequence_parallel(bool enabled);
   bool sequence_parallel() const;
@@ -153,10 +147,6 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
 
   std::shared_ptr<Tensor> View(const std::vector<int64_t> &dims);
   std::shared_ptr<Tensor> Contiguous();
-  // FIXME: Currently returns true unconditionally. Requires stride tracking in
-  // the Tensor class before this can be implemented correctly. The guard in
-  // elementwise.cu ensures non-contiguous tensors fall back to the broadcast
-  // path until this is resolved.
   bool IsContiguous() const;
   std::shared_ptr<Tensor> Flatten(int64_t start = 0, int64_t end = -1);
   std::shared_ptr<Tensor> Squeeze(int64_t dim);
@@ -243,11 +233,9 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
                               std::optional<bool> sci_mode = std::nullopt);
 
  private:
-  std::shared_ptr<TensorBuffer> buffer_;
-  size_t offset_ = 0;
-  std::vector<int64_t> dims_;
-  size_t num_elements_ = 0;
-  DataType dtype_;
+  explicit Tensor(TensorImpl impl);
+
+  TensorImpl impl_;
 
   // autograd related
  public:

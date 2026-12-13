@@ -1,10 +1,18 @@
 #include "infini_train/include/autograd/transform.h"
 
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+
 #include "glog/logging.h"
 
+#include "infini_train/include/core/runtime/device_guard.h"
+#include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/storage.h"
 #include "infini_train/include/tensor.h"
+#include "infini_train/include/tensor_impl.h"
 
 namespace infini_train::autograd {
 std::vector<std::shared_ptr<Tensor>> Tril::Forward(
@@ -214,6 +222,77 @@ std::vector<std::shared_ptr<Tensor>> Slice::Backward(
   auto device = input->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
       {device, "SliceBackward"}, grad_output, input, starts_, ends_, steps_)};
+}
+
+Contiguous::Contiguous() : Function(kType) {}
+
+std::vector<std::shared_ptr<Tensor>> Contiguous::Forward(
+    const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
+  CHECK_EQ(input_tensors.size(), 1);
+  const auto &input = input_tensors[0];
+  if (input->IsContiguous()) {
+    return {Tensor::MakeView(*input, input->StorageOffset(), input->Dims(),
+                             input->Strides())};
+  }
+
+  const Device device = input->GetDevice();
+  if (Dispatcher::Instance().HasKernel({device.type(), "Contiguous"})) {
+    return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+        {device.type(), "Contiguous"}, input)};
+  }
+
+  // Fallback for non-CUDA backends (e.g. PrivateUse1) without a native
+  // Contiguous kernel: copy touched storage span to CPU, run CPU Contiguous,
+  // and upload the materialized contiguous buffer back to the target device.
+  const size_t num_elements = input->NumElements();
+  auto output =
+      std::make_shared<Tensor>(input->Dims(), input->Dtype(), device);
+  if (num_elements == 0) {
+    return {output};
+  }
+
+  const size_t elem_size = kDataTypeToSize.at(input->Dtype());
+  const auto &sizes = input->Dims();
+  const auto &strides = input->Strides();
+  int64_t max_elem = input->StorageOffset();
+  for (size_t i = 0; i < sizes.size(); ++i) {
+    if (sizes[i] > 1) {
+      max_elem += (sizes[i] - 1) * strides[i];
+    }
+  }
+  const size_t span_elems =
+      static_cast<size_t>(max_elem - input->StorageOffset() + 1);
+  const size_t span_bytes = span_elems * elem_size;
+
+  auto host_span = std::make_shared<Tensor>(
+      std::vector<int64_t>{static_cast<int64_t>(span_elems)}, input->Dtype(),
+      Device());
+  {
+    core::DeviceGuard guard(device);
+    auto *guard_impl = core::GetDeviceGuardImpl(device.type());
+    guard_impl->MemcpyAsync(host_span->DataPtr(), input->DataPtr(), span_bytes,
+                            core::MemcpyKind::kD2H,
+                            guard_impl->GetStream(device));
+    guard_impl->SynchronizeDevice(device);
+  }
+
+  auto host_view = Tensor::MakeView(*host_span, 0, sizes, strides);
+  auto host_contig = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+      {Device::DeviceType::kCPU, "Contiguous"}, host_view);
+  {
+    core::DeviceGuard guard(device);
+    auto *guard_impl = core::GetDeviceGuardImpl(device.type());
+    guard_impl->MemcpyAsync(output->DataPtr(), host_contig->DataPtr(),
+                            output->SizeInBytes(), core::MemcpyKind::kH2D,
+                            guard_impl->GetStream(device));
+  }
+  return {output};
+}
+
+std::vector<std::shared_ptr<Tensor>> Contiguous::Backward(
+    const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
+  CHECK_EQ(grad_outputs.size(), 1);
+  return {grad_outputs[0]};
 }
 
 }  // namespace infini_train::autograd
