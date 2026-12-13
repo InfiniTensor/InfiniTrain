@@ -115,6 +115,13 @@ if(USE_CUDA)
   file(GLOB_RECURSE CUDA_KERNELS ${PROJECT_SOURCE_DIR}/infini_train/src/*.cu)
 
   add_library(infini_train_cuda_kernels STATIC ${CUDA_KERNELS})
+  option(INFINI_TRAIN_EXPERIMENTAL_SMALL_DENSE_CAST "Use the small dense BF16 cast kernel" OFF)
+  if(INFINI_TRAIN_EXPERIMENTAL_SMALL_DENSE_CAST)
+    add_compile_definitions(INFINI_TRAIN_EXPERIMENTAL_SMALL_DENSE_CAST=1)
+  endif()
+  if(BUILD_TEST)
+    target_compile_definitions(infini_train_cuda_kernels PRIVATE INFINI_TRAIN_TEST_CUDA_LAUNCH=1)
+  endif()
   set_target_properties(infini_train_cuda_kernels PROPERTIES CUDA_ARCHITECTURES "75;80;90")
 
   target_link_libraries(infini_train_cuda_kernels

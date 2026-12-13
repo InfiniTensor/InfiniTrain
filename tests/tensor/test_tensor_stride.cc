@@ -18,6 +18,7 @@
 #include "infini_train/include/autograd/accumulate.h"
 #include "infini_train/include/autograd/comm.h"
 #include "infini_train/include/autograd/grad_mode.h"
+#include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
@@ -29,6 +30,7 @@
 #include "infini_train/include/stride_feedback.h"
 #include "infini_train/include/tensor.h"
 
+#include "infini_train/src/kernels/cuda/common/launch_trace.h"
 #include "tests/common/test_utils.h"
 
 namespace infini_train::test {
@@ -613,6 +615,69 @@ TEST_P(TensorStrideTest, CudaOperandLayouts) {
   auto call = [&](const char *kernel, const auto &...args) {
     return dispatcher.Call<TensorPtr>({device.type(), kernel}, args...);
   };
+  std::vector<float> samples(16386);
+  for (size_t index = 0; index < samples.size(); ++index) {
+    samples[index] = (static_cast<int>(index % 521) - 260) * 0.00390625f;
+  }
+  samples[1] = -0.0f;
+  samples[2] = 1.00390625f;
+  samples[3] = 1.01171875f;
+  samples[4] = std::numeric_limits<float>::infinity();
+  samples[5] = -std::numeric_limits<float>::infinity();
+  samples[6] = std::numeric_limits<float>::quiet_NaN();
+  samples[7] = std::numeric_limits<float>::denorm_min();
+  Tensor cast_storage(samples.data(), {16386}, DataType::kFLOAT32, device);
+  using kernels::cuda::CastPath;
+  using kernels::cuda::last_cast;
+  auto cast_prefix = [&](int64_t count) {
+    last_cast = CastPath::kNone;
+    auto result = call("Cast", cast_storage.AsStrided({count}, {1}, 1),
+                       DataType::kBFLOAT16);
+#if defined(INFINI_TRAIN_EXPERIMENTAL_SMALL_DENSE_CAST) && \
+    INFINI_TRAIN_EXPERIMENTAL_SMALL_DENSE_CAST
+    EXPECT_EQ(last_cast,
+              count <= 16384 ? CastPath::kSmallDense : CastPath::kGeneric);
+#else
+    EXPECT_EQ(last_cast, CastPath::kGeneric);
+#endif
+    auto host = result->To(Device());
+    core::GetDeviceGuardImpl(device.type())->SynchronizeDevice(device);
+    return host;
+  };
+  const auto reference = cast_prefix(16385);
+  last_cast = CastPath::kNone;
+  auto broadcast = cast_storage.AsStrided({16384}, {0}, 1);
+  auto strided_cast = dispatcher.GetKernel({device.type(), "Cast"})
+                          .Call<TensorPtr>(broadcast, DataType::kBFLOAT16);
+  EXPECT_EQ(last_cast, CastPath::kGeneric);
+  EXPECT_EQ(strided_cast->NumElements(), 16384);
+  ASSERT_EQ(reference.SizeInBytes(), 16385 * 2);
+  for (int64_t count : {1, 255, 256, 257, 16383, 16384}) {
+    SCOPED_TRACE(count);
+    const auto actual = cast_prefix(count);
+    ASSERT_EQ(actual.SizeInBytes(), static_cast<size_t>(count) * 2);
+    EXPECT_EQ(std::memcmp(actual.DataPtr(), reference.DataPtr(),
+                          actual.SizeInBytes()),
+              0);
+  }
+  EXPECT_EQ(
+      call("Cast", cast_storage.AsStrided({0}, {1}, 0), DataType::kBFLOAT16)
+          ->NumElements(),
+      0);
+  for (const auto &strides : {Shape{0, 1}, Shape{1, 2}}) {
+    auto operand = view({2, 3}, strides);
+    auto reduced = call("Cast", operand, DataType::kBFLOAT16);
+    auto restored = call("Cast", reduced, DataType::kFLOAT32)->To(Device());
+    core::GetDeviceGuardImpl(device.type())->SynchronizeDevice(device);
+    ASSERT_EQ(restored.Dims(), operand->Dims());
+    const auto *data = static_cast<const float *>(restored.DataPtr());
+    for (int row = 0; row < 2; ++row) {
+      for (int col = 0; col < 3; ++col) {
+        EXPECT_EQ(data[3 * row + col],
+                  values[1 + row * strides[0] + col * strides[1]]);
+      }
+    }
+  }
   check("fill column slice", [&] {
     Tensor storage(values.data(), {96}, DataType::kFLOAT32, device);
     auto slice = storage.AsStrided({2, 3}, {5, 1}, 1);
