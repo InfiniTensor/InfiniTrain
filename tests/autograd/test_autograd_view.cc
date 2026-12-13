@@ -11,6 +11,7 @@
 #include "gtest/gtest.h"
 
 #include "infini_train/include/autocast.h"
+#include "infini_train/include/autograd/loss.h"
 #include "infini_train/include/autograd/reduction.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
@@ -80,6 +81,54 @@ TEST_P(AutogradViewTest, StridedSumBackward) {
     EXPECT_EQ(grad->SharesStorage(*seed), input->UseViewPath());
     CheckDenseReference(grad, dense_sum->Backward({seed}).front());
   }
+}
+
+TEST_P(AutogradViewTest, StridedCrossEntropy) {
+  auto input = Parameter(GetDevice())->AsStrided({2, 3, 3}, {12, 1, 4}, 1);
+  input->set_requires_grad(true);
+  const std::vector<int64_t> classes{0, 2, 1, 2, 0, 1};
+  auto host = std::make_shared<Tensor>(Shape{6}, DataType::kINT64);
+  std::copy(classes.begin(), classes.end(),
+            static_cast<int64_t*>(host->DataPtr()));
+  auto labels = std::make_shared<Tensor>(host->To(GetDevice()));
+  auto view_ce = std::make_shared<autograd::CrossEntropy>();
+  auto dense_ce = std::make_shared<autograd::CrossEntropy>();
+  auto loss = view_ce->Apply({input, labels}).front();
+  CheckDenseReference(loss,
+                      dense_ce->Apply({input->Contiguous(), labels}).front());
+  auto seed =
+      std::make_shared<Tensor>(Shape{}, DataType::kFLOAT32, GetDevice());
+  seed->Fill(0.75f);
+  auto& feedback = StrideFeedback::Instance();
+  const auto before = feedback.Copies();
+  auto actual = view_ce->Backward({seed}).front();
+  const bool cuda_view =
+      GetDevice().type() == Device::DeviceType::kCUDA && input->UseViewPath();
+  if (cuda_view) EXPECT_EQ(feedback.Copies(), before);
+  auto expected = dense_ce->Backward({seed}).front();
+  CheckDenseReference(actual, expected);
+  if (GetDevice().type() != Device::DeviceType::kCUDA) return;
+  auto padded = std::make_shared<Tensor>(Shape{12}, DataType::kINT64);
+  auto* entries = static_cast<int64_t*>(padded->DataPtr());
+  for (size_t index = 0; index < classes.size(); ++index) {
+    entries[2 * index] = classes[index];
+    entries[2 * index + 1] = -1;
+  }
+  auto sparse = padded->To(GetDevice()).AsStrided({6}, {2}, 0);
+  auto backward = [&](const Ptr& logits, const Ptr& targets) {
+    return Dispatcher::Instance().Call<Ptr>(
+        {GetDevice().type(), "CrossEntropyBackward"}, logits, targets, seed);
+  };
+  const auto start = feedback.Copies();
+  auto from_sparse = backward(input, sparse);
+  if (cuda_view) EXPECT_EQ(feedback.Copies(), start + 1);
+  CheckDenseReference(from_sparse, expected);
+  auto mixed = Parameter(GetDevice())
+                   ->To(DataType::kBFLOAT16)
+                   .AsStrided({2, 3, 3}, {12, 1, 4}, 1);
+  auto converted =
+      std::make_shared<Tensor>(mixed->Contiguous()->To(DataType::kFLOAT32));
+  CheckDenseReference(backward(mixed, labels), backward(converted, labels));
 }
 
 TEST_P(AutogradViewTest, ChainAndExpand) {

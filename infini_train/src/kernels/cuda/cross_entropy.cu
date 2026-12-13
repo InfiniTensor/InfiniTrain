@@ -14,6 +14,7 @@
 
 #include "infini_train/src/core/runtime/cuda/cuda_dispatch.h"
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
+#include "infini_train/src/kernels/cuda/common/stride.cuh"
 
 namespace infini_train::kernels::cuda {
 namespace {
@@ -144,7 +145,8 @@ __global__ void CrossEntropyBackwardKernel(
     const InputType *__restrict__ input_ptr,
     InputType *__restrict__ input_grad_ptr,
     const TargetType *__restrict__ target_ptr,
-    const InputType *__restrict__ output_grad_ptr, int bs, int num_classes) {
+    const InputType *__restrict__ output_grad_ptr, int bs, int num_classes,
+    StrideLayout layout, size_t class_stride) {
   __shared__ struct {
     float max_logit;
     float sum_exp;
@@ -159,7 +161,8 @@ __global__ void CrossEntropyBackwardKernel(
     return;
   }
 
-  const size_t idx_base = idx * num_classes;
+  const size_t idx_base = static_cast<size_t>(idx) * num_classes;
+  const auto *row = input_ptr + layout.Offset(idx_base);
 
   if (tid == 0) {
     shared.target_class = static_cast<int>(target_ptr[idx]);
@@ -170,7 +173,7 @@ __global__ void CrossEntropyBackwardKernel(
   float thread_max = kNegativeInfinity;
   for (int i = tid; i < num_classes; i += BLOCK_SIZE) {
     thread_max =
-        fmaxf(thread_max, common::cuda::Cast<float>(input_ptr[idx_base + i]));
+        fmaxf(thread_max, common::cuda::Cast<float>(row[i * class_stride]));
   }
   const float block_max = cub::BlockReduce<float, BLOCK_SIZE>(shared.reduce)
                               .Reduce(thread_max, CubMaxOp());
@@ -182,7 +185,7 @@ __global__ void CrossEntropyBackwardKernel(
   // calculate the sum
   float thread_sum = 0.0f;
   for (int i = tid; i < num_classes; i += BLOCK_SIZE) {
-    thread_sum += expf(common::cuda::Cast<float>(input_ptr[idx_base + i]) -
+    thread_sum += expf(common::cuda::Cast<float>(row[i * class_stride]) -
                        shared.max_logit);
   }
 
@@ -199,9 +202,9 @@ __global__ void CrossEntropyBackwardKernel(
   const int target = shared.target_class;
 
   for (int i = tid; i < num_classes; i += BLOCK_SIZE) {
-    const int global_idx = idx_base + i;
+    const size_t global_idx = idx_base + i;
     const float exp_val = expf(
-        common::cuda::Cast<float>(input_ptr[global_idx]) - shared.max_logit);
+        common::cuda::Cast<float>(row[i * class_stride]) - shared.max_logit);
     input_grad_ptr[global_idx] = common::cuda::Cast<InputType>(
         (exp_val * scale - (i == target)) * inv_bs *
         common::cuda::Cast<float>(output_grad_ptr[0]));
@@ -217,7 +220,14 @@ std::shared_ptr<Tensor> CrossEntropyBackward(
                                  std::multiplies<int64_t>{});
   const int num_classes = *input_dims.rbegin();
 
-  auto input_casted = std::make_shared<Tensor>(input->To(grad_output->Dtype()));
+  auto input_casted =
+      input->Dtype() == grad_output->Dtype()
+          ? input
+          : std::make_shared<Tensor>(input->To(grad_output->Dtype()));
+  if (input_dims.size() > 8) input_casted = stride::Prepare(input_casted);
+  const auto layout = LayoutOf(input_casted);
+  const auto class_stride = input_casted->Strides().back();
+  const auto labels = stride::Prepare(target);
 
   CHECK_EQ(grad_output->Dims().size(), 0);
   auto grad_input = std::make_shared<Tensor>(
@@ -242,7 +252,7 @@ std::shared_ptr<Tensor> CrossEntropyBackward(
         const Tinput *output_grad_ptr =
             static_cast<const Tinput *>(grad_output->DataPtr());
         const Ttarget *target_ptr =
-            static_cast<const Ttarget *>(target->DataPtr());
+            static_cast<const Ttarget *>(labels->DataPtr());
         const Tinput *input_ptr =
             static_cast<const Tinput *>(input_casted->DataPtr());
         Tinput *input_grad_ptr = static_cast<Tinput *>(grad_input->DataPtr());
@@ -250,7 +260,7 @@ std::shared_ptr<Tensor> CrossEntropyBackward(
         CrossEntropyBackwardKernel<threads_per_block, Ttarget, Tinput>
             <<<num_blocks, threads_per_block, 0, cuda_stream>>>(
                 input_ptr, input_grad_ptr, target_ptr, output_grad_ptr, bs,
-                num_classes);
+                num_classes, layout, class_stride);
       },
       "CUDA CrossEntropyBackward");
 
@@ -264,5 +274,7 @@ std::shared_ptr<Tensor> CrossEntropyBackward(
 
 REGISTER_CUDA_CROSS_ENTROPY_KERNEL(CrossEntropyForward)
 REGISTER_CUDA_CROSS_ENTROPY_KERNEL(CrossEntropyBackward)
+REGISTER_STRIDE_AWARE(infini_train::Device::DeviceType::kCUDA,
+                      CrossEntropyBackward)
 
 #undef REGISTER_CUDA_CROSS_ENTROPY_KERNEL
