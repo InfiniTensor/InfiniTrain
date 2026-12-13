@@ -1,3 +1,4 @@
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
@@ -93,6 +94,16 @@ TEST(CudaLaunch, CrossEntropyBounds) {
   EXPECT_DEATH(check({2, 0}, 2), "classes");
   EXPECT_DEATH(check({2, 4}, 1), "target");
   EXPECT_DEATH(check({2, 4}, 3), "target");
+}
+
+TEST(CudaLaunch, FillGridBounds) {
+  using kernels::cuda::FillBlocks;
+  EXPECT_EQ(FillBlocks(0), 0);
+  EXPECT_EQ(FillBlocks(1), 1);
+  EXPECT_EQ(FillBlocks(256), 1);
+  EXPECT_EQ(FillBlocks(257), 2);
+  EXPECT_EQ(FillBlocks(65535 * 256 + 1), 65535);
+  EXPECT_EQ(FillBlocks(size_t{1} << 40), 65535);
 }
 }  // namespace
 }  // namespace infini_train::test

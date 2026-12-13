@@ -205,6 +205,36 @@ TEST_P(TensorStrideTest, CudaCopyOverlap) {
   ExpectTensorFloatEqual(storage.Detach(), {1, 1, 2, 3, 4});
 }
 
+TEST_P(TensorStrideTest, CudaFillGridStride) {
+  if (GetDevice().type() != Device::DeviceType::kCUDA) GTEST_SKIP();
+  constexpr int64_t count = 65535 * 256 + 1;
+  Tensor initial({count}, DataType::kUINT8);
+  std::memset(initial.DataPtr(), 0, count);
+  auto tensor = initial.To(GetDevice());
+  tensor.Detach()->Fill(37);
+  EXPECT_EQ(kernels::cuda::last_fill.blocks, 65535);
+  EXPECT_EQ(kernels::cuda::last_fill.threads, 256);
+  EXPECT_FALSE(kernels::cuda::last_fill.strided);
+  const auto result = tensor.To(Device());
+  const auto *bytes = static_cast<const uint8_t *>(result.DataPtr());
+  EXPECT_TRUE(std::all_of(bytes, bytes + count,
+                          [](uint8_t value) { return value == 37; }));
+  Tensor padded({2 * count}, DataType::kUINT8);
+  std::memset(padded.DataPtr(), 91, 2 * count);
+  auto backing = padded.To(GetDevice());
+  kernels::cuda::last_fill = {};
+  backing.AsStrided({count}, {2}, 1)->Fill(7);
+  EXPECT_EQ(kernels::cuda::last_fill.blocks, 65535);
+  EXPECT_EQ(kernels::cuda::last_fill.threads, 256);
+  EXPECT_TRUE(kernels::cuda::last_fill.strided);
+  const auto host = backing.To(Device());
+  const auto *data = static_cast<const uint8_t *>(host.DataPtr());
+  for (int64_t index = 0; index < count; ++index) {
+    if (data[2 * index] != 91 || data[2 * index + 1] != 7)
+      FAIL() << "Unexpected pair at " << index;
+  }
+}
+
 TEST_P(TensorStrideTest, CudaHighRank) {
   if (GetDevice().type() != Device::DeviceType::kCUDA) GTEST_SKIP();
   const float values[] = {1, 2, 3, 4, 5};

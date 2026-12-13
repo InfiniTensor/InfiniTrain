@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -46,5 +47,13 @@ inline CrossEntropyShape CheckedCrossEntropyShape(
   CHECK_LE(rows, static_cast<size_t>(std::numeric_limits<int>::max()));
   CHECK_EQ(target.NumElements(), rows);
   return {static_cast<int>(rows), static_cast<int>(classes)};
+}
+
+inline constexpr int kFillThreads = 256;
+
+inline int FillBlocks(size_t count) {
+  if (!count) return 0;
+  return static_cast<int>(
+      std::min<size_t>(1 + (count - 1) / kFillThreads, 65535));
 }
 }  // namespace infini_train::kernels::cuda

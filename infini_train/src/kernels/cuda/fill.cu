@@ -8,6 +8,10 @@
 
 #include "infini_train/src/core/runtime/cuda/cuda_dispatch.h"
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
+#include "infini_train/src/kernels/cuda/common/launch.h"
+#ifdef INFINI_TRAIN_TEST_CUDA_LAUNCH
+#include "infini_train/src/kernels/cuda/common/launch_trace.h"
+#endif
 #include "infini_train/src/kernels/cuda/common/stride.cuh"
 
 namespace infini_train::kernels::cuda {
@@ -15,8 +19,8 @@ namespace infini_train::kernels::cuda {
 template <bool strided, typename T>
 __global__ void FillKernel(T *data, T value, size_t size,
                            StrideLayout layout = {}) {
-  size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
-  if (idx < size) {
+  for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       idx < size; idx += static_cast<size_t>(gridDim.x) * blockDim.x) {
     data[strided ? layout.Offset(idx) : idx] = value;
   }
 }
@@ -38,9 +42,8 @@ void Fill(std::shared_ptr<Tensor> tensor, Scalar scalar) {
       layout.sizes[axis] = 1;
     }
   }
-  const int threads_per_block = 256;
-  const int num_blocks =
-      (num_tokens + threads_per_block - 1) / threads_per_block;
+  const int threads_per_block = kFillThreads;
+  const int num_blocks = FillBlocks(num_tokens);
   auto device = tensor->GetDevice();
   const auto &cuda_stream =
       dynamic_cast<infini_train::core::cuda::CudaStream *>(
@@ -52,6 +55,9 @@ void Fill(std::shared_ptr<Tensor> tensor, Scalar scalar) {
       tensor->Dtype(),
       [=]<typename T>() {
         const T casted_value = scalar.to<T>();
+#ifdef INFINI_TRAIN_TEST_CUDA_LAUNCH
+        last_fill = {num_blocks, threads_per_block, layout.rank != 0};
+#endif
         if (layout.rank) {
           FillKernel<true><<<num_blocks, threads_per_block, 0, cuda_stream>>>(
               static_cast<T *>(tensor->DataPtr()), casted_value, num_tokens,
