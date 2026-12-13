@@ -93,8 +93,12 @@ void SGD::Step() {
     }
     auto device = param->GetDevice();
     core::DeviceGuard guard(device);
-    Dispatcher::Instance().Call<void>({device.type(), "AccumulateGrad"},
-                                      param->grad(), -learning_rate_, param);
+    auto target = stride::Prepare(param);
+    Dispatcher::Instance().Call<void>(
+        {device.type(), "AccumulateGrad"},
+        stride::PrepareCopySource(param->grad(), target), -learning_rate_,
+        target);
+    stride::WriteBack(target, param);
   }
 }
 
@@ -159,9 +163,12 @@ void Adam::Step() {
 
     auto device = param->GetDevice();
     core::DeviceGuard guard(device);
+    auto target = stride::Prepare(param);
     Dispatcher::Instance().Call<void>({device.type(), "AdamAccumulateGrad"},
-                                      grad, param, m, v, learning_rate_, beta1_,
+                                      stride::PrepareCopySource(grad, target),
+                                      target, m, v, learning_rate_, beta1_,
                                       beta2_, eps_, t_);
+    stride::WriteBack(target, param);
   }
 }
 

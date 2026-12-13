@@ -174,7 +174,7 @@ TEST_P(RandomStrideTest, NegativeStepRejected) {
   }
 }
 
-TEST_P(RandomStrideTest, DISABLED_NonContiguousGradDestination) {
+TEST_P(RandomStrideTest, NonContiguousGradDestination) {
   auto leaf = Make(GetDevice(), {2}, {1, 2});
   leaf->set_requires_grad(true);
   auto bucket = Make(GetDevice(), {5}, {-1, 0, -1, 0, -1});

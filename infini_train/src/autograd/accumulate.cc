@@ -2,7 +2,6 @@
 
 #include <ostream>
 #include <string>
-#include <unordered_map>
 
 #include "glog/logging.h"
 
@@ -27,22 +26,21 @@ std::vector<std::shared_ptr<Tensor>> AccumulateGrad::Forward(
 std::vector<std::shared_ptr<Tensor>> AccumulateGrad::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
   CHECK_EQ(grad_outputs.size(), 1);
-  const auto &grad_output = grad_outputs[0];
+  const auto &incoming = grad_outputs[0];
 
   auto device = tensor_->GetDevice();
   core::DeviceGuard guard(device);
 
-  if (grad_output) {
-    if (grad_output->Dtype() != tensor_->Dtype()) {
-      LOG(WARNING) << "AccumulateGrad: grad dtype ("
-                   << kDataTypeToDesc.at(grad_output->Dtype())
-                   << ") does not match parameter dtype ("
-                   << kDataTypeToDesc.at(tensor_->Dtype())
-                   << "). This indicates a dtype mismatch in the autograd "
-                      "graph (e.g. autocast "
-                      "running before autograd). The grad is not cast and will "
-                      "be used as-is.";
+  if (incoming) {
+    CHECK(incoming->Dims() == tensor_->Dims());
+    std::shared_ptr<Tensor> converted;
+    if (incoming->Dtype() != tensor_->Dtype()) {
+      CHECK(IsFloatingPointDType(incoming->Dtype()) &&
+            IsFloatingPointDType(tensor_->Dtype()));
+      converted =
+          std::make_shared<Tensor>(incoming->Detach()->To(tensor_->Dtype()));
     }
+    const auto &grad_output = converted ? converted : incoming;
 
     const bool overwrite = tensor_->ConsumeGradOverwriteFlag();
     auto pre_hook = tensor_->pre_accumulate_grad_hook();
@@ -62,10 +60,14 @@ std::vector<std::shared_ptr<Tensor>> AccumulateGrad::Backward(
         // update See notes in
         // `infini_train::nn::parallel::Reducer::PrepareForBackward()`
         // NOTE(zbl): must copy, cannot change grad buffer address
-        grad->CopyFrom(grad_output);
+        stride::WriteBack(grad_output, grad);
       } else {
-        Dispatcher::Instance().Call<void>({device.type(), "AccumulateGrad"},
-                                          grad_output, learning_rate_, grad);
+        auto target = stride::Prepare(grad);
+        Dispatcher::Instance().Call<void>(
+            {device.type(), "AccumulateGrad"},
+            stride::PrepareCopySource(grad_output, target), learning_rate_,
+            target);
+        stride::WriteBack(target, grad);
       }
     } else if (grad_output.use_count() == 1 &&
                grad_output->HasUniqueStorage() && grad_output->IsContiguous()) {

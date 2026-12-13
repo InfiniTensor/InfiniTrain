@@ -12,6 +12,7 @@
 #include "gtest/gtest.h"
 
 #include "infini_train/include/autocast.h"
+#include "infini_train/include/autograd/accumulate.h"
 #include "infini_train/include/autograd/loss.h"
 #include "infini_train/include/autograd/reduction.h"
 #include "infini_train/include/datatype.h"
@@ -391,6 +392,64 @@ TEST_P(AutogradViewTest, ViewCastRoundTrip) {
       Samples(GetDevice(), {0, 1, 2, 3, 4})->AsStrided({2, 2}, {0, 2}, 1);
   for (auto dtype : {DataType::kBFLOAT16, DataType::kFLOAT16})
     Check(Converted(Converted(input, dtype)), {1, 3, 1, 3});
+}
+
+TEST_P(AutogradViewTest, DenseLeafGradientContract) {
+  auto leaf = Samples(GetDevice(), {0, 0})->RequiresGrad();
+  auto dense = Samples(GetDevice(), {1, 2});
+  leaf->grad_accumulator()->Backward({dense});
+  Check(leaf->grad(), {1, 2});
+  auto wrong_shape = dense->AsStrided({1, 2}, {2, 1}, 0);
+  if (GetDevice().IsCPU()) {
+    EXPECT_DEATH(leaf->grad_accumulator()->Backward({wrong_shape}), "Dims");
+  }
+  auto mixed = Converted(Samples(GetDevice(), {3, 4}), DataType::kFLOAT16);
+  leaf->grad_accumulator()->Backward({mixed});
+  ASSERT_EQ(leaf->grad()->Dtype(), DataType::kFLOAT32);
+  Check(leaf->grad(), {4, 6});
+}
+
+TEST_P(AutogradViewTest, MixedLeafWriteback) {
+  for (auto dtype : {DataType::kBFLOAT16, DataType::kFLOAT16}) {
+    auto leaf = Samples(GetDevice(), {0, 0})->RequiresGrad();
+    auto upstream = Converted(Samples(GetDevice(), {0, 3, 0, 4}), dtype)
+                        ->AsStrided({2}, {2}, 1);
+    leaf->grad_accumulator()->Backward({upstream});
+    ASSERT_EQ(leaf->grad()->Dtype(), DataType::kFLOAT32);
+    Check(leaf->grad(), {3, 4});
+    auto bucket = Samples(GetDevice(), {-1, 1, -1, 2, -1});
+    leaf->set_grad(bucket->AsStrided({2}, {2}, 1));
+    leaf->grad_accumulator()->Backward({upstream});
+    Check(bucket, {-1, 4, -1, 6, -1});
+    leaf->MarkGradOverwriteOnNextAccum();
+    leaf->grad_accumulator()->Backward({upstream});
+    Check(bucket, {-1, 3, -1, 4, -1});
+  }
+}
+
+TEST_P(AutogradViewTest, ViewSGD) {
+  for (auto dtype :
+       {DataType::kFLOAT32, DataType::kBFLOAT16, DataType::kFLOAT16}) {
+    auto base = Converted(Samples(GetDevice(), {-1, 4, -1, 8, -1}), dtype);
+    auto param = base->AsStrided({2}, {2}, 1);
+    param->set_grad(Converted(Samples(GetDevice(), {2, 4}), dtype));
+    optimizers::SGD(std::vector<Ptr>{param}, 0.5f).Step();
+    Check(Converted(base), {-1, 3, -1, 6, -1});
+  }
+}
+
+TEST_P(AutogradViewTest, ReducedLeafAdd) {
+  for (auto dtype : {DataType::kBFLOAT16, DataType::kFLOAT16}) {
+    auto leaf = Converted(Samples(GetDevice(), {0, 0}), dtype)->RequiresGrad();
+    auto bucket = Converted(Samples(GetDevice(), {1, 2, 7, 8}), dtype);
+    leaf->set_grad(bucket->AsStrided({2}, {1}, 0));
+    auto upstream = Converted(Samples(GetDevice(), {3, 4, 0, 0}), dtype)
+                        ->AsStrided({2}, {1}, 0);
+    leaf->grad_accumulator()->Backward({upstream});
+    Check(Converted(bucket), {4, 6, 7, 8});
+    leaf->grad_accumulator()->Backward({Samples(GetDevice(), {1, 2})});
+    Check(Converted(bucket), {5, 8, 7, 8});
+  }
 }
 
 INFINI_TRAIN_REGISTER_TEST(AutogradViewTest);

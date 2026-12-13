@@ -43,6 +43,7 @@ TensorPtr PrepareNormRows(const char *name, const TensorPtr &tensor,
                           int64_t &row_stride);
 TensorPtr Copy(const Tensor &tensor);
 TensorPtr PrepareCopySource(const TensorPtr &input, const TensorPtr &output);
+void WriteBack(const TensorPtr &value, const TensorPtr &destination);
 TensorPtr MaterializeInKernel(const std::string &name, const TensorPtr &tensor,
                               const std::string &reason);
 TensorPtr Prepare(const TensorPtr &tensor);

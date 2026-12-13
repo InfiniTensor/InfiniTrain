@@ -161,6 +161,17 @@ TensorPtr PrepareCopySource(const TensorPtr &input, const TensorPtr &output) {
   return input->SharesStorage(*output) ? Copy(*input) : input;
 }
 
+void WriteBack(const TensorPtr &value, const TensorPtr &destination) {
+  if (value.get() == destination.get()) return;
+  if (destination->IsContiguous()) {
+    destination->CopyFrom(value);
+    return;
+  }
+  Dispatcher::Instance()
+      .GetKernel({destination->GetDevice().type(), "StridedCopyInto"})
+      .Call<void>(value, destination);
+}
+
 TensorPtr Prepare(const TensorPtr &tensor) {
   return FirstNonContiguous(tensor) ? Copy(*tensor) : tensor;
 }
