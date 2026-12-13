@@ -101,6 +101,7 @@ Tensor::Tensor(const Tensor &tensor, size_t offset,
   if (!num_elements_ && !tensor.num_elements_ && !offset) {
     empty_storage_offset_ = tensor.empty_storage_offset_;
   } else {
+    CHECK_EQ(offset_ % kDataTypeToSize.at(dtype_), 0);
     CHECK_LE(tensor.offset_, buffer_->Size());
     CHECK_LE(offset, buffer_->Size() - tensor.offset_);
     CHECK_LE(SizeInBytes(), buffer_->Size() - offset_);
@@ -127,6 +128,7 @@ Tensor::Tensor(const float *data, const std::vector<int64_t> &dims,
 void Tensor::SetData(const Tensor &tensor, size_t offset, bool preserve_data) {
   CHECK(tensor.GetDevice() == GetDevice());
   CHECK(tensor.Dtype() == Dtype());
+  CHECK_EQ(offset % kDataTypeToSize.at(dtype_), 0);
   CHECK(tensor.IsContiguous());
   CHECK_LE(tensor.offset_, tensor.buffer_->Size());
   CHECK_LE(offset, tensor.buffer_->Size() - tensor.offset_);
@@ -743,12 +745,16 @@ std::shared_ptr<Tensor> Tensor::Flatten(int64_t start, int64_t end) {
   CHECK(start_dim >= 0 && end_dim >= start_dim && end_dim < ndim);
 
   std::vector<int64_t> new_shape;
-  int64_t flatten_size = 1;
+  int64_t flatten_size =
+      std::find(dims_.begin() + start_dim, dims_.begin() + end_dim + 1, 0) ==
+              dims_.begin() + end_dim + 1
+          ? 1
+          : 0;
   for (int64_t i = 0; i < ndim; ++i) {
     if (i < start_dim || i > end_dim) {
       new_shape.push_back(dims_[i]);
     } else {
-      flatten_size *= dims_[i];
+      CHECK(!__builtin_mul_overflow(flatten_size, dims_[i], &flatten_size));
       if (i == end_dim) {
         new_shape.push_back(flatten_size);
       }

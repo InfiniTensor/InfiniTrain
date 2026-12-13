@@ -36,6 +36,20 @@ using TensorPtr = std::shared_ptr<Tensor>;
 
 class TensorStrideTest : public InfiniTrainTest {};
 
+TEST_P(TensorStrideTest, RejectMisalignedStorage) {
+  Tensor storage({4}, DataType::kFLOAT32, GetDevice());
+  Tensor destination({1}, DataType::kFLOAT32, GetDevice());
+  EXPECT_DEATH(Tensor(storage, 1, {1}), "offset_");
+  EXPECT_DEATH(destination.SetData(storage, 1), "offset");
+}
+
+TEST_P(TensorStrideTest, EmptyFlattenOverflow) {
+  auto input = std::make_shared<Tensor>(Shape{int64_t{1} << 62, 4, 0},
+                                        DataType::kFLOAT32, GetDevice());
+  EXPECT_DEATH(input->Flatten(0, 1), "overflow");
+  EXPECT_EQ(input->Flatten()->Dims(), Shape{0});
+}
+
 TEST_P(TensorStrideTest, StridedWriteSafety) {
   const float values[] = {1, 2, 3, 4, 5};
   Tensor storage(values, {5}, DataType::kFLOAT32, GetDevice());
