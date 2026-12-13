@@ -285,6 +285,10 @@ endif()
 
 # Tools
 if(PROJECT_IS_TOP_LEVEL)
+if(NOT USE_CUDA)
+  add_executable(gpt2_cpu_parity EXCLUDE_FROM_ALL tools/gpt2_cpu_parity.cc)
+  link_infini_train_exe(gpt2_cpu_parity)
+endif()
 add_subdirectory(tools/infini_run)
 set_target_properties(infini_run PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
 endif()
