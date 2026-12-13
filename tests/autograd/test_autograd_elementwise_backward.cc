@@ -47,6 +47,38 @@ void ExpectExpGradient(const std::shared_ptr<Tensor> &actual,
 class AutogradElementwiseBackwardTest
     : public infini_train::test::InfiniTrainTest {};
 
+TEST_P(AutogradElementwiseBackwardTest, UnusedComparisonDoesNotBlockGradient) {
+  auto weight = std::make_shared<Tensor>(std::vector<int64_t>{2},
+                                         DataType::kFLOAT32, GetDevice(), true);
+  weight->Fill(1.0f);
+  weight->Equals(weight);
+  weight->Sum(0)->Backward();
+  test::ExpectTensorFloatEqual(weight->grad(), {1.0f, 1.0f});
+}
+
+TEST_P(AutogradElementwiseBackwardTest, MasksAreNonDifferentiable) {
+  auto weight = std::make_shared<Tensor>(std::vector<int64_t>{2},
+                                         DataType::kFLOAT32, GetDevice(), true);
+  weight->Fill(1.0f);
+  auto check = [](const char *name, const std::shared_ptr<Tensor> &mask) {
+    SCOPED_TRACE(name);
+    EXPECT_FALSE(mask->requires_grad());
+    EXPECT_FALSE(mask->grad_fn());
+  };
+  check("Equals", weight->Equals(weight));
+  check("EqualsScalar", weight->Equals(1.0f));
+  check("Lt", weight->Lt(weight));
+  check("LtScalar", weight->Lt(1.0f));
+  check("Le", weight->Le(weight));
+  check("LeScalar", weight->Le(1.0f));
+  check("Gt", weight->Gt(weight));
+  check("GtScalar", weight->Gt(1.0f));
+  check("Ge", weight->Ge(weight));
+  check("GeScalar", weight->Ge(1.0f));
+  check("And", weight->And(weight));
+  check("Or", weight->Or(weight));
+}
+
 TEST_P(AutogradElementwiseBackwardTest, SwiGLUForwardBackward) {
   const std::vector<int64_t> input_dims{2, 6};
   const std::vector<float> input_values{-1.0f, 0.5f,  2.0f, -2.0f, 0.0f,  1.5f,

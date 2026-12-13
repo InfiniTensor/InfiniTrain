@@ -149,11 +149,19 @@ class Log : public Function {
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 };
 
-class Equals : public Function {
+class MaskFunction : public Function {
+ public:
+  using Function::Function;
+  void SetupContext(
+      const std::vector<std::shared_ptr<Tensor>> &input_tensors,
+      const std::vector<std::shared_ptr<Tensor>> &output_tensors) final;
+};
+
+class Equals : public MaskFunction {
  public:
   static constexpr char kType[] = "EqualsFunction";
 
-  explicit Equals() : Function(kType) {}
+  explicit Equals() : MaskFunction(kType) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
@@ -161,11 +169,11 @@ class Equals : public Function {
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 };
 
-class EqualsScalar : public Function {
+class EqualsScalar : public MaskFunction {
  public:
   static constexpr char kType[] = "EqualsScalarFunction";
 
-  explicit EqualsScalar(float scalar) : Function(kType), scalar_(scalar) {}
+  explicit EqualsScalar(float scalar) : MaskFunction(kType), scalar_(scalar) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
@@ -176,11 +184,11 @@ class EqualsScalar : public Function {
   const float scalar_ = 0.0f;
 };
 
-class Lt : public Function {
+class Lt : public MaskFunction {
  public:
   static constexpr char kType[] = "LtFunction";
 
-  explicit Lt() : Function(kType) {}
+  explicit Lt() : MaskFunction(kType) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
@@ -188,11 +196,11 @@ class Lt : public Function {
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 };
 
-class LtScalar : public Function {
+class LtScalar : public MaskFunction {
  public:
   static constexpr char kType[] = "LtScalarFunction";
 
-  explicit LtScalar(float scalar) : Function(kType), scalar_(scalar) {}
+  explicit LtScalar(float scalar) : MaskFunction(kType), scalar_(scalar) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
@@ -203,11 +211,11 @@ class LtScalar : public Function {
   const float scalar_ = 0.0f;
 };
 
-class Le : public Function {
+class Le : public MaskFunction {
  public:
   static constexpr char kType[] = "LeFunction";
 
-  explicit Le() : Function(kType) {}
+  explicit Le() : MaskFunction(kType) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
@@ -215,11 +223,11 @@ class Le : public Function {
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 };
 
-class LeScalar : public Function {
+class LeScalar : public MaskFunction {
  public:
   static constexpr char kType[] = "LeScalarFunction";
 
-  explicit LeScalar(float scalar) : Function(kType), scalar_(scalar) {}
+  explicit LeScalar(float scalar) : MaskFunction(kType), scalar_(scalar) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
@@ -230,11 +238,11 @@ class LeScalar : public Function {
   const float scalar_ = 0.0f;
 };
 
-class Gt : public Function {
+class Gt : public MaskFunction {
  public:
   static constexpr char kType[] = "GtFunction";
 
-  explicit Gt() : Function(kType) {}
+  explicit Gt() : MaskFunction(kType) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
@@ -242,11 +250,11 @@ class Gt : public Function {
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 };
 
-class GtScalar : public Function {
+class GtScalar : public MaskFunction {
  public:
   static constexpr char kType[] = "GtScalarFunction";
 
-  explicit GtScalar(float scalar) : Function(kType), scalar_(scalar) {}
+  explicit GtScalar(float scalar) : MaskFunction(kType), scalar_(scalar) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
@@ -257,11 +265,11 @@ class GtScalar : public Function {
   const float scalar_ = 0.0f;
 };
 
-class Ge : public Function {
+class Ge : public MaskFunction {
  public:
   static constexpr char kType[] = "GeFunction";
 
-  explicit Ge() : Function(kType) {}
+  explicit Ge() : MaskFunction(kType) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
@@ -269,11 +277,11 @@ class Ge : public Function {
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 };
 
-class GeScalar : public Function {
+class GeScalar : public MaskFunction {
  public:
   static constexpr char kType[] = "GeScalarFunction";
 
-  explicit GeScalar(float scalar) : Function(kType), scalar_(scalar) {}
+  explicit GeScalar(float scalar) : MaskFunction(kType), scalar_(scalar) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
@@ -284,11 +292,11 @@ class GeScalar : public Function {
   const float scalar_ = 0.0f;
 };
 
-class And : public Function {
+class And : public MaskFunction {
  public:
   static constexpr char kType[] = "AndFunction";
 
-  explicit And() : Function(kType) {}
+  explicit And() : MaskFunction(kType) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
@@ -296,11 +304,11 @@ class And : public Function {
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 };
 
-class Or : public Function {
+class Or : public MaskFunction {
  public:
   static constexpr char kType[] = "OrFunction";
 
-  explicit Or() : Function(kType) {}
+  explicit Or() : MaskFunction(kType) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
