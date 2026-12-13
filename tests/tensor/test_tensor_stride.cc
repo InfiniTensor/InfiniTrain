@@ -36,6 +36,119 @@ using TensorPtr = std::shared_ptr<Tensor>;
 
 class TensorStrideTest : public InfiniTrainTest {};
 
+template <class... Args>
+TensorPtr CallCpu(const char *name, const Args &...args) {
+  return Dispatcher::Instance().Call<TensorPtr>(
+      {Device::DeviceType::kCPU, name}, args...);
+}
+
+TEST(CpuStridedMatmul, RejectInvalidArguments) {
+  auto make = [](Shape dims, DataType dtype = DataType::kFLOAT32) {
+    return std::make_shared<Tensor>(dims, dtype);
+  };
+  const auto left = make({2, 1, 2});
+  const auto right = make({2, 2, 3});
+  const auto grad = make({2, 1, 3});
+  const auto bad_grad = make({2, 1, 2});
+  const auto bf16 = make(grad->Dims(), DataType::kBFLOAT16);
+  const auto bad_left = make(left->Dims(), DataType::kBFLOAT16);
+  const auto bad_right = make(right->Dims(), DataType::kBFLOAT16);
+  EXPECT_DEATH(CallCpu("MatmulForward", bad_left, right), "Dtype");
+  EXPECT_DEATH(CallCpu("MatmulForward", left, bad_right), "Dtype");
+  EXPECT_DEATH(CallCpu("MatmulBackwardInput", bad_right, grad, left->Dims()),
+               "Dtype");
+  EXPECT_DEATH(CallCpu("MatmulBackwardOther", bad_left, grad, right->Dims()),
+               "Dtype");
+  EXPECT_DEATH(CallCpu("MatmulBackwardInput", right, bf16, left->Dims()),
+               "Dtype");
+  EXPECT_DEATH(CallCpu("MatmulBackwardOther", left, bf16, right->Dims()),
+               "Dtype");
+  EXPECT_DEATH(CallCpu("MatmulBackwardInput", right, bad_grad, left->Dims()),
+               "other_dims");
+  EXPECT_DEATH(CallCpu("MatmulBackwardOther", left, bad_grad, right->Dims()),
+               "other_dims");
+  for (const Shape &invalid :
+       {Shape{2}, Shape{1, 1, 2}, Shape{2, 2, 2}, Shape{2, 1, 3}}) {
+    EXPECT_DEATH(CallCpu("MatmulBackwardInput", right, grad, invalid),
+                 "input_dims");
+  }
+  for (const Shape &invalid :
+       {Shape{3}, Shape{1, 2, 3}, Shape{2, 1, 3}, Shape{2, 2, 2}}) {
+    EXPECT_DEATH(CallCpu("MatmulBackwardOther", left, grad, invalid),
+                 "other_dims");
+  }
+}
+
+TEST(CpuStridedMatmul, EmptyBatchAndContractions) {
+  auto make = [](Shape dims) {
+    auto tensor = std::make_shared<Tensor>(dims, DataType::kFLOAT32);
+    tensor->Fill(1);
+    return tensor;
+  };
+  auto check = [](const Shape &dims, float value, const char *name,
+                  const auto &...args) {
+    auto result = CallCpu(name, args...);
+    ASSERT_EQ(result->Dims(), dims);
+    for (size_t index = 0; index < result->NumElements(); ++index)
+      EXPECT_EQ(static_cast<const float *>(result->DataPtr())[index], value);
+  };
+  for (int batch : {0, 2})
+    for (int rows : {0, 1, 3})
+      for (int inner : {0, 1, 3})
+        for (int cols : {0, 1, 3}) {
+          auto left = make({batch, rows, inner});
+          auto right = make({batch, inner, cols});
+          auto grad = make({batch, rows, cols});
+          check(grad->Dims(), inner, "MatmulForward", left, right);
+          check(left->Dims(), cols, "MatmulBackwardInput", right, grad,
+                left->Dims());
+          check(right->Dims(), rows, "MatmulBackwardOther", left, grad,
+                right->Dims());
+        }
+}
+
+TEST(CpuStridedMatmul, ForwardAndBothGradients) {
+  std::vector<float> values(512);
+  for (int index = 0; index < 512; ++index)
+    values[index] = (index % 37 - 18) / 11.0f;
+  Tensor storage(values.data(), {512}, DataType::kFLOAT32);
+  auto view = [&](const Shape &dims, const Shape &strides) {
+    return storage.AsStrided(dims, strides, 3);
+  };
+  auto run = [](const TensorPtr &left, const TensorPtr &right,
+                const TensorPtr &grad) {
+    return std::vector<TensorPtr>{
+        CallCpu("MatmulForward", left, right),
+        CallCpu("MatmulBackwardInput", right, grad, left->Dims()),
+        CallCpu("MatmulBackwardOther", left, grad, right->Dims())};
+  };
+  auto check = [&](TensorPtr left, TensorPtr right, TensorPtr grad) {
+    const auto expected =
+        run(left->Contiguous(), right->Contiguous(), grad->Contiguous());
+    const auto before = StrideFeedback::Instance().Copies();
+    const auto actual = run(left, right, grad);
+    if (!StrideFeedback::ForceContiguous())
+      EXPECT_EQ(before, StrideFeedback::Instance().Copies());
+    for (size_t index = 0; index < expected.size(); ++index) {
+      ASSERT_EQ(actual[index]->Dims(), expected[index]->Dims());
+      if (expected[index]->NumElements())
+        EXPECT_EQ(
+            std::memcmp(actual[index]->DataPtr(), expected[index]->DataPtr(),
+                        expected[index]->SizeInBytes()),
+            0);
+    }
+  };
+  check(view({2, 17}, {2, 5}), view({17, 3}, {1, 19}), view({2, 3}, {0, 2}));
+  check(view({2, 3, 2, 4}, {0, 22, 1, 4}), view({2, 3, 4, 3}, {17, 0, 4, 1}),
+        view({2, 3, 2, 3}, {50, 14, 6, 2}));
+  check(view({2, 0}, {5, 1}), view({0, 3}, {1, 5}), view({2, 3}, {9, 2}));
+  Shape dims(12, 1), strides(12, 0);
+  dims.front() = dims.back() = dims[10] = 2;
+  strides[10] = 1;
+  strides.back() = 3;
+  check(view(dims, strides), view(dims, strides), view(dims, strides));
+}
+
 TEST_P(TensorStrideTest, ConstructorsAndSetData) {
   const float values[6] = {};
   Tensor empty;
