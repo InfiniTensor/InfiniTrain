@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <limits>
 
 #include "glog/logging.h"
@@ -10,6 +11,14 @@
 
 namespace infini_train::kernels::cuda {
 inline constexpr int kCrossEntropyThreads = 256;
+
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+    inline bool
+    ValidCrossEntropyLabel(int64_t value, int classes) {
+  return value >= 0 && value < classes;
+}
 
 struct CrossEntropyShape {
   int rows;

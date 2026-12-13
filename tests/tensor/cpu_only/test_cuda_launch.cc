@@ -55,6 +55,22 @@ TEST(CudaLaunch, CrossEntropyBeforePacking) {
               ::testing::ExitedWithCode(42), "target.Dtype");
 }
 
+TEST(CudaLaunch, CrossEntropyLabelRange) {
+  const Tensor input({1, 3}, DataType::kFLOAT32);
+  auto accepts = [&](int64_t value) {
+    Tensor target({1}, DataType::kINT64);
+    *static_cast<int64_t *>(target.DataPtr()) = value;
+    const auto shape = kernels::cuda::CheckedCrossEntropyShape(input, target);
+    return kernels::cuda::ValidCrossEntropyLabel(
+        *static_cast<const int64_t *>(target.DataPtr()), shape.classes);
+  };
+  EXPECT_TRUE(accepts(0));
+  EXPECT_TRUE(accepts(2));
+  EXPECT_FALSE(accepts(-1));
+  EXPECT_FALSE(accepts(3));
+  EXPECT_FALSE(accepts(1LL << 32));
+}
+
 TEST(CudaLaunch, CrossEntropyBounds) {
   using Shape = std::vector<int64_t>;
   const Tensor storage({1}, DataType::kFLOAT32);

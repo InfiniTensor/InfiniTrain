@@ -23,7 +23,34 @@
 namespace infini_train::kernels::cuda {
 namespace {
 constexpr float kNegativeInfinity = -std::numeric_limits<float>::infinity();
+
+template <typename TargetType>
+__global__ void CheckLabelsKernel(const TargetType *labels,
+                                  CrossEntropyShape shape, int *invalid) {
+  const auto row = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (row < shape.rows && !ValidCrossEntropyLabel(labels[row], shape.classes))
+    atomicExch(invalid, 1);
 }
+
+template <typename TargetType>
+void CheckLabels(const TargetType *labels, CrossEntropyShape shape,
+                 Device device, cudaStream_t stream) {
+  Tensor status({}, DataType::kINT32, device);
+  auto *flag = static_cast<int *>(status.DataPtr());
+  int invalid = 0;
+  CHECK_EQ(cudaMemsetAsync(flag, 0, sizeof(invalid), stream), cudaSuccess);
+  const int blocks = 1 + (shape.rows - 1) / kCrossEntropyThreads;
+  CheckLabelsKernel<<<blocks, kCrossEntropyThreads, 0, stream>>>(labels, shape,
+                                                                 flag);
+  CHECK_EQ(cudaGetLastError(), cudaSuccess);
+  CHECK_EQ(cudaMemcpyAsync(&invalid, flag, sizeof(invalid),
+                           cudaMemcpyDeviceToHost, stream),
+           cudaSuccess);
+  CHECK_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+  CHECK_EQ(invalid, 0) << "Cross entropy label out of range [0, "
+                       << shape.classes << ")";
+}
+}  // namespace
 
 template <size_t BLOCK_SIZE, typename TargetType, typename InputType>
 __global__ void CrossEntropyForwardKernel(
@@ -116,6 +143,7 @@ std::shared_ptr<Tensor> CrossEntropyForward(
     const std::shared_ptr<Tensor> &input,
     const std::shared_ptr<Tensor> &target) {
   const auto shape = CheckedCrossEntropyShape(*input, *target);
+  const auto labels = stride::Prepare(target);
   const int bs = shape.rows;
   const int num_classes = shape.classes;
 
@@ -138,7 +166,8 @@ std::shared_ptr<Tensor> CrossEntropyForward(
       {target->Dtype(), input->Dtype()},
       [=]<typename Ttarget, typename Tinput>() {
         const Ttarget *target_ptr =
-            static_cast<const Ttarget *>(target->DataPtr());
+            static_cast<const Ttarget *>(labels->DataPtr());
+        CheckLabels(target_ptr, shape, device, cuda_stream);
         const Tinput *input_ptr = static_cast<const Tinput *>(input->DataPtr());
         Tinput *batched_loss_ptr =
             static_cast<Tinput *>(batched_output->DataPtr());
@@ -279,6 +308,7 @@ std::shared_ptr<Tensor> CrossEntropyBackward(
             static_cast<const Tinput *>(grad_output->DataPtr());
         const Ttarget *target_ptr =
             static_cast<const Ttarget *>(labels->DataPtr());
+        CheckLabels(target_ptr, shape, device, cuda_stream);
         const Tinput *input_ptr =
             static_cast<const Tinput *>(input_casted->DataPtr());
         Tinput *input_grad_ptr = static_cast<Tinput *>(grad_input->DataPtr());

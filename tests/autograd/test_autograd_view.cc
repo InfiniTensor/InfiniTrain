@@ -88,6 +88,51 @@ TEST_P(AutogradViewTest, StridedSumBackward) {
   }
 }
 
+TEST_P(AutogradViewTest, CudaCrossEntropyLabels) {
+  if (!GetDevice().IsCUDA()) GTEST_SKIP();
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  auto logits =
+      std::make_shared<Tensor>(Shape{2, 3}, DataType::kFLOAT32, GetDevice());
+  auto seed =
+      std::make_shared<Tensor>(Shape{}, DataType::kFLOAT32, GetDevice());
+  logits->Fill(0.0f);
+  seed->Fill(1.0f);
+  auto compute = [&](int64_t value, DataType dtype, bool backward) {
+    Tensor storage({3}, dtype);
+    auto populate = [&](auto* entries) {
+      entries[0] = 0;
+      entries[1] = 99;
+      entries[2] = value;
+    };
+    if (dtype == DataType::kUINT8) {
+      populate(static_cast<uint8_t*>(storage.DataPtr()));
+    } else {
+      populate(static_cast<int64_t*>(storage.DataPtr()));
+    }
+    auto labels = storage.To(GetDevice()).AsStrided({2}, {2}, 0);
+    auto& dispatcher = Dispatcher::Instance();
+    if (backward)
+      return dispatcher.Call<Ptr>({GetDevice().type(), "CrossEntropyBackward"},
+                                  logits, labels, seed);
+    return dispatcher.Call<Ptr>({GetDevice().type(), "CrossEntropyForward"},
+                                logits, labels);
+  };
+  for (bool backward : {false, true}) {
+    EXPECT_DEATH(compute(-1, DataType::kINT64, backward), "label out of range");
+    EXPECT_DEATH(compute(1LL << 32, DataType::kINT64, backward),
+                 "label out of range");
+    for (auto dtype : {DataType::kUINT8, DataType::kINT64}) {
+      EXPECT_DEATH(compute(3, dtype, backward), "label out of range");
+      auto valid = compute(2, dtype, backward);
+      if (backward) {
+        Check(valid, {-1.f / 3, 1.f / 6, 1.f / 6, 1.f / 6, 1.f / 6, -1.f / 3});
+      } else {
+        Check(valid, {std::log(3.f)});
+      }
+    }
+  }
+}
+
 TEST_P(AutogradViewTest, StridedCrossEntropy) {
   auto input = Parameter(GetDevice())->AsStrided({2, 3, 3}, {12, 1, 4}, 1);
   input->set_requires_grad(true);
