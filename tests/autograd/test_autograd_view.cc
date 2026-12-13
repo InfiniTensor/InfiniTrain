@@ -25,6 +25,7 @@
 #include "infini_train/include/stride_feedback.h"
 #include "infini_train/include/tensor.h"
 
+#include "infini_train/src/kernels/reduction_shape.h"
 #include "tests/common/test_utils.h"
 #include "tests/tensor/data/view_reference.h"
 
@@ -552,6 +553,79 @@ TEST_P(AutogradViewTest, ReducedLeafAdd) {
   }
 }
 
+void CheckReducedSum(Device device) {
+  for (auto dtype : {DataType::kBFLOAT16, DataType::kFLOAT16}) {
+    auto empty = std::make_shared<Tensor>(Shape{2, 0, 3}, dtype, device);
+    auto zeros = empty->Sum(1);
+    EXPECT_EQ(zeros->Dims(), (Shape{2, 3}));
+    ASSERT_EQ(zeros->Dtype(), dtype);
+    Check(Converted(zeros), std::vector<float>(6, 0));
+    autograd::Sum empty_sum(-1, true);
+    auto output = empty_sum.Forward({empty});
+    empty_sum.SetupContext({empty}, output);
+    EXPECT_EQ(output.at(0)->Dims(), (Shape{2, 0, 1}));
+    auto grad = empty_sum.Backward(output).at(0);
+    EXPECT_EQ(grad->Dims(), empty->Dims());
+    EXPECT_EQ(grad->Dtype(), dtype);
+    auto base = Converted(Samples(device, {1, 2, 3, 4, 5, 6, 7, 8}), dtype);
+    for (bool view : {false, true}) {
+      auto input = base->AsStrided({2, 2}, view ? Shape{4, 2} : Shape{2, 1}, 0);
+      auto seed = Converted(Samples(device, {-3, 0, 5}), dtype);
+      seed = seed->AsStrided({2}, {2}, 0);
+      if (!view) seed = seed->Contiguous();
+      autograd::Sum sum(0, false);
+      auto result = sum.Forward({input});
+      sum.SetupContext({input}, result);
+      auto raw = sum.Backward({seed}).at(0);
+      ASSERT_EQ(raw->Dtype(), dtype);
+      EXPECT_EQ(raw->Dims(), input->Dims());
+      Check(Converted(raw), {-3, 5, -3, 5});
+    }
+    for (int64_t width : {3, 8192}) {
+      std::vector<float> values(width * 2, 0);
+      values[0] = 4096;
+      values[width == 3 ? 2 : 4096] = 1;
+      values[width == 3 ? 4 : 8192] = -4096;
+      auto input = Converted(Samples(device, values), dtype)
+                       ->AsStrided({width}, {2}, 0)
+                       ->RequiresGrad();
+      auto result = input->Sum(0);
+      ASSERT_EQ(result->Dtype(), dtype);
+      Check(Converted(result), {1});
+      result->Backward();
+      Check(Converted(input->grad()), std::vector<float>(width, 1));
+    }
+  }
+}
+TEST_P(AutogradViewTest, CpuReducedSum) {
+  if (!GetDevice().IsCPU()) GTEST_SKIP();
+  CheckReducedSum(GetDevice());
+}
+TEST_P(AutogradViewTest, CudaReducedSum) {
+  if (!GetDevice().IsCUDA()) GTEST_SKIP();
+  CheckReducedSum(GetDevice());
+}
+
+TEST_P(AutogradViewTest, SumProductOverflow) {
+  if (!GetDevice().IsCPU()) GTEST_SKIP();
+  auto seed = Samples(GetDevice(), {1});
+  Shape dims{0, 1, int64_t{1} << 62, 4};
+  auto large = kernels::ReductionExtents({65536, 65536, 0, 2}, 2);
+  EXPECT_EQ(large.outer, int64_t{1} << 32);
+  EXPECT_EQ(large.inner, 2);
+  EXPECT_EQ(large.width, 0);
+  EXPECT_EQ(kernels::ReductionExtents({0, 32768, 65536}, 0).inner,
+            int64_t{1} << 31);
+  EXPECT_EQ(kernels::ReductionIndex(8388608, 256, 0), int64_t{1} << 31);
+  EXPECT_EQ(kernels::ReductionBlocks((int64_t{1} << 32) + 1, 256), 16777217);
+  EXPECT_DEATH(kernels::ReductionBlocks(int64_t{1} << 31, 1), "reduction grid");
+  EXPECT_DEATH(kernels::ReductionExtents({int64_t{1} << 62, 0, 4}, 1),
+               "reduction product overflow");
+  EXPECT_DEATH(
+      Dispatcher::Instance().Call<Ptr>({GetDevice().type(), "SumBackward"},
+                                       seed, dims, int64_t{1}, false),
+      "reduction product overflow");
+}
 INFINI_TRAIN_REGISTER_TEST(AutogradViewTest);
 }  // namespace
 }  // namespace infini_train::test

@@ -4,7 +4,6 @@
 #include <functional>
 #include <limits>
 #include <memory>
-#include <numeric>
 #include <vector>
 
 #include "glog/logging.h"
@@ -13,6 +12,8 @@
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
+
+#include "infini_train/src/kernels/reduction_shape.h"
 
 namespace infini_train::kernels::cpu {
 std::shared_ptr<Tensor> ReduceOpForward(
@@ -31,21 +32,16 @@ std::shared_ptr<Tensor> ReduceOpForward(
     output_dims.erase(output_dims.begin() + actual_dim);
   }
 
+  const auto [N, H, W] = ReductionExtents(input_dims, actual_dim);
   auto output = std::make_shared<Tensor>(output_dims, DataType::kFLOAT32);
-
-  int64_t N =
-      std::accumulate(input_dims.begin(), input_dims.begin() + actual_dim, 1,
-                      std::multiplies<int64_t>());
-  int64_t H = input_dims[actual_dim];
-  int64_t W = std::accumulate(input_dims.begin() + actual_dim + 1,
-                              input_dims.end(), 1, std::multiplies<int64_t>());
+  if (!N || !W) return output;
 
   const float *input_ptr = static_cast<const float *>(input->DataPtr());
   float *output_ptr = static_cast<float *>(output->DataPtr());
 
   for (int64_t n = 0; n < N; ++n) {
     for (int64_t w = 0; w < W; ++w) {
-      const float *segment = &input_ptr[(n * H) * W + w];
+      const float *segment = H ? &input_ptr[(n * H) * W + w] : nullptr;
       output_ptr[n * W + w] = reduce_fn(segment, H, W);
     }
   }
@@ -59,20 +55,10 @@ std::shared_ptr<Tensor> ReduceOpBackwardMask(
     const std::shared_ptr<Tensor> &reduced,
     const std::vector<int64_t> &input_dims, const int64_t dim,
     const bool keep_dim, const std::function<bool(float, float)> &mask_fn) {
-  std::vector<int64_t> grad_output_dims = grad_output->Dims();
   int64_t actual_dim = dim < 0 ? dim + input_dims.size() : dim;
-  if (!keep_dim) {
-    grad_output_dims.insert(grad_output_dims.begin() + actual_dim, 1);
-  }
-
+  const auto [N, H, W] = ReductionExtents(input_dims, actual_dim);
   auto grad_input = std::make_shared<Tensor>(input_dims, DataType::kFLOAT32);
-
-  int64_t N =
-      std::accumulate(input_dims.begin(), input_dims.begin() + actual_dim, 1,
-                      std::multiplies<int64_t>());
-  int64_t H = input_dims[actual_dim];
-  int64_t W = std::accumulate(input_dims.begin() + actual_dim + 1,
-                              input_dims.end(), 1, std::multiplies<int64_t>());
+  if (!N || !H || !W) return grad_input;
 
   const float *input_ptr = static_cast<const float *>(input->DataPtr());
   const float *grad_output_ptr =
@@ -105,14 +91,9 @@ std::shared_ptr<Tensor> ReduceOpBackward(
   CHECK_GE(actual_dim, 0);
   CHECK_LT(actual_dim, input_dims.size());
 
+  const auto [N, H, W] = ReductionExtents(input_dims, actual_dim);
   auto grad_input = std::make_shared<Tensor>(input_dims, DataType::kFLOAT32);
-
-  int64_t N =
-      std::accumulate(input_dims.begin(), input_dims.begin() + actual_dim, 1,
-                      std::multiplies<int64_t>());
-  int64_t H = input_dims[actual_dim];
-  int64_t W = std::accumulate(input_dims.begin() + actual_dim + 1,
-                              input_dims.end(), 1, std::multiplies<int64_t>());
+  if (!N || !H || !W) return grad_input;
 
   const float *grad_output_ptr =
       static_cast<const float *>(grad_output->DataPtr());
@@ -153,6 +134,13 @@ std::shared_ptr<Tensor> MeanBackward(const std::shared_ptr<Tensor> &grad_output,
 
 std::shared_ptr<Tensor> SumForward(const std::shared_ptr<Tensor> &input,
                                    const int64_t dim, const bool keep_dim) {
+  if (input->Dtype() == DataType::kBFLOAT16 ||
+      input->Dtype() == DataType::kFLOAT16) {
+    auto values =
+        std::make_shared<Tensor>(input->Detach()->To(DataType::kFLOAT32));
+    return std::make_shared<Tensor>(
+        SumForward(values, dim, keep_dim)->To(input->Dtype()));
+  }
   return ReduceOpForward(input, dim, keep_dim,
                          [](const float *data, int64_t len, int64_t stride) {
                            float sum = 0.0f;
@@ -166,6 +154,14 @@ std::shared_ptr<Tensor> SumForward(const std::shared_ptr<Tensor> &input,
 std::shared_ptr<Tensor> SumBackward(const std::shared_ptr<Tensor> &grad_output,
                                     const std::vector<int64_t> &input_dims,
                                     const int64_t dim, const bool keep_dim) {
+  if (grad_output->Dtype() == DataType::kBFLOAT16 ||
+      grad_output->Dtype() == DataType::kFLOAT16) {
+    auto values =
+        std::make_shared<Tensor>(grad_output->Detach()->To(DataType::kFLOAT32));
+    return std::make_shared<Tensor>(
+        SumBackward(values, input_dims, dim, keep_dim)
+            ->To(grad_output->Dtype()));
+  }
   return ReduceOpBackward(grad_output, input_dims, dim, keep_dim,
                           [](float grad, int64_t) { return grad; });
 }
