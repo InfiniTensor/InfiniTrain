@@ -3,8 +3,10 @@
 #include <cmath>
 #include <cstdint>
 #include <memory>
+#include <type_traits>
 #include <vector>
 
+#include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
 #include "glog/logging.h"
@@ -22,6 +24,24 @@ namespace infini_train::kernels::cuda {
 namespace {
 constexpr int kThreads = 256;
 
+template <typename T>
+__device__ float BnToFloat(T value) {
+  if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+    return __bfloat162float(value);
+  } else {
+    return value;
+  }
+}
+
+template <typename T>
+__device__ T BnFromFloat(float value) {
+  if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+    return __float2bfloat16(value);
+  } else {
+    return value;
+  }
+}
+
 cudaStream_t BnStream(Device device) {
   return dynamic_cast<core::cuda::CudaStream *>(
              core::GetDeviceGuardImpl(device.type())->GetStream(device))
@@ -33,8 +53,9 @@ int GridBlocks(int64_t count) {
       std::min<int64_t>((count + kThreads - 1) / kThreads, 4096));
 }
 
+template <typename T>
 __global__ void BatchNorm2dStatsKernel(
-    const float *x, float *save_mean, float *save_invstd, float *running_mean,
+    const T *x, float *save_mean, float *save_invstd, float *running_mean,
     float *running_var, int64_t *num_batches_tracked, int64_t batch,
     int64_t channels, int64_t spatial, bool update_running_stats,
     double momentum_factor, double eps) {
@@ -46,7 +67,7 @@ __global__ void BatchNorm2dStatsKernel(
   for (int64_t idx = threadIdx.x; idx < count; idx += blockDim.x) {
     const int64_t n = idx / spatial;
     const int64_t s = idx % spatial;
-    sum += static_cast<double>(x[(n * channels + c) * spatial + s]);
+    sum += static_cast<double>(BnToFloat(x[(n * channels + c) * spatial + s]));
   }
   smem[threadIdx.x] = sum;
   __syncthreads();
@@ -64,7 +85,8 @@ __global__ void BatchNorm2dStatsKernel(
     const int64_t n = idx / spatial;
     const int64_t s = idx % spatial;
     const double diff =
-        static_cast<double>(x[(n * channels + c) * spatial + s]) - mean_val;
+        static_cast<double>(BnToFloat(x[(n * channels + c) * spatial + s])) -
+        mean_val;
     var_sum += diff * diff;
   }
   smem[threadIdx.x] = var_sum;
@@ -109,28 +131,29 @@ __global__ void BatchNorm2dEvalStatsKernel(const float *running_mean,
   }
 }
 
-__global__ void BatchNorm2dForwardApplyKernel(const float *x, const float *w,
-                                              const float *b,
+template <typename T, typename A>
+__global__ void BatchNorm2dForwardApplyKernel(const T *x, const A *w,
+                                              const A *b,
                                               const float *save_mean,
-                                              const float *save_invstd,
-                                              float *y, int64_t channels,
-                                              int64_t spatial, int64_t total) {
+                                              const float *save_invstd, T *y,
+                                              int64_t channels, int64_t spatial,
+                                              int64_t total) {
   for (int64_t idx =
            static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
        idx < total; idx += static_cast<int64_t>(blockDim.x) * gridDim.x) {
     const int64_t c = (idx / spatial) % channels;
-    const float xhat = (x[idx] - save_mean[c]) * save_invstd[c];
-    const float w_c = w ? w[c] : 1.0f;
-    const float b_c = b ? b[c] : 0.0f;
-    y[idx] = xhat * w_c + b_c;
+    const float xhat = (BnToFloat(x[idx]) - save_mean[c]) * save_invstd[c];
+    const float w_c = w ? BnToFloat(w[c]) : 1.0f;
+    const float b_c = b ? BnToFloat(b[c]) : 0.0f;
+    y[idx] = BnFromFloat<T>(xhat * w_c + b_c);
   }
 }
 
+template <typename T, typename D>
 __global__ void BatchNorm2dBackwardReduceKernel(
-    const float *dy, const float *x, const float *save_mean,
-    const float *save_invstd, float *grad_weight, float *grad_bias,
-    double *sum_dy_out, double *sum_dy_xhat_out, int64_t batch,
-    int64_t channels, int64_t spatial) {
+    const D *dy, const T *x, const float *save_mean, const float *save_invstd,
+    float *grad_weight, float *grad_bias, double *sum_dy_out,
+    double *sum_dy_xhat_out, int64_t batch, int64_t channels, int64_t spatial) {
   const int64_t c = blockIdx.x;
   const int64_t count = batch * spatial;
   const double mean_c = static_cast<double>(save_mean[c]);
@@ -144,9 +167,10 @@ __global__ void BatchNorm2dBackwardReduceKernel(
     const int64_t n = idx / spatial;
     const int64_t s = idx % spatial;
     const int64_t offset = (n * channels + c) * spatial + s;
-    const double g = static_cast<double>(dy[offset]);
+    const double g = static_cast<double>(BnToFloat(dy[offset]));
     s_dy += g;
-    s_dy_xhat += g * (static_cast<double>(x[offset]) - mean_c) * invstd_c;
+    s_dy_xhat +=
+        g * (static_cast<double>(BnToFloat(x[offset])) - mean_c) * invstd_c;
   }
   smem_dy[threadIdx.x] = s_dy;
   smem_dy_xhat[threadIdx.x] = s_dy_xhat;
@@ -170,52 +194,50 @@ __global__ void BatchNorm2dBackwardReduceKernel(
   }
 }
 
+template <typename T, typename D, typename A>
 __global__ void BatchNorm2dBackwardInputKernel(
-    const float *dy, const float *x, const float *w, const float *save_mean,
+    const D *dy, const T *x, const A *w, const float *save_mean,
     const float *save_invstd, const double *sum_dy, const double *sum_dy_xhat,
-    float *dx, int64_t channels, int64_t spatial, int64_t count, int64_t total,
+    T *dx, int64_t channels, int64_t spatial, int64_t count, int64_t total,
     bool use_batch_stats) {
   const double inv_m = 1.0 / static_cast<double>(count);
   for (int64_t idx =
            static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
        idx < total; idx += static_cast<int64_t>(blockDim.x) * gridDim.x) {
     const int64_t c = (idx / spatial) % channels;
-    const double w_c = w ? static_cast<double>(w[c]) : 1.0;
+    const double w_c = w ? static_cast<double>(BnToFloat(w[c])) : 1.0;
     const double invstd_c = static_cast<double>(save_invstd[c]);
     const double scale = w_c * invstd_c;
     if (use_batch_stats) {
-      const double xhat =
-          (static_cast<double>(x[idx]) - static_cast<double>(save_mean[c])) *
-          invstd_c;
-      const double g = static_cast<double>(dy[idx]);
-      dx[idx] = static_cast<float>(
-          scale * (g - sum_dy[c] * inv_m - xhat * (sum_dy_xhat[c] * inv_m)));
+      const double xhat = (static_cast<double>(BnToFloat(x[idx])) -
+                           static_cast<double>(save_mean[c])) *
+                          invstd_c;
+      const double g = static_cast<double>(BnToFloat(dy[idx]));
+      dx[idx] = BnFromFloat<T>(static_cast<float>(
+          scale * (g - sum_dy[c] * inv_m - xhat * (sum_dy_xhat[c] * inv_m))));
     } else {
-      dx[idx] = static_cast<float>(static_cast<double>(dy[idx]) * scale);
+      dx[idx] = BnFromFloat<T>(
+          static_cast<float>(static_cast<double>(BnToFloat(dy[idx])) * scale));
     }
   }
 }
 }  // namespace
 
-std::vector<std::shared_ptr<Tensor>> BatchNorm2dForward(
+template <typename T, typename A>
+std::vector<std::shared_ptr<Tensor>> BatchNorm2dForwardImpl(
     const std::shared_ptr<Tensor> &input, const std::shared_ptr<Tensor> &weight,
     const std::shared_ptr<Tensor> &bias,
     const std::shared_ptr<Tensor> &running_mean,
     const std::shared_ptr<Tensor> &running_var,
     const std::shared_ptr<Tensor> &num_batches_tracked, bool use_batch_stats,
     bool update_running_stats, float momentum_factor, float eps) {
-  auto input_float = input;
-  auto weight_float = weight;
-  auto bias_float = bias;
-  if (input->Dtype() == DataType::kBFLOAT16) {
-    input_float = std::make_shared<Tensor>(input->To(DataType::kFLOAT32));
-  }
-  if (weight && weight->Dtype() == DataType::kBFLOAT16) {
-    weight_float = std::make_shared<Tensor>(weight->To(DataType::kFLOAT32));
-  }
-  if (bias && bias->Dtype() == DataType::kBFLOAT16) {
-    bias_float = std::make_shared<Tensor>(bias->To(DataType::kFLOAT32));
-  }
+  CHECK(input->Dtype() == DataType::kFLOAT32 ||
+        input->Dtype() == DataType::kBFLOAT16);
+  CHECK(!weight || weight->Dtype() == DataType::kFLOAT32 ||
+        weight->Dtype() == DataType::kBFLOAT16);
+  CHECK(!bias || bias->Dtype() == DataType::kFLOAT32 ||
+        bias->Dtype() == DataType::kBFLOAT16);
+  CHECK(!weight || !bias || weight->Dtype() == bias->Dtype());
   const auto &dims = input->Dims();
   CHECK_EQ(dims.size(), 4);
   const int64_t batch = dims[0];
@@ -225,7 +247,9 @@ std::vector<std::shared_ptr<Tensor>> BatchNorm2dForward(
   const Device device = input->GetDevice();
   cudaStream_t stream = BnStream(device);
 
-  auto output = std::make_shared<Tensor>(dims, DataType::kFLOAT32, device);
+  CHECK(!running_mean || running_mean->Dtype() == DataType::kFLOAT32);
+  CHECK(!running_var || running_var->Dtype() == DataType::kFLOAT32);
+  auto output = std::make_shared<Tensor>(dims, input->Dtype(), device);
   auto save_mean = std::make_shared<Tensor>(std::vector<int64_t>{channels},
                                             DataType::kFLOAT32, device);
   auto save_invstd = std::make_shared<Tensor>(std::vector<int64_t>{channels},
@@ -234,7 +258,7 @@ std::vector<std::shared_ptr<Tensor>> BatchNorm2dForward(
   if (use_batch_stats) {
     CHECK_GT(batch * spatial, 1);
     BatchNorm2dStatsKernel<<<static_cast<int>(channels), kThreads, 0, stream>>>(
-        static_cast<const float *>(input_float->DataPtr()),
+        static_cast<const T *>(input->DataPtr()),
         static_cast<float *>(save_mean->DataPtr()),
         static_cast<float *>(save_invstd->DataPtr()),
         running_mean ? static_cast<float *>(running_mean->DataPtr()) : nullptr,
@@ -257,40 +281,35 @@ std::vector<std::shared_ptr<Tensor>> BatchNorm2dForward(
   CUDA_CHECK(cudaGetLastError());
 
   BatchNorm2dForwardApplyKernel<<<GridBlocks(total), kThreads, 0, stream>>>(
-      static_cast<const float *>(input_float->DataPtr()),
-      weight_float ? static_cast<const float *>(weight_float->DataPtr())
-                   : nullptr,
-      bias_float ? static_cast<const float *>(bias_float->DataPtr()) : nullptr,
+      static_cast<const T *>(input->DataPtr()),
+      weight ? static_cast<const A *>(weight->DataPtr()) : nullptr,
+      bias ? static_cast<const A *>(bias->DataPtr()) : nullptr,
       static_cast<const float *>(save_mean->DataPtr()),
       static_cast<const float *>(save_invstd->DataPtr()),
-      static_cast<float *>(output->DataPtr()), channels, spatial, total);
+      static_cast<T *>(output->DataPtr()), channels, spatial, total);
   CUDA_CHECK(cudaGetLastError());
-
-  if (input->Dtype() == DataType::kBFLOAT16) {
-    output = std::make_shared<Tensor>(output->To(DataType::kBFLOAT16));
-  }
   return {output, save_mean, save_invstd};
 }
 
-std::vector<std::shared_ptr<Tensor>> BatchNorm2dBackward(
+template <typename T, typename D, typename A>
+std::vector<std::shared_ptr<Tensor>> BatchNorm2dBackwardImpl(
     const std::shared_ptr<Tensor> &grad_output,
     const std::shared_ptr<Tensor> &input, const std::shared_ptr<Tensor> &weight,
     const std::shared_ptr<Tensor> &save_mean,
     const std::shared_ptr<Tensor> &save_invstd, bool use_batch_stats,
     std::array<bool, 3> requested) {
-  auto input_float = input;
-  auto grad_output_float = grad_output;
-  auto weight_float = weight;
-  if (input->Dtype() == DataType::kBFLOAT16) {
-    input_float = std::make_shared<Tensor>(input->To(DataType::kFLOAT32));
-  }
-  if (grad_output->Dtype() != DataType::kFLOAT32) {
-    grad_output_float =
-        std::make_shared<Tensor>(grad_output->To(DataType::kFLOAT32));
-  }
-  if (weight && weight->Dtype() == DataType::kBFLOAT16) {
-    weight_float = std::make_shared<Tensor>(weight->To(DataType::kFLOAT32));
-  }
+  CHECK(grad_output->Dtype() == DataType::kFLOAT32 ||
+        grad_output->Dtype() == DataType::kBFLOAT16);
+  constexpr bool grad_output_is_bfloat16 = std::is_same_v<D, __nv_bfloat16>;
+  constexpr bool input_is_bfloat16 = std::is_same_v<T, __nv_bfloat16>;
+  CHECK(grad_output->Dtype() ==
+        (grad_output_is_bfloat16 ? DataType::kBFLOAT16 : DataType::kFLOAT32));
+  CHECK(input->Dtype() ==
+        (input_is_bfloat16 ? DataType::kBFLOAT16 : DataType::kFLOAT32));
+  CHECK(!weight || weight->Dtype() == DataType::kFLOAT32 ||
+        weight->Dtype() == DataType::kBFLOAT16);
+  CHECK(save_mean->Dtype() == DataType::kFLOAT32);
+  CHECK(save_invstd->Dtype() == DataType::kFLOAT32);
   const auto &dims = input->Dims();
   CHECK_EQ(dims.size(), 4);
   const int64_t batch = dims[0];
@@ -303,7 +322,7 @@ std::vector<std::shared_ptr<Tensor>> BatchNorm2dBackward(
 
   std::vector<std::shared_ptr<Tensor>> result(3);
   std::shared_ptr<Tensor> grad_input =
-      requested[0] ? std::make_shared<Tensor>(dims, DataType::kFLOAT32, device)
+      requested[0] ? std::make_shared<Tensor>(dims, input->Dtype(), device)
                    : nullptr;
   std::shared_ptr<Tensor> grad_weight =
       requested[1] ? std::make_shared<Tensor>(std::vector<int64_t>{channels},
@@ -314,16 +333,16 @@ std::vector<std::shared_ptr<Tensor>> BatchNorm2dBackward(
                                               DataType::kFLOAT32, device)
                    : nullptr;
 
-  auto reduce_buf = std::make_shared<Tensor>(std::vector<int64_t>{channels * 4},
-                                             DataType::kFLOAT32, device);
+  auto reduce_buf = std::make_shared<Tensor>(std::vector<int64_t>{channels * 2},
+                                             DataType::kFLOAT64, device);
   auto *sum_dy_ptr = static_cast<double *>(reduce_buf->DataPtr());
   auto *sum_dy_xhat_ptr = sum_dy_ptr + channels;
 
   if (requested[1] || requested[2] || (requested[0] && use_batch_stats)) {
     BatchNorm2dBackwardReduceKernel<<<static_cast<int>(channels), kThreads, 0,
                                       stream>>>(
-        static_cast<const float *>(grad_output_float->DataPtr()),
-        static_cast<const float *>(input_float->DataPtr()),
+        static_cast<const D *>(grad_output->DataPtr()),
+        static_cast<const T *>(input->DataPtr()),
         static_cast<const float *>(save_mean->DataPtr()),
         static_cast<const float *>(save_invstd->DataPtr()),
         grad_weight ? static_cast<float *>(grad_weight->DataPtr()) : nullptr,
@@ -334,21 +353,17 @@ std::vector<std::shared_ptr<Tensor>> BatchNorm2dBackward(
 
   if (requested[0]) {
     BatchNorm2dBackwardInputKernel<<<GridBlocks(total), kThreads, 0, stream>>>(
-        static_cast<const float *>(grad_output_float->DataPtr()),
-        static_cast<const float *>(input_float->DataPtr()),
-        weight_float ? static_cast<const float *>(weight_float->DataPtr())
-                     : nullptr,
+        static_cast<const D *>(grad_output->DataPtr()),
+        static_cast<const T *>(input->DataPtr()),
+        weight ? static_cast<const A *>(weight->DataPtr()) : nullptr,
         static_cast<const float *>(save_mean->DataPtr()),
         static_cast<const float *>(save_invstd->DataPtr()), sum_dy_ptr,
-        sum_dy_xhat_ptr, static_cast<float *>(grad_input->DataPtr()), channels,
+        sum_dy_xhat_ptr, static_cast<T *>(grad_input->DataPtr()), channels,
         spatial, count, total, use_batch_stats);
     CUDA_CHECK(cudaGetLastError());
   }
 
-  if (grad_input && input->Dtype() == DataType::kBFLOAT16) {
-    grad_input = std::make_shared<Tensor>(grad_input->To(DataType::kBFLOAT16));
-  }
-  if (weight && weight->Dtype() == DataType::kBFLOAT16) {
+  if constexpr (std::is_same_v<A, __nv_bfloat16>) {
     if (grad_weight) {
       grad_weight =
           std::make_shared<Tensor>(grad_weight->To(DataType::kBFLOAT16));
@@ -361,6 +376,78 @@ std::vector<std::shared_ptr<Tensor>> BatchNorm2dBackward(
   result[1] = grad_weight;
   result[2] = grad_bias;
   return result;
+}
+
+template <typename T, typename A>
+std::vector<std::shared_ptr<Tensor>> BatchNorm2dBackwardForGradientDtype(
+    const std::shared_ptr<Tensor> &grad_output,
+    const std::shared_ptr<Tensor> &input, const std::shared_ptr<Tensor> &weight,
+    const std::shared_ptr<Tensor> &save_mean,
+    const std::shared_ptr<Tensor> &save_invstd, bool use_batch_stats,
+    std::array<bool, 3> requested) {
+  if (grad_output->Dtype() == DataType::kBFLOAT16) {
+    return BatchNorm2dBackwardImpl<T, __nv_bfloat16, A>(
+        grad_output, input, weight, save_mean, save_invstd, use_batch_stats,
+        requested);
+  }
+  return BatchNorm2dBackwardImpl<T, float, A>(grad_output, input, weight,
+                                              save_mean, save_invstd,
+                                              use_batch_stats, requested);
+}
+
+std::vector<std::shared_ptr<Tensor>> BatchNorm2dForward(
+    const std::shared_ptr<Tensor> &input, const std::shared_ptr<Tensor> &weight,
+    const std::shared_ptr<Tensor> &bias,
+    const std::shared_ptr<Tensor> &running_mean,
+    const std::shared_ptr<Tensor> &running_var,
+    const std::shared_ptr<Tensor> &num_batches_tracked, bool use_batch_stats,
+    bool update_running_stats, float momentum_factor, float eps) {
+  const bool bf16_affine = weight && weight->Dtype() == DataType::kBFLOAT16;
+  if (input->Dtype() == DataType::kBFLOAT16) {
+    if (bf16_affine) {
+      return BatchNorm2dForwardImpl<__nv_bfloat16, __nv_bfloat16>(
+          input, weight, bias, running_mean, running_var, num_batches_tracked,
+          use_batch_stats, update_running_stats, momentum_factor, eps);
+    }
+    return BatchNorm2dForwardImpl<__nv_bfloat16, float>(
+        input, weight, bias, running_mean, running_var, num_batches_tracked,
+        use_batch_stats, update_running_stats, momentum_factor, eps);
+  }
+  if (bf16_affine) {
+    return BatchNorm2dForwardImpl<float, __nv_bfloat16>(
+        input, weight, bias, running_mean, running_var, num_batches_tracked,
+        use_batch_stats, update_running_stats, momentum_factor, eps);
+  }
+  return BatchNorm2dForwardImpl<float, float>(
+      input, weight, bias, running_mean, running_var, num_batches_tracked,
+      use_batch_stats, update_running_stats, momentum_factor, eps);
+}
+
+std::vector<std::shared_ptr<Tensor>> BatchNorm2dBackward(
+    const std::shared_ptr<Tensor> &grad_output,
+    const std::shared_ptr<Tensor> &input, const std::shared_ptr<Tensor> &weight,
+    const std::shared_ptr<Tensor> &save_mean,
+    const std::shared_ptr<Tensor> &save_invstd, bool use_batch_stats,
+    std::array<bool, 3> requested) {
+  const bool bf16_affine = weight && weight->Dtype() == DataType::kBFLOAT16;
+  if (input->Dtype() == DataType::kBFLOAT16) {
+    if (bf16_affine) {
+      return BatchNorm2dBackwardForGradientDtype<__nv_bfloat16, __nv_bfloat16>(
+          grad_output, input, weight, save_mean, save_invstd, use_batch_stats,
+          requested);
+    }
+    return BatchNorm2dBackwardForGradientDtype<__nv_bfloat16, float>(
+        grad_output, input, weight, save_mean, save_invstd, use_batch_stats,
+        requested);
+  }
+  if (bf16_affine) {
+    return BatchNorm2dBackwardForGradientDtype<float, __nv_bfloat16>(
+        grad_output, input, weight, save_mean, save_invstd, use_batch_stats,
+        requested);
+  }
+  return BatchNorm2dBackwardForGradientDtype<float, float>(
+      grad_output, input, weight, save_mean, save_invstd, use_batch_stats,
+      requested);
 }
 }  // namespace infini_train::kernels::cuda
 

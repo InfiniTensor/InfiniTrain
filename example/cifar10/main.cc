@@ -52,6 +52,9 @@
 
 DEFINE_string(dataset, "", "Directory containing CIFAR-10 binary batches");
 DEFINE_string(model, "resnet18", "Model architecture: resnet18 or mobilenetv2");
+DEFINE_bool(
+    mobilenet_cifar_stem, false,
+    "Use stride-one MobileNetV2 CIFAR stem and first downsampling block");
 DEFINE_string(config, "example/cifar10/resnet18.cfg",
               "Shared ResNet configuration");
 DEFINE_string(device, "cpu", "Device (cpu/cuda)");
@@ -246,7 +249,8 @@ void Train(const nn::parallel::Rank &rank) {
       base_module = std::make_shared<example::cifar10::ResNet18>(
           example::cifar10::ReadResNetConfig(FLAGS_config), FLAGS_seed);
     } else {
-      auto mobilenet = std::make_shared<example::cifar10::MobileNetV2>(10);
+      auto mobilenet = std::make_shared<example::cifar10::MobileNetV2>(
+          10, FLAGS_mobilenet_cifar_stem);
       mobilenet->InitializeWeights(FLAGS_seed);
       base_module = std::move(mobilenet);
     }
@@ -343,7 +347,11 @@ void Train(const nn::parallel::Rank &rank) {
     }
     SyncAllRanks(device);
     const auto start = std::chrono::steady_clock::now();
-    double loss_sum = 0.0;
+    auto loss_accumulator = std::make_shared<Tensor>(
+        std::vector<int64_t>{}, DataType::kFLOAT32, device);
+    loss_accumulator->Fill(0.0f);
+    float logged_loss_sum = 0.0f;
+    size_t logged_samples = 0;
     size_t samples = 0;
     size_t batch_index = 0;
     for (const auto &[images, labels] : *train_loader) {
@@ -482,13 +490,27 @@ void Train(const nn::parallel::Rank &rank) {
         DumpGradients(*base_module, FLAGS_dump_first_step_grads_dir);
       }
       optimizer.Step();
-      const float current_loss = ReadLoss(loss);
-      loss_sum += current_loss * batch;
+      {
+        autograd::NoGradGuard no_grad;
+        const auto float_loss =
+            loss->Dtype() == DataType::kFLOAT32
+                ? loss
+                : std::make_shared<Tensor>(loss->To(DataType::kFLOAT32));
+        loss_accumulator =
+            loss_accumulator->Add(float_loss->Mul(static_cast<float>(batch)));
+      }
       samples += batch;
       ++step;
       if (rank.IsMainRank() && step % FLAGS_log_interval == 0) {
+        const float cumulative_loss = ReadLoss(loss_accumulator);
+        const float interval_loss = cumulative_loss - logged_loss_sum;
+        const size_t interval_samples = samples - logged_samples;
         std::cout << "epoch=" << epoch + 1 << " step=" << step << " lr=" << lr
-                  << " train_loss=" << current_loss << std::endl;
+                  << " train_loss="
+                  << interval_loss / static_cast<float>(interval_samples)
+                  << std::endl;
+        logged_loss_sum = cumulative_loss;
+        logged_samples = samples;
       }
       ++batch_index;
       if (FLAGS_max_steps > 0 && step >= FLAGS_max_steps) break;
@@ -506,10 +528,14 @@ void Train(const nn::parallel::Rank &rank) {
       peak_reserved_mb = peaks.second;
     }
     if (rank.IsMainRank()) {
+      if (logged_samples != samples) {
+        logged_loss_sum = ReadLoss(loss_accumulator);
+      }
+      const double train_loss = logged_loss_sum / samples;
       const auto [evaluation_loss, accuracy] =
           Evaluate(base_module.get(), evaluation_loader, device);
       std::cout << "epoch=" << epoch + 1 << " step=" << step << " lr=" << lr
-                << " train_loss=" << loss_sum / samples
+                << " train_loss=" << train_loss
                 << (use_validation ? " validation_loss=" : " test_loss=")
                 << evaluation_loss
                 << (use_validation ? " validation_accuracy="

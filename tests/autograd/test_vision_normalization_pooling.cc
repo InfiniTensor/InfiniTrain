@@ -26,6 +26,25 @@ using namespace infini_train;
 
 class VisionLayersTest : public test::InfiniTrainTest {};
 
+namespace {
+void ExpectSameTensor(const std::shared_ptr<Tensor> &actual,
+                      const std::shared_ptr<Tensor> &expected,
+                      float tolerance) {
+  ASSERT_NE(actual, nullptr);
+  ASSERT_NE(expected, nullptr);
+  ASSERT_EQ(actual->Dims(), expected->Dims());
+  const auto actual_host = actual->To(DataType::kFLOAT32).To(Device());
+  const auto expected_host = expected->To(DataType::kFLOAT32).To(Device());
+  const auto *actual_values = static_cast<const float *>(actual_host.DataPtr());
+  const auto *expected_values =
+      static_cast<const float *>(expected_host.DataPtr());
+  for (int64_t index = 0; index < actual_host.NumElements(); ++index) {
+    EXPECT_NEAR(actual_values[index], expected_values[index], tolerance)
+        << "flat index " << index;
+  }
+}
+}  // namespace
+
 TEST_P(VisionLayersTest, BatchNormTrainingMatchesIndependentGradientFormula) {
   const std::vector<float> values{1, 2, 3, 4, 5, 6, 7, 8};
   const std::vector<float> gradients{1, -2, 3, -4, 2, 1, -1, 3};
@@ -202,6 +221,85 @@ TEST_P(VisionLayersTest,
   output->Backward(gradient);
   test::ExpectTensorFloatEqual(input->grad(), {0.25f, 0.5f, 0.25f, 0.5f, 1.0f,
                                                0.5f, 0.25f, 0.5f, 0.25f});
+}
+
+TEST_P(VisionLayersTest, MaxPoolTransposedInputPreservesForwardAndGradient) {
+  const std::vector<float> base_values{1, 7, 2, 5, 4, 0, 8, 3, 6, 9, 2, 1};
+  std::vector<float> transposed_values(12);
+  for (int64_t height = 0; height < 3; ++height) {
+    for (int64_t width = 0; width < 4; ++width) {
+      transposed_values[width * 3 + height] = base_values[height * 4 + width];
+    }
+  }
+  auto base = std::make_shared<Tensor>(base_values.data(),
+                                       std::vector<int64_t>{1, 1, 3, 4},
+                                       DataType::kFLOAT32, GetDevice())
+                  ->RequiresGrad();
+  auto input = base->Transpose(2, 3);
+  auto reference = std::make_shared<Tensor>(transposed_values.data(),
+                                            std::vector<int64_t>{1, 1, 4, 3},
+                                            DataType::kFLOAT32, GetDevice())
+                       ->RequiresGrad();
+  nn::MaxPool2d layer(2, 1);
+  auto output = layer({input})[0];
+  auto reference_output = layer({reference})[0];
+  ExpectSameTensor(output, reference_output, 0.0f);
+  auto gradient =
+      std::make_shared<Tensor>(output->Dims(), DataType::kFLOAT32, GetDevice());
+  gradient->Fill(1.0f);
+  output->Backward(gradient);
+  reference_output->Backward(gradient);
+  const auto reference_grad_host = reference->grad()->To(Device());
+  const auto *reference_gradient =
+      static_cast<const float *>(reference_grad_host.DataPtr());
+  std::vector<float> expected_base_gradient(12);
+  for (int64_t height = 0; height < 3; ++height) {
+    for (int64_t width = 0; width < 4; ++width) {
+      expected_base_gradient[height * 4 + width] =
+          reference_gradient[width * 3 + height];
+    }
+  }
+  test::ExpectTensorNear(base->grad(), expected_base_gradient, 0.0f);
+}
+
+TEST_P(VisionLayersTest,
+       AdaptiveAveragePoolTransposedInputPreservesForwardAndGradient) {
+  const std::vector<float> base_values{1, 7, 2, 5, 4, 0, 8, 3, 6, 9, 2, 1};
+  std::vector<float> transposed_values(12);
+  for (int64_t height = 0; height < 3; ++height) {
+    for (int64_t width = 0; width < 4; ++width) {
+      transposed_values[width * 3 + height] = base_values[height * 4 + width];
+    }
+  }
+  auto base = std::make_shared<Tensor>(base_values.data(),
+                                       std::vector<int64_t>{1, 1, 3, 4},
+                                       DataType::kFLOAT32, GetDevice())
+                  ->RequiresGrad();
+  auto input = base->Transpose(2, 3);
+  auto reference = std::make_shared<Tensor>(transposed_values.data(),
+                                            std::vector<int64_t>{1, 1, 4, 3},
+                                            DataType::kFLOAT32, GetDevice())
+                       ->RequiresGrad();
+  nn::AdaptiveAvgPool2d layer(2);
+  auto output = layer({input})[0];
+  auto reference_output = layer({reference})[0];
+  ExpectSameTensor(output, reference_output, 1e-6f);
+  auto gradient =
+      std::make_shared<Tensor>(output->Dims(), DataType::kFLOAT32, GetDevice());
+  gradient->Fill(1.0f);
+  output->Backward(gradient);
+  reference_output->Backward(gradient);
+  const auto reference_grad_host = reference->grad()->To(Device());
+  const auto *reference_gradient =
+      static_cast<const float *>(reference_grad_host.DataPtr());
+  std::vector<float> expected_base_gradient(12);
+  for (int64_t height = 0; height < 3; ++height) {
+    for (int64_t width = 0; width < 4; ++width) {
+      expected_base_gradient[height * 4 + width] =
+          reference_gradient[width * 3 + height];
+    }
+  }
+  test::ExpectTensorNear(base->grad(), expected_base_gradient, 1e-6f);
 }
 
 TEST_P(VisionLayersTest,

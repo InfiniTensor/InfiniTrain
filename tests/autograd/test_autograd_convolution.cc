@@ -108,6 +108,7 @@ TEST_P(Conv2dTest, ForwardAndBackwardCoverDenseGroupedDepthwiseAndRectangular) {
       {2, 3, 4, 5, 7, {3, 3}, {1, 1}, {1, 1}, 1, true},
       {2, 4, 6, 5, 7, {3, 3}, {2, 2}, {1, 1}, 2, false},
       {2, 4, 8, 4, 6, {3, 3}, {1, 1}, {1, 1}, 4, true},
+      {2, 4, 4, 5, 7, {3, 3}, {2, 2}, {1, 1}, 4, false},
       {1, 4, 3, 5, 7, {1, 1}, {1, 1}, {0, 0}, 1, false},
       {2, 2, 4, 5, 7, {2, 3}, {2, 1}, {0, 2}, 2, true},
 
@@ -160,6 +161,50 @@ TEST_P(Conv2dTest, ForwardAndBackwardCoverDenseGroupedDepthwiseAndRectangular) {
                              1e-5f);
     }
   }
+}
+
+TEST_P(Conv2dTest, TransposedInputForwardAndBackwardMatchDirectReference) {
+  const auto base_values = Values(2 * 4 * 5);
+  std::vector<float> transposed_values(2 * 5 * 4);
+  for (int64_t channel = 0; channel < 2; ++channel) {
+    for (int64_t height = 0; height < 5; ++height) {
+      for (int64_t width = 0; width < 4; ++width) {
+        transposed_values[(channel * 5 + height) * 4 + width] =
+            base_values[(channel * 4 + width) * 5 + height];
+      }
+    }
+  }
+  const ConvCase shape{1, 2, 3, 5, 4, {3, 3}, {1, 1}, {1, 1}, 1, true};
+  const auto weight_values = Values(3 * 2 * 3 * 3);
+  const auto bias_values = Values(3);
+  const auto gradient_values = Values(3 * 5 * 4);
+  auto base = std::make_shared<Tensor>(base_values.data(),
+                                       std::vector<int64_t>{1, 2, 4, 5},
+                                       DataType::kFLOAT32, GetDevice())
+                  ->RequiresGrad();
+  auto input = base->Transpose(2, 3);
+  nn::Conv2d layer(2, 3, 3, 1, 1, 1, true, GetDevice());
+  layer.parameter("weight")->CopyFrom(
+      Tensor(weight_values.data(), {3, 2, 3, 3}, DataType::kFLOAT32));
+  layer.parameter("bias")->CopyFrom(
+      Tensor(bias_values.data(), {3}, DataType::kFLOAT32));
+  auto output = layer({input})[0];
+  output->Backward(std::make_shared<Tensor>(
+      gradient_values.data(), output->Dims(), DataType::kFLOAT32, GetDevice()));
+
+  const auto expected = Reference(shape, transposed_values, weight_values,
+                                  bias_values, gradient_values);
+  std::vector<float> expected_base_gradient(base_values.size());
+  for (int64_t channel = 0; channel < 2; ++channel) {
+    for (int64_t height = 0; height < 4; ++height) {
+      for (int64_t width = 0; width < 5; ++width) {
+        expected_base_gradient[(channel * 4 + height) * 5 + width] =
+            expected[1][(channel * 5 + width) * 4 + height];
+      }
+    }
+  }
+  test::ExpectTensorNear(output, expected[0], 1e-5f);
+  test::ExpectTensorNear(base->grad(), expected_base_gradient, 1e-5f);
 }
 
 TEST_P(Conv2dTest, FrozenInputStillProducesParameterGradients) {
@@ -218,6 +263,7 @@ void CheckBfloat16Convolution(Device device, bool autocast) {
       {2, 4, 3, 5, 7, {1, 1}, {1, 1}, {0, 0}, 1, false},
       {2, 4, 6, 5, 7, {3, 3}, {2, 2}, {1, 1}, 2, true},
       {2, 4, 4, 4, 6, {3, 3}, {1, 1}, {1, 1}, 4, true},
+      {2, 4, 4, 5, 7, {3, 3}, {2, 2}, {1, 1}, 4, false},
   };
   for (const auto &s : cases) {
     SCOPED_TRACE(s.groups);

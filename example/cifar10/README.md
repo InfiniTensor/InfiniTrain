@@ -16,6 +16,16 @@ cmake -S . -B build/cpu -G Ninja \
 cmake --build build/cpu --target cifar10 cifar10_alignment -j4
 ```
 
+Enable OpenMP for the CPU convolution kernels with a separate build:
+
+```bash
+cmake -S . -B build/cpu-omp -G Ninja \
+  -DCMAKE_CXX_COMPILER=clang++-18 -DCMAKE_CXX_SCAN_FOR_MODULES=OFF \
+  -DUSE_CUDA=OFF -DUSE_NCCL=OFF -DUSE_OMP=ON -DBUILD_TEST=ON
+cmake --build build/cpu-omp --target cifar10 -j4
+OMP_NUM_THREADS=4 build/cpu-omp/cifar10 --help
+```
+
 ## Build for CUDA
 
 The measured GPU was an RTX 5090 with compute capability 12.0, or sm_120.
@@ -100,6 +110,10 @@ MobileNetV2 uses width_mult=1.0, a stride-two 3x3 stem, the torchvision inverted
 residual stage schedule, grouped depthwise convolution and a ten-class head.
 Its classifier directly applies the linear layer. The PyTorch reference sets
 classifier dropout to Identity for this MVP.
+
+For 32x32 CIFAR-10 images, `--mobilenet_cifar_stem=true` keeps the stem and the
+first downsampling block at stride one. The default `false` retains the original
+torchvision stride schedule and its 1x1 terminal feature map.
 
 ## Alignment against PyTorch
 

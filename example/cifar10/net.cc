@@ -196,7 +196,8 @@ std::vector<std::shared_ptr<Tensor>> InvertedResidual::Forward(
   return {output};
 }
 
-MobileNetV2::MobileNetV2(int64_t num_classes) : nn::Module("MobileNetV2") {
+MobileNetV2::MobileNetV2(int64_t num_classes, bool mobilenet_cifar_stem)
+    : nn::Module("MobileNetV2") {
   CHECK_GT(num_classes, 0);
   const float eps = 1e-5f;
   const float momentum = 0.1f;
@@ -205,7 +206,8 @@ MobileNetV2::MobileNetV2(int64_t num_classes) : nn::Module("MobileNetV2") {
 
   modules_.emplace(
       "features.0.conv",
-      std::make_shared<nn::Conv2d>(3, current_channels, 3, 2, 1, 1, false));
+      std::make_shared<nn::Conv2d>(3, current_channels, 3,
+                                   mobilenet_cifar_stem ? 1 : 2, 1, 1, false));
   modules_.emplace("features.0.bn", std::make_shared<nn::BatchNorm2d>(
                                         current_channels, eps, momentum));
   modules_.emplace("features.0.relu6", std::make_shared<nn::ReLU6>());
@@ -227,7 +229,10 @@ MobileNetV2::MobileNetV2(int64_t num_classes) : nn::Module("MobileNetV2") {
     const int64_t repeats = setting[2];
     const int64_t first_stride = setting[3];
     for (int64_t block = 0; block < repeats; ++block) {
-      const int64_t stride = block == 0 ? first_stride : 1;
+      const int64_t stride =
+          block == 0 && !(mobilenet_cifar_stem && feature_index == 2)
+              ? first_stride
+              : 1;
       const std::string name = "features." + std::to_string(feature_index++);
       modules_.emplace(name, std::make_shared<InvertedResidual>(
                                  current_channels, out_channels, stride,

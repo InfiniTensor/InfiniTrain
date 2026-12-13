@@ -19,6 +19,7 @@ std::vector<std::shared_ptr<Tensor>> BatchNorm2dForward(
     const std::shared_ptr<Tensor> &running_var,
     const std::shared_ptr<Tensor> &num_batches_tracked, bool use_batch_stats,
     bool update_running_stats, float momentum_factor, float eps) {
+  CHECK(input->Dtype() == DataType::kFLOAT32);
   const auto &dims = input->Dims();
   CHECK_EQ(dims.size(), 4);
   const int64_t batch = dims[0];
@@ -113,6 +114,8 @@ std::vector<std::shared_ptr<Tensor>> BatchNorm2dBackward(
     const std::shared_ptr<Tensor> &save_mean,
     const std::shared_ptr<Tensor> &save_invstd, bool use_batch_stats,
     std::array<bool, 3> requested) {
+  CHECK(input->Dtype() == DataType::kFLOAT32);
+  CHECK(grad_output->Dtype() == DataType::kFLOAT32);
   const auto &dims = input->Dims();
   CHECK_EQ(dims.size(), 4);
   const int64_t batch = dims[0];

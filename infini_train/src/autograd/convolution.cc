@@ -19,10 +19,13 @@ Conv2d::Conv2d(std::array<int64_t, 2> stride, std::array<int64_t, 2> padding,
 std::vector<std::shared_ptr<Tensor>> Conv2d::Forward(
     const std::vector<std::shared_ptr<Tensor>> &inputs) {
   CHECK(inputs.size() == 2 || inputs.size() == 3);
+  const auto input =
+      (inputs[0]->IsContiguous() ? inputs[0] : inputs[0]->Contiguous());
   const auto bias = inputs.size() == 3 ? inputs[2] : nullptr;
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {inputs[0]->GetDevice().type(), "Conv2dForward"}, inputs[0], inputs[1],
-      bias, stride_, padding_, groups_)};
+      {input->GetDevice().type(), "Conv2dForward"}, input,
+      (inputs[1]->IsContiguous() ? inputs[1] : inputs[1]->Contiguous()), bias,
+      stride_, padding_, groups_)};
 }
 
 void Conv2d::SetupContext(const std::vector<std::shared_ptr<Tensor>> &inputs,
@@ -42,9 +45,12 @@ std::vector<std::shared_ptr<Tensor>> Conv2d::Backward(
                                       has_bias_ && needs[2]};
   auto gradients =
       Dispatcher::Instance().Call<std::vector<std::shared_ptr<Tensor>>>(
-          {grad_outputs[0]->GetDevice().type(), "Conv2dBackward"}, saved[0],
-          saved[1], grad_outputs[0]->Contiguous(), stride_, padding_, groups_,
-          requested);
+          {grad_outputs[0]->GetDevice().type(), "Conv2dBackward"},
+          (saved[0]->IsContiguous() ? saved[0] : saved[0]->Contiguous()),
+          (saved[1]->IsContiguous() ? saved[1] : saved[1]->Contiguous()),
+          (grad_outputs[0]->IsContiguous() ? grad_outputs[0]
+                                           : grad_outputs[0]->Contiguous()),
+          stride_, padding_, groups_, requested);
   gradients.resize(needs.size());
   return gradients;
 }

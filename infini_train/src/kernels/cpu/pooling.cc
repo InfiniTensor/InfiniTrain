@@ -8,6 +8,8 @@
 #include <memory>
 #include <vector>
 
+#include "glog/logging.h"
+
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
@@ -17,6 +19,7 @@ namespace infini_train::kernels::cpu {
 std::vector<std::shared_ptr<Tensor>> MaxPool2dForward(
     const std::shared_ptr<Tensor> &input, std::array<int64_t, 2> kernel_size,
     std::array<int64_t, 2> stride, std::array<int64_t, 2> padding) {
+  CHECK(input->Dtype() == DataType::kFLOAT32);
   ValidatePoolTensor(input);
   const Pool2dGeometry shape(input->Dims(), kernel_size, stride, padding);
   auto output =
@@ -55,6 +58,7 @@ std::shared_ptr<Tensor> MaxPool2dBackward(
     const std::shared_ptr<Tensor> &gradient,
     const std::shared_ptr<Tensor> &indices,
     const std::vector<int64_t> &input_dims) {
+  CHECK(gradient->Dtype() == DataType::kFLOAT32);
   ValidatePoolGradient(gradient, indices);
   auto result = std::make_shared<Tensor>(input_dims, DataType::kFLOAT32);
   result->Fill(0.0f);
@@ -69,6 +73,7 @@ std::shared_ptr<Tensor> MaxPool2dBackward(
 
 std::shared_ptr<Tensor> AdaptiveAvgPool2dForward(
     const std::shared_ptr<Tensor> &input, std::array<int64_t, 2> output_size) {
+  CHECK(input->Dtype() == DataType::kFLOAT32);
   ValidatePoolTensor(input);
   const Pool2dGeometry shape(input->Dims(), output_size);
   auto output =
@@ -100,6 +105,7 @@ std::shared_ptr<Tensor> AdaptiveAvgPool2dForward(
 std::shared_ptr<Tensor> AdaptiveAvgPool2dBackward(
     const std::shared_ptr<Tensor> &gradient,
     const std::vector<int64_t> &input_dims) {
+  CHECK(gradient->Dtype() == DataType::kFLOAT32);
   ValidatePoolTensor(gradient);
   const Pool2dGeometry shape(input_dims,
                              {gradient->Dims()[2], gradient->Dims()[3]});

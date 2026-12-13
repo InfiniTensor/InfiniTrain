@@ -29,9 +29,16 @@ BatchNorm2d::BatchNorm2d(std::shared_ptr<Tensor> running_mean,
 std::vector<std::shared_ptr<Tensor>> BatchNorm2d::Forward(
     const std::vector<std::shared_ptr<Tensor>> &inputs) {
   CHECK(inputs.size() == 1 || inputs.size() == 3);
-  const auto input = inputs[0]->Contiguous();
-  const auto weight = inputs.size() == 3 ? inputs[1]->Contiguous() : nullptr;
-  const auto bias = inputs.size() == 3 ? inputs[2]->Contiguous() : nullptr;
+  const auto input =
+      (inputs[0]->IsContiguous() ? inputs[0] : inputs[0]->Contiguous());
+  const auto weight =
+      inputs.size() == 3
+          ? (inputs[1]->IsContiguous() ? inputs[1] : inputs[1]->Contiguous())
+          : nullptr;
+  const auto bias =
+      inputs.size() == 3
+          ? (inputs[2]->IsContiguous() ? inputs[2] : inputs[2]->Contiguous())
+          : nullptr;
   return Dispatcher::Instance().Call<std::vector<std::shared_ptr<Tensor>>>(
       {input->GetDevice().type(), "BatchNorm2dForward"}, input, weight, bias,
       running_mean_, running_var_, num_batches_tracked_, use_batch_stats_,
@@ -45,10 +52,14 @@ void BatchNorm2d::SetupContext(
   ctx_.MarkNonDifferentiable({outputs[1], outputs[2]});
   has_affine_ = (inputs.size() == 3);
   if (has_affine_) {
-    ctx_.SaveForBackward({inputs[0]->Contiguous(), inputs[1]->Contiguous(),
-                          outputs[1], outputs[2]});
+    ctx_.SaveForBackward(
+        {(inputs[0]->IsContiguous() ? inputs[0] : inputs[0]->Contiguous()),
+         (inputs[1]->IsContiguous() ? inputs[1] : inputs[1]->Contiguous()),
+         outputs[1], outputs[2]});
   } else {
-    ctx_.SaveForBackward({inputs[0]->Contiguous(), outputs[1], outputs[2]});
+    ctx_.SaveForBackward(
+        {(inputs[0]->IsContiguous() ? inputs[0] : inputs[0]->Contiguous()),
+         outputs[1], outputs[2]});
   }
 }
 
@@ -67,8 +78,9 @@ std::vector<std::shared_ptr<Tensor>> BatchNorm2d::Backward(
   auto gradients =
       Dispatcher::Instance().Call<std::vector<std::shared_ptr<Tensor>>>(
           {grad_outputs[0]->GetDevice().type(), "BatchNorm2dBackward"},
-          grad_outputs[0]->Contiguous(), input, weight, save_mean, save_invstd,
-          use_batch_stats_, requested);
+          (grad_outputs[0]->IsContiguous() ? grad_outputs[0]
+                                           : grad_outputs[0]->Contiguous()),
+          input, weight, save_mean, save_invstd, use_batch_stats_, requested);
   gradients.resize(needs.size());
   return gradients;
 }

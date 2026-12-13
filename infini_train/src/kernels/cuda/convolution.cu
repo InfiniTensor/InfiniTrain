@@ -2,6 +2,7 @@
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <type_traits>
 #include <vector>
 
 #include <cub/block/block_reduce.cuh>
@@ -23,6 +24,24 @@ namespace infini_train::kernels::cuda {
 namespace {
 constexpr int kThreads = 256;
 constexpr int kMaxGridYZ = 65535;
+
+template <typename T>
+__device__ float ConvToFloat(T value) {
+  if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+    return __bfloat162float(value);
+  } else {
+    return value;
+  }
+}
+
+template <typename T>
+__device__ T ConvFromFloat(float value) {
+  if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+    return __float2bfloat16(value);
+  } else {
+    return value;
+  }
+}
 
 cudaStream_t ConvStream(Device device) {
   return dynamic_cast<core::cuda::CudaStream *>(
@@ -178,7 +197,7 @@ __global__ void Col2ImKernel(const T *__restrict__ columns,
             }
           }
         }
-        dst[pos] = sum;
+        dst[pos] = ConvFromFloat<T>(sum);
       }
     }
   }
@@ -206,7 +225,7 @@ __global__ void ReorderOutputKernel(const T *__restrict__ source,
           destination[packed_base + pos] = source[nchw_base + pos];
         } else {
           destination[nchw_base + pos] =
-              static_cast<float>(source[packed_base + pos]) + b_val;
+              ConvFromFloat<T>(ConvToFloat(source[packed_base + pos]) + b_val);
         }
       }
     }
@@ -225,7 +244,7 @@ __global__ void AddBiasNCHWKernel(T *__restrict__ output,
       for (int64_t pos =
                static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
            pos < spatial; pos += static_cast<int64_t>(blockDim.x) * gridDim.x) {
-        row[pos] = static_cast<float>(row[pos]) + b_val;
+        row[pos] = ConvFromFloat<T>(ConvToFloat(row[pos]) + b_val);
       }
     }
   }
@@ -243,7 +262,25 @@ __global__ void BiasGradientKernel(const T *gradient, T *bias,
   __shared__ typename Reduction::TempStorage temporary;
   const float reduced = Reduction(temporary).Sum(sum);
   if (threadIdx.x == 0) {
-    bias[blockIdx.x] = reduced;
+    bias[blockIdx.x] = ConvFromFloat<T>(reduced);
+  }
+}
+
+template <typename T>
+__global__ void PackPointwiseInputKernel(const T *input, T *packed,
+                                         int64_t channels, int64_t spatial,
+                                         int64_t batch) {
+  for (int64_t n = blockIdx.z; n < batch; n += gridDim.z) {
+    for (int64_t c = blockIdx.y; c < channels; c += gridDim.y) {
+      const T *source = input + (n * channels + c) * spatial;
+      T *destination = packed + c * (batch * spatial) + n * spatial;
+      for (int64_t position =
+               static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+           position < spatial;
+           position += static_cast<int64_t>(blockDim.x) * gridDim.x) {
+        destination[position] = source[position];
+      }
+    }
   }
 }
 
@@ -302,6 +339,7 @@ bool IsPointwise1x1(const Conv2dGeometry &s, int64_t groups) {
   return groups == 1 && s.kernel_h == 1 && s.kernel_w == 1 && s.stride_h == 1 &&
          s.stride_w == 1 && s.pad_h == 0 && s.pad_w == 0;
 }
+
 }  // namespace
 
 template <typename T>
@@ -336,9 +374,9 @@ std::shared_ptr<Tensor> Conv2dForwardImpl(const std::shared_ptr<Tensor> &input,
             .alpha = 1.0f,
             .beta = 0.0f,
             .batch_count = static_cast<int>(s.batch),
-            .stride_a = s.in_channels * s.spatial,
+            .stride_a = s.batch > 1 ? s.in_channels * s.spatial : 0,
             .stride_b = 0,
-            .stride_c = s.out_channels * s.spatial,
+            .stride_c = s.batch > 1 ? s.out_channels * s.spatial : 0,
             .input_dtype = input->Dtype(),
             .output_dtype = input->Dtype(),
         });
@@ -410,9 +448,9 @@ std::vector<std::shared_ptr<Tensor>> Conv2dBackwardImpl(
             .alpha = 1.0f,
             .beta = 0.0f,
             .batch_count = static_cast<int>(s.batch),
-            .stride_a = s.out_channels * s.spatial,
+            .stride_a = s.batch > 1 ? s.out_channels * s.spatial : 0,
             .stride_b = 0,
-            .stride_c = s.in_channels * s.spatial,
+            .stride_c = s.batch > 1 ? s.in_channels * s.spatial : 0,
             .input_dtype = input->Dtype(),
             .output_dtype = input->Dtype(),
         });
@@ -457,7 +495,24 @@ std::vector<std::shared_ptr<Tensor>> Conv2dBackwardImpl(
     result[0] = grad_input;
   }
   if (requested[1]) {
-    const auto columns = MakeColumns<T>(input, s);
+    std::shared_ptr<Tensor> columns;
+    if (is_1x1) {
+      columns = std::make_shared<Tensor>(
+          std::vector<int64_t>{s.in_channels, s.columns}, input->Dtype(),
+          device);
+      const int p_threads = SpatialThreads(s.spatial);
+      const dim3 pack_grid(
+          Blocks1D(s.spatial, 1024, p_threads),
+          static_cast<unsigned>(std::min<int64_t>(s.in_channels, kMaxGridYZ)),
+          static_cast<unsigned>(std::min<int64_t>(s.batch, kMaxGridYZ)));
+      PackPointwiseInputKernel<<<pack_grid, p_threads, 0, stream>>>(
+          static_cast<const T *>(input->DataPtr()),
+          static_cast<T *>(columns->DataPtr()), s.in_channels, s.spatial,
+          s.batch);
+      CUDA_CHECK(cudaGetLastError());
+    } else {
+      columns = MakeColumns<T>(input, s);
+    }
     auto grad_weight =
         std::make_shared<Tensor>(weight->Dims(), input->Dtype(), device);
     GroupedMatmul(packed, columns, grad_weight, false, true,

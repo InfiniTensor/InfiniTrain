@@ -53,7 +53,8 @@ class InvertedResidual : public nn::Module {
 
 class MobileNetV2 : public nn::Module {
  public:
-  explicit MobileNetV2(int64_t num_classes = 10);
+  explicit MobileNetV2(int64_t num_classes = 10,
+                       bool mobilenet_cifar_stem = false);
   void InitializeWeights(uint32_t seed = 42);
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &inputs) override;
