@@ -96,7 +96,9 @@ std::shared_ptr<Tensor> Reduce(const std::shared_ptr<Tensor> &tensor) {
       ProcessGroupFactory::Instance(device.type())
           ->Get(GetTensorParallelProcessGroupName(device.Rank().GlobalRank()));
 
-  auto output = std::make_shared<Tensor>(*tensor);
+  auto output =
+      std::make_shared<Tensor>(tensor->Dims(), tensor->Dtype(), device);
+  output->CopyFrom(*tensor);
 
   tp_group->AllReduce(output, comm::ReduceOpType::kSum, false);
   return output;
