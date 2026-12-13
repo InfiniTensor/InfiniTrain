@@ -564,6 +564,14 @@ TEST_P(TensorStrideTest, SingleRankAllGatherFromView) {
 }
 #endif
 
+TEST_P(TensorStrideTest, CudaCrossEntropyRowOffset) {
+  if (!GetDevice().IsCUDA()) GTEST_SKIP();
+#ifdef USE_CUDA
+  EXPECT_EQ(kernels::cuda::ProbeCrossEntropyOffset(32768, 65536),
+            size_t{1} << 31);
+#endif
+}
+
 TEST_P(TensorStrideTest, CudaOperandLayouts) {
   if (GetDevice().type() != Device::DeviceType::kCUDA) GTEST_SKIP();
   const auto device = GetDevice();

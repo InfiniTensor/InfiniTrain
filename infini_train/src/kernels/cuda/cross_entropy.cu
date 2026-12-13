@@ -14,6 +14,10 @@
 
 #include "infini_train/src/core/runtime/cuda/cuda_dispatch.h"
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
+#include "infini_train/src/kernels/cuda/common/launch.h"
+#ifdef INFINI_TRAIN_TEST_CUDA_LAUNCH
+#include "infini_train/src/kernels/cuda/common/launch_trace.h"
+#endif
 #include "infini_train/src/kernels/cuda/common/stride.cuh"
 
 namespace infini_train::kernels::cuda {
@@ -25,7 +29,12 @@ template <size_t BLOCK_SIZE, typename TargetType, typename InputType>
 __global__ void CrossEntropyForwardKernel(
     const InputType *__restrict__ input_ptr,
     const TargetType *__restrict__ target_ptr, InputType *__restrict__ loss_ptr,
-    int bs, int num_classes) {
+    int bs, int num_classes
+#ifdef INFINI_TRAIN_TEST_CUDA_LAUNCH
+    ,
+    size_t *probe = nullptr
+#endif
+) {
   __shared__ struct {
     float max_logit;
     float sum_exp;
@@ -39,7 +48,13 @@ __global__ void CrossEntropyForwardKernel(
   }
 
   const int tid = threadIdx.x;
-  const size_t base = sample_idx * num_classes;
+  const size_t base = static_cast<size_t>(sample_idx) * num_classes;
+#ifdef INFINI_TRAIN_TEST_CUDA_LAUNCH
+  if (probe) {
+    if (sample_idx == bs - 1 && tid == 0) *probe = base;
+    return;
+  }
+#endif
 
   if (tid == 0) {
     shared.target_class = target_ptr[sample_idx];
@@ -82,19 +97,32 @@ __global__ void CrossEntropyForwardKernel(
   }
 }
 
+#ifdef INFINI_TRAIN_TEST_CUDA_LAUNCH
+size_t ProbeCrossEntropyOffset(int row, int classes) {
+  size_t *probe = nullptr;
+  size_t offset = 0;
+  CHECK_EQ(cudaMalloc(&probe, sizeof(offset)), cudaSuccess);
+  CrossEntropyForwardKernel<kCrossEntropyThreads, int64_t, float>
+      <<<row + 1, kCrossEntropyThreads>>>(nullptr, nullptr, nullptr, row + 1,
+                                          classes, probe);
+  CHECK_EQ(cudaMemcpy(&offset, probe, sizeof(offset), cudaMemcpyDeviceToHost),
+           cudaSuccess);
+  CHECK_EQ(cudaFree(probe), cudaSuccess);
+  return offset;
+}
+#endif
+
 std::shared_ptr<Tensor> CrossEntropyForward(
     const std::shared_ptr<Tensor> &input,
     const std::shared_ptr<Tensor> &target) {
-  const auto &input_dims = input->Dims();
-  CHECK_GE(input_dims.size(), 2);
-  const int bs = std::accumulate(input_dims.rbegin() + 1, input_dims.rend(), 1,
-                                 std::multiplies<int64_t>{});
-  const int num_classes = *input_dims.rbegin();
+  const auto shape = CheckedCrossEntropyShape(*input, *target);
+  const int bs = shape.rows;
+  const int num_classes = shape.classes;
 
   auto batched_output = std::make_shared<Tensor>(
       std::vector<int64_t>{bs}, input->Dtype(), input->GetDevice());
 
-  constexpr int threads_per_block = 256;
+  constexpr int threads_per_block = kCrossEntropyThreads;
   int num_blocks = bs;
 
   auto device = target->GetDevice();
@@ -214,26 +242,24 @@ __global__ void CrossEntropyBackwardKernel(
 std::shared_ptr<Tensor> CrossEntropyBackward(
     const std::shared_ptr<Tensor> &input, const std::shared_ptr<Tensor> &target,
     const std::shared_ptr<Tensor> &grad_output) {
-  const auto &input_dims = input->Dims();
-  CHECK_GE(input_dims.size(), 2);
-  const int bs = std::accumulate(input_dims.rbegin() + 1, input_dims.rend(), 1,
-                                 std::multiplies<int64_t>{});
-  const int num_classes = *input_dims.rbegin();
+  const auto shape =
+      CheckedCrossEntropyShape(*input, *target, grad_output.get());
+  const int bs = shape.rows;
+  const int num_classes = shape.classes;
 
   auto input_casted =
       input->Dtype() == grad_output->Dtype()
           ? input
           : std::make_shared<Tensor>(input->To(grad_output->Dtype()));
-  if (input_dims.size() > 8) input_casted = stride::Prepare(input_casted);
+  if (input->Dims().size() > 8) input_casted = stride::Prepare(input_casted);
   const auto layout = LayoutOf(input_casted);
   const auto class_stride = input_casted->Strides().back();
   const auto labels = stride::Prepare(target);
 
-  CHECK_EQ(grad_output->Dims().size(), 0);
   auto grad_input = std::make_shared<Tensor>(
       input_casted->Dims(), input_casted->Dtype(), grad_output->GetDevice());
 
-  constexpr int threads_per_block = 256;
+  constexpr int threads_per_block = kCrossEntropyThreads;
   int num_blocks = bs;
 
   auto device = target->GetDevice();

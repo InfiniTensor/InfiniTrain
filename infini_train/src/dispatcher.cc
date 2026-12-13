@@ -9,6 +9,8 @@
 #include "infini_train/include/tensor.h"
 #include "infini_train/include/utils/string_utils.h"
 
+#include "infini_train/src/kernels/cuda/common/launch.h"
+
 #ifdef PROFILE_MODE
 #include "infini_train/include/profiler.h"
 #endif
@@ -40,6 +42,18 @@ const KernelFunction &Dispatcher::GetKernel(const KeyT &key) const {
 }
 
 namespace stride {
+void PreflightCuda(const std::string &name, const TensorPtr &input,
+                   const TensorPtr &target) {
+  if (name == "CrossEntropyForward")
+    kernels::cuda::CheckedCrossEntropyShape(*input, *target);
+}
+
+void PreflightCuda(const std::string &name, const TensorPtr &input,
+                   const TensorPtr &target, const TensorPtr &grad) {
+  if (name == "CrossEntropyBackward")
+    kernels::cuda::CheckedCrossEntropyShape(*input, *target, grad.get());
+}
+
 const Tensor *FirstNonContiguous(const TensorPtr &tensor, size_t min_rank) {
   return tensor && !tensor->IsContiguous() && tensor->Dims().size() >= min_rank
              ? tensor.get()

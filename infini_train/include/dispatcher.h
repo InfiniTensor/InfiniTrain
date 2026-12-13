@@ -29,6 +29,13 @@ namespace stride {
 using TensorPtr = std::shared_ptr<Tensor>;
 using TensorList = std::vector<TensorPtr>;
 
+template <class... Args>
+void PreflightCuda(const std::string &, const Args &...) {}
+void PreflightCuda(const std::string &name, const TensorPtr &input,
+                   const TensorPtr &target);
+void PreflightCuda(const std::string &name, const TensorPtr &input,
+                   const TensorPtr &target, const TensorPtr &grad);
+
 const Tensor *FirstNonContiguous(const TensorPtr &tensor, size_t min_rank = 0);
 const Tensor *FirstNonContiguous(const TensorList &tensors,
                                  size_t min_rank = 0);
@@ -130,6 +137,8 @@ class Dispatcher {
          (key.first == Device::DeviceType::kCUDA && !std::is_void_v<RetT> &&
           key.second != "StridedCopy" &&
           (stride::FirstNonContiguous(args, 9) || ...)))) {
+      if (key.first == Device::DeviceType::kCUDA)
+        stride::PreflightCuda(key.second, args...);
       if constexpr (std::is_void_v<RetT>) {
         size_t index = 0;
         auto validate = [&](const auto &arg) {
