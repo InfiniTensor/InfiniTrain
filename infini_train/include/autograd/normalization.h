@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <vector>
 
@@ -26,5 +27,34 @@ class LayerNorm : public Function {
 
  private:
   const float eps_ = 1e-5f;
+};
+
+class BatchNorm2d : public Function {
+ public:
+  static constexpr char kType[] = "BatchNorm2dFunction";
+
+  BatchNorm2d(bool training, float momentum, float eps,
+              std::shared_ptr<Tensor> running_mean,
+              std::shared_ptr<Tensor> running_var,
+              std::shared_ptr<Tensor> num_batches_tracked = nullptr,
+              int32_t act_type = 0);
+
+  std::vector<std::shared_ptr<Tensor>> Forward(
+      const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
+  void SetupContext(
+      const std::vector<std::shared_ptr<Tensor>> &input_tensors,
+      const std::vector<std::shared_ptr<Tensor>> &output_tensors) override;
+  std::vector<std::shared_ptr<Tensor>> Backward(
+      const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
+
+ private:
+  const bool training_ = true;
+  const float momentum_ = 0.1f;
+  const float eps_ = 1e-5f;
+  std::shared_ptr<Tensor> running_mean_;
+  std::shared_ptr<Tensor> running_var_;
+  std::shared_ptr<Tensor> num_batches_tracked_;
+  const int32_t act_type_ = 0;  // 0=None, 1=ReLU, 2=ReLU6
+  bool affine_ = true;
 };
 }  // namespace infini_train::autograd

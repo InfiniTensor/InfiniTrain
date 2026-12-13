@@ -81,6 +81,24 @@ __global__ void CrossEntropyForwardKernel(
   }
 }
 
+template <size_t BLOCK_SIZE, typename InputType>
+__global__ void CrossEntropyMeanReduceKernel(
+    const InputType *__restrict__ batched_loss_ptr,
+    InputType *__restrict__ scalar_loss_ptr, int bs) {
+  __shared__
+      typename cub::BlockReduce<double, BLOCK_SIZE>::TempStorage temp_storage;
+  double acc = 0.0;
+  for (int i = threadIdx.x; i < bs; i += static_cast<int>(BLOCK_SIZE)) {
+    acc += static_cast<double>(common::cuda::Cast<float>(batched_loss_ptr[i]));
+  }
+  const double total =
+      cub::BlockReduce<double, BLOCK_SIZE>(temp_storage).Sum(acc);
+  if (threadIdx.x == 0) {
+    scalar_loss_ptr[0] = common::cuda::Cast<InputType>(
+        static_cast<float>(total / static_cast<double>(bs)));
+  }
+}
+
 std::shared_ptr<Tensor> CrossEntropyForward(
     const std::shared_ptr<Tensor> &input,
     const std::shared_ptr<Tensor> &target) {
@@ -92,6 +110,8 @@ std::shared_ptr<Tensor> CrossEntropyForward(
 
   auto batched_output = std::make_shared<Tensor>(
       std::vector<int64_t>{bs}, input->Dtype(), input->GetDevice());
+  auto loss = std::make_shared<Tensor>(std::vector<int64_t>{}, input->Dtype(),
+                                       input->GetDevice());
 
   constexpr int threads_per_block = 256;
   int num_blocks = bs;
@@ -103,9 +123,8 @@ std::shared_ptr<Tensor> CrossEntropyForward(
               ->GetStream(device))
           ->cuda_stream();
 
-  return core::cuda::DispatchCudaFunc<
-      DataTypeList<DataType::kUINT8, DataType::kINT64>,
-      DataTypeList<INFINI_ALL_FLOATING_TYPES>>(
+  core::cuda::DispatchCudaFunc<DataTypeList<DataType::kUINT8, DataType::kINT64>,
+                               DataTypeList<INFINI_ALL_FLOATING_TYPES>>(
       {target->Dtype(), input->Dtype()},
       [=]<typename Ttarget, typename Tinput>() {
         const Ttarget *target_ptr =
@@ -113,30 +132,17 @@ std::shared_ptr<Tensor> CrossEntropyForward(
         const Tinput *input_ptr = static_cast<const Tinput *>(input->DataPtr());
         Tinput *batched_loss_ptr =
             static_cast<Tinput *>(batched_output->DataPtr());
-        // FIXME(dcj): Replace the host FP64 accumulation below with a GPU FP32
-        // hierarchical reduction to remove the D2H/H2D transfers and host
-        // synchronization.
+        Tinput *loss_ptr = static_cast<Tinput *>(loss->DataPtr());
+
         CrossEntropyForwardKernel<threads_per_block, Ttarget, Tinput>
             <<<num_blocks, threads_per_block, 0, cuda_stream>>>(
                 input_ptr, target_ptr, batched_loss_ptr, bs, num_classes);
-
-        auto loss_cpu = batched_output->To(Device());
-        auto loss = std::make_shared<Tensor>(std::vector<int64_t>{},
-                                             input->Dtype(), Device());
-        auto loss_cpu_typed_ptr =
-            static_cast<const Tinput *>(loss_cpu.DataPtr());
-        const double loss_sum = std::accumulate(
-            loss_cpu_typed_ptr, loss_cpu_typed_ptr + bs, 0.0,
-            [](double acc, const Tinput &val) {
-              return acc + static_cast<double>(common::cuda::Cast<float>(val));
-            });
-        const float loss_mean =
-            static_cast<float>(loss_sum / static_cast<double>(bs));
-        static_cast<Tinput *>(loss->DataPtr())[0] = loss_mean;
-
-        return std::make_shared<Tensor>(loss->To(input->GetDevice()));
+        CrossEntropyMeanReduceKernel<threads_per_block, Tinput>
+            <<<1, threads_per_block, 0, cuda_stream>>>(batched_loss_ptr,
+                                                       loss_ptr, bs);
       },
       "CUDA CrossEntropyForward");
+  return loss;
 }
 
 template <size_t BLOCK_SIZE, typename TargetType, typename InputType>

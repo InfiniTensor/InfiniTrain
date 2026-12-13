@@ -3,6 +3,8 @@
 #include <stdint.h>
 
 #include <memory>
+#include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "infini_train/include/device.h"
@@ -42,5 +44,42 @@ class RMSNorm : public CloneableModule<RMSNorm> {
 
  private:
   float eps_ = 1e-5f;
+};
+
+class BatchNorm2d : public CloneableModule<BatchNorm2d> {
+ public:
+  static constexpr char kType[] = "BatchNorm2d";
+  static constexpr char kParamWeightName[] = "weight";
+  static constexpr char kParamBiasName[] = "bias";
+  static constexpr char kBufferRunningMeanName[] = "running_mean";
+  static constexpr char kBufferRunningVarName[] = "running_var";
+  static constexpr char kBufferNumBatchesTrackedName[] = "num_batches_tracked";
+
+  BatchNorm2d(int64_t num_features, float eps = 1e-5f, float momentum = 0.1f,
+              bool affine = true, bool track_running_stats = true,
+              Device device = Device());
+
+  std::vector<std::shared_ptr<Tensor>> Forward(
+      const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
+
+  // Fused BatchNorm2d + Activation (act_type: 0=None, 1=ReLU, 2=ReLU6).
+  std::vector<std::shared_ptr<Tensor>> ForwardWithActivation(
+      const std::vector<std::shared_ptr<Tensor>> &input_tensors,
+      int32_t act_type);
+
+  void LoadStateDict(
+      const std::unordered_map<std::string, std::shared_ptr<Tensor>>
+          &state_dict) override;
+
+ private:
+  void ResetParameters();
+  void ResetRunningStats();
+
+  const int64_t num_features_ = 0;
+  const float eps_ = 1e-5f;
+  const float momentum_ = 0.1f;
+  const bool affine_ = true;
+  const bool track_running_stats_ = true;
+  int64_t num_batches_tracked_ = 0;
 };
 }  // namespace infini_train::nn

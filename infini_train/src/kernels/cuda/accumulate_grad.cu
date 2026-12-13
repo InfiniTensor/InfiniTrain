@@ -1,6 +1,13 @@
+#include <algorithm>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <memory>
+#include <vector>
 
+#include "glog/logging.h"
+
+#include "infini_train/include/common/common.h"
 #include "infini_train/include/common/cuda/kernel_helper.cuh"
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/dispatcher.h"
@@ -10,12 +17,188 @@
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
 
 namespace infini_train::kernels::cuda {
+namespace {
+template <typename T, int VecSize>
+struct __align__(sizeof(T) * VecSize) AlignedOptVec {
+  T val[VecSize];
+};
+
+template <typename T>
+constexpr int kOptVecSize = 16 / sizeof(T);
+
+inline bool Is16ByteAligned(const void *p) {
+  return (reinterpret_cast<uintptr_t>(p) & 15ULL) == 0ULL;
+}
+
+constexpr int kMultiTensorChunk = 64;
+
+struct MultiTensorSgdArgs {
+  int num_tensors;
+  const float *grads[kMultiTensorChunk];
+  float *params[kMultiTensorChunk];
+  float *bufs[kMultiTensorChunk];
+  size_t numels[kMultiTensorChunk];
+};
+
+struct MultiTensorZeroArgs {
+  int num_tensors;
+  void *ptrs[kMultiTensorChunk];
+  size_t bytes[kMultiTensorChunk];
+};
+
+template <typename T, int VecSize>
+__global__ void AccumulateGradVecKernel(const T *__restrict__ grad_ptr,
+                                        float rate, T *__restrict__ tensor_ptr,
+                                        size_t num_elements) {
+  using VecT = AlignedOptVec<T, VecSize>;
+  const size_t num_vecs = num_elements / VecSize;
+  const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+  const T rate_t = common::cuda::Cast<T>(rate);
+  for (size_t vid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       vid < num_vecs; vid += stride) {
+    const VecT gv = *reinterpret_cast<const VecT *>(grad_ptr + vid * VecSize);
+    VecT tv = *reinterpret_cast<VecT *>(tensor_ptr + vid * VecSize);
+#pragma unroll
+    for (int i = 0; i < VecSize; ++i) {
+      tv.val[i] += common::cuda::Mul(gv.val[i], rate_t);
+    }
+    *reinterpret_cast<VecT *>(tensor_ptr + vid * VecSize) = tv;
+  }
+  const size_t tail_start = num_vecs * VecSize;
+  for (size_t idx = tail_start + static_cast<size_t>(blockIdx.x) * blockDim.x +
+                    threadIdx.x;
+       idx < num_elements; idx += stride) {
+    tensor_ptr[idx] += common::cuda::Mul(grad_ptr[idx], rate_t);
+  }
+}
+
+__global__ void MultiTensorSGDStepFP32Kernel(MultiTensorSgdArgs args,
+                                             float learning_rate,
+                                             float momentum, float weight_decay,
+                                             bool nesterov,
+                                             bool has_momentum_buf) {
+  const int t = static_cast<int>(blockIdx.y);
+  if (t >= args.num_tensors) {
+    return;
+  }
+  const size_t n = args.numels[t];
+  const float *__restrict__ g = args.grads[t];
+  float *__restrict__ p = args.params[t];
+  float *__restrict__ b = args.bufs[t];
+
+  const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+
+  const bool aligned =
+      ((reinterpret_cast<uintptr_t>(g) | reinterpret_cast<uintptr_t>(p) |
+        reinterpret_cast<uintptr_t>(b)) &
+       15ULL) == 0ULL;
+  if (aligned && n >= 4) {
+    const size_t n4 = n / 4;
+    const float4 *__restrict__ g4 = reinterpret_cast<const float4 *>(g);
+    float4 *__restrict__ p4 = reinterpret_cast<float4 *>(p);
+    float4 *__restrict__ b4 = reinterpret_cast<float4 *>(b);
+    for (size_t vid = tid; vid < n4; vid += stride) {
+      const float4 gv = g4[vid];
+      float4 pv = p4[vid];
+      float4 bv = (b4 != nullptr && has_momentum_buf)
+                      ? b4[vid]
+                      : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      float dp[4] = {gv.x, gv.y, gv.z, gv.w};
+      float pp[4] = {pv.x, pv.y, pv.z, pv.w};
+      float bp[4] = {bv.x, bv.y, bv.z, bv.w};
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        if (weight_decay != 0.0f) {
+          dp[i] = fmaf(weight_decay, pp[i], dp[i]);
+        }
+        if (momentum != 0.0f) {
+          float nb = dp[i];
+          if (has_momentum_buf) {
+            nb = fmaf(momentum, bp[i], nb);
+          }
+          bp[i] = nb;
+          dp[i] = nesterov ? fmaf(momentum, nb, dp[i]) : nb;
+        }
+        pp[i] = fmaf(-learning_rate, dp[i], pp[i]);
+      }
+      if (b4 != nullptr && momentum != 0.0f) {
+        b4[vid] = make_float4(bp[0], bp[1], bp[2], bp[3]);
+      }
+      p4[vid] = make_float4(pp[0], pp[1], pp[2], pp[3]);
+    }
+    const size_t tail_start = n4 * 4;
+    for (size_t idx = tail_start + tid; idx < n; idx += stride) {
+      float pv = p[idx];
+      float dp = g[idx];
+      if (weight_decay != 0.0f) {
+        dp = fmaf(weight_decay, pv, dp);
+      }
+      if (momentum != 0.0f) {
+        float nb = dp;
+        if (has_momentum_buf) {
+          nb = fmaf(momentum, b[idx], nb);
+        }
+        b[idx] = nb;
+        dp = nesterov ? fmaf(momentum, nb, dp) : nb;
+      }
+      p[idx] = fmaf(-learning_rate, dp, pv);
+    }
+  } else {
+    for (size_t idx = tid; idx < n; idx += stride) {
+      float pv = p[idx];
+      float dp = g[idx];
+      if (weight_decay != 0.0f) {
+        dp = fmaf(weight_decay, pv, dp);
+      }
+      if (momentum != 0.0f) {
+        float nb = dp;
+        if (has_momentum_buf) {
+          nb = fmaf(momentum, b[idx], nb);
+        }
+        b[idx] = nb;
+        dp = nesterov ? fmaf(momentum, nb, dp) : nb;
+      }
+      p[idx] = fmaf(-learning_rate, dp, pv);
+    }
+  }
+}
+
+__global__ void MultiTensorZeroKernel(MultiTensorZeroArgs args) {
+  const int t = static_cast<int>(blockIdx.y);
+  if (t >= args.num_tensors) {
+    return;
+  }
+  const size_t n_bytes = args.bytes[t];
+  uint8_t *__restrict__ base = static_cast<uint8_t *>(args.ptrs[t]);
+  const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+
+  if (((reinterpret_cast<uintptr_t>(base) & 15ULL) == 0ULL) && n_bytes >= 16) {
+    const size_t n16 = n_bytes / 16;
+    uint4 *__restrict__ v16 = reinterpret_cast<uint4 *>(base);
+    const uint4 zero16 = make_uint4(0U, 0U, 0U, 0U);
+    for (size_t vid = tid; vid < n16; vid += stride) {
+      v16[vid] = zero16;
+    }
+    const size_t tail = n16 * 16;
+    for (size_t i = tail + tid; i < n_bytes; i += stride) {
+      base[i] = 0;
+    }
+  } else {
+    for (size_t i = tid; i < n_bytes; i += stride) {
+      base[i] = 0;
+    }
+  }
+}
+}  // namespace
 
 template <typename T>
 __global__ void AccumulateGradKernel(const T *grad_ptr, float rate,
                                      T *tensor_ptr, size_t num_elements) {
-  int idx = blockIdx.x * blockDim.x + threadIdx.x;
-  if (idx < num_elements) {
+  const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+  for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       idx < num_elements; idx += stride) {
     tensor_ptr[idx] +=
         common::cuda::Mul(grad_ptr[idx], common::cuda::Cast<T>(rate));
   }
@@ -23,10 +206,10 @@ __global__ void AccumulateGradKernel(const T *grad_ptr, float rate,
 
 void AccumulateGrad(const std::shared_ptr<Tensor> &gradient, float rate,
                     const std::shared_ptr<Tensor> &tensor) {
-  size_t num_elements = gradient->NumElements();
-
-  int threads_per_block = 256;
-  int num_blocks = (num_elements + threads_per_block - 1) / threads_per_block;
+  const size_t num_elements = gradient->NumElements();
+  if (num_elements == 0) {
+    return;
+  }
 
   auto device = tensor->GetDevice();
   const auto &cuda_stream =
@@ -38,9 +221,24 @@ void AccumulateGrad(const std::shared_ptr<Tensor> &gradient, float rate,
   core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
       gradient->Dtype(),
       [=]<typename T>() {
-        AccumulateGradKernel<<<num_blocks, threads_per_block, 0, cuda_stream>>>(
-            static_cast<const T *>(gradient->DataPtr()), rate,
-            static_cast<T *>(tensor->DataPtr()), num_elements);
+        const T *g_ptr = static_cast<const T *>(gradient->DataPtr());
+        T *t_ptr = static_cast<T *>(tensor->DataPtr());
+        constexpr int kVec = kOptVecSize<T>;
+        constexpr int kBlock = 256;
+        if (num_elements >= static_cast<size_t>(kVec) &&
+            Is16ByteAligned(g_ptr) && Is16ByteAligned(t_ptr)) {
+          const size_t num_vecs = num_elements / kVec;
+          const int num_blocks = static_cast<int>(
+              std::min<size_t>(CEIL_DIV(num_vecs, kBlock), 65535));
+          AccumulateGradVecKernel<T, kVec>
+              <<<num_blocks, kBlock, 0, cuda_stream>>>(g_ptr, rate, t_ptr,
+                                                       num_elements);
+        } else {
+          const int num_blocks = static_cast<int>(
+              std::min<size_t>(CEIL_DIV(num_elements, kBlock), 65535));
+          AccumulateGradKernel<<<num_blocks, kBlock, 0, cuda_stream>>>(
+              g_ptr, rate, t_ptr, num_elements);
+        }
       },
       "CUDA AccumulateGrad");
 }
@@ -106,6 +304,156 @@ void AdamAccumulateGrad(const std::shared_ptr<Tensor> &grad,
       },
       "CUDA AdamAccumulateGrad");
 }
+
+template <typename T>
+__global__ void SGDStepKernel(const T *__restrict__ grad_data,
+                              T *__restrict__ param_data,
+                              T *__restrict__ buf_data, size_t num_elements,
+                              float learning_rate, float momentum,
+                              float weight_decay, bool nesterov,
+                              bool has_momentum_buf) {
+  size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= num_elements) {
+    return;
+  }
+
+  float p = common::cuda::Cast<float>(param_data[idx]);
+  float d_p = common::cuda::Cast<float>(grad_data[idx]);
+  if (weight_decay != 0.0f) {
+    d_p += weight_decay * p;
+  }
+  if (momentum != 0.0f) {
+    float b = d_p;
+    if (has_momentum_buf) {
+      b += momentum * common::cuda::Cast<float>(buf_data[idx]);
+    }
+    buf_data[idx] = common::cuda::Cast<T>(b);
+    d_p = nesterov ? (d_p + momentum * b) : b;
+  }
+  param_data[idx] = common::cuda::Cast<T>(p - learning_rate * d_p);
+}
+
+void SGDStep(const std::shared_ptr<Tensor> &grad,
+             const std::shared_ptr<Tensor> &param,
+             const std::shared_ptr<Tensor> &momentum_buf, float learning_rate,
+             float momentum, float weight_decay, bool nesterov,
+             bool has_momentum_buf) {
+  CHECK_EQ(grad->NumElements(), param->NumElements());
+  CHECK(grad->Dtype() == param->Dtype());
+  if (momentum != 0.0f) {
+    CHECK_NOTNULL(momentum_buf);
+    CHECK_EQ(momentum_buf->NumElements(), param->NumElements());
+    CHECK(momentum_buf->Dtype() == param->Dtype());
+  }
+
+  const size_t num_elements = param->NumElements();
+  if (num_elements == 0) {
+    return;
+  }
+
+  const int threads_per_block = 256;
+  const int num_blocks = static_cast<int>(
+      (num_elements + threads_per_block - 1) / threads_per_block);
+
+  auto device = param->GetDevice();
+  const auto &cuda_stream =
+      dynamic_cast<infini_train::core::cuda::CudaStream *>(
+          infini_train::core::GetDeviceGuardImpl(device.type())
+              ->GetStream(device))
+          ->cuda_stream();
+
+  core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
+      param->Dtype(),
+      [=]<typename T>() {
+        SGDStepKernel<T><<<num_blocks, threads_per_block, 0, cuda_stream>>>(
+            static_cast<const T *>(grad->DataPtr()),
+            static_cast<T *>(param->DataPtr()),
+            momentum_buf ? static_cast<T *>(momentum_buf->DataPtr()) : nullptr,
+            num_elements, learning_rate, momentum, weight_decay, nesterov,
+            has_momentum_buf);
+      },
+      "CUDA SGDStep");
+}
+
+void MultiTensorSGDStep(const std::vector<std::shared_ptr<Tensor>> &grads,
+                        const std::vector<std::shared_ptr<Tensor>> &params,
+                        const std::vector<std::shared_ptr<Tensor>> &bufs,
+                        float learning_rate, float momentum, float weight_decay,
+                        bool nesterov, bool has_momentum_buf) {
+  CHECK_EQ(grads.size(), params.size());
+  if (params.empty()) {
+    return;
+  }
+  auto device = params[0]->GetDevice();
+  const auto &cuda_stream =
+      dynamic_cast<infini_train::core::cuda::CudaStream *>(
+          infini_train::core::GetDeviceGuardImpl(device.type())
+              ->GetStream(device))
+          ->cuda_stream();
+
+  constexpr int kBlock = 256;
+  const size_t total = params.size();
+  for (size_t base = 0; base < total; base += kMultiTensorChunk) {
+    MultiTensorSgdArgs args{};
+    const size_t cnt =
+        std::min<size_t>(static_cast<size_t>(kMultiTensorChunk), total - base);
+    args.num_tensors = static_cast<int>(cnt);
+    size_t max_numel = 0;
+    for (size_t i = 0; i < cnt; ++i) {
+      const auto &g = grads[base + i];
+      const auto &p = params[base + i];
+      const auto &b = (momentum != 0.0f) ? bufs[base + i] : nullptr;
+      args.grads[i] = static_cast<const float *>(g->DataPtr());
+      args.params[i] = static_cast<float *>(p->DataPtr());
+      args.bufs[i] = b ? static_cast<float *>(b->DataPtr()) : nullptr;
+      args.numels[i] = p->NumElements();
+      max_numel = std::max(max_numel, args.numels[i]);
+    }
+    if (max_numel == 0) {
+      continue;
+    }
+    const unsigned int gx = static_cast<unsigned int>(std::max<size_t>(
+        1, std::min<size_t>(CEIL_DIV(max_numel, kBlock * 4), 128)));
+    const dim3 grid(gx, static_cast<unsigned int>(cnt));
+    MultiTensorSGDStepFP32Kernel<<<grid, kBlock, 0, cuda_stream>>>(
+        args, learning_rate, momentum, weight_decay, nesterov,
+        has_momentum_buf);
+  }
+}
+
+void MultiTensorZero(const std::vector<std::shared_ptr<Tensor>> &tensors) {
+  if (tensors.empty()) {
+    return;
+  }
+  auto device = tensors[0]->GetDevice();
+  const auto &cuda_stream =
+      dynamic_cast<infini_train::core::cuda::CudaStream *>(
+          infini_train::core::GetDeviceGuardImpl(device.type())
+              ->GetStream(device))
+          ->cuda_stream();
+
+  constexpr int kBlock = 256;
+  const size_t total = tensors.size();
+  for (size_t base = 0; base < total; base += kMultiTensorChunk) {
+    MultiTensorZeroArgs args{};
+    const size_t cnt =
+        std::min<size_t>(static_cast<size_t>(kMultiTensorChunk), total - base);
+    args.num_tensors = static_cast<int>(cnt);
+    size_t max_bytes = 0;
+    for (size_t i = 0; i < cnt; ++i) {
+      args.ptrs[i] = tensors[base + i]->DataPtr();
+      args.bytes[i] = tensors[base + i]->SizeInBytes();
+      max_bytes = std::max(max_bytes, args.bytes[i]);
+    }
+    if (max_bytes == 0) {
+      continue;
+    }
+    const unsigned int gx = static_cast<unsigned int>(std::max<size_t>(
+        1, std::min<size_t>(CEIL_DIV(max_bytes, kBlock * 16), 128)));
+    const dim3 grid(gx, static_cast<unsigned int>(cnt));
+    MultiTensorZeroKernel<<<grid, kBlock, 0, cuda_stream>>>(args);
+  }
+}
 }  // namespace infini_train::kernels::cuda
 
 #define REGISTER_CUDA_ACCUMULATE_GRAD_KERNEL(kernel_name)               \
@@ -114,5 +462,8 @@ void AdamAccumulateGrad(const std::shared_ptr<Tensor> &grad,
 
 REGISTER_CUDA_ACCUMULATE_GRAD_KERNEL(AccumulateGrad)
 REGISTER_CUDA_ACCUMULATE_GRAD_KERNEL(AdamAccumulateGrad)
+REGISTER_CUDA_ACCUMULATE_GRAD_KERNEL(SGDStep)
+REGISTER_CUDA_ACCUMULATE_GRAD_KERNEL(MultiTensorSGDStep)
+REGISTER_CUDA_ACCUMULATE_GRAD_KERNEL(MultiTensorZero)
 
 #undef REGISTER_CUDA_ACCUMULATE_GRAD_KERNEL

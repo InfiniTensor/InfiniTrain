@@ -1,4 +1,5 @@
 #include <cstddef>
+#include <cstdint>
 
 #include <cub/warp/warp_reduce.cuh>
 
@@ -147,6 +148,33 @@ __global__ void BinaryForwardKernelNoBroadcast(T *__restrict__ output, Func fn,
   }
 }
 
+template <typename T, int VecSize, typename Func>
+__global__ void BinaryForwardKernelNoBroadcastVectorized(
+    T *__restrict__ output, Func fn, const T *__restrict__ a,
+    const T *__restrict__ b, size_t num_elements) {
+  using VecT = aligned_vector<T, VecSize>;
+  const size_t num_vecs = num_elements / VecSize;
+  const size_t grid_stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+  for (size_t vid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       vid < num_vecs; vid += grid_stride) {
+    const size_t base = vid * VecSize;
+    const VecT av = *reinterpret_cast<const VecT *>(&a[base]);
+    const VecT bv = *reinterpret_cast<const VecT *>(&b[base]);
+    VecT ov;
+#pragma unroll
+    for (int i = 0; i < VecSize; ++i) {
+      ov.val[i] = fn(av.val[i], bv.val[i]);
+    }
+    *reinterpret_cast<VecT *>(&output[base]) = ov;
+  }
+  const size_t tail_start = num_vecs * VecSize;
+  for (size_t idx = tail_start + static_cast<size_t>(blockIdx.x) * blockDim.x +
+                    threadIdx.x;
+       idx < num_elements; idx += grid_stride) {
+    output[idx] = fn(a[idx], b[idx]);
+  }
+}
+
 // Fast path backward: no broadcast, contiguous — skip CalcOffset entirely
 template <typename T, typename FuncA, typename FuncB>
 __global__ void BinaryBackwardKernelNoBroadcastFast(
@@ -289,11 +317,29 @@ void LaunchForward(Func func, const std::shared_ptr<Tensor> &output,
       const size_t num_elements = output->NumElements();
       const T *a_ptr = static_cast<const T *>(input_a->DataPtr());
       const T *b_ptr = static_cast<const T *>(input_b->DataPtr());
-      dim3 block_dims = ChooseBlockDims(num_elements);
-      dim3 grid_dims(std::min(CEIL_DIV(num_elements, block_dims.x),
-                              static_cast<size_t>(65535)));
-      BinaryForwardKernelNoBroadcast<<<grid_dims, block_dims, 0, cuda_stream>>>(
-          output_ptr, func, a_ptr, b_ptr, num_elements);
+      constexpr int vec_size = kVecSize<T>;
+      const bool aligned = vec_size > 1 &&
+                           num_elements >= static_cast<size_t>(vec_size) &&
+                           ((reinterpret_cast<uintptr_t>(a_ptr) |
+                             reinterpret_cast<uintptr_t>(b_ptr) |
+                             reinterpret_cast<uintptr_t>(output_ptr)) &
+                            15ULL) == 0ULL;
+      if (aligned) {
+        const size_t num_vecs = num_elements / vec_size;
+        dim3 block_dims = ChooseBlockDims(num_vecs);
+        dim3 grid_dims(std::min(CEIL_DIV(num_vecs, block_dims.x),
+                                static_cast<size_t>(65535)));
+        BinaryForwardKernelNoBroadcastVectorized<T, vec_size>
+            <<<grid_dims, block_dims, 0, cuda_stream>>>(output_ptr, func, a_ptr,
+                                                        b_ptr, num_elements);
+      } else {
+        dim3 block_dims = ChooseBlockDims(num_elements);
+        dim3 grid_dims(std::min(CEIL_DIV(num_elements, block_dims.x),
+                                static_cast<size_t>(65535)));
+        BinaryForwardKernelNoBroadcast<<<grid_dims, block_dims, 0,
+                                         cuda_stream>>>(output_ptr, func, a_ptr,
+                                                        b_ptr, num_elements);
+      }
     } else {
       // Broadcast path: pass strides/shapes by value via kernel parameter
       // memory. This avoids the per-call

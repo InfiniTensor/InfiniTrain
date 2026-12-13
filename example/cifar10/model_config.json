@@ -1,0 +1,77 @@
+{
+  "dataset": {
+    "name": "cifar10",
+    "num_classes": 10,
+    "image_size": 32,
+    "channels": 3,
+    "mean": [0.4914, 0.4822, 0.4465],
+    "std": [0.2023, 0.1994, 0.2010],
+    "random_crop_padding": 4,
+    "random_horizontal_flip": true
+  },
+  "benchmark_training": {
+    "batch_size": 128,
+    "epochs": 20,
+    "dtype": "float32",
+    "optimizer": "sgd",
+    "lr": 0.1,
+    "min_lr": 0.0,
+    "lr_decay_style": "cosine",
+    "momentum": 0.9,
+    "weight_decay": 0.0005,
+    "nesterov": false
+  },
+  "resnet18": {
+    "layers": [2, 2, 2, 2],
+    "planes": [64, 128, 256, 512],
+    "bn_eps": 1e-5,
+    "bn_momentum": 0.1,
+    "stems": {
+      "cifar": {
+        "conv1_kernel": 3,
+        "conv1_stride": 1,
+        "conv1_padding": 1,
+        "use_maxpool": false
+      },
+      "imagenet": {
+        "conv1_kernel": 7,
+        "conv1_stride": 2,
+        "conv1_padding": 3,
+        "use_maxpool": true
+      }
+    }
+  },
+  "mobilenet_v2": {
+    "width_mult": 1.0,
+    "dropout": 0.2,
+    "last_channel": 1280,
+    "bn_eps": 1e-5,
+    "bn_momentum": 0.1,
+    "stems": {
+      "cifar": {
+        "first_conv_stride": 1,
+        "inverted_residual_setting": [
+          [1, 16, 1, 1],
+          [6, 24, 2, 1],
+          [6, 32, 3, 2],
+          [6, 64, 4, 2],
+          [6, 96, 3, 1],
+          [6, 160, 3, 2],
+          [6, 320, 1, 1]
+        ]
+      },
+      "imagenet": {
+        "first_conv_stride": 2,
+        "inverted_residual_setting": [
+          [1, 16, 1, 1],
+          [6, 24, 2, 2],
+          [6, 32, 3, 2],
+          [6, 64, 4, 2],
+          [6, 96, 3, 1],
+          [6, 160, 3, 2],
+          [6, 320, 1, 1]
+        ]
+      }
+    }
+  }
+}

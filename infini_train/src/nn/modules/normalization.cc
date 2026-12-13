@@ -5,6 +5,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include "glog/logging.h"
+
 #include "infini_train/include/autograd/normalization.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
@@ -64,5 +66,96 @@ std::vector<std::shared_ptr<Tensor>> RMSNorm::Forward(
       x[0] *
       function::Rsqrt(function::Mean(function::Pow(x[0], 2), -1, true) + eps_);
   return {norm * parameters_[kParamWeightName]};
+}
+
+BatchNorm2d::BatchNorm2d(int64_t num_features, float eps, float momentum,
+                         bool affine, bool track_running_stats, Device device)
+    : CloneableModule(kType),
+      num_features_(num_features),
+      eps_(eps),
+      momentum_(momentum),
+      affine_(affine),
+      track_running_stats_(track_running_stats) {
+  CHECK_GT(num_features_, 0);
+  device_ = device;
+
+  if (affine_) {
+    parameters_[kParamWeightName] =
+        std::make_shared<Tensor>(std::vector<int64_t>{num_features_},
+                                 DataType::kFLOAT32, device_)
+            ->RequiresGrad();
+    parameters_[kParamBiasName] =
+        std::make_shared<Tensor>(std::vector<int64_t>{num_features_},
+                                 DataType::kFLOAT32, device_)
+            ->RequiresGrad();
+  }
+  if (track_running_stats_) {
+    buffers_[kBufferRunningMeanName] = std::make_shared<Tensor>(
+        std::vector<int64_t>{num_features_}, DataType::kFLOAT32, device_);
+    buffers_[kBufferRunningVarName] = std::make_shared<Tensor>(
+        std::vector<int64_t>{num_features_}, DataType::kFLOAT32, device_);
+    buffers_[kBufferNumBatchesTrackedName] = std::make_shared<Tensor>(
+        std::vector<int64_t>{}, DataType::kINT64, device_);
+  }
+  ResetParameters();
+  ResetRunningStats();
+}
+
+void BatchNorm2d::ResetParameters() {
+  if (affine_) {
+    init::Ones(parameters_[kParamWeightName]);
+    init::Zeros(parameters_[kParamBiasName]);
+  }
+}
+
+void BatchNorm2d::ResetRunningStats() {
+  if (track_running_stats_) {
+    init::Zeros(buffers_[kBufferRunningMeanName]);
+    init::Ones(buffers_[kBufferRunningVarName]);
+    num_batches_tracked_ = 0;
+    buffers_[kBufferNumBatchesTrackedName]->Fill(num_batches_tracked_);
+  }
+}
+
+void BatchNorm2d::LoadStateDict(
+    const std::unordered_map<std::string, std::shared_ptr<Tensor>>
+        &state_dict) {
+  Module::LoadStateDict(state_dict);
+  if (track_running_stats_ && buffers_.contains(kBufferNumBatchesTrackedName)) {
+    const Tensor tracked_cpu =
+        buffers_.at(kBufferNumBatchesTrackedName)->To(Device());
+    num_batches_tracked_ = *static_cast<const int64_t *>(tracked_cpu.DataPtr());
+  }
+}
+
+std::vector<std::shared_ptr<Tensor>> BatchNorm2d::Forward(
+    const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
+  return ForwardWithActivation(input_tensors, 0);
+}
+
+std::vector<std::shared_ptr<Tensor>> BatchNorm2d::ForwardWithActivation(
+    const std::vector<std::shared_ptr<Tensor>> &input_tensors,
+    int32_t act_type) {
+  CHECK_EQ(input_tensors.size(), 1);
+  if (is_training() && track_running_stats_) {
+    ++num_batches_tracked_;
+  }
+  const std::shared_ptr<Tensor> running_mean =
+      track_running_stats_ ? buffers_[kBufferRunningMeanName] : nullptr;
+  const std::shared_ptr<Tensor> running_var =
+      track_running_stats_ ? buffers_[kBufferRunningVarName] : nullptr;
+  const std::shared_ptr<Tensor> num_batches_tracked =
+      (is_training() && track_running_stats_)
+          ? buffers_[kBufferNumBatchesTrackedName]
+          : nullptr;
+
+  auto fn = std::make_shared<autograd::BatchNorm2d>(
+      is_training(), momentum_, eps_, running_mean, running_var,
+      num_batches_tracked, act_type);
+  auto outputs =
+      affine_ ? fn->Apply({input_tensors[0], parameters_[kParamWeightName],
+                           parameters_[kParamBiasName]})
+              : fn->Apply({input_tensors[0]});
+  return {outputs[0]};
 }
 }  // namespace infini_train::nn

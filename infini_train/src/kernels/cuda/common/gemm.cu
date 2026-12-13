@@ -1,6 +1,14 @@
 #include "infini_train/src/kernels/cuda/common/gemm.cuh"
 
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <unordered_map>
+
 #include <cublas_v2.h>
+#include <cuda_runtime.h>
 
 #include "glog/logging.h"
 
@@ -10,6 +18,8 @@
 #include "infini_train/include/dispatcher.h"
 
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
+
+#include <cublasLt.h>
 
 namespace infini_train::kernels::cuda {
 
@@ -40,14 +50,309 @@ cudaDataType_t ToCudaDataType(DataType dt) {
   }
 }
 
+bool UseCublasLt() {
+  static const bool enabled = []() {
+    const char *env = std::getenv("INFINITRAIN_USE_CUBLASLT");
+    if (env != nullptr &&
+        (std::strcmp(env, "0") == 0 || std::strcmp(env, "false") == 0)) {
+      return false;
+    }
+    return true;
+  }();
+  return enabled;
+}
+
+bool UseCublasLtAutotune() {
+  static const bool enabled = []() {
+    const char *env = std::getenv("INFINITRAIN_CUBLASLT_TUNE");
+    if (env != nullptr &&
+        (std::strcmp(env, "0") == 0 || std::strcmp(env, "false") == 0)) {
+      return false;
+    }
+    return true;
+  }();
+  return enabled;
+}
+
+struct LtPlanKey {
+  int32_t device_idx;
+  int32_t trans_a;
+  int32_t trans_b;
+  int32_t m;
+  int32_t n;
+  int32_t k;
+  int32_t lda;
+  int32_t ldb;
+  int32_t ldc;
+  int32_t batch_count;
+  int64_t stride_a;
+  int64_t stride_b;
+  int64_t stride_c;
+  int32_t type_a;
+  int32_t type_c;
+  int32_t compute_type;
+
+  bool operator==(const LtPlanKey &o) const {
+    return device_idx == o.device_idx && trans_a == o.trans_a &&
+           trans_b == o.trans_b && m == o.m && n == o.n && k == o.k &&
+           lda == o.lda && ldb == o.ldb && ldc == o.ldc &&
+           batch_count == o.batch_count && stride_a == o.stride_a &&
+           stride_b == o.stride_b && stride_c == o.stride_c &&
+           type_a == o.type_a && type_c == o.type_c &&
+           compute_type == o.compute_type;
+  }
+};
+
+struct LtPlanKeyHash {
+  size_t operator()(const LtPlanKey &k) const {
+    auto mix = [](size_t h, size_t v) {
+      return h ^ (v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2));
+    };
+    size_t h = 0;
+    h = mix(h, static_cast<size_t>(k.device_idx));
+    h = mix(h, static_cast<size_t>((k.trans_a << 1) | k.trans_b));
+    h = mix(h, static_cast<size_t>(k.m));
+    h = mix(h, static_cast<size_t>(k.n));
+    h = mix(h, static_cast<size_t>(k.k));
+    h = mix(h, static_cast<size_t>(k.lda));
+    h = mix(h, static_cast<size_t>(k.ldb));
+    h = mix(h, static_cast<size_t>(k.ldc));
+    h = mix(h, static_cast<size_t>(k.batch_count));
+    h = mix(h, static_cast<size_t>(k.stride_a));
+    h = mix(h, static_cast<size_t>(k.stride_b));
+    h = mix(h, static_cast<size_t>(k.stride_c));
+    h = mix(h, static_cast<size_t>(k.type_a));
+    h = mix(h, static_cast<size_t>(k.type_c));
+    h = mix(h, static_cast<size_t>(k.compute_type));
+    return h;
+  }
+};
+
+struct CachedLtPlan {
+  bool valid = false;
+  cublasLtMatmulDesc_t matmul_desc = nullptr;
+  cublasLtMatrixLayout_t a_desc = nullptr;
+  cublasLtMatrixLayout_t b_desc = nullptr;
+  cublasLtMatrixLayout_t c_desc = nullptr;
+  cublasLtMatmulAlgo_t algo{};
+};
+
+void DestroyLtPlan(CachedLtPlan *plan) {
+  if (plan->matmul_desc) {
+    cublasLtMatmulDescDestroy(plan->matmul_desc);
+    plan->matmul_desc = nullptr;
+  }
+  if (plan->a_desc) {
+    cublasLtMatrixLayoutDestroy(plan->a_desc);
+    plan->a_desc = nullptr;
+  }
+  if (plan->b_desc) {
+    cublasLtMatrixLayoutDestroy(plan->b_desc);
+    plan->b_desc = nullptr;
+  }
+  if (plan->c_desc) {
+    cublasLtMatrixLayoutDestroy(plan->c_desc);
+    plan->c_desc = nullptr;
+  }
+  plan->valid = false;
+}
+
+bool TryRunCublasLt(const infini_train::core::cuda::CudaBlasHandle *blas,
+                    int32_t device_idx, const GemmParams &p,
+                    cublasOperation_t trans_a, cublasOperation_t trans_b,
+                    cudaDataType_t type_a, cudaDataType_t type_b,
+                    cudaDataType_t type_c, cublasComputeType_t compute_type) {
+  if (!UseCublasLt() || blas->cublaslt_handle() == nullptr || p.m <= 0 ||
+      p.n <= 0 || p.k <= 0 || p.batch_count <= 0) {
+    return false;
+  }
+  if (((reinterpret_cast<uintptr_t>(p.A) | reinterpret_cast<uintptr_t>(p.B) |
+        reinterpret_cast<uintptr_t>(p.C)) &
+       15ULL) != 0ULL) {
+    return false;
+  }
+
+  const LtPlanKey key{
+      .device_idx = device_idx,
+      .trans_a = static_cast<int32_t>(trans_a),
+      .trans_b = static_cast<int32_t>(trans_b),
+      .m = p.m,
+      .n = p.n,
+      .k = p.k,
+      .lda = p.lda,
+      .ldb = p.ldb,
+      .ldc = p.ldc,
+      .batch_count = p.batch_count,
+      .stride_a = p.stride_a,
+      .stride_b = p.stride_b,
+      .stride_c = p.stride_c,
+      .type_a = static_cast<int32_t>(type_a),
+      .type_c = static_cast<int32_t>(type_c),
+      .compute_type = static_cast<int32_t>(compute_type),
+  };
+
+  static thread_local std::unordered_map<LtPlanKey, CachedLtPlan, LtPlanKeyHash>
+      plan_cache;
+  auto it = plan_cache.find(key);
+  if (it == plan_cache.end()) {
+    CachedLtPlan plan;
+    const uint64_t rows_a = (trans_a == CUBLAS_OP_N)
+                                ? static_cast<uint64_t>(p.m)
+                                : static_cast<uint64_t>(p.k);
+    const uint64_t cols_a = (trans_a == CUBLAS_OP_N)
+                                ? static_cast<uint64_t>(p.k)
+                                : static_cast<uint64_t>(p.m);
+    const uint64_t rows_b = (trans_b == CUBLAS_OP_N)
+                                ? static_cast<uint64_t>(p.k)
+                                : static_cast<uint64_t>(p.n);
+    const uint64_t cols_b = (trans_b == CUBLAS_OP_N)
+                                ? static_cast<uint64_t>(p.n)
+                                : static_cast<uint64_t>(p.k);
+
+    bool ok = (cublasLtMatmulDescCreate(&plan.matmul_desc, compute_type,
+                                        CUDA_R_32F) == CUBLAS_STATUS_SUCCESS) &&
+              (cublasLtMatmulDescSetAttribute(
+                   plan.matmul_desc, CUBLASLT_MATMUL_DESC_TRANSA, &trans_a,
+                   sizeof(trans_a)) == CUBLAS_STATUS_SUCCESS) &&
+              (cublasLtMatmulDescSetAttribute(
+                   plan.matmul_desc, CUBLASLT_MATMUL_DESC_TRANSB, &trans_b,
+                   sizeof(trans_b)) == CUBLAS_STATUS_SUCCESS) &&
+              (cublasLtMatrixLayoutCreate(&plan.a_desc, type_a, rows_a, cols_a,
+                                          p.lda) == CUBLAS_STATUS_SUCCESS) &&
+              (cublasLtMatrixLayoutCreate(&plan.b_desc, type_b, rows_b, cols_b,
+                                          p.ldb) == CUBLAS_STATUS_SUCCESS) &&
+              (cublasLtMatrixLayoutCreate(&plan.c_desc, type_c, p.m, p.n,
+                                          p.ldc) == CUBLAS_STATUS_SUCCESS);
+
+    if (ok && p.batch_count > 1) {
+      const int32_t bc = p.batch_count;
+      const int64_t sa = p.stride_a;
+      const int64_t sb = p.stride_b;
+      const int64_t sc = p.stride_c;
+      ok = (cublasLtMatrixLayoutSetAttribute(
+                plan.a_desc, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &bc,
+                sizeof(bc)) == CUBLAS_STATUS_SUCCESS) &&
+           (cublasLtMatrixLayoutSetAttribute(
+                plan.a_desc, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &sa,
+                sizeof(sa)) == CUBLAS_STATUS_SUCCESS) &&
+           (cublasLtMatrixLayoutSetAttribute(
+                plan.b_desc, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &bc,
+                sizeof(bc)) == CUBLAS_STATUS_SUCCESS) &&
+           (cublasLtMatrixLayoutSetAttribute(
+                plan.b_desc, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &sb,
+                sizeof(sb)) == CUBLAS_STATUS_SUCCESS) &&
+           (cublasLtMatrixLayoutSetAttribute(
+                plan.c_desc, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &bc,
+                sizeof(bc)) == CUBLAS_STATUS_SUCCESS) &&
+           (cublasLtMatrixLayoutSetAttribute(
+                plan.c_desc, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &sc,
+                sizeof(sc)) == CUBLAS_STATUS_SUCCESS);
+    }
+
+    if (ok) {
+      cublasLtMatmulPreference_t pref = nullptr;
+      if (cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS) {
+        const size_t ws_bytes = blas->workspace_size();
+        cublasLtMatmulPreferenceSetAttribute(
+            pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes,
+            sizeof(ws_bytes));
+        constexpr int kMaxResults = 12;
+        cublasLtMatmulHeuristicResult_t results[kMaxResults];
+        int returned = 0;
+        const cublasStatus_t h_status = cublasLtMatmulAlgoGetHeuristic(
+            blas->cublaslt_handle(), plan.matmul_desc, plan.a_desc, plan.b_desc,
+            plan.c_desc, plan.c_desc, pref, kMaxResults, results, &returned);
+        cublasLtMatmulPreferenceDestroy(pref);
+
+        if (h_status == CUBLAS_STATUS_SUCCESS && returned > 0) {
+          int best_idx = 0;
+          const int64_t total_macs = static_cast<int64_t>(p.m) * p.n * p.k *
+                                     static_cast<int64_t>(p.batch_count);
+          if (UseCublasLtAutotune() && returned > 1 && p.beta == 0.0f &&
+              p.C != p.A && p.C != p.B && total_macs >= 4000000LL) {
+            cudaEvent_t ev_start = nullptr;
+            cudaEvent_t ev_stop = nullptr;
+            if (cudaEventCreate(&ev_start) == cudaSuccess &&
+                cudaEventCreate(&ev_stop) == cudaSuccess) {
+              float best_ms = std::numeric_limits<float>::max();
+              const cudaStream_t stream = blas->cuda_stream();
+              for (int i = 0; i < returned; ++i) {
+                if (results[i].state != CUBLAS_STATUS_SUCCESS) {
+                  continue;
+                }
+                if (cublasLtMatmul(blas->cublaslt_handle(), plan.matmul_desc,
+                                   &p.alpha, p.A, plan.a_desc, p.B, plan.b_desc,
+                                   &p.beta, p.C, plan.c_desc, p.C, plan.c_desc,
+                                   &results[i].algo, blas->workspace(),
+                                   ws_bytes, stream) != CUBLAS_STATUS_SUCCESS) {
+                  continue;
+                }
+                cudaEventRecord(ev_start, stream);
+                constexpr int kReps = 2;
+                bool rep_ok = true;
+                for (int r = 0; r < kReps; ++r) {
+                  if (cublasLtMatmul(blas->cublaslt_handle(), plan.matmul_desc,
+                                     &p.alpha, p.A, plan.a_desc, p.B,
+                                     plan.b_desc, &p.beta, p.C, plan.c_desc,
+                                     p.C, plan.c_desc, &results[i].algo,
+                                     blas->workspace(), ws_bytes,
+                                     stream) != CUBLAS_STATUS_SUCCESS) {
+                    rep_ok = false;
+                    break;
+                  }
+                }
+                cudaEventRecord(ev_stop, stream);
+                if (rep_ok && cudaEventSynchronize(ev_stop) == cudaSuccess) {
+                  float ms = 0.0f;
+                  if (cudaEventElapsedTime(&ms, ev_start, ev_stop) ==
+                          cudaSuccess &&
+                      ms < best_ms) {
+                    best_ms = ms;
+                    best_idx = i;
+                  }
+                }
+              }
+            }
+            if (ev_start) {
+              cudaEventDestroy(ev_start);
+            }
+            if (ev_stop) {
+              cudaEventDestroy(ev_stop);
+            }
+          }
+          plan.algo = results[best_idx].algo;
+          plan.valid = true;
+        }
+      }
+    }
+    if (!plan.valid) {
+      DestroyLtPlan(&plan);
+    }
+    it = plan_cache.emplace(key, plan).first;
+  }
+
+  CachedLtPlan &plan = it->second;
+  if (!plan.valid) {
+    return false;
+  }
+  const cublasStatus_t status = cublasLtMatmul(
+      blas->cublaslt_handle(), plan.matmul_desc, &p.alpha, p.A, plan.a_desc,
+      p.B, plan.b_desc, &p.beta, p.C, plan.c_desc, p.C, plan.c_desc, &plan.algo,
+      blas->workspace(), blas->workspace_size(), blas->cuda_stream());
+  if (status != CUBLAS_STATUS_SUCCESS) {
+    DestroyLtPlan(&plan);
+    return false;
+  }
+  return true;
+}
+
 }  // namespace
 
 void Gemm(Device device, GemmParams p) {
-  const cublasHandle_t blas_handle =
-      dynamic_cast<infini_train::core::cuda::CudaBlasHandle *>(
-          infini_train::core::GetDeviceGuardImpl(device.type())
-              ->GetBlasHandle(device))
-          ->cublas_handle();
+  auto *blas_wrapper = dynamic_cast<infini_train::core::cuda::CudaBlasHandle *>(
+      infini_train::core::GetDeviceGuardImpl(device.type())
+          ->GetBlasHandle(device));
+  const cublasHandle_t blas_handle = blas_wrapper->cublas_handle();
 
   if (p.batch_count == 1) {
     // strides are unused in the non-batched path; assert they are left at 0
@@ -62,9 +367,24 @@ void Gemm(Device device, GemmParams p) {
   const cudaDataType_t type_a = ToCudaDataType(p.input_dtype);
   const cudaDataType_t type_b = ToCudaDataType(p.input_dtype);
   const cudaDataType_t type_c = ToCudaDataType(p.output_dtype);
-  // Always use CUBLAS_COMPUTE_32F: required for bf16/fp16 correctness,
-  // and fine for fp32 (same compute path).
-  const cublasComputeType_t compute_type = CUBLAS_COMPUTE_32F;
+  // Default to strict IEEE FP32 (CUBLAS_COMPUTE_32F) for FP32 precision
+  // alignment; opt-in INFINITRAIN_ALLOW_TF32=1 enables Tensor Core TF32 on FP32
+  // inputs (analogous to torch.backends.cuda.matmul.allow_tf32).
+  static const bool allow_tf32 = []() {
+    const char *env = std::getenv("INFINITRAIN_ALLOW_TF32");
+    return env != nullptr &&
+           (std::strcmp(env, "1") == 0 || std::strcmp(env, "true") == 0);
+  }();
+  const cublasComputeType_t compute_type =
+      (allow_tf32 && p.input_dtype == DataType::kFLOAT32 &&
+       p.output_dtype == DataType::kFLOAT32)
+          ? CUBLAS_COMPUTE_32F_FAST_TF32
+          : CUBLAS_COMPUTE_32F;
+
+  if (TryRunCublasLt(blas_wrapper, static_cast<int32_t>(device.index()), p,
+                     trans_a, trans_b, type_a, type_b, type_c, compute_type)) {
+    return;
+  }
 
   if (p.batch_count == 1) {
     CUBLAS_CHECK(cublasGemmEx(blas_handle, trans_a, trans_b, p.m, p.n, p.k,

@@ -115,13 +115,20 @@ if(USE_CUDA)
   file(GLOB_RECURSE CUDA_KERNELS ${PROJECT_SOURCE_DIR}/infini_train/src/*.cu)
 
   add_library(infini_train_cuda_kernels STATIC ${CUDA_KERNELS})
-  set_target_properties(infini_train_cuda_kernels PROPERTIES CUDA_ARCHITECTURES "75;80;90")
+  if(DEFINED CMAKE_CUDA_ARCHITECTURES AND NOT CMAKE_CUDA_ARCHITECTURES STREQUAL "")
+    set_target_properties(infini_train_cuda_kernels PROPERTIES CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
+  elseif(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL "12.8")
+    set_target_properties(infini_train_cuda_kernels PROPERTIES CUDA_ARCHITECTURES "75;80;90;120")
+  else()
+    set_target_properties(infini_train_cuda_kernels PROPERTIES CUDA_ARCHITECTURES "75;80;90")
+  endif()
 
   target_link_libraries(infini_train_cuda_kernels
     PUBLIC
       glog
       CUDA::cudart
       CUDA::cublas
+      CUDA::cublasLt
       CUDA::cuda_driver
   )
 
@@ -162,6 +169,7 @@ if(USE_CUDA)
     PUBLIC
       CUDA::cudart
       CUDA::cublas
+      CUDA::cublasLt
       CUDA::cuda_driver
   )
 
@@ -274,6 +282,26 @@ add_executable(qwen3
   example/common/tokenizer.cc
 )
 link_infini_train_exe(qwen3)
+
+set(CIFAR10_EXAMPLE_SOURCES
+  example/cifar10/cifar10_dataset.cc
+  example/cifar10/weight_io.cc
+  example/cifar10/resnet.cc
+  example/cifar10/mobilenet_v2.cc
+  example/cifar10/vision_runner.cc
+)
+
+add_executable(resnet18
+  example/cifar10/resnet18_main.cc
+  ${CIFAR10_EXAMPLE_SOURCES}
+)
+link_infini_train_exe(resnet18)
+
+add_executable(mobilenet_v2
+  example/cifar10/mobilenet_v2_main.cc
+  ${CIFAR10_EXAMPLE_SOURCES}
+)
+link_infini_train_exe(mobilenet_v2)
 endif()
 
 # Tools

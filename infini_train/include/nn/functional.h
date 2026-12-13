@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <utility>
 #include <vector>
 
 namespace infini_train {
@@ -165,6 +166,47 @@ std::shared_ptr<Tensor> Sigmoid(const std::shared_ptr<Tensor> &input);
 //   A tensor with softmax applied along the specified dimension.
 std::shared_ptr<Tensor> Softmax(const std::shared_ptr<Tensor> &input,
                                 int64_t dim = -1);
+
+std::shared_ptr<Tensor> ReLU(const std::shared_ptr<Tensor> &input);
+
+std::shared_ptr<Tensor> ReLU6(const std::shared_ptr<Tensor> &input);
+
+std::shared_ptr<Tensor> Conv2d(const std::shared_ptr<Tensor> &input,
+                               const std::shared_ptr<Tensor> &weight,
+                               const std::shared_ptr<Tensor> &bias = nullptr,
+                               std::pair<int64_t, int64_t> stride = {1, 1},
+                               std::pair<int64_t, int64_t> padding = {0, 0},
+                               std::pair<int64_t, int64_t> dilation = {1, 1},
+                               int64_t groups = 1);
+
+std::shared_ptr<Tensor> BatchNorm2d(
+    const std::shared_ptr<Tensor> &input,
+    const std::shared_ptr<Tensor> &weight = nullptr,
+    const std::shared_ptr<Tensor> &bias = nullptr,
+    const std::shared_ptr<Tensor> &running_mean = nullptr,
+    const std::shared_ptr<Tensor> &running_var = nullptr, bool training = true,
+    float momentum = 0.1f, float eps = 1e-5f);
+
+std::shared_ptr<Tensor> MaxPool2d(const std::shared_ptr<Tensor> &input,
+                                  std::pair<int64_t, int64_t> kernel_size,
+                                  std::pair<int64_t, int64_t> stride = {-1, -1},
+                                  std::pair<int64_t, int64_t> padding = {0, 0},
+                                  std::pair<int64_t, int64_t> dilation = {1, 1},
+                                  bool ceil_mode = false);
+
+std::shared_ptr<Tensor> AvgPool2d(const std::shared_ptr<Tensor> &input,
+                                  std::pair<int64_t, int64_t> kernel_size,
+                                  std::pair<int64_t, int64_t> stride = {-1, -1},
+                                  std::pair<int64_t, int64_t> padding = {0, 0},
+                                  bool ceil_mode = false,
+                                  bool count_include_pad = true);
+
+std::shared_ptr<Tensor> AdaptiveAvgPool2d(
+    const std::shared_ptr<Tensor> &input,
+    std::pair<int64_t, int64_t> output_size = {1, 1});
+
+std::shared_ptr<Tensor> Dropout(const std::shared_ptr<Tensor> &input,
+                                float p = 0.5f, bool training = true);
 
 // Returns a slice of the input tensor defined by start, end, and step per
 // dimension.
