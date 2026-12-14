@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -4098,6 +4099,58 @@ inline bool UseDepthwiseVec() {
     return true;
   }();
   return enabled;
+}
+
+inline int GetConvDeviceSmCount(int device_idx) {
+  if (device_idx < 0 || device_idx >= 64) {
+    return 0;
+  }
+  static std::atomic<int> sm_counts[64]{};
+  int cached = sm_counts[device_idx].load(std::memory_order_acquire);
+  if (cached > 0) {
+    return cached;
+  }
+  int count = 0;
+  if (cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount,
+                             device_idx) != cudaSuccess ||
+      count <= 0) {
+    cudaGetLastError();
+    return 0;
+  }
+  sm_counts[device_idx].store(count, std::memory_order_release);
+  return count;
+}
+
+inline int GetDwWaveSplitMult() {
+  static const int mult = []() -> int {
+    const char *env = std::getenv("INFINITRAIN_DW_WAVE_MULT");
+    if (env != nullptr) {
+      const long long v = std::strtoll(env, nullptr, 10);
+      if (v >= 0 && v <= 64) {
+        return static_cast<int>(v);
+      }
+    }
+    return 4;
+  }();
+  return mult;
+}
+
+inline int64_t ChooseDwWaveSplitBlocks(int64_t N, int64_t C_out, int64_t M,
+                                       int64_t imgs_per_iter, int sm_count) {
+  const int mult = GetDwWaveSplitMult();
+  if (mult <= 0 || M <= 4096 || sm_count <= 0 || N <= 1 || C_out <= 0) {
+    return 0;
+  }
+  const int64_t target_blocks = static_cast<int64_t>(sm_count) * mult;
+  const int64_t max_b =
+      std::min<int64_t>(32, N / std::max<int64_t>(imgs_per_iter, 1));
+  int64_t best = 1;
+  for (int64_t b = 2; b <= max_b; b *= 2) {
+    if ((N % b) == 0 && C_out * b <= target_blocks) {
+      best = b;
+    }
+  }
+  return best;
 }
 
 inline bool UseDepthwiseV13() {
@@ -8931,7 +8984,35 @@ std::shared_ptr<Tensor> Conv2dBackwardWeight(
                 ((H_in == 32 && W_in == 32) || (H_in == 16 && W_in == 16) ||
                  (H_in == 8 && W_in == 8));
             int64_t blocks_per_c = 1;
-            if (M > 4096 && C_out < 512) {
+            int64_t wave_b = 0;
+            if (use_shared_dw || use_shared_s2_dw) {
+              int64_t imgs_per_iter = 1;
+              if (use_shared_dw) {
+                if (H_in == 32) {
+                  imgs_per_iter = (dw_bw_vec_ok && sizeof(TIn) == 2) ? 2 : 1;
+                } else if (H_in == 16) {
+                  imgs_per_iter = (dw_bw_vec_ok && sizeof(TIn) == 2)
+                                      ? 8
+                                      : (dw_bw_vec_ok ? 4 : 1);
+                } else if (H_in == 8) {
+                  imgs_per_iter = (dw_bw_vec_ok && sizeof(TIn) == 2)
+                                      ? 32
+                                      : (dw_bw_vec_ok ? 16 : 4);
+                } else {
+                  imgs_per_iter = 64;
+                }
+              } else {
+                const int64_t side_out = H_in / 2;
+                imgs_per_iter = std::max<int64_t>(
+                    1, 256 / std::max<int64_t>(side_out * side_out, 1));
+              }
+              wave_b =
+                  ChooseDwWaveSplitBlocks(N, C_out, M, imgs_per_iter,
+                                          GetConvDeviceSmCount(device.index()));
+            }
+            if (wave_b > 0) {
+              blocks_per_c = wave_b;
+            } else if (M > 4096 && C_out < 512) {
               const int64_t target =
                   std::max<int64_t>(1, 1024 / std::max<int64_t>(C_out, 1));
               blocks_per_c = std::min<int64_t>(

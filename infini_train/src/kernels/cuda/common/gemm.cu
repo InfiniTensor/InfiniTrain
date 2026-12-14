@@ -99,6 +99,18 @@ bool UseCublasLtSplitK() {
   return enabled;
 }
 
+bool UseCublasLtTuneBeta() {
+  static const bool enabled = []() {
+    const char *env = std::getenv("INFINITRAIN_CUBLASLT_TUNE_BETA");
+    if (env != nullptr &&
+        (std::strcmp(env, "0") == 0 || std::strcmp(env, "false") == 0)) {
+      return false;
+    }
+    return true;
+  }();
+  return enabled;
+}
+
 struct LtPlanKey {
   int32_t device_idx;
   int32_t trans_a;
@@ -308,23 +320,52 @@ bool TryRunCublasLt(const infini_train::core::cuda::CudaBlasHandle *blas,
               (cudaStreamIsCapturing(blas->cuda_stream(), &cap_status) ==
                    cudaSuccess &&
                cap_status != cudaStreamCaptureStatusNone);
-          if (!is_capturing && UseCublasLtAutotune() && p.beta == 0.0f &&
-              p.C != p.A && p.C != p.B && total_macs >= 1000000LL) {
+          const bool need_beta_scratch = (p.beta != 0.0f);
+          const bool can_tune_beta =
+              !need_beta_scratch || (UseCublasLtTuneBeta() && p.ldc >= p.m &&
+                                     (p.batch_count == 1 || p.stride_c >= 0));
+          if (!is_capturing && UseCublasLtAutotune() && can_tune_beta &&
+              (need_beta_scratch || (p.C != p.A && p.C != p.B)) &&
+              total_macs >= 1000000LL) {
+            void *tune_c = p.C;
+            void *tune_c_alloc = nullptr;
+            const cudaStream_t stream = blas->cuda_stream();
+            bool scratch_ok = true;
+            if (need_beta_scratch) {
+              const size_t elem_bytes = (type_c == CUDA_R_32F) ? 4ULL : 2ULL;
+              const uint64_t matrix_elems =
+                  static_cast<uint64_t>(p.ldc) * static_cast<uint64_t>(p.n);
+              const uint64_t total_elems =
+                  (p.batch_count > 1)
+                      ? (static_cast<uint64_t>(p.batch_count - 1) *
+                             static_cast<uint64_t>(p.stride_c) +
+                         matrix_elems)
+                      : matrix_elems;
+              const size_t c_bytes =
+                  static_cast<size_t>(total_elems) * elem_bytes;
+              if (c_bytes == 0 || c_bytes > (128ULL << 20) ||
+                  cudaMalloc(&tune_c_alloc, c_bytes) != cudaSuccess) {
+                cudaGetLastError();
+                scratch_ok = false;
+              } else {
+                cudaMemsetAsync(tune_c_alloc, 0, c_bytes, stream);
+                tune_c = tune_c_alloc;
+              }
+            }
             cudaEvent_t ev_start = nullptr;
             cudaEvent_t ev_stop = nullptr;
-            if (cudaEventCreate(&ev_start) == cudaSuccess &&
+            if (scratch_ok && cudaEventCreate(&ev_start) == cudaSuccess &&
                 cudaEventCreate(&ev_stop) == cudaSuccess) {
               float best_ms = std::numeric_limits<float>::max();
-              const cudaStream_t stream = blas->cuda_stream();
               const bool adaptive = UseCublasLtAdaptiveTune();
               auto bench_algo = [&](const cublasLtMatmulAlgo_t &cand) {
                 // Warmup call (also loads cubin under
                 // CUDA_MODULE_LOADING=LAZY).
                 if (cublasLtMatmul(blas->cublaslt_handle(), plan.matmul_desc,
                                    &p.alpha, p.A, plan.a_desc, p.B, plan.b_desc,
-                                   &p.beta, p.C, plan.c_desc, p.C, plan.c_desc,
-                                   &cand, blas->workspace(), ws_bytes,
-                                   stream) != CUBLAS_STATUS_SUCCESS) {
+                                   &p.beta, tune_c, plan.c_desc, tune_c,
+                                   plan.c_desc, &cand, blas->workspace(),
+                                   ws_bytes, stream) != CUBLAS_STATUS_SUCCESS) {
                   return;
                 }
                 int reps = 2;
@@ -332,9 +373,9 @@ bool TryRunCublasLt(const infini_train::core::cuda::CudaBlasHandle *blas,
                   cudaEventRecord(ev_start, stream);
                   if (cublasLtMatmul(blas->cublaslt_handle(), plan.matmul_desc,
                                      &p.alpha, p.A, plan.a_desc, p.B,
-                                     plan.b_desc, &p.beta, p.C, plan.c_desc,
-                                     p.C, plan.c_desc, &cand, blas->workspace(),
-                                     ws_bytes,
+                                     plan.b_desc, &p.beta, tune_c, plan.c_desc,
+                                     tune_c, plan.c_desc, &cand,
+                                     blas->workspace(), ws_bytes,
                                      stream) != CUBLAS_STATUS_SUCCESS) {
                     return;
                   }
@@ -363,9 +404,9 @@ bool TryRunCublasLt(const infini_train::core::cuda::CudaBlasHandle *blas,
                 for (int r = 0; r < reps; ++r) {
                   if (cublasLtMatmul(blas->cublaslt_handle(), plan.matmul_desc,
                                      &p.alpha, p.A, plan.a_desc, p.B,
-                                     plan.b_desc, &p.beta, p.C, plan.c_desc,
-                                     p.C, plan.c_desc, &cand, blas->workspace(),
-                                     ws_bytes,
+                                     plan.b_desc, &p.beta, tune_c, plan.c_desc,
+                                     tune_c, plan.c_desc, &cand,
+                                     blas->workspace(), ws_bytes,
                                      stream) != CUBLAS_STATUS_SUCCESS) {
                     rep_ok = false;
                     break;
@@ -453,6 +494,10 @@ bool TryRunCublasLt(const infini_train::core::cuda::CudaBlasHandle *blas,
             }
             if (ev_stop) {
               cudaEventDestroy(ev_stop);
+            }
+            if (tune_c_alloc != nullptr) {
+              cudaStreamSynchronize(stream);
+              cudaFree(tune_c_alloc);
             }
           }
           plan.algo = best_algo;
