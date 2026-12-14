@@ -345,6 +345,66 @@ __global__ void PackBatchReduction(int64_t batches, int64_t channels,
   }
 }
 
+// On even-sized stride-2 inputs each output corresponds to a 2x2 block.
+// Write directly to the [C * KH * KW, N * OH * OW] GEMM operand. For dX
+// the inverse mapping gives each thread exclusive ownership of one pixel.
+template <bool Gather, unsigned Side>
+__global__ void StrideTwoColumns(unsigned height, unsigned width,
+                                 unsigned count, unsigned channels,
+                                 unsigned batches, const float *src, float *dst) {
+  const unsigned plane = height * width;
+  const unsigned pixels = Gather ? 4 * plane : plane;
+  const unsigned row_size = Gather ? 2 * width : width;
+  for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < count;
+       i += blockDim.x * gridDim.x) {
+    const unsigned nc = i / pixels, p = i % pixels;
+    const unsigned h = p / row_size, w = p % row_size;
+    const unsigned base = nc % channels * (Side * Side) * batches + nc / channels;
+    float sum = 0;
+#pragma unroll
+    for (unsigned k = 0; k < Side * Side; ++k) {
+      const unsigned offset = (base + k * batches) * plane;
+      if constexpr (Gather) {
+        const unsigned y = h + Side / 2 - k / Side;
+        const unsigned x = w + Side / 2 - k % Side;
+        if (((x | y) & 1u) == 0 && y < 2 * height && x < 2 * width) {
+          sum += src[offset + (y / 2) * width + x / 2];
+        }
+      } else {
+        const unsigned y = 2 * h + k / Side - Side / 2;
+        const unsigned x = 2 * w + k % Side - Side / 2;
+        dst[offset + p] = y < 2 * height && x < 2 * width
+                              ? src[(nc * 2 * height + y) * 2 * width + x]
+                              : 0.0f;
+      }
+    }
+    if constexpr (Gather) {
+      dst[i] = sum;
+    }
+  }
+}
+
+template <bool Gather>
+void StackedColumns(cudaStream_t stream, const conv2d::Geometry &shape,
+                    int64_t h, int64_t w, int batch, const float *src,
+                    float *dst) {
+  const auto channels = shape.channels_per_group;
+  const auto count = batch * channels * h * w *
+                     (Gather && shape.stride == 2 ? 4 : 1);
+  const auto grid = Blocks(count);
+  if (shape.stride == 1) {
+    Columns3x3<Gather, true><<<grid, kThreads, 0, stream>>>(
+        h, w, count, channels, batch, src, dst);
+  } else if (shape.kernel_height == 1) {
+    StrideTwoColumns<Gather, 1><<<grid, kThreads, 0, stream>>>(
+        h, w, count, channels, batch, src, dst);
+  } else {
+    StrideTwoColumns<Gather, 3><<<grid, kThreads, 0, stream>>>(
+        h, w, count, channels, batch, src, dst);
+  }
+  CUDA_CHECK(cudaGetLastError());
+}
+
 // The transposed product has shape [kernel, output_channels]. A tile with
 // one extra column keeps both the global loads and the stores coalesced.
 __global__ void AccumulateTransposedWeight(int kernel, int channels,
@@ -406,8 +466,15 @@ void ConvolutionGemm(const Device &device, const std::vector<int64_t> &x,
   // Stack spatial positions across samples to avoid many narrow GEMMs.
   // dX can reuse the channel-major dY already packed for dW.
   const auto *merge = std::getenv("INFINI_TRAIN_CUDA_MERGE_GEMM");
-  const bool stacked = fast_columns && merge && merge[0] == '1' &&
-                       merge[1] == '\0' && positions <= 256 && chunk > 1;
+  const auto *stride_two = std::getenv("INFINI_TRAIN_CUDA_MERGE_STRIDE2");
+  const bool downsample =
+      !(stride_two && stride_two[0] == '0') && options.stride == 2 &&
+      w[2] == w[3] && (w[2] == 1 || w[2] == 3) &&
+      options.padding == w[2] / 2 && x[2] == 2 * y[2] && x[3] == 2 * y[3] &&
+      chunk * image <= std::numeric_limits<unsigned>::max() / 9;
+  const bool stacked = (fast_columns || downsample) && merge &&
+                       merge[0] == '1' && merge[1] == '\0' &&
+                       positions <= 256 && chunk > 1;
   // For narrow dW with a long batch/spatial reduction, swapping the
   // operands avoids an inefficient split-K GEMM on SM120. The direct dW
   // pack leaves columns free until dX, so reuse it for the product.
@@ -439,9 +506,8 @@ void ConvolutionGemm(const Device &device, const std::vector<int64_t> &x,
     if (stacked && output && batch > 1) {
       auto *tmp = static_cast<float *>(forward_workspace->DataPtr());
       const int rows = static_cast<int>(batch * positions);
-      Columns3x3<false, true><<<Blocks(batch * image), kThreads, 0, stream>>>(
-          y[2], y[3], batch * image, x[1], batch, input + n * image, columns);
-      CUDA_CHECK(cudaGetLastError());
+      StackedColumns<false>(stream, shape, y[2], y[3], batch, input + n * image,
+                            columns);
       Gemm(device, {.m = rows,
                     .n = static_cast<int>(w[0]),
                     .k = static_cast<int>(kernel),
@@ -493,11 +559,9 @@ void ConvolutionGemm(const Device &device, const std::vector<int64_t> &x,
       if (batch_weight && batch > 1) {
         const auto reduction = batch * positions;
         CHECK_LE(reduction, std::numeric_limits<int>::max());
-        if (direct_chunk && fast_columns) {
-          Columns3x3<false, true>
-              <<<Blocks(batch * image), kThreads, 0, stream>>>(
-                  y[2], y[3], batch * image, x[1], batch, input + n * image,
-                  packed_input);
+        if (direct_chunk && (stacked || fast_columns)) {
+          StackedColumns<false>(stream, shape, y[2], y[3], batch,
+                                input + n * image, packed_input);
         } else if (direct_chunk) {
           Im2Col<true>
               <<<Blocks(batch * kernel * positions), kThreads, 0, stream>>>(
@@ -567,10 +631,8 @@ void ConvolutionGemm(const Device &device, const std::vector<int64_t> &x,
                     .ldc = rows,
                     .input_dtype = DataType::kFLOAT32,
                     .output_dtype = DataType::kFLOAT32});
-      Columns3x3<true, true><<<Blocks(batch * image), kThreads, 0, stream>>>(
-          y[2], y[3], batch * image, x[1], batch, columns,
-          grads.input + n * image);
-      CUDA_CHECK(cudaGetLastError());
+      StackedColumns<true>(stream, shape, y[2], y[3], batch, columns,
+                           grads.input + n * image);
     } else if (grads.input != nullptr) {
       Gemm(device, {.trans_b = GemmTranspose::kTranspose,
                     .m = static_cast<int>(positions),
