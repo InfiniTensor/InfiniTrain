@@ -291,8 +291,13 @@ bool TryRunCublasLt(const infini_train::core::cuda::CudaBlasHandle *blas,
           cublasLtMatmulAlgo_t best_algo = results[0].algo;
           const int64_t total_macs = static_cast<int64_t>(p.m) * p.n * p.k *
                                      static_cast<int64_t>(p.batch_count);
-          if (UseCublasLtAutotune() && p.beta == 0.0f && p.C != p.A &&
-              p.C != p.B && total_macs >= 1000000LL) {
+          cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+          const bool is_capturing =
+              (cudaStreamIsCapturing(blas->cuda_stream(), &cap_status) ==
+                   cudaSuccess &&
+               cap_status != cudaStreamCaptureStatusNone);
+          if (!is_capturing && UseCublasLtAutotune() && p.beta == 0.0f &&
+              p.C != p.A && p.C != p.B && total_macs >= 1000000LL) {
             cudaEvent_t ev_start = nullptr;
             cudaEvent_t ev_stop = nullptr;
             if (cudaEventCreate(&ev_start) == cudaSuccess &&

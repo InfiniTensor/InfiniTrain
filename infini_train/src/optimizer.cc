@@ -148,8 +148,12 @@ void SGD::InitMomentumBuffers() {
   }
 }
 
+void SGD::SetDeviceLearningRate(const std::shared_ptr<Tensor> &lr_dev) {
+  device_lr_ = lr_dev;
+}
+
 void SGD::Step() {
-  if ((momentum_ != 0.0f || weight_decay_ != 0.0f) && params_.size() >= 4) {
+  if (params_.size() >= 4) {
     std::vector<std::shared_ptr<Tensor>> grads;
     std::vector<std::shared_ptr<Tensor>> active_params;
     std::vector<std::shared_ptr<Tensor>> bufs;
@@ -188,9 +192,15 @@ void SGD::Step() {
     }
     if (can_batch && active_params.size() >= 4) {
       core::DeviceGuard guard(first_dev);
+      std::shared_ptr<Tensor> lr_dev =
+          (device_lr_ && device_lr_->GetDevice() == first_dev &&
+           device_lr_->Dtype() == DataType::kFLOAT32)
+              ? device_lr_
+              : nullptr;
       Dispatcher::Instance().Call<void>(
           {first_dev.type(), "MultiTensorSGDStep"}, grads, active_params, bufs,
-          learning_rate_, momentum_, weight_decay_, nesterov_, has_buf_ref);
+          learning_rate_, lr_dev, momentum_, weight_decay_, nesterov_,
+          has_buf_ref);
       if (momentum_ != 0.0f) {
         for (size_t i = 0; i < params_.size(); ++i) {
           if (params_[i]->grad()) {

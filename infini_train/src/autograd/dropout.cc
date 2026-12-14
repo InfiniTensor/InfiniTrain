@@ -13,6 +13,8 @@
 namespace infini_train::autograd {
 namespace {
 std::atomic<uint64_t> g_dropout_seed_counter{1337};
+thread_local std::shared_ptr<Tensor> g_dropout_graph_seed_tensor;
+thread_local uint64_t g_dropout_graph_seed_calls = 0;
 }  // namespace
 
 uint64_t NextDropoutSeed() {
@@ -26,6 +28,25 @@ uint64_t GetDropoutSeedCounter() {
 void SetDropoutSeedCounter(uint64_t value) {
   g_dropout_seed_counter.store(value, std::memory_order_relaxed);
 }
+
+void BeginDropoutGraphCapture(
+    const std::shared_ptr<Tensor> &seed_device_tensor) {
+  g_dropout_graph_seed_tensor = seed_device_tensor;
+  g_dropout_graph_seed_calls = 0;
+}
+
+uint64_t EndDropoutGraphCapture() {
+  const uint64_t calls = g_dropout_graph_seed_calls;
+  g_dropout_graph_seed_tensor.reset();
+  g_dropout_graph_seed_calls = 0;
+  return calls;
+}
+
+std::shared_ptr<Tensor> GetDropoutGraphSeedTensor() {
+  return g_dropout_graph_seed_tensor;
+}
+
+uint64_t NextDropoutGraphSeedOffset() { return g_dropout_graph_seed_calls++; }
 
 Dropout::Dropout(float p) : Function(kType), p_(p) {
   CHECK_GE(p_, 0.0f);

@@ -14,6 +14,14 @@ namespace infini_train::autograd {
 uint64_t NextDropoutSeed();
 uint64_t GetDropoutSeedCounter();
 void SetDropoutSeedCounter(uint64_t value);
+// Thread-local CUDA Graph capture hooks: during capture, Dropout kernels read
+// a dynamic base seed from `seed_device_tensor` (1-element INT64 tensor) plus
+// their per-call capture offset so replayed steps stay bit-exact with eager.
+void BeginDropoutGraphCapture(
+    const std::shared_ptr<Tensor> &seed_device_tensor);
+uint64_t EndDropoutGraphCapture();
+std::shared_ptr<Tensor> GetDropoutGraphSeedTensor();
+uint64_t NextDropoutGraphSeedOffset();
 
 class Dropout : public Function {
  public:

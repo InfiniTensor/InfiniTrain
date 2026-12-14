@@ -5,6 +5,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <filesystem>
 #include <fstream>
@@ -95,6 +96,8 @@ DEFINE_bool(eval_only, false, "Run test evaluation only");
 DEFINE_int32(eval_interval, 1, "Evaluate every N epochs (0 disables)");
 DEFINE_int32(log_interval, 50, "Log training stats every N steps");
 DEFINE_bool(synthetic, false, "Use deterministic synthetic benchmark batches");
+DEFINE_bool(cuda_graph, true,
+            "Capture and replay CUDA Graph for single-GPU steady-state steps");
 DEFINE_bool(profile, false, "Print InfiniTrain profiler report at end");
 DEFINE_uint64(seed, 42, "Deterministic random seed");
 DEFINE_int32(nthread_per_process, 1,
@@ -512,13 +515,23 @@ void TrainWorker(const nn::parallel::Rank &rank, const char *model_name,
 
   nn::CrossEntropyLoss criterion;
 
+  const bool env_graph_disabled = []() {
+    const char *env = std::getenv("INFINITRAIN_CUDA_GRAPH");
+    return env != nullptr &&
+           (std::strcmp(env, "0") == 0 || std::strcmp(env, "false") == 0);
+  }();
+  const bool use_cuda_graph =
+      FLAGS_cuda_graph && !env_graph_disabled && impl->SupportsGraphCapture() &&
+      ddp_world_size == 1 && !FLAGS_eval_mode_step && !FLAGS_profile;
+
   if (rank.IsMainRank()) {
     std::cout << "[" << model_name << "] device=" << device.ToString()
               << " ddp_world_size=" << ddp_world_size
               << " dtype=" << FLAGS_dtype << " stem=" << FLAGS_stem
               << " image_size=" << FLAGS_image_size
               << " batch_size=" << FLAGS_batch_size
-              << " total_steps=" << total_steps << "\n";
+              << " total_steps=" << total_steps
+              << " cuda_graph=" << (use_cuda_graph ? 1 : 0) << "\n";
   }
 
   std::ofstream step_losses_ofs;
@@ -604,6 +617,23 @@ void TrainWorker(const nn::parallel::Rank &rank, const char *model_name,
     cached_syn_y_dev =
         device.IsCPU() ? sy : std::make_shared<Tensor>(sy->To(device));
   }
+
+  void *graph_exec = nullptr;
+  size_t graph_captured_bs = 0;
+  uint64_t graph_captured_dropout_calls = 0;
+  uint64_t graph_workspace_gen = 0;
+  int64_t graph_local_steps = 0;
+  constexpr int64_t kGraphWarmupSteps = 3;
+  std::shared_ptr<Tensor> graph_x;
+  std::shared_ptr<Tensor> graph_y;
+  std::shared_ptr<Tensor> graph_lr_dev;
+  std::shared_ptr<Tensor> graph_seed_dev;
+  std::shared_ptr<Tensor> graph_logits;
+  std::shared_ptr<Tensor> graph_loss;
+  std::vector<int64_t> captured_logits_dims;
+  std::vector<int64_t> captured_loss_dims;
+  DataType captured_logits_dtype = DataType::kFLOAT32;
+  DataType captured_loss_dtype = DataType::kFLOAT32;
 
   for (int64_t epoch = start_epoch;
        epoch < num_epochs_loop && global_step < total_steps; ++epoch) {
@@ -701,10 +731,6 @@ void TrainWorker(const nn::parallel::Rank &rank, const char *model_name,
         }
         x_cpu = std::move(host_batch.first);
         y_cpu = std::move(host_batch.second);
-        x_dev = device.IsCPU() ? x_cpu
-                               : std::make_shared<Tensor>(x_cpu->To(device));
-        y_dev = device.IsCPU() ? y_cpu
-                               : std::make_shared<Tensor>(y_cpu->To(device));
       }
       const size_t bs = static_cast<size_t>(x_cpu->Dims()[0]);
 
@@ -720,40 +746,154 @@ void TrainWorker(const nn::parallel::Rank &rank, const char *model_name,
             init_sd);
       }
 
-      optimizer->ZeroGrad(/*set_to_none=*/(ddp_world_size == 1));
-
-      std::shared_ptr<Tensor> logits;
-      std::shared_ptr<Tensor> loss;
-      if (use_autocast) {
-        AutocastGuard guard(device.type(), autocast_dtype);
-        logits = (*model)({x_dev})[0];
-        loss = criterion.Forward({logits, y_dev})[0];
-      } else {
-        logits = (*model)({x_dev})[0];
-        loss = criterion.Forward({logits, y_dev})[0];
+      if (graph_exec != nullptr &&
+          core::GetWorkspaceGeneration() != graph_workspace_gen) {
+        impl->SynchronizeDevice(device);
+        impl->GraphDestroy(graph_exec);
+        graph_exec = nullptr;
       }
 
-      if (!FLAGS_eval_mode_step) {
-        loss->Backward();
-        if (ddp_world_size > 1) {
-          nn::parallel::FinalizeModelGrads({model});
+      bool graph_just_captured = false;
+      if (use_cuda_graph && graph_exec == nullptr &&
+          graph_local_steps >= kGraphWarmupSteps &&
+          bs == static_cast<size_t>(FLAGS_batch_size) &&
+          !captured_logits_dims.empty()) {
+        bool all_params_ready = true;
+        for (const auto &[_, param] : model->NamedParameters()) {
+          if (param->GetDevice() != device ||
+              param->Dtype() != DataType::kFLOAT32) {
+            all_params_ready = false;
+            break;
+          }
+        }
+        if (all_params_ready) {
+          optimizer->ZeroGrad(/*set_to_none=*/true);
+          graph_x =
+              std::make_shared<Tensor>(x_cpu->Dims(), x_cpu->Dtype(), device);
+          graph_y =
+              std::make_shared<Tensor>(y_cpu->Dims(), y_cpu->Dtype(), device);
+          graph_lr_dev = std::make_shared<Tensor>(std::vector<int64_t>{1},
+                                                  DataType::kFLOAT32, device);
+          graph_seed_dev = std::make_shared<Tensor>(std::vector<int64_t>{1},
+                                                    DataType::kINT64, device);
+          graph_logits = std::make_shared<Tensor>(
+              captured_logits_dims, captured_logits_dtype, device);
+          graph_loss = std::make_shared<Tensor>(captured_loss_dims,
+                                                captured_loss_dtype, device);
+
+          if (cached_syn_x_dev) {
+            graph_x->CopyFrom(*cached_syn_x_dev);
+            graph_y->CopyFrom(*cached_syn_y_dev);
+          } else {
+            graph_x->CopyFrom(*x_cpu);
+            graph_y->CopyFrom(*y_cpu);
+          }
+          graph_lr_dev->Fill(optimizer->learning_rate());
+          graph_seed_dev->Fill(
+              static_cast<int64_t>(autograd::GetDropoutSeedCounter()));
+
+          auto *stream = impl->GetStream(device);
+          impl->SynchronizeStream(stream);
+          optimizer->SetDeviceLearningRate(graph_lr_dev);
+          autograd::BeginDropoutGraphCapture(graph_seed_dev);
+          impl->GraphBeginCapture(stream);
+          {
+            // Keep grads as set_to_none=true inside capture so Backward writes
+            // directly into graph-owned buffers (eliminating MultiTensorZero +
+            // 62-158 AccumulateGrad kernels and ~45 MB persistent grad VRAM),
+            // then ZeroGrad(true) frees them inside the graph before end.
+            std::shared_ptr<Tensor> cap_logits;
+            std::shared_ptr<Tensor> cap_loss;
+            if (use_autocast) {
+              AutocastGuard guard(device.type(), autocast_dtype);
+              cap_logits = (*model)({graph_x})[0];
+              cap_loss = criterion.Forward({cap_logits, graph_y})[0];
+            } else {
+              cap_logits = (*model)({graph_x})[0];
+              cap_loss = criterion.Forward({cap_logits, graph_y})[0];
+            }
+            graph_logits->CopyFrom(cap_logits);
+            graph_loss->CopyFrom(cap_loss);
+            cap_loss->Backward();
+            optimizer->Step();
+            optimizer->ZeroGrad(/*set_to_none=*/true);
+          }
+          graph_exec = impl->GraphEndCaptureAndInstantiate(stream);
+          graph_captured_dropout_calls = autograd::EndDropoutGraphCapture();
+          optimizer->SetDeviceLearningRate(nullptr);
+          graph_captured_bs = bs;
+          graph_workspace_gen = core::GetWorkspaceGeneration();
+          graph_just_captured = true;
         }
       }
 
-      if (global_step == 0 && rank.IsMainRank() &&
-          !FLAGS_save_step_dir.empty()) {
-        std::unordered_map<std::string, std::shared_ptr<Tensor>> step_extra;
-        step_extra["batch_x"] = x_cpu;
-        step_extra["batch_y"] = y_cpu;
-        step_extra["logits"] = logits;
-        step_extra["loss"] = loss;
-        SaveModuleStepDiagnostics(FLAGS_save_step_dir, model, step_extra);
-      }
-
-      if (!FLAGS_eval_mode_step) {
-        optimizer->Step();
+      std::shared_ptr<Tensor> logits;
+      std::shared_ptr<Tensor> loss;
+      if (graph_exec != nullptr && bs == graph_captured_bs) {
+        if (!cached_syn_x_dev && !graph_just_captured) {
+          graph_x->CopyFrom(*x_cpu);
+          graph_y->CopyFrom(*y_cpu);
+        }
+        graph_lr_dev->Fill(optimizer->learning_rate());
+        if (graph_captured_dropout_calls > 0) {
+          const uint64_t base_seed = autograd::GetDropoutSeedCounter();
+          graph_seed_dev->Fill(static_cast<int64_t>(base_seed));
+          autograd::SetDropoutSeedCounter(base_seed +
+                                          graph_captured_dropout_calls);
+        }
+        impl->GraphLaunch(graph_exec, impl->GetStream(device));
         scheduler->Step();
+        logits = graph_logits;
+        loss = graph_loss;
+      } else {
+        if (!cached_syn_x_dev) {
+          x_dev = device.IsCPU() ? x_cpu
+                                 : std::make_shared<Tensor>(x_cpu->To(device));
+          y_dev = device.IsCPU() ? y_cpu
+                                 : std::make_shared<Tensor>(y_cpu->To(device));
+        }
+
+        optimizer->ZeroGrad(/*set_to_none=*/(ddp_world_size == 1));
+
+        if (use_autocast) {
+          AutocastGuard guard(device.type(), autocast_dtype);
+          logits = (*model)({x_dev})[0];
+          loss = criterion.Forward({logits, y_dev})[0];
+        } else {
+          logits = (*model)({x_dev})[0];
+          loss = criterion.Forward({logits, y_dev})[0];
+        }
+        if (use_cuda_graph && graph_exec == nullptr &&
+            bs == static_cast<size_t>(FLAGS_batch_size)) {
+          captured_logits_dims = logits->Dims();
+          captured_logits_dtype = logits->Dtype();
+          captured_loss_dims = loss->Dims();
+          captured_loss_dtype = loss->Dtype();
+        }
+
+        if (!FLAGS_eval_mode_step) {
+          loss->Backward();
+          if (ddp_world_size > 1) {
+            nn::parallel::FinalizeModelGrads({model});
+          }
+        }
+
+        if (global_step == 0 && rank.IsMainRank() &&
+            !FLAGS_save_step_dir.empty()) {
+          std::unordered_map<std::string, std::shared_ptr<Tensor>> step_extra;
+          step_extra["batch_x"] = x_cpu;
+          step_extra["batch_y"] = y_cpu;
+          step_extra["logits"] = logits;
+          step_extra["loss"] = loss;
+          SaveModuleStepDiagnostics(FLAGS_save_step_dir, model, step_extra);
+        }
+
+        if (!FLAGS_eval_mode_step) {
+          optimizer->Step();
+          scheduler->Step();
+        }
       }
+      ++graph_local_steps;
 
       if (global_step == 0 && rank.IsMainRank() &&
           !FLAGS_save_step_dir.empty()) {
@@ -894,6 +1034,12 @@ void TrainWorker(const nn::parallel::Rank &rank, const char *model_name,
     const bool mid_epoch =
         (FLAGS_num_iteration > 0 && train_loader && train_loader->HasNext());
     save_ckpt(FLAGS_save_checkpoint, last_epoch_executed, mid_epoch);
+  }
+
+  if (graph_exec != nullptr) {
+    impl->SynchronizeDevice(device);
+    impl->GraphDestroy(graph_exec);
+    graph_exec = nullptr;
   }
 
   if (rank.IsMainRank()) {

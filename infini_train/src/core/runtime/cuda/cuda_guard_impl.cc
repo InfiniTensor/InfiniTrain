@@ -376,6 +376,38 @@ std::pair<size_t, size_t> CudaGuardImpl::GetMemPoolPeakMB(Device device) const {
       static_cast<size_t>(reserved / kBytesPerMB));
 }
 
+bool CudaGuardImpl::SupportsGraphCapture() const { return true; }
+
+void CudaGuardImpl::GraphBeginCapture(Stream *stream) const {
+  auto cuda_stream = GetCudaStream(stream);
+  CUDA_CHECK(
+      cudaStreamBeginCapture(cuda_stream, cudaStreamCaptureModeThreadLocal));
+}
+
+void *CudaGuardImpl::GraphEndCaptureAndInstantiate(Stream *stream) const {
+  auto cuda_stream = GetCudaStream(stream);
+  cudaGraph_t graph = nullptr;
+  CUDA_CHECK(cudaStreamEndCapture(cuda_stream, &graph));
+  cudaGraphExec_t graph_exec = nullptr;
+  CUDA_CHECK(cudaGraphInstantiateWithFlags(&graph_exec, graph, 0));
+  CUDA_CHECK(cudaGraphDestroy(graph));
+  return static_cast<void *>(graph_exec);
+}
+
+void CudaGuardImpl::GraphLaunch(void *graph_exec, Stream *stream) const {
+  CHECK_NOTNULL(graph_exec);
+  auto cuda_stream = GetCudaStream(stream);
+  CUDA_CHECK(
+      cudaGraphLaunch(static_cast<cudaGraphExec_t>(graph_exec), cuda_stream));
+}
+
+void CudaGuardImpl::GraphDestroy(void *graph_exec) const {
+  if (graph_exec == nullptr) {
+    return;
+  }
+  CUDA_CHECK(cudaGraphExecDestroy(static_cast<cudaGraphExec_t>(graph_exec)));
+}
+
 INFINI_TRAIN_REGISTER_DEVICE_GUARD_IMPL(Device::DeviceType::kCUDA,
                                         CudaGuardImpl)
 

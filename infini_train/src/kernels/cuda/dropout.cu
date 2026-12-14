@@ -36,11 +36,15 @@ __global__ void DropoutForwardKernel(const T *__restrict__ input,
                                      T *__restrict__ output,
                                      uint8_t *__restrict__ mask, float p,
                                      float scale, uint64_t seed,
+                                     const int64_t *__restrict__ seed_dev_ptr,
                                      size_t num_elements) {
+  const uint64_t eff_seed = (seed_dev_ptr != nullptr)
+                                ? (static_cast<uint64_t>(*seed_dev_ptr) + seed)
+                                : seed;
   const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
   for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
        idx < num_elements; idx += stride) {
-    const bool keep = HashUniform01(seed, static_cast<uint64_t>(idx)) >= p;
+    const bool keep = HashUniform01(eff_seed, static_cast<uint64_t>(idx)) >= p;
     mask[idx] = keep ? uint8_t{1} : uint8_t{0};
     output[idx] = keep ? common::cuda::Cast<T>(
                              common::cuda::Cast<float>(input[idx]) * scale)
@@ -103,7 +107,17 @@ std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> DropoutForward(
   }
 
   const float scale = 1.0f / (1.0f - p);
-  const uint64_t seed = infini_train::autograd::NextDropoutSeed();
+  const auto graph_seed_tensor =
+      infini_train::autograd::GetDropoutGraphSeedTensor();
+  const int64_t *seed_dev_ptr = nullptr;
+  uint64_t seed = 0;
+  if (graph_seed_tensor && graph_seed_tensor->GetDevice() == device &&
+      graph_seed_tensor->Dtype() == DataType::kINT64) {
+    seed_dev_ptr = static_cast<const int64_t *>(graph_seed_tensor->DataPtr());
+    seed = infini_train::autograd::NextDropoutGraphSeedOffset();
+  } else {
+    seed = infini_train::autograd::NextDropoutSeed();
+  }
 
   const size_t block_size = common::cuda::ChooseBlockSize(num_elements);
   const dim3 block(block_size);
@@ -116,7 +130,7 @@ std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> DropoutForward(
             static_cast<const T *>(input->DataPtr()),
             static_cast<T *>(output->DataPtr()),
             static_cast<uint8_t *>(mask->DataPtr()), p, scale, seed,
-            num_elements);
+            seed_dev_ptr, num_elements);
       },
       "CUDA DropoutForward");
   return {output, mask};

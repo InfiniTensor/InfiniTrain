@@ -78,6 +78,10 @@ class SGD : public Optimizer {
 
   void Step() override;
 
+  // Optional 1-element FP32 device tensor overriding scalar learning_rate_
+  // inside CUDA Graph capture/replay so dynamic LR schedules stay bit-exact.
+  void SetDeviceLearningRate(const std::shared_ptr<Tensor> &lr_dev);
+
   std::unordered_map<std::string, std::shared_ptr<Tensor>> StateDict()
       const override;
 
@@ -101,6 +105,7 @@ class SGD : public Optimizer {
   const bool nesterov_ = false;
   std::vector<std::shared_ptr<Tensor>> momentum_buffers_;
   std::vector<uint8_t> momentum_initialized_;
+  std::shared_ptr<Tensor> device_lr_;
 };
 
 class Adam : public Optimizer {

@@ -91,11 +91,11 @@ __global__ void AccumulateGradVecKernel(const T *__restrict__ grad_ptr,
   }
 }
 
-__global__ void MultiTensorSGDStepFP32Kernel(MultiTensorSgdArgs args,
-                                             float learning_rate,
-                                             float momentum, float weight_decay,
-                                             bool nesterov,
-                                             bool has_momentum_buf) {
+__global__ void MultiTensorSGDStepFP32Kernel(
+    MultiTensorSgdArgs args, float learning_rate,
+    const float *__restrict__ lr_dev_ptr, float momentum, float weight_decay,
+    bool nesterov, bool has_momentum_buf) {
+  const float lr = (lr_dev_ptr != nullptr) ? *lr_dev_ptr : learning_rate;
   const int bid = static_cast<int>(blockIdx.x);
   const int t = FindTensorForBlock(args.block_offsets, args.num_tensors, bid);
   const size_t local_blk = static_cast<size_t>(bid - args.block_offsets[t]);
@@ -138,7 +138,7 @@ __global__ void MultiTensorSGDStepFP32Kernel(MultiTensorSgdArgs args,
           bp[i] = nb;
           dp[i] = nesterov ? fmaf(momentum, nb, dp[i]) : nb;
         }
-        pp[i] = fmaf(-learning_rate, dp[i], pp[i]);
+        pp[i] = fmaf(-lr, dp[i], pp[i]);
       }
       if (b4 != nullptr && momentum != 0.0f) {
         b4[vid] = make_float4(bp[0], bp[1], bp[2], bp[3]);
@@ -161,7 +161,7 @@ __global__ void MultiTensorSGDStepFP32Kernel(MultiTensorSgdArgs args,
           b[idx] = nb;
           dp = nesterov ? fmaf(momentum, nb, dp) : nb;
         }
-        p[idx] = fmaf(-learning_rate, dp, pv);
+        p[idx] = fmaf(-lr, dp, pv);
       }
     }
   } else {
@@ -183,7 +183,7 @@ __global__ void MultiTensorSGDStepFP32Kernel(MultiTensorSgdArgs args,
         b[idx] = nb;
         dp = nesterov ? fmaf(momentum, nb, dp) : nb;
       }
-      p[idx] = fmaf(-learning_rate, dp, pv);
+      p[idx] = fmaf(-lr, dp, pv);
     }
   }
 }
@@ -409,12 +409,16 @@ void SGDStep(const std::shared_ptr<Tensor> &grad,
 void MultiTensorSGDStep(const std::vector<std::shared_ptr<Tensor>> &grads,
                         const std::vector<std::shared_ptr<Tensor>> &params,
                         const std::vector<std::shared_ptr<Tensor>> &bufs,
-                        float learning_rate, float momentum, float weight_decay,
-                        bool nesterov, bool has_momentum_buf) {
+                        float learning_rate,
+                        const std::shared_ptr<Tensor> &device_lr,
+                        float momentum, float weight_decay, bool nesterov,
+                        bool has_momentum_buf) {
   CHECK_EQ(grads.size(), params.size());
   if (params.empty()) {
     return;
   }
+  const float *lr_dev_ptr =
+      device_lr ? static_cast<const float *>(device_lr->DataPtr()) : nullptr;
   auto device = params[0]->GetDevice();
   const auto &cuda_stream =
       dynamic_cast<infini_train::core::cuda::CudaStream *>(
@@ -455,7 +459,7 @@ void MultiTensorSGDStep(const std::vector<std::shared_ptr<Tensor>> &grads,
     args.block_offsets[out_idx] = total_blocks;
     MultiTensorSGDStepFP32Kernel<<<static_cast<unsigned int>(total_blocks),
                                    kBlock, 0, cuda_stream>>>(
-        args, learning_rate, momentum, weight_decay, nesterov,
+        args, learning_rate, lr_dev_ptr, momentum, weight_decay, nesterov,
         has_momentum_buf);
   }
 }
