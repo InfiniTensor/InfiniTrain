@@ -378,6 +378,166 @@ BatchNorm2dAddActBackward(const std::shared_ptr<Tensor> &input,
   return {grad_input, need_grad_add ? masked_dy : nullptr, grad_weight,
           grad_bias};
 }
+
+std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
+           std::shared_ptr<Tensor>>
+FusedDepthwiseConv3x3BNForward(
+    const std::shared_ptr<Tensor> &input,
+    const std::shared_ptr<Tensor> &dw_weight,
+    const std::shared_ptr<Tensor> &bn_weight,
+    const std::shared_ptr<Tensor> &bn_bias,
+    const std::shared_ptr<Tensor> &running_mean,
+    const std::shared_ptr<Tensor> &running_var,
+    const std::shared_ptr<Tensor> &num_batches_tracked, int64_t stride,
+    bool training, float momentum, float eps, int32_t act_type) {
+  const int64_t C = input->Dims()[1];
+  const std::shared_ptr<Tensor> no_bias = nullptr;
+  auto conv_out = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+      {Device::DeviceType::kCPU, "Conv2dForward"}, input, dw_weight, no_bias,
+      stride, stride, static_cast<int64_t>(1), static_cast<int64_t>(1),
+      static_cast<int64_t>(1), static_cast<int64_t>(1), C);
+  return BatchNorm2dForward(conv_out, bn_weight, bn_bias, running_mean,
+                            running_var, num_batches_tracked, training,
+                            momentum, eps, act_type);
+}
+
+std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
+           std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>
+FusedDepthwiseConv3x3BNBackward(const std::shared_ptr<Tensor> &input,
+                                const std::shared_ptr<Tensor> &dw_weight,
+                                const std::shared_ptr<Tensor> &bn_weight,
+                                const std::shared_ptr<Tensor> &bn_bias,
+                                const std::shared_ptr<Tensor> &save_mean,
+                                const std::shared_ptr<Tensor> &save_invstd,
+                                const std::shared_ptr<Tensor> &grad_output,
+                                int64_t stride, bool training, float eps,
+                                int32_t act_type, bool need_grad_input,
+                                bool need_grad_dw_weight) {
+  const int64_t C = input->Dims()[1];
+  const std::shared_ptr<Tensor> no_bias = nullptr;
+  auto conv_out = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+      {Device::DeviceType::kCPU, "Conv2dForward"}, input, dw_weight, no_bias,
+      stride, stride, static_cast<int64_t>(1), static_cast<int64_t>(1),
+      static_cast<int64_t>(1), static_cast<int64_t>(1), C);
+  auto [grad_conv, grad_bn_weight, grad_bn_bias] =
+      BatchNorm2dBackward(conv_out, bn_weight, bn_bias, save_mean, save_invstd,
+                          grad_output, training, eps, act_type);
+  std::shared_ptr<Tensor> grad_input = nullptr;
+  std::shared_ptr<Tensor> grad_dw_weight = nullptr;
+  if (need_grad_input) {
+    grad_input = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+        {Device::DeviceType::kCPU, "Conv2dBackwardInput"}, dw_weight, grad_conv,
+        input->Dims(), stride, stride, static_cast<int64_t>(1),
+        static_cast<int64_t>(1), static_cast<int64_t>(1),
+        static_cast<int64_t>(1), C);
+  }
+  if (need_grad_dw_weight) {
+    grad_dw_weight = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+        {Device::DeviceType::kCPU, "Conv2dBackwardWeight"}, input, grad_conv,
+        dw_weight->Dims(), stride, stride, static_cast<int64_t>(1),
+        static_cast<int64_t>(1), static_cast<int64_t>(1),
+        static_cast<int64_t>(1), C);
+  }
+  return {grad_input, grad_dw_weight, grad_bn_weight, grad_bn_bias};
+}
+
+std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
+           std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>
+FusedBNReLUConv3x3Forward(const std::shared_ptr<Tensor> &input,
+                          const std::shared_ptr<Tensor> &conv_weight,
+                          const std::shared_ptr<Tensor> &bn_weight,
+                          const std::shared_ptr<Tensor> &bn_bias,
+                          const std::shared_ptr<Tensor> &running_mean,
+                          const std::shared_ptr<Tensor> &running_var,
+                          const std::shared_ptr<Tensor> &num_batches_tracked,
+                          bool training, float momentum, float eps) {
+  auto [bn_out, save_mean, save_invstd] =
+      BatchNorm2dForward(input, bn_weight, bn_bias, running_mean, running_var,
+                         num_batches_tracked, training, momentum, eps, 1);
+  const std::shared_ptr<Tensor> no_bias = nullptr;
+  auto conv_out = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+      {Device::DeviceType::kCPU, "Conv2dForward"}, bn_out, conv_weight, no_bias,
+      static_cast<int64_t>(1), static_cast<int64_t>(1), static_cast<int64_t>(1),
+      static_cast<int64_t>(1), static_cast<int64_t>(1), static_cast<int64_t>(1),
+      static_cast<int64_t>(1));
+  return {conv_out, save_mean, save_invstd, nullptr};
+}
+
+std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
+           std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>
+FusedBNReLUConv3x3Backward(const std::shared_ptr<Tensor> &input,
+                           const std::shared_ptr<Tensor> &conv_weight,
+                           const std::shared_ptr<Tensor> &bn_weight,
+                           const std::shared_ptr<Tensor> &bn_bias,
+                           const std::shared_ptr<Tensor> &save_mean,
+                           const std::shared_ptr<Tensor> &save_invstd,
+                           const std::shared_ptr<Tensor> & /*cached_v*/,
+                           const std::shared_ptr<Tensor> &grad_output,
+                           bool training, float eps, bool need_grad_input,
+                           bool need_grad_conv_weight) {
+  const auto &dims = input->Dims();
+  const int64_t N = dims[0];
+  const int64_t C = dims[1];
+  const int64_t HW = dims[2] * dims[3];
+  std::shared_ptr<Tensor> grad_conv_weight = nullptr;
+  if (need_grad_conv_weight) {
+    auto bn_out =
+        std::make_shared<Tensor>(dims, input->Dtype(), input->GetDevice());
+    const auto w_dtype = bn_weight ? bn_weight->Dtype() : DataType::kFLOAT32;
+    core::cpu::DispatchCpuFunc<DataTypeList<INFINI_ALL_FLOATING_TYPES>,
+                               DataTypeList<INFINI_ALL_FLOATING_TYPES>>(
+        {input->Dtype(), w_dtype},
+        [=]<typename T, typename TWeight>() {
+          const T *x_ptr = static_cast<const T *>(input->DataPtr());
+          T *y_ptr = static_cast<T *>(bn_out->DataPtr());
+          const float *m_ptr = static_cast<const float *>(save_mean->DataPtr());
+          const float *is_ptr =
+              static_cast<const float *>(save_invstd->DataPtr());
+          const TWeight *g_ptr =
+              bn_weight ? static_cast<const TWeight *>(bn_weight->DataPtr())
+                        : nullptr;
+          const TWeight *b_ptr =
+              bn_bias ? static_cast<const TWeight *>(bn_bias->DataPtr())
+                      : nullptr;
+#pragma omp parallel for
+          for (int64_t c = 0; c < C; ++c) {
+            const float mean = m_ptr[c];
+            const float invstd = is_ptr[c];
+            const float gamma =
+                g_ptr ? common::cpu::Cast<float>(g_ptr[c]) : 1.0f;
+            const float beta =
+                b_ptr ? common::cpu::Cast<float>(b_ptr[c]) : 0.0f;
+            for (int64_t n = 0; n < N; ++n) {
+              const T *x_nc = x_ptr + (n * C + c) * HW;
+              T *y_nc = y_ptr + (n * C + c) * HW;
+              for (int64_t hw = 0; hw < HW; ++hw) {
+                const float x_hat =
+                    (common::cpu::Cast<float>(x_nc[hw]) - mean) * invstd;
+                const float v = x_hat * gamma + beta;
+                y_nc[hw] = common::cpu::Cast<T>(v > 0.0f ? v : 0.0f);
+              }
+            }
+          }
+        },
+        "CPU FusedBNReLUConv3x3RecomputeY");
+    grad_conv_weight = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+        {Device::DeviceType::kCPU, "Conv2dBackwardWeight"}, bn_out, grad_output,
+        conv_weight->Dims(), static_cast<int64_t>(1), static_cast<int64_t>(1),
+        static_cast<int64_t>(1), static_cast<int64_t>(1),
+        static_cast<int64_t>(1), static_cast<int64_t>(1),
+        static_cast<int64_t>(1));
+  }
+  auto grad_bn_out = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+      {Device::DeviceType::kCPU, "Conv2dBackwardInput"}, conv_weight,
+      grad_output, dims, static_cast<int64_t>(1), static_cast<int64_t>(1),
+      static_cast<int64_t>(1), static_cast<int64_t>(1), static_cast<int64_t>(1),
+      static_cast<int64_t>(1), static_cast<int64_t>(1));
+  auto [grad_input, grad_bn_weight, grad_bn_bias] =
+      BatchNorm2dBackward(input, bn_weight, bn_bias, save_mean, save_invstd,
+                          grad_bn_out, training, eps, 1);
+  return {need_grad_input ? grad_input : nullptr, grad_conv_weight,
+          grad_bn_weight, grad_bn_bias};
+}
 }  // namespace infini_train::kernels::cpu
 
 #define REGISTER_CPU_BATCHNORM_KERNEL(kernel_name)                     \
@@ -388,5 +548,9 @@ REGISTER_CPU_BATCHNORM_KERNEL(BatchNorm2dForward)
 REGISTER_CPU_BATCHNORM_KERNEL(BatchNorm2dAddForward)
 REGISTER_CPU_BATCHNORM_KERNEL(BatchNorm2dBackward)
 REGISTER_CPU_BATCHNORM_KERNEL(BatchNorm2dAddActBackward)
+REGISTER_CPU_BATCHNORM_KERNEL(FusedDepthwiseConv3x3BNForward)
+REGISTER_CPU_BATCHNORM_KERNEL(FusedDepthwiseConv3x3BNBackward)
+REGISTER_CPU_BATCHNORM_KERNEL(FusedBNReLUConv3x3Forward)
+REGISTER_CPU_BATCHNORM_KERNEL(FusedBNReLUConv3x3Backward)
 
 #undef REGISTER_CPU_BATCHNORM_KERNEL

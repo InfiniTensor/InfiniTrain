@@ -73,6 +73,18 @@ class BatchNorm2d : public CloneableModule<BatchNorm2d> {
       const std::vector<std::shared_ptr<Tensor>> &input_tensors,
       int32_t act_type);
 
+  // Fused 3x3 Depthwise Conv2d (no bias, groups=C, padding=1, dilation=1) +
+  // BatchNorm2d + Activation (act_type: 0=None, 1=ReLU, 2=ReLU6).
+  // input_tensors = {x, dw_weight}.
+  std::vector<std::shared_ptr<Tensor>> ForwardWithDepthwiseConv3x3Activation(
+      const std::vector<std::shared_ptr<Tensor>> &input_tensors, int64_t stride,
+      int32_t act_type);
+
+  // Fused BatchNorm2d + ReLU + 3x3 Conv2d (no bias, stride=1, padding=1,
+  // dilation=1, groups=1). input_tensors = {x, conv_weight}.
+  std::vector<std::shared_ptr<Tensor>> ForwardWithConv3x3ReLU(
+      const std::vector<std::shared_ptr<Tensor>> &input_tensors);
+
   void LoadStateDict(
       const std::unordered_map<std::string, std::shared_ptr<Tensor>>
           &state_dict) override;

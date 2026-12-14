@@ -16,6 +16,7 @@
 #include "glog/logging.h"
 
 #include "infini_train/include/autograd/elementwise.h"
+#include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/nn/init.h"
 #include "infini_train/include/nn/modules/activations.h"
@@ -57,6 +58,17 @@ bool UseBnAddFusion() {
     const char *env = std::getenv("INFINITRAIN_DISABLE_BN_ADD_FUSION");
     return !(env != nullptr &&
              (std::strcmp(env, "1") == 0 || std::strcmp(env, "true") == 0));
+  }();
+  return enabled;
+}
+
+bool UseFusedDwBn() {
+  static const bool enabled = []() {
+    if (!UseVisionFusion()) {
+      return false;
+    }
+    const char *env = std::getenv("INFINITRAIN_FUSED_DW_BN");
+    return env == nullptr || env[0] != '0';
   }();
   return enabled;
 }
@@ -104,7 +116,10 @@ class FusedConvBNReLU6 : public nn::CloneableModule<FusedConvBNReLU6> {
 
   FusedConvBNReLU6(int64_t in_planes, int64_t out_planes, int64_t kernel_size,
                    int64_t stride, int64_t groups, Device device)
-      : CloneableModule(kType) {
+      : CloneableModule(kType),
+        is_dw_3x3_(kernel_size == 3 && (stride == 1 || stride == 2) &&
+                   groups == in_planes && in_planes == out_planes),
+        stride_(stride) {
     const int64_t padding = (kernel_size - 1) / 2;
     modules_["0"] =
         std::make_shared<nn::Conv2d>(in_planes, out_planes, kernel_size, stride,
@@ -116,6 +131,25 @@ class FusedConvBNReLU6 : public nn::CloneableModule<FusedConvBNReLU6> {
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override {
+    if (is_dw_3x3_ && UseFusedDwBn() && !input_tensors.empty()) {
+      const auto &x = input_tensors[0];
+      const auto &dims = x->Dims();
+      if (x->GetDevice().IsCUDA() && dims.size() == 4 && dims[2] == dims[3] &&
+          (x->Dtype() == DataType::kFLOAT32 ||
+           x->Dtype() == DataType::kBFLOAT16)) {
+        const int64_t side = dims[2];
+        const bool fast_shape =
+            (stride_ == 1 &&
+             (side == 4 || side == 8 || side == 16 || side == 32)) ||
+            (stride_ == 2 && (side == 8 || side == 16 || side == 32));
+        if (fast_shape) {
+          return static_cast<nn::BatchNorm2d *>(modules_["1"].get())
+              ->ForwardWithDepthwiseConv3x3Activation(
+                  {x, modules_["0"]->parameter(nn::Conv2d::kParamWeightName)},
+                  stride_, 2);
+        }
+      }
+    }
     auto h = (*modules_["0"])(input_tensors)[0];
     if (UseVisionFusion()) {
       return static_cast<nn::BatchNorm2d *>(modules_["1"].get())
@@ -124,6 +158,10 @@ class FusedConvBNReLU6 : public nn::CloneableModule<FusedConvBNReLU6> {
     h = (*modules_["1"])({h})[0];
     return (*modules_["2"])({h});
   }
+
+ private:
+  bool is_dw_3x3_ = false;
+  int64_t stride_ = 1;
 };
 
 std::shared_ptr<nn::Module> MakeConvBNReLU6(int64_t in_planes,

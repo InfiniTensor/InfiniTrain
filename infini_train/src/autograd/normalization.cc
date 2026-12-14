@@ -1,11 +1,14 @@
 #include "infini_train/include/autograd/normalization.h"
 
 #include <tuple>
+#include <unordered_map>
 #include <utility>
 
 #include "glog/logging.h"
 
+#include "infini_train/include/autocast.h"
 #include "infini_train/include/autograd/vision_utils.h"
+#include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
@@ -201,5 +204,205 @@ std::vector<std::shared_ptr<Tensor>> BatchNorm2d::Backward(
     return {grad_input, grad_add, grad_weight, grad_bias};
   }
   return {grad_input, grad_add};
+}
+
+FusedDepthwiseConv3x3BatchNorm2d::FusedDepthwiseConv3x3BatchNorm2d(
+    int64_t stride, bool training, float momentum, float eps,
+    std::shared_ptr<Tensor> running_mean, std::shared_ptr<Tensor> running_var,
+    std::shared_ptr<Tensor> num_batches_tracked, int32_t act_type)
+    : Function(kType),
+      stride_(stride),
+      training_(training),
+      momentum_(momentum),
+      eps_(eps),
+      running_mean_(std::move(running_mean)),
+      running_var_(std::move(running_var)),
+      num_batches_tracked_(std::move(num_batches_tracked)),
+      act_type_(act_type) {}
+
+std::vector<std::shared_ptr<Tensor>> FusedDepthwiseConv3x3BatchNorm2d::Forward(
+    const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
+  CHECK(input_tensors.size() == 2 || input_tensors.size() == 4);
+  const auto input =
+      EnsureContiguousNCHW(input_tensors[0], "FusedDwConv3x3BN::input");
+  const auto dw_weight =
+      EnsureContiguousNCHW(input_tensors[1], "FusedDwConv3x3BN::dw_weight");
+  const std::shared_ptr<Tensor> bn_weight =
+      input_tensors.size() == 4 ? input_tensors[2] : nullptr;
+  const std::shared_ptr<Tensor> bn_bias =
+      input_tensors.size() == 4 ? input_tensors[3] : nullptr;
+
+  auto device = input->GetDevice().type();
+  auto [output, save_mean, save_invstd] =
+      Dispatcher::Instance()
+          .Call<std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
+                           std::shared_ptr<Tensor>>>(
+              {device, "FusedDepthwiseConv3x3BNForward"}, input, dw_weight,
+              bn_weight, bn_bias, running_mean_, running_var_,
+              num_batches_tracked_, stride_, training_, momentum_, eps_,
+              act_type_);
+  return {output, save_mean, save_invstd};
+}
+
+void FusedDepthwiseConv3x3BatchNorm2d::SetupContext(
+    const std::vector<std::shared_ptr<Tensor>> &input_tensors,
+    const std::vector<std::shared_ptr<Tensor>> &output_tensors) {
+  CHECK_EQ(output_tensors.size(), 3);
+  const auto &input = input_tensors[0];
+  const auto &dw_weight = input_tensors[1];
+  const auto &save_mean = output_tensors[1];
+  const auto &save_invstd = output_tensors[2];
+  ctx_.MarkNonDifferentiable({save_mean, save_invstd});
+  affine_ = input_tensors.size() == 4;
+  const std::shared_ptr<Tensor> bn_weight =
+      affine_ ? input_tensors[2] : nullptr;
+  const std::shared_ptr<Tensor> bn_bias = affine_ ? input_tensors[3] : nullptr;
+  ctx_.SaveForBackward(
+      {input, dw_weight, bn_weight, bn_bias, save_mean, save_invstd});
+}
+
+std::vector<std::shared_ptr<Tensor>> FusedDepthwiseConv3x3BatchNorm2d::Backward(
+    const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
+  auto saved_tensors = ctx_.GetSavedTensors();
+  CHECK_EQ(saved_tensors.size(), 6);
+  const auto &input = saved_tensors[0];
+  const auto &dw_weight = saved_tensors[1];
+  const auto &bn_weight = saved_tensors[2];
+  const auto &bn_bias = saved_tensors[3];
+  const auto &save_mean = saved_tensors[4];
+  const auto &save_invstd = saved_tensors[5];
+  CHECK_GE(grad_outputs.size(), 1);
+  const auto grad_output =
+      EnsureContiguousNCHW(grad_outputs[0], "FusedDwConv3x3BN::Backward");
+
+  const bool need_grad_input =
+      ctx_.needs_input_grad().empty() || ctx_.needs_input_grad()[0];
+  const bool need_grad_dw_weight =
+      ctx_.needs_input_grad().size() <= 1 || ctx_.needs_input_grad()[1];
+
+  auto device = input->GetDevice().type();
+  auto [grad_input, grad_dw_weight, grad_bn_weight, grad_bn_bias] =
+      Dispatcher::Instance()
+          .Call<std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
+                           std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>>(
+              {device, "FusedDepthwiseConv3x3BNBackward"}, input, dw_weight,
+              bn_weight, bn_bias, save_mean, save_invstd, grad_output, stride_,
+              training_, eps_, act_type_, need_grad_input, need_grad_dw_weight);
+  if (affine_) {
+    return {grad_input, grad_dw_weight, grad_bn_weight, grad_bn_bias};
+  }
+  return {grad_input, grad_dw_weight};
+}
+
+FusedBatchNorm2dReLUConv3x3::FusedBatchNorm2dReLUConv3x3(
+    bool training, float momentum, float eps,
+    std::shared_ptr<Tensor> running_mean, std::shared_ptr<Tensor> running_var,
+    std::shared_ptr<Tensor> num_batches_tracked)
+    : Function(kType),
+      training_(training),
+      momentum_(momentum),
+      eps_(eps),
+      running_mean_(std::move(running_mean)),
+      running_var_(std::move(running_var)),
+      num_batches_tracked_(std::move(num_batches_tracked)) {}
+
+std::vector<std::shared_ptr<Tensor>> FusedBatchNorm2dReLUConv3x3::Forward(
+    const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
+  CHECK(input_tensors.size() == 2 || input_tensors.size() == 4);
+  const auto input =
+      EnsureContiguousNCHW(input_tensors[0], "FusedBNReLUConv3x3::input");
+  auto conv_weight =
+      EnsureContiguousNCHW(input_tensors[1], "FusedBNReLUConv3x3::conv_weight");
+  const std::shared_ptr<Tensor> bn_weight =
+      input_tensors.size() == 4 ? input_tensors[2] : nullptr;
+  const std::shared_ptr<Tensor> bn_bias =
+      input_tensors.size() == 4 ? input_tensors[3] : nullptr;
+
+  // Reuse optimizer-maintained BF16 shadow weight when under BF16 autocast so
+  // Forward & Backward avoid redundant FP32->BF16 casts on every step while
+  // keeping bn_weight / bn_bias in FP32.
+  active_conv_weight_ = conv_weight;
+  const auto &ac = ctx_.forward_autocast_context();
+  if (ac.enabled && input->Dtype() == DataType::kBFLOAT16 &&
+      conv_weight->Dtype() == DataType::kFLOAT32) {
+    if (ac.shadow_cast_map != nullptr) {
+      auto it = ac.shadow_cast_map->find(input_tensors[1].get());
+      if (it != ac.shadow_cast_map->end() && it->second &&
+          it->second->Dtype() == DataType::kBFLOAT16 &&
+          it->second->GetDevice() == conv_weight->GetDevice()) {
+        active_conv_weight_ = it->second;
+      }
+    }
+    if (active_conv_weight_->Dtype() != DataType::kBFLOAT16) {
+      active_conv_weight_ =
+          std::make_shared<Tensor>(conv_weight->To(DataType::kBFLOAT16));
+    }
+  }
+
+  cached_v_.reset();
+  auto device = input->GetDevice().type();
+  auto [output, save_mean, save_invstd, cached_v] =
+      Dispatcher::Instance()
+          .Call<std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
+                           std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>>(
+              {device, "FusedBNReLUConv3x3Forward"}, input, active_conv_weight_,
+              bn_weight, bn_bias, running_mean_, running_var_,
+              num_batches_tracked_, training_, momentum_, eps_);
+  cached_v_ = std::move(cached_v);
+  return {output, save_mean, save_invstd};
+}
+
+void FusedBatchNorm2dReLUConv3x3::SetupContext(
+    const std::vector<std::shared_ptr<Tensor>> &input_tensors,
+    const std::vector<std::shared_ptr<Tensor>> &output_tensors) {
+  CHECK_EQ(output_tensors.size(), 3);
+  const auto &input = input_tensors[0];
+  const auto &conv_weight =
+      active_conv_weight_ ? active_conv_weight_ : input_tensors[1];
+  const auto &save_mean = output_tensors[1];
+  const auto &save_invstd = output_tensors[2];
+  ctx_.MarkNonDifferentiable({save_mean, save_invstd});
+  affine_ = input_tensors.size() == 4;
+  const std::shared_ptr<Tensor> bn_weight =
+      affine_ ? input_tensors[2] : nullptr;
+  const std::shared_ptr<Tensor> bn_bias = affine_ ? input_tensors[3] : nullptr;
+  ctx_.SaveForBackward({input, conv_weight, bn_weight, bn_bias, save_mean,
+                        save_invstd, cached_v_});
+  cached_v_.reset();
+  active_conv_weight_.reset();
+}
+
+std::vector<std::shared_ptr<Tensor>> FusedBatchNorm2dReLUConv3x3::Backward(
+    const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
+  auto saved_tensors = ctx_.GetSavedTensors();
+  CHECK_EQ(saved_tensors.size(), 7);
+  const auto &input = saved_tensors[0];
+  const auto &conv_weight = saved_tensors[1];
+  const auto &bn_weight = saved_tensors[2];
+  const auto &bn_bias = saved_tensors[3];
+  const auto &save_mean = saved_tensors[4];
+  const auto &save_invstd = saved_tensors[5];
+  const auto &cached_v = saved_tensors[6];
+  CHECK_GE(grad_outputs.size(), 1);
+  const auto grad_output =
+      EnsureContiguousNCHW(grad_outputs[0], "FusedBNReLUConv3x3::Backward");
+
+  const bool need_grad_input =
+      ctx_.needs_input_grad().empty() || ctx_.needs_input_grad()[0];
+  const bool need_grad_conv_weight =
+      ctx_.needs_input_grad().size() <= 1 || ctx_.needs_input_grad()[1];
+
+  auto device = input->GetDevice().type();
+  auto [grad_input, grad_conv_weight, grad_bn_weight, grad_bn_bias] =
+      Dispatcher::Instance()
+          .Call<std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
+                           std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>>(
+              {device, "FusedBNReLUConv3x3Backward"}, input, conv_weight,
+              bn_weight, bn_bias, save_mean, save_invstd, cached_v, grad_output,
+              training_, eps_, need_grad_input, need_grad_conv_weight);
+  if (affine_) {
+    return {grad_input, grad_conv_weight, grad_bn_weight, grad_bn_bias};
+  }
+  return {grad_input, grad_conv_weight};
 }
 }  // namespace infini_train::autograd

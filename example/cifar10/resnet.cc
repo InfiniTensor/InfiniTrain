@@ -18,6 +18,7 @@
 
 #include "infini_train/include/autograd/activations.h"
 #include "infini_train/include/autograd/elementwise.h"
+#include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/nn/init.h"
 #include "infini_train/include/nn/modules/activations.h"
@@ -51,6 +52,17 @@ bool UseBnAddFusion() {
   }();
   return enabled;
 }
+
+bool UseFusedBnWino() {
+  static const bool enabled = []() {
+    if (!UseVisionFusion()) {
+      return false;
+    }
+    const char *env = std::getenv("INFINITRAIN_FUSED_BN_WINO");
+    return env == nullptr || env[0] != '0';
+  }();
+  return enabled;
+}
 }  // namespace
 
 BasicBlock::BasicBlock(int64_t inplanes, int64_t planes, int64_t stride,
@@ -77,14 +89,28 @@ std::vector<std::shared_ptr<Tensor>> BasicBlock::Forward(
   const auto &x = input_tensors[0];
 
   auto out = (*modules_["conv1"])({x})[0];
-  if (UseVisionFusion()) {
+  const auto &o_dims = out->Dims();
+  const bool can_fuse_bn_wino = UseFusedBnWino() && out->GetDevice().IsCUDA() &&
+                                o_dims.size() == 4 && o_dims[2] == o_dims[3] &&
+                                (o_dims[2] == 4 || o_dims[2] == 8 ||
+                                 o_dims[2] == 16 || o_dims[2] == 32) &&
+                                (out->Dtype() == DataType::kFLOAT32 ||
+                                 out->Dtype() == DataType::kBFLOAT16);
+  if (can_fuse_bn_wino) {
     out = static_cast<nn::BatchNorm2d *>(modules_["bn1"].get())
-              ->ForwardWithActivation({out}, 1)[0];
+              ->ForwardWithConv3x3ReLU(
+                  {out, modules_["conv2"]->parameter(
+                            nn::Conv2d::kParamWeightName)})[0];
   } else {
-    out = (*modules_["bn1"])({out})[0];
-    out = (*modules_["relu"])({out})[0];
+    if (UseVisionFusion()) {
+      out = static_cast<nn::BatchNorm2d *>(modules_["bn1"].get())
+                ->ForwardWithActivation({out}, 1)[0];
+    } else {
+      out = (*modules_["bn1"])({out})[0];
+      out = (*modules_["relu"])({out})[0];
+    }
+    out = (*modules_["conv2"])({out})[0];
   }
-  out = (*modules_["conv2"])({out})[0];
   auto identity = has_downsample_ ? (*modules_["downsample"])({x})[0] : x;
   if (UseBnAddFusion()) {
     out = static_cast<nn::BatchNorm2d *>(modules_["bn2"].get())

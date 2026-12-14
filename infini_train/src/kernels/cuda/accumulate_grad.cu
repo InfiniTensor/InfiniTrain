@@ -2,6 +2,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <type_traits>
 #include <vector>
@@ -31,6 +32,14 @@ constexpr int kOptVecSize = 16 / sizeof(T);
 
 inline bool Is16ByteAligned(const void *p) {
   return (reinterpret_cast<uintptr_t>(p) & 15ULL) == 0ULL;
+}
+
+inline bool UseSgdV18() {
+  static const bool enabled = []() {
+    const char *env = std::getenv("INFINITRAIN_SGD_V18");
+    return env == nullptr || env[0] != '0';
+  }();
+  return enabled;
 }
 
 constexpr int kMultiTensorChunk = 64;
@@ -133,8 +142,8 @@ __global__ __launch_bounds__(256) void AccumulateGradVecKernel(
   }
 }
 
-template <bool HasShadows>
-__global__ void MultiTensorSGDStepFP32Kernel(
+template <bool HasShadows, bool UseV18>
+__global__ __launch_bounds__(256) void MultiTensorSGDStepFP32Kernel(
     MultiTensorSgdArgs args, float learning_rate,
     const float *__restrict__ lr_dev_ptr, float momentum, float weight_decay,
     bool nesterov, bool has_momentum_buf) {
@@ -147,6 +156,91 @@ __global__ void MultiTensorSGDStepFP32Kernel(
   float *__restrict__ p = args.params[t];
   float *__restrict__ b = args.bufs[t];
   __nv_bfloat16 *__restrict__ s = HasShadows ? args.bf16_shadows[t] : nullptr;
+
+  if constexpr (UseV18 && HasShadows) {
+    const bool aligned16 =
+        ((reinterpret_cast<uintptr_t>(g) | reinterpret_cast<uintptr_t>(p) |
+          reinterpret_cast<uintptr_t>(b) | reinterpret_cast<uintptr_t>(s)) &
+         15ULL) == 0ULL;
+    if (aligned16 && s != nullptr && n >= 8) {
+      const size_t n8 = n / 8;
+      constexpr size_t kVec8PerBlk = kSgdVecsPerBlock / 2;
+      const size_t v8_start = local_blk * kVec8PerBlk;
+      const size_t v8_end =
+          (v8_start + kVec8PerBlk < n8) ? (v8_start + kVec8PerBlk) : n8;
+      const float4 *__restrict__ g4 = reinterpret_cast<const float4 *>(g);
+      float4 *__restrict__ p4 = reinterpret_cast<float4 *>(p);
+      float4 *__restrict__ b4 = reinterpret_cast<float4 *>(b);
+      uint4 *__restrict__ s4 = reinterpret_cast<uint4 *>(s);
+      for (size_t v8 = v8_start + threadIdx.x; v8 < v8_end; v8 += blockDim.x) {
+        const size_t i0 = v8 * 2;
+        const size_t i1 = i0 + 1;
+        const float4 gv0 = __ldcs(g4 + i0);
+        const float4 gv1 = __ldcs(g4 + i1);
+        const float4 pv0 = p4[i0];
+        const float4 pv1 = p4[i1];
+        const float4 bv0 = (b4 != nullptr && has_momentum_buf)
+                               ? b4[i0]
+                               : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        const float4 bv1 = (b4 != nullptr && has_momentum_buf)
+                               ? b4[i1]
+                               : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float dp[8] = {gv0.x, gv0.y, gv0.z, gv0.w, gv1.x, gv1.y, gv1.z, gv1.w};
+        float pp[8] = {pv0.x, pv0.y, pv0.z, pv0.w, pv1.x, pv1.y, pv1.z, pv1.w};
+        float bp[8] = {bv0.x, bv0.y, bv0.z, bv0.w, bv1.x, bv1.y, bv1.z, bv1.w};
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          if (weight_decay != 0.0f) {
+            dp[i] = fmaf(weight_decay, pp[i], dp[i]);
+          }
+          if (momentum != 0.0f) {
+            float nb = dp[i];
+            if (has_momentum_buf) {
+              nb = fmaf(momentum, bp[i], nb);
+            }
+            bp[i] = nb;
+            dp[i] = nesterov ? fmaf(momentum, nb, dp[i]) : nb;
+          }
+          pp[i] = fmaf(-lr, dp[i], pp[i]);
+        }
+        if (b4 != nullptr && momentum != 0.0f) {
+          b4[i0] = make_float4(bp[0], bp[1], bp[2], bp[3]);
+          b4[i1] = make_float4(bp[4], bp[5], bp[6], bp[7]);
+        }
+        p4[i0] = make_float4(pp[0], pp[1], pp[2], pp[3]);
+        p4[i1] = make_float4(pp[4], pp[5], pp[6], pp[7]);
+        __nv_bfloat162 sb[4];
+        sb[0] = __float22bfloat162_rn(make_float2(pp[0], pp[1]));
+        sb[1] = __float22bfloat162_rn(make_float2(pp[2], pp[3]));
+        sb[2] = __float22bfloat162_rn(make_float2(pp[4], pp[5]));
+        sb[3] = __float22bfloat162_rn(make_float2(pp[6], pp[7]));
+        s4[v8] = *reinterpret_cast<const uint4 *>(sb);
+      }
+      if (v8_end == n8) {
+        const size_t tail_start = n8 * 8;
+        for (size_t idx = tail_start + threadIdx.x; idx < n;
+             idx += blockDim.x) {
+          float pv = p[idx];
+          float dp = g[idx];
+          if (weight_decay != 0.0f) {
+            dp = fmaf(weight_decay, pv, dp);
+          }
+          if (momentum != 0.0f) {
+            float nb = dp;
+            if (has_momentum_buf) {
+              nb = fmaf(momentum, b[idx], nb);
+            }
+            b[idx] = nb;
+            dp = nesterov ? fmaf(momentum, nb, dp) : nb;
+          }
+          const float new_p = fmaf(-lr, dp, pv);
+          p[idx] = new_p;
+          s[idx] = __float2bfloat16(new_p);
+        }
+      }
+      return;
+    }
+  }
 
   const bool aligned =
       ((reinterpret_cast<uintptr_t>(g) | reinterpret_cast<uintptr_t>(p) |
@@ -165,7 +259,7 @@ __global__ void MultiTensorSGDStepFP32Kernel(
     uint2 *__restrict__ s2 =
         (HasShadows && s != nullptr) ? reinterpret_cast<uint2 *>(s) : nullptr;
     for (size_t vid = v_start + threadIdx.x; vid < v_end; vid += blockDim.x) {
-      const float4 gv = g4[vid];
+      const float4 gv = UseV18 ? __ldcs(g4 + vid) : g4[vid];
       const float4 pv = p4[vid];
       const float4 bv = (b4 != nullptr && has_momentum_buf)
                             ? b4[vid]
@@ -534,16 +628,31 @@ void MultiTensorSGDStep(
     }
     args.num_tensors = out_idx;
     args.block_offsets[out_idx] = total_blocks;
+    const bool use_v18 = UseSgdV18();
     if (chunk_has_shadows) {
-      MultiTensorSGDStepFP32Kernel<true>
-          <<<static_cast<unsigned int>(total_blocks), kBlock, 0, cuda_stream>>>(
-              args, learning_rate, lr_dev_ptr, momentum, weight_decay, nesterov,
-              has_momentum_buf);
+      if (use_v18) {
+        MultiTensorSGDStepFP32Kernel<true, true>
+            <<<static_cast<unsigned int>(total_blocks), kBlock, 0,
+               cuda_stream>>>(args, learning_rate, lr_dev_ptr, momentum,
+                              weight_decay, nesterov, has_momentum_buf);
+      } else {
+        MultiTensorSGDStepFP32Kernel<true, false>
+            <<<static_cast<unsigned int>(total_blocks), kBlock, 0,
+               cuda_stream>>>(args, learning_rate, lr_dev_ptr, momentum,
+                              weight_decay, nesterov, has_momentum_buf);
+      }
     } else {
-      MultiTensorSGDStepFP32Kernel<false>
-          <<<static_cast<unsigned int>(total_blocks), kBlock, 0, cuda_stream>>>(
-              args, learning_rate, lr_dev_ptr, momentum, weight_decay, nesterov,
-              has_momentum_buf);
+      if (use_v18) {
+        MultiTensorSGDStepFP32Kernel<false, true>
+            <<<static_cast<unsigned int>(total_blocks), kBlock, 0,
+               cuda_stream>>>(args, learning_rate, lr_dev_ptr, momentum,
+                              weight_decay, nesterov, has_momentum_buf);
+      } else {
+        MultiTensorSGDStepFP32Kernel<false, false>
+            <<<static_cast<unsigned int>(total_blocks), kBlock, 0,
+               cuda_stream>>>(args, learning_rate, lr_dev_ptr, momentum,
+                              weight_decay, nesterov, has_momentum_buf);
+      }
     }
   }
 }

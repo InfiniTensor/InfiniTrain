@@ -30,12 +30,26 @@ std::vector<std::shared_ptr<Tensor>> Conv2d::Forward(
 
   auto device = input->GetDevice().type();
   cached_winograd_v_.reset();
+  const bool is_wino_cache = stride_.first == 1 && stride_.second == 1 &&
+                             padding_.first == 1 && padding_.second == 1 &&
+                             dilation_.first == 1 && dilation_.second == 1 &&
+                             groups_ == 1 && weight->Dims().size() == 4 &&
+                             weight->Dims()[2] == 3 && weight->Dims()[3] == 3;
+  const bool is_s2_cache = stride_.first == 2 && stride_.second == 2 &&
+                           dilation_.first == 1 && dilation_.second == 1 &&
+                           groups_ == 1 && weight->Dims().size() == 4 &&
+                           ((weight->Dims()[2] == 3 && weight->Dims()[3] == 3 &&
+                             padding_.first == 1 && padding_.second == 1) ||
+                            (weight->Dims()[2] == 1 && weight->Dims()[3] == 1 &&
+                             padding_.first == 0 && padding_.second == 0));
+  const bool is_pw1x1_cache = stride_.first == 1 && stride_.second == 1 &&
+                              padding_.first == 0 && padding_.second == 0 &&
+                              dilation_.first == 1 && dilation_.second == 1 &&
+                              groups_ == 1 && weight->Dims().size() == 4 &&
+                              weight->Dims()[2] == 1 && weight->Dims()[3] == 1;
   const bool want_cache =
       ctx_.needs_input_grad().size() > 1 && ctx_.needs_input_grad()[1] &&
-      stride_.first == 1 && stride_.second == 1 && padding_.first == 1 &&
-      padding_.second == 1 && dilation_.first == 1 && dilation_.second == 1 &&
-      groups_ == 1 && weight->Dims().size() == 4 && weight->Dims()[2] == 3 &&
-      weight->Dims()[3] == 3 &&
+      (is_wino_cache || is_s2_cache || is_pw1x1_cache) &&
       Dispatcher::Instance().HasKernel({device, "Conv2dForwardWithCache"});
   if (want_cache) {
     auto [output, cached_v] =

@@ -184,4 +184,56 @@ std::vector<std::shared_ptr<Tensor>> BatchNorm2d::ForwardWithAddActivation(
                          : fn->Apply({input_tensors[0], input_tensors[1]});
   return {outputs[0]};
 }
+
+std::vector<std::shared_ptr<Tensor>>
+BatchNorm2d::ForwardWithDepthwiseConv3x3Activation(
+    const std::vector<std::shared_ptr<Tensor>> &input_tensors, int64_t stride,
+    int32_t act_type) {
+  CHECK_EQ(input_tensors.size(), 2);
+  if (is_training() && track_running_stats_) {
+    ++num_batches_tracked_;
+  }
+  const std::shared_ptr<Tensor> running_mean =
+      track_running_stats_ ? buffers_[kBufferRunningMeanName] : nullptr;
+  const std::shared_ptr<Tensor> running_var =
+      track_running_stats_ ? buffers_[kBufferRunningVarName] : nullptr;
+  const std::shared_ptr<Tensor> num_batches_tracked =
+      (is_training() && track_running_stats_)
+          ? buffers_[kBufferNumBatchesTrackedName]
+          : nullptr;
+
+  auto fn = std::make_shared<autograd::FusedDepthwiseConv3x3BatchNorm2d>(
+      stride, is_training(), momentum_, eps_, running_mean, running_var,
+      num_batches_tracked, act_type);
+  auto outputs = affine_ ? fn->Apply({input_tensors[0], input_tensors[1],
+                                      parameters_[kParamWeightName],
+                                      parameters_[kParamBiasName]})
+                         : fn->Apply({input_tensors[0], input_tensors[1]});
+  return {outputs[0]};
+}
+
+std::vector<std::shared_ptr<Tensor>> BatchNorm2d::ForwardWithConv3x3ReLU(
+    const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
+  CHECK_EQ(input_tensors.size(), 2);
+  if (is_training() && track_running_stats_) {
+    ++num_batches_tracked_;
+  }
+  const std::shared_ptr<Tensor> running_mean =
+      track_running_stats_ ? buffers_[kBufferRunningMeanName] : nullptr;
+  const std::shared_ptr<Tensor> running_var =
+      track_running_stats_ ? buffers_[kBufferRunningVarName] : nullptr;
+  const std::shared_ptr<Tensor> num_batches_tracked =
+      (is_training() && track_running_stats_)
+          ? buffers_[kBufferNumBatchesTrackedName]
+          : nullptr;
+
+  auto fn = std::make_shared<autograd::FusedBatchNorm2dReLUConv3x3>(
+      is_training(), momentum_, eps_, running_mean, running_var,
+      num_batches_tracked);
+  auto outputs = affine_ ? fn->Apply({input_tensors[0], input_tensors[1],
+                                      parameters_[kParamWeightName],
+                                      parameters_[kParamBiasName]})
+                         : fn->Apply({input_tensors[0], input_tensors[1]});
+  return {outputs[0]};
+}
 }  // namespace infini_train::nn
