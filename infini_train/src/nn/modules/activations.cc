@@ -2,7 +2,6 @@
 
 #include <cmath>
 #include <memory>
-#include <ostream>
 #include <vector>
 
 #include "glog/logging.h"

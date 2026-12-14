@@ -2,7 +2,6 @@
 
 #include <cstdint>
 #include <memory>
-#include <ostream>
 #include <vector>
 
 #include "glog/logging.h"
@@ -24,8 +23,7 @@ void CheckTensor(const std::shared_ptr<Tensor> &tensor, const Device &device) {
 
 }  // namespace
 
-Conv2d::Conv2d(Conv2dOptions options)
-    : Function(kType), options_(options) {
+Conv2d::Conv2d(Conv2dOptions options) : Function(kType), options_(options) {
   CHECK_GT(options_.stride, 0);
   CHECK_GE(options_.padding, 0);
   CHECK_GT(options_.groups, 0);
@@ -66,9 +64,8 @@ std::vector<std::shared_ptr<Tensor>> Conv2d::Forward(
       {device.type(), "Conv2dForward"}, inputs[0], inputs[1], bias, options_)};
 }
 
-void Conv2d::SetupContext(
-    const std::vector<std::shared_ptr<Tensor>> &inputs,
-    const std::vector<std::shared_ptr<Tensor>> &) {
+void Conv2d::SetupContext(const std::vector<std::shared_ptr<Tensor>> &inputs,
+                          const std::vector<std::shared_ptr<Tensor>> &) {
   ctx_.SaveForBackward({inputs[0], inputs[1]});
 }
 

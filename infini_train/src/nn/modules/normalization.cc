@@ -1,13 +1,11 @@
 #include "infini_train/include/nn/modules/normalization.h"
 
 #include <cmath>
-#include <cstdint>
 #include <cstdlib>
 #include <memory>
 #include <ostream>
 #include <string>
 #include <unordered_map>
-#include <utility>
 #include <vector>
 
 #include "glog/logging.h"

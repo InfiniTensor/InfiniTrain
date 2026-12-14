@@ -1,10 +1,12 @@
 #include <cstddef>
 #include <memory>
+#include <vector>
 
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
+
 #include "infini_train/src/kernels/pooling_geometry.h"
 
 namespace infini_train::kernels::cpu {

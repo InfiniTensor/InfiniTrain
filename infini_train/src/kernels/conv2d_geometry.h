@@ -21,8 +21,8 @@ struct Geometry {
 inline Geometry MakeGeometry(const std::vector<int64_t> &x,
                              const std::vector<int64_t> &w,
                              Conv2dOptions options) {
-  return {w[1], w[0] / options.groups, x[2], x[3], w[2], w[3],
-          options.stride, options.padding};
+  return {w[1], w[0] / options.groups, x[2],           x[3], w[2],
+          w[3], options.stride,        options.padding};
 }
 
 inline std::vector<int64_t> OutputDims(const std::vector<int64_t> &x,
@@ -37,12 +37,12 @@ template <typename Product>
 #if defined(__CUDACC__)
 __device__
 #endif
-inline void VisitProducts(Geometry shape, int64_t batch_channel,
-                          int64_t out_channel, int64_t out_row,
-                          int64_t out_column, Product product) {
-  const auto input_base =
-      batch_channel + out_channel / shape.outputs_per_group *
-                          shape.channels_per_group;
+    inline void
+    VisitProducts(Geometry shape, int64_t batch_channel, int64_t out_channel,
+                  int64_t out_row, int64_t out_column, Product product) {
+  const auto input_base = batch_channel + out_channel /
+                                              shape.outputs_per_group *
+                                              shape.channels_per_group;
   const auto row_start = out_row * shape.stride - shape.padding;
   const auto column_start = out_column * shape.stride - shape.padding;
   for (int64_t ic = 0; ic < shape.channels_per_group; ++ic) {
@@ -59,12 +59,11 @@ inline void VisitProducts(Geometry shape, int64_t batch_channel,
         const auto xi =
             ((input_base + ic) * shape.input_height + ih) * shape.input_width +
             iw;
-        const auto wi =
-            ((out_channel * shape.channels_per_group + ic) *
-                 shape.kernel_height +
-             kh) *
-                shape.kernel_width +
-            kw;
+        const auto wi = ((out_channel * shape.channels_per_group + ic) *
+                             shape.kernel_height +
+                         kh) *
+                            shape.kernel_width +
+                        kw;
         product(xi, wi);
       }
     }

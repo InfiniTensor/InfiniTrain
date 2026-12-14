@@ -14,6 +14,7 @@
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
+
 #include "infini_train/src/kernels/pooling_geometry.h"
 
 namespace infini_train::nn {
@@ -101,8 +102,8 @@ std::vector<std::shared_ptr<Tensor>> MaxPool2d::Forward(
     CHECK_LE(padding_, (std::numeric_limits<int64_t>::max() - size) / 2);
     CHECK_GE(size + 2 * padding_, kernel_size_);
   }
-  const kernels::pooling::Geometry geometry{
-      dims[2], dims[3], kernel_size_, stride_, padding_};
+  const kernels::pooling::Geometry geometry{dims[2], dims[3], kernel_size_,
+                                            stride_, padding_};
   return std::make_shared<MaxPool2dFunction>(geometry)->Apply(inputs);
 }
 

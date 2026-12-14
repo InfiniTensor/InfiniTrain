@@ -3,7 +3,9 @@
 #include <cmath>
 #include <cstdint>
 #include <memory>
-#include <ostream>
+#include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "glog/logging.h"
@@ -36,12 +38,12 @@ Conv2d::Conv2d(int64_t in_channels, int64_t out_channels, int64_t kernel_height,
   CHECK_EQ(out_channels % options_.groups, 0);
   device_ = device;
 
-  auto weight = std::make_shared<Tensor>(
-                    std::vector<int64_t>{out_channels,
-                                         in_channels / options_.groups,
-                                         kernel_height, kernel_width},
-                    DataType::kFLOAT32, device_)
-                    ->RequiresGrad();
+  auto weight =
+      std::make_shared<Tensor>(
+          std::vector<int64_t>{out_channels, in_channels / options_.groups,
+                               kernel_height, kernel_width},
+          DataType::kFLOAT32, device_)
+          ->RequiresGrad();
   init::KaimingUniform(weight, std::sqrt(5.0f));
   parameters_[kParamWeightName] = weight;
 

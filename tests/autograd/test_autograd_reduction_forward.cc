@@ -72,8 +72,8 @@ TEST_P(AutogradReductionForwardTest, MeanKeepDim) {
 
 TEST_P(AutogradReductionForwardTest, ReadsNonTrailingAxisWithItsStride) {
   const float values[] = {1, 20, 3, 4, 5, 60};
-  auto input = std::make_shared<Tensor>(
-      values, std::vector<int64_t>{2, 3}, DataType::kFLOAT32, GetDevice());
+  auto input = std::make_shared<Tensor>(values, std::vector<int64_t>{2, 3},
+                                        DataType::kFLOAT32, GetDevice());
   test::ExpectTensorFloatEqual(input->Sum(0), {5, 25, 63});
   test::ExpectTensorFloatEqual(input->Mean(0), {2.5f, 12.5f, 31.5f});
   test::ExpectTensorFloatEqual(input->Max(0), {4, 20, 60});

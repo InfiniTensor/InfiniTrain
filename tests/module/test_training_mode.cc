@@ -1,11 +1,13 @@
 #include <cstdint>
+#include <map>
 #include <memory>
+#include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "gtest/gtest.h"
 
 #include "infini_train/include/datatype.h"
-#include "infini_train/include/device.h"
 #include "infini_train/include/nn/modules/container.h"
 #include "infini_train/include/nn/modules/module.h"
 #include "infini_train/include/shard_spec.h"
@@ -14,6 +16,7 @@
 #include "tests/common/test_utils.h"
 
 namespace infini_train {
+class Device;
 namespace {
 
 class ModuleTrainingModeTest : public test::InfiniTrainTest {};
@@ -26,7 +29,8 @@ class ModuleWithBuffer : public nn::Module {
 ModuleWithBuffer::ModuleWithBuffer(const Device &device) {
   const std::vector<int64_t> dims{2};
   parameters_["weight"] =
-      std::make_shared<Tensor>(dims, DataType::kFLOAT32, device)->RequiresGrad();
+      std::make_shared<Tensor>(dims, DataType::kFLOAT32, device)
+          ->RequiresGrad();
   buffers_["running_mean"] =
       std::make_shared<Tensor>(dims, DataType::kFLOAT32, device);
 }

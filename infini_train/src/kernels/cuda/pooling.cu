@@ -10,6 +10,7 @@
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
+
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
 #include "infini_train/src/kernels/pooling_geometry.h"
 
@@ -37,21 +38,24 @@ template <bool Backward>
 void Launch(const Tensor &input, const Tensor *grad, Tensor &result,
             pooling::Geometry geometry) {
   const auto device = input.GetDevice();
-  const auto stream = dynamic_cast<core::cuda::CudaStream *>(
-      core::GetDeviceGuardImpl(device.type())->GetStream(device))->cuda_stream();
+  const auto stream =
+      dynamic_cast<core::cuda::CudaStream *>(
+          core::GetDeviceGuardImpl(device.type())->GetStream(device))
+          ->cuda_stream();
   const Tensor &pooled = Backward ? *grad : result;
   const auto &dims = pooled.Dims();
   const auto count = static_cast<int64_t>(pooled.NumElements());
   const auto blocks =
       std::min<int64_t>((count + kThreads - 1) / kThreads, 65535);
   if constexpr (Backward) {
-    CUDA_CHECK(cudaMemsetAsync(result.DataPtr(), 0, result.SizeInBytes(),
-                              stream));
+    CUDA_CHECK(
+        cudaMemsetAsync(result.DataPtr(), 0, result.SizeInBytes(), stream));
   }
   MaxPool2dKernel<Backward><<<blocks, kThreads, 0, stream>>>(
       static_cast<const float *>(input.DataPtr()),
       grad ? static_cast<const float *>(grad->DataPtr()) : nullptr,
-      static_cast<float *>(result.DataPtr()), count, dims[2], dims[3], geometry);
+      static_cast<float *>(result.DataPtr()), count, dims[2], dims[3],
+      geometry);
   CUDA_CHECK(cudaGetLastError());
 }
 

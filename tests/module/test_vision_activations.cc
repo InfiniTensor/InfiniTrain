@@ -6,6 +6,7 @@
 
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/nn/modules/activations.h"
+#include "infini_train/include/nn/modules/module.h"
 #include "infini_train/include/tensor.h"
 
 #include "tests/common/test_utils.h"
@@ -20,9 +21,9 @@ TEST_P(VisionActivationsTest, Relu6ClipsAndHasZeroGradientAtBothEndpoints) {
   const std::vector<int64_t> shape{1, 1, 2, 3};
   const float values[] = {-4, 0, 1, 5, 6, 9};
   const float upstream[] = {1, 2, 3, 4, 5, 6};
-  auto input = std::make_shared<Tensor>(values, shape, DataType::kFLOAT32,
-                                        device)
-                   ->RequiresGrad();
+  auto input =
+      std::make_shared<Tensor>(values, shape, DataType::kFLOAT32, device)
+          ->RequiresGrad();
   auto dy =
       std::make_shared<Tensor>(upstream, shape, DataType::kFLOAT32, device);
   nn::ReLU6 activation;
@@ -40,9 +41,9 @@ TEST_P(VisionActivationsTest, ReluResidualAddAndFlattenKeepBothGradients) {
   const std::vector<int64_t> flat_shape{2, 4};
   const float values[] = {-2, 0, 1, 2, -3, 3, -1, 4};
   const float residual_values[] = {1, 2, 3, 4, 5, 6, 7, 8};
-  auto input = std::make_shared<Tensor>(values, shape, DataType::kFLOAT32,
-                                        device)
-                   ->RequiresGrad();
+  auto input =
+      std::make_shared<Tensor>(values, shape, DataType::kFLOAT32, device)
+          ->RequiresGrad();
   auto residual = std::make_shared<Tensor>(residual_values, shape,
                                            DataType::kFLOAT32, device)
                       ->RequiresGrad();

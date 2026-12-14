@@ -1,10 +1,9 @@
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
-#include <ostream>
 #include <vector>
 
-#include "Eigen/Core"
+#include "Eigen/Dense"
 #include "glog/logging.h"
 
 #include "infini_train/include/common/conv2d_options.h"

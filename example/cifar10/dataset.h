@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "infini_train/include/dataset.h"
+#include "infini_train/include/tensor.h"
 
 namespace infini_train::example::cifar10 {
 

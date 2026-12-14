@@ -1,4 +1,5 @@
 #include <cstdint>
+#include <initializer_list>
 #include <memory>
 #include <vector>
 
@@ -9,6 +10,7 @@
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/nn/modules/conv2d.h"
+#include "infini_train/include/nn/modules/module.h"
 #include "infini_train/include/optimizer.h"
 #include "infini_train/include/tensor.h"
 

@@ -4,7 +4,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <ostream>
+#include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "glog/logging.h"
@@ -26,10 +28,10 @@ constexpr int64_t kClasses = 10;
 constexpr std::array<int64_t, 4> kChannels{64, 128, 256, 512};
 constexpr std::array<int64_t, 4> kFirstStrides{1, 2, 2, 2};
 constexpr std::array<const char *, 4> kStages{"layer1", "layer2", "layer3",
-                                               "layer4"};
+                                              "layer4"};
 
 std::shared_ptr<Tensor> Run(const std::shared_ptr<nn::Module> &module,
-                             const std::shared_ptr<Tensor> &input) {
+                            const std::shared_ptr<Tensor> &input) {
   return (*module)({input})[0];
 }
 
@@ -55,8 +57,8 @@ BasicBlock::BasicBlock(int64_t in_channels, int64_t out_channels,
     modules_["downsample"] = std::make_shared<nn::Sequential>(
         std::vector<std::shared_ptr<nn::Module>>{
             std::make_shared<nn::Conv2d>(in_channels, out_channels, 1, 1,
-                                           Conv2dOptions{.stride = stride},
-                                           false),
+                                         Conv2dOptions{.stride = stride},
+                                         false),
             std::make_shared<nn::BatchNorm2d>(out_channels)});
   }
 }
@@ -72,9 +74,8 @@ std::vector<std::shared_ptr<Tensor>> BasicBlock::Forward(
   output = Run(modules_.at("bn2"), output);
 
   const auto projection = modules_.find("downsample");
-  auto shortcut = projection == modules_.end()
-                      ? input
-                      : Run(projection->second, input);
+  auto shortcut =
+      projection == modules_.end() ? input : Run(projection->second, input);
   return {Run(modules_.at("relu"), output->Add(shortcut))};
 }
 

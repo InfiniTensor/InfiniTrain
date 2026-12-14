@@ -29,9 +29,9 @@ inline std::vector<int64_t> OutputDims(const std::vector<int64_t> &dims,
 #if defined(__CUDACC__)
 __device__
 #endif
-inline int64_t MaxIndex(const float *input, int64_t output_index,
-                        int64_t output_height, int64_t output_width,
-                        Geometry geometry) {
+    inline int64_t
+    MaxIndex(const float *input, int64_t output_index, int64_t output_height,
+             int64_t output_width, Geometry geometry) {
   const auto plane = output_index / output_width / output_height;
   const auto row = output_index / output_width % output_height;
   const auto column = output_index % output_width;
