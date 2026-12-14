@@ -345,6 +345,26 @@ __global__ void PackBatchReduction(int64_t batches, int64_t channels,
   }
 }
 
+// The transposed product has shape [kernel, output_channels]. A tile with
+// one extra column keeps both the global loads and the stores coalesced.
+__global__ void AccumulateTransposedWeight(int kernel, int channels,
+                                           const float *product, float *dw) {
+  __shared__ float tile[32][33];
+  const int x = threadIdx.x;
+  const int y = threadIdx.y;
+  const int c = blockIdx.x * 32;
+  const int k = blockIdx.y * 32;
+#pragma unroll
+  for (int j = y; j < 32; j += 8) {
+    tile[j][x] = product[(k + j) * channels + c + x];
+  }
+  __syncthreads();
+#pragma unroll
+  for (int j = y; j < 32; j += 8) {
+    dw[(c + j) * kernel + k + x] += tile[x][j];
+  }
+}
+
 void ConvolutionGemm(const Device &device, const std::vector<int64_t> &x,
                      const std::vector<int64_t> &w,
                      const std::vector<int64_t> &y, Conv2dOptions options,
@@ -388,6 +408,14 @@ void ConvolutionGemm(const Device &device, const std::vector<int64_t> &x,
   const auto *merge = std::getenv("INFINI_TRAIN_CUDA_MERGE_GEMM");
   const bool stacked = fast_columns && merge && merge[0] == '1' &&
                        merge[1] == '\0' && positions <= 256 && chunk > 1;
+  // For narrow dW with a long batch/spatial reduction, swapping the
+  // operands avoids an inefficient split-K GEMM on SM120. The direct dW
+  // pack leaves columns free until dX, so reuse it for the product.
+  const auto *reverse = std::getenv("INFINI_TRAIN_CUDA_TRANSPOSE_WGRAD");
+  const bool transpose_weight =
+      direct_weight && fast_columns && !(reverse && reverse[0] == '0') &&
+      w[1] == w[0] && (w[0] == 64 || w[0] == 128) &&
+      chunk * positions >= 8192;
   std::shared_ptr<Tensor> forward_workspace;
   if (stacked && output) {
     forward_workspace =
@@ -485,19 +513,28 @@ void ConvolutionGemm(const Device &device, const std::vector<int64_t> &x,
                              stream>>>(
             batch, w[0], positions, dy + n * w[0] * positions, packed_gradient);
         CUDA_CHECK(cudaGetLastError());
+        const bool swap = transpose_weight && reduction >= 8192;
+        const int m = static_cast<int>(swap ? w[0] : kernel);
+        const int ncols = static_cast<int>(swap ? kernel : w[0]);
         Gemm(device, {.trans_a = GemmTranspose::kTranspose,
-                      .m = static_cast<int>(kernel),
-                      .n = static_cast<int>(w[0]),
+                      .m = m,
+                      .n = ncols,
                       .k = static_cast<int>(reduction),
-                      .A = packed_input,
+                      .A = swap ? packed_gradient : packed_input,
                       .lda = static_cast<int>(reduction),
-                      .B = packed_gradient,
+                      .B = swap ? packed_input : packed_gradient,
                       .ldb = static_cast<int>(reduction),
-                      .C = grads.weight,
-                      .ldc = static_cast<int>(kernel),
-                      .beta = 1.0f,
+                      .C = swap ? columns : grads.weight,
+                      .ldc = m,
+                      .beta = swap ? 0.0f : 1.0f,
                       .input_dtype = DataType::kFLOAT32,
                       .output_dtype = DataType::kFLOAT32});
+        if (swap) {
+          AccumulateTransposedWeight<<<dim3(m / 32, ncols / 32),
+                                       dim3(32, 8), 0, stream>>>(
+              ncols, m, columns, grads.weight);
+          CUDA_CHECK(cudaGetLastError());
+        }
       } else {
         for (int index = 0; index < batch; ++index) {
           Gemm(device, {.trans_a = GemmTranspose::kTranspose,
