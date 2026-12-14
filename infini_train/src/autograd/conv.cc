@@ -76,8 +76,22 @@ void Conv2d::SetupContext(
   weight_dims_ = weight->Dims();
 }
 
+bool Conv2d::SupportsInPlaceGradInputAccum() const { return true; }
+
 std::vector<std::shared_ptr<Tensor>> Conv2d::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
+  return BackwardImpl(grad_outputs, nullptr);
+}
+
+std::vector<std::shared_ptr<Tensor>> Conv2d::BackwardWithAccum(
+    const std::vector<std::shared_ptr<Tensor>> &grad_outputs,
+    const std::shared_ptr<Tensor> &accum_grad_input0) {
+  return BackwardImpl(grad_outputs, accum_grad_input0);
+}
+
+std::vector<std::shared_ptr<Tensor>> Conv2d::BackwardImpl(
+    const std::vector<std::shared_ptr<Tensor>> &grad_outputs,
+    const std::shared_ptr<Tensor> &accum_grad_input0) {
   auto saved_tensors = ctx_.GetSavedTensors();
   CHECK(saved_tensors.size() == 2 || saved_tensors.size() == 3);
   const auto &input = saved_tensors[0];
@@ -101,24 +115,60 @@ std::vector<std::shared_ptr<Tensor>> Conv2d::Backward(
   std::shared_ptr<Tensor> grad_bias = nullptr;
 
   auto device = grad_output->GetDevice().type();
-  if (need_grad_input) {
-    grad_input = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-        {device, "Conv2dBackwardInput"}, weight, grad_output, input_dims_,
-        stride_.first, stride_.second, padding_.first, padding_.second,
-        dilation_.first, dilation_.second, groups_);
-  }
-  if (need_grad_weight) {
-    if (cached_v != nullptr) {
-      grad_weight = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-          {device, "Conv2dBackwardWeightCachedV"}, cached_v, grad_output,
-          input_dims_, weight_dims_, stride_.first, stride_.second,
-          padding_.first, padding_.second, dilation_.first, dilation_.second,
-          groups_);
-    } else {
-      grad_weight = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-          {device, "Conv2dBackwardWeight"}, input, grad_output, weight_dims_,
-          stride_.first, stride_.second, padding_.first, padding_.second,
-          dilation_.first, dilation_.second, groups_);
+  const bool can_dual_cached_v =
+      need_grad_input && need_grad_weight && cached_v != nullptr &&
+      Dispatcher::Instance().HasKernel(
+          {device, "Conv2dBackwardInputAndWeightCachedV"});
+  if (can_dual_cached_v) {
+    const std::shared_ptr<Tensor> accum_arg =
+        (accum_grad_input0 != nullptr &&
+         accum_grad_input0->Dtype() == grad_output->Dtype() &&
+         accum_grad_input0->Dims() == input_dims_)
+            ? accum_grad_input0
+            : nullptr;
+    auto [gi, gw] =
+        Dispatcher::Instance()
+            .Call<std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>>(
+                {device, "Conv2dBackwardInputAndWeightCachedV"}, weight,
+                cached_v, grad_output, accum_arg, input_dims_, weight_dims_,
+                stride_.first, stride_.second, padding_.first, padding_.second,
+                dilation_.first, dilation_.second, groups_);
+    grad_input = std::move(gi);
+    grad_weight = std::move(gw);
+  } else {
+    if (need_grad_input) {
+      const bool can_accum =
+          accum_grad_input0 != nullptr &&
+          accum_grad_input0->Dtype() == grad_output->Dtype() &&
+          accum_grad_input0->Dims() == input_dims_ &&
+          Dispatcher::Instance().HasKernel(
+              {device, "Conv2dBackwardInputAccum"});
+      if (can_accum) {
+        grad_input = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+            {device, "Conv2dBackwardInputAccum"}, weight, grad_output,
+            accum_grad_input0, input_dims_, stride_.first, stride_.second,
+            padding_.first, padding_.second, dilation_.first, dilation_.second,
+            groups_);
+      } else {
+        grad_input = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+            {device, "Conv2dBackwardInput"}, weight, grad_output, input_dims_,
+            stride_.first, stride_.second, padding_.first, padding_.second,
+            dilation_.first, dilation_.second, groups_);
+      }
+    }
+    if (need_grad_weight) {
+      if (cached_v != nullptr) {
+        grad_weight = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+            {device, "Conv2dBackwardWeightCachedV"}, cached_v, grad_output,
+            input_dims_, weight_dims_, stride_.first, stride_.second,
+            padding_.first, padding_.second, dilation_.first, dilation_.second,
+            groups_);
+      } else {
+        grad_weight = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+            {device, "Conv2dBackwardWeight"}, input, grad_output, weight_dims_,
+            stride_.first, stride_.second, padding_.first, padding_.second,
+            dilation_.first, dilation_.second, groups_);
+      }
     }
   }
   if (need_grad_bias) {

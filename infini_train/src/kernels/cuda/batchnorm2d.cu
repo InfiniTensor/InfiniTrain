@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -195,6 +196,67 @@ inline int64_t GetBnRegCacheMaxMvBwd() {
     return 2048;
   }();
   return max_mv;
+}
+
+inline bool UseBnHybridSmemBwd4096() {
+  static const bool enabled = []() -> bool {
+    const char *env = std::getenv("INFINITRAIN_BN_SMEM_BWD4096");
+    return env == nullptr || env[0] != '0';
+  }();
+  return enabled;
+}
+
+inline int GetDeviceSmCount(int device_idx) {
+  if (device_idx < 0 || device_idx >= 64) {
+    return 0;
+  }
+  static std::atomic<int> sm_counts[64]{};
+  int cached = sm_counts[device_idx].load(std::memory_order_acquire);
+  if (cached > 0) {
+    return cached;
+  }
+  int count = 0;
+  if (cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount,
+                             device_idx) != cudaSuccess ||
+      count <= 0) {
+    cudaGetLastError();
+    return 0;
+  }
+  sm_counts[device_idx].store(count, std::memory_order_release);
+  return count;
+}
+
+template <auto KernelPtr>
+inline bool ConfigureBnHybridSmem(int device_idx) {
+  if (device_idx < 0 || device_idx >= 64) {
+    return false;
+  }
+  static std::atomic<uint64_t> ready_mask{0};
+  static std::atomic<uint64_t> failed_mask{0};
+  const uint64_t bit = 1ULL << static_cast<unsigned int>(device_idx);
+  if ((ready_mask.load(std::memory_order_acquire) & bit) != 0ULL) {
+    return true;
+  }
+  if ((failed_mask.load(std::memory_order_acquire) & bit) != 0ULL) {
+    return false;
+  }
+  int max_optin = 0;
+  if (cudaDeviceGetAttribute(&max_optin,
+                             cudaDevAttrMaxSharedMemoryPerBlockOptin,
+                             device_idx) != cudaSuccess ||
+      max_optin < 65536 + 1024) {
+    failed_mask.fetch_or(bit, std::memory_order_release);
+    return false;
+  }
+  if (cudaFuncSetAttribute(reinterpret_cast<const void *>(KernelPtr),
+                           cudaFuncAttributeMaxDynamicSharedMemorySize,
+                           65536) != cudaSuccess) {
+    cudaGetLastError();
+    failed_mask.fetch_or(bit, std::memory_order_release);
+    return false;
+  }
+  ready_mask.fetch_or(bit, std::memory_order_release);
+  return true;
 }
 
 // Pure-FP32 warp-shuffle block pair-sum reduction. Eliminates FP64 Welford
@@ -1126,6 +1188,136 @@ __launch_bounds__(BLOCK_SIZE) void BatchNorm2dSinglePassRegCachedBackwardVecKern
 }
 
 template <int BLOCK_SIZE, typename T, typename TWeight, int VecSize,
+          int ActType, int MAX_ITERS>
+__global__
+__launch_bounds__(BLOCK_SIZE, 1) void BatchNorm2dSinglePassHybridSmemBackwardVecKernel(
+    const T *__restrict__ x_ptr, const T *__restrict__ dy_ptr,
+    const TWeight *__restrict__ w_ptr, const TWeight *__restrict__ b_ptr,
+    const float *__restrict__ save_mean, const float *__restrict__ save_invstd,
+    int32_t N, int32_t C, FastDivMod hw_v_div, int32_t hw_v_shift,
+    TWeight *__restrict__ dw_ptr, TWeight *__restrict__ db_ptr,
+    T *__restrict__ dx_ptr, bool training) {
+  using VecT = AlignedBnVec<T, VecSize>;
+  extern __shared__ uint4 smem_mdy_raw[];
+  VecT *smem_mdy = reinterpret_cast<VecT *>(smem_mdy_raw);
+  __shared__ float s_mean_dy;
+  __shared__ float s_coeff_x;
+
+  const int32_t c = static_cast<int32_t>(blockIdx.x);
+  if (c >= C) {
+    return;
+  }
+
+  const float mean = save_mean[c];
+  const float invstd = save_invstd[c];
+  const float gamma = w_ptr ? common::cuda::Cast<float>(w_ptr[c]) : 1.0f;
+  const float beta = b_ptr ? common::cuda::Cast<float>(b_ptr[c]) : 0.0f;
+  const float scale = gamma * invstd;
+  const float shift = fmaf(-mean, scale, beta);
+
+  const VecT *x_v = reinterpret_cast<const VecT *>(x_ptr);
+  const VecT *dy_v = reinterpret_cast<const VecT *>(dy_ptr);
+  VecT *dx_v = reinterpret_cast<VecT *>(dx_ptr);
+  const int32_t HW_v = hw_v_div.d;
+  const int32_t M_v = N * HW_v;
+  const int64_t M = static_cast<int64_t>(M_v) * VecSize;
+
+  VecT vx_reg[MAX_ITERS];
+  const T zero_t = common::cuda::Cast<T>(0.0f);
+  float s_dy = 0.0f;
+  float s_dy_x = 0.0f;
+#pragma unroll
+  for (int it = 0; it < MAX_ITERS; ++it) {
+    const int32_t m = static_cast<int32_t>(threadIdx.x) + it * BLOCK_SIZE;
+    if (m < M_v) {
+      const int64_t off = BnVecIdx(m, c, C, hw_v_div, hw_v_shift);
+      const VecT vx = x_v[off];
+      const VecT vdy = dy_v[off];
+      vx_reg[it] = vx;
+      float xf[VecSize];
+      float dyf[VecSize];
+      UnpackBnVec<T, VecSize>(vx, xf);
+      UnpackBnVec<T, VecSize>(vdy, dyf);
+      if constexpr (ActType == 0) {
+#pragma unroll
+        for (int i = 0; i < VecSize; ++i) {
+          s_dy += dyf[i];
+          s_dy_x = fmaf(dyf[i], xf[i] - mean, s_dy_x);
+        }
+        smem_mdy[m] = vdy;
+      } else {
+        VecT vmdy;
+#pragma unroll
+        for (int i = 0; i < VecSize; ++i) {
+          const float v = common::cuda::Cast<float>(
+              common::cuda::Cast<T>(fmaf(xf[i], scale, shift)));
+          const bool keep =
+              (ActType == 1) ? !(v <= 0.0f) : (!(v <= 0.0f) && !(v >= 6.0f));
+          const float dy = keep ? dyf[i] : 0.0f;
+          vmdy.val[i] = keep ? vdy.val[i] : zero_t;
+          s_dy += dy;
+          s_dy_x = fmaf(dy, xf[i] - mean, s_dy_x);
+        }
+        smem_mdy[m] = vmdy;
+      }
+    }
+  }
+
+  BlockReduceSum2FP32<BLOCK_SIZE>(s_dy, s_dy_x);
+  if (threadIdx.x == 0) {
+    const float s_dy_xhat = s_dy_x * invstd;
+    if (dw_ptr != nullptr) {
+      dw_ptr[c] = common::cuda::Cast<TWeight>(s_dy_xhat);
+    }
+    if (db_ptr != nullptr) {
+      db_ptr[c] = common::cuda::Cast<TWeight>(s_dy);
+    }
+    const float inv_M = 1.0f / static_cast<float>(M);
+    s_mean_dy = s_dy * inv_M;
+    s_coeff_x = invstd * (s_dy_xhat * inv_M);
+  }
+  __syncthreads();
+
+  if (training) {
+    const float mean_dy = s_mean_dy;
+    const float coeff_x = s_coeff_x;
+#pragma unroll
+    for (int it = 0; it < MAX_ITERS; ++it) {
+      const int32_t m = static_cast<int32_t>(threadIdx.x) + it * BLOCK_SIZE;
+      if (m < M_v) {
+        const int64_t idx = BnVecIdx(m, c, C, hw_v_div, hw_v_shift);
+        float xf[VecSize];
+        float dyf[VecSize];
+        UnpackBnVec<T, VecSize>(vx_reg[it], xf);
+        UnpackBnVec<T, VecSize>(smem_mdy[m], dyf);
+        float dxf[VecSize];
+#pragma unroll
+        for (int i = 0; i < VecSize; ++i) {
+          dxf[i] = scale * (dyf[i] - mean_dy - (xf[i] - mean) * coeff_x);
+        }
+        dx_v[idx] = PackBnVec<T, VecSize>(dxf);
+      }
+    }
+  } else {
+#pragma unroll
+    for (int it = 0; it < MAX_ITERS; ++it) {
+      const int32_t m = static_cast<int32_t>(threadIdx.x) + it * BLOCK_SIZE;
+      if (m < M_v) {
+        const int64_t idx = BnVecIdx(m, c, C, hw_v_div, hw_v_shift);
+        float dyf[VecSize];
+        UnpackBnVec<T, VecSize>(smem_mdy[m], dyf);
+        float dxf[VecSize];
+#pragma unroll
+        for (int i = 0; i < VecSize; ++i) {
+          dxf[i] = scale * dyf[i];
+        }
+        dx_v[idx] = PackBnVec<T, VecSize>(dxf);
+      }
+    }
+  }
+}
+
+template <int BLOCK_SIZE, typename T, typename TWeight, int VecSize,
           int ActType>
 __global__ void BatchNorm2dSinglePassFusedBackwardVecKernel(
     const T *__restrict__ x_ptr, const T *__restrict__ dy_ptr,
@@ -1444,6 +1636,132 @@ __launch_bounds__(BLOCK_SIZE) void BatchNorm2dAddActSinglePassRegCachedBackwardV
         const int64_t idx = BnVecIdx(m, c, C, hw_v_div, hw_v_shift);
         float mdyf[VecSize];
         UnpackBnVec<T, VecSize>(vmdy_reg[it], mdyf);
+        float dxf[VecSize];
+#pragma unroll
+        for (int i = 0; i < VecSize; ++i) {
+          dxf[i] = scale * mdyf[i];
+        }
+        dx_v[idx] = PackBnVec<T, VecSize>(dxf);
+      }
+    }
+  }
+}
+
+template <int BLOCK_SIZE, typename T, typename TWeight, int VecSize,
+          int ActType, int MAX_ITERS>
+__global__
+__launch_bounds__(BLOCK_SIZE, 1) void BatchNorm2dAddActSinglePassHybridSmemBackwardVecKernel(
+    const T *__restrict__ x_ptr, const T *__restrict__ y_ptr,
+    const T *__restrict__ dy_ptr, const TWeight *__restrict__ w_ptr,
+    const float *__restrict__ save_mean, const float *__restrict__ save_invstd,
+    int32_t N, int32_t C, FastDivMod hw_v_div, int32_t hw_v_shift,
+    TWeight *__restrict__ dw_ptr, TWeight *__restrict__ db_ptr,
+    T *__restrict__ dx_ptr, T *__restrict__ d_add_ptr, bool training) {
+  using VecT = AlignedBnVec<T, VecSize>;
+  extern __shared__ uint4 smem_mdy_raw[];
+  VecT *smem_mdy = reinterpret_cast<VecT *>(smem_mdy_raw);
+  __shared__ float s_mean_dy;
+  __shared__ float s_coeff_x;
+
+  const int32_t c = static_cast<int32_t>(blockIdx.x);
+  if (c >= C) {
+    return;
+  }
+
+  const float mean = save_mean[c];
+  const float invstd = save_invstd[c];
+  const float gamma = w_ptr ? common::cuda::Cast<float>(w_ptr[c]) : 1.0f;
+  const float scale = gamma * invstd;
+
+  const VecT *x_v = reinterpret_cast<const VecT *>(x_ptr);
+  const VecT *y_v = reinterpret_cast<const VecT *>(y_ptr);
+  const VecT *dy_v = reinterpret_cast<const VecT *>(dy_ptr);
+  VecT *dx_v = reinterpret_cast<VecT *>(dx_ptr);
+  VecT *d_add_v = d_add_ptr ? reinterpret_cast<VecT *>(d_add_ptr) : nullptr;
+  const int32_t HW_v = hw_v_div.d;
+  const int32_t M_v = N * HW_v;
+  const int64_t M = static_cast<int64_t>(M_v) * VecSize;
+  const T zero_t = common::cuda::Cast<T>(0.0f);
+
+  VecT vx_reg[MAX_ITERS];
+  float s_dy = 0.0f;
+  float s_dy_x = 0.0f;
+#pragma unroll
+  for (int it = 0; it < MAX_ITERS; ++it) {
+    const int32_t m = static_cast<int32_t>(threadIdx.x) + it * BLOCK_SIZE;
+    if (m < M_v) {
+      const int64_t off = BnVecIdx(m, c, C, hw_v_div, hw_v_shift);
+      const VecT vx = x_v[off];
+      const VecT vy = y_v[off];
+      const VecT vdy = dy_v[off];
+      vx_reg[it] = vx;
+      float xf[VecSize];
+      float yf[VecSize];
+      float dyf[VecSize];
+      UnpackBnVec<T, VecSize>(vx, xf);
+      UnpackBnVec<T, VecSize>(vy, yf);
+      UnpackBnVec<T, VecSize>(vdy, dyf);
+      VecT vmdy;
+#pragma unroll
+      for (int i = 0; i < VecSize; ++i) {
+        const bool keep = (ActType == 1)
+                              ? !(yf[i] <= 0.0f)
+                              : (!(yf[i] <= 0.0f) && !(yf[i] >= 6.0f));
+        const float mdy = keep ? dyf[i] : 0.0f;
+        vmdy.val[i] = keep ? vdy.val[i] : zero_t;
+        s_dy += mdy;
+        s_dy_x = fmaf(mdy, xf[i] - mean, s_dy_x);
+      }
+      smem_mdy[m] = vmdy;
+      if (d_add_v != nullptr) {
+        d_add_v[off] = vmdy;
+      }
+    }
+  }
+
+  BlockReduceSum2FP32<BLOCK_SIZE>(s_dy, s_dy_x);
+  if (threadIdx.x == 0) {
+    const float s_dy_xhat = s_dy_x * invstd;
+    if (dw_ptr != nullptr) {
+      dw_ptr[c] = common::cuda::Cast<TWeight>(s_dy_xhat);
+    }
+    if (db_ptr != nullptr) {
+      db_ptr[c] = common::cuda::Cast<TWeight>(s_dy);
+    }
+    const float inv_M = 1.0f / static_cast<float>(M);
+    s_mean_dy = s_dy * inv_M;
+    s_coeff_x = invstd * (s_dy_xhat * inv_M);
+  }
+  __syncthreads();
+
+  if (training) {
+    const float mean_dy = s_mean_dy;
+    const float coeff_x = s_coeff_x;
+#pragma unroll
+    for (int it = 0; it < MAX_ITERS; ++it) {
+      const int32_t m = static_cast<int32_t>(threadIdx.x) + it * BLOCK_SIZE;
+      if (m < M_v) {
+        const int64_t idx = BnVecIdx(m, c, C, hw_v_div, hw_v_shift);
+        float xf[VecSize];
+        float mdyf[VecSize];
+        UnpackBnVec<T, VecSize>(vx_reg[it], xf);
+        UnpackBnVec<T, VecSize>(smem_mdy[m], mdyf);
+        float dxf[VecSize];
+#pragma unroll
+        for (int i = 0; i < VecSize; ++i) {
+          dxf[i] = scale * (mdyf[i] - mean_dy - (xf[i] - mean) * coeff_x);
+        }
+        dx_v[idx] = PackBnVec<T, VecSize>(dxf);
+      }
+    }
+  } else {
+#pragma unroll
+    for (int it = 0; it < MAX_ITERS; ++it) {
+      const int32_t m = static_cast<int32_t>(threadIdx.x) + it * BLOCK_SIZE;
+      if (m < M_v) {
+        const int64_t idx = BnVecIdx(m, c, C, hw_v_div, hw_v_shift);
+        float mdyf[VecSize];
+        UnpackBnVec<T, VecSize>(smem_mdy[m], mdyf);
         float dxf[VecSize];
 #pragma unroll
         for (int i = 0; i < VecSize; ++i) {
@@ -2078,6 +2396,24 @@ BatchNorm2dBackward(const std::shared_ptr<Tensor> &input,
                             training);
                     return;
                   }
+                  if (M_v <= 4096 && UseBnHybridSmemBwd4096() &&
+                      C <= GetDeviceSmCount(device.index()) &&
+                      ConfigureBnHybridSmem<
+                          &BatchNorm2dSinglePassHybridSmemBackwardVecKernel<
+                              1024, T, TWeight, kVec, ActType, 4>>(
+                          device.index())) {
+                    const size_t smem_bytes = static_cast<size_t>(M_v) *
+                                              sizeof(AlignedBnVec<T, kVec>);
+                    BatchNorm2dSinglePassHybridSmemBackwardVecKernel<
+                        1024, T, TWeight, kVec, ActType, 4>
+                        <<<static_cast<unsigned int>(C), 1024, smem_bytes,
+                           cuda_stream>>>(x_ptr, dy_ptr, w_ptr, b_ptr, sm_ptr,
+                                          si_ptr, static_cast<int32_t>(N),
+                                          static_cast<int32_t>(C), hw_v_div,
+                                          hw_v_shift, dw_ptr, db_ptr, dx_ptr,
+                                          training);
+                    return;
+                  }
                   if (M_v <= 4096 && M_v <= reg_cap) {
                     BatchNorm2dSinglePassRegCachedBackwardVecKernel<
                         1024, T, TWeight, kVec, ActType, 4>
@@ -2321,6 +2657,24 @@ BatchNorm2dAddActBackward(const std::shared_ptr<Tensor> &input,
                         static_cast<int32_t>(N), static_cast<int32_t>(C),
                         hw_v_div, hw_v_shift, dw_ptr, db_ptr, dx_ptr, d_add_ptr,
                         training);
+                return;
+              }
+              if (M_v <= 4096 && UseBnHybridSmemBwd4096() &&
+                  C <= GetDeviceSmCount(device.index()) &&
+                  ConfigureBnHybridSmem<
+                      &BatchNorm2dAddActSinglePassHybridSmemBackwardVecKernel<
+                          1024, T, TWeight, kVec, ActType, 4>>(
+                      device.index())) {
+                const size_t smem_bytes =
+                    static_cast<size_t>(M_v) * sizeof(AlignedBnVec<T, kVec>);
+                BatchNorm2dAddActSinglePassHybridSmemBackwardVecKernel<
+                    1024, T, TWeight, kVec, ActType, 4>
+                    <<<static_cast<unsigned int>(C), 1024, smem_bytes,
+                       cuda_stream>>>(x_ptr, y_ptr, dy_ptr, w_ptr, sm_ptr,
+                                      si_ptr, static_cast<int32_t>(N),
+                                      static_cast<int32_t>(C), hw_v_div,
+                                      hw_v_shift, dw_ptr, db_ptr, dx_ptr,
+                                      d_add_ptr, training);
                 return;
               }
               if (M_v <= 4096 && M_v <= reg_cap) {

@@ -28,8 +28,15 @@ class Conv2d : public Function {
       const std::vector<std::shared_ptr<Tensor>> &output_tensors) override;
   std::vector<std::shared_ptr<Tensor>> Backward(
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
+  bool SupportsInPlaceGradInputAccum() const override;
+  std::vector<std::shared_ptr<Tensor>> BackwardWithAccum(
+      const std::vector<std::shared_ptr<Tensor>> &grad_outputs,
+      const std::shared_ptr<Tensor> &accum_grad_input0) override;
 
  private:
+  std::vector<std::shared_ptr<Tensor>> BackwardImpl(
+      const std::vector<std::shared_ptr<Tensor>> &grad_outputs,
+      const std::shared_ptr<Tensor> &accum_grad_input0);
   const std::pair<int64_t, int64_t> stride_;
   const std::pair<int64_t, int64_t> padding_;
   const std::pair<int64_t, int64_t> dilation_;
