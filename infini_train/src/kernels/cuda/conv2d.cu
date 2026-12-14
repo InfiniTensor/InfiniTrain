@@ -425,11 +425,207 @@ __global__ void AccumulateTransposedWeight(int kernel, int channels,
   }
 }
 
+// F(2x2, 3x3). Apply the same one-dimensional map along both axes.
+// Each transform coordinate is stored as a separate matrix, with the
+// sample and spatial tile dimensions collapsed into one contiguous axis.
+namespace winograd {
+template <int In, int Out>
+__device__ void TransformRow(const float (&x)[In], float (&y)[Out]) {
+  if constexpr (In == 4 && Out == 4) {  // B^T, input tiles
+    y[0] = x[0] - x[2];
+    y[1] = x[1] + x[2];
+    y[2] = x[2] - x[1];
+    y[3] = x[1] - x[3];
+  } else if constexpr (In == 3 && Out == 4) {  // G, filters
+    y[0] = x[0];
+    y[1] = 0.5f * (x[0] + x[1] + x[2]);
+    y[2] = 0.5f * (x[0] - x[1] + x[2]);
+    y[3] = x[2];
+  } else if constexpr (In == 4 && Out == 2) {  // A^T, output
+    y[0] = x[0] + x[1] + x[2];
+    y[1] = x[1] - x[2] - x[3];
+  } else if constexpr (In == 2 && Out == 4) {  // A, output gradient
+    y[0] = x[0];
+    y[1] = x[0] + x[1];
+    y[2] = x[0] - x[1];
+    y[3] = -x[1];
+  } else {  // G^T, filter gradient
+    static_assert(In == 4 && Out == 3);
+    y[0] = x[0] + 0.5f * (x[1] + x[2]);
+    y[1] = 0.5f * (x[1] - x[2]);
+    y[2] = x[3] + 0.5f * (x[1] + x[2]);
+  }
+}
+
+template <int In, int Out>
+__device__ void Transform(const float (&x)[In][In], float (&y)[Out][Out]) {
+  float tmp[In][Out];
+#pragma unroll
+  for (int i = 0; i < In; ++i) {
+    TransformRow(x[i], tmp[i]);
+  }
+#pragma unroll
+  for (int j = 0; j < Out; ++j) {
+    float col[In], trans[Out];
+#pragma unroll
+    for (int i = 0; i < In; ++i) {
+      col[i] = tmp[i][j];
+    }
+    TransformRow(col, trans);
+#pragma unroll
+    for (int i = 0; i < Out; ++i) {
+      y[i][j] = trans[i];
+    }
+  }
+}
+
+template <int Side, int In>
+__global__ void Pack(int tiles, int channels, const float *src, float *dst) {
+  constexpr int per_image = Side * Side / 4;
+  const int id = blockIdx.x * blockDim.x + threadIdx.x;
+  const int count = tiles * channels;
+  if (id >= count) return;
+  const int t = id % tiles;
+  const int base = (t / per_image * channels + id / tiles) * Side * Side;
+  const int row = (t % per_image) / (Side / 2) * 2 - (In / 2 - 1);
+  const int col = (t % (Side / 2)) * 2 - (In / 2 - 1);
+  float data[In][In], result[4][4];
+#pragma unroll
+  for (int i = 0; i < In; ++i) {
+#pragma unroll
+    for (int j = 0; j < In; ++j) {
+      const int y = row + i;
+      const int x = col + j;
+      data[i][j] = y >= 0 && x >= 0 && y < Side && x < Side
+                       ? src[base + y * Side + x]
+                       : 0.0f;
+    }
+  }
+  Transform(data, result);
+#pragma unroll
+  for (int i = 0; i < 16; ++i) {
+    dst[i * count + id] = result[i / 4][i % 4];
+  }
+}
+
+template <int Side>
+__global__ void Unpack(int tiles, int channels, const float *src, float *dst) {
+  constexpr int per_image = Side * Side / 4;
+  const int id = blockIdx.x * blockDim.x + threadIdx.x;
+  const int count = tiles * channels;
+  if (id >= count) return;
+  const int t = id % tiles;
+  const int offset = (t / per_image * channels + id / tiles) * Side * Side +
+                     (t % per_image) / (Side / 2) * 2 * Side +
+                     (t % (Side / 2)) * 2;
+  float data[4][4], result[2][2];
+#pragma unroll
+  for (int i = 0; i < 16; ++i) {
+    data[i / 4][i % 4] = src[i * count + id];
+  }
+  Transform(data, result);
+  dst[offset] = result[0][0];
+  dst[offset + 1] = result[0][1];
+  dst[offset + Side] = result[1][0];
+  dst[offset + Side + 1] = result[1][1];
+}
+
+template <bool Grad>
+__global__ void Filters(int count, const float *src, float *dst, bool flip) {
+  const int id = blockIdx.x * blockDim.x + threadIdx.x;
+  if (id >= count) return;
+  float spatial[3][3], transformed[4][4];
+  if constexpr (Grad) {
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+      transformed[i / 4][i % 4] = src[i * count + id];
+    }
+    Transform(transformed, spatial);
+#pragma unroll
+    for (int i = 0; i < 9; ++i) {
+      dst[id * 9 + i] = spatial[i / 3][i % 3];
+    }
+  } else {
+#pragma unroll
+    for (int i = 0; i < 9; ++i) {
+      spatial[i / 3][i % 3] = src[id * 9 + (flip ? 8 - i : i)];
+    }
+    Transform(spatial, transformed);
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+      dst[i * count + id] = transformed[i / 4][i % 4];
+    }
+  }
+}
+
+// Only for square feature maps, equal input/output channels and groups=1.
+template <int Side>
+void Run(Device device, int batch, int c, const float *input, const float *weight,
+         float *output, const float *dy, Gradients grads) {
+  const auto stream = GetStream(device);
+  const int tiles = batch * (Side / 2) * (Side / 2);
+  const int count = tiles * c;
+  const int filters = c * c;
+  Tensor workspace(std::vector<int64_t>{16LL * (2 * count + filters)},
+                   DataType::kFLOAT32, device);
+  auto *a = static_cast<float *>(workspace.DataPtr());
+  auto *b = a + 16 * count;
+  auto *u = b + 16 * count;
+  const int grid = Blocks(count);
+  if (output || grads.input) {
+    // dX is another padded cross-correlation with flipped, transposed filters.
+    const bool dx = !output;
+    Pack<Side, 4><<<grid, kThreads, 0, stream>>>(tiles, c, dx ? dy : input, a);
+    Filters<false><<<Blocks(filters), kThreads, 0, stream>>>(filters, weight, u, dx);
+    CUDA_CHECK(cudaGetLastError());
+    Gemm(device, {.trans_b = dx ? GemmTranspose::kTranspose : GemmTranspose::kNoTranspose,
+                  .m = tiles, .n = c, .k = c, .A = a, .lda = tiles,
+                  .B = u, .ldb = c, .C = b, .ldc = tiles,
+                  .batch_count = 16, .stride_a = count, .stride_b = filters,
+                  .stride_c = count, .input_dtype = DataType::kFLOAT32,
+                  .output_dtype = DataType::kFLOAT32});
+    Unpack<Side><<<grid, kThreads, 0, stream>>>(tiles, c, b, dx ? grads.input : output);
+    CUDA_CHECK(cudaGetLastError());
+  }
+  if (grads.weight) {
+    Pack<Side, 4><<<grid, kThreads, 0, stream>>>(tiles, c, input, a);
+    Pack<Side, 2><<<grid, kThreads, 0, stream>>>(tiles, c, dy, b);
+    CUDA_CHECK(cudaGetLastError());
+    Gemm(device, {.trans_a = GemmTranspose::kTranspose,
+                  .m = c, .n = c, .k = tiles, .A = a, .lda = tiles,
+                  .B = b, .ldb = tiles, .C = u, .ldc = c,
+                  .batch_count = 16, .stride_a = count, .stride_b = count,
+                  .stride_c = filters, .input_dtype = DataType::kFLOAT32,
+                  .output_dtype = DataType::kFLOAT32});
+    Filters<true><<<Blocks(filters), kThreads, 0, stream>>>(filters, u, grads.weight, false);
+    CUDA_CHECK(cudaGetLastError());
+  }
+}
+}  // namespace winograd
+
 void ConvolutionGemm(const Device &device, const std::vector<int64_t> &x,
                      const std::vector<int64_t> &w,
                      const std::vector<int64_t> &y, Conv2dOptions options,
                      const float *input, const float *weight, float *output,
                      const float *dy, Gradients grads) {
+  const auto *wino = std::getenv("INFINI_TRAIN_CUDA_WINOGRAD");
+  if (wino && !grads.bias && x[0] >= 32 && x[0] <= 256 &&
+      x[1] == w[0] && x[2] == x[3] && w[2] == 3 && w[3] == 3 &&
+      options.stride == 1 && options.padding == 1) {
+    const int mask = std::atoi(wino);
+    if ((mask & 1) && x[2] == 4 && x[1] == 512) {
+      return winograd::Run<4>(device, x[0], x[1], input, weight, output, dy, grads);
+    }
+    if ((mask & 2) && x[2] == 8 && x[1] == 256) {
+      return winograd::Run<8>(device, x[0], x[1], input, weight, output, dy, grads);
+    }
+    if ((mask & 4) && x[2] == 16 && x[1] == 128) {
+      return winograd::Run<16>(device, x[0], x[1], input, weight, output, dy, grads);
+    }
+    if ((mask & 8) && x[2] == 32 && x[1] == 64) {
+      return winograd::Run<32>(device, x[0], x[1], input, weight, output, dy, grads);
+    }
+  }
   const auto stream = GetStream(device);
   const auto shape = conv2d::MakeGeometry(x, w, options);
   const auto positions = y[2] * y[3];
