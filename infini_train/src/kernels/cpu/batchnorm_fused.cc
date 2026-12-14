@@ -62,13 +62,14 @@ std::vector<Ptr> BatchNormFusedTraining(Ptr input, Ptr weight, Ptr bias,
         (1 - momentum) * Data(running_mean)[c] + momentum * center;
     Data(running_var)[c] = (1 - momentum) * Data(running_var)[c] +
                            momentum * static_cast<float>(squares / (count - 1));
+    // Subtract the mean before scaling so a large common offset cannot
+    // cancel the normalized signal or bias in the affine transform.
     const float a = Data(weight)[c] * r;
-    const float b = Data(bias)[c] - center * a;
+    const float b = Data(bias)[c];
     for (int64_t n = 0; n < d[0]; ++n) {
       const auto offset = (n * d[1] + c) * plane;
       for (int64_t j = 0; j < plane; ++j) {
-        // Round the affine transform once, even when x * a nearly cancels b.
-        y[offset + j] = std::fma(x[offset + j], a, b);
+        y[offset + j] = (x[offset + j] - center) * a + b;
       }
     }
   }
