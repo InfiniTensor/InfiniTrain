@@ -47,6 +47,19 @@ float Module::TrainStep(const std::vector<std::shared_ptr<Tensor>> &,
 
 std::unique_ptr<NoSyncGuard> Module::no_sync() { return nullptr; }
 
+void Module::Train(bool mode) {
+  training_ = mode;
+  for (const auto &[_, child] : modules_) {
+    if (child != nullptr) {
+      child->Train(mode);
+    }
+  }
+}
+
+void Module::Eval() { Train(false); }
+
+bool Module::IsTraining() const { return training_; }
+
 const std::string &Module::type() const { return type_; }
 
 std::vector<std::shared_ptr<Tensor>> Module::Parameters() const {

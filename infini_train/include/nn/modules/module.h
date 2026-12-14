@@ -122,6 +122,10 @@ class Module : public std::enable_shared_from_this<Module> {
 
   virtual std::unique_ptr<NoSyncGuard> no_sync();
 
+  void Train(bool mode = true);
+  void Eval();
+  bool IsTraining() const;
+
   virtual void To(Device device);
 
   virtual void To(DataType dtype);
@@ -158,6 +162,8 @@ class Module : public std::enable_shared_from_this<Module> {
   std::vector<ModulePostHook> backward_post_hooks_;
 
  private:
+  bool training_ = true;
+
   friend std::vector<std::shared_ptr<Module>> parallel::function::Replicate(
       const std::shared_ptr<Module> &network,
       const std::vector<Device> &devices);

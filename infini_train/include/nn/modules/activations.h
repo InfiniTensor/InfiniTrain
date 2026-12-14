@@ -10,6 +10,20 @@ class Tensor;
 }
 
 namespace infini_train::nn {
+class ReLU : public CloneableModule<ReLU> {
+ public:
+  ReLU();
+  std::vector<std::shared_ptr<Tensor>> Forward(
+      const std::vector<std::shared_ptr<Tensor>> &inputs) override;
+};
+
+class ReLU6 : public CloneableModule<ReLU6> {
+ public:
+  ReLU6();
+  std::vector<std::shared_ptr<Tensor>> Forward(
+      const std::vector<std::shared_ptr<Tensor>> &inputs) override;
+};
+
 class Sigmoid : public CloneableModule<Sigmoid> {
  public:
   static constexpr char kType[] = "Sigmoid";

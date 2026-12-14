@@ -104,6 +104,9 @@ endif()
 
 if(USE_CUDA)
   add_compile_definitions(USE_CUDA=1)
+  if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES AND "$ENV{CUDAARCHS}" STREQUAL "")
+    set(CMAKE_CUDA_ARCHITECTURES "75;80;90")
+  endif()
   enable_language(CUDA)
   find_package(CUDAToolkit REQUIRED)
   include_directories(${CUDAToolkit_INCLUDE_DIRS})
@@ -115,7 +118,6 @@ if(USE_CUDA)
   file(GLOB_RECURSE CUDA_KERNELS ${PROJECT_SOURCE_DIR}/infini_train/src/*.cu)
 
   add_library(infini_train_cuda_kernels STATIC ${CUDA_KERNELS})
-  set_target_properties(infini_train_cuda_kernels PROPERTIES CUDA_ARCHITECTURES "75;80;90")
 
   target_link_libraries(infini_train_cuda_kernels
     PUBLIC
@@ -124,6 +126,20 @@ if(USE_CUDA)
       CUDA::cublas
       CUDA::cuda_driver
   )
+
+  set(INFINITRAIN_CUDNN_ROOT "" CACHE PATH "Optional cuDNN installation for vision kernels")
+  if(INFINITRAIN_CUDNN_ROOT)
+    find_path(INFINITRAIN_CUDNN_INCLUDE cudnn.h
+      PATHS "${INFINITRAIN_CUDNN_ROOT}/include" NO_DEFAULT_PATH REQUIRED NO_CACHE)
+    find_library(INFINITRAIN_CUDNN_LIBRARY NAMES cudnn libcudnn.so.9
+      PATHS "${INFINITRAIN_CUDNN_ROOT}/lib" "${INFINITRAIN_CUDNN_ROOT}/lib64"
+      NO_DEFAULT_PATH REQUIRED NO_CACHE)
+    set_source_files_properties(infini_train/src/kernels/cuda/conv2d.cu
+      infini_train/src/kernels/cuda/batchnorm_channel_mean.cu PROPERTIES
+      INCLUDE_DIRECTORIES "${INFINITRAIN_CUDNN_INCLUDE}"
+      COMPILE_DEFINITIONS INFINITRAIN_USE_CUDNN_CONV2D=1)
+    target_link_libraries(infini_train_cuda_kernels PUBLIC "${INFINITRAIN_CUDNN_LIBRARY}")
+  endif()
 
   if(USE_NCCL)
     message(STATUS "Add USE_NCCL, use NCCL with CUDA")
@@ -239,6 +255,14 @@ add_executable(mnist
   example/mnist/net.cc
 )
 link_infini_train_exe(mnist)
+
+add_executable(cifar10_resnet18
+  example/cifar10/main.cc
+  example/cifar10/dataset.cc
+  example/cifar10/mobilenet_v2.cc
+  example/cifar10/resnet18.cc
+)
+link_infini_train_exe(cifar10_resnet18)
 
 add_executable(gpt2
   example/gpt2/main.cc
