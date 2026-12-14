@@ -351,7 +351,8 @@ __global__ void PackBatchReduction(int64_t batches, int64_t channels,
 template <bool Gather, unsigned Side>
 __global__ void StrideTwoColumns(unsigned height, unsigned width,
                                  unsigned count, unsigned channels,
-                                 unsigned batches, const float *src, float *dst) {
+                                 unsigned batches, const float *src,
+                                 float *dst) {
   const unsigned plane = height * width;
   const unsigned pixels = Gather ? 4 * plane : plane;
   const unsigned row_size = Gather ? 2 * width : width;
@@ -359,7 +360,8 @@ __global__ void StrideTwoColumns(unsigned height, unsigned width,
        i += blockDim.x * gridDim.x) {
     const unsigned nc = i / pixels, p = i % pixels;
     const unsigned h = p / row_size, w = p % row_size;
-    const unsigned base = nc % channels * (Side * Side) * batches + nc / channels;
+    const unsigned base =
+        nc % channels * (Side * Side) * batches + nc / channels;
     float sum = 0;
 #pragma unroll
     for (unsigned k = 0; k < Side * Side; ++k) {
@@ -389,18 +391,18 @@ void StackedColumns(cudaStream_t stream, const conv2d::Geometry &shape,
                     int64_t h, int64_t w, int batch, const float *src,
                     float *dst) {
   const auto channels = shape.channels_per_group;
-  const auto count = batch * channels * h * w *
-                     (Gather && shape.stride == 2 ? 4 : 1);
+  const auto count =
+      batch * channels * h * w * (Gather && shape.stride == 2 ? 4 : 1);
   const auto grid = Blocks(count);
   if (shape.stride == 1) {
-    Columns3x3<Gather, true><<<grid, kThreads, 0, stream>>>(
-        h, w, count, channels, batch, src, dst);
+    Columns3x3<Gather, true>
+        <<<grid, kThreads, 0, stream>>>(h, w, count, channels, batch, src, dst);
   } else if (shape.kernel_height == 1) {
-    StrideTwoColumns<Gather, 1><<<grid, kThreads, 0, stream>>>(
-        h, w, count, channels, batch, src, dst);
+    StrideTwoColumns<Gather, 1>
+        <<<grid, kThreads, 0, stream>>>(h, w, count, channels, batch, src, dst);
   } else {
-    StrideTwoColumns<Gather, 3><<<grid, kThreads, 0, stream>>>(
-        h, w, count, channels, batch, src, dst);
+    StrideTwoColumns<Gather, 3>
+        <<<grid, kThreads, 0, stream>>>(h, w, count, channels, batch, src, dst);
   }
   CUDA_CHECK(cudaGetLastError());
 }
@@ -483,13 +485,13 @@ template <int Side, int In>
 __global__ void Pack(int tiles, int channels, const float *src, float *dst,
                      int splits = 1) {
   constexpr int per_image = Side * Side / 4;
-  const int lane = blockIdx.x * blockDim.x + threadIdx.x;
-  const int span = tiles / splits;
-  if (lane >= span) return;
+  const int id = blockIdx.x * blockDim.x + threadIdx.x;
   const int count = tiles * channels;
-  const int id = (blockIdx.z * channels + blockIdx.y) * span + lane;
-  const int t = blockIdx.z * span + lane;
-  const int base = (t / per_image * channels + blockIdx.y) * Side * Side;
+  if (id >= count) return;
+  const int span = tiles / splits;
+  const int block = id / span;
+  const int t = (block / channels) * span + id % span;
+  const int base = (t / per_image * channels + block % channels) * Side * Side;
   const int row = (t % per_image) / (Side / 2) * 2 - (In / 2 - 1);
   const int col = (t % (Side / 2)) * 2 - (In / 2 - 1);
   float data[In][In], result[4][4];
@@ -514,11 +516,11 @@ __global__ void Pack(int tiles, int channels, const float *src, float *dst,
 template <int Side>
 __global__ void Unpack(int tiles, int channels, const float *src, float *dst) {
   constexpr int per_image = Side * Side / 4;
-  const int t = blockIdx.x * blockDim.x + threadIdx.x;
-  if (t >= tiles) return;
+  const int id = blockIdx.x * blockDim.x + threadIdx.x;
   const int count = tiles * channels;
-  const int id = blockIdx.y * tiles + t;
-  const int offset = (t / per_image * channels + blockIdx.y) * Side * Side +
+  if (id >= count) return;
+  const int t = id % tiles;
+  const int offset = (t / per_image * channels + id / tiles) * Side * Side +
                      (t % per_image) / (Side / 2) * 2 * Side +
                      (t % (Side / 2)) * 2;
   float data[4][4], result[2][2];
@@ -527,9 +529,10 @@ __global__ void Unpack(int tiles, int channels, const float *src, float *dst) {
     data[i / 4][i % 4] = src[i * count + id];
   }
   Transform(data, result);
-  // Both the row offset and the side are even for these tiles.
-  *reinterpret_cast<float2 *>(dst + offset) = make_float2(result[0][0], result[0][1]);
-  *reinterpret_cast<float2 *>(dst + offset + Side) = make_float2(result[1][0], result[1][1]);
+  dst[offset] = result[0][0];
+  dst[offset + 1] = result[0][1];
+  dst[offset + Side] = result[1][0];
+  dst[offset + Side + 1] = result[1][1];
 }
 
 template <bool Grad>
@@ -567,55 +570,75 @@ __global__ void Filters(int count, const float *src, float *dst, bool flip,
 
 // Only for square feature maps, equal input/output channels and groups=1.
 template <int Side>
-void Run(Device device, int batch, int c, const float *input, const float *weight,
-         float *output, const float *dy, Gradients grads) {
+void Run(Device device, int batch, int c, const float *input,
+         const float *weight, float *output, const float *dy, Gradients grads) {
   const auto stream = GetStream(device);
   const int tiles = batch * (Side / 2) * (Side / 2);
   const int count = tiles * c;
   const int filters = c * c;
-  // Small C x C products underfill the GPU. Split K into independent
-  // products, then sum over the split dimension before applying G^T.
+  // Small C x C products underfill the GPU. Split the reduction axis
+  // into independent products and add them before applying G^T.
   int splits = 1;
   if (grads.weight && Side >= 8) {
-    const int target = Side == 8 ? 2 : (Side == 16 || batch < 64 ? 8 : 16);
-    while (splits < target && batch % (splits * 2) == 0) {
-      splits *= 2;
-    }
+    splits = batch % 16 == 0 && batch >= 64 ? 16 : 8;
   }
   Tensor workspace(std::vector<int64_t>{16LL * (2 * count + filters * splits)},
                    DataType::kFLOAT32, device);
   auto *a = static_cast<float *>(workspace.DataPtr());
   auto *b = a + 16 * count;
   auto *u = b + 16 * count;
-  const dim3 grid(Blocks(tiles), c);
+  const int grid = Blocks(count);
   if (output || grads.input) {
     // dX is another padded cross-correlation with flipped, transposed filters.
     const bool dx = !output;
     Pack<Side, 4><<<grid, kThreads, 0, stream>>>(tiles, c, dx ? dy : input, a);
-    Filters<false><<<Blocks(filters), kThreads, 0, stream>>>(filters, weight, u, dx);
+    Filters<false>
+        <<<Blocks(filters), kThreads, 0, stream>>>(filters, weight, u, dx);
     CUDA_CHECK(cudaGetLastError());
-    Gemm(device, {.trans_b = dx ? GemmTranspose::kTranspose : GemmTranspose::kNoTranspose,
-                  .m = tiles, .n = c, .k = c, .A = a, .lda = tiles,
-                  .B = u, .ldb = c, .C = b, .ldc = tiles,
-                  .batch_count = 16, .stride_a = count, .stride_b = filters,
-                  .stride_c = count, .input_dtype = DataType::kFLOAT32,
+    Gemm(device, {.trans_b = dx ? GemmTranspose::kTranspose
+                                : GemmTranspose::kNoTranspose,
+                  .m = tiles,
+                  .n = c,
+                  .k = c,
+                  .A = a,
+                  .lda = tiles,
+                  .B = u,
+                  .ldb = c,
+                  .C = b,
+                  .ldc = tiles,
+                  .batch_count = 16,
+                  .stride_a = count,
+                  .stride_b = filters,
+                  .stride_c = count,
+                  .input_dtype = DataType::kFLOAT32,
                   .output_dtype = DataType::kFLOAT32});
-    Unpack<Side><<<grid, kThreads, 0, stream>>>(tiles, c, b, dx ? grads.input : output);
+    Unpack<Side>
+        <<<grid, kThreads, 0, stream>>>(tiles, c, b, dx ? grads.input : output);
     CUDA_CHECK(cudaGetLastError());
   }
   if (grads.weight) {
+    Pack<Side, 4><<<grid, kThreads, 0, stream>>>(tiles, c, input, a, splits);
+    Pack<Side, 2><<<grid, kThreads, 0, stream>>>(tiles, c, dy, b, splits);
     const int span = tiles / splits;
-    const dim3 split_grid(Blocks(span), c, splits);
-    Pack<Side, 4><<<split_grid, kThreads, 0, stream>>>(tiles, c, input, a, splits);
-    Pack<Side, 2><<<split_grid, kThreads, 0, stream>>>(tiles, c, dy, b, splits);
     CUDA_CHECK(cudaGetLastError());
     Gemm(device, {.trans_a = GemmTranspose::kTranspose,
-                  .m = c, .n = c, .k = span, .A = a, .lda = span,
-                  .B = b, .ldb = span, .C = u, .ldc = c,
-                  .batch_count = 16 * splits, .stride_a = span * c, .stride_b = span * c,
-                  .stride_c = filters, .input_dtype = DataType::kFLOAT32,
+                  .m = c,
+                  .n = c,
+                  .k = span,
+                  .A = a,
+                  .lda = span,
+                  .B = b,
+                  .ldb = span,
+                  .C = u,
+                  .ldc = c,
+                  .batch_count = 16 * splits,
+                  .stride_a = span * c,
+                  .stride_b = span * c,
+                  .stride_c = filters,
+                  .input_dtype = DataType::kFLOAT32,
                   .output_dtype = DataType::kFLOAT32});
-    Filters<true><<<Blocks(filters), kThreads, 0, stream>>>(filters, u, grads.weight, false, splits);
+    Filters<true><<<Blocks(filters), kThreads, 0, stream>>>(
+        filters, u, grads.weight, false, splits);
     CUDA_CHECK(cudaGetLastError());
   }
 }
@@ -626,22 +649,27 @@ void ConvolutionGemm(const Device &device, const std::vector<int64_t> &x,
                      const std::vector<int64_t> &y, Conv2dOptions options,
                      const float *input, const float *weight, float *output,
                      const float *dy, Gradients grads) {
+  // Opt in separately: two transformed feature maps can require up to
+  // 512 MiB (N=256, C=64, H=W=32), in addition to transformed filters.
   const auto *wino = std::getenv("INFINI_TRAIN_CUDA_WINOGRAD");
-  if (wino && wino[0] == '1' && wino[1] == '\0' &&
-      !grads.bias && x[0] >= 32 && x[0] <= 256 &&
-      x[1] == w[0] && x[2] == x[3] && w[2] == 3 && w[3] == 3 &&
-      options.stride == 1 && options.padding == 1) {
+  if (wino && wino[0] == '1' && wino[1] == '\0' && !grads.bias && x[0] >= 32 &&
+      x[0] <= 256 && x[0] % 8 == 0 && x[1] == w[0] && x[2] == x[3] &&
+      w[2] == 3 && w[3] == 3 && options.stride == 1 && options.padding == 1) {
     if (x[2] == 4 && x[1] == 512) {
-      return winograd::Run<4>(device, x[0], x[1], input, weight, output, dy, grads);
+      return winograd::Run<4>(device, x[0], x[1], input, weight, output, dy,
+                              grads);
     }
     if (x[2] == 8 && x[1] == 256) {
-      return winograd::Run<8>(device, x[0], x[1], input, weight, output, dy, grads);
+      return winograd::Run<8>(device, x[0], x[1], input, weight, output, dy,
+                              grads);
     }
     if (x[2] == 16 && x[1] == 128) {
-      return winograd::Run<16>(device, x[0], x[1], input, weight, output, dy, grads);
+      return winograd::Run<16>(device, x[0], x[1], input, weight, output, dy,
+                               grads);
     }
     if (x[2] == 32 && x[1] == 64) {
-      return winograd::Run<32>(device, x[0], x[1], input, weight, output, dy, grads);
+      return winograd::Run<32>(device, x[0], x[1], input, weight, output, dy,
+                               grads);
     }
   }
   const auto stream = GetStream(device);
@@ -683,8 +711,8 @@ void ConvolutionGemm(const Device &device, const std::vector<int64_t> &x,
   const auto *stride_two = std::getenv("INFINI_TRAIN_CUDA_MERGE_STRIDE2");
   const bool downsample =
       !(stride_two && stride_two[0] == '0') && options.stride == 2 &&
-      w[2] == w[3] && (w[2] == 1 || w[2] == 3) &&
-      options.padding == w[2] / 2 && x[2] == 2 * y[2] && x[3] == 2 * y[3] &&
+      w[2] == w[3] && (w[2] == 1 || w[2] == 3) && options.padding == w[2] / 2 &&
+      x[2] == 2 * y[2] && x[3] == 2 * y[3] &&
       chunk * image <= std::numeric_limits<unsigned>::max() / 9;
   const bool stacked = (fast_columns || downsample) && merge &&
                        merge[0] == '1' && merge[1] == '\0' &&
@@ -695,8 +723,7 @@ void ConvolutionGemm(const Device &device, const std::vector<int64_t> &x,
   const auto *reverse = std::getenv("INFINI_TRAIN_CUDA_TRANSPOSE_WGRAD");
   const bool transpose_weight =
       direct_weight && fast_columns && !(reverse && reverse[0] == '0') &&
-      w[1] == w[0] && (w[0] == 64 || w[0] == 128) &&
-      chunk * positions >= 8192;
+      w[1] == w[0] && (w[0] == 64 || w[0] == 128) && chunk * positions >= 8192;
   std::shared_ptr<Tensor> forward_workspace;
   if (stacked && output) {
     forward_workspace =
@@ -808,9 +835,9 @@ void ConvolutionGemm(const Device &device, const std::vector<int64_t> &x,
                       .input_dtype = DataType::kFLOAT32,
                       .output_dtype = DataType::kFLOAT32});
         if (swap) {
-          AccumulateTransposedWeight<<<dim3(m / 32, ncols / 32),
-                                       dim3(32, 8), 0, stream>>>(
-              ncols, m, columns, grads.weight);
+          AccumulateTransposedWeight<<<dim3(m / 32, ncols / 32), dim3(32, 8), 0,
+                                       stream>>>(ncols, m, columns,
+                                                 grads.weight);
           CUDA_CHECK(cudaGetLastError());
         }
       } else {

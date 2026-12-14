@@ -3,7 +3,6 @@
 #include <bit>
 #include <chrono>
 #include <cmath>
-#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #ifdef USE_CUDA
@@ -15,10 +14,9 @@
 #include <iostream>
 #include <limits>
 #include <memory>
-#include <ostream>
 #include <string>
-#include <utility>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "gflags/gflags.h"
@@ -430,9 +428,9 @@ int main(int argc, char **argv) {
     cudaMemPool_t pool;
     CHECK_EQ(cudaDeviceGetDefaultMemPool(&pool, device.index()), cudaSuccess);
     uint64_t bytes = static_cast<uint64_t>(FLAGS_cuda_pool_mib) << 20;
-    CHECK_EQ(cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold,
-                                     &bytes),
-             cudaSuccess);
+    CHECK_EQ(
+        cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &bytes),
+        cudaSuccess);
   }
 #endif
 
@@ -441,7 +439,7 @@ int main(int argc, char **argv) {
   if (world_size > 1) {
     nn::parallel::global::InitAllEnv(1);
     auto *factory = nn::parallel::ProcessGroupFactory::Instance(device.type());
-    pg = factory->GetOrCreate("default", {local_rank});
+    pg = factory->GetDefaultProcessGroup();
   }
 
   // === 数据分片 ===
