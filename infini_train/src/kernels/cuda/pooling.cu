@@ -312,6 +312,38 @@ __global__ void AdaptiveAvgPool2dForwardKernel(const T *__restrict__ in_ptr,
 }
 
 template <typename T>
+__global__ __launch_bounds__(256) void GlobalAvgPool2dBackward16Kernel(
+    const T *__restrict__ dy_ptr, T *__restrict__ dx_ptr, int64_t NC) {
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  for (int64_t nc = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       nc < NC; nc += stride) {
+    const T val =
+        common::cuda::Cast<T>(common::cuda::Cast<float>(dy_ptr[nc]) * 0.0625f);
+    T *dst = dx_ptr + nc * 16;
+    if constexpr (sizeof(T) == 4) {
+      struct __align__(16) Vec4 { T v[4]; };
+      const Vec4 v4{{val, val, val, val}};
+      Vec4 *dst4 = reinterpret_cast<Vec4 *>(dst);
+      dst4[0] = v4;
+      dst4[1] = v4;
+      dst4[2] = v4;
+      dst4[3] = v4;
+    } else if constexpr (sizeof(T) == 2) {
+      struct __align__(16) Vec8 { T v[8]; };
+      const Vec8 v8{{val, val, val, val, val, val, val, val}};
+      Vec8 *dst8 = reinterpret_cast<Vec8 *>(dst);
+      dst8[0] = v8;
+      dst8[1] = v8;
+    } else {
+#pragma unroll
+      for (int i = 0; i < 16; ++i) {
+        dst[i] = val;
+      }
+    }
+  }
+}
+
+template <typename T>
 __global__ void GlobalAvgPool2dBackwardKernel(const T *__restrict__ dy_ptr,
                                               T *__restrict__ dx_ptr,
                                               int64_t NC, int64_t HW_in) {
@@ -648,9 +680,22 @@ std::shared_ptr<Tensor> AdaptiveAvgPool2dBackward(
       grad_output->Dtype(),
       [=]<typename T>() {
         if (out_h == 1 && out_w == 1) {
-          GlobalAvgPool2dBackwardKernel<<<grid, block, 0, cuda_stream>>>(
-              static_cast<const T *>(grad_output->DataPtr()),
-              static_cast<T *>(grad_input->DataPtr()), N * C, H_in * W_in);
+          const int64_t NC = N * C;
+          const int64_t HW_in = H_in * W_in;
+          T *dx_ptr = static_cast<T *>(grad_input->DataPtr());
+          if (HW_in == 16 &&
+              (reinterpret_cast<uintptr_t>(dx_ptr) & 15ULL) == 0ULL) {
+            constexpr int kBlockSize = 256;
+            const unsigned int grid_x = static_cast<unsigned int>(
+                std::min<int64_t>(CEIL_DIV(NC, kBlockSize), 65535));
+            GlobalAvgPool2dBackward16Kernel<T>
+                <<<grid_x, kBlockSize, 0, cuda_stream>>>(
+                    static_cast<const T *>(grad_output->DataPtr()), dx_ptr, NC);
+          } else {
+            GlobalAvgPool2dBackwardKernel<<<grid, block, 0, cuda_stream>>>(
+                static_cast<const T *>(grad_output->DataPtr()), dx_ptr, NC,
+                HW_in);
+          }
         } else {
           AdaptiveAvgPool2dBackwardKernel<<<grid, block, 0, cuda_stream>>>(
               static_cast<const T *>(grad_output->DataPtr()),

@@ -513,6 +513,16 @@ void TrainWorker(const nn::parallel::Rank &rank, const char *model_name,
     }
   }
 
+  const bool env_shadow_disabled = []() {
+    const char *env = std::getenv("INFINITRAIN_BF16_SHADOW_WEIGHTS");
+    return env != nullptr &&
+           (std::strcmp(env, "0") == 0 || std::strcmp(env, "false") == 0);
+  }();
+  if (use_autocast && autocast_dtype == DataType::kBFLOAT16 &&
+      !device.IsCPU() && !FLAGS_eval_mode_step && !env_shadow_disabled) {
+    optimizer->EnableBF16ShadowWeights();
+  }
+
   nn::CrossEntropyLoss criterion;
 
   const bool env_graph_disabled = []() {
@@ -805,7 +815,12 @@ void TrainWorker(const nn::parallel::Rank &rank, const char *model_name,
             std::shared_ptr<Tensor> cap_logits;
             std::shared_ptr<Tensor> cap_loss;
             if (use_autocast) {
-              AutocastGuard guard(device.type(), autocast_dtype);
+              AutocastContext ac_ctx;
+              ac_ctx.enabled = true;
+              ac_ctx.device_type = device.type();
+              ac_ctx.autocast_dtype = autocast_dtype;
+              ac_ctx.shadow_cast_map = optimizer->bf16_shadow_map();
+              AutocastGuard guard(ac_ctx);
               cap_logits = (*model)({graph_x})[0];
               cap_loss = criterion.Forward({cap_logits, graph_y})[0];
             } else {
@@ -856,7 +871,12 @@ void TrainWorker(const nn::parallel::Rank &rank, const char *model_name,
         optimizer->ZeroGrad(/*set_to_none=*/(ddp_world_size == 1));
 
         if (use_autocast) {
-          AutocastGuard guard(device.type(), autocast_dtype);
+          AutocastContext ac_ctx;
+          ac_ctx.enabled = true;
+          ac_ctx.device_type = device.type();
+          ac_ctx.autocast_dtype = autocast_dtype;
+          ac_ctx.shadow_cast_map = optimizer->bf16_shadow_map();
+          AutocastGuard guard(ac_ctx);
           logits = (*model)({x_dev})[0];
           loss = criterion.Forward({logits, y_dev})[0];
         } else {

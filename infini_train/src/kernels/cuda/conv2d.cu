@@ -9,6 +9,7 @@
 #include <vector>
 
 #include <cub/block/block_reduce.cuh>
+#include <cuda_bf16.h>
 
 #include "glog/logging.h"
 
@@ -98,6 +99,41 @@ struct FastDivMod {
     r = n - q * d;
   }
 };
+
+inline int32_t ExactLog2OrNeg1(int64_t v) {
+  if (v <= 0 || (v & (v - 1)) != 0) {
+    return -1;
+  }
+  int32_t shift = 0;
+  while ((v >> shift) > 1) {
+    ++shift;
+  }
+  return shift;
+}
+
+inline bool UseWinograd4x4Fast() {
+  static const bool enabled = []() {
+    const char *env = std::getenv("INFINITRAIN_WINO_4X4_FAST");
+    if (env != nullptr &&
+        (std::strcmp(env, "0") == 0 || std::strcmp(env, "false") == 0)) {
+      return false;
+    }
+    return true;
+  }();
+  return enabled;
+}
+
+inline bool UseWinogradFilterTile64() {
+  static const bool enabled = []() {
+    const char *env = std::getenv("INFINITRAIN_WINO_FT_TILE64");
+    if (env != nullptr &&
+        (std::strcmp(env, "0") == 0 || std::strcmp(env, "false") == 0)) {
+      return false;
+    }
+    return true;
+  }();
+  return enabled;
+}
 
 enum class Conv2dAlgoMode {
   kWinograd = 0,
@@ -1288,9 +1324,9 @@ inline int64_t GetWinogradCacheMinC() {
 }
 
 template <int SIDE, typename T>
-__global__ void WinogradF4x3InputTransformSharedKernel(
+__global__ __launch_bounds__(256) void WinogradF4x3InputTransformSharedKernel(
     const T *__restrict__ x_ptr, T *__restrict__ v_ptr, int32_t B_c, int32_t C,
-    FastDivMod p_sub_div, int64_t plane_stride) {
+    FastDivMod p_sub_div, int32_t p_sub_shift, int64_t plane_stride) {
   static_assert(SIDE == 32 || SIDE == 16 || SIDE == 8,
                 "Supported SIDE values are 32, 16, 8");
   constexpr int kPadH = SIDE + 2;
@@ -1351,10 +1387,22 @@ __global__ void WinogradF4x3InputTransformSharedKernel(
       if (b < B_c) {
         const T *src =
             x_ptr + (static_cast<int64_t>(b) * C + c) * kHW + y * SIDE + x8;
-        const Vec8 v = *reinterpret_cast<const Vec8 *>(src);
+        if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+          const uint4 raw = *reinterpret_cast<const uint4 *>(src);
+          const __nv_bfloat162 *in2 =
+              reinterpret_cast<const __nv_bfloat162 *>(&raw);
 #pragma unroll
-        for (int k = 0; k < 8; ++k) {
-          smem[im][y + 1][x8 + 1 + k] = common::cuda::Cast<float>(v.val[k]);
+          for (int k = 0; k < 4; ++k) {
+            const float2 f2 = __bfloat1622float2(in2[k]);
+            smem[im][y + 1][x8 + 1 + k * 2] = f2.x;
+            smem[im][y + 1][x8 + 2 + k * 2] = f2.y;
+          }
+        } else {
+          const Vec8 v = *reinterpret_cast<const Vec8 *>(src);
+#pragma unroll
+          for (int k = 0; k < 8; ++k) {
+            smem[im][y + 1][x8 + 1 + k] = common::cuda::Cast<float>(v.val[k]);
+          }
         }
       }
     }
@@ -1438,7 +1486,12 @@ __global__ void WinogradF4x3InputTransformSharedKernel(
   int32_t split_idx = 0;
   int32_t p_local = p;
   if (P_sub < P) {
-    p_sub_div.DivMod(p, split_idx, p_local);
+    if (p_sub_shift >= 0) {
+      split_idx = p >> p_sub_shift;
+      p_local = p & ((1 << p_sub_shift) - 1);
+    } else {
+      p_sub_div.DivMod(p, split_idx, p_local);
+    }
   }
 
   T *dst_base = v_ptr + static_cast<int64_t>(split_idx) * (36 * plane_stride) +
@@ -1470,12 +1523,132 @@ __global__ void WinogradF4x3InputTransformSharedKernel(
   }
 }
 
+template <typename T, int B_TILE>
+__global__ __launch_bounds__(256) void WinogradF4x3InputTransform4x4Kernel(
+    const T *__restrict__ x_ptr, T *__restrict__ v_ptr, int32_t B_c, int32_t C,
+    FastDivMod p_sub_div, int32_t p_sub_shift, int64_t plane_stride) {
+  static_assert(B_TILE == 128 || B_TILE == 64 || B_TILE == 32,
+                "Supported B_TILE values are 128, 64, 32");
+  constexpr int kBShift = (B_TILE == 128) ? 7 : (B_TILE == 64 ? 6 : 5);
+  constexpr int kCTile = 256 / B_TILE;
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t lb = tid & (B_TILE - 1);
+  const int32_t lc = tid >> kBShift;
+  const int32_t b = static_cast<int32_t>(blockIdx.x) * B_TILE + lb;
+  const int32_t c = static_cast<int32_t>(blockIdx.y) * kCTile + lc;
+  if (b >= B_c || c >= C) {
+    return;
+  }
+
+  const T *x_bc = x_ptr + (static_cast<int64_t>(b) * C + c) * 16;
+  float g[4][4];
+  if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+    const uint4 raw0 = *reinterpret_cast<const uint4 *>(x_bc);
+    const uint4 raw1 = *reinterpret_cast<const uint4 *>(x_bc + 8);
+    const __nv_bfloat162 *p0 = reinterpret_cast<const __nv_bfloat162 *>(&raw0);
+    const __nv_bfloat162 *p1 = reinterpret_cast<const __nv_bfloat162 *>(&raw1);
+    const float2 f00 = __bfloat1622float2(p0[0]);
+    const float2 f01 = __bfloat1622float2(p0[1]);
+    const float2 f10 = __bfloat1622float2(p0[2]);
+    const float2 f11 = __bfloat1622float2(p0[3]);
+    const float2 f20 = __bfloat1622float2(p1[0]);
+    const float2 f21 = __bfloat1622float2(p1[1]);
+    const float2 f30 = __bfloat1622float2(p1[2]);
+    const float2 f31 = __bfloat1622float2(p1[3]);
+    g[0][0] = f00.x;
+    g[0][1] = f00.y;
+    g[0][2] = f01.x;
+    g[0][3] = f01.y;
+    g[1][0] = f10.x;
+    g[1][1] = f10.y;
+    g[1][2] = f11.x;
+    g[1][3] = f11.y;
+    g[2][0] = f20.x;
+    g[2][1] = f20.y;
+    g[2][2] = f21.x;
+    g[2][3] = f21.y;
+    g[3][0] = f30.x;
+    g[3][1] = f30.y;
+    g[3][2] = f31.x;
+    g[3][3] = f31.y;
+  } else {
+    using Vec4 = AlignedConvVec<T, 4>;
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+      const Vec4 v = *reinterpret_cast<const Vec4 *>(x_bc + r * 4);
+      g[r][0] = common::cuda::Cast<float>(v.val[0]);
+      g[r][1] = common::cuda::Cast<float>(v.val[1]);
+      g[r][2] = common::cuda::Cast<float>(v.val[2]);
+      g[r][3] = common::cuda::Cast<float>(v.val[3]);
+    }
+  }
+
+  // Border rows (0, 5) and cols (0, 5) of the 6x6 patch are identically 0.
+  float t[6][4];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const float d1 = g[0][j];
+    const float d2 = g[1][j];
+    const float d3 = g[2][j];
+    const float d4 = g[3][j];
+    const float e1 = fmaf(-2.25f, d2, d4);
+    const float o1 = fmaf(0.75f, d3, -1.6875f * d1);
+    const float e2 = fmaf(-0.5625f, d2, d4);
+    const float o2 = fmaf(1.5f, d3, -0.84375f * d1);
+    t[0][j] = fmaf(-2.8125f, d2, d4);
+    t[1][j] = e1 + o1;
+    t[2][j] = e1 - o1;
+    t[3][j] = e2 + o2;
+    t[4][j] = e2 - o2;
+    t[5][j] = fmaf(1.265625f, d1, -2.8125f * d3);
+  }
+
+  const int32_t P_sub = p_sub_div.d;
+  int32_t split_idx = 0;
+  int32_t p_local = b;
+  if (P_sub < B_c) {
+    if (p_sub_shift >= 0) {
+      split_idx = b >> p_sub_shift;
+      p_local = b & ((1 << p_sub_shift) - 1);
+    } else {
+      p_sub_div.DivMod(b, split_idx, p_local);
+    }
+  }
+
+  T *dst_base = v_ptr + static_cast<int64_t>(split_idx) * (36 * plane_stride) +
+                static_cast<int64_t>(c) * P_sub + p_local;
+#pragma unroll
+  for (int i = 0; i < 6; ++i) {
+    const float r1 = t[i][0];
+    const float r2 = t[i][1];
+    const float r3 = t[i][2];
+    const float r4 = t[i][3];
+    const float e1 = fmaf(-2.25f, r2, r4);
+    const float o1 = fmaf(0.75f, r3, -1.6875f * r1);
+    const float e2 = fmaf(-0.5625f, r2, r4);
+    const float o2 = fmaf(1.5f, r3, -0.84375f * r1);
+    dst_base[static_cast<int64_t>(i * 6 + 0) * plane_stride] =
+        common::cuda::Cast<T>(fmaf(-2.8125f, r2, r4));
+    dst_base[static_cast<int64_t>(i * 6 + 1) * plane_stride] =
+        common::cuda::Cast<T>(e1 + o1);
+    dst_base[static_cast<int64_t>(i * 6 + 2) * plane_stride] =
+        common::cuda::Cast<T>(e1 - o1);
+    dst_base[static_cast<int64_t>(i * 6 + 3) * plane_stride] =
+        common::cuda::Cast<T>(e2 + o2);
+    dst_base[static_cast<int64_t>(i * 6 + 4) * plane_stride] =
+        common::cuda::Cast<T>(e2 - o2);
+    dst_base[static_cast<int64_t>(i * 6 + 5) * plane_stride] =
+        common::cuda::Cast<T>(fmaf(1.265625f, r1, -2.8125f * r3));
+  }
+}
+
 template <typename T>
 inline void LaunchWinogradF4x3InputTransform(
     const T *x_ptr, T *v_ptr, int64_t cur_b, int64_t C, int64_t H, int64_t W,
     const FastDivMod &tw_div, const FastDivMod &tiles_div,
     const FastDivMod &p_sub_div, int64_t plane_stride, cudaStream_t stream) {
   constexpr unsigned int kBlock = 256;
+  const int32_t p_sub_shift = ExactLog2OrNeg1(p_sub_div.d);
   if (UseWinogradSharedIn() && Is16ByteAligned(x_ptr) && C <= 65535) {
     if (H == 32 && W == 32 && CEIL_DIV(cur_b, 4) <= 65535) {
       const dim3 grid(static_cast<unsigned int>(C),
@@ -1483,7 +1656,7 @@ inline void LaunchWinogradF4x3InputTransform(
       WinogradF4x3InputTransformSharedKernel<32, T>
           <<<grid, kBlock, 0, stream>>>(
               x_ptr, v_ptr, static_cast<int32_t>(cur_b),
-              static_cast<int32_t>(C), p_sub_div, plane_stride);
+              static_cast<int32_t>(C), p_sub_div, p_sub_shift, plane_stride);
       return;
     }
     if (H == 16 && W == 16 && CEIL_DIV(cur_b, 16) <= 65535) {
@@ -1492,7 +1665,7 @@ inline void LaunchWinogradF4x3InputTransform(
       WinogradF4x3InputTransformSharedKernel<16, T>
           <<<grid, kBlock, 0, stream>>>(
               x_ptr, v_ptr, static_cast<int32_t>(cur_b),
-              static_cast<int32_t>(C), p_sub_div, plane_stride);
+              static_cast<int32_t>(C), p_sub_div, p_sub_shift, plane_stride);
       return;
     }
     if (H == 8 && W == 8 && CEIL_DIV(cur_b, 64) <= 65535) {
@@ -1500,8 +1673,44 @@ inline void LaunchWinogradF4x3InputTransform(
                       static_cast<unsigned int>(CEIL_DIV(cur_b, 64)));
       WinogradF4x3InputTransformSharedKernel<8, T><<<grid, kBlock, 0, stream>>>(
           x_ptr, v_ptr, static_cast<int32_t>(cur_b), static_cast<int32_t>(C),
-          p_sub_div, plane_stride);
+          p_sub_div, p_sub_shift, plane_stride);
       return;
+    }
+    if (UseWinograd4x4Fast() && H == 4 && W == 4) {
+      if constexpr (!std::is_same_v<T, double>) {
+        if (cur_b >= 128 && CEIL_DIV(cur_b, 128) <= 65535 &&
+            CEIL_DIV(C, 2) <= 65535) {
+          const dim3 grid(static_cast<unsigned int>(CEIL_DIV(cur_b, 128)),
+                          static_cast<unsigned int>(CEIL_DIV(C, 2)));
+          WinogradF4x3InputTransform4x4Kernel<T, 128>
+              <<<grid, kBlock, 0, stream>>>(x_ptr, v_ptr,
+                                            static_cast<int32_t>(cur_b),
+                                            static_cast<int32_t>(C), p_sub_div,
+                                            p_sub_shift, plane_stride);
+          return;
+        }
+        if (cur_b >= 64 && CEIL_DIV(cur_b, 64) <= 65535 &&
+            CEIL_DIV(C, 4) <= 65535) {
+          const dim3 grid(static_cast<unsigned int>(CEIL_DIV(cur_b, 64)),
+                          static_cast<unsigned int>(CEIL_DIV(C, 4)));
+          WinogradF4x3InputTransform4x4Kernel<T, 64>
+              <<<grid, kBlock, 0, stream>>>(x_ptr, v_ptr,
+                                            static_cast<int32_t>(cur_b),
+                                            static_cast<int32_t>(C), p_sub_div,
+                                            p_sub_shift, plane_stride);
+          return;
+        }
+        if (CEIL_DIV(cur_b, 32) <= 65535 && CEIL_DIV(C, 8) <= 65535) {
+          const dim3 grid(static_cast<unsigned int>(CEIL_DIV(cur_b, 32)),
+                          static_cast<unsigned int>(CEIL_DIV(C, 8)));
+          WinogradF4x3InputTransform4x4Kernel<T, 32>
+              <<<grid, kBlock, 0, stream>>>(x_ptr, v_ptr,
+                                            static_cast<int32_t>(cur_b),
+                                            static_cast<int32_t>(C), p_sub_div,
+                                            p_sub_shift, plane_stride);
+          return;
+        }
+      }
     }
   }
   const int64_t P = cur_b * tiles_div.d;
@@ -1782,6 +1991,96 @@ __global__ void WinogradF4x3FilterTransformFlipTransposeTiledKernel(
   }
 }
 
+template <typename T>
+__global__
+__launch_bounds__(256) void WinogradF4x3FilterTransformFlipTransposeTiled64Kernel(
+    const T *__restrict__ w_ptr, T *__restrict__ u_ptr, int32_t C_out,
+    int32_t C_in, int64_t plane_stride) {
+  constexpr float kG0 = 64.0f / 81.0f;
+  constexpr float kG10 = -128.0f / 243.0f;
+  constexpr float kG11 = -32.0f / 81.0f;
+  constexpr float kG12 = -8.0f / 27.0f;
+  constexpr float kG30 = 32.0f / 243.0f;
+  constexpr float kG31 = 16.0f / 81.0f;
+  constexpr float kG32 = 8.0f / 27.0f;
+
+  // 64 (C_out) x 4 (C_in) tile: writes full 128B (BF16) / 256B (FP32) lines
+  // per plane across 64 consecutive threads while cutting active write streams
+  // per CTA in half vs 32x8; odd stride 37 avoids shared-memory bank conflicts.
+  __shared__ float smem[64][37];
+  const int32_t co0 = static_cast<int32_t>(blockIdx.x) * 64;
+  const int32_t ci0 = static_cast<int32_t>(blockIdx.y) * 4;
+  const int32_t valid_co = (C_out - co0) < 64 ? (C_out - co0) : 64;
+  const int32_t valid_ci = (C_in - ci0) < 4 ? (C_in - ci0) : 4;
+  if (valid_co <= 0 || valid_ci <= 0) {
+    return;
+  }
+
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t warp = tid >> 5;
+  const int32_t lane = tid & 31;
+  const int32_t row_elems = valid_ci * 9;
+  for (int32_t r = warp; r < valid_co; r += 8) {
+    const T *w_row = w_ptr + (static_cast<int64_t>(co0 + r) * C_in + ci0) * 9;
+    if (lane < row_elems) {
+      smem[r][lane] = common::cuda::Cast<float>(w_row[lane]);
+    }
+    if (lane + 32 < row_elems) {
+      smem[r][lane + 32] = common::cuda::Cast<float>(w_row[lane + 32]);
+    }
+  }
+  __syncthreads();
+
+  const int32_t co_l = tid & 63;
+  const int32_t ci_l = tid >> 6;
+  if (co_l < valid_co && ci_l < valid_ci) {
+    const float *g_src = smem[co_l] + ci_l * 9;
+    float t[6][3];
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+      const float g0 = g_src[2 * 3 + (2 - j)];
+      const float g1 = g_src[1 * 3 + (2 - j)];
+      const float g2 = g_src[0 * 3 + (2 - j)];
+      const float e1 = fmaf(kG10, g0, kG12 * g2);
+      const float o1 = kG11 * g1;
+      const float e2 = fmaf(kG30, g0, kG32 * g2);
+      const float o2 = kG31 * g1;
+      t[0][j] = kG0 * g0;
+      t[1][j] = e1 + o1;
+      t[2][j] = e1 - o1;
+      t[3][j] = e2 + o2;
+      t[4][j] = e2 - o2;
+      t[5][j] = g2;
+    }
+
+    const int64_t out_idx =
+        static_cast<int64_t>(ci0 + ci_l) * C_out + (co0 + co_l);
+    T *dst_base = u_ptr + out_idx;
+#pragma unroll
+    for (int i = 0; i < 6; ++i) {
+      const float r0 = t[i][0];
+      const float r1 = t[i][1];
+      const float r2 = t[i][2];
+      const float e1 = fmaf(kG10, r0, kG12 * r2);
+      const float o1 = kG11 * r1;
+      const float e2 = fmaf(kG30, r0, kG32 * r2);
+      const float o2 = kG31 * r1;
+      dst_base[static_cast<int64_t>(i * 6 + 0) * plane_stride] =
+          common::cuda::Cast<T>(kG0 * r0);
+      dst_base[static_cast<int64_t>(i * 6 + 1) * plane_stride] =
+          common::cuda::Cast<T>(e1 + o1);
+      dst_base[static_cast<int64_t>(i * 6 + 2) * plane_stride] =
+          common::cuda::Cast<T>(e1 - o1);
+      dst_base[static_cast<int64_t>(i * 6 + 3) * plane_stride] =
+          common::cuda::Cast<T>(e2 + o2);
+      dst_base[static_cast<int64_t>(i * 6 + 4) * plane_stride] =
+          common::cuda::Cast<T>(e2 - o2);
+      dst_base[static_cast<int64_t>(i * 6 + 5) * plane_stride] =
+          common::cuda::Cast<T>(r2);
+    }
+  }
+}
+
 template <typename T, bool FlipTranspose>
 inline void LaunchWinogradF4x3FilterTransform(const T *w_ptr, T *u_ptr,
                                               int64_t C_out, int64_t C_in,
@@ -1798,6 +2097,15 @@ inline void LaunchWinogradF4x3FilterTransform(const T *w_ptr, T *u_ptr,
              kBlock, 0, stream>>>(w_ptr, u_ptr, static_cast<int32_t>(C_out),
                                   static_cast<int32_t>(C_in), plane_stride,
                                   replicas);
+      return;
+    } else if (replicas == 1 && UseWinogradFilterTile64() && C_out >= 64 &&
+               CEIL_DIV(C_out, 64) <= 65535 && CEIL_DIV(C_in, 4) <= 65535) {
+      const dim3 grid(static_cast<unsigned int>(CEIL_DIV(C_out, 64)),
+                      static_cast<unsigned int>(CEIL_DIV(C_in, 4)));
+      WinogradF4x3FilterTransformFlipTransposeTiled64Kernel<T>
+          <<<grid, kBlock, 0, stream>>>(
+              w_ptr, u_ptr, static_cast<int32_t>(C_out),
+              static_cast<int32_t>(C_in), plane_stride);
       return;
     } else if (replicas == 1 && CEIL_DIV(C_out, 32) <= 65535 &&
                CEIL_DIV(C_in, 8) <= 65535) {
@@ -2058,10 +2366,10 @@ __global__ void WinogradF4x3GradOutputTransformKernel(
 }
 
 template <int SIDE, typename T>
-__global__ void WinogradF4x3OutputTransformFastKernel(
+__global__ __launch_bounds__(256) void WinogradF4x3OutputTransformFastKernel(
     const T *__restrict__ m_ptr, const T *__restrict__ b_ptr,
     T *__restrict__ y_ptr, int32_t B_c, int32_t C, FastDivMod p_sub_div,
-    int64_t plane_stride) {
+    int32_t p_sub_shift, int64_t plane_stride) {
   static_assert(SIDE == 32 || SIDE == 16 || SIDE == 8,
                 "Supported SIDE values are 32, 16, 8");
   using Vec4 = AlignedConvVec<T, 4>;
@@ -2089,7 +2397,12 @@ __global__ void WinogradF4x3OutputTransformFastKernel(
       int32_t split_idx = 0;
       int32_t p_local = p;
       if (P_sub < P) {
-        p_sub_div.DivMod(p, split_idx, p_local);
+        if (p_sub_shift >= 0) {
+          split_idx = p >> p_sub_shift;
+          p_local = p & ((1 << p_sub_shift) - 1);
+        } else {
+          p_sub_div.DivMod(p, split_idx, p_local);
+        }
       }
 
       const T *src_base =
@@ -2129,16 +2442,123 @@ __global__ void WinogradF4x3OutputTransformFastKernel(
         const float d12 = t[i][1] - t[i][2];
         const float s34 = t[i][3] + t[i][4];
         const float d34 = t[i][3] - t[i][4];
-        const T y0 = common::cuda::Cast<T>(t[i][0] + s12 + s34 + bias_val);
-        const T y1 =
-            common::cuda::Cast<T>(fmaf(0.75f, d12, 1.5f * d34) + bias_val);
-        const T y2 =
-            common::cuda::Cast<T>(fmaf(0.5625f, s12, 2.25f * s34) + bias_val);
-        const T y3 = common::cuda::Cast<T>(
-            fmaf(0.421875f, d12, fmaf(3.375f, d34, t[i][5])) + bias_val);
-        *reinterpret_cast<Vec4 *>(y_bc + (oh0 + i) * SIDE + ow0) =
-            Vec4{{y0, y1, y2, y3}};
+        const float fy0 = t[i][0] + s12 + s34 + bias_val;
+        const float fy1 = fmaf(0.75f, d12, 1.5f * d34) + bias_val;
+        const float fy2 = fmaf(0.5625f, s12, 2.25f * s34) + bias_val;
+        const float fy3 =
+            fmaf(0.421875f, d12, fmaf(3.375f, d34, t[i][5])) + bias_val;
+        T *dst_row = y_bc + (oh0 + i) * SIDE + ow0;
+        if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+          __nv_bfloat162 out2[2];
+          out2[0] = __float22bfloat162_rn(make_float2(fy0, fy1));
+          out2[1] = __float22bfloat162_rn(make_float2(fy2, fy3));
+          *reinterpret_cast<uint2 *>(dst_row) =
+              *reinterpret_cast<const uint2 *>(out2);
+        } else {
+          *reinterpret_cast<Vec4 *>(dst_row) =
+              Vec4{{common::cuda::Cast<T>(fy0), common::cuda::Cast<T>(fy1),
+                    common::cuda::Cast<T>(fy2), common::cuda::Cast<T>(fy3)}};
+        }
       }
+    }
+  }
+}
+
+template <typename T, int B_TILE>
+__global__ __launch_bounds__(256) void WinogradF4x3OutputTransform4x4Kernel(
+    const T *__restrict__ m_ptr, const T *__restrict__ b_ptr,
+    T *__restrict__ y_ptr, int32_t B_c, int32_t C, FastDivMod p_sub_div,
+    int32_t p_sub_shift, int64_t plane_stride) {
+  static_assert(B_TILE == 128 || B_TILE == 64 || B_TILE == 32,
+                "Supported B_TILE values are 128, 64, 32");
+  constexpr int kBShift = (B_TILE == 128) ? 7 : (B_TILE == 64 ? 6 : 5);
+  constexpr int kCTile = 256 / B_TILE;
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t lb = tid & (B_TILE - 1);
+  const int32_t lc = tid >> kBShift;
+  const int32_t b = static_cast<int32_t>(blockIdx.x) * B_TILE + lb;
+  const int32_t c = static_cast<int32_t>(blockIdx.y) * kCTile + lc;
+  if (b >= B_c || c >= C) {
+    return;
+  }
+
+  const float bias_val = b_ptr ? common::cuda::Cast<float>(b_ptr[c]) : 0.0f;
+  const int32_t P_sub = p_sub_div.d;
+  int32_t split_idx = 0;
+  int32_t p_local = b;
+  if (P_sub < B_c) {
+    if (p_sub_shift >= 0) {
+      split_idx = b >> p_sub_shift;
+      p_local = b & ((1 << p_sub_shift) - 1);
+    } else {
+      p_sub_div.DivMod(b, split_idx, p_local);
+    }
+  }
+
+  const T *src_base = m_ptr +
+                      static_cast<int64_t>(split_idx) * (36 * plane_stride) +
+                      static_cast<int64_t>(c) * P_sub + p_local;
+  float t[4][6];
+#pragma unroll
+  for (int j = 0; j < 6; ++j) {
+    const float m0 = common::cuda::Cast<float>(
+        src_base[static_cast<int64_t>(0 * 6 + j) * plane_stride]);
+    const float m1 = common::cuda::Cast<float>(
+        src_base[static_cast<int64_t>(1 * 6 + j) * plane_stride]);
+    const float m2 = common::cuda::Cast<float>(
+        src_base[static_cast<int64_t>(2 * 6 + j) * plane_stride]);
+    const float m3 = common::cuda::Cast<float>(
+        src_base[static_cast<int64_t>(3 * 6 + j) * plane_stride]);
+    const float m4 = common::cuda::Cast<float>(
+        src_base[static_cast<int64_t>(4 * 6 + j) * plane_stride]);
+    const float m5 = common::cuda::Cast<float>(
+        src_base[static_cast<int64_t>(5 * 6 + j) * plane_stride]);
+    const float s12 = m1 + m2;
+    const float d12 = m1 - m2;
+    const float s34 = m3 + m4;
+    const float d34 = m3 - m4;
+    t[0][j] = m0 + s12 + s34;
+    t[1][j] = fmaf(0.75f, d12, 1.5f * d34);
+    t[2][j] = fmaf(0.5625f, s12, 2.25f * s34);
+    t[3][j] = fmaf(0.421875f, d12, fmaf(3.375f, d34, m5));
+  }
+
+  T *y_bc = y_ptr + (static_cast<int64_t>(b) * C + c) * 16;
+  if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+    __nv_bfloat162 out2[8];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const float s12 = t[i][1] + t[i][2];
+      const float d12 = t[i][1] - t[i][2];
+      const float s34 = t[i][3] + t[i][4];
+      const float d34 = t[i][3] - t[i][4];
+      const float fy0 = t[i][0] + s12 + s34 + bias_val;
+      const float fy1 = fmaf(0.75f, d12, 1.5f * d34) + bias_val;
+      const float fy2 = fmaf(0.5625f, s12, 2.25f * s34) + bias_val;
+      const float fy3 =
+          fmaf(0.421875f, d12, fmaf(3.375f, d34, t[i][5])) + bias_val;
+      out2[i * 2 + 0] = __float22bfloat162_rn(make_float2(fy0, fy1));
+      out2[i * 2 + 1] = __float22bfloat162_rn(make_float2(fy2, fy3));
+    }
+    *reinterpret_cast<uint4 *>(y_bc) = *reinterpret_cast<const uint4 *>(out2);
+    *reinterpret_cast<uint4 *>(y_bc + 8) =
+        *reinterpret_cast<const uint4 *>(out2 + 4);
+  } else {
+    using Vec4 = AlignedConvVec<T, 4>;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const float s12 = t[i][1] + t[i][2];
+      const float d12 = t[i][1] - t[i][2];
+      const float s34 = t[i][3] + t[i][4];
+      const float d34 = t[i][3] - t[i][4];
+      const T y0 = common::cuda::Cast<T>(t[i][0] + s12 + s34 + bias_val);
+      const T y1 =
+          common::cuda::Cast<T>(fmaf(0.75f, d12, 1.5f * d34) + bias_val);
+      const T y2 =
+          common::cuda::Cast<T>(fmaf(0.5625f, s12, 2.25f * s34) + bias_val);
+      const T y3 = common::cuda::Cast<T>(
+          fmaf(0.421875f, d12, fmaf(3.375f, d34, t[i][5])) + bias_val);
+      *reinterpret_cast<Vec4 *>(y_bc + i * 4) = Vec4{{y0, y1, y2, y3}};
     }
   }
 }
@@ -2150,27 +2570,64 @@ inline void LaunchWinogradF4x3OutputTransformSplit(
     const FastDivMod &p_sub_div, int64_t plane_stride, cudaStream_t stream) {
   constexpr unsigned int kBlock = 256;
   const int64_t P = cur_b * tiles_div.d;
+  const int32_t p_sub_shift = ExactLog2OrNeg1(p_sub_div.d);
   if (Is16ByteAligned(y_ptr)) {
     if (H == 32 && W == 32) {
       WinogradF4x3OutputTransformFastKernel<32, T>
           <<<Make2DGrid(P, C, kBlock), kBlock, 0, stream>>>(
               m_ptr, b_ptr, y_ptr, static_cast<int32_t>(cur_b),
-              static_cast<int32_t>(C), p_sub_div, plane_stride);
+              static_cast<int32_t>(C), p_sub_div, p_sub_shift, plane_stride);
       return;
     }
     if (H == 16 && W == 16) {
       WinogradF4x3OutputTransformFastKernel<16, T>
           <<<Make2DGrid(P, C, kBlock), kBlock, 0, stream>>>(
               m_ptr, b_ptr, y_ptr, static_cast<int32_t>(cur_b),
-              static_cast<int32_t>(C), p_sub_div, plane_stride);
+              static_cast<int32_t>(C), p_sub_div, p_sub_shift, plane_stride);
       return;
     }
     if (H == 8 && W == 8) {
       WinogradF4x3OutputTransformFastKernel<8, T>
           <<<Make2DGrid(P, C, kBlock), kBlock, 0, stream>>>(
               m_ptr, b_ptr, y_ptr, static_cast<int32_t>(cur_b),
-              static_cast<int32_t>(C), p_sub_div, plane_stride);
+              static_cast<int32_t>(C), p_sub_div, p_sub_shift, plane_stride);
       return;
+    }
+    if (UseWinograd4x4Fast() && H == 4 && W == 4) {
+      if constexpr (!std::is_same_v<T, double>) {
+        if (cur_b >= 128 && CEIL_DIV(cur_b, 128) <= 65535 &&
+            CEIL_DIV(C, 2) <= 65535) {
+          const dim3 grid(static_cast<unsigned int>(CEIL_DIV(cur_b, 128)),
+                          static_cast<unsigned int>(CEIL_DIV(C, 2)));
+          WinogradF4x3OutputTransform4x4Kernel<T, 128>
+              <<<grid, kBlock, 0, stream>>>(m_ptr, b_ptr, y_ptr,
+                                            static_cast<int32_t>(cur_b),
+                                            static_cast<int32_t>(C), p_sub_div,
+                                            p_sub_shift, plane_stride);
+          return;
+        }
+        if (cur_b >= 64 && CEIL_DIV(cur_b, 64) <= 65535 &&
+            CEIL_DIV(C, 4) <= 65535) {
+          const dim3 grid(static_cast<unsigned int>(CEIL_DIV(cur_b, 64)),
+                          static_cast<unsigned int>(CEIL_DIV(C, 4)));
+          WinogradF4x3OutputTransform4x4Kernel<T, 64>
+              <<<grid, kBlock, 0, stream>>>(m_ptr, b_ptr, y_ptr,
+                                            static_cast<int32_t>(cur_b),
+                                            static_cast<int32_t>(C), p_sub_div,
+                                            p_sub_shift, plane_stride);
+          return;
+        }
+        if (CEIL_DIV(cur_b, 32) <= 65535 && CEIL_DIV(C, 8) <= 65535) {
+          const dim3 grid(static_cast<unsigned int>(CEIL_DIV(cur_b, 32)),
+                          static_cast<unsigned int>(CEIL_DIV(C, 8)));
+          WinogradF4x3OutputTransform4x4Kernel<T, 32>
+              <<<grid, kBlock, 0, stream>>>(m_ptr, b_ptr, y_ptr,
+                                            static_cast<int32_t>(cur_b),
+                                            static_cast<int32_t>(C), p_sub_div,
+                                            p_sub_shift, plane_stride);
+          return;
+        }
+      }
     }
   }
   WinogradF4x3OutputTransformKernel<T>
@@ -2192,9 +2649,11 @@ inline void LaunchWinogradF4x3OutputTransform(
 }
 
 template <int SIDE, typename T>
-__global__ void WinogradF4x3GradOutputTransformFastKernel(
+__global__
+__launch_bounds__(256) void WinogradF4x3GradOutputTransformFastKernel(
     const T *__restrict__ dy_ptr, T *__restrict__ d_ptr, int32_t B_c,
-    int32_t C_out, FastDivMod p_sub_div, int64_t plane_stride) {
+    int32_t C_out, FastDivMod p_sub_div, int32_t p_sub_shift,
+    int64_t plane_stride) {
   static_assert(SIDE == 32 || SIDE == 16 || SIDE == 8,
                 "Supported SIDE values are 32, 16, 8");
   using Vec4 = AlignedConvVec<T, 4>;
@@ -2221,7 +2680,12 @@ __global__ void WinogradF4x3GradOutputTransformFastKernel(
       int32_t split_idx = 0;
       int32_t p_local = p;
       if (P_sub < P) {
-        p_sub_div.DivMod(p, split_idx, p_local);
+        if (p_sub_shift >= 0) {
+          split_idx = p >> p_sub_shift;
+          p_local = p & ((1 << p_sub_shift) - 1);
+        } else {
+          p_sub_div.DivMod(p, split_idx, p_local);
+        }
       }
 
       const T *dy_bc = dy_ptr + (static_cast<int64_t>(b) * C_out + c) * kHW;
@@ -2230,12 +2694,24 @@ __global__ void WinogradF4x3GradOutputTransformFastKernel(
       float g[4][4];
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
-        const Vec4 v =
-            *reinterpret_cast<const Vec4 *>(dy_bc + (oh0 + i) * SIDE + ow0);
-        g[i][0] = common::cuda::Cast<float>(v.val[0]);
-        g[i][1] = common::cuda::Cast<float>(v.val[1]);
-        g[i][2] = common::cuda::Cast<float>(v.val[2]);
-        g[i][3] = common::cuda::Cast<float>(v.val[3]);
+        const T *src_row = dy_bc + (oh0 + i) * SIDE + ow0;
+        if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+          const uint2 raw = *reinterpret_cast<const uint2 *>(src_row);
+          const __nv_bfloat162 *p2 =
+              reinterpret_cast<const __nv_bfloat162 *>(&raw);
+          const float2 f0 = __bfloat1622float2(p2[0]);
+          const float2 f1 = __bfloat1622float2(p2[1]);
+          g[i][0] = f0.x;
+          g[i][1] = f0.y;
+          g[i][2] = f1.x;
+          g[i][3] = f1.y;
+        } else {
+          const Vec4 v = *reinterpret_cast<const Vec4 *>(src_row);
+          g[i][0] = common::cuda::Cast<float>(v.val[0]);
+          g[i][1] = common::cuda::Cast<float>(v.val[1]);
+          g[i][2] = common::cuda::Cast<float>(v.val[2]);
+          g[i][3] = common::cuda::Cast<float>(v.val[3]);
+        }
       }
 
       float t[6][4];
@@ -2287,6 +2763,125 @@ __global__ void WinogradF4x3GradOutputTransformFastKernel(
   }
 }
 
+template <typename T, int B_TILE>
+__global__ __launch_bounds__(256) void WinogradF4x3GradOutputTransform4x4Kernel(
+    const T *__restrict__ dy_ptr, T *__restrict__ d_ptr, int32_t B_c,
+    int32_t C_out, FastDivMod p_sub_div, int32_t p_sub_shift,
+    int64_t plane_stride) {
+  static_assert(B_TILE == 128 || B_TILE == 64 || B_TILE == 32,
+                "Supported B_TILE values are 128, 64, 32");
+  constexpr int kBShift = (B_TILE == 128) ? 7 : (B_TILE == 64 ? 6 : 5);
+  constexpr int kCTile = 256 / B_TILE;
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t lb = tid & (B_TILE - 1);
+  const int32_t lc = tid >> kBShift;
+  const int32_t b = static_cast<int32_t>(blockIdx.x) * B_TILE + lb;
+  const int32_t c = static_cast<int32_t>(blockIdx.y) * kCTile + lc;
+  if (b >= B_c || c >= C_out) {
+    return;
+  }
+
+  const T *dy_bc = dy_ptr + (static_cast<int64_t>(b) * C_out + c) * 16;
+  float g[4][4];
+  if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+    const uint4 raw0 = *reinterpret_cast<const uint4 *>(dy_bc);
+    const uint4 raw1 = *reinterpret_cast<const uint4 *>(dy_bc + 8);
+    const __nv_bfloat162 *p0 = reinterpret_cast<const __nv_bfloat162 *>(&raw0);
+    const __nv_bfloat162 *p1 = reinterpret_cast<const __nv_bfloat162 *>(&raw1);
+    const float2 f00 = __bfloat1622float2(p0[0]);
+    const float2 f01 = __bfloat1622float2(p0[1]);
+    const float2 f10 = __bfloat1622float2(p0[2]);
+    const float2 f11 = __bfloat1622float2(p0[3]);
+    const float2 f20 = __bfloat1622float2(p1[0]);
+    const float2 f21 = __bfloat1622float2(p1[1]);
+    const float2 f30 = __bfloat1622float2(p1[2]);
+    const float2 f31 = __bfloat1622float2(p1[3]);
+    g[0][0] = f00.x;
+    g[0][1] = f00.y;
+    g[0][2] = f01.x;
+    g[0][3] = f01.y;
+    g[1][0] = f10.x;
+    g[1][1] = f10.y;
+    g[1][2] = f11.x;
+    g[1][3] = f11.y;
+    g[2][0] = f20.x;
+    g[2][1] = f20.y;
+    g[2][2] = f21.x;
+    g[2][3] = f21.y;
+    g[3][0] = f30.x;
+    g[3][1] = f30.y;
+    g[3][2] = f31.x;
+    g[3][3] = f31.y;
+  } else {
+    using Vec4 = AlignedConvVec<T, 4>;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const Vec4 v = *reinterpret_cast<const Vec4 *>(dy_bc + i * 4);
+      g[i][0] = common::cuda::Cast<float>(v.val[0]);
+      g[i][1] = common::cuda::Cast<float>(v.val[1]);
+      g[i][2] = common::cuda::Cast<float>(v.val[2]);
+      g[i][3] = common::cuda::Cast<float>(v.val[3]);
+    }
+  }
+
+  float t[6][4];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const float g0 = g[0][j];
+    const float g1 = g[1][j];
+    const float g2 = g[2][j];
+    const float g3 = g[3][j];
+    const float e1 = fmaf(0.5625f, g2, g0);
+    const float o1 = fmaf(0.75f, g1, 0.421875f * g3);
+    const float e2 = fmaf(2.25f, g2, g0);
+    const float o2 = fmaf(1.5f, g1, 3.375f * g3);
+    t[0][j] = g0;
+    t[1][j] = e1 + o1;
+    t[2][j] = e1 - o1;
+    t[3][j] = e2 + o2;
+    t[4][j] = e2 - o2;
+    t[5][j] = g3;
+  }
+
+  const int32_t P_sub = p_sub_div.d;
+  int32_t split_idx = 0;
+  int32_t p_local = b;
+  if (P_sub < B_c) {
+    if (p_sub_shift >= 0) {
+      split_idx = b >> p_sub_shift;
+      p_local = b & ((1 << p_sub_shift) - 1);
+    } else {
+      p_sub_div.DivMod(b, split_idx, p_local);
+    }
+  }
+
+  T *dst_base = d_ptr + static_cast<int64_t>(split_idx) * (36 * plane_stride) +
+                static_cast<int64_t>(c) * P_sub + p_local;
+#pragma unroll
+  for (int i = 0; i < 6; ++i) {
+    const float r0 = t[i][0];
+    const float r1 = t[i][1];
+    const float r2 = t[i][2];
+    const float r3 = t[i][3];
+    const float e1 = fmaf(0.5625f, r2, r0);
+    const float o1 = fmaf(0.75f, r1, 0.421875f * r3);
+    const float e2 = fmaf(2.25f, r2, r0);
+    const float o2 = fmaf(1.5f, r1, 3.375f * r3);
+    dst_base[static_cast<int64_t>(i * 6 + 0) * plane_stride] =
+        common::cuda::Cast<T>(r0);
+    dst_base[static_cast<int64_t>(i * 6 + 1) * plane_stride] =
+        common::cuda::Cast<T>(e1 + o1);
+    dst_base[static_cast<int64_t>(i * 6 + 2) * plane_stride] =
+        common::cuda::Cast<T>(e1 - o1);
+    dst_base[static_cast<int64_t>(i * 6 + 3) * plane_stride] =
+        common::cuda::Cast<T>(e2 + o2);
+    dst_base[static_cast<int64_t>(i * 6 + 4) * plane_stride] =
+        common::cuda::Cast<T>(e2 - o2);
+    dst_base[static_cast<int64_t>(i * 6 + 5) * plane_stride] =
+        common::cuda::Cast<T>(r3);
+  }
+}
+
 template <typename T>
 inline void LaunchWinogradF4x3GradOutputTransform(
     const T *dy_ptr, T *d_ptr, int64_t cur_b, int64_t C_out, int64_t H,
@@ -2294,27 +2889,67 @@ inline void LaunchWinogradF4x3GradOutputTransform(
     const FastDivMod &p_sub_div, int64_t plane_stride, cudaStream_t stream) {
   constexpr unsigned int kBlock = 256;
   const int64_t P = cur_b * tiles_div.d;
+  const int32_t p_sub_shift = ExactLog2OrNeg1(p_sub_div.d);
   if (Is16ByteAligned(dy_ptr)) {
     if (H == 32 && W == 32) {
       WinogradF4x3GradOutputTransformFastKernel<32, T>
           <<<Make2DGrid(P, C_out, kBlock), kBlock, 0, stream>>>(
               dy_ptr, d_ptr, static_cast<int32_t>(cur_b),
-              static_cast<int32_t>(C_out), p_sub_div, plane_stride);
+              static_cast<int32_t>(C_out), p_sub_div, p_sub_shift,
+              plane_stride);
       return;
     }
     if (H == 16 && W == 16) {
       WinogradF4x3GradOutputTransformFastKernel<16, T>
           <<<Make2DGrid(P, C_out, kBlock), kBlock, 0, stream>>>(
               dy_ptr, d_ptr, static_cast<int32_t>(cur_b),
-              static_cast<int32_t>(C_out), p_sub_div, plane_stride);
+              static_cast<int32_t>(C_out), p_sub_div, p_sub_shift,
+              plane_stride);
       return;
     }
     if (H == 8 && W == 8) {
       WinogradF4x3GradOutputTransformFastKernel<8, T>
           <<<Make2DGrid(P, C_out, kBlock), kBlock, 0, stream>>>(
               dy_ptr, d_ptr, static_cast<int32_t>(cur_b),
-              static_cast<int32_t>(C_out), p_sub_div, plane_stride);
+              static_cast<int32_t>(C_out), p_sub_div, p_sub_shift,
+              plane_stride);
       return;
+    }
+    if (UseWinograd4x4Fast() && H == 4 && W == 4) {
+      if constexpr (!std::is_same_v<T, double>) {
+        if (cur_b >= 128 && CEIL_DIV(cur_b, 128) <= 65535 &&
+            CEIL_DIV(C_out, 2) <= 65535) {
+          const dim3 grid(static_cast<unsigned int>(CEIL_DIV(cur_b, 128)),
+                          static_cast<unsigned int>(CEIL_DIV(C_out, 2)));
+          WinogradF4x3GradOutputTransform4x4Kernel<T, 128>
+              <<<grid, kBlock, 0, stream>>>(
+                  dy_ptr, d_ptr, static_cast<int32_t>(cur_b),
+                  static_cast<int32_t>(C_out), p_sub_div, p_sub_shift,
+                  plane_stride);
+          return;
+        }
+        if (cur_b >= 64 && CEIL_DIV(cur_b, 64) <= 65535 &&
+            CEIL_DIV(C_out, 4) <= 65535) {
+          const dim3 grid(static_cast<unsigned int>(CEIL_DIV(cur_b, 64)),
+                          static_cast<unsigned int>(CEIL_DIV(C_out, 4)));
+          WinogradF4x3GradOutputTransform4x4Kernel<T, 64>
+              <<<grid, kBlock, 0, stream>>>(
+                  dy_ptr, d_ptr, static_cast<int32_t>(cur_b),
+                  static_cast<int32_t>(C_out), p_sub_div, p_sub_shift,
+                  plane_stride);
+          return;
+        }
+        if (CEIL_DIV(cur_b, 32) <= 65535 && CEIL_DIV(C_out, 8) <= 65535) {
+          const dim3 grid(static_cast<unsigned int>(CEIL_DIV(cur_b, 32)),
+                          static_cast<unsigned int>(CEIL_DIV(C_out, 8)));
+          WinogradF4x3GradOutputTransform4x4Kernel<T, 32>
+              <<<grid, kBlock, 0, stream>>>(
+                  dy_ptr, d_ptr, static_cast<int32_t>(cur_b),
+                  static_cast<int32_t>(C_out), p_sub_div, p_sub_shift,
+                  plane_stride);
+          return;
+        }
+      }
     }
   }
   WinogradF4x3GradOutputTransformKernel<T>
@@ -2573,6 +3208,74 @@ __global__ void ReduceBatchSum2DVec4FP32Kernel(
   }
 }
 
+inline bool UseReduceBatchSum8x32() {
+  static const bool enabled = []() {
+    const char *env = std::getenv("INFINITRAIN_REDUCE_8X32");
+    if (env != nullptr &&
+        (std::strcmp(env, "0") == 0 || std::strcmp(env, "false") == 0)) {
+      return false;
+    }
+    return true;
+  }();
+  return enabled;
+}
+
+__global__ __launch_bounds__(256) void ReduceBatchSum2DVec4_8x32FP32Kernel(
+    const float *__restrict__ partial, float *__restrict__ out, int32_t N,
+    int64_t W_v) {
+  __shared__ float sx[8][8];
+  __shared__ float sy[8][8];
+  __shared__ float sz[8][8];
+  __shared__ float sw[8][8];
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t tx = tid & 7;
+  const int32_t ty = tid >> 3;
+  const int64_t w_idx = static_cast<int64_t>(blockIdx.x) * 8 + tx;
+  float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  if (w_idx < W_v) {
+    const float4 *src_v = reinterpret_cast<const float4 *>(partial);
+    for (int32_t b = ty; b < N; b += 32) {
+      const float4 v = src_v[static_cast<int64_t>(b) * W_v + w_idx];
+      acc.x += v.x;
+      acc.y += v.y;
+      acc.z += v.z;
+      acc.w += v.w;
+    }
+  }
+  acc.x += __shfl_down_sync(0xffffffffU, acc.x, 16);
+  acc.y += __shfl_down_sync(0xffffffffU, acc.y, 16);
+  acc.z += __shfl_down_sync(0xffffffffU, acc.z, 16);
+  acc.w += __shfl_down_sync(0xffffffffU, acc.w, 16);
+  acc.x += __shfl_down_sync(0xffffffffU, acc.x, 8);
+  acc.y += __shfl_down_sync(0xffffffffU, acc.y, 8);
+  acc.z += __shfl_down_sync(0xffffffffU, acc.z, 8);
+  acc.w += __shfl_down_sync(0xffffffffU, acc.w, 8);
+
+  const int32_t warp = tid >> 5;
+  const int32_t lane = tid & 31;
+  if (lane < 8) {
+    sx[warp][lane] = acc.x;
+    sy[warp][lane] = acc.y;
+    sz[warp][lane] = acc.z;
+    sw[warp][lane] = acc.w;
+  }
+  __syncthreads();
+  if (tid < 8 && w_idx < W_v) {
+    float rx = sx[0][tid];
+    float ry = sy[0][tid];
+    float rz = sz[0][tid];
+    float rw = sw[0][tid];
+#pragma unroll
+    for (int i = 1; i < 8; ++i) {
+      rx += sx[i][tid];
+      ry += sy[i][tid];
+      rz += sz[i][tid];
+      rw += sw[i][tid];
+    }
+    reinterpret_cast<float4 *>(out)[w_idx] = make_float4(rx, ry, rz, rw);
+  }
+}
+
 template <typename TOut>
 inline void LaunchReduceBatchSum(const float *partial, TOut *out, int64_t N,
                                  int64_t W_elems, cudaStream_t stream) {
@@ -2581,6 +3284,12 @@ inline void LaunchReduceBatchSum(const float *partial, TOut *out, int64_t N,
     if (W_elems >= 128 && (W_elems % 4) == 0 && Is16ByteAligned(partial) &&
         Is16ByteAligned(out)) {
       const int64_t W_v = W_elems / 4;
+      if (UseReduceBatchSum8x32() && N >= 32 && W_v <= 65536) {
+        const dim3 grid(static_cast<unsigned int>(CEIL_DIV(W_v, 8)));
+        ReduceBatchSum2DVec4_8x32FP32Kernel<<<grid, 256, 0, stream>>>(
+            partial, out, static_cast<int32_t>(N), W_v);
+        return;
+      }
       if (N >= 16 && W_v <= 65536) {
         const dim3 grid(static_cast<unsigned int>(CEIL_DIV(W_v, 16)));
         ReduceBatchSum2DVec4FP32Kernel<<<grid, dim3(16, 16), 0, stream>>>(
@@ -2737,12 +3446,23 @@ inline bool UseDepthwiseVec() {
   return enabled;
 }
 
+inline bool UseDepthwiseV13() {
+  static const bool enabled = []() {
+    const char *env = std::getenv("INFINITRAIN_DW_V13");
+    if (env != nullptr &&
+        (std::strcmp(env, "0") == 0 || std::strcmp(env, "false") == 0)) {
+      return false;
+    }
+    return true;
+  }();
+  return enabled;
+}
+
 template <int SIDE, typename TIn, typename TOut, bool FlipWeight>
-__global__ void DepthwiseConv2d3x3S1P1Vec8Kernel(const TIn *__restrict__ in_ptr,
-                                                 const TIn *__restrict__ w_ptr,
-                                                 const TIn *__restrict__ b_ptr,
-                                                 TOut *__restrict__ out_ptr,
-                                                 int32_t N, int32_t C) {
+__global__ __launch_bounds__(256) void DepthwiseConv2d3x3S1P1Vec8Kernel(
+    const TIn *__restrict__ in_ptr, const TIn *__restrict__ w_ptr,
+    const TIn *__restrict__ b_ptr, TOut *__restrict__ out_ptr, int32_t N,
+    int32_t C) {
   static_assert(SIDE == 32 || SIDE == 16 || SIDE == 8,
                 "Supported SIDE values are 32, 16, 8");
   constexpr int kSegsPerRow = SIDE / 8;
@@ -2760,6 +3480,19 @@ __global__ void DepthwiseConv2d3x3S1P1Vec8Kernel(const TIn *__restrict__ in_ptr,
   if (c >= C || n_base >= N) {
     return;
   }
+
+  const TIn *w_c = w_ptr + static_cast<int64_t>(c) * 9;
+  const float w0 = common::cuda::Cast<float>(w_c[FlipWeight ? 8 : 0]);
+  const float w1 = common::cuda::Cast<float>(w_c[FlipWeight ? 7 : 1]);
+  const float w2 = common::cuda::Cast<float>(w_c[FlipWeight ? 6 : 2]);
+  const float w3 = common::cuda::Cast<float>(w_c[FlipWeight ? 5 : 3]);
+  const float w4 = common::cuda::Cast<float>(w_c[FlipWeight ? 4 : 4]);
+  const float w5 = common::cuda::Cast<float>(w_c[FlipWeight ? 3 : 5]);
+  const float w6 = common::cuda::Cast<float>(w_c[FlipWeight ? 2 : 6]);
+  const float w7 = common::cuda::Cast<float>(w_c[FlipWeight ? 1 : 7]);
+  const float w8 = common::cuda::Cast<float>(w_c[FlipWeight ? 0 : 8]);
+  const float bias_val =
+      (!FlipWeight && b_ptr) ? common::cuda::Cast<float>(b_ptr[c]) : 0.0f;
 
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int32_t im = tid >> kSegShift;
@@ -2803,7 +3536,16 @@ __global__ void DepthwiseConv2d3x3S1P1Vec8Kernel(const TIn *__restrict__ in_ptr,
 
     const TIn *src =
         in_ptr + (static_cast<int64_t>(n) * C + c) * kHW + row * SIDE + col0;
-    if constexpr (sizeof(TIn) == 2) {
+    if constexpr (std::is_same_v<TIn, __nv_bfloat16>) {
+      const uint4 raw = *reinterpret_cast<const uint4 *>(src);
+      const __nv_bfloat162 *p = reinterpret_cast<const __nv_bfloat162 *>(&raw);
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        const float2 f = __bfloat1622float2(p[k]);
+        smem[im][row + 1][col0 + 1 + k * 2] = f.x;
+        smem[im][row + 1][col0 + 2 + k * 2] = f.y;
+      }
+    } else if constexpr (sizeof(TIn) == 2) {
       using Vec8 = AlignedConvVec<TIn, 8>;
       const Vec8 v = *reinterpret_cast<const Vec8 *>(src);
 #pragma unroll
@@ -2821,24 +3563,15 @@ __global__ void DepthwiseConv2d3x3S1P1Vec8Kernel(const TIn *__restrict__ in_ptr,
       }
     }
   }
-  __syncthreads();
+  if constexpr (SIDE == 32) {
+    __syncthreads();
+  } else {
+    __syncwarp();
+  }
 
   if (n >= N) {
     return;
   }
-
-  const TIn *w_c = w_ptr + static_cast<int64_t>(c) * 9;
-  const float w0 = common::cuda::Cast<float>(w_c[FlipWeight ? 8 : 0]);
-  const float w1 = common::cuda::Cast<float>(w_c[FlipWeight ? 7 : 1]);
-  const float w2 = common::cuda::Cast<float>(w_c[FlipWeight ? 6 : 2]);
-  const float w3 = common::cuda::Cast<float>(w_c[FlipWeight ? 5 : 3]);
-  const float w4 = common::cuda::Cast<float>(w_c[FlipWeight ? 4 : 4]);
-  const float w5 = common::cuda::Cast<float>(w_c[FlipWeight ? 3 : 5]);
-  const float w6 = common::cuda::Cast<float>(w_c[FlipWeight ? 2 : 6]);
-  const float w7 = common::cuda::Cast<float>(w_c[FlipWeight ? 1 : 7]);
-  const float w8 = common::cuda::Cast<float>(w_c[FlipWeight ? 0 : 8]);
-  const float bias_val =
-      (!FlipWeight && b_ptr) ? common::cuda::Cast<float>(b_ptr[c]) : 0.0f;
 
   const float *r0 = &smem[im][row][col0];
   const float *r1 = &smem[im][row + 1][col0];
@@ -2876,7 +3609,15 @@ __global__ void DepthwiseConv2d3x3S1P1Vec8Kernel(const TIn *__restrict__ in_ptr,
 
   TOut *dst =
       out_ptr + (static_cast<int64_t>(n) * C + c) * kHW + row * SIDE + col0;
-  if constexpr (sizeof(TOut) == 2) {
+  if constexpr (std::is_same_v<TOut, __nv_bfloat16>) {
+    __nv_bfloat162 vo[4];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      vo[k] =
+          __float22bfloat162_rn(make_float2(out_f[k * 2], out_f[k * 2 + 1]));
+    }
+    *reinterpret_cast<uint4 *>(dst) = *reinterpret_cast<const uint4 *>(vo);
+  } else if constexpr (sizeof(TOut) == 2) {
     using Vec8 = AlignedConvVec<TOut, 8>;
     Vec8 vo;
 #pragma unroll
@@ -2997,8 +3738,131 @@ __global__ void DepthwiseConv2d3x3S1P1Vec4Kernel4x4(
       out_ptr + (static_cast<int64_t>(n) * C + c) * 16 + row * 4) = vo;
 }
 
+template <typename TIn, typename TOut, bool FlipWeight>
+__global__ __launch_bounds__(256) void DepthwiseConv2d3x3S1P1Reg4x4Kernel(
+    const TIn *__restrict__ in_ptr, const TIn *__restrict__ w_ptr,
+    const TIn *__restrict__ b_ptr, TOut *__restrict__ out_ptr, int32_t N,
+    int32_t C) {
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t lc = tid & 31;
+  const int32_t ln = tid >> 5;
+  const int32_t c = static_cast<int32_t>(blockIdx.x) * 32 + lc;
+  const int32_t n = static_cast<int32_t>(blockIdx.y) * 8 + ln;
+  if (c >= C || n >= N) {
+    return;
+  }
+
+  const TIn *w_c = w_ptr + static_cast<int64_t>(c) * 9;
+  const float w0 = common::cuda::Cast<float>(w_c[FlipWeight ? 8 : 0]);
+  const float w1 = common::cuda::Cast<float>(w_c[FlipWeight ? 7 : 1]);
+  const float w2 = common::cuda::Cast<float>(w_c[FlipWeight ? 6 : 2]);
+  const float w3 = common::cuda::Cast<float>(w_c[FlipWeight ? 5 : 3]);
+  const float w4 = common::cuda::Cast<float>(w_c[FlipWeight ? 4 : 4]);
+  const float w5 = common::cuda::Cast<float>(w_c[FlipWeight ? 3 : 5]);
+  const float w6 = common::cuda::Cast<float>(w_c[FlipWeight ? 2 : 6]);
+  const float w7 = common::cuda::Cast<float>(w_c[FlipWeight ? 1 : 7]);
+  const float w8 = common::cuda::Cast<float>(w_c[FlipWeight ? 0 : 8]);
+  const float bias_val =
+      (!FlipWeight && b_ptr) ? common::cuda::Cast<float>(b_ptr[c]) : 0.0f;
+
+  const int64_t off = (static_cast<int64_t>(n) * C + c) * 16;
+  const TIn *src = in_ptr + off;
+  float x[4][4];
+  if constexpr (std::is_same_v<TIn, __nv_bfloat16>) {
+    const uint4 raw0 = *reinterpret_cast<const uint4 *>(src);
+    const uint4 raw1 = *reinterpret_cast<const uint4 *>(src + 8);
+    const __nv_bfloat162 *p0 = reinterpret_cast<const __nv_bfloat162 *>(&raw0);
+    const __nv_bfloat162 *p1 = reinterpret_cast<const __nv_bfloat162 *>(&raw1);
+    const float2 f00 = __bfloat1622float2(p0[0]);
+    const float2 f01 = __bfloat1622float2(p0[1]);
+    const float2 f10 = __bfloat1622float2(p0[2]);
+    const float2 f11 = __bfloat1622float2(p0[3]);
+    const float2 f20 = __bfloat1622float2(p1[0]);
+    const float2 f21 = __bfloat1622float2(p1[1]);
+    const float2 f30 = __bfloat1622float2(p1[2]);
+    const float2 f31 = __bfloat1622float2(p1[3]);
+    x[0][0] = f00.x;
+    x[0][1] = f00.y;
+    x[0][2] = f01.x;
+    x[0][3] = f01.y;
+    x[1][0] = f10.x;
+    x[1][1] = f10.y;
+    x[1][2] = f11.x;
+    x[1][3] = f11.y;
+    x[2][0] = f20.x;
+    x[2][1] = f20.y;
+    x[2][2] = f21.x;
+    x[2][3] = f21.y;
+    x[3][0] = f30.x;
+    x[3][1] = f30.y;
+    x[3][2] = f31.x;
+    x[3][3] = f31.y;
+  } else {
+    using Vec4 = AlignedConvVec<TIn, 4>;
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+      const Vec4 v = *reinterpret_cast<const Vec4 *>(src + r * 4);
+      x[r][0] = common::cuda::Cast<float>(v.val[0]);
+      x[r][1] = common::cuda::Cast<float>(v.val[1]);
+      x[r][2] = common::cuda::Cast<float>(v.val[2]);
+      x[r][3] = common::cuda::Cast<float>(v.val[3]);
+    }
+  }
+
+  float o[4][4];
+#pragma unroll
+  for (int r = 0; r < 4; ++r) {
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+      float acc = bias_val;
+      if (r > 0) {
+        if (s > 0) acc = fmaf(x[r - 1][s - 1], w0, acc);
+        acc = fmaf(x[r - 1][s], w1, acc);
+        if (s < 3) acc = fmaf(x[r - 1][s + 1], w2, acc);
+      }
+      if (s > 0) acc = fmaf(x[r][s - 1], w3, acc);
+      acc = fmaf(x[r][s], w4, acc);
+      if (s < 3) acc = fmaf(x[r][s + 1], w5, acc);
+      if (r < 3) {
+        if (s > 0) acc = fmaf(x[r + 1][s - 1], w6, acc);
+        acc = fmaf(x[r + 1][s], w7, acc);
+        if (s < 3) acc = fmaf(x[r + 1][s + 1], w8, acc);
+      }
+      o[r][s] = acc;
+    }
+  }
+
+  TOut *dst = out_ptr + off;
+  if constexpr (std::is_same_v<TOut, __nv_bfloat16>) {
+    __nv_bfloat162 v0[4];
+    __nv_bfloat162 v1[4];
+    v0[0] = __float22bfloat162_rn(make_float2(o[0][0], o[0][1]));
+    v0[1] = __float22bfloat162_rn(make_float2(o[0][2], o[0][3]));
+    v0[2] = __float22bfloat162_rn(make_float2(o[1][0], o[1][1]));
+    v0[3] = __float22bfloat162_rn(make_float2(o[1][2], o[1][3]));
+    v1[0] = __float22bfloat162_rn(make_float2(o[2][0], o[2][1]));
+    v1[1] = __float22bfloat162_rn(make_float2(o[2][2], o[2][3]));
+    v1[2] = __float22bfloat162_rn(make_float2(o[3][0], o[3][1]));
+    v1[3] = __float22bfloat162_rn(make_float2(o[3][2], o[3][3]));
+    *reinterpret_cast<uint4 *>(dst) = *reinterpret_cast<const uint4 *>(v0);
+    *reinterpret_cast<uint4 *>(dst + 8) = *reinterpret_cast<const uint4 *>(v1);
+  } else {
+    using Vec4Out = AlignedConvVec<TOut, 4>;
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+      Vec4Out vo;
+      vo.val[0] = common::cuda::Cast<TOut>(o[r][0]);
+      vo.val[1] = common::cuda::Cast<TOut>(o[r][1]);
+      vo.val[2] = common::cuda::Cast<TOut>(o[r][2]);
+      vo.val[3] = common::cuda::Cast<TOut>(o[r][3]);
+      *reinterpret_cast<Vec4Out *>(dst + r * 4) = vo;
+    }
+  }
+}
+
 template <int SIDE, typename TIn, typename TOut>
-__global__ void DepthwiseConv2d3x3S1P1SharedBackwardWeightVec4Kernel(
+__global__
+__launch_bounds__(256) void DepthwiseConv2d3x3S1P1SharedBackwardWeightVec4Kernel(
     const TIn *__restrict__ x_ptr, const TIn *__restrict__ dy_ptr,
     float *__restrict__ partial_ptr, TOut *__restrict__ direct_dw_ptr,
     int32_t N, int32_t C, int32_t blocks_per_c) {
@@ -3008,6 +3872,7 @@ __global__ void DepthwiseConv2d3x3S1P1SharedBackwardWeightVec4Kernel(
   constexpr int kSegsPerRow = SIDE / 4;
   constexpr int kSegsPerImg = SIDE * kSegsPerRow;
   constexpr int kImgsPerIter = 256 / kSegsPerImg;
+  constexpr bool kWarpLocal = (SIDE == 8 || SIDE == 4);
   constexpr int kPadH = SIDE + 2;
   constexpr int kPadW = SIDE + 3;
   constexpr int kHW = SIDE * SIDE;
@@ -3064,7 +3929,11 @@ __global__ void DepthwiseConv2d3x3S1P1SharedBackwardWeightVec4Kernel(
   if (seg == kSegsPerRow - 1) {
     smem[im][row + 1][SIDE + 1] = 0.0f;
   }
-  __syncthreads();
+  if constexpr (kWarpLocal) {
+    __syncwarp();
+  } else {
+    __syncthreads();
+  }
 
   float acc[9] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
   for (int32_t n0 = n_start; n0 < n_end; n0 += kImgsPerIter) {
@@ -3072,16 +3941,49 @@ __global__ void DepthwiseConv2d3x3S1P1SharedBackwardWeightVec4Kernel(
     const bool active = (n < n_end);
     const int64_t off =
         (static_cast<int64_t>(n) * C + c) * kHW + row * SIDE + col0;
+    Vec4 vdy{};
     if (active) {
       const Vec4 vx = *reinterpret_cast<const Vec4 *>(x_ptr + off);
+      vdy = *reinterpret_cast<const Vec4 *>(dy_ptr + off);
+      if constexpr (std::is_same_v<TIn, __nv_bfloat16>) {
+        const __nv_bfloat162 *px =
+            reinterpret_cast<const __nv_bfloat162 *>(&vx);
+        const float2 fx0 = __bfloat1622float2(px[0]);
+        const float2 fx1 = __bfloat1622float2(px[1]);
+        smem[im][row + 1][col0 + 1] = fx0.x;
+        smem[im][row + 1][col0 + 2] = fx0.y;
+        smem[im][row + 1][col0 + 3] = fx1.x;
+        smem[im][row + 1][col0 + 4] = fx1.y;
+      } else {
 #pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        smem[im][row + 1][col0 + 1 + j] = common::cuda::Cast<float>(vx.val[j]);
+        for (int j = 0; j < 4; ++j) {
+          smem[im][row + 1][col0 + 1 + j] =
+              common::cuda::Cast<float>(vx.val[j]);
+        }
       }
     }
-    __syncthreads();
+    if constexpr (kWarpLocal) {
+      __syncwarp();
+    } else {
+      __syncthreads();
+    }
     if (active) {
-      const Vec4 vdy = *reinterpret_cast<const Vec4 *>(dy_ptr + off);
+      float dyf[4];
+      if constexpr (std::is_same_v<TIn, __nv_bfloat16>) {
+        const __nv_bfloat162 *pd =
+            reinterpret_cast<const __nv_bfloat162 *>(&vdy);
+        const float2 fd0 = __bfloat1622float2(pd[0]);
+        const float2 fd1 = __bfloat1622float2(pd[1]);
+        dyf[0] = fd0.x;
+        dyf[1] = fd0.y;
+        dyf[2] = fd1.x;
+        dyf[3] = fd1.y;
+      } else {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          dyf[j] = common::cuda::Cast<float>(vdy.val[j]);
+        }
+      }
       const float *r0 = &smem[im][row][col0];
       const float *r1 = &smem[im][row + 1][col0];
       const float *r2 = &smem[im][row + 2][col0];
@@ -3093,7 +3995,7 @@ __global__ void DepthwiseConv2d3x3S1P1SharedBackwardWeightVec4Kernel(
       float c1 = r2[1];
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
-        const float dy = common::cuda::Cast<float>(vdy.val[j]);
+        const float dy = dyf[j];
         const float a2 = r0[j + 2];
         const float b2 = r1[j + 2];
         const float c2 = r2[j + 2];
@@ -3114,7 +4016,13 @@ __global__ void DepthwiseConv2d3x3S1P1SharedBackwardWeightVec4Kernel(
         c1 = c2;
       }
     }
-    __syncthreads();
+    if (n0 + kImgsPerIter < n_end) {
+      if constexpr (kWarpLocal) {
+        __syncwarp();
+      } else {
+        __syncthreads();
+      }
+    }
   }
 
   const int lane = tid & 31;
@@ -3149,7 +4057,8 @@ __global__ void DepthwiseConv2d3x3S1P1SharedBackwardWeightVec4Kernel(
 }
 
 template <int SIDE, typename TIn, typename TOut>
-__global__ void DepthwiseConv2d3x3S1P1SharedBackwardWeightVec8Kernel(
+__global__
+__launch_bounds__(256) void DepthwiseConv2d3x3S1P1SharedBackwardWeightVec8Kernel(
     const TIn *__restrict__ x_ptr, const TIn *__restrict__ dy_ptr,
     float *__restrict__ partial_ptr, TOut *__restrict__ direct_dw_ptr,
     int32_t N, int32_t C, int32_t blocks_per_c) {
@@ -3159,6 +4068,7 @@ __global__ void DepthwiseConv2d3x3S1P1SharedBackwardWeightVec8Kernel(
   constexpr int kSegsPerRow = SIDE / 8;
   constexpr int kSegsPerImg = SIDE * kSegsPerRow;
   constexpr int kImgsPerIter = 256 / kSegsPerImg;
+  constexpr bool kWarpLocal = (SIDE == 16 || SIDE == 8);
   constexpr int kPadH = SIDE + 2;
   constexpr int kPadW = SIDE + 3;
   constexpr int kHW = SIDE * SIDE;
@@ -3212,7 +4122,11 @@ __global__ void DepthwiseConv2d3x3S1P1SharedBackwardWeightVec8Kernel(
   if (seg == kSegsPerRow - 1) {
     smem[im][row + 1][SIDE + 1] = 0.0f;
   }
-  __syncthreads();
+  if constexpr (kWarpLocal) {
+    __syncwarp();
+  } else {
+    __syncthreads();
+  }
 
   float acc[9] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
   for (int32_t n0 = n_start; n0 < n_end; n0 += kImgsPerIter) {
@@ -3220,16 +4134,49 @@ __global__ void DepthwiseConv2d3x3S1P1SharedBackwardWeightVec8Kernel(
     const bool active = (n < n_end);
     const int64_t off =
         (static_cast<int64_t>(n) * C + c) * kHW + row * SIDE + col0;
+    Vec8 vdy{};
     if (active) {
       const Vec8 vx = *reinterpret_cast<const Vec8 *>(x_ptr + off);
+      vdy = *reinterpret_cast<const Vec8 *>(dy_ptr + off);
+      if constexpr (std::is_same_v<TIn, __nv_bfloat16>) {
+        const __nv_bfloat162 *px =
+            reinterpret_cast<const __nv_bfloat162 *>(&vx);
 #pragma unroll
-      for (int j = 0; j < 8; ++j) {
-        smem[im][row + 1][col0 + 1 + j] = common::cuda::Cast<float>(vx.val[j]);
+        for (int k = 0; k < 4; ++k) {
+          const float2 f = __bfloat1622float2(px[k]);
+          smem[im][row + 1][col0 + 1 + k * 2] = f.x;
+          smem[im][row + 1][col0 + 2 + k * 2] = f.y;
+        }
+      } else {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          smem[im][row + 1][col0 + 1 + j] =
+              common::cuda::Cast<float>(vx.val[j]);
+        }
       }
     }
-    __syncthreads();
+    if constexpr (kWarpLocal) {
+      __syncwarp();
+    } else {
+      __syncthreads();
+    }
     if (active) {
-      const Vec8 vdy = *reinterpret_cast<const Vec8 *>(dy_ptr + off);
+      float dyf[8];
+      if constexpr (std::is_same_v<TIn, __nv_bfloat16>) {
+        const __nv_bfloat162 *pd =
+            reinterpret_cast<const __nv_bfloat162 *>(&vdy);
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+          const float2 f = __bfloat1622float2(pd[k]);
+          dyf[k * 2] = f.x;
+          dyf[k * 2 + 1] = f.y;
+        }
+      } else {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          dyf[j] = common::cuda::Cast<float>(vdy.val[j]);
+        }
+      }
       const float *r0 = &smem[im][row][col0];
       const float *r1 = &smem[im][row + 1][col0];
       const float *r2 = &smem[im][row + 2][col0];
@@ -3241,7 +4188,7 @@ __global__ void DepthwiseConv2d3x3S1P1SharedBackwardWeightVec8Kernel(
       float c1 = r2[1];
 #pragma unroll
       for (int j = 0; j < 8; ++j) {
-        const float dy = common::cuda::Cast<float>(vdy.val[j]);
+        const float dy = dyf[j];
         const float a2 = r0[j + 2];
         const float b2 = r1[j + 2];
         const float c2 = r2[j + 2];
@@ -3262,7 +4209,13 @@ __global__ void DepthwiseConv2d3x3S1P1SharedBackwardWeightVec8Kernel(
         c1 = c2;
       }
     }
-    __syncthreads();
+    if (n0 + kImgsPerIter < n_end) {
+      if constexpr (kWarpLocal) {
+        __syncwarp();
+      } else {
+        __syncthreads();
+      }
+    }
   }
 
   const int lane = tid & 31;
@@ -3286,6 +4239,156 @@ __global__ void DepthwiseConv2d3x3S1P1SharedBackwardWeightVec8Kernel(
     for (int w = 0; w < 8; ++w) {
       sum += warp_sums[w][tid];
     }
+    if (blocks_per_c == 1) {
+      direct_dw_ptr[static_cast<int64_t>(c) * 9 + tid] =
+          common::cuda::Cast<TOut>(sum);
+    } else {
+      partial_ptr[(static_cast<int64_t>(c) * blocks_per_c + bc) * 9 + tid] =
+          sum;
+    }
+  }
+}
+
+template <typename TIn, typename TOut>
+__global__
+__launch_bounds__(128) void DepthwiseConv2d3x3S1P1RegBackwardWeight4x4Kernel(
+    const TIn *__restrict__ x_ptr, const TIn *__restrict__ dy_ptr,
+    float *__restrict__ partial_ptr, TOut *__restrict__ direct_dw_ptr,
+    int32_t N, int32_t C, int32_t blocks_per_c) {
+  __shared__ float warp_sums[4][9];
+  const int32_t c = static_cast<int32_t>(blockIdx.x);
+  const int32_t bc = static_cast<int32_t>(blockIdx.y);
+  if (c >= C || bc >= blocks_per_c) {
+    return;
+  }
+
+  const int32_t n_start = (N * bc) / blocks_per_c;
+  const int32_t n_end = (N * (bc + 1)) / blocks_per_c;
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+
+  float acc[9] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+  for (int32_t n = n_start + tid; n < n_end; n += 128) {
+    const int64_t off = (static_cast<int64_t>(n) * C + c) * 16;
+    float x[4][4];
+    float dy[4][4];
+    if constexpr (std::is_same_v<TIn, __nv_bfloat16>) {
+      const uint4 rx0 = *reinterpret_cast<const uint4 *>(x_ptr + off);
+      const uint4 rx1 = *reinterpret_cast<const uint4 *>(x_ptr + off + 8);
+      const uint4 rd0 = *reinterpret_cast<const uint4 *>(dy_ptr + off);
+      const uint4 rd1 = *reinterpret_cast<const uint4 *>(dy_ptr + off + 8);
+      const __nv_bfloat162 *px0 =
+          reinterpret_cast<const __nv_bfloat162 *>(&rx0);
+      const __nv_bfloat162 *px1 =
+          reinterpret_cast<const __nv_bfloat162 *>(&rx1);
+      const __nv_bfloat162 *pd0 =
+          reinterpret_cast<const __nv_bfloat162 *>(&rd0);
+      const __nv_bfloat162 *pd1 =
+          reinterpret_cast<const __nv_bfloat162 *>(&rd1);
+      const float2 fx00 = __bfloat1622float2(px0[0]);
+      const float2 fx01 = __bfloat1622float2(px0[1]);
+      const float2 fx10 = __bfloat1622float2(px0[2]);
+      const float2 fx11 = __bfloat1622float2(px0[3]);
+      const float2 fx20 = __bfloat1622float2(px1[0]);
+      const float2 fx21 = __bfloat1622float2(px1[1]);
+      const float2 fx30 = __bfloat1622float2(px1[2]);
+      const float2 fx31 = __bfloat1622float2(px1[3]);
+      x[0][0] = fx00.x;
+      x[0][1] = fx00.y;
+      x[0][2] = fx01.x;
+      x[0][3] = fx01.y;
+      x[1][0] = fx10.x;
+      x[1][1] = fx10.y;
+      x[1][2] = fx11.x;
+      x[1][3] = fx11.y;
+      x[2][0] = fx20.x;
+      x[2][1] = fx20.y;
+      x[2][2] = fx21.x;
+      x[2][3] = fx21.y;
+      x[3][0] = fx30.x;
+      x[3][1] = fx30.y;
+      x[3][2] = fx31.x;
+      x[3][3] = fx31.y;
+      const float2 fd00 = __bfloat1622float2(pd0[0]);
+      const float2 fd01 = __bfloat1622float2(pd0[1]);
+      const float2 fd10 = __bfloat1622float2(pd0[2]);
+      const float2 fd11 = __bfloat1622float2(pd0[3]);
+      const float2 fd20 = __bfloat1622float2(pd1[0]);
+      const float2 fd21 = __bfloat1622float2(pd1[1]);
+      const float2 fd30 = __bfloat1622float2(pd1[2]);
+      const float2 fd31 = __bfloat1622float2(pd1[3]);
+      dy[0][0] = fd00.x;
+      dy[0][1] = fd00.y;
+      dy[0][2] = fd01.x;
+      dy[0][3] = fd01.y;
+      dy[1][0] = fd10.x;
+      dy[1][1] = fd10.y;
+      dy[1][2] = fd11.x;
+      dy[1][3] = fd11.y;
+      dy[2][0] = fd20.x;
+      dy[2][1] = fd20.y;
+      dy[2][2] = fd21.x;
+      dy[2][3] = fd21.y;
+      dy[3][0] = fd30.x;
+      dy[3][1] = fd30.y;
+      dy[3][2] = fd31.x;
+      dy[3][3] = fd31.y;
+    } else {
+      using Vec4 = AlignedConvVec<TIn, 4>;
+#pragma unroll
+      for (int r = 0; r < 4; ++r) {
+        const Vec4 vx = *reinterpret_cast<const Vec4 *>(x_ptr + off + r * 4);
+        const Vec4 vd = *reinterpret_cast<const Vec4 *>(dy_ptr + off + r * 4);
+        x[r][0] = common::cuda::Cast<float>(vx.val[0]);
+        x[r][1] = common::cuda::Cast<float>(vx.val[1]);
+        x[r][2] = common::cuda::Cast<float>(vx.val[2]);
+        x[r][3] = common::cuda::Cast<float>(vx.val[3]);
+        dy[r][0] = common::cuda::Cast<float>(vd.val[0]);
+        dy[r][1] = common::cuda::Cast<float>(vd.val[1]);
+        dy[r][2] = common::cuda::Cast<float>(vd.val[2]);
+        dy[r][3] = common::cuda::Cast<float>(vd.val[3]);
+      }
+    }
+
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+#pragma unroll
+      for (int s = 0; s < 4; ++s) {
+        const float d = dy[r][s];
+        if (r > 0) {
+          if (s > 0) acc[0] = fmaf(d, x[r - 1][s - 1], acc[0]);
+          acc[1] = fmaf(d, x[r - 1][s], acc[1]);
+          if (s < 3) acc[2] = fmaf(d, x[r - 1][s + 1], acc[2]);
+        }
+        if (s > 0) acc[3] = fmaf(d, x[r][s - 1], acc[3]);
+        acc[4] = fmaf(d, x[r][s], acc[4]);
+        if (s < 3) acc[5] = fmaf(d, x[r][s + 1], acc[5]);
+        if (r < 3) {
+          if (s > 0) acc[6] = fmaf(d, x[r + 1][s - 1], acc[6]);
+          acc[7] = fmaf(d, x[r + 1][s], acc[7]);
+          if (s < 3) acc[8] = fmaf(d, x[r + 1][s + 1], acc[8]);
+        }
+      }
+    }
+  }
+
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+#pragma unroll
+  for (int k = 0; k < 9; ++k) {
+    float v = acc[k];
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      v += __shfl_down_sync(0xffffffffU, v, offset);
+    }
+    if (lane == 0) {
+      warp_sums[warp][k] = v;
+    }
+  }
+  __syncthreads();
+
+  if (tid < 9) {
+    const float sum = warp_sums[0][tid] + warp_sums[1][tid] +
+                      warp_sums[2][tid] + warp_sums[3][tid];
     if (blocks_per_c == 1) {
       direct_dw_ptr[static_cast<int64_t>(c) * 9 + tid] =
           common::cuda::Cast<TOut>(sum);
@@ -3709,6 +4812,154 @@ __global__ void DepthwiseConv2d3x3S2P1SharedForwardKernel(
   }
 }
 
+template <int SIDE_IN, typename T>
+__global__
+__launch_bounds__(256) void DepthwiseConv2d3x3S2P1SharedForwardVecKernel(
+    const T *__restrict__ x_ptr, const T *__restrict__ w_ptr,
+    const T *__restrict__ b_ptr, T *__restrict__ y_ptr, int32_t N, int32_t C) {
+  static_assert(SIDE_IN == 32 || SIDE_IN == 16 || SIDE_IN == 8,
+                "Supported SIDE_IN values are 32, 16, 8");
+  constexpr int kSideOut = SIDE_IN / 2;
+  constexpr int kHWIn = SIDE_IN * SIDE_IN;
+  constexpr int kHWOut = kSideOut * kSideOut;
+  constexpr int kSegsPerRow = kSideOut / 4;
+  constexpr int kSegsPerImg = kSideOut * kSegsPerRow;
+  constexpr int kImgsPerBlk = 256 / kSegsPerImg;
+  constexpr int kPadH = SIDE_IN + 2;
+  constexpr int kPadW = SIDE_IN + 3;
+  constexpr int kLoadVec = 16 / sizeof(T);
+  constexpr int kLoadVecsPerRow = SIDE_IN / kLoadVec;
+  constexpr int kLoadVecsPerImg = kHWIn / kLoadVec;
+  constexpr int kLoadIters = (kImgsPerBlk * kLoadVecsPerImg) / 256;
+  using VecLoad = AlignedConvVec<T, kLoadVec>;
+  using VecOut = AlignedConvVec<T, 4>;
+
+  __shared__ float smem[kImgsPerBlk][kPadH][kPadW];
+
+  const int32_t c = static_cast<int32_t>(blockIdx.x);
+  const int32_t n_base = static_cast<int32_t>(blockIdx.y) * kImgsPerBlk;
+  if (c >= C || n_base >= N) {
+    return;
+  }
+
+  const T *w_c = w_ptr + static_cast<int64_t>(c) * 9;
+  const float w0 = common::cuda::Cast<float>(w_c[0]);
+  const float w1 = common::cuda::Cast<float>(w_c[1]);
+  const float w2 = common::cuda::Cast<float>(w_c[2]);
+  const float w3 = common::cuda::Cast<float>(w_c[3]);
+  const float w4 = common::cuda::Cast<float>(w_c[4]);
+  const float w5 = common::cuda::Cast<float>(w_c[5]);
+  const float w6 = common::cuda::Cast<float>(w_c[6]);
+  const float w7 = common::cuda::Cast<float>(w_c[7]);
+  const float w8 = common::cuda::Cast<float>(w_c[8]);
+  const float bias_val = b_ptr ? common::cuda::Cast<float>(b_ptr[c]) : 0.0f;
+
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  constexpr int kBorderTB = kImgsPerBlk * kPadH;
+  for (int32_t i = tid; i < kBorderTB; i += 256) {
+    const int32_t im = i / kPadH;
+    const int32_t col = i - im * kPadH;
+    smem[im][0][col] = 0.0f;
+    smem[im][kPadH - 1][col] = 0.0f;
+  }
+  constexpr int kBorderLR = kImgsPerBlk * SIDE_IN;
+  for (int32_t i = tid; i < kBorderLR; i += 256) {
+    const int32_t im = i / SIDE_IN;
+    const int32_t row = (i - im * SIDE_IN) + 1;
+    smem[im][row][0] = 0.0f;
+    smem[im][row][SIDE_IN + 1] = 0.0f;
+  }
+
+#pragma unroll
+  for (int r = 0; r < kLoadIters; ++r) {
+    const int32_t vec_id = tid + r * 256;
+    const int32_t im = vec_id / kLoadVecsPerImg;
+    const int32_t rem = vec_id & (kLoadVecsPerImg - 1);
+    const int32_t y = rem / kLoadVecsPerRow;
+    const int32_t x0 = (rem & (kLoadVecsPerRow - 1)) * kLoadVec;
+    const int32_t n = n_base + im;
+    if (n < N) {
+      const T *src =
+          x_ptr + (static_cast<int64_t>(n) * C + c) * kHWIn + y * SIDE_IN + x0;
+      if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+        const uint4 raw = *reinterpret_cast<const uint4 *>(src);
+        const __nv_bfloat162 *p =
+            reinterpret_cast<const __nv_bfloat162 *>(&raw);
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+          const float2 f = __bfloat1622float2(p[k]);
+          smem[im][y + 1][x0 + 1 + k * 2] = f.x;
+          smem[im][y + 1][x0 + 2 + k * 2] = f.y;
+        }
+      } else {
+        const VecLoad vx = *reinterpret_cast<const VecLoad *>(src);
+#pragma unroll
+        for (int k = 0; k < kLoadVec; ++k) {
+          smem[im][y + 1][x0 + 1 + k] = common::cuda::Cast<float>(vx.val[k]);
+        }
+      }
+    }
+  }
+  __syncthreads();
+
+  const int32_t out_im = tid / kSegsPerImg;
+  const int32_t n = n_base + out_im;
+  if (n >= N) {
+    return;
+  }
+  const int32_t out_rem = tid & (kSegsPerImg - 1);
+  const int32_t oh = out_rem / kSegsPerRow;
+  const int32_t seg = out_rem & (kSegsPerRow - 1);
+  const int32_t ow0 = seg * 4;
+
+  const float *r0 = &smem[out_im][oh * 2][ow0 * 2];
+  const float *r1 = &smem[out_im][oh * 2 + 1][ow0 * 2];
+  const float *r2 = &smem[out_im][oh * 2 + 2][ow0 * 2];
+  float a0 = r0[0];
+  float b0 = r1[0];
+  float c0 = r2[0];
+  float out_f[4];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const float a1 = r0[j * 2 + 1];
+    const float a2 = r0[j * 2 + 2];
+    const float b1 = r1[j * 2 + 1];
+    const float b2 = r1[j * 2 + 2];
+    const float c1 = r2[j * 2 + 1];
+    const float c2 = r2[j * 2 + 2];
+    float acc = bias_val;
+    acc = fmaf(a0, w0, acc);
+    acc = fmaf(a1, w1, acc);
+    acc = fmaf(a2, w2, acc);
+    acc = fmaf(b0, w3, acc);
+    acc = fmaf(b1, w4, acc);
+    acc = fmaf(b2, w5, acc);
+    acc = fmaf(c0, w6, acc);
+    acc = fmaf(c1, w7, acc);
+    acc = fmaf(c2, w8, acc);
+    out_f[j] = acc;
+    a0 = a2;
+    b0 = b2;
+    c0 = c2;
+  }
+
+  T *dst =
+      y_ptr + (static_cast<int64_t>(n) * C + c) * kHWOut + oh * kSideOut + ow0;
+  if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+    __nv_bfloat162 vo[2];
+    vo[0] = __float22bfloat162_rn(make_float2(out_f[0], out_f[1]));
+    vo[1] = __float22bfloat162_rn(make_float2(out_f[2], out_f[3]));
+    *reinterpret_cast<uint2 *>(dst) = *reinterpret_cast<const uint2 *>(vo);
+  } else {
+    VecOut vo;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      vo.val[j] = common::cuda::Cast<T>(out_f[j]);
+    }
+    *reinterpret_cast<VecOut *>(dst) = vo;
+  }
+}
+
 template <int SIDE_IN, typename TIn, typename TOut>
 __global__ void DepthwiseConv2d3x3S2P1SharedBackwardWeightKernel(
     const TIn *__restrict__ x_ptr, const TIn *__restrict__ dy_ptr,
@@ -3876,7 +5127,8 @@ __global__ void DepthwiseConv2d3x3S2P1SharedBackwardWeightKernel(
 }
 
 template <int SIDE_IN, typename TIn, typename TOut>
-__global__ void DepthwiseConv2d3x3S2P1SharedBackwardWeightVecKernel(
+__global__
+__launch_bounds__(256) void DepthwiseConv2d3x3S2P1SharedBackwardWeightVecKernel(
     const TIn *__restrict__ x_ptr, const TIn *__restrict__ dy_ptr,
     float *__restrict__ partial_ptr, TOut *__restrict__ direct_dw_ptr,
     int32_t N, int32_t C, int32_t blocks_per_c) {
@@ -3946,20 +5198,51 @@ __global__ void DepthwiseConv2d3x3S2P1SharedBackwardWeightVecKernel(
       if (n < n_end) {
         const TIn *src = x_ptr + (static_cast<int64_t>(n) * C + c) * kHWIn +
                          y * SIDE_IN + x0;
-        const VecLoad vx = *reinterpret_cast<const VecLoad *>(src);
+        if constexpr (std::is_same_v<TIn, __nv_bfloat16>) {
+          const uint4 raw = *reinterpret_cast<const uint4 *>(src);
+          const __nv_bfloat162 *p =
+              reinterpret_cast<const __nv_bfloat162 *>(&raw);
 #pragma unroll
-        for (int k = 0; k < kLoadVec; ++k) {
-          smem[im][y + 1][x0 + 1 + k] = common::cuda::Cast<float>(vx.val[k]);
+          for (int k = 0; k < 4; ++k) {
+            const float2 f = __bfloat1622float2(p[k]);
+            smem[im][y + 1][x0 + 1 + k * 2] = f.x;
+            smem[im][y + 1][x0 + 2 + k * 2] = f.y;
+          }
+        } else {
+          const VecLoad vx = *reinterpret_cast<const VecLoad *>(src);
+#pragma unroll
+          for (int k = 0; k < kLoadVec; ++k) {
+            smem[im][y + 1][x0 + 1 + k] = common::cuda::Cast<float>(vx.val[k]);
+          }
         }
       }
     }
-    __syncthreads();
-
     const int32_t n = n0 + out_im;
+    VecDy vdy{};
     if (n < n_end) {
-      const VecDy vdy = *reinterpret_cast<const VecDy *>(
+      vdy = *reinterpret_cast<const VecDy *>(
           dy_ptr + (static_cast<int64_t>(n) * C + c) * kHWOut + oh * kSideOut +
           ow0);
+    }
+    __syncthreads();
+
+    if (n < n_end) {
+      float dyf[4];
+      if constexpr (std::is_same_v<TIn, __nv_bfloat16>) {
+        const __nv_bfloat162 *pd =
+            reinterpret_cast<const __nv_bfloat162 *>(&vdy);
+        const float2 f0 = __bfloat1622float2(pd[0]);
+        const float2 f1 = __bfloat1622float2(pd[1]);
+        dyf[0] = f0.x;
+        dyf[1] = f0.y;
+        dyf[2] = f1.x;
+        dyf[3] = f1.y;
+      } else {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          dyf[j] = common::cuda::Cast<float>(vdy.val[j]);
+        }
+      }
       const float *r0 = &smem[out_im][oh * 2][ow0 * 2];
       const float *r1 = &smem[out_im][oh * 2 + 1][ow0 * 2];
       const float *r2 = &smem[out_im][oh * 2 + 2][ow0 * 2];
@@ -3968,7 +5251,7 @@ __global__ void DepthwiseConv2d3x3S2P1SharedBackwardWeightVecKernel(
       float c0 = r2[0];
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
-        const float dy = common::cuda::Cast<float>(vdy.val[j]);
+        const float dy = dyf[j];
         const float a1 = r0[j * 2 + 1];
         const float a2 = r0[j * 2 + 2];
         const float b1 = r1[j * 2 + 1];
@@ -3989,7 +5272,9 @@ __global__ void DepthwiseConv2d3x3S2P1SharedBackwardWeightVecKernel(
         c0 = c2;
       }
     }
-    __syncthreads();
+    if (n0 + kImgsPerIter < n_end) {
+      __syncthreads();
+    }
   }
 
   const int lane = tid & 31;
@@ -4406,10 +5691,115 @@ __global__ void PermuteBCHWtoCBHWKernel(const T *__restrict__ src,
   }
 }
 
+inline bool UsePermuteTiled() {
+  static const bool enabled = []() {
+    const char *env = std::getenv("INFINITRAIN_PERMUTE_TILED");
+    if (env != nullptr &&
+        (std::strcmp(env, "0") == 0 || std::strcmp(env, "false") == 0)) {
+      return false;
+    }
+    return true;
+  }();
+  return enabled;
+}
+
+template <typename T, int VecSize, int HW_V, int TILE, bool ToCBHW>
+__global__ __launch_bounds__(256) void PermuteTiledVecKernel(
+    const T *__restrict__ src, const T *__restrict__ bias_ptr,
+    T *__restrict__ dst, int32_t B, int32_t C) {
+  static_assert((HW_V & (HW_V - 1)) == 0 && (TILE & (TILE - 1)) == 0,
+                "HW_V and TILE must be powers of 2");
+  using VecT = AlignedConvVec<T, VecSize>;
+  constexpr int kTotal = TILE * TILE * HW_V;
+  constexpr int kIters = kTotal / 256;
+  constexpr int kHwShift = (HW_V == 2) ? 1 : (HW_V == 4 ? 2 : 3);
+  constexpr int kTileShift = (TILE == 16) ? 4 : 3;
+  __shared__ VecT smem[TILE][TILE + 1][HW_V];
+
+  const int32_t b0 = static_cast<int32_t>(blockIdx.x) * TILE;
+  const int32_t c0 = static_cast<int32_t>(blockIdx.y) * TILE;
+  if (b0 >= B || c0 >= C) {
+    return;
+  }
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const VecT *src_v = reinterpret_cast<const VecT *>(src);
+  VecT *dst_v = reinterpret_cast<VecT *>(dst);
+
+  if constexpr (ToCBHW) {
+#pragma unroll
+    for (int it = 0; it < kIters; ++it) {
+      const int32_t idx = tid + it * 256;
+      const int32_t lhw = idx & (HW_V - 1);
+      const int32_t t_idx = idx >> kHwShift;
+      const int32_t lc = t_idx & (TILE - 1);
+      const int32_t lb = t_idx >> kTileShift;
+      const int32_t b = b0 + lb;
+      const int32_t c = c0 + lc;
+      if (b < B && c < C) {
+        smem[lb][lc][lhw] =
+            src_v[(static_cast<int64_t>(b) * C + c) * HW_V + lhw];
+      }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int it = 0; it < kIters; ++it) {
+      const int32_t idx = tid + it * 256;
+      const int32_t lhw = idx & (HW_V - 1);
+      const int32_t t_idx = idx >> kHwShift;
+      const int32_t lb = t_idx & (TILE - 1);
+      const int32_t lc = t_idx >> kTileShift;
+      const int32_t b = b0 + lb;
+      const int32_t c = c0 + lc;
+      if (b < B && c < C) {
+        dst_v[(static_cast<int64_t>(c) * B + b) * HW_V + lhw] =
+            smem[lb][lc][lhw];
+      }
+    }
+  } else {
+#pragma unroll
+    for (int it = 0; it < kIters; ++it) {
+      const int32_t idx = tid + it * 256;
+      const int32_t lhw = idx & (HW_V - 1);
+      const int32_t t_idx = idx >> kHwShift;
+      const int32_t lb = t_idx & (TILE - 1);
+      const int32_t lc = t_idx >> kTileShift;
+      const int32_t b = b0 + lb;
+      const int32_t c = c0 + lc;
+      if (b < B && c < C) {
+        smem[lc][lb][lhw] =
+            src_v[(static_cast<int64_t>(c) * B + b) * HW_V + lhw];
+      }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int it = 0; it < kIters; ++it) {
+      const int32_t idx = tid + it * 256;
+      const int32_t lhw = idx & (HW_V - 1);
+      const int32_t t_idx = idx >> kHwShift;
+      const int32_t lc = t_idx & (TILE - 1);
+      const int32_t lb = t_idx >> kTileShift;
+      const int32_t b = b0 + lb;
+      const int32_t c = c0 + lc;
+      if (b < B && c < C) {
+        VecT v = smem[lc][lb][lhw];
+        if (bias_ptr != nullptr) {
+          const float b_val = common::cuda::Cast<float>(bias_ptr[c]);
+#pragma unroll
+          for (int i = 0; i < VecSize; ++i) {
+            v.val[i] = common::cuda::Cast<T>(
+                common::cuda::Cast<float>(v.val[i]) + b_val);
+          }
+        }
+        dst_v[(static_cast<int64_t>(b) * C + c) * HW_V + lhw] = v;
+      }
+    }
+  }
+}
+
 template <typename T, int VecSize>
-__global__ void PermuteBCHWtoCBHWVecKernel(const T *__restrict__ src,
-                                           T *__restrict__ dst, int32_t B,
-                                           int32_t C, FastDivMod hw_v_div) {
+__global__ __launch_bounds__(256) void PermuteBCHWtoCBHWVecKernel(
+    const T *__restrict__ src, T *__restrict__ dst, int32_t B, int32_t C,
+    FastDivMod hw_v_div, int32_t hw_v_shift) {
   using VecT = AlignedConvVec<T, VecSize>;
   const int32_t HW_v = hw_v_div.d;
   const int32_t M_v = B * HW_v;
@@ -4423,7 +5813,12 @@ __global__ void PermuteBCHWtoCBHWVecKernel(const T *__restrict__ src,
     VecT *dst_c = dst_v + static_cast<int64_t>(c) * M_v;
     for (int32_t col = col0; col < M_v; col += col_stride) {
       int32_t b, hw_v;
-      hw_v_div.DivMod(col, b, hw_v);
+      if (hw_v_shift >= 0) {
+        b = col >> hw_v_shift;
+        hw_v = col & ((1 << hw_v_shift) - 1);
+      } else {
+        hw_v_div.DivMod(col, b, hw_v);
+      }
       dst_c[col] = src_v[(static_cast<int64_t>(b) * C + c) * HW_v + hw_v];
     }
   }
@@ -4459,10 +5854,10 @@ __global__ void PermuteCBHWtoBCHWKernel(const T *__restrict__ src,
 }
 
 template <typename T, int VecSize>
-__global__ void PermuteCBHWtoBCHWVecKernel(const T *__restrict__ src,
-                                           const T *__restrict__ bias_ptr,
-                                           T *__restrict__ dst, int32_t B,
-                                           int32_t C, FastDivMod hw_v_div) {
+__global__ __launch_bounds__(256) void PermuteCBHWtoBCHWVecKernel(
+    const T *__restrict__ src, const T *__restrict__ bias_ptr,
+    T *__restrict__ dst, int32_t B, int32_t C, FastDivMod hw_v_div,
+    int32_t hw_v_shift) {
   using VecT = AlignedConvVec<T, VecSize>;
   const int32_t HW_v = hw_v_div.d;
   const int32_t M_v = B * HW_v;
@@ -4478,7 +5873,12 @@ __global__ void PermuteCBHWtoBCHWVecKernel(const T *__restrict__ src,
         bias_ptr ? common::cuda::Cast<float>(bias_ptr[c]) : 0.0f;
     for (int32_t col = col0; col < M_v; col += col_stride) {
       int32_t b, hw_v;
-      hw_v_div.DivMod(col, b, hw_v);
+      if (hw_v_shift >= 0) {
+        b = col >> hw_v_shift;
+        hw_v = col & ((1 << hw_v_shift) - 1);
+      } else {
+        hw_v_div.DivMod(col, b, hw_v);
+      }
       VecT v = src_c[col];
       if (bias_ptr) {
 #pragma unroll
@@ -4499,11 +5899,42 @@ inline void LaunchPermuteBCHWtoCBHW(const T *src, T *dst, int64_t B, int64_t C,
   constexpr int kVec = kConvVecSize<T>;
   if ((HW % kVec) == 0 && Is16ByteAligned(src) && Is16ByteAligned(dst)) {
     const int64_t HW_v = HW / kVec;
+    if constexpr (!std::is_same_v<T, double>) {
+      if (UsePermuteTiled() && B >= 16 && C >= 16) {
+        if (HW_v == 2 && CEIL_DIV(B, 16) <= 65535 && CEIL_DIV(C, 16) <= 65535) {
+          const dim3 grid(static_cast<unsigned int>(CEIL_DIV(B, 16)),
+                          static_cast<unsigned int>(CEIL_DIV(C, 16)));
+          PermuteTiledVecKernel<T, kVec, 2, 16, true>
+              <<<grid, kBlock, 0, stream>>>(
+                  src, static_cast<const T *>(nullptr), dst,
+                  static_cast<int32_t>(B), static_cast<int32_t>(C));
+          return;
+        }
+        if (HW_v == 4 && CEIL_DIV(B, 8) <= 65535 && CEIL_DIV(C, 8) <= 65535) {
+          const dim3 grid(static_cast<unsigned int>(CEIL_DIV(B, 8)),
+                          static_cast<unsigned int>(CEIL_DIV(C, 8)));
+          PermuteTiledVecKernel<T, kVec, 4, 8, true>
+              <<<grid, kBlock, 0, stream>>>(
+                  src, static_cast<const T *>(nullptr), dst,
+                  static_cast<int32_t>(B), static_cast<int32_t>(C));
+          return;
+        }
+        if (HW_v == 8 && CEIL_DIV(B, 8) <= 65535 && CEIL_DIV(C, 8) <= 65535) {
+          const dim3 grid(static_cast<unsigned int>(CEIL_DIV(B, 8)),
+                          static_cast<unsigned int>(CEIL_DIV(C, 8)));
+          PermuteTiledVecKernel<T, kVec, 8, 8, true>
+              <<<grid, kBlock, 0, stream>>>(
+                  src, static_cast<const T *>(nullptr), dst,
+                  static_cast<int32_t>(B), static_cast<int32_t>(C));
+          return;
+        }
+      }
+    }
     const FastDivMod hw_v_div(HW_v);
     PermuteBCHWtoCBHWVecKernel<T, kVec>
         <<<Make2DGrid(B * HW_v, C, kBlock), kBlock, 0, stream>>>(
             src, dst, static_cast<int32_t>(B), static_cast<int32_t>(C),
-            hw_v_div);
+            hw_v_div, ExactLog2OrNeg1(HW_v));
   } else {
     const FastDivMod hw_div(HW);
     PermuteBCHWtoCBHWKernel<T>
@@ -4520,11 +5951,42 @@ inline void LaunchPermuteCBHWtoBCHW(const T *src, const T *bias, T *dst,
   constexpr int kVec = kConvVecSize<T>;
   if ((HW % kVec) == 0 && Is16ByteAligned(src) && Is16ByteAligned(dst)) {
     const int64_t HW_v = HW / kVec;
+    if constexpr (!std::is_same_v<T, double>) {
+      if (UsePermuteTiled() && B >= 16 && C >= 16) {
+        if (HW_v == 2 && CEIL_DIV(B, 16) <= 65535 && CEIL_DIV(C, 16) <= 65535) {
+          const dim3 grid(static_cast<unsigned int>(CEIL_DIV(B, 16)),
+                          static_cast<unsigned int>(CEIL_DIV(C, 16)));
+          PermuteTiledVecKernel<T, kVec, 2, 16, false>
+              <<<grid, kBlock, 0, stream>>>(src, bias, dst,
+                                            static_cast<int32_t>(B),
+                                            static_cast<int32_t>(C));
+          return;
+        }
+        if (HW_v == 4 && CEIL_DIV(B, 8) <= 65535 && CEIL_DIV(C, 8) <= 65535) {
+          const dim3 grid(static_cast<unsigned int>(CEIL_DIV(B, 8)),
+                          static_cast<unsigned int>(CEIL_DIV(C, 8)));
+          PermuteTiledVecKernel<T, kVec, 4, 8, false>
+              <<<grid, kBlock, 0, stream>>>(src, bias, dst,
+                                            static_cast<int32_t>(B),
+                                            static_cast<int32_t>(C));
+          return;
+        }
+        if (HW_v == 8 && CEIL_DIV(B, 8) <= 65535 && CEIL_DIV(C, 8) <= 65535) {
+          const dim3 grid(static_cast<unsigned int>(CEIL_DIV(B, 8)),
+                          static_cast<unsigned int>(CEIL_DIV(C, 8)));
+          PermuteTiledVecKernel<T, kVec, 8, 8, false>
+              <<<grid, kBlock, 0, stream>>>(src, bias, dst,
+                                            static_cast<int32_t>(B),
+                                            static_cast<int32_t>(C));
+          return;
+        }
+      }
+    }
     const FastDivMod hw_v_div(HW_v);
     PermuteCBHWtoBCHWVecKernel<T, kVec>
         <<<Make2DGrid(B * HW_v, C, kBlock), kBlock, 0, stream>>>(
             src, bias, dst, static_cast<int32_t>(B), static_cast<int32_t>(C),
-            hw_v_div);
+            hw_v_div, ExactLog2OrNeg1(HW_v));
   } else {
     const FastDivMod hw_div(HW);
     PermuteCBHWtoBCHWKernel<T>
@@ -4560,11 +6022,10 @@ __global__ void Im2ColFlat1x1S2Kernel(const T *__restrict__ x_ptr,
 }
 
 template <typename T, int VecSize>
-__global__ void Im2ColFlat1x1S2VecKernel(const T *__restrict__ x_ptr,
-                                         T *__restrict__ col_ptr, int32_t B_c,
-                                         int32_t C_in, int32_t H_in,
-                                         int32_t W_in, FastDivMod w_out_v_div,
-                                         FastDivMod hw_out_v_div) {
+__global__ __launch_bounds__(256) void Im2ColFlat1x1S2VecKernel(
+    const T *__restrict__ x_ptr, T *__restrict__ col_ptr, int32_t B_c,
+    int32_t C_in, int32_t H_in, int32_t W_in, FastDivMod w_out_v_div,
+    int32_t w_out_v_shift, FastDivMod hw_out_v_div, int32_t hw_out_v_shift) {
   using VecT = AlignedConvVec<T, VecSize>;
   const int32_t HW_in = H_in * W_in;
   const int32_t HW_out_v = hw_out_v_div.d;
@@ -4578,8 +6039,18 @@ __global__ void Im2ColFlat1x1S2VecKernel(const T *__restrict__ x_ptr,
         reinterpret_cast<VecT *>(col_ptr) + static_cast<int64_t>(c_in) * M_v;
     for (int32_t col_v = col0; col_v < M_v; col_v += col_stride) {
       int32_t b, hw_v, oh, ow_v;
-      hw_out_v_div.DivMod(col_v, b, hw_v);
-      w_out_v_div.DivMod(hw_v, oh, ow_v);
+      if (hw_out_v_shift >= 0) {
+        b = col_v >> hw_out_v_shift;
+        hw_v = col_v & ((1 << hw_out_v_shift) - 1);
+      } else {
+        hw_out_v_div.DivMod(col_v, b, hw_v);
+      }
+      if (w_out_v_shift >= 0) {
+        oh = hw_v >> w_out_v_shift;
+        ow_v = hw_v & ((1 << w_out_v_shift) - 1);
+      } else {
+        w_out_v_div.DivMod(hw_v, oh, ow_v);
+      }
       const T *x_row = x_ptr + (static_cast<int64_t>(b) * C_in + c_in) * HW_in +
                        (oh << 1) * W_in;
       const VecT *x_row_v = reinterpret_cast<const VecT *>(x_row) + (ow_v << 1);
@@ -4615,7 +6086,8 @@ inline void LaunchIm2ColFlat1x1S2(const T *x_ptr, T *col_ptr, int64_t cur_b,
             <<<Make2DGrid(cur_b * HW_v, C_in, kBlock), kBlock, 0, stream>>>(
                 x_ptr, col_ptr, static_cast<int32_t>(cur_b),
                 static_cast<int32_t>(C_in), static_cast<int32_t>(H_in),
-                static_cast<int32_t>(W_in), FastDivMod(W_v), FastDivMod(HW_v));
+                static_cast<int32_t>(W_in), FastDivMod(W_v),
+                ExactLog2OrNeg1(W_v), FastDivMod(HW_v), ExactLog2OrNeg1(HW_v));
         return;
       }
       if ((W_out & 3) == 0) {
@@ -4625,7 +6097,8 @@ inline void LaunchIm2ColFlat1x1S2(const T *x_ptr, T *col_ptr, int64_t cur_b,
             <<<Make2DGrid(cur_b * HW_v, C_in, kBlock), kBlock, 0, stream>>>(
                 x_ptr, col_ptr, static_cast<int32_t>(cur_b),
                 static_cast<int32_t>(C_in), static_cast<int32_t>(H_in),
-                static_cast<int32_t>(W_in), FastDivMod(W_v), FastDivMod(HW_v));
+                static_cast<int32_t>(W_in), FastDivMod(W_v),
+                ExactLog2OrNeg1(W_v), FastDivMod(HW_v), ExactLog2OrNeg1(HW_v));
         return;
       }
     }
@@ -4635,6 +6108,55 @@ inline void LaunchIm2ColFlat1x1S2(const T *x_ptr, T *col_ptr, int64_t cur_b,
           x_ptr, col_ptr, static_cast<int32_t>(cur_b),
           static_cast<int32_t>(C_in), static_cast<int32_t>(H_in),
           static_cast<int32_t>(W_in), w_out_div, hw_out_div);
+}
+
+template <typename TOut>
+__global__ __launch_bounds__(256) void Col2ImFlat1x1S2Vec4Kernel(
+    const TOut *__restrict__ dcol_ptr, TOut *__restrict__ dx_ptr, int32_t B_c,
+    int32_t C_in, int32_t H_out, FastDivMod w_out_v_div, int32_t w_out_v_shift,
+    FastDivMod hw_out_v_div, int32_t hw_out_v_shift) {
+  using Vec4 = AlignedConvVec<TOut, 4>;
+  using Vec8 = AlignedConvVec<TOut, 8>;
+  const int32_t W_out_v = w_out_v_div.d;
+  const int32_t HW_out_v = hw_out_v_div.d;
+  const int32_t W_in = W_out_v * 8;
+  const int32_t HW_in = H_out * 2 * W_in;
+  const int32_t M_v = B_c * HW_out_v;
+  const int32_t col0 = static_cast<int32_t>(blockIdx.x) * blockDim.x +
+                       static_cast<int32_t>(threadIdx.x);
+  const int32_t col_stride = static_cast<int32_t>(gridDim.x) * blockDim.x;
+  const TOut zero_val = common::cuda::Cast<TOut>(0.0f);
+
+  for (int32_t c_in = static_cast<int32_t>(blockIdx.y); c_in < C_in;
+       c_in += static_cast<int32_t>(gridDim.y)) {
+    const Vec4 *dcol_c = reinterpret_cast<const Vec4 *>(dcol_ptr) +
+                         static_cast<int64_t>(c_in) * M_v;
+    for (int32_t col_v = col0; col_v < M_v; col_v += col_stride) {
+      int32_t b, hw_v, oh, ow_v;
+      if (hw_out_v_shift >= 0) {
+        b = col_v >> hw_out_v_shift;
+        hw_v = col_v & ((1 << hw_out_v_shift) - 1);
+      } else {
+        hw_out_v_div.DivMod(col_v, b, hw_v);
+      }
+      if (w_out_v_shift >= 0) {
+        oh = hw_v >> w_out_v_shift;
+        ow_v = hw_v & ((1 << w_out_v_shift) - 1);
+      } else {
+        w_out_v_div.DivMod(hw_v, oh, ow_v);
+      }
+      const Vec4 v = dcol_c[col_v];
+      TOut *dx_bc = dx_ptr + (static_cast<int64_t>(b) * C_in + c_in) * HW_in;
+      TOut *row0 = dx_bc + (oh * 2) * W_in + (ow_v * 8);
+      TOut *row1 = row0 + W_in;
+      Vec8 o0{{v.val[0], zero_val, v.val[1], zero_val, v.val[2], zero_val,
+               v.val[3], zero_val}};
+      Vec8 o1{{zero_val, zero_val, zero_val, zero_val, zero_val, zero_val,
+               zero_val, zero_val}};
+      *reinterpret_cast<Vec8 *>(row0) = o0;
+      *reinterpret_cast<Vec8 *>(row1) = o1;
+    }
+  }
 }
 
 template <typename TOut>
@@ -5526,6 +7048,17 @@ std::shared_ptr<Tensor> Conv2dForward(const std::shared_ptr<Tensor> &input,
                        W_in == 4 && CEIL_DIV(N, 16) <= 65535 &&
                        C_out <= 65535) {
               if constexpr (!std::is_same_v<T, double>) {
+                if (dw_vec_ok && UseDepthwiseV13() &&
+                    CEIL_DIV(C_out, 32) <= 65535 && CEIL_DIV(N, 8) <= 65535) {
+                  const dim3 grid(
+                      static_cast<unsigned int>(CEIL_DIV(C_out, 32)),
+                      static_cast<unsigned int>(CEIL_DIV(N, 8)));
+                  DepthwiseConv2d3x3S1P1Reg4x4Kernel<T, T, false>
+                      <<<grid, 256, 0, cuda_stream>>>(
+                          x_ptr, w_ptr, b_ptr, y_ptr, static_cast<int32_t>(N),
+                          static_cast<int32_t>(C_out));
+                  return;
+                }
                 if (dw_vec_ok && CEIL_DIV(N, 64) <= 65535) {
                   const dim3 grid(static_cast<unsigned int>(CEIL_DIV(N, 64)),
                                   static_cast<unsigned int>(C_out));
@@ -5545,6 +7078,17 @@ std::shared_ptr<Tensor> Conv2dForward(const std::shared_ptr<Tensor> &input,
             } else if (sH == 2 && sW == 2 && pH == 1 && pW == 1 && H_in == 32 &&
                        W_in == 32 && H_out == 16 && W_out == 16 && N <= 65535 &&
                        C_out <= 65535) {
+              if constexpr (!std::is_same_v<T, double>) {
+                if (dw_vec_ok && UseDepthwiseV13() && CEIL_DIV(N, 4) <= 65535) {
+                  const dim3 grid(static_cast<unsigned int>(C_out),
+                                  static_cast<unsigned int>(CEIL_DIV(N, 4)));
+                  DepthwiseConv2d3x3S2P1SharedForwardVecKernel<32, T>
+                      <<<grid, 256, 0, cuda_stream>>>(
+                          x_ptr, w_ptr, b_ptr, y_ptr, static_cast<int32_t>(N),
+                          static_cast<int32_t>(C_out));
+                  return;
+                }
+              }
               const dim3 grid(static_cast<unsigned int>(N),
                               static_cast<unsigned int>(C_out));
               DepthwiseConv2d3x3S2P1SharedForwardKernel<32, T>
@@ -5554,6 +7098,18 @@ std::shared_ptr<Tensor> Conv2dForward(const std::shared_ptr<Tensor> &input,
             } else if (sH == 2 && sW == 2 && pH == 1 && pW == 1 && H_in == 16 &&
                        W_in == 16 && H_out == 8 && W_out == 8 &&
                        CEIL_DIV(N, 4) <= 65535 && C_out <= 65535) {
+              if constexpr (!std::is_same_v<T, double>) {
+                if (dw_vec_ok && UseDepthwiseV13() &&
+                    CEIL_DIV(N, 16) <= 65535) {
+                  const dim3 grid(static_cast<unsigned int>(C_out),
+                                  static_cast<unsigned int>(CEIL_DIV(N, 16)));
+                  DepthwiseConv2d3x3S2P1SharedForwardVecKernel<16, T>
+                      <<<grid, 256, 0, cuda_stream>>>(
+                          x_ptr, w_ptr, b_ptr, y_ptr, static_cast<int32_t>(N),
+                          static_cast<int32_t>(C_out));
+                  return;
+                }
+              }
               const dim3 grid(static_cast<unsigned int>(CEIL_DIV(N, 4)),
                               static_cast<unsigned int>(C_out));
               DepthwiseConv2d3x3S2P1SharedForwardKernel<16, T>
@@ -5563,6 +7119,18 @@ std::shared_ptr<Tensor> Conv2dForward(const std::shared_ptr<Tensor> &input,
             } else if (sH == 2 && sW == 2 && pH == 1 && pW == 1 && H_in == 8 &&
                        W_in == 8 && H_out == 4 && W_out == 4 &&
                        CEIL_DIV(N, 16) <= 65535 && C_out <= 65535) {
+              if constexpr (!std::is_same_v<T, double>) {
+                if (dw_vec_ok && UseDepthwiseV13() &&
+                    CEIL_DIV(N, 64) <= 65535) {
+                  const dim3 grid(static_cast<unsigned int>(C_out),
+                                  static_cast<unsigned int>(CEIL_DIV(N, 64)));
+                  DepthwiseConv2d3x3S2P1SharedForwardVecKernel<8, T>
+                      <<<grid, 256, 0, cuda_stream>>>(
+                          x_ptr, w_ptr, b_ptr, y_ptr, static_cast<int32_t>(N),
+                          static_cast<int32_t>(C_out));
+                  return;
+                }
+              }
               const dim3 grid(static_cast<unsigned int>(CEIL_DIV(N, 16)),
                               static_cast<unsigned int>(C_out));
               DepthwiseConv2d3x3S2P1SharedForwardKernel<8, T>
@@ -6045,6 +7613,17 @@ std::shared_ptr<Tensor> Conv2dBackwardInput(
             } else if (sH == 1 && sW == 1 && pH == 1 && pW == 1 && H_in == 4 &&
                        W_in == 4 && CEIL_DIV(N, 16) <= 65535 && C_in <= 65535) {
               if constexpr (!std::is_same_v<T, double>) {
+                if (dw_vec_ok && UseDepthwiseV13() &&
+                    CEIL_DIV(C_in, 32) <= 65535 && CEIL_DIV(N, 8) <= 65535) {
+                  const dim3 grid(static_cast<unsigned int>(CEIL_DIV(C_in, 32)),
+                                  static_cast<unsigned int>(CEIL_DIV(N, 8)));
+                  DepthwiseConv2d3x3S1P1Reg4x4Kernel<T, T, true>
+                      <<<grid, 256, 0, cuda_stream>>>(
+                          dy_ptr, w_ptr, static_cast<const T *>(nullptr),
+                          dx_ptr, static_cast<int32_t>(N),
+                          static_cast<int32_t>(C_in));
+                  return;
+                }
                 if (dw_vec_ok && CEIL_DIV(N, 64) <= 65535) {
                   const dim3 grid(static_cast<unsigned int>(CEIL_DIV(N, 64)),
                                   static_cast<unsigned int>(C_in));
@@ -6452,13 +8031,30 @@ std::shared_ptr<Tensor> Conv2dBackwardInput(
             }
           } else if (is_1x1_s2_p0) {
             if (H_in == 2 * H_out && W_in == 2 * W_out) {
+              T *dx_chunk = dx_ptr + b0 * C_in * H_in * W_in;
+              if constexpr (sizeof(T) == 2) {
+                if ((W_out & 3) == 0 && Is16ByteAligned(dcol_ptr) &&
+                    Is16ByteAligned(dx_chunk)) {
+                  const int64_t W_v = W_out / 4;
+                  const int64_t HW_v = H_out * W_v;
+                  Col2ImFlat1x1S2Vec4Kernel<T>
+                      <<<Make2DGrid(cur_b * HW_v, C_in, kBlock), kBlock, 0,
+                         cuda_stream>>>(
+                          dcol_ptr, dx_chunk, static_cast<int32_t>(cur_b),
+                          static_cast<int32_t>(C_in),
+                          static_cast<int32_t>(H_out), FastDivMod(W_v),
+                          ExactLog2OrNeg1(W_v), FastDivMod(HW_v),
+                          ExactLog2OrNeg1(HW_v));
+                  continue;
+                }
+              }
               const FastDivMod w_out_div(W_out);
               const FastDivMod hw_out_div(HW_out);
               Col2ImFlat1x1S2FastKernel<<<Make2DGrid(M_flat, C_in, kBlock),
                                           kBlock, 0, cuda_stream>>>(
-                  dcol_ptr, dx_ptr + b0 * C_in * H_in * W_in,
-                  static_cast<int32_t>(cur_b), static_cast<int32_t>(C_in),
-                  static_cast<int32_t>(H_out), w_out_div, hw_out_div);
+                  dcol_ptr, dx_chunk, static_cast<int32_t>(cur_b),
+                  static_cast<int32_t>(C_in), static_cast<int32_t>(H_out),
+                  w_out_div, hw_out_div);
             } else {
               Col2ImFlat1x1S2Kernel<<<Make2DGrid(M_in, C_in, kBlock), kBlock, 0,
                                       cuda_stream>>>(
@@ -6700,14 +8296,44 @@ std::shared_ptr<Tensor> Conv2dBackwardWeight(
               if constexpr (!std::is_same_v<TIn, double> &&
                             (std::is_same_v<TOut, float> ||
                              std::is_same_v<TOut, TIn>)) {
-                DepthwiseConv2d3x3S1P1SharedBackwardWeightVec4Kernel<4, TIn,
-                                                                     TOut>
-                    <<<grid_c_inner, kBlockSize, 0, cuda_stream>>>(
-                        x_ptr, dy_ptr, partial_ptr, dw_ptr,
-                        static_cast<int32_t>(N), static_cast<int32_t>(C_out),
-                        static_cast<int32_t>(blocks_per_c));
+                if (UseDepthwiseV13()) {
+                  DepthwiseConv2d3x3S1P1RegBackwardWeight4x4Kernel<TIn, TOut>
+                      <<<grid_c_inner, 128, 0, cuda_stream>>>(
+                          x_ptr, dy_ptr, partial_ptr, dw_ptr,
+                          static_cast<int32_t>(N), static_cast<int32_t>(C_out),
+                          static_cast<int32_t>(blocks_per_c));
+                } else {
+                  DepthwiseConv2d3x3S1P1SharedBackwardWeightVec4Kernel<4, TIn,
+                                                                       TOut>
+                      <<<grid_c_inner, kBlockSize, 0, cuda_stream>>>(
+                          x_ptr, dy_ptr, partial_ptr, dw_ptr,
+                          static_cast<int32_t>(N), static_cast<int32_t>(C_out),
+                          static_cast<int32_t>(blocks_per_c));
+                }
               }
             } else if (use_shared_s2_dw && H_in == 32) {
+              if constexpr (!std::is_same_v<TIn, double> &&
+                            (std::is_same_v<TOut, float> ||
+                             std::is_same_v<TOut, TIn>)) {
+                if (dw_bw_vec_ok && UseDepthwiseV13() &&
+                    (N / blocks_per_c) >= 4) {
+                  DepthwiseConv2d3x3S2P1SharedBackwardWeightVecKernel<32, TIn,
+                                                                      TOut>
+                      <<<grid_c_inner, kBlockSize, 0, cuda_stream>>>(
+                          x_ptr, dy_ptr, partial_ptr, dw_ptr,
+                          static_cast<int32_t>(N), static_cast<int32_t>(C_out),
+                          static_cast<int32_t>(blocks_per_c));
+                  if (blocks_per_c > 1) {
+                    const int64_t total_w = C_out * 9;
+                    DepthwiseConv2d3x3BackwardWeightFinalizeKernel<TOut>
+                        <<<static_cast<unsigned int>(CEIL_DIV(total_w, 128)),
+                           128, 0, cuda_stream>>>(
+                            partial_ptr, dw_ptr, static_cast<int32_t>(C_out),
+                            static_cast<int32_t>(blocks_per_c));
+                  }
+                  return;
+                }
+              }
               DepthwiseConv2d3x3S2P1SharedBackwardWeightKernel<32, TIn, TOut>
                   <<<grid, kBlockSize, 0, cuda_stream>>>(
                       x_ptr, dy_ptr, partial_ptr, dw_ptr,
@@ -6741,6 +8367,28 @@ std::shared_ptr<Tensor> Conv2dBackwardWeight(
                       static_cast<int32_t>(N), static_cast<int32_t>(C_out),
                       static_cast<int32_t>(blocks_per_c));
             } else if (use_shared_s2_dw && H_in == 8) {
+              if constexpr (!std::is_same_v<TIn, double> &&
+                            (std::is_same_v<TOut, float> ||
+                             std::is_same_v<TOut, TIn>)) {
+                if (dw_bw_vec_ok && UseDepthwiseV13() &&
+                    (N / blocks_per_c) >= 32) {
+                  DepthwiseConv2d3x3S2P1SharedBackwardWeightVecKernel<8, TIn,
+                                                                      TOut>
+                      <<<grid_c_inner, kBlockSize, 0, cuda_stream>>>(
+                          x_ptr, dy_ptr, partial_ptr, dw_ptr,
+                          static_cast<int32_t>(N), static_cast<int32_t>(C_out),
+                          static_cast<int32_t>(blocks_per_c));
+                  if (blocks_per_c > 1) {
+                    const int64_t total_w = C_out * 9;
+                    DepthwiseConv2d3x3BackwardWeightFinalizeKernel<TOut>
+                        <<<static_cast<unsigned int>(CEIL_DIV(total_w, 128)),
+                           128, 0, cuda_stream>>>(
+                            partial_ptr, dw_ptr, static_cast<int32_t>(C_out),
+                            static_cast<int32_t>(blocks_per_c));
+                  }
+                  return;
+                }
+              }
               DepthwiseConv2d3x3S2P1SharedBackwardWeightKernel<8, TIn, TOut>
                   <<<grid, kBlockSize, 0, cuda_stream>>>(
                       x_ptr, dy_ptr, partial_ptr, dw_ptr,

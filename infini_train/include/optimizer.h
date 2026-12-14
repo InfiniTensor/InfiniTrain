@@ -82,6 +82,14 @@ class SGD : public Optimizer {
   // inside CUDA Graph capture/replay so dynamic LR schedules stay bit-exact.
   void SetDeviceLearningRate(const std::shared_ptr<Tensor> &lr_dev);
 
+  // Maintain persistent BF16 shadow copies of FP32 CUDA parameters updated
+  // in-place inside MultiTensorSGDStep so BF16 Autocast avoids per-layer
+  // FP32->BF16 weight Cast launches every step.
+  void EnableBF16ShadowWeights();
+  void SyncBF16ShadowWeights();
+  const std::unordered_map<const Tensor *, std::shared_ptr<Tensor>> *
+  bf16_shadow_map() const;
+
   std::unordered_map<std::string, std::shared_ptr<Tensor>> StateDict()
       const override;
 
@@ -106,6 +114,8 @@ class SGD : public Optimizer {
   std::vector<std::shared_ptr<Tensor>> momentum_buffers_;
   std::vector<uint8_t> momentum_initialized_;
   std::shared_ptr<Tensor> device_lr_;
+  std::vector<std::shared_ptr<Tensor>> bf16_shadows_;
+  std::unordered_map<const Tensor *, std::shared_ptr<Tensor>> bf16_shadow_map_;
 };
 
 class Adam : public Optimizer {

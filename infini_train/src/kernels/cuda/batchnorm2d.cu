@@ -8,6 +8,8 @@
 #include <type_traits>
 #include <vector>
 
+#include <cuda_bf16.h>
+
 #include "glog/logging.h"
 
 #include "infini_train/include/common/common.h"
@@ -32,6 +34,55 @@ struct __align__(sizeof(T) * VecSize) AlignedBnVec {
 
 template <typename T>
 constexpr int kBnVecSize = 16 / sizeof(T);
+
+template <typename T, int VecSize>
+__device__ __forceinline__ void UnpackBnVec(const AlignedBnVec<T, VecSize> &v,
+                                            float (&out)[VecSize]) {
+  if constexpr (std::is_same_v<T, __nv_bfloat16> && VecSize == 8) {
+    const __nv_bfloat162 *p = reinterpret_cast<const __nv_bfloat162 *>(v.val);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const float2 f = __bfloat1622float2(p[i]);
+      out[i * 2] = f.x;
+      out[i * 2 + 1] = f.y;
+    }
+  } else {
+#pragma unroll
+    for (int i = 0; i < VecSize; ++i) {
+      out[i] = common::cuda::Cast<float>(v.val[i]);
+    }
+  }
+}
+
+template <typename T, int VecSize>
+__device__ __forceinline__ AlignedBnVec<T, VecSize> PackBnVec(
+    const float (&in)[VecSize]) {
+  AlignedBnVec<T, VecSize> v;
+  if constexpr (std::is_same_v<T, __nv_bfloat16> && VecSize == 8) {
+    __nv_bfloat162 *p = reinterpret_cast<__nv_bfloat162 *>(v.val);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      p[i] = __float22bfloat162_rn(make_float2(in[i * 2], in[i * 2 + 1]));
+    }
+  } else {
+#pragma unroll
+    for (int i = 0; i < VecSize; ++i) {
+      v.val[i] = common::cuda::Cast<T>(in[i]);
+    }
+  }
+  return v;
+}
+
+template <int ActType>
+__device__ __forceinline__ float ApplyBnActFwdFloat(float raw_val) {
+  if constexpr (ActType == 0) {
+    return raw_val;
+  } else if constexpr (ActType == 1) {
+    return raw_val <= 0.0f ? 0.0f : raw_val;
+  } else {
+    return raw_val <= 0.0f ? 0.0f : (raw_val >= 6.0f ? 6.0f : raw_val);
+  }
+}
 
 inline bool Is16ByteAligned(const void *p) {
   return (reinterpret_cast<uintptr_t>(p) & 15ULL) == 0ULL;
@@ -319,9 +370,11 @@ __global__ void BatchNorm2dWelfordPartialVecKernel(
 
   for (int32_t m = chunk_start + threadIdx.x; m < chunk_end; m += BLOCK_SIZE) {
     const VecT v = x_v[BnVecIdx(m, c, C, hw_v_div, hw_v_shift)];
+    float xf[VecSize];
+    UnpackBnVec<T, VecSize>(v, xf);
 #pragma unroll
     for (int i = 0; i < VecSize; ++i) {
-      const float d = common::cuda::Cast<float>(v.val[i]) - shift_val;
+      const float d = xf[i] - shift_val;
       sum += d;
       sq_sum = fmaf(d, d, sq_sum);
     }
@@ -479,9 +532,11 @@ __launch_bounds__(BLOCK_SIZE) void BatchNorm2dSinglePassRegCachedForwardVecKerne
       const int64_t idx = BnVecIdx(m, c, C, hw_v_div, hw_v_shift);
       const VecT v = x_v[idx];
       vx_reg[it] = v;
+      float xf[VecSize];
+      UnpackBnVec<T, VecSize>(v, xf);
 #pragma unroll
       for (int i = 0; i < VecSize; ++i) {
-        const float d = common::cuda::Cast<float>(v.val[i]) - shift_val;
+        const float d = xf[i] - shift_val;
         sum += d;
         sq_sum = fmaf(d, d, sq_sum);
       }
@@ -527,20 +582,22 @@ __launch_bounds__(BLOCK_SIZE) void BatchNorm2dSinglePassRegCachedForwardVecKerne
     if (m < M_v) {
       const int64_t idx = BnVecIdx(m, c, C, hw_v_div, hw_v_shift);
       const VecT vx = vx_reg[it];
-      VecT vadd;
+      float xf[VecSize];
+      UnpackBnVec<T, VecSize>(vx, xf);
+      float addf[VecSize];
       if constexpr (HasAdd) {
-        vadd = add_v[idx];
+        UnpackBnVec<T, VecSize>(add_v[idx], addf);
       }
-      VecT vy;
+      float yf[VecSize];
 #pragma unroll
       for (int i = 0; i < VecSize; ++i) {
-        float raw = fmaf(common::cuda::Cast<float>(vx.val[i]), scale, shift);
+        float raw = fmaf(xf[i], scale, shift);
         if constexpr (HasAdd) {
-          raw += common::cuda::Cast<float>(vadd.val[i]);
+          raw += addf[i];
         }
-        vy.val[i] = ApplyBnActFwd<T, ActType>(raw);
+        yf[i] = ApplyBnActFwdFloat<ActType>(raw);
       }
-      y_v[idx] = vy;
+      y_v[idx] = PackBnVec<T, VecSize>(yf);
     }
   }
 }
@@ -578,9 +635,11 @@ __global__ void BatchNorm2dSinglePassFusedForwardVecKernel(
 
   for (int32_t m = threadIdx.x; m < M_v; m += BLOCK_SIZE) {
     const VecT v = x_v[BnVecIdx(m, c, C, hw_v_div, hw_v_shift)];
+    float xf[VecSize];
+    UnpackBnVec<T, VecSize>(v, xf);
 #pragma unroll
     for (int i = 0; i < VecSize; ++i) {
-      const float d = common::cuda::Cast<float>(v.val[i]) - shift_val;
+      const float d = xf[i] - shift_val;
       sum += d;
       sq_sum = fmaf(d, d, sq_sum);
     }
@@ -622,20 +681,22 @@ __global__ void BatchNorm2dSinglePassFusedForwardVecKernel(
   for (int32_t m = threadIdx.x; m < M_v; m += BLOCK_SIZE) {
     const int64_t idx = BnVecIdx(m, c, C, hw_v_div, hw_v_shift);
     const VecT vx = x_v[idx];
-    VecT vadd;
+    float xf[VecSize];
+    UnpackBnVec<T, VecSize>(vx, xf);
+    float addf[VecSize];
     if constexpr (HasAdd) {
-      vadd = add_v[idx];
+      UnpackBnVec<T, VecSize>(add_v[idx], addf);
     }
-    VecT vy;
+    float yf[VecSize];
 #pragma unroll
     for (int i = 0; i < VecSize; ++i) {
-      float raw = fmaf(common::cuda::Cast<float>(vx.val[i]), scale, shift);
+      float raw = fmaf(xf[i], scale, shift);
       if constexpr (HasAdd) {
-        raw += common::cuda::Cast<float>(vadd.val[i]);
+        raw += addf[i];
       }
-      vy.val[i] = ApplyBnActFwd<T, ActType>(raw);
+      yf[i] = ApplyBnActFwdFloat<ActType>(raw);
     }
-    y_v[idx] = vy;
+    y_v[idx] = PackBnVec<T, VecSize>(yf);
   }
 }
 
@@ -721,20 +782,22 @@ __global__ void BatchNorm2dForwardApplyVecKernel(
     const float scale = gamma * invstd;
     const float shift = fmaf(-mean, scale, beta);
     const VecT vx = x_v[idx];
-    VecT vadd;
+    float xf[VecSize];
+    UnpackBnVec<T, VecSize>(vx, xf);
+    float addf[VecSize];
     if constexpr (HasAdd) {
-      vadd = add_v[idx];
+      UnpackBnVec<T, VecSize>(add_v[idx], addf);
     }
-    VecT vy;
+    float yf[VecSize];
 #pragma unroll
     for (int i = 0; i < VecSize; ++i) {
-      float raw = fmaf(common::cuda::Cast<float>(vx.val[i]), scale, shift);
+      float raw = fmaf(xf[i], scale, shift);
       if constexpr (HasAdd) {
-        raw += common::cuda::Cast<float>(vadd.val[i]);
+        raw += addf[i];
       }
-      vy.val[i] = ApplyBnActFwd<T, ActType>(raw);
+      yf[i] = ApplyBnActFwdFloat<ActType>(raw);
     }
-    y_v[idx] = vy;
+    y_v[idx] = PackBnVec<T, VecSize>(yf);
   }
 }
 
@@ -827,15 +890,15 @@ __global__ void BatchNorm2dBackwardPartialVecKernel(
   float s_dy_x = 0.0f;
   for (int32_t m = chunk_start + threadIdx.x; m < chunk_end; m += BLOCK_SIZE) {
     const int64_t off = BnVecIdx(m, c, C, hw_v_div, hw_v_shift);
-    const VecT vx = x_v[off];
-    const VecT vdy = dy_v[off];
+    float xf[VecSize];
+    float dyf[VecSize];
+    UnpackBnVec<T, VecSize>(x_v[off], xf);
+    UnpackBnVec<T, VecSize>(dy_v[off], dyf);
 #pragma unroll
     for (int i = 0; i < VecSize; ++i) {
-      const float x_f = common::cuda::Cast<float>(vx.val[i]);
-      const float dy = MaskBnActDy<T, ActType>(
-          x_f, scale, shift, common::cuda::Cast<float>(vdy.val[i]));
+      const float dy = MaskBnActDy<T, ActType>(xf[i], scale, shift, dyf[i]);
       s_dy += dy;
-      s_dy_x = fmaf(dy, x_f - mean, s_dy_x);
+      s_dy_x = fmaf(dy, xf[i] - mean, s_dy_x);
     }
   }
 
@@ -968,6 +1031,7 @@ __launch_bounds__(BLOCK_SIZE) void BatchNorm2dSinglePassRegCachedBackwardVecKern
 
   VecT vx_reg[MAX_ITERS];
   VecT vdy_reg[MAX_ITERS];
+  const T zero_t = common::cuda::Cast<T>(0.0f);
   float s_dy = 0.0f;
   float s_dy_x = 0.0f;
 #pragma unroll
@@ -978,14 +1042,31 @@ __launch_bounds__(BLOCK_SIZE) void BatchNorm2dSinglePassRegCachedBackwardVecKern
       const VecT vx = x_v[off];
       const VecT vdy = dy_v[off];
       vx_reg[it] = vx;
-      vdy_reg[it] = vdy;
+      float xf[VecSize];
+      float dyf[VecSize];
+      UnpackBnVec<T, VecSize>(vx, xf);
+      UnpackBnVec<T, VecSize>(vdy, dyf);
+      if constexpr (ActType == 0) {
 #pragma unroll
-      for (int i = 0; i < VecSize; ++i) {
-        const float x_f = common::cuda::Cast<float>(vx.val[i]);
-        const float dy = MaskBnActDy<T, ActType>(
-            x_f, scale, shift, common::cuda::Cast<float>(vdy.val[i]));
-        s_dy += dy;
-        s_dy_x = fmaf(dy, x_f - mean, s_dy_x);
+        for (int i = 0; i < VecSize; ++i) {
+          s_dy += dyf[i];
+          s_dy_x = fmaf(dyf[i], xf[i] - mean, s_dy_x);
+        }
+        vdy_reg[it] = vdy;
+      } else {
+        VecT vmdy;
+#pragma unroll
+        for (int i = 0; i < VecSize; ++i) {
+          const float v = common::cuda::Cast<float>(
+              common::cuda::Cast<T>(fmaf(xf[i], scale, shift)));
+          const bool keep =
+              (ActType == 1) ? !(v <= 0.0f) : (!(v <= 0.0f) && !(v >= 6.0f));
+          const float dy = keep ? dyf[i] : 0.0f;
+          vmdy.val[i] = keep ? vdy.val[i] : zero_t;
+          s_dy += dy;
+          s_dy_x = fmaf(dy, xf[i] - mean, s_dy_x);
+        }
+        vdy_reg[it] = vmdy;
       }
     }
   }
@@ -1013,18 +1094,16 @@ __launch_bounds__(BLOCK_SIZE) void BatchNorm2dSinglePassRegCachedBackwardVecKern
       const int32_t m = static_cast<int32_t>(threadIdx.x) + it * BLOCK_SIZE;
       if (m < M_v) {
         const int64_t idx = BnVecIdx(m, c, C, hw_v_div, hw_v_shift);
-        const VecT vx = vx_reg[it];
-        const VecT vdy = vdy_reg[it];
-        VecT vdx;
+        float xf[VecSize];
+        float dyf[VecSize];
+        UnpackBnVec<T, VecSize>(vx_reg[it], xf);
+        UnpackBnVec<T, VecSize>(vdy_reg[it], dyf);
+        float dxf[VecSize];
 #pragma unroll
         for (int i = 0; i < VecSize; ++i) {
-          const float x_f = common::cuda::Cast<float>(vx.val[i]);
-          const float dy = MaskBnActDy<T, ActType>(
-              x_f, scale, shift, common::cuda::Cast<float>(vdy.val[i]));
-          vdx.val[i] = common::cuda::Cast<T>(
-              scale * (dy - mean_dy - (x_f - mean) * coeff_x));
+          dxf[i] = scale * (dyf[i] - mean_dy - (xf[i] - mean) * coeff_x);
         }
-        dx_v[idx] = vdx;
+        dx_v[idx] = PackBnVec<T, VecSize>(dxf);
       }
     }
   } else {
@@ -1033,17 +1112,14 @@ __launch_bounds__(BLOCK_SIZE) void BatchNorm2dSinglePassRegCachedBackwardVecKern
       const int32_t m = static_cast<int32_t>(threadIdx.x) + it * BLOCK_SIZE;
       if (m < M_v) {
         const int64_t idx = BnVecIdx(m, c, C, hw_v_div, hw_v_shift);
-        const VecT vx = vx_reg[it];
-        const VecT vdy = vdy_reg[it];
-        VecT vdx;
+        float dyf[VecSize];
+        UnpackBnVec<T, VecSize>(vdy_reg[it], dyf);
+        float dxf[VecSize];
 #pragma unroll
         for (int i = 0; i < VecSize; ++i) {
-          const float x_f = common::cuda::Cast<float>(vx.val[i]);
-          const float dy = MaskBnActDy<T, ActType>(
-              x_f, scale, shift, common::cuda::Cast<float>(vdy.val[i]));
-          vdx.val[i] = common::cuda::Cast<T>(scale * dy);
+          dxf[i] = scale * dyf[i];
         }
-        dx_v[idx] = vdx;
+        dx_v[idx] = PackBnVec<T, VecSize>(dxf);
       }
     }
   }
@@ -1085,15 +1161,15 @@ __global__ void BatchNorm2dSinglePassFusedBackwardVecKernel(
   float s_dy_x = 0.0f;
   for (int32_t m = threadIdx.x; m < M_v; m += BLOCK_SIZE) {
     const int64_t off = BnVecIdx(m, c, C, hw_v_div, hw_v_shift);
-    const VecT vx = x_v[off];
-    const VecT vdy = dy_v[off];
+    float xf[VecSize];
+    float dyf[VecSize];
+    UnpackBnVec<T, VecSize>(x_v[off], xf);
+    UnpackBnVec<T, VecSize>(dy_v[off], dyf);
 #pragma unroll
     for (int i = 0; i < VecSize; ++i) {
-      const float x_f = common::cuda::Cast<float>(vx.val[i]);
-      const float dy = MaskBnActDy<T, ActType>(
-          x_f, scale, shift, common::cuda::Cast<float>(vdy.val[i]));
+      const float dy = MaskBnActDy<T, ActType>(xf[i], scale, shift, dyf[i]);
       s_dy += dy;
-      s_dy_x = fmaf(dy, x_f - mean, s_dy_x);
+      s_dy_x = fmaf(dy, xf[i] - mean, s_dy_x);
     }
   }
 
@@ -1117,33 +1193,32 @@ __global__ void BatchNorm2dSinglePassFusedBackwardVecKernel(
     const float coeff_x = s_coeff_x;
     for (int32_t m = threadIdx.x; m < M_v; m += BLOCK_SIZE) {
       const int64_t idx = BnVecIdx(m, c, C, hw_v_div, hw_v_shift);
-      const VecT vx = x_v[idx];
-      const VecT vdy = dy_v[idx];
-      VecT vdx;
+      float xf[VecSize];
+      float dyf[VecSize];
+      UnpackBnVec<T, VecSize>(x_v[idx], xf);
+      UnpackBnVec<T, VecSize>(dy_v[idx], dyf);
+      float dxf[VecSize];
 #pragma unroll
       for (int i = 0; i < VecSize; ++i) {
-        const float x_f = common::cuda::Cast<float>(vx.val[i]);
-        const float dy = MaskBnActDy<T, ActType>(
-            x_f, scale, shift, common::cuda::Cast<float>(vdy.val[i]));
-        vdx.val[i] = common::cuda::Cast<T>(
-            scale * (dy - mean_dy - (x_f - mean) * coeff_x));
+        const float dy = MaskBnActDy<T, ActType>(xf[i], scale, shift, dyf[i]);
+        dxf[i] = scale * (dy - mean_dy - (xf[i] - mean) * coeff_x);
       }
-      dx_v[idx] = vdx;
+      dx_v[idx] = PackBnVec<T, VecSize>(dxf);
     }
   } else {
     for (int32_t m = threadIdx.x; m < M_v; m += BLOCK_SIZE) {
       const int64_t idx = BnVecIdx(m, c, C, hw_v_div, hw_v_shift);
-      const VecT vx = x_v[idx];
-      const VecT vdy = dy_v[idx];
-      VecT vdx;
+      float xf[VecSize];
+      float dyf[VecSize];
+      UnpackBnVec<T, VecSize>(x_v[idx], xf);
+      UnpackBnVec<T, VecSize>(dy_v[idx], dyf);
+      float dxf[VecSize];
 #pragma unroll
       for (int i = 0; i < VecSize; ++i) {
-        const float x_f = common::cuda::Cast<float>(vx.val[i]);
-        const float dy = MaskBnActDy<T, ActType>(
-            x_f, scale, shift, common::cuda::Cast<float>(vdy.val[i]));
-        vdx.val[i] = common::cuda::Cast<T>(scale * dy);
+        const float dy = MaskBnActDy<T, ActType>(xf[i], scale, shift, dyf[i]);
+        dxf[i] = scale * dy;
       }
-      dx_v[idx] = vdx;
+      dx_v[idx] = PackBnVec<T, VecSize>(dxf);
     }
   }
 }
@@ -1231,30 +1306,27 @@ __global__ void BatchNorm2dBackwardInputVecKernel(
         b_ptr ? common::cuda::Cast<float>(__ldg(b_ptr + c)) : 0.0f;
     const float scale = gamma * invstd;
     const float shift = fmaf(-mean, scale, beta);
-    const VecT vx = x_v[idx];
-    const VecT vdy = dy_v[idx];
-    VecT vdx;
+    float xf[VecSize];
+    float dyf[VecSize];
+    UnpackBnVec<T, VecSize>(x_v[idx], xf);
+    UnpackBnVec<T, VecSize>(dy_v[idx], dyf);
+    float dxf[VecSize];
     if (training) {
       const float mean_dy = __ldg(mean_dy_ptr + c);
       const float coeff_x = invstd * __ldg(mean_dy_xhat_ptr + c);
 #pragma unroll
       for (int i = 0; i < VecSize; ++i) {
-        const float x_f = common::cuda::Cast<float>(vx.val[i]);
-        const float dy = MaskBnActDy<T, ActType>(
-            x_f, scale, shift, common::cuda::Cast<float>(vdy.val[i]));
-        vdx.val[i] = common::cuda::Cast<T>(
-            scale * (dy - mean_dy - (x_f - mean) * coeff_x));
+        const float dy = MaskBnActDy<T, ActType>(xf[i], scale, shift, dyf[i]);
+        dxf[i] = scale * (dy - mean_dy - (xf[i] - mean) * coeff_x);
       }
     } else {
 #pragma unroll
       for (int i = 0; i < VecSize; ++i) {
-        const float x_f = common::cuda::Cast<float>(vx.val[i]);
-        const float dy = MaskBnActDy<T, ActType>(
-            x_f, scale, shift, common::cuda::Cast<float>(vdy.val[i]));
-        vdx.val[i] = common::cuda::Cast<T>(scale * dy);
+        const float dy = MaskBnActDy<T, ActType>(xf[i], scale, shift, dyf[i]);
+        dxf[i] = scale * dy;
       }
     }
-    dx_v[idx] = vdx;
+    dx_v[idx] = PackBnVec<T, VecSize>(dxf);
   }
 }
 
@@ -1305,17 +1377,22 @@ __launch_bounds__(BLOCK_SIZE) void BatchNorm2dAddActSinglePassRegCachedBackwardV
       const VecT vy = y_v[off];
       const VecT vdy = dy_v[off];
       vx_reg[it] = vx;
+      float xf[VecSize];
+      float yf[VecSize];
+      float dyf[VecSize];
+      UnpackBnVec<T, VecSize>(vx, xf);
+      UnpackBnVec<T, VecSize>(vy, yf);
+      UnpackBnVec<T, VecSize>(vdy, dyf);
       VecT vmdy;
 #pragma unroll
       for (int i = 0; i < VecSize; ++i) {
-        const float x_f = common::cuda::Cast<float>(vx.val[i]);
-        const float y_f = common::cuda::Cast<float>(vy.val[i]);
-        const bool keep = (ActType == 1) ? !(y_f <= 0.0f)
-                                         : (!(y_f <= 0.0f) && !(y_f >= 6.0f));
-        const float mdy = keep ? common::cuda::Cast<float>(vdy.val[i]) : 0.0f;
+        const bool keep = (ActType == 1)
+                              ? !(yf[i] <= 0.0f)
+                              : (!(yf[i] <= 0.0f) && !(yf[i] >= 6.0f));
+        const float mdy = keep ? dyf[i] : 0.0f;
         vmdy.val[i] = keep ? vdy.val[i] : zero_t;
         s_dy += mdy;
-        s_dy_x = fmaf(mdy, x_f - mean, s_dy_x);
+        s_dy_x = fmaf(mdy, xf[i] - mean, s_dy_x);
       }
       vmdy_reg[it] = vmdy;
       if (d_add_v != nullptr) {
@@ -1347,17 +1424,16 @@ __launch_bounds__(BLOCK_SIZE) void BatchNorm2dAddActSinglePassRegCachedBackwardV
       const int32_t m = static_cast<int32_t>(threadIdx.x) + it * BLOCK_SIZE;
       if (m < M_v) {
         const int64_t idx = BnVecIdx(m, c, C, hw_v_div, hw_v_shift);
-        const VecT vx = vx_reg[it];
-        const VecT vmdy = vmdy_reg[it];
-        VecT vdx;
+        float xf[VecSize];
+        float mdyf[VecSize];
+        UnpackBnVec<T, VecSize>(vx_reg[it], xf);
+        UnpackBnVec<T, VecSize>(vmdy_reg[it], mdyf);
+        float dxf[VecSize];
 #pragma unroll
         for (int i = 0; i < VecSize; ++i) {
-          const float x_f = common::cuda::Cast<float>(vx.val[i]);
-          const float mdy = common::cuda::Cast<float>(vmdy.val[i]);
-          vdx.val[i] = common::cuda::Cast<T>(
-              scale * (mdy - mean_dy - (x_f - mean) * coeff_x));
+          dxf[i] = scale * (mdyf[i] - mean_dy - (xf[i] - mean) * coeff_x);
         }
-        dx_v[idx] = vdx;
+        dx_v[idx] = PackBnVec<T, VecSize>(dxf);
       }
     }
   } else {
@@ -1366,14 +1442,14 @@ __launch_bounds__(BLOCK_SIZE) void BatchNorm2dAddActSinglePassRegCachedBackwardV
       const int32_t m = static_cast<int32_t>(threadIdx.x) + it * BLOCK_SIZE;
       if (m < M_v) {
         const int64_t idx = BnVecIdx(m, c, C, hw_v_div, hw_v_shift);
-        const VecT vmdy = vmdy_reg[it];
-        VecT vdx;
+        float mdyf[VecSize];
+        UnpackBnVec<T, VecSize>(vmdy_reg[it], mdyf);
+        float dxf[VecSize];
 #pragma unroll
         for (int i = 0; i < VecSize; ++i) {
-          vdx.val[i] = common::cuda::Cast<T>(
-              scale * common::cuda::Cast<float>(vmdy.val[i]));
+          dxf[i] = scale * mdyf[i];
         }
-        dx_v[idx] = vdx;
+        dx_v[idx] = PackBnVec<T, VecSize>(dxf);
       }
     }
   }
@@ -1416,20 +1492,22 @@ __global__ void BatchNorm2dAddActSinglePassFusedBackwardVecKernel(
   float s_dy_x = 0.0f;
   for (int32_t m = threadIdx.x; m < M_v; m += BLOCK_SIZE) {
     const int64_t off = BnVecIdx(m, c, C, hw_v_div, hw_v_shift);
-    const VecT vx = x_v[off];
-    const VecT vy = y_v[off];
     const VecT vdy = dy_v[off];
+    float xf[VecSize];
+    float yf[VecSize];
+    float dyf[VecSize];
+    UnpackBnVec<T, VecSize>(x_v[off], xf);
+    UnpackBnVec<T, VecSize>(y_v[off], yf);
+    UnpackBnVec<T, VecSize>(vdy, dyf);
     VecT vmdy;
 #pragma unroll
     for (int i = 0; i < VecSize; ++i) {
-      const float x_f = common::cuda::Cast<float>(vx.val[i]);
-      const float y_f = common::cuda::Cast<float>(vy.val[i]);
-      const bool keep =
-          (ActType == 1) ? !(y_f <= 0.0f) : (!(y_f <= 0.0f) && !(y_f >= 6.0f));
-      const float mdy = keep ? common::cuda::Cast<float>(vdy.val[i]) : 0.0f;
+      const bool keep = (ActType == 1) ? !(yf[i] <= 0.0f)
+                                       : (!(yf[i] <= 0.0f) && !(yf[i] >= 6.0f));
+      const float mdy = keep ? dyf[i] : 0.0f;
       vmdy.val[i] = keep ? vdy.val[i] : zero_t;
       s_dy += mdy;
-      s_dy_x = fmaf(mdy, x_f - mean, s_dy_x);
+      s_dy_x = fmaf(mdy, xf[i] - mean, s_dy_x);
     }
     if (d_add_v != nullptr) {
       d_add_v[off] = vmdy;
@@ -1455,33 +1533,31 @@ __global__ void BatchNorm2dAddActSinglePassFusedBackwardVecKernel(
   const float coeff_x = s_coeff_x;
   for (int32_t m = threadIdx.x; m < M_v; m += BLOCK_SIZE) {
     const int64_t idx = BnVecIdx(m, c, C, hw_v_div, hw_v_shift);
-    const VecT vx = x_v[idx];
-    VecT vdx;
+    float xf[VecSize];
+    UnpackBnVec<T, VecSize>(x_v[idx], xf);
+    float dxf[VecSize];
     if (d_add_v != nullptr) {
-      const VecT vmdy = d_add_v[idx];
+      float mdyf[VecSize];
+      UnpackBnVec<T, VecSize>(d_add_v[idx], mdyf);
 #pragma unroll
       for (int i = 0; i < VecSize; ++i) {
-        const float x_f = common::cuda::Cast<float>(vx.val[i]);
-        const float mdy = common::cuda::Cast<float>(vmdy.val[i]);
-        vdx.val[i] = common::cuda::Cast<T>(
-            training ? scale * (mdy - mean_dy - (x_f - mean) * coeff_x)
-                     : scale * mdy);
+        dxf[i] = training
+                     ? scale * (mdyf[i] - mean_dy - (xf[i] - mean) * coeff_x)
+                     : scale * mdyf[i];
       }
     } else {
-      const VecT vy = y_v[idx];
-      const VecT vdy = dy_v[idx];
+      float yf[VecSize];
+      float dyf[VecSize];
+      UnpackBnVec<T, VecSize>(y_v[idx], yf);
+      UnpackBnVec<T, VecSize>(dy_v[idx], dyf);
 #pragma unroll
       for (int i = 0; i < VecSize; ++i) {
-        const float x_f = common::cuda::Cast<float>(vx.val[i]);
-        const float mdy =
-            MaskFromY<ActType>(common::cuda::Cast<float>(vy.val[i]),
-                               common::cuda::Cast<float>(vdy.val[i]));
-        vdx.val[i] = common::cuda::Cast<T>(
-            training ? scale * (mdy - mean_dy - (x_f - mean) * coeff_x)
-                     : scale * mdy);
+        const float mdy = MaskFromY<ActType>(yf[i], dyf[i]);
+        dxf[i] = training ? scale * (mdy - mean_dy - (xf[i] - mean) * coeff_x)
+                          : scale * mdy;
       }
     }
-    dx_v[idx] = vdx;
+    dx_v[idx] = PackBnVec<T, VecSize>(dxf);
   }
 }
 
@@ -1518,20 +1594,22 @@ __global__ void BatchNorm2dAddActBackwardPartialVecKernel(
   float s_dy_x = 0.0f;
   for (int32_t m = chunk_start + threadIdx.x; m < chunk_end; m += BLOCK_SIZE) {
     const int64_t off = BnVecIdx(m, c, C, hw_v_div, hw_v_shift);
-    const VecT vx = x_v[off];
-    const VecT vy = y_v[off];
     const VecT vdy = dy_v[off];
+    float xf[VecSize];
+    float yf[VecSize];
+    float dyf[VecSize];
+    UnpackBnVec<T, VecSize>(x_v[off], xf);
+    UnpackBnVec<T, VecSize>(y_v[off], yf);
+    UnpackBnVec<T, VecSize>(vdy, dyf);
     VecT vmdy;
 #pragma unroll
     for (int i = 0; i < VecSize; ++i) {
-      const float x_f = common::cuda::Cast<float>(vx.val[i]);
-      const float y_f = common::cuda::Cast<float>(vy.val[i]);
-      const bool keep =
-          (ActType == 1) ? !(y_f <= 0.0f) : (!(y_f <= 0.0f) && !(y_f >= 6.0f));
-      const float mdy = keep ? common::cuda::Cast<float>(vdy.val[i]) : 0.0f;
+      const bool keep = (ActType == 1) ? !(yf[i] <= 0.0f)
+                                       : (!(yf[i] <= 0.0f) && !(yf[i] >= 6.0f));
+      const float mdy = keep ? dyf[i] : 0.0f;
       vmdy.val[i] = keep ? vdy.val[i] : zero_t;
       s_dy += mdy;
-      s_dy_x = fmaf(mdy, x_f - mean, s_dy_x);
+      s_dy_x = fmaf(mdy, xf[i] - mean, s_dy_x);
     }
     mdy_v[off] = vmdy;
   }

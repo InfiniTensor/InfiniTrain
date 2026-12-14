@@ -75,6 +75,18 @@ bool UseCublasLtAutotune() {
   return enabled;
 }
 
+bool UseCublasLtAdaptiveTune() {
+  static const bool enabled = []() {
+    const char *env = std::getenv("INFINITRAIN_CUBLASLT_ADAPTIVE");
+    if (env != nullptr &&
+        (std::strcmp(env, "0") == 0 || std::strcmp(env, "false") == 0)) {
+      return false;
+    }
+    return true;
+  }();
+  return enabled;
+}
+
 bool UseCublasLtSplitK() {
   static const bool enabled = []() {
     const char *env = std::getenv("INFINITRAIN_CUBLASLT_SPLITK");
@@ -304,7 +316,10 @@ bool TryRunCublasLt(const infini_train::core::cuda::CudaBlasHandle *blas,
                 cudaEventCreate(&ev_stop) == cudaSuccess) {
               float best_ms = std::numeric_limits<float>::max();
               const cudaStream_t stream = blas->cuda_stream();
+              const bool adaptive = UseCublasLtAdaptiveTune();
               auto bench_algo = [&](const cublasLtMatmulAlgo_t &cand) {
+                // Warmup call (also loads cubin under
+                // CUDA_MODULE_LOADING=LAZY).
                 if (cublasLtMatmul(blas->cublaslt_handle(), plan.matmul_desc,
                                    &p.alpha, p.A, plan.a_desc, p.B, plan.b_desc,
                                    &p.beta, p.C, plan.c_desc, p.C, plan.c_desc,
@@ -312,10 +327,40 @@ bool TryRunCublasLt(const infini_train::core::cuda::CudaBlasHandle *blas,
                                    stream) != CUBLAS_STATUS_SUCCESS) {
                   return;
                 }
+                int reps = 2;
+                if (adaptive) {
+                  cudaEventRecord(ev_start, stream);
+                  if (cublasLtMatmul(blas->cublaslt_handle(), plan.matmul_desc,
+                                     &p.alpha, p.A, plan.a_desc, p.B,
+                                     plan.b_desc, &p.beta, p.C, plan.c_desc,
+                                     p.C, plan.c_desc, &cand, blas->workspace(),
+                                     ws_bytes,
+                                     stream) != CUBLAS_STATUS_SUCCESS) {
+                    return;
+                  }
+                  cudaEventRecord(ev_stop, stream);
+                  float probe_ms = 0.0f;
+                  if (cudaEventSynchronize(ev_stop) != cudaSuccess ||
+                      cudaEventElapsedTime(&probe_ms, ev_start, ev_stop) !=
+                          cudaSuccess) {
+                    return;
+                  }
+                  if (best_ms < std::numeric_limits<float>::max() &&
+                      probe_ms > best_ms * 2.5f) {
+                    return;
+                  }
+                  if (probe_ms >= 0.25f) {
+                    if (probe_ms < best_ms) {
+                      best_ms = probe_ms;
+                      best_algo = cand;
+                    }
+                    return;
+                  }
+                  reps = (probe_ms < 0.05f) ? 6 : 3;
+                }
                 cudaEventRecord(ev_start, stream);
-                constexpr int kReps = 2;
                 bool rep_ok = true;
-                for (int r = 0; r < kReps; ++r) {
+                for (int r = 0; r < reps; ++r) {
                   if (cublasLtMatmul(blas->cublaslt_handle(), plan.matmul_desc,
                                      &p.alpha, p.A, plan.a_desc, p.B,
                                      plan.b_desc, &p.beta, p.C, plan.c_desc,
@@ -330,10 +375,12 @@ bool TryRunCublasLt(const infini_train::core::cuda::CudaBlasHandle *blas,
                 if (rep_ok && cudaEventSynchronize(ev_stop) == cudaSuccess) {
                   float ms = 0.0f;
                   if (cudaEventElapsedTime(&ms, ev_start, ev_stop) ==
-                          cudaSuccess &&
-                      ms < best_ms) {
-                    best_ms = ms;
-                    best_algo = cand;
+                      cudaSuccess) {
+                    const float avg_ms = ms / static_cast<float>(reps);
+                    if (avg_ms < best_ms) {
+                      best_ms = avg_ms;
+                      best_algo = cand;
+                    }
                   }
                 }
               };
@@ -346,7 +393,7 @@ bool TryRunCublasLt(const infini_train::core::cuda::CudaBlasHandle *blas,
               const int64_t est_tiles = static_cast<int64_t>(p.batch_count) *
                                         ((p.m + 63) / 64) * ((p.n + 63) / 64);
               if (UseCublasLtSplitK() && p.k >= 512 && est_tiles < 512) {
-                const int top_n = std::min(returned, 6);
+                const int top_n = std::min(returned, adaptive ? 8 : 6);
                 constexpr int kSplits[] = {2, 4, 8, 16, 32};
                 for (int i = 0; i < top_n; ++i) {
                   if (results[i].state != CUBLAS_STATUS_SUCCESS) {
@@ -374,8 +421,9 @@ bool TryRunCublasLt(const infini_train::core::cuda::CudaBlasHandle *blas,
                     continue;
                   }
                   for (int sk : kSplits) {
-                    if (p.k < sk * 64 ||
-                        (sk > 8 && (est_tiles > 32 || p.k < sk * 128))) {
+                    const int64_t sk_tile_cap = adaptive ? 128 : 32;
+                    if (p.k < sk * 64 || (sk > 8 && (est_tiles > sk_tile_cap ||
+                                                     p.k < sk * 128))) {
                       continue;
                     }
                     cublasLtMatmulAlgo_t cand = results[i].algo;

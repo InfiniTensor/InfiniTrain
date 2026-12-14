@@ -3,7 +3,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <type_traits>
 #include <vector>
+
+#include <cuda_bf16.h>
 
 #include "glog/logging.h"
 
@@ -39,6 +42,7 @@ struct MultiTensorSgdArgs {
   const float *grads[kMultiTensorChunk];
   float *params[kMultiTensorChunk];
   float *bufs[kMultiTensorChunk];
+  __nv_bfloat16 *bf16_shadows[kMultiTensorChunk];
   size_t numels[kMultiTensorChunk];
   int block_offsets[kMultiTensorChunk + 1];
 };
@@ -66,22 +70,60 @@ __device__ __forceinline__ int FindTensorForBlock(const int *offsets,
 }
 
 template <typename T, int VecSize>
-__global__ void AccumulateGradVecKernel(const T *__restrict__ grad_ptr,
-                                        float rate, T *__restrict__ tensor_ptr,
-                                        size_t num_elements) {
+__global__ __launch_bounds__(256) void AccumulateGradVecKernel(
+    const T *__restrict__ grad_ptr, float rate, T *__restrict__ tensor_ptr,
+    size_t num_elements) {
   using VecT = AlignedOptVec<T, VecSize>;
   const size_t num_vecs = num_elements / VecSize;
   const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
   const T rate_t = common::cuda::Cast<T>(rate);
-  for (size_t vid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-       vid < num_vecs; vid += stride) {
-    const VecT gv = *reinterpret_cast<const VecT *>(grad_ptr + vid * VecSize);
-    VecT tv = *reinterpret_cast<VecT *>(tensor_ptr + vid * VecSize);
+  if constexpr (std::is_same_v<T, __nv_bfloat16> && VecSize == 8) {
+    const uint4 *__restrict__ g4 = reinterpret_cast<const uint4 *>(grad_ptr);
+    uint4 *__restrict__ t4 = reinterpret_cast<uint4 *>(tensor_ptr);
+    if (rate == 1.0f) {
+      for (size_t vid =
+               static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+           vid < num_vecs; vid += stride) {
+        const uint4 gv = g4[vid];
+        uint4 tv = t4[vid];
+        const __nv_bfloat162 *gp =
+            reinterpret_cast<const __nv_bfloat162 *>(&gv);
+        __nv_bfloat162 *tp = reinterpret_cast<__nv_bfloat162 *>(&tv);
 #pragma unroll
-    for (int i = 0; i < VecSize; ++i) {
-      tv.val[i] += common::cuda::Mul(gv.val[i], rate_t);
+        for (int i = 0; i < 4; ++i) {
+          tp[i] = __hadd2(tp[i], gp[i]);
+        }
+        t4[vid] = tv;
+      }
+    } else {
+      const __nv_bfloat162 rate2 = __bfloat162bfloat162(rate_t);
+      for (size_t vid =
+               static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+           vid < num_vecs; vid += stride) {
+        const uint4 gv = g4[vid];
+        uint4 tv = t4[vid];
+        const __nv_bfloat162 *gp =
+            reinterpret_cast<const __nv_bfloat162 *>(&gv);
+        __nv_bfloat162 *tp = reinterpret_cast<__nv_bfloat162 *>(&tv);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          tp[i] = __hfma2(gp[i], rate2, tp[i]);
+        }
+        t4[vid] = tv;
+      }
     }
-    *reinterpret_cast<VecT *>(tensor_ptr + vid * VecSize) = tv;
+  } else {
+    for (size_t vid =
+             static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         vid < num_vecs; vid += stride) {
+      const VecT gv = *reinterpret_cast<const VecT *>(grad_ptr + vid * VecSize);
+      VecT tv = *reinterpret_cast<VecT *>(tensor_ptr + vid * VecSize);
+#pragma unroll
+      for (int i = 0; i < VecSize; ++i) {
+        tv.val[i] += common::cuda::Mul(gv.val[i], rate_t);
+      }
+      *reinterpret_cast<VecT *>(tensor_ptr + vid * VecSize) = tv;
+    }
   }
   const size_t tail_start = num_vecs * VecSize;
   for (size_t idx = tail_start + static_cast<size_t>(blockIdx.x) * blockDim.x +
@@ -91,6 +133,7 @@ __global__ void AccumulateGradVecKernel(const T *__restrict__ grad_ptr,
   }
 }
 
+template <bool HasShadows>
 __global__ void MultiTensorSGDStepFP32Kernel(
     MultiTensorSgdArgs args, float learning_rate,
     const float *__restrict__ lr_dev_ptr, float momentum, float weight_decay,
@@ -103,11 +146,14 @@ __global__ void MultiTensorSGDStepFP32Kernel(
   const float *__restrict__ g = args.grads[t];
   float *__restrict__ p = args.params[t];
   float *__restrict__ b = args.bufs[t];
+  __nv_bfloat16 *__restrict__ s = HasShadows ? args.bf16_shadows[t] : nullptr;
 
   const bool aligned =
       ((reinterpret_cast<uintptr_t>(g) | reinterpret_cast<uintptr_t>(p) |
         reinterpret_cast<uintptr_t>(b)) &
-       15ULL) == 0ULL;
+       15ULL) == 0ULL &&
+      (!HasShadows || s == nullptr ||
+       (reinterpret_cast<uintptr_t>(s) & 7ULL) == 0ULL);
   if (aligned && n >= 4) {
     const size_t n4 = n / 4;
     const size_t v_start = local_blk * kSgdVecsPerBlock;
@@ -116,6 +162,8 @@ __global__ void MultiTensorSGDStepFP32Kernel(
     const float4 *__restrict__ g4 = reinterpret_cast<const float4 *>(g);
     float4 *__restrict__ p4 = reinterpret_cast<float4 *>(p);
     float4 *__restrict__ b4 = reinterpret_cast<float4 *>(b);
+    uint2 *__restrict__ s2 =
+        (HasShadows && s != nullptr) ? reinterpret_cast<uint2 *>(s) : nullptr;
     for (size_t vid = v_start + threadIdx.x; vid < v_end; vid += blockDim.x) {
       const float4 gv = g4[vid];
       const float4 pv = p4[vid];
@@ -144,6 +192,14 @@ __global__ void MultiTensorSGDStepFP32Kernel(
         b4[vid] = make_float4(bp[0], bp[1], bp[2], bp[3]);
       }
       p4[vid] = make_float4(pp[0], pp[1], pp[2], pp[3]);
+      if constexpr (HasShadows) {
+        if (s2 != nullptr) {
+          __nv_bfloat162 sb[2];
+          sb[0] = __float22bfloat162_rn(make_float2(pp[0], pp[1]));
+          sb[1] = __float22bfloat162_rn(make_float2(pp[2], pp[3]));
+          s2[vid] = *reinterpret_cast<const uint2 *>(sb);
+        }
+      }
     }
     if (v_end == n4) {
       const size_t tail_start = n4 * 4;
@@ -161,7 +217,13 @@ __global__ void MultiTensorSGDStepFP32Kernel(
           b[idx] = nb;
           dp = nesterov ? fmaf(momentum, nb, dp) : nb;
         }
-        p[idx] = fmaf(-lr, dp, pv);
+        const float new_p = fmaf(-lr, dp, pv);
+        p[idx] = new_p;
+        if constexpr (HasShadows) {
+          if (s != nullptr) {
+            s[idx] = __float2bfloat16(new_p);
+          }
+        }
       }
     }
   } else {
@@ -183,7 +245,13 @@ __global__ void MultiTensorSGDStepFP32Kernel(
         b[idx] = nb;
         dp = nesterov ? fmaf(momentum, nb, dp) : nb;
       }
-      p[idx] = fmaf(-lr, dp, pv);
+      const float new_p = fmaf(-lr, dp, pv);
+      p[idx] = new_p;
+      if constexpr (HasShadows) {
+        if (s != nullptr) {
+          s[idx] = __float2bfloat16(new_p);
+        }
+      }
     }
   }
 }
@@ -406,14 +474,18 @@ void SGDStep(const std::shared_ptr<Tensor> &grad,
       "CUDA SGDStep");
 }
 
-void MultiTensorSGDStep(const std::vector<std::shared_ptr<Tensor>> &grads,
-                        const std::vector<std::shared_ptr<Tensor>> &params,
-                        const std::vector<std::shared_ptr<Tensor>> &bufs,
-                        float learning_rate,
-                        const std::shared_ptr<Tensor> &device_lr,
-                        float momentum, float weight_decay, bool nesterov,
-                        bool has_momentum_buf) {
+void MultiTensorSGDStep(
+    const std::vector<std::shared_ptr<Tensor>> &grads,
+    const std::vector<std::shared_ptr<Tensor>> &params,
+    const std::vector<std::shared_ptr<Tensor>> &bufs,
+    const std::vector<std::shared_ptr<Tensor>> &bf16_shadows,
+    float learning_rate, const std::shared_ptr<Tensor> &device_lr,
+    float momentum, float weight_decay, bool nesterov, bool has_momentum_buf) {
   CHECK_EQ(grads.size(), params.size());
+  const bool has_shadows = !bf16_shadows.empty();
+  if (has_shadows) {
+    CHECK_EQ(bf16_shadows.size(), params.size());
+  }
   if (params.empty()) {
     return;
   }
@@ -434,6 +506,7 @@ void MultiTensorSGDStep(const std::vector<std::shared_ptr<Tensor>> &grads,
         std::min<size_t>(static_cast<size_t>(kMultiTensorChunk), total - base);
     int out_idx = 0;
     int total_blocks = 0;
+    bool chunk_has_shadows = false;
     for (size_t i = 0; i < cnt; ++i) {
       const auto &g = grads[base + i];
       const auto &p = params[base + i];
@@ -442,9 +515,13 @@ void MultiTensorSGDStep(const std::vector<std::shared_ptr<Tensor>> &grads,
         continue;
       }
       const auto &b = (momentum != 0.0f) ? bufs[base + i] : nullptr;
+      const auto &s = has_shadows ? bf16_shadows[base + i] : nullptr;
       args.grads[out_idx] = static_cast<const float *>(g->DataPtr());
       args.params[out_idx] = static_cast<float *>(p->DataPtr());
       args.bufs[out_idx] = b ? static_cast<float *>(b->DataPtr()) : nullptr;
+      args.bf16_shadows[out_idx] =
+          s ? static_cast<__nv_bfloat16 *>(s->DataPtr()) : nullptr;
+      chunk_has_shadows |= (s != nullptr);
       args.numels[out_idx] = numel;
       args.block_offsets[out_idx] = total_blocks;
       const int blks = static_cast<int>(
@@ -457,10 +534,17 @@ void MultiTensorSGDStep(const std::vector<std::shared_ptr<Tensor>> &grads,
     }
     args.num_tensors = out_idx;
     args.block_offsets[out_idx] = total_blocks;
-    MultiTensorSGDStepFP32Kernel<<<static_cast<unsigned int>(total_blocks),
-                                   kBlock, 0, cuda_stream>>>(
-        args, learning_rate, lr_dev_ptr, momentum, weight_decay, nesterov,
-        has_momentum_buf);
+    if (chunk_has_shadows) {
+      MultiTensorSGDStepFP32Kernel<true>
+          <<<static_cast<unsigned int>(total_blocks), kBlock, 0, cuda_stream>>>(
+              args, learning_rate, lr_dev_ptr, momentum, weight_decay, nesterov,
+              has_momentum_buf);
+    } else {
+      MultiTensorSGDStepFP32Kernel<false>
+          <<<static_cast<unsigned int>(total_blocks), kBlock, 0, cuda_stream>>>(
+              args, learning_rate, lr_dev_ptr, momentum, weight_decay, nesterov,
+              has_momentum_buf);
+    }
   }
 }
 

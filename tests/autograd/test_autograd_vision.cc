@@ -1,9 +1,9 @@
-#include <stddef.h>
-
 #include <cstdint>
+#include <cstring>
 #include <initializer_list>
 #include <memory>
 #include <tuple>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -19,6 +19,7 @@
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
+#include "infini_train/include/optimizer.h"
 #include "infini_train/include/tensor.h"
 
 #include "tests/common/test_utils.h"
@@ -790,6 +791,178 @@ TEST_P(AutogradVisionTest, WinogradAndDepthwiseSharedExactVsCPU) {
     check_t(rmc, rmg, 1e-3f);
     check_t(rvc, rvg, 1e-4f);
   }
+
+  // V13-5 & V13-6 CUDA-vs-CPU coverage:
+  // (a) Depthwise 3x3 stride-2 (32x32->16x16 & 8x8->4x4)
+  // (b) Standard 3x3 s=2 p=1 & 1x1 s=2 p=0 (Im2Col3x3S2SharedVec,
+  //     Im2Col1x1S2Vec4, Col2Im3x3S2Vec4, Col2Im1x1S2Vec4)
+  // (c) Pointwise 1x1 4x4 PermuteTiled (N=16) & 8x8 ReduceBatchSum 8x32 (N=32)
+  {
+    auto check_close = [&](const std::shared_ptr<Tensor> &a,
+                           const std::shared_ptr<Tensor> &b, float tol,
+                           const char *tag) {
+      auto bc = b->To(Device());
+      core::GetDeviceGuardImpl(GetDevice().type())
+          ->SynchronizeDevice(GetDevice());
+      const float *pa = static_cast<const float *>(a->DataPtr());
+      const float *pb = static_cast<const float *>(bc.DataPtr());
+      for (size_t i = 0; i < a->NumElements(); ++i) {
+        ASSERT_NEAR(pa[i], pb[i], tol) << tag << " idx=" << i;
+      }
+    };
+
+    struct ConvCase {
+      int64_t N, Cin, Cout, H, W, K, S, P, G;
+      const char *name;
+    };
+    const std::vector<ConvCase> cases = {
+        {8, 16, 16, 32, 32, 3, 2, 1, 16, "dw_s2_32"},
+        {32, 16, 16, 8, 8, 3, 2, 1, 16, "dw_s2_8"},
+        {4, 16, 16, 16, 16, 3, 2, 1, 1, "std_3x3_s2_16"},
+        {4, 16, 16, 16, 16, 1, 2, 0, 1, "std_1x1_s2_16"},
+        {16, 16, 16, 4, 4, 1, 1, 0, 1, "pw_1x1_4x4_tiled"},
+        {32, 32, 32, 8, 8, 1, 1, 0, 1, "pw_1x1_8x8_red8x32"},
+    };
+    for (const auto &cs : cases) {
+      const int64_t Hout = (cs.H + 2 * cs.P - cs.K) / cs.S + 1;
+      const int64_t Wout = (cs.W + 2 * cs.P - cs.K) / cs.S + 1;
+      const int64_t Cin_g = cs.Cin / cs.G;
+      std::vector<float> xv(cs.N * cs.Cin * cs.H * cs.W);
+      std::vector<float> wv(cs.Cout * Cin_g * cs.K * cs.K);
+      std::vector<float> dyv(cs.N * cs.Cout * Hout * Wout);
+      for (size_t i = 0; i < xv.size(); ++i) {
+        xv[i] = static_cast<float>((static_cast<int>(i * 17 + 3) % 29) - 14) *
+                0.04f;
+      }
+      for (size_t i = 0; i < wv.size(); ++i) {
+        wv[i] = static_cast<float>((static_cast<int>(i * 11 + 5) % 23) - 11) *
+                0.05f;
+      }
+      for (size_t i = 0; i < dyv.size(); ++i) {
+        dyv[i] = static_cast<float>((static_cast<int>(i * 13 + 7) % 31) - 15) *
+                 0.04f;
+      }
+      auto run_case = [&](Device dev) {
+        auto x = std::make_shared<Tensor>(
+            xv.data(), std::vector<int64_t>{cs.N, cs.Cin, cs.H, cs.W},
+            DataType::kFLOAT32, dev);
+        x->set_requires_grad(true);
+        auto w = std::make_shared<Tensor>(
+            wv.data(), std::vector<int64_t>{cs.Cout, Cin_g, cs.K, cs.K},
+            DataType::kFLOAT32, dev);
+        w->set_requires_grad(true);
+        auto dy = std::make_shared<Tensor>(
+            dyv.data(), std::vector<int64_t>{cs.N, cs.Cout, Hout, Wout},
+            DataType::kFLOAT32, dev);
+        auto y = std::make_shared<autograd::Conv2d>(
+                     std::pair<int64_t, int64_t>{cs.S, cs.S},
+                     std::pair<int64_t, int64_t>{cs.P, cs.P},
+                     std::pair<int64_t, int64_t>{1, 1}, cs.G)
+                     ->Apply({x, w})[0];
+        y->Backward(dy);
+        return std::tuple{y, x->grad(), w->grad()};
+      };
+      auto [yc, dxc, dwc] = run_case(Device());
+      auto [yg, dxg, dwg] = run_case(GetDevice());
+      check_close(yc, yg, 1e-4f, cs.name);
+      check_close(dxc, dxg, 1e-4f, cs.name);
+      check_close(dwc, dwg, 1e-3f, cs.name);
+    }
+  }
+}
+
+TEST_P(AutogradVisionTest, SGDBF16ShadowWeightsBitExact) {
+  if (!GetDevice().IsCUDA()) {
+    GTEST_SKIP() << "BF16 shadow weights test requires CUDA";
+  }
+
+  const int64_t N = 2, Cin = 8, Cout = 8, H = 4, W = 4;
+  std::vector<float> xv(N * Cin * H * W);
+  std::vector<float> wv(Cout * Cin * 9);
+  std::vector<float> dyv(N * Cout * H * W);
+  for (size_t i = 0; i < xv.size(); ++i) {
+    xv[i] =
+        static_cast<float>((static_cast<int>(i * 19 + 5) % 29) - 14) * 0.05f;
+  }
+  for (size_t i = 0; i < wv.size(); ++i) {
+    wv[i] =
+        static_cast<float>((static_cast<int>(i * 13 + 3) % 23) - 11) * 0.04f;
+  }
+  for (size_t i = 0; i < dyv.size(); ++i) {
+    dyv[i] =
+        static_cast<float>((static_cast<int>(i * 7 + 11) % 31) - 15) * 0.03f;
+  }
+
+  auto make_pair = [&]() {
+    auto x =
+        std::make_shared<Tensor>(xv.data(), std::vector<int64_t>{N, Cin, H, W},
+                                 DataType::kFLOAT32, GetDevice());
+    auto w = std::make_shared<Tensor>(wv.data(),
+                                      std::vector<int64_t>{Cout, Cin, 3, 3},
+                                      DataType::kFLOAT32, GetDevice());
+    w->set_requires_grad(true);
+    auto dy_f32 = std::make_shared<Tensor>(dyv.data(),
+                                           std::vector<int64_t>{N, Cout, H, W},
+                                           DataType::kFLOAT32, GetDevice());
+    auto dy = std::make_shared<Tensor>(dy_f32->To(DataType::kBFLOAT16));
+    return std::tuple{x, w, dy};
+  };
+
+  auto [x_ref, w_ref, dy_ref] = make_pair();
+  auto [x_sh, w_sh, dy_sh] = make_pair();
+  optimizers::SGD opt_ref(NamedParameterList{{"w", w_ref}}, 0.1f, 0.9f, 5e-4f);
+  optimizers::SGD opt_sh(NamedParameterList{{"w", w_sh}}, 0.1f, 0.9f, 5e-4f);
+  opt_sh.EnableBF16ShadowWeights();
+
+  for (int step = 0; step < 3; ++step) {
+    opt_ref.ZeroGrad(false);
+    opt_sh.ZeroGrad(false);
+    {
+      AutocastGuard guard(GetDevice().type(), DataType::kBFLOAT16);
+      auto y = std::make_shared<autograd::Conv2d>(
+                   std::pair<int64_t, int64_t>{1, 1},
+                   std::pair<int64_t, int64_t>{1, 1},
+                   std::pair<int64_t, int64_t>{1, 1}, 1)
+                   ->Apply({x_ref, w_ref})[0];
+      y->Backward(dy_ref);
+    }
+    opt_ref.Step();
+
+    {
+      AutocastGuard guard(AutocastContext{true, GetDevice().type(),
+                                          DataType::kBFLOAT16,
+                                          opt_sh.bf16_shadow_map()});
+      auto y = std::make_shared<autograd::Conv2d>(
+                   std::pair<int64_t, int64_t>{1, 1},
+                   std::pair<int64_t, int64_t>{1, 1},
+                   std::pair<int64_t, int64_t>{1, 1}, 1)
+                   ->Apply({x_sh, w_sh})[0];
+      y->Backward(dy_sh);
+    }
+    opt_sh.Step();
+  }
+
+  auto w_ref_cpu = w_ref->To(Device());
+  auto w_sh_cpu = w_sh->To(Device());
+  core::GetDeviceGuardImpl(GetDevice().type())->SynchronizeDevice(GetDevice());
+  EXPECT_EQ(std::memcmp(w_ref_cpu.DataPtr(), w_sh_cpu.DataPtr(),
+                        w_ref_cpu.SizeInBytes()),
+            0);
+
+  // Verify LoadStateDict refreshes BF16 shadow weights bit-exactly.
+  auto saved = opt_ref.StateDict();
+  w_sh->Fill(0.25f);
+  w_ref->Fill(0.25f);
+  opt_sh.LoadStateDict(saved);
+  ASSERT_NE(opt_sh.bf16_shadow_map(), nullptr);
+  auto it = opt_sh.bf16_shadow_map()->find(w_sh.get());
+  ASSERT_NE(it, opt_sh.bf16_shadow_map()->end());
+  auto expected_bf16 = w_ref->To(DataType::kBFLOAT16).To(Device());
+  auto actual_bf16 = it->second->To(Device());
+  core::GetDeviceGuardImpl(GetDevice().type())->SynchronizeDevice(GetDevice());
+  EXPECT_EQ(std::memcmp(expected_bf16.DataPtr(), actual_bf16.DataPtr(),
+                        expected_bf16.SizeInBytes()),
+            0);
 }
 
 TEST_P(AutogradVisionTest, FusedBatchNormActivationAndAddReLU) {

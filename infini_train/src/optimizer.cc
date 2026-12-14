@@ -152,14 +152,55 @@ void SGD::SetDeviceLearningRate(const std::shared_ptr<Tensor> &lr_dev) {
   device_lr_ = lr_dev;
 }
 
+void SGD::EnableBF16ShadowWeights() {
+  bf16_shadows_.assign(params_.size(), nullptr);
+  bf16_shadow_map_.clear();
+  bf16_shadow_map_.reserve(params_.size());
+  for (size_t i = 0; i < params_.size(); ++i) {
+    const auto &param = params_[i];
+    if (!param || !param->GetDevice().IsCUDA() ||
+        param->Dtype() != DataType::kFLOAT32 || param->NumElements() == 0) {
+      continue;
+    }
+    auto shadow = std::make_shared<Tensor>(param->Dims(), DataType::kBFLOAT16,
+                                           param->GetDevice());
+    bf16_shadows_[i] = shadow;
+    bf16_shadow_map_.emplace(param.get(), shadow);
+  }
+  SyncBF16ShadowWeights();
+}
+
+void SGD::SyncBF16ShadowWeights() {
+  if (bf16_shadows_.empty()) {
+    return;
+  }
+  for (size_t i = 0; i < params_.size(); ++i) {
+    if (bf16_shadows_[i] && params_[i]) {
+      core::DeviceGuard guard(params_[i]->GetDevice());
+      const Tensor casted = params_[i]->To(DataType::kBFLOAT16);
+      bf16_shadows_[i]->CopyFrom(casted);
+    }
+  }
+}
+
+const std::unordered_map<const Tensor *, std::shared_ptr<Tensor>> *
+SGD::bf16_shadow_map() const {
+  return bf16_shadow_map_.empty() ? nullptr : &bf16_shadow_map_;
+}
+
 void SGD::Step() {
+  const bool use_shadows = !bf16_shadows_.empty();
   if (params_.size() >= 4) {
     std::vector<std::shared_ptr<Tensor>> grads;
     std::vector<std::shared_ptr<Tensor>> active_params;
     std::vector<std::shared_ptr<Tensor>> bufs;
+    std::vector<std::shared_ptr<Tensor>> active_shadows;
     grads.reserve(params_.size());
     active_params.reserve(params_.size());
     bufs.reserve(params_.size());
+    if (use_shadows) {
+      active_shadows.reserve(params_.size());
+    }
     Device first_dev;
     bool has_buf_ref = false;
     bool can_batch = true;
@@ -189,6 +230,9 @@ void SGD::Step() {
       if (momentum_ != 0.0f) {
         bufs.push_back(momentum_buffers_[i]);
       }
+      if (use_shadows) {
+        active_shadows.push_back(bf16_shadows_[i]);
+      }
     }
     if (can_batch && active_params.size() >= 4) {
       core::DeviceGuard guard(first_dev);
@@ -199,8 +243,8 @@ void SGD::Step() {
               : nullptr;
       Dispatcher::Instance().Call<void>(
           {first_dev.type(), "MultiTensorSGDStep"}, grads, active_params, bufs,
-          learning_rate_, lr_dev, momentum_, weight_decay_, nesterov_,
-          has_buf_ref);
+          active_shadows, learning_rate_, lr_dev, momentum_, weight_decay_,
+          nesterov_, has_buf_ref);
       if (momentum_ != 0.0f) {
         for (size_t i = 0; i < params_.size(); ++i) {
           if (params_[i]->grad()) {
@@ -235,6 +279,10 @@ void SGD::Step() {
       if (momentum_ != 0.0f) {
         momentum_initialized_[i] = 1;
       }
+    }
+    if (use_shadows && bf16_shadows_[i]) {
+      const Tensor casted = param->To(DataType::kBFLOAT16);
+      bf16_shadows_[i]->CopyFrom(casted);
     }
   }
 }
@@ -283,6 +331,7 @@ void SGD::LoadStateDict(
   const auto *ptr = static_cast<const uint8_t *>(init_cpu.DataPtr());
   std::copy(ptr, ptr + momentum_initialized_.size(),
             momentum_initialized_.begin());
+  SyncBF16ShadowWeights();
 }
 
 OptimizerCreator SGD::Create(float learning_rate, float momentum,
