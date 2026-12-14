@@ -76,6 +76,10 @@ cublasLtHandle_t CudaBlasHandle::cublaslt_handle() const {
 
 cudaStream_t CudaBlasHandle::cuda_stream() const { return cuda_stream_; }
 
+void CudaBlasHandle::set_cuda_stream(cudaStream_t stream) {
+  cuda_stream_ = stream;
+}
+
 void *CudaBlasHandle::workspace() const { return workspace_; }
 
 size_t CudaBlasHandle::workspace_size() const { return workspace_size_; }

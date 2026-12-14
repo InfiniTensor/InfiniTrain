@@ -151,8 +151,11 @@ std::vector<std::shared_ptr<Tensor>> AddReLU::Forward(
 }
 
 void AddReLU::SetupContext(
-    const std::vector<std::shared_ptr<Tensor>> &,
+    const std::vector<std::shared_ptr<Tensor>> &input_tensors,
     const std::vector<std::shared_ptr<Tensor>> &output_tensors) {
+  share_grad_ = !input_tensors[0]->is_leaf() && !input_tensors[1]->is_leaf() &&
+                input_tensors[0]->grad_fn() != nullptr &&
+                input_tensors[1]->grad_fn() != nullptr;
   ctx_.SaveForBackward({output_tensors[0]});
 }
 
@@ -165,6 +168,11 @@ std::vector<std::shared_ptr<Tensor>> AddReLU::Backward(
   const auto &grad_output = grad_outputs[0];
 
   auto device = output->GetDevice().type();
+  if (share_grad_) {
+    auto grad = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+        {device, "ReLUBackward"}, output, grad_output);
+    return {grad, grad};
+  }
   auto [ga, gb] =
       Dispatcher::Instance()
           .Call<std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>>(

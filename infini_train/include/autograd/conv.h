@@ -37,5 +37,6 @@ class Conv2d : public Function {
   bool bias_ = false;
   std::vector<int64_t> input_dims_;
   std::vector<int64_t> weight_dims_;
+  std::shared_ptr<Tensor> cached_winograd_v_;
 };
 }  // namespace infini_train::autograd

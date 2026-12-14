@@ -83,5 +83,8 @@ class AddReLU : public Function {
       const std::vector<std::shared_ptr<Tensor>> &output_tensors) override;
   std::vector<std::shared_ptr<Tensor>> Backward(
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
+
+ private:
+  bool share_grad_ = false;
 };
 }  // namespace infini_train::autograd

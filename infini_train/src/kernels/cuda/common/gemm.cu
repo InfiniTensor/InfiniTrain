@@ -1,5 +1,6 @@
 #include "infini_train/src/kernels/cuda/common/gemm.cuh"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -65,6 +66,18 @@ bool UseCublasLt() {
 bool UseCublasLtAutotune() {
   static const bool enabled = []() {
     const char *env = std::getenv("INFINITRAIN_CUBLASLT_TUNE");
+    if (env != nullptr &&
+        (std::strcmp(env, "0") == 0 || std::strcmp(env, "false") == 0)) {
+      return false;
+    }
+    return true;
+  }();
+  return enabled;
+}
+
+bool UseCublasLtSplitK() {
+  static const bool enabled = []() {
+    const char *env = std::getenv("INFINITRAIN_CUBLASLT_SPLITK");
     if (env != nullptr &&
         (std::strcmp(env, "0") == 0 || std::strcmp(env, "false") == 0)) {
       return false;
@@ -256,8 +269,18 @@ bool TryRunCublasLt(const infini_train::core::cuda::CudaBlasHandle *blas,
         cublasLtMatmulPreferenceSetAttribute(
             pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes,
             sizeof(ws_bytes));
-        constexpr int kMaxResults = 12;
-        cublasLtMatmulHeuristicResult_t results[kMaxResults];
+        constexpr int kMaxCap = 32;
+        static const int kMaxResults = []() {
+          const char *env = std::getenv("INFINITRAIN_CUBLASLT_MAX_RESULTS");
+          if (env != nullptr) {
+            const int v = static_cast<int>(std::strtol(env, nullptr, 10));
+            if (v >= 1 && v <= kMaxCap) {
+              return v;
+            }
+          }
+          return 16;
+        }();
+        cublasLtMatmulHeuristicResult_t results[kMaxCap];
         int returned = 0;
         const cublasStatus_t h_status = cublasLtMatmulAlgoGetHeuristic(
             blas->cublaslt_handle(), plan.matmul_desc, plan.a_desc, plan.b_desc,
@@ -265,27 +288,24 @@ bool TryRunCublasLt(const infini_train::core::cuda::CudaBlasHandle *blas,
         cublasLtMatmulPreferenceDestroy(pref);
 
         if (h_status == CUBLAS_STATUS_SUCCESS && returned > 0) {
-          int best_idx = 0;
+          cublasLtMatmulAlgo_t best_algo = results[0].algo;
           const int64_t total_macs = static_cast<int64_t>(p.m) * p.n * p.k *
                                      static_cast<int64_t>(p.batch_count);
-          if (UseCublasLtAutotune() && returned > 1 && p.beta == 0.0f &&
-              p.C != p.A && p.C != p.B && total_macs >= 4000000LL) {
+          if (UseCublasLtAutotune() && p.beta == 0.0f && p.C != p.A &&
+              p.C != p.B && total_macs >= 1000000LL) {
             cudaEvent_t ev_start = nullptr;
             cudaEvent_t ev_stop = nullptr;
             if (cudaEventCreate(&ev_start) == cudaSuccess &&
                 cudaEventCreate(&ev_stop) == cudaSuccess) {
               float best_ms = std::numeric_limits<float>::max();
               const cudaStream_t stream = blas->cuda_stream();
-              for (int i = 0; i < returned; ++i) {
-                if (results[i].state != CUBLAS_STATUS_SUCCESS) {
-                  continue;
-                }
+              auto bench_algo = [&](const cublasLtMatmulAlgo_t &cand) {
                 if (cublasLtMatmul(blas->cublaslt_handle(), plan.matmul_desc,
                                    &p.alpha, p.A, plan.a_desc, p.B, plan.b_desc,
                                    &p.beta, p.C, plan.c_desc, p.C, plan.c_desc,
-                                   &results[i].algo, blas->workspace(),
-                                   ws_bytes, stream) != CUBLAS_STATUS_SUCCESS) {
-                  continue;
+                                   &cand, blas->workspace(), ws_bytes,
+                                   stream) != CUBLAS_STATUS_SUCCESS) {
+                  return;
                 }
                 cudaEventRecord(ev_start, stream);
                 constexpr int kReps = 2;
@@ -294,8 +314,8 @@ bool TryRunCublasLt(const infini_train::core::cuda::CudaBlasHandle *blas,
                   if (cublasLtMatmul(blas->cublaslt_handle(), plan.matmul_desc,
                                      &p.alpha, p.A, plan.a_desc, p.B,
                                      plan.b_desc, &p.beta, p.C, plan.c_desc,
-                                     p.C, plan.c_desc, &results[i].algo,
-                                     blas->workspace(), ws_bytes,
+                                     p.C, plan.c_desc, &cand, blas->workspace(),
+                                     ws_bytes,
                                      stream) != CUBLAS_STATUS_SUCCESS) {
                     rep_ok = false;
                     break;
@@ -308,7 +328,69 @@ bool TryRunCublasLt(const infini_train::core::cuda::CudaBlasHandle *blas,
                           cudaSuccess &&
                       ms < best_ms) {
                     best_ms = ms;
-                    best_idx = i;
+                    best_algo = cand;
+                  }
+                }
+              };
+              for (int i = 0; i < returned; ++i) {
+                if (results[i].state != CUBLAS_STATUS_SUCCESS) {
+                  continue;
+                }
+                bench_algo(results[i].algo);
+              }
+              const int64_t est_tiles = static_cast<int64_t>(p.batch_count) *
+                                        ((p.m + 63) / 64) * ((p.n + 63) / 64);
+              if (UseCublasLtSplitK() && p.k >= 512 && est_tiles < 512) {
+                const int top_n = std::min(returned, 6);
+                constexpr int kSplits[] = {2, 4, 8, 16, 32};
+                for (int i = 0; i < top_n; ++i) {
+                  if (results[i].state != CUBLAS_STATUS_SUCCESS) {
+                    continue;
+                  }
+                  int32_t splitk_support = 0;
+                  size_t ret_sz = 0;
+                  if (cublasLtMatmulAlgoCapGetAttribute(
+                          &results[i].algo, CUBLASLT_ALGO_CAP_SPLITK_SUPPORT,
+                          &splitk_support, sizeof(splitk_support),
+                          &ret_sz) != CUBLAS_STATUS_SUCCESS ||
+                      splitk_support == 0) {
+                    continue;
+                  }
+                  uint32_t red_mask = 0;
+                  if (cublasLtMatmulAlgoCapGetAttribute(
+                          &results[i].algo,
+                          CUBLASLT_ALGO_CAP_REDUCTION_SCHEME_MASK, &red_mask,
+                          sizeof(red_mask), &ret_sz) != CUBLAS_STATUS_SUCCESS) {
+                    continue;
+                  }
+                  const uint32_t scheme =
+                      CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE;
+                  if ((red_mask & scheme) == 0U) {
+                    continue;
+                  }
+                  for (int sk : kSplits) {
+                    if (p.k < sk * 64 ||
+                        (sk > 8 && (est_tiles > 32 || p.k < sk * 128))) {
+                      continue;
+                    }
+                    cublasLtMatmulAlgo_t cand = results[i].algo;
+                    if (cublasLtMatmulAlgoConfigSetAttribute(
+                            &cand, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &sk,
+                            sizeof(sk)) != CUBLAS_STATUS_SUCCESS ||
+                        cublasLtMatmulAlgoConfigSetAttribute(
+                            &cand, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME,
+                            &scheme, sizeof(scheme)) != CUBLAS_STATUS_SUCCESS) {
+                      continue;
+                    }
+                    cublasLtMatmulHeuristicResult_t chk{};
+                    if (cublasLtMatmulAlgoCheck(
+                            blas->cublaslt_handle(), plan.matmul_desc,
+                            plan.a_desc, plan.b_desc, plan.c_desc, plan.c_desc,
+                            &cand, &chk) == CUBLAS_STATUS_SUCCESS &&
+                        chk.state == CUBLAS_STATUS_SUCCESS &&
+                        chk.workspaceSize <= ws_bytes) {
+                      bench_algo(cand);
+                    }
                   }
                 }
               }
@@ -320,7 +402,7 @@ bool TryRunCublasLt(const infini_train::core::cuda::CudaBlasHandle *blas,
               cudaEventDestroy(ev_stop);
             }
           }
-          plan.algo = results[best_idx].algo;
+          plan.algo = best_algo;
           plan.valid = true;
         }
       }

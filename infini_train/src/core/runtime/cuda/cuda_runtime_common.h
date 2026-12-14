@@ -61,6 +61,7 @@ class CudaBlasHandle : public BlasHandle {
   cublasHandle_t cublas_handle() const;
   cublasLtHandle_t cublaslt_handle() const;
   cudaStream_t cuda_stream() const;
+  void set_cuda_stream(cudaStream_t stream);
   void *workspace() const;
   size_t workspace_size() const;
 

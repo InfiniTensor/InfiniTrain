@@ -31,6 +31,8 @@ inline bool Is16ByteAligned(const void *p) {
 }
 
 constexpr int kMultiTensorChunk = 64;
+constexpr size_t kSgdVecsPerBlock = 2048;   // 8192 floats = 32 KB per CTA
+constexpr size_t kZeroVecsPerBlock = 2048;  // 32 KB per CTA
 
 struct MultiTensorSgdArgs {
   int num_tensors;
@@ -38,13 +40,30 @@ struct MultiTensorSgdArgs {
   float *params[kMultiTensorChunk];
   float *bufs[kMultiTensorChunk];
   size_t numels[kMultiTensorChunk];
+  int block_offsets[kMultiTensorChunk + 1];
 };
 
 struct MultiTensorZeroArgs {
   int num_tensors;
   void *ptrs[kMultiTensorChunk];
   size_t bytes[kMultiTensorChunk];
+  int block_offsets[kMultiTensorChunk + 1];
 };
+
+__device__ __forceinline__ int FindTensorForBlock(const int *offsets,
+                                                  int num_tensors, int bid) {
+  int lo = 0;
+  int hi = num_tensors - 1;
+  while (lo < hi) {
+    const int mid = (lo + hi + 1) >> 1;
+    if (offsets[mid] <= bid) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return lo;
+}
 
 template <typename T, int VecSize>
 __global__ void AccumulateGradVecKernel(const T *__restrict__ grad_ptr,
@@ -77,17 +96,13 @@ __global__ void MultiTensorSGDStepFP32Kernel(MultiTensorSgdArgs args,
                                              float momentum, float weight_decay,
                                              bool nesterov,
                                              bool has_momentum_buf) {
-  const int t = static_cast<int>(blockIdx.y);
-  if (t >= args.num_tensors) {
-    return;
-  }
+  const int bid = static_cast<int>(blockIdx.x);
+  const int t = FindTensorForBlock(args.block_offsets, args.num_tensors, bid);
+  const size_t local_blk = static_cast<size_t>(bid - args.block_offsets[t]);
   const size_t n = args.numels[t];
   const float *__restrict__ g = args.grads[t];
   float *__restrict__ p = args.params[t];
   float *__restrict__ b = args.bufs[t];
-
-  const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
 
   const bool aligned =
       ((reinterpret_cast<uintptr_t>(g) | reinterpret_cast<uintptr_t>(p) |
@@ -95,15 +110,18 @@ __global__ void MultiTensorSGDStepFP32Kernel(MultiTensorSgdArgs args,
        15ULL) == 0ULL;
   if (aligned && n >= 4) {
     const size_t n4 = n / 4;
+    const size_t v_start = local_blk * kSgdVecsPerBlock;
+    const size_t v_end =
+        (v_start + kSgdVecsPerBlock < n4) ? (v_start + kSgdVecsPerBlock) : n4;
     const float4 *__restrict__ g4 = reinterpret_cast<const float4 *>(g);
     float4 *__restrict__ p4 = reinterpret_cast<float4 *>(p);
     float4 *__restrict__ b4 = reinterpret_cast<float4 *>(b);
-    for (size_t vid = tid; vid < n4; vid += stride) {
+    for (size_t vid = v_start + threadIdx.x; vid < v_end; vid += blockDim.x) {
       const float4 gv = g4[vid];
-      float4 pv = p4[vid];
-      float4 bv = (b4 != nullptr && has_momentum_buf)
-                      ? b4[vid]
-                      : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      const float4 pv = p4[vid];
+      const float4 bv = (b4 != nullptr && has_momentum_buf)
+                            ? b4[vid]
+                            : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
       float dp[4] = {gv.x, gv.y, gv.z, gv.w};
       float pp[4] = {pv.x, pv.y, pv.z, pv.w};
       float bp[4] = {bv.x, bv.y, bv.z, bv.w};
@@ -127,25 +145,31 @@ __global__ void MultiTensorSGDStepFP32Kernel(MultiTensorSgdArgs args,
       }
       p4[vid] = make_float4(pp[0], pp[1], pp[2], pp[3]);
     }
-    const size_t tail_start = n4 * 4;
-    for (size_t idx = tail_start + tid; idx < n; idx += stride) {
-      float pv = p[idx];
-      float dp = g[idx];
-      if (weight_decay != 0.0f) {
-        dp = fmaf(weight_decay, pv, dp);
-      }
-      if (momentum != 0.0f) {
-        float nb = dp;
-        if (has_momentum_buf) {
-          nb = fmaf(momentum, b[idx], nb);
+    if (v_end == n4) {
+      const size_t tail_start = n4 * 4;
+      for (size_t idx = tail_start + threadIdx.x; idx < n; idx += blockDim.x) {
+        float pv = p[idx];
+        float dp = g[idx];
+        if (weight_decay != 0.0f) {
+          dp = fmaf(weight_decay, pv, dp);
         }
-        b[idx] = nb;
-        dp = nesterov ? fmaf(momentum, nb, dp) : nb;
+        if (momentum != 0.0f) {
+          float nb = dp;
+          if (has_momentum_buf) {
+            nb = fmaf(momentum, b[idx], nb);
+          }
+          b[idx] = nb;
+          dp = nesterov ? fmaf(momentum, nb, dp) : nb;
+        }
+        p[idx] = fmaf(-learning_rate, dp, pv);
       }
-      p[idx] = fmaf(-learning_rate, dp, pv);
     }
   } else {
-    for (size_t idx = tid; idx < n; idx += stride) {
+    const size_t e_start = local_blk * (kSgdVecsPerBlock * 4);
+    const size_t e_end = (e_start + kSgdVecsPerBlock * 4 < n)
+                             ? (e_start + kSgdVecsPerBlock * 4)
+                             : n;
+    for (size_t idx = e_start + threadIdx.x; idx < e_end; idx += blockDim.x) {
       float pv = p[idx];
       float dp = g[idx];
       if (weight_decay != 0.0f) {
@@ -165,28 +189,35 @@ __global__ void MultiTensorSGDStepFP32Kernel(MultiTensorSgdArgs args,
 }
 
 __global__ void MultiTensorZeroKernel(MultiTensorZeroArgs args) {
-  const int t = static_cast<int>(blockIdx.y);
-  if (t >= args.num_tensors) {
-    return;
-  }
+  const int bid = static_cast<int>(blockIdx.x);
+  const int t = FindTensorForBlock(args.block_offsets, args.num_tensors, bid);
+  const size_t local_blk = static_cast<size_t>(bid - args.block_offsets[t]);
   const size_t n_bytes = args.bytes[t];
   uint8_t *__restrict__ base = static_cast<uint8_t *>(args.ptrs[t]);
-  const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
 
   if (((reinterpret_cast<uintptr_t>(base) & 15ULL) == 0ULL) && n_bytes >= 16) {
     const size_t n16 = n_bytes / 16;
+    const size_t v_start = local_blk * kZeroVecsPerBlock;
+    const size_t v_end = (v_start + kZeroVecsPerBlock < n16)
+                             ? (v_start + kZeroVecsPerBlock)
+                             : n16;
     uint4 *__restrict__ v16 = reinterpret_cast<uint4 *>(base);
     const uint4 zero16 = make_uint4(0U, 0U, 0U, 0U);
-    for (size_t vid = tid; vid < n16; vid += stride) {
+    for (size_t vid = v_start + threadIdx.x; vid < v_end; vid += blockDim.x) {
       v16[vid] = zero16;
     }
-    const size_t tail = n16 * 16;
-    for (size_t i = tail + tid; i < n_bytes; i += stride) {
-      base[i] = 0;
+    if (v_end == n16) {
+      const size_t tail = n16 * 16;
+      for (size_t i = tail + threadIdx.x; i < n_bytes; i += blockDim.x) {
+        base[i] = 0;
+      }
     }
   } else {
-    for (size_t i = tid; i < n_bytes; i += stride) {
+    const size_t b_start = local_blk * (kZeroVecsPerBlock * 16);
+    const size_t b_end = (b_start + kZeroVecsPerBlock * 16 < n_bytes)
+                             ? (b_start + kZeroVecsPerBlock * 16)
+                             : n_bytes;
+    for (size_t i = b_start + threadIdx.x; i < b_end; i += blockDim.x) {
       base[i] = 0;
     }
   }
@@ -397,25 +428,33 @@ void MultiTensorSGDStep(const std::vector<std::shared_ptr<Tensor>> &grads,
     MultiTensorSgdArgs args{};
     const size_t cnt =
         std::min<size_t>(static_cast<size_t>(kMultiTensorChunk), total - base);
-    args.num_tensors = static_cast<int>(cnt);
-    size_t max_numel = 0;
+    int out_idx = 0;
+    int total_blocks = 0;
     for (size_t i = 0; i < cnt; ++i) {
       const auto &g = grads[base + i];
       const auto &p = params[base + i];
+      const size_t numel = p->NumElements();
+      if (numel == 0) {
+        continue;
+      }
       const auto &b = (momentum != 0.0f) ? bufs[base + i] : nullptr;
-      args.grads[i] = static_cast<const float *>(g->DataPtr());
-      args.params[i] = static_cast<float *>(p->DataPtr());
-      args.bufs[i] = b ? static_cast<float *>(b->DataPtr()) : nullptr;
-      args.numels[i] = p->NumElements();
-      max_numel = std::max(max_numel, args.numels[i]);
+      args.grads[out_idx] = static_cast<const float *>(g->DataPtr());
+      args.params[out_idx] = static_cast<float *>(p->DataPtr());
+      args.bufs[out_idx] = b ? static_cast<float *>(b->DataPtr()) : nullptr;
+      args.numels[out_idx] = numel;
+      args.block_offsets[out_idx] = total_blocks;
+      const int blks = static_cast<int>(
+          std::max<size_t>(1, CEIL_DIV(numel, kSgdVecsPerBlock * 4)));
+      total_blocks += blks;
+      ++out_idx;
     }
-    if (max_numel == 0) {
+    if (out_idx == 0 || total_blocks == 0) {
       continue;
     }
-    const unsigned int gx = static_cast<unsigned int>(std::max<size_t>(
-        1, std::min<size_t>(CEIL_DIV(max_numel, kBlock * 4), 128)));
-    const dim3 grid(gx, static_cast<unsigned int>(cnt));
-    MultiTensorSGDStepFP32Kernel<<<grid, kBlock, 0, cuda_stream>>>(
+    args.num_tensors = out_idx;
+    args.block_offsets[out_idx] = total_blocks;
+    MultiTensorSGDStepFP32Kernel<<<static_cast<unsigned int>(total_blocks),
+                                   kBlock, 0, cuda_stream>>>(
         args, learning_rate, momentum, weight_decay, nesterov,
         has_momentum_buf);
   }
@@ -438,20 +477,28 @@ void MultiTensorZero(const std::vector<std::shared_ptr<Tensor>> &tensors) {
     MultiTensorZeroArgs args{};
     const size_t cnt =
         std::min<size_t>(static_cast<size_t>(kMultiTensorChunk), total - base);
-    args.num_tensors = static_cast<int>(cnt);
-    size_t max_bytes = 0;
+    int out_idx = 0;
+    int total_blocks = 0;
     for (size_t i = 0; i < cnt; ++i) {
-      args.ptrs[i] = tensors[base + i]->DataPtr();
-      args.bytes[i] = tensors[base + i]->SizeInBytes();
-      max_bytes = std::max(max_bytes, args.bytes[i]);
+      const size_t n_bytes = tensors[base + i]->SizeInBytes();
+      if (n_bytes == 0) {
+        continue;
+      }
+      args.ptrs[out_idx] = tensors[base + i]->DataPtr();
+      args.bytes[out_idx] = n_bytes;
+      args.block_offsets[out_idx] = total_blocks;
+      const int blks = static_cast<int>(
+          std::max<size_t>(1, CEIL_DIV(n_bytes, kZeroVecsPerBlock * 16)));
+      total_blocks += blks;
+      ++out_idx;
     }
-    if (max_bytes == 0) {
+    if (out_idx == 0 || total_blocks == 0) {
       continue;
     }
-    const unsigned int gx = static_cast<unsigned int>(std::max<size_t>(
-        1, std::min<size_t>(CEIL_DIV(max_bytes, kBlock * 16), 128)));
-    const dim3 grid(gx, static_cast<unsigned int>(cnt));
-    MultiTensorZeroKernel<<<grid, kBlock, 0, cuda_stream>>>(args);
+    args.num_tensors = out_idx;
+    args.block_offsets[out_idx] = total_blocks;
+    MultiTensorZeroKernel<<<static_cast<unsigned int>(total_blocks), kBlock, 0,
+                            cuda_stream>>>(args);
   }
 }
 }  // namespace infini_train::kernels::cuda

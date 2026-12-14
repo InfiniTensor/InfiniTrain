@@ -274,8 +274,11 @@ BlasHandle *CudaGuardImpl::GetBlasHandle(Device device) const {
     InitSingleHandle(device);
   }
   auto *handle = cuda_blas_handles.at(device.index()).get();
-  CUBLAS_CHECK(cublasSetStream(handle->cublas_handle(),
-                               GetCudaStream(GetStream(device))));
+  const cudaStream_t cur_stream = GetCudaStream(GetStream(device));
+  if (cur_stream != handle->cuda_stream()) {
+    CUBLAS_CHECK(cublasSetStream(handle->cublas_handle(), cur_stream));
+    handle->set_cuda_stream(cur_stream);
+  }
   return handle;
 }
 

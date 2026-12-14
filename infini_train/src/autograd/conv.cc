@@ -1,6 +1,7 @@
 #include "infini_train/include/autograd/conv.h"
 
 #include <ostream>
+#include <utility>
 
 #include "glog/logging.h"
 
@@ -28,6 +29,24 @@ std::vector<std::shared_ptr<Tensor>> Conv2d::Forward(
       input_tensors.size() == 3 ? input_tensors[2] : nullptr;
 
   auto device = input->GetDevice().type();
+  cached_winograd_v_.reset();
+  const bool want_cache =
+      ctx_.needs_input_grad().size() > 1 && ctx_.needs_input_grad()[1] &&
+      stride_.first == 1 && stride_.second == 1 && padding_.first == 1 &&
+      padding_.second == 1 && dilation_.first == 1 && dilation_.second == 1 &&
+      groups_ == 1 && weight->Dims().size() == 4 && weight->Dims()[2] == 3 &&
+      weight->Dims()[3] == 3 &&
+      Dispatcher::Instance().HasKernel({device, "Conv2dForwardWithCache"});
+  if (want_cache) {
+    auto [output, cached_v] =
+        Dispatcher::Instance()
+            .Call<std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>>(
+                {device, "Conv2dForwardWithCache"}, input, weight, bias,
+                stride_.first, stride_.second, padding_.first, padding_.second,
+                dilation_.first, dilation_.second, groups_);
+    cached_winograd_v_ = std::move(cached_v);
+    return {output};
+  }
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
       {device, "Conv2dForward"}, input, weight, bias, stride_.first,
       stride_.second, padding_.first, padding_.second, dilation_.first,
@@ -44,8 +63,14 @@ void Conv2d::SetupContext(
   const bool need_weight =
       ctx_.needs_input_grad().size() > 1 && ctx_.needs_input_grad()[1];
 
-  ctx_.SaveForBackward(
-      {need_weight ? input : nullptr, need_input ? weight : nullptr});
+  if (need_weight && cached_winograd_v_ != nullptr) {
+    ctx_.SaveForBackward(
+        {nullptr, need_input ? weight : nullptr, cached_winograd_v_});
+  } else {
+    ctx_.SaveForBackward(
+        {need_weight ? input : nullptr, need_input ? weight : nullptr});
+  }
+  cached_winograd_v_.reset();
   bias_ = input_tensors.size() == 3;
   input_dims_ = input->Dims();
   weight_dims_ = weight->Dims();
@@ -54,9 +79,11 @@ void Conv2d::SetupContext(
 std::vector<std::shared_ptr<Tensor>> Conv2d::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
   auto saved_tensors = ctx_.GetSavedTensors();
-  CHECK_EQ(saved_tensors.size(), 2);
+  CHECK(saved_tensors.size() == 2 || saved_tensors.size() == 3);
   const auto &input = saved_tensors[0];
   const auto &weight = saved_tensors[1];
+  const std::shared_ptr<Tensor> cached_v =
+      saved_tensors.size() == 3 ? saved_tensors[2] : nullptr;
   CHECK_EQ(grad_outputs.size(), 1);
   const auto grad_output =
       EnsureContiguousNCHW(grad_outputs[0], "Conv2dBackward");
@@ -81,10 +108,18 @@ std::vector<std::shared_ptr<Tensor>> Conv2d::Backward(
         dilation_.first, dilation_.second, groups_);
   }
   if (need_grad_weight) {
-    grad_weight = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-        {device, "Conv2dBackwardWeight"}, input, grad_output, weight_dims_,
-        stride_.first, stride_.second, padding_.first, padding_.second,
-        dilation_.first, dilation_.second, groups_);
+    if (cached_v != nullptr) {
+      grad_weight = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+          {device, "Conv2dBackwardWeightCachedV"}, cached_v, grad_output,
+          input_dims_, weight_dims_, stride_.first, stride_.second,
+          padding_.first, padding_.second, dilation_.first, dilation_.second,
+          groups_);
+    } else {
+      grad_weight = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+          {device, "Conv2dBackwardWeight"}, input, grad_output, weight_dims_,
+          stride_.first, stride_.second, padding_.first, padding_.second,
+          dilation_.first, dilation_.second, groups_);
+    }
   }
   if (need_grad_bias) {
     grad_bias = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(

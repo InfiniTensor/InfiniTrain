@@ -2,8 +2,10 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <tuple>
+#include <type_traits>
 #include <vector>
 
 #include "glog/logging.h"
@@ -90,6 +92,58 @@ struct FastDivMod {
     r = n - q * d;
   }
 };
+
+inline int32_t ExactLog2OrNeg1(int64_t v) {
+  if (v <= 0 || (v & (v - 1)) != 0) {
+    return -1;
+  }
+  int32_t shift = 0;
+  while ((v >> shift) > 1) {
+    ++shift;
+  }
+  return shift;
+}
+
+__device__ __forceinline__ int64_t BnVecIdx(int32_t m, int32_t c, int32_t C,
+                                            FastDivMod hw_v_div,
+                                            int32_t hw_v_shift) {
+  if (hw_v_shift >= 0) {
+    const int32_t n = m >> hw_v_shift;
+    const int32_t hw_v = m & ((1 << hw_v_shift) - 1);
+    return ((static_cast<int64_t>(n) * C + c) << hw_v_shift) + hw_v;
+  }
+  int32_t n, hw_v;
+  hw_v_div.DivMod(m, n, hw_v);
+  return (static_cast<int64_t>(n) * C + c) * hw_v_div.d + hw_v;
+}
+
+inline int64_t GetBnRegCacheMaxMvFwd() {
+  static const int64_t max_mv = []() -> int64_t {
+    const char *env = std::getenv("INFINITRAIN_BN_REG_MAX_MV_FWD");
+    if (env != nullptr) {
+      const long long v = std::strtoll(env, nullptr, 10);
+      if (v >= 0 && v <= 8192) {
+        return static_cast<int64_t>(v);
+      }
+    }
+    return 2048;
+  }();
+  return max_mv;
+}
+
+inline int64_t GetBnRegCacheMaxMvBwd() {
+  static const int64_t max_mv = []() -> int64_t {
+    const char *env = std::getenv("INFINITRAIN_BN_REG_MAX_MV_BWD");
+    if (env != nullptr) {
+      const long long v = std::strtoll(env, nullptr, 10);
+      if (v >= 0 && v <= 8192) {
+        return static_cast<int64_t>(v);
+      }
+    }
+    return 1024;
+  }();
+  return max_mv;
+}
 
 // Pure-FP32 warp-shuffle block pair-sum reduction. Eliminates FP64 Welford
 // merge / cub::BlockReduce<double> overhead on consumer GPUs (1:64 FP64 rate).
@@ -228,7 +282,7 @@ __global__ void BatchNorm2dWelfordPartialKernel(
 template <int BLOCK_SIZE, typename T, int VecSize>
 __global__ void BatchNorm2dWelfordPartialVecKernel(
     const T *__restrict__ x_ptr, int32_t N, int32_t C, FastDivMod hw_v_div,
-    int32_t blocks_per_c, float *__restrict__ partial_buf) {
+    int32_t hw_v_shift, int32_t blocks_per_c, float *__restrict__ partial_buf) {
   using VecT = AlignedBnVec<T, VecSize>;
 
   const int32_t bc = static_cast<int32_t>(blockIdx.x);
@@ -251,9 +305,7 @@ __global__ void BatchNorm2dWelfordPartialVecKernel(
   float sq_sum = 0.0f;
 
   for (int32_t m = chunk_start + threadIdx.x; m < chunk_end; m += BLOCK_SIZE) {
-    int32_t n, hw_v;
-    hw_v_div.DivMod(m, n, hw_v);
-    const VecT v = x_v[(static_cast<int64_t>(n) * C + c) * HW_v + hw_v];
+    const VecT v = x_v[BnVecIdx(m, c, C, hw_v_div, hw_v_shift)];
 #pragma unroll
     for (int i = 0; i < VecSize; ++i) {
       const float d = common::cuda::Cast<float>(v.val[i]) - shift_val;
@@ -375,11 +427,106 @@ __global__ void BatchNorm2dSinglePassStatsKernel(
 }
 
 template <int BLOCK_SIZE, typename T, typename TWeight, int VecSize,
+          int ActType, int MAX_ITERS>
+__global__ void BatchNorm2dSinglePassRegCachedForwardVecKernel(
+    const T *__restrict__ x_ptr, const TWeight *__restrict__ w_ptr,
+    const TWeight *__restrict__ b_ptr, int32_t N, int32_t C,
+    FastDivMod hw_v_div, int32_t hw_v_shift, float *__restrict__ save_mean,
+    float *__restrict__ save_invstd, float *__restrict__ running_mean,
+    float *__restrict__ running_var, int64_t *__restrict__ num_batches_tracked,
+    T *__restrict__ y_ptr, float momentum, float eps) {
+  using VecT = AlignedBnVec<T, VecSize>;
+  __shared__ float s_scale;
+  __shared__ float s_shift;
+
+  const int32_t c = static_cast<int32_t>(blockIdx.x);
+  if (c >= C) {
+    return;
+  }
+
+  const VecT *x_v = reinterpret_cast<const VecT *>(x_ptr);
+  VecT *y_v = reinterpret_cast<VecT *>(y_ptr);
+  const int32_t HW_v = hw_v_div.d;
+  const int32_t M_v = N * HW_v;
+  const int64_t M = static_cast<int64_t>(M_v) * VecSize;
+  const float shift_val =
+      common::cuda::Cast<float>(x_v[static_cast<int64_t>(c) * HW_v].val[0]);
+
+  VecT vx_reg[MAX_ITERS];
+  float sum = 0.0f;
+  float sq_sum = 0.0f;
+#pragma unroll
+  for (int it = 0; it < MAX_ITERS; ++it) {
+    const int32_t m = static_cast<int32_t>(threadIdx.x) + it * BLOCK_SIZE;
+    if (m < M_v) {
+      const int64_t idx = BnVecIdx(m, c, C, hw_v_div, hw_v_shift);
+      const VecT v = x_v[idx];
+      vx_reg[it] = v;
+#pragma unroll
+      for (int i = 0; i < VecSize; ++i) {
+        const float d = common::cuda::Cast<float>(v.val[i]) - shift_val;
+        sum += d;
+        sq_sum = fmaf(d, d, sq_sum);
+      }
+    }
+  }
+
+  BlockReduceSum2FP32<BLOCK_SIZE>(sum, sq_sum);
+  if (threadIdx.x == 0 && M > 0) {
+    const double d_M = static_cast<double>(M);
+    const double d_sum = static_cast<double>(sum);
+    const double d_sq = static_cast<double>(sq_sum);
+    const float out_mean =
+        static_cast<float>(static_cast<double>(shift_val) + d_sum / d_M);
+    const double m2 = fmax(0.0, d_sq - (d_sum * d_sum) / d_M);
+    const float var = static_cast<float>(m2 / d_M);
+    const float invstd = 1.0f / sqrtf(var + eps);
+    save_mean[c] = out_mean;
+    save_invstd[c] = invstd;
+    if (running_mean != nullptr && running_var != nullptr) {
+      const float unbiased_var =
+          static_cast<float>(m2 / static_cast<double>(M - 1));
+      running_mean[c] =
+          (1.0f - momentum) * running_mean[c] + momentum * out_mean;
+      running_var[c] =
+          (1.0f - momentum) * running_var[c] + momentum * unbiased_var;
+    }
+    if (c == 0 && num_batches_tracked != nullptr) {
+      *num_batches_tracked += 1;
+    }
+    const float gamma = w_ptr ? common::cuda::Cast<float>(w_ptr[c]) : 1.0f;
+    const float beta = b_ptr ? common::cuda::Cast<float>(b_ptr[c]) : 0.0f;
+    const float sc = gamma * invstd;
+    s_scale = sc;
+    s_shift = fmaf(-out_mean, sc, beta);
+  }
+  __syncthreads();
+
+  const float scale = s_scale;
+  const float shift = s_shift;
+#pragma unroll
+  for (int it = 0; it < MAX_ITERS; ++it) {
+    const int32_t m = static_cast<int32_t>(threadIdx.x) + it * BLOCK_SIZE;
+    if (m < M_v) {
+      const int64_t idx = BnVecIdx(m, c, C, hw_v_div, hw_v_shift);
+      const VecT vx = vx_reg[it];
+      VecT vy;
+#pragma unroll
+      for (int i = 0; i < VecSize; ++i) {
+        vy.val[i] = ApplyBnActFwd<T, ActType>(
+            fmaf(common::cuda::Cast<float>(vx.val[i]), scale, shift));
+      }
+      y_v[idx] = vy;
+    }
+  }
+}
+
+template <int BLOCK_SIZE, typename T, typename TWeight, int VecSize,
           int ActType>
 __global__ void BatchNorm2dSinglePassFusedForwardVecKernel(
     const T *__restrict__ x_ptr, const TWeight *__restrict__ w_ptr,
     const TWeight *__restrict__ b_ptr, int32_t N, int32_t C,
-    FastDivMod hw_v_div, float *__restrict__ save_mean,
+    FastDivMod hw_v_div, int32_t hw_v_shift, float *__restrict__ save_mean,
     float *__restrict__ save_invstd, float *__restrict__ running_mean,
     float *__restrict__ running_var, int64_t *__restrict__ num_batches_tracked,
     T *__restrict__ y_ptr, float momentum, float eps) {
@@ -403,9 +550,7 @@ __global__ void BatchNorm2dSinglePassFusedForwardVecKernel(
   float sq_sum = 0.0f;
 
   for (int32_t m = threadIdx.x; m < M_v; m += BLOCK_SIZE) {
-    int32_t n, hw_v;
-    hw_v_div.DivMod(m, n, hw_v);
-    const VecT v = x_v[(static_cast<int64_t>(n) * C + c) * HW_v + hw_v];
+    const VecT v = x_v[BnVecIdx(m, c, C, hw_v_div, hw_v_shift)];
 #pragma unroll
     for (int i = 0; i < VecSize; ++i) {
       const float d = common::cuda::Cast<float>(v.val[i]) - shift_val;
@@ -448,9 +593,7 @@ __global__ void BatchNorm2dSinglePassFusedForwardVecKernel(
   const float scale = s_scale;
   const float shift = s_shift;
   for (int32_t m = threadIdx.x; m < M_v; m += BLOCK_SIZE) {
-    int32_t n, hw_v;
-    hw_v_div.DivMod(m, n, hw_v);
-    const int64_t idx = (static_cast<int64_t>(n) * C + c) * HW_v + hw_v;
+    const int64_t idx = BnVecIdx(m, c, C, hw_v_div, hw_v_shift);
     const VecT vx = x_v[idx];
     VecT vy;
 #pragma unroll
@@ -511,7 +654,7 @@ __global__ void BatchNorm2dForwardApplyVecKernel(
     const T *__restrict__ x_ptr, const TWeight *__restrict__ w_ptr,
     const TWeight *__restrict__ b_ptr, const float *__restrict__ save_mean,
     const float *__restrict__ save_invstd, T *__restrict__ y_ptr, int32_t N,
-    int32_t C, FastDivMod hw_v_div) {
+    int32_t C, FastDivMod hw_v_div, int32_t hw_v_shift) {
   using VecT = AlignedBnVec<T, VecSize>;
   const VecT *x_v = reinterpret_cast<const VecT *>(x_ptr);
   VecT *y_v = reinterpret_cast<VecT *>(y_ptr);
@@ -529,9 +672,7 @@ __global__ void BatchNorm2dForwardApplyVecKernel(
     const float scale = gamma * invstd;
     const float shift = fmaf(-mean, scale, beta);
     for (int32_t m = col0; m < M_v; m += col_stride) {
-      int32_t n, hw_v;
-      hw_v_div.DivMod(m, n, hw_v);
-      const int64_t idx = (static_cast<int64_t>(n) * C + c) * HW_v + hw_v;
+      const int64_t idx = BnVecIdx(m, c, C, hw_v_div, hw_v_shift);
       const VecT vx = x_v[idx];
       VecT vy;
 #pragma unroll
@@ -603,8 +744,8 @@ __global__ void BatchNorm2dBackwardPartialVecKernel(
     const T *__restrict__ x_ptr, const T *__restrict__ dy_ptr,
     const TWeight *__restrict__ w_ptr, const TWeight *__restrict__ b_ptr,
     const float *__restrict__ save_mean, const float *__restrict__ save_invstd,
-    int32_t N, int32_t C, FastDivMod hw_v_div, int32_t blocks_per_c,
-    float *__restrict__ partial_buf) {
+    int32_t N, int32_t C, FastDivMod hw_v_div, int32_t hw_v_shift,
+    int32_t blocks_per_c, float *__restrict__ partial_buf) {
   using VecT = AlignedBnVec<T, VecSize>;
 
   const int32_t bc = static_cast<int32_t>(blockIdx.x);
@@ -632,9 +773,7 @@ __global__ void BatchNorm2dBackwardPartialVecKernel(
   float s_dy = 0.0f;
   float s_dy_x = 0.0f;
   for (int32_t m = chunk_start + threadIdx.x; m < chunk_end; m += BLOCK_SIZE) {
-    int32_t n, hw_v;
-    hw_v_div.DivMod(m, n, hw_v);
-    const int64_t off = (static_cast<int64_t>(n) * C + c) * HW_v + hw_v;
+    const int64_t off = BnVecIdx(m, c, C, hw_v_div, hw_v_shift);
     const VecT vx = x_v[off];
     const VecT vdy = dy_v[off];
 #pragma unroll
@@ -742,13 +881,129 @@ __global__ void BatchNorm2dBackwardSinglePassReduceKernel(
 }
 
 template <int BLOCK_SIZE, typename T, typename TWeight, int VecSize,
+          int ActType, int MAX_ITERS>
+__global__ void BatchNorm2dSinglePassRegCachedBackwardVecKernel(
+    const T *__restrict__ x_ptr, const T *__restrict__ dy_ptr,
+    const TWeight *__restrict__ w_ptr, const TWeight *__restrict__ b_ptr,
+    const float *__restrict__ save_mean, const float *__restrict__ save_invstd,
+    int32_t N, int32_t C, FastDivMod hw_v_div, int32_t hw_v_shift,
+    TWeight *__restrict__ dw_ptr, TWeight *__restrict__ db_ptr,
+    T *__restrict__ dx_ptr, bool training) {
+  using VecT = AlignedBnVec<T, VecSize>;
+  __shared__ float s_mean_dy;
+  __shared__ float s_coeff_x;
+
+  const int32_t c = static_cast<int32_t>(blockIdx.x);
+  if (c >= C) {
+    return;
+  }
+
+  const float mean = save_mean[c];
+  const float invstd = save_invstd[c];
+  const float gamma = w_ptr ? common::cuda::Cast<float>(w_ptr[c]) : 1.0f;
+  const float beta = b_ptr ? common::cuda::Cast<float>(b_ptr[c]) : 0.0f;
+  const float scale = gamma * invstd;
+  const float shift = fmaf(-mean, scale, beta);
+
+  const VecT *x_v = reinterpret_cast<const VecT *>(x_ptr);
+  const VecT *dy_v = reinterpret_cast<const VecT *>(dy_ptr);
+  VecT *dx_v = reinterpret_cast<VecT *>(dx_ptr);
+  const int32_t HW_v = hw_v_div.d;
+  const int32_t M_v = N * HW_v;
+  const int64_t M = static_cast<int64_t>(M_v) * VecSize;
+
+  VecT vx_reg[MAX_ITERS];
+  VecT vdy_reg[MAX_ITERS];
+  float s_dy = 0.0f;
+  float s_dy_x = 0.0f;
+#pragma unroll
+  for (int it = 0; it < MAX_ITERS; ++it) {
+    const int32_t m = static_cast<int32_t>(threadIdx.x) + it * BLOCK_SIZE;
+    if (m < M_v) {
+      const int64_t off = BnVecIdx(m, c, C, hw_v_div, hw_v_shift);
+      const VecT vx = x_v[off];
+      const VecT vdy = dy_v[off];
+      vx_reg[it] = vx;
+      vdy_reg[it] = vdy;
+#pragma unroll
+      for (int i = 0; i < VecSize; ++i) {
+        const float x_f = common::cuda::Cast<float>(vx.val[i]);
+        const float dy = MaskBnActDy<T, ActType>(
+            x_f, scale, shift, common::cuda::Cast<float>(vdy.val[i]));
+        s_dy += dy;
+        s_dy_x = fmaf(dy, x_f - mean, s_dy_x);
+      }
+    }
+  }
+
+  BlockReduceSum2FP32<BLOCK_SIZE>(s_dy, s_dy_x);
+  if (threadIdx.x == 0) {
+    const float s_dy_xhat = s_dy_x * invstd;
+    if (dw_ptr != nullptr) {
+      dw_ptr[c] = common::cuda::Cast<TWeight>(s_dy_xhat);
+    }
+    if (db_ptr != nullptr) {
+      db_ptr[c] = common::cuda::Cast<TWeight>(s_dy);
+    }
+    const float inv_M = 1.0f / static_cast<float>(M);
+    s_mean_dy = s_dy * inv_M;
+    s_coeff_x = invstd * (s_dy_xhat * inv_M);
+  }
+  __syncthreads();
+
+  if (training) {
+    const float mean_dy = s_mean_dy;
+    const float coeff_x = s_coeff_x;
+#pragma unroll
+    for (int it = 0; it < MAX_ITERS; ++it) {
+      const int32_t m = static_cast<int32_t>(threadIdx.x) + it * BLOCK_SIZE;
+      if (m < M_v) {
+        const int64_t idx = BnVecIdx(m, c, C, hw_v_div, hw_v_shift);
+        const VecT vx = vx_reg[it];
+        const VecT vdy = vdy_reg[it];
+        VecT vdx;
+#pragma unroll
+        for (int i = 0; i < VecSize; ++i) {
+          const float x_f = common::cuda::Cast<float>(vx.val[i]);
+          const float dy = MaskBnActDy<T, ActType>(
+              x_f, scale, shift, common::cuda::Cast<float>(vdy.val[i]));
+          vdx.val[i] = common::cuda::Cast<T>(
+              scale * (dy - mean_dy - (x_f - mean) * coeff_x));
+        }
+        dx_v[idx] = vdx;
+      }
+    }
+  } else {
+#pragma unroll
+    for (int it = 0; it < MAX_ITERS; ++it) {
+      const int32_t m = static_cast<int32_t>(threadIdx.x) + it * BLOCK_SIZE;
+      if (m < M_v) {
+        const int64_t idx = BnVecIdx(m, c, C, hw_v_div, hw_v_shift);
+        const VecT vx = vx_reg[it];
+        const VecT vdy = vdy_reg[it];
+        VecT vdx;
+#pragma unroll
+        for (int i = 0; i < VecSize; ++i) {
+          const float x_f = common::cuda::Cast<float>(vx.val[i]);
+          const float dy = MaskBnActDy<T, ActType>(
+              x_f, scale, shift, common::cuda::Cast<float>(vdy.val[i]));
+          vdx.val[i] = common::cuda::Cast<T>(scale * dy);
+        }
+        dx_v[idx] = vdx;
+      }
+    }
+  }
+}
+
+template <int BLOCK_SIZE, typename T, typename TWeight, int VecSize,
           int ActType>
 __global__ void BatchNorm2dSinglePassFusedBackwardVecKernel(
     const T *__restrict__ x_ptr, const T *__restrict__ dy_ptr,
     const TWeight *__restrict__ w_ptr, const TWeight *__restrict__ b_ptr,
     const float *__restrict__ save_mean, const float *__restrict__ save_invstd,
-    int32_t N, int32_t C, FastDivMod hw_v_div, TWeight *__restrict__ dw_ptr,
-    TWeight *__restrict__ db_ptr, T *__restrict__ dx_ptr, bool training) {
+    int32_t N, int32_t C, FastDivMod hw_v_div, int32_t hw_v_shift,
+    TWeight *__restrict__ dw_ptr, TWeight *__restrict__ db_ptr,
+    T *__restrict__ dx_ptr, bool training) {
   using VecT = AlignedBnVec<T, VecSize>;
   __shared__ float s_mean_dy;
   __shared__ float s_coeff_x;
@@ -775,9 +1030,7 @@ __global__ void BatchNorm2dSinglePassFusedBackwardVecKernel(
   float s_dy = 0.0f;
   float s_dy_x = 0.0f;
   for (int32_t m = threadIdx.x; m < M_v; m += BLOCK_SIZE) {
-    int32_t n, hw_v;
-    hw_v_div.DivMod(m, n, hw_v);
-    const int64_t off = (static_cast<int64_t>(n) * C + c) * HW_v + hw_v;
+    const int64_t off = BnVecIdx(m, c, C, hw_v_div, hw_v_shift);
     const VecT vx = x_v[off];
     const VecT vdy = dy_v[off];
 #pragma unroll
@@ -809,9 +1062,7 @@ __global__ void BatchNorm2dSinglePassFusedBackwardVecKernel(
     const float mean_dy = s_mean_dy;
     const float coeff_x = s_coeff_x;
     for (int32_t m = threadIdx.x; m < M_v; m += BLOCK_SIZE) {
-      int32_t n, hw_v;
-      hw_v_div.DivMod(m, n, hw_v);
-      const int64_t idx = (static_cast<int64_t>(n) * C + c) * HW_v + hw_v;
+      const int64_t idx = BnVecIdx(m, c, C, hw_v_div, hw_v_shift);
       const VecT vx = x_v[idx];
       const VecT vdy = dy_v[idx];
       VecT vdx;
@@ -827,9 +1078,7 @@ __global__ void BatchNorm2dSinglePassFusedBackwardVecKernel(
     }
   } else {
     for (int32_t m = threadIdx.x; m < M_v; m += BLOCK_SIZE) {
-      int32_t n, hw_v;
-      hw_v_div.DivMod(m, n, hw_v);
-      const int64_t idx = (static_cast<int64_t>(n) * C + c) * HW_v + hw_v;
+      const int64_t idx = BnVecIdx(m, c, C, hw_v_div, hw_v_shift);
       const VecT vx = x_v[idx];
       const VecT vdy = dy_v[idx];
       VecT vdx;
@@ -900,7 +1149,8 @@ __global__ void BatchNorm2dBackwardInputVecKernel(
     const float *__restrict__ save_mean, const float *__restrict__ save_invstd,
     const float *__restrict__ mean_dy_ptr,
     const float *__restrict__ mean_dy_xhat_ptr, T *__restrict__ dx_ptr,
-    int32_t N, int32_t C, FastDivMod hw_v_div, bool training) {
+    int32_t N, int32_t C, FastDivMod hw_v_div, int32_t hw_v_shift,
+    bool training) {
   using VecT = AlignedBnVec<T, VecSize>;
   const VecT *x_v = reinterpret_cast<const VecT *>(x_ptr);
   const VecT *dy_v = reinterpret_cast<const VecT *>(dy_ptr);
@@ -922,9 +1172,7 @@ __global__ void BatchNorm2dBackwardInputVecKernel(
       const float mean_dy = mean_dy_ptr[c];
       const float coeff_x = invstd * mean_dy_xhat_ptr[c];
       for (int32_t m = col0; m < M_v; m += col_stride) {
-        int32_t n, hw_v;
-        hw_v_div.DivMod(m, n, hw_v);
-        const int64_t idx = (static_cast<int64_t>(n) * C + c) * HW_v + hw_v;
+        const int64_t idx = BnVecIdx(m, c, C, hw_v_div, hw_v_shift);
         const VecT vx = x_v[idx];
         const VecT vdy = dy_v[idx];
         VecT vdx;
@@ -940,9 +1188,7 @@ __global__ void BatchNorm2dBackwardInputVecKernel(
       }
     } else {
       for (int32_t m = col0; m < M_v; m += col_stride) {
-        int32_t n, hw_v;
-        hw_v_div.DivMod(m, n, hw_v);
-        const int64_t idx = (static_cast<int64_t>(n) * C + c) * HW_v + hw_v;
+        const int64_t idx = BnVecIdx(m, c, C, hw_v_div, hw_v_shift);
         const VecT vx = x_v[idx];
         const VecT vdy = dy_v[idx];
         VecT vdx;
@@ -1066,15 +1312,74 @@ BatchNorm2dForward(const std::shared_ptr<Tensor> &input,
           const int64_t blocks_per_c = ChooseBatchNormSplitBlocks(C, M);
           if (blocks_per_c == 1) {
             if (use_vec) {
-              const FastDivMod hw_v_div(HW / kVec);
+              const int64_t HW_v = HW / kVec;
+              const FastDivMod hw_v_div(HW_v);
               DispatchActType(act_type, [&]<int ActType>() {
+                if constexpr (!std::is_same_v<T, double> &&
+                              (std::is_same_v<TWeight, float> ||
+                               std::is_same_v<TWeight, T>)) {
+                  const int64_t M_v = N * HW_v;
+                  const int32_t hw_v_shift = ExactLog2OrNeg1(HW_v);
+                  const int64_t reg_cap = GetBnRegCacheMaxMvFwd();
+                  if (M_v <= 256 && M_v <= reg_cap) {
+                    BatchNorm2dSinglePassRegCachedForwardVecKernel<
+                        256, T, TWeight, kVec, ActType, 1>
+                        <<<static_cast<unsigned int>(C), 256, 0, cuda_stream>>>(
+                            x_ptr, w_ptr, b_ptr, static_cast<int32_t>(N),
+                            static_cast<int32_t>(C), hw_v_div, hw_v_shift,
+                            sm_ptr, si_ptr, rm_ptr, rv_ptr, nbt_ptr, y_ptr,
+                            momentum, eps);
+                    return;
+                  }
+                  if (M_v <= 512 && M_v <= reg_cap) {
+                    BatchNorm2dSinglePassRegCachedForwardVecKernel<
+                        256, T, TWeight, kVec, ActType, 2>
+                        <<<static_cast<unsigned int>(C), 256, 0, cuda_stream>>>(
+                            x_ptr, w_ptr, b_ptr, static_cast<int32_t>(N),
+                            static_cast<int32_t>(C), hw_v_div, hw_v_shift,
+                            sm_ptr, si_ptr, rm_ptr, rv_ptr, nbt_ptr, y_ptr,
+                            momentum, eps);
+                    return;
+                  }
+                  if (M_v <= 1024 && M_v <= reg_cap) {
+                    BatchNorm2dSinglePassRegCachedForwardVecKernel<
+                        256, T, TWeight, kVec, ActType, 4>
+                        <<<static_cast<unsigned int>(C), 256, 0, cuda_stream>>>(
+                            x_ptr, w_ptr, b_ptr, static_cast<int32_t>(N),
+                            static_cast<int32_t>(C), hw_v_div, hw_v_shift,
+                            sm_ptr, si_ptr, rm_ptr, rv_ptr, nbt_ptr, y_ptr,
+                            momentum, eps);
+                    return;
+                  }
+                  if (M_v <= 2048 && M_v <= reg_cap) {
+                    BatchNorm2dSinglePassRegCachedForwardVecKernel<
+                        256, T, TWeight, kVec, ActType, 8>
+                        <<<static_cast<unsigned int>(C), 256, 0, cuda_stream>>>(
+                            x_ptr, w_ptr, b_ptr, static_cast<int32_t>(N),
+                            static_cast<int32_t>(C), hw_v_div, hw_v_shift,
+                            sm_ptr, si_ptr, rm_ptr, rv_ptr, nbt_ptr, y_ptr,
+                            momentum, eps);
+                    return;
+                  }
+                  if (M_v <= 4096 && M_v <= reg_cap) {
+                    BatchNorm2dSinglePassRegCachedForwardVecKernel<
+                        512, T, TWeight, kVec, ActType, 8>
+                        <<<static_cast<unsigned int>(C), 512, 0, cuda_stream>>>(
+                            x_ptr, w_ptr, b_ptr, static_cast<int32_t>(N),
+                            static_cast<int32_t>(C), hw_v_div, hw_v_shift,
+                            sm_ptr, si_ptr, rm_ptr, rv_ptr, nbt_ptr, y_ptr,
+                            momentum, eps);
+                    return;
+                  }
+                }
                 BatchNorm2dSinglePassFusedForwardVecKernel<
                     kReduceBlock, T, TWeight, kVec, ActType>
                     <<<static_cast<unsigned int>(C), kReduceBlock, 0,
                        cuda_stream>>>(
                         x_ptr, w_ptr, b_ptr, static_cast<int32_t>(N),
-                        static_cast<int32_t>(C), hw_v_div, sm_ptr, si_ptr,
-                        rm_ptr, rv_ptr, nbt_ptr, y_ptr, momentum, eps);
+                        static_cast<int32_t>(C), hw_v_div,
+                        ExactLog2OrNeg1(HW_v), sm_ptr, si_ptr, rm_ptr, rv_ptr,
+                        nbt_ptr, y_ptr, momentum, eps);
               });
               return;
             } else {
@@ -1093,11 +1398,13 @@ BatchNorm2dForward(const std::shared_ptr<Tensor> &input,
             const dim3 grid1(static_cast<unsigned int>(blocks_per_c),
                              static_cast<unsigned int>(C));
             if (use_vec) {
-              const FastDivMod hw_v_div(HW / kVec);
+              const int64_t HW_v = HW / kVec;
+              const FastDivMod hw_v_div(HW_v);
               BatchNorm2dWelfordPartialVecKernel<kReduceBlock, T, kVec>
                   <<<grid1, kReduceBlock, 0, cuda_stream>>>(
                       x_ptr, static_cast<int32_t>(N), static_cast<int32_t>(C),
-                      hw_v_div, static_cast<int32_t>(blocks_per_c), pbuf);
+                      hw_v_div, ExactLog2OrNeg1(HW_v),
+                      static_cast<int32_t>(blocks_per_c), pbuf);
             } else {
               const FastDivMod hw_div(HW);
               BatchNorm2dWelfordPartialKernel<kReduceBlock, T>
@@ -1122,8 +1429,9 @@ BatchNorm2dForward(const std::shared_ptr<Tensor> &input,
         constexpr unsigned int kApplyBlock = 256;
         DispatchActType(act_type, [&]<int ActType>() {
           if (use_vec) {
-            const int64_t M_v = N * (HW / kVec);
-            const FastDivMod hw_v_div(HW / kVec);
+            const int64_t HW_v = HW / kVec;
+            const int64_t M_v = N * HW_v;
+            const FastDivMod hw_v_div(HW_v);
             const dim3 apply_grid(
                 static_cast<unsigned int>(std::max<int64_t>(
                     1, std::min<int64_t>(CEIL_DIV(M_v, kApplyBlock), 65535))),
@@ -1131,7 +1439,8 @@ BatchNorm2dForward(const std::shared_ptr<Tensor> &input,
             BatchNorm2dForwardApplyVecKernel<T, TWeight, kVec, ActType>
                 <<<apply_grid, kApplyBlock, 0, cuda_stream>>>(
                     x_ptr, w_ptr, b_ptr, sm_ptr, si_ptr, y_ptr,
-                    static_cast<int32_t>(N), static_cast<int32_t>(C), hw_v_div);
+                    static_cast<int32_t>(N), static_cast<int32_t>(C), hw_v_div,
+                    ExactLog2OrNeg1(HW_v));
           } else {
             const FastDivMod hw_div(HW);
             const dim3 apply_grid(
@@ -1234,14 +1543,53 @@ BatchNorm2dBackward(const std::shared_ptr<Tensor> &input,
             const int64_t blocks_per_c = ChooseBatchNormSplitBlocks(C, M);
             if (blocks_per_c == 1) {
               if (use_vec) {
-                const FastDivMod hw_v_div(HW / kVec);
+                const int64_t HW_v = HW / kVec;
+                const FastDivMod hw_v_div(HW_v);
+                if constexpr (!std::is_same_v<T, double> &&
+                              (std::is_same_v<TWeight, float> ||
+                               std::is_same_v<TWeight, T>)) {
+                  const int64_t M_v = N * HW_v;
+                  const int32_t hw_v_shift = ExactLog2OrNeg1(HW_v);
+                  const int64_t reg_cap = GetBnRegCacheMaxMvBwd();
+                  if (M_v <= 256 && M_v <= reg_cap) {
+                    BatchNorm2dSinglePassRegCachedBackwardVecKernel<
+                        256, T, TWeight, kVec, ActType, 1>
+                        <<<static_cast<unsigned int>(C), 256, 0, cuda_stream>>>(
+                            x_ptr, dy_ptr, w_ptr, b_ptr, sm_ptr, si_ptr,
+                            static_cast<int32_t>(N), static_cast<int32_t>(C),
+                            hw_v_div, hw_v_shift, dw_ptr, db_ptr, dx_ptr,
+                            training);
+                    return;
+                  }
+                  if (M_v <= 512 && M_v <= reg_cap) {
+                    BatchNorm2dSinglePassRegCachedBackwardVecKernel<
+                        256, T, TWeight, kVec, ActType, 2>
+                        <<<static_cast<unsigned int>(C), 256, 0, cuda_stream>>>(
+                            x_ptr, dy_ptr, w_ptr, b_ptr, sm_ptr, si_ptr,
+                            static_cast<int32_t>(N), static_cast<int32_t>(C),
+                            hw_v_div, hw_v_shift, dw_ptr, db_ptr, dx_ptr,
+                            training);
+                    return;
+                  }
+                  if (M_v <= 1024 && M_v <= reg_cap) {
+                    BatchNorm2dSinglePassRegCachedBackwardVecKernel<
+                        256, T, TWeight, kVec, ActType, 4>
+                        <<<static_cast<unsigned int>(C), 256, 0, cuda_stream>>>(
+                            x_ptr, dy_ptr, w_ptr, b_ptr, sm_ptr, si_ptr,
+                            static_cast<int32_t>(N), static_cast<int32_t>(C),
+                            hw_v_div, hw_v_shift, dw_ptr, db_ptr, dx_ptr,
+                            training);
+                    return;
+                  }
+                }
                 BatchNorm2dSinglePassFusedBackwardVecKernel<
                     kReduceBlock, T, TWeight, kVec, ActType>
                     <<<static_cast<unsigned int>(C), kReduceBlock, 0,
                        cuda_stream>>>(x_ptr, dy_ptr, w_ptr, b_ptr, sm_ptr,
                                       si_ptr, static_cast<int32_t>(N),
-                                      static_cast<int32_t>(C), hw_v_div, dw_ptr,
-                                      db_ptr, dx_ptr, training);
+                                      static_cast<int32_t>(C), hw_v_div,
+                                      ExactLog2OrNeg1(HW_v), dw_ptr, db_ptr,
+                                      dx_ptr, training);
                 return;
               } else {
                 const FastDivMod hw_div(HW);
@@ -1260,13 +1608,15 @@ BatchNorm2dBackward(const std::shared_ptr<Tensor> &input,
               const dim3 grid1(static_cast<unsigned int>(blocks_per_c),
                                static_cast<unsigned int>(C));
               if (use_vec) {
-                const FastDivMod hw_v_div(HW / kVec);
+                const int64_t HW_v = HW / kVec;
+                const FastDivMod hw_v_div(HW_v);
                 BatchNorm2dBackwardPartialVecKernel<kReduceBlock, T, TWeight,
                                                     kVec, ActType>
                     <<<grid1, kReduceBlock, 0, cuda_stream>>>(
                         x_ptr, dy_ptr, w_ptr, b_ptr, sm_ptr, si_ptr,
                         static_cast<int32_t>(N), static_cast<int32_t>(C),
-                        hw_v_div, static_cast<int32_t>(blocks_per_c), pbuf);
+                        hw_v_div, ExactLog2OrNeg1(HW_v),
+                        static_cast<int32_t>(blocks_per_c), pbuf);
               } else {
                 const FastDivMod hw_div(HW);
                 BatchNorm2dBackwardPartialKernel<kReduceBlock, T, TWeight,
@@ -1286,8 +1636,9 @@ BatchNorm2dBackward(const std::shared_ptr<Tensor> &input,
 
           constexpr unsigned int kApplyBlock = 256;
           if (use_vec) {
-            const int64_t M_v = N * (HW / kVec);
-            const FastDivMod hw_v_div(HW / kVec);
+            const int64_t HW_v = HW / kVec;
+            const int64_t M_v = N * HW_v;
+            const FastDivMod hw_v_div(HW_v);
             const dim3 apply_grid(
                 static_cast<unsigned int>(std::max<int64_t>(
                     1, std::min<int64_t>(CEIL_DIV(M_v, kApplyBlock), 65535))),
@@ -1296,7 +1647,8 @@ BatchNorm2dBackward(const std::shared_ptr<Tensor> &input,
                 <<<apply_grid, kApplyBlock, 0, cuda_stream>>>(
                     x_ptr, dy_ptr, w_ptr, b_ptr, sm_ptr, si_ptr, mean_dy_ptr,
                     mean_dy_xhat_ptr, dx_ptr, static_cast<int32_t>(N),
-                    static_cast<int32_t>(C), hw_v_div, training);
+                    static_cast<int32_t>(C), hw_v_div, ExactLog2OrNeg1(HW_v),
+                    training);
           } else {
             const FastDivMod hw_div(HW);
             const dim3 apply_grid(

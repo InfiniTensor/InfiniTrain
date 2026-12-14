@@ -321,9 +321,14 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
       grad_output =
           std::make_shared<Tensor>(grad_output->To(acc_grad->Dtype()));
     }
-    auto kernel =
-        Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
-    kernel.Call<void>(grad_output, 1.0f, acc_grad);
+    if (acc_grad.use_count() > 1) {
+      acc_grad = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+          {device.type(), "AddForward"}, acc_grad, grad_output);
+    } else {
+      auto kernel =
+          Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
+      kernel.Call<void>(grad_output, 1.0f, acc_grad);
+    }
   }
   ++dependencies_reached_;
   if (grad_outputs_reached_ == grad_outputs_.size() &&
