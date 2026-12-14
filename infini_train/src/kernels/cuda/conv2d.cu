@@ -480,13 +480,16 @@ __device__ void Transform(const float (&x)[In][In], float (&y)[Out][Out]) {
 }
 
 template <int Side, int In>
-__global__ void Pack(int tiles, int channels, const float *src, float *dst) {
+__global__ void Pack(int tiles, int channels, const float *src, float *dst,
+                     int splits = 1) {
   constexpr int per_image = Side * Side / 4;
   const int id = blockIdx.x * blockDim.x + threadIdx.x;
   const int count = tiles * channels;
   if (id >= count) return;
-  const int t = id % tiles;
-  const int base = (t / per_image * channels + id / tiles) * Side * Side;
+  const int span = tiles / splits;
+  const int block = id / span;
+  const int t = (block / channels) * span + id % span;
+  const int base = (t / per_image * channels + block % channels) * Side * Side;
   const int row = (t % per_image) / (Side / 2) * 2 - (In / 2 - 1);
   const int col = (t % (Side / 2)) * 2 - (In / 2 - 1);
   float data[In][In], result[4][4];
@@ -531,14 +534,19 @@ __global__ void Unpack(int tiles, int channels, const float *src, float *dst) {
 }
 
 template <bool Grad>
-__global__ void Filters(int count, const float *src, float *dst, bool flip) {
+__global__ void Filters(int count, const float *src, float *dst, bool flip,
+                        int splits = 1) {
   const int id = blockIdx.x * blockDim.x + threadIdx.x;
   if (id >= count) return;
   float spatial[3][3], transformed[4][4];
   if constexpr (Grad) {
 #pragma unroll
     for (int i = 0; i < 16; ++i) {
-      transformed[i / 4][i % 4] = src[i * count + id];
+      float sum = src[i * splits * count + id];
+      for (int slice = 1; slice < splits; ++slice) {
+        sum += src[(i * splits + slice) * count + id];
+      }
+      transformed[i / 4][i % 4] = sum;
     }
     Transform(transformed, spatial);
 #pragma unroll
@@ -566,7 +574,13 @@ void Run(Device device, int batch, int c, const float *input, const float *weigh
   const int tiles = batch * (Side / 2) * (Side / 2);
   const int count = tiles * c;
   const int filters = c * c;
-  Tensor workspace(std::vector<int64_t>{16LL * (2 * count + filters)},
+  int splits = 1;
+  if (grads.weight && Side >= 8) {
+    const char *setting = std::getenv("INFINI_TRAIN_CUDA_WINO_SPLIT");
+    const int n = setting ? std::atoi(setting) : 1;
+    if (n > 1 && n <= 32 && batch % n == 0) splits = n;
+  }
+  Tensor workspace(std::vector<int64_t>{16LL * (2 * count + filters * splits)},
                    DataType::kFLOAT32, device);
   auto *a = static_cast<float *>(workspace.DataPtr());
   auto *b = a + 16 * count;
@@ -588,16 +602,17 @@ void Run(Device device, int batch, int c, const float *input, const float *weigh
     CUDA_CHECK(cudaGetLastError());
   }
   if (grads.weight) {
-    Pack<Side, 4><<<grid, kThreads, 0, stream>>>(tiles, c, input, a);
-    Pack<Side, 2><<<grid, kThreads, 0, stream>>>(tiles, c, dy, b);
+    Pack<Side, 4><<<grid, kThreads, 0, stream>>>(tiles, c, input, a, splits);
+    Pack<Side, 2><<<grid, kThreads, 0, stream>>>(tiles, c, dy, b, splits);
+    const int span = tiles / splits;
     CUDA_CHECK(cudaGetLastError());
     Gemm(device, {.trans_a = GemmTranspose::kTranspose,
-                  .m = c, .n = c, .k = tiles, .A = a, .lda = tiles,
-                  .B = b, .ldb = tiles, .C = u, .ldc = c,
-                  .batch_count = 16, .stride_a = count, .stride_b = count,
+                  .m = c, .n = c, .k = span, .A = a, .lda = span,
+                  .B = b, .ldb = span, .C = u, .ldc = c,
+                  .batch_count = 16 * splits, .stride_a = span * c, .stride_b = span * c,
                   .stride_c = filters, .input_dtype = DataType::kFLOAT32,
                   .output_dtype = DataType::kFLOAT32});
-    Filters<true><<<Blocks(filters), kThreads, 0, stream>>>(filters, u, grads.weight, false);
+    Filters<true><<<Blocks(filters), kThreads, 0, stream>>>(filters, u, grads.weight, false, splits);
     CUDA_CHECK(cudaGetLastError());
   }
 }
