@@ -224,3 +224,18 @@ done
 ```
 
 MobileNetV2 使用同一流程。导出时加 `--model=mobilenet_v2`，把目录改为 `"$build/mobilenet_v2-parity"`，运行 Python 对照时也传入 `--model=mobilenet_v2`。该对照检查 ReLU6 在 0 和 6 两个边界处的反向梯度掩码。
+
+## PyTorch 权重导出与加载
+
+可使用 `example/cifar10/export_torch_weights.py` 将 PyTorch 的 ResNet-18 或 MobileNetV2 参数（含 BatchNorm `running_mean` / `running_var`）直接导出为 InfiniTrain 原生 `CKPT` v1 二进制格式，默认输出至 `example/cifar10/weights/<model>.bin`（该目录默认忽略大体积权重文件，避免误提交）：
+
+```bash
+python example/cifar10/export_torch_weights.py --model=resnet18 --seed=42 --verify
+OMP_NUM_THREADS=2 build-baseline-cpu-gcc13/cifar10_resnet18 \
+  --model=resnet18 --dataset=data/cifar-10-batches-bin --device=cpu \
+  --batch_size=1 --steps=1 --lr=0.01 \
+  --load_model=example/cifar10/weights/resnet18.bin \
+  --parity_dir=build-baseline-cpu-gcc13/resnet18-from-torch
+```
+
+如需转换已保存的 PyTorch `.pt` / `.pth` 权重，传入 `--torch-checkpoint=<path>` 即可。
