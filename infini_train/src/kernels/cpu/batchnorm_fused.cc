@@ -67,7 +67,8 @@ std::vector<Ptr> BatchNormFusedTraining(Ptr input, Ptr weight, Ptr bias,
     for (int64_t n = 0; n < d[0]; ++n) {
       const auto offset = (n * d[1] + c) * plane;
       for (int64_t j = 0; j < plane; ++j) {
-        y[offset + j] = x[offset + j] * a + b;
+        // Round the affine transform once, even when x * a nearly cancels b.
+        y[offset + j] = std::fma(x[offset + j], a, b);
       }
     }
   }
