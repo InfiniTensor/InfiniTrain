@@ -158,4 +158,30 @@ std::vector<std::shared_ptr<Tensor>> BatchNorm2d::ForwardWithActivation(
               : fn->Apply({input_tensors[0]});
   return {outputs[0]};
 }
+
+std::vector<std::shared_ptr<Tensor>> BatchNorm2d::ForwardWithAddActivation(
+    const std::vector<std::shared_ptr<Tensor>> &input_tensors,
+    int32_t act_type) {
+  CHECK_EQ(input_tensors.size(), 2);
+  if (is_training() && track_running_stats_) {
+    ++num_batches_tracked_;
+  }
+  const std::shared_ptr<Tensor> running_mean =
+      track_running_stats_ ? buffers_[kBufferRunningMeanName] : nullptr;
+  const std::shared_ptr<Tensor> running_var =
+      track_running_stats_ ? buffers_[kBufferRunningVarName] : nullptr;
+  const std::shared_ptr<Tensor> num_batches_tracked =
+      (is_training() && track_running_stats_)
+          ? buffers_[kBufferNumBatchesTrackedName]
+          : nullptr;
+
+  auto fn = std::make_shared<autograd::BatchNorm2d>(
+      is_training(), momentum_, eps_, running_mean, running_var,
+      num_batches_tracked, act_type, true);
+  auto outputs = affine_ ? fn->Apply({input_tensors[0], input_tensors[1],
+                                      parameters_[kParamWeightName],
+                                      parameters_[kParamBiasName]})
+                         : fn->Apply({input_tensors[0], input_tensors[1]});
+  return {outputs[0]};
+}
 }  // namespace infini_train::nn

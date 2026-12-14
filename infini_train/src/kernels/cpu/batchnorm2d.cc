@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <ostream>
@@ -55,15 +56,23 @@ inline float MaskCpuBnActDy(float x_f, float scale, float shift, float dy_f,
 
 std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
            std::shared_ptr<Tensor>>
-BatchNorm2dForward(const std::shared_ptr<Tensor> &input,
-                   const std::shared_ptr<Tensor> &weight,
-                   const std::shared_ptr<Tensor> &bias,
-                   const std::shared_ptr<Tensor> &running_mean,
-                   const std::shared_ptr<Tensor> &running_var,
-                   const std::shared_ptr<Tensor> &num_batches_tracked,
-                   bool training, float momentum, float eps, int32_t act_type) {
+BatchNorm2dForwardImpl(const std::shared_ptr<Tensor> &input,
+                       const std::shared_ptr<Tensor> &add_input,
+                       const std::shared_ptr<Tensor> &weight,
+                       const std::shared_ptr<Tensor> &bias,
+                       const std::shared_ptr<Tensor> &running_mean,
+                       const std::shared_ptr<Tensor> &running_var,
+                       const std::shared_ptr<Tensor> &num_batches_tracked,
+                       bool training, float momentum, float eps,
+                       int32_t act_type) {
   const auto &dims = input->Dims();
   CHECK_EQ(dims.size(), 4);
+  if (add_input) {
+    CHECK(add_input->Dims() == dims)
+        << "BatchNorm2dAddForward add_input dims mismatch";
+    CHECK_EQ(static_cast<int>(add_input->Dtype()),
+             static_cast<int>(input->Dtype()));
+  }
   const int64_t N = dims[0];
   const int64_t C = dims[1];
   const int64_t H = dims[2];
@@ -103,6 +112,8 @@ BatchNorm2dForward(const std::shared_ptr<Tensor> &input,
       {input->Dtype(), weight_dtype},
       [=]<typename T, typename TWeight>() {
         const T *x_ptr = static_cast<const T *>(input->DataPtr());
+        const T *add_ptr =
+            add_input ? static_cast<const T *>(add_input->DataPtr()) : nullptr;
         const TWeight *w_ptr =
             weight ? static_cast<const TWeight *>(weight->DataPtr()) : nullptr;
         const TWeight *b_ptr =
@@ -164,10 +175,13 @@ BatchNorm2dForward(const std::shared_ptr<Tensor> &input,
           const float shift = beta - mean * scale;
           for (int64_t n = 0; n < N; ++n) {
             const T *x_nc = x_ptr + (n * C + c) * HW;
+            const T *add_nc = add_ptr ? (add_ptr + (n * C + c) * HW) : nullptr;
             T *y_nc = y_ptr + (n * C + c) * HW;
             for (int64_t hw = 0; hw < HW; ++hw) {
-              const float raw =
-                  common::cpu::Cast<float>(x_nc[hw]) * scale + shift;
+              float raw = common::cpu::Cast<float>(x_nc[hw]) * scale + shift;
+              if (add_nc != nullptr) {
+                raw += common::cpu::Cast<float>(add_nc[hw]);
+              }
               y_nc[hw] = ApplyCpuBnActFwd<T>(raw, act_type);
             }
           }
@@ -176,6 +190,36 @@ BatchNorm2dForward(const std::shared_ptr<Tensor> &input,
       "CPU BatchNorm2dForward");
 
   return {output, save_mean, save_invstd};
+}
+
+std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
+           std::shared_ptr<Tensor>>
+BatchNorm2dForward(const std::shared_ptr<Tensor> &input,
+                   const std::shared_ptr<Tensor> &weight,
+                   const std::shared_ptr<Tensor> &bias,
+                   const std::shared_ptr<Tensor> &running_mean,
+                   const std::shared_ptr<Tensor> &running_var,
+                   const std::shared_ptr<Tensor> &num_batches_tracked,
+                   bool training, float momentum, float eps, int32_t act_type) {
+  return BatchNorm2dForwardImpl(input, nullptr, weight, bias, running_mean,
+                                running_var, num_batches_tracked, training,
+                                momentum, eps, act_type);
+}
+
+std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
+           std::shared_ptr<Tensor>>
+BatchNorm2dAddForward(const std::shared_ptr<Tensor> &input,
+                      const std::shared_ptr<Tensor> &add_input,
+                      const std::shared_ptr<Tensor> &weight,
+                      const std::shared_ptr<Tensor> &bias,
+                      const std::shared_ptr<Tensor> &running_mean,
+                      const std::shared_ptr<Tensor> &running_var,
+                      const std::shared_ptr<Tensor> &num_batches_tracked,
+                      bool training, float momentum, float eps,
+                      int32_t act_type) {
+  return BatchNorm2dForwardImpl(input, add_input, weight, bias, running_mean,
+                                running_var, num_batches_tracked, training,
+                                momentum, eps, act_type);
 }
 
 std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
@@ -294,6 +338,46 @@ BatchNorm2dBackward(const std::shared_ptr<Tensor> &input,
 
   return {grad_input, grad_weight, grad_bias};
 }
+
+std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
+           std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>
+BatchNorm2dAddActBackward(const std::shared_ptr<Tensor> &input,
+                          const std::shared_ptr<Tensor> &output,
+                          const std::shared_ptr<Tensor> &weight,
+                          const std::shared_ptr<Tensor> &bias,
+                          const std::shared_ptr<Tensor> &save_mean,
+                          const std::shared_ptr<Tensor> &save_invstd,
+                          const std::shared_ptr<Tensor> &grad_output,
+                          bool training, float eps, int32_t act_type,
+                          bool need_grad_add) {
+  auto grad_out_casted =
+      grad_output->Dtype() == input->Dtype()
+          ? grad_output
+          : std::make_shared<Tensor>(grad_output->To(input->Dtype()));
+  auto masked_dy = std::make_shared<Tensor>(input->Dims(), input->Dtype(),
+                                            input->GetDevice());
+  const std::size_t total = masked_dy->NumElements();
+  core::cpu::DispatchCpuFunc<INFINI_ALL_FLOATING_TYPES>(
+      input->Dtype(),
+      [=]<typename T>() {
+        const T *y_ptr = static_cast<const T *>(output->DataPtr());
+        const T *dy_ptr = static_cast<const T *>(grad_out_casted->DataPtr());
+        T *mdy_ptr = static_cast<T *>(masked_dy->DataPtr());
+#pragma omp parallel for
+        for (int64_t i = 0; i < static_cast<int64_t>(total); ++i) {
+          const float y_f = common::cpu::Cast<float>(y_ptr[i]);
+          const bool keep = (act_type == 1)
+                                ? !(y_f <= 0.0f)
+                                : (!(y_f <= 0.0f) && !(y_f >= 6.0f));
+          mdy_ptr[i] = keep ? dy_ptr[i] : common::cpu::Cast<T>(0.0f);
+        }
+      },
+      "CPU BatchNorm2dAddActMask");
+  auto [grad_input, grad_weight, grad_bias] = BatchNorm2dBackward(
+      input, weight, bias, save_mean, save_invstd, masked_dy, training, eps, 0);
+  return {grad_input, need_grad_add ? masked_dy : nullptr, grad_weight,
+          grad_bias};
+}
 }  // namespace infini_train::kernels::cpu
 
 #define REGISTER_CPU_BATCHNORM_KERNEL(kernel_name)                     \
@@ -301,6 +385,8 @@ BatchNorm2dBackward(const std::shared_ptr<Tensor> &input,
                   infini_train::kernels::cpu::kernel_name)
 
 REGISTER_CPU_BATCHNORM_KERNEL(BatchNorm2dForward)
+REGISTER_CPU_BATCHNORM_KERNEL(BatchNorm2dAddForward)
 REGISTER_CPU_BATCHNORM_KERNEL(BatchNorm2dBackward)
+REGISTER_CPU_BATCHNORM_KERNEL(BatchNorm2dAddActBackward)
 
 #undef REGISTER_CPU_BATCHNORM_KERNEL

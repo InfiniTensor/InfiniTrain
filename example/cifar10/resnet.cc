@@ -39,6 +39,18 @@ bool UseVisionFusion() {
   }();
   return enabled;
 }
+
+bool UseBnAddFusion() {
+  static const bool enabled = []() {
+    if (!UseVisionFusion()) {
+      return false;
+    }
+    const char *env = std::getenv("INFINITRAIN_DISABLE_BN_ADD_FUSION");
+    return !(env != nullptr &&
+             (std::strcmp(env, "1") == 0 || std::strcmp(env, "true") == 0));
+  }();
+  return enabled;
+}
 }  // namespace
 
 BasicBlock::BasicBlock(int64_t inplanes, int64_t planes, int64_t stride,
@@ -73,14 +85,18 @@ std::vector<std::shared_ptr<Tensor>> BasicBlock::Forward(
     out = (*modules_["relu"])({out})[0];
   }
   out = (*modules_["conv2"])({out})[0];
-  out = (*modules_["bn2"])({out})[0];
-
   auto identity = has_downsample_ ? (*modules_["downsample"])({x})[0] : x;
-  if (UseVisionFusion()) {
-    out = std::make_shared<autograd::AddReLU>()->Apply({out, identity})[0];
+  if (UseBnAddFusion()) {
+    out = static_cast<nn::BatchNorm2d *>(modules_["bn2"].get())
+              ->ForwardWithAddActivation({out, identity}, 1)[0];
   } else {
-    out = std::make_shared<autograd::Add>()->Apply({out, identity})[0];
-    out = (*modules_["relu"])({out})[0];
+    out = (*modules_["bn2"])({out})[0];
+    if (UseVisionFusion()) {
+      out = std::make_shared<autograd::AddReLU>()->Apply({out, identity})[0];
+    } else {
+      out = std::make_shared<autograd::Add>()->Apply({out, identity})[0];
+      out = (*modules_["relu"])({out})[0];
+    }
   }
   return {out};
 }

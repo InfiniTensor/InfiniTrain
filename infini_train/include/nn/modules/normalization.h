@@ -67,6 +67,12 @@ class BatchNorm2d : public CloneableModule<BatchNorm2d> {
       const std::vector<std::shared_ptr<Tensor>> &input_tensors,
       int32_t act_type);
 
+  // Fused BatchNorm2d + residual Add + Activation (act_type: 0=None, 1=ReLU,
+  // 2=ReLU6). input_tensors = {x, add_input}.
+  std::vector<std::shared_ptr<Tensor>> ForwardWithAddActivation(
+      const std::vector<std::shared_ptr<Tensor>> &input_tensors,
+      int32_t act_type);
+
   void LoadStateDict(
       const std::unordered_map<std::string, std::shared_ptr<Tensor>>
           &state_dict) override;

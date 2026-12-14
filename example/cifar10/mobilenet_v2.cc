@@ -49,6 +49,55 @@ bool UseVisionFusion() {
   return enabled;
 }
 
+bool UseBnAddFusion() {
+  static const bool enabled = []() {
+    if (!UseVisionFusion()) {
+      return false;
+    }
+    const char *env = std::getenv("INFINITRAIN_DISABLE_BN_ADD_FUSION");
+    return !(env != nullptr &&
+             (std::strcmp(env, "1") == 0 || std::strcmp(env, "true") == 0));
+  }();
+  return enabled;
+}
+
+class FusedInvertedResidualConv
+    : public nn::CloneableModule<FusedInvertedResidualConv> {
+ public:
+  static constexpr char kType[] = "Sequential";
+
+  explicit FusedInvertedResidualConv(
+      std::vector<std::shared_ptr<nn::Module>> &&layers)
+      : CloneableModule(kType), num_layers_(static_cast<int>(layers.size())) {
+    for (int i = 0; i < num_layers_; ++i) {
+      modules_[std::to_string(i)] = std::move(layers[i]);
+    }
+  }
+
+  std::vector<std::shared_ptr<Tensor>> Forward(
+      const std::vector<std::shared_ptr<Tensor>> &input_tensors) override {
+    auto h = input_tensors;
+    for (int i = 0; i < num_layers_; ++i) {
+      h = (*modules_[std::to_string(i)])(h);
+    }
+    return h;
+  }
+
+  std::vector<std::shared_ptr<Tensor>> ForwardWithResidual(
+      const std::shared_ptr<Tensor> &x) {
+    std::vector<std::shared_ptr<Tensor>> h = {x};
+    for (int i = 0; i + 1 < num_layers_; ++i) {
+      h = (*modules_[std::to_string(i)])(h);
+    }
+    return static_cast<nn::BatchNorm2d *>(
+               modules_[std::to_string(num_layers_ - 1)].get())
+        ->ForwardWithAddActivation({h[0], x}, 0);
+  }
+
+ private:
+  int num_layers_ = 0;
+};
+
 class FusedConvBNReLU6 : public nn::CloneableModule<FusedConvBNReLU6> {
  public:
   static constexpr char kType[] = "Sequential";
@@ -103,13 +152,18 @@ InvertedResidual::InvertedResidual(int64_t inp, int64_t oup, int64_t stride,
                                                 false, device));
   layers.push_back(
       std::make_shared<nn::BatchNorm2d>(oup, 1e-5f, 0.1f, true, true, device));
-  modules_["conv"] = std::make_shared<nn::Sequential>(std::move(layers));
+  modules_["conv"] =
+      std::make_shared<FusedInvertedResidualConv>(std::move(layers));
 }
 
 std::vector<std::shared_ptr<Tensor>> InvertedResidual::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
   const auto &x = input_tensors[0];
+  if (use_res_connect_ && UseBnAddFusion()) {
+    return static_cast<FusedInvertedResidualConv *>(modules_["conv"].get())
+        ->ForwardWithResidual(x);
+  }
   auto out = (*modules_["conv"])({x})[0];
   if (use_res_connect_) {
     out = std::make_shared<autograd::Add>()->Apply({x, out})[0];

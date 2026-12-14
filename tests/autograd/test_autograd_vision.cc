@@ -13,6 +13,7 @@
 #include "infini_train/include/autograd/activations.h"
 #include "infini_train/include/autograd/conv.h"
 #include "infini_train/include/autograd/dropout.h"
+#include "infini_train/include/autograd/elementwise.h"
 #include "infini_train/include/autograd/normalization.h"
 #include "infini_train/include/autograd/pooling.h"
 #include "infini_train/include/core/runtime/device_guard.h"
@@ -887,6 +888,99 @@ TEST_P(AutogradVisionTest, FusedBatchNormActivationAndAddReLU) {
     EXPECT_NEAR(op[i], s > 0.0f ? s : 0.0f, 1e-6f);
     EXPECT_NEAR(gap[i], s > 0.0f ? 1.0f : 0.0f, 1e-6f);
     EXPECT_NEAR(gbp[i], s > 0.0f ? 1.0f : 0.0f, 1e-6f);
+  }
+}
+
+TEST_P(AutogradVisionTest, FusedBatchNorm2dAddAndAddReLUExact) {
+  struct Shape {
+    int64_t N, C, H, W;
+  };
+  // Covers RegCached (2x8x8x8), Two-Pass (32x8x16x16), and Scalar (2x4x5x5).
+  const std::vector<Shape> shapes = {
+      {2, 8, 8, 8},
+      {32, 8, 16, 16},
+      {2, 4, 5, 5},
+  };
+  for (const auto &sh : shapes) {
+    const size_t total = static_cast<size_t>(sh.N * sh.C * sh.H * sh.W);
+    std::vector<float> x_vals(total), add_vals(total), dy_vals(total);
+    std::vector<float> w_vals(sh.C), b_vals(sh.C);
+    for (size_t i = 0; i < total; ++i) {
+      x_vals[i] =
+          static_cast<float>((static_cast<int>(i * 19 + 5) % 29) - 14) * 0.13f;
+      add_vals[i] =
+          static_cast<float>((static_cast<int>(i * 23 + 7) % 31) - 15) * 0.11f;
+      dy_vals[i] =
+          static_cast<float>((static_cast<int>(i * 13 + 3) % 23) - 11) * 0.07f;
+    }
+    for (int64_t c = 0; c < sh.C; ++c) {
+      w_vals[c] = 0.7f + 0.08f * static_cast<float>(c);
+      b_vals[c] = -0.25f + 0.05f * static_cast<float>(c);
+    }
+
+    for (const int32_t act_type : {0, 1}) {
+      auto make_t = [&](const std::vector<float> &v,
+                        const std::vector<int64_t> &dims, bool req_grad) {
+        auto t = std::make_shared<Tensor>(v.data(), dims, DataType::kFLOAT32,
+                                          GetDevice());
+        t->set_requires_grad(req_grad);
+        return t;
+      };
+      const std::vector<int64_t> d4 = {sh.N, sh.C, sh.H, sh.W};
+      const std::vector<int64_t> d1 = {sh.C};
+
+      // Reference unfused: BN(x) + add_in (-> ReLU)
+      auto x1 = make_t(x_vals, d4, true);
+      auto a1 = make_t(add_vals, d4, true);
+      auto w1 = make_t(w_vals, d1, true);
+      auto b1 = make_t(b_vals, d1, true);
+      auto rm1 = std::make_shared<Tensor>(d1, DataType::kFLOAT32, GetDevice());
+      auto rv1 = std::make_shared<Tensor>(d1, DataType::kFLOAT32, GetDevice());
+      rm1->Fill(0.0f);
+      rv1->Fill(1.0f);
+      auto bn1 = std::make_shared<autograd::BatchNorm2d>(true, 0.1f, 1e-5f, rm1,
+                                                         rv1, nullptr, 0)
+                     ->Apply({x1, w1, b1})[0];
+      auto y1 = (act_type == 1)
+                    ? std::make_shared<autograd::AddReLU>()->Apply({bn1, a1})[0]
+                    : std::make_shared<autograd::Add>()->Apply({bn1, a1})[0];
+      y1->Backward(make_t(dy_vals, d4, false));
+
+      // Fused BatchNorm2dAdd / BatchNorm2dAddReLU
+      auto x2 = make_t(x_vals, d4, true);
+      auto a2 = make_t(add_vals, d4, true);
+      auto w2 = make_t(w_vals, d1, true);
+      auto b2 = make_t(b_vals, d1, true);
+      auto rm2 = std::make_shared<Tensor>(d1, DataType::kFLOAT32, GetDevice());
+      auto rv2 = std::make_shared<Tensor>(d1, DataType::kFLOAT32, GetDevice());
+      rm2->Fill(0.0f);
+      rv2->Fill(1.0f);
+      auto y2 = std::make_shared<autograd::BatchNorm2d>(
+                    true, 0.1f, 1e-5f, rm2, rv2, nullptr, act_type, true)
+                    ->Apply({x2, a2, w2, b2})[0];
+      y2->Backward(make_t(dy_vals, d4, false));
+
+      auto expect_same = [&](const std::shared_ptr<Tensor> &t1,
+                             const std::shared_ptr<Tensor> &t2, float tol) {
+        auto c1 = t1->To(Device());
+        auto c2 = t2->To(Device());
+        core::GetDeviceGuardImpl(GetDevice().type())
+            ->SynchronizeDevice(GetDevice());
+        const float *p1 = static_cast<const float *>(c1.DataPtr());
+        const float *p2 = static_cast<const float *>(c2.DataPtr());
+        for (size_t i = 0; i < c1.NumElements(); ++i) {
+          ASSERT_NEAR(p1[i], p2[i], tol) << "N=" << sh.N << " H=" << sh.H
+                                         << " act=" << act_type << " idx=" << i;
+        }
+      };
+      expect_same(y1, y2, 1e-5f);
+      expect_same(x1->grad(), x2->grad(), 1e-4f);
+      expect_same(a1->grad(), a2->grad(), 1e-5f);
+      expect_same(w1->grad(), w2->grad(), 1e-4f);
+      expect_same(b1->grad(), b2->grad(), 1e-4f);
+      expect_same(rm1, rm2, 1e-6f);
+      expect_same(rv1, rv2, 1e-6f);
+    }
   }
 }
 
