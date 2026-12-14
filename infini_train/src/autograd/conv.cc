@@ -119,6 +119,12 @@ std::vector<std::shared_ptr<Tensor>> Conv2d::BackwardImpl(
       need_grad_input && need_grad_weight && cached_v != nullptr &&
       Dispatcher::Instance().HasKernel(
           {device, "Conv2dBackwardInputAndWeightCachedV"});
+  const bool can_dual_flat = !can_dual_cached_v && need_grad_input &&
+                             need_grad_weight && cached_v == nullptr &&
+                             input != nullptr && weight != nullptr &&
+                             groups_ == 1 &&
+                             Dispatcher::Instance().HasKernel(
+                                 {device, "Conv2dBackwardInputAndWeightFlat"});
   if (can_dual_cached_v) {
     const std::shared_ptr<Tensor> accum_arg =
         (accum_grad_input0 != nullptr &&
@@ -131,6 +137,22 @@ std::vector<std::shared_ptr<Tensor>> Conv2d::BackwardImpl(
             .Call<std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>>(
                 {device, "Conv2dBackwardInputAndWeightCachedV"}, weight,
                 cached_v, grad_output, accum_arg, input_dims_, weight_dims_,
+                stride_.first, stride_.second, padding_.first, padding_.second,
+                dilation_.first, dilation_.second, groups_);
+    grad_input = std::move(gi);
+    grad_weight = std::move(gw);
+  } else if (can_dual_flat) {
+    const std::shared_ptr<Tensor> accum_arg =
+        (accum_grad_input0 != nullptr &&
+         accum_grad_input0->Dtype() == grad_output->Dtype() &&
+         accum_grad_input0->Dims() == input_dims_)
+            ? accum_grad_input0
+            : nullptr;
+    auto [gi, gw] =
+        Dispatcher::Instance()
+            .Call<std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>>(
+                {device, "Conv2dBackwardInputAndWeightFlat"}, input, weight,
+                grad_output, accum_arg, input_dims_, weight_dims_,
                 stride_.first, stride_.second, padding_.first, padding_.second,
                 dilation_.first, dilation_.second, groups_);
     grad_input = std::move(gi);

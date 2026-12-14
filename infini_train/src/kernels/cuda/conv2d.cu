@@ -261,6 +261,18 @@ inline bool AllowPointwiseBatchedBackwardWeight() {
   return enabled;
 }
 
+inline bool UseConvFusedFlatDy() {
+  static const bool enabled = []() {
+    const char *env = std::getenv("INFINITRAIN_CONV_FUSED_FLAT_DY");
+    if (env != nullptr &&
+        (std::strcmp(env, "0") == 0 || std::strcmp(env, "false") == 0)) {
+      return false;
+    }
+    return true;
+  }();
+  return enabled;
+}
+
 inline bool ShouldUseWinograd4x3(bool /*is_fp32*/, int64_t C_in, int64_t C_out,
                                  int64_t H_in, int64_t W_in, int64_t H_out,
                                  int64_t W_out, int64_t kH, int64_t kW,
@@ -10261,6 +10273,325 @@ Conv2dBackwardInputAndWeightCachedV(
 
   return {grad_input, grad_weight};
 }
+
+std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>
+Conv2dBackwardInputAndWeightFlat(
+    const std::shared_ptr<Tensor> &input, const std::shared_ptr<Tensor> &weight,
+    const std::shared_ptr<Tensor> &grad_output,
+    const std::shared_ptr<Tensor> &accum_grad_input,
+    const std::vector<int64_t> &input_dims,
+    const std::vector<int64_t> &weight_dims, int64_t sH, int64_t sW, int64_t pH,
+    int64_t pW, int64_t dH, int64_t dW, int64_t groups) {
+  const int64_t N = input_dims[0];
+  const int64_t C_in = input_dims[1];
+  const int64_t H_in = input_dims[2];
+  const int64_t W_in = input_dims[3];
+  const int64_t C_out = weight_dims[0];
+  const int64_t kH = weight_dims[2];
+  const int64_t kW = weight_dims[3];
+  const auto &dy_dims = grad_output->Dims();
+  const int64_t H_out = dy_dims[2];
+  const int64_t W_out = dy_dims[3];
+  const int64_t HW_out = H_out * W_out;
+  const int64_t HW_in = H_in * W_in;
+  const auto compute_dtype = input->Dtype();
+  const int64_t elem_size = (compute_dtype == DataType::kFLOAT32)
+                                ? 4
+                                : ((compute_dtype == DataType::kBFLOAT16 ||
+                                    compute_dtype == DataType::kFLOAT16)
+                                       ? 2
+                                       : 8);
+
+  const bool is_1x1_pw_flat =
+      (groups == 1 && N > 1 && kH == 1 && kW == 1 && sH == 1 && sW == 1 &&
+       pH == 0 && pW == 0 && HW_out < GetPointwiseBatchedMinHW() &&
+       (C_in + C_out) * N * HW_out * elem_size <= kConvWorkspaceBytes);
+  const bool is_3x3_s2_p1 =
+      (groups == 1 && N > 1 && kH == 3 && kW == 3 && sH == 2 && sW == 2 &&
+       pH == 1 && pW == 1 && dH == 1 && dW == 1 && H_in == 2 * H_out &&
+       W_in == 2 * W_out);
+  const bool is_1x1_s2_p0 =
+      (groups == 1 && N > 1 && kH == 1 && kW == 1 && sH == 2 && sW == 2 &&
+       pH == 0 && pW == 0 && dH == 1 && dW == 1 && H_in == 2 * H_out &&
+       W_in == 2 * W_out);
+  const bool can_fuse = UseConvFusedFlatDy() &&
+                        weight->Dtype() == compute_dtype &&
+                        (is_1x1_pw_flat || is_3x3_s2_p1 || is_1x1_s2_p0);
+  if (!can_fuse) {
+    auto gi =
+        Conv2dBackwardInputImpl(weight, grad_output, accum_grad_input,
+                                input_dims, sH, sW, pH, pW, dH, dW, groups);
+    auto gw = Conv2dBackwardWeight(input, grad_output, weight_dims, sH, sW, pH,
+                                   pW, dH, dW, groups);
+    return {std::move(gi), std::move(gw)};
+  }
+
+  auto device = grad_output->GetDevice();
+  auto grad_out_casted =
+      grad_output->Dtype() == compute_dtype
+          ? grad_output
+          : std::make_shared<Tensor>(grad_output->To(compute_dtype));
+  const auto weight_out_dtype = (compute_dtype == DataType::kBFLOAT16)
+                                    ? DataType::kFLOAT32
+                                    : compute_dtype;
+  const bool use_accum = accum_grad_input != nullptr &&
+                         accum_grad_input->Dtype() == compute_dtype &&
+                         accum_grad_input->Dims() == input_dims;
+  auto grad_input =
+      use_accum ? accum_grad_input
+                : std::make_shared<Tensor>(input_dims, compute_dtype, device);
+  auto grad_weight =
+      std::make_shared<Tensor>(weight_dims, weight_out_dtype, device);
+  if (grad_input->NumElements() == 0 || grad_weight->NumElements() == 0) {
+    return {grad_input, grad_weight};
+  }
+
+  const auto &cuda_stream =
+      dynamic_cast<infini_train::core::cuda::CudaStream *>(
+          infini_train::core::GetDeviceGuardImpl(device.type())
+              ->GetStream(device))
+          ->cuda_stream();
+
+  core::cuda::DispatchCudaFunc<DataTypeList<INFINI_ALL_FLOATING_TYPES>,
+                               DataTypeList<INFINI_ALL_FLOATING_TYPES>>(
+      {compute_dtype, weight_out_dtype},
+      [=]<typename TIn, typename TOut>() {
+        const TIn *x_ptr = static_cast<const TIn *>(input->DataPtr());
+        const TIn *w_ptr = static_cast<const TIn *>(weight->DataPtr());
+        const TIn *dy_ptr =
+            static_cast<const TIn *>(grad_out_casted->DataPtr());
+        TIn *dx_ptr = static_cast<TIn *>(grad_input->DataPtr());
+        TOut *dw_ptr = static_cast<TOut *>(grad_weight->DataPtr());
+
+        if (is_1x1_pw_flat) {
+          const int64_t M_flat = N * HW_out;
+          // Slot 0: dy_flat (computed ONCE, reused for both dX and dW GEMMs).
+          TIn *dy_flat = static_cast<TIn *>(GetConvWorkspace(
+              device, 0, static_cast<size_t>(C_out * M_flat) * sizeof(TIn)));
+          // Slot 1: dx_flat (dX), then immediately reused for x_perm (dW),
+          // keeping peak VRAM at +0 MB (no Slot 2 allocation).
+          TIn *slot1_buf = static_cast<TIn *>(GetConvWorkspace(
+              device, 1, static_cast<size_t>(C_in * M_flat) * sizeof(TIn)));
+
+          LaunchPermuteBCHWtoCBHW(dy_ptr, dy_flat, N, C_out, HW_out,
+                                  cuda_stream);
+
+          Dispatcher::Instance().Call<void>(
+              {device.type(), "Gemm"}, device,
+              GemmParams{
+                  .trans_a = GemmTranspose::kNoTranspose,
+                  .trans_b = GemmTranspose::kTranspose,
+                  .m = static_cast<int>(M_flat),
+                  .n = static_cast<int>(C_in),
+                  .k = static_cast<int>(C_out),
+                  .A = dy_flat,
+                  .lda = static_cast<int>(M_flat),
+                  .B = w_ptr,
+                  .ldb = static_cast<int>(C_in),
+                  .C = slot1_buf,
+                  .ldc = static_cast<int>(M_flat),
+                  .alpha = 1.0f,
+                  .beta = 0.0f,
+                  .batch_count = 1,
+                  .input_dtype = compute_dtype,
+                  .output_dtype = compute_dtype,
+              });
+
+          if (use_accum) {
+            LaunchPermuteCBHWtoBCHW<TIn, true>(
+                slot1_buf, static_cast<const TIn *>(nullptr), dx_ptr, N, C_in,
+                HW_out, cuda_stream);
+          } else {
+            LaunchPermuteCBHWtoBCHW<TIn, false>(
+                slot1_buf, static_cast<const TIn *>(nullptr), dx_ptr, N, C_in,
+                HW_out, cuda_stream);
+          }
+
+          // Reuse Slot 1 for x_perm while dy_flat stays L2-hot in Slot 0!
+          LaunchPermuteBCHWtoCBHW(x_ptr, slot1_buf, N, C_in, HW_out,
+                                  cuda_stream);
+
+          Dispatcher::Instance().Call<void>(
+              {device.type(), "Gemm"}, device,
+              GemmParams{
+                  .trans_a = GemmTranspose::kTranspose,
+                  .trans_b = GemmTranspose::kNoTranspose,
+                  .m = static_cast<int>(C_in),
+                  .n = static_cast<int>(C_out),
+                  .k = static_cast<int>(M_flat),
+                  .A = slot1_buf,
+                  .lda = static_cast<int>(M_flat),
+                  .B = dy_flat,
+                  .ldb = static_cast<int>(M_flat),
+                  .C = dw_ptr,
+                  .ldc = static_cast<int>(C_in),
+                  .alpha = 1.0f,
+                  .beta = 0.0f,
+                  .batch_count = 1,
+                  .input_dtype = compute_dtype,
+                  .output_dtype = weight_out_dtype,
+              });
+          return;
+        }
+
+        // Stride-2 fast path (3x3 s=2 p=1 or 1x1 s=2 p=0): share dy_flat_ptr
+        // in Slot 1 across dX and dW inside the same chunk loop (+0 MB VRAM).
+        const int64_t K = C_in * kH * kW;
+        const int64_t col_elems_per_img = K * HW_out;
+        const int64_t dy_elems_per_img = C_out * HW_out;
+        const int64_t bytes_per_img = (col_elems_per_img + dy_elems_per_img) *
+                                      static_cast<int64_t>(sizeof(TIn));
+        const int64_t chunk_n = std::max<int64_t>(
+            1, std::min<int64_t>(N, kConvWorkspaceBytes /
+                                        std::max<int64_t>(bytes_per_img, 1)));
+        TIn *col_ptr = static_cast<TIn *>(GetConvWorkspace(
+            device, 0,
+            static_cast<size_t>(chunk_n * col_elems_per_img) * sizeof(TIn)));
+        TIn *dy_flat_ptr = static_cast<TIn *>(GetConvWorkspace(
+            device, 1,
+            static_cast<size_t>(chunk_n * dy_elems_per_img) * sizeof(TIn)));
+
+        constexpr unsigned int kBlock = 256;
+        const FastDivMod w_out_div(W_out);
+        const FastDivMod hw_out_div(HW_out);
+        for (int64_t b0 = 0; b0 < N; b0 += chunk_n) {
+          const int64_t cur_b = std::min(chunk_n, N - b0);
+          const int64_t M_flat = cur_b * HW_out;
+          const TIn *dy_gemm_ptr = nullptr;
+          if (cur_b == 1) {
+            dy_gemm_ptr = dy_ptr + b0 * C_out * HW_out;
+          } else {
+            LaunchPermuteBCHWtoCBHW(dy_ptr + b0 * C_out * HW_out, dy_flat_ptr,
+                                    cur_b, C_out, HW_out, cuda_stream);
+            dy_gemm_ptr = dy_flat_ptr;
+          }
+
+          // 1. dX GEMM + Col2Im
+          Dispatcher::Instance().Call<void>(
+              {device.type(), "Gemm"}, device,
+              GemmParams{
+                  .trans_a = GemmTranspose::kNoTranspose,
+                  .trans_b = GemmTranspose::kTranspose,
+                  .m = static_cast<int>(M_flat),
+                  .n = static_cast<int>(K),
+                  .k = static_cast<int>(C_out),
+                  .A = dy_gemm_ptr,
+                  .lda = static_cast<int>(M_flat),
+                  .B = w_ptr,
+                  .ldb = static_cast<int>(K),
+                  .C = col_ptr,
+                  .ldc = static_cast<int>(M_flat),
+                  .alpha = 1.0f,
+                  .beta = 0.0f,
+                  .batch_count = 1,
+                  .input_dtype = compute_dtype,
+                  .output_dtype = compute_dtype,
+              });
+
+          TIn *dx_chunk = dx_ptr + b0 * C_in * HW_in;
+          if (is_3x3_s2_p1) {
+            if (use_accum) {
+              Col2ImFlat3x3S2P1FastKernel<TIn, true>
+                  <<<Make2DGrid(M_flat, C_in, kBlock), kBlock, 0,
+                     cuda_stream>>>(
+                      col_ptr, dx_chunk, static_cast<int32_t>(cur_b),
+                      static_cast<int32_t>(C_in), static_cast<int32_t>(H_out),
+                      w_out_div, hw_out_div);
+            } else {
+              Col2ImFlat3x3S2P1FastKernel<TIn, false>
+                  <<<Make2DGrid(M_flat, C_in, kBlock), kBlock, 0,
+                     cuda_stream>>>(
+                      col_ptr, dx_chunk, static_cast<int32_t>(cur_b),
+                      static_cast<int32_t>(C_in), static_cast<int32_t>(H_out),
+                      w_out_div, hw_out_div);
+            }
+          } else {
+            bool dispatched_vec4 = false;
+            if constexpr (sizeof(TIn) == 2) {
+              if ((W_out & 3) == 0 && Is16ByteAligned(col_ptr) &&
+                  Is16ByteAligned(dx_chunk)) {
+                const int64_t W_v = W_out / 4;
+                const int64_t HW_v = H_out * W_v;
+                if (use_accum) {
+                  Col2ImFlat1x1S2Vec4Kernel<TIn, true>
+                      <<<Make2DGrid(cur_b * HW_v, C_in, kBlock), kBlock, 0,
+                         cuda_stream>>>(
+                          col_ptr, dx_chunk, static_cast<int32_t>(cur_b),
+                          static_cast<int32_t>(C_in),
+                          static_cast<int32_t>(H_out), FastDivMod(W_v),
+                          ExactLog2OrNeg1(W_v), FastDivMod(HW_v),
+                          ExactLog2OrNeg1(HW_v));
+                } else {
+                  Col2ImFlat1x1S2Vec4Kernel<TIn, false>
+                      <<<Make2DGrid(cur_b * HW_v, C_in, kBlock), kBlock, 0,
+                         cuda_stream>>>(
+                          col_ptr, dx_chunk, static_cast<int32_t>(cur_b),
+                          static_cast<int32_t>(C_in),
+                          static_cast<int32_t>(H_out), FastDivMod(W_v),
+                          ExactLog2OrNeg1(W_v), FastDivMod(HW_v),
+                          ExactLog2OrNeg1(HW_v));
+                }
+                dispatched_vec4 = true;
+              }
+            }
+            if (!dispatched_vec4) {
+              if (use_accum) {
+                Col2ImFlat1x1S2FastKernel<TIn, true>
+                    <<<Make2DGrid(M_flat, C_in, kBlock), kBlock, 0,
+                       cuda_stream>>>(
+                        col_ptr, dx_chunk, static_cast<int32_t>(cur_b),
+                        static_cast<int32_t>(C_in), static_cast<int32_t>(H_out),
+                        w_out_div, hw_out_div);
+              } else {
+                Col2ImFlat1x1S2FastKernel<TIn, false>
+                    <<<Make2DGrid(M_flat, C_in, kBlock), kBlock, 0,
+                       cuda_stream>>>(
+                        col_ptr, dx_chunk, static_cast<int32_t>(cur_b),
+                        static_cast<int32_t>(C_in), static_cast<int32_t>(H_out),
+                        w_out_div, hw_out_div);
+              }
+            }
+          }
+
+          // 2. dW Im2Col + GEMM (reusing Slot 0 col_ptr and Slot 1 dy_gemm_ptr)
+          if (is_3x3_s2_p1) {
+            Im2ColFlat3x3S2P1Kernel<<<Make2DGrid(M_flat, C_in, kBlock), kBlock,
+                                      0, cuda_stream>>>(
+                x_ptr + b0 * C_in * HW_in, col_ptr, static_cast<int32_t>(cur_b),
+                static_cast<int32_t>(C_in), static_cast<int32_t>(H_in),
+                static_cast<int32_t>(W_in), w_out_div, hw_out_div);
+          } else {
+            LaunchIm2ColFlat1x1S2<TIn>(x_ptr + b0 * C_in * HW_in, col_ptr,
+                                       cur_b, C_in, H_in, W_in, H_out, W_out,
+                                       w_out_div, hw_out_div, cuda_stream);
+          }
+
+          Dispatcher::Instance().Call<void>(
+              {device.type(), "Gemm"}, device,
+              GemmParams{
+                  .trans_a = GemmTranspose::kTranspose,
+                  .trans_b = GemmTranspose::kNoTranspose,
+                  .m = static_cast<int>(K),
+                  .n = static_cast<int>(C_out),
+                  .k = static_cast<int>(M_flat),
+                  .A = col_ptr,
+                  .lda = static_cast<int>(M_flat),
+                  .B = dy_gemm_ptr,
+                  .ldb = static_cast<int>(M_flat),
+                  .C = dw_ptr,
+                  .ldc = static_cast<int>(K),
+                  .alpha = 1.0f,
+                  .beta = (b0 == 0) ? 0.0f : 1.0f,
+                  .batch_count = 1,
+                  .input_dtype = compute_dtype,
+                  .output_dtype = weight_out_dtype,
+              });
+        }
+      },
+      "CUDA Conv2dBackwardInputAndWeightFlat");
+
+  return {grad_input, grad_weight};
+}
 }  // namespace infini_train::kernels::cuda
 
 #define REGISTER_CUDA_CONV2D_KERNEL(kernel_name)                        \
@@ -10274,6 +10605,7 @@ REGISTER_CUDA_CONV2D_KERNEL(Conv2dBackwardInputAccum)
 REGISTER_CUDA_CONV2D_KERNEL(Conv2dBackwardWeight)
 REGISTER_CUDA_CONV2D_KERNEL(Conv2dBackwardWeightCachedV)
 REGISTER_CUDA_CONV2D_KERNEL(Conv2dBackwardInputAndWeightCachedV)
+REGISTER_CUDA_CONV2D_KERNEL(Conv2dBackwardInputAndWeightFlat)
 REGISTER_CUDA_CONV2D_KERNEL(Conv2dBackwardBias)
 
 #undef REGISTER_CUDA_CONV2D_KERNEL

@@ -1384,4 +1384,177 @@ TEST_P(AutogradVisionTest, V14FusedGradAccumDualDyAndHybridSmemBnExact) {
   }
 }
 
+TEST_P(AutogradVisionTest, V15Wave512HalfRegBnAndFusedFlatDyConvExact) {
+  if (!GetDevice().IsCUDA()) {
+    GTEST_SKIP() << "V15 CUDA kernel verification requires CUDA";
+  }
+
+  auto expect_close = [&](const std::shared_ptr<Tensor> &a,
+                          const std::shared_ptr<Tensor> &b, float tol,
+                          const char *tag) {
+    auto af = (a->Dtype() == DataType::kFLOAT32)
+                  ? a->To(Device())
+                  : a->To(DataType::kFLOAT32).To(Device());
+    auto bf = (b->Dtype() == DataType::kFLOAT32)
+                  ? b->To(Device())
+                  : b->To(DataType::kFLOAT32).To(Device());
+    core::GetDeviceGuardImpl(GetDevice().type())
+        ->SynchronizeDevice(GetDevice());
+    const float *pa = static_cast<const float *>(af.DataPtr());
+    const float *pb = static_cast<const float *>(bf.DataPtr());
+    ASSERT_EQ(af.NumElements(), bf.NumElements()) << tag;
+    for (size_t i = 0; i < af.NumElements(); ++i) {
+      ASSERT_NEAR(pa[i], pb[i], tol) << tag << " idx=" << i;
+    }
+  };
+
+  // 1) V15-1/2A/3A: C=192 (>170 SMs on RTX 5090), N=128, H=16, W=16 BF16
+  //    (M_v = 4096) exercises zero-spill uint4 RegCachedForward<512, 8, 2> and
+  //    HalfRegBackward<512, 8, 2> for ActType {1, 2} against unfused CUDA BN.
+  {
+    const int64_t N = 128, C = 192, H = 16, W = 16;
+    const size_t total = static_cast<size_t>(N * C * H * W);
+    std::vector<float> xv(total), dyv(total);
+    std::vector<float> wv(C), bv(C);
+    for (size_t i = 0; i < total; ++i) {
+      xv[i] =
+          static_cast<float>((static_cast<int>(i * 17 + 7) % 29) - 14) * 0.12f;
+      dyv[i] =
+          static_cast<float>((static_cast<int>(i * 11 + 5) % 23) - 11) * 0.04f;
+    }
+    for (int64_t c = 0; c < C; ++c) {
+      wv[c] = 0.75f + 0.002f * static_cast<float>(c);
+      bv[c] = -0.15f + 0.0015f * static_cast<float>(c);
+    }
+    const std::vector<int64_t> d4 = {N, C, H, W};
+    const std::vector<int64_t> d1 = {C};
+    auto x_base =
+        std::make_shared<Tensor>(xv.data(), d4, DataType::kFLOAT32, GetDevice())
+            ->To(DataType::kBFLOAT16);
+    auto dy_base = std::make_shared<Tensor>(dyv.data(), d4, DataType::kFLOAT32,
+                                            GetDevice())
+                       ->To(DataType::kBFLOAT16);
+
+    for (const int32_t act_type : {1, 2}) {
+      auto x1 = std::make_shared<Tensor>(x_base);
+      x1->set_requires_grad(true);
+      auto w1 = std::make_shared<Tensor>(wv.data(), d1, DataType::kFLOAT32,
+                                         GetDevice());
+      w1->set_requires_grad(true);
+      auto b1 = std::make_shared<Tensor>(bv.data(), d1, DataType::kFLOAT32,
+                                         GetDevice());
+      b1->set_requires_grad(true);
+      auto rm1 = std::make_shared<Tensor>(d1, DataType::kFLOAT32, GetDevice());
+      auto rv1 = std::make_shared<Tensor>(d1, DataType::kFLOAT32, GetDevice());
+      rm1->Fill(0.0f);
+      rv1->Fill(1.0f);
+      auto dy1 = std::make_shared<Tensor>(dy_base);
+      auto h1 = std::make_shared<autograd::BatchNorm2d>(true, 0.1f, 1e-5f, rm1,
+                                                        rv1, nullptr, 0)
+                    ->Apply({x1, w1, b1})[0];
+      auto y1 = (act_type == 1)
+                    ? std::make_shared<autograd::ReLU>()->Apply({h1})[0]
+                    : std::make_shared<autograd::ReLU6>()->Apply({h1})[0];
+      y1->Backward(dy1);
+
+      auto x2 = std::make_shared<Tensor>(x_base);
+      x2->set_requires_grad(true);
+      auto w2 = std::make_shared<Tensor>(wv.data(), d1, DataType::kFLOAT32,
+                                         GetDevice());
+      w2->set_requires_grad(true);
+      auto b2 = std::make_shared<Tensor>(bv.data(), d1, DataType::kFLOAT32,
+                                         GetDevice());
+      b2->set_requires_grad(true);
+      auto rm2 = std::make_shared<Tensor>(d1, DataType::kFLOAT32, GetDevice());
+      auto rv2 = std::make_shared<Tensor>(d1, DataType::kFLOAT32, GetDevice());
+      rm2->Fill(0.0f);
+      rv2->Fill(1.0f);
+      auto dy2 = std::make_shared<Tensor>(dy_base);
+      auto y2 = std::make_shared<autograd::BatchNorm2d>(true, 0.1f, 1e-5f, rm2,
+                                                        rv2, nullptr, act_type)
+                    ->Apply({x2, w2, b2})[0];
+      y2->Backward(dy2);
+
+      expect_close(y1, y2, 1e-3f, "v15_wave512_bn_y");
+      expect_close(x1->grad(), x2->grad(), 2e-3f, "v15_halfreg_bn_dx");
+      expect_close(w1->grad(), w2->grad(), 5e-2f, "v15_halfreg_bn_dw");
+      expect_close(b1->grad(), b2->grad(), 5e-2f, "v15_halfreg_bn_db");
+    }
+  }
+
+  // 2) V15-4B: Conv2dBackwardInputAndWeightFlat single-pass dY permute reuse
+  //    for 1x1 flat (4x4, HW=16 < 64) and stride-2 3x3/1x1 residuals vs CPU.
+  struct FlatCase {
+    int64_t N, Cin, Cout, H, W, K1, S1, P1, K2, S2, P2;
+    const char *name;
+  };
+  const std::vector<FlatCase> flat_cases = {
+      {4, 64, 64, 4, 4, 1, 1, 0, 1, 1, 0, "v15_flat_1x1_4x4_accum"},
+      {4, 32, 64, 16, 16, 3, 2, 1, 1, 2, 0, "v15_flat_s2_3x3_1x1_accum"},
+  };
+  for (const auto &fc : flat_cases) {
+    const int64_t Hout = (fc.H + 2 * fc.P1 - fc.K1) / fc.S1 + 1;
+    const int64_t Wout = (fc.W + 2 * fc.P1 - fc.K1) / fc.S1 + 1;
+    std::vector<float> xv(fc.N * fc.Cin * fc.H * fc.W);
+    std::vector<float> w1v(fc.Cout * fc.Cin * fc.K1 * fc.K1);
+    std::vector<float> w2v(fc.Cout * fc.Cin * fc.K2 * fc.K2);
+    std::vector<float> dyv(fc.N * fc.Cout * Hout * Wout);
+    for (size_t i = 0; i < xv.size(); ++i) {
+      xv[i] =
+          static_cast<float>((static_cast<int>(i * 13 + 7) % 29) - 14) * 0.04f;
+    }
+    for (size_t i = 0; i < w1v.size(); ++i) {
+      w1v[i] =
+          static_cast<float>((static_cast<int>(i * 17 + 3) % 23) - 11) * 0.05f;
+    }
+    for (size_t i = 0; i < w2v.size(); ++i) {
+      w2v[i] =
+          static_cast<float>((static_cast<int>(i * 19 + 1) % 19) - 9) * 0.05f;
+    }
+    for (size_t i = 0; i < dyv.size(); ++i) {
+      dyv[i] =
+          static_cast<float>((static_cast<int>(i * 11 + 5) % 31) - 15) * 0.03f;
+    }
+
+    auto run_flat = [&](Device dev) {
+      auto x = std::make_shared<Tensor>(
+          xv.data(), std::vector<int64_t>{fc.N, fc.Cin, fc.H, fc.W},
+          DataType::kFLOAT32, dev);
+      x->set_requires_grad(true);
+      auto w1 = std::make_shared<Tensor>(
+          w1v.data(), std::vector<int64_t>{fc.Cout, fc.Cin, fc.K1, fc.K1},
+          DataType::kFLOAT32, dev);
+      w1->set_requires_grad(true);
+      auto w2 = std::make_shared<Tensor>(
+          w2v.data(), std::vector<int64_t>{fc.Cout, fc.Cin, fc.K2, fc.K2},
+          DataType::kFLOAT32, dev);
+      w2->set_requires_grad(true);
+      auto dy = std::make_shared<Tensor>(
+          dyv.data(), std::vector<int64_t>{fc.N, fc.Cout, Hout, Wout},
+          DataType::kFLOAT32, dev);
+      auto x_act = std::make_shared<autograd::ReLU>()->Apply({x})[0];
+      auto b1 = std::make_shared<autograd::Conv2d>(
+                    std::pair<int64_t, int64_t>{fc.S1, fc.S1},
+                    std::pair<int64_t, int64_t>{fc.P1, fc.P1},
+                    std::pair<int64_t, int64_t>{1, 1}, 1)
+                    ->Apply({x_act, w1})[0];
+      auto b2 = std::make_shared<autograd::Conv2d>(
+                    std::pair<int64_t, int64_t>{fc.S2, fc.S2},
+                    std::pair<int64_t, int64_t>{fc.P2, fc.P2},
+                    std::pair<int64_t, int64_t>{1, 1}, 1)
+                    ->Apply({x_act, w2})[0];
+      auto y = std::make_shared<autograd::Add>()->Apply({b1, b2})[0];
+      y->Backward(dy);
+      return std::tuple{y, x->grad(), w1->grad(), w2->grad()};
+    };
+
+    auto [yc, dxc, dw1c, dw2c] = run_flat(Device());
+    auto [yg, dxg, dw1g, dw2g] = run_flat(GetDevice());
+    expect_close(yc, yg, 2e-4f, fc.name);
+    expect_close(dxc, dxg, 3e-4f, fc.name);
+    expect_close(dw1c, dw1g, 1e-3f, fc.name);
+    expect_close(dw2c, dw2g, 1e-3f, fc.name);
+  }
+}
+
 INFINI_TRAIN_REGISTER_TEST(AutogradVisionTest);
