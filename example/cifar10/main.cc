@@ -17,12 +17,14 @@
 #include <memory>
 #include <ostream>
 #include <string>
+#include <utility>
 #include <unordered_map>
 #include <vector>
 
 #include "gflags/gflags.h"
 #include "glog/logging.h"
 
+#include "infini_train/include/autograd/function_hook.h"
 #include "infini_train/include/autograd/grad_mode.h"
 #include "infini_train/include/checkpoint/checkpoint.h"
 #include "infini_train/include/core/runtime/device_guard.h"
@@ -66,6 +68,8 @@ DEFINE_int32(schedule_epochs, 0, "Cosine horizon (0 uses --epochs)");
 DEFINE_string(parity_dir, "", "Optional directory for one-step parity tensors");
 DEFINE_string(shard_audit_dir, "",
               "Write two-rank sample order for epoch zero and exit");
+DEFINE_bool(overlap_allreduce, true,
+            "Overlap CUDA gradient averaging with CIFAR-10 backpropagation");
 DEFINE_uint32(cuda_pool_mib, 2048,
               "Unused CUDA pool memory retained across step synchronizations");
 DEFINE_string(benchmark_dir, "",
@@ -182,6 +186,33 @@ double GradientNorm(const std::shared_ptr<Tensor> &parameter) {
   }
   return std::sqrt(squared_norm);
 }
+
+// Both CIFAR models traverse the same static graph in the same order on
+// every rank. A leaf is reduced only after all its incoming edges finish.
+class GradientAverage final
+    : public infini_train::autograd::PostAccumulateGradHook {
+ public:
+  explicit GradientAverage(const infini_train::nn::parallel::ProcessGroup *pg)
+      : pg_(pg) {}
+
+  void operator()(const std::shared_ptr<Tensor> &gradient) override {
+    using infini_train::nn::parallel::comm::ReduceOpType;
+    pending_.push_back(pg_->AllReduce(gradient, ReduceOpType::kAvg, true));
+  }
+
+  void Finish(std::size_t expected) {
+    CHECK_EQ(pending_.size(), expected);
+    // Order the optimizer after NCCL without synchronizing the host.
+    for (const auto &work : pending_) {
+      CHECK(work->WaitNonBlocking());
+    }
+    pending_.clear();
+  }
+
+ private:
+  const infini_train::nn::parallel::ProcessGroup *pg_;
+  std::vector<std::shared_ptr<infini_train::nn::parallel::Work>> pending_;
+};
 
 void PrepareSgdGradients(const std::vector<std::shared_ptr<Tensor>> &parameters,
                          std::vector<std::shared_ptr<Tensor>> &velocity,
@@ -510,6 +541,14 @@ int main(int argc, char **argv) {
     }
   }
 
+  std::shared_ptr<GradientAverage> average;
+  if (world_size > 1 && device.IsCUDA() && FLAGS_overlap_allreduce) {
+    average = std::make_shared<GradientAverage>(pg);
+    for (const auto &parameter : params) {
+      parameter->RegisterPostAccumulateGradHook(average);
+    }
+  }
+
   const auto &stem = model->module("conv1").parameter("weight");
   const auto &head = model->module("fc").parameter("weight");
   const bool smoke = FLAGS_steps > 0;
@@ -555,7 +594,9 @@ int main(int argc, char **argv) {
       loss->Backward();
 
       // === DDP 梯度同步 ===
-      if (world_size > 1) {
+      if (average) {
+        average->Finish(params.size());
+      } else if (world_size > 1) {
         for (const auto &parameter : params) {
           auto grad = parameter->grad();
           if (grad) {
