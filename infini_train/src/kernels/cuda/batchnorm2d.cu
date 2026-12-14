@@ -348,6 +348,67 @@ inline bool UseBnWave128Partial() {
   return enabled;
 }
 
+inline bool UseBnPlaneLdcs() {
+  static const bool enabled = []() -> bool {
+    const char *env = std::getenv("INFINITRAIN_BN_PLANE_LDCS");
+    return env == nullptr || env[0] != '0';
+  }();
+  return enabled;
+}
+
+inline bool UseBnFwdPlaneLdcs() {
+  static const bool enabled = []() -> bool {
+    const char *env = std::getenv("INFINITRAIN_BN_FWD_PLANE_LDCS");
+    return env == nullptr || env[0] != '0';
+  }();
+  return enabled;
+}
+
+inline bool UseBnSpBwdLdcs() {
+  static const bool enabled = []() -> bool {
+    const char *env = std::getenv("INFINITRAIN_BN_SP_BWD_LDCS");
+    return env == nullptr || env[0] != '0';
+  }();
+  return enabled;
+}
+
+inline bool UseBnAddActPartialLdcs() {
+  static const bool enabled = []() -> bool {
+    const char *env = std::getenv("INFINITRAIN_BN_ADDACT_PARTIAL_LDCS");
+    return env == nullptr || env[0] != '0';
+  }();
+  return enabled;
+}
+
+template <bool UseLdcs, typename T, int VecSize>
+__device__ __forceinline__ AlignedBnVec<T, VecSize> LoadBnVecStream(
+    const AlignedBnVec<T, VecSize> *ptr, int64_t idx) {
+  if constexpr (UseLdcs && std::is_same_v<T, float> && VecSize == 4) {
+    const float4 f = __ldcs(reinterpret_cast<const float4 *>(ptr + idx));
+    AlignedBnVec<T, VecSize> out;
+    out.val[0] = f.x;
+    out.val[1] = f.y;
+    out.val[2] = f.z;
+    out.val[3] = f.w;
+    return out;
+  } else if constexpr (UseLdcs && std::is_same_v<T, __nv_bfloat16> &&
+                       VecSize == 8) {
+    const uint4 u = __ldcs(reinterpret_cast<const uint4 *>(ptr + idx));
+    AlignedBnVec<T, VecSize> out;
+    const uint32_t words[4] = {u.x, u.y, u.z, u.w};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      out.val[2 * i] =
+          __ushort_as_bfloat16(static_cast<unsigned short>(words[i] & 0xffffU));
+      out.val[2 * i + 1] =
+          __ushort_as_bfloat16(static_cast<unsigned short>(words[i] >> 16));
+    }
+    return out;
+  } else {
+    return ptr[idx];
+  }
+}
+
 inline int64_t ChooseBatchNormWave128SplitBlocks(int64_t N, int64_t C,
                                                  int sm_count) {
   const int64_t max_wave1 =
@@ -1129,7 +1190,7 @@ __global__ void BatchNorm2dForwardApplyVecKernel(
 }
 
 template <int BLOCK_SIZE, typename T, typename TWeight, int VecSize,
-          int ActType, bool HasAdd, bool ExactOneIter>
+          int ActType, bool HasAdd, bool ExactOneIter, bool UseLdcs = true>
 __global__
 __launch_bounds__(BLOCK_SIZE, 4) void BatchNorm2dForwardApplyPlaneVecKernel(
     const T *__restrict__ x_ptr, const T *__restrict__ add_ptr,
@@ -1152,10 +1213,13 @@ __launch_bounds__(BLOCK_SIZE, 4) void BatchNorm2dForwardApplyPlaneVecKernel(
 
   auto apply_one = [&](int64_t idx) {
     if constexpr (kBf16x8) {
-      const uint4 vx = reinterpret_cast<const uint4 *>(x_ptr)[idx];
+      const uint4 vx =
+          UseLdcs ? __ldcs(reinterpret_cast<const uint4 *>(x_ptr) + idx)
+                  : reinterpret_cast<const uint4 *>(x_ptr)[idx];
       uint4 va{};
       if constexpr (HasAdd) {
-        va = reinterpret_cast<const uint4 *>(add_ptr)[idx];
+        va = UseLdcs ? __ldcs(reinterpret_cast<const uint4 *>(add_ptr) + idx)
+                     : reinterpret_cast<const uint4 *>(add_ptr)[idx];
       }
       auto apply_word = [&](uint32_t wx, uint32_t wa) -> uint32_t {
         const float2 fx = UnpackBf16x2Word(wx);
@@ -1173,13 +1237,17 @@ __launch_bounds__(BLOCK_SIZE, 4) void BatchNorm2dForwardApplyPlaneVecKernel(
           make_uint4(apply_word(vx.x, va.x), apply_word(vx.y, va.y),
                      apply_word(vx.z, va.z), apply_word(vx.w, va.w));
     } else if constexpr (kFp32x4) {
-      const float4 vx = reinterpret_cast<const float4 *>(x_ptr)[idx];
+      const float4 vx =
+          UseLdcs ? __ldcs(reinterpret_cast<const float4 *>(x_ptr) + idx)
+                  : reinterpret_cast<const float4 *>(x_ptr)[idx];
       float r0 = fmaf(vx.x, scale, shift);
       float r1 = fmaf(vx.y, scale, shift);
       float r2 = fmaf(vx.z, scale, shift);
       float r3 = fmaf(vx.w, scale, shift);
       if constexpr (HasAdd) {
-        const float4 va = reinterpret_cast<const float4 *>(add_ptr)[idx];
+        const float4 va =
+            UseLdcs ? __ldcs(reinterpret_cast<const float4 *>(add_ptr) + idx)
+                    : reinterpret_cast<const float4 *>(add_ptr)[idx];
         r0 += va.x;
         r1 += va.y;
         r2 += va.z;
@@ -1518,7 +1586,7 @@ __global__ void BatchNorm2dBackwardSinglePassReduceKernel(
 }
 
 template <int BLOCK_SIZE, typename T, typename TWeight, int VecSize,
-          int ActType, int MAX_ITERS, int MIN_BLOCKS = 1>
+          int ActType, int MAX_ITERS, int MIN_BLOCKS = 1, bool UseLdcs = true>
 __global__
 __launch_bounds__(BLOCK_SIZE, MIN_BLOCKS) void BatchNorm2dSinglePassRegCachedBackwardVecKernel(
     const T *__restrict__ x_ptr, const T *__restrict__ dy_ptr,
@@ -1562,8 +1630,12 @@ __launch_bounds__(BLOCK_SIZE, MIN_BLOCKS) void BatchNorm2dSinglePassRegCachedBac
     if (m < M_v) {
       const int64_t off = BnVecIdx(m, c, C, hw_v_div, hw_v_shift);
       if constexpr (kBf16x8) {
-        const uint4 vx = reinterpret_cast<const uint4 *>(x_ptr)[off];
-        const uint4 vdy = reinterpret_cast<const uint4 *>(dy_ptr)[off];
+        const uint4 vx =
+            UseLdcs ? __ldcs(reinterpret_cast<const uint4 *>(x_ptr) + off)
+                    : reinterpret_cast<const uint4 *>(x_ptr)[off];
+        const uint4 vdy =
+            UseLdcs ? __ldcs(reinterpret_cast<const uint4 *>(dy_ptr) + off)
+                    : reinterpret_cast<const uint4 *>(dy_ptr)[off];
         vx_reg[it] = vx;
         if constexpr (ActType == 0) {
           auto accum_word = [&](uint32_t wx, uint32_t wd) {
@@ -1604,8 +1676,8 @@ __launch_bounds__(BLOCK_SIZE, MIN_BLOCKS) void BatchNorm2dSinglePassRegCachedBac
                          mask_word(vx.z, vdy.z), mask_word(vx.w, vdy.w));
         }
       } else {
-        const VecT vx = x_v[off];
-        const VecT vdy = dy_v[off];
+        const VecT vx = LoadBnVecStream<UseLdcs, T, VecSize>(x_v, off);
+        const VecT vdy = LoadBnVecStream<UseLdcs, T, VecSize>(dy_v, off);
         vx_reg[it] = vx;
         float xf[VecSize];
         float dyf[VecSize];
@@ -1719,7 +1791,7 @@ __launch_bounds__(BLOCK_SIZE, MIN_BLOCKS) void BatchNorm2dSinglePassRegCachedBac
 }
 
 template <int BLOCK_SIZE, typename T, typename TWeight, int VecSize,
-          int ActType, int MAX_ITERS>
+          int ActType, int MAX_ITERS, bool UseLdcs = true>
 __global__
 __launch_bounds__(BLOCK_SIZE, 1) void BatchNorm2dSinglePassHybridSmemBackwardVecKernel(
     const T *__restrict__ x_ptr, const T *__restrict__ dy_ptr,
@@ -1762,8 +1834,8 @@ __launch_bounds__(BLOCK_SIZE, 1) void BatchNorm2dSinglePassHybridSmemBackwardVec
     const int32_t m = static_cast<int32_t>(threadIdx.x) + it * BLOCK_SIZE;
     if (m < M_v) {
       const int64_t off = BnVecIdx(m, c, C, hw_v_div, hw_v_shift);
-      const VecT vx = x_v[off];
-      const VecT vdy = dy_v[off];
+      const VecT vx = LoadBnVecStream<UseLdcs, T, VecSize>(x_v, off);
+      const VecT vdy = LoadBnVecStream<UseLdcs, T, VecSize>(dy_v, off);
       vx_reg[it] = vx;
       float xf[VecSize];
       float dyf[VecSize];
@@ -1849,7 +1921,7 @@ __launch_bounds__(BLOCK_SIZE, 1) void BatchNorm2dSinglePassHybridSmemBackwardVec
 }
 
 template <int BLOCK_SIZE, typename T, typename TWeight, int VecSize,
-          int ActType, int MAX_ITERS, int MIN_BLOCKS = 2>
+          int ActType, int MAX_ITERS, int MIN_BLOCKS = 2, bool UseLdcs = true>
 __global__
 __launch_bounds__(BLOCK_SIZE, MIN_BLOCKS) void BatchNorm2dSinglePassHalfRegBackwardVecKernel(
     const T *__restrict__ x_ptr, const T *__restrict__ dy_ptr,
@@ -1893,7 +1965,9 @@ __launch_bounds__(BLOCK_SIZE, MIN_BLOCKS) void BatchNorm2dSinglePassHalfRegBackw
       const int64_t off = BnVecIdx(m, c, C, hw_v_div, hw_v_shift);
       if constexpr (kBf16x8) {
         const uint4 vx = reinterpret_cast<const uint4 *>(x_ptr)[off];
-        const uint4 vdy = reinterpret_cast<const uint4 *>(dy_ptr)[off];
+        const uint4 vdy =
+            UseLdcs ? __ldcs(reinterpret_cast<const uint4 *>(dy_ptr) + off)
+                    : reinterpret_cast<const uint4 *>(dy_ptr)[off];
         if constexpr (ActType == 0) {
           auto accum_word = [&](uint32_t wx, uint32_t wd) {
             const float2 fx = UnpackBf16x2Word(wx);
@@ -1990,7 +2064,9 @@ __launch_bounds__(BLOCK_SIZE, MIN_BLOCKS) void BatchNorm2dSinglePassHalfRegBackw
       if (m < M_v) {
         const int64_t idx = BnVecIdx(m, c, C, hw_v_div, hw_v_shift);
         if constexpr (kBf16x8) {
-          const uint4 vx = reinterpret_cast<const uint4 *>(x_ptr)[idx];
+          const uint4 vx =
+              UseLdcs ? __ldcs(reinterpret_cast<const uint4 *>(x_ptr) + idx)
+                      : reinterpret_cast<const uint4 *>(x_ptr)[idx];
           const uint4 vm = vmdy_reg[it];
           auto dx_word = [&](uint32_t wx, uint32_t wm) -> uint32_t {
             const float2 fx = UnpackBf16x2Word(wx);
@@ -2003,7 +2079,7 @@ __launch_bounds__(BLOCK_SIZE, MIN_BLOCKS) void BatchNorm2dSinglePassHalfRegBackw
               make_uint4(dx_word(vx.x, vm.x), dx_word(vx.y, vm.y),
                          dx_word(vx.z, vm.z), dx_word(vx.w, vm.w));
         } else {
-          const VecT vx = x_v[idx];
+          const VecT vx = LoadBnVecStream<UseLdcs, T, VecSize>(x_v, idx);
           const VecT vmdy = vmdy_reg[it];
           float xf[VecSize];
           float dyf[VecSize];
@@ -2050,7 +2126,7 @@ __launch_bounds__(BLOCK_SIZE, MIN_BLOCKS) void BatchNorm2dSinglePassHalfRegBackw
 }
 
 template <int BLOCK_SIZE, typename T, typename TWeight, int VecSize,
-          int ActType>
+          int ActType, bool UseLdcs = true>
 __global__ void BatchNorm2dSinglePassFusedBackwardVecKernel(
     const T *__restrict__ x_ptr, const T *__restrict__ dy_ptr,
     const TWeight *__restrict__ w_ptr, const TWeight *__restrict__ b_ptr,
@@ -2121,8 +2197,10 @@ __global__ void BatchNorm2dSinglePassFusedBackwardVecKernel(
       float xf[VecSize];
       float dyf[VecSize];
       float mdyf[VecSize];
-      UnpackBnVec<T, VecSize>(x_v[idx], xf);
-      UnpackBnVec<T, VecSize>(dy_v[idx], dyf);
+      UnpackBnVec<T, VecSize>(LoadBnVecStream<UseLdcs, T, VecSize>(x_v, idx),
+                              xf);
+      UnpackBnVec<T, VecSize>(LoadBnVecStream<UseLdcs, T, VecSize>(dy_v, idx),
+                              dyf);
       MaskBnActDyVec<T, VecSize, ActType>(xf, dyf, scale, shift, mdyf);
       float dxf[VecSize];
 #pragma unroll
@@ -2198,7 +2276,8 @@ __global__ void BatchNorm2dBackwardInputKernel(
   }
 }
 
-template <typename T, typename TWeight, int VecSize, int ActType>
+template <typename T, typename TWeight, int VecSize, int ActType,
+          bool UseLdcs = true>
 __global__ void BatchNorm2dBackwardInputVecKernel(
     const T *__restrict__ x_ptr, const T *__restrict__ dy_ptr,
     const TWeight *__restrict__ w_ptr, const TWeight *__restrict__ b_ptr,
@@ -2236,8 +2315,8 @@ __global__ void BatchNorm2dBackwardInputVecKernel(
     float xf[VecSize];
     float dyf[VecSize];
     float mdyf[VecSize];
-    UnpackBnVec<T, VecSize>(x_v[idx], xf);
-    UnpackBnVec<T, VecSize>(dy_v[idx], dyf);
+    UnpackBnVec<T, VecSize>(LoadBnVecStream<UseLdcs>(x_v, idx), xf);
+    UnpackBnVec<T, VecSize>(LoadBnVecStream<UseLdcs>(dy_v, idx), dyf);
     MaskBnActDyVec<T, VecSize, ActType>(xf, dyf, scale, shift, mdyf);
     float dxf[VecSize];
     if (training) {
@@ -2258,7 +2337,7 @@ __global__ void BatchNorm2dBackwardInputVecKernel(
 }
 
 template <int BLOCK_SIZE, typename T, typename TWeight, int VecSize,
-          int ActType, bool ExactOneIter>
+          int ActType, bool ExactOneIter, bool UseLdcs = true>
 __global__
 __launch_bounds__(BLOCK_SIZE, 4) void BatchNorm2dBackwardInputPlaneVecKernel(
     const T *__restrict__ x_ptr, const T *__restrict__ dy_ptr,
@@ -2288,8 +2367,12 @@ __launch_bounds__(BLOCK_SIZE, 4) void BatchNorm2dBackwardInputPlaneVecKernel(
 
   auto bwd_one = [&](int64_t idx) {
     if constexpr (kBf16x8) {
-      const uint4 vx = reinterpret_cast<const uint4 *>(x_ptr)[idx];
-      const uint4 vdy = reinterpret_cast<const uint4 *>(dy_ptr)[idx];
+      const uint4 vx =
+          UseLdcs ? __ldcs(reinterpret_cast<const uint4 *>(x_ptr) + idx)
+                  : reinterpret_cast<const uint4 *>(x_ptr)[idx];
+      const uint4 vdy =
+          UseLdcs ? __ldcs(reinterpret_cast<const uint4 *>(dy_ptr) + idx)
+                  : reinterpret_cast<const uint4 *>(dy_ptr)[idx];
       auto bwd_word = [&](uint32_t wx, uint32_t wd) -> uint32_t {
         const float2 fx = UnpackBf16x2Word(wx);
         const float2 fd = UnpackBf16x2Word(wd);
@@ -2317,8 +2400,12 @@ __launch_bounds__(BLOCK_SIZE, 4) void BatchNorm2dBackwardInputPlaneVecKernel(
           make_uint4(bwd_word(vx.x, vdy.x), bwd_word(vx.y, vdy.y),
                      bwd_word(vx.z, vdy.z), bwd_word(vx.w, vdy.w));
     } else if constexpr (kFp32x4) {
-      const float4 vx = reinterpret_cast<const float4 *>(x_ptr)[idx];
-      const float4 vdy = reinterpret_cast<const float4 *>(dy_ptr)[idx];
+      const float4 vx =
+          UseLdcs ? __ldcs(reinterpret_cast<const float4 *>(x_ptr) + idx)
+                  : reinterpret_cast<const float4 *>(x_ptr)[idx];
+      const float4 vdy =
+          UseLdcs ? __ldcs(reinterpret_cast<const float4 *>(dy_ptr) + idx)
+                  : reinterpret_cast<const float4 *>(dy_ptr)[idx];
       auto bwd_elem = [&](float x, float dy) -> float {
         float m = dy;
         if constexpr (ActType != 0) {
@@ -2369,7 +2456,7 @@ __launch_bounds__(BLOCK_SIZE, 4) void BatchNorm2dBackwardInputPlaneVecKernel(
 }
 
 template <int BLOCK_SIZE, typename T, typename TWeight, int VecSize,
-          int ActType, int MAX_ITERS, int MIN_BLOCKS = 1>
+          int ActType, int MAX_ITERS, int MIN_BLOCKS = 1, bool UseLdcs = true>
 __global__
 __launch_bounds__(BLOCK_SIZE, MIN_BLOCKS) void BatchNorm2dAddActSinglePassRegCachedBackwardVecKernel(
     const T *__restrict__ x_ptr, const T *__restrict__ y_ptr,
@@ -2413,9 +2500,15 @@ __launch_bounds__(BLOCK_SIZE, MIN_BLOCKS) void BatchNorm2dAddActSinglePassRegCac
     if (m < M_v) {
       const int64_t off = BnVecIdx(m, c, C, hw_v_div, hw_v_shift);
       if constexpr (kBf16x8) {
-        const uint4 vx = reinterpret_cast<const uint4 *>(x_ptr)[off];
-        const uint4 vy = reinterpret_cast<const uint4 *>(y_ptr)[off];
-        const uint4 vdy = reinterpret_cast<const uint4 *>(dy_ptr)[off];
+        const uint4 vx =
+            UseLdcs ? __ldcs(reinterpret_cast<const uint4 *>(x_ptr) + off)
+                    : reinterpret_cast<const uint4 *>(x_ptr)[off];
+        const uint4 vy =
+            UseLdcs ? __ldcs(reinterpret_cast<const uint4 *>(y_ptr) + off)
+                    : reinterpret_cast<const uint4 *>(y_ptr)[off];
+        const uint4 vdy =
+            UseLdcs ? __ldcs(reinterpret_cast<const uint4 *>(dy_ptr) + off)
+                    : reinterpret_cast<const uint4 *>(dy_ptr)[off];
         vx_reg[it] = vx;
         auto mask_word = [&](uint32_t wx, uint32_t wy,
                              uint32_t wd) -> uint32_t {
@@ -2443,9 +2536,9 @@ __launch_bounds__(BLOCK_SIZE, MIN_BLOCKS) void BatchNorm2dAddActSinglePassRegCac
         }
       } else {
         const T zero_t = common::cuda::Cast<T>(0.0f);
-        const VecT vx = x_v[off];
-        const VecT vy = y_v[off];
-        const VecT vdy = dy_v[off];
+        const VecT vx = LoadBnVecStream<UseLdcs, T, VecSize>(x_v, off);
+        const VecT vy = LoadBnVecStream<UseLdcs, T, VecSize>(y_v, off);
+        const VecT vdy = LoadBnVecStream<UseLdcs, T, VecSize>(dy_v, off);
         vx_reg[it] = vx;
         float xf[VecSize];
         float yf[VecSize];
@@ -2679,7 +2772,7 @@ __launch_bounds__(BLOCK_SIZE, 1) void BatchNorm2dAddActSinglePassHybridSmemBackw
 }
 
 template <int BLOCK_SIZE, typename T, typename TWeight, int VecSize,
-          int ActType>
+          int ActType, bool UseLdcs = true>
 __global__ void BatchNorm2dAddActSinglePassFusedBackwardVecKernel(
     const T *__restrict__ x_ptr, const T *__restrict__ y_ptr,
     const T *__restrict__ dy_ptr, const TWeight *__restrict__ w_ptr,
@@ -2715,12 +2808,12 @@ __global__ void BatchNorm2dAddActSinglePassFusedBackwardVecKernel(
   float s_dy_x = 0.0f;
   for (int32_t m = threadIdx.x; m < M_v; m += BLOCK_SIZE) {
     const int64_t off = BnVecIdx(m, c, C, hw_v_div, hw_v_shift);
-    const VecT vdy = dy_v[off];
+    const VecT vdy = LoadBnVecStream<UseLdcs, T, VecSize>(dy_v, off);
     float xf[VecSize];
     float yf[VecSize];
     float dyf[VecSize];
     UnpackBnVec<T, VecSize>(x_v[off], xf);
-    UnpackBnVec<T, VecSize>(y_v[off], yf);
+    UnpackBnVec<T, VecSize>(LoadBnVecStream<UseLdcs, T, VecSize>(y_v, off), yf);
     UnpackBnVec<T, VecSize>(vdy, dyf);
     VecT vmdy;
 #pragma unroll
@@ -2757,7 +2850,7 @@ __global__ void BatchNorm2dAddActSinglePassFusedBackwardVecKernel(
   for (int32_t m = threadIdx.x; m < M_v; m += BLOCK_SIZE) {
     const int64_t idx = BnVecIdx(m, c, C, hw_v_div, hw_v_shift);
     float xf[VecSize];
-    UnpackBnVec<T, VecSize>(x_v[idx], xf);
+    UnpackBnVec<T, VecSize>(LoadBnVecStream<UseLdcs, T, VecSize>(x_v, idx), xf);
     float dxf[VecSize];
     if (d_add_v != nullptr) {
       float mdyf[VecSize];
@@ -2785,7 +2878,7 @@ __global__ void BatchNorm2dAddActSinglePassFusedBackwardVecKernel(
 }
 
 template <int BLOCK_SIZE, typename T, typename TWeight, int VecSize,
-          int ActType>
+          int ActType, bool UseLdcs = true>
 __global__ void BatchNorm2dAddActBackwardPartialVecKernel(
     const T *__restrict__ x_ptr, const T *__restrict__ y_ptr,
     const T *__restrict__ dy_ptr, const float *__restrict__ save_mean,
@@ -2817,9 +2910,14 @@ __global__ void BatchNorm2dAddActBackwardPartialVecKernel(
   float s_dy_x = 0.0f;
   auto accum_at = [&](int64_t off) {
     if constexpr (kBf16x8) {
+      // Keep x_ptr L2-cached for Pass 2; stream dead y_ptr & dy_ptr via __ldcs.
       const uint4 vx = reinterpret_cast<const uint4 *>(x_ptr)[off];
-      const uint4 vy = reinterpret_cast<const uint4 *>(y_ptr)[off];
-      const uint4 vdy = reinterpret_cast<const uint4 *>(dy_ptr)[off];
+      const uint4 vy =
+          UseLdcs ? __ldcs(reinterpret_cast<const uint4 *>(y_ptr) + off)
+                  : reinterpret_cast<const uint4 *>(y_ptr)[off];
+      const uint4 vdy =
+          UseLdcs ? __ldcs(reinterpret_cast<const uint4 *>(dy_ptr) + off)
+                  : reinterpret_cast<const uint4 *>(dy_ptr)[off];
       auto mask_w = [&](uint32_t wx, uint32_t wy, uint32_t wd) -> uint32_t {
         const float2 fx = UnpackBf16x2Word(wx);
         const float2 fy = UnpackBf16x2Word(wy);
@@ -2841,12 +2939,12 @@ __global__ void BatchNorm2dAddActBackwardPartialVecKernel(
                      mask_w(vx.z, vy.z, vdy.z), mask_w(vx.w, vy.w, vdy.w));
     } else {
       const T zero_t = common::cuda::Cast<T>(0.0f);
-      const VecT vdy = dy_v[off];
+      const VecT vdy = LoadBnVecStream<UseLdcs>(dy_v, off);
       float xf[VecSize];
       float yf[VecSize];
       float dyf[VecSize];
       UnpackBnVec<T, VecSize>(x_v[off], xf);
-      UnpackBnVec<T, VecSize>(y_v[off], yf);
+      UnpackBnVec<T, VecSize>(LoadBnVecStream<UseLdcs>(y_v, off), yf);
       UnpackBnVec<T, VecSize>(vdy, dyf);
       VecT vmdy;
 #pragma unroll
@@ -3263,25 +3361,33 @@ BatchNorm2dForwardImpl(const std::shared_ptr<Tensor> &input,
                   (HW_v % 128) == 0) {
                 const dim3 plane_grid(static_cast<unsigned int>(C),
                                       static_cast<unsigned int>(N));
-                if (HW_v == 128) {
-                  BatchNorm2dForwardApplyPlaneVecKernel<128, T, TWeight, kVec,
-                                                        ActType, HasAdd, true>
-                      <<<plane_grid, 128, 0, cuda_stream>>>(
-                          x_ptr, add_ptr, w_ptr, b_ptr, sm_ptr, si_ptr, y_ptr,
-                          static_cast<int32_t>(C), static_cast<int32_t>(HW_v));
-                } else if (HW_v == 256) {
-                  BatchNorm2dForwardApplyPlaneVecKernel<256, T, TWeight, kVec,
-                                                        ActType, HasAdd, true>
-                      <<<plane_grid, 256, 0, cuda_stream>>>(
-                          x_ptr, add_ptr, w_ptr, b_ptr, sm_ptr, si_ptr, y_ptr,
-                          static_cast<int32_t>(C), static_cast<int32_t>(HW_v));
-                } else {
-                  BatchNorm2dForwardApplyPlaneVecKernel<256, T, TWeight, kVec,
-                                                        ActType, HasAdd, false>
-                      <<<plane_grid, 256, 0, cuda_stream>>>(
-                          x_ptr, add_ptr, w_ptr, b_ptr, sm_ptr, si_ptr, y_ptr,
-                          static_cast<int32_t>(C), static_cast<int32_t>(HW_v));
-                }
+                const bool use_fwd_ldcs =
+                    (std::is_same_v<T, float> ||
+                     std::is_same_v<T, __nv_bfloat16>)&&UseBnFwdPlaneLdcs();
+                DispatchBool(use_fwd_ldcs, [&]<bool UseLdcs>() {
+                  if (HW_v == 128) {
+                    BatchNorm2dForwardApplyPlaneVecKernel<
+                        128, T, TWeight, kVec, ActType, HasAdd, true, UseLdcs>
+                        <<<plane_grid, 128, 0, cuda_stream>>>(
+                            x_ptr, add_ptr, w_ptr, b_ptr, sm_ptr, si_ptr, y_ptr,
+                            static_cast<int32_t>(C),
+                            static_cast<int32_t>(HW_v));
+                  } else if (HW_v == 256) {
+                    BatchNorm2dForwardApplyPlaneVecKernel<
+                        256, T, TWeight, kVec, ActType, HasAdd, true, UseLdcs>
+                        <<<plane_grid, 256, 0, cuda_stream>>>(
+                            x_ptr, add_ptr, w_ptr, b_ptr, sm_ptr, si_ptr, y_ptr,
+                            static_cast<int32_t>(C),
+                            static_cast<int32_t>(HW_v));
+                  } else {
+                    BatchNorm2dForwardApplyPlaneVecKernel<
+                        256, T, TWeight, kVec, ActType, HasAdd, false, UseLdcs>
+                        <<<plane_grid, 256, 0, cuda_stream>>>(
+                            x_ptr, add_ptr, w_ptr, b_ptr, sm_ptr, si_ptr, y_ptr,
+                            static_cast<int32_t>(C),
+                            static_cast<int32_t>(HW_v));
+                  }
+                });
               } else {
                 const int64_t total_vecs = N * C * HW_v;
                 const FastDivMod hw_v_div(HW_v);
@@ -3438,105 +3544,133 @@ BatchNorm2dBackward(const std::shared_ptr<Tensor> &input,
                   const int64_t M_v = N * HW_v;
                   const int32_t hw_v_shift = ExactLog2OrNeg1(HW_v);
                   const int64_t reg_cap = GetBnRegCacheMaxMvBwd();
-                  if (M_v <= 256 && M_v <= reg_cap) {
-                    BatchNorm2dSinglePassRegCachedBackwardVecKernel<
-                        256, T, TWeight, kVec, ActType, 1>
-                        <<<static_cast<unsigned int>(C), 256, 0, cuda_stream>>>(
-                            x_ptr, dy_ptr, w_ptr, b_ptr, sm_ptr, si_ptr,
-                            static_cast<int32_t>(N), static_cast<int32_t>(C),
-                            hw_v_div, hw_v_shift, dw_ptr, db_ptr, dx_ptr,
-                            training);
-                    return;
-                  }
-                  if (M_v <= 512 && M_v <= reg_cap) {
-                    BatchNorm2dSinglePassRegCachedBackwardVecKernel<
-                        256, T, TWeight, kVec, ActType, 2>
-                        <<<static_cast<unsigned int>(C), 256, 0, cuda_stream>>>(
-                            x_ptr, dy_ptr, w_ptr, b_ptr, sm_ptr, si_ptr,
-                            static_cast<int32_t>(N), static_cast<int32_t>(C),
-                            hw_v_div, hw_v_shift, dw_ptr, db_ptr, dx_ptr,
-                            training);
-                    return;
-                  }
-                  if (M_v <= 1024 && M_v <= reg_cap) {
-                    BatchNorm2dSinglePassRegCachedBackwardVecKernel<
-                        256, T, TWeight, kVec, ActType, 4, 4>
-                        <<<static_cast<unsigned int>(C), 256, 0, cuda_stream>>>(
-                            x_ptr, dy_ptr, w_ptr, b_ptr, sm_ptr, si_ptr,
-                            static_cast<int32_t>(N), static_cast<int32_t>(C),
-                            hw_v_div, hw_v_shift, dw_ptr, db_ptr, dx_ptr,
-                            training);
-                    return;
-                  }
-                  if (M_v <= 2048 && M_v <= reg_cap) {
-                    BatchNorm2dSinglePassRegCachedBackwardVecKernel<
-                        512, T, TWeight, kVec, ActType, 4, 2>
-                        <<<static_cast<unsigned int>(C), 512, 0, cuda_stream>>>(
-                            x_ptr, dy_ptr, w_ptr, b_ptr, sm_ptr, si_ptr,
-                            static_cast<int32_t>(N), static_cast<int32_t>(C),
-                            hw_v_div, hw_v_shift, dw_ptr, db_ptr, dx_ptr,
-                            training);
-                    return;
-                  }
-                  if (M_v <= 4096 && UseBnHybridSmemBwd4096() &&
-                      C <= GetDeviceSmCount(device.index()) &&
-                      ConfigureBnHybridSmem<
-                          &BatchNorm2dSinglePassHybridSmemBackwardVecKernel<
-                              1024, T, TWeight, kVec, ActType, 4>>(
-                          device.index())) {
-                    const size_t smem_bytes = static_cast<size_t>(M_v) *
-                                              sizeof(AlignedBnVec<T, kVec>);
-                    BatchNorm2dSinglePassHybridSmemBackwardVecKernel<
-                        1024, T, TWeight, kVec, ActType, 4>
-                        <<<static_cast<unsigned int>(C), 1024, smem_bytes,
-                           cuda_stream>>>(x_ptr, dy_ptr, w_ptr, b_ptr, sm_ptr,
-                                          si_ptr, static_cast<int32_t>(N),
-                                          static_cast<int32_t>(C), hw_v_div,
-                                          hw_v_shift, dw_ptr, db_ptr, dx_ptr,
-                                          training);
-                    return;
-                  }
-                  if (M_v <= 4096 && UseBnHalfRegBwd4096() &&
-                      C > GetDeviceSmCount(device.index())) {
-                    BatchNorm2dSinglePassHalfRegBackwardVecKernel<
-                        512, T, TWeight, kVec, ActType, 8, 2>
-                        <<<static_cast<unsigned int>(C), 512, 0, cuda_stream>>>(
-                            x_ptr, dy_ptr, w_ptr, b_ptr, sm_ptr, si_ptr,
-                            static_cast<int32_t>(N), static_cast<int32_t>(C),
-                            hw_v_div, hw_v_shift, dw_ptr, db_ptr, dx_ptr,
-                            training);
-                    return;
-                  }
-                  if (M_v <= 4096 && M_v <= reg_cap) {
-                    BatchNorm2dSinglePassRegCachedBackwardVecKernel<
-                        1024, T, TWeight, kVec, ActType, 4>
-                        <<<static_cast<unsigned int>(C), 1024, 0,
-                           cuda_stream>>>(x_ptr, dy_ptr, w_ptr, b_ptr, sm_ptr,
-                                          si_ptr, static_cast<int32_t>(N),
-                                          static_cast<int32_t>(C), hw_v_div,
-                                          hw_v_shift, dw_ptr, db_ptr, dx_ptr,
-                                          training);
-                    return;
-                  }
-                  if (M_v > 2048 && UseBnFused512Bwd()) {
-                    BatchNorm2dSinglePassFusedBackwardVecKernel<512, T, TWeight,
-                                                                kVec, ActType>
-                        <<<static_cast<unsigned int>(C), 512, 0, cuda_stream>>>(
-                            x_ptr, dy_ptr, w_ptr, b_ptr, sm_ptr, si_ptr,
-                            static_cast<int32_t>(N), static_cast<int32_t>(C),
-                            hw_v_div, hw_v_shift, dw_ptr, db_ptr, dx_ptr,
-                            training);
+                  const bool use_sp_ldcs =
+                      (std::is_same_v<T, float> ||
+                       std::is_same_v<T, __nv_bfloat16>)&&UseBnSpBwdLdcs();
+                  bool launched_sp = false;
+                  DispatchBool(use_sp_ldcs, [&]<bool UseLdcs>() {
+                    if (M_v <= 256 && M_v <= reg_cap) {
+                      BatchNorm2dSinglePassRegCachedBackwardVecKernel<
+                          256, T, TWeight, kVec, ActType, 1, 1, UseLdcs>
+                          <<<static_cast<unsigned int>(C), 256, 0,
+                             cuda_stream>>>(x_ptr, dy_ptr, w_ptr, b_ptr, sm_ptr,
+                                            si_ptr, static_cast<int32_t>(N),
+                                            static_cast<int32_t>(C), hw_v_div,
+                                            hw_v_shift, dw_ptr, db_ptr, dx_ptr,
+                                            training);
+                      launched_sp = true;
+                      return;
+                    }
+                    if (M_v <= 512 && M_v <= reg_cap) {
+                      BatchNorm2dSinglePassRegCachedBackwardVecKernel<
+                          256, T, TWeight, kVec, ActType, 2, 1, UseLdcs>
+                          <<<static_cast<unsigned int>(C), 256, 0,
+                             cuda_stream>>>(x_ptr, dy_ptr, w_ptr, b_ptr, sm_ptr,
+                                            si_ptr, static_cast<int32_t>(N),
+                                            static_cast<int32_t>(C), hw_v_div,
+                                            hw_v_shift, dw_ptr, db_ptr, dx_ptr,
+                                            training);
+                      launched_sp = true;
+                      return;
+                    }
+                    if (M_v <= 1024 && M_v <= reg_cap) {
+                      BatchNorm2dSinglePassRegCachedBackwardVecKernel<
+                          256, T, TWeight, kVec, ActType, 4, 4, UseLdcs>
+                          <<<static_cast<unsigned int>(C), 256, 0,
+                             cuda_stream>>>(x_ptr, dy_ptr, w_ptr, b_ptr, sm_ptr,
+                                            si_ptr, static_cast<int32_t>(N),
+                                            static_cast<int32_t>(C), hw_v_div,
+                                            hw_v_shift, dw_ptr, db_ptr, dx_ptr,
+                                            training);
+                      launched_sp = true;
+                      return;
+                    }
+                    if (M_v <= 2048 && M_v <= reg_cap) {
+                      BatchNorm2dSinglePassRegCachedBackwardVecKernel<
+                          512, T, TWeight, kVec, ActType, 4, 2, UseLdcs>
+                          <<<static_cast<unsigned int>(C), 512, 0,
+                             cuda_stream>>>(x_ptr, dy_ptr, w_ptr, b_ptr, sm_ptr,
+                                            si_ptr, static_cast<int32_t>(N),
+                                            static_cast<int32_t>(C), hw_v_div,
+                                            hw_v_shift, dw_ptr, db_ptr, dx_ptr,
+                                            training);
+                      launched_sp = true;
+                      return;
+                    }
+                    if (M_v <= 4096 && UseBnHybridSmemBwd4096() &&
+                        C <= GetDeviceSmCount(device.index()) &&
+                        ConfigureBnHybridSmem<
+                            &BatchNorm2dSinglePassHybridSmemBackwardVecKernel<
+                                1024, T, TWeight, kVec, ActType, 4, UseLdcs>>(
+                            device.index())) {
+                      const size_t smem_bytes = static_cast<size_t>(M_v) *
+                                                sizeof(AlignedBnVec<T, kVec>);
+                      BatchNorm2dSinglePassHybridSmemBackwardVecKernel<
+                          1024, T, TWeight, kVec, ActType, 4, UseLdcs>
+                          <<<static_cast<unsigned int>(C), 1024, smem_bytes,
+                             cuda_stream>>>(x_ptr, dy_ptr, w_ptr, b_ptr, sm_ptr,
+                                            si_ptr, static_cast<int32_t>(N),
+                                            static_cast<int32_t>(C), hw_v_div,
+                                            hw_v_shift, dw_ptr, db_ptr, dx_ptr,
+                                            training);
+                      launched_sp = true;
+                      return;
+                    }
+                    if (M_v <= 4096 && UseBnHalfRegBwd4096() &&
+                        C > GetDeviceSmCount(device.index())) {
+                      BatchNorm2dSinglePassHalfRegBackwardVecKernel<
+                          512, T, TWeight, kVec, ActType, 8, 2, UseLdcs>
+                          <<<static_cast<unsigned int>(C), 512, 0,
+                             cuda_stream>>>(x_ptr, dy_ptr, w_ptr, b_ptr, sm_ptr,
+                                            si_ptr, static_cast<int32_t>(N),
+                                            static_cast<int32_t>(C), hw_v_div,
+                                            hw_v_shift, dw_ptr, db_ptr, dx_ptr,
+                                            training);
+                      launched_sp = true;
+                      return;
+                    }
+                    if (M_v <= 4096 && M_v <= reg_cap) {
+                      BatchNorm2dSinglePassRegCachedBackwardVecKernel<
+                          1024, T, TWeight, kVec, ActType, 4, 1, UseLdcs>
+                          <<<static_cast<unsigned int>(C), 1024, 0,
+                             cuda_stream>>>(x_ptr, dy_ptr, w_ptr, b_ptr, sm_ptr,
+                                            si_ptr, static_cast<int32_t>(N),
+                                            static_cast<int32_t>(C), hw_v_div,
+                                            hw_v_shift, dw_ptr, db_ptr, dx_ptr,
+                                            training);
+                      launched_sp = true;
+                      return;
+                    }
+                    if (M_v > 2048 && UseBnFused512Bwd()) {
+                      BatchNorm2dSinglePassFusedBackwardVecKernel<
+                          512, T, TWeight, kVec, ActType, UseLdcs>
+                          <<<static_cast<unsigned int>(C), 512, 0,
+                             cuda_stream>>>(x_ptr, dy_ptr, w_ptr, b_ptr, sm_ptr,
+                                            si_ptr, static_cast<int32_t>(N),
+                                            static_cast<int32_t>(C), hw_v_div,
+                                            hw_v_shift, dw_ptr, db_ptr, dx_ptr,
+                                            training);
+                      launched_sp = true;
+                      return;
+                    }
+                  });
+                  if (launched_sp) {
                     return;
                   }
                 }
-                BatchNorm2dSinglePassFusedBackwardVecKernel<
-                    kReduceBlock, T, TWeight, kVec, ActType>
-                    <<<static_cast<unsigned int>(C), kReduceBlock, 0,
-                       cuda_stream>>>(x_ptr, dy_ptr, w_ptr, b_ptr, sm_ptr,
-                                      si_ptr, static_cast<int32_t>(N),
-                                      static_cast<int32_t>(C), hw_v_div,
-                                      ExactLog2OrNeg1(HW_v), dw_ptr, db_ptr,
-                                      dx_ptr, training);
+                const bool use_sp_ldcs =
+                    (std::is_same_v<T, float> ||
+                     std::is_same_v<T, __nv_bfloat16>)&&UseBnSpBwdLdcs();
+                DispatchBool(use_sp_ldcs, [&]<bool UseLdcs>() {
+                  BatchNorm2dSinglePassFusedBackwardVecKernel<
+                      kReduceBlock, T, TWeight, kVec, ActType, UseLdcs>
+                      <<<static_cast<unsigned int>(C), kReduceBlock, 0,
+                         cuda_stream>>>(x_ptr, dy_ptr, w_ptr, b_ptr, sm_ptr,
+                                        si_ptr, static_cast<int32_t>(N),
+                                        static_cast<int32_t>(C), hw_v_div,
+                                        ExactLog2OrNeg1(HW_v), dw_ptr, db_ptr,
+                                        dx_ptr, training);
+                });
                 return;
               } else {
                 const FastDivMod hw_div(HW);
@@ -3628,31 +3762,36 @@ BatchNorm2dBackward(const std::shared_ptr<Tensor> &input,
                 (HW_v % 128) == 0) {
               const dim3 plane_grid(static_cast<unsigned int>(C),
                                     static_cast<unsigned int>(N));
-              if (HW_v == 128) {
-                BatchNorm2dBackwardInputPlaneVecKernel<128, T, TWeight, kVec,
-                                                       ActType, true>
-                    <<<plane_grid, 128, 0, cuda_stream>>>(
-                        x_ptr, dy_ptr, w_ptr, b_ptr, sm_ptr, si_ptr,
-                        mean_dy_ptr, mean_dy_xhat_ptr, dx_ptr,
-                        static_cast<int32_t>(C), static_cast<int32_t>(HW_v),
-                        training);
-              } else if (HW_v == 256) {
-                BatchNorm2dBackwardInputPlaneVecKernel<256, T, TWeight, kVec,
-                                                       ActType, true>
-                    <<<plane_grid, 256, 0, cuda_stream>>>(
-                        x_ptr, dy_ptr, w_ptr, b_ptr, sm_ptr, si_ptr,
-                        mean_dy_ptr, mean_dy_xhat_ptr, dx_ptr,
-                        static_cast<int32_t>(C), static_cast<int32_t>(HW_v),
-                        training);
-              } else {
-                BatchNorm2dBackwardInputPlaneVecKernel<256, T, TWeight, kVec,
-                                                       ActType, false>
-                    <<<plane_grid, 256, 0, cuda_stream>>>(
-                        x_ptr, dy_ptr, w_ptr, b_ptr, sm_ptr, si_ptr,
-                        mean_dy_ptr, mean_dy_xhat_ptr, dx_ptr,
-                        static_cast<int32_t>(C), static_cast<int32_t>(HW_v),
-                        training);
-              }
+              const bool use_bwd_ldcs =
+                  (std::is_same_v<T, float> ||
+                   std::is_same_v<T, __nv_bfloat16>)&&UseBnPlaneLdcs();
+              DispatchBool(use_bwd_ldcs, [&]<bool UseLdcs>() {
+                if (HW_v == 128) {
+                  BatchNorm2dBackwardInputPlaneVecKernel<128, T, TWeight, kVec,
+                                                         ActType, true, UseLdcs>
+                      <<<plane_grid, 128, 0, cuda_stream>>>(
+                          x_ptr, dy_ptr, w_ptr, b_ptr, sm_ptr, si_ptr,
+                          mean_dy_ptr, mean_dy_xhat_ptr, dx_ptr,
+                          static_cast<int32_t>(C), static_cast<int32_t>(HW_v),
+                          training);
+                } else if (HW_v == 256) {
+                  BatchNorm2dBackwardInputPlaneVecKernel<256, T, TWeight, kVec,
+                                                         ActType, true, UseLdcs>
+                      <<<plane_grid, 256, 0, cuda_stream>>>(
+                          x_ptr, dy_ptr, w_ptr, b_ptr, sm_ptr, si_ptr,
+                          mean_dy_ptr, mean_dy_xhat_ptr, dx_ptr,
+                          static_cast<int32_t>(C), static_cast<int32_t>(HW_v),
+                          training);
+                } else {
+                  BatchNorm2dBackwardInputPlaneVecKernel<
+                      256, T, TWeight, kVec, ActType, false, UseLdcs>
+                      <<<plane_grid, 256, 0, cuda_stream>>>(
+                          x_ptr, dy_ptr, w_ptr, b_ptr, sm_ptr, si_ptr,
+                          mean_dy_ptr, mean_dy_xhat_ptr, dx_ptr,
+                          static_cast<int32_t>(C), static_cast<int32_t>(HW_v),
+                          training);
+                }
+              });
             } else {
               const int64_t total_vecs = N * C * HW_v;
               const FastDivMod hw_v_div(HW_v);
@@ -3661,12 +3800,18 @@ BatchNorm2dBackward(const std::shared_ptr<Tensor> &input,
                   static_cast<unsigned int>(std::max<int64_t>(
                       1, std::min<int64_t>(CEIL_DIV(total_vecs, kApplyBlock),
                                            65535)));
-              BatchNorm2dBackwardInputVecKernel<T, TWeight, kVec, ActType>
-                  <<<grid_x, kApplyBlock, 0, cuda_stream>>>(
-                      x_ptr, dy_ptr, w_ptr, b_ptr, sm_ptr, si_ptr, mean_dy_ptr,
-                      mean_dy_xhat_ptr, dx_ptr, total_vecs, hw_v_div,
-                      ExactLog2OrNeg1(HW_v), c_div, ExactLog2OrNeg1(C),
-                      training);
+              const bool use_bwd_ldcs =
+                  (std::is_same_v<T, float> ||
+                   std::is_same_v<T, __nv_bfloat16>)&&UseBnPlaneLdcs();
+              DispatchBool(use_bwd_ldcs, [&]<bool UseLdcs>() {
+                BatchNorm2dBackwardInputVecKernel<T, TWeight, kVec, ActType,
+                                                  UseLdcs>
+                    <<<grid_x, kApplyBlock, 0, cuda_stream>>>(
+                        x_ptr, dy_ptr, w_ptr, b_ptr, sm_ptr, si_ptr,
+                        mean_dy_ptr, mean_dy_xhat_ptr, dx_ptr, total_vecs,
+                        hw_v_div, ExactLog2OrNeg1(HW_v), c_div,
+                        ExactLog2OrNeg1(C), training);
+              });
             }
           } else {
             const FastDivMod hw_div(HW);
@@ -3794,92 +3939,114 @@ BatchNorm2dAddActBackward(const std::shared_ptr<Tensor> &input,
                            std::is_same_v<TWeight, T>)) {
               const int64_t M_v = N * HW_v;
               const int64_t reg_cap = GetBnRegCacheMaxMvBwd();
-              if (M_v <= 256 && M_v <= reg_cap) {
-                BatchNorm2dAddActSinglePassRegCachedBackwardVecKernel<
-                    256, T, TWeight, kVec, ActType, 1>
-                    <<<static_cast<unsigned int>(C), 256, 0, cuda_stream>>>(
-                        x_ptr, y_ptr, dy_ptr, w_ptr, sm_ptr, si_ptr,
-                        static_cast<int32_t>(N), static_cast<int32_t>(C),
-                        hw_v_div, hw_v_shift, dw_ptr, db_ptr, dx_ptr, d_add_ptr,
-                        training);
-                return;
-              }
-              if (M_v <= 512 && M_v <= reg_cap) {
-                BatchNorm2dAddActSinglePassRegCachedBackwardVecKernel<
-                    256, T, TWeight, kVec, ActType, 2>
-                    <<<static_cast<unsigned int>(C), 256, 0, cuda_stream>>>(
-                        x_ptr, y_ptr, dy_ptr, w_ptr, sm_ptr, si_ptr,
-                        static_cast<int32_t>(N), static_cast<int32_t>(C),
-                        hw_v_div, hw_v_shift, dw_ptr, db_ptr, dx_ptr, d_add_ptr,
-                        training);
-                return;
-              }
-              if (M_v <= 1024 && M_v <= reg_cap) {
-                BatchNorm2dAddActSinglePassRegCachedBackwardVecKernel<
-                    256, T, TWeight, kVec, ActType, 4, 4>
-                    <<<static_cast<unsigned int>(C), 256, 0, cuda_stream>>>(
-                        x_ptr, y_ptr, dy_ptr, w_ptr, sm_ptr, si_ptr,
-                        static_cast<int32_t>(N), static_cast<int32_t>(C),
-                        hw_v_div, hw_v_shift, dw_ptr, db_ptr, dx_ptr, d_add_ptr,
-                        training);
-                return;
-              }
-              if (M_v <= 2048 && M_v <= reg_cap) {
-                BatchNorm2dAddActSinglePassRegCachedBackwardVecKernel<
-                    512, T, TWeight, kVec, ActType, 4, 2>
-                    <<<static_cast<unsigned int>(C), 512, 0, cuda_stream>>>(
-                        x_ptr, y_ptr, dy_ptr, w_ptr, sm_ptr, si_ptr,
-                        static_cast<int32_t>(N), static_cast<int32_t>(C),
-                        hw_v_div, hw_v_shift, dw_ptr, db_ptr, dx_ptr, d_add_ptr,
-                        training);
-                return;
-              }
-              if (M_v <= 4096 && UseBnHybridSmemBwd4096() &&
-                  C <= GetDeviceSmCount(device.index()) &&
-                  ConfigureBnHybridSmem<
-                      &BatchNorm2dAddActSinglePassHybridSmemBackwardVecKernel<
-                          1024, T, TWeight, kVec, ActType, 4>>(
-                      device.index())) {
-                const size_t smem_bytes =
-                    static_cast<size_t>(M_v) * sizeof(AlignedBnVec<T, kVec>);
-                BatchNorm2dAddActSinglePassHybridSmemBackwardVecKernel<
-                    1024, T, TWeight, kVec, ActType, 4>
-                    <<<static_cast<unsigned int>(C), 1024, smem_bytes,
-                       cuda_stream>>>(x_ptr, y_ptr, dy_ptr, w_ptr, sm_ptr,
-                                      si_ptr, static_cast<int32_t>(N),
-                                      static_cast<int32_t>(C), hw_v_div,
-                                      hw_v_shift, dw_ptr, db_ptr, dx_ptr,
-                                      d_add_ptr, training);
-                return;
-              }
-              if (M_v <= 4096 && M_v <= reg_cap) {
-                BatchNorm2dAddActSinglePassRegCachedBackwardVecKernel<
-                    1024, T, TWeight, kVec, ActType, 4>
-                    <<<static_cast<unsigned int>(C), 1024, 0, cuda_stream>>>(
-                        x_ptr, y_ptr, dy_ptr, w_ptr, sm_ptr, si_ptr,
-                        static_cast<int32_t>(N), static_cast<int32_t>(C),
-                        hw_v_div, hw_v_shift, dw_ptr, db_ptr, dx_ptr, d_add_ptr,
-                        training);
-                return;
-              }
-              if (M_v > 2048 && UseBnFused512Bwd()) {
-                BatchNorm2dAddActSinglePassFusedBackwardVecKernel<
-                    512, T, TWeight, kVec, ActType>
-                    <<<static_cast<unsigned int>(C), 512, 0, cuda_stream>>>(
-                        x_ptr, y_ptr, dy_ptr, w_ptr, sm_ptr, si_ptr,
-                        static_cast<int32_t>(N), static_cast<int32_t>(C),
-                        hw_v_div, hw_v_shift, dw_ptr, db_ptr, dx_ptr, d_add_ptr,
-                        training);
+              const bool use_sp_ldcs =
+                  (std::is_same_v<T, float> ||
+                   std::is_same_v<T, __nv_bfloat16>)&&UseBnSpBwdLdcs();
+              bool launched_sp = false;
+              DispatchBool(use_sp_ldcs, [&]<bool UseLdcs>() {
+                if (M_v <= 256 && M_v <= reg_cap) {
+                  BatchNorm2dAddActSinglePassRegCachedBackwardVecKernel<
+                      256, T, TWeight, kVec, ActType, 1, 1, UseLdcs>
+                      <<<static_cast<unsigned int>(C), 256, 0, cuda_stream>>>(
+                          x_ptr, y_ptr, dy_ptr, w_ptr, sm_ptr, si_ptr,
+                          static_cast<int32_t>(N), static_cast<int32_t>(C),
+                          hw_v_div, hw_v_shift, dw_ptr, db_ptr, dx_ptr,
+                          d_add_ptr, training);
+                  launched_sp = true;
+                  return;
+                }
+                if (M_v <= 512 && M_v <= reg_cap) {
+                  BatchNorm2dAddActSinglePassRegCachedBackwardVecKernel<
+                      256, T, TWeight, kVec, ActType, 2, 1, UseLdcs>
+                      <<<static_cast<unsigned int>(C), 256, 0, cuda_stream>>>(
+                          x_ptr, y_ptr, dy_ptr, w_ptr, sm_ptr, si_ptr,
+                          static_cast<int32_t>(N), static_cast<int32_t>(C),
+                          hw_v_div, hw_v_shift, dw_ptr, db_ptr, dx_ptr,
+                          d_add_ptr, training);
+                  launched_sp = true;
+                  return;
+                }
+                if (M_v <= 1024 && M_v <= reg_cap) {
+                  BatchNorm2dAddActSinglePassRegCachedBackwardVecKernel<
+                      256, T, TWeight, kVec, ActType, 4, 4, UseLdcs>
+                      <<<static_cast<unsigned int>(C), 256, 0, cuda_stream>>>(
+                          x_ptr, y_ptr, dy_ptr, w_ptr, sm_ptr, si_ptr,
+                          static_cast<int32_t>(N), static_cast<int32_t>(C),
+                          hw_v_div, hw_v_shift, dw_ptr, db_ptr, dx_ptr,
+                          d_add_ptr, training);
+                  launched_sp = true;
+                  return;
+                }
+                if (M_v <= 2048 && M_v <= reg_cap) {
+                  BatchNorm2dAddActSinglePassRegCachedBackwardVecKernel<
+                      512, T, TWeight, kVec, ActType, 4, 2, UseLdcs>
+                      <<<static_cast<unsigned int>(C), 512, 0, cuda_stream>>>(
+                          x_ptr, y_ptr, dy_ptr, w_ptr, sm_ptr, si_ptr,
+                          static_cast<int32_t>(N), static_cast<int32_t>(C),
+                          hw_v_div, hw_v_shift, dw_ptr, db_ptr, dx_ptr,
+                          d_add_ptr, training);
+                  launched_sp = true;
+                  return;
+                }
+                if (M_v <= 4096 && UseBnHybridSmemBwd4096() &&
+                    C <= GetDeviceSmCount(device.index()) &&
+                    ConfigureBnHybridSmem<
+                        &BatchNorm2dAddActSinglePassHybridSmemBackwardVecKernel<
+                            1024, T, TWeight, kVec, ActType, 4>>(
+                        device.index())) {
+                  const size_t smem_bytes =
+                      static_cast<size_t>(M_v) * sizeof(AlignedBnVec<T, kVec>);
+                  BatchNorm2dAddActSinglePassHybridSmemBackwardVecKernel<
+                      1024, T, TWeight, kVec, ActType, 4>
+                      <<<static_cast<unsigned int>(C), 1024, smem_bytes,
+                         cuda_stream>>>(x_ptr, y_ptr, dy_ptr, w_ptr, sm_ptr,
+                                        si_ptr, static_cast<int32_t>(N),
+                                        static_cast<int32_t>(C), hw_v_div,
+                                        hw_v_shift, dw_ptr, db_ptr, dx_ptr,
+                                        d_add_ptr, training);
+                  launched_sp = true;
+                  return;
+                }
+                if (M_v <= 4096 && M_v <= reg_cap) {
+                  BatchNorm2dAddActSinglePassRegCachedBackwardVecKernel<
+                      1024, T, TWeight, kVec, ActType, 4, 1, UseLdcs>
+                      <<<static_cast<unsigned int>(C), 1024, 0, cuda_stream>>>(
+                          x_ptr, y_ptr, dy_ptr, w_ptr, sm_ptr, si_ptr,
+                          static_cast<int32_t>(N), static_cast<int32_t>(C),
+                          hw_v_div, hw_v_shift, dw_ptr, db_ptr, dx_ptr,
+                          d_add_ptr, training);
+                  launched_sp = true;
+                  return;
+                }
+                if (M_v > 2048 && UseBnFused512Bwd()) {
+                  BatchNorm2dAddActSinglePassFusedBackwardVecKernel<
+                      512, T, TWeight, kVec, ActType, UseLdcs>
+                      <<<static_cast<unsigned int>(C), 512, 0, cuda_stream>>>(
+                          x_ptr, y_ptr, dy_ptr, w_ptr, sm_ptr, si_ptr,
+                          static_cast<int32_t>(N), static_cast<int32_t>(C),
+                          hw_v_div, hw_v_shift, dw_ptr, db_ptr, dx_ptr,
+                          d_add_ptr, training);
+                  launched_sp = true;
+                  return;
+                }
+              });
+              if (launched_sp) {
                 return;
               }
             }
-            BatchNorm2dAddActSinglePassFusedBackwardVecKernel<
-                kReduceBlock, T, TWeight, kVec, ActType>
-                <<<static_cast<unsigned int>(C), kReduceBlock, 0,
-                   cuda_stream>>>(x_ptr, y_ptr, dy_ptr, w_ptr, sm_ptr, si_ptr,
-                                  static_cast<int32_t>(N),
-                                  static_cast<int32_t>(C), hw_v_div, hw_v_shift,
-                                  dw_ptr, db_ptr, dx_ptr, d_add_ptr, training);
+            const bool use_sp_ldcs =
+                (std::is_same_v<T, float> ||
+                 std::is_same_v<T, __nv_bfloat16>)&&UseBnSpBwdLdcs();
+            DispatchBool(use_sp_ldcs, [&]<bool UseLdcs>() {
+              BatchNorm2dAddActSinglePassFusedBackwardVecKernel<
+                  kReduceBlock, T, TWeight, kVec, ActType, UseLdcs>
+                  <<<static_cast<unsigned int>(C), kReduceBlock, 0,
+                     cuda_stream>>>(x_ptr, y_ptr, dy_ptr, w_ptr, sm_ptr, si_ptr,
+                                    static_cast<int32_t>(N),
+                                    static_cast<int32_t>(C), hw_v_div,
+                                    hw_v_shift, dw_ptr, db_ptr, dx_ptr,
+                                    d_add_ptr, training);
+            });
             return;
           }
 
@@ -3913,25 +4080,30 @@ BatchNorm2dAddActBackward(const std::shared_ptr<Tensor> &input,
                        : nullptr;
           const dim3 grid1(static_cast<unsigned int>(eff_blocks_per_c),
                            static_cast<unsigned int>(C));
-          if (use_wave128) {
-            BatchNorm2dAddActBackwardPartialVecKernel<128, T, TWeight, kVec,
-                                                      ActType>
-                <<<grid1, 128, 0, cuda_stream>>>(
-                    x_ptr, y_ptr, dy_ptr, sm_ptr, si_ptr,
-                    static_cast<int32_t>(N), static_cast<int32_t>(C), hw_v_div,
-                    hw_v_shift, static_cast<int32_t>(eff_blocks_per_c), pbuf,
-                    mdy_ptr, done_cnt, dw_ptr, db_ptr, mean_dy_ptr,
-                    mean_dy_xhat_ptr);
-          } else {
-            BatchNorm2dAddActBackwardPartialVecKernel<kReduceBlock, T, TWeight,
-                                                      kVec, ActType>
-                <<<grid1, kReduceBlock, 0, cuda_stream>>>(
-                    x_ptr, y_ptr, dy_ptr, sm_ptr, si_ptr,
-                    static_cast<int32_t>(N), static_cast<int32_t>(C), hw_v_div,
-                    hw_v_shift, static_cast<int32_t>(eff_blocks_per_c), pbuf,
-                    mdy_ptr, done_cnt, dw_ptr, db_ptr, mean_dy_ptr,
-                    mean_dy_xhat_ptr);
-          }
+          const bool use_addact_partial_ldcs =
+              (std::is_same_v<T, float> ||
+               std::is_same_v<T, __nv_bfloat16>)&&UseBnAddActPartialLdcs();
+          DispatchBool(use_addact_partial_ldcs, [&]<bool UseLdcs>() {
+            if (use_wave128) {
+              BatchNorm2dAddActBackwardPartialVecKernel<128, T, TWeight, kVec,
+                                                        ActType, UseLdcs>
+                  <<<grid1, 128, 0, cuda_stream>>>(
+                      x_ptr, y_ptr, dy_ptr, sm_ptr, si_ptr,
+                      static_cast<int32_t>(N), static_cast<int32_t>(C),
+                      hw_v_div, hw_v_shift,
+                      static_cast<int32_t>(eff_blocks_per_c), pbuf, mdy_ptr,
+                      done_cnt, dw_ptr, db_ptr, mean_dy_ptr, mean_dy_xhat_ptr);
+            } else {
+              BatchNorm2dAddActBackwardPartialVecKernel<
+                  kReduceBlock, T, TWeight, kVec, ActType, UseLdcs>
+                  <<<grid1, kReduceBlock, 0, cuda_stream>>>(
+                      x_ptr, y_ptr, dy_ptr, sm_ptr, si_ptr,
+                      static_cast<int32_t>(N), static_cast<int32_t>(C),
+                      hw_v_div, hw_v_shift,
+                      static_cast<int32_t>(eff_blocks_per_c), pbuf, mdy_ptr,
+                      done_cnt, dw_ptr, db_ptr, mean_dy_ptr, mean_dy_xhat_ptr);
+            }
+          });
           if (!fuse_fin) {
             if (eff_blocks_per_c <= 32) {
               BatchNorm2dBackwardFinalizeKernel<32, TWeight>
@@ -3951,34 +4123,39 @@ BatchNorm2dAddActBackward(const std::shared_ptr<Tensor> &input,
               (HW_v % 128) == 0) {
             const dim3 plane_grid(static_cast<unsigned int>(C),
                                   static_cast<unsigned int>(N));
-            if (HW_v == 128) {
-              BatchNorm2dBackwardInputPlaneVecKernel<128, T, TWeight, kVec, 0,
-                                                     true>
-                  <<<plane_grid, 128, 0, cuda_stream>>>(
-                      x_ptr, mdy_ptr, w_ptr,
-                      static_cast<const TWeight *>(nullptr), sm_ptr, si_ptr,
-                      mean_dy_ptr, mean_dy_xhat_ptr, dx_ptr,
-                      static_cast<int32_t>(C), static_cast<int32_t>(HW_v),
-                      training);
-            } else if (HW_v == 256) {
-              BatchNorm2dBackwardInputPlaneVecKernel<256, T, TWeight, kVec, 0,
-                                                     true>
-                  <<<plane_grid, 256, 0, cuda_stream>>>(
-                      x_ptr, mdy_ptr, w_ptr,
-                      static_cast<const TWeight *>(nullptr), sm_ptr, si_ptr,
-                      mean_dy_ptr, mean_dy_xhat_ptr, dx_ptr,
-                      static_cast<int32_t>(C), static_cast<int32_t>(HW_v),
-                      training);
-            } else {
-              BatchNorm2dBackwardInputPlaneVecKernel<256, T, TWeight, kVec, 0,
-                                                     false>
-                  <<<plane_grid, 256, 0, cuda_stream>>>(
-                      x_ptr, mdy_ptr, w_ptr,
-                      static_cast<const TWeight *>(nullptr), sm_ptr, si_ptr,
-                      mean_dy_ptr, mean_dy_xhat_ptr, dx_ptr,
-                      static_cast<int32_t>(C), static_cast<int32_t>(HW_v),
-                      training);
-            }
+            const bool use_bwd_ldcs =
+                (std::is_same_v<T, float> ||
+                 std::is_same_v<T, __nv_bfloat16>)&&UseBnPlaneLdcs();
+            DispatchBool(use_bwd_ldcs, [&]<bool UseLdcs>() {
+              if (HW_v == 128) {
+                BatchNorm2dBackwardInputPlaneVecKernel<128, T, TWeight, kVec, 0,
+                                                       true, UseLdcs>
+                    <<<plane_grid, 128, 0, cuda_stream>>>(
+                        x_ptr, mdy_ptr, w_ptr,
+                        static_cast<const TWeight *>(nullptr), sm_ptr, si_ptr,
+                        mean_dy_ptr, mean_dy_xhat_ptr, dx_ptr,
+                        static_cast<int32_t>(C), static_cast<int32_t>(HW_v),
+                        training);
+              } else if (HW_v == 256) {
+                BatchNorm2dBackwardInputPlaneVecKernel<256, T, TWeight, kVec, 0,
+                                                       true, UseLdcs>
+                    <<<plane_grid, 256, 0, cuda_stream>>>(
+                        x_ptr, mdy_ptr, w_ptr,
+                        static_cast<const TWeight *>(nullptr), sm_ptr, si_ptr,
+                        mean_dy_ptr, mean_dy_xhat_ptr, dx_ptr,
+                        static_cast<int32_t>(C), static_cast<int32_t>(HW_v),
+                        training);
+              } else {
+                BatchNorm2dBackwardInputPlaneVecKernel<256, T, TWeight, kVec, 0,
+                                                       false, UseLdcs>
+                    <<<plane_grid, 256, 0, cuda_stream>>>(
+                        x_ptr, mdy_ptr, w_ptr,
+                        static_cast<const TWeight *>(nullptr), sm_ptr, si_ptr,
+                        mean_dy_ptr, mean_dy_xhat_ptr, dx_ptr,
+                        static_cast<int32_t>(C), static_cast<int32_t>(HW_v),
+                        training);
+              }
+            });
           } else {
             constexpr unsigned int kApplyBlock = 256;
             const int64_t total_vecs = N * C * HW_v;
@@ -3987,12 +4164,18 @@ BatchNorm2dAddActBackward(const std::shared_ptr<Tensor> &input,
                 static_cast<unsigned int>(std::max<int64_t>(
                     1, std::min<int64_t>(CEIL_DIV(total_vecs, kApplyBlock),
                                          65535)));
-            BatchNorm2dBackwardInputVecKernel<T, TWeight, kVec, 0>
-                <<<grid_x, kApplyBlock, 0, cuda_stream>>>(
-                    x_ptr, mdy_ptr, w_ptr,
-                    static_cast<const TWeight *>(nullptr), sm_ptr, si_ptr,
-                    mean_dy_ptr, mean_dy_xhat_ptr, dx_ptr, total_vecs, hw_v_div,
-                    hw_v_shift, c_div, ExactLog2OrNeg1(C), training);
+            const bool use_bwd_ldcs =
+                (std::is_same_v<T, float> ||
+                 std::is_same_v<T, __nv_bfloat16>)&&UseBnPlaneLdcs();
+            DispatchBool(use_bwd_ldcs, [&]<bool UseLdcs>() {
+              BatchNorm2dBackwardInputVecKernel<T, TWeight, kVec, 0, UseLdcs>
+                  <<<grid_x, kApplyBlock, 0, cuda_stream>>>(
+                      x_ptr, mdy_ptr, w_ptr,
+                      static_cast<const TWeight *>(nullptr), sm_ptr, si_ptr,
+                      mean_dy_ptr, mean_dy_xhat_ptr, dx_ptr, total_vecs,
+                      hw_v_div, hw_v_shift, c_div, ExactLog2OrNeg1(C),
+                      training);
+            });
           }
         });
       },

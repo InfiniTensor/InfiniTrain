@@ -111,6 +111,51 @@ bool UseCublasLtTuneBeta() {
   return enabled;
 }
 
+bool UseCublasLtFp32Opt() {
+  static const bool enabled = []() {
+    const char *env = std::getenv("INFINITRAIN_CUBLASLT_FP32_OPT");
+    if (env != nullptr &&
+        (std::strcmp(env, "0") == 0 || std::strcmp(env, "false") == 0)) {
+      return false;
+    }
+    return true;
+  }();
+  return enabled;
+}
+
+bool UseCublasLtSwizzle(bool is_pure_fp32) {
+  static const int mode = []() -> int {
+    const char *env = std::getenv("INFINITRAIN_CUBLASLT_SWIZZLE");
+    if (env != nullptr) {
+      return (env[0] != '0') ? 1 : 0;
+    }
+    return -1;
+  }();
+  return (mode >= 0) ? (mode != 0) : (is_pure_fp32 && UseCublasLtFp32Opt());
+}
+
+bool UseCublasLtSplitKExt(bool is_pure_fp32) {
+  static const int mode = []() -> int {
+    const char *env = std::getenv("INFINITRAIN_CUBLASLT_SPLITK_EXT");
+    if (env != nullptr) {
+      return (env[0] != '0') ? 1 : 0;
+    }
+    return -1;
+  }();
+  return (mode >= 0) ? (mode != 0) : (is_pure_fp32 && UseCublasLtFp32Opt());
+}
+
+bool UseCublasLtSplitKInplace(bool is_pure_fp32) {
+  static const int mode = []() -> int {
+    const char *env = std::getenv("INFINITRAIN_CUBLASLT_SPLITK_INPLACE");
+    if (env != nullptr) {
+      return (env[0] != '0') ? 1 : 0;
+    }
+    return -1;
+  }();
+  return (mode >= 0) ? (mode != 0) : (is_pure_fp32 && UseCublasLtFp32Opt());
+}
+
 struct LtPlanKey {
   int32_t device_idx;
   int32_t trans_a;
@@ -431,11 +476,55 @@ bool TryRunCublasLt(const infini_train::core::cuda::CudaBlasHandle *blas,
                 }
                 bench_algo(results[i].algo);
               }
+              const bool is_pure_fp32 =
+                  (type_a == CUDA_R_32F && type_c == CUDA_R_32F);
+              if (UseCublasLtSwizzle(is_pure_fp32)) {
+                const int sw_n = std::min(returned, 8);
+                for (int i = 0; i < sw_n; ++i) {
+                  if (results[i].state != CUBLAS_STATUS_SUCCESS) {
+                    continue;
+                  }
+                  uint32_t sw_cap = 0;
+                  size_t ret_sz = 0;
+                  if (cublasLtMatmulAlgoCapGetAttribute(
+                          &results[i].algo,
+                          CUBLASLT_ALGO_CAP_CTA_SWIZZLING_SUPPORT, &sw_cap,
+                          sizeof(sw_cap), &ret_sz) != CUBLAS_STATUS_SUCCESS ||
+                      sw_cap == 0U) {
+                    continue;
+                  }
+                  uint32_t cur_sw = 0;
+                  cublasLtMatmulAlgoConfigGetAttribute(
+                      &results[i].algo, CUBLASLT_ALGO_CONFIG_CTA_SWIZZLING,
+                      &cur_sw, sizeof(cur_sw), &ret_sz);
+                  const uint32_t alt_sw = (cur_sw == 0U) ? 1U : 0U;
+                  cublasLtMatmulAlgo_t cand = results[i].algo;
+                  cublasLtMatmulHeuristicResult_t chk{};
+                  if (cublasLtMatmulAlgoConfigSetAttribute(
+                          &cand, CUBLASLT_ALGO_CONFIG_CTA_SWIZZLING, &alt_sw,
+                          sizeof(alt_sw)) == CUBLAS_STATUS_SUCCESS &&
+                      cublasLtMatmulAlgoCheck(
+                          blas->cublaslt_handle(), plan.matmul_desc,
+                          plan.a_desc, plan.b_desc, plan.c_desc, plan.c_desc,
+                          &cand, &chk) == CUBLAS_STATUS_SUCCESS &&
+                      chk.state == CUBLAS_STATUS_SUCCESS &&
+                      chk.workspaceSize <= ws_bytes) {
+                    bench_algo(cand);
+                  }
+                }
+              }
               const int64_t est_tiles = static_cast<int64_t>(p.batch_count) *
                                         ((p.m + 63) / 64) * ((p.n + 63) / 64);
-              if (UseCublasLtSplitK() && p.k >= 512 && est_tiles < 512) {
-                const int top_n = std::min(returned, adaptive ? 8 : 6);
-                constexpr int kSplits[] = {2, 4, 8, 16, 32};
+              const bool sk_ext = UseCublasLtSplitKExt(is_pure_fp32);
+              const bool sk_inplace = UseCublasLtSplitKInplace(is_pure_fp32);
+              const int64_t min_k = sk_ext ? 256 : 512;
+              if (UseCublasLtSplitK() && p.k >= min_k && est_tiles < 512) {
+                const int top_n =
+                    std::min(returned, sk_ext ? 12 : (adaptive ? 8 : 6));
+                constexpr int kSplitsStd[] = {2, 4, 8, 16, 32};
+                constexpr int kSplitsExt[] = {2, 3, 4, 6, 8, 12, 16, 32};
+                const int *splits = sk_ext ? kSplitsExt : kSplitsStd;
+                const int num_splits = sk_ext ? 8 : 5;
                 for (int i = 0; i < top_n; ++i) {
                   if (results[i].state != CUBLAS_STATUS_SUCCESS) {
                     continue;
@@ -456,34 +545,43 @@ bool TryRunCublasLt(const infini_train::core::cuda::CudaBlasHandle *blas,
                           sizeof(red_mask), &ret_sz) != CUBLAS_STATUS_SUCCESS) {
                     continue;
                   }
-                  const uint32_t scheme =
-                      CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE;
-                  if ((red_mask & scheme) == 0U) {
-                    continue;
-                  }
-                  for (int sk : kSplits) {
-                    const int64_t sk_tile_cap = adaptive ? 128 : 32;
-                    if (p.k < sk * 64 || (sk > 8 && (est_tiles > sk_tile_cap ||
-                                                     p.k < sk * 128))) {
+                  const uint32_t schemes[2] = {
+                      CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE,
+                      CUBLASLT_REDUCTION_SCHEME_INPLACE};
+                  const int num_schemes = sk_inplace ? 2 : 1;
+                  for (int si = 0; si < num_schemes; ++si) {
+                    const uint32_t scheme = schemes[si];
+                    if ((red_mask & scheme) == 0U) {
                       continue;
                     }
-                    cublasLtMatmulAlgo_t cand = results[i].algo;
-                    if (cublasLtMatmulAlgoConfigSetAttribute(
-                            &cand, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &sk,
-                            sizeof(sk)) != CUBLAS_STATUS_SUCCESS ||
-                        cublasLtMatmulAlgoConfigSetAttribute(
-                            &cand, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME,
-                            &scheme, sizeof(scheme)) != CUBLAS_STATUS_SUCCESS) {
-                      continue;
-                    }
-                    cublasLtMatmulHeuristicResult_t chk{};
-                    if (cublasLtMatmulAlgoCheck(
-                            blas->cublaslt_handle(), plan.matmul_desc,
-                            plan.a_desc, plan.b_desc, plan.c_desc, plan.c_desc,
-                            &cand, &chk) == CUBLAS_STATUS_SUCCESS &&
-                        chk.state == CUBLAS_STATUS_SUCCESS &&
-                        chk.workspaceSize <= ws_bytes) {
-                      bench_algo(cand);
+                    for (int ki = 0; ki < num_splits; ++ki) {
+                      const int sk = splits[ki];
+                      const int64_t sk_tile_cap = adaptive ? 128 : 32;
+                      if (p.k < sk * 64 ||
+                          (sk > 8 &&
+                           (est_tiles > sk_tile_cap || p.k < sk * 128))) {
+                        continue;
+                      }
+                      cublasLtMatmulAlgo_t cand = results[i].algo;
+                      if (cublasLtMatmulAlgoConfigSetAttribute(
+                              &cand, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &sk,
+                              sizeof(sk)) != CUBLAS_STATUS_SUCCESS ||
+                          cublasLtMatmulAlgoConfigSetAttribute(
+                              &cand, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME,
+                              &scheme,
+                              sizeof(scheme)) != CUBLAS_STATUS_SUCCESS) {
+                        continue;
+                      }
+                      cublasLtMatmulHeuristicResult_t chk{};
+                      if (cublasLtMatmulAlgoCheck(blas->cublaslt_handle(),
+                                                  plan.matmul_desc, plan.a_desc,
+                                                  plan.b_desc, plan.c_desc,
+                                                  plan.c_desc, &cand, &chk) ==
+                              CUBLAS_STATUS_SUCCESS &&
+                          chk.state == CUBLAS_STATUS_SUCCESS &&
+                          chk.workspaceSize <= ws_bytes) {
+                        bench_algo(cand);
+                      }
                     }
                   }
                 }

@@ -145,6 +145,70 @@ inline int32_t ExactLog2OrNeg1(int64_t v) {
   return shift;
 }
 
+inline bool UseDwBwdwLdcs() {
+  static const bool enabled = []() {
+    const char *env = std::getenv("INFINITRAIN_DW_BWDW_LDCS");
+    return env == nullptr || env[0] != '0';
+  }();
+  return enabled;
+}
+
+inline bool UseDwFwdLdcs() {
+  static const bool enabled = []() {
+    const char *env = std::getenv("INFINITRAIN_DW_FWD_LDCS");
+    return env == nullptr || env[0] != '0';
+  }();
+  return enabled;
+}
+
+inline bool UseWinoLdcs() {
+  static const bool enabled = []() {
+    const char *env = std::getenv("INFINITRAIN_WINO_LDCS");
+    return env == nullptr || env[0] != '0';
+  }();
+  return enabled;
+}
+
+// Instantiate L2-streaming (__ldcs) kernels exclusively for FP32, where
+// activation/gradient working sets exceed Blackwell's 96 MB L2 cache. For BF16
+// working sets fit inside L2, so keeping BF16 paths strictly UseLdcs=false
+// preserves V16 SIMD __bfloat1622float2 codegen and L2 hit rates.
+template <typename T, typename Fn>
+inline void DispatchFloatLdcs(bool flag, Fn &&fn) {
+  if constexpr (std::is_same_v<T, float>) {
+    if (flag) {
+      fn.template operator()<true>();
+      return;
+    }
+  }
+  fn.template operator()<false>();
+}
+
+template <bool UseLdcs, typename T>
+__device__ __forceinline__ T LoadConvElem(const T *ptr) {
+  if constexpr (UseLdcs && std::is_same_v<T, float>) {
+    return __ldcs(ptr);
+  } else {
+    return *ptr;
+  }
+}
+
+template <bool UseLdcs, typename T, int VecSize>
+__device__ __forceinline__ AlignedConvVec<T, VecSize> LoadConvVec(
+    const T *ptr) {
+  if constexpr (UseLdcs && std::is_same_v<T, float> && VecSize == 4) {
+    const float4 f = __ldcs(reinterpret_cast<const float4 *>(ptr));
+    AlignedConvVec<T, VecSize> out;
+    out.val[0] = f.x;
+    out.val[1] = f.y;
+    out.val[2] = f.z;
+    out.val[3] = f.w;
+    return out;
+  } else {
+    return *reinterpret_cast<const AlignedConvVec<T, VecSize> *>(ptr);
+  }
+}
+
 inline bool UseWinograd4x4Fast() {
   static const bool enabled = []() {
     const char *env = std::getenv("INFINITRAIN_WINO_4X4_FAST");
@@ -1369,7 +1433,7 @@ inline int64_t GetWinogradCacheMinC() {
   return min_c;
 }
 
-template <int SIDE, typename T>
+template <int SIDE, typename T, bool UseLdcs = false>
 __global__ __launch_bounds__(256) void WinogradF4x3InputTransformSharedKernel(
     const T *__restrict__ x_ptr, T *__restrict__ v_ptr, int32_t B_c, int32_t C,
     FastDivMod p_sub_div, int32_t p_sub_shift, int64_t plane_stride) {
@@ -1478,7 +1542,7 @@ __global__ __launch_bounds__(256) void WinogradF4x3InputTransformSharedKernel(
       if (b < B_c) {
         const T *src =
             x_ptr + (static_cast<int64_t>(b) * C + c) * kHW + y * SIDE + x4;
-        const Vec4 v = *reinterpret_cast<const Vec4 *>(src);
+        const Vec4 v = LoadConvVec<UseLdcs, T, 4>(src);
         smem[im][y + 1][x4 + 1] = common::cuda::Cast<float>(v.val[0]);
         smem[im][y + 1][x4 + 2] = common::cuda::Cast<float>(v.val[1]);
         smem[im][y + 1][x4 + 3] = common::cuda::Cast<float>(v.val[2]);
@@ -1696,30 +1760,38 @@ inline void LaunchWinogradF4x3InputTransform(
   constexpr unsigned int kBlock = 256;
   const int32_t p_sub_shift = ExactLog2OrNeg1(p_sub_div.d);
   if (UseWinogradSharedIn() && Is16ByteAligned(x_ptr) && C <= 65535) {
+    const bool use_ldcs = UseWinoLdcs();
     if (H == 32 && W == 32 && CEIL_DIV(cur_b, 4) <= 65535) {
       const dim3 grid(static_cast<unsigned int>(C),
                       static_cast<unsigned int>(CEIL_DIV(cur_b, 4)));
-      WinogradF4x3InputTransformSharedKernel<32, T>
-          <<<grid, kBlock, 0, stream>>>(
-              x_ptr, v_ptr, static_cast<int32_t>(cur_b),
-              static_cast<int32_t>(C), p_sub_div, p_sub_shift, plane_stride);
+      DispatchFloatLdcs<T>(use_ldcs, [&]<bool UseLdcs>() {
+        WinogradF4x3InputTransformSharedKernel<32, T, UseLdcs>
+            <<<grid, kBlock, 0, stream>>>(
+                x_ptr, v_ptr, static_cast<int32_t>(cur_b),
+                static_cast<int32_t>(C), p_sub_div, p_sub_shift, plane_stride);
+      });
       return;
     }
     if (H == 16 && W == 16 && CEIL_DIV(cur_b, 16) <= 65535) {
       const dim3 grid(static_cast<unsigned int>(C),
                       static_cast<unsigned int>(CEIL_DIV(cur_b, 16)));
-      WinogradF4x3InputTransformSharedKernel<16, T>
-          <<<grid, kBlock, 0, stream>>>(
-              x_ptr, v_ptr, static_cast<int32_t>(cur_b),
-              static_cast<int32_t>(C), p_sub_div, p_sub_shift, plane_stride);
+      DispatchFloatLdcs<T>(use_ldcs, [&]<bool UseLdcs>() {
+        WinogradF4x3InputTransformSharedKernel<16, T, UseLdcs>
+            <<<grid, kBlock, 0, stream>>>(
+                x_ptr, v_ptr, static_cast<int32_t>(cur_b),
+                static_cast<int32_t>(C), p_sub_div, p_sub_shift, plane_stride);
+      });
       return;
     }
     if (H == 8 && W == 8 && CEIL_DIV(cur_b, 64) <= 65535) {
       const dim3 grid(static_cast<unsigned int>(C),
                       static_cast<unsigned int>(CEIL_DIV(cur_b, 64)));
-      WinogradF4x3InputTransformSharedKernel<8, T><<<grid, kBlock, 0, stream>>>(
-          x_ptr, v_ptr, static_cast<int32_t>(cur_b), static_cast<int32_t>(C),
-          p_sub_div, p_sub_shift, plane_stride);
+      DispatchFloatLdcs<T>(use_ldcs, [&]<bool UseLdcs>() {
+        WinogradF4x3InputTransformSharedKernel<8, T, UseLdcs>
+            <<<grid, kBlock, 0, stream>>>(
+                x_ptr, v_ptr, static_cast<int32_t>(cur_b),
+                static_cast<int32_t>(C), p_sub_div, p_sub_shift, plane_stride);
+      });
       return;
     }
     if (UseWinograd4x4Fast() && H == 4 && W == 4) {
@@ -2452,7 +2524,7 @@ __global__ void WinogradF4x3GradOutputTransformKernel(
   }
 }
 
-template <int SIDE, typename T, bool Accum = false>
+template <int SIDE, typename T, bool Accum = false, bool UseLdcs = false>
 __global__ __launch_bounds__(256) void WinogradF4x3OutputTransformFastKernel(
     const T *__restrict__ m_ptr, const T *__restrict__ b_ptr,
     T *__restrict__ y_ptr, int32_t B_c, int32_t C, FastDivMod p_sub_div,
@@ -2498,18 +2570,18 @@ __global__ __launch_bounds__(256) void WinogradF4x3OutputTransformFastKernel(
       float t[4][6];
 #pragma unroll
       for (int j = 0; j < 6; ++j) {
-        const float m0 = common::cuda::Cast<float>(
-            src_base[static_cast<int64_t>(0 * 6 + j) * plane_stride]);
-        const float m1 = common::cuda::Cast<float>(
-            src_base[static_cast<int64_t>(1 * 6 + j) * plane_stride]);
-        const float m2 = common::cuda::Cast<float>(
-            src_base[static_cast<int64_t>(2 * 6 + j) * plane_stride]);
-        const float m3 = common::cuda::Cast<float>(
-            src_base[static_cast<int64_t>(3 * 6 + j) * plane_stride]);
-        const float m4 = common::cuda::Cast<float>(
-            src_base[static_cast<int64_t>(4 * 6 + j) * plane_stride]);
-        const float m5 = common::cuda::Cast<float>(
-            src_base[static_cast<int64_t>(5 * 6 + j) * plane_stride]);
+        const float m0 = common::cuda::Cast<float>(LoadConvElem<UseLdcs>(
+            src_base + static_cast<int64_t>(0 * 6 + j) * plane_stride));
+        const float m1 = common::cuda::Cast<float>(LoadConvElem<UseLdcs>(
+            src_base + static_cast<int64_t>(1 * 6 + j) * plane_stride));
+        const float m2 = common::cuda::Cast<float>(LoadConvElem<UseLdcs>(
+            src_base + static_cast<int64_t>(2 * 6 + j) * plane_stride));
+        const float m3 = common::cuda::Cast<float>(LoadConvElem<UseLdcs>(
+            src_base + static_cast<int64_t>(3 * 6 + j) * plane_stride));
+        const float m4 = common::cuda::Cast<float>(LoadConvElem<UseLdcs>(
+            src_base + static_cast<int64_t>(4 * 6 + j) * plane_stride));
+        const float m5 = common::cuda::Cast<float>(LoadConvElem<UseLdcs>(
+            src_base + static_cast<int64_t>(5 * 6 + j) * plane_stride));
         const float s12 = m1 + m2;
         const float d12 = m1 - m2;
         const float s34 = m3 + m4;
@@ -2686,25 +2758,32 @@ inline void LaunchWinogradF4x3OutputTransformSplit(
   const int64_t P = cur_b * tiles_div.d;
   const int32_t p_sub_shift = ExactLog2OrNeg1(p_sub_div.d);
   if (Is16ByteAligned(y_ptr)) {
+    const bool use_ldcs = UseWinoLdcs();
     if (H == 32 && W == 32) {
-      WinogradF4x3OutputTransformFastKernel<32, T, Accum>
-          <<<Make2DGrid(P, C, kBlock), kBlock, 0, stream>>>(
-              m_ptr, b_ptr, y_ptr, static_cast<int32_t>(cur_b),
-              static_cast<int32_t>(C), p_sub_div, p_sub_shift, plane_stride);
+      DispatchFloatLdcs<T>(use_ldcs, [&]<bool UseLdcs>() {
+        WinogradF4x3OutputTransformFastKernel<32, T, Accum, UseLdcs>
+            <<<Make2DGrid(P, C, kBlock), kBlock, 0, stream>>>(
+                m_ptr, b_ptr, y_ptr, static_cast<int32_t>(cur_b),
+                static_cast<int32_t>(C), p_sub_div, p_sub_shift, plane_stride);
+      });
       return;
     }
     if (H == 16 && W == 16) {
-      WinogradF4x3OutputTransformFastKernel<16, T, Accum>
-          <<<Make2DGrid(P, C, kBlock), kBlock, 0, stream>>>(
-              m_ptr, b_ptr, y_ptr, static_cast<int32_t>(cur_b),
-              static_cast<int32_t>(C), p_sub_div, p_sub_shift, plane_stride);
+      DispatchFloatLdcs<T>(use_ldcs, [&]<bool UseLdcs>() {
+        WinogradF4x3OutputTransformFastKernel<16, T, Accum, UseLdcs>
+            <<<Make2DGrid(P, C, kBlock), kBlock, 0, stream>>>(
+                m_ptr, b_ptr, y_ptr, static_cast<int32_t>(cur_b),
+                static_cast<int32_t>(C), p_sub_div, p_sub_shift, plane_stride);
+      });
       return;
     }
     if (H == 8 && W == 8) {
-      WinogradF4x3OutputTransformFastKernel<8, T, Accum>
-          <<<Make2DGrid(P, C, kBlock), kBlock, 0, stream>>>(
-              m_ptr, b_ptr, y_ptr, static_cast<int32_t>(cur_b),
-              static_cast<int32_t>(C), p_sub_div, p_sub_shift, plane_stride);
+      DispatchFloatLdcs<T>(use_ldcs, [&]<bool UseLdcs>() {
+        WinogradF4x3OutputTransformFastKernel<8, T, Accum, UseLdcs>
+            <<<Make2DGrid(P, C, kBlock), kBlock, 0, stream>>>(
+                m_ptr, b_ptr, y_ptr, static_cast<int32_t>(cur_b),
+                static_cast<int32_t>(C), p_sub_div, p_sub_shift, plane_stride);
+      });
       return;
     }
     if (UseWinograd4x4Fast() && H == 4 && W == 4) {
@@ -3088,7 +3167,7 @@ inline bool UseWinogradDualDy() {
 // Single-pass fused dY Winograd transform: loads dY once into shared memory and
 // emits BOTH d_ptr = A * dY * A^T (split_k layout for dW GEMM) AND
 // v_dy_ptr = B^T * dY * B (split_k=1 layout for dX GEMM).
-template <int SIDE, typename T>
+template <int SIDE, typename T, bool UseLdcs = false>
 __global__
 __launch_bounds__(256) void WinogradF4x3DualGradOutputTransformSharedKernel(
     const T *__restrict__ dy_ptr, T *__restrict__ v_dy_ptr,
@@ -3198,7 +3277,7 @@ __launch_bounds__(256) void WinogradF4x3DualGradOutputTransformSharedKernel(
       if (b < B_c) {
         const T *src = dy_ptr + (static_cast<int64_t>(b) * C_out + c) * kHW +
                        y * SIDE + x4;
-        const Vec4 v = *reinterpret_cast<const Vec4 *>(src);
+        const Vec4 v = LoadConvVec<UseLdcs, T, 4>(src);
         smem[im][y + 1][x4 + 1] = common::cuda::Cast<float>(v.val[0]);
         smem[im][y + 1][x4 + 2] = common::cuda::Cast<float>(v.val[1]);
         smem[im][y + 1][x4 + 3] = common::cuda::Cast<float>(v.val[2]);
@@ -3512,35 +3591,42 @@ inline void LaunchWinogradF4x3DualGradOutputTransform(
   const int32_t p_sub_shift = ExactLog2OrNeg1(p_sub_div.d);
   if (UseWinogradDualDy() && Is16ByteAligned(dy_ptr)) {
     if constexpr (!std::is_same_v<T, double>) {
+      const bool use_ldcs = UseWinoLdcs();
       if (H == 32 && W == 32 && C_out <= 65535 && CEIL_DIV(cur_b, 4) <= 65535) {
         const dim3 grid(static_cast<unsigned int>(C_out),
                         static_cast<unsigned int>(CEIL_DIV(cur_b, 4)));
-        WinogradF4x3DualGradOutputTransformSharedKernel<32, T>
-            <<<grid, kBlock, 0, stream>>>(
-                dy_ptr, v_dy_ptr, d_ptr, static_cast<int32_t>(cur_b),
-                static_cast<int32_t>(C_out), p_sub_div, p_sub_shift, v_dy_plane,
-                d_plane);
+        DispatchFloatLdcs<T>(use_ldcs, [&]<bool UseLdcs>() {
+          WinogradF4x3DualGradOutputTransformSharedKernel<32, T, UseLdcs>
+              <<<grid, kBlock, 0, stream>>>(
+                  dy_ptr, v_dy_ptr, d_ptr, static_cast<int32_t>(cur_b),
+                  static_cast<int32_t>(C_out), p_sub_div, p_sub_shift,
+                  v_dy_plane, d_plane);
+        });
         return;
       }
       if (H == 16 && W == 16 && C_out <= 65535 &&
           CEIL_DIV(cur_b, 16) <= 65535) {
         const dim3 grid(static_cast<unsigned int>(C_out),
                         static_cast<unsigned int>(CEIL_DIV(cur_b, 16)));
-        WinogradF4x3DualGradOutputTransformSharedKernel<16, T>
-            <<<grid, kBlock, 0, stream>>>(
-                dy_ptr, v_dy_ptr, d_ptr, static_cast<int32_t>(cur_b),
-                static_cast<int32_t>(C_out), p_sub_div, p_sub_shift, v_dy_plane,
-                d_plane);
+        DispatchFloatLdcs<T>(use_ldcs, [&]<bool UseLdcs>() {
+          WinogradF4x3DualGradOutputTransformSharedKernel<16, T, UseLdcs>
+              <<<grid, kBlock, 0, stream>>>(
+                  dy_ptr, v_dy_ptr, d_ptr, static_cast<int32_t>(cur_b),
+                  static_cast<int32_t>(C_out), p_sub_div, p_sub_shift,
+                  v_dy_plane, d_plane);
+        });
         return;
       }
       if (H == 8 && W == 8 && C_out <= 65535 && CEIL_DIV(cur_b, 64) <= 65535) {
         const dim3 grid(static_cast<unsigned int>(C_out),
                         static_cast<unsigned int>(CEIL_DIV(cur_b, 64)));
-        WinogradF4x3DualGradOutputTransformSharedKernel<8, T>
-            <<<grid, kBlock, 0, stream>>>(
-                dy_ptr, v_dy_ptr, d_ptr, static_cast<int32_t>(cur_b),
-                static_cast<int32_t>(C_out), p_sub_div, p_sub_shift, v_dy_plane,
-                d_plane);
+        DispatchFloatLdcs<T>(use_ldcs, [&]<bool UseLdcs>() {
+          WinogradF4x3DualGradOutputTransformSharedKernel<8, T, UseLdcs>
+              <<<grid, kBlock, 0, stream>>>(
+                  dy_ptr, v_dy_ptr, d_ptr, static_cast<int32_t>(cur_b),
+                  static_cast<int32_t>(C_out), p_sub_div, p_sub_shift,
+                  v_dy_plane, d_plane);
+        });
         return;
       }
       if (UseWinograd4x4Fast() && H == 4 && W == 4) {
@@ -4165,7 +4251,8 @@ inline bool UseDepthwiseV13() {
   return enabled;
 }
 
-template <int SIDE, typename TIn, typename TOut, bool FlipWeight>
+template <int SIDE, typename TIn, typename TOut, bool FlipWeight,
+          bool UseLdcs = false>
 __global__ __launch_bounds__(256) void DepthwiseConv2d3x3S1P1Vec8Kernel(
     const TIn *__restrict__ in_ptr, const TIn *__restrict__ w_ptr,
     const TIn *__restrict__ b_ptr, TOut *__restrict__ out_ptr, int32_t N,
@@ -4261,8 +4348,8 @@ __global__ __launch_bounds__(256) void DepthwiseConv2d3x3S1P1Vec8Kernel(
       }
     } else {
       using Vec4 = AlignedConvVec<TIn, 4>;
-      const Vec4 v0 = *reinterpret_cast<const Vec4 *>(src);
-      const Vec4 v1 = *reinterpret_cast<const Vec4 *>(src + 4);
+      const Vec4 v0 = LoadConvVec<UseLdcs, TIn, 4>(src);
+      const Vec4 v1 = LoadConvVec<UseLdcs, TIn, 4>(src + 4);
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
         smem[im][row + 1][col0 + 1 + j] = common::cuda::Cast<float>(v0.val[j]);
@@ -4567,7 +4654,7 @@ __global__ __launch_bounds__(256) void DepthwiseConv2d3x3S1P1Reg4x4Kernel(
   }
 }
 
-template <int SIDE, typename TIn, typename TOut>
+template <int SIDE, typename TIn, typename TOut, bool UseLdcs = false>
 __global__
 __launch_bounds__(256) void DepthwiseConv2d3x3S1P1SharedBackwardWeightVec4Kernel(
     const TIn *__restrict__ x_ptr, const TIn *__restrict__ dy_ptr,
@@ -4650,8 +4737,8 @@ __launch_bounds__(256) void DepthwiseConv2d3x3S1P1SharedBackwardWeightVec4Kernel
         (static_cast<int64_t>(n) * C + c) * kHW + row * SIDE + col0;
     Vec4 vdy{};
     if (active) {
-      const Vec4 vx = *reinterpret_cast<const Vec4 *>(x_ptr + off);
-      vdy = *reinterpret_cast<const Vec4 *>(dy_ptr + off);
+      const Vec4 vx = LoadConvVec<UseLdcs, TIn, 4>(x_ptr + off);
+      vdy = LoadConvVec<UseLdcs, TIn, 4>(dy_ptr + off);
       if constexpr (std::is_same_v<TIn, __nv_bfloat16>) {
         const __nv_bfloat162 *px =
             reinterpret_cast<const __nv_bfloat162 *>(&vx);
@@ -5519,7 +5606,7 @@ __global__ void DepthwiseConv2d3x3S2P1SharedForwardKernel(
   }
 }
 
-template <int SIDE_IN, typename T>
+template <int SIDE_IN, typename T, bool UseLdcs = false>
 __global__
 __launch_bounds__(256) void DepthwiseConv2d3x3S2P1SharedForwardVecKernel(
     const T *__restrict__ x_ptr, const T *__restrict__ w_ptr,
@@ -5599,7 +5686,7 @@ __launch_bounds__(256) void DepthwiseConv2d3x3S2P1SharedForwardVecKernel(
           smem[im][y + 1][x0 + 2 + k * 2] = f.y;
         }
       } else {
-        const VecLoad vx = *reinterpret_cast<const VecLoad *>(src);
+        const VecLoad vx = LoadConvVec<UseLdcs, T, kLoadVec>(src);
 #pragma unroll
         for (int k = 0; k < kLoadVec; ++k) {
           smem[im][y + 1][x0 + 1 + k] = common::cuda::Cast<float>(vx.val[k]);
@@ -5667,7 +5754,7 @@ __launch_bounds__(256) void DepthwiseConv2d3x3S2P1SharedForwardVecKernel(
   }
 }
 
-template <int SIDE_IN, typename TIn, typename TOut>
+template <int SIDE_IN, typename TIn, typename TOut, bool UseLdcs = false>
 __global__ void DepthwiseConv2d3x3S2P1SharedBackwardWeightKernel(
     const TIn *__restrict__ x_ptr, const TIn *__restrict__ dy_ptr,
     float *__restrict__ partial_ptr, TOut *__restrict__ direct_dw_ptr,
@@ -5717,11 +5804,12 @@ __global__ void DepthwiseConv2d3x3S2P1SharedBackwardWeightKernel(
 #pragma unroll
       for (int r = 0; r < 4; ++r) {
         const int32_t y = ty + r * 8;
-        smem[0][y + 1][tx + 1] = common::cuda::Cast<float>(x_nc[y * 32 + tx]);
+        smem[0][y + 1][tx + 1] = common::cuda::Cast<float>(
+            LoadConvElem<UseLdcs>(x_nc + y * 32 + tx));
       }
       __syncthreads();
-      const float dy = common::cuda::Cast<float>(
-          dy_ptr[(static_cast<int64_t>(n) * C + c) * kHWOut + tid]);
+      const float dy = common::cuda::Cast<float>(LoadConvElem<UseLdcs>(
+          dy_ptr + (static_cast<int64_t>(n) * C + c) * kHWOut + tid));
 #pragma unroll
       for (int kh = 0; kh < 3; ++kh) {
 #pragma unroll
@@ -5833,7 +5921,7 @@ __global__ void DepthwiseConv2d3x3S2P1SharedBackwardWeightKernel(
   }
 }
 
-template <int SIDE_IN, typename TIn, typename TOut>
+template <int SIDE_IN, typename TIn, typename TOut, bool UseLdcs = false>
 __global__
 __launch_bounds__(256) void DepthwiseConv2d3x3S2P1SharedBackwardWeightVecKernel(
     const TIn *__restrict__ x_ptr, const TIn *__restrict__ dy_ptr,
@@ -5916,7 +6004,7 @@ __launch_bounds__(256) void DepthwiseConv2d3x3S2P1SharedBackwardWeightVecKernel(
             smem[im][y + 1][x0 + 2 + k * 2] = f.y;
           }
         } else {
-          const VecLoad vx = *reinterpret_cast<const VecLoad *>(src);
+          const VecLoad vx = LoadConvVec<UseLdcs, TIn, kLoadVec>(src);
 #pragma unroll
           for (int k = 0; k < kLoadVec; ++k) {
             smem[im][y + 1][x0 + 1 + k] = common::cuda::Cast<float>(vx.val[k]);
@@ -5927,7 +6015,7 @@ __launch_bounds__(256) void DepthwiseConv2d3x3S2P1SharedBackwardWeightVecKernel(
     const int32_t n = n0 + out_im;
     VecDy vdy{};
     if (n < n_end) {
-      vdy = *reinterpret_cast<const VecDy *>(
+      vdy = LoadConvVec<UseLdcs, TIn, 4>(
           dy_ptr + (static_cast<int64_t>(n) * C + c) * kHWOut + oh * kSideOut +
           ow0);
     }
@@ -7736,10 +7824,12 @@ std::shared_ptr<Tensor> Conv2dForward(const std::shared_ptr<Tensor> &input,
                 if (dw_vec_ok && CEIL_DIV(N, 2) <= 65535) {
                   const dim3 grid(static_cast<unsigned int>(C_out),
                                   static_cast<unsigned int>(CEIL_DIV(N, 2)));
-                  DepthwiseConv2d3x3S1P1Vec8Kernel<32, T, T, false>
-                      <<<grid, 256, 0, cuda_stream>>>(
-                          x_ptr, w_ptr, b_ptr, y_ptr, static_cast<int32_t>(N),
-                          static_cast<int32_t>(C_out));
+                  DispatchFloatLdcs<T>(UseDwFwdLdcs(), [&]<bool UseLdcs>() {
+                    DepthwiseConv2d3x3S1P1Vec8Kernel<32, T, T, false, UseLdcs>
+                        <<<grid, 256, 0, cuda_stream>>>(
+                            x_ptr, w_ptr, b_ptr, y_ptr, static_cast<int32_t>(N),
+                            static_cast<int32_t>(C_out));
+                  });
                   return;
                 }
               }
@@ -7755,10 +7845,12 @@ std::shared_ptr<Tensor> Conv2dForward(const std::shared_ptr<Tensor> &input,
                 if (dw_vec_ok && CEIL_DIV(N, 8) <= 65535) {
                   const dim3 grid(static_cast<unsigned int>(C_out),
                                   static_cast<unsigned int>(CEIL_DIV(N, 8)));
-                  DepthwiseConv2d3x3S1P1Vec8Kernel<16, T, T, false>
-                      <<<grid, 256, 0, cuda_stream>>>(
-                          x_ptr, w_ptr, b_ptr, y_ptr, static_cast<int32_t>(N),
-                          static_cast<int32_t>(C_out));
+                  DispatchFloatLdcs<T>(UseDwFwdLdcs(), [&]<bool UseLdcs>() {
+                    DepthwiseConv2d3x3S1P1Vec8Kernel<16, T, T, false, UseLdcs>
+                        <<<grid, 256, 0, cuda_stream>>>(
+                            x_ptr, w_ptr, b_ptr, y_ptr, static_cast<int32_t>(N),
+                            static_cast<int32_t>(C_out));
+                  });
                   return;
                 }
               }
@@ -7774,10 +7866,12 @@ std::shared_ptr<Tensor> Conv2dForward(const std::shared_ptr<Tensor> &input,
                 if (dw_vec_ok && CEIL_DIV(N, 32) <= 65535) {
                   const dim3 grid(static_cast<unsigned int>(C_out),
                                   static_cast<unsigned int>(CEIL_DIV(N, 32)));
-                  DepthwiseConv2d3x3S1P1Vec8Kernel<8, T, T, false>
-                      <<<grid, 256, 0, cuda_stream>>>(
-                          x_ptr, w_ptr, b_ptr, y_ptr, static_cast<int32_t>(N),
-                          static_cast<int32_t>(C_out));
+                  DispatchFloatLdcs<T>(UseDwFwdLdcs(), [&]<bool UseLdcs>() {
+                    DepthwiseConv2d3x3S1P1Vec8Kernel<8, T, T, false, UseLdcs>
+                        <<<grid, 256, 0, cuda_stream>>>(
+                            x_ptr, w_ptr, b_ptr, y_ptr, static_cast<int32_t>(N),
+                            static_cast<int32_t>(C_out));
+                  });
                   return;
                 }
               }
@@ -7825,10 +7919,12 @@ std::shared_ptr<Tensor> Conv2dForward(const std::shared_ptr<Tensor> &input,
                 if (dw_vec_ok && UseDepthwiseV13() && CEIL_DIV(N, 4) <= 65535) {
                   const dim3 grid(static_cast<unsigned int>(C_out),
                                   static_cast<unsigned int>(CEIL_DIV(N, 4)));
-                  DepthwiseConv2d3x3S2P1SharedForwardVecKernel<32, T>
-                      <<<grid, 256, 0, cuda_stream>>>(
-                          x_ptr, w_ptr, b_ptr, y_ptr, static_cast<int32_t>(N),
-                          static_cast<int32_t>(C_out));
+                  DispatchFloatLdcs<T>(UseDwFwdLdcs(), [&]<bool UseLdcs>() {
+                    DepthwiseConv2d3x3S2P1SharedForwardVecKernel<32, T, UseLdcs>
+                        <<<grid, 256, 0, cuda_stream>>>(
+                            x_ptr, w_ptr, b_ptr, y_ptr, static_cast<int32_t>(N),
+                            static_cast<int32_t>(C_out));
+                  });
                   return;
                 }
               }
@@ -7846,10 +7942,12 @@ std::shared_ptr<Tensor> Conv2dForward(const std::shared_ptr<Tensor> &input,
                     CEIL_DIV(N, 16) <= 65535) {
                   const dim3 grid(static_cast<unsigned int>(C_out),
                                   static_cast<unsigned int>(CEIL_DIV(N, 16)));
-                  DepthwiseConv2d3x3S2P1SharedForwardVecKernel<16, T>
-                      <<<grid, 256, 0, cuda_stream>>>(
-                          x_ptr, w_ptr, b_ptr, y_ptr, static_cast<int32_t>(N),
-                          static_cast<int32_t>(C_out));
+                  DispatchFloatLdcs<T>(UseDwFwdLdcs(), [&]<bool UseLdcs>() {
+                    DepthwiseConv2d3x3S2P1SharedForwardVecKernel<16, T, UseLdcs>
+                        <<<grid, 256, 0, cuda_stream>>>(
+                            x_ptr, w_ptr, b_ptr, y_ptr, static_cast<int32_t>(N),
+                            static_cast<int32_t>(C_out));
+                  });
                   return;
                 }
               }
@@ -7867,10 +7965,12 @@ std::shared_ptr<Tensor> Conv2dForward(const std::shared_ptr<Tensor> &input,
                     CEIL_DIV(N, 64) <= 65535) {
                   const dim3 grid(static_cast<unsigned int>(C_out),
                                   static_cast<unsigned int>(CEIL_DIV(N, 64)));
-                  DepthwiseConv2d3x3S2P1SharedForwardVecKernel<8, T>
-                      <<<grid, 256, 0, cuda_stream>>>(
-                          x_ptr, w_ptr, b_ptr, y_ptr, static_cast<int32_t>(N),
-                          static_cast<int32_t>(C_out));
+                  DispatchFloatLdcs<T>(UseDwFwdLdcs(), [&]<bool UseLdcs>() {
+                    DepthwiseConv2d3x3S2P1SharedForwardVecKernel<8, T, UseLdcs>
+                        <<<grid, 256, 0, cuda_stream>>>(
+                            x_ptr, w_ptr, b_ptr, y_ptr, static_cast<int32_t>(N),
+                            static_cast<int32_t>(C_out));
+                  });
                   return;
                 }
               }
@@ -9046,13 +9146,16 @@ std::shared_ptr<Tensor> Conv2dBackwardWeight(
                             static_cast<int32_t>(C_out),
                             static_cast<int32_t>(blocks_per_c));
                   } else {
-                    DepthwiseConv2d3x3S1P1SharedBackwardWeightVec4Kernel<
-                        32, TIn, TOut>
-                        <<<grid_c_inner, kBlockSize, 0, cuda_stream>>>(
-                            x_ptr, dy_ptr, partial_ptr, dw_ptr,
-                            static_cast<int32_t>(N),
-                            static_cast<int32_t>(C_out),
-                            static_cast<int32_t>(blocks_per_c));
+                    DispatchFloatLdcs<TIn>(
+                        UseDwBwdwLdcs(), [&]<bool UseLdcs>() {
+                          DepthwiseConv2d3x3S1P1SharedBackwardWeightVec4Kernel<
+                              32, TIn, TOut, UseLdcs>
+                              <<<grid_c_inner, kBlockSize, 0, cuda_stream>>>(
+                                  x_ptr, dy_ptr, partial_ptr, dw_ptr,
+                                  static_cast<int32_t>(N),
+                                  static_cast<int32_t>(C_out),
+                                  static_cast<int32_t>(blocks_per_c));
+                        });
                   }
                   if (blocks_per_c > 1) {
                     const int64_t total_w = C_out * 9;
@@ -9084,13 +9187,16 @@ std::shared_ptr<Tensor> Conv2dBackwardWeight(
                             static_cast<int32_t>(C_out),
                             static_cast<int32_t>(blocks_per_c));
                   } else {
-                    DepthwiseConv2d3x3S1P1SharedBackwardWeightVec4Kernel<
-                        16, TIn, TOut>
-                        <<<grid_c_inner, kBlockSize, 0, cuda_stream>>>(
-                            x_ptr, dy_ptr, partial_ptr, dw_ptr,
-                            static_cast<int32_t>(N),
-                            static_cast<int32_t>(C_out),
-                            static_cast<int32_t>(blocks_per_c));
+                    DispatchFloatLdcs<TIn>(
+                        UseDwBwdwLdcs(), [&]<bool UseLdcs>() {
+                          DepthwiseConv2d3x3S1P1SharedBackwardWeightVec4Kernel<
+                              16, TIn, TOut, UseLdcs>
+                              <<<grid_c_inner, kBlockSize, 0, cuda_stream>>>(
+                                  x_ptr, dy_ptr, partial_ptr, dw_ptr,
+                                  static_cast<int32_t>(N),
+                                  static_cast<int32_t>(C_out),
+                                  static_cast<int32_t>(blocks_per_c));
+                        });
                   }
                   if (blocks_per_c > 1) {
                     const int64_t total_w = C_out * 9;
@@ -9122,13 +9228,16 @@ std::shared_ptr<Tensor> Conv2dBackwardWeight(
                             static_cast<int32_t>(C_out),
                             static_cast<int32_t>(blocks_per_c));
                   } else {
-                    DepthwiseConv2d3x3S1P1SharedBackwardWeightVec4Kernel<8, TIn,
-                                                                         TOut>
-                        <<<grid_c_inner, kBlockSize, 0, cuda_stream>>>(
-                            x_ptr, dy_ptr, partial_ptr, dw_ptr,
-                            static_cast<int32_t>(N),
-                            static_cast<int32_t>(C_out),
-                            static_cast<int32_t>(blocks_per_c));
+                    DispatchFloatLdcs<TIn>(
+                        UseDwBwdwLdcs(), [&]<bool UseLdcs>() {
+                          DepthwiseConv2d3x3S1P1SharedBackwardWeightVec4Kernel<
+                              8, TIn, TOut, UseLdcs>
+                              <<<grid_c_inner, kBlockSize, 0, cuda_stream>>>(
+                                  x_ptr, dy_ptr, partial_ptr, dw_ptr,
+                                  static_cast<int32_t>(N),
+                                  static_cast<int32_t>(C_out),
+                                  static_cast<int32_t>(blocks_per_c));
+                        });
                   }
                   if (blocks_per_c > 1) {
                     const int64_t total_w = C_out * 9;
@@ -9174,12 +9283,15 @@ std::shared_ptr<Tensor> Conv2dBackwardWeight(
                              std::is_same_v<TOut, TIn>)) {
                 if (dw_bw_vec_ok && UseDepthwiseV13() && sizeof(TIn) == 4 &&
                     (N / blocks_per_c) >= 4) {
-                  DepthwiseConv2d3x3S2P1SharedBackwardWeightVecKernel<32, TIn,
-                                                                      TOut>
-                      <<<grid_c_inner, kBlockSize, 0, cuda_stream>>>(
-                          x_ptr, dy_ptr, partial_ptr, dw_ptr,
-                          static_cast<int32_t>(N), static_cast<int32_t>(C_out),
-                          static_cast<int32_t>(blocks_per_c));
+                  DispatchFloatLdcs<TIn>(UseDwBwdwLdcs(), [&]<bool UseLdcs>() {
+                    DepthwiseConv2d3x3S2P1SharedBackwardWeightVecKernel<
+                        32, TIn, TOut, UseLdcs>
+                        <<<grid_c_inner, kBlockSize, 0, cuda_stream>>>(
+                            x_ptr, dy_ptr, partial_ptr, dw_ptr,
+                            static_cast<int32_t>(N),
+                            static_cast<int32_t>(C_out),
+                            static_cast<int32_t>(blocks_per_c));
+                  });
                   if (blocks_per_c > 1) {
                     const int64_t total_w = C_out * 9;
                     DepthwiseConv2d3x3BackwardWeightFinalizeKernel<TOut>
@@ -9191,22 +9303,28 @@ std::shared_ptr<Tensor> Conv2dBackwardWeight(
                   return;
                 }
               }
-              DepthwiseConv2d3x3S2P1SharedBackwardWeightKernel<32, TIn, TOut>
-                  <<<grid, kBlockSize, 0, cuda_stream>>>(
-                      x_ptr, dy_ptr, partial_ptr, dw_ptr,
-                      static_cast<int32_t>(N), static_cast<int32_t>(C_out),
-                      static_cast<int32_t>(blocks_per_c));
+              DispatchFloatLdcs<TIn>(UseDwBwdwLdcs(), [&]<bool UseLdcs>() {
+                DepthwiseConv2d3x3S2P1SharedBackwardWeightKernel<32, TIn, TOut,
+                                                                 UseLdcs>
+                    <<<grid, kBlockSize, 0, cuda_stream>>>(
+                        x_ptr, dy_ptr, partial_ptr, dw_ptr,
+                        static_cast<int32_t>(N), static_cast<int32_t>(C_out),
+                        static_cast<int32_t>(blocks_per_c));
+              });
             } else if (use_shared_s2_dw && H_in == 16) {
               if constexpr (!std::is_same_v<TIn, double> &&
                             (std::is_same_v<TOut, float> ||
                              std::is_same_v<TOut, TIn>)) {
                 if (dw_bw_vec_ok && (N / blocks_per_c) >= 16) {
-                  DepthwiseConv2d3x3S2P1SharedBackwardWeightVecKernel<16, TIn,
-                                                                      TOut>
-                      <<<grid_c_inner, kBlockSize, 0, cuda_stream>>>(
-                          x_ptr, dy_ptr, partial_ptr, dw_ptr,
-                          static_cast<int32_t>(N), static_cast<int32_t>(C_out),
-                          static_cast<int32_t>(blocks_per_c));
+                  DispatchFloatLdcs<TIn>(UseDwBwdwLdcs(), [&]<bool UseLdcs>() {
+                    DepthwiseConv2d3x3S2P1SharedBackwardWeightVecKernel<
+                        16, TIn, TOut, UseLdcs>
+                        <<<grid_c_inner, kBlockSize, 0, cuda_stream>>>(
+                            x_ptr, dy_ptr, partial_ptr, dw_ptr,
+                            static_cast<int32_t>(N),
+                            static_cast<int32_t>(C_out),
+                            static_cast<int32_t>(blocks_per_c));
+                  });
                   if (blocks_per_c > 1) {
                     const int64_t total_w = C_out * 9;
                     DepthwiseConv2d3x3BackwardWeightFinalizeKernel<TOut>
@@ -9218,23 +9336,29 @@ std::shared_ptr<Tensor> Conv2dBackwardWeight(
                   return;
                 }
               }
-              DepthwiseConv2d3x3S2P1SharedBackwardWeightKernel<16, TIn, TOut>
-                  <<<grid, kBlockSize, 0, cuda_stream>>>(
-                      x_ptr, dy_ptr, partial_ptr, dw_ptr,
-                      static_cast<int32_t>(N), static_cast<int32_t>(C_out),
-                      static_cast<int32_t>(blocks_per_c));
+              DispatchFloatLdcs<TIn>(UseDwBwdwLdcs(), [&]<bool UseLdcs>() {
+                DepthwiseConv2d3x3S2P1SharedBackwardWeightKernel<16, TIn, TOut,
+                                                                 UseLdcs>
+                    <<<grid, kBlockSize, 0, cuda_stream>>>(
+                        x_ptr, dy_ptr, partial_ptr, dw_ptr,
+                        static_cast<int32_t>(N), static_cast<int32_t>(C_out),
+                        static_cast<int32_t>(blocks_per_c));
+              });
             } else if (use_shared_s2_dw && H_in == 8) {
               if constexpr (!std::is_same_v<TIn, double> &&
                             (std::is_same_v<TOut, float> ||
                              std::is_same_v<TOut, TIn>)) {
                 if (dw_bw_vec_ok && UseDepthwiseV13() &&
                     (N / blocks_per_c) >= 32) {
-                  DepthwiseConv2d3x3S2P1SharedBackwardWeightVecKernel<8, TIn,
-                                                                      TOut>
-                      <<<grid_c_inner, kBlockSize, 0, cuda_stream>>>(
-                          x_ptr, dy_ptr, partial_ptr, dw_ptr,
-                          static_cast<int32_t>(N), static_cast<int32_t>(C_out),
-                          static_cast<int32_t>(blocks_per_c));
+                  DispatchFloatLdcs<TIn>(UseDwBwdwLdcs(), [&]<bool UseLdcs>() {
+                    DepthwiseConv2d3x3S2P1SharedBackwardWeightVecKernel<
+                        8, TIn, TOut, UseLdcs>
+                        <<<grid_c_inner, kBlockSize, 0, cuda_stream>>>(
+                            x_ptr, dy_ptr, partial_ptr, dw_ptr,
+                            static_cast<int32_t>(N),
+                            static_cast<int32_t>(C_out),
+                            static_cast<int32_t>(blocks_per_c));
+                  });
                   if (blocks_per_c > 1) {
                     const int64_t total_w = C_out * 9;
                     DepthwiseConv2d3x3BackwardWeightFinalizeKernel<TOut>
@@ -9246,11 +9370,14 @@ std::shared_ptr<Tensor> Conv2dBackwardWeight(
                   return;
                 }
               }
-              DepthwiseConv2d3x3S2P1SharedBackwardWeightKernel<8, TIn, TOut>
-                  <<<grid, kBlockSize, 0, cuda_stream>>>(
-                      x_ptr, dy_ptr, partial_ptr, dw_ptr,
-                      static_cast<int32_t>(N), static_cast<int32_t>(C_out),
-                      static_cast<int32_t>(blocks_per_c));
+              DispatchFloatLdcs<TIn>(UseDwBwdwLdcs(), [&]<bool UseLdcs>() {
+                DepthwiseConv2d3x3S2P1SharedBackwardWeightKernel<8, TIn, TOut,
+                                                                 UseLdcs>
+                    <<<grid, kBlockSize, 0, cuda_stream>>>(
+                        x_ptr, dy_ptr, partial_ptr, dw_ptr,
+                        static_cast<int32_t>(N), static_cast<int32_t>(C_out),
+                        static_cast<int32_t>(blocks_per_c));
+              });
             } else {
               DepthwiseConv2d3x3BackwardWeightPartialKernel<kBlockSize, TIn,
                                                             TOut>

@@ -1872,4 +1872,192 @@ TEST_P(AutogradVisionTest, V16WaveAlignedBnPlaneDwAndBetaTuneExact) {
   }
 }
 
+TEST_P(AutogradVisionTest, V17BlackwellL2StreamingAndFp32GemmExact) {
+  if (!GetDevice().IsCUDA()) {
+    GTEST_SKIP() << "V17 CUDA kernel verification requires CUDA";
+  }
+
+  auto expect_close = [&](const std::shared_ptr<Tensor> &a,
+                          const std::shared_ptr<Tensor> &b, float tol,
+                          const char *tag) {
+    auto af = (a->Dtype() == DataType::kFLOAT32)
+                  ? a->To(Device())
+                  : a->To(DataType::kFLOAT32).To(Device());
+    auto bf = (b->Dtype() == DataType::kFLOAT32)
+                  ? b->To(Device())
+                  : b->To(DataType::kFLOAT32).To(Device());
+    core::GetDeviceGuardImpl(GetDevice().type())
+        ->SynchronizeDevice(GetDevice());
+    const float *pa = static_cast<const float *>(af.DataPtr());
+    const float *pb = static_cast<const float *>(bf.DataPtr());
+    ASSERT_EQ(af.NumElements(), bf.NumElements()) << tag;
+    for (size_t i = 0; i < af.NumElements(); ++i) {
+      ASSERT_NEAR(pa[i], pb[i], tol) << tag << " idx=" << i;
+    }
+  };
+
+  // 1) V17-2A: FP32 Winograd F(4x4, 3x3) L2-streaming (__ldcs) across
+  //    32x32 / 16x16 / 8x8 (InputTransformShared,
+  //    DualGradOutputTransformShared, OutputTransformFast) exact parity vs CPU.
+  struct WinoCase {
+    int64_t N, Cin, Cout, H, W;
+    const char *name;
+  };
+  const std::vector<WinoCase> wino_cases = {
+      {4, 16, 16, 32, 32, "v17_wino_ldcs_32x32"},
+      {8, 32, 32, 16, 16, "v17_wino_ldcs_16x16"},
+      {16, 32, 32, 8, 8, "v17_wino_ldcs_8x8"},
+  };
+  for (const auto &wc : wino_cases) {
+    std::vector<float> xv(wc.N * wc.Cin * wc.H * wc.W);
+    std::vector<float> wv(wc.Cout * wc.Cin * 9);
+    std::vector<float> dyv(wc.N * wc.Cout * wc.H * wc.W);
+    for (size_t i = 0; i < xv.size(); ++i) {
+      xv[i] =
+          static_cast<float>((static_cast<int>(i * 13 + 7) % 29) - 14) * 0.04f;
+    }
+    for (size_t i = 0; i < wv.size(); ++i) {
+      wv[i] =
+          static_cast<float>((static_cast<int>(i * 17 + 3) % 23) - 11) * 0.05f;
+    }
+    for (size_t i = 0; i < dyv.size(); ++i) {
+      dyv[i] =
+          static_cast<float>((static_cast<int>(i * 11 + 5) % 31) - 15) * 0.03f;
+    }
+
+    auto run_wino = [&](Device dev) {
+      auto x = std::make_shared<Tensor>(
+          xv.data(), std::vector<int64_t>{wc.N, wc.Cin, wc.H, wc.W},
+          DataType::kFLOAT32, dev);
+      x->set_requires_grad(true);
+      auto w = std::make_shared<Tensor>(
+          wv.data(), std::vector<int64_t>{wc.Cout, wc.Cin, 3, 3},
+          DataType::kFLOAT32, dev);
+      w->set_requires_grad(true);
+      auto dy = std::make_shared<Tensor>(
+          dyv.data(), std::vector<int64_t>{wc.N, wc.Cout, wc.H, wc.W},
+          DataType::kFLOAT32, dev);
+      auto y = std::make_shared<autograd::Conv2d>(
+                   std::pair<int64_t, int64_t>{1, 1},
+                   std::pair<int64_t, int64_t>{1, 1},
+                   std::pair<int64_t, int64_t>{1, 1}, 1)
+                   ->Apply({x, w})[0];
+      y->Backward(dy);
+      return std::tuple{y, x->grad(), w->grad()};
+    };
+
+    auto [yc, dxc, dwc] = run_wino(Device());
+    auto [yg, dxg, dwg] = run_wino(GetDevice());
+    expect_close(yc, yg, 4e-4f, wc.name);
+    expect_close(dxc, dxg, 5e-4f, wc.name);
+    expect_close(dwc, dwg, 3e-3f, wc.name);
+  }
+
+  // 2) V17-2B: FP32 Depthwise 3x3 stride-2 L2-streaming (__ldcs) forward &
+  //    backward-weight (S2P1SharedForwardVec + S2P1SharedBackwardWeightVec)
+  //    exact parity vs CPU.
+  struct DwS2Case {
+    int64_t N, C, H, W;
+    const char *name;
+  };
+  const std::vector<DwS2Case> dws2_cases = {
+      {16, 48, 32, 32, "v17_dw_s2_ldcs_32x32"},
+      {32, 64, 16, 16, "v17_dw_s2_ldcs_16x16"},
+  };
+  for (const auto &dc : dws2_cases) {
+    const int64_t Ho = dc.H / 2;
+    const int64_t Wo = dc.W / 2;
+    std::vector<float> xv(dc.N * dc.C * dc.H * dc.W);
+    std::vector<float> wv(dc.C * 9);
+    std::vector<float> dyv(dc.N * dc.C * Ho * Wo);
+    for (size_t i = 0; i < xv.size(); ++i) {
+      xv[i] =
+          static_cast<float>((static_cast<int>(i * 19 + 5) % 29) - 14) * 0.04f;
+    }
+    for (size_t i = 0; i < wv.size(); ++i) {
+      wv[i] =
+          static_cast<float>((static_cast<int>(i * 17 + 1) % 19) - 9) * 0.06f;
+    }
+    for (size_t i = 0; i < dyv.size(); ++i) {
+      dyv[i] =
+          static_cast<float>((static_cast<int>(i * 11 + 3) % 23) - 11) * 0.03f;
+    }
+
+    auto run_dws2 = [&](Device dev) {
+      auto x = std::make_shared<Tensor>(
+          xv.data(), std::vector<int64_t>{dc.N, dc.C, dc.H, dc.W},
+          DataType::kFLOAT32, dev);
+      x->set_requires_grad(true);
+      auto w = std::make_shared<Tensor>(wv.data(),
+                                        std::vector<int64_t>{dc.C, 1, 3, 3},
+                                        DataType::kFLOAT32, dev);
+      w->set_requires_grad(true);
+      auto dy = std::make_shared<Tensor>(
+          dyv.data(), std::vector<int64_t>{dc.N, dc.C, Ho, Wo},
+          DataType::kFLOAT32, dev);
+      auto y = std::make_shared<autograd::Conv2d>(
+                   std::pair<int64_t, int64_t>{2, 2},
+                   std::pair<int64_t, int64_t>{1, 1},
+                   std::pair<int64_t, int64_t>{1, 1}, dc.C)
+                   ->Apply({x, w})[0];
+      y->Backward(dy);
+      return std::tuple{y, x->grad(), w->grad()};
+    };
+
+    auto [yc, dxc, dwc] = run_dws2(Device());
+    auto [yg, dxg, dwg] = run_dws2(GetDevice());
+    expect_close(yc, yg, 1e-4f, dc.name);
+    expect_close(dxc, dxg, 1e-4f, dc.name);
+    expect_close(dwc, dwg, 2e-3f, dc.name);
+  }
+
+  // 3) V17-3: Pure-FP32 cuBLASLt CTA swizzling + extended/inplace Split-K on
+  //    tall-K 1x1 pointwise Conv2d (K = N*H*W = 4096) exact parity vs CPU.
+  {
+    const int64_t N = 16, Cin = 64, Cout = 192, H = 16, W = 16;
+    std::vector<float> xv(N * Cin * H * W);
+    std::vector<float> wv(Cout * Cin);
+    std::vector<float> dyv(N * Cout * H * W);
+    for (size_t i = 0; i < xv.size(); ++i) {
+      xv[i] =
+          static_cast<float>((static_cast<int>(i * 13 + 3) % 29) - 14) * 0.03f;
+    }
+    for (size_t i = 0; i < wv.size(); ++i) {
+      wv[i] =
+          static_cast<float>((static_cast<int>(i * 17 + 7) % 23) - 11) * 0.04f;
+    }
+    for (size_t i = 0; i < dyv.size(); ++i) {
+      dyv[i] =
+          static_cast<float>((static_cast<int>(i * 11 + 5) % 31) - 15) * 0.02f;
+    }
+
+    auto run_pw = [&](Device dev) {
+      auto x = std::make_shared<Tensor>(xv.data(),
+                                        std::vector<int64_t>{N, Cin, H, W},
+                                        DataType::kFLOAT32, dev);
+      x->set_requires_grad(true);
+      auto w = std::make_shared<Tensor>(wv.data(),
+                                        std::vector<int64_t>{Cout, Cin, 1, 1},
+                                        DataType::kFLOAT32, dev);
+      w->set_requires_grad(true);
+      auto dy = std::make_shared<Tensor>(dyv.data(),
+                                         std::vector<int64_t>{N, Cout, H, W},
+                                         DataType::kFLOAT32, dev);
+      auto y = std::make_shared<autograd::Conv2d>(
+                   std::pair<int64_t, int64_t>{1, 1},
+                   std::pair<int64_t, int64_t>{0, 0},
+                   std::pair<int64_t, int64_t>{1, 1}, 1)
+                   ->Apply({x, w})[0];
+      y->Backward(dy);
+      return std::tuple{y, x->grad(), w->grad()};
+    };
+
+    auto [yc, dxc, dwc] = run_pw(Device());
+    auto [yg, dxg, dwg] = run_pw(GetDevice());
+    expect_close(yc, yg, 2e-4f, "v17_fp32_splitk_inplace_y");
+    expect_close(dxc, dxg, 3e-4f, "v17_fp32_splitk_inplace_dx");
+    expect_close(dwc, dwg, 1e-3f, "v17_fp32_splitk_inplace_dw");
+  }
+}
+
 INFINI_TRAIN_REGISTER_TEST(AutogradVisionTest);
