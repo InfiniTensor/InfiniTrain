@@ -25,6 +25,7 @@
 
 #include "infini_train/include/autograd/grad_mode.h"
 #include "infini_train/include/checkpoint/checkpoint.h"
+#include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/dataloader.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
@@ -65,6 +66,8 @@ DEFINE_int32(schedule_epochs, 0, "Cosine horizon (0 uses --epochs)");
 DEFINE_string(parity_dir, "", "Optional directory for one-step parity tensors");
 DEFINE_string(shard_audit_dir, "",
               "Write two-rank sample order for epoch zero and exit");
+DEFINE_uint32(cuda_pool_mib, 2048,
+              "Unused CUDA pool memory retained across step synchronizations");
 DEFINE_string(benchmark_dir, "",
               "Export one resident batch and benchmark training");
 DEFINE_int32(benchmark_warmup, 5, "Untimed benchmark training steps");
@@ -320,6 +323,12 @@ void Benchmark(infini_train::nn::Module &model,
       losses << repeat << ',' << i + 1 << ',' << step_loss << '\n';
     }
   }
+  if (device.IsCUDA()) {
+    const auto [used, reserved] =
+        core::GetDeviceGuardImpl(device.type())->GetMemPoolPeakMB(device);
+    std::cout << "pool_peak_used_mib=" << used
+              << " pool_peak_reserved_mib=" << reserved << std::endl;
+  }
   result.close();
   CHECK(result.good());
   if (FLAGS_benchmark_loss_trace) {
@@ -382,6 +391,19 @@ int main(int argc, char **argv) {
   const Device device = (FLAGS_device == "cuda")
                             ? Device(Device::DeviceType::kCUDA, local_rank)
                             : Device();
+
+#ifdef USE_CUDA
+  if (device.IsCUDA()) {
+    // The example owns its process. Retain freed stream-ordered allocations
+    // across epoch/step barriers without changing the library-wide policy.
+    cudaMemPool_t pool;
+    CHECK_EQ(cudaDeviceGetDefaultMemPool(&pool, device.index()), cudaSuccess);
+    uint64_t bytes = static_cast<uint64_t>(FLAGS_cuda_pool_mib) << 20;
+    CHECK_EQ(cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold,
+                                     &bytes),
+             cudaSuccess);
+  }
+#endif
 
   // === 初始化 NCCL ProcessGroup ===
   const nn::parallel::ProcessGroup *pg = nullptr;
@@ -634,16 +656,20 @@ int main(int argc, char **argv) {
                              .count();
     if (rank == 0) {
       // 这里的 seen 是本地数据量，全局处理量要乘以 world_size
-      size_t free_mem = 0, total_mem = 0;
-      double used_mem_mb = 0;
-#ifdef USE_CUDA
-      cudaMemGetInfo(&free_mem, &total_mem);
-      used_mem_mb = (total_mem - free_mem) / (1024.0 * 1024.0);
-#endif
+      std::size_t peak_used = 0;
+      std::size_t peak_reserved = 0;
+      if (device.IsCUDA()) {
+        const auto peaks =
+            core::GetDeviceGuardImpl(device.type())->GetMemPoolPeakMB(device);
+        peak_used = peaks.first;
+        peak_reserved = peaks.second;
+      }
       std::cout << "train epoch=" << epoch << " samples=" << seen * world_size
                 << " loss=" << loss_sum / seen << " seconds=" << seconds
                 << " samples_per_second=" << (seen * world_size) / seconds
-                << " peak_mem_mb=" << used_mem_mb << " pure_compute_sps="
+                << " peak_mem_mb=" << peak_used
+                << " pool_peak_reserved_mib=" << peak_reserved
+                << " pure_compute_sps="
                 << (seen * world_size) / compute_duration_sum << std::endl;
     }
 
