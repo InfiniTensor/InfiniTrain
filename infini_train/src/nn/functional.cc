@@ -85,6 +85,45 @@ std::shared_ptr<Tensor> Slice(const std::shared_ptr<Tensor> &input,
   return input->Slice(starts, ends, steps);
 }
 
+std::shared_ptr<Tensor> Narrow(const std::shared_ptr<Tensor> &input,
+                               int64_t dim, int64_t start, int64_t length) {
+  return input->Narrow(dim, start, length);
+}
+
+std::shared_ptr<Tensor> Permute(const std::shared_ptr<Tensor> &input,
+                                const std::vector<int64_t> &dims) {
+  return input->Permute(dims);
+}
+
+std::shared_ptr<Tensor> View(const std::shared_ptr<Tensor> &input,
+                             const std::vector<int64_t> &dims) {
+  return input->View(dims);
+}
+
+std::shared_ptr<Tensor> Reshape(const std::shared_ptr<Tensor> &input,
+                                const std::vector<int64_t> &dims) {
+  return input->Reshape(dims);
+}
+
+std::shared_ptr<Tensor> Expand(const std::shared_ptr<Tensor> &input,
+                               const std::vector<int64_t> &sizes) {
+  return input->Expand(sizes);
+}
+
+std::vector<std::shared_ptr<Tensor>> Split(const std::shared_ptr<Tensor> &input,
+                                           int split_size, int dim) {
+  return input->Split(split_size, dim);
+}
+
+std::vector<std::shared_ptr<Tensor>> Chunk(const std::shared_ptr<Tensor> &input,
+                                           int64_t chunks, int64_t dim) {
+  return input->Chunk(chunks, dim);
+}
+
+std::shared_ptr<Tensor> Contiguous(const std::shared_ptr<Tensor> &input) {
+  return input->Contiguous();
+}
+
 std::shared_ptr<Tensor> Stack(
     const std::vector<std::shared_ptr<Tensor>> &inputs, int64_t dim) {
   return std::make_shared<autograd::Stack>(dim)->Apply(inputs)[0];
