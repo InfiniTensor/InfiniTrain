@@ -442,6 +442,117 @@ FusedDepthwiseConv3x3BNBackward(const std::shared_ptr<Tensor> &input,
 }
 
 std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
+           std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
+           std::shared_ptr<Tensor>>
+FusedBNActDepthwiseConv3x3BNForward(
+    const std::shared_ptr<Tensor> &input,
+    const std::shared_ptr<Tensor> &dw_weight,
+    const std::shared_ptr<Tensor> &bn1_weight,
+    const std::shared_ptr<Tensor> &bn1_bias,
+    const std::shared_ptr<Tensor> &running_mean1,
+    const std::shared_ptr<Tensor> &running_var1,
+    const std::shared_ptr<Tensor> &num_batches_tracked1,
+    const std::shared_ptr<Tensor> &bn2_weight,
+    const std::shared_ptr<Tensor> &bn2_bias,
+    const std::shared_ptr<Tensor> &running_mean2,
+    const std::shared_ptr<Tensor> &running_var2,
+    const std::shared_ptr<Tensor> &num_batches_tracked2, int64_t stride,
+    bool training, float momentum1, float eps1, int32_t act1_type,
+    float momentum2, float eps2, int32_t act2_type) {
+  auto [bn1_out, save_mean1, save_invstd1] = BatchNorm2dForward(
+      input, bn1_weight, bn1_bias, running_mean1, running_var1,
+      num_batches_tracked1, training, momentum1, eps1, act1_type);
+  auto [output, save_mean2, save_invstd2] = FusedDepthwiseConv3x3BNForward(
+      bn1_out, dw_weight, bn2_weight, bn2_bias, running_mean2, running_var2,
+      num_batches_tracked2, stride, training, momentum2, eps2, act2_type);
+  return {output, save_mean1, save_invstd1, save_mean2, save_invstd2};
+}
+
+std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
+           std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
+           std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>
+FusedBNActDepthwiseConv3x3BNBackward(
+    const std::shared_ptr<Tensor> &input,
+    const std::shared_ptr<Tensor> &dw_weight,
+    const std::shared_ptr<Tensor> &bn1_weight,
+    const std::shared_ptr<Tensor> &bn1_bias,
+    const std::shared_ptr<Tensor> &bn2_weight,
+    const std::shared_ptr<Tensor> &bn2_bias,
+    const std::shared_ptr<Tensor> &save_mean1,
+    const std::shared_ptr<Tensor> &save_invstd1,
+    const std::shared_ptr<Tensor> &save_mean2,
+    const std::shared_ptr<Tensor> &save_invstd2,
+    const std::shared_ptr<Tensor> &grad_output, int64_t stride, bool training,
+    float eps1, int32_t act1_type, float eps2, int32_t act2_type,
+    bool need_grad_input, bool need_grad_dw_weight) {
+  const auto &dims = input->Dims();
+  const int64_t N = dims[0];
+  const int64_t C = dims[1];
+  const int64_t HW = dims[2] * dims[3];
+  auto bn1_out =
+      std::make_shared<Tensor>(dims, input->Dtype(), input->GetDevice());
+  const DataType w_dtype =
+      bn1_weight ? bn1_weight->Dtype()
+                 : (bn1_bias ? bn1_bias->Dtype() : DataType::kFLOAT32);
+  core::cpu::DispatchCpuFunc<DataTypeList<INFINI_ALL_FLOATING_TYPES>,
+                             DataTypeList<INFINI_ALL_FLOATING_TYPES>>(
+      {input->Dtype(), w_dtype},
+      [=]<typename T, typename TWeight>() {
+        const T *x_ptr = static_cast<const T *>(input->DataPtr());
+        T *y_ptr = static_cast<T *>(bn1_out->DataPtr());
+        const float *m_ptr = static_cast<const float *>(save_mean1->DataPtr());
+        const float *is_ptr =
+            static_cast<const float *>(save_invstd1->DataPtr());
+        const TWeight *g_ptr =
+            bn1_weight ? static_cast<const TWeight *>(bn1_weight->DataPtr())
+                       : nullptr;
+        const TWeight *b_ptr =
+            bn1_bias ? static_cast<const TWeight *>(bn1_bias->DataPtr())
+                     : nullptr;
+#pragma omp parallel for
+        for (int64_t c = 0; c < C; ++c) {
+          const float mean = m_ptr[c];
+          const float invstd = is_ptr[c];
+          const float gamma = g_ptr ? common::cpu::Cast<float>(g_ptr[c]) : 1.0f;
+          const float beta = b_ptr ? common::cpu::Cast<float>(b_ptr[c]) : 0.0f;
+          const float scale = gamma * invstd;
+          const float shift = beta - mean * scale;
+          for (int64_t n = 0; n < N; ++n) {
+            const T *x_nc = x_ptr + (n * C + c) * HW;
+            T *y_nc = y_ptr + (n * C + c) * HW;
+            for (int64_t hw = 0; hw < HW; ++hw) {
+              const float raw =
+                  common::cpu::Cast<float>(x_nc[hw]) * scale + shift;
+              y_nc[hw] = ApplyCpuBnActFwd<T>(raw, act1_type);
+            }
+          }
+        }
+      },
+      "CPU FusedBNActDwConv3x3BNRecomputeY1");
+  const bool need_dy1 = need_grad_input || (bn1_weight != nullptr);
+  auto [grad_bn1_out, grad_dw_weight, grad_bn2_weight, grad_bn2_bias] =
+      FusedDepthwiseConv3x3BNBackward(bn1_out, dw_weight, bn2_weight, bn2_bias,
+                                      save_mean2, save_invstd2, grad_output,
+                                      stride, training, eps2, act2_type,
+                                      need_dy1, need_grad_dw_weight);
+  std::shared_ptr<Tensor> grad_input = nullptr;
+  std::shared_ptr<Tensor> grad_bn1_weight = nullptr;
+  std::shared_ptr<Tensor> grad_bn1_bias = nullptr;
+  if (need_dy1) {
+    auto [dx, dw1, db1] = BatchNorm2dBackward(
+        input, bn1_weight, bn1_bias, save_mean1, save_invstd1, grad_bn1_out,
+        training, eps1, act1_type);
+    if (need_grad_input) {
+      grad_input = dx;
+    }
+    grad_bn1_weight = dw1;
+    grad_bn1_bias = db1;
+  }
+  return {grad_input,    grad_dw_weight,  grad_bn1_weight,
+          grad_bn1_bias, grad_bn2_weight, grad_bn2_bias};
+}
+
+std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
            std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>
 FusedBNReLUConv3x3Forward(const std::shared_ptr<Tensor> &input,
                           const std::shared_ptr<Tensor> &conv_weight,
@@ -550,6 +661,8 @@ REGISTER_CPU_BATCHNORM_KERNEL(BatchNorm2dBackward)
 REGISTER_CPU_BATCHNORM_KERNEL(BatchNorm2dAddActBackward)
 REGISTER_CPU_BATCHNORM_KERNEL(FusedDepthwiseConv3x3BNForward)
 REGISTER_CPU_BATCHNORM_KERNEL(FusedDepthwiseConv3x3BNBackward)
+REGISTER_CPU_BATCHNORM_KERNEL(FusedBNActDepthwiseConv3x3BNForward)
+REGISTER_CPU_BATCHNORM_KERNEL(FusedBNActDepthwiseConv3x3BNBackward)
 REGISTER_CPU_BATCHNORM_KERNEL(FusedBNReLUConv3x3Forward)
 REGISTER_CPU_BATCHNORM_KERNEL(FusedBNReLUConv3x3Backward)
 

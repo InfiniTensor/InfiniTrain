@@ -4693,9 +4693,12 @@ __global__ __launch_bounds__(128) void Direct1x1PointwiseStridedNDwBf16Kernel(
   int32_t step_start = 0;
   int32_t total_steps = 0;
   if constexpr (Is4x4) {
-    n_start = (s * N) / split_n;
-    n_end = ((s + 1) * N) / split_n;
-    total_steps = (n_end - n_start) >> 1;
+    const int32_t all_pairs = N >> 1;
+    const int32_t pair_start = (s * all_pairs) / split_n;
+    const int32_t pair_end = ((s + 1) * all_pairs) / split_n;
+    n_start = pair_start << 1;
+    n_end = pair_end << 1;
+    total_steps = pair_end - pair_start;
   } else {
     const int32_t all_steps = N * hw_steps;
     step_start = (s * all_steps) / split_n;
@@ -4885,13 +4888,11 @@ __global__ __launch_bounds__(128) void Direct1x1PointwiseStridedNDwBf16Kernel(
       }
     }
 
-    __syncthreads();
     cur_stage = (STAGES == 2) ? (cur_stage ^ 1)
                               : ((cur_stage == 2) ? 0 : (cur_stage + 1));
   }
 
   CpAsyncWaitGroup<0>();
-  __syncthreads();
 
   float *dst_base =
       out_ptr + static_cast<int64_t>(s) * static_cast<int64_t>(C_out) * C_in;
@@ -5016,18 +5017,28 @@ inline bool LaunchDirect1x1PointwiseStridedNDwBf16(
   }
   const int64_t target_ctas = GetDirect1x1DwTargetCtas(device.index(), N);
   const int64_t w_elems = C_out * C_in;
+  const int64_t sm_count = GetCachedSmCount(device.index());
   if (is_4x4) {
-    const int64_t tiles = CEIL_DIV(C_out, 64) * CEIL_DIV(C_in, 64);
-    const int64_t max_s_k = std::max<int64_t>(1, N / 16);
-    const int64_t max_s_ws =
-        std::max<int64_t>(1, (16LL << 20) / std::max<int64_t>(w_elems * 4, 1));
-    const int64_t max_s = std::min<int64_t>({N / 2, 16, max_s_k, max_s_ws});
-    const int64_t want_s = std::min<int64_t>(
-        max_s, std::max<int64_t>(1, CEIL_DIV(target_ctas, tiles)));
     int32_t split_n = 1;
-    for (int64_t s = 1; s <= max_s; ++s) {
-      if ((N % (s * 2)) == 0 && s <= want_s) {
-        split_n = static_cast<int32_t>(s);
+    if (N <= 128) {
+      // V22-3b: Wave-aligned Split-N over N/2 image pairs for 4x4 Pack2Img
+      // (e.g. N=128 -> split_n=5 instead of divisor 4, eliminating SM
+      // under-utilization on 960x160 / 1280x320; N>128 keeps exact divisor
+      // split to avoid excessive reduction overhead).
+      split_n = ChooseDirect1x1DwSplitN(N / 2, C_out, C_in, 32, 64, 64, 32,
+                                        target_ctas, sm_count);
+    } else {
+      const int64_t tiles = CEIL_DIV(C_out, 64) * CEIL_DIV(C_in, 64);
+      const int64_t max_s_k = std::max<int64_t>(1, N / 16);
+      const int64_t max_s_ws = std::max<int64_t>(
+          1, (16LL << 20) / std::max<int64_t>(w_elems * 4, 1));
+      const int64_t max_s = std::min<int64_t>({N / 2, 16, max_s_k, max_s_ws});
+      const int64_t want_s = std::min<int64_t>(
+          max_s, std::max<int64_t>(1, CEIL_DIV(target_ctas, tiles)));
+      for (int64_t s = 1; s <= max_s; ++s) {
+        if ((N % (s * 2)) == 0 && s <= want_s) {
+          split_n = static_cast<int32_t>(s);
+        }
       }
     }
     float *out_ptr = dw_ptr;
@@ -5050,7 +5061,6 @@ inline bool LaunchDirect1x1PointwiseStridedNDwBf16(
     }
     return true;
   }
-  const int64_t sm_count = GetCachedSmCount(device.index());
   const int64_t tiles64 = CEIL_DIV(C_out, 64) * CEIL_DIV(C_in, 64);
 
   auto dispatch = [&]<int BM, int BN, int BK, int STAGES>() {
@@ -5278,13 +5288,11 @@ __global__ __launch_bounds__(128) void Direct1x1PointwiseStridedNDwTf32Kernel(
       }
     }
 
-    __syncthreads();
     cur_stage = (STAGES == 2) ? (cur_stage ^ 1)
                               : ((cur_stage == 2) ? 0 : (cur_stage + 1));
   }
 
   CpAsyncWaitGroup<0>();
-  __syncthreads();
 
   float *dst_base =
       out_ptr + static_cast<int64_t>(s) * static_cast<int64_t>(C_out) * C_in;
@@ -6251,7 +6259,6 @@ __global__ __launch_bounds__(
       }
     }
 
-    __syncthreads();
     cur_stage = (cur_stage == 2) ? 0 : (cur_stage + 1);
   }
 
@@ -7503,7 +7510,6 @@ __launch_bounds__((BN == 128) ? 256 : 128) void Direct1x1PointwiseMultiImgFwdDxB
       }
     }
 
-    __syncthreads();
     cur_stage = (cur_stage == 2) ? 0 : (cur_stage + 1);
   }
 
@@ -7837,7 +7843,6 @@ __launch_bounds__((BM == 64) ? 256 : 128) void Direct1x1PointwiseSingleImgFwdDxB
       }
       CpAsyncCommitGroup();
       compute_stage(cur_stage);
-      __syncthreads();
       cur_stage = (STAGES == 2) ? (cur_stage ^ 1)
                                 : ((cur_stage == 2) ? 0 : (cur_stage + 1));
     }
@@ -8144,7 +8149,9 @@ __launch_bounds__(256) void Direct1x1PointwiseSingleImgExpandBf16Kernel(
                 *reinterpret_cast<const uint4 *>(&sC.bf16[lrow][col]);
           }
         }
-        __syncthreads();
+        if (wm == 0) {
+          __syncthreads();
+        }
       }
     } else {
 #pragma unroll
@@ -8183,7 +8190,9 @@ __launch_bounds__(256) void Direct1x1PointwiseSingleImgExpandBf16Kernel(
             }
             *dst = *reinterpret_cast<const uint4 *>(out_p);
           }
-          __syncthreads();
+          if (!(wm_grp == 1 && wm == 1)) {
+            __syncthreads();
+          }
         }
       }
     }
@@ -8496,7 +8505,6 @@ __global__ __launch_bounds__(256) void WinogradBatchedFwdDxBf16Kernel(
       }
       CpAsyncCommitGroup();
       compute_stage(cur_stage);
-      __syncthreads();
       cur_stage = (STAGES == 2) ? (cur_stage ^ 1)
                                 : ((cur_stage == 2) ? 0 : (cur_stage + 1));
     }
@@ -8546,10 +8554,11 @@ __global__ __launch_bounds__(256) void WinogradBatchedFwdDxBf16Kernel(
 #endif
 }
 
-// V20-4C: Persistent-A Winograd Batched Fwd/dX kernel for M==64, K==64.
-// Loads U[b, 64, 64] (8KB) ONCE into SMEM and sweeps NLoop consecutive BN=128
-// tiles of V[b, 64, N] with 2-stage double-buffered cp.async + 128B uint4
-// epilogue, cutting U read traffic by NLoopx and overlapping B loads with MMA.
+// V20-4C + V22-3c: Register-Persistent-A Winograd Batched Fwd/dX kernel for
+// M==64, K==64. Loads U[b, 64, 64] (8KB) ONCE into SMEM, caches all 4 ks-slices
+// in warp registers a_persist[4][2][4], aliases sC onto sA (40KB total SMEM,
+// zero cudaFuncSetAttribute overhead), and double-buffers b_frag[2][2][4] while
+// sweeping NLoop consecutive BN=128 tiles of V[b, 64, N].
 template <int NLoop>
 __global__ __launch_bounds__(256) void WinogradBatchedFwdDxK64PersistBf16Kernel(
     const __nv_bfloat16 *__restrict__ a_ptr,
@@ -8559,7 +8568,7 @@ __global__ __launch_bounds__(256) void WinogradBatchedFwdDxK64PersistBf16Kernel(
   extern __shared__ __align__(128) uint8_t dyn_smem[];
   auto *sA = reinterpret_cast<__nv_bfloat16(*)[64]>(dyn_smem);
   auto *sB = reinterpret_cast<__nv_bfloat16(*)[64][128]>(dyn_smem + 8192);
-  auto *sC = reinterpret_cast<__nv_bfloat16(*)[128]>(dyn_smem + 40960);
+  auto *sC = reinterpret_cast<__nv_bfloat16(*)[128]>(dyn_smem);
 
   const int32_t bn_base = static_cast<int32_t>(blockIdx.x) * (128 * NLoop);
   const int32_t batch = static_cast<int32_t>(blockIdx.z);
@@ -8609,12 +8618,32 @@ __global__ __launch_bounds__(256) void WinogradBatchedFwdDxK64PersistBf16Kernel(
   }
   load_b(0, bn_base);
   CpAsyncCommitGroup();
+  CpAsyncWaitGroup<0>();
+  __syncthreads();
+
+  uint32_t a_persist[4][2][4];
+#pragma unroll
+  for (int ks = 0; ks < 4; ++ks) {
+#pragma unroll
+    for (int wm = 0; wm < 2; ++wm) {
+      const int32_t a_row = warp_m * 32 + wm * 16 + (lane & 15);
+      const int32_t a_chunk = ks * 2 + (lane >> 4);
+      const int32_t a_swz = SwizzleBf16Chunk<64>(a_row, a_chunk);
+      const uint32_t saddr = static_cast<uint32_t>(
+          __cvta_generic_to_shared(&sA[a_row][a_swz * 8]));
+      LdMatrixX4(a_persist[ks][wm][0], a_persist[ks][wm][1],
+                 a_persist[ks][wm][2], a_persist[ks][wm][3], saddr);
+    }
+  }
+  __syncthreads();
 
   int32_t cur_stage = 0;
 #pragma unroll
   for (int nt = 0; nt < NLoop; ++nt) {
-    CpAsyncWaitGroup<0>();
-    __syncthreads();
+    if (nt > 0) {
+      CpAsyncWaitGroup<0>();
+      __syncthreads();
+    }
     if (nt + 1 < NLoop) {
       load_b(cur_stage ^ 1, bn_base + (nt + 1) * 128);
       CpAsyncCommitGroup();
@@ -8632,20 +8661,8 @@ __global__ __launch_bounds__(256) void WinogradBatchedFwdDxK64PersistBf16Kernel(
       }
     }
 
-#pragma unroll
-    for (int ks = 0; ks < 4; ++ks) {
-      uint32_t a_frag[2][4];
-#pragma unroll
-      for (int wm = 0; wm < 2; ++wm) {
-        const int32_t a_row = warp_m * 32 + wm * 16 + (lane & 15);
-        const int32_t a_chunk = ks * 2 + (lane >> 4);
-        const int32_t a_swz = SwizzleBf16Chunk<64>(a_row, a_chunk);
-        const uint32_t saddr = static_cast<uint32_t>(
-            __cvta_generic_to_shared(&sA[a_row][a_swz * 8]));
-        LdMatrixX4(a_frag[wm][0], a_frag[wm][1], a_frag[wm][2], a_frag[wm][3],
-                   saddr);
-      }
-      uint32_t b_frag[2][4];
+    uint32_t b_frag[2][2][4];
+    auto load_b_frag = [&](int ks, int buf) {
 #pragma unroll
       for (int wn2 = 0; wn2 < 2; ++wn2) {
         const int32_t b_k_row = ks * 16 + (lane & 15);
@@ -8653,8 +8670,16 @@ __global__ __launch_bounds__(256) void WinogradBatchedFwdDxK64PersistBf16Kernel(
         const int32_t b_swz = b_n_chunk ^ (b_k_row & 7);
         const uint32_t saddr = static_cast<uint32_t>(
             __cvta_generic_to_shared(&sB[cur_stage][b_k_row][b_swz * 8]));
-        LdMatrixX4Trans(b_frag[wn2][0], b_frag[wn2][1], b_frag[wn2][2],
-                        b_frag[wn2][3], saddr);
+        LdMatrixX4Trans(b_frag[buf][wn2][0], b_frag[buf][wn2][1],
+                        b_frag[buf][wn2][2], b_frag[buf][wn2][3], saddr);
+      }
+    };
+    load_b_frag(0, 0);
+#pragma unroll
+    for (int ks = 0; ks < 4; ++ks) {
+      const int cur = ks & 1;
+      if (ks + 1 < 4) {
+        load_b_frag(ks + 1, cur ^ 1);
       }
 #pragma unroll
       for (int wm = 0; wm < 2; ++wm) {
@@ -8662,12 +8687,14 @@ __global__ __launch_bounds__(256) void WinogradBatchedFwdDxK64PersistBf16Kernel(
         for (int wn2 = 0; wn2 < 2; ++wn2) {
           MmaM16N8K16Bf16(acc[wm][wn2 * 2 + 0][0], acc[wm][wn2 * 2 + 0][1],
                           acc[wm][wn2 * 2 + 0][2], acc[wm][wn2 * 2 + 0][3],
-                          a_frag[wm][0], a_frag[wm][1], a_frag[wm][2],
-                          a_frag[wm][3], b_frag[wn2][0], b_frag[wn2][1]);
+                          a_persist[ks][wm][0], a_persist[ks][wm][1],
+                          a_persist[ks][wm][2], a_persist[ks][wm][3],
+                          b_frag[cur][wn2][0], b_frag[cur][wn2][1]);
           MmaM16N8K16Bf16(acc[wm][wn2 * 2 + 1][0], acc[wm][wn2 * 2 + 1][1],
                           acc[wm][wn2 * 2 + 1][2], acc[wm][wn2 * 2 + 1][3],
-                          a_frag[wm][0], a_frag[wm][1], a_frag[wm][2],
-                          a_frag[wm][3], b_frag[wn2][2], b_frag[wn2][3]);
+                          a_persist[ks][wm][0], a_persist[ks][wm][1],
+                          a_persist[ks][wm][2], a_persist[ks][wm][3],
+                          b_frag[cur][wn2][2], b_frag[cur][wn2][3]);
         }
       }
     }
@@ -8700,7 +8727,9 @@ __global__ __launch_bounds__(256) void WinogradBatchedFwdDxK64PersistBf16Kernel(
                                    col) =
             *reinterpret_cast<const uint4 *>(&sC[lrow][swz_col]);
       }
-      __syncthreads();
+      if (wm == 0) {
+        __syncthreads();
+      }
     }
     cur_stage ^= 1;
   }
@@ -8856,7 +8885,6 @@ __global__ __launch_bounds__(256) void WinogradBatchedFwdDxTf32Kernel(
       }
     }
 
-    __syncthreads();
     cur_stage = (cur_stage == 2) ? 0 : (cur_stage + 1);
   }
 
@@ -8975,8 +9003,7 @@ inline bool LaunchWinogradBatchedFwdDxBf16(const Device &device, const T *u_ptr,
       }
     };
     if (M == 64 && K == 64 && (mask & 32) != 0 && (N % 512) == 0) {
-      constexpr size_t kSmem = 8192 + 32768 + 8192;
-      ensure_smem(WinogradBatchedFwdDxK64PersistBf16Kernel<4>, kSmem);
+      constexpr size_t kSmem = 8192 + 32768;
       const dim3 grid(static_cast<unsigned int>(N / 512), 1,
                       static_cast<unsigned int>(batch));
       WinogradBatchedFwdDxK64PersistBf16Kernel<4><<<grid, 256, kSmem, stream>>>(
@@ -9163,13 +9190,11 @@ __launch_bounds__((BN == 128) ? 256 : 128) void WinogradBatchedDwBf16Kernel(
       }
     }
 
-    __syncthreads();
     cur_stage = (STAGES == 2) ? (cur_stage ^ 1)
                               : ((cur_stage == 2) ? 0 : (cur_stage + 1));
   }
 
   CpAsyncWaitGroup<0>();
-  __syncthreads();
 
   const int32_t group = lane >> 2;
   const int32_t tid_g = lane & 3;
@@ -9357,12 +9382,10 @@ __global__ __launch_bounds__(128) void WinogradBatchedDwTf32Kernel(
       }
     }
 
-    __syncthreads();
     cur_stage = (cur_stage == 2) ? 0 : (cur_stage + 1);
   }
 
   CpAsyncWaitGroup<0>();
-  __syncthreads();
 
   const int32_t group = lane >> 2;
   const int32_t tid_g = lane & 3;
@@ -9743,7 +9766,6 @@ __global__ __launch_bounds__(
       }
     }
 
-    __syncthreads();
     cur_stage = (cur_stage == 2) ? 0 : (cur_stage + 1);
   }
 

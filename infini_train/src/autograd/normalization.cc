@@ -1,5 +1,6 @@
 #include "infini_train/include/autograd/normalization.h"
 
+#include <cstddef>
 #include <tuple>
 #include <unordered_map>
 #include <utility>
@@ -292,6 +293,145 @@ std::vector<std::shared_ptr<Tensor>> FusedDepthwiseConv3x3BatchNorm2d::Backward(
     return {grad_input, grad_dw_weight, grad_bn_weight, grad_bn_bias};
   }
   return {grad_input, grad_dw_weight};
+}
+
+FusedBatchNorm2dActDepthwiseConv3x3BatchNorm2d::
+    FusedBatchNorm2dActDepthwiseConv3x3BatchNorm2d(
+        int64_t stride, bool training, float momentum1, float eps1,
+        std::shared_ptr<Tensor> running_mean1,
+        std::shared_ptr<Tensor> running_var1,
+        std::shared_ptr<Tensor> num_batches_tracked1, int32_t act1_type,
+        bool affine1, float momentum2, float eps2,
+        std::shared_ptr<Tensor> running_mean2,
+        std::shared_ptr<Tensor> running_var2,
+        std::shared_ptr<Tensor> num_batches_tracked2, int32_t act2_type,
+        bool affine2)
+    : Function(kType),
+      stride_(stride),
+      training_(training),
+      momentum1_(momentum1),
+      eps1_(eps1),
+      running_mean1_(std::move(running_mean1)),
+      running_var1_(std::move(running_var1)),
+      num_batches_tracked1_(std::move(num_batches_tracked1)),
+      act1_type_(act1_type),
+      affine1_(affine1),
+      momentum2_(momentum2),
+      eps2_(eps2),
+      running_mean2_(std::move(running_mean2)),
+      running_var2_(std::move(running_var2)),
+      num_batches_tracked2_(std::move(num_batches_tracked2)),
+      act2_type_(act2_type),
+      affine2_(affine2) {}
+
+std::vector<std::shared_ptr<Tensor>>
+FusedBatchNorm2dActDepthwiseConv3x3BatchNorm2d::Forward(
+    const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
+  const size_t expected_size = 2 + (affine1_ ? 2U : 0U) + (affine2_ ? 2U : 0U);
+  CHECK_EQ(input_tensors.size(), expected_size);
+  const auto input =
+      EnsureContiguousNCHW(input_tensors[0], "FusedBNActDwConv3x3BN::input");
+  const auto dw_weight = EnsureContiguousNCHW(
+      input_tensors[1], "FusedBNActDwConv3x3BN::dw_weight");
+  size_t idx = 2;
+  const std::shared_ptr<Tensor> bn1_weight =
+      affine1_ ? input_tensors[idx++] : nullptr;
+  const std::shared_ptr<Tensor> bn1_bias =
+      affine1_ ? input_tensors[idx++] : nullptr;
+  const std::shared_ptr<Tensor> bn2_weight =
+      affine2_ ? input_tensors[idx++] : nullptr;
+  const std::shared_ptr<Tensor> bn2_bias =
+      affine2_ ? input_tensors[idx++] : nullptr;
+
+  auto device = input->GetDevice().type();
+  auto [output, save_mean1, save_invstd1, save_mean2, save_invstd2] =
+      Dispatcher::Instance()
+          .Call<std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
+                           std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
+                           std::shared_ptr<Tensor>>>(
+              {device, "FusedBNActDepthwiseConv3x3BNForward"}, input, dw_weight,
+              bn1_weight, bn1_bias, running_mean1_, running_var1_,
+              num_batches_tracked1_, bn2_weight, bn2_bias, running_mean2_,
+              running_var2_, num_batches_tracked2_, stride_, training_,
+              momentum1_, eps1_, act1_type_, momentum2_, eps2_, act2_type_);
+  return {output, save_mean1, save_invstd1, save_mean2, save_invstd2};
+}
+
+void FusedBatchNorm2dActDepthwiseConv3x3BatchNorm2d::SetupContext(
+    const std::vector<std::shared_ptr<Tensor>> &input_tensors,
+    const std::vector<std::shared_ptr<Tensor>> &output_tensors) {
+  CHECK_EQ(output_tensors.size(), 5);
+  const auto &input = input_tensors[0];
+  const auto &dw_weight = input_tensors[1];
+  size_t idx = 2;
+  const std::shared_ptr<Tensor> bn1_weight =
+      affine1_ ? input_tensors[idx++] : nullptr;
+  const std::shared_ptr<Tensor> bn1_bias =
+      affine1_ ? input_tensors[idx++] : nullptr;
+  const std::shared_ptr<Tensor> bn2_weight =
+      affine2_ ? input_tensors[idx++] : nullptr;
+  const std::shared_ptr<Tensor> bn2_bias =
+      affine2_ ? input_tensors[idx++] : nullptr;
+  const auto &save_mean1 = output_tensors[1];
+  const auto &save_invstd1 = output_tensors[2];
+  const auto &save_mean2 = output_tensors[3];
+  const auto &save_invstd2 = output_tensors[4];
+  ctx_.MarkNonDifferentiable(
+      {save_mean1, save_invstd1, save_mean2, save_invstd2});
+  ctx_.SaveForBackward({input, dw_weight, bn1_weight, bn1_bias, bn2_weight,
+                        bn2_bias, save_mean1, save_invstd1, save_mean2,
+                        save_invstd2});
+}
+
+std::vector<std::shared_ptr<Tensor>>
+FusedBatchNorm2dActDepthwiseConv3x3BatchNorm2d::Backward(
+    const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
+  auto saved_tensors = ctx_.GetSavedTensors();
+  CHECK_EQ(saved_tensors.size(), 10);
+  const auto &input = saved_tensors[0];
+  const auto &dw_weight = saved_tensors[1];
+  const auto &bn1_weight = saved_tensors[2];
+  const auto &bn1_bias = saved_tensors[3];
+  const auto &bn2_weight = saved_tensors[4];
+  const auto &bn2_bias = saved_tensors[5];
+  const auto &save_mean1 = saved_tensors[6];
+  const auto &save_invstd1 = saved_tensors[7];
+  const auto &save_mean2 = saved_tensors[8];
+  const auto &save_invstd2 = saved_tensors[9];
+  CHECK_GE(grad_outputs.size(), 1);
+  const auto grad_output =
+      EnsureContiguousNCHW(grad_outputs[0], "FusedBNActDwConv3x3BN::Backward");
+
+  const bool need_grad_input =
+      ctx_.needs_input_grad().empty() || ctx_.needs_input_grad()[0];
+  const bool need_grad_dw_weight =
+      ctx_.needs_input_grad().size() <= 1 || ctx_.needs_input_grad()[1];
+
+  auto device = input->GetDevice().type();
+  auto [grad_input, grad_dw_weight, grad_bn1_weight, grad_bn1_bias,
+        grad_bn2_weight, grad_bn2_bias] =
+      Dispatcher::Instance()
+          .Call<std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
+                           std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
+                           std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>>(
+              {device, "FusedBNActDepthwiseConv3x3BNBackward"}, input,
+              dw_weight, bn1_weight, bn1_bias, bn2_weight, bn2_bias, save_mean1,
+              save_invstd1, save_mean2, save_invstd2, grad_output, stride_,
+              training_, eps1_, act1_type_, eps2_, act2_type_, need_grad_input,
+              need_grad_dw_weight);
+  std::vector<std::shared_ptr<Tensor>> grads;
+  grads.reserve(2 + (affine1_ ? 2U : 0U) + (affine2_ ? 2U : 0U));
+  grads.push_back(grad_input);
+  grads.push_back(grad_dw_weight);
+  if (affine1_) {
+    grads.push_back(grad_bn1_weight);
+    grads.push_back(grad_bn1_bias);
+  }
+  if (affine2_) {
+    grads.push_back(grad_bn2_weight);
+    grads.push_back(grad_bn2_bias);
+  }
+  return grads;
 }
 
 FusedBatchNorm2dReLUConv3x3::FusedBatchNorm2dReLUConv3x3(

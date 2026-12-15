@@ -80,6 +80,15 @@ class BatchNorm2d : public CloneableModule<BatchNorm2d> {
       const std::vector<std::shared_ptr<Tensor>> &input_tensors, int64_t stride,
       int32_t act_type);
 
+  // Fused pre_bn (BatchNorm2d + act1) + 3x3 Depthwise Conv2d (no bias,
+  // groups=C, padding=1, dilation=1) + this BatchNorm2d + act2.
+  // input_tensors = {x, dw_weight}.
+  std::vector<std::shared_ptr<Tensor>>
+  ForwardWithPreBatchNormDepthwiseConv3x3Activation(
+      const std::vector<std::shared_ptr<Tensor>> &input_tensors,
+      BatchNorm2d *pre_bn, int64_t stride, int32_t act1_type,
+      int32_t act2_type);
+
   // Fused BatchNorm2d + ReLU + 3x3 Conv2d (no bias, stride=1, padding=1,
   // dilation=1, groups=1). input_tensors = {x, conv_weight}.
   std::vector<std::shared_ptr<Tensor>> ForwardWithConv3x3ReLU(

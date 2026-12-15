@@ -212,6 +212,60 @@ BatchNorm2d::ForwardWithDepthwiseConv3x3Activation(
   return {outputs[0]};
 }
 
+std::vector<std::shared_ptr<Tensor>>
+BatchNorm2d::ForwardWithPreBatchNormDepthwiseConv3x3Activation(
+    const std::vector<std::shared_ptr<Tensor>> &input_tensors,
+    BatchNorm2d *pre_bn, int64_t stride, int32_t act1_type, int32_t act2_type) {
+  CHECK_EQ(input_tensors.size(), 2);
+  CHECK_NOTNULL(pre_bn);
+  CHECK_EQ(pre_bn->is_training(), is_training());
+  if (is_training() && pre_bn->track_running_stats_) {
+    ++pre_bn->num_batches_tracked_;
+  }
+  if (is_training() && track_running_stats_) {
+    ++num_batches_tracked_;
+  }
+  const std::shared_ptr<Tensor> running_mean1 =
+      pre_bn->track_running_stats_ ? pre_bn->buffers_[kBufferRunningMeanName]
+                                   : nullptr;
+  const std::shared_ptr<Tensor> running_var1 =
+      pre_bn->track_running_stats_ ? pre_bn->buffers_[kBufferRunningVarName]
+                                   : nullptr;
+  const std::shared_ptr<Tensor> num_batches_tracked1 =
+      (is_training() && pre_bn->track_running_stats_)
+          ? pre_bn->buffers_[kBufferNumBatchesTrackedName]
+          : nullptr;
+  const std::shared_ptr<Tensor> running_mean2 =
+      track_running_stats_ ? buffers_[kBufferRunningMeanName] : nullptr;
+  const std::shared_ptr<Tensor> running_var2 =
+      track_running_stats_ ? buffers_[kBufferRunningVarName] : nullptr;
+  const std::shared_ptr<Tensor> num_batches_tracked2 =
+      (is_training() && track_running_stats_)
+          ? buffers_[kBufferNumBatchesTrackedName]
+          : nullptr;
+
+  auto fn = std::make_shared<
+      autograd::FusedBatchNorm2dActDepthwiseConv3x3BatchNorm2d>(
+      stride, is_training(), pre_bn->momentum_, pre_bn->eps_, running_mean1,
+      running_var1, num_batches_tracked1, act1_type, pre_bn->affine_, momentum_,
+      eps_, running_mean2, running_var2, num_batches_tracked2, act2_type,
+      affine_);
+  std::vector<std::shared_ptr<Tensor>> fn_inputs;
+  fn_inputs.reserve(2 + (pre_bn->affine_ ? 2U : 0U) + (affine_ ? 2U : 0U));
+  fn_inputs.push_back(input_tensors[0]);
+  fn_inputs.push_back(input_tensors[1]);
+  if (pre_bn->affine_) {
+    fn_inputs.push_back(pre_bn->parameters_[kParamWeightName]);
+    fn_inputs.push_back(pre_bn->parameters_[kParamBiasName]);
+  }
+  if (affine_) {
+    fn_inputs.push_back(parameters_[kParamWeightName]);
+    fn_inputs.push_back(parameters_[kParamBiasName]);
+  }
+  auto outputs = fn->Apply(fn_inputs);
+  return {outputs[0]};
+}
+
 std::vector<std::shared_ptr<Tensor>> BatchNorm2d::ForwardWithConv3x3ReLU(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 2);

@@ -89,6 +89,49 @@ class FusedDepthwiseConv3x3BatchNorm2d : public Function {
   bool affine_ = true;
 };
 
+class FusedBatchNorm2dActDepthwiseConv3x3BatchNorm2d : public Function {
+ public:
+  static constexpr char kType[] =
+      "FusedBatchNorm2dActDepthwiseConv3x3BatchNorm2dFunction";
+
+  FusedBatchNorm2dActDepthwiseConv3x3BatchNorm2d(
+      int64_t stride, bool training, float momentum1, float eps1,
+      std::shared_ptr<Tensor> running_mean1,
+      std::shared_ptr<Tensor> running_var1,
+      std::shared_ptr<Tensor> num_batches_tracked1, int32_t act1_type,
+      bool affine1, float momentum2, float eps2,
+      std::shared_ptr<Tensor> running_mean2,
+      std::shared_ptr<Tensor> running_var2,
+      std::shared_ptr<Tensor> num_batches_tracked2, int32_t act2_type,
+      bool affine2);
+
+  std::vector<std::shared_ptr<Tensor>> Forward(
+      const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
+  void SetupContext(
+      const std::vector<std::shared_ptr<Tensor>> &input_tensors,
+      const std::vector<std::shared_ptr<Tensor>> &output_tensors) override;
+  std::vector<std::shared_ptr<Tensor>> Backward(
+      const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
+
+ private:
+  const int64_t stride_ = 1;
+  const bool training_ = true;
+  const float momentum1_ = 0.1f;
+  const float eps1_ = 1e-5f;
+  std::shared_ptr<Tensor> running_mean1_;
+  std::shared_ptr<Tensor> running_var1_;
+  std::shared_ptr<Tensor> num_batches_tracked1_;
+  const int32_t act1_type_ = 0;  // 0=None, 1=ReLU, 2=ReLU6
+  const bool affine1_ = true;
+  const float momentum2_ = 0.1f;
+  const float eps2_ = 1e-5f;
+  std::shared_ptr<Tensor> running_mean2_;
+  std::shared_ptr<Tensor> running_var2_;
+  std::shared_ptr<Tensor> num_batches_tracked2_;
+  const int32_t act2_type_ = 0;  // 0=None, 1=ReLU, 2=ReLU6
+  const bool affine2_ = true;
+};
+
 class FusedBatchNorm2dReLUConv3x3 : public Function {
  public:
   static constexpr char kType[] = "FusedBatchNorm2dReLUConv3x3Function";

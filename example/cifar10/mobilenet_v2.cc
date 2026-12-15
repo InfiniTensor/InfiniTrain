@@ -73,42 +73,16 @@ bool UseFusedDwBn() {
   return enabled;
 }
 
-class FusedInvertedResidualConv
-    : public nn::CloneableModule<FusedInvertedResidualConv> {
- public:
-  static constexpr char kType[] = "Sequential";
-
-  explicit FusedInvertedResidualConv(
-      std::vector<std::shared_ptr<nn::Module>> &&layers)
-      : CloneableModule(kType), num_layers_(static_cast<int>(layers.size())) {
-    for (int i = 0; i < num_layers_; ++i) {
-      modules_[std::to_string(i)] = std::move(layers[i]);
+bool UseFusedBnDwBn() {
+  static const bool enabled = []() {
+    if (!UseFusedDwBn()) {
+      return false;
     }
-  }
-
-  std::vector<std::shared_ptr<Tensor>> Forward(
-      const std::vector<std::shared_ptr<Tensor>> &input_tensors) override {
-    auto h = input_tensors;
-    for (int i = 0; i < num_layers_; ++i) {
-      h = (*modules_[std::to_string(i)])(h);
-    }
-    return h;
-  }
-
-  std::vector<std::shared_ptr<Tensor>> ForwardWithResidual(
-      const std::shared_ptr<Tensor> &x) {
-    std::vector<std::shared_ptr<Tensor>> h = {x};
-    for (int i = 0; i + 1 < num_layers_; ++i) {
-      h = (*modules_[std::to_string(i)])(h);
-    }
-    return static_cast<nn::BatchNorm2d *>(
-               modules_[std::to_string(num_layers_ - 1)].get())
-        ->ForwardWithAddActivation({h[0], x}, 0);
-  }
-
- private:
-  int num_layers_ = 0;
-};
+    const char *env = std::getenv("INFINITRAIN_FUSED_BN_DW_BN");
+    return env == nullptr || env[0] != '0';
+  }();
+  return enabled;
+}
 
 class FusedConvBNReLU6 : public nn::CloneableModule<FusedConvBNReLU6> {
  public:
@@ -159,9 +133,82 @@ class FusedConvBNReLU6 : public nn::CloneableModule<FusedConvBNReLU6> {
     return (*modules_["2"])({h});
   }
 
+  nn::Module *conv_module() const { return modules_.at("0").get(); }
+  nn::BatchNorm2d *bn_module() const {
+    return static_cast<nn::BatchNorm2d *>(modules_.at("1").get());
+  }
+  bool is_dw_3x3() const { return is_dw_3x3_; }
+  int64_t stride() const { return stride_; }
+
  private:
   bool is_dw_3x3_ = false;
   int64_t stride_ = 1;
+};
+
+class FusedInvertedResidualConv
+    : public nn::CloneableModule<FusedInvertedResidualConv> {
+ public:
+  static constexpr char kType[] = "Sequential";
+
+  explicit FusedInvertedResidualConv(
+      std::vector<std::shared_ptr<nn::Module>> &&layers)
+      : CloneableModule(kType), num_layers_(static_cast<int>(layers.size())) {
+    for (int i = 0; i < num_layers_; ++i) {
+      modules_[std::to_string(i)] = std::move(layers[i]);
+    }
+  }
+
+  std::vector<std::shared_ptr<Tensor>> Forward(
+      const std::vector<std::shared_ptr<Tensor>> &input_tensors) override {
+    CHECK_EQ(input_tensors.size(), 1);
+    auto h = ForwardPrefix(input_tensors[0]);
+    return (*modules_[std::to_string(num_layers_ - 1)])({h});
+  }
+
+  std::vector<std::shared_ptr<Tensor>> ForwardWithResidual(
+      const std::shared_ptr<Tensor> &x) {
+    auto h = ForwardPrefix(x);
+    return static_cast<nn::BatchNorm2d *>(
+               modules_[std::to_string(num_layers_ - 1)].get())
+        ->ForwardWithAddActivation({h, x}, 0);
+  }
+
+ private:
+  std::shared_ptr<Tensor> ForwardPrefix(const std::shared_ptr<Tensor> &x) {
+    if (num_layers_ == 4 && UseFusedBnDwBn()) {
+      auto *expand_mod =
+          static_cast<FusedConvBNReLU6 *>(modules_.at("0").get());
+      auto *dw_mod = static_cast<FusedConvBNReLU6 *>(modules_.at("1").get());
+      const auto &dims = x->Dims();
+      if (dw_mod->is_dw_3x3() && x->GetDevice().IsCUDA() && dims.size() == 4 &&
+          dims[2] == dims[3] &&
+          (x->Dtype() == DataType::kFLOAT32 ||
+           x->Dtype() == DataType::kBFLOAT16)) {
+        const int64_t side = dims[2];
+        const int64_t stride = dw_mod->stride();
+        const bool fast_shape =
+            (stride == 1 &&
+             (side == 4 || side == 8 || side == 16 || side == 32)) ||
+            (stride == 2 && (side == 8 || side == 16 || side == 32));
+        if (fast_shape) {
+          auto h = (*expand_mod->conv_module())({x})[0];
+          h = dw_mod->bn_module()
+                  ->ForwardWithPreBatchNormDepthwiseConv3x3Activation(
+                      {h, dw_mod->conv_module()->parameter(
+                              nn::Conv2d::kParamWeightName)},
+                      expand_mod->bn_module(), stride, 2, 2)[0];
+          return (*modules_.at("2"))({h})[0];
+        }
+      }
+    }
+    std::vector<std::shared_ptr<Tensor>> h = {x};
+    for (int i = 0; i + 1 < num_layers_; ++i) {
+      h = (*modules_[std::to_string(i)])(h);
+    }
+    return h[0];
+  }
+
+  int num_layers_ = 0;
 };
 
 std::shared_ptr<nn::Module> MakeConvBNReLU6(int64_t in_planes,
