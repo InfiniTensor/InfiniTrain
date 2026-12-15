@@ -1307,6 +1307,16 @@ autograd::PostAccumulateGradHook *Tensor::post_accumulate_grad_hook() const {
   return post_accumulate_grad_hook_.get();
 }
 
+const std::shared_ptr<autograd::GradDestinationHint> &Tensor::grad_dest_hint()
+    const {
+  return grad_dest_hint_;
+}
+
+void Tensor::set_grad_dest_hint(
+    std::shared_ptr<autograd::GradDestinationHint> hint) {
+  grad_dest_hint_ = std::move(hint);
+}
+
 std::ostream &operator<<(std::ostream &os, const Tensor &tensor) {
   os << "Tensor(data_ptr=" << static_cast<const void *>(tensor.DataPtr())
      << ", dims=[";

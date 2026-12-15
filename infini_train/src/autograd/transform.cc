@@ -105,6 +105,87 @@ std::shared_ptr<Tensor> ReduceExpandedAxisSum(
       });
   return out;
 }
+
+std::shared_ptr<GradDestinationHint> PropagateDestHintTranspose(
+    const std::shared_ptr<Tensor> &input, int64_t d0, int64_t d1) {
+  const auto &hint = input->grad_dest_hint();
+  if (!hint || !hint->shared_dest || !hint->shared_dest->valid) {
+    return nullptr;
+  }
+  auto next = std::make_shared<GradDestinationHint>(*hint);
+  if (d0 >= 0 && d1 >= 0 && static_cast<size_t>(d0) < next->dims.size() &&
+      static_cast<size_t>(d1) < next->dims.size()) {
+    std::swap(next->dims[d0], next->dims[d1]);
+    std::swap(next->strides[d0], next->strides[d1]);
+    return next;
+  }
+  return nullptr;
+}
+
+std::shared_ptr<GradDestinationHint> PropagateDestHintPermute(
+    const std::shared_ptr<Tensor> &input,
+    const std::vector<int64_t> &norm_dims) {
+  const auto &hint = input->grad_dest_hint();
+  if (!hint || !hint->shared_dest || !hint->shared_dest->valid ||
+      norm_dims.size() != hint->dims.size()) {
+    return nullptr;
+  }
+  auto next = std::make_shared<GradDestinationHint>();
+  next->shared_dest = hint->shared_dest;
+  next->chunk_idx = hint->chunk_idx;
+  next->storage_offset = hint->storage_offset;
+  next->dims.resize(norm_dims.size());
+  next->strides.resize(norm_dims.size());
+  for (size_t i = 0; i < norm_dims.size(); ++i) {
+    next->dims[i] = hint->dims[norm_dims[i]];
+    next->strides[i] = hint->strides[norm_dims[i]];
+  }
+  return next;
+}
+
+std::shared_ptr<GradDestinationHint> PropagateDestHintView(
+    const std::shared_ptr<Tensor> &input,
+    const std::vector<int64_t> &new_dims) {
+  const auto &hint = input->grad_dest_hint();
+  if (!hint || !hint->shared_dest || !hint->shared_dest->valid) {
+    return nullptr;
+  }
+  auto new_strides =
+      TensorImpl::ComputeViewStrides(hint->dims, hint->strides, new_dims);
+  if (!new_strides.has_value()) {
+    return nullptr;
+  }
+  auto next = std::make_shared<GradDestinationHint>();
+  next->shared_dest = hint->shared_dest;
+  next->chunk_idx = hint->chunk_idx;
+  next->storage_offset = hint->storage_offset;
+  next->dims = new_dims;
+  next->strides = std::move(*new_strides);
+  return next;
+}
+
+bool MatchesExpectedDestinationSlice(
+    const std::shared_ptr<Tensor> &chunk_grad,
+    const std::shared_ptr<SharedGradDestination> &dest,
+    int64_t expected_offset) {
+  if (!chunk_grad || !dest || !dest->buffer) {
+    return false;
+  }
+  if (!chunk_grad->IsSameStorage(*dest->buffer) ||
+      chunk_grad->StorageOffset() != expected_offset ||
+      chunk_grad->Dtype() != dest->buffer->Dtype() ||
+      chunk_grad->Dims().size() != dest->full_strides.size()) {
+    return false;
+  }
+  const auto &dims = chunk_grad->Dims();
+  const auto &strides = chunk_grad->Strides();
+  for (size_t d = 0; d < dims.size(); ++d) {
+    if (dims[d] > 1 && strides[d] != dest->full_strides[d]) {
+      return false;
+    }
+  }
+  return true;
+}
 }  // namespace
 std::vector<std::shared_ptr<Tensor>> Tril::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
@@ -202,6 +283,9 @@ std::vector<std::shared_ptr<Tensor>> Transpose::Forward(
   auto output = std::make_shared<Tensor>(
       input->Storage(), input->StorageOffset(), std::move(new_sizes),
       std::move(new_strides), input->Dtype());
+  if (auto next_hint = PropagateDestHintTranspose(input, d0, d1)) {
+    output->set_grad_dest_hint(std::move(next_hint));
+  }
   FeedbackManager::Instance().RecordZeroCopyView("Transpose", device, *output);
   return {output};
 }
@@ -369,11 +453,86 @@ std::vector<std::shared_ptr<Tensor>> Split::Forward(
 
 void Split::SetupContext(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors,
-    const std::vector<std::shared_ptr<Tensor>> &) {
+    const std::vector<std::shared_ptr<Tensor>> &output_tensors) {
   const auto &input = input_tensors[0];
   input_dims_ = input->Dims();
   input_dtype_ = input->Dtype();
   input_device_ = input->GetDevice();
+
+  // Attach lazy SharedGradDestination hints to output chunks so downstream
+  // stride-aware producers (e.g., Matmul::Backward) can write gradients
+  // directly into their final storage slices when all chunks participate.
+  if (!used_legacy_ && output_tensors.size() >= 2 &&
+      !ctx_.needs_input_grad().empty() && ctx_.needs_input_grad()[0] &&
+      input_device_.type() != Device::DeviceType::kCPU) {
+    const int64_t ndim = static_cast<int64_t>(input_dims_.size());
+    const int64_t actual_dim = dim_ < 0 ? dim_ + ndim : dim_;
+    auto dest = std::make_shared<SharedGradDestination>();
+    dest->full_dims = input_dims_;
+    dest->full_strides = TensorImpl::ComputeContiguousStrides(input_dims_);
+    dest->device = input_device_;
+    dest->total_chunks = chunk_sizes_.size();
+    dest->chunk_claimed.assign(chunk_sizes_.size(), 0);
+    int64_t start = 0;
+    for (size_t i = 0; i < output_tensors.size(); ++i) {
+      auto hint = std::make_shared<GradDestinationHint>();
+      hint->shared_dest = dest;
+      hint->chunk_idx = i;
+      hint->storage_offset = start * dest->full_strides[actual_dim];
+      hint->dims = output_tensors[i]->Dims();
+      hint->strides = dest->full_strides;
+      output_tensors[i]->set_grad_dest_hint(std::move(hint));
+      start += chunk_sizes_[i];
+    }
+    shared_grad_dest_ = std::move(dest);
+  }
+}
+
+bool Split::TryFusedBackwardDispatch(
+    const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
+  if (used_legacy_ || grad_outputs.size() < 2 ||
+      grad_outputs.size() != chunk_sizes_.size() ||
+      next_functions().size() != 1 || !next_functions()[0].first) {
+    return false;
+  }
+  for (const auto &g : grad_outputs) {
+    if (!g) {
+      return false;
+    }
+  }
+  const int64_t ndim = static_cast<int64_t>(input_dims_.size());
+  const int64_t actual_dim = dim_ < 0 ? dim_ + ndim : dim_;
+
+  // If all chunk gradients already landed directly in shared_grad_dest_ via
+  // Destination-Aware direct writes (Part A), let Split::Backward return the
+  // zero-copy buffer directly so Linear executes one single contiguous GEMM.
+  if (shared_grad_dest_ && shared_grad_dest_->valid &&
+      shared_grad_dest_->buffer) {
+    bool all_in_place = true;
+    int64_t start = 0;
+    for (size_t i = 0; i < grad_outputs.size(); ++i) {
+      const int64_t expected_offset =
+          start * shared_grad_dest_->full_strides[actual_dim];
+      if (!MatchesExpectedDestinationSlice(grad_outputs[i], shared_grad_dest_,
+                                           expected_offset)) {
+        all_in_place = false;
+        break;
+      }
+      start += chunk_sizes_[i];
+    }
+    if (all_in_place) {
+      return false;
+    }
+  }
+
+  auto &[parent_fn, parent_out_idx] = next_functions()[0];
+  if (!parent_fn->CanAcceptSplitGrad(parent_out_idx, actual_dim,
+                                     grad_outputs.size())) {
+    return false;
+  }
+  parent_fn->BackwardPartialSplitChunks(grad_outputs, actual_dim,
+                                        parent_out_idx);
+  return true;
 }
 
 std::vector<std::shared_ptr<Tensor>> Split::Backward(
@@ -401,6 +560,31 @@ std::vector<std::shared_ptr<Tensor>> Split::Backward(
     if (!g) {
       any_null = true;
       break;
+    }
+  }
+
+  // Destination-Aware Zero-Copy Fast Path: if all downstream producers wrote
+  // their gradients directly into their planned slices of shared_grad_dest_,
+  // return the assembled buffer in O(1) with zero copies and zero kernels.
+  if (!any_null && shared_grad_dest_ && shared_grad_dest_->valid &&
+      shared_grad_dest_->buffer) {
+    bool all_in_place = true;
+    int64_t start = 0;
+    for (size_t i = 0; i < grad_outputs.size(); ++i) {
+      const int64_t expected_offset =
+          start * shared_grad_dest_->full_strides[actual_dim];
+      if (!MatchesExpectedDestinationSlice(grad_outputs[i], shared_grad_dest_,
+                                           expected_offset)) {
+        all_in_place = false;
+        break;
+      }
+      start += chunk_sizes_[i];
+    }
+    if (all_in_place) {
+      auto assembled = shared_grad_dest_->buffer;
+      FeedbackManager::Instance().RecordZeroCopyView(
+          "SplitBackward(DestinationAware)", input_device_.type(), *assembled);
+      return {assembled};
     }
   }
 
@@ -703,6 +887,9 @@ std::vector<std::shared_ptr<Tensor>> Permute::Forward(
   auto output = std::make_shared<Tensor>(
       input->Storage(), input->StorageOffset(), std::move(new_dims),
       std::move(new_strides), input->Dtype());
+  if (auto next_hint = PropagateDestHintPermute(input, dims_)) {
+    output->set_grad_dest_hint(std::move(next_hint));
+  }
   FeedbackManager::Instance().RecordZeroCopyView(
       "Permute", input->GetDevice().type(), *output);
   return {output};
@@ -735,6 +922,9 @@ std::vector<std::shared_ptr<Tensor>> View::Forward(
   auto output = std::make_shared<Tensor>(
       input->Storage(), input->StorageOffset(), std::move(inferred_dims),
       std::move(*new_strides), input->Dtype());
+  if (auto next_hint = PropagateDestHintView(input, output->Dims())) {
+    output->set_grad_dest_hint(std::move(next_hint));
+  }
   FeedbackManager::Instance().RecordZeroCopyView(
       "View", input->GetDevice().type(), *output);
   return {output};
@@ -764,6 +954,9 @@ std::vector<std::shared_ptr<Tensor>> Reshape::Forward(
     auto output = std::make_shared<Tensor>(
         input->Storage(), input->StorageOffset(), std::move(inferred_dims),
         std::move(*new_strides), input->Dtype());
+    if (auto next_hint = PropagateDestHintView(input, output->Dims())) {
+      output->set_grad_dest_hint(std::move(next_hint));
+    }
     FeedbackManager::Instance().RecordZeroCopyView(
         "Reshape", input->GetDevice().type(), *output);
     return {output};

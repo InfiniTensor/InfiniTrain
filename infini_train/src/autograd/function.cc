@@ -143,6 +143,18 @@ bool FunctionCtx::IsNonDifferentiable(
   return false;
 }
 
+std::shared_ptr<Tensor> SharedGradDestination::EnsureBuffer(DataType dtype) {
+  if (!valid) {
+    return nullptr;
+  }
+  if (!buffer) {
+    buffer = std::make_shared<Tensor>(full_dims, dtype, device);
+  } else if (buffer->Dtype() != dtype) {
+    return nullptr;
+  }
+  return buffer;
+}
+
 Function::Function() : ctx_(), type_(kUndefinedType) {}
 
 Function::Function(const std::string &type) : ctx_(), type_(type) {}
@@ -356,6 +368,16 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
   if (grad_outputs_reached_ == grad_outputs_.size() &&
       (dependencies_reached_ == dependencies_number_ ||
        dependencies_number_ == 0)) {
+    if (backward_pre_hooks_.empty() && backward_post_hooks_.empty() &&
+        TryFusedBackwardDispatch(grad_outputs_)) {
+      ctx_.ReleaseVariables();
+      grad_outputs_.clear();
+      grad_outputs_reached_ = 0;
+      dependencies_reached_ = 0;
+      next_functions_.clear();
+      return;
+    }
+
     // Call backward pre-hooks
     for (const auto &hook : backward_pre_hooks_) {
       if (hook) {
@@ -377,47 +399,75 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
       }
     }
 
-    ctx_.ReleaseVariables();
-    grad_outputs_.clear();
-    grad_outputs_reached_ = 0;
-    dependencies_reached_ = 0;
-
-    CHECK_EQ(grad_inputs.size(), next_functions_.size());
-    auto propagate_grad_input = [&](size_t idx) {
-      auto grad_input = std::move(grad_inputs[idx]);
-      auto &[next_function, output_idx] = next_functions_[idx];
-      if (grad_input && next_function) {
-        next_function->BackwardPartial(std::move(grad_input), output_idx);
-      }
-      grad_inputs[idx].reset();
-    };
-
-    // Send leaf gradients out first. This recursive engine keeps the
-    // current function's full grad_inputs vector alive while traversing
-    // earlier inputs; for ops like Linear(input, weight, bias), visiting
-    // input first would retain weight/bias gradients across all preceding
-    // layers. PyTorch's non-recursive engine does not have that stack
-    // retention pattern, so flush AccumulateGrad edges before recursing
-    // into non-leaf activation edges.
-    for (size_t idx = 0; idx < grad_inputs.size(); ++idx) {
-      const auto &next_function = next_functions_[idx].first;
-      if (next_function &&
-          std::dynamic_pointer_cast<AccumulateGrad>(next_function)) {
-        propagate_grad_input(idx);
-      }
-    }
-    for (size_t idx = 0; idx < grad_inputs.size(); ++idx) {
-      const auto &next_function = next_functions_[idx].first;
-      if (next_function &&
-          !std::dynamic_pointer_cast<AccumulateGrad>(next_function)) {
-        propagate_grad_input(idx);
-      }
-    }
-    next_functions_.clear();
+    DispatchGradInputs(grad_inputs);
   }
 }
 
+void Function::DispatchGradInputs(
+    std::vector<std::shared_ptr<Tensor>> &grad_inputs) {
+  ctx_.ReleaseVariables();
+  grad_outputs_.clear();
+  grad_outputs_reached_ = 0;
+  dependencies_reached_ = 0;
+
+  CHECK_EQ(grad_inputs.size(), next_functions_.size());
+  auto propagate_grad_input = [&](size_t idx) {
+    auto grad_input = std::move(grad_inputs[idx]);
+    auto &[next_function, output_idx] = next_functions_[idx];
+    if (grad_input && next_function) {
+      next_function->BackwardPartial(std::move(grad_input), output_idx);
+    }
+    grad_inputs[idx].reset();
+  };
+
+  // Send leaf gradients out first. This recursive engine keeps the
+  // current function's full grad_inputs vector alive while traversing
+  // earlier inputs; for ops like Linear(input, weight, bias), visiting
+  // input first would retain weight/bias gradients across all preceding
+  // layers. PyTorch's non-recursive engine does not have that stack
+  // retention pattern, so flush AccumulateGrad edges before recursing
+  // into non-leaf activation edges.
+  for (size_t idx = 0; idx < grad_inputs.size(); ++idx) {
+    const auto &next_function = next_functions_[idx].first;
+    if (next_function &&
+        std::dynamic_pointer_cast<AccumulateGrad>(next_function)) {
+      propagate_grad_input(idx);
+    }
+  }
+  for (size_t idx = 0; idx < grad_inputs.size(); ++idx) {
+    const auto &next_function = next_functions_[idx].first;
+    if (next_function &&
+        !std::dynamic_pointer_cast<AccumulateGrad>(next_function)) {
+      propagate_grad_input(idx);
+    }
+  }
+  next_functions_.clear();
+}
+
+bool Function::CanAcceptSplitGrad(int, int64_t, size_t) const { return false; }
+
+void Function::BackwardPartialSplitChunks(std::vector<std::shared_ptr<Tensor>>,
+                                          int64_t, int) {
+  LOG(FATAL) << "BackwardPartialSplitChunks not implemented for " << type_;
+}
+
+bool Function::TryFusedBackwardDispatch(
+    const std::vector<std::shared_ptr<Tensor>> &) {
+  return false;
+}
+
 void Function::IncreaseDependenciesNumber() { ++dependencies_number_; }
+
+int Function::dependencies_number() const { return dependencies_number_; }
+
+bool Function::has_backward_hooks() const {
+  return !backward_pre_hooks_.empty() || !backward_post_hooks_.empty();
+}
+
+const std::vector<std::pair<std::shared_ptr<Function>, int>> &
+Function::next_functions() const {
+  return next_functions_;
+}
 
 std::shared_ptr<infini_train::HookHandle> Function::RegisterForwardPreHook(
     FunctionPreHook hook) {

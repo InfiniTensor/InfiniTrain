@@ -114,6 +114,8 @@ class Split : public Function {
       const std::vector<std::shared_ptr<Tensor>> &output_tensors) override;
   std::vector<std::shared_ptr<Tensor>> Backward(
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
+  bool TryFusedBackwardDispatch(
+      const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
  private:
   const int64_t split_size_ = 0;
@@ -125,6 +127,7 @@ class Split : public Function {
   std::vector<int64_t> input_dims_;
   DataType input_dtype_ = DataType::kFLOAT32;
   Device input_device_;
+  std::shared_ptr<SharedGradDestination> shared_grad_dest_;
 };
 
 class Stack : public Function {

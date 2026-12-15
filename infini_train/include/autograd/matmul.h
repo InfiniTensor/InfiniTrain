@@ -35,5 +35,7 @@ class Matmul : public Function {
   std::vector<int64_t> input2_dims_;
   std::vector<int64_t> input1_strides_;
   std::vector<int64_t> input2_strides_;
+  std::shared_ptr<GradDestinationHint> input1_dest_hint_;
+  std::shared_ptr<GradDestinationHint> input2_dest_hint_;
 };
 }  // namespace infini_train::autograd

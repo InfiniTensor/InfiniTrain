@@ -180,6 +180,42 @@ void Matmul::SetupContext(
   input1_strides_ = input1->Strides();
   input2_strides_ = input2->Strides();
   out_features_ = output->Dims()[0];
+
+  auto try_claim_dest = [&](const std::shared_ptr<Tensor> &t,
+                            const std::vector<int64_t> &dims,
+                            bool need_grad) -> std::shared_ptr<GradDestinationHint> {
+    const auto &hint = t ? t->grad_dest_hint() : nullptr;
+    if (!need_grad || !hint || !hint->shared_dest ||
+        t->GetDevice().type() == Device::DeviceType::kCPU) {
+      return nullptr;
+    }
+    bool valid_gemm_out = (hint->dims == dims && dims.size() >= 2 &&
+                           hint->strides.size() == dims.size());
+    if (valid_gemm_out) {
+      const size_t nd = dims.size();
+      const int64_t rows = dims[nd - 2];
+      const int64_t cols = dims[nd - 1];
+      const int64_t s_row = hint->strides[nd - 2];
+      const int64_t s_col = hint->strides[nd - 1];
+      const bool row_major_ok =
+          (cols <= 1 || s_col == 1) && (rows <= 1 || s_row >= cols);
+      const bool col_major_ok =
+          (rows <= 1 || s_row == 1) && (cols <= 1 || s_col >= rows);
+      valid_gemm_out = row_major_ok || col_major_ok;
+      for (size_t b = 0; valid_gemm_out && b + 2 < nd; ++b) {
+        if (dims[b] > 1 && hint->strides[b] <= 0) {
+          valid_gemm_out = false;
+        }
+      }
+    }
+    if (valid_gemm_out && hint->shared_dest->ClaimChunk(hint->chunk_idx)) {
+      return hint;
+    }
+    hint->shared_dest->valid = false;
+    return nullptr;
+  };
+  input1_dest_hint_ = try_claim_dest(input1, input1_dims_, need_grad_input1);
+  input2_dest_hint_ = try_claim_dest(input2, input2_dims_, need_grad_input2);
 }
 
 std::vector<std::shared_ptr<Tensor>> Matmul::Backward(
@@ -239,12 +275,16 @@ std::vector<std::shared_ptr<Tensor>> Matmul::Backward(
         grad_input = ReduceBroadcastBatchDimsCpu(grad_input, input1_dims_);
       }
     } else {
+      const bool use_dest1 =
+          has_gemm && input1_dest_hint_ && input1_dest_hint_->shared_dest &&
+          input1_dest_hint_->shared_dest->AllChunksClaimed();
       const auto target_in1_strides =
-          has_gemm ? core::ComputeCompactLayoutMatchingOrder(input1_dims_,
-                                                             input1_strides_)
-                   : std::vector<int64_t>{};
+          (!use_dest1 && has_gemm)
+              ? core::ComputeCompactLayoutMatchingOrder(input1_dims_,
+                                                        input1_strides_)
+              : std::vector<int64_t>{};
       const bool input1_has_target_perm = !target_in1_strides.empty();
-      if ((!input1_has_target_perm && !input1_needs_reduce &&
+      if ((!use_dest1 && !input1_has_target_perm && !input1_needs_reduce &&
            b_in2->IsContiguous() && grad_output->IsContiguous()) ||
           !has_gemm) {
         grad_input = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
@@ -261,14 +301,23 @@ std::vector<std::shared_ptr<Tensor>> Matmul::Backward(
                                       ? DataType::kFLOAT32
                                       : compute_dtype;
         auto g_prom = promote_grad_once(compute_dtype);
-        if (input1_has_target_perm &&
+        if (use_dest1) {
+          if (auto dest_buf =
+                  input1_dest_hint_->shared_dest->EnsureBuffer(output_dtype)) {
+            grad_input = std::make_shared<Tensor>(
+                dest_buf->Storage(), input1_dest_hint_->storage_offset,
+                input1_dims_, input1_dest_hint_->strides, output_dtype);
+          }
+        }
+        if (!grad_input && input1_has_target_perm &&
             core::ShouldUseStridedGemmOutput(*g_prom, *b_in2, input1_dims_,
                                              target_in1_strides,
                                              output_dtype)) {
           grad_input = core::AllocateStridedGemmOutput(
               input1_dims_, target_in1_strides, output_dtype,
               grad_output->GetDevice());
-        } else {
+        }
+        if (!grad_input) {
           grad_input = std::make_shared<Tensor>(input1_dims_, output_dtype,
                                                 grad_output->GetDevice());
         }
@@ -302,12 +351,16 @@ std::vector<std::shared_ptr<Tensor>> Matmul::Backward(
         grad_other = ReduceBroadcastBatchDimsCpu(grad_other, input2_dims_);
       }
     } else {
+      const bool use_dest2 =
+          has_gemm && input2_dest_hint_ && input2_dest_hint_->shared_dest &&
+          input2_dest_hint_->shared_dest->AllChunksClaimed();
       const auto target_in2_strides =
-          has_gemm ? core::ComputeCompactLayoutMatchingOrder(input2_dims_,
-                                                             input2_strides_)
-                   : std::vector<int64_t>{};
+          (!use_dest2 && has_gemm)
+              ? core::ComputeCompactLayoutMatchingOrder(input2_dims_,
+                                                        input2_strides_)
+              : std::vector<int64_t>{};
       const bool input2_has_target_perm = !target_in2_strides.empty();
-      if ((!input2_has_target_perm && !input2_needs_reduce &&
+      if ((!use_dest2 && !input2_has_target_perm && !input2_needs_reduce &&
            b_in1->IsContiguous() && grad_output->IsContiguous()) ||
           !has_gemm) {
         grad_other = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
@@ -326,14 +379,23 @@ std::vector<std::shared_ptr<Tensor>> Matmul::Backward(
                                       ? DataType::kFLOAT32
                                       : compute_dtype;
         auto g_prom = promote_grad_once(compute_dtype);
-        if (input2_has_target_perm &&
+        if (use_dest2) {
+          if (auto dest_buf =
+                  input2_dest_hint_->shared_dest->EnsureBuffer(output_dtype)) {
+            grad_other = std::make_shared<Tensor>(
+                dest_buf->Storage(), input2_dest_hint_->storage_offset,
+                input2_dims_, input2_dest_hint_->strides, output_dtype);
+          }
+        }
+        if (!grad_other && input2_has_target_perm &&
             core::ShouldUseStridedGemmOutput(*b_in1, *g_prom, input2_dims_,
                                              target_in2_strides,
                                              output_dtype)) {
           grad_other = core::AllocateStridedGemmOutput(
               input2_dims_, target_in2_strides, output_dtype,
               grad_output->GetDevice());
-        } else {
+        }
+        if (!grad_other) {
           grad_other = std::make_shared<Tensor>(input2_dims_, output_dtype,
                                                 grad_output->GetDevice());
         }

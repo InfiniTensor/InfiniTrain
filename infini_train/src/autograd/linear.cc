@@ -1,16 +1,21 @@
 #include "infini_train/include/autograd/linear.h"
 
+#include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <numeric>
 #include <ostream>
 
 #include "glog/logging.h"
 
+#include "infini_train/include/autograd/grad_mode.h"
 #include "infini_train/include/core/gemm_stride_helper.h"
+#include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/feedback.h"
 #include "infini_train/include/tensor.h"
+#include "infini_train/src/kernels/common/gemm.h"
 
 namespace infini_train::autograd {
 namespace linear {
@@ -256,6 +261,216 @@ void Linear::SetupContext(
   in_features_ = weight->Dims()[1];
   out_features_ = weight->Dims()[0];
   input_dims_ = input->Dims();
+  input_device_ = input->GetDevice();
+}
+
+bool Linear::CanAcceptSplitGrad(int output_idx, int64_t split_dim,
+                                size_t num_chunks) const {
+  if (output_idx != 0 || input_dims_.empty() ||
+      split_dim != static_cast<int64_t>(input_dims_.size()) - 1 ||
+      num_chunks < 2 || dependencies_number() != 1 || has_backward_hooks() ||
+      ctx_.needs_input_grad().empty() ||
+      input_device_.type() == Device::DeviceType::kCPU ||
+      !Dispatcher::Instance().HasKernel({input_device_.type(), "Gemm"})) {
+    return false;
+  }
+  if (const char *env = std::getenv("INFINITRAIN_FORCE_SPLIT_LINEAR_FUSION")) {
+    if (env[0] == '1') {
+      return true;
+    }
+  }
+  const bool need_grad_input = ctx_.needs_input_grad()[0];
+  if (!need_grad_input) {
+    // No beta=1.0 dgrad read-modify-write: chunked wgrad strictly wins.
+    return true;
+  }
+  // Hardware cost-model gate: compare ConcatForward copy cost against the extra
+  // (num_chunks - 1) beta=1.0 FP32 dgrad read-modify-write passes and GEMM
+  // launch overhead.
+  const int64_t bs =
+      std::accumulate(input_dims_.rbegin() + 1, input_dims_.rend(), int64_t{1},
+                      std::multiplies<int64_t>{});
+  const auto &cost = core::GemmHardwareCostModel::Default();
+  // ConcatForward reads + writes out_features elements (~145 GB/s effective
+  // scalar Concat bandwidth on C550).
+  const double concat_bytes =
+      static_cast<double>(bs * out_features_) * 4.0;
+  const double concat_us =
+      cost.copy_base_us + concat_bytes / (145.0 * 1e3);
+  // Each extra chunk incurs a full dgrad read+write (2 * bs * in_features * 4B)
+  // plus launch/tile overhead.
+  const double extra_chunks = static_cast<double>(num_chunks - 1);
+  const double dgrad_rw_bytes =
+      extra_chunks * 2.0 * static_cast<double>(bs * in_features_) * 4.0;
+  const double split_overhead_us =
+      extra_chunks * 2.0 * cost.launch_overhead_us +
+      dgrad_rw_bytes / (320.0 * 1e3);
+  return concat_us > split_overhead_us * 1.15;
+}
+
+void Linear::BackwardPartialSplitChunks(
+    std::vector<std::shared_ptr<Tensor>> grad_chunks, int64_t split_dim,
+    int output_idx) {
+  CHECK_EQ(output_idx, 0);
+  CHECK_EQ(split_dim, static_cast<int64_t>(input_dims_.size()) - 1);
+  core::DeviceGuard guard(input_device_);
+
+  auto saved_tensors = ctx_.GetSavedTensors();
+  CHECK_EQ(saved_tensors.size(), 2);
+  const auto &input = saved_tensors[0];
+  const auto &weight = saved_tensors[1];
+
+  const bool need_grad_input = ctx_.needs_input_grad()[0];
+  const bool need_grad_weight =
+      ctx_.needs_input_grad().size() > 1 && ctx_.needs_input_grad()[1];
+  const bool need_grad_bias =
+      bias_ && ctx_.needs_input_grad().size() > 2 && ctx_.needs_input_grad()[2];
+
+  const auto dev_type = input_device_.type();
+  const int64_t bs =
+      std::accumulate(input_dims_.rbegin() + 1, input_dims_.rend(), int64_t{1},
+                      std::multiplies<int64_t>{});
+
+  // Validate chunk widths sum to out_features_ and saved tensors are
+  // contiguous.
+  int64_t total_out = 0;
+  for (const auto &ch : grad_chunks) {
+    CHECK(ch != nullptr);
+    total_out += ch->Dims().back();
+  }
+  const bool can_fuse =
+      (total_out == out_features_) && (!need_grad_input || weight != nullptr) &&
+      (!need_grad_weight || input != nullptr) &&
+      (!weight || weight->IsContiguous()) &&
+      (!input || input->IsContiguous()) &&
+      (!weight || !input || weight->Dtype() == input->Dtype());
+
+  if (!can_fuse) {
+    auto cat = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+        {dev_type, "ConcatForward"}, grad_chunks, split_dim);
+    BackwardPartial(std::move(cat), output_idx);
+    return;
+  }
+
+  std::shared_ptr<Tensor> grad_input = nullptr;
+  std::shared_ptr<Tensor> grad_weight = nullptr;
+  std::shared_ptr<Tensor> grad_bias = nullptr;
+
+  {
+    autograd::NoGradGuard no_grad;
+    const DataType compute_dtype =
+        weight ? weight->Dtype()
+               : (input ? input->Dtype() : grad_chunks[0]->Dtype());
+    const DataType output_dtype = (compute_dtype == DataType::kBFLOAT16)
+                                      ? DataType::kFLOAT32
+                                      : compute_dtype;
+    const size_t compute_elem_sz = kDataTypeToSize.at(compute_dtype);
+    const size_t out_elem_sz = kDataTypeToSize.at(output_dtype);
+
+    if (need_grad_input) {
+      grad_input =
+          std::make_shared<Tensor>(input_dims_, output_dtype, input_device_);
+    }
+    if (need_grad_weight) {
+      grad_weight = std::make_shared<Tensor>(
+          std::vector<int64_t>{out_features_, in_features_}, output_dtype,
+          input_device_);
+    }
+    if (need_grad_bias) {
+      grad_bias = std::make_shared<Tensor>(std::vector<int64_t>{out_features_},
+                                           grad_chunks[0]->Dtype(),
+                                           input_device_);
+    }
+
+    int64_t feat_off = 0;
+    for (size_t i = 0; i < grad_chunks.size(); ++i) {
+      auto ch = grad_chunks[i];
+      const int64_t c_i = ch->Dims().back();
+      if (c_i == 0) {
+        continue;
+      }
+      if (!ch->IsContiguous()) {
+        ch = FeedbackManager::Instance().EnsureContiguous(
+            ch, "SplitLinearBackward", "grad_chunk",
+            FallbackReason::kBackendUnsupportedLayout,
+            "SplitLinearBackward requires contiguous chunk gradient");
+      }
+      auto ch_gemm = linear::PromoteDtypeIfNeeded(ch, compute_dtype);
+
+      if (need_grad_input) {
+        const void *w_slice =
+            static_cast<const uint8_t *>(weight->DataPtr()) +
+            static_cast<size_t>(feat_off * in_features_) * compute_elem_sz;
+        Dispatcher::Instance().Call<void>(
+            {dev_type, "Gemm"}, input_device_,
+            kernels::GemmParams{
+                .trans_a = kernels::GemmTranspose::kNoTranspose,
+                .trans_b = kernels::GemmTranspose::kNoTranspose,
+                .m = static_cast<int>(in_features_),
+                .n = static_cast<int>(bs),
+                .k = static_cast<int>(c_i),
+                .A = w_slice,
+                .lda = static_cast<int>(in_features_),
+                .B = ch_gemm->DataPtr(),
+                .ldb = static_cast<int>(c_i),
+                .C = grad_input->DataPtr(),
+                .ldc = static_cast<int>(in_features_),
+                .alpha = 1.0f,
+                .beta = (feat_off == 0) ? 0.0f : 1.0f,
+                .batch_count = 1,
+                .input_dtype = compute_dtype,
+                .output_dtype = output_dtype,
+            });
+      }
+
+      if (need_grad_weight) {
+        void *dw_slice =
+            static_cast<uint8_t *>(grad_weight->DataPtr()) +
+            static_cast<size_t>(feat_off * in_features_) * out_elem_sz;
+        Dispatcher::Instance().Call<void>(
+            {dev_type, "Gemm"}, input_device_,
+            kernels::GemmParams{
+                .trans_a = kernels::GemmTranspose::kNoTranspose,
+                .trans_b = kernels::GemmTranspose::kTranspose,
+                .m = static_cast<int>(in_features_),
+                .n = static_cast<int>(c_i),
+                .k = static_cast<int>(bs),
+                .A = input->DataPtr(),
+                .lda = static_cast<int>(in_features_),
+                .B = ch_gemm->DataPtr(),
+                .ldb = static_cast<int>(c_i),
+                .C = dw_slice,
+                .ldc = static_cast<int>(in_features_),
+                .alpha = 1.0f,
+                .beta = 0.0f,
+                .batch_count = 1,
+                .input_dtype = compute_dtype,
+                .output_dtype = output_dtype,
+            });
+      }
+
+      if (need_grad_bias) {
+        auto gb_chunk = linear::BackwardBias(ch, c_i);
+        auto gb_slice = grad_bias->Narrow(0, feat_off, c_i);
+        gb_slice->CopyFrom(*gb_chunk);
+      }
+
+      feat_off += c_i;
+    }
+
+    if (const auto &ref = grad_input ? grad_input : grad_weight) {
+      FeedbackManager::Instance().RecordZeroCopyView(
+          "SplitLinearBackward(Fused)", dev_type, *ref);
+    }
+  }
+
+  std::vector<std::shared_ptr<Tensor>> grad_inputs;
+  if (bias_) {
+    grad_inputs = {grad_input, grad_weight, grad_bias};
+  } else {
+    grad_inputs = {grad_input, grad_weight};
+  }
+  DispatchGradInputs(grad_inputs);
 }
 
 std::vector<std::shared_ptr<Tensor>> Linear::Backward(

@@ -24,6 +24,7 @@ class Function;
 class AccumulateGrad;
 class PreAccumulateGradHook;
 class PostAccumulateGradHook;
+struct GradDestinationHint;
 }  // namespace autograd
 
 namespace {
@@ -293,6 +294,9 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
       std::shared_ptr<autograd::PostAccumulateGradHook> hook);
   autograd::PostAccumulateGradHook *post_accumulate_grad_hook() const;
 
+  const std::shared_ptr<autograd::GradDestinationHint> &grad_dest_hint() const;
+  void set_grad_dest_hint(std::shared_ptr<autograd::GradDestinationHint> hint);
+
  private:
   std::shared_ptr<Tensor> grad_ = nullptr;
   bool requires_grad_ = false;
@@ -311,6 +315,7 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
 
   bool grad_overwrite_once_ = false;
   mutable bool grad_is_zero_ = false;
+  std::shared_ptr<autograd::GradDestinationHint> grad_dest_hint_ = nullptr;
 };
 
 std::shared_ptr<Tensor> operator==(const std::shared_ptr<Tensor> &t,
