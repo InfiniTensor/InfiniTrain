@@ -42,9 +42,23 @@ inline bool UseSgdV18() {
   return enabled;
 }
 
-constexpr int kMultiTensorChunk = 64;
+constexpr int kMultiTensorChunk = 192;
 constexpr size_t kSgdVecsPerBlock = 2048;   // 8192 floats = 32 KB per CTA
 constexpr size_t kZeroVecsPerBlock = 2048;  // 32 KB per CTA
+
+inline size_t GetSgdChunkLimit() {
+  static const size_t limit = []() -> size_t {
+    const char *env = std::getenv("INFINITRAIN_SGD_CHUNK");
+    if (env != nullptr) {
+      const long v = std::strtol(env, nullptr, 10);
+      if (v >= 1 && v <= kMultiTensorChunk) {
+        return static_cast<size_t>(v);
+      }
+    }
+    return static_cast<size_t>(kMultiTensorChunk);
+  }();
+  return limit;
+}
 
 struct MultiTensorSgdArgs {
   int num_tensors;
@@ -594,10 +608,10 @@ void MultiTensorSGDStep(
 
   constexpr int kBlock = 256;
   const size_t total = params.size();
-  for (size_t base = 0; base < total; base += kMultiTensorChunk) {
+  const size_t chunk_lim = GetSgdChunkLimit();
+  for (size_t base = 0; base < total; base += chunk_lim) {
     MultiTensorSgdArgs args{};
-    const size_t cnt =
-        std::min<size_t>(static_cast<size_t>(kMultiTensorChunk), total - base);
+    const size_t cnt = std::min<size_t>(chunk_lim, total - base);
     int out_idx = 0;
     int total_blocks = 0;
     bool chunk_has_shadows = false;

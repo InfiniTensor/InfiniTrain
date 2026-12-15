@@ -123,6 +123,14 @@ bool UseCublasLtFp32Opt() {
   return enabled;
 }
 
+bool UseCublasLtV19Prune() {
+  static const bool enabled = []() {
+    const char *env = std::getenv("INFINITRAIN_CUBLASLT_V19_PRUNE");
+    return env == nullptr || env[0] != '0';
+  }();
+  return enabled;
+}
+
 bool UseCublasLtSwizzle(bool is_pure_fp32) {
   static const int mode = []() -> int {
     const char *env = std::getenv("INFINITRAIN_CUBLASLT_SWIZZLE");
@@ -416,6 +424,7 @@ bool TryRunCublasLt(const infini_train::core::cuda::CudaBlasHandle *blas,
               float best_ms = std::numeric_limits<float>::max();
               const bool adaptive = UseCublasLtAdaptiveTune();
               const bool v18_tune = UseCublasLtV18();
+              const bool v19_prune = UseCublasLtV19Prune();
               bool first_cand = true;
               auto bench_algo = [&](const cublasLtMatmulAlgo_t &cand) -> float {
                 // Warmup call (also loads cubin under
@@ -451,7 +460,8 @@ bool TryRunCublasLt(const infini_train::core::cuda::CudaBlasHandle *blas,
                           cudaSuccess) {
                     return std::numeric_limits<float>::max();
                   }
-                  const float reject_mult = v18_tune ? 3.0f : 2.5f;
+                  const float reject_mult =
+                      v18_tune ? (v19_prune ? 1.6f : 3.0f) : 2.5f;
                   if (best_ms < std::numeric_limits<float>::max() &&
                       probe_ms > best_ms * reject_mult) {
                     return probe_ms;
@@ -491,6 +501,11 @@ bool TryRunCublasLt(const infini_train::core::cuda::CudaBlasHandle *blas,
                         min_avg_ms = avg_ms;
                       }
                     }
+                  }
+                  if (v19_prune && b == 0 &&
+                      best_ms < std::numeric_limits<float>::max() &&
+                      min_avg_ms > best_ms * 1.15f) {
+                    break;
                   }
                 }
                 if (min_avg_ms < best_ms) {
