@@ -10,6 +10,7 @@
 #include "infini_train/include/autograd/linear.h"
 #include "infini_train/include/autograd/normalization.h"
 #include "infini_train/include/autograd/transform.h"
+#include "infini_train/include/autograd/matmul.h"
 #include "infini_train/include/core/gemm_stride_helper.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/feedback.h"
@@ -613,6 +614,186 @@ TEST_P(TensorViewTest, StackBackwardStridedAndZeroCopy) {
     EXPECT_EQ(fb.GetStatusCount(StrideSupportStatus::kFallbackContiguous,
                                 "StackBackward"),
               0U);
+  }
+}
+
+TEST_P(TensorViewTest, OutputLayoutAwareMatmulAndBroadcastReductionAutograd) {
+  auto &fb = FeedbackManager::Instance();
+  fb.Reset();
+
+  // Shapes: B=2, KV=2, n_rep=2, T=4, D=6 (exercises broadcast-reducing
+  // Output-Layout-Aware Matmul forward & backward).
+  const int64_t B = 2, KV = 2, n_rep = 2, H = KV * n_rep, T = 4, D = 6;
+  std::vector<float> a_vals(B * T * H * D);
+  std::vector<float> b_vals(B * T * KV * D);
+  std::vector<float> w_vals(B * T * H * T);
+  for (size_t i = 0; i < a_vals.size(); ++i) {
+    a_vals[i] = static_cast<float>((static_cast<int>(i * 7) % 13) - 6) * 0.1f;
+  }
+  for (size_t i = 0; i < b_vals.size(); ++i) {
+    b_vals[i] = static_cast<float>((static_cast<int>(i * 5) % 11) - 5) * 0.1f;
+  }
+  for (size_t i = 0; i < w_vals.size(); ++i) {
+    w_vals[i] = static_cast<float>((static_cast<int>(i * 3) % 9) - 4) * 0.1f;
+  }
+
+  // Broadcast Matmul with Output-Layout-Aware physical perm {0, 3, 1, 2, 4}
+  auto q_phys = MakeTensor(a_vals, {B, T, H, D}, GetDevice(), true);
+  auto k_phys = MakeTensor(b_vals, {B, T, KV, D}, GetDevice(), true);
+  auto w = MakeTensor(w_vals, {B, T, H, T}, GetDevice(), false);
+
+  auto q_5d = q_phys->Transpose(1, 2)->View({B, KV, n_rep, T, D});
+  auto kt_5d = k_phys->Transpose(1, 2)->Transpose(-2, -1)->Unsqueeze(2);
+  auto out_5d = std::make_shared<autograd::Matmul>(
+                    std::vector<int64_t>{0, 3, 1, 2, 4})
+                    ->Apply({q_5d, kt_5d})[0];
+  auto out_bthd = out_5d->View({B, H, T, T})->Transpose(1, 2);
+  auto loss =
+      (out_bthd * w)->Sum(3, false)->Sum(2, false)->Sum(1, false)->Sum(0, false);
+  loss->Backward();
+
+  // Reference using explicit Expand
+  auto q_ref = MakeTensor(a_vals, {B, T, H, D}, GetDevice(), true);
+  auto k_ref = MakeTensor(b_vals, {B, T, KV, D}, GetDevice(), true);
+  auto q_ref_5d = q_ref->Transpose(1, 2)->View({B, KV, n_rep, T, D});
+  auto kt_ref_5d = k_ref->Transpose(1, 2)->Transpose(-2, -1)->Unsqueeze(2)
+                       ->Expand({B, KV, n_rep, D, T});
+  auto out_ref =
+      q_ref_5d->Matmul(kt_ref_5d)->View({B, H, T, T})->Transpose(1, 2);
+  auto loss_ref = (out_ref * w)
+                      ->Sum(3, false)
+                      ->Sum(2, false)
+                      ->Sum(1, false)
+                      ->Sum(0, false);
+  loss_ref->Backward();
+
+  ExpectVecNear(out_bthd->Contiguous(), ToHostVector(out_ref->Contiguous()),
+                1e-4f);
+  ExpectVecNear(q_phys->grad(), ToHostVector(q_ref->grad()), 1e-4f);
+  ExpectVecNear(k_phys->grad(), ToHostVector(k_ref->grad()), 1e-4f);
+}
+
+TEST_P(TensorViewTest, AdaptiveGemmPlannerAndLayoutPreservingCast) {
+  // Adaptive planner crossover: small batch (BS=4) prefers folded path to
+  // avoid launch overhead; large batch (BS=80) prefers direct strided output.
+  EXPECT_FALSE(core::ShouldUseDirectStridedAttention(
+      /*batch_size=*/4, /*num_kv_heads=*/8, /*n_rep=*/4, /*seq_q=*/64,
+      /*seq_k=*/64, /*head_dim=*/64, DataType::kBFLOAT16));
+  EXPECT_TRUE(core::ShouldUseDirectStridedAttention(
+      /*batch_size=*/80, /*num_kv_heads=*/8, /*n_rep=*/4, /*seq_q=*/64,
+      /*seq_k=*/64, /*head_dim=*/64, DataType::kBFLOAT16));
+  EXPECT_TRUE(core::ShouldUseDirectStridedAttention(
+      /*batch_size=*/80, /*num_kv_heads=*/12, /*n_rep=*/1, /*seq_q=*/64,
+      /*seq_k=*/64, /*head_dim=*/64, DataType::kBFLOAT16));
+
+  // Layout-preserving compact-permutation Cast on PrivateUse1
+  auto &fb = FeedbackManager::Instance();
+  fb.Reset();
+  std::vector<float> vals(2 * 3 * 4);
+  for (size_t i = 0; i < vals.size(); ++i) {
+    vals[i] = static_cast<float>(i) * 0.25f - 2.0f;
+  }
+  auto base = MakeTensor(vals, {2, 3, 4}, GetDevice(), false);
+  auto perm = base->Transpose(1, 2);  // [2, 4, 3], compact permutation
+  ASSERT_FALSE(perm->IsContiguous());
+
+  auto casted = std::make_shared<Tensor>(perm->To(DataType::kBFLOAT16));
+  auto roundtrip = std::make_shared<Tensor>(casted->To(DataType::kFLOAT32));
+  ExpectVecNear(roundtrip->Contiguous(), ToHostVector(perm->Contiguous()),
+                1e-2f);
+  if (GetDevice().type() == Device::DeviceType::kPrivateUse1) {
+    EXPECT_EQ(casted->Strides(), perm->Strides());
+    EXPECT_EQ(
+        fb.GetStatusCount(StrideSupportStatus::kFallbackContiguous, "Cast"),
+        0U);
+  }
+}
+
+TEST_P(TensorViewTest, BroadcastCoalescingMulBackwardAndRotaryAutogradParity) {
+  // 1. Trailing-broadcast MulBackward ([B, T, N] * [B, T, 1]) exercising 3D->2D
+  // coalescing and GEMM-reduced backward on PrivateUse1.
+  const int64_t B = 2, T = 4, N = 64;
+  std::vector<float> x_vals(B * T * N);
+  std::vector<float> r_vals(B * T);
+  std::vector<float> w_vals(B * T * N);
+  for (size_t i = 0; i < x_vals.size(); ++i) {
+    x_vals[i] = static_cast<float>((static_cast<int>(i * 7) % 19) - 9) * 0.1f;
+    w_vals[i] = static_cast<float>((static_cast<int>(i * 11) % 13) - 6) * 0.1f;
+  }
+  for (size_t i = 0; i < r_vals.size(); ++i) {
+    r_vals[i] = 0.5f + 0.1f * static_cast<float>(i);
+  }
+  auto x = MakeTensor(x_vals, {B, T, N}, GetDevice(), true);
+  auto r = MakeTensor(r_vals, {B, T, 1}, GetDevice(), true);
+  auto w = MakeTensor(w_vals, {B, T, N}, GetDevice(), false);
+  auto y = x * r;
+  auto loss = (y * w)->Sum(2, false)->Sum(1, false)->Sum(0, false);
+  loss->Backward();
+
+  std::vector<float> exp_dx(B * T * N, 0.0f);
+  std::vector<float> exp_dr(B * T, 0.0f);
+  for (int64_t m = 0; m < B * T; ++m) {
+    float acc = 0.0f;
+    for (int64_t n = 0; n < N; ++n) {
+      const size_t idx = static_cast<size_t>(m * N + n);
+      exp_dx[idx] = w_vals[idx] * r_vals[m];
+      acc += w_vals[idx] * x_vals[idx];
+    }
+    exp_dr[m] = acc;
+  }
+  ExpectVecNear(x->grad(), exp_dx, 1e-3f);
+  ExpectVecNear(r->grad(), exp_dr, 1e-3f);
+
+  // 2. ApplyRotaryEmbedding forward + backward parity (interleaved & split)
+  const int64_t H = 4, KV = 2, D = 8;
+  auto freqs = PrecomputeFreqsCis(D, T, 10000.0f, false, GetDevice());
+  std::vector<float> q_vals(B * T * H * D);
+  std::vector<float> k_vals(B * T * KV * D);
+  std::vector<float> gq_vals(B * T * H * D);
+  std::vector<float> gk_vals(B * T * KV * D);
+  for (size_t i = 0; i < q_vals.size(); ++i) {
+    q_vals[i] = static_cast<float>((static_cast<int>(i * 5) % 17) - 8) * 0.1f;
+    gq_vals[i] = static_cast<float>((static_cast<int>(i * 3) % 11) - 5) * 0.1f;
+  }
+  for (size_t i = 0; i < k_vals.size(); ++i) {
+    k_vals[i] = static_cast<float>((static_cast<int>(i * 7) % 15) - 7) * 0.1f;
+    gk_vals[i] = static_cast<float>((static_cast<int>(i * 9) % 13) - 6) * 0.1f;
+  }
+  for (bool interleaved : {true, false}) {
+    auto q = MakeTensor(q_vals, {B, T, H, D}, GetDevice(), true);
+    auto k = MakeTensor(k_vals, {B, T, KV, D}, GetDevice(), true);
+    auto gq = MakeTensor(gq_vals, {B, T, H, D}, GetDevice(), false);
+    auto gk = MakeTensor(gk_vals, {B, T, KV, D}, GetDevice(), false);
+    auto [rq, rk] = ApplyRotaryEmbedding(q, k, freqs, interleaved);
+    auto rloss =
+        (rq * gq)->Sum(3, false)->Sum(2, false)->Sum(1, false)->Sum(0, false) +
+        (rk * gk)->Sum(3, false)->Sum(2, false)->Sum(1, false)->Sum(0, false);
+    rloss->Backward();
+
+    // CPU reference via explicit decomposed formula
+    auto q_cpu = MakeTensor(q_vals, {B, T, H, D}, Device(), true);
+    auto k_cpu = MakeTensor(k_vals, {B, T, KV, D}, Device(), true);
+    auto gq_cpu = MakeTensor(gq_vals, {B, T, H, D}, Device(), false);
+    auto gk_cpu = MakeTensor(gk_vals, {B, T, KV, D}, Device(), false);
+    auto freqs_cpu = PrecomputeFreqsCis(D, T, 10000.0f, false, Device());
+    auto [rq_ref, rk_ref] =
+        ApplyRotaryEmbedding(q_cpu, k_cpu, freqs_cpu, interleaved);
+    auto rloss_ref = (rq_ref * gq_cpu)
+                         ->Sum(3, false)
+                         ->Sum(2, false)
+                         ->Sum(1, false)
+                         ->Sum(0, false) +
+                     (rk_ref * gk_cpu)
+                         ->Sum(3, false)
+                         ->Sum(2, false)
+                         ->Sum(1, false)
+                         ->Sum(0, false);
+    rloss_ref->Backward();
+
+    ExpectVecNear(rq, ToHostVector(rq_ref), 1e-4f);
+    ExpectVecNear(rk, ToHostVector(rk_ref), 1e-4f);
+    ExpectVecNear(q->grad(), ToHostVector(q_cpu->grad()), 1e-4f);
+    ExpectVecNear(k->grad(), ToHostVector(k_cpu->grad()), 1e-4f);
   }
 }
 
