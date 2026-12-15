@@ -46,10 +46,13 @@ std::vector<std::shared_ptr<Tensor>> AccumulateGrad::Backward(
     }
 
     const bool overwrite = tensor_->ConsumeGradOverwriteFlag();
+    const bool grad_is_zero = tensor_->IsGradZero();
     auto pre_hook = tensor_->pre_accumulate_grad_hook();
     if (pre_hook) {
-      if (pre_hook->TryBypassAccumulate(tensor_, grad_output, overwrite,
+      if (pre_hook->TryBypassAccumulate(tensor_, grad_output,
+                                        overwrite || grad_is_zero,
                                         learning_rate_)) {
+        tensor_->ClearGradZero();
         tensor_->ResetAccumulator();
         return {};
       }
@@ -60,14 +63,23 @@ std::vector<std::shared_ptr<Tensor>> AccumulateGrad::Backward(
       (*pre_hook)(grad_output);
     }
 
-    auto grad = tensor_->grad();
+    auto grad = tensor_->raw_grad();
     if (grad) {
-      if (overwrite) {
-        // If the tensor is marked to overrite its current grad on next grad
-        // update See notes in
-        // `infini_train::nn::parallel::Reducer::PrepareForBackward()`
-        // NOTE(zbl): must copy, cannot change grad buffer address
-        grad->CopyFrom(grad_output);
+      if (overwrite || grad_is_zero) {
+        // When the gradient was lazily zeroed (and not pinned by an external
+        // alias / DDP bucket), steal the contiguous unique-storage grad buffer
+        // in O(1) without launching Fill(0), CopyFrom, or AccumulateGrad.
+        if (!overwrite && !pre_hook && grad.use_count() == 2 &&
+            grad->Storage().use_count() == 1 && grad_output->IsContiguous() &&
+            grad_output->Dims() == grad->Dims() &&
+            grad_output->Dtype() == grad->Dtype() &&
+            grad_output->Storage().use_count() == 1) {
+          tensor_->set_grad(grad_output);
+        } else {
+          // NOTE(zbl): must copy, cannot change grad buffer address
+          grad->CopyFrom(grad_output);
+          tensor_->ClearGradZero();
+        }
       } else {
         grad_output = FeedbackManager::Instance().EnsureContiguous(
             grad_output, "AccumulateGrad", "grad_output",
@@ -83,6 +95,7 @@ std::vector<std::shared_ptr<Tensor>> AccumulateGrad::Backward(
         auto kernel =
             Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
         kernel.Call<void>(grad_output, learning_rate_, grad);
+        grad->Storage()->BumpVersion();
       }
     } else {
       grad_output = FeedbackManager::Instance().EnsureContiguous(

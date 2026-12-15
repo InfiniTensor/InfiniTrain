@@ -253,7 +253,10 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   std::shared_ptr<Tensor> RequiresGrad();
 
   std::shared_ptr<Tensor> grad() const;
+  std::shared_ptr<Tensor> raw_grad() const;
   void set_grad(const std::shared_ptr<Tensor> &grad);
+  bool IsGradZero() const;
+  void ClearGradZero();
 
   bool requires_grad() const;
   void set_requires_grad(bool requires_grad);
@@ -307,6 +310,7 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
       nullptr;
 
   bool grad_overwrite_once_ = false;
+  mutable bool grad_is_zero_ = false;
 };
 
 std::shared_ptr<Tensor> operator==(const std::shared_ptr<Tensor> &t,

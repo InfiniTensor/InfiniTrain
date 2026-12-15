@@ -9,6 +9,7 @@
 
 #include "glog/logging.h"
 
+#include "infini_train/include/autocast.h"
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
@@ -101,6 +102,8 @@ void SGD::Step() {
     auto kernel =
         Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
     kernel.Call<void>(prep_grad, -learning_rate_, param);
+    param->Storage()->BumpVersion();
+    InvalidateAutocastCacheForStorage(param->Storage()->UniqueId());
   }
 }
 
@@ -172,6 +175,8 @@ void Adam::Step() {
         Dispatcher::Instance().GetKernel({device.type(), "AdamAccumulateGrad"});
     kernel.Call<void>(prep_grad, param, m, v, learning_rate_, beta1_, beta2_,
                       eps_, t_);
+    param->Storage()->BumpVersion();
+    InvalidateAutocastCacheForStorage(param->Storage()->UniqueId());
   }
 }
 

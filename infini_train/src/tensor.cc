@@ -357,6 +357,7 @@ void Tensor::Fill(Scalar value) {
   }
   auto kernel = Dispatcher::Instance().GetKernel({device.type(), "Fill"});
   kernel.Call<void>(shared_from_this(), value);
+  Storage()->BumpVersion();
 }
 
 Eigen::Map<
@@ -608,6 +609,7 @@ void Tensor::CopyFrom(const Tensor &src) {
     cpu_tensor.CopyFrom(src);
     CopyFrom(cpu_tensor);
   }
+  Storage()->BumpVersion();
 }
 
 void Tensor::CopyFrom(const std::shared_ptr<Tensor> &src) { CopyFrom(*src); }
@@ -1156,7 +1158,16 @@ std::shared_ptr<Tensor> Tensor::RequiresGrad() {
   return shared_from_this();
 }
 
-std::shared_ptr<Tensor> Tensor::grad() const { return grad_; };
+std::shared_ptr<Tensor> Tensor::grad() const {
+  if (grad_ && grad_is_zero_) {
+    grad_->Fill(0.0);
+    grad_is_zero_ = false;
+  }
+  return grad_;
+}
+
+std::shared_ptr<Tensor> Tensor::raw_grad() const { return grad_; }
+
 void Tensor::set_grad(const std::shared_ptr<Tensor> &grad) {
   if (grad) {
     CHECK(grad->GetDevice() == GetDevice());
@@ -1166,7 +1177,12 @@ void Tensor::set_grad(const std::shared_ptr<Tensor> &grad) {
   } else {
     grad_.reset();
   }
+  grad_is_zero_ = false;
 }
+
+bool Tensor::IsGradZero() const { return grad_is_zero_; }
+
+void Tensor::ClearGradZero() { grad_is_zero_ = false; }
 
 bool Tensor::requires_grad() const { return requires_grad_; }
 void Tensor::set_requires_grad(bool requires_grad) {
@@ -1193,9 +1209,15 @@ void Tensor::ZeroGrad(bool set_to_none) {
   if (grad_) {
     if (set_to_none) {
       grad_.reset();
+      grad_is_zero_ = false;
     } else {
-      grad_->Fill(0.0);
+      // Lazy zero-grad: defer Fill(0.0) until external grad() inspection; if
+      // AccumulateGrad arrives first, it overwrites or steals the buffer with
+      // zero Fill and zero AccumulateGradKernel launches.
+      grad_is_zero_ = true;
     }
+  } else {
+    grad_is_zero_ = false;
   }
 }
 

@@ -945,8 +945,10 @@ std::vector<std::shared_ptr<Tensor>> Mul::Backward(
     const auto &eff_b_dims = coal.coalesced ? coal.b_dims : b_dims_;
 
     // Fast path for trailing-broadcast MulBackward ([M, N] * [M, 1], e.g.
-    // RMSNorm x * rsqrt): avoids high-contention global atomics by computing
-    // grad_a = g * b and grad_b = (g * a) @ ones via BLAS GEMM.
+    // RMSNorm x * rsqrt): avoids MACA's high-contention global atomicAdd
+    // (varies_last == false) by computing grad_a = g * b and grad_b = (g * a) @
+    // ones via BLAS GEMM. Leading-broadcast ([M, N] * [1, N], N <= 4096) stays
+    // on MACA's fused shared-memory TwoPassHist kernel (~7 ms faster on C550).
     if (eff_a_dims.size() == 2 && eff_b_dims.size() == 2 &&
         eff_b_dims[0] == eff_a_dims[0] && eff_b_dims[1] == 1 &&
         eff_a_dims[1] >= 64 &&

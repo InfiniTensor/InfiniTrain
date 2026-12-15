@@ -45,4 +45,12 @@ size_t StorageImpl::Nbytes() const { return size_; }
 
 uint64_t StorageImpl::UniqueId() const { return unique_id_; }
 
+uint64_t StorageImpl::Version() const {
+  return version_.load(std::memory_order_acquire);
+}
+
+void StorageImpl::BumpVersion() {
+  version_.fetch_add(1, std::memory_order_release);
+}
+
 }  // namespace infini_train

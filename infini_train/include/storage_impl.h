@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 
@@ -31,11 +32,17 @@ class StorageImpl {
   size_t Nbytes() const;
   uint64_t UniqueId() const;
 
+  // Monotonically increasing in-place mutation counter for safe caching and
+  // alias/version tracking.
+  uint64_t Version() const;
+  void BumpVersion();
+
  private:
   Device device_;
   size_t size_ = 0;
   void *data_ = nullptr;
   uint64_t unique_id_ = 0;
+  std::atomic<uint64_t> version_{0};
 };
 
 using TensorBuffer = StorageImpl;

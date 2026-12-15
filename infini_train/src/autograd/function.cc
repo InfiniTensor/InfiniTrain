@@ -349,6 +349,7 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
       auto kernel =
           Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
       kernel.Call<void>(prep_grad, 1.0f, acc_grad);
+      acc_grad->Storage()->BumpVersion();
     }
   }
   ++dependencies_reached_;
