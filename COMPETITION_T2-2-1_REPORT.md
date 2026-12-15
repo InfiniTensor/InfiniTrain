@@ -99,14 +99,14 @@
 | **BF16 Baseline** (`FB=1`) | `95.051 ms` | `43,093.6` | `6,418 / 6,720 MB` | step1 `4.638884` → step20 `4.344412` | `TOTAL hits=0 fallbacks=6,240` |
 | **BF16 Optimized** (`FB=0`) | `95.249 ms` (`0.998×`) | `43,004.7` | **`6,202 / 6,528 MB` (-216 / -192 MB)** | step1 `4.638884`；`max \|diff\| = 6.94e-3`（BF16 累积舍入） | **`TOTAL hits=6,960 fallbacks=0` (-100% 回退)** |
 | **FP32 Baseline** (`FB=1`) | `129.526 ms` | `31,623.2` | `7,467 / 7,552 MB` | step1 `4.641943` → step20 `4.372358` | `TOTAL hits=0 fallbacks=6,240` |
-| **FP32 Optimized** (`FB=0`) | `143.998 ms` (`0.900×`) | `28,444.9` | **`7,035 / 7,104 MB` (-432 / -448 MB)** | **全 20 步逐比特对齐** (`max \|diff\| = 1.0e-6`) | **`TOTAL hits=6,480 fallbacks=0` (-100% 回退)** |
+| **FP32 Optimized** (`FB=0`) | `143.998 ms` (`0.900×`) | `28,444.9` | **`7,035 / 7,104 MB` (-432 / -448 MB)** | **20 步 Loss 有微小差异** (`max \|diff\| = 1.0e-6`) | **`TOTAL hits=6,480 fallbacks=0` (-100% 回退)** |
 
 - **`PROFILE_MODE=ON`（GPT-2 BF16 `steps 1–4` 稳态均值/步，`gpt2.report.rank0`）**：
   - `SliceForward`: `1,838.8 µs → 163.3 µs` (**-91.1%**)；`TransposeForward`: `2,019.0 µs → 182.5 µs` (**-91.0%**)；`TransposeBackward`: `2,198.8 µs → 194.5 µs` (**-91.2%**)；三者合计 **`6,056.5 → 540.3 µs/step`（-91.1%）**。
 - **`nsys` 硬件 Kernel 统计（GPT-2 BF16 `5 steps`，`nsys_gpt2_bf16_fb{1,0}_stats.txt`）**：
   - `ContiguousStridedCopyKernel`（`<uint>` + `<ushort>`）：由 **`840` 次（`18.626 ms`）降至 `240` 次（`6.967 ms`），调用次数 `-71.4%`、拷贝 GPU 耗时 `-62.6%`**；
   - `UnaryForwardStridedKernel`：`0 → 60` 次；`CastKernel` 中 `120` 次切入 `CastStridedKernel`；
-  - 根因定位：RTX 4090 上 GPT-2 端到端步耗持平/FP32 慢 `14.5 ms` 的原因可从 `nsys` 清晰归因——4D packed-QKV (`[16,12,256,64]`) 触发 `OuterBatch=16` 循环下发小矩阵 GEMM（新增 `960 × 4 = 3,840` 次 `cutlass_80_wmma_..._32x32` 等小 tile kernel），在高带宽（~1 TB/s）显卡上启动开销抵消了小张量省下的 `~6–18 ms` 拷贝收益，但显存峰值显著下降 **216–432 MB**。
+  - RTX 4090 上 GPT-2 FP32 平均步耗增加 14.472 ms（+11.17%），峰值已用显存降低 432 MB。[FB=1](evidence/logs/2ea9ff1/rtx4090_stage3ab/nsys_gpt2_bf16_fb1_stats.txt) 和 [FB=0](evidence/logs/2ea9ff1/rtx4090_stage3ab/nsys_gpt2_bf16_fb0_stats.txt) 的 Nsight Systems 统计均来自 BF16。4D packed-QKV 的外层循环可能增加小矩阵 GEMM 的发射开销。需在相同 FP32 输入下交替采集两种模式的 CUDA API、GEMM 和拷贝耗时，才能判断该机制对步耗的影响。
 
 #### (B) Llama-3.2-1B BF16（`unsloth/Llama-3.2-1B` FP32 LLMC 权重 5.6 GB，`16L, hidden=2048, head=32, kv_head=8, vocab=128256`，完整匹配 `scripts/test_config.json` `basic/1_bfloat16` 默认参数 `bs=4, seq=64, tot=256, num_iter=10` × 3 轮交替）
 
