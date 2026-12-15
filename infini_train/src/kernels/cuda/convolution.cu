@@ -61,6 +61,84 @@ int Blocks1D(int64_t count, int max_blocks = 4096, int threads = kThreads) {
       std::min<int64_t>((count + threads - 1) / threads, max_blocks));
 }
 
+// The public Conv2d API currently fixes dilation to one.
+bool IsDense3x3S1P1(const Conv2dGeometry &s) {
+  return s.kernel_h == 3 && s.kernel_w == 3 && s.stride_h == 1 &&
+         s.stride_w == 1 && s.pad_h == 1 && s.pad_w == 1 && s.groups == 1;
+}
+
+// Columns are [C * 9, N * H * W], including the batch dimension in each row.
+template <typename T>
+__global__ void Im2Col3x3S1P1Kernel(const T *__restrict__ input,
+                                    T *__restrict__ columns, Conv2dGeometry s) {
+  const int height = static_cast<int>(s.height);
+  const int width = static_cast<int>(s.width);
+  for (int64_t batch = blockIdx.z; batch < s.batch; batch += gridDim.z) {
+    for (int64_t channel = blockIdx.y; channel < s.in_channels;
+         channel += gridDim.y) {
+      const T *source = input + (batch * s.in_channels + channel) * s.spatial;
+      for (int64_t pos =
+               static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+           pos < s.spatial;
+           pos += static_cast<int64_t>(blockDim.x) * gridDim.x) {
+        const int h = static_cast<int>(pos) / width;
+        const int w = static_cast<int>(pos) - h * width;
+#pragma unroll
+        for (int kh = 0; kh < 3; ++kh) {
+          const int ih = h + kh - 1;
+#pragma unroll
+          for (int kw = 0; kw < 3; ++kw) {
+            const int iw = w + kw - 1;
+            const int64_t row = channel * 9 + kh * 3 + kw;
+            columns[row * s.columns + batch * s.spatial + pos] =
+                (static_cast<unsigned>(ih) < static_cast<unsigned>(height) &&
+                 static_cast<unsigned>(iw) < static_cast<unsigned>(width))
+                    ? source[static_cast<int64_t>(ih) * width + iw]
+                    : ConvFromFloat<T>(0.0f);
+          }
+        }
+      }
+    }
+  }
+}
+
+template <typename T>
+__global__ void Col2Im3x3S1P1Kernel(const T *__restrict__ columns,
+                                    T *__restrict__ input, Conv2dGeometry s) {
+  const int height = static_cast<int>(s.height);
+  const int width = static_cast<int>(s.width);
+  for (int64_t batch = blockIdx.z; batch < s.batch; batch += gridDim.z) {
+    for (int64_t channel = blockIdx.y; channel < s.in_channels;
+         channel += gridDim.y) {
+      T *destination = input + (batch * s.in_channels + channel) * s.spatial;
+      for (int64_t pos =
+               static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+           pos < s.spatial;
+           pos += static_cast<int64_t>(blockDim.x) * gridDim.x) {
+        const int h = static_cast<int>(pos) / width;
+        const int w = static_cast<int>(pos) - h * width;
+        float sum = 0.0f;
+#pragma unroll
+        for (int kh = 0; kh < 3; ++kh) {
+          const int oh = h + 1 - kh;
+#pragma unroll
+          for (int kw = 0; kw < 3; ++kw) {
+            const int ow = w + 1 - kw;
+            if (static_cast<unsigned>(oh) < static_cast<unsigned>(height) &&
+                static_cast<unsigned>(ow) < static_cast<unsigned>(width)) {
+              const int64_t row = channel * 9 + kh * 3 + kw;
+              sum +=
+                  ConvToFloat(columns[row * s.columns + batch * s.spatial +
+                                      static_cast<int64_t>(oh) * width + ow]);
+            }
+          }
+        }
+        destination[pos] = ConvFromFloat<T>(sum);
+      }
+    }
+  }
+}
+
 // 3D-grid Im2Col: x over columns (batch * spatial), y over receptive, z over
 // groups. Uses 32-bit integer arithmetic where safe to avoid expensive 64-bit
 // integer divisions per element.
@@ -290,13 +368,24 @@ std::shared_ptr<Tensor> MakeColumns(const std::shared_ptr<Tensor> &input,
   auto columns = std::make_shared<Tensor>(
       std::vector<int64_t>{s.groups, s.receptive, s.columns}, input->Dtype(),
       input->GetDevice());
-  const dim3 grid(
-      Blocks1D(s.columns, 1024),
-      static_cast<unsigned>(std::min<int64_t>(s.receptive, kMaxGridYZ)),
-      static_cast<unsigned>(std::min<int64_t>(s.groups, kMaxGridYZ)));
-  Im2ColKernel<<<grid, kThreads, 0, ConvStream(input->GetDevice())>>>(
-      static_cast<const T *>(input->DataPtr()),
-      static_cast<T *>(columns->DataPtr()), s);
+  if (IsDense3x3S1P1(s)) {
+    const int threads = SpatialThreads(s.spatial);
+    const dim3 grid(
+        Blocks1D(s.spatial, 1024, threads),
+        static_cast<unsigned>(std::min<int64_t>(s.in_channels, kMaxGridYZ)),
+        static_cast<unsigned>(std::min<int64_t>(s.batch, kMaxGridYZ)));
+    Im2Col3x3S1P1Kernel<<<grid, threads, 0, ConvStream(input->GetDevice())>>>(
+        static_cast<const T *>(input->DataPtr()),
+        static_cast<T *>(columns->DataPtr()), s);
+  } else {
+    const dim3 grid(
+        Blocks1D(s.columns, 1024),
+        static_cast<unsigned>(std::min<int64_t>(s.receptive, kMaxGridYZ)),
+        static_cast<unsigned>(std::min<int64_t>(s.groups, kMaxGridYZ)));
+    Im2ColKernel<<<grid, kThreads, 0, ConvStream(input->GetDevice())>>>(
+        static_cast<const T *>(input->DataPtr()),
+        static_cast<T *>(columns->DataPtr()), s);
+  }
   CUDA_CHECK(cudaGetLastError());
   return columns;
 }
@@ -488,9 +577,15 @@ std::vector<std::shared_ptr<Tensor>> Conv2dBackwardImpl(
         Blocks1D(s.height * s.width, 1024, c_threads),
         static_cast<unsigned>(std::min<int64_t>(s.in_channels, kMaxGridYZ)),
         static_cast<unsigned>(std::min<int64_t>(s.batch, kMaxGridYZ)));
-    Col2ImKernel<<<col2im_grid, c_threads, 0, stream>>>(
-        static_cast<const T *>(grad_columns->DataPtr()),
-        static_cast<T *>(grad_input->DataPtr()), s);
+    if (IsDense3x3S1P1(s)) {
+      Col2Im3x3S1P1Kernel<<<col2im_grid, c_threads, 0, stream>>>(
+          static_cast<const T *>(grad_columns->DataPtr()),
+          static_cast<T *>(grad_input->DataPtr()), s);
+    } else {
+      Col2ImKernel<<<col2im_grid, c_threads, 0, stream>>>(
+          static_cast<const T *>(grad_columns->DataPtr()),
+          static_cast<T *>(grad_input->DataPtr()), s);
+    }
     CUDA_CHECK(cudaGetLastError());
     result[0] = grad_input;
   }

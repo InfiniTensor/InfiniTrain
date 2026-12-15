@@ -1,5 +1,6 @@
 #include <array>
 #include <cstdint>
+#include <initializer_list>
 #include <memory>
 #include <vector>
 
@@ -158,6 +159,40 @@ TEST_P(Conv2dTest, ForwardAndBackwardCoverDenseGroupedDepthwiseAndRectangular) {
                            1e-5f);
     if (s.bias) {
       test::ExpectTensorNear(module.parameter("bias")->grad(), expected[3],
+                             1e-5f);
+    }
+  }
+}
+
+TEST_P(Conv2dTest, Dense3x3S1P1SpatialBoundariesMatchDirectReference) {
+  const std::vector<std::array<int64_t, 2>> sizes{
+      {1, 1}, {3, 3}, {7, 5}, {32, 32}};
+  for (const auto &size : sizes) {
+    for (const int64_t batch : {1, 3}) {
+      SCOPED_TRACE(::testing::PrintToString(size));
+      SCOPED_TRACE(batch);
+      const ConvCase shape{batch,  2,      3,      size[0], size[1],
+                           {3, 3}, {1, 1}, {1, 1}, 1,       false};
+      const std::vector<int64_t> input_dims{batch, 2, size[0], size[1]};
+      const std::vector<int64_t> output_dims{batch, 3, size[0], size[1]};
+      const auto input_values = Values(batch * 2 * size[0] * size[1]);
+      const auto weight_values = Values(3 * 2 * 9);
+      const auto gradient_values = Values(batch * 3 * size[0] * size[1]);
+      auto input = std::make_shared<Tensor>(input_values.data(), input_dims,
+                                            DataType::kFLOAT32, GetDevice())
+                       ->RequiresGrad();
+      nn::Conv2d layer(2, 3, 3, 1, 1, 1, false, GetDevice());
+      layer.parameter("weight")->CopyFrom(
+          Tensor(weight_values.data(), {3, 2, 3, 3}, DataType::kFLOAT32));
+      auto output = layer({input})[0];
+      output->Backward(std::make_shared<Tensor>(gradient_values.data(),
+                                                output_dims, DataType::kFLOAT32,
+                                                GetDevice()));
+      const auto expected =
+          Reference(shape, input_values, weight_values, {}, gradient_values);
+      test::ExpectTensorNear(output, expected[0], 1e-5f);
+      test::ExpectTensorNear(input->grad(), expected[1], 1e-5f);
+      test::ExpectTensorNear(layer.parameter("weight")->grad(), expected[2],
                              1e-5f);
     }
   }
@@ -334,6 +369,67 @@ void CheckBfloat16Convolution(Device device, bool autocast) {
   }
 }
 }  // namespace
+
+TEST_P(Conv2dTest, CudaBfloat16Dense3x3S1P1SpatialBoundariesMatchReference) {
+  SKIP_CPU();
+  const std::vector<std::array<int64_t, 2>> sizes{
+      {1, 1}, {3, 3}, {7, 5}, {32, 32}};
+  for (const auto &size : sizes) {
+    for (const int64_t batch : {1, 3}) {
+      SCOPED_TRACE(::testing::PrintToString(size));
+      SCOPED_TRACE(batch);
+      const ConvCase shape{batch,  2,      3,      size[0], size[1],
+                           {3, 3}, {1, 1}, {1, 1}, 1,       false};
+      const std::vector<int64_t> input_dims{batch, 2, size[0], size[1]};
+      const std::vector<int64_t> output_dims{batch, 3, size[0], size[1]};
+      // Exact fractions isolate indexing errors without relaxing tolerances.
+      std::vector<float> input_values(batch * 2 * size[0] * size[1]);
+      std::vector<float> weight_values(3 * 2 * 9);
+      std::vector<float> gradient_values(batch * 3 * size[0] * size[1]);
+      for (size_t index = 0; index < input_values.size(); ++index) {
+        input_values[index] = index % 5 < 2 ? -0.0625f : 0.0625f;
+      }
+      for (size_t index = 0; index < weight_values.size(); ++index) {
+        weight_values[index] = index % 7 < 3 ? -0.0625f : 0.0625f;
+      }
+      for (size_t index = 0; index < gradient_values.size(); ++index) {
+        gradient_values[index] = index % 11 < 5 ? -0.0625f : 0.0625f;
+      }
+      auto input_fp32 = std::make_shared<Tensor>(
+          input_values.data(), input_dims, DataType::kFLOAT32, GetDevice());
+      auto input = std::make_shared<Tensor>(input_fp32->To(DataType::kBFLOAT16))
+                       ->RequiresGrad();
+      nn::Conv2d layer(2, 3, 3, 1, 1, 1, false, GetDevice());
+      layer.parameter("weight")->CopyFrom(
+          Tensor(weight_values.data(), {3, 2, 3, 3}, DataType::kFLOAT32));
+      layer.To(DataType::kBFLOAT16);
+      auto output = layer({input})[0];
+      auto gradient = std::make_shared<Tensor>(
+          gradient_values.data(), output_dims, DataType::kFLOAT32, GetDevice());
+      output->Backward(
+          std::make_shared<Tensor>(gradient->To(DataType::kBFLOAT16)));
+      const auto expected =
+          Reference(shape, input_values, weight_values, {}, gradient_values);
+      const std::array<std::shared_ptr<Tensor>, 3> actual{
+          output, input->grad(), layer.parameter("weight")->grad()};
+      for (size_t index = 0; index < actual.size(); ++index) {
+        ASSERT_NE(actual[index], nullptr);
+        EXPECT_EQ(actual[index]->Dtype(), DataType::kBFLOAT16);
+        const auto reference_fp32 = std::make_shared<Tensor>(
+            expected[index].data(), actual[index]->Dims(), DataType::kFLOAT32,
+            GetDevice());
+        const auto reference_bf16 =
+            std::make_shared<Tensor>(reference_fp32->To(DataType::kBFLOAT16));
+        const auto rounded =
+            reference_bf16->To(DataType::kFLOAT32).To(Device());
+        const auto *values = static_cast<const float *>(rounded.DataPtr());
+        test::ExpectTensorNear(
+            std::make_shared<Tensor>(actual[index]->To(DataType::kFLOAT32)),
+            std::vector<float>(values, values + rounded.NumElements()), 1e-5f);
+      }
+    }
+  }
+}
 
 TEST_P(Conv2dTest, CudaBfloat16ForwardAndBackwardMatchFp32Reference) {
   SKIP_CPU();
