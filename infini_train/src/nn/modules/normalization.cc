@@ -1,5 +1,7 @@
 #include "infini_train/include/nn/modules/normalization.h"
 
+#include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <ostream>
 #include <string>
@@ -8,6 +10,7 @@
 
 #include "glog/logging.h"
 
+#include "infini_train/include/autograd/activations.h"
 #include "infini_train/include/autograd/normalization.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
@@ -69,14 +72,16 @@ std::vector<std::shared_ptr<Tensor>> RMSNorm::Forward(
   return {norm * parameters_[kParamWeightName]};
 }
 
-BatchNorm2d::BatchNorm2d(int64_t num_features, float eps, float momentum,
-                         bool affine, bool track_running_stats, Device device)
+BatchNorm2d::BatchNorm2d(int64_t num_features, double eps, float momentum,
+                         bool affine, bool track_running_stats, Device device,
+                         int fused_activation)
     : CloneableModule(kType),
       num_features_(num_features),
       eps_(eps),
       momentum_(momentum),
       affine_(affine),
-      track_running_stats_(track_running_stats) {
+      track_running_stats_(track_running_stats),
+      fused_activation_(fused_activation) {
   CHECK_GT(num_features_, 0) << "BatchNorm2d: num_features must be > 0";
   CHECK_GT(eps_, 0.0f) << "BatchNorm2d: eps must be > 0";
   CHECK_GE(momentum_, 0.0f) << "BatchNorm2d: momentum must be >= 0";
@@ -131,13 +136,40 @@ std::vector<std::shared_ptr<Tensor>> BatchNorm2d::Forward(
   std::shared_ptr<Tensor> num_batches_tracked =
       track_running_stats_ ? buffers_[kBufferNumBatchesTrackedName] : nullptr;
 
+  static const bool allow_fused_act = []() {
+    const char *env = std::getenv("INFINI_FUSE_BN_ACT");
+    if (env != nullptr &&
+        (std::strcmp(env, "0") == 0 || std::strcmp(env, "false") == 0 ||
+         std::strcmp(env, "OFF") == 0)) {
+      return false;
+    }
+    return true;
+  }();
+
+  bool fuse = allow_fused_act;
+#ifdef USE_CUDNN_VISION
+  // Use the actual cuDNN output for the activation's backward mask.
+  if (device_.IsCUDA() && is_training() && affine_ && track_running_stats_ &&
+      input_tensors[0]->Dtype() == DataType::kFLOAT32) {
+    fuse = false;
+  }
+#endif
+  const int active_fused = fuse ? fused_activation_ : kActivationNone;
   auto fn = std::make_shared<autograd::BatchNorm2d>(
       running_mean, running_var, num_batches_tracked, is_training(),
-      track_running_stats_, momentum_, eps_);
+      track_running_stats_, momentum_, eps_, active_fused);
   auto outputs =
       affine_ ? fn->Apply({input_tensors[0], parameters_[kParamWeightName],
                            parameters_[kParamBiasName]})
               : fn->Apply({input_tensors[0]});
-  return {outputs[0]};
+  auto out = outputs[0];
+  if (fused_activation_ != kActivationNone && !fuse) {
+    if (fused_activation_ == kActivationReLU) {
+      out = std::make_shared<autograd::ReLU>()->Apply({out})[0];
+    } else if (fused_activation_ == kActivationReLU6) {
+      out = std::make_shared<autograd::ReLU6>()->Apply({out})[0];
+    }
+  }
+  return {out};
 }
 }  // namespace infini_train::nn

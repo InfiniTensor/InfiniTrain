@@ -1,6 +1,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <memory>
 #include <random>
 #include <utility>
@@ -9,6 +10,7 @@
 #include "gtest/gtest.h"
 
 #include "infini_train/include/autocast.h"
+#include "infini_train/include/autograd/activations.h"
 #include "infini_train/include/autograd/normalization.h"
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/datatype.h"
@@ -117,6 +119,56 @@ TEST_P(AutogradBatchNorm2dTest, TrainEvalForwardRunningStatsAndTracker) {
   test::ExpectTensorNear(bn.buffer("running_mean"), {exp_rm0, exp_rm1}, 1e-6f);
   test::ExpectTensorNear(bn.buffer("running_var"), {exp_rv0, exp_rv1}, 1e-6f);
   EXPECT_EQ(ReadScalarInt64(bn.buffer("num_batches_tracked")), 1);
+}
+
+TEST_P(AutogradBatchNorm2dTest, CpuPreservesEpsilonUntilInverseStdDev) {
+  if (!GetDevice().IsCPU()) {
+    GTEST_SKIP() << "CPU inverse standard deviation";
+  }
+  constexpr float kValue = 5e-6f;
+  const std::vector<float> values{-kValue, kValue};
+  const std::vector<int64_t> dims{1, 1, 1, 2};
+  auto x = std::make_shared<Tensor>(values.data(), dims, DataType::kFLOAT32,
+                                    GetDevice());
+  for (double eps : {1e-5, static_cast<double>(1e-5f), 0.125}) {
+    nn::BatchNorm2d bn(1, eps, 0.1f, true, true, GetDevice());
+    const float inv =
+        static_cast<float>(1.0 / std::sqrt(kValue * kValue + eps));
+    const auto y = ToHostVector(bn({x})[0]);
+    ASSERT_EQ(y.size(), 2U);
+    EXPECT_EQ(y[0], -kValue * inv);
+    EXPECT_EQ(y[1], kValue * inv);
+  }
+}
+
+TEST_P(AutogradBatchNorm2dTest, CpuCentersAdjacentFloatsBeforeRounding) {
+  if (!GetDevice().IsCPU()) {
+    GTEST_SKIP() << "CPU statistics precision";
+  }
+  // The midpoint is exactly halfway between adjacent FP32 values.
+  const std::vector<int64_t> dims{1, 1, 1, 2};
+  const std::vector<float> values{1048576.0f, 1048576.125f};
+  const std::vector<float> upstream{-1.0f, 1.0f};
+  constexpr float kEps = 1e-5f;
+  constexpr double kHalfGap = 0.0625;
+  const double inv = 1.0 / std::sqrt(kHalfGap * kHalfGap + kEps);
+  const float magnitude = static_cast<float>(kHalfGap * inv);
+  const float grad = static_cast<float>(kEps * inv * inv * inv);
+  for (int act :
+       {nn::BatchNorm2d::kActivationNone, nn::BatchNorm2d::kActivationReLU6}) {
+    nn::BatchNorm2d bn(1, kEps, 0.1f, true, true, GetDevice(), act);
+    auto x = std::make_shared<Tensor>(values.data(), dims, DataType::kFLOAT32,
+                                      GetDevice())
+                 ->RequiresGrad();
+    auto y = bn({x})[0];
+    const bool fused = act != nn::BatchNorm2d::kActivationNone;
+    test::ExpectTensorNear(y, {fused ? 0.0f : -magnitude, magnitude}, 1e-6f);
+    auto dy = std::make_shared<Tensor>(upstream.data(), dims,
+                                       DataType::kFLOAT32, GetDevice());
+    y->Backward(dy);
+    const float dx = fused ? grad * 0.5f : grad;
+    test::ExpectTensorNear(x->grad(), {-dx, dx}, 1e-6f);
+  }
 }
 
 TEST_P(AutogradBatchNorm2dTest, TrainAndEvalBackwardFiniteDifference) {
@@ -420,6 +472,104 @@ TEST_P(AutogradBatchNorm2dTest, LargeSplitNReductionMatchesReference) {
   test::ExpectTensorNear(bn.buffer("running_var"), expected_rv, 1e-3f);
   test::ExpectTensorNear(bn.parameter("weight")->grad(), expected_dw, 5e-2f);
   test::ExpectTensorNear(bn.parameter("bias")->grad(), expected_db, 5e-2f);
+}
+
+TEST_P(AutogradBatchNorm2dTest,
+       FusedReLUAndReLU6MatchUnfusedForwardAndBackward) {
+  const std::vector<int64_t> dims{4, 8, 8, 8};
+  const int64_t numel = 4 * 8 * 8 * 8;
+  std::mt19937 gen(777);
+  std::uniform_real_distribution<float> dist(-3.0f, 3.0f);
+  std::vector<float> x_vals(static_cast<size_t>(numel));
+  std::vector<float> dy_vals(static_cast<size_t>(numel));
+  for (int64_t i = 0; i < numel; ++i) {
+    x_vals[static_cast<size_t>(i)] = dist(gen);
+    dy_vals[static_cast<size_t>(i)] = dist(gen);
+  }
+  std::vector<float> gamma_vals{1.5f, 2.2f, 0.7f, 3.1f, 1.8f, 0.9f, 2.5f, 1.3f};
+  std::vector<float> beta_vals{2.5f, -0.5f, 5.2f,  0.3f,
+                               3.1f, 5.8f,  -1.2f, 1.9f};
+
+  for (const int act :
+       {nn::BatchNorm2d::kActivationReLU, nn::BatchNorm2d::kActivationReLU6}) {
+    nn::BatchNorm2d bn_ref(8, 1e-5f, 0.1f, true, true, GetDevice(),
+                           nn::BatchNorm2d::kActivationNone);
+    nn::BatchNorm2d bn_fused(8, 1e-5f, 0.1f, true, true, GetDevice(), act);
+    auto init_w =
+        std::make_shared<Tensor>(gamma_vals.data(), std::vector<int64_t>{8},
+                                 DataType::kFLOAT32, GetDevice());
+    auto init_b =
+        std::make_shared<Tensor>(beta_vals.data(), std::vector<int64_t>{8},
+                                 DataType::kFLOAT32, GetDevice());
+    bn_ref.parameter("weight")->CopyFrom(init_w);
+    bn_ref.parameter("bias")->CopyFrom(init_b);
+    bn_fused.parameter("weight")->CopyFrom(init_w);
+    bn_fused.parameter("bias")->CopyFrom(init_b);
+
+    auto x_ref = std::make_shared<Tensor>(x_vals.data(), dims,
+                                          DataType::kFLOAT32, GetDevice())
+                     ->RequiresGrad();
+    auto x_fused = std::make_shared<Tensor>(x_vals.data(), dims,
+                                            DataType::kFLOAT32, GetDevice())
+                       ->RequiresGrad();
+    auto dy = std::make_shared<Tensor>(dy_vals.data(), dims, DataType::kFLOAT32,
+                                       GetDevice());
+
+    auto y_ref = bn_ref({x_ref})[0];
+    if (act == nn::BatchNorm2d::kActivationReLU) {
+      y_ref = std::make_shared<autograd::ReLU>()->Apply({y_ref})[0];
+    } else {
+      y_ref = std::make_shared<autograd::ReLU6>()->Apply({y_ref})[0];
+    }
+    auto y_fused = bn_fused({x_fused})[0];
+
+    y_ref->Backward(dy);
+    y_fused->Backward(dy);
+
+    test::ExpectTensorNear(y_fused, ToHostVector(y_ref), 1e-6f);
+    test::ExpectTensorNear(x_fused->grad(), ToHostVector(x_ref->grad()), 1e-5f);
+    test::ExpectTensorNear(bn_fused.parameter("weight")->grad(),
+                           ToHostVector(bn_ref.parameter("weight")->grad()),
+                           1e-5f);
+    test::ExpectTensorNear(bn_fused.parameter("bias")->grad(),
+                           ToHostVector(bn_ref.parameter("bias")->grad()),
+                           1e-5f);
+    test::ExpectTensorNear(bn_fused.buffer("running_mean"),
+                           ToHostVector(bn_ref.buffer("running_mean")), 1e-6f);
+    test::ExpectTensorNear(bn_fused.buffer("running_var"),
+                           ToHostVector(bn_ref.buffer("running_var")), 1e-6f);
+  }
+}
+
+TEST_P(AutogradBatchNorm2dTest, ReLU6EndpointsCustomEpsilonAndTracker) {
+  const std::vector<int64_t> dims{1, 3, 1, 2};
+  const std::vector<float> values{-1, 1, -1, 1, -1, 1};
+  nn::BatchNorm2d bn(3, 3.0f, 0.25f, true, true, GetDevice(),
+                     nn::BatchNorm2d::kActivationReLU6);
+  const std::vector<float> offsets{0.5f, 5.5f, 3.0f};
+  bn.parameter("bias")->CopyFrom(
+      std::make_shared<Tensor>(offsets.data(), std::vector<int64_t>{3},
+                               DataType::kFLOAT32, GetDevice()));
+  auto x = std::make_shared<Tensor>(values.data(), dims, DataType::kFLOAT32,
+                                    GetDevice())
+               ->RequiresGrad();
+  auto y = bn({x})[0];
+  test::ExpectTensorNear(y, {0, 1, 5, 6, 2.5f, 3.5f}, 1e-6f);
+  auto dy = std::make_shared<Tensor>(dims, DataType::kFLOAT32, GetDevice());
+  dy->Fill(1.0f);
+  y->Backward(dy);
+  test::ExpectTensorNear(bn.parameter("bias")->grad(), {1, 1, 2}, 1e-6f);
+  test::ExpectTensorNear(bn.parameter("weight")->grad(), {0.5f, -0.5f, 0},
+                         1e-6f);
+  test::ExpectTensorNear(x->grad(),
+                         {-0.1875f, 0.1875f, 0.1875f, -0.1875f, 0, 0}, 1e-6f);
+  EXPECT_EQ(ReadScalarInt64(bn.buffer("num_batches_tracked")), 1);
+  bn({x});
+  bn.Eval();
+  bn({x});
+  EXPECT_EQ(ReadScalarInt64(bn.buffer("num_batches_tracked")), 2);
+  test::ExpectTensorNear(bn.buffer("running_var"), {1.4375f, 1.4375f, 1.4375f},
+                         1e-6f);
 }
 
 INFINI_TRAIN_REGISTER_TEST(AutogradBatchNorm2dTest);

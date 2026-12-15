@@ -58,10 +58,14 @@ struct Cifar10Config {
   std::string align_ref_dir;
   std::string align_out_dir;
   int32_t align_steps = 5;
+  bool trace_activations = false;
+  bool trace_bn_inputs = false;
   bool verify_ddp_split_batch = true;
   int32_t image_size = 32;
   int32_t warmup_steps = 5;
   int32_t bench_steps = 20;
+  std::string bench_input_mode = "constant";
+  std::string bench_ref_dir;
 };
 
 struct EvalMetrics {

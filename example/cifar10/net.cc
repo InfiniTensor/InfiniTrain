@@ -46,25 +46,24 @@ int64_t MakeDivisible(float v, int64_t divisor, int64_t min_value = -1) {
 std::shared_ptr<nn::Module> MakeConvBNReLU6(int64_t in_planes,
                                             int64_t out_planes,
                                             int64_t kernel_size, int64_t stride,
-                                            int64_t groups, float bn_eps,
+                                            int64_t groups, double bn_eps,
                                             float bn_momentum, Device device) {
   const int64_t padding = (kernel_size - 1) / 2;
   std::vector<std::shared_ptr<nn::Module>> layers;
-  layers.reserve(3);
+  layers.reserve(2);
   layers.push_back(
       std::make_shared<nn::Conv2d>(in_planes, out_planes, kernel_size, stride,
                                    padding, groups, /*bias=*/false, device));
   layers.push_back(std::make_shared<nn::BatchNorm2d>(
       out_planes, bn_eps, bn_momentum, /*affine=*/true,
-      /*track_running_stats=*/true, device));
-  layers.push_back(std::make_shared<nn::ReLU6>());
+      /*track_running_stats=*/true, device, nn::BatchNorm2d::kActivationReLU6));
   return std::make_shared<nn::Sequential>(std::move(layers));
 }
 
 }  // namespace
 
 BasicBlock::BasicBlock(int64_t in_planes, int64_t planes, int64_t stride,
-                       float bn_eps, float bn_momentum, Device device)
+                       double bn_eps, float bn_momentum, Device device)
     : CloneableModule(kType) {
   device_ = device;
   modules_["conv1"] = std::make_shared<nn::Conv2d>(
@@ -72,7 +71,7 @@ BasicBlock::BasicBlock(int64_t in_planes, int64_t planes, int64_t stride,
       /*groups=*/1, /*bias=*/false, device);
   modules_["bn1"] = std::make_shared<nn::BatchNorm2d>(
       planes, bn_eps, bn_momentum, /*affine=*/true,
-      /*track_running_stats=*/true, device);
+      /*track_running_stats=*/true, device, nn::BatchNorm2d::kActivationReLU);
   modules_["relu"] = std::make_shared<nn::ReLU>();
   modules_["conv2"] = std::make_shared<nn::Conv2d>(
       planes, planes, /*kernel_size=*/3, /*stride=*/1, /*padding=*/1,
@@ -102,7 +101,6 @@ std::vector<std::shared_ptr<Tensor>> BasicBlock::Forward(
   const auto x = input_tensors[0];
   auto out = (*modules_["conv1"])({x});
   out = (*modules_["bn1"])(out);
-  out = (*modules_["relu"])(out);
   out = (*modules_["conv2"])(out);
   out = (*modules_["bn2"])(out);
 
@@ -125,7 +123,7 @@ CifarResNet18::CifarResNet18(const CifarResNet18Config &config, Device device)
       device);
   modules_["bn1"] = std::make_shared<nn::BatchNorm2d>(
       in_planes_, config.bn_eps, config.bn_momentum, /*affine=*/true,
-      /*track_running_stats=*/true, device);
+      /*track_running_stats=*/true, device, nn::BatchNorm2d::kActivationReLU);
   modules_["relu"] = std::make_shared<nn::ReLU>();
 
   modules_["layer1"] =
@@ -147,7 +145,7 @@ CifarResNet18::CifarResNet18(const CifarResNet18Config &config, Device device)
 }
 
 std::shared_ptr<nn::Module> CifarResNet18::MakeStage(
-    const ResNetStageConfig &stage, float bn_eps, float bn_momentum,
+    const ResNetStageConfig &stage, double bn_eps, float bn_momentum,
     Device device) {
   CHECK_GT(stage.num_blocks, 0) << "ResNet stage num_blocks must be > 0";
   std::vector<std::shared_ptr<nn::Module>> blocks;
@@ -191,7 +189,6 @@ std::vector<std::shared_ptr<Tensor>> CifarResNet18::Forward(
   CHECK_EQ(input_tensors.size(), 1U) << "CifarResNet18 expects 1 input tensor";
   auto x = (*modules_["conv1"])({input_tensors[0]});
   x = (*modules_["bn1"])(x);
-  x = (*modules_["relu"])(x);
   x = (*modules_["layer1"])({x[0]});
   x = (*modules_["layer2"])({x[0]});
   x = (*modules_["layer3"])({x[0]});
@@ -202,7 +199,7 @@ std::vector<std::shared_ptr<Tensor>> CifarResNet18::Forward(
 }
 
 InvertedResidual::InvertedResidual(int64_t inp, int64_t oup, int64_t stride,
-                                   int64_t expand_ratio, float bn_eps,
+                                   int64_t expand_ratio, double bn_eps,
                                    float bn_momentum, Device device)
     : CloneableModule(kType) {
   CHECK(stride == 1 || stride == 2)

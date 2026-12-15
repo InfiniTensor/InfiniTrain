@@ -15,16 +15,71 @@
 
 namespace infini_train::kernels::cpu {
 
+namespace {
+
+// Above this ratio centering can lose more than four bits to cancellation.
+constexpr double kMaxOffsetInStdDevs = 16.0;
+
+// The activation derivative must use the same rounding as the forward pass.
+// Center in double when the offset could erase small differences in FP32.
+struct ChannelAffine {
+  double mean;
+  double invstd;
+  float gamma;
+  float beta;
+  float scale;
+  float shift;
+
+  ChannelAffine(double mean_value, double invstd_value, float gamma_value,
+                float beta_value)
+      : mean(mean_value),
+        invstd(invstd_value),
+        gamma(gamma_value),
+        beta(beta_value),
+        scale(static_cast<float>(invstd_value) * gamma_value),
+        shift(std::fma(-static_cast<float>(mean_value), scale, beta_value)) {}
+
+  float Apply(float x) const {
+    if (std::abs(mean * invstd) > kMaxOffsetInStdDevs ||
+        !std::isfinite(scale) || !std::isfinite(shift)) {
+      return static_cast<float>((x - mean) * invstd * gamma + beta);
+    }
+    return std::fma(x, scale, shift);
+  }
+};
+
+inline float ApplyCpuActForward(float y, int activation) {
+  if (activation == 1) {
+    return y > 0.0f ? y : 0.0f;
+  }
+  if (activation == 2) {
+    return y <= 0.0f ? 0.0f : (y >= 6.0f ? 6.0f : y);
+  }
+  return y;
+}
+
+inline double MaskCpuActBackward(double dy, float y_bn, int activation) {
+  if (activation == 1) {
+    return y_bn > 0.0f ? dy : 0.0;
+  }
+  if (activation == 2) {
+    return (y_bn > 0.0f && y_bn < 6.0f) ? dy : 0.0;
+  }
+  return dy;
+}
+
+}  // namespace
+
 std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
            std::shared_ptr<Tensor>>
-BatchNorm2dForward(const std::shared_ptr<Tensor> &input,
-                   const std::shared_ptr<Tensor> &weight,
-                   const std::shared_ptr<Tensor> &bias,
-                   const std::shared_ptr<Tensor> &running_mean,
-                   const std::shared_ptr<Tensor> &running_var,
-                   const std::shared_ptr<Tensor> &num_batches_tracked,
-                   bool use_batch_stats, bool update_running_stats,
-                   float momentum, float eps) {
+BatchNorm2dActForward(const std::shared_ptr<Tensor> &input,
+                      const std::shared_ptr<Tensor> &weight,
+                      const std::shared_ptr<Tensor> &bias,
+                      const std::shared_ptr<Tensor> &running_mean,
+                      const std::shared_ptr<Tensor> &running_var,
+                      const std::shared_ptr<Tensor> &num_batches_tracked,
+                      bool use_batch_stats, bool update_running_stats,
+                      float momentum, double eps, int activation) {
   const auto input_dtype = input->Dtype();
   CHECK(input_dtype == DataType::kFLOAT32 ||
         input_dtype == DataType::kFLOAT16 || input_dtype == DataType::kBFLOAT16)
@@ -70,10 +125,12 @@ BatchNorm2dForward(const std::shared_ptr<Tensor> &input,
   }
 
   auto output = std::make_shared<Tensor>(input->Dims(), DataType::kFLOAT32);
+  // Rounding the mean before centering can erase the spread of adjacent
+  // floats. Keep the reduction precision in the private backward context.
   auto save_mean =
-      std::make_shared<Tensor>(std::vector<int64_t>{c}, DataType::kFLOAT32);
+      std::make_shared<Tensor>(std::vector<int64_t>{c}, DataType::kFLOAT64);
   auto save_invstd =
-      std::make_shared<Tensor>(std::vector<int64_t>{c}, DataType::kFLOAT32);
+      std::make_shared<Tensor>(std::vector<int64_t>{c}, DataType::kFLOAT64);
 
   const float *x_ptr = static_cast<const float *>(input_fp32->DataPtr());
   const float *w_ptr = weight != nullptr
@@ -88,8 +145,8 @@ BatchNorm2dForward(const std::shared_ptr<Tensor> &input,
                       ? static_cast<float *>(running_var->DataPtr())
                       : nullptr;
   float *y_ptr = static_cast<float *>(output->DataPtr());
-  float *sm_ptr = static_cast<float *>(save_mean->DataPtr());
-  float *si_ptr = static_cast<float *>(save_invstd->DataPtr());
+  double *sm_ptr = static_cast<double *>(save_mean->DataPtr());
+  double *si_ptr = static_cast<double *>(save_invstd->DataPtr());
 
   if (update_running_stats && num_batches_tracked != nullptr) {
     *static_cast<int64_t *>(num_batches_tracked->DataPtr()) += 1;
@@ -97,8 +154,8 @@ BatchNorm2dForward(const std::shared_ptr<Tensor> &input,
 
 #pragma omp parallel for
   for (int64_t ch = 0; ch < c; ++ch) {
-    float mean_val = 0.0f;
-    float invstd_val = 0.0f;
+    double mean_val = 0.0;
+    double invstd_val = 0.0;
 
     if (use_batch_stats) {
       double sum = 0.0;
@@ -109,19 +166,31 @@ BatchNorm2dForward(const std::shared_ptr<Tensor> &input,
         }
       }
       const double mean_d = sum / static_cast<double>(m);
-
+      const float mean_f = static_cast<float>(mean_d);
       double sq_sum = 0.0;
       for (int64_t ni = 0; ni < n; ++ni) {
         const float *x_nc = x_ptr + (ni * c + ch) * hw;
         for (int64_t idx = 0; idx < hw; ++idx) {
-          const double diff = static_cast<double>(x_nc[idx]) - mean_d;
+          const float diff = x_nc[idx] - mean_f;
           sq_sum += diff * diff;
         }
       }
-      const double var_biased = sq_sum / static_cast<double>(m);
-      mean_val = static_cast<float>(mean_d);
-      invstd_val = static_cast<float>(
-          1.0 / std::sqrt(var_biased + static_cast<double>(eps)));
+      const float variance = static_cast<float>(sq_sum) / static_cast<float>(m);
+      mean_val = mean_f;
+      invstd_val = static_cast<float>(1.0 / std::sqrt(variance + eps));
+      if (std::abs(mean_val * invstd_val) > kMaxOffsetInStdDevs ||
+          !std::isfinite(variance) || !std::isfinite(invstd_val)) {
+        mean_val = mean_d;
+        sq_sum = 0.0;
+        for (int64_t ni = 0; ni < n; ++ni) {
+          const float *row = x_ptr + (ni * c + ch) * hw;
+          for (int64_t idx = 0; idx < hw; ++idx) {
+            const double diff = row[idx] - mean_d;
+            sq_sum += diff * diff;
+          }
+        }
+        invstd_val = 1.0 / std::sqrt(sq_sum / static_cast<double>(m) + eps);
+      }
 
       if (update_running_stats) {
         const double var_unbiased =
@@ -134,7 +203,7 @@ BatchNorm2dForward(const std::shared_ptr<Tensor> &input,
       }
     } else {
       mean_val = rm_ptr[ch];
-      invstd_val = 1.0f / std::sqrt(rv_ptr[ch] + eps);
+      invstd_val = 1.0 / std::sqrt(rv_ptr[ch] + eps);
     }
 
     sm_ptr[ch] = mean_val;
@@ -142,11 +211,13 @@ BatchNorm2dForward(const std::shared_ptr<Tensor> &input,
 
     const float gamma = w_ptr != nullptr ? w_ptr[ch] : 1.0f;
     const float beta = b_ptr != nullptr ? b_ptr[ch] : 0.0f;
+    const ChannelAffine affine{mean_val, invstd_val, gamma, beta};
     for (int64_t ni = 0; ni < n; ++ni) {
       const float *x_nc = x_ptr + (ni * c + ch) * hw;
       float *y_nc = y_ptr + (ni * c + ch) * hw;
       for (int64_t idx = 0; idx < hw; ++idx) {
-        y_nc[idx] = (x_nc[idx] - mean_val) * invstd_val * gamma + beta;
+        const float y_bn = affine.Apply(x_nc[idx]);
+        y_nc[idx] = ApplyCpuActForward(y_bn, activation);
       }
     }
   }
@@ -159,12 +230,29 @@ BatchNorm2dForward(const std::shared_ptr<Tensor> &input,
 
 std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
            std::shared_ptr<Tensor>>
-BatchNorm2dBackward(const std::shared_ptr<Tensor> &grad_output,
-                    const std::shared_ptr<Tensor> &input,
-                    const std::shared_ptr<Tensor> &weight,
-                    const std::shared_ptr<Tensor> &save_mean,
-                    const std::shared_ptr<Tensor> &save_invstd,
-                    bool use_batch_stats) {
+BatchNorm2dForward(const std::shared_ptr<Tensor> &input,
+                   const std::shared_ptr<Tensor> &weight,
+                   const std::shared_ptr<Tensor> &bias,
+                   const std::shared_ptr<Tensor> &running_mean,
+                   const std::shared_ptr<Tensor> &running_var,
+                   const std::shared_ptr<Tensor> &num_batches_tracked,
+                   bool use_batch_stats, bool update_running_stats,
+                   float momentum, double eps) {
+  return BatchNorm2dActForward(input, weight, bias, running_mean, running_var,
+                               num_batches_tracked, use_batch_stats,
+                               update_running_stats, momentum, eps,
+                               /*activation=*/0);
+}
+
+std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
+           std::shared_ptr<Tensor>>
+BatchNorm2dActBackward(const std::shared_ptr<Tensor> &grad_output,
+                       const std::shared_ptr<Tensor> &input,
+                       const std::shared_ptr<Tensor> &weight,
+                       const std::shared_ptr<Tensor> &bias,
+                       const std::shared_ptr<Tensor> &save_mean,
+                       const std::shared_ptr<Tensor> &save_invstd,
+                       bool use_batch_stats, int activation) {
   const auto input_dtype = input->Dtype();
   CHECK(input_dtype == DataType::kFLOAT32 ||
         input_dtype == DataType::kFLOAT16 || input_dtype == DataType::kBFLOAT16)
@@ -202,8 +290,12 @@ BatchNorm2dBackward(const std::shared_ptr<Tensor> &grad_output,
   const float *w_ptr = weight != nullptr
                            ? static_cast<const float *>(weight->DataPtr())
                            : nullptr;
-  const float *sm_ptr = static_cast<const float *>(save_mean->DataPtr());
-  const float *si_ptr = static_cast<const float *>(save_invstd->DataPtr());
+  const float *b_ptr =
+      bias != nullptr ? static_cast<const float *>(bias->DataPtr()) : nullptr;
+  CHECK(save_mean->Dtype() == DataType::kFLOAT64 &&
+        save_invstd->Dtype() == DataType::kFLOAT64);
+  const double *sm_ptr = static_cast<const double *>(save_mean->DataPtr());
+  const double *si_ptr = static_cast<const double *>(save_invstd->DataPtr());
   float *dx_ptr = static_cast<float *>(grad_input->DataPtr());
   float *dw_ptr = grad_weight != nullptr
                       ? static_cast<float *>(grad_weight->DataPtr())
@@ -214,10 +306,12 @@ BatchNorm2dBackward(const std::shared_ptr<Tensor> &grad_output,
 
 #pragma omp parallel for
   for (int64_t ch = 0; ch < c; ++ch) {
-    const double mean_d = static_cast<double>(sm_ptr[ch]);
-    const double invstd_d = static_cast<double>(si_ptr[ch]);
-    const double gamma_d =
-        w_ptr != nullptr ? static_cast<double>(w_ptr[ch]) : 1.0;
+    const double mean_d = sm_ptr[ch];
+    const double invstd_d = si_ptr[ch];
+    const double gamma_d = w_ptr != nullptr ? w_ptr[ch] : 1.0f;
+    const float beta_f = b_ptr != nullptr ? b_ptr[ch] : 0.0f;
+    const ChannelAffine affine{mean_d, invstd_d, static_cast<float>(gamma_d),
+                               beta_f};
 
     double sum_dy = 0.0;
     double sum_dy_xhat = 0.0;
@@ -225,7 +319,11 @@ BatchNorm2dBackward(const std::shared_ptr<Tensor> &grad_output,
       const float *x_nc = x_ptr + (ni * c + ch) * hw;
       const float *dy_nc = dy_ptr + (ni * c + ch) * hw;
       for (int64_t idx = 0; idx < hw; ++idx) {
-        const double dy = static_cast<double>(dy_nc[idx]);
+        double dy = static_cast<double>(dy_nc[idx]);
+        if (activation != 0) {
+          const float y_bn = affine.Apply(x_nc[idx]);
+          dy = MaskCpuActBackward(dy, y_bn, activation);
+        }
         const double xhat =
             (static_cast<double>(x_nc[idx]) - mean_d) * invstd_d;
         sum_dy += dy;
@@ -247,7 +345,11 @@ BatchNorm2dBackward(const std::shared_ptr<Tensor> &grad_output,
       const float *dy_nc = dy_ptr + (ni * c + ch) * hw;
       float *dx_nc = dx_ptr + (ni * c + ch) * hw;
       for (int64_t idx = 0; idx < hw; ++idx) {
-        const double dy = static_cast<double>(dy_nc[idx]);
+        double dy = static_cast<double>(dy_nc[idx]);
+        if (activation != 0) {
+          const float y_bn = affine.Apply(x_nc[idx]);
+          dy = MaskCpuActBackward(dy, y_bn, activation);
+        }
         if (use_batch_stats) {
           const double xhat =
               (static_cast<double>(x_nc[idx]) - mean_d) * invstd_d;
@@ -266,6 +368,19 @@ BatchNorm2dBackward(const std::shared_ptr<Tensor> &grad_output,
   return {grad_input, grad_weight, grad_bias};
 }
 
+std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
+           std::shared_ptr<Tensor>>
+BatchNorm2dBackward(const std::shared_ptr<Tensor> &grad_output,
+                    const std::shared_ptr<Tensor> &input,
+                    const std::shared_ptr<Tensor> &weight,
+                    const std::shared_ptr<Tensor> &save_mean,
+                    const std::shared_ptr<Tensor> &save_invstd,
+                    bool use_batch_stats) {
+  return BatchNorm2dActBackward(grad_output, input, weight, /*bias=*/nullptr,
+                                save_mean, save_invstd, use_batch_stats,
+                                /*activation=*/0);
+}
+
 }  // namespace infini_train::kernels::cpu
 
 #define REGISTER_CPU_BATCHNORM2D_KERNEL(kernel_name)                   \
@@ -274,5 +389,7 @@ BatchNorm2dBackward(const std::shared_ptr<Tensor> &grad_output,
 
 REGISTER_CPU_BATCHNORM2D_KERNEL(BatchNorm2dForward)
 REGISTER_CPU_BATCHNORM2D_KERNEL(BatchNorm2dBackward)
+REGISTER_CPU_BATCHNORM2D_KERNEL(BatchNorm2dActForward)
+REGISTER_CPU_BATCHNORM2D_KERNEL(BatchNorm2dActBackward)
 
 #undef REGISTER_CPU_BATCHNORM2D_KERNEL

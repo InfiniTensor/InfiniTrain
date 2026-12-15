@@ -11,6 +11,8 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "glog/logging.h"
@@ -44,6 +46,52 @@
 #include "example/cifar10/vision_dataloader.h"
 
 namespace infini_train::vision {
+
+TrainingLRSchedulerConfig MakeSchedulerConfig(const Cifar10Config &cfg,
+                                              int64_t steps_per_epoch) {
+  // The execution cap must not shorten the original decay schedule.
+  TrainingLRSchedulerConfig plan;
+  plan.lr_decay_style = cfg.lr_decay_style;
+  plan.lr = static_cast<float>(cfg.lr);
+  plan.min_lr = static_cast<float>(cfg.min_lr);
+  plan.lr_decay_iters = std::max<int64_t>(1, steps_per_epoch * cfg.num_epoch);
+  plan.lr_warmup_iters = cfg.lr_warmup_iters;
+  return plan;
+}
+
+void SaveRankBuffers(const std::filesystem::path &dir, const nn::Module &model,
+                     int rank) {
+  std::filesystem::create_directories(dir);
+  const auto path = dir / std::format("buffers_dp_{:06d}.bin", rank);
+  const auto tmp = dir / std::format("buffers_dp_{:06d}.bin.tmp", rank);
+  const auto buffers = model.NamedBuffers();
+  CHECK(!buffers.empty());
+  const auto device = buffers.front().second->GetDevice();
+  std::unordered_map<std::string, std::shared_ptr<Tensor>> host;
+  for (const auto &[name, buffer] : buffers) {
+    host.emplace(name, std::make_shared<Tensor>(buffer->To(Device())));
+  }
+  core::GetDeviceGuardImpl(device.type())->SynchronizeDevice(device);
+  Checkpoint::SaveStateDictFile(tmp, host);
+  std::filesystem::rename(tmp, path);
+}
+
+void LoadRankBuffers(const std::filesystem::path &dir, nn::Module &model,
+                     int rank) {
+  const auto path = dir / std::format("buffers_dp_{:06d}.bin", rank);
+  CHECK(std::filesystem::exists(path))
+      << "Missing rank buffers for mid-epoch DDP resume: " << path;
+  const auto host = Checkpoint::LoadStateDictFile(path);
+  const auto buffers = model.NamedBuffers();
+  CHECK(!buffers.empty());
+  CHECK_EQ(host.size(), buffers.size()) << "Rank buffer count mismatch";
+  for (const auto &[name, buffer] : buffers) {
+    CHECK(host.contains(name)) << "Missing rank buffer: " << name;
+    buffer->CopyFrom(*host.at(name));
+  }
+  const auto device = buffers.front().second->GetDevice();
+  core::GetDeviceGuardImpl(device.type())->SynchronizeDevice(device);
+}
 
 std::filesystem::path ResolveCheckpointDir(const std::filesystem::path &root) {
   const auto latest_path = root / checkpoint::kLatestIterationFilename;
@@ -160,17 +208,8 @@ void RunTrainMode(const Cifar10Config &cfg, const nn::parallel::Rank &rank,
 
   const int64_t steps_per_epoch =
       static_cast<int64_t>(train_loader.NumBatches());
-  const int64_t total_steps =
-      cfg.max_steps > 0 ? cfg.max_steps
-                        : steps_per_epoch * static_cast<int64_t>(cfg.num_epoch);
-
-  TrainingLRSchedulerConfig sched_cfg;
-  sched_cfg.lr_decay_style = cfg.lr_decay_style;
-  sched_cfg.lr = static_cast<float>(cfg.lr);
-  sched_cfg.min_lr = static_cast<float>(cfg.min_lr);
-  sched_cfg.lr_decay_iters = std::max<int64_t>(1, total_steps);
-  sched_cfg.lr_warmup_iters = cfg.lr_warmup_iters;
-  auto scheduler = CreateLRScheduler(optimizer, sched_cfg);
+  auto scheduler =
+      CreateLRScheduler(optimizer, MakeSchedulerConfig(cfg, steps_per_epoch));
 
   TrainerState state;
   int64_t start_epoch = 0;
@@ -185,6 +224,23 @@ void RunTrainMode(const Cifar10Config &cfg, const nn::parallel::Rank &rank,
     start_batch_cursor = state.batch_cursor;
     CHECK_GE(start_batch_cursor, 0)
         << "Checkpoint batch_cursor must be non-negative";
+    if (start_batch_cursor > 0) {
+      CHECK_EQ(state.ddp_size, ddp_world_size)
+          << "Mid-epoch resume requires the original DDP world size";
+      CHECK_LT(start_batch_cursor, steps_per_epoch);
+      CHECK_EQ(state.global_step,
+               start_epoch * steps_per_epoch + start_batch_cursor)
+          << "Checkpoint cursor does not match the training plan";
+      const auto rank_samples =
+          static_cast<int64_t>(train_loader.NumRankSamples());
+      const auto consumed_per_rank =
+          start_epoch * rank_samples + start_batch_cursor * cfg.batch_size;
+      CHECK_EQ(state.consumed_train_samples, consumed_per_rank * ddp_world_size)
+          << "Mid-epoch resume requires the original batch size";
+      if (ddp_world_size > 1) {
+        LoadRankBuffers(ckpt_dir, *raw_model, ddp_rank);
+      }
+    }
     global_step = state.global_step;
     consumed_samples = state.consumed_train_samples;
     train_loader.DeserializeRngState(state.rng_state);
@@ -207,6 +263,7 @@ void RunTrainMode(const Cifar10Config &cfg, const nn::parallel::Rank &rank,
       {device.type(), "AccumulateClassificationStats"});
   auto train_stats_dev = std::make_shared<Tensor>(std::vector<int64_t>{2},
                                                   DataType::kFLOAT32, device);
+  const auto train_run_start = std::chrono::steady_clock::now();
 
   for (int64_t epoch = start_epoch; epoch < cfg.num_epoch; ++epoch) {
     if (cfg.max_steps > 0 && global_step >= cfg.max_steps) {
@@ -215,9 +272,6 @@ void RunTrainMode(const Cifar10Config &cfg, const nn::parallel::Rank &rank,
 
     train_loader.SetEpoch(epoch);
     if (start_batch_cursor > 0) {
-      CHECK_LE(static_cast<size_t>(start_batch_cursor),
-               train_loader.NumBatches())
-          << "Checkpoint batch_cursor exceeds current epoch NumBatches";
       train_loader.SetBatchCursor(static_cast<size_t>(start_batch_cursor));
       start_batch_cursor = 0;
     }
@@ -231,9 +285,11 @@ void RunTrainMode(const Cifar10Config &cfg, const nn::parallel::Rank &rank,
     model->Train();
     train_stats_dev->Fill(0.0f);
     impl->ResetMemPoolHighWatermarks(device);
-    const auto epoch_start = std::chrono::high_resolution_clock::now();
+    const int64_t skipped_before = scaler.skipped_steps();
+    const auto epoch_start = std::chrono::steady_clock::now();
 
     int64_t train_samples = 0;
+    int64_t epoch_steps = 0;
     int64_t step_in_epoch = static_cast<int64_t>(train_loader.BatchCursor());
 
     while (train_loader.HasNext()) {
@@ -279,6 +335,7 @@ void RunTrainMode(const Cifar10Config &cfg, const nn::parallel::Rank &rank,
       train_samples += static_cast<int64_t>(batch.batch_size);
 
       ++global_step;
+      ++epoch_steps;
       ++step_in_epoch;
       consumed_samples +=
           static_cast<int64_t>(batch.batch_size) * ddp_world_size;
@@ -295,7 +352,7 @@ void RunTrainMode(const Cifar10Config &cfg, const nn::parallel::Rank &rank,
 
     Tensor stats_cpu = train_stats_dev->To(Device());
     impl->SynchronizeDevice(device);
-    const auto epoch_end = std::chrono::high_resolution_clock::now();
+    const auto epoch_end = std::chrono::steady_clock::now();
     const double epoch_ms =
         std::chrono::duration<double, std::milli>(epoch_end - epoch_start)
             .count();
@@ -333,49 +390,31 @@ void RunTrainMode(const Cifar10Config &cfg, const nn::parallel::Rank &rank,
     const auto [peak_used_mb, peak_reserved_mb] =
         impl->GetMemPoolPeakMB(device);
 
-    SynchronizeModelBuffers(model, ddp_world_size, ddp_pg, device);
-    const auto eval = Evaluate(model, loss_fn, test_loader, device,
-                               compute_dtype, ddp_world_size, ddp_pg);
-
-    if (rank.IsMainRank()) {
-      const std::string scaler_suffix =
-          scaler.enabled() ? std::format(" | scale {:.0f} (skip {})",
-                                         scaler.scale(), scaler.skipped_steps())
-                           : "";
-      LOG(ERROR) << std::format(
-          "epoch {:2d}/{} | train_loss {:.5f} train_acc {:.2f}% | "
-          "test_loss {:.5f} test_acc {:.2f}% | lr {:.4e} | "
-          "{:.1f} ms ({:.1f} img/s) | peak used {} MB / res {} MB | DP={}{}",
-          epoch + 1, cfg.num_epoch, train_loss, train_acc * 100.0, eval.loss,
-          eval.accuracy * 100.0, optimizer->learning_rate(), epoch_ms,
-          throughput, peak_used_mb, peak_reserved_mb, ddp_world_size,
-          scaler_suffix);
-
-      AppendJsonLine(
-          cfg.metrics_jsonl,
-          std::format(
-              "{{\"mode\":\"train\",\"model\":\"{}\",\"device\":\"{}\","
-              "\"dtype\":\"{}\",\"epoch\":{},\"global_step\":{},"
-              "\"train_loss\":{:.6f},\"train_acc\":{:.6f},"
-              "\"test_loss\":{:.6f},\"test_acc\":{:.6f},\"lr\":{:.8g},"
-              "\"epoch_ms\":{:.2f},\"images_per_sec\":{:.2f},"
-              "\"peak_used_mb\":{},\"peak_reserved_mb\":{},\"dp_size\":{},"
-              "\"grad_scale\":{:.1f},\"skipped_steps\":{}}}",
-              cfg.model, cfg.device, cfg.dtype, epoch + 1, global_step,
-              train_loss, train_acc, eval.loss, eval.accuracy,
-              optimizer->learning_rate(), epoch_ms, throughput, peak_used_mb,
-              peak_reserved_mb, ddp_world_size,
-              scaler.enabled() ? scaler.scale() : 1.0f,
-              scaler.skipped_steps()));
-    }
-
+    const bool epoch_completed = !train_loader.HasNext();
     const bool should_save =
         !cfg.save.empty() && cfg.save_every_epoch > 0 &&
         (((epoch + 1) % cfg.save_every_epoch == 0) ||
          (epoch + 1 == cfg.num_epoch) ||
          (cfg.max_steps > 0 && global_step >= cfg.max_steps));
+    const auto iter_dir = std::filesystem::path(cfg.save) /
+                          std::format("iter_{:07d}", global_step);
+    const auto snapshot_start = std::chrono::steady_clock::now();
+    // Evaluation pools BN moments in place. A mid-epoch restart must instead
+    // continue from each replica's local statistics, including the counter.
+    if (should_save && !epoch_completed && ddp_world_size > 1) {
+      SaveRankBuffers(iter_dir, *raw_model, ddp_rank);
+    }
+    const auto eval_start = std::chrono::steady_clock::now();
+    SynchronizeModelBuffers(model, ddp_world_size, ddp_pg, device);
+    const auto eval = Evaluate(model, loss_fn, test_loader, device,
+                               compute_dtype, ddp_world_size, ddp_pg);
+    const auto eval_end = std::chrono::steady_clock::now();
+    const double eval_ms =
+        std::chrono::duration<double, std::milli>(eval_end - eval_start)
+            .count();
+
+    const auto save_start = std::chrono::steady_clock::now();
     if (should_save) {
-      const bool epoch_completed = !train_loader.HasNext();
       const int64_t cur_cursor =
           static_cast<int64_t>(train_loader.BatchCursor());
       TrainerState save_state;
@@ -390,14 +429,65 @@ void RunTrainMode(const Cifar10Config &cfg, const nn::parallel::Rank &rank,
         save_state.grad_scaler_growth_tracker = scaler.growth_tracker();
         save_state.grad_scaler_skipped_steps = scaler.skipped_steps();
       }
-      const auto iter_dir = std::filesystem::path(cfg.save) /
-                            std::format("iter_{:07d}", global_step);
       Checkpoint::Save(iter_dir, *model, optimizer.get(), save_state,
                        scheduler.get());
       if (rank.IsMainRank()) {
         WriteLatestIterationFile(cfg.save, global_step);
         LOG(ERROR) << "Saved checkpoint to " << iter_dir;
       }
+    }
+    const auto save_end = std::chrono::steady_clock::now();
+    const double save_ms =
+        should_save
+            ? std::chrono::duration<double, std::milli>(
+                  (eval_start - snapshot_start) + (save_end - save_start))
+                  .count()
+            : 0.0;
+    const double epoch_wall_ms =
+        std::chrono::duration<double, std::milli>(save_end - epoch_start)
+            .count();
+    const double cumulative_wall_ms =
+        std::chrono::duration<double, std::milli>(save_end - train_run_start)
+            .count();
+    const int64_t epoch_skipped_steps = scaler.skipped_steps() - skipped_before;
+    const int64_t updated_steps = epoch_steps - epoch_skipped_steps;
+
+    if (rank.IsMainRank()) {
+      const std::string scaler_suffix =
+          scaler.enabled() ? std::format(" | scale {:.0f} (skip {})",
+                                         scaler.scale(), scaler.skipped_steps())
+                           : "";
+      LOG(ERROR) << std::format(
+          "epoch {:2d}/{} | train_loss {:.5f} train_acc {:.2f}% | "
+          "test_loss {:.5f} test_acc {:.2f}% | lr {:.4e} | "
+          "train {:.1f} ms ({:.1f} img/s) eval {:.1f} ms save {:.1f} ms "
+          "wall {:.1f} ms | peak used {} MB / res {} MB | DP={}{}",
+          epoch + 1, cfg.num_epoch, train_loss, train_acc * 100.0, eval.loss,
+          eval.accuracy * 100.0, optimizer->learning_rate(), epoch_ms,
+          throughput, eval_ms, save_ms, epoch_wall_ms, peak_used_mb,
+          peak_reserved_mb, ddp_world_size, scaler_suffix);
+
+      AppendJsonLine(
+          cfg.metrics_jsonl,
+          std::format(
+              "{{\"mode\":\"train\",\"model\":\"{}\",\"device\":\"{}\","
+              "\"dtype\":\"{}\",\"epoch\":{},\"global_step\":{},"
+              "\"train_samples\":{},\"epoch_steps\":{},\"updated_steps\":{},"
+              "\"epoch_skipped_steps\":{},\"train_loss\":{:.6f},"
+              "\"train_acc\":{:.6f},\"test_loss\":{:.6f},\"test_acc\":{:.6f},"
+              "\"lr\":{:.8g},\"epoch_ms\":{:.2f},\"eval_ms\":{:.2f},"
+              "\"save_ms\":{:.2f},\"epoch_wall_ms\":{:.2f},"
+              "\"cumulative_wall_ms\":{:.2f},\"images_per_sec\":{:.2f},"
+              "\"peak_used_mb\":{},\"peak_reserved_mb\":{},\"dp_size\":{},"
+              "\"grad_scale\":{:.1f},\"skipped_steps\":{}}}",
+              cfg.model, cfg.device, cfg.dtype, epoch + 1, global_step,
+              train_samples, epoch_steps, updated_steps, epoch_skipped_steps,
+              train_loss, train_acc, eval.loss, eval.accuracy,
+              optimizer->learning_rate(), epoch_ms, eval_ms, save_ms,
+              epoch_wall_ms, cumulative_wall_ms, throughput, peak_used_mb,
+              peak_reserved_mb, ddp_world_size,
+              scaler.enabled() ? scaler.scale() : 1.0f,
+              scaler.skipped_steps()));
     }
   }
 

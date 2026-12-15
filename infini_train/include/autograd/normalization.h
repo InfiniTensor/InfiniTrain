@@ -35,7 +35,8 @@ class BatchNorm2d : public Function {
   BatchNorm2d(std::shared_ptr<Tensor> running_mean,
               std::shared_ptr<Tensor> running_var,
               std::shared_ptr<Tensor> num_batches_tracked, bool training,
-              bool track_running_stats, float momentum, float eps);
+              bool track_running_stats, float momentum, double eps,
+              int activation = 0);
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
@@ -53,6 +54,7 @@ class BatchNorm2d : public Function {
   bool track_running_stats_ = true;
   bool has_affine_ = true;
   float momentum_ = 0.1f;
-  float eps_ = 1e-5f;
+  double eps_ = 1e-5;
+  int activation_ = 0;
 };
 }  // namespace infini_train::autograd

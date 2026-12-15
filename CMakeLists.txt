@@ -1,8 +1,13 @@
 cmake_minimum_required(VERSION 3.28)
 
 option(USE_CUDA "Support NVIDIA CUDA" OFF)
+option(USE_CUDNN_VISION "Use deterministic cuDNN FP32 dense Conv2d and training BatchNorm2d" OFF)
+if(USE_CUDNN_VISION AND NOT USE_CUDA)
+  message(FATAL_ERROR "USE_CUDNN_VISION requires USE_CUDA=ON")
+endif()
 option(PROFILE_MODE "ENABLE PROFILE MODE" OFF)
 option(USE_OMP "Use OpenMP as backend for Eigen" ON)
+option(USE_CPU_SIMD "Enable native AVX2+FMA on compatible x86_64 hosts" ON)
 option(USE_NCCL "Build project for distributed running on CUDA using NCCL" ON)
 option(BUILD_TEST "Build InfiniTrain tests" OFF)
 
@@ -72,6 +77,9 @@ endif()
 # Framework core sources (*.cc), excluding cpu kernels (they are built separately)
 file(GLOB_RECURSE SRC ${PROJECT_SOURCE_DIR}/infini_train/src/*.cc)
 list(FILTER SRC EXCLUDE REGEX ".*kernels/cpu/.*")
+if(NOT USE_CUDNN_VISION)
+  list(FILTER SRC EXCLUDE REGEX "/vision_cudnn.cc$")
+endif()
 
 # Exclude backend-specific runtime/ccl translation units when the corresponding
 # backend is disabled. This keeps each build self-contained and avoids pulling
@@ -98,6 +106,26 @@ if(USE_OMP)
   target_link_libraries(infini_train_cpu_kernels PUBLIC OpenMP::OpenMP_CXX)
 endif()
 
+if(USE_CPU_SIMD AND NOT CMAKE_CROSSCOMPILING AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+  include(CheckCXXCompilerFlag)
+  include(CheckCXXSourceRuns)
+  check_cxx_compiler_flag("-mavx2" COMPILER_SUPPORTS_AVX2)
+  check_cxx_compiler_flag("-mfma" COMPILER_SUPPORTS_FMA)
+  if(COMPILER_SUPPORTS_AVX2 AND COMPILER_SUPPORTS_FMA)
+    check_cxx_source_runs([=[
+      int main() {
+        return (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) ? 0 : 1;
+      }
+    ]=] HOST_SUPPORTS_AVX2_FMA)
+    if(HOST_SUPPORTS_AVX2_FMA)
+      target_compile_options(infini_train_cpu_kernels PRIVATE -mavx2 -mfma)
+      message(STATUS "Enabled native AVX2+FMA for infini_train_cpu_kernels")
+    else()
+      message(STATUS "Host AVX2+FMA unavailable, using baseline CPU kernels")
+    endif()
+  endif()
+endif()
+
 # ------------------------------------------------------------------------------
 # CUDA kernels library (optional)
 # ------------------------------------------------------------------------------
@@ -115,6 +143,17 @@ if(USE_CUDA)
   file(GLOB_RECURSE CUDA_KERNELS ${PROJECT_SOURCE_DIR}/infini_train/src/*.cu)
 
   add_library(infini_train_cuda_kernels STATIC ${CUDA_KERNELS})
+  if(USE_CUDNN_VISION)
+    find_path(CUDNN_INCLUDE_DIR cudnn.h REQUIRED)
+    find_path(CUDNN_FRONTEND_INCLUDE_DIR cudnn_frontend.h REQUIRED)
+    find_library(CUDNN_LIBRARY cudnn REQUIRED)
+    set_source_files_properties(
+      infini_train/src/kernels/cuda/conv2d.cu
+      infini_train/src/kernels/cuda/batchnorm2d.cu
+      infini_train/src/autograd/normalization.cc
+      infini_train/src/nn/modules/normalization.cc
+      PROPERTIES COMPILE_DEFINITIONS USE_CUDNN_VISION=1)
+  endif()
   if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES OR CMAKE_CUDA_ARCHITECTURES STREQUAL "")
     if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL "12.8")
       set(_infini_train_cuda_architectures "75;80;90;120")
@@ -148,6 +187,11 @@ endif()
 # ------------------------------------------------------------------------------
 
 add_library(infini_train STATIC ${SRC})
+if(USE_CUDNN_VISION)
+  set_source_files_properties(infini_train/src/core/runtime/cuda/vision_cudnn.cc
+    PROPERTIES INCLUDE_DIRECTORIES "${CUDNN_INCLUDE_DIR};${CUDNN_FRONTEND_INCLUDE_DIR}")
+  target_link_libraries(infini_train PRIVATE ${CUDNN_LIBRARY})
+endif()
 add_library(InfiniTrain::infini_train ALIAS infini_train)
 add_library(InfiniTrain::cpu_kernels ALIAS infini_train_cpu_kernels)
 target_compile_features(infini_train PUBLIC cxx_std_20)

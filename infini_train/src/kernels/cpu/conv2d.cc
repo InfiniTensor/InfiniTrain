@@ -1,9 +1,19 @@
 #include <algorithm>
-#include <cstddef>
+#include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <ostream>
+#include <type_traits>
 #include <vector>
+
+#if defined(__AVX2__) && defined(__FMA__)
+#include <immintrin.h>
+#endif
+
+#ifdef USE_OMP
+#include <omp.h>
+#endif
 
 #include "Eigen/Dense"
 #include "glog/logging.h"
@@ -24,30 +34,167 @@ using ConstRowMatrixMap =
     Eigen::Map<const Eigen::Matrix<float, Eigen::Dynamic, Eigen::Dynamic,
                                    Eigen::RowMajor>>;
 
-void Im2ColCpu(const float *data_im, int64_t channels, int64_t in_h,
-               int64_t in_w, int64_t kernel_h, int64_t kernel_w,
-               int64_t stride_h, int64_t stride_w, int64_t padding_h,
-               int64_t padding_w, int64_t out_h, int64_t out_w,
-               float *data_col) {
-  const int64_t out_hw = out_h * out_w;
+int ChooseCpuOmpThreads(int64_t work_items) {
+#ifdef USE_OMP
+  const int max_t = std::max(1, omp_get_max_threads());
+  if (work_items <= 1) {
+    return 1;
+  }
+  return static_cast<int>(
+      std::min<int64_t>(static_cast<int64_t>(max_t), work_items));
+#else
+  (void)work_items;
+  return 1;
+#endif
+}
+
+// With unit stride and one pixel of padding the input gradient is the
+// same depthwise correlation with the filter rotated by 180 degrees.
+template <bool kBackward>
+void Depthwise3x3Plane(const float *x, const float *weight, float bias,
+                       int64_t height, int64_t width, float *y) {
+  using Acc = std::conditional_t<kBackward, double, float>;
+  Acc w[9];
+  for (int i = 0; i < 9; ++i) {
+    w[i] = weight[kBackward ? 8 - i : i];
+  }
+  for (int64_t h = 0; h < height; ++h) {
+    const float *row = x + h * width;
+    auto pixel = [&](int64_t j, bool left, bool right) {
+      Acc sum = bias;
+      for (int r = h == 0 ? 1 : 0; r < (h + 1 == height ? 2 : 3); ++r) {
+        const float *p = row + (r - 1) * width + j;
+        if (left) {
+          sum = std::fma(static_cast<Acc>(p[-1]), w[3 * r], sum);
+        }
+        sum = std::fma(static_cast<Acc>(p[0]), w[3 * r + 1], sum);
+        if (right) {
+          sum = std::fma(static_cast<Acc>(p[1]), w[3 * r + 2], sum);
+        }
+      }
+      return static_cast<float>(sum);
+    };
+    y[0] = pixel(0, false, width > 1);
+#pragma omp simd
+    for (int64_t j = 1; j < width - 1; ++j) {
+      y[j] = pixel(j, true, true);
+    }
+    if (width > 1) {
+      y[width - 1] = pixel(width - 1, true, false);
+    }
+    y += width;
+  }
+}
+
+// Multiply four output channels by sixteen contiguous spatial positions.
+// Visit filter positions inside each channel block to keep FP32 rounding
+// stable across Eigen packing and batch sizes.
+#if defined(__AVX2__) && defined(__FMA__)
+template <int kChannels, int kArea>
+void BlockedConvForward(const float *weight, const float *col, float *out,
+                        int64_t rows, int64_t cols, int64_t depth) {
+  const int64_t chunk = kArea == 1 ? 128 : depth;
+  for (int64_t i = 0; i < rows; i += 4) {
+    for (int64_t j = 0; j < cols; j += 16) {
+      for (int64_t start = 0; start < depth; start += chunk) {
+        __m256 acc[4][2] = {};
+        const int64_t end = std::min(start + chunk, depth);
+        for (int64_t b = start; b < end; b += kChannels * kArea) {
+          for (int a = 0; a < kArea; ++a) {
+            for (int p = 0; p < kChannels; ++p) {
+              const int64_t k = b + p * kArea + a;
+              const float *x = col + k * cols + j;
+              const auto lo = _mm256_loadu_ps(x);
+              const auto hi = _mm256_loadu_ps(x + 8);
+              for (int r = 0; r < 4; ++r) {
+                const auto w = _mm256_set1_ps(weight[(i + r) * depth + k]);
+                acc[r][0] = _mm256_fmadd_ps(lo, w, acc[r][0]);
+                acc[r][1] = _mm256_fmadd_ps(hi, w, acc[r][1]);
+              }
+            }
+          }
+        }
+        for (int r = 0; r < 4; ++r) {
+          float *y = out + (i + r) * cols + j;
+          for (int v = 0; v < 2; ++v) {
+            auto value = acc[r][v];
+            if (start != 0) {
+              value = _mm256_add_ps(value, _mm256_loadu_ps(y + 8 * v));
+            }
+            _mm256_storeu_ps(y + 8 * v, value);
+          }
+        }
+      }
+    }
+  }
+}
+#endif
+
+int64_t ChooseBatchBlock(int64_t per_thread_n, int64_t k_per_g,
+                         int64_t out_hw) {
+  if (per_thread_n <= 1 || out_hw >= 256) {
+    return 1;
+  }
+  constexpr int64_t kTargetCols = 256;
+  constexpr int64_t kMaxColBytes = 4LL * 1024LL * 1024LL;
+  const int64_t desired = (kTargetCols + out_hw - 1) / out_hw;
+  const int64_t bytes_per_img = std::max<int64_t>(
+      1, k_per_g * out_hw * static_cast<int64_t>(sizeof(float)));
+  const int64_t by_mem = std::max<int64_t>(1, kMaxColBytes / bytes_per_img);
+  return std::max<int64_t>(
+      1, std::min<int64_t>({per_thread_n, desired, by_mem, int64_t{8}}));
+}
+
+// Writes one sample's im2col patch matrix [channels * kh * kw, out_hw] into
+// column offset `col_offset` of a row-major buffer with row stride
+// `col_stride`.
+void Im2ColCpuStrided(const float *data_im, int64_t channels, int64_t in_h,
+                      int64_t in_w, int64_t kernel_h, int64_t kernel_w,
+                      int64_t stride_h, int64_t stride_w, int64_t padding_h,
+                      int64_t padding_w, int64_t out_h, int64_t out_w,
+                      float *data_col, int64_t col_stride, int64_t col_offset) {
   const int64_t in_hw = in_h * in_w;
   for (int64_t c = 0; c < channels; ++c) {
     const float *im_c = data_im + c * in_hw;
     for (int64_t kh = 0; kh < kernel_h; ++kh) {
       for (int64_t kw = 0; kw < kernel_w; ++kw) {
         const int64_t col_row = (c * kernel_h + kh) * kernel_w + kw;
-        float *col_ptr = data_col + col_row * out_hw;
-        for (int64_t oh = 0; oh < out_h; ++oh) {
-          const int64_t ih = oh * stride_h - padding_h + kh;
-          if (ih < 0 || ih >= in_h) {
-            std::fill(col_ptr + oh * out_w, col_ptr + (oh + 1) * out_w, 0.0f);
-            continue;
+        float *col_ptr = data_col + col_row * col_stride + col_offset;
+        if (stride_w == 1) {
+          const int64_t iw_shift = kw - padding_w;
+          const int64_t ow_begin = std::max<int64_t>(0, -iw_shift);
+          const int64_t ow_end = std::min<int64_t>(out_w, in_w - iw_shift);
+          const int64_t copy_len = ow_end - ow_begin;
+          for (int64_t oh = 0; oh < out_h; ++oh) {
+            const int64_t ih = oh * stride_h - padding_h + kh;
+            float *out_row = col_ptr + oh * out_w;
+            if (ih < 0 || ih >= in_h || copy_len <= 0) {
+              std::fill(out_row, out_row + out_w, 0.0f);
+              continue;
+            }
+            const float *im_row = im_c + ih * in_w;
+            if (ow_begin > 0) {
+              std::fill(out_row, out_row + ow_begin, 0.0f);
+            }
+            std::memcpy(out_row + ow_begin, im_row + (ow_begin + iw_shift),
+                        static_cast<size_t>(copy_len) * sizeof(float));
+            if (ow_end < out_w) {
+              std::fill(out_row + ow_end, out_row + out_w, 0.0f);
+            }
           }
-          const float *im_row = im_c + ih * in_w;
-          float *out_row = col_ptr + oh * out_w;
-          for (int64_t ow = 0; ow < out_w; ++ow) {
-            const int64_t iw = ow * stride_w - padding_w + kw;
-            out_row[ow] = (iw >= 0 && iw < in_w) ? im_row[iw] : 0.0f;
+        } else {
+          for (int64_t oh = 0; oh < out_h; ++oh) {
+            const int64_t ih = oh * stride_h - padding_h + kh;
+            float *out_row = col_ptr + oh * out_w;
+            if (ih < 0 || ih >= in_h) {
+              std::fill(out_row, out_row + out_w, 0.0f);
+              continue;
+            }
+            const float *im_row = im_c + ih * in_w;
+            for (int64_t ow = 0; ow < out_w; ++ow) {
+              const int64_t iw = ow * stride_w - padding_w + kw;
+              out_row[ow] = (iw >= 0 && iw < in_w) ? im_row[iw] : 0.0f;
+            }
           }
         }
       }
@@ -55,12 +202,11 @@ void Im2ColCpu(const float *data_im, int64_t channels, int64_t in_h,
   }
 }
 
-void Col2ImCpu(const float *data_col, int64_t channels, int64_t in_h,
-               int64_t in_w, int64_t kernel_h, int64_t kernel_w,
-               int64_t stride_h, int64_t stride_w, int64_t padding_h,
-               int64_t padding_w, int64_t out_h, int64_t out_w,
-               float *data_im) {
-  const int64_t out_hw = out_h * out_w;
+void Col2ImCpuStrided(const float *data_col, int64_t channels, int64_t in_h,
+                      int64_t in_w, int64_t kernel_h, int64_t kernel_w,
+                      int64_t stride_h, int64_t stride_w, int64_t padding_h,
+                      int64_t padding_w, int64_t out_h, int64_t out_w,
+                      int64_t col_stride, int64_t col_offset, float *data_im) {
   const int64_t in_hw = in_h * in_w;
   std::fill(data_im, data_im + channels * in_hw, 0.0f);
 
@@ -69,21 +215,76 @@ void Col2ImCpu(const float *data_col, int64_t channels, int64_t in_h,
     for (int64_t kh = 0; kh < kernel_h; ++kh) {
       for (int64_t kw = 0; kw < kernel_w; ++kw) {
         const int64_t col_row = (c * kernel_h + kh) * kernel_w + kw;
-        const float *col_ptr = data_col + col_row * out_hw;
-        for (int64_t oh = 0; oh < out_h; ++oh) {
-          const int64_t ih = oh * stride_h - padding_h + kh;
-          if (ih < 0 || ih >= in_h) {
+        const float *col_ptr = data_col + col_row * col_stride + col_offset;
+        if (stride_w == 1) {
+          const int64_t iw_shift = kw - padding_w;
+          const int64_t ow_begin = std::max<int64_t>(0, -iw_shift);
+          const int64_t ow_end = std::min<int64_t>(out_w, in_w - iw_shift);
+          const int64_t add_len = ow_end - ow_begin;
+          if (add_len <= 0) {
             continue;
           }
-          float *im_row = im_c + ih * in_w;
-          const float *col_row_ptr = col_ptr + oh * out_w;
-          for (int64_t ow = 0; ow < out_w; ++ow) {
-            const int64_t iw = ow * stride_w - padding_w + kw;
-            if (iw >= 0 && iw < in_w) {
-              im_row[iw] += col_row_ptr[ow];
+          for (int64_t oh = 0; oh < out_h; ++oh) {
+            const int64_t ih = oh * stride_h - padding_h + kh;
+            if (ih < 0 || ih >= in_h) {
+              continue;
+            }
+            float *im_dst = im_c + ih * in_w + (ow_begin + iw_shift);
+            const float *col_src = col_ptr + oh * out_w + ow_begin;
+            for (int64_t j = 0; j < add_len; ++j) {
+              im_dst[j] += col_src[j];
+            }
+          }
+        } else {
+          for (int64_t oh = 0; oh < out_h; ++oh) {
+            const int64_t ih = oh * stride_h - padding_h + kh;
+            if (ih < 0 || ih >= in_h) {
+              continue;
+            }
+            float *im_row = im_c + ih * in_w;
+            const float *col_row_ptr = col_ptr + oh * out_w;
+            for (int64_t ow = 0; ow < out_w; ++ow) {
+              const int64_t iw = ow * stride_w - padding_w + kw;
+              if (iw >= 0 && iw < in_w) {
+                im_row[iw] += col_row_ptr[ow];
+              }
             }
           }
         }
+      }
+    }
+  }
+}
+
+void PackBatchNCHWToCBlock(const float *src_base, int64_t total_c,
+                           int64_t c_offset, int64_t c_count, int64_t hw,
+                           int64_t cur_b, float *dst) {
+  const int64_t stride = cur_b * hw;
+  for (int64_t bi = 0; bi < cur_b; ++bi) {
+    const float *src_img = src_base + (bi * total_c + c_offset) * hw;
+    for (int64_t ch = 0; ch < c_count; ++ch) {
+      std::memcpy(dst + ch * stride + bi * hw, src_img + ch * hw,
+                  static_cast<size_t>(hw) * sizeof(float));
+    }
+  }
+}
+
+void UnpackCBlockToBatchNCHW(const float *src, const float *bias,
+                             int64_t total_c, int64_t c_offset, int64_t c_count,
+                             int64_t hw, int64_t cur_b, float *dst_base) {
+  const int64_t stride = cur_b * hw;
+  for (int64_t bi = 0; bi < cur_b; ++bi) {
+    float *dst_img = dst_base + (bi * total_c + c_offset) * hw;
+    for (int64_t ch = 0; ch < c_count; ++ch) {
+      const float *src_row = src + ch * stride + bi * hw;
+      float *dst_row = dst_img + ch * hw;
+      if (bias != nullptr) {
+        const float b_val = bias[ch];
+        for (int64_t s = 0; s < hw; ++s) {
+          dst_row[s] = src_row[s] + b_val;
+        }
+      } else {
+        std::memcpy(dst_row, src_row, static_cast<size_t>(hw) * sizeof(float));
       }
     }
   }
@@ -128,13 +329,19 @@ std::shared_ptr<Tensor> Conv2dForward(const std::shared_ptr<Tensor> &input,
 
   // Path B: dedicated direct depthwise kernel (groups == in_c == out_c).
   if (groups == in_c && out_c == in_c) {
-#pragma omp parallel for collapse(2)
+    const int dw_threads = ChooseCpuOmpThreads(n * out_c);
+#pragma omp parallel for collapse(2) num_threads(dw_threads)
     for (int64_t ni = 0; ni < n; ++ni) {
       for (int64_t c = 0; c < out_c; ++c) {
         const float *x_nc = x_ptr + (ni * in_c + c) * in_hw;
         const float *w_c = w_ptr + c * kh * kw;
         float *y_nc = y_ptr + (ni * out_c + c) * out_hw;
         const float b_val = b_ptr != nullptr ? b_ptr[c] : 0.0f;
+        if (kh == 3 && kw == 3 && stride_h == 1 && stride_w == 1 &&
+            padding_h == 1 && padding_w == 1) {
+          Depthwise3x3Plane<false>(x_nc, w_c, b_val, in_h, in_w, y_nc);
+          continue;
+        }
 
         for (int64_t oh = 0; oh < out_h; ++oh) {
           for (int64_t ow = 0; ow < out_w; ++ow) {
@@ -159,46 +366,106 @@ std::shared_ptr<Tensor> Conv2dForward(const std::shared_ptr<Tensor> &input,
     return output;
   }
 
-  // Path A: 1x1 pointwise zero-copy GEMM fast path.
+  // Path A / C: 1x1 pointwise & standard/grouped Im2Col + batch-blocked GEMM.
   const bool is_1x1_direct =
       (kh == 1 && kw == 1 && stride_h == 1 && stride_w == 1 && padding_h == 0 &&
        padding_w == 0);
   const int64_t k_per_g = in_c_per_g * kh * kw;
+  const int num_threads = ChooseCpuOmpThreads(n);
 
-#pragma omp parallel
+#pragma omp parallel num_threads(num_threads)
   {
+#ifdef USE_OMP
+    const int tid = omp_get_thread_num();
+    const int nt = omp_get_num_threads();
+#else
+    const int tid = 0;
+    const int nt = 1;
+#endif
+    const int64_t ni_begin = (n * tid) / nt;
+    const int64_t ni_end = (n * (tid + 1)) / nt;
+    const int64_t local_n = ni_end - ni_begin;
+    const int64_t block_n = ChooseBatchBlock(local_n, k_per_g, out_hw);
+
     std::vector<float> col_buf;
-    if (!is_1x1_direct) {
-      col_buf.resize(static_cast<size_t>(k_per_g * out_hw));
+    std::vector<float> y_block;
+    if (!is_1x1_direct || block_n > 1) {
+      col_buf.resize(static_cast<size_t>(k_per_g * block_n * out_hw));
     }
-#pragma omp for schedule(static)
-    for (int64_t ni = 0; ni < n; ++ni) {
+    if (block_n > 1) {
+      y_block.resize(static_cast<size_t>(out_c_per_g * block_n * out_hw));
+    }
+
+    for (int64_t ni = ni_begin; ni < ni_end; ni += block_n) {
+      const int64_t cur_b = std::min(block_n, ni_end - ni);
+      const int64_t cols = cur_b * out_hw;
       for (int64_t g = 0; g < groups; ++g) {
-        const float *x_ng = x_ptr + (ni * in_c + g * in_c_per_g) * in_hw;
         const float *w_g = w_ptr + g * out_c_per_g * k_per_g;
-        float *y_ng = y_ptr + (ni * out_c + g * out_c_per_g) * out_hw;
-
-        const float *col_ptr = x_ng;
-        if (!is_1x1_direct) {
-          Im2ColCpu(x_ng, in_c_per_g, in_h, in_w, kh, kw, stride_h, stride_w,
-                    padding_h, padding_w, out_h, out_w, col_buf.data());
-          col_ptr = col_buf.data();
-        }
-
+        const float *b_g = b_ptr != nullptr ? b_ptr + g * out_c_per_g : nullptr;
         ConstRowMatrixMap w_mat(w_g, out_c_per_g, k_per_g);
-        ConstRowMatrixMap col_mat(col_ptr, k_per_g, out_hw);
-        RowMatrixMap y_mat(y_ng, out_c_per_g, out_hw);
-        y_mat.noalias() = w_mat * col_mat;
 
-        if (b_ptr != nullptr) {
-          const float *b_g = b_ptr + g * out_c_per_g;
-          for (int64_t oc = 0; oc < out_c_per_g; ++oc) {
-            const float bias_val = b_g[oc];
-            float *y_row = y_ng + oc * out_hw;
-            for (int64_t s = 0; s < out_hw; ++s) {
-              y_row[s] += bias_val;
+        auto multiply = [&](const float *col, float *y) {
+#if defined(__AVX2__) && defined(__FMA__)
+          if (cols % 16 == 0 && out_c_per_g % 4 == 0 && groups == 1) {
+            if (kh == 1 && kw == 1 && in_c % 8 == 0) {
+              return BlockedConvForward<8, 1>(w_g, col, y, out_c, cols,
+                                              k_per_g);
+            }
+            if (kh == 3 && kw == 3) {
+              if (in_c % 8 == 0) {
+                return BlockedConvForward<8, 9>(w_g, col, y, out_c, cols,
+                                                k_per_g);
+              }
+              if (in_c == 3 && n > 1) {
+                return BlockedConvForward<3, 9>(w_g, col, y, out_c, cols,
+                                                k_per_g);
+              }
             }
           }
+#endif
+          ConstRowMatrixMap col_mat(col, k_per_g, cols);
+          RowMatrixMap y_mat(y, out_c_per_g, cols);
+          y_mat.noalias() = w_mat * col_mat;
+        };
+
+        if (cur_b == 1) {
+          const float *x_ng = x_ptr + (ni * in_c + g * in_c_per_g) * in_hw;
+          float *y_ng = y_ptr + (ni * out_c + g * out_c_per_g) * out_hw;
+          const float *col_ptr = x_ng;
+          if (!is_1x1_direct) {
+            Im2ColCpuStrided(x_ng, in_c_per_g, in_h, in_w, kh, kw, stride_h,
+                             stride_w, padding_h, padding_w, out_h, out_w,
+                             col_buf.data(), out_hw, 0);
+            col_ptr = col_buf.data();
+          }
+          multiply(col_ptr, y_ng);
+          if (b_g != nullptr) {
+            for (int64_t oc = 0; oc < out_c_per_g; ++oc) {
+              const float bias_val = b_g[oc];
+              float *y_row = y_ng + oc * out_hw;
+              for (int64_t s = 0; s < out_hw; ++s) {
+                y_row[s] += bias_val;
+              }
+            }
+          }
+        } else {
+          const float *x_chunk = x_ptr + ni * in_c * in_hw;
+          float *y_chunk = y_ptr + ni * out_c * out_hw;
+          if (is_1x1_direct) {
+            PackBatchNCHWToCBlock(x_chunk, in_c, g * in_c_per_g, in_c_per_g,
+                                  out_hw, cur_b, col_buf.data());
+          } else {
+            for (int64_t bi = 0; bi < cur_b; ++bi) {
+              const float *x_bi =
+                  x_chunk + (bi * in_c + g * in_c_per_g) * in_hw;
+              Im2ColCpuStrided(x_bi, in_c_per_g, in_h, in_w, kh, kw, stride_h,
+                               stride_w, padding_h, padding_w, out_h, out_w,
+                               col_buf.data(), cols, bi * out_hw);
+            }
+          }
+          multiply(col_buf.data(), y_block.data());
+          UnpackCBlockToBatchNCHW(y_block.data(), b_g, out_c, g * out_c_per_g,
+                                  out_c_per_g, out_hw, cur_b, y_chunk);
         }
       }
     }
@@ -244,12 +511,18 @@ std::shared_ptr<Tensor> Conv2dBackwardInput(
 
   // Path B: direct depthwise backward input.
   if (groups == in_c && out_c == in_c) {
-#pragma omp parallel for collapse(2)
+    const int dw_threads = ChooseCpuOmpThreads(n * in_c);
+#pragma omp parallel for collapse(2) num_threads(dw_threads)
     for (int64_t ni = 0; ni < n; ++ni) {
       for (int64_t c = 0; c < in_c; ++c) {
         const float *dy_nc = dy_ptr + (ni * out_c + c) * out_hw;
         const float *w_c = w_ptr + c * kh * kw;
         float *dx_nc = dx_ptr + (ni * in_c + c) * in_hw;
+        if (kh == 3 && kw == 3 && stride_h == 1 && stride_w == 1 &&
+            padding_h == 1 && padding_w == 1) {
+          Depthwise3x3Plane<true>(dy_nc, w_c, 0.0f, in_h, in_w, dx_nc);
+          continue;
+        }
         std::fill(dx_nc, dx_nc + in_hw, 0.0f);
 
         for (int64_t oh = 0; oh < out_h; ++oh) {
@@ -278,31 +551,72 @@ std::shared_ptr<Tensor> Conv2dBackwardInput(
       (kh == 1 && kw == 1 && stride_h == 1 && stride_w == 1 && padding_h == 0 &&
        padding_w == 0);
   const int64_t k_per_g = in_c_per_g * kh * kw;
+  const int num_threads = ChooseCpuOmpThreads(n);
 
-#pragma omp parallel
+#pragma omp parallel num_threads(num_threads)
   {
+#ifdef USE_OMP
+    const int tid = omp_get_thread_num();
+    const int nt = omp_get_num_threads();
+#else
+    const int tid = 0;
+    const int nt = 1;
+#endif
+    const int64_t ni_begin = (n * tid) / nt;
+    const int64_t ni_end = (n * (tid + 1)) / nt;
+    const int64_t local_n = ni_end - ni_begin;
+    const int64_t block_n = ChooseBatchBlock(local_n, k_per_g, out_hw);
+
     std::vector<float> col_buf;
-    if (!is_1x1_direct) {
-      col_buf.resize(static_cast<size_t>(k_per_g * out_hw));
+    std::vector<float> dy_block;
+    if (!is_1x1_direct || block_n > 1) {
+      col_buf.resize(static_cast<size_t>(k_per_g * block_n * out_hw));
     }
-#pragma omp for schedule(static)
-    for (int64_t ni = 0; ni < n; ++ni) {
+    if (block_n > 1) {
+      dy_block.resize(static_cast<size_t>(out_c_per_g * block_n * out_hw));
+    }
+
+    for (int64_t ni = ni_begin; ni < ni_end; ni += block_n) {
+      const int64_t cur_b = std::min(block_n, ni_end - ni);
+      const int64_t cols = cur_b * out_hw;
       for (int64_t g = 0; g < groups; ++g) {
         const float *w_g = w_ptr + g * out_c_per_g * k_per_g;
-        const float *dy_ng = dy_ptr + (ni * out_c + g * out_c_per_g) * out_hw;
-        float *dx_ng = dx_ptr + (ni * in_c + g * in_c_per_g) * in_hw;
-
         ConstRowMatrixMap w_mat(w_g, out_c_per_g, k_per_g);
-        ConstRowMatrixMap dy_mat(dy_ng, out_c_per_g, out_hw);
 
-        if (is_1x1_direct) {
-          RowMatrixMap dx_mat(dx_ng, in_c_per_g, out_hw);
-          dx_mat.noalias() = w_mat.transpose() * dy_mat;
+        if (cur_b == 1) {
+          const float *dy_ng = dy_ptr + (ni * out_c + g * out_c_per_g) * out_hw;
+          float *dx_ng = dx_ptr + (ni * in_c + g * in_c_per_g) * in_hw;
+          ConstRowMatrixMap dy_mat(dy_ng, out_c_per_g, out_hw);
+          if (is_1x1_direct) {
+            RowMatrixMap dx_mat(dx_ng, in_c_per_g, out_hw);
+            dx_mat.noalias() = w_mat.transpose() * dy_mat;
+          } else {
+            RowMatrixMap col_mat(col_buf.data(), k_per_g, out_hw);
+            col_mat.noalias() = w_mat.transpose() * dy_mat;
+            Col2ImCpuStrided(col_buf.data(), in_c_per_g, in_h, in_w, kh, kw,
+                             stride_h, stride_w, padding_h, padding_w, out_h,
+                             out_w, out_hw, 0, dx_ng);
+          }
         } else {
-          RowMatrixMap col_mat(col_buf.data(), k_per_g, out_hw);
+          const float *dy_chunk = dy_ptr + ni * out_c * out_hw;
+          float *dx_chunk = dx_ptr + ni * in_c * in_hw;
+          PackBatchNCHWToCBlock(dy_chunk, out_c, g * out_c_per_g, out_c_per_g,
+                                out_hw, cur_b, dy_block.data());
+          ConstRowMatrixMap dy_mat(dy_block.data(), out_c_per_g, cols);
+          RowMatrixMap col_mat(col_buf.data(), k_per_g, cols);
           col_mat.noalias() = w_mat.transpose() * dy_mat;
-          Col2ImCpu(col_buf.data(), in_c_per_g, in_h, in_w, kh, kw, stride_h,
-                    stride_w, padding_h, padding_w, out_h, out_w, dx_ng);
+          if (is_1x1_direct) {
+            UnpackCBlockToBatchNCHW(col_buf.data(), nullptr, in_c,
+                                    g * in_c_per_g, in_c_per_g, out_hw, cur_b,
+                                    dx_chunk);
+          } else {
+            for (int64_t bi = 0; bi < cur_b; ++bi) {
+              float *dx_bi = dx_chunk + (bi * in_c + g * in_c_per_g) * in_hw;
+              Col2ImCpuStrided(col_buf.data(), in_c_per_g, in_h, in_w, kh, kw,
+                               stride_h, stride_w, padding_h, padding_w, out_h,
+                               out_w, cols, bi * out_hw, dx_bi);
+            }
+          }
         }
       }
     }
@@ -350,7 +664,8 @@ std::shared_ptr<Tensor> Conv2dBackwardWeight(
 
   // Path B: direct depthwise backward weight (parallel across channels).
   if (groups == in_c && out_c == in_c) {
-#pragma omp parallel for
+    const int dw_threads = ChooseCpuOmpThreads(out_c);
+#pragma omp parallel for num_threads(dw_threads)
     for (int64_t c = 0; c < out_c; ++c) {
       float *dw_c = dw_ptr + c * kh * kw;
       for (int64_t r = 0; r < kh; ++r) {
@@ -384,28 +699,107 @@ std::shared_ptr<Tensor> Conv2dBackwardWeight(
       (kh == 1 && kw == 1 && stride_h == 1 && stride_w == 1 && padding_h == 0 &&
        padding_w == 0);
   const int64_t k_per_g = in_c_per_g * kh * kw;
-  std::vector<float> col_buf;
-  if (!is_1x1_direct) {
-    col_buf.resize(static_cast<size_t>(k_per_g * out_hw));
+  const int64_t dw_numel = out_c * k_per_g;
+  constexpr int64_t kMaxThreadDwBytes = 512LL * 1024LL * 1024LL;
+  const int64_t dw_bytes =
+      std::max<int64_t>(1, dw_numel * static_cast<int64_t>(sizeof(float)));
+  int num_threads = ChooseCpuOmpThreads(n);
+  if (num_threads > 1) {
+    num_threads = static_cast<int>(std::max<int64_t>(
+        1, std::min<int64_t>(num_threads, kMaxThreadDwBytes / dw_bytes)));
   }
 
-  for (int64_t ni = 0; ni < n; ++ni) {
-    for (int64_t g = 0; g < groups; ++g) {
-      const float *x_ng = x_ptr + (ni * in_c + g * in_c_per_g) * in_hw;
-      const float *dy_ng = dy_ptr + (ni * out_c + g * out_c_per_g) * out_hw;
-      float *dw_g = dw_ptr + g * out_c_per_g * k_per_g;
+  std::vector<std::vector<float>> thread_dw;
+  if (num_threads > 1) {
+    thread_dw.resize(static_cast<size_t>(num_threads));
+  }
 
-      const float *col_ptr = x_ng;
-      if (!is_1x1_direct) {
-        Im2ColCpu(x_ng, in_c_per_g, in_h, in_w, kh, kw, stride_h, stride_w,
-                  padding_h, padding_w, out_h, out_w, col_buf.data());
-        col_ptr = col_buf.data();
+#pragma omp parallel num_threads(num_threads)
+  {
+#ifdef USE_OMP
+    const int tid = omp_get_thread_num();
+    const int nt = omp_get_num_threads();
+#else
+    const int tid = 0;
+    const int nt = 1;
+#endif
+    const int64_t ni_begin = (n * tid) / nt;
+    const int64_t ni_end = (n * (tid + 1)) / nt;
+    const int64_t local_n = ni_end - ni_begin;
+    const int64_t block_n = ChooseBatchBlock(local_n, k_per_g, out_hw);
+
+    float *local_dw = dw_ptr;
+    if (nt > 1) {
+      thread_dw[static_cast<size_t>(tid)].assign(static_cast<size_t>(dw_numel),
+                                                 0.0f);
+      local_dw = thread_dw[static_cast<size_t>(tid)].data();
+    }
+
+    std::vector<float> col_buf;
+    std::vector<float> dy_block;
+    if (!is_1x1_direct || block_n > 1) {
+      col_buf.resize(static_cast<size_t>(k_per_g * block_n * out_hw));
+    }
+    if (block_n > 1) {
+      dy_block.resize(static_cast<size_t>(out_c_per_g * block_n * out_hw));
+    }
+
+    for (int64_t ni = ni_begin; ni < ni_end; ni += block_n) {
+      const int64_t cur_b = std::min(block_n, ni_end - ni);
+      const int64_t cols = cur_b * out_hw;
+      for (int64_t g = 0; g < groups; ++g) {
+        float *dw_g = local_dw + g * out_c_per_g * k_per_g;
+        RowMatrixMap dw_mat(dw_g, out_c_per_g, k_per_g);
+
+        if (cur_b == 1) {
+          const float *x_ng = x_ptr + (ni * in_c + g * in_c_per_g) * in_hw;
+          const float *dy_ng = dy_ptr + (ni * out_c + g * out_c_per_g) * out_hw;
+          const float *col_ptr = x_ng;
+          if (!is_1x1_direct) {
+            Im2ColCpuStrided(x_ng, in_c_per_g, in_h, in_w, kh, kw, stride_h,
+                             stride_w, padding_h, padding_w, out_h, out_w,
+                             col_buf.data(), out_hw, 0);
+            col_ptr = col_buf.data();
+          }
+          ConstRowMatrixMap dy_mat(dy_ng, out_c_per_g, out_hw);
+          ConstRowMatrixMap col_mat(col_ptr, k_per_g, out_hw);
+          dw_mat.noalias() += dy_mat * col_mat.transpose();
+        } else {
+          const float *x_chunk = x_ptr + ni * in_c * in_hw;
+          const float *dy_chunk = dy_ptr + ni * out_c * out_hw;
+          PackBatchNCHWToCBlock(dy_chunk, out_c, g * out_c_per_g, out_c_per_g,
+                                out_hw, cur_b, dy_block.data());
+          if (is_1x1_direct) {
+            PackBatchNCHWToCBlock(x_chunk, in_c, g * in_c_per_g, in_c_per_g,
+                                  out_hw, cur_b, col_buf.data());
+          } else {
+            for (int64_t bi = 0; bi < cur_b; ++bi) {
+              const float *x_bi =
+                  x_chunk + (bi * in_c + g * in_c_per_g) * in_hw;
+              Im2ColCpuStrided(x_bi, in_c_per_g, in_h, in_w, kh, kw, stride_h,
+                               stride_w, padding_h, padding_w, out_h, out_w,
+                               col_buf.data(), cols, bi * out_hw);
+            }
+          }
+          ConstRowMatrixMap dy_mat(dy_block.data(), out_c_per_g, cols);
+          ConstRowMatrixMap col_mat(col_buf.data(), k_per_g, cols);
+          dw_mat.noalias() += dy_mat * col_mat.transpose();
+        }
       }
+    }
+  }
 
-      ConstRowMatrixMap dy_mat(dy_ng, out_c_per_g, out_hw);
-      ConstRowMatrixMap col_mat(col_ptr, k_per_g, out_hw);
-      RowMatrixMap dw_mat(dw_g, out_c_per_g, k_per_g);
-      dw_mat.noalias() += dy_mat * col_mat.transpose();
+  if (num_threads > 1) {
+    const int red_threads = ChooseCpuOmpThreads(dw_numel / 4096 + 1);
+#pragma omp parallel for schedule(static) num_threads(red_threads)
+    for (int64_t idx = 0; idx < dw_numel; ++idx) {
+      float acc = 0.0f;
+      for (int t = 0; t < num_threads; ++t) {
+        if (!thread_dw[static_cast<size_t>(t)].empty()) {
+          acc += thread_dw[static_cast<size_t>(t)][static_cast<size_t>(idx)];
+        }
+      }
+      dw_ptr[idx] = acc;
     }
   }
 
@@ -428,7 +822,8 @@ std::shared_ptr<Tensor> Conv2dBackwardBias(
   const float *dy_ptr = static_cast<const float *>(grad_output->DataPtr());
   float *db_ptr = static_cast<float *>(grad_bias->DataPtr());
 
-#pragma omp parallel for
+  const int bias_threads = ChooseCpuOmpThreads(out_c);
+#pragma omp parallel for num_threads(bias_threads)
   for (int64_t oc = 0; oc < out_c; ++oc) {
     double acc = 0.0;
     for (int64_t ni = 0; ni < n; ++ni) {

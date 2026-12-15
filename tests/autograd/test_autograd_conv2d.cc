@@ -14,6 +14,8 @@
 #include "infini_train/include/autocast.h"
 #include "infini_train/include/autograd/conv.h"
 #include "infini_train/include/core/runtime/device_guard.h"
+#include "infini_train/include/core/runtime/runtime_common.h"
+#include "infini_train/include/core/runtime/stream_guard.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/nn/modules/activations.h"
@@ -253,6 +255,24 @@ class MiniVisionNet : public nn::Module {
 
 class AutogradConv2dTest : public infini_train::test::InfiniTrainTest {};
 
+TEST_P(AutogradConv2dTest, ReuseDensePlansAcrossStreams) {
+  const auto device = GetDevice();
+  if (!device.IsCUDA()) {
+    GTEST_SKIP() << "CUDA stream selection";
+  }
+  auto *impl = core::GetDeviceGuardImpl(device.type());
+  auto *previous = impl->GetStream(device);
+  auto destroy = [impl](core::Stream *stream) { impl->DestroyStream(stream); };
+  std::unique_ptr<core::Stream, decltype(destroy)> other(
+      impl->CreateStream(device), destroy);
+  for (auto *stream : {previous, other.get(), previous}) {
+    core::StreamGuard guard(device, stream);
+    VerifyConv2dCase(device, 2, 3, 5, 6, 4, 3, 3, 1, 1, 1, 1, 1, false, 67);
+    impl->SynchronizeStream(stream);
+  }
+  EXPECT_EQ(impl->GetStream(device), previous);
+}
+
 TEST_P(AutogradConv2dTest, Standard3x3SingleBatchWithBias) {
   VerifyConv2dCase(GetDevice(), /*n=*/1, /*in_c=*/3, /*in_h=*/5, /*in_w=*/6,
                    /*out_c=*/4, /*kh=*/3, /*kw=*/3, /*stride_h=*/1,
@@ -279,6 +299,9 @@ TEST_P(AutogradConv2dTest, Pointwise1x1FastPathSingleAndMultiBatch) {
 }
 
 TEST_P(AutogradConv2dTest, DepthwiseConv2dStride1AndStride2) {
+  VerifyConv2dCase(GetDevice(), 1, 2, 1, 1, 2, 3, 3, 1, 1, 1, 1, 2, true, 41);
+  VerifyConv2dCase(GetDevice(), 1, 2, 1, 5, 2, 3, 3, 1, 1, 1, 1, 2, false, 42);
+  VerifyConv2dCase(GetDevice(), 1, 2, 5, 1, 2, 3, 3, 1, 1, 1, 1, 2, true, 43);
   VerifyConv2dCase(GetDevice(), /*n=*/2, /*in_c=*/5, /*in_h=*/5, /*in_w=*/5,
                    /*out_c=*/5, /*kh=*/3, /*kw=*/3, /*stride_h=*/1,
                    /*stride_w=*/1, /*pad_h=*/1, /*pad_w=*/1, /*groups=*/5,
@@ -483,6 +506,14 @@ void VerifyConv2dAgainstAnalyticReference(
 
 }  // namespace
 
+TEST_P(AutogradConv2dTest, PointwiseReductionTailAndOddSpatialSize) {
+  // The 136-channel input leaves eight channels after a 128-channel tile.
+  for (int width : {4, 5}) {
+    VerifyConv2dAgainstAnalyticReference(GetDevice(), 1, 136, 4, width, 4, 1, 1,
+                                         1, 1, 0, 0, 1, true, 91, 1e-4f);
+  }
+}
+
 TEST_P(AutogradConv2dTest, WinogradF2x3EvenAndOddShapesMatchReference) {
   // Triggers Winograd F(2x2, 3x3) forward, backward-input, and backward-weight
   // on CUDA (in_c >= 16, out_c >= 16, n * tiles_hw >= 64) for both even (8x8)
@@ -497,6 +528,22 @@ TEST_P(AutogradConv2dTest, WinogradF2x3EvenAndOddShapesMatchReference) {
       /*kh=*/3, /*kw=*/3, /*stride_h=*/1, /*stride_w=*/1, /*pad_h=*/1,
       /*pad_w=*/1, /*groups=*/1, /*use_bias=*/false, /*seed=*/102,
       /*tol=*/2e-4f);
+}
+
+TEST_P(AutogradConv2dTest, BackwardWeightSplitKAndBatchBlockedMatchReference) {
+  // Exercises Winograd Split-K BackwardWeight (p_total = 16 * 64 = 1024 ->
+  // split_k > 1 on CUDA) and CPU multi-thread batch-blocked BackwardWeight.
+  VerifyConv2dAgainstAnalyticReference(
+      GetDevice(), /*n=*/16, /*in_c=*/16, /*in_h=*/16, /*in_w=*/16,
+      /*out_c=*/16, /*kh=*/3, /*kw=*/3, /*stride_h=*/1, /*stride_w=*/1,
+      /*pad_h=*/1, /*pad_w=*/1, /*groups=*/1, /*use_bias=*/false, /*seed=*/105,
+      /*tol=*/5e-4f);
+  // Exercises skinny-stem Packed Split-K BackwardWeight (3x3 stem, C_in=3).
+  VerifyConv2dAgainstAnalyticReference(
+      GetDevice(), /*n=*/32, /*in_c=*/3, /*in_h=*/32, /*in_w=*/32, /*out_c=*/8,
+      /*kh=*/3, /*kw=*/3, /*stride_h=*/1, /*stride_w=*/1, /*pad_h=*/1,
+      /*pad_w=*/1, /*groups=*/1, /*use_bias=*/true, /*seed=*/106,
+      /*tol=*/5e-4f);
 }
 
 TEST_P(AutogradConv2dTest, Depthwise3x3TiledLargeBatchMatchesReference) {

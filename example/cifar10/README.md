@@ -48,6 +48,41 @@ cmake --build build -j "$(nproc)"
 ctest --test-dir build --output-on-failure
 ```
 
+#### Optional cuDNN build for FP32 alignment
+
+`USE_CUDNN_VISION` defaults to `OFF`. The optional build needs CUDA, cuDNN
+headers and a matching library, and the cuDNN Frontend headers. Set
+`CUDNN_FRONTEND_INCLUDE_DIR` to the directory containing `cudnn_frontend.h`.
+The following configuration was tested on an RTX 5090 with cuDNN 9.17.
+
+```bash
+cmake -S . -B build-vision -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DUSE_CUDA=ON -DUSE_NCCL=ON -DCMAKE_CUDA_ARCHITECTURES=120 \
+  -DBUILD_TEST=ON -DUSE_CUDNN_VISION=ON \
+  -DCUDNN_FRONTEND_INCLUDE_DIR="${CUDNN_FRONTEND_INCLUDE_DIR:?}"
+cmake --build build-vision -j 12
+ctest --test-dir build-vision --no-tests=error --output-on-failure
+```
+
+With `INFINI_CONV2D_ALGO=auto`, eligible dense FP32 convolutions use cuDNN
+for bias-free forward, input gradients and weight gradients. Plans exclude
+nondeterministic algorithms, input down-conversion and Tensor Cores. The
+input-gradient workspace limit is 512 MiB per operation, independent of
+native convolution chunking. An unsupported plan falls back to the native
+kernel. Depthwise convolution stays native and the optional FP32 3×3 weight
+gradient reduces spatial contributions by image before combining the batch.
+Training BN with FP32 affine parameters, tracked FP32 statistics and multiple
+values per channel uses spatial cuDNN BN and separate activation masks. Eval
+BN and lower-precision paths retain their native implementations. The C++
+executable does not load PyTorch.
+
+On AVX2/FMA CPUs, eligible 1×1 and 3×3 convolutions accumulate four output
+channels and 16 positions per tile. Other shapes use Eigen or the existing
+depthwise path. CPU BN preserves the configured epsilon through the square
+root, uses the same affine rounding in forward and backward masks and
+recomputes statistics in double for large channel offsets. Rebuild all
+targets after changing the BN scalar interface.
+
 ### 2. Download or Mount CIFAR-10 Binary Dataset
 
 ```bash
@@ -81,7 +116,133 @@ python3 example/cifar10/scripts/verify_alignment.py align \
   --actual-dir example/cifar10/weights/act_resnet18_cuda_bs8 --device cuda
 ```
 
+#### Isolating numerical drift
+
+For a failing case, rerun `--mode=align` with `--trace_activations` in a
+fresh output directory. This adds BN and activation outputs from the first
+training forward to `actual_step0.bin`. Use the same device, PyTorch build,
+thread count, FP32 settings and input bundle as the original run.
+
+```bash
+ref=example/cifar10/weights/ref_resnet18_cuda_bs8
+act=example/cifar10/weights/trace_resnet18_cuda_bs8
+./build/cifar10 --mode=align --model=resnet18 --device=cuda \
+  --align_ref_dir="$ref" --align_out_dir="$act" --align_steps=5 --trace_activations
+python3 example/cifar10/scripts/diagnose_activation_replay.py \
+  --ref-dir "$ref" --actual-dir "$act" --fp64 --cifar10 ./build/cifar10 > replay.json
+```
+
+The diagnostic checks the input and initial state hashes and requires exact
+reproduction of the PyTorch training logits. It compares native gradients
+with a second PyTorch backward using the activation masks inferred from
+InfiniTrain outputs. Both differences use the original PyTorch gradient norm
+as denominator. It also tests the first SGD update with identical gradients.
+`--fp64` adds native PyTorch double-precision gradient norms and compares
+both FP32 results to a double-precision backward with the same masks.
+`--cifar10` runs a separate one-step process per batch starting from the
+corresponding PyTorch state to isolate accumulated drift. These options can
+use substantial RAM, disk and GPU memory. Only `verify_alignment.py align`
+on independent trajectories determines strict acceptance.
+
+For CPU or CUDA training, add `--trace_bn_inputs` alongside `--trace_activations`
+and run the following command on the same device as the reference:
+
+```bash
+python3 example/cifar10/scripts/diagnose_bn_inputs.py --ref-dir "$ref" --actual-dir "$act"
+```
+
+This replays each BN
+with its measured input and fresh running statistics from the initial
+state. Compare `running_var_max_abs` with `same_input_running_var_max_abs`
+and the FP64 update. `persistent_flips` counts the original gate differences
+that remain at the same positions after replay. `same_input_flips` also
+includes new differences. These counts cover activations directly following
+BN. Use the activation replay above for residual ReLUs.
+
+A second forward pass feeds recorded BN outputs into the original network,
+including its residual additions. `replay_conv_max_abs` compares the resulting
+PyTorch convolution output with the recorded input of the next BN. Compare
+it with `input_max_abs` from the independent forward pass to distinguish local
+convolution differences from upstream drift. Neither replay changes the
+strict alignment result.
+
+On CUDA, set `CUBLAS_WORKSPACE_CONFIG=:4096:8` before starting Python and
+add `--deterministic` to the reference export for a separate reproducibility
+control. The diagnostic CLIs read this flag from `ref_meta.json`. For an
+existing nondeterministic reference, `--record-reference-drift` with
+`--cifar10` records PyTorch repeat drift after step zero. `rollout_rel` always
+uses the original export. `matched_rel` compares the two losses evaluated at
+the repeated PyTorch state. Without this flag a changed reference loss stops
+the control.
+
+For a reproducible CUDA control, use a **new** directory for each reference
+and keep the original export for a separate strict comparison. For example,
+run the following from the repository root.
+
+```bash
+export CUBLAS_WORKSPACE_CONFIG=:4096:8 INFINI_ALLOW_TF32=0 INFINI_CONV2D_ALGO=auto
+scripts=example/cifar10/scripts
+out=$(mktemp -d)
+python3 "$scripts/export_pytorch_ref.py" --device cuda --deterministic \
+  --model resnet18 --batch-size 128 --image-size 32 --num-steps 5 --seed 42 \
+  --output-dir "$out/ref"
+build-vision/cifar10 --mode=align --model=resnet18 --device=cuda \
+  --align_steps=5 --align_ref_dir="$out/ref" --align_out_dir="$out/actual"
+python3 "$scripts/verify_alignment.py" align --device cuda \
+  --ref-dir "$out/ref" --actual-dir "$out/actual" --json-out "$out/result.json"
+```
+
+Use `benchmark_pytorch.py --deterministic` for the matching benchmark and
+report the default PyTorch benchmark separately. In five interleaved trials
+at FP32, BS128, 32×32, TF32 off, 20 warmup and 50 timed steps, median paired
+ResNet-18 throughput was 0.869× default PyTorch and 1.676× deterministic
+PyTorch. MobileNetV2 reached 0.548× and 1.057×. The original five-step CUDA
+exports passed 6/10 model cases with the optional build. Separately exported
+deterministic references passed 10/10 on the same inputs and weights.
+CPU passed 3/10. The controls do not supersede the original strict results.
+
+For a fresh MobileNetV2 initialization with unit BN scales and zero offsets,
+run `python3 example/cifar10/scripts/check_depthwise_scale.py --ref-dir "$ref"
+--actual-dir "$act"` on a traced MobileNetV2 pair. The diagnostic tests the
+scale derivative across each depthwise convolution in training mode. It
+reports channels with saturated ReLU6 separately because positive rescaling
+does not scale those outputs linearly.
+
+For CPU FP32, compare all steps with the same binaries and thread settings
+used to produce the independent runs. Set `ref` and `act` to their CPU
+directories. The initial run does not need activation tracing.
+
+```bash
+python3 example/cifar10/scripts/diagnose_cpu_rollout.py \
+  --ref-dir "$ref" --actual-dir "$act" --cifar10 ./build/cpu/cifar10 > rollout.json
+```
+
+The script reconstructs SGD from one-step C++ gradients and BN buffers,
+and stops if either trajectory fails to reproduce its recorded FP32 loss.
+Use `--fused-momentum` only for older CPU binaries that contract the
+momentum multiply and gradient addition. Matching losses do not establish
+bitwise parameter equality. `rollout_flips` compares independent training
+states. `matched_flips` and `matched_loss` use PyTorch at the reconstructed
+InfiniTrain state. The two gradient errors compare concatenated parameter
+gradients before and after replaying the activation derivatives, using the
+native same-state PyTorch norm. These aggregate diagnostics do not replace
+per-tensor acceptance checks.
+
+`first_step_control` changes only the first PyTorch backward. `gate_only`
+substitutes local ReLU/ReLU6 derivatives and `grad_only` uses the C++
+parameter gradients. Both runs then continue with native PyTorch SGD,
+forward and backward passes.
+
 ### 4. 20-Epoch Training, Mixed Precision & Bit-Exact Checkpoint Resume
+
+Keep the original epoch count, batch size, seed, augmentation, optimizer and
+world size when resuming. `--max_steps` caps execution without shortening
+cosine decay. To checkpoint mid-epoch, set `--save`, a positive
+`--save_every_epoch` and `--max_steps`, then resume without the cap.
+Each DDP rank saves its local buffers in `buffers_dp_NNNNNN.bin` before
+evaluation pools BN statistics. Keep these files with the checkpoint.
+Mid-epoch DDP training rejects missing rank files, including older snapshots
+without them. Epoch-boundary resumes and evaluation use the shared model.
 
 ```bash
 # ResNet-18 FP32 baseline (20 epochs, SGD momentum=0.9, wd=5e-4, cosine LR)
@@ -95,11 +256,11 @@ python3 example/cifar10/scripts/verify_alignment.py align \
 ./build/cifar10 --mode=train --model=resnet18 --device=cuda --dtype=float32 \
   --dataset=example/cifar10/data/cifar-10-batches-bin \
   --batch_size=128 --num_epoch=20 --lr=0.1 --momentum=0.9 --weight_decay=5e-4 \
-  --lr_decay_style=cosine --load=example/cifar10/weights/ckpt_resnet18 \
+  --lr_decay_style=cosine --load=example/cifar10/weights/ckpt_resnet18/iter_0003910 \
   --save_state_dict_bin=example/cifar10/weights/resnet18_resumed.bin
 python3 example/cifar10/scripts/verify_alignment.py exact \
   --a example/cifar10/weights/resnet18_uninterrupted.bin \
-  --b example/cifar10/weights/resnet18_resumed.bin --tol 1e-4
+  --b example/cifar10/weights/resnet18_resumed.bin --tol 0
 
 # Mixed precision: BF16 or FP16 (+ dynamic GradScaler enabled by default)
 ./build/cifar10 --mode=train --model=resnet18 --device=cuda --dtype=bfloat16 \
@@ -153,7 +314,58 @@ python3 example/cifar10/scripts/benchmark_pytorch.py --model resnet18 --device c
 ```bash
 # Run full verification suite inside a Linux GPU container
 bash example/cifar10/scripts/run_container_pipeline.sh --stage all --cuda-arch 120
+
+# Collect independent stages even when numerical comparisons fail
+bash example/cifar10/scripts/run_container_pipeline.sh --stage all --cuda-arch 120 --diagnostic-align
 ```
+
+Every invocation uses a fresh `run.*` subdirectory under `--artifacts-dir`.
+The root `pipeline_summary.json` points to the most recently completed run.
+Strict mode stops at the first mismatch. Diagnostic mode still returns 1
+after numeric failures. Missing outputs and runtime errors stop both modes.
+For CPU, the default checks BS1 and BS8 at 32×32. Add `--full-cpu-align`
+to use the CUDA matrix too (BS1 and BS8 at 32×32 and 64×64, BS128 at 32×32).
+
+```bash
+OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 OPENBLAS_NUM_THREADS=1 \
+  bash example/cifar10/scripts/run_container_pipeline.sh --stage align \
+  --use-cuda OFF --use-nccl OFF --build-dir build/cpu \
+  --full-cpu-align --diagnostic-align
+```
+
+Alignment reports per-step relative loss error and trend separately.
+For the qualitative trend requirement we conservatively compare the
+sign of each adjacent loss change (rise, fall, or flat). The first step
+has no predecessor. Both checks must pass for a successful trajectory.
+
+The bench stage runs PyTorch first. Before warmup, `--export-bench-dir`
+writes the initial weights, BN buffers, images and labels. InfiniTrain
+loads these files via `--bench_ref_dir` before timing. Both use one fixed
+random batch for 20 warmup steps and 50 timed steps by default. Standalone
+random generators in the two frameworks produce different tensors even
+with identical seeds. Linux CPU `process_peak_rss` includes interpreter,
+libraries, loading and warmup. GPU memory uses each framework's allocator.
+For a short CPU smoke test, use:
+
+```bash
+OMP_NUM_THREADS=8 MKL_NUM_THREADS=8 OPENBLAS_NUM_THREADS=1 \
+  bash example/cifar10/scripts/run_container_pipeline.sh --stage bench \
+  --use-cuda OFF --use-nccl OFF --build-dir build/cpu \
+  --bench-warmup 1 --bench-steps 3
+```
+
+For paired A/B runs, `scripts/run_paired_bench.py` uses the median of
+per-pair throughput ratios (inverted for latency) minus one. Both `run`
+and `eval` require consistent timing lengths, finite positive metrics,
+and successful updates. When step counters are present, all three must
+be provided: `bench_steps == updated_steps > 0` and `skipped_steps == 0`.
+Legacy metric-only series cannot establish update coverage.
+
+The DDP stage checks epoch-boundary and mid-epoch
+ResNet-18 resumes with zero absolute tolerance.
+
+Native x86 builds probe AVX2 and FMA on the configure host. Set
+`-DUSE_CPU_SIMD=OFF` for binaries deployed to older CPUs.
 
 ## Verified RTX 5090 Summary (`bs=128`, `32x32` unless noted)
 

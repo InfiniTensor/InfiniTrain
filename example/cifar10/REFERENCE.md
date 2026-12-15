@@ -41,7 +41,7 @@
    - 算子数学语义与默认参数：`nn.Conv2d`、`nn.BatchNorm2d`（含 `running_var` 无偏方差更新与 `num_batches_tracked` 计数语义、`torch.amp.autocast` 下低精度激活 + FP32 统计量语义）、`nn.MaxPool2d`、`nn.AdaptiveAvgPool2d`、`nn.ReLU6`、`nn.init.kaiming_normal_` 与 `optim.SGD`（含 weight decay + momentum 顺序）；
    - 网络结构配置：`BasicBlock` / ResNet-18 与 `InvertedResidual` / MobileNetV2（`width_mult=1.0`、`make_divisible` 通道对齐规则）。
 4. **本人对参考内容的修改与优化说明**：
-   - 仅参考公开 API 语义、公式定义与模型超参，未直接拷贝 PyTorch/ATen 底层 C++/CUDA 源码；
+   - 参考公开 API 语义、公式定义与模型超参。通过固定输入的独立实验对照 CPU 通道分块、CUDA depthwise 归约顺序、BatchNorm 舍入和 SGD 动量更新，未直接拷贝 PyTorch/ATen 底层 C++/CUDA 源码；
    - 将 CIFAR-10 ResNet-18 与 MobileNetV2 结构抽取为 `example/cifar10/model_config.json` 单一真相源，分别在 C++ (`InfiniTrain`) 与 Python 对标脚本 (`example/cifar10/scripts/model_configs.py`) 中驱动构建，确保逐层严格对齐。
 5. **开源协议类型**：BSD-3-Clause
 6. **其他补充说明**：PyTorch 仅用于离线导出对齐基准权重与性能参照，运行时 `InfiniTrain` 核心计算零外部深度学习框架依赖。
@@ -75,3 +75,14 @@
 4. **本人对参考内容的修改与优化说明**：在 `example/cifar10/dataset.{h,cc}` 与 `vision_dataloader.{h,cc}` 中从零用 C++20 实现二进制解析、随机裁剪/翻转、确定性种子混合与双缓冲异步预取。
 5. **开源协议类型**：学术公开数据集
 6. **其他补充说明**：数据集不提交入 Git 仓库，由 `example/cifar10/scripts/download_cifar10.py` 或官方离线包按需加载。
+
+---
+
+### 参考资源 #5
+
+1. **参考开源项目/资源名称**：NVIDIA cuDNN Frontend 和 cuDNN 运行库（可选）。
+2. **参考资源链接**：<https://github.com/NVIDIA/cudnn-frontend>、<https://docs.nvidia.com/deeplearning/cudnn/>。
+3. **参考的具体内容**：Frontend 计划构建、数值属性、工作区管理和 cuDNN spatial BatchNorm 前反向接口。
+4. **本人实现**：`vision_cudnn.cc` 按线程和设备复用句柄并绑定当前流，缓存合格的 FP32 普通卷积计划，对输入梯度工作区设置 512 MiB 上限。框架负责张量分配、自动求导、激活、计数器、优化器、训练和检查点。自研 depthwise 实现继续使用 CUDA kernel。
+5. **许可说明**：Frontend 和 cuDNN 运行库分别遵循各自的上游许可，仓库不分发 NVIDIA 库和头文件。
+6. **启用方式**：仅 `USE_CUDA=ON` 且 `USE_CUDNN_VISION=ON` 时链接 cuDNN，默认关闭。实测使用 cuDNN 9.17。PyTorch 仅用于离线对照、诊断和基准测试。

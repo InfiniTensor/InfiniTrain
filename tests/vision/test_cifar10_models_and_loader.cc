@@ -25,6 +25,7 @@
 #include "infini_train/include/lr_scheduler.h"
 #include "infini_train/include/nn/modules/loss.h"
 #include "infini_train/include/nn/modules/module.h"
+#include "infini_train/include/nn/modules/normalization.h"
 #include "infini_train/include/nn/parallel/rank.h"
 #include "infini_train/include/optimizer.h"
 #include "infini_train/include/tensor.h"
@@ -361,6 +362,42 @@ TEST_P(VisionModelsAndLoaderTest,
     EXPECT_EQ(b.batch_size, 1U);
   }
 
+  // Shuffling and the world size must not change evaluation coverage or
+  // introduce unequal training steps, even when a rank has no real samples.
+  for (const auto &dataset : {tiny_ds, train_ds}) {
+    for (const int world : {1, 2, 3, 5, 7, 8}) {
+      for (const bool training : {false, true}) {
+        for (const bool drop : {false, true}) {
+          if (!training && drop) {
+            continue;
+          }
+          std::set<size_t> seen;
+          size_t steps = 0;
+          for (int rank = 0; rank < world; ++rank) {
+            vision::VisionDataLoader loader(dataset, 3, true, drop, rank, world,
+                                            77, false, training);
+            loader.SetEpoch(world);
+            if (rank == 0) {
+              steps = loader.NumBatches();
+            }
+            if (training) {
+              EXPECT_EQ(loader.NumBatches(), steps);
+            }
+            for (const auto index : loader.RankIndices()) {
+              EXPECT_LT(index, dataset->Size());
+              if (!training || drop || dataset->Size() % world == 0) {
+                EXPECT_EQ(seen.count(index), 0U);
+              }
+              seen.insert(index);
+            }
+          }
+          const auto n = dataset->Size();
+          EXPECT_EQ(seen.size(), drop ? n - n % world : n);
+        }
+      }
+    }
+  }
+
   // Mid-epoch cursor resume must reproduce the exact remaining batches.
   vision::VisionDataLoader full_loader(train_ds, /*batch_size=*/16,
                                        /*shuffle=*/true, /*drop_last=*/false,
@@ -380,13 +417,16 @@ TEST_P(VisionModelsAndLoaderTest,
                                           /*base_seed=*/77, /*prefetch=*/true,
                                           /*equalize_ddp_shards=*/true);
   resumed_loader.SetEpoch(3);
-  resumed_loader.SetBatchCursor(3);
-  for (size_t idx = 3; idx < ref_batches.size(); ++idx) {
-    ASSERT_TRUE(resumed_loader.HasNext());
-    test::ExpectTensorFloatEqual(resumed_loader.NextBatch().images,
-                                 ref_batches[idx]);
+  for (size_t cursor = 0; cursor <= ref_batches.size(); ++cursor) {
+    resumed_loader.SetBatchCursor(cursor);
+    EXPECT_EQ(resumed_loader.BatchCursor(), cursor);
+    for (size_t idx = cursor; idx < ref_batches.size(); ++idx) {
+      ASSERT_TRUE(resumed_loader.HasNext());
+      test::ExpectTensorFloatEqual(resumed_loader.NextBatch().images,
+                                   ref_batches[idx]);
+    }
+    EXPECT_FALSE(resumed_loader.HasNext());
   }
-  EXPECT_FALSE(resumed_loader.HasNext());
 
   std::filesystem::remove_all(tmp_dir);
 }
@@ -662,6 +702,31 @@ TEST_P(VisionModelsAndLoaderTest,
   test::ExpectTensorNear(p_res, ReadFloatVector(p_ref), 1e-6f);
 }
 
+TEST_P(VisionModelsAndLoaderTest, RestoredScalerPreservesEveryGrowthPhase) {
+  for (int interval : {1, 2, 5}) {
+    for (int phase = 0; phase < interval; ++phase) {
+      for (float scale : {1.0f, 512.0f, 32768.5f}) {
+        vision::GradScaler scaler(true, 65536.0f, 2.0f, 0.5f, interval, 1.0f);
+        scaler.LoadState(scale, phase, 3);
+        auto p = std::make_shared<Tensor>(
+            std::vector<int64_t>{1}, DataType::kFLOAT32, GetDevice(), true);
+        p->Fill(1.0f);
+        optimizers::SGD optimizer({p}, 0.1f, 0.0f, 0.0f);
+        auto grad = std::make_shared<Tensor>(std::vector<int64_t>{1},
+                                             DataType::kFLOAT32, GetDevice());
+        grad->Fill(scale);
+        p->set_grad(grad);
+        ASSERT_TRUE(scaler.UnscaleAndStep(optimizer, GetDevice(), 1, nullptr));
+        EXPECT_EQ(scaler.growth_tracker(), (phase + 1) % interval);
+        EXPECT_EQ(scaler.skipped_steps(), 3);
+        EXPECT_FLOAT_EQ(scaler.scale(),
+                        phase + 1 == interval ? 2 * scale : scale);
+        EXPECT_NEAR(ReadFloatVector(p)[0], 0.9f, 1e-6f);
+      }
+    }
+  }
+}
+
 TEST_P(VisionModelsAndLoaderTest, GradScalerMultiTensorBatchAcrossChunks) {
   // 40 parameters span multiple 32-tensor CUDA chunks; test both finite batch
   // unscale+step and non-finite detection inside the second chunk (index 37).
@@ -749,6 +814,27 @@ TEST_P(VisionModelsAndLoaderTest, AccumulateClassificationStatsMatchesRef) {
 
 TEST_P(VisionModelsAndLoaderTest,
        PooledBatchNormMomentMergeMatchesExactCombinedDistribution) {
+  // Compare the pooled statistic with the population variance of raw samples.
+  for (const int world : {2, 3, 8}) {
+    for (const float shift : {-512.0f, 0.0f, 4096.0f}) {
+      const float center = shift + world - 1;
+      float sum = 0.0f;
+      float squares = 0.0f;
+      for (int rank = 0; rank < world; ++rank) {
+        const float mean = shift + 2 * rank;
+        const float variance = 1.0f;
+        float contribution = 0.0f;
+        vision::AccumulatePooledVarianceContribution(&mean, &center, &variance,
+                                                     &contribution, 1);
+        sum += contribution;
+        for (const float value : {mean - 1, mean + 1}) {
+          squares += (value - center) * (value - center);
+        }
+      }
+      EXPECT_FLOAT_EQ(sum / world, squares / (2 * world));
+    }
+  }
+
   constexpr size_t kChannels = 4;
   const std::array<float, kChannels> rank0_mean = {4.0f, -2.0f, 10000.0f, 5.0f};
   const std::array<float, kChannels> rank1_mean = {14.0f, 6.0f, 10002.0f, 5.0f};
@@ -816,6 +902,53 @@ TEST_P(VisionModelsAndLoaderTest,
   const auto w2 = ReadFloatVector(sd.at("layer1.0.conv2.weight"));
   ASSERT_EQ(w1.size(), w2.size());
   EXPECT_NE(w1, w2);
+}
+
+TEST_P(VisionModelsAndLoaderTest, EarlyStopKeepsFullCosineSchedule) {
+  vision::Cifar10Config cfg;
+  cfg.lr_decay_style = "cosine";
+  cfg.num_epoch = 20;
+  cfg.max_steps = 100;
+  const auto plan = vision::MakeSchedulerConfig(cfg, 391);
+  EXPECT_EQ(plan.lr_decay_iters, 7820);
+  cfg.max_steps = 0;
+  EXPECT_EQ(vision::MakeSchedulerConfig(cfg, 391).lr_decay_iters,
+            plan.lr_decay_iters);
+  cfg.num_epoch = 0;
+  EXPECT_EQ(vision::MakeSchedulerConfig(cfg, 391).lr_decay_iters, 1);
+}
+
+TEST_P(VisionModelsAndLoaderTest, MidEpochRestoresEachRanksLocalBuffers) {
+  const std::string suffix = GetDevice().IsCPU() ? "cpu" : "cuda";
+  const auto root = std::filesystem::temp_directory_path() /
+                    ("test_cifar10_rank_buffers_" + suffix);
+  std::filesystem::remove_all(root);
+  auto bn = std::make_shared<nn::BatchNorm2d>(1, 1e-5f, 0.1f, true, true,
+                                              GetDevice());
+  for (int rank = 0; rank < 2; ++rank) {
+    bn->buffer("running_mean")->Fill(rank == 0 ? -0.1f : 0.1f);
+    bn->buffer("running_var")->Fill(1.0f);
+    bn->buffer("num_batches_tracked")->Fill(int64_t{7});
+    vision::SaveRankBuffers(root, *bn, rank);
+  }
+  for (int rank = 0; rank < 2; ++rank) {
+    bn->buffer("running_mean")->Fill(0.0f);
+    bn->buffer("running_var")->Fill(1.01f);
+    bn->buffer("num_batches_tracked")->Fill(int64_t{0});
+    vision::LoadRankBuffers(root, *bn, rank);
+    EXPECT_FLOAT_EQ(ReadFloatVector(bn->buffer("running_mean"))[0],
+                    rank == 0 ? -0.1f : 0.1f);
+    EXPECT_FLOAT_EQ(ReadFloatVector(bn->buffer("running_var"))[0], 1.0f);
+    EXPECT_EQ(ReadInt64Scalar(bn->buffer("num_batches_tracked")), 7);
+  }
+  if (GetDevice().IsCPU()) {
+    EXPECT_DEATH(vision::LoadRankBuffers(root, *bn, 2), "Missing rank buffers");
+    const auto path = root / "buffers_dp_000000.bin";
+    std::filesystem::resize_file(path, std::filesystem::file_size(path) - 1);
+    EXPECT_DEATH(vision::LoadRankBuffers(root, *bn, 0),
+                 "Truncated tensor data");
+  }
+  std::filesystem::remove_all(root);
 }
 
 TEST_P(VisionModelsAndLoaderTest,

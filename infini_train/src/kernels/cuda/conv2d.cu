@@ -21,6 +21,11 @@
 
 #include "infini_train/src/core/runtime/cuda/cuda_dispatch.h"
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
+#ifdef USE_CUDNN_VISION
+#include "infini_train/include/common/cuda/common_cuda.h"
+
+#include "infini_train/src/core/runtime/cuda/vision_cudnn.h"
+#endif
 #include "infini_train/src/kernels/common/gemm.h"
 
 namespace infini_train::kernels::cuda {
@@ -88,6 +93,66 @@ int Log2IfPowerOfTwo(int64_t v) {
     ++shift;
   }
   return shift;
+}
+
+bool AllowBwdWeightSplitK() {
+  static const bool enabled = []() {
+    const char *env = std::getenv("INFINI_CONV2D_BWDW_SPLITK");
+    if (env != nullptr &&
+        (std::strcmp(env, "0") == 0 || std::strcmp(env, "false") == 0 ||
+         std::strcmp(env, "OFF") == 0)) {
+      return false;
+    }
+    return true;
+  }();
+  return enabled;
+}
+
+int ChooseBwdWeightSplitK(int64_t m, int64_t n, int64_t k, int64_t base_batches,
+                          int64_t max_partial_bytes, int64_t min_k_slice,
+                          int64_t elem_bytes) {
+  if (!AllowBwdWeightSplitK() || m <= 0 || n <= 0 || k < min_k_slice * 2) {
+    return 1;
+  }
+  const int64_t tiles_m = (m + 63) / 64;
+  const int64_t tiles_n = (n + 63) / 64;
+  const int64_t cur_blocks = base_batches * tiles_m * tiles_n;
+  constexpr int64_t kTargetBlocks = 256;
+  if (cur_blocks >= kTargetBlocks) {
+    return 1;
+  }
+  const int64_t bytes_per_slice = base_batches * m * n * elem_bytes;
+  if (bytes_per_slice <= 0 || bytes_per_slice * 2 > max_partial_bytes) {
+    return 1;
+  }
+  const int64_t max_splits = std::min<int64_t>({
+      (kTargetBlocks + cur_blocks - 1) / cur_blocks,
+      k / min_k_slice,
+      max_partial_bytes / bytes_per_slice,
+      64,
+  });
+  int split = 1;
+  for (int s = 2; s <= static_cast<int>(max_splits); s <<= 1) {
+    if (k % s == 0) {
+      split = s;
+    }
+  }
+  return split;
+}
+
+__global__ void ReduceSplitKFloatKernel(const float *__restrict__ partial,
+                                        float *__restrict__ output,
+                                        int64_t elems, int split_k) {
+  const int64_t idx =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= elems) {
+    return;
+  }
+  float acc = 0.0f;
+  for (int s = 0; s < split_k; ++s) {
+    acc += partial[static_cast<int64_t>(s) * elems + idx];
+  }
+  output[idx] = acc;
 }
 
 int64_t ComputeBatchChunkSize(int64_t n, int64_t elems_per_sample,
@@ -711,7 +776,8 @@ template <typename T>
 __global__ void WinogradF2x3InputTransformKernel(
     const T *__restrict__ input, T *__restrict__ v_buf, int64_t b, int64_t c,
     int64_t h, int64_t w, int64_t tiles_h, int64_t tiles_w, int tiles_w_log2,
-    int tiles_hw_log2, int p_total_log2) {
+    int tiles_hw_log2, int p_total_log2, int split_k = 1,
+    int k_slice_log2 = -1) {
   const int64_t tiles_hw = tiles_h * tiles_w;
   const int64_t p_total = b * tiles_hw;
   const int64_t total = c * p_total;
@@ -789,13 +855,28 @@ __global__ void WinogradF2x3InputTransformKernel(
     v[i][3] = t[i][1] - t[i][3];
   }
 
-  const int64_t plane_stride = total;
+  int64_t dst_base = idx;
+  int64_t plane_stride = total;
+  if (split_k > 1) {
+    const int64_t k_slice = p_total / split_k;
+    int64_t split_id = 0;
+    int64_t local_t = 0;
+    if (k_slice_log2 >= 0) {
+      split_id = tile_idx >> k_slice_log2;
+      local_t = tile_idx & ((int64_t{1} << k_slice_log2) - 1);
+    } else {
+      split_id = tile_idx / k_slice;
+      local_t = tile_idx - split_id * k_slice;
+    }
+    plane_stride = c * k_slice;
+    dst_base = split_id * 16 * plane_stride + ch * k_slice + local_t;
+  }
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
       const int p = i * 4 + j;
-      v_buf[static_cast<int64_t>(p) * plane_stride + idx] =
+      v_buf[dst_base + static_cast<int64_t>(p) * plane_stride] =
           common::cuda::Cast<T>(v[i][j]);
     }
   }
@@ -898,7 +979,8 @@ template <typename T>
 __global__ void WinogradF2x3GradOutputTransformKernel(
     const T *__restrict__ grad_output, T *__restrict__ e_buf, int64_t b,
     int64_t out_c, int64_t h, int64_t w, int64_t tiles_h, int64_t tiles_w,
-    int tiles_w_log2, int tiles_hw_log2, int p_total_log2) {
+    int tiles_w_log2, int tiles_hw_log2, int p_total_log2, int split_k = 1,
+    int k_slice_log2 = -1) {
   const int64_t tiles_hw = tiles_h * tiles_w;
   const int64_t p_total = b * tiles_hw;
   const int64_t total = out_c * p_total;
@@ -977,23 +1059,38 @@ __global__ void WinogradF2x3GradOutputTransformKernel(
     e[i][3] = -t[i][1];
   }
 
-  const int64_t plane_stride = total;
+  int64_t dst_base = idx;
+  int64_t plane_stride = total;
+  if (split_k > 1) {
+    const int64_t k_slice = p_total / split_k;
+    int64_t split_id = 0;
+    int64_t local_t = 0;
+    if (k_slice_log2 >= 0) {
+      split_id = tile_idx >> k_slice_log2;
+      local_t = tile_idx & ((int64_t{1} << k_slice_log2) - 1);
+    } else {
+      split_id = tile_idx / k_slice;
+      local_t = tile_idx - split_id * k_slice;
+    }
+    plane_stride = out_c * k_slice;
+    dst_base = split_id * 16 * plane_stride + oc * k_slice + local_t;
+  }
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
       const int p = i * 4 + j;
-      e_buf[static_cast<int64_t>(p) * plane_stride + idx] =
+      e_buf[dst_base + static_cast<int64_t>(p) * plane_stride] =
           common::cuda::Cast<T>(e[i][j]);
     }
   }
 }
 
-// Inverse grad-weight transform dW = G^T * M_dw * G.
-// Maps M_dw[16, C_out, C_in] (FP32) -> dW[C_out, C_in, 3, 3] (FP32).
+// Inverse grad-weight transform dW = G^T * M_dw * G (with optional split-K
+// reduction across [split_k, 16, C_out, C_in] partials).
 __global__ void WinogradF2x3GradWeightTransformKernel(
     const float *__restrict__ m_dw, float *__restrict__ grad_weight,
-    int64_t out_c, int64_t in_c) {
+    int64_t out_c, int64_t in_c, int split_k = 1) {
   const int64_t total = out_c * in_c;
   const int64_t idx =
       static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -1006,7 +1103,12 @@ __global__ void WinogradF2x3GradWeightTransformKernel(
   for (int i = 0; i < 4; ++i) {
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-      m[i][j] = m_dw[static_cast<int64_t>(i * 4 + j) * total + idx];
+      const int p = i * 4 + j;
+      float acc = 0.0f;
+      for (int s = 0; s < split_k; ++s) {
+        acc += m_dw[(static_cast<int64_t>(s) * 16 + p) * total + idx];
+      }
+      m[i][j] = acc;
     }
   }
 
@@ -1215,15 +1317,16 @@ __global__ void Depthwise3x3S1BackwardInputTiledKernel(
   const int sy0 = static_cast<int>(threadIdx.y);
   const int sx0 = static_cast<int>(threadIdx.x);
   float acc = 0.0f;
-  acc = fmaf(smem_dy[sy0 + 0][sx0 + 0], smem_w[0], acc);
-  acc = fmaf(smem_dy[sy0 + 0][sx0 + 1], smem_w[1], acc);
-  acc = fmaf(smem_dy[sy0 + 0][sx0 + 2], smem_w[2], acc);
-  acc = fmaf(smem_dy[sy0 + 1][sx0 + 0], smem_w[3], acc);
-  acc = fmaf(smem_dy[sy0 + 1][sx0 + 1], smem_w[4], acc);
-  acc = fmaf(smem_dy[sy0 + 1][sx0 + 2], smem_w[5], acc);
-  acc = fmaf(smem_dy[sy0 + 2][sx0 + 0], smem_w[6], acc);
-  acc = fmaf(smem_dy[sy0 + 2][sx0 + 1], smem_w[7], acc);
+  // Accumulate in filter order, despite the rotated input traversal.
   acc = fmaf(smem_dy[sy0 + 2][sx0 + 2], smem_w[8], acc);
+  acc = fmaf(smem_dy[sy0 + 2][sx0 + 1], smem_w[7], acc);
+  acc = fmaf(smem_dy[sy0 + 2][sx0 + 0], smem_w[6], acc);
+  acc = fmaf(smem_dy[sy0 + 1][sx0 + 2], smem_w[5], acc);
+  acc = fmaf(smem_dy[sy0 + 1][sx0 + 1], smem_w[4], acc);
+  acc = fmaf(smem_dy[sy0 + 1][sx0 + 0], smem_w[3], acc);
+  acc = fmaf(smem_dy[sy0 + 0][sx0 + 2], smem_w[2], acc);
+  acc = fmaf(smem_dy[sy0 + 0][sx0 + 1], smem_w[1], acc);
+  acc = fmaf(smem_dy[sy0 + 0][sx0 + 0], smem_w[0], acc);
 
   grad_input[(plane * h + ih) * w + iw] = common::cuda::Cast<T>(acc);
 }
@@ -1280,15 +1383,16 @@ __global__ void Depthwise3x3S1BackwardInputSmallTiledKernel(
   }
 
   float acc = 0.0f;
-  acc = fmaf(smem_dy[p_local][ih + 0][iw + 0], smem_w[p_local][0], acc);
-  acc = fmaf(smem_dy[p_local][ih + 0][iw + 1], smem_w[p_local][1], acc);
-  acc = fmaf(smem_dy[p_local][ih + 0][iw + 2], smem_w[p_local][2], acc);
-  acc = fmaf(smem_dy[p_local][ih + 1][iw + 0], smem_w[p_local][3], acc);
-  acc = fmaf(smem_dy[p_local][ih + 1][iw + 1], smem_w[p_local][4], acc);
-  acc = fmaf(smem_dy[p_local][ih + 1][iw + 2], smem_w[p_local][5], acc);
-  acc = fmaf(smem_dy[p_local][ih + 2][iw + 0], smem_w[p_local][6], acc);
-  acc = fmaf(smem_dy[p_local][ih + 2][iw + 1], smem_w[p_local][7], acc);
+  // Accumulate in filter order, despite the rotated input traversal.
   acc = fmaf(smem_dy[p_local][ih + 2][iw + 2], smem_w[p_local][8], acc);
+  acc = fmaf(smem_dy[p_local][ih + 2][iw + 1], smem_w[p_local][7], acc);
+  acc = fmaf(smem_dy[p_local][ih + 2][iw + 0], smem_w[p_local][6], acc);
+  acc = fmaf(smem_dy[p_local][ih + 1][iw + 2], smem_w[p_local][5], acc);
+  acc = fmaf(smem_dy[p_local][ih + 1][iw + 1], smem_w[p_local][4], acc);
+  acc = fmaf(smem_dy[p_local][ih + 1][iw + 0], smem_w[p_local][3], acc);
+  acc = fmaf(smem_dy[p_local][ih + 0][iw + 2], smem_w[p_local][2], acc);
+  acc = fmaf(smem_dy[p_local][ih + 0][iw + 1], smem_w[p_local][1], acc);
+  acc = fmaf(smem_dy[p_local][ih + 0][iw + 0], smem_w[p_local][0], acc);
   grad_input[(plane * h + ih) * w + iw] = common::cuda::Cast<T>(acc);
 }
 
@@ -1364,10 +1468,11 @@ __global__ void Depthwise3x3S2BackwardInputTiledKernel(
       acc = fmaf(smem_dy[p_local][yh][xh], smem_w[p_local][7],
                  smem_dy[p_local][yh + 1][xh] * smem_w[p_local][1]);
     } else {
-      acc = fmaf(smem_dy[p_local][yh][xh], smem_w[p_local][8], acc);
-      acc = fmaf(smem_dy[p_local][yh][xh + 1], smem_w[p_local][6], acc);
-      acc = fmaf(smem_dy[p_local][yh + 1][xh], smem_w[p_local][2], acc);
+      // Accumulate in filter order, despite the rotated input traversal.
       acc = fmaf(smem_dy[p_local][yh + 1][xh + 1], smem_w[p_local][0], acc);
+      acc = fmaf(smem_dy[p_local][yh + 1][xh], smem_w[p_local][2], acc);
+      acc = fmaf(smem_dy[p_local][yh][xh + 1], smem_w[p_local][6], acc);
+      acc = fmaf(smem_dy[p_local][yh][xh], smem_w[p_local][8], acc);
     }
   }
   grad_input[(plane * in_h + ih) * in_w + iw] = common::cuda::Cast<T>(acc);
@@ -1672,6 +1777,52 @@ __global__ void DepthwiseConv2dBackwardInputKernel(
   grad_input[idx] = common::cuda::Cast<T>(acc);
 }
 
+#ifdef USE_CUDNN_VISION
+// Keep one spatial reduction per image warp before combining batch partials.
+// This order is independent of the spatial tile and needs no atomic updates.
+__global__ void Depthwise3x3WeightByImageKernel(const float *input,
+                                                const float *dy, float *dw,
+                                                int64_t n, int64_t c, int64_t h,
+                                                int64_t w, int64_t oh,
+                                                int64_t ow, int stride) {
+  __shared__ float partial[8];
+  const int lane = threadIdx.x % 32;
+  const int warp = threadIdx.x / 32;
+  const int warps = blockDim.x / 32;
+  const int ch = blockIdx.x / 9;
+  const int r = blockIdx.x % 9 / 3;
+  const int s = blockIdx.x % 3;
+  float sum = 0.0f;
+  for (int64_t i = warp; i < n; i += warps) {
+    const int64_t plane = i * c + ch;
+    for (int64_t pos = lane; pos < oh * ow; pos += 32) {
+      const int64_t y = pos / ow * stride + r - 1;
+      const int64_t x = pos % ow * stride + s - 1;
+      if (y >= 0 && y < h && x >= 0 && x < w) {
+        sum = fmaf(input[(plane * h + y) * w + x], dy[plane * oh * ow + pos],
+                   sum);
+      }
+    }
+  }
+  for (int delta = 16; delta > 0; delta /= 2) {
+    sum += __shfl_down_sync(0xffffffff, sum, delta);
+  }
+  if (lane == 0) {
+    partial[warp] = sum;
+  }
+  __syncthreads();
+  if (warp == 0) {
+    sum = lane < warps ? partial[lane] : 0.0f;
+    for (int delta = 4; delta > 0; delta /= 2) {
+      sum += __shfl_down_sync(0xffffffff, sum, delta);
+    }
+    if (lane == 0) {
+      dw[blockIdx.x] = sum;
+    }
+  }
+}
+#endif
+
 // Atomic-Free Depthwise Conv2d BackwardWeight Kernel (BlockReduce + bit-shift).
 template <int kBlockSize, typename TIn, typename TOut>
 __global__ void DepthwiseConv2dBackwardWeightKernel(
@@ -1796,6 +1947,14 @@ std::shared_ptr<Tensor> Conv2dForward(const std::shared_ptr<Tensor> &input,
           ->cuda_stream();
 
   const Conv2dAlgo algo = GetConv2dAlgo();
+#ifdef USE_CUDNN_VISION
+  if (algo == Conv2dAlgo::kAuto && groups == 1 && !bias && in_c > 1 &&
+      core::cuda::TryCudnnConv(core::cuda::ConvPass::kForward, cuda_stream,
+                               *input, *weight, *output, stride_h, stride_w,
+                               padding_h, padding_w)) {
+    return output;
+  }
+#endif
   const int out_w_log2 = Log2IfPowerOfTwo(out_w);
   const int out_hw_log2 = Log2IfPowerOfTwo(out_hw);
   const int out_c_log2 = Log2IfPowerOfTwo(out_c);
@@ -2379,6 +2538,14 @@ std::shared_ptr<Tensor> Conv2dBackwardInput(
   const int in_h_log2 = Log2IfPowerOfTwo(in_h);
   const int in_w_log2 = Log2IfPowerOfTwo(in_w);
 
+#ifdef USE_CUDNN_VISION
+  if (algo == Conv2dAlgo::kAuto && groups == 1 && in_c > 1 &&
+      core::cuda::TryCudnnConv(core::cuda::ConvPass::kInputGrad, cuda_stream,
+                               *grad_input, *weight, *grad_out_promoted,
+                               stride_h, stride_w, padding_h, padding_w)) {
+    return grad_input;
+  }
+#endif
   // Path B: direct atomic-free depthwise backward input.
   if (groups == in_c && out_c == in_c) {
     const bool can_tiled_dw3x3_s1 =
@@ -2948,6 +3115,14 @@ std::shared_ptr<Tensor> Conv2dBackwardWeight(
   const int out_c_log2 = Log2IfPowerOfTwo(out_c);
   const int in_c_log2 = Log2IfPowerOfTwo(in_c);
 
+#ifdef USE_CUDNN_VISION
+  if (algo == Conv2dAlgo::kAuto && groups == 1 && in_c > 1 &&
+      core::cuda::TryCudnnConv(core::cuda::ConvPass::kWeightGrad, cuda_stream,
+                               *input, *grad_weight, *grad_out_promoted,
+                               stride_h, stride_w, padding_h, padding_w)) {
+    return grad_weight;
+  }
+#endif
   // Path B: dedicated depthwise backward weight (fused halo-tiled for 3x3 s1/2
   // with 9x DRAM reduction, general BlockReduce fallback otherwise).
   if (groups == in_c && out_c == in_c) {
@@ -2957,6 +3132,18 @@ std::shared_ptr<Tensor> Conv2dBackwardWeight(
          stride_h == stride_w && (stride_h == 1 || stride_h == 2) &&
          output_dtype == DataType::kFLOAT32);
     if (can_tiled_dw3x3) {
+#ifdef USE_CUDNN_VISION
+      if (algo == Conv2dAlgo::kAuto && compute_dtype == DataType::kFLOAT32) {
+        Depthwise3x3WeightByImageKernel<<<
+            in_c * 9, 32 * std::min<int64_t>(n, 8), 0, cuda_stream>>>(
+            static_cast<const float *>(input->DataPtr()),
+            static_cast<const float *>(grad_out_promoted->DataPtr()),
+            static_cast<float *>(grad_weight->DataPtr()), n, in_c, in_h, in_w,
+            out_h, out_w, stride_h);
+        CUDA_CHECK(cudaGetLastError());
+        return grad_weight;
+      }
+#endif
       int num_splits = 1;
       if (out_c < 2048 && n > 1) {
         num_splits = static_cast<int>(
@@ -3091,18 +3278,26 @@ std::shared_ptr<Tensor> Conv2dBackwardWeight(
                         out_c >= 16 && n * tiles_hw >= 64));
 
   // Path W: Winograd F(2x2, 3x3) BackwardWeight (eliminates 9x Im2Col + 2.25x
-  // fewer GEMM FLOPs).
+  // fewer GEMM FLOPs + Split-K batched GEMM to saturate wide GPUs when C_in /
+  // C_out are small and K = cur_n * tiles_hw is large).
   if (use_winograd) {
     const int64_t chunk_n =
         ComputeBatchChunkSize(n, 16 * (in_c + out_c) * tiles_hw, compute_dtype);
+    const int64_t first_n = std::min(chunk_n, n);
+    constexpr int64_t kMaxSplitKBytes = 8LL * 1024LL * 1024LL;
+    const int split_k = ChooseBwdWeightSplitK(
+        in_c, out_c, first_n * tiles_hw, /*base_batches=*/16, kMaxSplitKBytes,
+        /*min_k_slice=*/256, /*elem_bytes=*/sizeof(float));
+
     auto v_buf = std::make_shared<Tensor>(
         std::vector<int64_t>{16, in_c, chunk_n * tiles_hw}, compute_dtype,
         device);
     auto e_buf = std::make_shared<Tensor>(
         std::vector<int64_t>{16, out_c, chunk_n * tiles_hw}, compute_dtype,
         device);
-    auto m_dw = std::make_shared<Tensor>(std::vector<int64_t>{16, out_c, in_c},
-                                         DataType::kFLOAT32, device);
+    auto m_dw = std::make_shared<Tensor>(
+        std::vector<int64_t>{split_k * 16, out_c, in_c}, DataType::kFLOAT32,
+        device);
 
     const int tiles_w_log2 = Log2IfPowerOfTwo(tiles_w);
     const int tiles_hw_log2 = Log2IfPowerOfTwo(tiles_hw);
@@ -3110,6 +3305,9 @@ std::shared_ptr<Tensor> Conv2dBackwardWeight(
       const int64_t cur_n = std::min(chunk_n, n - n_start);
       const int64_t p_total = cur_n * tiles_hw;
       const int p_total_log2 = Log2IfPowerOfTwo(p_total);
+      const int cur_split_k = (p_total % split_k == 0) ? split_k : 1;
+      const int64_t k_slice = p_total / cur_split_k;
+      const int k_slice_log2 = Log2IfPowerOfTwo(k_slice);
       const void *x_chunk = x_bytes + n_start * x_sample_bytes;
       const void *dy_chunk = dy_bytes + n_start * dy_sample_bytes;
 
@@ -3125,12 +3323,14 @@ std::shared_ptr<Tensor> Conv2dBackwardWeight(
                                                cuda_stream>>>(
                 static_cast<const T *>(x_chunk),
                 static_cast<T *>(v_buf->DataPtr()), cur_n, in_c, in_h, in_w,
-                tiles_h, tiles_w, tiles_w_log2, tiles_hw_log2, p_total_log2);
+                tiles_h, tiles_w, tiles_w_log2, tiles_hw_log2, p_total_log2,
+                cur_split_k, k_slice_log2);
             WinogradF2x3GradOutputTransformKernel<<<e_blocks, kThreads, 0,
                                                     cuda_stream>>>(
                 static_cast<const T *>(dy_chunk),
                 static_cast<T *>(e_buf->DataPtr()), cur_n, out_c, out_h, out_w,
-                tiles_h, tiles_w, tiles_w_log2, tiles_hw_log2, p_total_log2);
+                tiles_h, tiles_w, tiles_w_log2, tiles_hw_log2, p_total_log2,
+                cur_split_k, k_slice_log2);
           },
           "CUDA WinogradTransform BackwardWeight");
 
@@ -3141,18 +3341,18 @@ std::shared_ptr<Tensor> Conv2dBackwardWeight(
               .trans_b = GemmTranspose::kNoTranspose,
               .m = static_cast<int>(in_c),
               .n = static_cast<int>(out_c),
-              .k = static_cast<int>(p_total),
+              .k = static_cast<int>(k_slice),
               .A = v_buf->DataPtr(),
-              .lda = static_cast<int>(p_total),
+              .lda = static_cast<int>(k_slice),
               .B = e_buf->DataPtr(),
-              .ldb = static_cast<int>(p_total),
+              .ldb = static_cast<int>(k_slice),
               .C = m_dw->DataPtr(),
               .ldc = static_cast<int>(in_c),
               .alpha = 1.0f,
               .beta = n_start == 0 ? 0.0f : 1.0f,
-              .batch_count = 16,
-              .stride_a = static_cast<long long>(in_c * p_total),
-              .stride_b = static_cast<long long>(out_c * p_total),
+              .batch_count = 16 * cur_split_k,
+              .stride_a = static_cast<long long>(in_c * k_slice),
+              .stride_b = static_cast<long long>(out_c * k_slice),
               .stride_c = static_cast<long long>(out_c * in_c),
               .input_dtype = compute_dtype,
               .output_dtype = DataType::kFLOAT32,
@@ -3164,15 +3364,36 @@ std::shared_ptr<Tensor> Conv2dBackwardWeight(
     WinogradF2x3GradWeightTransformKernel<<<dw_blocks, kThreads, 0,
                                             cuda_stream>>>(
         static_cast<const float *>(m_dw->DataPtr()),
-        static_cast<float *>(grad_weight->DataPtr()), out_c, in_c);
+        static_cast<float *>(grad_weight->DataPtr()), out_c, in_c, split_k);
     return grad_weight;
   }
 
   if (groups == 1) {
     // Pack chunk into [C_out, cur_n * out_hw] and [K, cur_n * out_hw] so each
-    // chunk runs a single large GEMM.
+    // chunk runs a single large GEMM (or Split-K strided-batched GEMM when
+    // M*N is small and K = cur_n * out_hw is huge).
     const int64_t chunk_n =
         ComputeBatchChunkSize(n, (k_per_g + out_c) * out_hw, compute_dtype);
+    const int64_t first_n = std::min(chunk_n, n);
+    constexpr int64_t kMaxSplitKBytes = 8LL * 1024LL * 1024LL;
+    // For single-GEMM (batch_count=1) packed layers, cuBLAS already applies
+    // internal split-K on medium shapes; only apply explicit strided-batched
+    // Split-K on ultra-skinny stem layers (e.g. 3x3 stem C_in=3 -> C_out=32/64
+    // with huge K >= 32768) where cuBLAS falls back to a 1-block gemmSN kernel.
+    const int split_k =
+        (output_dtype == DataType::kFLOAT32 && k_per_g * out_c <= 2048 &&
+         first_n * out_hw >= 32768)
+            ? ChooseBwdWeightSplitK(k_per_g, out_c, first_n * out_hw,
+                                    /*base_batches=*/1, kMaxSplitKBytes,
+                                    /*min_k_slice=*/512,
+                                    /*elem_bytes=*/sizeof(float))
+            : 1;
+    std::shared_ptr<Tensor> partial_dw =
+        split_k > 1 ? std::make_shared<Tensor>(
+                          std::vector<int64_t>{split_k, out_c * k_per_g},
+                          DataType::kFLOAT32, device)
+                    : nullptr;
+
     auto col_packed = (is_1x1_direct && chunk_n == 1)
                           ? nullptr
                           : std::make_shared<Tensor>(
@@ -3229,6 +3450,11 @@ std::shared_ptr<Tensor> Conv2dBackwardWeight(
         b_ptr = dy_packed->DataPtr();
       }
 
+      const int cur_split_k = (split_k > 1 && bs % split_k == 0) ? split_k : 1;
+      const int64_t k_slice = bs / cur_split_k;
+      void *c_ptr =
+          split_k > 1 ? partial_dw->DataPtr() : grad_weight->DataPtr();
+
       Dispatcher::Instance().Call<void>(
           {device.type(), "Gemm"}, device,
           GemmParams{
@@ -3236,19 +3462,33 @@ std::shared_ptr<Tensor> Conv2dBackwardWeight(
               .trans_b = GemmTranspose::kNoTranspose,
               .m = static_cast<int>(k_per_g),
               .n = static_cast<int>(out_c),
-              .k = static_cast<int>(bs),
+              .k = static_cast<int>(k_slice),
               .A = a_ptr,
               .lda = static_cast<int>(bs),
               .B = b_ptr,
               .ldb = static_cast<int>(bs),
-              .C = grad_weight->DataPtr(),
+              .C = c_ptr,
               .ldc = static_cast<int>(k_per_g),
               .alpha = 1.0f,
               .beta = n_start == 0 ? 0.0f : 1.0f,
-              .batch_count = 1,
+              .batch_count = cur_split_k,
+              .stride_a =
+                  cur_split_k > 1 ? static_cast<long long>(k_slice) : 0LL,
+              .stride_b =
+                  cur_split_k > 1 ? static_cast<long long>(k_slice) : 0LL,
+              .stride_c = cur_split_k > 1
+                              ? static_cast<long long>(out_c * k_per_g)
+                              : 0LL,
               .input_dtype = compute_dtype,
               .output_dtype = output_dtype,
           });
+    }
+    if (split_k > 1) {
+      const int64_t elems = out_c * k_per_g;
+      const int r_blocks = static_cast<int>((elems + kThreads - 1) / kThreads);
+      ReduceSplitKFloatKernel<<<r_blocks, kThreads, 0, cuda_stream>>>(
+          static_cast<const float *>(partial_dw->DataPtr()),
+          static_cast<float *>(grad_weight->DataPtr()), elems, split_k);
     }
     return grad_weight;
   }

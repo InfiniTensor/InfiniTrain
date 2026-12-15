@@ -1,10 +1,15 @@
 #include "example/cifar10/eval_and_align.h"
 
+#ifdef __linux__
+#include <sys/resource.h>
+#endif
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <format>
@@ -12,6 +17,7 @@
 #include <initializer_list>
 #include <memory>
 #include <optional>
+#include <random>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -24,6 +30,7 @@
 #include "infini_train/include/autocast.h"
 #include "infini_train/include/autograd/grad_mode.h"
 #include "infini_train/include/checkpoint/checkpoint.h"
+#include "infini_train/include/common/hook.h"
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
@@ -421,6 +428,37 @@ void RunAlignMode(const Cifar10Config &cfg, Device device) {
       model->NamedParameters(), static_cast<float>(cfg.lr),
       static_cast<float>(cfg.momentum), static_cast<float>(cfg.weight_decay));
 
+  // A fused BN emits the activation output. Residual ReLUs run separately.
+  std::vector<std::shared_ptr<HookHandle>> trace_hooks;
+  if (cfg.trace_activations || cfg.trace_bn_inputs) {
+    for (const auto &[name, module] : model->NamedModules()) {
+      const bool bn = module->type() == nn::BatchNorm2d::kType;
+      const bool save_input = bn && cfg.trace_bn_inputs;
+      const bool save_output =
+          cfg.trace_activations && (bn || module->type() == nn::ReLU::kType ||
+                                    module->type() == nn::ReLU6::kType);
+      if (!save_input && !save_output) {
+        continue;
+      }
+      trace_hooks.push_back(module->RegisterForwardPostHook(
+          [name, device, save_input, save_output, &actual_step0](
+              nn::Module *, const auto &inputs, const auto &outputs) {
+            if (save_input) {
+              CHECK(actual_step0
+                        .emplace("bn_input." + name,
+                                 CloneToHost(inputs.at(0), device))
+                        .second);
+            }
+            if (save_output) {
+              CHECK(actual_step0
+                        .emplace("trace." + name,
+                                 CloneToHost(outputs.at(0), device))
+                        .second);
+            }
+          }));
+    }
+  }
+
   std::vector<float> step_losses;
   for (int step = 0; step < cfg.align_steps; ++step) {
     const std::string x_key = "step_" + std::to_string(step) + ".input";
@@ -434,6 +472,10 @@ void RunAlignMode(const Cifar10Config &cfg, Device device) {
 
     optimizer.ZeroGrad();
     auto logits = (*model)({x})[0];
+    for (const auto &hook : trace_hooks) {
+      hook->Remove();
+    }
+    trace_hooks.clear();
     auto loss = loss_fn({logits, y})[0];
     loss->Backward();
 
@@ -757,6 +799,12 @@ void RunBenchMode(const Cifar10Config &cfg, const nn::parallel::Rank &rank,
   auto *impl = core::GetDeviceGuardImpl(device.type());
   auto raw_model =
       CreateVisionModel(cfg.model, Cifar10Dataset::kNumClasses, device);
+  const std::filesystem::path bench_ref(cfg.bench_ref_dir);
+  if (!bench_ref.empty()) {
+    CHECK_EQ(ddp_world_size, 1) << "Shared benchmark inputs require one rank";
+    raw_model->LoadStateDict(
+        Checkpoint::LoadStateDictFile(bench_ref / "init_weights.bin"));
+  }
   if (ddp_world_size > 1) {
     BroadcastInitialModelFromRank0(raw_model, ddp_rank, ddp_pg, device);
   }
@@ -778,14 +826,51 @@ void RunBenchMode(const Cifar10Config &cfg, const nn::parallel::Rank &rank,
   nn::CrossEntropyLoss loss_fn;
   loss_fn.To(device);
 
-  auto x = std::make_shared<Tensor>(
+  auto x_host = std::make_shared<Tensor>(
       std::vector<int64_t>{cfg.batch_size, 3, cfg.image_size, cfg.image_size},
-      DataType::kFLOAT32, device);
-  x->Fill(0.25f);
-  auto y = std::make_shared<Tensor>(std::vector<int64_t>{cfg.batch_size},
-                                    DataType::kINT64, device);
-  y->Fill(static_cast<int64_t>(1));
+      DataType::kFLOAT32, Device());
+  auto y_host = std::make_shared<Tensor>(std::vector<int64_t>{cfg.batch_size},
+                                         DataType::kINT64, Device());
+  const std::string input_mode =
+      cfg.bench_input_mode.empty() ? "constant" : cfg.bench_input_mode;
+  if (!bench_ref.empty()) {
+    const auto inputs = Checkpoint::LoadStateDictFile(bench_ref / "inputs.bin");
+    CHECK(inputs.contains("step_0.input") && inputs.contains("step_0.target"));
+    const auto &images = inputs.at("step_0.input");
+    const auto &labels = inputs.at("step_0.target");
+    CHECK(images->Dims() == x_host->Dims() &&
+          images->Dtype() == DataType::kFLOAT32);
+    CHECK(labels->Dims() == y_host->Dims() &&
+          labels->Dtype() == DataType::kINT64);
+    const auto *targets = static_cast<const int64_t *>(labels->DataPtr());
+    for (int32_t i = 0; i < cfg.batch_size; ++i) {
+      CHECK_GE(targets[i], 0);
+      CHECK_LT(targets[i], Cifar10Dataset::kNumClasses);
+    }
+    x_host = images;
+    y_host = labels;
+  } else if (input_mode == "random") {
+    std::mt19937 gen(static_cast<uint32_t>(cfg.seed + 1000));
+    std::normal_distribution<float> x_dist(0.0f, 1.0f);
+    std::uniform_int_distribution<int64_t> y_dist(
+        0, Cifar10Dataset::kNumClasses - 1);
+    float *x_ptr = static_cast<float *>(x_host->DataPtr());
+    const size_t x_numel = x_host->NumElements();
+    for (size_t i = 0; i < x_numel; ++i) {
+      x_ptr[i] = x_dist(gen);
+    }
+    int64_t *y_ptr = static_cast<int64_t *>(y_host->DataPtr());
+    for (int32_t i = 0; i < cfg.batch_size; ++i) {
+      y_ptr[i] = y_dist(gen);
+    }
+  } else {
+    x_host->Fill(0.25f);
+    y_host->Fill(static_cast<int64_t>(1));
+  }
+  auto x = std::make_shared<Tensor>(x_host->To(device));
+  auto y = std::make_shared<Tensor>(y_host->To(device));
 
+  std::shared_ptr<Tensor> last_loss;
   auto run_step = [&]() {
     optimizer->ZeroGrad();
     std::shared_ptr<Tensor> loss;
@@ -797,6 +882,7 @@ void RunBenchMode(const Cifar10Config &cfg, const nn::parallel::Rank &rank,
       auto logits = (*model)({x})[0];
       loss = loss_fn({logits, y})[0];
     }
+    last_loss = loss;
     scaler.ScaleAndBackward(loss);
     if (ddp_world_size > 1) {
       nn::parallel::FinalizeModelGrads({model});
@@ -809,8 +895,9 @@ void RunBenchMode(const Cifar10Config &cfg, const nn::parallel::Rank &rank,
   }
   impl->SynchronizeDevice(device);
   impl->ResetMemPoolHighWatermarks(device);
+  const int64_t skipped_before = scaler.skipped_steps();
 
-  const auto start = std::chrono::high_resolution_clock::now();
+  const auto start = std::chrono::steady_clock::now();
   for (int i = 0; i < cfg.bench_steps; ++i) {
 #ifdef PROFILE_MODE
     Profiler::Instance().SetTag("BenchStep_" + std::to_string(i));
@@ -818,7 +905,19 @@ void RunBenchMode(const Cifar10Config &cfg, const nn::parallel::Rank &rank,
     run_step();
   }
   impl->SynchronizeDevice(device);
-  const auto end = std::chrono::high_resolution_clock::now();
+  const auto end = std::chrono::steady_clock::now();
+
+  const int64_t skipped_steps = scaler.skipped_steps() - skipped_before;
+  const int64_t updated_steps =
+      static_cast<int64_t>(cfg.bench_steps) - skipped_steps;
+  const float last_loss_val =
+      last_loss != nullptr ? ReadScalarFloat(last_loss, device) : 0.0f;
+  const bool finite_ok = std::isfinite(last_loss_val);
+  const char *tf32_env = std::getenv("INFINI_ALLOW_TF32");
+  const bool allow_tf32 =
+      !device.IsCPU() && tf32_env != nullptr &&
+      (std::strcmp(tf32_env, "1") == 0 || std::strcmp(tf32_env, "true") == 0 ||
+       std::strcmp(tf32_env, "ON") == 0);
 
   const double elapsed_ms =
       std::chrono::duration<double, std::milli>(end - start).count();
@@ -826,26 +925,53 @@ void RunBenchMode(const Cifar10Config &cfg, const nn::parallel::Rank &rank,
   const double global_bs =
       static_cast<double>(cfg.batch_size) * static_cast<double>(ddp_world_size);
   const double images_per_sec = global_bs / (ms_per_step / 1000.0);
-  const auto [peak_used_mb, peak_reserved_mb] = impl->GetMemPoolPeakMB(device);
+  auto [peak_used_mb, peak_reserved_mb] = impl->GetMemPoolPeakMB(device);
+  const char *memory_scope = device.IsCPU() ? "cpu_untracked" : "device_pool";
+#ifdef __linux__
+  if (device.IsCPU()) {
+    struct rusage usage {};
+    if (getrusage(RUSAGE_SELF, &usage) == 0) {
+      peak_used_mb = usage.ru_maxrss / 1024;
+      memory_scope = "process_peak_rss";
+    }
+  }
+#endif
 
   if (rank.IsMainRank()) {
     LOG(ERROR) << std::format(
-        "[BENCH] model={} device={} dtype={} bs={}x{} img={} | {:.2f} ms/step "
+        "[BENCH] model={} device={} dtype={} bs={}x{} img={} tf32={} "
+        "scaler={} upd={}/{} skip={} | {:.2f} ms/step "
         "| {:.1f} img/s | peak used: {} MB | peak reserved: {} MB",
         cfg.model, cfg.device, cfg.dtype, cfg.batch_size, ddp_world_size,
-        cfg.image_size, ms_per_step, images_per_sec, peak_used_mb,
-        peak_reserved_mb);
+        cfg.image_size, allow_tf32 ? 1 : 0, scaler.enabled() ? 1 : 0,
+        updated_steps, cfg.bench_steps, skipped_steps, ms_per_step,
+        images_per_sec, peak_used_mb, peak_reserved_mb);
     AppendJsonLine(
         cfg.metrics_jsonl,
-        std::format("{{\"mode\":\"bench\",\"model\":\"{}\",\"device\":\"{}\","
+        std::format("{{\"framework\":\"infinitrain\",\"mode\":\"bench\","
+                    "\"model\":\"{}\",\"device\":\"{}\","
                     "\"dtype\":\"{}\",\"batch_size\":{},\"world_size\":{},"
-                    "\"image_size\":{},\"ms_per_step\":{:.4f},\"images_per_"
-                    "sec\":{:.2f},"
+                    "\"image_size\":{},\"warmup_steps\":{},\"bench_steps\":{},"
+                    "\"updated_steps\":{},\"skipped_steps\":{},"
+                    "\"grad_scaler\":{},\"grad_scale\":{:.1f},"
+                    "\"allow_tf32\":{},\"input_mode\":\"{}\",\"seed\":{},"
+                    "\"shared_bundle\":{},\"memory_scope\":\"{}\","
+                    "\"last_loss\":{},\"finite_ok\":{},\"ms_per_step\":{:.4f},"
+                    "\"images_per_sec\":{:.2f},"
                     "\"peak_used_mb\":{},\"peak_reserved_mb\":{}}}",
                     cfg.model, cfg.device, cfg.dtype, cfg.batch_size,
-                    ddp_world_size, cfg.image_size, ms_per_step, images_per_sec,
+                    ddp_world_size, cfg.image_size, cfg.warmup_steps,
+                    cfg.bench_steps, updated_steps, skipped_steps,
+                    scaler.enabled() ? "true" : "false",
+                    scaler.enabled() ? scaler.scale() : 1.0f,
+                    allow_tf32 ? "true" : "false", input_mode, cfg.seed,
+                    bench_ref.empty() ? "false" : "true", memory_scope,
+                    finite_ok ? std::format("{:.9g}", last_loss_val) : "null",
+                    finite_ok ? "true" : "false", ms_per_step, images_per_sec,
                     peak_used_mb, peak_reserved_mb));
   }
+  CHECK(finite_ok) << "RunBenchMode detected non-finite loss: "
+                   << last_loss_val;
 }
 
 }  // namespace infini_train::vision

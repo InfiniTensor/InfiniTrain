@@ -8,6 +8,7 @@ runners can load them directly with zero custom parser duplication.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
 from typing import Any
@@ -23,11 +24,32 @@ from model_configs import (
 )
 
 
-def disable_tf32() -> None:
+def disable_tf32() -> tuple[bool, bool]:
     """Force strict FP32 math on NVIDIA Ampere/Hopper/Blackwell GPUs."""
     if torch.cuda.is_available():
         torch.backends.cuda.matmul.allow_tf32 = False
         torch.backends.cudnn.allow_tf32 = False
+        return (
+            bool(torch.backends.cuda.matmul.allow_tf32),
+            bool(torch.backends.cudnn.allow_tf32),
+        )
+    return False, False
+
+
+def compute_state_dict_sha256(state_dict: dict[str, torch.Tensor]) -> str:
+    """Compute a deterministic SHA-256 digest over tensor keys, shapes, dtypes, and bytes."""
+    h = hashlib.sha256()
+    for name in sorted(state_dict):
+        t = state_dict[name].detach().cpu().contiguous()
+        h.update(name.encode("utf-8"))
+        h.update(b"\x00")
+        h.update(str(t.dtype).encode("utf-8"))
+        h.update(str(tuple(t.shape)).encode("utf-8"))
+        if t.dtype == torch.bfloat16:
+            h.update(t.view(torch.uint16).numpy().tobytes())
+        else:
+            h.update(t.numpy().tobytes())
+    return h.hexdigest()
 
 
 def export_model_alignment(
@@ -42,9 +64,10 @@ def export_model_alignment(
     seed: int,
     output_dir: Path,
     config_path: Path | None = None,
+    dump_layer_trace: bool = False,
 ) -> dict[str, Any]:
-    """Run deterministic PyTorch reference steps and export CKPT artifacts."""
-    disable_tf32()
+    """Run seeded PyTorch reference steps and export CKPT artifacts."""
+    tf32_matmul, tf32_cudnn = disable_tf32()
     torch.manual_seed(seed)
     if device_str == "cuda":
         torch.cuda.manual_seed_all(seed)
@@ -59,6 +82,7 @@ def export_model_alignment(
 
     # 1. Export initial weights + buffers (including BN running stats)
     init_sd = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+    init_weights_sha256 = compute_state_dict_sha256(init_sd)
     save_infinitrain_state_dict(output_dir / "init_weights.bin", init_sd)
 
     # 2. Generate deterministic synthetic inputs for all steps
@@ -82,6 +106,7 @@ def export_model_alignment(
     for step_idx in range(num_steps):
         input_bundle[f"step_{step_idx}.input"] = inputs_list[step_idx]
         input_bundle[f"step_{step_idx}.target"] = targets_list[step_idx]
+    inputs_sha256 = compute_state_dict_sha256(input_bundle)
     save_infinitrain_state_dict(output_dir / "inputs.bin", input_bundle)
 
     # 3. Eval-mode forward reference on step 0 input (with initial BN stats)
@@ -101,15 +126,59 @@ def export_model_alignment(
 
     step_losses: list[float] = []
     ref_step0: dict[str, torch.Tensor] = {"eval_logits": eval_logits}
+    layer_trace: dict[str, torch.Tensor] = {}
 
     for step_idx in range(num_steps):
         x = inputs_list[step_idx].to(device)
         y = targets_list[step_idx].to(device)
 
+        trace_handles: list[Any] = []
+        trace_tensors: list[tuple[str, torch.Tensor]] = []
+        if dump_layer_trace and step_idx == 0:
+            traced_types = (
+                nn.Conv2d,
+                nn.BatchNorm2d,
+                nn.ReLU,
+                nn.ReLU6,
+                nn.AdaptiveAvgPool2d,
+                nn.Linear,
+            )
+            call_seq = [0]
+
+            for mod_name, mod in model.named_modules():
+                if not isinstance(mod, traced_types):
+                    continue
+
+                def _hook(
+                    _m: nn.Module,
+                    _inp: tuple[torch.Tensor, ...],
+                    out: torch.Tensor,
+                    name: str = mod_name,
+                ) -> None:
+                    seq = call_seq[0]
+                    call_seq[0] += 1
+                    tag = f"{seq:03d}.{name}"
+                    if isinstance(_m, (nn.ReLU, nn.ReLU6)):
+                        tag += f":{type(_m).__name__}"
+                    layer_trace[f"fwd.{tag}"] = out.detach().cpu().clone()
+                    if out.requires_grad:
+                        out.retain_grad()
+                        trace_tensors.append((tag, out))
+
+                trace_handles.append(mod.register_forward_hook(_hook))
+
         optimizer.zero_grad(set_to_none=True)
         logits = model(x)
         loss = criterion(logits, y)
         loss.backward()
+
+        for h in trace_handles:
+            h.remove()
+        if dump_layer_trace and step_idx == 0:
+            for tag, out_t in trace_tensors:
+                if out_t.grad is not None:
+                    layer_trace[f"bwd.{tag}"] = out_t.grad.detach().cpu().clone()
+            save_infinitrain_state_dict(output_dir / "ref_layer_trace.bin", layer_trace)
 
         step_losses.append(float(loss.detach().cpu().item()))
 
@@ -146,6 +215,13 @@ def export_model_alignment(
         "momentum": momentum,
         "weight_decay": weight_decay,
         "seed": seed,
+        "torch_version": torch.__version__,
+        "deterministic_algorithms": torch.are_deterministic_algorithms_enabled(),
+        "tf32_matmul_allowed": tf32_matmul,
+        "tf32_cudnn_allowed": tf32_cudnn,
+        "init_weights_sha256": init_weights_sha256,
+        "inputs_sha256": inputs_sha256,
+        "layer_trace_exported": bool(dump_layer_trace),
         "step_losses": step_losses,
         "state_dict_schema": describe_state_dict(model),
     }
@@ -406,17 +482,29 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--momentum", type=float, default=0.9)
     parser.add_argument("--weight-decay", type=float, default=5e-4)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--deterministic",
+        action="store_true",
+        help="Require deterministic PyTorch algorithms (CUDA needs CUBLAS_WORKSPACE_CONFIG=:4096:8)",
+    )
     parser.add_argument("--config", type=Path, default=None)
     parser.add_argument(
         "--output-dir",
         type=Path,
         default=Path("example/cifar10/weights/ref_resnet18_cpu_bs8"),
     )
+    parser.add_argument(
+        "--dump-layer-trace",
+        action="store_true",
+        help="Also export per-layer step-0 forward/backward trace to ref_layer_trace.bin.",
+    )
     return parser.parse_args()
 
 
 def main() -> None:
     args = parse_args()
+    if args.deterministic:
+        torch.use_deterministic_algorithms(True)
     if args.mode == "model":
         meta = export_model_alignment(
             model_name=args.model,
@@ -430,6 +518,7 @@ def main() -> None:
             seed=args.seed,
             output_dir=args.output_dir,
             config_path=args.config,
+            dump_layer_trace=args.dump_layer_trace,
         )
         print(
             f"Exported {meta['model']} ({meta['device']}, bs={meta['batch_size']}, "

@@ -20,6 +20,11 @@
 
 #include "infini_train/src/core/runtime/cuda/cuda_dispatch.h"
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
+#ifdef USE_CUDNN_VISION
+#include "infini_train/include/common/cuda/common_cuda.h"
+
+#include "infini_train/src/core/runtime/cuda/vision_cudnn.h"
+#endif
 
 namespace infini_train::kernels::cuda {
 
@@ -31,6 +36,10 @@ constexpr int kMaxSplits = 32;
 constexpr int64_t kMinElemsPerSplit = 8192;
 constexpr int kTargetBlocks = 1024;
 constexpr int kChunkElems = 64;
+
+#ifdef USE_CUDNN_VISION
+__global__ void IncrementBatchCount(int64_t *counter) { ++*counter; }
+#endif
 
 template <typename T, int kVec>
 struct alignas(16) VecPack {
@@ -392,8 +401,44 @@ __global__ void BatchNorm2dEvalStatsKernel(
   save_invstd[ch] = rsqrtf(common::cuda::Cast<float>(running_var[ch]) + eps);
 }
 
-// Full-grid coalesced forward normalize + affine kernel.
-template <typename T, typename TParam>
+// Fused training-mode activation helpers (0 = None, 1 = ReLU, 2 = ReLU6).
+// Quantizes y_bn through Cast<T> before thresholding so BF16/FP16 masks match
+// unfused BatchNorm2d -> ReLU/ReLU6 bit-for-bit.
+template <int kAct, typename T>
+__device__ __forceinline__ T ApplyFusedActForward(float y_bn) {
+  const T y_q = common::cuda::Cast<T>(y_bn);
+  if constexpr (kAct == 0) {
+    return y_q;
+  } else {
+    const float yf = common::cuda::Cast<float>(y_q);
+    if constexpr (kAct == 1) {
+      return yf > 0.0f ? y_q : common::cuda::Cast<T>(0.0f);
+    } else {
+      const float clamped = yf <= 0.0f ? 0.0f : (yf >= 6.0f ? 6.0f : yf);
+      return common::cuda::Cast<T>(clamped);
+    }
+  }
+}
+
+template <int kAct, typename T>
+__device__ __forceinline__ float MaskFusedActBackward(float dy, float x_val,
+                                                      float mean_val,
+                                                      float scale, float beta) {
+  if constexpr (kAct == 0) {
+    return dy;
+  } else {
+    const float y_q = common::cuda::Cast<float>(
+        common::cuda::Cast<T>(fmaf(x_val - mean_val, scale, beta)));
+    if constexpr (kAct == 1) {
+      return y_q > 0.0f ? dy : 0.0f;
+    } else {
+      return (y_q > 0.0f && y_q < 6.0f) ? dy : 0.0f;
+    }
+  }
+}
+
+// Full-grid coalesced forward normalize + affine (+ optional fused activation).
+template <typename T, typename TParam, int kAct = 0>
 __global__ void BatchNorm2dForwardApplyKernel(
     const T *__restrict__ input, const TParam *__restrict__ weight,
     const TParam *__restrict__ bias, const float *__restrict__ save_mean,
@@ -416,13 +461,12 @@ __global__ void BatchNorm2dForwardApplyKernel(
       bias != nullptr ? common::cuda::Cast<float>(bias[ch]) : 0.0f;
   const float scale = gamma * invstd_val;
   const float x = common::cuda::Cast<float>(input[idx]);
-  output[idx] = common::cuda::Cast<T>(fmaf(x - mean_val, scale, beta));
+  output[idx] = ApplyFusedActForward<kAct, T>(fmaf(x - mean_val, scale, beta));
 }
 
-// Vectorized 128-bit full-grid forward normalize + affine kernel for FP32,
-// FP16, and BF16 when hw is a multiple of kVec (all kVec elements belong to
-// the same channel).
-template <typename T, typename TParam, int kVec>
+// Vectorized 128-bit full-grid forward normalize + affine (+ optional fused
+// activation) kernel for FP32, FP16, and BF16 when hw is a multiple of kVec.
+template <typename T, typename TParam, int kVec, int kAct = 0>
 __global__ void BatchNorm2dForwardApplyVecKernel(
     const VecPack<T, kVec> *__restrict__ input,
     const TParam *__restrict__ weight, const TParam *__restrict__ bias,
@@ -452,16 +496,18 @@ __global__ void BatchNorm2dForwardApplyVecKernel(
 #pragma unroll
   for (int i = 0; i < kVec; ++i) {
     const float x = common::cuda::Cast<float>(in_pack.val[i]);
-    out_pack.val[i] = common::cuda::Cast<T>(fmaf(x - mean_val, scale, beta));
+    out_pack.val[i] =
+        ApplyFusedActForward<kAct, T>(fmaf(x - mean_val, scale, beta));
   }
   output[idx] = out_pack;
 }
 
 // Phase 1 Split-N backward reduction kernel: computes sum(dy) and
-// sum(dy * (x - mean)) per (channel, split).
-template <int kBlockSize, typename T, typename TParam>
+// sum(dy * (x - mean)) per (channel, split) with optional fused activation.
+template <int kBlockSize, typename T, typename TParam, int kAct = 0>
 __global__ void BatchNorm2dBackwardReduceKernel(
     const T *__restrict__ grad_output, const T *__restrict__ input,
+    const TParam *__restrict__ weight, const TParam *__restrict__ bias,
     const float *__restrict__ save_mean, const float *__restrict__ save_invstd,
     TParam *__restrict__ grad_weight, TParam *__restrict__ grad_bias,
     float *__restrict__ sum_dy_out, float *__restrict__ sum_dy_xhat_out,
@@ -480,6 +526,14 @@ __global__ void BatchNorm2dBackwardReduceKernel(
 
   const float mean_val = save_mean[ch];
   const float invstd_val = save_invstd[ch];
+  float scale = 0.0f;
+  float beta = 0.0f;
+  if constexpr (kAct != 0) {
+    const float gamma =
+        weight != nullptr ? common::cuda::Cast<float>(weight[ch]) : 1.0f;
+    beta = bias != nullptr ? common::cuda::Cast<float>(bias[ch]) : 0.0f;
+    scale = gamma * invstd_val;
+  }
 
   double total_dy = 0.0;
   double total_dy_xc = 0.0;
@@ -498,8 +552,11 @@ __global__ void BatchNorm2dBackwardReduceKernel(
       sp = idx - ni * hw;
     }
     const int64_t offset = (ni * c + ch) * hw + sp;
-    const float dy = common::cuda::Cast<float>(grad_output[offset]);
-    const float xc = common::cuda::Cast<float>(input[offset]) - mean_val;
+    const float x_val = common::cuda::Cast<float>(input[offset]);
+    const float dy = MaskFusedActBackward<kAct, T>(
+        common::cuda::Cast<float>(grad_output[offset]), x_val, mean_val, scale,
+        beta);
+    const float xc = x_val - mean_val;
     chunk_dy += dy;
     chunk_dy_xc = fmaf(dy, xc, chunk_dy_xc);
     ++chunk_cnt;
@@ -538,11 +595,12 @@ __global__ void BatchNorm2dBackwardReduceKernel(
   }
 }
 
-// Vectorized 128-bit Split-N backward reduction kernel.
-template <int kBlockSize, typename T, typename TParam, int kVec>
+// Vectorized 128-bit Split-N backward reduction kernel (+ optional fused act).
+template <int kBlockSize, typename T, typename TParam, int kVec, int kAct = 0>
 __global__ void BatchNorm2dBackwardReduceVecKernel(
     const VecPack<T, kVec> *__restrict__ grad_output,
     const VecPack<T, kVec> *__restrict__ input,
+    const TParam *__restrict__ weight, const TParam *__restrict__ bias,
     const float *__restrict__ save_mean, const float *__restrict__ save_invstd,
     TParam *__restrict__ grad_weight, TParam *__restrict__ grad_bias,
     float *__restrict__ sum_dy_out, float *__restrict__ sum_dy_xhat_out,
@@ -563,6 +621,14 @@ __global__ void BatchNorm2dBackwardReduceVecKernel(
 
   const float mean_val = save_mean[ch];
   const float invstd_val = save_invstd[ch];
+  float scale = 0.0f;
+  float beta = 0.0f;
+  if constexpr (kAct != 0) {
+    const float gamma =
+        weight != nullptr ? common::cuda::Cast<float>(weight[ch]) : 1.0f;
+    beta = bias != nullptr ? common::cuda::Cast<float>(bias[ch]) : 0.0f;
+    scale = gamma * invstd_val;
+  }
 
   float sum_dy = 0.0f;
   float sum_dy_xc = 0.0f;
@@ -581,8 +647,11 @@ __global__ void BatchNorm2dBackwardReduceVecKernel(
     const auto x_pack = input[offset];
 #pragma unroll
     for (int i = 0; i < kVec; ++i) {
-      const float dy = common::cuda::Cast<float>(dy_pack.val[i]);
-      const float xc = common::cuda::Cast<float>(x_pack.val[i]) - mean_val;
+      const float x_val = common::cuda::Cast<float>(x_pack.val[i]);
+      const float dy = MaskFusedActBackward<kAct, T>(
+          common::cuda::Cast<float>(dy_pack.val[i]), x_val, mean_val, scale,
+          beta);
+      const float xc = x_val - mean_val;
       sum_dy += dy;
       sum_dy_xc = fmaf(dy, xc, sum_dy_xc);
     }
@@ -660,15 +729,15 @@ __global__ void BatchNorm2dBackwardReduceMergeKernel(
   }
 }
 
-// Full-grid coalesced backward grad_input kernel.
-template <typename T, typename TParam>
+// Full-grid coalesced backward grad_input kernel (+ optional fused activation).
+template <typename T, typename TParam, int kAct = 0>
 __global__ void BatchNorm2dBackwardApplyKernel(
     const T *__restrict__ grad_output, const T *__restrict__ input,
-    const TParam *__restrict__ weight, const float *__restrict__ save_mean,
-    const float *__restrict__ save_invstd, const float *__restrict__ sum_dy,
-    const float *__restrict__ sum_dy_xhat, T *__restrict__ grad_input,
-    int64_t total, int64_t c, int64_t hw, int hw_log2, int c_log2, float inv_m,
-    bool use_batch_stats) {
+    const TParam *__restrict__ weight, const TParam *__restrict__ bias,
+    const float *__restrict__ save_mean, const float *__restrict__ save_invstd,
+    const float *__restrict__ sum_dy, const float *__restrict__ sum_dy_xhat,
+    T *__restrict__ grad_input, int64_t total, int64_t c, int64_t hw,
+    int hw_log2, int c_log2, float inv_m, bool use_batch_stats) {
   const int64_t idx =
       static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx >= total) {
@@ -682,7 +751,10 @@ __global__ void BatchNorm2dBackwardApplyKernel(
       weight != nullptr ? common::cuda::Cast<float>(weight[ch]) : 1.0f;
   const float invstd_val = save_invstd[ch];
   const float scale = gamma * invstd_val;
-  const float dy = common::cuda::Cast<float>(grad_output[idx]);
+  float beta = 0.0f;
+  if constexpr (kAct != 0) {
+    beta = bias != nullptr ? common::cuda::Cast<float>(bias[ch]) : 0.0f;
+  }
 
   float dx = 0.0f;
   if (use_batch_stats) {
@@ -690,24 +762,32 @@ __global__ void BatchNorm2dBackwardApplyKernel(
     const float mean_dy = sum_dy[ch] * inv_m;
     const float mean_dy_xhat = sum_dy_xhat[ch] * inv_m;
     const float x = common::cuda::Cast<float>(input[idx]);
+    const float dy = MaskFusedActBackward<kAct, T>(
+        common::cuda::Cast<float>(grad_output[idx]), x, mean_val, scale, beta);
     const float b = -scale * invstd_val * mean_dy_xhat;
     const float c0 = -scale * mean_dy;
     dx = fmaf(scale, dy, fmaf(b, x - mean_val, c0));
   } else {
+    float dy = common::cuda::Cast<float>(grad_output[idx]);
+    if constexpr (kAct != 0) {
+      const float mean_val = save_mean[ch];
+      const float x = common::cuda::Cast<float>(input[idx]);
+      dy = MaskFusedActBackward<kAct, T>(dy, x, mean_val, scale, beta);
+    }
     dx = dy * scale;
   }
   grad_input[idx] = common::cuda::Cast<T>(dx);
 }
 
-// Vectorized 128-bit full-grid backward grad_input kernel for FP32, FP16, and
-// BF16 when hw is a multiple of kVec.
-template <typename T, typename TParam, int kVec>
+// Vectorized 128-bit full-grid backward grad_input kernel (+ optional fused
+// activation) for FP32, FP16, and BF16 when hw is a multiple of kVec.
+template <typename T, typename TParam, int kVec, int kAct = 0>
 __global__ void BatchNorm2dBackwardApplyVecKernel(
     const VecPack<T, kVec> *__restrict__ grad_output,
     const VecPack<T, kVec> *__restrict__ input,
-    const TParam *__restrict__ weight, const float *__restrict__ save_mean,
-    const float *__restrict__ save_invstd, const float *__restrict__ sum_dy,
-    const float *__restrict__ sum_dy_xhat,
+    const TParam *__restrict__ weight, const TParam *__restrict__ bias,
+    const float *__restrict__ save_mean, const float *__restrict__ save_invstd,
+    const float *__restrict__ sum_dy, const float *__restrict__ sum_dy_xhat,
     VecPack<T, kVec> *__restrict__ grad_input, int64_t total_vec, int64_t c,
     int64_t hw_vec, int hw_vec_log2, int c_log2, float inv_m,
     bool use_batch_stats) {
@@ -725,6 +805,10 @@ __global__ void BatchNorm2dBackwardApplyVecKernel(
       weight != nullptr ? common::cuda::Cast<float>(weight[ch]) : 1.0f;
   const float invstd_val = save_invstd[ch];
   const float scale = gamma * invstd_val;
+  float beta = 0.0f;
+  if constexpr (kAct != 0) {
+    beta = bias != nullptr ? common::cuda::Cast<float>(bias[ch]) : 0.0f;
+  }
   const auto dy_pack = grad_output[idx];
   VecPack<T, kVec> dx_pack;
 
@@ -737,16 +821,30 @@ __global__ void BatchNorm2dBackwardApplyVecKernel(
     const auto x_pack = input[idx];
 #pragma unroll
     for (int i = 0; i < kVec; ++i) {
-      const float dy = common::cuda::Cast<float>(dy_pack.val[i]);
       const float x = common::cuda::Cast<float>(x_pack.val[i]);
+      const float dy = MaskFusedActBackward<kAct, T>(
+          common::cuda::Cast<float>(dy_pack.val[i]), x, mean_val, scale, beta);
       dx_pack.val[i] =
           common::cuda::Cast<T>(fmaf(scale, dy, fmaf(b, x - mean_val, c0)));
     }
   } else {
+    if constexpr (kAct != 0) {
+      const float mean_val = save_mean[ch];
+      const auto x_pack = input[idx];
 #pragma unroll
-    for (int i = 0; i < kVec; ++i) {
-      const float dy = common::cuda::Cast<float>(dy_pack.val[i]);
-      dx_pack.val[i] = common::cuda::Cast<T>(dy * scale);
+      for (int i = 0; i < kVec; ++i) {
+        const float x = common::cuda::Cast<float>(x_pack.val[i]);
+        const float dy = MaskFusedActBackward<kAct, T>(
+            common::cuda::Cast<float>(dy_pack.val[i]), x, mean_val, scale,
+            beta);
+        dx_pack.val[i] = common::cuda::Cast<T>(dy * scale);
+      }
+    } else {
+#pragma unroll
+      for (int i = 0; i < kVec; ++i) {
+        const float dy = common::cuda::Cast<float>(dy_pack.val[i]);
+        dx_pack.val[i] = common::cuda::Cast<T>(dy * scale);
+      }
     }
   }
   grad_input[idx] = dx_pack;
@@ -813,15 +911,22 @@ void LaunchForwardStats(const Tensor &input,
   }
 }
 
-template <typename T, typename TParam>
-void LaunchBackwardReduce(const Tensor &grad_output, const Tensor &input,
-                          const Tensor &save_mean, const Tensor &save_invstd,
-                          const std::shared_ptr<Tensor> &grad_weight,
-                          const std::shared_ptr<Tensor> &grad_bias,
-                          Tensor &sum_dy_buf, Tensor &sum_dy_xhat_buf,
-                          DoublePair *partial_ptr, int64_t n, int64_t c,
-                          int64_t hw, int hw_log2, int num_splits,
-                          cudaStream_t stream) {
+template <typename T, typename TParam, int kAct>
+void LaunchBackwardReduceAct(const Tensor &grad_output, const Tensor &input,
+                             const std::shared_ptr<Tensor> &weight,
+                             const std::shared_ptr<Tensor> &bias,
+                             const Tensor &save_mean, const Tensor &save_invstd,
+                             const std::shared_ptr<Tensor> &grad_weight,
+                             const std::shared_ptr<Tensor> &grad_bias,
+                             Tensor &sum_dy_buf, Tensor &sum_dy_xhat_buf,
+                             DoublePair *partial_ptr, int64_t n, int64_t c,
+                             int64_t hw, int hw_log2, int num_splits,
+                             cudaStream_t stream) {
+  const auto *w_ptr = weight != nullptr
+                          ? static_cast<const TParam *>(weight->DataPtr())
+                          : nullptr;
+  const auto *b_ptr =
+      bias != nullptr ? static_cast<const TParam *>(bias->DataPtr()) : nullptr;
   auto *gw_ptr = grad_weight != nullptr
                      ? static_cast<TParam *>(grad_weight->DataPtr())
                      : nullptr;
@@ -838,20 +943,21 @@ void LaunchBackwardReduce(const Tensor &grad_output, const Tensor &input,
         IsAligned16(input.DataPtr())) {
       const int64_t hw_vec = hw / kVec;
       const int hw_vec_log2 = hw_log2 >= kShift ? (hw_log2 - kShift) : -1;
-      BatchNorm2dBackwardReduceVecKernel<kReduceBlockSize, T, TParam, kVec>
+      BatchNorm2dBackwardReduceVecKernel<kReduceBlockSize, T, TParam, kVec,
+                                         kAct>
           <<<grid, kReduceBlockSize, 0, stream>>>(
               static_cast<const VecPack<T, kVec> *>(grad_output.DataPtr()),
-              static_cast<const VecPack<T, kVec> *>(input.DataPtr()),
-              static_cast<const float *>(save_mean.DataPtr()),
+              static_cast<const VecPack<T, kVec> *>(input.DataPtr()), w_ptr,
+              b_ptr, static_cast<const float *>(save_mean.DataPtr()),
               static_cast<const float *>(save_invstd.DataPtr()), gw_ptr, gb_ptr,
               static_cast<float *>(sum_dy_buf.DataPtr()),
               static_cast<float *>(sum_dy_xhat_buf.DataPtr()), partial_ptr, n,
               c, hw_vec, hw_vec_log2, num_splits);
     } else {
-      BatchNorm2dBackwardReduceKernel<kReduceBlockSize, T, TParam>
+      BatchNorm2dBackwardReduceKernel<kReduceBlockSize, T, TParam, kAct>
           <<<grid, kReduceBlockSize, 0, stream>>>(
               static_cast<const T *>(grad_output.DataPtr()),
-              static_cast<const T *>(input.DataPtr()),
+              static_cast<const T *>(input.DataPtr()), w_ptr, b_ptr,
               static_cast<const float *>(save_mean.DataPtr()),
               static_cast<const float *>(save_invstd.DataPtr()), gw_ptr, gb_ptr,
               static_cast<float *>(sum_dy_buf.DataPtr()),
@@ -859,10 +965,10 @@ void LaunchBackwardReduce(const Tensor &grad_output, const Tensor &input,
               c, hw, hw_log2, num_splits);
     }
   } else {
-    BatchNorm2dBackwardReduceKernel<kReduceBlockSize, T, TParam>
+    BatchNorm2dBackwardReduceKernel<kReduceBlockSize, T, TParam, kAct>
         <<<grid, kReduceBlockSize, 0, stream>>>(
             static_cast<const T *>(grad_output.DataPtr()),
-            static_cast<const T *>(input.DataPtr()),
+            static_cast<const T *>(input.DataPtr()), w_ptr, b_ptr,
             static_cast<const float *>(save_mean.DataPtr()),
             static_cast<const float *>(save_invstd.DataPtr()), gw_ptr, gb_ptr,
             static_cast<float *>(sum_dy_buf.DataPtr()),
@@ -879,12 +985,41 @@ void LaunchBackwardReduce(const Tensor &grad_output, const Tensor &input,
 }
 
 template <typename T, typename TParam>
-void LaunchForwardApply(const Tensor &input,
-                        const std::shared_ptr<Tensor> &weight,
-                        const std::shared_ptr<Tensor> &bias,
-                        const Tensor &save_mean, const Tensor &save_invstd,
-                        Tensor &output, int64_t total, int64_t c, int64_t hw,
-                        int hw_log2, int c_log2, cudaStream_t stream) {
+void LaunchBackwardReduce(const Tensor &grad_output, const Tensor &input,
+                          const std::shared_ptr<Tensor> &weight,
+                          const std::shared_ptr<Tensor> &bias,
+                          const Tensor &save_mean, const Tensor &save_invstd,
+                          const std::shared_ptr<Tensor> &grad_weight,
+                          const std::shared_ptr<Tensor> &grad_bias,
+                          Tensor &sum_dy_buf, Tensor &sum_dy_xhat_buf,
+                          DoublePair *partial_ptr, int64_t n, int64_t c,
+                          int64_t hw, int hw_log2, int num_splits,
+                          int activation, cudaStream_t stream) {
+  if (activation == 1) {
+    LaunchBackwardReduceAct<T, TParam, 1>(
+        grad_output, input, weight, bias, save_mean, save_invstd, grad_weight,
+        grad_bias, sum_dy_buf, sum_dy_xhat_buf, partial_ptr, n, c, hw, hw_log2,
+        num_splits, stream);
+  } else if (activation == 2) {
+    LaunchBackwardReduceAct<T, TParam, 2>(
+        grad_output, input, weight, bias, save_mean, save_invstd, grad_weight,
+        grad_bias, sum_dy_buf, sum_dy_xhat_buf, partial_ptr, n, c, hw, hw_log2,
+        num_splits, stream);
+  } else {
+    LaunchBackwardReduceAct<T, TParam, 0>(
+        grad_output, input, weight, bias, save_mean, save_invstd, grad_weight,
+        grad_bias, sum_dy_buf, sum_dy_xhat_buf, partial_ptr, n, c, hw, hw_log2,
+        num_splits, stream);
+  }
+}
+
+template <typename T, typename TParam, int kAct>
+void LaunchForwardApplyAct(const Tensor &input,
+                           const std::shared_ptr<Tensor> &weight,
+                           const std::shared_ptr<Tensor> &bias,
+                           const Tensor &save_mean, const Tensor &save_invstd,
+                           Tensor &output, int64_t total, int64_t c, int64_t hw,
+                           int hw_log2, int c_log2, cudaStream_t stream) {
   const auto *w_ptr = weight != nullptr
                           ? static_cast<const TParam *>(weight->DataPtr())
                           : nullptr;
@@ -901,7 +1036,7 @@ void LaunchForwardApply(const Tensor &input,
       const int hw_vec_log2 = hw_log2 >= kShift ? (hw_log2 - kShift) : -1;
       const int blocks =
           static_cast<int>((total_vec + kApplyBlockSize - 1) / kApplyBlockSize);
-      BatchNorm2dForwardApplyVecKernel<T, TParam, kVec>
+      BatchNorm2dForwardApplyVecKernel<T, TParam, kVec, kAct>
           <<<blocks, kApplyBlockSize, 0, stream>>>(
               static_cast<const VecPack<T, kVec> *>(input.DataPtr()), w_ptr,
               b_ptr, static_cast<const float *>(save_mean.DataPtr()),
@@ -914,7 +1049,7 @@ void LaunchForwardApply(const Tensor &input,
 
   const int blocks =
       static_cast<int>((total + kApplyBlockSize - 1) / kApplyBlockSize);
-  BatchNorm2dForwardApplyKernel<T, TParam>
+  BatchNorm2dForwardApplyKernel<T, TParam, kAct>
       <<<blocks, kApplyBlockSize, 0, stream>>>(
           static_cast<const T *>(input.DataPtr()), w_ptr, b_ptr,
           static_cast<const float *>(save_mean.DataPtr()),
@@ -923,16 +1058,42 @@ void LaunchForwardApply(const Tensor &input,
 }
 
 template <typename T, typename TParam>
-void LaunchBackwardApply(const Tensor &grad_output, const Tensor &input,
-                         const std::shared_ptr<Tensor> &weight,
-                         const Tensor &save_mean, const Tensor &save_invstd,
-                         const Tensor &sum_dy, const Tensor &sum_dy_xhat,
-                         Tensor &grad_input, int64_t total, int64_t c,
-                         int64_t hw, int hw_log2, int c_log2, float inv_m,
-                         bool use_batch_stats, cudaStream_t stream) {
+void LaunchForwardApply(const Tensor &input,
+                        const std::shared_ptr<Tensor> &weight,
+                        const std::shared_ptr<Tensor> &bias,
+                        const Tensor &save_mean, const Tensor &save_invstd,
+                        Tensor &output, int64_t total, int64_t c, int64_t hw,
+                        int hw_log2, int c_log2, int activation,
+                        cudaStream_t stream) {
+  if (activation == 1) {
+    LaunchForwardApplyAct<T, TParam, 1>(input, weight, bias, save_mean,
+                                        save_invstd, output, total, c, hw,
+                                        hw_log2, c_log2, stream);
+  } else if (activation == 2) {
+    LaunchForwardApplyAct<T, TParam, 2>(input, weight, bias, save_mean,
+                                        save_invstd, output, total, c, hw,
+                                        hw_log2, c_log2, stream);
+  } else {
+    LaunchForwardApplyAct<T, TParam, 0>(input, weight, bias, save_mean,
+                                        save_invstd, output, total, c, hw,
+                                        hw_log2, c_log2, stream);
+  }
+}
+
+template <typename T, typename TParam, int kAct>
+void LaunchBackwardApplyAct(const Tensor &grad_output, const Tensor &input,
+                            const std::shared_ptr<Tensor> &weight,
+                            const std::shared_ptr<Tensor> &bias,
+                            const Tensor &save_mean, const Tensor &save_invstd,
+                            const Tensor &sum_dy, const Tensor &sum_dy_xhat,
+                            Tensor &grad_input, int64_t total, int64_t c,
+                            int64_t hw, int hw_log2, int c_log2, float inv_m,
+                            bool use_batch_stats, cudaStream_t stream) {
   const auto *w_ptr = weight != nullptr
                           ? static_cast<const TParam *>(weight->DataPtr())
                           : nullptr;
+  const auto *b_ptr =
+      bias != nullptr ? static_cast<const TParam *>(bias->DataPtr()) : nullptr;
 
   constexpr int kVec = static_cast<int>(16 / sizeof(T));
   constexpr int kShift = VecShift<T>();
@@ -944,11 +1105,11 @@ void LaunchBackwardApply(const Tensor &grad_output, const Tensor &input,
       const int hw_vec_log2 = hw_log2 >= kShift ? (hw_log2 - kShift) : -1;
       const int blocks =
           static_cast<int>((total_vec + kApplyBlockSize - 1) / kApplyBlockSize);
-      BatchNorm2dBackwardApplyVecKernel<T, TParam, kVec>
+      BatchNorm2dBackwardApplyVecKernel<T, TParam, kVec, kAct>
           <<<blocks, kApplyBlockSize, 0, stream>>>(
               static_cast<const VecPack<T, kVec> *>(grad_output.DataPtr()),
               static_cast<const VecPack<T, kVec> *>(input.DataPtr()), w_ptr,
-              static_cast<const float *>(save_mean.DataPtr()),
+              b_ptr, static_cast<const float *>(save_mean.DataPtr()),
               static_cast<const float *>(save_invstd.DataPtr()),
               static_cast<const float *>(sum_dy.DataPtr()),
               static_cast<const float *>(sum_dy_xhat.DataPtr()),
@@ -960,10 +1121,10 @@ void LaunchBackwardApply(const Tensor &grad_output, const Tensor &input,
 
   const int blocks =
       static_cast<int>((total + kApplyBlockSize - 1) / kApplyBlockSize);
-  BatchNorm2dBackwardApplyKernel<T, TParam>
+  BatchNorm2dBackwardApplyKernel<T, TParam, kAct>
       <<<blocks, kApplyBlockSize, 0, stream>>>(
           static_cast<const T *>(grad_output.DataPtr()),
-          static_cast<const T *>(input.DataPtr()), w_ptr,
+          static_cast<const T *>(input.DataPtr()), w_ptr, b_ptr,
           static_cast<const float *>(save_mean.DataPtr()),
           static_cast<const float *>(save_invstd.DataPtr()),
           static_cast<const float *>(sum_dy.DataPtr()),
@@ -972,18 +1133,47 @@ void LaunchBackwardApply(const Tensor &grad_output, const Tensor &input,
           inv_m, use_batch_stats);
 }
 
+template <typename T, typename TParam>
+void LaunchBackwardApply(const Tensor &grad_output, const Tensor &input,
+                         const std::shared_ptr<Tensor> &weight,
+                         const std::shared_ptr<Tensor> &bias,
+                         const Tensor &save_mean, const Tensor &save_invstd,
+                         const Tensor &sum_dy, const Tensor &sum_dy_xhat,
+                         Tensor &grad_input, int64_t total, int64_t c,
+                         int64_t hw, int hw_log2, int c_log2, float inv_m,
+                         bool use_batch_stats, int activation,
+                         cudaStream_t stream) {
+  if (activation == 1) {
+    LaunchBackwardApplyAct<T, TParam, 1>(
+        grad_output, input, weight, bias, save_mean, save_invstd, sum_dy,
+        sum_dy_xhat, grad_input, total, c, hw, hw_log2, c_log2, inv_m,
+        use_batch_stats, stream);
+  } else if (activation == 2) {
+    LaunchBackwardApplyAct<T, TParam, 2>(
+        grad_output, input, weight, bias, save_mean, save_invstd, sum_dy,
+        sum_dy_xhat, grad_input, total, c, hw, hw_log2, c_log2, inv_m,
+        use_batch_stats, stream);
+  } else {
+    LaunchBackwardApplyAct<T, TParam, 0>(
+        grad_output, input, weight, bias, save_mean, save_invstd, sum_dy,
+        sum_dy_xhat, grad_input, total, c, hw, hw_log2, c_log2, inv_m,
+        use_batch_stats, stream);
+  }
+}
+
 }  // namespace
 
 std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
            std::shared_ptr<Tensor>>
-BatchNorm2dForward(const std::shared_ptr<Tensor> &input,
-                   const std::shared_ptr<Tensor> &weight,
-                   const std::shared_ptr<Tensor> &bias,
-                   const std::shared_ptr<Tensor> &running_mean,
-                   const std::shared_ptr<Tensor> &running_var,
-                   const std::shared_ptr<Tensor> &num_batches_tracked,
-                   bool use_batch_stats, bool update_running_stats,
-                   float momentum, float eps) {
+BatchNorm2dActForward(const std::shared_ptr<Tensor> &input,
+                      const std::shared_ptr<Tensor> &weight,
+                      const std::shared_ptr<Tensor> &bias,
+                      const std::shared_ptr<Tensor> &running_mean,
+                      const std::shared_ptr<Tensor> &running_var,
+                      const std::shared_ptr<Tensor> &num_batches_tracked,
+                      bool use_batch_stats, bool update_running_stats,
+                      float momentum, double epsilon, int activation) {
+  const float eps = static_cast<float>(epsilon);
   const auto in_shape = nn::vision::ValidateNCHWInput(input, "BatchNorm2d");
   const int64_t n = in_shape.n;
   const int64_t c = in_shape.c;
@@ -1050,6 +1240,21 @@ BatchNorm2dForward(const std::shared_ptr<Tensor> &input,
           core::GetDeviceGuardImpl(device.type())->GetStream(device))
           ->cuda_stream();
 
+#ifdef USE_CUDNN_VISION
+  if (use_batch_stats && update_running_stats && activation == 0 &&
+      dtype == DataType::kFLOAT32 && stats_are_fp32 && weight && bias &&
+      m > 1 && total <= INT32_MAX) {
+    core::cuda::CudnnBatchNormForward(cuda_stream, *input, *weight, *bias,
+                                      *output, *running_mean, *running_var,
+                                      *save_mean, *save_invstd, momentum, eps);
+    if (num_batches_tracked) {
+      IncrementBatchCount<<<1, 1, 0, cuda_stream>>>(
+          static_cast<int64_t *>(num_batches_tracked->DataPtr()));
+      CUDA_CHECK(cudaGetLastError());
+    }
+    return {output, save_mean, save_invstd};
+  }
+#endif
   const int hw_log2 = Log2IfPowerOfTwo(hw);
   const int c_log2 = Log2IfPowerOfTwo(c);
 
@@ -1103,13 +1308,13 @@ BatchNorm2dForward(const std::shared_ptr<Tensor> &input,
         }
 
         if (params_are_fp32) {
-          LaunchForwardApply<T, float>(*input, weight, bias, *save_mean,
-                                       *save_invstd, *output, total, c, hw,
-                                       hw_log2, c_log2, cuda_stream);
+          LaunchForwardApply<T, float>(
+              *input, weight, bias, *save_mean, *save_invstd, *output, total, c,
+              hw, hw_log2, c_log2, activation, cuda_stream);
         } else {
           LaunchForwardApply<T, T>(*input, weight, bias, *save_mean,
                                    *save_invstd, *output, total, c, hw, hw_log2,
-                                   c_log2, cuda_stream);
+                                   c_log2, activation, cuda_stream);
         }
       },
       "CUDA BatchNorm2dForward");
@@ -1119,12 +1324,29 @@ BatchNorm2dForward(const std::shared_ptr<Tensor> &input,
 
 std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
            std::shared_ptr<Tensor>>
-BatchNorm2dBackward(const std::shared_ptr<Tensor> &grad_output,
-                    const std::shared_ptr<Tensor> &input,
-                    const std::shared_ptr<Tensor> &weight,
-                    const std::shared_ptr<Tensor> &save_mean,
-                    const std::shared_ptr<Tensor> &save_invstd,
-                    bool use_batch_stats) {
+BatchNorm2dForward(const std::shared_ptr<Tensor> &input,
+                   const std::shared_ptr<Tensor> &weight,
+                   const std::shared_ptr<Tensor> &bias,
+                   const std::shared_ptr<Tensor> &running_mean,
+                   const std::shared_ptr<Tensor> &running_var,
+                   const std::shared_ptr<Tensor> &num_batches_tracked,
+                   bool use_batch_stats, bool update_running_stats,
+                   float momentum, double eps) {
+  return BatchNorm2dActForward(input, weight, bias, running_mean, running_var,
+                               num_batches_tracked, use_batch_stats,
+                               update_running_stats, momentum, eps,
+                               /*activation=*/0);
+}
+
+std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
+           std::shared_ptr<Tensor>>
+BatchNorm2dActBackward(const std::shared_ptr<Tensor> &grad_output,
+                       const std::shared_ptr<Tensor> &input,
+                       const std::shared_ptr<Tensor> &weight,
+                       const std::shared_ptr<Tensor> &bias,
+                       const std::shared_ptr<Tensor> &save_mean,
+                       const std::shared_ptr<Tensor> &save_invstd,
+                       bool use_batch_stats, int activation) {
   const auto in_shape =
       nn::vision::ValidateNCHWInput(input, "BatchNorm2dBackward");
   CHECK(grad_output->Dims() == input->Dims())
@@ -1196,28 +1418,71 @@ BatchNorm2dBackward(const std::shared_ptr<Tensor> &grad_output,
         }
         if (params_are_fp32) {
           LaunchBackwardReduce<T, float>(
-              *grad_out_cast, *input, *save_mean, *save_invstd, grad_weight,
-              grad_bias, *sum_dy_buf, *sum_dy_xhat_buf, partial_ptr, n, c, hw,
-              hw_log2, num_splits, cuda_stream);
+              *grad_out_cast, *input, weight, bias, *save_mean, *save_invstd,
+              grad_weight, grad_bias, *sum_dy_buf, *sum_dy_xhat_buf,
+              partial_ptr, n, c, hw, hw_log2, num_splits, activation,
+              cuda_stream);
           LaunchBackwardApply<T, float>(
-              *grad_out_cast, *input, weight, *save_mean, *save_invstd,
+              *grad_out_cast, *input, weight, bias, *save_mean, *save_invstd,
               *sum_dy_buf, *sum_dy_xhat_buf, *grad_input, total, c, hw, hw_log2,
-              c_log2, inv_m, use_batch_stats, cuda_stream);
+              c_log2, inv_m, use_batch_stats, activation, cuda_stream);
         } else {
-          LaunchBackwardReduce<T, T>(
-              *grad_out_cast, *input, *save_mean, *save_invstd, grad_weight,
-              grad_bias, *sum_dy_buf, *sum_dy_xhat_buf, partial_ptr, n, c, hw,
-              hw_log2, num_splits, cuda_stream);
-          LaunchBackwardApply<T, T>(*grad_out_cast, *input, weight, *save_mean,
-                                    *save_invstd, *sum_dy_buf, *sum_dy_xhat_buf,
-                                    *grad_input, total, c, hw, hw_log2, c_log2,
-                                    inv_m, use_batch_stats, cuda_stream);
+          LaunchBackwardReduce<T, T>(*grad_out_cast, *input, weight, bias,
+                                     *save_mean, *save_invstd, grad_weight,
+                                     grad_bias, *sum_dy_buf, *sum_dy_xhat_buf,
+                                     partial_ptr, n, c, hw, hw_log2, num_splits,
+                                     activation, cuda_stream);
+          LaunchBackwardApply<T, T>(
+              *grad_out_cast, *input, weight, bias, *save_mean, *save_invstd,
+              *sum_dy_buf, *sum_dy_xhat_buf, *grad_input, total, c, hw, hw_log2,
+              c_log2, inv_m, use_batch_stats, activation, cuda_stream);
         }
       },
       "CUDA BatchNorm2dBackward");
 
   return {grad_input, grad_weight, grad_bias};
 }
+
+std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
+           std::shared_ptr<Tensor>>
+BatchNorm2dBackward(const std::shared_ptr<Tensor> &grad_output,
+                    const std::shared_ptr<Tensor> &input,
+                    const std::shared_ptr<Tensor> &weight,
+                    const std::shared_ptr<Tensor> &save_mean,
+                    const std::shared_ptr<Tensor> &save_invstd,
+                    bool use_batch_stats) {
+  return BatchNorm2dActBackward(grad_output, input, weight, /*bias=*/nullptr,
+                                save_mean, save_invstd, use_batch_stats,
+                                /*activation=*/0);
+}
+
+#ifdef USE_CUDNN_VISION
+std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
+           std::shared_ptr<Tensor>>
+CudnnBatchNorm2dBackward(const std::shared_ptr<Tensor> &grad_output,
+                         const std::shared_ptr<Tensor> &input,
+                         const std::shared_ptr<Tensor> &weight,
+                         const std::shared_ptr<Tensor> &mean,
+                         const std::shared_ptr<Tensor> &invstd, float eps) {
+  CHECK(grad_output->Dims() == input->Dims());
+  const auto device = input->GetDevice();
+  const auto stream =
+      dynamic_cast<core::cuda::CudaStream *>(
+          core::GetDeviceGuardImpl(device.type())->GetStream(device))
+          ->cuda_stream();
+  auto dy = grad_output->Dtype() == DataType::kFLOAT32
+                ? grad_output
+                : std::make_shared<Tensor>(grad_output->To(DataType::kFLOAT32));
+  auto dx = std::make_shared<Tensor>(input->Dims(), DataType::kFLOAT32, device);
+  auto dw =
+      std::make_shared<Tensor>(weight->Dims(), DataType::kFLOAT32, device);
+  auto db =
+      std::make_shared<Tensor>(weight->Dims(), DataType::kFLOAT32, device);
+  core::cuda::CudnnBatchNormBackward(stream, *input, *weight, *mean, *invstd,
+                                     *dy, *dx, *dw, *db, eps);
+  return {dx, dw, db};
+}
+#endif
 
 }  // namespace infini_train::kernels::cuda
 
@@ -1227,5 +1492,10 @@ BatchNorm2dBackward(const std::shared_ptr<Tensor> &grad_output,
 
 REGISTER_CUDA_BATCHNORM2D_KERNEL(BatchNorm2dForward)
 REGISTER_CUDA_BATCHNORM2D_KERNEL(BatchNorm2dBackward)
+REGISTER_CUDA_BATCHNORM2D_KERNEL(BatchNorm2dActForward)
+REGISTER_CUDA_BATCHNORM2D_KERNEL(BatchNorm2dActBackward)
+#ifdef USE_CUDNN_VISION
+REGISTER_CUDA_BATCHNORM2D_KERNEL(CudnnBatchNorm2dBackward)
+#endif
 
 #undef REGISTER_CUDA_BATCHNORM2D_KERNEL

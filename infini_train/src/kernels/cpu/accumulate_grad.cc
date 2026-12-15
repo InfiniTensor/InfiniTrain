@@ -43,7 +43,14 @@ void SGDAccumulateGrad(const std::shared_ptr<Tensor> &grad,
       if (t == 1) {
         buf_data[idx] = d_p;
       } else {
-        buf_data[idx] = momentum * buf_data[idx] + d_p;
+        // Match SGD's buf.mul_(momentum).add_(d_p): round the product
+        // before the addition, even when FMA contraction is enabled.
+#if defined(FP_FAST_FMAF) || defined(__FMA__)
+        const float scaled = std::fma(momentum, buf_data[idx], 0.0f);
+#else
+        const float scaled = momentum * buf_data[idx];
+#endif
+        buf_data[idx] = scaled + d_p;
       }
       d_p = buf_data[idx];
     }

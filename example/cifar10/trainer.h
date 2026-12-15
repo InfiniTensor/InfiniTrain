@@ -5,16 +5,28 @@
 
 namespace infini_train {
 class Device;
+struct TrainingLRSchedulerConfig;
 enum class DataType : int8_t;
-namespace nn::parallel {
+namespace nn {
+class Module;
+namespace parallel {
 class ProcessGroup;
 class Rank;
-}  // namespace nn::parallel
+}  // namespace parallel
+}  // namespace nn
 }  // namespace infini_train
 
 namespace infini_train::vision {
 
 struct Cifar10Config;
+
+TrainingLRSchedulerConfig MakeSchedulerConfig(const Cifar10Config &cfg,
+                                              int64_t steps_per_epoch);
+
+void SaveRankBuffers(const std::filesystem::path &dir, const nn::Module &model,
+                     int rank);
+void LoadRankBuffers(const std::filesystem::path &dir, nn::Module &model,
+                     int rank);
 
 std::filesystem::path ResolveCheckpointDir(const std::filesystem::path &root);
 

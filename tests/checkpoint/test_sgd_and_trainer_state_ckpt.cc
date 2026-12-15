@@ -1,6 +1,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <memory>
 #include <random>
 #include <sstream>
@@ -153,6 +154,30 @@ TEST_P(SgdAndVisionCheckpointTest, RoundTripSgdMomentumBuffersEpochAndRng) {
       std::vector<float>(w2_ptr, w2_ptr + w2_ref_cpu.NumElements()), 1e-6f);
 
   std::filesystem::remove_all(ckpt_dir);
+}
+
+TEST_P(SgdAndVisionCheckpointTest, CursorAndScalerRoundTripTogether) {
+  const auto dir =
+      std::filesystem::temp_directory_path() / "test_sgd_cursor_and_scale";
+  ASSERT_TRUE(std::filesystem::create_directory(dir));
+  VisionStateModule model(GetDevice());
+  TrainerState loaded;
+  for (int64_t cursor : {0, 1, 17, 390}) {
+    for (float scale : {1.0f, 0.125f, 32768.5f, 65535.996f}) {
+      TrainerState state;
+      state.batch_cursor = cursor;
+      state.grad_scaler_scale = scale;
+      state.grad_scaler_growth_tracker = cursor % 3;
+      state.grad_scaler_skipped_steps = cursor / 3;
+      Checkpoint::Save(dir, model, nullptr, state, nullptr);
+      Checkpoint::Load(dir, model, nullptr, loaded, nullptr);
+      EXPECT_EQ(loaded.batch_cursor, cursor);
+      EXPECT_EQ(loaded.grad_scaler_scale, scale);
+      EXPECT_EQ(loaded.grad_scaler_growth_tracker, cursor % 3);
+      EXPECT_EQ(loaded.grad_scaler_skipped_steps, cursor / 3);
+    }
+  }
+  std::filesystem::remove_all(dir);
 }
 
 TEST_P(SgdAndVisionCheckpointTest, LoadsLegacyTrainerStateWithDefaults) {

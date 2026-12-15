@@ -78,11 +78,20 @@ DEFINE_string(align_ref_dir, "",
 DEFINE_string(align_out_dir, "",
               "Directory to write InfiniTrain alignment outputs");
 DEFINE_int32(align_steps, 5, "Number of optimization steps in align mode");
+DEFINE_bool(
+    trace_activations, false,
+    "Include first training step BN and activation outputs in align mode");
+DEFINE_bool(trace_bn_inputs, false,
+            "Include first training step BN inputs in align mode");
 DEFINE_bool(verify_ddp_split_batch, true,
             "Split step_0 batch across DDP ranks in verify_ddp_grad mode");
 DEFINE_int32(image_size, 32, "Input spatial size in bench mode");
 DEFINE_int32(warmup_steps, 5, "Warmup steps in bench mode");
 DEFINE_int32(bench_steps, 20, "Measured steps in bench mode");
+DEFINE_string(bench_input_mode, "constant",
+              "Synthetic input mode in bench mode: constant|random");
+DEFINE_string(bench_ref_dir, "",
+              "Use PyTorch benchmark weights and inputs from this directory");
 
 using namespace infini_train;
 namespace nn = infini_train::nn;
@@ -98,6 +107,8 @@ const std::unordered_set<std::string> kSupportedDtypes = {"float32", "bfloat16",
                                                           "float16"};
 const std::unordered_set<std::string> kSupportedLRStyles = {"none", "constant",
                                                             "linear", "cosine"};
+const std::unordered_set<std::string> kSupportedBenchInputModes = {"constant",
+                                                                   "random"};
 
 vision::Cifar10Config BuildConfigFromFlags() {
   return vision::Cifar10Config{
@@ -134,10 +145,14 @@ vision::Cifar10Config BuildConfigFromFlags() {
       .align_ref_dir = FLAGS_align_ref_dir,
       .align_out_dir = FLAGS_align_out_dir,
       .align_steps = FLAGS_align_steps,
+      .trace_activations = FLAGS_trace_activations,
+      .trace_bn_inputs = FLAGS_trace_bn_inputs,
       .verify_ddp_split_batch = FLAGS_verify_ddp_split_batch,
       .image_size = FLAGS_image_size,
       .warmup_steps = FLAGS_warmup_steps,
       .bench_steps = FLAGS_bench_steps,
+      .bench_input_mode = FLAGS_bench_input_mode,
+      .bench_ref_dir = FLAGS_bench_ref_dir,
   };
 }
 
@@ -223,6 +238,9 @@ DEFINE_validator(bench_steps,
                  [](const char *, int32_t value) { return value > 0; });
 DEFINE_validator(align_steps,
                  [](const char *, int32_t value) { return value > 0; });
+DEFINE_validator(bench_input_mode, [](const char *, const std::string &value) {
+  return kSupportedBenchInputModes.contains(value);
+});
 
 int main(int argc, char *argv[]) {
   gflags::SetUsageMessage(

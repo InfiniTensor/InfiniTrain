@@ -1,4 +1,5 @@
 #include <cstdint>
+#include <initializer_list>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -17,6 +18,29 @@
 using namespace infini_train;
 
 class SGDMomentumWeightDecayTest : public test::InfiniTrainTest {};
+
+TEST_P(SGDMomentumWeightDecayTest, RoundsMomentumProduct) {
+  // PyTorch rounds buf.mul_(momentum) before adding the gradient. A
+  // contracted multiply-add leaves a nonzero buffer on the second step.
+  for (int64_t size : {1, 4099}) {
+    auto param = std::make_shared<Tensor>(std::vector<int64_t>{size},
+                                          DataType::kFLOAT32, GetDevice());
+    param->Fill(0.0f);
+    param->set_requires_grad(true);
+    auto grad = std::make_shared<Tensor>(std::vector<int64_t>{size},
+                                         DataType::kFLOAT32, GetDevice());
+    optimizers::SGD opt(NamedParameterList{{"w", param}}, 0.1f, 0.9f);
+    grad->Fill(0.9f);
+    param->set_grad(grad);
+    opt.Step();
+    test::ExpectTensorNear(opt.StateDict().at("sgd.momentum_buffer.w"), 0.9f,
+                           0.0f);
+    grad->Fill(-0.80999994f);
+    opt.Step();
+    const auto buffer = opt.StateDict().at("sgd.momentum_buffer.w");
+    test::ExpectTensorNear(buffer, 0.0f, 0.0f);
+  }
+}
 
 TEST_P(SGDMomentumWeightDecayTest, MatchesPyTorchFormulaMultiStep) {
   // Single scalar parameter w0 = 2.0, constant grad g = 0.5,

@@ -69,9 +69,12 @@ __global__ void SGDAccumulateGradKernel(const T *grad_data, T *param_data,
     d_p += weight_decay * param_val;
   }
   if (momentum != 0.0f && buf_data != nullptr) {
+    // Match the rounding of a separate momentum multiply followed by add.
     float buf_val =
-        (t == 1) ? d_p
-                 : momentum * common::cuda::Cast<float>(buf_data[idx]) + d_p;
+        (t == 1)
+            ? d_p
+            : __fmul_rn(momentum, common::cuda::Cast<float>(buf_data[idx])) +
+                  d_p;
     buf_data[idx] = common::cuda::Cast<T>(buf_val);
     d_p = buf_val;
   }
@@ -273,8 +276,10 @@ __global__ void SGDAccumulateGradBatchKernel(SgdBatchArgs<T> args,
   }
   if (momentum != 0.0f && buf_data != nullptr) {
     float buf_val =
-        (t == 1) ? d_p
-                 : momentum * common::cuda::Cast<float>(buf_data[idx]) + d_p;
+        (t == 1)
+            ? d_p
+            : __fmul_rn(momentum, common::cuda::Cast<float>(buf_data[idx])) +
+                  d_p;
     buf_data[idx] = common::cuda::Cast<T>(buf_val);
     d_p = buf_val;
   }

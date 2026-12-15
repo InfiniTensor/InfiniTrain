@@ -32,43 +32,31 @@ std::shared_ptr<Tensor> CrossEntropyForward(
 
   auto output =
       std::make_shared<Tensor>(std::vector<int64_t>{}, DataType::kFLOAT32);
-  static_cast<float *>(output->DataPtr())[0] = 0.0f;
+  CHECK_GT(num_classes, 0);
+  CHECK_EQ(target->NumElements(), bs);
+  const auto *logits = static_cast<const float *>(input->DataPtr());
+  double total = 0.0;
   for (int64_t i = 0; i < bs; ++i) {
-    float max_logit = kNegativeInfinity;
-    for (int64_t j = 0; j < num_classes; ++j) {
-      max_logit = std::max(
-          max_logit,
-          static_cast<const float *>(input->DataPtr())[i * num_classes + j]);
-    }
-    float sum_exp = 0.0f;
-    for (int64_t j = 0; j < num_classes; ++j) {
-      sum_exp += exp(
-          static_cast<const float *>(input->DataPtr())[i * num_classes + j] -
-          max_logit);
-    }
-    // TODO(dcj): support multi datatypes later
+    int64_t label = 0;
     if (target->Dtype() == DataType::kUINT8) {
-      static_cast<float *>(output->DataPtr())[0] -=
-          log(exp(static_cast<const float *>(
-                      input->DataPtr())[i * num_classes +
-                                        static_cast<const uint8_t *>(
-                                            target->DataPtr())[i]] -
-                  max_logit) /
-              sum_exp);
+      label = static_cast<const uint8_t *>(target->DataPtr())[i];
     } else if (target->Dtype() == DataType::kINT64) {
-      static_cast<float *>(output->DataPtr())[0] -=
-          log(exp(static_cast<const float *>(
-                      input->DataPtr())[i * num_classes +
-                                        static_cast<const int64_t *>(
-                                            target->DataPtr())[i]] -
-                  max_logit) /
-              sum_exp);
+      label = static_cast<const int64_t *>(target->DataPtr())[i];
     } else {
       LOG(FATAL) << "Unsupported target data type: "
                  << static_cast<int>(target->Dtype());
     }
+    CHECK_GE(label, 0);
+    CHECK_LT(label, num_classes);
+    const float *row = logits + i * num_classes;
+    const float peak = *std::max_element(row, row + num_classes);
+    float sum_exp = 0.0f;
+    for (int64_t j = 0; j < num_classes; ++j) {
+      sum_exp += std::exp(static_cast<double>(row[j] - peak));
+    }
+    total += (static_cast<double>(peak) - row[label]) + std::log(sum_exp);
   }
-  static_cast<float *>(output->DataPtr())[0] /= bs;
+  static_cast<float *>(output->DataPtr())[0] = static_cast<float>(total / bs);
   return {output};
 }
 

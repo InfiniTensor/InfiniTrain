@@ -475,6 +475,8 @@ Checkpoint::SavedTensorLocations Checkpoint::SaveStateDict(
     ofs.write(reinterpret_cast<const char *>(cpu_tensor.DataPtr()),
               static_cast<std::streamsize>(bytes));
   }
+  ofs.close();
+  CHECK(ofs.good()) << "Failed to write checkpoint file: " << path;
   return locations;
 }
 
@@ -490,6 +492,7 @@ Checkpoint::LoadStateDict(const std::filesystem::path &path) {
   ifs.read(reinterpret_cast<char *>(&version), sizeof(version));
   ifs.read(reinterpret_cast<char *>(&count), sizeof(count));
 
+  CHECK(ifs.good()) << "Truncated checkpoint header: " << path;
   CHECK_EQ(magic, kCkptMagic) << "Invalid checkpoint magic: " << path;
   CHECK_EQ(version, kCkptVersion) << "Unsupported checkpoint version: " << path;
 
@@ -510,12 +513,14 @@ Checkpoint::LoadStateDict(const std::filesystem::path &path) {
 
     uint64_t bytes = 0;
     ifs.read(reinterpret_cast<char *>(&bytes), sizeof(bytes));
+    CHECK(ifs.good()) << "Truncated tensor metadata: " << path;
 
     auto tensor = std::make_shared<Tensor>(dims, dtype, Device());
     CHECK_EQ(bytes, tensor->SizeInBytes())
         << "Tensor bytes mismatch for key: " << name;
     ifs.read(reinterpret_cast<char *>(tensor->DataPtr()),
              static_cast<std::streamsize>(bytes));
+    CHECK(ifs.good()) << "Truncated tensor data: " << path;
     state.emplace(name, tensor);
   }
 

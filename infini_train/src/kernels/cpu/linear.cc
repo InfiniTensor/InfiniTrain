@@ -119,7 +119,13 @@ std::shared_ptr<Tensor> LinearBackwardBias(
   */
   auto grad_bias = std::make_shared<Tensor>(std::vector<int64_t>{out_features},
                                             DataType::kFLOAT32);
-  grad_bias->EigenVector() = grad_output->EigenMatrix().colwise().sum();
+  const auto rows = grad_output->EigenMatrix();
+  CHECK_EQ(rows.cols(), out_features);
+  Eigen::RowVectorXd sum = Eigen::RowVectorXd::Zero(out_features);
+  for (int64_t i = 0; i < rows.rows(); ++i) {
+    sum += rows.row(i).cast<double>();
+  }
+  grad_bias->EigenVector() = sum.cast<float>();
   return grad_bias;
 }
 

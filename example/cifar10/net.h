@@ -33,7 +33,7 @@ struct CifarResNet18Config {
       {.out_channels = 256, .num_blocks = 2, .stride = 2},
       {.out_channels = 512, .num_blocks = 2, .stride = 2},
   };
-  float bn_eps = 1e-5f;
+  double bn_eps = 1e-5;
   float bn_momentum = 0.1f;
 };
 
@@ -62,7 +62,7 @@ struct CifarMobileNetV2Config {
       {.expand_ratio = 6, .out_channels = 160, .num_blocks = 3, .stride = 2},
       {.expand_ratio = 6, .out_channels = 320, .num_blocks = 1, .stride = 1},
   };
-  float bn_eps = 1e-5f;
+  double bn_eps = 1e-5;
   float bn_momentum = 0.1f;
 };
 
@@ -72,7 +72,7 @@ class BasicBlock : public nn::CloneableModule<BasicBlock> {
   static constexpr int64_t kExpansion = 1;
 
   BasicBlock(int64_t in_planes, int64_t planes, int64_t stride = 1,
-             float bn_eps = 1e-5f, float bn_momentum = 0.1f,
+             double bn_eps = 1e-5, float bn_momentum = 0.1f,
              Device device = Device());
 
   std::vector<std::shared_ptr<Tensor>> Forward(
@@ -94,7 +94,7 @@ class CifarResNet18 : public nn::CloneableModule<CifarResNet18> {
 
  private:
   std::shared_ptr<nn::Module> MakeStage(const ResNetStageConfig &stage,
-                                        float bn_eps, float bn_momentum,
+                                        double bn_eps, float bn_momentum,
                                         Device device);
   void InitWeights();
 
@@ -106,7 +106,7 @@ class InvertedResidual : public nn::CloneableModule<InvertedResidual> {
   static constexpr char kType[] = "InvertedResidual";
 
   InvertedResidual(int64_t inp, int64_t oup, int64_t stride,
-                   int64_t expand_ratio, float bn_eps = 1e-5f,
+                   int64_t expand_ratio, double bn_eps = 1e-5,
                    float bn_momentum = 0.1f, Device device = Device());
 
   std::vector<std::shared_ptr<Tensor>> Forward(
