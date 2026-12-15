@@ -4504,4 +4504,258 @@ TEST_P(AutogradVisionTest, V25FusedWinogradS2AndPointwiseExact) {
   }
 }
 
+TEST_P(AutogradVisionTest, V26PackedReg4x4Reg8x8AndWinogradExact) {
+  if (!GetDevice().IsCUDA()) {
+    GTEST_SKIP() << "V26 CUDA kernels run on CUDA only.";
+  }
+
+  auto expect_close = [&](const std::shared_ptr<Tensor> &a,
+                          const std::shared_ptr<Tensor> &b, float tol,
+                          const char *tag) {
+    ASSERT_NE(a, nullptr) << tag;
+    ASSERT_NE(b, nullptr) << tag;
+    auto ha = (a->Dtype() == DataType::kFLOAT32)
+                  ? a->To(Device())
+                  : a->To(DataType::kFLOAT32).To(Device());
+    auto hb = (b->Dtype() == DataType::kFLOAT32)
+                  ? b->To(Device())
+                  : b->To(DataType::kFLOAT32).To(Device());
+    core::GetDeviceGuardImpl(GetDevice().type())
+        ->SynchronizeDevice(GetDevice());
+    ASSERT_EQ(ha.NumElements(), hb.NumElements()) << tag;
+    const float *pa = static_cast<const float *>(ha.DataPtr());
+    const float *pb = static_cast<const float *>(hb.DataPtr());
+    float max_diff = 0.0f;
+    double sum_diff = 0.0;
+    int64_t worst_i = 0;
+    for (int64_t i = 0; i < ha.NumElements(); ++i) {
+      const float d = std::fabs(pa[i] - pb[i]);
+      sum_diff += d;
+      if (d > max_diff) {
+        max_diff = d;
+        worst_i = i;
+      }
+    }
+    const double mean_diff =
+        sum_diff / static_cast<double>(std::max<int64_t>(1, ha.NumElements()));
+    EXPECT_LE(max_diff, tol)
+        << tag << " max_diff=" << max_diff << " mean_diff=" << mean_diff
+        << " worst_i=" << worst_i << " a=" << pa[worst_i]
+        << " b=" << pb[worst_i];
+  };
+
+  auto check_mean = [&](const std::shared_ptr<Tensor> &a,
+                        const std::shared_ptr<Tensor> &b, double mtol,
+                        const char *tag) {
+    ASSERT_NE(a, nullptr) << tag;
+    ASSERT_NE(b, nullptr) << tag;
+    auto ha = (a->Dtype() == DataType::kFLOAT32)
+                  ? a->To(Device())
+                  : a->To(DataType::kFLOAT32).To(Device());
+    auto hb = (b->Dtype() == DataType::kFLOAT32)
+                  ? b->To(Device())
+                  : b->To(DataType::kFLOAT32).To(Device());
+    core::GetDeviceGuardImpl(GetDevice().type())
+        ->SynchronizeDevice(GetDevice());
+    ASSERT_EQ(ha.NumElements(), hb.NumElements()) << tag;
+    const float *pa = static_cast<const float *>(ha.DataPtr());
+    const float *pb = static_cast<const float *>(hb.DataPtr());
+    double s = 0.0;
+    for (int64_t i = 0; i < ha.NumElements(); ++i) {
+      s += std::fabs(pa[i] - pb[i]);
+    }
+    EXPECT_LE(s / static_cast<double>(ha.NumElements()), mtol) << tag;
+  };
+
+  // 1) V26-1 (Reg4x4BackwardPackBf16 N=128 & N=256),
+  //    V26-2 (S2P1SinglePassForward<16, MinBlocks=4> C=144 N=64),
+  //    V26-3 (512-thread Reg8x8Forward512 S1 & S2 N=256) vs CPU FP32 ref
+  //    plus 2-run bit-exact determinism.
+  struct DwBnV26Case {
+    int64_t N;
+    int64_t C;
+    int64_t H;
+    int64_t stride;
+    DataType w_dt;
+    const char *name;
+  };
+  const std::vector<DwBnV26Case> dw_cases = {
+      {128, 32, 4, 1, DataType::kBFLOAT16, "v26_1_reg4x4_pack_n128_wbf16"},
+      {256, 32, 4, 1, DataType::kBFLOAT16, "v26_1_reg4x4_pack_n256_wbf16"},
+      {256, 32, 4, 1, DataType::kFLOAT32, "v26_1_reg4x4_pack_n256_wfp32"},
+      {64, 144, 16, 2, DataType::kBFLOAT16, "v26_2_s2_16x16_lb4_wbf16"},
+      {256, 32, 8, 1, DataType::kBFLOAT16, "v26_3_reg8x8_s1_fwd512_n256"},
+      {256, 32, 8, 2, DataType::kBFLOAT16, "v26_3_reg8x8_s2_fwd512_n256"},
+  };
+  for (const auto &tc : dw_cases) {
+    const int64_t Ho = (tc.stride == 1) ? tc.H : (tc.H / 2);
+    std::vector<float> xv(static_cast<size_t>(tc.N * tc.C * tc.H * tc.H));
+    std::vector<float> dyv(static_cast<size_t>(tc.N * tc.C * Ho * Ho));
+    std::vector<float> dwv(static_cast<size_t>(tc.C * 9));
+    std::vector<float> w1v(static_cast<size_t>(tc.C)),
+        b1v(static_cast<size_t>(tc.C)), w2v(static_cast<size_t>(tc.C)),
+        b2v(static_cast<size_t>(tc.C)), rm1v(static_cast<size_t>(tc.C)),
+        rv1v(static_cast<size_t>(tc.C)), rm2v(static_cast<size_t>(tc.C)),
+        rv2v(static_cast<size_t>(tc.C));
+    for (size_t i = 0; i < xv.size(); ++i) {
+      xv[i] =
+          static_cast<float>((static_cast<int>(i * 13 + 7) % 29) - 14) * 0.04f;
+    }
+    for (size_t i = 0; i < dyv.size(); ++i) {
+      dyv[i] =
+          static_cast<float>((static_cast<int>(i * 11 + 5) % 19) - 9) * 0.02f;
+    }
+    for (size_t i = 0; i < dwv.size(); ++i) {
+      dwv[i] =
+          static_cast<float>((static_cast<int>(i * 17 + 3) % 23) - 11) * 0.05f;
+    }
+    for (int64_t c = 0; c < tc.C; ++c) {
+      w1v[c] = 0.85f + 0.004f * static_cast<float>(c % 11);
+      b1v[c] = -0.05f + 0.003f * static_cast<float>(c % 9);
+      w2v[c] = 0.90f + 0.003f * static_cast<float>(c % 13);
+      b2v[c] = 0.03f - 0.002f * static_cast<float>(c % 7);
+      rm1v[c] = 0.02f * static_cast<float>((c % 5) - 2);
+      rv1v[c] = 0.9f + 0.02f * static_cast<float>(c % 7);
+      rm2v[c] = -0.01f * static_cast<float>((c % 5) - 2);
+      rv2v[c] = 1.0f + 0.02f * static_cast<float>(c % 5);
+    }
+
+    auto run_dwb = [&](Device dev, DataType x_dt, DataType w_dt) {
+      auto make_t = [&](const std::vector<float> &v,
+                        const std::vector<int64_t> &dims, DataType dt,
+                        bool req_grad) {
+        auto tf =
+            std::make_shared<Tensor>(v.data(), dims, DataType::kFLOAT32, dev);
+        auto t = (dt == DataType::kFLOAT32)
+                     ? tf
+                     : std::make_shared<Tensor>(tf->To(dt));
+        t->set_requires_grad(req_grad);
+        return t;
+      };
+      auto x = make_t(xv, {tc.N, tc.C, tc.H, tc.H}, x_dt, true);
+      auto dw = make_t(dwv, {tc.C, 1, 3, 3}, w_dt, true);
+      auto w1 = make_t(w1v, {tc.C}, w_dt, true);
+      auto b1 = make_t(b1v, {tc.C}, w_dt, true);
+      auto w2 = make_t(w2v, {tc.C}, w_dt, true);
+      auto b2 = make_t(b2v, {tc.C}, w_dt, true);
+      auto rm1 = make_t(rm1v, {tc.C}, DataType::kFLOAT32, false);
+      auto rv1 = make_t(rv1v, {tc.C}, DataType::kFLOAT32, false);
+      auto rm2 = make_t(rm2v, {tc.C}, DataType::kFLOAT32, false);
+      auto rv2 = make_t(rv2v, {tc.C}, DataType::kFLOAT32, false);
+      auto dy = make_t(dyv, {tc.N, tc.C, Ho, Ho}, x_dt, false);
+      auto y = std::make_shared<
+                   autograd::FusedBatchNorm2dActDepthwiseConv3x3BatchNorm2d>(
+                   tc.stride, true, 0.1f, 1e-5f, rm1, rv1, nullptr, 2, true,
+                   0.1f, 1e-5f, rm2, rv2, nullptr, 2, true)
+                   ->Apply({x, dw, w1, b1, w2, b2})[0];
+      y->Backward(dy);
+      return std::tuple{y,          rm1,        rv1,        rm2,
+                        rv2,        x->grad(),  dw->grad(), w1->grad(),
+                        b1->grad(), w2->grad(), b2->grad()};
+    };
+
+    auto [yc, rm1c, rv1c, rm2c, rv2c, dxc, ddwc, dw1c, db1c, dw2c, db2c] =
+        run_dwb(Device(), DataType::kFLOAT32, DataType::kFLOAT32);
+    auto [y0, rm10, rv10, rm20, rv20, dx0, ddw0, dw10, db10, dw20, db20] =
+        run_dwb(GetDevice(), DataType::kBFLOAT16, tc.w_dt);
+    auto [y1, rm11, rv11, rm21, rv21, dx1, ddw1, dw11, db11, dw21, db21] =
+        run_dwb(GetDevice(), DataType::kBFLOAT16, tc.w_dt);
+
+    check_mean(yc, y0, 1e-2, tc.name);
+    check_mean(rm1c, rm10, 2e-3, tc.name);
+    check_mean(rv1c, rv10, 5e-3, tc.name);
+    check_mean(rm2c, rm20, 5e-3, tc.name);
+    check_mean(rv2c, rv20, 1e-2, tc.name);
+    check_mean(dxc, dx0, 1e-2, tc.name);
+    check_mean(ddwc, ddw0, 5e-1, tc.name);
+    check_mean(dw1c, dw10, 5e-1, tc.name);
+    check_mean(db1c, db10, 5e-1, tc.name);
+    check_mean(dw2c, dw20, 5e-1, tc.name);
+    check_mean(db2c, db20, 5e-1, tc.name);
+
+    expect_close(y0, y1, 0.0f, tc.name);
+    expect_close(rm10, rm11, 0.0f, tc.name);
+    expect_close(rv10, rv11, 0.0f, tc.name);
+    expect_close(rm20, rm21, 0.0f, tc.name);
+    expect_close(rv20, rv21, 0.0f, tc.name);
+    expect_close(dx0, dx1, 0.0f, tc.name);
+    expect_close(ddw0, ddw1, 0.0f, tc.name);
+    expect_close(dw10, dw11, 0.0f, tc.name);
+    expect_close(db10, db11, 0.0f, tc.name);
+    expect_close(dw20, dw21, 0.0f, tc.name);
+    expect_close(db20, db21, 0.0f, tc.name);
+  }
+
+  // 2) V26-4 (WinogradBatchedFwdDx64x64<3> M=512 K=512 N>=256),
+  //    V26-5 (WinogradBatchedDw<32,32,64,3> layer1) +
+  //    V26-6A (WinogradF4x3DualGradOutputTransformSharedLb4Bf16),
+  //    V26-6B (DirectConv3x3S2P1BwdInput<3>),
+  //    V26-7 (WinogradBatchedFwdDxLb3Bf16<32,2> on sm_120).
+  struct ConvV26Case {
+    int64_t N;
+    int64_t C_in;
+    int64_t C_out;
+    int64_t H;
+    int64_t stride;
+    const char *name;
+  };
+  const std::vector<ConvV26Case> conv_cases = {
+      {16, 64, 64, 32, 1, "v26_5_6a_wino_l1_dw32x32_dualdy_lb4"},
+      {256, 512, 512, 4, 1, "v26_4_wino_l4_fwddx_64x64_s3"},
+      {32, 128, 128, 16, 1, "v26_7_wino_l2_fwddx_lb3"},
+      {32, 64, 128, 32, 2, "v26_6b_direct_s2_bwd_input_lb3"},
+  };
+  for (const auto &cc : conv_cases) {
+    const int64_t Ho = (cc.stride == 1) ? cc.H : (cc.H / 2);
+    std::vector<float> xv(static_cast<size_t>(cc.N * cc.C_in * cc.H * cc.H));
+    std::vector<float> wv(static_cast<size_t>(cc.C_out * cc.C_in * 9));
+    std::vector<float> dyv(static_cast<size_t>(cc.N * cc.C_out * Ho * Ho));
+    const float ws = 0.08f / std::sqrt(static_cast<float>(cc.C_in * 9));
+    for (size_t i = 0; i < xv.size(); ++i) {
+      xv[i] =
+          static_cast<float>((static_cast<int>(i * 11 + 3) % 23) - 11) * 0.03f;
+    }
+    for (size_t i = 0; i < wv.size(); ++i) {
+      wv[i] = static_cast<float>((static_cast<int>(i * 17 + 5) % 27) - 13) * ws;
+    }
+    for (size_t i = 0; i < dyv.size(); ++i) {
+      dyv[i] =
+          static_cast<float>((static_cast<int>(i * 7 + 9) % 19) - 9) * 0.02f;
+    }
+
+    auto run_conv = [&](DataType dt) {
+      auto make_t = [&](const std::vector<float> &v,
+                        const std::vector<int64_t> &dims, bool req_grad) {
+        auto tf = std::make_shared<Tensor>(v.data(), dims, DataType::kFLOAT32,
+                                           GetDevice());
+        auto t = (dt == DataType::kFLOAT32)
+                     ? tf
+                     : std::make_shared<Tensor>(tf->To(dt));
+        t->set_requires_grad(req_grad);
+        return t;
+      };
+      auto x = make_t(xv, {cc.N, cc.C_in, cc.H, cc.H}, true);
+      auto w = make_t(wv, {cc.C_out, cc.C_in, 3, 3}, true);
+      auto dy = make_t(dyv, {cc.N, cc.C_out, Ho, Ho}, false);
+      auto y = std::make_shared<autograd::Conv2d>(
+                   std::pair<int64_t, int64_t>{cc.stride, cc.stride},
+                   std::pair<int64_t, int64_t>{1, 1},
+                   std::pair<int64_t, int64_t>{1, 1}, 1)
+                   ->Apply({x, w})[0];
+      y->Backward(dy);
+      return std::tuple{y, x->grad(), w->grad()};
+    };
+
+    auto [yf, dxf, dwf] = run_conv(DataType::kFLOAT32);
+    auto [yb0, dxb0, dwb0] = run_conv(DataType::kBFLOAT16);
+    auto [yb1, dxb1, dwb1] = run_conv(DataType::kBFLOAT16);
+    check_mean(yf, yb0, 5e-3, cc.name);
+    check_mean(dxf, dxb0, 5e-3, cc.name);
+    check_mean(dwf, dwb0, 0.25, cc.name);
+    expect_close(yb0, yb1, 0.0f, cc.name);
+    expect_close(dxb0, dxb1, 0.0f, cc.name);
+    expect_close(dwb0, dwb1, 0.0f, cc.name);
+  }
+}
+
 INFINI_TRAIN_REGISTER_TEST(AutogradVisionTest);

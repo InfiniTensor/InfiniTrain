@@ -100,6 +100,32 @@ inline int GetV24DwXRegCacheMode() {
   return mode;
 }
 
+inline int GetV26Reg4x4BwdMode() {
+  static const int mode = []() -> int {
+    const char *env = std::getenv("INFINITRAIN_V26_REG4X4_BWD");
+    return env != nullptr ? std::atoi(env) : 1;  // V26-1 locked 4/4 (+88..+425)
+  }();
+  return mode;
+}
+
+inline int GetV26S2FwdLbMode() {
+  static const int mode = []() -> int {
+    const char *env = std::getenv("INFINITRAIN_V26_S2FWD_LB");
+    return env != nullptr ? std::atoi(env)
+                          : 1;  // V26-2 locked BF16 (+94 sm120)
+  }();
+  return mode;
+}
+
+inline int GetV26Reg8x8Fwd512Mode() {
+  static const int mode = []() -> int {
+    const char *env = std::getenv("INFINITRAIN_V26_REG8X8_FWD512");
+    return env != nullptr ? std::atoi(env)
+                          : 3;  // V26-3 locked BF16 (+125/+353)
+  }();
+  return mode;
+}
+
 template <typename T>
 inline bool UseDwBnReg8x8BwdForType() {
   // Register-cached 8x8 Backward eliminates Pass-2 DRAM re-reads of x & dy:
@@ -3900,6 +3926,267 @@ __launch_bounds__(BLOCK_SIZE) void FusedBnDwBnS1P1Reg4x4ForwardKernel(
   }
 }
 
+// V26-1: Packed-BF16 x_raw[2] (8 regs instead of 16) + explicit launch bounds
+// for 4x4 Backward to eliminate sm_120 REG:142 1-CTA/SM occupancy cliff.
+template <int BLOCK_SIZE, typename TWeight, int ActType, int MinBlocks>
+__global__
+__launch_bounds__(BLOCK_SIZE, MinBlocks) void FusedBnDwBnS1P1Reg4x4BackwardPackBf16Kernel(
+    const __nv_bfloat16 *__restrict__ x_ptr,
+    const TWeight *__restrict__ dw_w_ptr, const TWeight *__restrict__ bn1_w_ptr,
+    const TWeight *__restrict__ bn1_b_ptr,
+    const TWeight *__restrict__ bn2_w_ptr,
+    const TWeight *__restrict__ bn2_b_ptr, const float *__restrict__ save_mean1,
+    const float *__restrict__ save_invstd1,
+    const float *__restrict__ save_mean2,
+    const float *__restrict__ save_invstd2,
+    const __nv_bfloat16 *__restrict__ dy_ptr, int32_t N, int32_t C,
+    bool training, __nv_bfloat16 *__restrict__ dx_ptr,
+    TWeight *__restrict__ dw_dw_ptr, TWeight *__restrict__ dw_bn1_ptr,
+    TWeight *__restrict__ db_bn1_ptr, TWeight *__restrict__ dw_bn2_ptr,
+    TWeight *__restrict__ db_bn2_ptr) {
+  __shared__ float s_bcast[2];
+  const int32_t c = static_cast<int32_t>(blockIdx.x);
+  if (c >= C) {
+    return;
+  }
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const TWeight *w_c = dw_w_ptr + static_cast<int64_t>(c) * 9;
+  const float w0 = common::cuda::Cast<float>(w_c[0]);
+  const float w1 = common::cuda::Cast<float>(w_c[1]);
+  const float w2 = common::cuda::Cast<float>(w_c[2]);
+  const float w3 = common::cuda::Cast<float>(w_c[3]);
+  const float w4 = common::cuda::Cast<float>(w_c[4]);
+  const float w5 = common::cuda::Cast<float>(w_c[5]);
+  const float w6 = common::cuda::Cast<float>(w_c[6]);
+  const float w7 = common::cuda::Cast<float>(w_c[7]);
+  const float w8 = common::cuda::Cast<float>(w_c[8]);
+
+  const float mean1 = save_mean1[c];
+  const float invstd1 = save_invstd1[c];
+  const float gamma1 =
+      bn1_w_ptr ? common::cuda::Cast<float>(bn1_w_ptr[c]) : 1.0f;
+  const float beta1 =
+      bn1_b_ptr ? common::cuda::Cast<float>(bn1_b_ptr[c]) : 0.0f;
+  const float scale1 = gamma1 * invstd1;
+  const float shift1 = beta1 - mean1 * scale1;
+
+  const float mean2 = save_mean2[c];
+  const float invstd2 = save_invstd2[c];
+  const float gamma2 =
+      bn2_w_ptr ? common::cuda::Cast<float>(bn2_w_ptr[c]) : 1.0f;
+  const float beta2 =
+      bn2_b_ptr ? common::cuda::Cast<float>(bn2_b_ptr[c]) : 0.0f;
+  const float scale2 = gamma2 * invstd2;
+  const float shift2 = beta2 - mean2 * scale2;
+  const float inv_M = 1.0f / static_cast<float>(static_cast<int64_t>(N) * 16);
+  const bool need_dy1 =
+      (dx_ptr != nullptr || dw_bn1_ptr != nullptr || db_bn1_ptr != nullptr);
+
+  auto eval_z_at = [&](const float(&y1)[4][4], int r, int s) -> float {
+    float acc = y1[r][s] * w4;
+    if (r > 0) {
+      if (s > 0) acc = fmaf(y1[r - 1][s - 1], w0, acc);
+      acc = fmaf(y1[r - 1][s], w1, acc);
+      if (s < 3) acc = fmaf(y1[r - 1][s + 1], w2, acc);
+    }
+    if (s > 0) acc = fmaf(y1[r][s - 1], w3, acc);
+    if (s < 3) acc = fmaf(y1[r][s + 1], w5, acc);
+    if (r < 3) {
+      if (s > 0) acc = fmaf(y1[r + 1][s - 1], w6, acc);
+      acc = fmaf(y1[r + 1][s], w7, acc);
+      if (s < 3) acc = fmaf(y1[r + 1][s + 1], w8, acc);
+    }
+    return acc;
+  };
+
+  auto unpack_raw = [](const uint4(&raw)[2], float(&out)[4][4]) {
+    const __nv_bfloat162 *p0 =
+        reinterpret_cast<const __nv_bfloat162 *>(&raw[0]);
+    const __nv_bfloat162 *p1 =
+        reinterpret_cast<const __nv_bfloat162 *>(&raw[1]);
+    const float2 f00 = __bfloat1622float2(p0[0]);
+    const float2 f01 = __bfloat1622float2(p0[1]);
+    const float2 f10 = __bfloat1622float2(p0[2]);
+    const float2 f11 = __bfloat1622float2(p0[3]);
+    const float2 f20 = __bfloat1622float2(p1[0]);
+    const float2 f21 = __bfloat1622float2(p1[1]);
+    const float2 f30 = __bfloat1622float2(p1[2]);
+    const float2 f31 = __bfloat1622float2(p1[3]);
+    out[0][0] = f00.x;
+    out[0][1] = f00.y;
+    out[0][2] = f01.x;
+    out[0][3] = f01.y;
+    out[1][0] = f10.x;
+    out[1][1] = f10.y;
+    out[1][2] = f11.x;
+    out[1][3] = f11.y;
+    out[2][0] = f20.x;
+    out[2][1] = f20.y;
+    out[2][2] = f21.x;
+    out[2][3] = f21.y;
+    out[3][0] = f30.x;
+    out[3][1] = f30.y;
+    out[3][2] = f31.x;
+    out[3][3] = f31.y;
+  };
+
+  float dw_acc[9] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+  uint4 x_raw[2];
+  float y1[4][4];
+  float dy[4][4];
+  float s_dy2 = 0.0f;
+  float s_dy2_z = 0.0f;
+  const bool active = (tid < N);
+  const int64_t off = (static_cast<int64_t>(tid) * C + c) * 16;
+  if (active) {
+    x_raw[0] = *reinterpret_cast<const uint4 *>(x_ptr + off);
+    x_raw[1] = *reinterpret_cast<const uint4 *>(x_ptr + off + 8);
+    Load4x4Img<__nv_bfloat16>(dy_ptr + off, dy);
+    unpack_raw(x_raw, y1);
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+#pragma unroll
+      for (int s = 0; s < 4; ++s) {
+        y1[r][s] =
+            ApplyDwBnActFwdFloat<ActType>(fmaf(y1[r][s], scale1, shift1));
+      }
+    }
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+#pragma unroll
+      for (int s = 0; s < 4; ++s) {
+        const float z = eval_z_at(y1, r, s);
+        const float dm =
+            MaskDwBnActDy<__nv_bfloat16, ActType>(z, scale2, shift2, dy[r][s]);
+        dy[r][s] = dm;
+        s_dy2 += dm;
+        s_dy2_z = fmaf(dm, z - mean2, s_dy2_z);
+      }
+    }
+  }
+
+  BlockReduceSum2FP32<BLOCK_SIZE>(s_dy2, s_dy2_z);
+  if (tid == 0) {
+    const float sum_dy2_zhat = s_dy2_z * invstd2;
+    if (dw_bn2_ptr != nullptr) {
+      dw_bn2_ptr[c] = common::cuda::Cast<TWeight>(sum_dy2_zhat);
+    }
+    if (db_bn2_ptr != nullptr) {
+      db_bn2_ptr[c] = common::cuda::Cast<TWeight>(s_dy2);
+    }
+    const float mean_dy2 = s_dy2 * inv_M;
+    const float k_z = sum_dy2_zhat * inv_M * invstd2;
+    s_bcast[0] = training ? (-scale2 * k_z) : 0.0f;
+    s_bcast[1] = training ? (scale2 * (mean2 * k_z - mean_dy2)) : 0.0f;
+  }
+  __syncthreads();
+  const float a_z2 = s_bcast[0];
+  const float b_c2 = s_bcast[1];
+
+  float s_dy1 = 0.0f;
+  float s_dy1_x = 0.0f;
+  if (active) {
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+#pragma unroll
+      for (int s = 0; s < 4; ++s) {
+        const float z = eval_z_at(y1, r, s);
+        dy[r][s] = fmaf(scale2, dy[r][s], fmaf(a_z2, z, b_c2));
+      }
+    }
+    if (dw_dw_ptr != nullptr) {
+#pragma unroll
+      for (int r = 0; r < 4; ++r) {
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+          const float d = dy[r][s];
+          if (r > 0) {
+            if (s > 0) dw_acc[0] = fmaf(d, y1[r - 1][s - 1], dw_acc[0]);
+            dw_acc[1] = fmaf(d, y1[r - 1][s], dw_acc[1]);
+            if (s < 3) dw_acc[2] = fmaf(d, y1[r - 1][s + 1], dw_acc[2]);
+          }
+          if (s > 0) dw_acc[3] = fmaf(d, y1[r][s - 1], dw_acc[3]);
+          dw_acc[4] = fmaf(d, y1[r][s], dw_acc[4]);
+          if (s < 3) dw_acc[5] = fmaf(d, y1[r][s + 1], dw_acc[5]);
+          if (r < 3) {
+            if (s > 0) dw_acc[6] = fmaf(d, y1[r + 1][s - 1], dw_acc[6]);
+            dw_acc[7] = fmaf(d, y1[r + 1][s], dw_acc[7]);
+            if (s < 3) dw_acc[8] = fmaf(d, y1[r + 1][s + 1], dw_acc[8]);
+          }
+        }
+      }
+    }
+    if (need_dy1) {
+      float x_tmp[4][4];
+      unpack_raw(x_raw, x_tmp);
+#pragma unroll
+      for (int r = 0; r < 4; ++r) {
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+          float acc = dy[r][s] * w4;
+          if (r > 0) {
+            if (s > 0) acc = fmaf(dy[r - 1][s - 1], w8, acc);
+            acc = fmaf(dy[r - 1][s], w7, acc);
+            if (s < 3) acc = fmaf(dy[r - 1][s + 1], w6, acc);
+          }
+          if (s > 0) acc = fmaf(dy[r][s - 1], w5, acc);
+          if (s < 3) acc = fmaf(dy[r][s + 1], w3, acc);
+          if (r < 3) {
+            if (s > 0) acc = fmaf(dy[r + 1][s - 1], w2, acc);
+            acc = fmaf(dy[r + 1][s], w1, acc);
+            if (s < 3) acc = fmaf(dy[r + 1][s + 1], w0, acc);
+          }
+          const float dm1 =
+              MaskDwBnActDy<float, ActType>(x_tmp[r][s], scale1, shift1, acc);
+          y1[r][s] = dm1;
+          s_dy1 += dm1;
+          s_dy1_x = fmaf(dm1, x_tmp[r][s] - mean1, s_dy1_x);
+        }
+      }
+    }
+  }
+
+  if (need_dy1) {
+    BlockReduceSum2FP32<BLOCK_SIZE>(s_dy1, s_dy1_x);
+    if (tid == 0) {
+      const float sum_dy1_xhat = s_dy1_x * invstd1;
+      if (dw_bn1_ptr != nullptr) {
+        dw_bn1_ptr[c] = common::cuda::Cast<TWeight>(sum_dy1_xhat);
+      }
+      if (db_bn1_ptr != nullptr) {
+        db_bn1_ptr[c] = common::cuda::Cast<TWeight>(s_dy1);
+      }
+      const float mean_dy1 = s_dy1 * inv_M;
+      const float k_x = sum_dy1_xhat * inv_M * invstd1;
+      s_bcast[0] = training ? (-scale1 * k_x) : 0.0f;
+      s_bcast[1] = training ? (scale1 * (mean1 * k_x - mean_dy1)) : 0.0f;
+    }
+    __syncthreads();
+    if (dx_ptr != nullptr && active) {
+      const float a_x1 = s_bcast[0];
+      const float b_c1 = s_bcast[1];
+      float x_tmp[4][4];
+      unpack_raw(x_raw, x_tmp);
+#pragma unroll
+      for (int r = 0; r < 4; ++r) {
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+          x_tmp[r][s] = fmaf(scale1, y1[r][s], fmaf(a_x1, x_tmp[r][s], b_c1));
+        }
+      }
+      Store4x4Img<__nv_bfloat16>(dx_ptr + off, x_tmp);
+    }
+  }
+
+  if (dw_dw_ptr != nullptr) {
+    const float sum = BlockReduce9Elem<BLOCK_SIZE>(dw_acc);
+    if (tid < 9) {
+      dw_dw_ptr[static_cast<int64_t>(c) * 9 + tid] =
+          common::cuda::Cast<TWeight>(sum);
+    }
+  }
+}
+
 template <int BLOCK_SIZE, typename T, typename TWeight, int ActType>
 __global__
 __launch_bounds__(BLOCK_SIZE) void FusedBnDwBnS1P1Reg4x4BackwardKernel(
@@ -4465,6 +4752,214 @@ __global__ __launch_bounds__(256) void FusedBnDwBnS1P1Reg8x8ForwardKernel(
 #pragma unroll
   for (int it = 0; it < 4; ++it) {
     const int32_t n = it * 32 + im;
+    if (n < N) {
+      float yf[8];
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        yf[j] =
+            ApplyDwBnActFwdFloat<ActType>(fmaf(buf_reg[it][j], scale2, shift2));
+      }
+      StoreVec8Float<T>(
+          y_ptr + (static_cast<int64_t>(n) * C + c) * 64 + row * 8, yf);
+    }
+  }
+}
+
+// V26-3: 512-thread Single-pass Reg8x8 Forward for 128 < N <= 256 (1 DRAM read,
+// 1 Conv3x3, 1 DRAM write, 28KB SMEM, 2 CTAs/SM = 1024 thr/SM, STACK:0!).
+template <typename T, typename TWeight, int ActType>
+__global__ __launch_bounds__(512, 2) void FusedBnDwBnS1P1Reg8x8Forward512Kernel(
+    const T *__restrict__ x_ptr, const TWeight *__restrict__ dw_w_ptr,
+    const TWeight *__restrict__ bn1_w_ptr,
+    const TWeight *__restrict__ bn1_b_ptr,
+    const TWeight *__restrict__ bn2_w_ptr,
+    const TWeight *__restrict__ bn2_b_ptr, int32_t N, int32_t C, double inv_M,
+    double inv_M_unbiased, float *__restrict__ save_mean1,
+    float *__restrict__ save_invstd1, float *__restrict__ running_mean1,
+    float *__restrict__ running_var1,
+    int64_t *__restrict__ num_batches_tracked1, float *__restrict__ save_mean2,
+    float *__restrict__ save_invstd2, float *__restrict__ running_mean2,
+    float *__restrict__ running_var2,
+    int64_t *__restrict__ num_batches_tracked2, T *__restrict__ y_ptr,
+    float momentum1, float eps1, float momentum2, float eps2) {
+  __shared__ float smem[64][10][11];
+  __shared__ float s_bcast[2];
+
+  const int32_t c = static_cast<int32_t>(blockIdx.x);
+  if (c >= C) {
+    return;
+  }
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t im = tid >> 3;
+  const int32_t row = tid & 7;
+
+  if (row == 0) {
+    smem[im][0][0] = 0.0f;
+    smem[im][0][9] = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      smem[im][0][1 + j] = 0.0f;
+    }
+  }
+  if (row == 7) {
+    smem[im][9][0] = 0.0f;
+    smem[im][9][9] = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      smem[im][9][1 + j] = 0.0f;
+    }
+  }
+  smem[im][row + 1][0] = 0.0f;
+  smem[im][row + 1][9] = 0.0f;
+  __syncwarp();
+
+  const TWeight *w_c = dw_w_ptr + static_cast<int64_t>(c) * 9;
+  const float w0 = common::cuda::Cast<float>(w_c[0]);
+  const float w1 = common::cuda::Cast<float>(w_c[1]);
+  const float w2 = common::cuda::Cast<float>(w_c[2]);
+  const float w3 = common::cuda::Cast<float>(w_c[3]);
+  const float w4 = common::cuda::Cast<float>(w_c[4]);
+  const float w5 = common::cuda::Cast<float>(w_c[5]);
+  const float w6 = common::cuda::Cast<float>(w_c[6]);
+  const float w7 = common::cuda::Cast<float>(w_c[7]);
+  const float w8 = common::cuda::Cast<float>(w_c[8]);
+  const float gamma1 =
+      bn1_w_ptr ? common::cuda::Cast<float>(bn1_w_ptr[c]) : 1.0f;
+  const float beta1 =
+      bn1_b_ptr ? common::cuda::Cast<float>(bn1_b_ptr[c]) : 0.0f;
+  const float gamma2 =
+      bn2_w_ptr ? common::cuda::Cast<float>(bn2_w_ptr[c]) : 1.0f;
+  const float beta2 =
+      bn2_b_ptr ? common::cuda::Cast<float>(bn2_b_ptr[c]) : 0.0f;
+
+  float buf_reg[4][8];
+  float local_sum1 = 0.0f;
+#pragma unroll
+  for (int it = 0; it < 4; ++it) {
+    const int32_t n = it * 64 + im;
+    if (n < N) {
+      LoadVec8Float<T>(x_ptr + (static_cast<int64_t>(n) * C + c) * 64 + row * 8,
+                       buf_reg[it]);
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        local_sum1 += buf_reg[it][j];
+      }
+    }
+  }
+  BlockReduceSum1FP32<512>(local_sum1);
+  if (tid == 0) {
+    s_bcast[0] = static_cast<float>(static_cast<double>(local_sum1) * inv_M);
+  }
+  __syncthreads();
+  const float mean1 = s_bcast[0];
+
+  float local_sq1 = 0.0f;
+#pragma unroll
+  for (int it = 0; it < 4; ++it) {
+    if (it * 64 + im < N) {
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        const float d = buf_reg[it][j] - mean1;
+        local_sq1 = fmaf(d, d, local_sq1);
+      }
+    }
+  }
+  BlockReduceSum1FP32<512>(local_sq1);
+  if (tid == 0) {
+    const double m2 = static_cast<double>(local_sq1);
+    const float var1 = static_cast<float>(m2 * inv_M);
+    const float invstd1 = 1.0f / sqrtf(var1 + eps1);
+    save_mean1[c] = mean1;
+    save_invstd1[c] = invstd1;
+    if (running_mean1 != nullptr && running_var1 != nullptr) {
+      const float unbiased_var1 = static_cast<float>(m2 * inv_M_unbiased);
+      running_mean1[c] =
+          (1.0f - momentum1) * running_mean1[c] + momentum1 * mean1;
+      running_var1[c] =
+          (1.0f - momentum1) * running_var1[c] + momentum1 * unbiased_var1;
+    }
+    if (c == 0 && num_batches_tracked1 != nullptr) {
+      *num_batches_tracked1 += 1;
+    }
+    const float sc = gamma1 * invstd1;
+    s_bcast[0] = sc;
+    s_bcast[1] = beta1 - mean1 * sc;
+  }
+  __syncthreads();
+  const float scale1 = s_bcast[0];
+  const float shift1 = s_bcast[1];
+
+  float local_sum2 = 0.0f;
+#pragma unroll
+  for (int it = 0; it < 4; ++it) {
+    const int32_t n = it * 64 + im;
+    const bool active = (n < N);
+    if (active) {
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        smem[im][row + 1][1 + j] =
+            ApplyDwBnActFwdFloat<ActType>(fmaf(buf_reg[it][j], scale1, shift1));
+      }
+    }
+    __syncwarp();
+    if (active) {
+      Conv3x3Row8FromSmem(&smem[im][row][0], &smem[im][row + 1][0],
+                          &smem[im][row + 2][0], w0, w1, w2, w3, w4, w5, w6, w7,
+                          w8, buf_reg[it]);
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        local_sum2 += buf_reg[it][j];
+      }
+    }
+    __syncwarp();
+  }
+
+  BlockReduceSum1FP32<512>(local_sum2);
+  if (tid == 0) {
+    s_bcast[0] = static_cast<float>(static_cast<double>(local_sum2) * inv_M);
+  }
+  __syncthreads();
+  const float mean2 = s_bcast[0];
+
+  float local_sq2 = 0.0f;
+#pragma unroll
+  for (int it = 0; it < 4; ++it) {
+    if (it * 64 + im < N) {
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        const float d = buf_reg[it][j] - mean2;
+        local_sq2 = fmaf(d, d, local_sq2);
+      }
+    }
+  }
+  BlockReduceSum1FP32<512>(local_sq2);
+  if (tid == 0) {
+    const double m2 = static_cast<double>(local_sq2);
+    const float var2 = static_cast<float>(m2 * inv_M);
+    const float invstd2 = 1.0f / sqrtf(var2 + eps2);
+    save_mean2[c] = mean2;
+    save_invstd2[c] = invstd2;
+    if (running_mean2 != nullptr && running_var2 != nullptr) {
+      const float unbiased_var2 = static_cast<float>(m2 * inv_M_unbiased);
+      running_mean2[c] =
+          (1.0f - momentum2) * running_mean2[c] + momentum2 * mean2;
+      running_var2[c] =
+          (1.0f - momentum2) * running_var2[c] + momentum2 * unbiased_var2;
+    }
+    if (c == 0 && num_batches_tracked2 != nullptr) {
+      *num_batches_tracked2 += 1;
+    }
+    const float sc = gamma2 * invstd2;
+    s_bcast[0] = sc;
+    s_bcast[1] = beta2 - mean2 * sc;
+  }
+  __syncthreads();
+  const float scale2 = s_bcast[0];
+  const float shift2 = s_bcast[1];
+
+#pragma unroll
+  for (int it = 0; it < 4; ++it) {
+    const int32_t n = it * 64 + im;
     if (n < N) {
       float yf[8];
 #pragma unroll
@@ -6343,10 +6838,227 @@ __global__ __launch_bounds__(256) void FusedBnDwBnS2P1Reg8x8ForwardKernel(
   }
 }
 
-// Single-pass L2-recompute Forward for s=2, SIDE_IN in {8, 16}, blocks_per_c==1
-template <int SIDE_IN, typename T, typename TWeight, int ActType>
+// V26-3: 512-thread Single-pass Reg8x8 Forward for s=2, SIDE_IN=8->4, BF16,
+// 128 < N <= 256 (1 DRAM read, 1 Conv3x3, 1 DRAM write, 28KB SMEM, STACK:0!).
+template <typename TWeight, int ActType>
 __global__
-__launch_bounds__(256, 2) void FusedBnDwBnS2P1SinglePassForwardKernel(
+__launch_bounds__(512, 2) void FusedBnDwBnS2P1Reg8x8Forward512Bf16Kernel(
+    const __nv_bfloat16 *__restrict__ x_ptr,
+    const TWeight *__restrict__ dw_w_ptr, const TWeight *__restrict__ bn1_w_ptr,
+    const TWeight *__restrict__ bn1_b_ptr,
+    const TWeight *__restrict__ bn2_w_ptr,
+    const TWeight *__restrict__ bn2_b_ptr, int32_t N, int32_t C, double inv_M1,
+    double inv_M1_unbiased, double inv_M2, double inv_M2_unbiased,
+    float *__restrict__ save_mean1, float *__restrict__ save_invstd1,
+    float *__restrict__ running_mean1, float *__restrict__ running_var1,
+    int64_t *__restrict__ num_batches_tracked1, float *__restrict__ save_mean2,
+    float *__restrict__ save_invstd2, float *__restrict__ running_mean2,
+    float *__restrict__ running_var2,
+    int64_t *__restrict__ num_batches_tracked2,
+    __nv_bfloat16 *__restrict__ y_ptr, float momentum1, float eps1,
+    float momentum2, float eps2) {
+  __shared__ __nv_bfloat16 sx[128][10][11];
+  __shared__ float s_bcast[2];
+
+  const int32_t c = static_cast<int32_t>(blockIdx.x);
+  if (c >= C) {
+    return;
+  }
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t out_im = tid >> 2;  // 0..127
+  const int32_t oh = tid & 3;       // 0..3
+
+  const __nv_bfloat16 zero_bf16 = common::cuda::Cast<__nv_bfloat16>(0.0f);
+  if (oh == 0) {
+#pragma unroll
+    for (int col = 0; col < 10; ++col) {
+      sx[out_im][0][col] = zero_bf16;
+      sx[out_im][9][col] = zero_bf16;
+    }
+  }
+  sx[out_im][oh * 2 + 1][0] = zero_bf16;
+  sx[out_im][oh * 2 + 1][9] = zero_bf16;
+  sx[out_im][oh * 2 + 2][0] = zero_bf16;
+  sx[out_im][oh * 2 + 2][9] = zero_bf16;
+  __syncwarp();
+
+  const TWeight *w_c = dw_w_ptr + static_cast<int64_t>(c) * 9;
+  const float w0 = common::cuda::Cast<float>(w_c[0]);
+  const float w1 = common::cuda::Cast<float>(w_c[1]);
+  const float w2 = common::cuda::Cast<float>(w_c[2]);
+  const float w3 = common::cuda::Cast<float>(w_c[3]);
+  const float w4 = common::cuda::Cast<float>(w_c[4]);
+  const float w5 = common::cuda::Cast<float>(w_c[5]);
+  const float w6 = common::cuda::Cast<float>(w_c[6]);
+  const float w7 = common::cuda::Cast<float>(w_c[7]);
+  const float w8 = common::cuda::Cast<float>(w_c[8]);
+  const float gamma1 =
+      bn1_w_ptr ? common::cuda::Cast<float>(bn1_w_ptr[c]) : 1.0f;
+  const float beta1 =
+      bn1_b_ptr ? common::cuda::Cast<float>(bn1_b_ptr[c]) : 0.0f;
+  const float gamma2 =
+      bn2_w_ptr ? common::cuda::Cast<float>(bn2_w_ptr[c]) : 1.0f;
+  const float beta2 =
+      bn2_b_ptr ? common::cuda::Cast<float>(bn2_b_ptr[c]) : 0.0f;
+
+  float x_reg[2][2][8];
+  float local_sum1 = 0.0f;
+#pragma unroll
+  for (int it = 0; it < 2; ++it) {
+    const int32_t n = it * 128 + out_im;
+    if (n < N) {
+      const int64_t off = (static_cast<int64_t>(n) * C + c) * 64 + (oh * 2) * 8;
+      LoadVec8Float<__nv_bfloat16>(x_ptr + off, x_reg[it][0]);
+      LoadVec8Float<__nv_bfloat16>(x_ptr + off + 8, x_reg[it][1]);
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        local_sum1 += x_reg[it][0][j] + x_reg[it][1][j];
+      }
+    }
+  }
+  BlockReduceSum1FP32<512>(local_sum1);
+  if (tid == 0) {
+    s_bcast[0] = static_cast<float>(static_cast<double>(local_sum1) * inv_M1);
+  }
+  __syncthreads();
+  const float mean1 = s_bcast[0];
+
+  float local_sq1 = 0.0f;
+#pragma unroll
+  for (int it = 0; it < 2; ++it) {
+    if (it * 128 + out_im < N) {
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        const float d0 = x_reg[it][0][j] - mean1;
+        const float d1 = x_reg[it][1][j] - mean1;
+        local_sq1 = fmaf(d0, d0, local_sq1);
+        local_sq1 = fmaf(d1, d1, local_sq1);
+      }
+    }
+  }
+  BlockReduceSum1FP32<512>(local_sq1);
+  if (tid == 0) {
+    const double m2 = static_cast<double>(local_sq1);
+    const float var1 = static_cast<float>(m2 * inv_M1);
+    const float invstd1 = 1.0f / sqrtf(var1 + eps1);
+    save_mean1[c] = mean1;
+    save_invstd1[c] = invstd1;
+    if (running_mean1 != nullptr && running_var1 != nullptr) {
+      const float unbiased_var1 = static_cast<float>(m2 * inv_M1_unbiased);
+      running_mean1[c] =
+          (1.0f - momentum1) * running_mean1[c] + momentum1 * mean1;
+      running_var1[c] =
+          (1.0f - momentum1) * running_var1[c] + momentum1 * unbiased_var1;
+    }
+    if (c == 0 && num_batches_tracked1 != nullptr) {
+      *num_batches_tracked1 += 1;
+    }
+    const float sc = gamma1 * invstd1;
+    s_bcast[0] = sc;
+    s_bcast[1] = beta1 - mean1 * sc;
+  }
+  __syncthreads();
+  const float scale1 = s_bcast[0];
+  const float shift1 = s_bcast[1];
+
+  float z_reg[2][4];
+  float local_sum2 = 0.0f;
+#pragma unroll
+  for (int it = 0; it < 2; ++it) {
+    const int32_t n0 = it * 128;
+    if (n0 < N) {
+      if (n0 + out_im < N) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          sx[out_im][oh * 2 + 1][1 + j] =
+              common::cuda::Cast<__nv_bfloat16>(ApplyDwBnActFwdFloat<ActType>(
+                  fmaf(x_reg[it][0][j], scale1, shift1)));
+          sx[out_im][oh * 2 + 2][1 + j] =
+              common::cuda::Cast<__nv_bfloat16>(ApplyDwBnActFwdFloat<ActType>(
+                  fmaf(x_reg[it][1][j], scale1, shift1)));
+        }
+      }
+      __syncwarp();
+      if (n0 + out_im < N) {
+        Conv3x3S2Row4FromSmem(&sx[out_im][oh * 2][0],
+                              &sx[out_im][oh * 2 + 1][0],
+                              &sx[out_im][oh * 2 + 2][0], w0, w1, w2, w3, w4,
+                              w5, w6, w7, w8, z_reg[it]);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          local_sum2 += z_reg[it][j];
+        }
+      }
+      if (it == 0 && 128 < N) {
+        __syncwarp();
+      }
+    }
+  }
+
+  BlockReduceSum1FP32<512>(local_sum2);
+  if (tid == 0) {
+    s_bcast[0] = static_cast<float>(static_cast<double>(local_sum2) * inv_M2);
+  }
+  __syncthreads();
+  const float mean2 = s_bcast[0];
+
+  float local_sq2 = 0.0f;
+#pragma unroll
+  for (int it = 0; it < 2; ++it) {
+    if (it * 128 + out_im < N) {
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const float d = z_reg[it][j] - mean2;
+        local_sq2 = fmaf(d, d, local_sq2);
+      }
+    }
+  }
+  BlockReduceSum1FP32<512>(local_sq2);
+  if (tid == 0) {
+    const double m2 = static_cast<double>(local_sq2);
+    const float var2 = static_cast<float>(m2 * inv_M2);
+    const float invstd2 = 1.0f / sqrtf(var2 + eps2);
+    save_mean2[c] = mean2;
+    save_invstd2[c] = invstd2;
+    if (running_mean2 != nullptr && running_var2 != nullptr) {
+      const float unbiased_var2 = static_cast<float>(m2 * inv_M2_unbiased);
+      running_mean2[c] =
+          (1.0f - momentum2) * running_mean2[c] + momentum2 * mean2;
+      running_var2[c] =
+          (1.0f - momentum2) * running_var2[c] + momentum2 * unbiased_var2;
+    }
+    if (c == 0 && num_batches_tracked2 != nullptr) {
+      *num_batches_tracked2 += 1;
+    }
+    const float sc = gamma2 * invstd2;
+    s_bcast[0] = sc;
+    s_bcast[1] = beta2 - mean2 * sc;
+  }
+  __syncthreads();
+  const float scale2 = s_bcast[0];
+  const float shift2 = s_bcast[1];
+
+#pragma unroll
+  for (int it = 0; it < 2; ++it) {
+    const int32_t n = it * 128 + out_im;
+    if (n < N) {
+      float yf[4];
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        yf[j] =
+            ApplyDwBnActFwdFloat<ActType>(fmaf(z_reg[it][j], scale2, shift2));
+      }
+      StoreVec4Float<__nv_bfloat16>(
+          y_ptr + (static_cast<int64_t>(n) * C + c) * 16 + oh * 4, yf);
+    }
+  }
+}
+
+// Single-pass L2-recompute Forward for s=2, SIDE_IN in {8, 16}, blocks_per_c==1
+template <int SIDE_IN, typename T, typename TWeight, int ActType,
+          int MinBlocks = 2>
+__global__
+__launch_bounds__(256, MinBlocks) void FusedBnDwBnS2P1SinglePassForwardKernel(
     const T *__restrict__ x_ptr, const TWeight *__restrict__ dw_w_ptr,
     const TWeight *__restrict__ bn1_w_ptr,
     const TWeight *__restrict__ bn1_b_ptr,
@@ -7583,6 +8295,17 @@ void LaunchFusedBnDwBnForwardTyped(
                   inv_M1_unbiased, sm1_ptr, si1_ptr, rm1_ptr, rv1_ptr, nbt1_ptr,
                   sm2_ptr, si2_ptr, rm2_ptr, rv2_ptr, nbt2_ptr, y_ptr,
                   momentum1, eps1, momentum2, eps2);
+        } else if (std::is_same_v<T, __nv_bfloat16> && N <= 256 &&
+                   (GetV26Reg8x8Fwd512Mode() & 1) != 0) {
+          if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+            FusedBnDwBnS1P1Reg8x8Forward512Kernel<T, TWeight, ActType>
+                <<<static_cast<unsigned int>(C), 512, 0, stream>>>(
+                    x_ptr, dw_w_ptr, bn1_w_ptr, bn1_b_ptr, bn2_w_ptr, bn2_b_ptr,
+                    static_cast<int32_t>(N), static_cast<int32_t>(C), inv_M1,
+                    inv_M1_unbiased, sm1_ptr, si1_ptr, rm1_ptr, rv1_ptr,
+                    nbt1_ptr, sm2_ptr, si2_ptr, rm2_ptr, rv2_ptr, nbt2_ptr,
+                    y_ptr, momentum1, eps1, momentum2, eps2);
+          }
         } else {
           FusedBnDwBnS1P1SinglePassForwardKernel<8, T, TWeight, ActType>
               <<<static_cast<unsigned int>(C), 256, 0, stream>>>(
@@ -7731,8 +8454,29 @@ void LaunchFusedBnDwBnForwardTyped(
                 inv_M1_unbiased, inv_M2, inv_M2_unbiased, sm1_ptr, si1_ptr,
                 rm1_ptr, rv1_ptr, nbt1_ptr, sm2_ptr, si2_ptr, rm2_ptr, rv2_ptr,
                 nbt2_ptr, y_ptr, momentum1, eps1, momentum2, eps2);
+      } else if (std::is_same_v<T, __nv_bfloat16> && N <= 256 &&
+                 (GetV26Reg8x8Fwd512Mode() & 2) != 0) {
+        if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+          FusedBnDwBnS2P1Reg8x8Forward512Bf16Kernel<TWeight, ActType>
+              <<<static_cast<unsigned int>(C), 512, 0, stream>>>(
+                  x_ptr, dw_w_ptr, bn1_w_ptr, bn1_b_ptr, bn2_w_ptr, bn2_b_ptr,
+                  static_cast<int32_t>(N), static_cast<int32_t>(C), inv_M1,
+                  inv_M1_unbiased, inv_M2, inv_M2_unbiased, sm1_ptr, si1_ptr,
+                  rm1_ptr, rv1_ptr, nbt1_ptr, sm2_ptr, si2_ptr, rm2_ptr,
+                  rv2_ptr, nbt2_ptr, y_ptr, momentum1, eps1, momentum2, eps2);
+        }
+      } else if (std::is_same_v<T, __nv_bfloat16> && GetV26S2FwdLbMode() > 0) {
+        if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+          FusedBnDwBnS2P1SinglePassForwardKernel<8, T, TWeight, ActType, 4>
+              <<<static_cast<unsigned int>(C), 256, 0, stream>>>(
+                  x_ptr, dw_w_ptr, bn1_w_ptr, bn1_b_ptr, bn2_w_ptr, bn2_b_ptr,
+                  static_cast<int32_t>(N), static_cast<int32_t>(C), inv_M1,
+                  inv_M1_unbiased, inv_M2, inv_M2_unbiased, sm1_ptr, si1_ptr,
+                  rm1_ptr, rv1_ptr, nbt1_ptr, sm2_ptr, si2_ptr, rm2_ptr,
+                  rv2_ptr, nbt2_ptr, y_ptr, momentum1, eps1, momentum2, eps2);
+        }
       } else {
-        FusedBnDwBnS2P1SinglePassForwardKernel<8, T, TWeight, ActType>
+        FusedBnDwBnS2P1SinglePassForwardKernel<8, T, TWeight, ActType, 2>
             <<<static_cast<unsigned int>(C), 256, 0, stream>>>(
                 x_ptr, dw_w_ptr, bn1_w_ptr, bn1_b_ptr, bn2_w_ptr, bn2_b_ptr,
                 static_cast<int32_t>(N), static_cast<int32_t>(C), inv_M1,
@@ -7745,13 +8489,25 @@ void LaunchFusedBnDwBnForwardTyped(
     if (side_in == 16) {
       const int64_t blocks_per_c = ChooseDwBnSplitBlocks(C, N, 16);
       if (blocks_per_c == 1 && !skip_bn1_stats) {
-        FusedBnDwBnS2P1SinglePassForwardKernel<16, T, TWeight, ActType>
-            <<<static_cast<unsigned int>(C), 256, 0, stream>>>(
-                x_ptr, dw_w_ptr, bn1_w_ptr, bn1_b_ptr, bn2_w_ptr, bn2_b_ptr,
-                static_cast<int32_t>(N), static_cast<int32_t>(C), inv_M1,
-                inv_M1_unbiased, inv_M2, inv_M2_unbiased, sm1_ptr, si1_ptr,
-                rm1_ptr, rv1_ptr, nbt1_ptr, sm2_ptr, si2_ptr, rm2_ptr, rv2_ptr,
-                nbt2_ptr, y_ptr, momentum1, eps1, momentum2, eps2);
+        if (std::is_same_v<T, __nv_bfloat16> && GetV26S2FwdLbMode() > 0) {
+          if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+            FusedBnDwBnS2P1SinglePassForwardKernel<16, T, TWeight, ActType, 4>
+                <<<static_cast<unsigned int>(C), 256, 0, stream>>>(
+                    x_ptr, dw_w_ptr, bn1_w_ptr, bn1_b_ptr, bn2_w_ptr, bn2_b_ptr,
+                    static_cast<int32_t>(N), static_cast<int32_t>(C), inv_M1,
+                    inv_M1_unbiased, inv_M2, inv_M2_unbiased, sm1_ptr, si1_ptr,
+                    rm1_ptr, rv1_ptr, nbt1_ptr, sm2_ptr, si2_ptr, rm2_ptr,
+                    rv2_ptr, nbt2_ptr, y_ptr, momentum1, eps1, momentum2, eps2);
+          }
+        } else {
+          FusedBnDwBnS2P1SinglePassForwardKernel<16, T, TWeight, ActType, 2>
+              <<<static_cast<unsigned int>(C), 256, 0, stream>>>(
+                  x_ptr, dw_w_ptr, bn1_w_ptr, bn1_b_ptr, bn2_w_ptr, bn2_b_ptr,
+                  static_cast<int32_t>(N), static_cast<int32_t>(C), inv_M1,
+                  inv_M1_unbiased, inv_M2, inv_M2_unbiased, sm1_ptr, si1_ptr,
+                  rm1_ptr, rv1_ptr, nbt1_ptr, sm2_ptr, si2_ptr, rm2_ptr,
+                  rv2_ptr, nbt2_ptr, y_ptr, momentum1, eps1, momentum2, eps2);
+        }
         return;
       }
       const int64_t bn1_bpc = ChooseDwBnSplitBlocks(C, N, 8);
@@ -7841,6 +8597,30 @@ void LaunchFusedBnDwBnBackwardTyped(
   DispatchActType(act_type, [&]<int ActType>() {
     if (stride == 1) {
       if (side_in == 4) {
+        if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+          if (GetV26Reg4x4BwdMode() > 0 && N <= 256) {
+            if (N <= 128) {
+              FusedBnDwBnS1P1Reg4x4BackwardPackBf16Kernel<128, TWeight, ActType,
+                                                          6>
+                  <<<static_cast<unsigned int>(C), 128, 0, stream>>>(
+                      x_ptr, dw_w_ptr, bn1_w_ptr, bn1_b_ptr, bn2_w_ptr,
+                      bn2_b_ptr, sm1_ptr, si1_ptr, sm2_ptr, si2_ptr, dy_ptr,
+                      static_cast<int32_t>(N), static_cast<int32_t>(C),
+                      training, dx_ptr, dw_dw_ptr, dw_bn1_ptr, db_bn1_ptr,
+                      dw_bn2_ptr, db_bn2_ptr);
+            } else {
+              FusedBnDwBnS1P1Reg4x4BackwardPackBf16Kernel<256, TWeight, ActType,
+                                                          3>
+                  <<<static_cast<unsigned int>(C), 256, 0, stream>>>(
+                      x_ptr, dw_w_ptr, bn1_w_ptr, bn1_b_ptr, bn2_w_ptr,
+                      bn2_b_ptr, sm1_ptr, si1_ptr, sm2_ptr, si2_ptr, dy_ptr,
+                      static_cast<int32_t>(N), static_cast<int32_t>(C),
+                      training, dx_ptr, dw_dw_ptr, dw_bn1_ptr, db_bn1_ptr,
+                      dw_bn2_ptr, db_bn2_ptr);
+            }
+            return;
+          }
+        }
         if (N <= 128) {
           FusedBnDwBnS1P1Reg4x4BackwardKernel<128, T, TWeight, ActType>
               <<<static_cast<unsigned int>(C), 128, 0, stream>>>(
