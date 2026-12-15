@@ -124,4 +124,34 @@ TEST_P(OptimizerStateTest, SGDStateDictEmpty) {
   EXPECT_TRUE(sgd->StateDict().empty());
 }
 
+TEST_P(OptimizerStateTest, SGDMomentumStateDictRoundTrip) {
+  auto param1 = std::make_shared<Tensor>(std::vector<int64_t>{2},
+                                         DataType::kFLOAT32, GetDevice());
+  param1->Fill(1.0f);
+  auto grad1 = std::make_shared<Tensor>(std::vector<int64_t>{2},
+                                        DataType::kFLOAT32, GetDevice());
+  grad1->Fill(2.0f);
+  param1->set_grad(grad1);
+  const NamedParameterList first_parameters{{"weight", param1}};
+  optimizers::SGD first(first_parameters, 0.1f, 0.9f, 0.01f);
+  first.Step();
+  const auto saved = first.StateDict();
+  ASSERT_TRUE(saved.contains("sgd.momentum.weight"));
+
+  auto param2 = std::make_shared<Tensor>(std::vector<int64_t>{2},
+                                         DataType::kFLOAT32, GetDevice());
+  const NamedParameterList second_parameters{{"weight", param2}};
+  optimizers::SGD restored(second_parameters, 0.1f, 0.9f, 0.01f);
+  restored.LoadStateDict(saved);
+  const auto loaded = restored.StateDict();
+  ASSERT_TRUE(loaded.contains("sgd.momentum.weight"));
+  const auto expected = saved.at("sgd.momentum.weight")->To(Device());
+  const auto actual = loaded.at("sgd.momentum.weight")->To(Device());
+  const auto *expected_values = static_cast<const float *>(expected.DataPtr());
+  const auto *actual_values = static_cast<const float *>(actual.DataPtr());
+  for (size_t index = 0; index < expected.NumElements(); ++index) {
+    EXPECT_FLOAT_EQ(actual_values[index], expected_values[index]);
+  }
+}
+
 INFINI_TRAIN_REGISTER_TEST(OptimizerStateTest);

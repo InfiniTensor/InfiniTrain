@@ -1,5 +1,6 @@
 #include <stdint.h>
 
+#include <cstddef>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -13,6 +14,7 @@
 #include "infini_train/include/checkpoint/checkpoint_manager.h"
 #include "infini_train/include/checkpoint/constants.h"
 #include "infini_train/include/datatype.h"
+#include "infini_train/include/device.h"
 #include "infini_train/include/nn/modules/linear.h"
 #include "infini_train/include/nn/parallel/global.h"
 #include "infini_train/include/optimizer.h"
@@ -123,6 +125,60 @@ TEST_P(TrainerStateTest, RoundTrip) {
                                 : 1);
   EXPECT_EQ(loaded.vpp_size,
             nn::parallel::global::GetVirtualPipelineParallelSize());
+
+  std::filesystem::remove_all(dir);
+}
+
+TEST_P(TrainerStateTest, SGDCheckpointRestoresMomentumForNextStep) {
+  auto dir = std::filesystem::temp_directory_path() / "test_sgd_checkpoint";
+  std::filesystem::remove_all(dir);
+
+  auto model1 = std::make_shared<nn::Linear>(1, 2, false, GetDevice());
+  auto weight1 = std::make_shared<Tensor>(std::vector<int64_t>{2, 1},
+                                          DataType::kFLOAT32, GetDevice());
+  weight1->Fill(1.0f);
+  *model1->mutable_parameter("weight") = weight1;
+  auto optimizer1 = std::make_shared<optimizers::SGD>(model1->NamedParameters(),
+                                                      0.1f, 0.9f, 0.01f);
+  auto grad1 = std::make_shared<Tensor>(std::vector<int64_t>{2, 1},
+                                        DataType::kFLOAT32, GetDevice());
+  grad1->Fill(2.0f);
+  weight1->set_grad(grad1);
+  optimizer1->Step();
+
+  TrainerState saved{.global_step = 1, .consumed_train_samples = 4};
+  Checkpoint::Save(dir, *model1, optimizer1.get(), saved, nullptr);
+
+  auto model2 = std::make_shared<nn::Linear>(1, 2, false, GetDevice());
+  auto weight2 = std::make_shared<Tensor>(std::vector<int64_t>{2, 1},
+                                          DataType::kFLOAT32, GetDevice());
+  weight2->Fill(0.0f);
+  *model2->mutable_parameter("weight") = weight2;
+  auto optimizer2 = std::make_shared<optimizers::SGD>(model2->NamedParameters(),
+                                                      0.1f, 0.9f, 0.01f);
+  TrainerState loaded;
+  Checkpoint::Load(dir, *model2, optimizer2.get(), loaded, nullptr);
+  EXPECT_EQ(loaded.global_step, 1);
+  EXPECT_EQ(loaded.consumed_train_samples, 4);
+
+  auto grad2 = std::make_shared<Tensor>(std::vector<int64_t>{2, 1},
+                                        DataType::kFLOAT32, GetDevice());
+  grad2->Fill(3.0f);
+  weight1->set_grad(grad2);
+  auto grad3 = std::make_shared<Tensor>(std::vector<int64_t>{2, 1},
+                                        DataType::kFLOAT32, GetDevice());
+  grad3->Fill(3.0f);
+  weight2->set_grad(grad3);
+  optimizer1->Step();
+  optimizer2->Step();
+
+  const auto expected = weight1->To(Device());
+  const auto actual = weight2->To(Device());
+  const auto *expected_values = static_cast<const float *>(expected.DataPtr());
+  const auto *actual_values = static_cast<const float *>(actual.DataPtr());
+  for (size_t index = 0; index < expected.NumElements(); ++index) {
+    EXPECT_FLOAT_EQ(actual_values[index], expected_values[index]);
+  }
 
   std::filesystem::remove_all(dir);
 }

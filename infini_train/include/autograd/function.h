@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stddef.h>
+#include <stdint.h>
 
 #include <functional>
 #include <memory>
@@ -12,6 +13,7 @@
 #include "infini_train/include/autocast.h"
 
 namespace infini_train {
+enum class DataType : int8_t;
 class Tensor;
 class HookHandle;
 template <typename HookType>
@@ -77,6 +79,7 @@ class FunctionCtx {
   std::vector<std::shared_ptr<Tensor>> to_save_;
   std::vector<SavedTensorEntry> saved_tensor_entries_;
   std::vector<bool> needs_input_grad_;
+  std::vector<std::optional<DataType>> autocast_input_dtypes_;
   std::vector<Tensor *> non_differentiable_;
   std::optional<AutocastContext> forward_autocast_context_;
 };
