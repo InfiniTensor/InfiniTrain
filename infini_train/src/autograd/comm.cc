@@ -9,6 +9,7 @@
 #include "infini_train/include/nn/parallel/process_group.h"
 #include "infini_train/include/nn/parallel/reduce_op_type.h"
 #include "infini_train/include/tensor.h"
+#include "infini_train/include/utils/stride_feedback.h"
 
 namespace infini_train::autograd::comm {
 
@@ -20,7 +21,9 @@ AllGather::AllGather(const nn::parallel::ProcessGroup *pg)
 std::vector<std::shared_ptr<Tensor>> AllGather::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
-  const auto &input = input_tensors[0];
+  const auto input = utils::EnsureLayout(
+      "Comm::AllGather", input_tensors[0],
+      utils::StrideSupportLevel::kContiguousOnly);
   auto output_shape = input->Dims();
   CHECK(!output_shape.empty());
   output_shape[0] *= pg_->GetGroupSize();
@@ -47,7 +50,9 @@ ReduceScatter::ReduceScatter(nn::parallel::comm::ReduceOpType reduce_op,
 std::vector<std::shared_ptr<Tensor>> ReduceScatter::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
-  const auto &input = input_tensors[0];
+  const auto input = utils::EnsureLayout(
+      "Comm::ReduceScatter", input_tensors[0],
+      utils::StrideSupportLevel::kContiguousOnly);
   auto output_shape = input->Dims();
   CHECK(!output_shape.empty());
   CHECK_EQ(output_shape[0] % pg_->GetGroupSize(), 0);
@@ -74,7 +79,9 @@ AlltoAll::AlltoAll(const nn::parallel::ProcessGroup *pg)
 std::vector<std::shared_ptr<Tensor>> AlltoAll::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
-  const auto &input = input_tensors[0];
+  const auto input = utils::EnsureLayout(
+      "Comm::AlltoAll", input_tensors[0],
+      utils::StrideSupportLevel::kContiguousOnly);
   auto output = std::make_shared<Tensor>(input->Dims(), input->Dtype(),
                                          input->GetDevice());
   pg_->AlltoAll(output, input, false);
@@ -98,7 +105,9 @@ Scatter::Scatter(const std::vector<Device> &target_gpus, int64_t dim,
 
 std::vector<std::shared_ptr<Tensor>> Scatter::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
-  const auto &input = input_tensors[0];
+  const auto input = utils::EnsureLayout(
+      "Comm::Scatter", input_tensors[0],
+      utils::StrideSupportLevel::kContiguousOnly);
   std::vector<std::shared_ptr<Tensor>> output_tensors;
   output_tensors = pg_->Scatter_(input, target_gpus_, dim_);
   return output_tensors;
@@ -143,7 +152,13 @@ std::vector<std::shared_ptr<Tensor>> Gather::Forward(
     unsqueezed_scalar_ = false;
   }
 
-  return {pg_->Gather(input_tensors, target_device_, dim_)};
+  std::vector<std::shared_ptr<Tensor>> contig_inputs;
+  contig_inputs.reserve(input_tensors.size());
+  for (const auto &tensor : input_tensors) {
+    contig_inputs.push_back(utils::EnsureLayout(
+        "Comm::Gather", tensor, utils::StrideSupportLevel::kContiguousOnly));
+  }
+  return {pg_->Gather(contig_inputs, target_device_, dim_)};
 }
 
 void Gather::SetupContext(
@@ -186,7 +201,14 @@ std::vector<std::shared_ptr<Tensor>> Broadcast::Forward(
   }
 
   // TODO(dcj): mark non differentiable
-  return pg_->BroadCast_(input_tensors);
+  std::vector<std::shared_ptr<Tensor>> contig_inputs;
+  contig_inputs.reserve(input_tensors.size());
+  for (const auto &tensor : input_tensors) {
+    contig_inputs.push_back(utils::EnsureLayout(
+        "Comm::Broadcast", tensor,
+        utils::StrideSupportLevel::kContiguousOnly));
+  }
+  return pg_->BroadCast_(contig_inputs);
 }
 
 void Broadcast::SetupContext(
@@ -219,8 +241,10 @@ std::vector<std::shared_ptr<Tensor>> ReduceAddCoalesced::Forward(
        ++device_idx) {
     tensor_reshaped[device_idx].resize(num_inputs_);
     for (auto tensor_idx = 0; tensor_idx < num_inputs_; ++tensor_idx) {
-      tensor_reshaped[device_idx][tensor_idx] =
-          input_tensors[device_idx * num_inputs_ + tensor_idx];
+      tensor_reshaped[device_idx][tensor_idx] = utils::EnsureLayout(
+          "Comm::ReduceAddCoalesced",
+          input_tensors[device_idx * num_inputs_ + tensor_idx],
+          utils::StrideSupportLevel::kContiguousOnly);
     }
   }
 
