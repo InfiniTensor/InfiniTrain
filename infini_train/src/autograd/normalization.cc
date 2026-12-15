@@ -71,7 +71,9 @@ BatchNorm2d::BatchNorm2d(bool training, float momentum, float eps,
                          std::shared_ptr<Tensor> running_mean,
                          std::shared_ptr<Tensor> running_var,
                          std::shared_ptr<Tensor> num_batches_tracked,
-                         int32_t act_type, bool has_add)
+                         int32_t act_type, bool has_add,
+                         std::shared_ptr<Tensor> pre_mean,
+                         std::shared_ptr<Tensor> pre_invstd)
     : Function(kType),
       training_(training),
       momentum_(momentum),
@@ -79,6 +81,8 @@ BatchNorm2d::BatchNorm2d(bool training, float momentum, float eps,
       running_mean_(std::move(running_mean)),
       running_var_(std::move(running_var)),
       num_batches_tracked_(std::move(num_batches_tracked)),
+      pre_mean_(std::move(pre_mean)),
+      pre_invstd_(std::move(pre_invstd)),
       act_type_(act_type),
       has_add_(has_add) {}
 
@@ -92,13 +96,25 @@ std::vector<std::shared_ptr<Tensor>> BatchNorm2d::Forward(
         input_tensors.size() == 3 ? input_tensors[1] : nullptr;
     const std::shared_ptr<Tensor> bias =
         input_tensors.size() == 3 ? input_tensors[2] : nullptr;
+    const bool use_pre = pre_mean_ != nullptr && pre_invstd_ != nullptr &&
+                         Dispatcher::Instance().HasKernel(
+                             {device, "BatchNorm2dForwardWithPreStats"});
     auto [output, save_mean, save_invstd] =
-        Dispatcher::Instance()
-            .Call<std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
-                             std::shared_ptr<Tensor>>>(
-                {device, "BatchNorm2dForward"}, input, weight, bias,
-                running_mean_, running_var_, num_batches_tracked_, training_,
-                momentum_, eps_, act_type_);
+        use_pre ? Dispatcher::Instance()
+                      .Call<std::tuple<std::shared_ptr<Tensor>,
+                                       std::shared_ptr<Tensor>,
+                                       std::shared_ptr<Tensor>>>(
+                          {device, "BatchNorm2dForwardWithPreStats"}, input,
+                          weight, bias, running_mean_, running_var_,
+                          num_batches_tracked_, pre_mean_, pre_invstd_,
+                          training_, momentum_, eps_, act_type_)
+                : Dispatcher::Instance()
+                      .Call<std::tuple<std::shared_ptr<Tensor>,
+                                       std::shared_ptr<Tensor>,
+                                       std::shared_ptr<Tensor>>>(
+                          {device, "BatchNorm2dForward"}, input, weight, bias,
+                          running_mean_, running_var_, num_batches_tracked_,
+                          training_, momentum_, eps_, act_type_);
     return {output, save_mean, save_invstd};
   }
 
@@ -111,13 +127,26 @@ std::vector<std::shared_ptr<Tensor>> BatchNorm2d::Forward(
       input_tensors.size() == 4 ? input_tensors[2] : nullptr;
   const std::shared_ptr<Tensor> bias =
       input_tensors.size() == 4 ? input_tensors[3] : nullptr;
+  const bool use_pre = pre_mean_ != nullptr && pre_invstd_ != nullptr &&
+                       Dispatcher::Instance().HasKernel(
+                           {device, "BatchNorm2dAddForwardWithPreStats"});
   auto [output, save_mean, save_invstd] =
-      Dispatcher::Instance()
-          .Call<std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
-                           std::shared_ptr<Tensor>>>(
-              {device, "BatchNorm2dAddForward"}, input, add_input, weight, bias,
-              running_mean_, running_var_, num_batches_tracked_, training_,
-              momentum_, eps_, act_type_);
+      use_pre
+          ? Dispatcher::Instance()
+                .Call<
+                    std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
+                               std::shared_ptr<Tensor>>>(
+                    {device, "BatchNorm2dAddForwardWithPreStats"}, input,
+                    add_input, weight, bias, running_mean_, running_var_,
+                    num_batches_tracked_, pre_mean_, pre_invstd_, training_,
+                    momentum_, eps_, act_type_)
+          : Dispatcher::Instance()
+                .Call<
+                    std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
+                               std::shared_ptr<Tensor>>>(
+                    {device, "BatchNorm2dAddForward"}, input, add_input, weight,
+                    bias, running_mean_, running_var_, num_batches_tracked_,
+                    training_, momentum_, eps_, act_type_);
   return {output, save_mean, save_invstd};
 }
 
@@ -305,7 +334,8 @@ FusedBatchNorm2dActDepthwiseConv3x3BatchNorm2d::
         std::shared_ptr<Tensor> running_mean2,
         std::shared_ptr<Tensor> running_var2,
         std::shared_ptr<Tensor> num_batches_tracked2, int32_t act2_type,
-        bool affine2)
+        bool affine2, std::shared_ptr<Tensor> pre_mean1,
+        std::shared_ptr<Tensor> pre_invstd1)
     : Function(kType),
       stride_(stride),
       training_(training),
@@ -322,7 +352,9 @@ FusedBatchNorm2dActDepthwiseConv3x3BatchNorm2d::
       running_var2_(std::move(running_var2)),
       num_batches_tracked2_(std::move(num_batches_tracked2)),
       act2_type_(act2_type),
-      affine2_(affine2) {}
+      affine2_(affine2),
+      pre_mean1_(std::move(pre_mean1)),
+      pre_invstd1_(std::move(pre_invstd1)) {}
 
 std::vector<std::shared_ptr<Tensor>>
 FusedBatchNorm2dActDepthwiseConv3x3BatchNorm2d::Forward(
@@ -344,16 +376,35 @@ FusedBatchNorm2dActDepthwiseConv3x3BatchNorm2d::Forward(
       affine2_ ? input_tensors[idx++] : nullptr;
 
   auto device = input->GetDevice().type();
+  const bool use_pre1 =
+      pre_mean1_ != nullptr && pre_invstd1_ != nullptr &&
+      Dispatcher::Instance().HasKernel(
+          {device, "FusedBNActDepthwiseConv3x3BNForwardWithPreStats"});
   auto [output, save_mean1, save_invstd1, save_mean2, save_invstd2] =
-      Dispatcher::Instance()
-          .Call<std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
-                           std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
-                           std::shared_ptr<Tensor>>>(
-              {device, "FusedBNActDepthwiseConv3x3BNForward"}, input, dw_weight,
-              bn1_weight, bn1_bias, running_mean1_, running_var1_,
-              num_batches_tracked1_, bn2_weight, bn2_bias, running_mean2_,
-              running_var2_, num_batches_tracked2_, stride_, training_,
-              momentum1_, eps1_, act1_type_, momentum2_, eps2_, act2_type_);
+      use_pre1
+          ? Dispatcher::Instance()
+                .Call<
+                    std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
+                               std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
+                               std::shared_ptr<Tensor>>>(
+                    {device, "FusedBNActDepthwiseConv3x3BNForwardWithPreStats"},
+                    input, dw_weight, bn1_weight, bn1_bias, running_mean1_,
+                    running_var1_, num_batches_tracked1_, pre_mean1_,
+                    pre_invstd1_, bn2_weight, bn2_bias, running_mean2_,
+                    running_var2_, num_batches_tracked2_, stride_, training_,
+                    momentum1_, eps1_, act1_type_, momentum2_, eps2_,
+                    act2_type_)
+          : Dispatcher::Instance()
+                .Call<
+                    std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
+                               std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
+                               std::shared_ptr<Tensor>>>(
+                    {device, "FusedBNActDepthwiseConv3x3BNForward"}, input,
+                    dw_weight, bn1_weight, bn1_bias, running_mean1_,
+                    running_var1_, num_batches_tracked1_, bn2_weight, bn2_bias,
+                    running_mean2_, running_var2_, num_batches_tracked2_,
+                    stride_, training_, momentum1_, eps1_, act1_type_,
+                    momentum2_, eps2_, act2_type_);
   return {output, save_mean1, save_invstd1, save_mean2, save_invstd2};
 }
 
@@ -437,14 +488,32 @@ FusedBatchNorm2dActDepthwiseConv3x3BatchNorm2d::Backward(
 FusedBatchNorm2dReLUConv3x3::FusedBatchNorm2dReLUConv3x3(
     bool training, float momentum, float eps,
     std::shared_ptr<Tensor> running_mean, std::shared_ptr<Tensor> running_var,
-    std::shared_ptr<Tensor> num_batches_tracked)
+    std::shared_ptr<Tensor> num_batches_tracked,
+    std::shared_ptr<Tensor> pre_mean, std::shared_ptr<Tensor> pre_invstd,
+    std::shared_ptr<Tensor> post_running_mean,
+    std::shared_ptr<Tensor> post_running_var,
+    std::shared_ptr<Tensor> post_num_batches_tracked, float post_momentum,
+    float post_eps, bool fuse_post_bn_stats)
     : Function(kType),
       training_(training),
       momentum_(momentum),
       eps_(eps),
       running_mean_(std::move(running_mean)),
       running_var_(std::move(running_var)),
-      num_batches_tracked_(std::move(num_batches_tracked)) {}
+      num_batches_tracked_(std::move(num_batches_tracked)),
+      pre_mean_(std::move(pre_mean)),
+      pre_invstd_(std::move(pre_invstd)),
+      post_running_mean_(std::move(post_running_mean)),
+      post_running_var_(std::move(post_running_var)),
+      post_num_batches_tracked_(std::move(post_num_batches_tracked)),
+      post_momentum_(post_momentum),
+      post_eps_(post_eps),
+      fuse_post_bn_stats_(fuse_post_bn_stats) {}
+
+std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>
+FusedBatchNorm2dReLUConv3x3::TakePostBnStats() {
+  return {std::move(post_save_mean_), std::move(post_save_invstd_)};
+}
 
 std::vector<std::shared_ptr<Tensor>> FusedBatchNorm2dReLUConv3x3::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
@@ -480,7 +549,30 @@ std::vector<std::shared_ptr<Tensor>> FusedBatchNorm2dReLUConv3x3::Forward(
   }
 
   cached_v_.reset();
+  post_save_mean_.reset();
+  post_save_invstd_.reset();
   auto device = input->GetDevice().type();
+  const bool use_ext = ((pre_mean_ != nullptr && pre_invstd_ != nullptr) ||
+                        fuse_post_bn_stats_) &&
+                       Dispatcher::Instance().HasKernel(
+                           {device, "FusedBNReLUConv3x3ForwardWithPreStats"});
+  if (use_ext) {
+    auto [output, save_mean, save_invstd, cached_v, post_sm, post_si] =
+        Dispatcher::Instance()
+            .Call<std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
+                             std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
+                             std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>>(
+                {device, "FusedBNReLUConv3x3ForwardWithPreStats"}, input,
+                active_conv_weight_, bn_weight, bn_bias, running_mean_,
+                running_var_, num_batches_tracked_, pre_mean_, pre_invstd_,
+                training_, momentum_, eps_, post_running_mean_,
+                post_running_var_, post_num_batches_tracked_, post_momentum_,
+                post_eps_, fuse_post_bn_stats_);
+    cached_v_ = std::move(cached_v);
+    post_save_mean_ = std::move(post_sm);
+    post_save_invstd_ = std::move(post_si);
+    return {output, save_mean, save_invstd};
+  }
   auto [output, save_mean, save_invstd, cached_v] =
       Dispatcher::Instance()
           .Call<std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,

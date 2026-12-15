@@ -3075,7 +3075,9 @@ BatchNorm2dForwardImpl(const std::shared_ptr<Tensor> &input,
                        const std::shared_ptr<Tensor> &running_var,
                        const std::shared_ptr<Tensor> &num_batches_tracked,
                        bool training, float momentum, float eps,
-                       int32_t act_type) {
+                       int32_t act_type,
+                       const std::shared_ptr<Tensor> &pre_mean = nullptr,
+                       const std::shared_ptr<Tensor> &pre_invstd = nullptr) {
   const auto &dims = input->Dims();
   CHECK_EQ(dims.size(), 4);
   if (add_input) {
@@ -3116,11 +3118,16 @@ BatchNorm2dForwardImpl(const std::shared_ptr<Tensor> &input,
   }
 
   auto device = input->GetDevice();
+  const bool has_pre = (pre_mean != nullptr && pre_invstd != nullptr);
   auto output = std::make_shared<Tensor>(dims, input->Dtype(), device);
-  auto save_mean = std::make_shared<Tensor>(std::vector<int64_t>{C},
-                                            DataType::kFLOAT32, device);
-  auto save_invstd = std::make_shared<Tensor>(std::vector<int64_t>{C},
-                                              DataType::kFLOAT32, device);
+  auto save_mean = has_pre
+                       ? pre_mean
+                       : std::make_shared<Tensor>(std::vector<int64_t>{C},
+                                                  DataType::kFLOAT32, device);
+  auto save_invstd = has_pre
+                         ? pre_invstd
+                         : std::make_shared<Tensor>(std::vector<int64_t>{C},
+                                                    DataType::kFLOAT32, device);
 
   const size_t total = output->NumElements();
   if (total == 0) {
@@ -3166,7 +3173,10 @@ BatchNorm2dForwardImpl(const std::shared_ptr<Tensor> &input,
                              Is16ByteAligned(y_ptr) &&
                              (add_ptr == nullptr || Is16ByteAligned(add_ptr));
 
-        if (training) {
+        if (has_pre) {
+          // Precomputed save_mean/save_invstd (and updated running stats) from
+          // preceding Conv2d epilogue — skip stats reduction completely.
+        } else if (training) {
           constexpr int kReduceBlock = 256;
           const double inv_M = (M > 0) ? (1.0 / static_cast<double>(M)) : 0.0;
           const double inv_M_unbiased =
@@ -3450,6 +3460,39 @@ BatchNorm2dAddForward(const std::shared_ptr<Tensor> &input,
   return BatchNorm2dForwardImpl(input, add_input, weight, bias, running_mean,
                                 running_var, num_batches_tracked, training,
                                 momentum, eps, act_type);
+}
+
+std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
+           std::shared_ptr<Tensor>>
+BatchNorm2dForwardWithPreStats(
+    const std::shared_ptr<Tensor> &input, const std::shared_ptr<Tensor> &weight,
+    const std::shared_ptr<Tensor> &bias,
+    const std::shared_ptr<Tensor> &running_mean,
+    const std::shared_ptr<Tensor> &running_var,
+    const std::shared_ptr<Tensor> &num_batches_tracked,
+    const std::shared_ptr<Tensor> &pre_mean,
+    const std::shared_ptr<Tensor> &pre_invstd, bool training, float momentum,
+    float eps, int32_t act_type) {
+  return BatchNorm2dForwardImpl(input, nullptr, weight, bias, running_mean,
+                                running_var, num_batches_tracked, training,
+                                momentum, eps, act_type, pre_mean, pre_invstd);
+}
+
+std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
+           std::shared_ptr<Tensor>>
+BatchNorm2dAddForwardWithPreStats(
+    const std::shared_ptr<Tensor> &input,
+    const std::shared_ptr<Tensor> &add_input,
+    const std::shared_ptr<Tensor> &weight, const std::shared_ptr<Tensor> &bias,
+    const std::shared_ptr<Tensor> &running_mean,
+    const std::shared_ptr<Tensor> &running_var,
+    const std::shared_ptr<Tensor> &num_batches_tracked,
+    const std::shared_ptr<Tensor> &pre_mean,
+    const std::shared_ptr<Tensor> &pre_invstd, bool training, float momentum,
+    float eps, int32_t act_type) {
+  return BatchNorm2dForwardImpl(input, add_input, weight, bias, running_mean,
+                                running_var, num_batches_tracked, training,
+                                momentum, eps, act_type, pre_mean, pre_invstd);
 }
 
 std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
@@ -4222,6 +4265,8 @@ BatchNorm2dAddActBackward(const std::shared_ptr<Tensor> &input,
 
 REGISTER_CUDA_BATCHNORM_KERNEL(BatchNorm2dForward)
 REGISTER_CUDA_BATCHNORM_KERNEL(BatchNorm2dAddForward)
+REGISTER_CUDA_BATCHNORM_KERNEL(BatchNorm2dForwardWithPreStats)
+REGISTER_CUDA_BATCHNORM_KERNEL(BatchNorm2dAddForwardWithPreStats)
 REGISTER_CUDA_BATCHNORM_KERNEL(BatchNorm2dBackward)
 REGISTER_CUDA_BATCHNORM_KERNEL(BatchNorm2dAddActBackward)
 

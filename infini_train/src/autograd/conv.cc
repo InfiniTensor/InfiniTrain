@@ -1,6 +1,7 @@
 #include "infini_train/include/autograd/conv.h"
 
 #include <ostream>
+#include <tuple>
 #include <utility>
 
 #include "glog/logging.h"
@@ -13,12 +14,27 @@
 namespace infini_train::autograd {
 Conv2d::Conv2d(std::pair<int64_t, int64_t> stride,
                std::pair<int64_t, int64_t> padding,
-               std::pair<int64_t, int64_t> dilation, int64_t groups)
+               std::pair<int64_t, int64_t> dilation, int64_t groups,
+               std::shared_ptr<Tensor> bn_running_mean,
+               std::shared_ptr<Tensor> bn_running_var,
+               std::shared_ptr<Tensor> bn_num_batches_tracked,
+               float bn_momentum, float bn_eps, bool fuse_bn_stats)
     : Function(kType),
       stride_(stride),
       padding_(padding),
       dilation_(dilation),
-      groups_(groups) {}
+      groups_(groups),
+      bn_running_mean_(std::move(bn_running_mean)),
+      bn_running_var_(std::move(bn_running_var)),
+      bn_num_batches_tracked_(std::move(bn_num_batches_tracked)),
+      bn_momentum_(bn_momentum),
+      bn_eps_(bn_eps),
+      fuse_bn_stats_(fuse_bn_stats) {}
+
+std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>
+Conv2d::TakeFusedBnStats() {
+  return {std::move(fused_save_mean_), std::move(fused_save_invstd_)};
+}
 
 std::vector<std::shared_ptr<Tensor>> Conv2d::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
@@ -51,6 +67,24 @@ std::vector<std::shared_ptr<Tensor>> Conv2d::Forward(
       ctx_.needs_input_grad().size() > 1 && ctx_.needs_input_grad()[1] &&
       (is_wino_cache || is_s2_cache || is_pw1x1_cache) &&
       Dispatcher::Instance().HasKernel({device, "Conv2dForwardWithCache"});
+  fused_save_mean_.reset();
+  fused_save_invstd_.reset();
+  if (fuse_bn_stats_ &&
+      Dispatcher::Instance().HasKernel({device, "Conv2dForwardWithBnStats"})) {
+    auto [output, cached_v, save_mean, save_invstd] =
+        Dispatcher::Instance()
+            .Call<std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
+                             std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>>(
+                {device, "Conv2dForwardWithBnStats"}, input, weight, bias,
+                stride_.first, stride_.second, padding_.first, padding_.second,
+                dilation_.first, dilation_.second, groups_, bn_running_mean_,
+                bn_running_var_, bn_num_batches_tracked_, bn_momentum_, bn_eps_,
+                want_cache);
+    cached_winograd_v_ = std::move(cached_v);
+    fused_save_mean_ = std::move(save_mean);
+    fused_save_invstd_ = std::move(save_invstd);
+    return {output};
+  }
   if (want_cache) {
     auto [output, cached_v] =
         Dispatcher::Instance()

@@ -82,6 +82,24 @@ inline bool UseDwBnReg8x8Bwd() {
   return enabled;
 }
 
+template <typename KernelFn>
+inline bool KernelIsBlackwellSm120(KernelFn fn) {
+  cudaFuncAttributes attr{};
+  if (cudaFuncGetAttributes(&attr, reinterpret_cast<const void *>(fn)) !=
+      cudaSuccess) {
+    return false;
+  }
+  return attr.binaryVersion >= 120 && attr.ptxVersion >= 120;
+}
+
+inline int GetV24DwXRegCacheMode() {
+  static const int mode = []() -> int {
+    const char *env = std::getenv("INFINITRAIN_V24_DW_XREG");
+    return env != nullptr ? std::atoi(env) : 2;  // 2: sm_120-only (+83/+179)
+  }();
+  return mode;
+}
+
 template <typename T>
 inline bool UseDwBnReg8x8BwdForType() {
   // Register-cached 8x8 Backward eliminates Pass-2 DRAM re-reads of x & dy:
@@ -5716,7 +5734,7 @@ __global__ __launch_bounds__(256) void FusedBnDwBnS1P1SplitBwdStatsKernel(
 // Split-N Backward Pass 2: Fused dw_dw + dm1 staging + BN1 Stats + Combined
 // Last-Block Atomic Finalize (s=1, SIDE in {16, 32}).
 template <int SIDE, typename T, typename TWeight, int ActType,
-          bool UseLdcs = false>
+          bool UseLdcs = false, bool CacheXReg = false>
 __global__ __launch_bounds__(256) void FusedBnDwBnS1P1SplitBwdInWeightBn1Kernel(
     const T *__restrict__ x_ptr, const TWeight *__restrict__ dw_w_ptr,
     const TWeight *__restrict__ bn1_w_ptr,
@@ -5807,9 +5825,22 @@ __global__ __launch_bounds__(256) void FusedBnDwBnS1P1SplitBwdInWeightBn1Kernel(
     const int64_t off =
         (static_cast<int64_t>(n) * C + c) * L::kHW + row * SIDE + col0;
     float dyf[8];
+    uint4 x_raw = make_uint4(0U, 0U, 0U, 0U);
     if (active) {
       float xf[8];
-      LoadVec8Float<T, false>(x_ptr + off, xf);
+      if constexpr (CacheXReg && std::is_same_v<T, __nv_bfloat16>) {
+        x_raw = *reinterpret_cast<const uint4 *>(x_ptr + off);
+        const __nv_bfloat162 *p =
+            reinterpret_cast<const __nv_bfloat162 *>(&x_raw);
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+          const float2 f = __bfloat1622float2(p[k]);
+          xf[k * 2] = f.x;
+          xf[k * 2 + 1] = f.y;
+        }
+      } else {
+        LoadVec8Float<T, false>(x_ptr + off, xf);
+      }
       LoadVec8Float<T, UseLdcs>(dy_ptr + off, dyf);
 #pragma unroll
       for (int j = 0; j < 8; ++j) {
@@ -5863,7 +5894,18 @@ __global__ __launch_bounds__(256) void FusedBnDwBnS1P1SplitBwdInWeightBn1Kernel(
         Conv3x3Row8FromSmem(&smem[im][row][col0], &smem[im][row + 1][col0],
                             &smem[im][row + 2][col0], w8, w7, w6, w5, w4, w3,
                             w2, w1, w0, dy1);
-        LoadVec8Float<T, false>(x_ptr + off, xf);
+        if constexpr (CacheXReg && std::is_same_v<T, __nv_bfloat16>) {
+          const __nv_bfloat162 *p =
+              reinterpret_cast<const __nv_bfloat162 *>(&x_raw);
+#pragma unroll
+          for (int k = 0; k < 4; ++k) {
+            const float2 f = __bfloat1622float2(p[k]);
+            xf[k * 2] = f.x;
+            xf[k * 2 + 1] = f.y;
+          }
+        } else {
+          LoadVec8Float<T, false>(x_ptr + off, xf);
+        }
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
           const float dm1 =
@@ -7467,7 +7509,7 @@ void LaunchFusedBnDwBnForwardTyped(
     float *rm2_ptr, float *rv2_ptr, int64_t *nbt2_ptr, float *sm2_ptr,
     float *si2_ptr, T *y_ptr, int64_t N, int64_t C, int64_t side_in,
     int64_t stride, bool training, float momentum1, float eps1, float momentum2,
-    float eps2, int32_t act_type) {
+    float eps2, int32_t act_type, bool skip_bn1_stats = false) {
   const int64_t side_out = (stride == 1) ? side_in : (side_in / 2);
   const int64_t M1 = N * side_in * side_in;
   const int64_t M2 = N * side_out * side_out;
@@ -7554,7 +7596,7 @@ void LaunchFusedBnDwBnForwardTyped(
       }
       if (side_in == 16) {
         const int64_t blocks_per_c = ChooseDwBnSplitBlocks(C, N, 8);
-        if (blocks_per_c == 1) {
+        if (blocks_per_c == 1 && !skip_bn1_stats) {
           FusedBnDwBnS1P1SinglePassForwardKernel<16, T, TWeight, ActType>
               <<<static_cast<unsigned int>(C), 256, 0, stream>>>(
                   x_ptr, dw_w_ptr, bn1_w_ptr, bn1_b_ptr, bn2_w_ptr, bn2_b_ptr,
@@ -7569,11 +7611,13 @@ void LaunchFusedBnDwBnForwardTyped(
         int32_t *done_cnt = GetFusedDwBnDoneCounters(device, C, stream);
         const dim3 grid(static_cast<unsigned int>(C),
                         static_cast<unsigned int>(blocks_per_c));
-        FusedBn1StatsOnlyKernel<16, T><<<grid, 256, 0, stream>>>(
-            x_ptr, static_cast<int32_t>(N), static_cast<int32_t>(C),
-            static_cast<int32_t>(blocks_per_c), partial, done_cnt, inv_M1,
-            inv_M1_unbiased, sm1_ptr, si1_ptr, rm1_ptr, rv1_ptr, nbt1_ptr,
-            momentum1, eps1);
+        if (!skip_bn1_stats) {
+          FusedBn1StatsOnlyKernel<16, T><<<grid, 256, 0, stream>>>(
+              x_ptr, static_cast<int32_t>(N), static_cast<int32_t>(C),
+              static_cast<int32_t>(blocks_per_c), partial, done_cnt, inv_M1,
+              inv_M1_unbiased, sm1_ptr, si1_ptr, rm1_ptr, rv1_ptr, nbt1_ptr,
+              momentum1, eps1);
+        }
         FusedBnDwBnS1P1SplitStatsKernel<16, T, TWeight, ActType>
             <<<grid, 256, 0, stream>>>(
                 x_ptr, dw_w_ptr, bn1_w_ptr, bn1_b_ptr, sm1_ptr, si1_ptr,
@@ -7609,11 +7653,13 @@ void LaunchFusedBnDwBnForwardTyped(
       int32_t *done_cnt = GetFusedDwBnDoneCounters(device, C, stream);
       const dim3 grid(static_cast<unsigned int>(C),
                       static_cast<unsigned int>(blocks_per_c));
-      FusedBn1StatsOnlyKernel<32, T><<<grid, 256, 0, stream>>>(
-          x_ptr, static_cast<int32_t>(N), static_cast<int32_t>(C),
-          static_cast<int32_t>(blocks_per_c), partial, done_cnt, inv_M1,
-          inv_M1_unbiased, sm1_ptr, si1_ptr, rm1_ptr, rv1_ptr, nbt1_ptr,
-          momentum1, eps1);
+      if (!skip_bn1_stats) {
+        FusedBn1StatsOnlyKernel<32, T><<<grid, 256, 0, stream>>>(
+            x_ptr, static_cast<int32_t>(N), static_cast<int32_t>(C),
+            static_cast<int32_t>(blocks_per_c), partial, done_cnt, inv_M1,
+            inv_M1_unbiased, sm1_ptr, si1_ptr, rm1_ptr, rv1_ptr, nbt1_ptr,
+            momentum1, eps1);
+      }
       FusedBnDwBnS1P1SplitStatsKernel<32, T, TWeight, ActType>
           <<<grid, 256, 0, stream>>>(
               x_ptr, dw_w_ptr, bn1_w_ptr, bn1_b_ptr, sm1_ptr, si1_ptr,
@@ -7698,7 +7744,7 @@ void LaunchFusedBnDwBnForwardTyped(
     }
     if (side_in == 16) {
       const int64_t blocks_per_c = ChooseDwBnSplitBlocks(C, N, 16);
-      if (blocks_per_c == 1) {
+      if (blocks_per_c == 1 && !skip_bn1_stats) {
         FusedBnDwBnS2P1SinglePassForwardKernel<16, T, TWeight, ActType>
             <<<static_cast<unsigned int>(C), 256, 0, stream>>>(
                 x_ptr, dw_w_ptr, bn1_w_ptr, bn1_b_ptr, bn2_w_ptr, bn2_b_ptr,
@@ -7713,13 +7759,16 @@ void LaunchFusedBnDwBnForwardTyped(
       float *partial = static_cast<float *>(GetFusedDwBnScratch(
           device, 0, static_cast<size_t>(2 * C * max_bpc) * 4));
       int32_t *done_cnt = GetFusedDwBnDoneCounters(device, C, stream);
-      FusedBn1StatsOnlyKernel<16, T><<<dim3(static_cast<unsigned int>(C),
-                                            static_cast<unsigned int>(bn1_bpc)),
-                                       256, 0, stream>>>(
-          x_ptr, static_cast<int32_t>(N), static_cast<int32_t>(C),
-          static_cast<int32_t>(bn1_bpc), partial, done_cnt, inv_M1,
-          inv_M1_unbiased, sm1_ptr, si1_ptr, rm1_ptr, rv1_ptr, nbt1_ptr,
-          momentum1, eps1);
+      if (!skip_bn1_stats) {
+        FusedBn1StatsOnlyKernel<16, T>
+            <<<dim3(static_cast<unsigned int>(C),
+                    static_cast<unsigned int>(bn1_bpc)),
+               256, 0, stream>>>(
+                x_ptr, static_cast<int32_t>(N), static_cast<int32_t>(C),
+                static_cast<int32_t>(bn1_bpc), partial, done_cnt, inv_M1,
+                inv_M1_unbiased, sm1_ptr, si1_ptr, rm1_ptr, rv1_ptr, nbt1_ptr,
+                momentum1, eps1);
+      }
       FusedBnDwBnS2P1SplitStatsKernel<16, T, TWeight, ActType>
           <<<dim3(static_cast<unsigned int>(C),
                   static_cast<unsigned int>(blocks_per_c)),
@@ -7748,13 +7797,15 @@ void LaunchFusedBnDwBnForwardTyped(
     float *partial = static_cast<float *>(GetFusedDwBnScratch(
         device, 0, static_cast<size_t>(2 * C * max_bpc) * 4));
     int32_t *done_cnt = GetFusedDwBnDoneCounters(device, C, stream);
-    FusedBn1StatsOnlyKernel<32, T><<<dim3(static_cast<unsigned int>(C),
-                                          static_cast<unsigned int>(bn1_bpc)),
-                                     256, 0, stream>>>(
-        x_ptr, static_cast<int32_t>(N), static_cast<int32_t>(C),
-        static_cast<int32_t>(bn1_bpc), partial, done_cnt, inv_M1,
-        inv_M1_unbiased, sm1_ptr, si1_ptr, rm1_ptr, rv1_ptr, nbt1_ptr,
-        momentum1, eps1);
+    if (!skip_bn1_stats) {
+      FusedBn1StatsOnlyKernel<32, T><<<dim3(static_cast<unsigned int>(C),
+                                            static_cast<unsigned int>(bn1_bpc)),
+                                       256, 0, stream>>>(
+          x_ptr, static_cast<int32_t>(N), static_cast<int32_t>(C),
+          static_cast<int32_t>(bn1_bpc), partial, done_cnt, inv_M1,
+          inv_M1_unbiased, sm1_ptr, si1_ptr, rm1_ptr, rv1_ptr, nbt1_ptr,
+          momentum1, eps1);
+    }
     FusedBnDwBnS2P1SplitStatsKernel<32, T, TWeight, ActType>
         <<<dim3(static_cast<unsigned int>(C),
                 static_cast<unsigned int>(blocks_per_c)),
@@ -7866,15 +7917,34 @@ void LaunchFusedBnDwBnBackwardTyped(
                 static_cast<int32_t>(blocks_per_c), partial, done_cnt,
                 dw_bn2_ptr, db_bn2_ptr, means2, means2 + C);
         DispatchDwBnLdcs<T>([&]<bool UseLdcs>() {
-          FusedBnDwBnS1P1SplitBwdInWeightBn1Kernel<16, T, TWeight, ActType,
-                                                   UseLdcs>
-              <<<grid, 256, 0, stream>>>(
-                  x_ptr, dw_w_ptr, bn1_w_ptr, bn1_b_ptr, bn2_w_ptr, bn2_b_ptr,
-                  sm1_ptr, si1_ptr, sm2_ptr, si2_ptr, means2, means2 + C,
-                  dy_ptr, static_cast<int32_t>(N), static_cast<int32_t>(C),
-                  static_cast<int32_t>(blocks_per_c), training, dx_ptr,
-                  dw_dw_ptr, dw_bn1_ptr, db_bn1_ptr, bn1_coeff, bn1_coeff + C,
-                  partial, done_cnt);
+          static const bool is_sm120 = KernelIsBlackwellSm120(
+              FusedBnDwBnS1P1SplitBwdInWeightBn1Kernel<16, T, TWeight, ActType,
+                                                       UseLdcs, true>);
+          const int xreg_mode = GetV24DwXRegCacheMode();
+          const bool use_xreg =
+              std::is_same_v<T, __nv_bfloat16> &&
+              (xreg_mode == 1 || (xreg_mode == 2 && is_sm120));
+          if (use_xreg) {
+            FusedBnDwBnS1P1SplitBwdInWeightBn1Kernel<16, T, TWeight, ActType,
+                                                     UseLdcs, true>
+                <<<grid, 256, 0, stream>>>(
+                    x_ptr, dw_w_ptr, bn1_w_ptr, bn1_b_ptr, bn2_w_ptr, bn2_b_ptr,
+                    sm1_ptr, si1_ptr, sm2_ptr, si2_ptr, means2, means2 + C,
+                    dy_ptr, static_cast<int32_t>(N), static_cast<int32_t>(C),
+                    static_cast<int32_t>(blocks_per_c), training, dx_ptr,
+                    dw_dw_ptr, dw_bn1_ptr, db_bn1_ptr, bn1_coeff, bn1_coeff + C,
+                    partial, done_cnt);
+          } else {
+            FusedBnDwBnS1P1SplitBwdInWeightBn1Kernel<16, T, TWeight, ActType,
+                                                     UseLdcs, false>
+                <<<grid, 256, 0, stream>>>(
+                    x_ptr, dw_w_ptr, bn1_w_ptr, bn1_b_ptr, bn2_w_ptr, bn2_b_ptr,
+                    sm1_ptr, si1_ptr, sm2_ptr, si2_ptr, means2, means2 + C,
+                    dy_ptr, static_cast<int32_t>(N), static_cast<int32_t>(C),
+                    static_cast<int32_t>(blocks_per_c), training, dx_ptr,
+                    dw_dw_ptr, dw_bn1_ptr, db_bn1_ptr, bn1_coeff, bn1_coeff + C,
+                    partial, done_cnt);
+          }
           if (training && dx_ptr != nullptr) {
             FusedBn1FinalizeDxInPlaceKernel<16, T, TWeight, UseLdcs>
                 <<<grid, 256, 0, stream>>>(
@@ -7904,15 +7974,33 @@ void LaunchFusedBnDwBnBackwardTyped(
               static_cast<int32_t>(blocks_per_c), partial, done_cnt, dw_bn2_ptr,
               db_bn2_ptr, means2, means2 + C);
       DispatchDwBnLdcs<T>([&]<bool UseLdcs>() {
-        FusedBnDwBnS1P1SplitBwdInWeightBn1Kernel<32, T, TWeight, ActType,
-                                                 UseLdcs>
-            <<<grid, 256, 0, stream>>>(
-                x_ptr, dw_w_ptr, bn1_w_ptr, bn1_b_ptr, bn2_w_ptr, bn2_b_ptr,
-                sm1_ptr, si1_ptr, sm2_ptr, si2_ptr, means2, means2 + C, dy_ptr,
-                static_cast<int32_t>(N), static_cast<int32_t>(C),
-                static_cast<int32_t>(blocks_per_c), training, dx_ptr, dw_dw_ptr,
-                dw_bn1_ptr, db_bn1_ptr, bn1_coeff, bn1_coeff + C, partial,
-                done_cnt);
+        static const bool is_sm120 = KernelIsBlackwellSm120(
+            FusedBnDwBnS1P1SplitBwdInWeightBn1Kernel<32, T, TWeight, ActType,
+                                                     UseLdcs, true>);
+        const int xreg_mode = GetV24DwXRegCacheMode();
+        const bool use_xreg = std::is_same_v<T, __nv_bfloat16> &&
+                              (xreg_mode == 1 || (xreg_mode == 2 && is_sm120));
+        if (use_xreg) {
+          FusedBnDwBnS1P1SplitBwdInWeightBn1Kernel<32, T, TWeight, ActType,
+                                                   UseLdcs, true>
+              <<<grid, 256, 0, stream>>>(
+                  x_ptr, dw_w_ptr, bn1_w_ptr, bn1_b_ptr, bn2_w_ptr, bn2_b_ptr,
+                  sm1_ptr, si1_ptr, sm2_ptr, si2_ptr, means2, means2 + C,
+                  dy_ptr, static_cast<int32_t>(N), static_cast<int32_t>(C),
+                  static_cast<int32_t>(blocks_per_c), training, dx_ptr,
+                  dw_dw_ptr, dw_bn1_ptr, db_bn1_ptr, bn1_coeff, bn1_coeff + C,
+                  partial, done_cnt);
+        } else {
+          FusedBnDwBnS1P1SplitBwdInWeightBn1Kernel<32, T, TWeight, ActType,
+                                                   UseLdcs, false>
+              <<<grid, 256, 0, stream>>>(
+                  x_ptr, dw_w_ptr, bn1_w_ptr, bn1_b_ptr, bn2_w_ptr, bn2_b_ptr,
+                  sm1_ptr, si1_ptr, sm2_ptr, si2_ptr, means2, means2 + C,
+                  dy_ptr, static_cast<int32_t>(N), static_cast<int32_t>(C),
+                  static_cast<int32_t>(blocks_per_c), training, dx_ptr,
+                  dw_dw_ptr, dw_bn1_ptr, db_bn1_ptr, bn1_coeff, bn1_coeff + C,
+                  partial, done_cnt);
+        }
         if (training && dx_ptr != nullptr) {
           FusedBn1FinalizeDxInPlaceKernel<32, T, TWeight, UseLdcs>
               <<<grid, 256, 0, stream>>>(
@@ -8714,7 +8802,7 @@ FusedDepthwiseConv3x3BNBackward(const std::shared_ptr<Tensor> &input,
 std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
            std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
            std::shared_ptr<Tensor>>
-FusedBNActDepthwiseConv3x3BNForward(
+FusedBNActDepthwiseConv3x3BNForwardImpl(
     const std::shared_ptr<Tensor> &input,
     const std::shared_ptr<Tensor> &dw_weight,
     const std::shared_ptr<Tensor> &bn1_weight,
@@ -8728,7 +8816,9 @@ FusedBNActDepthwiseConv3x3BNForward(
     const std::shared_ptr<Tensor> &running_var2,
     const std::shared_ptr<Tensor> &num_batches_tracked2, int64_t stride,
     bool training, float momentum1, float eps1, int32_t act1_type,
-    float momentum2, float eps2, int32_t act2_type) {
+    float momentum2, float eps2, int32_t act2_type,
+    const std::shared_ptr<Tensor> &pre_mean1 = nullptr,
+    const std::shared_ptr<Tensor> &pre_invstd1 = nullptr) {
   const auto &dims = input->Dims();
   CHECK_EQ(dims.size(), 4);
   CHECK_EQ(dw_weight->Dims().size(), 4);
@@ -8740,15 +8830,27 @@ FusedBNActDepthwiseConv3x3BNForward(
   CHECK_EQ(dw_weight->Dims()[2], 3);
   CHECK_EQ(dw_weight->Dims()[3], 3);
 
+  const bool has_pre1 = (pre_mean1 != nullptr && pre_invstd1 != nullptr);
   if (!CanUseFastFusedBnDwBn(input, dw_weight, bn1_weight, bn1_bias, bn2_weight,
                              bn2_bias, stride, act1_type, act2_type)) {
     auto [bn1_out, sm1, si1] =
-        Dispatcher::Instance()
-            .Call<std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
-                             std::shared_ptr<Tensor>>>(
-                {Device::DeviceType::kCUDA, "BatchNorm2dForward"}, input,
-                bn1_weight, bn1_bias, running_mean1, running_var1,
-                num_batches_tracked1, training, momentum1, eps1, act1_type);
+        has_pre1 ? Dispatcher::Instance()
+                       .Call<std::tuple<std::shared_ptr<Tensor>,
+                                        std::shared_ptr<Tensor>,
+                                        std::shared_ptr<Tensor>>>(
+                           {Device::DeviceType::kCUDA,
+                            "BatchNorm2dForwardWithPreStats"},
+                           input, bn1_weight, bn1_bias, running_mean1,
+                           running_var1, num_batches_tracked1, pre_mean1,
+                           pre_invstd1, training, momentum1, eps1, act1_type)
+                 : Dispatcher::Instance()
+                       .Call<std::tuple<std::shared_ptr<Tensor>,
+                                        std::shared_ptr<Tensor>,
+                                        std::shared_ptr<Tensor>>>(
+                           {Device::DeviceType::kCUDA, "BatchNorm2dForward"},
+                           input, bn1_weight, bn1_bias, running_mean1,
+                           running_var1, num_batches_tracked1, training,
+                           momentum1, eps1, act1_type);
     auto [output, sm2, si2] = FusedDepthwiseConv3x3BNForward(
         bn1_out, dw_weight, bn2_weight, bn2_bias, running_mean2, running_var2,
         num_batches_tracked2, stride, training, momentum2, eps2, act2_type);
@@ -8770,10 +8872,14 @@ FusedBNActDepthwiseConv3x3BNForward(
   auto device = input->GetDevice();
   auto output = std::make_shared<Tensor>(
       std::vector<int64_t>{N, C, H_out, H_out}, input->Dtype(), device);
-  auto save_mean1 = std::make_shared<Tensor>(std::vector<int64_t>{C},
-                                             DataType::kFLOAT32, device);
-  auto save_invstd1 = std::make_shared<Tensor>(std::vector<int64_t>{C},
-                                               DataType::kFLOAT32, device);
+  auto save_mean1 = has_pre1
+                        ? pre_mean1
+                        : std::make_shared<Tensor>(std::vector<int64_t>{C},
+                                                   DataType::kFLOAT32, device);
+  auto save_invstd1 =
+      has_pre1 ? pre_invstd1
+               : std::make_shared<Tensor>(std::vector<int64_t>{C},
+                                          DataType::kFLOAT32, device);
   auto save_mean2 = std::make_shared<Tensor>(std::vector<int64_t>{C},
                                              DataType::kFLOAT32, device);
   auto save_invstd2 = std::make_shared<Tensor>(std::vector<int64_t>{C},
@@ -8828,11 +8934,63 @@ FusedBNActDepthwiseConv3x3BNForward(
             static_cast<float *>(save_mean2->DataPtr()),
             static_cast<float *>(save_invstd2->DataPtr()),
             static_cast<T *>(output->DataPtr()), N, C, H, stride, training,
-            momentum1, eps1, momentum2, eps2, act1_type);
+            momentum1, eps1, momentum2, eps2, act1_type, has_pre1);
       },
       "CUDA FusedBNActDepthwiseConv3x3BNForward");
 
   return {output, save_mean1, save_invstd1, save_mean2, save_invstd2};
+}
+
+std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
+           std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
+           std::shared_ptr<Tensor>>
+FusedBNActDepthwiseConv3x3BNForward(
+    const std::shared_ptr<Tensor> &input,
+    const std::shared_ptr<Tensor> &dw_weight,
+    const std::shared_ptr<Tensor> &bn1_weight,
+    const std::shared_ptr<Tensor> &bn1_bias,
+    const std::shared_ptr<Tensor> &running_mean1,
+    const std::shared_ptr<Tensor> &running_var1,
+    const std::shared_ptr<Tensor> &num_batches_tracked1,
+    const std::shared_ptr<Tensor> &bn2_weight,
+    const std::shared_ptr<Tensor> &bn2_bias,
+    const std::shared_ptr<Tensor> &running_mean2,
+    const std::shared_ptr<Tensor> &running_var2,
+    const std::shared_ptr<Tensor> &num_batches_tracked2, int64_t stride,
+    bool training, float momentum1, float eps1, int32_t act1_type,
+    float momentum2, float eps2, int32_t act2_type) {
+  return FusedBNActDepthwiseConv3x3BNForwardImpl(
+      input, dw_weight, bn1_weight, bn1_bias, running_mean1, running_var1,
+      num_batches_tracked1, bn2_weight, bn2_bias, running_mean2, running_var2,
+      num_batches_tracked2, stride, training, momentum1, eps1, act1_type,
+      momentum2, eps2, act2_type);
+}
+
+std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
+           std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
+           std::shared_ptr<Tensor>>
+FusedBNActDepthwiseConv3x3BNForwardWithPreStats(
+    const std::shared_ptr<Tensor> &input,
+    const std::shared_ptr<Tensor> &dw_weight,
+    const std::shared_ptr<Tensor> &bn1_weight,
+    const std::shared_ptr<Tensor> &bn1_bias,
+    const std::shared_ptr<Tensor> &running_mean1,
+    const std::shared_ptr<Tensor> &running_var1,
+    const std::shared_ptr<Tensor> &num_batches_tracked1,
+    const std::shared_ptr<Tensor> &pre_mean1,
+    const std::shared_ptr<Tensor> &pre_invstd1,
+    const std::shared_ptr<Tensor> &bn2_weight,
+    const std::shared_ptr<Tensor> &bn2_bias,
+    const std::shared_ptr<Tensor> &running_mean2,
+    const std::shared_ptr<Tensor> &running_var2,
+    const std::shared_ptr<Tensor> &num_batches_tracked2, int64_t stride,
+    bool training, float momentum1, float eps1, int32_t act1_type,
+    float momentum2, float eps2, int32_t act2_type) {
+  return FusedBNActDepthwiseConv3x3BNForwardImpl(
+      input, dw_weight, bn1_weight, bn1_bias, running_mean1, running_var1,
+      num_batches_tracked1, bn2_weight, bn2_bias, running_mean2, running_var2,
+      num_batches_tracked2, stride, training, momentum1, eps1, act1_type,
+      momentum2, eps2, act2_type, pre_mean1, pre_invstd1);
 }
 
 std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
@@ -9011,6 +9169,8 @@ FusedBNActDepthwiseConv3x3BNBackward(
 REGISTER_CUDA_FUSED_DW_BN_KERNEL(FusedDepthwiseConv3x3BNForward)
 REGISTER_CUDA_FUSED_DW_BN_KERNEL(FusedDepthwiseConv3x3BNBackward)
 REGISTER_CUDA_FUSED_DW_BN_KERNEL(FusedBNActDepthwiseConv3x3BNForward)
+REGISTER_CUDA_FUSED_DW_BN_KERNEL(
+    FusedBNActDepthwiseConv3x3BNForwardWithPreStats)
 REGISTER_CUDA_FUSED_DW_BN_KERNEL(FusedBNActDepthwiseConv3x3BNBackward)
 
 #undef REGISTER_CUDA_FUSED_DW_BN_KERNEL

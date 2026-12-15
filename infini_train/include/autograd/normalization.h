@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <utility>
 #include <vector>
 
 #include "infini_train/include/autograd/function.h"
@@ -37,7 +38,9 @@ class BatchNorm2d : public Function {
               std::shared_ptr<Tensor> running_mean,
               std::shared_ptr<Tensor> running_var,
               std::shared_ptr<Tensor> num_batches_tracked = nullptr,
-              int32_t act_type = 0, bool has_add = false);
+              int32_t act_type = 0, bool has_add = false,
+              std::shared_ptr<Tensor> pre_mean = nullptr,
+              std::shared_ptr<Tensor> pre_invstd = nullptr);
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
@@ -54,6 +57,8 @@ class BatchNorm2d : public Function {
   std::shared_ptr<Tensor> running_mean_;
   std::shared_ptr<Tensor> running_var_;
   std::shared_ptr<Tensor> num_batches_tracked_;
+  std::shared_ptr<Tensor> pre_mean_;
+  std::shared_ptr<Tensor> pre_invstd_;
   const int32_t act_type_ = 0;  // 0=None, 1=ReLU, 2=ReLU6
   const bool has_add_ = false;
   bool affine_ = true;
@@ -103,7 +108,8 @@ class FusedBatchNorm2dActDepthwiseConv3x3BatchNorm2d : public Function {
       std::shared_ptr<Tensor> running_mean2,
       std::shared_ptr<Tensor> running_var2,
       std::shared_ptr<Tensor> num_batches_tracked2, int32_t act2_type,
-      bool affine2);
+      bool affine2, std::shared_ptr<Tensor> pre_mean1 = nullptr,
+      std::shared_ptr<Tensor> pre_invstd1 = nullptr);
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
@@ -130,6 +136,8 @@ class FusedBatchNorm2dActDepthwiseConv3x3BatchNorm2d : public Function {
   std::shared_ptr<Tensor> num_batches_tracked2_;
   const int32_t act2_type_ = 0;  // 0=None, 1=ReLU, 2=ReLU6
   const bool affine2_ = true;
+  std::shared_ptr<Tensor> pre_mean1_;
+  std::shared_ptr<Tensor> pre_invstd1_;
 };
 
 class FusedBatchNorm2dReLUConv3x3 : public Function {
@@ -139,7 +147,16 @@ class FusedBatchNorm2dReLUConv3x3 : public Function {
   FusedBatchNorm2dReLUConv3x3(
       bool training, float momentum, float eps,
       std::shared_ptr<Tensor> running_mean, std::shared_ptr<Tensor> running_var,
-      std::shared_ptr<Tensor> num_batches_tracked = nullptr);
+      std::shared_ptr<Tensor> num_batches_tracked = nullptr,
+      std::shared_ptr<Tensor> pre_mean = nullptr,
+      std::shared_ptr<Tensor> pre_invstd = nullptr,
+      std::shared_ptr<Tensor> post_running_mean = nullptr,
+      std::shared_ptr<Tensor> post_running_var = nullptr,
+      std::shared_ptr<Tensor> post_num_batches_tracked = nullptr,
+      float post_momentum = 0.1f, float post_eps = 1e-5f,
+      bool fuse_post_bn_stats = false);
+
+  std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> TakePostBnStats();
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
@@ -158,6 +175,16 @@ class FusedBatchNorm2dReLUConv3x3 : public Function {
   std::shared_ptr<Tensor> num_batches_tracked_;
   std::shared_ptr<Tensor> cached_v_;
   std::shared_ptr<Tensor> active_conv_weight_;
+  std::shared_ptr<Tensor> pre_mean_;
+  std::shared_ptr<Tensor> pre_invstd_;
+  std::shared_ptr<Tensor> post_running_mean_;
+  std::shared_ptr<Tensor> post_running_var_;
+  std::shared_ptr<Tensor> post_num_batches_tracked_;
+  float post_momentum_ = 0.1f;
+  float post_eps_ = 1e-5f;
+  bool fuse_post_bn_stats_ = false;
+  std::shared_ptr<Tensor> post_save_mean_;
+  std::shared_ptr<Tensor> post_save_invstd_;
   bool affine_ = true;
 };
 }  // namespace infini_train::autograd

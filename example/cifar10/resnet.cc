@@ -63,6 +63,17 @@ bool UseFusedBnWino() {
   }();
   return enabled;
 }
+
+bool UseConvBnStatsFusion() {
+  static const bool enabled = []() {
+    if (!UseVisionFusion()) {
+      return false;
+    }
+    const char *env = std::getenv("INFINITRAIN_V24_CONV_BN_STATS");
+    return env == nullptr || std::atoi(env) != 0;
+  }();
+  return enabled;
+}
 }  // namespace
 
 BasicBlock::BasicBlock(int64_t inplanes, int64_t planes, int64_t stride,
@@ -88,7 +99,30 @@ std::vector<std::shared_ptr<Tensor>> BasicBlock::Forward(
   CHECK_EQ(input_tensors.size(), 1);
   const auto &x = input_tensors[0];
 
-  auto out = (*modules_["conv1"])({x})[0];
+  auto *bn1 = static_cast<nn::BatchNorm2d *>(modules_["bn1"].get());
+  auto *bn2 = static_cast<nn::BatchNorm2d *>(modules_["bn2"].get());
+  std::shared_ptr<Tensor> out;
+  std::shared_ptr<Tensor> pre_mean1;
+  std::shared_ptr<Tensor> pre_invstd1;
+  const auto &x_dims = x->Dims();
+  const bool use_conv_bn_stats = UseConvBnStatsFusion();
+  const bool try_conv1_bn_stats =
+      use_conv_bn_stats && UseFusedBnWino() && bn1->is_training() &&
+      x->GetDevice().IsCUDA() && x->Dtype() == DataType::kBFLOAT16 &&
+      x_dims.size() == 4 && x_dims[2] == x_dims[3] &&
+      (x_dims[2] <= 16 || x_dims[0] <= 128);
+  if (try_conv1_bn_stats) {
+    auto c1_out = static_cast<nn::Conv2d *>(modules_["conv1"].get())
+                      ->ForwardWithBnStats({x}, bn1->running_mean_buffer(),
+                                           bn1->running_var_buffer(),
+                                           bn1->num_batches_tracked_buffer(),
+                                           bn1->momentum(), bn1->eps());
+    out = std::move(c1_out[0]);
+    pre_mean1 = std::move(c1_out[1]);
+    pre_invstd1 = std::move(c1_out[2]);
+  } else {
+    out = (*modules_["conv1"])({x})[0];
+  }
   const auto &o_dims = out->Dims();
   const bool can_fuse_bn_wino = UseFusedBnWino() && out->GetDevice().IsCUDA() &&
                                 o_dims.size() == 4 && o_dims[2] == o_dims[3] &&
@@ -96,15 +130,21 @@ std::vector<std::shared_ptr<Tensor>> BasicBlock::Forward(
                                  o_dims[2] == 16 || o_dims[2] == 32) &&
                                 (out->Dtype() == DataType::kFLOAT32 ||
                                  out->Dtype() == DataType::kBFLOAT16);
+  std::shared_ptr<Tensor> pre_mean2;
+  std::shared_ptr<Tensor> pre_invstd2;
   if (can_fuse_bn_wino) {
-    out = static_cast<nn::BatchNorm2d *>(modules_["bn1"].get())
-              ->ForwardWithConv3x3ReLU(
-                  {out, modules_["conv2"]->parameter(
-                            nn::Conv2d::kParamWeightName)})[0];
+    const bool want_bn2_stats = use_conv_bn_stats && UseBnAddFusion() &&
+                                bn2->is_training() &&
+                                out->Dtype() == DataType::kBFLOAT16 &&
+                                o_dims[2] == 16 && o_dims[0] * 256 > 32768;
+    out = bn1->ForwardWithConv3x3ReLU(
+        {out, modules_["conv2"]->parameter(nn::Conv2d::kParamWeightName)},
+        pre_mean1, pre_invstd1, want_bn2_stats ? bn2 : nullptr,
+        want_bn2_stats ? &pre_mean2 : nullptr,
+        want_bn2_stats ? &pre_invstd2 : nullptr)[0];
   } else {
     if (UseVisionFusion()) {
-      out = static_cast<nn::BatchNorm2d *>(modules_["bn1"].get())
-                ->ForwardWithActivation({out}, 1)[0];
+      out = bn1->ForwardWithActivation({out}, 1, pre_mean1, pre_invstd1)[0];
     } else {
       out = (*modules_["bn1"])({out})[0];
       out = (*modules_["relu"])({out})[0];
@@ -113,8 +153,8 @@ std::vector<std::shared_ptr<Tensor>> BasicBlock::Forward(
   }
   auto identity = has_downsample_ ? (*modules_["downsample"])({x})[0] : x;
   if (UseBnAddFusion()) {
-    out = static_cast<nn::BatchNorm2d *>(modules_["bn2"].get())
-              ->ForwardWithAddActivation({out, identity}, 1)[0];
+    out = bn2->ForwardWithAddActivation({out, identity}, 1, pre_mean2,
+                                        pre_invstd2)[0];
   } else {
     out = (*modules_["bn2"])({out})[0];
     if (UseVisionFusion()) {

@@ -65,13 +65,15 @@ class BatchNorm2d : public CloneableModule<BatchNorm2d> {
   // Fused BatchNorm2d + Activation (act_type: 0=None, 1=ReLU, 2=ReLU6).
   std::vector<std::shared_ptr<Tensor>> ForwardWithActivation(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors,
-      int32_t act_type);
+      int32_t act_type, const std::shared_ptr<Tensor> &pre_mean = nullptr,
+      const std::shared_ptr<Tensor> &pre_invstd = nullptr);
 
   // Fused BatchNorm2d + residual Add + Activation (act_type: 0=None, 1=ReLU,
   // 2=ReLU6). input_tensors = {x, add_input}.
   std::vector<std::shared_ptr<Tensor>> ForwardWithAddActivation(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors,
-      int32_t act_type);
+      int32_t act_type, const std::shared_ptr<Tensor> &pre_mean = nullptr,
+      const std::shared_ptr<Tensor> &pre_invstd = nullptr);
 
   // Fused 3x3 Depthwise Conv2d (no bias, groups=C, padding=1, dilation=1) +
   // BatchNorm2d + Activation (act_type: 0=None, 1=ReLU, 2=ReLU6).
@@ -86,13 +88,25 @@ class BatchNorm2d : public CloneableModule<BatchNorm2d> {
   std::vector<std::shared_ptr<Tensor>>
   ForwardWithPreBatchNormDepthwiseConv3x3Activation(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors,
-      BatchNorm2d *pre_bn, int64_t stride, int32_t act1_type,
-      int32_t act2_type);
+      BatchNorm2d *pre_bn, int64_t stride, int32_t act1_type, int32_t act2_type,
+      const std::shared_ptr<Tensor> &pre_mean1 = nullptr,
+      const std::shared_ptr<Tensor> &pre_invstd1 = nullptr);
 
   // Fused BatchNorm2d + ReLU + 3x3 Conv2d (no bias, stride=1, padding=1,
   // dilation=1, groups=1). input_tensors = {x, conv_weight}.
   std::vector<std::shared_ptr<Tensor>> ForwardWithConv3x3ReLU(
-      const std::vector<std::shared_ptr<Tensor>> &input_tensors);
+      const std::vector<std::shared_ptr<Tensor>> &input_tensors,
+      const std::shared_ptr<Tensor> &pre_mean = nullptr,
+      const std::shared_ptr<Tensor> &pre_invstd = nullptr,
+      BatchNorm2d *post_bn = nullptr,
+      std::shared_ptr<Tensor> *out_post_mean = nullptr,
+      std::shared_ptr<Tensor> *out_post_invstd = nullptr);
+
+  std::shared_ptr<Tensor> running_mean_buffer() const;
+  std::shared_ptr<Tensor> running_var_buffer() const;
+  std::shared_ptr<Tensor> num_batches_tracked_buffer() const;
+  float momentum() const;
+  float eps() const;
 
   void LoadStateDict(
       const std::unordered_map<std::string, std::shared_ptr<Tensor>>

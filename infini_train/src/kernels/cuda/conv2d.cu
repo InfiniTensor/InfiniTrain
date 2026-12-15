@@ -3299,6 +3299,531 @@ inline void LaunchWinogradF4x3OutputTransform(
       plane_stride, stream);
 }
 
+// V24-4B: Atomic-free per-block partials Conv2d epilogue -> BatchNorm2d stats.
+// Eliminates standalone FusedBn1StatsOnly (MV2) / BnStatsOnly & WelfordPartial
+// (R18) extra DRAM read passes with ZERO FP64 atomics and zero extra launches.
+struct ConvBnStatsParams {
+  void *partials;  // double2* for Winograd, float2* for Expand1x1
+  int32_t *done_cnt;
+  float *save_mean;
+  float *save_invstd;
+  float *running_mean;
+  float *running_var;
+  int64_t *num_batches_tracked;
+  double inv_M;
+  double inv_M_unbiased;
+  float momentum;
+  float eps;
+  int32_t total_blocks_per_c;
+  int32_t chunk_block_offset;
+};
+
+struct ConvBnStatsScratch {
+  void *partials = nullptr;
+  int32_t *done_cnt = nullptr;
+};
+
+inline ConvBnStatsScratch GetConvBnStatsScratch(const Device &device, int64_t C,
+                                                size_t partials_bytes,
+                                                cudaStream_t stream) {
+  struct Slot {
+    void *partials = nullptr;
+    size_t partials_cap = 0;
+    int32_t *done_cnt = nullptr;
+    int64_t cnt_cap = 0;
+  };
+  static std::mutex mu;
+  static std::unordered_map<int, Slot> slots;
+  std::lock_guard<std::mutex> lock(mu);
+  Slot &slot = slots[device.index()];
+  if (partials_bytes > slot.partials_cap) {
+    const size_t new_cap =
+        std::max<size_t>(partials_bytes, static_cast<size_t>(4ULL << 20));
+    if (slot.partials != nullptr) {
+      cudaFree(slot.partials);
+      slot.partials = nullptr;
+    }
+    CUDA_CHECK(cudaMalloc(&slot.partials, new_cap));
+    slot.partials_cap = new_cap;
+  }
+  if (C > slot.cnt_cap) {
+    const int64_t new_cap = std::max<int64_t>(C, 2048);
+    if (slot.done_cnt != nullptr) {
+      cudaFree(slot.done_cnt);
+      slot.done_cnt = nullptr;
+    }
+    CUDA_CHECK(cudaMalloc(&slot.done_cnt,
+                          static_cast<size_t>(new_cap) * sizeof(int32_t)));
+    CUDA_CHECK(cudaMemsetAsync(slot.done_cnt, 0,
+                               static_cast<size_t>(new_cap) * sizeof(int32_t),
+                               stream));
+    slot.cnt_cap = new_cap;
+  }
+  return {slot.partials, slot.done_cnt};
+}
+
+__device__ __forceinline__ void FinalizeConvBnStatsChannel(
+    const ConvBnStatsParams &bp, int32_t c, double d_sum, double d_sq) {
+  const double mean_d = d_sum * bp.inv_M;
+  const double m2 = fmax(0.0, d_sq - d_sum * mean_d);
+  const float mean = static_cast<float>(mean_d);
+  const float var = static_cast<float>(m2 * bp.inv_M);
+  const float invstd = 1.0f / sqrtf(var + bp.eps);
+  bp.save_mean[c] = mean;
+  bp.save_invstd[c] = invstd;
+  if (bp.running_mean != nullptr && bp.running_var != nullptr) {
+    const float unbiased_var = static_cast<float>(m2 * bp.inv_M_unbiased);
+    bp.running_mean[c] =
+        (1.0f - bp.momentum) * bp.running_mean[c] + bp.momentum * mean;
+    bp.running_var[c] =
+        (1.0f - bp.momentum) * bp.running_var[c] + bp.momentum * unbiased_var;
+  }
+  if (c == 0 && bp.num_batches_tracked != nullptr) {
+    *bp.num_batches_tracked += 1;
+  }
+}
+
+__device__ __forceinline__ void CommitConvBnStatsPartialF2(
+    const ConvBnStatsParams &bp, int32_t c, int32_t block_slot, float local_sum,
+    float local_sq) {
+  if (bp.total_blocks_per_c == 1) {
+    FinalizeConvBnStatsChannel(bp, c, static_cast<double>(local_sum),
+                               static_cast<double>(local_sq));
+    return;
+  }
+  auto *p_f2 = static_cast<float2 *>(bp.partials);
+  float2 *p_row = p_f2 + static_cast<int64_t>(c) * bp.total_blocks_per_c;
+  p_row[block_slot] = make_float2(local_sum, local_sq);
+  __threadfence();
+  const int32_t prev = atomicAdd(bp.done_cnt + c, 1);
+  if (prev == bp.total_blocks_per_c - 1) {
+    atomicExch(bp.done_cnt + c, 0);
+    float f_sum = 0.0f;
+    float f_sq = 0.0f;
+    for (int32_t i = 0; i < bp.total_blocks_per_c; ++i) {
+      const float2 v = __ldcg(p_row + i);
+      f_sum += v.x;
+      f_sq += v.y;
+    }
+    FinalizeConvBnStatsChannel(bp, c, static_cast<double>(f_sum),
+                               static_cast<double>(f_sq));
+  }
+}
+
+template <int SIDE, typename T, bool UseLdcs = false>
+__global__
+__launch_bounds__(256) void WinogradF4x3OutputTransformFastBnStatsKernel(
+    const T *__restrict__ m_ptr, const T *__restrict__ b_ptr,
+    T *__restrict__ y_ptr, int32_t B_c, int32_t C, FastDivMod p_sub_div,
+    int32_t p_sub_shift, int64_t plane_stride, ConvBnStatsParams bp) {
+  static_assert(SIDE == 32 || SIDE == 16 || SIDE == 8,
+                "Supported SIDE values are 32, 16, 8");
+  using Vec4 = AlignedConvVec<T, 4>;
+  constexpr int kTileW = SIDE / 4;
+  constexpr int kTilesPerImg = kTileW * kTileW;
+  constexpr int kTileShift = (SIDE == 32) ? 6 : (SIDE == 16 ? 4 : 2);
+  constexpr int kTwShift = (SIDE == 32) ? 3 : (SIDE == 16 ? 2 : 1);
+  constexpr int kHW = SIDE * SIDE;
+
+  __shared__ float s_red[16];
+  __shared__ int32_t s_is_last;
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t lane = tid & 31;
+  const int32_t warp_id = tid >> 5;
+  const int32_t P = B_c * kTilesPerImg;
+  const int32_t P_sub = p_sub_div.d;
+  const int32_t p0 = static_cast<int32_t>(blockIdx.x) * 256 + tid;
+  const int32_t p_stride = static_cast<int32_t>(gridDim.x) * 256;
+
+  for (int32_t c = static_cast<int32_t>(blockIdx.y); c < C;
+       c += static_cast<int32_t>(gridDim.y)) {
+    const float bias_val = b_ptr ? common::cuda::Cast<float>(b_ptr[c]) : 0.0f;
+    const int64_t c_in_off = static_cast<int64_t>(c) * P_sub;
+    float t_sum = 0.0f;
+    float t_sq = 0.0f;
+    for (int32_t p = p0; p < P; p += p_stride) {
+      const int32_t b = p >> kTileShift;
+      const int32_t tile_idx = p & (kTilesPerImg - 1);
+      const int32_t th = tile_idx >> kTwShift;
+      const int32_t tw = tile_idx & (kTileW - 1);
+      int32_t split_idx = 0;
+      int32_t p_local = p;
+      if (P_sub < P) {
+        if (p_sub_shift >= 0) {
+          split_idx = p >> p_sub_shift;
+          p_local = p & ((1 << p_sub_shift) - 1);
+        } else {
+          p_sub_div.DivMod(p, split_idx, p_local);
+        }
+      }
+
+      const T *src_base =
+          m_ptr + static_cast<int64_t>(split_idx) * (36 * plane_stride) +
+          c_in_off + p_local;
+      float t[4][6];
+#pragma unroll
+      for (int j = 0; j < 6; ++j) {
+        const float m0 = common::cuda::Cast<float>(LoadConvElem<UseLdcs>(
+            src_base + static_cast<int64_t>(0 * 6 + j) * plane_stride));
+        const float m1 = common::cuda::Cast<float>(LoadConvElem<UseLdcs>(
+            src_base + static_cast<int64_t>(1 * 6 + j) * plane_stride));
+        const float m2 = common::cuda::Cast<float>(LoadConvElem<UseLdcs>(
+            src_base + static_cast<int64_t>(2 * 6 + j) * plane_stride));
+        const float m3 = common::cuda::Cast<float>(LoadConvElem<UseLdcs>(
+            src_base + static_cast<int64_t>(3 * 6 + j) * plane_stride));
+        const float m4 = common::cuda::Cast<float>(LoadConvElem<UseLdcs>(
+            src_base + static_cast<int64_t>(4 * 6 + j) * plane_stride));
+        const float m5 = common::cuda::Cast<float>(LoadConvElem<UseLdcs>(
+            src_base + static_cast<int64_t>(5 * 6 + j) * plane_stride));
+        const float s12 = m1 + m2;
+        const float d12 = m1 - m2;
+        const float s34 = m3 + m4;
+        const float d34 = m3 - m4;
+        t[0][j] = m0 + s12 + s34;
+        t[1][j] = fmaf(0.75f, d12, 1.5f * d34);
+        t[2][j] = fmaf(0.5625f, s12, 2.25f * s34);
+        t[3][j] = fmaf(0.421875f, d12, fmaf(3.375f, d34, m5));
+      }
+
+      T *y_bc = y_ptr + (static_cast<int64_t>(b) * C + c) * kHW;
+      const int32_t oh0 = th * 4;
+      const int32_t ow0 = tw * 4;
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const float s12 = t[i][1] + t[i][2];
+        const float d12 = t[i][1] - t[i][2];
+        const float s34 = t[i][3] + t[i][4];
+        const float d34 = t[i][3] - t[i][4];
+        const float fy0 = t[i][0] + s12 + s34 + bias_val;
+        const float fy1 = fmaf(0.75f, d12, 1.5f * d34) + bias_val;
+        const float fy2 = fmaf(0.5625f, s12, 2.25f * s34) + bias_val;
+        const float fy3 =
+            fmaf(0.421875f, d12, fmaf(3.375f, d34, t[i][5])) + bias_val;
+        T *dst_row = y_bc + (oh0 + i) * SIDE + ow0;
+        if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+          __nv_bfloat162 out2[2];
+          out2[0] = __float22bfloat162_rn(make_float2(fy0, fy1));
+          out2[1] = __float22bfloat162_rn(make_float2(fy2, fy3));
+          *reinterpret_cast<uint2 *>(dst_row) =
+              *reinterpret_cast<const uint2 *>(out2);
+          const float2 q0 = __bfloat1622float2(out2[0]);
+          const float2 q1 = __bfloat1622float2(out2[1]);
+          t_sum += (q0.x + q0.y) + (q1.x + q1.y);
+          t_sq =
+              fmaf(q0.x, q0.x,
+                   fmaf(q0.y, q0.y, fmaf(q1.x, q1.x, fmaf(q1.y, q1.y, t_sq))));
+        } else {
+          Vec4 out{{common::cuda::Cast<T>(fy0), common::cuda::Cast<T>(fy1),
+                    common::cuda::Cast<T>(fy2), common::cuda::Cast<T>(fy3)}};
+          *reinterpret_cast<Vec4 *>(dst_row) = out;
+          t_sum += (fy0 + fy1) + (fy2 + fy3);
+          t_sq = fmaf(fy0, fy0,
+                      fmaf(fy1, fy1, fmaf(fy2, fy2, fmaf(fy3, fy3, t_sq))));
+        }
+      }
+    }
+
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      t_sum += __shfl_down_sync(0xffffffffU, t_sum, off);
+      t_sq += __shfl_down_sync(0xffffffffU, t_sq, off);
+    }
+    if (lane == 0) {
+      s_red[warp_id] = t_sum;
+      s_red[8 + warp_id] = t_sq;
+    }
+    __syncthreads();
+    if (tid == 0) {
+      float b_sum = 0.0f;
+      float b_sq = 0.0f;
+#pragma unroll
+      for (int w = 0; w < 8; ++w) {
+        b_sum += s_red[w];
+        b_sq += s_red[8 + w];
+      }
+      if (bp.total_blocks_per_c == 1) {
+        FinalizeConvBnStatsChannel(bp, c, static_cast<double>(b_sum),
+                                   static_cast<double>(b_sq));
+        s_is_last = 0;
+      } else {
+        auto *p_f2 = static_cast<float2 *>(bp.partials);
+        p_f2[static_cast<int64_t>(c) * bp.total_blocks_per_c +
+             bp.chunk_block_offset + static_cast<int32_t>(blockIdx.x)] =
+            make_float2(b_sum, b_sq);
+        __threadfence();
+        const int32_t prev = atomicAdd(bp.done_cnt + c, 1);
+        s_is_last = (prev == bp.total_blocks_per_c - 1) ? 1 : 0;
+        if (s_is_last) {
+          atomicExch(bp.done_cnt + c, 0);
+        }
+      }
+    }
+    __syncthreads();
+    if (s_is_last && tid < 32) {
+      const float2 *p_row = static_cast<const float2 *>(bp.partials) +
+                            static_cast<int64_t>(c) * bp.total_blocks_per_c;
+      float ps = 0.0f;
+      float pq = 0.0f;
+      for (int32_t i = tid; i < bp.total_blocks_per_c; i += 32) {
+        const float2 v = __ldcg(p_row + i);
+        ps += v.x;
+        pq += v.y;
+      }
+#pragma unroll
+      for (int off = 16; off > 0; off >>= 1) {
+        ps += __shfl_down_sync(0xffffffffU, ps, off);
+        pq += __shfl_down_sync(0xffffffffU, pq, off);
+      }
+      if (tid == 0) {
+        FinalizeConvBnStatsChannel(bp, c, static_cast<double>(ps),
+                                   static_cast<double>(pq));
+      }
+    }
+    if (c + static_cast<int32_t>(gridDim.y) < C) {
+      __syncthreads();
+    }
+  }
+}
+
+template <typename T, int B_TILE>
+__global__
+__launch_bounds__(256) void WinogradF4x3OutputTransform4x4BnStatsKernel(
+    const T *__restrict__ m_ptr, const T *__restrict__ b_ptr,
+    T *__restrict__ y_ptr, int32_t B_c, int32_t C, FastDivMod p_sub_div,
+    int32_t p_sub_shift, int64_t plane_stride, ConvBnStatsParams bp) {
+  static_assert(B_TILE == 128 || B_TILE == 64 || B_TILE == 32,
+                "Supported B_TILE values are 128, 64, 32");
+  constexpr int kBShift = (B_TILE == 128) ? 7 : (B_TILE == 64 ? 6 : 5);
+  constexpr int kCTile = 256 / B_TILE;
+  constexpr int kWarpsPerC = B_TILE / 32;
+  __shared__ float s_sum[kCTile][kWarpsPerC];
+  __shared__ float s_sq[kCTile][kWarpsPerC];
+
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t lb = tid & (B_TILE - 1);
+  const int32_t lc = tid >> kBShift;
+  const int32_t lane = tid & 31;
+  const int32_t w_in_c = lb >> 5;
+  const int32_t b = static_cast<int32_t>(blockIdx.x) * B_TILE + lb;
+  const int32_t c = static_cast<int32_t>(blockIdx.y) * kCTile + lc;
+
+  float t_sum = 0.0f;
+  float t_sq = 0.0f;
+  if (b < B_c && c < C) {
+    const float bias_val = b_ptr ? common::cuda::Cast<float>(b_ptr[c]) : 0.0f;
+    const int32_t P_sub = p_sub_div.d;
+    int32_t split_idx = 0;
+    int32_t p_local = b;
+    if (P_sub < B_c) {
+      if (p_sub_shift >= 0) {
+        split_idx = b >> p_sub_shift;
+        p_local = b & ((1 << p_sub_shift) - 1);
+      } else {
+        p_sub_div.DivMod(b, split_idx, p_local);
+      }
+    }
+
+    const T *src_base = m_ptr +
+                        static_cast<int64_t>(split_idx) * (36 * plane_stride) +
+                        static_cast<int64_t>(c) * P_sub + p_local;
+    float t[4][6];
+#pragma unroll
+    for (int j = 0; j < 6; ++j) {
+      const float m0 = common::cuda::Cast<float>(
+          src_base[static_cast<int64_t>(0 * 6 + j) * plane_stride]);
+      const float m1 = common::cuda::Cast<float>(
+          src_base[static_cast<int64_t>(1 * 6 + j) * plane_stride]);
+      const float m2 = common::cuda::Cast<float>(
+          src_base[static_cast<int64_t>(2 * 6 + j) * plane_stride]);
+      const float m3 = common::cuda::Cast<float>(
+          src_base[static_cast<int64_t>(3 * 6 + j) * plane_stride]);
+      const float m4 = common::cuda::Cast<float>(
+          src_base[static_cast<int64_t>(4 * 6 + j) * plane_stride]);
+      const float m5 = common::cuda::Cast<float>(
+          src_base[static_cast<int64_t>(5 * 6 + j) * plane_stride]);
+      const float s12 = m1 + m2;
+      const float d12 = m1 - m2;
+      const float s34 = m3 + m4;
+      const float d34 = m3 - m4;
+      t[0][j] = m0 + s12 + s34;
+      t[1][j] = fmaf(0.75f, d12, 1.5f * d34);
+      t[2][j] = fmaf(0.5625f, s12, 2.25f * s34);
+      t[3][j] = fmaf(0.421875f, d12, fmaf(3.375f, d34, m5));
+    }
+
+    T *y_bc = y_ptr + (static_cast<int64_t>(b) * C + c) * 16;
+    if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+      __nv_bfloat162 out2[8];
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const float s12 = t[i][1] + t[i][2];
+        const float d12 = t[i][1] - t[i][2];
+        const float s34 = t[i][3] + t[i][4];
+        const float d34 = t[i][3] - t[i][4];
+        const float fy0 = t[i][0] + s12 + s34 + bias_val;
+        const float fy1 = fmaf(0.75f, d12, 1.5f * d34) + bias_val;
+        const float fy2 = fmaf(0.5625f, s12, 2.25f * s34) + bias_val;
+        const float fy3 =
+            fmaf(0.421875f, d12, fmaf(3.375f, d34, t[i][5])) + bias_val;
+        out2[i * 2 + 0] = __float22bfloat162_rn(make_float2(fy0, fy1));
+        out2[i * 2 + 1] = __float22bfloat162_rn(make_float2(fy2, fy3));
+        const float2 q0 = __bfloat1622float2(out2[i * 2 + 0]);
+        const float2 q1 = __bfloat1622float2(out2[i * 2 + 1]);
+        t_sum += (q0.x + q0.y) + (q1.x + q1.y);
+        t_sq = fmaf(q0.x, q0.x,
+                    fmaf(q0.y, q0.y, fmaf(q1.x, q1.x, fmaf(q1.y, q1.y, t_sq))));
+      }
+      *reinterpret_cast<uint4 *>(y_bc) = *reinterpret_cast<const uint4 *>(out2);
+      *reinterpret_cast<uint4 *>(y_bc + 8) =
+          *reinterpret_cast<const uint4 *>(out2 + 4);
+    } else {
+      using Vec4 = AlignedConvVec<T, 4>;
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const float s12 = t[i][1] + t[i][2];
+        const float d12 = t[i][1] - t[i][2];
+        const float s34 = t[i][3] + t[i][4];
+        const float d34 = t[i][3] - t[i][4];
+        const float fy0 = t[i][0] + s12 + s34 + bias_val;
+        const float fy1 = fmaf(0.75f, d12, 1.5f * d34) + bias_val;
+        const float fy2 = fmaf(0.5625f, s12, 2.25f * s34) + bias_val;
+        const float fy3 =
+            fmaf(0.421875f, d12, fmaf(3.375f, d34, t[i][5])) + bias_val;
+        Vec4 out{{common::cuda::Cast<T>(fy0), common::cuda::Cast<T>(fy1),
+                  common::cuda::Cast<T>(fy2), common::cuda::Cast<T>(fy3)}};
+        *reinterpret_cast<Vec4 *>(y_bc + i * 4) = out;
+        t_sum += (fy0 + fy1) + (fy2 + fy3);
+        t_sq = fmaf(fy0, fy0,
+                    fmaf(fy1, fy1, fmaf(fy2, fy2, fmaf(fy3, fy3, t_sq))));
+      }
+    }
+  }
+
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    t_sum += __shfl_down_sync(0xffffffffU, t_sum, off);
+    t_sq += __shfl_down_sync(0xffffffffU, t_sq, off);
+  }
+  if constexpr (kWarpsPerC == 1) {
+    if (lane == 0 && c < C) {
+      CommitConvBnStatsPartialF2(
+          bp, c, bp.chunk_block_offset + static_cast<int32_t>(blockIdx.x),
+          t_sum, t_sq);
+    }
+  } else {
+    if (lane == 0) {
+      s_sum[lc][w_in_c] = t_sum;
+      s_sq[lc][w_in_c] = t_sq;
+    }
+    __syncthreads();
+    if (lb == 0 && c < C) {
+      float b_sum = 0.0f;
+      float b_sq = 0.0f;
+#pragma unroll
+      for (int w = 0; w < kWarpsPerC; ++w) {
+        b_sum += s_sum[lc][w];
+        b_sq += s_sq[lc][w];
+      }
+      CommitConvBnStatsPartialF2(
+          bp, c, bp.chunk_block_offset + static_cast<int32_t>(blockIdx.x),
+          b_sum, b_sq);
+    }
+  }
+}
+
+inline int32_t ComputeWinoOutBlocksPerC(int64_t cur_b, int64_t C, int64_t H) {
+  if (H == 32 || H == 16 || H == 8) {
+    const int64_t tiles = (H / 4) * (H / 4);
+    const int64_t P = cur_b * tiles;
+    return static_cast<int32_t>(std::min<int64_t>(CEIL_DIV(P, 256), 65535));
+  }
+  if (H == 4) {
+    if (cur_b >= 128 && CEIL_DIV(cur_b, 128) <= 65535 &&
+        CEIL_DIV(C, 2) <= 65535) {
+      return static_cast<int32_t>(CEIL_DIV(cur_b, 128));
+    }
+    if (cur_b >= 64 && CEIL_DIV(cur_b, 64) <= 65535 &&
+        CEIL_DIV(C, 4) <= 65535) {
+      return static_cast<int32_t>(CEIL_DIV(cur_b, 64));
+    }
+    return static_cast<int32_t>(CEIL_DIV(cur_b, 32));
+  }
+  return 0;
+}
+
+template <typename T>
+inline void LaunchWinogradF4x3OutputTransformSplitBnStats(
+    const T *m_ptr, const T *b_ptr, T *y_ptr, int64_t cur_b, int64_t C,
+    int64_t H, int64_t W, const FastDivMod &tiles_div,
+    const FastDivMod &p_sub_div, int64_t plane_stride,
+    const ConvBnStatsParams &bp, cudaStream_t stream) {
+  constexpr unsigned int kBlock = 256;
+  const int64_t P = cur_b * tiles_div.d;
+  const int32_t p_sub_shift = ExactLog2OrNeg1(p_sub_div.d);
+  const bool use_ldcs = UseWinoLdcs();
+  if (H == 32 && W == 32) {
+    DispatchFloatLdcs<T>(use_ldcs, [&]<bool UseLdcs>() {
+      WinogradF4x3OutputTransformFastBnStatsKernel<32, T, UseLdcs>
+          <<<Make2DGrid(P, C, kBlock), kBlock, 0, stream>>>(
+              m_ptr, b_ptr, y_ptr, static_cast<int32_t>(cur_b),
+              static_cast<int32_t>(C), p_sub_div, p_sub_shift, plane_stride,
+              bp);
+    });
+    return;
+  }
+  if (H == 16 && W == 16) {
+    DispatchFloatLdcs<T>(use_ldcs, [&]<bool UseLdcs>() {
+      WinogradF4x3OutputTransformFastBnStatsKernel<16, T, UseLdcs>
+          <<<Make2DGrid(P, C, kBlock), kBlock, 0, stream>>>(
+              m_ptr, b_ptr, y_ptr, static_cast<int32_t>(cur_b),
+              static_cast<int32_t>(C), p_sub_div, p_sub_shift, plane_stride,
+              bp);
+    });
+    return;
+  }
+  if (H == 8 && W == 8) {
+    DispatchFloatLdcs<T>(use_ldcs, [&]<bool UseLdcs>() {
+      WinogradF4x3OutputTransformFastBnStatsKernel<8, T, UseLdcs>
+          <<<Make2DGrid(P, C, kBlock), kBlock, 0, stream>>>(
+              m_ptr, b_ptr, y_ptr, static_cast<int32_t>(cur_b),
+              static_cast<int32_t>(C), p_sub_div, p_sub_shift, plane_stride,
+              bp);
+    });
+    return;
+  }
+  // H == 4 && W == 4
+  if constexpr (!std::is_same_v<T, double>) {
+    if (cur_b >= 128 && CEIL_DIV(cur_b, 128) <= 65535 &&
+        CEIL_DIV(C, 2) <= 65535) {
+      const dim3 grid(static_cast<unsigned int>(CEIL_DIV(cur_b, 128)),
+                      static_cast<unsigned int>(CEIL_DIV(C, 2)));
+      WinogradF4x3OutputTransform4x4BnStatsKernel<T, 128>
+          <<<grid, kBlock, 0, stream>>>(m_ptr, b_ptr, y_ptr,
+                                        static_cast<int32_t>(cur_b),
+                                        static_cast<int32_t>(C), p_sub_div,
+                                        p_sub_shift, plane_stride, bp);
+      return;
+    }
+    if (cur_b >= 64 && CEIL_DIV(cur_b, 64) <= 65535 &&
+        CEIL_DIV(C, 4) <= 65535) {
+      const dim3 grid(static_cast<unsigned int>(CEIL_DIV(cur_b, 64)),
+                      static_cast<unsigned int>(CEIL_DIV(C, 4)));
+      WinogradF4x3OutputTransform4x4BnStatsKernel<T, 64>
+          <<<grid, kBlock, 0, stream>>>(m_ptr, b_ptr, y_ptr,
+                                        static_cast<int32_t>(cur_b),
+                                        static_cast<int32_t>(C), p_sub_div,
+                                        p_sub_shift, plane_stride, bp);
+      return;
+    }
+    const dim3 grid(static_cast<unsigned int>(CEIL_DIV(cur_b, 32)),
+                    static_cast<unsigned int>(CEIL_DIV(C, 8)));
+    WinogradF4x3OutputTransform4x4BnStatsKernel<T, 32>
+        <<<grid, kBlock, 0, stream>>>(
+            m_ptr, b_ptr, y_ptr, static_cast<int32_t>(cur_b),
+            static_cast<int32_t>(C), p_sub_div, p_sub_shift, plane_stride, bp);
+  }
+}
+
 template <int SIDE, typename T>
 __global__
 __launch_bounds__(256) void WinogradF4x3GradOutputTransformFastKernel(
@@ -4680,7 +5205,8 @@ __global__ __launch_bounds__(128) void Direct1x1PointwiseStridedNDwBf16Kernel(
   static_assert((BM == 32 || BM == 64) && (BN == 32 || BN == 64),
                 "BM/BN must be 32 or 64");
   static_assert(BK == 32 || BK == 64, "BK must be 32 or 64");
-  static_assert(STAGES == 2 || STAGES == 3, "STAGES must be 2 or 3");
+  static_assert(STAGES == 2 || STAGES == 3 || STAGES == 4,
+                "STAGES must be 2, 3, or 4");
 
   constexpr int kChunksPerRow = BK / 8;
   constexpr int kChunkShift = (BK == 64) ? 3 : 2;
@@ -4847,9 +5373,11 @@ __global__ __launch_bounds__(128) void Direct1x1PointwiseStridedNDwBf16Kernel(
     __syncthreads();
 
     const int32_t next_step = step + (STAGES - 1);
-    const int32_t next_stage = (STAGES == 2)
-                                   ? (cur_stage ^ 1)
-                                   : ((cur_stage == 0) ? 2 : (cur_stage - 1));
+    const int32_t next_stage =
+        (STAGES == 2)
+            ? (cur_stage ^ 1)
+            : ((STAGES == 4) ? ((cur_stage + 3) & 3)
+                             : ((cur_stage == 0) ? 2 : (cur_stage - 1)));
     if (next_step < total_steps) {
       load_stage(next_stage, next_step);
     }
@@ -4896,8 +5424,11 @@ __global__ __launch_bounds__(128) void Direct1x1PointwiseStridedNDwBf16Kernel(
       }
     }
 
-    cur_stage = (STAGES == 2) ? (cur_stage ^ 1)
-                              : ((cur_stage == 2) ? 0 : (cur_stage + 1));
+    cur_stage =
+        (STAGES == 2)
+            ? (cur_stage ^ 1)
+            : ((STAGES == 4) ? ((cur_stage + 1) & 3)
+                             : ((cur_stage == 2) ? 0 : (cur_stage + 1)));
   }
 
   CpAsyncWaitGroup<0>();
@@ -5012,6 +5543,36 @@ inline int32_t ChooseDirect1x1DwSplitN(int64_t N, int64_t C_out, int64_t C_in,
   return static_cast<int32_t>(s_best);
 }
 
+// V24-3B: Detect native Blackwell sm_120 SASS accurately via both binaryVersion
+// and ptxVersion (>= 120) so compute_89 PTX JIT-compiled on RTX 5090 retains
+// optimal sm_89 3-stage occupancy while native sm_120 AOT binaries use 4-stage
+// (33,792B = exact 3 CTAs/SM) without hurting sm_89!
+template <typename KernelFn>
+inline bool KernelIsBlackwellSm120(KernelFn fn) {
+  cudaFuncAttributes attr{};
+  if (cudaFuncGetAttributes(&attr, reinterpret_cast<const void *>(fn)) !=
+      cudaSuccess) {
+    return false;
+  }
+  return attr.binaryVersion >= 120 && attr.ptxVersion >= 120;
+}
+
+inline int GetV24Sm120S4Mode() {
+  static const int mode = []() -> int {
+    const char *env = std::getenv("INFINITRAIN_V24_SM120_S4");
+    return env != nullptr ? std::atoi(env) : 2;  // V24-3B locked: S4 NoFragDb
+  }();
+  return mode;
+}
+
+inline int GetV24DirectS2_3x3Mode() {
+  static const int mode = []() -> int {
+    const char *env = std::getenv("INFINITRAIN_V24_DIRECT_S2_3X3");
+    return env != nullptr ? std::atoi(env) : 1;  // V24-5A/5C locked: M>=16384
+  }();
+  return mode;
+}
+
 inline bool LaunchDirect1x1PointwiseStridedNDwBf16(
     const Device &device, const __nv_bfloat16 *x_ptr,
     const __nv_bfloat16 *dy_ptr, float *dw_ptr, int64_t N, int64_t C_out,
@@ -5030,10 +5591,6 @@ inline bool LaunchDirect1x1PointwiseStridedNDwBf16(
   if (is_4x4) {
     int32_t split_n = 1;
     if (N <= 128) {
-      // V22-3b: Wave-aligned Split-N over N/2 image pairs for 4x4 Pack2Img
-      // (e.g. N=128 -> split_n=5 instead of divisor 4, eliminating SM
-      // under-utilization on 960x160 / 1280x320; N>128 keeps exact diviso
-      // split to avoid excessive reduction overhead).
       split_n = ChooseDirect1x1DwSplitN(N / 2, C_out, C_in, 32, 64, 64, 32,
                                         target_ctas, sm_count);
     } else {
@@ -5060,7 +5617,8 @@ inline bool LaunchDirect1x1PointwiseStridedNDwBf16(
     const dim3 grid(static_cast<unsigned int>(CEIL_DIV(C_in, 64)),
                     static_cast<unsigned int>(CEIL_DIV(C_out, 64)),
                     static_cast<unsigned int>(split_n));
-    Direct1x1PointwiseStridedNDwBf16Kernel<64, 64, 32, 3, true>
+    // V24-1A (locked): 4x4 Pack2Img uses 2-stage 16KB SMEM (5-6 CTAs/SM).
+    Direct1x1PointwiseStridedNDwBf16Kernel<64, 64, 32, 2, true>
         <<<grid, 128, 0, stream>>>(
             x_ptr, dy_ptr, out_ptr, static_cast<int32_t>(N),
             static_cast<int32_t>(C_out), static_cast<int32_t>(C_in), 16, 1, 0,
@@ -5097,14 +5655,24 @@ inline bool LaunchDirect1x1PointwiseStridedNDwBf16(
     }
   };
 
-  if (mode == 3) {
-    dispatch.template operator()<32, 32, 64, 3>();
-  } else if (mode == 4 && C_out >= 48 && C_in >= 48) {
-    dispatch.template operator()<64, 64, 32, 3>();
-  } else if (tiles64 >= 12) {
-    dispatch.template operator()<64, 64, 32, 3>();
+  static const bool is_sm120 = KernelIsBlackwellSm120(
+      Direct1x1PointwiseStridedNDwBf16Kernel<32, 32, 64, 3>);
+  const bool use_sm120_s4 = (GetV24Sm120S4Mode() > 0) && is_sm120;
+  const bool use_64 =
+      (mode != 3) &&
+      ((mode == 4 && C_out >= 48 && C_in >= 48) || tiles64 >= 12);
+  if (use_64) {
+    if (use_sm120_s4) {
+      dispatch.template operator()<64, 64, 32, 4>();
+    } else {
+      dispatch.template operator()<64, 64, 32, 3>();
+    }
   } else {
-    dispatch.template operator()<32, 32, 64, 3>();
+    if (use_sm120_s4) {
+      dispatch.template operator()<32, 32, 64, 4>();
+    } else {
+      dispatch.template operator()<32, 32, 64, 3>();
+    }
   }
   return true;
 }
@@ -5849,6 +6417,51 @@ __device__ __forceinline__ uint32_t PackLow16Pair(uint32_t a, uint32_t b) {
 __device__ __forceinline__ uint4 PackEven8Bf16(uint4 v0, uint4 v1) {
   return make_uint4(PackLow16Pair(v0.x, v0.y), PackLow16Pair(v0.z, v0.w),
                     PackLow16Pair(v1.x, v1.y), PackLow16Pair(v1.z, v1.w));
+}
+
+__device__ __forceinline__ uint32_t PackHigh16Pair(uint32_t a, uint32_t b) {
+  return (a >> 16) | (b & 0xFFFF0000U);
+}
+
+__device__ __forceinline__ uint4 PackOdd8Bf16(uint4 v0, uint4 v1) {
+  return make_uint4(PackHigh16Pair(v0.x, v0.y), PackHigh16Pair(v0.z, v0.w),
+                    PackHigh16Pair(v1.x, v1.y), PackHigh16Pair(v1.z, v1.w));
+}
+
+__device__ __forceinline__ void PackEvenOdd8Bf16(uint4 v0, uint4 v1,
+                                                 uint4 &even8, uint4 &odd8) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  even8 = make_uint4(
+      __byte_perm(v0.x, v0.y, 0x5410U), __byte_perm(v0.z, v0.w, 0x5410U),
+      __byte_perm(v1.x, v1.y, 0x5410U), __byte_perm(v1.z, v1.w, 0x5410U));
+  odd8 = make_uint4(
+      __byte_perm(v0.x, v0.y, 0x7632U), __byte_perm(v0.z, v0.w, 0x7632U),
+      __byte_perm(v1.x, v1.y, 0x7632U), __byte_perm(v1.z, v1.w, 0x7632U));
+#else
+  even8 = PackEven8Bf16(v0, v1);
+  odd8 = PackOdd8Bf16(v0, v1);
+#endif
+}
+
+inline bool CanBypassS2_3x3Bf16Cache(DataType dtype, int64_t N, int64_t C_out,
+                                     int64_t C_in, int64_t H_in, int64_t W_in,
+                                     int64_t H_out, int64_t W_out, int64_t kH,
+                                     int64_t kW, int64_t sH, int64_t sW,
+                                     int64_t pH, int64_t pW, int64_t dH,
+                                     int64_t dW, int64_t groups, bool has_bias,
+                                     int device_idx) {
+  const int mode = GetV24DirectS2_3x3Mode();
+  if (mode <= 0) {
+    return false;
+  }
+  const int64_t m_flat = N * H_out * W_out;
+  const bool side_ok = (W_out == 8 || W_out == 16) && m_flat >= 16384;
+  return dtype == DataType::kBFLOAT16 && !has_bias && groups == 1 && kH == 3 &&
+         kW == 3 && sH == 2 && sW == 2 && pH == 1 && pW == 1 && dH == 1 &&
+         dW == 1 && H_in == 2 * H_out && W_in == 2 * W_out && H_out == W_out &&
+         side_ok && (C_in % 32) == 0 && (C_out % 32) == 0 && C_in >= 64 &&
+         C_out >= 64 && N >= 2 && (N % 2) == 0 &&
+         DeviceSupportsAmpereMma(device_idx);
 }
 
 __device__ __forceinline__ uint32_t AddBf16LowLane(uint32_t pair, float delta) {
@@ -7772,7 +8385,784 @@ inline bool LaunchDirectConv3x3S2P1BwdInputBf16(
   return true;
 }
 
-// V19-8A + V19-9A: Multi-Image Strided-N BF16 TensorCore 1x1 Conv2d Forward &
+// V24-5A: Direct Pure-CUDA PTX TensorCore 3x3 Stride-2 Pad-1 Forward (BF16).
+// Eliminates Im2ColFlat3x3S2P1, ~50MB cached_col, cuBLAS GEMM, and
+// PermuteCBHWtoBCHW on ResNet-18 layer2.0/3.0/4.0 stride-2 convolutions.
+// Loads each X input row ONCE via 16B uint4, de-interleaves into even (kw=1)
+// and odd (kw=2) SMEM tiles, and synthesizes kw=0 in registers via
+// __shfl_up_sync(..., 4) with zero extra global loads!
+template <int BN>
+__global__ __launch_bounds__(
+    (BN == 64) ? 256 : 128,
+    (BN == 64)
+        ? 2
+        : 3) void DirectConv3x3S2P1FwdBf16Kernel(const __nv_bfloat16
+                                                     *__restrict__ w_taps_ptr,
+                                                 const __nv_bfloat16
+                                                     *__restrict__ x_ptr,
+                                                 __nv_bfloat16
+                                                     *__restrict__ y_ptr,
+                                                 int32_t N, int32_t C_out,
+                                                 int32_t C_in, int32_t H_in,
+                                                 int32_t W_in, int32_t HW_in,
+                                                 int32_t W_out,
+                                                 int32_t w_out_shift,
+                                                 int32_t HW_out,
+                                                 int32_t hw_out_shift) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  static_assert(BN == 32 || BN == 64);
+  constexpr int BM = 64;
+  constexpr int BK = 32;
+  constexpr int kThreads = (BN == 64) ? 256 : 128;
+  constexpr int kWarpNShift = (BN == 64) ? 1 : 0;
+  constexpr int kALoads = 256 / kThreads;
+  constexpr int kBChunks = BN / 8;
+  constexpr int kBChunkShift = (BN == 64) ? 3 : 2;
+
+  union SharedStorage {
+    struct {
+      alignas(128) __nv_bfloat16 sA[2][3][BM * BK];
+      alignas(128) __nv_bfloat16 sB_e[2][BK][BN];
+      alignas(128) __nv_bfloat16 sB_o[2][BK][BN];
+    } ab;
+    alignas(128) __nv_bfloat16 sC_bf16[BM][BN + 8];
+  };
+  __shared__ SharedStorage smem;
+  auto &sA = smem.ab.sA;
+  auto &sB_e = smem.ab.sB_e;
+  auto &sB_o = smem.ab.sB_o;
+
+  const int32_t bn0 = static_cast<int32_t>(blockIdx.x) * BN;
+  const int32_t bm0 = static_cast<int32_t>(blockIdx.y) * BM;
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t warp_id = tid >> 5;
+  const int32_t lane = tid & 31;
+  const int32_t warp_m = warp_id >> kWarpNShift;
+  const int32_t warp_n = warp_id & ((1 << kWarpNShift) - 1);
+  const int32_t group = lane >> 2;
+  const int32_t tid_g = lane & 3;
+
+  const int32_t k_steps = (C_in + BK - 1) / BK;
+  const int32_t total_steps = 3 * k_steps;
+  const int32_t hw_out_mask = HW_out - 1;
+  const int32_t w_out_mask = W_out - 1;
+  const int64_t tap_stride = static_cast<int64_t>(C_out) * C_in;
+  const int64_t x_img_stride = static_cast<int64_t>(C_in) * HW_in;
+  const int64_t y_img_stride = static_cast<int64_t>(C_out) * HW_out;
+
+  const int32_t b_row = tid >> kBChunkShift;
+  const int32_t b_chunk = tid & (kBChunks - 1);
+  const int32_t b_swz = SwizzleBf16Chunk<BN>(b_row, b_chunk);
+  const int32_t scol = bn0 + b_chunk * 8;
+  const int32_t n_img = scol >> hw_out_shift;
+  const int32_t hw_off = scol & hw_out_mask;
+  const int32_t oh = hw_off >> w_out_shift;
+  const int32_t ow = hw_off & w_out_mask;
+
+  auto load_a_stage = [&](int32_t stage, int32_t kh, int32_t k_step) {
+#pragma unroll
+    for (int i = 0; i < kALoads; ++i) {
+      const int32_t idx = tid + i * kThreads;
+      const int32_t a_row = idx >> 2;
+      const int32_t a_chunk = idx & 3;
+      const int32_t a_swz = SwizzleBf16Chunk<32>(a_row, a_chunk);
+      const int32_t co = bm0 + a_row;
+      const int32_t ci_a = k_step * BK + a_chunk * 8;
+      const bool valid_a = (co < C_out) && (ci_a < C_in);
+      const int64_t w_off = static_cast<int64_t>(co) * C_in + ci_a;
+#pragma unroll
+      for (int kw = 0; kw < 3; ++kw) {
+        const void *gptr =
+            valid_a ? static_cast<const void *>(
+                          w_taps_ptr + (kh * 3 + kw) * tap_stride + w_off)
+                    : static_cast<const void *>(w_taps_ptr);
+        const uint32_t saddr = static_cast<uint32_t>(
+            __cvta_generic_to_shared(&sA[stage][kw][a_row * 32 + a_swz * 8]));
+        CpAsync16ZeroFill(saddr, gptr, valid_a);
+      }
+    }
+    CpAsyncCommitGroup();
+  };
+
+  auto load_x_regs = [&](int32_t kh, int32_t k_step, uint4 &v0, uint4 &v1) {
+    const int32_t ci_b = k_step * BK + b_row;
+    if (ci_b < C_in && n_img < N) {
+      if (W_out == 4) {
+        const __nv_bfloat16 *x_nc = x_ptr +
+                                    static_cast<int64_t>(n_img) * x_img_stride +
+                                    static_cast<int64_t>(ci_b) * HW_in;
+        const int32_t ih0 = oh * 2 + kh - 1;
+        const int32_t ih1 = ih0 + 2;
+        v0 = (static_cast<uint32_t>(ih0) < static_cast<uint32_t>(H_in))
+                 ? *reinterpret_cast<const uint4 *>(x_nc + ih0 * 8)
+                 : make_uint4(0U, 0U, 0U, 0U);
+        v1 = (static_cast<uint32_t>(ih1) < static_cast<uint32_t>(H_in))
+                 ? *reinterpret_cast<const uint4 *>(x_nc + ih1 * 8)
+                 : make_uint4(0U, 0U, 0U, 0U);
+      } else {
+        const int32_t ih = oh * 2 + kh - 1;
+        if (static_cast<uint32_t>(ih) < static_cast<uint32_t>(H_in)) {
+          const __nv_bfloat16 *p = x_ptr +
+                                   static_cast<int64_t>(n_img) * x_img_stride +
+                                   static_cast<int64_t>(ci_b) * HW_in +
+                                   static_cast<int64_t>(ih) * W_in + (ow * 2);
+          v0 = *reinterpret_cast<const uint4 *>(p);
+          v1 = *reinterpret_cast<const uint4 *>(p + 8);
+        } else {
+          v0 = make_uint4(0U, 0U, 0U, 0U);
+          v1 = make_uint4(0U, 0U, 0U, 0U);
+        }
+      }
+    } else {
+      v0 = make_uint4(0U, 0U, 0U, 0U);
+      v1 = make_uint4(0U, 0U, 0U, 0U);
+    }
+  };
+
+  auto store_x_smem = [&](int32_t stage, uint4 v0, uint4 v1) {
+    uint4 even8, odd8;
+    PackEvenOdd8Bf16(v0, v1, even8, odd8);
+    *reinterpret_cast<uint4 *>(&sB_e[stage][b_row][b_swz * 8]) = even8;
+    *reinterpret_cast<uint4 *>(&sB_o[stage][b_row][b_swz * 8]) = odd8;
+  };
+
+  float acc[4][4];
+#pragma unroll
+  for (int wn = 0; wn < 4; ++wn) {
+    acc[wn][0] = 0.0f;
+    acc[wn][1] = 0.0f;
+    acc[wn][2] = 0.0f;
+    acc[wn][3] = 0.0f;
+  }
+
+  if (total_steps > 0) {
+    load_a_stage(0, 0, 0);
+    uint4 v0, v1;
+    load_x_regs(0, 0, v0, v1);
+    store_x_smem(0, v0, v1);
+    CpAsyncWaitGroup<0>();
+    __syncthreads();
+  }
+
+  int32_t cur_stage = 0;
+  int32_t cur_kh = 0;
+  int32_t cur_k = 0;
+  for (int32_t step = 0; step < total_steps; ++step) {
+    const int32_t next_step = step + 1;
+    const int32_t next_stage = cur_stage ^ 1;
+    int32_t next_kh = cur_kh;
+    int32_t next_k = cur_k + 1;
+    if (next_k == k_steps) {
+      next_k = 0;
+      ++next_kh;
+    }
+    uint4 pref_v0, pref_v1;
+    if (next_step < total_steps) {
+      load_a_stage(next_stage, next_kh, next_k);
+      load_x_regs(next_kh, next_k, pref_v0, pref_v1);
+    }
+
+#pragma unroll
+    for (int ks = 0; ks < 2; ++ks) {
+      const int32_t a_row_ld = warp_m * 16 + (lane & 15);
+      const int32_t a_chunk_ld = ks * 2 + (lane >> 4);
+      const int32_t a_l_swz = SwizzleBf16Chunk<32>(a_row_ld, a_chunk_ld);
+
+      uint32_t b_even[2][4];
+      uint32_t b_odd[2][4];
+#pragma unroll
+      for (int wn2 = 0; wn2 < 2; ++wn2) {
+        const int32_t b_k_row = ks * 16 + (lane & 15);
+        const int32_t b_n_chunk = ((warp_n * 32 + wn2 * 16) >> 3) + (lane >> 4);
+        const int32_t b_l_swz = SwizzleBf16Chunk<BN>(b_k_row, b_n_chunk);
+        const uint32_t sbe_addr = static_cast<uint32_t>(
+            __cvta_generic_to_shared(&sB_e[cur_stage][b_k_row][b_l_swz * 8]));
+        const uint32_t sbo_addr = static_cast<uint32_t>(
+            __cvta_generic_to_shared(&sB_o[cur_stage][b_k_row][b_l_swz * 8]));
+        LdMatrixX4Trans(b_even[wn2][0], b_even[wn2][1], b_even[wn2][2],
+                        b_even[wn2][3], sbe_addr);
+        LdMatrixX4Trans(b_odd[wn2][0], b_odd[wn2][1], b_odd[wn2][2],
+                        b_odd[wn2][3], sbo_addr);
+      }
+
+      uint32_t a_frag[4];
+      // kw = 1: even X columns (2*ow)
+      {
+        const uint32_t sa_addr = static_cast<uint32_t>(__cvta_generic_to_shared(
+            &sA[cur_stage][1][a_row_ld * 32 + a_l_swz * 8]));
+        LdMatrixX4(a_frag[0], a_frag[1], a_frag[2], a_frag[3], sa_addr);
+#pragma unroll
+        for (int wn2 = 0; wn2 < 2; ++wn2) {
+          MmaM16N8K16Bf16(acc[wn2 * 2 + 0][0], acc[wn2 * 2 + 0][1],
+                          acc[wn2 * 2 + 0][2], acc[wn2 * 2 + 0][3], a_frag[0],
+                          a_frag[1], a_frag[2], a_frag[3], b_even[wn2][0],
+                          b_even[wn2][1]);
+          MmaM16N8K16Bf16(acc[wn2 * 2 + 1][0], acc[wn2 * 2 + 1][1],
+                          acc[wn2 * 2 + 1][2], acc[wn2 * 2 + 1][3], a_frag[0],
+                          a_frag[1], a_frag[2], a_frag[3], b_even[wn2][2],
+                          b_even[wn2][3]);
+        }
+      }
+      // kw = 2: odd X columns (2*ow + 1)
+      {
+        const uint32_t sa_addr = static_cast<uint32_t>(__cvta_generic_to_shared(
+            &sA[cur_stage][2][a_row_ld * 32 + a_l_swz * 8]));
+        LdMatrixX4(a_frag[0], a_frag[1], a_frag[2], a_frag[3], sa_addr);
+#pragma unroll
+        for (int wn2 = 0; wn2 < 2; ++wn2) {
+          MmaM16N8K16Bf16(acc[wn2 * 2 + 0][0], acc[wn2 * 2 + 0][1],
+                          acc[wn2 * 2 + 0][2], acc[wn2 * 2 + 0][3], a_frag[0],
+                          a_frag[1], a_frag[2], a_frag[3], b_odd[wn2][0],
+                          b_odd[wn2][1]);
+          MmaM16N8K16Bf16(acc[wn2 * 2 + 1][0], acc[wn2 * 2 + 1][1],
+                          acc[wn2 * 2 + 1][2], acc[wn2 * 2 + 1][3], a_frag[0],
+                          a_frag[1], a_frag[2], a_frag[3], b_odd[wn2][2],
+                          b_odd[wn2][3]);
+        }
+      }
+      // kw = 0: shifted odd X columns (2*ow - 1) via warp shuffle
+      {
+        const uint32_t sa_addr = static_cast<uint32_t>(__cvta_generic_to_shared(
+            &sA[cur_stage][0][a_row_ld * 32 + a_l_swz * 8]));
+        LdMatrixX4(a_frag[0], a_frag[1], a_frag[2], a_frag[3], sa_addr);
+#pragma unroll
+        for (int wn2 = 0; wn2 < 2; ++wn2) {
+          uint32_t bl0 = __shfl_up_sync(0xffffffffU, b_odd[wn2][0], 4);
+          uint32_t bl1 = __shfl_up_sync(0xffffffffU, b_odd[wn2][1], 4);
+          uint32_t bl2 = __shfl_up_sync(0xffffffffU, b_odd[wn2][2], 4);
+          uint32_t bl3 = __shfl_up_sync(0xffffffffU, b_odd[wn2][3], 4);
+          if (W_out == 16) {
+            const uint32_t c7_0 =
+                __shfl_sync(0xffffffffU, b_odd[wn2][0], 28 | tid_g);
+            const uint32_t c7_1 =
+                __shfl_sync(0xffffffffU, b_odd[wn2][1], 28 | tid_g);
+            if (group == 0) {
+              bl0 = 0U;
+              bl1 = 0U;
+              bl2 = c7_0;
+              bl3 = c7_1;
+            }
+          } else if (W_out == 8) {
+            if (group == 0) {
+              bl0 = 0U;
+              bl1 = 0U;
+              bl2 = 0U;
+              bl3 = 0U;
+            }
+          } else {
+            if ((group & 3) == 0) {
+              bl0 = 0U;
+              bl1 = 0U;
+              bl2 = 0U;
+              bl3 = 0U;
+            }
+          }
+          MmaM16N8K16Bf16(acc[wn2 * 2 + 0][0], acc[wn2 * 2 + 0][1],
+                          acc[wn2 * 2 + 0][2], acc[wn2 * 2 + 0][3], a_frag[0],
+                          a_frag[1], a_frag[2], a_frag[3], bl0, bl1);
+          MmaM16N8K16Bf16(acc[wn2 * 2 + 1][0], acc[wn2 * 2 + 1][1],
+                          acc[wn2 * 2 + 1][2], acc[wn2 * 2 + 1][3], a_frag[0],
+                          a_frag[1], a_frag[2], a_frag[3], bl2, bl3);
+        }
+      }
+    }
+
+    if (next_step < total_steps) {
+      store_x_smem(next_stage, pref_v0, pref_v1);
+      CpAsyncWaitGroup<0>();
+    }
+    __syncthreads();
+    cur_stage = next_stage;
+    cur_kh = next_kh;
+    cur_k = next_k;
+  }
+
+  const int32_t lrow0 = warp_m * 16 + group;
+  const int32_t lrow1 = lrow0 + 8;
+#pragma unroll
+  for (int wn = 0; wn < 4; ++wn) {
+    const int32_t col = warp_n * 32 + wn * 8 + tid_g * 2;
+    *reinterpret_cast<__nv_bfloat162 *>(&smem.sC_bf16[lrow0][col]) =
+        __float22bfloat162_rn(make_float2(acc[wn][0], acc[wn][1]));
+    *reinterpret_cast<__nv_bfloat162 *>(&smem.sC_bf16[lrow1][col]) =
+        __float22bfloat162_rn(make_float2(acc[wn][2], acc[wn][3]));
+  }
+  __syncthreads();
+
+  constexpr int kOutChunks = BM * kBChunks;
+#pragma unroll
+  for (int idx = tid; idx < kOutChunks; idx += kThreads) {
+    const int32_t lrow = idx >> kBChunkShift;
+    const int32_t n_chunk = idx & (kBChunks - 1);
+    const int32_t g_co = bm0 + lrow;
+    const int32_t scol2 = bn0 + n_chunk * 8;
+    const int32_t n_img2 = scol2 >> hw_out_shift;
+    const int32_t hw_off2 = scol2 & hw_out_mask;
+    if (g_co < C_out && n_img2 < N) {
+      *reinterpret_cast<uint4 *>(
+          y_ptr + static_cast<int64_t>(n_img2) * y_img_stride +
+          static_cast<int64_t>(g_co) * HW_out + hw_off2) =
+          *reinterpret_cast<const uint4 *>(&smem.sC_bf16[lrow][n_chunk * 8]);
+    }
+  }
+#else
+  (void)w_taps_ptr;
+  (void)x_ptr;
+  (void)y_ptr;
+  (void)N;
+  (void)C_out;
+  (void)C_in;
+  (void)H_in;
+  (void)W_in;
+  (void)HW_in;
+  (void)W_out;
+  (void)w_out_shift;
+  (void)HW_out;
+  (void)hw_out_shift;
+#endif
+}
+
+template <bool Is4x4>
+__device__ __forceinline__ uint4 ExtractS2Tap8Bf16(uint4 v0, uint4 v1,
+                                                   uint32_t x_prev,
+                                                   int32_t kw) {
+  if (kw == 1) {
+    return PackEven8Bf16(v0, v1);
+  }
+  const uint4 odd = PackOdd8Bf16(v0, v1);
+  if (kw == 2) {
+    return odd;
+  }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  if constexpr (Is4x4) {
+    return make_uint4(odd.x << 16, __byte_perm(odd.x, odd.y, 0x5432U),
+                      odd.z << 16, __byte_perm(odd.z, odd.w, 0x5432U));
+  } else {
+    return make_uint4(
+        (odd.x << 16) | x_prev, __byte_perm(odd.x, odd.y, 0x5432U),
+        __byte_perm(odd.y, odd.z, 0x5432U), __byte_perm(odd.z, odd.w, 0x5432U));
+  }
+#else
+  (void)x_prev;
+  return odd;
+#endif
+}
+
+// V24-5A: Direct Pure-CUDA PTX TensorCore 3x3 Stride-2 Pad-1 BackwardWeight
+// (BF16). Eliminates cached_col read (~50MB), PermuteBCHWtoCBHW on dY, and
+// cuBLAS GEMM. Grid = (C_in/64, C_out/64, 9 * split_n) -> 288-324 CTAs
+// saturating RTX 5090 (170 SMs) at 16KB SMEM (4-5 CTAs/SM) with register-
+// prefetched X overlapped with TensorCore MMA!
+template <bool Is4x4>
+__global__ __launch_bounds__(128, 3) void DirectConv3x3S2P1DwBf16Kernel(
+    const __nv_bfloat16 *__restrict__ x_ptr,
+    const __nv_bfloat16 *__restrict__ dy_ptr, float *__restrict__ partial_ptr,
+    int32_t N, int32_t C_out, int32_t C_in, int32_t H_in, int32_t W_in,
+    int32_t HW_in, int32_t W_out, int32_t w_out_shift, int32_t HW_out,
+    int32_t hw_steps, int32_t hw_steps_shift, int32_t split_n) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  constexpr int BM = 64;
+  constexpr int BN = 64;
+  constexpr int BK = 32;
+
+  __shared__ alignas(128) __nv_bfloat16 sA[2][BM][BK];
+  __shared__ alignas(128) __nv_bfloat16 sB[2][BN][BK];
+
+  const int32_t bn0 = static_cast<int32_t>(blockIdx.x) * BN;
+  const int32_t bm0 = static_cast<int32_t>(blockIdx.y) * BM;
+  const int32_t bz = static_cast<int32_t>(blockIdx.z);
+  const int32_t tap = bz / split_n;
+  const int32_t s = bz - tap * split_n;
+  const int32_t kh = (tap < 3) ? 0 : ((tap < 6) ? 1 : 2);
+  const int32_t kw = tap - kh * 3;
+
+  const int32_t all_steps = Is4x4 ? (N >> 1) : (N * hw_steps);
+  const int32_t step_start = (s * all_steps) / split_n;
+  const int32_t step_end = ((s + 1) * all_steps) / split_n;
+  const int32_t total_steps = step_end - step_start;
+
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t warp_id = tid >> 5;
+  const int32_t lane = tid & 31;
+  const int32_t warp_m = warp_id >> 1;
+  const int32_t warp_n = warp_id & 1;
+
+  const int32_t w_out_mask = W_out - 1;
+  const int64_t x_img_stride = static_cast<int64_t>(C_in) * HW_in;
+  const int64_t dy_img_stride = static_cast<int64_t>(C_out) * HW_out;
+
+  auto load_a_stage = [&](int32_t stage, int32_t local_step) {
+    const int32_t gstep = step_start + local_step;
+    if constexpr (Is4x4) {
+      const int32_t n_base = gstep * 2;
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        const int32_t idx = tid + i * 128;
+        const int32_t row = idx >> 2;
+        const int32_t chunk = idx & 3;
+        const int32_t swz = SwizzleBf16Chunk<32>(row, chunk);
+        const int32_t co = bm0 + row;
+        const int32_t n_img = n_base + (chunk >> 1);
+        const int32_t half_img = chunk & 1;
+        const bool valid = (co < C_out) && (n_img < N);
+        const void *gptr =
+            valid ? static_cast<const void *>(
+                        dy_ptr + static_cast<int64_t>(n_img) * dy_img_stride +
+                        static_cast<int64_t>(co) * 16 + half_img * 8)
+                  : static_cast<const void *>(dy_ptr);
+        const uint32_t saddr = static_cast<uint32_t>(
+            __cvta_generic_to_shared(&sA[stage][row][swz * 8]));
+        CpAsync16ZeroFill(saddr, gptr, valid);
+      }
+      CpAsyncCommitGroup();
+    } else {
+      const int32_t n_img = gstep >> hw_steps_shift;
+      const int32_t hw_base = (gstep & (hw_steps - 1)) * 32;
+      const __nv_bfloat16 *dy_n =
+          dy_ptr + static_cast<int64_t>(n_img) * dy_img_stride + hw_base;
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        const int32_t idx = tid + i * 128;
+        const int32_t row = idx >> 2;
+        const int32_t chunk = idx & 3;
+        const int32_t swz = SwizzleBf16Chunk<32>(row, chunk);
+        const int32_t co = bm0 + row;
+        const bool valid = (co < C_out);
+        const void *gptr =
+            valid ? static_cast<const void *>(
+                        dy_n + static_cast<int64_t>(co) * HW_out + chunk * 8)
+                  : static_cast<const void *>(dy_ptr);
+        const uint32_t saddr = static_cast<uint32_t>(
+            __cvta_generic_to_shared(&sA[stage][row][swz * 8]));
+        CpAsync16ZeroFill(saddr, gptr, valid);
+      }
+      CpAsyncCommitGroup();
+    }
+  };
+
+  auto load_x_regs = [&](int32_t local_step, uint4 v0[2], uint4 v1[2],
+                         uint32_t xprev[2]) {
+    const int32_t gstep = step_start + local_step;
+    if constexpr (Is4x4) {
+      const int32_t n_base = gstep * 2;
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        const int32_t idx = tid + i * 128;
+        const int32_t row = idx >> 2;
+        const int32_t chunk = idx & 3;
+        const int32_t ci = bn0 + row;
+        const int32_t n_img = n_base + (chunk >> 1);
+        const int32_t half_img = chunk & 1;
+        xprev[i] = 0U;
+        if (ci < C_in && n_img < N) {
+          const __nv_bfloat16 *x_nc =
+              x_ptr + static_cast<int64_t>(n_img) * x_img_stride +
+              static_cast<int64_t>(ci) * 64;
+          const int32_t ih0 = half_img * 4 + kh - 1;
+          const int32_t ih1 = ih0 + 2;
+          v0[i] = (static_cast<uint32_t>(ih0) < static_cast<uint32_t>(H_in))
+                      ? *reinterpret_cast<const uint4 *>(x_nc + ih0 * 8)
+                      : make_uint4(0U, 0U, 0U, 0U);
+          v1[i] = (static_cast<uint32_t>(ih1) < static_cast<uint32_t>(H_in))
+                      ? *reinterpret_cast<const uint4 *>(x_nc + ih1 * 8)
+                      : make_uint4(0U, 0U, 0U, 0U);
+        } else {
+          v0[i] = make_uint4(0U, 0U, 0U, 0U);
+          v1[i] = make_uint4(0U, 0U, 0U, 0U);
+        }
+      }
+    } else {
+      const int32_t n_img = gstep >> hw_steps_shift;
+      const int32_t hw_base = (gstep & (hw_steps - 1)) * 32;
+      const __nv_bfloat16 *x_n =
+          x_ptr + static_cast<int64_t>(n_img) * x_img_stride;
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        const int32_t idx = tid + i * 128;
+        const int32_t row = idx >> 2;
+        const int32_t chunk = idx & 3;
+        const int32_t ci = bn0 + row;
+        const int32_t hw_off = hw_base + chunk * 8;
+        const int32_t oh = hw_off >> w_out_shift;
+        const int32_t ow = hw_off & w_out_mask;
+        const int32_t ih = oh * 2 + kh - 1;
+        if (ci < C_in &&
+            static_cast<uint32_t>(ih) < static_cast<uint32_t>(H_in)) {
+          const __nv_bfloat16 *p0 = x_n + static_cast<int64_t>(ci) * HW_in +
+                                    static_cast<int64_t>(ih) * W_in + (ow * 2);
+          v0[i] = *reinterpret_cast<const uint4 *>(p0);
+          v1[i] = *reinterpret_cast<const uint4 *>(p0 + 8);
+          xprev[i] = (kw == 0 && ow > 0)
+                         ? static_cast<uint32_t>(
+                               *reinterpret_cast<const uint16_t *>(p0 - 1))
+                         : 0U;
+        } else {
+          v0[i] = make_uint4(0U, 0U, 0U, 0U);
+          v1[i] = make_uint4(0U, 0U, 0U, 0U);
+          xprev[i] = 0U;
+        }
+      }
+    }
+  };
+
+  auto store_x_smem = [&](int32_t stage, const uint4 v0[2], const uint4 v1[2],
+                          const uint32_t xprev[2]) {
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+      const int32_t idx = tid + i * 128;
+      const int32_t row = idx >> 2;
+      const int32_t chunk = idx & 3;
+      const int32_t swz = SwizzleBf16Chunk<32>(row, chunk);
+      *reinterpret_cast<uint4 *>(&sB[stage][row][swz * 8]) =
+          ExtractS2Tap8Bf16<Is4x4>(v0[i], v1[i], xprev[i], kw);
+    }
+  };
+
+  float acc[2][4][4];
+#pragma unroll
+  for (int wm = 0; wm < 2; ++wm) {
+#pragma unroll
+    for (int wn = 0; wn < 4; ++wn) {
+      acc[wm][wn][0] = 0.0f;
+      acc[wm][wn][1] = 0.0f;
+      acc[wm][wn][2] = 0.0f;
+      acc[wm][wn][3] = 0.0f;
+    }
+  }
+
+  if (total_steps > 0) {
+    load_a_stage(0, 0);
+    uint4 v0[2], v1[2];
+    uint32_t xprev[2];
+    load_x_regs(0, v0, v1, xprev);
+    store_x_smem(0, v0, v1, xprev);
+    CpAsyncWaitGroup<0>();
+    __syncthreads();
+  }
+
+  int32_t cur_stage = 0;
+  for (int32_t step = 0; step < total_steps; ++step) {
+    const int32_t next_step = step + 1;
+    const int32_t next_stage = cur_stage ^ 1;
+    uint4 pref_v0[2], pref_v1[2];
+    uint32_t pref_xprev[2];
+    if (next_step < total_steps) {
+      load_a_stage(next_stage, next_step);
+      load_x_regs(next_step, pref_v0, pref_v1, pref_xprev);
+    }
+
+#pragma unroll
+    for (int ks = 0; ks < 2; ++ks) {
+      uint32_t a_frag[2][4];
+#pragma unroll
+      for (int wm = 0; wm < 2; ++wm) {
+        const int32_t a_row = warp_m * 32 + wm * 16 + (lane & 15);
+        const int32_t a_chunk = ks * 2 + (lane >> 4);
+        const int32_t a_swz = SwizzleBf16Chunk<32>(a_row, a_chunk);
+        const uint32_t saddr = static_cast<uint32_t>(
+            __cvta_generic_to_shared(&sA[cur_stage][a_row][a_swz * 8]));
+        LdMatrixX4(a_frag[wm][0], a_frag[wm][1], a_frag[wm][2], a_frag[wm][3],
+                   saddr);
+      }
+      uint32_t b_frag[2][4];
+#pragma unroll
+      for (int wn2 = 0; wn2 < 2; ++wn2) {
+        const int32_t b_row =
+            warp_n * 32 + wn2 * 16 + (((lane >> 4) << 3) | (lane & 7));
+        const int32_t b_chunk = ks * 2 + ((lane >> 3) & 1);
+        const int32_t b_swz = SwizzleBf16Chunk<32>(b_row, b_chunk);
+        const uint32_t saddr = static_cast<uint32_t>(
+            __cvta_generic_to_shared(&sB[cur_stage][b_row][b_swz * 8]));
+        LdMatrixX4(b_frag[wn2][0], b_frag[wn2][1], b_frag[wn2][2],
+                   b_frag[wn2][3], saddr);
+      }
+#pragma unroll
+      for (int wm = 0; wm < 2; ++wm) {
+#pragma unroll
+        for (int wn2 = 0; wn2 < 2; ++wn2) {
+          MmaM16N8K16Bf16(acc[wm][wn2 * 2 + 0][0], acc[wm][wn2 * 2 + 0][1],
+                          acc[wm][wn2 * 2 + 0][2], acc[wm][wn2 * 2 + 0][3],
+                          a_frag[wm][0], a_frag[wm][1], a_frag[wm][2],
+                          a_frag[wm][3], b_frag[wn2][0], b_frag[wn2][1]);
+          MmaM16N8K16Bf16(acc[wm][wn2 * 2 + 1][0], acc[wm][wn2 * 2 + 1][1],
+                          acc[wm][wn2 * 2 + 1][2], acc[wm][wn2 * 2 + 1][3],
+                          a_frag[wm][0], a_frag[wm][1], a_frag[wm][2],
+                          a_frag[wm][3], b_frag[wn2][2], b_frag[wn2][3]);
+        }
+      }
+    }
+
+    if (next_step < total_steps) {
+      store_x_smem(next_stage, pref_v0, pref_v1, pref_xprev);
+      CpAsyncWaitGroup<0>();
+    }
+    __syncthreads();
+    cur_stage = next_stage;
+  }
+
+  float *dst_base = partial_ptr + (static_cast<int64_t>(s) * 9 + tap) *
+                                      (static_cast<int64_t>(C_out) * C_in);
+  const int32_t group = lane >> 2;
+  const int32_t tid_g = lane & 3;
+#pragma unroll
+  for (int wm = 0; wm < 2; ++wm) {
+    const int32_t row0 = bm0 + warp_m * 32 + wm * 16 + group;
+    const int32_t row1 = row0 + 8;
+#pragma unroll
+    for (int wn = 0; wn < 4; ++wn) {
+      const int32_t col = bn0 + warp_n * 32 + wn * 8 + tid_g * 2;
+      if (col + 1 < C_in) {
+        if (row0 < C_out) {
+          *reinterpret_cast<float2 *>(dst_base +
+                                      static_cast<int64_t>(row0) * C_in + col) =
+              make_float2(acc[wm][wn][0], acc[wm][wn][1]);
+        }
+        if (row1 < C_out) {
+          *reinterpret_cast<float2 *>(dst_base +
+                                      static_cast<int64_t>(row1) * C_in + col) =
+              make_float2(acc[wm][wn][2], acc[wm][wn][3]);
+        }
+      }
+    }
+  }
+#else
+  (void)x_ptr;
+  (void)dy_ptr;
+  (void)partial_ptr;
+  (void)N;
+  (void)C_out;
+  (void)C_in;
+  (void)H_in;
+  (void)W_in;
+  (void)HW_in;
+  (void)W_out;
+  (void)w_out_shift;
+  (void)HW_out;
+  (void)hw_steps;
+  (void)hw_steps_shift;
+  (void)split_n;
+#endif
+}
+
+// Coalesced Split-N Reduction + Tap Transpose: [split_n, 9, C_out, C_in] ->
+// [C_out, C_in, 9] (FP32). 100% coalesced reads and 100% coalesced writes!
+__global__ __launch_bounds__(256, 4) void ReducePackDw3x3TapsKernel(
+    const float *__restrict__ partial_ptr, float *__restrict__ dw_ptr,
+    int32_t C_out, int32_t C_in, int32_t split_n) {
+  __shared__ float sDW[32][72];
+  const int32_t ci0 = static_cast<int32_t>(blockIdx.x) * 8;
+  const int32_t co0 = static_cast<int32_t>(blockIdx.y) * 32;
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t r = tid >> 3;
+  const int32_t u = tid & 7;
+  const int32_t co = co0 + r;
+  const int32_t ci = ci0 + u;
+  const int64_t tap_stride = static_cast<int64_t>(C_out) * C_in;
+  const int64_t split_stride = tap_stride * 9;
+
+  if (co < C_out && ci < C_in) {
+    const int64_t base_off = static_cast<int64_t>(co) * C_in + ci;
+#pragma unroll
+    for (int tap = 0; tap < 9; ++tap) {
+      float sum = 0.0f;
+      for (int32_t s = 0; s < split_n; ++s) {
+        sum += partial_ptr[s * split_stride + tap * tap_stride + base_off];
+      }
+      sDW[r][u * 9 + tap] = sum;
+    }
+  }
+  __syncthreads();
+
+  if (co < C_out && ci0 + 8 <= C_in) {
+    float *dst_row = dw_ptr + (static_cast<int64_t>(co) * C_in + ci0) * 9;
+#pragma unroll
+    for (int k = 0; k < 9; ++k) {
+      dst_row[k * 8 + u] = sDW[r][k * 8 + u];
+    }
+  }
+}
+
+inline bool LaunchDirectConv3x3S2P1FwdBf16(
+    const Device &device, const __nv_bfloat16 *x_ptr,
+    const __nv_bfloat16 *w_ptr, __nv_bfloat16 *y_ptr, int64_t N, int64_t C_out,
+    int64_t C_in, int64_t H_in, int64_t W_in, int64_t H_out, int64_t W_out,
+    int64_t kH, int64_t kW, int64_t sH, int64_t sW, int64_t pH, int64_t pW,
+    int64_t dH, int64_t dW, int64_t groups, cudaStream_t stream) {
+  if (!CanBypassS2_3x3Bf16Cache(DataType::kBFLOAT16, N, C_out, C_in, H_in, W_in,
+                                H_out, W_out, kH, kW, sH, sW, pH, pW, dH, dW,
+                                groups, false, device.index()) ||
+      !Is16ByteAligned(x_ptr) || !Is16ByteAligned(w_ptr) ||
+      !Is16ByteAligned(y_ptr)) {
+    return false;
+  }
+  __nv_bfloat16 *w_taps =
+      LaunchPackW3x3ToTapsBf16(device, w_ptr, C_out, C_in, stream);
+  const int64_t HW_out = H_out * W_out;
+  const int64_t HW_in = H_in * W_in;
+  const int64_t M_flat = N * HW_out;
+  const int32_t w_out_shift = ExactLog2OrNeg1(W_out);
+  const int32_t hw_out_shift = ExactLog2OrNeg1(HW_out);
+  const dim3 grid(static_cast<unsigned int>(CEIL_DIV(M_flat, 64)),
+                  static_cast<unsigned int>(CEIL_DIV(C_out, 64)), 1);
+  DirectConv3x3S2P1FwdBf16Kernel<64><<<grid, 256, 0, stream>>>(
+      w_taps, x_ptr, y_ptr, static_cast<int32_t>(N),
+      static_cast<int32_t>(C_out), static_cast<int32_t>(C_in),
+      static_cast<int32_t>(H_in), static_cast<int32_t>(W_in),
+      static_cast<int32_t>(HW_in), static_cast<int32_t>(W_out), w_out_shift,
+      static_cast<int32_t>(HW_out), hw_out_shift);
+  return true;
+}
+
+inline bool LaunchDirectConv3x3S2P1DwBf16(
+    const Device &device, const __nv_bfloat16 *x_ptr,
+    const __nv_bfloat16 *dy_ptr, float *dw_ptr, int64_t N, int64_t C_out,
+    int64_t C_in, int64_t H_in, int64_t W_in, int64_t H_out, int64_t W_out,
+    int64_t kH, int64_t kW, int64_t sH, int64_t sW, int64_t pH, int64_t pW,
+    int64_t dH, int64_t dW, int64_t groups, cudaStream_t stream) {
+  if (!CanBypassS2_3x3Bf16Cache(DataType::kBFLOAT16, N, C_out, C_in, H_in, W_in,
+                                H_out, W_out, kH, kW, sH, sW, pH, pW, dH, dW,
+                                groups, false, device.index()) ||
+      !Is16ByteAligned(x_ptr) || !Is16ByteAligned(dy_ptr) ||
+      !Is16ByteAligned(dw_ptr)) {
+    return false;
+  }
+  const int64_t HW_out = H_out * W_out;
+  const int64_t HW_in = H_in * W_in;
+  const int32_t w_out_shift = ExactLog2OrNeg1(W_out);
+  const int64_t w_elems = 9 * C_out * C_in;
+  const int64_t tiles = CEIL_DIV(C_out, 64) * CEIL_DIV(C_in, 64) * 9;
+  const int64_t all_steps = N * (HW_out / 32);
+  const int64_t sm_count = GetCachedSmCount(device.index());
+  const int64_t target_ctas = (sm_count > 0) ? (sm_count * 2) : 340;
+  const int64_t max_s_k = std::max<int64_t>(1, all_steps / 16);
+  const int64_t max_s_ws =
+      std::max<int64_t>(1, (16LL << 20) / std::max<int64_t>(w_elems * 4, 1));
+  const int64_t max_s = std::min<int64_t>({all_steps, max_s_k, max_s_ws, 32});
+  const int32_t split_n = static_cast<int32_t>(
+      std::min<int64_t>(max_s, std::max<int64_t>(1, target_ctas / tiles)));
+
+  float *partial_ptr = static_cast<float *>(
+      GetConvWorkspace(device, 0,
+                       static_cast<size_t>(split_n) *
+                           static_cast<size_t>(w_elems) * sizeof(float)));
+  const dim3 grid(static_cast<unsigned int>(CEIL_DIV(C_in, 64)),
+                  static_cast<unsigned int>(CEIL_DIV(C_out, 64)),
+                  static_cast<unsigned int>(9 * split_n));
+  const int32_t hw_steps = static_cast<int32_t>(HW_out / 32);
+  const int32_t hw_steps_shift = ExactLog2OrNeg1(hw_steps);
+  DirectConv3x3S2P1DwBf16Kernel<false><<<grid, 128, 0, stream>>>(
+      x_ptr, dy_ptr, partial_ptr, static_cast<int32_t>(N),
+      static_cast<int32_t>(C_out), static_cast<int32_t>(C_in),
+      static_cast<int32_t>(H_in), static_cast<int32_t>(W_in),
+      static_cast<int32_t>(HW_in), static_cast<int32_t>(W_out), w_out_shift,
+      static_cast<int32_t>(HW_out), hw_steps, hw_steps_shift, split_n);
+  const dim3 pack_grid(static_cast<unsigned int>(C_in / 8),
+                       static_cast<unsigned int>(CEIL_DIV(C_out, 32)), 1);
+  ReducePackDw3x3TapsKernel<<<pack_grid, 256, 0, stream>>>(
+      partial_ptr, dw_ptr, static_cast<int32_t>(C_out),
+      static_cast<int32_t>(C_in), split_n);
+  return true;
+}
 // dX kernel. Supports BN=128 (256 threads, 37KB SMEM) and BN=64 (128 threads,
 // 24KB SMEM, 2x CTAs for narrow projection layers on 4x4/8x8).
 // V19-8A + V19-9A + V20-3c + V20-5A: Multi-Image Strided-N BF16 TensorCore 1x1
@@ -7781,7 +9171,8 @@ inline bool LaunchDirectConv3x3S2P1BwdInputBf16(
 // - BM=64, BN=64  (128 threads, 24KB SMEM)
 // - BM=32, BN=64  (128 threads, 18KB SMEM, 0% M-padding on C=64/96/160 & 2x
 //   CTAs on narrow 4x4/8x8 projections!)
-template <int BM, int BN, bool TransW, bool Accum>
+template <int BM, int BN, bool TransW, bool Accum, int STAGES = 3,
+          bool FragDb = false>
 __global__
 __launch_bounds__((BN == 128) ? 256 : 128) void Direct1x1PointwiseMultiImgFwdDxBf16Kernel(
     const __nv_bfloat16 *__restrict__ w_ptr,
@@ -7791,8 +9182,8 @@ __launch_bounds__((BN == 128) ? 256 : 128) void Direct1x1PointwiseMultiImgFwdDxB
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   static_assert((BM == 64 && (BN == 128 || BN == 64)) ||
                 (BM == 32 && BN == 64));
+  static_assert(STAGES == 3 || STAGES == 4);
   constexpr int BK = 32;
-  constexpr int STAGES = 3;
   constexpr int kThreads = (BN == 128) ? 256 : 128;
   constexpr int kWarpNShift = (BN == 128) ? 2 : 1;
   constexpr int kWarpTileM = BM / 2;
@@ -7928,73 +9319,155 @@ __launch_bounds__((BN == 128) ? 256 : 128) void Direct1x1PointwiseMultiImgFwdDxB
     __syncthreads();
 
     const int32_t next_step = step + (STAGES - 1);
-    const int32_t next_stage = (cur_stage == 0) ? 2 : (cur_stage - 1);
+    const int32_t next_stage = (STAGES == 4)
+                                   ? ((cur_stage + 3) & 3)
+                                   : ((cur_stage == 0) ? 2 : (cur_stage - 1));
     if (next_step < k_steps) {
       load_stage(next_stage, next_step);
     }
     CpAsyncCommitGroup();
 
+    if constexpr (FragDb) {
+      uint32_t a_frag[2][kWM][4];
+      uint32_t b_frag[2][2][4];
+      auto load_frags = [&](int ks, int buf) {
 #pragma unroll
-    for (int ks = 0; ks < 2; ++ks) {
-      uint32_t a_frag[kWM][4];
-#pragma unroll
-      for (int wm = 0; wm < kWM; ++wm) {
-        if constexpr (!TransW) {
-          const int32_t a_row = warp_m * kWarpTileM + wm * 16 + (lane & 15);
-          const int32_t a_chunk = ks * 2 + (lane >> 4);
-          const int32_t a_swz = SwizzleBf16Chunk<32>(a_row, a_chunk);
-          const uint32_t saddr = static_cast<uint32_t>(
-              __cvta_generic_to_shared(&sA[cur_stage][a_row * 32 + a_swz * 8]));
-          LdMatrixX4(a_frag[wm][0], a_frag[wm][1], a_frag[wm][2], a_frag[wm][3],
-                     saddr);
-        } else if constexpr (BM == 32) {
-          const int32_t a_k_row = ks * 16 + (((lane >> 4) << 3) | (lane & 7));
-          const int32_t a_m_chunk =
-              ((warp_m * kWarpTileM) >> 3) + ((lane >> 3) & 1);
-          const int32_t a_swz = SwizzleBf16Chunk<32>(a_k_row, a_m_chunk);
-          const uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(
-              &sA[cur_stage][a_k_row * 32 + a_swz * 8]));
-          LdMatrixX4Trans(a_frag[wm][0], a_frag[wm][1], a_frag[wm][2],
-                          a_frag[wm][3], saddr);
-        } else {
-          const int32_t a_k_row = ks * 16 + (((lane >> 4) << 3) | (lane & 7));
-          const int32_t a_m_chunk =
-              ((warp_m * 32 + wm * 16) >> 3) + ((lane >> 3) & 1);
-          const int32_t a_swz = SwizzleBf16Chunk<64>(a_k_row, a_m_chunk);
-          const uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(
-              &sA[cur_stage][a_k_row * 64 + a_swz * 8]));
-          LdMatrixX4Trans(a_frag[wm][0], a_frag[wm][1], a_frag[wm][2],
-                          a_frag[wm][3], saddr);
+        for (int wm = 0; wm < kWM; ++wm) {
+          if constexpr (!TransW) {
+            const int32_t a_row = warp_m * kWarpTileM + wm * 16 + (lane & 15);
+            const int32_t a_chunk = ks * 2 + (lane >> 4);
+            const int32_t a_swz = SwizzleBf16Chunk<32>(a_row, a_chunk);
+            const uint32_t saddr =
+                static_cast<uint32_t>(__cvta_generic_to_shared(
+                    &sA[cur_stage][a_row * 32 + a_swz * 8]));
+            LdMatrixX4(a_frag[buf][wm][0], a_frag[buf][wm][1],
+                       a_frag[buf][wm][2], a_frag[buf][wm][3], saddr);
+          } else if constexpr (BM == 32) {
+            const int32_t a_k_row = ks * 16 + (((lane >> 4) << 3) | (lane & 7));
+            const int32_t a_m_chunk =
+                ((warp_m * kWarpTileM) >> 3) + ((lane >> 3) & 1);
+            const int32_t a_swz = SwizzleBf16Chunk<32>(a_k_row, a_m_chunk);
+            const uint32_t saddr =
+                static_cast<uint32_t>(__cvta_generic_to_shared(
+                    &sA[cur_stage][a_k_row * 32 + a_swz * 8]));
+            LdMatrixX4Trans(a_frag[buf][wm][0], a_frag[buf][wm][1],
+                            a_frag[buf][wm][2], a_frag[buf][wm][3], saddr);
+          } else {
+            const int32_t a_k_row = ks * 16 + (((lane >> 4) << 3) | (lane & 7));
+            const int32_t a_m_chunk =
+                ((warp_m * 32 + wm * 16) >> 3) + ((lane >> 3) & 1);
+            const int32_t a_swz = SwizzleBf16Chunk<64>(a_k_row, a_m_chunk);
+            const uint32_t saddr =
+                static_cast<uint32_t>(__cvta_generic_to_shared(
+                    &sA[cur_stage][a_k_row * 64 + a_swz * 8]));
+            LdMatrixX4Trans(a_frag[buf][wm][0], a_frag[buf][wm][1],
+                            a_frag[buf][wm][2], a_frag[buf][wm][3], saddr);
+          }
         }
-      }
-      uint32_t b_frag[2][4];
-#pragma unroll
-      for (int wn2 = 0; wn2 < 2; ++wn2) {
-        const int32_t b_k_row = ks * 16 + (lane & 15);
-        const int32_t b_n_chunk = ((warp_n * 32 + wn2 * 16) >> 3) + (lane >> 4);
-        const int32_t b_swz = b_n_chunk ^ (b_k_row & 7);
-        const uint32_t saddr = static_cast<uint32_t>(
-            __cvta_generic_to_shared(&sB[cur_stage][b_k_row][b_swz * 8]));
-        LdMatrixX4Trans(b_frag[wn2][0], b_frag[wn2][1], b_frag[wn2][2],
-                        b_frag[wn2][3], saddr);
-      }
-#pragma unroll
-      for (int wm = 0; wm < kWM; ++wm) {
 #pragma unroll
         for (int wn2 = 0; wn2 < 2; ++wn2) {
-          MmaM16N8K16Bf16(acc[wm][wn2 * 2 + 0][0], acc[wm][wn2 * 2 + 0][1],
-                          acc[wm][wn2 * 2 + 0][2], acc[wm][wn2 * 2 + 0][3],
-                          a_frag[wm][0], a_frag[wm][1], a_frag[wm][2],
-                          a_frag[wm][3], b_frag[wn2][0], b_frag[wn2][1]);
-          MmaM16N8K16Bf16(acc[wm][wn2 * 2 + 1][0], acc[wm][wn2 * 2 + 1][1],
-                          acc[wm][wn2 * 2 + 1][2], acc[wm][wn2 * 2 + 1][3],
-                          a_frag[wm][0], a_frag[wm][1], a_frag[wm][2],
-                          a_frag[wm][3], b_frag[wn2][2], b_frag[wn2][3]);
+          const int32_t b_k_row = ks * 16 + (lane & 15);
+          const int32_t b_n_chunk =
+              ((warp_n * 32 + wn2 * 16) >> 3) + (lane >> 4);
+          const int32_t b_swz = b_n_chunk ^ (b_k_row & 7);
+          const uint32_t saddr = static_cast<uint32_t>(
+              __cvta_generic_to_shared(&sB[cur_stage][b_k_row][b_swz * 8]));
+          LdMatrixX4Trans(b_frag[buf][wn2][0], b_frag[buf][wn2][1],
+                          b_frag[buf][wn2][2], b_frag[buf][wn2][3], saddr);
+        }
+      };
+      load_frags(0, 0);
+#pragma unroll
+      for (int ks = 0; ks < 2; ++ks) {
+        const int cur = ks & 1;
+        if (ks + 1 < 2) {
+          load_frags(ks + 1, cur ^ 1);
+        }
+#pragma unroll
+        for (int wm = 0; wm < kWM; ++wm) {
+#pragma unroll
+          for (int wn2 = 0; wn2 < 2; ++wn2) {
+            MmaM16N8K16Bf16(acc[wm][wn2 * 2 + 0][0], acc[wm][wn2 * 2 + 0][1],
+                            acc[wm][wn2 * 2 + 0][2], acc[wm][wn2 * 2 + 0][3],
+                            a_frag[cur][wm][0], a_frag[cur][wm][1],
+                            a_frag[cur][wm][2], a_frag[cur][wm][3],
+                            b_frag[cur][wn2][0], b_frag[cur][wn2][1]);
+            MmaM16N8K16Bf16(acc[wm][wn2 * 2 + 1][0], acc[wm][wn2 * 2 + 1][1],
+                            acc[wm][wn2 * 2 + 1][2], acc[wm][wn2 * 2 + 1][3],
+                            a_frag[cur][wm][0], a_frag[cur][wm][1],
+                            a_frag[cur][wm][2], a_frag[cur][wm][3],
+                            b_frag[cur][wn2][2], b_frag[cur][wn2][3]);
+          }
+        }
+      }
+    } else {
+#pragma unroll
+      for (int ks = 0; ks < 2; ++ks) {
+        uint32_t a_frag[kWM][4];
+#pragma unroll
+        for (int wm = 0; wm < kWM; ++wm) {
+          if constexpr (!TransW) {
+            const int32_t a_row = warp_m * kWarpTileM + wm * 16 + (lane & 15);
+            const int32_t a_chunk = ks * 2 + (lane >> 4);
+            const int32_t a_swz = SwizzleBf16Chunk<32>(a_row, a_chunk);
+            const uint32_t saddr =
+                static_cast<uint32_t>(__cvta_generic_to_shared(
+                    &sA[cur_stage][a_row * 32 + a_swz * 8]));
+            LdMatrixX4(a_frag[wm][0], a_frag[wm][1], a_frag[wm][2],
+                       a_frag[wm][3], saddr);
+          } else if constexpr (BM == 32) {
+            const int32_t a_k_row = ks * 16 + (((lane >> 4) << 3) | (lane & 7));
+            const int32_t a_m_chunk =
+                ((warp_m * kWarpTileM) >> 3) + ((lane >> 3) & 1);
+            const int32_t a_swz = SwizzleBf16Chunk<32>(a_k_row, a_m_chunk);
+            const uint32_t saddr =
+                static_cast<uint32_t>(__cvta_generic_to_shared(
+                    &sA[cur_stage][a_k_row * 32 + a_swz * 8]));
+            LdMatrixX4Trans(a_frag[wm][0], a_frag[wm][1], a_frag[wm][2],
+                            a_frag[wm][3], saddr);
+          } else {
+            const int32_t a_k_row = ks * 16 + (((lane >> 4) << 3) | (lane & 7));
+            const int32_t a_m_chunk =
+                ((warp_m * 32 + wm * 16) >> 3) + ((lane >> 3) & 1);
+            const int32_t a_swz = SwizzleBf16Chunk<64>(a_k_row, a_m_chunk);
+            const uint32_t saddr =
+                static_cast<uint32_t>(__cvta_generic_to_shared(
+                    &sA[cur_stage][a_k_row * 64 + a_swz * 8]));
+            LdMatrixX4Trans(a_frag[wm][0], a_frag[wm][1], a_frag[wm][2],
+                            a_frag[wm][3], saddr);
+          }
+        }
+        uint32_t b_frag[2][4];
+#pragma unroll
+        for (int wn2 = 0; wn2 < 2; ++wn2) {
+          const int32_t b_k_row = ks * 16 + (lane & 15);
+          const int32_t b_n_chunk =
+              ((warp_n * 32 + wn2 * 16) >> 3) + (lane >> 4);
+          const int32_t b_swz = b_n_chunk ^ (b_k_row & 7);
+          const uint32_t saddr = static_cast<uint32_t>(
+              __cvta_generic_to_shared(&sB[cur_stage][b_k_row][b_swz * 8]));
+          LdMatrixX4Trans(b_frag[wn2][0], b_frag[wn2][1], b_frag[wn2][2],
+                          b_frag[wn2][3], saddr);
+        }
+#pragma unroll
+        for (int wm = 0; wm < kWM; ++wm) {
+#pragma unroll
+          for (int wn2 = 0; wn2 < 2; ++wn2) {
+            MmaM16N8K16Bf16(acc[wm][wn2 * 2 + 0][0], acc[wm][wn2 * 2 + 0][1],
+                            acc[wm][wn2 * 2 + 0][2], acc[wm][wn2 * 2 + 0][3],
+                            a_frag[wm][0], a_frag[wm][1], a_frag[wm][2],
+                            a_frag[wm][3], b_frag[wn2][0], b_frag[wn2][1]);
+            MmaM16N8K16Bf16(acc[wm][wn2 * 2 + 1][0], acc[wm][wn2 * 2 + 1][1],
+                            acc[wm][wn2 * 2 + 1][2], acc[wm][wn2 * 2 + 1][3],
+                            a_frag[wm][0], a_frag[wm][1], a_frag[wm][2],
+                            a_frag[wm][3], b_frag[wn2][2], b_frag[wn2][3]);
+          }
         }
       }
     }
 
-    cur_stage = (cur_stage == 2) ? 0 : (cur_stage + 1);
+    cur_stage = (STAGES == 4) ? ((cur_stage + 1) & 3)
+                              : ((cur_stage == 2) ? 0 : (cur_stage + 1));
   }
 
   CpAsyncWaitGroup<0>();
@@ -8429,11 +9902,10 @@ __launch_bounds__((BM == 64) ? 256 : 128) void Direct1x1PointwiseSingleImgFwdDxB
 #endif
 }
 
-// V20-6A: Persistent-B Single-Image Expand BF16 TensorCore 1x1 Conv2d kernel
-// for K <= 32, M > 32, HW >= 128 (MV2's 6 expand layers: 16->96, 24->144,
-// 32->192 at 32x32 and 16x16). Loads sB[32][128] (8KB of X) ONCE per spatial
-// tile and sweeps all M_dim output channels in 64-row passes (3x-4x less X
-// read traffic and 3x-4x fewer CTAs than tiling M across gridDim.y).
+// V20-6A + V24-4B: Persistent-B Single-Image Expand BF16 TensorCore 1x1 Conv2d
+// kernel for K <= 32, M > 32, HW >= 128 (MV2's 6 expand layers: 16->96,
+// 24->144, 32->192 at 32x32 and 16x16). Loads sB[32][128] (8KB of X) ONCE per
+// spatial tile and sweeps all M_dim output channels in 64-row passes.
 template <bool TransW, bool Accum>
 __global__
 __launch_bounds__(256) void Direct1x1PointwiseSingleImgExpandBf16Kernel(
@@ -8816,11 +10288,25 @@ inline bool LaunchDirect1x1PointwiseMultiImgFwdDxBf16(
   } else if (use_bn64) {
     const dim3 grid(static_cast<unsigned int>(CEIL_DIV(total_spatial, 64)),
                     static_cast<unsigned int>(CEIL_DIV(M_dim, 64)));
-    Direct1x1PointwiseMultiImgFwdDxBf16Kernel<64, 64, TransW, Accum>
-        <<<grid, 128, 0, stream>>>(
-            w_ptr, in_ptr, out_ptr, static_cast<int32_t>(N),
-            static_cast<int32_t>(M_dim), static_cast<int32_t>(K_dim),
-            static_cast<int32_t>(HW), hw_shift);
+    static const bool is_sm120 = KernelIsBlackwellSm120(
+        Direct1x1PointwiseMultiImgFwdDxBf16Kernel<64, 64, TransW, Accum, 3,
+                                                  true>);
+    if (GetV24Sm120S4Mode() > 0 && is_sm120) {
+      // V24-3B (locked): native Blackwell sm_120 4-stage NoFragDb (33,792B,
+      // exact 3 CTAs/SM, REG:86->76).
+      Direct1x1PointwiseMultiImgFwdDxBf16Kernel<64, 64, TransW, Accum, 4, false>
+          <<<grid, 128, 0, stream>>>(
+              w_ptr, in_ptr, out_ptr, static_cast<int32_t>(N),
+              static_cast<int32_t>(M_dim), static_cast<int32_t>(K_dim),
+              static_cast<int32_t>(HW), hw_shift);
+    } else {
+      // V24-3A (locked 4/4 win): fragment double-buffering on M64x64.
+      Direct1x1PointwiseMultiImgFwdDxBf16Kernel<64, 64, TransW, Accum, 3, true>
+          <<<grid, 128, 0, stream>>>(
+              w_ptr, in_ptr, out_ptr, static_cast<int32_t>(N),
+              static_cast<int32_t>(M_dim), static_cast<int32_t>(K_dim),
+              static_cast<int32_t>(HW), hw_shift);
+    }
   } else {
     const dim3 grid(static_cast<unsigned int>(CEIL_DIV(total_spatial, 128)),
                     static_cast<unsigned int>(CEIL_DIV(M_dim, 64)));
@@ -8844,8 +10330,8 @@ __global__ __launch_bounds__(256) void WinogradBatchedFwdDxBf16Kernel(
     int32_t M, int32_t N, int32_t K, int64_t stride_a, int64_t stride_b,
     int64_t stride_c) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-  static_assert((BK == 32 && STAGES == 3) || (BK == 64 && STAGES == 1) ||
-                (BK == 64 && STAGES == 2));
+  static_assert((BK == 32 && (STAGES == 2 || STAGES == 3)) ||
+                (BK == 64 && STAGES == 1) || (BK == 64 && STAGES == 2));
   constexpr int BM = 64;
   constexpr int BN = 128;
   constexpr int kAChunksPerRow = BK / 8;
@@ -9506,6 +10992,11 @@ inline bool LaunchWinogradBatchedFwdDxBf16(const Device &device, const T *u_ptr,
       WinogradBatchedFwdDxBf16Kernel<64, 1><<<grid, 256, 0, stream>>>(
           u_ptr, v_ptr, m_ptr, static_cast<int32_t>(M), static_cast<int32_t>(N),
           static_cast<int32_t>(K), stride_u, stride_v, stride_m);
+    } else if (K == 256 && M == 256) {
+      // V24-1B (locked 8/8 win): 24KB 3-CTA/SM BK=32 STAGES=2 on layer3.
+      WinogradBatchedFwdDxBf16Kernel<32, 2><<<grid, 256, 0, stream>>>(
+          u_ptr, v_ptr, m_ptr, static_cast<int32_t>(M), static_cast<int32_t>(N),
+          static_cast<int32_t>(K), stride_u, stride_v, stride_m);
     } else if (K >= 128 && (K % 64) == 0 && (mask & 64) != 0) {
       constexpr size_t kSmem = 2 * (64 * 64 + 64 * 128) * 2;
       ensure_smem(WinogradBatchedFwdDxBf16Kernel<64, 2>, kSmem);
@@ -9536,7 +11027,7 @@ __launch_bounds__((BN == 128) ? 256 : 128) void WinogradBatchedDwBf16Kernel(
   static_assert((BM == 32 || BM == 64 || BM == 128) &&
                 (BN == 32 || BN == 64 || BN == 128));
   static_assert(BK == 32 || BK == 64);
-  static_assert(STAGES == 2 || STAGES == 3);
+  static_assert(STAGES == 2 || STAGES == 3 || STAGES == 4);
   constexpr int kThreads = (BN == 128) ? 256 : 128;
   constexpr int kWarpNShift = (BM == 128) ? 1 : ((BN == 128) ? 2 : 1);
   constexpr int kWarpMDiv = (BM == 128) ? 4 : 2;
@@ -9629,9 +11120,11 @@ __launch_bounds__((BN == 128) ? 256 : 128) void WinogradBatchedDwBf16Kernel(
     CpAsyncWaitGroup<STAGES - 2>();
     __syncthreads();
     const int32_t next_step = step + (STAGES - 1);
-    const int32_t next_stage = (STAGES == 2)
-                                   ? (cur_stage ^ 1)
-                                   : ((cur_stage == 0) ? 2 : (cur_stage - 1));
+    const int32_t next_stage =
+        (STAGES == 2)
+            ? (cur_stage ^ 1)
+            : ((STAGES == 4) ? ((cur_stage + 3) & 3)
+                             : ((cur_stage == 0) ? 2 : (cur_stage - 1)));
     if (next_step < k_steps) {
       load_stage(next_stage, next_step);
     }
@@ -9678,8 +11171,11 @@ __launch_bounds__((BN == 128) ? 256 : 128) void WinogradBatchedDwBf16Kernel(
       }
     }
 
-    cur_stage = (STAGES == 2) ? (cur_stage ^ 1)
-                              : ((cur_stage == 2) ? 0 : (cur_stage + 1));
+    cur_stage =
+        (STAGES == 2)
+            ? (cur_stage ^ 1)
+            : ((STAGES == 4) ? ((cur_stage + 1) & 3)
+                             : ((cur_stage == 2) ? 0 : (cur_stage + 1)));
   }
 
   CpAsyncWaitGroup<0>();
@@ -10039,7 +11535,8 @@ inline bool LaunchWinogradBatchedDwBf16(const Device &device, const TIn *d_ptr,
     } else if (bit == 8 && (mask & 64) != 0) {
       dispatch.template operator()<64, 128, 64, 2>();
     } else {
-      dispatch.template operator()<64, 64, 32, 3>();
+      // V24-2A (locked 4/4 win): 4-stage 32KB (33.8KB sm120 = 3 CTAs/SM).
+      dispatch.template operator()<64, 64, 32, 4>();
     }
     return true;
   }
@@ -14571,7 +16068,11 @@ std::shared_ptr<Tensor> Conv2dForward(const std::shared_ptr<Tensor> &input,
                  LaunchDirect1x1S2FwdBf16(device, x_ptr, w_ptr, y_ptr, N, C_out,
                                           C_in, H_in, W_in, H_out, W_out, kH,
                                           kW, sH, sW, pH, pW, dH, dW, groups,
-                                          cuda_stream))) {
+                                          cuda_stream) ||
+                 LaunchDirectConv3x3S2P1FwdBf16(device, x_ptr, w_ptr, y_ptr, N,
+                                                C_out, C_in, H_in, W_in, H_out,
+                                                W_out, kH, kW, sH, sW, pH, pW,
+                                                dH, dW, groups, cuda_stream))) {
               return;
             }
           }
@@ -16160,7 +17661,11 @@ std::shared_ptr<Tensor> Conv2dBackwardWeight(
               LaunchDirect1x1S2DwBf16(device, x_ptr, dy_ptr, dw_ptr, N, C_out,
                                       C_in, H_in, W_in, H_out, W_out, kH, kW,
                                       sH, sW, pH, pW, dH, dW, groups,
-                                      cuda_stream)) {
+                                      cuda_stream) ||
+              LaunchDirectConv3x3S2P1DwBf16(device, x_ptr, dy_ptr, dw_ptr, N,
+                                            C_out, C_in, H_in, W_in, H_out,
+                                            W_out, kH, kW, sH, sW, pH, pW, dH,
+                                            dW, groups, cuda_stream)) {
             return;
           }
         }
@@ -16371,9 +17876,13 @@ Conv2dForwardWithCache(const std::shared_ptr<Tensor> &input,
   const bool bypass_s2_1x1_bf16 = CanBypassS2_1x1Bf16Cache(
       dtype, N, C_out, C_in, H_in, W_in, H_out, W_out, kH, kW, sH, sW, pH, pW,
       dH, dW, groups, bias != nullptr, input->GetDevice().index());
+  const bool bypass_s2_3x3_bf16 = CanBypassS2_3x3Bf16Cache(
+      dtype, N, C_out, C_in, H_in, W_in, H_out, W_out, kH, kW, sH, sW, pH, pW,
+      dH, dW, groups, bias != nullptr, input->GetDevice().index());
   const bool cache_s2 =
-      (is_s2_3x3 || (is_s2_1x1 && !bypass_s2_1x1_bf16)) && UseS2ColCache() &&
-      GetConv2dAlgoMode() != Conv2dAlgoMode::kNaive &&
+      ((is_s2_3x3 && !bypass_s2_3x3_bf16) ||
+       (is_s2_1x1 && !bypass_s2_1x1_bf16)) &&
+      UseS2ColCache() && GetConv2dAlgoMode() != Conv2dAlgoMode::kNaive &&
       col_bytes <= (96LL << 20) && y_flat_bytes <= kConvWorkspaceBytes;
   const bool bypass_pw4x4_bf16 =
       (dtype == DataType::kBFLOAT16 && HW_out == 16 && bias == nullptr &&
@@ -16593,6 +18102,211 @@ Conv2dForwardWithCache(const std::shared_ptr<Tensor> &input,
       "CUDA Conv2dForwardWithCache");
 
   return {output, cached_v};
+}
+
+std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
+           std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>
+Conv2dForwardWithBnStats(const std::shared_ptr<Tensor> &input,
+                         const std::shared_ptr<Tensor> &weight,
+                         const std::shared_ptr<Tensor> &bias, int64_t sH,
+                         int64_t sW, int64_t pH, int64_t pW, int64_t dH,
+                         int64_t dW, int64_t groups,
+                         const std::shared_ptr<Tensor> &bn_running_mean,
+                         const std::shared_ptr<Tensor> &bn_running_var,
+                         const std::shared_ptr<Tensor> &bn_num_batches_tracked,
+                         float bn_momentum, float bn_eps, bool want_cache) {
+  const auto &in_dims = input->Dims();
+  const auto &w_dims = weight->Dims();
+  const int64_t N = in_dims[0];
+  const int64_t C_in = in_dims[1];
+  const int64_t H_in = in_dims[2];
+  const int64_t W_in = in_dims[3];
+  const int64_t C_out = w_dims[0];
+  const int64_t kH = w_dims[2];
+  const int64_t kW = w_dims[3];
+  const int64_t H_out = ComputeConvOutputDim(H_in, kH, sH, pH, dH);
+  const int64_t W_out = ComputeConvOutputDim(W_in, kW, sW, pW, dW);
+  const int64_t HW_out = H_out * W_out;
+  const auto dtype = input->Dtype();
+
+  // Stride-1 Winograd 3x3 (BF16/FP32) fused with BN stats epilogue
+  // (eliminates BnStatsOnlySinglePassVec / BnStatsOnlySplitVec on ResNet-18!).
+  const int64_t elem_size = (dtype == DataType::kFLOAT32) ? 4 : 2;
+  const int64_t tile_h = (H_in + 3) / 4;
+  const int64_t tile_w = (W_in + 3) / 4;
+  const int64_t tiles_per_img = tile_h * tile_w;
+  const int64_t max_cache = GetWinogradCacheMaxBytes();
+  const WinogradCachePlan plan = ComputeWinogradCachePlan(
+      N, C_in, C_out, tiles_per_img, elem_size, dtype == DataType::kFLOAT32);
+  const bool wino_bn_eligible =
+      want_cache &&
+      (dtype == DataType::kFLOAT32 || dtype == DataType::kBFLOAT16) &&
+      H_in == W_in && H_out == H_in && W_out == W_in &&
+      (H_out == 4 || H_out == 8 || H_out == 16 || H_out == 32) && N > 0 &&
+      C_out <= 65535 && UseWinogradCacheV() &&
+      GetConv2dAlgoMode() != Conv2dAlgoMode::kNaive &&
+      C_in >= GetWinogradCacheMinC() &&
+      ShouldUseWinograd4x3(dtype == DataType::kFLOAT32, C_in, C_out, H_in, W_in,
+                           H_out, W_out, kH, kW, sH, sW, pH, pW, dH, dW,
+                           groups) &&
+      plan.total_v_bytes <= max_cache &&
+      (UseWinogradCacheChunked() || plan.chunk_vm_bytes <= 2 * max_cache);
+
+  if (wino_bn_eligible) {
+    auto device = input->GetDevice();
+    auto weight_casted = weight->Dtype() == dtype
+                             ? weight
+                             : std::make_shared<Tensor>(weight->To(dtype));
+    std::shared_ptr<Tensor> bias_casted = nullptr;
+    if (bias) {
+      bias_casted = bias->Dtype() == dtype
+                        ? bias
+                        : std::make_shared<Tensor>(bias->To(dtype));
+    }
+    auto output = std::make_shared<Tensor>(
+        std::vector<int64_t>{N, C_out, H_out, W_out}, dtype, device);
+    auto cached_v = std::make_shared<Tensor>(
+        std::vector<int64_t>{plan.num_chunks, plan.split_k * 36,
+                             plan.v_plane_max},
+        dtype, device);
+    auto save_mean = std::make_shared<Tensor>(std::vector<int64_t>{C_out},
+                                              DataType::kFLOAT32, device);
+    auto save_invstd = std::make_shared<Tensor>(std::vector<int64_t>{C_out},
+                                                DataType::kFLOAT32, device);
+    const auto &cuda_stream =
+        dynamic_cast<infini_train::core::cuda::CudaStream *>(
+            infini_train::core::GetDeviceGuardImpl(device.type())
+                ->GetStream(device))
+            ->cuda_stream();
+
+    int32_t total_blocks_per_c = 0;
+    for (int64_t ch = 0; ch < plan.num_chunks; ++ch) {
+      const int64_t b0 = ch * plan.chunk_n;
+      const int64_t cur_b = std::min(plan.chunk_n, N - b0);
+      total_blocks_per_c += ComputeWinoOutBlocksPerC(cur_b, C_out, H_out);
+    }
+    const size_t partials_bytes = static_cast<size_t>(C_out) *
+                                  static_cast<size_t>(total_blocks_per_c) *
+                                  sizeof(float2);
+    auto scratch =
+        GetConvBnStatsScratch(device, C_out, partials_bytes, cuda_stream);
+    const int64_t M_stat = N * HW_out;
+    ConvBnStatsParams bp{};
+    bp.partials = scratch.partials;
+    bp.done_cnt = scratch.done_cnt;
+    bp.save_mean = static_cast<float *>(save_mean->DataPtr());
+    bp.save_invstd = static_cast<float *>(save_invstd->DataPtr());
+    bp.running_mean = bn_running_mean
+                          ? static_cast<float *>(bn_running_mean->DataPtr())
+                          : nullptr;
+    bp.running_var = bn_running_var
+                         ? static_cast<float *>(bn_running_var->DataPtr())
+                         : nullptr;
+    bp.num_batches_tracked =
+        bn_num_batches_tracked
+            ? static_cast<int64_t *>(bn_num_batches_tracked->DataPtr())
+            : nullptr;
+    bp.inv_M = 1.0 / static_cast<double>(M_stat);
+    bp.inv_M_unbiased =
+        (M_stat > 1) ? (1.0 / static_cast<double>(M_stat - 1)) : 0.0;
+    bp.momentum = bn_momentum;
+    bp.eps = bn_eps;
+    bp.total_blocks_per_c = total_blocks_per_c;
+    bp.chunk_block_offset = 0;
+
+    core::cuda::DispatchCudaFunc<DataType::kFLOAT32, DataType::kBFLOAT16>(
+        dtype,
+        [=]<typename T>() {
+          const T *x_ptr = static_cast<const T *>(input->DataPtr());
+          const T *w_ptr = static_cast<const T *>(weight_casted->DataPtr());
+          const T *b_ptr = bias_casted
+                               ? static_cast<const T *>(bias_casted->DataPtr())
+                               : nullptr;
+          T *y_ptr = static_cast<T *>(output->DataPtr());
+          T *v_ptr = static_cast<T *>(cached_v->DataPtr());
+          const int64_t u_plane = PadWinogradPlaneStride(C_out * C_in);
+          T *m_ptr = static_cast<T *>(GetConvWorkspace(
+              device, 1,
+              static_cast<size_t>(plan.split_k * 36 * plan.m_plane_max) *
+                  sizeof(T)));
+          T *u_ptr = static_cast<T *>(GetConvWorkspace(
+              device, 2,
+              static_cast<size_t>(plan.split_k * 36 * u_plane) * sizeof(T)));
+
+          LaunchWinogradF4x3FilterTransform<T, false>(
+              w_ptr, u_ptr, C_out, C_in, u_plane, cuda_stream,
+              static_cast<int32_t>(plan.split_k));
+
+          const FastDivMod tw_div(tile_w);
+          const FastDivMod tiles_div(tiles_per_img);
+          const int64_t v_chunk_stride = plan.split_k * 36 * plan.v_plane_max;
+          int32_t chunk_blk_off = 0;
+          for (int64_t ch = 0; ch < plan.num_chunks; ++ch) {
+            const int64_t b0 = ch * plan.chunk_n;
+            const int64_t cur_b = std::min(plan.chunk_n, N - b0);
+            const int64_t cur_split =
+                (plan.split_k > 1 && (cur_b % plan.split_k) == 0) ? plan.split_k
+                                                                  : 1;
+            const int64_t sub_b = cur_b / cur_split;
+            const int64_t P_sub = sub_b * tiles_per_img;
+            const int64_t v_plane = PadWinogradPlaneStride(C_in * P_sub);
+            const int64_t m_plane = PadWinogradPlaneStride(C_out * P_sub);
+            const FastDivMod p_sub_div(P_sub);
+            T *v_ch = v_ptr + ch * v_chunk_stride;
+
+            LaunchWinogradF4x3InputTransform<T>(
+                x_ptr + b0 * C_in * H_in * W_in, v_ch, cur_b, C_in, H_in, W_in,
+                tw_div, tiles_div, p_sub_div, v_plane, cuda_stream);
+
+            if (!LaunchWinogradBatchedFwdDxBf16<T>(
+                    device, u_ptr, v_ch, m_ptr, C_out, P_sub, C_in,
+                    36 * cur_split, u_plane, v_plane, m_plane, cuda_stream)) {
+              Dispatcher::Instance().Call<void>(
+                  {device.type(), "Gemm"}, device,
+                  GemmParams{
+                      .trans_a = GemmTranspose::kNoTranspose,
+                      .trans_b = GemmTranspose::kNoTranspose,
+                      .m = static_cast<int>(P_sub),
+                      .n = static_cast<int>(C_out),
+                      .k = static_cast<int>(C_in),
+                      .A = v_ch,
+                      .lda = static_cast<int>(P_sub),
+                      .B = u_ptr,
+                      .ldb = static_cast<int>(C_in),
+                      .C = m_ptr,
+                      .ldc = static_cast<int>(P_sub),
+                      .alpha = 1.0f,
+                      .beta = 0.0f,
+                      .batch_count = static_cast<int>(36 * cur_split),
+                      .stride_a = v_plane,
+                      .stride_b = u_plane,
+                      .stride_c = m_plane,
+                      .input_dtype = dtype,
+                      .output_dtype = dtype,
+                  });
+            }
+
+            ConvBnStatsParams ch_bp = bp;
+            ch_bp.chunk_block_offset = chunk_blk_off;
+            LaunchWinogradF4x3OutputTransformSplitBnStats<T>(
+                m_ptr, b_ptr, y_ptr + b0 * C_out * HW_out, cur_b, C_out, H_out,
+                W_out, tiles_div, p_sub_div, m_plane, ch_bp, cuda_stream);
+            chunk_blk_off += ComputeWinoOutBlocksPerC(cur_b, C_out, H_out);
+          }
+        },
+        "CUDA Conv2dForwardWithBnStatsWino");
+    return {output, cached_v, save_mean, save_invstd};
+  }
+
+  // Fallback: run standard Conv2d without touching BN running stats; downstream
+  // BN will observe nullptr pre-stats and compute stats normally.
+  if (want_cache) {
+    auto [output, cached_v] = Conv2dForwardWithCache(
+        input, weight, bias, sH, sW, pH, pW, dH, dW, groups);
+    return {output, cached_v, nullptr, nullptr};
+  }
+  return {Conv2dForward(input, weight, bias, sH, sW, pH, pW, dH, dW, groups),
+          nullptr, nullptr, nullptr};
 }
 
 std::shared_ptr<Tensor> Conv2dBackwardWeightCachedV(
@@ -17345,10 +19059,13 @@ Conv2dBackwardInputAndWeightFlat(
        pH == 0 && pW == 0 && HW_out < GetPointwiseBatchedMinHW() &&
        !bypass_pw4x4_bf16 && !bypass_pw4x4_tf32 &&
        (C_in + C_out) * N * HW_out * elem_size <= kConvWorkspaceBytes);
+  const bool bypass_s2_3x3_bf16 = CanBypassS2_3x3Bf16Cache(
+      compute_dtype, N, C_out, C_in, H_in, W_in, H_out, W_out, kH, kW, sH, sW,
+      pH, pW, dH, dW, groups, false, grad_output->GetDevice().index());
   const bool is_3x3_s2_p1 =
       (groups == 1 && N > 1 && kH == 3 && kW == 3 && sH == 2 && sW == 2 &&
        pH == 1 && pW == 1 && dH == 1 && dW == 1 && H_in == 2 * H_out &&
-       W_in == 2 * W_out);
+       W_in == 2 * W_out && !bypass_s2_3x3_bf16);
   const bool bypass_s2_1x1_bf16 = CanBypassS2_1x1Bf16Cache(
       compute_dtype, N, C_out, C_in, H_in, W_in, H_out, W_out, kH, kW, sH, sW,
       pH, pW, dH, dW, groups, false, grad_output->GetDevice().index());
@@ -18461,16 +20178,24 @@ __global__ void RecomputeBnReluYKernel(const T *__restrict__ x_ptr,
 }
 }  // namespace
 
+namespace {
 std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
+           std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
            std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>
-FusedBNReLUConv3x3Forward(const std::shared_ptr<Tensor> &input,
-                          const std::shared_ptr<Tensor> &conv_weight,
-                          const std::shared_ptr<Tensor> &bn_weight,
-                          const std::shared_ptr<Tensor> &bn_bias,
-                          const std::shared_ptr<Tensor> &running_mean,
-                          const std::shared_ptr<Tensor> &running_var,
-                          const std::shared_ptr<Tensor> &num_batches_tracked,
-                          bool training, float momentum, float eps) {
+FusedBNReLUConv3x3ForwardImpl(
+    const std::shared_ptr<Tensor> &input,
+    const std::shared_ptr<Tensor> &conv_weight,
+    const std::shared_ptr<Tensor> &bn_weight,
+    const std::shared_ptr<Tensor> &bn_bias,
+    const std::shared_ptr<Tensor> &running_mean,
+    const std::shared_ptr<Tensor> &running_var,
+    const std::shared_ptr<Tensor> &num_batches_tracked,
+    const std::shared_ptr<Tensor> &pre_mean,
+    const std::shared_ptr<Tensor> &pre_invstd, bool training, float momentum,
+    float eps, const std::shared_ptr<Tensor> &post_running_mean,
+    const std::shared_ptr<Tensor> &post_running_var,
+    const std::shared_ptr<Tensor> &post_num_batches_tracked,
+    float post_momentum, float post_eps, bool fuse_post_bn_stats) {
   const auto &in_dims = input->Dims();
   const auto &w_dims = conv_weight->Dims();
   const int64_t N = in_dims[0];
@@ -18488,6 +20213,8 @@ FusedBNReLUConv3x3Forward(const std::shared_ptr<Tensor> &input,
   const WinogradCachePlan plan = ComputeWinogradCachePlan(
       N, C_in, C_out, tiles_per_img, elem_size, dtype == DataType::kFLOAT32);
 
+  const bool has_pre_stats =
+      training && pre_mean != nullptr && pre_invstd != nullptr;
   const bool fast_eligible =
       (dtype == DataType::kFLOAT32 || dtype == DataType::kBFLOAT16) &&
       H_in == W_in && (H_in == 4 || H_in == 8 || H_in == 16 || H_in == 32) &&
@@ -18501,17 +20228,38 @@ FusedBNReLUConv3x3Forward(const std::shared_ptr<Tensor> &input,
 
   if (!fast_eligible) {
     auto device_type = input->GetDevice().type();
-    auto [bn_out, save_mean, save_invstd] =
-        Dispatcher::Instance()
-            .Call<std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
-                             std::shared_ptr<Tensor>>>(
-                {device_type, "BatchNorm2dForward"}, input, bn_weight, bn_bias,
-                running_mean, running_var, num_batches_tracked, training,
-                momentum, eps, static_cast<int32_t>(1));
+    std::shared_ptr<Tensor> bn_out;
+    std::shared_ptr<Tensor> save_mean;
+    std::shared_ptr<Tensor> save_invstd;
+    if (has_pre_stats && Dispatcher::Instance().HasKernel(
+                             {device_type, "BatchNorm2dForwardWithPreStats"})) {
+      auto res =
+          Dispatcher::Instance()
+              .Call<std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
+                               std::shared_ptr<Tensor>>>(
+                  {device_type, "BatchNorm2dForwardWithPreStats"}, input,
+                  bn_weight, bn_bias, running_mean, running_var,
+                  num_batches_tracked, pre_mean, pre_invstd, training, momentum,
+                  eps, static_cast<int32_t>(1));
+      bn_out = std::move(std::get<0>(res));
+      save_mean = std::move(std::get<1>(res));
+      save_invstd = std::move(std::get<2>(res));
+    } else {
+      auto res =
+          Dispatcher::Instance()
+              .Call<std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
+                               std::shared_ptr<Tensor>>>(
+                  {device_type, "BatchNorm2dForward"}, input, bn_weight,
+                  bn_bias, running_mean, running_var, num_batches_tracked,
+                  training, momentum, eps, static_cast<int32_t>(1));
+      bn_out = std::move(std::get<0>(res));
+      save_mean = std::move(std::get<1>(res));
+      save_invstd = std::move(std::get<2>(res));
+    }
     const std::shared_ptr<Tensor> no_bias = nullptr;
     auto conv_out =
         Conv2dForward(bn_out, conv_weight, no_bias, 1, 1, 1, 1, 1, 1, 1);
-    return {conv_out, save_mean, save_invstd, nullptr};
+    return {conv_out, save_mean, save_invstd, nullptr, nullptr, nullptr};
   }
 
   auto device = input->GetDevice();
@@ -18534,10 +20282,14 @@ FusedBNReLUConv3x3Forward(const std::shared_ptr<Tensor> &input,
 
   auto output = std::make_shared<Tensor>(
       std::vector<int64_t>{N, C_out, H_in, W_in}, dtype, device);
-  auto save_mean = std::make_shared<Tensor>(std::vector<int64_t>{C_in},
-                                            DataType::kFLOAT32, device);
-  auto save_invstd = std::make_shared<Tensor>(std::vector<int64_t>{C_in},
-                                              DataType::kFLOAT32, device);
+  auto save_mean = has_pre_stats
+                       ? pre_mean
+                       : std::make_shared<Tensor>(std::vector<int64_t>{C_in},
+                                                  DataType::kFLOAT32, device);
+  auto save_invstd = has_pre_stats
+                         ? pre_invstd
+                         : std::make_shared<Tensor>(std::vector<int64_t>{C_in},
+                                                    DataType::kFLOAT32, device);
   auto cached_v = std::make_shared<Tensor>(
       std::vector<int64_t>{plan.num_chunks, plan.split_k * 36,
                            plan.v_plane_max},
@@ -18556,6 +20308,49 @@ FusedBNReLUConv3x3Forward(const std::shared_ptr<Tensor> &input,
       (M > 1) ? (1.0 / static_cast<double>(M - 1)) : 0.0;
   const bool use_batch_stats =
       training || running_mean == nullptr || running_var == nullptr;
+
+  const bool do_post_stats =
+      fuse_post_bn_stats && training && C_out <= 65535 && M > 0;
+  std::shared_ptr<Tensor> post_save_mean = nullptr;
+  std::shared_ptr<Tensor> post_save_invstd = nullptr;
+  ConvBnStatsParams post_bp{};
+  if (do_post_stats) {
+    post_save_mean = std::make_shared<Tensor>(std::vector<int64_t>{C_out},
+                                              DataType::kFLOAT32, device);
+    post_save_invstd = std::make_shared<Tensor>(std::vector<int64_t>{C_out},
+                                                DataType::kFLOAT32, device);
+    int32_t total_blocks_per_c = 0;
+    for (int64_t ch = 0; ch < plan.num_chunks; ++ch) {
+      const int64_t b0 = ch * plan.chunk_n;
+      const int64_t cur_b = std::min(plan.chunk_n, N - b0);
+      total_blocks_per_c += ComputeWinoOutBlocksPerC(cur_b, C_out, H_in);
+    }
+    const size_t partials_bytes = static_cast<size_t>(C_out) *
+                                  static_cast<size_t>(total_blocks_per_c) *
+                                  sizeof(float2);
+    auto scratch =
+        GetConvBnStatsScratch(device, C_out, partials_bytes, cuda_stream);
+    post_bp.partials = scratch.partials;
+    post_bp.done_cnt = scratch.done_cnt;
+    post_bp.save_mean = static_cast<float *>(post_save_mean->DataPtr());
+    post_bp.save_invstd = static_cast<float *>(post_save_invstd->DataPtr());
+    post_bp.running_mean =
+        post_running_mean ? static_cast<float *>(post_running_mean->DataPtr())
+                          : nullptr;
+    post_bp.running_var =
+        post_running_var ? static_cast<float *>(post_running_var->DataPtr())
+                         : nullptr;
+    post_bp.num_batches_tracked =
+        post_num_batches_tracked
+            ? static_cast<int64_t *>(post_num_batches_tracked->DataPtr())
+            : nullptr;
+    post_bp.inv_M = inv_M;
+    post_bp.inv_M_unbiased = inv_M_unbiased;
+    post_bp.momentum = post_momentum;
+    post_bp.eps = post_eps;
+    post_bp.total_blocks_per_c = total_blocks_per_c;
+    post_bp.chunk_block_offset = 0;
+  }
 
   core::cuda::DispatchCudaFunc<DataType::kFLOAT32, DataType::kBFLOAT16>(
       dtype,
@@ -18583,45 +20378,49 @@ FusedBNReLUConv3x3Forward(const std::shared_ptr<Tensor> &input,
                 ? static_cast<int64_t *>(num_batches_tracked->DataPtr())
                 : nullptr;
 
-        // 1. Stats-only pass (zero y1 allocation / zero y1 write!)
-        if (use_batch_stats) {
-          constexpr int kVec = std::is_same_v<T, __nv_bfloat16> ? 8 : 4;
-          const int64_t hw_v = HW / kVec;
-          const FastDivMod hw_v_div(hw_v);
-          const int32_t hw_v_shift = ExactLog2OrNeg1(hw_v);
-          if (C_in >= 170) {
-            BnStatsOnlySinglePassVecKernel<256, T, kVec>
-                <<<static_cast<unsigned int>(C_in), 256, 0, cuda_stream>>>(
-                    x_ptr, static_cast<int32_t>(N), static_cast<int32_t>(C_in),
-                    static_cast<int32_t>(HW), hw_v_div, hw_v_shift, inv_M,
-                    inv_M_unbiased, mean_ptr, invstd_ptr, rm_ptr, rv_ptr,
-                    nbt_ptr, momentum, eps);
+        // 1. Stats-only pass (skipped completely when pre_mean/pre_invstd were
+        //    already produced by the preceding Conv2d epilogue!).
+        if (!has_pre_stats) {
+          if (use_batch_stats) {
+            constexpr int kVec = std::is_same_v<T, __nv_bfloat16> ? 8 : 4;
+            const int64_t hw_v = HW / kVec;
+            const FastDivMod hw_v_div(hw_v);
+            const int32_t hw_v_shift = ExactLog2OrNeg1(hw_v);
+            if (C_in >= 170) {
+              BnStatsOnlySinglePassVecKernel<256, T, kVec>
+                  <<<static_cast<unsigned int>(C_in), 256, 0, cuda_stream>>>(
+                      x_ptr, static_cast<int32_t>(N),
+                      static_cast<int32_t>(C_in), static_cast<int32_t>(HW),
+                      hw_v_div, hw_v_shift, inv_M, inv_M_unbiased, mean_ptr,
+                      invstd_ptr, rm_ptr, rv_ptr, nbt_ptr, momentum, eps);
+            } else {
+              const int64_t max_b =
+                  std::max<int64_t>(1, CEIL_DIV(N * hw_v, 256));
+              const int32_t blocks_per_c = static_cast<int32_t>(
+                  std::min<int64_t>(max_b, std::max<int64_t>(1, 680 / C_in)));
+              auto ws = GetBnWinoAtomicWorkspace(device, C_in, blocks_per_c,
+                                                 cuda_stream);
+              const dim3 grid(static_cast<unsigned int>(blocks_per_c),
+                              static_cast<unsigned int>(C_in));
+              BnStatsOnlySplitVecKernel<256, T, kVec>
+                  <<<grid, 256, 0, cuda_stream>>>(
+                      x_ptr, static_cast<int32_t>(N),
+                      static_cast<int32_t>(C_in), static_cast<int32_t>(HW),
+                      hw_v_div, hw_v_shift, blocks_per_c, inv_M, inv_M_unbiased,
+                      ws.partials, ws.counter, mean_ptr, invstd_ptr, rm_ptr,
+                      rv_ptr, nbt_ptr, momentum, eps);
+            }
           } else {
-            const int64_t max_b = std::max<int64_t>(1, CEIL_DIV(N * hw_v, 256));
-            const int32_t blocks_per_c = static_cast<int32_t>(
-                std::min<int64_t>(max_b, std::max<int64_t>(1, 680 / C_in)));
-            auto ws = GetBnWinoAtomicWorkspace(device, C_in, blocks_per_c,
-                                               cuda_stream);
-            const dim3 grid(static_cast<unsigned int>(blocks_per_c),
-                            static_cast<unsigned int>(C_in));
-            BnStatsOnlySplitVecKernel<256, T, kVec>
-                <<<grid, 256, 0, cuda_stream>>>(
-                    x_ptr, static_cast<int32_t>(N), static_cast<int32_t>(C_in),
-                    static_cast<int32_t>(HW), hw_v_div, hw_v_shift,
-                    blocks_per_c, inv_M, inv_M_unbiased, ws.partials,
-                    ws.counter, mean_ptr, invstd_ptr, rm_ptr, rv_ptr, nbt_ptr,
-                    momentum, eps);
+            BnEvalStatsKernel<<<static_cast<unsigned int>(CEIL_DIV(C_in, 256)),
+                                256, 0, cuda_stream>>>(
+                static_cast<const float *>(running_mean->DataPtr()),
+                static_cast<const float *>(running_var->DataPtr()), mean_ptr,
+                invstd_ptr, static_cast<int32_t>(C_in), eps);
           }
-        } else {
-          BnEvalStatsKernel<<<static_cast<unsigned int>(CEIL_DIV(C_in, 256)),
-                              256, 0, cuda_stream>>>(
-              static_cast<const float *>(running_mean->DataPtr()),
-              static_cast<const float *>(running_var->DataPtr()), mean_ptr,
-              invstd_ptr, static_cast<int32_t>(C_in), eps);
         }
 
         // 2. Winograd FilterTransform + Fused BN(ReLU) InputTransform + GEMM +
-        //    OutputTransform
+        //    OutputTransform (optionally fused with downstream BN2 stats).
         const int64_t u_plane = PadWinogradPlaneStride(C_out * C_in);
         T *m_ptr = static_cast<T *>(GetConvWorkspace(
             device, 1,
@@ -18638,6 +20437,7 @@ FusedBNReLUConv3x3Forward(const std::shared_ptr<Tensor> &input,
         const FastDivMod tw_div(tile_w);
         const FastDivMod tiles_div(tiles_per_img);
         const int64_t v_chunk_stride = plan.split_k * 36 * plan.v_plane_max;
+        int32_t post_blk_off = 0;
         for (int64_t ch = 0; ch < plan.num_chunks; ++ch) {
           const int64_t b0 = ch * plan.chunk_n;
           const int64_t cur_b = std::min(plan.chunk_n, N - b0);
@@ -18683,15 +20483,72 @@ FusedBNReLUConv3x3Forward(const std::shared_ptr<Tensor> &input,
                 });
           }
 
-          LaunchWinogradF4x3OutputTransformSplit<T>(
-              m_ptr, static_cast<const T *>(nullptr), y_ptr + b0 * C_out * HW,
-              cur_b, C_out, H_in, W_in, tw_div, tiles_div, p_sub_div, m_plane,
-              cuda_stream);
+          if (do_post_stats) {
+            ConvBnStatsParams ch_bp = post_bp;
+            ch_bp.chunk_block_offset = post_blk_off;
+            LaunchWinogradF4x3OutputTransformSplitBnStats<T>(
+                m_ptr, static_cast<const T *>(nullptr), y_ptr + b0 * C_out * HW,
+                cur_b, C_out, H_in, W_in, tiles_div, p_sub_div, m_plane, ch_bp,
+                cuda_stream);
+            post_blk_off += ComputeWinoOutBlocksPerC(cur_b, C_out, H_in);
+          } else {
+            LaunchWinogradF4x3OutputTransformSplit<T>(
+                m_ptr, static_cast<const T *>(nullptr), y_ptr + b0 * C_out * HW,
+                cur_b, C_out, H_in, W_in, tw_div, tiles_div, p_sub_div, m_plane,
+                cuda_stream);
+          }
         }
       },
       "CUDA FusedBNReLUConv3x3Forward");
 
-  return {output, save_mean, save_invstd, cached_v};
+  return {output,   save_mean,      save_invstd,
+          cached_v, post_save_mean, post_save_invstd};
+}
+}  // namespace
+
+std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
+           std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>
+FusedBNReLUConv3x3Forward(const std::shared_ptr<Tensor> &input,
+                          const std::shared_ptr<Tensor> &conv_weight,
+                          const std::shared_ptr<Tensor> &bn_weight,
+                          const std::shared_ptr<Tensor> &bn_bias,
+                          const std::shared_ptr<Tensor> &running_mean,
+                          const std::shared_ptr<Tensor> &running_var,
+                          const std::shared_ptr<Tensor> &num_batches_tracked,
+                          bool training, float momentum, float eps) {
+  auto [output, save_mean, save_invstd, cached_v, post_sm, post_si] =
+      FusedBNReLUConv3x3ForwardImpl(
+          input, conv_weight, bn_weight, bn_bias, running_mean, running_var,
+          num_batches_tracked, nullptr, nullptr, training, momentum, eps,
+          nullptr, nullptr, nullptr, 0.0f, 0.0f, false);
+  (void)post_sm;
+  (void)post_si;
+  return {std::move(output), std::move(save_mean), std::move(save_invstd),
+          std::move(cached_v)};
+}
+
+std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
+           std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
+           std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>
+FusedBNReLUConv3x3ForwardWithPreStats(
+    const std::shared_ptr<Tensor> &input,
+    const std::shared_ptr<Tensor> &conv_weight,
+    const std::shared_ptr<Tensor> &bn_weight,
+    const std::shared_ptr<Tensor> &bn_bias,
+    const std::shared_ptr<Tensor> &running_mean,
+    const std::shared_ptr<Tensor> &running_var,
+    const std::shared_ptr<Tensor> &num_batches_tracked,
+    const std::shared_ptr<Tensor> &pre_mean,
+    const std::shared_ptr<Tensor> &pre_invstd, bool training, float momentum,
+    float eps, const std::shared_ptr<Tensor> &post_running_mean,
+    const std::shared_ptr<Tensor> &post_running_var,
+    const std::shared_ptr<Tensor> &post_num_batches_tracked,
+    float post_momentum, float post_eps, bool fuse_post_bn_stats) {
+  return FusedBNReLUConv3x3ForwardImpl(
+      input, conv_weight, bn_weight, bn_bias, running_mean, running_var,
+      num_batches_tracked, pre_mean, pre_invstd, training, momentum, eps,
+      post_running_mean, post_running_var, post_num_batches_tracked,
+      post_momentum, post_eps, fuse_post_bn_stats);
 }
 
 std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
@@ -19060,6 +20917,7 @@ FusedBNReLUConv3x3Backward(const std::shared_ptr<Tensor> &input,
 
 REGISTER_CUDA_CONV2D_KERNEL(Conv2dForward)
 REGISTER_CUDA_CONV2D_KERNEL(Conv2dForwardWithCache)
+REGISTER_CUDA_CONV2D_KERNEL(Conv2dForwardWithBnStats)
 REGISTER_CUDA_CONV2D_KERNEL(Conv2dBackwardInput)
 REGISTER_CUDA_CONV2D_KERNEL(Conv2dBackwardInputAccum)
 REGISTER_CUDA_CONV2D_KERNEL(Conv2dBackwardWeight)
@@ -19068,6 +20926,7 @@ REGISTER_CUDA_CONV2D_KERNEL(Conv2dBackwardInputAndWeightCachedV)
 REGISTER_CUDA_CONV2D_KERNEL(Conv2dBackwardInputAndWeightFlat)
 REGISTER_CUDA_CONV2D_KERNEL(Conv2dBackwardBias)
 REGISTER_CUDA_CONV2D_KERNEL(FusedBNReLUConv3x3Forward)
+REGISTER_CUDA_CONV2D_KERNEL(FusedBNReLUConv3x3ForwardWithPreStats)
 REGISTER_CUDA_CONV2D_KERNEL(FusedBNReLUConv3x3Backward)
 
 #undef REGISTER_CUDA_CONV2D_KERNEL

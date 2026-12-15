@@ -90,6 +90,24 @@ std::vector<std::shared_ptr<Tensor>> Conv2d::Forward(
   return fn->Apply({input_tensors[0], parameters_[kParamWeightName]});
 }
 
+std::vector<std::shared_ptr<Tensor>> Conv2d::ForwardWithBnStats(
+    const std::vector<std::shared_ptr<Tensor>> &input_tensors,
+    const std::shared_ptr<Tensor> &running_mean,
+    const std::shared_ptr<Tensor> &running_var,
+    const std::shared_ptr<Tensor> &num_batches_tracked, float momentum,
+    float eps) {
+  CHECK_EQ(input_tensors.size(), 1);
+  auto fn = std::make_shared<autograd::Conv2d>(
+      stride_, padding_, dilation_, groups_, running_mean, running_var,
+      num_batches_tracked, momentum, eps, true);
+  auto out = bias_
+                 ? fn->Apply({input_tensors[0], parameters_[kParamWeightName],
+                              parameters_[kParamBiasName]})
+                 : fn->Apply({input_tensors[0], parameters_[kParamWeightName]});
+  auto [sm, si] = fn->TakeFusedBnStats();
+  return {out[0], sm, si};
+}
+
 bool Conv2d::has_bias() const { return bias_; }
 int64_t Conv2d::in_channels() const { return in_channels_; }
 int64_t Conv2d::out_channels() const { return out_channels_; }

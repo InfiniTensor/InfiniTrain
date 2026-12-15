@@ -33,6 +33,15 @@ class Conv2d : public CloneableModule<Conv2d> {
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
 
+  // Fused Conv2d + downstream BatchNorm2d stats (returns {output, save_mean,
+  // save_invstd}; save_mean/save_invstd are nullptr if fast path not eligible).
+  std::vector<std::shared_ptr<Tensor>> ForwardWithBnStats(
+      const std::vector<std::shared_ptr<Tensor>> &input_tensors,
+      const std::shared_ptr<Tensor> &running_mean,
+      const std::shared_ptr<Tensor> &running_var,
+      const std::shared_ptr<Tensor> &num_batches_tracked, float momentum,
+      float eps);
+
   bool has_bias() const;
   int64_t in_channels() const;
   int64_t out_channels() const;
