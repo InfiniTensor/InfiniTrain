@@ -3,11 +3,14 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <numeric>
 #include <vector>
 
 #include "glog/logging.h"
 
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/storage_impl.h"
 #include "infini_train/include/tensor_impl.h"
 
 namespace infini_train::core {
@@ -15,6 +18,19 @@ namespace infini_train::core {
 namespace {
 
 constexpr int64_t kMaxMultiBatchGemmCalls = 64;
+
+double ReadEnvDouble(const char *name, double default_val) {
+  const char *val = std::getenv(name);
+  if (!val || !*val) {
+    return default_val;
+  }
+  char *end = nullptr;
+  const double parsed = std::strtod(val, &end);
+  if (end == val || parsed <= 0.0) {
+    return default_val;
+  }
+  return parsed;
+}
 
 bool AnalyzeInner2D(int64_t rows, int64_t cols, int64_t s_row, int64_t s_col,
                     GemmMatrixLayout *layout) {
@@ -51,6 +67,7 @@ struct MultiBatchGemmPlan {
   bool supported = false;
   GemmMatrixLayout left_inner;
   GemmMatrixLayout right_inner;
+  GemmMatrixLayout out_inner;
   int64_t gemm_batch_count = 1;
   int64_t left_batch_stride = 0;
   int64_t right_batch_stride = 0;
@@ -62,22 +79,37 @@ struct MultiBatchGemmPlan {
   std::vector<int64_t> out_loop_strides;
 };
 
-MultiBatchGemmPlan TryPlanMultiBatchGemm(const Tensor &left,
-                                         const Tensor &right,
-                                         const std::vector<int64_t> &out_dims) {
+bool CanMergeBatchAxis(int64_t inner_dim, int64_t inner_stride,
+                       int64_t outer_stride) {
+  if (inner_stride == 0 && outer_stride == 0) {
+    return true;
+  }
+  return outer_stride == inner_dim * inner_stride;
+}
+
+MultiBatchGemmPlan TryPlanMultiBatchGemm(
+    const Tensor &left, const Tensor &right,
+    const std::vector<int64_t> &out_dims,
+    const std::vector<int64_t> &out_strides) {
   MultiBatchGemmPlan plan;
   const auto &l_dims = left.Dims();
   const auto &r_dims = right.Dims();
   const auto &l_strides = left.Strides();
   const auto &r_strides = right.Strides();
   const size_t ndim = l_dims.size();
-  if (ndim < 3 || r_dims.size() != ndim || out_dims.size() != ndim) {
+  if (ndim < 3 || r_dims.size() != ndim || out_dims.size() != ndim ||
+      out_strides.size() != ndim) {
     return plan;
   }
 
   const size_t batch_ndim = ndim - 2;
   for (size_t d = 0; d < batch_ndim; ++d) {
-    if (l_dims[d] != r_dims[d] || l_strides[d] < 0 || r_strides[d] < 0) {
+    if (l_dims[d] != r_dims[d] || l_dims[d] != out_dims[d] ||
+        l_strides[d] < 0 || r_strides[d] < 0 || out_strides[d] < 0) {
+      return plan;
+    }
+    // Output must never broadcast across batch axes (would race/overwrite).
+    if (out_dims[d] > 1 && out_strides[d] == 0) {
       return plan;
     }
   }
@@ -85,24 +117,58 @@ MultiBatchGemmPlan TryPlanMultiBatchGemm(const Tensor &left,
   if (!AnalyzeInner2D(l_dims[ndim - 2], l_dims[ndim - 1], l_strides[ndim - 2],
                       l_strides[ndim - 1], &plan.left_inner) ||
       !AnalyzeInner2D(r_dims[ndim - 2], r_dims[ndim - 1], r_strides[ndim - 2],
-                      r_strides[ndim - 1], &plan.right_inner)) {
+                      r_strides[ndim - 1], &plan.right_inner) ||
+      !AnalyzeInner2D(out_dims[ndim - 2], out_dims[ndim - 1],
+                      out_strides[ndim - 2], out_strides[ndim - 1],
+                      &plan.out_inner)) {
     return plan;
   }
 
-  // Pick the largest batch dimension for native strided-batched GEMM so host
-  // loop iterations over the remaining batch dimensions are minimized.
-  int64_t best_axis = -1;
-  int64_t best_size = 1;
+  // Coalesce adjacent mutually-uniform batch dimensions to maximize native
+  // strided-batched GEMM batch count and minimize host dispatch iterations.
+  std::vector<int64_t> c_dims;
+  std::vector<int64_t> c_l_strides;
+  std::vector<int64_t> c_r_strides;
+  std::vector<int64_t> c_o_strides;
   int64_t total_batch = 1;
   for (size_t d = 0; d < batch_ndim; ++d) {
     total_batch *= l_dims[d];
-    if (l_dims[d] > best_size) {
-      best_size = l_dims[d];
-      best_axis = static_cast<int64_t>(d);
+    if (l_dims[d] == 0) {
+      return plan;
+    }
+    if (l_dims[d] == 1) {
+      continue;
+    }
+    if (!c_dims.empty() &&
+        CanMergeBatchAxis(l_dims[d], l_strides[d], c_l_strides.back()) &&
+        CanMergeBatchAxis(r_dims[d], r_strides[d], c_r_strides.back()) &&
+        CanMergeBatchAxis(out_dims[d], out_strides[d], c_o_strides.back())) {
+      c_dims.back() *= l_dims[d];
+      c_l_strides.back() = l_strides[d];
+      c_r_strides.back() = r_strides[d];
+      c_o_strides.back() = out_strides[d];
+    } else {
+      c_dims.push_back(l_dims[d]);
+      c_l_strides.push_back(l_strides[d]);
+      c_r_strides.push_back(r_strides[d]);
+      c_o_strides.push_back(out_strides[d]);
     }
   }
-  if (best_axis < 0 || total_batch == 0) {
+
+  if (c_dims.empty()) {
+    plan.gemm_batch_count = 1;
+    plan.loop_total = 1;
+    plan.supported = true;
     return plan;
+  }
+
+  int64_t best_axis = 0;
+  int64_t best_size = c_dims[0];
+  for (size_t d = 1; d < c_dims.size(); ++d) {
+    if (c_dims[d] > best_size) {
+      best_size = c_dims[d];
+      best_axis = static_cast<int64_t>(d);
+    }
   }
 
   const int64_t loop_total = total_batch / best_size;
@@ -110,27 +176,198 @@ MultiBatchGemmPlan TryPlanMultiBatchGemm(const Tensor &left,
     return plan;
   }
 
-  const auto out_strides = TensorImpl::ComputeContiguousStrides(out_dims);
   plan.gemm_batch_count = best_size;
-  plan.left_batch_stride = l_strides[best_axis];
-  plan.right_batch_stride = r_strides[best_axis];
-  plan.out_batch_stride = out_strides[best_axis];
+  plan.left_batch_stride = c_l_strides[best_axis];
+  plan.right_batch_stride = c_r_strides[best_axis];
+  plan.out_batch_stride = c_o_strides[best_axis];
   plan.loop_total = loop_total;
 
-  for (size_t d = 0; d < batch_ndim; ++d) {
-    if (static_cast<int64_t>(d) == best_axis || l_dims[d] <= 1) {
+  for (size_t d = 0; d < c_dims.size(); ++d) {
+    if (static_cast<int64_t>(d) == best_axis || c_dims[d] <= 1) {
       continue;
     }
-    plan.loop_dims.push_back(l_dims[d]);
-    plan.left_loop_strides.push_back(l_strides[d]);
-    plan.right_loop_strides.push_back(r_strides[d]);
-    plan.out_loop_strides.push_back(out_strides[d]);
+    plan.loop_dims.push_back(c_dims[d]);
+    plan.left_loop_strides.push_back(c_l_strides[d]);
+    plan.right_loop_strides.push_back(c_r_strides[d]);
+    plan.out_loop_strides.push_back(c_o_strides[d]);
   }
   plan.supported = true;
   return plan;
 }
 
 }  // namespace
+
+const GemmHardwareCostModel &GemmHardwareCostModel::Default() {
+  static const GemmHardwareCostModel kModel = []() {
+    GemmHardwareCostModel m;
+    m.launch_overhead_us =
+        ReadEnvDouble("INFINITRAIN_GEMM_LAUNCH_US", m.launch_overhead_us);
+    m.copy_base_us =
+        ReadEnvDouble("INFINITRAIN_GEMM_COPY_BASE_US", m.copy_base_us);
+    m.copy_bw_gbps =
+        ReadEnvDouble("INFINITRAIN_GEMM_COPY_BW_GBPS", m.copy_bw_gbps);
+    return m;
+  }();
+  return kModel;
+}
+
+double GemmHardwareCostModel::EstimateCopyUs(int64_t bytes) const {
+  if (bytes <= 0) {
+    return 0.0;
+  }
+  return copy_base_us + (static_cast<double>(bytes) / 1e9) / copy_bw_gbps * 1e6;
+}
+
+double GemmHardwareCostModel::EstimateMultiBatchOverheadUs(
+    int64_t num_calls) const {
+  return static_cast<double>(std::max<int64_t>(1, num_calls)) *
+         launch_overhead_us;
+}
+
+bool IsCompactPermutedGemmOutputLayout(const std::vector<int64_t> &dims,
+                                       const std::vector<int64_t> &strides) {
+  const size_t ndim = dims.size();
+  if (ndim < 2 || strides.size() != ndim) {
+    return false;
+  }
+  GemmMatrixLayout inner;
+  if (!AnalyzeInner2D(dims[ndim - 2], dims[ndim - 1], strides[ndim - 2],
+                      strides[ndim - 1], &inner)) {
+    return false;
+  }
+
+  std::vector<int64_t> eff_dims;
+  std::vector<int64_t> eff_strides;
+  eff_dims.reserve(ndim);
+  eff_strides.reserve(ndim);
+  for (size_t i = 0; i < ndim; ++i) {
+    if (dims[i] <= 0) {
+      return false;
+    }
+    if (dims[i] == 1) {
+      continue;
+    }
+    if (strides[i] <= 0) {
+      return false;
+    }
+    eff_dims.push_back(dims[i]);
+    eff_strides.push_back(strides[i]);
+  }
+  if (eff_dims.empty()) {
+    return true;
+  }
+
+  std::vector<size_t> order(eff_dims.size());
+  std::iota(order.begin(), order.end(), 0);
+  std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+    return eff_strides[a] > eff_strides[b];
+  });
+  if (eff_strides[order.back()] != 1) {
+    return false;
+  }
+  for (size_t i = order.size() - 1; i > 0; --i) {
+    if (eff_strides[order[i - 1]] !=
+        eff_dims[order[i]] * eff_strides[order[i]]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+std::shared_ptr<Tensor> AllocateStridedGemmOutput(
+    const std::vector<int64_t> &dims, const std::vector<int64_t> &strides,
+    DataType dtype, Device device) {
+  CHECK(IsCompactPermutedGemmOutputLayout(dims, strides))
+      << "AllocateStridedGemmOutput requires a compact permuted GEMM layout";
+  int64_t numel = 1;
+  for (int64_t d : dims) {
+    numel *= d;
+  }
+  const size_t elem_bytes = kDataTypeToSize.at(dtype);
+  auto storage = std::make_shared<StorageImpl>(
+      device, static_cast<size_t>(numel) * elem_bytes);
+  return std::make_shared<Tensor>(std::move(storage), /*storage_offset=*/0,
+                                  dims, strides, dtype);
+}
+
+std::vector<int64_t> ComputePermutedLayoutStrides(
+    const std::vector<int64_t> &logical_dims,
+    const std::vector<int64_t> &physical_perm) {
+  const size_t ndim = logical_dims.size();
+  CHECK_EQ(physical_perm.size(), ndim);
+  std::vector<int64_t> phys_dims(ndim);
+  for (size_t i = 0; i < ndim; ++i) {
+    CHECK_GE(physical_perm[i], 0);
+    CHECK_LT(static_cast<size_t>(physical_perm[i]), ndim);
+    phys_dims[i] = logical_dims[physical_perm[i]];
+  }
+  const auto phys_strides = TensorImpl::ComputeContiguousStrides(phys_dims);
+  std::vector<int64_t> logical_strides(ndim, 0);
+  for (size_t i = 0; i < ndim; ++i) {
+    logical_strides[physical_perm[i]] = phys_strides[i];
+  }
+  return logical_strides;
+}
+
+bool ShouldUseDirectStridedAttention(int64_t batch_size, int64_t num_kv_heads,
+                                     int64_t n_rep, int64_t seq_q,
+                                     int64_t seq_k, int64_t head_dim,
+                                     DataType dtype) {
+  if (batch_size <= 0 || num_kv_heads <= 0 || n_rep <= 0 || seq_q <= 0 ||
+      seq_k <= 0 || head_dim <= 0) {
+    return false;
+  }
+  const int64_t num_q_heads = num_kv_heads * n_rep;
+  if (num_q_heads > kMaxMultiBatchGemmCalls) {
+    return false;
+  }
+  const auto &cost = GemmHardwareCostModel::Default();
+  const int64_t elem_bytes = static_cast<int64_t>(kDataTypeToSize.at(dtype));
+  const int64_t q_or_y_bytes =
+      batch_size * num_q_heads * seq_q * head_dim * elem_bytes;
+
+  // Direct strided attention avoids both Q->Contiguous() and Y->Transpose()->
+  // Contiguous() (plus their backward transposes), trading folded
+  // `num_kv_heads` calls for `num_q_heads` strided-batched calls (batch = B).
+  const double direct_extra_launch_us =
+      cost.EstimateMultiBatchOverheadUs(num_q_heads) -
+      cost.EstimateMultiBatchOverheadUs(num_kv_heads);
+  const double saved_copy_us = cost.EstimateCopyUs(q_or_y_bytes);
+  return saved_copy_us > direct_extra_launch_us;
+}
+
+bool ShouldUseStridedGemmOutput(const Tensor &left, const Tensor &right,
+                                const std::vector<int64_t> &out_dims,
+                                const std::vector<int64_t> &out_strides,
+                                DataType output_dtype) {
+  if (!IsCompactPermutedGemmOutputLayout(out_dims, out_strides)) {
+    return false;
+  }
+  const auto direct_plan =
+      TryPlanMultiBatchGemm(left, right, out_dims, out_strides);
+  if (!direct_plan.supported) {
+    return false;
+  }
+  const auto contig_strides = TensorImpl::ComputeContiguousStrides(out_dims);
+  const auto contig_plan =
+      TryPlanMultiBatchGemm(left, right, out_dims, contig_strides);
+
+  int64_t out_numel = 1;
+  for (int64_t d : out_dims) {
+    out_numel *= d;
+  }
+  const int64_t out_bytes =
+      out_numel * static_cast<int64_t>(kDataTypeToSize.at(output_dtype));
+  const auto &cost = GemmHardwareCostModel::Default();
+  const int64_t contig_calls =
+      contig_plan.supported ? contig_plan.loop_total : 1;
+  const double direct_us =
+      cost.EstimateMultiBatchOverheadUs(direct_plan.loop_total);
+  const double contig_plus_copy_us =
+      cost.EstimateMultiBatchOverheadUs(contig_calls) +
+      cost.EstimateCopyUs(out_bytes);
+  return direct_us < contig_plus_copy_us;
+}
 
 GemmMatrixLayout AnalyzeBatchedMatrixLayout(const Tensor &tensor) {
   GemmMatrixLayout layout;
@@ -292,31 +529,87 @@ kernels::GemmParams BuildColMajorGemmParams(
     const GemmMatrixLayout &right_layout, bool want_right_trans, void *out_ptr,
     int64_t m_out, int64_t n_out, int64_t k_dim, DataType input_dtype,
     DataType output_dtype, float alpha, float beta) {
-  const auto trans_a = (right_layout.mem_transposed != want_right_trans)
-                           ? kernels::GemmTranspose::kTranspose
-                           : kernels::GemmTranspose::kNoTranspose;
-  const auto trans_b = (left_layout.mem_transposed != want_left_trans)
-                           ? kernels::GemmTranspose::kTranspose
-                           : kernels::GemmTranspose::kNoTranspose;
+  GemmMatrixLayout contig_out;
+  contig_out.supported = true;
+  contig_out.mem_transposed = false;
+  contig_out.rows = m_out;
+  contig_out.cols = n_out;
+  contig_out.ld = std::max<int64_t>(1, n_out);
+  contig_out.batch_count = left_layout.batch_count;
+  contig_out.batch_stride = left_layout.batch_count > 1 ? (m_out * n_out) : 0;
+  return BuildColMajorGemmParams(left_ptr, left_layout, want_left_trans,
+                                 right_ptr, right_layout, want_right_trans,
+                                 out_ptr, contig_out, m_out, n_out, k_dim,
+                                 input_dtype, output_dtype, alpha, beta);
+}
+
+kernels::GemmParams BuildColMajorGemmParams(
+    const void *left_ptr, const GemmMatrixLayout &left_layout,
+    bool want_left_trans, const void *right_ptr,
+    const GemmMatrixLayout &right_layout, bool want_right_trans, void *out_ptr,
+    const GemmMatrixLayout &out_layout, int64_t m_out, int64_t n_out,
+    int64_t k_dim, DataType input_dtype, DataType output_dtype, float alpha,
+    float beta) {
   const int64_t batch_count = left_layout.batch_count;
+  if (!out_layout.mem_transposed) {
+    // Row-major output C[m_out, n_out] with ldc = row_stride >= n_out:
+    // Col-major C_col[n_out, m_out] = op_R(R)^T_col * op_L(L)^T_col.
+    const auto trans_a = (right_layout.mem_transposed != want_right_trans)
+                             ? kernels::GemmTranspose::kTranspose
+                             : kernels::GemmTranspose::kNoTranspose;
+    const auto trans_b = (left_layout.mem_transposed != want_left_trans)
+                             ? kernels::GemmTranspose::kTranspose
+                             : kernels::GemmTranspose::kNoTranspose;
+    return kernels::GemmParams{
+        .trans_a = trans_a,
+        .trans_b = trans_b,
+        .m = static_cast<int>(n_out),
+        .n = static_cast<int>(m_out),
+        .k = static_cast<int>(k_dim),
+        .A = right_ptr,
+        .lda = static_cast<int>(right_layout.ld),
+        .B = left_ptr,
+        .ldb = static_cast<int>(left_layout.ld),
+        .C = out_ptr,
+        .ldc = static_cast<int>(std::max<int64_t>(1, out_layout.ld)),
+        .alpha = alpha,
+        .beta = beta,
+        .batch_count = static_cast<int>(batch_count),
+        .stride_a = batch_count > 1 ? right_layout.batch_stride : 0,
+        .stride_b = batch_count > 1 ? left_layout.batch_stride : 0,
+        .stride_c = batch_count > 1 ? out_layout.batch_stride : 0,
+        .input_dtype = input_dtype,
+        .output_dtype = output_dtype,
+    };
+  }
+
+  // Col-major (transposed) output C[m_out, n_out] with row_stride == 1 and
+  // ldc = col_stride >= m_out:
+  // Col-major C_col[m_out, n_out] = op_L(L) * op_R(R).
+  const auto trans_a = (left_layout.mem_transposed == want_left_trans)
+                           ? kernels::GemmTranspose::kTranspose
+                           : kernels::GemmTranspose::kNoTranspose;
+  const auto trans_b = (right_layout.mem_transposed == want_right_trans)
+                           ? kernels::GemmTranspose::kTranspose
+                           : kernels::GemmTranspose::kNoTranspose;
   return kernels::GemmParams{
       .trans_a = trans_a,
       .trans_b = trans_b,
-      .m = static_cast<int>(n_out),
-      .n = static_cast<int>(m_out),
+      .m = static_cast<int>(m_out),
+      .n = static_cast<int>(n_out),
       .k = static_cast<int>(k_dim),
-      .A = right_ptr,
-      .lda = static_cast<int>(right_layout.ld),
-      .B = left_ptr,
-      .ldb = static_cast<int>(left_layout.ld),
+      .A = left_ptr,
+      .lda = static_cast<int>(left_layout.ld),
+      .B = right_ptr,
+      .ldb = static_cast<int>(right_layout.ld),
       .C = out_ptr,
-      .ldc = static_cast<int>(std::max<int64_t>(1, n_out)),
+      .ldc = static_cast<int>(std::max<int64_t>(1, out_layout.ld)),
       .alpha = alpha,
       .beta = beta,
       .batch_count = static_cast<int>(batch_count),
-      .stride_a = batch_count > 1 ? right_layout.batch_stride : 0,
-      .stride_b = batch_count > 1 ? left_layout.batch_stride : 0,
-      .stride_c = batch_count > 1 ? (m_out * n_out) : 0,
+      .stride_a = batch_count > 1 ? left_layout.batch_stride : 0,
+      .stride_b = batch_count > 1 ? right_layout.batch_stride : 0,
+      .stride_c = batch_count > 1 ? out_layout.batch_stride : 0,
       .input_dtype = input_dtype,
       .output_dtype = output_dtype,
   };
@@ -339,7 +632,8 @@ void ExecuteStridedMatmulGemm(
   const Device device = output->GetDevice();
   const auto l_layout = AnalyzeBatchedMatrixLayout(*left);
   const auto r_layout = AnalyzeBatchedMatrixLayout(*right);
-  if (l_layout.supported && r_layout.supported) {
+  const auto o_layout = AnalyzeBatchedMatrixLayout(*output);
+  if (l_layout.supported && r_layout.supported && o_layout.supported) {
     if (!left->IsContiguous()) {
       FeedbackManager::Instance().RecordGemmFastPath(
           op_name, device.type(), *left, left_role,
@@ -352,65 +646,110 @@ void ExecuteStridedMatmulGemm(
           r_layout.mem_transposed ? "GEMM zero-copy transposed/strided view"
                                   : "GEMM zero-copy strided view");
     }
+    if (!output->IsContiguous()) {
+      FeedbackManager::Instance().RecordGemmFastPath(
+          op_name, device.type(), *output, "output",
+          "GEMM output-layout-aware zero-copy strided store");
+    }
     Dispatcher::Instance().Call<void>(
         {device.type(), "Gemm"}, device,
         BuildColMajorGemmParams(left->DataPtr(), l_layout, want_left_trans,
                                 right->DataPtr(), r_layout, want_right_trans,
-                                output->DataPtr(), m_out, n_out, k_dim,
-                                input_dtype, output_dtype));
+                                output->DataPtr(), o_layout, m_out, n_out,
+                                k_dim, input_dtype, output_dtype));
     return;
   }
 
-  const auto plan = TryPlanMultiBatchGemm(*left, *right, output->Dims());
+  const auto plan =
+      TryPlanMultiBatchGemm(*left, *right, output->Dims(), output->Strides());
   if (plan.supported) {
-    if (!left->IsContiguous()) {
-      FeedbackManager::Instance().RecordGemmFastPath(
-          op_name, device.type(), *left, left_role,
-          "GEMM multi-batch strided zero-copy view");
-    }
-    if (!right->IsContiguous()) {
-      FeedbackManager::Instance().RecordGemmFastPath(
-          op_name, device.type(), *right, right_role,
-          "GEMM multi-batch strided zero-copy view");
-    }
-    const size_t in_elem_bytes = kDataTypeToSize.at(input_dtype);
-    const size_t out_elem_bytes = kDataTypeToSize.at(output_dtype);
-    const auto *l_base = static_cast<const uint8_t *>(left->DataPtr());
-    const auto *r_base = static_cast<const uint8_t *>(right->DataPtr());
-    auto *o_base = static_cast<uint8_t *>(output->DataPtr());
-
-    const size_t loop_rank = plan.loop_dims.size();
-    std::vector<int64_t> idx(loop_rank, 0);
-    for (int64_t iter = 0; iter < plan.loop_total; ++iter) {
-      int64_t l_off = 0;
-      int64_t r_off = 0;
-      int64_t o_off = 0;
-      for (size_t d = 0; d < loop_rank; ++d) {
-        l_off += idx[d] * plan.left_loop_strides[d];
-        r_off += idx[d] * plan.right_loop_strides[d];
-        o_off += idx[d] * plan.out_loop_strides[d];
+    // Adaptive cost check: when output is contiguous and multi-batch looping
+    // requires many calls on tiny tensors, selective materialization into a
+    // single strided-batched GEMM can be faster than host-dispatch looping.
+    bool use_multi_batch = true;
+    if (output->IsContiguous() && plan.loop_total > 1 &&
+        !left->Impl()->HasBroadcastStride() &&
+        !right->Impl()->HasBroadcastStride()) {
+      const auto &cost = GemmHardwareCostModel::Default();
+      int64_t copy_bytes = 0;
+      if (!l_layout.supported) {
+        copy_bytes += static_cast<int64_t>(left->SizeInBytes());
       }
-      auto params = BuildColMajorGemmParams(
-          l_base + static_cast<size_t>(l_off) * in_elem_bytes, plan.left_inner,
-          want_left_trans, r_base + static_cast<size_t>(r_off) * in_elem_bytes,
-          plan.right_inner, want_right_trans,
-          o_base + static_cast<size_t>(o_off) * out_elem_bytes, m_out, n_out,
-          k_dim, input_dtype, output_dtype);
-      params.batch_count = static_cast<int>(plan.gemm_batch_count);
-      params.stride_a = plan.gemm_batch_count > 1 ? plan.right_batch_stride : 0;
-      params.stride_b = plan.gemm_batch_count > 1 ? plan.left_batch_stride : 0;
-      params.stride_c = plan.gemm_batch_count > 1 ? plan.out_batch_stride : 0;
-      Dispatcher::Instance().Call<void>({device.type(), "Gemm"}, device,
-                                        params);
+      if (!r_layout.supported) {
+        copy_bytes += static_cast<int64_t>(right->SizeInBytes());
+      }
+      const double multi_us =
+          cost.EstimateMultiBatchOverheadUs(plan.loop_total);
+      const double materialize_us =
+          cost.EstimateCopyUs(copy_bytes) +
+          cost.EstimateMultiBatchOverheadUs(1);
+      if (copy_bytes > 0 && materialize_us < multi_us) {
+        use_multi_batch = false;
+      }
+    }
 
-      for (int64_t d = static_cast<int64_t>(loop_rank) - 1; d >= 0; --d) {
-        if (++idx[d] < plan.loop_dims[d]) {
-          break;
+    if (use_multi_batch) {
+      if (!left->IsContiguous()) {
+        FeedbackManager::Instance().RecordGemmFastPath(
+            op_name, device.type(), *left, left_role,
+            "GEMM multi-batch strided zero-copy view");
+      }
+      if (!right->IsContiguous()) {
+        FeedbackManager::Instance().RecordGemmFastPath(
+            op_name, device.type(), *right, right_role,
+            "GEMM multi-batch strided zero-copy view");
+      }
+      if (!output->IsContiguous()) {
+        FeedbackManager::Instance().RecordGemmFastPath(
+            op_name, device.type(), *output, "output",
+            "GEMM multi-batch output-layout-aware strided store");
+      }
+      const size_t in_elem_bytes = kDataTypeToSize.at(input_dtype);
+      const size_t out_elem_bytes = kDataTypeToSize.at(output_dtype);
+      const auto *l_base = static_cast<const uint8_t *>(left->DataPtr());
+      const auto *r_base = static_cast<const uint8_t *>(right->DataPtr());
+      auto *o_base = static_cast<uint8_t *>(output->DataPtr());
+
+      auto l_inner = plan.left_inner;
+      auto r_inner = plan.right_inner;
+      auto o_inner = plan.out_inner;
+      l_inner.batch_count = plan.gemm_batch_count;
+      l_inner.batch_stride = plan.left_batch_stride;
+      r_inner.batch_count = plan.gemm_batch_count;
+      r_inner.batch_stride = plan.right_batch_stride;
+      o_inner.batch_count = plan.gemm_batch_count;
+      o_inner.batch_stride = plan.out_batch_stride;
+
+      const size_t loop_rank = plan.loop_dims.size();
+      std::vector<int64_t> idx(loop_rank, 0);
+      for (int64_t iter = 0; iter < plan.loop_total; ++iter) {
+        int64_t l_off = 0;
+        int64_t r_off = 0;
+        int64_t o_off = 0;
+        for (size_t d = 0; d < loop_rank; ++d) {
+          l_off += idx[d] * plan.left_loop_strides[d];
+          r_off += idx[d] * plan.right_loop_strides[d];
+          o_off += idx[d] * plan.out_loop_strides[d];
         }
-        idx[d] = 0;
+        auto params = BuildColMajorGemmParams(
+            l_base + static_cast<size_t>(l_off) * in_elem_bytes, l_inner,
+            want_left_trans,
+            r_base + static_cast<size_t>(r_off) * in_elem_bytes, r_inner,
+            want_right_trans,
+            o_base + static_cast<size_t>(o_off) * out_elem_bytes, o_inner,
+            m_out, n_out, k_dim, input_dtype, output_dtype);
+        Dispatcher::Instance().Call<void>({device.type(), "Gemm"}, device,
+                                          params);
+
+        for (int64_t d = static_cast<int64_t>(loop_rank) - 1; d >= 0; --d) {
+          if (++idx[d] < plan.loop_dims[d]) {
+            break;
+          }
+          idx[d] = 0;
+        }
       }
+      return;
     }
-    return;
   }
 
   GemmMatrixLayout prep_l_layout;
@@ -419,12 +758,26 @@ void ExecuteStridedMatmulGemm(
                                    left_role, &prep_l_layout);
   auto prep_r = PrepareGemmOperand(right, /*allow_batched=*/true, 0, op_name,
                                    right_role, &prep_r_layout);
+  if (o_layout.supported) {
+    Dispatcher::Instance().Call<void>(
+        {device.type(), "Gemm"}, device,
+        BuildColMajorGemmParams(prep_l->DataPtr(), prep_l_layout,
+                                want_left_trans, prep_r->DataPtr(),
+                                prep_r_layout, want_right_trans,
+                                output->DataPtr(), o_layout, m_out, n_out,
+                                k_dim, input_dtype, output_dtype));
+    return;
+  }
+
+  auto contig_out =
+      std::make_shared<Tensor>(output->Dims(), output_dtype, device);
   Dispatcher::Instance().Call<void>(
       {device.type(), "Gemm"}, device,
       BuildColMajorGemmParams(prep_l->DataPtr(), prep_l_layout, want_left_trans,
                               prep_r->DataPtr(), prep_r_layout,
-                              want_right_trans, output->DataPtr(), m_out, n_out,
-                              k_dim, input_dtype, output_dtype));
+                              want_right_trans, contig_out->DataPtr(), m_out,
+                              n_out, k_dim, input_dtype, output_dtype));
+  output->CopyFrom(*contig_out);
 }
 
 }  // namespace infini_train::core

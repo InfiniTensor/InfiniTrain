@@ -2,8 +2,11 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <numeric>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -43,8 +46,32 @@ std::shared_ptr<Tensor> ReduceExpandedAxisSum(
   }
 
   auto contig = grad->IsContiguous() ? grad : grad->Contiguous();
-  auto ones = std::make_shared<Tensor>(std::vector<int64_t>{1, r}, dtype, dev);
-  ones->Fill(1.0);
+  auto get_cached_ones = [](int64_t len, DataType dt, Device d) {
+    struct Key {
+      int64_t len;
+      int dtype;
+      int dev_type;
+      int dev_idx;
+      bool operator<(const Key &o) const {
+        return std::tie(len, dtype, dev_type, dev_idx) <
+               std::tie(o.len, o.dtype, o.dev_type, o.dev_idx);
+      }
+    };
+    static auto *mu = new std::mutex();
+    static auto *cache = new std::map<Key, std::shared_ptr<Tensor>>();
+    const Key key{len, static_cast<int>(dt), static_cast<int>(d.type()),
+                  static_cast<int>(d.index())};
+    std::lock_guard<std::mutex> lock(*mu);
+    auto it = cache->find(key);
+    if (it != cache->end()) {
+      return it->second;
+    }
+    auto t = std::make_shared<Tensor>(std::vector<int64_t>{1, len}, dt, d);
+    t->Fill(1.0);
+    cache->emplace(key, t);
+    return t;
+  };
+  auto ones = get_cached_ones(r, dtype, dev);
 
   std::vector<int64_t> out_dims = dims;
   if (keep_dim) {

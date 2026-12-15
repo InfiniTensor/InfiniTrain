@@ -10,6 +10,8 @@
 
 #include "glog/logging.h"
 
+#include "infini_train/include/autograd/matmul.h"
+#include "infini_train/include/core/gemm_stride_helper.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/nn/functional.h"
 #include "infini_train/include/nn/init.h"
@@ -153,14 +155,53 @@ std::shared_ptr<Tensor> ScaledDotProductAttention(
   CHECK_EQ(v->Dims()[1], num_gqa_groups);
   CHECK_EQ(num_q_heads % num_gqa_groups, 0);
   const int64_t n_rep = num_q_heads / num_gqa_groups;
+  const float scale =
+      static_cast<float>(1.0 / std::sqrt(static_cast<double>(D)));
+  const bool is_accel = q->GetDevice().type() != Device::DeviceType::kCPU;
+  const bool use_direct_strided =
+      is_accel &&
+      core::ShouldUseDirectStridedAttention(B, num_gqa_groups, n_rep, T_q, T_k,
+                                            D, q->Dtype());
+
+  if (use_direct_strided) {
+    if (n_rep > 1) {
+      // Zero-copy 5D GQA path: avoids Q->Contiguous() and writes Y directly
+      // into [B, T_q, KV, n_rep, D] (contiguous [B, T_q, H, D]) via
+      // Output-Layout-Aware Strided GEMM.
+      auto q_5d = q->View({B, num_gqa_groups, n_rep, T_q, D});
+      auto kt_5d = k->Transpose(-2, -1)->Unsqueeze(2)->Expand(
+          {B, num_gqa_groups, n_rep, D, T_k});
+      auto scores = q_5d->Matmul(kt_5d) * scale;
+      if (mask) {
+        auto att_mask = AlignMaskForFoldedGqa(mask, num_gqa_groups, n_rep);
+        scores = scores->MaskedFill(att_mask, mask_fill_value);
+      }
+      auto probs = nn::function::Softmax(scores, -1);
+      auto v_5d = v->Unsqueeze(2)->Expand({B, num_gqa_groups, n_rep, T_k, D});
+      auto y_5d = std::make_shared<autograd::Matmul>(
+                      std::vector<int64_t>{0, 3, 1, 2, 4})
+                      ->Apply({probs, v_5d})[0];
+      return y_5d->View({B, num_q_heads, T_q, D});
+    }
+
+    // Standard MHA (n_rep == 1): zero-copy Q@K^T and Output-Layout-Aware P@V
+    // writing directly into [B, T_q, H, D] physical storage.
+    auto scores = q->Matmul(k->Transpose(-2, -1)) * scale;
+    if (mask) {
+      scores = scores->MaskedFill(mask, mask_fill_value);
+    }
+    auto probs = nn::function::Softmax(scores, -1);
+    return std::make_shared<autograd::Matmul>(std::vector<int64_t>{0, 2, 1, 3})
+        ->Apply({probs, v})[0];
+  }
+
   const bool use_gqa_fold = n_rep > 1;
   // Fold GQA repeat groups into q's sequence dimension [B, KV, n_rep*T_q, D] so
-  // attention Matmuls consume KV heads directly without RepeatKVHeads copies.
+  // small-batch attention Matmuls minimize launch count while avoiding
+  // RepeatKVHeads copies.
   auto q_attn = use_gqa_fold ? (q->IsContiguous() ? q : q->Contiguous())
                                    ->View({B, num_gqa_groups, n_rep * T_q, D})
                              : q;
-  const float scale =
-      static_cast<float>(1.0 / std::sqrt(static_cast<double>(D)));
   auto scores = q_attn->Matmul(k->Transpose(-2, -1)) * scale;
   if (use_gqa_fold) {
     scores = scores->View({B, num_gqa_groups, n_rep, T_q, T_k});

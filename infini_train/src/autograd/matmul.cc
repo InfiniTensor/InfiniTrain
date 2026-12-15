@@ -11,6 +11,7 @@
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/feedback.h"
 #include "infini_train/include/tensor.h"
+#include "infini_train/include/tensor_impl.h"
 
 namespace infini_train::autograd {
 namespace {
@@ -47,7 +48,8 @@ std::vector<std::shared_ptr<Tensor>> Matmul::Forward(
         PrepareMatmulCpu(input1, "MatmulForward", "input1"),
         PrepareMatmulCpu(input2, "MatmulForward", "input2"))};
   }
-  if ((input1->IsContiguous() && input2->IsContiguous()) ||
+  const bool has_output_perm = !output_physical_perm_.empty();
+  if ((!has_output_perm && input1->IsContiguous() && input2->IsContiguous()) ||
       !Dispatcher::Instance().HasKernel({device_type, "Gemm"})) {
     return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
         {device_type, "MatmulForward"}, input1, input2)};
@@ -69,8 +71,20 @@ std::vector<std::shared_ptr<Tensor>> Matmul::Forward(
   const auto dtype = input1->Dtype();
   std::vector<int64_t> output_dims = input_dims;
   output_dims.back() = n;
-  auto output =
-      std::make_shared<Tensor>(output_dims, dtype, input1->GetDevice());
+  std::shared_ptr<Tensor> output;
+  if (has_output_perm) {
+    const auto out_strides =
+        core::ComputePermutedLayoutStrides(output_dims, output_physical_perm_);
+    if (core::ShouldUseStridedGemmOutput(*input1, *input2, output_dims,
+                                         out_strides, dtype)) {
+      output = core::AllocateStridedGemmOutput(output_dims, out_strides, dtype,
+                                               input1->GetDevice());
+    }
+  }
+  if (!output) {
+    output =
+        std::make_shared<Tensor>(output_dims, dtype, input1->GetDevice());
+  }
   core::ExecuteStridedMatmulGemm(input1, /*want_left_trans=*/false, input2,
                                  /*want_right_trans=*/false, output, m, n, k,
                                  dtype, dtype, "MatmulForward", "input1",
@@ -96,6 +110,8 @@ void Matmul::SetupContext(
                         need_grad_input1 ? input2 : nullptr});
   input1_dims_ = input1->Dims();
   input2_dims_ = input2->Dims();
+  input1_strides_ = input1->Strides();
+  input2_strides_ = input2->Strides();
   out_features_ = output->Dims()[0];
 }
 
@@ -116,6 +132,7 @@ std::vector<std::shared_ptr<Tensor>> Matmul::Backward(
       ctx_.needs_input_grad().size() > 1 && ctx_.needs_input_grad()[1];
 
   auto device = grad_output->GetDevice().type();
+  const bool has_gemm = Dispatcher::Instance().HasKernel({device, "Gemm"});
 
   std::shared_ptr<Tensor> grad_input = nullptr;
   std::shared_ptr<Tensor> grad_other = nullptr;
@@ -138,32 +155,48 @@ std::vector<std::shared_ptr<Tensor>> Matmul::Backward(
           PrepareMatmulCpu(input2, "MatmulBackwardInput", "other"),
           PrepareMatmulCpu(grad_output, "MatmulBackwardInput", "grad_output"),
           input1_dims_);
-    } else if ((input2->IsContiguous() && grad_output->IsContiguous()) ||
-               !Dispatcher::Instance().HasKernel({device, "Gemm"})) {
-      grad_input = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-          {device, "MatmulBackwardInput"}, input2, grad_output, input1_dims_);
     } else {
-      const auto &other_dims = input2->Dims();
-      const auto &grad_dims = grad_output->Dims();
-      CHECK_GE(other_dims.size(), 2);
-      CHECK_EQ(other_dims.size(), grad_dims.size());
-      const int64_t m = grad_dims[grad_dims.size() - 2];
-      const int64_t k = other_dims[other_dims.size() - 2];
-      const int64_t n = other_dims[other_dims.size() - 1];
-      for (size_t i = 0; i + 2 < grad_dims.size(); ++i) {
-        CHECK_EQ(grad_dims[i], other_dims[i]) << "Batch dims must match";
+      const bool input1_is_permuted =
+          has_gemm &&
+          !TensorImpl::ComputeContiguous(input1_dims_, input1_strides_) &&
+          core::IsCompactPermutedGemmOutputLayout(input1_dims_,
+                                                  input1_strides_);
+      if ((!input1_is_permuted && input2->IsContiguous() &&
+           grad_output->IsContiguous()) ||
+          !has_gemm) {
+        grad_input = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+            {device, "MatmulBackwardInput"}, input2, grad_output, input1_dims_);
+      } else {
+        const auto &other_dims = input2->Dims();
+        const auto &grad_dims = grad_output->Dims();
+        CHECK_GE(other_dims.size(), 2);
+        CHECK_EQ(other_dims.size(), grad_dims.size());
+        const int64_t m = grad_dims[grad_dims.size() - 2];
+        const int64_t k = other_dims[other_dims.size() - 2];
+        const int64_t n = other_dims[other_dims.size() - 1];
+        for (size_t i = 0; i + 2 < grad_dims.size(); ++i) {
+          CHECK_EQ(grad_dims[i], other_dims[i]) << "Batch dims must match";
+        }
+        const auto compute_dtype = input2->Dtype();
+        const auto output_dtype = (compute_dtype == DataType::kBFLOAT16)
+                                      ? DataType::kFLOAT32
+                                      : compute_dtype;
+        auto g_prom = promote_grad_once(compute_dtype);
+        if (input1_is_permuted &&
+            core::ShouldUseStridedGemmOutput(*g_prom, *input2, input1_dims_,
+                                             input1_strides_, output_dtype)) {
+          grad_input = core::AllocateStridedGemmOutput(
+              input1_dims_, input1_strides_, output_dtype,
+              grad_output->GetDevice());
+        } else {
+          grad_input = std::make_shared<Tensor>(input1_dims_, output_dtype,
+                                                grad_output->GetDevice());
+        }
+        core::ExecuteStridedMatmulGemm(
+            g_prom, /*want_left_trans=*/false, input2,
+            /*want_right_trans=*/true, grad_input, m, k, n, compute_dtype,
+            output_dtype, "MatmulBackwardInput", "grad_output", "other");
       }
-      const auto compute_dtype = input2->Dtype();
-      const auto output_dtype = (compute_dtype == DataType::kBFLOAT16)
-                                    ? DataType::kFLOAT32
-                                    : compute_dtype;
-      auto g_prom = promote_grad_once(compute_dtype);
-      grad_input = std::make_shared<Tensor>(input1_dims_, output_dtype,
-                                            grad_output->GetDevice());
-      core::ExecuteStridedMatmulGemm(
-          g_prom, /*want_left_trans=*/false, input2, /*want_right_trans=*/true,
-          grad_input, m, k, n, compute_dtype, output_dtype,
-          "MatmulBackwardInput", "grad_output", "other");
     }
   }
   if (need_grad_input2) {
@@ -174,34 +207,50 @@ std::vector<std::shared_ptr<Tensor>> Matmul::Backward(
           PrepareMatmulCpu(input1, "MatmulBackwardOther", "input1"),
           PrepareMatmulCpu(grad_output, "MatmulBackwardOther", "grad_output"),
           input2_dims_);
-    } else if ((input1->IsContiguous() && grad_output->IsContiguous()) ||
-               !Dispatcher::Instance().HasKernel({device, "Gemm"})) {
-      grad_other = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-          {device, "MatmulBackwardOther"}, input1, grad_output, input2_dims_);
     } else {
-      const auto &in_dims = input1->Dims();
-      const auto &grad_dims = grad_output->Dims();
-      CHECK_GE(in_dims.size(), 2);
-      CHECK_EQ(in_dims.size(), grad_dims.size());
-      const int64_t m = in_dims[in_dims.size() - 2];
-      const int64_t k = in_dims[in_dims.size() - 1];
-      const int64_t n = grad_dims[grad_dims.size() - 1];
-      CHECK_EQ(m, grad_dims[grad_dims.size() - 2]);
-      CHECK_EQ(k, input2_dims_[input2_dims_.size() - 2]);
-      for (size_t i = 0; i + 2 < in_dims.size(); ++i) {
-        CHECK_EQ(in_dims[i], grad_dims[i]) << "Batch dims must match";
+      const bool input2_is_permuted =
+          has_gemm &&
+          !TensorImpl::ComputeContiguous(input2_dims_, input2_strides_) &&
+          core::IsCompactPermutedGemmOutputLayout(input2_dims_,
+                                                  input2_strides_);
+      if ((!input2_is_permuted && input1->IsContiguous() &&
+           grad_output->IsContiguous()) ||
+          !has_gemm) {
+        grad_other = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+            {device, "MatmulBackwardOther"}, input1, grad_output, input2_dims_);
+      } else {
+        const auto &in_dims = input1->Dims();
+        const auto &grad_dims = grad_output->Dims();
+        CHECK_GE(in_dims.size(), 2);
+        CHECK_EQ(in_dims.size(), grad_dims.size());
+        const int64_t m = in_dims[in_dims.size() - 2];
+        const int64_t k = in_dims[in_dims.size() - 1];
+        const int64_t n = grad_dims[grad_dims.size() - 1];
+        CHECK_EQ(m, grad_dims[grad_dims.size() - 2]);
+        CHECK_EQ(k, input2_dims_[input2_dims_.size() - 2]);
+        for (size_t i = 0; i + 2 < in_dims.size(); ++i) {
+          CHECK_EQ(in_dims[i], grad_dims[i]) << "Batch dims must match";
+        }
+        const auto compute_dtype = input1->Dtype();
+        const auto output_dtype = (compute_dtype == DataType::kBFLOAT16)
+                                      ? DataType::kFLOAT32
+                                      : compute_dtype;
+        auto g_prom = promote_grad_once(compute_dtype);
+        if (input2_is_permuted &&
+            core::ShouldUseStridedGemmOutput(*input1, *g_prom, input2_dims_,
+                                             input2_strides_, output_dtype)) {
+          grad_other = core::AllocateStridedGemmOutput(
+              input2_dims_, input2_strides_, output_dtype,
+              grad_output->GetDevice());
+        } else {
+          grad_other = std::make_shared<Tensor>(input2_dims_, output_dtype,
+                                                grad_output->GetDevice());
+        }
+        core::ExecuteStridedMatmulGemm(
+            input1, /*want_left_trans=*/true, g_prom,
+            /*want_right_trans=*/false, grad_other, k, n, m, compute_dtype,
+            output_dtype, "MatmulBackwardOther", "input1", "grad_output");
       }
-      const auto compute_dtype = input1->Dtype();
-      const auto output_dtype = (compute_dtype == DataType::kBFLOAT16)
-                                    ? DataType::kFLOAT32
-                                    : compute_dtype;
-      auto g_prom = promote_grad_once(compute_dtype);
-      grad_other = std::make_shared<Tensor>(input2_dims_, output_dtype,
-                                            grad_output->GetDevice());
-      core::ExecuteStridedMatmulGemm(
-          input1, /*want_left_trans=*/true, g_prom, /*want_right_trans=*/false,
-          grad_other, k, n, m, compute_dtype, output_dtype,
-          "MatmulBackwardOther", "input1", "grad_output");
     }
   }
 
