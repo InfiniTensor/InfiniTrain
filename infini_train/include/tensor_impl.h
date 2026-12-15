@@ -45,6 +45,12 @@ class TensorImpl {
 
   bool IsContiguous() const;
   bool HasBroadcastStride() const;
+  // Returns true if the tensor's elements form a tight, gap-free permutation of
+  // a contiguous storage span starting at storage_offset_ (zero broadcast dims).
+  bool IsCompactPermutation() const;
+  // Returns true if `dim` is the innermost contiguous axis (stride == 1) and
+  // all outer dims form a compact permutation of [outer_numel, sizes_[dim]].
+  bool IsInnerContiguousCompactPermutation(int64_t dim) const;
 
   // Centralized layout helpers (aligned with PyTorch TensorImpl / TensorUtils).
   static std::vector<int64_t> ComputeContiguousStrides(
@@ -54,6 +60,9 @@ class TensorImpl {
 
   static bool ComputeContiguous(const std::vector<int64_t> &sizes,
                                 const std::vector<int64_t> &strides);
+
+  static bool ComputeCompactPermutation(const std::vector<int64_t> &sizes,
+                                        const std::vector<int64_t> &strides);
 
   static std::vector<int64_t> InferViewShape(
       int64_t numel, const std::vector<int64_t> &target_shape);

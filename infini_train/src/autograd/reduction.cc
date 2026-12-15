@@ -9,6 +9,7 @@
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/feedback.h"
 #include "infini_train/include/tensor.h"
+#include "infini_train/include/tensor_impl.h"
 
 namespace infini_train::autograd {
 namespace {
@@ -38,12 +39,55 @@ std::shared_ptr<Tensor> PrepareReductionTensor(
       "Native strided reduction kernel execution");
   return tensor;
 }
+
+std::shared_ptr<Tensor> TryInnerContiguousCompactReduction(
+    const char *op_name, const std::shared_ptr<Tensor> &input, int64_t dim,
+    bool keep_dim) {
+  const auto device = input->GetDevice().type();
+  if (device != Device::DeviceType::kPrivateUse1 || input->IsContiguous() ||
+      !input->Impl()->IsInnerContiguousCompactPermutation(dim)) {
+    return nullptr;
+  }
+  const int64_t ndim = static_cast<int64_t>(input->Dims().size());
+  const int64_t actual_dim = dim < 0 ? dim + ndim : dim;
+  const int64_t k = input->Dims()[actual_dim];
+  const int64_t outer = static_cast<int64_t>(input->NumElements()) / k;
+  auto flat_2d = std::make_shared<Tensor>(
+      input->Storage(), input->StorageOffset(), std::vector<int64_t>{outer, k},
+      std::vector<int64_t>{k, 1}, input->Dtype());
+  FeedbackManager::Instance().RecordNativeStride(
+      op_name, device, *input, "input",
+      "Layout-preserving inner-contiguous compact-permutation reduction");
+  auto out_1d = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+      {device, op_name}, flat_2d, int64_t{-1}, false);
+  std::vector<int64_t> out_dims;
+  std::vector<int64_t> out_strides;
+  out_dims.reserve(ndim);
+  out_strides.reserve(ndim);
+  for (int64_t i = 0; i < ndim; ++i) {
+    if (i == actual_dim) {
+      if (keep_dim) {
+        out_dims.push_back(1);
+        out_strides.push_back(1);
+      }
+    } else {
+      out_dims.push_back(input->Dims()[i]);
+      out_strides.push_back(input->Dims()[i] > 1 ? input->Strides()[i] / k : 1);
+    }
+  }
+  return std::make_shared<Tensor>(out_1d->Storage(), out_1d->StorageOffset(),
+                                  std::move(out_dims), std::move(out_strides),
+                                  out_1d->Dtype());
+}
 }  // namespace
 std::vector<std::shared_ptr<Tensor>> Mean::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
   const auto &input = input_tensors[0];
-
+  if (auto fast = TryInnerContiguousCompactReduction("MeanForward", input, dim_,
+                                                     keep_dim_)) {
+    return {fast};
+  }
   auto device = input->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
       {device, "MeanForward"},
@@ -73,7 +117,10 @@ std::vector<std::shared_ptr<Tensor>> Sum::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
   const auto &input = input_tensors[0];
-
+  if (auto fast = TryInnerContiguousCompactReduction("SumForward", input, dim_,
+                                                     keep_dim_)) {
+    return {fast};
+  }
   auto device = input->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
       {device, "SumForward"},
@@ -103,7 +150,10 @@ std::vector<std::shared_ptr<Tensor>> Max::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
   const auto &input = input_tensors[0];
-
+  if (auto fast = TryInnerContiguousCompactReduction("MaxForward", input, dim_,
+                                                     keep_dim_)) {
+    return {fast};
+  }
   auto device = input->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
       {device, "MaxForward"},
@@ -140,7 +190,10 @@ std::vector<std::shared_ptr<Tensor>> Min::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
   const auto &input = input_tensors[0];
-
+  if (auto fast = TryInnerContiguousCompactReduction("MinForward", input, dim_,
+                                                     keep_dim_)) {
+    return {fast};
+  }
   auto device = input->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
       {device, "MinForward"},

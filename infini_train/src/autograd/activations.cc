@@ -1,6 +1,7 @@
 #include "infini_train/include/autograd/activations.h"
 
 #include <ostream>
+#include <vector>
 
 #include "glog/logging.h"
 
@@ -8,6 +9,7 @@
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/feedback.h"
 #include "infini_train/include/tensor.h"
+#include "infini_train/include/tensor_impl.h"
 
 namespace infini_train::autograd {
 namespace {
@@ -25,6 +27,21 @@ std::vector<std::shared_ptr<Tensor>> Sigmoid::Forward(
   const auto &input = input_tensors[0];
 
   auto device = input->GetDevice().type();
+  if (device == Device::DeviceType::kPrivateUse1 && !input->IsContiguous() &&
+      input->Impl()->IsCompactPermutation()) {
+    const int64_t numel = static_cast<int64_t>(input->NumElements());
+    auto flat_in = std::make_shared<Tensor>(
+        input->Storage(), input->StorageOffset(), std::vector<int64_t>{numel},
+        std::vector<int64_t>{1}, input->Dtype());
+    FeedbackManager::Instance().RecordNativeStride(
+        "SigmoidForward", device, *input, "input",
+        "Layout-preserving compact-permutation SigmoidForward");
+    auto flat_out = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+        {device, "SigmoidForward"}, flat_in);
+    return {std::make_shared<Tensor>(flat_out->Storage(),
+                                     flat_out->StorageOffset(), input->Dims(),
+                                     input->Strides(), flat_out->Dtype())};
+  }
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
       {device, "SigmoidForward"},
       EnsureContiguousAct(input, "SigmoidForward", "input"))};
@@ -46,6 +63,28 @@ std::vector<std::shared_ptr<Tensor>> Sigmoid::Backward(
   const auto &grad_output = grad_outputs[0];
 
   auto device = output->GetDevice().type();
+  if (device == Device::DeviceType::kPrivateUse1 &&
+      (!output->IsContiguous() || !grad_output->IsContiguous()) &&
+      output->Dims() == grad_output->Dims() &&
+      output->Strides() == grad_output->Strides() &&
+      output->Impl()->IsCompactPermutation()) {
+    const int64_t numel = static_cast<int64_t>(output->NumElements());
+    auto flat_out = std::make_shared<Tensor>(
+        output->Storage(), output->StorageOffset(), std::vector<int64_t>{numel},
+        std::vector<int64_t>{1}, output->Dtype());
+    auto flat_grad = std::make_shared<Tensor>(
+        grad_output->Storage(), grad_output->StorageOffset(),
+        std::vector<int64_t>{numel}, std::vector<int64_t>{1},
+        grad_output->Dtype());
+    FeedbackManager::Instance().RecordNativeStride(
+        "SigmoidBackward", device, *output, "output",
+        "Layout-preserving compact-permutation SigmoidBackward");
+    auto flat_res = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+        {device, "SigmoidBackward"}, flat_out, flat_grad);
+    return {std::make_shared<Tensor>(flat_res->Storage(),
+                                     flat_res->StorageOffset(), output->Dims(),
+                                     output->Strides(), flat_res->Dtype())};
+  }
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
       {device, "SigmoidBackward"},
       EnsureContiguousAct(output, "SigmoidBackward", "output"),

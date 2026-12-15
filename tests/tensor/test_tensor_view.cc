@@ -797,4 +797,247 @@ TEST_P(TensorViewTest, BroadcastCoalescingMulBackwardAndRotaryAutogradParity) {
   }
 }
 
+TEST_P(TensorViewTest, StorageVersionLazyZeroGradAndDestinationAwareSplit) {
+  // 1. StorageImpl version increments on Fill, CopyFrom, and Adam::Step.
+  auto p = MakeTensor({1.0f, -2.0f, 3.0f, -4.0f}, {2, 2}, GetDevice(), true);
+  const uint64_t v0 = p->Storage()->Version();
+  p->Fill(2.0f);
+  EXPECT_GT(p->Storage()->Version(), v0);
+  const uint64_t v1 = p->Storage()->Version();
+  auto src = MakeTensor({0.5f, 1.5f, -0.5f, 2.5f}, {2, 2}, GetDevice(), false);
+  p->CopyFrom(*src);
+  EXPECT_GT(p->Storage()->Version(), v1);
+
+  // 2. Lazy ZeroGrad(false) defers Fill(0), materializes on external grad()
+  // read, and preserves pinned alias buffers when aliased externally.
+  auto loss1 = (p * p)->Sum(1, false)->Sum(0, false);
+  loss1->Backward();
+  auto pinned_grad = p->grad();
+  const void *pinned_ptr = pinned_grad->DataPtr();
+  p->ZeroGrad(/*set_to_none=*/false);
+  EXPECT_TRUE(p->IsGradZero());
+  // External inspection materializes exact zeros in-place.
+  ExpectVecNear(p->grad(), {0.0f, 0.0f, 0.0f, 0.0f}, 1e-6f);
+  EXPECT_FALSE(p->IsGradZero());
+  EXPECT_EQ(p->grad()->DataPtr(), pinned_ptr);
+
+  // Second backward after lazy ZeroGrad with pinned alias keeps buffer address
+  // and computes exact gradient 2*p.
+  p->ZeroGrad(/*set_to_none=*/false);
+  auto loss2 = (p * p)->Sum(1, false)->Sum(0, false);
+  loss2->Backward();
+  EXPECT_EQ(p->grad()->DataPtr(), pinned_ptr);
+  ExpectVecNear(p->grad(), {1.0f, 3.0f, -1.0f, 5.0f}, 1e-5f);
+
+  // Release external pin so lazy ZeroGrad + unique steal path executes cleanly.
+  pinned_grad.reset();
+  p->ZeroGrad(/*set_to_none=*/false);
+  auto loss3 = (p * 3.0f)->Sum(1, false)->Sum(0, false);
+  loss3->Backward();
+  ExpectVecNear(p->grad(), {3.0f, 3.0f, 3.0f, 3.0f}, 1e-5f);
+
+  const uint64_t v_before_adam = p->Storage()->Version();
+  optimizers::Adam opt({p}, 1e-2f);
+  opt.Step();
+  EXPECT_GT(p->Storage()->Version(), v_before_adam);
+
+  // 3. Destination-Aware Split::Backward (Part A: Split -> View -> Transpose ->
+  // Matmul, all chunks direct-written into SharedGradDestination).
+  const int64_t B = 2, T = 4, H = 2, D = 4;
+  const int64_t C = H * D;
+  std::vector<float> x_vals(B * T * C);
+  std::vector<float> w_vals(3 * C * C);
+  std::vector<float> gw_vals(B * T * C);
+  for (size_t i = 0; i < x_vals.size(); ++i) {
+    x_vals[i] = static_cast<float>((static_cast<int>(i * 7) % 13) - 6) * 0.1f;
+    gw_vals[i] = static_cast<float>((static_cast<int>(i * 5) % 11) - 5) * 0.1f;
+  }
+  for (size_t i = 0; i < w_vals.size(); ++i) {
+    w_vals[i] = static_cast<float>((static_cast<int>(i * 3) % 17) - 8) * 0.05f;
+  }
+
+  FeedbackManager::Instance().Reset();
+  auto x = MakeTensor(x_vals, {B, T, C}, GetDevice(), true);
+  auto w = MakeTensor(w_vals, {3 * C, C}, GetDevice(), true);
+  auto gw = MakeTensor(gw_vals, {B, T, C}, GetDevice(), false);
+  auto qkv = std::make_shared<autograd::Linear>()->Apply({x, w})[0];
+  auto chunks = qkv->Split(std::vector<int64_t>{C, C, C}, 2);
+  auto q = chunks[0]->View({B, T, H, D})->Transpose(1, 2);
+  auto k = chunks[1]->View({B, T, H, D})->Transpose(1, 2);
+  auto v = chunks[2]->View({B, T, H, D})->Transpose(1, 2);
+  auto att = nn::function::Softmax(q->Matmul(k->Transpose(-2, -1)), -1);
+  auto y = att->Matmul(v)->Transpose(1, 2)->Reshape({B, T, C});
+  auto loss = (y * gw)->Sum(2, false)->Sum(1, false)->Sum(0, false);
+  loss->Backward();
+  if (GetDevice().type() != Device::DeviceType::kCPU) {
+    EXPECT_GE(FeedbackManager::Instance().GetStatusCount(
+                  StrideSupportStatus::kMetadataZeroCopy,
+                  "SplitBackward(DestinationAware)"),
+              1u);
+  }
+
+  // CPU reference
+  auto x_ref = MakeTensor(x_vals, {B, T, C}, Device(), true);
+  auto w_ref = MakeTensor(w_vals, {3 * C, C}, Device(), true);
+  auto gw_ref = MakeTensor(gw_vals, {B, T, C}, Device(), false);
+  auto qkv_ref = std::make_shared<autograd::Linear>()->Apply({x_ref, w_ref})[0];
+  auto ch_ref = qkv_ref->Split(std::vector<int64_t>{C, C, C}, 2);
+  auto q_ref = ch_ref[0]->Contiguous()->View({B, T, H, D})->Transpose(1, 2);
+  auto k_ref = ch_ref[1]->Contiguous()->View({B, T, H, D})->Transpose(1, 2);
+  auto v_ref = ch_ref[2]->Contiguous()->View({B, T, H, D})->Transpose(1, 2);
+  auto att_ref =
+      nn::function::Softmax(q_ref->Matmul(k_ref->Transpose(-2, -1)), -1);
+  auto y_ref = att_ref->Matmul(v_ref)->Transpose(1, 2)->Contiguous()->View(
+      {B, T, C});
+  auto loss_ref = (y_ref * gw_ref)->Sum(2, false)->Sum(1, false)->Sum(0, false);
+  loss_ref->Backward();
+
+  ExpectVecNear(y, ToHostVector(y_ref), 1e-4f);
+  ExpectVecNear(x->grad(), ToHostVector(x_ref->grad()), 1e-4f);
+  ExpectVecNear(w->grad(), ToHostVector(w_ref->grad()), 1e-4f);
+
+  // 4. Part B: Split -> Linear fused chunked backward (no-dgrad input leaf ->
+  // always profitable on accelerator).
+  auto x_ng = MakeTensor(x_vals, {B, T, C}, GetDevice(), false);
+  auto w_b = MakeTensor(w_vals, {3 * C, C}, GetDevice(), true);
+  auto qkv_b = std::make_shared<autograd::Linear>()->Apply({x_ng, w_b})[0];
+  auto ch_b = qkv_b->Split(std::vector<int64_t>{C, C, C}, 2);
+  auto l_b = (ch_b[0] * gw)->Sum(2, false)->Sum(1, false)->Sum(0, false) +
+             (ch_b[1] * gw * 2.0f)->Sum(2, false)->Sum(1, false)->Sum(0, false) +
+             (ch_b[2] * gw * -0.5f)->Sum(2, false)->Sum(1, false)->Sum(0, false);
+  l_b->Backward();
+
+  auto x_ng_ref = MakeTensor(x_vals, {B, T, C}, Device(), false);
+  auto w_b_ref = MakeTensor(w_vals, {3 * C, C}, Device(), true);
+  auto qkv_b_ref =
+      std::make_shared<autograd::Linear>()->Apply({x_ng_ref, w_b_ref})[0];
+  auto ch_b_ref = qkv_b_ref->Split(std::vector<int64_t>{C, C, C}, 2);
+  auto l_b_ref =
+      (ch_b_ref[0] * gw_ref)->Sum(2, false)->Sum(1, false)->Sum(0, false) +
+      (ch_b_ref[1] * gw_ref * 2.0f)->Sum(2, false)->Sum(1, false)->Sum(0, false) +
+      (ch_b_ref[2] * gw_ref * -0.5f)->Sum(2, false)->Sum(1, false)->Sum(0, false);
+  l_b_ref->Backward();
+  ExpectVecNear(w_b->grad(), ToHostVector(w_b_ref->grad()), 1e-4f);
+}
+
+TEST_P(TensorViewTest, AnalyticBlasRMSNormAutogradParity) {
+  const int64_t B = 2, T = 4, N = 64;
+  std::vector<float> x_vals(B * T * N);
+  std::vector<float> w_vals(N);
+  std::vector<float> g_vals(B * T * N);
+  for (size_t i = 0; i < x_vals.size(); ++i) {
+    x_vals[i] = static_cast<float>((static_cast<int>(i * 11) % 23) - 11) * 0.1f;
+    g_vals[i] = static_cast<float>((static_cast<int>(i * 7) % 19) - 9) * 0.1f;
+  }
+  for (size_t i = 0; i < w_vals.size(); ++i) {
+    w_vals[i] = 0.8f + static_cast<float>(i % 7) * 0.05f;
+  }
+
+  auto x = MakeTensor(x_vals, {B, T, N}, GetDevice(), true);
+  auto w = MakeTensor(w_vals, {N}, GetDevice(), true);
+  auto g = MakeTensor(g_vals, {B, T, N}, GetDevice(), false);
+  auto out = std::make_shared<autograd::RMSNorm>(1e-5f)->Apply({x, w})[0];
+  auto loss = (out * g)->Sum(2, false)->Sum(1, false)->Sum(0, false);
+  loss->Backward();
+
+  // Reference via explicit decomposed autograd graph on CPU.
+  auto x_ref = MakeTensor(x_vals, {B, T, N}, Device(), true);
+  auto w_ref = MakeTensor(w_vals, {N}, Device(), true);
+  auto g_ref = MakeTensor(g_vals, {B, T, N}, Device(), false);
+  auto norm_ref =
+      x_ref * nn::function::Rsqrt(
+                  nn::function::Mean(nn::function::Pow(x_ref, 2), -1, true) +
+                  1e-5f);
+  auto out_ref = norm_ref * w_ref;
+  auto loss_ref = (out_ref * g_ref)->Sum(2, false)->Sum(1, false)->Sum(0, false);
+  loss_ref->Backward();
+
+  ExpectVecNear(out, ToHostVector(out_ref), 1e-4f);
+  ExpectVecNear(x->grad(), ToHostVector(x_ref->grad()), 1e-4f);
+  ExpectVecNear(w->grad(), ToHostVector(w_ref->grad()), 1e-4f);
+}
+
+TEST_P(TensorViewTest, CompactPermutationOpsGemmPlanCacheAndFeedbackV2) {
+  std::vector<float> a_vals(24), b_vals(24);
+  for (size_t i = 0; i < 24; ++i) {
+    a_vals[i] = static_cast<float>(static_cast<int>(i) - 10) * 0.15f;
+    b_vals[i] = static_cast<float>(static_cast<int>(i % 7) - 3) * 0.2f;
+  }
+  auto a = MakeTensor(a_vals, {2, 3, 4}, GetDevice(), false);
+  auto b = MakeTensor(b_vals, {2, 3, 4}, GetDevice(), false);
+  auto a_t = a->Transpose(0, 1);  // [3, 2, 4] compact permutation, inner stride 1
+  auto b_t = b->Transpose(0, 1);
+  EXPECT_TRUE(a_t->Impl()->IsCompactPermutation());
+  EXPECT_TRUE(a_t->Impl()->IsInnerContiguousCompactPermutation(-1));
+  EXPECT_FALSE(a_t->Impl()->IsInnerContiguousCompactPermutation(0));
+
+  FeedbackManager::Instance().Reset();
+  auto neg_t = -a_t;
+  auto scaled_t = a_t * 2.5f;
+  auto sum_bin_t = a_t + b_t;
+  auto sm_t = nn::function::Softmax(a_t, -1);
+  auto mean_t = nn::function::Mean(a_t, -1, false);
+  auto sum_t = a_t->Sum(-1, true);
+  // All compact-permutation ops must run with zero contiguous fallbacks!
+  EXPECT_EQ(FeedbackManager::Instance().GetFallbackCount(), 0u);
+  if (GetDevice().type() == Device::DeviceType::kPrivateUse1) {
+    EXPECT_EQ(neg_t->Strides(), a_t->Strides());
+    EXPECT_EQ(scaled_t->Strides(), a_t->Strides());
+    EXPECT_EQ(sum_bin_t->Strides(), a_t->Strides());
+    EXPECT_EQ(sm_t->Strides(), a_t->Strides());
+  }
+
+  auto a_ref = MakeTensor(a_vals, {2, 3, 4}, Device(), false)->Transpose(0, 1)->Contiguous();
+  auto b_ref = MakeTensor(b_vals, {2, 3, 4}, Device(), false)->Transpose(0, 1)->Contiguous();
+  ExpectVecNear(neg_t, ToHostVector(-a_ref), 1e-5f);
+  ExpectVecNear(scaled_t, ToHostVector(a_ref * 2.5f), 1e-5f);
+  ExpectVecNear(sum_bin_t, ToHostVector(a_ref + b_ref), 1e-5f);
+  ExpectVecNear(sm_t, ToHostVector(nn::function::Softmax(a_ref, -1)), 1e-5f);
+  ExpectVecNear(mean_t, ToHostVector(nn::function::Mean(a_ref, -1, false)), 1e-5f);
+  ExpectVecNear(sum_t, ToHostVector(a_ref->Sum(-1, true)), 1e-5f);
+
+  // Verify GEMM plan cache & general PlanMatmulExecution.
+  core::ClearGemmPlanCache();
+  auto q = MakeTensor(std::vector<float>(2 * 4 * 2 * 4, 0.1f), {2, 4, 2, 4},
+                      GetDevice(), false)
+               ->Transpose(1, 2);
+  auto k = MakeTensor(std::vector<float>(2 * 4 * 2 * 4, 0.1f), {2, 4, 2, 4},
+                      GetDevice(), false)
+               ->Transpose(1, 2)
+               ->Transpose(-2, -1);
+  const auto out_dims = std::vector<int64_t>{2, 2, 4, 4};
+  const auto out_strides = TensorImpl::ComputeContiguousStrides(out_dims);
+  auto dec1 = core::PlanMatmulExecution(*q, *k, out_dims, out_strides,
+                                        DataType::kFLOAT32);
+  auto dec2 = core::PlanMatmulExecution(*q, *k, out_dims, out_strides,
+                                        DataType::kFLOAT32);
+  EXPECT_EQ(dec1.strategy, dec2.strategy);
+  EXPECT_GE(core::GetGemmPlanCacheStats().hits, 1u);
+
+  // Verify FeedbackManager v2 byte tracking and version-guarded materialization
+  // reuse cache (hit on repeat, invalidated on in-place mutation).
+  if (GetDevice().type() != Device::DeviceType::kCPU) {
+    FeedbackManager::Instance().Reset();
+    auto slice_view = a->Slice(2, 0, 2, 1);  // non-contiguous non-compact view
+    auto m1 = FeedbackManager::Instance().EnsureContiguous(
+        slice_view, "TestMatCache", "input",
+        FallbackReason::kBackendUnsupportedLayout, "first mat");
+    EXPECT_EQ(FeedbackManager::Instance().GetFallbackCount("TestMatCache"), 1u);
+    EXPECT_GT(FeedbackManager::Instance().GetTotalFallbackBytes(), 0u);
+    auto m2 = FeedbackManager::Instance().EnsureContiguous(
+        slice_view, "TestMatCache", "input",
+        FallbackReason::kBackendUnsupportedLayout, "second mat");
+    EXPECT_EQ(FeedbackManager::Instance().GetMaterializationCacheHits(), 1u);
+    EXPECT_EQ(m1->DataPtr(), m2->DataPtr());
+
+    // Mutate underlying storage -> version bumps -> cache must miss & refresh.
+    a->Fill(5.0f);
+    auto m3 = FeedbackManager::Instance().EnsureContiguous(
+        slice_view, "TestMatCache", "input",
+        FallbackReason::kBackendUnsupportedLayout, "post-mutation mat");
+    EXPECT_EQ(FeedbackManager::Instance().GetFallbackCount("TestMatCache"), 2u);
+    ExpectVecNear(m3, std::vector<float>(12, 5.0f), 1e-5f);
+  }
+}
+
 INFINI_TRAIN_REGISTER_TEST(TensorViewTest);

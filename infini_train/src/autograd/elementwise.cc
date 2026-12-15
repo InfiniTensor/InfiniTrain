@@ -171,10 +171,56 @@ DataType PromoteFloatDtype(DataType a, DataType b) {
   return a;
 }
 
+template <typename InvokeFn>
+std::shared_ptr<Tensor> DispatchCompactPermUnary(
+    const char *op_name, const std::shared_ptr<Tensor> &input,
+    InvokeFn &&invoke_fn) {
+  const auto device = input->GetDevice().type();
+  if (device == Device::DeviceType::kPrivateUse1 && !input->IsContiguous() &&
+      input->Impl()->IsCompactPermutation()) {
+    const int64_t numel = static_cast<int64_t>(input->NumElements());
+    auto flat_in = std::make_shared<Tensor>(
+        input->Storage(), input->StorageOffset(), std::vector<int64_t>{numel},
+        std::vector<int64_t>{1}, input->Dtype());
+    FeedbackManager::Instance().RecordNativeStride(
+        op_name, device, *input, "input",
+        "Layout-preserving compact-permutation unary execution");
+    auto flat_out = invoke_fn(flat_in);
+    return std::make_shared<Tensor>(flat_out->Storage(),
+                                    flat_out->StorageOffset(), input->Dims(),
+                                    input->Strides(), flat_out->Dtype());
+  }
+  return invoke_fn(PrepareElementwiseTensor(input, op_name, "input"));
+}
+
 std::shared_ptr<Tensor> DispatchCoalescedBinaryForward(
     const char *op_name, const std::shared_ptr<Tensor> &a,
     const std::shared_ptr<Tensor> &b) {
   const auto device = a->GetDevice().type();
+  // Layout-preserving compact-permutation fast path for layout-matched binary
+  // ops on PrivateUse1 (e.g., two transposed [B, H, T, D] views): operates
+  // directly on the compact 1D storage spans with zero copies and preserves
+  // (dims, strides).
+  if (device == Device::DeviceType::kPrivateUse1 &&
+      (!a->IsContiguous() || !b->IsContiguous()) && a->Dims() == b->Dims() &&
+      a->Strides() == b->Strides() && a->Impl()->IsCompactPermutation()) {
+    const int64_t numel = static_cast<int64_t>(a->NumElements());
+    auto flat_a = std::make_shared<Tensor>(a->Storage(), a->StorageOffset(),
+                                           std::vector<int64_t>{numel},
+                                           std::vector<int64_t>{1}, a->Dtype());
+    auto flat_b = std::make_shared<Tensor>(b->Storage(), b->StorageOffset(),
+                                           std::vector<int64_t>{numel},
+                                           std::vector<int64_t>{1}, b->Dtype());
+    FeedbackManager::Instance().RecordNativeStride(
+        op_name, device, *a, "a",
+        "Layout-preserving compact-permutation layout-matched binary");
+    auto flat_out = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+        {device, op_name}, flat_a, flat_b);
+    return std::make_shared<Tensor>(flat_out->Storage(),
+                                    flat_out->StorageOffset(), a->Dims(),
+                                    a->Strides(), flat_out->Dtype());
+  }
+
   auto pa = PrepareElementwiseTensor(a, op_name, "a");
   auto pb = PrepareElementwiseTensor(b, op_name, "b");
   if (device == Device::DeviceType::kPrivateUse1 && pa->IsContiguous() &&
@@ -291,33 +337,36 @@ std::vector<std::shared_ptr<Tensor>> Neg::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
   const auto &input = input_tensors[0];
-
   auto device = input->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "NegForward"},
-      PrepareElementwiseTensor(input, "NegForward", "input"))};
+  return {DispatchCompactPermUnary(
+      "NegForward", input, [&](const std::shared_ptr<Tensor> &t) {
+        return Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+            {device, "NegForward"}, t);
+      })};
 }
 
 std::vector<std::shared_ptr<Tensor>> Neg::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
   CHECK_EQ(grad_outputs.size(), 1);
   const auto &grad_output = grad_outputs[0];
-
   auto device = grad_output->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "NegBackward"},
-      PrepareElementwiseTensor(grad_output, "NegBackward", "grad_output"))};
+  return {DispatchCompactPermUnary(
+      "NegBackward", grad_output, [&](const std::shared_ptr<Tensor> &t) {
+        return Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+            {device, "NegBackward"}, t);
+      })};
 }
 
 std::vector<std::shared_ptr<Tensor>> Reciprocal::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
   const auto &input = input_tensors[0];
-
   auto device = input->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "ReciprocalForward"},
-      PrepareElementwiseTensor(input, "ReciprocalForward", "input"))};
+  return {DispatchCompactPermUnary(
+      "ReciprocalForward", input, [&](const std::shared_ptr<Tensor> &t) {
+        return Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+            {device, "ReciprocalForward"}, t);
+      })};
 }
 
 void Reciprocal::SetupContext(
@@ -347,11 +396,12 @@ std::vector<std::shared_ptr<Tensor>> Sin::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
   const auto &input = input_tensors[0];
-
   auto device = input->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "SinForward"},
-      PrepareElementwiseTensor(input, "SinForward", "input"))};
+  return {DispatchCompactPermUnary(
+      "SinForward", input, [&](const std::shared_ptr<Tensor> &t) {
+        return Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+            {device, "SinForward"}, t);
+      })};
 }
 
 void Sin::SetupContext(
@@ -380,11 +430,12 @@ std::vector<std::shared_ptr<Tensor>> Cos::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
   const auto &input = input_tensors[0];
-
   auto device = input->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "CosForward"},
-      PrepareElementwiseTensor(input, "CosForward", "input"))};
+  return {DispatchCompactPermUnary(
+      "CosForward", input, [&](const std::shared_ptr<Tensor> &t) {
+        return Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+            {device, "CosForward"}, t);
+      })};
 }
 
 void Cos::SetupContext(
@@ -413,11 +464,12 @@ std::vector<std::shared_ptr<Tensor>> Tanh::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
   const auto &input = input_tensors[0];
-
   auto device = input->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "TanhForward"},
-      PrepareElementwiseTensor(input, "TanhForward", "input"))};
+  return {DispatchCompactPermUnary(
+      "TanhForward", input, [&](const std::shared_ptr<Tensor> &t) {
+        return Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+            {device, "TanhForward"}, t);
+      })};
 }
 
 void Tanh::SetupContext(
@@ -831,23 +883,24 @@ std::vector<std::shared_ptr<Tensor>> AddScalar::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
   const auto &input = input_tensors[0];
-
   auto device = input->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "AddScalarForward"},
-      PrepareElementwiseTensor(input, "AddScalarForward", "input"), scalar_)};
+  return {DispatchCompactPermUnary(
+      "AddScalarForward", input, [&](const std::shared_ptr<Tensor> &t) {
+        return Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+            {device, "AddScalarForward"}, t, scalar_);
+      })};
 }
 
 std::vector<std::shared_ptr<Tensor>> AddScalar::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
   CHECK_EQ(grad_outputs.size(), 1);
   const auto &grad_output = grad_outputs[0];
-
   auto device = grad_output->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "AddScalarBackward"},
-      PrepareElementwiseTensor(grad_output, "AddScalarBackward",
-                               "grad_output"))};
+  return {DispatchCompactPermUnary(
+      "AddScalarBackward", grad_output, [&](const std::shared_ptr<Tensor> &t) {
+        return Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+            {device, "AddScalarBackward"}, t);
+      })};
 }
 
 std::vector<std::shared_ptr<Tensor>> Sub::Forward(
@@ -1023,23 +1076,24 @@ std::vector<std::shared_ptr<Tensor>> MulScalar::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
   const auto &input = input_tensors[0];
-
   auto device = input->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "MulScalarForward"},
-      PrepareElementwiseTensor(input, "MulScalarForward", "input"), scalar_)};
+  return {DispatchCompactPermUnary(
+      "MulScalarForward", input, [&](const std::shared_ptr<Tensor> &t) {
+        return Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+            {device, "MulScalarForward"}, t, scalar_);
+      })};
 }
 
 std::vector<std::shared_ptr<Tensor>> MulScalar::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
   CHECK_EQ(grad_outputs.size(), 1);
   const auto &grad_output = grad_outputs[0];
-
   auto device = grad_output->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "MulScalarBackward"},
-      PrepareElementwiseTensor(grad_output, "MulScalarBackward", "grad_output"),
-      scalar_)};
+  return {DispatchCompactPermUnary(
+      "MulScalarBackward", grad_output, [&](const std::shared_ptr<Tensor> &t) {
+        return Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+            {device, "MulScalarBackward"}, t, scalar_);
+      })};
 }
 
 std::vector<std::shared_ptr<Tensor>> Div::Forward(

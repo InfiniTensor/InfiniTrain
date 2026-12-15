@@ -1,5 +1,6 @@
 #include "infini_train/include/tensor_impl.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -114,6 +115,68 @@ bool TensorImpl::HasBroadcastStride() const {
     }
   }
   return false;
+}
+
+bool TensorImpl::IsCompactPermutation() const {
+  return num_elements_ > 0 && storage_offset_ >= 0 &&
+         ComputeCompactPermutation(sizes_, strides_);
+}
+
+bool TensorImpl::IsInnerContiguousCompactPermutation(int64_t dim) const {
+  const int64_t ndim = static_cast<int64_t>(sizes_.size());
+  if (ndim == 0 || num_elements_ <= 0 || storage_offset_ < 0) {
+    return false;
+  }
+  const int64_t actual_dim = dim < 0 ? dim + ndim : dim;
+  if (actual_dim < 0 || actual_dim >= ndim) {
+    return false;
+  }
+  if (sizes_[actual_dim] > 1 && strides_[actual_dim] != 1) {
+    return false;
+  }
+  if (!ComputeCompactPermutation(sizes_, strides_)) {
+    return false;
+  }
+  const int64_t k = sizes_[actual_dim];
+  for (int64_t i = 0; i < ndim; ++i) {
+    if (i == actual_dim || sizes_[i] <= 1) {
+      continue;
+    }
+    if (strides_[i] < k || (strides_[i] % k) != 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool TensorImpl::ComputeCompactPermutation(
+    const std::vector<int64_t> &sizes, const std::vector<int64_t> &strides) {
+  if (sizes.size() != strides.size()) {
+    return false;
+  }
+  std::vector<std::pair<int64_t, int64_t>> stride_size;
+  stride_size.reserve(sizes.size());
+  for (size_t i = 0; i < sizes.size(); ++i) {
+    if (sizes[i] == 0) {
+      return true;
+    }
+    if (sizes[i] == 1) {
+      continue;
+    }
+    if (strides[i] <= 0) {
+      return false;
+    }
+    stride_size.emplace_back(strides[i], sizes[i]);
+  }
+  std::sort(stride_size.begin(), stride_size.end());
+  int64_t expected = 1;
+  for (const auto &[st, sz] : stride_size) {
+    if (st != expected) {
+      return false;
+    }
+    expected *= sz;
+  }
+  return true;
 }
 
 std::vector<int64_t> TensorImpl::ComputeContiguousStrides(

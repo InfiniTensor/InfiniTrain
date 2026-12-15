@@ -46,10 +46,22 @@ struct GemmHardwareCostModel {
   double copy_bw_gbps = 51.0;
 
   static const GemmHardwareCostModel &Default();
+  // Optional live microbenchmark calibration on the target accelerator device
+  // (or triggered automatically when INFINITRAIN_GEMM_AUTOCALIBRATE=1).
+  static GemmHardwareCostModel CalibrateOnDevice(Device device);
 
   double EstimateCopyUs(int64_t bytes) const;
   double EstimateMultiBatchOverheadUs(int64_t num_calls) const;
 };
+
+struct GemmPlanCacheStats {
+  uint64_t hits = 0;
+  uint64_t misses = 0;
+  size_t cached_entries = 0;
+};
+
+GemmPlanCacheStats GetGemmPlanCacheStats();
+void ClearGemmPlanCache();
 
 enum class GemmExecutionStrategy : uint8_t {
   kSingleBatchedGemm = 0,
@@ -125,6 +137,16 @@ bool ShouldUseDirectStridedAttention(int64_t batch_size, int64_t num_kv_heads,
                                      int64_t n_rep, int64_t seq_q,
                                      int64_t seq_k, int64_t head_dim,
                                      DataType dtype);
+
+/**
+ * General cost-aware Matmul / BMM execution planner: evaluates direct single-
+ * batched GEMM, multi-batch strided GEMM, and selective materialization using
+ * the hardware-calibrated cost model and bounded execution plan cache.
+ */
+GemmPlanDecision PlanMatmulExecution(const Tensor &left, const Tensor &right,
+                                     const std::vector<int64_t> &out_dims,
+                                     const std::vector<int64_t> &out_strides,
+                                     DataType output_dtype);
 
 /**
  * Adaptive cost-model query: returns true when writing GEMM output directly

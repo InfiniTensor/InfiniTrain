@@ -21,6 +21,8 @@ enum class StrideSupportStatus : int8_t {
   kGemmTransposedOrStrided = 2,
   kFallbackContiguous = 3,
   kLegacyKernelFallback = 4,
+  kMaterializationCacheHit = 5,
+  kPlannerDecision = 6,
 };
 
 enum class FallbackReason : int8_t {
@@ -47,6 +49,8 @@ struct FeedbackEvent {
   std::vector<int64_t> strides;
   int64_t storage_offset = 0;
   bool is_contiguous = true;
+  uint64_t storage_id = 0;
+  uint64_t num_bytes = 0;
   std::string detail;
 };
 
@@ -57,6 +61,8 @@ struct FeedbackAggregateEntry {
   FallbackReason reason = FallbackReason::kNone;
   std::string tensor_role;
   uint64_t count = 0;
+  uint64_t total_bytes = 0;
+  uint64_t unique_storage_count = 0;
   std::vector<int64_t> sample_dims;
   std::vector<int64_t> sample_strides;
   int64_t sample_offset = 0;
@@ -99,6 +105,11 @@ class FeedbackManager {
                           const std::string &tensor_role = "input",
                           const std::string &detail = "");
 
+  void RecordPlannerDecision(const std::string &op_name,
+                             Device::DeviceType device_type,
+                             const std::string &decision_role,
+                             uint64_t num_bytes, const std::string &detail);
+
   std::shared_ptr<Tensor> EnsureContiguous(
       const std::shared_ptr<Tensor> &tensor, const std::string &op_name,
       const std::string &tensor_role, FallbackReason reason,
@@ -108,6 +119,9 @@ class FeedbackManager {
   uint64_t GetFallbackCount(const std::string &op_name = "") const;
   uint64_t GetStatusCount(StrideSupportStatus status,
                           const std::string &op_name = "") const;
+  uint64_t GetTotalFallbackBytes() const;
+  uint64_t GetMaterializationCacheHits() const;
+  void ClearMaterializationCache();
 
   std::string FormatReport() const;
   void Report(std::ostream &os) const;
@@ -132,7 +146,11 @@ class FeedbackManager {
   bool verbose_logging_ = false;
   bool force_legacy_fallback_ = false;
   std::unordered_set<std::string> forced_legacy_ops_;
-  std::map<Key, FeedbackAggregateEntry> aggregates_;
+  struct AggregateRecord {
+    FeedbackAggregateEntry entry;
+    std::unordered_set<uint64_t> seen_storages;
+  };
+  std::map<Key, AggregateRecord> aggregates_;
 };
 
 }  // namespace infini_train

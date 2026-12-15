@@ -461,49 +461,16 @@ Tensor Tensor::To(DataType dtype) {
     // span (no gaps, no broadcast). Elementwise Cast commutes with any pure
     // permutation, so we can cast the compact 1D storage span directly on
     // device and re-wrap the output with the original (dims, strides).
-    const auto &dims = Dims();
-    const auto &strides = Strides();
-    const int64_t numel = static_cast<int64_t>(NumElements());
-    if (numel > 0 && StorageOffset() >= 0 && !impl_->HasBroadcastStride()) {
-      std::vector<int64_t> eff_dims;
-      std::vector<int64_t> eff_strides;
-      bool valid = true;
-      for (size_t i = 0; i < dims.size(); ++i) {
-        if (dims[i] <= 1) {
-          continue;
-        }
-        if (strides[i] <= 0) {
-          valid = false;
-          break;
-        }
-        eff_dims.push_back(dims[i]);
-        eff_strides.push_back(strides[i]);
-      }
-      if (valid && !eff_dims.empty()) {
-        std::vector<size_t> order(eff_dims.size());
-        std::iota(order.begin(), order.end(), 0);
-        std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-          return eff_strides[a] > eff_strides[b];
-        });
-        bool is_compact_perm = (eff_strides[order.back()] == 1);
-        for (size_t i = order.size() - 1; is_compact_perm && i > 0; --i) {
-          if (eff_strides[order[i - 1]] !=
-              eff_dims[order[i]] * eff_strides[order[i]]) {
-            is_compact_perm = false;
-          }
-        }
-        if (is_compact_perm) {
-          preserve_perm_layout = true;
-          input_for_cast = std::make_shared<Tensor>(
-              Storage(), StorageOffset(), std::vector<int64_t>{numel},
-              std::vector<int64_t>{1}, Dtype());
-          FeedbackManager::Instance().RecordNativeStride(
-              "Cast", device.type(), *this, "input",
-              "Layout-preserving compact-permutation Cast");
-        }
-      }
-    }
-    if (!preserve_perm_layout) {
+    if (impl_->IsCompactPermutation()) {
+      const int64_t numel = static_cast<int64_t>(NumElements());
+      preserve_perm_layout = true;
+      input_for_cast = std::make_shared<Tensor>(
+          Storage(), StorageOffset(), std::vector<int64_t>{numel},
+          std::vector<int64_t>{1}, Dtype());
+      FeedbackManager::Instance().RecordNativeStride(
+          "Cast", device.type(), *this, "input",
+          "Layout-preserving compact-permutation Cast");
+    } else {
       input_for_cast = FeedbackManager::Instance().EnsureContiguous(
           input_for_cast, "Cast", "input",
           FallbackReason::kBackendUnsupportedLayout,
