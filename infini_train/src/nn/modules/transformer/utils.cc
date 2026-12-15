@@ -2,7 +2,9 @@
 
 #include <cmath>
 #include <limits>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <ostream>
 #include <tuple>
 #include <utility>
@@ -10,6 +12,7 @@
 
 #include "glog/logging.h"
 
+#include "infini_train/include/autograd/grad_mode.h"
 #include "infini_train/include/autograd/matmul.h"
 #include "infini_train/include/core/gemm_stride_helper.h"
 #include "infini_train/include/datatype.h"
@@ -52,14 +55,67 @@ ApplyRotaryEmbedding(const std::shared_ptr<Tensor> &xq,
   const int64_t T = x_shape[1];
   const int64_t D = x_shape[3];
 
-  std::vector<int64_t> target_shape = {1, T, 1, D / 2, 2};
-  auto cos_sin = freqs_cis->View(target_shape);  // -> (1, T, 1, D/2, 2)
+  // Cache contiguous head-broadcast cos/sin tables [1, T, H, D/2] keyed by
+  // (freqs_cis storage, offset, T, H, D, dtype, device). Eliminates per-layer
+  // SliceForward + Cast calls AND enables 4D->2D broadcast coalescing in
+  // MulForward/Backward.
+  auto get_cached_trig = [&](int64_t num_heads, DataType target_dtype) {
+    struct TrigKey {
+      uint64_t storage_id;
+      int64_t storage_offset;
+      int64_t t;
+      int64_t h;
+      int64_t d;
+      int dtype;
+      int dev_type;
+      int dev_idx;
+      bool operator<(const TrigKey &o) const {
+        return std::tie(storage_id, storage_offset, t, h, d, dtype, dev_type,
+                        dev_idx) <
+               std::tie(o.storage_id, o.storage_offset, o.t, o.h, o.d, o.dtype,
+                        o.dev_type, o.dev_idx);
+      }
+    };
+    static auto *mu = new std::mutex();
+    static auto *cache = new std::map<
+        TrigKey, std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>>();
 
-  auto prepare_trig = [](const std::shared_ptr<Tensor> &t) {
-    return t->IsContiguous() ? t : t->Contiguous();
+    const Device dev = xq->GetDevice();
+    const TrigKey key{freqs_cis->Storage()->UniqueId(),
+                      freqs_cis->StorageOffset(),
+                      T,
+                      num_heads,
+                      D,
+                      static_cast<int>(target_dtype),
+                      static_cast<int>(dev.type()),
+                      dev.index()};
+    {
+      std::lock_guard<std::mutex> lock(*mu);
+      auto it = cache->find(key);
+      if (it != cache->end()) {
+        return it->second;
+      }
+    }
+
+    autograd::NoGradGuard no_grad;
+    std::vector<int64_t> target_shape = {1, T, 1, D / 2, 2};
+    auto cos_sin = freqs_cis->View(target_shape);
+    auto prep = [&](const std::shared_ptr<Tensor> &raw) {
+      auto t = raw->IsContiguous() ? raw : raw->Contiguous();
+      if (t->Dtype() != target_dtype) {
+        t = std::make_shared<Tensor>(t->To(target_dtype));
+      }
+      if (num_heads > 1 && dev.type() == Device::DeviceType::kPrivateUse1) {
+        t = t->RepeatInterleave(num_heads, 2);
+      }
+      return t;
+    };
+    auto c = prep(cos_sin->Slice(-1, 0, 1, 1)->Squeeze(-1));
+    auto s = prep(cos_sin->Slice(-1, 1, 2, 1)->Squeeze(-1));
+    std::lock_guard<std::mutex> lock(*mu);
+    auto [it, _] = cache->emplace(key, std::make_pair(c, s));
+    return it->second;
   };
-  auto cos = prepare_trig(cos_sin->Slice(-1, 0, 1, 1)->Squeeze(-1));
-  auto sin = prepare_trig(cos_sin->Slice(-1, 1, 2, 1)->Squeeze(-1));
 
   auto slice_pair = [rotary_interleaved](const std::shared_ptr<Tensor> &x) {
     const auto dim = x->Dims().back();
@@ -85,12 +141,7 @@ ApplyRotaryEmbedding(const std::shared_ptr<Tensor> &xq,
   };
 
   auto rotate = [&](const std::shared_ptr<Tensor> &x) {
-    auto c = cos->Dtype() == x->Dtype()
-                 ? cos
-                 : std::make_shared<Tensor>(cos->To(x->Dtype()));
-    auto s = sin->Dtype() == x->Dtype()
-                 ? sin
-                 : std::make_shared<Tensor>(sin->To(x->Dtype()));
+    auto [c, s] = get_cached_trig(x->Dims()[2], x->Dtype());
     auto [left, right] = slice_pair(x);
     auto rotated_left = left * c - right * s;
     auto rotated_right = left * s + right * c;

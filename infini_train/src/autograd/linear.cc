@@ -279,14 +279,27 @@ std::vector<std::shared_ptr<Tensor>> Linear::Backward(
   std::shared_ptr<Tensor> grad_weight = nullptr;
   std::shared_ptr<Tensor> grad_bias = nullptr;
 
+  // Promote grad_output once when both dgrad and wgrad share the same
+  // compute dtype (e.g., FP32 grad_output with BF16 weight/input under
+  // autocast), eliminating duplicate full-tensor FP32->BF16 casts.
+  std::shared_ptr<Tensor> grad_output_for_gemm = grad_output;
+  if (need_grad_input && need_grad_weight && weight && input &&
+      weight->Dtype() == input->Dtype() &&
+      grad_output->Dtype() != weight->Dtype() &&
+      grad_output->GetDevice().type() != Device::DeviceType::kCPU) {
+    grad_output_for_gemm =
+        std::make_shared<Tensor>(grad_output->To(weight->Dtype()));
+  }
+
   if (need_grad_input) {
-    grad_input =
-        linear::BackwardInput(weight, grad_output, /*transpose=*/true,
-                              in_features_, out_features_, input_dims_);
+    grad_input = linear::BackwardInput(weight, grad_output_for_gemm,
+                                       /*transpose=*/true, in_features_,
+                                       out_features_, input_dims_);
   }
   if (need_grad_weight) {
-    grad_weight = linear::BackwardWeight(input, grad_output, /*transpose=*/true,
-                                         in_features_, out_features_);
+    grad_weight = linear::BackwardWeight(input, grad_output_for_gemm,
+                                         /*transpose=*/true, in_features_,
+                                         out_features_);
   }
   if (need_grad_bias) {
     grad_bias = linear::BackwardBias(grad_output, out_features_);

@@ -1,15 +1,25 @@
 #include "infini_train/include/autograd/elementwise.h"
 
+#include <algorithm>
 #include <cstddef>
+#include <cstdint>
+#include <map>
+#include <mutex>
 #include <ostream>
+#include <tuple>
 #include <utility>
+#include <vector>
 
 #include "glog/logging.h"
 
+#include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/feedback.h"
 #include "infini_train/include/tensor.h"
+#include "infini_train/include/tensor_impl.h"
+
+#include "infini_train/src/kernels/common/gemm.h"
 
 namespace infini_train::autograd {
 
@@ -55,6 +65,132 @@ GradSkipFlags ComputeGradSkipFlags(const std::vector<bool> &needs) {
   return {.skip_a = !need_a && need_b, .skip_b = !need_b && need_a};
 }
 
+std::shared_ptr<Tensor> AliasContiguousShape(
+    const std::shared_ptr<Tensor> &t, const std::vector<int64_t> &dims) {
+  if (t->Dims() == dims) {
+    return t;
+  }
+  return std::make_shared<Tensor>(t->Storage(), t->StorageOffset(), dims,
+                                  TensorImpl::ComputeContiguousStrides(dims),
+                                  t->Dtype());
+}
+
+struct CoalescedBroadcastShapes {
+  bool coalesced = false;
+  std::vector<int64_t> a_dims;
+  std::vector<int64_t> b_dims;
+};
+
+// Collapses adjacent non-broadcast and adjacent broadcast dimensions for
+// contiguous one-way broadcast operands (b -> a). Reduces CalcOffset integer
+// division rank in broadcast kernels (e.g., 4D->2D, 3D->2D) with zero copies.
+CoalescedBroadcastShapes TryCoalesceOneWayBroadcast(
+    const std::vector<int64_t> &a_dims, const std::vector<int64_t> &b_dims) {
+  CoalescedBroadcastShapes res;
+  if (a_dims.empty() || b_dims.empty() || b_dims.size() > a_dims.size()) {
+    return res;
+  }
+  const size_t ndim = a_dims.size();
+  std::vector<int64_t> b_pad(ndim, 1);
+  std::copy_backward(b_dims.begin(), b_dims.end(), b_pad.end());
+
+  std::vector<int64_t> ca;
+  std::vector<int64_t> cb;
+  ca.reserve(ndim);
+  cb.reserve(ndim);
+  for (size_t i = 0; i < ndim; ++i) {
+    const int64_t da = a_dims[i];
+    const int64_t db = b_pad[i];
+    if (da <= 0 || db <= 0 || (db != 1 && db != da)) {
+      return res;
+    }
+    if (da == 1) {
+      continue;
+    }
+    const bool is_bcast = (db == 1);
+    if (!ca.empty() && ((cb.back() == 1) == is_bcast)) {
+      ca.back() *= da;
+      cb.back() *= db;
+    } else {
+      ca.push_back(da);
+      cb.push_back(db);
+    }
+  }
+  if (ca.empty()) {
+    ca.push_back(1);
+    cb.push_back(1);
+  }
+  if (ca.size() < ndim || cb.size() < b_dims.size()) {
+    res.coalesced = true;
+    res.a_dims = std::move(ca);
+    res.b_dims = std::move(cb);
+  }
+  return res;
+}
+
+std::shared_ptr<Tensor> GetCachedOnesVector(int64_t len, DataType dtype,
+                                            Device device) {
+  struct Key {
+    int64_t len;
+    int dtype;
+    int dev_type;
+    int dev_idx;
+    bool operator<(const Key &o) const {
+      return std::tie(len, dtype, dev_type, dev_idx) <
+             std::tie(o.len, o.dtype, o.dev_type, o.dev_idx);
+    }
+  };
+  // Heap-allocated cache avoids static destruction order races with backend
+  // runtime teardown.
+  static auto *mu = new std::mutex();
+  static auto *cache = new std::map<Key, std::shared_ptr<Tensor>>();
+  const Key key{len, static_cast<int>(dtype),
+                static_cast<int>(device.type()), device.index()};
+  std::lock_guard<std::mutex> lock(*mu);
+  auto it = cache->find(key);
+  if (it != cache->end()) {
+    return it->second;
+  }
+  auto ones = std::make_shared<Tensor>(std::vector<int64_t>{len, 1}, dtype,
+                                       device);
+  ones->Fill(1.0);
+  cache->emplace(key, ones);
+  return ones;
+}
+
+DataType PromoteFloatDtype(DataType a, DataType b) {
+  if (a == b) {
+    return a;
+  }
+  if (a == DataType::kFLOAT64 || b == DataType::kFLOAT64) {
+    return DataType::kFLOAT64;
+  }
+  if (a == DataType::kFLOAT32 || b == DataType::kFLOAT32) {
+    return DataType::kFLOAT32;
+  }
+  return a;
+}
+
+std::shared_ptr<Tensor> DispatchCoalescedBinaryForward(
+    const char *op_name, const std::shared_ptr<Tensor> &a,
+    const std::shared_ptr<Tensor> &b) {
+  const auto device = a->GetDevice().type();
+  auto pa = PrepareElementwiseTensor(a, op_name, "a");
+  auto pb = PrepareElementwiseTensor(b, op_name, "b");
+  if (device == Device::DeviceType::kPrivateUse1 && pa->IsContiguous() &&
+      pb->IsContiguous() && pa->NumElements() >= pb->NumElements()) {
+    const auto coal = TryCoalesceOneWayBroadcast(pa->Dims(), pb->Dims());
+    if (coal.coalesced) {
+      auto out = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+          {device, op_name}, AliasContiguousShape(pa, coal.a_dims),
+          AliasContiguousShape(pb, coal.b_dims));
+      return AliasContiguousShape(out, pa->Dims());
+    }
+  }
+  return Dispatcher::Instance().Call<std::shared_ptr<Tensor>>({device, op_name},
+                                                              pa, pb);
+}
+
 std::shared_ptr<Tensor> ComputeSingleInputMulGrad(
     const std::shared_ptr<Tensor> &grad_output,
     const std::shared_ptr<Tensor> &other,
@@ -65,10 +201,8 @@ std::shared_ptr<Tensor> ComputeSingleInputMulGrad(
        other->Dtype() != grad_output->Dtype())
           ? std::make_shared<Tensor>(other->To(grad_output->Dtype()))
           : other;
-  auto grad = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "MulForward"},
-      PrepareElementwiseTensor(grad_output, "MulForward", "a"),
-      PrepareElementwiseTensor(other_aligned, "MulForward", "b"));
+  auto grad = DispatchCoalescedBinaryForward("MulForward", grad_output,
+                                             other_aligned);
   if (grad->Dims() != target_dims) {
     const int64_t out_rank = static_cast<int64_t>(grad->Dims().size());
     const int64_t target_rank = static_cast<int64_t>(target_dims.size());
@@ -85,7 +219,11 @@ std::shared_ptr<Tensor> ComputeSingleInputMulGrad(
       }
     }
   }
-  if (grad->Dtype() != target_dtype) {
+  // Preserve higher-precision FP32 gradients (avoid narrowing FP32->BF16 casts
+  // and precision loss in mixed-precision autograd backward); only promote if
+  // target_dtype is strictly wider.
+  if (grad->Dtype() != target_dtype &&
+      kDataTypeToSize.at(target_dtype) > kDataTypeToSize.at(grad->Dtype())) {
     grad = std::make_shared<Tensor>(grad->To(target_dtype));
   }
   return grad;
@@ -596,13 +734,8 @@ std::vector<std::shared_ptr<Tensor>> And::Backward(
 std::vector<std::shared_ptr<Tensor>> Add::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 2);
-  const auto &a = input_tensors[0];
-  const auto &b = input_tensors[1];
-
-  auto device = a->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "AddForward"}, PrepareElementwiseTensor(a, "AddForward", "a"),
-      PrepareElementwiseTensor(b, "AddForward", "b"))};
+  return {DispatchCoalescedBinaryForward("AddForward", input_tensors[0],
+                                         input_tensors[1])};
 }
 
 void Add::SetupContext(
@@ -662,13 +795,8 @@ std::vector<std::shared_ptr<Tensor>> AddScalar::Backward(
 std::vector<std::shared_ptr<Tensor>> Sub::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 2);
-  const auto &a = input_tensors[0];
-  const auto &b = input_tensors[1];
-
-  auto device = a->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "SubForward"}, PrepareElementwiseTensor(a, "SubForward", "a"),
-      PrepareElementwiseTensor(b, "SubForward", "b"))};
+  return {DispatchCoalescedBinaryForward("SubForward", input_tensors[0],
+                                         input_tensors[1])};
 }
 
 void Sub::SetupContext(
@@ -708,13 +836,8 @@ std::vector<std::shared_ptr<Tensor>> Sub::Backward(
 std::vector<std::shared_ptr<Tensor>> Mul::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 2);
-  const auto &a = input_tensors[0];
-  const auto &b = input_tensors[1];
-
-  auto device = a->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "MulForward"}, PrepareElementwiseTensor(a, "MulForward", "a"),
-      PrepareElementwiseTensor(b, "MulForward", "b"))};
+  return {DispatchCoalescedBinaryForward("MulForward", input_tensors[0],
+                                         input_tensors[1])};
 }
 
 void Mul::SetupContext(
@@ -750,14 +873,89 @@ std::vector<std::shared_ptr<Tensor>> Mul::Backward(
   }
 
   auto device = grad_output->GetDevice().type();
+  auto prep_g =
+      PrepareElementwiseTensor(grad_output, "MulBackward", "grad_output");
+  auto prep_a = PrepareElementwiseTensor(a, "MulBackward", "a");
+  auto prep_b = PrepareElementwiseTensor(b, "MulBackward", "b");
+
+  if (device == Device::DeviceType::kPrivateUse1 && prep_g->IsContiguous() &&
+      prep_a->IsContiguous() && prep_b->IsContiguous() &&
+      prep_g->Dims() == a_dims_ &&
+      prep_a->NumElements() >= prep_b->NumElements()) {
+    const auto coal = TryCoalesceOneWayBroadcast(a_dims_, b_dims_);
+    const auto &eff_a_dims = coal.coalesced ? coal.a_dims : a_dims_;
+    const auto &eff_b_dims = coal.coalesced ? coal.b_dims : b_dims_;
+
+    // Fast path for trailing-broadcast MulBackward ([M, N] * [M, 1], e.g.
+    // RMSNorm x * rsqrt): avoids high-contention global atomics by computing
+    // grad_a = g * b and grad_b = (g * a) @ ones via BLAS GEMM.
+    if (eff_a_dims.size() == 2 && eff_b_dims.size() == 2 &&
+        eff_b_dims[0] == eff_a_dims[0] && eff_b_dims[1] == 1 &&
+        eff_a_dims[1] >= 64 &&
+        Dispatcher::Instance().HasKernel({device, "Gemm"})) {
+      const DataType compute_dtype =
+          PromoteFloatDtype(prep_a->Dtype(), prep_b->Dtype());
+      if (compute_dtype == DataType::kFLOAT32 ||
+          compute_dtype == DataType::kBFLOAT16) {
+        auto promote = [&](const std::shared_ptr<Tensor> &t) {
+          return t->Dtype() == compute_dtype
+                     ? t
+                     : std::make_shared<Tensor>(t->To(compute_dtype));
+        };
+        auto g_2d = AliasContiguousShape(promote(prep_g), eff_a_dims);
+        auto a_2d = AliasContiguousShape(promote(prep_a), eff_a_dims);
+        auto b_2d = AliasContiguousShape(promote(prep_b), eff_b_dims);
+        auto grad_a_2d = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+            {device, "MulForward"}, g_2d, b_2d);
+        auto prod_2d = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+            {device, "MulForward"}, g_2d, a_2d);
+        const int64_t M = eff_a_dims[0];
+        const int64_t N = eff_a_dims[1];
+        const Device dev = grad_output->GetDevice();
+        auto ones_n = GetCachedOnesVector(N, compute_dtype, dev);
+        auto grad_b = std::make_shared<Tensor>(b_dims_, compute_dtype, dev);
+        Dispatcher::Instance().Call<void>(
+            {device, "Gemm"}, dev,
+            kernels::GemmParams{
+                .trans_a = kernels::GemmTranspose::kNoTranspose,
+                .trans_b = kernels::GemmTranspose::kNoTranspose,
+                .m = 1,
+                .n = static_cast<int>(M),
+                .k = static_cast<int>(N),
+                .A = ones_n->DataPtr(),
+                .lda = 1,
+                .B = prod_2d->DataPtr(),
+                .ldb = static_cast<int>(N),
+                .C = grad_b->DataPtr(),
+                .ldc = 1,
+                .alpha = 1.0f,
+                .beta = 0.0f,
+                .batch_count = 1,
+                .input_dtype = compute_dtype,
+                .output_dtype = compute_dtype,
+            });
+        return {AliasContiguousShape(grad_a_2d, a_dims_), grad_b};
+      }
+    }
+
+    if (coal.coalesced) {
+      auto [grad_a, grad_b] =
+          Dispatcher::Instance()
+              .Call<std::pair<std::shared_ptr<Tensor>,
+                              std::shared_ptr<Tensor>>>(
+                  {device, "MulBackward"},
+                  AliasContiguousShape(prep_g, coal.a_dims),
+                  AliasContiguousShape(prep_a, coal.a_dims),
+                  AliasContiguousShape(prep_b, coal.b_dims));
+      return {AliasContiguousShape(grad_a, a_dims_),
+              AliasContiguousShape(grad_b, b_dims_)};
+    }
+  }
+
   auto [grad_a, grad_b] =
       Dispatcher::Instance()
           .Call<std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>>(
-              {device, "MulBackward"},
-              PrepareElementwiseTensor(grad_output, "MulBackward",
-                                       "grad_output"),
-              PrepareElementwiseTensor(a, "MulBackward", "a"),
-              PrepareElementwiseTensor(b, "MulBackward", "b"));
+              {device, "MulBackward"}, prep_g, prep_a, prep_b);
   return {grad_a, grad_b};
 }
 
