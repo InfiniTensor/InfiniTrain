@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "infini_train/include/autograd/function.h"
+#include "infini_train/include/datatype.h"
 
 namespace infini_train {
 class Tensor;
@@ -374,6 +375,12 @@ class Mul : public Function {
       const std::vector<std::shared_ptr<Tensor>> &output_tensors) override;
   std::vector<std::shared_ptr<Tensor>> Backward(
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
+
+ private:
+  std::vector<int64_t> a_dims_;
+  std::vector<int64_t> b_dims_;
+  DataType a_dtype_ = DataType::kFLOAT32;
+  DataType b_dtype_ = DataType::kFLOAT32;
 };
 
 class MulScalar : public Function {

@@ -53,12 +53,11 @@ ApplyRotaryEmbedding(const std::shared_ptr<Tensor> &xq,
   std::vector<int64_t> target_shape = {1, T, 1, D / 2, 2};
   auto cos_sin = freqs_cis->View(target_shape);  // -> (1, T, 1, D/2, 2)
 
-  auto cos = cos_sin->Slice(-1, 0, 1, 1)
-                 ->Squeeze(-1)
-                 ->Contiguous();  // (1, T, 1, D/2)
-  auto sin = cos_sin->Slice(-1, 1, 2, 1)
-                 ->Squeeze(-1)
-                 ->Contiguous();  // (1, T, 1, D/2)
+  auto prepare_trig = [](const std::shared_ptr<Tensor> &t) {
+    return t->IsContiguous() ? t : t->Contiguous();
+  };
+  auto cos = prepare_trig(cos_sin->Slice(-1, 0, 1, 1)->Squeeze(-1));
+  auto sin = prepare_trig(cos_sin->Slice(-1, 1, 2, 1)->Squeeze(-1));
 
   auto slice_pair = [rotary_interleaved](const std::shared_ptr<Tensor> &x) {
     const auto dim = x->Dims().back();
@@ -84,9 +83,15 @@ ApplyRotaryEmbedding(const std::shared_ptr<Tensor> &xq,
   };
 
   auto rotate = [&](const std::shared_ptr<Tensor> &x) {
+    auto c = cos->Dtype() == x->Dtype()
+                 ? cos
+                 : std::make_shared<Tensor>(cos->To(x->Dtype()));
+    auto s = sin->Dtype() == x->Dtype()
+                 ? sin
+                 : std::make_shared<Tensor>(sin->To(x->Dtype()));
     auto [left, right] = slice_pair(x);
-    auto rotated_left = left * cos - right * sin;
-    auto rotated_right = left * sin + right * cos;
+    auto rotated_left = left * c - right * s;
+    auto rotated_right = left * s + right * c;
     if (rotary_interleaved) {
       return nn::function::Stack(
                  std::vector<std::shared_ptr<Tensor>>{rotated_left,
@@ -115,26 +120,62 @@ std::shared_ptr<Tensor> RepeatKVHeads(const std::shared_ptr<Tensor> &x,
       ->View({B, H * n_rep, T, D});
 }
 
+namespace {
+std::shared_ptr<Tensor> AlignMaskForFoldedGqa(
+    const std::shared_ptr<Tensor> &mask, int64_t num_kv_heads, int64_t n_rep) {
+  const auto &dims = mask->Dims();
+  if (dims.size() == 4) {
+    if (dims[1] == num_kv_heads * n_rep) {
+      return mask->View({dims[0], num_kv_heads, n_rep, dims[2], dims[3]});
+    }
+    if (dims[0] > 1) {
+      return mask->Unsqueeze(2);
+    }
+    return mask;
+  }
+  if (dims.size() == 3) {
+    return mask->Unsqueeze(1)->Unsqueeze(1);
+  }
+  return mask;
+}
+}  // namespace
+
 std::shared_ptr<Tensor> ScaledDotProductAttention(
     const std::shared_ptr<Tensor> &q, const std::shared_ptr<Tensor> &k,
     const std::shared_ptr<Tensor> &v, int64_t num_gqa_groups,
-    const std::shared_ptr<Tensor> &mask) {
+    const std::shared_ptr<Tensor> &mask, float mask_fill_value) {
+  const int64_t B = q->Dims()[0];
   const int64_t num_q_heads = q->Dims()[1];
+  const int64_t T_q = q->Dims()[2];
+  const int64_t D = q->Dims()[3];
+  const int64_t T_k = k->Dims()[2];
   CHECK_EQ(k->Dims()[1], num_gqa_groups);
   CHECK_EQ(v->Dims()[1], num_gqa_groups);
   CHECK_EQ(num_q_heads % num_gqa_groups, 0);
   const int64_t n_rep = num_q_heads / num_gqa_groups;
-  // TODO(zbl): Replace the materialized GQA repeat with a kernel that consumes
-  //            KV heads directly.
-  auto k_for_attn = RepeatKVHeads(k, n_rep);
-  auto v_for_attn = RepeatKVHeads(v, n_rep);
-  const float scale = static_cast<float>(
-      1.0 / std::sqrt(static_cast<double>(q->Dims().back())));
-  auto scores = q->Matmul(k_for_attn->Transpose(-2, -1)) * scale;
+  const bool use_gqa_fold = n_rep > 1;
+  // Fold GQA repeat groups into q's sequence dimension [B, KV, n_rep*T_q, D] so
+  // attention Matmuls consume KV heads directly without RepeatKVHeads copies.
+  auto q_attn = use_gqa_fold ? (q->IsContiguous() ? q : q->Contiguous())
+                                   ->View({B, num_gqa_groups, n_rep * T_q, D})
+                             : q;
+  const float scale =
+      static_cast<float>(1.0 / std::sqrt(static_cast<double>(D)));
+  auto scores = q_attn->Matmul(k->Transpose(-2, -1)) * scale;
+  if (use_gqa_fold) {
+    scores = scores->View({B, num_gqa_groups, n_rep, T_q, T_k});
+  }
   if (mask) {
-    scores = scores->MaskedFill(mask, std::numeric_limits<float>::lowest());
+    auto att_mask = use_gqa_fold
+                        ? AlignMaskForFoldedGqa(mask, num_gqa_groups, n_rep)
+                        : mask;
+    scores = scores->MaskedFill(att_mask, mask_fill_value);
   }
   auto probs = nn::function::Softmax(scores, -1);
-  return probs->Matmul(v_for_attn);
+  if (use_gqa_fold) {
+    probs = probs->View({B, num_gqa_groups, n_rep * T_q, T_k});
+  }
+  auto y = probs->Matmul(v);
+  return use_gqa_fold ? y->View({B, num_q_heads, T_q, D}) : y;
 }
 }  // namespace infini_train

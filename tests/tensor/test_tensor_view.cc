@@ -1,4 +1,6 @@
+#include <cmath>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <vector>
@@ -7,9 +9,12 @@
 
 #include "infini_train/include/autograd/linear.h"
 #include "infini_train/include/autograd/normalization.h"
+#include "infini_train/include/autograd/transform.h"
 #include "infini_train/include/core/gemm_stride_helper.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/feedback.h"
+#include "infini_train/include/nn/functional.h"
+#include "infini_train/include/nn/modules/transformer/utils.h"
 #include "infini_train/include/optimizer.h"
 #include "infini_train/include/tensor.h"
 
@@ -31,6 +36,9 @@ std::shared_ptr<Tensor> MakeTensor(const std::vector<float> &vals,
 
 std::vector<float> ToHostVector(const std::shared_ptr<Tensor> &tensor) {
   auto cpu = std::make_shared<Tensor>(tensor->Contiguous()->To(Device()));
+  if (cpu->Dtype() != DataType::kFLOAT32) {
+    cpu = std::make_shared<Tensor>(cpu->To(DataType::kFLOAT32));
+  }
   const float *ptr = static_cast<const float *>(cpu->DataPtr());
   return std::vector<float>(ptr, ptr + cpu->NumElements());
 }
@@ -132,9 +140,8 @@ TEST_P(TensorViewTest, ZeroCopyViewsNarrowChunkSplitExpandAndErrors) {
   auto reshaped = tr->Reshape({2, 12});
   EXPECT_FALSE(base->IsSameStorage(*reshaped));
   EXPECT_TRUE(reshaped->IsContiguous());
-  ExpectVecNear(reshaped,
-                {0, 4, 8, 1, 5, 9, 2, 6, 10, 3, 7, 11,
-                 12, 16, 20, 13, 17, 21, 14, 18, 22, 15, 19, 23});
+  ExpectVecNear(reshaped, {0,  4,  8,  1,  5,  9,  2,  6,  10, 3,  7,  11,
+                           12, 16, 20, 13, 17, 21, 14, 18, 22, 15, 19, 23});
 
   // Expand produces zero-stride broadcast view sharing storage.
   auto small = MakeTensor({1.0f, 2.0f, 3.0f}, {1, 3}, GetDevice());
@@ -164,9 +171,9 @@ TEST_P(TensorViewTest, StridedElementwiseReductionCastAndLayerNormAutograd) {
   auto slice_a = base_a->Slice(1, 1, 3);  // [[2, 3], [6, 7]]
   auto tr_b = base_b->Transpose(0, 1);    // [[1, 2], [3, 4]]
   auto neg_a = -slice_a;
-  auto prod = neg_a * tr_b;               // [[-2, -6], [-18, -28]]
-  auto reduced = prod->Sum(1, false);     // [-8, -46]
-  auto loss = reduced->Mean(0, false);    // -27
+  auto prod = neg_a * tr_b;             // [[-2, -6], [-18, -28]]
+  auto reduced = prod->Sum(1, false);   // [-8, -46]
+  auto loss = reduced->Mean(0, false);  // -27
   ExpectVecNear(loss, {-27.0f});
 
   loss->Backward();
@@ -192,19 +199,17 @@ TEST_P(TensorViewTest, StridedElementwiseReductionCastAndLayerNormAutograd) {
                 {2.0f, 3.0f, 6.0f, 7.0f}, 1e-2f);
 
   // LayerNorm on non-contiguous sliced 3D input and strided 1D weight/bias.
-  auto ln_raw = MakeTensor(
-      {1, 2, 3, 9, 4, 5, 6, 9, 7, 8, 9, 9, 10, 11, 12, 9},
-      {2, 2, 4}, GetDevice(), true);
+  auto ln_raw = MakeTensor({1, 2, 3, 9, 4, 5, 6, 9, 7, 8, 9, 9, 10, 11, 12, 9},
+                           {2, 2, 4}, GetDevice(), true);
   auto ln_in = ln_raw->Slice(2, 0, 3);  // [2, 2, 3], stride [8, 4, 1]
   auto wb_raw = MakeTensor({1.0f, 2.0f, 0.5f, 99.0f}, {4}, GetDevice(), true);
   auto ln_w = wb_raw->Slice(0, 0, 3);
-  auto ln_b = wb_raw->Slice(0, 1, 4);   // shifted storage_offset = 1
-  auto ln_out =
-      std::make_shared<autograd::LayerNorm>(1e-5f)
-          ->Apply({ln_in, ln_w, ln_b})[0]
-          ->Sum(2, false)
-          ->Mean(0, false)
-          ->Mean(0, false);
+  auto ln_b = wb_raw->Slice(0, 1, 4);  // shifted storage_offset = 1
+  auto ln_out = std::make_shared<autograd::LayerNorm>(1e-5f)
+                    ->Apply({ln_in, ln_w, ln_b})[0]
+                    ->Sum(2, false)
+                    ->Mean(0, false)
+                    ->Mean(0, false);
   // PyTorch reference: norm({1,2,3})=[-sqrt(3/2),0,sqrt(3/2)], weighted by
   // {1.0,2.0,0.5} -> -0.5*sqrt(3/2), plus sum(bias)=2+0.5+99=101.5.
   ExpectVecNear(ln_out, {101.5f - 0.6123724f}, 1e-3f);
@@ -218,7 +223,8 @@ TEST_P(TensorViewTest, StridedMatmulLinearAndGemmFastPath) {
   fb.Reset();
 
   // 1) Batched Matmul with transposed B: Q[2, 2, 3] @ K.T([2, 3, 2]) where
-  // K was [2, 2, 3] (contiguous) -> K->Transpose(1, 2) has uniform batch stride.
+  // K was [2, 2, 3] (contiguous) -> K->Transpose(1, 2) has uniform batch
+  // stride.
   auto q = MakeTensor({1, 2, 3, 4, 5, 6, 1, 0, -1, 2, 1, 0}, {2, 2, 3},
                       GetDevice(), true);
   auto k = MakeTensor({1, 0, 2, 0, 1, 1, 3, 1, 0, 1, 2, -1}, {2, 2, 3},
@@ -241,8 +247,8 @@ TEST_P(TensorViewTest, StridedMatmulLinearAndGemmFastPath) {
   }
 
   // 2) Batched Matmul with expanded batch dim ([1, 2, 2] -> [2, 2, 2]).
-  auto a_exp = MakeTensor({1, 2, 3, 4}, {1, 2, 2}, GetDevice(), true)
-                   ->Expand({2, 2, 2});
+  auto a_exp =
+      MakeTensor({1, 2, 3, 4}, {1, 2, 2}, GetDevice(), true)->Expand({2, 2, 2});
   auto b_batched = MakeTensor({1, 0, 0, 1, 2, 0, 0, 2}, {2, 2, 2}, GetDevice());
   auto out_b = a_exp->Matmul(b_batched);
   ExpectVecNear(out_b, {1, 2, 3, 4, 2, 4, 6, 8}, 1e-4f);
@@ -253,16 +259,16 @@ TEST_P(TensorViewTest, StridedMatmulLinearAndGemmFastPath) {
                           {2, 2, 4}, GetDevice(), true);
   auto x_slice = x_raw->Slice(2, 0, 2);  // [[1,2],[3,4]], [[0,1],[2,0]]
   auto w_base = MakeTensor({1, 0, 2, 1, 1, 0}, {2, 3}, GetDevice(), true);
-  auto w_t = w_base->Transpose(0, 1);    // [3, 2]
+  auto w_t = w_base->Transpose(0, 1);  // [3, 2]
   auto bias = MakeTensor({0.5f, -0.5f, 1.0f}, {3}, GetDevice(), true);
   auto lin_out =
       std::make_shared<autograd::Linear>()->Apply({x_slice, w_t, bias})[0];
   // x[0,0]=[1,2] * w_t^T (=w_base=[[1,0,2],[1,1,0]]):
   // -> [1*1+2*1+0.5=3.5, 1*0+2*1-0.5=1.5, 1*2+2*0+1=3.0]
-  ExpectVecNear(lin_out,
-                {3.5f, 1.5f, 3.0f, 7.5f, 3.5f, 7.0f,
-                 1.5f, 0.5f, 1.0f, 2.5f, -0.5f, 5.0f},
-                1e-4f);
+  ExpectVecNear(
+      lin_out,
+      {3.5f, 1.5f, 3.0f, 7.5f, 3.5f, 7.0f, 1.5f, 0.5f, 1.0f, 2.5f, -0.5f, 5.0f},
+      1e-4f);
   lin_out->Sum(2, false)->Sum(1, false)->Sum(0, false)->Backward();
   EXPECT_TRUE(x_raw->grad() != nullptr);
   EXPECT_TRUE(w_base->grad() != nullptr);
@@ -317,27 +323,297 @@ TEST_P(TensorViewTest, FeedbackFallbackAndLegacyToggle) {
   EXPECT_GT(fb.GetStatusCount(StrideSupportStatus::kMetadataZeroCopy, "Slice"),
             0U);
 
-  // Non-uniform batch stride after Permute({1, 0, 2, 3}) on 4D tensor
+  // Multi-batch-dim Permute({1, 0, 2, 3}) executes zero-copy via multi-batch
+  // strided GEMM on accelerator, while strided inner-dim Slice(3, 0, 4, 2)
   // triggers GEMM fallback.
   std::vector<float> vals4d(16, 1.0f);
-  auto perm = MakeTensor(vals4d, {2, 2, 2, 2}, GetDevice())
-                  ->Permute({1, 0, 2, 3});
+  auto perm =
+      MakeTensor(vals4d, {2, 2, 2, 2}, GetDevice())->Permute({1, 0, 2, 3});
   if (!GetDevice().IsCPU()) {
-    auto out = perm->Matmul(perm);
+    auto out_perm = perm->Matmul(perm);
+    EXPECT_GT(fb.GetStatusCount(StrideSupportStatus::kGemmTransposedOrStrided,
+                                "MatmulForward"),
+              0U);
+    EXPECT_EQ(out_perm->Dims(), (std::vector<int64_t>{2, 2, 2, 2}));
+
+    std::vector<float> vals_step(32, 1.0f);
+    auto strided_inner =
+        MakeTensor(vals_step, {2, 2, 2, 4}, GetDevice())->Slice(3, 0, 4, 2);
+    auto out_fallback = strided_inner->Matmul(strided_inner);
     EXPECT_GT(fb.GetStatusCount(StrideSupportStatus::kFallbackContiguous,
                                 "MatmulForward"),
               0U);
-    EXPECT_EQ(out->Dims(), (std::vector<int64_t>{2, 2, 2, 2}));
+    EXPECT_EQ(out_fallback->Dims(), (std::vector<int64_t>{2, 2, 2, 2}));
   }
 
-  // Legacy toggle forces old contiguous copy path and produces identical values.
+  // Legacy toggle forces old contiguous copy path and produces identical
+  // values.
   fb.SetForceLegacyFallback(true);
   auto legacy_slice = base->Slice(2, 0, 1);
   EXPECT_GT(fb.GetStatusCount(StrideSupportStatus::kLegacyKernelFallback,
-                                "SliceForward"),
+                              "SliceForward"),
             0U);
   ExpectVecNear(legacy_slice, {1, 3, 5, 7});
   fb.SetForceLegacyFallback(false);
+}
+
+TEST_P(TensorViewTest, MultiBatchStridedMatmulAndGqaExpandAutograd) {
+  auto &fb = FeedbackManager::Instance();
+  fb.Reset();
+
+  // Simulates attention [B=2, T=3, H=2, D=2] -> Transpose(1, 2) -> [2, 2, 3, 2]
+  // with non-uniform batch strides across (B, H).
+  std::vector<float> q_vals(24);
+  std::vector<float> k_vals(12);
+  for (size_t i = 0; i < q_vals.size(); ++i) {
+    q_vals[i] = 0.1f * static_cast<float>(static_cast<int>(i % 7) - 3);
+  }
+  for (size_t i = 0; i < k_vals.size(); ++i) {
+    k_vals[i] = 0.1f * static_cast<float>(static_cast<int>(i % 5) - 2);
+  }
+  auto q_raw = MakeTensor(q_vals, {2, 3, 2, 2}, GetDevice(), true);
+  auto k_raw = MakeTensor(k_vals, {2, 3, 1, 2}, GetDevice(), true);
+
+  auto q_tr = q_raw->Transpose(1, 2)->View({2, 1, 2, 3, 2});
+  auto k_exp = k_raw->Transpose(1, 2)
+                   ->Transpose(-2, -1)
+                   ->View({2, 1, 1, 2, 3})
+                   ->Expand({2, 1, 2, 2, 3});
+  auto scores = q_tr->Matmul(k_exp);
+  auto loss =
+      scores->Sum(4, false)->Sum(3, false)->Sum(2, false)->Sum(1, false)->Sum(
+          0, false);
+
+  // Reference using contiguous tensors.
+  auto q_ref = MakeTensor(q_vals, {2, 3, 2, 2}, GetDevice(), true);
+  auto k_ref = MakeTensor(k_vals, {2, 3, 1, 2}, GetDevice(), true);
+  auto k_ref_rep = k_ref->Transpose(1, 2)
+                       ->View({2, 1, 1, 3, 2})
+                       ->RepeatInterleave(2, 2)
+                       ->Contiguous()
+                       ->Transpose(-2, -1);
+  auto scores_ref =
+      q_ref->Transpose(1, 2)->View({2, 1, 2, 3, 2})->Matmul(k_ref_rep);
+  auto loss_ref = scores_ref->Sum(4, false)
+                      ->Sum(3, false)
+                      ->Sum(2, false)
+                      ->Sum(1, false)
+                      ->Sum(0, false);
+
+  ExpectVecNear(scores, ToHostVector(scores_ref), 1e-4f);
+  ExpectVecNear(loss, ToHostVector(loss_ref), 1e-4f);
+
+  loss->Backward();
+  loss_ref->Backward();
+  ExpectVecNear(q_raw->grad(), ToHostVector(q_ref->grad()), 1e-4f);
+  ExpectVecNear(k_raw->grad(), ToHostVector(k_ref->grad()), 1e-4f);
+
+  if (!GetDevice().IsCPU()) {
+    EXPECT_EQ(fb.GetStatusCount(StrideSupportStatus::kFallbackContiguous,
+                                "MatmulForward"),
+              0U);
+    EXPECT_GT(fb.GetStatusCount(StrideSupportStatus::kGemmTransposedOrStrided,
+                                "MatmulForward"),
+              0U);
+  }
+}
+
+TEST_P(TensorViewTest, ViewReshapeContiguityBoundaries) {
+  std::vector<float> vals(24);
+  std::iota(vals.begin(), vals.end(), 0.0f);
+  auto base = MakeTensor(vals, {2, 3, 4}, GetDevice());
+
+  // Splitting a transposed dimension remains view-compatible (zero-copy).
+  auto tr = base->Transpose(1, 2);  // [2, 4, 3], strides [12, 1, 4]
+  auto split_view = tr->View({2, 2, 2, 3});
+  EXPECT_TRUE(base->IsSameStorage(*split_view));
+  EXPECT_EQ(split_view->Strides(), (std::vector<int64_t>{12, 2, 1, 4}));
+  ExpectVecNear(split_view, ToHostVector(tr));
+
+  // Folding a size-1 dim across non-contiguous axes also stays zero-copy.
+  auto single = MakeTensor({1, 2, 3, 4, 5, 6}, {2, 1, 3}, GetDevice());
+  auto folded = single->Transpose(0, 1)->View({2, 3});
+  EXPECT_TRUE(single->IsSameStorage(*folded));
+  ExpectVecNear(folded, {1, 2, 3, 4, 5, 6});
+
+  // Merging non-contiguous dimensions requires Reshape copy fallback.
+  auto reshaped = tr->Reshape({2, 12});
+  EXPECT_FALSE(base->IsSameStorage(*reshaped));
+  EXPECT_TRUE(reshaped->IsContiguous());
+  ExpectVecNear(reshaped, ToHostVector(tr));
+}
+
+TEST_P(TensorViewTest, LowerRankAndInnerExpandAutograd) {
+  auto low_rank = MakeTensor({1.5f, -2.0f, 3.0f}, {3}, GetDevice(), true);
+  auto inner = MakeTensor({0.5f, -1.0f, 2.0f, 1.0f, 0.25f, -0.5f}, {2, 1, 3},
+                          GetDevice(), true);
+  auto weight = MakeTensor({1, 2, 3, 4,  5, 6, 7, 8, 9,  10,   11,   12,
+                            2, 1, 0, -1, 3, 2, 1, 4, -2, 0.5f, 1.5f, -0.5f},
+                           {2, 4, 3}, GetDevice(), false);
+
+  auto low_exp = low_rank->Expand({2, 4, 3});
+  auto inner_exp = inner->Expand({2, 4, 3});
+  auto out = (low_exp + inner_exp) * weight;
+  auto loss = out->Sum(2, false)->Sum(1, false)->Sum(0, false);
+  loss->Backward();
+
+  // d(loss)/d(low_rank[c]) = sum_{b,r} weight[b, r, c]
+  // d(loss)/d(inner[b,0,c]) = sum_r weight[b, r, c]
+  ExpectVecNear(low_rank->grad(), {24.5f, 35.5f, 29.5f});
+  ExpectVecNear(inner->grad(), {22.0f, 26.0f, 30.0f, 2.5f, 9.5f, -0.5f});
+}
+
+TEST_P(TensorViewTest, SplitMixedDtypeBackward) {
+  auto x =
+      MakeTensor({1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, {2, 5}, GetDevice(), true);
+  auto x_bf16 = std::make_shared<Tensor>(x->To(DataType::kBFLOAT16));
+  auto split_fn =
+      std::make_shared<autograd::Split>(std::vector<int64_t>{2, 3}, 1);
+  auto chunks = split_fn->Apply({x_bf16});
+  ASSERT_EQ(chunks.size(), 2U);
+
+  auto g0_bf16 = std::make_shared<Tensor>(
+      MakeTensor({1, 2, 3, 4}, {2, 2}, GetDevice())->To(DataType::kBFLOAT16));
+  auto g1_fp32 = MakeTensor({5, 6, 7, 8, 9, 10}, {2, 3}, GetDevice());
+  auto grads = split_fn->Backward({g0_bf16, g1_fp32});
+  ASSERT_EQ(grads.size(), 1U);
+  EXPECT_EQ(grads[0]->Dtype(), DataType::kBFLOAT16);
+  EXPECT_EQ(grads[0]->Dims(), (std::vector<int64_t>{2, 5}));
+  ExpectVecNear(grads[0], {1, 2, 5, 6, 7, 3, 4, 8, 9, 10}, 5e-2f);
+}
+
+TEST_P(TensorViewTest, ElementwiseOneSidedRequiresGradAndBroadcastBackward) {
+  // 1) a needs grad, b frozen (same shape) for Add, Sub, Mul
+  auto a1 = MakeTensor({1, 2, 3, 4, 5, 6}, {2, 3}, GetDevice(), true);
+  auto b1 = MakeTensor({2, 3, 4, 5, 6, 7}, {2, 3}, GetDevice(), false);
+  auto y1 = ((a1 + b1) - b1) * b1;
+  y1->Sum(1, false)->Sum(0, false)->Backward();
+  ExpectVecNear(a1->grad(), {2, 3, 4, 5, 6, 7});
+  EXPECT_EQ(b1->grad(), nullptr);
+
+  // 2) a frozen, b needs grad (same shape for Sub & Mul)
+  auto a2 = MakeTensor({2, -1, 4, 0.5f, -2, 3}, {2, 3}, GetDevice(), false);
+  auto b2 = MakeTensor({1, 2, 3, 4, 5, 6}, {2, 3}, GetDevice(), true);
+  auto y2 = (a2 - b2) * a2;
+  y2->Sum(1, false)->Sum(0, false)->Backward();
+  // d((a - b) * a)/db = -a
+  ExpectVecNear(b2->grad(), {-2, 1, -4, -0.5f, 2, -3});
+  EXPECT_EQ(a2->grad(), nullptr);
+
+  // 3) Mul broadcast when only b (smaller) or a (larger) needs grad
+  auto big = MakeTensor({1, 2, 3, 4, 5, 6}, {2, 3}, GetDevice(), false);
+  auto small = MakeTensor({0.5f, 1.5f, 2.5f}, {1, 3}, GetDevice(), true);
+  auto yb = (big * small)->Sum(1, false)->Sum(0, false);
+  yb->Backward();
+  ExpectVecNear(small->grad(), {5.0f, 7.0f, 9.0f});
+  EXPECT_EQ(big->grad(), nullptr);
+
+  // 4) Sibling multi-consumer Add safety check (x + x + frozen)
+  auto x = MakeTensor({1, 2, 3, 4}, {2, 2}, GetDevice(), true);
+  auto c = MakeTensor({10, 20, 30, 40}, {2, 2}, GetDevice(), false);
+  auto z = (x + x) + c;
+  z->Sum(1, false)->Sum(0, false)->Backward();
+  ExpectVecNear(x->grad(), {2, 2, 2, 2});
+}
+
+TEST_P(TensorViewTest, ScaledDotProductAttentionGqaParity) {
+  auto &fb = FeedbackManager::Instance();
+  fb.Reset();
+
+  // q: [B=2, H_q=4, T=5, D=8], k/v: [B=2, H_kv=2, T=5, D=8]
+  std::vector<float> q_vals(2 * 4 * 5 * 8);
+  std::vector<float> kv_vals(2 * 2 * 5 * 8);
+  for (size_t i = 0; i < q_vals.size(); ++i) {
+    q_vals[i] = 0.05f * static_cast<float>(static_cast<int>(i % 11) - 5);
+  }
+  for (size_t i = 0; i < kv_vals.size(); ++i) {
+    kv_vals[i] = 0.06f * static_cast<float>(static_cast<int>(i % 9) - 4);
+  }
+  std::vector<float> mask_vals(5 * 5, 0.0f);
+  for (int i = 0; i < 5; ++i) {
+    for (int j = 0; j < 5; ++j) {
+      if (j > i) {
+        mask_vals[i * 5 + j] = 1.0f;
+      }
+    }
+  }
+
+  auto q = MakeTensor(q_vals, {2, 4, 5, 8}, GetDevice(), true);
+  auto k = MakeTensor(kv_vals, {2, 2, 5, 8}, GetDevice(), true);
+  auto v = MakeTensor(kv_vals, {2, 2, 5, 8}, GetDevice(), true);
+  auto mask = MakeTensor(mask_vals, {1, 1, 5, 5}, GetDevice(), false);
+  auto out = ScaledDotProductAttention(q, k, v, 2, mask);
+  auto loss = out->Sum(3, false)->Sum(2, false)->Sum(1, false)->Sum(0, false);
+  loss->Backward();
+
+  // Reference using explicit RepeatKVHeads
+  auto q_ref = MakeTensor(q_vals, {2, 4, 5, 8}, GetDevice(), true);
+  auto k_ref = MakeTensor(kv_vals, {2, 2, 5, 8}, GetDevice(), true);
+  auto v_ref = MakeTensor(kv_vals, {2, 2, 5, 8}, GetDevice(), true);
+  auto k_rep = RepeatKVHeads(k_ref, 2);
+  auto v_rep = RepeatKVHeads(v_ref, 2);
+  auto scores_ref = q_ref->Matmul(k_rep->Transpose(-2, -1)) *
+                    static_cast<float>(1.0 / std::sqrt(8.0));
+  scores_ref =
+      scores_ref->MaskedFill(mask, std::numeric_limits<float>::lowest());
+  auto out_ref = nn::function::Softmax(scores_ref, -1)->Matmul(v_rep);
+  auto loss_ref =
+      out_ref->Sum(3, false)->Sum(2, false)->Sum(1, false)->Sum(0, false);
+  loss_ref->Backward();
+
+  {
+    SCOPED_TRACE("out");
+    ExpectVecNear(out, ToHostVector(out_ref), 1e-4f);
+  }
+  {
+    SCOPED_TRACE("q_grad");
+    ExpectVecNear(q->grad(), ToHostVector(q_ref->grad()), 1e-4f);
+  }
+  {
+    SCOPED_TRACE("k_grad");
+    ExpectVecNear(k->grad(), ToHostVector(k_ref->grad()), 1e-4f);
+  }
+  {
+    SCOPED_TRACE("v_grad");
+    ExpectVecNear(v->grad(), ToHostVector(v_ref->grad()), 1e-4f);
+  }
+
+  if (!GetDevice().IsCPU()) {
+    EXPECT_EQ(fb.GetStatusCount(StrideSupportStatus::kFallbackContiguous,
+                                "MatmulForward"),
+              0U);
+  }
+}
+
+TEST_P(TensorViewTest, StackBackwardStridedAndZeroCopy) {
+  auto &fb = FeedbackManager::Instance();
+  fb.Reset();
+
+  auto a = MakeTensor({1, 2, 3, 4, 5, 6}, {2, 3}, GetDevice(), true);
+  auto b = MakeTensor({10, 20, 30, 40, 50, 60}, {2, 3}, GetDevice(), true);
+  auto weight = MakeTensor({1, -1, 2, -2, 0.5f, 1.5f, 3, 0, -1, 2, 1, -0.5f},
+                           {3, 2, 2}, GetDevice(), false);
+  // Transposing stacked [2, 3, 2] -> [3, 2, 2] exercises non-contiguous
+  // grad_output flowing into Stack::Backward.
+  auto stacked = nn::function::Stack({a, b}, -1)->Transpose(0, 1);
+  auto loss = (stacked * weight)->Sum(2, false)->Sum(1, false)->Sum(0, false);
+  loss->Backward();
+
+  // weight[:, :, 0] ([3, 2]) transposed back to [2, 3]:
+  // row0: [1, 0.5, -1], row1: [2, 3, 1]
+  // weight[:, :, 1] ([3, 2]) transposed back to [2, 3]:
+  // row0: [-1, 1.5, 2], row1: [-2, 0, -0.5]
+  ExpectVecNear(a->grad(), {1.0f, 0.5f, -1.0f, 2.0f, 3.0f, 1.0f});
+  ExpectVecNear(b->grad(), {-1.0f, 1.5f, 2.0f, -2.0f, 0.0f, -0.5f});
+
+  if (GetDevice().IsCPU()) {
+    EXPECT_GT(fb.GetStatusCount(StrideSupportStatus::kMetadataZeroCopy,
+                                "StackBackward"),
+              0U);
+    EXPECT_EQ(fb.GetStatusCount(StrideSupportStatus::kFallbackContiguous,
+                                "StackBackward"),
+              0U);
+  }
 }
 
 INFINI_TRAIN_REGISTER_TEST(TensorViewTest);

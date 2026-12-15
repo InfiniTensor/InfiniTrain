@@ -14,9 +14,9 @@
 
 namespace infini_train::autograd {
 namespace {
-std::shared_ptr<Tensor> PrepareMatmulCpu(
-    const std::shared_ptr<Tensor> &tensor, const char *op_name,
-    const char *role) {
+std::shared_ptr<Tensor> PrepareMatmulCpu(const std::shared_ptr<Tensor> &tensor,
+                                         const char *op_name,
+                                         const char *role) {
   if (tensor && !tensor->IsContiguous()) {
     FeedbackManager::Instance().RecordNativeStride(
         op_name, Device::DeviceType::kCPU, *tensor, role,
@@ -66,22 +66,15 @@ std::vector<std::shared_ptr<Tensor>> Matmul::Forward(
     CHECK_EQ(input_dims[i], other_dims[i]) << "Batch dims must match";
   }
 
-  core::GemmMatrixLayout layout1, layout2;
-  auto prep1 = core::PrepareGemmOperand(input1, /*allow_batched=*/true, 0,
-                                        "MatmulForward", "input1", &layout1);
-  auto prep2 = core::PrepareGemmOperand(input2, /*allow_batched=*/true, 0,
-                                        "MatmulForward", "input2", &layout2);
-
+  const auto dtype = input1->Dtype();
   std::vector<int64_t> output_dims = input_dims;
   output_dims.back() = n;
-  const auto dtype = prep1->Dtype();
-  auto output = std::make_shared<Tensor>(output_dims, dtype, prep1->GetDevice());
-  Dispatcher::Instance().Call<void>(
-      {device_type, "Gemm"}, prep1->GetDevice(),
-      core::BuildColMajorGemmParams(
-          prep1->DataPtr(), layout1, /*want_left_trans=*/false,
-          prep2->DataPtr(), layout2, /*want_right_trans=*/false,
-          output->DataPtr(), m, n, k, dtype, dtype));
+  auto output =
+      std::make_shared<Tensor>(output_dims, dtype, input1->GetDevice());
+  core::ExecuteStridedMatmulGemm(input1, /*want_left_trans=*/false, input2,
+                                 /*want_right_trans=*/false, output, m, n, k,
+                                 dtype, dtype, "MatmulForward", "input1",
+                                 "input2");
   return {output};
 }
 
@@ -165,21 +158,12 @@ std::vector<std::shared_ptr<Tensor>> Matmul::Backward(
                                     ? DataType::kFLOAT32
                                     : compute_dtype;
       auto g_prom = promote_grad_once(compute_dtype);
-      core::GemmMatrixLayout g_layout, other_layout;
-      auto prep_g = core::PrepareGemmOperand(g_prom, /*allow_batched=*/true, 0,
-                                             "MatmulBackwardInput",
-                                             "grad_output", &g_layout);
-      auto prep_other = core::PrepareGemmOperand(
-          input2, /*allow_batched=*/true, 0, "MatmulBackwardInput", "other",
-          &other_layout);
       grad_input = std::make_shared<Tensor>(input1_dims_, output_dtype,
                                             grad_output->GetDevice());
-      Dispatcher::Instance().Call<void>(
-          {device, "Gemm"}, grad_output->GetDevice(),
-          core::BuildColMajorGemmParams(
-              prep_g->DataPtr(), g_layout, /*want_left_trans=*/false,
-              prep_other->DataPtr(), other_layout, /*want_right_trans=*/true,
-              grad_input->DataPtr(), m, k, n, compute_dtype, output_dtype));
+      core::ExecuteStridedMatmulGemm(
+          g_prom, /*want_left_trans=*/false, input2, /*want_right_trans=*/true,
+          grad_input, m, k, n, compute_dtype, output_dtype,
+          "MatmulBackwardInput", "grad_output", "other");
     }
   }
   if (need_grad_input2) {
@@ -212,21 +196,12 @@ std::vector<std::shared_ptr<Tensor>> Matmul::Backward(
                                     ? DataType::kFLOAT32
                                     : compute_dtype;
       auto g_prom = promote_grad_once(compute_dtype);
-      core::GemmMatrixLayout in_layout, g_layout;
-      auto prep_in = core::PrepareGemmOperand(
-          input1, /*allow_batched=*/true, 0, "MatmulBackwardOther", "input1",
-          &in_layout);
-      auto prep_g = core::PrepareGemmOperand(
-          g_prom, /*allow_batched=*/true, 0, "MatmulBackwardOther",
-          "grad_output", &g_layout);
       grad_other = std::make_shared<Tensor>(input2_dims_, output_dtype,
                                             grad_output->GetDevice());
-      Dispatcher::Instance().Call<void>(
-          {device, "Gemm"}, grad_output->GetDevice(),
-          core::BuildColMajorGemmParams(
-              prep_in->DataPtr(), in_layout, /*want_left_trans=*/true,
-              prep_g->DataPtr(), g_layout, /*want_right_trans=*/false,
-              grad_other->DataPtr(), k, n, m, compute_dtype, output_dtype));
+      core::ExecuteStridedMatmulGemm(
+          input1, /*want_left_trans=*/true, g_prom, /*want_right_trans=*/false,
+          grad_other, k, n, m, compute_dtype, output_dtype,
+          "MatmulBackwardOther", "input1", "grad_output");
     }
   }
 

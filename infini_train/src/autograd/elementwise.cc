@@ -40,6 +40,56 @@ std::shared_ptr<Tensor> PrepareElementwiseTensor(
       "Native strided elementwise kernel execution");
   return tensor;
 }
+
+struct GradSkipFlags {
+  bool skip_a = false;
+  bool skip_b = false;
+};
+
+// When neither input has requires_grad, a caller may still invoke Backward()
+// directly (e.g., unit tests); only prune/skip when exactly one side drives
+// autograd and the other does not.
+GradSkipFlags ComputeGradSkipFlags(const std::vector<bool> &needs) {
+  const bool need_a = needs.empty() || needs[0];
+  const bool need_b = needs.size() < 2 || needs[1];
+  return {.skip_a = !need_a && need_b, .skip_b = !need_b && need_a};
+}
+
+std::shared_ptr<Tensor> ComputeSingleInputMulGrad(
+    const std::shared_ptr<Tensor> &grad_output,
+    const std::shared_ptr<Tensor> &other,
+    const std::vector<int64_t> &target_dims, DataType target_dtype) {
+  const auto device = grad_output->GetDevice().type();
+  auto other_aligned =
+      (device == Device::DeviceType::kCPU &&
+       other->Dtype() != grad_output->Dtype())
+          ? std::make_shared<Tensor>(other->To(grad_output->Dtype()))
+          : other;
+  auto grad = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+      {device, "MulForward"},
+      PrepareElementwiseTensor(grad_output, "MulForward", "a"),
+      PrepareElementwiseTensor(other_aligned, "MulForward", "b"));
+  if (grad->Dims() != target_dims) {
+    const int64_t out_rank = static_cast<int64_t>(grad->Dims().size());
+    const int64_t target_rank = static_cast<int64_t>(target_dims.size());
+    const int64_t lead_dims = out_rank - target_rank;
+    CHECK_GE(lead_dims, 0);
+    for (int64_t i = 0; i < lead_dims; ++i) {
+      grad = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+          {device, "SumForward"}, grad, static_cast<int64_t>(0), false);
+    }
+    for (int64_t i = 0; i < target_rank; ++i) {
+      if (target_dims[i] == 1 && grad->Dims()[i] > 1) {
+        grad = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+            {device, "SumForward"}, grad, i, true);
+      }
+    }
+  }
+  if (grad->Dtype() != target_dtype) {
+    grad = std::make_shared<Tensor>(grad->To(target_dtype));
+  }
+  return grad;
+}
 }  // namespace
 std::vector<std::shared_ptr<Tensor>> Neg::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
@@ -375,8 +425,7 @@ std::vector<std::shared_ptr<Tensor>> Lt::Forward(
 
   auto device = a->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "LtForward"},
-      PrepareElementwiseTensor(a, "LtForward", "a"),
+      {device, "LtForward"}, PrepareElementwiseTensor(a, "LtForward", "a"),
       PrepareElementwiseTensor(b, "LtForward", "b"))};
 }
 
@@ -411,8 +460,7 @@ std::vector<std::shared_ptr<Tensor>> Le::Forward(
 
   auto device = a->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "LeForward"},
-      PrepareElementwiseTensor(a, "LeForward", "a"),
+      {device, "LeForward"}, PrepareElementwiseTensor(a, "LeForward", "a"),
       PrepareElementwiseTensor(b, "LeForward", "b"))};
 }
 
@@ -447,8 +495,7 @@ std::vector<std::shared_ptr<Tensor>> Gt::Forward(
 
   auto device = a->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "GtForward"},
-      PrepareElementwiseTensor(a, "GtForward", "a"),
+      {device, "GtForward"}, PrepareElementwiseTensor(a, "GtForward", "a"),
       PrepareElementwiseTensor(b, "GtForward", "b"))};
 }
 
@@ -483,8 +530,7 @@ std::vector<std::shared_ptr<Tensor>> Ge::Forward(
 
   auto device = a->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "GeForward"},
-      PrepareElementwiseTensor(a, "GeForward", "a"),
+      {device, "GeForward"}, PrepareElementwiseTensor(a, "GeForward", "a"),
       PrepareElementwiseTensor(b, "GeForward", "b"))};
 }
 
@@ -519,8 +565,7 @@ std::vector<std::shared_ptr<Tensor>> Or::Forward(
 
   auto device = a->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "OrForward"},
-      PrepareElementwiseTensor(a, "OrForward", "a"),
+      {device, "OrForward"}, PrepareElementwiseTensor(a, "OrForward", "a"),
       PrepareElementwiseTensor(b, "OrForward", "b"))};
 }
 
@@ -538,8 +583,7 @@ std::vector<std::shared_ptr<Tensor>> And::Forward(
 
   auto device = a->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "AndForward"},
-      PrepareElementwiseTensor(a, "AndForward", "a"),
+      {device, "AndForward"}, PrepareElementwiseTensor(a, "AndForward", "a"),
       PrepareElementwiseTensor(b, "AndForward", "b"))};
 }
 
@@ -557,8 +601,7 @@ std::vector<std::shared_ptr<Tensor>> Add::Forward(
 
   auto device = a->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "AddForward"},
-      PrepareElementwiseTensor(a, "AddForward", "a"),
+      {device, "AddForward"}, PrepareElementwiseTensor(a, "AddForward", "a"),
       PrepareElementwiseTensor(b, "AddForward", "b"))};
 }
 
@@ -574,6 +617,14 @@ std::vector<std::shared_ptr<Tensor>> Add::Backward(
   CHECK_EQ(grad_outputs.size(), 1);
   const auto &grad_output = grad_outputs[0];
 
+  const auto [skip_a, skip_b] = ComputeGradSkipFlags(ctx_.needs_input_grad());
+  if (skip_b && grad_output->Dims() == a_dims_) {
+    return {grad_output, nullptr};
+  }
+  if (skip_a && grad_output->Dims() == b_dims_) {
+    return {nullptr, grad_output};
+  }
+
   auto device = grad_output->GetDevice().type();
   auto [grad_a, grad_b] =
       Dispatcher::Instance()
@@ -582,7 +633,7 @@ std::vector<std::shared_ptr<Tensor>> Add::Backward(
               PrepareElementwiseTensor(grad_output, "AddBackward",
                                        "grad_output"),
               a_dims_, b_dims_);
-  return {grad_a, grad_b};
+  return {skip_a ? nullptr : grad_a, skip_b ? nullptr : grad_b};
 }
 
 std::vector<std::shared_ptr<Tensor>> AddScalar::Forward(
@@ -616,8 +667,7 @@ std::vector<std::shared_ptr<Tensor>> Sub::Forward(
 
   auto device = a->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "SubForward"},
-      PrepareElementwiseTensor(a, "SubForward", "a"),
+      {device, "SubForward"}, PrepareElementwiseTensor(a, "SubForward", "a"),
       PrepareElementwiseTensor(b, "SubForward", "b"))};
 }
 
@@ -633,7 +683,18 @@ std::vector<std::shared_ptr<Tensor>> Sub::Backward(
   CHECK_EQ(grad_outputs.size(), 1);
   const auto &grad_output = grad_outputs[0];
 
+  const auto [skip_a, skip_b] = ComputeGradSkipFlags(ctx_.needs_input_grad());
+  if (skip_b && grad_output->Dims() == a_dims_) {
+    return {grad_output, nullptr};
+  }
   auto device = grad_output->GetDevice().type();
+  if (skip_a && grad_output->Dims() == b_dims_) {
+    auto neg_grad = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+        {device, "NegForward"},
+        PrepareElementwiseTensor(grad_output, "NegForward", "input"));
+    return {nullptr, neg_grad};
+  }
+
   auto [grad_a, grad_b] =
       Dispatcher::Instance()
           .Call<std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>>(
@@ -641,7 +702,7 @@ std::vector<std::shared_ptr<Tensor>> Sub::Backward(
               PrepareElementwiseTensor(grad_output, "SubBackward",
                                        "grad_output"),
               a_dims_, b_dims_);
-  return {grad_a, grad_b};
+  return {skip_a ? nullptr : grad_a, skip_b ? nullptr : grad_b};
 }
 
 std::vector<std::shared_ptr<Tensor>> Mul::Forward(
@@ -652,8 +713,7 @@ std::vector<std::shared_ptr<Tensor>> Mul::Forward(
 
   auto device = a->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "MulForward"},
-      PrepareElementwiseTensor(a, "MulForward", "a"),
+      {device, "MulForward"}, PrepareElementwiseTensor(a, "MulForward", "a"),
       PrepareElementwiseTensor(b, "MulForward", "b"))};
 }
 
@@ -662,7 +722,12 @@ void Mul::SetupContext(
     const std::vector<std::shared_ptr<Tensor>> &) {
   const auto &a = input_tensors[0];
   const auto &b = input_tensors[1];
-  ctx_.SaveForBackward({a, b});
+  const auto [prune_a, prune_b] = ComputeGradSkipFlags(ctx_.needs_input_grad());
+  ctx_.SaveForBackward({prune_b ? nullptr : a, prune_a ? nullptr : b});
+  a_dims_ = a->Dims();
+  b_dims_ = b->Dims();
+  a_dtype_ = a->Dtype();
+  b_dtype_ = b->Dtype();
 }
 
 std::vector<std::shared_ptr<Tensor>> Mul::Backward(
@@ -673,6 +738,16 @@ std::vector<std::shared_ptr<Tensor>> Mul::Backward(
   const auto &b = saved_tensors[1];
   CHECK_EQ(grad_outputs.size(), 1);
   const auto &grad_output = grad_outputs[0];
+
+  const auto [skip_a, skip_b] = ComputeGradSkipFlags(ctx_.needs_input_grad());
+  if (skip_b) {
+    return {ComputeSingleInputMulGrad(grad_output, b, a_dims_, a_dtype_),
+            nullptr};
+  }
+  if (skip_a) {
+    return {nullptr,
+            ComputeSingleInputMulGrad(grad_output, a, b_dims_, b_dtype_)};
+  }
 
   auto device = grad_output->GetDevice().type();
   auto [grad_a, grad_b] =
@@ -705,8 +780,7 @@ std::vector<std::shared_ptr<Tensor>> MulScalar::Backward(
   auto device = grad_output->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
       {device, "MulScalarBackward"},
-      PrepareElementwiseTensor(grad_output, "MulScalarBackward",
-                               "grad_output"),
+      PrepareElementwiseTensor(grad_output, "MulScalarBackward", "grad_output"),
       scalar_)};
 }
 
@@ -718,8 +792,7 @@ std::vector<std::shared_ptr<Tensor>> Div::Forward(
 
   auto device = a->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "DivForward"},
-      PrepareElementwiseTensor(a, "DivForward", "a"),
+      {device, "DivForward"}, PrepareElementwiseTensor(a, "DivForward", "a"),
       PrepareElementwiseTensor(b, "DivForward", "b"))};
 }
 

@@ -7,6 +7,7 @@
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/feedback.h"
 #include "infini_train/include/tensor.h"
+
 #include "infini_train/src/kernels/common/gemm.h"
 
 namespace infini_train::core {
@@ -17,8 +18,9 @@ namespace infini_train::core {
  */
 struct GemmMatrixLayout {
   bool supported = false;
-  // False: memory has inner row-major layout (col_stride == 1, ld == row_stride).
-  // True: memory has transposed/col-major layout (row_stride == 1, ld == col_stride).
+  // False: memory has inner row-major layout (col_stride == 1, ld ==
+  // row_stride). True: memory has transposed/col-major layout (row_stride == 1,
+  // ld == col_stride).
   bool mem_transposed = false;
   int64_t rows = 0;
   int64_t cols = 0;
@@ -64,5 +66,23 @@ kernels::GemmParams BuildColMajorGemmParams(
     const GemmMatrixLayout &right_layout, bool want_right_trans, void *out_ptr,
     int64_t m_out, int64_t n_out, int64_t k_dim, DataType input_dtype,
     DataType output_dtype, float alpha = 1.0f, float beta = 0.0f);
+
+/**
+ * Executes a batched (or multi-batch-dim strided) matrix multiplication via
+ * `{device, "Gemm"}` for row-major `C[m_out, n_out] = op_L(L) * op_R(R)`:
+ * - Uses single-call strided batched GEMM when both operands have uniform
+ *   batch strides.
+ * - Uses multi-batch-dim looping (zero-copy) when both operands have valid
+ *   inner 2D layouts and non-negative batch strides with bounded outer loop
+ *   iterations.
+ * - Falls back to `EnsureContiguous` only for unsupported inner layouts or
+ *   excessive outer batch iteration counts.
+ */
+void ExecuteStridedMatmulGemm(
+    const std::shared_ptr<Tensor> &left, bool want_left_trans,
+    const std::shared_ptr<Tensor> &right, bool want_right_trans,
+    const std::shared_ptr<Tensor> &output, int64_t m_out, int64_t n_out,
+    int64_t k_dim, DataType input_dtype, DataType output_dtype,
+    const char *op_name, const char *left_role, const char *right_role);
 
 }  // namespace infini_train::core
