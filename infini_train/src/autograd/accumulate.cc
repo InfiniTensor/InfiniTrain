@@ -89,9 +89,17 @@ std::vector<std::shared_ptr<Tensor>> AccumulateGrad::Backward(
           grad_output, "AccumulateGrad", "grad_output",
           FallbackReason::kKernelNotStrideAware,
           "Leaf gradient buffer materialized to contiguous storage");
-      // FIXME(zbl): check whether need to do copying instead of slicing
-      auto new_grad =
-          std::make_shared<Tensor>(*grad_output.get(), 0, grad_output->Dims());
+      std::shared_ptr<Tensor> new_grad;
+      if (grad_output->Storage().use_count() > 1) {
+        // Copy-on-Write: avoid aliasing a leaf parameter's grad buffer with
+        // another live tensor sharing the same storage.
+        new_grad = std::make_shared<Tensor>(
+            grad_output->Dims(), grad_output->Dtype(), grad_output->GetDevice());
+        new_grad->CopyFrom(*grad_output);
+      } else {
+        new_grad = std::make_shared<Tensor>(*grad_output.get(), 0,
+                                            grad_output->Dims());
+      }
       tensor_->set_grad(new_grad);
     }
     auto post_hook = tensor_->post_accumulate_grad_hook();

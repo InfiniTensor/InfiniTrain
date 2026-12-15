@@ -328,9 +328,28 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
         grad_output, "BackwardPartialAccumulate", "grad_output",
         FallbackReason::kKernelNotStrideAware,
         "AccumulateGrad source requires contiguous buffer");
-    auto kernel =
-        Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
-    kernel.Call<void>(prep_grad, 1.0f, acc_grad);
+    // Copy-on-Write (CoW): if acc_grad shares its underlying storage with
+    // another live tensor (e.g., zero-copy Add::Backward fanout), compute the
+    // sum into a fresh buffer instead of mutating shared storage in-place.
+    if (acc_grad->Storage().use_count() > 1) {
+      if (device.type() != Device::DeviceType::kCPU &&
+          Dispatcher::Instance().HasKernel({device.type(), "AddForward"})) {
+        acc_grad = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+            {device.type(), "AddForward"}, acc_grad, prep_grad);
+      } else {
+        auto cloned = std::make_shared<Tensor>(
+            acc_grad->Dims(), acc_grad->Dtype(), acc_grad->GetDevice());
+        cloned->CopyFrom(*acc_grad);
+        acc_grad = std::move(cloned);
+        auto kernel =
+            Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
+        kernel.Call<void>(prep_grad, 1.0f, acc_grad);
+      }
+    } else {
+      auto kernel =
+          Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
+      kernel.Call<void>(prep_grad, 1.0f, acc_grad);
+    }
   }
   ++dependencies_reached_;
   if (grad_outputs_reached_ == grad_outputs_.size() &&

@@ -106,6 +106,16 @@ std::vector<int64_t> ComputePermutedLayoutStrides(
     const std::vector<int64_t> &physical_perm);
 
 /**
+ * Derives compact permuted strides for `dims` matching the descending stride
+ * ordering of `src_strides` (even when `src_strides` has slicing gaps, such as
+ * a QKV Split view). Returns an empty vector if `src_strides` is already
+ * contiguous, contains non-positive strides on non-singleton dims, or yields
+ * an inner 2D layout unsupported by BLAS GEMM.
+ */
+std::vector<int64_t> ComputeCompactLayoutMatchingOrder(
+    const std::vector<int64_t> &dims, const std::vector<int64_t> &src_strides);
+
+/**
  * Adaptive cost-model query: returns true when executing Attention Q@K^T and
  * P@V directly in strided/output-layout-aware mode (avoiding Q and Y
  * transposes) has lower estimated cost than materializing Q/Y and folding GQA

@@ -191,16 +191,74 @@ std::shared_ptr<Tensor> DispatchCoalescedBinaryForward(
                                                               pa, pb);
 }
 
+std::shared_ptr<Tensor> GetCachedPromotedConstTensor(
+    const std::shared_ptr<Tensor> &src, DataType target_dtype) {
+  if (src->Dtype() == target_dtype) {
+    return src;
+  }
+  // Cache promoted copies only for immutable non-differentiable constant
+  // tensors (e.g., RoPE trig tables) of bounded size to avoid repeated
+  // BF16->FP32 casts during backward.
+  if (src->requires_grad() || src->grad_fn() != nullptr ||
+      !src->IsContiguous() || src->NumElements() > (16LL << 20)) {
+    return src;
+  }
+  struct Key {
+    uint64_t storage_id;
+    int64_t storage_offset;
+    int64_t numel;
+    int src_dtype;
+    int dst_dtype;
+    int dev_type;
+    int dev_idx;
+    bool operator<(const Key &o) const {
+      return std::tie(storage_id, storage_offset, numel, src_dtype, dst_dtype,
+                      dev_type, dev_idx) <
+             std::tie(o.storage_id, o.storage_offset, o.numel, o.src_dtype,
+                      o.dst_dtype, o.dev_type, o.dev_idx);
+    }
+  };
+  static auto *mu = new std::mutex();
+  static auto *cache = new std::map<Key, std::shared_ptr<Tensor>>();
+  const Device dev = src->GetDevice();
+  const Key key{src->Storage()->UniqueId(),
+                src->StorageOffset(),
+                static_cast<int64_t>(src->NumElements()),
+                static_cast<int>(src->Dtype()),
+                static_cast<int>(target_dtype),
+                static_cast<int>(dev.type()),
+                dev.index()};
+  {
+    std::lock_guard<std::mutex> lock(*mu);
+    auto it = cache->find(key);
+    if (it != cache->end()) {
+      return AliasContiguousShape(it->second, src->Dims());
+    }
+  }
+  auto promoted = std::make_shared<Tensor>(src->To(target_dtype));
+  std::lock_guard<std::mutex> lock(*mu);
+  if (cache->size() >= 32) {
+    cache->clear();
+  }
+  cache->emplace(key, promoted);
+  return promoted;
+}
+
 std::shared_ptr<Tensor> ComputeSingleInputMulGrad(
     const std::shared_ptr<Tensor> &grad_output,
     const std::shared_ptr<Tensor> &other,
     const std::vector<int64_t> &target_dims, DataType target_dtype) {
   const auto device = grad_output->GetDevice().type();
-  auto other_aligned =
-      (device == Device::DeviceType::kCPU &&
-       other->Dtype() != grad_output->Dtype())
-          ? std::make_shared<Tensor>(other->To(grad_output->Dtype()))
-          : other;
+  std::shared_ptr<Tensor> other_aligned = other;
+  if (other->Dtype() != grad_output->Dtype()) {
+    if (device == Device::DeviceType::kCPU) {
+      other_aligned = std::make_shared<Tensor>(other->To(grad_output->Dtype()));
+    } else if (device == Device::DeviceType::kPrivateUse1 &&
+               kDataTypeToSize.at(grad_output->Dtype()) >
+                   kDataTypeToSize.at(other->Dtype())) {
+      other_aligned = GetCachedPromotedConstTensor(other, grad_output->Dtype());
+    }
+  }
   auto grad = DispatchCoalescedBinaryForward("MulForward", grad_output,
                                              other_aligned);
   if (grad->Dims() != target_dims) {

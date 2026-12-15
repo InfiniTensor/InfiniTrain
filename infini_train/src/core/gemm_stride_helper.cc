@@ -72,11 +72,16 @@ struct MultiBatchGemmPlan {
   int64_t left_batch_stride = 0;
   int64_t right_batch_stride = 0;
   int64_t out_batch_stride = 0;
+  int64_t outer_loop_total = 1;
+  int64_t reduce_loop_total = 1;
   int64_t loop_total = 1;
-  std::vector<int64_t> loop_dims;
-  std::vector<int64_t> left_loop_strides;
-  std::vector<int64_t> right_loop_strides;
-  std::vector<int64_t> out_loop_strides;
+  std::vector<int64_t> outer_dims;
+  std::vector<int64_t> left_outer_strides;
+  std::vector<int64_t> right_outer_strides;
+  std::vector<int64_t> out_outer_strides;
+  std::vector<int64_t> reduce_dims;
+  std::vector<int64_t> left_reduce_strides;
+  std::vector<int64_t> right_reduce_strides;
 };
 
 bool CanMergeBatchAxis(int64_t inner_dim, int64_t inner_stride,
@@ -104,11 +109,14 @@ MultiBatchGemmPlan TryPlanMultiBatchGemm(
 
   const size_t batch_ndim = ndim - 2;
   for (size_t d = 0; d < batch_ndim; ++d) {
-    if (l_dims[d] != r_dims[d] || l_dims[d] != out_dims[d] ||
-        l_strides[d] < 0 || r_strides[d] < 0 || out_strides[d] < 0) {
+    if (l_dims[d] != r_dims[d] || l_strides[d] < 0 || r_strides[d] < 0 ||
+        out_strides[d] < 0) {
       return plan;
     }
-    // Output must never broadcast across batch axes (would race/overwrite).
+    if (out_dims[d] != l_dims[d] && out_dims[d] != 1) {
+      return plan;
+    }
+    // Non-reduced output batch axes must never broadcast (would race).
     if (out_dims[d] > 1 && out_strides[d] == 0) {
       return plan;
     }
@@ -124,21 +132,31 @@ MultiBatchGemmPlan TryPlanMultiBatchGemm(
     return plan;
   }
 
-  // Coalesce adjacent mutually-uniform batch dimensions to maximize native
-  // strided-batched GEMM batch count and minimize host dispatch iterations.
+  // Separate non-reduced batch axes (eligible for native strided-batched GEMM)
+  // from broadcast-reduced axes (out_dims[d] == 1 && l_dims[d] > 1, which must
+  // accumulate sequentially with beta = 1.0f into the same output slice).
   std::vector<int64_t> c_dims;
   std::vector<int64_t> c_l_strides;
   std::vector<int64_t> c_r_strides;
   std::vector<int64_t> c_o_strides;
-  int64_t total_batch = 1;
+  int64_t total_non_reduce_batch = 1;
+  int64_t reduce_total = 1;
   for (size_t d = 0; d < batch_ndim; ++d) {
-    total_batch *= l_dims[d];
     if (l_dims[d] == 0) {
       return plan;
     }
     if (l_dims[d] == 1) {
       continue;
     }
+    if (out_dims[d] == 1) {
+      // Broadcast-reduction axis: accumulate sequentially with beta=1.0f.
+      plan.reduce_dims.push_back(l_dims[d]);
+      plan.left_reduce_strides.push_back(l_strides[d]);
+      plan.right_reduce_strides.push_back(r_strides[d]);
+      reduce_total *= l_dims[d];
+      continue;
+    }
+    total_non_reduce_batch *= l_dims[d];
     if (!c_dims.empty() &&
         CanMergeBatchAxis(l_dims[d], l_strides[d], c_l_strides.back()) &&
         CanMergeBatchAxis(r_dims[d], r_strides[d], c_r_strides.back()) &&
@@ -155,41 +173,40 @@ MultiBatchGemmPlan TryPlanMultiBatchGemm(
     }
   }
 
-  if (c_dims.empty()) {
-    plan.gemm_batch_count = 1;
-    plan.loop_total = 1;
-    plan.supported = true;
-    return plan;
-  }
-
-  int64_t best_axis = 0;
-  int64_t best_size = c_dims[0];
-  for (size_t d = 1; d < c_dims.size(); ++d) {
+  int64_t best_size = 1;
+  int64_t best_axis = -1;
+  for (size_t d = 0; d < c_dims.size(); ++d) {
     if (c_dims[d] > best_size) {
       best_size = c_dims[d];
       best_axis = static_cast<int64_t>(d);
     }
   }
 
-  const int64_t loop_total = total_batch / best_size;
-  if (loop_total > kMaxMultiBatchGemmCalls) {
+  const int64_t outer_loop_total =
+      best_axis >= 0 ? (total_non_reduce_batch / best_size) : 1;
+  const int64_t total_calls = outer_loop_total * reduce_total;
+  if (total_calls > kMaxMultiBatchGemmCalls) {
     return plan;
   }
 
   plan.gemm_batch_count = best_size;
-  plan.left_batch_stride = c_l_strides[best_axis];
-  plan.right_batch_stride = c_r_strides[best_axis];
-  plan.out_batch_stride = c_o_strides[best_axis];
-  plan.loop_total = loop_total;
+  if (best_axis >= 0) {
+    plan.left_batch_stride = c_l_strides[best_axis];
+    plan.right_batch_stride = c_r_strides[best_axis];
+    plan.out_batch_stride = c_o_strides[best_axis];
+  }
+  plan.outer_loop_total = outer_loop_total;
+  plan.reduce_loop_total = reduce_total;
+  plan.loop_total = total_calls;
 
   for (size_t d = 0; d < c_dims.size(); ++d) {
     if (static_cast<int64_t>(d) == best_axis || c_dims[d] <= 1) {
       continue;
     }
-    plan.loop_dims.push_back(c_dims[d]);
-    plan.left_loop_strides.push_back(c_l_strides[d]);
-    plan.right_loop_strides.push_back(c_r_strides[d]);
-    plan.out_loop_strides.push_back(c_o_strides[d]);
+    plan.outer_dims.push_back(c_dims[d]);
+    plan.left_outer_strides.push_back(c_l_strides[d]);
+    plan.right_outer_strides.push_back(c_r_strides[d]);
+    plan.out_outer_strides.push_back(c_o_strides[d]);
   }
   plan.supported = true;
   return plan;
@@ -307,6 +324,54 @@ std::vector<int64_t> ComputePermutedLayoutStrides(
     logical_strides[physical_perm[i]] = phys_strides[i];
   }
   return logical_strides;
+}
+
+std::vector<int64_t> ComputeCompactLayoutMatchingOrder(
+    const std::vector<int64_t> &dims, const std::vector<int64_t> &src_strides) {
+  const size_t ndim = dims.size();
+  if (ndim < 2 || src_strides.size() != ndim ||
+      TensorImpl::ComputeContiguous(dims, src_strides)) {
+    return {};
+  }
+  std::vector<size_t> active;
+  active.reserve(ndim);
+  for (size_t i = 0; i < ndim; ++i) {
+    if (dims[i] <= 0) {
+      return {};
+    }
+    if (dims[i] > 1) {
+      if (src_strides[i] <= 0) {
+        return {};
+      }
+      active.push_back(i);
+    }
+  }
+  if (active.size() < 2) {
+    return {};
+  }
+  std::stable_sort(active.begin(), active.end(), [&](size_t a, size_t b) {
+    return src_strides[a] > src_strides[b];
+  });
+  std::vector<int64_t> compact_strides(ndim, 1);
+  int64_t running = 1;
+  for (auto it = active.rbegin(); it != active.rend(); ++it) {
+    compact_strides[*it] = running;
+    running *= dims[*it];
+  }
+  // Assign valid strides to size-1 dimensions so View/Transpose preserve order.
+  for (int64_t i = static_cast<int64_t>(ndim) - 1; i >= 0; --i) {
+    if (dims[i] == 1) {
+      compact_strides[i] =
+          (i + 1 < static_cast<int64_t>(ndim))
+              ? std::max<int64_t>(1, dims[i + 1] * compact_strides[i + 1])
+              : 1;
+    }
+  }
+  if (TensorImpl::ComputeContiguous(dims, compact_strides) ||
+      !IsCompactPermutedGemmOutputLayout(dims, compact_strides)) {
+    return {};
+  }
+  return compact_strides;
 }
 
 bool ShouldUseDirectStridedAttention(int64_t batch_size, int64_t num_kv_heads,
@@ -630,10 +695,22 @@ void ExecuteStridedMatmulGemm(
   }
 
   const Device device = output->GetDevice();
+  bool has_batch_reduction = false;
+  if (left->Dims().size() == output->Dims().size() &&
+      left->Dims().size() >= 3) {
+    for (size_t d = 0; d + 2 < left->Dims().size(); ++d) {
+      if (left->Dims()[d] != output->Dims()[d]) {
+        has_batch_reduction = true;
+        break;
+      }
+    }
+  }
+
   const auto l_layout = AnalyzeBatchedMatrixLayout(*left);
   const auto r_layout = AnalyzeBatchedMatrixLayout(*right);
   const auto o_layout = AnalyzeBatchedMatrixLayout(*output);
-  if (l_layout.supported && r_layout.supported && o_layout.supported) {
+  if (!has_batch_reduction && l_layout.supported && r_layout.supported &&
+      o_layout.supported) {
     if (!left->IsContiguous()) {
       FeedbackManager::Instance().RecordGemmFastPath(
           op_name, device.type(), *left, left_role,
@@ -663,11 +740,11 @@ void ExecuteStridedMatmulGemm(
   const auto plan =
       TryPlanMultiBatchGemm(*left, *right, output->Dims(), output->Strides());
   if (plan.supported) {
-    // Adaptive cost check: when output is contiguous and multi-batch looping
-    // requires many calls on tiny tensors, selective materialization into a
-    // single strided-batched GEMM can be faster than host-dispatch looping.
+    // Adaptive cost check: when output is contiguous and non-reducing
+    // multi-batch looping requires many calls on tiny tensors, selective
+    // materialization into a single strided-batched GEMM can be faster.
     bool use_multi_batch = true;
-    if (output->IsContiguous() && plan.loop_total > 1 &&
+    if (!has_batch_reduction && output->IsContiguous() && plan.loop_total > 1 &&
         !left->Impl()->HasBroadcastStride() &&
         !right->Impl()->HasBroadcastStride()) {
       const auto &cost = GemmHardwareCostModel::Default();
@@ -720,37 +797,60 @@ void ExecuteStridedMatmulGemm(
       o_inner.batch_count = plan.gemm_batch_count;
       o_inner.batch_stride = plan.out_batch_stride;
 
-      const size_t loop_rank = plan.loop_dims.size();
-      std::vector<int64_t> idx(loop_rank, 0);
-      for (int64_t iter = 0; iter < plan.loop_total; ++iter) {
-        int64_t l_off = 0;
-        int64_t r_off = 0;
+      const size_t outer_rank = plan.outer_dims.size();
+      const size_t reduce_rank = plan.reduce_dims.size();
+      std::vector<int64_t> outer_idx(outer_rank, 0);
+      for (int64_t o_iter = 0; o_iter < plan.outer_loop_total; ++o_iter) {
+        int64_t l_outer_off = 0;
+        int64_t r_outer_off = 0;
         int64_t o_off = 0;
-        for (size_t d = 0; d < loop_rank; ++d) {
-          l_off += idx[d] * plan.left_loop_strides[d];
-          r_off += idx[d] * plan.right_loop_strides[d];
-          o_off += idx[d] * plan.out_loop_strides[d];
+        for (size_t d = 0; d < outer_rank; ++d) {
+          l_outer_off += outer_idx[d] * plan.left_outer_strides[d];
+          r_outer_off += outer_idx[d] * plan.right_outer_strides[d];
+          o_off += outer_idx[d] * plan.out_outer_strides[d];
         }
-        auto params = BuildColMajorGemmParams(
-            l_base + static_cast<size_t>(l_off) * in_elem_bytes, l_inner,
-            want_left_trans,
-            r_base + static_cast<size_t>(r_off) * in_elem_bytes, r_inner,
-            want_right_trans,
-            o_base + static_cast<size_t>(o_off) * out_elem_bytes, o_inner,
-            m_out, n_out, k_dim, input_dtype, output_dtype);
-        Dispatcher::Instance().Call<void>({device.type(), "Gemm"}, device,
-                                          params);
 
-        for (int64_t d = static_cast<int64_t>(loop_rank) - 1; d >= 0; --d) {
-          if (++idx[d] < plan.loop_dims[d]) {
+        std::vector<int64_t> red_idx(reduce_rank, 0);
+        for (int64_t r_iter = 0; r_iter < plan.reduce_loop_total; ++r_iter) {
+          int64_t l_off = l_outer_off;
+          int64_t r_off = r_outer_off;
+          for (size_t d = 0; d < reduce_rank; ++d) {
+            l_off += red_idx[d] * plan.left_reduce_strides[d];
+            r_off += red_idx[d] * plan.right_reduce_strides[d];
+          }
+          const float beta = (r_iter == 0) ? 0.0f : 1.0f;
+          auto params = BuildColMajorGemmParams(
+              l_base + static_cast<size_t>(l_off) * in_elem_bytes, l_inner,
+              want_left_trans,
+              r_base + static_cast<size_t>(r_off) * in_elem_bytes, r_inner,
+              want_right_trans,
+              o_base + static_cast<size_t>(o_off) * out_elem_bytes, o_inner,
+              m_out, n_out, k_dim, input_dtype, output_dtype, /*alpha=*/1.0f,
+              beta);
+          Dispatcher::Instance().Call<void>({device.type(), "Gemm"}, device,
+                                            params);
+
+          for (int64_t d = static_cast<int64_t>(reduce_rank) - 1; d >= 0; --d) {
+            if (++red_idx[d] < plan.reduce_dims[d]) {
+              break;
+            }
+            red_idx[d] = 0;
+          }
+        }
+
+        for (int64_t d = static_cast<int64_t>(outer_rank) - 1; d >= 0; --d) {
+          if (++outer_idx[d] < plan.outer_dims[d]) {
             break;
           }
-          idx[d] = 0;
+          outer_idx[d] = 0;
         }
       }
       return;
     }
   }
+
+  CHECK(!has_batch_reduction)
+      << "Batch-reducing GEMM fallback requires a supported multi-batch plan";
 
   GemmMatrixLayout prep_l_layout;
   GemmMatrixLayout prep_r_layout;

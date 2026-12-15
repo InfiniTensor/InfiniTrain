@@ -52,17 +52,28 @@ ApplyRotaryEmbedding(const std::shared_ptr<Tensor> &xq,
                      const std::shared_ptr<Tensor> &freqs_cis,
                      bool rotary_interleaved) {
   const auto &x_shape = xq->Dims();  // (B, T, H, D)
+  const int64_t B = x_shape[0];
   const int64_t T = x_shape[1];
   const int64_t D = x_shape[3];
 
-  // Cache contiguous head-broadcast cos/sin tables [1, T, H, D/2] keyed by
-  // (freqs_cis storage, offset, T, H, D, dtype, device). Eliminates per-layer
-  // SliceForward + Cast calls AND enables 4D->2D broadcast coalescing in
-  // MulForward/Backward.
-  auto get_cached_trig = [&](int64_t num_heads, DataType target_dtype) {
+  // Cache contiguous cos/sin tables keyed by (freqs_cis storage, offset, B/1,
+  // T, H, D, dtype, device). When the materialized table fits comfortably in
+  // cache (<= 8M elems, ~16 MB BF16), broadcast along B too so downstream
+  // MulForward/Backward hits the vectorized NoBroadcast fast path (~2.1x
+  // faster than 2D broadcast); otherwise keep [1, T, H, D/2] for 2D coalescing.
+  auto get_cached_trig = [&](int64_t batch_dim, int64_t num_heads,
+                             DataType target_dtype) {
+    const Device dev = xq->GetDevice();
+    const bool expand_batch =
+        dev.type() == Device::DeviceType::kPrivateUse1 && batch_dim > 1 &&
+        !freqs_cis->requires_grad() &&
+        (batch_dim * T * num_heads * (D / 2) <= (8LL << 20));
+    const int64_t cached_b = expand_batch ? batch_dim : 1;
+
     struct TrigKey {
       uint64_t storage_id;
       int64_t storage_offset;
+      int64_t b;
       int64_t t;
       int64_t h;
       int64_t d;
@@ -70,26 +81,26 @@ ApplyRotaryEmbedding(const std::shared_ptr<Tensor> &xq,
       int dev_type;
       int dev_idx;
       bool operator<(const TrigKey &o) const {
-        return std::tie(storage_id, storage_offset, t, h, d, dtype, dev_type,
+        return std::tie(storage_id, storage_offset, b, t, h, d, dtype, dev_type,
                         dev_idx) <
-               std::tie(o.storage_id, o.storage_offset, o.t, o.h, o.d, o.dtype,
-                        o.dev_type, o.dev_idx);
+               std::tie(o.storage_id, o.storage_offset, o.b, o.t, o.h, o.d,
+                        o.dtype, o.dev_type, o.dev_idx);
       }
     };
     static auto *mu = new std::mutex();
     static auto *cache = new std::map<
         TrigKey, std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>>();
 
-    const Device dev = xq->GetDevice();
     const TrigKey key{freqs_cis->Storage()->UniqueId(),
                       freqs_cis->StorageOffset(),
+                      cached_b,
                       T,
                       num_heads,
                       D,
                       static_cast<int>(target_dtype),
                       static_cast<int>(dev.type()),
                       dev.index()};
-    {
+    if (!freqs_cis->requires_grad()) {
       std::lock_guard<std::mutex> lock(*mu);
       auto it = cache->find(key);
       if (it != cache->end()) {
@@ -108,13 +119,22 @@ ApplyRotaryEmbedding(const std::shared_ptr<Tensor> &xq,
       if (num_heads > 1 && dev.type() == Device::DeviceType::kPrivateUse1) {
         t = t->RepeatInterleave(num_heads, 2);
       }
+      if (cached_b > 1) {
+        t = t->RepeatInterleave(cached_b, 0);
+      }
       return t;
     };
     auto c = prep(cos_sin->Slice(-1, 0, 1, 1)->Squeeze(-1));
     auto s = prep(cos_sin->Slice(-1, 1, 2, 1)->Squeeze(-1));
-    std::lock_guard<std::mutex> lock(*mu);
-    auto [it, _] = cache->emplace(key, std::make_pair(c, s));
-    return it->second;
+    if (!freqs_cis->requires_grad()) {
+      std::lock_guard<std::mutex> lock(*mu);
+      if (cache->size() >= 16) {
+        cache->clear();
+      }
+      auto [it, _] = cache->emplace(key, std::make_pair(c, s));
+      return it->second;
+    }
+    return std::make_pair(c, s);
   };
 
   auto slice_pair = [rotary_interleaved](const std::shared_ptr<Tensor> &x) {
@@ -141,7 +161,7 @@ ApplyRotaryEmbedding(const std::shared_ptr<Tensor> &xq,
   };
 
   auto rotate = [&](const std::shared_ptr<Tensor> &x) {
-    auto [c, s] = get_cached_trig(x->Dims()[2], x->Dtype());
+    auto [c, s] = get_cached_trig(B, x->Dims()[2], x->Dtype());
     auto [left, right] = slice_pair(x);
     auto rotated_left = left * c - right * s;
     auto rotated_right = left * s + right * c;
@@ -216,19 +236,18 @@ std::shared_ptr<Tensor> ScaledDotProductAttention(
 
   if (use_direct_strided) {
     if (n_rep > 1) {
-      // Zero-copy 5D GQA path: avoids Q->Contiguous() and writes Y directly
-      // into [B, T_q, KV, n_rep, D] (contiguous [B, T_q, H, D]) via
-      // Output-Layout-Aware Strided GEMM.
+      // Zero-copy 5D broadcast GQA path: avoids Q->Contiguous(), Expand nodes,
+      // and intermediate grad_k/grad_v buffers by using broadcast-reducing
+      // Output-Layout-Aware Strided GEMM directly into [B, T, H/KV, D].
       auto q_5d = q->View({B, num_gqa_groups, n_rep, T_q, D});
-      auto kt_5d = k->Transpose(-2, -1)->Unsqueeze(2)->Expand(
-          {B, num_gqa_groups, n_rep, D, T_k});
+      auto kt_5d = k->Transpose(-2, -1)->Unsqueeze(2);
       auto scores = q_5d->Matmul(kt_5d) * scale;
       if (mask) {
         auto att_mask = AlignMaskForFoldedGqa(mask, num_gqa_groups, n_rep);
         scores = scores->MaskedFill(att_mask, mask_fill_value);
       }
       auto probs = nn::function::Softmax(scores, -1);
-      auto v_5d = v->Unsqueeze(2)->Expand({B, num_gqa_groups, n_rep, T_k, D});
+      auto v_5d = v->Unsqueeze(2);
       auto y_5d = std::make_shared<autograd::Matmul>(
                       std::vector<int64_t>{0, 3, 1, 2, 4})
                       ->Apply({probs, v_5d})[0];
