@@ -1,5 +1,8 @@
 #include "infini_train/src/kernels/cuda/common/gemm.cuh"
 
+#include <cstdlib>
+#include <cstring>
+
 #include <cublas_v2.h>
 
 #include "glog/logging.h"
@@ -40,6 +43,16 @@ cudaDataType_t ToCudaDataType(DataType dt) {
   }
 }
 
+bool AllowTf32() {
+  static const bool enabled = []() {
+    const char *env = std::getenv("INFINI_ALLOW_TF32");
+    return env != nullptr &&
+           (std::strcmp(env, "1") == 0 || std::strcmp(env, "true") == 0 ||
+            std::strcmp(env, "ON") == 0);
+  }();
+  return enabled;
+}
+
 }  // namespace
 
 void Gemm(Device device, GemmParams p) {
@@ -62,9 +75,13 @@ void Gemm(Device device, GemmParams p) {
   const cudaDataType_t type_a = ToCudaDataType(p.input_dtype);
   const cudaDataType_t type_b = ToCudaDataType(p.input_dtype);
   const cudaDataType_t type_c = ToCudaDataType(p.output_dtype);
-  // Always use CUBLAS_COMPUTE_32F: required for bf16/fp16 correctness,
-  // and fine for fp32 (same compute path).
-  const cublasComputeType_t compute_type = CUBLAS_COMPUTE_32F;
+  // Default CUBLAS_COMPUTE_32F preserves strict IEEE FP32 accuracy; opt-in
+  // INFINI_ALLOW_TF32=1 enables TF32 TensorCore fast path for FP32 inputs.
+  const cublasComputeType_t compute_type =
+      (p.input_dtype == DataType::kFLOAT32 &&
+       p.output_dtype == DataType::kFLOAT32 && AllowTf32())
+          ? CUBLAS_COMPUTE_32F_FAST_TF32
+          : CUBLAS_COMPUTE_32F;
 
   if (p.batch_count == 1) {
     CUBLAS_CHECK(cublasGemmEx(blas_handle, trans_a, trans_b, p.m, p.n, p.k,

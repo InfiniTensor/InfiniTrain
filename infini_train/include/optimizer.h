@@ -36,6 +36,8 @@ class Optimizer {
   virtual std::unordered_map<std::string, std::shared_ptr<Tensor>> StateDict()
       const;
 
+  const std::vector<std::shared_ptr<Tensor>> &Parameters() const;
+
   NamedParameterList NamedParameters() const;
 
   virtual void LoadStateDict(
@@ -65,16 +67,40 @@ inline constexpr std::string_view kAdamOptimizerPrefix = "adam.";
 inline constexpr std::string_view kAdamFirstMomentPrefix = "adam.m.";
 inline constexpr std::string_view kAdamSecondMomentPrefix = "adam.v.";
 inline constexpr std::string_view kAdamStepKey = "adam.t";
+inline constexpr std::string_view kSgdOptimizerPrefix = "sgd.";
+inline constexpr std::string_view kSgdMomentumBufferPrefix =
+    "sgd.momentum_buffer.";
+inline constexpr std::string_view kSgdStepKey = "sgd.t";
 
 class SGD : public Optimizer {
  public:
-  SGD(const std::vector<std::shared_ptr<Tensor>> &params, float learning_rate);
-  SGD(const NamedParameterList &named_params, float learning_rate);
+  SGD(const std::vector<std::shared_ptr<Tensor>> &params, float learning_rate,
+      float momentum = 0.0f, float weight_decay = 0.0f);
+  SGD(const NamedParameterList &named_params, float learning_rate,
+      float momentum = 0.0f, float weight_decay = 0.0f);
 
   void Step() override;
 
-  static OptimizerCreator Create(float learning_rate);
-  static OptimizerCreatorNamed CreateNamed(float learning_rate);
+  std::unordered_map<std::string, std::shared_ptr<Tensor>> StateDict()
+      const override;
+
+  void LoadStateDict(
+      const std::unordered_map<std::string, std::shared_ptr<Tensor>>
+          &state_dict) override;
+
+  static OptimizerCreator Create(float learning_rate, float momentum = 0.0f,
+                                 float weight_decay = 0.0f);
+  static OptimizerCreatorNamed CreateNamed(float learning_rate,
+                                           float momentum = 0.0f,
+                                           float weight_decay = 0.0f);
+
+ private:
+  void InitMomentumBuffers();
+
+  int64_t t_ = 0;
+  const float momentum_ = 0.0f;
+  const float weight_decay_ = 0.0f;
+  std::vector<std::shared_ptr<Tensor>> momentum_buffers_;
 };
 
 class Adam : public Optimizer {
