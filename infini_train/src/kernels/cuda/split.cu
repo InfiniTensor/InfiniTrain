@@ -160,6 +160,10 @@ std::shared_ptr<Tensor> LaunchSplitBackward(
                   cudaMemcpyHostToDevice, stream);
 
   int64_t total_elements = N * H_in * W;
+  if (total_elements == 0) {
+    cudaFreeAsync(device_ptr, stream);
+    return grad_input;
+  }
   int threads_per_block = 256;
   int num_blocks = (total_elements + threads_per_block - 1) / threads_per_block;
 

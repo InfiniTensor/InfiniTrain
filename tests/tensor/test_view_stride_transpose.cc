@@ -12,6 +12,7 @@
 
 #include "gtest/gtest.h"
 
+#include "infini_train/include/autocast.h"
 #include "infini_train/include/autograd/grad_mode.h"
 #include "infini_train/include/autograd/linear.h"
 #include "infini_train/include/datatype.h"
@@ -852,6 +853,161 @@ TEST_P(ViewStrideTransposeTest,
   go_ref->Fill(0.5f);
   k_rep_ref->Backward(go_ref);
   ExpectTensorsClose(k_src->grad(), k_ref_src->grad(), 1e-4f);
+}
+
+TEST_P(ViewStrideTransposeTest, BroadcastStridedRoPEAndBackwardGradZeroCopy) {
+  using Dims = std::vector<int64_t>;
+  const auto dev = GetDevice();
+  const auto f32 = DataType::kFLOAT32;
+  const int64_t B = 2, T = 3, H = 2, D = 4;
+
+  std::vector<float> x_vals(B * T * H * D);
+  for (size_t i = 0; i < x_vals.size(); ++i) {
+    x_vals[i] = 0.05f * static_cast<float>(static_cast<int>(i % 13) - 6);
+  }
+  std::vector<float> freq_vals(1 * T * 1 * D);
+  for (size_t i = 0; i < freq_vals.size(); ++i) {
+    freq_vals[i] = 0.1f * static_cast<float>((i % 9) + 1);
+  }
+
+  auto make_f32 = [&](const std::vector<float> &d, const Dims &s) {
+    auto t = std::make_shared<Tensor>(d.data(), s, f32, dev);
+    t->RequiresGrad();
+    return t;
+  };
+
+  auto &fb = infini_train::utils::StridedFeedback::Instance();
+  fb.ResetForTest();
+
+  // Case 1: Same-dtype FP32 non-contiguous broadcast (RoPE interleaved slices
+  // [B, T, H, D/2] with non-contiguous [1, T, 1, D/2] cos/sin and transposed
+  // grad_output).
+  auto x = make_f32(x_vals, {B, T, H, D});
+  auto cos_src = make_f32(freq_vals, {1, T, 1, D});
+  auto sin_src = make_f32(freq_vals, {1, T, 1, D});
+  auto x_ref = make_f32(x_vals, {B, T, H, D});
+  auto cos_src_ref = make_f32(freq_vals, {1, T, 1, D});
+  auto sin_src_ref = make_f32(freq_vals, {1, T, 1, D});
+
+  auto left = x->Slice(-1, 0, D, 2);
+  auto right = x->Slice(-1, 1, D, 2);
+  auto cos_v = cos_src->Slice(-1, 0, D, 2);
+  auto sin_v = sin_src->Slice(-1, 1, D, 2);
+  ASSERT_FALSE(left->IsContiguous());
+  ASSERT_FALSE(cos_v->IsContiguous());
+  auto out = (left * cos_v - right * sin_v)->Transpose(1, 2);
+
+  auto left_ref = x_ref->Slice(-1, 0, D, 2)->Contiguous();
+  auto right_ref = x_ref->Slice(-1, 1, D, 2)->Contiguous();
+  auto cos_ref = cos_src_ref->Slice(-1, 0, D, 2)->Contiguous();
+  auto sin_ref = sin_src_ref->Slice(-1, 1, D, 2)->Contiguous();
+  auto out_ref = (left_ref * cos_ref - right_ref * sin_ref)->Transpose(1, 2);
+  ExpectTensorsClose(out, out_ref, 1e-5f);
+
+  std::vector<float> go_vals(B * T * H * (D / 2));
+  for (size_t i = 0; i < go_vals.size(); ++i) {
+    go_vals[i] = 0.03f * static_cast<float>(static_cast<int>(i % 7) - 3);
+  }
+  // Transposed non-contiguous grad_output flowing into TransposeBackward ->
+  // BinaryBackward -> SliceBackward.
+  auto go_base =
+      std::make_shared<Tensor>(go_vals.data(), Dims{B, T, H, D / 2}, f32, dev);
+  auto go = go_base->Transpose(1, 2);
+  out->Backward(go);
+  out_ref->Backward(go->Contiguous());
+  ExpectTensorsClose(x->grad(), x_ref->grad(), 1e-4f);
+  ExpectTensorsClose(cos_src->grad(), cos_src_ref->grad(), 1e-4f);
+  ExpectTensorsClose(sin_src->grad(), sin_src_ref->grad(), 1e-4f);
+
+  if (dev.IsCUDA() && !infini_train::utils::StridedForceFallback()) {
+    EXPECT_EQ(fb.TotalFallbacks(), 0);
+    EXPECT_GT(fb.TotalHits(), 0);
+  }
+
+  // Case 2A & 2B exercise BF16/Autocast CUDA paths (CPU elementwise only
+  // supports FP32).
+  if (dev.IsCUDA()) {
+    // Case 2A: Same-dtype BF16 non-contiguous broadcast forward & backward.
+    auto x_f32_2a = make_f32(x_vals, {B, T, H, D});
+    auto cos_f32_2a = make_f32(freq_vals, {1, T, 1, D});
+    auto x_bf16 = std::make_shared<Tensor>(x_f32_2a->To(DataType::kBFLOAT16));
+    x_bf16->RequiresGrad();
+    auto cos_bf16 =
+        std::make_shared<Tensor>(cos_f32_2a->To(DataType::kBFLOAT16));
+    cos_bf16->RequiresGrad();
+    auto x_bf16_ref =
+        std::make_shared<Tensor>(x_f32_2a->To(DataType::kBFLOAT16));
+    x_bf16_ref->RequiresGrad();
+    auto cos_bf16_ref =
+        std::make_shared<Tensor>(cos_f32_2a->To(DataType::kBFLOAT16));
+    cos_bf16_ref->RequiresGrad();
+
+    auto prod_bf16 = (x_bf16->Slice(-1, 0, D, 2) * cos_bf16->Slice(-1, 0, D, 2))
+                         ->Transpose(1, 2);
+    auto prod_bf16_ref = (x_bf16_ref->Slice(-1, 0, D, 2)->Contiguous() *
+                          cos_bf16_ref->Slice(-1, 0, D, 2)->Contiguous())
+                             ->Transpose(1, 2);
+    {
+      autograd::NoGradGuard no_grad;
+      ExpectTensorsClose(std::make_shared<Tensor>(prod_bf16->To(f32)),
+                         std::make_shared<Tensor>(prod_bf16_ref->To(f32)),
+                         1e-2f);
+    }
+    auto go_bf_base = std::make_shared<Tensor>(
+        std::make_shared<Tensor>(go_vals.data(), Dims{B, T, H, D / 2}, f32, dev)
+            ->To(DataType::kBFLOAT16));
+    auto go_bf = go_bf_base->Transpose(1, 2);
+    prod_bf16->Backward(go_bf);
+    prod_bf16_ref->Backward(go_bf->Contiguous());
+    {
+      autograd::NoGradGuard no_grad;
+      ExpectTensorsClose(std::make_shared<Tensor>(x_bf16->grad()->To(f32)),
+                         std::make_shared<Tensor>(x_bf16_ref->grad()->To(f32)),
+                         2e-2f);
+      ExpectTensorsClose(
+          std::make_shared<Tensor>(cos_bf16->grad()->To(f32)),
+          std::make_shared<Tensor>(cos_bf16_ref->grad()->To(f32)), 5e-2f);
+    }
+
+    // Case 2B: Mixed BF16 activation slice (from Autocast Linear) * FP32 cos_v
+    // broadcast (exact LLaMA RoPE pattern).
+    auto x_lin = make_f32(x_vals, {B * T, H * D});
+    std::vector<float> w_vals(H * D * H * D, 0.1f);
+    auto w_lin = make_f32(w_vals, {H * D, H * D});
+    auto cos_m = make_f32(freq_vals, {1, T, 1, D});
+
+    auto x_lin_ref = make_f32(x_vals, {B * T, H * D});
+    auto w_lin_ref = make_f32(w_vals, {H * D, H * D});
+    auto cos_m_ref = make_f32(freq_vals, {1, T, 1, D});
+
+    std::shared_ptr<Tensor> prod_mixed, prod_mixed_ref;
+    {
+      AutocastGuard autocast_guard(dev.type(), DataType::kBFLOAT16);
+      auto q =
+          std::make_shared<autograd::Linear>()->Apply({x_lin, w_lin})[0]->View(
+              {B, T, H, D});
+      prod_mixed = q->Slice(-1, 0, D, 2) * cos_m->Slice(-1, 0, D, 2);
+
+      auto q_ref = std::make_shared<autograd::Linear>()
+                       ->Apply({x_lin_ref, w_lin_ref})[0]
+                       ->View({B, T, H, D});
+      prod_mixed_ref = q_ref->Slice(-1, 0, D, 2)->Contiguous() *
+                       cos_m_ref->Slice(-1, 0, D, 2)->Contiguous();
+    }
+    ExpectTensorsClose(prod_mixed, prod_mixed_ref, 5e-2f);
+
+    auto go_m =
+        std::make_shared<Tensor>(go_vals.data(), prod_mixed->Dims(), f32, dev);
+    prod_mixed->Backward(go_m);
+    prod_mixed_ref->Backward(go_m);
+    ExpectTensorsClose(x_lin->grad(), x_lin_ref->grad(), 5e-2f);
+    ExpectTensorsClose(w_lin->grad(), w_lin_ref->grad(), 5e-2f);
+    ExpectTensorsClose(cos_m->grad(), cos_m_ref->grad(), 5e-2f);
+
+    if (!infini_train::utils::StridedForceFallback()) {
+      EXPECT_EQ(fb.TotalFallbacks(), 0);
+    }
+  }
 }
 
 INFINI_TRAIN_REGISTER_TEST(ViewStrideTransposeTest);

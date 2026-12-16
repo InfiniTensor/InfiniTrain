@@ -307,7 +307,17 @@ Tensor Tensor::To(Device device) {
   }
 
   if (!IsContiguous()) {
-    return Contiguous()->To(device);
+    auto contig_view = std::make_shared<Tensor>(*this, 0, dims_, strides_);
+    auto contig = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+        {buffer_device.type(), "ContiguousForward"}, contig_view);
+    Tensor new_tensor = contig->To(device);
+    if (grad_) {
+      new_tensor.grad_ = std::make_unique<Tensor>(grad_->To(device));
+    }
+    new_tensor.requires_grad_ = requires_grad_;
+    new_tensor.sequence_parallel_ = sequence_parallel_;
+    new_tensor.is_expert_parallel_ = is_expert_parallel_;
+    return new_tensor;
   }
 
   Tensor new_tensor;
@@ -388,6 +398,8 @@ void Tensor::CopyFrom(const Tensor &src) {
   CHECK_EQ(NumElements(), src.NumElements())
       << "Tensor::CopyFrom element count mismatch";
   CHECK(Dims() == src.Dims()) << "Tensor::CopyFrom shape mismatch";
+  CHECK(IsContiguous())
+      << "Tensor::CopyFrom destination tensor must be contiguous";
 
   if (!src.IsContiguous()) {
     auto src_copy = std::make_shared<Tensor>(src, 0, src.Dims(), src.Strides());

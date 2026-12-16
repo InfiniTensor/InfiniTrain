@@ -7,11 +7,14 @@
 
 #include "glog/logging.h"
 
+#include "infini_train/include/common/cuda/kernel_helper.cuh"
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/dtype_dispatch.h"
 #include "infini_train/include/tensor.h"
 
+#include "infini_train/src/core/runtime/cuda/cuda_dispatch.h"
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
 
 namespace infini_train::kernels::cuda {
@@ -145,7 +148,7 @@ __global__ void ExpandBackwardKernel(const T *__restrict__ src,
   if (in_linear >= in_numel) {
     return;
   }
-  T acc = static_cast<T>(0);
+  float acc = 0.0f;
 
   // decode input coordinate
   int64_t in_coord[kMaxExpandDims];
@@ -177,9 +180,9 @@ __global__ void ExpandBackwardKernel(const T *__restrict__ src,
     for (int d = 0; d < meta.out_rank; ++d) {
       out_linear += out_coord[d] * meta.out_strides[d];
     }
-    acc += src[out_linear];
+    acc += common::cuda::Cast<float>(src[out_linear]);
   }
-  dst[in_linear] = acc;
+  dst[in_linear] = common::cuda::Cast<T>(acc);
 }
 }  // namespace
 
@@ -228,22 +231,20 @@ std::shared_ptr<Tensor> ExpandBackward(
           ->cuda_stream();
 
   const int64_t in_numel = static_cast<int64_t>(grad_input->NumElements());
+  if (in_numel == 0) {
+    return grad_input;
+  }
   constexpr int kThreads = 256;
   const int blocks = static_cast<int>((in_numel + kThreads - 1) / kThreads);
-  const size_t elem_size = kDataTypeToSize.at(grad_output->Dtype());
-  if (elem_size == 4) {
-    ExpandBackwardKernel<float><<<blocks, kThreads, 0, cuda_stream>>>(
-        static_cast<const float *>(contig->DataPtr()),
-        static_cast<float *>(grad_input->DataPtr()), in_numel, broadcast_factor,
-        meta);
-  } else if (elem_size == 8) {
-    ExpandBackwardKernel<double><<<blocks, kThreads, 0, cuda_stream>>>(
-        static_cast<const double *>(contig->DataPtr()),
-        static_cast<double *>(grad_input->DataPtr()), in_numel,
-        broadcast_factor, meta);
-  } else {
-    LOG(FATAL) << "ExpandBackward: unsupported element size " << elem_size;
-  }
+  core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
+      grad_output->Dtype(),
+      [=]<typename T>() {
+        ExpandBackwardKernel<T><<<blocks, kThreads, 0, cuda_stream>>>(
+            static_cast<const T *>(contig->DataPtr()),
+            static_cast<T *>(grad_input->DataPtr()), in_numel,
+            broadcast_factor, meta);
+      },
+      "CUDA ExpandBackward");
   return grad_input;
 }
 

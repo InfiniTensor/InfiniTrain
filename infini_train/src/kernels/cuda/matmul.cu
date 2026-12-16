@@ -1,19 +1,26 @@
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <vector>
 
 #include <cublas_v2.h>
+#include <cuda_runtime.h>
+
+#include "glog/logging.h"
 
 #include "infini_train/include/common/cuda/common_cuda.h"
+#include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
 #include "infini_train/include/utils/strided_feedback.h"
 
+#include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
 #include "infini_train/src/kernels/cuda/common/gemm.cuh"
 
 namespace infini_train::kernels::cuda {
@@ -47,6 +54,99 @@ std::shared_ptr<Tensor> EnsureContiguous(const std::shared_ptr<Tensor> &t) {
   return Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
       {t->GetDevice().type(), "ContiguousForward"}, t);
 }
+
+#if !defined(USE_COREX) && !defined(__ILUVATAR__)
+constexpr int kMaxOuterBatchDims = 8;
+
+struct OuterBatchGemmDesc {
+  int num_outer_dims;
+  int64_t outer_dims[kMaxOuterBatchDims];
+  int64_t a_outer_strides[kMaxOuterBatchDims];
+  int64_t b_outer_strides[kMaxOuterBatchDims];
+  const uint8_t *base_a;
+  const uint8_t *base_b;
+  uint8_t *base_c;
+  int64_t bs;
+  int64_t inner_bs;
+  int64_t a_inner_stride_bytes;
+  int64_t b_inner_stride_bytes;
+  int64_t c_mat_bytes;
+  int64_t elem_sz_a;
+  int64_t elem_sz_b;
+};
+
+__device__ int64_t CalcOuterOffsetDevice(int num_outer_dims,
+                                         const int64_t *dims,
+                                         const int64_t *strides,
+                                         int64_t outer_idx) {
+  int64_t offset = 0;
+  int64_t rem = outer_idx;
+  for (int d = num_outer_dims - 1; d >= 0; --d) {
+    if (dims[d] <= 1) {
+      continue;
+    }
+    const int64_t coord = rem % dims[d];
+    rem /= dims[d];
+    offset += coord * strides[d];
+  }
+  return offset;
+}
+
+__global__ void FillBatchedGemmPtrsKernel(OuterBatchGemmDesc desc,
+                                          const void **ptrs_a,
+                                          const void **ptrs_b,
+                                          void **ptrs_c) {
+  const int64_t idx =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= desc.bs) {
+    return;
+  }
+  const int64_t o = idx / desc.inner_bs;
+  const int64_t h = idx % desc.inner_bs;
+  const int64_t off_a = CalcOuterOffsetDevice(
+      desc.num_outer_dims, desc.outer_dims, desc.a_outer_strides, o);
+  const int64_t off_b = CalcOuterOffsetDevice(
+      desc.num_outer_dims, desc.outer_dims, desc.b_outer_strides, o);
+  ptrs_a[idx] = desc.base_a + off_a * desc.elem_sz_a +
+                h * desc.a_inner_stride_bytes;
+  ptrs_b[idx] = desc.base_b + off_b * desc.elem_sz_b +
+                h * desc.b_inner_stride_bytes;
+  ptrs_c[idx] = desc.base_c + idx * desc.c_mat_bytes;
+}
+
+bool DisablePointerBatchedGemm() {
+  static const bool kDisabled = []() {
+    const char *env = std::getenv("INFINI_TRAIN_DISABLE_BATCHED_PTR_GEMM");
+    return env != nullptr && env[0] == '1';
+  }();
+  return kDisabled;
+}
+
+cublasOperation_t ToCublasOperationLocal(GemmTranspose op) {
+  switch (op) {
+    case GemmTranspose::kNoTranspose:
+      return CUBLAS_OP_N;
+    case GemmTranspose::kTranspose:
+      return CUBLAS_OP_T;
+  }
+  LOG(FATAL) << "Matmul: unsupported transpose flag";
+  return CUBLAS_OP_N;
+}
+
+cudaDataType_t ToCudaDataTypeLocal(DataType dt) {
+  switch (dt) {
+    case DataType::kFLOAT32:
+      return CUDA_R_32F;
+    case DataType::kBFLOAT16:
+      return CUDA_R_16BF;
+    case DataType::kFLOAT16:
+      return CUDA_R_16F;
+    default:
+      LOG(FATAL) << "Matmul: unsupported DataType " << static_cast<int>(dt);
+      return CUDA_R_32F;
+  }
+}
+#endif
 
 int64_t OuterBatchElemOffset(const std::vector<int64_t> &dims,
                              const std::vector<int64_t> &strides,
@@ -240,6 +340,68 @@ void DispatchBatchedGemm(const Device &device, const BlasMatrixView &view_a,
   const int64_t stride_a = inner_bs > 1 ? view_a.inner_batch_stride : 0;
   const int64_t stride_b = inner_bs > 1 ? view_b.inner_batch_stride : 0;
   const int64_t stride_c = inner_bs > 1 ? c_mat_elems : 0;
+
+#if !defined(USE_COREX) && !defined(__ILUVATAR__)
+  const int num_outer_dims = static_cast<int>(rank) - 3;
+  if (!DisablePointerBatchedGemm() && outer_bs > 1 && bs > 0 &&
+      m_gemm > 0 && n_gemm > 0 && num_outer_dims > 0 &&
+      num_outer_dims <= kMaxOuterBatchDims &&
+      bs <= std::numeric_limits<int>::max()) {
+    OuterBatchGemmDesc desc{};
+    desc.num_outer_dims = num_outer_dims;
+    for (int d = 0; d < num_outer_dims; ++d) {
+      desc.outer_dims[d] = a_dims[d];
+      desc.a_outer_strides[d] = a_strides[d];
+      desc.b_outer_strides[d] = b_strides[d];
+    }
+    desc.base_a = base_a;
+    desc.base_b = base_b;
+    desc.base_c = base_c;
+    desc.bs = bs;
+    desc.inner_bs = std::max<int64_t>(inner_bs, 1);
+    desc.a_inner_stride_bytes = stride_a * elem_sz_a;
+    desc.b_inner_stride_bytes = stride_b * elem_sz_b;
+    desc.c_mat_bytes = c_mat_elems * elem_sz_c;
+    desc.elem_sz_a = elem_sz_a;
+    desc.elem_sz_b = elem_sz_b;
+
+    auto *guard_impl = core::GetDeviceGuardImpl(device.type());
+    const cudaStream_t stream =
+        dynamic_cast<core::cuda::CudaStream *>(guard_impl->GetStream(device))
+            ->cuda_stream();
+    const cublasHandle_t blas_handle =
+        dynamic_cast<core::cuda::CudaBlasHandle *>(
+            guard_impl->GetBlasHandle(device))
+            ->cublas_handle();
+
+    void **d_ptrs = nullptr;
+    CUDA_CHECK(cudaMallocAsync(
+        &d_ptrs, static_cast<size_t>(3 * bs) * sizeof(void *), stream));
+    const void **d_a = const_cast<const void **>(d_ptrs);
+    const void **d_b = d_a + bs;
+    void **d_c = d_ptrs + 2 * bs;
+
+    constexpr int kThreads = 256;
+    const int blocks = static_cast<int>((bs + kThreads - 1) / kThreads);
+    FillBatchedGemmPtrsKernel<<<blocks, kThreads, 0, stream>>>(
+        desc, d_a, d_b, d_c);
+    CUDA_CHECK(cudaGetLastError());
+
+    const float alpha = 1.0f;
+    const float beta = 0.0f;
+    const cudaDataType_t type_a = ToCudaDataTypeLocal(input_dtype);
+    const cudaDataType_t type_b = ToCudaDataTypeLocal(input_dtype);
+    const cudaDataType_t type_c = ToCudaDataTypeLocal(output_dtype);
+    CUBLAS_CHECK(cublasGemmBatchedEx(
+        blas_handle, ToCublasOperationLocal(view_a.trans),
+        ToCublasOperationLocal(view_b.trans), m_gemm, n_gemm, k_gemm,
+        &alpha, d_a, type_a, view_a.ld, d_b, type_b, view_b.ld, &beta,
+        d_c, type_c, m_gemm, static_cast<int>(bs), CUBLAS_COMPUTE_32F,
+        CUBLAS_GEMM_DEFAULT));
+    CUDA_CHECK(cudaFreeAsync(d_ptrs, stream));
+    return;
+  }
+#endif
 
   for (int64_t o = 0; o < outer_bs; ++o) {
     const int64_t off_a = OuterBatchElemOffset(a_dims, a_strides, o);
