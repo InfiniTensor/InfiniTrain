@@ -241,8 +241,8 @@ std::shared_ptr<Tensor> ExpandBackward(
       [=]<typename T>() {
         ExpandBackwardKernel<T><<<blocks, kThreads, 0, cuda_stream>>>(
             static_cast<const T *>(contig->DataPtr()),
-            static_cast<T *>(grad_input->DataPtr()), in_numel,
-            broadcast_factor, meta);
+            static_cast<T *>(grad_input->DataPtr()), in_numel, broadcast_factor,
+            meta);
       },
       "CUDA ExpandBackward");
   return grad_input;

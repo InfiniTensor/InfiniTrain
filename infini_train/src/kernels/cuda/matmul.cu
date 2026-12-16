@@ -94,8 +94,7 @@ __device__ int64_t CalcOuterOffsetDevice(int num_outer_dims,
 
 __global__ void FillBatchedGemmPtrsKernel(OuterBatchGemmDesc desc,
                                           const void **ptrs_a,
-                                          const void **ptrs_b,
-                                          void **ptrs_c) {
+                                          const void **ptrs_b, void **ptrs_c) {
   const int64_t idx =
       static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx >= desc.bs) {
@@ -107,10 +106,10 @@ __global__ void FillBatchedGemmPtrsKernel(OuterBatchGemmDesc desc,
       desc.num_outer_dims, desc.outer_dims, desc.a_outer_strides, o);
   const int64_t off_b = CalcOuterOffsetDevice(
       desc.num_outer_dims, desc.outer_dims, desc.b_outer_strides, o);
-  ptrs_a[idx] = desc.base_a + off_a * desc.elem_sz_a +
-                h * desc.a_inner_stride_bytes;
-  ptrs_b[idx] = desc.base_b + off_b * desc.elem_sz_b +
-                h * desc.b_inner_stride_bytes;
+  ptrs_a[idx] =
+      desc.base_a + off_a * desc.elem_sz_a + h * desc.a_inner_stride_bytes;
+  ptrs_b[idx] =
+      desc.base_b + off_b * desc.elem_sz_b + h * desc.b_inner_stride_bytes;
   ptrs_c[idx] = desc.base_c + idx * desc.c_mat_bytes;
 }
 
@@ -343,8 +342,8 @@ void DispatchBatchedGemm(const Device &device, const BlasMatrixView &view_a,
 
 #if !defined(USE_COREX) && !defined(__ILUVATAR__)
   const int num_outer_dims = static_cast<int>(rank) - 3;
-  if (!DisablePointerBatchedGemm() && outer_bs > 1 && bs > 0 &&
-      m_gemm > 0 && n_gemm > 0 && num_outer_dims > 0 &&
+  if (!DisablePointerBatchedGemm() && outer_bs > 1 && bs > 0 && m_gemm > 0 &&
+      n_gemm > 0 && num_outer_dims > 0 &&
       num_outer_dims <= kMaxOuterBatchDims &&
       bs <= std::numeric_limits<int>::max()) {
     OuterBatchGemmDesc desc{};
@@ -383,8 +382,8 @@ void DispatchBatchedGemm(const Device &device, const BlasMatrixView &view_a,
 
     constexpr int kThreads = 256;
     const int blocks = static_cast<int>((bs + kThreads - 1) / kThreads);
-    FillBatchedGemmPtrsKernel<<<blocks, kThreads, 0, stream>>>(
-        desc, d_a, d_b, d_c);
+    FillBatchedGemmPtrsKernel<<<blocks, kThreads, 0, stream>>>(desc, d_a, d_b,
+                                                               d_c);
     CUDA_CHECK(cudaGetLastError());
 
     const float alpha = 1.0f;
@@ -394,10 +393,9 @@ void DispatchBatchedGemm(const Device &device, const BlasMatrixView &view_a,
     const cudaDataType_t type_c = ToCudaDataTypeLocal(output_dtype);
     CUBLAS_CHECK(cublasGemmBatchedEx(
         blas_handle, ToCublasOperationLocal(view_a.trans),
-        ToCublasOperationLocal(view_b.trans), m_gemm, n_gemm, k_gemm,
-        &alpha, d_a, type_a, view_a.ld, d_b, type_b, view_b.ld, &beta,
-        d_c, type_c, m_gemm, static_cast<int>(bs), CUBLAS_COMPUTE_32F,
-        CUBLAS_GEMM_DEFAULT));
+        ToCublasOperationLocal(view_b.trans), m_gemm, n_gemm, k_gemm, &alpha,
+        d_a, type_a, view_a.ld, d_b, type_b, view_b.ld, &beta, d_c, type_c,
+        m_gemm, static_cast<int>(bs), CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
     CUDA_CHECK(cudaFreeAsync(d_ptrs, stream));
     return;
   }
