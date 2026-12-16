@@ -313,6 +313,60 @@ BatchNorm2dActBackward(const std::shared_ptr<Tensor> &grad_output,
     const ChannelAffine affine{mean_d, invstd_d, static_cast<float>(gamma_d),
                                beta_f};
 
+#ifdef USE_ONEDNN_VISION
+    // Keep each image's vector reduction in FP32, then combine images in
+    // FP64. Preserve the centered FP64 path for large offsets and tails.
+    constexpr int kLanes = 8;
+    if (use_batch_stats && input_dtype == DataType::kFLOAT32 &&
+        hw % kLanes == 0 &&
+        std::abs(mean_d * invstd_d) <= kMaxOffsetInStdDevs &&
+        std::isfinite(affine.scale) && std::isfinite(affine.shift)) {
+      const float mean = static_cast<float>(mean_d);
+      const float invstd = static_cast<float>(invstd_d);
+      double sum = 0.0;
+      double dot = 0.0;
+      for (int64_t ni = 0; ni < n; ++ni) {
+        const int64_t base = (ni * c + ch) * hw;
+        float sums[kLanes] = {};
+        float dots[kLanes] = {};
+        for (int64_t j = 0; j < hw; j += kLanes) {
+          for (int lane = 0; lane < kLanes; ++lane) {
+            const int64_t k = base + j + lane;
+            float dy = dy_ptr[k];
+            if (activation != 0) {
+              dy = static_cast<float>(
+                  MaskCpuActBackward(dy, affine.Apply(x_ptr[k]), activation));
+            }
+            dx_ptr[k] = dy;
+            sums[lane] += dy;
+            dots[lane] = std::fma(x_ptr[k] - mean, dy, dots[lane]);
+          }
+        }
+        for (int stride = kLanes / 2; stride > 0; stride /= 2) {
+          for (int j = 0; j < stride; ++j) {
+            sums[j] += sums[j + stride];
+            dots[j] += dots[j + stride];
+          }
+        }
+        sum += sums[0];
+        dot += dots[0];
+      }
+      if (dw_ptr) dw_ptr[ch] = static_cast<float>(dot * invstd);
+      if (db_ptr) db_ptr[ch] = static_cast<float>(sum);
+      const float avg = static_cast<float>(sum / m);
+      const float projection = static_cast<float>(dot) * invstd * invstd / m;
+      for (int64_t ni = 0; ni < n; ++ni) {
+        const int64_t base = (ni * c + ch) * hw;
+        for (int64_t j = 0; j < hw; ++j) {
+          const int64_t k = base + j;
+          dx_ptr[k] = std::fma(mean - x_ptr[k], projection, dx_ptr[k] - avg) *
+                      invstd * affine.gamma;
+        }
+      }
+      continue;
+    }
+#endif
+
     double sum_dy = 0.0;
     double sum_dy_xhat = 0.0;
     for (int64_t ni = 0; ni < n; ++ni) {

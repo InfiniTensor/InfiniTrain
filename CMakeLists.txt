@@ -8,6 +8,7 @@ endif()
 option(PROFILE_MODE "ENABLE PROFILE MODE" OFF)
 option(USE_OMP "Use OpenMP as backend for Eigen" ON)
 option(USE_CPU_SIMD "Enable native AVX2+FMA on compatible x86_64 hosts" ON)
+option(USE_ONEDNN_VISION "Use oneDNN, MKL and SLEEF for CPU FP32 vision kernels" OFF)
 option(USE_NCCL "Build project for distributed running on CUDA using NCCL" ON)
 option(BUILD_TEST "Build InfiniTrain tests" OFF)
 
@@ -124,6 +125,22 @@ if(USE_CPU_SIMD AND NOT CMAKE_CROSSCOMPILING AND CMAKE_SYSTEM_PROCESSOR MATCHES 
       message(STATUS "Host AVX2+FMA unavailable, using baseline CPU kernels")
     endif()
   endif()
+endif()
+
+if(USE_ONEDNN_VISION)
+  if(NOT USE_CPU_SIMD OR CMAKE_CROSSCOMPILING OR NOT HOST_SUPPORTS_AVX2_FMA)
+    message(FATAL_ERROR "USE_ONEDNN_VISION requires a native AVX2+FMA build with USE_CPU_SIMD=ON")
+  endif()
+  find_package(dnnl 3 CONFIG REQUIRED)
+  find_path(MKL_INCLUDE_DIR mkl_cblas.h HINTS ENV MKLROOT PATH_SUFFIXES include REQUIRED)
+  find_library(MKL_LIBRARY mkl_rt HINTS ENV MKLROOT PATH_SUFFIXES lib lib/intel64 REQUIRED)
+  find_path(SLEEF_INCLUDE_DIR sleef.h REQUIRED)
+  find_library(SLEEF_LIBRARY sleef REQUIRED)
+  target_include_directories(infini_train_cpu_kernels SYSTEM PRIVATE ${MKL_INCLUDE_DIR} ${SLEEF_INCLUDE_DIR})
+  target_compile_definitions(infini_train_cpu_kernels PRIVATE USE_ONEDNN_VISION=1)
+  # Keep the variance reduction and explicit FMA sites distinct.
+  set_property(SOURCE infini_train/src/kernels/cpu/batchnorm2d.cc APPEND PROPERTY COMPILE_OPTIONS -ffp-contract=off)
+  target_link_libraries(infini_train_cpu_kernels PRIVATE DNNL::dnnl ${MKL_LIBRARY} ${SLEEF_LIBRARY})
 endif()
 
 # ------------------------------------------------------------------------------

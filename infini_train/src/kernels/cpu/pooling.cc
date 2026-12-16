@@ -159,6 +159,21 @@ std::shared_ptr<Tensor> AdaptiveAvgPool2dForward(
 
     if (output_h == 1 && output_w == 1) {
       float sum = 0.0f;
+#ifdef USE_ONEDNN_VISION
+      constexpr int kLanes = 8;
+      if (in_hw % kLanes == 0) {
+        float partial[4][kLanes] = {};
+        for (int64_t i = 0; i < in_hw; i += kLanes) {
+          float *block = partial[i / kLanes % 4];
+          for (int j = 0; j < kLanes; ++j) block[j] += x_plane[i + j];
+        }
+        for (int j = 0; j < kLanes; ++j) {
+          sum += partial[0][j] + partial[1][j] + partial[2][j] + partial[3][j];
+        }
+        y_plane[0] = sum / static_cast<float>(in_hw);
+        continue;
+      }
+#endif
       for (int64_t i = 0; i < in_hw; ++i) {
         sum += x_plane[i];
       }

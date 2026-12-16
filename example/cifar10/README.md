@@ -39,13 +39,13 @@ Specify `-DCMAKE_CUDA_ARCHITECTURES` to match your target GPU compute capability
 cmake -S . -B build_cpu -DCMAKE_BUILD_TYPE=Release \
   -DUSE_CUDA=OFF -DUSE_NCCL=OFF -DBUILD_TEST=ON
 cmake --build build_cpu -j "$(nproc)"
-ctest --test-dir build_cpu --output-on-failure
+ctest --test-dir build_cpu --no-tests=error --output-on-failure
 
 # CUDA + NCCL build (e.g., RTX 5090 sm_120, CUDA >= 12.8)
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
   -DUSE_CUDA=ON -DUSE_NCCL=ON -DCMAKE_CUDA_ARCHITECTURES=120 -DBUILD_TEST=ON
 cmake --build build -j "$(nproc)"
-ctest --test-dir build --output-on-failure
+ctest --test-dir build --no-tests=error --output-on-failure
 ```
 
 #### Optional cuDNN build for FP32 alignment
@@ -76,12 +76,71 @@ values per channel uses spatial cuDNN BN and separate activation masks. Eval
 BN and lower-precision paths retain their native implementations. The C++
 executable does not load PyTorch.
 
-On AVX2/FMA CPUs, eligible 1×1 and 3×3 convolutions accumulate four output
+In the default CPU build on AVX2/FMA hosts, eligible 1×1 and 3×3 convolutions accumulate four output
 channels and 16 positions per tile. Other shapes use Eigen or the existing
 depthwise path. CPU BN preserves the configured epsilon through the square
 root, uses the same affine rounding in forward and backward masks and
 recomputes statistics in double for large channel offsets. Rebuild all
 targets after changing the BN scalar interface.
+
+#### Reproducing joint CPU and CUDA FP32 alignment
+
+`USE_ONEDNN_VISION=ON` adds a CPU implementation using oneDNN 3.x, LP64
+MKL (`mkl_rt`) and SLEEF with AVX2 vector functions. It requires a native
+x86-64 host with AVX2 and FMA, and `USE_CPU_SIMD=ON`. It is independent of
+`USE_CUDNN_VISION`. Both options default to `OFF`. Missing dependencies
+fail configuration. The CPU-only variant uses `--use-cuda OFF --use-nccl OFF`
+and omits `--use-cudnn-vision ON` and `--deterministic-cuda`.
+
+Tested with GCC 13.3, oneDNN 3.7.1 (OpenMP, training, convolution and
+reorder), MKL 2021.1.1, SLEEF 3.5.1, CUDA 13.1, cuDNN 9.17 and PyTorch
+`2.10.0a0+b4e4ee81d3.nv25.12`. Install the SLEEF development package,
+provide the matching MKL headers and shared libraries, and set
+`CUDNN_FRONTEND_INCLUDE_DIR` as above. To build oneDNN from a local source
+checkout and use a separate build directory for the combined configuration:
+
+```bash
+cmake -S "${ONEDNN_SOURCE:?}" -B build/onednn -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$PWD/build/onednn-install" \
+  -DDNNL_CPU_RUNTIME=OMP -DDNNL_BUILD_TESTS=OFF -DDNNL_BUILD_EXAMPLES=OFF \
+  -DDNNL_ENABLE_WORKLOAD=TRAINING '-DDNNL_ENABLE_PRIMITIVE=CONVOLUTION;REORDER'
+cmake --build build/onednn --target install -j 12
+export CMAKE_PREFIX_PATH="$PWD/build/onednn-install${CMAKE_PREFIX_PATH:+:$CMAKE_PREFIX_PATH}"
+export MKL_INCLUDE_DIR="${MKLROOT:?}/include" MKL_LIBRARY="$MKLROOT/lib/intel64/libmkl_rt.so"
+export CUDNN_FRONTEND_INCLUDE_DIR="${CUDNN_FRONTEND_INCLUDE_DIR:?}"
+export OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 OPENBLAS_NUM_THREADS=1
+export MKL_THREADING_LAYER=GNU INFINI_CONV2D_ALGO=auto INFINI_ALLOW_TF32=0
+export CUBLAS_WORKSPACE_CONFIG=:4096:8
+pipeline=example/cifar10/scripts/run_container_pipeline.sh
+bash "$pipeline" --stage build --build-dir build-rc3 --jobs 12 \
+  --use-onednn-vision ON --use-cudnn-vision ON --cuda-arch 120
+bash "$pipeline" --stage test --build-dir build-rc3
+bash "$pipeline" --stage align --build-dir build-rc3 --full-cpu-align --deterministic-cuda
+python3 example/cifar10/scripts/sweep_alignment.py --binary build-rc3/cifar10 \
+  --output-dir example/cifar10/weights/sweep-01
+```
+
+Set `MKL_INCLUDE_DIR` and `MKL_LIBRARY` directly for split packages. Point
+`MKL_LIBRARY` at the LP64 runtime in the directory that also contains its
+threading and CPU-specific libraries. The PyTorch exporter and the C++
+executable are separate processes. The latter never calls PyTorch.
+
+The optional CPU path reorders NCHW and grouped GOIHW tensors for oneDNN.
+Small single-image convolutions use im2col and SGEMM. BatchNorm reduces
+eight lanes per image and combines results in FP64. The classifier uses
+four FP32 partial sums with an FP64 cancellation check. Vector exponential
+and logarithm functions compute the stable log-softmax, including partial
+vectors. These choices affect rounding. A change of CPU, thread count, math
+library or reference algorithm warrants rerunning the full comparison.
+
+The sweep creates a fresh directory, regenerates both references and
+checks matching weight, BN and input hashes before counting a pair. It
+covers both models, seed 42 at BS 1/8/128 and resolution 32/64, plus seeds
+43 through 51 at BS 1/8 and resolution 32. It writes per-case JSON and
+fails on any strict mismatch. Each run uses five independent training
+steps after exporting the initial state. CUDA references use deterministic
+algorithms. CPU references use the default algorithms. The original
+thresholds and the default pipeline reference remain unchanged.
 
 ### 2. Download or Mount CIFAR-10 Binary Dataset
 
@@ -320,6 +379,10 @@ bash example/cifar10/scripts/run_container_pipeline.sh --stage all --cuda-arch 1
 ```
 
 Every invocation uses a fresh `run.*` subdirectory under `--artifacts-dir`.
+The lint stage requires a Git checkout, clang-format 16.0.6, Black,
+the clang-tidy 18 plugin under `build/clang-tidy-plugin` and separate
+CPU-only databases at `build/lint-tidy` and `build/lint-iwyu` as described
+in `docs/code_quality/`. Missing tools or an empty CTest suite fail the stage.
 The root `pipeline_summary.json` points to the most recently completed run.
 Strict mode stops at the first mismatch. Diagnostic mode still returns 1
 after numeric failures. Missing outputs and runtime errors stop both modes.

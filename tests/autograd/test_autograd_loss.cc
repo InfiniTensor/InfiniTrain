@@ -79,7 +79,7 @@ TEST_P(AutogradLossTest, CrossEntropyLargeLogitGap) {
 
 TEST_P(AutogradLossTest, CrossEntropyWarpBoundaryAndPartialBatch) {
   constexpr int kBatch = 9;
-  for (int classes : {1, 10, 31, 32, 33}) {
+  for (int classes : {1, 7, 8, 9, 10, 15, 16, 17, 31, 32, 33}) {
     auto logits = std::make_shared<Tensor>(
         std::vector<int64_t>{kBatch, classes}, DataType::kFLOAT32, GetDevice());
     logits->Fill(1000.0f);

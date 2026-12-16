@@ -11,5 +11,7 @@ infini_train_add_test_suite(test_vision
     ${PROJECT_SOURCE_DIR}/example/cifar10/grad_scaler.cc
     ${PROJECT_SOURCE_DIR}/example/cifar10/trainer.cc
     ${PROJECT_SOURCE_DIR}/example/cifar10/vision_dataloader.cc
+    ${PROJECT_SOURCE_DIR}/example/mnist/dataset.cc
+    ${PROJECT_SOURCE_DIR}/example/mnist/net.cc
   TEST_TIMEOUT 60
 )

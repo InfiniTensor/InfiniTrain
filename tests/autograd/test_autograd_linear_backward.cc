@@ -52,16 +52,19 @@ TEST_P(AutogradLinearBackwardTest, CpuBiasReductionCancellation) {
     GTEST_SKIP() << "CPU bias reduction";
   }
   for (int64_t width : {1, 10, 33}) {
-    std::vector<float> dy(3 * width, 1.0f);
-    for (int64_t i = 0; i < width; ++i) {
-      dy[i] = 33554432.0f;
-      dy[2 * width + i] = -33554432.0f;
+    for (int64_t rows : {3, 8, 64, 67, 128}) {
+      std::vector<float> dy(rows * width, 0.0f);
+      for (int64_t i = 0; i < width; ++i) {
+        dy[i] = 33554432.0f;
+        dy[width + i] = 1.0f;
+        dy[(rows - 1) * width + i] = -33554432.0f;
+      }
+      auto grad =
+          std::make_shared<Tensor>(dy.data(), std::vector<int64_t>{rows, width},
+                                   DataType::kFLOAT32, GetDevice());
+      test::ExpectTensorNear(autograd::linear::BackwardBias(grad, width), 1.0f,
+                             0.0f);
     }
-    auto grad =
-        std::make_shared<Tensor>(dy.data(), std::vector<int64_t>{3, width},
-                                 DataType::kFLOAT32, GetDevice());
-    test::ExpectTensorNear(autograd::linear::BackwardBias(grad, width), 1.0f,
-                           0.0f);
   }
 }
 

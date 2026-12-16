@@ -18,6 +18,13 @@
 #include "Eigen/Dense"
 #include "glog/logging.h"
 
+#ifdef USE_ONEDNN_VISION
+#include <limits>
+
+#include "mkl_cblas.h"
+#include "oneapi/dnnl/dnnl.hpp"
+#endif
+
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
@@ -27,6 +34,82 @@
 namespace infini_train::kernels::cpu {
 
 namespace {
+
+#ifdef USE_ONEDNN_VISION
+enum class ConvPass { kForward, kInput, kWeight };
+
+// Keep NCHW at the Tensor boundary. Each primitive chooses its own blocked
+// layouts, including the two independent backward weight and data layouts.
+struct CpuConv {
+  int64_t n, ic, ih, iw, oc, oh, ow, kh, kw, sh, sw, ph, pw, groups;
+
+  bool UseGemm() const {
+    // For small single-image convolutions, packing into blocked layouts
+    // costs more than a direct SGEMM on the im2col buffer.
+    constexpr int64_t kSmallImageElements = 20480;
+    constexpr auto kMaxSize = std::numeric_limits<MKL_INT>::max();
+    return groups == 1 && n == 1 && kh <= 3 && kw <= 3 &&
+           ic * ih * iw <= kSmallImageElements && oc <= kMaxSize &&
+           oh * ow <= kMaxSize;
+  }
+
+  void Run(ConvPass pass, void *x, void *w, void *y) const {
+    using namespace dnnl;
+    using Tag = memory::format_tag;
+    using Dims = memory::dims;
+    static const engine cpu(engine::kind::cpu, 0);
+    stream queue(cpu);
+    constexpr auto type = memory::data_type::f32;
+    const Dims xs{n, ic, ih, iw}, ys{n, oc, oh, ow};
+    const Dims ws = groups == 1
+                        ? Dims{oc, ic, kh, kw}
+                        : Dims{groups, oc / groups, ic / groups, kh, kw};
+    const Dims strides{sh, sw}, pad{ph, pw};
+    const memory::desc xd(xs, type, Tag::any), yd(ys, type, Tag::any),
+        wd(ws, type, Tag::any);
+    const memory src({xs, type, Tag::nchw}, cpu, x),
+        dst({ys, type, Tag::nchw}, cpu, y);
+    const memory weight({ws, type, groups == 1 ? Tag::oihw : Tag::goihw}, cpu,
+                        w);
+    constexpr auto algo = algorithm::convolution_direct;
+    const convolution_forward::primitive_desc fwd(
+        cpu, prop_kind::forward_training, algo, xd, wd, yd, strides, pad, pad);
+    auto convert = [&](memory tensor, const memory::desc &layout) {
+      if (tensor.get_desc() == layout) return tensor;
+      memory tmp(layout, cpu);
+      reorder(tensor, tmp).execute(queue, tensor, tmp);
+      return tmp;
+    };
+    auto execute = [&](const primitive &op, int a, int b, int c,
+                       const memory &left, const memory &right, memory result,
+                       const memory::desc &layout) {
+      const bool unpack = layout != result.get_desc();
+      auto buffer = unpack ? memory(layout, cpu) : result;
+      op.execute(queue, {{a, left}, {b, right}, {c, buffer}});
+      if (unpack) reorder(buffer, result).execute(queue, buffer, result);
+      queue.wait();
+    };
+    if (pass == ConvPass::kForward) {
+      execute(convolution_forward(fwd), DNNL_ARG_SRC, DNNL_ARG_WEIGHTS,
+              DNNL_ARG_DST, convert(src, fwd.src_desc()),
+              convert(weight, fwd.weights_desc()), dst, fwd.dst_desc());
+    } else if (pass == ConvPass::kInput) {
+      convolution_backward_data::primitive_desc pd(cpu, algo, xd, wd, yd,
+                                                   strides, pad, pad, fwd);
+      execute(convolution_backward_data(pd), DNNL_ARG_DIFF_DST,
+              DNNL_ARG_WEIGHTS, DNNL_ARG_DIFF_SRC,
+              convert(dst, pd.diff_dst_desc()),
+              convert(weight, pd.weights_desc()), src, pd.diff_src_desc());
+    } else {
+      convolution_backward_weights::primitive_desc pd(cpu, algo, xd, wd, yd,
+                                                      strides, pad, pad, fwd);
+      execute(convolution_backward_weights(pd), DNNL_ARG_SRC, DNNL_ARG_DIFF_DST,
+              DNNL_ARG_DIFF_WEIGHTS, convert(src, pd.src_desc()),
+              convert(dst, pd.diff_dst_desc()), weight, pd.diff_weights_desc());
+    }
+  }
+};
+#endif
 
 using RowMatrixMap = Eigen::Map<
     Eigen::Matrix<float, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>>;
@@ -327,6 +410,23 @@ std::shared_ptr<Tensor> Conv2dForward(const std::shared_ptr<Tensor> &input,
       bias != nullptr ? static_cast<const float *>(bias->DataPtr()) : nullptr;
   float *y_ptr = static_cast<float *>(output->DataPtr());
 
+#ifdef USE_ONEDNN_VISION
+  const CpuConv plan{n,        in_c,      in_h,      in_w,  out_c,
+                     out_h,    out_w,     kh,        kw,    stride_h,
+                     stride_w, padding_h, padding_w, groups};
+  if (!plan.UseGemm()) {
+    plan.Run(ConvPass::kForward, input->DataPtr(), weight->DataPtr(), y_ptr);
+    if (b_ptr != nullptr) {
+      for (int64_t plane = 0; plane < n * out_c; ++plane) {
+        for (int64_t j = 0; j < out_hw; ++j) {
+          y_ptr[plane * out_hw + j] += b_ptr[plane % out_c];
+        }
+      }
+    }
+    return output;
+  }
+#endif
+
   // Path B: dedicated direct depthwise kernel (groups == in_c == out_c).
   if (groups == in_c && out_c == in_c) {
     const int dw_threads = ChooseCpuOmpThreads(n * out_c);
@@ -405,6 +505,13 @@ std::shared_ptr<Tensor> Conv2dForward(const std::shared_ptr<Tensor> &input,
         ConstRowMatrixMap w_mat(w_g, out_c_per_g, k_per_g);
 
         auto multiply = [&](const float *col, float *y) {
+#ifdef USE_ONEDNN_VISION
+          if (plan.UseGemm()) {
+            return cblas_sgemm(CblasColMajor, CblasNoTrans, CblasNoTrans, cols,
+                               out_c, k_per_g, 1, col, cols, w_g, k_per_g, 0, y,
+                               cols);
+          }
+#endif
 #if defined(__AVX2__) && defined(__FMA__)
           if (cols % 16 == 0 && out_c_per_g % 4 == 0 && groups == 1) {
             if (kh == 1 && kw == 1 && in_c % 8 == 0) {
@@ -509,6 +616,17 @@ std::shared_ptr<Tensor> Conv2dBackwardInput(
   const float *dy_ptr = static_cast<const float *>(grad_output->DataPtr());
   float *dx_ptr = static_cast<float *>(grad_input->DataPtr());
 
+#ifdef USE_ONEDNN_VISION
+  const CpuConv plan{n,        in_c,      in_h,      in_w,  out_c,
+                     out_h,    out_w,     kh,        kw,    stride_h,
+                     stride_w, padding_h, padding_w, groups};
+  if (!plan.UseGemm()) {
+    plan.Run(ConvPass::kInput, dx_ptr, weight->DataPtr(),
+             grad_output->DataPtr());
+    return grad_input;
+  }
+#endif
+
   // Path B: direct depthwise backward input.
   if (groups == in_c && out_c == in_c) {
     const int dw_threads = ChooseCpuOmpThreads(n * in_c);
@@ -586,6 +704,16 @@ std::shared_ptr<Tensor> Conv2dBackwardInput(
         if (cur_b == 1) {
           const float *dy_ng = dy_ptr + (ni * out_c + g * out_c_per_g) * out_hw;
           float *dx_ng = dx_ptr + (ni * in_c + g * in_c_per_g) * in_hw;
+#ifdef USE_ONEDNN_VISION
+          cblas_sgemm(CblasColMajor, CblasNoTrans, CblasTrans, out_hw, k_per_g,
+                      out_c, 1, dy_ng, out_hw, w_g, k_per_g, 0,
+                      is_1x1_direct ? dx_ng : col_buf.data(), out_hw);
+          if (!is_1x1_direct) {
+            Col2ImCpuStrided(col_buf.data(), in_c_per_g, in_h, in_w, kh, kw,
+                             stride_h, stride_w, padding_h, padding_w, out_h,
+                             out_w, out_hw, 0, dx_ng);
+          }
+#else
           ConstRowMatrixMap dy_mat(dy_ng, out_c_per_g, out_hw);
           if (is_1x1_direct) {
             RowMatrixMap dx_mat(dx_ng, in_c_per_g, out_hw);
@@ -597,6 +725,7 @@ std::shared_ptr<Tensor> Conv2dBackwardInput(
                              stride_h, stride_w, padding_h, padding_w, out_h,
                              out_w, out_hw, 0, dx_ng);
           }
+#endif
         } else {
           const float *dy_chunk = dy_ptr + ni * out_c * out_hw;
           float *dx_chunk = dx_ptr + ni * in_c * in_hw;
@@ -661,6 +790,17 @@ std::shared_ptr<Tensor> Conv2dBackwardWeight(
   const float *x_ptr = static_cast<const float *>(input->DataPtr());
   const float *dy_ptr = static_cast<const float *>(grad_output->DataPtr());
   float *dw_ptr = static_cast<float *>(grad_weight->DataPtr());
+
+#ifdef USE_ONEDNN_VISION
+  const CpuConv plan{n,        in_c,      in_h,      in_w,  out_c,
+                     out_h,    out_w,     kh,        kw,    stride_h,
+                     stride_w, padding_h, padding_w, groups};
+  if (!plan.UseGemm()) {
+    plan.Run(ConvPass::kWeight, input->DataPtr(), dw_ptr,
+             grad_output->DataPtr());
+    return grad_weight;
+  }
+#endif
 
   // Path B: direct depthwise backward weight (parallel across channels).
   if (groups == in_c && out_c == in_c) {
@@ -761,9 +901,15 @@ std::shared_ptr<Tensor> Conv2dBackwardWeight(
                              col_buf.data(), out_hw, 0);
             col_ptr = col_buf.data();
           }
+#ifdef USE_ONEDNN_VISION
+          cblas_sgemm(CblasColMajor, CblasTrans, CblasNoTrans, k_per_g, out_c,
+                      out_hw, 1, col_ptr, out_hw, dy_ng, out_hw, 0, dw_g,
+                      k_per_g);
+#else
           ConstRowMatrixMap dy_mat(dy_ng, out_c_per_g, out_hw);
           ConstRowMatrixMap col_mat(col_ptr, k_per_g, out_hw);
           dw_mat.noalias() += dy_mat * col_mat.transpose();
+#endif
         } else {
           const float *x_chunk = x_ptr + ni * in_c * in_hw;
           const float *dy_chunk = dy_ptr + ni * out_c * out_hw;

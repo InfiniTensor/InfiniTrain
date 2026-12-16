@@ -86,3 +86,14 @@
 4. **本人实现**：`vision_cudnn.cc` 按线程和设备复用句柄并绑定当前流，缓存合格的 FP32 普通卷积计划，对输入梯度工作区设置 512 MiB 上限。框架负责张量分配、自动求导、激活、计数器、优化器、训练和检查点。自研 depthwise 实现继续使用 CUDA kernel。
 5. **许可说明**：Frontend 和 cuDNN 运行库分别遵循各自的上游许可，仓库不分发 NVIDIA 库和头文件。
 6. **启用方式**：仅 `USE_CUDA=ON` 且 `USE_CUDNN_VISION=ON` 时链接 cuDNN，默认关闭。实测使用 cuDNN 9.17。PyTorch 仅用于离线对照、诊断和基准测试。
+
+---
+
+### 参考资源 #6
+
+1. **名称**：oneDNN 3.7.1、Intel MKL 2021.1.1 与 SLEEF 3.5.1（可选 CPU 数学库）。
+2. **链接**：<https://github.com/oneapi-src/oneDNN>、<https://www.intel.com/content/www/us/en/developer/tools/oneapi/onemkl.html>、<https://github.com/shibatch/sleef>。
+3. **使用范围**：oneDNN 的 FP32 卷积、反向与布局转换，MKL CBLAS 的 SGEMM，以及 SLEEF 的八路 `exp` 和 `log`。基于逐层误差和独立数值对照选择小卷积路径、归约分块、乘加顺序与抵消保护。
+4. **自行实现的部分**：张量和内存布局适配、算子调度、分组与偏置处理、BN 统计量和反向、全局池化、分类层偏置归约、交叉熵、自动求导与训练流程。未引入 PyTorch 的内核源码、二进制或运行时调用。默认实现不依赖上述三项库。
+5. **许可**：oneDNN 为 Apache-2.0，SLEEF 为 Boost Software License 1.0，Intel MKL 依其发行包许可使用。仓库不分发第三方库或头文件。
+6. **启用方式**：显式指定 `USE_ONEDNN_VISION=ON`，所需头文件、动态库和运行参数见 `README.md`。测试使用独立构建的 oneDNN、GNU OpenMP 和 LP64 接口。

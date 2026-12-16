@@ -17,6 +17,9 @@ set -euo pipefail
 STAGE="all"
 USE_CUDA="ON"
 USE_NCCL="ON"
+USE_ONEDNN_VISION="OFF"
+USE_CUDNN_VISION="OFF"
+DETERMINISTIC_CUDA=0
 CUDA_ARCH="120"
 BUILD_DIR="build"
 DATASET_DIR="example/cifar10/data/cifar-10-batches-bin"
@@ -36,6 +39,9 @@ while [[ $# -gt 0 ]]; do
     --stage) STAGE="$2"; shift 2 ;;
     --use-cuda) USE_CUDA="$2"; shift 2 ;;
     --use-nccl) USE_NCCL="$2"; shift 2 ;;
+    --use-onednn-vision) USE_ONEDNN_VISION="$2"; shift 2 ;;
+    --use-cudnn-vision) USE_CUDNN_VISION="$2"; shift 2 ;;
+    --deterministic-cuda) DETERMINISTIC_CUDA=1; shift ;;
     --cuda-arch) CUDA_ARCH="$2"; shift 2 ;;
     --build-dir) BUILD_DIR="$2"; shift 2 ;;
     --dataset-dir) DATASET_DIR="$2"; shift 2 ;;
@@ -51,6 +57,21 @@ while [[ $# -gt 0 ]]; do
     *) echo "Unknown arg: $1" >&2; exit 2 ;;
   esac
 done
+
+for opt in USE_CUDA USE_NCCL USE_ONEDNN_VISION USE_CUDNN_VISION; do
+  case "${!opt}" in
+    ON|OFF) ;;
+    *) echo "$opt expects ON or OFF" >&2; exit 2 ;;
+  esac
+done
+CUDA_REF_ARGS=()
+if [[ "$USE_CUDNN_VISION" == ON || "$DETERMINISTIC_CUDA" == 1 ]]; then
+  [[ "$USE_CUDA" == ON ]] || { echo "CUDA options require --use-cuda ON" >&2; exit 2; }
+fi
+if [[ "$DETERMINISTIC_CUDA" == 1 ]]; then
+  export CUBLAS_WORKSPACE_CONFIG=:4096:8 INFINI_ALLOW_TF32=0
+  CUDA_REF_ARGS+=(--deterministic)
+fi
 
 case "${ALIGN_MODE}" in
   strict|diagnostic) ;;
@@ -129,7 +150,7 @@ finalize_summary() {
     fi
   fi
 
-  "${PYTHON_BIN}" - "${LEDGER_FILE}" "${SUMMARY_JSON}" "${STAGE}" "${ALIGN_MODE}" "${exit_code}" <<'PY'
+  "${PYTHON_BIN}" - "${LEDGER_FILE}" "${SUMMARY_JSON}" "${STAGE}" "${ALIGN_MODE}" "${exit_code}" "${DETERMINISTIC_CUDA}" <<'PY'
 import json
 import sys
 from collections import OrderedDict
@@ -177,6 +198,7 @@ payload = {
     "run_dir": str(summary_path.parent.resolve()),
     "stage": stage,
     "align_mode": align_mode,
+    "deterministic_cuda_reference": sys.argv[6] == "1",
     "exit_code": exit_code,
     "passed": exit_code == 0 and not (failed_stages or failed_cases or not_run_stages or not_run_cases),
     "stages": stage_list,
@@ -232,11 +254,17 @@ run_build() {
     -DCMAKE_BUILD_TYPE=Release
     -DUSE_CUDA="${USE_CUDA}"
     -DUSE_NCCL="${USE_NCCL}"
+    -DUSE_ONEDNN_VISION="${USE_ONEDNN_VISION}"
+    -DUSE_CUDNN_VISION="${USE_CUDNN_VISION}"
     -DBUILD_TEST=ON
   )
   if [[ "${USE_CUDA}" == "ON" ]]; then
     cmake_args+=(-DCMAKE_CUDA_ARCHITECTURES="${CUDA_ARCH}")
   fi
+  local var
+  for var in MKL_INCLUDE_DIR MKL_LIBRARY SLEEF_INCLUDE_DIR SLEEF_LIBRARY dnnl_DIR CUDNN_FRONTEND_INCLUDE_DIR; do
+    if [[ -n "${!var:-}" ]]; then cmake_args+=("-D${var}=${!var}"); fi
+  done
   cmake "${cmake_args[@]}"
   cmake --build "${BUILD_DIR}" -j "${JOBS}"
   record_entry "stage" "build" "PASS" "0" ""
@@ -246,7 +274,7 @@ run_build() {
 run_tests() {
   CURRENT_STAGE="test"
   echo "=== [2/7] CTest Unit Suites (CPU + CUDA) ==="
-  ctest --test-dir "${BUILD_DIR}" --output-on-failure -j 1
+  ctest --test-dir "${BUILD_DIR}" --no-tests=error --output-on-failure -j 1
   record_entry "stage" "test" "PASS" "0" ""
   CURRENT_STAGE=""
 }
@@ -298,13 +326,15 @@ run_align() {
   local numeric_failures=0
   local dev model bs img
   for dev in "${devices[@]}"; do
+    local ref_args=()
+    if [[ "$dev" == cuda ]]; then ref_args=("${CUDA_REF_ARGS[@]}"); fi
     local ops_case="align_ops_${dev}"
     local ops_ref="${ARTIFACTS_DIR}/ops_ref_${dev}"
     local ops_act="${ARTIFACTS_DIR}/ops_act_${dev}"
     local ops_json="${ARTIFACTS_DIR}/${ops_case}.json"
     CURRENT_CASE="${ops_case}"
 
-    "${PYTHON_BIN}" "${SCRIPTS_DIR}/export_pytorch_ref.py" --mode ops --device "${dev}" --output-dir "${ops_ref}"
+    "${PYTHON_BIN}" "${SCRIPTS_DIR}/export_pytorch_ref.py" --mode ops --device "${dev}" --output-dir "${ops_ref}" "${ref_args[@]}"
     "${BUILD_DIR}/cifar10" --mode=align_ops --device="${dev}" \
       --align_ref_dir="${ops_ref}" --align_out_dir="${ops_act}"
 
@@ -336,7 +366,7 @@ run_align() {
 
         "${PYTHON_BIN}" "${SCRIPTS_DIR}/export_pytorch_ref.py" --mode model \
           --model "${model}" --device "${dev}" --batch-size "${bs}" \
-          --image-size "${img}" --num-steps 5 --output-dir "${ref_dir}"
+          --image-size "${img}" --num-steps 5 --output-dir "${ref_dir}" "${ref_args[@]}"
         "${BUILD_DIR}/cifar10" --mode=align --model="${model}" --device="${dev}" \
           --align_ref_dir="${ref_dir}" --align_out_dir="${act_dir}" --align_steps=5
 
@@ -455,7 +485,7 @@ run_ddp() {
   local ddp_same_out="${ARTIFACTS_DIR}/ddp_grad_same"
   "${PYTHON_BIN}" "${SCRIPTS_DIR}/export_pytorch_ref.py" --mode model \
     --model resnet18 --device cuda --batch-size 8 --image-size 32 \
-    --num-steps 1 --output-dir "${ddp_ref}"
+    --num-steps 1 --output-dir "${ddp_ref}" "${CUDA_REF_ARGS[@]}"
 
   "${BUILD_DIR}/infini_run" --nproc_per_node="${NPROC_DDP}" \
     "${BUILD_DIR}/cifar10" --mode=verify_ddp_grad --model=resnet18 --device=cuda \
@@ -560,6 +590,7 @@ run_bench_pair() {
   local model="$1" dev="$2" dtype="$3" bs="$4" metrics="$5" tf32="${6:-0}"
   local bundle="${ARTIFACTS_DIR}/bench_inputs/${model}_${dtype}_bs${bs}_tf32${tf32}"
   local flags=(--export-bench-dir "$bundle" --metrics-jsonl "$metrics")
+  if [[ "$dev" == cuda ]]; then flags+=("${CUDA_REF_ARGS[@]}"); fi
   if [[ "$tf32" == 1 ]]; then flags+=(--allow-tf32); fi
   "${PYTHON_BIN}" "${SCRIPTS_DIR}/benchmark_pytorch.py" --model "$model" \
     --device "$dev" --dtype "$dtype" --batch-size "$bs" --image-size 32 \
@@ -597,7 +628,7 @@ run_bench() {
       for dtype in float32 bfloat16 float16; do
         "${PYTHON_BIN}" "${SCRIPTS_DIR}/benchmark_pytorch.py" --model "${model}" \
           --device cuda --dtype "${dtype}" --cudnn-benchmark --batch-size 128 \
-          --image-size 32 "${pt_args[@]}" \
+          --image-size 32 "${pt_args[@]}" "${CUDA_REF_ARGS[@]}" \
           --metrics-jsonl "${cudnn_bench_jsonl}"
       done
     fi
@@ -611,29 +642,18 @@ run_bench() {
 run_lint() {
   CURRENT_STAGE="lint"
   echo "=== [7/7] Upstream CI Code Quality Checks (clang-format-16, black, clang-tidy-18, iwyu) ==="
-  if command -v clang-format-16 >/dev/null 2>&1; then
-    "${PYTHON_BIN}" scripts/clang_format_diff.py --all --check --clang-format clang-format-16
-    git ls-files --others --exclude-standard -- '*.h' '*.cc' '*.cu' '*.cuh' \
-      | xargs -r clang-format-16 --dry-run --Werror
-  else
-    echo "clang-format-16 not installed; skipping"
-  fi
-  if "${PYTHON_BIN}" -m black --version >/dev/null 2>&1; then
-    "${PYTHON_BIN}" -m black --check scripts infini_train example
-  else
-    echo "black not installed; skipping"
-  fi
-  if [[ -f build/clang-tidy-plugin/InfiniTrainTidy.so && -f build/lint/compile_commands.json ]]; then
-    "${PYTHON_BIN}" scripts/clang_tidy.py --all --build-dir build/lint \
-      --load-plugin build/clang-tidy-plugin/InfiniTrainTidy.so
-  else
-    echo "clang-tidy build/lint not configured; see .github/workflows/clang-tidy.yaml"
-  fi
-  if command -v iwyu_tool >/dev/null 2>&1 && [[ -f build/lint/compile_commands.json ]]; then
-    "${PYTHON_BIN}" scripts/iwyu.py --all --build-dir build/lint
-  else
-    echo "iwyu not configured; see .github/workflows/iwyu.yaml"
-  fi
+  git ls-files --error-unmatch -- infini_train/src/kernels/cpu/conv2d.cc >/dev/null
+  "${PYTHON_BIN}" scripts/clang_format_diff.py --all --check --clang-format clang-format-16
+  git ls-files -z --others --exclude-standard -- infini_train example tests tools >"${ARTIFACTS_DIR}/untracked"
+  while IFS= read -r -d '' path; do
+    case "$path" in
+      *.h|*.cc|*.cu|*.cuh) clang-format-16 --dry-run --Werror -style=file "$path" ;;
+    esac
+  done <"${ARTIFACTS_DIR}/untracked"
+  "${PYTHON_BIN}" -m black --check scripts infini_train example
+  "${PYTHON_BIN}" scripts/clang_tidy.py --all --jobs "${JOBS}" --build-dir build/lint-tidy \
+    --load-plugin build/clang-tidy-plugin/InfiniTrainTidy.so
+  "${PYTHON_BIN}" scripts/iwyu.py --all --jobs "${JOBS}" --build-dir build/lint-iwyu
   record_entry "stage" "lint" "PASS" "0" ""
   CURRENT_STAGE=""
 }

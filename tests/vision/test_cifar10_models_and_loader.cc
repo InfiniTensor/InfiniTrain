@@ -7,6 +7,7 @@
 #include <initializer_list>
 #include <limits>
 #include <memory>
+#include <random>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -36,6 +37,8 @@
 #include "example/cifar10/net.h"
 #include "example/cifar10/trainer.h"
 #include "example/cifar10/vision_dataloader.h"
+#include "example/mnist/dataset.h"
+#include "example/mnist/net.h"
 #include "tests/common/test_utils.h"
 
 using namespace infini_train;
@@ -77,6 +80,34 @@ void WriteSyntheticCifarShard(const std::filesystem::path &path,
 }  // namespace
 
 class VisionModelsAndLoaderTest : public infini_train::test::InfiniTrainTest {};
+
+TEST_P(VisionModelsAndLoaderTest, MnistNormalizedImageStrideAndParameters) {
+  const auto root =
+      std::filesystem::temp_directory_path() /
+      ("infinitrain_mnist_" + std::to_string(std::random_device{}()));
+  ASSERT_TRUE(std::filesystem::create_directory(root));
+  {
+    std::ofstream images(root / "train-images-idx3-ubyte", std::ios::binary);
+    std::ofstream labels(root / "train-labels-idx1-ubyte", std::ios::binary);
+    const char shape[] = {0, 0, 8, 3, 0, 0, 0, 2, 0, 0, 0, 28, 0, 0, 0, 28};
+    const char targets[] = {0, 0, 8, 1, 0, 0, 0, 2, 3, 7};
+    images.write(shape, sizeof(shape));
+    images << std::string(784, '\0') << std::string(784, '\xff');
+    labels.write(targets, sizeof(targets));
+    ASSERT_TRUE(images && labels);
+  }
+  MNISTDataset data(root.string(), true);
+  ASSERT_EQ(data.Size(), 2U);
+  test::ExpectTensorNear(data[0].first, 0.0f, 0.0f);
+  test::ExpectTensorNear(data[1].first, 1.0f, 0.0f);
+  EXPECT_EQ(*static_cast<const uint8_t *>(data[1].second->DataPtr()), 7);
+  auto model = std::make_shared<MNIST>();
+  model->To(GetDevice());
+  EXPECT_FALSE(model->Parameters().empty());
+  std::filesystem::remove(root / "train-images-idx3-ubyte");
+  std::filesystem::remove(root / "train-labels-idx1-ubyte");
+  std::filesystem::remove(root);
+}
 
 TEST_P(VisionModelsAndLoaderTest, ResNet18SchemaForwardBackwardAndEval) {
   auto model = std::make_shared<vision::CifarResNet18>(

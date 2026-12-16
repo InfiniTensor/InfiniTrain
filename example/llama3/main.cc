@@ -9,6 +9,7 @@
 #include <memory>
 #include <optional>
 #include <ostream>
+#include <random>
 #include <ratio>
 #include <string>
 #include <thread>
@@ -39,6 +40,7 @@
 #include "infini_train/include/dataloader.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/lr_scheduler.h"
+#include "infini_train/include/nn/init.h"
 #include "infini_train/include/nn/lora/lora_utils.h"
 #include "infini_train/include/nn/modules/loss.h"
 #include "infini_train/include/nn/modules/module.h"
@@ -364,6 +366,18 @@ void Train(const nn::parallel::Rank &rank) {
     nn::ApplyActivationRecomputeOptions(&model_config, recompute_options);
     llama3::SanitizeLLaMA3Config(model_config);
     model = std::make_shared<nn::TransformerModel>(model_config);
+    // VocabParallelEmbedding allocates a shard but expects weights to be
+    // loaded. A fresh RoPE model has no learned positions to break symmetry.
+    if (FLAGS_load.empty() && pp_rank == 0) {
+      const auto &embedding =
+          model->module(nn::TransformerModel::kTransformerModelName)
+              .module(nn::TransformerFirstStage::kWTELayerName);
+      nn::init::KaimingNormal(
+          embedding.parameter(
+              nn::parallel::VocabParallelEmbedding::kParamWeightName),
+          0.0f, nn::init::KaimingMode::kFanIn,
+          nn::init::NonLinearityType::kLinear, std::mt19937(42 + tp_rank));
+    }
   }
 
   CHECK(model) << "LLaMA3 example expects LLaMA3 model.";
