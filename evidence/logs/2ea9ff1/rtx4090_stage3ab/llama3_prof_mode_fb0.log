@@ -1,0 +1,20 @@
+E20261210 01:36:58.569375 140178872258560 main.cc:729] step    1/5 | train loss 4.898497 | lr 1.00e-05 | (328.77 ms | 779 tok/s | peak used: 23047 MB | peak reserved: 23264 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261210 01:36:58.882284 140178872258560 main.cc:729] step    2/5 | train loss 4.644433 | lr 1.00e-05 | (312.60 ms | 819 tok/s | peak used: 23047 MB | peak reserved: 23264 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261210 01:36:59.188921 140178872258560 main.cc:729] step    3/5 | train loss 4.244390 | lr 1.00e-05 | (306.59 ms | 835 tok/s | peak used: 23047 MB | peak reserved: 23264 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261210 01:36:59.494810 140178872258560 main.cc:729] step    4/5 | train loss 4.438883 | lr 1.00e-05 | (305.84 ms | 837 tok/s | peak used: 23047 MB | peak reserved: 23264 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261210 01:36:59.801120 140178872258560 main.cc:729] step    5/5 | train loss 4.031500 | lr 1.00e-05 | (306.27 ms | 836 tok/s | peak used: 23047 MB | peak reserved: 23264 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+========== InfiniTrain StridedFeedback Summary ==========
+  [Matmul] zero_copy_hits=960 contiguous_fallbacks=0 dims=[4,32,64,64] strides=[131072,4096,64,1]
+  [CudaCast] zero_copy_hits=320 contiguous_fallbacks=0 dims=[4,32,64,64] strides=[131072,64,2048,1]
+  [CudaRepeatInterleave] zero_copy_hits=160 contiguous_fallbacks=0 dims=[4,8,1,64,64] strides=[196608,64,196608,3072,1]
+  [CudaTranspose] zero_copy_hits=800 contiguous_fallbacks=0 dims=[4,64,8,64] strides=[32768,64,4096,1]
+  [CudaElementwise] zero_copy_hits=1 contiguous_fallbacks=2560 last_reason=elementwise_non_contiguous dims=[1,64,1,32] strides=[4096,64,64,2]
+  [CudaRepeatInterleaveBackward] zero_copy_hits=0 contiguous_fallbacks=80 last_reason=non_contiguous_grad_output dims=[4,8,4,64,64] strides=[131072,16384,4096,1,64]
+  [CudaSlice] zero_copy_hits=726 contiguous_fallbacks=0 dims=[4,64,8,32] strides=[196608,3072,64,2]
+  TOTAL hits=2967 fallbacks=2640
+=========================================================
+total 1752
+drwxr-xr-x 2 root root    4096 Dec 10 01:36 .
+drwxr-xr-x 6 root root    4096 Dec 10 01:36 ..
+-rw-r--r-- 1 root root 1747798 Dec 10 01:36 llama3.records.log.rank0
+-rw-r--r-- 1 root root   36219 Dec 10 01:36 llama3.report.rank0

@@ -65,6 +65,8 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
       : Tensor(dims, dtype, Device()) {}
 
   Tensor(const Tensor &tensor, size_t offset, const std::vector<int64_t> &dims);
+  Tensor(const Tensor &tensor, size_t byte_offset,
+         const std::vector<int64_t> &dims, const std::vector<int64_t> &strides);
 
   void SetData(const Tensor &tensor, size_t offset, bool preserve_data = false);
 
@@ -81,8 +83,18 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   size_t SizeInBytes() const;
 
   const std::vector<int64_t> &Dims() const;
+  const std::vector<int64_t> &Strides() const;
+  int64_t StorageOffset() const;
+  size_t ByteOffset() const;
   size_t NumElements() const;
   DataType Dtype() const;
+
+  static std::vector<int64_t> ComputeContiguousStrides(
+      const std::vector<int64_t> &dims);
+  static std::optional<std::vector<int64_t>> ComputeViewStrides(
+      const std::vector<int64_t> &old_dims,
+      const std::vector<int64_t> &old_strides,
+      const std::vector<int64_t> &new_dims);
 
   void set_sequence_parallel(bool enabled);
   bool sequence_parallel() const;
@@ -140,9 +152,17 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   std::shared_ptr<Tensor> Max(int64_t dim, bool keep_dim = false);
 
   std::vector<std::shared_ptr<Tensor>> Split(int split_size, int dim = 0);
+  std::vector<std::shared_ptr<Tensor>> Chunk(int64_t chunks, int64_t dim = 0);
   std::shared_ptr<Tensor> Gather(int dim, const std::shared_ptr<Tensor> &index);
 
   std::shared_ptr<Tensor> Transpose(int dim0, int dim1);
+  std::shared_ptr<Tensor> Permute(const std::vector<int64_t> &dims);
+  std::shared_ptr<Tensor> Narrow(int64_t dim, int64_t start, int64_t length);
+  // Expand to `dims` via a zero-copy broadcast view (broadcast dims get
+  // stride == 0). Broadcast compatibility is validated from the trailing
+  // dimension: in_dim == out_dim || in_dim == 1, and leading new dims are
+  // allowed. Gradients are summed back over broadcast dims in Backward.
+  std::shared_ptr<Tensor> Expand(const std::vector<int64_t> &dims);
   std::shared_ptr<Tensor> Slice(const std::vector<int64_t> &starts,
                                 const std::vector<int64_t> &ends,
                                 const std::vector<int64_t> &steps);
@@ -152,11 +172,8 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   std::shared_ptr<Tensor> RepeatInterleave(int64_t repeat, int64_t dim);
 
   std::shared_ptr<Tensor> View(const std::vector<int64_t> &dims);
+  std::shared_ptr<Tensor> Reshape(const std::vector<int64_t> &dims);
   std::shared_ptr<Tensor> Contiguous();
-  // FIXME: Currently returns true unconditionally. Requires stride tracking in
-  // the Tensor class before this can be implemented correctly. The guard in
-  // elementwise.cu ensures non-contiguous tensors fall back to the broadcast
-  // path until this is resolved.
   bool IsContiguous() const;
   std::shared_ptr<Tensor> Flatten(int64_t start = 0, int64_t end = -1);
   std::shared_ptr<Tensor> Squeeze(int64_t dim);
@@ -246,6 +263,7 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   std::shared_ptr<TensorBuffer> buffer_;
   size_t offset_ = 0;
   std::vector<int64_t> dims_;
+  std::vector<int64_t> strides_;
   size_t num_elements_ = 0;
   DataType dtype_;
 

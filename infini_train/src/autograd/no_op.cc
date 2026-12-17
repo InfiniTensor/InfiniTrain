@@ -34,4 +34,20 @@ std::vector<std::shared_ptr<Tensor>> NoOp::Backward(
       {device, "NoOpBackward"}, input_dims_, grad_output)};
 }
 
+std::vector<std::shared_ptr<Tensor>> Contiguous::Forward(
+    const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
+  CHECK_EQ(input_tensors.size(), 1);
+  const auto &input = input_tensors[0];
+
+  auto device = input->GetDevice().type();
+  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+      {device, "ContiguousForward"}, input)};
+}
+
+std::vector<std::shared_ptr<Tensor>> Contiguous::Backward(
+    const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
+  CHECK_EQ(grad_outputs.size(), 1);
+  return {grad_outputs[0]};
+}
+
 }  // namespace infini_train::autograd

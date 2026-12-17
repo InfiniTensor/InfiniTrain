@@ -1,0 +1,18 @@
+E20261210 01:34:32.498533 140140192378880 main.cc:754] step    1/5 | train loss 4.638884 | lr 1.00e-04 | (535.52 ms | 7649 tok/s | peak used:  6202 MB | peak reserved:  6336 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261210 01:34:32.944094 140140192378880 main.cc:754] step    2/5 | train loss 4.597893 | lr 1.00e-04 | (445.23 ms | 9200 tok/s | peak used:  6202 MB | peak reserved:  6368 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261210 01:34:33.379681 140140192378880 main.cc:754] step    3/5 | train loss 4.619952 | lr 1.00e-04 | (435.54 ms | 9404 tok/s | peak used:  6202 MB | peak reserved:  6336 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261210 01:34:33.849035 140140192378880 main.cc:754] step    4/5 | train loss 4.515414 | lr 1.00e-04 | (469.31 ms | 8728 tok/s | peak used:  6202 MB | peak reserved:  6368 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261210 01:34:34.347922 140140192378880 main.cc:754] step    5/5 | train loss 4.177652 | lr 1.00e-04 | (498.83 ms | 8211 tok/s | peak used:  6202 MB | peak reserved:  6368 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+========== InfiniTrain StridedFeedback Summary ==========
+  [CudaCast] zero_copy_hits=120 contiguous_fallbacks=0 dims=[16,12,256,64] strides=[196608,64,768,1]
+  [CudaElementwise] zero_copy_hits=60 contiguous_fallbacks=0 dims=[1,1,256,256] strides=[1048576,1048576,1024,1]
+  [Matmul] zero_copy_hits=720 contiguous_fallbacks=0 dims=[16,12,256,64] strides=[589824,64,2304,1]
+  [CudaTranspose] zero_copy_hits=600 contiguous_fallbacks=0 dims=[16,256,12,64] strides=[196608,64,16384,1]
+  [CudaSlice] zero_copy_hits=240 contiguous_fallbacks=0 dims=[1,1,256,256] strides=[1048576,1048576,1024,1]
+  TOTAL hits=1740 fallbacks=0
+=========================================================
+total 880
+drwxr-xr-x 2 root root   4096 Dec 10 01:34 .
+drwxr-xr-x 4 root root   4096 Dec 10 01:34 ..
+-rw-r--r-- 1 root root 856286 Dec 10 01:34 gpt2.records.log.rank0
+-rw-r--r-- 1 root root  30061 Dec 10 01:34 gpt2.report.rank0

@@ -1,0 +1,2 @@
+# Preserve captured log bytes so evidence/logs/2ab2225/SHA256SUMS.txt stays verifiable.
+evidence/logs/2ab2225/*.log -text

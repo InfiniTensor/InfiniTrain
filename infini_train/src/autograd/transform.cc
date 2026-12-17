@@ -64,6 +64,51 @@ std::vector<std::shared_ptr<Tensor>> Transpose::Backward(
       {device, "TransposeBackward"}, grad_output, dim0_, dim1_)};
 }
 
+std::vector<std::shared_ptr<Tensor>> Permute::Forward(
+    const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
+  CHECK_EQ(input_tensors.size(), 1);
+  const auto &input = input_tensors[0];
+
+  auto device = input->GetDevice().type();
+  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+      {device, "PermuteForward"}, input, dims_)};
+}
+
+std::vector<std::shared_ptr<Tensor>> Permute::Backward(
+    const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
+  const auto &grad_output = grad_outputs[0];
+
+  auto device = grad_output->GetDevice().type();
+  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+      {device, "PermuteBackward"}, grad_output, dims_)};
+}
+
+std::vector<std::shared_ptr<Tensor>> Expand::Forward(
+    const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
+  CHECK_EQ(input_tensors.size(), 1);
+  const auto &input = input_tensors[0];
+
+  auto device = input->GetDevice().type();
+  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+      {device, "ExpandForward"}, input, dims_)};
+}
+
+void Expand::SetupContext(
+    const std::vector<std::shared_ptr<Tensor>> &input_tensors,
+    const std::vector<std::shared_ptr<Tensor>> &) {
+  const auto &input = input_tensors[0];
+  input_dims_ = input->Dims();
+}
+
+std::vector<std::shared_ptr<Tensor>> Expand::Backward(
+    const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
+  const auto &grad_output = grad_outputs[0];
+
+  auto device = grad_output->GetDevice().type();
+  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+      {device, "ExpandBackward"}, grad_output, input_dims_)};
+}
+
 std::vector<std::shared_ptr<Tensor>> Mask::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
@@ -138,9 +183,18 @@ std::vector<std::shared_ptr<Tensor>> Stack::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_GE(input_tensors.size(), 2);
   const auto device = input_tensors[0]->GetDevice().type();
+  std::vector<std::shared_ptr<Tensor>> contig_inputs;
+  contig_inputs.reserve(input_tensors.size());
+  for (const auto &t : input_tensors) {
+    contig_inputs.push_back(
+        t->IsContiguous()
+            ? t
+            : Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+                  {device, "ContiguousForward"}, t));
+  }
 
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "StackForward"}, input_tensors, dim_)};
+      {device, "StackForward"}, contig_inputs, dim_)};
 }
 
 void Stack::SetupContext(
@@ -163,9 +217,18 @@ std::vector<std::shared_ptr<Tensor>> Concat::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_GE(input_tensors.size(), 2);
   const auto device = input_tensors[0]->GetDevice().type();
+  std::vector<std::shared_ptr<Tensor>> contig_inputs;
+  contig_inputs.reserve(input_tensors.size());
+  for (const auto &t : input_tensors) {
+    contig_inputs.push_back(
+        t->IsContiguous()
+            ? t
+            : Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+                  {device, "ContiguousForward"}, t));
+  }
 
   auto kernel = Dispatcher::Instance().GetKernel({device, "ConcatForward"});
-  return {kernel.Call<std::shared_ptr<Tensor>>(input_tensors, dim_)};
+  return {kernel.Call<std::shared_ptr<Tensor>>(contig_inputs, dim_)};
 }
 
 void Concat::SetupContext(

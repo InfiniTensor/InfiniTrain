@@ -15,12 +15,27 @@
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
+#include "infini_train/include/utils/strided_feedback.h"
 
 namespace infini_train::kernels::cpu {
 namespace {
 
-std::shared_ptr<Tensor> UnaryForward(const std::shared_ptr<Tensor> &input,
+std::shared_ptr<Tensor> EnsureContiguous(const std::shared_ptr<Tensor> &t) {
+  if (t == nullptr) {
+    return t;
+  }
+  if (t->IsContiguous()) {
+    return t;
+  }
+  infini_train::utils::StridedFeedback::Instance().RecordFallback(
+      "Elementwise", "elementwise_non_contiguous", t->Dims(), t->Strides());
+  return Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+      {t->GetDevice().type(), "ContiguousForward"}, t);
+}
+
+std::shared_ptr<Tensor> UnaryForward(const std::shared_ptr<Tensor> &input_in,
                                      std::function<float(float)> unary_fn) {
+  auto input = EnsureContiguous(input_in);
   auto output = std::make_shared<Tensor>(input->Dims(), DataType::kFLOAT32);
   for (int64_t idx = 0; idx < output->NumElements(); ++idx) {
     static_cast<float *>(output->DataPtr())[idx] =
@@ -30,8 +45,10 @@ std::shared_ptr<Tensor> UnaryForward(const std::shared_ptr<Tensor> &input,
 }
 
 std::shared_ptr<Tensor> UnaryBackward(
-    const std::shared_ptr<Tensor> &grad_output,
-    const std::shared_ptr<Tensor> &a, std::function<float(float)> unary_fn) {
+    const std::shared_ptr<Tensor> &grad_output_in,
+    const std::shared_ptr<Tensor> &a_in, std::function<float(float)> unary_fn) {
+  auto grad_output = EnsureContiguous(grad_output_in);
+  auto a = EnsureContiguous(a_in);
   auto grad_input =
       std::make_shared<Tensor>(grad_output->Dims(), DataType::kFLOAT32);
   for (int idx = 0; idx < grad_input->NumElements(); ++idx) {
@@ -43,8 +60,10 @@ std::shared_ptr<Tensor> UnaryBackward(
 }
 
 std::shared_ptr<Tensor> BinaryForward(
-    const std::shared_ptr<Tensor> &a, const std::shared_ptr<Tensor> &b,
+    const std::shared_ptr<Tensor> &a_in, const std::shared_ptr<Tensor> &b_in,
     std::function<float(float, float)> binary_fn) {
+  auto a = EnsureContiguous(a_in);
+  auto b = EnsureContiguous(b_in);
   // Currently a and b should have the same data type and only one-way
   // broadcasting from b to a is assumed by default
   CHECK(a->Dtype() == b->Dtype() && a->NumElements() >= b->NumElements() &&
@@ -79,11 +98,14 @@ std::shared_ptr<Tensor> BinaryForward(
 }
 
 std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> BinaryBackward(
-    const std::shared_ptr<Tensor> &grad_output,
-    const std::shared_ptr<Tensor> &a, const std::shared_ptr<Tensor> &b,
+    const std::shared_ptr<Tensor> &grad_output_in,
+    const std::shared_ptr<Tensor> &a_in, const std::shared_ptr<Tensor> &b_in,
     const std::vector<int64_t> &a_dims, const std::vector<int64_t> &b_dims,
     std::function<float(float, float)> fn_a,
     std::function<float(float, float)> fn_b) {
+  auto grad_output = EnsureContiguous(grad_output_in);
+  auto a = EnsureContiguous(a_in);
+  auto b = EnsureContiguous(b_in);
   // Currently a and b should have the same data type and only one-way
   // broadcasting from b to a is assumed by default
   CHECK(a_dims.size() >= b_dims.size());

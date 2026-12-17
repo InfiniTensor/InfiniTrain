@@ -1,0 +1,22 @@
+Note: Google Test filter = *ViewStrideTransposeBench*
+[==========] Running 1 test from 1 test suite.
+[----------] Global test environment set-up.
+[----------] 1 test from CUDA/ViewStrideTransposeBench
+[ RUN      ] CUDA/ViewStrideTransposeBench.ProfileTransposeMatmulAndContiguous/0
+[BENCH_JSON] {"case":"2d_aT_b_2048","mode":"zero_copy_cublas_op_t","mean_ms":0.774475,"p50_ms":0.776874,"min_ms":0.758634,"tflops":22.1141}
+[BENCH_JSON] {"case":"3d_qkT_16x512x64","mode":"zero_copy_cublas_op_t","mean_ms":0.136025,"p50_ms":0.136075,"min_ms":0.134821,"tflops":3.9454}
+[BENCH_JSON] {"case":"4d_attn_qkT_4x16x512x64","mode":"zero_copy_cublas_op_t","mean_ms":0.27933,"p50_ms":0.277581,"min_ms":0.273446,"tflops":7.73642}
+[BENCH_JSON] {"case":"4d_attn_fwd_bwd_4x16x256x64","mode":"zero_copy_cublas_op_t","mean_ms":0.474413,"p50_ms":0.474236,"min_ms":0.471547}
+[BENCH_JSON] {"case":"transpose_meta_4096","mode":"zero_copy_cublas_op_t","p50_ms":0.003569}
+[BENCH_JSON] {"case":"contiguous_copy_64MB","mode":"zero_copy_cublas_op_t","p50_ms":1.46907,"eff_gb_s":91.3626}
+[       OK ] CUDA/ViewStrideTransposeBench.ProfileTransposeMatmulAndContiguous/0 (138 ms)
+[----------] 1 test from CUDA/ViewStrideTransposeBench (138 ms total)
+
+[----------] Global test environment tear-down
+[==========] 1 test from 1 test suite ran. (139 ms total)
+[  PASSED  ] 1 test.
+========== InfiniTrain StridedFeedback Summary ==========
+  [Matmul] zero_copy_hits=420 contiguous_fallbacks=0 dims=[4,16,256,64] strides=[262144,16384,64,1]
+  [CudaTranspose] zero_copy_hits=211 contiguous_fallbacks=0 dims=[4096,4096] strides=[1,4096]
+  TOTAL hits=631 fallbacks=0
+=========================================================
