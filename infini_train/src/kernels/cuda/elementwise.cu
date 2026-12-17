@@ -19,17 +19,6 @@ constexpr int kLogicalWarpSize = 32;
 static_assert(kLogicalWarpSize == 32,
               "BinaryBackwardKernel assumes a 32-lane logical warp");
 
-// Aligned vector type for vectorized loads/stores (128-bit).
-template <typename T, int N>
-struct __align__(sizeof(T) * N) aligned_vector {
-  T val[N];
-};
-
-// Elements per vectorized load/store: 128-bit / sizeof(T).
-// float → 4, bf16/half → 8, double → 2.
-template <typename T>
-constexpr int kVecSize = 16 / sizeof(T);
-
 // Maximum number of dimensions supported by the broadcast metadata.
 // Real-world tensors in this codebase top out at 4-5 dims, so 8 leaves
 // comfortable headroom while keeping the struct under the 4 KB CUDA kernel

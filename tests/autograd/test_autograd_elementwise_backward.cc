@@ -4,6 +4,7 @@
 #include <cmath>
 #include <initializer_list>
 #include <memory>
+#include <unordered_map>
 #include <vector>
 
 #include "gtest/gtest.h"
@@ -41,6 +42,37 @@ void ExpectExpGradient(const std::shared_ptr<Tensor> &actual,
         << "Mismatch at index " << idx;
   }
 }
+
+void ReferenceSwiGLU(const std::vector<float> &input_values,
+                     const std::vector<float> &grad_values, int64_t hidden,
+                     std::vector<float> *expected_output,
+                     std::vector<float> *expected_grad) {
+  const int64_t total = static_cast<int64_t>(input_values.size());
+  const int64_t rows = total / (2 * hidden);
+  expected_output->assign(rows * hidden, 0.0f);
+  expected_grad->assign(total, 0.0f);
+  for (int64_t row = 0; row < rows; ++row) {
+    for (int64_t col = 0; col < hidden; ++col) {
+      const int64_t base = row * 2 * hidden;
+      const float gate = input_values[base + col];
+      const float up = input_values[base + hidden + col];
+      const float grad = grad_values[row * hidden + col];
+      const float sigmoid = 1.0f / (1.0f + std::exp(-gate));
+      (*expected_output)[row * hidden + col] = up * gate * sigmoid;
+      (*expected_grad)[base + col] =
+          grad * up * sigmoid * (1.0f + gate * (1.0f - sigmoid));
+      (*expected_grad)[base + hidden + col] = grad * gate * sigmoid;
+    }
+  }
+}
+
+// Deterministic values in [-2, 2] with a 0.25 step (exact in FP16/BF16).
+inline float SwiGLUValue(size_t i) {
+  return 0.25f * static_cast<float>(static_cast<int>(i % 17) - 8);
+}
+
+constexpr float kBf16FwdTol = 2e-2f;
+constexpr float kBf16GradTol = 3e-2f;
 
 }  // namespace
 
@@ -410,6 +442,270 @@ TEST_P(AutogradElementwiseBackwardTest, RsqrtBackward) {
   grad->Fill(1.0f);
   auto grad_inputs = rsqrt_fn->Backward({grad});
   EXPECT_EQ(grad_inputs.size(), 1);
+}
+
+TEST_P(AutogradElementwiseBackwardTest, SwiGLUForwardBackwardAlignedLarge) {
+  for (int64_t hidden : {1024, 4096, 11008}) {
+    const std::vector<int64_t> dims{2, 2 * hidden};
+    std::vector<float> input_values(2 * 2 * hidden);
+    for (size_t i = 0; i < input_values.size(); ++i) {
+      input_values[i] = SwiGLUValue(i);
+    }
+    std::vector<float> grad_values(2 * hidden);
+    for (size_t i = 0; i < grad_values.size(); ++i) {
+      grad_values[i] = SwiGLUValue(i + 1);
+    }
+    std::vector<float> expected_output;
+    std::vector<float> expected_grad;
+    ReferenceSwiGLU(input_values, grad_values, hidden, &expected_output,
+                    &expected_grad);
+
+    auto input = std::make_shared<Tensor>(input_values.data(), dims,
+                                          DataType::kFLOAT32, GetDevice());
+    auto grad_output = std::make_shared<Tensor>(
+        grad_values.data(), std::vector<int64_t>{2, hidden}, DataType::kFLOAT32,
+        GetDevice());
+
+    auto swiglu_fn = std::make_shared<autograd::SwiGLU>();
+    auto result = swiglu_fn->Apply({input});
+    ASSERT_EQ(result.size(), 1);
+    EXPECT_EQ(result[0]->Dims(), (std::vector<int64_t>{2, hidden}));
+    test::ExpectTensorNear(result[0], expected_output, 1e-5f);
+
+    auto grad_inputs = swiglu_fn->Backward({grad_output});
+    ASSERT_EQ(grad_inputs.size(), 1);
+    EXPECT_EQ(grad_inputs[0]->Dims(), dims);
+    test::ExpectTensorNear(grad_inputs[0], expected_grad, 1e-5f);
+  }
+}
+
+TEST_P(AutogradElementwiseBackwardTest, SwiGLUForwardBackwardAlignedLargeBf16) {
+  SKIP_CPU();
+  for (int64_t hidden : {1024, 4096, 11008}) {
+    const std::vector<int64_t> dims{2, 2 * hidden};
+    std::vector<float> input_values(2 * 2 * hidden);
+    for (size_t i = 0; i < input_values.size(); ++i) {
+      input_values[i] = SwiGLUValue(i);
+    }
+    std::vector<float> grad_values(2 * hidden);
+    for (size_t i = 0; i < grad_values.size(); ++i) {
+      grad_values[i] = SwiGLUValue(i + 1);
+    }
+    std::vector<float> expected_output;
+    std::vector<float> expected_grad;
+    ReferenceSwiGLU(input_values, grad_values, hidden, &expected_output,
+                    &expected_grad);
+
+    auto input_fp32 = std::make_shared<Tensor>(input_values.data(), dims,
+                                               DataType::kFLOAT32, GetDevice());
+    auto grad_fp32 = std::make_shared<Tensor>(grad_values.data(),
+                                              std::vector<int64_t>{2, hidden},
+                                              DataType::kFLOAT32, GetDevice());
+    auto input = std::make_shared<Tensor>(input_fp32->To(DataType::kBFLOAT16));
+    auto grad_output =
+        std::make_shared<Tensor>(grad_fp32->To(DataType::kBFLOAT16));
+
+    auto swiglu_fn = std::make_shared<autograd::SwiGLU>();
+    auto result = swiglu_fn->Apply({input});
+    ASSERT_EQ(result.size(), 1);
+    EXPECT_EQ(result[0]->Dtype(), DataType::kBFLOAT16);
+    EXPECT_EQ(result[0]->Dims(), (std::vector<int64_t>{2, hidden}));
+    auto output_fp32 =
+        std::make_shared<Tensor>(result[0]->To(DataType::kFLOAT32));
+    test::ExpectTensorNear(output_fp32, expected_output, kBf16FwdTol);
+
+    auto grad_inputs = swiglu_fn->Backward({grad_output});
+    ASSERT_EQ(grad_inputs.size(), 1);
+    EXPECT_EQ(grad_inputs[0]->Dtype(), DataType::kBFLOAT16);
+    EXPECT_EQ(grad_inputs[0]->Dims(), dims);
+    auto grad_input_fp32 =
+        std::make_shared<Tensor>(grad_inputs[0]->To(DataType::kFLOAT32));
+    test::ExpectTensorNear(grad_input_fp32, expected_grad, kBf16GradTol);
+  }
+}
+
+TEST_P(AutogradElementwiseBackwardTest, SwiGLUBackwardDtypeCombinations) {
+  SKIP_CPU();
+  const int64_t hidden = 1024;
+  const std::vector<int64_t> dims{2, 2 * hidden};
+  std::vector<float> input_values(2 * 2 * hidden);
+  for (size_t i = 0; i < input_values.size(); ++i) {
+    input_values[i] = SwiGLUValue(i);
+  }
+  std::vector<float> grad_values(2 * hidden);
+  for (size_t i = 0; i < grad_values.size(); ++i) {
+    grad_values[i] = SwiGLUValue(i + 1);
+  }
+  std::vector<float> expected_output;
+  std::vector<float> expected_grad;
+  ReferenceSwiGLU(input_values, grad_values, hidden, &expected_output,
+                  &expected_grad);
+
+  auto input_fp32 = std::make_shared<Tensor>(input_values.data(), dims,
+                                             DataType::kFLOAT32, GetDevice());
+  auto grad_fp32 = std::make_shared<Tensor>(grad_values.data(),
+                                            std::vector<int64_t>{2, hidden},
+                                            DataType::kFLOAT32, GetDevice());
+
+  struct Combination {
+    DataType input_dtype;
+    DataType grad_dtype;
+    DataType out_dtype;
+    float fwd_tol;
+    float grad_tol;
+  };
+  const std::vector<Combination> combinations = {
+      {DataType::kFLOAT32, DataType::kFLOAT32, DataType::kFLOAT32, 1e-5f,
+       1e-5f},
+      {DataType::kBFLOAT16, DataType::kBFLOAT16, DataType::kBFLOAT16,
+       kBf16FwdTol, kBf16GradTol},
+      {DataType::kBFLOAT16, DataType::kFLOAT32, DataType::kFLOAT32, kBf16FwdTol,
+       1e-5f},
+      {DataType::kFLOAT32, DataType::kBFLOAT16, DataType::kFLOAT32, 1e-5f,
+       1e-5f},
+  };
+  for (const auto &combination : combinations) {
+    auto input =
+        combination.input_dtype == DataType::kFLOAT32
+            ? input_fp32
+            : std::make_shared<Tensor>(input_fp32->To(combination.input_dtype));
+    auto grad_output =
+        combination.grad_dtype == DataType::kFLOAT32
+            ? grad_fp32
+            : std::make_shared<Tensor>(grad_fp32->To(combination.grad_dtype));
+
+    auto swiglu_fn = std::make_shared<autograd::SwiGLU>();
+    auto result = swiglu_fn->Apply({input});
+    ASSERT_EQ(result.size(), 1);
+    EXPECT_EQ(result[0]->Dtype(), combination.input_dtype);
+    auto output_fp32 =
+        std::make_shared<Tensor>(result[0]->To(DataType::kFLOAT32));
+    test::ExpectTensorNear(output_fp32, expected_output, combination.fwd_tol);
+
+    auto grad_inputs = swiglu_fn->Backward({grad_output});
+    ASSERT_EQ(grad_inputs.size(), 1);
+    EXPECT_EQ(grad_inputs[0]->Dtype(), combination.out_dtype);
+    EXPECT_EQ(grad_inputs[0]->Dims(), dims);
+    auto grad_input_fp32 =
+        std::make_shared<Tensor>(grad_inputs[0]->To(DataType::kFLOAT32));
+    test::ExpectTensorNear(grad_input_fp32, expected_grad,
+                           combination.grad_tol);
+  }
+}
+
+TEST_P(AutogradElementwiseBackwardTest, SwiGLUForwardBackwardUnaligned) {
+  const int64_t hidden = 1024;
+  const std::vector<int64_t> dims{2, 2 * hidden};
+  const size_t numel = static_cast<size_t>(2 * 2 * hidden);
+  std::vector<float> input_values(numel);
+  for (size_t i = 0; i < numel; ++i) {
+    input_values[i] = SwiGLUValue(i);
+  }
+  std::vector<float> grad_values(numel / 2);
+  for (size_t i = 0; i < grad_values.size(); ++i) {
+    grad_values[i] = SwiGLUValue(i + 1);
+  }
+  std::vector<float> expected_output;
+  std::vector<float> expected_grad;
+  ReferenceSwiGLU(input_values, grad_values, hidden, &expected_output,
+                  &expected_grad);
+
+  // Prefixes of one dummy element shift the views by one element so their base
+  // pointers are not 16-byte aligned.
+  std::vector<float> big_input(numel + 1, 0.0f);
+  for (size_t i = 0; i < numel; ++i) {
+    big_input[i + 1] = input_values[i];
+  }
+  auto big_input_tensor = std::make_shared<Tensor>(
+      big_input.data(), std::vector<int64_t>{static_cast<int64_t>(numel) + 1},
+      DataType::kFLOAT32, GetDevice());
+  auto input = std::make_shared<Tensor>(*big_input_tensor, sizeof(float), dims);
+  EXPECT_NE(reinterpret_cast<uintptr_t>(input->DataPtr()) % 16, 0u);
+
+  const int64_t grad_numel = static_cast<int64_t>(grad_values.size());
+  std::vector<float> big_grad(grad_numel + 1, 0.0f);
+  for (size_t i = 0; i < grad_values.size(); ++i) {
+    big_grad[i + 1] = grad_values[i];
+  }
+  auto big_grad_tensor = std::make_shared<Tensor>(
+      big_grad.data(), std::vector<int64_t>{grad_numel + 1}, DataType::kFLOAT32,
+      GetDevice());
+  auto grad_output = std::make_shared<Tensor>(*big_grad_tensor, sizeof(float),
+                                              std::vector<int64_t>{2, hidden});
+  EXPECT_NE(reinterpret_cast<uintptr_t>(grad_output->DataPtr()) % 16, 0u);
+
+  auto swiglu_fn = std::make_shared<autograd::SwiGLU>();
+  auto result = swiglu_fn->Apply({input});
+  ASSERT_EQ(result.size(), 1);
+  test::ExpectTensorNear(result[0], expected_output, 1e-5f);
+  auto grad_inputs = swiglu_fn->Backward({grad_output});
+  ASSERT_EQ(grad_inputs.size(), 1);
+  EXPECT_EQ(grad_inputs[0]->Dims(), dims);
+  test::ExpectTensorNear(grad_inputs[0], expected_grad, 1e-5f);
+
+  if (!IsAccelerator()) {
+    return;
+  }
+  const size_t bf16_size = kDataTypeToSize.at(DataType::kBFLOAT16);
+  auto big_input_bf16 =
+      std::make_shared<Tensor>(big_input_tensor->To(DataType::kBFLOAT16));
+  auto input_bf16 = std::make_shared<Tensor>(*big_input_bf16, bf16_size, dims);
+  EXPECT_NE(reinterpret_cast<uintptr_t>(input_bf16->DataPtr()) % 16, 0u);
+  auto big_grad_bf16 =
+      std::make_shared<Tensor>(big_grad_tensor->To(DataType::kBFLOAT16));
+  auto grad_bf16 = std::make_shared<Tensor>(*big_grad_bf16, bf16_size,
+                                            std::vector<int64_t>{2, hidden});
+  EXPECT_NE(reinterpret_cast<uintptr_t>(grad_bf16->DataPtr()) % 16, 0u);
+
+  auto swiglu_bf16 = std::make_shared<autograd::SwiGLU>();
+  auto result_bf16 = swiglu_bf16->Apply({input_bf16});
+  ASSERT_EQ(result_bf16.size(), 1);
+  auto output_bf16_fp32 =
+      std::make_shared<Tensor>(result_bf16[0]->To(DataType::kFLOAT32));
+  test::ExpectTensorNear(output_bf16_fp32, expected_output, kBf16FwdTol);
+  auto grad_inputs_bf16 = swiglu_bf16->Backward({grad_bf16});
+  ASSERT_EQ(grad_inputs_bf16.size(), 1);
+  auto grad_bf16_fp32 =
+      std::make_shared<Tensor>(grad_inputs_bf16[0]->To(DataType::kFLOAT32));
+  test::ExpectTensorNear(grad_bf16_fp32, expected_grad, kBf16GradTol);
+}
+
+TEST_P(AutogradElementwiseBackwardTest, SwiGLUForwardBackwardLargeRows) {
+  // rows beyond the 65535 CUDA gridDim.y limit exercise the row grid-stride
+  // loops; hidden 8 takes the vectorized path and hidden 6 the scalar fallback.
+  const int64_t rows = 65536 + 5;
+  for (int64_t hidden : {6, 8}) {
+    const std::vector<int64_t> dims{rows, 2 * hidden};
+    std::vector<float> input_values(static_cast<size_t>(rows * 2 * hidden));
+    for (size_t i = 0; i < input_values.size(); ++i) {
+      input_values[i] = SwiGLUValue(i);
+    }
+    std::vector<float> grad_values(static_cast<size_t>(rows * hidden));
+    for (size_t i = 0; i < grad_values.size(); ++i) {
+      grad_values[i] = SwiGLUValue(i + 1);
+    }
+    std::vector<float> expected_output;
+    std::vector<float> expected_grad;
+    ReferenceSwiGLU(input_values, grad_values, hidden, &expected_output,
+                    &expected_grad);
+
+    auto input = std::make_shared<Tensor>(input_values.data(), dims,
+                                          DataType::kFLOAT32, GetDevice());
+    auto grad_output = std::make_shared<Tensor>(
+        grad_values.data(), std::vector<int64_t>{rows, hidden},
+        DataType::kFLOAT32, GetDevice());
+
+    auto swiglu_fn = std::make_shared<autograd::SwiGLU>();
+    auto result = swiglu_fn->Apply({input});
+    ASSERT_EQ(result.size(), 1);
+    EXPECT_EQ(result[0]->Dims(), (std::vector<int64_t>{rows, hidden}));
+    test::ExpectTensorNear(result[0], expected_output, 1e-5f);
+
+    auto grad_inputs = swiglu_fn->Backward({grad_output});
+    ASSERT_EQ(grad_inputs.size(), 1);
+    EXPECT_EQ(grad_inputs[0]->Dims(), dims);
+    test::ExpectTensorNear(grad_inputs[0], expected_grad, 1e-5f);
+  }
 }
 
 INFINI_TRAIN_REGISTER_TEST(AutogradElementwiseBackwardTest);
