@@ -69,8 +69,9 @@ TEST_P(TensorStrideTest, ContiguousReturnsSelfWhenAlreadyDense) {
 TEST_P(TensorStrideTest, ContiguousMaterializesStridedView) {
   std::vector<float> values(6);
   std::iota(values.begin(), values.end(), 0.0f);
-  auto base = std::make_shared<Tensor>(values.data(), std::vector<int64_t>{2, 3},
-                                       DataType::kFLOAT32, GetDevice());
+  auto base =
+      std::make_shared<Tensor>(values.data(), std::vector<int64_t>{2, 3},
+                               DataType::kFLOAT32, GetDevice());
   // Logical (3, 2) transpose of the dense (2, 3) base.
   auto view = std::make_shared<Tensor>(*base, 0, std::vector<int64_t>{3, 2},
                                        std::vector<int64_t>{1, 3});
@@ -86,8 +87,9 @@ TEST_P(TensorStrideTest, ContiguousMaterializesStridedView) {
 TEST_P(TensorStrideTest, TransposeForwardReturnsZeroCopyView) {
   std::vector<float> values(6);
   std::iota(values.begin(), values.end(), 0.0f);
-  auto base = std::make_shared<Tensor>(values.data(), std::vector<int64_t>{2, 3},
-                                       DataType::kFLOAT32, GetDevice());
+  auto base =
+      std::make_shared<Tensor>(values.data(), std::vector<int64_t>{2, 3},
+                               DataType::kFLOAT32, GetDevice());
 
   auto fn = std::make_shared<autograd::Transpose>(0, 1);
   auto out = fn->Apply({base})[0];
@@ -116,8 +118,9 @@ TEST_P(TensorStrideTest, TransposeBackwardReturnsZeroCopyView) {
 TEST_P(TensorStrideTest, SliceForwardReturnsZeroCopyView) {
   std::vector<float> values(16);
   std::iota(values.begin(), values.end(), 0.0f);
-  auto base = std::make_shared<Tensor>(values.data(), std::vector<int64_t>{4, 4},
-                                       DataType::kFLOAT32, GetDevice());
+  auto base =
+      std::make_shared<Tensor>(values.data(), std::vector<int64_t>{4, 4},
+                               DataType::kFLOAT32, GetDevice());
 
   auto fn = std::make_shared<autograd::Slice>(std::vector<int64_t>{1, 1},
                                               std::vector<int64_t>{3, 3},
@@ -135,8 +138,9 @@ TEST_P(TensorStrideTest, SliceForwardReturnsZeroCopyView) {
 TEST_P(TensorStrideTest, SliceWithStepScalesStrides) {
   std::vector<float> values(16);
   std::iota(values.begin(), values.end(), 0.0f);
-  auto base = std::make_shared<Tensor>(values.data(), std::vector<int64_t>{4, 4},
-                                       DataType::kFLOAT32, GetDevice());
+  auto base =
+      std::make_shared<Tensor>(values.data(), std::vector<int64_t>{4, 4},
+                               DataType::kFLOAT32, GetDevice());
 
   auto fn = std::make_shared<autograd::Slice>(std::vector<int64_t>{0, 0},
                                               std::vector<int64_t>{4, 4},

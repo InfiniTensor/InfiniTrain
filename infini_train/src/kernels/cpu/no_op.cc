@@ -42,9 +42,11 @@ std::shared_ptr<Tensor> NoOpForward(const std::shared_ptr<Tensor> &input,
       in_offset += coord[dim] * in_strides[dim];
     }
     std::memcpy(out_base + static_cast<size_t>(idx) * elem_size,
-                in_base + static_cast<size_t>(in_offset) * elem_size, elem_size);
+                in_base + static_cast<size_t>(in_offset) * elem_size,
+                elem_size);
 
-    for (int64_t dim = static_cast<int64_t>(in_dims.size()) - 1; dim >= 0; --dim) {
+    for (int64_t dim = static_cast<int64_t>(in_dims.size()) - 1; dim >= 0;
+         --dim) {
       if (++coord[dim] < in_dims[dim]) {
         break;
       }

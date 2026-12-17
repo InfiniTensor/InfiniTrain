@@ -223,9 +223,10 @@ std::vector<std::shared_ptr<Tensor>> Slice::Forward(
     offset_elements += starts_[i] * strides[i];
   }
 
-  const size_t offset_bytes = static_cast<size_t>(offset_elements) *
-                              kDataTypeToSize.at(input->Dtype());
-  return {std::make_shared<Tensor>(*input, offset_bytes, out_dims, out_strides)};
+  const size_t offset_bytes =
+      static_cast<size_t>(offset_elements) * kDataTypeToSize.at(input->Dtype());
+  return {
+      std::make_shared<Tensor>(*input, offset_bytes, out_dims, out_strides)};
 }
 
 void Slice::SetupContext(

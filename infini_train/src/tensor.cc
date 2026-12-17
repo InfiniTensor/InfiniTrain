@@ -70,8 +70,8 @@ size_t ComputeSpanBytes(const std::vector<int64_t> &dims,
     if (dims[i] == 0) {
       return 0;
     }
-    max_index += static_cast<size_t>(dims[i] - 1) *
-                 static_cast<size_t>(strides[i]);
+    max_index +=
+        static_cast<size_t>(dims[i] - 1) * static_cast<size_t>(strides[i]);
   }
   return dtype_size * (max_index + 1);
 }
@@ -124,9 +124,9 @@ Tensor::Tensor(const Tensor &tensor, size_t offset,
       dtype_(tensor.dtype_),
       is_expert_parallel_(tensor.is_expert_parallel_) {
   CHECK_EQ(dims_.size(), strides_.size());
-  CHECK_LE(offset_ + ComputeSpanBytes(dims_, strides_,
-                                      kDataTypeToSize.at(dtype_)),
-           buffer_->Size());
+  CHECK_LE(
+      offset_ + ComputeSpanBytes(dims_, strides_, kDataTypeToSize.at(dtype_)),
+      buffer_->Size());
   sequence_parallel_ = tensor.sequence_parallel_;
 }
 
