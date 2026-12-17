@@ -10,6 +10,12 @@ std::shared_ptr<Tensor> NoOpForward(const std::shared_ptr<Tensor> &input,
       std::accumulate(dims.begin(), dims.end(), 1, std::multiplies<int64_t>());
   CHECK_EQ(input->NumElements(), num_elements);
 
+  // TODO: gather strided layouts into a dense tensor, mirroring the CPU
+  // kernel. Until then a strided input would be silently reinterpreted.
+  CHECK(input->IsContiguous())
+      << "CUDA NoOpForward does not support non-contiguous inputs yet; "
+      << "materialize the tensor with Contiguous() first.";
+
   auto output = std::make_shared<Tensor>(*input, 0, dims);
   return output;
 }

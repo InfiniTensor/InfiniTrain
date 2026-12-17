@@ -58,10 +58,42 @@ Device TensorBuffer::GetDevice() const { return device_; }
 
 size_t TensorBuffer::Size() const { return size_; }
 
+namespace {
+// Number of bytes spanned by a strided layout, measured from the start of the
+// view. An empty tensor (any dimension of size 0) spans no bytes.
+size_t ComputeSpanBytes(const std::vector<int64_t> &dims,
+                        const std::vector<int64_t> &strides,
+                        size_t dtype_size) {
+  size_t max_index = 0;
+  for (size_t i = 0; i < dims.size(); ++i) {
+    CHECK_LT(i, strides.size());
+    if (dims[i] == 0) {
+      return 0;
+    }
+    max_index += static_cast<size_t>(dims[i] - 1) *
+                 static_cast<size_t>(strides[i]);
+  }
+  return dtype_size * (max_index + 1);
+}
+
+std::vector<int64_t> MakeContiguousStrides(const std::vector<int64_t> &dims) {
+  std::vector<int64_t> strides(dims.size(), 1);
+  int64_t stride = 1;
+  for (int64_t i = static_cast<int64_t>(dims.size()) - 1; i >= 0; --i) {
+    strides[i] = stride;
+    stride *= dims[i];
+  }
+  return strides;
+}
+}  // namespace
+
 // Tensor implementation
 Tensor::Tensor(const std::vector<int64_t> &dims, DataType dtype, Device device,
                bool requires_grad)
-    : dims_(dims), dtype_(dtype), requires_grad_(requires_grad) {
+    : dims_(dims),
+      strides_(MakeContiguousStrides(dims)),
+      dtype_(dtype),
+      requires_grad_(requires_grad) {
   num_elements_ =
       std::accumulate(dims.begin(), dims.end(), 1, std::multiplies<int64_t>());
   buffer_ = std::make_shared<TensorBuffer>(
@@ -70,14 +102,30 @@ Tensor::Tensor(const std::vector<int64_t> &dims, DataType dtype, Device device,
 
 Tensor::Tensor(const Tensor &tensor, size_t offset,
                const std::vector<int64_t> &dims)
+    : Tensor(tensor, offset, dims, MakeContiguousStrides(dims)) {
+  // This overload reinterprets the storage as a dense row-major block of
+  // `dims`, which is what SetData() and the shape-changing aliases rely on.
+  // Callers that need to preserve a strided layout must use the explicit
+  // strides overload instead.
+  CHECK(tensor.IsContiguous())
+      << "Shape-changing aliases require a contiguous base tensor; "
+      << "materialize it with Contiguous() or pass explicit strides.";
+}
+
+Tensor::Tensor(const Tensor &tensor, size_t offset,
+               const std::vector<int64_t> &dims,
+               const std::vector<int64_t> &strides)
     : buffer_(tensor.buffer_),
       offset_(tensor.offset_ + offset),
       dims_(dims),
+      strides_(strides),
       num_elements_(std::accumulate(dims.begin(), dims.end(), 1,
                                     std::multiplies<int64_t>())),
       dtype_(tensor.dtype_),
       is_expert_parallel_(tensor.is_expert_parallel_) {
-  CHECK_LE(offset_ + kDataTypeToSize.at(dtype_) * num_elements_,
+  CHECK_EQ(dims_.size(), strides_.size());
+  CHECK_LE(offset_ + ComputeSpanBytes(dims_, strides_,
+                                      kDataTypeToSize.at(dtype_)),
            buffer_->Size());
   sequence_parallel_ = tensor.sequence_parallel_;
 }
@@ -85,9 +133,10 @@ Tensor::Tensor(const Tensor &tensor, size_t offset,
 Tensor::Tensor(const float *data, const std::vector<int64_t> &dims,
                DataType dtype, Device device)
     : dims_(dims),
-      dtype_(dtype),
+      strides_(MakeContiguousStrides(dims)),
       num_elements_(std::accumulate(dims.begin(), dims.end(), 1,
-                                    std::multiplies<int64_t>())) {
+                                    std::multiplies<int64_t>())),
+      dtype_(dtype) {
   // TODO(dcj): support more datatype
   CHECK(dtype == DataType::kFLOAT32);
 
@@ -135,6 +184,8 @@ size_t Tensor::SizeInBytes() const {
 
 const std::vector<int64_t> &Tensor::Dims() const { return dims_; }
 
+const std::vector<int64_t> &Tensor::Strides() const { return strides_; }
+
 size_t Tensor::NumElements() const { return num_elements_; }
 
 DataType Tensor::Dtype() const { return dtype_; }
@@ -159,6 +210,7 @@ void Tensor::Fill(Scalar value) {
 Eigen::Map<
     Eigen::Matrix<float, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>>
 Tensor::EigenMatrix() {
+  CHECK(IsContiguous()) << "EigenMatrix() requires a dense tensor.";
   const int64_t bs = std::accumulate(dims_.rbegin() + 1, dims_.rend(), 1,
                                      std::multiplies<int64_t>());
   return Eigen::Map<
@@ -168,12 +220,16 @@ Tensor::EigenMatrix() {
 
 Eigen::Map<Eigen::Matrix<float, 1, Eigen::Dynamic, Eigen::RowMajor>>
 Tensor::EigenVector() {
+  CHECK(IsContiguous()) << "EigenVector() requires a dense tensor.";
   CHECK_EQ(dims_.size(), 1);
   return Eigen::Map<Eigen::Matrix<float, 1, Eigen::Dynamic, Eigen::RowMajor>>(
       reinterpret_cast<float *>(DataPtr()), 1, dims_[0]);
 }
 
 Tensor Tensor::To(Device device) {
+  if (!IsContiguous()) {
+    return ContiguousCopy()->To(device);
+  }
   const auto buffer_device = buffer_->GetDevice();
   if (device == buffer_device) {
     auto new_tensor = Tensor(*this, 0, dims_);
@@ -229,6 +285,9 @@ Tensor Tensor::To(Device device) {
 }
 
 Tensor Tensor::To(DataType dtype) {
+  if (!IsContiguous()) {
+    return ContiguousCopy()->To(dtype);
+  }
   if (dtype == dtype_) {
     auto new_tensor = Tensor(*this, 0, dims_);
     new_tensor.requires_grad_ = requires_grad_;
@@ -265,6 +324,12 @@ void Tensor::CopyFrom(const Tensor &src) {
   CHECK_EQ(NumElements(), src.NumElements())
       << "Tensor::CopyFrom element count mismatch";
   CHECK(Dims() == src.Dims()) << "Tensor::CopyFrom shape mismatch";
+  CHECK(IsContiguous())
+      << "Tensor::CopyFrom requires a dense destination; materialize it with "
+      << "Contiguous() first.";
+  CHECK(src.IsContiguous())
+      << "Tensor::CopyFrom requires a dense source; materialize it with "
+      << "Contiguous() first.";
 
   const size_t nbytes = SizeInBytes();
   const Device dst_dev = GetDevice();
@@ -485,19 +550,45 @@ std::shared_ptr<Tensor> Tensor::RepeatInterleave(int64_t repeat, int64_t dim) {
 }
 
 std::shared_ptr<Tensor> Tensor::View(const std::vector<int64_t> &dims) {
+  // view() must not move data, so it is only valid when the current layout can
+  // be reinterpreted as `dims`, which is exactly the contiguous case.
+  CHECK(IsContiguous())
+      << "view() requires a contiguous layout; call Contiguous() first or use "
+      << "a copy-based reshape.";
   return std::make_shared<autograd::NoOp>(dims)->Apply({shared_from_this()})[0];
 }
 
 std::shared_ptr<Tensor> Tensor::Contiguous() {
+  if (IsContiguous()) {
+    return shared_from_this();
+  }
   return std::make_shared<autograd::NoOp>(dims_)->Apply(
       {shared_from_this()})[0];
 }
 
-// FIXME: Requires stride tracking in the Tensor class before this can be
-// implemented correctly. Currently always returns true as a placeholder. The
-// contiguous guard in elementwise.cu ensures non-contiguous tensors fall back
-// to the broadcast path.
-bool Tensor::IsContiguous() const { return true; }
+std::shared_ptr<Tensor> Tensor::ContiguousCopy() const {
+  auto view = std::make_shared<Tensor>(*this);
+  return Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+      {GetDevice().type(), "NoOpForward"}, view, dims_);
+}
+
+bool Tensor::IsContiguous() const {
+  if (strides_.size() != dims_.size()) {
+    return false;
+  }
+  int64_t expected_stride = 1;
+  for (int64_t dim = static_cast<int64_t>(dims_.size()) - 1; dim >= 0; --dim) {
+    // A dimension of size 1 (or 0) does not constrain the layout.
+    if (dims_[dim] <= 1) {
+      continue;
+    }
+    if (strides_[dim] != expected_stride) {
+      return false;
+    }
+    expected_stride *= dims_[dim];
+  }
+  return true;
+}
 
 std::shared_ptr<Tensor> Tensor::Flatten(int64_t start, int64_t end) {
   auto ndim = dims_.size();
@@ -892,6 +983,10 @@ std::shared_ptr<Tensor> operator/(const std::shared_ptr<Tensor> &t,
 }
 
 void Tensor::SaveAsNpy(const std::string &path) const {
+  if (!IsContiguous()) {
+    ContiguousCopy()->SaveAsNpy(path);
+    return;
+  }
   // TODO(zbl): support other dtypes
   CHECK(dtype_ == DataType::kFLOAT32);
 
@@ -1009,6 +1104,10 @@ void Tensor::Print(std::ostream &os) const {
   /*
       Print tensor in torch.tensor/np.array style.
   */
+  if (!IsContiguous()) {
+    ContiguousCopy()->Print(os);
+    return;
+  }
   // TODO(zbl): support other dtypes
   CHECK(dtype_ == DataType::kFLOAT32);
 

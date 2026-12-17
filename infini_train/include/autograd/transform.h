@@ -50,6 +50,9 @@ class Transpose : public Function {
   std::vector<std::shared_ptr<Tensor>> Backward(
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
+  // Transpose only swaps layout metadata and must not materialize its input.
+  bool AllowsNonContiguousInputs() const override { return true; }
+
  private:
   int64_t dim0_ = 0;
   int64_t dim1_ = 0;
@@ -165,6 +168,9 @@ class Slice : public Function {
       const std::vector<std::shared_ptr<Tensor>> &output_tensors) override;
   std::vector<std::shared_ptr<Tensor>> Backward(
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
+
+  // Slicing only rewrites layout metadata and must not materialize its input.
+  bool AllowsNonContiguousInputs() const override { return true; }
 
  private:
   const std::vector<int64_t> starts_;

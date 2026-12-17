@@ -1,5 +1,6 @@
 #include <stdint.h>
 
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <numeric>
@@ -18,7 +19,38 @@ std::shared_ptr<Tensor> NoOpForward(const std::shared_ptr<Tensor> &input,
       std::accumulate(dims.begin(), dims.end(), 1, std::multiplies<int64_t>());
   CHECK_EQ(input->NumElements(), num_elements);
 
-  auto output = std::make_shared<Tensor>(*input, 0, dims);
+  if (input->IsContiguous()) {
+    // Dense layouts can be reinterpreted as a different shape without copying.
+    return std::make_shared<Tensor>(*input, 0, dims);
+  }
+
+  // Strided layouts are gathered into a dense tensor, preserving the logical
+  // row-major element order of the input.
+  auto output =
+      std::make_shared<Tensor>(dims, input->Dtype(), input->GetDevice());
+
+  const size_t elem_size = kDataTypeToSize.at(input->Dtype());
+  const auto &in_dims = input->Dims();
+  const auto &in_strides = input->Strides();
+  const auto *in_base = static_cast<const uint8_t *>(input->DataPtr());
+  auto *out_base = static_cast<uint8_t *>(output->DataPtr());
+
+  std::vector<int64_t> coord(in_dims.size(), 0);
+  for (int64_t idx = 0; idx < num_elements; ++idx) {
+    int64_t in_offset = 0;
+    for (size_t dim = 0; dim < in_dims.size(); ++dim) {
+      in_offset += coord[dim] * in_strides[dim];
+    }
+    std::memcpy(out_base + static_cast<size_t>(idx) * elem_size,
+                in_base + static_cast<size_t>(in_offset) * elem_size, elem_size);
+
+    for (int64_t dim = static_cast<int64_t>(in_dims.size()) - 1; dim >= 0; --dim) {
+      if (++coord[dim] < in_dims[dim]) {
+        break;
+      }
+      coord[dim] = 0;
+    }
+  }
   return output;
 }
 

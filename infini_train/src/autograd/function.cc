@@ -213,9 +213,19 @@ std::vector<std::shared_ptr<Tensor>> Function::Apply(
     // including during checkpoint recomputation. Restore the caller mode
     // before saving this Function's tensors and propagating output metadata.
     autograd::PropagateRequiresGradGuard no_propagate(false);
+
+    auto forward_inputs = compute_inputs;
+    if (!AllowsNonContiguousInputs()) {
+      for (auto &tensor : forward_inputs) {
+        if (tensor && !tensor->IsContiguous()) {
+          tensor = tensor->ContiguousCopy();
+        }
+      }
+    }
+
     // no_grad in autograd.Function.Forward()
-    output_tensors = Forward(compute_inputs);
-    SetupContext(compute_inputs, output_tensors);
+    output_tensors = Forward(forward_inputs);
+    SetupContext(forward_inputs, output_tensors);
   }
 
   if (record_context) {
@@ -334,8 +344,18 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
     std::vector<std::shared_ptr<Tensor>> grad_inputs;
     {
       autograd::NoGradGuard no_grad;
+
+      auto grad_outputs = grad_outputs_;
+      if (!AllowsNonContiguousInputs()) {
+        for (auto &grad : grad_outputs) {
+          if (grad && !grad->IsContiguous()) {
+            grad = grad->ContiguousCopy();
+          }
+        }
+      }
+
       // no_grad in autograd.Function.Backward()
-      grad_inputs = Backward(grad_outputs_);
+      grad_inputs = Backward(grad_outputs);
     }
 
     // Call backward post-hooks

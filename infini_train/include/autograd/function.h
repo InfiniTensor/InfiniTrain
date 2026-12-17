@@ -107,6 +107,11 @@ class Function : public std::enable_shared_from_this<Function> {
   virtual std::vector<std::shared_ptr<Tensor>> Backward(
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) = 0;
 
+  // Most kernels assume a dense layout, so Apply() materializes non-contiguous
+  // tensors before calling Forward()/Backward(). Functions that only rearrange
+  // layout metadata override this to keep their inputs untouched.
+  virtual bool AllowsNonContiguousInputs() const { return false; }
+
   std::vector<std::shared_ptr<Tensor>> Apply(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors);
   virtual void BackwardPartial(std::shared_ptr<Tensor> grad_output, int idx);
