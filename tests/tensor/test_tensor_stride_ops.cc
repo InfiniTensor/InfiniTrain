@@ -176,6 +176,98 @@ TEST_P(TensorStrideOpsTest, MatmulOnTransposedInputsMatchesDense) {
   test::ExpectTensorNear(strided, FlatValues(dense), 1e-5f);
 }
 
+TEST_P(TensorStrideOpsTest, LinearOnNarrowedInputMatchesDense) {
+  auto base = MakeRange({4, 6}, 0.0f, GetDevice());
+  auto view = base->Narrow(1, 1, 4);
+  ASSERT_FALSE(view->IsContiguous());
+
+  auto weight = MakeRange({3, 4}, 1.0f, GetDevice());
+  auto fn = std::make_shared<autograd::Linear>();
+  auto strided = fn->Apply({view, weight})[0];
+  auto dense = fn->Apply({view->Contiguous(), weight})[0];
+
+  EXPECT_EQ(strided->Dims(), (std::vector<int64_t>{4, 3}));
+  test::ExpectTensorNear(strided, FlatValues(dense), 1e-5f);
+}
+
+TEST_P(TensorStrideOpsTest, MatmulOnSlicedBatchMatchesDense) {
+  // Slicing an inner dimension keeps the batch stride larger than the dense
+  // one, so both operands stay strided views.
+  auto a = MakeRange({2, 3, 3}, 0.0f, GetDevice())->Slice(1, 1, 3);
+  auto b = MakeRange({2, 3, 4}, 1.0f, GetDevice())->Slice(2, 1, 3);
+  ASSERT_FALSE(a->IsContiguous());
+  ASSERT_FALSE(b->IsContiguous());
+
+  auto strided = a->Matmul(b);
+  auto dense = a->Contiguous()->Matmul(b->Contiguous());
+
+  EXPECT_EQ(strided->Dims(), (std::vector<int64_t>{2, 2, 2}));
+  test::ExpectTensorNear(strided, FlatValues(dense), 1e-5f);
+}
+
+TEST_P(TensorStrideOpsTest, LinearGradientsOnTransposedInputMatchDense) {
+  auto fn = std::make_shared<autograd::Linear>();
+
+  auto strided_base = MakeRange({3, 4}, 0.0f, GetDevice());
+  strided_base->RequiresGrad();
+  auto strided_weight = MakeRange({2, 3}, 1.0f, GetDevice());
+  strided_weight->RequiresGrad();
+  auto strided_out =
+      fn->Apply({strided_base->Transpose(0, 1), strided_weight})[0];
+  auto strided_grad = std::make_shared<Tensor>(std::vector<int64_t>{4, 2},
+                                               DataType::kFLOAT32, GetDevice());
+  strided_grad->Fill(1.0f);
+  strided_out->Backward(strided_grad);
+
+  auto dense_base = MakeRange({3, 4}, 0.0f, GetDevice());
+  dense_base->RequiresGrad();
+  auto dense_weight = MakeRange({2, 3}, 1.0f, GetDevice());
+  dense_weight->RequiresGrad();
+  auto dense_out =
+      fn->Apply({dense_base->Transpose(0, 1)->Contiguous(), dense_weight})[0];
+  auto dense_grad = std::make_shared<Tensor>(std::vector<int64_t>{4, 2},
+                                             DataType::kFLOAT32, GetDevice());
+  dense_grad->Fill(1.0f);
+  dense_out->Backward(dense_grad);
+
+  ASSERT_NE(strided_base->grad(), nullptr);
+  ASSERT_NE(dense_base->grad(), nullptr);
+  EXPECT_EQ(strided_base->grad()->Dims(), (std::vector<int64_t>{3, 4}));
+  test::ExpectTensorNear(strided_base->grad(), FlatValues(dense_base->grad()),
+                         1e-5f);
+  test::ExpectTensorNear(strided_weight->grad(),
+                         FlatValues(dense_weight->grad()), 1e-5f);
+}
+
+TEST_P(TensorStrideOpsTest, MatmulGradientsOnTransposedInputsMatchDense) {
+  auto strided_a = MakeRange({3, 2}, 0.0f, GetDevice());
+  strided_a->RequiresGrad();
+  auto strided_b = MakeRange({4, 3}, 1.0f, GetDevice());
+  strided_b->RequiresGrad();
+  auto strided_out =
+      strided_a->Transpose(0, 1)->Matmul(strided_b->Transpose(0, 1));
+  auto strided_grad = std::make_shared<Tensor>(std::vector<int64_t>{2, 4},
+                                               DataType::kFLOAT32, GetDevice());
+  strided_grad->Fill(1.0f);
+  strided_out->Backward(strided_grad);
+
+  auto dense_a = MakeRange({3, 2}, 0.0f, GetDevice());
+  dense_a->RequiresGrad();
+  auto dense_b = MakeRange({4, 3}, 1.0f, GetDevice());
+  dense_b->RequiresGrad();
+  auto dense_out = dense_a->Transpose(0, 1)->Contiguous()->Matmul(
+      dense_b->Transpose(0, 1)->Contiguous());
+  auto dense_grad = std::make_shared<Tensor>(std::vector<int64_t>{2, 4},
+                                             DataType::kFLOAT32, GetDevice());
+  dense_grad->Fill(1.0f);
+  dense_out->Backward(dense_grad);
+
+  ASSERT_NE(strided_a->grad(), nullptr);
+  ASSERT_NE(dense_a->grad(), nullptr);
+  test::ExpectTensorNear(strided_a->grad(), FlatValues(dense_a->grad()), 1e-5f);
+  test::ExpectTensorNear(strided_b->grad(), FlatValues(dense_b->grad()), 1e-5f);
+}
+
 TEST_P(TensorStrideOpsTest, ReductionOnTransposedView) {
   auto base = MakeRange({2, 3}, 0.0f, GetDevice());
   auto view = base->Transpose(0, 1);

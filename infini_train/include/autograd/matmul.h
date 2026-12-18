@@ -26,6 +26,10 @@ class Matmul : public Function {
   std::vector<std::shared_ptr<Tensor>> Backward(
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
+  // The CPU kernels read strided operands directly; Forward()/Backward()
+  // materialize them for the backends that still assume a dense layout.
+  bool AllowsNonContiguousInputs() const override { return true; }
+
  private:
   int64_t out_features_ = 0;
   std::vector<int64_t> input1_dims_;

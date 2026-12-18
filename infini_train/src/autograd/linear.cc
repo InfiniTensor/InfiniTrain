@@ -9,6 +9,19 @@
 #include "infini_train/include/tensor.h"
 
 namespace infini_train::autograd {
+namespace {
+// The CPU kernels read strided operands directly; every other backend still
+// assumes dense operands, so strided tensors are materialized for them.
+std::shared_ptr<Tensor> Densify(const std::shared_ptr<Tensor> &tensor) {
+  if (tensor && !tensor->IsContiguous() &&
+      tensor->GetDevice().type() != Device::DeviceType::kCPU) {
+    return tensor->ContiguousCopy();
+  }
+  return tensor;
+}
+
+}  // namespace
+
 namespace linear {
 std::shared_ptr<Tensor> Forward(const std::shared_ptr<Tensor> &input,
                                 const std::shared_ptr<Tensor> &weight,
@@ -49,9 +62,10 @@ std::shared_ptr<Tensor> BackwardBias(const std::shared_ptr<Tensor> &grad_output,
 std::vector<std::shared_ptr<Tensor>> Linear::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_GE(input_tensors.size(), 2);
-  const auto &input = input_tensors[0];
-  const auto &weight = input_tensors[1];
-  const auto &bias = input_tensors.size() == 3 ? input_tensors[2] : nullptr;
+  const auto &input = Densify(input_tensors[0]);
+  const auto &weight = Densify(input_tensors[1]);
+  const auto &bias =
+      input_tensors.size() == 3 ? Densify(input_tensors[2]) : nullptr;
 
   return {linear::Forward(input, weight, /*transpose=*/true, bias)};
 }
@@ -80,10 +94,10 @@ std::vector<std::shared_ptr<Tensor>> Linear::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
   auto saved_tensors = ctx_.GetSavedTensors();
   CHECK_EQ(saved_tensors.size(), 2);
-  const auto &input = saved_tensors[0];
-  const auto &weight = saved_tensors[1];
+  const auto &input = Densify(saved_tensors[0]);
+  const auto &weight = Densify(saved_tensors[1]);
   CHECK_EQ(grad_outputs.size(), 1);
-  const auto &grad_output = grad_outputs[0];
+  const auto &grad_output = Densify(grad_outputs[0]);
 
   CHECK(!ctx_.needs_input_grad().empty())
       << "needs_input_grad not populated in Linear::Backward";
