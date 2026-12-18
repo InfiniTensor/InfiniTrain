@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 
 #include "infini_train/include/common/common.h"
 #include "infini_train/include/common/cuda/common_cuda.h"
@@ -15,21 +16,80 @@ namespace infini_train::kernels::cuda {
 namespace {
 using namespace infini_train::common::cuda;
 
-// TODO(zbl): Optimize the packed [gate, up] accesses with vectorized
-// loads/stores.
+constexpr int kThreadsPerBlock = 256;
+
+inline bool IsAligned16(const void *ptr) {
+  return reinterpret_cast<std::uintptr_t>(ptr) % 16 == 0;
+}
+
+template <typename T>
+__device__ __forceinline__ T SwiGLUForwardElem(const T &gate, const T &up) {
+  return Mul(up, Mul(gate, Sigmoid(gate)));
+}
+
+template <typename T>
+__device__ __forceinline__ void SwiGLUBackwardElem(const T &gate, const T &up,
+                                                   const T &grad, T &grad_gate,
+                                                   T &grad_up) {
+  const T sigmoid = Sigmoid(gate);
+  grad_gate = Mul(
+      grad, Mul(up, Mul(sigmoid, Add(T(1), Mul(gate, Sub(T(1), sigmoid))))));
+  grad_up = Mul(grad, Mul(gate, sigmoid));
+}
+
+// blockIdx.y selects a row of `hidden` elements, blockIdx.x a tile of columns.
+// Both dimensions are grid-strided to cover rows/columns beyond the grid
+// limits.
+inline dim3 MakeGrid(int64_t cols, int64_t rows) {
+  const int64_t grid_x =
+      std::min<int64_t>(CEIL_DIV(cols, kThreadsPerBlock), 65535);
+  const int64_t grid_y = std::min<int64_t>(rows, 65535);
+  return dim3(static_cast<unsigned int>(grid_x),
+              static_cast<unsigned int>(grid_y));
+}
+
 template <typename T>
 __global__ void SwiGLUForwardKernel(T *__restrict__ output,
                                     const T *__restrict__ input, int64_t hidden,
-                                    size_t num_elements) {
-  const size_t grid_stride = static_cast<size_t>(gridDim.x) * blockDim.x;
-  for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-       idx < num_elements; idx += grid_stride) {
-    const size_t row = idx / hidden;
-    const size_t col = idx % hidden;
-    const size_t input_base = row * 2 * hidden;
-    const T gate = input[input_base + col];
-    const T up = input[input_base + hidden + col];
-    output[idx] = Mul(up, Mul(gate, Sigmoid(gate)));
+                                    int64_t rows) {
+  for (int64_t row = blockIdx.y; row < rows; row += gridDim.y) {
+    const T *gate_row = input + row * 2 * hidden;
+    const T *up_row = gate_row + hidden;
+    T *out_row = output + row * hidden;
+    for (int64_t col =
+             static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         col < hidden; col += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+      const T gate = gate_row[col];
+      const T up = up_row[col];
+      out_row[col] = SwiGLUForwardElem(gate, up);
+    }
+  }
+}
+
+template <typename T, int VecSize>
+__global__ void SwiGLUForwardVectorizedKernel(T *__restrict__ output,
+                                              const T *__restrict__ input,
+                                              int64_t hidden, int64_t rows) {
+  using VecT = aligned_vector<T, VecSize>;
+  const int64_t cols_vec = hidden / VecSize;
+  for (int64_t row = blockIdx.y; row < rows; row += gridDim.y) {
+    const T *gate_row = input + row * 2 * hidden;
+    const T *up_row = gate_row + hidden;
+    T *out_row = output + row * hidden;
+    for (int64_t col_vec =
+             static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         col_vec < cols_vec;
+         col_vec += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+      const int64_t base = col_vec * VecSize;
+      const VecT gate_vec = *reinterpret_cast<const VecT *>(gate_row + base);
+      const VecT up_vec = *reinterpret_cast<const VecT *>(up_row + base);
+      VecT out_vec;
+#pragma unroll
+      for (int i = 0; i < VecSize; ++i) {
+        out_vec.val[i] = SwiGLUForwardElem(gate_vec.val[i], up_vec.val[i]);
+      }
+      *reinterpret_cast<VecT *>(out_row + base) = out_vec;
+    }
   }
 }
 
@@ -37,20 +97,86 @@ template <typename T, typename InputT, typename GradT>
 __global__ void SwiGLUBackwardKernel(T *__restrict__ grad_input,
                                      const InputT *__restrict__ input,
                                      const GradT *__restrict__ grad_output,
-                                     int64_t hidden, size_t num_elements) {
-  const size_t grid_stride = static_cast<size_t>(gridDim.x) * blockDim.x;
-  for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-       idx < num_elements; idx += grid_stride) {
-    const size_t row = idx / hidden;
-    const size_t col = idx % hidden;
-    const size_t input_base = row * 2 * hidden;
-    const T gate = Cast<T>(input[input_base + col]);
-    const T up = Cast<T>(input[input_base + hidden + col]);
-    const T grad = Cast<T>(grad_output[idx]);
-    const T sigmoid = Sigmoid(gate);
-    grad_input[input_base + col] = Mul(
-        grad, Mul(up, Mul(sigmoid, Add(T(1), Mul(gate, Sub(T(1), sigmoid))))));
-    grad_input[input_base + hidden + col] = Mul(grad, Mul(gate, sigmoid));
+                                     int64_t hidden, int64_t rows) {
+  for (int64_t row = blockIdx.y; row < rows; row += gridDim.y) {
+    const InputT *gate_row = input + row * 2 * hidden;
+    const InputT *up_row = gate_row + hidden;
+    const GradT *grad_row = grad_output + row * hidden;
+    T *grad_gate_row = grad_input + row * 2 * hidden;
+    T *grad_up_row = grad_gate_row + hidden;
+    for (int64_t col =
+             static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         col < hidden; col += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+      const T gate = Cast<T>(gate_row[col]);
+      const T up = Cast<T>(up_row[col]);
+      const T grad = Cast<T>(grad_row[col]);
+      SwiGLUBackwardElem(gate, up, grad, grad_gate_row[col], grad_up_row[col]);
+    }
+  }
+}
+
+template <typename T, int VecSize>
+__global__ void SwiGLUBackwardVectorizedKernel(
+    T *__restrict__ grad_input, const T *__restrict__ input,
+    const T *__restrict__ grad_output, int64_t hidden, int64_t rows) {
+  using VecT = aligned_vector<T, VecSize>;
+  const int64_t cols_vec = hidden / VecSize;
+  for (int64_t row = blockIdx.y; row < rows; row += gridDim.y) {
+    const T *gate_row = input + row * 2 * hidden;
+    const T *up_row = gate_row + hidden;
+    const T *grad_row = grad_output + row * hidden;
+    T *grad_gate_row = grad_input + row * 2 * hidden;
+    T *grad_up_row = grad_gate_row + hidden;
+    for (int64_t col_vec =
+             static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         col_vec < cols_vec;
+         col_vec += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+      const int64_t base = col_vec * VecSize;
+      const VecT gate_vec = *reinterpret_cast<const VecT *>(gate_row + base);
+      const VecT up_vec = *reinterpret_cast<const VecT *>(up_row + base);
+      const VecT grad_vec = *reinterpret_cast<const VecT *>(grad_row + base);
+      VecT grad_gate_vec;
+      VecT grad_up_vec;
+#pragma unroll
+      for (int i = 0; i < VecSize; ++i) {
+        SwiGLUBackwardElem(gate_vec.val[i], up_vec.val[i], grad_vec.val[i],
+                           grad_gate_vec.val[i], grad_up_vec.val[i]);
+      }
+      *reinterpret_cast<VecT *>(grad_gate_row + base) = grad_gate_vec;
+      *reinterpret_cast<VecT *>(grad_up_row + base) = grad_up_vec;
+    }
+  }
+}
+
+template <typename T>
+void LaunchSwiGLUForward(T *output, const T *input, int64_t hidden,
+                         int64_t rows, cudaStream_t stream) {
+  constexpr int kVec = kVecSize<T>;
+  if (hidden % kVec == 0 && IsAligned16(input) && IsAligned16(output)) {
+    SwiGLUForwardVectorizedKernel<T, kVec>
+        <<<MakeGrid(hidden / kVec, rows), kThreadsPerBlock, 0, stream>>>(
+            output, input, hidden, rows);
+  } else {
+    SwiGLUForwardKernel<T>
+        <<<MakeGrid(hidden, rows), kThreadsPerBlock, 0, stream>>>(output, input,
+                                                                  hidden, rows);
+  }
+}
+
+template <typename T>
+void LaunchSwiGLUBackwardSameDtype(T *grad_input, const T *input,
+                                   const T *grad_output, int64_t hidden,
+                                   int64_t rows, cudaStream_t stream) {
+  constexpr int kVec = kVecSize<T>;
+  if (hidden % kVec == 0 && IsAligned16(input) && IsAligned16(grad_output) &&
+      IsAligned16(grad_input)) {
+    SwiGLUBackwardVectorizedKernel<T, kVec>
+        <<<MakeGrid(hidden / kVec, rows), kThreadsPerBlock, 0, stream>>>(
+            grad_input, input, grad_output, hidden, rows);
+  } else {
+    SwiGLUBackwardKernel<T, T, T>
+        <<<MakeGrid(hidden, rows), kThreadsPerBlock, 0, stream>>>(
+            grad_input, input, grad_output, hidden, rows);
   }
 }
 
@@ -72,22 +198,21 @@ std::shared_ptr<Tensor> SwiGLUForward(const std::shared_ptr<Tensor> &input) {
                            infini_train::core::GetDeviceGuardImpl(device.type())
                                ->GetStream(device))
                            ->cuda_stream();
-  const size_t num_elements = output->NumElements();
-  const dim3 block(ChooseBlockSize(num_elements));
-  const dim3 grid(
-      std::min(CEIL_DIV(num_elements, block.x), static_cast<size_t>(65535)));
+  const int64_t rows = output->NumElements() / hidden;
+  if (rows == 0) {
+    return output;
+  }
 
   switch (input->Dtype()) {
     case DataType::kFLOAT32:
-      SwiGLUForwardKernel<<<grid, block, 0, stream>>>(
-          static_cast<float *>(output->DataPtr()),
-          static_cast<const float *>(input->DataPtr()), hidden, num_elements);
+      LaunchSwiGLUForward(static_cast<float *>(output->DataPtr()),
+                          static_cast<const float *>(input->DataPtr()), hidden,
+                          rows, stream);
       break;
     case DataType::kBFLOAT16:
-      SwiGLUForwardKernel<<<grid, block, 0, stream>>>(
-          static_cast<nv_bfloat16 *>(output->DataPtr()),
-          static_cast<const nv_bfloat16 *>(input->DataPtr()), hidden,
-          num_elements);
+      LaunchSwiGLUForward(static_cast<nv_bfloat16 *>(output->DataPtr()),
+                          static_cast<const nv_bfloat16 *>(input->DataPtr()),
+                          hidden, rows, stream);
       break;
     default:
       LOG_LOC(FATAL, "CUDA SwiGLUForward: unsupported data type");
@@ -114,39 +239,40 @@ std::shared_ptr<Tensor> SwiGLUBackward(
                            infini_train::core::GetDeviceGuardImpl(device.type())
                                ->GetStream(device))
                            ->cuda_stream();
-  const size_t num_elements = grad_output->NumElements();
-  const dim3 block(ChooseBlockSize(num_elements));
-  const dim3 grid(
-      std::min(CEIL_DIV(num_elements, block.x), static_cast<size_t>(65535)));
+  const int64_t rows = grad_output->NumElements() / hidden;
+  if (rows == 0) {
+    return grad_input;
+  }
 
   if (input->Dtype() == DataType::kFLOAT32 &&
       grad_output->Dtype() == DataType::kFLOAT32) {
-    SwiGLUBackwardKernel<<<grid, block, 0, stream>>>(
+    LaunchSwiGLUBackwardSameDtype(
         static_cast<float *>(grad_input->DataPtr()),
         static_cast<const float *>(input->DataPtr()),
-        static_cast<const float *>(grad_output->DataPtr()), hidden,
-        num_elements);
+        static_cast<const float *>(grad_output->DataPtr()), hidden, rows,
+        stream);
   } else if (input->Dtype() == DataType::kBFLOAT16 &&
              grad_output->Dtype() == DataType::kBFLOAT16) {
-    SwiGLUBackwardKernel<<<grid, block, 0, stream>>>(
+    LaunchSwiGLUBackwardSameDtype(
         static_cast<nv_bfloat16 *>(grad_input->DataPtr()),
         static_cast<const nv_bfloat16 *>(input->DataPtr()),
-        static_cast<const nv_bfloat16 *>(grad_output->DataPtr()), hidden,
-        num_elements);
+        static_cast<const nv_bfloat16 *>(grad_output->DataPtr()), hidden, rows,
+        stream);
   } else if (input->Dtype() == DataType::kBFLOAT16 &&
              grad_output->Dtype() == DataType::kFLOAT32) {
-    SwiGLUBackwardKernel<<<grid, block, 0, stream>>>(
-        static_cast<float *>(grad_input->DataPtr()),
-        static_cast<const nv_bfloat16 *>(input->DataPtr()),
-        static_cast<const float *>(grad_output->DataPtr()), hidden,
-        num_elements);
+    SwiGLUBackwardKernel<float, nv_bfloat16, float>
+        <<<MakeGrid(hidden, rows), kThreadsPerBlock, 0, stream>>>(
+            static_cast<float *>(grad_input->DataPtr()),
+            static_cast<const nv_bfloat16 *>(input->DataPtr()),
+            static_cast<const float *>(grad_output->DataPtr()), hidden, rows);
   } else if (input->Dtype() == DataType::kFLOAT32 &&
              grad_output->Dtype() == DataType::kBFLOAT16) {
-    SwiGLUBackwardKernel<<<grid, block, 0, stream>>>(
-        static_cast<float *>(grad_input->DataPtr()),
-        static_cast<const float *>(input->DataPtr()),
-        static_cast<const nv_bfloat16 *>(grad_output->DataPtr()), hidden,
-        num_elements);
+    SwiGLUBackwardKernel<float, float, nv_bfloat16>
+        <<<MakeGrid(hidden, rows), kThreadsPerBlock, 0, stream>>>(
+            static_cast<float *>(grad_input->DataPtr()),
+            static_cast<const float *>(input->DataPtr()),
+            static_cast<const nv_bfloat16 *>(grad_output->DataPtr()), hidden,
+            rows);
   } else {
     LOG_LOC(FATAL, "CUDA SwiGLUBackward: unsupported data type combination");
   }
