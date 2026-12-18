@@ -526,11 +526,21 @@ std::shared_ptr<Tensor> Tensor::Max(int64_t dim, bool keep_dim) {
 }
 
 std::vector<std::shared_ptr<Tensor>> Tensor::Split(int split_size, int dim) {
-  if (dim < 0) {
-    dim += dims_.size();
+  int64_t target_dim = dim;
+  if (target_dim < 0) {
+    target_dim += static_cast<int64_t>(dims_.size());
   }
-  return std::make_shared<autograd::Split>(split_size, dim)
-      ->Apply({shared_from_this()});
+  CHECK(target_dim >= 0 && target_dim < static_cast<int64_t>(dims_.size()));
+  CHECK_GT(split_size, 0);
+
+  // Splitting is expressed with slices so every chunk stays a zero-copy view.
+  std::vector<std::shared_ptr<Tensor>> outputs;
+  const int64_t size = dims_[target_dim];
+  for (int64_t start = 0; start < size; start += split_size) {
+    outputs.push_back(
+        Narrow(target_dim, start, std::min<int64_t>(split_size, size - start)));
+  }
+  return outputs;
 }
 
 std::shared_ptr<Tensor> Tensor::Gather(int dim,
@@ -639,6 +649,58 @@ std::shared_ptr<Tensor> Tensor::Unsqueeze(int64_t dim) {
   new_shape.insert(new_shape.begin() + dim, 1);
 
   return Contiguous()->View(new_shape);
+}
+
+std::shared_ptr<Tensor> Tensor::Narrow(int64_t dim, int64_t start,
+                                       int64_t length) {
+  const int64_t ndim = static_cast<int64_t>(dims_.size());
+  if (dim < 0) {
+    dim += ndim;
+  }
+  CHECK(dim >= 0 && dim < ndim);
+  CHECK_GE(length, 0);
+
+  std::vector<int64_t> starts(ndim, 0);
+  std::vector<int64_t> ends = dims_;
+  std::vector<int64_t> steps(ndim, 1);
+  starts[dim] = start;
+  ends[dim] = start + length;
+  return Slice(starts, ends, steps);
+}
+
+std::shared_ptr<Tensor> Tensor::Permute(const std::vector<int64_t> &perm) {
+  return std::make_shared<autograd::Permute>(perm)->Apply(
+      {shared_from_this()})[0];
+}
+
+std::shared_ptr<Tensor> Tensor::Expand(const std::vector<int64_t> &sizes) {
+  return std::make_shared<autograd::Expand>(sizes)->Apply(
+      {shared_from_this()})[0];
+}
+
+std::vector<std::shared_ptr<Tensor>> Tensor::Chunk(int64_t chunks,
+                                                   int64_t dim) {
+  const int64_t ndim = static_cast<int64_t>(dims_.size());
+  if (dim < 0) {
+    dim += ndim;
+  }
+  CHECK(dim >= 0 && dim < ndim);
+  CHECK_GT(chunks, 0);
+
+  const int64_t size = dims_[dim];
+  const int64_t chunk_size = (size + chunks - 1) / chunks;
+  std::vector<std::shared_ptr<Tensor>> outputs;
+  for (int64_t start = 0; start < size; start += chunk_size) {
+    outputs.push_back(Narrow(dim, start, std::min(chunk_size, size - start)));
+  }
+  return outputs;
+}
+
+std::shared_ptr<Tensor> Tensor::Reshape(const std::vector<int64_t> &dims) {
+  if (IsContiguous()) {
+    return View(dims);
+  }
+  return Contiguous()->View(dims);
 }
 
 std::shared_ptr<Tensor> Tensor::Slice(const std::vector<int64_t> &starts,

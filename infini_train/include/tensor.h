@@ -174,6 +174,14 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   std::shared_ptr<Tensor> Squeeze(int64_t dim);
   std::shared_ptr<Tensor> Unsqueeze(int64_t dim);
 
+  // Zero-copy layout operations.
+  std::shared_ptr<Tensor> Narrow(int64_t dim, int64_t start, int64_t length);
+  std::shared_ptr<Tensor> Permute(const std::vector<int64_t> &perm);
+  std::shared_ptr<Tensor> Expand(const std::vector<int64_t> &sizes);
+  std::vector<std::shared_ptr<Tensor>> Chunk(int64_t chunks, int64_t dim = 0);
+  // Returns a view when the layout allows it, otherwise copies first.
+  std::shared_ptr<Tensor> Reshape(const std::vector<int64_t> &dims);
+
   // distribution
   std::shared_ptr<Tensor> Uniform(
       float from = 0.0f, float to = 1.0f,

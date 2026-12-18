@@ -178,4 +178,44 @@ class Slice : public Function {
   const std::vector<int64_t> steps_;
 };
 
+class Permute : public Function {
+ public:
+  static constexpr char kType[] = "PermuteFunction";
+
+  explicit Permute(const std::vector<int64_t> &perm)
+      : Function(kType), perm_(perm) {}
+  std::vector<std::shared_ptr<Tensor>> Forward(
+      const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
+  std::vector<std::shared_ptr<Tensor>> Backward(
+      const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
+
+  // Permute only reorders layout metadata and must not materialize its input.
+  bool AllowsNonContiguousInputs() const override { return true; }
+
+ private:
+  const std::vector<int64_t> perm_;
+};
+
+class Expand : public Function {
+ public:
+  static constexpr char kType[] = "ExpandFunction";
+
+  explicit Expand(const std::vector<int64_t> &sizes)
+      : Function(kType), sizes_(sizes) {}
+  std::vector<std::shared_ptr<Tensor>> Forward(
+      const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
+  void SetupContext(
+      const std::vector<std::shared_ptr<Tensor>> &input_tensors,
+      const std::vector<std::shared_ptr<Tensor>> &output_tensors) override;
+  std::vector<std::shared_ptr<Tensor>> Backward(
+      const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
+
+  // Expand broadcasts through zero strides and must not materialize its input.
+  bool AllowsNonContiguousInputs() const override { return true; }
+
+ private:
+  const std::vector<int64_t> sizes_;
+  std::vector<int64_t> input_dims_;
+};
+
 }  // namespace infini_train::autograd

@@ -255,4 +255,93 @@ std::vector<std::shared_ptr<Tensor>> Slice::Backward(
       {device, "SliceBackward"}, grad_output, input, starts_, ends_, steps_)};
 }
 
+std::vector<std::shared_ptr<Tensor>> Permute::Forward(
+    const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
+  CHECK_EQ(input_tensors.size(), 1);
+  const auto &input = input_tensors[0];
+  const auto &dims = input->Dims();
+  const auto &strides = input->Strides();
+  CHECK_EQ(perm_.size(), dims.size());
+
+  std::vector<int64_t> out_dims(dims.size());
+  std::vector<int64_t> out_strides(strides.size());
+  for (size_t i = 0; i < perm_.size(); ++i) {
+    const int64_t src = perm_[i];
+    CHECK(src >= 0 && src < static_cast<int64_t>(dims.size()));
+    out_dims[i] = dims[src];
+    out_strides[i] = strides[src];
+  }
+  return {std::make_shared<Tensor>(*input, 0, out_dims, out_strides)};
+}
+
+std::vector<std::shared_ptr<Tensor>> Permute::Backward(
+    const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
+  CHECK_EQ(grad_outputs.size(), 1);
+  const auto &grad = grad_outputs[0];
+  const auto &dims = grad->Dims();
+  const auto &strides = grad->Strides();
+  CHECK_EQ(perm_.size(), dims.size());
+
+  // The gradient of a permutation is the inverse permutation.
+  std::vector<int64_t> inverse(perm_.size());
+  for (size_t i = 0; i < perm_.size(); ++i) {
+    inverse[perm_[i]] = static_cast<int64_t>(i);
+  }
+
+  std::vector<int64_t> out_dims(dims.size());
+  std::vector<int64_t> out_strides(strides.size());
+  for (size_t i = 0; i < inverse.size(); ++i) {
+    out_dims[i] = dims[inverse[i]];
+    out_strides[i] = strides[inverse[i]];
+  }
+  return {std::make_shared<Tensor>(*grad, 0, out_dims, out_strides)};
+}
+
+std::vector<std::shared_ptr<Tensor>> Expand::Forward(
+    const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
+  CHECK_EQ(input_tensors.size(), 1);
+  const auto &input = input_tensors[0];
+  const auto &dims = input->Dims();
+  const auto &strides = input->Strides();
+  CHECK_GE(sizes_.size(), dims.size());
+  const size_t extra = sizes_.size() - dims.size();
+
+  std::vector<int64_t> out_dims = sizes_;
+  std::vector<int64_t> out_strides(sizes_.size(), 0);
+  for (size_t i = 0; i < dims.size(); ++i) {
+    const int64_t in_dim = dims[i];
+    const int64_t out_dim = sizes_[i + extra];
+    CHECK(in_dim == out_dim || in_dim == 1)
+        << "Expand cannot broadcast a dimension of size " << in_dim << " to "
+        << out_dim;
+    out_strides[i + extra] = in_dim == 1 ? 0 : strides[i];
+  }
+  return {std::make_shared<Tensor>(*input, 0, out_dims, out_strides)};
+}
+
+void Expand::SetupContext(
+    const std::vector<std::shared_ptr<Tensor>> &input_tensors,
+    const std::vector<std::shared_ptr<Tensor>> &) {
+  input_dims_ = input_tensors[0]->Dims();
+}
+
+std::vector<std::shared_ptr<Tensor>> Expand::Backward(
+    const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
+  CHECK_EQ(grad_outputs.size(), 1);
+  auto grad = grad_outputs[0];
+  CHECK_GE(grad->Dims().size(), input_dims_.size());
+  const size_t extra = grad->Dims().size() - input_dims_.size();
+
+  // Broadcast gradients are accumulated back onto the broadcast dimensions.
+  for (size_t i = 0; i < extra; ++i) {
+    grad = grad->Sum(0, false);
+  }
+  for (size_t i = 0; i < input_dims_.size(); ++i) {
+    if (input_dims_[i] == 1 && grad->Dims()[i] > 1) {
+      grad = grad->Sum(static_cast<int64_t>(i), true);
+    }
+  }
+  return {grad};
+}
+
 }  // namespace infini_train::autograd
