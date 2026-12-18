@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
 #include <fstream>
 #include <functional>
 #include <iomanip>
@@ -12,6 +14,7 @@
 #include <numeric>
 #include <sstream>
 #include <unordered_map>
+#include <vector>
 
 #include "Eigen/Dense"
 #include "glog/logging.h"
@@ -84,6 +87,110 @@ std::vector<int64_t> MakeContiguousStrides(const std::vector<int64_t> &dims) {
     stride *= dims[i];
   }
   return strides;
+}
+
+// Only the in-tree CPU and CUDA kernels understand strided layouts. Other
+// backends (for example the MACA provider in InfiniTrain-Backends) register
+// kernels that assume dense operands, so strided views have to be
+// materialized without their help: copy the covered storage span to the host,
+// gather or scatter the logical row-major element order there, and copy the
+// result back.
+bool DeviceSupportsStridedKernels(const Device &device) {
+  return device.type() == Device::DeviceType::kCPU ||
+         device.type() == Device::DeviceType::kCUDA;
+}
+
+void AdvanceCoord(std::vector<int64_t> &coord,
+                  const std::vector<int64_t> &dims) {
+  for (int64_t dim = static_cast<int64_t>(dims.size()) - 1; dim >= 0; --dim) {
+    if (++coord[dim] < dims[dim]) {
+      return;
+    }
+    coord[dim] = 0;
+  }
+}
+
+int64_t StridedOffset(const std::vector<int64_t> &coord,
+                      const std::vector<int64_t> &strides) {
+  int64_t offset = 0;
+  for (size_t dim = 0; dim < coord.size(); ++dim) {
+    offset += coord[dim] * strides[dim];
+  }
+  return offset;
+}
+
+std::shared_ptr<Tensor> GatherStridedViaHost(const Tensor &input) {
+  const auto dims = input.Dims();
+  const auto strides = input.Strides();
+  const DataType dtype = input.Dtype();
+  const Device device = input.GetDevice();
+  const size_t elem_size = kDataTypeToSize.at(dtype);
+
+  auto output = std::make_shared<Tensor>(dims, dtype, device);
+
+  const size_t span_bytes = ComputeSpanBytes(dims, strides, elem_size);
+  const size_t dense_bytes = output->NumElements() * elem_size;
+  std::vector<uint8_t> host_span(span_bytes);
+  std::vector<uint8_t> host_dense(dense_bytes);
+
+  auto *impl = core::GetDeviceGuardImpl(device.type());
+  impl->Memcpy(host_span.data(), input.DataPtr(), span_bytes,
+               core::MemcpyKind::kD2H);
+
+  const int64_t num_elements = static_cast<int64_t>(output->NumElements());
+  std::vector<int64_t> coord(dims.size(), 0);
+  for (int64_t idx = 0; idx < num_elements; ++idx) {
+    const int64_t src_offset = StridedOffset(coord, strides);
+    std::memcpy(host_dense.data() + static_cast<size_t>(idx) * elem_size,
+                host_span.data() + static_cast<size_t>(src_offset) * elem_size,
+                elem_size);
+    AdvanceCoord(coord, dims);
+  }
+
+  impl->Memcpy(output->DataPtr(), host_dense.data(), dense_bytes,
+               core::MemcpyKind::kH2D);
+  return output;
+}
+
+void FillStridedViaHost(Tensor &tensor, Scalar value) {
+  const auto dims = tensor.Dims();
+  const auto strides = tensor.Strides();
+  const DataType dtype = tensor.Dtype();
+  const Device device = tensor.GetDevice();
+  const size_t elem_size = kDataTypeToSize.at(dtype);
+
+  // Build the filled elements with the backend's own dense Fill kernel, then
+  // write them only into the positions the view covers.
+  auto dense = std::make_shared<Tensor>(dims, dtype, device);
+  {
+    core::DeviceGuard guard(device);
+    auto kernel = Dispatcher::Instance().GetKernel({device.type(), "Fill"});
+    kernel.Call<void>(dense, value);
+  }
+
+  const size_t span_bytes = ComputeSpanBytes(dims, strides, elem_size);
+  const size_t dense_bytes = dense->NumElements() * elem_size;
+  std::vector<uint8_t> host_span(span_bytes);
+  std::vector<uint8_t> host_dense(dense_bytes);
+
+  auto *impl = core::GetDeviceGuardImpl(device.type());
+  impl->Memcpy(host_span.data(), tensor.DataPtr(), span_bytes,
+               core::MemcpyKind::kD2H);
+  impl->Memcpy(host_dense.data(), dense->DataPtr(), dense_bytes,
+               core::MemcpyKind::kD2H);
+
+  const int64_t num_elements = static_cast<int64_t>(dense->NumElements());
+  std::vector<int64_t> coord(dims.size(), 0);
+  for (int64_t idx = 0; idx < num_elements; ++idx) {
+    const int64_t dst_offset = StridedOffset(coord, strides);
+    std::memcpy(host_span.data() + static_cast<size_t>(dst_offset) * elem_size,
+                host_dense.data() + static_cast<size_t>(idx) * elem_size,
+                elem_size);
+    AdvanceCoord(coord, dims);
+  }
+
+  impl->Memcpy(tensor.DataPtr(), host_span.data(), span_bytes,
+               core::MemcpyKind::kH2D);
 }
 }  // namespace
 
@@ -197,11 +304,16 @@ void Tensor::set_sequence_parallel(bool enabled) {
 bool Tensor::sequence_parallel() const { return sequence_parallel_; }
 
 std::shared_ptr<Tensor> Tensor::Detach() const {
-  return std::make_shared<Tensor>(*this, 0, dims_);
+  // Detach preserves the layout: a strided view stays strided.
+  return std::make_shared<Tensor>(*this, 0, dims_, strides_);
 }
 
 void Tensor::Fill(Scalar value) {
   auto device = GetDevice();
+  if (!IsContiguous() && !DeviceSupportsStridedKernels(device)) {
+    FillStridedViaHost(*this, value);
+    return;
+  }
   core::DeviceGuard guard(device);
   auto kernel = Dispatcher::Instance().GetKernel({device.type(), "Fill"});
   kernel.Call<void>(shared_from_this(), value);
@@ -577,6 +689,9 @@ std::shared_ptr<Tensor> Tensor::Contiguous() {
 }
 
 std::shared_ptr<Tensor> Tensor::ContiguousCopy() const {
+  if (!IsContiguous() && !DeviceSupportsStridedKernels(GetDevice())) {
+    return GatherStridedViaHost(*this);
+  }
   auto view = std::make_shared<Tensor>(*this);
   return Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
       {GetDevice().type(), "NoOpForward"}, view, dims_);

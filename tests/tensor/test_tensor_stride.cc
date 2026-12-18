@@ -280,4 +280,18 @@ TEST_P(TensorStrideTest, ReshapeCopiesWhenStrided) {
   test::ExpectTensorFloatEqual(reshaped, {0.0f, 3.0f, 1.0f, 4.0f, 2.0f, 5.0f});
 }
 
+TEST_P(TensorStrideTest, DetachPreservesStrides) {
+  auto base = std::make_shared<Tensor>(std::vector<int64_t>{2, 3},
+                                       DataType::kFLOAT32, GetDevice());
+  auto view = base->Transpose(0, 1);
+  ASSERT_FALSE(view->IsContiguous());
+
+  auto detached = view->Detach();
+
+  EXPECT_EQ(detached->Dims(), view->Dims());
+  EXPECT_EQ(detached->Strides(), view->Strides());
+  EXPECT_EQ(detached->DataPtr(), view->DataPtr());
+  EXPECT_FALSE(detached->requires_grad());
+}
+
 INFINI_TRAIN_REGISTER_TEST(TensorStrideTest);
