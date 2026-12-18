@@ -1,6 +1,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <algorithm>
 #include <cmath>
 #include <functional>
 #include <memory>
@@ -14,66 +15,128 @@
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/dtype_dispatch.h"
 #include "infini_train/include/tensor.h"
+
+#include "infini_train/src/core/runtime/cpu/cpu_dispatch.h"
 
 namespace infini_train::kernels::cpu {
 namespace {
 
 std::shared_ptr<Tensor> UnaryForward(const std::shared_ptr<Tensor> &input,
                                      std::function<float(float)> unary_fn) {
-  auto output = std::make_shared<Tensor>(input->Dims(), DataType::kFLOAT32);
-  for (int64_t idx = 0; idx < output->NumElements(); ++idx) {
-    static_cast<float *>(output->DataPtr())[idx] =
-        unary_fn(static_cast<float *>(input->DataPtr())[idx]);
+  const DataType dtype = input->Dtype();
+  auto output = std::make_shared<Tensor>(input->Dims(), dtype);
+  const int64_t num_elements = static_cast<int64_t>(output->NumElements());
+  if (num_elements == 0) {
+    return output;
   }
+
+  core::cpu::DispatchCpuFunc<INFINI_ALL_NUMERIC_TYPES>(
+      dtype,
+      [&]<typename T>() {
+        const auto *in_ptr = static_cast<const T *>(input->DataPtr());
+        auto *out_ptr = static_cast<T *>(output->DataPtr());
+        for (int64_t idx = 0; idx < num_elements; ++idx) {
+          out_ptr[idx] =
+              static_cast<T>(unary_fn(static_cast<float>(in_ptr[idx])));
+        }
+      },
+      "CPU UnaryForward");
   return output;
 }
 
 std::shared_ptr<Tensor> UnaryBackward(
     const std::shared_ptr<Tensor> &grad_output,
     const std::shared_ptr<Tensor> &a, std::function<float(float)> unary_fn) {
+  const DataType grad_dtype = grad_output->Dtype();
+  const DataType a_dtype = a ? a->Dtype() : grad_dtype;
+  const DataType promoted_type = PromoteDataTypes(grad_dtype, a_dtype);
+
+  auto grad_output_promoted =
+      grad_dtype == promoted_type
+          ? grad_output
+          : std::make_shared<Tensor>(grad_output->To(promoted_type));
+  auto a_promoted = (!a || a_dtype == promoted_type)
+                        ? a
+                        : std::make_shared<Tensor>(a->To(promoted_type));
+
   auto grad_input =
-      std::make_shared<Tensor>(grad_output->Dims(), DataType::kFLOAT32);
-  for (int idx = 0; idx < grad_input->NumElements(); ++idx) {
-    const float x = a ? static_cast<float *>(a->DataPtr())[idx] : 0.0f;
-    const float grad = static_cast<float *>(grad_output->DataPtr())[idx];
-    static_cast<float *>(grad_input->DataPtr())[idx] = grad * unary_fn(x);
+      std::make_shared<Tensor>(grad_output->Dims(), promoted_type);
+  const int64_t num_elements = static_cast<int64_t>(grad_input->NumElements());
+  if (num_elements == 0) {
+    return grad_input;
   }
+
+  core::cpu::DispatchCpuFunc<INFINI_ALL_NUMERIC_TYPES>(
+      promoted_type,
+      [&]<typename T>() {
+        const auto *go_ptr =
+            static_cast<const T *>(grad_output_promoted->DataPtr());
+        const auto *a_ptr = a_promoted
+                                ? static_cast<const T *>(a_promoted->DataPtr())
+                                : nullptr;
+        auto *gi_ptr = static_cast<T *>(grad_input->DataPtr());
+        for (int64_t idx = 0; idx < num_elements; ++idx) {
+          const float x = a_ptr ? static_cast<float>(a_ptr[idx]) : 0.0f;
+          const float grad = static_cast<float>(go_ptr[idx]);
+          gi_ptr[idx] = static_cast<T>(grad * unary_fn(x));
+        }
+      },
+      "CPU UnaryBackward");
   return grad_input;
 }
 
 std::shared_ptr<Tensor> BinaryForward(
     const std::shared_ptr<Tensor> &a, const std::shared_ptr<Tensor> &b,
     std::function<float(float, float)> binary_fn) {
-  // Currently a and b should have the same data type and only one-way
-  // broadcasting from b to a is assumed by default
-  CHECK(a->Dtype() == b->Dtype() && a->NumElements() >= b->NumElements() &&
+  const DataType a_dtype = a->Dtype();
+  const DataType b_dtype = b->Dtype();
+  const DataType promoted_type = PromoteDataTypes(a_dtype, b_dtype);
+
+  auto a_promoted = a_dtype == promoted_type
+                        ? a
+                        : std::make_shared<Tensor>(a->To(promoted_type));
+  auto b_promoted = b_dtype == promoted_type
+                        ? b
+                        : std::make_shared<Tensor>(b->To(promoted_type));
+  // Only one-way broadcasting from b to a is assumed by default.
+  CHECK(a->NumElements() >= b->NumElements() &&
         a->NumElements() % b->NumElements() == 0);
   auto out_dims = a->Dims();
-  auto output = std::make_shared<Tensor>(out_dims, DataType::kFLOAT32);
-  int64_t num_elements = output->NumElements();
+  auto output = std::make_shared<Tensor>(out_dims, promoted_type);
+  int64_t num_elements = static_cast<int64_t>(output->NumElements());
+  if (num_elements == 0) {
+    return output;
+  }
 
   auto out_strides = ComputeStrides(out_dims);
   auto b_strides = ComputeStrides(b->Dims());
 
-  int ndim = out_dims.size();
+  int ndim = static_cast<int>(out_dims.size());
   std::vector<int64_t> b_padded_dims = b->Dims();
   b_padded_dims.insert(b_padded_dims.begin(), ndim - b_padded_dims.size(), 1);
   b_strides.insert(b_strides.begin(), ndim - b_strides.size(), 0);
 
-  float *out_ptr = static_cast<float *>(output->DataPtr());
-  const float *a_ptr = static_cast<float *>(a->DataPtr());
-  const float *b_ptr = static_cast<float *>(b->DataPtr());
-
-  for (int64_t idx = 0; idx < num_elements; ++idx) {
-    int64_t tmp = idx, b_offset = 0;
-    for (int i = 0; i < ndim; ++i) {
-      int64_t index = tmp / out_strides[i];
-      tmp %= out_strides[i];
-      b_offset += (b_padded_dims[i] == 1 ? 0 : index) * b_strides[i];
-    }
-    out_ptr[idx] = binary_fn(a_ptr[idx], b_ptr[b_offset]);
-  }
+  core::cpu::DispatchCpuFunc<INFINI_ALL_NUMERIC_TYPES>(
+      promoted_type,
+      [&]<typename T>() {
+        auto *out_ptr = static_cast<T *>(output->DataPtr());
+        const auto *a_ptr = static_cast<const T *>(a_promoted->DataPtr());
+        const auto *b_ptr = static_cast<const T *>(b_promoted->DataPtr());
+        for (int64_t idx = 0; idx < num_elements; ++idx) {
+          int64_t tmp = idx, b_offset = 0;
+          for (int i = 0; i < ndim; ++i) {
+            int64_t index = tmp / out_strides[i];
+            tmp %= out_strides[i];
+            b_offset += (b_padded_dims[i] == 1 ? 0 : index) * b_strides[i];
+          }
+          out_ptr[idx] =
+              static_cast<T>(binary_fn(static_cast<float>(a_ptr[idx]),
+                                       static_cast<float>(b_ptr[b_offset])));
+        }
+      },
+      "CPU BinaryForward");
 
   return output;
 }
@@ -84,8 +147,7 @@ std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> BinaryBackward(
     const std::vector<int64_t> &a_dims, const std::vector<int64_t> &b_dims,
     std::function<float(float, float)> fn_a,
     std::function<float(float, float)> fn_b) {
-  // Currently a and b should have the same data type and only one-way
-  // broadcasting from b to a is assumed by default
+  // Only one-way broadcasting from b to a is assumed by default.
   CHECK(a_dims.size() >= b_dims.size());
 
   const int64_t a_num_elements = std::accumulate(
@@ -93,42 +155,90 @@ std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> BinaryBackward(
   const int64_t b_num_elements = std::accumulate(
       b_dims.begin(), b_dims.end(), 1LL, std::multiplies<int64_t>());
 
-  CHECK(a_num_elements == grad_output->NumElements());
+  CHECK(a_num_elements == static_cast<int64_t>(grad_output->NumElements()));
   if (a) {
-    CHECK_EQ(a_num_elements, a->NumElements());
+    CHECK_EQ(a_num_elements, static_cast<int64_t>(a->NumElements()));
   }
   if (b) {
-    CHECK_EQ(b_num_elements, b->NumElements());
+    CHECK_EQ(b_num_elements, static_cast<int64_t>(b->NumElements()));
   }
 
-  auto grad_a = std::make_shared<Tensor>(a_dims, DataType::kFLOAT32);
-  auto grad_b = std::make_shared<Tensor>(b_dims, DataType::kFLOAT32);
-  grad_a->Fill(0.0);
-  grad_b->Fill(0.0);
+  const DataType grad_dtype = grad_output->Dtype();
+  const DataType a_dtype = a ? a->Dtype() : grad_dtype;
+  const DataType b_dtype = b ? b->Dtype() : grad_dtype;
+  const DataType promoted_type = PromoteDataTypes(a_dtype, b_dtype);
 
-  int ndim = a_dims.size();
+  auto a_promoted = (!a || a->Dtype() == promoted_type)
+                        ? a
+                        : std::make_shared<Tensor>(a->To(promoted_type));
+  auto b_promoted = (!b || b->Dtype() == promoted_type)
+                        ? b
+                        : std::make_shared<Tensor>(b->To(promoted_type));
+  auto grad_output_promoted =
+      grad_dtype == promoted_type
+          ? grad_output
+          : std::make_shared<Tensor>(grad_output->To(promoted_type));
+
+  auto grad_a = std::make_shared<Tensor>(a_dims, promoted_type);
+  auto grad_b = std::make_shared<Tensor>(b_dims, promoted_type);
+  if (a_num_elements == 0) {
+    return {grad_a, grad_b};
+  }
+
+  int ndim = static_cast<int>(a_dims.size());
   auto out_strides = ComputeStrides(a_dims);
   auto b_strides = ComputeStrides(b_dims);
   std::vector<int64_t> b_padded_dims = b_dims;
   b_padded_dims.insert(b_padded_dims.begin(), ndim - b_dims.size(), 1);
   b_strides.insert(b_strides.begin(), ndim - b_strides.size(), 0);
 
-  for (int64_t idx = 0; idx < a_num_elements; ++idx) {
-    int64_t tmp = idx, b_offset = 0;
-    for (size_t i = 0; i < ndim; ++i) {
-      int64_t index = tmp / out_strides[i];
-      tmp %= out_strides[i];
-      b_offset += (b_padded_dims[i] == 1 ? 0 : index) * b_strides[i];
-    }
+  core::cpu::DispatchCpuFunc<INFINI_ALL_NUMERIC_TYPES>(
+      promoted_type,
+      [&]<typename T>() {
+        const auto *a_ptr = a_promoted
+                                ? static_cast<const T *>(a_promoted->DataPtr())
+                                : nullptr;
+        const auto *b_ptr = b_promoted
+                                ? static_cast<const T *>(b_promoted->DataPtr())
+                                : nullptr;
+        const auto *go_ptr =
+            static_cast<const T *>(grad_output_promoted->DataPtr());
+        auto *ga_ptr = static_cast<T *>(grad_a->DataPtr());
+        auto *gb_ptr = static_cast<T *>(grad_b->DataPtr());
+        std::vector<float> grad_b_acc;
+        if constexpr (std::is_same_v<T, float>) {
+          std::fill_n(gb_ptr, b_num_elements, 0.0f);
+        } else {
+          grad_b_acc.assign(static_cast<size_t>(b_num_elements), 0.0f);
+        }
 
-    const float x = a ? static_cast<const float *>(a->DataPtr())[idx] : 0.0f;
-    const float y =
-        b ? static_cast<const float *>(b->DataPtr())[b_offset] : 0.0f;
-    const float grad = static_cast<const float *>(grad_output->DataPtr())[idx];
+        for (int64_t idx = 0; idx < a_num_elements; ++idx) {
+          int64_t tmp = idx, b_offset = 0;
+          for (int i = 0; i < ndim; ++i) {
+            int64_t index = tmp / out_strides[i];
+            tmp %= out_strides[i];
+            b_offset += (b_padded_dims[i] == 1 ? 0 : index) * b_strides[i];
+          }
 
-    static_cast<float *>(grad_a->DataPtr())[idx] = grad * fn_a(x, y);
-    static_cast<float *>(grad_b->DataPtr())[b_offset] += grad * fn_b(x, y);
-  }
+          const float x = a_ptr ? static_cast<float>(a_ptr[idx]) : 0.0f;
+          const float y = b_ptr ? static_cast<float>(b_ptr[b_offset]) : 0.0f;
+          const float grad = static_cast<float>(go_ptr[idx]);
+
+          ga_ptr[idx] = static_cast<T>(grad * fn_a(x, y));
+          if constexpr (std::is_same_v<T, float>) {
+            gb_ptr[b_offset] += grad * fn_b(x, y);
+          } else {
+            grad_b_acc[static_cast<size_t>(b_offset)] += grad * fn_b(x, y);
+          }
+        }
+        if constexpr (!std::is_same_v<T, float>) {
+          for (int64_t idx = 0; idx < b_num_elements; ++idx) {
+            gb_ptr[idx] = static_cast<T>(grad_b_acc[static_cast<size_t>(idx)]);
+          }
+        }
+      },
+      "CPU BinaryBackward");
+
   return {grad_a, grad_b};
 }
 }  // namespace

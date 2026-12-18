@@ -276,17 +276,24 @@ std::shared_ptr<Work> ProcessGroup::Broadcast(
   auto *comm_stream = device_stream_map_.at(device.index());
   auto comm = device_comm_map_.at(device.index());
 
-  auto work = std::make_shared<Work>(device, comm);
-  runtime_impl_->EventRecord(work->ready_event(), compute_stream);
-  runtime_impl_->StreamWaitEvent(comm_stream, work->ready_event(), 0);
   for (const auto &tensor : tensors) {
     CHECK_NOTNULL(tensor);
     CHECK_EQ(device, tensor->GetDevice());
-    const void *send_buffer =
-        (group_rank == root_rank_in_group) ? tensor->DataPtr() : nullptr;
-    ccl_impl_->Broadcast(send_buffer, tensor->DataPtr(), tensor->NumElements(),
-                         tensor->Dtype(), root_rank_in_group, comm,
-                         comm_stream);
+  }
+
+  auto work = std::make_shared<Work>(device, comm);
+  runtime_impl_->EventRecord(work->ready_event(), compute_stream);
+  runtime_impl_->StreamWaitEvent(comm_stream, work->ready_event(), 0);
+  {
+    // Coalesce multi-tensor broadcasts into a single CCL group launch.
+    core::CclGroupGuard ccl_group_guard(backend_);
+    for (const auto &tensor : tensors) {
+      const void *send_buffer =
+          (group_rank == root_rank_in_group) ? tensor->DataPtr() : nullptr;
+      ccl_impl_->Broadcast(send_buffer, tensor->DataPtr(),
+                           tensor->NumElements(), tensor->Dtype(),
+                           root_rank_in_group, comm, comm_stream);
+    }
   }
   runtime_impl_->EventRecord(work->done_event(), comm_stream);
 

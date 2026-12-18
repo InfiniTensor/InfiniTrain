@@ -2,8 +2,11 @@
 
 #include <stddef.h>
 
+#include <algorithm>
+#include <array>
 #include <ostream>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -57,6 +60,10 @@ NamedParameterList Optimizer::NamedParameters() const {
   return result;
 }
 
+const std::vector<std::shared_ptr<Tensor>> &Optimizer::params() const {
+  return params_;
+}
+
 void Optimizer::set_learning_rate(float lr) { learning_rate_ = lr; }
 
 float Optimizer::learning_rate() const { return learning_rate_; }
@@ -78,36 +85,237 @@ void Optimizer::set_initial_learning_rate(float lr) {
 
 namespace optimizers {
 
-SGD::SGD(const std::vector<std::shared_ptr<Tensor>> &params,
-         float learning_rate)
-    : Optimizer(params, learning_rate) {}
+bool IsOptimizerStateKey(std::string_view key) {
+  static constexpr std::array<std::string_view, 2> kOptimizerPrefixes = {
+      kAdamOptimizerPrefix,
+      kSgdOptimizerPrefix,
+  };
+  return std::any_of(
+      kOptimizerPrefixes.begin(), kOptimizerPrefixes.end(),
+      [key](std::string_view prefix) { return key.starts_with(prefix); });
+}
 
-SGD::SGD(const NamedParameterList &named_params, float learning_rate)
-    : Optimizer(named_params, learning_rate) {}
+bool IsOptimizerStepKey(std::string_view key) {
+  static constexpr std::array<std::string_view, 2> kStepKeys = {
+      kAdamStepKey,
+      kSgdStepKey,
+  };
+  return std::find(kStepKeys.begin(), kStepKeys.end(), key) != kStepKeys.end();
+}
 
-void SGD::Step() {
-  for (auto param : params_) {
-    if (!param->grad()) {
-      LOG(INFO) << "Skipping param with null grad.";
-      continue;
+std::string_view OptimizerParamStatePrefix(std::string_view key) {
+  static constexpr std::array<std::string_view, 3> kParamStatePrefixes = {
+      kAdamFirstMomentPrefix,
+      kAdamSecondMomentPrefix,
+      kSgdMomentumBufferPrefix,
+  };
+  for (const auto prefix : kParamStatePrefixes) {
+    if (key.starts_with(prefix)) {
+      return prefix;
     }
-    auto device = param->GetDevice();
-    core::DeviceGuard guard(device);
-    auto kernel =
-        Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
-    kernel.Call<void>(param->grad(), -learning_rate_, param);
+  }
+  return {};
+}
+
+SGD::SGD(const std::vector<std::shared_ptr<Tensor>> &params,
+         float learning_rate, float momentum, float weight_decay,
+         float dampening, bool nesterov)
+    : Optimizer(params, learning_rate),
+      momentum_(momentum),
+      weight_decay_(weight_decay),
+      dampening_(dampening),
+      nesterov_(nesterov) {
+  InitializeState();
+}
+
+SGD::SGD(const NamedParameterList &named_params, float learning_rate,
+         float momentum, float weight_decay, float dampening, bool nesterov)
+    : Optimizer(named_params, learning_rate),
+      momentum_(momentum),
+      weight_decay_(weight_decay),
+      dampening_(dampening),
+      nesterov_(nesterov) {
+  InitializeState();
+}
+
+void SGD::InitializeState() {
+  CHECK_GE(learning_rate_, 0.0f) << "Invalid learning rate: " << learning_rate_;
+  CHECK_GE(momentum_, 0.0f) << "Invalid momentum value: " << momentum_;
+  CHECK_GE(weight_decay_, 0.0f)
+      << "Invalid weight_decay value: " << weight_decay_;
+  if (nesterov_) {
+    CHECK(momentum_ > 0.0f && dampening_ == 0.0f)
+        << "Nesterov momentum requires a momentum and zero dampening";
+  }
+
+  // Pre-allocate zero-initialized momentum buffers at construction time so
+  // Checkpoint::Load can build its reshard plan before Step() is ever called.
+  if (momentum_ != 0.0f) {
+    momentum_buffers_.reserve(params_.size());
+    for (const auto &param : params_) {
+      momentum_buffers_.emplace_back(std::make_shared<Tensor>(
+          param->Dims(), param->Dtype(), param->GetDevice()));
+      momentum_buffers_.back()->Fill(0.0);
+    }
   }
 }
 
-OptimizerCreator SGD::Create(float learning_rate) {
-  return [learning_rate](const std::vector<std::shared_ptr<Tensor>> &params) {
-    return std::make_shared<SGD>(params, learning_rate);
+void SGD::Step() {
+  // Note: t_ tracks the global optimizer step count (matching Adam); if a
+  // parameter has a null grad on step 1 with dampening != 0, its first update
+  // differs slightly from PyTorch's lazy per-parameter buffer initialization.
+  ++t_;
+
+  struct ParamGroup {
+    Device device;
+    DataType dtype = DataType::kFLOAT32;
+    std::vector<std::shared_ptr<Tensor>> grads;
+    std::vector<std::shared_ptr<Tensor>> params;
+    std::vector<std::shared_ptr<Tensor>> velocities;
+  };
+
+  auto flush_group = [&](const ParamGroup &group) {
+    if (group.params.empty()) {
+      return;
+    }
+    core::DeviceGuard guard(group.device);
+    const auto &dispatcher = Dispatcher::Instance();
+    // Keep the legacy AccumulateGrad fast-path for FP32 plain SGD (preserving
+    // PrivateUse1 compatibility), while routing non-FP32 dtypes and momentum /
+    // weight-decay updates through fused multi-tensor SGD when available.
+    const bool use_legacy_plain_fp32 =
+        (momentum_ == 0.0f && weight_decay_ == 0.0f &&
+         group.dtype == DataType::kFLOAT32);
+    if (!use_legacy_plain_fp32 && group.params.size() > 1u &&
+        dispatcher.HasKernel(
+            {group.device.type(), "SGDAccumulateGradMultiTensor"})) {
+      auto kernel = dispatcher.GetKernel(
+          {group.device.type(), "SGDAccumulateGradMultiTensor"});
+      kernel.Call<void, const std::vector<std::shared_ptr<Tensor>> &,
+                  const std::vector<std::shared_ptr<Tensor>> &,
+                  const std::vector<std::shared_ptr<Tensor>> &, float, float,
+                  float, float, bool, int64_t>(
+          group.grads, group.params, group.velocities, learning_rate_,
+          momentum_, weight_decay_, dampening_, nesterov_, t_);
+      return;
+    }
+
+    if (use_legacy_plain_fp32) {
+      auto kernel =
+          dispatcher.GetKernel({group.device.type(), "AccumulateGrad"});
+      for (size_t j = 0; j < group.params.size(); ++j) {
+        kernel.Call<void>(group.grads[j], -learning_rate_, group.params[j]);
+      }
+      return;
+    }
+
+    auto kernel =
+        dispatcher.GetKernel({group.device.type(), "SGDAccumulateGrad"});
+    for (size_t j = 0; j < group.params.size(); ++j) {
+      std::shared_ptr<Tensor> momentum_buffer =
+          momentum_ != 0.0f ? group.velocities[j] : nullptr;
+      kernel.Call<void>(group.grads[j], group.params[j], momentum_buffer,
+                        learning_rate_, momentum_, weight_decay_, dampening_,
+                        nesterov_, t_);
+    }
+  };
+
+  ParamGroup current;
+  current.grads.reserve(params_.size());
+  current.params.reserve(params_.size());
+  if (momentum_ != 0.0f) {
+    current.velocities.reserve(params_.size());
+  }
+
+  for (size_t i = 0; i < params_.size(); ++i) {
+    const auto &param = params_[i];
+    const auto &grad = param->grad();
+    if (!grad) {
+      LOG(INFO) << "Skipping param with null grad.";
+      continue;
+    }
+    const Device device = param->GetDevice();
+    const DataType dtype = param->Dtype();
+    if (!current.params.empty() &&
+        (current.device != device || current.dtype != dtype)) {
+      flush_group(current);
+      current.grads.clear();
+      current.params.clear();
+      current.velocities.clear();
+    }
+    if (current.params.empty()) {
+      current.device = device;
+      current.dtype = dtype;
+    }
+    current.grads.push_back(grad);
+    current.params.push_back(param);
+    if (momentum_ != 0.0f) {
+      current.velocities.push_back(momentum_buffers_[i]);
+    }
+  }
+  flush_group(current);
+}
+
+std::unordered_map<std::string, std::shared_ptr<Tensor>> SGD::StateDict()
+    const {
+  if (momentum_ == 0.0f) {
+    return {};
+  }
+  std::unordered_map<std::string, std::shared_ptr<Tensor>> state;
+  for (size_t i = 0; i < momentum_buffers_.size(); ++i) {
+    const auto suffix =
+        parameter_names_.empty() ? std::to_string(i) : parameter_names_[i];
+    state.emplace(std::string(kSgdMomentumBufferPrefix) + suffix,
+                  momentum_buffers_[i]);
+  }
+
+  auto t_tensor = std::make_shared<Tensor>(std::vector<int64_t>{},
+                                           DataType::kINT64, Device());
+  *static_cast<int64_t *>(t_tensor->DataPtr()) = t_;
+  state.emplace(std::string(kSgdStepKey), t_tensor);
+  return state;
+}
+
+void SGD::LoadStateDict(
+    const std::unordered_map<std::string, std::shared_ptr<Tensor>>
+        &state_dict) {
+  if (momentum_ == 0.0f) {
+    return;
+  }
+  for (size_t i = 0; i < momentum_buffers_.size(); ++i) {
+    const auto suffix =
+        parameter_names_.empty() ? std::to_string(i) : parameter_names_[i];
+    const auto v_key = std::string(kSgdMomentumBufferPrefix) + suffix;
+    CHECK(state_dict.contains(v_key)) << "Missing optimizer state: " << v_key;
+    momentum_buffers_[i]->CopyFrom(state_dict.at(v_key));
+  }
+
+  const std::string step_key(kSgdStepKey);
+  CHECK(state_dict.contains(step_key))
+      << "Missing optimizer state: " << step_key;
+  const Tensor t_cpu = state_dict.at(step_key)->To(Device());
+  CHECK(t_cpu.Dtype() == DataType::kINT64)
+      << "Expected kINT64 for optimizer step state, got: "
+      << kDataTypeToDesc.at(t_cpu.Dtype());
+  CHECK_EQ(t_cpu.NumElements(), 1u);
+  t_ = *static_cast<const int64_t *>(t_cpu.DataPtr());
+}
+
+OptimizerCreator SGD::Create(float learning_rate, float momentum,
+                             float weight_decay, float dampening,
+                             bool nesterov) {
+  return [=](const std::vector<std::shared_ptr<Tensor>> &params) {
+    return std::make_shared<SGD>(params, learning_rate, momentum, weight_decay,
+                                 dampening, nesterov);
   };
 }
 
-OptimizerCreatorNamed SGD::CreateNamed(float learning_rate) {
-  return [learning_rate](const NamedParameterList &named_params) {
-    return std::make_shared<SGD>(named_params, learning_rate);
+OptimizerCreatorNamed SGD::CreateNamed(float learning_rate, float momentum,
+                                       float weight_decay, float dampening,
+                                       bool nesterov) {
+  return [=](const NamedParameterList &named_params) {
+    return std::make_shared<SGD>(named_params, learning_rate, momentum,
+                                 weight_decay, dampening, nesterov);
   };
 }
 
@@ -217,6 +425,10 @@ void Adam::LoadStateDict(
   CHECK(state_dict.contains(step_key))
       << "Missing optimizer state: " << step_key;
   const Tensor t_cpu = state_dict.at(step_key)->To(Device());
+  CHECK(t_cpu.Dtype() == DataType::kINT64)
+      << "Expected kINT64 for optimizer step state, got: "
+      << kDataTypeToDesc.at(t_cpu.Dtype());
+  CHECK_EQ(t_cpu.NumElements(), 1u);
   t_ = *static_cast<const int64_t *>(t_cpu.DataPtr());
 }
 }  // namespace optimizers

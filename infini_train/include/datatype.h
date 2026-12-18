@@ -102,6 +102,7 @@ enum class DataType : int8_t {
 
 inline constexpr std::string_view kDtypeFP32 = "float32";
 inline constexpr std::string_view kDtypeBF16 = "bfloat16";
+inline constexpr std::string_view kDtypeFP16 = "float16";
 
 /// Parses the dtype names accepted by example command-line flags.
 DataType ParseDtype(std::string_view dtype);

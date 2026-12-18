@@ -8,3 +8,5 @@ build/
 
 __pycache__/
 /data/
+example/cifar10/weights/*.bin
+*.safetensors

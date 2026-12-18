@@ -62,50 +62,67 @@ std::vector<std::shared_ptr<Tensor>> Module::Parameters() const {
   return params;
 }
 
+void Module::CollectNamedTensors(
+    const NamedTensorMap Module::*member, const std::string &prefix,
+    bool recurse, bool remove_duplicate,
+    std::unordered_set<const Module *> *visited_modules,
+    std::unordered_set<const Tensor *> *visited_tensors,
+    std::vector<std::pair<std::string, std::shared_ptr<Tensor>>> *out) const {
+  if (remove_duplicate && !visited_modules->insert(this).second) {
+    return;
+  }
+
+  const auto &local_map = this->*member;
+  std::vector<std::pair<std::string, std::shared_ptr<Tensor>>> local_tensors;
+  local_tensors.reserve(local_map.size());
+  for (const auto &[name, tensor] : local_map) {
+    if (tensor != nullptr) {
+      local_tensors.emplace_back(name, tensor);
+    }
+  }
+  std::sort(
+      local_tensors.begin(), local_tensors.end(),
+      [](const auto &lhs, const auto &rhs) { return lhs.first < rhs.first; });
+
+  for (const auto &[name, tensor] : local_tensors) {
+    if (remove_duplicate && !visited_tensors->insert(tensor.get()).second) {
+      continue;
+    }
+    const std::string full_name = prefix.empty() ? name : prefix + "." + name;
+    out->emplace_back(full_name, tensor);
+  }
+
+  if (!recurse) {
+    return;
+  }
+
+  std::vector<std::pair<std::string, const Module *>> children;
+  children.reserve(modules_.size());
+  for (const auto &[name, child] : modules_) {
+    if (child != nullptr) {
+      children.emplace_back(name, child.get());
+    }
+  }
+  std::sort(
+      children.begin(), children.end(),
+      [](const auto &lhs, const auto &rhs) { return lhs.first < rhs.first; });
+
+  for (const auto &[name, child] : children) {
+    const std::string child_prefix =
+        prefix.empty() ? name : prefix + "." + name;
+    child->CollectNamedTensors(member, child_prefix, recurse, remove_duplicate,
+                               visited_modules, visited_tensors, out);
+  }
+}
+
 std::vector<std::pair<std::string, std::shared_ptr<Tensor>>>
 Module::NamedParameters(const std::string &prefix, bool recurse,
                         bool remove_duplicate) const {
   std::vector<std::pair<std::string, std::shared_ptr<Tensor>>> named_parameters;
+  std::unordered_set<const Module *> visited_modules;
   std::unordered_set<const Tensor *> visited_parameters;
-
-  std::vector<std::pair<std::string, std::shared_ptr<Module>>> named_modules;
-
-  if (recurse) {
-    named_modules = const_cast<Module *>(this)->NamedModules(
-        /*memory=*/nullptr, prefix, remove_duplicate);
-  } else {
-    named_modules.emplace_back(
-        prefix, std::const_pointer_cast<Module>(shared_from_this()));
-  }
-
-  for (const auto &[module_prefix, module] : named_modules) {
-    std::vector<std::pair<std::string, std::shared_ptr<Tensor>>>
-        local_parameters;
-    local_parameters.reserve(module->parameters_.size());
-
-    for (const auto &[name, parameter] : module->parameters_) {
-      if (parameter != nullptr) {
-        local_parameters.emplace_back(name, parameter);
-      }
-    }
-
-    std::sort(
-        local_parameters.begin(), local_parameters.end(),
-        [](const auto &lhs, const auto &rhs) { return lhs.first < rhs.first; });
-
-    for (const auto &[name, parameter] : local_parameters) {
-      if (remove_duplicate &&
-          !visited_parameters.insert(parameter.get()).second) {
-        continue;
-      }
-
-      const std::string full_name =
-          module_prefix.empty() ? name : module_prefix + "." + name;
-
-      named_parameters.emplace_back(full_name, parameter);
-    }
-  }
-
+  CollectNamedTensors(&Module::parameters_, prefix, recurse, remove_duplicate,
+                      &visited_modules, &visited_parameters, &named_parameters);
   return named_parameters;
 }
 
@@ -125,17 +142,52 @@ const std::shared_ptr<Tensor> &Module::parameter(
 }
 
 std::vector<std::shared_ptr<Tensor>> Module::Buffers() const {
+  const auto named_buffers = NamedBuffers();
   std::vector<std::shared_ptr<Tensor>> buffers;
-  for (auto &[_, buffer] : buffers_) {
-    buffers.push_back(buffer);
-  }
-  for (auto &[_, module] : modules_) {
-    for (auto &buffer : module->Buffers()) {
-      buffers.push_back(buffer);
-    }
+  buffers.reserve(named_buffers.size());
+  for (const auto &[_, buffer] : named_buffers) {
+    buffers.emplace_back(buffer);
   }
   return buffers;
 }
+
+std::vector<std::pair<std::string, std::shared_ptr<Tensor>>>
+Module::NamedBuffers(const std::string &prefix, bool recurse,
+                     bool remove_duplicate) const {
+  std::vector<std::pair<std::string, std::shared_ptr<Tensor>>> named_buffers;
+  std::unordered_set<const Module *> visited_modules;
+  std::unordered_set<const Tensor *> visited_buffers;
+  CollectNamedTensors(&Module::buffers_, prefix, recurse, remove_duplicate,
+                      &visited_modules, &visited_buffers, &named_buffers);
+  return named_buffers;
+}
+
+bool Module::has_buffer(const std::string &name) const {
+  return buffers_.find(name) != buffers_.end();
+}
+
+std::shared_ptr<Tensor> *Module::mutable_buffer(const std::string &name) {
+  CHECK(buffers_.find(name) != buffers_.end());
+  return &buffers_.at(name);
+}
+
+const std::shared_ptr<Tensor> &Module::buffer(const std::string &name) const {
+  CHECK(buffers_.find(name) != buffers_.end());
+  return buffers_.at(name);
+}
+
+void Module::Train(bool mode) {
+  training_ = mode;
+  for (auto &[_, module] : modules_) {
+    if (module != nullptr) {
+      module->Train(mode);
+    }
+  }
+}
+
+void Module::Eval() { Train(false); }
+
+bool Module::training() const { return training_; }
 
 std::vector<std::shared_ptr<Module>> Module::modules() {
   std::vector<std::shared_ptr<Module>> modules;
@@ -434,13 +486,21 @@ void Module::To(DataType dtype) {
     new_parameters.emplace(name, std::make_shared<Tensor>(param->To(dtype)));
   }
   for (auto &[name, buffer] : buffers_) {
-    new_buffers.emplace(name, std::make_shared<Tensor>(buffer->To(dtype)));
+    // Only cast floating-point buffers so integer buffers such as BatchNorm's
+    // int64 num_batches_tracked keep their original dtype.
+    if (IsFloatingPointDType(buffer->Dtype())) {
+      new_buffers.emplace(name, std::make_shared<Tensor>(buffer->To(dtype)));
+    } else {
+      new_buffers.emplace(name, buffer);
+    }
   }
   parameters_ = std::move(new_parameters);
   buffers_ = std::move(new_buffers);
 
   for (auto &[_, layer] : modules_) {
-    layer->To(dtype);
+    if (layer != nullptr) {
+      layer->To(dtype);
+    }
   }
 }
 

@@ -209,6 +209,146 @@ T ExtractNumberField(const std::string &content, const std::string &key,
   return value;
 }
 
+std::string EscapeJsonString(std::string_view input) {
+  std::string escaped;
+  escaped.reserve(input.size());
+  for (const unsigned char c : input) {
+    switch (c) {
+      case '"':
+        escaped += "\\\"";
+        break;
+      case '\\':
+        escaped += "\\\\";
+        break;
+      case '\b':
+        escaped += "\\b";
+        break;
+      case '\f':
+        escaped += "\\f";
+        break;
+      case '\n':
+        escaped += "\\n";
+        break;
+      case '\r':
+        escaped += "\\r";
+        break;
+      case '\t':
+        escaped += "\\t";
+        break;
+      default:
+        if (c < 0x20) {
+          escaped += std::format("\\u{:04x}", static_cast<unsigned int>(c));
+        } else {
+          escaped.push_back(static_cast<char>(c));
+        }
+        break;
+    }
+  }
+  return escaped;
+}
+
+std::string ExtractStringField(const std::string &content,
+                               const std::string &key,
+                               const std::string &fallback) {
+  const auto token = std::string("\"") + key + "\"";
+  size_t search_pos = 0;
+  while (search_pos < content.size()) {
+    const auto key_pos = content.find(token, search_pos);
+    if (key_pos == std::string::npos) {
+      return fallback;
+    }
+    // Skip escaped quotes inside earlier string values (odd preceding '\').
+    size_t backslashes = 0;
+    while (key_pos > backslashes &&
+           content[key_pos - 1 - backslashes] == '\\') {
+      ++backslashes;
+    }
+    if (backslashes % 2 == 1) {
+      search_pos = key_pos + 1;
+      continue;
+    }
+    size_t pos = key_pos + token.size();
+    while (pos < content.size() &&
+           std::isspace(static_cast<unsigned char>(content[pos]))) {
+      ++pos;
+    }
+    if (pos >= content.size() || content[pos] != ':') {
+      search_pos = key_pos + token.size();
+      continue;
+    }
+    ++pos;  // skip ':'
+    while (pos < content.size() &&
+           std::isspace(static_cast<unsigned char>(content[pos]))) {
+      ++pos;
+    }
+    if (pos >= content.size() || content[pos] != '"') {
+      return fallback;
+    }
+    ++pos;  // skip opening '"'
+
+    std::string result;
+    while (pos < content.size()) {
+      const char c = content[pos++];
+      if (c == '"') {
+        return result;
+      }
+      if (c != '\\') {
+        result.push_back(c);
+        continue;
+      }
+      if (pos >= content.size()) {
+        return fallback;
+      }
+      const char esc = content[pos++];
+      switch (esc) {
+        case '"':
+          result.push_back('"');
+          break;
+        case '\\':
+          result.push_back('\\');
+          break;
+        case '/':
+          result.push_back('/');
+          break;
+        case 'b':
+          result.push_back('\b');
+          break;
+        case 'f':
+          result.push_back('\f');
+          break;
+        case 'n':
+          result.push_back('\n');
+          break;
+        case 'r':
+          result.push_back('\r');
+          break;
+        case 't':
+          result.push_back('\t');
+          break;
+        case 'u': {
+          if (pos + 4 > content.size()) {
+            return fallback;
+          }
+          unsigned int code = 0;
+          const auto [end, err] = std::from_chars(
+              content.data() + pos, content.data() + pos + 4, code, 16);
+          if (err != std::errc{} || end != content.data() + pos + 4 ||
+              code > 0x7F) {
+            return fallback;
+          }
+          pos += 4;
+          result.push_back(static_cast<char>(code));
+          break;
+        }
+        default:
+          return fallback;
+      }
+    }
+    return fallback;
+  }
+  return fallback;
+}
+
 std::unordered_map<std::string, std::shared_ptr<Tensor>>
 MapCheckpointStateToLocal(
     const ShardedStateDict &target,
@@ -463,7 +603,19 @@ void Checkpoint::SaveTrainerState(const std::filesystem::path &path,
   ofs << "  \"sp_size\": " << state.sp_size << ",\n";
   ofs << "  \"cp_size\": " << state.cp_size << ",\n";
   ofs << "  \"pp_size\": " << state.pp_size << ",\n";
-  ofs << "  \"vpp_size\": " << state.vpp_size << "\n";
+  ofs << "  \"vpp_size\": " << state.vpp_size << ",\n";
+  ofs << "  \"epoch\": " << state.epoch << ",\n";
+  if (state.has_grad_scaler_state) {
+    ofs << "  \"has_grad_scaler_state\": 1,\n";
+    ofs << "  \"grad_scaler_scale\": "
+        << std::format("{:.9g}", state.grad_scaler_scale) << ",\n";
+    ofs << "  \"grad_scaler_growth_tracker\": "
+        << state.grad_scaler_growth_tracker << ",\n";
+    ofs << "  \"grad_scaler_skipped_steps\": "
+        << state.grad_scaler_skipped_steps << ",\n";
+  }
+  // Keep rng_state last so arbitrary payload text cannot precede numeric keys.
+  ofs << "  \"rng_state\": \"" << EscapeJsonString(state.rng_state) << "\"\n";
   ofs << "}\n";
 }
 
@@ -495,6 +647,18 @@ TrainerState Checkpoint::LoadTrainerState(const std::filesystem::path &path) {
   state.cp_size = ExtractNumberField<int>(content, "cp_size", 1);
   state.pp_size = ExtractNumberField<int>(content, "pp_size", 1);
   state.vpp_size = ExtractNumberField<int>(content, "vpp_size", 1);
+  state.epoch = ExtractNumberField<int64_t>(content, "epoch", 0);
+  state.has_grad_scaler_state =
+      ExtractNumberField<int>(content, "has_grad_scaler_state", 0) != 0;
+  if (state.has_grad_scaler_state) {
+    state.grad_scaler_scale =
+        ExtractNumberField<float>(content, "grad_scaler_scale", 65536.0f);
+    state.grad_scaler_growth_tracker =
+        ExtractNumberField<int64_t>(content, "grad_scaler_growth_tracker", 0);
+    state.grad_scaler_skipped_steps =
+        ExtractNumberField<int64_t>(content, "grad_scaler_skipped_steps", 0);
+  }
+  state.rng_state = ExtractStringField(content, "rng_state", "");
   return state;
 }
 
@@ -537,7 +701,7 @@ void Checkpoint::SaveLocalShard(
     std::unordered_map<std::string, std::shared_ptr<Tensor>> filtered_sd;
     for (const auto &[key, info] : sharded_sd.tensors) {
       // Optimizer tensors are serialized separately.
-      if (key.starts_with(optimizers::kAdamOptimizerPrefix)) {
+      if (optimizers::IsOptimizerStateKey(key)) {
         continue;
       }
       CHECK(!info.local_key.empty())
@@ -561,7 +725,7 @@ void Checkpoint::SaveLocalShard(
     std::unordered_map<std::string, std::shared_ptr<Tensor>>
         global_optimizer_state;
     for (const auto &[key, info] : sharded_sd.tensors) {
-      if (!key.starts_with(optimizers::kAdamOptimizerPrefix)) {
+      if (!optimizers::IsOptimizerStateKey(key)) {
         continue;
       }
       CHECK(!info.local_key.empty())
@@ -679,26 +843,6 @@ void Checkpoint::SaveLocalShard(
   LOG(ERROR) << "[CKPT] SaveLocalShard done: dir=" << checkpoint_dir;
 }
 
-// Load one manifest or aggregate writer manifests while finalizing a
-// checkpoint.
-static std::string ExtractJsonString(const std::string &obj,
-                                     const std::string &key) {
-  auto token = std::string("\"") + key + "\"";
-  auto pos = obj.find(token);
-  if (pos == std::string::npos) {
-    return "";
-  }
-  auto q1 = obj.find('"', pos + token.size());
-  if (q1 == std::string::npos) {
-    return "";
-  }
-  auto q2 = obj.find('"', q1 + 1);
-  if (q2 == std::string::npos) {
-    return "";
-  }
-  return obj.substr(q1 + 1, q2 - q1 - 1);
-}
-
 static std::string_view TrimWhitespace(std::string_view value) {
   while (!value.empty() &&
          std::isspace(static_cast<unsigned char>(value.front()))) {
@@ -758,6 +902,8 @@ std::vector<T> ExtractIntegerArray(const std::string &obj,
   return values;
 }
 
+// Load one manifest or aggregate writer manifests while finalizing a
+// checkpoint.
 static Checkpoint::CheckpointMetadata LoadSingleMetadata(
     const std::filesystem::path &checkpoint_dir) {
   Checkpoint::CheckpointMetadata meta;
@@ -823,9 +969,9 @@ static Checkpoint::CheckpointMetadata LoadSingleMetadata(
     std::string obj = tensor_block.substr(obj_pos, obj_end - obj_pos + 1);
 
     Checkpoint::CheckpointMetadata::TensorEntry entry;
-    entry.key = ExtractJsonString(obj, "key");
-    entry.file = ExtractJsonString(obj, "file");
-    entry.dtype_str = ExtractJsonString(obj, "dtype");
+    entry.key = ExtractStringField(obj, "key", "");
+    entry.file = ExtractStringField(obj, "file", "");
+    entry.dtype_str = ExtractStringField(obj, "dtype", "");
     entry.offset = ExtractNumberField<uint64_t>(obj, "offset", 0);
     entry.byte_size = ExtractNumberField<uint64_t>(obj, "byte_size", 0);
     entry.pp_rank = ExtractNumberField<int>(obj, "pp_rank", 0);

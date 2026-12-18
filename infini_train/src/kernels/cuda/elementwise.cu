@@ -1,15 +1,26 @@
+#include <algorithm>
 #include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <numeric>
+#include <tuple>
+#include <utility>
+#include <vector>
 
 #include <cub/warp/warp_reduce.cuh>
+
+#include "glog/logging.h"
 
 #include "infini_train/include/common/common.h"
 #include "infini_train/include/common/cuda/common_cuda.h"
 #include "infini_train/include/common/cuda/kernel_helper.cuh"
-#include "infini_train/include/core/runtime/device_guard.h"
+#include "infini_train/include/datatype.h"
+#include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
-#include "infini_train/include/dtype_dispatch.h"
 #include "infini_train/include/tensor.h"
 
+#include "infini_train/src/core/runtime/cuda/cuda_dispatch.h"
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
 
 namespace infini_train::kernels::cuda {
@@ -18,17 +29,6 @@ using namespace infini_train::common::cuda;
 constexpr int kLogicalWarpSize = 32;
 static_assert(kLogicalWarpSize == 32,
               "BinaryBackwardKernel assumes a 32-lane logical warp");
-
-// Aligned vector type for vectorized loads/stores (128-bit).
-template <typename T, int N>
-struct __align__(sizeof(T) * N) aligned_vector {
-  T val[N];
-};
-
-// Elements per vectorized load/store: 128-bit / sizeof(T).
-// float → 4, bf16/half → 8, double → 2.
-template <typename T>
-constexpr int kVecSize = 16 / sizeof(T);
 
 // Maximum number of dimensions supported by the broadcast metadata.
 // Real-world tensors in this codebase top out at 4-5 dims, so 8 leaves
@@ -147,6 +147,40 @@ __global__ void BinaryForwardKernelNoBroadcast(T *__restrict__ output, Func fn,
   }
 }
 
+// Vectorized fast path forward: no broadcast, contiguous.
+// Each thread processes VecSize elements using 128-bit loads/stores, with
+// scalar tail handling when num_elements % VecSize != 0.
+template <typename T, typename IndexT, int VecSize, typename Func>
+__global__ void BinaryForwardKernelNoBroadcastVectorized(
+    T *__restrict__ output, Func fn, const T *__restrict__ a,
+    const T *__restrict__ b, IndexT num_elements) {
+  using VecT = AlignedVector<T, VecSize>;
+  const IndexT num_vecs = num_elements / VecSize;
+  const IndexT grid_stride = static_cast<IndexT>(gridDim.x) * blockDim.x;
+  const auto *a_vecs = reinterpret_cast<const VecT *>(a);
+  const auto *b_vecs = reinterpret_cast<const VecT *>(b);
+  auto *out_vecs = reinterpret_cast<VecT *>(output);
+
+  for (IndexT vid = static_cast<IndexT>(blockIdx.x) * blockDim.x + threadIdx.x;
+       vid < num_vecs; vid += grid_stride) {
+    const VecT a_vec = a_vecs[vid];
+    const VecT b_vec = b_vecs[vid];
+    VecT out_vec;
+#pragma unroll
+    for (int i = 0; i < VecSize; ++i) {
+      out_vec.val[i] = fn(a_vec.val[i], b_vec.val[i]);
+    }
+    out_vecs[vid] = out_vec;
+  }
+
+  const IndexT tail_start = num_vecs * VecSize;
+  for (IndexT idx = tail_start + static_cast<IndexT>(blockIdx.x) * blockDim.x +
+                    threadIdx.x;
+       idx < num_elements; idx += grid_stride) {
+    output[idx] = fn(a[idx], b[idx]);
+  }
+}
+
 // Fast path backward: no broadcast, contiguous — skip CalcOffset entirely
 template <typename T, typename FuncA, typename FuncB>
 __global__ void BinaryBackwardKernelNoBroadcastFast(
@@ -170,7 +204,7 @@ __global__ void BinaryBackwardKernelNoBroadcastVectorized(
     T *__restrict__ outA, T *__restrict__ outB, FuncA fn_a, FuncB fn_b,
     size_t numel, const T *__restrict__ grad_out, const T *__restrict__ inA,
     const T *__restrict__ inB) {
-  using VecT = aligned_vector<T, VecSize>;
+  using VecT = AlignedVector<T, VecSize>;
   const size_t num_vecs = numel / VecSize;
   const size_t grid_stride = static_cast<size_t>(gridDim.x) * blockDim.x;
 
@@ -254,12 +288,8 @@ void LaunchKernel(Kernel &&kernel, const std::shared_ptr<Tensor> &output,
 template <typename T, typename Func, typename... Inputs>
 void LaunchForward(Func func, const std::shared_ptr<Tensor> &output,
                    const Inputs &...inputs) {
-  auto device = output->GetDevice();
-  const auto &cuda_stream =
-      dynamic_cast<infini_train::core::cuda::CudaStream *>(
-          infini_train::core::GetDeviceGuardImpl(device.type())
-              ->GetStream(device))
-          ->cuda_stream();
+  const cudaStream_t cuda_stream =
+      core::cuda::GetCudaStream(output->GetDevice());
   T *output_ptr = static_cast<T *>(output->DataPtr());
 
   if constexpr (sizeof...(inputs) == 1) {
@@ -287,13 +317,34 @@ void LaunchForward(Func func, const std::shared_ptr<Tensor> &output,
     if (ShapesEqual(a_dims, out_dims) && ShapesEqual(b_dims, out_dims) &&
         input_a->IsContiguous() && input_b->IsContiguous()) {
       const size_t num_elements = output->NumElements();
+      if (num_elements == 0) {
+        return;
+      }
       const T *a_ptr = static_cast<const T *>(input_a->DataPtr());
       const T *b_ptr = static_cast<const T *>(input_b->DataPtr());
-      dim3 block_dims = ChooseBlockDims(num_elements);
-      dim3 grid_dims(std::min(CEIL_DIV(num_elements, block_dims.x),
-                              static_cast<size_t>(65535)));
-      BinaryForwardKernelNoBroadcast<<<grid_dims, block_dims, 0, cuda_stream>>>(
-          output_ptr, func, a_ptr, b_ptr, num_elements);
+      constexpr int kVec = kVecSize<T>;
+      const bool can_vectorize =
+          (kVec > 1) && (num_elements >= static_cast<size_t>(kVec)) &&
+          IsAligned16(output_ptr) && IsAligned16(a_ptr) && IsAligned16(b_ptr);
+      if (can_vectorize) {
+        const size_t num_vecs = num_elements / kVec;
+        dim3 block_dims = ChooseBlockDims(num_vecs);
+        dim3 grid_dims = ComputeGrid1D(num_vecs, block_dims.x);
+        DispatchIndexType(
+            static_cast<int64_t>(num_elements), [&]<typename IndexT>() {
+              BinaryForwardKernelNoBroadcastVectorized<T, IndexT, kVec>
+                  <<<grid_dims, block_dims, 0, cuda_stream>>>(
+                      output_ptr, func, a_ptr, b_ptr,
+                      static_cast<IndexT>(num_elements));
+            });
+      } else {
+        dim3 block_dims = ChooseBlockDims(num_elements);
+        dim3 grid_dims(std::min(CEIL_DIV(num_elements, block_dims.x),
+                                static_cast<size_t>(65535)));
+        BinaryForwardKernelNoBroadcast<<<grid_dims, block_dims, 0,
+                                         cuda_stream>>>(output_ptr, func, a_ptr,
+                                                        b_ptr, num_elements);
+      }
     } else {
       // Broadcast path: pass strides/shapes by value via kernel parameter
       // memory. This avoids the per-call
@@ -724,12 +775,8 @@ template <typename T, typename Func, typename... Inputs>
 void LaunchBackward(Func func, const std::shared_ptr<Tensor> &output,
                     const std::shared_ptr<Tensor> &grad_output,
                     const Inputs &...inputs) {
-  auto device = output->GetDevice();
-  const auto &cuda_stream =
-      dynamic_cast<infini_train::core::cuda::CudaStream *>(
-          infini_train::core::GetDeviceGuardImpl(device.type())
-              ->GetStream(device))
-          ->cuda_stream();
+  const cudaStream_t cuda_stream =
+      core::cuda::GetCudaStream(output->GetDevice());
 
   T *output_ptr = static_cast<T *>(output->DataPtr());
   const T *grad_ptr = static_cast<const T *>(grad_output->DataPtr());
@@ -751,11 +798,7 @@ void LaunchBackward(FuncA fun_a, FuncB fun_b,
                     const std::vector<int64_t> &b_dims,
                     const std::shared_ptr<Tensor> &grad_output,
                     const Inputs &...inputs) {
-  auto device = output_a->GetDevice();
-  const auto &stream = dynamic_cast<infini_train::core::cuda::CudaStream *>(
-                           infini_train::core::GetDeviceGuardImpl(device.type())
-                               ->GetStream(device))
-                           ->cuda_stream();
+  const cudaStream_t stream = core::cuda::GetCudaStream(output_a->GetDevice());
 
   T *output_a_ptr = static_cast<T *>(output_a->DataPtr());
   T *output_b_ptr = static_cast<T *>(output_b->DataPtr());
@@ -779,19 +822,12 @@ void LaunchBackward(FuncA fun_a, FuncB fun_b,
     constexpr int VecSize = kVecSize<T>;
     // Use vectorized kernel if all pointers are 16-byte aligned and numel is
     // large enough
-    const bool can_vectorize =
-        (num_elements >= static_cast<size_t>(VecSize)) &&
-        (reinterpret_cast<uintptr_t>(output_a_ptr) % (sizeof(T) * VecSize) ==
-         0) &&
-        (reinterpret_cast<uintptr_t>(output_b_ptr) % (sizeof(T) * VecSize) ==
-         0) &&
-        (reinterpret_cast<uintptr_t>(grad_output_ptr) % (sizeof(T) * VecSize) ==
-         0) &&
-        (!input_a_ptr ||
-         reinterpret_cast<uintptr_t>(input_a_ptr) % (sizeof(T) * VecSize) ==
-             0) &&
-        (!input_b_ptr ||
-         reinterpret_cast<uintptr_t>(input_b_ptr) % (sizeof(T) * VecSize) == 0);
+    const bool can_vectorize = (num_elements >= static_cast<size_t>(VecSize)) &&
+                               IsAligned16(output_a_ptr) &&
+                               IsAligned16(output_b_ptr) &&
+                               IsAligned16(grad_output_ptr) &&
+                               (!input_a_ptr || IsAligned16(input_a_ptr)) &&
+                               (!input_b_ptr || IsAligned16(input_b_ptr));
 
     if (can_vectorize) {
       const size_t num_vecs = num_elements / VecSize;
@@ -902,20 +938,14 @@ void LaunchBackward(FuncA fun_a, FuncB fun_b,
 template <typename Func>
 std::shared_ptr<Tensor> UnaryForward(const std::shared_ptr<Tensor> &input,
                                      Func unary_fn) {
-  auto dtype = input->Dtype();
+  const DataType dtype = input->Dtype();
   auto output =
       std::make_shared<Tensor>(input->Dims(), dtype, input->GetDevice());
 
-  switch (dtype) {
-    DISPATCH_CASE(WRAP(LaunchForward<float>(unary_fn, output, input);),
-                  DataType::kFLOAT32)
-    DISPATCH_CASE(WRAP(LaunchForward<nv_bfloat16>(unary_fn, output, input);),
-                  DataType::kBFLOAT16)
-    DISPATCH_CASE(WRAP(LaunchForward<int64_t>(unary_fn, output, input);),
-                  DataType::kINT64)
-    default:
-      LOG_LOC(FATAL, "CUDA unary forward: 'Unsupported data type'");
-  }
+  core::cuda::DispatchCudaFunc<DataType::kFLOAT32, DataType::kBFLOAT16,
+                               DataType::kFLOAT16, DataType::kINT64>(
+      dtype, [&]<typename T>() { LaunchForward<T>(unary_fn, output, input); },
+      "CUDA UnaryForward");
 
   return output;
 }
@@ -924,9 +954,9 @@ template <typename Func>
 std::shared_ptr<Tensor> UnaryBackward(
     const std::shared_ptr<Tensor> &grad_output,
     const std::shared_ptr<Tensor> &a, Func unary_fn) {
-  auto dtype = grad_output->Dtype();
-  auto a_dtype = a ? a->Dtype() : dtype;
-  DataType promoted_type = PromoteDataTypes(dtype, a_dtype);
+  const DataType dtype = grad_output->Dtype();
+  const DataType a_dtype = a ? a->Dtype() : dtype;
+  const DataType promoted_type = PromoteDataTypes(dtype, a_dtype);
 
   auto grad_output_promoted =
       dtype == promoted_type
@@ -938,25 +968,13 @@ std::shared_ptr<Tensor> UnaryBackward(
   auto output = std::make_shared<Tensor>(grad_output->Dims(), promoted_type,
                                          grad_output->GetDevice());
 
-  switch (promoted_type) {
-    DISPATCH_CASE(WRAP({
-                    LaunchBackward<float>(unary_fn, output,
-                                          grad_output_promoted, a_promoted);
-                  }),
-                  DataType::kFLOAT32)
-    DISPATCH_CASE(WRAP({
-                    LaunchBackward<nv_bfloat16>(
-                        unary_fn, output, grad_output_promoted, a_promoted);
-                  }),
-                  DataType::kBFLOAT16)
-    DISPATCH_CASE(WRAP({
-                    LaunchBackward<int64_t>(unary_fn, output,
-                                            grad_output_promoted, a_promoted);
-                  }),
-                  DataType::kINT64)
-    default:
-      LOG_LOC(FATAL, "CUDA unary backward: 'Unsupported data type'");
-  }
+  core::cuda::DispatchCudaFunc<DataType::kFLOAT32, DataType::kBFLOAT16,
+                               DataType::kFLOAT16, DataType::kINT64>(
+      promoted_type,
+      [&]<typename T>() {
+        LaunchBackward<T>(unary_fn, output, grad_output_promoted, a_promoted);
+      },
+      "CUDA UnaryBackward");
 
   return output;
 }
@@ -965,10 +983,9 @@ template <typename Func>
 std::shared_ptr<Tensor> BinaryForward(const std::shared_ptr<Tensor> &a,
                                       const std::shared_ptr<Tensor> &b,
                                       Func binary_fn) {
-  auto a_dtype = a->Dtype();
-  auto b_dtype = b->Dtype();
-
-  DataType promoted_type = PromoteDataTypes(a_dtype, b_dtype);
+  const DataType a_dtype = a->Dtype();
+  const DataType b_dtype = b->Dtype();
+  const DataType promoted_type = PromoteDataTypes(a_dtype, b_dtype);
 
   auto a_promoted = a_dtype == promoted_type
                         ? a
@@ -984,19 +1001,13 @@ std::shared_ptr<Tensor> BinaryForward(const std::shared_ptr<Tensor> &a,
   auto output =
       std::make_shared<Tensor>(a->Dims(), promoted_type, a->GetDevice());
 
-  switch (promoted_type) {
-    DISPATCH_CASE(
-        WRAP(LaunchForward<float>(binary_fn, output, a_promoted, b_promoted);),
-        DataType::kFLOAT32)
-    DISPATCH_CASE(WRAP(LaunchForward<nv_bfloat16>(binary_fn, output, a_promoted,
-                                                  b_promoted);),
-                  DataType::kBFLOAT16)
-    DISPATCH_CASE(WRAP(LaunchForward<int64_t>(binary_fn, output, a_promoted,
-                                              b_promoted);),
-                  DataType::kINT64)
-    default:
-      LOG_LOC(FATAL, "CUDA binary forward: 'Unsupported data type'");
-  }
+  core::cuda::DispatchCudaFunc<DataType::kFLOAT32, DataType::kBFLOAT16,
+                               DataType::kFLOAT16, DataType::kINT64>(
+      promoted_type,
+      [&]<typename T>() {
+        LaunchForward<T>(binary_fn, output, a_promoted, b_promoted);
+      },
+      "CUDA BinaryForward");
 
   return output;
 }
@@ -1007,33 +1018,33 @@ std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> BinaryBackward(
     const std::shared_ptr<Tensor> &a, const std::shared_ptr<Tensor> &b,
     const std::vector<int64_t> &a_dims, const std::vector<int64_t> &b_dims,
     FuncA fn_a, FuncB fn_b) {
-  const auto a_num_elements = std::accumulate(a_dims.begin(), a_dims.end(), 1,
-                                              std::multiplies<int64_t>());
-  const auto b_num_elements = std::accumulate(b_dims.begin(), b_dims.end(), 1,
-                                              std::multiplies<int64_t>());
+  const auto a_num_elements = std::accumulate(
+      a_dims.begin(), a_dims.end(), int64_t{1}, std::multiplies<int64_t>());
+  const auto b_num_elements = std::accumulate(
+      b_dims.begin(), b_dims.end(), int64_t{1}, std::multiplies<int64_t>());
 
   std::shared_ptr<Tensor> a_promoted = a;
   std::shared_ptr<Tensor> b_promoted = b;
   std::shared_ptr<Tensor> grad_output_promoted = grad_output;
 
-  auto dtype = grad_output_promoted->Dtype();
-  auto device = grad_output->GetDevice();
+  const DataType dtype = grad_output_promoted->Dtype();
+  const Device device = grad_output->GetDevice();
 
-  auto a_dtype = a_promoted ? a_promoted->Dtype() : dtype;
-  auto b_dtype = b_promoted ? b_promoted->Dtype() : dtype;
+  const DataType a_dtype = a_promoted ? a_promoted->Dtype() : dtype;
+  const DataType b_dtype = b_promoted ? b_promoted->Dtype() : dtype;
   // Compute dtype determined by saved tensors (forward compute dtype), not
   // grad_output
-  DataType promoted_type = PromoteDataTypes(a_dtype, b_dtype);
+  const DataType promoted_type = PromoteDataTypes(a_dtype, b_dtype);
 
   CHECK(a_num_elements >= b_num_elements &&
         a_num_elements % b_num_elements == 0);
 
   auto promote_if_needed = [&](std::shared_ptr<Tensor> &t,
-                               size_t expected_numel, DataType promoted_type) {
+                               size_t expected_numel, DataType target_type) {
     if (t) {
       CHECK(expected_numel == t->NumElements());
-      if (t->Dtype() != promoted_type) {
-        t = std::make_shared<Tensor>(t->To(promoted_type));
+      if (t->Dtype() != target_type) {
+        t = std::make_shared<Tensor>(t->To(target_type));
       }
     }
   };
@@ -1051,344 +1062,231 @@ std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> BinaryBackward(
   // The no-broadcast fast path writes every element directly.
   const bool needs_broadcast =
       !ShapesEqual(a_dims, b_dims) || !ShapesEqual(a_dims, grad_output->Dims());
-
-  switch (promoted_type) {
-    DISPATCH_CASE(WRAP({
-                    if (needs_broadcast) {
-                      grad_a->Fill(0.0f);
-                      grad_b->Fill(0.0f);
-                    }
-                    LaunchBackward<float>(fn_a, fn_b, grad_a, grad_b, a_dims,
-                                          b_dims, grad_output_promoted,
-                                          a_promoted, b_promoted);
-                  }),
-                  DataType::kFLOAT32)
-    DISPATCH_CASE(WRAP({
-                    if (needs_broadcast) {
-                      grad_a->Fill(0.0f);
-                      grad_b->Fill(0.0f);
-                    }
-                    LaunchBackward<nv_bfloat16>(
-                        fn_a, fn_b, grad_a, grad_b, a_dims, b_dims,
-                        grad_output_promoted, a_promoted, b_promoted);
-                  }),
-                  DataType::kBFLOAT16)
-      // FIXME(zbl): AtomicAdd does not support int64_t
-      // DISPATCH_CASE(WRAP({
-      //                   grad_a->Fill(0.0);
-      //                   grad_b->Fill(0.0);
-      //                   LaunchBackward<int64_t>(fn_a, fn_b, grad_a, grad_b,
-      //                   a_dims, b_dims, grad_output, a, b);
-      //               }),
-      //               DataType::kINT64)
-    default:
-      LOG_LOC(FATAL, "CUDA binary backward: 'Unsupported data type'");
+  if (needs_broadcast) {
+    grad_a->Fill(0.0f);
+    grad_b->Fill(0.0f);
   }
+
+  core::cuda::DispatchCudaFunc<DataType::kFLOAT32, DataType::kBFLOAT16,
+                               DataType::kFLOAT16>(
+      promoted_type,
+      [&]<typename T>() {
+        LaunchBackward<T>(fn_a, fn_b, grad_a, grad_b, a_dims, b_dims,
+                          grad_output_promoted, a_promoted, b_promoted);
+      },
+      "CUDA BinaryBackward");
 
   return {grad_a, grad_b};
 }
 }  // namespace
 
 std::shared_ptr<Tensor> NegForward(const std::shared_ptr<Tensor> &input) {
-  DISPATCH(input->Dtype(),
-           return UnaryForward(input, [] __device__(auto x) { return Neg(x); });
-           , INFINI_ALL_FLOATING_TYPES)
+  return UnaryForward(input, [] __device__(auto x) { return Neg(x); });
 }
 
 std::shared_ptr<Tensor> NegBackward(
     const std::shared_ptr<Tensor> &grad_output) {
-  DISPATCH(grad_output->Dtype(), return UnaryBackward(grad_output, nullptr,
-                                                      [] __device__(auto x) {
-                                                        return decltype(x){-1};
-                                                      });
-           , INFINI_ALL_FLOATING_TYPES)
+  return UnaryBackward(grad_output, nullptr,
+                       [] __device__(auto x) { return decltype(x){-1}; });
 }
 
 std::shared_ptr<Tensor> ReciprocalForward(
     const std::shared_ptr<Tensor> &input) {
-  DISPATCH(input->Dtype(),
-           return UnaryForward(input,
-                               [] __device__(auto x) { return Reciprocal(x); });
-           , INFINI_ALL_FLOATING_TYPES)
+  return UnaryForward(input, [] __device__(auto x) { return Reciprocal(x); });
 }
 
 std::shared_ptr<Tensor> ReciprocalBackward(
     const std::shared_ptr<Tensor> &grad_output,
     const std::shared_ptr<Tensor> &input) {
-  DISPATCH(grad_output->Dtype(),
-           return UnaryBackward(grad_output, input,
-                                [] __device__(auto x) {
-                                  return Div(decltype(x){-1}, Mul(x, x));
-                                });
-           , INFINI_ALL_FLOATING_TYPES)
+  return UnaryBackward(grad_output, input, [] __device__(auto x) {
+    return Div(decltype(x){-1}, Mul(x, x));
+  });
 }
 
 std::shared_ptr<Tensor> SinForward(const std::shared_ptr<Tensor> &input) {
-  DISPATCH(input->Dtype(),
-           return UnaryForward(input, [] __device__(auto x) { return Sin(x); });
-           , INFINI_ALL_FLOATING_TYPES)
+  return UnaryForward(input, [] __device__(auto x) { return Sin(x); });
 }
 
 std::shared_ptr<Tensor> SinBackward(const std::shared_ptr<Tensor> &grad_output,
                                     const std::shared_ptr<Tensor> &input) {
-  DISPATCH(grad_output->Dtype(),
-           return UnaryBackward(grad_output, input,
-                                [] __device__(auto x) { return Cos(x); });
-           , INFINI_ALL_FLOATING_TYPES)
+  return UnaryBackward(grad_output, input,
+                       [] __device__(auto x) { return Cos(x); });
 }
 
 std::shared_ptr<Tensor> CosForward(const std::shared_ptr<Tensor> &input) {
-  DISPATCH(input->Dtype(),
-           return UnaryForward(input, [] __device__(auto x) { return Cos(x); });
-           , INFINI_ALL_FLOATING_TYPES)
+  return UnaryForward(input, [] __device__(auto x) { return Cos(x); });
 }
 
 std::shared_ptr<Tensor> CosBackward(const std::shared_ptr<Tensor> &grad_output,
                                     const std::shared_ptr<Tensor> &input) {
-  DISPATCH(grad_output->Dtype(),
-           return UnaryBackward(grad_output, input,
-                                [] __device__(auto x) { return Neg(Sin(x)); });
-           , INFINI_ALL_FLOATING_TYPES)
+  return UnaryBackward(grad_output, input,
+                       [] __device__(auto x) { return Neg(Sin(x)); });
 }
 
 std::shared_ptr<Tensor> TanhForward(const std::shared_ptr<Tensor> &input) {
-  DISPATCH(
-      input->Dtype(),
-      return UnaryForward(input, [] __device__(auto x) { return Tanh(x); });
-      , INFINI_ALL_FLOATING_TYPES)
+  return UnaryForward(input, [] __device__(auto x) { return Tanh(x); });
 }
 
 std::shared_ptr<Tensor> TanhBackward(const std::shared_ptr<Tensor> &grad_output,
                                      const std::shared_ptr<Tensor> &output) {
-  DISPATCH(grad_output->Dtype(),
-           return UnaryBackward(
-               grad_output, output,
-               [] __device__(auto x) { return decltype(x){1} - Mul(x, x); });
-           , INFINI_ALL_FLOATING_TYPES)
+  return UnaryBackward(grad_output, output, [] __device__(auto x) {
+    return decltype(x){1} - Mul(x, x);
+  });
 }
 
 std::shared_ptr<Tensor> PowForward(const std::shared_ptr<Tensor> &input,
                                    float scalar, bool scalar_is_base) {
-  DISPATCH(input->Dtype(), WRAP({
-             if (scalar_is_base) {
-               return UnaryForward(input, [scalar] __device__(auto x) {
-                 return Pow(static_cast<decltype(x)>(scalar), x);
-               });
-             } else {
-               return UnaryForward(input, [scalar] __device__(auto x) {
-                 return Pow(x, static_cast<decltype(x)>(scalar));
-               });
-             }
-           }),
-           INFINI_ALL_FLOATING_TYPES);
+  if (scalar_is_base) {
+    return UnaryForward(input, [scalar] __device__(auto x) {
+      return Pow(common::cuda::Cast<decltype(x)>(scalar), x);
+    });
+  }
+  return UnaryForward(input, [scalar] __device__(auto x) {
+    return Pow(x, common::cuda::Cast<decltype(x)>(scalar));
+  });
 }
 
 std::shared_ptr<Tensor> PowBackward(const std::shared_ptr<Tensor> &grad_output,
                                     const std::shared_ptr<Tensor> &input,
                                     float scalar, bool scalar_is_base) {
-  DISPATCH(grad_output->Dtype(),
-           return UnaryBackward(
-               grad_output, input,
-               [scalar, scalar_is_base] __device__(auto x) {
-                 auto casted_scalar = common::cuda::Cast<decltype(x)>(scalar);
-                 if (scalar_is_base) {
-                   return Mul(Log(casted_scalar), Pow(casted_scalar, x));
-                 } else {
-                   return Mul(casted_scalar,
-                              Pow(x, casted_scalar - decltype(x){1}));
-                 }
-               });
-           , INFINI_ALL_FLOATING_TYPES)
+  return UnaryBackward(
+      grad_output, input, [scalar, scalar_is_base] __device__(auto x) {
+        auto casted_scalar = common::cuda::Cast<decltype(x)>(scalar);
+        if (scalar_is_base) {
+          return Mul(Log(casted_scalar), Pow(casted_scalar, x));
+        }
+        return Mul(casted_scalar, Pow(x, casted_scalar - decltype(x){1}));
+      });
 }
 
 std::shared_ptr<Tensor> RsqrtForward(const std::shared_ptr<Tensor> &input) {
-  DISPATCH(
-      input->Dtype(),
-      return UnaryForward(input, [] __device__(auto x) { return Rsqrt(x); });
-      , INFINI_ALL_FLOATING_TYPES)
+  return UnaryForward(input, [] __device__(auto x) { return Rsqrt(x); });
 }
 
 std::shared_ptr<Tensor> RsqrtBackward(
     const std::shared_ptr<Tensor> &grad_output,
     const std::shared_ptr<Tensor> &input) {
-  DISPATCH(grad_output->Dtype(),
-           return UnaryBackward(grad_output, input,
-                                [] __device__(auto x) {
-                                  return Mul(static_cast<decltype(x)>(-0.5),
-                                             Mul(Reciprocal(x), Rsqrt(x)));
-                                });
-           , INFINI_ALL_FLOATING_TYPES)
+  return UnaryBackward(grad_output, input, [] __device__(auto x) {
+    return Mul(common::cuda::Cast<decltype(x)>(-0.5f),
+               Mul(Reciprocal(x), Rsqrt(x)));
+  });
 }
 
 std::shared_ptr<Tensor> ExpForward(const std::shared_ptr<Tensor> &input) {
-  DISPATCH(input->Dtype(),
-           return UnaryForward(input, [] __device__(auto x) { return Exp(x); });
-           , INFINI_ALL_FLOATING_TYPES)
+  return UnaryForward(input, [] __device__(auto x) { return Exp(x); });
 }
 
 std::shared_ptr<Tensor> ExpBackward(const std::shared_ptr<Tensor> &grad_output,
                                     const std::shared_ptr<Tensor> &output) {
-  DISPATCH(grad_output->Dtype(),
-           return UnaryBackward(grad_output, output,
-                                [] __device__(auto y) { return y; });
-           , INFINI_ALL_FLOATING_TYPES)
+  return UnaryBackward(grad_output, output,
+                       [] __device__(auto y) { return y; });
 }
 
 std::shared_ptr<Tensor> LogForward(const std::shared_ptr<Tensor> &input) {
-  DISPATCH(input->Dtype(),
-           return UnaryForward(input, [] __device__(auto x) { return Log(x); });
-           , INFINI_ALL_FLOATING_TYPES)
+  return UnaryForward(input, [] __device__(auto x) { return Log(x); });
 }
 
 std::shared_ptr<Tensor> LogBackward(const std::shared_ptr<Tensor> &grad_output,
                                     const std::shared_ptr<Tensor> &input) {
-  DISPATCH(grad_output->Dtype(), return UnaryBackward(grad_output, input,
-                                                      [] __device__(auto x) {
-                                                        return Reciprocal(x);
-                                                      });
-           , INFINI_ALL_FLOATING_TYPES)
+  return UnaryBackward(grad_output, input,
+                       [] __device__(auto x) { return Reciprocal(x); });
 }
 
 std::shared_ptr<Tensor> EqualsForward(const std::shared_ptr<Tensor> &a,
                                       const std::shared_ptr<Tensor> &b) {
-  DISPATCH(a->Dtype(), return BinaryForward(a, b,
-                                            [] __device__(auto x, auto y) {
-                                              return (x == y) ? decltype(x){1}
-                                                              : decltype(x){0};
-                                            });
-           , INFINI_ALL_NUMERIC_TYPES)
+  return BinaryForward(a, b, [] __device__(auto x, auto y) {
+    return (x == y) ? decltype(x){1} : decltype(x){0};
+  });
 }
 
 std::shared_ptr<Tensor> EqualsScalarForward(const std::shared_ptr<Tensor> &a,
                                             float scalar) {
-  DISPATCH(a->Dtype(),
-           return UnaryForward(a,
-                               [scalar] __device__(auto x) {
-                                 return x == static_cast<decltype(x)>(scalar)
-                                            ? decltype(x){1}
-                                            : decltype(x){0};
-                               });
-           , INFINI_ALL_FLOATING_TYPES)
+  return UnaryForward(a, [scalar] __device__(auto x) {
+    return x == common::cuda::Cast<decltype(x)>(scalar) ? decltype(x){1}
+                                                        : decltype(x){0};
+  });
 }
 
 std::shared_ptr<Tensor> LtForward(const std::shared_ptr<Tensor> &a,
                                   const std::shared_ptr<Tensor> &b) {
-  DISPATCH(a->Dtype(), return BinaryForward(a, b,
-                                            [] __device__(auto x, auto y) {
-                                              return x < y ? decltype(x){1}
-                                                           : decltype(x){0};
-                                            });
-           , INFINI_ALL_NUMERIC_TYPES)
+  return BinaryForward(a, b, [] __device__(auto x, auto y) {
+    return x < y ? decltype(x){1} : decltype(x){0};
+  });
 }
 
 std::shared_ptr<Tensor> LtScalarForward(const std::shared_ptr<Tensor> &a,
                                         float scalar) {
-  DISPATCH(a->Dtype(),
-           return UnaryForward(a,
-                               [scalar] __device__(auto x) {
-                                 return (x < static_cast<decltype(x)>(scalar))
-                                            ? decltype(x){1}
-                                            : decltype(x){0};
-                               });
-           , INFINI_ALL_NUMERIC_TYPES)
+  return UnaryForward(a, [scalar] __device__(auto x) {
+    return (x < common::cuda::Cast<decltype(x)>(scalar)) ? decltype(x){1}
+                                                         : decltype(x){0};
+  });
 }
 
 std::shared_ptr<Tensor> LeForward(const std::shared_ptr<Tensor> &a,
                                   const std::shared_ptr<Tensor> &b) {
-  DISPATCH(a->Dtype(), return BinaryForward(a, b,
-                                            [] __device__(auto x, auto y) {
-                                              return (x <= y) ? decltype(x){1}
-                                                              : decltype(x){0};
-                                            });
-           , INFINI_ALL_NUMERIC_TYPES)
+  return BinaryForward(a, b, [] __device__(auto x, auto y) {
+    return (x <= y) ? decltype(x){1} : decltype(x){0};
+  });
 }
 
 std::shared_ptr<Tensor> LeScalarForward(const std::shared_ptr<Tensor> &a,
                                         float scalar) {
-  DISPATCH(a->Dtype(),
-           return UnaryForward(a,
-                               [scalar] __device__(auto x) {
-                                 return (x <= static_cast<decltype(x)>(scalar))
-                                            ? decltype(x){1}
-                                            : decltype(x){0};
-                               });
-           , INFINI_ALL_NUMERIC_TYPES)
+  return UnaryForward(a, [scalar] __device__(auto x) {
+    return (x <= common::cuda::Cast<decltype(x)>(scalar)) ? decltype(x){1}
+                                                          : decltype(x){0};
+  });
 }
 
 std::shared_ptr<Tensor> GtForward(const std::shared_ptr<Tensor> &a,
                                   const std::shared_ptr<Tensor> &b) {
-  DISPATCH(a->Dtype(), return BinaryForward(a, b,
-                                            [] __device__(auto x, auto y) {
-                                              return x > y ? decltype(x){1}
-                                                           : decltype(x){0};
-                                            });
-           , INFINI_ALL_NUMERIC_TYPES)
+  return BinaryForward(a, b, [] __device__(auto x, auto y) {
+    return x > y ? decltype(x){1} : decltype(x){0};
+  });
 }
 
 std::shared_ptr<Tensor> GtScalarForward(const std::shared_ptr<Tensor> &a,
                                         float scalar) {
-  DISPATCH(a->Dtype(),
-           return UnaryForward(a,
-                               [scalar] __device__(auto x) {
-                                 return (x > static_cast<decltype(x)>(scalar))
-                                            ? decltype(x){1}
-                                            : decltype(x){0};
-                               });
-           , INFINI_ALL_NUMERIC_TYPES)
+  return UnaryForward(a, [scalar] __device__(auto x) {
+    return (x > common::cuda::Cast<decltype(x)>(scalar)) ? decltype(x){1}
+                                                         : decltype(x){0};
+  });
 }
 
 std::shared_ptr<Tensor> GeForward(const std::shared_ptr<Tensor> &a,
                                   const std::shared_ptr<Tensor> &b) {
-  DISPATCH(a->Dtype(), return BinaryForward(a, b,
-                                            [] __device__(auto x, auto y) {
-                                              return (x >= y) ? decltype(x){1}
-                                                              : decltype(x){0};
-                                            });
-           , INFINI_ALL_NUMERIC_TYPES)
+  return BinaryForward(a, b, [] __device__(auto x, auto y) {
+    return (x >= y) ? decltype(x){1} : decltype(x){0};
+  });
 }
 
 std::shared_ptr<Tensor> GeScalarForward(const std::shared_ptr<Tensor> &a,
                                         float scalar) {
-  DISPATCH(a->Dtype(),
-           return UnaryForward(a,
-                               [scalar] __device__(auto x) {
-                                 return (x >= static_cast<decltype(x)>(scalar))
-                                            ? decltype(x){1}
-                                            : decltype(x){0};
-                               });
-           , INFINI_ALL_NUMERIC_TYPES)
+  return UnaryForward(a, [scalar] __device__(auto x) {
+    return (x >= common::cuda::Cast<decltype(x)>(scalar)) ? decltype(x){1}
+                                                          : decltype(x){0};
+  });
 }
 
 std::shared_ptr<Tensor> OrForward(const std::shared_ptr<Tensor> &a,
                                   const std::shared_ptr<Tensor> &b) {
-  DISPATCH(a->Dtype(), return BinaryForward(a, b,
-                                            [] __device__(auto x, auto y) {
-                                              return (x != decltype(x){0} ||
-                                                      y != decltype(y){0})
-                                                         ? decltype(x){1}
-                                                         : decltype(x){0};
-                                            });
-           , INFINI_ALL_NUMERIC_TYPES)
+  return BinaryForward(a, b, [] __device__(auto x, auto y) {
+    return (x != decltype(x){0} || y != decltype(y){0}) ? decltype(x){1}
+                                                        : decltype(x){0};
+  });
 }
 
 std::shared_ptr<Tensor> AndForward(const std::shared_ptr<Tensor> &a,
                                    const std::shared_ptr<Tensor> &b) {
-  DISPATCH(a->Dtype(), return BinaryForward(a, b,
-                                            [] __device__(auto x, auto y) {
-                                              return (x != decltype(x){0} &&
-                                                      y != decltype(y){0})
-                                                         ? decltype(x){1}
-                                                         : decltype(x){0};
-                                            });
-           , INFINI_ALL_NUMERIC_TYPES)
+  return BinaryForward(a, b, [] __device__(auto x, auto y) {
+    return (x != decltype(x){0} && y != decltype(y){0}) ? decltype(x){1}
+                                                        : decltype(x){0};
+  });
 }
 
 std::shared_ptr<Tensor> AddForward(const std::shared_ptr<Tensor> &a,
                                    const std::shared_ptr<Tensor> &b) {
-  DISPATCH(a->Dtype(),
-           return BinaryForward(
-               a, b, [] __device__(auto x, auto y) { return Add(x, y); });
-           , INFINI_ALL_FLOATING_TYPES)
+  return BinaryForward(a, b,
+                       [] __device__(auto x, auto y) { return Add(x, y); });
 }
 
 std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> AddBackward(
@@ -1400,30 +1298,22 @@ std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> AddBackward(
 
 std::shared_ptr<Tensor> AddScalarForward(const std::shared_ptr<Tensor> &a,
                                          float scalar) {
-  DISPATCH(a->Dtype(), return UnaryForward(
-                           a,
-                           [scalar] __device__(auto x) {
-                             return Add(x, static_cast<decltype(x)>(scalar));
-                           });
-           , INFINI_ALL_NUMERIC_TYPES)
+  return UnaryForward(a, [scalar] __device__(auto x) {
+    return Add(x, common::cuda::Cast<decltype(x)>(scalar));
+  });
 }
 
 std::shared_ptr<Tensor> AddScalarBackward(
     const std::shared_ptr<Tensor> &grad_output) {
-  DISPATCH(grad_output->Dtype(),
-           return UnaryBackward(grad_output, nullptr,
-                                [] __device__(auto x) {
-                                  return common::cuda::Cast<decltype(x)>(1);
-                                });
-           , INFINI_ALL_NUMERIC_TYPES)
+  return UnaryBackward(grad_output, nullptr, [] __device__(auto x) {
+    return common::cuda::Cast<decltype(x)>(1);
+  });
 }
 
 std::shared_ptr<Tensor> SubForward(const std::shared_ptr<Tensor> &a,
                                    const std::shared_ptr<Tensor> &b) {
-  DISPATCH(a->Dtype(),
-           return BinaryForward(
-               a, b, [] __device__(auto x, auto y) { return Sub(x, y); });
-           , INFINI_ALL_NUMERIC_TYPES)
+  return BinaryForward(a, b,
+                       [] __device__(auto x, auto y) { return Sub(x, y); });
 }
 
 std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> SubBackward(
@@ -1437,87 +1327,58 @@ std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> SubBackward(
 
 std::shared_ptr<Tensor> MulForward(const std::shared_ptr<Tensor> &a,
                                    const std::shared_ptr<Tensor> &b) {
-  DISPATCH(a->Dtype(),
-           return BinaryForward(
-               a, b, [] __device__(auto x, auto y) { return Mul(x, y); });
-           , INFINI_ALL_FLOATING_TYPES)
+  return BinaryForward(a, b,
+                       [] __device__(auto x, auto y) { return Mul(x, y); });
 }
 
 std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> MulBackward(
     const std::shared_ptr<Tensor> &grad_output,
     const std::shared_ptr<Tensor> &a, const std::shared_ptr<Tensor> &b) {
-  DISPATCH_WITH_DEFAULT(
-      grad_output->Dtype(), return BinaryBackward(
-                                grad_output, a, b, a->Dims(), b->Dims(),
-                                [] __device__(auto, auto y) { return y; },
-                                [] __device__(auto x, auto) { return x; });
-      , WRAP({
-        LOG_LOC(FATAL, "CUDA MulBackward: 'Unsupported data type'");
-        return {nullptr, nullptr};
-      }),
-      INFINI_ALL_FLOATING_TYPES)
+  return BinaryBackward(
+      grad_output, a, b, a->Dims(), b->Dims(),
+      [] __device__(auto, auto y) { return y; },
+      [] __device__(auto x, auto) { return x; });
 }
 
 std::shared_ptr<Tensor> MulScalarForward(const std::shared_ptr<Tensor> &a,
                                          float scalar) {
-  DISPATCH(a->Dtype(), return UnaryForward(
-                           a,
-                           [scalar] __device__(auto x) {
-                             return Mul(x, static_cast<decltype(x)>(scalar));
-                           });
-           , INFINI_ALL_FLOATING_TYPES)
+  return UnaryForward(a, [scalar] __device__(auto x) {
+    return Mul(x, common::cuda::Cast<decltype(x)>(scalar));
+  });
 }
 
 std::shared_ptr<Tensor> MulScalarBackward(
     const std::shared_ptr<Tensor> &grad_output, float scalar) {
-  DISPATCH(grad_output->Dtype(),
-           return UnaryBackward(grad_output, nullptr,
-                                [scalar] __device__(auto x) {
-                                  return static_cast<decltype(x)>(scalar);
-                                });
-           , INFINI_ALL_FLOATING_TYPES)
+  return UnaryBackward(grad_output, nullptr, [scalar] __device__(auto x) {
+    return common::cuda::Cast<decltype(x)>(scalar);
+  });
 }
 
 std::shared_ptr<Tensor> DivForward(const std::shared_ptr<Tensor> &a,
                                    const std::shared_ptr<Tensor> &b) {
-  DISPATCH(a->Dtype(),
-           return BinaryForward(
-               a, b, [] __device__(auto x, auto y) { return Div(x, y); });
-           , INFINI_ALL_FLOATING_TYPES)
+  return BinaryForward(a, b,
+                       [] __device__(auto x, auto y) { return Div(x, y); });
 }
 
 std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> DivBackward(
     const std::shared_ptr<Tensor> &grad_output,
     const std::shared_ptr<Tensor> &a, const std::shared_ptr<Tensor> &b) {
-  DISPATCH_WITH_DEFAULT(
-      grad_output->Dtype(),
-      return BinaryBackward(
-          grad_output, a, b, a->Dims(), b->Dims(),
-          [] __device__(auto, auto y) { return Reciprocal(y); },
-          [] __device__(auto x, auto y) { return Div(Neg(x), Mul(y, y)); });
-      , WRAP({
-        LOG_LOC(FATAL, "CUDA DivBackward: 'Unsupported data type'");
-        return {nullptr, nullptr};
-      }),
-      INFINI_ALL_FLOATING_TYPES)
+  return BinaryBackward(
+      grad_output, a, b, a->Dims(), b->Dims(),
+      [] __device__(auto, auto y) { return Reciprocal(y); },
+      [] __device__(auto x, auto y) { return Div(Neg(x), Mul(y, y)); });
 }
 
 std::shared_ptr<Tensor> SigmoidForward(const std::shared_ptr<Tensor> &input) {
-  DISPATCH(
-      input->Dtype(),
-      return UnaryForward(input, [] __device__(auto x) { return Sigmoid(x); });
-      , INFINI_ALL_FLOATING_TYPES)
+  return UnaryForward(input, [] __device__(auto x) { return Sigmoid(x); });
 }
 
 std::shared_ptr<Tensor> SigmoidBackward(
     const std::shared_ptr<Tensor> &output,
     const std::shared_ptr<Tensor> &grad_output) {
-  DISPATCH(grad_output->Dtype(),
-           return UnaryBackward(grad_output, output,
-                                [] __device__(auto x) {
-                                  return Mul(x, Sub(decltype(x){1}, x));
-                                });
-           , INFINI_ALL_FLOATING_TYPES)
+  return UnaryBackward(grad_output, output, [] __device__(auto x) {
+    return Mul(x, Sub(decltype(x){1}, x));
+  });
 }
 }  // namespace infini_train::kernels::cuda
 
