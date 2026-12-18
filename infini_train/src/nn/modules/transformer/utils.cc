@@ -90,7 +90,9 @@ std::shared_ptr<Tensor> RepeatKVHeads(const std::shared_ptr<Tensor> &x,
 
   const auto &shape = x->Dims();
   const int64_t B = shape[0], H = shape[1], T = shape[2], D = shape[3];
-  return x->View({B, H, 1, T, D})
+  // `x` is usually a transposed view, so Reshape materializes it when the
+  // extra singleton dimension cannot be expressed as a pure view.
+  return x->Reshape({B, H, 1, T, D})
       ->RepeatInterleave(n_rep, 2)
       ->Contiguous()
       ->View({B, H * n_rep, T, D});
