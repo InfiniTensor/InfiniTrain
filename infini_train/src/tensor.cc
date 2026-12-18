@@ -62,8 +62,8 @@ size_t TensorBuffer::Size() const { return size_; }
 Tensor::Tensor(const std::vector<int64_t> &dims, DataType dtype, Device device,
                bool requires_grad)
     : dims_(dims), dtype_(dtype), requires_grad_(requires_grad) {
-  num_elements_ =
-      std::accumulate(dims.begin(), dims.end(), 1, std::multiplies<int64_t>());
+  num_elements_ = std::accumulate(dims.begin(), dims.end(), int64_t{1},
+                                  std::multiplies<int64_t>());
   buffer_ = std::make_shared<TensorBuffer>(
       device, kDataTypeToSize.at(dtype) * num_elements_);
 }
@@ -73,7 +73,7 @@ Tensor::Tensor(const Tensor &tensor, size_t offset,
     : buffer_(tensor.buffer_),
       offset_(tensor.offset_ + offset),
       dims_(dims),
-      num_elements_(std::accumulate(dims.begin(), dims.end(), 1,
+      num_elements_(std::accumulate(dims.begin(), dims.end(), int64_t{1},
                                     std::multiplies<int64_t>())),
       dtype_(tensor.dtype_),
       is_expert_parallel_(tensor.is_expert_parallel_) {
@@ -86,7 +86,7 @@ Tensor::Tensor(const float *data, const std::vector<int64_t> &dims,
                DataType dtype, Device device)
     : dims_(dims),
       dtype_(dtype),
-      num_elements_(std::accumulate(dims.begin(), dims.end(), 1,
+      num_elements_(std::accumulate(dims.begin(), dims.end(), int64_t{1},
                                     std::multiplies<int64_t>())) {
   // TODO(dcj): support more datatype
   CHECK(dtype == DataType::kFLOAT32);
@@ -159,8 +159,8 @@ void Tensor::Fill(Scalar value) {
 Eigen::Map<
     Eigen::Matrix<float, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>>
 Tensor::EigenMatrix() {
-  const int64_t bs = std::accumulate(dims_.rbegin() + 1, dims_.rend(), 1,
-                                     std::multiplies<int64_t>());
+  const int64_t bs = std::accumulate(dims_.rbegin() + 1, dims_.rend(),
+                                     int64_t{1}, std::multiplies<int64_t>());
   return Eigen::Map<
       Eigen::Matrix<float, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>>(
       reinterpret_cast<float *>(DataPtr()), bs, *dims_.rbegin());
@@ -192,9 +192,11 @@ Tensor Tensor::To(Device device) {
     // D2H
     new_tensor = Tensor(dims_, dtype_, Device());
     core::DeviceGuard guard(buffer_device);
-    auto impl = core::GetDeviceGuardImpl(buffer_device.type());
+    auto *impl = core::GetDeviceGuardImpl(buffer_device.type());
+    auto *stream = impl->GetStream(buffer_device);
     impl->MemcpyAsync(new_tensor.DataPtr(), DataPtr(), SizeInBytes(),
-                      core::MemcpyKind::kD2H, impl->GetStream(buffer_device));
+                      core::MemcpyKind::kD2H, stream);
+    impl->SynchronizeStream(stream);
 
   } else if (buffer_device.type() == Device::DeviceType::kCPU) {
     new_tensor = Tensor(dims_, dtype_, device);
@@ -279,8 +281,10 @@ void Tensor::CopyFrom(const Tensor &src) {
     // D2H
     core::DeviceGuard guard(src_dev);
     auto *impl = core::GetDeviceGuardImpl(src_dev.type());
+    auto *stream = impl->GetStream(src_dev);
     impl->MemcpyAsync(DataPtr(), src.DataPtr(), nbytes, core::MemcpyKind::kD2H,
-                      impl->GetStream(src_dev));
+                      stream);
+    impl->SynchronizeStream(stream);
   } else if (src_dev.type() == Device::DeviceType::kCPU) {
     // H2D
     core::DeviceGuard guard(dst_dev);
@@ -518,7 +522,7 @@ std::shared_ptr<Tensor> Tensor::Flatten(int64_t start, int64_t end) {
     }
   }
 
-  return Contiguous()->View(new_shape);
+  return (IsContiguous() ? shared_from_this() : Contiguous())->View(new_shape);
 }
 
 std::shared_ptr<Tensor> Tensor::Squeeze(int64_t dim) {
@@ -534,7 +538,7 @@ std::shared_ptr<Tensor> Tensor::Squeeze(int64_t dim) {
 
   new_shape.erase(new_shape.begin() + dim);
 
-  return Contiguous()->View(new_shape);
+  return (IsContiguous() ? shared_from_this() : Contiguous())->View(new_shape);
 }
 
 std::shared_ptr<Tensor> Tensor::Unsqueeze(int64_t dim) {
@@ -547,7 +551,7 @@ std::shared_ptr<Tensor> Tensor::Unsqueeze(int64_t dim) {
   std::vector<int64_t> new_shape = dims_;
   new_shape.insert(new_shape.begin() + dim, 1);
 
-  return Contiguous()->View(new_shape);
+  return (IsContiguous() ? shared_from_this() : Contiguous())->View(new_shape);
 }
 
 std::shared_ptr<Tensor> Tensor::Slice(const std::vector<int64_t> &starts,

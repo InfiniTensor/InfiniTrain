@@ -38,6 +38,8 @@ class Optimizer {
 
   NamedParameterList NamedParameters() const;
 
+  const std::vector<std::shared_ptr<Tensor>> &params() const;
+
   virtual void LoadStateDict(
       const std::unordered_map<std::string, std::shared_ptr<Tensor>>
           &state_dict) {}
@@ -66,15 +68,53 @@ inline constexpr std::string_view kAdamFirstMomentPrefix = "adam.m.";
 inline constexpr std::string_view kAdamSecondMomentPrefix = "adam.v.";
 inline constexpr std::string_view kAdamStepKey = "adam.t";
 
+inline constexpr std::string_view kSgdOptimizerPrefix = "sgd.";
+inline constexpr std::string_view kSgdMomentumBufferPrefix = "sgd.v.";
+inline constexpr std::string_view kSgdStepKey = "sgd.t";
+
+// Shared optimizer state-key classification helpers used by checkpointing.
+bool IsOptimizerStateKey(std::string_view key);
+bool IsOptimizerStepKey(std::string_view key);
+std::string_view OptimizerParamStatePrefix(std::string_view key);
+
+// Implements stochastic gradient descent with optional momentum, L2 weight
+// decay, dampening, and Nesterov acceleration, matching torch.optim.SGD.
 class SGD : public Optimizer {
  public:
-  SGD(const std::vector<std::shared_ptr<Tensor>> &params, float learning_rate);
-  SGD(const NamedParameterList &named_params, float learning_rate);
+  SGD(const std::vector<std::shared_ptr<Tensor>> &params, float learning_rate,
+      float momentum = 0.0f, float weight_decay = 0.0f, float dampening = 0.0f,
+      bool nesterov = false);
+  SGD(const NamedParameterList &named_params, float learning_rate,
+      float momentum = 0.0f, float weight_decay = 0.0f, float dampening = 0.0f,
+      bool nesterov = false);
 
   void Step() override;
 
-  static OptimizerCreator Create(float learning_rate);
-  static OptimizerCreatorNamed CreateNamed(float learning_rate);
+  std::unordered_map<std::string, std::shared_ptr<Tensor>> StateDict()
+      const override;
+
+  void LoadStateDict(
+      const std::unordered_map<std::string, std::shared_ptr<Tensor>>
+          &state_dict) override;
+
+  static OptimizerCreator Create(float learning_rate, float momentum = 0.0f,
+                                 float weight_decay = 0.0f,
+                                 float dampening = 0.0f, bool nesterov = false);
+  static OptimizerCreatorNamed CreateNamed(float learning_rate,
+                                           float momentum = 0.0f,
+                                           float weight_decay = 0.0f,
+                                           float dampening = 0.0f,
+                                           bool nesterov = false);
+
+ private:
+  void InitializeState();
+
+  int64_t t_ = 0;
+  const float momentum_;
+  const float weight_decay_;
+  const float dampening_;
+  const bool nesterov_;
+  std::vector<std::shared_ptr<Tensor>> momentum_buffers_;
 };
 
 class Adam : public Optimizer {

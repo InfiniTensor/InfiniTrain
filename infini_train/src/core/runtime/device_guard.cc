@@ -129,7 +129,9 @@ std::pair<size_t, size_t> DeviceGuardImpl::GetMemPoolPeakMB(
 DeviceGuard::DeviceGuard(Device device)
     : impl_(GetDeviceGuardImpl(device.type())) {
   original_device_ = impl_->GetDevice();
-  impl_->SetDevice(device);
+  if (original_device_ != device) {
+    impl_->SetDevice(device);
+  }
   current_device_ = device;
 }
 
@@ -145,7 +147,11 @@ Device DeviceGuard::current_device() const { return current_device_; }
 
 Device DeviceGuard::original_device() const { return original_device_; }
 
-DeviceGuard::~DeviceGuard() { impl_->SetDevice(original_device_); }
+DeviceGuard::~DeviceGuard() {
+  if (impl_->GetDevice() != original_device_) {
+    impl_->SetDevice(original_device_);
+  }
+}
 
 // DeviceGuardImplRegistry
 DeviceGuardImplRegistry &DeviceGuardImplRegistry::Instance() {

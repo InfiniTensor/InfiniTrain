@@ -21,8 +21,8 @@
 namespace infini_train {
 class Tensor;
 
-namespace {
-inline std::string_view GetBaseOpName(std::string_view op) {
+namespace detail {
+constexpr std::string_view GetBaseOpName(std::string_view op) {
   constexpr std::string_view function_suffix = "Function";
   if (op.size() >= function_suffix.size() &&
       op.substr(op.size() - function_suffix.size()) == function_suffix) {
@@ -30,7 +30,7 @@ inline std::string_view GetBaseOpName(std::string_view op) {
   }
   return op;
 }
-};  // namespace
+}  // namespace detail
 
 /**
  * @brief Defines the cast policies for autocast operations.
@@ -48,29 +48,17 @@ enum class CastPolicy : uint8_t {
            // this**.
 };
 
-// Cast-policy maps and their associated operations. The op names should match
-// the ones defined in the op registry.
-inline constexpr std::array kLowerPrecisionOps = {
-    "Matmul", "Linear", "LinearWithGradAccumulationAndAsyncCommunication"};
-inline constexpr std::array kFP32Ops = {
-    "Sin",        "Cos",          "Tan",
-    "Asin",       "Acos",         "Atan",
-    "Sinh",       "Cosh",         "Tanh",
-    "Asinh",      "Acosh",        "Atanh",
-    "Exp",        "Log",          "Sqrt",
-    "Reciprocal", "Rsqrt",        "Prod",
-    "Pow",        "CrossEntropy", "VocabParallelCrossEntropy",
-    "LayerNorm"};
-
 // Mapping from operation names to their cast policies. This is the primary
 // construct that is used in autocasting. The op names should match the ones
-// defined in the op registry.
+// defined in the op registry. BatchNorm2d is intentionally omitted so it runs
+// in its incoming activation dtype while keeping 1D affine parameters in FP32.
 inline const std::unordered_map<std::string_view, CastPolicy> kOpCastPolicyMap =
     {
         {"Matmul", CastPolicy::kLowerPrecision},
         {"Linear", CastPolicy::kLowerPrecision},
         {"LinearWithGradAccumulationAndAsyncCommunication",
          CastPolicy::kLowerPrecision},
+        {"Conv2d", CastPolicy::kLowerPrecision},
         {"Sin", CastPolicy::kFP32},
         {"Cos", CastPolicy::kFP32},
         {"Tan", CastPolicy::kFP32},
@@ -83,7 +71,6 @@ inline const std::unordered_map<std::string_view, CastPolicy> kOpCastPolicyMap =
         {"Asinh", CastPolicy::kFP32},
         {"Acosh", CastPolicy::kFP32},
         {"Atanh", CastPolicy::kFP32},
-        {"Tanh", CastPolicy::kFP32},
         {"Exp", CastPolicy::kFP32},
         {"Log", CastPolicy::kFP32},
         {"Sqrt", CastPolicy::kFP32},
@@ -128,7 +115,7 @@ struct AutocastContext {
       return;
     }
 
-    auto map_it = kOpCastPolicyMap.find(GetBaseOpName(op_name));
+    auto map_it = kOpCastPolicyMap.find(detail::GetBaseOpName(op_name));
     if (map_it == kOpCastPolicyMap.end()) {
       return;
     }
@@ -148,8 +135,10 @@ struct AutocastContext {
           return DataType::kFLOAT32;
         case CastPolicy::kPromoteWidest:
           LOG_LOC(FATAL, "kPromoteWidest not yet implemented");
+          return autocast_dtype;
         default:
           LOG_LOC(FATAL, "Invalid cast policy");
+          return autocast_dtype;
       }
     };
 
@@ -158,19 +147,28 @@ struct AutocastContext {
       if constexpr (std::is_same_v<T, std::shared_ptr<Tensor>>) {
         if (arg) {
           DataType current_dtype = arg->Dtype();
-          if (is_floating_point(current_dtype)) {
+          if (is_floating_point(current_dtype) &&
+              arg->GetDevice().type() == device_type) {
             DataType target_dtype = get_target_dtype();
             if (current_dtype != target_dtype) {
-              arg = std::make_shared<Tensor>(arg->To(target_dtype));
+              // Detach before casting so compute inputs never allocate or cast
+              // an existing parameter grad_ buffer.
+              auto casted =
+                  std::make_shared<Tensor>(arg->Detach()->To(target_dtype));
+              casted->set_requires_grad(arg->requires_grad());
+              arg = std::move(casted);
             }
           }
         }
       } else if constexpr (std::is_same_v<T, Tensor>) {
         DataType current_dtype = arg.Dtype();
-        if (is_floating_point(current_dtype)) {
+        if (is_floating_point(current_dtype) &&
+            arg.GetDevice().type() == device_type) {
           DataType target_dtype = get_target_dtype();
           if (current_dtype != target_dtype) {
-            arg = arg.To(target_dtype);
+            auto casted = arg.Detach()->To(target_dtype);
+            casted.set_requires_grad(arg.requires_grad());
+            arg = std::move(casted);
           }
         }
       }
@@ -192,7 +190,8 @@ class AutocastGuard {
  public:
   explicit AutocastGuard(const AutocastContext &context);
 
-  AutocastGuard(Device::DeviceType device_type, DataType autocast_dtype);
+  AutocastGuard(Device::DeviceType device_type, DataType autocast_dtype,
+                bool enabled = true);
 
   explicit AutocastGuard(Device::DeviceType device_type)
       : AutocastGuard(device_type, GetDefaultAutocastDtype(device_type)) {}

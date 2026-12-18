@@ -152,6 +152,28 @@ std::shared_ptr<Tensor> Max(const std::shared_ptr<Tensor> &input, int64_t dim,
 //   A tensor containing sigmoid applied element-wise to the input.
 std::shared_ptr<Tensor> Sigmoid(const std::shared_ptr<Tensor> &input);
 
+// Applies the rectified linear unit function element-wise.
+//
+// The ReLU function is defined as max(0, x).
+//
+// Args:
+//   input: The input tensor.
+//
+// Returns:
+//   A tensor with ReLU applied element-wise to the input.
+std::shared_ptr<Tensor> ReLU(const std::shared_ptr<Tensor> &input);
+
+// Applies the ReLU6 activation function element-wise.
+//
+// The ReLU6 function is defined as min(max(0, x), 6).
+//
+// Args:
+//   input: The input tensor.
+//
+// Returns:
+//   A tensor with ReLU6 applied element-wise to the input.
+std::shared_ptr<Tensor> ReLU6(const std::shared_ptr<Tensor> &input);
+
 // Applies the softmax function along the specified dimension.
 //
 // The softmax function maps input values to the range [0, 1] and ensures they

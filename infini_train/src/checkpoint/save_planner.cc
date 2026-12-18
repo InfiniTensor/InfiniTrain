@@ -34,21 +34,17 @@ ShardedStateDict BuildOptimizerShardedStateDict(
 
   ShardedStateDict result;
   for (const auto &[local_key, tensor] : optimizer_state) {
-    if (local_key == optimizers::kAdamStepKey) {
+    if (optimizers::IsOptimizerStepKey(local_key)) {
       auto info = MakeShardedTensor(local_key, tensor->Dtype(), tensor->Dims());
       info.local_key = local_key;
       result.tensors.emplace(local_key, std::move(info));
       continue;
     }
 
-    std::string_view state_prefix;
-    if (local_key.starts_with(optimizers::kAdamFirstMomentPrefix)) {
-      state_prefix = optimizers::kAdamFirstMomentPrefix;
-    } else if (local_key.starts_with(optimizers::kAdamSecondMomentPrefix)) {
-      state_prefix = optimizers::kAdamSecondMomentPrefix;
-    } else {
-      CHECK(false) << "Unsupported optimizer state key: " << local_key;
-    }
+    const std::string_view state_prefix =
+        optimizers::OptimizerParamStatePrefix(local_key);
+    CHECK(!state_prefix.empty())
+        << "Unsupported optimizer state key: " << local_key;
     const auto local_parameter_name = local_key.substr(state_prefix.size());
     std::string global_parameter_key;
     if (!optimizer_parameters.empty()) {
@@ -82,7 +78,7 @@ ShardedStateDict BuildOptimizerShardedStateDict(
 std::vector<WriteItem> SavePlanner::Plan(const ShardedStateDict &sd, int rank) {
   std::vector<WriteItem> items;
   for (auto &[key, info] : sd.tensors) {
-    bool is_optimizer = key.starts_with(optimizers::kAdamOptimizerPrefix);
+    const bool is_optimizer = optimizers::IsOptimizerStateKey(key);
     WriteItem item;
     item.key = key;
     item.filename =

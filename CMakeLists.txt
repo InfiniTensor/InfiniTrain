@@ -104,9 +104,31 @@ endif()
 
 if(USE_CUDA)
   add_compile_definitions(USE_CUDA=1)
+  # Detect user-provided CUDA architectures before enable_language(CUDA), which
+  # may otherwise populate CMAKE_CUDA_ARCHITECTURES with a compiler default.
+  set(_infini_train_cuda_arch_user_specified FALSE)
+  if((DEFINED CMAKE_CUDA_ARCHITECTURES AND NOT CMAKE_CUDA_ARCHITECTURES STREQUAL "")
+     OR (DEFINED ENV{CUDAARCHS} AND NOT "$ENV{CUDAARCHS}" STREQUAL ""))
+    set(_infini_train_cuda_arch_user_specified TRUE)
+  endif()
+
   enable_language(CUDA)
   find_package(CUDAToolkit REQUIRED)
   include_directories(${CUDAToolkit_INCLUDE_DIRS})
+
+  if(NOT _infini_train_cuda_arch_user_specified)
+    set(_infini_train_default_cuda_archs "75;80;90")
+    if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL "12.8")
+      list(APPEND _infini_train_default_cuda_archs "120")
+    endif()
+    # Persist the default in the cache so subsequent CMake reconfigures do not
+    # fall back to the compiler's auto-detected single architecture.
+    set(CMAKE_CUDA_ARCHITECTURES "${_infini_train_default_cuda_archs}"
+      CACHE STRING "CUDA architectures for InfiniTrain" FORCE)
+    unset(_infini_train_default_cuda_archs)
+  endif()
+  unset(_infini_train_cuda_arch_user_specified)
+  message(STATUS "InfiniTrain CUDA architectures: ${CMAKE_CUDA_ARCHITECTURES}")
 
   # CUDA compilation options
   set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} --expt-extended-lambda --expt-relaxed-constexpr")
@@ -115,7 +137,8 @@ if(USE_CUDA)
   file(GLOB_RECURSE CUDA_KERNELS ${PROJECT_SOURCE_DIR}/infini_train/src/*.cu)
 
   add_library(infini_train_cuda_kernels STATIC ${CUDA_KERNELS})
-  set_target_properties(infini_train_cuda_kernels PROPERTIES CUDA_ARCHITECTURES "75;80;90")
+  set_target_properties(infini_train_cuda_kernels PROPERTIES
+    CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
 
   target_link_libraries(infini_train_cuda_kernels
     PUBLIC
@@ -239,6 +262,23 @@ add_executable(mnist
   example/mnist/net.cc
 )
 link_infini_train_exe(mnist)
+
+add_executable(cifar10
+  example/cifar10/main.cc
+  example/cifar10/alignment.cc
+  example/cifar10/models.cc
+  example/cifar10/dataset.cc
+)
+link_infini_train_exe(cifar10)
+
+if(USE_CUDA)
+add_executable(cifar10_conv_bench
+  example/cifar10/bench_conv2d.cu
+)
+set_target_properties(cifar10_conv_bench PROPERTIES
+  CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
+link_infini_train_exe(cifar10_conv_bench)
+endif()
 
 add_executable(gpt2
   example/gpt2/main.cc

@@ -102,4 +102,66 @@ TEST_P(AutogradLinearBackwardTest, RawLinearSupportsBothWeightLayouts) {
                                std::vector<float>{0, 5});
 }
 
+TEST_P(AutogradLinearBackwardTest, LowPrecisionBackwardDtypesAndNoOverflow) {
+  // Verifies BackwardInput returns compute_dtype while BackwardWeight and
+  // BackwardBias output FP32 directly for FP16/BF16 inputs (preventing scaled
+  // FP16 grad overflow > 65504), and leaf low-precision weights still receive
+  // restored low-precision grads via Function::BackwardPartial.
+  const int64_t bs = 64;
+  const int64_t in_features = 4;
+  const int64_t out_features = 3;
+
+  auto x_fp32 = std::make_shared<Tensor>(std::vector<int64_t>{bs, in_features},
+                                         DataType::kFLOAT32, GetDevice());
+  x_fp32->Fill(1.0f);
+  auto w_fp32 =
+      std::make_shared<Tensor>(std::vector<int64_t>{out_features, in_features},
+                               DataType::kFLOAT32, GetDevice());
+  w_fp32->Fill(0.5f);
+  auto b_fp32 = std::make_shared<Tensor>(std::vector<int64_t>{out_features},
+                                         DataType::kFLOAT32, GetDevice());
+  b_fp32->Fill(0.0f);
+  auto dy_scaled_fp32 = std::make_shared<Tensor>(
+      std::vector<int64_t>{bs, out_features}, DataType::kFLOAT32, GetDevice());
+  dy_scaled_fp32->Fill(2048.0f);  // 64 * 2048 = 131072 > FP16 max 65504.
+
+  for (const DataType dtype : {DataType::kFLOAT16, DataType::kBFLOAT16}) {
+    auto x = std::make_shared<Tensor>(x_fp32->To(dtype));
+    auto w = std::make_shared<Tensor>(w_fp32->To(dtype));
+    auto dy_scaled = std::make_shared<Tensor>(dy_scaled_fp32->To(dtype));
+
+    auto dx = autograd::linear::BackwardInput(
+        w, dy_scaled, /*transpose=*/true, in_features, out_features, x->Dims());
+    auto dw = autograd::linear::BackwardWeight(x, dy_scaled, /*transpose=*/true,
+                                               in_features, out_features);
+    auto db = autograd::linear::BackwardBias(dy_scaled, out_features);
+
+    EXPECT_EQ(dx->Dtype(), dtype);
+    EXPECT_EQ(dw->Dtype(), DataType::kFLOAT32);
+    EXPECT_EQ(db->Dtype(), DataType::kFLOAT32);
+    test::ExpectTensorNear(dw, 131072.0f, 1.0f);
+    test::ExpectTensorNear(db, 131072.0f, 1.0f);
+
+    // Leaf low-precision parameters receive restored low-precision grads.
+    auto x_leaf = std::make_shared<Tensor>(x_fp32->To(dtype));
+    auto w_leaf = std::make_shared<Tensor>(w_fp32->To(dtype));
+    auto b_leaf = std::make_shared<Tensor>(b_fp32->To(dtype));
+    x_leaf->RequiresGrad();
+    w_leaf->RequiresGrad();
+    b_leaf->RequiresGrad();
+    auto y = std::make_shared<autograd::Linear>()->Apply(
+        {x_leaf, w_leaf, b_leaf})[0];
+    auto dy_unit = std::make_shared<Tensor>(
+        std::vector<int64_t>{bs, out_features}, dtype, GetDevice());
+    dy_unit->Fill(1.0f);
+    y->Backward(dy_unit);
+    ASSERT_NE(x_leaf->grad(), nullptr);
+    ASSERT_NE(w_leaf->grad(), nullptr);
+    ASSERT_NE(b_leaf->grad(), nullptr);
+    EXPECT_EQ(x_leaf->grad()->Dtype(), dtype);
+    EXPECT_EQ(w_leaf->grad()->Dtype(), dtype);
+    EXPECT_EQ(b_leaf->grad()->Dtype(), dtype);
+  }
+}
+
 INFINI_TRAIN_REGISTER_TEST(AutogradLinearBackwardTest);

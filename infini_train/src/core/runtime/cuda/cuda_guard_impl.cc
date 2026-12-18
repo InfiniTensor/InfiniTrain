@@ -1,6 +1,8 @@
 #include "infini_train/src/core/runtime/cuda/cuda_guard_impl.h"
 
 #include <array>
+#include <atomic>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -60,6 +62,14 @@ void CudaGuardImpl::InitSingleStream(Device device) {
   CUDA_CHECK(cudaGetDevice(&current_device));
   CUDA_CHECK(cudaSetDevice(device.index()));
 
+  // Retain freed blocks in the default pool across stream syncs to avoid
+  // per-step OS page unmap/remap overhead.
+  cudaMemPool_t pool;
+  CUDA_CHECK(cudaDeviceGetDefaultMemPool(&pool, device.index()));
+  cuuint64_t release_threshold = std::numeric_limits<cuuint64_t>::max();
+  CUDA_CHECK(cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold,
+                                     &release_threshold));
+
   cuda_streams[device.index()] = std::make_unique<CudaStream>();
   current_streams[device.index()] = cuda_streams[device.index()].get();
 
@@ -78,6 +88,10 @@ void CudaGuardImpl::InitSingleHandle(Device device) {
   for (const auto &pooled_handle : pooled_handles) {
     // A pool-only reference means no thread currently reserves this handle.
     if (pooled_handle.use_count() == 1) {
+      // shared_ptr::use_count() uses relaxed ordering; acquire synchronizes
+      // with the previous owner's release decrement before reusing mutable
+      // handle state (current_stream_, stream_workspaces_).
+      std::atomic_thread_fence(std::memory_order_acquire);
       handle = pooled_handle;
       return;
     }
@@ -274,8 +288,7 @@ BlasHandle *CudaGuardImpl::GetBlasHandle(Device device) const {
     InitSingleHandle(device);
   }
   auto *handle = cuda_blas_handles.at(device.index()).get();
-  CUBLAS_CHECK(cublasSetStream(handle->cublas_handle(),
-                               GetCudaStream(GetStream(device))));
+  handle->SetStream(GetCudaStream(GetStream(device)));
   return handle;
 }
 

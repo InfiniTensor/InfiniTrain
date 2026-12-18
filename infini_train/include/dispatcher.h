@@ -26,7 +26,10 @@ class KernelFunction {
   template <typename RetT, class... ArgsT>
   RetT Call(ArgsT... args) const {
 #ifdef PROFILE_MODE
-    const auto &ctx = GetProfileContext();
+    if (key_ != nullptr && !key_->second.empty()) {
+      SetProfileContext(key_->second, key_->first);
+    }
+    const auto ctx = GetProfileContext();
     Profiler::Instance().StartRecord(ctx.name, ctx.device);
 #endif
 
@@ -49,6 +52,12 @@ class KernelFunction {
   }
 
  private:
+  friend class Dispatcher;
+#ifdef PROFILE_MODE
+  // Non-owning pointer into Dispatcher::key_to_kernel_map_ (std::map keys are
+  // address-stable for the lifetime of the Dispatcher singleton).
+  const std::pair<Device::DeviceType, std::string> *key_ = nullptr;
+#endif
   void *func_ptr_ = nullptr;
 };
 
@@ -60,22 +69,24 @@ class Dispatcher {
 
   bool HasKernel(const KeyT &key) const;
 
-  const KernelFunction &GetKernel(KeyT key) const;
+  const KernelFunction &GetKernel(const KeyT &key) const;
 
   template <typename FuncT>
   void Register(const KeyT &key, FuncT &&kernel) {
     CHECK(!key_to_kernel_map_.contains(key))
         << "Kernel already registered: " << key.second
         << " on device: " << static_cast<int>(key.first);
-    key_to_kernel_map_.emplace(key, kernel);
+    auto [it, inserted] = key_to_kernel_map_.emplace(
+        key, KernelFunction(std::forward<FuncT>(kernel)));
+    CHECK(inserted);
+#ifdef PROFILE_MODE
+    it->second.key_ = &it->first;
+#endif
   }
 
   template <typename RetT, class... ArgsT>
-  RetT Call(KeyT key, ArgsT... args) const {
-    auto kernel = this->GetKernel(key);
-#ifdef PROFILE_MODE
-    SetProfileContext(key.second, key.first);
-#endif
+  RetT Call(const KeyT &key, ArgsT... args) const {
+    const auto &kernel = this->GetKernel(key);
     return kernel.Call<RetT>(std::forward<ArgsT>(args)...);
   }
 

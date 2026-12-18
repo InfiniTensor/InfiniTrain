@@ -259,11 +259,16 @@ std::vector<std::shared_ptr<Tensor>> Function::Apply(
       }
     }
 
-    if (!has_differentiable_output) {
-      next_functions_.clear();
-    } else {
+    next_functions_.clear();
+    input_dtypes_.clear();
+    if (has_differentiable_output) {
+      next_functions_.reserve(input_tensors.size());
+      input_dtypes_.reserve(input_tensors.size());
       for (int idx = 0; idx < input_tensors.size(); ++idx) {
         const auto &input_tensor = input_tensors[idx];
+        input_dtypes_.push_back(
+            input_tensor ? std::optional<DataType>(input_tensor->Dtype())
+                         : std::nullopt);
         if (!input_tensor) {
           next_functions_.emplace_back(nullptr, 0);
           continue;
@@ -336,6 +341,14 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
       autograd::NoGradGuard no_grad;
       // no_grad in autograd.Function.Backward()
       grad_inputs = Backward(grad_outputs_);
+      CHECK_EQ(grad_inputs.size(), input_dtypes_.size());
+      for (size_t idx = 0; idx < grad_inputs.size(); ++idx) {
+        if (grad_inputs[idx] && input_dtypes_[idx].has_value() &&
+            grad_inputs[idx]->Dtype() != *input_dtypes_[idx]) {
+          grad_inputs[idx] = std::make_shared<Tensor>(
+              grad_inputs[idx]->To(*input_dtypes_[idx]));
+        }
+      }
     }
 
     // Call backward post-hooks
@@ -382,6 +395,7 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
       }
     }
     next_functions_.clear();
+    input_dtypes_.clear();
   }
 }
 
