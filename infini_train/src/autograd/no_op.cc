@@ -1,5 +1,7 @@
 #include "infini_train/include/autograd/no_op.h"
 
+#include <memory>
+
 #include "glog/logging.h"
 
 #include "infini_train/include/device.h"
