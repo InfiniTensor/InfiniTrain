@@ -295,7 +295,117 @@ TEST_P(TensorStrideOpsTest, GradientFlowsThroughTransposedView) {
   test::ExpectTensorFloatEqual(base->grad(), 2.0f);
 }
 
-TEST_P(TensorStrideOpsTest, FeedbackRecordsMaterializedInput) {
+TEST_P(TensorStrideOpsTest, ElementwiseBinaryBackwardOnTransposedViews) {
+  auto a_base = MakeRange({2, 3}, 1.0f, GetDevice());
+  a_base->RequiresGrad();
+  auto b_base = MakeRange({2, 3}, 4.0f, GetDevice());
+  b_base->RequiresGrad();
+  auto a = a_base->Transpose(0, 1);
+  auto b = b_base->Transpose(0, 1);
+  ASSERT_FALSE(a->IsContiguous());
+  ASSERT_FALSE(b->IsContiguous());
+
+  auto out = a->Mul(b);
+  // A strided gradient flows back into the stride-aware kernel as well.
+  auto grad_base = MakeRange({2, 3}, 0.0f, GetDevice());
+  auto grad = grad_base->Transpose(0, 1);
+  ASSERT_FALSE(grad->IsContiguous());
+  out->Backward(grad);
+
+  // a = [[1,4],[2,5],[3,6]], b = [[4,7],[5,8],[6,9]].
+  test::ExpectTensorFloatEqual(out, {4.0f, 28.0f, 10.0f, 40.0f, 18.0f, 54.0f});
+
+  // grad = [[0,3],[1,4],[2,5]]; dL/da = grad * b, dL/db = grad * a.
+  ASSERT_NE(a_base->grad(), nullptr);
+  ASSERT_NE(b_base->grad(), nullptr);
+  test::ExpectTensorNear(a_base->grad(),
+                         {0.0f, 5.0f, 12.0f, 21.0f, 32.0f, 45.0f}, 1e-5f);
+  test::ExpectTensorNear(b_base->grad(),
+                         {0.0f, 2.0f, 6.0f, 12.0f, 20.0f, 30.0f}, 1e-5f);
+}
+
+TEST_P(TensorStrideOpsTest, ElementwiseBinaryBroadcastOnStridedOperand) {
+  // a = [[0,1,2,3],[4,5,6,7]], b = [[10,12,14,16]] viewed through a step-2
+  // slice, so b broadcasts along rows through its own strided layout.
+  auto a = MakeRange({2, 4}, 0.0f, GetDevice());
+  auto b = MakeRange({1, 8}, 10.0f, GetDevice())->Slice(1, 0, 7, 2);
+  ASSERT_FALSE(b->IsContiguous());
+  ASSERT_EQ(b->Dims(), (std::vector<int64_t>{1, 4}));
+
+  auto out = a->Add(b);
+
+  test::ExpectTensorFloatEqual(
+      out, {10.0f, 13.0f, 16.0f, 19.0f, 14.0f, 17.0f, 20.0f, 23.0f});
+}
+
+TEST_P(TensorStrideOpsTest,
+       ElementwiseBinaryBackwardAccumulatesThroughBroadcastViews) {
+  auto a_base = MakeRange({2, 4}, 0.0f, GetDevice());
+  a_base->RequiresGrad();
+  auto b_base = MakeRange({1, 8}, 10.0f, GetDevice());
+  b_base->RequiresGrad();
+  auto b = b_base->Slice(1, 0, 7, 2);
+  ASSERT_FALSE(b->IsContiguous());
+
+  auto out = a_base->Mul(b);
+  auto grad = std::make_shared<Tensor>(std::vector<int64_t>{2, 4},
+                                       DataType::kFLOAT32, GetDevice());
+  grad->Fill(1.0f);
+  out->Backward(grad);
+
+  ASSERT_NE(a_base->grad(), nullptr);
+  ASSERT_NE(b_base->grad(), nullptr);
+  // dL/da broadcasts b along rows; dL/db sums a along rows and scatters the
+  // result into the stride-2 slice positions.
+  test::ExpectTensorNear(
+      a_base->grad(), {10.0f, 12.0f, 14.0f, 16.0f, 10.0f, 12.0f, 14.0f, 16.0f},
+      1e-5f);
+  test::ExpectTensorNear(
+      b_base->grad(), {4.0f, 0.0f, 6.0f, 0.0f, 8.0f, 0.0f, 10.0f, 0.0f}, 1e-5f);
+}
+
+TEST_P(TensorStrideOpsTest, SqueezeOnStridedViewIsZeroCopyAndDifferentiable) {
+  auto base = MakeRange({2, 4, 1}, 0.0f, GetDevice());
+  base->RequiresGrad();
+  auto view = base->Transpose(0, 1);  // dims {4, 2, 1}, strides {1, 4, 1}
+  ASSERT_FALSE(view->IsContiguous());
+  ASSERT_EQ(view->Dims(), (std::vector<int64_t>{4, 2, 1}));
+
+  auto squeezed = view->Squeeze(2);
+  EXPECT_EQ(squeezed->Dims(), (std::vector<int64_t>{4, 2}));
+  EXPECT_FALSE(squeezed->IsContiguous());
+  test::ExpectTensorFloatEqual(
+      squeezed, {0.0f, 4.0f, 1.0f, 5.0f, 2.0f, 6.0f, 3.0f, 7.0f});
+
+  auto grad = std::make_shared<Tensor>(std::vector<int64_t>{4, 2},
+                                       DataType::kFLOAT32, GetDevice());
+  grad->Fill(1.0f);
+  squeezed->Backward(grad);
+  ASSERT_NE(base->grad(), nullptr);
+  test::ExpectTensorFloatEqual(base->grad(), 1.0f);
+}
+
+TEST_P(TensorStrideOpsTest, RepeatInterleaveOnTransposedViewMatchesDense) {
+  auto base = MakeRange({2, 3}, 0.0f, GetDevice());
+  base->RequiresGrad();
+  auto view = base->Transpose(0, 1);  // dims {3, 2}
+  ASSERT_FALSE(view->IsContiguous());
+
+  auto out = view->RepeatInterleave(2, 0);
+  EXPECT_EQ(out->Dims(), (std::vector<int64_t>{6, 2}));
+  EXPECT_TRUE(out->IsContiguous());
+  test::ExpectTensorFloatEqual(out, {0.0f, 3.0f, 0.0f, 3.0f, 1.0f, 4.0f, 1.0f,
+                                     4.0f, 2.0f, 5.0f, 2.0f, 5.0f});
+
+  auto grad = std::make_shared<Tensor>(std::vector<int64_t>{6, 2},
+                                       DataType::kFLOAT32, GetDevice());
+  grad->Fill(1.0f);
+  out->Backward(grad);
+  ASSERT_NE(base->grad(), nullptr);
+  test::ExpectTensorFloatEqual(base->grad(), 2.0f);
+}
+
+TEST_P(TensorStrideOpsTest, ElementwiseStrideAwareDoesNotMaterialize) {
   auto &feedback = utils::StrideFeedback::Instance();
   feedback.set_enabled(true);
   feedback.Clear();
@@ -305,22 +415,51 @@ TEST_P(TensorStrideOpsTest, FeedbackRecordsMaterializedInput) {
   auto out = view->Neg();
 
   const auto records = feedback.records();
+  feedback.Clear();
+  feedback.set_enabled(false);
+
+  bool materialized = false;
+  for (const auto &record : records) {
+    if (record.op_name == "NegFunction" &&
+        record.handling == utils::StrideHandling::kMaterialized) {
+      materialized = true;
+    }
+  }
+  EXPECT_FALSE(materialized);
+  test::ExpectTensorFloatEqual(out, {0.0f, -3.0f, -1.0f, -4.0f, -2.0f, -5.0f});
+}
+
+TEST_P(TensorStrideOpsTest, FeedbackRecordsMaterializedInput) {
+  auto &feedback = utils::StrideFeedback::Instance();
+  feedback.set_enabled(true);
+  feedback.Clear();
+
+  // LayerNorm still materializes its input, unlike the stride-aware
+  // elementwise kernels.
+  auto base = MakeRange({2, 3, 2}, 0.0f, GetDevice());
+  auto view = base->Transpose(1, 2);
+  auto weight = MakeRange({3}, 1.0f, GetDevice());
+  auto bias = MakeRange({3}, 0.0f, GetDevice());
+  auto fn = std::make_shared<autograd::LayerNorm>(1e-5f);
+  auto out = fn->Apply({view, weight, bias})[0];
+
+  const auto records = feedback.records();
   const std::string summary = feedback.Summary();
   feedback.Clear();
   feedback.set_enabled(false);
 
   bool found = false;
   for (const auto &record : records) {
-    if (record.op_name == "NegFunction" &&
+    if (record.op_name == "LayerNormFunction" &&
         record.handling == utils::StrideHandling::kMaterialized) {
       found = true;
-      EXPECT_EQ(record.dims, (std::vector<int64_t>{3, 2}));
-      EXPECT_EQ(record.strides, (std::vector<int64_t>{1, 3}));
+      EXPECT_EQ(record.dims, (std::vector<int64_t>{2, 2, 3}));
+      EXPECT_EQ(record.strides, (std::vector<int64_t>{6, 1, 2}));
       EXPECT_FALSE(record.reason.empty());
     }
   }
   EXPECT_TRUE(found);
-  EXPECT_NE(summary.find("NegFunction"), std::string::npos);
+  EXPECT_NE(summary.find("LayerNormFunction"), std::string::npos);
   EXPECT_TRUE(out->IsContiguous());
 }
 
