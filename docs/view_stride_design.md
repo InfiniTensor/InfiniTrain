@@ -92,10 +92,10 @@ Storage (TensorBuffer)          Tensor (布局元数据)
 | Cast | `To(DataType)` 先物化 | 已完成 |
 | Fill | kernel 内按 strides 逐元素写入 | 已完成（CPU + CUDA） |
 | LayerNorm / RMSNorm | 兜底物化 | 已完成 |
-| Linear | Eigen Map + 动态 row/col stride | CPU 已完成；CUDA 仍走物化 |
-| Matmul / BMM | 按 operand strides 寻址（含 batch offset） | CPU 已完成；CUDA 仍走物化 |
+| Linear | Eigen Map + 动态 row/col stride（CPU）；转置标记 + Leading Dimension（CUDA） | 已完成，CUDA 仅编译验证 |
+| Matmul / BMM | 按 operand strides 寻址（CPU）；转置标记 + Batch Stride（CUDA） | 已完成，CUDA 仅编译验证 |
 
-CUDA 侧 `Linear / Matmul` 的 cuBLAS「转置标记 + Leading Dimension + Batch Stride」复用尚未实现：参数选择无法在无 GPU 的环境下验证，贸然改动会引入静默错误，因此保留物化兜底。
+CUDA 侧的布局复用由 `infini_train/include/common/gemm_layout.h` 统一推导：把张量最后两维（Linear 则是全部前导维）描述成 cuBLAS 需要的列主序矩阵，得到转置标记、`lda/ldb` 与 batch stride；两种 stride 都不为 1、广播 stride 为 0 等无法表达的布局仍会先物化。参数推导逻辑由 CPU 上的 **cuBLAS 语义仿真测试**（`tests/tensor/test_gemm_layout.cc`）验证，因此即使没有 GPU 也能排除转置标记 / leading dimension 推导错误。
 
 ### 1.7 Feedback 机制
 
@@ -165,6 +165,7 @@ bool LegacyStrideMode();               // 回退到原实现
 | --- | --- | --- |
 | `tests/tensor/test_tensor_stride.cc` | 20 | strides 取值、连续性判断、共享 Storage、转置布局、物化正确性、Transpose / Slice / Narrow / Permute / Expand / Chunk / Split / Reshape 视图语义 |
 | `tests/tensor/test_tensor_stride_ops.cc` | 18 | 核心算子非连续输入：elementwise unary/binary/scalar、cast、fill（别名写）、LayerNorm、RMSNorm、Linear、Matmul、归约、梯度回传、Feedback 注册表 |
+| `tests/tensor/test_gemm_layout.cc` | 10 | CUDA GEMM 布局推导：转置标记、leading dimension、batch stride、无法表达的布局，以及按推导参数仿真的 cuBLAS 结果与逻辑结果对拍 |
 
 ### 3.2 统一验证
 
@@ -226,7 +227,7 @@ bool LegacyStrideMode();               // 回退到原实现
 - CPU `Fill` 按 strides 逐元素写入，只覆盖视图元素，不破坏共享 Storage 的其余部分
 - CPU `Linear` 用带动态 row/col stride 的 Eigen Map 直接读取视图（前导维不是稠密块时才物化）
 - CPU `Matmul` 全部按 operand strides 寻址（含 batch offset），支持转置 / 切片 / 广播视图
-- `autograd::Linear` / `autograd::Matmul` 声明 `AllowsNonContiguousInputs()`；非 CPU 后端仍收到稠密张量，CUDA 行为不变
+- `autograd::Linear` / `autograd::Matmul` 声明 `AllowsNonContiguousInputs()`，CPU 与 CUDA kernel 都直接消费视图（无法表达的布局由 kernel 内部物化）
 
 **阶段五：Feedback 机制**
 
@@ -235,7 +236,7 @@ bool LegacyStrideMode();               // 回退到原实现
 
 **测试与验证结果**
 
-- CPU-only 构建（`USE_CUDA=OFF -DUSE_NCCL=OFF -DUSE_OMP=ON -DBUILD_TEST=ON`）：`ctest` **348 / 348 全部通过**
+- CPU-only 构建（`USE_CUDA=OFF -DUSE_NCCL=OFF -DUSE_OMP=ON -DBUILD_TEST=ON`）：`ctest` **358 / 358 全部通过**
 - `INFINI_TRAIN_STRIDE_MODE=legacy` 下仅两个视图语义测试套件失败（它们断言零拷贝），其余全部通过，说明回退路径与原实现行为一致
 - 改动文件均已按仓库要求跑过 clang-format 16
 - 本地 clang-tidy（`readability-identifier-naming`）对新增/改动文件无告警；仓库自定义 clang-tidy 插件需要 LLVM 18，本地未构建，新头文件未在头文件内定义成员函数
@@ -244,12 +245,13 @@ bool LegacyStrideMode();               // 回退到原实现
 
 - `kernels/cuda/no_op.cu`：按 strides 收集为连续张量的字节拷贝 kernel
 - `kernels/cuda/fill.cu`：按 strides 写入的填充 kernel
+- `kernels/cuda/linear.cu` / `matmul.cu`：按 `common/gemm_layout.h` 推导的转置标记、leading dimension 与 batch stride 直接消费视图，无法表达的布局才物化；`sgemv` 快路径只在两个操作数都稠密时启用
 
-两个翻译单元用 nvcc 12.4（host g++-13，sm_75/80/90）单独编译通过；**没有 GPU，未做运行验证**。
+四个翻译单元用 nvcc 12.4（host g++-13，sm_75/80/90）单独编译通过；布局推导由 CPU 侧的 cuBLAS 语义仿真测试覆盖，但 **CUDA kernel 本身没有 GPU，未做运行验证**。
 
 ### 未覆盖范围
 
-- CUDA 侧 `Linear / Matmul` 的 cuBLAS 转置标记 + Leading Dimension + Batch Stride 复用（需 GPU 验证参数选择）
+- 上述 CUDA 改动在真实 GPU 上的运行验证（算力到账后的第一优先级）
 - `scripts/run_models_and_profile.bash` 统一验证与 Llama-3.2-1B BF16 性能数据（依赖算力平台）
 - `as_strided`、跨设备视图
 - 性能对比表（kernel 调用次数、显存峰值、每步耗时）
