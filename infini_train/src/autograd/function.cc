@@ -14,6 +14,7 @@
 #include "infini_train/include/tensor.h"
 #include "infini_train/include/utils/precision_check_config.h"
 #include "infini_train/include/utils/precision_checker.h"
+#include "infini_train/include/utils/stride_feedback.h"
 
 namespace infini_train::autograd {
 
@@ -218,6 +219,8 @@ std::vector<std::shared_ptr<Tensor>> Function::Apply(
     if (!AllowsNonContiguousInputs()) {
       for (auto &tensor : forward_inputs) {
         if (tensor && !tensor->IsContiguous()) {
+          utils::RecordMaterialized(type_, *tensor,
+                                    "forward kernel assumes a dense layout");
           tensor = tensor->ContiguousCopy();
         }
       }
@@ -349,6 +352,8 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
       if (!AllowsNonContiguousInputs()) {
         for (auto &grad : grad_outputs) {
           if (grad && !grad->IsContiguous()) {
+            utils::RecordMaterialized(type_, *grad,
+                                      "backward kernel assumes a dense layout");
             grad = grad->ContiguousCopy();
           }
         }

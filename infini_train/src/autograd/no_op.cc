@@ -5,12 +5,19 @@
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
+#include "infini_train/include/utils/stride_feedback.h"
 
 namespace infini_train::autograd {
 std::vector<std::shared_ptr<Tensor>> NoOp::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
   const auto &input = input_tensors[0];
+
+  if (input->IsContiguous()) {
+    utils::RecordZeroCopyView(kType, *input);
+  } else {
+    utils::RecordMaterialized(kType, *input, "gathered into a dense tensor");
+  }
 
   auto device = input->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(

@@ -1,0 +1,260 @@
+#include <cstdint>
+#include <memory>
+#include <numeric>
+#include <string>
+#include <vector>
+
+#include "gtest/gtest.h"
+
+#include "infini_train/include/autograd/linear.h"
+#include "infini_train/include/autograd/normalization.h"
+#include "infini_train/include/datatype.h"
+#include "infini_train/include/device.h"
+#include "infini_train/include/nn/modules/normalization.h"
+#include "infini_train/include/tensor.h"
+#include "infini_train/include/utils/stride_feedback.h"
+
+#include "tests/common/test_utils.h"
+
+using namespace infini_train;
+
+class TensorStrideOpsTest : public infini_train::test::InfiniTrainTest {};
+
+namespace {
+std::shared_ptr<Tensor> MakeRange(const std::vector<int64_t> &dims, float start,
+                                  Device device) {
+  int64_t num_elements = 1;
+  for (const auto dim : dims) {
+    num_elements *= dim;
+  }
+  std::vector<float> values(num_elements);
+  std::iota(values.begin(), values.end(), start);
+  return std::make_shared<Tensor>(values.data(), dims, DataType::kFLOAT32,
+                                  device);
+}
+
+std::vector<float> FlatValues(const std::shared_ptr<Tensor> &tensor) {
+  auto cpu_tensor = tensor->To(Device());
+  const float *data = static_cast<const float *>(cpu_tensor.DataPtr());
+  return std::vector<float>(data, data + cpu_tensor.NumElements());
+}
+}  // namespace
+
+TEST_P(TensorStrideOpsTest, ElementwiseUnaryOnTransposedView) {
+  auto base = MakeRange({2, 3}, 0.0f, GetDevice());
+  auto view = base->Transpose(0, 1);
+  ASSERT_FALSE(view->IsContiguous());
+
+  auto out = view->Neg();
+
+  EXPECT_TRUE(out->IsContiguous());
+  EXPECT_EQ(out->Dims(), (std::vector<int64_t>{3, 2}));
+  test::ExpectTensorFloatEqual(out, {0.0f, -3.0f, -1.0f, -4.0f, -2.0f, -5.0f});
+}
+
+TEST_P(TensorStrideOpsTest, ElementwiseBinaryOnTransposedViews) {
+  auto a = MakeRange({2, 3}, 0.0f, GetDevice())->Transpose(0, 1);
+  auto b = MakeRange({2, 3}, 10.0f, GetDevice())->Transpose(0, 1);
+  ASSERT_FALSE(a->IsContiguous());
+  ASSERT_FALSE(b->IsContiguous());
+
+  auto out = a->Add(b);
+
+  EXPECT_EQ(out->Dims(), (std::vector<int64_t>{3, 2}));
+  test::ExpectTensorFloatEqual(out, {10.0f, 16.0f, 12.0f, 18.0f, 14.0f, 20.0f});
+}
+
+TEST_P(TensorStrideOpsTest, ElementwiseScalarOnSlicedView) {
+  auto base = MakeRange({4, 4}, 0.0f, GetDevice());
+  auto view = base->Slice(1, 1, 3);
+  ASSERT_FALSE(view->IsContiguous());
+
+  auto out = view->Add(100.0f);
+
+  EXPECT_EQ(out->Dims(), (std::vector<int64_t>{4, 2}));
+  test::ExpectTensorFloatEqual(
+      out, {101.0f, 102.0f, 105.0f, 106.0f, 109.0f, 110.0f, 113.0f, 114.0f});
+}
+
+TEST_P(TensorStrideOpsTest, CastOnTransposedView) {
+  auto base = MakeRange({2, 3}, 0.0f, GetDevice());
+  auto view = base->Transpose(0, 1);
+  ASSERT_FALSE(view->IsContiguous());
+
+  // To() needs a shared owner, so the by-value results are wrapped again.
+  auto casted = std::make_shared<Tensor>(view->To(DataType::kBFLOAT16));
+  EXPECT_EQ(casted->Dtype(), DataType::kBFLOAT16);
+
+  auto back = std::make_shared<Tensor>(casted->To(DataType::kFLOAT32));
+  test::ExpectTensorFloatEqual(back, {0.0f, 3.0f, 1.0f, 4.0f, 2.0f, 5.0f});
+}
+
+TEST_P(TensorStrideOpsTest, FillOnNarrowViewOnlyTouchesViewElements) {
+  auto base = std::make_shared<Tensor>(std::vector<int64_t>{3, 4},
+                                       DataType::kFLOAT32, GetDevice());
+  base->Fill(0.0f);
+
+  auto view = base->Narrow(1, 1, 2);
+  ASSERT_FALSE(view->IsContiguous());
+  view->Fill(7.0f);
+
+  test::ExpectTensorFloatEqual(base, {0.0f, 7.0f, 7.0f, 0.0f, 0.0f, 7.0f, 7.0f,
+                                      0.0f, 0.0f, 7.0f, 7.0f, 0.0f});
+  test::ExpectTensorFloatEqual(view->Contiguous(),
+                               {7.0f, 7.0f, 7.0f, 7.0f, 7.0f, 7.0f});
+}
+
+TEST_P(TensorStrideOpsTest, FillOnTransposedViewCoversWholeStorage) {
+  auto base = MakeRange({2, 3}, 0.0f, GetDevice());
+  auto view = base->Transpose(0, 1);
+  ASSERT_FALSE(view->IsContiguous());
+
+  view->Fill(9.0f);
+
+  test::ExpectTensorFloatEqual(base, 9.0f);
+}
+
+TEST_P(TensorStrideOpsTest, LayerNormOnTransposedViewMatchesDense) {
+  // LayerNorm only accepts [bs, seq, embed] inputs.
+  auto base = MakeRange({2, 3, 2}, 0.0f, GetDevice());
+  auto view = base->Transpose(1, 2);
+  ASSERT_FALSE(view->IsContiguous());
+  ASSERT_EQ(view->Dims(), (std::vector<int64_t>{2, 2, 3}));
+
+  auto weight = std::make_shared<Tensor>(std::vector<int64_t>{3},
+                                         DataType::kFLOAT32, GetDevice());
+  weight->Fill(1.0f);
+  auto bias = std::make_shared<Tensor>(std::vector<int64_t>{3},
+                                       DataType::kFLOAT32, GetDevice());
+  bias->Fill(0.0f);
+
+  auto fn = std::make_shared<autograd::LayerNorm>(1e-5f);
+  auto strided = fn->Apply({view, weight, bias})[0];
+  auto dense = fn->Apply({view->Contiguous(), weight, bias})[0];
+
+  EXPECT_EQ(strided->Dims(), dense->Dims());
+  test::ExpectTensorNear(strided, FlatValues(dense), 1e-6f);
+}
+
+TEST_P(TensorStrideOpsTest, RMSNormOnTransposedViewMatchesDense) {
+  auto base = MakeRange({2, 3}, 1.0f, GetDevice());
+  auto view = base->Transpose(0, 1);
+  ASSERT_FALSE(view->IsContiguous());
+
+  nn::RMSNorm norm(2, 1e-6f, GetDevice());
+  auto strided = norm.Forward({view})[0];
+  auto dense = norm.Forward({view->Contiguous()})[0];
+
+  EXPECT_EQ(strided->Dims(), dense->Dims());
+  test::ExpectTensorNear(strided, FlatValues(dense), 1e-6f);
+}
+
+TEST_P(TensorStrideOpsTest, LinearOnTransposedInputMatchesDense) {
+  auto base = MakeRange({3, 4}, 0.0f, GetDevice());
+  auto view = base->Transpose(0, 1);
+  ASSERT_FALSE(view->IsContiguous());
+
+  auto weight = MakeRange({2, 3}, 1.0f, GetDevice());
+  auto fn = std::make_shared<autograd::Linear>();
+  auto strided = fn->Apply({view, weight})[0];
+  auto dense = fn->Apply({view->Contiguous(), weight})[0];
+
+  EXPECT_EQ(strided->Dims(), (std::vector<int64_t>{4, 2}));
+  test::ExpectTensorNear(strided, FlatValues(dense), 1e-5f);
+}
+
+TEST_P(TensorStrideOpsTest, MatmulOnTransposedInputsMatchesDense) {
+  auto a = MakeRange({3, 2}, 0.0f, GetDevice())->Transpose(0, 1);
+  auto b = MakeRange({4, 3}, 1.0f, GetDevice())->Transpose(0, 1);
+  ASSERT_FALSE(a->IsContiguous());
+  ASSERT_FALSE(b->IsContiguous());
+
+  auto strided = a->Matmul(b);
+  auto dense = a->Contiguous()->Matmul(b->Contiguous());
+
+  EXPECT_EQ(strided->Dims(), (std::vector<int64_t>{2, 4}));
+  test::ExpectTensorNear(strided, FlatValues(dense), 1e-5f);
+}
+
+TEST_P(TensorStrideOpsTest, ReductionOnTransposedView) {
+  auto base = MakeRange({2, 3}, 0.0f, GetDevice());
+  auto view = base->Transpose(0, 1);
+  ASSERT_FALSE(view->IsContiguous());
+
+  // Logical view is [[0, 3], [1, 4], [2, 5]].
+  auto sums = view->Sum(0, false);
+  test::ExpectTensorFloatEqual(sums, {3.0f, 12.0f});
+}
+
+TEST_P(TensorStrideOpsTest, GradientFlowsThroughTransposedView) {
+  auto base = MakeRange({2, 3}, 1.0f, GetDevice());
+  base->RequiresGrad();
+
+  auto view = base->Transpose(0, 1);
+  auto out = view->Mul(2.0f);
+
+  auto grad = std::make_shared<Tensor>(std::vector<int64_t>{3, 2},
+                                       DataType::kFLOAT32, GetDevice());
+  grad->Fill(1.0f);
+  out->Backward(grad);
+
+  ASSERT_NE(base->grad(), nullptr);
+  EXPECT_EQ(base->grad()->Dims(), (std::vector<int64_t>{2, 3}));
+  test::ExpectTensorFloatEqual(base->grad(), 2.0f);
+}
+
+TEST_P(TensorStrideOpsTest, FeedbackRecordsMaterializedInput) {
+  auto &feedback = utils::StrideFeedback::Instance();
+  feedback.set_enabled(true);
+  feedback.Clear();
+
+  auto base = MakeRange({2, 3}, 0.0f, GetDevice());
+  auto view = base->Transpose(0, 1);
+  auto out = view->Neg();
+
+  const auto records = feedback.records();
+  const std::string summary = feedback.Summary();
+  feedback.Clear();
+  feedback.set_enabled(false);
+
+  bool found = false;
+  for (const auto &record : records) {
+    if (record.op_name == "NegFunction" &&
+        record.handling == utils::StrideHandling::kMaterialized) {
+      found = true;
+      EXPECT_EQ(record.dims, (std::vector<int64_t>{3, 2}));
+      EXPECT_EQ(record.strides, (std::vector<int64_t>{1, 3}));
+      EXPECT_FALSE(record.reason.empty());
+    }
+  }
+  EXPECT_TRUE(found);
+  EXPECT_NE(summary.find("NegFunction"), std::string::npos);
+  EXPECT_TRUE(out->IsContiguous());
+}
+
+TEST_P(TensorStrideOpsTest, FeedbackSinkReceivesZeroCopyView) {
+  auto &feedback = utils::StrideFeedback::Instance();
+  feedback.Clear();
+
+  std::vector<utils::StrideRecord> captured;
+  feedback.RegisterSink([&captured](const utils::StrideRecord &record) {
+    captured.push_back(record);
+  });
+
+  auto base = MakeRange({2, 3}, 0.0f, GetDevice());
+  auto view = base->Transpose(0, 1);
+
+  feedback.ClearSinks();
+
+  bool found = false;
+  for (const auto &record : captured) {
+    if (record.op_name == "TransposeFunction" &&
+        record.handling == utils::StrideHandling::kZeroCopyView) {
+      found = true;
+    }
+  }
+  EXPECT_TRUE(found);
+  EXPECT_FALSE(view->IsContiguous());
+}
+
+INFINI_TRAIN_REGISTER_TEST(TensorStrideOpsTest);

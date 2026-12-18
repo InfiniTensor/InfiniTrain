@@ -8,6 +8,7 @@
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
+#include "infini_train/include/utils/stride_feedback.h"
 
 namespace infini_train::autograd {
 namespace {
@@ -69,13 +70,38 @@ std::vector<std::shared_ptr<Tensor>> Triu::Backward(
 std::vector<std::shared_ptr<Tensor>> Transpose::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
-  return {MakeTransposedView(input_tensors[0], dim0_, dim1_)};
+  const auto &input = input_tensors[0];
+
+  if (utils::LegacyStrideMode()) {
+    // Original implementation: move the data through the transpose kernel.
+    utils::RecordMaterialized(kType, *input, "INFINI_TRAIN_STRIDE_MODE=legacy");
+    auto dense = input->IsContiguous() ? input : input->ContiguousCopy();
+    auto device = input->GetDevice().type();
+    return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+        {device, "TransposeForward"}, dense, dim0_, dim1_)};
+  }
+
+  utils::RecordZeroCopyView(kType, *input);
+  return {MakeTransposedView(input, dim0_, dim1_)};
 }
 
 std::vector<std::shared_ptr<Tensor>> Transpose::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
   CHECK_EQ(grad_outputs.size(), 1);
-  return {MakeTransposedView(grad_outputs[0], dim0_, dim1_)};
+  const auto &grad_output = grad_outputs[0];
+
+  if (utils::LegacyStrideMode()) {
+    utils::RecordMaterialized(kType, *grad_output,
+                              "INFINI_TRAIN_STRIDE_MODE=legacy");
+    auto dense = grad_output->IsContiguous() ? grad_output
+                                             : grad_output->ContiguousCopy();
+    auto device = grad_output->GetDevice().type();
+    return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+        {device, "TransposeBackward"}, dense, dim0_, dim1_)};
+  }
+
+  utils::RecordZeroCopyView(kType, *grad_output);
+  return {MakeTransposedView(grad_output, dim0_, dim1_)};
 }
 
 std::vector<std::shared_ptr<Tensor>> Mask::Forward(
@@ -223,6 +249,17 @@ std::vector<std::shared_ptr<Tensor>> Slice::Forward(
     offset_elements += starts_[i] * strides[i];
   }
 
+  if (utils::LegacyStrideMode()) {
+    // Original implementation: move the selected elements through the slice
+    // kernel.
+    utils::RecordMaterialized(kType, *input, "INFINI_TRAIN_STRIDE_MODE=legacy");
+    auto dense = input->IsContiguous() ? input : input->ContiguousCopy();
+    auto device = input->GetDevice().type();
+    return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+        {device, "SliceForward"}, dense, starts_, ends_, steps_)};
+  }
+
+  utils::RecordZeroCopyView(kType, *input);
   const size_t offset_bytes =
       static_cast<size_t>(offset_elements) * kDataTypeToSize.at(input->Dtype());
   return {
@@ -271,7 +308,14 @@ std::vector<std::shared_ptr<Tensor>> Permute::Forward(
     out_dims[i] = dims[src];
     out_strides[i] = strides[src];
   }
-  return {std::make_shared<Tensor>(*input, 0, out_dims, out_strides)};
+  auto view = std::make_shared<Tensor>(*input, 0, out_dims, out_strides);
+
+  if (utils::LegacyStrideMode()) {
+    utils::RecordMaterialized(kType, *input, "INFINI_TRAIN_STRIDE_MODE=legacy");
+    return {view->ContiguousCopy()};
+  }
+  utils::RecordZeroCopyView(kType, *input);
+  return {view};
 }
 
 std::vector<std::shared_ptr<Tensor>> Permute::Backward(
@@ -294,7 +338,14 @@ std::vector<std::shared_ptr<Tensor>> Permute::Backward(
     out_dims[i] = dims[inverse[i]];
     out_strides[i] = strides[inverse[i]];
   }
-  return {std::make_shared<Tensor>(*grad, 0, out_dims, out_strides)};
+  auto view = std::make_shared<Tensor>(*grad, 0, out_dims, out_strides);
+
+  if (utils::LegacyStrideMode()) {
+    utils::RecordMaterialized(kType, *grad, "INFINI_TRAIN_STRIDE_MODE=legacy");
+    return {view->ContiguousCopy()};
+  }
+  utils::RecordZeroCopyView(kType, *grad);
+  return {view};
 }
 
 std::vector<std::shared_ptr<Tensor>> Expand::Forward(
@@ -316,7 +367,14 @@ std::vector<std::shared_ptr<Tensor>> Expand::Forward(
         << out_dim;
     out_strides[i + extra] = in_dim == 1 ? 0 : strides[i];
   }
-  return {std::make_shared<Tensor>(*input, 0, out_dims, out_strides)};
+  auto view = std::make_shared<Tensor>(*input, 0, out_dims, out_strides);
+
+  if (utils::LegacyStrideMode()) {
+    utils::RecordMaterialized(kType, *input, "INFINI_TRAIN_STRIDE_MODE=legacy");
+    return {view->ContiguousCopy()};
+  }
+  utils::RecordZeroCopyView(kType, *input);
+  return {view};
 }
 
 void Expand::SetupContext(
