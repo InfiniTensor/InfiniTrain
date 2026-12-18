@@ -112,6 +112,10 @@ class Function : public std::enable_shared_from_this<Function> {
   // layout metadata override this to keep their inputs untouched.
   virtual bool AllowsNonContiguousInputs() const { return false; }
 
+  // True for functions that only rewrite layout metadata and never read the
+  // data, so strided inputs stay views on every backend.
+  virtual bool IsLayoutOnlyView() const { return false; }
+
   std::vector<std::shared_ptr<Tensor>> Apply(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors);
   virtual void BackwardPartial(std::shared_ptr<Tensor> grad_output, int idx);

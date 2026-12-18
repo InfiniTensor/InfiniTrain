@@ -4,6 +4,7 @@
 #include <map>
 #include <mutex>
 #include <sstream>
+#include <tuple>
 #include <utility>
 
 #include "infini_train/include/tensor.h"
@@ -93,6 +94,51 @@ std::string StrideFeedback::Summary() const {
   for (const auto &[op_name, entry] : counts) {
     os << op_name << ": " << entry.first << " zero-copy view, " << entry.second
        << " materialized\n";
+  }
+  return os.str();
+}
+
+std::string StrideFeedback::DetailedSummary() const {
+  std::lock_guard<std::mutex> lock(g_mutex);
+  struct Key {
+    std::string op_name;
+    StrideHandling handling;
+    std::string reason;
+    std::vector<int64_t> dims;
+    std::vector<int64_t> strides;
+    bool operator<(const Key &other) const {
+      return std::tie(op_name, handling, reason, dims, strides) <
+             std::tie(other.op_name, other.handling, other.reason, other.dims,
+                      other.strides);
+    }
+  };
+  std::map<Key, int64_t> counts;
+  for (const auto &record : records_) {
+    ++counts[Key{record.op_name, record.handling, record.reason, record.dims,
+                 record.strides}];
+  }
+
+  auto format_vector = [](const std::vector<int64_t> &values) {
+    std::ostringstream os;
+    os << "[";
+    for (size_t i = 0; i < values.size(); ++i) {
+      os << (i == 0 ? "" : ",") << values[i];
+    }
+    os << "]";
+    return os.str();
+  };
+
+  std::ostringstream os;
+  for (const auto &[key, count] : counts) {
+    os << key.op_name << ": " << count << " "
+       << (key.handling == StrideHandling::kZeroCopyView ? "zero-copy view"
+                                                         : "materialized")
+       << " dims=" << format_vector(key.dims)
+       << " strides=" << format_vector(key.strides);
+    if (!key.reason.empty()) {
+      os << " (" << key.reason << ")";
+    }
+    os << "\n";
   }
   return os.str();
 }

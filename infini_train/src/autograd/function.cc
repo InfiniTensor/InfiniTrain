@@ -21,6 +21,13 @@ namespace infini_train::autograd {
 namespace {
 thread_local std::vector<FunctionCtx::SavedTensorHooks> tls_saved_tensor_hooks;
 
+// Only the in-tree CPU and CUDA kernels read strided layouts natively. Other
+// backends (for example the MACA provider) register dense-only kernels, so
+// Apply() and BackwardPartial() materialize strided operands for them.
+bool DeviceSupportsStridedKernels(Device::DeviceType type) {
+  return type == Device::DeviceType::kCPU || type == Device::DeviceType::kCUDA;
+}
+
 }  // namespace
 
 FunctionCtx::SavedTensorHooksGuard::SavedTensorHooksGuard(
@@ -216,14 +223,20 @@ std::vector<std::shared_ptr<Tensor>> Function::Apply(
     autograd::PropagateRequiresGradGuard no_propagate(false);
 
     auto forward_inputs = compute_inputs;
-    if (!AllowsNonContiguousInputs()) {
-      for (auto &tensor : forward_inputs) {
-        if (tensor && !tensor->IsContiguous()) {
-          utils::RecordMaterialized(type_, *tensor,
-                                    "forward kernel assumes a dense layout");
-          tensor = tensor->ContiguousCopy();
-        }
+    for (auto &tensor : forward_inputs) {
+      if (tensor == nullptr || tensor->IsContiguous()) {
+        continue;
       }
+      if (AllowsNonContiguousInputs() &&
+          (IsLayoutOnlyView() ||
+           DeviceSupportsStridedKernels(tensor->GetDevice().type()))) {
+        continue;
+      }
+      utils::RecordMaterialized(type_, *tensor,
+                                AllowsNonContiguousInputs()
+                                    ? "backend kernel assumes a dense layout"
+                                    : "forward kernel assumes a dense layout");
+      tensor = tensor->ContiguousCopy();
     }
 
     // no_grad in autograd.Function.Forward()
@@ -349,14 +362,21 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
       autograd::NoGradGuard no_grad;
 
       auto grad_outputs = grad_outputs_;
-      if (!AllowsNonContiguousInputs()) {
-        for (auto &grad : grad_outputs) {
-          if (grad && !grad->IsContiguous()) {
-            utils::RecordMaterialized(type_, *grad,
-                                      "backward kernel assumes a dense layout");
-            grad = grad->ContiguousCopy();
-          }
+      for (auto &grad : grad_outputs) {
+        if (grad == nullptr || grad->IsContiguous()) {
+          continue;
         }
+        if (AllowsNonContiguousInputs() &&
+            (IsLayoutOnlyView() ||
+             DeviceSupportsStridedKernels(grad->GetDevice().type()))) {
+          continue;
+        }
+        utils::RecordMaterialized(
+            type_, *grad,
+            AllowsNonContiguousInputs()
+                ? "backend kernel assumes a dense layout"
+                : "backward kernel assumes a dense layout");
+        grad = grad->ContiguousCopy();
       }
 
       // no_grad in autograd.Function.Backward()

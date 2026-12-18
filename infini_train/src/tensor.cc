@@ -397,10 +397,10 @@ Tensor Tensor::To(Device device) {
 }
 
 Tensor Tensor::To(DataType dtype) {
-  if (!IsContiguous()) {
-    return ContiguousCopy()->To(dtype);
-  }
   if (dtype == dtype_) {
+    if (!IsContiguous()) {
+      return ContiguousCopy()->To(dtype);
+    }
     auto new_tensor = Tensor(*this, 0, dims_);
     new_tensor.requires_grad_ = requires_grad_;
     new_tensor.sequence_parallel_ = sequence_parallel_;
@@ -410,6 +410,12 @@ Tensor Tensor::To(DataType dtype) {
           std::make_unique<Tensor>(*grad_.get(), 0, grad_->dims_);
     }
     return new_tensor;
+  }
+
+  // The CPU and CUDA Cast kernels read strided layouts directly; other
+  // backends need a dense source tensor.
+  if (!IsContiguous() && !DeviceSupportsStridedKernels(GetDevice())) {
+    return ContiguousCopy()->To(dtype);
   }
 
   auto device = GetDevice();
@@ -748,9 +754,8 @@ std::shared_ptr<Tensor> Tensor::Squeeze(int64_t dim) {
       << "Cannot squeeze dim " << dim << " because size (" << new_shape[dim]
       << ") != 1.";
 
-  new_shape.erase(new_shape.begin() + dim);
-
-  return Contiguous()->View(new_shape);
+  return std::make_shared<autograd::Squeeze>(dim)->Apply(
+      {shared_from_this()})[0];
 }
 
 std::shared_ptr<Tensor> Tensor::Unsqueeze(int64_t dim) {

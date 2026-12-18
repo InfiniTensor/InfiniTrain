@@ -149,6 +149,54 @@ std::vector<std::shared_ptr<Tensor>> RepeatInterleave::Backward(
       {device, "RepeatInterleaveBackward"}, grad_output, input_dims_, dim_)};
 }
 
+std::vector<std::shared_ptr<Tensor>> Squeeze::Forward(
+    const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
+  CHECK_EQ(input_tensors.size(), 1);
+  const auto &input = input_tensors[0];
+  const auto &dims = input->Dims();
+  const auto &strides = input->Strides();
+  CHECK(dim_ >= 0 && dim_ < static_cast<int64_t>(dims.size()));
+  CHECK_EQ(dims[dim_], 1) << "Squeeze requires a dimension of size 1";
+
+  // Dropping a size-1 dimension only rewrites the layout metadata.
+  std::vector<int64_t> out_dims;
+  std::vector<int64_t> out_strides;
+  out_dims.reserve(dims.size());
+  out_strides.reserve(strides.size());
+  for (size_t i = 0; i < dims.size(); ++i) {
+    if (static_cast<int64_t>(i) == dim_) {
+      continue;
+    }
+    out_dims.push_back(dims[i]);
+    out_strides.push_back(strides[i]);
+  }
+  utils::RecordZeroCopyView(kType, *input);
+  return {std::make_shared<Tensor>(*input, 0, out_dims, out_strides)};
+}
+
+void Squeeze::SetupContext(
+    const std::vector<std::shared_ptr<Tensor>> &input_tensors,
+    const std::vector<std::shared_ptr<Tensor>> &) {
+  input_dims_ = input_tensors[0]->Dims();
+}
+
+std::vector<std::shared_ptr<Tensor>> Squeeze::Backward(
+    const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
+  CHECK_EQ(grad_outputs.size(), 1);
+  const auto &grad = grad_outputs[0];
+  const auto &dims = grad->Dims();
+  const auto &strides = grad->Strides();
+  CHECK_EQ(dims.size() + 1, input_dims_.size());
+
+  // Re-insert the squeezed dimension as a view of the gradient.
+  std::vector<int64_t> out_dims = dims;
+  std::vector<int64_t> out_strides = strides;
+  out_dims.insert(out_dims.begin() + dim_, 1);
+  out_strides.insert(out_strides.begin() + dim_, 0);
+  utils::RecordZeroCopyView(kType, *grad);
+  return {std::make_shared<Tensor>(*grad, 0, out_dims, out_strides)};
+}
+
 std::vector<std::shared_ptr<Tensor>> Split::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
@@ -280,13 +328,9 @@ std::vector<std::shared_ptr<Tensor>> Slice::Backward(
   CHECK_EQ(saved_tensors.size(), 1);
   const auto &input = saved_tensors[0];
 
-  // The backward kernel scatters into a dense buffer indexed linearly, so the
-  // incoming gradient must be dense.
+  // The backward kernel reads the incoming gradient through its strides, so a
+  // strided gradient is scattered without a dense copy.
   auto grad_output = grad_outputs[0];
-  if (!grad_output->IsContiguous()) {
-    grad_output = grad_output->ContiguousCopy();
-  }
-
   auto device = input->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
       {device, "SliceBackward"}, grad_output, input, starts_, ends_, steps_)};

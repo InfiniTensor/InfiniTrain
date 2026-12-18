@@ -63,6 +63,12 @@ class StrideFeedback {
   // "TransposeFunction: 4 zero-copy view, 0 materialized".
   std::string Summary() const;
 
+  // Per-operator counts broken down by handling, reason and layout, one line
+  // per distinct signature, e.g.
+  // "MulFunction: 8 materialized dims=[4,64,32,32] strides=[131072,2048,64,1]"
+  // " (forward kernel assumes a dense layout)".
+  std::string DetailedSummary() const;
+
  private:
   StrideFeedback();
 

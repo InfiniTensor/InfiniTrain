@@ -55,6 +55,8 @@ std::vector<std::shared_ptr<Tensor>> NoOp::Backward(
   // The reshape backward kernels reinterpret a dense buffer, so a strided
   // gradient is materialized first.
   if (!grad_output->IsContiguous()) {
+    utils::RecordMaterialized(kType, *grad_output,
+                              "backward kernel assumes a dense layout");
     grad_output = grad_output->ContiguousCopy();
   }
 

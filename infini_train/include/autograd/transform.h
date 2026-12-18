@@ -52,6 +52,7 @@ class Transpose : public Function {
 
   // Transpose only swaps layout metadata and must not materialize its input.
   bool AllowsNonContiguousInputs() const override { return true; }
+  bool IsLayoutOnlyView() const override { return true; }
 
  private:
   int64_t dim0_ = 0;
@@ -89,9 +90,35 @@ class RepeatInterleave : public Function {
   std::vector<std::shared_ptr<Tensor>> Backward(
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
+  // The CPU and CUDA kernels read strided inputs through their layout metadata.
+  bool AllowsNonContiguousInputs() const override { return true; }
+
  private:
   int64_t repeat_ = 0;
   int64_t dim_ = 0;
+  std::vector<int64_t> input_dims_;
+};
+
+class Squeeze : public Function {
+ public:
+  static constexpr char kType[] = "SqueezeFunction";
+
+  explicit Squeeze(int64_t dim) : Function(kType), dim_(dim) {}
+
+  std::vector<std::shared_ptr<Tensor>> Forward(
+      const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
+  void SetupContext(
+      const std::vector<std::shared_ptr<Tensor>> &input_tensors,
+      const std::vector<std::shared_ptr<Tensor>> &output_tensors) override;
+  std::vector<std::shared_ptr<Tensor>> Backward(
+      const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
+
+  // Removing a size-1 dimension only rewrites layout metadata.
+  bool AllowsNonContiguousInputs() const override { return true; }
+  bool IsLayoutOnlyView() const override { return true; }
+
+ private:
+  const int64_t dim_ = 0;
   std::vector<int64_t> input_dims_;
 };
 
@@ -171,6 +198,7 @@ class Slice : public Function {
 
   // Slicing only rewrites layout metadata and must not materialize its input.
   bool AllowsNonContiguousInputs() const override { return true; }
+  bool IsLayoutOnlyView() const override { return true; }
 
  private:
   const std::vector<int64_t> starts_;
@@ -191,6 +219,7 @@ class Permute : public Function {
 
   // Permute only reorders layout metadata and must not materialize its input.
   bool AllowsNonContiguousInputs() const override { return true; }
+  bool IsLayoutOnlyView() const override { return true; }
 
  private:
   const std::vector<int64_t> perm_;
@@ -212,6 +241,7 @@ class Expand : public Function {
 
   // Expand broadcasts through zero strides and must not materialize its input.
   bool AllowsNonContiguousInputs() const override { return true; }
+  bool IsLayoutOnlyView() const override { return true; }
 
  private:
   const std::vector<int64_t> sizes_;
