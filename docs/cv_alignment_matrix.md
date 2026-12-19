@@ -1,25 +1,163 @@
-# 完整网络数值对齐矩阵（InfiniTrain vs PyTorch）
+# 完整网络与单算子数值对齐矩阵（InfiniTrain vs PyTorch）
 
-本文件记录 `example/cifar10/` 两个视觉模型在 CPU / CUDA 上的完整数值对齐实测结果，覆盖比赛第三节第 5 小节要求的 batch 1/8/128、输入分辨率 32/64、BN train/eval 两种模式、一次 optimizer step 后的参数、BN running statistics、多步 loss 趋势与 checkpoint reload。所有数据由 `run_alignment_matrix.py` / `compare_matrix.py` 对齐脚本实际运行并自动生成，不是手工填写。
+本文件记录 `example/cifar10/` 两个视觉模型在 CPU / CUDA 上的完整数值对齐结果，覆盖比赛第三节第 5 小节要求的 batch 1/8/128（并扩展至 batch 1/2/4/8/16/32/64/128）、输入分辨率 32/64、BN train/eval 两种模式、一次 optimizer step 后的参数、BN running statistics、5-step loss 趋势与 checkpoint reload；同时记录 45 组单算子配置在 CPU 与 CUDA 上与同设备 PyTorch 的比对。所有数据由 `run_alignment_matrix.py` / `run_op_alignment.py` 与 `compare_matrix.py` / `compare_ops.py` 实际运行并自动生成，不是手工填写。完整逐项报告见：
+
+- CPU 完整网络自动报告：[`cv_alignment_matrix_cpu_report.md`](cv_alignment_matrix_cpu_report.md)（48 configs，47 PASS / 1 FAIL）
+- CUDA 完整网络自动报告：[`cv_alignment_matrix_cuda_report.md`](cv_alignment_matrix_cuda_report.md)（48 configs，48 PASS / 0 FAIL）
+- 单算子自动报告：[`cv_op_alignment_matrix.md`](cv_op_alignment_matrix.md)（CPU 45/45 PASS、CUDA 45/45 PASS）
 
 ## 对齐协议与判据
 
-- **同设备参考（matching-device oracle）**：CPU case 与同参数/同线程数的 PyTorch CPU 参考比较，CUDA case 与 PyTorch CUDA 参考比较。CUDA 参考关闭 TF32（`torch.backends.cuda.matmul.allow_tf32=False`、`torch.backends.cudnn.allow_tf32=False`），设置 `cudnn.benchmark=False`、`cudnn.deterministic=True`、`torch.use_deterministic_algorithms(True)` 和 `CUBLAS_WORKSPACE_CONFIG=:4096:8`。两侧使用相同共享权重、固定输入与标签、相同 BN 模式、SGD（lr=0.01, momentum=0.9, weight_decay=5e-4）与步数。该口径避免把 CPU 与 CUDA 两种不同算术路径混为同一个 oracle，同时仍按赛题阈值逐项判断。
+- **同设备参考（matching-device oracle）**：CPU case 与同参数/同线程数的 PyTorch CPU 参考比较，CUDA case 与 PyTorch CUDA 参考比较。CUDA 参考关闭 TF32（`torch.backends.cuda.matmul.allow_tf32=False`、`torch.backends.cudnn.allow_tf32=False`），设置 `cudnn.benchmark=False`、`cudnn.deterministic=True`、`torch.use_deterministic_algorithms(True)` 和 `CUBLAS_WORKSPACE_CONFIG=:4096:8`。两侧使用相同共享权重、固定输入与标签、相同 BN 模式、SGD（lr=0.01, momentum=0.9, weight_decay=5e-4）与步数。该口径避免把 CPU 与 CUDA 两种不同算术路径混为同一个 oracle。
 - **共享权重与输入**：权重由 `example/cifar10/export_torch_weights.py --seed 20261219` 确定性导出（文件位于 `example/cifar10/weights/`，不纳入版本控制）；输入由哈希序列构造为 `[B,3,H,W]`（范围约 `[-1.5,1.5]`），标签 `(i*7+3)%10`；损失为 `CrossEntropyLoss`。
 - **判据**：logits CPU `max_abs<=1e-4`，CUDA `max_abs<=1e-3` 且 `rel_L2<=1e-4`；loss `max_abs<=1e-5`；参数梯度 CPU `rel_L2<=1e-4`、CUDA `rel_L2<=1e-3`；一步 optimizer 后参数 `max_abs<=1e-5`；BN running statistics `max_abs<=1e-5`；多步 loss 每 step 相对偏差最大值 `<=1e-2` 且趋势一致。`input_grad` 为诊断项（不在赛题参数梯度阈值表内），5-step 结束时的 after_params/buffers/reload_logits 标为 `INFO` 仅作趋势记录。
 
 ## 运行环境与实现要点
 
-- **CPU**：Intel Xeon Platinum 8358P（AVX512，128 逻辑核），PyTorch 2.16.0+cpu（MKL 2026.2、MKL-DNN 3.14.1、AVX512 capability），PyTorch 与 InfiniTrain 均固定 64 个 intra-op 线程（`OMP_NUM_THREADS=64`、`MKL_NUM_THREADS=64`）。InfiniTrain Release 构建，`USE_DNNL=ON`（oneDNN 3.14.2，conda GCC 13.4）：普通卷积走 oneDNN；BatchNorm 训练前反向与 eval、Linear、CrossEntropy、归约与 SGD 按 PyTorch CPU 算术舍入点实现（BN 8-lane 归约与 FMA、Linear 16-lane k%16 FMA 累加、SGD FMA 更新顺序）。CPU 14/14 全部通过。
-- **CUDA**：NVIDIA GeForce RTX 3090（24 GB），驱动 595.99.02，CUDA 13.0.88，cuDNN 9.20.0，PyTorch 2.13.0+cu130，20 线程；InfiniTrain Release 构建，`USE_CUDNN=ON`。普通卷积（含 1×1 pointwise）全部走 cuDNN FP32 确定性 engine（过滤 TensorCore/down-convert/非确定/降精度归约 engine）；对 dense 3×3 卷积在过滤后的确定性候选中以 CUDA event 计时一次，仅当某候选比 heuristic 首 plan 快至少 5% 时才切换（1×1 与 depthwise 保持首 plan/专用 kernel）；`BatchNorm2d` 的 NCHW FP32 training 前反向走 cuDNN `BatchNormalizationForwardTrainingEx`/`BackwardEx`，eval 与其他 dtype/layout 保留原路径；depthwise 权重梯度按 PyTorch block reduction 顺序实现；GAP mean 按 PyTorch `vt0=4` 累加与 XOR shuffle 树实现；CrossEntropy 采用 PyTorch persistent-warp log-softmax 与均值归约树；Linear bias 梯度按 PyTorch `vt0=4` 累加顺序；SGD 更新复现 PyTorch foreach 的 FMA/舍入顺序。CUDA 14/14 全部通过。
-- **跨主机复现说明**：上述正式矩阵由 CPU 服务器（AVX512）与 CUDA 本机（RTX 3090）分别运行同设备参考得到。补充在仅支持 AVX2 的 Intel Core Ultra 7 265K 本机复测同一 CPU 源码与 PyTorch 2.16.0+cpu（`CPU capability usage: AVX2`）时，14 个 CPU case 中 13 个通过；仅 `mobilenetv2 bs8_32_train_5step` 失败：单步 logits max_abs 2.980e-07（阈值内）、loss 0、param_grads rel_L2 9.762e-07、after_params max_abs 1.905e-07 均通过，但 5 步混沌/门控放大后 loss 最大相对偏差 5.470e-02。差异来自本地 PyTorch 的 MKL AVX2 线性层尾数顺序与当前按 AVX512 16-lane 对齐的 Linear 路径不一致（单步所有阈值项通过）。本文正式 CPU 矩阵采用 AVX512 服务器的 14/14 结果，并如实记录该 AVX2 主机差异，不修改阈值或隐藏失败。
+- **CPU**：Intel Xeon Platinum 8358P（AVX512，128 逻辑核），PyTorch 2.16.0+cpu（MKL 2026.2、MKL-DNN 3.14.1、AVX512 capability），PyTorch 与 InfiniTrain 均固定 64 个 intra-op 线程（`OMP_NUM_THREADS=64`、`MKL_NUM_THREADS=64`）。InfiniTrain Release 构建，`USE_DNNL=ON`（oneDNN 3.14.2，conda GCC 13.4）：普通卷积走 oneDNN `convolution_direct`；BatchNorm 训练前反向与 eval、Linear、CrossEntropy、归约与 SGD 按 PyTorch CPU 算术舍入点实现（BN 8-lane 归约与 FMA、Linear 16-lane k%16 FMA 累加、SGD FMA 更新顺序）。GAP mean 的 cascade sum 固定按 PyTorch CPU 8-lane 顺序实现（在 Xeon AVX512 上直接对照 `torch.sum`/`adaptive_avg_pool2d` 验证 400/400 精确一致，而不是按主机向量宽度 16 猜测）。
+- **CUDA**：NVIDIA GeForce RTX 3090（24 GB），驱动 595.99.02，CUDA 13.0.88，cuDNN 9.20.0，PyTorch 2.13.0+cu130，20 线程；InfiniTrain Release 构建，`USE_CUDNN=ON`。普通卷积（含 1×1 pointwise）全部走 cuDNN FP32 确定性 engine（过滤 TensorCore/down-convert/非确定/降精度归约 engine），并固定取过滤后 heuristic 排序的首个 plan；**不采用基于计时的候选 plan 切换**（临时实验中候选切换会随 GPU 负载改变归约顺序并使 CUDA param_grads rel_L2 最高 3.055e-3、5-step loss 偏差最高 3.567e-2，超出阈值，已回退，详见 [`cv_performance.md`](cv_performance.md)）。`BatchNorm2d` 的 NCHW FP32 training 前反向走 cuDNN `BatchNormalizationForwardTrainingEx`/`BackwardEx`，eval 与其他 dtype/layout 保留原路径；depthwise 权重梯度按 PyTorch block reduction 顺序实现；GAP mean 按 PyTorch `vt0=4` 累加与 XOR shuffle 树实现；CrossEntropy 采用 PyTorch persistent-warp log-softmax 与均值归约树；FP32 Linear bias 在 batch>1 时使用 cuBLASLt GEMM+bias epilogue（1 MiB workspace），batch=1 保留预填 bias + GEMV 路径；Linear bias 梯度按 PyTorch `vt0=4` 累加顺序；SGD 更新复现 PyTorch foreach 的 FMA/舍入顺序。
+- **跨主机复现说明**：上述正式矩阵由 CPU 服务器（AVX512）与 CUDA 本机（RTX 3090）分别运行同设备参考得到。补充在仅支持 AVX2 的 Intel Core Ultra 7 265K 本机对 CPU 源码与 PyTorch 2.16.0+cpu（`CPU capability usage: AVX2`）对照时，MobileNetV2 单步阈值项通过但 5-step train loss 出现约 5.47e-2 的最大相对偏差；差异来自本机 PyTorch MKL 的 AVX2 Linear 尾数顺序与按 AVX512 16-lane FMA 对齐的 Linear 路径不一致。本文正式 CPU 矩阵采用 AVX512 服务器的结果，并如实记录该 AVX2 主机差异，不修改阈值或隐藏失败。
 
 ## 结果摘要
 
-- 14 组配置 × CPU/CUDA 共 28 个 case：**28 PASS / 0 FAIL**。
-- **CPU 14/14 PASS**：MobileNetV2 train 1-step 与 5-step 的 logits、loss、input_grad、param_grads、after_params、buffers、reload_logits 与 PyTorch CPU 逐元素完全一致（max_abs = 0），5-step loss 最大相对偏差 **1.658e-09**；MobileNetV2 eval 的 bs1/8/64 logits max_abs 为 0，bs128 eval logits max_abs 1.863e-09、param_grads rel_L2 4.620e-06。ResNet-18 CPU train 1-step logits max_abs **1.788e-07**、loss max_abs **2.384e-07**、param_grads rel_L2 **8.900e-07**、after_params max_abs **1.192e-07**、buffers max_abs **0**；5-step loss 最大相对偏差 **9.119e-03**（<=1e-2）PASS。
-- **CUDA 14/14 PASS**：MobileNetV2 的 train 1-step/5-step 的 logits、loss、input_grad、param_grads、after_params、buffers 与 PyTorch CUDA 逐元素一致（max_abs = 0），5-step loss 最大相对偏差 **2.221e-09**；ResNet-18 train 1-step logits/loss/input_grad/buffers max_abs = 0，param_grads max_abs **4.862e-06**（rel_L2 **3.562e-06**），after_params max_abs **4.843e-08**（阈值 1e-5），5-step logits max_abs = 0，5-step loss 最大相对偏差 **4.988e-03**（<=1e-2）PASS；5-step 结束的 after_params/buffers/reload_logits 为 INFO 趋势项。eval case 的 logits max_abs <= **2.235e-08**，param_grads rel_L2 <= **6.861e-05**，after_params max_abs <= **2.483e-06**（eval 5-step，阈值 1e-5），buffers max_abs 均为 **0**。
-- 重复性：在 RTX 3090 上以相同环境对两个模型的 train 5-step CUDA case（`resnet18` / `mobilenetv2`，batch=8、32×32、BN train、5 step）连续重跑两次并比较 `losses.txt` 与输出文件，两次输出逐元素一致（`IDENTICAL`）；dense 3×3 计时选择在 5% 阈值下未观察到 plan 切换。
+- **48 组配置 × CPU/CUDA 共 96 个 case：CPU 47 PASS / 1 FAIL，CUDA 48 PASS / 0 FAIL。**
+- **CUDA 48/48 PASS**：单步 case 中最差 logits max_abs 为 **5.960e-08**（`mobilenetv2`），worst loss max_abs 为 **0.000e+00**（`resnet18`），worst param_grads rel_L2 为 **3.869e-06**（`resnet18`），worst after_params max_abs 为 **9.060e-06**（`mobilenetv2`），worst buffers max_abs 为 **0.000e+00**（`resnet18`）；5-step loss 最差 per-step 相对偏差为 **2.822e-09**（`resnet18`，PASS，阈值 1e-2）。除 `mobilenetv2 bs1_32_train_1step`（logits max_abs 5.960e-08、loss 0、input_grad max_abs 0、param_grads rel_L2 1.158e-06、after_params max_abs 9.060e-06、buffers max_abs 0，全部低于阈值；after_params 仍有约 9.4% 余量）外，其余 **21 个 train case**（含 ResNet-18 全部 11 个 train case 与 MobileNetV2 其余 10 个）的 logits、loss、input_grad、param_grads、after_params、buffers 均与 PyTorch CUDA 逐元素一致（max_abs = 0）；所有 48 个 case 的 loss 与 buffers max_abs 均为 0，除上述 bs1 train 外其余 47 个 case 的 logits max_abs 均为 0。batch=1 Linear bias 回归已修复并在 `CUDA/VisionKernelTest.*` 中覆盖 N=1 与 N=32。
+- **CPU 47/48 PASS**：单步 PASS case 中最差 logits max_abs 为 **5.364e-07**（`resnet18`），worst loss max_abs 为 **4.768e-07**（`mobilenetv2`），worst param_grads rel_L2 为 **4.620e-06**（`mobilenetv2`）；单步 PASS case 最差 after_params max_abs 为 **1.192e-07**，worst buffers max_abs 为 **1.788e-07**。5-step PASS case 中最差 loss 相对偏差为 **7.835e-03**（`mobilenetv2`，PASS，阈值 1e-2）；`mobilenetv2 bs8_64_train_5step` 修复 GAP 归约顺序后全链路逐元素一致（max_abs=0，5-step loss 最大相对偏差 2.202e-09）。除该单例外，所有 batch 2/4/8/16/32/64/128 × 32×32、分辨率 64、eval/train 1-step 与 5-step 均通过；CPU `resnet18 bs1_32_train_1step` 亦通过。另需如实注明 CPU `mobilenetv2 bs32_32_train_5step` 的 5-step loss 最大相对偏差为 7.835e-03（阈值 1e-2，PASS 但余量较小；其 5-step 结束的 after_params/buffers 属 INFO 趋势项）。
+- **CPU 唯一失败 case 与根因（如实披露）**：
+
+- **唯一失败 case：`mobilenetv2 bs1_32_train_1step`**（自动报告原始结论：FAIL）。
+  - `logits` (10): max_abs **3.278e-04**, mean_abs 1.393e-04, p50 1.483e-04, p95 2.739e-04, p99 3.170e-04, rel_L2 **7.449e-04**, verdict FAIL。
+  - `loss` (1): max_abs **1.755e-04**, mean_abs 1.755e-04, p50 1.755e-04, p95 1.755e-04, p99 1.755e-04, rel_L2 **8.280e-05**, verdict FAIL。
+  - `param_grads` (2237770): max_abs **2.753e+02**, mean_abs 1.812e-01, p50 2.425e-03, p95 5.965e-01, p99 3.084e+00, rel_L2 **2.123e-01**, verdict FAIL。
+  - `after_params` (2237770): max_abs **2.753e+00**, mean_abs 1.812e-03, p50 2.425e-05, p95 5.965e-03, p99 3.084e-02, rel_L2 **1.234e-01**, verdict FAIL。
+  - `buffers` (34176): max_abs **4.463e-04**, mean_abs 4.444e-06, p50 5.960e-08, p95 2.265e-05, p99 9.830e-05, rel_L2 **2.971e-05**, verdict FAIL。
+  - `reload_logits` (10): max_abs **4.924e-04**, mean_abs 1.765e-04, p50 1.236e-04, p95 4.269e-04, p99 4.793e-04, rel_L2 **1.465e-02**, verdict FAIL。
+  - `losses` (1): max_abs **1.755e-04**, mean_abs 1.755e-04, p50 1.755e-04, p95 1.755e-04, p99 1.755e-04, rel_L2 **8.280e-05**, verdict PASS。
+  - `input_grad` (3072): max_abs **2.032e+01**, mean_abs 2.984e+00, p50 2.294e+00, p95 8.241e+00, p99 1.167e+01, rel_L2 **1.992e-01**, verdict INFO。
+
+  - 说明：`losses` 行按多步相对偏差（<=1e-2）判定为 PASS，但单步 `loss` 的 max_abs 1.755e-4 超过 1e-5，因此整个 case 判为 FAIL；`input_grad` 为诊断项。
+  - **根因定位（逐层隔离实测）**：PyTorch CPU FP32 卷积在 `groups==1`、`kernel<=3`、`batch==1` 且 `input.numel()<=20480` 时按 dispatcher heuristic 走 `thnn_conv2d` / `_slow_conv2d_forward`（静态链接 MKL SGEMM 的 im2col+GEMM 路径），其余形状走 oneDNN `mkldnn_convolution`。`mobilenetv2 bs1/32×32` 恰有 **11 个卷积**落入该 slow_conv2d 分支：`conv1`（3×3, `[1,3,32,32]`）以及 `block7..block16.project`（1×1，输入空间 4×4/2×2）；其余 42 个卷积层的前向与 PyTorch 逐元素一致（含所有 depthwise、expand 与 batch>1 层）。以 PyTorch train 模式捕获的各层输入/权重/上游梯度单独调用 `debug_conv`/`debug_bn` 验证：11 个 slow_conv2d 层的前向 max_abs 为 **4.768e-7～1.072e-6**（rel_L2 1.127e-7～4.027e-7）；反向局部检查中有 21 个小 shape 卷积层存在差异，局部 max_abs 最高 **3.052e-4**（rel_L2 4.143e-7，其余层逐元素一致）；全部 53 个 BatchNorm 层在 PyTorch 捕获输入/`dy` 上前向、`dx`、`dw`、`db` 均 **0 bad（逐元素一致）**。该 bs1 train case 中存在极低方差通道：BN 输入通道最小方差约 **1.14e-4**（归一化尺度约 `1/sqrt(var+eps)≈10^2`），且部分 BN 梯度范数约 `10^4`、最大单元素梯度约 **809**；因此 1e-7 量级的卷积算术顺序差异在训练态 BN 与 17 个 inverted residual block 反向链中被显著放大，最终表现为 logits max_abs 3.278e-4、loss 1.755e-4、param_grads rel_L2 0.212（max_abs 275.3）。同一模型的 eval case（running_var 不放大）以及所有 batch≥2 的 train/eval case 均通过；同形状的 `conv1` 前向可通过与 MKL 相同的顺序 FMA 复现，但 1×1 形状的 MKL 归约分块随 `(M,N,K)` 变化（实测 `K=384/576` 为两段连续半区，`K=960` 为更复杂的分块顺序），依赖静态 MKL 内部实现且与 ISA/版本绑定，因此没有把针对 MKL 版本的硬编码顺序塞入通用 CPU 卷积默认路径。
+- **重复性**：在 RTX 3090 上以相同环境对 `resnet18` / `mobilenetv2` 的 `bs8_32_train_5step` 连续重跑两次并比较全部输出文件：两个模型各 **12 个输出文件**（`losses.txt`、`state.bin`、`logits.bin`、`param_grads.bin`、`after_params.bin`、`buffers.bin` 等）的 SHA-256 完全一致（`IDENTICAL`）。
+
+## CUDA 48-case 紧凑汇总表
+
+| case | logits max_abs | loss max_abs | param_grads rel_L2 | after_params max_abs | buffers max_abs | losses max rel dev | reload_logits max_abs | verdict |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| resnet18 bs1_32_eval_1step | 0.000e+00 | 0.000e+00 | 2.204e-07 | 7.451e-09 | 0.000e+00 | 8.588e-10 | 9.313e-09 | PASS |
+| resnet18 bs2_32_eval_1step | 0.000e+00 | 0.000e+00 | 2.290e-07 | 7.451e-09 | 0.000e+00 | 2.096e-09 | 7.451e-09 | PASS |
+| resnet18 bs4_32_eval_1step | 0.000e+00 | 0.000e+00 | 3.045e-07 | 7.451e-09 | 0.000e+00 | 1.410e-09 | 5.588e-09 | PASS |
+| resnet18 bs8_32_eval_1step | 0.000e+00 | 0.000e+00 | 6.290e-07 | 1.490e-08 | 0.000e+00 | 3.476e-11 | 7.451e-09 | PASS |
+| resnet18 bs16_32_eval_1step | 0.000e+00 | 0.000e+00 | 8.274e-07 | 7.451e-09 | 0.000e+00 | 1.900e-09 | 1.118e-08 | PASS |
+| resnet18 bs32_32_eval_1step | 0.000e+00 | 0.000e+00 | 1.683e-06 | 7.451e-09 | 0.000e+00 | 1.819e-09 | 9.313e-09 | PASS |
+| resnet18 bs64_32_eval_1step | 0.000e+00 | 0.000e+00 | 2.705e-06 | 7.451e-09 | 0.000e+00 | 2.046e-09 | 1.863e-08 | PASS |
+| resnet18 bs128_32_eval_1step | 0.000e+00 | 0.000e+00 | 3.869e-06 | 3.725e-09 | 0.000e+00 | 1.794e-10 | 1.863e-08 | PASS |
+| resnet18 bs1_64_eval_1step | 0.000e+00 | 0.000e+00 | 2.418e-07 | 1.490e-08 | 0.000e+00 | 1.139e-09 | 6.519e-09 | PASS |
+| resnet18 bs8_64_eval_1step | 0.000e+00 | 0.000e+00 | 6.079e-07 | 7.451e-09 | 0.000e+00 | 1.186e-09 | 7.451e-09 | PASS |
+| resnet18 bs32_64_eval_1step | 0.000e+00 | 0.000e+00 | 1.330e-06 | 7.451e-09 | 0.000e+00 | 1.606e-09 | 1.118e-08 | PASS |
+| resnet18 bs8_32_eval_5step | 0.000e+00 | 0.000e+00 | 6.290e-07 | 2.483e-06 | 0.000e+00 | 8.010e-10 | 4.154e-07 | PASS |
+| resnet18 bs32_32_eval_5step | 0.000e+00 | 0.000e+00 | 1.683e-06 | 5.960e-08 | 0.000e+00 | 1.819e-09 | 1.490e-08 | PASS |
+| resnet18 bs1_32_train_1step | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 7.113e-10 | 1.490e-08 | PASS |
+| resnet18 bs2_32_train_1step | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 8.527e-10 | 1.118e-08 | PASS |
+| resnet18 bs4_32_train_1step | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 5.900e-10 | 7.451e-09 | PASS |
+| resnet18 bs8_32_train_1step | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 1.128e-09 | 7.451e-09 | PASS |
+| resnet18 bs16_32_train_1step | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 1.030e-09 | 1.304e-08 | PASS |
+| resnet18 bs32_32_train_1step | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 1.672e-09 | 1.490e-08 | PASS |
+| resnet18 bs64_32_train_1step | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 9.571e-10 | 1.490e-08 | PASS |
+| resnet18 bs128_32_train_1step | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 1.546e-09 | 1.490e-08 | PASS |
+| resnet18 bs8_32_train_5step | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 2.822e-09 | 5.960e-08 | PASS |
+| resnet18 bs32_32_train_5step | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 2.289e-09 | 4.470e-08 | PASS |
+| resnet18 bs8_64_train_5step | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 2.504e-09 | 5.960e-08 | PASS |
+| mobilenetv2 bs1_32_eval_1step | 0.000e+00 | 0.000e+00 | 3.835e-08 | 5.821e-11 | 0.000e+00 | 5.040e-10 | 9.313e-10 | PASS |
+| mobilenetv2 bs2_32_eval_1step | 0.000e+00 | 0.000e+00 | 4.185e-08 | 8.731e-11 | 0.000e+00 | 1.569e-10 | 0.000e+00 | PASS |
+| mobilenetv2 bs4_32_eval_1step | 0.000e+00 | 0.000e+00 | 4.637e-08 | 3.638e-11 | 0.000e+00 | 1.555e-09 | 0.000e+00 | PASS |
+| mobilenetv2 bs8_32_eval_1step | 0.000e+00 | 0.000e+00 | 7.789e-08 | 2.365e-11 | 0.000e+00 | 1.863e-09 | 0.000e+00 | PASS |
+| mobilenetv2 bs16_32_eval_1step | 0.000e+00 | 0.000e+00 | 1.071e-07 | 1.819e-11 | 0.000e+00 | 7.450e-10 | 4.657e-10 | PASS |
+| mobilenetv2 bs32_32_eval_1step | 0.000e+00 | 0.000e+00 | 2.154e-07 | 1.910e-11 | 0.000e+00 | 1.570e-09 | 0.000e+00 | PASS |
+| mobilenetv2 bs64_32_eval_1step | 0.000e+00 | 0.000e+00 | 2.994e-07 | 1.637e-11 | 0.000e+00 | 4.001e-11 | 1.863e-09 | PASS |
+| mobilenetv2 bs128_32_eval_1step | 0.000e+00 | 0.000e+00 | 5.766e-07 | 1.572e-11 | 0.000e+00 | 1.618e-09 | 9.313e-10 | PASS |
+| mobilenetv2 bs1_64_eval_1step | 0.000e+00 | 0.000e+00 | 3.142e-08 | 8.731e-11 | 0.000e+00 | 5.040e-10 | 9.313e-10 | PASS |
+| mobilenetv2 bs8_64_eval_1step | 0.000e+00 | 0.000e+00 | 6.225e-08 | 1.637e-11 | 0.000e+00 | 1.863e-09 | 9.313e-10 | PASS |
+| mobilenetv2 bs32_64_eval_1step | 0.000e+00 | 0.000e+00 | 2.257e-07 | 1.637e-11 | 0.000e+00 | 1.570e-09 | 0.000e+00 | PASS |
+| mobilenetv2 bs8_32_eval_5step | 0.000e+00 | 0.000e+00 | 7.789e-08 | 2.328e-10 | 0.000e+00 | 1.863e-09 | 1.863e-09 | PASS |
+| mobilenetv2 bs32_32_eval_5step | 0.000e+00 | 0.000e+00 | 2.154e-07 | 8.712e-08 | 0.000e+00 | 2.128e-09 | 1.863e-09 | PASS |
+| mobilenetv2 bs1_32_train_1step | 5.960e-08 | 0.000e+00 | 1.158e-06 | 9.060e-06 | 0.000e+00 | 1.438e-09 | 1.490e-08 | PASS |
+| mobilenetv2 bs2_32_train_1step | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 2.104e-09 | 1.863e-09 | PASS |
+| mobilenetv2 bs4_32_train_1step | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 7.620e-10 | 3.725e-09 | PASS |
+| mobilenetv2 bs8_32_train_1step | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 1.804e-09 | 3.725e-09 | PASS |
+| mobilenetv2 bs16_32_train_1step | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 1.955e-09 | 3.725e-09 | PASS |
+| mobilenetv2 bs32_32_train_1step | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 1.714e-09 | 2.328e-09 | PASS |
+| mobilenetv2 bs64_32_train_1step | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 1.554e-09 | 3.725e-09 | PASS |
+| mobilenetv2 bs128_32_train_1step | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 5.913e-10 | 3.725e-09 | PASS |
+| mobilenetv2 bs8_32_train_5step | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 2.221e-09 | 2.980e-08 | PASS |
+| mobilenetv2 bs32_32_train_5step | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 1.714e-09 | 1.304e-08 | PASS |
+| mobilenetv2 bs8_64_train_5step | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 2.226e-09 | 2.980e-08 | PASS |
+
+## CPU 48-case 紧凑汇总表
+
+| case | logits max_abs | loss max_abs | param_grads rel_L2 | after_params max_abs | buffers max_abs | losses max rel dev | reload_logits max_abs | verdict |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| resnet18 bs1_32_eval_1step | 7.451e-09 | 2.384e-07 | 1.803e-07 | 7.451e-09 | 0.000e+00 | 1.034e-07 | 7.451e-09 | PASS |
+| resnet18 bs2_32_eval_1step | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 2.096e-09 | 0.000e+00 | PASS |
+| resnet18 bs4_32_eval_1step | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 1.410e-09 | 0.000e+00 | PASS |
+| resnet18 bs8_32_eval_1step | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 6.527e-10 | 0.000e+00 | PASS |
+| resnet18 bs16_32_eval_1step | 1.490e-08 | 2.384e-07 | 1.450e-07 | 7.451e-09 | 0.000e+00 | 1.024e-07 | 2.049e-08 | PASS |
+| resnet18 bs32_32_eval_1step | 1.490e-08 | 0.000e+00 | 1.312e-07 | 7.451e-09 | 0.000e+00 | 1.835e-09 | 2.235e-08 | PASS |
+| resnet18 bs64_32_eval_1step | 2.049e-08 | 0.000e+00 | 2.040e-07 | 1.863e-09 | 0.000e+00 | 1.611e-09 | 2.049e-08 | PASS |
+| resnet18 bs128_32_eval_1step | 2.421e-08 | 0.000e+00 | 3.318e-07 | 3.725e-09 | 0.000e+00 | 1.794e-10 | 2.421e-08 | PASS |
+| resnet18 bs1_64_eval_1step | 7.451e-09 | 0.000e+00 | 1.062e-07 | 3.725e-09 | 0.000e+00 | 1.139e-09 | 7.451e-09 | PASS |
+| resnet18 bs8_64_eval_1step | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 1.874e-09 | 0.000e+00 | PASS |
+| resnet18 bs32_64_eval_1step | 2.980e-08 | 0.000e+00 | 2.471e-07 | 7.451e-09 | 0.000e+00 | 1.606e-09 | 1.863e-08 | PASS |
+| resnet18 bs8_32_eval_5step | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 8.010e-10 | 0.000e+00 | PASS |
+| resnet18 bs32_32_eval_5step | 1.490e-08 | 0.000e+00 | 1.312e-07 | 5.960e-08 | 0.000e+00 | 1.835e-09 | 2.608e-08 | PASS |
+| resnet18 bs1_32_train_1step | 4.172e-07 | 2.384e-07 | 4.138e-06 | 1.192e-07 | 1.788e-07 | 1.013e-07 | 2.980e-08 | PASS |
+| resnet18 bs2_32_train_1step | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 4.033e-10 | 0.000e+00 | PASS |
+| resnet18 bs4_32_train_1step | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 1.268e-09 | 0.000e+00 | PASS |
+| resnet18 bs8_32_train_1step | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 1.128e-09 | 0.000e+00 | PASS |
+| resnet18 bs16_32_train_1step | 4.768e-07 | 0.000e+00 | 9.480e-07 | 1.192e-07 | 0.000e+00 | 1.702e-09 | 1.956e-08 | PASS |
+| resnet18 bs32_32_train_1step | 4.768e-07 | 0.000e+00 | 1.075e-06 | 1.490e-08 | 0.000e+00 | 1.147e-09 | 2.235e-08 | PASS |
+| resnet18 bs64_32_train_1step | 5.066e-07 | 0.000e+00 | 1.075e-06 | 1.490e-08 | 0.000e+00 | 9.571e-10 | 2.049e-08 | PASS |
+| resnet18 bs128_32_train_1step | 5.364e-07 | 0.000e+00 | 1.136e-06 | 1.192e-07 | 0.000e+00 | 1.985e-09 | 1.863e-08 | PASS |
+| resnet18 bs8_32_train_5step | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 2.039e-09 | 0.000e+00 | PASS |
+| resnet18 bs32_32_train_5step | 4.768e-07 | 0.000e+00 | 1.075e-06 | 1.505e-03 | 7.113e-03 | 2.321e-03 | 1.250e-03 | PASS |
+| resnet18 bs8_64_train_5step | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 2.772e-09 | 0.000e+00 | PASS |
+| mobilenetv2 bs1_32_eval_1step | 0.000e+00 | 2.384e-07 | 1.149e-07 | 1.863e-09 | 0.000e+00 | 1.028e-07 | 1.863e-09 | PASS |
+| mobilenetv2 bs2_32_eval_1step | 0.000e+00 | 0.000e+00 | 1.532e-07 | 1.863e-09 | 0.000e+00 | 1.569e-10 | 1.863e-09 | PASS |
+| mobilenetv2 bs4_32_eval_1step | 0.000e+00 | 4.768e-07 | 2.325e-07 | 1.863e-09 | 0.000e+00 | 2.047e-07 | 1.863e-09 | PASS |
+| mobilenetv2 bs8_32_eval_1step | 0.000e+00 | 2.384e-07 | 5.173e-07 | 9.313e-10 | 0.000e+00 | 1.022e-07 | 9.313e-10 | PASS |
+| mobilenetv2 bs16_32_eval_1step | 1.863e-09 | 4.768e-07 | 8.266e-07 | 9.313e-10 | 0.000e+00 | 2.054e-07 | 1.863e-09 | PASS |
+| mobilenetv2 bs32_32_eval_1step | 3.725e-09 | 4.768e-07 | 1.750e-06 | 4.002e-11 | 0.000e+00 | 2.068e-07 | 1.863e-09 | PASS |
+| mobilenetv2 bs64_32_eval_1step | 3.725e-09 | 4.768e-07 | 2.384e-06 | 4.002e-11 | 0.000e+00 | 2.083e-07 | 3.725e-09 | PASS |
+| mobilenetv2 bs128_32_eval_1step | 1.863e-09 | 4.768e-07 | 4.620e-06 | 4.657e-10 | 0.000e+00 | 2.087e-07 | 3.725e-09 | PASS |
+| mobilenetv2 bs1_64_eval_1step | 0.000e+00 | 2.384e-07 | 1.110e-07 | 1.863e-09 | 0.000e+00 | 1.028e-07 | 1.863e-09 | PASS |
+| mobilenetv2 bs8_64_eval_1step | 0.000e+00 | 2.384e-07 | 5.238e-07 | 9.313e-10 | 0.000e+00 | 1.022e-07 | 1.863e-09 | PASS |
+| mobilenetv2 bs32_64_eval_1step | 1.863e-09 | 4.768e-07 | 1.901e-06 | 4.911e-11 | 0.000e+00 | 2.068e-07 | 1.863e-09 | PASS |
+| mobilenetv2 bs8_32_eval_5step | 0.000e+00 | 2.384e-07 | 5.173e-07 | 3.725e-09 | 0.000e+00 | 1.022e-07 | 2.794e-09 | PASS |
+| mobilenetv2 bs32_32_eval_5step | 3.725e-09 | 4.768e-07 | 1.750e-06 | 1.460e-05 | 0.000e+00 | 2.068e-07 | 1.000e-06 | PASS |
+| mobilenetv2 bs1_32_train_1step | 3.278e-04 | 1.755e-04 | 2.123e-01 | 2.753e+00 | 4.463e-04 | 8.280e-05 | 4.924e-04 | FAIL |
+| mobilenetv2 bs2_32_train_1step | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 1.108e-09 | 0.000e+00 | PASS |
+| mobilenetv2 bs4_32_train_1step | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 1.350e-09 | 0.000e+00 | PASS |
+| mobilenetv2 bs8_32_train_1step | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 8.262e-10 | 0.000e+00 | PASS |
+| mobilenetv2 bs16_32_train_1step | 2.533e-07 | 0.000e+00 | 1.343e-06 | 1.192e-07 | 0.000e+00 | 8.856e-10 | 3.725e-09 | PASS |
+| mobilenetv2 bs32_32_train_1step | 3.092e-07 | 0.000e+00 | 1.359e-06 | 1.192e-07 | 0.000e+00 | 7.415e-10 | 4.657e-09 | PASS |
+| mobilenetv2 bs64_32_train_1step | 3.576e-07 | 0.000e+00 | 1.345e-06 | 1.192e-07 | 0.000e+00 | 1.158e-09 | 5.588e-09 | PASS |
+| mobilenetv2 bs128_32_train_1step | 4.172e-07 | 0.000e+00 | 1.604e-06 | 5.960e-08 | 0.000e+00 | 1.264e-09 | 5.588e-09 | PASS |
+| mobilenetv2 bs8_32_train_5step | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 1.658e-09 | 0.000e+00 | PASS |
+| mobilenetv2 bs32_32_train_5step | 3.092e-07 | 0.000e+00 | 1.359e-06 | 1.303e-01 | 9.856e-02 | 7.835e-03 | 2.792e-03 | PASS |
+| mobilenetv2 bs8_64_train_5step | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 2.202e-09 | 0.000e+00 | PASS |
+
+## 单算子对齐矩阵（45 configs × CPU/CUDA）
+
+同设备同线程参考下 **CPU 45/45 PASS、CUDA 45/45 PASS（合计 90/90）**，覆盖 Conv2d dense/pointwise/depthwise、BatchNorm2d train/eval（含 split-K）、ReLU/ReLU6、MaxPool2d、AdaptiveAvgPool2d(1)、Linear、CrossEntropyLoss 与 Flatten；判据与完整网络矩阵一致。完整逐项数值表见 [`cv_op_alignment_matrix.md`](cv_op_alignment_matrix.md)，运行命令：
+
+```bash
+python3 example/cifar10/run_op_alignment.py \
+  --infini-bin build/cuda-test/align_ops_infini \
+  --work-dir /tmp/align_ops_cuda --report /tmp/align_ops_cuda.md --devices cuda
+
+python3 example/cifar10/run_op_alignment.py \
+  --infini-bin build/cpu-dnnl/align_ops_infini \
+  --work-dir /tmp/align_ops_cpu --report /tmp/align_ops_cpu.md --devices cpu
+```
 
 ## 复现命令
 
@@ -32,437 +170,20 @@ python3 example/cifar10/export_torch_weights.py --model mobilenetv2 --seed 20261
   --save-torch-state example/cifar10/weights/mobilenetv2.pth \
   --output example/cifar10/weights/mobilenetv2.bin
 
-# CPU 矩阵（PyTorch 2.16.0+cpu，AVX512 主机，启用 oneDNN 的 Release 构建）
+# CPU 完整矩阵（PyTorch 2.16.0+cpu，AVX512 主机，启用 oneDNN 的 Release 构建）
 python3 example/cifar10/run_alignment_matrix.py \
   --align-bin build/cpu-dnnl/align_matrix_infini \
-  --cpu-align-bin build/cpu-dnnl/align_matrix_infini \
   --work-dir /tmp/align_cpu --report /tmp/align_cpu.md --devices cpu --skip-export
 
-# CUDA 矩阵（PyTorch 2.13.0+cu130；脚本自动设置线程数与 CUBLAS_WORKSPACE_CONFIG）
+# CUDA 完整矩阵（PyTorch 2.13.0+cu130；脚本自动设置线程数与 CUBLAS_WORKSPACE_CONFIG）
 python3 example/cifar10/run_alignment_matrix.py \
   --align-bin build/cuda-test/align_matrix_infini \
-  --cuda-align-bin build/cuda-test/align_matrix_infini \
   --work-dir /tmp/align_cuda --report /tmp/align_cuda.md --devices cuda --skip-export
 ```
 
-## 自动生成逐项报告
+## 自动生成完整报告
 
-### resnet18 bs1_32_eval_1step [cpu] PASS
+- CPU 完整报告：[`cv_alignment_matrix_cpu_report.md`](cv_alignment_matrix_cpu_report.md)
+- CUDA 完整报告：[`cv_alignment_matrix_cuda_report.md`](cv_alignment_matrix_cuda_report.md)
 
-| tensor | count | max_abs | mean_abs | p50_abs | p95_abs | p99_abs | rel_L2 | verdict |
-|---|---:|---:|---:|---:|---:|---:|---:|---|
-| logits | 10 | 7.451e-09 | 3.912e-09 | 4.191e-09 | 7.451e-09 | 7.451e-09 | 1.543e-07 | PASS |
-| loss | 1 | 2.384e-07 | 2.384e-07 | 2.384e-07 | 2.384e-07 | 2.384e-07 | 1.026e-07 | PASS |
-| input_grad | 3072 | 4.075e-10 | 3.238e-11 | 2.183e-11 | 1.019e-10 | 2.037e-10 | 5.190e-07 | PASS |
-| param_grads | 11173962 | 5.960e-08 | 3.259e-11 | 1.091e-11 | 1.310e-10 | 2.910e-10 | 1.810e-07 | PASS |
-| after_params | 11173962 | 7.451e-09 | 3.287e-13 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 7.624e-10 | PASS |
-| buffers | 9600 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| losses | 1 | 2.384e-07 | 2.384e-07 | 2.384e-07 | 2.384e-07 | 2.384e-07 | 1.034e-07 | PASS |
-| reload_logits | 10 | 7.451e-09 | 3.586e-09 | 3.725e-09 | 7.451e-09 | 7.451e-09 | 1.421e-07 | PASS |
-
-Notes: input_grad: diagnostic (not part of the parameter-gradient threshold); losses: last column is max per-step relative deviation
-
-### resnet18 bs1_32_eval_1step [cuda] PASS
-
-| tensor | count | max_abs | mean_abs | p50_abs | p95_abs | p99_abs | rel_L2 | verdict |
-|---|---:|---:|---:|---:|---:|---:|---:|---|
-| logits | 10 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| loss | 1 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| input_grad | 3072 | 3.783e-10 | 3.595e-11 | 2.365e-11 | 1.091e-10 | 2.037e-10 | 5.608e-07 | PASS |
-| param_grads | 11173962 | 1.621e-08 | 2.427e-11 | 1.819e-12 | 1.164e-10 | 3.492e-10 | 2.107e-07 | PASS |
-| after_params | 11173962 | 7.451e-09 | 2.479e-13 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 7.512e-10 | PASS |
-| buffers | 9600 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| losses | 1 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 8.588e-10 | PASS |
-| reload_logits | 10 | 5.588e-09 | 2.934e-09 | 3.725e-09 | 4.750e-09 | 5.420e-09 | 1.146e-07 | PASS |
-
-Notes: input_grad: diagnostic (not part of the parameter-gradient threshold); losses: last column is max per-step relative deviation
-
-### resnet18 bs8_32_eval_1step [cpu] PASS
-
-| tensor | count | max_abs | mean_abs | p50_abs | p95_abs | p99_abs | rel_L2 | verdict |
-|---|---:|---:|---:|---:|---:|---:|---:|---|
-| logits | 80 | 7.451e-09 | 1.630e-09 | 1.863e-09 | 3.725e-09 | 5.979e-09 | 7.540e-08 | PASS |
-| loss | 1 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| input_grad | 24576 | 4.366e-11 | 3.892e-13 | 0.000e+00 | 2.728e-12 | 7.276e-12 | 1.580e-07 | PASS |
-| param_grads | 11173962 | 2.794e-09 | 1.813e-12 | 0.000e+00 | 7.276e-12 | 2.910e-11 | 1.032e-07 | PASS |
-| after_params | 11173962 | 3.725e-09 | 1.668e-14 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 1.712e-10 | PASS |
-| buffers | 9600 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| losses | 1 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 6.527e-10 | PASS |
-| reload_logits | 80 | 7.451e-09 | 2.445e-09 | 1.863e-09 | 6.566e-09 | 7.451e-09 | 1.034e-07 | PASS |
-
-Notes: input_grad: diagnostic (not part of the parameter-gradient threshold); losses: last column is max per-step relative deviation
-
-### resnet18 bs8_32_eval_1step [cuda] PASS
-
-| tensor | count | max_abs | mean_abs | p50_abs | p95_abs | p99_abs | rel_L2 | verdict |
-|---|---:|---:|---:|---:|---:|---:|---:|---|
-| logits | 80 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| loss | 1 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| input_grad | 24576 | 5.457e-11 | 4.713e-12 | 3.411e-12 | 1.410e-11 | 2.547e-11 | 6.625e-07 | PASS |
-| param_grads | 11173962 | 1.224e-08 | 1.977e-11 | 4.547e-12 | 7.458e-11 | 2.328e-10 | 9.238e-07 | PASS |
-| after_params | 11173962 | 1.490e-08 | 1.965e-13 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 6.340e-10 | PASS |
-| buffers | 9600 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| losses | 1 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 3.476e-11 | PASS |
-| reload_logits | 80 | 7.451e-09 | 2.730e-09 | 3.260e-09 | 7.451e-09 | 7.451e-09 | 1.178e-07 | PASS |
-
-Notes: input_grad: diagnostic (not part of the parameter-gradient threshold); losses: last column is max per-step relative deviation
-
-### resnet18 bs128_32_eval_1step [cpu] PASS
-
-| tensor | count | max_abs | mean_abs | p50_abs | p95_abs | p99_abs | rel_L2 | verdict |
-|---|---:|---:|---:|---:|---:|---:|---:|---|
-| logits | 1280 | 2.608e-08 | 4.050e-09 | 3.725e-09 | 1.118e-08 | 1.490e-08 | 1.758e-07 | PASS |
-| loss | 1 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| input_grad | 393216 | 2.728e-12 | 2.922e-14 | 0.000e+00 | 2.132e-13 | 4.755e-13 | 1.676e-07 | PASS |
-| param_grads | 11173962 | 1.863e-09 | 7.771e-13 | 1.137e-13 | 3.638e-12 | 9.095e-12 | 3.254e-07 | PASS |
-| after_params | 11173962 | 3.725e-09 | 7.299e-15 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 1.090e-10 | PASS |
-| buffers | 9600 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| losses | 1 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 1.794e-10 | PASS |
-| reload_logits | 1280 | 2.421e-08 | 4.282e-09 | 3.725e-09 | 1.118e-08 | 1.490e-08 | 1.840e-07 | PASS |
-
-Notes: input_grad: diagnostic (not part of the parameter-gradient threshold); losses: last column is max per-step relative deviation
-
-### resnet18 bs128_32_eval_1step [cuda] PASS
-
-| tensor | count | max_abs | mean_abs | p50_abs | p95_abs | p99_abs | rel_L2 | verdict |
-|---|---:|---:|---:|---:|---:|---:|---:|---|
-| logits | 1280 | 2.235e-08 | 4.013e-09 | 3.725e-09 | 1.118e-08 | 1.490e-08 | 1.737e-07 | PASS |
-| loss | 1 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| input_grad | 393216 | 6.319e-09 | 1.332e-12 | 2.274e-13 | 9.095e-13 | 1.592e-12 | 6.467e-05 | PASS |
-| param_grads | 11173962 | 2.589e-07 | 5.425e-11 | 3.666e-12 | 1.103e-10 | 1.284e-09 | 6.861e-05 | PASS |
-| after_params | 11173962 | 1.490e-08 | 5.401e-13 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 1.184e-09 | PASS |
-| buffers | 9600 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| losses | 1 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 1.794e-10 | PASS |
-| reload_logits | 1280 | 1.676e-08 | 4.144e-09 | 3.725e-09 | 1.118e-08 | 1.490e-08 | 1.739e-07 | PASS |
-
-Notes: input_grad: diagnostic (not part of the parameter-gradient threshold); losses: last column is max per-step relative deviation
-
-### resnet18 bs8_64_eval_1step [cpu] PASS
-
-| tensor | count | max_abs | mean_abs | p50_abs | p95_abs | p99_abs | rel_L2 | verdict |
-|---|---:|---:|---:|---:|---:|---:|---:|---|
-| logits | 80 | 7.451e-09 | 2.654e-09 | 2.328e-09 | 7.451e-09 | 7.451e-09 | 1.115e-07 | PASS |
-| loss | 1 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| input_grad | 98304 | 1.000e-11 | 2.101e-13 | 0.000e+00 | 1.364e-12 | 2.728e-12 | 2.177e-07 | PASS |
-| param_grads | 11173962 | 7.451e-09 | 4.141e-12 | 1.137e-13 | 2.183e-11 | 5.821e-11 | 1.706e-07 | PASS |
-| after_params | 11173962 | 3.725e-09 | 4.437e-14 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 2.778e-10 | PASS |
-| buffers | 9600 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| losses | 1 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 1.874e-09 | PASS |
-| reload_logits | 80 | 9.313e-09 | 2.375e-09 | 1.863e-09 | 7.451e-09 | 7.842e-09 | 1.016e-07 | PASS |
-
-Notes: input_grad: diagnostic (not part of the parameter-gradient threshold); losses: last column is max per-step relative deviation
-
-### resnet18 bs8_64_eval_1step [cuda] PASS
-
-| tensor | count | max_abs | mean_abs | p50_abs | p95_abs | p99_abs | rel_L2 | verdict |
-|---|---:|---:|---:|---:|---:|---:|---:|---|
-| logits | 80 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| loss | 1 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| input_grad | 98304 | 1.910e-11 | 1.334e-12 | 9.095e-13 | 3.638e-12 | 6.821e-12 | 6.816e-07 | PASS |
-| param_grads | 11173962 | 1.876e-08 | 1.981e-11 | 3.638e-12 | 7.276e-11 | 2.456e-10 | 1.066e-06 | PASS |
-| after_params | 11173962 | 7.451e-09 | 1.893e-13 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 6.166e-10 | PASS |
-| buffers | 9600 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| losses | 1 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 1.186e-09 | PASS |
-| reload_logits | 80 | 7.451e-09 | 2.066e-09 | 1.863e-09 | 7.451e-09 | 7.451e-09 | 9.082e-08 | PASS |
-
-Notes: input_grad: diagnostic (not part of the parameter-gradient threshold); losses: last column is max per-step relative deviation
-
-### resnet18 bs8_32_train_1step [cpu] PASS
-
-| tensor | count | max_abs | mean_abs | p50_abs | p95_abs | p99_abs | rel_L2 | verdict |
-|---|---:|---:|---:|---:|---:|---:|---:|---|
-| logits | 80 | 1.788e-07 | 4.414e-08 | 2.980e-08 | 1.192e-07 | 1.788e-07 | 1.356e-07 | PASS |
-| loss | 1 | 2.384e-07 | 2.384e-07 | 2.384e-07 | 2.384e-07 | 2.384e-07 | 1.026e-07 | PASS |
-| input_grad | 24576 | 2.235e-08 | 2.699e-09 | 2.095e-09 | 7.451e-09 | 1.024e-08 | 8.768e-07 | PASS |
-| param_grads | 11173962 | 4.582e-07 | 2.350e-09 | 6.985e-10 | 8.848e-09 | 2.980e-08 | 8.900e-07 | PASS |
-| after_params | 11173962 | 1.192e-07 | 2.349e-11 | 0.000e+00 | 1.091e-11 | 9.313e-10 | 7.487e-09 | PASS |
-| buffers | 9600 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| losses | 1 | 2.384e-07 | 2.384e-07 | 2.384e-07 | 2.384e-07 | 2.384e-07 | 1.044e-07 | PASS |
-| reload_logits | 80 | 7.451e-09 | 2.468e-09 | 1.863e-09 | 7.451e-09 | 7.451e-09 | 1.050e-07 | PASS |
-
-Notes: input_grad: diagnostic (not part of the parameter-gradient threshold); losses: last column is max per-step relative deviation
-
-### resnet18 bs8_32_train_1step [cuda] PASS
-
-| tensor | count | max_abs | mean_abs | p50_abs | p95_abs | p99_abs | rel_L2 | verdict |
-|---|---:|---:|---:|---:|---:|---:|---:|---|
-| logits | 80 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| loss | 1 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| input_grad | 24576 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| param_grads | 11173962 | 4.862e-06 | 4.696e-09 | 1.281e-09 | 1.118e-08 | 5.215e-08 | 3.562e-06 | PASS |
-| after_params | 11173962 | 4.843e-08 | 4.692e-11 | 0.000e+00 | 1.164e-10 | 9.313e-10 | 1.439e-08 | PASS |
-| buffers | 9600 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| losses | 1 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 1.128e-09 | PASS |
-| reload_logits | 80 | 1.118e-08 | 2.829e-09 | 1.863e-09 | 7.451e-09 | 1.118e-08 | 1.222e-07 | PASS |
-
-Notes: input_grad: diagnostic (not part of the parameter-gradient threshold); losses: last column is max per-step relative deviation
-
-### resnet18 bs8_32_train_5step [cpu] PASS
-
-| tensor | count | max_abs | mean_abs | p50_abs | p95_abs | p99_abs | rel_L2 | verdict |
-|---|---:|---:|---:|---:|---:|---:|---:|---|
-| logits | 80 | 1.788e-07 | 4.414e-08 | 2.980e-08 | 1.192e-07 | 1.788e-07 | 1.356e-07 | PASS |
-| loss | 1 | 2.384e-07 | 2.384e-07 | 2.384e-07 | 2.384e-07 | 2.384e-07 | 1.026e-07 | PASS |
-| input_grad | 24576 | 2.235e-08 | 2.699e-09 | 2.095e-09 | 7.451e-09 | 1.024e-08 | 8.768e-07 | PASS |
-| param_grads | 11173962 | 4.582e-07 | 2.350e-09 | 6.985e-10 | 8.848e-09 | 2.980e-08 | 8.900e-07 | PASS |
-| after_params | 11173962 | 4.826e-04 | 6.709e-06 | 3.279e-06 | 2.462e-05 | 5.371e-05 | 5.385e-04 | INFO |
-| buffers | 9600 | 2.955e-03 | 2.315e-04 | 1.514e-04 | 7.370e-04 | 1.191e-03 | 6.924e-04 | INFO |
-| losses | 5 | 1.779e-03 | 4.512e-04 | 8.821e-06 | 1.517e-03 | 1.726e-03 | 9.119e-03 | PASS |
-| reload_logits | 80 | 1.148e-03 | 3.811e-04 | 3.276e-04 | 9.267e-04 | 1.142e-03 | 2.494e-03 | INFO |
-
-Notes: input_grad: diagnostic (not part of the parameter-gradient threshold); after_params: end-of-multistep diagnostic (max_abs 4.826e-04 > 1e-05); buffers: end-of-multistep diagnostic (max_abs 2.955e-03 > 1e-05); losses: last column is max per-step relative deviation; reload_logits: end-of-multistep diagnostic (max_abs 1.148e-03 > 1e-04)
-
-### resnet18 bs8_32_train_5step [cuda] PASS
-
-| tensor | count | max_abs | mean_abs | p50_abs | p95_abs | p99_abs | rel_L2 | verdict |
-|---|---:|---:|---:|---:|---:|---:|---:|---|
-| logits | 80 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| loss | 1 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| input_grad | 24576 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| param_grads | 11173962 | 4.862e-06 | 4.696e-09 | 1.281e-09 | 1.118e-08 | 5.215e-08 | 3.562e-06 | PASS |
-| after_params | 11173962 | 1.459e-03 | 1.399e-05 | 7.322e-06 | 4.885e-05 | 1.103e-04 | 1.115e-03 | INFO |
-| buffers | 9600 | 7.244e-03 | 5.395e-04 | 3.538e-04 | 1.726e-03 | 2.771e-03 | 1.616e-03 | INFO |
-| losses | 5 | 1.728e-03 | 5.602e-04 | 5.984e-05 | 1.585e-03 | 1.700e-03 | 4.988e-03 | PASS |
-| reload_logits | 80 | 3.027e-03 | 1.046e-03 | 9.190e-04 | 2.811e-03 | 2.964e-03 | 6.913e-03 | INFO |
-
-Notes: input_grad: diagnostic (not part of the parameter-gradient threshold); after_params: end-of-multistep diagnostic (max_abs 1.459e-03 > 1e-05); buffers: end-of-multistep diagnostic (max_abs 7.244e-03 > 1e-05); losses: last column is max per-step relative deviation; reload_logits: end-of-multistep diagnostic (max_abs 3.027e-03 > 1e-03; rel_l2 6.913e-03 > 1e-04)
-
-### resnet18 bs8_32_eval_5step [cpu] PASS
-
-| tensor | count | max_abs | mean_abs | p50_abs | p95_abs | p99_abs | rel_L2 | verdict |
-|---|---:|---:|---:|---:|---:|---:|---:|---|
-| logits | 80 | 7.451e-09 | 1.630e-09 | 1.863e-09 | 3.725e-09 | 5.979e-09 | 7.540e-08 | PASS |
-| loss | 1 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| input_grad | 24576 | 4.366e-11 | 3.892e-13 | 0.000e+00 | 2.728e-12 | 7.276e-12 | 1.580e-07 | PASS |
-| param_grads | 11173962 | 2.794e-09 | 1.813e-12 | 0.000e+00 | 7.276e-12 | 2.910e-11 | 1.032e-07 | PASS |
-| after_params | 11173962 | 4.459e-07 | 1.346e-10 | 0.000e+00 | 9.313e-10 | 2.794e-09 | 4.038e-08 | PASS |
-| buffers | 9600 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| losses | 5 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 8.010e-10 | PASS |
-| reload_logits | 80 | 1.322e-07 | 5.228e-08 | 4.843e-08 | 1.173e-07 | 1.308e-07 | 1.729e-06 | PASS |
-
-Notes: input_grad: diagnostic (not part of the parameter-gradient threshold); after_params: end-of-multistep diagnostic; buffers: end-of-multistep diagnostic; losses: last column is max per-step relative deviation; reload_logits: end-of-multistep diagnostic
-
-### resnet18 bs8_32_eval_5step [cuda] PASS
-
-| tensor | count | max_abs | mean_abs | p50_abs | p95_abs | p99_abs | rel_L2 | verdict |
-|---|---:|---:|---:|---:|---:|---:|---:|---|
-| logits | 80 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| loss | 1 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| input_grad | 24576 | 5.457e-11 | 4.713e-12 | 3.411e-12 | 1.410e-11 | 2.547e-11 | 6.625e-07 | PASS |
-| param_grads | 11173962 | 1.224e-08 | 1.977e-11 | 4.547e-12 | 7.458e-11 | 2.328e-10 | 9.238e-07 | PASS |
-| after_params | 11173962 | 2.483e-06 | 4.707e-10 | 0.000e+00 | 2.794e-09 | 5.588e-09 | 9.763e-08 | PASS |
-| buffers | 9600 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| losses | 5 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 8.010e-10 | PASS |
-| reload_logits | 80 | 3.520e-07 | 1.786e-07 | 1.788e-07 | 3.245e-07 | 3.373e-07 | 5.350e-06 | PASS |
-
-Notes: input_grad: diagnostic (not part of the parameter-gradient threshold); after_params: end-of-multistep diagnostic; buffers: end-of-multistep diagnostic; losses: last column is max per-step relative deviation; reload_logits: end-of-multistep diagnostic
-
-### mobilenetv2 bs1_32_eval_1step [cpu] PASS
-
-| tensor | count | max_abs | mean_abs | p50_abs | p95_abs | p99_abs | rel_L2 | verdict |
-|---|---:|---:|---:|---:|---:|---:|---:|---|
-| logits | 10 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| loss | 1 | 2.384e-07 | 2.384e-07 | 2.384e-07 | 2.384e-07 | 2.384e-07 | 1.027e-07 | PASS |
-| input_grad | 3072 | 1.665e-16 | 2.823e-17 | 2.082e-17 | 7.980e-17 | 1.139e-16 | 1.131e-06 | PASS |
-| param_grads | 2237770 | 5.960e-08 | 1.198e-12 | 3.903e-18 | 1.388e-16 | 4.718e-16 | 1.149e-07 | PASS |
-| after_params | 2237770 | 1.863e-09 | 1.211e-14 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 1.466e-11 | PASS |
-| buffers | 34176 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| losses | 1 | 2.384e-07 | 2.384e-07 | 2.384e-07 | 2.384e-07 | 2.384e-07 | 1.028e-07 | PASS |
-| reload_logits | 10 | 1.863e-09 | 5.821e-10 | 1.164e-10 | 1.863e-09 | 1.863e-09 | 6.001e-08 | PASS |
-
-Notes: input_grad: diagnostic (not part of the parameter-gradient threshold); losses: last column is max per-step relative deviation
-
-### mobilenetv2 bs1_32_eval_1step [cuda] PASS
-
-| tensor | count | max_abs | mean_abs | p50_abs | p95_abs | p99_abs | rel_L2 | verdict |
-|---|---:|---:|---:|---:|---:|---:|---:|---|
-| logits | 10 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| loss | 1 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| input_grad | 3072 | 2.498e-16 | 4.054e-17 | 3.123e-17 | 1.110e-16 | 1.665e-16 | 1.613e-06 | PASS |
-| param_grads | 2237770 | 7.451e-09 | 5.384e-13 | 8.674e-19 | 5.551e-17 | 3.331e-16 | 3.835e-08 | PASS |
-| after_params | 2237770 | 5.821e-11 | 5.359e-15 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 2.655e-12 | PASS |
-| buffers | 34176 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| losses | 1 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 5.040e-10 | PASS |
-| reload_logits | 10 | 9.313e-10 | 9.313e-11 | 0.000e+00 | 5.122e-10 | 8.475e-10 | 1.892e-08 | PASS |
-
-Notes: input_grad: diagnostic (not part of the parameter-gradient threshold); losses: last column is max per-step relative deviation
-
-### mobilenetv2 bs8_32_eval_1step [cpu] PASS
-
-| tensor | count | max_abs | mean_abs | p50_abs | p95_abs | p99_abs | rel_L2 | verdict |
-|---|---:|---:|---:|---:|---:|---:|---:|---|
-| logits | 80 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| loss | 1 | 2.384e-07 | 2.384e-07 | 2.384e-07 | 2.384e-07 | 2.384e-07 | 1.034e-07 | PASS |
-| input_grad | 24576 | 2.429e-17 | 2.482e-18 | 1.735e-18 | 6.939e-18 | 1.041e-17 | 7.699e-07 | PASS |
-| param_grads | 2237770 | 4.470e-08 | 6.837e-13 | 8.132e-19 | 2.082e-17 | 1.110e-16 | 5.173e-07 | PASS |
-| after_params | 2237770 | 9.313e-10 | 6.250e-15 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 6.822e-12 | PASS |
-| buffers | 34176 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| losses | 1 | 2.384e-07 | 2.384e-07 | 2.384e-07 | 2.384e-07 | 2.384e-07 | 1.022e-07 | PASS |
-| reload_logits | 80 | 9.313e-10 | 1.193e-10 | 0.000e+00 | 9.313e-10 | 9.313e-10 | 1.869e-08 | PASS |
-
-Notes: input_grad: diagnostic (not part of the parameter-gradient threshold); losses: last column is max per-step relative deviation
-
-### mobilenetv2 bs8_32_eval_1step [cuda] PASS
-
-| tensor | count | max_abs | mean_abs | p50_abs | p95_abs | p99_abs | rel_L2 | verdict |
-|---|---:|---:|---:|---:|---:|---:|---:|---|
-| logits | 80 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| loss | 1 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| input_grad | 24576 | 4.337e-17 | 5.369e-18 | 3.903e-18 | 1.561e-17 | 2.255e-17 | 1.668e-06 | PASS |
-| param_grads | 2237770 | 2.328e-09 | 1.902e-13 | 8.403e-19 | 2.082e-17 | 1.249e-16 | 7.789e-08 | PASS |
-| after_params | 2237770 | 2.365e-11 | 1.912e-15 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 9.206e-13 | PASS |
-| buffers | 34176 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| losses | 1 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 1.863e-09 | PASS |
-| reload_logits | 80 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-
-Notes: input_grad: diagnostic (not part of the parameter-gradient threshold); losses: last column is max per-step relative deviation
-
-### mobilenetv2 bs128_32_eval_1step [cpu] PASS
-
-| tensor | count | max_abs | mean_abs | p50_abs | p95_abs | p99_abs | rel_L2 | verdict |
-|---|---:|---:|---:|---:|---:|---:|---:|---|
-| logits | 1280 | 1.863e-09 | 4.060e-10 | 0.000e+00 | 1.863e-09 | 1.863e-09 | 4.452e-08 | PASS |
-| loss | 1 | 4.768e-07 | 4.768e-07 | 4.768e-07 | 4.768e-07 | 4.768e-07 | 2.071e-07 | PASS |
-| input_grad | 393216 | 1.681e-18 | 1.532e-19 | 1.084e-19 | 4.337e-19 | 6.505e-19 | 7.493e-07 | PASS |
-| param_grads | 2237770 | 4.470e-08 | 5.816e-13 | 3.795e-19 | 1.301e-17 | 6.939e-17 | 4.620e-06 | PASS |
-| after_params | 2237770 | 4.657e-10 | 5.193e-15 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 3.822e-12 | PASS |
-| buffers | 34176 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| losses | 1 | 4.768e-07 | 4.768e-07 | 4.768e-07 | 4.768e-07 | 4.768e-07 | 2.087e-07 | PASS |
-| reload_logits | 1280 | 3.725e-09 | 5.177e-10 | 0.000e+00 | 1.863e-09 | 1.863e-09 | 5.215e-08 | PASS |
-
-Notes: input_grad: diagnostic (not part of the parameter-gradient threshold); losses: last column is max per-step relative deviation
-
-### mobilenetv2 bs128_32_eval_1step [cuda] PASS
-
-| tensor | count | max_abs | mean_abs | p50_abs | p95_abs | p99_abs | rel_L2 | verdict |
-|---|---:|---:|---:|---:|---:|---:|---:|---|
-| logits | 1280 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| loss | 1 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| input_grad | 393216 | 3.903e-18 | 3.392e-19 | 2.439e-19 | 9.758e-19 | 1.464e-18 | 1.666e-06 | PASS |
-| param_grads | 2237770 | 1.572e-09 | 1.343e-13 | 2.982e-19 | 7.806e-18 | 4.337e-17 | 5.766e-07 | PASS |
-| after_params | 2237770 | 1.572e-11 | 1.338e-15 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 6.589e-13 | PASS |
-| buffers | 34176 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| losses | 1 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 1.618e-09 | PASS |
-| reload_logits | 1280 | 9.313e-10 | 7.276e-13 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 1.568e-09 | PASS |
-
-Notes: input_grad: diagnostic (not part of the parameter-gradient threshold); losses: last column is max per-step relative deviation
-
-### mobilenetv2 bs8_64_eval_1step [cpu] PASS
-
-| tensor | count | max_abs | mean_abs | p50_abs | p95_abs | p99_abs | rel_L2 | verdict |
-|---|---:|---:|---:|---:|---:|---:|---:|---|
-| logits | 80 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| loss | 1 | 2.384e-07 | 2.384e-07 | 2.384e-07 | 2.384e-07 | 2.384e-07 | 1.034e-07 | PASS |
-| input_grad | 98304 | 1.041e-17 | 9.766e-19 | 7.047e-19 | 2.819e-18 | 4.120e-18 | 7.617e-07 | PASS |
-| param_grads | 2237770 | 4.470e-08 | 6.458e-13 | 7.047e-19 | 2.342e-17 | 1.388e-16 | 5.238e-07 | PASS |
-| after_params | 2237770 | 9.313e-10 | 5.876e-15 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 6.809e-12 | PASS |
-| buffers | 34176 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| losses | 1 | 2.384e-07 | 2.384e-07 | 2.384e-07 | 2.384e-07 | 2.384e-07 | 1.022e-07 | PASS |
-| reload_logits | 80 | 1.863e-09 | 1.426e-10 | 0.000e+00 | 9.313e-10 | 1.127e-09 | 2.258e-08 | PASS |
-
-Notes: input_grad: diagnostic (not part of the parameter-gradient threshold); losses: last column is max per-step relative deviation
-
-### mobilenetv2 bs8_64_eval_1step [cuda] PASS
-
-| tensor | count | max_abs | mean_abs | p50_abs | p95_abs | p99_abs | rel_L2 | verdict |
-|---|---:|---:|---:|---:|---:|---:|---:|---|
-| logits | 80 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| loss | 1 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| input_grad | 98304 | 2.168e-17 | 2.132e-18 | 1.518e-18 | 6.072e-18 | 9.107e-18 | 1.663e-06 | PASS |
-| param_grads | 2237770 | 1.630e-09 | 1.461e-13 | 7.047e-19 | 1.995e-17 | 1.422e-16 | 6.225e-08 | PASS |
-| after_params | 2237770 | 1.637e-11 | 1.462e-15 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 7.214e-13 | PASS |
-| buffers | 34176 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| losses | 1 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 1.863e-09 | PASS |
-| reload_logits | 80 | 9.313e-10 | 1.164e-11 | 0.000e+00 | 0.000e+00 | 1.956e-10 | 6.341e-09 | PASS |
-
-Notes: input_grad: diagnostic (not part of the parameter-gradient threshold); losses: last column is max per-step relative deviation
-
-### mobilenetv2 bs8_32_train_1step [cpu] PASS
-
-| tensor | count | max_abs | mean_abs | p50_abs | p95_abs | p99_abs | rel_L2 | verdict |
-|---|---:|---:|---:|---:|---:|---:|---:|---|
-| logits | 80 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| loss | 1 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| input_grad | 24576 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| param_grads | 2237770 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| after_params | 2237770 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| buffers | 34176 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| losses | 1 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 8.262e-10 | PASS |
-| reload_logits | 80 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-
-Notes: input_grad: diagnostic (not part of the parameter-gradient threshold); losses: last column is max per-step relative deviation
-
-### mobilenetv2 bs8_32_train_1step [cuda] PASS
-
-| tensor | count | max_abs | mean_abs | p50_abs | p95_abs | p99_abs | rel_L2 | verdict |
-|---|---:|---:|---:|---:|---:|---:|---:|---|
-| logits | 80 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| loss | 1 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| input_grad | 24576 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| param_grads | 2237770 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| after_params | 2237770 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| buffers | 34176 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| losses | 1 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 1.804e-09 | PASS |
-| reload_logits | 80 | 3.725e-09 | 8.586e-10 | 5.821e-10 | 1.863e-09 | 2.622e-09 | 8.013e-08 | PASS |
-
-Notes: input_grad: diagnostic (not part of the parameter-gradient threshold); losses: last column is max per-step relative deviation
-
-### mobilenetv2 bs8_32_train_5step [cpu] PASS
-
-| tensor | count | max_abs | mean_abs | p50_abs | p95_abs | p99_abs | rel_L2 | verdict |
-|---|---:|---:|---:|---:|---:|---:|---:|---|
-| logits | 80 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| loss | 1 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| input_grad | 24576 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| param_grads | 2237770 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| after_params | 2237770 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| buffers | 34176 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| losses | 5 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 1.658e-09 | PASS |
-| reload_logits | 80 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-
-Notes: input_grad: diagnostic (not part of the parameter-gradient threshold); after_params: end-of-multistep diagnostic; buffers: end-of-multistep diagnostic; losses: last column is max per-step relative deviation; reload_logits: end-of-multistep diagnostic
-
-### mobilenetv2 bs8_32_train_5step [cuda] PASS
-
-| tensor | count | max_abs | mean_abs | p50_abs | p95_abs | p99_abs | rel_L2 | verdict |
-|---|---:|---:|---:|---:|---:|---:|---:|---|
-| logits | 80 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| loss | 1 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| input_grad | 24576 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| param_grads | 2237770 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| after_params | 2237770 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| buffers | 34176 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| losses | 5 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 2.221e-09 | PASS |
-| reload_logits | 80 | 2.980e-08 | 4.936e-09 | 3.725e-09 | 1.490e-08 | 1.803e-08 | 9.576e-08 | PASS |
-
-Notes: input_grad: diagnostic (not part of the parameter-gradient threshold); after_params: end-of-multistep diagnostic; buffers: end-of-multistep diagnostic; losses: last column is max per-step relative deviation; reload_logits: end-of-multistep diagnostic
-
-### mobilenetv2 bs8_32_eval_5step [cpu] PASS
-
-| tensor | count | max_abs | mean_abs | p50_abs | p95_abs | p99_abs | rel_L2 | verdict |
-|---|---:|---:|---:|---:|---:|---:|---:|---|
-| logits | 80 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| loss | 1 | 2.384e-07 | 2.384e-07 | 2.384e-07 | 2.384e-07 | 2.384e-07 | 1.034e-07 | PASS |
-| input_grad | 24576 | 2.429e-17 | 2.482e-18 | 1.735e-18 | 6.939e-18 | 1.041e-17 | 7.699e-07 | PASS |
-| param_grads | 2237770 | 4.470e-08 | 6.837e-13 | 8.132e-19 | 2.082e-17 | 1.110e-16 | 5.173e-07 | PASS |
-| after_params | 2237770 | 3.725e-09 | 6.216e-14 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 4.218e-11 | PASS |
-| buffers | 34176 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| losses | 5 | 2.384e-07 | 4.768e-08 | 0.000e+00 | 1.907e-07 | 2.289e-07 | 1.022e-07 | PASS |
-| reload_logits | 80 | 2.794e-09 | 6.716e-10 | 2.328e-10 | 1.863e-09 | 2.058e-09 | 6.777e-08 | PASS |
-
-Notes: input_grad: diagnostic (not part of the parameter-gradient threshold); after_params: end-of-multistep diagnostic; buffers: end-of-multistep diagnostic; losses: last column is max per-step relative deviation; reload_logits: end-of-multistep diagnostic
-
-### mobilenetv2 bs8_32_eval_5step [cuda] PASS
-
-| tensor | count | max_abs | mean_abs | p50_abs | p95_abs | p99_abs | rel_L2 | verdict |
-|---|---:|---:|---:|---:|---:|---:|---:|---|
-| logits | 80 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| loss | 1 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| input_grad | 24576 | 4.337e-17 | 5.369e-18 | 3.903e-18 | 1.561e-17 | 2.255e-17 | 1.668e-06 | PASS |
-| param_grads | 2237770 | 2.328e-09 | 1.902e-13 | 8.403e-19 | 2.082e-17 | 1.249e-16 | 7.789e-08 | PASS |
-| after_params | 2237770 | 2.328e-10 | 1.560e-14 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 8.135e-12 | PASS |
-| buffers | 34176 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| losses | 5 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 1.863e-09 | PASS |
-| reload_logits | 80 | 1.863e-09 | 7.931e-11 | 0.000e+00 | 2.328e-10 | 1.863e-09 | 2.371e-08 | PASS |
-
-Notes: input_grad: diagnostic (not part of the parameter-gradient threshold); after_params: end-of-multistep diagnostic; buffers: end-of-multistep diagnostic; losses: last column is max per-step relative deviation; reload_logits: end-of-multistep diagnostic
+（自动报告保留每个 case 的 `max_abs / mean_abs / p50 / p95 / p99 / rel_L2 / verdict` 全部原始行，未删改；本页紧凑表取各 case 关键列，完整分布请查对应报告。）

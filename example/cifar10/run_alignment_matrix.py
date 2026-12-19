@@ -1,8 +1,8 @@
 """Run the full CIFAR-10 alignment matrix against PyTorch references.
 
-Covers both models, batch sizes 1/8/128, resolution 32/64, eval/train BN modes,
-a single SGD step (logits/loss/grads/optimizer-step params/running stats) and a
-multi-step loss trend, plus checkpoint reload, on CPU and CUDA.
+Covers both models across batch sizes 1/2/4/8/16/32/64/128, resolution 32/64,
+eval/train BN modes, a single SGD step (logits/loss/grads/optimizer-step params/
+running stats) and 5-step loss trends, plus checkpoint reload, on CPU and CUDA.
 """
 
 import argparse
@@ -11,23 +11,19 @@ import subprocess
 import sys
 from pathlib import Path
 
-CONFIGS = [
-    # model, batch, height, width, bn_train, steps, tag
-    ("resnet18", 1, 32, 32, False, 1, "bs1_32_eval_1step"),
-    ("resnet18", 8, 32, 32, False, 1, "bs8_32_eval_1step"),
-    ("resnet18", 128, 32, 32, False, 1, "bs128_32_eval_1step"),
-    ("resnet18", 8, 64, 64, False, 1, "bs8_64_eval_1step"),
-    ("resnet18", 8, 32, 32, True, 1, "bs8_32_train_1step"),
-    ("resnet18", 8, 32, 32, True, 5, "bs8_32_train_5step"),
-    ("resnet18", 8, 32, 32, False, 5, "bs8_32_eval_5step"),
-    ("mobilenetv2", 1, 32, 32, False, 1, "bs1_32_eval_1step"),
-    ("mobilenetv2", 8, 32, 32, False, 1, "bs8_32_eval_1step"),
-    ("mobilenetv2", 128, 32, 32, False, 1, "bs128_32_eval_1step"),
-    ("mobilenetv2", 8, 64, 64, False, 1, "bs8_64_eval_1step"),
-    ("mobilenetv2", 8, 32, 32, True, 1, "bs8_32_train_1step"),
-    ("mobilenetv2", 8, 32, 32, True, 5, "bs8_32_train_5step"),
-    ("mobilenetv2", 8, 32, 32, False, 5, "bs8_32_eval_5step"),
-]
+CONFIGS = []
+for _model in ("resnet18", "mobilenetv2"):
+    for _bs in (1, 2, 4, 8, 16, 32, 64, 128):
+        CONFIGS.append((_model, _bs, 32, 32, False, 1, f"bs{_bs}_32_eval_1step"))
+    for _bs in (1, 8, 32):
+        CONFIGS.append((_model, _bs, 64, 64, False, 1, f"bs{_bs}_64_eval_1step"))
+    for _bs in (8, 32):
+        CONFIGS.append((_model, _bs, 32, 32, False, 5, f"bs{_bs}_32_eval_5step"))
+    for _bs in (1, 2, 4, 8, 16, 32, 64, 128):
+        CONFIGS.append((_model, _bs, 32, 32, True, 1, f"bs{_bs}_32_train_1step"))
+    for _bs in (8, 32):
+        CONFIGS.append((_model, _bs, 32, 32, True, 5, f"bs{_bs}_32_train_5step"))
+    CONFIGS.append((_model, 8, 64, 64, True, 5, "bs8_64_train_5step"))
 
 
 def run(cmd, **kwargs):

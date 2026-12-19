@@ -1,5 +1,7 @@
+#include <array>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <vector>
 
@@ -16,6 +18,8 @@
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
 #include "infini_train/src/kernels/cuda/common/gemm.cuh"
 
+#include <cublasLt.h>
+
 namespace infini_train::kernels::cuda {
 
 template <typename T>
@@ -28,6 +32,79 @@ __global__ void BiasCopyKernel(T *output, const T *bias, int bs,
   int j = idx % out_features;
   output[idx] = bias[j];
 }
+
+namespace {
+// FP32 GEMM + bias epilogue via cuBLASLt, matching PyTorch's CUDA addmm path.
+// The plain cublasGemmEx beta=1/pre-filled bias path rounds differently for
+// larger batch shapes; cuBLASLt fuses the bias into the epilogue like PyTorch.
+void GemmAndBiasLt(const Device &device, GemmTranspose trans_a, int m, int n,
+                   int k, const void *A, int lda, const void *B, int ldb,
+                   const void *bias, void *C, int ldc, cudaStream_t stream) {
+  constexpr int kMaxDevices = 8;
+  static std::array<cublasLtHandle_t, kMaxDevices> handles{};
+  static std::array<void *, kMaxDevices> workspaces{};
+  static std::mutex mutex;
+  CHECK_GE(device.index(), 0);
+  CHECK_LT(device.index(), kMaxDevices);
+  {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (handles.at(device.index()) == nullptr) {
+      CUBLAS_CHECK(cublasLtCreate(&handles.at(device.index())));
+      constexpr size_t kWorkspaceBytes = 1ull * 1024 * 1024;
+      CUDA_CHECK(cudaMalloc(&workspaces.at(device.index()), kWorkspaceBytes));
+    }
+  }
+  cublasLtHandle_t lt = handles.at(device.index());
+  void *workspace = workspaces.at(device.index());
+  constexpr size_t kWorkspaceBytes = 1ull * 1024 * 1024;
+
+  const cublasOperation_t op_a =
+      trans_a == GemmTranspose::kTranspose ? CUBLAS_OP_T : CUBLAS_OP_N;
+  const cublasOperation_t op_b = CUBLAS_OP_N;
+  cublasLtMatrixLayout_t layout_a = nullptr;
+  cublasLtMatrixLayout_t layout_b = nullptr;
+  cublasLtMatrixLayout_t layout_c = nullptr;
+  CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&layout_a, CUDA_R_32F,
+                                          op_a == CUBLAS_OP_N ? m : k,
+                                          op_a == CUBLAS_OP_N ? k : m, lda));
+  CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&layout_b, CUDA_R_32F, k, n, ldb));
+  CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&layout_c, CUDA_R_32F, m, n, ldc));
+  cublasLtMatmulDesc_t op_desc = nullptr;
+  CUBLAS_CHECK(
+      cublasLtMatmulDescCreate(&op_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F));
+  CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(
+      op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &op_a, sizeof(op_a)));
+  CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(
+      op_desc, CUBLASLT_MATMUL_DESC_TRANSB, &op_b, sizeof(op_b)));
+  const cublasLtEpilogue_t epilogue = CUBLASLT_EPILOGUE_BIAS;
+  CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(
+      op_desc, CUBLASLT_MATMUL_DESC_EPILOGUE, &epilogue, sizeof(epilogue)));
+  CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(
+      op_desc, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias, sizeof(bias)));
+
+  cublasLtMatmulPreference_t pref = nullptr;
+  CUBLAS_CHECK(cublasLtMatmulPreferenceCreate(&pref));
+  CUBLAS_CHECK(cublasLtMatmulPreferenceSetAttribute(
+      pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &kWorkspaceBytes,
+      sizeof(kWorkspaceBytes)));
+  cublasLtMatmulHeuristicResult_t result{};
+  int found = 0;
+  CUBLAS_CHECK(cublasLtMatmulAlgoGetHeuristic(lt, op_desc, layout_a, layout_b,
+                                              layout_c, layout_c, pref, 1,
+                                              &result, &found));
+  CHECK_GT(found, 0) << "cuBLASLt found no GEMM+bias algorithm";
+  const float alpha = 1.0f;
+  const float beta = 0.0f;
+  CUBLAS_CHECK(cublasLtMatmul(lt, op_desc, &alpha, A, layout_a, B, layout_b,
+                              &beta, C, layout_c, C, layout_c, &result.algo,
+                              workspace, kWorkspaceBytes, stream));
+  CUBLAS_CHECK(cublasLtMatmulPreferenceDestroy(pref));
+  CUBLAS_CHECK(cublasLtMatmulDescDestroy(op_desc));
+  CUBLAS_CHECK(cublasLtMatrixLayoutDestroy(layout_c));
+  CUBLAS_CHECK(cublasLtMatrixLayoutDestroy(layout_b));
+  CUBLAS_CHECK(cublasLtMatrixLayoutDestroy(layout_a));
+}
+}  // namespace
 
 std::shared_ptr<Tensor> LinearForward(const std::shared_ptr<Tensor> &input,
                                       const std::shared_ptr<Tensor> &weight,
@@ -74,23 +151,29 @@ std::shared_ptr<Tensor> LinearForward(const std::shared_ptr<Tensor> &input,
               ->GetStream(device))
           ->cuda_stream();
 
+  const bool use_sgemv = bs == 1 && dtype == DataType::kFLOAT32;
   const float beta = bias ? 1.0f : 0.0f;
+  // Sgemv keeps the pre-filled bias + beta=1 path; cuBLASLt is only used for
+  // GEMM shapes (bs > 1), where it fuses the bias epilogue like PyTorch.
+  const bool use_lt_bias = bias && dtype == DataType::kFLOAT32 && !use_sgemv;
   if (bias) {
     CHECK_EQ(bias->Dims().size(), 1);
     CHECK_EQ(bias->Dims()[0], out_features);
-    int threads_per_block = 256;
-    int num_blocks =
-        (bs * out_features + threads_per_block - 1) / threads_per_block;
+    if (!use_lt_bias) {
+      int threads_per_block = 256;
+      int num_blocks =
+          (bs * out_features + threads_per_block - 1) / threads_per_block;
 
-    core::cuda::DispatchCudaFunc<DataType::kFLOAT32, DataType::kFLOAT16,
-                                 DataType::kBFLOAT16>(
-        dtype,
-        [=]<typename T>() {
-          BiasCopyKernel<<<num_blocks, threads_per_block, 0, cuda_stream>>>(
-              static_cast<T *>(output->DataPtr()),
-              static_cast<const T *>(bias->DataPtr()), bs, out_features);
-        },
-        "CUDA LinearForward");
+      core::cuda::DispatchCudaFunc<DataType::kFLOAT32, DataType::kFLOAT16,
+                                   DataType::kBFLOAT16>(
+          dtype,
+          [=]<typename T>() {
+            BiasCopyKernel<<<num_blocks, threads_per_block, 0, cuda_stream>>>(
+                static_cast<T *>(output->DataPtr()),
+                static_cast<const T *>(bias->DataPtr()), bs, out_features);
+          },
+          "CUDA LinearForward");
+    }
   }
   // In the no-bias path, beta=0 makes cuBLAS fully overwrite output; no Fill is
   // needed.
@@ -98,7 +181,7 @@ std::shared_ptr<Tensor> LinearForward(const std::shared_ptr<Tensor> &input,
   // When bs==1 and fp32, use cublasSgemv (more efficient than GEMM for
   // matrix-vector). cublasSgemv does not support bf16, so bf16 falls through to
   // Gemm.
-  if (bs == 1 && dtype == DataType::kFLOAT32) {
+  if (use_sgemv) {
     SgemvCuda(
         device,
         SgemvParams{
@@ -113,6 +196,15 @@ std::shared_ptr<Tensor> LinearForward(const std::shared_ptr<Tensor> &input,
             .alpha = 1.0f,
             .beta = beta,
         });
+  } else if (use_lt_bias) {
+    GemmAndBiasLt(
+        device,
+        transpose ? GemmTranspose::kTranspose : GemmTranspose::kNoTranspose,
+        static_cast<int>(out_features), static_cast<int>(bs),
+        static_cast<int>(in_features), weight->DataPtr(),
+        static_cast<int>(transpose ? in_features : out_features),
+        input->DataPtr(), static_cast<int>(in_features), bias->DataPtr(),
+        output->DataPtr(), static_cast<int>(out_features), cuda_stream);
   } else {
     // cuBLAS is colmun-major
     // - if a is transposed:

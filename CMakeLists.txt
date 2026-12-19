@@ -310,6 +310,11 @@ add_executable(align_matrix_infini
 )
 link_infini_train_exe(align_matrix_infini)
 
+add_executable(align_ops_infini
+  example/cifar10/align_ops_infini.cc
+)
+link_infini_train_exe(align_ops_infini)
+
 if(USE_CUDA)
   add_executable(bench_vision_ops example/cifar10/bench_vision_ops.cc)
   link_infini_train_exe(bench_vision_ops)

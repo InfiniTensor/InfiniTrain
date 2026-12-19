@@ -284,9 +284,7 @@ std::vector<ConvPlan> BuildPlans(ConvKind kind, const ConvGeom &g,
 }
 
 ConvPlan GetPlan(ConvKind kind, const ConvGeom &g, int device_index,
-                 cudnnHandle_t handle, const std::vector<void *> &data_ptrs,
-                 const std::vector<int64_t> &uids, cudaStream_t stream,
-                 DataType dtype) {
+                 cudnnHandle_t handle, DataType dtype) {
   const std::string key = PlanKey(kind, g, device_index, dtype);
   static std::mutex mutex;
   static std::unordered_map<std::string, ConvPlan> cache;
@@ -298,48 +296,13 @@ ConvPlan GetPlan(ConvKind kind, const ConvGeom &g, int device_index,
     }
   }
   std::vector<ConvPlan> plans = BuildPlans(kind, g, handle, dtype);
+  // Keep cuDNN's first deterministic heuristic plan, which matches PyTorch's
+  // deterministic FP32 cuDNN schedule bitwise for every geometry tested. Timing
+  // alternative deterministic engines was evaluated and rejected: several
+  // batch>=32 / 64x64 configurations selected plans whose small gradient
+  // differences were amplified past the 5-step loss threshold (and the choice
+  // could depend on transient GPU load).
   ConvPlan best = plans.front();
-  // For dense 3x3 FP32 convolutions the heuristic's first deterministic
-  // engine is not always the fastest deterministic engine on Ampere-class
-  // GPUs. Time the filtered deterministic candidates once per geometry and
-  // switch only when another engine is at least 5% faster; this keeps
-  // near-tied heuristic choices stable across processes while recovering
-  // 17-29% on ResNet-18 backward convolutions. 1x1 convolutions keep the
-  // heuristic order because changing their reduction schedule accumulates a
-  // larger multi-step drift on MobileNetV2.
-  if (dtype == DataType::kFLOAT32 && g.groups == 1 && g.r == 3 && g.s == 3 &&
-      plans.size() > 1) {
-    cudaEvent_t a, b;
-    CUDA_CHECK(cudaEventCreate(&a));
-    CUDA_CHECK(cudaEventCreate(&b));
-    auto time_plan = [&](const ConvPlan &plan) {
-      double ms = 1e30;
-      for (int rep = 0; rep < 3; ++rep) {
-        cudaEventRecord(a, stream);
-        ExecutePlan(plan, data_ptrs, uids, device_index, handle, stream);
-        cudaEventRecord(b, stream);
-        cudaEventSynchronize(b);
-        float t = 0.0f;
-        cudaEventElapsedTime(&t, a, b);
-        ms = std::min(ms, static_cast<double>(t));
-      }
-      return ms;
-    };
-    const double heuristic_ms = time_plan(plans.front());
-    double best_ms = heuristic_ms;
-    for (size_t i = 1; i < plans.size(); ++i) {
-      const double ms = time_plan(plans[i]);
-      if (ms < best_ms) {
-        best_ms = ms;
-        best = plans[i];
-      }
-    }
-    if (best_ms * 1.05 > heuristic_ms) {
-      best = plans.front();
-    }
-    cudaEventDestroy(a);
-    cudaEventDestroy(b);
-  }
   std::lock_guard<std::mutex> lock(mutex);
   cache[key] = best;
   return best;
@@ -376,8 +339,7 @@ std::shared_ptr<Tensor> CudnnConv(ConvKind kind, const ConvGeom &g,
   } else {
     uids = {'x', 'y', 'w'};
   }
-  const auto plan =
-      GetPlan(kind, g, device.index(), handle, ptrs, uids, stream, dtype);
+  const auto plan = GetPlan(kind, g, device.index(), handle, dtype);
   ExecutePlan(plan, ptrs, uids, device.index(), handle, stream);
   return nullptr;
 }

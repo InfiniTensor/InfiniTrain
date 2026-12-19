@@ -52,7 +52,7 @@ python3 example/cifar10/export_torch_weights.py \
 - `test_module_mode.cc`：递归 train/eval、parameter/buffer 区分与层级命名。
 - checkpoint / optimizer / distributed 测试覆盖状态往返、更新与 2-rank 梯度同步；完整执行结果应在提交报告中连同 CI/本地运行日志注明。
 
-这些测试证明了列出的行为点，不等价于完整 PyTorch 全算子兼容。对齐脚本默认保留所有权重为 0.01 的诊断模式；它会使 ResNet 残差激活极端放大，因此旧版 `docs/cv_network_alignment.md` 表格中的绝对误差不代表常规初始化或真实训练数据表现。该文档现另列共享正常尺度权重的 CPU/CUDA logits、loss 和梯度结果；完整 batch/分辨率/BN 模式/一步 optimizer/训练态 BN running stats/多步 loss 矩阵见 [`cv_alignment_matrix.md`](cv_alignment_matrix.md)，采用同设备 PyTorch 参考并已 28/28 通过。
+这些测试证明了列出的行为点，不等价于完整 PyTorch 全算子兼容。对齐脚本默认保留所有权重为 0.01 的诊断模式；它会使 ResNet 残差激活极端放大，因此旧版 `docs/cv_network_alignment.md` 表格中的绝对误差不代表常规初始化或真实训练数据表现。该文档现另列共享正常尺度权重的 CPU/CUDA logits、loss 和梯度结果；完整 batch/分辨率/BN 模式/一步 optimizer/训练态 BN running stats/多步 loss 矩阵及单算子矩阵见 [`cv_alignment_matrix.md`](cv_alignment_matrix.md)，采用同设备 PyTorch 参考：CUDA 48/48 PASS，CPU 47/48 PASS（唯一失败 case 根因与分布已披露），单算子 CPU/CUDA 各 45/45 PASS。
 
 ## 5. 已知差异和后续边界
 

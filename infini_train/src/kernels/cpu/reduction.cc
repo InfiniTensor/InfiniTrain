@@ -142,23 +142,10 @@ std::shared_ptr<Tensor> ReduceOpBackward(
 namespace {
 // Reproduce PyTorch's CPU cascade sum for contiguous float reductions. It is
 // used by AdaptiveAvgPool2d(1) (which PyTorch implements as mean({-1, -2})).
-int ReductionVecWidth() {
-#if defined(__x86_64__) || defined(__i386__)
-  static const int width = []() {
-    __builtin_cpu_init();
-    if (__builtin_cpu_supports("avx512f")) {
-      return 16;
-    }
-    if (__builtin_cpu_supports("avx2")) {
-      return 8;
-    }
-    return 16;
-  }();
-  return width;
-#else
-  return 8;
-#endif
-}
+// PyTorch 2.16's CPU sum path reduces 8 float lanes per vector even on
+// AVX-512 hosts (measured directly against torch.sum on Xeon 8358P; using a
+// 16-lane model here leaves a 1-ULP mismatch for 4x4 GAP inputs).
+int ReductionVecWidth() { return 8; }
 
 struct Vec16 {
   float v[16] = {};
