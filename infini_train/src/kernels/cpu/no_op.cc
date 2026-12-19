@@ -1,11 +1,8 @@
 #include <stdint.h>
 
-#include <functional>
 #include <memory>
-#include <numeric>
+#include <stdexcept>
 #include <vector>
-
-#include "glog/logging.h"
 
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
@@ -14,22 +11,20 @@
 namespace infini_train::kernels::cpu {
 std::shared_ptr<Tensor> NoOpForward(const std::shared_ptr<Tensor> &input,
                                     const std::vector<int64_t> &dims) {
-  const int64_t num_elements =
-      std::accumulate(dims.begin(), dims.end(), 1, std::multiplies<int64_t>());
-  CHECK_EQ(input->NumElements(), num_elements);
-
   auto output = std::make_shared<Tensor>(*input, 0, dims);
+  if (input->NumElements() != output->NumElements()) {
+    throw std::invalid_argument("NoOpForward: element count mismatch");
+  }
   return output;
 }
 
 std::shared_ptr<Tensor> NoOpBackward(
     const std::vector<int64_t> &dims,
     const std::shared_ptr<Tensor> &grad_output) {
-  auto num_elements =
-      std::accumulate(dims.begin(), dims.end(), 1, std::multiplies<int64_t>());
-  CHECK_EQ(num_elements, grad_output->NumElements());
-
   auto grad_input = std::make_shared<Tensor>(*grad_output, 0, dims);
+  if (grad_input->NumElements() != grad_output->NumElements()) {
+    throw std::invalid_argument("NoOpBackward: element count mismatch");
+  }
   return grad_input;
 }
 }  // namespace infini_train::kernels::cpu

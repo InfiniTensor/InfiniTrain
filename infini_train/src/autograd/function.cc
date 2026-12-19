@@ -108,6 +108,7 @@ void FunctionCtx::SaveVariables(
         break;
       }
     }
+    entry.binding = tensor->PinBinding();
     auto tensor_to_save = is_output ? tensor->Detach() : tensor;
     if (tls_saved_tensor_hooks.empty()) {
       entry.tensor = std::move(tensor_to_save);

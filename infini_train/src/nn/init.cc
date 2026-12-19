@@ -17,14 +17,9 @@
 
 #include "glog/logging.h"
 
-#include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/tensor.h"
-
-namespace infini_train::core {
-class Stream;
-}  // namespace infini_train::core
 
 namespace infini_train::nn::init {
 namespace {
@@ -68,15 +63,7 @@ std::shared_ptr<Tensor> Normal(const std::shared_ptr<Tensor> &tensor,
   });
 #endif
 
-  auto device = tensor->GetDevice();
-  core::DeviceGuard guard(device);
-  auto impl = core::GetDeviceGuardImpl(device.type());
-
-  impl->MemcpyAsync(
-      tensor->DataPtr(), buffer.data(), num_elements * sizeof(float),
-      device.type() == Device::DeviceType::kCPU ? core::MemcpyKind::kD2D
-                                                : core::MemcpyKind::kH2D,
-      impl->GetStream(device));
+  tensor->CopyFromHost(buffer.data(), buffer.size() * sizeof(float));
   return tensor;
 }
 
@@ -178,17 +165,7 @@ std::shared_ptr<Tensor> Uniform(const std::shared_ptr<Tensor> &tensor, float a,
   });
 #endif
 
-  auto device = tensor->GetDevice();
-
-  core::DeviceGuard guard(device);
-  auto impl = core::GetDeviceGuardImpl(device.type());
-
-  impl->MemcpyAsync(
-      tensor->DataPtr(), buffer.data(), num_elements * sizeof(float),
-      device.type() == Device::DeviceType::kCPU ? core::MemcpyKind::kD2D
-                                                : core::MemcpyKind::kH2D,
-      impl->GetStream(device));
-
+  tensor->CopyFromHost(buffer.data(), buffer.size() * sizeof(float));
   return tensor;
 }
 
@@ -199,17 +176,7 @@ std::shared_ptr<Tensor> Ones(const std::shared_ptr<Tensor> &tensor) {
   const int64_t num_elements = tensor->NumElements();
   std::vector<float> buffer(num_elements, 1.0f);
 
-  auto device = tensor->GetDevice();
-  core::DeviceGuard guard(device);
-
-  auto impl = core::GetDeviceGuardImpl(device.type());
-
-  impl->MemcpyAsync(
-      tensor->DataPtr(), buffer.data(), num_elements * sizeof(float),
-      device.type() == Device::DeviceType::kCPU ? core::MemcpyKind::kD2D
-                                                : core::MemcpyKind::kH2D,
-      impl->GetStream(device));
-
+  tensor->CopyFromHost(buffer.data(), buffer.size() * sizeof(float));
   return tensor;
 }
 
@@ -220,17 +187,7 @@ std::shared_ptr<Tensor> Zeros(const std::shared_ptr<Tensor> &tensor) {
   const int64_t num_elements = tensor->NumElements();
   std::vector<float> buffer(num_elements, 0.0f);
 
-  auto device = tensor->GetDevice();
-  core::DeviceGuard guard(device);
-
-  auto impl = core::GetDeviceGuardImpl(device.type());
-
-  impl->MemcpyAsync(
-      tensor->DataPtr(), buffer.data(), num_elements * sizeof(float),
-      device.type() == Device::DeviceType::kCPU ? core::MemcpyKind::kD2D
-                                                : core::MemcpyKind::kH2D,
-      impl->GetStream(device));
-
+  tensor->CopyFromHost(buffer.data(), buffer.size() * sizeof(float));
   return tensor;
 }
 
@@ -238,8 +195,7 @@ std::shared_ptr<Tensor> Zeros(const std::shared_ptr<Tensor> &tensor) {
   case DATA_TYPE: {                                                    \
     std::vector<TYPE> buffer(num_elements);                            \
     std::iota(buffer.begin(), buffer.end(), static_cast<TYPE>(start)); \
-    impl->MemcpyAsync(tensor->DataPtr(), buffer.data(),                \
-                      num_elements * sizeof(TYPE), kind, stream);      \
+    tensor->CopyFromHost(buffer.data(), buffer.size() * sizeof(TYPE)); \
     break;                                                             \
   }
 
@@ -248,13 +204,6 @@ std::shared_ptr<Tensor> Arange(int64_t start, int64_t end, DataType dtype,
   const int64_t num_elements = end - start;
   auto tensor = std::make_shared<Tensor>(std::vector<int64_t>{num_elements},
                                          dtype, device);
-
-  core::DeviceGuard guard(device);
-  auto *impl = core::GetDeviceGuardImpl(device.type());
-
-  const core::MemcpyKind kind =
-      device.IsCPU() ? core::MemcpyKind::kD2D : core::MemcpyKind::kH2D;
-  core::Stream *stream = impl->GetStream(device);
 
   switch (dtype) {
     ARANGE_CASE(DataType::kUINT8, uint8_t)

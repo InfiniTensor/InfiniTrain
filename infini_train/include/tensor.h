@@ -2,6 +2,7 @@
 
 #include <stddef.h>
 
+#include <atomic>
 #include <cstdint>
 #include <iostream>
 #include <memory>
@@ -17,8 +18,12 @@
 #include "infini_train/include/scalar.h"
 
 namespace infini_train {
+namespace core {
+class Event;
+}  // namespace core
 namespace autograd {
 class Function;
+class FunctionCtx;
 class AccumulateGrad;
 class PreAccumulateGradHook;
 class PostAccumulateGradHook;
@@ -42,6 +47,8 @@ class TensorBuffer {
  public:
   TensorBuffer(Device device, size_t size);
   ~TensorBuffer();
+  TensorBuffer(const TensorBuffer &) = delete;
+  TensorBuffer &operator=(const TensorBuffer &) = delete;
 
   void *DataPtr();
   const void *DataPtr() const;
@@ -50,14 +57,54 @@ class TensorBuffer {
   size_t Size() const;
 
  private:
+  friend class Tensor;
+  friend class TensorAccess;
+  void WaitForUse() const;
+  void RecordUse();
+
+  // Serialize managed uses, including reads, through a single tail event.
+  core::Event *tail_ = nullptr;
+  std::atomic<bool> in_use_{false};
+  std::atomic<bool> externally_mutable_{false};
+  std::atomic<uint64_t> version_{0};
   Device device_;
   size_t size_ = 0;
   void *data_ = nullptr;
 };
 
+class Tensor;
+
+// A scoped borrow. data already includes StorageOffset(). Finish submitting
+// work on the current stream before leaving the scope or changing streams.
+class TensorAccess {
+ public:
+  TensorAccess(const TensorAccess &) = delete;
+  TensorAccess &operator=(const TensorAccess &) = delete;
+  ~TensorAccess();
+  void *MutableDataPtr();
+
+  const Device device;
+  const DataType dtype;
+  const std::vector<int64_t> dims;
+  const std::vector<int64_t> strides;
+  const void *const data;
+
+ private:
+  friend class Tensor;
+  // Internal flat transfers need only the leased pointer.
+  TensorAccess(const Tensor &tensor, bool write, bool include_layout);
+  std::shared_ptr<TensorBuffer> buffer_;
+  bool write_;
+  bool committed_ = false;
+};
+
 class Tensor : public std::enable_shared_from_this<Tensor> {
  public:
   Tensor() = default;
+  Tensor(const Tensor &other);
+  Tensor(Tensor &&other);
+  Tensor &operator=(const Tensor &other);
+  Tensor &operator=(Tensor &&other);
 
   Tensor(const std::vector<int64_t> &dims, DataType dtype, Device device,
          bool requires_grad = false);
@@ -77,6 +124,17 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
 
   void *DataPtr();
   const void *DataPtr() const;
+
+  // Byte windows are relative to the parent. Layout offsets and strides
+  // are in elements, relative to the allocation and logical start respectively.
+  const std::vector<int64_t> &Strides() const;
+  int64_t StorageOffset() const;
+  size_t RelativeByteOffset(size_t elements) const;
+  bool SharesStorageWith(const Tensor &other) const;
+  uint64_t StorageVersion() const;
+  bool HasExternalWriter() const;
+  TensorAccess ReadLayout() const;
+  TensorAccess BeginWrite();
 
   size_t SizeInBytes() const;
 
@@ -101,6 +159,7 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   Tensor To(Device device);
   Tensor To(DataType dtype);
 
+  void CopyFromHost(const void *data, size_t bytes);
   void CopyFrom(const Tensor &src);
   void CopyFrom(const std::shared_ptr<Tensor> &src);
 
@@ -153,10 +212,8 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
 
   std::shared_ptr<Tensor> View(const std::vector<int64_t> &dims);
   std::shared_ptr<Tensor> Contiguous();
-  // FIXME: Currently returns true unconditionally. Requires stride tracking in
-  // the Tensor class before this can be implemented correctly. The guard in
-  // elementwise.cu ensures non-contiguous tensors fall back to the broadcast
-  // path until this is resolved.
+  std::shared_ptr<Tensor> contiguous();
+  bool is_contiguous() const;
   bool IsContiguous() const;
   std::shared_ptr<Tensor> Flatten(int64_t start = 0, int64_t end = -1);
   std::shared_ptr<Tensor> Squeeze(int64_t dim);
@@ -243,11 +300,35 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
                               std::optional<bool> sci_mode = std::nullopt);
 
  private:
+  friend class TensorAccess;
+  friend class TensorLayoutTest;
+  friend class autograd::FunctionCtx;
+  struct Binding {};
+  std::shared_ptr<Binding> PinBinding();
+  std::shared_ptr<Tensor> MakeAlias(const std::vector<int64_t> &dims,
+                                    const std::vector<int64_t> &strides,
+                                    int64_t offset) const;
+  void Allocate(Device device);
+  void InitLayout(const std::vector<int64_t> *strides = nullptr);
+  void *LogicalStart() const;
+  void CheckRebind() const;
+  void Swap(Tensor &other);
+  class ContiguousCopy;
+  std::shared_ptr<Tensor> CopyLogical() const;
+  void CopyData(const Tensor &src, bool initializing);
+  void CopyHostData(const void *data, bool initializing);
+  Tensor Convert(Device device, DataType dtype) const;
+
   std::shared_ptr<TensorBuffer> buffer_;
-  size_t offset_ = 0;
+  std::weak_ptr<Binding> saved_binding_;
+  int64_t storage_offset_ = 0;
   std::vector<int64_t> dims_;
+  std::vector<int64_t> strides_;
   size_t num_elements_ = 0;
-  DataType dtype_;
+  DataType dtype_ = DataType::kFLOAT32;
+  bool contiguous_ = true;
+  bool overlapping_ = false;
+  bool copied_leaf_ = false;
 
   // autograd related
  public:
@@ -299,9 +380,7 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   bool is_leaf_ = true;
   std::shared_ptr<autograd::Function> grad_fn_ = nullptr;
   int output_idx_ = 0;
-  // FIXME(dcj): This should be a weak_ptr. The autograd graph should hold
-  // a strong reference to the accumulator to manage its lifetime.
-  std::shared_ptr<autograd::AccumulateGrad> grad_accumulator_ = nullptr;
+  std::weak_ptr<autograd::AccumulateGrad> grad_accumulator_;
   std::shared_ptr<autograd::PreAccumulateGradHook> pre_accumulate_grad_hook_ =
       nullptr;
   std::shared_ptr<autograd::PostAccumulateGradHook> post_accumulate_grad_hook_ =

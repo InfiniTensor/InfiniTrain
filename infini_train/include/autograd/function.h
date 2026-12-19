@@ -59,6 +59,8 @@ class FunctionCtx {
 
  private:
   struct SavedTensorEntry {
+    // Keeps this Tensor's storage binding fixed until release or graph drop.
+    std::shared_ptr<void> binding;
     std::shared_ptr<Tensor> tensor;
     std::shared_ptr<void> hook_state;
     SavedTensorUnpackHook unpack;
