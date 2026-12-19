@@ -1,5 +1,7 @@
 #include <stdint.h>
 
+#include <cstring>
+#include <initializer_list>
 #include <map>
 #include <memory>
 #include <optional>
@@ -11,8 +13,11 @@
 
 #include "gtest/gtest.h"
 
+#include "infini_train/include/autograd/sparse.h"
 #include "infini_train/include/autograd/topk.h"
+#include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/datatype.h"
+#include "infini_train/include/device.h"
 #include "infini_train/include/nn/modules/module.h"
 #include "infini_train/include/nn/modules/normalization.h"
 #include "infini_train/include/nn/modules/sparse.h"
@@ -72,6 +77,73 @@ TEST_P(TransformerModuleTest, Embedding) {
   auto output = (*embedding)({input});
   EXPECT_EQ(output.size(), 1);
   EXPECT_EQ(output[0]->Dims(), (std::vector<int64_t>{2, 16, 128}));
+}
+
+TEST_P(TransformerModuleTest, EmbeddingBackwardDuplicatesOutOfRangeAndEmpty) {
+  SKIP_CPU();
+  constexpr int64_t kVocab = 5;
+  for (int64_t dim : {int64_t{17}, int64_t{300}}) {
+    // Includes duplicates (1, 3), negative (-1), and 64-bit out-of-range
+    // (1LL << 32) which would truncate to 0 under 32-bit indexing.
+    const std::vector<int64_t> ids{1, 3, -1, 1, 5, (int64_t{1} << 32), 3};
+    const int64_t n = static_cast<int64_t>(ids.size());
+    Tensor ids_cpu({n}, DataType::kINT64, Device());
+    std::memcpy(ids_cpu.DataPtr(), ids.data(), ids.size() * sizeof(int64_t));
+    auto input = std::make_shared<Tensor>(ids_cpu.To(GetDevice()));
+    auto weight =
+        std::make_shared<Tensor>(std::vector<int64_t>{kVocab, dim},
+                                 DataType::kFLOAT32, GetDevice(), true);
+    weight->Fill(0.5f);
+
+    std::vector<float> go_vals(static_cast<size_t>(n * dim));
+    std::vector<float> expected(static_cast<size_t>(kVocab * dim), 0.0f);
+    for (int64_t i = 0; i < n; ++i) {
+      for (int64_t j = 0; j < dim; ++j) {
+        const float v = static_cast<float>((i * 7 + j * 3) % 13 - 6) * 0.25f;
+        go_vals[static_cast<size_t>(i * dim + j)] = v;
+        if (ids[static_cast<size_t>(i)] >= 0 &&
+            ids[static_cast<size_t>(i)] < kVocab) {
+          expected[static_cast<size_t>(ids[static_cast<size_t>(i)] * dim +
+                                       j)] += v;
+        }
+      }
+    }
+    auto go =
+        std::make_shared<Tensor>(go_vals.data(), std::vector<int64_t>{n, dim},
+                                 DataType::kFLOAT32, GetDevice());
+    auto fn = std::make_shared<autograd::Embedding>();
+    (void)fn->Apply({input, weight});
+    auto grads = fn->Backward({go});
+    ASSERT_EQ(grads.size(), 2);
+    EXPECT_EQ(grads[0], nullptr);
+    ASSERT_NE(grads[1], nullptr);
+    auto gw_cpu = grads[1]->To(Device());
+    core::GetDeviceGuardImpl(GetDevice().type())
+        ->SynchronizeDevice(GetDevice());
+    const auto *gw = static_cast<const float *>(gw_cpu.DataPtr());
+    for (size_t k = 0; k < expected.size(); ++k) {
+      EXPECT_NEAR(gw[k], expected[k], 1e-4f);
+    }
+  }
+
+  // Empty tokens must still return zero-initialized grad_weight without launch.
+  auto empty_ids = std::make_shared<Tensor>(std::vector<int64_t>{0},
+                                            DataType::kINT64, GetDevice());
+  auto weight = std::make_shared<Tensor>(std::vector<int64_t>{4, 16},
+                                         DataType::kFLOAT32, GetDevice(), true);
+  weight->Fill(1.0f);
+  auto empty_go = std::make_shared<Tensor>(std::vector<int64_t>{0, 16},
+                                           DataType::kFLOAT32, GetDevice());
+  auto fn_empty = std::make_shared<autograd::Embedding>();
+  auto out_empty = fn_empty->Apply({empty_ids, weight});
+  EXPECT_EQ(out_empty[0]->Dims(), (std::vector<int64_t>{0, 16}));
+  auto g_empty = fn_empty->Backward({empty_go});
+  auto gw_empty_cpu = g_empty[1]->To(Device());
+  core::GetDeviceGuardImpl(GetDevice().type())->SynchronizeDevice(GetDevice());
+  const auto *gw_empty = static_cast<const float *>(gw_empty_cpu.DataPtr());
+  for (size_t k = 0; k < gw_empty_cpu.NumElements(); ++k) {
+    EXPECT_FLOAT_EQ(gw_empty[k], 0.0f);
+  }
 }
 
 TEST_P(TransformerModuleTest, LayerNorm) {
