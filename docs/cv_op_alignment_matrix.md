@@ -2,7 +2,7 @@
 
 本文件记录 `example/cifar10/run_op_alignment.py` 在 45 组单算子配置上、CPU 与 CUDA 同设备 PyTorch 参考的自动比对结果：**CPU 45/45 PASS，CUDA 45/45 PASS（合计 90/90）**。覆盖 Conv2d（dense 3×3 / 5×5、pointwise 1×1、depthwise 3×3、stride/padding/bias/无 bias 及 MobileNetV2 batch=1 形状）、BatchNorm2d train/eval（含 split-K 与 single batch）、ReLU/ReLU6、MaxPool2d、AdaptiveAvgPool2d(1)、Linear、CrossEntropyLoss、Flatten。判据为与完整网络矩阵相同的赛题 FP32 阈值；`buffers` 仅在 BN case 比较。
 
-环境、线程设置（PyTorch/InfiniTrain 使用同一 intra-op 线程数）、确定性设置与完整网络矩阵一致；CPU 为 Xeon Platinum 8358P（AVX512、PyTorch 2.16.0+cpu、InfiniTrain oneDNN 3.14.2，64 线程），CUDA 为 RTX 3090（PyTorch 2.13.0+cu130、CUDA 13.0.88、cuDNN 9.20.0，关闭 TF32 并启用确定性设置）。
+环境、线程设置（PyTorch/InfiniTrain 使用同一 intra-op 线程数）、确定性设置与完整网络矩阵一致；CPU 为 Xeon Platinum 8358P（AVX512、PyTorch 2.16.0+cpu、InfiniTrain oneDNN 3.14.2，64 线程），CUDA 正式报告为指定平台 RTX 5090 最终代码（PyTorch 2.13.0+cu130、CUDA 13.0.88、cuDNN 9.20.0、`OMP_NUM_THREADS=MKL_NUM_THREADS=1`，关闭 TF32 并启用确定性设置）；此前 RTX 3090 同配置也为 45/45 PASS。
 
 复现命令：
 
@@ -13,9 +13,9 @@ python3 example/cifar10/run_op_alignment.py \
   --work-dir /tmp/align_ops_cpu --report /tmp/align_ops_cpu.md --devices cpu
 
 # CUDA
-CUBLAS_WORKSPACE_CONFIG=:4096:8 python3 example/cifar10/run_op_alignment.py \
-  --infini-bin build/cuda-test/align_ops_infini \
-  --work-dir /tmp/align_ops_cuda --report /tmp/align_ops_cuda.md --devices cuda
+CUBLAS_WORKSPACE_CONFIG=:4096:8 CUDA_VISIBLE_DEVICES=0 python3 example/cifar10/run_op_alignment.py \
+  --infini-bin build/5090/align_ops_infini \
+  --work-dir /root/work/ops5090_exact --report /root/work/ops5090_exact_report.md --devices cuda
 ```
 
 ## CPU 自动生成报告
@@ -72,7 +72,7 @@ Result: **45/45 PASS**.
 | bn_single_train | bn | cpu | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
 | linear_single_wide | linear | cpu | 7.629e-06 | 6.573e-08 | 4.482e-08 | 0.000e+00 | 0.000e+00 | PASS |
 
-## CUDA 自动生成报告
+## CUDA 自动生成报告（RTX 5090 最终代码）
 
 # Single-operator alignment matrix (45 configs x 1 devices)
 
@@ -106,7 +106,7 @@ Result: **45/45 PASS**.
 | maxpool_2x2_stride2 | maxpool | cuda | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
 | maxpool_2x2_pad1 | maxpool | cuda | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
 | maxpool_3x3_stride2 | maxpool | cuda | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| maxpool_2x2_stride1 | maxpool | cuda | 0.000e+00 | 0.000e+00 | 6.357e-09 | 0.000e+00 | 0.000e+00 | PASS |
+| maxpool_2x2_stride1 | maxpool | cuda | 0.000e+00 | 0.000e+00 | 7.785e-09 | 0.000e+00 | 0.000e+00 | PASS |
 | maxpool_odd | maxpool | cuda | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
 | gap_small | gap | cuda | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
 | gap_mid | gap | cuda | 0.000e+00 | 0.000e+00 | 6.349e-08 | 0.000e+00 | 0.000e+00 | PASS |
@@ -124,4 +124,4 @@ Result: **45/45 PASS**.
 | conv_pointwise_single_wide | conv | cuda | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
 | conv_depthwise_single_wide | conv | cuda | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
 | bn_single_train | bn | cuda | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| linear_single_wide | linear | cuda | 1.526e-05 | 7.801e-08 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
+| linear_single_wide | linear | cuda | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |

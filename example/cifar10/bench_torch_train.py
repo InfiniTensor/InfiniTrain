@@ -201,6 +201,11 @@ def main():
         help="CPU intra-op threads; 0 keeps PyTorch default",
     )
     p.add_argument("--lr", type=float, default=0.1)
+    p.add_argument(
+        "--deterministic",
+        action="store_true",
+        help="disable TF32 and cuDNN benchmark, enable deterministic algorithms",
+    )
     args = p.parse_args()
     if args.threads > 0:
         torch.set_num_threads(args.threads)
@@ -217,7 +222,10 @@ def main():
     if not args.synthetic and not args.data:
         p.error("specify --data or --synthetic")
 
-    torch.backends.cudnn.benchmark = args.device == "cuda"
+    torch.backends.cudnn.benchmark = args.device == "cuda" and not args.deterministic
+    if args.deterministic:
+        torch.backends.cudnn.deterministic = True
+        torch.use_deterministic_algorithms(True)
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
 

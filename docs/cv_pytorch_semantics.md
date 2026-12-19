@@ -59,7 +59,7 @@ python3 example/cifar10/export_torch_weights.py \
 1. InfiniTrain 的视觉实现是比赛 MVP，不是 `torch.nn` 的替代品。低精度范围只覆盖下述 CIFAR CUDA 训练路径，不代表所有模块、CPU 或任意 memory format 都支持 AMP。
 2. PyTorch 与 cuDNN 可能采用不同归约顺序，因此浮点末位不要求逐 bit 相同；比较应报告比赛定义的 max-absolute / relative-L2 指标，并按 forward、loss、梯度、optimizer step、BN state 分项判断。
 3. full-network 诊断脚本与 CIFAR 训练脚本用途不同：前者定位权重映射和反向图，后者验证增强、数据、优化器、checkpoint 和精度。合格报告应分别给出二者的数据及命令，不能用合成数据 smoke test 替代 20 epoch CIFAR 验收。
-4. CUDA 13.0 的 `compute_120/sm_120` 已在 RTX 5090 实际加载运行。两个模型的 FP16/BF16 20 epoch 精度及 PyTorch 对照见性能报告；MobileNetV2 DDP 正确性与性能优化、GPU profiler/算法候选对照仍待完成。RTX 3090 结果仅作开发期功能诊断。
+4. CUDA 13.0 的 `compute_120/sm_120` 已在 RTX 5090 实际加载运行。最终代码在 RTX 5090 完成 CUDA 48/48 对齐、单算子 45/45、20 epoch 真实 CIFAR 精度（ResNet-18 91.06%、MobileNetV2 86.59%）、单卡 PyTorch 对照以及 MobileNetV2/ResNet-18 DDP 正确性与强弱扩展；FP16/BF16 20 epoch 精度及 PyTorch 对照见性能报告（早期版本记录）。RTX 5090 Nsight 硬件计数器与自写卷积算法候选对照仍属可选加分项缺口；RTX 3090 用于跨架构补充证据。
 
 ## 6. FP16 / BF16 混合精度训练
 
@@ -76,7 +76,7 @@ CUDA_LAUNCH_BLOCKING=1 ./build/cuda-test/cifar10 --model=mobilenetv2 --amp=fp16 
 CUDA_LAUNCH_BLOCKING=1 ./build/cuda-test/cifar10 --model=mobilenetv2 --amp=bf16 --steps=2 --epochs=1 --bs=2 --device=cuda --save=/tmp/infini-amp-bf16-mobilenet.ckpt
 ```
 
-上述是混合精度功能冒烟。后续 RTX 5090 真实 CIFAR-10 20 epoch 精度和吞吐数据见 [`cv_performance.md`](cv_performance.md)；测量期间存在并发负载，独占设备吞吐仍需复测。
+上述是混合精度功能冒烟。RTX 5090 真实 CIFAR-10 20 epoch 精度和吞吐数据见 [`cv_performance.md`](cv_performance.md)；其中 FP32 已有最终代码实测，混合精度吞吐为早期版本并发环境记录，AMP 独占吞吐复测仍列为加分项。
 
 ## 7. 参考资料
 

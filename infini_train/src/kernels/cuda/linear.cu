@@ -207,11 +207,13 @@ std::shared_ptr<Tensor> LinearForward(const std::shared_ptr<Tensor> &input,
               ->GetStream(device))
           ->cuda_stream();
 
-  const bool use_sgemv = bs == 1 && dtype == DataType::kFLOAT32;
+  // For bs == 1 without bias, cublasSgemv avoids GEMM overhead. Any FP32 bias
+  // uses the cuBLASLt epilogue instead of pre-filling the output and relying
+  // on Sgemv beta=1, whose rounding differs by up to 1 ULP from PyTorch's
+  // addmm output for the same shape.
+  const bool use_sgemv = bs == 1 && dtype == DataType::kFLOAT32 && !bias;
   const float beta = bias ? 1.0f : 0.0f;
-  // Sgemv keeps the pre-filled bias + beta=1 path; cuBLASLt is only used for
-  // GEMM shapes (bs > 1), where it fuses the bias epilogue like PyTorch.
-  const bool use_lt_bias = bias && dtype == DataType::kFLOAT32 && !use_sgemv;
+  const bool use_lt_bias = bias && dtype == DataType::kFLOAT32;
   if (bias) {
     CHECK_EQ(bias->Dims().size(), 1);
     CHECK_EQ(bias->Dims()[0], out_features);
@@ -234,9 +236,9 @@ std::shared_ptr<Tensor> LinearForward(const std::shared_ptr<Tensor> &input,
   // In the no-bias path, beta=0 makes cuBLAS fully overwrite output; no Fill is
   // needed.
 
-  // When bs==1 and fp32, use cublasSgemv (more efficient than GEMM for
-  // matrix-vector). cublasSgemv does not support bf16, so bf16 falls through to
-  // Gemm.
+  // When bs==1, fp32, and bias-free, use cublasSgemv (more efficient than GEMM
+  // for matrix-vector). cublasSgemv does not support bf16, so bf16 falls
+  // through to Gemm.
   if (use_sgemv) {
     SgemvCuda(
         device,
