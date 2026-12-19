@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <memory>
 #include <string>
 #include <utility>
@@ -162,6 +163,7 @@ int main(int argc, char *argv[]) {
 
   std::ofstream losses_file(std::filesystem::path(FLAGS_output_dir) /
                             "losses.txt");
+  losses_file << std::setprecision(9);
   for (int step = 0; step < FLAGS_steps; ++step) {
     if (step > 0) {
       input->ZeroGrad(true);

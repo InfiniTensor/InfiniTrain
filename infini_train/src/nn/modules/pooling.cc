@@ -35,7 +35,11 @@ std::vector<std::shared_ptr<Tensor>> AdaptiveAvgPool2d::Forward(
   CHECK_EQ(input_tensors.size(), 1);
   const auto &input = input_tensors[0];
   CHECK_EQ(input->Dims().size(), 4);
-  auto pooled = input->Mean(2)->Mean(2);  // [N, C]
+  const auto &dims = input->Dims();
+  // Match PyTorch's output_size=(1, 1) fast path: flatten H*W and reduce it
+  // in one Mean over the contiguous inner dimension.
+  auto flat = input->Contiguous()->View({dims[0], dims[1], dims[2] * dims[3]});
+  auto pooled = flat->Mean(2);  // [N, C]
   return {pooled->Unsqueeze(2)->Unsqueeze(3)};
 }
 

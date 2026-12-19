@@ -32,7 +32,7 @@ class BatchNorm : public Function {
  public:
   static constexpr char kType[] = "BatchNormFunction";
 
-  BatchNorm(float eps, float momentum, bool training)
+  BatchNorm(double eps, float momentum, bool training)
       : Function(kType), eps_(eps), momentum_(momentum), training_(training) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
@@ -44,7 +44,7 @@ class BatchNorm : public Function {
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
  private:
-  const float eps_ = 1e-5f;
+  const double eps_ = 1e-5;
   const float momentum_ = 0.1f;
   const bool training_ = true;
 };

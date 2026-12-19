@@ -12,20 +12,10 @@
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
 
-#ifdef USE_DNNL
-#include <array>
-#include <bit>
-#include <map>
-#include <mutex>
-
-#include <oneapi/dnnl/dnnl.hpp>
-#endif
-
 namespace infini_train::kernels::cpu {
 namespace {
-// Algorithm follows PyTorch's native batch norm (and TensorPlay's
-// `_batch_norm_helper` decomposition): biased variance for normalization,
-// unbiased variance n/(n-1) for the running-stat update.
+// Algorithm follows PyTorch's native CPU batch norm semantics: biased variance
+// for normalization, unbiased variance n/(n-1) for the running-stat update.
 struct BatchNorm2dShape {
   int64_t N, C, H, W, HW, S;
 };
@@ -42,61 +32,81 @@ BatchNorm2dShape CheckedBatchNorm2dShape(const Tensor &input) {
   return {n, c, input.Dims()[2], input.Dims()[3], hw, n * hw};
 }
 
-#ifdef USE_DNNL
-struct DnnlBatchNormPrimitives {
-  DnnlBatchNormPrimitives(const BatchNorm2dShape &shape, float eps)
-      : engine(dnnl::engine::kind::cpu, 0),
-        data_desc({shape.N, shape.C, shape.H, shape.W},
-                  dnnl::memory::data_type::f32,
-                  dnnl::memory::format_tag::nchw) {
-    channel_desc = dnnl::memory::desc({shape.C}, dnnl::memory::data_type::f32,
-                                      dnnl::memory::format_tag::x);
-    const auto flags = dnnl::normalization_flags::use_scale |
-                       dnnl::normalization_flags::use_shift;
-    forward_pd =
-        std::make_shared<dnnl::batch_normalization_forward::primitive_desc>(
-            engine, dnnl::prop_kind::forward_training, data_desc, data_desc,
-            eps, flags);
-    backward_hint_pd =
-        std::make_shared<dnnl::batch_normalization_forward::primitive_desc>(
-            engine, dnnl::prop_kind::forward_training, data_desc, data_desc,
-            0.0f, flags);
-    backward_pd =
-        std::make_shared<dnnl::batch_normalization_backward::primitive_desc>(
-            engine, dnnl::prop_kind::backward, data_desc, data_desc, data_desc,
-            0.0f, flags, *backward_hint_pd);
-    forward = std::make_shared<dnnl::batch_normalization_forward>(*forward_pd);
-    backward =
-        std::make_shared<dnnl::batch_normalization_backward>(*backward_pd);
-  }
+// PyTorch's CPU BatchNorm kernels use 8 float lanes per vector in their
+// reduction order even on AVX-512 hosts. Reproducing that lane width and tree
+// keeps the BatchNorm statistics bitwise consistent with the PyTorch CPU
+// reference.
+int BatchNormVecWidth() { return 8; }
 
-  dnnl::engine engine;
-  dnnl::memory::desc data_desc;
-  dnnl::memory::desc channel_desc;
-  std::shared_ptr<dnnl::batch_normalization_forward::primitive_desc> forward_pd;
-  std::shared_ptr<dnnl::batch_normalization_forward::primitive_desc>
-      backward_hint_pd;
-  std::shared_ptr<dnnl::batch_normalization_backward::primitive_desc>
-      backward_pd;
-  std::shared_ptr<dnnl::batch_normalization_forward> forward;
-  std::shared_ptr<dnnl::batch_normalization_backward> backward;
-};
-
-std::shared_ptr<DnnlBatchNormPrimitives> GetDnnlBatchNormPrimitives(
-    const BatchNorm2dShape &shape, float eps) {
-  using Key = std::array<int64_t, 5>;
-  const Key key = {shape.N, shape.C, shape.H, shape.W,
-                   static_cast<int64_t>(std::bit_cast<uint32_t>(eps))};
-  static std::mutex cache_mutex;
-  static std::map<Key, std::shared_ptr<DnnlBatchNormPrimitives>> cache;
-  std::lock_guard<std::mutex> lock(cache_mutex);
-  auto &entry = cache[key];
-  if (!entry) {
-    entry = std::make_shared<DnnlBatchNormPrimitives>(shape, eps);
+void ReduceLanes(float *lanes, int width) {
+  float tmp[16];
+  for (int mask = width / 2; mask >= 1; mask >>= 1) {
+    for (int j = 0; j < width; ++j) {
+      tmp[j] = lanes[j] + lanes[j ^ mask];
+    }
+    for (int j = 0; j < width; ++j) {
+      lanes[j] = tmp[j];
+    }
   }
-  return entry;
 }
-#endif
+
+float VecReduceSum(const float *data, int64_t n) {
+  const int width = BatchNormVecWidth();
+  float lanes[16] = {};
+  if (n < width) {
+    // PyTorch's short-vector path reduces lane 0 with each remaining lane
+    // sequentially instead of using the balanced SIMD tree.
+    float sum = data[0];
+    for (int64_t j = 1; j < n; ++j) {
+      sum += data[j];
+    }
+    return sum;
+  }
+  for (int j = 0; j < width; ++j) {
+    lanes[j] = data[j];
+  }
+  int64_t d = width;
+  for (; d < n - (n % width); d += width) {
+    for (int j = 0; j < width; ++j) {
+      lanes[j] += data[d + j];
+    }
+  }
+  const int64_t rem = n - d;
+  for (int64_t j = 0; j < rem; ++j) {
+    lanes[j] += data[d + j];
+  }
+  ReduceLanes(lanes, width);
+  return lanes[0];
+}
+
+float VecReduceMap2(const float *x, const float *dy, int64_t n, float mean) {
+  const int width = BatchNormVecWidth();
+  float lanes[16] = {};
+  if (n < width) {
+    // PyTorch's short-vector path reduces lane 0 with each remaining lane
+    // sequentially instead of using the balanced SIMD tree.
+    float sum = (x[0] - mean) * dy[0];
+    for (int64_t j = 1; j < n; ++j) {
+      sum += (x[j] - mean) * dy[j];
+    }
+    return sum;
+  }
+  for (int j = 0; j < width; ++j) {
+    lanes[j] = (x[j] - mean) * dy[j];
+  }
+  int64_t d = width;
+  for (; d < n - (n % width); d += width) {
+    for (int j = 0; j < width; ++j) {
+      lanes[j] += (x[d + j] - mean) * dy[d + j];
+    }
+  }
+  const int64_t rem = n - d;
+  for (int64_t j = 0; j < rem; ++j) {
+    lanes[j] += (x[d + j] - mean) * dy[d + j];
+  }
+  ReduceLanes(lanes, width);
+  return lanes[0];
+}
 }  // namespace
 
 std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
@@ -106,7 +116,7 @@ BatchNormForward(const std::shared_ptr<Tensor> &input,
                  const std::shared_ptr<Tensor> &bias,
                  const std::shared_ptr<Tensor> &running_mean,
                  const std::shared_ptr<Tensor> &running_var,
-                 const bool training, const float momentum, const float eps,
+                 const bool training, const float momentum, const double eps,
                  const int layout) {
   (void)layout;  // CPU path only supports NCHW; NHWC is materialized by caller.
   const auto shape = CheckedBatchNorm2dShape(*input);
@@ -132,88 +142,65 @@ BatchNormForward(const std::shared_ptr<Tensor> &input,
   float *m_out = static_cast<float *>(mean->DataPtr());
   float *r_out = static_cast<float *>(rstd->DataPtr());
 
-  const float unbiased_scale = shape.S > 1 ? static_cast<float>(shape.S) /
-                                                 static_cast<float>(shape.S - 1)
-                                           : 1.0f;
-
-#ifdef USE_DNNL
-  if (training) {
-    auto primitives = GetDnnlBatchNormPrimitives(shape, eps);
-    auto variance = std::make_shared<Tensor>(std::vector<int64_t>{shape.C},
-                                             DataType::kFLOAT32);
-    dnnl::stream stream(primitives->engine);
-    dnnl::memory src(primitives->data_desc, primitives->engine,
-                     input->DataPtr());
-    dnnl::memory scale(primitives->channel_desc, primitives->engine,
-                       weight->DataPtr());
-    dnnl::memory shift(primitives->channel_desc, primitives->engine,
-                       bias->DataPtr());
-    dnnl::memory dst(primitives->data_desc, primitives->engine,
-                     output->DataPtr());
-    dnnl::memory mean_mem(primitives->channel_desc, primitives->engine,
-                          mean->DataPtr());
-    dnnl::memory variance_mem(primitives->channel_desc, primitives->engine,
-                              variance->DataPtr());
-    primitives->forward->execute(stream, {{DNNL_ARG_SRC, src},
-                                          {DNNL_ARG_SCALE, scale},
-                                          {DNNL_ARG_SHIFT, shift},
-                                          {DNNL_ARG_DST, dst},
-                                          {DNNL_ARG_MEAN, mean_mem},
-                                          {DNNL_ARG_VARIANCE, variance_mem}});
-    stream.wait();
-
-    const float *mean_data = static_cast<const float *>(mean->DataPtr());
-    const float *variance_data =
-        static_cast<const float *>(variance->DataPtr());
-    for (int64_t c = 0; c < shape.C; ++c) {
-      const float mean_c = mean_data[c];
-      const float var_c = variance_data[c];
-      rm[c] = momentum * mean_c + (1.0f - momentum) * rm[c];
-      rv[c] = momentum * var_c * unbiased_scale + (1.0f - momentum) * rv[c];
-      r_out[c] = 1.0f / std::sqrt(var_c + eps);
-    }
-    return {output, mean, rstd};
-  }
-#endif
+  const float momentum_f = momentum;
+  const float n_f = static_cast<float>(shape.S);
 
 #ifdef USE_OMP
 #pragma omp parallel for schedule(static)
 #endif
   for (int64_t c = 0; c < shape.C; ++c) {
     float mean_c = 0.0f;
-    float var_c = 0.0f;
+    float invstd_out = 0.0f;
     if (training) {
+      double sum = 0.0;
       for (int64_t n = 0; n < shape.N; ++n) {
         const float *xc = x + n * shape.C * shape.HW + c * shape.HW;
         for (int64_t s = 0; s < shape.HW; ++s) {
-          mean_c += xc[s];
+          sum += static_cast<double>(xc[s]);
         }
       }
-      mean_c /= static_cast<float>(shape.S);
+      mean_c = static_cast<float>(sum / static_cast<double>(shape.S));
+      double var_sum = 0.0;
       for (int64_t n = 0; n < shape.N; ++n) {
         const float *xc = x + n * shape.C * shape.HW + c * shape.HW;
         for (int64_t s = 0; s < shape.HW; ++s) {
           const float diff = xc[s] - mean_c;
-          var_c += diff * diff;
+          const float sq = diff * diff;
+          var_sum += static_cast<double>(sq);
         }
       }
-      var_c /= static_cast<float>(shape.S);
-      // In-place EMA update of running statistics (buffers, no autograd).
-      rm[c] = momentum * mean_c + (1.0f - momentum) * rm[c];
-      rv[c] = momentum * var_c * unbiased_scale + (1.0f - momentum) * rv[c];
+      const float var_sum_f = static_cast<float>(var_sum);
+      const float var_div_f = var_sum_f / n_f;
+      invstd_out = static_cast<float>(
+          1.0 / std::sqrt(static_cast<double>(var_div_f) + eps));
+      m_out[c] = mean_c;
+      r_out[c] = invstd_out;
+
+      rm[c] = momentum_f * mean_c + (1.0f - momentum_f) * rm[c];
+      const double unbiased_var =
+          static_cast<double>(var_sum_f / static_cast<float>(shape.S - 1));
+      rv[c] =
+          static_cast<float>(static_cast<double>(momentum_f) * unbiased_var +
+                             static_cast<double>((1.0f - momentum_f) * rv[c]));
     } else {
       mean_c = rm[c];
-      var_c = rv[c];
+      const float var_c = rv[c];
+      invstd_out =
+          static_cast<float>(1.0f / std::sqrt(var_c + static_cast<float>(eps)));
+      m_out[c] = mean_c;
+      // The CPU backward recomputes invstd in double for eval mode; store that
+      // value so backward matches PyTorch without a separate running_var arg.
+      r_out[c] =
+          static_cast<float>(1.0 / std::sqrt(static_cast<double>(var_c) + eps));
     }
 
-    const float rstd_c = 1.0f / std::sqrt(var_c + eps);
-    m_out[c] = mean_c;
-    r_out[c] = rstd_c;
+    const float alpha = invstd_out * w[c];
+    const float beta = std::fmaf(-mean_c, alpha, b[c]);
     for (int64_t n = 0; n < shape.N; ++n) {
       const float *xc = x + n * shape.C * shape.HW + c * shape.HW;
       float *yc = y + n * shape.C * shape.HW + c * shape.HW;
       for (int64_t s = 0; s < shape.HW; ++s) {
-        yc[s] = ((xc[s] - mean_c) * rstd_c) * w[c] + b[c];
+        yc[s] = std::fmaf(xc[s], alpha, beta);
       }
     }
   }
@@ -247,77 +234,49 @@ BatchNormBackward(const std::shared_ptr<Tensor> &input,
   float *dw = static_cast<float *>(grad_weight->DataPtr());
   float *db = static_cast<float *>(grad_bias->DataPtr());
 
-#ifdef USE_DNNL
-  if (training) {
-    auto primitives = GetDnnlBatchNormPrimitives(shape, 0.0f);
-    auto variance = std::make_shared<Tensor>(std::vector<int64_t>{shape.C},
-                                             DataType::kFLOAT32);
-    float *variance_data = static_cast<float *>(variance->DataPtr());
-    for (int64_t c = 0; c < shape.C; ++c) {
-      variance_data[c] = 1.0f / (r[c] * r[c]);
-    }
-
-    dnnl::stream stream(primitives->engine);
-    dnnl::memory src(primitives->data_desc, primitives->engine,
-                     input->DataPtr());
-    dnnl::memory diff_dst(primitives->data_desc, primitives->engine,
-                          grad_output->DataPtr());
-    dnnl::memory scale(primitives->channel_desc, primitives->engine,
-                       weight->DataPtr());
-    dnnl::memory mean_mem(primitives->channel_desc, primitives->engine,
-                          mean->DataPtr());
-    dnnl::memory variance_mem(primitives->channel_desc, primitives->engine,
-                              variance->DataPtr());
-    dnnl::memory diff_src(primitives->data_desc, primitives->engine,
-                          grad_input->DataPtr());
-    dnnl::memory diff_scale(primitives->channel_desc, primitives->engine,
-                            grad_weight->DataPtr());
-    dnnl::memory diff_shift(primitives->channel_desc, primitives->engine,
-                            grad_bias->DataPtr());
-    primitives->backward->execute(stream, {{DNNL_ARG_SRC, src},
-                                           {DNNL_ARG_DIFF_DST, diff_dst},
-                                           {DNNL_ARG_SCALE, scale},
-                                           {DNNL_ARG_MEAN, mean_mem},
-                                           {DNNL_ARG_VARIANCE, variance_mem},
-                                           {DNNL_ARG_DIFF_SRC, diff_src},
-                                           {DNNL_ARG_DIFF_SCALE, diff_scale},
-                                           {DNNL_ARG_DIFF_SHIFT, diff_shift}});
-    stream.wait();
-    return {grad_input, grad_weight, grad_bias};
-  }
-#endif
-
-  const float inv_s = 1.0f / static_cast<float>(shape.S);
+  const float n_f = static_cast<float>(shape.S);
 #ifdef USE_OMP
 #pragma omp parallel for schedule(static)
 #endif
   for (int64_t c = 0; c < shape.C; ++c) {
-    float sum_dy = 0.0f;
-    float sum_dy_xhat = 0.0f;
+    const float mean_c = m[c];
+    const float invstd = r[c];
+    const float wc = w[c];
+    double sum = 0.0;
+    double dotp = 0.0;
     for (int64_t n = 0; n < shape.N; ++n) {
-      const int64_t base = n * shape.C * shape.HW + c * shape.HW;
-      for (int64_t s = 0; s < shape.HW; ++s) {
-        const float xhat = (x[base + s] - m[c]) * r[c];
-        const float dy_c = dy[base + s];
-        sum_dy += dy_c;
-        sum_dy_xhat += dy_c * xhat;
-      }
+      const float *xc = x + n * shape.C * shape.HW + c * shape.HW;
+      const float *dyc = dy + n * shape.C * shape.HW + c * shape.HW;
+      sum += static_cast<double>(VecReduceSum(dyc, shape.HW));
+      dotp += static_cast<double>(VecReduceMap2(xc, dyc, shape.HW, mean_c));
     }
 
-    dw[c] = sum_dy_xhat;
-    db[c] = sum_dy;
-    for (int64_t n = 0; n < shape.N; ++n) {
-      const int64_t base = n * shape.C * shape.HW + c * shape.HW;
-      for (int64_t s = 0; s < shape.HW; ++s) {
-        const float xhat = (x[base + s] - m[c]) * r[c];
-        const float dy_c = dy[base + s];
-        // Training: subtract the contributions of the batch statistics.
-        // Eval: statistics are constants, so only the affine term remains.
-        dx[base + s] =
-            training
-                ? r[c] * w[c] *
-                      (dy_c - sum_dy * inv_s - xhat * (sum_dy_xhat * inv_s))
-                : r[c] * w[c] * dy_c;
+    dw[c] = static_cast<float>(dotp * static_cast<double>(invstd));
+    db[c] = static_cast<float>(sum);
+
+    if (training) {
+      const float k = ((static_cast<float>(dotp) * invstd) * invstd) / n_f;
+      const float grad_mean =
+          static_cast<float>(sum / static_cast<double>(shape.S));
+      for (int64_t n = 0; n < shape.N; ++n) {
+        const float *xc = x + n * shape.C * shape.HW + c * shape.HW;
+        const float *dyc = dy + n * shape.C * shape.HW + c * shape.HW;
+        float *dxc = dx + n * shape.C * shape.HW + c * shape.HW;
+        for (int64_t s = 0; s < shape.HW; ++s) {
+          const float xm = xc[s] - mean_c;
+          // PyTorch contracts `dy - grad_mean - (x - mean) * k` into a single
+          // fused multiply-subtract.
+          const float t = std::fmaf(-xm, k, dyc[s] - grad_mean);
+          dxc[s] = (t * invstd) * wc;
+        }
+      }
+    } else {
+      for (int64_t n = 0; n < shape.N; ++n) {
+        const float *dyc = dy + n * shape.C * shape.HW + c * shape.HW;
+        float *dxc = dx + n * shape.C * shape.HW + c * shape.HW;
+        for (int64_t s = 0; s < shape.HW; ++s) {
+          dxc[s] = (dyc[s] * invstd) * wc;
+        }
       }
     }
   }

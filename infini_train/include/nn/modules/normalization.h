@@ -38,7 +38,7 @@ class BatchNorm2d : public CloneableModule<BatchNorm2d> {
   static constexpr char kRunningMeanName[] = "running_mean";
   static constexpr char kRunningVarName[] = "running_var";
 
-  BatchNorm2d(int64_t num_features, float eps = 1e-5f, float momentum = 0.1f,
+  BatchNorm2d(int64_t num_features, double eps = 1e-5, float momentum = 0.1f,
               Device device = Device());
 
   std::vector<std::shared_ptr<Tensor>> Forward(
@@ -47,7 +47,7 @@ class BatchNorm2d : public CloneableModule<BatchNorm2d> {
  private:
   void ResetParameters();
 
-  const float eps_ = 1e-5f;
+  const double eps_ = 1e-5;
   const float momentum_ = 0.1f;
 };
 

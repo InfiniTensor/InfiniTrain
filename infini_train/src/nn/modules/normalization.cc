@@ -47,7 +47,7 @@ void LayerNorm::ResetParameters() {
   init::Zeros(parameters_[kParamBiasName]);
 }
 
-BatchNorm2d::BatchNorm2d(int64_t num_features, float eps, float momentum,
+BatchNorm2d::BatchNorm2d(int64_t num_features, double eps, float momentum,
                          Device device)
     : CloneableModule(kType), eps_(eps), momentum_(momentum) {
   CHECK_GT(num_features, 0);

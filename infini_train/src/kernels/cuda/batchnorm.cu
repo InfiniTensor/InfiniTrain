@@ -579,7 +579,7 @@ BatchNormForward(const std::shared_ptr<Tensor> &input,
                  const std::shared_ptr<Tensor> &bias,
                  const std::shared_ptr<Tensor> &running_mean,
                  const std::shared_ptr<Tensor> &running_var,
-                 const bool training, const float momentum, const float eps,
+                 const bool training, const float momentum, const double eps,
                  const int layout) {
   using namespace batchnorm;
   const auto shape = InferShape(*input, running_mean->Dims()[0], layout);
@@ -596,6 +596,7 @@ BatchNormForward(const std::shared_ptr<Tensor> &input,
                                        DataType::kFLOAT32, device);
   auto stream = CurrentStream(device);
   const auto plan = ChoosePlan(shape);
+  const float eps_f = static_cast<float>(eps);
 
   if (shape.layout == Layout::kNCHW && training) {
     // Welford collect (split-K) -> fold + running stats -> affine transform.
@@ -606,21 +607,21 @@ BatchNormForward(const std::shared_ptr<Tensor> &input,
                          stream>>>(static_cast<const float *>(input->DataPtr()),
                                    static_cast<float *>(partial->DataPtr()),
                                    shape.n, shape.c, shape.hw, plan.splits,
-                                   eps);
+                                   eps_f);
     BnFoldStats<<<ceil_div(shape.c, kBlockSize), kBlockSize, 0, stream>>>(
         static_cast<const float *>(partial->DataPtr()),
         static_cast<float *>(running_mean->DataPtr()),
         static_cast<float *>(running_var->DataPtr()),
         static_cast<float *>(mean->DataPtr()),
         static_cast<float *>(rstd->DataPtr()), shape.c, plan.splits, momentum,
-        eps);
+        eps_f);
   } else if (!training) {
     BnCopyRunningStats<<<ceil_div(shape.c, kBlockSize), kBlockSize, 0,
                          stream>>>(
         static_cast<const float *>(running_mean->DataPtr()),
         static_cast<const float *>(running_var->DataPtr()),
         static_cast<float *>(mean->DataPtr()),
-        static_cast<float *>(rstd->DataPtr()), shape.c, eps);
+        static_cast<float *>(rstd->DataPtr()), shape.c, eps_f);
   } else {
     // NHWC training: split Welford over the reduction axis, then fold.
     auto partial = std::make_shared<Tensor>(
@@ -638,7 +639,7 @@ BatchNormForward(const std::shared_ptr<Tensor> &input,
                   static_cast<const float *>(running_var->DataPtr()),
                   static_cast<float *>(mean->DataPtr()),
                   static_cast<float *>(rstd->DataPtr()), shape.c, shape.s,
-                  plan.splits, true, eps);
+                  plan.splits, true, eps_f);
         },
         "CUDA BatchNormNhwcCollectStats");
     BnFoldStats<<<ceil_div(shape.c, kBlockSize), kBlockSize, 0, stream>>>(
@@ -647,7 +648,7 @@ BatchNormForward(const std::shared_ptr<Tensor> &input,
         static_cast<float *>(running_var->DataPtr()),
         static_cast<float *>(mean->DataPtr()),
         static_cast<float *>(rstd->DataPtr()), shape.c, plan.splits, momentum,
-        eps);
+        eps_f);
   }
 
   core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
@@ -672,7 +673,7 @@ BatchNormForward(const std::shared_ptr<Tensor> &input,
                   static_cast<const float *>(running_mean->DataPtr()),
                   static_cast<const float *>(running_var->DataPtr()),
                   static_cast<T *>(output->DataPtr()), shape.total, shape.c,
-                  shape.hw, eps);
+                  shape.hw, eps_f);
         } else {
           BnNhwcTransform<T>
               <<<ceil_div(shape.total, kBlockSize), kBlockSize, 0, stream>>>(

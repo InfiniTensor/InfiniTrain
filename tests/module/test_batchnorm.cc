@@ -162,8 +162,8 @@ TEST_P(BatchNorm2dTest, LargeShapeSplitKMatchesSinglePass) {
   const auto cuda_device = GetDevice();
   const auto cpu_device = Device();
 
-  auto bn_cuda = std::make_shared<nn::BatchNorm2d>(C, 1e-5f, 0.1f, cuda_device);
-  auto bn_cpu = std::make_shared<nn::BatchNorm2d>(C, 1e-5f, 0.1f, cpu_device);
+  auto bn_cuda = std::make_shared<nn::BatchNorm2d>(C, 1e-5, 0.1f, cuda_device);
+  auto bn_cpu = std::make_shared<nn::BatchNorm2d>(C, 1e-5, 0.1f, cpu_device);
   auto x_cuda = MakeTensor(data, {N, C, H, W}, cuda_device, true);
   auto x_cpu = MakeTensor(data, {N, C, H, W}, cpu_device, true);
 

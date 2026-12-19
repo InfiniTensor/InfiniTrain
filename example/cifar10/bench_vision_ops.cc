@@ -161,7 +161,7 @@ void RunBn(const Device &dev) {
   for (const auto &cc : cases) {
     auto x = MakeTensor({cc.n, cc.c, cc.h, cc.w}, dev);
     auto bn =
-        std::make_shared<infini_train::nn::BatchNorm2d>(cc.c, 1e-5f, 0.1f, dev);
+        std::make_shared<infini_train::nn::BatchNorm2d>(cc.c, 1e-5, 0.1f, dev);
     Line("bn", cc.name, "fwd",
          MedianMs([&] { auto y = (*bn)({x})[0]; }, 10, 50));
     Line("bn", cc.name, "fwd+bwd",
@@ -192,7 +192,7 @@ void RunGeneral(const Device &dev) {
   {
     auto x = MakeTensor({128, 64, 32, 32}, dev);
     auto bn =
-        std::make_shared<infini_train::nn::BatchNorm2d>(64, 1e-5f, 0.1f, dev);
+        std::make_shared<infini_train::nn::BatchNorm2d>(64, 1e-5, 0.1f, dev);
     auto fwd = [&] { auto y = (*bn)({x})[0]; };
     Line("bn", "128x64x32x32", "fwd", MedianMs(fwd, 5, 30));
     auto fwd_bwd = [&] {

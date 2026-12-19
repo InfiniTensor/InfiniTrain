@@ -127,7 +127,7 @@ ResNet18 的卷积合计占 71.00% / 75.70%，权重梯度是最大单项；Mobi
 
 复现：配置 `-DPROFILE_MODE=ON -DUSE_CUDA=ON -DUSE_CUDNN=ON -DINFINI_CUDA_ARCHITECTURES=120` 并构建 `bench_train`；例如 `OMP_NUM_THREADS=1 ./build/5090-profile/bench_train --model=mobilenetv2 --device=cuda --mode=compute --bs=128 --warmup=3 --steps=3`。该 profiler 的同步开销会压低所打印吞吐，性能成绩使用非 profiling 构建。
 
-CPU 真实 CIFAR-10 ResNet-18 20 epoch 已完成：batch=128、20 线程，最终 test accuracy **91.32%**，全程 4517.39 s；期间与其他训练任务并行，吞吐不用于独占性能对比。MobileNetV2 的 CPU 20 epoch 仍在运行。
+CPU 真实 CIFAR-10 20 epoch 已完成两个模型。ResNet-18：batch=128、20 线程，最终 test accuracy **91.32%**，全程 4517.39 s。MobileNetV2：batch=128、FP32、oneDNN Release 构建，最终 test accuracy **85.93%**（test loss 0.4226），完整 7800 step 用时 **2235.85 s**，总吞吐 **446.5 img/s**（第 20 epoch 466.3 img/s）。两次运行期间均与其他训练任务并行，吞吐不用于独占性能对比。
 
 ## RTX 5090 混合精度 20 epoch
 
@@ -185,7 +185,7 @@ OMP_NUM_THREADS=20 OMP_PROC_BIND=close OMP_PLACES=cores MKL_NUM_THREADS=20 \
 
 ## 尚缺的性能验收数据
 
-- CPU MobileNetV2 的 CIFAR-10 20 epoch 精度正在训练；ResNet-18 已完成。CPU 性能表格只报告 compute-only 性能。
+- CPU 两模型 CIFAR-10 20 epoch 精度均已完成；CPU 端到端 CIFAR 吞吐因与其他任务并发，不用于独占性能对比，独占结论以 compute-only 表为准。
 - MobileNetV2 DDP 多进程 NUMA 绑定与 1 MiB bucket 初测达到约 1.503×，全模型 eval BN 梯度同步通过；独占复测及进一步优化尚未完成。
 - RTX 5090 已完成两模型 batch 32/128 的 32×32 算子级 event profiling 和 depthwise 历史前后对照；不同输入尺寸、Nsight 硬件指标、可重建的基线和更多算法对照仍待补充。
 - FP16/BF16 两个模型均已完成 20 epoch 精度测量；独占设备吞吐仍需复测。

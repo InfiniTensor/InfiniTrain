@@ -249,12 +249,17 @@ std::vector<ConvPlan> BuildPlans(ConvKind kind, const ConvGeom &g,
         heuristics.getEngineConfig(heuristics.getEngineConfigCount());
     for (auto &config : configs) {
       auto descriptor = config->get_backend_descriptor();
-      // Match the PyTorch FP32 reference with cuDNN TF32 disabled.
+      // Match the PyTorch FP32 reference with cuDNN TF32 disabled, and avoid
+      // nondeterministic/reduced-precision engines so repeated runs select the
+      // same numerical schedule for a given geometry.
       if (dtype == DataType::kFLOAT32 &&
           (fe::hasNumericalNote<CUDNN_NUMERICAL_NOTE_DOWN_CONVERT_INPUTS>(
                descriptor) ||
-           fe::hasNumericalNote<CUDNN_NUMERICAL_NOTE_TENSOR_CORE>(
-               descriptor))) {
+           fe::hasNumericalNote<CUDNN_NUMERICAL_NOTE_TENSOR_CORE>(descriptor) ||
+           fe::hasNumericalNote<CUDNN_NUMERICAL_NOTE_NONDETERMINISTIC>(
+               descriptor) ||
+           fe::hasNumericalNote<
+               CUDNN_NUMERICAL_NOTE_REDUCED_PRECISION_REDUCTION>(descriptor))) {
         continue;
       }
       auto plan = fe::ExecutionPlanBuilder()
@@ -278,28 +283,6 @@ std::vector<ConvPlan> BuildPlans(ConvKind kind, const ConvGeom &g,
   return plans;
 }
 
-// Time one execute of the plan on the given stream (median of a few runs).
-double TimePlan(const ConvPlan &plan, const std::vector<void *> &data_ptrs,
-                const std::vector<int64_t> &uids, int device_index,
-                cudnnHandle_t handle, cudaStream_t stream) {
-  cudaEvent_t a, b;
-  CUDA_CHECK(cudaEventCreate(&a));
-  CUDA_CHECK(cudaEventCreate(&b));
-  double best = 1e30;
-  for (int i = 0; i < 3; ++i) {
-    cudaEventRecord(a, stream);
-    ExecutePlan(plan, data_ptrs, uids, device_index, handle, stream);
-    cudaEventRecord(b, stream);
-    cudaEventSynchronize(b);
-    float ms = 0.0f;
-    cudaEventElapsedTime(&ms, a, b);
-    best = std::min(best, static_cast<double>(ms));
-  }
-  cudaEventDestroy(a);
-  cudaEventDestroy(b);
-  return best;
-}
-
 ConvPlan GetPlan(ConvKind kind, const ConvGeom &g, int device_index,
                  cudnnHandle_t handle, const std::vector<void *> &data_ptrs,
                  const std::vector<int64_t> &uids, cudaStream_t stream,
@@ -315,19 +298,14 @@ ConvPlan GetPlan(ConvKind kind, const ConvGeom &g, int device_index,
     }
   }
   std::vector<ConvPlan> plans = BuildPlans(kind, g, handle, dtype);
-  // Pick the fastest candidate by timing each once on the real data. The plan
-  // is cached per geometry, so this one-time selection cost is amortized.
+  // Take the first heuristic-ranked plan rather than timing candidates on the
+  // live stream: microsecond-level timing jitter among near-tied engines can
+  // otherwise select different numerical schedules between processes for the
+  // same geometry and make training comparisons non-reproducible.
+  (void)data_ptrs;
+  (void)uids;
+  (void)stream;
   ConvPlan best = plans.front();
-  double best_ms =
-      TimePlan(best, data_ptrs, uids, device_index, handle, stream);
-  for (size_t i = 1; i < plans.size(); ++i) {
-    double ms =
-        TimePlan(plans[i], data_ptrs, uids, device_index, handle, stream);
-    if (ms < best_ms) {
-      best_ms = ms;
-      best = plans[i];
-    }
-  }
   std::lock_guard<std::mutex> lock(mutex);
   cache[key] = best;
   return best;

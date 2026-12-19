@@ -22,7 +22,7 @@
    - `CMakeLists.txt` 提供 `INFINI_CUDA_ARCHITECTURES`，默认包含 `75;80;90;120`。
    - 当前 CUDA 13.0 编译数据库生成 `compute_120/sm_120`；整套目标构建并在 RTX 5090 实际加载运行。平台结果见后续报告。
 3. **建立测试基线**
-   - 跑通现有 GTest/CTest；本轮登记 348 项，均通过或按定义跳过，确保后续改动不破坏现有模型构建与行为。
+   - 跑通现有 GTest/CTest；初始登记 348 项（后续扩展为 349 项），均通过或按定义跳过，确保后续改动不破坏现有模型构建与行为。
    - CI 目前只有 format / clang-tidy / IWYU，**不构建不跑测试**，本地验证必须自觉执行。
 
 ## 三、阶段 1：框架层与算子层（硬件无关）
@@ -77,12 +77,12 @@
 
 ## 六、阶段 4：5090 实测与调优（主线已做，扩展项继续）
 
-> 双 RTX 5090 已到位。ResNet-18 指定卡精度、吞吐、PyTorch 对照和 DDP 强扩展已测；CPU 端到端验收及若干可选加分项仍在补齐。
+> 双 RTX 5090 已到位。ResNet-18 / MobileNetV2 的指定卡精度、吞吐、PyTorch 对照、DDP 强扩展以及 CPU 端到端 20 epoch 精度均已完成；若干可选加分项仍在补齐。
 
 1. [x] RTX 5090 实际加载并执行 sm_120 二进制；环境记录 GPU / 驱动 / CUDA / cuDNN 与 topology。
 2. [x] ResNet-18 与 MobileNetV2 的 CUDA 20 epoch 精度均过门槛。
 3. [x] 指定平台性能矩阵、PyTorch 对照、batch 曲线、显存和双卡 DDP 多全局 batch 结果已写入 [`cv_performance.md`](cv_performance.md)。
-4. [ ] ResNet-18 与 MobileNetV2 的 CPU 20 epoch 精度验收仍在补测。
+4. [x] ResNet-18 与 MobileNetV2 的 CPU 20 epoch 精度验收已完成：ResNet-18 91.32%，MobileNetV2 85.93%。
 5. [ ] 加分项继续：FP16/BF16 精度与吞吐门槛、MobileNetV2 DDP、完整指定卡 profiler 与算法候选对照。
 
 ## 七、当前立即可执行清单
@@ -108,9 +108,9 @@
 - [x] PyTorch 视觉模块语义分析与报告（`docs/cv_pytorch_semantics.md`；覆盖映射、差异、边界、测试证据与复现方式）
 - [x] CUDA FP16/BF16 混合精度训练功能（ResNet18、MobileNetV2 各两步反向与参数更新 smoke；静态 FP16 loss scale；两个模型 20 epoch 精度与吞吐记录见 `cv_performance.md`，AMP 独占设备吞吐复测仍未完成）
 - [x] CMake 默认架构含 sm_120；CUDA 13.0 全目标构建并在 RTX 5090 实际加载运行
-- [x] 本轮重建全部目标并运行 348 项 CTest：337 CPU、11 CUDA 标签；328 项通过、20 项按定义跳过
-- [ ] CPU CIFAR-10 端到端 20 epoch 精度：ResNet-18 已完成并达到 91.32%；MobileNetV2 正在训练
-- [x] 扩展完整网络数值对齐矩阵，逐项给出 batch / 分辨率 / BN 模式 / optimizer-step / 多步 loss 实测误差：见 [`cv_alignment_matrix.md`](cv_alignment_matrix.md)（14 组配置 × CPU/CUDA 共 28 case，23 PASS / 5 FAIL；未达标的训练态全网络梯度与 CUDA 多步 loss 已给出实测分布和 ReLU 门控/多步放大根因分析）
+- [x] 本轮重建全部目标并运行 349 项 CTest：337 CPU、12 CUDA 标签；329 项通过、20 项按定义跳过、0 失败
+- [x] CPU CIFAR-10 端到端 20 epoch 精度：ResNet-18 达到 91.32%，MobileNetV2 达到 85.93%
+- [x] 扩展完整网络数值对齐矩阵，逐项给出 batch / 分辨率 / BN 模式 / optimizer-step / 多步 loss 实测误差：见 [`cv_alignment_matrix.md`](cv_alignment_matrix.md)（14 组配置 × CPU/CUDA 共 28 case，25 PASS / 3 FAIL；CPU 全部通过且 MobileNetV2 bitwise 一致；CUDA 残余 3 项训练态全网络梯度/多步 loss 已给出实测分布、cuDNN/oneDNN 卷积舍入差与 ReLU 门控/多步放大根因分析，并验证重复运行逐元素一致）
 - [x] 独立设计文档 [`cv_design.md`](cv_design.md)：算子与反向、网络 shape、BN/Checkpoint、DDP 和非连续输入策略
 - [x] CPU/CUDA 与 RTX 5090 训练性能报告：[`cv_performance.md`](cv_performance.md) 含真实 CIFAR-10 20 epoch、CPU batch sweep、PyTorch 对照、DDP 多全局 batch 强扩展和显存口径说明
 - [ ] MobileNetV2 DDP bonus：多进程 NUMA 绑定及 1 MiB bucket 初测约 1.503×，eval BN 全模型梯度同步检查通过；仍需独占复测及优化

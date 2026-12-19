@@ -6,6 +6,7 @@ multi-step loss trend, plus checkpoint reload, on CPU and CUDA.
 """
 
 import argparse
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -73,6 +74,20 @@ def main():
                 ]
             )
 
+    # PyTorch and oneDNN pick reduction orders based on the active OpenMP
+    # thread count. Pin both references and InfiniTrain to PyTorch's default
+    # intra-op thread count so CPU comparisons are reproducible.
+    torch_threads = int(
+        subprocess.check_output(
+            [sys.executable, "-c", "import torch; print(torch.get_num_threads())"],
+            text=True,
+        ).strip()
+    )
+    run_env = os.environ.copy()
+    run_env["OMP_NUM_THREADS"] = str(torch_threads)
+    run_env["MKL_NUM_THREADS"] = str(torch_threads)
+    print(f"Using {torch_threads} intra-op threads for PyTorch and InfiniTrain")
+
     if args.report.exists():
         args.report.unlink()
     args.report.write_text(
@@ -104,7 +119,7 @@ def main():
         ]
         if bn_train:
             torch_cmd.append("--bn-train")
-        run(torch_cmd)
+        run(torch_cmd, env=run_env)
 
         for device in args.devices:
             infini_dir = case_dir / device
@@ -125,7 +140,7 @@ def main():
                 f"--bn_train={'true' if bn_train else 'false'}",
                 f"--steps={steps}",
             ]
-            run(infini_cmd)
+            run(infini_cmd, env=run_env)
             compare_cmd = [
                 sys.executable,
                 str(script_dir / "compare_matrix.py"),

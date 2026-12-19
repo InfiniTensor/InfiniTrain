@@ -52,12 +52,21 @@ void SgdUpdate(const std::shared_ptr<Tensor> &grad,
 #pragma omp parallel for simd if (count >= 65536)
         for (int64_t i = 0; i < count; ++i) {
           const auto value = static_cast<Acc>(parameter[i]);
-          auto update = static_cast<Acc>(gradient[i]) + weight_decay * value;
+          // torch.optim.SGD performs the weight-decay add and parameter update
+          // through TensorIterator add(..., alpha=...), whose AVX-512 paths
+          // round those fused multiply-adds once. The momentum product and add
+          // are separate TensorIterator calls (two roundings).
+          const auto decayed = std::fma(static_cast<Acc>(weight_decay), value,
+                                        static_cast<Acc>(gradient[i]));
+          auto update = decayed;
           if (buffer) {
-            update += momentum * static_cast<Acc>(buffer[i]);
+            const auto scaled =
+                static_cast<Acc>(momentum) * static_cast<Acc>(buffer[i]);
+            update = scaled + decayed;
             buffer[i] = static_cast<T>(update);
           }
-          parameter[i] = static_cast<T>(value - lr * update);
+          parameter[i] =
+              static_cast<T>(std::fma(-static_cast<Acc>(lr), update, value));
         }
       },
       "CPU SgdUpdate");

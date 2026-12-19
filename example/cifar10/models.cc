@@ -89,18 +89,18 @@ BasicBlock::BasicBlock(int64_t in_channels, int64_t out_channels,
   modules_["conv1"] = std::make_shared<Conv2d>(in_channels, out_channels, 3,
                                                stride, 1, 1, false, 1, device);
   modules_["bn1"] =
-      std::make_shared<BatchNorm2d>(out_channels, 1e-5f, 0.1f, device);
+      std::make_shared<BatchNorm2d>(out_channels, 1e-5, 0.1f, device);
   modules_["relu"] = std::make_shared<ReLU>();
   modules_["conv2"] = std::make_shared<Conv2d>(out_channels, out_channels, 3, 1,
                                                1, 1, false, 1, device);
   modules_["bn2"] =
-      std::make_shared<BatchNorm2d>(out_channels, 1e-5f, 0.1f, device);
+      std::make_shared<BatchNorm2d>(out_channels, 1e-5, 0.1f, device);
   if (has_shortcut_) {
     std::vector<std::shared_ptr<Module>> layers;
     layers.push_back(std::make_shared<Conv2d>(in_channels, out_channels, 1,
                                               stride, 0, 1, false, 1, device));
     layers.push_back(
-        std::make_shared<BatchNorm2d>(out_channels, 1e-5f, 0.1f, device));
+        std::make_shared<BatchNorm2d>(out_channels, 1e-5, 0.1f, device));
     modules_["shortcut"] = std::make_shared<Sequential>(std::move(layers));
   }
 }
@@ -125,7 +125,7 @@ ResNet18::ResNet18(int64_t num_classes, Device device)
   device_ = device;
   modules_["conv1"] =
       std::make_shared<Conv2d>(3, 64, 3, 1, 1, 1, false, 1, device);
-  modules_["bn1"] = std::make_shared<BatchNorm2d>(64, 1e-5f, 0.1f, device);
+  modules_["bn1"] = std::make_shared<BatchNorm2d>(64, 1e-5, 0.1f, device);
   modules_["relu"] = std::make_shared<ReLU>();
 
   const std::vector<int64_t> channels = {64, 128, 256, 512};
@@ -175,17 +175,17 @@ InvertedResidual::InvertedResidual(int64_t in_channels, int64_t out_channels,
   modules_["expand"] = std::make_shared<Conv2d>(in_channels, hidden, 1, 1, 0, 1,
                                                 false, 1, device);
   modules_["bn_expand"] =
-      std::make_shared<BatchNorm2d>(hidden, 1e-5f, 0.1f, device);
+      std::make_shared<BatchNorm2d>(hidden, 1e-5, 0.1f, device);
   modules_["relu_expand"] = std::make_shared<ReLU6>();
   modules_["depthwise"] = std::make_shared<Conv2d>(hidden, hidden, 3, stride, 1,
                                                    hidden, false, 1, device);
   modules_["bn_depthwise"] =
-      std::make_shared<BatchNorm2d>(hidden, 1e-5f, 0.1f, device);
+      std::make_shared<BatchNorm2d>(hidden, 1e-5, 0.1f, device);
   modules_["relu_depthwise"] = std::make_shared<ReLU6>();
   modules_["project"] = std::make_shared<Conv2d>(hidden, out_channels, 1, 1, 0,
                                                  1, false, 1, device);
   modules_["bn_project"] =
-      std::make_shared<BatchNorm2d>(out_channels, 1e-5f, 0.1f, device);
+      std::make_shared<BatchNorm2d>(out_channels, 1e-5, 0.1f, device);
 }
 
 std::vector<std::shared_ptr<Tensor>> InvertedResidual::Forward(
@@ -213,7 +213,7 @@ MobileNetV2::MobileNetV2(int64_t num_classes, Device device)
   device_ = device;
   modules_["conv1"] =
       std::make_shared<Conv2d>(3, 32, 3, 1, 1, 1, false, 1, device);
-  modules_["bn1"] = std::make_shared<BatchNorm2d>(32, 1e-5f, 0.1f, device);
+  modules_["bn1"] = std::make_shared<BatchNorm2d>(32, 1e-5, 0.1f, device);
   modules_["relu"] = std::make_shared<ReLU6>();
 
   struct StageCfg {
@@ -236,7 +236,7 @@ MobileNetV2::MobileNetV2(int64_t num_classes, Device device)
   modules_["conv_final"] =
       std::make_shared<Conv2d>(in_ch, 1280, 1, 1, 0, 1, false, 1, device);
   modules_["bn_final"] =
-      std::make_shared<BatchNorm2d>(1280, 1e-5f, 0.1f, device);
+      std::make_shared<BatchNorm2d>(1280, 1e-5, 0.1f, device);
   modules_["relu_final"] = std::make_shared<ReLU6>();
   modules_["gap"] = std::make_shared<AdaptiveAvgPool2d>();
   modules_["flatten"] = std::make_shared<Flatten>();
