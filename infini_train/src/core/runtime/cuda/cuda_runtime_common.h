@@ -38,9 +38,11 @@ class CudaStream : public Stream {
   ~CudaStream() override;
 
   cudaStream_t cuda_stream() const;
+  int device_index() const;
 
  private:
   cudaStream_t stream_ = nullptr;
+  int device_index_ = -1;
 };
 
 class CudaBlasHandle : public BlasHandle {
