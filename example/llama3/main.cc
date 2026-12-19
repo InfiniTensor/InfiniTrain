@@ -58,6 +58,7 @@
 #include "infini_train/include/optimizer.h"
 #include "infini_train/include/utils/precision_check_config.h"
 #include "infini_train/include/utils/precision_checker.h"
+#include "infini_train/include/utils/stride_feedback.h"
 #ifdef PROFILE_MODE
 #include "infini_train/include/profiler.h"
 #endif
@@ -759,6 +760,13 @@ void Train(const nn::parallel::Rank &rank) {
         save_checkpoint(step_dir, step + 1);
       }
     }
+  }
+
+  if (utils::StrideFeedback::Instance().enabled()) {
+    LOG(INFO) << "Stride feedback summary:\n"
+              << utils::StrideFeedback::Instance().Summary();
+    LOG(INFO) << "Stride feedback details:\n"
+              << utils::StrideFeedback::Instance().DetailedSummary();
   }
 
   // Save LoRA weights if enabled and path specified

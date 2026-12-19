@@ -64,7 +64,14 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   Tensor(const std::vector<int64_t> &dims, DataType dtype)
       : Tensor(dims, dtype, Device()) {}
 
+  // Creates a view sharing the storage of `tensor`. `offset` is measured in
+  // bytes. The view inherits the strides of `tensor`, so `dims` must describe
+  // the same shape.
   Tensor(const Tensor &tensor, size_t offset, const std::vector<int64_t> &dims);
+  // Creates a view with explicit layout metadata. `strides` are measured in
+  // elements, mirroring PyTorch's TensorImpl.
+  Tensor(const Tensor &tensor, size_t offset, const std::vector<int64_t> &dims,
+         const std::vector<int64_t> &strides);
 
   void SetData(const Tensor &tensor, size_t offset, bool preserve_data = false);
 
@@ -81,6 +88,8 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   size_t SizeInBytes() const;
 
   const std::vector<int64_t> &Dims() const;
+  // Strides are measured in elements, following PyTorch's convention.
+  const std::vector<int64_t> &Strides() const;
   size_t NumElements() const;
   DataType Dtype() const;
 
@@ -153,14 +162,25 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
 
   std::shared_ptr<Tensor> View(const std::vector<int64_t> &dims);
   std::shared_ptr<Tensor> Contiguous();
-  // FIXME: Currently returns true unconditionally. Requires stride tracking in
-  // the Tensor class before this can be implemented correctly. The guard in
-  // elementwise.cu ensures non-contiguous tensors fall back to the broadcast
-  // path until this is resolved.
+  // Materializes a dense tensor without recording an autograd node. Used by
+  // internal paths that must not extend the graph: device/dtype conversion and
+  // the non-contiguous fallback in autograd::Function::Apply().
+  std::shared_ptr<Tensor> ContiguousCopy() const;
+  // Returns true when the layout can be described by a single dense row-major
+  // span over the storage starting at offset(). Dimensions of size 1 do not
+  // constrain the layout.
   bool IsContiguous() const;
   std::shared_ptr<Tensor> Flatten(int64_t start = 0, int64_t end = -1);
   std::shared_ptr<Tensor> Squeeze(int64_t dim);
   std::shared_ptr<Tensor> Unsqueeze(int64_t dim);
+
+  // Zero-copy layout operations.
+  std::shared_ptr<Tensor> Narrow(int64_t dim, int64_t start, int64_t length);
+  std::shared_ptr<Tensor> Permute(const std::vector<int64_t> &perm);
+  std::shared_ptr<Tensor> Expand(const std::vector<int64_t> &sizes);
+  std::vector<std::shared_ptr<Tensor>> Chunk(int64_t chunks, int64_t dim = 0);
+  // Returns a view when the layout allows it, otherwise copies first.
+  std::shared_ptr<Tensor> Reshape(const std::vector<int64_t> &dims);
 
   // distribution
   std::shared_ptr<Tensor> Uniform(
@@ -246,6 +266,7 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   std::shared_ptr<TensorBuffer> buffer_;
   size_t offset_ = 0;
   std::vector<int64_t> dims_;
+  std::vector<int64_t> strides_;
   size_t num_elements_ = 0;
   DataType dtype_;
 

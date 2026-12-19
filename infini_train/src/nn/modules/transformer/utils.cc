@@ -88,12 +88,11 @@ std::shared_ptr<Tensor> RepeatKVHeads(const std::shared_ptr<Tensor> &x,
     return x;
   }
 
-  const auto &shape = x->Dims();
-  const int64_t B = shape[0], H = shape[1], T = shape[2], D = shape[3];
-  return x->View({B, H, 1, T, D})
-      ->RepeatInterleave(n_rep, 2)
-      ->Contiguous()
-      ->View({B, H * n_rep, T, D});
+  // x is (B, H, T, D) and is usually a transposed view. Repeating along the
+  // head dimension directly produces the same (B, H * n_rep, T, D) layout as
+  // inserting a singleton dimension, interleaving and merging it again, without
+  // materializing the strided view first.
+  return x->RepeatInterleave(n_rep, 1);
 }
 
 std::shared_ptr<Tensor> ScaledDotProductAttention(

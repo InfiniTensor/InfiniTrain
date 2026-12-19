@@ -100,12 +100,9 @@ std::shared_ptr<Tensor> SliceBackward(
     stride *= dims[i];
   }
 
-  std::vector<int64_t> dst_strides(new_dims.size());
-  stride = 1;
-  for (int i = dst_strides.size() - 1; i >= 0; --i) {
-    dst_strides[i] = stride;
-    stride *= new_dims[i];
-  }
+  // The gradient may be strided: read it through its own layout metadata.
+  const auto grad_strides = grad_output->Strides();
+  CHECK_EQ(grad_strides.size(), new_dims.size());
 
   std::vector<int64_t> dst_index(new_dims.size(), 0);
   std::vector<int64_t> src_index(dims.size(), 0);
@@ -116,7 +113,7 @@ std::shared_ptr<Tensor> SliceBackward(
       int64_t dst_offset = 0;
       for (int i = dims.size() - 1; i >= 0; --i) {
         src_offset += src_index[i] * src_strides[i];
-        dst_offset += dst_index[i] * dst_strides[i];
+        dst_offset += dst_index[i] * grad_strides[i];
       }
       static_cast<float *>(new_tensor->DataPtr())[src_offset] =
           static_cast<const float *>(grad_output->DataPtr())[dst_offset];

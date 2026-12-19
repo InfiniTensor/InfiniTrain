@@ -208,28 +208,27 @@ std::vector<std::shared_ptr<infini_train::Tensor>> CausalSelfAttention::Forward(
     mask = parallel::MakeCausalMaskAlongCPRegionFunc(T, x[0]->GetDevice());
   }
   // NOTE(zbl): torch script uses torch.split({...}, dim) to split tensors into
-  // sub-tensors in different sizes
-  //            use Slice() to work around here
-  const int64_t q_size_local = H_local * D;
-  const int64_t kv_size_local = KV_local * D;
-  // -> Split into q, k, v
+  // sub-tensors in different sizes.
+  // Split the packed (H + 2 * KV_local) heads as zero-copy views. Reinterpret
+  // qkv as (B, T, heads, D) first: slicing the last dimension alone yields a
+  // strided layout that cannot be viewed as (B, T, heads, D).
+  const auto qkv_heads = qkv->Reshape({B, T, H_local + 2 * KV_local, D});
   // q: (B, T, H_local, D)
-  auto q = qkv->Slice(2, 0, q_size_local)->View({B, T, H_local, D});
+  auto q = qkv_heads->Slice(2, 0, H_local);
   // k: (B, T, KV_local, D)
-  auto k = qkv->Slice(2, q_size_local, q_size_local + kv_size_local)
-               ->View({B, T, KV_local, D});
+  auto k = qkv_heads->Slice(2, H_local, H_local + KV_local);
   // v: (B, T, KV_local, D)
-  auto v = qkv->Slice(2, q_size_local + kv_size_local,
-                      q_size_local + 2 * kv_size_local)
-               ->View({B, T, KV_local, D});
+  auto v = qkv_heads->Slice(2, H_local + KV_local, H_local + 2 * KV_local);
   if (config_.qk_layernorm) {
+    // The q/k slices are strided views, so Reshape materializes them for the
+    // norm kernels and returns a dense (B, T, heads, D) layout.
     auto q_shape = q->Dims();
-    q = (*modules_[kQNormLayerName])({q->View({B * T * H_local, D})})[0]->View(
-        q_shape);
+    q = (*modules_[kQNormLayerName])({q->Reshape({B * T * H_local, D})})[0]
+            ->Reshape(q_shape);
 
     auto k_shape = k->Dims();
-    k = (*modules_[kKNormLayerName])({k->View({B * T * KV_local, D})})[0]->View(
-        k_shape);
+    k = (*modules_[kKNormLayerName])({k->Reshape({B * T * KV_local, D})})[0]
+            ->Reshape(k_shape);
   }
 
   if (config_.position_embedding_type == PositionEmbeddingType::kRoPE) {

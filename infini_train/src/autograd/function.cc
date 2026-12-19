@@ -14,11 +14,19 @@
 #include "infini_train/include/tensor.h"
 #include "infini_train/include/utils/precision_check_config.h"
 #include "infini_train/include/utils/precision_checker.h"
+#include "infini_train/include/utils/stride_feedback.h"
 
 namespace infini_train::autograd {
 
 namespace {
 thread_local std::vector<FunctionCtx::SavedTensorHooks> tls_saved_tensor_hooks;
+
+// Only the in-tree CPU and CUDA kernels read strided layouts natively. Other
+// backends (for example the MACA provider) register dense-only kernels, so
+// Apply() and BackwardPartial() materialize strided operands for them.
+bool DeviceSupportsStridedKernels(Device::DeviceType type) {
+  return type == Device::DeviceType::kCPU || type == Device::DeviceType::kCUDA;
+}
 
 }  // namespace
 
@@ -213,9 +221,27 @@ std::vector<std::shared_ptr<Tensor>> Function::Apply(
     // including during checkpoint recomputation. Restore the caller mode
     // before saving this Function's tensors and propagating output metadata.
     autograd::PropagateRequiresGradGuard no_propagate(false);
+
+    auto forward_inputs = compute_inputs;
+    for (auto &tensor : forward_inputs) {
+      if (tensor == nullptr || tensor->IsContiguous()) {
+        continue;
+      }
+      if (AllowsNonContiguousInputs() &&
+          (IsLayoutOnlyView() ||
+           DeviceSupportsStridedKernels(tensor->GetDevice().type()))) {
+        continue;
+      }
+      utils::RecordMaterialized(type_, *tensor,
+                                AllowsNonContiguousInputs()
+                                    ? "backend kernel assumes a dense layout"
+                                    : "forward kernel assumes a dense layout");
+      tensor = tensor->ContiguousCopy();
+    }
+
     // no_grad in autograd.Function.Forward()
-    output_tensors = Forward(compute_inputs);
-    SetupContext(compute_inputs, output_tensors);
+    output_tensors = Forward(forward_inputs);
+    SetupContext(forward_inputs, output_tensors);
   }
 
   if (record_context) {
@@ -334,8 +360,27 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
     std::vector<std::shared_ptr<Tensor>> grad_inputs;
     {
       autograd::NoGradGuard no_grad;
+
+      auto grad_outputs = grad_outputs_;
+      for (auto &grad : grad_outputs) {
+        if (grad == nullptr || grad->IsContiguous()) {
+          continue;
+        }
+        if (AllowsNonContiguousInputs() &&
+            (IsLayoutOnlyView() ||
+             DeviceSupportsStridedKernels(grad->GetDevice().type()))) {
+          continue;
+        }
+        utils::RecordMaterialized(
+            type_, *grad,
+            AllowsNonContiguousInputs()
+                ? "backend kernel assumes a dense layout"
+                : "backward kernel assumes a dense layout");
+        grad = grad->ContiguousCopy();
+      }
+
       // no_grad in autograd.Function.Backward()
-      grad_inputs = Backward(grad_outputs_);
+      grad_inputs = Backward(grad_outputs);
     }
 
     // Call backward post-hooks

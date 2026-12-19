@@ -43,10 +43,15 @@ std::shared_ptr<Tensor> ReduceOpForward(
   const float *input_ptr = static_cast<const float *>(input->DataPtr());
   float *output_ptr = static_cast<float *>(output->DataPtr());
 
+  // Elements along `dim` are separated by W, so they must be gathered before
+  // the reduction callback can consume them as one contiguous segment.
+  std::vector<float> segment(H);
   for (int64_t n = 0; n < N; ++n) {
     for (int64_t w = 0; w < W; ++w) {
-      const float *segment = &input_ptr[(n * H) * W + w];
-      output_ptr[n * W + w] = reduce_fn(segment, H);
+      for (int64_t h = 0; h < H; ++h) {
+        segment[h] = input_ptr[(n * H + h) * W + w];
+      }
+      output_ptr[n * W + w] = reduce_fn(segment.data(), H);
     }
   }
 
