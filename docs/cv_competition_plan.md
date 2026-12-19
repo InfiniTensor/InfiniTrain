@@ -77,14 +77,14 @@
 
 ## 六、阶段 4：5090 实测与调优（最终代码主线已完成，扩展项继续）
 
-> 双 RTX 5090 已到位。ResNet-18 / MobileNetV2 的指定卡最终代码对齐、20 epoch 精度、吞吐、PyTorch 对照、DDP 正确性与强弱扩展以及 CPU 端到端 20 epoch 精度均已完成；若干可选加分项仍在补齐。
+> 双 RTX 5090 已到位。ResNet-18 / MobileNetV2 的指定卡最终代码对齐、20 epoch 精度（含 3 seed 方差）、吞吐、PyTorch 对照、DDP 正确性与强弱扩展、AMP 独占吞吐复测以及 CPU 端到端 20 epoch 精度均已完成；指定 5090 Nsight 硬件计数器因容器权限 `ERR_NVGPUCTRPERM` 实测受阻并已记录，自写卷积算法候选仍在可选探索范围。
 
 1. [x] RTX 5090 实际加载并执行 sm_120 二进制；环境记录 GPU / 驱动 / CUDA / cuDNN 与 topology。
 2. [x] ResNet-18 与 MobileNetV2 的 CUDA 20 epoch 最终代码精度均过门槛（91.06% / 86.59%）。
 3. [x] 指定平台最终代码性能、PyTorch 对照、batch 曲线、显存、CUDA 48/48 对齐、单算子 45/45 和双卡 DDP 正确性/强弱扩展结果已写入 [`cv_performance.md`](cv_performance.md)。
 4. [x] ResNet-18 与 MobileNetV2 的 CPU 20 epoch 精度验收已完成：ResNet-18 91.32%，MobileNetV2 85.93%。
 5. [x] MobileNetV2 DDP 正确性与性能：5090/4090 两个模型级 DDP 测试通过；最终代码固定全局 batch 强扩展 5090 为 ResNet-18 2.14× / MobileNetV2 1.51×，4090 为 ResNet-18 1.77× / MobileNetV2 1.51×；每卡 bs128 弱扩展 5090 为 1.95× / 1.96×，4090 为 1.94× / 1.92×，全部达到 ≥1.5×。
-6. [ ] 加分项继续：AMP 独占吞吐复测、指定 5090 Nsight 硬件计数器、对齐后 5090 卷积算法候选（im2col/Winograd/implicit-GEMM）对照。
+6. [x] 加分项已完成：最终代码 3 个数据增强 seed 的 20 epoch 精度方差、最终代码 AMP（FP16/BF16/FP32）独占吞吐 3 次复测；[ ] 指定 5090 Nsight 硬件计数器尝试后确认受限容器 `ERR_NVGPUCTRPERM`（记录 `rtx5090-ncu-permission.log`）；[ ] 对齐后 5090 卷积算法候选（im2col/Winograd/implicit-GEMM）对照仍为可选未完成项。
 
 ## 七、当前立即可执行清单
 
@@ -107,7 +107,7 @@
 - [x] 共享权重 ResNet-18 / MobileNetV2 全网络 CPU+CUDA logits、loss、输入/参数梯度对照与分位数误差表（`docs/cv_network_alignment.md`；代表性 batch=2、32×32 eval case 达标，算子/BN 边界由 CPU+CUDA 单测覆盖）
 - [x] PyTorch 权重导出（`example/cifar10/export_torch_weights.py`；输出框架原生 `.bin`，训练入口 `--weights` 可加载）
 - [x] PyTorch 视觉模块语义分析与报告（`docs/cv_pytorch_semantics.md`；覆盖映射、差异、边界、测试证据与复现方式）
-- [x] CUDA FP16/BF16 混合精度训练功能（ResNet18、MobileNetV2 各两步反向与参数更新 smoke；静态 FP16 loss scale；两个模型 20 epoch 精度与吞吐记录见 `cv_performance.md`，AMP 独占设备吞吐复测仍未完成）
+- [x] CUDA FP16/BF16 混合精度训练功能（ResNet18、MobileNetV2 各两步反向与参数更新 smoke；静态 FP16 loss scale；两个模型 20 epoch 精度与吞吐记录见 `cv_performance.md`；最终代码 AMP 独占设备吞吐已 3 次复测，见 `cv_performance.md` 文首与 `rtx5090-amp-exclusive.log`）
 - [x] CMake 默认架构含 sm_120；CUDA 13.0 全目标构建并在 RTX 5090 实际加载运行
 - [x] 本轮重建全部目标并运行 357 项 CTest：345 CPU 标签、12 CUDA 标签；串行全量 **100% tests passed, 0 tests failed out of 357**（329 项通过、28 项按定义跳过，含 8 个仅在 CUDA 设备实例执行的视觉 kernel 用例在 CPU 实例中按定义跳过）；`-j 8`/`-j 4` 并发下 CUDA 测试偶发超时，单独/串行重跑均通过
 - [x] CPU CIFAR-10 端到端 20 epoch 精度：ResNet-18 达到 91.32%，MobileNetV2 达到 85.93%
@@ -117,7 +117,7 @@
 - [x] MobileNetV2 DDP bonus（2026-12-19 最终代码含 PackGrads/prefetch/异步指标 + sm<12 HostAllReduce 门控，2×RTX 5090 与 2×RTX 4090 实测）：5090 真实 CIFAR-10 固定全局 batch 强扩展 **ResNet-18 2.14×、MobileNetV2 1.51×**（均达标）；每卡 bs=128 弱扩展 **ResNet-18 1.95×、MobileNetV2 1.96×**；4090 固定全局 batch 强扩展 **ResNet-18 1.77×、MobileNetV2 1.51×**，每卡 bs=128 弱扩展 **ResNet-18 1.94×、MobileNetV2 1.92×**。`test_ddp_mobilenet_sync` 全模型梯度 5090 1.304e-08 / 4090 1.118e-08，`test_ddp_grad_sync` 两平台均 1.490e-08，全部 PASS；两平台运行后 `/dev/shm` 均为 0
 - [x] 5090 最终代码实际加载运行并通过全部验证：CPU/CUDA 对齐均 48/48（CUDA 全部 22 个 train case 逐元素一致）、单算子 90/90、ResNet-18 20 epoch 精度 91.06% 且单卡全部 batch 点达到 PyTorch 默认 cuDNN 的 0.71–0.98×（高于 0.60× 参考线）、MobileNetV2 86.59%；DDP 强扩展 ResNet-18 2.14× / MobileNetV2 1.51×、弱扩展 1.95× / 1.96×（4090 强扩展 1.77× / 1.51×、弱扩展 1.94× / 1.92×）
 - [x] CUDA kernel 优化加分项部分完成：depthwise 卷积、ReLU/ReLU6 与 MaxPool 专用路径有历史 5090 对照；选定 25 个 Conv / ReLU / ReLU6 / MaxPool 前反向用例中 25/25 快于 PyTorch（最小优势 1.017×，采集于逐元素对齐改造前）。depthwise 三个前反向 case 从 0.2466/0.1452/0.1189 ms 降到 0.0772/0.0491/0.0328 ms；最终对齐版 5090 端到端 compute-only 对照与 3090/4090 算子复核已补充
-- [x] CUDA kernel / profiling 加分项：已有 5090 两模型历史算子耗时与 depthwise 前后对照；补充最终对齐版 RTX 3090/4090 算子与端到端 event 计时、plan 策略 A/B 数据、2×4090/2×5090 两个模型级 DDP 测试；RTX 3090 上已通过 `sudo` 运行 Nsight Compute 采集 13 个代表算子的 SM/内存/occupancy/寄存器硬件计数器并定位瓶颈（`example/cifar10/results/rtx3090-ncu-metrics.csv`）；RTX 4090 受限容器 root 缺 `CAP_SYS_ADMIN` 仍 `ERR_NVGPUCTRPERM`；5090 对齐版 Nsight 硬件计数器与卷积算法候选实验仍待补充
+- [x] CUDA kernel / profiling 加分项：已有 5090 两模型历史算子耗时与 depthwise 前后对照；补充最终对齐版 RTX 3090/4090 算子与端到端 event 计时、plan 策略 A/B 数据、2×4090/2×5090 两个模型级 DDP 测试；RTX 3090 上已通过 `sudo` 运行 Nsight Compute 采集 13 个代表算子的 SM/内存/occupancy/寄存器硬件计数器并定位瓶颈（`example/cifar10/results/rtx3090-ncu-metrics.csv`）；RTX 4090 与指定 RTX 5090 受限容器 root 均缺 `CAP_SYS_ADMIN` 且 `RmProfilingAdminOnly=1`，`ncu` 均返回 `ERR_NVGPUCTRPERM`（5090 记录 `example/cifar10/results/rtx5090-ncu-permission.log`）；最终代码 3 seed 精度方差与 AMP 独占吞吐复测已完成，自写卷积算法候选实验仍待补充
 
 ## 八、本机（RTX 3090）性能对齐结果
 
@@ -177,4 +177,4 @@
 - 已完成的专用优化：depthwise 权重梯度按 PyTorch block reduction 顺序以 warp-per-batch 归约；小 spatial 的 3×3/stride-2 depthwise 前向走专用 kernel；对齐且满足 shape 条件的 2×2/stride-2 MaxPool 使用 `float2` 读取；ReLU/ReLU6 与二元 elementwise 使用向量化 CUDA 路径。
 - 三个 depthwise 前向+反向 case 的优化前后耗时分别为 **0.2466 → 0.0772 ms**、**0.1452 → 0.0491 ms**、**0.1189 → 0.0328 ms**，约 **3.20× / 2.96× / 3.63×**。其中后测的按算子 PyTorch 对照见 `build/cuda-test/validation/rtx5090/operator-comparison-ms.csv`。
 - 优化后的定向套件覆盖 25 个 Conv / ReLU / ReLU6 / MaxPool 前向与前反向 case；结果为 **25/25 快于 PyTorch**。该组数据采集于逐元素对齐改造前（对齐版将 1×1 与普通卷积统一走 cuDNN，并将 depthwise 权重梯度改为 PyTorch 归约顺序），因此只保留为历史记录；最终对齐版 5090 的 57 条算子级 event 记录已重新采集（`example/cifar10/results/rtx5090-final-aligned-operators.csv`），最终与 PyTorch 的性能结论以端到端 compute-only 默认与确定性两口径对照为准（ResNet-18 0.71–0.98× 默认 / 1.04–1.46× 确定性；MobileNetV2 0.67–1.38× 默认 / 1.17–1.93× 确定性）。该历史子集不等价于全框架所有 CUDA 算子都快于 PyTorch。
-- 已补充：RTX 5090 两模型、batch 32/128 的历史算子级 CUDA event 采样与耗时归因；最终对齐版在指定 5090 上的 CPU/CUDA 双 48/48 对齐、20 epoch 真实 CIFAR、单卡 compute-only PyTorch 对照、2×5090 DDP 正确性与真实 CIFAR 强弱扩展（ResNet-18 强扩展 2.14× / MobileNetV2 1.51×；弱扩展 1.95× / 1.96×）；最终对齐版在 RTX 3090/4090 上的算子/端到端复核与 2×4090 强弱扩展（标准每卡 bs128 弱扩展 ResNet 1.94× / MobileNet 1.92×；固定全局 batch 强扩展 ResNet 1.77× / MobileNet 1.51×）；plan 策略 A/B 对照（计时 plan 选择因跨负载漂移与 5-step loss 超阈已完全回退，最终固定确定性 heuristic 首 plan，5090 batch=1 Linear bias 统一 cuBLASLt epilogue 修复后 train case 全逐元素一致，详见 [`cv_performance.md`](cv_performance.md)）；RTX 3090 上通过 `sudo` 运行 Nsight Compute 2026.3.1 采集 13 个代表算子的硬件计数器（SM/内存/DRAM/L1/L2/occupancy/寄存器/scheduler/hit rate），定位 ResNet 小空间 3×3 低 occupancy、MobileNet 1×1 pointwise wgrad 4.83% occupancy、depthwise 前向 L1 94.62% 及 BN/ReLU 带宽受限等瓶颈；自写确定性 split-K pointwise wgrad 临时实验虽让 mnet_pw1 前反向快约 9%，但 mnet_pw2 退化且 MobileNet 5-step loss 相对偏差 5.932e-02 超阈，已回退并记录；RTX 4090 受限容器缺 `CAP_SYS_ADMIN` 仍返回 `ERR_NVGPUCTRPERM`。自写 im2col/Winograd/implicit-GEMM 候选与指定 5090 Nsight 硬件计数器仍待补充。
+- 已补充：RTX 5090 两模型、batch 32/128 的历史算子级 CUDA event 采样与耗时归因；最终对齐版在指定 5090 上的 CPU/CUDA 双 48/48 对齐、20 epoch 真实 CIFAR、单卡 compute-only PyTorch 对照、2×5090 DDP 正确性与真实 CIFAR 强弱扩展（ResNet-18 强扩展 2.14× / MobileNetV2 1.51×；弱扩展 1.95× / 1.96×）；最终对齐版在 RTX 3090/4090 上的算子/端到端复核与 2×4090 强弱扩展（标准每卡 bs128 弱扩展 ResNet 1.94× / MobileNet 1.92×；固定全局 batch 强扩展 ResNet 1.77× / MobileNet 1.51×）；plan 策略 A/B 对照（计时 plan 选择因跨负载漂移与 5-step loss 超阈已完全回退，最终固定确定性 heuristic 首 plan，5090 batch=1 Linear bias 统一 cuBLASLt epilogue 修复后 train case 全逐元素一致，详见 [`cv_performance.md`](cv_performance.md)）；RTX 3090 上通过 `sudo` 运行 Nsight Compute 2026.3.1 采集 13 个代表算子的硬件计数器（SM/内存/DRAM/L1/L2/occupancy/寄存器/scheduler/hit rate），定位 ResNet 小空间 3×3 低 occupancy、MobileNet 1×1 pointwise wgrad 4.83% occupancy、depthwise 前向 L1 94.62% 及 BN/ReLU 带宽受限等瓶颈；自写确定性 split-K pointwise wgrad 临时实验虽让 mnet_pw1 前反向快约 9%，但 mnet_pw2 退化且 MobileNet 5-step loss 相对偏差 5.932e-02 超阈，已回退并记录；RTX 4090 受限容器缺 `CAP_SYS_ADMIN` 仍返回 `ERR_NVGPUCTRPERM`。多数据增强 seed（42/123/2024）20 epoch 精度方差与最终代码 AMP 独占吞吐复测已完成（见 `cv_performance.md` 文首）；指定 5090 安装 Nsight Compute 2025.3.1 实测仍因受限容器返回 `ERR_NVGPUCTRPERM`（`example/cifar10/results/rtx5090-ncu-permission.log`）；自写 im2col/Winograd/implicit-GEMM 候选仍为可选未完成项。
