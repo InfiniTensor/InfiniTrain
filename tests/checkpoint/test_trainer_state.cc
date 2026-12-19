@@ -40,6 +40,7 @@ TEST_P(TrainerStateTest, DefaultValues) {
   EXPECT_EQ(state.sp_size, 1);
   EXPECT_EQ(state.pp_size, 1);
   EXPECT_EQ(state.vpp_size, 1);
+  EXPECT_EQ(state.epoch, 0);
 }
 
 TEST_P(TrainerStateTest, TrainerStateFileCreated) {
@@ -64,6 +65,7 @@ TEST_P(TrainerStateTest, TrainerStateFileCreated) {
                       std::istreambuf_iterator<char>());
   EXPECT_NE(content.find("\"global_step\""), std::string::npos);
   EXPECT_NE(content.find("\"consumed_train_samples\""), std::string::npos);
+  EXPECT_NE(content.find("\"epoch\""), std::string::npos);
 
   std::filesystem::remove_all(dir);
 }
@@ -86,6 +88,7 @@ TEST_P(TrainerStateTest, RoundTrip) {
       .sp_size = 1,
       .pp_size = 2,
       .vpp_size = 2,
+      .epoch = 7,
   };
 
   auto model1 = std::make_shared<nn::Linear>(1, 3, true, GetDevice());
@@ -123,6 +126,47 @@ TEST_P(TrainerStateTest, RoundTrip) {
                                 : 1);
   EXPECT_EQ(loaded.vpp_size,
             nn::parallel::global::GetVirtualPipelineParallelSize());
+  EXPECT_EQ(loaded.epoch, 7);
+
+  std::filesystem::remove_all(dir);
+}
+
+TEST_P(TrainerStateTest, EpochRoundTrip) {
+  auto dir = std::filesystem::temp_directory_path() / "test_trainer_epoch";
+  std::filesystem::remove_all(dir);
+
+  TrainerState saved{.global_step = 30, .epoch = 7};
+  auto model = std::make_shared<nn::Linear>(1, 2, true, GetDevice());
+  Checkpoint::Save(dir, *model, nullptr, saved, nullptr);
+
+  auto restored = std::make_shared<nn::Linear>(1, 2, true, GetDevice());
+  TrainerState loaded;
+  Checkpoint::Load(dir, *restored, nullptr, loaded, nullptr);
+  EXPECT_EQ(loaded.epoch, 7);
+  EXPECT_EQ(loaded.global_step, 30);
+
+  std::filesystem::remove_all(dir);
+}
+
+TEST_P(TrainerStateTest, LegacyTrainerStateWithoutEpochDefaultsToZero) {
+  auto dir = std::filesystem::temp_directory_path() / "test_trainer_legacy";
+  std::filesystem::remove_all(dir);
+
+  auto model = std::make_shared<nn::Linear>(1, 2, true, GetDevice());
+  TrainerState saved{.global_step = 30};
+  Checkpoint::Save(dir, *model, nullptr, saved, nullptr);
+
+  // Rewrite trainer_state.json as a legacy file with no "epoch" field.
+  std::ofstream ofs(dir / checkpoint::kTrainerStateFilename);
+  ASSERT_TRUE(ofs.is_open());
+  ofs << "{\n  \"global_step\": 30,\n  \"vpp_size\": 1\n}\n";
+  ofs.close();
+
+  auto restored = std::make_shared<nn::Linear>(1, 2, true, GetDevice());
+  TrainerState loaded;
+  Checkpoint::Load(dir, *restored, nullptr, loaded, nullptr);
+  EXPECT_EQ(loaded.global_step, 30);
+  EXPECT_EQ(loaded.epoch, 0);
 
   std::filesystem::remove_all(dir);
 }

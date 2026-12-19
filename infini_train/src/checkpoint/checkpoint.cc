@@ -463,7 +463,8 @@ void Checkpoint::SaveTrainerState(const std::filesystem::path &path,
   ofs << "  \"sp_size\": " << state.sp_size << ",\n";
   ofs << "  \"cp_size\": " << state.cp_size << ",\n";
   ofs << "  \"pp_size\": " << state.pp_size << ",\n";
-  ofs << "  \"vpp_size\": " << state.vpp_size << "\n";
+  ofs << "  \"vpp_size\": " << state.vpp_size << ",\n";
+  ofs << "  \"epoch\": " << state.epoch << "\n";
   ofs << "}\n";
 }
 
@@ -495,6 +496,8 @@ TrainerState Checkpoint::LoadTrainerState(const std::filesystem::path &path) {
   state.cp_size = ExtractNumberField<int>(content, "cp_size", 1);
   state.pp_size = ExtractNumberField<int>(content, "pp_size", 1);
   state.vpp_size = ExtractNumberField<int>(content, "vpp_size", 1);
+  // Optional field: legacy checkpoints predate epoch and default to 0.
+  state.epoch = ExtractNumberField<int64_t>(content, "epoch", 0);
   return state;
 }
 
@@ -537,7 +540,7 @@ void Checkpoint::SaveLocalShard(
     std::unordered_map<std::string, std::shared_ptr<Tensor>> filtered_sd;
     for (const auto &[key, info] : sharded_sd.tensors) {
       // Optimizer tensors are serialized separately.
-      if (key.starts_with(optimizers::kAdamOptimizerPrefix)) {
+      if (optimizers::IsOptimizerStateKey(key)) {
         continue;
       }
       CHECK(!info.local_key.empty())
@@ -561,7 +564,7 @@ void Checkpoint::SaveLocalShard(
     std::unordered_map<std::string, std::shared_ptr<Tensor>>
         global_optimizer_state;
     for (const auto &[key, info] : sharded_sd.tensors) {
-      if (!key.starts_with(optimizers::kAdamOptimizerPrefix)) {
+      if (!optimizers::IsOptimizerStateKey(key)) {
         continue;
       }
       CHECK(!info.local_key.empty())

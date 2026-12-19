@@ -20,6 +20,7 @@
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
+#include "infini_train/include/rng.h"
 #include "infini_train/include/tensor.h"
 
 namespace infini_train::core {
@@ -28,20 +29,14 @@ class Stream;
 
 namespace infini_train::nn::init {
 namespace {
-constexpr int kRandomSeed = 42;
-
-// FIXME: RNG design is incomplete.
+// FIXME: RNG design is still incomplete.
 //
-// Current implementation lacks:
-//   - unified Generator abstraction
-//   - global default generator and seed control
-//   - reproducible / clonable RNG state
-//
-// TODO:
-//   - introduce Generator interface and backend impl
-//   - add default generator management (per device)
-//   - refactor random ops to consume Generator
-static std::mt19937 gen(kRandomSeed);
+// The global generator now lives in rng.cc so that activation checkpointing
+// can capture and restore reproducible CPU state (see rng.h). Remaining gaps:
+//   - unified Generator abstraction and per-device generators
+//   - CUDA RNG state
+//   - USE_OMP branches below use thread-local generators seeded from
+//     rng::kGlobalRNGSeed, which are not covered by GetGlobalRNGState().
 }  // namespace
 
 std::shared_ptr<Tensor> Normal(const std::shared_ptr<Tensor> &tensor,
@@ -53,7 +48,7 @@ std::shared_ptr<Tensor> Normal(const std::shared_ptr<Tensor> &tensor,
 #ifdef USE_OMP
 #pragma omp parallel
   {
-    std::mt19937 local_gen(kRandomSeed + omp_get_thread_num());
+    std::mt19937 local_gen(rng::kGlobalRNGSeed + omp_get_thread_num());
     std::normal_distribution<float> local_dis(mean, std);
 #pragma omp for
     for (int i = 0; i < buffer.size(); ++i) {
@@ -64,7 +59,7 @@ std::shared_ptr<Tensor> Normal(const std::shared_ptr<Tensor> &tensor,
 #else
   std::normal_distribution<float> dis(mean, std);
   std::generate(buffer.begin(), buffer.end(), [&]() {
-    return generator ? dis(generator.value()) : dis(gen);
+    return generator ? dis(generator.value()) : dis(rng::GlobalGenerator());
   });
 #endif
 
@@ -163,7 +158,7 @@ std::shared_ptr<Tensor> Uniform(const std::shared_ptr<Tensor> &tensor, float a,
 #ifdef USE_OMP
 #pragma omp parallel
   {
-    std::mt19937 local_gen(kRandomSeed + omp_get_thread_num());
+    std::mt19937 local_gen(rng::kGlobalRNGSeed + omp_get_thread_num());
     std::uniform_real_distribution<float> local_dis(a, b);
 #pragma omp for
     for (int i = 0; i < buffer.size(); ++i) {
@@ -174,7 +169,7 @@ std::shared_ptr<Tensor> Uniform(const std::shared_ptr<Tensor> &tensor, float a,
 #else
   std::uniform_real_distribution<float> dis(a, b);
   std::generate(buffer.begin(), buffer.end(), [&]() {
-    return generator ? dis(generator.value()) : dis(gen);
+    return generator ? dis(generator.value()) : dis(rng::GlobalGenerator());
   });
 #endif
 

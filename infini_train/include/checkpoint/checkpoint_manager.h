@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <memory>
 
 namespace infini_train {
@@ -35,11 +36,15 @@ struct ResumeFromCheckpointArgs {
   const nn::TransformerConfig &model_config;
   TrainerState &state;
   std::shared_ptr<LRScheduler> lr_scheduler = nullptr;
+  // Vision/CIFAR-10 training has no TransformerConfig; opt out of the LLM
+  // shape checks instead of bypassing CheckpointManager.
+  bool skip_model_config_validation = false;
 };
 
 struct ResumeFromCheckpointResult {
   int global_step = 0;
   size_t consumed_train_samples = 0;
+  int64_t epoch = 0;
 };
 
 struct SaveCheckpointArgs {
@@ -64,6 +69,12 @@ struct SaveCheckpointArgs {
   const nn::Module &model;
   const Optimizer *optimizer = nullptr;
   const LRScheduler *lr_scheduler = nullptr;
+  int64_t epoch = 0;
+  bool skip_vocab_validation = false;
+  // Optional hook for caller-owned payload (e.g. DataLoader sampler order and
+  // training RNG). It receives the final iteration directory and runs before
+  // the latest pointer is published, so all state is written atomically.
+  std::function<void(const std::filesystem::path &)> pre_commit = nullptr;
 };
 
 ResumeFromCheckpointResult ResumeFromCheckpoint(
