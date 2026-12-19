@@ -304,6 +304,12 @@ add_executable(align_infini_networks
 )
 link_infini_train_exe(align_infini_networks)
 
+add_executable(align_matrix_infini
+  example/cifar10/align_matrix_infini.cc
+  example/cifar10/models.cc
+)
+link_infini_train_exe(align_matrix_infini)
+
 if(USE_CUDA)
   add_executable(bench_vision_ops example/cifar10/bench_vision_ops.cc)
   link_infini_train_exe(bench_vision_ops)

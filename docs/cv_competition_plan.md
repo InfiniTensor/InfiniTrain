@@ -106,11 +106,11 @@
 - [x] 共享权重 ResNet-18 / MobileNetV2 全网络 CPU+CUDA logits、loss、输入/参数梯度对照与分位数误差表（`docs/cv_network_alignment.md`；代表性 batch=2、32×32 eval case 达标，算子/BN 边界由 CPU+CUDA 单测覆盖）
 - [x] PyTorch 权重导出（`example/cifar10/export_torch_weights.py`；输出框架原生 `.bin`，训练入口 `--weights` 可加载）
 - [x] PyTorch 视觉模块语义分析与报告（`docs/cv_pytorch_semantics.md`；覆盖映射、差异、边界、测试证据与复现方式）
-- [x] CUDA FP16/BF16 混合精度训练功能（ResNet18、MobileNetV2 各两步反向与参数更新 smoke；静态 FP16 loss scale；5090 精度/吞吐对比仍未完成）
+- [x] CUDA FP16/BF16 混合精度训练功能（ResNet18、MobileNetV2 各两步反向与参数更新 smoke；静态 FP16 loss scale；两个模型 20 epoch 精度与吞吐记录见 `cv_performance.md`，AMP 独占设备吞吐复测仍未完成）
 - [x] CMake 默认架构含 sm_120；CUDA 13.0 全目标构建并在 RTX 5090 实际加载运行
 - [x] 本轮重建全部目标并运行 348 项 CTest：337 CPU、11 CUDA 标签；328 项通过、20 项按定义跳过
 - [ ] CPU CIFAR-10 端到端 20 epoch 精度：ResNet-18 已完成并达到 91.32%；MobileNetV2 正在训练
-- [ ] 扩展完整网络数值对齐矩阵，逐项给出 batch / 分辨率 / BN 模式 / optimizer-step / 多步 loss 实测误差
+- [x] 扩展完整网络数值对齐矩阵，逐项给出 batch / 分辨率 / BN 模式 / optimizer-step / 多步 loss 实测误差：见 [`cv_alignment_matrix.md`](cv_alignment_matrix.md)（14 组配置 × CPU/CUDA 共 28 case，23 PASS / 5 FAIL；未达标的训练态全网络梯度与 CUDA 多步 loss 已给出实测分布和 ReLU 门控/多步放大根因分析）
 - [x] 独立设计文档 [`cv_design.md`](cv_design.md)：算子与反向、网络 shape、BN/Checkpoint、DDP 和非连续输入策略
 - [x] CPU/CUDA 与 RTX 5090 训练性能报告：[`cv_performance.md`](cv_performance.md) 含真实 CIFAR-10 20 epoch、CPU batch sweep、PyTorch 对照、DDP 多全局 batch 强扩展和显存口径说明
 - [ ] MobileNetV2 DDP bonus：多进程 NUMA 绑定及 1 MiB bucket 初测约 1.503×，eval BN 全模型梯度同步检查通过；仍需独占复测及优化

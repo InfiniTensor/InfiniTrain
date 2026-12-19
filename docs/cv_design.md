@@ -4,7 +4,7 @@
 
 ## 1. 分层结构
 
-训练样例通过 `nn::Module` 组织网络，模块把张量交给 `autograd::Function` 建立反向图，Function 再经 `Dispatcher` 选择 CPU 或 CUDA kernel。CPU 普通卷积走 im2col + Eigen GEMM；CUDA 普通卷积走 cuDNN v8 backend graph/plan，depthwise 使用 InfiniTrain CUDA kernel。Linear、CrossEntropy、Optimizer、数据加载和 Checkpoint 复用框架已有抽象。
+训练样例通过 `nn::Module` 组织网络，模块把张量交给 `autograd::Function` 建立反向图，Function 再经 `Dispatcher` 选择 CPU 或 CUDA kernel。CPU 普通卷积默认在检测到 oneDNN 时走 oneDNN 卷积与训练态 BatchNorm（`USE_DNNL=ON`），不可用时回退 im2col + Eigen GEMM 与手写 BatchNorm；CUDA 普通卷积走 cuDNN v8 backend graph/plan，depthwise 使用 InfiniTrain CUDA kernel。Linear、CrossEntropy、Optimizer、数据加载和 Checkpoint 复用框架已有抽象。
 
 公共模块只声明模型语义和参数；设备分派、临时缓冲区与 kernel 选择留在后端。非连续张量在框架边界经 `contiguous()` 物化，当前视觉 kernel 按连续 NCHW 地址计算，不实现 stride-aware 的卷积视图。
 
@@ -18,7 +18,7 @@
 
 ### BatchNorm2d
 
-training 时每通道统计当前 batch 与空间位置，使用 batch mean 和有偏方差归一化输出；running mean 按 `r←(1-m)r+mμ` 更新，running variance 使用无偏方差更新。eval 时使用 running statistics，且不更新。反向令 `x̂=(x-μ)/√(σ²+ε)`、`dŷ=dy·γ`，则 `dβ=Σdy`、`dγ=Σ(dy·x̂)`，`dx=(1/M)·rstd·(M·dŷ-Σdŷ-x̂·Σ(dŷ·x̂))`。running statistics 是 FP32 buffer，不交给 optimizer。
+training 时每通道统计当前 batch 与空间位置，使用 batch mean 和有偏方差归一化输出；running mean 按 `r←(1-m)r+mμ` 更新，running variance 使用无偏方差更新。eval 时使用 running statistics，且不更新。反向令 `x̂=(x-μ)/√(σ²+ε)`、`dŷ=dy·γ`，则 `dβ=Σdy`、`dγ=Σ(dy·x̂)`，`dx=(1/M)·rstd·(M·dŷ-Σdŷ-x̂·Σ(dŷ·x̂))`。running statistics 是 FP32 buffer，不交给 optimizer。CPU 在 `USE_DNNL` 构建中调用 oneDNN BatchNorm 前反向（由传递的 mean/rstd 恢复方差，与 `eps` 约定一致），否则使用上述公式的通用 CPU 实现。
 
 AMP 将 BatchNorm 输入和 affine 参数置于 FP32 执行，以 FP32 保存统计量；算子反向把梯度还原到 Autograd 边上原始张量的 dtype。
 
@@ -48,6 +48,6 @@ Checkpoint 保存模型 state dict（包括 BN buffers）、optimizer、schedule
 
 ## 5. 验收与复现边界
 
-单算子与模块前反向测试覆盖 CPU/CUDA；全网络共享权重报告覆盖代表性 batch=2、32×32、eval 模式下的 logits、loss、输入梯度和参数梯度。该报告不替代比赛要求的其他 batch、分辨率、training BN、optimizer step 与多步 loss 对照。测试数量及结果以本 worktree 最新 CTest 运行记录为准；历史文档中的测试计数不可跨构建直接沿用。
+单算子与模块前反向测试覆盖 CPU/CUDA；全网络共享权重报告（[`cv_network_alignment.md`](cv_network_alignment.md)）覆盖代表性 batch=2、32×32、eval 模式下的 logits、loss、输入梯度和参数梯度；完整 batch 1/8/128、分辨率 32/64、BN train/eval、optimizer step、running stats、checkpoint reload 与多步 loss 矩阵见 [`cv_alignment_matrix.md`](cv_alignment_matrix.md)，其中 23/28 case 通过，5 个训练态全网络梯度/多步项未达阈值，已在文档中给出实测分布与 ReLU 门控/多步放大的根因分析。测试数量及结果以本 worktree 最新 CTest 运行记录为准；历史文档中的测试计数不可跨构建直接沿用。
 
-FP16/BF16 四组合成数据冒烟只证明训练路径能前向、反向、更新参数并保存 checkpoint，不代表 CIFAR 精度或吞吐。FP32 ResNet-18 与 MobileNetV2 已在 RTX 5090 完成 20 epoch CIFAR 精度验收；batch 吞吐、PyTorch 对照与 DDP 强扩展见 [`cv_performance.md`](cv_performance.md)。FP16/BF16 完整精度门槛、CPU 端到端 20 epoch、MobileNetV2 DDP，以及完整 profiler / kernel 算法候选对照仍未完成。
+FP16/BF16 四组合成数据冒烟只证明训练路径能前向、反向、更新参数并保存 checkpoint，不代表 CIFAR 精度或吞吐。FP32 与 FP16/BF16 的 ResNet-18 / MobileNetV2 已在 RTX 5090 完成 20 epoch CIFAR 精度验收；CPU 端到端 ResNet-18 20 epoch 已完成，MobileNetV2 20 epoch 正在训练收尾；详细实测、batch 吞吐、PyTorch 对照与 DDP 强扩展见 [`cv_performance.md`](cv_performance.md)。MobileNetV2 DDP 以及完整 profiler / kernel 算法候选对照仍属加分项缺口，未声明完成。

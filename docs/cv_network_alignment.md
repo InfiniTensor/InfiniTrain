@@ -2,7 +2,7 @@
 
 > **结果性质：诊断性压力样例，不代表比赛数值对齐通过。** 本记录使用每个权重均为 `0.01` 的常量初始化。该设置使 ResNet-18 残差激活放大至约 `1e15`，浮点误差也被同步放大；它适合暴露误差传播，不适合代表正常初始化、训练 checkpoint 或比赛阈值下的常规表现。MobileNetV2 的这组数值也只对应下方固定输入和损失。
 >
-> 正常尺度共享权重的 CPU/CUDA 对照已列在下方；它覆盖 logits、loss 和反向梯度。一步 optimizer 更新、训练态 BN running stats 与多步 loss 仍由相应单测/训练验证补充，不能从下方 full-network case 外推。语义与范围说明见 [`cv_pytorch_semantics.md`](cv_pytorch_semantics.md)。
+> 正常尺度共享权重的 CPU/CUDA 对照已列在下方；它覆盖 logits、loss 和反向梯度。完整的 batch 1/8/128、分辨率 32/64、BN train/eval、一步 optimizer 更新、训练态 BN running stats、checkpoint reload 与多步 loss 矩阵已单独记录在 [`cv_alignment_matrix.md`](cv_alignment_matrix.md)，其中包含全部实际数值与未达标项的根因分析；不能从下方单点 case 外推。语义与范围说明见 [`cv_pytorch_semantics.md`](cv_pytorch_semantics.md)。
 
 ## 正常尺度共享权重：CPU / CUDA 对照
 
@@ -29,7 +29,7 @@ relative L2 使用比赛定义 `||a-b||₂ / (||b||₂ + 1e-12)`。表内每个�
 | CUDA | MobileNetV2 | input grad | 6,144 | 3.296e-17 | 4.287e-18 | 3.036e-18 | 1.214e-17 | 1.908e-17 | 1.669e-06 |
 | CUDA | MobileNetV2 | parameter grads | 2,237,770 | 1.863e-09 | 9.653e-14 | 4.405e-20 | 1.084e-18 | 4.445e-18 | 3.532e-08 |
 
-在这组共享权重 / 输入上，logits、loss、输入梯度和完整参数梯度均满足竞赛表中 CPU/CUDA 对应阈值。该结论仅限此全网络 case；它不覆盖不同 batch / 分辨率、训练态 BN 的 running-stat 更新、多步优化器曲线。卷积、BN、池化及 Module 模式的单算子参考用例列在 [`cv_pytorch_semantics.md`](cv_pytorch_semantics.md)；一步 optimizer、多个 batch/shape 及多步 loss 仍应作为单独表项报告，不从本表外推。
+在这组共享权重 / 输入上，logits、loss、输入梯度和完整参数梯度均满足竞赛表中 CPU/CUDA 对应阈值。该结论仅限此全网络 case；不同 batch / 分辨率、训练态 BN 的 running-stat 更新、一步 optimizer 与多步优化器曲线的完整实测表见 [`cv_alignment_matrix.md`](cv_alignment_matrix.md)。卷积、BN、池化及 Module 模式的单算子参考用例列在 [`cv_pytorch_semantics.md`](cv_pytorch_semantics.md)。
 
 复现命令（权重只写入 `/tmp`，不会进入仓库）：
 
