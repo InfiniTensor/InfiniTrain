@@ -28,7 +28,7 @@
 2. **链接**：
    - PyTorch <https://github.com/pytorch/pytorch>；文档 <https://docs.pytorch.org/docs/stable/>
    - torchvision <https://github.com/pytorch/vision>
-   - 本地对照版本：PyTorch `2.13.0+cu130`（测试环境另含 PyTorch 2.8.0 / 2.6.0 的运行记录）
+   - 本地对照版本：PyTorch `2.13.0+cu130`（CUDA 对齐）与 `2.16.0+cpu`（CPU 对齐；测试环境另含 PyTorch 2.8.0 / 2.6.0 的运行记录）
 3. **参考的具体内容**：
    - 语义与 API 对照：`torch.nn.Conv2d`（weight 布局 `[out, in/groups, kh, kw]`、stride/padding/bias/groups）、`BatchNorm2d`（training/eval、running mean/var、无偏 running variance 更新）、`MaxPool2d`（argmax 反传）、`AdaptiveAvgPool2d(1)`、`ReLU`/`ReLU6`、`Flatten`、`CrossEntropyLoss`、`SGD`（momentum、weight decay、cosine LR）、`Module.train()/eval()`、`state_dict` buffers、`DistributedDataParallel` 梯度同步与 buffer broadcast；训练态 BN 使用有偏方差归一化、running variance 使用 `n/(n-1)` 校正（`infini_train/src/kernels/cpu/batchnorm.cc` 注释中明确引用 PyTorch native batch norm 分解）；
    - 网络结构与初始化：torchvision ResNet-18（CIFAR 3×3 stride-1 stem、BasicBlock、projection shortcut、GAP、10 类分类头）与 MobileNetV2（width_mult=1.0、17 个 inverted residual block、depthwise 3×3、ReLU6、残差连接）；Kaiming normal fan_out、BN weight=1/bias=0、分类器权重 `N(0,0.01)`、ResNet block 第二个 BN weight 初始化为 0；
@@ -52,8 +52,8 @@
    - `p10/src/backend/cpu/norm/` 的 `_batch_norm_helper` 分解：有偏方差归一化 + 无偏方差更新 running stats（对应 `infini_train/src/kernels/cpu/batchnorm.cc` 第 26 行附近注释）。
 4. **本人对参考内容的修改与优化说明**：
    - 将上述算法结构改写为 InfiniTrain 的 `autograd::Function` + `Dispatcher` + CPU/CUDA kernel 分层，统一连续 NCHW FP32（以及训练入口覆盖的 CUDA FP16/BF16）输入与 InfiniTrain `Tensor` 接口，不依赖 TensorPlay 运行时或数据结构；
-   - cuDNN 普通卷积新增按 `(N,C,H,W,K,stride,pad,groups,dtype)` 的 plan/workspace 缓存与独立 depthwise 路径（cuDNN graph frontend 无 groups 属性）；depthwise 增加权重梯度按 batch 分片 partial reduction 与小 spatial stride-2 前向特化；
-   - BatchNorm CUDA 按 shape/layout 特化：NCHW 小 `S=N*H*W` 走每通道单 warp 路径（无 block merge），大 `S` 走分块 Welford + split-K，另提供 channels-last 路径；配合 `tensor.cc` 的 CUDA 块缓存避免每步 `cudaMallocAsync` 开销；
+   - cuDNN 普通卷积新增按 `(N,C,H,W,K,stride,pad,groups,dtype)` 的 plan/workspace 缓存与独立 depthwise 路径（cuDNN graph frontend 无 groups 属性）；depthwise 增加小 spatial stride-2 前向特化，并将权重梯度改为按 PyTorch block reduction 顺序的 warp-per-batch 归约以实现 CUDA 逐元素对齐；
+   - BatchNorm CUDA 的 NCHW FP32 training 前反向直接调用 cuDNN `BatchNormalizationForwardTrainingEx`/`BackwardEx` 以匹配 PyTorch CUDA；其余 dtype/layout 与 eval 按 shape/layout 特化：NCHW 小 `S=N*H*W` 走每通道单 warp 路径（无 block merge），大 `S` 走分块 Welford + split-K，另提供 channels-last 路径；配合 `tensor.cc` 的 CUDA 块缓存避免每步 `cudaMallocAsync` 开销；
    - 补充 CPU 路径、PyTorch 数值对齐、单元测试、AMP 兼容与性能对比；无法独立重建的优化前后历史数据已在 `docs/cv_performance.md` 中注明局限。
 5. **开源协议**：Apache-2.0（`tensorplay-main/LICENSE`）。
 6. **其他说明**：`docs/cv_competition_plan.md` 中“照搬 TensorPlay ... Welford 统计”的表述即指上述 CUDA BN 算法结构的移植与改写；未引入 TensorPlay 仓库代码到构建依赖。

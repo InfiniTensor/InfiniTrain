@@ -571,80 +571,55 @@ __global__ void DepthwiseInputGradKernel(const float *__restrict__ grad_output,
   }
 }
 
-// One block per output channel and batch split. Each thread accumulates the
-// filter taps for a slice of the minibatch before the block reduction.
-template <int KS>
+// One block per weight element (out_channel, kH, kW), matching the reduction
+// order of PyTorch's conv_depthwise2d_grad_weight_kernel: a warp per batch item
+// strides over output pixels, then the block combines warp partials with the
+// same shuffle-down / shared-memory tree. This keeps depthwise weight gradients
+// bitwise-aligned with the PyTorch CUDA reference.
 __global__ void DepthwiseWeightGradKernel(
     const float *__restrict__ grad_output, const float *__restrict__ input,
     float *__restrict__ grad_weight, int batch, int H, int W, int OH, int OW,
     int C, int R, int S, int sh, int sw, int ph, int pw, int dh, int dw) {
-  const int kh = (KS != 0) ? KS : R;
-  const int kw = (KS != 0) ? KS : S;
-  const int taps = kh * kw;
-  const int out_channel = blockIdx.x;
-  const int in_plane = H * W;
-  const int out_plane = OH * OW;
-  const int64_t tap_base =
-      (static_cast<int64_t>(blockIdx.y) * C + out_channel) * taps;
-  float acc[kMaxDepthwiseTaps];
-#pragma unroll
-  for (int t = 0; t < taps; ++t) acc[t] = 0.0f;
-  for (int n = blockIdx.y; n < batch; n += gridDim.y) {
+  const int bidx = blockIdx.x;
+  const int kw = bidx % S;
+  const int kh = (bidx / S) % R;
+  const int ch = bidx / (R * S);
+  const int lane = threadIdx.x % kDepthwiseWarpSize;
+  const int warp = threadIdx.x / kDepthwiseWarpSize;
+  const int nwarps = blockDim.x / kDepthwiseWarpSize;
+  const int image_elements = OH * OW;
+  float grad = 0.0f;
+  for (int n = warp; n < batch; n += nwarps) {
     const float *dy =
-        grad_output + (static_cast<int64_t>(n) * C + out_channel) * out_plane;
-    const float *x =
-        input + (static_cast<int64_t>(n) * C + out_channel) * in_plane;
-    for (int p = threadIdx.x; p < out_plane; p += blockDim.x) {
-      const int oh = p / OW;
-      const int ow = p - oh * OW;
-      const float dyv = dy[p];
-      for (int r = 0; r < kh; ++r) {
-        const int hi = oh * sh + r * dh - ph;
-        if (hi < 0 || hi >= H) continue;
-#pragma unroll
-        for (int s = 0; s < kw; ++s) {
-          const int wi = ow * sw + s * dw - pw;
-          if (wi < 0 || wi >= W) continue;
-          acc[r * kw + s] += dyv * x[hi * W + wi];
-        }
+        grad_output + (static_cast<int64_t>(n) * C + ch) * image_elements;
+    const float *x = input + (static_cast<int64_t>(n) * C + ch) * H * W;
+    for (int idx = lane; idx < image_elements; idx += kDepthwiseWarpSize) {
+      const int go_w = idx % OW;
+      const int go_h = idx / OW;
+      const int i_w = go_w * sw + kw * dw - pw;
+      const int i_h = go_h * sh + kh * dh - ph;
+      if (i_w >= 0 && i_h >= 0 && i_w < W && i_h < H) {
+        grad += x[i_h * W + i_w] * dy[idx];
       }
     }
   }
-  const int lane = threadIdx.x % kDepthwiseWarpSize;
-  const int warp = threadIdx.x / kDepthwiseWarpSize;
-  const int warps = blockDim.x / kDepthwiseWarpSize;
-#pragma unroll
-  for (int off = kDepthwiseWarpSize / 2; off > 0; off >>= 1) {
-#pragma unroll
-    for (int t = 0; t < taps; ++t) {
-      acc[t] += __shfl_down_sync(0xffffffffull, acc[t], off);
-    }
+  for (int offset = kDepthwiseWarpSize / 2; offset > 0; offset >>= 1) {
+    grad += __shfl_down_sync(0xffffffffu, grad, offset);
   }
-  __shared__ float warp_sums[8 * kMaxDepthwiseTaps];
+  __shared__ float shared[8];
   if (lane == 0) {
-#pragma unroll
-    for (int t = 0; t < taps; ++t) warp_sums[warp * taps + t] = acc[t];
+    shared[warp] = grad;
   }
   __syncthreads();
-  if (threadIdx.x < taps) {
-    float total = 0.0f;
-    for (int w = 0; w < warps; ++w) total += warp_sums[w * taps + threadIdx.x];
-    grad_weight[tap_base + threadIdx.x] = total;
+  float total = threadIdx.x < nwarps ? shared[lane] : 0.0f;
+  if (warp == 0) {
+    for (int offset = kDepthwiseWarpSize / 2; offset > 0; offset >>= 1) {
+      total += __shfl_down_sync(0xffffffffu, total, offset);
+    }
   }
-}
-
-__global__ void FoldDepthwiseWeightGrad(const float *__restrict__ partial,
-                                        float *__restrict__ output,
-                                        int64_t count, int splits) {
-  const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i >= count) {
-    return;
+  if (threadIdx.x == 0) {
+    grad_weight[bidx] = total;
   }
-  float sum = partial[i];
-  for (int split = 1; split < splits; ++split) {
-    sum += partial[split * count + i];
-  }
-  output[i] = sum;
 }
 
 std::shared_ptr<Tensor> DepthwiseForward(const std::shared_ptr<Tensor> &input,
@@ -774,51 +749,19 @@ std::shared_ptr<Tensor> DepthwiseBackwardWeight(
   auto grad_weight = std::make_shared<Tensor>(
       std::vector<int64_t>{g.k, g.c / g.groups, g.r, g.s}, DataType::kFLOAT32,
       input->GetDevice());
-  const int out_plane = static_cast<int>(g.oh * g.ow);
-  const int threads = static_cast<int>(std::min<int64_t>(
-      kDepthwiseThreads, (out_plane + kDepthwiseWarpSize - 1) /
-                             kDepthwiseWarpSize * kDepthwiseWarpSize));
-  const auto splits =
-      static_cast<int>(std::min(g.n, std::clamp<int64_t>(1024 / g.k, 1, 16)));
-  const int64_t count = grad_weight->NumElements();
-  std::shared_ptr<Tensor> partial;
-  if (splits > 1) {
-    partial = std::make_shared<Tensor>(std::vector<int64_t>{splits, count},
-                                       DataType::kFLOAT32, input->GetDevice());
-  }
-  auto *partials = static_cast<float *>(partial ? partial->DataPtr()
-                                                : grad_weight->DataPtr());
-  const dim3 grid(static_cast<unsigned>(g.k), static_cast<unsigned>(splits));
-  const int R = static_cast<int>(g.r), S = static_cast<int>(g.s);
-  const int sh = static_cast<int>(g.stride), sw = static_cast<int>(g.stride);
-  const int ph = static_cast<int>(g.padding), pw = static_cast<int>(g.padding);
-  const int dh = static_cast<int>(g.dilation),
-            dw = static_cast<int>(g.dilation);
-  auto launch = [&](auto ks) {
-    constexpr int KS = decltype(ks)::value;
-    DepthwiseWeightGradKernel<KS><<<grid, threads, 0, stream>>>(
-        static_cast<const float *>(grad_output->DataPtr()),
-        static_cast<const float *>(input->DataPtr()), partials,
-        static_cast<int>(g.n), static_cast<int>(g.h), static_cast<int>(g.w),
-        static_cast<int>(g.oh), static_cast<int>(g.ow), static_cast<int>(g.c),
-        R, S, sh, sw, ph, pw, dh, dw);
-  };
-  if (R == 7 && S == 7)
-    launch(std::integral_constant<int, 7>{});
-  else if (R == 5 && S == 5)
-    launch(std::integral_constant<int, 5>{});
-  else if (R == 3 && S == 3)
-    launch(std::integral_constant<int, 3>{});
-  else if (R == 1 && S == 1)
-    launch(std::integral_constant<int, 1>{});
-  else
-    launch(std::integral_constant<int, 0>{});
-  if (partial) {
-    constexpr int fold_threads = 128;
-    FoldDepthwiseWeightGrad<<<(count + fold_threads - 1) / fold_threads,
-                              fold_threads, 0, stream>>>(
-        partials, static_cast<float *>(grad_weight->DataPtr()), count, splits);
-  }
+  const int threads = static_cast<int>(
+      std::min<int64_t>(static_cast<int64_t>(g.n) * kDepthwiseWarpSize, 256));
+  const int blocks = static_cast<int>(g.k * g.r * g.s);
+  DepthwiseWeightGradKernel<<<blocks, threads, 0, stream>>>(
+      static_cast<const float *>(grad_output->DataPtr()),
+      static_cast<const float *>(input->DataPtr()),
+      static_cast<float *>(grad_weight->DataPtr()), static_cast<int>(g.n),
+      static_cast<int>(g.h), static_cast<int>(g.w), static_cast<int>(g.oh),
+      static_cast<int>(g.ow), static_cast<int>(g.c), static_cast<int>(g.r),
+      static_cast<int>(g.s), static_cast<int>(g.stride),
+      static_cast<int>(g.stride), static_cast<int>(g.padding),
+      static_cast<int>(g.padding), static_cast<int>(g.dilation),
+      static_cast<int>(g.dilation));
   return grad_weight;
 }
 }  // namespace
@@ -851,32 +794,11 @@ std::shared_ptr<Tensor> Conv2dForward(const std::shared_ptr<Tensor> &input,
   if (groups == 1) {
     output = std::make_shared<Tensor>(
         std::vector<int64_t>{g.n, g.k, g.oh, g.ow}, dtype, input->GetDevice());
-    // View each contiguous NCHW sample as a column-major [HW, Cin] matrix.
-    // The row-major filters become [Cin, Cout]. Their product [HW, Cout]
-    // writes directly to the NCHW output without changing layouts.
-    if (g.r == 1 && g.s == 1 && g.stride == 1 && g.padding == 0 &&
-        g.dilation == 1) {
-      const auto spatial = static_cast<int>(g.oh * g.ow);
-      Gemm(input->GetDevice(), GemmParams{
-                                   .m = spatial,
-                                   .n = static_cast<int>(g.k),
-                                   .k = static_cast<int>(g.c),
-                                   .A = input->DataPtr(),
-                                   .lda = spatial,
-                                   .B = weight->DataPtr(),
-                                   .ldb = static_cast<int>(g.c),
-                                   .C = output->DataPtr(),
-                                   .ldc = spatial,
-                                   .batch_count = static_cast<int>(g.n),
-                                   .stride_a = g.n > 1 ? g.c * spatial : 0,
-                                   .stride_c = g.n > 1 ? g.k * spatial : 0,
-                                   .input_dtype = dtype,
-                                   .output_dtype = dtype,
-                               });
-    } else {
-      CudnnConv(ConvKind::kForward, g, input->GetDevice(), input->DataPtr(),
-                weight->DataPtr(), output->DataPtr(), dtype);
-    }
+    // Route every dense forward convolution through cuDNN so the execution
+    // plan and rounding match the PyTorch CUDA reference, including 1x1
+    // pointwise convolutions.
+    CudnnConv(ConvKind::kForward, g, input->GetDevice(), input->DataPtr(),
+              weight->DataPtr(), output->DataPtr(), dtype);
   } else if (groups == g.c && weight->Dims()[1] == 1) {
     output = DepthwiseForward(input, weight, bias, g, stream);
   } else {

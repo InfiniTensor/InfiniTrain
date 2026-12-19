@@ -110,7 +110,7 @@ std::vector<std::shared_ptr<Tensor>> BatchNorm::Backward(
           .Call<std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
                            std::shared_ptr<Tensor>>>(
               {device, "BatchNormBackward"}, input, weight, mean, rstd,
-              grad_output, training_, /*layout=*/0);
+              grad_output, training_, /*layout=*/0, eps_);
   // running_mean / running_var are buffers, not differentiable inputs.
   return {grad_input, grad_weight, grad_bias, nullptr, nullptr};
 }

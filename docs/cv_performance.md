@@ -98,7 +98,7 @@ OMP_NUM_THREADS=20 CUDA_VISIBLE_DEVICES=0,1 ./build/5090/cifar10 \
 
 ## RTX 5090 CUDA kernel 定向优化
 
-已优化 depthwise 卷积的权重梯度归约与小 spatial 前向，并为对齐的 2×2/stride-2 MaxPool 增加 `float2` 读取路径。三个 depthwise 前向+反向 case 的 InfiniTrain 耗时如下：
+已优化 depthwise 卷积的小 spatial 前向，并为对齐的 2×2/stride-2 MaxPool 增加 `float2` 读取路径。历史版本按 batch 分片优化 depthwise 权重梯度，实测三个 depthwise 前向+反向 case 的 InfiniTrain 耗时如下（随后为与 PyTorch CUDA 逐元素对齐，权重梯度 kernel 已改为 warp-per-batch 归约顺序；下表为改造前历史记录，当前对齐版 kernel 的 RTX 5090 耗时尚未复测）：
 
 | case | 优化前 | 优化后 | 提升 |
 |---|---:|---:|---:|
@@ -106,7 +106,7 @@ OMP_NUM_THREADS=20 CUDA_VISIBLE_DEVICES=0,1 ./build/5090/cifar10 \
 | depthwise case 2 | 0.1452 ms | 0.0491 ms | 2.96× |
 | depthwise case 3 | 0.1189 ms | 0.0328 ms | 3.63× |
 
-优化后的定向 Conv / ReLU / ReLU6 / MaxPool 对照覆盖 25 个前向与前反向 case，25/25 快于 PyTorch；最小优势为 1.017×，因此个别 case 接近持平。明细位于 `build/cuda-test/validation/rtx5090/operator-comparison-ms.csv`。目前普通 groups=1 Conv 仍使用 cuDNN plan；同一 shape 下的 im2col+GEMM、Winograd、implicit-GEMM 候选横向实现，以及 Nsight 级瓶颈归因尚未完成。
+优化后的定向 Conv / ReLU / ReLU6 / MaxPool 对照覆盖 25 个前向与前反向 case，25/25 快于 PyTorch；最小优势为 1.017×，因此个别 case 接近持平。明细位于 `build/cuda-test/validation/rtx5090/operator-comparison-ms.csv`。该组数据采集于逐元素对齐改造前（对齐版将 1×1 与普通卷积统一走 cuDNN，并将 depthwise 权重梯度改为 PyTorch 归约顺序），对齐版 CUDA kernel 的 5090 性能尚未复测。目前普通 groups=1 Conv 仍使用 cuDNN plan；同一 shape 下的 im2col+GEMM、Winograd、implicit-GEMM 候选横向实现，以及 Nsight 级瓶颈归因尚未完成。
 
 三组 depthwise case 均为 FP32、3×3、padding=1：case 1 输入 `[128,32,32,32]`、stride=1、groups=32；case 2 输入 `[128,96,16,16]`、stride=2、groups=96；case 3 输入 `[128,144,8,8]`、stride=2、groups=144。计时包含一次前向、输入梯度和权重梯度，预热 5 次，逐次设备同步并以主机时间采样 30 次取中位数，包含调度、分配与同步开销。优化前后数据分别保存在 `example/cifar10/results/rtx5090-operators-before.csv` 与 `rtx5090-conv-after.csv`。优化为权重梯度分批 partial reduction 和小尺寸 stride-2 前向特化；原始基线版本的精确源码快照尚未归档，历史前后数据不能独立重建为严格的 A/B 实验。
 

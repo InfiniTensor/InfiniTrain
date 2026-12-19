@@ -174,6 +174,38 @@ __global__ void ReduceRowsKernel(const TIn *__restrict__ input,
   }
 }
 
+// PyTorch's CUDA sum over dim 0 reduces each output with vt0=4 independent
+// accumulators over the row index (stride 1 in the reduction iterator), then
+// combines accumulators left-to-right. Matching that order keeps Linear bias
+// gradients bitwise-aligned with the PyTorch CUDA reference.
+__global__ void ReduceRowsPyTorchKernel(const float *__restrict__ input,
+                                        float *__restrict__ output,
+                                        int64_t num_rows, int64_t num_cols) {
+  const int64_t col =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (col >= num_cols) {
+    return;
+  }
+  const float *col_ptr = input + col;
+  float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  int64_t idx = 0;
+  while (idx + 3 < num_rows) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      acc[i] += col_ptr[(idx + i) * num_cols];
+    }
+    idx += 4;
+  }
+  for (int i = 0; i < 4 && idx < num_rows; ++i, ++idx) {
+    acc[i] += col_ptr[idx * num_cols];
+  }
+  float total = acc[0];
+  total += acc[1];
+  total += acc[2];
+  total += acc[3];
+  output[col] = total;
+}
+
 std::shared_ptr<Tensor> LinearBackwardInput(
     const std::shared_ptr<Tensor> &weight,
     const std::shared_ptr<Tensor> &grad_output, bool transpose,
@@ -359,11 +391,11 @@ std::shared_ptr<Tensor> LinearBackwardBias(
   constexpr int BLOCK_SIZE = 256;
   switch (compute_dtype) {
     DISPATCH_CASE(WRAP({
-                    ReduceRowsKernel<BLOCK_SIZE>
-                        <<<out_features, BLOCK_SIZE, 0, cuda_stream>>>(
-                            static_cast<const float *>(grad_output->DataPtr()),
-                            static_cast<float *>(grad_bias->DataPtr()), bs,
-                            out_features);
+                    ReduceRowsPyTorchKernel<<<(out_features + 127) / 128, 128,
+                                              0, cuda_stream>>>(
+                        static_cast<const float *>(grad_output->DataPtr()),
+                        static_cast<float *>(grad_bias->DataPtr()), bs,
+                        out_features);
                   }),
                   DataType::kFLOAT32)
     DISPATCH_CASE(

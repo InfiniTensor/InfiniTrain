@@ -1,3 +1,5 @@
+#include <algorithm>
+
 #include <cub/cub.cuh>
 
 #include "infini_train/include/common/cuda/common_cuda.h"
@@ -124,6 +126,52 @@ __global__ void ReduceShortDimKernel(const T *__restrict__ input,
   output[idx] = finalize_op(acc, H);
 }
 
+// Match PyTorch's CUDA reduction order for contiguous float mean over short
+// rows (W == 1, H < 128): vt0=4 independent accumulators per lane followed by
+// the same warp-shuffle tree PyTorch's Reduce.cuh uses. This keeps GlobalAvg
+// Pool output bitwise equal to PyTorch's output_size=(1,1) mean fast path.
+__host__ __device__ inline int MeanLastPow2(int n) {
+  n |= (n >> 1);
+  n |= (n >> 2);
+  n |= (n >> 4);
+  n |= (n >> 8);
+  n |= (n >> 16);
+  return n - (n >> 1);
+}
+
+__global__ void MeanRowsPyTorchOrderKernel(const float *__restrict__ input,
+                                           float *__restrict__ output,
+                                           int64_t N, int64_t H, float factor) {
+  const int64_t n = static_cast<int64_t>(blockIdx.x) * blockDim.y + threadIdx.y;
+  const int lane = threadIdx.x;
+  const int lanes = blockDim.x;
+  const bool valid = n < N;
+  float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  if (valid) {
+    const float *row = input + n * H;
+    int64_t idx = lane;
+    while (idx + 3 * lanes < H) {
+      for (int k = 0; k < 4; ++k) {
+        acc[k] += row[idx + static_cast<int64_t>(k) * lanes];
+      }
+      idx += 4 * lanes;
+    }
+    for (int k = 0; k < 4; ++k) {
+      if (idx >= H) break;
+      acc[k] += row[idx];
+      idx += lanes;
+    }
+  }
+  float sum = acc[0];
+  for (int k = 1; k < 4; ++k) sum += acc[k];
+  for (int offset = lanes >> 1; offset > 0; offset >>= 1) {
+    sum += __shfl_down_sync(0xffffffffu, sum, offset);
+  }
+  if (valid && lane == 0) {
+    output[n] = sum * factor;
+  }
+}
+
 // Unified backward kernel for Mean, Sum, Max, and Min
 template <typename T>
 __global__ void GenericReduceBackwardKernel(T *grad_input, const T *grad_output,
@@ -204,6 +252,28 @@ std::shared_ptr<Tensor> ReduceOpForward(const std::shared_ptr<Tensor> &input,
   core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
       dtype,
       [=]<typename T>() {
+        if constexpr (std::is_same_v<T, float> &&
+                      std::is_same_v<FinalizeOp<T>, MeanFinalize<T>>) {
+          if (W == 1 && H > 1 && H < 128) {
+            constexpr int kMaxThreads = 512;
+            const int h_i = static_cast<int>(H);
+            const int n_pow2 = N < kMaxThreads
+                                   ? MeanLastPow2(static_cast<int>(N))
+                                   : kMaxThreads;
+            const int h_pow2 =
+                h_i < kMaxThreads ? MeanLastPow2(h_i) : kMaxThreads;
+            int bw = std::min(h_pow2, 32);
+            int bh = std::min(n_pow2, kMaxThreads / bw);
+            bw = std::min(h_pow2, kMaxThreads / bh);
+            const int64_t grid = (N + bh - 1) / bh;
+            const float factor =
+                static_cast<float>(N) / static_cast<float>(N * H);
+            MeanRowsPyTorchOrderKernel<<<grid, dim3(bw, bh), 0, cuda_stream>>>(
+                static_cast<const float *>(input->DataPtr()),
+                static_cast<float *>(output->DataPtr()), N, H, factor);
+            return;
+          }
+        }
         if (H == 1) {
           const int64_t total = N * W;
           ReduceSizeOneKernel<T, FinalizeOp<T>>

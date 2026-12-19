@@ -215,8 +215,9 @@ BatchNormBackward(const std::shared_ptr<Tensor> &input,
                   const std::shared_ptr<Tensor> &mean,
                   const std::shared_ptr<Tensor> &rstd,
                   const std::shared_ptr<Tensor> &grad_output,
-                  const bool training, const int layout) {
+                  const bool training, const int layout, const double eps) {
   (void)layout;
+  (void)eps;
   const auto shape = CheckedBatchNorm2dShape(*input);
   CHECK(input->Dtype() == DataType::kFLOAT32);
 

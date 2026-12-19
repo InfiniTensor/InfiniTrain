@@ -86,6 +86,7 @@ def main():
     run_env = os.environ.copy()
     run_env["OMP_NUM_THREADS"] = str(torch_threads)
     run_env["MKL_NUM_THREADS"] = str(torch_threads)
+    run_env.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
     print(f"Using {torch_threads} intra-op threads for PyTorch and InfiniTrain")
 
     if args.report.exists():
@@ -98,30 +99,32 @@ def main():
     for model, batch, height, width, bn_train, steps, tag in CONFIGS:
         label = f"{model} {tag}"
         case_dir = args.work_dir / "cases" / f"{model}_{tag}"
-        torch_dir = case_dir / "torch"
-        torch_cmd = [
-            sys.executable,
-            str(script_dir / "align_matrix_torch.py"),
-            "--output-dir",
-            str(torch_dir),
-            "--model",
-            model,
-            "--state",
-            str(weights_dir / f"{model}.pth"),
-            "--batch",
-            str(batch),
-            "--height",
-            str(height),
-            "--width",
-            str(width),
-            "--steps",
-            str(steps),
-        ]
-        if bn_train:
-            torch_cmd.append("--bn-train")
-        run(torch_cmd, env=run_env)
-
         for device in args.devices:
+            torch_dir = case_dir / f"torch_{device}"
+            torch_cmd = [
+                sys.executable,
+                str(script_dir / "align_matrix_torch.py"),
+                "--output-dir",
+                str(torch_dir),
+                "--model",
+                model,
+                "--state",
+                str(weights_dir / f"{model}.pth"),
+                "--batch",
+                str(batch),
+                "--height",
+                str(height),
+                "--width",
+                str(width),
+                "--steps",
+                str(steps),
+                "--device",
+                device,
+            ]
+            if bn_train:
+                torch_cmd.append("--bn-train")
+            run(torch_cmd, env=run_env)
+
             infini_dir = case_dir / device
             binary = args.align_bin
             if device == "cpu" and args.cpu_align_bin:

@@ -95,6 +95,14 @@ void AccumulateGrad(const std::shared_ptr<Tensor> &gradient, float rate,
 //   g = grad + weight_decay * param
 //   buf = momentum * buf + g
 //   param -= lr * buf
+// torch.optim.SGD's CUDA foreach path uses TensorIterator pointwise kernels
+// with the following rounding order:
+//   g = fma(weight_decay, p, grad)        (grad.add(p, alpha=weight_decay))
+//   b = momentum * b_old                   (buf.mul_(momentum), rounded)
+//   b = b + g                              (buf.add_(g), rounded)
+//   p = fma(-lr, b, p)                     (p.add_(b, alpha=-lr))
+// Separate __fmul_rn / __fadd_rn avoid FMA contraction between the momentum
+// scale and the gradient add so multi-step SGD matches PyTorch bitwise.
 template <typename T>
 __global__ void SgdUpdateKernel(const T *__restrict__ grad_ptr,
                                 T *__restrict__ param_ptr,
@@ -104,13 +112,17 @@ __global__ void SgdUpdateKernel(const T *__restrict__ grad_ptr,
   size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
   if (idx < num_elements) {
     const float p = common::cuda::Cast<float>(param_ptr[idx]);
-    const float g = common::cuda::Cast<float>(grad_ptr[idx]) + weight_decay * p;
+    const float raw_grad = common::cuda::Cast<float>(grad_ptr[idx]);
+    const float g =
+        weight_decay != 0.0f ? __fmaf_rn(weight_decay, p, raw_grad) : raw_grad;
     float b = g;
     if (momentum_ptr != nullptr) {
-      b = momentum * common::cuda::Cast<float>(momentum_ptr[idx]) + g;
+      const float scaled =
+          __fmul_rn(momentum, common::cuda::Cast<float>(momentum_ptr[idx]));
+      b = __fadd_rn(scaled, g);
       momentum_ptr[idx] = common::cuda::Cast<T>(b);
     }
-    param_ptr[idx] = common::cuda::Cast<T>(p - lr * b);
+    param_ptr[idx] = common::cuda::Cast<T>(__fmaf_rn(-lr, b, p));
   }
 }
 
@@ -121,38 +133,46 @@ __global__ void SgdUpdateKernelVec4(const float *__restrict__ grad_ptr,
                                     int64_t vec_count, int64_t num_elements) {
   const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i < vec_count) {
-    const float4 g = reinterpret_cast<const float4 *>(grad_ptr)[i];
+    const float4 gv = reinterpret_cast<const float4 *>(grad_ptr)[i];
     float4 p = reinterpret_cast<float4 *>(param_ptr)[i];
+    float4 g;
+    if (weight_decay != 0.0f) {
+      g.x = __fmaf_rn(weight_decay, p.x, gv.x);
+      g.y = __fmaf_rn(weight_decay, p.y, gv.y);
+      g.z = __fmaf_rn(weight_decay, p.z, gv.z);
+      g.w = __fmaf_rn(weight_decay, p.w, gv.w);
+    } else {
+      g = gv;
+    }
     float4 b;
     if (momentum_ptr != nullptr) {
       b = reinterpret_cast<const float4 *>(momentum_ptr)[i];
-      b.x = momentum * b.x + g.x + weight_decay * p.x;
-      b.y = momentum * b.y + g.y + weight_decay * p.y;
-      b.z = momentum * b.z + g.z + weight_decay * p.z;
-      b.w = momentum * b.w + g.w + weight_decay * p.w;
+      b.x = __fadd_rn(__fmul_rn(momentum, b.x), g.x);
+      b.y = __fadd_rn(__fmul_rn(momentum, b.y), g.y);
+      b.z = __fadd_rn(__fmul_rn(momentum, b.z), g.z);
+      b.w = __fadd_rn(__fmul_rn(momentum, b.w), g.w);
       reinterpret_cast<float4 *>(momentum_ptr)[i] = b;
     } else {
-      b.x = g.x + weight_decay * p.x;
-      b.y = g.y + weight_decay * p.y;
-      b.z = g.z + weight_decay * p.z;
-      b.w = g.w + weight_decay * p.w;
+      b = g;
     }
-    p.x -= lr * b.x;
-    p.y -= lr * b.y;
-    p.z -= lr * b.z;
-    p.w -= lr * b.w;
+    p.x = __fmaf_rn(-lr, b.x, p.x);
+    p.y = __fmaf_rn(-lr, b.y, p.y);
+    p.z = __fmaf_rn(-lr, b.z, p.z);
+    p.w = __fmaf_rn(-lr, b.w, p.w);
     reinterpret_cast<float4 *>(param_ptr)[i] = p;
   }
   const int64_t tail = vec_count * 4 + i;
   if (tail < num_elements) {
     const float pv = param_ptr[tail];
-    const float gv = grad_ptr[tail] + weight_decay * pv;
+    const float raw_grad = grad_ptr[tail];
+    const float gv =
+        weight_decay != 0.0f ? __fmaf_rn(weight_decay, pv, raw_grad) : raw_grad;
     float bv = gv;
     if (momentum_ptr != nullptr) {
-      bv = momentum * momentum_ptr[tail] + gv;
+      bv = __fadd_rn(__fmul_rn(momentum, momentum_ptr[tail]), gv);
       momentum_ptr[tail] = bv;
     }
-    param_ptr[tail] = pv - lr * bv;
+    param_ptr[tail] = __fmaf_rn(-lr, bv, pv);
   }
 }
 

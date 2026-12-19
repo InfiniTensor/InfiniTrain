@@ -110,7 +110,7 @@
 - [x] CMake 默认架构含 sm_120；CUDA 13.0 全目标构建并在 RTX 5090 实际加载运行
 - [x] 本轮重建全部目标并运行 349 项 CTest：337 CPU、12 CUDA 标签；329 项通过、20 项按定义跳过、0 失败
 - [x] CPU CIFAR-10 端到端 20 epoch 精度：ResNet-18 达到 91.32%，MobileNetV2 达到 85.93%
-- [x] 扩展完整网络数值对齐矩阵，逐项给出 batch / 分辨率 / BN 模式 / optimizer-step / 多步 loss 实测误差：见 [`cv_alignment_matrix.md`](cv_alignment_matrix.md)（14 组配置 × CPU/CUDA 共 28 case，25 PASS / 3 FAIL；CPU 全部通过且 MobileNetV2 bitwise 一致；CUDA 残余 3 项训练态全网络梯度/多步 loss 已给出实测分布、cuDNN/oneDNN 卷积舍入差与 ReLU 门控/多步放大根因分析，并验证重复运行逐元素一致）
+- [x] 扩展完整网络数值对齐矩阵，逐项给出 batch / 分辨率 / BN 模式 / optimizer-step / 多步 loss 实测误差：见 [`cv_alignment_matrix.md`](cv_alignment_matrix.md)（14 组配置 × CPU/CUDA 共 28 case，**28 PASS / 0 FAIL**；同设备 PyTorch 参考；CPU 14/14 通过且 MobileNetV2 train 全链路 bitwise 一致；CUDA 14/14 通过且两模型 train 1-step/5-step 核心指标逐元素一致，eval/reload 差异 1e-8~1e-6 量级；重复运行逐元素一致）
 - [x] 独立设计文档 [`cv_design.md`](cv_design.md)：算子与反向、网络 shape、BN/Checkpoint、DDP 和非连续输入策略
 - [x] CPU/CUDA 与 RTX 5090 训练性能报告：[`cv_performance.md`](cv_performance.md) 含真实 CIFAR-10 20 epoch、CPU batch sweep、PyTorch 对照、DDP 多全局 batch 强扩展和显存口径说明
 - [ ] MobileNetV2 DDP bonus：多进程 NUMA 绑定及 1 MiB bucket 初测约 1.503×，eval BN 全模型梯度同步检查通过；仍需独占复测及优化
@@ -134,7 +134,7 @@
 
 1. **分配器是框架级头号瓶颈**：`TensorBuffer` 每次构造/析构都调用 `cudaMallocAsync`/`cudaFreeAsync`，3090 上分配 32MB 约 0.85ms、64MB 约 1.7ms，直接让 Linear 前向慢 3×、BN 大 shape 慢 6×。已在 `tensor.cc` 增加按 device+size 缓存块的 CUDA 块缓存，并用 CUDA event 保证跨流复用安全；CPU 路径不变。
 2. **归约在 H=1 时启动百万级 block**：`Sum(0)` 对 `[1,4096,1024]` 会启动 4194304 个 block（每 block 仅 1 元素），耗时 7.5ms；已加纯拷贝 fast path，LayerNorm 反向从 7.3ms 降到 0.43ms。
-3. **BN 实现**：照搬 TensorPlay `p10/src/backend/cuda/norm/BatchNormNativeKernels.cuh` 的 Welford 统计、Float2 反向归约、running-stat fold；按 shape/layout 特化 NCHW（小 S 单 warp、大 S split-K）与 NHWC channels-last。running_var 使用无偏估计 `var*n/(n-1)`，与 PyTorch `max_abs <= 1e-5` 对齐。
+3. **BN 实现**：NCHW FP32 training 前反向走 cuDNN `BatchNormalizationForwardTrainingEx`/`BackwardEx` 以匹配 PyTorch CUDA；其余 dtype/layout 参考 TensorPlay `p10/src/backend/cuda/norm/BatchNormNativeKernels.cuh` 的 Welford 统计、Float2 反向归约、running-stat fold，按 shape/layout 特化 NCHW（小 S 单 warp、大 S split-K）与 NHWC channels-last。running_var 使用无偏估计 `var*n/(n-1)`，与 PyTorch `max_abs <= 1e-5` 对齐。
 4. 残余差距集中在 elementwise 反向的通用 broadcast 路径（Add/Sigmoid 约 1.5–1.6×）与 Linear 反向（1.48×），均有明确的专用 kernel 改造方向。
 
 ## 九、Conv2d 实现与对标（本机 RTX 3090）
@@ -173,7 +173,7 @@
 
 ## 十一、RTX 5090 CUDA kernel 优化加分项进度
 
-- 已完成的专用优化：depthwise 权重梯度按 batch 分片做 partial reduction，再归并；小 spatial 的 3×3/stride-2 depthwise 前向走专用 kernel；对齐且满足 shape 条件的 2×2/stride-2 MaxPool 使用 `float2` 读取；ReLU/ReLU6 与二元 elementwise 使用向量化 CUDA 路径。
+- 已完成的专用优化：depthwise 权重梯度按 PyTorch block reduction 顺序以 warp-per-batch 归约；小 spatial 的 3×3/stride-2 depthwise 前向走专用 kernel；对齐且满足 shape 条件的 2×2/stride-2 MaxPool 使用 `float2` 读取；ReLU/ReLU6 与二元 elementwise 使用向量化 CUDA 路径。
 - 三个 depthwise 前向+反向 case 的优化前后耗时分别为 **0.2466 → 0.0772 ms**、**0.1452 → 0.0491 ms**、**0.1189 → 0.0328 ms**，约 **3.20× / 2.96× / 3.63×**。其中后测的按算子 PyTorch 对照见 `build/cuda-test/validation/rtx5090/operator-comparison-ms.csv`。
-- 优化后的定向套件覆盖 25 个 Conv / ReLU / ReLU6 / MaxPool 前向与前反向 case；结果为 **25/25 快于 PyTorch**。它是代表性子集，不等价于全框架所有 CUDA 算子都快于 PyTorch。
+- 优化后的定向套件覆盖 25 个 Conv / ReLU / ReLU6 / MaxPool 前向与前反向 case；结果为 **25/25 快于 PyTorch**。该组数据采集于逐元素对齐改造前（对齐版将 1×1 与普通卷积统一走 cuDNN，并将 depthwise 权重梯度改为 PyTorch 归约顺序），对齐版 CUDA kernel 的 5090 性能尚未复测；它也是代表性子集，不等价于全框架所有 CUDA 算子都快于 PyTorch。
 - 已补充：RTX 5090 两模型、batch 32/128 的算子级 CUDA event 采样与耗时归因，见性能报告。尚未完成不同输入尺寸与设备矩阵、Nsight 硬件指标及可重建的基线源码；普通 Conv 的更多算法候选对照仍可进一步补充。

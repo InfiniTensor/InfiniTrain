@@ -16,11 +16,17 @@
 // shape and the channel count carried by the running-stat buffers.
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <tuple>
 #include <vector>
+
+#ifdef USE_CUDNN
+#include <cudnn.h>
+#endif
 
 #include <cub/block/block_reduce.cuh>
 
@@ -39,6 +45,33 @@
 
 namespace infini_train::kernels::cuda {
 namespace batchnorm {
+#ifdef USE_CUDNN
+#define CUDNN_CHECK(call)                                                    \
+  do {                                                                       \
+    cudnnStatus_t status_ = (call);                                          \
+    CHECK_EQ(status_, CUDNN_STATUS_SUCCESS) << cudnnGetErrorString(status_); \
+  } while (0)
+
+cudnnHandle_t &GetCudnnHandle(int device_index) {
+  constexpr int kMaxDevices = 8;
+  static std::array<cudnnHandle_t, kMaxDevices> handles{};
+  CHECK_GE(device_index, 0);
+  CHECK_LT(device_index, kMaxDevices);
+  auto &handle = handles.at(device_index);
+  if (handle == nullptr) {
+    CUDNN_CHECK(cudnnCreate(&handle));
+  }
+  return handle;
+}
+
+std::mutex &CudnnHandleMutex(int device_index) {
+  constexpr int kMaxDevices = 8;
+  static std::array<std::mutex, kMaxDevices> mutexes;
+  CHECK_GE(device_index, 0);
+  CHECK_LT(device_index, kMaxDevices);
+  return mutexes.at(device_index);
+}
+#endif
 constexpr int kWarpSize = 32;
 constexpr int kBlockSize = 256;   // 8 warps
 constexpr int kSmallSMax = 256;   // single-warp-per-channel threshold
@@ -500,7 +533,7 @@ __global__ void BnNhwcBackwardElemt(
 enum class Layout { kNCHW, kNHWC };
 
 struct Shape {
-  int64_t n, c, hw, s, total;
+  int64_t n, c, h, w, hw, s, total;
   Layout layout;
 };
 
@@ -514,13 +547,17 @@ Shape InferShape(const Tensor &input, int64_t channels, int layout) {
     shape.layout = Layout::kNCHW;
     shape.n = d[0];
     shape.c = d[1];
-    shape.hw = d[2] * d[3];
+    shape.h = d[2];
+    shape.w = d[3];
+    shape.hw = shape.h * shape.w;
   } else {
     CHECK_EQ(d[3], channels);
     shape.layout = Layout::kNHWC;
     shape.n = d[0];
     shape.c = d[3];
-    shape.hw = d[1] * d[2];
+    shape.h = d[1];
+    shape.w = d[2];
+    shape.hw = shape.h * shape.w;
   }
   shape.s = shape.n * shape.hw;
   shape.total = shape.s * shape.c;
@@ -570,6 +607,28 @@ cudaStream_t CurrentStream(const Device &device) {
                  ->GetStream(device))
       ->cuda_stream();
 }
+
+#ifdef USE_CUDNN
+struct BnTensorDescs {
+  cudnnTensorDescriptor_t data = nullptr;
+  cudnnTensorDescriptor_t bn = nullptr;
+  BnTensorDescs(int64_t n, int64_t c, int64_t h, int64_t w) {
+    CUDNN_CHECK(cudnnCreateTensorDescriptor(&data));
+    CUDNN_CHECK(cudnnCreateTensorDescriptor(&bn));
+    CUDNN_CHECK(cudnnSetTensor4dDescriptor(
+        data, CUDNN_TENSOR_NCHW, CUDNN_DATA_FLOAT, static_cast<int>(n),
+        static_cast<int>(c), static_cast<int>(h), static_cast<int>(w)));
+    CUDNN_CHECK(cudnnSetTensor4dDescriptor(
+        bn, CUDNN_TENSOR_NCHW, CUDNN_DATA_FLOAT, 1, static_cast<int>(c), 1, 1));
+  }
+  ~BnTensorDescs() {
+    if (data != nullptr) cudnnDestroyTensorDescriptor(data);
+    if (bn != nullptr) cudnnDestroyTensorDescriptor(bn);
+  }
+  BnTensorDescs(const BnTensorDescs &) = delete;
+  BnTensorDescs &operator=(const BnTensorDescs &) = delete;
+};
+#endif
 }  // namespace batchnorm
 
 std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
@@ -597,6 +656,26 @@ BatchNormForward(const std::shared_ptr<Tensor> &input,
   auto stream = CurrentStream(device);
   const auto plan = ChoosePlan(shape);
   const float eps_f = static_cast<float>(eps);
+
+#ifdef USE_CUDNN
+  if (dtype == DataType::kFLOAT32 && shape.layout == Layout::kNCHW &&
+      training) {
+    BnTensorDescs descs(shape.n, shape.c, shape.h, shape.w);
+    std::lock_guard<std::mutex> lock(CudnnHandleMutex(device.index()));
+    auto &handle = GetCudnnHandle(device.index());
+    CUDNN_CHECK(cudnnSetStream(handle, stream));
+    const float alpha = 1.0f;
+    const float beta = 0.0f;
+    CUDNN_CHECK(cudnnBatchNormalizationForwardTrainingEx(
+        handle, CUDNN_BATCHNORM_SPATIAL, CUDNN_BATCHNORM_OPS_BN, &alpha, &beta,
+        descs.data, input->DataPtr(), nullptr, nullptr, descs.data,
+        output->DataPtr(), descs.bn, weight->DataPtr(), bias->DataPtr(),
+        static_cast<double>(momentum), running_mean->DataPtr(),
+        running_var->DataPtr(), eps, mean->DataPtr(), rstd->DataPtr(), nullptr,
+        nullptr, 0, nullptr, 0));
+    return {output, mean, rstd};
+  }
+#endif
 
   if (shape.layout == Layout::kNCHW && training) {
     // Welford collect (split-K) -> fold + running stats -> affine transform.
@@ -697,7 +776,7 @@ BatchNormBackward(const std::shared_ptr<Tensor> &input,
                   const std::shared_ptr<Tensor> &mean,
                   const std::shared_ptr<Tensor> &rstd,
                   const std::shared_ptr<Tensor> &grad_output,
-                  const bool training, const int layout) {
+                  const bool training, const int layout, const double eps) {
   using namespace batchnorm;
   const auto shape = InferShape(*input, weight->Dims()[0], layout);
   const auto plan = ChoosePlan(shape);
@@ -712,6 +791,28 @@ BatchNormBackward(const std::shared_ptr<Tensor> &input,
   auto sum_dy_xmu = std::make_shared<Tensor>(std::vector<int64_t>{shape.c},
                                              DataType::kFLOAT32, device);
   auto stream = CurrentStream(device);
+
+#ifdef USE_CUDNN
+  if (dtype == DataType::kFLOAT32 && shape.layout == Layout::kNCHW &&
+      training) {
+    BnTensorDescs descs(shape.n, shape.c, shape.h, shape.w);
+    std::lock_guard<std::mutex> lock(CudnnHandleMutex(device.index()));
+    auto &handle = GetCudnnHandle(device.index());
+    CUDNN_CHECK(cudnnSetStream(handle, stream));
+    const float alpha_data = 1.0f;
+    const float beta_data = 0.0f;
+    const float alpha_param = 1.0f;
+    const float beta_param = 0.0f;
+    CUDNN_CHECK(cudnnBatchNormalizationBackwardEx(
+        handle, CUDNN_BATCHNORM_SPATIAL, CUDNN_BATCHNORM_OPS_BN, &alpha_data,
+        &beta_data, &alpha_param, &beta_param, descs.data, input->DataPtr(),
+        nullptr, nullptr, descs.data, grad_output->DataPtr(), nullptr, nullptr,
+        descs.data, grad_input->DataPtr(), descs.bn, weight->DataPtr(), nullptr,
+        grad_weight->DataPtr(), grad_bias->DataPtr(), eps, mean->DataPtr(),
+        rstd->DataPtr(), nullptr, nullptr, 0, nullptr, 0));
+    return {grad_input, grad_weight, grad_bias};
+  }
+#endif
 
   core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
       dtype,

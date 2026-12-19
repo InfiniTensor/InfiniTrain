@@ -70,10 +70,21 @@ def main():
     parser.add_argument("--lr", type=float, default=0.01)
     parser.add_argument("--momentum", type=float, default=0.9)
     parser.add_argument("--weight-decay", type=float, default=5e-4)
+    parser.add_argument(
+        "--device",
+        choices=("cpu", "cuda"),
+        default="cpu",
+        help="PyTorch reference device; match InfiniTrain device for alignment",
+    )
     args = parser.parse_args()
 
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
+    if args.device == "cuda":
+        torch.backends.cudnn.benchmark = False
+        torch.backends.cudnn.deterministic = True
+        torch.use_deterministic_algorithms(True)
+    device = torch.device("cuda" if args.device == "cuda" else "cpu")
     args.output_dir.mkdir(parents=True, exist_ok=True)
 
     state = torch.load(args.state, map_location="cpu", weights_only=True)
@@ -81,7 +92,7 @@ def main():
     model = cls()
     model.load_state_dict(state, strict=True)
     model.train(args.bn_train)
-    model.cpu().float()
+    model.to(device).float()
 
     optimizer = torch.optim.SGD(
         model.parameters(),
@@ -92,10 +103,10 @@ def main():
     criterion = nn.CrossEntropyLoss()
 
     x_np = make_input(args.batch, args.height, args.width)
-    x = torch.from_numpy(x_np.copy()).requires_grad_(True)
+    x = torch.from_numpy(x_np.copy()).to(device).requires_grad_(True)
     target = torch.from_numpy(
         np.array([(i * 7 + 3) % 10 for i in range(args.batch)], dtype=np.int64)
-    )
+    ).to(device)
 
     losses = []
     export = {}
@@ -126,15 +137,19 @@ def main():
 
     # Mirror the C++ checkpoint reload: fresh model + saved state dict + eval.
     state_path = args.output_dir / "state.pt"
-    torch.save(model.state_dict(), state_path)
+    torch.save(
+        {key: value.detach().cpu() for key, value in model.state_dict().items()},
+        state_path,
+    )
     reloaded = cls()
     reloaded.load_state_dict(
         torch.load(state_path, map_location="cpu", weights_only=True)
     )
+    reloaded.to(device)
     reloaded.eval()
     with torch.no_grad():
         reload_logits = reloaded(x.detach())
-    export["reload_logits"] = reload_logits.cpu().numpy()
+    export["reload_logits"] = reload_logits.detach().cpu().numpy()
 
     np.savez(args.output_dir / "torch.npz", **export)
     print(f"wrote {args.output_dir / 'torch.npz'} losses={losses}")
