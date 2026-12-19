@@ -1,7 +1,9 @@
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <memory>
 #include <ostream>
+#include <utility>
 #include <vector>
 
 #include "Eigen/Dense"
@@ -288,6 +290,185 @@ void PackWeightGroup(const float *weight, float *wmat, const ConvShape &s,
     }
   }
 }
+// PyTorch's CPU convolution backend selector uses THNN slow_conv2d (im2col +
+// MKL SGEMM) instead of oneDNN for single-sample, grouped=False convolutions
+// whose input has at most 20480 elements and whose kernel is at most 3x3 in
+// both dimensions (assuming multiple intra-op threads, the default). Route the
+// same shapes here through an SGEMM-compatible accumulation order so CPU
+// alignment matches PyTorch without changing the oneDNN path for other shapes.
+bool UseSlowConv2d(const ConvShape &s, int64_t input_numel) {
+  return s.groups == 1 && s.n <= 1 && input_numel <= 20480 &&
+         !(s.kh > 3 && s.kw > 3);
+}
+
+// MKL's small FP32 SGEMM kernels accumulate the reduction dimension in
+// blocks: values up to 320 stay sequential, larger reductions up to 768 are
+// split into two equal blocks added in order, and larger sizes peel off a
+// 384-element block before recursing on the remainder.
+void AppendSmallGemmReductionChunks(
+    int64_t size, int64_t offset,
+    std::vector<std::pair<int64_t, int64_t>> &out) {
+  if (size <= 320) {
+    out.emplace_back(offset, offset + size);
+    return;
+  }
+  if (size <= 768) {
+    const int64_t first = size / 2;
+    out.emplace_back(offset, offset + first);
+    out.emplace_back(offset + first, offset + size);
+    return;
+  }
+  out.emplace_back(offset, offset + 384);
+  AppendSmallGemmReductionChunks(size - 384, offset + 384, out);
+}
+
+std::shared_ptr<Tensor> SlowConv2dForward(const std::shared_ptr<Tensor> &input,
+                                          const std::shared_ptr<Tensor> &weight,
+                                          const std::shared_ptr<Tensor> &bias,
+                                          const ConvShape &s, int64_t stride,
+                                          int64_t padding, int64_t dilation) {
+  auto output = std::make_shared<Tensor>(
+      std::vector<int64_t>{s.n, s.out_c, s.out_h, s.out_w}, DataType::kFLOAT32,
+      input->GetDevice());
+  const float *in = static_cast<const float *>(input->DataPtr());
+  const float *wt = static_cast<const float *>(weight->DataPtr());
+  const float *b = bias ? static_cast<const float *>(bias->DataPtr()) : nullptr;
+  float *out = static_cast<float *>(output->DataPtr());
+  const int64_t k = s.cpg * s.kh * s.kw;
+  const int64_t m_total = s.n * s.out_h * s.out_w;
+  auto col_buf = std::make_unique<float[]>(k * m_total);
+  auto w_buf = std::make_unique<float[]>(s.opg * k);
+  Im2Col(in, col_buf.get(), s, 0, stride, padding, dilation);
+  PackWeightGroup(wt, w_buf.get(), s, 0);
+  const bool pointwise = s.kh == 1 && s.kw == 1;
+  const bool split_half = pointwise && k > 320;
+  const bool split_960 = pointwise && k == 960;
+  const int64_t half = split_half ? k / 2 : k;
+  const int64_t spatial = s.out_h * s.out_w;
+  for (int64_t n = 0; n < s.n; ++n) {
+    for (int64_t o = 0; o < s.out_c; ++o) {
+      const float bv = b ? b[o] : 0.0f;
+      for (int64_t p = 0; p < spatial; ++p) {
+        const int64_t m = n * spatial + p;
+        const float *col = col_buf.get() + m * k;
+        const float *w = w_buf.get() + o * k;
+        float value = 0.0f;
+        if (split_960) {
+          // MKL's small FP32 GEMM (used by PyTorch's _slow_conv2d_forward
+          // for this shape) accumulates [0,384), [384,672), [672,960)
+          // sequentially and adds the three partial sums in order.
+          float s1 = 0.0f;
+          float s2 = 0.0f;
+          float s3 = 0.0f;
+          for (int64_t kk = 0; kk < 384; ++kk) {
+            s1 = std::fmaf(col[kk], w[kk], s1);
+          }
+          for (int64_t kk = 384; kk < 672; ++kk) {
+            s2 = std::fmaf(col[kk], w[kk], s2);
+          }
+          for (int64_t kk = 672; kk < 960; ++kk) {
+            s3 = std::fmaf(col[kk], w[kk], s3);
+          }
+          value = (s1 + s2) + s3;
+        } else {
+          float s1 = 0.0f;
+          float s2 = 0.0f;
+          for (int64_t kk = 0; kk < half; ++kk) {
+            s1 = std::fmaf(col[kk], w[kk], s1);
+          }
+          for (int64_t kk = half; kk < k; ++kk) {
+            s2 = std::fmaf(col[kk], w[kk], s2);
+          }
+          value = s1 + s2;
+        }
+        out[(n * s.out_c + o) * spatial + p] = value + bv;
+      }
+    }
+  }
+  return output;
+}
+
+std::shared_ptr<Tensor> SlowConv2dBackwardInput(
+    const std::shared_ptr<Tensor> &weight,
+    const std::shared_ptr<Tensor> &grad_output,
+    const std::vector<int64_t> &input_dims, const ConvShape &s, int64_t stride,
+    int64_t padding, int64_t dilation) {
+  auto grad_input = std::make_shared<Tensor>(input_dims, DataType::kFLOAT32,
+                                             grad_output->GetDevice());
+  grad_input->Fill(0.0f);
+  const float *wt = static_cast<const float *>(weight->DataPtr());
+  const float *go = static_cast<const float *>(grad_output->DataPtr());
+  float *gi = static_cast<float *>(grad_input->DataPtr());
+  const int64_t k = s.cpg * s.kh * s.kw;
+  const int64_t m_total = s.n * s.out_h * s.out_w;
+  auto grad_col_buf = std::make_unique<float[]>(k * m_total);
+  auto w_buf = std::make_unique<float[]>(s.opg * k);
+  auto go_buf = std::make_unique<float[]>(m_total * s.opg);
+  PackWeightGroup(wt, w_buf.get(), s, 0);
+  GatherGradOutput(go, go_buf.get(), s, 0);
+  std::vector<std::pair<int64_t, int64_t>> out_chunks;
+  AppendSmallGemmReductionChunks(s.opg, 0, out_chunks);
+  for (int64_t m = 0; m < m_total; ++m) {
+    for (int64_t kk = 0; kk < k; ++kk) {
+      float sum = 0.0f;
+      for (const auto &[start, end] : out_chunks) {
+        float part = 0.0f;
+        for (int64_t o = start; o < end; ++o) {
+          part = std::fmaf(go_buf[m * s.opg + o], w_buf[o * k + kk], part);
+        }
+        sum += part;
+      }
+      grad_col_buf[m * k + kk] = sum;
+    }
+  }
+  Col2Im(grad_col_buf.get(), gi, s, 0, stride, padding, dilation);
+  return grad_input;
+}
+
+std::shared_ptr<Tensor> SlowConv2dBackwardWeight(
+    const std::shared_ptr<Tensor> &input,
+    const std::shared_ptr<Tensor> &grad_output,
+    const std::vector<int64_t> &weight_dims, const ConvShape &s, int64_t stride,
+    int64_t padding, int64_t dilation) {
+  auto grad_weight =
+      std::make_shared<Tensor>(std::vector<int64_t>{s.out_c, s.cpg, s.kh, s.kw},
+                               DataType::kFLOAT32, input->GetDevice());
+  grad_weight->Fill(0.0f);
+  const float *in = static_cast<const float *>(input->DataPtr());
+  const float *go = static_cast<const float *>(grad_output->DataPtr());
+  float *gw = static_cast<float *>(grad_weight->DataPtr());
+  const int64_t k = s.cpg * s.kh * s.kw;
+  const int64_t m_total = s.n * s.out_h * s.out_w;
+  auto col_buf = std::make_unique<float[]>(k * m_total);
+  auto go_buf = std::make_unique<float[]>(m_total * s.opg);
+  Im2Col(in, col_buf.get(), s, 0, stride, padding, dilation);
+  GatherGradOutput(go, go_buf.get(), s, 0);
+  const bool wide_spatial_reduction = m_total > 384;
+  for (int64_t o = 0; o < s.opg; ++o) {
+    for (int64_t kk = 0; kk < k; ++kk) {
+      float value = 0.0f;
+      if (wide_spatial_reduction) {
+        double sum = 0.0;
+        for (int64_t m = 0; m < m_total; ++m) {
+          sum += static_cast<double>(go_buf[m * s.opg + o]) *
+                 static_cast<double>(col_buf[m * k + kk]);
+        }
+        value = static_cast<float>(sum);
+      } else {
+        float sum = 0.0f;
+        for (int64_t m = 0; m < m_total; ++m) {
+          sum = std::fmaf(go_buf[m * s.opg + o], col_buf[m * k + kk], sum);
+        }
+        value = sum;
+      }
+      const int64_t c = kk / (s.kh * s.kw);
+      const int64_t r = (kk / s.kw) % s.kh;
+      const int64_t q = kk % s.kw;
+      gw[((o * s.cpg + c) * s.kh + r) * s.kw + q] = value;
+    }
+  }
+  return grad_weight;
+}
 }  // namespace
 
 std::shared_ptr<Tensor> Conv2dForward(const std::shared_ptr<Tensor> &input,
@@ -302,6 +483,9 @@ std::shared_ptr<Tensor> Conv2dForward(const std::shared_ptr<Tensor> &input,
   if (bias) {
     CHECK(bias->Dims() == std::vector<int64_t>{s.out_c})
         << "bias must have out_channels elements";
+  }
+  if (UseSlowConv2d(s, input->NumElements())) {
+    return SlowConv2dForward(input, weight, bias, s, stride, padding, dilation);
   }
 #ifdef USE_DNNL
   if (input->Dtype() == DataType::kFLOAT32 &&
@@ -383,6 +567,10 @@ std::shared_ptr<Tensor> Conv2dBackwardInput(
     int64_t dilation, int64_t groups) {
   const auto s = MakeConvShape(input_dims, weight->Dims(), stride, padding,
                                dilation, groups);
+  if (UseSlowConv2d(s, s.n * s.c * s.h * s.w)) {
+    return SlowConv2dBackwardInput(weight, grad_output, input_dims, s, stride,
+                                   padding, dilation);
+  }
 #ifdef USE_DNNL
   if (weight->Dtype() == DataType::kFLOAT32 &&
       grad_output->Dtype() == DataType::kFLOAT32) {
@@ -444,6 +632,10 @@ std::shared_ptr<Tensor> Conv2dBackwardWeight(
     int64_t dilation, int64_t groups) {
   const auto s = MakeConvShape(input->Dims(), weight_dims, stride, padding,
                                dilation, groups);
+  if (UseSlowConv2d(s, input->NumElements())) {
+    return SlowConv2dBackwardWeight(input, grad_output, weight_dims, s, stride,
+                                    padding, dilation);
+  }
 #ifdef USE_DNNL
   if (input->Dtype() == DataType::kFLOAT32 &&
       grad_output->Dtype() == DataType::kFLOAT32) {

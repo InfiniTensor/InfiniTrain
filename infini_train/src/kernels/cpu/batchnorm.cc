@@ -32,10 +32,10 @@ BatchNorm2dShape CheckedBatchNorm2dShape(const Tensor &input) {
   return {n, c, input.Dims()[2], input.Dims()[3], hw, n * hw};
 }
 
-// PyTorch's CPU BatchNorm kernels use 8 float lanes per vector in their
-// reduction order even on AVX-512 hosts. Reproducing that lane width and tree
-// keeps the BatchNorm statistics bitwise consistent with the PyTorch CPU
-// reference.
+// PyTorch's CPU BatchNorm backward reduction uses 8-lane float vector
+// accumulators on this host and reduces short planes (<8 values) sequentially.
+// Matching that lane width and fold tree keeps the BatchNorm gradients
+// bitwise consistent with the PyTorch CPU reference.
 int BatchNormVecWidth() { return 8; }
 
 void ReduceLanes(float *lanes, int width) {
@@ -87,7 +87,8 @@ float VecReduceMap2(const float *x, const float *dy, int64_t n, float mean) {
     // sequentially instead of using the balanced SIMD tree.
     float sum = (x[0] - mean) * dy[0];
     for (int64_t j = 1; j < n; ++j) {
-      sum += (x[j] - mean) * dy[j];
+      const float product = (x[j] - mean) * dy[j];
+      sum = sum + product;
     }
     return sum;
   }
@@ -97,12 +98,14 @@ float VecReduceMap2(const float *x, const float *dy, int64_t n, float mean) {
   int64_t d = width;
   for (; d < n - (n % width); d += width) {
     for (int j = 0; j < width; ++j) {
-      lanes[j] += (x[d + j] - mean) * dy[d + j];
+      const float product = (x[d + j] - mean) * dy[d + j];
+      lanes[j] = lanes[j] + product;
     }
   }
   const int64_t rem = n - d;
   for (int64_t j = 0; j < rem; ++j) {
-    lanes[j] += (x[d + j] - mean) * dy[d + j];
+    const float product = (x[d + j] - mean) * dy[d + j];
+    lanes[j] = lanes[j] + product;
   }
   ReduceLanes(lanes, width);
   return lanes[0];

@@ -2,7 +2,7 @@
 
 > **结果性质：诊断性压力样例，不代表比赛数值对齐通过。** 本记录使用每个权重均为 `0.01` 的常量初始化。该设置使 ResNet-18 残差激活放大至约 `1e15`，浮点误差也被同步放大；它适合暴露误差传播，不适合代表正常初始化、训练 checkpoint 或比赛阈值下的常规表现。MobileNetV2 的这组数值也只对应下方固定输入和损失。
 >
-> 正常尺度共享权重的 CPU/CUDA 对照已列在下方；它覆盖 logits、loss 和反向梯度。完整的 batch 1/2/4/8/16/32/64/128、分辨率 32/64、BN train/eval、一步 optimizer 更新、训练态 BN running stats、checkpoint reload 与 5-step loss 矩阵（48 组配置 × CPU/CUDA 共 96 case）及 45 组单算子 × CPU/CUDA 共 90 case 已单独记录在 [`cv_alignment_matrix.md`](cv_alignment_matrix.md)，采用同设备 PyTorch 参考并包含全部实际数值；其中 CUDA 48/48 PASS，CPU 47/48 PASS（唯一失败 case 的根因与误差分布已在该文档披露）；不能从下方单点 case 外推。语义与范围说明见 [`cv_pytorch_semantics.md`](cv_pytorch_semantics.md)。
+> 正常尺度共享权重的 CPU/CUDA 对照已列在下方；它覆盖 logits、loss 和反向梯度。完整的 batch 1/2/4/8/16/32/64/128、分辨率 32/64、BN train/eval、一步 optimizer 更新、训练态 BN running stats、checkpoint reload 与 5-step loss 矩阵（48 组配置 × CPU/CUDA 共 96 case）及 45 组单算子 × CPU/CUDA 共 90 case 已单独记录在 [`cv_alignment_matrix.md`](cv_alignment_matrix.md)，采用同设备 PyTorch 参考并包含全部实际数值；其中 CUDA 48/48 PASS，CPU 48/48 PASS；不能从下方单点 case 外推。语义与范围说明见 [`cv_pytorch_semantics.md`](cv_pytorch_semantics.md)。
 
 ## 正常尺度共享权重：CPU / CUDA 对照
 

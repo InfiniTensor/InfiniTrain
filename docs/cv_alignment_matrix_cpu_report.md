@@ -1,18 +1,17 @@
-# CPU 完整网络对齐矩阵自动生成报告（48 configs, seed=20261219）
-
+# CPU 完整网络对齐矩阵自动生成报告（48 configs, seed=20261219, 最终代码）
 
 ### resnet18 bs1_32_eval_1step [cpu] PASS
 
 | tensor | count | max_abs | mean_abs | p50_abs | p95_abs | p99_abs | rel_L2 | verdict |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
-| logits | 10 | 7.451e-09 | 3.818e-09 | 2.794e-09 | 7.451e-09 | 7.451e-09 | 1.505e-07 | PASS |
+| logits | 10 | 7.451e-09 | 2.515e-09 | 1.397e-09 | 7.451e-09 | 7.451e-09 | 1.240e-07 | PASS |
 | loss | 1 | 2.384e-07 | 2.384e-07 | 2.384e-07 | 2.384e-07 | 2.384e-07 | 1.026e-07 | PASS |
-| input_grad | 3072 | 4.075e-10 | 3.238e-11 | 2.183e-11 | 1.019e-10 | 2.037e-10 | 5.190e-07 | PASS |
-| param_grads | 11173962 | 5.960e-08 | 3.258e-11 | 1.091e-11 | 1.310e-10 | 2.910e-10 | 1.803e-07 | PASS |
-| after_params | 11173962 | 7.451e-09 | 3.290e-13 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 7.629e-10 | PASS |
+| input_grad | 3072 | 2.910e-10 | 2.717e-11 | 1.819e-11 | 8.731e-11 | 1.466e-10 | 4.253e-07 | PASS |
+| param_grads | 11173962 | 5.960e-08 | 3.553e-11 | 1.182e-11 | 1.455e-10 | 2.910e-10 | 1.909e-07 | PASS |
+| after_params | 11173962 | 7.451e-09 | 3.636e-13 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 7.687e-10 | PASS |
 | buffers | 9600 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
 | losses | 1 | 2.384e-07 | 2.384e-07 | 2.384e-07 | 2.384e-07 | 2.384e-07 | 1.034e-07 | PASS |
-| reload_logits | 10 | 7.451e-09 | 3.586e-09 | 3.725e-09 | 7.451e-09 | 7.451e-09 | 1.421e-07 | PASS |
+| reload_logits | 10 | 9.313e-09 | 4.889e-09 | 3.725e-09 | 9.313e-09 | 9.313e-09 | 1.904e-07 | PASS |
 
 Notes: input_grad: diagnostic (not part of the parameter-gradient threshold); losses: last column is max per-step relative deviation
 
@@ -125,14 +124,14 @@ Notes: input_grad: diagnostic (not part of the parameter-gradient threshold); lo
 
 | tensor | count | max_abs | mean_abs | p50_abs | p95_abs | p99_abs | rel_L2 | verdict |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
-| logits | 10 | 7.451e-09 | 1.956e-09 | 1.397e-09 | 5.774e-09 | 7.115e-09 | 9.308e-08 | PASS |
+| logits | 10 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
 | loss | 1 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
-| input_grad | 12288 | 8.731e-11 | 7.024e-12 | 5.230e-12 | 2.092e-11 | 3.638e-11 | 4.182e-07 | PASS |
-| param_grads | 11173962 | 1.490e-08 | 2.210e-11 | 5.457e-12 | 1.164e-10 | 2.328e-10 | 1.062e-07 | PASS |
-| after_params | 11173962 | 3.725e-09 | 2.128e-13 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 5.942e-10 | PASS |
+| input_grad | 12288 | 2.910e-11 | 9.661e-13 | 4.547e-13 | 3.638e-12 | 7.276e-12 | 8.023e-08 | PASS |
+| param_grads | 11173962 | 6.985e-10 | 1.607e-14 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 3.240e-09 | PASS |
+| after_params | 11173962 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
 | buffers | 9600 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
 | losses | 1 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 1.139e-09 | PASS |
-| reload_logits | 10 | 7.451e-09 | 2.421e-09 | 1.863e-09 | 5.774e-09 | 7.115e-09 | 1.040e-07 | PASS |
+| reload_logits | 10 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
 
 Notes: input_grad: diagnostic (not part of the parameter-gradient threshold); losses: last column is max per-step relative deviation
 
@@ -200,14 +199,14 @@ Notes: input_grad: diagnostic (not part of the parameter-gradient threshold); af
 
 | tensor | count | max_abs | mean_abs | p50_abs | p95_abs | p99_abs | rel_L2 | verdict |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
-| logits | 10 | 4.172e-07 | 2.161e-07 | 2.310e-07 | 3.636e-07 | 4.065e-07 | 5.535e-07 | PASS |
+| logits | 10 | 4.470e-07 | 1.453e-07 | 1.192e-07 | 3.532e-07 | 4.283e-07 | 4.456e-07 | PASS |
 | loss | 1 | 2.384e-07 | 2.384e-07 | 2.384e-07 | 2.384e-07 | 2.384e-07 | 1.013e-07 | PASS |
-| input_grad | 3072 | 3.651e-07 | 6.385e-08 | 4.843e-08 | 1.825e-07 | 2.520e-07 | 4.305e-06 | PASS |
-| param_grads | 11173962 | 3.628e-06 | 3.252e-08 | 1.793e-08 | 1.052e-07 | 2.384e-07 | 4.138e-06 | PASS |
-| after_params | 11173962 | 1.192e-07 | 3.252e-10 | 0.000e+00 | 1.397e-09 | 2.794e-09 | 3.090e-08 | PASS |
-| buffers | 9600 | 1.788e-07 | 1.293e-08 | 1.863e-09 | 5.960e-08 | 5.961e-08 | 3.853e-08 | PASS |
+| input_grad | 3072 | 2.906e-07 | 4.520e-08 | 3.539e-08 | 1.196e-07 | 1.707e-07 | 3.003e-06 | PASS |
+| param_grads | 11173962 | 2.310e-06 | 2.195e-08 | 1.211e-08 | 6.985e-08 | 1.676e-07 | 2.935e-06 | PASS |
+| after_params | 11173962 | 1.192e-07 | 2.195e-10 | 0.000e+00 | 9.313e-10 | 1.863e-09 | 2.385e-08 | PASS |
+| buffers | 9600 | 1.192e-07 | 8.194e-09 | 0.000e+00 | 5.960e-08 | 5.960e-08 | 2.878e-08 | PASS |
 | losses | 1 | 2.384e-07 | 2.384e-07 | 2.384e-07 | 2.384e-07 | 2.384e-07 | 1.013e-07 | PASS |
-| reload_logits | 10 | 2.980e-08 | 1.211e-08 | 8.382e-09 | 2.645e-08 | 2.913e-08 | 3.250e-07 | PASS |
+| reload_logits | 10 | 3.725e-08 | 7.916e-09 | 3.725e-09 | 2.552e-08 | 3.491e-08 | 2.914e-07 | PASS |
 
 Notes: input_grad: diagnostic (not part of the parameter-gradient threshold); losses: last column is max per-step relative deviation
 
@@ -367,9 +366,9 @@ Notes: input_grad: diagnostic (not part of the parameter-gradient threshold); af
 |---|---:|---:|---:|---:|---:|---:|---:|---|
 | logits | 10 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
 | loss | 1 | 2.384e-07 | 2.384e-07 | 2.384e-07 | 2.384e-07 | 2.384e-07 | 1.027e-07 | PASS |
-| input_grad | 3072 | 1.665e-16 | 2.823e-17 | 2.082e-17 | 7.980e-17 | 1.139e-16 | 1.131e-06 | PASS |
-| param_grads | 2237770 | 5.960e-08 | 1.198e-12 | 3.903e-18 | 1.388e-16 | 4.718e-16 | 1.149e-07 | PASS |
-| after_params | 2237770 | 1.863e-09 | 1.211e-14 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 1.466e-11 | PASS |
+| input_grad | 3072 | 1.323e-16 | 2.153e-17 | 1.561e-17 | 6.072e-17 | 8.327e-17 | 8.582e-07 | PASS |
+| param_grads | 2237770 | 5.960e-08 | 1.107e-12 | 8.674e-19 | 4.901e-17 | 2.220e-16 | 1.122e-07 | PASS |
+| after_params | 2237770 | 1.863e-09 | 1.119e-14 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 1.455e-11 | PASS |
 | buffers | 34176 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
 | losses | 1 | 2.384e-07 | 2.384e-07 | 2.384e-07 | 2.384e-07 | 2.384e-07 | 1.028e-07 | PASS |
 | reload_logits | 10 | 1.863e-09 | 5.821e-10 | 1.164e-10 | 1.863e-09 | 1.863e-09 | 6.001e-08 | PASS |
@@ -487,9 +486,9 @@ Notes: input_grad: diagnostic (not part of the parameter-gradient threshold); lo
 |---|---:|---:|---:|---:|---:|---:|---:|---|
 | logits | 10 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
 | loss | 1 | 2.384e-07 | 2.384e-07 | 2.384e-07 | 2.384e-07 | 2.384e-07 | 1.027e-07 | PASS |
-| input_grad | 12288 | 7.806e-17 | 9.724e-18 | 6.939e-18 | 2.776e-17 | 4.067e-17 | 9.114e-07 | PASS |
-| param_grads | 2237770 | 5.960e-08 | 1.020e-12 | 5.204e-18 | 1.110e-16 | 4.441e-16 | 1.110e-07 | PASS |
-| after_params | 2237770 | 1.863e-09 | 1.022e-14 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 1.447e-11 | PASS |
+| input_grad | 12288 | 7.373e-17 | 8.122e-18 | 6.072e-18 | 2.385e-17 | 3.383e-17 | 7.655e-07 | PASS |
+| param_grads | 2237770 | 5.960e-08 | 9.462e-13 | 1.301e-18 | 4.510e-17 | 2.220e-16 | 1.091e-07 | PASS |
+| after_params | 2237770 | 1.863e-09 | 9.614e-15 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 1.442e-11 | PASS |
 | buffers | 34176 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
 | losses | 1 | 2.384e-07 | 2.384e-07 | 2.384e-07 | 2.384e-07 | 2.384e-07 | 1.028e-07 | PASS |
 | reload_logits | 10 | 1.863e-09 | 3.958e-10 | 0.000e+00 | 1.863e-09 | 1.863e-09 | 5.370e-08 | PASS |
@@ -556,22 +555,20 @@ Notes: input_grad: diagnostic (not part of the parameter-gradient threshold); af
 
 Notes: input_grad: diagnostic (not part of the parameter-gradient threshold); after_params: end-of-multistep diagnostic (max_abs 1.460e-05 > 1e-05); buffers: end-of-multistep diagnostic; losses: last column is max per-step relative deviation; reload_logits: end-of-multistep diagnostic
 
-### mobilenetv2 bs1_32_train_1step [cpu] FAIL
+### mobilenetv2 bs1_32_train_1step [cpu] PASS
 
 | tensor | count | max_abs | mean_abs | p50_abs | p95_abs | p99_abs | rel_L2 | verdict |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
-| logits | 10 | 3.278e-04 | 1.393e-04 | 1.483e-04 | 2.739e-04 | 3.170e-04 | 7.449e-04 | FAIL |
-| loss | 1 | 1.755e-04 | 1.755e-04 | 1.755e-04 | 1.755e-04 | 1.755e-04 | 8.280e-05 | FAIL |
-| input_grad | 3072 | 2.032e+01 | 2.984e+00 | 2.294e+00 | 8.241e+00 | 1.167e+01 | 1.992e-01 | INFO |
-| param_grads | 2237770 | 2.753e+02 | 1.812e-01 | 2.425e-03 | 5.965e-01 | 3.084e+00 | 2.123e-01 | FAIL |
-| after_params | 2237770 | 2.753e+00 | 1.812e-03 | 2.425e-05 | 5.965e-03 | 3.084e-02 | 1.234e-01 | FAIL |
-| buffers | 34176 | 4.463e-04 | 4.444e-06 | 5.960e-08 | 2.265e-05 | 9.830e-05 | 2.971e-05 | FAIL |
-| losses | 1 | 1.755e-04 | 1.755e-04 | 1.755e-04 | 1.755e-04 | 1.755e-04 | 8.280e-05 | PASS |
-| reload_logits | 10 | 4.924e-04 | 1.765e-04 | 1.236e-04 | 4.269e-04 | 4.793e-04 | 1.465e-02 | FAIL |
+| logits | 10 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
+| loss | 1 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
+| input_grad | 3072 | 1.526e-05 | 9.823e-07 | 4.768e-07 | 3.815e-06 | 5.045e-06 | 8.186e-08 | PASS |
+| param_grads | 2237770 | 3.662e-04 | 2.999e-08 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 2.084e-07 | PASS |
+| after_params | 2237770 | 3.815e-06 | 2.982e-10 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 1.213e-07 | PASS |
+| buffers | 34176 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | PASS |
+| losses | 1 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 7.560e-10 | PASS |
+| reload_logits | 10 | 7.451e-09 | 2.794e-09 | 2.794e-09 | 7.451e-09 | 7.451e-09 | 2.430e-07 | PASS |
 
-Notes: input_grad: diagnostic (not part of the parameter-gradient threshold) (rel_l2 1.992e-01 > 1e-04); losses: last column is max per-step relative deviation
-
-Failures: logits: max_abs 3.278e-04 > 1e-04; loss: max_abs 1.755e-04 > 1e-05; param_grads: rel_l2 2.123e-01 > 1e-04; after_params: max_abs 2.753e+00 > 1e-05; buffers: max_abs 4.463e-04 > 1e-05; reload_logits: max_abs 4.924e-04 > 1e-04
+Notes: input_grad: diagnostic (not part of the parameter-gradient threshold); losses: last column is max per-step relative deviation
 
 ### mobilenetv2 bs2_32_train_1step [cpu] PASS
 
@@ -724,6 +721,4 @@ Notes: input_grad: diagnostic (not part of the parameter-gradient threshold); af
 Notes: input_grad: diagnostic (not part of the parameter-gradient threshold); after_params: end-of-multistep diagnostic; buffers: end-of-multistep diagnostic; losses: last column is max per-step relative deviation; reload_logits: end-of-multistep diagnostic
 
 
-## Failures
-
-- mobilenetv2 bs1_32_train_1step [cpu]
+All alignment matrix cases passed.

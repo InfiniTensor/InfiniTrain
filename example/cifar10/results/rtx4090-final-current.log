@@ -1,70 +1,112 @@
-=== ENV 2026-12-19T16:10:55Z
-25.16 22.27 21.07 16/7205 2066879
+=== ENV 2026-12-19T19:30:38Z
+19.54 21.48 22.58 15/7479 240354
 0, NVIDIA GeForce RTX 4090, 570.124.06, 24564 MiB, 3105 MHz, 10501 MHz
 1, NVIDIA GeForce RTX 4090, 570.124.06, 24564 MiB, 3105 MHz, 10501 MHz
+CHECK start gpu_compute_apps=1 shm_mb=0 load=19.54 21.48 22.58
 === DDP TESTS
+CHECK before_test_ddp_grad_sync gpu_compute_apps=1 shm_mb=0 load=19.54 21.48 22.58
 --- test_ddp_grad_sync rc=0
 gradient sync max_abs_error = 1.490e-08 (tol 1.0e-05)
 buffer broadcast: all ranks share rank-0 running statistics
 PASS
+    shm_after_mb=0 apps_after=1
+CHECK before_test_ddp_mobilenet_sync gpu_compute_apps=1 shm_mb=0 load=19.54 21.48 22.58
 --- test_ddp_mobilenet_sync rc=0
 gradient sync max_abs_error = 1.118e-08 (tol 1.0e-04)
 buffer broadcast: all ranks share rank-0 running statistics
 PASS
+    shm_after_mb=0 apps_after=1
 === STRONG SCALING (fixed global batch)
---- mob_s128_r1 rc=0 epoch 2/2 sampled_train_loss 1.4532 sampled_train_acc 0.4700 lr 0.050000 throughput 10914.9 img/s epoch_time 4.57s step_ms 11.73 eval_ms 0.0 peak_mem 1843 MB
-    epoch 1/2 sampled_train_loss 1.9376 sampled_train_acc 0.3151 lr 0.100000 throughput 10354.3 img/s epoch_time 4.82s step_ms 12.36 eval_ms 0.0 peak_mem 1843 MB
-    epoch 2/2 sampled_train_loss 1.4532 sampled_train_acc 0.4700 lr 0.050000 throughput 10914.9 img/s epoch_time 4.57s step_ms 11.73 eval_ms 0.0 peak_mem 1843 MB
---- mob_d64_r1 rc=0 epoch 2/2 sampled_train_loss 1.3981 sampled_train_acc 0.4900 lr 0.050000 throughput 8008.2 img/s epoch_time 3.12s step_ms 7.99 eval_ms 0.0 peak_mem 1962 MB
-    epoch 1/2 sampled_train_loss 1.9165 sampled_train_acc 0.3210 lr 0.100000 throughput 7206.7 img/s epoch_time 3.46s step_ms 8.88 eval_ms 0.0 peak_mem 1962 MB
-    epoch 2/2 sampled_train_loss 1.3981 sampled_train_acc 0.4900 lr 0.050000 throughput 8008.2 img/s epoch_time 3.12s step_ms 7.99 eval_ms 0.0 peak_mem 1962 MB
---- res_s256_r1 rc=0 epoch 2/2 sampled_train_loss 1.3355 sampled_train_acc 0.5102 lr 0.050000 throughput 6138.2 img/s epoch_time 8.13s step_ms 41.71 eval_ms 0.0 peak_mem 3331 MB
-    epoch 1/2 sampled_train_loss 1.7715 sampled_train_acc 0.3329 lr 0.100000 throughput 5982.8 img/s epoch_time 8.34s step_ms 42.79 eval_ms 0.0 peak_mem 3331 MB
-    epoch 2/2 sampled_train_loss 1.3355 sampled_train_acc 0.5102 lr 0.050000 throughput 6138.2 img/s epoch_time 8.13s step_ms 41.71 eval_ms 0.0 peak_mem 3331 MB
---- res_d128_r1 rc=0 epoch 2/2 sampled_train_loss 1.3519 sampled_train_acc 0.5037 lr 0.050000 throughput 5370.4 img/s epoch_time 4.65s step_ms 23.83 eval_ms 0.0 peak_mem 2846 MB
-    epoch 1/2 sampled_train_loss 1.7883 sampled_train_acc 0.3237 lr 0.100000 throughput 5012.5 img/s epoch_time 4.98s step_ms 25.54 eval_ms 0.0 peak_mem 2846 MB
-    epoch 2/2 sampled_train_loss 1.3519 sampled_train_acc 0.5037 lr 0.050000 throughput 5370.4 img/s epoch_time 4.65s step_ms 23.83 eval_ms 0.0 peak_mem 2846 MB
---- mob_d64_r2 rc=0 epoch 2/2 sampled_train_loss 1.3981 sampled_train_acc 0.4900 lr 0.050000 throughput 8197.7 img/s epoch_time 3.04s step_ms 7.81 eval_ms 0.0 peak_mem 1962 MB
-    epoch 1/2 sampled_train_loss 1.9165 sampled_train_acc 0.3210 lr 0.100000 throughput 7201.1 img/s epoch_time 3.47s step_ms 8.89 eval_ms 0.0 peak_mem 1962 MB
-    epoch 2/2 sampled_train_loss 1.3981 sampled_train_acc 0.4900 lr 0.050000 throughput 8197.7 img/s epoch_time 3.04s step_ms 7.81 eval_ms 0.0 peak_mem 1962 MB
---- mob_s128_r2 rc=0 epoch 2/2 sampled_train_loss 1.4532 sampled_train_acc 0.4700 lr 0.050000 throughput 10884.2 img/s epoch_time 4.59s step_ms 11.76 eval_ms 0.0 peak_mem 1843 MB
-    epoch 1/2 sampled_train_loss 1.9376 sampled_train_acc 0.3151 lr 0.100000 throughput 10304.5 img/s epoch_time 4.84s step_ms 12.42 eval_ms 0.0 peak_mem 1843 MB
-    epoch 2/2 sampled_train_loss 1.4532 sampled_train_acc 0.4700 lr 0.050000 throughput 10884.2 img/s epoch_time 4.59s step_ms 11.76 eval_ms 0.0 peak_mem 1843 MB
---- res_d128_r2 rc=0 epoch 2/2 sampled_train_loss 1.3519 sampled_train_acc 0.5037 lr 0.050000 throughput 5359.6 img/s epoch_time 4.66s step_ms 23.88 eval_ms 0.0 peak_mem 2846 MB
-    epoch 1/2 sampled_train_loss 1.7883 sampled_train_acc 0.3237 lr 0.100000 throughput 4996.5 img/s epoch_time 5.00s step_ms 25.62 eval_ms 0.0 peak_mem 2846 MB
-    epoch 2/2 sampled_train_loss 1.3519 sampled_train_acc 0.5037 lr 0.050000 throughput 5359.6 img/s epoch_time 4.66s step_ms 23.88 eval_ms 0.0 peak_mem 2846 MB
---- res_s256_r2 rc=0 epoch 2/2 sampled_train_loss 1.3355 sampled_train_acc 0.5102 lr 0.050000 throughput 6117.1 img/s epoch_time 8.16s step_ms 41.85 eval_ms 0.0 peak_mem 3331 MB
-    epoch 1/2 sampled_train_loss 1.7715 sampled_train_acc 0.3329 lr 0.100000 throughput 5949.3 img/s epoch_time 8.39s step_ms 43.03 eval_ms 0.0 peak_mem 3331 MB
-    epoch 2/2 sampled_train_loss 1.3355 sampled_train_acc 0.5102 lr 0.050000 throughput 6117.1 img/s epoch_time 8.16s step_ms 41.85 eval_ms 0.0 peak_mem 3331 MB
---- mob_s128_r3 rc=0 epoch 2/2 sampled_train_loss 1.4532 sampled_train_acc 0.4700 lr 0.050000 throughput 10921.6 img/s epoch_time 4.57s step_ms 11.72 eval_ms 0.0 peak_mem 1843 MB
-    epoch 1/2 sampled_train_loss 1.9376 sampled_train_acc 0.3151 lr 0.100000 throughput 10344.3 img/s epoch_time 4.83s step_ms 12.37 eval_ms 0.0 peak_mem 1843 MB
-    epoch 2/2 sampled_train_loss 1.4532 sampled_train_acc 0.4700 lr 0.050000 throughput 10921.6 img/s epoch_time 4.57s step_ms 11.72 eval_ms 0.0 peak_mem 1843 MB
---- mob_d64_r3 rc=0 epoch 2/2 sampled_train_loss 1.3981 sampled_train_acc 0.4900 lr 0.050000 throughput 8090.2 img/s epoch_time 3.09s step_ms 7.91 eval_ms 0.0 peak_mem 1962 MB
-    epoch 1/2 sampled_train_loss 1.9165 sampled_train_acc 0.3210 lr 0.100000 throughput 7264.7 img/s epoch_time 3.44s step_ms 8.81 eval_ms 0.0 peak_mem 1962 MB
-    epoch 2/2 sampled_train_loss 1.3981 sampled_train_acc 0.4900 lr 0.050000 throughput 8090.2 img/s epoch_time 3.09s step_ms 7.91 eval_ms 0.0 peak_mem 1962 MB
---- res_s256_r3 rc=0 epoch 2/2 sampled_train_loss 1.3355 sampled_train_acc 0.5102 lr 0.050000 throughput 6130.4 img/s epoch_time 8.14s step_ms 41.76 eval_ms 0.0 peak_mem 3331 MB
-    epoch 1/2 sampled_train_loss 1.7715 sampled_train_acc 0.3329 lr 0.100000 throughput 5975.5 img/s epoch_time 8.35s step_ms 42.84 eval_ms 0.0 peak_mem 3331 MB
-    epoch 2/2 sampled_train_loss 1.3355 sampled_train_acc 0.5102 lr 0.050000 throughput 6130.4 img/s epoch_time 8.14s step_ms 41.76 eval_ms 0.0 peak_mem 3331 MB
---- res_d128_r3 rc=0 epoch 2/2 sampled_train_loss 1.3519 sampled_train_acc 0.5037 lr 0.050000 throughput 5366.6 img/s epoch_time 4.65s step_ms 23.85 eval_ms 0.0 peak_mem 2846 MB
-    epoch 1/2 sampled_train_loss 1.7883 sampled_train_acc 0.3237 lr 0.100000 throughput 4990.5 img/s epoch_time 5.00s step_ms 25.65 eval_ms 0.0 peak_mem 2846 MB
-    epoch 2/2 sampled_train_loss 1.3519 sampled_train_acc 0.5037 lr 0.050000 throughput 5366.6 img/s epoch_time 4.65s step_ms 23.85 eval_ms 0.0 peak_mem 2846 MB
+CHECK mob_s128_r1 gpu_compute_apps=1 shm_mb=0 load=19.54 21.48 22.58
+--- mob_s128_r1 rc=0 epoch 2/2 sampled_train_loss 1.4532 sampled_train_acc 0.4700 lr 0.050000 throughput 11346.4 img/s epoch_time 4.40s step_ms 11.28 eval_ms 0.0 peak_mem 1843 MB
+    epoch 1/2 sampled_train_loss 1.9376 sampled_train_acc 0.3151 lr 0.100000 throughput 10698.7 img/s epoch_time 4.67s step_ms 11.96 eval_ms 0.0 peak_mem 1843 MB
+    epoch 2/2 sampled_train_loss 1.4532 sampled_train_acc 0.4700 lr 0.050000 throughput 11346.4 img/s epoch_time 4.40s step_ms 11.28 eval_ms 0.0 peak_mem 1843 MB
+    shm_after_mb=0 apps_after=1
+CHECK mob_d64_r1 gpu_compute_apps=1 shm_mb=0 load=19.92 21.49 22.58
+--- mob_d64_r1 rc=0 epoch 2/2 sampled_train_loss 1.3981 sampled_train_acc 0.4900 lr 0.050000 throughput 8472.6 img/s epoch_time 2.95s step_ms 7.55 eval_ms 0.0 peak_mem 1962 MB
+    epoch 1/2 sampled_train_loss 1.9165 sampled_train_acc 0.3210 lr 0.100000 throughput 7559.6 img/s epoch_time 3.30s step_ms 8.47 eval_ms 0.0 peak_mem 1962 MB
+    epoch 2/2 sampled_train_loss 1.3981 sampled_train_acc 0.4900 lr 0.050000 throughput 8472.6 img/s epoch_time 2.95s step_ms 7.55 eval_ms 0.0 peak_mem 1962 MB
+    shm_after_mb=0 apps_after=1
+CHECK res_s256_r1 gpu_compute_apps=1 shm_mb=0 load=20.85 21.64 22.61
+--- res_s256_r1 rc=0 epoch 2/2 sampled_train_loss 1.3355 sampled_train_acc 0.5102 lr 0.050000 throughput 6226.8 img/s epoch_time 8.02s step_ms 41.11 eval_ms 0.0 peak_mem 3331 MB
+    epoch 1/2 sampled_train_loss 1.7715 sampled_train_acc 0.3329 lr 0.100000 throughput 6074.9 img/s epoch_time 8.22s step_ms 42.14 eval_ms 0.0 peak_mem 3331 MB
+    epoch 2/2 sampled_train_loss 1.3355 sampled_train_acc 0.5102 lr 0.050000 throughput 6226.8 img/s epoch_time 8.02s step_ms 41.11 eval_ms 0.0 peak_mem 3331 MB
+    shm_after_mb=0 apps_after=1
+CHECK res_d128_r1 gpu_compute_apps=1 shm_mb=0 load=19.87 21.38 22.51
+--- res_d128_r1 rc=0 epoch 2/2 sampled_train_loss 1.3519 sampled_train_acc 0.5037 lr 0.050000 throughput 5502.5 img/s epoch_time 4.54s step_ms 23.26 eval_ms 0.0 peak_mem 2846 MB
+    epoch 1/2 sampled_train_loss 1.7883 sampled_train_acc 0.3237 lr 0.100000 throughput 5114.3 img/s epoch_time 4.88s step_ms 25.03 eval_ms 0.0 peak_mem 2846 MB
+    epoch 2/2 sampled_train_loss 1.3519 sampled_train_acc 0.5037 lr 0.050000 throughput 5502.5 img/s epoch_time 4.54s step_ms 23.26 eval_ms 0.0 peak_mem 2846 MB
+    shm_after_mb=0 apps_after=1
+CHECK mob_d64_r2 gpu_compute_apps=1 shm_mb=0 load=19.89 21.34 22.48
+--- mob_d64_r2 rc=0 epoch 2/2 sampled_train_loss 1.3981 sampled_train_acc 0.4900 lr 0.050000 throughput 8573.7 img/s epoch_time 2.91s step_ms 7.46 eval_ms 0.0 peak_mem 1962 MB
+    epoch 1/2 sampled_train_loss 1.9165 sampled_train_acc 0.3210 lr 0.100000 throughput 7565.7 img/s epoch_time 3.30s step_ms 8.46 eval_ms 0.0 peak_mem 1962 MB
+    epoch 2/2 sampled_train_loss 1.3981 sampled_train_acc 0.4900 lr 0.050000 throughput 8573.7 img/s epoch_time 2.91s step_ms 7.46 eval_ms 0.0 peak_mem 1962 MB
+    shm_after_mb=0 apps_after=1
+CHECK mob_s128_r2 gpu_compute_apps=1 shm_mb=0 load=19.75 21.26 22.45
+--- mob_s128_r2 rc=0 epoch 2/2 sampled_train_loss 1.4532 sampled_train_acc 0.4700 lr 0.050000 throughput 11311.7 img/s epoch_time 4.41s step_ms 11.32 eval_ms 0.0 peak_mem 1843 MB
+    epoch 1/2 sampled_train_loss 1.9376 sampled_train_acc 0.3151 lr 0.100000 throughput 10693.5 img/s epoch_time 4.67s step_ms 11.97 eval_ms 0.0 peak_mem 1843 MB
+    epoch 2/2 sampled_train_loss 1.4532 sampled_train_acc 0.4700 lr 0.050000 throughput 11311.7 img/s epoch_time 4.41s step_ms 11.32 eval_ms 0.0 peak_mem 1843 MB
+    shm_after_mb=0 apps_after=1
+CHECK res_d128_r2 gpu_compute_apps=1 shm_mb=0 load=19.44 21.17 22.41
+--- res_d128_r2 rc=0 epoch 2/2 sampled_train_loss 1.3519 sampled_train_acc 0.5037 lr 0.050000 throughput 5503.8 img/s epoch_time 4.54s step_ms 23.26 eval_ms 0.0 peak_mem 2846 MB
+    epoch 1/2 sampled_train_loss 1.7883 sampled_train_acc 0.3237 lr 0.100000 throughput 5117.2 img/s epoch_time 4.88s step_ms 25.01 eval_ms 0.0 peak_mem 2846 MB
+    epoch 2/2 sampled_train_loss 1.3519 sampled_train_acc 0.5037 lr 0.050000 throughput 5503.8 img/s epoch_time 4.54s step_ms 23.26 eval_ms 0.0 peak_mem 2846 MB
+    shm_after_mb=0 apps_after=1
+CHECK res_s256_r2 gpu_compute_apps=1 shm_mb=0 load=26.60 22.78 22.92
+--- res_s256_r2 rc=0 epoch 2/2 sampled_train_loss 1.3355 sampled_train_acc 0.5102 lr 0.050000 throughput 6193.3 img/s epoch_time 8.06s step_ms 41.33 eval_ms 0.0 peak_mem 3331 MB
+    epoch 1/2 sampled_train_loss 1.7715 sampled_train_acc 0.3329 lr 0.100000 throughput 6041.7 img/s epoch_time 8.26s step_ms 42.37 eval_ms 0.0 peak_mem 3331 MB
+    epoch 2/2 sampled_train_loss 1.3355 sampled_train_acc 0.5102 lr 0.050000 throughput 6193.3 img/s epoch_time 8.06s step_ms 41.33 eval_ms 0.0 peak_mem 3331 MB
+    shm_after_mb=0 apps_after=1
+CHECK mob_s128_r3 gpu_compute_apps=1 shm_mb=0 load=24.96 22.61 22.87
+--- mob_s128_r3 rc=0 epoch 2/2 sampled_train_loss 1.4532 sampled_train_acc 0.4700 lr 0.050000 throughput 11272.8 img/s epoch_time 4.43s step_ms 11.35 eval_ms 0.0 peak_mem 1843 MB
+    epoch 1/2 sampled_train_loss 1.9376 sampled_train_acc 0.3151 lr 0.100000 throughput 10654.0 img/s epoch_time 4.69s step_ms 12.01 eval_ms 0.0 peak_mem 1843 MB
+    epoch 2/2 sampled_train_loss 1.4532 sampled_train_acc 0.4700 lr 0.050000 throughput 11272.8 img/s epoch_time 4.43s step_ms 11.35 eval_ms 0.0 peak_mem 1843 MB
+    shm_after_mb=0 apps_after=1
+CHECK mob_d64_r3 gpu_compute_apps=1 shm_mb=0 load=24.29 22.54 22.84
+--- mob_d64_r3 rc=0 epoch 2/2 sampled_train_loss 1.3981 sampled_train_acc 0.4900 lr 0.050000 throughput 8521.3 img/s epoch_time 2.93s step_ms 7.51 eval_ms 0.0 peak_mem 1962 MB
+    epoch 1/2 sampled_train_loss 1.9165 sampled_train_acc 0.3210 lr 0.100000 throughput 7369.3 img/s epoch_time 3.39s step_ms 8.68 eval_ms 0.0 peak_mem 1962 MB
+    epoch 2/2 sampled_train_loss 1.3981 sampled_train_acc 0.4900 lr 0.050000 throughput 8521.3 img/s epoch_time 2.93s step_ms 7.51 eval_ms 0.0 peak_mem 1962 MB
+    shm_after_mb=0 apps_after=1
+CHECK res_s256_r3 gpu_compute_apps=1 shm_mb=0 load=24.11 22.54 22.84
+--- res_s256_r3 rc=0 epoch 2/2 sampled_train_loss 1.3355 sampled_train_acc 0.5102 lr 0.050000 throughput 6209.2 img/s epoch_time 8.04s step_ms 41.23 eval_ms 0.0 peak_mem 3331 MB
+    epoch 1/2 sampled_train_loss 1.7715 sampled_train_acc 0.3329 lr 0.100000 throughput 6047.9 img/s epoch_time 8.25s step_ms 42.33 eval_ms 0.0 peak_mem 3331 MB
+    epoch 2/2 sampled_train_loss 1.3355 sampled_train_acc 0.5102 lr 0.050000 throughput 6209.2 img/s epoch_time 8.04s step_ms 41.23 eval_ms 0.0 peak_mem 3331 MB
+    shm_after_mb=0 apps_after=1
+CHECK res_d128_r3 gpu_compute_apps=1 shm_mb=0 load=22.38 22.24 22.73
+--- res_d128_r3 rc=0 epoch 2/2 sampled_train_loss 1.3519 sampled_train_acc 0.5037 lr 0.050000 throughput 5497.1 img/s epoch_time 4.54s step_ms 23.28 eval_ms 0.0 peak_mem 2846 MB
+    epoch 1/2 sampled_train_loss 1.7883 sampled_train_acc 0.3237 lr 0.100000 throughput 5032.4 img/s epoch_time 4.96s step_ms 25.44 eval_ms 0.0 peak_mem 2846 MB
+    epoch 2/2 sampled_train_loss 1.3519 sampled_train_acc 0.5037 lr 0.050000 throughput 5497.1 img/s epoch_time 4.54s step_ms 23.28 eval_ms 0.0 peak_mem 2846 MB
+    shm_after_mb=0 apps_after=1
 === WEAK SCALING (per-rank bs128)
---- mob_d128_r1 rc=0 epoch 2/2 sampled_train_loss 1.3946 sampled_train_acc 0.4929 lr 0.050000 throughput 10550.4 img/s epoch_time 2.37s step_ms 12.13 eval_ms 0.0 peak_mem 2442 MB
-    epoch 1/2 sampled_train_loss 1.9031 sampled_train_acc 0.3248 lr 0.100000 throughput 9091.2 img/s epoch_time 2.75s step_ms 14.08 eval_ms 0.0 peak_mem 2442 MB
-    epoch 2/2 sampled_train_loss 1.3946 sampled_train_acc 0.4929 lr 0.050000 throughput 10550.4 img/s epoch_time 2.37s step_ms 12.13 eval_ms 0.0 peak_mem 2442 MB
---- res_s128_r1 rc=0 epoch 2/2 sampled_train_loss 1.1360 sampled_train_acc 0.5895 lr 0.050000 throughput 5584.5 img/s epoch_time 8.94s step_ms 22.92 eval_ms 0.0 peak_mem 2191 MB
-    epoch 1/2 sampled_train_loss 1.6946 sampled_train_acc 0.3676 lr 0.100000 throughput 5446.4 img/s epoch_time 9.17s step_ms 23.50 eval_ms 0.0 peak_mem 2191 MB
-    epoch 2/2 sampled_train_loss 1.1360 sampled_train_acc 0.5895 lr 0.050000 throughput 5584.5 img/s epoch_time 8.94s step_ms 22.92 eval_ms 0.0 peak_mem 2191 MB
---- res_d128w_r1 rc=0 epoch 2/2 sampled_train_loss 1.3519 sampled_train_acc 0.5037 lr 0.050000 throughput 5372.9 img/s epoch_time 4.65s step_ms 23.82 eval_ms 0.0 peak_mem 2846 MB
-    epoch 1/2 sampled_train_loss 1.7883 sampled_train_acc 0.3237 lr 0.100000 throughput 4923.4 img/s epoch_time 5.07s step_ms 26.00 eval_ms 0.0 peak_mem 2846 MB
-    epoch 2/2 sampled_train_loss 1.3519 sampled_train_acc 0.5037 lr 0.050000 throughput 5372.9 img/s epoch_time 4.65s step_ms 23.82 eval_ms 0.0 peak_mem 2846 MB
---- mob_d128_r2 rc=0 epoch 2/2 sampled_train_loss 1.3946 sampled_train_acc 0.4929 lr 0.050000 throughput 10503.4 img/s epoch_time 2.38s step_ms 12.19 eval_ms 0.0 peak_mem 2442 MB
-    epoch 1/2 sampled_train_loss 1.9031 sampled_train_acc 0.3248 lr 0.100000 throughput 9059.2 img/s epoch_time 2.76s step_ms 14.13 eval_ms 0.0 peak_mem 2442 MB
-    epoch 2/2 sampled_train_loss 1.3946 sampled_train_acc 0.4929 lr 0.050000 throughput 10503.4 img/s epoch_time 2.38s step_ms 12.19 eval_ms 0.0 peak_mem 2442 MB
---- res_s128_r2 rc=0 epoch 2/2 sampled_train_loss 1.1360 sampled_train_acc 0.5895 lr 0.050000 throughput 5568.7 img/s epoch_time 8.96s step_ms 22.99 eval_ms 0.0 peak_mem 2191 MB
-    epoch 1/2 sampled_train_loss 1.6946 sampled_train_acc 0.3676 lr 0.100000 throughput 5440.3 img/s epoch_time 9.18s step_ms 23.53 eval_ms 0.0 peak_mem 2191 MB
-    epoch 2/2 sampled_train_loss 1.1360 sampled_train_acc 0.5895 lr 0.050000 throughput 5568.7 img/s epoch_time 8.96s step_ms 22.99 eval_ms 0.0 peak_mem 2191 MB
---- res_d128w_r2 rc=0 epoch 2/2 sampled_train_loss 1.3519 sampled_train_acc 0.5037 lr 0.050000 throughput 5362.1 img/s epoch_time 4.65s step_ms 23.87 eval_ms 0.0 peak_mem 2846 MB
-    epoch 1/2 sampled_train_loss 1.7883 sampled_train_acc 0.3237 lr 0.100000 throughput 4986.1 img/s epoch_time 5.01s step_ms 25.67 eval_ms 0.0 peak_mem 2846 MB
-    epoch 2/2 sampled_train_loss 1.3519 sampled_train_acc 0.5037 lr 0.050000 throughput 5362.1 img/s epoch_time 4.65s step_ms 23.87 eval_ms 0.0 peak_mem 2846 MB
-=== END 2026-12-19T16:14:23Z
+CHECK mob_d128_r1 gpu_compute_apps=1 shm_mb=0 load=21.87 22.13 22.69
+--- mob_d128_r1 rc=0 epoch 2/2 sampled_train_loss 1.3946 sampled_train_acc 0.4929 lr 0.050000 throughput 10883.2 img/s epoch_time 2.29s step_ms 11.76 eval_ms 0.0 peak_mem 2442 MB
+    epoch 1/2 sampled_train_loss 1.9031 sampled_train_acc 0.3248 lr 0.100000 throughput 9176.0 img/s epoch_time 2.72s step_ms 13.95 eval_ms 0.0 peak_mem 2442 MB
+    epoch 2/2 sampled_train_loss 1.3946 sampled_train_acc 0.4929 lr 0.050000 throughput 10883.2 img/s epoch_time 2.29s step_ms 11.76 eval_ms 0.0 peak_mem 2442 MB
+    shm_after_mb=0 apps_after=1
+CHECK res_s128_r1 gpu_compute_apps=1 shm_mb=0 load=23.00 22.36 22.76
+--- res_s128_r1 rc=0 epoch 2/2 sampled_train_loss 1.1360 sampled_train_acc 0.5895 lr 0.050000 throughput 5656.0 img/s epoch_time 8.83s step_ms 22.63 eval_ms 0.0 peak_mem 2191 MB
+    epoch 1/2 sampled_train_loss 1.6946 sampled_train_acc 0.3676 lr 0.100000 throughput 5518.9 img/s epoch_time 9.05s step_ms 23.19 eval_ms 0.0 peak_mem 2191 MB
+    epoch 2/2 sampled_train_loss 1.1360 sampled_train_acc 0.5895 lr 0.050000 throughput 5656.0 img/s epoch_time 8.83s step_ms 22.63 eval_ms 0.0 peak_mem 2191 MB
+    shm_after_mb=0 apps_after=1
+CHECK res_d128w_r1 gpu_compute_apps=1 shm_mb=0 load=34.36 24.96 23.61
+--- res_d128w_r1 rc=0 epoch 2/2 sampled_train_loss 1.3519 sampled_train_acc 0.5037 lr 0.050000 throughput 5489.4 img/s epoch_time 4.55s step_ms 23.32 eval_ms 0.0 peak_mem 2846 MB
+    epoch 1/2 sampled_train_loss 1.7883 sampled_train_acc 0.3237 lr 0.100000 throughput 5060.7 img/s epoch_time 4.93s step_ms 25.29 eval_ms 0.0 peak_mem 2846 MB
+    epoch 2/2 sampled_train_loss 1.3519 sampled_train_acc 0.5037 lr 0.050000 throughput 5489.4 img/s epoch_time 4.55s step_ms 23.32 eval_ms 0.0 peak_mem 2846 MB
+    shm_after_mb=0 apps_after=1
+CHECK mob_d128_r2 gpu_compute_apps=1 shm_mb=0 load=34.22 25.23 23.71
+--- mob_d128_r2 rc=0 epoch 2/2 sampled_train_loss 1.3946 sampled_train_acc 0.4929 lr 0.050000 throughput 10851.2 img/s epoch_time 2.30s step_ms 11.80 eval_ms 0.0 peak_mem 2442 MB
+    epoch 1/2 sampled_train_loss 1.9031 sampled_train_acc 0.3248 lr 0.100000 throughput 9330.7 img/s epoch_time 2.68s step_ms 13.72 eval_ms 0.0 peak_mem 2442 MB
+    epoch 2/2 sampled_train_loss 1.3946 sampled_train_acc 0.4929 lr 0.050000 throughput 10851.2 img/s epoch_time 2.30s step_ms 11.80 eval_ms 0.0 peak_mem 2442 MB
+    shm_after_mb=0 apps_after=1
+CHECK res_s128_r2 gpu_compute_apps=1 shm_mb=0 load=32.92 25.11 23.68
+--- res_s128_r2 rc=0 epoch 2/2 sampled_train_loss 1.1360 sampled_train_acc 0.5895 lr 0.050000 throughput 5664.0 img/s epoch_time 8.81s step_ms 22.60 eval_ms 0.0 peak_mem 2191 MB
+    epoch 1/2 sampled_train_loss 1.6946 sampled_train_acc 0.3676 lr 0.100000 throughput 5519.3 img/s epoch_time 9.04s step_ms 23.19 eval_ms 0.0 peak_mem 2191 MB
+    epoch 2/2 sampled_train_loss 1.1360 sampled_train_acc 0.5895 lr 0.050000 throughput 5664.0 img/s epoch_time 8.81s step_ms 22.60 eval_ms 0.0 peak_mem 2191 MB
+    shm_after_mb=0 apps_after=1
+CHECK res_d128w_r2 gpu_compute_apps=1 shm_mb=0 load=28.94 24.70 23.57
+--- res_d128w_r2 rc=0 epoch 2/2 sampled_train_loss 1.3519 sampled_train_acc 0.5037 lr 0.050000 throughput 5498.0 img/s epoch_time 4.54s step_ms 23.28 eval_ms 0.0 peak_mem 2846 MB
+    epoch 1/2 sampled_train_loss 1.7883 sampled_train_acc 0.3237 lr 0.100000 throughput 5100.3 img/s epoch_time 4.89s step_ms 25.10 eval_ms 0.0 peak_mem 2846 MB
+    epoch 2/2 sampled_train_loss 1.3519 sampled_train_acc 0.5037 lr 0.050000 throughput 5498.0 img/s epoch_time 4.54s step_ms 23.28 eval_ms 0.0 peak_mem 2846 MB
+    shm_after_mb=0 apps_after=1
+CHECK end gpu_compute_apps=1 shm_mb=0 load=30.20 25.10 23.72
+=== END 2026-12-19T19:34:03Z

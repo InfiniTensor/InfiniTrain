@@ -80,17 +80,27 @@ float RowSumCascade(const float *data, int64_t stride, int64_t size) {
   return partials[0];
 }
 
-// PyTorch CPU Linear uses MKL sgemm for `weight @ input^T`. For the small
-// output-feature layouts used by vision heads MKL accumulates the reduction
-// dimension in 16 lanes (k % 16) and folds the lanes in four stride-4 groups.
-float HorizontalReduce16(const std::array<float, 16> &lanes) {
-  std::array<float, 4> groups{};
-  for (int r = 0; r < 4; ++r) {
-    float sum = lanes[r];
-    for (int i = r + 4; i < 16; i += 4) {
-      sum += lanes[i];
+// PyTorch CPU Linear uses MKL sgemm for `weight @ input^T`. For the vision
+// head layouts MKL accumulates the reduction dimension in 16 lanes (k % 16).
+// The final horizontal reduction tree depends on the batch layout: single-row
+// (gemv-style) calls fold stride-8 pairs first, while multi-row calls combine
+// stride-4 groups sequentially before the 4-way tree. Reproducing both trees
+// keeps the classifier output bitwise aligned with PyTorch CPU.
+float HorizontalReduce16(const std::array<float, 16> &lanes, bool single_row) {
+  if (single_row) {
+    float pairs[8];
+    for (int j = 0; j < 8; ++j) {
+      pairs[j] = lanes[j] + lanes[j + 8];
     }
-    groups[r] = sum;
+    const float g0 = pairs[0] + pairs[4];
+    const float g1 = pairs[1] + pairs[5];
+    const float g2 = pairs[2] + pairs[6];
+    const float g3 = pairs[3] + pairs[7];
+    return (g0 + g2) + (g1 + g3);
+  }
+  float groups[4];
+  for (int j = 0; j < 4; ++j) {
+    groups[j] = ((lanes[j] + lanes[j + 4]) + lanes[j + 8]) + lanes[j + 12];
   }
   return (groups[0] + groups[1]) + (groups[2] + groups[3]);
 }
@@ -148,7 +158,7 @@ std::shared_ptr<Tensor> LinearForward(const std::shared_ptr<Tensor> &input,
           const int lane = static_cast<int>(k & 15);
           lanes[lane] = std::fmaf(input_row[k], weight_row[k], lanes[lane]);
         }
-        float value = HorizontalReduce16(lanes);
+        float value = HorizontalReduce16(lanes, rows == 1);
         if (bias_ptr) {
           value += bias_ptr[out];
         }
@@ -199,9 +209,28 @@ std::shared_ptr<Tensor> LinearBackwardInput(
       float *dx_row = grad_input_ptr + row * in_features;
       for (int64_t k = 0; k < in_features; ++k) {
         float sum = 0.0f;
-        for (int64_t out = 0; out < out_features; ++out) {
-          sum =
-              std::fmaf(grad_row[out], weight_ptr[out * in_features + k], sum);
+        if (rows == 1) {
+          // MKL's single-column SGEMM(N,N,m=in_features,n=1,k=out_features)
+          // kernel accumulates reduction strips of 8 and adds their partial
+          // sums in order; matching that keeps the classifier input gradient
+          // bitwise aligned with PyTorch CPU.
+          for (int64_t out_start = 0; out_start < out_features;
+               out_start += 8) {
+            const int64_t out_end = std::min(out_start + 8, out_features);
+            float block = 0.0f;
+            for (int64_t out = out_start; out < out_end; ++out) {
+              block = std::fmaf(grad_row[out],
+                                weight_ptr[out * in_features + k], block);
+            }
+            sum += block;
+          }
+        } else {
+          // Multi-row SGEMM uses the regular microkernel which accumulates
+          // the reduction dimension sequentially.
+          for (int64_t out = 0; out < out_features; ++out) {
+            sum = std::fmaf(grad_row[out], weight_ptr[out * in_features + k],
+                            sum);
+          }
         }
         dx_row[k] = sum;
       }

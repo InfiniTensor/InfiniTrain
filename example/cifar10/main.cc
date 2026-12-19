@@ -23,14 +23,24 @@
 #include <stdint.h>
 
 #include <algorithm>
+#ifdef USE_CUDA
+#include <array>
+#endif
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
+#ifdef USE_CUDA
+#include <cstring>
+#endif
+#include <deque>
 #include <filesystem>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "gflags/gflags.h"
@@ -39,6 +49,9 @@
 #include "infini_train/include/autocast.h"
 #include "infini_train/include/autograd/grad_mode.h"
 #include "infini_train/include/checkpoint/checkpoint.h"
+#ifdef USE_CUDA
+#include "infini_train/include/core/runtime/device_guard.h"
+#endif
 #include "infini_train/include/dataloader.h"
 #include "infini_train/include/dataset.h"
 #include "infini_train/include/datatype.h"
@@ -162,13 +175,8 @@ int64_t UsedDeviceMemoryMb() {
   return 0;
 }
 
-// Top-1 accuracy of a logits batch that is already on the host.
-int64_t BatchCorrect(const Tensor &logits,
-                     const std::shared_ptr<Tensor> &label) {
-  const float *p = static_cast<const float *>(logits.DataPtr());
-  const int64_t rows = logits.Dims()[0];
-  const int64_t cols = logits.Dims().back();
-  const auto *labels = static_cast<const int64_t *>(label->DataPtr());
+int64_t HostBatchCorrect(const float *p, const int64_t *labels, int64_t rows,
+                         int64_t cols) {
   int64_t correct = 0;
   for (int64_t i = 0; i < rows; ++i) {
     int best = 0;
@@ -182,10 +190,115 @@ int64_t BatchCorrect(const Tensor &logits,
   return correct;
 }
 
+// Top-1 accuracy of a logits batch that is already on the host.
+int64_t BatchCorrect(const Tensor &logits,
+                     const std::shared_ptr<Tensor> &label) {
+  return HostBatchCorrect(static_cast<const float *>(logits.DataPtr()),
+                          static_cast<const int64_t *>(label->DataPtr()),
+                          logits.Dims()[0], logits.Dims().back());
+}
+
+#ifdef USE_CUDA
+// Per-step training metrics are copied asynchronously into pinned host buffers
+// so the CPU can prepare the next batch while the GPU finishes the current
+// step. Consuming a slot synchronizes only its recorded copy event.
+struct AsyncMetricSlot {
+  core::Event *done = nullptr;
+  float *loss_host = nullptr;
+  float *logits_host = nullptr;
+  size_t logits_capacity = 0;
+  std::vector<int64_t> labels;
+  int64_t batch = 0;
+  int64_t rows = 0;
+  int64_t cols = 0;
+  uint64_t seq = 0;
+  bool busy = false;
+};
+#endif
+
 struct EvalResult {
   double loss_sum = 0.0;
   int64_t correct = 0;
   int64_t samples = 0;
+};
+
+// Prepare training batches on a background thread while the accelerator runs
+// the current step. DDP synchronizes the host at the end of backward to wait
+// for gradient reduction, so synchronous host-side augmentation/allocation
+// would otherwise leave the device idle before the next forward.
+class BatchPrefetcher {
+ public:
+  using Batch = std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>;
+
+  BatchPrefetcher(const DataLoader &loader, size_t skip_batches,
+                  size_t capacity = 2)
+      : loader_(&loader), skip_batches_(skip_batches), capacity_(capacity) {
+    worker_ = std::thread([this] { Produce(); });
+  }
+
+  ~BatchPrefetcher() {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      stop_ = true;
+    }
+    cv_.notify_all();
+    if (worker_.joinable()) {
+      worker_.join();
+    }
+  }
+
+  BatchPrefetcher(const BatchPrefetcher &) = delete;
+  BatchPrefetcher &operator=(const BatchPrefetcher &) = delete;
+
+  bool Next(Batch *batch) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    cv_.wait(lock, [this] { return !queue_.empty() || done_; });
+    if (queue_.empty()) {
+      return false;
+    }
+    *batch = std::move(queue_.front());
+    queue_.pop_front();
+    cv_.notify_all();
+    return true;
+  }
+
+ private:
+  void Produce() {
+    auto it = loader_->begin();
+    auto end = loader_->end();
+    for (size_t skipped = 0; skipped < skip_batches_ && it != end;
+         ++skipped, ++it) {
+    }
+    for (; it != end; ++it) {
+      Batch batch = *it;
+      {
+        std::unique_lock<std::mutex> lock(mutex_);
+        cv_.wait(lock, [this] { return stop_ || queue_.size() < capacity_; });
+        if (stop_) {
+          done_ = true;
+          cv_.notify_all();
+          return;
+        }
+        queue_.push_back(std::move(batch));
+      }
+      cv_.notify_all();
+    }
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      done_ = true;
+    }
+    cv_.notify_all();
+  }
+
+  const DataLoader *loader_ = nullptr;
+  size_t skip_batches_ = 0;
+  size_t capacity_ = 0;
+  std::thread worker_;
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  std::deque<Batch> queue_;
+  bool stop_ = false;
+  bool done_ = false;
 };
 
 // Evaluate this rank's shard of the test set. Returns partial sums; the caller
@@ -380,13 +493,105 @@ void Train(const nn::parallel::Rank &rank) {
     int64_t train_metric_seen = 0;
     int64_t train_seen = 0;
     int64_t epoch_steps = 0;
-    int64_t batch_idx = 0;
 
-    for (const auto &[image, label] : train_loader) {
-      if (batch_idx++ < skip_batches) {
-        continue;
+#ifdef USE_CUDA
+    constexpr int kAsyncMetricSlots = 2;
+    const bool async_metrics = device.type() == Device::DeviceType::kCUDA;
+    std::array<AsyncMetricSlot, kAsyncMetricSlots> metric_slots;
+    auto *metric_impl = core::GetDeviceGuardImpl(device.type());
+    uint64_t next_metric_seq = 0;
+    int next_metric_slot = 0;
+    if (async_metrics) {
+      core::DeviceGuard metric_guard(device);
+      for (auto &slot : metric_slots) {
+        metric_impl->EventCreateWithFlags(&slot.done,
+                                          core::EventFlag::kDisableTiming);
+        CHECK_EQ(
+            cudaHostAlloc(&slot.loss_host, sizeof(float), cudaHostAllocDefault),
+            cudaSuccess);
       }
-      skip_batches = 0;
+    }
+    auto consume_metric_slot = [&](AsyncMetricSlot &slot) {
+      if (!slot.busy) {
+        return;
+      }
+      const auto status = metric_impl->EventSynchronize(slot.done);
+      CHECK(status == core::RuntimeStatus::kSuccess)
+          << "async metric event wait failed";
+      train_loss += static_cast<double>(*slot.loss_host) *
+                    static_cast<double>(slot.batch);
+      train_correct += HostBatchCorrect(slot.logits_host, slot.labels.data(),
+                                        slot.rows, slot.cols);
+      train_metric_seen += slot.batch;
+      slot.busy = false;
+    };
+    auto drain_metric_slots = [&]() {
+      while (true) {
+        int oldest = -1;
+        for (int i = 0; i < kAsyncMetricSlots; ++i) {
+          if (metric_slots[i].busy &&
+              (oldest < 0 || metric_slots[i].seq < metric_slots[oldest].seq)) {
+            oldest = i;
+          }
+        }
+        if (oldest < 0) {
+          break;
+        }
+        consume_metric_slot(metric_slots[oldest]);
+      }
+    };
+    auto enqueue_metric_slot = [&](const std::shared_ptr<Tensor> &loss_tensor,
+                                   const std::shared_ptr<Tensor> &logits_tensor,
+                                   const std::shared_ptr<Tensor> &label_tensor,
+                                   int64_t batch) {
+      auto &slot = metric_slots[next_metric_slot];
+      next_metric_slot = (next_metric_slot + 1) % kAsyncMetricSlots;
+      if (slot.busy) {
+        consume_metric_slot(slot);
+      }
+      Tensor fp32_logits = logits_tensor->To(DataType::kFLOAT32);
+      const int64_t rows = batch;
+      const int64_t cols = fp32_logits.Dims().back();
+      CHECK_EQ(static_cast<int64_t>(fp32_logits.NumElements()), rows * cols);
+      const size_t bytes = fp32_logits.SizeInBytes();
+      if (slot.logits_capacity < bytes) {
+        if (slot.logits_host != nullptr) {
+          CHECK_EQ(cudaFreeHost(slot.logits_host), cudaSuccess);
+          slot.logits_host = nullptr;
+          slot.logits_capacity = 0;
+        }
+        CHECK_EQ(cudaHostAlloc(&slot.logits_host, bytes, cudaHostAllocDefault),
+                 cudaSuccess);
+        slot.logits_capacity = bytes;
+      }
+      CHECK_EQ(static_cast<int>(label_tensor->Dtype()),
+               static_cast<int>(DataType::kINT64));
+      slot.labels.resize(static_cast<size_t>(rows));
+      std::memcpy(slot.labels.data(), label_tensor->DataPtr(),
+                  static_cast<size_t>(rows) * sizeof(int64_t));
+      CHECK_EQ(static_cast<int>(loss_tensor->Dtype()),
+               static_cast<int>(DataType::kFLOAT32));
+      core::DeviceGuard metric_guard(device);
+      auto *stream = metric_impl->GetStream(device);
+      metric_impl->MemcpyAsync(slot.loss_host, loss_tensor->DataPtr(),
+                               sizeof(float), core::MemcpyKind::kD2H, stream);
+      metric_impl->MemcpyAsync(slot.logits_host, fp32_logits.DataPtr(), bytes,
+                               core::MemcpyKind::kD2H, stream);
+      metric_impl->EventRecord(slot.done, stream);
+      slot.rows = rows;
+      slot.cols = cols;
+      slot.batch = batch;
+      slot.seq = next_metric_seq++;
+      slot.busy = true;
+    };
+#endif
+
+    BatchPrefetcher prefetcher(train_loader, static_cast<size_t>(skip_batches));
+    skip_batches = 0;
+    BatchPrefetcher::Batch batch_pair;
+    while (prefetcher.Next(&batch_pair)) {
+      const auto &image = batch_pair.first;
+      const auto &label = batch_pair.second;
       const int64_t batch = image->Dims()[0];
       auto image_device = std::make_shared<Tensor>(image->To(device));
       auto label_device = std::make_shared<Tensor>(label->To(device));
@@ -428,13 +633,25 @@ void Train(const nn::parallel::Rank &rank) {
                                          global_step % FLAGS_log_every == 0 ||
                                          global_step >= max_steps;
       if (collect_train_metrics) {
-        train_loss += static_cast<double>(ScalarValue(loss)) * batch;
-        auto fp32_logits = logits->To(DataType::kFLOAT32).To(Device());
-        train_correct += BatchCorrect(fp32_logits, label);
-        train_metric_seen += batch;
+#ifdef USE_CUDA
+        if (async_metrics) {
+          enqueue_metric_slot(loss, logits, label, batch);
+        } else
+#endif
+        {
+          train_loss += static_cast<double>(ScalarValue(loss)) * batch;
+          auto fp32_logits = logits->To(DataType::kFLOAT32).To(Device());
+          train_correct += BatchCorrect(fp32_logits, label);
+          train_metric_seen += batch;
+        }
       }
 
       if (FLAGS_log_every > 0 && global_step % FLAGS_log_every == 0) {
+#ifdef USE_CUDA
+        if (async_metrics) {
+          drain_metric_slots();
+        }
+#endif
         std::printf(
             "rank %d epoch %lld step %lld/%lld sampled_loss %.4f "
             "sampled_acc %.4f lr %.6f\n",
@@ -452,6 +669,23 @@ void Train(const nn::parallel::Rank &rank) {
       }
     }
 
+#ifdef USE_CUDA
+    if (async_metrics) {
+      drain_metric_slots();
+      core::DeviceGuard metric_guard(device);
+      for (auto &slot : metric_slots) {
+        if (slot.done != nullptr) {
+          metric_impl->EventDestroy(slot.done);
+        }
+        if (slot.logits_host != nullptr) {
+          CHECK_EQ(cudaFreeHost(slot.logits_host), cudaSuccess);
+        }
+        if (slot.loss_host != nullptr) {
+          CHECK_EQ(cudaFreeHost(slot.loss_host), cudaSuccess);
+        }
+      }
+    }
+#endif
     const auto epoch_end = std::chrono::high_resolution_clock::now();
     const double epoch_seconds =
         std::chrono::duration<double>(epoch_end - epoch_start).count();

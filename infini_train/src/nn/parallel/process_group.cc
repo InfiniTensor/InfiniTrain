@@ -24,7 +24,11 @@
 #include "infini_train/include/tensor.h"
 
 #if defined(USE_CUDA) && defined(USE_NCCL)
+#include <array>
+#include <atomic>
 #include <cstdlib>
+
+#include <cuda_runtime_api.h>
 
 #include "infini_train/src/core/ccl/cuda/host_allreduce.h"
 #endif
@@ -42,6 +46,33 @@ core::Stream *CreateOwnedStream(
 
 std::mutex g_process_group_factory_mutex;
 std::unique_ptr<ProcessGroupFactory> g_process_group_factory_instance = nullptr;
+
+#if defined(USE_CUDA) && defined(USE_NCCL)
+// HostAllReduce helps on systems where NCCL's SHM transport serializes copies
+// against compute, but its host-staged round trip includes per-bucket worker
+// handoffs and a host wait at finalize. On Blackwell (sm_120+) the NCCL SHM
+// collective is faster for both models tested, so select the generic NCCL path
+// there and keep HostAllReduce for earlier architectures.
+bool UseHostStagedAllReduce(const Device &device) {
+  constexpr int kMaxCachedDevices = 16;
+  static std::array<std::atomic<int>, kMaxCachedDevices> major_cache{};
+  const int index = device.index();
+  if (index < 0 || index >= kMaxCachedDevices) {
+    return false;
+  }
+  int major = major_cache[index].load(std::memory_order_acquire);
+  if (major == 0) {
+    int queried = 0;
+    if (cudaDeviceGetAttribute(&queried, cudaDevAttrComputeCapabilityMajor,
+                               index) != cudaSuccess) {
+      return false;
+    }
+    major = queried;
+    major_cache[index].store(major, std::memory_order_release);
+  }
+  return major < 12;
+}
+#endif
 }  // namespace
 
 int ProcessGroup::GetGroupRank(int global_rank) const {
@@ -175,7 +206,8 @@ std::shared_ptr<Work> ProcessGroup::AllReduce(
   // copies against compute. Stage the reduction through pinned shared memory
   // with copy engines and CPU threads so it overlaps later backward kernels.
   const bool host_staged_eligible =
-      device.type() == Device::DeviceType::kCUDA && world_size_ == 2 &&
+      device.type() == Device::DeviceType::kCUDA &&
+      UseHostStagedAllReduce(device) && world_size_ == 2 &&
       global::GetNnodes() == 1 && global::GetNprocPerNode() == 2 &&
       global::GetNthreadPerProc() == 1 &&
       tensor->Dtype() == DataType::kFLOAT32 &&
