@@ -23,6 +23,12 @@
 #include "infini_train/include/nn/parallel/work.h"
 #include "infini_train/include/tensor.h"
 
+#if defined(USE_CUDA) && defined(USE_NCCL)
+#include <cstdlib>
+
+#include "infini_train/src/core/ccl/cuda/host_allreduce.h"
+#endif
+
 namespace infini_train::nn::parallel {
 namespace {
 core::Stream *CreateOwnedStream(
@@ -163,6 +169,34 @@ std::shared_ptr<Work> ProcessGroup::AllReduce(
   auto *compute_stream = runtime_impl_->GetStream(device);
   auto *comm_stream = device_stream_map_.at(device.index());
   auto comm = device_comm_map_.at(device.index());
+
+#if defined(USE_CUDA) && defined(USE_NCCL)
+  // On a two-GPU single-node host without P2P, NCCL's SHM transport serializes
+  // copies against compute. Stage the reduction through pinned shared memory
+  // with copy engines and CPU threads so it overlaps later backward kernels.
+  const bool host_staged_eligible =
+      device.type() == Device::DeviceType::kCUDA && world_size_ == 2 &&
+      global::GetNnodes() == 1 && global::GetNprocPerNode() == 2 &&
+      global::GetNthreadPerProc() == 1 &&
+      tensor->Dtype() == DataType::kFLOAT32 &&
+      (reduce_op == comm::ReduceOpType::kSum ||
+       reduce_op == comm::ReduceOpType::kAvg) &&
+      std::getenv("INFINI_RUN_ID") != nullptr &&
+      tensor->NumElements() * sizeof(float) <=
+          core::cuda::HostAllReduce::kMaxTensorBytes &&
+      tensor->NumElements() > 0;
+  if (host_staged_eligible) {
+    if (!host_allreduce_attempted_) {
+      host_allreduce_attempted_ = true;
+      host_allreduce_ = core::cuda::HostAllReduce::Create(
+          device, GetGroupRank(device.Rank().GlobalRank()), world_size_, name_);
+    }
+    if (host_allreduce_) {
+      return host_allreduce_->AllReduce(tensor, reduce_op, compute_stream,
+                                        async_op);
+    }
+  }
+#endif
 
   auto work = std::make_shared<Work>(device, comm);
   runtime_impl_->EventRecord(work->ready_event(), compute_stream);

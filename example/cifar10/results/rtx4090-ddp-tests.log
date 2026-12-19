@@ -1,13 +1,11 @@
 # 2x RTX 4090, NVIDIA driver 570.124.06, CUDA 12.8.93, cuDNN 9.8.0.87, NCCL 2.25.1
-# InfiniTrain Release build (2026-12-19 final aligned code): USE_CUDA=ON USE_CUDNN=ON USE_NCCL=ON
-# Command: CUDA_VISIBLE_DEVICES=0,1 OMP_NUM_THREADS=4 ./build/gpu/tests/distributed/<binary>
-
-$ ./build/gpu/tests/distributed/test_ddp_grad_sync
-gradient sync max_abs_error = 5.960e-08 (tol 1.0e-05)
+# InfiniTrain Release build (2026-12-19 final aligned code + HostAllReduce + broadcast pack + fused SGD); USE_CUDA=ON USE_CUDNN=ON USE_NCCL=ON
+# OMP_NUM_THREADS=1; one process group at a time; /dev/shm clean before and 0 after each run (HostAllReduce unlinks shm arena)
+--- test_ddp_grad_sync rc=0
+gradient sync max_abs_error = 1.490e-08 (tol 1.0e-05)
 buffer broadcast: all ranks share rank-0 running statistics
 PASS
-
-$ ./build/gpu/tests/distributed/test_ddp_mobilenet_sync
+--- test_ddp_mobilenet_sync rc=0
 gradient sync max_abs_error = 1.118e-08 (tol 1.0e-04)
 buffer broadcast: all ranks share rank-0 running statistics
 PASS

@@ -227,13 +227,13 @@ OMP_NUM_THREADS=20 OMP_PROC_BIND=close OMP_PLACES=cores MKL_NUM_THREADS=20 \
 
 ### 2×RTX 4090 正确性与 compute-only 性能补充
 
-环境：2×NVIDIA GeForce RTX 4090（24 GB/卡），驱动 570.124.06，CUDA 12.8.93，cuDNN 9.8.0.87，NCCL 2.25.1；宿主机 128 逻辑核；强扩展 `OMP_NUM_THREADS=1`，弱扩展 `OMP_NUM_THREADS=4`。InfiniTrain Release 构建，`USE_CUDA=ON`、`USE_CUDNN=ON`、`USE_NCCL=ON`，sm_89。该机 PyTorch 只有 CPU 版，因此本机只报告 InfiniTrain 的绝对吞吐与双卡 DDP 正确性/扩展，不构造不可比的跨设备 PyTorch 比值。
+环境：2×NVIDIA GeForce RTX 4090（24 GB/卡），驱动 570.124.06，CUDA 12.8.93，cuDNN 9.8.0.87，NCCL 2.25.1；宿主机 128 逻辑核；强扩展与弱扩展均使用 `OMP_NUM_THREADS=1`。InfiniTrain Release 构建，`USE_CUDA=ON`、`USE_CUDNN=ON`、`USE_NCCL=ON`，sm_89。该机 PyTorch 只有 CPU 版，因此本机只报告 InfiniTrain 的绝对吞吐与双卡 DDP 正确性/扩展，不构造不可比的跨设备 PyTorch 比值。
 
 此前在单卡 RTX 3090 主机上按定义跳过的两个模型级 DDP 测试，在双 RTX 4090 上实际执行并通过：
 
 | 测试 | 结果 | 实测误差 |
 |---|---|---:|
-| `tests/distributed/test_ddp_grad_sync` | PASS（2-rank NCCL，Linear 梯度同步 + BN buffer broadcast） | 梯度 max_abs **5.960e-08**（阈值 1e-5；2026-12-19 最终代码重跑；此前版本为 7.451e-09） |
+| `tests/distributed/test_ddp_grad_sync` | PASS（2-rank NCCL，Linear 梯度同步 + BN buffer broadcast） | 梯度 max_abs **1.490e-08**（阈值 1e-5；2026-12-19 最终 HostAllReduce 版代码重跑） |
 | `tests/distributed/test_ddp_mobilenet_sync` | PASS（2-rank NCCL，MobileNetV2 全模型梯度同步 + BN buffer broadcast） | 梯度 max_abs **1.118e-08**（阈值 1e-4） |
 
 两者均确认两 rank 梯度与单卡参考一致、两 rank 之间一致且有限值，BN running statistics 广播后与 rank 0 一致。
@@ -251,30 +251,40 @@ OMP_NUM_THREADS=20 OMP_PROC_BIND=close OMP_PLACES=cores MKL_NUM_THREADS=20 \
 | MobileNetV2 | 128 | 10,517.9 |
 | MobileNetV2 | 256 | 12,477.6 |
 
-同机算子基准（batch=128 前向+反向，ms）例如：ResNet stem 0.535、layer1 2.227、layer2 0.567、layer3 0.441、layer4 0.641；MobileNetV2 depthwise 0.131/0.070/0.042、pointwise 0.525/0.327；ReLU 前向 0.022、反向 0.111，ReLU6 前向 0.022、反向 0.111，MaxPool 前向 0.019；完整 57 条算子记录（文件 61 行）随仓库 `example/cifar10/results/rtx4090-operators.csv` 保存，合成端到端与真实 CIFAR DDP 日志分别为 `example/cifar10/results/rtx4090-e2e-compute.csv`、`rtx4090-final-current.log`（分节日志为 `rtx4090-cifar-ddp.log`、`rtx4090-ddp-perrank-bs128.log`），DDP 测试日志为 `rtx4090-ddp-tests.log`。
+同机算子基准（batch=128 前向+反向，ms）例如：ResNet stem 0.535、layer1 2.227、layer2 0.567、layer3 0.441、layer4 0.641；MobileNetV2 depthwise 0.131/0.070/0.042、pointwise 0.525/0.327；ReLU 前向 0.022、反向 0.111，ReLU6 前向 0.022、反向 0.111，MaxPool 前向 0.019；完整 57 条算子记录（文件 61 行）随仓库 `example/cifar10/results/rtx4090-operators.csv` 保存，合成端到端与真实 CIFAR DDP 日志分别为 `example/cifar10/results/rtx4090-e2e-compute.csv`、`rtx4090-final-current.log`（最终 clean-shm 复测分节日志为 `rtx4090-cifar-ddp.log`、`rtx4090-ddp-perrank-bs128.log`），DDP 测试日志为 `rtx4090-ddp-tests.log`。
 
-### 2×RTX 4090 真实 CIFAR-10 DDP 复测
+### 2×RTX 4090 真实 CIFAR-10 DDP 复测（最终 clean-shm + HostAllReduce 版）
 
-使用完整 CIFAR-10 训练/测试 binary，FP32，padding=4 随机裁剪 + 水平翻转 + Normalize，SGD(lr=0.1, momentum=0.9, wd=5e-4) + cosine；`OMP_NUM_THREADS=1`，双卡通过 `infini_run --nproc_per_node=2` 启动两个进程，4 epochs 中跳过第 1 个 plan warmup epoch，统计 epochs 2–4 平均每 rank 吞吐。固定全局 batch 的口径下，单卡使用与双卡全局 batch 相同的 batch，双卡每 rank 使用一半，故两卡合计吞吐 = 每 rank 吞吐 × 2。
+使用完整 CIFAR-10 训练 binary，FP32，padding=4 随机裁剪 + 水平翻转 + Normalize，SGD(lr=0.1, momentum=0.9, wd=5e-4) + cosine；强扩展与弱扩展均使用 `OMP_NUM_THREADS=1`，双卡通过 `infini_run --nproc_per_node=2` 启动两个进程。
 
-| 模型 / 全局 batch | 运行 | 每 epoch 平均吞吐（epochs 2–4） | 相对单卡 | 每卡峰值显存 |
-|---|---|---:|---:|---:|
-| ResNet-18 / 256 | 单卡 bs=256 | 6,149.47 img/s | 1.00× | 3,331 MB |
-| ResNet-18 / 256 | 双卡 DDP，每卡 bs=128，1 MiB bucket | 4,236.13 img/s/rank = **8,472.27 img/s** 合计 | **1.38×** | 3,404 MB |
-| MobileNetV2 / 128 | 单卡 bs=128 | 10,377.60 img/s | 1.00× | 1,843 MB |
-| MobileNetV2 / 128 | 双卡 DDP，每卡 bs=64，1 MiB bucket | 6,722.07 img/s/rank = **13,444.13 img/s** 合计 | **1.30×** | 1,960 MB |
-| MobileNetV2 / 128 | 双卡 DDP，每卡 bs=64，25 MiB bucket | 6,498.37 img/s/rank = **12,996.73 img/s** 合计 | **1.25×** | 1,958 MB |
+最终代码在该机启用的分布式与训练路径（均保持对齐版逐元素算术顺序，未改变 48/48 CUDA 对齐与确定性 plan 策略）：
 
-2026-12-19 最终对齐代码（固定 heuristic 首 plan，`OMP_NUM_THREADS=1`）重跑后，2×4090 上 ResNet-18 固定全局 batch 强扩展为 **1.38×**、MobileNetV2 固定全局 batch=128 为 **1.30×**（1 MiB bucket 优于 25 MiB bucket 的 1.25×），均低于 1.5× 参考目标；该结果低于此前计时 plan 版本记录的 1.64×/1.28×（ResNet-18 因回退计时优化计算变慢，强扩展加速比随之下降；MobileNetV2 略升）。同一轮重跑中 `test_ddp_grad_sync` 与 `test_ddp_mobilenet_sync` 均实际通过（梯度误差 5.960e-08 / 1.118e-08，buffer broadcast 通过）。作为每卡 batch 相同的补充口径，本轮弱扩展结果见下表（均超过 1.5×）。MobileNetV2 双卡固定全局 batch 低于 1.5×，每步 64 样本过短、BN running-stat buffer 广播与梯度分桶通信/同步占比升高；尚未做逐项耗时分解，不将弱扩展结果外推到强扩展。
+- **2-rank 单机 CUDA HostAllReduce**：仅在 `world_size==2`、单机、`nproc_per_node==2`、`nthread_per_process==1`、FP32、Sum/Avg、单 tensor ≤64 MiB 且设置 `INFINI_RUN_ID` 时启用；由 `/dev/shm` 上两个 rank 的共享 arena、D2H/H2D copy stream、后台 worker/summer 线程按 bucket 重叠完成主机 AVX2/AVX512 精确归约；不满足条件时保留通用 NCCL 路径。两 rank 均完成映射与初始化握手后立即 `unlink` shm 名字，避免异常退出遗留 128 MiB arena；修复前多次中断运行遗留的 `infini_host_ar_*` 曾占满 2 GiB `/dev/shm`，导致 NCCL 报错与 DDP 明显变慢。本轮所有训练/测试运行后 `/dev/shm` 均回到 0 占用。
+- **DDP buffer 广播打包**：缓存所有 BN running statistics 的扁平布局，用单个 `PackBuffers/UnpackBuffers` kernel 打包，只发一次 NCCL broadcast，替代每个 buffer 一次 broadcast。
+- **融合多 tensor CUDA SGD**：单次 launch 最多更新 32 个参数 tensor，逐元素 arithmetic 与单 tensor kernel 一致。
+- **FP32 Linear bias**：`batch>1` 使用 cuBLASLt GEMM+bias epilogue，`batch==1` 保留预填 bias + GEMV 路径；普通卷积保持过滤确定性 engine 后的 heuristic 首计划。
 
-补充与赛题参考口径一致、也和同批其他参赛实现可比的**每卡相同 batch=128（全局 batch=256）弱扩展**复测（`OMP_NUM_THREADS=4`，4 epochs 跳过第 1 epoch，统计 epochs 2–4 平均；原始日志 `example/cifar10/results/rtx4090-ddp-perrank-bs128.log`）：
+测量协议：一次只运行一个单卡进程或一个双进程 DDP 进程组；运行前确认无残留 `cifar10`/`infini_run` 进程、GPU 空闲且 `/dev/shm` 空闲。每个点运行 2 epochs（epoch 1 用于 CUDA/cuDNN plan 与缓存预热，统计 epoch 2 的 step/吞吐/峰值显存）；固定全局 batch 强扩展做 3 组交替单卡/DDP 配对重复，每卡同 batch 弱扩展做 2 次重复。共享宿主机存在其他 CPU 负载，故采用交替配对减少漂移影响。完整原始日志：`example/cifar10/results/rtx4090-final-current.log`，逐项摘要：`example/cifar10/results/rtx4090-final-clean-shm.csv`。
 
-| 模型 | 单卡 bs=128 | 双卡 DDP（每卡 bs=128） | 弱扩展比 |
-|---|---:|---:|---:|
-| ResNet-18 | 4,567.67 img/s | 4,238.93 img/s/rank = **8,477.87 img/s** 合计 | **1.86×** |
-| MobileNetV2 | 10,408.60 img/s | 9,059.07 img/s/rank = **18,118.13 img/s** 合计 | **1.74×** |
+**固定全局 batch 强扩展**（单卡与双卡处理相同全局 batch，双卡每 rank 使用一半 batch；3 组交替配对）：
 
-2026-12-19 最终对齐代码重跑（`OMP_NUM_THREADS=4`，原始日志 `example/cifar10/results/rtx4090-ddp-perrank-bs128.log`）中，两种模型在标准每卡 batch 口径下均超过 1.5× 参考目标；固定全局 batch 强扩展口径下仍只有 1.30×/1.38×，两种扩展口径不同，不把弱扩展结果外推到强扩展。
+| 模型 / 全局 batch | 运行 | 3 次 step_ms | 中位 step_ms | 中位吞吐 | 相对单卡 | 每卡峰值显存 |
+|---|---|---:|---:|---:|---:|---:|
+| ResNet-18 / 256 | 单卡 bs=256 | 41.71 / 41.85 / 41.76 | 41.76 | 6,130.4 img/s | 1.00× | 3,331 MB |
+| ResNet-18 / 256 | 双卡 DDP，每卡 bs=128，1 MiB bucket | 23.83 / 23.88 / 23.85 | 23.85 | 5,366.6 img/s/rank = **10,733.2 img/s** 合计 | **1.75×** | 2,846 MB |
+| MobileNetV2 / 128 | 单卡 bs=128 | 11.73 / 11.76 / 11.72 | 11.73 | 10,914.9 img/s | 1.00× | 1,843 MB |
+| MobileNetV2 / 128 | 双卡 DDP，每卡 bs=64，1 MiB bucket | 7.99 / 7.81 / 7.91 | 7.91 | 8,090.2 img/s/rank = **16,180.4 img/s** 合计 | **1.48×** | 1,962 MB |
+
+ResNet-18 固定全局 batch=256 强扩展稳定为 **1.75×**（三组配对 1.75 / 1.75 / 1.75×），超过 ≥1.5× 参考线。MobileNetV2 固定全局 batch=128 强扩展中位 **1.48×**（三组配对 1.47 / 1.51 / 1.48×），处于 1.5× 边界但中位未达标，这里如实披露、不把弱扩展结果外推到强扩展；其每步每卡仅 64 样本，BN buffer 广播与梯度分桶同步/归约在短步长中占比仍较高。修复 `/dev/shm` 泄漏并启用 HostAllReduce/buffer 打包/融合 SGD 后，同机同口径较早前对齐版记录的 1.38×（ResNet-18）/1.30×（MobileNetV2）已明显提升，ResNet-18 达到 1.5× 以上；MobileNetV2 强扩展仍有约 0.1–0.2 ms/step 差距，列为后续继续优化项。
+
+**每卡相同 batch=128（全局 batch=256）弱扩展**（与赛题参考口径和其他参赛实现可比；`OMP_NUM_THREADS=1`）：
+
+| 模型 | 单卡 bs=128 | 双卡 DDP（每卡 bs=128） | 弱扩展比（两卡总吞吐 / 单卡） | 每卡峰值显存 |
+|---|---:|---:|---:|---:|
+| ResNet-18 | 22.92 / 22.99 ms，中位 22.95 ms / 5,576.6 img/s | 23.82 / 23.87 ms，中位 23.84 ms / 5,367.5 img/s/rank = **10,735.0 img/s** 合计 | **1.93×**（96.2% 弱扩展效率） | 2,191 / 2,846 MB |
+| MobileNetV2 | 11.73 ms / 10,914.9 img/s | 12.13 / 12.19 ms，中位 12.16 ms / 10,526.9 img/s/rank = **21,053.8 img/s** 合计 | **1.93×**（96.4% 弱扩展效率） | 1,843 / 2,442 MB |
+
+两种模型在标准每卡 batch=128 弱扩展口径下均达到 **1.9× 以上**（效率约 96%），训练 loss/accuracy 在各次重复间一致（例如 MobileNetV2 单卡 epoch2 loss/acc 1.4532/0.4700、DDP 每卡 bs128 1.3946/0.4929；ResNet-18 单卡 bs128 1.1360/0.5895、DDP 每卡 bs128 1.3519/0.5037；DDP 训练态 BN 使用各 rank 本地统计，因此 loss 与单卡不要求相同）。最终 `test_ddp_grad_sync` / `test_ddp_mobilenet_sync` 梯度误差分别为 1.490e-08 / 1.118e-08（阈值 1e-5 / 1e-4），buffer broadcast 检查通过。
 
 ### Nsight Compute 硬件计数器 profiling（RTX 3090）
 
@@ -311,7 +321,7 @@ RTX 3090 主机上通过 `sudo -n` 以管理员身份运行 Nsight Compute 2026.
 ## 尚缺的性能验收数据
 
 - CPU 两模型 CIFAR-10 20 epoch 精度均已完成；CPU 端到端 CIFAR 吞吐因与其他任务并发，不用于独占性能对比，独占结论以 compute-only 表为准。
-- MobileNetV2 DDP：2×RTX 4090 最终代码真实 CIFAR-10 标准每卡 batch=128 弱扩展 **1.74×**（ResNet-18 同口径 **1.86×**），全模型梯度同步（max_abs 1.118e-08）与 buffer broadcast 通过；固定全局 batch=128 强扩展为 **1.30×**（ResNet-18 强扩展 **1.38×**），短步长通信/buffer 广播占比高；历史 5090 并发记录约 1.503×。指定 5090 主机当前 SSH 不可达，最终代码的 5090 独占复测待机器恢复。
+- MobileNetV2 DDP：2×RTX 4090 最终代码真实 CIFAR-10 标准每卡 batch=128 弱扩展 **1.93×**（ResNet-18 同口径 **1.93×**），全模型梯度同步（max_abs 1.118e-08）与 buffer broadcast 通过；固定全局 batch 强扩展 **ResNet-18 1.75×** 达标，**MobileNetV2 1.48×** 处于 1.5× 边界并如实披露（三组配对 1.47–1.51×），不将弱扩展口径外推。HostAllReduce 已修复 `/dev/shm` 泄漏使运行后占用回到 0；指定 5090 主机当前 SSH 不可达，最终代码的 5090 独占复测待机器恢复。
 - Profiling：RTX 5090 已完成两模型 batch 32/128 的 32×32 算子级 event profiling、depthwise 历史前后对照；RTX 3090 上已通过 `sudo` 运行 Nsight Compute 采集 13 个代表算子的 SM/内存/occupancy/寄存器等硬件计数器并分析瓶颈（见本节表与 `example/cifar10/results/rtx3090-ncu-metrics.csv`）；RTX 4090 受限容器缺少 `CAP_SYS_ADMIN` 仍返回 `ERR_NVGPUCTRPERM`，需在授权/裸机环境复跑。
 - 算法候选：已用 A/B 实验比较确定性 heuristic、确定性 3×3 计时选择、1×1 计时选择与放宽非确定性/降精度 engine 的吞吐和 5-step 对齐误差，最终保留确定性 heuristic 首 plan；自写 im2col+GEMM / Winograd / implicit-GEMM 候选尚未落地。
 - FP16/BF16 两个模型均已完成 20 epoch 精度测量；独占设备吞吐仍需复测。

@@ -1,26 +1,22 @@
-# OMP_NUM_THREADS=4; 4 epochs, epochs 2-4 counted
-=== weak scaling ===
-== mob_single_bs128
-epoch 1/4 sampled_train_loss 0.0000 sampled_train_acc 0.0000 lr 0.100000 throughput 9961.1 img/s epoch_time 5.01s step_ms 12.85 eval_ms 0.0 peak_mem 1843 MB
-epoch 2/4 sampled_train_loss 0.0000 sampled_train_acc 0.0000 lr 0.085355 throughput 10437.5 img/s epoch_time 4.78s step_ms 12.26 eval_ms 0.0 peak_mem 1843 MB
-epoch 3/4 sampled_train_loss 0.0000 sampled_train_acc 0.0000 lr 0.050000 throughput 10416.1 img/s epoch_time 4.79s step_ms 12.29 eval_ms 0.0 peak_mem 1843 MB
-epoch 4/4 sampled_train_loss 0.8660 sampled_train_acc 0.6797 lr 0.014645 throughput 10372.2 img/s epoch_time 4.81s step_ms 12.34 eval_ms 0.0 peak_mem 1843 MB
-final step 1560 time 19.40s throughput 10292.8 img/s
-== mob_ddp_perrank128
-epoch 1/4 sampled_train_loss 0.0000 sampled_train_acc 0.0000 lr 0.100000 throughput 8261.7 img/s epoch_time 3.02s step_ms 15.49 eval_ms 0.0 peak_mem 2440 MB
-epoch 2/4 sampled_train_loss 0.0000 sampled_train_acc 0.0000 lr 0.085355 throughput 9082.6 img/s epoch_time 2.75s step_ms 14.09 eval_ms 0.0 peak_mem 2440 MB
-epoch 3/4 sampled_train_loss 0.0000 sampled_train_acc 0.0000 lr 0.050000 throughput 9080.5 img/s epoch_time 2.75s step_ms 14.10 eval_ms 0.0 peak_mem 2440 MB
-epoch 4/4 sampled_train_loss 0.9909 sampled_train_acc 0.6797 lr 0.014645 throughput 9014.1 img/s epoch_time 2.77s step_ms 14.20 eval_ms 0.0 peak_mem 2440 MB
-final step 780 time 11.29s throughput 8845.2 img/s
-== res_single_bs128
-epoch 1/4 sampled_train_loss 0.0000 sampled_train_acc 0.0000 lr 0.100000 throughput 4529.7 img/s epoch_time 11.02s step_ms 28.26 eval_ms 0.0 peak_mem 2751 MB
-epoch 2/4 sampled_train_loss 0.0000 sampled_train_acc 0.0000 lr 0.085355 throughput 4581.5 img/s epoch_time 10.90s step_ms 27.94 eval_ms 0.0 peak_mem 2751 MB
-epoch 3/4 sampled_train_loss 0.0000 sampled_train_acc 0.0000 lr 0.050000 throughput 4570.9 img/s epoch_time 10.92s step_ms 28.00 eval_ms 0.0 peak_mem 2751 MB
-epoch 4/4 sampled_train_loss 0.5816 sampled_train_acc 0.7734 lr 0.014645 throughput 4550.6 img/s epoch_time 10.97s step_ms 28.13 eval_ms 0.0 peak_mem 2751 MB
-final step 1560 time 43.81s throughput 4558.0 img/s
-== res_ddp_perrank128
-epoch 1/4 sampled_train_loss 0.0000 sampled_train_acc 0.0000 lr 0.100000 throughput 4104.0 img/s epoch_time 6.08s step_ms 31.19 eval_ms 0.0 peak_mem 3404 MB
-epoch 2/4 sampled_train_loss 0.0000 sampled_train_acc 0.0000 lr 0.085355 throughput 4263.3 img/s epoch_time 5.85s step_ms 30.02 eval_ms 0.0 peak_mem 3404 MB
-epoch 3/4 sampled_train_loss 0.0000 sampled_train_acc 0.0000 lr 0.050000 throughput 4253.1 img/s epoch_time 5.87s step_ms 30.10 eval_ms 0.0 peak_mem 3404 MB
-epoch 4/4 sampled_train_loss 0.8027 sampled_train_acc 0.7422 lr 0.014645 throughput 4200.4 img/s epoch_time 5.94s step_ms 30.47 eval_ms 0.0 peak_mem 3404 MB
-final step 780 time 23.75s throughput 4204.1 img/s
+# 2x RTX 4090, NVIDIA driver 570.124.06, CUDA 12.8.93, cuDNN 9.8.0.87, NCCL 2.25.1
+# InfiniTrain Release build (2026-12-19 final aligned code + HostAllReduce + broadcast pack + fused SGD); USE_CUDA=ON USE_CUDNN=ON USE_NCCL=ON
+# OMP_NUM_THREADS=1; one process group at a time; /dev/shm clean before and 0 after each run (HostAllReduce unlinks shm arena)
+# 2 epochs/run, epoch 2 counted; per-rank bs128 weak scaling repeats
+=== WEAK SCALING--- mob_d128_r1 rc=0 epoch 2/2 sampled_train_loss 1.3946 sampled_train_acc 0.4929 lr 0.050000 throughput 10550.4 img/s epoch_time 2.37s step_ms 12.13 eval_ms 0.0 peak_mem 2442 MB
+    epoch 1/2 sampled_train_loss 1.9031 sampled_train_acc 0.3248 lr 0.100000 throughput 9091.2 img/s epoch_time 2.75s step_ms 14.08 eval_ms 0.0 peak_mem 2442 MB
+    epoch 2/2 sampled_train_loss 1.3946 sampled_train_acc 0.4929 lr 0.050000 throughput 10550.4 img/s epoch_time 2.37s step_ms 12.13 eval_ms 0.0 peak_mem 2442 MB
+--- res_s128_r1 rc=0 epoch 2/2 sampled_train_loss 1.1360 sampled_train_acc 0.5895 lr 0.050000 throughput 5584.5 img/s epoch_time 8.94s step_ms 22.92 eval_ms 0.0 peak_mem 2191 MB
+    epoch 1/2 sampled_train_loss 1.6946 sampled_train_acc 0.3676 lr 0.100000 throughput 5446.4 img/s epoch_time 9.17s step_ms 23.50 eval_ms 0.0 peak_mem 2191 MB
+    epoch 2/2 sampled_train_loss 1.1360 sampled_train_acc 0.5895 lr 0.050000 throughput 5584.5 img/s epoch_time 8.94s step_ms 22.92 eval_ms 0.0 peak_mem 2191 MB
+--- res_d128w_r1 rc=0 epoch 2/2 sampled_train_loss 1.3519 sampled_train_acc 0.5037 lr 0.050000 throughput 5372.9 img/s epoch_time 4.65s step_ms 23.82 eval_ms 0.0 peak_mem 2846 MB
+    epoch 1/2 sampled_train_loss 1.7883 sampled_train_acc 0.3237 lr 0.100000 throughput 4923.4 img/s epoch_time 5.07s step_ms 26.00 eval_ms 0.0 peak_mem 2846 MB
+    epoch 2/2 sampled_train_loss 1.3519 sampled_train_acc 0.5037 lr 0.050000 throughput 5372.9 img/s epoch_time 4.65s step_ms 23.82 eval_ms 0.0 peak_mem 2846 MB
+--- mob_d128_r2 rc=0 epoch 2/2 sampled_train_loss 1.3946 sampled_train_acc 0.4929 lr 0.050000 throughput 10503.4 img/s epoch_time 2.38s step_ms 12.19 eval_ms 0.0 peak_mem 2442 MB
+    epoch 1/2 sampled_train_loss 1.9031 sampled_train_acc 0.3248 lr 0.100000 throughput 9059.2 img/s epoch_time 2.76s step_ms 14.13 eval_ms 0.0 peak_mem 2442 MB
+    epoch 2/2 sampled_train_loss 1.3946 sampled_train_acc 0.4929 lr 0.050000 throughput 10503.4 img/s epoch_time 2.38s step_ms 12.19 eval_ms 0.0 peak_mem 2442 MB
+--- res_s128_r2 rc=0 epoch 2/2 sampled_train_loss 1.1360 sampled_train_acc 0.5895 lr 0.050000 throughput 5568.7 img/s epoch_time 8.96s step_ms 22.99 eval_ms 0.0 peak_mem 2191 MB
+    epoch 1/2 sampled_train_loss 1.6946 sampled_train_acc 0.3676 lr 0.100000 throughput 5440.3 img/s epoch_time 9.18s step_ms 23.53 eval_ms 0.0 peak_mem 2191 MB
+    epoch 2/2 sampled_train_loss 1.1360 sampled_train_acc 0.5895 lr 0.050000 throughput 5568.7 img/s epoch_time 8.96s step_ms 22.99 eval_ms 0.0 peak_mem 2191 MB
+--- res_d128w_r2 rc=0 epoch 2/2 sampled_train_loss 1.3519 sampled_train_acc 0.5037 lr 0.050000 throughput 5362.1 img/s epoch_time 4.65s step_ms 23.87 eval_ms 0.0 peak_mem 2846 MB
+    epoch 1/2 sampled_train_loss 1.7883 sampled_train_acc 0.3237 lr 0.100000 throughput 4986.1 img/s epoch_time 5.01s step_ms 25.67 eval_ms 0.0 peak_mem 2846 MB
+    epoch 2/2 sampled_train_loss 1.3519 sampled_train_acc 0.5037 lr 0.050000 throughput 5362.1 img/s epoch_time 4.65s step_ms 23.87 eval_ms 0.0 peak_mem 2846 MB

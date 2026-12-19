@@ -22,6 +22,7 @@
 #include <memory>
 #include <mutex>
 #include <tuple>
+#include <unordered_map>
 #include <vector>
 
 #ifdef USE_CUDNN
@@ -609,6 +610,24 @@ cudaStream_t CurrentStream(const Device &device) {
 }
 
 #ifdef USE_CUDNN
+struct BnDescKey {
+  int64_t n = 0;
+  int64_t c = 0;
+  int64_t h = 0;
+  int64_t w = 0;
+  bool operator==(const BnDescKey &) const = default;
+};
+
+struct BnDescKeyHash {
+  size_t operator()(const BnDescKey &key) const {
+    uint64_t h = static_cast<uint64_t>(key.n);
+    for (int64_t v : {key.c, key.h, key.w}) {
+      h = (h ^ static_cast<uint64_t>(v)) * 0x9E3779B97F4A7C15ULL;
+    }
+    return static_cast<size_t>(h ^ (h >> 32));
+  }
+};
+
 struct BnTensorDescs {
   cudnnTensorDescriptor_t data = nullptr;
   cudnnTensorDescriptor_t bn = nullptr;
@@ -628,6 +647,19 @@ struct BnTensorDescs {
   BnTensorDescs(const BnTensorDescs &) = delete;
   BnTensorDescs &operator=(const BnTensorDescs &) = delete;
 };
+
+const BnTensorDescs &GetBnTensorDescs(int64_t n, int64_t c, int64_t h,
+                                      int64_t w) {
+  thread_local std::unordered_map<BnDescKey, std::unique_ptr<BnTensorDescs>,
+                                  BnDescKeyHash>
+      cache;
+  const BnDescKey key{n, c, h, w};
+  auto it = cache.find(key);
+  if (it == cache.end()) {
+    it = cache.emplace(key, std::make_unique<BnTensorDescs>(n, c, h, w)).first;
+  }
+  return *it->second;
+}
 #endif
 }  // namespace batchnorm
 
@@ -660,7 +692,8 @@ BatchNormForward(const std::shared_ptr<Tensor> &input,
 #ifdef USE_CUDNN
   if (dtype == DataType::kFLOAT32 && shape.layout == Layout::kNCHW &&
       training) {
-    BnTensorDescs descs(shape.n, shape.c, shape.h, shape.w);
+    const BnTensorDescs &descs =
+        GetBnTensorDescs(shape.n, shape.c, shape.h, shape.w);
     std::lock_guard<std::mutex> lock(CudnnHandleMutex(device.index()));
     auto &handle = GetCudnnHandle(device.index());
     CUDNN_CHECK(cudnnSetStream(handle, stream));
@@ -795,7 +828,8 @@ BatchNormBackward(const std::shared_ptr<Tensor> &input,
 #ifdef USE_CUDNN
   if (dtype == DataType::kFLOAT32 && shape.layout == Layout::kNCHW &&
       training) {
-    BnTensorDescs descs(shape.n, shape.c, shape.h, shape.w);
+    const BnTensorDescs &descs =
+        GetBnTensorDescs(shape.n, shape.c, shape.h, shape.w);
     std::lock_guard<std::mutex> lock(CudnnHandleMutex(device.index()));
     auto &handle = GetCudnnHandle(device.index());
     CUDNN_CHECK(cudnnSetStream(handle, stream));

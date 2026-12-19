@@ -8,10 +8,10 @@
 // depthwise low-precision calls use FP32 accumulation and cast back.
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <mutex>
-#include <sstream>
 #include <string>
 #include <type_traits>
 #include <unordered_map>
@@ -127,16 +127,47 @@ ConvGeom MakeGeom(const std::vector<int64_t> &input_dims,
 
 enum class ConvKind { kForward, kBackwardData, kBackwardFilter };
 
-std::string PlanKey(ConvKind kind, const ConvGeom &g, int device_index,
-                    DataType dtype) {
-  std::ostringstream ss;
-  ss << static_cast<int>(kind) << '_' << device_index << '_'
-     << static_cast<int>(dtype);
-  for (int64_t v : {g.n, g.c, g.h, g.w, g.k, g.r, g.s, g.oh, g.ow, g.stride,
-                    g.padding, g.dilation, g.groups}) {
-    ss << '_' << v;
+struct ConvPlanKey {
+  ConvKind kind = ConvKind::kForward;
+  int device_index = 0;
+  DataType dtype = DataType::kFLOAT32;
+  int64_t n = 0;
+  int64_t c = 0;
+  int64_t h = 0;
+  int64_t w = 0;
+  int64_t k = 0;
+  int64_t r = 0;
+  int64_t s = 0;
+  int64_t oh = 0;
+  int64_t ow = 0;
+  int64_t stride = 0;
+  int64_t padding = 0;
+  int64_t dilation = 0;
+  int64_t groups = 0;
+
+  bool operator==(const ConvPlanKey &) const = default;
+};
+
+struct ConvPlanKeyHash {
+  size_t operator()(const ConvPlanKey &key) const {
+    uint64_t h = static_cast<uint64_t>(static_cast<int>(key.kind));
+    h = h * 0x9E3779B97F4A7C15ULL + static_cast<uint64_t>(key.device_index);
+    h = h * 0x9E3779B97F4A7C15ULL +
+        static_cast<uint64_t>(static_cast<int>(key.dtype));
+    for (int64_t v :
+         {key.n, key.c, key.h, key.w, key.k, key.r, key.s, key.oh, key.ow,
+          key.stride, key.padding, key.dilation, key.groups}) {
+      h = (h ^ static_cast<uint64_t>(v)) * 0x9E3779B97F4A7C15ULL;
+    }
+    return static_cast<size_t>(h ^ (h >> 32));
   }
-  return ss.str();
+};
+
+ConvPlanKey MakePlanKey(ConvKind kind, const ConvGeom &g, int device_index,
+                        DataType dtype) {
+  return ConvPlanKey{kind,     device_index, dtype,      g.n,     g.c,  g.h,
+                     g.w,      g.k,          g.r,        g.s,     g.oh, g.ow,
+                     g.stride, g.padding,    g.dilation, g.groups};
 }
 
 struct ConvPlan {
@@ -285,9 +316,9 @@ std::vector<ConvPlan> BuildPlans(ConvKind kind, const ConvGeom &g,
 
 ConvPlan GetPlan(ConvKind kind, const ConvGeom &g, int device_index,
                  cudnnHandle_t handle, DataType dtype) {
-  const std::string key = PlanKey(kind, g, device_index, dtype);
+  const ConvPlanKey key = MakePlanKey(kind, g, device_index, dtype);
   static std::mutex mutex;
-  static std::unordered_map<std::string, ConvPlan> cache;
+  static std::unordered_map<ConvPlanKey, ConvPlan, ConvPlanKeyHash> cache;
   {
     std::lock_guard<std::mutex> lock(mutex);
     auto it = cache.find(key);
@@ -302,7 +333,32 @@ ConvPlan GetPlan(ConvKind kind, const ConvGeom &g, int device_index,
   // batch>=32 / 64x64 configurations selected plans whose small gradient
   // differences were amplified past the 5-step loss threshold (and the choice
   // could depend on transient GPU load).
+  //
+  // Backward-filter exceptions for dense 3x3 convolutions, chosen by static
+  // plan tags (never runtime timing, so selection cannot drift with GPU load):
+  //  * When the heuristic ranks the huge-workspace FFT engine (`eng18`) first
+  //    at small batch, prefer the deterministic direct GEMM engine (`eng1`,
+  //    tile knob 6), which is several times faster with the same FP32 result
+  //    up to reduction order.
+  //  * For the same `eng1` engine, prefer tile knob 6 over knob 3; cuDNN knobs
+  //    are performance-only and do not change the computed function.
+  // Pointwise (1x1) plans stay on cuDNN's first deterministic heuristic plan
+  // to keep MobileNetV2's multi-step numerical behavior unchanged.
   ConvPlan best = plans.front();
+  if (kind == ConvKind::kBackwardFilter && g.r == 3 && g.s == 3 &&
+      g.groups == 1) {
+    const std::string &first_tag = plans.front().plan->getTag();
+    const bool first_is_fft = first_tag.rfind("eng18_", 0) == 0;
+    const bool first_is_eng1_k3 = first_tag.rfind("eng1_k2=3", 0) == 0;
+    if (first_is_fft || first_is_eng1_k3) {
+      for (const auto &candidate : plans) {
+        if (candidate.plan->getTag().rfind("eng1_k2=6", 0) == 0) {
+          best = candidate;
+          break;
+        }
+      }
+    }
+  }
   std::lock_guard<std::mutex> lock(mutex);
   cache[key] = best;
   return best;
@@ -618,6 +674,91 @@ __global__ void DepthwiseWeightGradKernel(
   }
 }
 
+// Multi-tap 3x3 depthwise weight-gradient kernel for 32x32 vision feature
+// maps. Every tap keeps exactly the original warp-per-batch, lane-strided
+// reduction order so the result stays bitwise aligned with PyTorch, while one
+// block handles TPB taps of one channel. This avoids launching up to C*9 tiny
+// blocks for the 1x1/2x2 feature maps late in MobileNetV2, where block launch
+// and redundant input reads dominated the gradient cost.
+template <int TPB>
+__global__ void DepthwiseWeightGrad3x3MultiTapKernel(
+    const float *__restrict__ grad_output, const float *__restrict__ input,
+    float *__restrict__ grad_weight, int batch, int H, int W, int OH, int OW,
+    int C, int sh, int sw, int ph, int pw) {
+  constexpr int kGroups = 9 / TPB;
+  const int bidx = blockIdx.x;
+  const int channel = bidx / kGroups;
+  const int tap_base = (bidx - channel * kGroups) * TPB;
+  const int lane = threadIdx.x & (kDepthwiseWarpSize - 1);
+  const int warp = threadIdx.x / kDepthwiseWarpSize;
+  const int nwarps = blockDim.x / kDepthwiseWarpSize;
+  const int spatial = OH * OW;
+  const int ow_shift = __ffs(OW) - 1;
+  const int col = lane & (OW - 1);
+  const int row_start = lane >> ow_shift;
+  const int row_step = kDepthwiseWarpSize >> ow_shift;
+
+  float grad[TPB];
+#pragma unroll
+  for (int t = 0; t < TPB; ++t) {
+    grad[t] = 0.0f;
+  }
+
+  int iw[TPB];
+#pragma unroll
+  for (int t = 0; t < TPB; ++t) {
+    const int tap = tap_base + t;
+    const int kw = tap % 3;
+    iw[t] = col * sw + kw - pw;
+  }
+
+  for (int n = warp; n < batch; n += nwarps) {
+    const float *dy =
+        grad_output + (static_cast<int64_t>(n) * C + channel) * spatial;
+    const float *x = input + (static_cast<int64_t>(n) * C + channel) * H * W;
+    for (int go_h = row_start; go_h < OH; go_h += row_step) {
+      const int idx = go_h * OW + col;
+      const float dyv = dy[idx];
+#pragma unroll
+      for (int t = 0; t < TPB; ++t) {
+        if (iw[t] < 0 || iw[t] >= W) {
+          continue;
+        }
+        const int tap = tap_base + t;
+        const int kh = tap / 3;
+        const int ih = go_h * sh + kh - ph;
+        if (ih >= 0 && ih < H) {
+          grad[t] += x[ih * W + iw[t]] * dyv;
+        }
+      }
+    }
+  }
+
+  __shared__ float shared[TPB][8];
+#pragma unroll
+  for (int t = 0; t < TPB; ++t) {
+    for (int offset = kDepthwiseWarpSize / 2; offset > 0; offset >>= 1) {
+      grad[t] += __shfl_down_sync(0xffffffffu, grad[t], offset);
+    }
+    if (lane == 0) {
+      shared[t][warp] = grad[t];
+    }
+  }
+  __syncthreads();
+  if (warp == 0) {
+#pragma unroll
+    for (int t = 0; t < TPB; ++t) {
+      float total = lane < nwarps ? shared[t][lane] : 0.0f;
+      for (int offset = kDepthwiseWarpSize / 2; offset > 0; offset >>= 1) {
+        total += __shfl_down_sync(0xffffffffu, total, offset);
+      }
+      if (lane == 0) {
+        grad_weight[channel * 9 + tap_base + t] = total;
+      }
+    }
+  }
+}
+
 std::shared_ptr<Tensor> DepthwiseForward(const std::shared_ptr<Tensor> &input,
                                          const std::shared_ptr<Tensor> &weight,
                                          const std::shared_ptr<Tensor> &bias,
@@ -747,6 +888,34 @@ std::shared_ptr<Tensor> DepthwiseBackwardWeight(
       input->GetDevice());
   const int threads = static_cast<int>(
       std::min<int64_t>(static_cast<int64_t>(g.n) * kDepthwiseWarpSize, 256));
+  const bool use_multi_tap =
+      g.r == 3 && g.s == 3 && g.dilation == 1 && g.ow <= kDepthwiseWarpSize &&
+      (g.ow & (g.ow - 1)) == 0 && (threads & (kDepthwiseWarpSize - 1)) == 0;
+  if (use_multi_tap) {
+    const int channels = static_cast<int>(g.k);
+    const int tpb = channels >= 256 ? 9 : (channels >= 64 ? 3 : 1);
+    const int groups = 9 / tpb;
+    const int blocks = channels * groups;
+    const auto launch = [&](auto tpb_ic) {
+      constexpr int TPB = decltype(tpb_ic)::value;
+      DepthwiseWeightGrad3x3MultiTapKernel<TPB><<<blocks, threads, 0, stream>>>(
+          static_cast<const float *>(grad_output->DataPtr()),
+          static_cast<const float *>(input->DataPtr()),
+          static_cast<float *>(grad_weight->DataPtr()), static_cast<int>(g.n),
+          static_cast<int>(g.h), static_cast<int>(g.w), static_cast<int>(g.oh),
+          static_cast<int>(g.ow), channels, static_cast<int>(g.stride),
+          static_cast<int>(g.stride), static_cast<int>(g.padding),
+          static_cast<int>(g.padding));
+    };
+    if (tpb == 9) {
+      launch(std::integral_constant<int, 9>{});
+    } else if (tpb == 3) {
+      launch(std::integral_constant<int, 3>{});
+    } else {
+      launch(std::integral_constant<int, 1>{});
+    }
+    return grad_weight;
+  }
   const int blocks = static_cast<int>(g.k * g.r * g.s);
   DepthwiseWeightGradKernel<<<blocks, threads, 0, stream>>>(
       static_cast<const float *>(grad_output->DataPtr()),

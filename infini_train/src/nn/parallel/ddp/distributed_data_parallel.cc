@@ -1,8 +1,10 @@
 #include "infini_train/include/nn/parallel/ddp/distributed_data_parallel.h"
 
 #include <stddef.h>
+#include <stdint.h>
 
 #include <algorithm>
+#include <cstring>
 #include <map>
 #include <memory>
 #include <ostream>
@@ -14,6 +16,7 @@
 #include "glog/logging.h"
 
 #include "infini_train/include/autograd/function_hook.h"
+#include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
@@ -381,16 +384,93 @@ void DistributedDataParallel::BroadcastBuffers() {
   if (!ddp_config_.broadcast_buffers || dense_dp_pg_ == nullptr) {
     return;
   }
-  const auto buffers = modules_.at(kModuleName)->Buffers();
-  if (buffers.empty()) {
+  // Module buffers (BatchNorm running statistics) are fixed after DDP wraps
+  // the module, so cache their flattened layout instead of walking the module
+  // tree on every forward.
+  if (!broadcast_pack_.flat) {
+    const auto buffers = modules_.at(kModuleName)->Buffers();
+    if (buffers.empty()) {
+      return;
+    }
+    const Device device = buffers.front()->GetDevice();
+    broadcast_pack_.buffers = buffers;
+    broadcast_pack_.offsets.clear();
+    broadcast_pack_.offsets.reserve(buffers.size());
+    size_t total_bytes = 0;
+    for (const auto &buffer : buffers) {
+      CHECK_NOTNULL(buffer);
+      CHECK_EQ(device, buffer->GetDevice());
+      broadcast_pack_.offsets.push_back(static_cast<int64_t>(total_bytes));
+      total_bytes += buffer->SizeInBytes();
+    }
+    broadcast_pack_.num_buffers =
+        static_cast<int64_t>(broadcast_pack_.buffers.size());
+    broadcast_pack_.total_bytes = total_bytes;
+    broadcast_pack_.flat = std::make_shared<Tensor>(
+        std::vector<int64_t>{static_cast<int64_t>(total_bytes)},
+        DataType::kUINT8, device);
+    if (device.type() == Device::DeviceType::kCUDA) {
+      // Device-side descriptor table consumed by PackBuffers/UnpackBuffers:
+      // [buffer_device_ptr, byte_offset_in_flat, byte_count] per buffer.
+      std::vector<int64_t> meta_host(
+          static_cast<size_t>(broadcast_pack_.num_buffers) * 3);
+      for (size_t i = 0; i < buffers.size(); ++i) {
+        meta_host[i * 3 + 0] = static_cast<int64_t>(
+            reinterpret_cast<uintptr_t>(buffers[i]->DataPtr()));
+        meta_host[i * 3 + 1] = broadcast_pack_.offsets[i];
+        meta_host[i * 3 + 2] = static_cast<int64_t>(buffers[i]->SizeInBytes());
+      }
+      auto meta_cpu = std::make_shared<Tensor>(
+          std::vector<int64_t>{static_cast<int64_t>(meta_host.size())},
+          DataType::kINT64, Device());
+      std::memcpy(meta_cpu->DataPtr(), meta_host.data(),
+                  meta_host.size() * sizeof(int64_t));
+      broadcast_pack_.meta = std::make_shared<Tensor>(meta_cpu->To(device));
+    }
+  }
+  if (broadcast_pack_.buffers.empty()) {
     return;
   }
-  // All buffers must be on the same device; validate at construction. Broadcast
-  // in place from group rank 0 so every data-parallel replica starts the
-  // forward with identical BatchNorm running statistics.
-  dense_dp_pg_->Broadcast(buffers, /*root_rank_in_group=*/0);
+  const Device device = broadcast_pack_.flat->GetDevice();
+  // Pack all small module buffers into one contiguous byte tensor and issue a
+  // single broadcast. One NCCL broadcast per BatchNorm running statistic
+  // (100+ per forward) dominated short-step DDP latency on 2x4090, where the
+  // GPUs communicate through host SHM.
+  core::DeviceGuard guard(device);
+  auto *runtime_impl = core::GetDeviceGuardImpl(device.type());
+  auto *stream = runtime_impl->GetStream(device);
+  const int group_rank = dense_dp_pg_->GetGroupRank(device.Rank().GlobalRank());
+  if (device.type() == Device::DeviceType::kCUDA) {
+    auto copy_kernel = Dispatcher::Instance().GetKernel(
+        {device.type(), group_rank == 0 ? "PackBuffers" : "UnpackBuffers"});
+    if (group_rank == 0) {
+      copy_kernel.Call<void>(broadcast_pack_.flat, broadcast_pack_.meta);
+    }
+    dense_dp_pg_->Broadcast({broadcast_pack_.flat}, /*root_rank_in_group=*/0);
+    if (group_rank != 0) {
+      copy_kernel.Call<void>(broadcast_pack_.flat, broadcast_pack_.meta);
+    }
+    return;
+  }
+  char *flat_ptr = static_cast<char *>(broadcast_pack_.flat->DataPtr());
+  if (group_rank == 0) {
+    for (size_t i = 0; i < broadcast_pack_.buffers.size(); ++i) {
+      runtime_impl->MemcpyAsync(flat_ptr + broadcast_pack_.offsets[i],
+                                broadcast_pack_.buffers[i]->DataPtr(),
+                                broadcast_pack_.buffers[i]->SizeInBytes(),
+                                core::MemcpyKind::kD2D, stream);
+    }
+  }
+  dense_dp_pg_->Broadcast({broadcast_pack_.flat}, /*root_rank_in_group=*/0);
+  if (group_rank != 0) {
+    for (size_t i = 0; i < broadcast_pack_.buffers.size(); ++i) {
+      runtime_impl->MemcpyAsync(broadcast_pack_.buffers[i]->DataPtr(),
+                                flat_ptr + broadcast_pack_.offsets[i],
+                                broadcast_pack_.buffers[i]->SizeInBytes(),
+                                core::MemcpyKind::kD2D, stream);
+    }
+  }
 }
-
 void DistributedDataParallel::FinishGradSync() {
   if (!is_last_microbatch_->load(std::memory_order_relaxed)) {
     return;

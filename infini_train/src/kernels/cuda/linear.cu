@@ -3,6 +3,7 @@
 #include <memory>
 #include <mutex>
 #include <numeric>
+#include <unordered_map>
 #include <vector>
 
 #include <cub/block/block_reduce.cuh>
@@ -37,6 +38,55 @@ namespace {
 // FP32 GEMM + bias epilogue via cuBLASLt, matching PyTorch's CUDA addmm path.
 // The plain cublasGemmEx beta=1/pre-filled bias path rounds differently for
 // larger batch shapes; cuBLASLt fuses the bias into the epilogue like PyTorch.
+struct LtKey {
+  int device = 0;
+  int trans_a = 0;
+  int m = 0;
+  int n = 0;
+  int k = 0;
+  int lda = 0;
+  int ldb = 0;
+  int ldc = 0;
+  bool operator==(const LtKey &) const = default;
+};
+
+struct LtKeyHash {
+  size_t operator()(const LtKey &key) const {
+    uint64_t h = static_cast<uint64_t>(key.device);
+    for (int v :
+         {key.trans_a, key.m, key.n, key.k, key.lda, key.ldb, key.ldc}) {
+      h = (h ^ static_cast<uint64_t>(v)) * 0x9E3779B97F4A7C15ULL;
+    }
+    return static_cast<size_t>(h ^ (h >> 32));
+  }
+};
+
+struct LtPlan {
+  cublasLtMatrixLayout_t layout_a = nullptr;
+  cublasLtMatrixLayout_t layout_b = nullptr;
+  cublasLtMatrixLayout_t layout_c = nullptr;
+  cublasLtMatmulDesc_t op_desc = nullptr;
+  cublasLtMatmulPreference_t pref = nullptr;
+  cublasLtMatmulHeuristicResult_t result{};
+  ~LtPlan() {
+    if (pref != nullptr) {
+      cublasLtMatmulPreferenceDestroy(pref);
+    }
+    if (op_desc != nullptr) {
+      cublasLtMatmulDescDestroy(op_desc);
+    }
+    if (layout_c != nullptr) {
+      cublasLtMatrixLayoutDestroy(layout_c);
+    }
+    if (layout_b != nullptr) {
+      cublasLtMatrixLayoutDestroy(layout_b);
+    }
+    if (layout_a != nullptr) {
+      cublasLtMatrixLayoutDestroy(layout_a);
+    }
+  }
+};
+
 void GemmAndBiasLt(const Device &device, GemmTranspose trans_a, int m, int n,
                    int k, const void *A, int lda, const void *B, int ldb,
                    const void *bias, void *C, int ldc, cudaStream_t stream) {
@@ -61,48 +111,54 @@ void GemmAndBiasLt(const Device &device, GemmTranspose trans_a, int m, int n,
   const cublasOperation_t op_a =
       trans_a == GemmTranspose::kTranspose ? CUBLAS_OP_T : CUBLAS_OP_N;
   const cublasOperation_t op_b = CUBLAS_OP_N;
-  cublasLtMatrixLayout_t layout_a = nullptr;
-  cublasLtMatrixLayout_t layout_b = nullptr;
-  cublasLtMatrixLayout_t layout_c = nullptr;
-  CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&layout_a, CUDA_R_32F,
-                                          op_a == CUBLAS_OP_N ? m : k,
-                                          op_a == CUBLAS_OP_N ? k : m, lda));
-  CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&layout_b, CUDA_R_32F, k, n, ldb));
-  CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&layout_c, CUDA_R_32F, m, n, ldc));
-  cublasLtMatmulDesc_t op_desc = nullptr;
-  CUBLAS_CHECK(
-      cublasLtMatmulDescCreate(&op_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F));
+  const LtKey key{
+      device.index(), static_cast<int>(trans_a), m, n, k, lda, ldb, ldc};
+  thread_local std::unordered_map<LtKey, std::unique_ptr<LtPlan>, LtKeyHash>
+      plans;
+  auto it = plans.find(key);
+  LtPlan *plan = nullptr;
+  if (it == plans.end()) {
+    auto created = std::make_unique<LtPlan>();
+    CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&created->layout_a, CUDA_R_32F,
+                                            op_a == CUBLAS_OP_N ? m : k,
+                                            op_a == CUBLAS_OP_N ? k : m, lda));
+    CUBLAS_CHECK(
+        cublasLtMatrixLayoutCreate(&created->layout_b, CUDA_R_32F, k, n, ldb));
+    CUBLAS_CHECK(
+        cublasLtMatrixLayoutCreate(&created->layout_c, CUDA_R_32F, m, n, ldc));
+    CUBLAS_CHECK(cublasLtMatmulDescCreate(&created->op_desc, CUBLAS_COMPUTE_32F,
+                                          CUDA_R_32F));
+    CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(
+        created->op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &op_a, sizeof(op_a)));
+    CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(
+        created->op_desc, CUBLASLT_MATMUL_DESC_TRANSB, &op_b, sizeof(op_b)));
+    const cublasLtEpilogue_t epilogue = CUBLASLT_EPILOGUE_BIAS;
+    CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(created->op_desc,
+                                                CUBLASLT_MATMUL_DESC_EPILOGUE,
+                                                &epilogue, sizeof(epilogue)));
+    CUBLAS_CHECK(cublasLtMatmulPreferenceCreate(&created->pref));
+    CUBLAS_CHECK(cublasLtMatmulPreferenceSetAttribute(
+        created->pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+        &kWorkspaceBytes, sizeof(kWorkspaceBytes)));
+    int found = 0;
+    CUBLAS_CHECK(cublasLtMatmulAlgoGetHeuristic(
+        lt, created->op_desc, created->layout_a, created->layout_b,
+        created->layout_c, created->layout_c, created->pref, 1,
+        &created->result, &found));
+    CHECK_GT(found, 0) << "cuBLASLt found no GEMM+bias algorithm";
+    plan = created.get();
+    plans.emplace(key, std::move(created));
+  } else {
+    plan = it->second.get();
+  }
   CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(
-      op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &op_a, sizeof(op_a)));
-  CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(
-      op_desc, CUBLASLT_MATMUL_DESC_TRANSB, &op_b, sizeof(op_b)));
-  const cublasLtEpilogue_t epilogue = CUBLASLT_EPILOGUE_BIAS;
-  CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(
-      op_desc, CUBLASLT_MATMUL_DESC_EPILOGUE, &epilogue, sizeof(epilogue)));
-  CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(
-      op_desc, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias, sizeof(bias)));
-
-  cublasLtMatmulPreference_t pref = nullptr;
-  CUBLAS_CHECK(cublasLtMatmulPreferenceCreate(&pref));
-  CUBLAS_CHECK(cublasLtMatmulPreferenceSetAttribute(
-      pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &kWorkspaceBytes,
-      sizeof(kWorkspaceBytes)));
-  cublasLtMatmulHeuristicResult_t result{};
-  int found = 0;
-  CUBLAS_CHECK(cublasLtMatmulAlgoGetHeuristic(lt, op_desc, layout_a, layout_b,
-                                              layout_c, layout_c, pref, 1,
-                                              &result, &found));
-  CHECK_GT(found, 0) << "cuBLASLt found no GEMM+bias algorithm";
+      plan->op_desc, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias, sizeof(bias)));
   const float alpha = 1.0f;
   const float beta = 0.0f;
-  CUBLAS_CHECK(cublasLtMatmul(lt, op_desc, &alpha, A, layout_a, B, layout_b,
-                              &beta, C, layout_c, C, layout_c, &result.algo,
-                              workspace, kWorkspaceBytes, stream));
-  CUBLAS_CHECK(cublasLtMatmulPreferenceDestroy(pref));
-  CUBLAS_CHECK(cublasLtMatmulDescDestroy(op_desc));
-  CUBLAS_CHECK(cublasLtMatrixLayoutDestroy(layout_c));
-  CUBLAS_CHECK(cublasLtMatrixLayoutDestroy(layout_b));
-  CUBLAS_CHECK(cublasLtMatrixLayoutDestroy(layout_a));
+  CUBLAS_CHECK(cublasLtMatmul(lt, plan->op_desc, &alpha, A, plan->layout_a, B,
+                              plan->layout_b, &beta, C, plan->layout_c, C,
+                              plan->layout_c, &plan->result.algo, workspace,
+                              kWorkspaceBytes, stream));
 }
 }  // namespace
 

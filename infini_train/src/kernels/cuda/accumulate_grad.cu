@@ -5,6 +5,7 @@
 #include <type_traits>
 
 #include "infini_train/include/common/cuda/kernel_helper.cuh"
+#include "infini_train/include/common/sgd_update.h"
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
@@ -227,6 +228,119 @@ void SgdUpdate(const std::shared_ptr<Tensor> &grad,
       "CUDA SgdUpdate");
 }
 
+// Multi-tensor FP32 SGD update. Each block updates a contiguous vec4 chunk of
+// one parameter; per-element arithmetic and rounding are identical to
+// SgdUpdateKernelVec4 / SgdUpdateKernel, so fused and per-tensor launches are
+// bitwise equivalent while cutting host launch and DeviceGuard overhead from
+// one launch per parameter to one launch per 32 parameters.
+__global__ void SgdUpdateFusedKernel(kernels::SgdUpdateArgs args) {
+  int block = static_cast<int>(blockIdx.x);
+  int pid = -1;
+  int64_t local_block = 0;
+  for (int i = 0; i < args.num_params; ++i) {
+    const auto blocks = args.params[i].num_blocks;
+    if (block < blocks) {
+      pid = i;
+      local_block = block;
+      break;
+    }
+    block -= static_cast<int>(blocks);
+  }
+  if (pid < 0) {
+    return;
+  }
+  const auto &p = args.params[pid];
+  const float *__restrict__ grad_ptr = p.grad;
+  float *__restrict__ param_ptr = p.param;
+  float *__restrict__ momentum_ptr = p.momentum;
+  const int64_t num_elements = p.num_elements;
+  const int64_t vec_count = num_elements / 4;
+  const int64_t i = local_block * blockDim.x + threadIdx.x;
+  const bool aligned = ((reinterpret_cast<uintptr_t>(grad_ptr) |
+                         reinterpret_cast<uintptr_t>(param_ptr) |
+                         reinterpret_cast<uintptr_t>(momentum_ptr)) &
+                        0xF) == 0;
+  if (aligned) {
+    if (i < vec_count) {
+      const float4 gv = reinterpret_cast<const float4 *>(grad_ptr)[i];
+      float4 pv = reinterpret_cast<float4 *>(param_ptr)[i];
+      float4 g;
+      if (args.weight_decay != 0.0f) {
+        g.x = __fmaf_rn(args.weight_decay, pv.x, gv.x);
+        g.y = __fmaf_rn(args.weight_decay, pv.y, gv.y);
+        g.z = __fmaf_rn(args.weight_decay, pv.z, gv.z);
+        g.w = __fmaf_rn(args.weight_decay, pv.w, gv.w);
+      } else {
+        g = gv;
+      }
+      float4 b;
+      if (momentum_ptr != nullptr) {
+        b = reinterpret_cast<const float4 *>(momentum_ptr)[i];
+        b.x = __fadd_rn(__fmul_rn(args.momentum, b.x), g.x);
+        b.y = __fadd_rn(__fmul_rn(args.momentum, b.y), g.y);
+        b.z = __fadd_rn(__fmul_rn(args.momentum, b.z), g.z);
+        b.w = __fadd_rn(__fmul_rn(args.momentum, b.w), g.w);
+        reinterpret_cast<float4 *>(momentum_ptr)[i] = b;
+      } else {
+        b = g;
+      }
+      pv.x = __fmaf_rn(-args.lr, b.x, pv.x);
+      pv.y = __fmaf_rn(-args.lr, b.y, pv.y);
+      pv.z = __fmaf_rn(-args.lr, b.z, pv.z);
+      pv.w = __fmaf_rn(-args.lr, b.w, pv.w);
+      reinterpret_cast<float4 *>(param_ptr)[i] = pv;
+    }
+    const int64_t tail = vec_count * 4 + i;
+    if (tail < num_elements) {
+      const float pv = param_ptr[tail];
+      const float raw_grad = grad_ptr[tail];
+      const float g = args.weight_decay != 0.0f
+                          ? __fmaf_rn(args.weight_decay, pv, raw_grad)
+                          : raw_grad;
+      float bv = g;
+      if (momentum_ptr != nullptr) {
+        bv = __fadd_rn(__fmul_rn(args.momentum, momentum_ptr[tail]), g);
+        momentum_ptr[tail] = bv;
+      }
+      param_ptr[tail] = __fmaf_rn(-args.lr, bv, pv);
+    }
+  } else if (i < num_elements) {
+    const float pv = param_ptr[i];
+    const float raw_grad = grad_ptr[i];
+    const float g = args.weight_decay != 0.0f
+                        ? __fmaf_rn(args.weight_decay, pv, raw_grad)
+                        : raw_grad;
+    float bv = g;
+    if (momentum_ptr != nullptr) {
+      bv = __fadd_rn(__fmul_rn(args.momentum, momentum_ptr[i]), g);
+      momentum_ptr[i] = bv;
+    }
+    param_ptr[i] = __fmaf_rn(-args.lr, bv, pv);
+  }
+}
+
+void SgdUpdateFused(kernels::SgdUpdateArgs args) {
+  if (args.num_params <= 0) {
+    return;
+  }
+  int64_t total_blocks = 0;
+  for (int i = 0; i < args.num_params; ++i) {
+    total_blocks += args.params[i].num_blocks;
+  }
+  if (total_blocks <= 0) {
+    return;
+  }
+  constexpr int threads_per_block = 256;
+  Device device(Device::DeviceType::kCUDA, args.device_index);
+  const auto &cuda_stream =
+      dynamic_cast<infini_train::core::cuda::CudaStream *>(
+          infini_train::core::GetDeviceGuardImpl(device.type())
+              ->GetStream(device))
+          ->cuda_stream();
+  SgdUpdateFusedKernel<<<static_cast<unsigned int>(total_blocks),
+                         threads_per_block, 0, cuda_stream>>>(args);
+}
+
 template <typename T>
 __global__ void AdamAccumulateGradKernel(const T *grad_data, T *param_data,
                                          size_t num_elements, T *m_data,
@@ -296,6 +410,7 @@ void AdamAccumulateGrad(const std::shared_ptr<Tensor> &grad,
 
 REGISTER_CUDA_ACCUMULATE_GRAD_KERNEL(AccumulateGrad)
 REGISTER_CUDA_ACCUMULATE_GRAD_KERNEL(SgdUpdate)
+REGISTER_CUDA_ACCUMULATE_GRAD_KERNEL(SgdUpdateFused)
 REGISTER_CUDA_ACCUMULATE_GRAD_KERNEL(AdamAccumulateGrad)
 
 #undef REGISTER_CUDA_ACCUMULATE_GRAD_KERNEL
