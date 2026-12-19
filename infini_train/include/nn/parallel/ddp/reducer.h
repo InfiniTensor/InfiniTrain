@@ -8,6 +8,7 @@
 #include <mutex>
 #include <vector>
 
+#include "infini_train/include/common/pack_grads.h"
 #include "infini_train/include/nn/parallel/ddp/distributed_data_parallel_config.h"
 
 namespace infini_train {
@@ -130,6 +131,15 @@ class Reducer : public std::enable_shared_from_this<Reducer> {
     // TODO(zbl): support logics for sparse gradient later
     bool expect_sparse_gradient = false;
 
+    // CUDA DDP packs fresh per-parameter gradient outputs into `contents` with
+    // one batched kernel per bucket when `param.grad()` is null at the start of
+    // backward (the normal ZeroGrad(set_to_none=True) path). This replaces one
+    // D2D copy launch per parameter with a single launch while keeping the
+    // bucket layout bit-identical.
+    bool use_deferred_pack = false;
+    std::vector<uint8_t> deferred_flags;
+    kernels::PackGradsArgs pack_args;
+
     // The result of async communication op
     std::shared_ptr<Work> work = nullptr;
   };
@@ -140,7 +150,8 @@ class Reducer : public std::enable_shared_from_this<Reducer> {
 
   // NOTE(zbl): all grads are assumed dense and stored continously in bucket for
   // now
-  void MarkVariableReadyDense(size_t variable_index);
+  void MarkVariableReadyDense(size_t variable_index,
+                              const std::shared_ptr<Tensor> &grad);
   void MarkBucketReady(size_t bucket_index);
   void FinalizeBucketDense(size_t bucket_index);
   void FinalizeBackward();

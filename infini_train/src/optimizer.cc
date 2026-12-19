@@ -2,6 +2,7 @@
 
 #include <stddef.h>
 
+#include <algorithm>
 #include <ostream>
 #include <string>
 #include <unordered_map>
@@ -9,6 +10,7 @@
 
 #include "glog/logging.h"
 
+#include "infini_train/include/common/sgd_update.h"
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
@@ -79,23 +81,172 @@ void Optimizer::set_initial_learning_rate(float lr) {
 namespace optimizers {
 
 SGD::SGD(const std::vector<std::shared_ptr<Tensor>> &params,
-         float learning_rate)
-    : Optimizer(params, learning_rate) {}
+         float learning_rate, float momentum, float weight_decay)
+    : Optimizer(params, learning_rate),
+      momentum_(momentum),
+      weight_decay_(weight_decay) {
+  EnsureMomentumBuffers();
+}
 
-SGD::SGD(const NamedParameterList &named_params, float learning_rate)
-    : Optimizer(named_params, learning_rate) {}
+SGD::SGD(const NamedParameterList &named_params, float learning_rate,
+         float momentum, float weight_decay)
+    : Optimizer(named_params, learning_rate),
+      momentum_(momentum),
+      weight_decay_(weight_decay) {
+  EnsureMomentumBuffers();
+}
+
+void SGD::EnsureMomentumBuffers() {
+  if (momentum_ <= 0.0f || momentum_buffers_.size() == params_.size()) {
+    return;
+  }
+  momentum_buffers_.clear();
+  momentum_buffers_.reserve(params_.size());
+  for (const auto &param : params_) {
+    auto buffer = std::make_shared<Tensor>(param->Dims(), param->Dtype(),
+                                           param->GetDevice());
+    buffer->Fill(0.0f);
+    momentum_buffers_.push_back(std::move(buffer));
+  }
+}
 
 void SGD::Step() {
-  for (auto param : params_) {
+  EnsureMomentumBuffers();
+  const float lr = learning_rate_;
+  if (momentum_ > 0.0f || weight_decay_ != 0.0f) {
+    // Fast path: all active parameters are FP32 on one CUDA device. Pack up to
+    // 32 parameter descriptors per launch into a fused multi-tensor SGD kernel
+    // with per-element arithmetic identical to the single-tensor kernels.
+    bool fuse_cuda = true;
+    Device cuda_device;
+    bool have_device = false;
+    for (size_t i = 0; i < params_.size(); ++i) {
+      const auto &param = params_[i];
+      if (!param->grad()) {
+        continue;
+      }
+      if (param->Dtype() != DataType::kFLOAT32) {
+        fuse_cuda = false;
+        break;
+      }
+      const auto device = param->GetDevice();
+      if (device.type() != Device::DeviceType::kCUDA ||
+          (have_device && device != cuda_device)) {
+        fuse_cuda = false;
+        break;
+      }
+      if (momentum_ > 0.0f &&
+          (!momentum_buffers_[i] ||
+           momentum_buffers_[i]->Dtype() != DataType::kFLOAT32)) {
+        fuse_cuda = false;
+        break;
+      }
+      if (!have_device) {
+        cuda_device = device;
+        have_device = true;
+      }
+    }
+    if (have_device && fuse_cuda) {
+      core::DeviceGuard guard(cuda_device);
+      const auto kernel = Dispatcher::Instance().GetKernel(
+          {cuda_device.type(), "SgdUpdateFused"});
+      kernels::SgdUpdateArgs args;
+      args.device_index = cuda_device.index();
+      args.lr = lr;
+      args.momentum = momentum_;
+      args.weight_decay = weight_decay_;
+      constexpr int64_t kThreads = 256;
+      const auto flush_chunk = [&]() {
+        if (args.num_params == 0) {
+          return;
+        }
+        kernel.Call<void>(args);
+        args.num_params = 0;
+      };
+      for (size_t i = 0; i < params_.size(); ++i) {
+        const auto &param = params_[i];
+        const auto &grad = param->grad();
+        if (!grad) {
+          continue;
+        }
+        const auto *grad_ptr = static_cast<const float *>(grad->DataPtr());
+        auto *param_ptr = static_cast<float *>(param->DataPtr());
+        auto *momentum_ptr =
+            momentum_ > 0.0f
+                ? static_cast<float *>(momentum_buffers_[i]->DataPtr())
+                : nullptr;
+        const int64_t num_elements = static_cast<int64_t>(param->NumElements());
+        if (num_elements <= 0) {
+          continue;
+        }
+        const bool aligned = ((reinterpret_cast<uintptr_t>(grad_ptr) |
+                               reinterpret_cast<uintptr_t>(param_ptr) |
+                               reinterpret_cast<uintptr_t>(momentum_ptr)) &
+                              0xF) == 0;
+        const int64_t num_blocks =
+            aligned ? std::max<int64_t>(
+                          1, ((num_elements / 4) + kThreads - 1) / kThreads)
+                    : (num_elements + kThreads - 1) / kThreads;
+        auto &slot = args.params[args.num_params];
+        slot.grad = grad_ptr;
+        slot.param = param_ptr;
+        slot.momentum = momentum_ptr;
+        slot.num_elements = num_elements;
+        slot.num_blocks = num_blocks;
+        ++args.num_params;
+        if (args.num_params == kernels::kFusedSgdChunkSize) {
+          flush_chunk();
+        }
+      }
+      flush_chunk();
+      return;
+    }
+  }
+  for (size_t i = 0; i < params_.size(); ++i) {
+    auto param = params_[i];
     if (!param->grad()) {
       LOG(INFO) << "Skipping param with null grad.";
       continue;
     }
     auto device = param->GetDevice();
     core::DeviceGuard guard(device);
+    if (momentum_ <= 0.0f && weight_decay_ == 0.0f) {
+      auto kernel =
+          Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
+      kernel.Call<void>(param->grad(), -lr, param);
+      continue;
+    }
     auto kernel =
-        Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
-    kernel.Call<void>(param->grad(), -learning_rate_, param);
+        Dispatcher::Instance().GetKernel({device.type(), "SgdUpdate"});
+    kernel.Call<void>(param->grad(), param,
+                      momentum_ > 0.0f ? momentum_buffers_[i] : nullptr, lr,
+                      momentum_, weight_decay_);
+  }
+}
+
+std::unordered_map<std::string, std::shared_ptr<Tensor>> SGD::StateDict()
+    const {
+  std::unordered_map<std::string, std::shared_ptr<Tensor>> state;
+  for (size_t i = 0; i < momentum_buffers_.size(); ++i) {
+    const auto suffix =
+        parameter_names_.empty() ? std::to_string(i) : parameter_names_[i];
+    state.emplace(std::string(kSgdMomentumPrefix) + suffix,
+                  momentum_buffers_[i]);
+  }
+  return state;
+}
+
+void SGD::LoadStateDict(
+    const std::unordered_map<std::string, std::shared_ptr<Tensor>>
+        &state_dict) {
+  EnsureMomentumBuffers();
+  for (size_t i = 0; i < momentum_buffers_.size(); ++i) {
+    const auto suffix =
+        parameter_names_.empty() ? std::to_string(i) : parameter_names_[i];
+    const auto key = std::string(kSgdMomentumPrefix) + suffix;
+    if (state_dict.contains(key)) {
+      momentum_buffers_[i]->CopyFrom(state_dict.at(key));
+    }
   }
 }
 

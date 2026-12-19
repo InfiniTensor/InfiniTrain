@@ -458,6 +458,7 @@ void Checkpoint::SaveTrainerState(const std::filesystem::path &path,
   ofs << "  \"global_step\": " << state.global_step << ",\n";
   ofs << "  \"consumed_train_samples\": " << state.consumed_train_samples
       << ",\n";
+  ofs << "  \"rng_state\": " << state.rng_state << ",\n";
   ofs << "  \"ddp_size\": " << state.ddp_size << ",\n";
   ofs << "  \"tp_size\": " << state.tp_size << ",\n";
   ofs << "  \"sp_size\": " << state.sp_size << ",\n";
@@ -489,6 +490,7 @@ TrainerState Checkpoint::LoadTrainerState(const std::filesystem::path &path) {
   state.global_step = ExtractNumberField<int64_t>(content, "global_step", 0);
   state.consumed_train_samples =
       ExtractNumberField<int64_t>(content, "consumed_train_samples", 0);
+  state.rng_state = ExtractNumberField<uint64_t>(content, "rng_state", 0);
   state.ddp_size = ExtractNumberField<int>(content, "ddp_size", 1);
   state.tp_size = ExtractNumberField<int>(content, "tp_size", 1);
   state.sp_size = ExtractNumberField<int>(content, "sp_size", 1);
@@ -537,7 +539,7 @@ void Checkpoint::SaveLocalShard(
     std::unordered_map<std::string, std::shared_ptr<Tensor>> filtered_sd;
     for (const auto &[key, info] : sharded_sd.tensors) {
       // Optimizer tensors are serialized separately.
-      if (key.starts_with(optimizers::kAdamOptimizerPrefix)) {
+      if (optimizers::IsOptimizerStateKey(key)) {
         continue;
       }
       CHECK(!info.local_key.empty())
@@ -561,7 +563,7 @@ void Checkpoint::SaveLocalShard(
     std::unordered_map<std::string, std::shared_ptr<Tensor>>
         global_optimizer_state;
     for (const auto &[key, info] : sharded_sd.tensors) {
-      if (!key.starts_with(optimizers::kAdamOptimizerPrefix)) {
+      if (!optimizers::IsOptimizerStateKey(key)) {
         continue;
       }
       CHECK(!info.local_key.empty())

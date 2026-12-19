@@ -58,6 +58,13 @@ class DistributedDataParallelConfig {
   // of summing.
   bool average_in_collective = true;
 
+  // Whether to broadcast module buffers (e.g. BatchNorm running statistics)
+  // from the group's root rank at the start of every forward. Buffers are not
+  // Optimizer parameters and are updated locally from each rank's own data, so
+  // without this they diverge across data-parallel ranks. Mirrors PyTorch's
+  // `broadcast_buffers` default. No-op for a single-replica group.
+  bool broadcast_buffers = true;
+
   // Whether to check NaNs/Infs/unusually large in gradients before collectives.
   // TODO(zbl): Unused by now, to be implemented in
   // ParamAndGradBucketGroup::StartGradSync()

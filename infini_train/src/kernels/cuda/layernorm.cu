@@ -171,37 +171,52 @@ __global__ void LayerNormInputGradKernel(
   }
 }
 
-template <int BLOCK_SIZE, typename T>
+// 2D layout: each thread owns one feature (x = 32 consecutive features, so
+// loads are coalesced) and one of WARPS token partitions (y). The old kernel
+// had one block per feature with threads striding across tokens by embed_dim,
+// which produced fully uncoalesced global loads (~26x slower than PyTorch).
+template <int WARPS, typename T>
 __global__ void LayerNormParameterGradKernel(
     const T *__restrict__ input, const T *__restrict__ grad_output,
     const float *__restrict__ mean, const float *__restrict__ rstd,
     T *__restrict__ grad_weight, T *__restrict__ grad_bias, int64_t num_tokens,
     int embed_dim) {
-  using BlockReduce = cub::BlockReduce<float, BLOCK_SIZE>;
-  __shared__ typename BlockReduce::TempStorage temp_storage_weight;
-  __shared__ typename BlockReduce::TempStorage temp_storage_bias;
+  constexpr int kFeaturesPerBlock = 32;
+  const int feature_idx = blockIdx.x * kFeaturesPerBlock + threadIdx.x;
+  const int warp = threadIdx.y;
+  if (feature_idx >= embed_dim) {
+    return;
+  }
 
-  int feature_idx = blockIdx.x;
   float grad_weight_sum = 0.0f;
   float grad_bias_sum = 0.0f;
-
-  for (int64_t token_idx = threadIdx.x; token_idx < num_tokens;
-       token_idx += BLOCK_SIZE) {
-    int64_t offset = token_idx * embed_dim + feature_idx;
-    float grad_output_val = common::cuda::Cast<float>(grad_output[offset]);
-    float norm = (common::cuda::Cast<float>(input[offset]) - mean[token_idx]) *
-                 rstd[token_idx];
+  for (int64_t token_idx = warp; token_idx < num_tokens; token_idx += WARPS) {
+    const int64_t offset = token_idx * embed_dim + feature_idx;
+    const float grad_output_val =
+        common::cuda::Cast<float>(grad_output[offset]);
+    const float norm =
+        (common::cuda::Cast<float>(input[offset]) - mean[token_idx]) *
+        rstd[token_idx];
     grad_weight_sum += grad_output_val * norm;
     grad_bias_sum += grad_output_val;
   }
 
-  float grad_weight_reduced =
-      BlockReduce(temp_storage_weight).Sum(grad_weight_sum);
-  float grad_bias_reduced = BlockReduce(temp_storage_bias).Sum(grad_bias_sum);
+  __shared__ float sh_weight[WARPS][kFeaturesPerBlock];
+  __shared__ float sh_bias[WARPS][kFeaturesPerBlock];
+  sh_weight[warp][threadIdx.x] = grad_weight_sum;
+  sh_bias[warp][threadIdx.x] = grad_bias_sum;
+  __syncthreads();
 
-  if (threadIdx.x == 0) {
-    grad_weight[feature_idx] = common::cuda::Cast<T>(grad_weight_reduced);
-    grad_bias[feature_idx] = common::cuda::Cast<T>(grad_bias_reduced);
+  if (warp == 0) {
+    float w = 0.0f;
+    float b = 0.0f;
+#pragma unroll
+    for (int i = 0; i < WARPS; ++i) {
+      w += sh_weight[i][threadIdx.x];
+      b += sh_bias[i][threadIdx.x];
+    }
+    grad_weight[feature_idx] = common::cuda::Cast<T>(w);
+    grad_bias[feature_idx] = common::cuda::Cast<T>(b);
   }
 }
 
@@ -247,8 +262,6 @@ LayerNormBackward(const std::shared_ptr<Tensor> &input,
   core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
       dtype,
       [=]<typename T>() {
-        grad_weight->Fill(0);
-        grad_bias->Fill(0);
         LayerNormInputGradKernel<BLOCK_SIZE>
             <<<num_blocks, threads_per_block, 0, cuda_stream>>>(
                 static_cast<const T *>(input->DataPtr()),
@@ -257,8 +270,8 @@ LayerNormBackward(const std::shared_ptr<Tensor> &input,
                 static_cast<const float *>(rstd->DataPtr()),
                 static_cast<const T *>(weight->DataPtr()),
                 static_cast<T *>(grad_input->DataPtr()), embed_dim);
-        LayerNormParameterGradKernel<BLOCK_SIZE>
-            <<<embed_dim, threads_per_block, 0, cuda_stream>>>(
+        LayerNormParameterGradKernel<8>
+            <<<(embed_dim + 31) / 32, dim3(32, 8), 0, cuda_stream>>>(
                 static_cast<const T *>(input->DataPtr()),
                 static_cast<const T *>(grad_output->DataPtr()),
                 static_cast<const float *>(mean->DataPtr()),

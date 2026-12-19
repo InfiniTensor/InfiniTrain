@@ -3,6 +3,7 @@
 #include <atomic>
 #include <chrono>
 #include <exception>
+#include <functional>
 #include <mutex>
 
 #include "infini_train/include/device.h"
@@ -33,7 +34,14 @@ class Work {
   core::Event *ready_event() const;
   core::Event *done_event() const;
 
+  // Optional hook invoked once before any wait API touches done_event(). Host
+  // staged collectives use it to wait until the background worker has enqueued
+  // the final copy and recorded done_event().
+  void SetPrepareWaitCallback(std::function<void()> callback);
+
  private:
+  void PrepareWait() const;
+
   bool CheckCclStatus();
   void SetException(std::exception_ptr e);
 
@@ -47,6 +55,7 @@ class Work {
   std::exception_ptr exception_;
   std::atomic<bool> completed_{false};
   std::atomic<bool> success_{false};
+  mutable std::function<void()> prepare_wait_callback_;
 };
 
 }  // namespace infini_train::nn::parallel
