@@ -148,8 +148,6 @@ std::shared_ptr<Tensor> Tensor::Sub(const std::shared_ptr<Tensor> &other) {
 }
 
 std::shared_ptr<Tensor> Tensor::Mul(const std::shared_ptr<Tensor> &other) {
-  CHECK_EQ(static_cast<int>(GetDevice().type()),
-           static_cast<int>(other->GetDevice().type()));
   return std::make_shared<autograd::Mul>()->Apply(
       {shared_from_this(), other})[0];
 }
@@ -363,15 +361,26 @@ std::shared_ptr<Tensor> Tensor::RequiresGrad() {
 }
 
 std::shared_ptr<Tensor> Tensor::grad() const { return grad_; };
+void Tensor::CheckGradBinding(const Tensor &grad) const {
+  if (grad.GetDevice() != GetDevice() || grad.Dtype() != Dtype() ||
+      grad.Dims() != Dims())
+    throw std::invalid_argument("gradient shape, dtype or device mismatch");
+  if (grad.overlapping_) throw std::logic_error("overlapping gradient target");
+  if (!SharesStorageWith(grad) || !NumElements()) return;
+  // InitLayout already validated these non-negative spans.
+  const auto last = [](const Tensor &t) {
+    int64_t index = t.storage_offset_;
+    for (size_t i = 0; i < t.dims_.size(); ++i)
+      index += (t.dims_[i] - 1) * t.strides_[i];
+    return index;
+  };
+  if (last(*this) >= grad.storage_offset_ && last(grad) >= storage_offset_)
+    throw std::logic_error("gradient may overlap its parameter");
+}
+
 void Tensor::set_grad(const std::shared_ptr<Tensor> &grad) {
-  if (grad) {
-    CHECK(grad->GetDevice() == GetDevice());
-    CHECK(grad->Dtype() == Dtype());
-    CHECK(grad->Dims() == Dims());
-    grad_ = grad;
-  } else {
-    grad_.reset();
-  }
+  if (grad) CheckGradBinding(*grad);
+  grad_ = grad;
 }
 
 bool Tensor::requires_grad() const { return requires_grad_; }
@@ -436,7 +445,7 @@ void Tensor::Backward(std::shared_ptr<Tensor> gradient, bool retain_graph,
     // Contiguous() is an identity on a leaf. It has no synthetic NoOp edge.
     auto self = std::const_pointer_cast<Tensor>(shared_from_this());
     auto accumulator = std::make_shared<autograd::AccumulateGrad>(self);
-    accumulator->BackwardPartial(gradient->CopyLogical(), 0);
+    accumulator->BackwardPartial(gradient->CopyLogical(true), 0);
   }
 }
 

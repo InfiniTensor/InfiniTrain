@@ -1,0 +1,78 @@
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include <initializer_list>
+#include <memory>
+#include <vector>
+
+#include "infini_train/include/layout_dispatch.h"
+
+namespace infini_train {
+class Tensor;
+class TensorBuffer;
+
+inline constexpr size_t kMaxCudaLayoutRank = 8;
+
+// A kernel may read several mappings of the same buffer in one scope.
+class LayoutRead {
+ public:
+  explicit LayoutRead(const Tensor &tensor);
+  ~LayoutRead();
+  LayoutRead(const LayoutRead &) = delete;
+  LayoutRead &operator=(const LayoutRead &) = delete;
+  const void *Data() const;
+  static bool Contains(const Tensor *tensor);
+
+ private:
+  const Tensor *tensor_;
+  const void *data_;
+  const LayoutRead *previous_;
+  std::shared_ptr<TensorBuffer> lease_;
+};
+
+size_t LayoutOffset(size_t linear, const std::vector<int64_t> &dims,
+                    const std::vector<int64_t> &strides);
+
+struct LayoutOperand {
+  const Tensor &tensor;
+  LayoutRole role;
+};
+
+// One decision per invocation. Only named, audited compact kernels can
+// accept a packed argument. Unknown consumers retain the DataPtr guard.
+class LayoutPlan {
+ public:
+  explicit LayoutPlan(const char *op, bool backward = false);
+  ~LayoutPlan();
+  LayoutPlan(const LayoutPlan &) = delete;
+  LayoutPlan &operator=(const LayoutPlan &) = delete;
+
+  void PlanLayout(std::initializer_list<LayoutOperand> operands,
+                  const char *compact, const char *strided = nullptr,
+                  bool allow_legacy = false);
+  bool PlanCopy(const Tensor &src, const Tensor &dst, bool initializing);
+  void Output(const Tensor &output);
+  [[noreturn]] void Reject(const char *reason);
+  const char *Kernel() const;
+  bool Direct() const;
+  std::shared_ptr<Tensor> PrepareRead(const std::shared_ptr<Tensor> &src,
+                                      size_t argument);
+  void WriteBack(Tensor &dst, const Tensor &temporary, size_t argument);
+  void Copied(CopyKind kind, size_t argument, const Tensor &src,
+              const Tensor &dst);
+
+ private:
+  void Check(const Tensor &tensor, LayoutRole role, bool noop = false);
+  void Select(LayoutPath path, const char *kernel, const char *reason);
+  const char *op_;
+  const char *kernel_ = nullptr;
+  LayoutPath path_ = LayoutPath::kReject;
+  std::unique_ptr<LayoutRecord> record_;
+  int exceptions_;
+};
+
+void AccumulateGradient(const std::shared_ptr<Tensor> &gradient, float rate,
+                        const std::shared_ptr<Tensor> &target);
+}  // namespace infini_train

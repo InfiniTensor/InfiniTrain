@@ -1,17 +1,16 @@
 #include "infini_train/include/autograd/accumulate.h"
 
 #include <ostream>
-#include <string>
-#include <unordered_map>
+#include <stdexcept>
 
 #include "glog/logging.h"
 
 #include "infini_train/include/autograd/function_hook.h"
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/datatype.h"
-#include "infini_train/include/device.h"
-#include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
+
+#include "infini_train/src/layout_dispatch.h"
 
 namespace infini_train::autograd {
 AccumulateGrad::AccumulateGrad(std::shared_ptr<Tensor> tensor,
@@ -34,16 +33,13 @@ std::vector<std::shared_ptr<Tensor>> AccumulateGrad::Backward(
 
   if (grad_output) {
     if (grad_output->Dtype() != tensor_->Dtype()) {
-      LOG(WARNING) << "AccumulateGrad: grad dtype ("
-                   << kDataTypeToDesc.at(grad_output->Dtype())
-                   << ") does not match parameter dtype ("
-                   << kDataTypeToDesc.at(tensor_->Dtype())
-                   << "). This indicates a dtype mismatch in the autograd "
-                      "graph (e.g. autocast "
-                      "running before autograd). The grad is not cast and will "
-                      "be used as-is.";
+      if (!IsFloatingPointDType(grad_output->Dtype()) ||
+          !IsFloatingPointDType(tensor_->Dtype()))
+        throw std::invalid_argument("non-floating gradient dtype mismatch");
+      grad_output = std::make_shared<Tensor>(grad_output->To(tensor_->Dtype()));
     }
 
+    if (auto grad = tensor_->grad()) tensor_->CheckGradBinding(*grad);
     const bool overwrite = tensor_->ConsumeGradOverwriteFlag();
     auto pre_hook = tensor_->pre_accumulate_grad_hook();
     if (pre_hook) {
@@ -64,9 +60,7 @@ std::vector<std::shared_ptr<Tensor>> AccumulateGrad::Backward(
         // NOTE(zbl): must copy, cannot change grad buffer address
         grad->CopyFrom(grad_output);
       } else {
-        auto kernel =
-            Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
-        kernel.Call<void>(grad_output, learning_rate_, grad);
+        AccumulateGradient(grad_output, learning_rate_, grad);
       }
     } else {
       // FIXME(zbl): check whether need to do copying instead of slicing

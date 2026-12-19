@@ -1,13 +1,19 @@
 #include "infini_train/include/autograd/elementwise.h"
 
+#include <stddef.h>
+
 #include <ostream>
 #include <utility>
 
 #include "glog/logging.h"
 
+#include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/layout_dispatch.h"
 #include "infini_train/include/tensor.h"
+
+#include "infini_train/src/layout_dispatch.h"
 
 namespace infini_train::autograd {
 std::vector<std::shared_ptr<Tensor>> Neg::Forward(
@@ -551,15 +557,94 @@ std::vector<std::shared_ptr<Tensor>> Sub::Backward(
   return {grad_a, grad_b};
 }
 
+namespace {
+using TensorPtr = std::shared_ptr<Tensor>;
+
+std::vector<TensorPtr> RunMul(const TensorPtr &a, const TensorPtr &b,
+                              const TensorPtr &dy, bool stale = false) {
+  const bool backward = dy != nullptr;
+  const auto device = a->GetDevice();
+  const bool same_shape = a->Dims() == b->Dims();
+  const bool native =
+      same_shape && device.IsCPU() && a->Dtype() == DataType::kFLOAT32;
+  LayoutPlan plan("Mul", backward);
+  if (backward) {
+    plan.PlanLayout({{*a, LayoutRole::kRead},
+                     {*b, LayoutRole::kRead},
+                     {*dy, LayoutRole::kRead}},
+                    "MulBackward", native ? "StridedMulBackward" : nullptr,
+                    /*allow_legacy=*/true);
+  } else {
+    plan.PlanLayout({{*a, LayoutRole::kRead}, {*b, LayoutRole::kRead}},
+                    "MulForward", native ? "StridedMulForward" : nullptr,
+                    /*allow_legacy=*/true);
+  }
+  if (stale) plan.Reject("version_mismatch");
+  if ((!a->IsContiguous() || !b->IsContiguous()) &&
+      (a->requires_grad() || b->requires_grad()) &&
+      (a->HasExternalWriter() || b->HasExternalWriter()))
+    plan.Reject("external_writer");
+  if (dy && dy->Dims() != a->Dims()) plan.Reject("gradient_shape_mismatch");
+  if (device.IsCPU()) {
+    if (a->Dtype() != DataType::kFLOAT32 || b->Dtype() != DataType::kFLOAT32 ||
+        (dy && dy->Dtype() != DataType::kFLOAT32))
+      plan.Reject("unsupported_dtype");
+  } else if (device.IsCUDA()) {
+    const auto promoted = PromoteDataTypes(a->Dtype(), b->Dtype());
+    if (!IsFloatingPointDType(a->Dtype()) ||
+        (promoted != DataType::kFLOAT32 && promoted != DataType::kBFLOAT16) ||
+        (dy && !IsFloatingPointDType(dy->Dtype())))
+      plan.Reject("unsupported_dtype");
+    if (a->NumElements() > INT32_MAX ||
+        (!same_shape && a->Dims().size() > kMaxCudaLayoutRank))
+      plan.Reject("kernel_size_limit");
+  } else if (!a->IsContiguous() || !b->IsContiguous() ||
+             (dy && !dy->IsContiguous())) {
+    plan.Reject("unsupported_layout");
+  }
+  // The original binary kernels only broadcast the right operand.
+  if (!same_shape) {
+    if (a->Dims().size() < b->Dims().size()) plan.Reject("incompatible_shape");
+    const auto shift = a->Dims().size() - b->Dims().size();
+    for (size_t i = 0; i < b->Dims().size(); ++i) {
+      if (b->Dims()[i] != 1 && b->Dims()[i] != a->Dims()[i + shift])
+        plan.Reject("incompatible_shape");
+    }
+  }
+  if (!a->NumElements()) plan.Reject("empty_legacy_kernel");
+
+  auto left = plan.PrepareRead(a, 0);
+  auto right = plan.PrepareRead(b, 1);
+  auto seed = dy ? plan.PrepareRead(dy, 2) : nullptr;
+  LayoutRead read_left(*left);
+  LayoutRead read_right(*right);
+  if (!backward) {
+    const auto &kernel =
+        Dispatcher::Instance().GetKernel({device.type(), plan.Kernel()});
+    auto output = kernel.Call<TensorPtr, const TensorPtr &, const TensorPtr &>(
+        left, right);
+    plan.Output(*output);
+    return {output};
+  }
+
+  LayoutRead read_seed(*seed);
+  const auto &kernel =
+      Dispatcher::Instance().GetKernel({device.type(), plan.Kernel()});
+  auto [da, db] =
+      kernel.Call<std::pair<TensorPtr, TensorPtr>, const TensorPtr &,
+                  const TensorPtr &, const TensorPtr &>(seed, left, right);
+  plan.Output(*da);
+  plan.Output(*db);
+  // Preserve the compute dtype on intermediate edges. Only the leaf
+  // accumulator knows the destination dtype for a parameter gradient.
+  return {da, db};
+}
+}  // namespace
+
 std::vector<std::shared_ptr<Tensor>> Mul::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 2);
-  const auto &a = input_tensors[0];
-  const auto &b = input_tensors[1];
-
-  auto device = a->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "MulForward"}, a, b)};
+  return RunMul(input_tensors[0], input_tensors[1], nullptr);
 }
 
 void Mul::SetupContext(
@@ -567,24 +652,23 @@ void Mul::SetupContext(
     const std::vector<std::shared_ptr<Tensor>> &) {
   const auto &a = input_tensors[0];
   const auto &b = input_tensors[1];
+  saved_a_ = a;
+  saved_b_ = b;
+  version_a_ = a->StorageVersion();
+  version_b_ = b->StorageVersion();
   ctx_.SaveForBackward({a, b});
 }
 
 std::vector<std::shared_ptr<Tensor>> Mul::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
-  auto saved_tensors = ctx_.GetSavedTensors();
-  CHECK_EQ(saved_tensors.size(), 2);
-  const auto &a = saved_tensors[0];
-  const auto &b = saved_tensors[1];
+  auto saved = ctx_.GetSavedTensors();
+  CHECK_EQ(saved.size(), 2);
   CHECK_EQ(grad_outputs.size(), 1);
-  const auto &grad_output = grad_outputs[0];
-
-  auto device = grad_output->GetDevice().type();
-  auto [grad_a, grad_b] =
-      Dispatcher::Instance()
-          .Call<std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>>(
-              {device, "MulBackward"}, grad_output, a, b);
-  return {grad_a, grad_b};
+  const bool stale = (saved_a_.lock().get() == saved[0].get() &&
+                      version_a_ != saved[0]->StorageVersion()) ||
+                     (saved_b_.lock().get() == saved[1].get() &&
+                      version_b_ != saved[1]->StorageVersion());
+  return RunMul(saved[0], saved[1], grad_outputs[0], stale);
 }
 
 std::vector<std::shared_ptr<Tensor>> MulScalar::Forward(

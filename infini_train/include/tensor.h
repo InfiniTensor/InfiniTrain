@@ -43,6 +43,9 @@ struct PrintOptions {
 };
 }  // namespace
 
+class LayoutPlan;
+enum class CopyKind;
+
 class TensorBuffer {
  public:
   TensorBuffer(Device device, size_t size);
@@ -59,6 +62,10 @@ class TensorBuffer {
  private:
   friend class Tensor;
   friend class TensorAccess;
+  friend class LayoutRead;
+  friend class LayoutPlan;
+  void Acquire();
+  void Release();
   void WaitForUse() const;
   void RecordUse();
 
@@ -67,6 +74,7 @@ class TensorBuffer {
   std::atomic<bool> in_use_{false};
   std::atomic<bool> externally_mutable_{false};
   std::atomic<uint64_t> version_{0};
+  std::atomic<uint64_t> feedback_id_{0};
   Device device_;
   size_t size_ = 0;
   void *data_ = nullptr;
@@ -301,8 +309,13 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
 
  private:
   friend class TensorAccess;
+  friend class LayoutRead;
+  friend class LayoutPlan;
   friend class TensorLayoutTest;
+  friend class LayoutDispatchTest;
   friend class autograd::FunctionCtx;
+  friend class autograd::AccumulateGrad;
+  void CheckGradBinding(const Tensor &grad) const;
   struct Binding {};
   std::shared_ptr<Binding> PinBinding();
   std::shared_ptr<Tensor> MakeAlias(const std::vector<int64_t> &dims,
@@ -314,8 +327,10 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   void CheckRebind() const;
   void Swap(Tensor &other);
   class ContiguousCopy;
-  std::shared_ptr<Tensor> CopyLogical() const;
-  void CopyData(const Tensor &src, bool initializing);
+  std::shared_ptr<Tensor> CopyLogical(bool backward) const;
+  void CopyData(const Tensor &src, bool initializing, LayoutPlan &plan);
+  void Transfer(const Tensor &src, bool initializing, LayoutPlan &plan,
+                size_t argument, CopyKind kind);
   void CopyHostData(const void *data, bool initializing);
   Tensor Convert(Device device, DataType dtype) const;
 

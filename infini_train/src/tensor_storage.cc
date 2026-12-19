@@ -2,11 +2,11 @@
 
 #include <algorithm>
 #include <atomic>
-#include <cmath>
 #include <cstring>
 #include <limits>
 #include <memory>
 #include <new>
+#include <optional>
 #include <stdexcept>
 #include <unordered_map>
 #include <utility>
@@ -18,8 +18,11 @@
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/layout_dispatch.h"
 #include "infini_train/include/scalar.h"
 #include "infini_train/include/tensor.h"
+
+#include "infini_train/src/layout_dispatch.h"
 
 namespace infini_train {
 namespace {
@@ -345,9 +348,12 @@ void *Tensor::LogicalStart() const {
 }
 
 const void *Tensor::DataPtr() const {
-  if (!IsContiguous())
-    throw std::logic_error("DataPtr requires a contiguous layout");
-  if (buffer_ && buffer_->in_use_ && legacy_argument != this) {
+  if (!IsContiguous()) {
+    LayoutPlan plan("DataPtr");
+    plan.PlanLayout({{*this, LayoutRole::kUnknown}}, nullptr);
+  }
+  if (buffer_ && buffer_->in_use_ && legacy_argument != this &&
+      !LayoutRead::Contains(this)) {
     throw std::logic_error("storage already borrowed");
   }
   return LogicalStart();
@@ -355,7 +361,8 @@ const void *Tensor::DataPtr() const {
 
 void *Tensor::DataPtr() {
   auto *data = const_cast<void *>(std::as_const(*this).DataPtr());
-  if (data && legacy_argument != this) buffer_->externally_mutable_ = true;
+  if (data && legacy_argument != this && !LayoutRead::Contains(this))
+    buffer_->externally_mutable_ = true;
   return data;
 }
 
@@ -403,20 +410,26 @@ TensorAccess::TensorAccess(const Tensor &tensor, bool write,
       buffer_(tensor.buffer_),
       write_(write) {
   if (write && tensor.overlapping_) throw std::logic_error("overlapping write");
-  if (buffer_->in_use_.exchange(true))
+  buffer_->Acquire();
+}
+
+void TensorBuffer::Acquire() {
+  if (in_use_.exchange(true))
     throw std::logic_error("storage already borrowed");
   try {
-    buffer_->WaitForUse();
+    WaitForUse();
   } catch (...) {
-    buffer_->in_use_ = false;
+    in_use_ = false;
     throw;
   }
 }
 
-TensorAccess::~TensorAccess() {
-  buffer_->RecordUse();
-  buffer_->in_use_ = false;
+void TensorBuffer::Release() {
+  RecordUse();
+  in_use_ = false;
 }
+
+TensorAccess::~TensorAccess() { buffer_->Release(); }
 
 void *TensorAccess::MutableDataPtr() {
   if (!write_) throw std::logic_error("read-only tensor access");
@@ -435,17 +448,63 @@ TensorAccess Tensor::ReadLayout() const {
 TensorAccess Tensor::BeginWrite() { return TensorAccess(*this, true, true); }
 
 void Tensor::Fill(Scalar value) {
-  if (!IsContiguous())
-    throw std::logic_error("Fill requires a contiguous target");
-  auto device = GetDevice();
+  LayoutPlan plan("Fill");
+  plan.PlanLayout({{*this, LayoutRole::kWrite}}, "Fill", nullptr,
+                  /*allow_legacy=*/true);
+  const auto device = GetDevice();
+  if (dtype_ == DataType::kBOOL ||
+      (device.IsPrivateUse1() && dtype_ != DataType::kFLOAT32))
+    plan.Reject("unsupported_dtype");
+  if (device.IsCUDA() && num_elements_ > INT32_MAX - 255)
+    plan.Reject("kernel_size_limit");
   if (!num_elements_) return;
-  auto self = shared_from_this();
   core::DeviceGuard guard(device);
-  auto kernel = Dispatcher::Instance().GetKernel({device.type(), "Fill"});
-  TensorAccess write(*this, /*write=*/true, /*include_layout=*/false);
-  LegacyArgument legacy(this);
-  write.MutableDataPtr();
-  kernel.Call<void>(self, value);
+  // A full overwrite never gathers the old contents.
+  auto target = IsContiguous()
+                    ? shared_from_this()
+                    : std::make_shared<Tensor>(dims_, dtype_, device);
+  {
+    TensorAccess write(*target, true, false);
+    LegacyArgument legacy(target.get());
+    auto kernel =
+        Dispatcher::Instance().GetKernel({device.type(), plan.Kernel()});
+    write.MutableDataPtr();
+    kernel.Call<void>(target, value);
+  }
+  plan.WriteBack(*this, *target, 0);
+}
+
+void AccumulateGradient(const std::shared_ptr<Tensor> &gradient, float rate,
+                        const std::shared_ptr<Tensor> &target) {
+  LayoutPlan plan("AccumulateGrad", true);
+  plan.PlanLayout(
+      {{*gradient, LayoutRole::kRead}, {*target, LayoutRole::kReadWrite}},
+      "AccumulateGrad");
+  const auto device = target->GetDevice();
+  if (gradient->Dims() != target->Dims() ||
+      gradient->Dtype() != target->Dtype())
+    plan.Reject("shape_or_dtype_mismatch");
+  if (device.IsPrivateUse1() ||
+      (device.IsCPU() && target->Dtype() != DataType::kFLOAT32) ||
+      (device.IsCUDA() && !IsFloatingPointDType(target->Dtype())))
+    plan.Reject("unsupported_dtype");
+  if (device.IsCUDA() && target->NumElements() > INT32_MAX)
+    plan.Reject("kernel_size_limit");
+  if (!target->NumElements()) return;
+  core::DeviceGuard guard(device);
+  auto input = plan.PrepareRead(gradient, 0);
+  auto result = plan.PrepareRead(target, 1);
+  {
+    LayoutRead read(*input);
+    auto write = result->BeginWrite();
+    LegacyArgument legacy(result.get());
+    auto kernel =
+        Dispatcher::Instance().GetKernel({device.type(), plan.Kernel()});
+    write.MutableDataPtr();
+    kernel.Call<void, const std::shared_ptr<Tensor> &, float,
+                const std::shared_ptr<Tensor> &>(input, rate, result);
+  }
+  plan.WriteBack(*target, *result, 1);
 }
 
 void Tensor::CopyHostData(const void *data, bool initializing) {
@@ -479,104 +538,126 @@ void Tensor::CopyFromHost(const void *data, size_t bytes) {
 }
 
 namespace {
-// InitLayout has proved all relative indices and their byte displacements
-// representable. Start from P, never add the storage offset a second time.
-void GatherCpu(const TensorAccess &src, void *dst, size_t count) {
-  const auto width = kDataTypeToSize.at(src.dtype);
-  const auto *input = static_cast<const uint8_t *>(src.data);
-  auto *output = static_cast<uint8_t *>(dst);
-  for (size_t linear = 0; linear < count; ++linear) {
-    size_t index = linear;
-    size_t relative = 0;
-    for (size_t i = src.dims.size(); i-- > 0;) {
-      relative += (index % src.dims[i]) * src.strides[i];
-      index /= src.dims[i];
-    }
-    std::memcpy(output + linear * width, input + relative * width, width);
+// Both pointers already include the offset. Exactly one side is dense.
+void CopyLayout(const TensorAccess &layout, void *dst, const void *src,
+                size_t count, bool scatter) {
+  if (!layout.device.IsCPU()) {
+    Dispatcher::Instance()
+        .GetKernel(
+            {layout.device.type(), scatter ? "LayoutScatter" : "LayoutGather"})
+        .Call<void, const TensorAccess &, void *, const void *>(layout, dst,
+                                                                src);
+    return;
+  }
+  const auto width = kDataTypeToSize.at(layout.dtype);
+  for (size_t i = 0; i < count; ++i) {
+    const auto offset = LayoutOffset(i, layout.dims, layout.strides);
+    std::memcpy(
+        static_cast<uint8_t *>(dst) + (scatter ? offset : i) * width,
+        static_cast<const uint8_t *>(src) + (scatter ? i : offset) * width,
+        width);
   }
 }
 }  // namespace
 
-void Tensor::CopyData(const Tensor &src, bool initializing) {
-  const auto dst_device = GetDevice();
+// Single prevalidated transfer. This never invokes a public operation or
+// replans. Aliasing is only allowed for disjoint dense windows.
+void Tensor::Transfer(const Tensor &src, bool initializing, LayoutPlan &plan,
+                      size_t argument, CopyKind kind) {
   const auto src_device = src.GetDevice();
-  if (dims_ != src.dims_ || dtype_ != src.dtype_) {
-    throw std::invalid_argument("CopyFrom shape or dtype mismatch");
-  }
-  if (!num_elements_) return;
-  const bool shared = SharesStorageWith(src);
-  if (shared && storage_offset_ == src.storage_offset_ &&
-      (strides_ == src.strides_ || (IsContiguous() && src.IsContiguous()))) {
-    return;
-  }
-  if (!IsContiguous())
-    throw std::logic_error("CopyFrom requires a contiguous target");
-  if (!src.IsContiguous() && !src_device.IsCPU()) {
-    throw std::logic_error("strided materialization requires CPU");
-  }
-
-  const bool intersects =
-      shared &&
-      (!src.IsContiguous() ||
-       static_cast<size_t>(std::abs(storage_offset_ - src.storage_offset_)) <
-           num_elements_);
-  if (intersects ||
-      (!src_device.IsCPU() && !dst_device.IsCPU() &&
-       dst_device != src_device) ||
-      (!src.IsContiguous() && !dst_device.IsCPU())) {
-    // Overlapping copies need a snapshot. Cross-accelerator copies have
-    // separate device guards for the two host staging transfers.
-    Tensor staging(dims_, dtype_, intersects ? src_device : Device());
-    staging.CopyData(src, true);
-    CopyData(staging, initializing);
-    return;
-  }
-
+  const auto dst_device = GetDevice();
   const auto device = dst_device.IsCPU() ? src_device : dst_device;
   core::DeviceGuard guard(device);
   auto *impl = core::GetDeviceGuardImpl(device.type());
   auto *stream = impl->GetStream(device);
-  TensorAccess write(*this, /*write=*/true, /*include_layout=*/false);
+  TensorAccess write(*this, true, !IsContiguous());
   const auto destination = [&]() {
     return initializing ? LogicalStart() : write.MutableDataPtr();
   };
-  if (shared) {
-    // Disjoint windows in the same buffer need just one event and version.
+  if (SharesStorageWith(src)) {
     impl->MemcpyAsync(destination(), src.LogicalStart(), SizeInBytes(),
                       core::MemcpyKind::kD2D, stream);
-    return;
+  } else {
+    TensorAccess read(src, false, !src.IsContiguous());
+    if (!src.IsContiguous()) {
+      CopyLayout(read, destination(), read.data, num_elements_, false);
+    } else if (!IsContiguous()) {
+      CopyLayout(write, destination(), read.data, num_elements_, true);
+    } else {
+      const auto direction = src_device == dst_device ? core::MemcpyKind::kD2D
+                             : dst_device.IsCPU()     ? core::MemcpyKind::kD2H
+                                                      : core::MemcpyKind::kH2D;
+      impl->MemcpyAsync(destination(), read.data, SizeInBytes(), direction,
+                        stream);
+      if (direction != core::MemcpyKind::kD2D) impl->SynchronizeStream(stream);
+    }
   }
-  TensorAccess read(src, /*write=*/false,
-                    /*include_layout=*/!src.IsContiguous());
-  if (!src.IsContiguous()) {
-    GatherCpu(read, destination(), num_elements_);
-    return;
-  }
-  const auto kind = src_device == dst_device ? core::MemcpyKind::kD2D
-                    : dst_device.IsCPU()     ? core::MemcpyKind::kD2H
-                                             : core::MemcpyKind::kH2D;
-  impl->MemcpyAsync(destination(), read.data, SizeInBytes(), kind, stream);
-  if (kind != core::MemcpyKind::kD2D) impl->SynchronizeStream(stream);
+  plan.Copied(kind, argument, src, *this);
 }
 
-void Tensor::CopyFrom(const Tensor &src) { CopyData(src, false); }
+void Tensor::CopyData(const Tensor &src, bool initializing, LayoutPlan &plan) {
+  if (!plan.PlanCopy(src, *this, initializing)) return;
+
+  const auto dst_device = GetDevice();
+  const auto src_device = src.GetDevice();
+  const bool snapshot = SharesStorageWith(src) && !plan.Direct();
+  const Tensor *input = &src;
+  std::optional<Tensor> packed, host, local;
+  if (snapshot ||
+      (!src.IsContiguous() && (!IsContiguous() || src_device != dst_device))) {
+    packed.emplace(dims_, dtype_, src_device);
+    packed->Transfer(src, true, plan, 0,
+                     snapshot ? CopyKind::kSnapshot : CopyKind::kGather);
+    input = &*packed;
+  }
+  if (!src_device.IsCPU() && !dst_device.IsCPU() && src_device != dst_device) {
+    host.emplace(dims_, dtype_, Device());
+    host->Transfer(*input, true, plan, 0, CopyKind::kTransfer);
+    input = &*host;
+  }
+  if (!IsContiguous() && input->GetDevice() != dst_device) {
+    local.emplace(dims_, dtype_, dst_device);
+    local->Transfer(*input, true, plan, 0, CopyKind::kTransfer);
+    input = &*local;
+  }
+  if (!IsContiguous()) {
+    Transfer(*input, initializing, plan, 1, CopyKind::kScatter);
+  } else {
+    Transfer(*input, initializing, plan, 0,
+             input->IsContiguous() ? CopyKind::kTransfer : CopyKind::kGather);
+  }
+}
+
+void Tensor::CopyFrom(const Tensor &src) {
+  LayoutPlan plan("CopyFrom");
+  CopyData(src, false, plan);
+}
 void Tensor::CopyFrom(const std::shared_ptr<Tensor> &src) { CopyFrom(*src); }
 
 Tensor Tensor::Convert(Device device, DataType dtype) const {
   Tensor result;
   if (device == GetDevice() && dtype == dtype_) {
     result = std::move(*Detach());
-  } else if (dtype == dtype_ || !num_elements_) {
+  } else if (!num_elements_) {
     result = Tensor(dims_, dtype, device);
-    if (num_elements_) result.CopyData(*this, true);
+  } else if (dtype == dtype_) {
+    result = Tensor(dims_, dtype, device);
+    LayoutPlan plan("ToDevice");
+    result.CopyData(*this, true, plan);
   } else {
+    LayoutPlan plan("Cast");
+    plan.PlanLayout({{*this, LayoutRole::kRead}}, "Cast");
+    if (device.IsPrivateUse1() || !kDataTypeToSize.contains(dtype))
+      plan.Reject("unsupported_dtype");
+    if (device.IsCUDA() && num_elements_ > UINT32_MAX - 255)
+      plan.Reject("kernel_size_limit");
     core::DeviceGuard guard(device);
-    auto input = Detach()->Contiguous();
-    TensorAccess read(*input, /*write=*/false, /*include_layout=*/false);
-    LegacyArgument legacy(input.get());
-    auto kernel = Dispatcher::Instance().GetKernel({device.type(), "Cast"});
+    auto input = plan.PrepareRead(Detach(), 0);
+    LayoutRead read(*input);
+    auto kernel =
+        Dispatcher::Instance().GetKernel({device.type(), plan.Kernel()});
     auto output = kernel.Call<std::shared_ptr<Tensor>>(input, dtype);
-    output->buffer_->RecordUse();
+    plan.Output(*output);
     result = *output;
   }
   result.copied_leaf_ = copied_leaf_;
@@ -597,20 +678,21 @@ class Tensor::ContiguousCopy final : public autograd::Function {
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &inputs) override {
-    return {inputs.front()->CopyLogical()};
+    return {inputs.front()->CopyLogical(false)};
   }
 
   std::vector<std::shared_ptr<Tensor>> Backward(
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override {
     // Identity in logical coordinates. Do not hand a borrowed seed to an
     // accumulator that may update its first incoming contribution in place.
-    return {grad_outputs.front()->CopyLogical()};
+    return {grad_outputs.front()->CopyLogical(true)};
   }
 };
 
-std::shared_ptr<Tensor> Tensor::CopyLogical() const {
+std::shared_ptr<Tensor> Tensor::CopyLogical(bool backward) const {
   auto result = std::make_shared<Tensor>(dims_, dtype_, GetDevice());
-  result->CopyData(*this, true);
+  LayoutPlan plan("Contiguous", backward);
+  result->CopyData(*this, true, plan);
   result->sequence_parallel_ = sequence_parallel_;
   result->is_expert_parallel_ = is_expert_parallel_;
   return result;
@@ -621,8 +703,6 @@ std::shared_ptr<Tensor> Tensor::Contiguous() {
   if (!self || !buffer_)
     throw std::logic_error("Contiguous requires a shared tensor");
   if (IsContiguous()) return self;
-  if (!GetDevice().IsCPU())
-    throw std::logic_error("strided materialization requires CPU");
   return std::make_shared<ContiguousCopy>()->Apply({self})[0];
 }
 

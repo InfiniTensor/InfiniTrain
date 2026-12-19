@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "infini_train/include/autocast.h"
+#include "infini_train/include/layout_dispatch.h"
 
 namespace infini_train {
 class Tensor;
@@ -128,6 +129,7 @@ class Function : public std::enable_shared_from_this<Function> {
 
  protected:
   FunctionCtx ctx_;
+  LayoutOptions layout_options_ = CurrentLayoutOptions();
 
  private:
   std::vector<std::pair<std::shared_ptr<Function>, int>> next_functions_;

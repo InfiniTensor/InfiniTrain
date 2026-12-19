@@ -157,6 +157,7 @@ const std::string &Function::type() const { return type_; }
 std::vector<std::shared_ptr<Tensor>> Function::Apply(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_GE(input_tensors.size(), 1);
+  layout_options_ = CurrentLayoutOptions();
   auto device = input_tensors[0]->GetDevice();
   core::DeviceGuard guard(device);
 
@@ -305,6 +306,7 @@ std::vector<std::shared_ptr<Tensor>> Function::Apply(
 
 void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
                                int grad_output_idx) {
+  LayoutGuard layout_guard(layout_options_);
   auto device = grad_output->GetDevice();
   core::DeviceGuard guard(device);
 

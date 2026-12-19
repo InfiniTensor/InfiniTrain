@@ -374,6 +374,12 @@ class Mul : public Function {
       const std::vector<std::shared_ptr<Tensor>> &output_tensors) override;
   std::vector<std::shared_ptr<Tensor>> Backward(
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
+
+ private:
+  std::weak_ptr<Tensor> saved_a_;
+  std::weak_ptr<Tensor> saved_b_;
+  uint64_t version_a_ = 0;
+  uint64_t version_b_ = 0;
 };
 
 class MulScalar : public Function {

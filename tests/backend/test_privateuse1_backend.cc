@@ -18,6 +18,7 @@
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/layout_dispatch.h"
 #include "infini_train/include/scalar.h"
 #include "infini_train/include/tensor.h"
 
@@ -244,8 +245,20 @@ void CheckStorageLifetime(Device device) {
                                       DataType::kFLOAT32, device);
   EXPECT_EQ(g_trace.allocations, 2);
   EXPECT_EQ(g_trace.recorded, g_trace.submitted);
+  const auto synchronized = g_trace.synchronized;
   dst->Fill(Scalar(1.0F));
   EXPECT_EQ(g_trace.recorded, g_trace.submitted);
+  EXPECT_GT(g_trace.submitted, synchronized);
+  EXPECT_EQ(g_trace.synchronized, synchronized);
+  auto log = std::make_shared<Feedback>(1);
+  {
+    LayoutGuard details({true, false, log});
+    dst->Fill(Scalar(1.0F));
+  }
+  ASSERT_EQ(log->records.size(), 1);
+  EXPECT_EQ(log->records.front().status, LayoutStatus::kSubmitted);
+  EXPECT_EQ(g_trace.synchronized, synchronized);
+  EXPECT_EQ(g_trace.allocations, 2);
   const auto base = reinterpret_cast<uintptr_t>(std::as_const(*dst).DataPtr());
   auto alias =
       std::make_shared<Tensor>(*dst, sizeof(float), std::vector<int64_t>{2});

@@ -1,0 +1,294 @@
+#include "infini_train/src/layout_dispatch.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <exception>
+#include <stdexcept>
+#include <string_view>
+#include <utility>
+
+#include "infini_train/include/autograd/grad_mode.h"
+#include "infini_train/include/dispatcher.h"
+#include "infini_train/include/layout_dispatch.h"
+#include "infini_train/include/tensor.h"
+
+namespace infini_train {
+namespace {
+thread_local LayoutOptions options;
+thread_local LayoutCounts counts;
+thread_local uint64_t parent_id = 0;
+thread_local uint64_t next_id = 0;
+thread_local const LayoutRead *current_read = nullptr;
+std::atomic<uint64_t> next_storage{1};
+
+bool SameMapping(const Tensor &src, const Tensor &dst) {
+  return src.SharesStorageWith(dst) &&
+         src.StorageOffset() == dst.StorageOffset() &&
+         (src.Strides() == dst.Strides() ||
+          (src.IsContiguous() && dst.IsContiguous()));
+}
+}  // namespace
+
+Feedback::Feedback(size_t capacity) : capacity(capacity) {
+  records.reserve(capacity);
+}
+
+const LayoutOptions &CurrentLayoutOptions() { return options; }
+LayoutCounts CurrentLayoutCounts() { return counts; }
+LayoutGuard::LayoutGuard(LayoutOptions settings)
+    : previous_(std::exchange(options, std::move(settings))) {}
+LayoutGuard::~LayoutGuard() { options = std::move(previous_); }
+
+LayoutRead::LayoutRead(const Tensor &tensor)
+    : tensor_(&tensor), data_(tensor.LogicalStart()), previous_(current_read) {
+  for (auto *it = previous_; it; it = it->previous_) {
+    if (tensor.buffer_ == it->lease_) {
+      current_read = this;
+      return;
+    }
+  }
+  lease_ = tensor.buffer_;
+  lease_->Acquire();
+  current_read = this;
+}
+
+LayoutRead::~LayoutRead() {
+  current_read = previous_;
+  if (lease_) lease_->Release();
+}
+
+const void *LayoutRead::Data() const { return data_; }
+
+bool LayoutRead::Contains(const Tensor *tensor) {
+  for (auto *it = current_read; it; it = it->previous_) {
+    if (it->tensor_ == tensor) return true;
+  }
+  return false;
+}
+
+size_t LayoutOffset(size_t linear, const std::vector<int64_t> &dims,
+                    const std::vector<int64_t> &strides) {
+  size_t relative = 0;
+  for (size_t d = dims.size(); d-- > 0;) {
+    relative += (linear % dims[d]) * strides[d];
+    linear /= dims[d];
+  }
+  return relative;
+}
+
+LayoutPlan::LayoutPlan(const char *op, bool backward)
+    : op_(op), exceptions_(std::uncaught_exceptions()) {
+  if (!options.enabled || !options.feedback) return;
+  if (options.feedback->records.size() == options.feedback->capacity) {
+    ++options.feedback->dropped;
+    return;
+  }
+  record_ = std::make_unique<LayoutRecord>();
+  record_->id = ++next_id;
+  record_->parent = parent_id;
+  record_->op = op;
+  record_->backward = backward;
+  record_->force_legacy = options.force_legacy;
+  record_->copies.reserve(4);
+  parent_id = record_->id;
+}
+
+LayoutPlan::~LayoutPlan() {
+  if (!options.enabled) return;
+  ++counts.calls[static_cast<size_t>(path_)];
+  if (!record_) return;
+  parent_id = record_->parent;
+  record_->path = path_;
+  record_->status = path_ == LayoutPath::kReject ? LayoutStatus::kRejected
+                    : std::uncaught_exceptions() > exceptions_
+                        ? LayoutStatus::kFailed
+                    : record_->device.IsCPU() ? LayoutStatus::kCompleted
+                                              : LayoutStatus::kSubmitted;
+  auto &sink = *options.feedback;
+  if (sink.records.size() < sink.capacity) {
+    sink.records.push_back(std::move(*record_));
+  } else {
+    ++sink.dropped;
+  }
+}
+
+void LayoutPlan::Select(LayoutPath path, const char *kernel,
+                        const char *reason) {
+  path_ = path;
+  kernel_ = kernel;
+  if (record_) {
+    record_->kernel = kernel;
+    record_->supports_layout =
+        path == LayoutPath::kDirect ||
+        (path == LayoutPath::kLegacy &&
+         std::all_of(record_->arguments.begin(), record_->arguments.end(),
+                     [](const auto &arg) { return arg.contiguous; }));
+    record_->reason = reason;
+  }
+}
+
+void LayoutPlan::Reject(const char *reason) {
+  Select(LayoutPath::kReject, "", reason);
+  throw std::logic_error(std::string(op_) + ": " + reason);
+}
+
+const char *LayoutPlan::Kernel() const { return kernel_; }
+bool LayoutPlan::Direct() const { return path_ == LayoutPath::kDirect; }
+
+void LayoutPlan::Check(const Tensor &t, LayoutRole role, bool noop) {
+  if (!t.buffer_) Reject("unbound_tensor");
+  const auto device = t.GetDevice();
+  if (record_) {
+    if (record_->arguments.empty()) record_->device = device;
+    auto &storage = t.buffer_->feedback_id_;
+    uint64_t id = storage.load();
+    if (!id) {
+      storage.compare_exchange_strong(id, next_storage++);
+      id = storage.load();
+    }
+    record_->arguments.push_back(
+        {role, device, t.Dtype(), t.Dims(), t.Strides(), t.StorageOffset(),
+         t.IsContiguous(), t.overlapping_, id, t.StorageVersion()});
+  }
+  if (role == LayoutRole::kUnknown) Reject("unknown_consumer");
+  if (noop || !t.NumElements()) return;
+  if (role == LayoutRole::kRead && t.buffer_->in_use_ &&
+      !LayoutRead::Contains(&t))
+    Reject("storage_borrowed");
+  if (role != LayoutRole::kRead) {
+    if (t.overlapping_) Reject("overlapping_write");
+    if (t.buffer_->in_use_) Reject("storage_borrowed");
+    if (t.StorageVersion() == UINT64_MAX) Reject("version_overflow");
+    if (autograd::GradMode::IsEnabled() && t.requires_grad_ &&
+        (!t.is_leaf_ || !t.IsContiguous() || !t.grad_accumulator_.expired() ||
+         !t.saved_binding_.expired() || t.copied_leaf_))
+      Reject("active_autograd_write");
+  }
+}
+
+void LayoutPlan::Output(const Tensor &output) {
+  output.buffer_->RecordUse();
+  if (record_) Check(output, LayoutRole::kWrite, true);
+}
+
+void LayoutPlan::PlanLayout(std::initializer_list<LayoutOperand> operands,
+                            const char *compact, const char *strided,
+                            bool allow_legacy) {
+  if (!operands.size()) Reject("missing_operands");
+  const Tensor &first = operands.begin()->tensor;
+  bool linear = true;
+  for (const auto &operand : operands) {
+    const auto &[t, role] = operand;
+    Check(t, role);
+    if (t.GetDevice() != first.GetDevice()) Reject("device_mismatch");
+    if (role != LayoutRole::kRead) {
+      for (const auto &other : operands) {
+        if (&other == &operand) continue;
+        if (t.SharesStorageWith(other.tensor)) Reject("aliased_update");
+      }
+    }
+    linear &= t.IsContiguous();
+  }
+  const auto device = first.GetDevice();
+  const auto has = [&](const char *key) {
+    return key && Dispatcher::Instance().HasKernel({device.type(), key});
+  };
+  if (!compact) Reject("unknown_consumer");
+  const bool force = options.force_legacy && allow_legacy;
+  if (!linear && strided && !force && has(strided)) {
+    Select(LayoutPath::kDirect, strided, "stride_supported");
+    return;
+  }
+  if (!has(compact)) Reject("missing_kernel");
+  if (!linear && !device.IsCPU()) {
+    for (const auto &[t, role] : operands) {
+      if (t.IsContiguous()) continue;
+      if (!device.IsCUDA() || t.Dims().size() > kMaxCudaLayoutRank)
+        Reject("unsupported_layout");
+      if (role != LayoutRole::kWrite && !has("LayoutGather"))
+        Reject("missing_gather");
+      if (role != LayoutRole::kRead && !has("LayoutScatter"))
+        Reject("missing_scatter");
+    }
+  }
+  if (!linear && strided && !allow_legacy) Reject("missing_kernel");
+  if (force || (!linear && strided)) {
+    Select(LayoutPath::kLegacy, compact,
+           force ? "forced_legacy" : "missing_kernel");
+  } else if (!linear) {
+    Select(LayoutPath::kMaterialize, compact, "layout_unsupported");
+  } else {
+    Select(LayoutPath::kDirect, compact, "contiguous");
+  }
+}
+
+bool LayoutPlan::PlanCopy(const Tensor &src, const Tensor &dst,
+                          bool initializing) {
+  const bool noop = !src.NumElements() || SameMapping(src, dst);
+  Check(src, LayoutRole::kRead);
+  Check(dst, LayoutRole::kWrite, initializing || noop);
+  if (src.Dims() != dst.Dims() || src.Dtype() != dst.Dtype()) {
+    Select(LayoutPath::kReject, "", "shape_or_dtype_mismatch");
+    throw std::invalid_argument("CopyFrom shape or dtype mismatch");
+  }
+  if (noop) {
+    Select(LayoutPath::kDirect, "", "no_op");
+    return false;
+  }
+  const auto check = [&](const Tensor &t, const char *key) {
+    if (t.IsContiguous() || t.GetDevice().IsCPU()) return;
+    if (!t.GetDevice().IsCUDA() || t.Dims().size() > kMaxCudaLayoutRank)
+      Reject("unsupported_layout");
+    if (!Dispatcher::Instance().HasKernel({t.GetDevice().type(), key}))
+      Reject("missing_kernel");
+  };
+  check(src, "LayoutGather");
+  check(dst, "LayoutScatter");
+  if (!src.IsContiguous() || !dst.IsContiguous()) {
+    Select(LayoutPath::kMaterialize,
+           !src.IsContiguous() ? "LayoutGather" : "LayoutScatter",
+           std::string_view(op_) == "Contiguous" ? "explicit_request"
+                                                 : "layout_unsupported");
+  } else if (src.SharesStorageWith(dst) &&
+             static_cast<size_t>(
+                 std::abs(src.StorageOffset() - dst.StorageOffset())) <
+                 src.NumElements()) {
+    Select(LayoutPath::kMaterialize, "MemcpyAsync", "alias_snapshot");
+  } else {
+    Select(LayoutPath::kDirect, "MemcpyAsync", "contiguous");
+  }
+  return true;
+}
+
+std::shared_ptr<Tensor> LayoutPlan::PrepareRead(
+    const std::shared_ptr<Tensor> &src, size_t argument) {
+  if (Direct() || src->IsContiguous()) return src;
+  auto packed =
+      std::make_shared<Tensor>(src->Dims(), src->Dtype(), src->GetDevice());
+  packed->Transfer(*src, true, *this, argument, CopyKind::kGather);
+  return packed;
+}
+
+void LayoutPlan::WriteBack(Tensor &dst, const Tensor &temporary,
+                           size_t argument) {
+  if (&dst == &temporary) return;
+  if (path_ == LayoutPath::kReject || !temporary.IsContiguous() ||
+      dst.SharesStorageWith(temporary) ||
+      dst.GetDevice() != temporary.GetDevice() ||
+      dst.Dims() != temporary.Dims() || dst.Dtype() != temporary.Dtype())
+    Reject("invalid_writeback");
+  dst.Transfer(temporary, false, *this, argument, CopyKind::kScatter);
+}
+
+void LayoutPlan::Copied(CopyKind kind, size_t argument, const Tensor &src,
+                        const Tensor &dst) {
+  if (!options.enabled) return;
+  ++counts.copies;
+  counts.bytes += src.SizeInBytes();
+  if (record_) {
+    record_->copies.push_back(
+        {kind, argument, src.GetDevice(), dst.GetDevice(), src.SizeInBytes()});
+  }
+}
+}  // namespace infini_train
