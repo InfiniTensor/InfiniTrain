@@ -183,10 +183,107 @@ OMP_NUM_THREADS=20 OMP_PROC_BIND=close OMP_PLACES=cores MKL_NUM_THREADS=20 \
   --device cpu --bs 128 --warmup 8 --steps 30 --threads 20 --workers 0
 ```
 
+## 对齐后性能复核与 RTX 4090 补充实验（2026-12-19）
+
+以下实验使用最终对齐代码重新采集；RTX 3090 与 2×RTX 4090 结果用于补充跨架构证据和定位瓶颈，不替代上文 RTX 5090 指定平台的历史记录。指定的双 RTX 5090 主机当前无法连接，因此 5090 对齐后复测仍列为待办。
+
+### RTX 3090 对齐版算子与端到端复核
+
+环境：单 RTX 3090，驱动 595.99.02，CUDA 13.0.88，cuDNN 9.20.0，PyTorch 2.13.0+cu130；`OMP_NUM_THREADS=1`。PyTorch 参考分两种口径：`det` 关闭 TF32 并开启 `cudnn.deterministic=True`、`cudnn.benchmark=False`、`torch.use_deterministic_algorithms(True)`、`CUBLAS_WORKSPACE_CONFIG=:4096:8`；`bench` 关闭 TF32、`cudnn.benchmark=True`（与 `example/cifar10/bench_torch_train.py` 的默认性能对照一致）。
+
+对齐版新增 dense 3×3 确定性 plan 选择：在过滤后的确定性 cuDNN engine 中对每个几何形状做一次 3 次重复 CUDA event 计时，仅当某个 engine 比 heuristic 首 plan 快至少 5% 时才切换；1×1 卷积、depthwise 与 BN 保持原实现。该改动让 ResNet-18 的 3×3 反向明显下降，同时全部 14 个 CUDA 对齐 case 仍通过（ResNet-18 5-step loss 最大相对偏差由 2.822e-09 变为 4.988e-03，仍低于 1e-2 阈值；MobileNetV2 保持逐元素 0）。
+
+| 算子用例（batch=128, 前向+反向 ms） | InfiniTrain 对齐版 | PyTorch det | Infini / det | PyTorch bench | Infini / bench |
+|---|---:|---:|---:|---:|---:|
+| ResNet stem 3×3 | 0.6183 | 0.6697 | 0.92× | 0.4140 | 1.49× |
+| ResNet layer1 3×3 | 1.7402 | 2.2994 | 0.76× | 1.7108 | 1.02× |
+| ResNet layer2 3×3 | 0.5467 | 0.6488 | 0.84× | 0.4458 | 1.23× |
+| ResNet layer3 3×3 | 0.8616 | 0.9777 | 0.88× | 0.5045 | 1.71× |
+| ResNet layer4 3×3 | 2.0034 | 2.8567 | 0.70× | 0.9031 | 2.22× |
+| MobileNetV2 depthwise 32×32 | 0.2590 | 0.3907 | 0.66× | 0.4167 | 0.62× |
+| MobileNetV2 pointwise 1×1 | 0.6891 | 0.7517 | 0.92× | 0.5473 | 1.26× |
+| MobileNetV2 depthwise 16×16 s2 | 0.1561 | 0.1828 | 0.85× | 0.1610 | 0.97× |
+| MobileNetV2 pointwise 1×1（16×16） | 0.4938 | 0.5064 | 0.98× | 0.4476 | 1.10× |
+| MobileNetV2 depthwise 8×8 s2 | 0.0794 | 0.1134 | 0.70× | 0.0994 | 0.80× |
+
+完整算子基准（57 条数据记录，覆盖 Conv/ReLU/ReLU6/MaxPool/BN/Linear/Add）见 `example/cifar10/results/rtx3090-aligned-operators.csv`；同机端到端结果见 `example/cifar10/results/rtx3090-aligned-e2e-compute.csv`，PyTorch deterministic / benchmark 日志为 `example/cifar10/results/rtx3090-torch-det.csv`、`example/cifar10/results/rtx3090-torch-bench.csv`。BN 小 shape 与 ReLU/ReLU6 反传通常明显快于 PyTorch（例如 ReLU 反传 0.124 vs 0.298 ms，BN 1280×1 前向+反向 0.064 vs 0.108 ms），但未逐一在此表展开。
+
+端到端 compute-only（合成数据，含前向、反向与 SGD，warmup=5、30 步均值，单位 img/s）：
+
+| 模型 | batch | InfiniTrain | PyTorch det | Infini / det | PyTorch bench | Infini / bench |
+|---|---:|---:|---:|---:|---:|---:|
+| ResNet-18 | 32 | 2,757.6 | 2,301.5 | 1.20× | 3,094.4 | 0.89× |
+| ResNet-18 | 64 | 3,319.6 | 2,750.8 | 1.21× | 3,768.2 | 0.88× |
+| ResNet-18 | 128 | 3,679.8 | 3,199.5 | 1.15× | 4,230.2 | 0.87× |
+| ResNet-18 | 256 | 3,693.2 | 3,454.8 | 1.07× | 4,371.6 | 0.85× |
+| MobileNetV2 | 32 | 4,476.1 | 3,317.3 | 1.35× | 5,626.3 | 0.80× |
+| MobileNetV2 | 64 | 5,321.0 | 4,676.3 | 1.14× | 8,055.4 | 0.66× |
+| MobileNetV2 | 128 | 6,931.2 | 6,158.9 | 1.13× | 9,525.7 | 0.73× |
+| MobileNetV2 | 256 | 8,044.1 | 7,261.0 | 1.11× | 10,307.0 | 0.78× |
+
+即：在与对齐口径一致的确定性 PyTorch 下，InfiniTrain 两个模型 8 个 batch 点全部更快（1.07–1.35×）；但相对默认 `cudnn.benchmark=True` 的 PyTorch 为 0.66–0.89×，差距来自 PyTorch benchmark 模式会选非确定性/近似归约的更快 cuDNN engine，而当前默认路径为保证数值对齐与重复性只使用确定性 engine。该结果仍高于 ResNet-18 0.60× 的参考线。
+
+### 2×RTX 4090 正确性与 compute-only 性能补充
+
+环境：2×NVIDIA GeForce RTX 4090（24 GB/卡），驱动 570.124.06，CUDA 12.8.93，cuDNN 9.8.0.87，NCCL 2.25.1；宿主机 128 逻辑核；`OMP_NUM_THREADS=1`。InfiniTrain Release 构建，`USE_CUDA=ON`、`USE_CUDNN=ON`、`USE_NCCL=ON`，sm_89。该机 PyTorch 只有 CPU 版，因此本机只报告 InfiniTrain 的绝对吞吐与双卡 DDP 正确性/扩展，不构造不可比的跨设备 PyTorch 比值。
+
+此前在单卡 RTX 3090 主机上按定义跳过的两个模型级 DDP 测试，在双 RTX 4090 上实际执行并通过：
+
+| 测试 | 结果 | 实测误差 |
+|---|---|---:|
+| `tests/distributed/test_ddp_grad_sync` | PASS（2-rank NCCL，Linear 梯度同步 + BN buffer broadcast） | 梯度 max_abs **7.451e-09**（阈值 1e-5） |
+| `tests/distributed/test_ddp_mobilenet_sync` | PASS（2-rank NCCL，MobileNetV2 全模型梯度同步 + BN buffer broadcast） | 梯度 max_abs **1.118e-08**（阈值 1e-4） |
+
+两者均确认两 rank 梯度与单卡参考一致、两 rank 之间一致且有限值，BN running statistics 广播后与 rank 0 一致。
+
+合成数据 compute-only（warmup=5、30 步，含前向、反向、SGD）：
+
+| 模型 | batch | InfiniTrain img/s |
+|---|---:|---:|
+| ResNet-18 | 32 | 4,707.6 |
+| ResNet-18 | 64 | 6,448.3 |
+| ResNet-18 | 128 | 7,138.0 |
+| ResNet-18 | 256 | 7,311.6 |
+| MobileNetV2 | 32 | 5,492.3 |
+| MobileNetV2 | 64 | 8,482.8 |
+| MobileNetV2 | 128 | 10,670.3 |
+| MobileNetV2 | 256 | 12,591.3 |
+
+同机算子基准（batch=128 前向+反向，ms）例如：ResNet stem 0.296、layer1 0.848、layer2 0.221、layer3 0.346、layer4 0.858；MobileNetV2 depthwise 0.138/0.074/0.042、pointwise 0.535/0.328；ReLU/ReLU6 前向 0.022、反向 0.111，MaxPool 前向 0.019；完整 57 条算子记录（文件 61 行）随仓库 `example/cifar10/results/rtx4090-operators.csv` 保存，合成端到端与真实 CIFAR DDP 日志分别为 `example/cifar10/results/rtx4090-e2e-compute.csv`、`rtx4090-cifar-ddp.log`，DDP 测试日志为 `rtx4090-ddp-tests.log`。
+
+### 2×RTX 4090 真实 CIFAR-10 DDP 复测
+
+使用完整 CIFAR-10 训练/测试 binary，FP32，padding=4 随机裁剪 + 水平翻转 + Normalize，SGD(lr=0.1, momentum=0.9, wd=5e-4) + cosine；`OMP_NUM_THREADS=1`，双卡通过 `infini_run --nproc_per_node=2` 启动两个进程，4 epochs 中跳过第 1 个 plan warmup epoch，统计 epochs 2–4 平均每 rank 吞吐。固定全局 batch 的口径下，单卡使用与双卡全局 batch 相同的 batch，双卡每 rank 使用一半，故两卡合计吞吐 = 每 rank 吞吐 × 2。
+
+| 模型 / 全局 batch | 运行 | 每 epoch 平均吞吐（epochs 2–4） | 相对单卡 | 每卡峰值显存 |
+|---|---|---:|---:|---:|
+| ResNet-18 / 256 | 单卡 bs=256 | 7,177.97 img/s | 1.00× | 14,467 MB |
+| ResNet-18 / 256 | 双卡 DDP，每卡 bs=128，1 MiB bucket | 5,895.87 img/s/rank = **11,791.73 img/s** 合计 | **1.64×** | 10,254 MB |
+| MobileNetV2 / 128 | 单卡 bs=128 | 10,508.77 img/s | 1.00× | 2,177 MB |
+| MobileNetV2 / 128 | 双卡 DDP，每卡 bs=64，1 MiB bucket | 6,728.80 img/s/rank = **13,457.60 img/s** 合计 | **1.28×** | 2,048 MB |
+| MobileNetV2 / 128 | 双卡 DDP，每卡 bs=64，25 MiB bucket | 6,489.60 img/s/rank = **12,979.20 img/s** 合计 | **1.24×** | 2,046 MB |
+
+在 2×4090 上 ResNet-18 固定全局 batch 强扩展 **1.64×**，超过 1.5× 参考线；MobileNetV2 固定全局 batch=128 的强扩展为 **1.28×**（1 MiB bucket 优于 25 MiB bucket 的 1.24×），低于 1.5×。作为补充，单卡 batch=64 合成 compute-only 吞吐为 8,482.8 img/s，因此按每卡 batch 相同的吞吐扩展为 13,457.6 / 8,482.8 = **1.59×**；两种扩展口径不能混用。MobileNetV2 双卡固定全局 batch 低于单卡 1.5×，从每步耗时看卷积计算仅约 6 ms，而双卡每 rank 步长升至约 9.5 ms；这与其 BN running-stat buffer 广播、梯度分桶通信/同步在短步长下占比升高一致，但尚未做逐项耗时分解，不能断言精确归因。`nthread_per_process=2`（同进程双线程）实测每卡 6,616.6 img/s，与多进程结果接近。该结果表明 MobileNetV2 DDP 仍需进一步压缩通信/buffer 广播开销才能在所有硬件上稳定达到 1.5×；历史 5090 独占 1.503× 记录保留，但不把它外推到 4090。2×4090 上 `test_ddp_grad_sync` 与 `test_ddp_mobilenet_sync` 均实际执行通过（梯度误差 7.451e-09 / 1.118e-08，buffer broadcast 通过）。
+
+### Nsight Compute 采集尝试与限制
+
+在两台主机分别尝试 Nsight Compute 2025.1.1（RTX 4090，`ncu --metrics gpu__time_duration.sum ...`）与 Nsight Compute 2026.3.1（RTX 3090），均在第一个 kernel 前返回：
+
+```text
+==ERROR== ERR_NVGPUCTRPERM - The user does not have permission to access NVIDIA GPU Performance Counters on the target device 0.
+```
+
+两台机器均未启用管理员级性能计数器权限，无法在本环境获得 SM/内存吞吐、occupancy 等硬件计数器；这是环境权限限制，不是采集脚本错误。上述 RTX 5090 事件级 profiling、RTX 3090/4090 算子 event 计时与双卡 DDP 日志仍可作为已测得证据；Nsight Compute 硬件指标需在启用 `NVreg_RestrictProfilingToAdminUsers=0`（或授予性能计数器权限）的机器上复跑同一条 `bench_train`/`bench_vision_ops` 命令后补充。Nsight Systems（local RTX 3090，`nsys profile --trace=cuda`）可运行，但其 timeline 中包含首次 geometry 的 cuDNN plan 计时试验 kernel，未作为稳态占比报告。
+
+### 算法 / plan 策略 A/B 观察（RTX 3090）
+
+在临时实验分支中放宽 `conv.cu` 的 plan 过滤并允许计时选择时，ResNet layer4 前向+反向可降到约 0.86–0.90 ms（相对当前确定性实现约 2.2–2.3×），stem 从约 0.62 ms 降到 0.29–0.31 ms；但这类 engine 含非确定性/降精度归约，连续两次 5-step 运行文件不一致，且 5-step loss 最大相对偏差 ResNet-18 为 1.405e-02、MobileNetV2 为 1.323e-02，超过 1e-2 阈值，因此未作为默认路径。仅对 dense 1×1 计时确定性候选则让 MobileNetV2 5-step loss 相对偏差升到 4.644e-02，因此 1×1 保留 heuristic 首 plan。仅对 dense 3×3 采用 5% 阈值选择确定性候选是达到“性能提升 + 14/14 对齐通过 + 重复运行一致”的组合；这也是当前实现的取舍依据。
+
 ## 尚缺的性能验收数据
 
 - CPU 两模型 CIFAR-10 20 epoch 精度均已完成；CPU 端到端 CIFAR 吞吐因与其他任务并发，不用于独占性能对比，独占结论以 compute-only 表为准。
-- MobileNetV2 DDP 多进程 NUMA 绑定与 1 MiB bucket 初测达到约 1.503×，全模型 eval BN 梯度同步通过；独占复测及进一步优化尚未完成。
-- RTX 5090 已完成两模型 batch 32/128 的 32×32 算子级 event profiling 和 depthwise 历史前后对照；不同输入尺寸、Nsight 硬件指标、可重建的基线和更多算法对照仍待补充。
+- MobileNetV2 DDP：历史 RTX 5090（与 CPU 任务并发）约 1.503×；2×RTX 4090 独占复测固定全局 batch=128 为 1.28×（按每卡 batch 相同口径为 1.59×），全模型梯度同步与 buffer broadcast 在两个平台上均通过；进一步压缩 BN buffer 广播/通信开销仍需实现。指定 5090 主机当前 SSH 不可达，独占 5090 复测待机器恢复。
+- Profiling：RTX 5090 已完成两模型 batch 32/128 的 32×32 算子级 event profiling、depthwise 历史前后对照，并在 RTX 3090/4090 上补充了最终对齐版算子 event 计时；Nsight Compute 在两台可访问主机上均因 `ERR_NVGPUCTRPERM` 权限不足无法采集硬件计数器，需在授权机器上复跑。
+- 算法候选：已用 A/B 实验比较确定性 heuristic、确定性 3×3 计时选择、1×1 计时选择与放宽非确定性/降精度 engine 的吞吐和 5-step 对齐误差；自写 im2col+GEMM / Winograd / implicit-GEMM 候选尚未落地。
 - FP16/BF16 两个模型均已完成 20 epoch 精度测量；独占设备吞吐仍需复测。
 - CPU ResNet-18 的 32/64/128/256 吞吐曲线和 MobileNetV2 batch128 对照已补；CPU batch64 结果仅领先约2%，适合后续复测。

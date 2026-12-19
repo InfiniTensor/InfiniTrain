@@ -1,0 +1,8 @@
+infini,resnet18,compute,bs32,step_ms,11.6035,data_ms,0.0007,img_s,2757.6
+infini,resnet18,compute,bs64,step_ms,19.2786,data_ms,0.0009,img_s,3319.6
+infini,resnet18,compute,bs128,step_ms,34.7835,data_ms,0.0010,img_s,3679.8
+infini,resnet18,compute,bs256,step_ms,69.3151,data_ms,0.0014,img_s,3693.2
+infini,mobilenetv2,compute,bs32,step_ms,7.1484,data_ms,0.0007,img_s,4476.1
+infini,mobilenetv2,compute,bs64,step_ms,12.0271,data_ms,0.0007,img_s,5321.0
+infini,mobilenetv2,compute,bs128,step_ms,18.4663,data_ms,0.0010,img_s,6931.2
+infini,mobilenetv2,compute,bs256,step_ms,31.8235,data_ms,0.0010,img_s,8044.1
