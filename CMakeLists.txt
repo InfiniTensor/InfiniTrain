@@ -115,7 +115,7 @@ if(USE_CUDA)
   file(GLOB_RECURSE CUDA_KERNELS ${PROJECT_SOURCE_DIR}/infini_train/src/*.cu)
 
   add_library(infini_train_cuda_kernels STATIC ${CUDA_KERNELS})
-  set_target_properties(infini_train_cuda_kernels PROPERTIES CUDA_ARCHITECTURES "75;80;90")
+  set_target_properties(infini_train_cuda_kernels PROPERTIES CUDA_ARCHITECTURES "75;80;90;120")
 
   target_link_libraries(infini_train_cuda_kernels
     PUBLIC
@@ -239,6 +239,47 @@ add_executable(mnist
   example/mnist/net.cc
 )
 link_infini_train_exe(mnist)
+
+add_executable(conv2d_test
+  example/conv2d_test/main.cc
+)
+link_infini_train_exe(conv2d_test)
+
+add_executable(pool_test
+  example/conv2d_test/pool_test.cc
+)
+link_infini_train_exe(pool_test)
+
+add_executable(bn_test
+  example/conv2d_test/bn_test.cc
+)
+link_infini_train_exe(bn_test)
+
+add_executable(resnet18_test
+  example/cifar10/resnet18.cc
+  example/cifar10/resnet18_test.cc
+)
+link_infini_train_exe(resnet18_test)
+
+add_executable(cifar10_train
+  example/cifar10/resnet18.cc
+  example/cifar10/train.cc
+  example/cifar10/rng_state.cc
+)
+link_infini_train_exe(cifar10_train)
+
+add_executable(mobilenetv2_test
+  example/cifar10/mobilenetv2.cc
+  example/cifar10/mobilenetv2_test.cc
+)
+link_infini_train_exe(mobilenetv2_test)
+
+add_executable(mobilenetv2_train
+  example/cifar10/mobilenetv2.cc
+  example/cifar10/mobilenetv2_train.cc
+  example/cifar10/rng_state.cc
+)
+link_infini_train_exe(mobilenetv2_train)
 
 add_executable(gpt2
   example/gpt2/main.cc

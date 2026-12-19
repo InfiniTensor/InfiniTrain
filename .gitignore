@@ -8,3 +8,25 @@ build/
 
 __pycache__/
 /data/
+
+# 赛题提交要求：对齐权重与中间数据（.safetensors / .bin）统一放这里，但不提交大体积文件
+example/cifar10/weights/
+
+# 其他本地构建目录（如 CPU-only 复现用的 build-cpu/），同 build/ 一样不入库
+build-*/
+
+# 常见大体积二进制 / 中间产物，均为本地生成或外部下载，不入库
+*.safetensors
+*.npy
+*.ckpt
+*.pt
+*.pth
+cifar-10-binary.tar.gz
+cifar-10-batches-bin/
+
+# CIFAR-10 数据集转换产物：train.cc:49-50 运行时从 --data_dir 读取，属运行时输入
+# 只按明确文件名忽略，不用 *.bin 通配，以免 blanket 忽略源码所需/应被追踪的 .bin 文件
+train_images.bin
+train_labels.bin
+test_images.bin
+test_labels.bin

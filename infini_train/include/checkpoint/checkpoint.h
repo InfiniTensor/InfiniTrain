@@ -37,6 +37,7 @@ struct TrainerState {
   int cp_size = 1;
   int pp_size = 1;
   int vpp_size = 1;
+  int64_t epoch = 0;
 };
 
 class Checkpoint {

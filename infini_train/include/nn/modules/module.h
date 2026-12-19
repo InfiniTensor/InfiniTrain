@@ -145,12 +145,18 @@ class Module : public std::enable_shared_from_this<Module> {
   std::shared_ptr<infini_train::HookHandle> RegisterBackwardPostHook(
       ModulePostHook hook);
 
+
+ // --- train/eval mode ---
+ virtual void Train(bool mode = true);
+ virtual void Eval();
+ bool IsTraining() const { return training_; }
  protected:
   Device device_;
   const std::string type_ = kUndefinedType;
   std::unordered_map<std::string, std::shared_ptr<Module>> modules_;
   std::unordered_map<std::string, std::shared_ptr<Tensor>> parameters_;
   std::unordered_map<std::string, std::shared_ptr<Tensor>> buffers_;
+  bool training_ = true;  // default: training mode
 
   std::vector<ModulePreHook> forward_pre_hooks_;
   std::vector<ModulePostHook> forward_post_hooks_;

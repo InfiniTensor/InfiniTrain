@@ -61,41 +61,45 @@ ResumeFromCheckpointResult ResumeFromCheckpoint(
   Checkpoint::Load(checkpoint_dir, *args.model, args.optimizer.get(),
                    args.state, args.lr_scheduler.get());
 
-  CHECK_EQ(args.state.n_layer, args.model_config.n_layer)
-      << "n_layer mismatch: ckpt=" << args.state.n_layer
-      << ", config=" << args.model_config.n_layer;
-  CHECK_EQ(args.state.n_head, args.model_config.n_head)
-      << "n_head mismatch: ckpt=" << args.state.n_head
-      << ", config=" << args.model_config.n_head;
-  CHECK_EQ(args.state.n_kv_head, args.model_config.n_kv_head)
-      << "n_kv_head mismatch: ckpt=" << args.state.n_kv_head
-      << ", config=" << args.model_config.n_kv_head;
-  CHECK_EQ(args.state.n_embd, args.model_config.n_embd)
-      << "n_embd mismatch: ckpt=" << args.state.n_embd
-      << ", config=" << args.model_config.n_embd;
-  if (args.state.original_vocab_size > 0) {
-    CHECK_EQ(args.state.original_vocab_size,
-             args.model_config.original_vocab_size)
-        << "original_vocab_size mismatch: ckpt="
-        << args.state.original_vocab_size
-        << ", config=" << args.model_config.original_vocab_size;
-    CHECK_GE(args.state.padded_vocab_size, args.state.original_vocab_size)
-        << "Checkpoint padded vocabulary cannot represent its logical "
-           "vocabulary";
-  } else {
-    // Legacy trainer_state.json only stored the padded vocab size.
-    CHECK_GE(args.state.padded_vocab_size,
-             args.model_config.original_vocab_size)
-        << "Legacy checkpoint vocabulary cannot represent the configured "
-           "logical vocabulary";
+  if (!args.skip_model_config_validation) {
+    CHECK_EQ(args.state.n_layer, args.model_config.n_layer)
+        << "n_layer mismatch: ckpt=" << args.state.n_layer
+        << ", config=" << args.model_config.n_layer;
+    CHECK_EQ(args.state.n_head, args.model_config.n_head)
+        << "n_head mismatch: ckpt=" << args.state.n_head
+        << ", config=" << args.model_config.n_head;
+    CHECK_EQ(args.state.n_kv_head, args.model_config.n_kv_head)
+        << "n_kv_head mismatch: ckpt=" << args.state.n_kv_head
+        << ", config=" << args.model_config.n_kv_head;
+    CHECK_EQ(args.state.n_embd, args.model_config.n_embd)
+        << "n_embd mismatch: ckpt=" << args.state.n_embd
+        << ", config=" << args.model_config.n_embd;
+    if (args.state.original_vocab_size > 0) {
+      CHECK_EQ(args.state.original_vocab_size,
+               args.model_config.original_vocab_size)
+          << "original_vocab_size mismatch: ckpt="
+          << args.state.original_vocab_size
+          << ", config=" << args.model_config.original_vocab_size;
+      CHECK_GE(args.state.padded_vocab_size, args.state.original_vocab_size)
+          << "Checkpoint padded vocabulary cannot represent its logical "
+             "vocabulary";
+    } else {
+      // Legacy trainer_state.json only stored the padded vocab size.
+      CHECK_GE(args.state.padded_vocab_size,
+               args.model_config.original_vocab_size)
+          << "Legacy checkpoint vocabulary cannot represent the configured "
+             "logical vocabulary";
+    }
   }
   result.global_step = static_cast<int>(args.state.global_step);
   result.consumed_train_samples = static_cast<size_t>(
       std::max<int64_t>(args.state.consumed_train_samples, 0));
+  result.epoch = args.state.epoch;
   if (args.rank.IsMainRank()) {
     LOG(INFO) << std::format(
-        "Resume training from step {}, consumed_train_samples {}",
-        args.state.global_step, args.state.consumed_train_samples);
+        "Resume training from step {}, epoch {}, consumed_train_samples {}",
+        args.state.global_step, args.state.epoch,
+        args.state.consumed_train_samples);
   }
   return result;
 }
@@ -106,8 +110,10 @@ void SaveCheckpoint(const SaveCheckpointArgs &args) {
             args.optimizer) == nullptr)
       << "Checkpoint save does not support DistributedOptimizer/ZeRO optimizer "
          "state; use zero_stage=0";
-  CHECK_GT(args.original_vocab_size, 0);
-  CHECK_GE(args.padded_vocab_size, args.original_vocab_size);
+  if (!args.skip_vocab_validation) {
+    CHECK_GT(args.original_vocab_size, 0);
+    CHECK_GE(args.padded_vocab_size, args.original_vocab_size);
+  }
   const auto checkpoint_start = std::chrono::high_resolution_clock::now();
   // Snapshot training progress and the topology that produced this checkpoint.
   TrainerState state{.global_step = args.global_step,
@@ -124,7 +130,8 @@ void SaveCheckpoint(const SaveCheckpointArgs &args) {
                      .sp_size = args.sp_size,
                      .cp_size = args.cp_size,
                      .pp_size = args.pp_size,
-                     .vpp_size = args.vpp_size};
+                     .vpp_size = args.vpp_size,
+                     .epoch = args.epoch};
   const auto iteration_dir =
       args.checkpoint_root_dir.empty()
           ? args.save_dir
@@ -132,6 +139,14 @@ void SaveCheckpoint(const SaveCheckpointArgs &args) {
                 std::format("iter_{:07d}", args.global_step);
   Checkpoint::Save(iteration_dir, args.model, args.optimizer, state,
                    args.lr_scheduler);
+
+  // Atomic publication: write every payload (framework states plus optional
+  // caller-owned state such as the sampler/RNG) before swapping the latest
+  // pointer. A resume racing with a save must never see a published iteration
+  // whose payload is incomplete.
+  if (args.rank.IsMainRank() && args.pre_commit != nullptr) {
+    args.pre_commit(iteration_dir);
+  }
 
   if (args.rank.IsMainRank() && !args.checkpoint_root_dir.empty()) {
     const auto latest =

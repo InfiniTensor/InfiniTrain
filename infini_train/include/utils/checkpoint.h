@@ -13,8 +13,9 @@ namespace infini_train::utils::checkpoint {
 using CheckpointForwardFn = std::function<std::vector<std::shared_ptr<Tensor>>(
     const std::vector<std::shared_ptr<Tensor>> &)>;
 
-// RNG state preservation is not implemented. Random ops such as Dropout cannot
-// be replayed consistently; preserve_rng_state=true is rejected.
+// preserve_rng_state=true captures and replays the CPU global mt19937 state
+// for recomputation. CUDA RNG states and the USE_OMP thread-local generators
+// used by nn::init are not covered; see include/rng.h.
 std::vector<std::shared_ptr<Tensor>> Checkpoint(
     const CheckpointForwardFn &forward_fn,
     const std::vector<std::shared_ptr<Tensor>> &inputs,
