@@ -44,7 +44,9 @@ class Transpose : public Function {
   static constexpr char kType[] = "TransposeFunction";
 
   Transpose(int64_t dim0, int64_t dim1)
-      : Function(kType), dim0_(dim0), dim1_(dim1) {}
+      : Function(kType, StrideSupport::kSharedViews),
+        dim0_(dim0),
+        dim1_(dim1) {}
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
   std::vector<std::shared_ptr<Tensor>> Backward(
@@ -157,7 +159,10 @@ class Slice : public Function {
 
   Slice(const std::vector<int64_t> &starts, const std::vector<int64_t> &ends,
         const std::vector<int64_t> &steps)
-      : Function(kType), starts_(starts), ends_(ends), steps_(steps) {}
+      : Function(kType, StrideSupport::kSharedViews),
+        starts_(starts),
+        ends_(ends),
+        steps_(steps) {}
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
   void SetupContext(
@@ -167,6 +172,7 @@ class Slice : public Function {
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
  private:
+  std::vector<int64_t> input_dims_;
   const std::vector<int64_t> starts_;
   const std::vector<int64_t> ends_;
   const std::vector<int64_t> steps_;

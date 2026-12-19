@@ -6,9 +6,9 @@
 #include <exception>
 #include <stdexcept>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 
-#include "infini_train/include/autograd/grad_mode.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/layout_dispatch.h"
 #include "infini_train/include/tensor.h"
@@ -160,16 +160,46 @@ void LayoutPlan::Check(const Tensor &t, LayoutRole role, bool noop) {
     if (t.overlapping_) Reject("overlapping_write");
     if (t.buffer_->in_use_) Reject("storage_borrowed");
     if (t.StorageVersion() == UINT64_MAX) Reject("version_overflow");
-    if (autograd::GradMode::IsEnabled() && t.requires_grad_ &&
-        (!t.is_leaf_ || !t.IsContiguous() || !t.grad_accumulator_.expired() ||
-         !t.saved_binding_.expired() || t.copied_leaf_))
-      Reject("active_autograd_write");
+    if (t.HasActiveGradBinding()) Reject("active_autograd_write");
   }
 }
 
 void LayoutPlan::Output(const Tensor &output) {
   output.buffer_->RecordUse();
   if (record_) Check(output, LayoutRole::kWrite, true);
+}
+
+// Check the full reachable set before publishing the first gradient.
+// Use conservative spans for strided targets, allowing disjoint bucket windows.
+void LayoutPlan::CheckGradientBindings(
+    const std::vector<std::shared_ptr<Tensor>> &leaves) {
+  using Range = std::pair<int64_t, int64_t>;
+  std::unordered_map<const TensorBuffer *, std::vector<Range>> ranges;
+  const auto add_range = [&](const Tensor &t) {
+    if (!t.NumElements()) return;
+    auto last = t.StorageOffset();
+    for (size_t d = 0; d < t.Dims().size(); ++d)
+      last += (t.Dims()[d] - 1) * t.Strides()[d];
+    ranges[t.buffer_.get()].emplace_back(t.StorageOffset(), last);
+  };
+  for (const auto &param : leaves) {
+    if (!param || !param->is_leaf() || param->copied_leaf_)
+      throw std::logic_error("expected original leaf parameter");
+    add_range(*param);
+    if (auto grad = param->grad()) {
+      param->CheckGradBinding(*grad);
+      if (grad->buffer_->in_use_)
+        throw std::logic_error("gradient storage already borrowed");
+      add_range(*grad);
+    }
+  }
+  for (auto &[storage, intervals] : ranges) {
+    std::sort(intervals.begin(), intervals.end());
+    for (size_t i = 1; i < intervals.size(); ++i) {
+      if (intervals[i].first <= intervals[i - 1].second)
+        throw std::logic_error("overlapping parameters or gradients");
+    }
+  }
 }
 
 void LayoutPlan::PlanLayout(std::initializer_list<LayoutOperand> operands,

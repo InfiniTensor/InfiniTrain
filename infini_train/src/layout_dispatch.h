@@ -49,6 +49,8 @@ class LayoutPlan {
   LayoutPlan(const LayoutPlan &) = delete;
   LayoutPlan &operator=(const LayoutPlan &) = delete;
 
+  static void CheckGradientBindings(
+      const std::vector<std::shared_ptr<Tensor>> &leaves);
   void PlanLayout(std::initializer_list<LayoutOperand> operands,
                   const char *compact, const char *strided = nullptr,
                   bool allow_legacy = false);
@@ -73,6 +75,9 @@ class LayoutPlan {
   int exceptions_;
 };
 
+void PlanGradientUpdate(LayoutPlan &plan,
+                        const std::shared_ptr<Tensor> &gradient,
+                        const std::shared_ptr<Tensor> &target);
 void AccumulateGradient(const std::shared_ptr<Tensor> &gradient, float rate,
                         const std::shared_ptr<Tensor> &target);
 }  // namespace infini_train

@@ -310,12 +310,10 @@ std::shared_ptr<Tensor> Tensor::Slice(const std::vector<int64_t> &starts,
 
 std::shared_ptr<Tensor> Tensor::Slice(int64_t dim, int64_t start, int64_t end,
                                       int64_t step) {
-  // Slice only on one dimension
-  if (dim < 0) {
-    dim += dims_.size();
-  }
-  CHECK_GE(dim, 0);
-  CHECK_LT(dim, dims_.size());
+  const auto rank = static_cast<int64_t>(dims_.size());
+  if (dim < 0) dim += rank;
+  if (dim < 0 || dim >= rank)
+    throw std::out_of_range("Slice axis out of range");
   std::vector<int64_t> starts(dims_.size(), 0);
   std::vector<int64_t> ends = dims_;
   std::vector<int64_t> steps(dims_.size(), 1);
@@ -440,6 +438,7 @@ void Tensor::Backward(std::shared_ptr<Tensor> gradient, bool retain_graph,
         "Backward seed shape, device or dtype mismatch");
   }
   if (grad_fn_) {
+    grad_fn_->PrepareBackward();
     grad_fn_->BackwardPartial(gradient, output_idx_);
   } else {
     // Contiguous() is an identity on a leaf. It has no synthetic NoOp edge.

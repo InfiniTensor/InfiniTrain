@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stddef.h>
+#include <stdint.h>
 
 #include <functional>
 #include <memory>
@@ -65,6 +66,7 @@ class FunctionCtx {
     std::shared_ptr<Tensor> tensor;
     std::shared_ptr<void> hook_state;
     SavedTensorUnpackHook unpack;
+    std::optional<uint64_t> version;
   };
 
   friend class Function;
@@ -73,6 +75,7 @@ class FunctionCtx {
   void set_forward_autocast_context(const AutocastContext &context);
 
   void SaveVariables(const std::vector<std::shared_ptr<Tensor>> &outputs);
+  void CheckSavedVersions() const;
   void ReleaseVariables();
 
   bool IsNonDifferentiable(const std::shared_ptr<Tensor> &output) const;
@@ -98,7 +101,9 @@ class Function : public std::enable_shared_from_this<Function> {
   static constexpr char kUndefinedType[] = "Undefined";
 
   Function();
-  explicit Function(const std::string &type);
+  enum class StrideSupport { kDenseOnly, kSharedViews, kAlways };
+  explicit Function(const std::string &type,
+                    StrideSupport strides = StrideSupport::kDenseOnly);
 
   virtual ~Function();
 
@@ -115,6 +120,7 @@ class Function : public std::enable_shared_from_this<Function> {
   virtual void BackwardPartial(std::shared_ptr<Tensor> grad_output, int idx);
 
   void IncreaseDependenciesNumber();
+  void PrepareBackward();
 
   std::shared_ptr<infini_train::HookHandle> RegisterForwardPreHook(
       FunctionPreHook hook);
@@ -142,6 +148,8 @@ class Function : public std::enable_shared_from_this<Function> {
   std::vector<FunctionPostHook> forward_post_hooks_;
   std::vector<FunctionPreHook> backward_pre_hooks_;
   std::vector<FunctionPostHook> backward_post_hooks_;
+  void CheckLayout(const Tensor &input, bool backward) const;
+  StrideSupport strides_ = StrideSupport::kDenseOnly;
   bool precision_check_registered_ = false;
 };
 }  // namespace infini_train::autograd

@@ -2,7 +2,9 @@
 
 #include <stddef.h>
 
+#include <optional>
 #include <ostream>
+#include <stdexcept>
 #include <utility>
 
 #include "glog/logging.h"
@@ -481,6 +483,16 @@ std::vector<std::shared_ptr<Tensor>> Add::Forward(
   const auto &a = input_tensors[0];
   const auto &b = input_tensors[1];
 
+  std::optional<LayoutRead> lhs, rhs;
+  if (layout_options_.shared_views) {
+    if (a->Dims() != b->Dims() || !a->NumElements() ||
+        a->NumElements() > INT32_MAX || a->GetDevice() != b->GetDevice() ||
+        a->Dtype() != DataType::kFLOAT32 || b->Dtype() != a->Dtype())
+      throw std::invalid_argument(
+          "shared views require same-shape nonempty FP32 Add");
+    lhs.emplace(*a);
+    rhs.emplace(*b);
+  }
   auto device = a->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
       {device, "AddForward"}, a, b)};
@@ -580,7 +592,8 @@ std::vector<TensorPtr> RunMul(const TensorPtr &a, const TensorPtr &b,
                     /*allow_legacy=*/true);
   }
   if (stale) plan.Reject("version_mismatch");
-  if ((!a->IsContiguous() || !b->IsContiguous()) &&
+  if ((CurrentLayoutOptions().shared_views || !a->IsContiguous() ||
+       !b->IsContiguous()) &&
       (a->requires_grad() || b->requires_grad()) &&
       (a->HasExternalWriter() || b->HasExternalWriter()))
     plan.Reject("external_writer");

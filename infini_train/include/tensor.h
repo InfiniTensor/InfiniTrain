@@ -24,6 +24,8 @@ class Event;
 namespace autograd {
 class Function;
 class FunctionCtx;
+class Slice;
+class Transpose;
 class AccumulateGrad;
 class PreAccumulateGradHook;
 class PostAccumulateGradHook;
@@ -314,6 +316,13 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   friend class TensorLayoutTest;
   friend class LayoutDispatchTest;
   friend class autograd::FunctionCtx;
+  friend class autograd::Function;
+  friend class autograd::Slice;
+  friend class autograd::Transpose;
+  std::shared_ptr<Tensor> SliceAlias(const std::vector<int64_t> &starts,
+                                     const std::vector<int64_t> &ends,
+                                     const std::vector<int64_t> &steps) const;
+  std::shared_ptr<Tensor> TransposeAlias(int64_t dim0, int64_t dim1) const;
   friend class autograd::AccumulateGrad;
   void CheckGradBinding(const Tensor &grad) const;
   struct Binding {};
@@ -325,6 +334,7 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   void InitLayout(const std::vector<int64_t> *strides = nullptr);
   void *LogicalStart() const;
   void CheckRebind() const;
+  bool HasActiveGradBinding() const;
   void Swap(Tensor &other);
   class ContiguousCopy;
   std::shared_ptr<Tensor> CopyLogical(bool backward) const;

@@ -365,7 +365,7 @@ class Mul : public Function {
  public:
   static constexpr char kType[] = "MulFunction";
 
-  explicit Mul() : Function(kType) {}
+  explicit Mul() : Function(kType, StrideSupport::kAlways) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;

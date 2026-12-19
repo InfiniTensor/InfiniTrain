@@ -3,17 +3,24 @@
 #include <stddef.h>
 
 #include <ostream>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "glog/logging.h"
 
+#include "infini_train/include/autograd/grad_mode.h"
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/layout_dispatch.h"
 #include "infini_train/include/tensor.h"
+
+#include "infini_train/src/layout_dispatch.h"
 
 namespace infini_train {
 Optimizer::Optimizer(const std::vector<std::shared_ptr<Tensor>> &params,
@@ -80,22 +87,47 @@ namespace optimizers {
 
 SGD::SGD(const std::vector<std::shared_ptr<Tensor>> &params,
          float learning_rate)
-    : Optimizer(params, learning_rate) {}
+    : Optimizer(params, learning_rate) {
+  std::unordered_set<const Tensor *> seen;
+  std::erase_if(params_,
+                [&](const auto &p) { return !seen.insert(p.get()).second; });
+}
 
 SGD::SGD(const NamedParameterList &named_params, float learning_rate)
-    : Optimizer(named_params, learning_rate) {}
+    : Optimizer(NamedParameterList{}, learning_rate) {
+  std::unordered_map<const Tensor *, std::string> seen;
+  std::unordered_set<std::string> names;
+  params_.reserve(named_params.size());
+  parameter_names_.reserve(named_params.size());
+  for (const auto &[name, p] : named_params) {
+    auto [it, added] = seen.emplace(p.get(), name);
+    if (!added && it->second == name) continue;
+    if (!added || !names.insert(name).second)
+      throw std::invalid_argument("conflicting SGD parameter names");
+    params_.push_back(p);
+    parameter_names_.push_back(name);
+  }
+}
 
 void SGD::Step() {
-  for (auto param : params_) {
-    if (!param->grad()) {
-      LOG(INFO) << "Skipping param with null grad.";
-      continue;
+  autograd::NoGradGuard guard;
+  // Validate the complete batch before touching the first parameter.
+  // Distinct, disjoint windows of a ZeRO bucket are legal.
+  {
+    LayoutGuard preflight({false, false, nullptr});
+    LayoutPlan::CheckGradientBindings(params_);
+    for (const auto &param : params_) {
+      if (!param->IsContiguous())
+        throw std::logic_error("SGD requires contiguous parameters");
+      if (auto grad = param->grad()) {
+        LayoutPlan plan("SGD");
+        PlanGradientUpdate(plan, grad, param);
+      }
     }
-    auto device = param->GetDevice();
-    core::DeviceGuard guard(device);
-    auto kernel =
-        Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
-    kernel.Call<void>(param->grad(), -learning_rate_, param);
+  }
+  for (const auto &param : params_) {
+    if (auto grad = param->grad())
+      AccumulateGradient(grad, -learning_rate_, param);
   }
 }
 

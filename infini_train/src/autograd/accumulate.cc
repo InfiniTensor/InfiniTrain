@@ -8,6 +8,7 @@
 #include "infini_train/include/autograd/function_hook.h"
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/datatype.h"
+#include "infini_train/include/layout_dispatch.h"
 #include "infini_train/include/tensor.h"
 
 #include "infini_train/src/layout_dispatch.h"
@@ -15,7 +16,9 @@
 namespace infini_train::autograd {
 AccumulateGrad::AccumulateGrad(std::shared_ptr<Tensor> tensor,
                                float learning_rate)
-    : tensor_(tensor), learning_rate_(learning_rate) {}
+    : Function("AccumulateGrad", StrideSupport::kAlways),
+      tensor_(tensor),
+      learning_rate_(learning_rate) {}
 
 std::vector<std::shared_ptr<Tensor>> AccumulateGrad::Forward(
     const std::vector<std::shared_ptr<Tensor>> &) {
@@ -62,8 +65,11 @@ std::vector<std::shared_ptr<Tensor>> AccumulateGrad::Backward(
       } else {
         AccumulateGradient(grad_output, learning_rate_, grad);
       }
+    } else if (layout_options_.shared_views || !grad_output->IsContiguous()) {
+      // Inverse transposes can refer to a caller-owned seed. Give the
+      // original leaf an independent dense gradient in logical order.
+      tensor_->set_grad(grad_output->CopyLogical(true));
     } else {
-      // FIXME(zbl): check whether need to do copying instead of slicing
       auto new_grad =
           std::make_shared<Tensor>(*grad_output.get(), 0, grad_output->Dims());
       tensor_->set_grad(new_grad);

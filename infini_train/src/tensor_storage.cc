@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "infini_train/include/autograd/function.h"
+#include "infini_train/include/autograd/grad_mode.h"
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/core/runtime/runtime_common.h"
 #include "infini_train/include/datatype.h"
@@ -246,6 +247,12 @@ std::shared_ptr<Tensor::Binding> Tensor::PinBinding() {
   return pin;
 }
 
+bool Tensor::HasActiveGradBinding() const {
+  return autograd::GradMode::IsEnabled() && requires_grad_ &&
+         (!is_leaf_ || !IsContiguous() || !grad_accumulator_.expired() ||
+          !saved_binding_.expired() || copied_leaf_);
+}
+
 void Tensor::CheckRebind() const {
   if ((buffer_ && buffer_->in_use_) || !saved_binding_.expired() || grad_fn_ ||
       !grad_accumulator_.expired()) {
@@ -314,6 +321,55 @@ std::shared_ptr<Tensor> Tensor::MakeAlias(const std::vector<int64_t> &dims,
   alias->is_expert_parallel_ = is_expert_parallel_;
   alias->InitLayout(&strides);
   return alias;
+}
+
+namespace {
+void CheckViewInput(const Tensor &input) {
+  const auto device = input.GetDevice();
+  if (input.Dtype() != DataType::kFLOAT32 ||
+      !(device.IsCPU() ||
+        (device.IsCUDA() && input.Dims().size() <= kMaxCudaLayoutRank)))
+    throw std::invalid_argument(
+        "shared views require CPU or supported CUDA FP32 layouts");
+}
+}  // namespace
+
+std::shared_ptr<Tensor> Tensor::SliceAlias(
+    const std::vector<int64_t> &starts, const std::vector<int64_t> &ends,
+    const std::vector<int64_t> &steps) const {
+  CheckViewInput(*this);
+  auto sizes = dims_;
+  auto strides = strides_;
+  auto offset = storage_offset_;
+  if (starts.size() != sizes.size() || ends.size() != sizes.size() ||
+      steps.size() != sizes.size())
+    throw std::invalid_argument("Slice rank mismatch");
+  for (size_t d = 0; d < sizes.size(); ++d) {
+    const auto first = starts[d] < 0 ? starts[d] + dims_[d] : starts[d];
+    const auto end = ends[d] < 0 ? ends[d] + dims_[d] : ends[d];
+    if (first < 0 || first > end || end > dims_[d] || steps[d] <= 0)
+      throw std::invalid_argument("invalid Slice interval or step");
+    const auto length = end - first;
+    sizes[d] = length / steps[d] + (length % steps[d] != 0);
+    offset = CheckedSum(offset, CheckedProduct(first, strides_[d]));
+    strides[d] = CheckedProduct(strides_[d], steps[d]);
+  }
+  return MakeAlias(sizes, strides, offset);
+}
+
+std::shared_ptr<Tensor> Tensor::TransposeAlias(int64_t dim0,
+                                               int64_t dim1) const {
+  CheckViewInput(*this);
+  const auto rank = static_cast<int64_t>(dims_.size());
+  if (dim0 < 0) dim0 += rank;
+  if (dim1 < 0) dim1 += rank;
+  if (dim0 < 0 || dim1 < 0 || dim0 >= rank || dim1 >= rank)
+    throw std::out_of_range("Transpose axis out of range");
+  auto sizes = dims_;
+  auto strides = strides_;
+  std::swap(sizes[dim0], sizes[dim1]);
+  std::swap(strides[dim0], strides[dim1]);
+  return MakeAlias(sizes, strides, storage_offset_);
 }
 
 std::shared_ptr<Tensor> Tensor::Detach() const {
@@ -409,6 +465,8 @@ TensorAccess::TensorAccess(const Tensor &tensor, bool write,
       data(tensor.LogicalStart()),
       buffer_(tensor.buffer_),
       write_(write) {
+  if (write && tensor.NumElements() && tensor.HasActiveGradBinding())
+    throw std::logic_error("cannot write an active autograd tensor");
   if (write && tensor.overlapping_) throw std::logic_error("overlapping write");
   buffer_->Acquire();
 }
@@ -474,9 +532,9 @@ void Tensor::Fill(Scalar value) {
   plan.WriteBack(*this, *target, 0);
 }
 
-void AccumulateGradient(const std::shared_ptr<Tensor> &gradient, float rate,
+void PlanGradientUpdate(LayoutPlan &plan,
+                        const std::shared_ptr<Tensor> &gradient,
                         const std::shared_ptr<Tensor> &target) {
-  LayoutPlan plan("AccumulateGrad", true);
   plan.PlanLayout(
       {{*gradient, LayoutRole::kRead}, {*target, LayoutRole::kReadWrite}},
       "AccumulateGrad");
@@ -490,7 +548,14 @@ void AccumulateGradient(const std::shared_ptr<Tensor> &gradient, float rate,
     plan.Reject("unsupported_dtype");
   if (device.IsCUDA() && target->NumElements() > INT32_MAX)
     plan.Reject("kernel_size_limit");
+}
+
+void AccumulateGradient(const std::shared_ptr<Tensor> &gradient, float rate,
+                        const std::shared_ptr<Tensor> &target) {
+  LayoutPlan plan("AccumulateGrad", true);
+  PlanGradientUpdate(plan, gradient, target);
   if (!target->NumElements()) return;
+  const auto device = target->GetDevice();
   core::DeviceGuard guard(device);
   auto input = plan.PrepareRead(gradient, 0);
   auto result = plan.PrepareRead(target, 1);
@@ -674,7 +739,7 @@ Tensor Tensor::To(DataType dtype) { return Convert(GetDevice(), dtype); }
 
 class Tensor::ContiguousCopy final : public autograd::Function {
  public:
-  ContiguousCopy() : Function("ContiguousCopy") {}
+  ContiguousCopy() : Function("ContiguousCopy", StrideSupport::kAlways) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &inputs) override {

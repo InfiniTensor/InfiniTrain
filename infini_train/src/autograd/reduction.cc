@@ -1,13 +1,20 @@
 #include "infini_train/include/autograd/reduction.h"
 
+#include <stdint.h>
+
 #include <memory>
+#include <optional>
+#include <stdexcept>
 #include <vector>
 
 #include "glog/logging.h"
 
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/layout_dispatch.h"
 #include "infini_train/include/tensor.h"
+
+#include "infini_train/src/layout_dispatch.h"
 
 namespace infini_train::autograd {
 std::vector<std::shared_ptr<Tensor>> Mean::Forward(
@@ -42,6 +49,15 @@ std::vector<std::shared_ptr<Tensor>> Sum::Forward(
   CHECK_EQ(input_tensors.size(), 1);
   const auto &input = input_tensors[0];
 
+  std::optional<LayoutRead> read;
+  if (layout_options_.shared_views) {
+    const auto rank = static_cast<int64_t>(input->Dims().size());
+    if (!rank || (dim_ != -1 && dim_ != rank - 1) || !input->NumElements() ||
+        input->NumElements() > INT32_MAX)
+      throw std::invalid_argument(
+          "shared views require a nonempty last-axis Sum");
+    read.emplace(*input);
+  }
   auto device = input->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
       {device, "SumForward"}, input, dim_, keep_dim_)};

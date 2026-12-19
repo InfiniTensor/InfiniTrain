@@ -1,6 +1,8 @@
 #include "infini_train/include/autograd/function.h"
 
 #include <ostream>
+#include <stdexcept>
+#include <unordered_set>
 
 #include "glog/logging.h"
 
@@ -14,6 +16,8 @@
 #include "infini_train/include/tensor.h"
 #include "infini_train/include/utils/precision_check_config.h"
 #include "infini_train/include/utils/precision_checker.h"
+
+#include "infini_train/src/layout_dispatch.h"
 
 namespace infini_train::autograd {
 
@@ -41,7 +45,17 @@ FunctionCtx::SavedTensorHooksGuard::~SavedTensorHooksGuard() {
 
 FunctionCtx::FunctionCtx() = default;
 
+void FunctionCtx::CheckSavedVersions() const {
+  for (const auto &entry : saved_tensor_entries_) {
+    if (!entry.version) continue;
+    if (entry.tensor->HasExternalWriter() ||
+        entry.tensor->StorageVersion() != *entry.version)
+      throw std::logic_error("saved tensor may have changed before backward");
+  }
+}
+
 std::vector<std::shared_ptr<Tensor>> FunctionCtx::GetSavedTensors() const {
+  CheckSavedVersions();
   std::vector<std::shared_ptr<Tensor>> saved_tensors;
   saved_tensors.reserve(saved_tensor_entries_.size());
   for (const auto &entry : saved_tensor_entries_) {
@@ -108,6 +122,11 @@ void FunctionCtx::SaveVariables(
         break;
       }
     }
+    if (CurrentLayoutOptions().shared_views) {
+      if (!tls_saved_tensor_hooks.empty() || tensor->HasExternalWriter())
+        throw std::logic_error("cannot track saved tensor for shared views");
+      entry.version = tensor->StorageVersion();
+    }
     entry.binding = tensor->PinBinding();
     auto tensor_to_save = is_output ? tensor->Detach() : tensor;
     if (tls_saved_tensor_hooks.empty()) {
@@ -145,7 +164,17 @@ bool FunctionCtx::IsNonDifferentiable(
 
 Function::Function() : ctx_(), type_(kUndefinedType) {}
 
-Function::Function(const std::string &type) : ctx_(), type_(type) {}
+Function::Function(const std::string &type, StrideSupport strides)
+    : ctx_(), type_(type), strides_(strides) {}
+
+void Function::CheckLayout(const Tensor &input, bool backward) const {
+  if (input.IsContiguous() || strides_ == StrideSupport::kAlways ||
+      (strides_ == StrideSupport::kSharedViews && layout_options_.shared_views))
+    return;
+  // Reject before legacy kernels allocate scratch or enqueue device work.
+  LayoutPlan plan(type_.c_str(), backward);
+  plan.PlanLayout({{input, LayoutRole::kUnknown}}, nullptr);
+}
 
 Function::~Function() = default;
 
@@ -158,6 +187,18 @@ std::vector<std::shared_ptr<Tensor>> Function::Apply(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_GE(input_tensors.size(), 1);
   layout_options_ = CurrentLayoutOptions();
+  for (const auto &input : input_tensors) {
+    if (!input) continue;
+    CheckLayout(*input, false);
+    if (!GradMode::IsEnabled() || !input->requires_grad()) continue;
+    // An active leaf also has graph state: its cached accumulator can
+    // still be referenced by another branch built under a different policy.
+    auto parent =
+        input->is_leaf() ? input->grad_accumulator_.lock() : input->grad_fn_;
+    if (parent &&
+        parent->layout_options_.shared_views != layout_options_.shared_views)
+      throw std::logic_error("cannot change view policy within a graph");
+  }
   auto device = input_tensors[0]->GetDevice();
   core::DeviceGuard guard(device);
 
@@ -273,11 +314,12 @@ std::vector<std::shared_ptr<Tensor>> Function::Apply(
         if (input_tensor->requires_grad() && input_tensor->is_leaf()) {
           next_functions_.emplace_back(input_tensor->grad_accumulator(),
                                        input_tensor->output_idx());
-          input_tensor->grad_accumulator()->IncreaseDependenciesNumber();
+          if (!layout_options_.shared_views)
+            input_tensor->grad_accumulator()->IncreaseDependenciesNumber();
         } else {
           next_functions_.emplace_back(input_tensor->grad_fn(),
                                        input_tensor->output_idx());
-          if (input_tensor->grad_fn()) {
+          if (!layout_options_.shared_views && input_tensor->grad_fn()) {
             input_tensor->grad_fn()->IncreaseDependenciesNumber();
           }
         }
@@ -304,9 +346,41 @@ std::vector<std::shared_ptr<Tensor>> Function::Apply(
   return output_tensors;
 }
 
+// The trial path is single-output and single-use. Count each reachable
+// edge (including duplicate arguments) but traverse each Function only once.
+// A live sibling that is not part of the loss must not hold up a gradient.
+void Function::PrepareBackward() {
+  if (!layout_options_.shared_views) return;
+  std::vector<std::shared_ptr<Tensor>> leaves;
+  std::unordered_set<Function *> visited;
+  std::vector<Function *> pending{this};
+  while (!pending.empty()) {
+    auto *node = pending.back();
+    pending.pop_back();
+    if (visited.insert(node).second) {
+      if (!node->layout_options_.shared_views)
+        throw std::logic_error("mixed view policies in backward");
+      if (auto *leaf = dynamic_cast<AccumulateGrad *>(node)) {
+        leaves.push_back(leaf->tensor_);
+      } else if (node->grad_outputs_.size() != 1) {
+        throw std::logic_error(
+            "shared views require an unused single-output graph");
+      }
+      node->ctx_.CheckSavedVersions();
+      node->dependencies_number_ = 0;
+      for (const auto &[next, slot] : node->next_functions_) {
+        if (next) pending.push_back(next.get());
+      }
+    }
+    ++node->dependencies_number_;
+  }
+  LayoutPlan::CheckGradientBindings(leaves);
+}
+
 void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
                                int grad_output_idx) {
   LayoutGuard layout_guard(layout_options_);
+  CheckLayout(*grad_output, true);
   auto device = grad_output->GetDevice();
   core::DeviceGuard guard(device);
 
@@ -316,8 +390,14 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
     grad_outputs_.resize(1, nullptr);
   }
   if (!grad_outputs_.at(grad_output_idx)) {
+    // Multiple consumers may return aliases of the same seed. Never
+    // accumulate in place on the first caller's storage in a trial graph.
+    if (layout_options_.shared_views && dependencies_number_ > 1)
+      grad_output = grad_output->CopyLogical(true);
     grad_outputs_[grad_output_idx] = std::move(grad_output);
     ++grad_outputs_reached_;
+  } else if (layout_options_.shared_views) {
+    AccumulateGradient(grad_output, 1.0f, grad_outputs_.at(grad_output_idx));
   } else {
     auto kernel =
         Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
