@@ -123,7 +123,7 @@ OMP_NUM_THREADS=20 CUDA_VISIBLE_DEVICES=0,1 ./build/5090/cifar10 \
 | MobileNetV2 | 32 | 19.22% | 17.16% | 18.24% | 12.01% | 16.58% |
 | MobileNetV2 | 128 | 21.96% | 15.13% | 21.72% | 9.37% | 20.07% |
 
-ResNet18 的卷积合计占 71.00% / 75.70%，权重梯度是最大单项；MobileNetV2 的卷积合计占 54.62% / 58.81%，BN 合计占 28.59% / 29.44%。这支持优先检查卷积及 BN 路径，但事件耗时无法区分显存带宽、算力利用率与 occupancy，也不能据此断言硬件瓶颈。Nsight Compute 指标和更多输入尺寸仍需补充。
+ResNet18 的卷积合计占 71.00% / 75.70%，权重梯度是最大单项；MobileNetV2 的卷积合计占 54.62% / 58.81%，BN 合计占 28.59% / 29.44%。这支持优先检查卷积及 BN 路径，但事件耗时无法区分显存带宽、算力利用率与 occupancy，也不能据此断言硬件瓶颈。RTX 3090 对齐版的 Nsight Compute 硬件指标已在本文件后文补充；指定 RTX 5090 对齐版硬件指标与更多输入尺寸仍需补充。
 
 复现：配置 `-DPROFILE_MODE=ON -DUSE_CUDA=ON -DUSE_CUDNN=ON -DINFINI_CUDA_ARCHITECTURES=120` 并构建 `bench_train`；例如 `OMP_NUM_THREADS=1 ./build/5090-profile/bench_train --model=mobilenetv2 --device=cuda --mode=compute --bs=128 --warmup=3 --steps=3`。该 profiler 的同步开销会压低所打印吞吐，性能成绩使用非 profiling 构建。
 
@@ -265,15 +265,31 @@ OMP_NUM_THREADS=20 OMP_PROC_BIND=close OMP_PLACES=cores MKL_NUM_THREADS=20 \
 
 在 2×4090 上 ResNet-18 固定全局 batch 强扩展 **1.64×**，超过 1.5× 参考线；MobileNetV2 固定全局 batch=128 的强扩展为 **1.28×**（1 MiB bucket 优于 25 MiB bucket 的 1.24×），低于 1.5×。作为补充，单卡 batch=64 合成 compute-only 吞吐为 8,482.8 img/s，因此按每卡 batch 相同的吞吐扩展为 13,457.6 / 8,482.8 = **1.59×**；两种扩展口径不能混用。MobileNetV2 双卡固定全局 batch 低于单卡 1.5×，从每步耗时看卷积计算仅约 6 ms，而双卡每 rank 步长升至约 9.5 ms；这与其 BN running-stat buffer 广播、梯度分桶通信/同步在短步长下占比升高一致，但尚未做逐项耗时分解，不能断言精确归因。`nthread_per_process=2`（同进程双线程）实测每卡 6,616.6 img/s，与多进程结果接近。该结果表明 MobileNetV2 DDP 仍需进一步压缩通信/buffer 广播开销才能在所有硬件上稳定达到 1.5×；历史 5090 独占 1.503× 记录保留，但不把它外推到 4090。2×4090 上 `test_ddp_grad_sync` 与 `test_ddp_mobilenet_sync` 均实际执行通过（梯度误差 7.451e-09 / 1.118e-08，buffer broadcast 通过）。
 
-### Nsight Compute 采集尝试与限制
+### Nsight Compute 硬件计数器 profiling（RTX 3090）
 
-在两台主机分别尝试 Nsight Compute 2025.1.1（RTX 4090，`ncu --metrics gpu__time_duration.sum ...`）与 Nsight Compute 2026.3.1（RTX 3090），均在第一个 kernel 前返回：
+RTX 3090 主机上通过 `sudo -n` 以管理员身份运行 Nsight Compute 2026.3.1 已成功采集硬件性能计数器（`/proc/driver/nvidia/params` 中 `RmProfilingAdminOnly: 1`，普通用户被拒绝但 admin 可用，无需修改驱动模块参数）。采集对象为最终对齐版 `build/cuda-test/bench_vision_ops` 的 `conv` / `vision` / `bn` 套件，使用 `--section SpeedOfLight --section Occupancy --section LaunchStats --section SchedulerStats --section MemoryWorkloadAnalysis --section ComputeWorkloadAnalysis --section WarpStateStats`，并通过 `--kernel-name-base function --kernel-name 'regex:<name>' --launch-skip <k> -c 1` 选中稳定迭代中的单个 launch；`k` 来自正常执行下 Nsight Systems trace 中重复稳态循环的匹配 launch 序号。完整逐项指标（含理论 occupancy、每条 scheduler issued warp、L1/L2 hit rate、`Warp Cycles Per Issued Instruction` 等）保存在 `example/cifar10/results/rtx3090-ncu-metrics.csv`。
 
-```text
-==ERROR== ERR_NVGPUCTRPERM - The user does not have permission to access NVIDIA GPU Performance Counters on the target device 0.
-```
+说明：Nsight Compute 默认会做 cache control 与 kernel replay，下表的 `Duration` 是 profiling 口径而非上文 event 计时口径（例如热 cache 下 ResNet layer4 3×3 前向 event 计时约 0.32 ms 级别，profiling 冷 cache 口径为 190 µs，不能直接互比）；硬件利用率百分比与 occupancy 用于定位瓶颈。
 
-两台机器均未启用管理员级性能计数器权限，无法在本环境获得 SM/内存吞吐、occupancy 等硬件计数器；这是环境权限限制，不是采集脚本错误。上述 RTX 5090 事件级 profiling、RTX 3090/4090 算子 event 计时与双卡 DDP 日志仍可作为已测得证据；Nsight Compute 硬件指标需在启用 `NVreg_RestrictProfilingToAdminUsers=0`（或授予性能计数器权限）的机器上复跑同一条 `bench_train`/`bench_vision_ops` 命令后补充。Nsight Systems（local RTX 3090，`nsys profile --trace=cuda`）可运行，但其 timeline 中包含首次 geometry 的 cuDNN plan 计时试验 kernel，未作为稳态占比报告。
+| 代表性子集（suite 的稳定迭代） | grid / block | Profiling Duration | SM% | Memory% | DRAM% | L1/TEX% | Achieved Occ% | Regs | 观察 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---|
+| ResNet-18 layer4 3×3 forward（`implicit_convolve_sgemm`） | (16,16,1)/(8,8,1) | 190,016 ns | 38.17 | 60.54 | 5.14 | 70.48 | 12.93 | 64 | grid 仅 256 blocks 覆盖 82 SM（约 3.1 block/SM），wave quantization 导致 occupancy 远低于理论 66.67%；L1 hit 70.50%、L2 hit 93.35%，主要受低并行度与 L1 吞吐限制，非 DRAM |
+| ResNet-18 layer4 3×3 wgrad（`wgrad_alg1_engine`） | (72,16,1)/(8,8,1) | 136,224 ns | 60.83 | 61.51 | 5.77 | 68.25 | 39.38 | 71 | SM 与 L1/内存约为 61%–68%，仍偏 L1/共享数据重用与中等 occupancy（理论 58.33%），可作为进一步 tile/reduction 调优入口 |
+| MobileNetV2 depthwise fwd（`DepthwiseForwardKernel<3,7>`） | (2,32,128)/(128,1,1) | 69,536 ns | 30.89 | 89.44 | 51.53 | 94.62 | 70.88 | 32 | L1/TEX 94.62% / memory 89.44%、occupancy 70.88%，典型 L1 带宽/冗余加载受限；继续优化需减少重复加载/共享内存复用而非堆 occupancy |
+| MobileNetV2 depthwise dgrad（`DepthwiseInputGradKernel<3,1>`） | (128,128,1)/(256,1,1) | 74,240 ns | 76.41 | 50.08 | 48.09 | 51.16 | 84.57 | 32 | SM 76.41% + occupancy 84.57%，已接近计算受限，向量化/访存合并收益有限 |
+| MobileNetV2 depthwise wgrad（`DepthwiseWeightGradKernel`） | (288,1,1)/(256,1,1) | 142,784 ns | 57.91 | 66.79 | 27.37 | 40.46 | 55.09 | 48 | L2 throughput 66.79%、L2 hit 86.07%、L1 hit 18.63%，受归约/ L2 流量与 occupancy（理论 83.33%）限制 |
+| MobileNetV2 depthwise 3×3 stride2 小图 fwd（`Depthwise3x3Stride2SmallForward`） | (2304,1,1)/(128,1,1) | 10,208 ns | 34.01 | 62.83 | 62.83 | 42.79 | 80.32 | 23 | 极小 kernel（10 µs 级）occupancy 高但 DRAM 62.83%，启动/冷读与短 kernel 尾效应明显 |
+| MobileNetV2 1×1 pointwise fwd（`_5x_cudnn_ampere_scudnn_128x128_relu_interior_nn_v1`） | (1024,1,1)/(256,1,1) | 125,056 ns | 45.11 | 58.05 | 58.05 | 43.49 | 32.00 | 128 | 寄存器 128/thread 使 occupancy 仅 32%（理论 33.33%），DRAM 58.05%，寄存器压力限制并行度 |
+| MobileNetV2 1×1 pointwise dgrad（`_5x_cudnn_ampere_scudnn_128x64_stridedB_small_nn_v1`） | (1024,1,1)/(128,1,1) | 107,680 ns | 59.34 | 67.45 | 67.45 | 51.61 | 23.55 | 128 | 128 regs 限制 occupancy 23.55%，SM 59.34% / memory 67.45% 同时偏高，属于寄存器与带宽共同受限 |
+| MobileNetV2 1×1 pointwise wgrad（`wgrad_alg1_engine`） | (1,3,32)/(8,8,1) | 495,456 ns | 10.66 | 28.56 | 15.33 | 31.44 | 4.83 | 78 | 仅 96 blocks 覆盖 82 SM、achieved occupancy 4.83%（理论 50%）；这是 MobileNetV2 backward 的突出低占用瓶颈，也解释了为什么仅对 1×1 计时换更快确定性 plan 虽可提速但会改变归约顺序并使 5-step loss 漂移到 4.644e-02，故未启用 |
+| ReLU fwd（`UnaryKernelVec4<ReluOp>`） | (8192,1,1)/(256,1,1) | 80,448 ns | 3.55 | 90.10 | 90.10 | 21.75 | 78.08 | 32 | 向量化访存后纯粹 DRAM 带宽受限（DRAM 90.10%、SM 3.55%），已接近 roofline；L1 hit 0% 为流式读特征 |
+| ReLU6 fwd（`UnaryKernelVec4<Relu6Op>`） | (8192,1,1)/(256,1,1) | 80,544 ns | 4.73 | 90.08 | 90.08 | 21.74 | 80.09 | 32 | 与 ReLU 相同的纯带宽受限路径，向量化有效 |
+| BatchNorm2d fwd（cuDNN `bn_fw_tr_1C11_kernel_NCHW`, 128×64×32×32） | (64,1,1)/(512,1,1) | 130,528 ns | 13.77 | 83.88 | 83.88 | 16.20 | 32.65 | 40 | DRAM 83.88% / SM 13.77%，典型多 pass 内存受限；BN+ReLU fusion 是后续框架级优化方向 |
+| BatchNorm2d bwd（`bn_bw_1C11_kernel_new`, 128×64×32×32） | (64,1,1)/(512,1,1) | 222,784 ns | 11.08 | 82.54 | 82.54 | 17.71 | 32.99 | 40 | DRAM 82.54% / SM 11.08%，同样为内存带宽受限 |
+
+要点：ResNet-18 3×3 前向在小空间层受低 grid/occupancy 和 L1 吞吐限制，backward wgrad 的 L1/内存吞吐约 61%–68%、有 tile/reduction 优化空间；MobileNetV2 depthwise 前向是 L1 带宽受限（94.62%）、dgrad 已接近计算受限（SM 76.41%）、wgrad 受 L2 归约流量限制；1×1 pointwise wgrad 的 4.83% achieved occupancy 是整网 backward 最主要的硬件级低效点之一；ReLU/ReLU6 和 BN 是清楚的带宽受限算子，说明它们更适合通过融合/减少内存往返而非微调 arithmetic。对 1×1 强行换 plan 的实验会破坏 5-step loss 阈值（见下节 A/B），因此当前保持 1×1 heuristic 首 plan，并把该瓶颈留作后续在不改变归约顺序前提下（例如自写固定归约顺序的 split-K wgrad kernel）的优化项。
+
+**RTX 4090 限制**：2×RTX 4090 主机上是受限容器，虽 `uid=0` 但 `CapEff=0xa80425fb` 不含 `CAP_SYS_ADMIN`，`/proc/driver/nvidia/params` 为只读且 `RmProfilingAdminOnly: 1`，`ncu` 仍返回 `ERR_NVGPUCTRPERM`，无法在该容器内取得硬件计数器；因此 4090 保留 event 计时、Nsight Systems 可用性记录与 DDP 实测，硬件指标需在裸机/授权环境复跑同一命令。指定 RTX 5090 主机当前不可达，对齐版 5090 复测仍待恢复。
 
 ### 算法 / plan 策略 A/B 观察（RTX 3090）
 
@@ -283,7 +299,7 @@ OMP_NUM_THREADS=20 OMP_PROC_BIND=close OMP_PLACES=cores MKL_NUM_THREADS=20 \
 
 - CPU 两模型 CIFAR-10 20 epoch 精度均已完成；CPU 端到端 CIFAR 吞吐因与其他任务并发，不用于独占性能对比，独占结论以 compute-only 表为准。
 - MobileNetV2 DDP：历史 RTX 5090（与 CPU 任务并发）约 1.503×；2×RTX 4090 独占复测固定全局 batch=128 为 1.28×（按每卡 batch 相同口径为 1.59×），全模型梯度同步与 buffer broadcast 在两个平台上均通过；进一步压缩 BN buffer 广播/通信开销仍需实现。指定 5090 主机当前 SSH 不可达，独占 5090 复测待机器恢复。
-- Profiling：RTX 5090 已完成两模型 batch 32/128 的 32×32 算子级 event profiling、depthwise 历史前后对照，并在 RTX 3090/4090 上补充了最终对齐版算子 event 计时；Nsight Compute 在两台可访问主机上均因 `ERR_NVGPUCTRPERM` 权限不足无法采集硬件计数器，需在授权机器上复跑。
+- Profiling：RTX 5090 已完成两模型 batch 32/128 的 32×32 算子级 event profiling、depthwise 历史前后对照；RTX 3090 上已通过 `sudo` 运行 Nsight Compute 采集 13 个代表算子的 SM/内存/occupancy/寄存器等硬件计数器并分析瓶颈（见本节表与 `example/cifar10/results/rtx3090-ncu-metrics.csv`）；RTX 4090 受限容器缺少 `CAP_SYS_ADMIN` 仍返回 `ERR_NVGPUCTRPERM`，需在授权/裸机环境复跑。
 - 算法候选：已用 A/B 实验比较确定性 heuristic、确定性 3×3 计时选择、1×1 计时选择与放宽非确定性/降精度 engine 的吞吐和 5-step 对齐误差；自写 im2col+GEMM / Winograd / implicit-GEMM 候选尚未落地。
 - FP16/BF16 两个模型均已完成 20 epoch 精度测量；独占设备吞吐仍需复测。
 - CPU ResNet-18 的 32/64/128/256 吞吐曲线和 MobileNetV2 batch128 对照已补；CPU batch64 结果仅领先约2%，适合后续复测。

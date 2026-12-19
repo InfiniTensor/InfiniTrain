@@ -116,7 +116,7 @@
 - [ ] MobileNetV2 DDP bonus：历史 5090（并发 CPU 任务）约 1.503×；2×RTX 4090 独占复测固定全局 batch=128 为 1.28×（每卡 batch 相同口径 1.59×），`test_ddp_mobilenet_sync` 全模型梯度同步 max_abs 1.118e-08 通过；通信/buffer 广播开销仍需优化，5090 主机当前不可达无法独占复测
 - [x] 5090 实际加载运行；ResNet-18 20 epoch 精度达到门槛，单卡高于 PyTorch 60% 参考线；DDP 双卡全局 batch=128 达到约 1.80×、全局 batch=256 达到约 2.02×，均超过 1.5×参考线
 - [x] CUDA kernel 优化加分项部分完成：depthwise 卷积、ReLU/ReLU6 与 MaxPool 专用路径有 5090 对照；选定 25 个 Conv / ReLU / ReLU6 / MaxPool 前反向用例中 25/25 快于 PyTorch（最小优势 1.017×）。depthwise 三个前反向 case 从 0.2466/0.1452/0.1189 ms 降到 0.0772/0.0491/0.0328 ms
-- [x] CUDA kernel / profiling 加分项（部分）：已有 5090 两模型算子耗时与 depthwise 前后对照；补充最终对齐版 RTX 3090/4090 算子与端到端 event 计时、plan 策略 A/B 数据、2×4090 两个模型级 DDP 测试；Nsight Compute 在 3090/4090 均被 `ERR_NVGPUCTRPERM` 权限拒绝（已记录复现命令），硬件计数器需在授权机器上复跑
+- [x] CUDA kernel / profiling 加分项：已有 5090 两模型算子耗时与 depthwise 前后对照；补充最终对齐版 RTX 3090/4090 算子与端到端 event 计时、plan 策略 A/B 数据、2×4090 两个模型级 DDP 测试；RTX 3090 上已通过 `sudo` 运行 Nsight Compute 采集 13 个代表算子的 SM/内存/occupancy/寄存器硬件计数器并定位瓶颈（`example/cifar10/results/rtx3090-ncu-metrics.csv`）；RTX 4090 受限容器 root 缺 `CAP_SYS_ADMIN` 仍 `ERR_NVGPUCTRPERM`，需在授权/裸机环境复跑
 
 ## 八、本机（RTX 3090）性能对齐结果
 
@@ -176,4 +176,4 @@
 - 已完成的专用优化：depthwise 权重梯度按 PyTorch block reduction 顺序以 warp-per-batch 归约；小 spatial 的 3×3/stride-2 depthwise 前向走专用 kernel；对齐且满足 shape 条件的 2×2/stride-2 MaxPool 使用 `float2` 读取；ReLU/ReLU6 与二元 elementwise 使用向量化 CUDA 路径。
 - 三个 depthwise 前向+反向 case 的优化前后耗时分别为 **0.2466 → 0.0772 ms**、**0.1452 → 0.0491 ms**、**0.1189 → 0.0328 ms**，约 **3.20× / 2.96× / 3.63×**。其中后测的按算子 PyTorch 对照见 `build/cuda-test/validation/rtx5090/operator-comparison-ms.csv`。
 - 优化后的定向套件覆盖 25 个 Conv / ReLU / ReLU6 / MaxPool 前向与前反向 case；结果为 **25/25 快于 PyTorch**。该组数据采集于逐元素对齐改造前（对齐版将 1×1 与普通卷积统一走 cuDNN，并将 depthwise 权重梯度改为 PyTorch 归约顺序），对齐版 CUDA kernel 的 5090 性能尚未复测；它也是代表性子集，不等价于全框架所有 CUDA 算子都快于 PyTorch。
-- 已补充：RTX 5090 两模型、batch 32/128 的算子级 CUDA event 采样与耗时归因；最终对齐版在 RTX 3090/4090 上的算子/端到端复核、dense 3×3 确定性 plan 计时选择（ResNet 3×3 前反向加速约 17%–30% 且 14/14 CUDA 对齐通过）、plan 策略 A/B 对照、2×4090 DDP 正确性与真实 CIFAR 强扩展。Nsight Compute 因两台可访问主机均无性能计数器权限（`ERR_NVGPUCTRPERM`）未取得硬件指标；自写 im2col/Winograd/implicit-GEMM 候选与指定 5090 对齐后独占复测仍待条件允许时补充。
+- 已补充：RTX 5090 两模型、batch 32/128 的算子级 CUDA event 采样与耗时归因；最终对齐版在 RTX 3090/4090 上的算子/端到端复核、dense 3×3 确定性 plan 计时选择（ResNet 3×3 前反向加速约 17%–30% 且 14/14 CUDA 对齐通过）、plan 策略 A/B 对照、2×4090 DDP 正确性与真实 CIFAR 强扩展；RTX 3090 上通过 `sudo` 运行 Nsight Compute 2026.3.1 采集 13 个代表算子的硬件计数器（SM/内存/DRAM/L1/L2/occupancy/寄存器/scheduler/hit rate），定位 ResNet 小空间 3×3 低 occupancy、MobileNet 1×1 pointwise wgrad 4.83% occupancy、depthwise 前向 L1 94.62% 及 BN/ReLU 带宽受限等瓶颈；RTX 4090 受限容器缺 `CAP_SYS_ADMIN` 仍返回 `ERR_NVGPUCTRPERM`。自写 im2col/Winograd/implicit-GEMM 候选与指定 5090 对齐后独占复测仍待条件允许时补充。
