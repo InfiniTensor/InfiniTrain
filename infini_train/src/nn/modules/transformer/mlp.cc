@@ -7,12 +7,16 @@
 #include <optional>
 #include <ostream>
 #include <string>
+#include <typeinfo>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include "glog/logging.h"
 
+#include "infini_train/include/autocast.h"
+#include "infini_train/include/datatype.h"
+#include "infini_train/include/device.h"
 #include "infini_train/include/nn/lora/lora_parallel_linear.h"
 #include "infini_train/include/nn/modules/activations.h"
 #include "infini_train/include/nn/modules/transformer/moe/moe_utils.h"
@@ -20,6 +24,8 @@
 #include "infini_train/include/nn/parallel/global.h"
 #include "infini_train/include/nn/parallel/model_parallel_config.h"
 #include "infini_train/include/nn/parallel/tensor_parallel.h"
+#include "infini_train/include/tensor.h"
+#include "infini_train/include/utils/precision_check_config.h"
 
 namespace infini_train::nn {
 
@@ -96,9 +102,29 @@ std::vector<std::shared_ptr<infini_train::Tensor>> MLP::Forward(
   // (B, T, C) -> ColumnParallelLinear(C, 4*C) -> (B, T, 4*C_local)
   auto x1 = (*modules_[kCFcLayerName])(x);
   // (B, T, 4*C_local) -> GELU -> (B, T, 4*C_local)
-  auto x2 = (*modules_[kGeluLayerName])(x1);
+  const auto &gelu_mod = modules_[kGeluLayerName];
+  const auto &c_proj_mod = modules_[kCProjLayerName];
+  const auto ac = GetCurrentAutocastContext();
+  const bool narrow_gelu_out =
+      ac.enabled && ac.device_type == Device::DeviceType::kCUDA &&
+      (ac.autocast_dtype == DataType::kBFLOAT16 ||
+       ac.autocast_dtype == DataType::kFLOAT16) &&
+      x1.size() == 1 && x1[0] &&
+      x1[0]->GetDevice().type() == Device::DeviceType::kCUDA &&
+      utils::PrecisionCheckEnv::Instance().GetConfig().level ==
+          utils::PrecisionCheckLevel::kOff &&
+      typeid(*gelu_mod) == typeid(NewGELU) && !gelu_mod->HasHooks() &&
+      typeid(*c_proj_mod) == typeid(parallel::RowParallelLinear) &&
+      !c_proj_mod->HasHooks();
+  std::vector<std::shared_ptr<infini_train::Tensor>> x2;
+  if (narrow_gelu_out) {
+    x2 = {static_cast<NewGELU *>(gelu_mod.get())
+              ->ForwardWithDtype(x1[0], ac.autocast_dtype)};
+  } else {
+    x2 = (*gelu_mod)(x1);
+  }
   // (B, T, 4*C_local) -> RowParallelLinear(4*C, C) -> (B, T, C)
-  return (*modules_[kCProjLayerName])(x2);
+  return (*c_proj_mod)(x2);
 }
 
 ShardedStateDict MLP::BuildShardedStateDict(

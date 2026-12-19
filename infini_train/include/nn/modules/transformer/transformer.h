@@ -22,6 +22,10 @@ class TransformerLayer : public CloneableModule<TransformerLayer> {
 
   std::vector<std::shared_ptr<infini_train::Tensor>> Forward(
       const std::vector<std::shared_ptr<infini_train::Tensor>> &x) override;
+  std::vector<std::shared_ptr<infini_train::Tensor>> ForwardWithResidual(
+      const std::vector<std::shared_ptr<infini_train::Tensor>> &x,
+      const std::shared_ptr<infini_train::Tensor> &pending_residual,
+      bool return_pending);
 };
 
 class TransformerFirstStage : public CloneableModule<TransformerFirstStage> {
@@ -50,6 +54,9 @@ class TransformerChunk : public CloneableModule<TransformerChunk> {
 
   std::vector<std::shared_ptr<infini_train::Tensor>> Forward(
       const std::vector<std::shared_ptr<infini_train::Tensor>> &x) override;
+  std::vector<std::shared_ptr<infini_train::Tensor>> ForwardWithResidual(
+      const std::vector<std::shared_ptr<infini_train::Tensor>> &x,
+      bool return_pending);
 
  private:
   const TransformerConfig config_;
@@ -65,6 +72,9 @@ class TransformerLastStage : public CloneableModule<TransformerLastStage> {
 
   std::vector<std::shared_ptr<infini_train::Tensor>> Forward(
       const std::vector<std::shared_ptr<infini_train::Tensor>> &x) override;
+  std::vector<std::shared_ptr<infini_train::Tensor>> ForwardWithResidual(
+      const std::vector<std::shared_ptr<infini_train::Tensor>> &x,
+      const std::shared_ptr<infini_train::Tensor> &pending_residual);
 
  private:
   const TransformerConfig config_;

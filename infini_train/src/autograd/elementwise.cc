@@ -1,23 +1,59 @@
 #include "infini_train/include/autograd/elementwise.h"
 
+#include <stddef.h>
+
 #include <ostream>
+#include <string>
 #include <utility>
 
 #include "glog/logging.h"
 
+#include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/stride_feedback.h"
 #include "infini_train/include/tensor.h"
 
 namespace infini_train::autograd {
+namespace {
+
+template <typename T>
+decltype(auto) GuardExternalArg(T &&arg, const char * /*op_name*/) {
+  return std::forward<T>(arg);
+}
+
+std::shared_ptr<Tensor> GuardExternalArg(const std::shared_ptr<Tensor> &tensor,
+                                         const char *op_name) {
+  if (!tensor) {
+    return tensor;
+  }
+  const auto dev_type = tensor->GetDevice().type();
+  if (dev_type != Device::DeviceType::kCPU &&
+      dev_type != Device::DeviceType::kCUDA) {
+    return tensor->EnsureContiguous(op_name, FallbackReason::kUnadaptedOp);
+  }
+  if (!tensor->IsContiguous()) {
+    StrideFeedback::Instance().RecordZeroCopyHit(op_name);
+  }
+  return tensor;
+}
+
+template <typename Ret, typename... Args>
+Ret CallElementwise(const std::pair<Device::DeviceType, std::string> &key,
+                    Args &&...args) {
+  return Dispatcher::Instance().Call<Ret>(
+      key, GuardExternalArg(std::forward<Args>(args), key.second.c_str())...);
+}
+
+}  // namespace
 std::vector<std::shared_ptr<Tensor>> Neg::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
   const auto &input = input_tensors[0];
 
   auto device = input->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "NegForward"}, input)};
+  return {
+      CallElementwise<std::shared_ptr<Tensor>>({device, "NegForward"}, input)};
 }
 
 std::vector<std::shared_ptr<Tensor>> Neg::Backward(
@@ -26,8 +62,8 @@ std::vector<std::shared_ptr<Tensor>> Neg::Backward(
   const auto &grad_output = grad_outputs[0];
 
   auto device = grad_output->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "NegBackward"}, grad_output)};
+  return {CallElementwise<std::shared_ptr<Tensor>>({device, "NegBackward"},
+                                                   grad_output)};
 }
 
 std::vector<std::shared_ptr<Tensor>> Reciprocal::Forward(
@@ -36,7 +72,7 @@ std::vector<std::shared_ptr<Tensor>> Reciprocal::Forward(
   const auto &input = input_tensors[0];
 
   auto device = input->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+  return {CallElementwise<std::shared_ptr<Tensor>>(
       {device, "ReciprocalForward"}, input)};
 }
 
@@ -56,7 +92,7 @@ std::vector<std::shared_ptr<Tensor>> Reciprocal::Backward(
   const auto &grad_output = grad_outputs[0];
 
   auto device = input->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+  return {CallElementwise<std::shared_ptr<Tensor>>(
       {device, "ReciprocalBackward"}, grad_output, input)};
 }
 
@@ -66,8 +102,8 @@ std::vector<std::shared_ptr<Tensor>> Sin::Forward(
   const auto &input = input_tensors[0];
 
   auto device = input->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "SinForward"}, input)};
+  return {
+      CallElementwise<std::shared_ptr<Tensor>>({device, "SinForward"}, input)};
 }
 
 void Sin::SetupContext(
@@ -86,8 +122,8 @@ std::vector<std::shared_ptr<Tensor>> Sin::Backward(
   const auto &grad_output = grad_outputs[0];
 
   auto device = input->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "SinBackward"}, grad_output, input)};
+  return {CallElementwise<std::shared_ptr<Tensor>>({device, "SinBackward"},
+                                                   grad_output, input)};
 }
 
 std::vector<std::shared_ptr<Tensor>> Cos::Forward(
@@ -96,8 +132,8 @@ std::vector<std::shared_ptr<Tensor>> Cos::Forward(
   const auto &input = input_tensors[0];
 
   auto device = input->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "CosForward"}, input)};
+  return {
+      CallElementwise<std::shared_ptr<Tensor>>({device, "CosForward"}, input)};
 }
 
 void Cos::SetupContext(
@@ -116,8 +152,8 @@ std::vector<std::shared_ptr<Tensor>> Cos::Backward(
   const auto &grad_output = grad_outputs[0];
 
   auto device = input->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "CosBackward"}, grad_output, input)};
+  return {CallElementwise<std::shared_ptr<Tensor>>({device, "CosBackward"},
+                                                   grad_output, input)};
 }
 
 std::vector<std::shared_ptr<Tensor>> Tanh::Forward(
@@ -126,8 +162,8 @@ std::vector<std::shared_ptr<Tensor>> Tanh::Forward(
   const auto &input = input_tensors[0];
 
   auto device = input->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "TanhForward"}, input)};
+  return {
+      CallElementwise<std::shared_ptr<Tensor>>({device, "TanhForward"}, input)};
 }
 
 void Tanh::SetupContext(
@@ -146,8 +182,8 @@ std::vector<std::shared_ptr<Tensor>> Tanh::Backward(
   const auto &grad_output = grad_outputs[0];
 
   auto device = output->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "TanhBackward"}, grad_output, output)};
+  return {CallElementwise<std::shared_ptr<Tensor>>({device, "TanhBackward"},
+                                                   grad_output, output)};
 }
 
 std::vector<std::shared_ptr<Tensor>> Pow::Forward(
@@ -156,7 +192,7 @@ std::vector<std::shared_ptr<Tensor>> Pow::Forward(
   const auto &input = input_tensors[0];
 
   auto device = input->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+  return {CallElementwise<std::shared_ptr<Tensor>>(
       {device, "PowForward"}, input, exponent_, scalar_is_base_)};
 }
 
@@ -176,7 +212,7 @@ std::vector<std::shared_ptr<Tensor>> Pow::Backward(
   const auto &grad_output = grad_outputs[0];
 
   auto device = input->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+  return {CallElementwise<std::shared_ptr<Tensor>>(
       {device, "PowBackward"}, grad_output, input, exponent_, scalar_is_base_)};
 }
 
@@ -186,8 +222,8 @@ std::vector<std::shared_ptr<Tensor>> Rsqrt::Forward(
   const auto &input = input_tensors[0];
 
   auto device = input->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "RsqrtForward"}, input)};
+  return {CallElementwise<std::shared_ptr<Tensor>>({device, "RsqrtForward"},
+                                                   input)};
 }
 
 void Rsqrt::SetupContext(
@@ -206,8 +242,8 @@ std::vector<std::shared_ptr<Tensor>> Rsqrt::Backward(
   const auto &grad_output = grad_outputs[0];
 
   auto device = input->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "RsqrtBackward"}, grad_output, input)};
+  return {CallElementwise<std::shared_ptr<Tensor>>({device, "RsqrtBackward"},
+                                                   grad_output, input)};
 }
 
 std::vector<std::shared_ptr<Tensor>> Exp::Forward(
@@ -216,8 +252,8 @@ std::vector<std::shared_ptr<Tensor>> Exp::Forward(
   const auto &input = input_tensors[0];
 
   auto device = input->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "ExpForward"}, input)};
+  return {
+      CallElementwise<std::shared_ptr<Tensor>>({device, "ExpForward"}, input)};
 }
 
 void Exp::SetupContext(
@@ -236,8 +272,8 @@ std::vector<std::shared_ptr<Tensor>> Exp::Backward(
   const auto &grad_output = grad_outputs[0];
 
   auto device = output->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "ExpBackward"}, grad_output, output)};
+  return {CallElementwise<std::shared_ptr<Tensor>>({device, "ExpBackward"},
+                                                   grad_output, output)};
 }
 
 std::vector<std::shared_ptr<Tensor>> Log::Forward(
@@ -246,8 +282,8 @@ std::vector<std::shared_ptr<Tensor>> Log::Forward(
   const auto &input = input_tensors[0];
 
   auto device = input->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "LogForward"}, input)};
+  return {
+      CallElementwise<std::shared_ptr<Tensor>>({device, "LogForward"}, input)};
 }
 
 void Log::SetupContext(
@@ -266,8 +302,8 @@ std::vector<std::shared_ptr<Tensor>> Log::Backward(
   const auto &grad_output = grad_outputs[0];
 
   auto device = input->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "LogBackward"}, grad_output, input)};
+  return {CallElementwise<std::shared_ptr<Tensor>>({device, "LogBackward"},
+                                                   grad_output, input)};
 }
 
 std::vector<std::shared_ptr<Tensor>> Equals::Forward(
@@ -277,8 +313,8 @@ std::vector<std::shared_ptr<Tensor>> Equals::Forward(
   const auto &other = input_tensors[1];
 
   auto device = input->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "EqualsForward"}, input, other)};
+  return {CallElementwise<std::shared_ptr<Tensor>>({device, "EqualsForward"},
+                                                   input, other)};
 }
 
 std::vector<std::shared_ptr<Tensor>> Equals::Backward(
@@ -293,7 +329,7 @@ std::vector<std::shared_ptr<Tensor>> EqualsScalar::Forward(
   const auto &input = input_tensors[0];
 
   auto device = input->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+  return {CallElementwise<std::shared_ptr<Tensor>>(
       {device, "EqualsScalarForward"}, input, scalar_)};
 }
 
@@ -310,8 +346,8 @@ std::vector<std::shared_ptr<Tensor>> Lt::Forward(
   const auto &b = input_tensors[1];
 
   auto device = a->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "LtForward"}, a, b)};
+  return {
+      CallElementwise<std::shared_ptr<Tensor>>({device, "LtForward"}, a, b)};
 }
 
 std::vector<std::shared_ptr<Tensor>> Lt::Backward(
@@ -326,8 +362,8 @@ std::vector<std::shared_ptr<Tensor>> LtScalar::Forward(
   const auto &input = input_tensors[0];
 
   auto device = input->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "LtScalarForward"}, input, scalar_)};
+  return {CallElementwise<std::shared_ptr<Tensor>>({device, "LtScalarForward"},
+                                                   input, scalar_)};
 }
 
 std::vector<std::shared_ptr<Tensor>> LtScalar::Backward(
@@ -343,8 +379,8 @@ std::vector<std::shared_ptr<Tensor>> Le::Forward(
   const auto &b = input_tensors[1];
 
   auto device = a->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "LeForward"}, a, b)};
+  return {
+      CallElementwise<std::shared_ptr<Tensor>>({device, "LeForward"}, a, b)};
 }
 
 std::vector<std::shared_ptr<Tensor>> Le::Backward(
@@ -359,8 +395,8 @@ std::vector<std::shared_ptr<Tensor>> LeScalar::Forward(
   const auto &input = input_tensors[0];
 
   auto device = input->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "LeScalarForward"}, input, scalar_)};
+  return {CallElementwise<std::shared_ptr<Tensor>>({device, "LeScalarForward"},
+                                                   input, scalar_)};
 }
 
 std::vector<std::shared_ptr<Tensor>> LeScalar::Backward(
@@ -376,8 +412,8 @@ std::vector<std::shared_ptr<Tensor>> Gt::Forward(
   const auto &b = input_tensors[1];
 
   auto device = a->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "GtForward"}, a, b)};
+  return {
+      CallElementwise<std::shared_ptr<Tensor>>({device, "GtForward"}, a, b)};
 }
 
 std::vector<std::shared_ptr<Tensor>> Gt::Backward(
@@ -392,8 +428,8 @@ std::vector<std::shared_ptr<Tensor>> GtScalar::Forward(
   const auto &input = input_tensors[0];
 
   auto device = input->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "GtScalarForward"}, input, scalar_)};
+  return {CallElementwise<std::shared_ptr<Tensor>>({device, "GtScalarForward"},
+                                                   input, scalar_)};
 }
 
 std::vector<std::shared_ptr<Tensor>> GtScalar::Backward(
@@ -409,8 +445,8 @@ std::vector<std::shared_ptr<Tensor>> Ge::Forward(
   const auto &b = input_tensors[1];
 
   auto device = a->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "GeForward"}, a, b)};
+  return {
+      CallElementwise<std::shared_ptr<Tensor>>({device, "GeForward"}, a, b)};
 }
 
 std::vector<std::shared_ptr<Tensor>> Ge::Backward(
@@ -425,8 +461,8 @@ std::vector<std::shared_ptr<Tensor>> GeScalar::Forward(
   const auto &input = input_tensors[0];
 
   auto device = input->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "GeScalarForward"}, input, scalar_)};
+  return {CallElementwise<std::shared_ptr<Tensor>>({device, "GeScalarForward"},
+                                                   input, scalar_)};
 }
 
 std::vector<std::shared_ptr<Tensor>> GeScalar::Backward(
@@ -442,8 +478,8 @@ std::vector<std::shared_ptr<Tensor>> Or::Forward(
   const auto &b = input_tensors[1];
 
   auto device = a->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "OrForward"}, a, b)};
+  return {
+      CallElementwise<std::shared_ptr<Tensor>>({device, "OrForward"}, a, b)};
 }
 
 std::vector<std::shared_ptr<Tensor>> Or::Backward(
@@ -459,8 +495,8 @@ std::vector<std::shared_ptr<Tensor>> And::Forward(
   const auto &b = input_tensors[1];
 
   auto device = a->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "AndForward"}, a, b)};
+  return {
+      CallElementwise<std::shared_ptr<Tensor>>({device, "AndForward"}, a, b)};
 }
 
 std::vector<std::shared_ptr<Tensor>> And::Backward(
@@ -476,8 +512,8 @@ std::vector<std::shared_ptr<Tensor>> Add::Forward(
   const auto &b = input_tensors[1];
 
   auto device = a->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "AddForward"}, a, b)};
+  return {
+      CallElementwise<std::shared_ptr<Tensor>>({device, "AddForward"}, a, b)};
 }
 
 void Add::SetupContext(
@@ -491,13 +527,74 @@ std::vector<std::shared_ptr<Tensor>> Add::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
   CHECK_EQ(grad_outputs.size(), 1);
   const auto &grad_output = grad_outputs[0];
+  const auto &needs = ctx_.needs_input_grad();
+  const bool single_a = needs.size() == 2 && needs[0] && !needs[1];
+  const bool single_b = needs.size() == 2 && !needs[0] && needs[1];
+  if (single_a && a_dims_ == grad_output->Dims()) {
+    return {grad_output, nullptr};
+  }
+  if (single_b && b_dims_ == grad_output->Dims()) {
+    return {nullptr, grad_output};
+  }
 
   auto device = grad_output->GetDevice().type();
-  auto [grad_a, grad_b] =
-      Dispatcher::Instance()
-          .Call<std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>>(
-              {device, "AddBackward"}, grad_output, a_dims_, b_dims_);
-  return {grad_a, grad_b};
+  auto [grad_a, grad_b] = CallElementwise<
+      std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>>(
+      {device, "AddBackward"}, grad_output, a_dims_, b_dims_);
+  return {single_b ? nullptr : grad_a, single_a ? nullptr : grad_b};
+}
+
+std::optional<DataType> Add::AuxGradOutputCastDtype(int output_idx) const {
+  if (output_idx != 0 || a_dims_ != b_dims_) {
+    return std::nullopt;
+  }
+  const auto &needs = ctx_.needs_input_grad();
+  const bool need_a = needs.size() != 2 || needs[0];
+  const bool need_b = needs.size() != 2 || needs[1];
+  auto query = [&](size_t idx, bool needed) -> std::optional<DataType> {
+    if (!needed) {
+      return std::nullopt;
+    }
+    auto dt = ConsumerGradInputDtype(idx);
+    if (dt.has_value() && *dt != DataType::kBFLOAT16 &&
+        *dt != DataType::kFLOAT16) {
+      return std::nullopt;
+    }
+    return dt;
+  };
+  if (auto dt_a = query(0, need_a); dt_a.has_value()) {
+    return dt_a;
+  }
+  return query(1, need_b);
+}
+
+std::vector<std::shared_ptr<Tensor>> Add::BackwardForEngine(
+    const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
+  CHECK_EQ(grad_outputs.size(), 1);
+  const auto &grad_output = grad_outputs[0];
+  auto cast_go = TakeGradOutputCast(0);
+  const auto &needs = ctx_.needs_input_grad();
+  const bool need_a = needs.size() != 2 || needs[0];
+  const bool need_b = needs.size() != 2 || needs[1];
+  if (!need_a && !need_b) {
+    return {nullptr, nullptr};
+  }
+  if ((!need_a || a_dims_ == grad_output->Dims()) &&
+      (!need_b || b_dims_ == grad_output->Dims())) {
+    std::shared_ptr<Tensor> grad_a = need_a ? grad_output : nullptr;
+    std::shared_ptr<Tensor> grad_b = need_b ? grad_output : nullptr;
+    if (cast_go) {
+      const DataType cast_dt = cast_go->Dtype();
+      if (need_a && ConsumerGradInputDtype(0) == cast_dt) {
+        grad_a = cast_go;
+      }
+      if (need_b && ConsumerGradInputDtype(1) == cast_dt) {
+        grad_b = cast_go;
+      }
+    }
+    return {std::move(grad_a), std::move(grad_b)};
+  }
+  return Backward(grad_outputs);
 }
 
 std::vector<std::shared_ptr<Tensor>> AddScalar::Forward(
@@ -506,8 +603,8 @@ std::vector<std::shared_ptr<Tensor>> AddScalar::Forward(
   const auto &input = input_tensors[0];
 
   auto device = input->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "AddScalarForward"}, input, scalar_)};
+  return {CallElementwise<std::shared_ptr<Tensor>>({device, "AddScalarForward"},
+                                                   input, scalar_)};
 }
 
 std::vector<std::shared_ptr<Tensor>> AddScalar::Backward(
@@ -516,7 +613,7 @@ std::vector<std::shared_ptr<Tensor>> AddScalar::Backward(
   const auto &grad_output = grad_outputs[0];
 
   auto device = grad_output->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+  return {CallElementwise<std::shared_ptr<Tensor>>(
       {device, "AddScalarBackward"}, grad_output)};
 }
 
@@ -527,8 +624,8 @@ std::vector<std::shared_ptr<Tensor>> Sub::Forward(
   const auto &b = input_tensors[1];
 
   auto device = a->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "SubForward"}, a, b)};
+  return {
+      CallElementwise<std::shared_ptr<Tensor>>({device, "SubForward"}, a, b)};
 }
 
 void Sub::SetupContext(
@@ -542,13 +639,43 @@ std::vector<std::shared_ptr<Tensor>> Sub::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
   CHECK_EQ(grad_outputs.size(), 1);
   const auto &grad_output = grad_outputs[0];
-
+  const auto &needs = ctx_.needs_input_grad();
+  const bool single_a = needs.size() == 2 && needs[0] && !needs[1];
+  const bool single_b = needs.size() == 2 && !needs[0] && needs[1];
+  if (single_a && a_dims_ == grad_output->Dims()) {
+    return {grad_output, nullptr};
+  }
   auto device = grad_output->GetDevice().type();
-  auto [grad_a, grad_b] =
-      Dispatcher::Instance()
-          .Call<std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>>(
-              {device, "SubBackward"}, grad_output, a_dims_, b_dims_);
-  return {grad_a, grad_b};
+  if (single_b && b_dims_ == grad_output->Dims()) {
+    auto grad_b = CallElementwise<std::shared_ptr<Tensor>>(
+        {device, "NegForward"}, grad_output);
+    return {nullptr, grad_b};
+  }
+
+  auto [grad_a, grad_b] = CallElementwise<
+      std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>>(
+      {device, "SubBackward"}, grad_output, a_dims_, b_dims_);
+  return {single_b ? nullptr : grad_a, single_a ? nullptr : grad_b};
+}
+
+std::vector<std::shared_ptr<Tensor>> Sub::BackwardForEngine(
+    const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
+  CHECK_EQ(grad_outputs.size(), 1);
+  const auto &grad_output = grad_outputs[0];
+  const auto &needs = ctx_.needs_input_grad();
+  const bool need_a = needs.size() != 2 || needs[0];
+  const bool need_b = needs.size() != 2 || needs[1];
+  if (!need_a && !need_b) {
+    return {nullptr, nullptr};
+  }
+  if (need_a && need_b && a_dims_ == grad_output->Dims() &&
+      b_dims_ == grad_output->Dims()) {
+    auto device = grad_output->GetDevice().type();
+    auto grad_b = CallElementwise<std::shared_ptr<Tensor>>(
+        {device, "NegForward"}, grad_output);
+    return {grad_output, grad_b};
+  }
+  return Backward(grad_outputs);
 }
 
 std::vector<std::shared_ptr<Tensor>> Mul::Forward(
@@ -558,8 +685,8 @@ std::vector<std::shared_ptr<Tensor>> Mul::Forward(
   const auto &b = input_tensors[1];
 
   auto device = a->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "MulForward"}, a, b)};
+  return {
+      CallElementwise<std::shared_ptr<Tensor>>({device, "MulForward"}, a, b)};
 }
 
 void Mul::SetupContext(
@@ -578,13 +705,29 @@ std::vector<std::shared_ptr<Tensor>> Mul::Backward(
   const auto &b = saved_tensors[1];
   CHECK_EQ(grad_outputs.size(), 1);
   const auto &grad_output = grad_outputs[0];
+  const auto &needs = ctx_.needs_input_grad();
+  const bool single_a = needs.size() == 2 && needs[0] && !needs[1];
+  const bool single_b = needs.size() == 2 && !needs[0] && needs[1];
 
   auto device = grad_output->GetDevice().type();
-  auto [grad_a, grad_b] =
-      Dispatcher::Instance()
-          .Call<std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>>(
-              {device, "MulBackward"}, grad_output, a, b);
-  return {grad_a, grad_b};
+  if ((single_a || single_b) &&
+      grad_output->Dtype() == PromoteDataTypes(a->Dtype(), b->Dtype())) {
+    if (single_a && a->Dims() == grad_output->Dims()) {
+      auto grad_a = CallElementwise<std::shared_ptr<Tensor>>(
+          {device, "MulForward"}, grad_output, b);
+      return {grad_a, nullptr};
+    }
+    if (single_b && b->Dims() == grad_output->Dims()) {
+      auto grad_b = CallElementwise<std::shared_ptr<Tensor>>(
+          {device, "MulForward"}, grad_output, a);
+      return {nullptr, grad_b};
+    }
+  }
+
+  auto [grad_a, grad_b] = CallElementwise<
+      std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>>(
+      {device, "MulBackward"}, grad_output, a, b);
+  return {single_b ? nullptr : grad_a, single_a ? nullptr : grad_b};
 }
 
 std::vector<std::shared_ptr<Tensor>> MulScalar::Forward(
@@ -593,8 +736,8 @@ std::vector<std::shared_ptr<Tensor>> MulScalar::Forward(
   const auto &input = input_tensors[0];
 
   auto device = input->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "MulScalarForward"}, input, scalar_)};
+  return {CallElementwise<std::shared_ptr<Tensor>>({device, "MulScalarForward"},
+                                                   input, scalar_)};
 }
 
 std::vector<std::shared_ptr<Tensor>> MulScalar::Backward(
@@ -603,8 +746,29 @@ std::vector<std::shared_ptr<Tensor>> MulScalar::Backward(
   const auto &grad_output = grad_outputs[0];
 
   auto device = grad_output->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+  return {CallElementwise<std::shared_ptr<Tensor>>(
       {device, "MulScalarBackward"}, grad_output, scalar_)};
+}
+
+std::vector<std::shared_ptr<Tensor>> MulScalar::BackwardForEngine(
+    const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
+  CHECK_EQ(grad_outputs.size(), 1);
+  const auto &grad_output = grad_outputs[0];
+  if (grad_output->Dtype() == DataType::kFLOAT32) {
+    if (const auto target_dtype = ConsumerGradInputDtype(0);
+        target_dtype.has_value() && (*target_dtype == DataType::kBFLOAT16 ||
+                                     *target_dtype == DataType::kFLOAT16)) {
+      const auto device = grad_output->GetDevice().type();
+      if (Dispatcher::Instance().HasKernel(
+              {device, "MulScalarBackwardWithDtype"})) {
+        const DataType out_dtype = *target_dtype;
+        return {CallElementwise<std::shared_ptr<Tensor>>(
+            {device, "MulScalarBackwardWithDtype"}, grad_output, scalar_,
+            out_dtype)};
+      }
+    }
+  }
+  return Backward(grad_outputs);
 }
 
 std::vector<std::shared_ptr<Tensor>> Div::Forward(
@@ -614,8 +778,8 @@ std::vector<std::shared_ptr<Tensor>> Div::Forward(
   const auto &b = input_tensors[1];
 
   auto device = a->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "DivForward"}, a, b)};
+  return {
+      CallElementwise<std::shared_ptr<Tensor>>({device, "DivForward"}, a, b)};
 }
 
 void Div::SetupContext(
@@ -634,12 +798,21 @@ std::vector<std::shared_ptr<Tensor>> Div::Backward(
   const auto &b = saved_tensors[1];
   CHECK_EQ(grad_outputs.size(), 1);
   const auto &grad_output = grad_outputs[0];
+  const auto &needs = ctx_.needs_input_grad();
+  const bool single_a = needs.size() == 2 && needs[0] && !needs[1];
+  const bool single_b = needs.size() == 2 && !needs[0] && needs[1];
 
   auto device = grad_output->GetDevice().type();
-  auto [grad_a, grad_b] =
-      Dispatcher::Instance()
-          .Call<std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>>(
-              {device, "DivBackward"}, grad_output, a, b);
-  return {grad_a, grad_b};
+  if (single_a && a->Dims() == grad_output->Dims() &&
+      grad_output->Dtype() == PromoteDataTypes(a->Dtype(), b->Dtype())) {
+    auto grad_a = CallElementwise<std::shared_ptr<Tensor>>(
+        {device, "DivForward"}, grad_output, b);
+    return {grad_a, nullptr};
+  }
+
+  auto [grad_a, grad_b] = CallElementwise<
+      std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>>(
+      {device, "DivBackward"}, grad_output, a, b);
+  return {single_b ? nullptr : grad_a, single_a ? nullptr : grad_b};
 }
 }  // namespace infini_train::autograd

@@ -5,17 +5,22 @@
 #include <algorithm>
 #include <cstdio>
 #include <map>
+#include <optional>
 #include <ostream>
 #include <string>
+#include <typeinfo>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include "glog/logging.h"
 
+#include "infini_train/include/autocast.h"
 #include "infini_train/include/autograd/grad_mode.h"
+#include "infini_train/include/autograd/normalization.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
+#include "infini_train/include/dispatcher.h"
 #include "infini_train/include/nn/functional.h"
 #include "infini_train/include/nn/init.h"
 #include "infini_train/include/nn/modules/container.h"
@@ -34,17 +39,156 @@
 #include "infini_train/include/nn/parallel/utils.h"
 #include "infini_train/include/tensor.h"
 #include "infini_train/include/utils/checkpoint.h"
+#include "infini_train/include/utils/precision_check_config.h"
 
 namespace infini_train::nn {
 namespace {
+bool IsSupportedNormFp(DataType dtype) {
+  return dtype == DataType::kFLOAT32 || dtype == DataType::kBFLOAT16 ||
+         dtype == DataType::kFLOAT16;
+}
+
+std::optional<DataType> GetAutocastNarrowDtype() {
+  const auto ac = GetCurrentAutocastContext();
+  if (ac.enabled && ac.device_type == Device::DeviceType::kCUDA &&
+      (ac.autocast_dtype == DataType::kBFLOAT16 ||
+       ac.autocast_dtype == DataType::kFLOAT16)) {
+    return ac.autocast_dtype;
+  }
+  return std::nullopt;
+}
+
+bool IsStandardColParallelLinear(const Module &mod) {
+  return typeid(mod) == typeid(parallel::ColumnParallelLinear) &&
+         !mod.HasHooks();
+}
+
+std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> ApplyResidualNorm(
+    const std::shared_ptr<Tensor> &input,
+    const std::shared_ptr<Tensor> &pending_residual,
+    const std::shared_ptr<Module> &norm_mod, std::optional<DataType> out_dtype,
+    bool return_residual, bool precision_off) {
+  const bool no_norm_hooks = precision_off && norm_mod && !norm_mod->HasHooks();
+  const bool is_rms = no_norm_hooks && typeid(*norm_mod) == typeid(RMSNorm);
+  const bool is_ln =
+      no_norm_hooks && typeid(*norm_mod) == typeid(nn::LayerNorm);
+  const auto &disp = Dispatcher::Instance();
+  const auto dev = input->GetDevice();
+
+  if (pending_residual) {
+    const bool same_dev_shape = pending_residual->GetDevice() == dev &&
+                                pending_residual->Dims() == input->Dims() &&
+                                !input->Dims().empty() &&
+                                IsSupportedNormFp(input->Dtype()) &&
+                                IsSupportedNormFp(pending_residual->Dtype());
+    if (same_dev_shape && dev.IsCUDA() && is_rms) {
+      auto *rms = static_cast<RMSNorm *>(norm_mod.get());
+      const auto &weight = norm_mod->parameter(RMSNorm::kParamWeightName);
+      const DataType res_dtype =
+          PromoteDataTypes(input->Dtype(), pending_residual->Dtype());
+      const bool autocast_ok =
+          out_dtype.has_value() || res_dtype == DataType::kFLOAT32 ||
+          (weight && weight->Dtype() == DataType::kFLOAT32) ||
+          !GetCurrentAutocastContext().enabled;
+      if (weight && weight->GetDevice() == dev && weight->Dims().size() == 1U &&
+          weight->Dims()[0] == input->Dims().back() &&
+          IsSupportedNormFp(weight->Dtype()) && autocast_ok &&
+          disp.HasKernel({dev.type(), "ResidualAddRMSNormForward"}) &&
+          disp.HasKernel({dev.type(), "ResidualAddRMSNormBackward"})) {
+        auto outs = std::make_shared<autograd::ResidualAddRMSNorm>(
+                        rms->eps(), out_dtype, return_residual)
+                        ->Apply({input, pending_residual, weight});
+        return {outs[0], outs[1]};
+      }
+    }
+    if (same_dev_shape && dev.IsCUDA() && is_ln) {
+      auto *ln = static_cast<nn::LayerNorm *>(norm_mod.get());
+      const auto &weight = norm_mod->parameter(nn::LayerNorm::kParamWeightName);
+      const auto &bias = norm_mod->parameter(nn::LayerNorm::kParamBiasName);
+      const DataType res_dtype =
+          PromoteDataTypes(input->Dtype(), pending_residual->Dtype());
+      const bool autocast_ok =
+          out_dtype.has_value() || res_dtype == DataType::kFLOAT32 ||
+          (weight && weight->Dtype() == DataType::kFLOAT32) ||
+          (bias && bias->Dtype() == DataType::kFLOAT32) ||
+          !GetCurrentAutocastContext().enabled;
+      if (weight && bias && weight->GetDevice() == dev &&
+          bias->GetDevice() == dev && weight->Dims().size() == 1U &&
+          bias->Dims().size() == 1U && input->Dims().size() >= 2U &&
+          input->Dims().back() <= weight->Dims()[0] &&
+          input->Dims().back() <= bias->Dims()[0] &&
+          IsSupportedNormFp(weight->Dtype()) &&
+          IsSupportedNormFp(bias->Dtype()) && autocast_ok &&
+          disp.HasKernel({dev.type(), "ResidualAddLayerNormForward"}) &&
+          disp.HasKernel({dev.type(), "ResidualAddLayerNormBackward"})) {
+        auto outs = std::make_shared<autograd::ResidualAddLayerNorm>(
+                        ln->eps(), out_dtype, return_residual)
+                        ->Apply({input, pending_residual, weight, bias});
+        return {outs[0], outs[1]};
+      }
+    }
+    auto summed = input + pending_residual;
+    if (out_dtype.has_value() && dev.IsCUDA() && is_rms) {
+      return {summed, static_cast<RMSNorm *>(norm_mod.get())
+                          ->ForwardWithDtype(summed, out_dtype)};
+    }
+    if (out_dtype.has_value() && dev.IsCUDA() && is_ln) {
+      return {summed, static_cast<nn::LayerNorm *>(norm_mod.get())
+                          ->ForwardWithDtype(summed, out_dtype)};
+    }
+    return {summed, (*norm_mod)({summed})[0]};
+  }
+
+  if (out_dtype.has_value() && dev.IsCUDA() && is_rms) {
+    return {input, static_cast<RMSNorm *>(norm_mod.get())
+                       ->ForwardWithDtype(input, out_dtype)};
+  }
+  if (out_dtype.has_value() && dev.IsCUDA() && is_ln) {
+    return {input, static_cast<nn::LayerNorm *>(norm_mod.get())
+                       ->ForwardWithDtype(input, out_dtype)};
+  }
+  return {input, (*norm_mod)({input})[0]};
+}
+
 std::vector<std::shared_ptr<Tensor>> RunTransformerLayers(
     const std::shared_ptr<nn::ModuleList> &layers, size_t start, size_t end,
-    const std::vector<std::shared_ptr<Tensor>> &inputs) {
+    const std::vector<std::shared_ptr<Tensor>> &inputs,
+    bool return_pending = false) {
+  const bool precision_off =
+      utils::PrecisionCheckEnv::Instance().GetConfig().level ==
+      utils::PrecisionCheckLevel::kOff;
+  const bool allow_pending_chain = precision_off && layers &&
+                                   !layers->HasHooks() &&
+                                   inputs[0]->GetDevice().IsCUDA();
   auto hidden = inputs[0];
+  std::shared_ptr<Tensor> pending;
   auto layer_inputs = inputs;
   for (size_t layer_idx = start; layer_idx < end; ++layer_idx) {
-    layer_inputs[0] = hidden;
-    hidden = (*(*layers)[layer_idx])(layer_inputs)[0];
+    const auto &layer_mod = (*layers)[layer_idx];
+    const bool is_std_layer = allow_pending_chain &&
+                              typeid(*layer_mod) == typeid(TransformerLayer) &&
+                              !layer_mod->HasHooks();
+    if (is_std_layer) {
+      layer_inputs[0] = hidden;
+      auto outs = static_cast<TransformerLayer *>(layer_mod.get())
+                      ->ForwardWithResidual(layer_inputs, pending,
+                                            /*return_pending=*/true);
+      hidden = std::move(outs[0]);
+      pending = std::move(outs[1]);
+    } else {
+      if (pending) {
+        hidden = hidden + pending;
+        pending.reset();
+      }
+      layer_inputs[0] = hidden;
+      hidden = (*layer_mod)(layer_inputs)[0];
+    }
+  }
+  if (return_pending && pending) {
+    return {hidden, pending};
+  }
+  if (pending) {
+    hidden = hidden + pending;
   }
   return {hidden};
 }
@@ -185,10 +329,32 @@ TransformerLayer::TransformerLayer(const nn::TransformerConfig &config)
   }
 }
 
-std::vector<std::shared_ptr<Tensor>> TransformerLayer::Forward(
-    const std::vector<std::shared_ptr<Tensor>> &x) {
-  // (bs, seq_len, n_embd) -> Layernorm -> (bs, seq_len, n_embd)
-  auto ln1_out = (*modules_[kLn1LayerName])({x[0]})[0];
+std::vector<std::shared_ptr<Tensor>> TransformerLayer::ForwardWithResidual(
+    const std::vector<std::shared_ptr<Tensor>> &x,
+    const std::shared_ptr<Tensor> &pending_residual, bool return_pending) {
+  const bool precision_off =
+      utils::PrecisionCheckEnv::Instance().GetConfig().level ==
+      utils::PrecisionCheckLevel::kOff;
+  const auto ac_narrow =
+      precision_off ? GetAutocastNarrowDtype() : std::optional<DataType>{};
+
+  const auto &ln1_mod = modules_[kLn1LayerName];
+  const auto &attn_mod = modules_[kAttnLayerName];
+  const auto &ln2_mod = modules_[kLn2LayerName];
+  const auto &mlp_mod = modules_[kMlpLayerName];
+
+  std::optional<DataType> ln1_out_dtype;
+  if (ac_narrow.has_value() &&
+      typeid(*attn_mod) == typeid(CausalSelfAttention) &&
+      !attn_mod->HasHooks() &&
+      IsStandardColParallelLinear(
+          attn_mod->module(CausalSelfAttention::kCAttnLayerName))) {
+    ln1_out_dtype = ac_narrow;
+  }
+
+  auto [res1, ln1_out] =
+      ApplyResidualNorm(x[0], pending_residual, ln1_mod, ln1_out_dtype,
+                        /*return_residual=*/true, precision_off);
 
   std::vector<std::shared_ptr<Tensor>> attn_input = {ln1_out};
   if (x.size() > 1) {
@@ -201,16 +367,29 @@ std::vector<std::shared_ptr<Tensor>> TransformerLayer::Forward(
     attn_input.push_back(x[3]);  // mask
   }
 
-  auto attn_out = (*modules_[kAttnLayerName])(attn_input)[0];
-  auto x1 = x[0] + attn_out;
+  auto attn_out = (*attn_mod)(attn_input)[0];
 
-  // (bs, seq_len, n_embd) -> Layernorm -> (bs, seq_len, n_embd) -> MLP -> (bs,
-  // seq_len, n_embd) -> Add -> (bs, seq_len, n_embd)
-  auto x2 =
-      x1 + (*modules_[kMlpLayerName])((*modules_[kLn2LayerName])({x1}))[0];
+  std::optional<DataType> ln2_out_dtype;
+  if (ac_narrow.has_value() && typeid(*mlp_mod) == typeid(MLP) &&
+      !mlp_mod->HasHooks() &&
+      IsStandardColParallelLinear(mlp_mod->module(MLP::kCFcLayerName))) {
+    ln2_out_dtype = ac_narrow;
+  }
 
-  // (bs, seq_len, n_embd)
-  return {x2};
+  auto [res2, ln2_out] =
+      ApplyResidualNorm(res1, attn_out, ln2_mod, ln2_out_dtype,
+                        /*return_residual=*/true, precision_off);
+  auto mlp_out = (*mlp_mod)({ln2_out})[0];
+  if (return_pending) {
+    return {res2, mlp_out};
+  }
+  return {res2 + mlp_out};
+}
+
+std::vector<std::shared_ptr<Tensor>> TransformerLayer::Forward(
+    const std::vector<std::shared_ptr<Tensor>> &x) {
+  return ForwardWithResidual(x, /*pending_residual=*/nullptr,
+                             /*return_pending=*/false);
 }
 
 TransformerChunk::TransformerChunk(const TransformerConfig &config,
@@ -224,8 +403,8 @@ TransformerChunk::TransformerChunk(const TransformerConfig &config,
   modules_[kHLayerName] = std::make_shared<nn::ModuleList>(std::move(h));
 }
 
-std::vector<std::shared_ptr<Tensor>> TransformerChunk::Forward(
-    const std::vector<std::shared_ptr<Tensor>> &x) {
+std::vector<std::shared_ptr<Tensor>> TransformerChunk::ForwardWithResidual(
+    const std::vector<std::shared_ptr<Tensor>> &x, bool return_pending) {
   auto x1 = x[0];
   auto layers =
       std::dynamic_pointer_cast<nn::ModuleList>(modules_[kHLayerName]);
@@ -257,9 +436,38 @@ std::vector<std::shared_ptr<Tensor>> TransformerChunk::Forward(
 
     std::shared_ptr<Tensor> mask;
     if (nn::parallel::global::GetContextParallelSize() == 1) {
-      auto ones = std::make_shared<Tensor>(
-          nn::function::Ones({local_t, local_t})->To(device));
-      mask = nn::function::Triu(ones, 1)->View({1, 1, local_t, local_t});
+      const bool precision_off =
+          utils::PrecisionCheckEnv::Instance().GetConfig().level ==
+          utils::PrecisionCheckLevel::kOff;
+      auto &disp = Dispatcher::Instance();
+      bool can_skip_mask = precision_off && device.IsCUDA() &&
+                           IsSupportedNormFp(x1->Dtype()) && !HasHooks() &&
+                           !layers->HasHooks() &&
+                           disp.HasKernel({Device::DeviceType::kCUDA,
+                                           "ScaledMaskedSoftmaxForward"}) &&
+                           disp.HasKernel({Device::DeviceType::kCUDA,
+                                           "ScaledMaskedSoftmaxBackward"});
+      if (can_skip_mask) {
+        for (const auto &layer_mod : *layers) {
+          if (!layer_mod || typeid(*layer_mod) != typeid(TransformerLayer) ||
+              layer_mod->HasHooks()) {
+            can_skip_mask = false;
+            break;
+          }
+          const auto &attn_mod =
+              layer_mod->module(TransformerLayer::kAttnLayerName);
+          if (typeid(attn_mod) != typeid(CausalSelfAttention) ||
+              attn_mod.HasHooks()) {
+            can_skip_mask = false;
+            break;
+          }
+        }
+      }
+      if (!can_skip_mask) {
+        auto ones = std::make_shared<Tensor>(
+            nn::function::Ones({local_t, local_t})->To(device));
+        mask = nn::function::Triu(ones, 1)->View({1, 1, local_t, local_t});
+      }
     } else {
       mask = nn::parallel::MakeCausalMaskAlongCPRegionFunc(local_t, device);
     }
@@ -275,7 +483,7 @@ std::vector<std::shared_ptr<Tensor>> TransformerChunk::Forward(
   if (!ShouldUseLayerRecompute(config_)) {
     return RunTransformerLayers(
         layers, 0, static_cast<size_t>(layers->end() - layers->begin()),
-        layer_inputs);
+        layer_inputs, return_pending);
   }
 
   const size_t num_layers =
@@ -323,6 +531,11 @@ std::vector<std::shared_ptr<Tensor>> TransformerChunk::Forward(
   return {x1};
 }
 
+std::vector<std::shared_ptr<Tensor>> TransformerChunk::Forward(
+    const std::vector<std::shared_ptr<Tensor>> &x) {
+  return ForwardWithResidual(x, /*return_pending=*/false);
+}
+
 TransformerLastStage::TransformerLastStage(const TransformerConfig &config)
     : CloneableModule(kType), config_(config) {
   switch (config.norm_type) {
@@ -348,14 +561,27 @@ TransformerLastStage::TransformerLastStage(const TransformerConfig &config)
       /*sequence_parallel=*/nn::parallel::global::GetSequenceParallelEnabled());
 }
 
+std::vector<std::shared_ptr<Tensor>> TransformerLastStage::ForwardWithResidual(
+    const std::vector<std::shared_ptr<Tensor>> &x,
+    const std::shared_ptr<Tensor> &pending_residual) {
+  const bool precision_off =
+      utils::PrecisionCheckEnv::Instance().GetConfig().level ==
+      utils::PrecisionCheckLevel::kOff;
+  const auto &lnf_mod = modules_[kLnFLayerName];
+  const auto &lm_head_mod = modules_[kLMHeadLayerName];
+  std::optional<DataType> lnf_out_dtype;
+  if (precision_off && IsStandardColParallelLinear(*lm_head_mod)) {
+    lnf_out_dtype = GetAutocastNarrowDtype();
+  }
+  auto [_, lnf_out] =
+      ApplyResidualNorm(x[0], pending_residual, lnf_mod, lnf_out_dtype,
+                        /*return_residual=*/false, precision_off);
+  return (*lm_head_mod)({lnf_out});
+}
+
 std::vector<std::shared_ptr<Tensor>> TransformerLastStage::Forward(
     const std::vector<std::shared_ptr<Tensor>> &x) {
-  // (B, T, C) -> Layernorm -> (B, T, C)
-  auto x1 = (*modules_[kLnFLayerName])(x);
-
-  // TODO(dcj): add inference-time mini-optimization
-  // (B, T, C) -> Linear(C, V) -> (B, T, V)
-  return (*modules_[kLMHeadLayerName])(x1);
+  return ForwardWithResidual(x, /*pending_residual=*/nullptr);
 }
 
 TransformerModel::TransformerModel(const TransformerConfig config)
@@ -480,6 +706,28 @@ ShardedStateDict TransformerModel::BuildShardedStateDict(
 std::vector<std::shared_ptr<Tensor>> TransformerModel::Forward(
     const std::vector<std::shared_ptr<Tensor>> &x) {
   auto x1 = (*modules_[kPPFirstStageName])(x);
+  const bool precision_off =
+      utils::PrecisionCheckEnv::Instance().GetConfig().level ==
+      utils::PrecisionCheckLevel::kOff;
+  if (precision_off && stage_info_.is_last_stage &&
+      stage_info_.layer_ranges_per_chunk.size() == 1U &&
+      !ShouldUseLayerRecompute(config_) && x1.size() == 1U && x1[0] &&
+      x1[0]->GetDevice().IsCUDA()) {
+    const auto &chunk_mod = modules_[kPPChunkNamePrefix + std::string("0")];
+    const auto &last_stage_mod = modules_[kPPLastStageName];
+    if (chunk_mod && last_stage_mod &&
+        typeid(*chunk_mod) == typeid(TransformerChunk) &&
+        !chunk_mod->HasHooks() &&
+        typeid(*last_stage_mod) == typeid(TransformerLastStage) &&
+        !last_stage_mod->HasHooks()) {
+      auto chunk_out = static_cast<TransformerChunk *>(chunk_mod.get())
+                           ->ForwardWithResidual(x1, /*return_pending=*/true);
+      std::shared_ptr<Tensor> pending =
+          chunk_out.size() == 2U ? chunk_out[1] : nullptr;
+      return static_cast<TransformerLastStage *>(last_stage_mod.get())
+          ->ForwardWithResidual({chunk_out[0]}, pending);
+    }
+  }
   for (int chunk_idx = 0; chunk_idx < stage_info_.layer_ranges_per_chunk.size();
        ++chunk_idx) {
     x1 = (*modules_[kPPChunkNamePrefix + std::to_string(chunk_idx)])(x1);
