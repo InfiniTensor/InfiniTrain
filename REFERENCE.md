@@ -44,18 +44,30 @@
 
 ## 参考资源 3：AI 编程助手
 
-1. **资源名称**：AI 编程助手（Trae 内置的 MiniMax-M4 模型）
+1. **资源名称**：AI 编程助手（Trae 内置模型）
 2. **资源链接**：不适用（工具类资源）
 3. **使用方式与范围**：
    - 协助阅读与梳理 InfiniTrain 现有代码结构（`Tensor`、`autograd::Function`、`NoOp`、`Slice`、`Transpose` 等调用链）；
    - 协助讨论设计方案与改动范围；
-   - 协助编写与修改代码、编写单元测试、排查编译错误与测试失败。
+   - 协助编写与修改代码、编写单元测试、排查编译错误与测试失败；
+   - 协助在云端 GPU 实例上执行编译、测试、nsys 采集与日志整理（算力实例由本人租用并提供）。
 4. **本人的修改与优化**：
-   - 所有提交代码均经本人逐文件阅读确认，并在本地完成编译与 `ctest` 全量验证（322 / 322 通过）；
-   - 设计取舍（如复用 `TensorBuffer` 作为 Storage、`view` 报错 vs `reshape` 拷贝、`Function::Apply` 集中兜底 + 视图算子豁免）由本人确认后实施；
-   - 实现过程中发现并修正的问题（视图构造继承基张量 strides 导致维度不匹配、CRLF 换行导致整文件 diff）均由本人定位与处理。
+   - 所有提交代码均经本人逐文件阅读确认，并完成编译与 `ctest` 全量验证（本地 CPU 371/371；NVIDIA RTX 4090 24GB 与 RTX 5090 32GB CUDA 构建均 381/381 通过）；
+   - 设计取舍（如复用 `TensorBuffer` 作为 Storage、`view` 报错 vs `reshape` 拷贝、`Function::Apply` 集中兜底 + 视图算子豁免、非 CPU/CUDA 后端集中物化）由本人确认后实施；
+   - 实现过程中发现并修正的问题（视图构造继承基张量 strides 导致维度不匹配、CRLF 换行导致整文件 diff、非 CPU/CUDA 后端 strided 兜底等）均由本人定位与处理。
 5. **开源协议类型**：不适用
 6. **补充说明**：若组委会对 AI 辅助编程的披露口径另有要求，以组委会解释为准。
+
+---
+
+## 参考资源 4：PyTorch 2.6 运行时（仅用于生成测试参考值）
+
+1. **资源名称**：PyTorch 2.6.0（cu128 运行时，`torch` Python 包）
+2. **资源链接**：https://pytorch.org/
+3. **参考的具体内容**：仅将 PyTorch 作为**外部对照基准**：在单元测试 `tests/tensor/test_pytorch_reference.cc` 中，对同一组确定性输入（elementwise 广播、Linear、Matmul、LayerNorm、交错 RoPE 的 strided/转置输入），用 PyTorch float32 计算前向与反向参考数值并硬编码为测试期望值（容差 1e-4）。未参考或复制 PyTorch 的内部实现代码。
+4. **本人的修改与优化**：本实现的所有算子、视图与 kernel 均基于 InfiniTrain 代码独立编写；PyTorch 仅用于数值对拍，以验证“与 PyTorch 语义一致”。
+5. **开源协议类型**：BSD-3-Clause
+6. **补充说明**：参考值生成脚本未纳入提交仓库，测试文件内仅保存生成的期望数值。
 
 ---
 
