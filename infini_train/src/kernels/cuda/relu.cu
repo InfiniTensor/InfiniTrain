@@ -26,6 +26,24 @@ cudaStream_t GetCudaStream(Device device) {
       ->cuda_stream();
 }
 
+template <bool kClip>
+__device__ __forceinline__ float EvalActivationForward(float val) {
+  float result = val <= 0.0f ? 0.0f : val;
+  if constexpr (kClip) {
+    if (result >= 6.0f) {
+      result = 6.0f;
+    }
+  }
+  return result;
+}
+
+template <bool kClip>
+__device__ __forceinline__ float EvalActivationBackward(float y_val,
+                                                        float dy_val) {
+  const bool blocked = y_val <= 0.0f || (kClip && y_val >= 6.0f);
+  return blocked ? 0.0f : dy_val;
+}
+
 template <typename T, bool kClip>
 __global__ void ActivationForwardKernel(const T *__restrict__ x,
                                         T *__restrict__ out, int64_t count) {
@@ -35,13 +53,30 @@ __global__ void ActivationForwardKernel(const T *__restrict__ x,
     return;
   }
   const float val = common::cuda::Cast<float>(x[idx]);
-  float result = val <= 0.0f ? 0.0f : val;
-  if constexpr (kClip) {
-    if (result >= 6.0f) {
-      result = 6.0f;
+  out[idx] = common::cuda::Cast<T>(EvalActivationForward<kClip>(val));
+}
+
+template <bool kClip>
+__global__ void ActivationForwardFloat4Kernel(const float *__restrict__ x,
+                                              float *__restrict__ out,
+                                              int64_t vec_count,
+                                              int64_t count) {
+  const int64_t idx =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx < vec_count) {
+    const float4 v = reinterpret_cast<const float4 *>(x)[idx];
+    float4 r;
+    r.x = EvalActivationForward<kClip>(v.x);
+    r.y = EvalActivationForward<kClip>(v.y);
+    r.z = EvalActivationForward<kClip>(v.z);
+    r.w = EvalActivationForward<kClip>(v.w);
+    reinterpret_cast<float4 *>(out)[idx] = r;
+  } else {
+    const int64_t tail_idx = vec_count * 4 + (idx - vec_count);
+    if (tail_idx < count) {
+      out[tail_idx] = EvalActivationForward<kClip>(x[tail_idx]);
     }
   }
-  out[idx] = common::cuda::Cast<T>(result);
 }
 
 template <typename T, bool kClip>
@@ -56,6 +91,35 @@ __global__ void ActivationBackwardKernel(const T *__restrict__ y,
   const float val = common::cuda::Cast<float>(y[idx]);
   const bool blocked = val <= 0.0f || (kClip && val >= 6.0f);
   dx[idx] = blocked ? common::cuda::Cast<T>(0.0f) : dy[idx];
+}
+
+template <bool kClip>
+__global__ void ActivationBackwardFloat4Kernel(const float *__restrict__ y,
+                                               const float *__restrict__ dy,
+                                               float *__restrict__ dx,
+                                               int64_t vec_count,
+                                               int64_t count) {
+  const int64_t idx =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx < vec_count) {
+    const float4 yv = reinterpret_cast<const float4 *>(y)[idx];
+    const float4 dyv = reinterpret_cast<const float4 *>(dy)[idx];
+    float4 r;
+    r.x = EvalActivationBackward<kClip>(yv.x, dyv.x);
+    r.y = EvalActivationBackward<kClip>(yv.y, dyv.y);
+    r.z = EvalActivationBackward<kClip>(yv.z, dyv.z);
+    r.w = EvalActivationBackward<kClip>(yv.w, dyv.w);
+    reinterpret_cast<float4 *>(dx)[idx] = r;
+  } else {
+    const int64_t tail_idx = vec_count * 4 + (idx - vec_count);
+    if (tail_idx < count) {
+      dx[tail_idx] = EvalActivationBackward<kClip>(y[tail_idx], dy[tail_idx]);
+    }
+  }
+}
+
+bool IsAligned16(const void *ptr) {
+  return (reinterpret_cast<uintptr_t>(ptr) & 15U) == 0U;
 }
 
 template <bool kClip>
@@ -80,10 +144,34 @@ TensorPtr RunActivation(const TensorPtr &x, const TensorPtr &dy,
     return out;
   }
 
+  const cudaStream_t stream = GetCudaStream(device);
+
+  if (dtype == DataType::kFLOAT32 && count >= 4 && IsAligned16(x->DataPtr()) &&
+      IsAligned16(out->DataPtr()) &&
+      (dy == nullptr || IsAligned16(dy->DataPtr()))) {
+    const int64_t vec_count = count >> 2;
+    const int64_t work_items = vec_count + (count & 3);
+    const size_t threads =
+        common::cuda::ChooseBlockSize(static_cast<size_t>(work_items));
+    const size_t blocks =
+        (static_cast<size_t>(work_items) + threads - 1) / threads;
+    if (dy != nullptr) {
+      ActivationBackwardFloat4Kernel<kClip><<<blocks, threads, 0, stream>>>(
+          static_cast<const float *>(x->DataPtr()),
+          static_cast<const float *>(dy->DataPtr()),
+          static_cast<float *>(out->DataPtr()), vec_count, count);
+    } else {
+      ActivationForwardFloat4Kernel<kClip><<<blocks, threads, 0, stream>>>(
+          static_cast<const float *>(x->DataPtr()),
+          static_cast<float *>(out->DataPtr()), vec_count, count);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return out;
+  }
+
   const size_t threads =
       common::cuda::ChooseBlockSize(static_cast<size_t>(count));
   const size_t blocks = (static_cast<size_t>(count) + threads - 1) / threads;
-  const cudaStream_t stream = GetCudaStream(device);
 
   core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
       dtype,

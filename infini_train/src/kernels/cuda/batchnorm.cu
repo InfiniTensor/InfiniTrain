@@ -29,6 +29,7 @@ using Triple = std::tuple<TensorPtr, TensorPtr, TensorPtr>;
 
 constexpr int kReduceBlockSize = 256;
 constexpr int64_t kMaxBlocksPerChannel = 32;
+constexpr int64_t kMaxGridY = 65535;
 
 cudaStream_t GetCudaStream(Device device) {
   return dynamic_cast<core::cuda::CudaStream *>(
@@ -48,161 +49,45 @@ void CheckChannelVector(const TensorPtr &tensor, Device device, DataType dtype,
   CHECK_EQ(tensor->Dims()[0], channels) << name << ": channel count mismatch";
 }
 
-int64_t ChooseBlocksPerChannel(int64_t channels, int64_t count) {
-  if (count < 4096 || channels >= 256) {
+bool IsAligned16(const void *ptr) {
+  return (reinterpret_cast<uintptr_t>(ptr) & 15U) == 0U;
+}
+
+int ComputeTxBits(int64_t width_items) {
+  int bits = 0;
+  while (bits < 8 && (1LL << (bits + 1)) <= width_items) {
+    ++bits;
+  }
+  return bits;
+}
+
+int64_t ChooseBlocksPerChannel(int64_t channels, int64_t batch, int64_t hw) {
+  const int64_t count = batch * hw;
+  if (batch <= 1 || count < 4096 || channels > kMaxGridY) {
     return 1;
   }
-  const int64_t work_blocks =
-      (count + kReduceBlockSize * 4 - 1) / (kReduceBlockSize * 4);
-  const int64_t max_for_grid = std::max<int64_t>(1, 4096 / channels);
-  return std::min<int64_t>({kMaxBlocksPerChannel, work_blocks, max_for_grid});
-}
-
-__device__ __forceinline__ int64_t ChannelElementOffset(int64_t idx, int64_t c,
-                                                        int64_t channels,
-                                                        int64_t hw) {
-  return ((idx / hw) * channels + c) * hw + (idx % hw);
-}
-
-struct WelfordData {
-  double mean;
-  double m2;
-  int64_t count;
-};
-
-struct WelfordCombine {
-  __device__ __forceinline__ WelfordData
-  operator()(const WelfordData &a, const WelfordData &b) const {
-    if (a.count == 0) {
-      return b;
-    }
-    if (b.count == 0) {
-      return a;
-    }
-    const int64_t total = a.count + b.count;
-    const double delta = b.mean - a.mean;
-    const double weight_b =
-        static_cast<double>(b.count) / static_cast<double>(total);
-    WelfordData out;
-    out.count = total;
-    out.mean = a.mean + delta * weight_b;
-    out.m2 =
-        a.m2 + b.m2 + delta * delta * static_cast<double>(a.count) * weight_b;
-    return out;
-  }
-};
-
-template <int kBlockSize, typename T>
-__global__ void BatchNorm2dForwardStatsSingleKernel(
-    const T *__restrict__ x, T *__restrict__ running_mean,
-    T *__restrict__ running_var, T *__restrict__ save_mean,
-    T *__restrict__ save_invstd, int64_t channels, int64_t hw, int64_t count,
-    float momentum, float eps) {
-  using BlockReduce = cub::BlockReduce<double, kBlockSize>;
-  __shared__ typename BlockReduce::TempStorage temp_storage;
-  __shared__ double shared_mean;
-
-  const int64_t c = blockIdx.x;
-  double sum = 0.0;
-  for (int64_t i = threadIdx.x; i < count; i += kBlockSize) {
-    sum +=
-        common::cuda::Cast<double>(x[ChannelElementOffset(i, c, channels, hw)]);
-  }
-  const double total_sum = BlockReduce(temp_storage).Sum(sum);
-  if (threadIdx.x == 0) {
-    shared_mean = total_sum / static_cast<double>(count);
-  }
-  __syncthreads();
-
-  const double mean = shared_mean;
-  double sq_sum = 0.0;
-  for (int64_t i = threadIdx.x; i < count; i += kBlockSize) {
-    const double diff = common::cuda::Cast<double>(
-                            x[ChannelElementOffset(i, c, channels, hw)]) -
-                        mean;
-    sq_sum += diff * diff;
-  }
-  const double total_sq = BlockReduce(temp_storage).Sum(sq_sum);
-
-  if (threadIdx.x == 0) {
-    const double var = total_sq / static_cast<double>(count);
-    const double invstd = 1.0 / sqrt(var + static_cast<double>(eps));
-    save_mean[c] = common::cuda::Cast<T>(mean);
-    save_invstd[c] = common::cuda::Cast<T>(invstd);
-    if (running_mean != nullptr) {
-      const double unbiased = total_sq / static_cast<double>(count - 1);
-      const double m_coef = static_cast<double>(momentum);
-      const double prev_mean = common::cuda::Cast<double>(running_mean[c]);
-      const double prev_var = common::cuda::Cast<double>(running_var[c]);
-      running_mean[c] =
-          common::cuda::Cast<T>((1.0 - m_coef) * prev_mean + m_coef * mean);
-      running_var[c] =
-          common::cuda::Cast<T>((1.0 - m_coef) * prev_var + m_coef * unbiased);
-    }
-  }
-}
-
-template <int kBlockSize, typename T>
-__global__ void BatchNorm2dWelfordPartialKernel(const T *__restrict__ x,
-                                                double *__restrict__ partials,
-                                                int64_t channels, int64_t hw,
-                                                int64_t count,
-                                                int64_t blocks_per_channel) {
-  using BlockReduce = cub::BlockReduce<WelfordData, kBlockSize>;
-  __shared__ typename BlockReduce::TempStorage temp_storage;
-
-  const int64_t bx = blockIdx.x;
-  const int64_t c = blockIdx.y;
-  const int64_t chunk = (count + blocks_per_channel - 1) / blocks_per_channel;
-  const int64_t start = bx * chunk;
-  const int64_t end = start + chunk < count ? start + chunk : count;
-
-  WelfordData local{0.0, 0.0, 0};
-  for (int64_t i = start + threadIdx.x; i < end; i += kBlockSize) {
-    const double val =
-        common::cuda::Cast<double>(x[ChannelElementOffset(i, c, channels, hw)]);
-    local.count += 1;
-    const double delta = val - local.mean;
-    local.mean += delta / static_cast<double>(local.count);
-    const double delta2 = val - local.mean;
-    local.m2 += delta * delta2;
-  }
-
-  const WelfordData reduced =
-      BlockReduce(temp_storage).Reduce(local, WelfordCombine{});
-  if (threadIdx.x == 0) {
-    const int64_t slot = (c * blocks_per_channel + bx) * 3;
-    partials[slot + 0] = reduced.mean;
-    partials[slot + 1] = reduced.m2;
-    partials[slot + 2] = static_cast<double>(reduced.count);
-  }
+  const int64_t work_blocks = count / 2048;
+  const int64_t sm_target =
+      std::max<int64_t>(1, (1024 + channels - 1) / channels);
+  return std::min<int64_t>(
+      {kMaxBlocksPerChannel, batch, work_blocks, sm_target});
 }
 
 template <typename T>
-__global__ void BatchNorm2dWelfordFinalizeKernel(
-    const double *__restrict__ partials, T *__restrict__ running_mean,
+__device__ __forceinline__ void WriteForwardStats(
+    int64_t c, double anchor, double total_sum, double total_sq, int64_t count,
+    float momentum, float eps, T *__restrict__ running_mean,
     T *__restrict__ running_var, T *__restrict__ save_mean,
-    T *__restrict__ save_invstd, int64_t channels, int64_t count,
-    int64_t blocks_per_channel, float momentum, float eps) {
-  const int64_t c = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (c >= channels) {
-    return;
-  }
-  WelfordData acc{0.0, 0.0, 0};
-  const WelfordCombine combine{};
-  for (int64_t bx = 0; bx < blocks_per_channel; ++bx) {
-    const int64_t slot = (c * blocks_per_channel + bx) * 3;
-    const WelfordData item{partials[slot + 0], partials[slot + 1],
-                           static_cast<int64_t>(partials[slot + 2])};
-    acc = combine(acc, item);
-  }
-  const double mean = acc.mean;
-  const double var = acc.m2 / static_cast<double>(count);
+    T *__restrict__ save_invstd) {
+  const double mean_d = total_sum / static_cast<double>(count);
+  const double mean = anchor + mean_d;
+  const double m2 = fmax(0.0, total_sq - total_sum * mean_d);
+  const double var = m2 / static_cast<double>(count);
   const double invstd = 1.0 / sqrt(var + static_cast<double>(eps));
   save_mean[c] = common::cuda::Cast<T>(mean);
   save_invstd[c] = common::cuda::Cast<T>(invstd);
   if (running_mean != nullptr) {
-    const double unbiased = acc.m2 / static_cast<double>(count - 1);
+    const double unbiased = m2 / static_cast<double>(count - 1);
     const double m_coef = static_cast<double>(momentum);
     const double prev_mean = common::cuda::Cast<double>(running_mean[c]);
     const double prev_var = common::cuda::Cast<double>(running_var[c]);
@@ -211,6 +96,155 @@ __global__ void BatchNorm2dWelfordFinalizeKernel(
     running_var[c] =
         common::cuda::Cast<T>((1.0 - m_coef) * prev_var + m_coef * unbiased);
   }
+}
+
+template <int kBlockSize, bool kPartial>
+__global__ void BatchNorm2dForwardStatsFloat4Kernel(
+    const float4 *__restrict__ x_vec, const float *__restrict__ x_scalar,
+    double *__restrict__ partials, float *__restrict__ running_mean,
+    float *__restrict__ running_var, float *__restrict__ save_mean,
+    float *__restrict__ save_invstd, int64_t batch, int64_t channels,
+    int64_t hw, int64_t hw_vec, int64_t blocks_per_channel, int tx_bits,
+    float momentum, float eps) {
+  using BlockReduce = cub::BlockReduce<double, kBlockSize>;
+  __shared__ typename BlockReduce::TempStorage temp_storage;
+
+  const int64_t bx = kPartial ? static_cast<int64_t>(blockIdx.x) : 0;
+  const int64_t c = kPartial ? static_cast<int64_t>(blockIdx.y)
+                             : static_cast<int64_t>(blockIdx.x);
+  const int64_t n_chunk =
+      kPartial ? (batch + blocks_per_channel - 1) / blocks_per_channel : batch;
+  const int64_t n_start = bx * n_chunk;
+  const int64_t n_end = n_start + n_chunk < batch ? n_start + n_chunk : batch;
+
+  const int step_x = 1 << tx_bits;
+  const int tx_mask = step_x - 1;
+  const int step_y = kBlockSize >> tx_bits;
+  const int tx = static_cast<int>(threadIdx.x) & tx_mask;
+  const int ty = static_cast<int>(threadIdx.x) >> tx_bits;
+
+  const float anchor = x_scalar[c * hw];
+  const int64_t n_stride_vec = channels * hw_vec;
+  const int64_t c_offset_vec = c * hw_vec;
+
+  double sum_d = 0.0;
+  double sq_d = 0.0;
+  for (int64_t n = n_start + ty; n < n_end; n += step_y) {
+    const float4 *row = x_vec + n * n_stride_vec + c_offset_vec;
+    float row_sum = 0.0f;
+    float row_sq = 0.0f;
+    for (int64_t pv = tx; pv < hw_vec; pv += step_x) {
+      const float4 v = row[pv];
+      const float d0 = v.x - anchor;
+      const float d1 = v.y - anchor;
+      const float d2 = v.z - anchor;
+      const float d3 = v.w - anchor;
+      row_sum += (d0 + d1) + (d2 + d3);
+      row_sq = fmaf(d0, d0, fmaf(d1, d1, fmaf(d2, d2, fmaf(d3, d3, row_sq))));
+    }
+    sum_d += static_cast<double>(row_sum);
+    sq_d += static_cast<double>(row_sq);
+  }
+
+  const double total_sum = BlockReduce(temp_storage).Sum(sum_d);
+  __syncthreads();
+  const double total_sq = BlockReduce(temp_storage).Sum(sq_d);
+
+  if (threadIdx.x == 0) {
+    if constexpr (kPartial) {
+      const int64_t slot = (c * blocks_per_channel + bx) * 2;
+      partials[slot + 0] = total_sum;
+      partials[slot + 1] = total_sq;
+    } else {
+      WriteForwardStats<float>(
+          c, static_cast<double>(anchor), total_sum, total_sq, batch * hw,
+          momentum, eps, running_mean, running_var, save_mean, save_invstd);
+    }
+  }
+}
+
+template <int kBlockSize, bool kPartial, typename T>
+__global__ void BatchNorm2dForwardStatsScalarKernel(
+    const T *__restrict__ x, double *__restrict__ partials,
+    T *__restrict__ running_mean, T *__restrict__ running_var,
+    T *__restrict__ save_mean, T *__restrict__ save_invstd, int64_t batch,
+    int64_t channels, int64_t hw, int64_t blocks_per_channel, int tx_bits,
+    float momentum, float eps) {
+  using BlockReduce = cub::BlockReduce<double, kBlockSize>;
+  __shared__ typename BlockReduce::TempStorage temp_storage;
+
+  const int64_t bx = kPartial ? static_cast<int64_t>(blockIdx.x) : 0;
+  const int64_t c = kPartial ? static_cast<int64_t>(blockIdx.y)
+                             : static_cast<int64_t>(blockIdx.x);
+  const int64_t n_chunk =
+      kPartial ? (batch + blocks_per_channel - 1) / blocks_per_channel : batch;
+  const int64_t n_start = bx * n_chunk;
+  const int64_t n_end = n_start + n_chunk < batch ? n_start + n_chunk : batch;
+
+  const int step_x = 1 << tx_bits;
+  const int tx_mask = step_x - 1;
+  const int step_y = kBlockSize >> tx_bits;
+  const int tx = static_cast<int>(threadIdx.x) & tx_mask;
+  const int ty = static_cast<int>(threadIdx.x) >> tx_bits;
+
+  const float anchor = common::cuda::Cast<float>(x[c * hw]);
+  const int64_t n_stride = channels * hw;
+  const int64_t c_offset = c * hw;
+
+  double sum_d = 0.0;
+  double sq_d = 0.0;
+  for (int64_t n = n_start + ty; n < n_end; n += step_y) {
+    const T *row = x + n * n_stride + c_offset;
+    float row_sum = 0.0f;
+    float row_sq = 0.0f;
+    for (int64_t p = tx; p < hw; p += step_x) {
+      const float d = common::cuda::Cast<float>(row[p]) - anchor;
+      row_sum += d;
+      row_sq = fmaf(d, d, row_sq);
+    }
+    sum_d += static_cast<double>(row_sum);
+    sq_d += static_cast<double>(row_sq);
+  }
+
+  const double total_sum = BlockReduce(temp_storage).Sum(sum_d);
+  __syncthreads();
+  const double total_sq = BlockReduce(temp_storage).Sum(sq_d);
+
+  if (threadIdx.x == 0) {
+    if constexpr (kPartial) {
+      const int64_t slot = (c * blocks_per_channel + bx) * 2;
+      partials[slot + 0] = total_sum;
+      partials[slot + 1] = total_sq;
+    } else {
+      WriteForwardStats<T>(c, static_cast<double>(anchor), total_sum, total_sq,
+                           batch * hw, momentum, eps, running_mean, running_var,
+                           save_mean, save_invstd);
+    }
+  }
+}
+
+template <typename T>
+__global__ void BatchNorm2dForwardStatsFinalizeKernel(
+    const T *__restrict__ x, const double *__restrict__ partials,
+    T *__restrict__ running_mean, T *__restrict__ running_var,
+    T *__restrict__ save_mean, T *__restrict__ save_invstd, int64_t channels,
+    int64_t hw, int64_t count, int64_t blocks_per_channel, float momentum,
+    float eps) {
+  const int64_t c = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (c >= channels) {
+    return;
+  }
+  double total_sum = 0.0;
+  double total_sq = 0.0;
+  for (int64_t bx = 0; bx < blocks_per_channel; ++bx) {
+    const int64_t slot = (c * blocks_per_channel + bx) * 2;
+    total_sum += partials[slot + 0];
+    total_sq += partials[slot + 1];
+  }
+  const double anchor =
+      static_cast<double>(common::cuda::Cast<float>(x[c * hw]));
+  WriteForwardStats<T>(c, anchor, total_sum, total_sq, count, momentum, eps,
+                       running_mean, running_var, save_mean, save_invstd);
 }
 
 template <typename T>
@@ -229,8 +263,75 @@ __global__ void BatchNorm2dEvalStatsKernel(const T *__restrict__ running_mean,
       common::cuda::Cast<T>(1.0 / sqrt(var + static_cast<double>(eps)));
 }
 
+__global__ void BatchNorm2dForwardApplyFloat4Kernel(
+    const float4 *__restrict__ x_vec, const float *__restrict__ weight,
+    const float *__restrict__ bias, const float *__restrict__ save_mean,
+    const float *__restrict__ save_invstd, float4 *__restrict__ y_vec,
+    int64_t batch, int64_t channels, int64_t hw_vec, int tx_bits) {
+  const int step_x = 1 << tx_bits;
+  const int tx_mask = step_x - 1;
+  const int step_y = kReduceBlockSize >> tx_bits;
+  const int tx = static_cast<int>(threadIdx.x) & tx_mask;
+  const int ty = static_cast<int>(threadIdx.x) >> tx_bits;
+
+  const int64_t n = static_cast<int64_t>(blockIdx.x) * step_y + ty;
+  if (n >= batch) {
+    return;
+  }
+  const int64_t c = blockIdx.y;
+  const float mean = save_mean[c];
+  const float invstd = save_invstd[c];
+  const float w = weight != nullptr ? weight[c] : 1.0f;
+  const float b = bias != nullptr ? bias[c] : 0.0f;
+  const float scale = invstd * w;
+  const float shift = fmaf(-mean, scale, b);
+
+  const int64_t base = (n * channels + c) * hw_vec;
+  for (int64_t pv = tx; pv < hw_vec; pv += step_x) {
+    float4 v = x_vec[base + pv];
+    v.x = fmaf(v.x, scale, shift);
+    v.y = fmaf(v.y, scale, shift);
+    v.z = fmaf(v.z, scale, shift);
+    v.w = fmaf(v.w, scale, shift);
+    y_vec[base + pv] = v;
+  }
+}
+
 template <typename T>
-__global__ void BatchNorm2dForwardApplyKernel(
+__global__ void BatchNorm2dForwardApply2DKernel(
+    const T *__restrict__ x, const T *__restrict__ weight,
+    const T *__restrict__ bias, const T *__restrict__ save_mean,
+    const T *__restrict__ save_invstd, T *__restrict__ y, int64_t batch,
+    int64_t channels, int64_t hw, int tx_bits) {
+  const int step_x = 1 << tx_bits;
+  const int tx_mask = step_x - 1;
+  const int step_y = kReduceBlockSize >> tx_bits;
+  const int tx = static_cast<int>(threadIdx.x) & tx_mask;
+  const int ty = static_cast<int>(threadIdx.x) >> tx_bits;
+
+  const int64_t n = static_cast<int64_t>(blockIdx.x) * step_y + ty;
+  if (n >= batch) {
+    return;
+  }
+  const int64_t c = blockIdx.y;
+  const float mean = common::cuda::Cast<float>(save_mean[c]);
+  const float invstd = common::cuda::Cast<float>(save_invstd[c]);
+  const float w =
+      weight != nullptr ? common::cuda::Cast<float>(weight[c]) : 1.0f;
+  const float b = bias != nullptr ? common::cuda::Cast<float>(bias[c]) : 0.0f;
+  const float scale = invstd * w;
+  const float shift = fmaf(-mean, scale, b);
+
+  const int64_t base = (n * channels + c) * hw;
+  for (int64_t p = tx; p < hw; p += step_x) {
+    const float val =
+        fmaf(common::cuda::Cast<float>(x[base + p]), scale, shift);
+    y[base + p] = common::cuda::Cast<T>(val);
+  }
+}
+
+template <typename T>
+__global__ void BatchNorm2dForwardApplyFallbackKernel(
     const T *__restrict__ x, const T *__restrict__ weight,
     const T *__restrict__ bias, const T *__restrict__ save_mean,
     const T *__restrict__ save_invstd, T *__restrict__ y, int64_t channels,
@@ -251,84 +352,148 @@ __global__ void BatchNorm2dForwardApplyKernel(
   y[idx] = common::cuda::Cast<T>(val);
 }
 
-template <int kBlockSize, typename T>
-__global__ void BatchNorm2dBackwardReduceSingleKernel(
-    const T *__restrict__ dy, const T *__restrict__ x,
-    const T *__restrict__ save_mean, const T *__restrict__ save_invstd,
-    double *__restrict__ sum_dy_out, double *__restrict__ sum_dy_xhat_out,
-    T *__restrict__ dw, T *__restrict__ db, int64_t channels, int64_t hw,
-    int64_t count) {
+template <int kBlockSize, bool kPartial>
+__global__ void BatchNorm2dBackwardReduceFloat4Kernel(
+    const float4 *__restrict__ dy_vec, const float4 *__restrict__ x_vec,
+    const float *__restrict__ save_mean, const float *__restrict__ save_invstd,
+    double *__restrict__ partials, double *__restrict__ sum_dy_out,
+    double *__restrict__ sum_dy_xhat_out, float *__restrict__ dw,
+    float *__restrict__ db, int64_t batch, int64_t channels, int64_t hw_vec,
+    int64_t blocks_per_channel, int tx_bits) {
   using BlockReduce = cub::BlockReduce<double, kBlockSize>;
-  __shared__ typename BlockReduce::TempStorage temp_storage_dy;
-  __shared__ typename BlockReduce::TempStorage temp_storage_dy_xhat;
+  __shared__ typename BlockReduce::TempStorage temp_storage;
 
-  const int64_t c = blockIdx.x;
-  const double mean = common::cuda::Cast<double>(save_mean[c]);
-  const double invstd = common::cuda::Cast<double>(save_invstd[c]);
+  const int64_t bx = kPartial ? static_cast<int64_t>(blockIdx.x) : 0;
+  const int64_t c = kPartial ? static_cast<int64_t>(blockIdx.y)
+                             : static_cast<int64_t>(blockIdx.x);
+  const int64_t n_chunk =
+      kPartial ? (batch + blocks_per_channel - 1) / blocks_per_channel : batch;
+  const int64_t n_start = bx * n_chunk;
+  const int64_t n_end = n_start + n_chunk < batch ? n_start + n_chunk : batch;
 
-  double sum_dy = 0.0;
-  double sum_dy_xhat = 0.0;
-  for (int64_t i = threadIdx.x; i < count; i += kBlockSize) {
-    const int64_t off = ChannelElementOffset(i, c, channels, hw);
-    const double grad = common::cuda::Cast<double>(dy[off]);
-    const double xhat = (common::cuda::Cast<double>(x[off]) - mean) * invstd;
-    sum_dy += grad;
-    sum_dy_xhat += grad * xhat;
+  const int step_x = 1 << tx_bits;
+  const int tx_mask = step_x - 1;
+  const int step_y = kBlockSize >> tx_bits;
+  const int tx = static_cast<int>(threadIdx.x) & tx_mask;
+  const int ty = static_cast<int>(threadIdx.x) >> tx_bits;
+
+  const float mean_f = save_mean[c];
+  const double invstd_d = static_cast<double>(save_invstd[c]);
+  const int64_t n_stride_vec = channels * hw_vec;
+  const int64_t c_offset_vec = c * hw_vec;
+
+  double sum_dy_d = 0.0;
+  double sum_dy_xc_d = 0.0;
+  for (int64_t n = n_start + ty; n < n_end; n += step_y) {
+    const int64_t base = n * n_stride_vec + c_offset_vec;
+    const float4 *dy_row = dy_vec + base;
+    const float4 *x_row = x_vec + base;
+    float row_dy = 0.0f;
+    float row_dy_xc = 0.0f;
+    for (int64_t pv = tx; pv < hw_vec; pv += step_x) {
+      const float4 g = dy_row[pv];
+      const float4 v = x_row[pv];
+      row_dy += (g.x + g.y) + (g.z + g.w);
+      row_dy_xc = fmaf(
+          g.x, v.x - mean_f,
+          fmaf(g.y, v.y - mean_f,
+               fmaf(g.z, v.z - mean_f, fmaf(g.w, v.w - mean_f, row_dy_xc))));
+    }
+    sum_dy_d += static_cast<double>(row_dy);
+    sum_dy_xc_d += static_cast<double>(row_dy_xc);
   }
 
-  const double total_dy = BlockReduce(temp_storage_dy).Sum(sum_dy);
-  const double total_dy_xhat =
-      BlockReduce(temp_storage_dy_xhat).Sum(sum_dy_xhat);
+  const double sum_dy_xhat_d = sum_dy_xc_d * invstd_d;
+  const double total_dy = BlockReduce(temp_storage).Sum(sum_dy_d);
+  __syncthreads();
+  const double total_dy_xhat = BlockReduce(temp_storage).Sum(sum_dy_xhat_d);
 
   if (threadIdx.x == 0) {
-    if (sum_dy_out != nullptr) {
-      sum_dy_out[c] = total_dy;
-      sum_dy_xhat_out[c] = total_dy_xhat;
-    }
-    if (dw != nullptr) {
-      dw[c] = common::cuda::Cast<T>(total_dy_xhat);
-      db[c] = common::cuda::Cast<T>(total_dy);
+    if constexpr (kPartial) {
+      const int64_t slot = (c * blocks_per_channel + bx) * 2;
+      partials[slot + 0] = total_dy;
+      partials[slot + 1] = total_dy_xhat;
+    } else {
+      if (sum_dy_out != nullptr) {
+        sum_dy_out[c] = total_dy;
+        sum_dy_xhat_out[c] = total_dy_xhat;
+      }
+      if (dw != nullptr) {
+        dw[c] = static_cast<float>(total_dy_xhat);
+        db[c] = static_cast<float>(total_dy);
+      }
     }
   }
 }
 
-template <int kBlockSize, typename T>
-__global__ void BatchNorm2dBackwardReducePartialKernel(
+template <int kBlockSize, bool kPartial, typename T>
+__global__ void BatchNorm2dBackwardReduceScalarKernel(
     const T *__restrict__ dy, const T *__restrict__ x,
     const T *__restrict__ save_mean, const T *__restrict__ save_invstd,
-    double *__restrict__ partials, int64_t channels, int64_t hw, int64_t count,
-    int64_t blocks_per_channel) {
+    double *__restrict__ partials, double *__restrict__ sum_dy_out,
+    double *__restrict__ sum_dy_xhat_out, T *__restrict__ dw,
+    T *__restrict__ db, int64_t batch, int64_t channels, int64_t hw,
+    int64_t blocks_per_channel, int tx_bits) {
   using BlockReduce = cub::BlockReduce<double, kBlockSize>;
-  __shared__ typename BlockReduce::TempStorage temp_storage_dy;
-  __shared__ typename BlockReduce::TempStorage temp_storage_dy_xhat;
+  __shared__ typename BlockReduce::TempStorage temp_storage;
 
-  const int64_t bx = blockIdx.x;
-  const int64_t c = blockIdx.y;
-  const int64_t chunk = (count + blocks_per_channel - 1) / blocks_per_channel;
-  const int64_t start = bx * chunk;
-  const int64_t end = start + chunk < count ? start + chunk : count;
+  const int64_t bx = kPartial ? static_cast<int64_t>(blockIdx.x) : 0;
+  const int64_t c = kPartial ? static_cast<int64_t>(blockIdx.y)
+                             : static_cast<int64_t>(blockIdx.x);
+  const int64_t n_chunk =
+      kPartial ? (batch + blocks_per_channel - 1) / blocks_per_channel : batch;
+  const int64_t n_start = bx * n_chunk;
+  const int64_t n_end = n_start + n_chunk < batch ? n_start + n_chunk : batch;
 
-  const double mean = common::cuda::Cast<double>(save_mean[c]);
-  const double invstd = common::cuda::Cast<double>(save_invstd[c]);
+  const int step_x = 1 << tx_bits;
+  const int tx_mask = step_x - 1;
+  const int step_y = kBlockSize >> tx_bits;
+  const int tx = static_cast<int>(threadIdx.x) & tx_mask;
+  const int ty = static_cast<int>(threadIdx.x) >> tx_bits;
 
-  double sum_dy = 0.0;
-  double sum_dy_xhat = 0.0;
-  for (int64_t i = start + threadIdx.x; i < end; i += kBlockSize) {
-    const int64_t off = ChannelElementOffset(i, c, channels, hw);
-    const double grad = common::cuda::Cast<double>(dy[off]);
-    const double xhat = (common::cuda::Cast<double>(x[off]) - mean) * invstd;
-    sum_dy += grad;
-    sum_dy_xhat += grad * xhat;
+  const float mean_f = common::cuda::Cast<float>(save_mean[c]);
+  const double invstd_d = common::cuda::Cast<double>(save_invstd[c]);
+  const int64_t n_stride = channels * hw;
+  const int64_t c_offset = c * hw;
+
+  double sum_dy_d = 0.0;
+  double sum_dy_xc_d = 0.0;
+  for (int64_t n = n_start + ty; n < n_end; n += step_y) {
+    const int64_t base = n * n_stride + c_offset;
+    const T *dy_row = dy + base;
+    const T *x_row = x + base;
+    float row_dy = 0.0f;
+    float row_dy_xc = 0.0f;
+    for (int64_t p = tx; p < hw; p += step_x) {
+      const float g = common::cuda::Cast<float>(dy_row[p]);
+      const float v = common::cuda::Cast<float>(x_row[p]);
+      row_dy += g;
+      row_dy_xc = fmaf(g, v - mean_f, row_dy_xc);
+    }
+    sum_dy_d += static_cast<double>(row_dy);
+    sum_dy_xc_d += static_cast<double>(row_dy_xc);
   }
 
-  const double total_dy = BlockReduce(temp_storage_dy).Sum(sum_dy);
-  const double total_dy_xhat =
-      BlockReduce(temp_storage_dy_xhat).Sum(sum_dy_xhat);
+  const double sum_dy_xhat_d = sum_dy_xc_d * invstd_d;
+  const double total_dy = BlockReduce(temp_storage).Sum(sum_dy_d);
+  __syncthreads();
+  const double total_dy_xhat = BlockReduce(temp_storage).Sum(sum_dy_xhat_d);
 
   if (threadIdx.x == 0) {
-    const int64_t slot = (c * blocks_per_channel + bx) * 2;
-    partials[slot + 0] = total_dy;
-    partials[slot + 1] = total_dy_xhat;
+    if constexpr (kPartial) {
+      const int64_t slot = (c * blocks_per_channel + bx) * 2;
+      partials[slot + 0] = total_dy;
+      partials[slot + 1] = total_dy_xhat;
+    } else {
+      if (sum_dy_out != nullptr) {
+        sum_dy_out[c] = total_dy;
+        sum_dy_xhat_out[c] = total_dy_xhat;
+      }
+      if (dw != nullptr) {
+        dw[c] = common::cuda::Cast<T>(total_dy_xhat);
+        db[c] = common::cuda::Cast<T>(total_dy);
+      }
+    }
   }
 }
 
@@ -358,8 +523,108 @@ __global__ void BatchNorm2dBackwardReduceFinalizeKernel(
   }
 }
 
+__global__ void BatchNorm2dBackwardInputFloat4Kernel(
+    const float4 *__restrict__ dy_vec, const float4 *__restrict__ x_vec,
+    const float *__restrict__ weight, const float *__restrict__ save_mean,
+    const float *__restrict__ save_invstd, const double *__restrict__ sum_dy,
+    const double *__restrict__ sum_dy_xhat, float4 *__restrict__ dx_vec,
+    int64_t batch, int64_t channels, int64_t hw_vec, int64_t count, int tx_bits,
+    bool training) {
+  const int step_x = 1 << tx_bits;
+  const int tx_mask = step_x - 1;
+  const int step_y = kReduceBlockSize >> tx_bits;
+  const int tx = static_cast<int>(threadIdx.x) & tx_mask;
+  const int ty = static_cast<int>(threadIdx.x) >> tx_bits;
+
+  const int64_t n = static_cast<int64_t>(blockIdx.x) * step_y + ty;
+  if (n >= batch) {
+    return;
+  }
+  const int64_t c = blockIdx.y;
+  const double invstd_d = static_cast<double>(save_invstd[c]);
+  const double scale_d =
+      invstd_d * (weight != nullptr ? static_cast<double>(weight[c]) : 1.0);
+  const float scale = static_cast<float>(scale_d);
+
+  const int64_t base = (n * channels + c) * hw_vec;
+  if (training) {
+    const double inv_count = 1.0 / static_cast<double>(count);
+    const double s_dy = sum_dy[c] * inv_count;
+    const double s_dy_xhat = sum_dy_xhat[c] * inv_count;
+    const float mean_f = save_mean[c];
+    const float k1 = static_cast<float>(-scale_d * invstd_d * s_dy_xhat);
+    const float k2 = static_cast<float>(-scale_d * s_dy);
+    for (int64_t pv = tx; pv < hw_vec; pv += step_x) {
+      const float4 g = dy_vec[base + pv];
+      const float4 v = x_vec[base + pv];
+      float4 out;
+      out.x = fmaf(scale, g.x, fmaf(k1, v.x - mean_f, k2));
+      out.y = fmaf(scale, g.y, fmaf(k1, v.y - mean_f, k2));
+      out.z = fmaf(scale, g.z, fmaf(k1, v.z - mean_f, k2));
+      out.w = fmaf(scale, g.w, fmaf(k1, v.w - mean_f, k2));
+      dx_vec[base + pv] = out;
+    }
+  } else {
+    for (int64_t pv = tx; pv < hw_vec; pv += step_x) {
+      const float4 g = dy_vec[base + pv];
+      float4 out;
+      out.x = scale * g.x;
+      out.y = scale * g.y;
+      out.z = scale * g.z;
+      out.w = scale * g.w;
+      dx_vec[base + pv] = out;
+    }
+  }
+}
+
 template <typename T>
-__global__ void BatchNorm2dBackwardInputKernel(
+__global__ void BatchNorm2dBackwardInput2DKernel(
+    const T *__restrict__ dy, const T *__restrict__ x,
+    const T *__restrict__ weight, const T *__restrict__ save_mean,
+    const T *__restrict__ save_invstd, const double *__restrict__ sum_dy,
+    const double *__restrict__ sum_dy_xhat, T *__restrict__ dx, int64_t batch,
+    int64_t channels, int64_t hw, int64_t count, int tx_bits, bool training) {
+  const int step_x = 1 << tx_bits;
+  const int tx_mask = step_x - 1;
+  const int step_y = kReduceBlockSize >> tx_bits;
+  const int tx = static_cast<int>(threadIdx.x) & tx_mask;
+  const int ty = static_cast<int>(threadIdx.x) >> tx_bits;
+
+  const int64_t n = static_cast<int64_t>(blockIdx.x) * step_y + ty;
+  if (n >= batch) {
+    return;
+  }
+  const int64_t c = blockIdx.y;
+  const double invstd_d = common::cuda::Cast<double>(save_invstd[c]);
+  const double scale_d =
+      invstd_d *
+      (weight != nullptr ? common::cuda::Cast<double>(weight[c]) : 1.0);
+  const float scale = static_cast<float>(scale_d);
+
+  const int64_t base = (n * channels + c) * hw;
+  if (training) {
+    const double inv_count = 1.0 / static_cast<double>(count);
+    const double s_dy = sum_dy[c] * inv_count;
+    const double s_dy_xhat = sum_dy_xhat[c] * inv_count;
+    const float mean_f = common::cuda::Cast<float>(save_mean[c]);
+    const float k1 = static_cast<float>(-scale_d * invstd_d * s_dy_xhat);
+    const float k2 = static_cast<float>(-scale_d * s_dy);
+    for (int64_t p = tx; p < hw; p += step_x) {
+      const float g = common::cuda::Cast<float>(dy[base + p]);
+      const float v = common::cuda::Cast<float>(x[base + p]);
+      dx[base + p] =
+          common::cuda::Cast<T>(fmaf(scale, g, fmaf(k1, v - mean_f, k2)));
+    }
+  } else {
+    for (int64_t p = tx; p < hw; p += step_x) {
+      const float g = common::cuda::Cast<float>(dy[base + p]);
+      dx[base + p] = common::cuda::Cast<T>(scale * g);
+    }
+  }
+}
+
+template <typename T>
+__global__ void BatchNorm2dBackwardInputFallbackKernel(
     const T *__restrict__ dy, const T *__restrict__ x,
     const T *__restrict__ weight, const T *__restrict__ save_mean,
     const T *__restrict__ save_invstd, const double *__restrict__ sum_dy,
@@ -433,18 +698,87 @@ Triple BatchNorm2dForward(const TensorPtr &x, const TensorPtr &weight,
       std::make_shared<Tensor>(std::vector<int64_t>{channels}, dtype, device);
 
   const int64_t blocks_per_channel =
-      training ? ChooseBlocksPerChannel(channels, count) : 1;
+      training ? ChooseBlocksPerChannel(channels, batch, hw) : 1;
   TensorPtr partials;
   if (training && blocks_per_channel > 1) {
     partials = std::make_shared<Tensor>(
-        std::vector<int64_t>{channels, blocks_per_channel, 3},
+        std::vector<int64_t>{channels, blocks_per_channel, 2},
         DataType::kFLOAT64, device);
   }
 
-  const size_t apply_threads =
-      common::cuda::ChooseBlockSize(static_cast<size_t>(total));
-  const size_t apply_blocks =
-      (static_cast<size_t>(total) + apply_threads - 1) / apply_threads;
+  const bool use_float4 = (dtype == DataType::kFLOAT32) && ((hw & 3) == 0) &&
+                          hw > 0 && IsAligned16(x->DataPtr()) &&
+                          IsAligned16(y->DataPtr());
+  const int64_t hw_vec = hw >> 2;
+  const int tx_bits_vec = use_float4 ? ComputeTxBits(hw_vec) : 0;
+  const int tx_bits_scalar = ComputeTxBits(hw);
+
+  if (use_float4 && channels <= kMaxGridY) {
+    const auto *x_ptr = static_cast<const float *>(x->DataPtr());
+    const auto *x_vec = reinterpret_cast<const float4 *>(x_ptr);
+    const auto *w_ptr =
+        weight ? static_cast<const float *>(weight->DataPtr()) : nullptr;
+    const auto *b_ptr =
+        bias ? static_cast<const float *>(bias->DataPtr()) : nullptr;
+    auto *rm_ptr =
+        running_mean ? static_cast<float *>(running_mean->DataPtr()) : nullptr;
+    auto *rv_ptr =
+        running_var ? static_cast<float *>(running_var->DataPtr()) : nullptr;
+    auto *y_vec = reinterpret_cast<float4 *>(y->DataPtr());
+    auto *mean_ptr = static_cast<float *>(save_mean->DataPtr());
+    auto *inv_ptr = static_cast<float *>(save_invstd->DataPtr());
+
+    if (training) {
+      if (blocks_per_channel == 1) {
+        BatchNorm2dForwardStatsFloat4Kernel<kReduceBlockSize, false>
+            <<<static_cast<unsigned int>(channels), kReduceBlockSize, 0,
+               stream>>>(x_vec, x_ptr, nullptr, rm_ptr, rv_ptr, mean_ptr,
+                         inv_ptr, batch, channels, hw, hw_vec, 1, tx_bits_vec,
+                         momentum, eps);
+        CUDA_CHECK(cudaGetLastError());
+      } else {
+        auto *partials_ptr = static_cast<double *>(partials->DataPtr());
+        const dim3 grid(static_cast<unsigned int>(blocks_per_channel),
+                        static_cast<unsigned int>(channels));
+        BatchNorm2dForwardStatsFloat4Kernel<kReduceBlockSize, true>
+            <<<grid, kReduceBlockSize, 0, stream>>>(
+                x_vec, x_ptr, partials_ptr, nullptr, nullptr, nullptr, nullptr,
+                batch, channels, hw, hw_vec, blocks_per_channel, tx_bits_vec,
+                momentum, eps);
+        CUDA_CHECK(cudaGetLastError());
+
+        const size_t fin_threads =
+            common::cuda::ChooseBlockSize(static_cast<size_t>(channels));
+        const size_t fin_blocks =
+            (static_cast<size_t>(channels) + fin_threads - 1) / fin_threads;
+        BatchNorm2dForwardStatsFinalizeKernel<float>
+            <<<fin_blocks, fin_threads, 0, stream>>>(
+                x_ptr, partials_ptr, rm_ptr, rv_ptr, mean_ptr, inv_ptr,
+                channels, hw, count, blocks_per_channel, momentum, eps);
+        CUDA_CHECK(cudaGetLastError());
+      }
+    } else {
+      const size_t stats_threads =
+          common::cuda::ChooseBlockSize(static_cast<size_t>(channels));
+      const size_t stats_blocks =
+          (static_cast<size_t>(channels) + stats_threads - 1) / stats_threads;
+      BatchNorm2dEvalStatsKernel<float>
+          <<<stats_blocks, stats_threads, 0, stream>>>(rm_ptr, rv_ptr, mean_ptr,
+                                                       inv_ptr, channels, eps);
+      CUDA_CHECK(cudaGetLastError());
+    }
+
+    const int step_y = kReduceBlockSize >> tx_bits_vec;
+    const int64_t n_blocks = (batch + step_y - 1) / step_y;
+    const dim3 apply_grid(static_cast<unsigned int>(n_blocks),
+                          static_cast<unsigned int>(channels));
+    BatchNorm2dForwardApplyFloat4Kernel<<<apply_grid, kReduceBlockSize, 0,
+                                          stream>>>(
+        x_vec, w_ptr, b_ptr, mean_ptr, inv_ptr, y_vec, batch, channels, hw_vec,
+        tx_bits_vec);
+    CUDA_CHECK(cudaGetLastError());
+    return {y, save_mean, save_invstd};
+  }
 
   core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
       dtype,
@@ -464,29 +798,31 @@ Triple BatchNorm2dForward(const TensorPtr &x, const TensorPtr &weight,
 
         if (training) {
           if (blocks_per_channel == 1) {
-            BatchNorm2dForwardStatsSingleKernel<kReduceBlockSize, T>
+            BatchNorm2dForwardStatsScalarKernel<kReduceBlockSize, false, T>
                 <<<static_cast<unsigned int>(channels), kReduceBlockSize, 0,
-                   stream>>>(x_ptr, rm_ptr, rv_ptr, mean_ptr, inv_ptr, channels,
-                             hw, count, momentum, eps);
+                   stream>>>(x_ptr, nullptr, rm_ptr, rv_ptr, mean_ptr, inv_ptr,
+                             batch, channels, hw, 1, tx_bits_scalar, momentum,
+                             eps);
             CUDA_CHECK(cudaGetLastError());
           } else {
             auto *partials_ptr = static_cast<double *>(partials->DataPtr());
             const dim3 grid(static_cast<unsigned int>(blocks_per_channel),
                             static_cast<unsigned int>(channels));
-            BatchNorm2dWelfordPartialKernel<kReduceBlockSize, T>
-                <<<grid, kReduceBlockSize, 0, stream>>>(x_ptr, partials_ptr,
-                                                        channels, hw, count,
-                                                        blocks_per_channel);
+            BatchNorm2dForwardStatsScalarKernel<kReduceBlockSize, true, T>
+                <<<grid, kReduceBlockSize, 0, stream>>>(
+                    x_ptr, partials_ptr, nullptr, nullptr, nullptr, nullptr,
+                    batch, channels, hw, blocks_per_channel, tx_bits_scalar,
+                    momentum, eps);
             CUDA_CHECK(cudaGetLastError());
 
             const size_t fin_threads =
                 common::cuda::ChooseBlockSize(static_cast<size_t>(channels));
             const size_t fin_blocks =
                 (static_cast<size_t>(channels) + fin_threads - 1) / fin_threads;
-            BatchNorm2dWelfordFinalizeKernel<T>
+            BatchNorm2dForwardStatsFinalizeKernel<T>
                 <<<fin_blocks, fin_threads, 0, stream>>>(
-                    partials_ptr, rm_ptr, rv_ptr, mean_ptr, inv_ptr, channels,
-                    count, blocks_per_channel, momentum, eps);
+                    x_ptr, partials_ptr, rm_ptr, rv_ptr, mean_ptr, inv_ptr,
+                    channels, hw, count, blocks_per_channel, momentum, eps);
             CUDA_CHECK(cudaGetLastError());
           }
         } else {
@@ -501,10 +837,25 @@ Triple BatchNorm2dForward(const TensorPtr &x, const TensorPtr &weight,
           CUDA_CHECK(cudaGetLastError());
         }
 
-        BatchNorm2dForwardApplyKernel<T>
-            <<<apply_blocks, apply_threads, 0, stream>>>(
-                x_ptr, w_ptr, b_ptr, mean_ptr, inv_ptr, y_ptr, channels, hw,
-                total);
+        if (channels <= kMaxGridY) {
+          const int step_y = kReduceBlockSize >> tx_bits_scalar;
+          const int64_t n_blocks = (batch + step_y - 1) / step_y;
+          const dim3 apply_grid(static_cast<unsigned int>(n_blocks),
+                                static_cast<unsigned int>(channels));
+          BatchNorm2dForwardApply2DKernel<T>
+              <<<apply_grid, kReduceBlockSize, 0, stream>>>(
+                  x_ptr, w_ptr, b_ptr, mean_ptr, inv_ptr, y_ptr, batch,
+                  channels, hw, tx_bits_scalar);
+        } else {
+          const size_t apply_threads =
+              common::cuda::ChooseBlockSize(static_cast<size_t>(total));
+          const size_t apply_blocks =
+              (static_cast<size_t>(total) + apply_threads - 1) / apply_threads;
+          BatchNorm2dForwardApplyFallbackKernel<T>
+              <<<apply_blocks, apply_threads, 0, stream>>>(
+                  x_ptr, w_ptr, b_ptr, mean_ptr, inv_ptr, y_ptr, channels, hw,
+                  total);
+        }
         CUDA_CHECK(cudaGetLastError());
       },
       "CUDA BatchNorm2dForward");
@@ -557,7 +908,7 @@ Triple BatchNorm2dBackward(const TensorPtr &dy, const TensorPtr &x,
 
   const bool need_reduce = training || weight != nullptr;
   const int64_t blocks_per_channel =
-      need_reduce ? ChooseBlocksPerChannel(channels, count) : 1;
+      need_reduce ? ChooseBlocksPerChannel(channels, batch, hw) : 1;
   TensorPtr sum_dy_buf;
   TensorPtr sum_dy_xhat_buf;
   TensorPtr partials;
@@ -573,10 +924,72 @@ Triple BatchNorm2dBackward(const TensorPtr &dy, const TensorPtr &x,
         DataType::kFLOAT64, device);
   }
 
-  const size_t dx_threads =
-      common::cuda::ChooseBlockSize(static_cast<size_t>(total));
-  const size_t dx_blocks =
-      (static_cast<size_t>(total) + dx_threads - 1) / dx_threads;
+  const bool use_float4 = (dtype == DataType::kFLOAT32) && ((hw & 3) == 0) &&
+                          hw > 0 && IsAligned16(dy->DataPtr()) &&
+                          IsAligned16(x->DataPtr()) &&
+                          IsAligned16(dx->DataPtr());
+  const int64_t hw_vec = hw >> 2;
+  const int tx_bits_vec = use_float4 ? ComputeTxBits(hw_vec) : 0;
+  const int tx_bits_scalar = ComputeTxBits(hw);
+
+  if (use_float4 && channels <= kMaxGridY) {
+    const auto *dy_vec = reinterpret_cast<const float4 *>(dy->DataPtr());
+    const auto *x_vec = reinterpret_cast<const float4 *>(x->DataPtr());
+    const auto *w_ptr =
+        weight ? static_cast<const float *>(weight->DataPtr()) : nullptr;
+    const auto *mean_ptr = static_cast<const float *>(save_mean->DataPtr());
+    const auto *inv_ptr = static_cast<const float *>(save_invstd->DataPtr());
+    auto *dx_vec = reinterpret_cast<float4 *>(dx->DataPtr());
+    auto *dw_ptr = dw ? static_cast<float *>(dw->DataPtr()) : nullptr;
+    auto *db_ptr = db ? static_cast<float *>(db->DataPtr()) : nullptr;
+    auto *sum_dy_ptr =
+        sum_dy_buf ? static_cast<double *>(sum_dy_buf->DataPtr()) : nullptr;
+    auto *sum_dy_xhat_ptr =
+        sum_dy_xhat_buf ? static_cast<double *>(sum_dy_xhat_buf->DataPtr())
+                        : nullptr;
+
+    if (need_reduce) {
+      if (blocks_per_channel == 1) {
+        BatchNorm2dBackwardReduceFloat4Kernel<kReduceBlockSize, false>
+            <<<static_cast<unsigned int>(channels), kReduceBlockSize, 0,
+               stream>>>(dy_vec, x_vec, mean_ptr, inv_ptr, nullptr, sum_dy_ptr,
+                         sum_dy_xhat_ptr, dw_ptr, db_ptr, batch, channels,
+                         hw_vec, 1, tx_bits_vec);
+        CUDA_CHECK(cudaGetLastError());
+      } else {
+        auto *partials_ptr = static_cast<double *>(partials->DataPtr());
+        const dim3 grid(static_cast<unsigned int>(blocks_per_channel),
+                        static_cast<unsigned int>(channels));
+        BatchNorm2dBackwardReduceFloat4Kernel<kReduceBlockSize, true>
+            <<<grid, kReduceBlockSize, 0, stream>>>(
+                dy_vec, x_vec, mean_ptr, inv_ptr, partials_ptr, nullptr,
+                nullptr, nullptr, nullptr, batch, channels, hw_vec,
+                blocks_per_channel, tx_bits_vec);
+        CUDA_CHECK(cudaGetLastError());
+
+        const size_t fin_threads =
+            common::cuda::ChooseBlockSize(static_cast<size_t>(channels));
+        const size_t fin_blocks =
+            (static_cast<size_t>(channels) + fin_threads - 1) / fin_threads;
+        BatchNorm2dBackwardReduceFinalizeKernel<float>
+            <<<fin_blocks, fin_threads, 0, stream>>>(
+                partials_ptr, sum_dy_ptr, sum_dy_xhat_ptr, dw_ptr, db_ptr,
+                channels, blocks_per_channel);
+        CUDA_CHECK(cudaGetLastError());
+      }
+    }
+
+    const int step_y = kReduceBlockSize >> tx_bits_vec;
+    const int64_t n_blocks = (batch + step_y - 1) / step_y;
+    const dim3 dx_grid(static_cast<unsigned int>(n_blocks),
+                       static_cast<unsigned int>(channels));
+    BatchNorm2dBackwardInputFloat4Kernel<<<dx_grid, kReduceBlockSize, 0,
+                                           stream>>>(
+        dy_vec, x_vec, w_ptr, mean_ptr, inv_ptr, sum_dy_ptr, sum_dy_xhat_ptr,
+        dx_vec, batch, channels, hw_vec, count, tx_bits_vec, training);
+    CUDA_CHECK(cudaGetLastError());
+    return {dx, dw, db};
+  }
 
   core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
       dtype,
@@ -598,20 +1011,21 @@ Triple BatchNorm2dBackward(const TensorPtr &dy, const TensorPtr &x,
 
         if (need_reduce) {
           if (blocks_per_channel == 1) {
-            BatchNorm2dBackwardReduceSingleKernel<kReduceBlockSize, T>
+            BatchNorm2dBackwardReduceScalarKernel<kReduceBlockSize, false, T>
                 <<<static_cast<unsigned int>(channels), kReduceBlockSize, 0,
-                   stream>>>(dy_ptr, x_ptr, mean_ptr, inv_ptr, sum_dy_ptr,
-                             sum_dy_xhat_ptr, dw_ptr, db_ptr, channels, hw,
-                             count);
+                   stream>>>(dy_ptr, x_ptr, mean_ptr, inv_ptr, nullptr,
+                             sum_dy_ptr, sum_dy_xhat_ptr, dw_ptr, db_ptr, batch,
+                             channels, hw, 1, tx_bits_scalar);
             CUDA_CHECK(cudaGetLastError());
           } else {
             auto *partials_ptr = static_cast<double *>(partials->DataPtr());
             const dim3 grid(static_cast<unsigned int>(blocks_per_channel),
                             static_cast<unsigned int>(channels));
-            BatchNorm2dBackwardReducePartialKernel<kReduceBlockSize, T>
+            BatchNorm2dBackwardReduceScalarKernel<kReduceBlockSize, true, T>
                 <<<grid, kReduceBlockSize, 0, stream>>>(
-                    dy_ptr, x_ptr, mean_ptr, inv_ptr, partials_ptr, channels,
-                    hw, count, blocks_per_channel);
+                    dy_ptr, x_ptr, mean_ptr, inv_ptr, partials_ptr, nullptr,
+                    nullptr, nullptr, nullptr, batch, channels, hw,
+                    blocks_per_channel, tx_bits_scalar);
             CUDA_CHECK(cudaGetLastError());
 
             const size_t fin_threads =
@@ -626,9 +1040,27 @@ Triple BatchNorm2dBackward(const TensorPtr &dy, const TensorPtr &x,
           }
         }
 
-        BatchNorm2dBackwardInputKernel<T><<<dx_blocks, dx_threads, 0, stream>>>(
-            dy_ptr, x_ptr, w_ptr, mean_ptr, inv_ptr, sum_dy_ptr,
-            sum_dy_xhat_ptr, dx_ptr, channels, hw, count, total, training);
+        if (channels <= kMaxGridY) {
+          const int step_y = kReduceBlockSize >> tx_bits_scalar;
+          const int64_t n_blocks = (batch + step_y - 1) / step_y;
+          const dim3 dx_grid(static_cast<unsigned int>(n_blocks),
+                             static_cast<unsigned int>(channels));
+          BatchNorm2dBackwardInput2DKernel<T>
+              <<<dx_grid, kReduceBlockSize, 0, stream>>>(
+                  dy_ptr, x_ptr, w_ptr, mean_ptr, inv_ptr, sum_dy_ptr,
+                  sum_dy_xhat_ptr, dx_ptr, batch, channels, hw, count,
+                  tx_bits_scalar, training);
+        } else {
+          const size_t dx_threads =
+              common::cuda::ChooseBlockSize(static_cast<size_t>(total));
+          const size_t dx_blocks =
+              (static_cast<size_t>(total) + dx_threads - 1) / dx_threads;
+          BatchNorm2dBackwardInputFallbackKernel<T>
+              <<<dx_blocks, dx_threads, 0, stream>>>(
+                  dy_ptr, x_ptr, w_ptr, mean_ptr, inv_ptr, sum_dy_ptr,
+                  sum_dy_xhat_ptr, dx_ptr, channels, hw, count, total,
+                  training);
+        }
         CUDA_CHECK(cudaGetLastError());
       },
       "CUDA BatchNorm2dBackward");

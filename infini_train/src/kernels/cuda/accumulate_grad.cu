@@ -1,4 +1,6 @@
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 
 #include "glog/logging.h"
@@ -179,6 +181,60 @@ void SGDAccumulateGrad(const std::shared_ptr<Tensor> &grad,
       },
       "CUDA SGDAccumulateGrad");
 }
+
+__global__ void SGDAccumulateGradMultiTensorFp32Kernel(
+    const uint64_t *__restrict__ meta, size_t num_chunks, float learning_rate,
+    float momentum, float weight_decay, bool has_momentum_buffer) {
+  const size_t chunk_idx = blockIdx.x;
+  if (chunk_idx >= num_chunks) {
+    return;
+  }
+  const auto *grad_data = reinterpret_cast<const float *>(
+      static_cast<uintptr_t>(meta[chunk_idx * 4 + 0]));
+  auto *param_data = reinterpret_cast<float *>(
+      static_cast<uintptr_t>(meta[chunk_idx * 4 + 1]));
+  auto *momentum_data = reinterpret_cast<float *>(
+      static_cast<uintptr_t>(meta[chunk_idx * 4 + 2]));
+  const size_t num_elements = static_cast<size_t>(meta[chunk_idx * 4 + 3]);
+
+  for (size_t idx = threadIdx.x; idx < num_elements; idx += blockDim.x) {
+    float direction = grad_data[idx];
+    const float param_val = param_data[idx];
+    if (weight_decay != 0.0f) {
+      direction += weight_decay * param_val;
+    }
+    if (momentum != 0.0f) {
+      if (has_momentum_buffer) {
+        direction = momentum * momentum_data[idx] + direction;
+      }
+      momentum_data[idx] = direction;
+    }
+    param_data[idx] = param_val - learning_rate * direction;
+  }
+}
+
+void SGDAccumulateGradMultiTensor(const std::shared_ptr<Tensor> &meta,
+                                  size_t num_chunks, float learning_rate,
+                                  float momentum, float weight_decay,
+                                  bool has_momentum_buffer) {
+  if (num_chunks == 0) {
+    return;
+  }
+  CHECK(meta != nullptr);
+  const auto device = meta->GetDevice();
+  core::DeviceGuard guard(device);
+  const auto cuda_stream =
+      dynamic_cast<infini_train::core::cuda::CudaStream *>(
+          infini_train::core::GetDeviceGuardImpl(device.type())
+              ->GetStream(device))
+          ->cuda_stream();
+  constexpr int kThreads = 256;
+  SGDAccumulateGradMultiTensorFp32Kernel<<<
+      static_cast<unsigned int>(num_chunks), kThreads, 0, cuda_stream>>>(
+      static_cast<const uint64_t *>(meta->DataPtr()), num_chunks, learning_rate,
+      momentum, weight_decay, has_momentum_buffer);
+  CUDA_CHECK(cudaGetLastError());
+}
 }  // namespace infini_train::kernels::cuda
 
 #define REGISTER_CUDA_ACCUMULATE_GRAD_KERNEL(kernel_name)               \
@@ -188,5 +244,6 @@ void SGDAccumulateGrad(const std::shared_ptr<Tensor> &grad,
 REGISTER_CUDA_ACCUMULATE_GRAD_KERNEL(AccumulateGrad)
 REGISTER_CUDA_ACCUMULATE_GRAD_KERNEL(AdamAccumulateGrad)
 REGISTER_CUDA_ACCUMULATE_GRAD_KERNEL(SGDAccumulateGrad)
+REGISTER_CUDA_ACCUMULATE_GRAD_KERNEL(SGDAccumulateGradMultiTensor)
 
 #undef REGISTER_CUDA_ACCUMULATE_GRAD_KERNEL

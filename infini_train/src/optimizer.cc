@@ -1,6 +1,8 @@
 #include "infini_train/include/optimizer.h"
 
+#include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <ostream>
 #include <string>
 #include <unordered_map>
@@ -127,8 +129,112 @@ std::string SGD::MomentumKey(size_t index) const {
   return std::string(kSGDMomentumPrefix) + name;
 }
 
+bool SGD::TryFusedStep() {
+  if (params_.size() <= 1) {
+    return false;
+  }
+  const auto device = params_[0]->GetDevice();
+  if (!device.IsCUDA()) {
+    return false;
+  }
+  auto &dispatcher = Dispatcher::Instance();
+  if (!dispatcher.HasKernel({device.type(), "SGDAccumulateGradMultiTensor"})) {
+    return false;
+  }
+
+  bool any_has_buf = false;
+  bool all_have_buf = true;
+  for (size_t i = 0; i < params_.size(); ++i) {
+    const auto &param = params_[i];
+    const auto &grad = param->grad();
+    if (!grad || param->GetDevice() != device || grad->GetDevice() != device ||
+        param->Dtype() != DataType::kFLOAT32 ||
+        grad->Dtype() != DataType::kFLOAT32 || !param->IsContiguous() ||
+        !grad->IsContiguous() || param->NumElements() != grad->NumElements()) {
+      return false;
+    }
+    if (momentum_ != 0.0f) {
+      const bool has_buf = (momentum_buffers_[i] != nullptr);
+      any_has_buf |= has_buf;
+      all_have_buf &= has_buf;
+    }
+  }
+  if (momentum_ != 0.0f && any_has_buf && !all_have_buf) {
+    return false;
+  }
+
+  core::DeviceGuard guard(device);
+  const bool has_momentum_buffer = (momentum_ != 0.0f) && all_have_buf;
+  if (momentum_ != 0.0f && !all_have_buf) {
+    for (size_t i = 0; i < params_.size(); ++i) {
+      momentum_buffers_[i] = std::make_shared<Tensor>(
+          params_[i]->Dims(), params_[i]->Dtype(), device);
+    }
+  }
+
+  std::vector<uint64_t> ptrs;
+  ptrs.reserve(params_.size() * 3);
+  for (size_t i = 0; i < params_.size(); ++i) {
+    ptrs.push_back(static_cast<uint64_t>(
+        reinterpret_cast<uintptr_t>(params_[i]->grad()->DataPtr())));
+    ptrs.push_back(static_cast<uint64_t>(
+        reinterpret_cast<uintptr_t>(params_[i]->DataPtr())));
+    ptrs.push_back(momentum_ != 0.0f
+                       ? static_cast<uint64_t>(reinterpret_cast<uintptr_t>(
+                             momentum_buffers_[i]->DataPtr()))
+                       : 0ULL);
+  }
+
+  if (!fused_meta_ || cached_fused_ptrs_ != ptrs) {
+    constexpr size_t kChunkElems = 65536;
+    std::vector<uint64_t> host_meta;
+    host_meta.reserve(params_.size() * 8);
+    size_t num_chunks = 0;
+    for (size_t i = 0; i < params_.size(); ++i) {
+      const size_t total = params_[i]->NumElements();
+      if (total == 0) {
+        continue;
+      }
+      const auto g_base =
+          reinterpret_cast<uintptr_t>(params_[i]->grad()->DataPtr());
+      const auto p_base = reinterpret_cast<uintptr_t>(params_[i]->DataPtr());
+      const auto b_base =
+          momentum_ != 0.0f
+              ? reinterpret_cast<uintptr_t>(momentum_buffers_[i]->DataPtr())
+              : 0;
+      for (size_t off = 0; off < total; off += kChunkElems) {
+        const size_t len = std::min(kChunkElems, total - off);
+        const size_t byte_off = off * sizeof(float);
+        host_meta.push_back(static_cast<uint64_t>(g_base + byte_off));
+        host_meta.push_back(static_cast<uint64_t>(p_base + byte_off));
+        host_meta.push_back(momentum_ != 0.0f
+                                ? static_cast<uint64_t>(b_base + byte_off)
+                                : 0ULL);
+        host_meta.push_back(static_cast<uint64_t>(len));
+        ++num_chunks;
+      }
+    }
+    auto host_tensor = std::make_shared<Tensor>(
+        std::vector<int64_t>{static_cast<int64_t>(host_meta.size())},
+        DataType::kUINT64, Device());
+    std::memcpy(host_tensor->DataPtr(), host_meta.data(),
+                host_meta.size() * sizeof(uint64_t));
+    fused_meta_ = std::make_shared<Tensor>(host_tensor->To(device));
+    fused_num_chunks_ = num_chunks;
+    cached_fused_ptrs_ = std::move(ptrs);
+  }
+
+  dispatcher.Call<void>({device.type(), "SGDAccumulateGradMultiTensor"},
+                        fused_meta_, fused_num_chunks_, learning_rate_,
+                        momentum_, weight_decay_, has_momentum_buffer);
+  return true;
+}
+
 void SGD::Step() {
   const autograd::NoGradGuard no_grad;
+  if (TryFusedStep()) {
+    return;
+  }
   for (size_t i = 0; i < params_.size(); ++i) {
     const auto &param = params_[i];
     const auto &grad = param->grad();
@@ -191,6 +297,9 @@ void SGD::LoadStateDict(
   }
   CHECK_EQ(loaded, state.size()) << "Unexpected SGD optimizer state key";
   momentum_buffers_ = std::move(restored);
+  fused_meta_.reset();
+  fused_num_chunks_ = 0;
+  cached_fused_ptrs_.clear();
 }
 
 OptimizerCreator SGD::Create(float learning_rate) {

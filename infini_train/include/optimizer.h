@@ -97,10 +97,14 @@ class SGD : public Optimizer {
 
  private:
   std::string MomentumKey(size_t index) const;
+  bool TryFusedStep();
 
   const float momentum_;
   const float weight_decay_;
   std::vector<std::shared_ptr<Tensor>> momentum_buffers_;
+  std::shared_ptr<Tensor> fused_meta_;
+  size_t fused_num_chunks_ = 0;
+  std::vector<uint64_t> cached_fused_ptrs_;
 };
 
 class Adam : public Optimizer {

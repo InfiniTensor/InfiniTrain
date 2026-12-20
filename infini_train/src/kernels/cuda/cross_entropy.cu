@@ -81,6 +81,24 @@ __global__ void CrossEntropyForwardKernel(
   }
 }
 
+template <size_t BLOCK_SIZE, typename InputType>
+__global__ void CrossEntropyMeanKernel(const InputType *__restrict__ loss_ptr,
+                                       InputType *__restrict__ out_ptr,
+                                       int bs) {
+  using BlockReduce = cub::BlockReduce<double, BLOCK_SIZE>;
+  __shared__ typename BlockReduce::TempStorage reduce;
+
+  double thread_sum = 0.0;
+  for (int i = threadIdx.x; i < bs; i += static_cast<int>(BLOCK_SIZE)) {
+    thread_sum += static_cast<double>(common::cuda::Cast<float>(loss_ptr[i]));
+  }
+  const double total_sum = BlockReduce(reduce).Sum(thread_sum);
+  if (threadIdx.x == 0) {
+    out_ptr[0] = common::cuda::Cast<InputType>(
+        static_cast<float>(total_sum / static_cast<double>(bs)));
+  }
+}
+
 std::shared_ptr<Tensor> CrossEntropyForward(
     const std::shared_ptr<Tensor> &input,
     const std::shared_ptr<Tensor> &target) {
@@ -89,6 +107,7 @@ std::shared_ptr<Tensor> CrossEntropyForward(
   const int bs = std::accumulate(input_dims.rbegin() + 1, input_dims.rend(), 1,
                                  std::multiplies<int64_t>{});
   const int num_classes = *input_dims.rbegin();
+  CHECK_GT(bs, 0);
 
   auto batched_output = std::make_shared<Tensor>(
       std::vector<int64_t>{bs}, input->Dtype(), input->GetDevice());
@@ -105,6 +124,9 @@ std::shared_ptr<Tensor> CrossEntropyForward(
               ->GetStream(device))
           ->cuda_stream();
 
+  auto result =
+      std::make_shared<Tensor>(std::vector<int64_t>{}, input->Dtype(), device);
+
   return core::cuda::DispatchCudaFunc<
       DataTypeList<DataType::kUINT8, DataType::kINT64>,
       DataTypeList<INFINI_ALL_FLOATING_TYPES>>(
@@ -115,31 +137,15 @@ std::shared_ptr<Tensor> CrossEntropyForward(
         const Tinput *input_ptr = static_cast<const Tinput *>(input->DataPtr());
         Tinput *batched_loss_ptr =
             static_cast<Tinput *>(batched_output->DataPtr());
-        // FIXME(dcj): Replace the host FP64 accumulation below with a GPU FP32
-        // hierarchical reduction to remove the D2H/H2D transfers and host
-        // synchronization.
+        Tinput *result_ptr = static_cast<Tinput *>(result->DataPtr());
         CrossEntropyForwardKernel<threads_per_block, Ttarget, Tinput>
             <<<num_blocks, threads_per_block, 0, cuda_stream>>>(
                 input_ptr, target_ptr, batched_loss_ptr, bs, num_classes);
-
-        auto loss_cpu = batched_output->To(Device());
-        const auto *impl = core::GetDeviceGuardImpl(device.type());
-        impl->SynchronizeStream(impl->GetStream(device));
-        auto loss = std::make_shared<Tensor>(std::vector<int64_t>{},
-                                             input->Dtype(), Device());
-        auto loss_cpu_typed_ptr =
-            static_cast<const Tinput *>(loss_cpu.DataPtr());
-        const double loss_sum = std::accumulate(
-            loss_cpu_typed_ptr, loss_cpu_typed_ptr + bs, 0.0,
-            [](double acc, const Tinput &val) {
-              return acc + static_cast<double>(common::cuda::Cast<float>(val));
-            });
-        const float loss_mean =
-            static_cast<float>(loss_sum / static_cast<double>(bs));
-        static_cast<Tinput *>(loss->DataPtr())[0] = loss_mean;
-
-        auto result = std::make_shared<Tensor>(loss->To(device));
-        impl->SynchronizeStream(impl->GetStream(device));
+        CUDA_CHECK(cudaGetLastError());
+        CrossEntropyMeanKernel<threads_per_block, Tinput>
+            <<<1, threads_per_block, 0, cuda_stream>>>(batched_loss_ptr,
+                                                       result_ptr, bs);
+        CUDA_CHECK(cudaGetLastError());
         return result;
       },
       "CUDA CrossEntropyForward");
@@ -223,7 +229,10 @@ std::shared_ptr<Tensor> CrossEntropyBackward(
                                  std::multiplies<int64_t>{});
   const int num_classes = *input_dims.rbegin();
 
-  auto input_casted = std::make_shared<Tensor>(input->To(grad_output->Dtype()));
+  auto input_casted =
+      (input->Dtype() == grad_output->Dtype())
+          ? input
+          : std::make_shared<Tensor>(input->To(grad_output->Dtype()));
 
   CHECK_EQ(grad_output->Dims().size(), 0);
   auto grad_input = std::make_shared<Tensor>(

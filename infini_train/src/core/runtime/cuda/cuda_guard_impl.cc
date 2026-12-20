@@ -1,6 +1,7 @@
 #include "infini_train/src/core/runtime/cuda/cuda_guard_impl.h"
 
 #include <array>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -72,6 +73,14 @@ void CudaGuardImpl::InitSingleStream(Device device) {
   int current_device = -1;
   CUDA_CHECK(cudaGetDevice(&current_device));
   CUDA_CHECK(cudaSetDevice(device.index()));
+
+  // Retain freed async allocations in the default mempool to avoid repeated
+  // OS unmap/remap spikes inside training loops.
+  cudaMemPool_t mem_pool = nullptr;
+  CUDA_CHECK(cudaDeviceGetDefaultMemPool(&mem_pool, device.index()));
+  cuuint64_t release_threshold = std::numeric_limits<cuuint64_t>::max();
+  CUDA_CHECK(cudaMemPoolSetAttribute(mem_pool, cudaMemPoolAttrReleaseThreshold,
+                                     &release_threshold));
 
   cuda_streams[device.index()] = std::make_unique<CudaStream>();
   current_streams[device.index()] = cuda_streams[device.index()].get();
