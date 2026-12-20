@@ -85,6 +85,9 @@ class Module : public std::enable_shared_from_this<Module> {
   const std::shared_ptr<Tensor> &parameter(const std::string &name) const;
 
   virtual std::vector<std::shared_ptr<Tensor>> Buffers() const;
+  virtual std::vector<std::pair<std::string, std::shared_ptr<Tensor>>>
+  NamedBuffers(const std::string &prefix = "", bool recurse = true,
+               bool remove_duplicate = true) const;
 
   std::vector<std::shared_ptr<Module>> modules();
   std::shared_ptr<Module> &mutable_module(const std::string &name);

@@ -1,3 +1,5 @@
+#include <stddef.h>
+
 #include <cmath>
 #include <cstdint>
 #include <limits>
