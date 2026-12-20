@@ -173,6 +173,11 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   Tensor To(Device device);
   Tensor To(DataType dtype);
 
+  // Cast records a gradient edge only between floating types. CastFrom
+  // overwrites an existing same-device output without recording an edge.
+  std::shared_ptr<Tensor> Cast(DataType dtype);
+  void CastFrom(const Tensor &src);
+
   void CopyFromHost(const void *data, size_t bytes);
   void CopyFrom(const Tensor &src);
   void CopyFrom(const std::shared_ptr<Tensor> &src);
@@ -342,6 +347,7 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   friend class autograd::Slice;
   friend class autograd::Split;
   friend class autograd::Transpose;
+  void CheckViewLayout() const;
   void CheckViewInput() const;
   void CheckReshapeInput(size_t rank) const;
   int64_t NormalizeAxis(int64_t dim) const;

@@ -325,13 +325,22 @@ std::shared_ptr<Tensor> Tensor::MakeAlias(const std::vector<int64_t> &dims,
   return alias;
 }
 
-void Tensor::CheckViewInput() const {
+// Slice and axis permutations preserve the scalar representation. Other
+// view families still require their own forward and backward dtype checks.
+void Tensor::CheckViewLayout() const {
   const auto device = GetDevice();
-  if (Dtype() != DataType::kFLOAT32 ||
-      !(device.IsCPU() ||
+  if (!(device.IsCPU() ||
         (device.IsCUDA() && Dims().size() <= kMaxCudaLayoutRank)))
+    throw std::invalid_argument("unsupported shared view layout");
+  if (requires_grad_ && !IsFloatingPointDType(dtype_))
     throw std::invalid_argument(
-        "shared views require CPU or supported CUDA FP32 layouts");
+        "shared view gradients require floating inputs");
+}
+
+void Tensor::CheckViewInput() const {
+  CheckViewLayout();
+  if (Dtype() != DataType::kFLOAT32)
+    throw std::invalid_argument("shared view requires FP32");
 }
 
 void Tensor::CheckReshapeInput(size_t rank) const {
@@ -592,7 +601,7 @@ std::shared_ptr<Tensor> Tensor::Unsqueeze(int64_t dim) {
 std::shared_ptr<Tensor> Tensor::SliceAlias(
     const std::vector<int64_t> &starts, const std::vector<int64_t> &sizes,
     const std::vector<int64_t> &steps) const {
-  CheckViewInput();
+  CheckViewLayout();
   auto strides = strides_;
   auto offset = storage_offset_;
   for (size_t d = 0; d < sizes.size(); ++d) {
@@ -610,7 +619,7 @@ std::shared_ptr<Tensor> Tensor::SliceAlias(
 
 std::shared_ptr<Tensor> Tensor::PermuteAlias(const std::vector<int64_t> &order,
                                              bool inverse) const {
-  CheckViewInput();
+  CheckViewLayout();
   if (order.size() != dims_.size())
     throw std::invalid_argument("Permute rank mismatch");
   std::vector<int64_t> sizes(order.size()), strides(order.size());
@@ -630,7 +639,7 @@ std::shared_ptr<Tensor> Tensor::PermuteAlias(const std::vector<int64_t> &order,
 
 std::shared_ptr<Tensor> Tensor::TransposeAlias(int64_t dim0,
                                                int64_t dim1) const {
-  CheckViewInput();
+  CheckViewLayout();
   dim0 = NormalizeAxis(dim0);
   dim1 = NormalizeAxis(dim1);
   auto sizes = dims_;
@@ -774,12 +783,16 @@ TensorAccess Tensor::ReadLayout() const {
 TensorAccess Tensor::BeginWrite() { return TensorAccess(*this, true, true); }
 
 void PlanFill(LayoutPlan &plan, const Tensor &target) {
-  plan.PlanLayout({{target, LayoutRole::kWrite}}, "Fill", nullptr,
+  plan.PlanLayout({{target, LayoutRole::kWrite}}, "Fill", "FillStrided",
                   /*allow_legacy=*/true);
   const auto device = target.GetDevice();
   if (target.Dtype() == DataType::kBOOL ||
       (device.IsPrivateUse1() && target.Dtype() != DataType::kFLOAT32))
     plan.Reject("unsupported_dtype");
+  if (!target.NumElements()) plan.Empty();
+  if (device.IsCUDA() && !target.IsContiguous() &&
+      target.Dims().size() > kMaxCudaLayoutRank)
+    plan.Reject("unsupported_layout");
   if (device.IsCUDA() && target.NumElements() > INT32_MAX - 255)
     plan.Reject("kernel_size_limit");
 }
@@ -790,18 +803,25 @@ void Tensor::Fill(Scalar value) {
   if (!num_elements_) return;
   const auto device = GetDevice();
   core::DeviceGuard guard(device);
-  // A full overwrite never gathers the old contents.
+  auto kernel =
+      Dispatcher::Instance().GetKernel({device.type(), plan.Kernel()});
+  if (plan.Direct() && !IsContiguous()) {
+    kernel.Call<void, Tensor &, Scalar>(*this, value);
+    return;
+  }
+  // A full overwrite never gathers the old contents. The compact ABI
+  // takes a shared handle, even for a Tensor returned by value.
   auto target = IsContiguous()
-                    ? shared_from_this()
+                    ? weak_from_this().lock()
                     : std::make_shared<Tensor>(dims_, dtype_, device);
+  if (!target) target = Detach();
   {
     TensorAccess write(*target, true, false);
     LegacyArgument legacy(target.get());
-    auto kernel =
-        Dispatcher::Instance().GetKernel({device.type(), plan.Kernel()});
     write.MutableDataPtr();
     kernel.Call<void>(target, value);
   }
+  if (IsContiguous()) return;
   plan.WriteBack(*this, *target, 0);
 }
 
@@ -815,9 +835,7 @@ void PlanGradientUpdate(LayoutPlan &plan,
   if (gradient->Dims() != target->Dims() ||
       gradient->Dtype() != target->Dtype())
     plan.Reject("shape_or_dtype_mismatch");
-  if (device.IsPrivateUse1() ||
-      (device.IsCPU() && target->Dtype() != DataType::kFLOAT32) ||
-      (device.IsCUDA() && !IsFloatingPointDType(target->Dtype())))
+  if (device.IsPrivateUse1() || !IsFloatingPointDType(target->Dtype()))
     plan.Reject("unsupported_dtype");
   if (device.IsCUDA() && target->NumElements() > INT32_MAX)
     plan.Reject("kernel_size_limit");
@@ -971,44 +989,6 @@ void Tensor::CopyFrom(const Tensor &src) {
   CopyData(src, false, plan);
 }
 void Tensor::CopyFrom(const std::shared_ptr<Tensor> &src) { CopyFrom(*src); }
-
-Tensor Tensor::Convert(Device device, DataType dtype) const {
-  Tensor result;
-  if (device == GetDevice() && dtype == dtype_) {
-    result = std::move(*Detach());
-  } else if (!num_elements_) {
-    result = Tensor(dims_, dtype, device);
-  } else if (dtype == dtype_) {
-    result = Tensor(dims_, dtype, device);
-    LayoutPlan plan("ToDevice");
-    result.CopyData(*this, true, plan);
-  } else {
-    LayoutPlan plan("Cast");
-    plan.PlanLayout({{*this, LayoutRole::kRead}}, "Cast");
-    if (device.IsPrivateUse1() || !kDataTypeToSize.contains(dtype))
-      plan.Reject("unsupported_dtype");
-    if (device.IsCUDA() && num_elements_ > UINT32_MAX - 255)
-      plan.Reject("kernel_size_limit");
-    core::DeviceGuard guard(device);
-    auto input = plan.PrepareRead(Detach(), 0);
-    LayoutRead read(*input);
-    auto kernel =
-        Dispatcher::Instance().GetKernel({device.type(), plan.Kernel()});
-    auto output = kernel.Call<std::shared_ptr<Tensor>>(input, dtype);
-    plan.Output(*output);
-    result = *output;
-  }
-  result.copied_leaf_ = copied_leaf_;
-  result.requires_grad_ = requires_grad_;
-  result.sequence_parallel_ = sequence_parallel_;
-  result.is_expert_parallel_ = is_expert_parallel_;
-  if (grad_)
-    result.grad_ = std::make_shared<Tensor>(grad_->Convert(device, dtype));
-  return result;
-}
-
-Tensor Tensor::To(Device device) { return Convert(device, dtype_); }
-Tensor Tensor::To(DataType dtype) { return Convert(GetDevice(), dtype); }
 
 class Tensor::ContiguousCopy final : public autograd::Function {
  public:

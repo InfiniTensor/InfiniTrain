@@ -24,6 +24,7 @@ __global__ void AccumulateGradKernel(const T *grad_ptr, float rate,
 void AccumulateGrad(const std::shared_ptr<Tensor> &gradient, float rate,
                     const std::shared_ptr<Tensor> &tensor) {
   size_t num_elements = gradient->NumElements();
+  if (num_elements == 0) return;
 
   int threads_per_block = 256;
   int num_blocks = (num_elements + threads_per_block - 1) / threads_per_block;

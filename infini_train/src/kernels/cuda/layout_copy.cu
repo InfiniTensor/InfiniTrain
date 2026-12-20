@@ -12,30 +12,19 @@
 #include "infini_train/include/tensor.h"
 
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
-#include "infini_train/src/layout_dispatch.h"
+#include "infini_train/src/kernels/cuda/strided_layout.cuh"
 
 namespace infini_train::kernels::cuda {
 namespace {
 
-// Passed by value so the launch never borrows host-side layout vectors.
-struct CopyLayout {
-  size_t rank;
-  size_t dims[kMaxCudaLayoutRank];
-  size_t strides[kMaxCudaLayoutRank];
-};
-
 template <bool Scatter>
-__global__ void LayoutCopyKernel(CopyLayout layout, size_t count, size_t width,
-                                 uint8_t *dst, const uint8_t *src) {
+__global__ void LayoutCopyKernel(StridedLayout layout, size_t count,
+                                 size_t width, uint8_t *dst,
+                                 const uint8_t *src) {
   const size_t step = static_cast<size_t>(gridDim.x) * blockDim.x;
   for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
        i < count; i += step) {
-    size_t index = i;
-    size_t relative = 0;
-    for (size_t d = layout.rank; d-- > 0;) {
-      relative += (index % layout.dims[d]) * layout.strides[d];
-      index /= layout.dims[d];
-    }
+    const size_t relative = RelativeOffset(layout, i);
     // Both pointers already include their respective storage offsets.
     const size_t from = (Scatter ? i : relative) * width;
     const size_t to = (Scatter ? relative : i) * width;
@@ -47,17 +36,11 @@ __global__ void LayoutCopyKernel(CopyLayout layout, size_t count, size_t width,
 
 template <bool Scatter>
 void LayoutCopy(const TensorAccess &access, void *dst, const void *src) {
-  CopyLayout layout{};
-  layout.rank = access.dims.size();
-  if (layout.rank > kMaxCudaLayoutRank) {
-    throw std::invalid_argument("CUDA layout copy rank exceeds limit");
-  }
+  const auto layout = MakeLayout(access.dims, access.strides);
   // InitLayout checked the element count and byte span. The caller holds
   // both leases and has ruled out intersecting source and destination.
   size_t count = 1;
   for (size_t d = 0; d < layout.rank; ++d) {
-    layout.dims[d] = access.dims[d];
-    layout.strides[d] = access.strides[d];
     count *= layout.dims[d];
   }
   if (!count) return;

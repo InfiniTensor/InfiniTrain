@@ -115,16 +115,16 @@ TEST_P(LayoutDispatchTest, LinearCastPacksSourceOnce) {
   auto log = std::make_shared<Feedback>(2);
   Tensor converted;
   {
-    LayoutGuard guard({true, false, log});
+    LayoutGuard guard({true, true, log});
     converted = x->To(DataType::kINT64);
     EXPECT_TRUE(x->To(x->Dtype()).SharesStorageWith(*x));
   }
   ASSERT_EQ(log->records.size(), 1);
   const auto &event = log->records.front();
   EXPECT_EQ(event.op, "Cast");
-  EXPECT_EQ(event.path, LayoutPath::kMaterialize);
+  EXPECT_EQ(event.path, LayoutPath::kLegacy);
   EXPECT_EQ(event.kernel, "Cast");
-  EXPECT_EQ(event.reason, "layout_unsupported");
+  EXPECT_EQ(event.reason, "forced_legacy");
   ASSERT_EQ(event.copies.size(), 1);
   EXPECT_EQ(event.copies[0].kind, CopyKind::kGather);
   EXPECT_EQ(event.copies[0].bytes, 24);

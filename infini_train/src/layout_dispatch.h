@@ -57,6 +57,7 @@ class LayoutPlan {
                   const char *direct_reason = nullptr);
   bool PlanCopy(const Tensor &src, const Tensor &dst, bool initializing);
   void Output(const Tensor &output);
+  void Empty();
   [[noreturn]] void Reject(const char *reason);
   const char *Kernel() const;
   bool Direct() const;

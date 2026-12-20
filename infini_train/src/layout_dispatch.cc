@@ -128,6 +128,8 @@ void LayoutPlan::Select(LayoutPath path, const char *kernel,
   }
 }
 
+void LayoutPlan::Empty() { Select(LayoutPath::kDirect, "", "empty"); }
+
 void LayoutPlan::Reject(const char *reason) {
   Select(LayoutPath::kReject, "", reason);
   throw std::logic_error(std::string(op_) + ": " + reason);

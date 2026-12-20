@@ -298,8 +298,12 @@ TEST_P(SlicePermuteTest, RejectUnsupportedLayoutsBeforeKernelDispatch) {
     EXPECT_THROW(half->Transpose(0, 1), std::invalid_argument);
   }
   LayoutGuard guard({true, false, nullptr, true});
-  EXPECT_THROW(half->Narrow(0, 0, 1), std::invalid_argument);
-  EXPECT_THROW(half->Permute({1, 0}), std::invalid_argument);
+  CheckView(half->Narrow(0, 0, 1), half, {1, 2}, {2, 1}, 0);
+  CheckView(half->Permute({1, 0}), half, {2, 2}, {1, 2}, 0);
+  auto indices = std::make_shared<Tensor>(Shape{2, 2}, DataType::kINT64,
+                                          GetDevice(), true);
+  EXPECT_THROW(indices->Narrow(0, 0, 1), std::invalid_argument);
+  EXPECT_THROW(indices->Permute({1, 0}), std::invalid_argument);
   if (IsAccelerator()) {
     EXPECT_THROW(wide->Permute({0, 1, 2, 3, 4, 5, 6, 7, 8}),
                  std::invalid_argument);

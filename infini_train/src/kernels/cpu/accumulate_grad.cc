@@ -4,17 +4,40 @@
 #include <cstddef>
 #include <memory>
 
+#include "infini_train/include/common/cpu/common_cpu.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/dtype_dispatch.h"
 #include "infini_train/include/tensor.h"
+
+#include "infini_train/src/core/runtime/cpu/cpu_dispatch.h"
 
 namespace infini_train::kernels::cpu {
 void AccumulateGrad(const std::shared_ptr<Tensor> &gradient, float rate,
                     const std::shared_ptr<Tensor> &tensor) {
-  for (int64_t idx = 0; idx < gradient->NumElements(); ++idx) {
-    static_cast<float *>(tensor->DataPtr())[idx] +=
-        rate * static_cast<const float *>(gradient->DataPtr())[idx];
-  }
+  const size_t count = gradient->NumElements();
+  if (!count) return;
+  core::cpu::DispatchCpuFunc<INFINI_ALL_FLOATING_TYPES>(
+      gradient->Dtype(),
+      [&]<typename T>() {
+        const auto *src = static_cast<const T *>(gradient->DataPtr());
+        auto *dst = static_cast<T *>(tensor->DataPtr());
+        if constexpr (sizeof(T) < sizeof(float)) {
+          const float scale = static_cast<float>(common::cpu::Cast<T>(rate));
+          for (size_t idx = 0; idx < count; ++idx) {
+            const T delta =
+                common::cpu::Cast<T>(static_cast<float>(src[idx]) * scale);
+            dst[idx] = common::cpu::Cast<T>(static_cast<float>(dst[idx]) +
+                                            static_cast<float>(delta));
+          }
+        } else {
+          const T scale = common::cpu::Cast<T>(rate);
+          for (size_t idx = 0; idx < count; ++idx) {
+            dst[idx] += scale * src[idx];
+          }
+        }
+      },
+      "CPU AccumulateGrad");
 }
 
 void AdamAccumulateGrad(const std::shared_ptr<Tensor> &grad,
