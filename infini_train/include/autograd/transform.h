@@ -2,9 +2,11 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "infini_train/include/autograd/function.h"
+#include "infini_train/include/device.h"
 
 namespace infini_train {
 class Tensor;
@@ -113,8 +115,14 @@ class Split : public Function {
  public:
   static constexpr char kType[] = "SplitFunction";
 
-  Split(int64_t split_size, int dim = 0)
-      : Function(kType), split_size_(split_size), dim_(dim) {}
+  Split(int64_t split_size, int64_t dim = 0)
+      : Function(kType, StrideSupport::kSharedViews),
+        split_size_(split_size),
+        dim_(dim) {}
+  Split(const std::vector<int64_t> &lengths, int64_t dim = 0)
+      : Function(kType, StrideSupport::kSharedViews),
+        dim_(dim),
+        lengths_(lengths) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
@@ -125,8 +133,11 @@ class Split : public Function {
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
  private:
-  const int64_t split_size_ = 0;
-  const int dim_ = 0;
+  const std::optional<int64_t> split_size_;
+  const int64_t dim_;
+  std::vector<int64_t> lengths_;
+  int axis_ = 0;
+  Device device_;
   std::vector<int64_t> input_dims_;
 };
 

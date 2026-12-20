@@ -120,7 +120,7 @@ class Function : public std::enable_shared_from_this<Function> {
   virtual void BackwardPartial(std::shared_ptr<Tensor> grad_output, int idx);
 
   void IncreaseDependenciesNumber();
-  void PrepareBackward();
+  void PrepareBackward(const Tensor &seed);
 
   std::shared_ptr<infini_train::HookHandle> RegisterForwardPreHook(
       FunctionPreHook hook);

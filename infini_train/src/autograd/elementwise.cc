@@ -2,7 +2,6 @@
 
 #include <stddef.h>
 
-#include <optional>
 #include <ostream>
 #include <stdexcept>
 #include <utility>
@@ -483,15 +482,25 @@ std::vector<std::shared_ptr<Tensor>> Add::Forward(
   const auto &a = input_tensors[0];
   const auto &b = input_tensors[1];
 
-  std::optional<LayoutRead> lhs, rhs;
   if (layout_options_.shared_views) {
     if (a->Dims() != b->Dims() || !a->NumElements() ||
         a->NumElements() > INT32_MAX || a->GetDevice() != b->GetDevice() ||
         a->Dtype() != DataType::kFLOAT32 || b->Dtype() != a->Dtype())
       throw std::invalid_argument(
           "shared views require same-shape nonempty FP32 Add");
-    lhs.emplace(*a);
-    rhs.emplace(*b);
+    LayoutPlan plan("Add");
+    plan.PlanLayout({{*a, LayoutRole::kRead}, {*b, LayoutRole::kRead}},
+                    "AddForward", nullptr, true);
+    auto left = plan.PrepareRead(a, 0);
+    auto right = plan.PrepareRead(b, 1);
+    LayoutRead lhs(*left);
+    LayoutRead rhs(*right);
+    using Ptr = std::shared_ptr<Tensor>;
+    auto output = Dispatcher::Instance()
+                      .GetKernel({a->GetDevice().type(), plan.Kernel()})
+                      .Call<Ptr, const Ptr &, const Ptr &>(left, right);
+    plan.Output(*output);
+    return {output};
   }
   auto device = a->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
@@ -509,6 +518,10 @@ std::vector<std::shared_ptr<Tensor>> Add::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
   CHECK_EQ(grad_outputs.size(), 1);
   const auto &grad_output = grad_outputs[0];
+
+  // Shared Add accepts equal shapes only. Both input edges read the
+  // same seed. The graph owns any writable accumulation buffers.
+  if (layout_options_.shared_views) return {grad_output, grad_output};
 
   auto device = grad_output->GetDevice().type();
   auto [grad_a, grad_b] =

@@ -9,6 +9,7 @@
 
 #include "infini_train/src/core/runtime/cuda/cuda_dispatch.h"
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
+#include "infini_train/src/kernels/output.h"
 
 namespace infini_train::kernels::cuda {
 namespace {
@@ -164,10 +165,12 @@ std::shared_ptr<Tensor> ReduceOpForward(const std::shared_ptr<Tensor> &input,
   core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
       dtype,
       [=]<typename T>() {
-        GenericReduceKernel<T, ReduceFunc, FinalizeOp<T>, BLOCK_SIZE>
-            <<<num_blocks, threads_per_block, 0, cuda_stream>>>(
-                static_cast<const T *>(input->DataPtr()),
-                static_cast<T *>(output->DataPtr()), N, H, W, FinalizeOp<T>{});
+        WriteOutput(*output, [&](void *ptr) {
+          GenericReduceKernel<T, ReduceFunc, FinalizeOp<T>, BLOCK_SIZE>
+              <<<num_blocks, threads_per_block, 0, cuda_stream>>>(
+                  static_cast<const T *>(input->DataPtr()),
+                  static_cast<T *>(ptr), N, H, W, FinalizeOp<T>{});
+        });
       },
       "CUDA ReductionForward");
   return output;

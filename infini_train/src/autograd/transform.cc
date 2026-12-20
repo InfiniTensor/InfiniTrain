@@ -2,6 +2,7 @@
 
 #include <stddef.h>
 
+#include <algorithm>
 #include <stdexcept>
 #include <utility>
 
@@ -151,25 +152,105 @@ std::vector<std::shared_ptr<Tensor>> Split::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
   const auto &input = input_tensors[0];
+  const auto &dims = input->Dims();
+  if (layout_options_.shared_views) input->CheckViewInput();
+  axis_ = input->NormalizeAxis(dim_);
+  const auto n = dims[axis_];
+  if (split_size_) {
+    const auto width = *split_size_;
+    if (width <= 0) throw std::invalid_argument("Split size must be positive");
+    const auto count = n ? 1 + (n - 1) / width : 1;
+    if (count > INT32_MAX) throw std::overflow_error("too many Split outputs");
+    if (!layout_options_.shared_views && input->NumElements()) {
+      const auto device = input->GetDevice();
+      if ((device.IsCPU() && input->Dtype() != DataType::kFLOAT32) ||
+          input->NumElements() > INT32_MAX)
+        throw std::invalid_argument("unsupported legacy Split input");
+      return Dispatcher::Instance()
+          .GetKernel({device.type(), "SplitForward"})
+          .Call<std::vector<std::shared_ptr<Tensor>>,
+                const std::shared_ptr<Tensor> &, int64_t, int>(
+              input, std::min(n, width), axis_);
+    }
+    lengths_.assign(count, width);
+    lengths_.back() = n - (count - 1) * width;
+  } else {
+    if (!layout_options_.shared_views)
+      throw std::logic_error("Split lengths require shared views");
+    if (lengths_.size() > INT32_MAX)
+      throw std::overflow_error("too many Split outputs");
+    auto remaining = n;
+    for (auto length : lengths_) {
+      if (length < 0 || length > remaining)
+        throw std::invalid_argument("invalid Split length");
+      remaining -= length;
+    }
+    if (remaining)
+      throw std::invalid_argument("Split lengths must cover the axis");
+  }
 
-  auto device = input->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::vector<std::shared_ptr<Tensor>>>(
-      {device, "SplitForward"}, input, split_size_, dim_)};
+  std::vector<std::shared_ptr<Tensor>> parts;
+  parts.reserve(lengths_.size());
+  auto sizes = dims;
+  std::vector<int64_t> starts(dims.size(), 0), steps(dims.size(), 1);
+  for (auto length : lengths_) {
+    sizes[axis_] = length;
+    // The copying kernels require a nonempty launch. Preserve distinct
+    // empty outputs for legacy callers as well.
+    if (layout_options_.shared_views)
+      parts.push_back(input->SliceAlias(starts, sizes, steps));
+    else
+      parts.push_back(
+          std::make_shared<Tensor>(sizes, input->Dtype(), input->GetDevice()));
+    starts[axis_] += length;
+  }
+  return parts;
 }
 
 void Split::SetupContext(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors,
     const std::vector<std::shared_ptr<Tensor>> &) {
-  const auto &input = input_tensors[0];
-  input_dims_ = input->Dims();
+  input_dims_ = input_tensors[0]->Dims();
+  device_ = input_tensors[0]->GetDevice();
 }
 
 std::vector<std::shared_ptr<Tensor>> Split::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
-  auto device = grad_outputs[0]->GetDevice();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device.type(), "SplitBackward"}, input_dims_, split_size_, dim_,
-      grad_outputs)};
+  if (!layout_options_.shared_views) {
+    if (std::find(input_dims_.begin(), input_dims_.end(), 0) !=
+        input_dims_.end())
+      return {std::make_shared<Tensor>(input_dims_, grad_outputs.at(0)->Dtype(),
+                                       device_)};
+    return {
+        Dispatcher::Instance()
+            .GetKernel({device_.type(), "SplitBackward"})
+            .Call<std::shared_ptr<Tensor>, const std::vector<int64_t> &,
+                  int64_t, int, const std::vector<std::shared_ptr<Tensor>> &>(
+                input_dims_, std::min(input_dims_[axis_], *split_size_), axis_,
+                grad_outputs)};
+  }
+  if (grad_outputs.size() != lengths_.size())
+    throw std::invalid_argument("Split gradient count mismatch");
+  // Logical segments are disjoint even if the original input was expanded.
+  // Leave the reduction of repeated addresses to its own Expand node.
+  auto grad =
+      std::make_shared<Tensor>(input_dims_, DataType::kFLOAT32, device_);
+  if (std::any_of(grad_outputs.begin(), grad_outputs.end(),
+                  [](const auto &dy) { return !dy; }))
+    grad->Fill(0.f);
+  auto sizes = input_dims_;
+  std::vector<int64_t> starts(sizes.size(), 0), steps(sizes.size(), 1);
+  for (size_t i = 0; i < lengths_.size(); ++i) {
+    sizes[axis_] = lengths_[i];
+    if (const auto &dy = grad_outputs[i]) {
+      if (dy->GetDevice() != device_ || dy->Dtype() != grad->Dtype() ||
+          dy->Dims() != sizes)
+        throw std::invalid_argument("invalid Split gradient");
+      grad->SliceAlias(starts, sizes, steps)->CopyFrom(dy);
+    }
+    starts[axis_] += lengths_[i];
+  }
+  return {grad};
 }
 
 std::vector<std::shared_ptr<Tensor>> Stack::Forward(

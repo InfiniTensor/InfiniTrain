@@ -223,12 +223,32 @@ std::shared_ptr<Tensor> Tensor::Max(int64_t dim, bool keep_dim) {
       ->Apply({shared_from_this()})[0];
 }
 
-std::vector<std::shared_ptr<Tensor>> Tensor::Split(int split_size, int dim) {
-  if (dim < 0) {
-    dim += dims_.size();
-  }
+std::vector<std::shared_ptr<Tensor>> Tensor::Split(int64_t split_size,
+                                                   int64_t dim) {
   return std::make_shared<autograd::Split>(split_size, dim)
       ->Apply({shared_from_this()});
+}
+
+std::vector<std::shared_ptr<Tensor>> Tensor::Split(
+    const std::vector<int64_t> &lengths, int64_t dim) {
+  return std::make_shared<autograd::Split>(lengths, dim)
+      ->Apply({shared_from_this()});
+}
+
+std::vector<std::shared_ptr<Tensor>> Tensor::Split(
+    std::initializer_list<int64_t> lengths, int64_t dim) {
+  return Split(std::vector<int64_t>(lengths), dim);
+}
+
+std::vector<std::shared_ptr<Tensor>> Tensor::Chunk(int64_t chunks,
+                                                   int64_t dim) {
+  if (!CurrentLayoutOptions().shared_views)
+    throw std::logic_error("Chunk requires shared views");
+  if (chunks <= 0) throw std::invalid_argument("Chunk count must be positive");
+  const auto n = dims_[NormalizeAxis(dim)];
+  if (n) return Split(1 + (n - 1) / chunks, dim);
+  if (chunks > INT32_MAX) throw std::overflow_error("too many Chunk outputs");
+  return Split(std::vector<int64_t>(chunks, 0), dim);
 }
 
 std::shared_ptr<Tensor> Tensor::Gather(int dim,
@@ -430,7 +450,7 @@ void Tensor::Backward(std::shared_ptr<Tensor> gradient, bool retain_graph,
         "Backward seed shape, device or dtype mismatch");
   }
   if (grad_fn_) {
-    grad_fn_->PrepareBackward();
+    grad_fn_->PrepareBackward(*gradient);
     grad_fn_->BackwardPartial(gradient, output_idx_);
   } else {
     // Contiguous() is an identity on a leaf. It has no synthetic NoOp edge.

@@ -14,6 +14,8 @@
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
 
+#include "infini_train/src/kernels/output.h"
+
 namespace infini_train::kernels::cpu {
 std::shared_ptr<Tensor> ReduceOpForward(
     const std::shared_ptr<Tensor> &input, const int64_t dim,
@@ -41,14 +43,16 @@ std::shared_ptr<Tensor> ReduceOpForward(
                               input_dims.end(), 1, std::multiplies<int64_t>());
 
   const float *input_ptr = static_cast<const float *>(input->DataPtr());
-  float *output_ptr = static_cast<float *>(output->DataPtr());
+  WriteOutput(*output, [&](void *ptr) {
+    float *output_ptr = static_cast<float *>(ptr);
 
-  for (int64_t n = 0; n < N; ++n) {
-    for (int64_t w = 0; w < W; ++w) {
-      const float *segment = &input_ptr[(n * H) * W + w];
-      output_ptr[n * W + w] = reduce_fn(segment, H);
+    for (int64_t n = 0; n < N; ++n) {
+      for (int64_t w = 0; w < W; ++w) {
+        const float *segment = &input_ptr[(n * H) * W + w];
+        output_ptr[n * W + w] = reduce_fn(segment, H);
+      }
     }
-  }
+  });
 
   return output;
 }

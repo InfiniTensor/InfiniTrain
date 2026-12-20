@@ -312,7 +312,7 @@ class Add : public Function {
  public:
   static constexpr char kType[] = "AddFunction";
 
-  explicit Add() : Function(kType) {}
+  explicit Add() : Function(kType, StrideSupport::kSharedViews) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;

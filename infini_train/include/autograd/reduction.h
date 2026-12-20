@@ -38,7 +38,9 @@ class Sum : public Function {
   static constexpr char kType[] = "SumFunction";
 
   explicit Sum(int64_t dim, bool keep_dim = false)
-      : Function(kType), dim_(dim), keep_dim_(keep_dim) {}
+      : Function(kType, StrideSupport::kSharedViews),
+        dim_(dim),
+        keep_dim_(keep_dim) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;

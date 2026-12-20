@@ -9,6 +9,7 @@
 #include "infini_train/include/autocast.h"
 #include "infini_train/include/autograd/accumulate.h"
 #include "infini_train/include/autograd/grad_mode.h"
+#include "infini_train/include/autograd/transform.h"
 #include "infini_train/include/common/hook.h"  // IWYU pragma: keep
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/device.h"
@@ -312,8 +313,9 @@ std::vector<std::shared_ptr<Tensor>> Function::Apply(
           continue;
         }
         if (input_tensor->requires_grad() && input_tensor->is_leaf()) {
-          next_functions_.emplace_back(input_tensor->grad_accumulator(),
-                                       input_tensor->output_idx());
+          // A segment promoted to a leaf may have a nonzero source
+          // index. Every leaf accumulator has exactly one destination.
+          next_functions_.emplace_back(input_tensor->grad_accumulator(), 0);
           if (!layout_options_.shared_views)
             input_tensor->grad_accumulator()->IncreaseDependenciesNumber();
         } else {
@@ -346,10 +348,10 @@ std::vector<std::shared_ptr<Tensor>> Function::Apply(
   return output_tensors;
 }
 
-// The trial path is single-output and single-use. Count each reachable
+// Shared graphs are single-use. Count each reachable
 // edge (including duplicate arguments) but traverse each Function only once.
 // A live sibling that is not part of the loss must not hold up a gradient.
-void Function::PrepareBackward() {
+void Function::PrepareBackward(const Tensor &seed) {
   if (!layout_options_.shared_views) return;
   std::vector<std::shared_ptr<Tensor>> leaves;
   std::unordered_set<Function *> visited;
@@ -361,10 +363,19 @@ void Function::PrepareBackward() {
       if (!node->layout_options_.shared_views)
         throw std::logic_error("mixed view policies in backward");
       if (auto *leaf = dynamic_cast<AccumulateGrad *>(node)) {
+        // Earlier branches must not update a seed still needed by a
+        // sibling. Reject conservatively before the first leaf or hook.
+        const auto &grad = leaf->tensor_->grad();
+        if (grad && seed.NumElements() && grad->NumElements() &&
+            grad->SharesStorageWith(seed))
+          throw std::logic_error("gradient destination aliases backward seed");
         leaves.push_back(leaf->tensor_);
-      } else if (node->grad_outputs_.size() != 1) {
+      } else if (node->grad_outputs_.empty()) {
+        throw std::logic_error("shared graph already consumed");
+      } else if (node->grad_outputs_.size() > 1 &&
+                 !dynamic_cast<Split *>(node)) {
         throw std::logic_error(
-            "shared views require an unused single-output graph");
+            "function does not support missing output gradients");
       }
       node->ctx_.CheckSavedVersions();
       node->dependencies_number_ = 0;
@@ -404,7 +415,10 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
     kernel.Call<void>(grad_output, 1.0f, grad_outputs_.at(grad_output_idx));
   }
   ++dependencies_reached_;
-  if (grad_outputs_reached_ == grad_outputs_.size() &&
+  // Shared graphs count reachable edges only. Split will supply logical
+  // zeros for missing slots, including a missing first output.
+  if ((layout_options_.shared_views ||
+       grad_outputs_reached_ == grad_outputs_.size()) &&
       (dependencies_reached_ == dependencies_number_ ||
        dependencies_number_ == 0)) {
     // Call backward pre-hooks

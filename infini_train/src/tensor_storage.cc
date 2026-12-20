@@ -325,23 +325,23 @@ std::shared_ptr<Tensor> Tensor::MakeAlias(const std::vector<int64_t> &dims,
   return alias;
 }
 
-namespace {
-void CheckViewInput(const Tensor &input) {
-  const auto device = input.GetDevice();
-  if (input.Dtype() != DataType::kFLOAT32 ||
+void Tensor::CheckViewInput() const {
+  const auto device = GetDevice();
+  if (Dtype() != DataType::kFLOAT32 ||
       !(device.IsCPU() ||
-        (device.IsCUDA() && input.Dims().size() <= kMaxCudaLayoutRank)))
+        (device.IsCUDA() && Dims().size() <= kMaxCudaLayoutRank)))
     throw std::invalid_argument(
         "shared views require CPU or supported CUDA FP32 layouts");
 }
 
-void CheckReshapeInput(const Tensor &input, size_t rank) {
-  if (input.IsContiguous()) return;
-  CheckViewInput(input);
-  if (input.GetDevice().IsCUDA() && rank > kMaxCudaLayoutRank)
+void Tensor::CheckReshapeInput(size_t rank) const {
+  if (IsContiguous()) return;
+  CheckViewInput();
+  if (GetDevice().IsCUDA() && rank > kMaxCudaLayoutRank)
     throw std::invalid_argument("unsupported CUDA reshape rank");
 }
 
+namespace {
 void InferShape(std::vector<int64_t> &dims, int64_t elements, const char *op) {
   const auto invalid = [&](const char *reason) {
     return std::invalid_argument(
@@ -417,7 +417,7 @@ std::shared_ptr<Tensor> Tensor::ReshapeLayout(
     const std::shared_ptr<Tensor> &input, std::vector<int64_t> dims,
     bool allow_copy, bool backward) {
   InferShape(dims, input->NumElements(), allow_copy ? "Reshape" : "View");
-  CheckReshapeInput(*input, dims.size());
+  input->CheckReshapeInput(dims.size());
   if (dims == input->Dims()) return input->Detach();
 
   const auto device = input->GetDevice();
@@ -442,6 +442,95 @@ std::shared_ptr<Tensor> Tensor::ReshapeLayout(
         {device.type(), "NoOpBackward"}, dims, input);
   return dispatcher.Call<std::shared_ptr<Tensor>>(
       {device.type(), "NoOpForward"}, input, dims);
+}
+
+class Tensor::ExpandView final : public autograd::Function {
+ public:
+  explicit ExpandView(const std::vector<int64_t> &sizes)
+      : Function("Expand", StrideSupport::kSharedViews), sizes_(sizes) {}
+
+  std::vector<std::shared_ptr<Tensor>> Forward(
+      const std::vector<std::shared_ptr<Tensor>> &inputs) override {
+    const auto &input = inputs.front();
+    input->CheckViewInput();
+    input_dims_ = input->Dims();
+    const auto rank = sizes_.size();
+    if (rank < input_dims_.size() ||
+        (input->GetDevice().IsCUDA() && rank > kMaxCudaLayoutRank))
+      throw std::invalid_argument("unsupported Expand rank");
+    const auto leading = rank - input_dims_.size();
+    auto dims = sizes_;
+    std::vector<int64_t> strides(rank, 0);
+    for (size_t i = rank; i-- > 0;) {
+      const bool added = i < leading;
+      const auto size = added ? 1 : input_dims_[i - leading];
+      if (!added && dims[i] == -1) dims[i] = size;
+      if (dims[i] < 0 || (size != 1 && dims[i] != size))
+        throw std::invalid_argument("invalid Expand size at axis " +
+                                    std::to_string(i));
+      if (dims[i] != size) continue;
+      if (!added)
+        strides[i] = input->Strides()[i - leading];
+      else if (i + 1 < rank)
+        strides[i] = CheckedProduct(dims[i + 1], strides[i + 1]);
+    }
+    return {input->MakeAlias(dims, strides, input->StorageOffset())};
+  }
+
+  std::vector<std::shared_ptr<Tensor>> Backward(
+      const std::vector<std::shared_ptr<Tensor>> &outputs) override {
+    const auto &dy = outputs.front();
+    if (!dy->NumElements()) {
+      auto grad =
+          std::make_shared<Tensor>(input_dims_, dy->Dtype(), dy->GetDevice());
+      grad->Fill(0.f);
+      return {grad};
+    }
+
+    // Group this node's repetitions last, preserving the logical order
+    // of both groups. An inherited zero stride is not a new expansion.
+    const auto &dims = dy->Dims();
+    const auto leading = dims.size() - input_dims_.size();
+    std::vector<int64_t> order, reduced;
+    int64_t repeats = 1;
+    for (size_t i = 0; i < dims.size(); ++i) {
+      if (i < leading || dims[i] != input_dims_[i - leading]) {
+        reduced.push_back(i);
+        repeats *= dims[i];
+      } else {
+        order.push_back(i);
+      }
+    }
+    if (repeats == 1) return {ReshapeLayout(dy, input_dims_, true, true)};
+    order.insert(order.end(), reduced.begin(), reduced.end());
+    auto grouped = dy->PermuteAlias(order, false);
+    LayoutPlan plan("Expand", true);
+    plan.PlanLayout({{*grouped, LayoutRole::kRead}}, "SumForward");
+    if (dy->NumElements() > INT32_MAX) plan.Reject("kernel_size_limit");
+    // CPU Sum is only valid on a dense last axis. Pack at most once
+    // even when several nonadjacent axes were expanded.
+    auto dense = plan.PrepareRead(grouped, 0);
+    const auto rows = static_cast<int64_t>(dy->NumElements()) / repeats;
+    auto matrix = ReshapeLayout(dense, {rows, repeats}, false, true);
+    LayoutRead read(*matrix);
+    auto sums =
+        Dispatcher::Instance()
+            .GetKernel({dy->GetDevice().type(), plan.Kernel()})
+            .Call<std::shared_ptr<Tensor>, const std::shared_ptr<Tensor> &,
+                  int64_t, bool>(matrix, 1, false);
+    plan.Output(*sums);
+    return {ReshapeLayout(sums, input_dims_, false, true)};
+  }
+
+ private:
+  const std::vector<int64_t> sizes_;
+  std::vector<int64_t> input_dims_;
+};
+
+std::shared_ptr<Tensor> Tensor::Expand(const std::vector<int64_t> &sizes) {
+  if (!CurrentLayoutOptions().shared_views)
+    throw std::logic_error("Expand requires shared views");
+  return std::make_shared<ExpandView>(sizes)->Apply({shared_from_this()})[0];
 }
 
 class Tensor::SingletonAxis final : public autograd::Function {
@@ -473,7 +562,7 @@ class Tensor::SingletonAxis final : public autograd::Function {
       dims.erase(dims.begin() + axis);
       strides.erase(strides.begin() + axis);
     }
-    CheckReshapeInput(*input, dims.size());
+    input->CheckReshapeInput(dims.size());
     return {input->MakeAlias(dims, strides, input->StorageOffset())};
   }
 
@@ -503,7 +592,7 @@ std::shared_ptr<Tensor> Tensor::Unsqueeze(int64_t dim) {
 std::shared_ptr<Tensor> Tensor::SliceAlias(
     const std::vector<int64_t> &starts, const std::vector<int64_t> &sizes,
     const std::vector<int64_t> &steps) const {
-  CheckViewInput(*this);
+  CheckViewInput();
   auto strides = strides_;
   auto offset = storage_offset_;
   for (size_t d = 0; d < sizes.size(); ++d) {
@@ -521,7 +610,7 @@ std::shared_ptr<Tensor> Tensor::SliceAlias(
 
 std::shared_ptr<Tensor> Tensor::PermuteAlias(const std::vector<int64_t> &order,
                                              bool inverse) const {
-  CheckViewInput(*this);
+  CheckViewInput();
   if (order.size() != dims_.size())
     throw std::invalid_argument("Permute rank mismatch");
   std::vector<int64_t> sizes(order.size()), strides(order.size());
@@ -541,7 +630,7 @@ std::shared_ptr<Tensor> Tensor::PermuteAlias(const std::vector<int64_t> &order,
 
 std::shared_ptr<Tensor> Tensor::TransposeAlias(int64_t dim0,
                                                int64_t dim1) const {
-  CheckViewInput(*this);
+  CheckViewInput();
   dim0 = NormalizeAxis(dim0);
   dim1 = NormalizeAxis(dim1);
   auto sizes = dims_;

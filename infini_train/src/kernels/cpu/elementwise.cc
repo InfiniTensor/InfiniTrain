@@ -16,6 +16,8 @@
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
 
+#include "infini_train/src/kernels/output.h"
+
 namespace infini_train::kernels::cpu {
 namespace {
 
@@ -61,19 +63,21 @@ std::shared_ptr<Tensor> BinaryForward(
   b_padded_dims.insert(b_padded_dims.begin(), ndim - b_padded_dims.size(), 1);
   b_strides.insert(b_strides.begin(), ndim - b_strides.size(), 0);
 
-  float *out_ptr = static_cast<float *>(output->DataPtr());
-  const float *a_ptr = static_cast<float *>(a->DataPtr());
-  const float *b_ptr = static_cast<float *>(b->DataPtr());
+  WriteOutput(*output, [&](void *ptr) {
+    float *out_ptr = static_cast<float *>(ptr);
+    const float *a_ptr = static_cast<float *>(a->DataPtr());
+    const float *b_ptr = static_cast<float *>(b->DataPtr());
 
-  for (int64_t idx = 0; idx < num_elements; ++idx) {
-    int64_t tmp = idx, b_offset = 0;
-    for (int i = 0; i < ndim; ++i) {
-      int64_t index = tmp / out_strides[i];
-      tmp %= out_strides[i];
-      b_offset += (b_padded_dims[i] == 1 ? 0 : index) * b_strides[i];
+    for (int64_t idx = 0; idx < num_elements; ++idx) {
+      int64_t tmp = idx, b_offset = 0;
+      for (int i = 0; i < ndim; ++i) {
+        int64_t index = tmp / out_strides[i];
+        tmp %= out_strides[i];
+        b_offset += (b_padded_dims[i] == 1 ? 0 : index) * b_strides[i];
+      }
+      out_ptr[idx] = binary_fn(a_ptr[idx], b_ptr[b_offset]);
     }
-    out_ptr[idx] = binary_fn(a_ptr[idx], b_ptr[b_offset]);
-  }
+  });
 
   return output;
 }

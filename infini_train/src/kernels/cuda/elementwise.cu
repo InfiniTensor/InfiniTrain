@@ -11,6 +11,7 @@
 #include "infini_train/include/tensor.h"
 
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
+#include "infini_train/src/kernels/output.h"
 
 namespace infini_train::kernels::cuda {
 namespace {
@@ -260,9 +261,8 @@ void LaunchForward(Func func, const std::shared_ptr<Tensor> &output,
           infini_train::core::GetDeviceGuardImpl(device.type())
               ->GetStream(device))
           ->cuda_stream();
-  T *output_ptr = static_cast<T *>(output->DataPtr());
-
   if constexpr (sizeof...(inputs) == 1) {
+    T *output_ptr = static_cast<T *>(output->DataPtr());
     // Unary case
     LaunchKernel<T>(
         [&](dim3 grid, dim3 block, size_t offset, auto... ptrs) {
@@ -292,13 +292,17 @@ void LaunchForward(Func func, const std::shared_ptr<Tensor> &output,
       dim3 block_dims = ChooseBlockDims(num_elements);
       dim3 grid_dims(std::min(CEIL_DIV(num_elements, block_dims.x),
                               static_cast<size_t>(65535)));
-      BinaryForwardKernelNoBroadcast<<<grid_dims, block_dims, 0, cuda_stream>>>(
-          output_ptr, func, a_ptr, b_ptr, num_elements);
+      WriteOutput(*output, [&](void *ptr) {
+        BinaryForwardKernelNoBroadcast<<<grid_dims, block_dims, 0,
+                                         cuda_stream>>>(
+            static_cast<T *>(ptr), func, a_ptr, b_ptr, num_elements);
+      });
     } else {
       // Broadcast path: pass strides/shapes by value via kernel parameter
       // memory. This avoids the per-call
       // cudaMallocAsync/cudaMemcpyAsync/cudaFreeAsync that previously dominated
       // the host-side jitter floor (especially under LoRA training).
+      T *output_ptr = static_cast<T *>(output->DataPtr());
       BroadcastMeta meta = MakeBroadcastMeta(a_dims, b_dims, out_dims);
 
       LaunchKernel<T>(

@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <initializer_list>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -27,6 +28,7 @@ class FunctionCtx;
 class NoOp;
 class Permute;
 class Slice;
+class Split;
 class Transpose;
 class AccumulateGrad;
 class PreAccumulateGradHook;
@@ -210,7 +212,17 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   std::shared_ptr<Tensor> Min(int64_t dim, bool keep_dim = false);
   std::shared_ptr<Tensor> Max(int64_t dim, bool keep_dim = false);
 
-  std::vector<std::shared_ptr<Tensor>> Split(int split_size, int dim = 0);
+  // Shared views use logical segments, including zero lengths. Only the
+  // fixed-width overload is available in legacy graphs, where it copies.
+  std::vector<std::shared_ptr<Tensor>> Split(int64_t split_size,
+                                             int64_t dim = 0);
+  std::vector<std::shared_ptr<Tensor>> Split(
+      const std::vector<int64_t> &lengths, int64_t dim = 0);
+  std::vector<std::shared_ptr<Tensor>> Split(
+      std::initializer_list<int64_t> lengths, int64_t dim = 0);
+  std::vector<std::shared_ptr<Tensor>> Chunk(int64_t chunks, int64_t dim = 0);
+  // Right-aligned, -1 keeps an existing axis. Repeated addresses are read-only.
+  std::shared_ptr<Tensor> Expand(const std::vector<int64_t> &sizes);
   std::shared_ptr<Tensor> Gather(int dim, const std::shared_ptr<Tensor> &index);
 
   // Enable LayoutOptions::shared_views before building a view graph.
@@ -328,7 +340,10 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   friend class autograd::NoOp;
   friend class autograd::Permute;
   friend class autograd::Slice;
+  friend class autograd::Split;
   friend class autograd::Transpose;
+  void CheckViewInput() const;
+  void CheckReshapeInput(size_t rank) const;
   int64_t NormalizeAxis(int64_t dim) const;
   std::shared_ptr<Tensor> PermuteAlias(const std::vector<int64_t> &order,
                                        bool inverse) const;
@@ -350,6 +365,7 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   bool HasActiveGradBinding() const;
   void Swap(Tensor &other);
   class SingletonAxis;
+  class ExpandView;
   static std::shared_ptr<Tensor> ReshapeLayout(
       const std::shared_ptr<Tensor> &input, std::vector<int64_t> dims,
       bool allow_copy, bool backward);
