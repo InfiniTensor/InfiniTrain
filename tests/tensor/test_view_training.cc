@@ -229,6 +229,52 @@ TEST_P(ViewTrainingTest, ProtectActiveAliasesAndPolicy) {
   EXPECT_THROW(u->Transpose(0, 1), std::logic_error);
 }
 
+TEST_P(ViewTrainingTest, ZeroGradRejectsCrossLeafAliasBeforeClearing) {
+  auto p = Make({1, 2}, {2})->RequiresGrad();
+  auto q = Make({3, 4}, {2})->RequiresGrad();
+  auto dp = Make({5, 6}, {2});
+  p->set_grad(dp);
+  q->set_grad(p->Detach());
+  optimizers::SGD optimizer(NamedParameterList{{"p", p}, {"q", q}}, 0.125f);
+
+  EXPECT_THROW(optimizer.ZeroGrad(false), std::logic_error);
+  ExpectDense(p, {1, 2});
+  ExpectDense(dp, {5, 6});
+  EXPECT_EQ(p->StorageVersion(), 0);
+  EXPECT_EQ(dp->StorageVersion(), 0);
+
+  // Dropping references is safe even for an invalid write target.
+  optimizer.ZeroGrad();
+  EXPECT_FALSE(p->grad());
+  EXPECT_FALSE(q->grad());
+  ExpectDense(p, {1, 2});
+}
+
+TEST_P(ViewTrainingTest, ZeroGradChecksLastWriteBeforeFirstFill) {
+  auto p = Make({1, 2}, {2})->RequiresGrad();
+  auto q = Make({3, 4}, {2})->RequiresGrad();
+  auto dp = Make({5, 6}, {2});
+  auto dq = Make({7, 8}, {2});
+  p->set_grad(dp);
+  auto leaf = Make({9, 10}, {2})->RequiresGrad();
+  q->set_grad(leaf->Mul(dq));
+  optimizers::SGD optimizer(NamedParameterList{{"p", p}, {"q", q}}, 0.125f);
+
+  EXPECT_THROW(optimizer.ZeroGrad(false), std::logic_error);
+  ExpectDense(dp, {5, 6});
+  EXPECT_EQ(dp->StorageVersion(), 0);
+  ExpectDense(q->grad(), {63, 80});
+
+  q->set_grad(dq);
+  optimizer.ZeroGrad(false);
+  EXPECT_EQ(p->grad().get(), dp.get());
+  EXPECT_EQ(q->grad().get(), dq.get());
+  ExpectDense(dp, {0, 0});
+  ExpectDense(dq, {0, 0});
+  EXPECT_EQ(dp->StorageVersion(), 1);
+  EXPECT_EQ(dq->StorageVersion(), 1);
+}
+
 TEST_P(ViewTrainingTest, StepChecksWholeBatchAndDeduplicates) {
   auto p = Make({1, 2}, {2})->RequiresGrad();
   auto q = Make({3, 4}, {2})->RequiresGrad();

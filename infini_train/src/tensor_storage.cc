@@ -505,17 +505,22 @@ TensorAccess Tensor::ReadLayout() const {
 }
 TensorAccess Tensor::BeginWrite() { return TensorAccess(*this, true, true); }
 
+void PlanFill(LayoutPlan &plan, const Tensor &target) {
+  plan.PlanLayout({{target, LayoutRole::kWrite}}, "Fill", nullptr,
+                  /*allow_legacy=*/true);
+  const auto device = target.GetDevice();
+  if (target.Dtype() == DataType::kBOOL ||
+      (device.IsPrivateUse1() && target.Dtype() != DataType::kFLOAT32))
+    plan.Reject("unsupported_dtype");
+  if (device.IsCUDA() && target.NumElements() > INT32_MAX - 255)
+    plan.Reject("kernel_size_limit");
+}
+
 void Tensor::Fill(Scalar value) {
   LayoutPlan plan("Fill");
-  plan.PlanLayout({{*this, LayoutRole::kWrite}}, "Fill", nullptr,
-                  /*allow_legacy=*/true);
-  const auto device = GetDevice();
-  if (dtype_ == DataType::kBOOL ||
-      (device.IsPrivateUse1() && dtype_ != DataType::kFLOAT32))
-    plan.Reject("unsupported_dtype");
-  if (device.IsCUDA() && num_elements_ > INT32_MAX - 255)
-    plan.Reject("kernel_size_limit");
+  PlanFill(plan, *this);
   if (!num_elements_) return;
+  const auto device = GetDevice();
   core::DeviceGuard guard(device);
   // A full overwrite never gathers the old contents.
   auto target = IsContiguous()

@@ -75,6 +75,7 @@ class LayoutPlan {
   int exceptions_;
 };
 
+void PlanFill(LayoutPlan &plan, const Tensor &target);
 void PlanGradientUpdate(LayoutPlan &plan,
                         const std::shared_ptr<Tensor> &gradient,
                         const std::shared_ptr<Tensor> &target);

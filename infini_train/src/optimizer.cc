@@ -43,7 +43,18 @@ Optimizer::Optimizer(const NamedParameterList &named_params,
 }
 
 void Optimizer::ZeroGrad(bool set_to_none) {
-  for (auto param : params_) {
+  if (!set_to_none) {
+    // Reject aliases and unwritable targets before clearing any gradient.
+    LayoutGuard preflight({false, false, nullptr});
+    LayoutPlan::CheckGradientBindings(params_);
+    for (const auto &param : params_) {
+      if (auto grad = param->grad()) {
+        LayoutPlan plan("Fill");
+        PlanFill(plan, *grad);
+      }
+    }
+  }
+  for (const auto &param : params_) {
     param->ZeroGrad(set_to_none);
   }
 }
