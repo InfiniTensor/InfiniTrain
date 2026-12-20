@@ -68,4 +68,22 @@ TEST_P(OptimizerStepTest, SGDMultiParams) {
   optimizer->ZeroGrad();
 }
 
+TEST_P(OptimizerStepTest, SGDMomentumAndWeightDecay) {
+  auto param = std::make_shared<Tensor>(std::vector<int64_t>{2},
+                                        DataType::kFLOAT32, GetDevice());
+  param->set_requires_grad(true);
+  param->Fill(2.0f);
+  param->set_grad(std::make_shared<Tensor>(std::vector<int64_t>{2},
+                                           DataType::kFLOAT32, GetDevice()));
+  param->grad()->Fill(1.0f);
+
+  optimizers::SGD optimizer({param}, 0.1f, 0.9f, 0.01f);
+  optimizer.Step();
+  test::ExpectTensorNear(param, 1.898f, 1e-6f);
+
+  param->grad()->Fill(1.0f);
+  optimizer.Step();
+  test::ExpectTensorNear(param, 1.704302f, 1e-5f);
+}
+
 INFINI_TRAIN_REGISTER_TEST(OptimizerStepTest);

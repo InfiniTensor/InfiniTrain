@@ -68,7 +68,7 @@ class Module : public std::enable_shared_from_this<Module> {
   explicit Module(const std::string &type);
   Module(const Module &) = default;
 
-  virtual ~Module(){};
+  virtual ~Module() {};
 
   const std::string &type() const;
 
@@ -126,6 +126,10 @@ class Module : public std::enable_shared_from_this<Module> {
 
   virtual void To(DataType dtype);
 
+  virtual void Train(bool mode = true);
+  void Eval();
+  bool is_training() const;
+
   void Apply(std::function<void(Module *)> fn);
 
   virtual std::shared_ptr<Module> ReplicateForDataParallel(
@@ -151,6 +155,7 @@ class Module : public std::enable_shared_from_this<Module> {
   std::unordered_map<std::string, std::shared_ptr<Module>> modules_;
   std::unordered_map<std::string, std::shared_ptr<Tensor>> parameters_;
   std::unordered_map<std::string, std::shared_ptr<Tensor>> buffers_;
+  bool training_ = true;
 
   std::vector<ModulePreHook> forward_pre_hooks_;
   std::vector<ModulePostHook> forward_post_hooks_;

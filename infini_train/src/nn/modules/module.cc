@@ -444,6 +444,17 @@ void Module::To(DataType dtype) {
   }
 }
 
+void Module::Train(bool mode) {
+  training_ = mode;
+  for (auto &[_, module] : modules_) {
+    module->Train(mode);
+  }
+}
+
+void Module::Eval() { Train(false); }
+
+bool Module::is_training() const { return training_; }
+
 void Module::Apply(std::function<void(Module *)> fn) {
   for (auto &[_, module] : modules_) {
     module->Apply(fn);
