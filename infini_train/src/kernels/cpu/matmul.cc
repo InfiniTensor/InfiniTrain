@@ -10,8 +10,7 @@
 
 namespace infini_train::kernels::cpu {
 namespace {
-// Preserve the scalar FP32 accumulation order. Batched operands are still
-// compact here, while a single matrix may have a padded row or column.
+// Preserve the scalar FP32 accumulation order.
 void Matmul(const matrix::Product &p, Tensor &output) {
   if (!output.NumElements()) return;
   const auto &l = p.left;
@@ -32,8 +31,8 @@ void Matmul(const matrix::Product &p, Tensor &output) {
         for (int64_t j = 0; j < n; ++j) {
           float acc = 0.0f;
           for (int64_t h = 0; h < k; ++h)
-            acc += a[batch * m * k + i * li + h * lk] *
-                   b[batch * k * n + h * rk + j * rj];
+            acc += a[batch * l.batch_stride + i * li + h * lk] *
+                   b[batch * r.batch_stride + h * rk + j * rj];
           *dst++ = acc;
         }
       }

@@ -31,32 +31,50 @@ int64_t Prefix(const std::vector<int64_t> &dims, size_t end) {
 void Dense(MatrixInput &m) {
   m.transposed = false;
   m.ld = std::max(1, m.cols);
+  // Only a proven contiguous input or a fresh packed copy has this pitch.
+  m.batch_stride = int64_t{m.rows} * m.cols;
   m.row_stride = m.ld;
   m.col_stride = 1;
 }
 
-// BLAS can address a row-major matrix or the transpose of one. Ignore
-// singleton axes, whose strides are unobservable. A Linear prefix can be
-// flattened only if all successive logical rows are equally spaced.
+// Fold the leading axes in logical order. A carry into any outer axis
+// must advance by the same step as an increment of the innermost axis.
+// The stride of a singleton axis is unobservable.
+bool PrefixStride(const Tensor &t, size_t end, int64_t &stride) {
+  int64_t inner = 1;
+  stride = 1;
+  for (size_t i = end; i-- > 0;) {
+    if (t.Dims()[i] == 1) continue;
+    const auto step = t.Strides()[i];
+    if (inner == 1) {
+      stride = step;
+    } else if (step % inner || step / inner != stride) {
+      return false;
+    }
+    inner *= t.Dims()[i];
+  }
+  return true;
+}
+
 const char *Describe(const Tensor &t, bool linear, bool reduction,
                      MatrixInput &m) {
-  const auto &dims = t.Dims();
-  const auto &strides = t.Strides();
-  Dense(m);
-  if (t.IsContiguous()) return nullptr;
-  if (!linear && dims.size() > 2) return "batch_layout_unsupported";
-  int64_t rows = 1;
-  for (size_t i = dims.size() - 1; i-- > 0;) {
-    if (dims[i] == 1) continue;
-    if (rows == 1) {
-      m.row_stride = strides[i];
-    } else if (strides[i] % rows || strides[i] / rows != m.row_stride) {
-      return "nonuniform_row_stride";
-    }
-    rows *= dims[i];
+  if (t.IsContiguous()) {
+    Dense(m);
+    return nullptr;
   }
-  if (m.cols > 1) m.col_stride = strides.back();
-  if (m.rows == 1) m.row_stride = 1;
+  const auto rank = t.Dims().size();
+  if (linear) {
+    if (!PrefixStride(t, rank - 1, m.row_stride))
+      return "nonuniform_row_stride";
+  } else {
+    if (!PrefixStride(t, rank - 2, m.batch_stride))
+      return "nonuniform_batch_stride";
+    // cuBLAS strided batched GEMM requires nonzero offsets. The CPU
+    // loop can reuse the same read-only matrix across all batches.
+    if (!m.batch_stride && t.GetDevice().IsCUDA()) return "zero_batch_stride";
+    m.row_stride = m.rows == 1 ? 1 : t.Strides()[rank - 2];
+  }
+  m.col_stride = m.cols == 1 ? 1 : t.Strides().back();
   // A reduction addresses the two strides independently of BLAS.
   if (reduction) return nullptr;
   if (m.col_stride == 1 && m.row_stride >= m.cols) {

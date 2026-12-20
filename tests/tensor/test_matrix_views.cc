@@ -3,6 +3,7 @@
 
 #include <initializer_list>
 #include <memory>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -170,6 +171,98 @@ class MatrixViewsTest : public test::InfiniTrainTest {
     EXPECT_EQ(events, linear ? 4 : 3);
   }
 
+  Operand Sequence(const Shape &dims) {
+    size_t size = 1;
+    for (auto d : dims) size *= d;
+    Values data(size);
+    std::iota(data.begin(), data.end(), 0.f);
+    auto base = Make(dims, data)->RequiresGrad();
+    return {base, base, data, {}};
+  }
+
+  // Explicit base indices keep the oracle independent of view metadata.
+  struct Index {
+    Shape starts;
+    int row, col;
+    int64_t At(size_t b, int i, int j) const {
+      return starts.at(b) + i * row + j * col;
+    }
+  };
+
+  void CheckBmm(const Operand &a, const Index &left, const Operand &b,
+                const Index &right, int pack = -1, std::string reason = "",
+                bool strided_seed = false) {
+    constexpr int m = 6, k = 3, n = 5;
+    const size_t batches = left.starts.size();
+    ASSERT_EQ(batches, right.starts.size());
+    ASSERT_TRUE(a.view->SharesStorageWith(*a.base));
+    ASSERT_TRUE(b.view->SharesStorageWith(*b.base));
+    auto dims = a.view->Dims();
+    dims.back() = n;
+    Values seed(batches * m * n), out(seed.size()), da(a.data.size()),
+        db(b.data.size());
+    std::iota(seed.begin(), seed.end(), 1.f);
+    for (size_t batch = 0; batch < batches; ++batch) {
+      for (int i = 0; i < m; ++i) {
+        for (int j = 0; j < n; ++j) {
+          const auto y = (batch * m + i) * n + j;
+          for (int p = 0; p < k; ++p) {
+            const auto x = left.At(batch, i, p);
+            const auto w = right.At(batch, p, j);
+            out[y] += a.data.at(x) * b.data.at(w);
+            da.at(x) += seed[y] * b.data.at(w);
+            db.at(w) += seed[y] * a.data.at(x);
+          }
+        }
+      }
+    }
+
+    auto dy = Make(dims, seed);
+    if (strided_seed) {
+      // Pad each batch of the upstream gradient independently of A and B.
+      auto padded = dims;
+      padded[padded.size() - 2] = m + 1;
+      Values data(batches * (m + 1) * n, -99);
+      for (size_t i = 0; i < seed.size(); ++i)
+        data[i + (1 + i / (m * n)) * n] = seed[i];
+      dy = Make(padded, data)->Narrow(dims.size() - 2, 1, m);
+    }
+    auto log = std::make_shared<Feedback>(64);
+    LayoutGuard shared({true, false, log, true});
+    auto y = a.view->Matmul(b.view);
+    ASSERT_EQ(y->Dims(), dims);
+    EXPECT_TRUE(y->IsContiguous());
+    y->Backward(dy);
+    test::ExpectTensorNear(y, out, 0.f);
+    CheckOperand(a, da);
+    CheckOperand(b, db);
+
+    int events = 0;
+    for (const auto &r : log->records) {
+      if (r.op != "Matmul") continue;
+      SCOPED_TRACE(r.kernel);
+      ++events;
+      const bool gather =
+          pack >= 0 &&
+          (!r.backward || r.kernel == (pack == 0 ? "MatmulBackwardOther"
+                                                 : "MatmulBackwardInput"));
+      if (gather) {
+        EXPECT_EQ(r.path, LayoutPath::kMaterialize);
+        EXPECT_EQ(r.reason, reason);
+        ASSERT_EQ(r.copies.size(), 1);
+        EXPECT_EQ(r.copies.front().argument, r.backward ? 0 : pack);
+        EXPECT_EQ(r.copies.front().kind, CopyKind::kGather);
+        EXPECT_EQ(r.copies.front().bytes,
+                  batches * (pack == 0 ? m * k : k * n) * sizeof(float));
+      } else {
+        EXPECT_EQ(r.path, LayoutPath::kDirect);
+        EXPECT_TRUE(r.copies.empty());
+      }
+    }
+    EXPECT_EQ(events, 3);
+    EXPECT_EQ(log->dropped, 0);
+  }
+
   void Exercise(bool linear) {
     Check(linear, kDense, kDense);
     Check(linear, kTransposed, kDense);
@@ -183,6 +276,62 @@ class MatrixViewsTest : public test::InfiniTrainTest {
 };
 
 TEST_P(MatrixViewsTest, Matmul) { Exercise(false); }
+
+TEST_P(MatrixViewsTest, BmmOffsetAndBatchStride) {
+  LayoutGuard shared({true, false, nullptr, true});
+  auto a = Sequence({2, 4, 6});
+  auto b = Sequence({2, 3, 5});
+  a.view = a.base->Narrow(1, 1, 3)->Transpose(1, 2);
+  ASSERT_EQ(a.view->Dims(), (Shape{2, 6, 3}));
+  ASSERT_EQ(a.view->Strides(), (Shape{24, 1, 6}));
+  ASSERT_EQ(a.view->StorageOffset(), 6);
+  // A batch step of 18 would read index 24 instead of 30, producing
+  // 1860 instead of 2220 at [1,0,0] while leaving batch zero unchanged.
+  CheckBmm(a, {{6, 30}, 1, 6}, b, {{0, 15}, 5, 1});
+}
+
+TEST_P(MatrixViewsTest, BmmInterleavedAndPadded) {
+  LayoutGuard shared({true, false, nullptr, true});
+  for (bool single : {false, true}) {
+    auto a = Sequence({6, 2, 3});
+    a.view = a.base->Transpose(0, 1);
+    auto b = Sequence({4, 5, 4});
+    b.view = b.base->Slice(0, 1, 4, 2)->Narrow(2, 1, 3)->Transpose(1, 2);
+    if (single) {
+      a.view = a.view->Narrow(0, 1, 1);
+      b.view = b.view->Narrow(0, 0, 1);
+      CheckBmm(a, {{3}, 6, 1}, b, {{21}, 1, 4});
+    } else {
+      CheckBmm(a, {{0, 3}, 6, 1}, b, {{21, 61}, 1, 4}, -1, "", true);
+    }
+  }
+}
+
+TEST_P(MatrixViewsTest, BmmFlattenedBatchPrefix) {
+  LayoutGuard shared({true, false, nullptr, true});
+  auto a = Sequence({2, 1, 2, 7, 3});
+  a.view = a.base->Narrow(3, 1, 6);
+  auto b = Sequence({2, 1, 3, 3, 5});
+  b.view = b.base->Narrow(2, 0, 2);
+  CheckBmm(a, {{3, 24, 45, 66}, 3, 1}, b, {{0, 15, 45, 60}, 5, 1}, 1,
+           "nonuniform_batch_stride");
+}
+
+TEST_P(MatrixViewsTest, BmmBroadcastAndInnerGaps) {
+  LayoutGuard shared({true, false, nullptr, true});
+  auto a = Sequence({1, 6, 3});
+  a.view = a.base->Expand({2, 6, 3});
+  auto b = Sequence({2, 3, 5});
+  CheckBmm(a, {{0, 0}, 3, 1}, b, {{0, 15}, 5, 1}, IsAccelerator() ? 0 : -1,
+           "zero_batch_stride");
+  auto x = Sequence({2, 6, 6});
+  x.view = x.base->Slice(2, 0, 6, 2);
+  auto w = Sequence({2, 3, 7});
+  w.view = w.base->Narrow(2, 1, 5);
+  CheckBmm(x, {{0, 36}, 6, 2}, w, {{1, 22}, 7, 1}, 0,
+           "unsupported_matrix_strides");
+  EXPECT_THROW(a.base->Matmul(b.base), std::logic_error);
+}
 
 TEST_P(MatrixViewsTest, LinearWithStridedBias) { Exercise(true); }
 

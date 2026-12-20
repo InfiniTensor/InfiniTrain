@@ -30,6 +30,8 @@ struct MatrixInput {
   int cols = 0;
   int ld = 0;
   bool transposed = false;
+  // All strides are in elements, relative to the logical start.
+  int64_t batch_stride = 0;
   int64_t row_stride = 0;
   int64_t col_stride = 0;
   const void *data = nullptr;
