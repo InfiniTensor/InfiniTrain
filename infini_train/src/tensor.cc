@@ -251,55 +251,25 @@ std::shared_ptr<Tensor> Tensor::View(const std::vector<int64_t> &dims) {
   return std::make_shared<autograd::NoOp>(dims)->Apply({shared_from_this()})[0];
 }
 
+std::shared_ptr<Tensor> Tensor::Reshape(const std::vector<int64_t> &dims) {
+  return std::make_shared<autograd::NoOp>(dims, /*allow_copy=*/true)
+      ->Apply({shared_from_this()})[0];
+}
+
 std::shared_ptr<Tensor> Tensor::Flatten(int64_t start, int64_t end) {
-  auto ndim = dims_.size();
-  auto start_dim = start >= 0 ? start : start + ndim;
-  auto end_dim = end >= 0 ? end : end + ndim;
-  CHECK(start_dim >= 0 && end_dim >= start_dim && end_dim <= ndim);
-
-  std::vector<int64_t> new_shape;
-  int64_t flatten_size = 1;
-  for (int64_t i = 0; i < ndim; ++i) {
-    if (i < start_dim || i > end_dim) {
-      new_shape.push_back(dims_[i]);
-    } else {
-      flatten_size *= dims_[i];
-      if (i == end_dim) {
-        new_shape.push_back(flatten_size);
-      }
-    }
+  if (dims_.empty()) {
+    if (start < -1 || start > 0 || end < -1 || end > 0)
+      throw std::out_of_range("scalar Flatten axis out of range");
+    return Reshape({1});
   }
-
-  return Contiguous()->View(new_shape);
-}
-
-std::shared_ptr<Tensor> Tensor::Squeeze(int64_t dim) {
-  std::vector<int64_t> new_shape = dims_;
-  if (dim < 0) {
-    dim += new_shape.size();
-  }
-  CHECK_GE(dim, 0);
-  CHECK_LT(dim, new_shape.size());
-  CHECK_EQ(new_shape[dim], 1)
-      << "Cannot squeeze dim " << dim << " because size (" << new_shape[dim]
-      << ") != 1.";
-
-  new_shape.erase(new_shape.begin() + dim);
-
-  return Contiguous()->View(new_shape);
-}
-
-std::shared_ptr<Tensor> Tensor::Unsqueeze(int64_t dim) {
-  if (dim < 0) {
-    dim += dims_.size() + 1;
-  }
-  CHECK_GE(dim, 0);
-  CHECK_LE(dim, dims_.size());
-
-  std::vector<int64_t> new_shape = dims_;
-  new_shape.insert(new_shape.begin() + dim, 1);
-
-  return Contiguous()->View(new_shape);
+  start = NormalizeAxis(start);
+  end = NormalizeAxis(end);
+  if (end < start) throw std::invalid_argument("reversed Flatten interval");
+  // InitLayout checked the product of all nonzero dimensions.
+  auto shape = dims_;
+  for (auto i = start + 1; i <= end; ++i) shape[start] *= shape[i];
+  shape.erase(shape.begin() + start + 1, shape.begin() + end + 1);
+  return Reshape(shape);
 }
 
 std::shared_ptr<Tensor> Tensor::Slice(const std::vector<int64_t> &starts,

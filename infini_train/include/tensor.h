@@ -24,6 +24,7 @@ class Event;
 namespace autograd {
 class Function;
 class FunctionCtx;
+class NoOp;
 class Permute;
 class Slice;
 class Transpose;
@@ -227,6 +228,7 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   std::shared_ptr<Tensor> RepeatInterleave(int64_t repeat, int64_t dim);
 
   std::shared_ptr<Tensor> View(const std::vector<int64_t> &dims);
+  std::shared_ptr<Tensor> Reshape(const std::vector<int64_t> &dims);
   std::shared_ptr<Tensor> Contiguous();
   std::shared_ptr<Tensor> contiguous();
   bool is_contiguous() const;
@@ -323,6 +325,7 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   friend class LayoutDispatchTest;
   friend class autograd::FunctionCtx;
   friend class autograd::Function;
+  friend class autograd::NoOp;
   friend class autograd::Permute;
   friend class autograd::Slice;
   friend class autograd::Transpose;
@@ -346,8 +349,13 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   void CheckRebind() const;
   bool HasActiveGradBinding() const;
   void Swap(Tensor &other);
+  class SingletonAxis;
+  static std::shared_ptr<Tensor> ReshapeLayout(
+      const std::shared_ptr<Tensor> &input, std::vector<int64_t> dims,
+      bool allow_copy, bool backward);
   class ContiguousCopy;
-  std::shared_ptr<Tensor> CopyLogical(bool backward) const;
+  std::shared_ptr<Tensor> CopyLogical(bool backward,
+                                      const char *op = "Contiguous") const;
   void CopyData(const Tensor &src, bool initializing, LayoutPlan &plan);
   void Transfer(const Tensor &src, bool initializing, LayoutPlan &plan,
                 size_t argument, CopyKind kind);

@@ -276,10 +276,12 @@ bool LayoutPlan::PlanCopy(const Tensor &src, const Tensor &dst,
   check(src, "LayoutGather");
   check(dst, "LayoutScatter");
   if (!src.IsContiguous() || !dst.IsContiguous()) {
+    const std::string_view op(op_);
     Select(LayoutPath::kMaterialize,
            !src.IsContiguous() ? "LayoutGather" : "LayoutScatter",
-           std::string_view(op_) == "Contiguous" ? "explicit_request"
-                                                 : "layout_unsupported");
+           op == "Contiguous" ? "explicit_request"
+           : op == "Reshape"  ? "incompatible_strides"
+                              : "layout_unsupported");
   } else if (src.SharesStorageWith(dst) &&
              static_cast<size_t>(
                  std::abs(src.StorageOffset() - dst.StorageOffset())) <

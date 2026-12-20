@@ -8,6 +8,7 @@
 #include <new>
 #include <optional>
 #include <stdexcept>
+#include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -22,6 +23,7 @@
 #include "infini_train/include/layout_dispatch.h"
 #include "infini_train/include/scalar.h"
 #include "infini_train/include/tensor.h"
+#include "infini_train/include/utils/string_utils.h"
 
 #include "infini_train/src/layout_dispatch.h"
 
@@ -332,7 +334,170 @@ void CheckViewInput(const Tensor &input) {
     throw std::invalid_argument(
         "shared views require CPU or supported CUDA FP32 layouts");
 }
+
+void CheckReshapeInput(const Tensor &input, size_t rank) {
+  if (input.IsContiguous()) return;
+  CheckViewInput(input);
+  if (input.GetDevice().IsCUDA() && rank > kMaxCudaLayoutRank)
+    throw std::invalid_argument("unsupported CUDA reshape rank");
+}
+
+void InferShape(std::vector<int64_t> &dims, int64_t elements, const char *op) {
+  const auto invalid = [&](const char *reason) {
+    return std::invalid_argument(
+        std::string(op) + " " + utils::DimsToString(dims) + " for " +
+        std::to_string(elements) + " elements: " + reason);
+  };
+  auto inferred = dims.end();
+  int64_t known = 1;
+  for (auto it = dims.begin(); it != dims.end(); ++it) {
+    if (*it == -1) {
+      if (inferred != dims.end())
+        throw invalid("only one dimension can be inferred");
+      inferred = it;
+    } else {
+      if (*it < 0) throw invalid("invalid negative dimension");
+      known = CheckedProduct(known, *it);
+    }
+  }
+  if (inferred == dims.end() || (!known && elements)) {
+    if (known != elements) throw invalid("element count mismatch");
+    return;
+  }
+  if (!known) throw invalid("ambiguous inferred dimension with zero product");
+  if (elements % known) throw invalid("element count is not divisible");
+  *inferred = elements / known;
+}
+
+// Match each maximal constant-step run of source coordinates to whole
+// target axes. A target axis spanning two runs would need two strides.
+std::optional<std::vector<int64_t>> ViewStrides(
+    const Tensor &input, const std::vector<int64_t> &dims) {
+  const auto &sizes = input.Dims();
+  const auto &strides = input.Strides();
+  std::vector<int64_t> result(dims.size());
+  size_t dst = dims.size();
+  for (size_t src = sizes.size(); src > 0;) {
+    --src;
+    if (sizes[src] == 1) continue;
+    const auto step = strides[src];
+    auto count = sizes[src];
+    while (src > 0) {
+      if (sizes[src - 1] != 1 &&
+          strides[src - 1] != CheckedProduct(count, step))
+        break;
+      --src;
+      count = CheckedProduct(count, sizes[src]);
+    }
+
+    int64_t matched = 1;
+    while (matched < count) {
+      if (!dst) return std::nullopt;
+      --dst;
+      if (dims[dst] == 1) continue;
+      result[dst] = CheckedProduct(matched, step);
+      matched = CheckedProduct(matched, dims[dst]);
+    }
+    if (matched != count) return std::nullopt;
+  }
+
+  // A singleton has no observable step. Use the stride of inserting
+  // that axis with Unsqueeze, including between distinct source runs.
+  for (size_t i = dims.size(); i-- > 0;) {
+    if (dims[i] == 1) {
+      result[i] =
+          i + 1 == dims.size() ? 1 : CheckedProduct(result[i + 1], dims[i + 1]);
+    }
+  }
+  return result;
+}
 }  // namespace
+
+std::shared_ptr<Tensor> Tensor::ReshapeLayout(
+    const std::shared_ptr<Tensor> &input, std::vector<int64_t> dims,
+    bool allow_copy, bool backward) {
+  InferShape(dims, input->NumElements(), allow_copy ? "Reshape" : "View");
+  CheckReshapeInput(*input, dims.size());
+  if (dims == input->Dims()) return input->Detach();
+
+  const auto device = input->GetDevice();
+  if (!input->IsContiguous()) {
+    if (auto strides = ViewStrides(*input, dims))
+      return input->MakeAlias(dims, *strides, input->StorageOffset());
+    if (!allow_copy)
+      throw std::invalid_argument(
+          "View " + utils::DimsToString(dims) + " is incompatible with shape " +
+          utils::DimsToString(input->Dims()) + " and strides " +
+          utils::DimsToString(input->Strides()) +
+          ". Use Reshape to allow copying.");
+    auto packed = input->CopyLogical(backward, "Reshape");
+    return std::make_shared<Tensor>(*packed, 0, dims);
+  }
+
+  // Dense windows already start at the correct offset. The byte-window
+  // kernels also supply canonical strides for a changed empty shape.
+  auto &dispatcher = Dispatcher::Instance();
+  if (backward)
+    return dispatcher.Call<std::shared_ptr<Tensor>>(
+        {device.type(), "NoOpBackward"}, dims, input);
+  return dispatcher.Call<std::shared_ptr<Tensor>>(
+      {device.type(), "NoOpForward"}, input, dims);
+}
+
+class Tensor::SingletonAxis final : public autograd::Function {
+ public:
+  SingletonAxis(int64_t dim, bool insert)
+      : Function(insert ? "Unsqueeze" : "Squeeze", StrideSupport::kSharedViews),
+        dim_(dim),
+        insert_(insert) {}
+
+  std::vector<std::shared_ptr<Tensor>> Forward(
+      const std::vector<std::shared_ptr<Tensor>> &inputs) override {
+    const auto &input = inputs.front();
+    input_dims_ = input->Dims();
+    auto dims = input_dims_;
+    auto strides = input->Strides();
+    if (insert_) {
+      const auto rank = static_cast<int64_t>(dims.size()) + 1;
+      if (dim_ < -rank || dim_ >= rank)
+        throw std::out_of_range("Unsqueeze axis out of range");
+      const auto axis = dim_ < 0 ? dim_ + rank : dim_;
+      const auto stride =
+          axis == rank - 1 ? 1 : CheckedProduct(strides[axis], dims[axis]);
+      dims.insert(dims.begin() + axis, 1);
+      strides.insert(strides.begin() + axis, stride);
+    } else {
+      const auto axis = input->NormalizeAxis(dim_);
+      if (dims[axis] != 1)
+        throw std::invalid_argument("Squeeze requires a singleton dimension");
+      dims.erase(dims.begin() + axis);
+      strides.erase(strides.begin() + axis);
+    }
+    CheckReshapeInput(*input, dims.size());
+    return {input->MakeAlias(dims, strides, input->StorageOffset())};
+  }
+
+  std::vector<std::shared_ptr<Tensor>> Backward(
+      const std::vector<std::shared_ptr<Tensor>> &outputs) override {
+    return {ReshapeLayout(outputs.front(), input_dims_, /*allow_copy=*/true,
+                          /*backward=*/true)};
+  }
+
+ private:
+  const int64_t dim_;
+  const bool insert_;
+  std::vector<int64_t> input_dims_;
+};
+
+std::shared_ptr<Tensor> Tensor::Squeeze(int64_t dim) {
+  return std::make_shared<SingletonAxis>(dim, /*insert=*/false)
+      ->Apply({shared_from_this()})[0];
+}
+
+std::shared_ptr<Tensor> Tensor::Unsqueeze(int64_t dim) {
+  return std::make_shared<SingletonAxis>(dim, /*insert=*/true)
+      ->Apply({shared_from_this()})[0];
+}
 
 // Slice has checked the logical intervals and normalized their endpoints.
 std::shared_ptr<Tensor> Tensor::SliceAlias(
@@ -773,9 +938,10 @@ class Tensor::ContiguousCopy final : public autograd::Function {
   }
 };
 
-std::shared_ptr<Tensor> Tensor::CopyLogical(bool backward) const {
+std::shared_ptr<Tensor> Tensor::CopyLogical(bool backward,
+                                            const char *op) const {
   auto result = std::make_shared<Tensor>(dims_, dtype_, GetDevice());
-  LayoutPlan plan("Contiguous", backward);
+  LayoutPlan plan(op, backward);
   result->CopyData(*this, true, plan);
   result->sequence_parallel_ = sequence_parallel_;
   result->is_expert_parallel_ = is_expert_parallel_;
