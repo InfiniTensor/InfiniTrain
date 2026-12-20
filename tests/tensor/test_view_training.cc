@@ -140,7 +140,9 @@ TEST_P(ViewTrainingTest, RejectUnknownReadAndActiveWrites) {
   EXPECT_THROW(v->DataPtr(), std::logic_error);
   ExpectDense(v->Mul(2.0f), {6, 12, 8, 14, 10, 16});
   ExpectDense(v->Matmul(Make({1, 2}, {2, 1})), {15, 18, 21});
-  EXPECT_THROW(v->Mean(0), std::logic_error);
+  ExpectDense(v->Mean(0), {4, 7});
+  EXPECT_THROW(v->Min(0), std::logic_error);
+  EXPECT_THROW(v->Max(0), std::logic_error);
   EXPECT_THROW(v->Fill(99.0f), std::logic_error);
   EXPECT_EQ(p->StorageVersion(), version);
   ExpectDense(p, {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11});

@@ -23,9 +23,24 @@ std::vector<std::shared_ptr<Tensor>> Mean::Forward(
   CHECK_EQ(input_tensors.size(), 1);
   const auto &input = input_tensors[0];
 
-  auto device = input->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "MeanForward"}, input, dim_, keep_dim_)};
+  LayoutPlan plan("Mean");
+  plan.PlanLayout({{*input, LayoutRole::kRead}}, "MeanForward");
+  const auto rank = static_cast<int64_t>(input->Dims().size());
+  if (dim_ < -rank || dim_ >= rank || !input->NumElements() ||
+      input->NumElements() > INT32_MAX)
+    plan.Reject("unsupported_reduction_shape");
+  if ((input->GetDevice().IsCPU() || layout_options_.shared_views) &&
+      input->Dtype() != DataType::kFLOAT32)
+    plan.Reject("unsupported_dtype");
+  auto dense = plan.PrepareRead(input, 0);
+  LayoutRead read(*dense);
+  using Ptr = std::shared_ptr<Tensor>;
+  auto result =
+      Dispatcher::Instance()
+          .GetKernel({input->GetDevice().type(), plan.Kernel()})
+          .Call<Ptr, const Ptr &, int64_t, bool>(dense, dim_, keep_dim_);
+  plan.Output(*result);
+  return {result};
 }
 
 void Mean::SetupContext(
@@ -40,9 +55,27 @@ std::vector<std::shared_ptr<Tensor>> Mean::Backward(
   CHECK_EQ(grad_outputs.size(), 1);
   const auto &grad_output = grad_outputs[0];
 
-  auto device = grad_output->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "MeanBackward"}, grad_output, input_dims_, dim_, keep_dim_)};
+  LayoutPlan plan("Mean", true);
+  plan.PlanLayout({{*grad_output, LayoutRole::kRead}}, "MeanBackward");
+  auto shape = input_dims_;
+  const auto rank = static_cast<int64_t>(shape.size());
+  if (dim_ < -rank || dim_ >= rank) plan.Reject("invalid_axis");
+  const auto axis = dim_ < 0 ? dim_ + rank : dim_;
+  if (keep_dim_)
+    shape[axis] = 1;
+  else
+    shape.erase(shape.begin() + axis);
+  if (grad_output->Dims() != shape) plan.Reject("gradient_shape_mismatch");
+  auto dense = plan.PrepareRead(grad_output, 0);
+  LayoutRead read(*dense);
+  using Ptr = std::shared_ptr<Tensor>;
+  auto result =
+      Dispatcher::Instance()
+          .GetKernel({dense->GetDevice().type(), plan.Kernel()})
+          .Call<Ptr, const Ptr &, const std::vector<int64_t> &, int64_t, bool>(
+              dense, input_dims_, dim_, keep_dim_);
+  plan.Output(*result);
+  return {result};
 }
 
 std::vector<std::shared_ptr<Tensor>> Sum::Forward(

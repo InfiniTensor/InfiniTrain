@@ -376,7 +376,10 @@ void Function::RunBackward(const std::shared_ptr<Tensor> &seed,
       } else if (node->grad_outputs_.empty()) {
         throw std::logic_error("graph already consumed");
       } else if (layout_options_.shared_views &&
-                 node->grad_outputs_.size() > 1 &&
+                 // Apply already counted non-differentiable outputs
+                 // (e.g. LayerNorm mean and rstd) as reached.
+                 node->grad_outputs_.size() >
+                     1u + node->grad_outputs_reached_ &&
                  !dynamic_cast<Split *>(node.get())) {
         throw std::logic_error(
             "function does not support missing output gradients");
