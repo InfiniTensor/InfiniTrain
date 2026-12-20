@@ -18,7 +18,10 @@ AccumulateGrad::AccumulateGrad(std::shared_ptr<Tensor> tensor,
                                float learning_rate)
     : Function("AccumulateGrad", StrideSupport::kAlways),
       tensor_(tensor),
-      learning_rate_(learning_rate) {}
+      learning_rate_(learning_rate) {
+  // A leaf can have live graph edges even when no op saves its value.
+  if (tensor_->identity_aliases_) alias_binding_ = tensor_->PinBinding();
+}
 
 std::vector<std::shared_ptr<Tensor>> AccumulateGrad::Forward(
     const std::vector<std::shared_ptr<Tensor>> &) {

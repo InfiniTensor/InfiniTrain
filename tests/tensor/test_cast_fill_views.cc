@@ -1,5 +1,6 @@
 #include <stdint.h>
 
+#include <bit>
 #include <cmath>
 #include <initializer_list>
 #include <memory>
@@ -10,10 +11,13 @@
 
 #include "gtest/gtest.h"
 
+#include "infini_train/include/autograd/function.h"
+#include "infini_train/include/autograd/grad_mode.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/layout_dispatch.h"
 #include "infini_train/include/tensor.h"
+#include "infini_train/include/utils/checkpoint.h"
 
 #include "tests/common/test_utils.h"
 
@@ -444,6 +448,253 @@ TEST_P(CastFillViewsTest, ContiguousOffsetFastPathAndSavedConflict) {
     EXPECT_THROW(loss->Backward(), std::logic_error);
     EXPECT_FALSE(p->grad());
   }
+}
+
+TEST_P(CastFillViewsTest, InverseReshapeAccumulatesBothLeaves) {
+  for (bool legacy : {false, true}) {
+    LayoutGuard guard({true, legacy, nullptr, true});
+    auto check = [&](DataType type, const Shape &shape) {
+      auto x = Make(Values(6, 1), shape)->Cast(type)->RequiresGrad();
+      auto r = Make(Values(6, 7), {3, 2})->RequiresGrad();
+      auto pad = Make(Values(12, 0), {3, 4});
+      pad->Fill(11);
+      auto bound = pad->Slice(1, 1, 4, 2);
+      r->set_grad(bound);
+      const auto version = pad->StorageVersion();
+      auto seed = Make({1, 3, -4, 2, 0.25f, 7}, {3, 2});
+      auto y =
+          x->View({2, 3})->Transpose(0, 1)->Cast(DataType::kFLOAT32)->Add(r);
+      EXPECT_NO_THROW(y->Backward(seed));
+      EXPECT_EQ(r->grad().get(), bound.get());
+      Check(r->grad(), {12, 14, 7, 13, 11.25f, 18});
+      Check(pad, {11, 12, 11, 14, 11, 7, 11, 13, 11, 11.25f, 11, 18});
+      EXPECT_EQ(pad->StorageVersion(), version + 1);
+      Check(seed, {1, 3, -4, 2, 0.25f, 7});
+      ASSERT_TRUE(x->grad());
+      EXPECT_EQ(x->grad()->Dims(), shape);
+      EXPECT_EQ(x->grad()->Dtype(), type);
+      Check(x->grad(), {1, -4, 0.25f, 3, 2, 7});
+    };
+    for (auto type :
+         {DataType::kBFLOAT16, DataType::kFLOAT16, DataType::kFLOAT64})
+      check(type, {6});
+    // Only the compact result exceeds the CUDA strided rank limit.
+    check(DataType::kFLOAT32, {1, 1, 1, 1, 1, 1, 1, 1, 6});
+  }
+}
+
+TEST_P(CastFillViewsTest, IdentityToPreservesActiveWriteProtection) {
+  for (bool legacy : {false, true}) {
+    LayoutGuard views({true, legacy, nullptr, true});
+    for (bool by_device : {false, true}) {
+      auto p = Make(Sequence(), {4, 6})->RequiresGrad();
+      auto y = p->Narrow(0, 1, 2);
+      auto alias = by_device ? y->To(GetDevice()) : y->To(y->Dtype());
+      ASSERT_TRUE(alias.requires_grad());
+      ASSERT_TRUE(alias.SharesStorageWith(*p));
+      auto src = Make(Values(12, -1), {2, 6});
+      Tensor from_leaf;
+      {
+        autograd::NoGradGuard no_grad;
+        from_leaf = p->To(GetDevice());
+      }
+      auto log = std::make_shared<Feedback>(4);
+      {
+        LayoutGuard guard({true, legacy, log, true});
+        EXPECT_THROW(from_leaf.Fill(0), std::logic_error);
+        EXPECT_THROW(alias.Fill(-91), std::logic_error);
+        EXPECT_THROW(alias.CastFrom(*src), std::logic_error);
+        EXPECT_THROW(alias.To(GetDevice()).CopyFrom(*src), std::logic_error);
+      }
+      Check(p, Sequence());
+      EXPECT_EQ(p->StorageVersion(), 0);
+      ASSERT_EQ(log->records.size(), 4);
+      for (const auto &r : log->records) {
+        EXPECT_EQ(r.path, LayoutPath::kReject);
+        EXPECT_EQ(r.reason, "active_autograd_write");
+        EXPECT_TRUE(r.kernel.empty());
+        EXPECT_TRUE(r.copies.empty());
+      }
+      alias.Detach()->Fill(-1);
+      auto expected = Sequence();
+      for (int i = 6; i < 18; ++i) expected[i] = -1;
+      Check(p, expected);
+      EXPECT_EQ(p->StorageVersion(), 1);
+    }
+  }
+}
+
+TEST_P(CastFillViewsTest, BackwardIgnoresUnusedFloatingBranch) {
+  for (bool legacy : {false, true}) {
+    LayoutGuard guard({true, legacy, nullptr, false});
+    for (bool keep : {false, true}) {
+      auto x = Make({1, 2, 3, 4}, {4})->RequiresGrad();
+      auto first = x->Cast(DataType::kFLOAT64);
+      auto second = x->Cast(DataType::kFLOAT16);
+      if (!keep) second.reset();
+      auto seed = Make({1, 3, -4, 2}, {4});
+      first->Backward(seed->Cast(DataType::kFLOAT64));
+      Check(x->grad(), {1, 3, -4, 2});
+      if (keep) {
+        second->Backward(seed->Cast(DataType::kFLOAT16));
+        Check(x->grad(), {2, 6, -8, 4});
+      }
+      Check(seed, {1, 3, -4, 2});
+    }
+    auto leaf = Make({1, 2, 3, 4}, {4})->RequiresGrad();
+    auto intermediate = leaf->Mul(2.f);
+    auto used = intermediate->Cast(DataType::kFLOAT64);
+    auto unused = intermediate->Cast(DataType::kFLOAT16);
+    used->Backward(Make({1, 3, -4, 2}, {4})->Cast(DataType::kFLOAT64));
+    Check(leaf->grad(), {2, 6, -8, 4});
+    EXPECT_FALSE(unused->grad());
+  }
+}
+
+TEST_P(CastFillViewsTest, SingletonStrideDoesNotInvalidateSavedValues) {
+  for (bool legacy : {false, true}) {
+    LayoutGuard guard({true, legacy, nullptr, true});
+    auto p = Make(Sequence(), {3, 8})->RequiresGrad();
+    auto loss = p->Mul(p)->Sum(1)->Sum(0);
+    auto a = p->Detach()->Slice({1, 1}, {2, 8}, {1, 2});
+    auto b = p->Detach()->Slice({1, 1}, {2, 8}, {2, 2});
+    ASSERT_EQ(a->Strides(), (Shape{8, 2}));
+    ASSERT_EQ(b->Strides(), (Shape{16, 2}));
+    auto log = std::make_shared<Feedback>(2);
+    {
+      LayoutGuard events({true, legacy, log, true});
+      b->CastFrom(*a);
+      a->CopyFrom(*b);
+    }
+    Check(p, Sequence());
+    EXPECT_EQ(p->StorageVersion(), 0);
+    ASSERT_EQ(log->records.size(), 2);
+    for (const auto &r : log->records) {
+      EXPECT_EQ(r.reason, "no_op");
+      EXPECT_TRUE(r.copies.empty());
+      EXPECT_TRUE(r.kernel.empty());
+    }
+    EXPECT_NO_THROW(loss->Backward());
+    auto expected = Sequence();
+    for (auto &v : expected) v *= 2;
+    Check(p->grad(), expected);
+  }
+}
+
+TEST_P(CastFillViewsTest, BFloat16PreservesNonFiniteValues) {
+  Values data;
+  for (uint32_t bits : {0x7fffffffu, 0xffffffffu, 0x7f800001u, 0xff800001u,
+                        0x7fc00000u, 0xffc00000u, 0x7f800000u, 0xff800000u}) {
+    data.push_back(3);
+    data.push_back(std::bit_cast<float>(bits));
+  }
+  for (bool legacy : {false, true}) {
+    LayoutGuard guard({true, legacy, nullptr, true});
+    auto src = Make(data, {16})->Slice(0, 1, 16, 2);
+    auto out = Make(Values(16, 0), {16})
+                   ->Cast(DataType::kBFLOAT16)
+                   ->Slice(0, 1, 16, 2);
+    out->CastFrom(*src);
+    auto leaf =
+        Make(Values(8, 1), {8})->Cast(DataType::kBFLOAT16)->RequiresGrad();
+    leaf->Cast(DataType::kFLOAT32)->Backward(src);
+    ASSERT_TRUE(leaf->grad());
+    for (auto t : {src->Cast(DataType::kBFLOAT16), out, leaf->grad()}) {
+      ASSERT_EQ(t->Dtype(), DataType::kBFLOAT16);
+      auto host = t->Detach()->Contiguous()->To(Device());
+      ASSERT_EQ(host.NumElements(), 8);
+      const auto *bits = static_cast<const uint16_t *>(host.DataPtr());
+      for (int i = 0; i < 6; ++i) {
+        EXPECT_EQ(bits[i] & 0x7f80, 0x7f80);
+        EXPECT_NE(bits[i] & 0x007f, 0);
+      }
+      EXPECT_EQ(bits[6], 0x7f80);
+      EXPECT_EQ(bits[7], 0xff80);
+    }
+  }
+}
+
+TEST_P(CastFillViewsTest, IdentityToFollowsLaterGraphBindings) {
+  for (bool shared : {false, true}) {
+    LayoutGuard guard({true, false, nullptr, shared});
+    auto p = Make({1, 2, 3, 4}, {4})->RequiresGrad();
+    auto alias = std::make_shared<Tensor>(p->To(GetDevice()).To(p->Dtype()));
+    alias->Fill(2);
+    auto version = p->StorageVersion();
+    auto loss = p->Mul(p)->Sum(0);
+    EXPECT_THROW(alias->Fill(-1), std::logic_error);
+    EXPECT_EQ(p->StorageVersion(), version);
+    Check(p, {2, 2, 2, 2});
+    EXPECT_NO_THROW(loss->Backward());
+    Check(p->grad(), {4, 4, 4, 4});
+    auto cast = alias->Cast(DataType::kFLOAT64);
+    EXPECT_THROW(p->Fill(0), std::logic_error);
+    cast->Backward(Make(Values(4, 1), {4})->Cast(DataType::kFLOAT64));
+    Check(alias->grad(), Values(4, 1));
+    EXPECT_EQ(p->StorageVersion(), version);
+    alias->Fill(3);
+    Check(p, Values(4, 3));
+  }
+}
+
+TEST_P(CastFillViewsTest, DefaultSplitWaitsForBothBackwardRoots) {
+  for (bool legacy : {false, true}) {
+    LayoutGuard guard({true, legacy, nullptr, false});
+    auto x = Make({1, 2, 3, 4}, {4})->RequiresGrad();
+    auto parts = x->Split(2);
+    auto a = parts[0]->Cast(DataType::kFLOAT64);
+    auto b = parts[1]->Cast(DataType::kFLOAT16);
+    a->Backward(Make({17, 18}, {2})->Cast(a->Dtype()));
+    EXPECT_FALSE(x->grad());
+    b->Backward(Make({21, 22}, {2})->Cast(b->Dtype()));
+    Check(x->grad(), {17, 18, 21, 22});
+  }
+}
+
+TEST_P(CastFillViewsTest, ReentrantBackwardKeepsOuterContributions) {
+  for (bool shared : {false, true}) {
+    LayoutGuard guard({true, false, nullptr, shared});
+    auto p = Make({2, 3}, {2})->RequiresGrad();
+    auto x = Make({10, 11}, {2})->RequiresGrad();
+    auto inner = utils::checkpoint::Checkpoint(
+                     [p](const std::vector<Ptr> &inputs) {
+                       return std::vector<Ptr>{inputs.front()->Mul(p)};
+                     },
+                     {x}, /*use_reentrant=*/true)
+                     .front();
+    p->Mul(3.f)->Add(inner)->Add(p->Mul(5.f))->Backward(Make({1, 2}, {2}));
+    Check(p->grad(), {18, 38});
+    Check(x->grad(), {2, 6});
+  }
+}
+
+TEST_P(CastFillViewsTest, RejectedBackwardLeavesNoPendingEdges) {
+  Ptr strided;
+  {
+    LayoutGuard views({true, false, nullptr, true});
+    strided = Make({1, 2, 3, 4}, {2, 2})->Transpose(0, 1);
+  }
+  LayoutGuard guard({true, false, nullptr, false});
+  auto x = Make({1, 2, 3, 4}, {4})->RequiresGrad();
+  auto view = x->View({2, 2});
+  EXPECT_THROW(view->Backward(strided), std::logic_error);
+  EXPECT_FALSE(x->grad());
+  view->Backward(strided->Contiguous());
+  Check(x->grad(), {1, 3, 2, 4});
+
+  auto leaf = Make({1, 2, 3, 4}, {4})->RequiresGrad();
+  auto broken = leaf->Cast(DataType::kFLOAT64);
+  auto good = leaf->Cast(DataType::kFLOAT16);
+  auto hook = broken->grad_fn()->RegisterBackwardPreHook(
+      [](autograd::Function *, const std::vector<Ptr> &) {
+        throw std::logic_error("reject backward");
+      });
+  EXPECT_THROW(
+      broken->Backward(Make(Values(4, 99), {4})->Cast(broken->Dtype())),
+      std::logic_error);
+  EXPECT_FALSE(leaf->grad());
+  good->Backward(Make({2, 3, 4, 5}, {4})->Cast(good->Dtype()));
+  Check(leaf->grad(), {2, 3, 4, 5});
 }
 
 INFINI_TRAIN_REGISTER_TEST(CastFillViewsTest);

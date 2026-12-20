@@ -2,7 +2,7 @@
 
 #include <ostream>
 #include <stdexcept>
-#include <unordered_set>
+#include <unordered_map>
 
 #include "glog/logging.h"
 
@@ -293,7 +293,7 @@ std::vector<std::shared_ptr<Tensor>> Function::Apply(
     has_differentiable_output |= differentiable_outputs[output_idx];
   }
 
-  // Metadata-only recomputation must not change graph dependency counters.
+  // Metadata-only recomputation must not wire new graph edges.
   if (grad_enabled) {
     grad_outputs_reached_ = 0;
     grad_outputs_.resize(output_tensors.size(), nullptr);
@@ -316,14 +316,9 @@ std::vector<std::shared_ptr<Tensor>> Function::Apply(
           // A segment promoted to a leaf may have a nonzero source
           // index. Every leaf accumulator has exactly one destination.
           next_functions_.emplace_back(input_tensor->grad_accumulator(), 0);
-          if (!layout_options_.shared_views)
-            input_tensor->grad_accumulator()->IncreaseDependenciesNumber();
         } else {
           next_functions_.emplace_back(input_tensor->grad_fn(),
                                        input_tensor->output_idx());
-          if (!layout_options_.shared_views && input_tensor->grad_fn()) {
-            input_tensor->grad_fn()->IncreaseDependenciesNumber();
-          }
         }
       }
     }
@@ -348,44 +343,72 @@ std::vector<std::shared_ptr<Tensor>> Function::Apply(
   return output_tensors;
 }
 
-// Shared graphs are single-use. Count each reachable
-// edge (including duplicate arguments) but traverse each Function only once.
-// A live sibling that is not part of the loss must not hold up a gradient.
-void Function::PrepareBackward(const Tensor &seed) {
-  if (!layout_options_.shared_views) return;
+// Count edges from this backward root only. Duplicate arguments contribute
+// separately, but each Function propagates to its inputs just once.
+void Function::RunBackward(const std::shared_ptr<Tensor> &seed,
+                           int output_idx) {
+  // Keep the plan alive until propagation finishes. BackwardPartial releases
+  // edges as it runs, so raw node pointers would be unsafe during unwinding.
   std::vector<std::shared_ptr<Tensor>> leaves;
-  std::unordered_set<Function *> visited;
-  std::vector<Function *> pending{this};
+  std::unordered_map<std::shared_ptr<Function>, int> incoming;
+  std::vector<std::shared_ptr<Function>> pending{shared_from_this()};
   while (!pending.empty()) {
-    auto *node = pending.back();
+    auto node = std::move(pending.back());
     pending.pop_back();
-    if (visited.insert(node).second) {
-      if (!node->layout_options_.shared_views)
+    if (++incoming[node] == 1) {
+      if (node->layout_options_.shared_views != layout_options_.shared_views)
         throw std::logic_error("mixed view policies in backward");
-      if (auto *leaf = dynamic_cast<AccumulateGrad *>(node)) {
-        // Earlier branches must not update a seed still needed by a
-        // sibling. Reject conservatively before the first leaf or hook.
-        const auto &grad = leaf->tensor_->grad();
-        if (grad && seed.NumElements() && grad->NumElements() &&
-            grad->SharesStorageWith(seed))
-          throw std::logic_error("gradient destination aliases backward seed");
-        leaves.push_back(leaf->tensor_);
+      if (auto *leaf = dynamic_cast<AccumulateGrad *>(node.get())) {
+        if (layout_options_.shared_views) {
+          // Earlier branches must not update a seed still needed by a
+          // sibling. Reject conservatively before the first leaf or hook.
+          const auto &grad = leaf->tensor_->grad();
+          if (grad && seed->NumElements() && grad->NumElements() &&
+              grad->SharesStorageWith(*seed))
+            throw std::logic_error(
+                "gradient destination aliases backward seed");
+          leaves.push_back(leaf->tensor_);
+        }
       } else if (node->grad_outputs_.empty()) {
-        throw std::logic_error("shared graph already consumed");
-      } else if (node->grad_outputs_.size() > 1 &&
-                 !dynamic_cast<Split *>(node)) {
+        throw std::logic_error("graph already consumed");
+      } else if (layout_options_.shared_views &&
+                 node->grad_outputs_.size() > 1 &&
+                 !dynamic_cast<Split *>(node.get())) {
         throw std::logic_error(
             "function does not support missing output gradients");
       }
-      node->ctx_.CheckSavedVersions();
-      node->dependencies_number_ = 0;
+      if (layout_options_.shared_views) node->ctx_.CheckSavedVersions();
+      // A pending multi-output node has already counted its outgoing edges.
+      if (node->dependencies_number_) continue;
       for (const auto &[next, slot] : node->next_functions_) {
-        if (next) pending.push_back(next.get());
+        if (next) pending.push_back(next);
       }
     }
-    ++node->dependencies_number_;
   }
-  LayoutPlan::CheckGradientBindings(leaves);
+  if (layout_options_.shared_views) LayoutPlan::CheckGradientBindings(leaves);
+  // Publish only after validation. A reentrant checkpoint can contribute
+  // to an accumulator that is still waiting for edges from the outer root.
+  for (const auto &[node, count] : incoming)
+    node->dependencies_number_ += count;
+  try {
+    BackwardPartial(seed, output_idx);
+  } catch (...) {
+    // A rejected seed or a throwing hook must not leave a sibling waiting
+    // for this root. Preserve pending edges owned by an earlier invocation.
+    for (const auto &[node, count] : incoming) {
+      if (!node->dependencies_number_) continue;
+      node->dependencies_number_ -= count;
+      if (node->dependencies_number_) continue;
+      node->dependencies_reached_ = 0;
+      for (auto &grad : node->grad_outputs_) {
+        if (grad) {
+          grad.reset();
+          --node->grad_outputs_reached_;
+        }
+      }
+    }
+    throw;
+  }
 }
 
 void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
@@ -415,8 +438,8 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
     kernel.Call<void>(grad_output, 1.0f, grad_outputs_.at(grad_output_idx));
   }
   ++dependencies_reached_;
-  // Shared graphs count reachable edges only. Split will supply logical
-  // zeros for missing slots, including a missing first output.
+  // Shared Split supplies logical zeros for missing slots. Legacy kernels
+  // still require every differentiable output gradient.
   if ((layout_options_.shared_views ||
        grad_outputs_reached_ == grad_outputs_.size()) &&
       (dependencies_reached_ == dependencies_number_ ||
@@ -446,6 +469,7 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
     grad_outputs_.clear();
     grad_outputs_reached_ = 0;
     dependencies_reached_ = 0;
+    dependencies_number_ = 0;
 
     CHECK_EQ(grad_inputs.size(), next_functions_.size());
     auto propagate_grad_input = [&](size_t idx) {
@@ -481,8 +505,6 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
     next_functions_.clear();
   }
 }
-
-void Function::IncreaseDependenciesNumber() { ++dependencies_number_; }
 
 std::shared_ptr<infini_train::HookHandle> Function::RegisterForwardPreHook(
     FunctionPreHook hook) {

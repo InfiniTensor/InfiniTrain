@@ -241,18 +241,19 @@ std::shared_ptr<Tensor::Binding> Tensor::PinBinding() {
   if (!buffer_ || buffer_->in_use_) {
     throw std::logic_error("cannot save an unbound or borrowed tensor");
   }
-  auto pin = saved_binding_.lock();
-  if (!pin) {
-    pin = std::make_shared<Binding>();
-    saved_binding_ = pin;
-  }
+  auto pin = identity_aliases_ ? identity_aliases_->active.lock()
+                               : saved_binding_.lock();
+  if (!pin) pin = std::make_shared<Binding>();
+  saved_binding_ = pin;
+  if (identity_aliases_) identity_aliases_->active = pin;
   return pin;
 }
 
 bool Tensor::HasActiveGradBinding() const {
-  return autograd::GradMode::IsEnabled() && requires_grad_ &&
+  return requires_grad_ &&
          (!is_leaf_ || !IsContiguous() || !grad_accumulator_.expired() ||
-          !saved_binding_.expired() || copied_leaf_);
+          !saved_binding_.expired() || copied_leaf_ ||
+          (identity_aliases_ && !identity_aliases_->active.expired()));
 }
 
 void Tensor::CheckRebind() const {
@@ -266,6 +267,7 @@ void Tensor::CheckRebind() const {
 void Tensor::Swap(Tensor &other) {
   using std::swap;
   swap(buffer_, other.buffer_);
+  swap(identity_aliases_, other.identity_aliases_);
   swap(storage_offset_, other.storage_offset_);
   swap(dims_, other.dims_);
   swap(strides_, other.strides_);
@@ -426,13 +428,22 @@ std::shared_ptr<Tensor> Tensor::ReshapeLayout(
     const std::shared_ptr<Tensor> &input, std::vector<int64_t> dims,
     bool allow_copy, bool backward) {
   InferShape(dims, input->NumElements(), allow_copy ? "Reshape" : "View");
-  input->CheckReshapeInput(dims.size());
+  // Inverse permutations can return a strided gradient in any floating
+  // dtype. Restoring its shape only moves elements, without arithmetic.
+  if (backward && !input->IsContiguous())
+    input->CheckViewLayout();
+  else
+    input->CheckReshapeInput(dims.size());
   if (dims == input->Dims()) return input->Detach();
 
   const auto device = input->GetDevice();
   if (!input->IsContiguous()) {
-    if (auto strides = ViewStrides(*input, dims))
-      return input->MakeAlias(dims, *strides, input->StorageOffset());
+    // A dense high-rank leaf can have a lower-rank view. Pack its gradient
+    // at the supported source rank before restoring the dense shape.
+    if (!device.IsCUDA() || dims.size() <= kMaxCudaLayoutRank) {
+      if (auto strides = ViewStrides(*input, dims))
+        return input->MakeAlias(dims, *strides, input->StorageOffset());
+    }
     if (!allow_copy)
       throw std::invalid_argument(
           "View " + utils::DimsToString(dims) + " is incompatible with shape " +
@@ -661,6 +672,7 @@ void Tensor::SetData(const Tensor &parent, size_t offset, bool preserve_data) {
   Tensor window(parent, offset, dims_);
   if (window.buffer_->in_use_) throw std::logic_error("borrowed target buffer");
   if (preserve_data) window.CopyFrom(*this);
+  if (buffer_ != window.buffer_) identity_aliases_.reset();
   buffer_ = std::move(window.buffer_);
   strides_ = std::move(window.strides_);
   storage_offset_ = window.storage_offset_;
@@ -742,7 +754,8 @@ TensorAccess::TensorAccess(const Tensor &tensor, bool write,
       data(tensor.LogicalStart()),
       buffer_(tensor.buffer_),
       write_(write) {
-  if (write && tensor.NumElements() && tensor.HasActiveGradBinding())
+  if (write && tensor.NumElements() && autograd::GradMode::IsEnabled() &&
+      tensor.HasActiveGradBinding())
     throw std::logic_error("cannot write an active autograd tensor");
   if (write && tensor.overlapping_) throw std::logic_error("overlapping write");
   buffer_->Acquire();

@@ -120,9 +120,10 @@ void Tensor::CastFrom(const Tensor &src) {
   }
 }
 
-Tensor Tensor::Convert(Device device, DataType dtype) const {
+Tensor Tensor::Convert(Device device, DataType dtype) {
   Tensor result;
-  if (device == GetDevice() && dtype == dtype_) {
+  const bool alias = device == GetDevice() && dtype == dtype_;
+  if (alias) {
     result = std::move(*Detach());
   } else if (dtype == dtype_) {
     result = Tensor(dims_, dtype, device);
@@ -131,7 +132,15 @@ Tensor Tensor::Convert(Device device, DataType dtype) const {
   } else {
     result = *CastValue(*this, dtype, false);
   }
-  result.copied_leaf_ = copied_leaf_;
+  // An identity conversion keeps the storage but drops the graph edge.
+  // Preserve its write restriction even if To ran under a NoGradGuard.
+  result.copied_leaf_ = copied_leaf_ || (alias && HasActiveGradBinding());
+  if (alias && requires_grad_ && !result.copied_leaf_) {
+    // Both leaf handles can still be initialized. Whichever enters a graph
+    // first must also protect the other until its graph is released.
+    if (!identity_aliases_) identity_aliases_ = std::make_shared<AliasGroup>();
+    result.identity_aliases_ = identity_aliases_;
+  }
   // Preserve existing grad data when moving a value, but a conversion
   // involving an integer or a logical type cannot introduce a new leaf.
   result.requires_grad_ =

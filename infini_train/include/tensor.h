@@ -360,6 +360,11 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   friend class autograd::AccumulateGrad;
   void CheckGradBinding(const Tensor &grad) const;
   struct Binding {};
+  // Identity To conversions share write protection, but never a gradient
+  // accumulator. The token expires when the last graph releases its pin.
+  struct AliasGroup {
+    std::weak_ptr<Binding> active;
+  };
   std::shared_ptr<Binding> PinBinding();
   std::shared_ptr<Tensor> MakeAlias(const std::vector<int64_t> &dims,
                                     const std::vector<int64_t> &strides,
@@ -382,10 +387,11 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   void Transfer(const Tensor &src, bool initializing, LayoutPlan &plan,
                 size_t argument, CopyKind kind);
   void CopyHostData(const void *data, bool initializing);
-  Tensor Convert(Device device, DataType dtype) const;
+  Tensor Convert(Device device, DataType dtype);
 
   std::shared_ptr<TensorBuffer> buffer_;
   std::weak_ptr<Binding> saved_binding_;
+  std::shared_ptr<AliasGroup> identity_aliases_;
   int64_t storage_offset_ = 0;
   std::vector<int64_t> dims_;
   std::vector<int64_t> strides_;

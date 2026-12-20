@@ -9,6 +9,7 @@
 #include <unordered_map>
 #include <utility>
 
+#include "infini_train/include/autograd/grad_mode.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/layout_dispatch.h"
 #include "infini_train/include/tensor.h"
@@ -23,10 +24,14 @@ thread_local const LayoutRead *current_read = nullptr;
 std::atomic<uint64_t> next_storage{1};
 
 bool SameMapping(const Tensor &src, const Tensor &dst) {
-  return src.SharesStorageWith(dst) &&
-         src.StorageOffset() == dst.StorageOffset() &&
-         (src.Strides() == dst.Strides() ||
-          (src.IsContiguous() && dst.IsContiguous()));
+  if (!src.SharesStorageWith(dst) ||
+      src.StorageOffset() != dst.StorageOffset() || src.Dims() != dst.Dims())
+    return false;
+  // Only axes with more than one coordinate contribute an address step.
+  for (size_t i = 0; i < src.Dims().size(); ++i) {
+    if (src.Dims()[i] > 1 && src.Strides()[i] != dst.Strides()[i]) return false;
+  }
+  return true;
 }
 }  // namespace
 
@@ -162,7 +167,8 @@ void LayoutPlan::Check(const Tensor &t, LayoutRole role, bool noop) {
     if (t.overlapping_) Reject("overlapping_write");
     if (t.buffer_->in_use_) Reject("storage_borrowed");
     if (t.StorageVersion() == UINT64_MAX) Reject("version_overflow");
-    if (t.HasActiveGradBinding()) Reject("active_autograd_write");
+    if (autograd::GradMode::IsEnabled() && t.HasActiveGradBinding())
+      Reject("active_autograd_write");
   }
 }
 

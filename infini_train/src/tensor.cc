@@ -450,8 +450,7 @@ void Tensor::Backward(std::shared_ptr<Tensor> gradient, bool retain_graph,
         "Backward seed shape, device or dtype mismatch");
   }
   if (grad_fn_) {
-    grad_fn_->PrepareBackward(*gradient);
-    grad_fn_->BackwardPartial(gradient, output_idx_);
+    grad_fn_->RunBackward(gradient, output_idx_);
   } else {
     // Contiguous() is an identity on a leaf. It has no synthetic NoOp edge.
     auto self = std::const_pointer_cast<Tensor>(shared_from_this());

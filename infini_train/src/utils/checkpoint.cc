@@ -136,13 +136,9 @@ struct CheckpointFrame {
     }
 
     AutocastGuard autocast_guard(autocast_context);
-    // Unlike PyTorch's engine, this autograd implementation mutates
-    // dependency counters eagerly while building a graph. The recompute
-    // graph is not traversed by non-reentrant checkpoint here, so building
-    // it would pollute parameter/input dependency counts and break
-    // accumulation. Recompute under no-grad, while Function::Apply still
-    // propagates requires_grad metadata and populates needs_input_grad_ so
-    // SetupContext saves the same tensors as the original forward.
+    // Non-reentrant checkpoint only needs the saved tensors. Recompute
+    // without wiring a second graph, but propagate requires_grad metadata
+    // so SetupContext saves the same tensors as the original forward.
     autograd::NoGradGuard no_grad;
     autograd::PropagateRequiresGradGuard propagate_requires_grad;
 

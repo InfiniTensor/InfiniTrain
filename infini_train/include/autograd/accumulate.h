@@ -23,6 +23,7 @@ class AccumulateGrad final : public Function {
  private:
   friend class Function;
   std::shared_ptr<Tensor> tensor_ = nullptr;
+  std::shared_ptr<void> alias_binding_;
   float learning_rate_ = 1.0f;
 };
 }  // namespace infini_train::autograd
