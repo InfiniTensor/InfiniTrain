@@ -1,5 +1,7 @@
 #include <cstddef>
+#include <cstdint>
 #include <memory>
+#include <vector>
 
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/device.h"
@@ -19,6 +21,24 @@ __global__ void FillKernel(T *data, T value, size_t size) {
   }
 }
 
+template <typename T>
+__global__ void StridedFillKernel(T *data, T value, size_t size,
+                                  const int64_t *dims, const int64_t *strides,
+                                  int64_t ndim) {
+  const int64_t linear = blockIdx.x * blockDim.x + threadIdx.x;
+  if (linear >= size) {
+    return;
+  }
+  int64_t remaining = linear;
+  int64_t offset = 0;
+  for (int64_t dim = ndim - 1; dim >= 0; --dim) {
+    const int64_t coordinate = remaining % dims[dim];
+    remaining /= dims[dim];
+    offset += coordinate * strides[dim];
+  }
+  data[offset] = value;
+}
+
 // TODO(dcj): refactor Fill kernel with elementwise template
 void Fill(std::shared_ptr<Tensor> tensor, Scalar scalar) {
   const int num_tokens = tensor->NumElements();
@@ -32,15 +52,42 @@ void Fill(std::shared_ptr<Tensor> tensor, Scalar scalar) {
               ->GetStream(device))
           ->cuda_stream();
 
+  int64_t *device_metadata = nullptr;
+  const int64_t ndim = tensor->Dims().size();
+  if (!tensor->IsContiguous()) {
+    std::vector<int64_t> metadata;
+    metadata.reserve(2 * ndim);
+    metadata.insert(metadata.end(), tensor->Dims().begin(),
+                    tensor->Dims().end());
+    metadata.insert(metadata.end(), tensor->Strides().begin(),
+                    tensor->Strides().end());
+    cudaMallocAsync(&device_metadata, metadata.size() * sizeof(int64_t),
+                    cuda_stream);
+    cudaMemcpyAsync(device_metadata, metadata.data(),
+                    metadata.size() * sizeof(int64_t), cudaMemcpyHostToDevice,
+                    cuda_stream);
+  }
+
   core::cuda::DispatchCudaFunc<INFINI_ALL_NUMERIC_TYPES>(
       tensor->Dtype(),
       [=]<typename T>() {
         const T casted_value = scalar.to<T>();
-        FillKernel<T><<<num_blocks, threads_per_block, 0, cuda_stream>>>(
-            static_cast<T *>(tensor->DataPtr()), casted_value,
-            tensor->NumElements());
+        if (tensor->IsContiguous()) {
+          FillKernel<T><<<num_blocks, threads_per_block, 0, cuda_stream>>>(
+              static_cast<T *>(tensor->DataPtr()), casted_value,
+              tensor->NumElements());
+        } else {
+          StridedFillKernel<T>
+              <<<num_blocks, threads_per_block, 0, cuda_stream>>>(
+                  static_cast<T *>(tensor->DataPtr()), casted_value,
+                  tensor->NumElements(), device_metadata,
+                  device_metadata + ndim, ndim);
+        }
       },
       "CUDA Fill");
+  if (device_metadata != nullptr) {
+    cudaFreeAsync(device_metadata, cuda_stream);
+  }
 }
 }  // namespace infini_train::kernels::cuda
 
