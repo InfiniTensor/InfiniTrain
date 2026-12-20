@@ -21,6 +21,10 @@ class Cifar10Dataset : public Dataset {
 
   std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> operator[](
       size_t index) const override;
+  // Directly materialize a contiguous [N, 3, 32, 32] image batch and [N] label
+  // batch without per-sample Tensor allocations or intermediate Stack copies.
+  std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> LoadBatch(
+      size_t range_begin, size_t range_end) const;
   size_t Size() const override;
   size_t SampleIndex(size_t index) const;
   int64_t Fingerprint() const;

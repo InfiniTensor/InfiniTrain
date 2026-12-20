@@ -1,5 +1,6 @@
 #include "example/cifar10/resnet18.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>

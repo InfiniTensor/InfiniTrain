@@ -1,5 +1,6 @@
 #include "example/cifar10/mobilenetv2.h"
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <string>

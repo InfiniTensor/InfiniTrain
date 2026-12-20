@@ -8,10 +8,11 @@ import struct
 import subprocess
 
 
-def run(executable, dataset, output, name, steps, arch, resume=None):
+def run(executable, dataset, output, name, steps, arch, resume=None, device="cpu"):
     options = [
         str(executable),
         f"--arch={arch}",
+        f"--device={device}",
         f"--dataset={dataset}",
         "--batch_size=4",
         "--eval_batches=1",
@@ -114,15 +115,23 @@ def main():
     parser.add_argument(
         "--arch", choices=("resnet18", "mobilenetv2"), default="resnet18"
     )
+    parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     args = parser.parse_args()
     exe = args.executable.resolve(strict=True)
     data = args.dataset.resolve(strict=True)
     output = args.new_output_directory.resolve()
     output.mkdir()
-    full = run(exe, data, output, "continuous", 6, args.arch)
-    first = run(exe, data, output, "before_restart", 3, args.arch)
+    full = run(exe, data, output, "continuous", 6, args.arch, device=args.device)
+    first = run(exe, data, output, "before_restart", 3, args.arch, device=args.device)
     rest = run(
-        exe, data, output, "after_restart", 3, args.arch, output / "before_restart"
+        exe,
+        data,
+        output,
+        "after_restart",
+        3,
+        args.arch,
+        output / "before_restart",
+        device=args.device,
     )
     assert len(full) == 6 and len(first) == len(rest) == 3
     if full != first + rest:

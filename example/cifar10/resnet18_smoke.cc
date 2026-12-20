@@ -4,9 +4,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -34,7 +36,8 @@ using infini_train::Device;
 using infini_train::Tensor;
 using infini_train::example::cifar10::CifarResNet18;
 
-constexpr int64_t kBatchSize = 2;
+constexpr int64_t kDefaultBatchSize = 2;
+constexpr int64_t kDefaultImageSize = 32;
 constexpr float kLearningRate = 0.001f;
 
 void SaveFloatState(const nn::Module &model, const fs::path &dir) {
@@ -141,23 +144,39 @@ void InitializeMobileFixture(nn::Module *model) {
 
 int main(int argc, char **argv) {
   google::InitGoogleLogging(argv[0]);
-  CHECK_LE(argc, 4) << "usage: cifar10_resnet18_smoke [new_dump_directory "
-                       "[resnet18|mobilenetv2 [cpu|cuda]]]";
+  CHECK_LE(argc, 6)
+      << "usage: cifar10_resnet18_smoke [new_dump_directory "
+         "[resnet18|mobilenetv2 [cpu|cuda [batch_size [image_size]]]]]";
   const fs::path dump = argc >= 2 ? fs::path(argv[1]) : fs::path{};
   if (!dump.empty()) {
     CHECK(fs::create_directory(dump)) << "Dump directory must be new";
   }
-  std::vector<float> samples(kBatchSize * 3 * 32 * 32);
+  const int64_t batch_size =
+      argc >= 5 ? std::stoll(argv[4]) : kDefaultBatchSize;
+  const int64_t image_size =
+      argc >= 6 ? std::stoll(argv[5]) : kDefaultImageSize;
+  CHECK_GT(batch_size, 0);
+  CHECK_GE(image_size, 16);
+  std::vector<float> samples(static_cast<size_t>(batch_size) * 3 * image_size *
+                             image_size);
   uint32_t rng = 19;
   for (auto &value : samples) {
     rng = rng * 1664525u + 1013904223u;
     value = (static_cast<int32_t>(rng >> 16) - 32768) / 32768.0f;
   }
-  const std::array<int64_t, kBatchSize> labels{1, 7};
+  std::vector<int64_t> labels(static_cast<size_t>(batch_size));
+  if (batch_size == 2) {
+    labels = {1, 7};
+  } else {
+    for (int64_t i = 0; i < batch_size; ++i) {
+      labels[static_cast<size_t>(i)] = (i * 7 + 1) % 10;
+    }
+  }
   auto input = std::make_shared<Tensor>(
-      samples.data(), std::vector<int64_t>{kBatchSize, 3, 32, 32},
+      samples.data(),
+      std::vector<int64_t>{batch_size, 3, image_size, image_size},
       DataType::kFLOAT32, Device());
-  auto target = std::make_shared<Tensor>(std::vector<int64_t>{kBatchSize},
+  auto target = std::make_shared<Tensor>(std::vector<int64_t>{batch_size},
                                          DataType::kINT64, Device());
   std::copy(labels.begin(), labels.end(),
             static_cast<int64_t *>(target->DataPtr()));
@@ -198,11 +217,15 @@ int main(int argc, char **argv) {
   if (!dump.empty()) {
     SaveFloatState(*model, dump / "before");
     input->SaveAsNpy((dump / "input.npy").string());
+    std::ofstream target_out(dump / "target.txt");
+    for (int64_t label : labels) {
+      target_out << label << '\n';
+    }
   }
   model->Train();
   optimizer.ZeroGrad();
   const auto logits = (*model)({input})[0];
-  const std::vector<int64_t> logits_shape{kBatchSize, 10};
+  const std::vector<int64_t> logits_shape{batch_size, 10};
   CHECK(logits->Dims() == logits_shape && logits->GetDevice() == device);
   const auto loss = (*loss_fn)({logits, target})[0];
   CHECK(loss->GetDevice() == device);
@@ -242,7 +265,8 @@ int main(int argc, char **argv) {
       arch == "resnet18" ? "bn1.num_batches_tracked"
                          : "features.1.num_batches_tracked");
   CHECK_EQ(*static_cast<const int64_t *>(Host(*count).DataPtr()), 1);
-  std::cout << backend << " " << arch << " smoke: batch=" << kBatchSize
+  std::cout << backend << " " << arch << " smoke: batch=" << batch_size
+            << ", image=" << image_size << "x" << image_size
             << ", loss=" << *static_cast<const float *>(Host(*loss).DataPtr())
             << ", first stem weight " << first_weight << " -> " << next_weight
             << ", named parameter tensors=" << model->NamedParameters().size()
