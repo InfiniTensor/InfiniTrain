@@ -85,19 +85,17 @@ class ViewTrainingTest : public test::InfiniTrainTest {
     EXPECT_FALSE(w->grad());
 
     EXPECT_EQ(log->dropped, 0);
-    const bool direct = !legacy && !IsAccelerator();
     int calls = 0;
     for (const auto &record : log->records) {
       if (record.op != "Mul") continue;
       EXPECT_EQ(record.backward, calls == 1);
       ++calls;
-      EXPECT_EQ(record.path, legacy   ? LayoutPath::kLegacy
-                             : direct ? LayoutPath::kDirect
-                                      : LayoutPath::kMaterialize);
-      EXPECT_EQ(record.kernel, std::string(direct ? "StridedMul" : "Mul") +
+      EXPECT_EQ(record.path,
+                legacy ? LayoutPath::kLegacy : LayoutPath::kDirect);
+      EXPECT_EQ(record.kernel, std::string("Mul") +
                                    (record.backward ? "Backward" : "Forward"));
-      ASSERT_EQ(record.copies.size(), direct ? 0 : 1);
-      if (!direct) {
+      ASSERT_EQ(record.copies.size(), legacy ? 1 : 0);
+      if (legacy) {
         EXPECT_EQ(record.copies.front().kind, CopyKind::kGather);
         EXPECT_EQ(record.copies.front().bytes, 24);
       }
@@ -140,7 +138,8 @@ TEST_P(ViewTrainingTest, RejectUnknownReadAndActiveWrites) {
   auto v = p->Slice(0, 1, 3)->Transpose(0, 1);
   const auto version = p->StorageVersion();
   EXPECT_THROW(v->DataPtr(), std::logic_error);
-  EXPECT_THROW(v->Mul(2.0f), std::logic_error);
+  ExpectDense(v->Mul(2.0f), {6, 12, 8, 14, 10, 16});
+  EXPECT_THROW(v->Matmul(Make({1, 2}, {2, 1})), std::logic_error);
   EXPECT_THROW(v->Fill(99.0f), std::logic_error);
   EXPECT_EQ(p->StorageVersion(), version);
   ExpectDense(p, {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11});
@@ -389,7 +388,7 @@ TEST_P(ViewTrainingTest, RejectBeforeLegacyTransformDispatch) {
     LayoutGuard guard({true, false, nullptr, true});
     auto p = Parameter()->Detach();
     v = p->Transpose(0, 1);
-    EXPECT_THROW(p->Add(Make({1, 2, 3}, {3})), std::invalid_argument);
+    EXPECT_THROW(p->Add(Make({1, 2}, {2})), std::logic_error);
   }
   auto log = std::make_shared<Feedback>(4);
   LayoutGuard guard({true, false, log});

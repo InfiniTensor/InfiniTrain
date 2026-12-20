@@ -14,7 +14,7 @@ class Sigmoid : public Function {
  public:
   static constexpr char kType[] = "SigmoidFunction";
 
-  Sigmoid() : Function(kType) {}
+  Sigmoid() : Function(kType, StrideSupport::kSharedViews) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;

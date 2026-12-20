@@ -2,29 +2,185 @@
 
 #include <stddef.h>
 
+#include <optional>
 #include <ostream>
 #include <stdexcept>
 #include <utility>
 
 #include "glog/logging.h"
 
+#include "infini_train/include/autograd/activations.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/layout_dispatch.h"
 #include "infini_train/include/tensor.h"
 
+#include "infini_train/src/elementwise_layout.h"
 #include "infini_train/src/layout_dispatch.h"
 
 namespace infini_train::autograd {
+namespace {
+using TensorPtr = std::shared_ptr<Tensor>;
+using Shape = std::vector<int64_t>;
+using Gradients = std::pair<TensorPtr, TensorPtr>;
+
+void CheckOperand(LayoutPlan &plan, const Tensor &t) {
+  if (t.Dtype() != DataType::kFLOAT32) plan.Reject("unsupported_dtype");
+  if (!t.GetDevice().IsCPU() && !t.GetDevice().IsCUDA())
+    plan.Reject("unsupported_device");
+  if (t.GetDevice().IsCUDA() &&
+      (t.Dims().size() > kMaxCudaLayoutRank || t.NumElements() > INT32_MAX))
+    plan.Reject("kernel_size_limit");
+}
+
+// Plan reads at the autograd boundary. The same registered kernel handles
+// compact and strided inputs. Legacy mode packs only the actual reads.
+template <class... Args>
+TensorPtr RunPointwise(const char *op, const char *key, bool backward,
+                       const TensorPtr &first, const TensorPtr &second,
+                       Args... args) {
+  const auto call = [&](const TensorPtr &x, const TensorPtr &y) {
+    const auto &kernel =
+        Dispatcher::Instance().GetKernel({x->GetDevice().type(), key});
+    if (y)
+      return kernel
+          .Call<TensorPtr, const TensorPtr &, const TensorPtr &, Args...>(
+              x, y, args...);
+    return kernel.Call<TensorPtr, const TensorPtr &, Args...>(x, args...);
+  };
+  if (!CurrentLayoutOptions().shared_views) return call(first, second);
+  LayoutPlan plan(op, backward);
+  const bool same = !second || first->Dims() == second->Dims();
+  // No equivalent old implementation exists for empty or two-way
+  // broadcasts. Report the general branch even for two dense inputs.
+  const bool empty =
+      !first->NumElements() || (second && !second->NumElements());
+  const char *reason = empty ? "empty" : same ? nullptr : "broadcast";
+  if (second) {
+    plan.PlanLayout({{*first, LayoutRole::kRead}, {*second, LayoutRole::kRead}},
+                    key, key, !reason, reason);
+    CheckOperand(plan, *second);
+    if (backward && !same) plan.Reject("gradient_shape_mismatch");
+  } else {
+    plan.PlanLayout({{*first, LayoutRole::kRead}}, key, key, !reason, reason);
+  }
+  CheckOperand(plan, *first);
+  if (!same) {
+    Shape shape;
+    try {
+      shape = BroadcastShape(first->Dims(), second->Dims());
+    } catch (const std::invalid_argument &) {
+      plan.Reject("incompatible_shape");
+    }
+    if (!empty && first->GetDevice().IsCUDA()) {
+      int64_t count = 1;
+      for (auto dim : shape) {
+        if (count > INT32_MAX / dim) plan.Reject("kernel_size_limit");
+        count *= dim;
+      }
+    }
+  }
+  auto x = plan.PrepareRead(first, 0);
+  auto y = second ? plan.PrepareRead(second, 1) : nullptr;
+  LayoutRead left(*x);
+  std::optional<LayoutRead> right;
+  if (y) right.emplace(*y);
+  auto out = call(x, y);
+  plan.Output(*out);
+  return out;
+}
+
+std::vector<TensorPtr> RunBinaryBackward(const char *op, const char *key,
+                                         const TensorPtr &seed,
+                                         const Shape &a_dims,
+                                         const Shape &b_dims,
+                                         const TensorPtr &a = nullptr,
+                                         const TensorPtr &b = nullptr) {
+  const auto call = [&](const TensorPtr &dy, const TensorPtr &x,
+                        const TensorPtr &y) {
+    const auto &kernel =
+        Dispatcher::Instance().GetKernel({dy->GetDevice().type(), key});
+    if (x)
+      return kernel.Call<Gradients, const TensorPtr &, const TensorPtr &,
+                         const TensorPtr &>(dy, x, y);
+    return kernel
+        .Call<Gradients, const TensorPtr &, const Shape &, const Shape &>(
+            dy, a_dims, b_dims);
+  };
+  if (!CurrentLayoutOptions().shared_views) {
+    auto [da, db] = call(seed, a, b);
+    return {da, db};
+  }
+  LayoutPlan plan(op, true);
+  const bool same = a_dims == b_dims;
+  const char *reason = !seed->NumElements() ? "empty"
+                       : same               ? nullptr
+                                            : "broadcast";
+  if (a) {
+    plan.PlanLayout({{*a, LayoutRole::kRead},
+                     {*b, LayoutRole::kRead},
+                     {*seed, LayoutRole::kRead}},
+                    key, key, !reason, reason);
+    CheckOperand(plan, *a);
+    CheckOperand(plan, *b);
+  } else {
+    plan.PlanLayout({{*seed, LayoutRole::kRead}}, key, key, !reason, reason);
+  }
+  CheckOperand(plan, *seed);
+  if (same ? seed->Dims() != a_dims
+           : seed->Dims() != BroadcastShape(a_dims, b_dims))
+    plan.Reject("gradient_shape_mismatch");
+  auto x = a ? plan.PrepareRead(a, 0) : nullptr;
+  auto y = b ? plan.PrepareRead(b, 1) : nullptr;
+  auto dy = plan.PrepareRead(seed, a ? 2 : 0);
+  std::optional<LayoutRead> left, right;
+  if (a) {
+    left.emplace(*x);
+    right.emplace(*y);
+  }
+  LayoutRead upstream(*dy);
+  auto [da, db] = call(dy, x, y);
+  // Equal-shape Add may pass its read-only seed down both edges.
+  if (da.get() != dy.get()) plan.Output(*da);
+  if (db.get() != dy.get()) plan.Output(*db);
+  return {da, db};
+}
+}  // namespace
+
+std::vector<std::shared_ptr<Tensor>> Sigmoid::Forward(
+    const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
+  CHECK_EQ(input_tensors.size(), 1);
+  const auto &input = input_tensors[0];
+
+  return {RunPointwise("Sigmoid", "SigmoidForward", false, input, nullptr)};
+}
+
+void Sigmoid::SetupContext(
+    const std::vector<std::shared_ptr<Tensor>> &,
+    const std::vector<std::shared_ptr<Tensor>> &output_tensors) {
+  const auto &output = output_tensors[0];
+  ctx_.SaveForBackward({output});
+}
+
+std::vector<std::shared_ptr<Tensor>> Sigmoid::Backward(
+    const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
+  auto saved_tensors = ctx_.GetSavedTensors();
+  CHECK_EQ(saved_tensors.size(), 1);
+  const auto &output = saved_tensors[0];
+  CHECK_EQ(grad_outputs.size(), 1);
+  const auto &grad_output = grad_outputs[0];
+
+  return {
+      RunPointwise("Sigmoid", "SigmoidBackward", true, output, grad_output)};
+}
+
 std::vector<std::shared_ptr<Tensor>> Neg::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
   const auto &input = input_tensors[0];
 
-  auto device = input->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "NegForward"}, input)};
+  return {RunPointwise("Neg", "NegForward", false, input, nullptr)};
 }
 
 std::vector<std::shared_ptr<Tensor>> Neg::Backward(
@@ -32,9 +188,7 @@ std::vector<std::shared_ptr<Tensor>> Neg::Backward(
   CHECK_EQ(grad_outputs.size(), 1);
   const auto &grad_output = grad_outputs[0];
 
-  auto device = grad_output->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "NegBackward"}, grad_output)};
+  return {RunPointwise("Neg", "NegBackward", true, grad_output, nullptr)};
 }
 
 std::vector<std::shared_ptr<Tensor>> Reciprocal::Forward(
@@ -42,9 +196,8 @@ std::vector<std::shared_ptr<Tensor>> Reciprocal::Forward(
   CHECK_EQ(input_tensors.size(), 1);
   const auto &input = input_tensors[0];
 
-  auto device = input->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "ReciprocalForward"}, input)};
+  return {
+      RunPointwise("Reciprocal", "ReciprocalForward", false, input, nullptr)};
 }
 
 void Reciprocal::SetupContext(
@@ -62,9 +215,8 @@ std::vector<std::shared_ptr<Tensor>> Reciprocal::Backward(
   CHECK_EQ(grad_outputs.size(), 1);
   const auto &grad_output = grad_outputs[0];
 
-  auto device = input->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "ReciprocalBackward"}, grad_output, input)};
+  return {RunPointwise("Reciprocal", "ReciprocalBackward", true, grad_output,
+                       input)};
 }
 
 std::vector<std::shared_ptr<Tensor>> Sin::Forward(
@@ -72,9 +224,7 @@ std::vector<std::shared_ptr<Tensor>> Sin::Forward(
   CHECK_EQ(input_tensors.size(), 1);
   const auto &input = input_tensors[0];
 
-  auto device = input->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "SinForward"}, input)};
+  return {RunPointwise("Sin", "SinForward", false, input, nullptr)};
 }
 
 void Sin::SetupContext(
@@ -92,9 +242,7 @@ std::vector<std::shared_ptr<Tensor>> Sin::Backward(
   CHECK_EQ(grad_outputs.size(), 1);
   const auto &grad_output = grad_outputs[0];
 
-  auto device = input->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "SinBackward"}, grad_output, input)};
+  return {RunPointwise("Sin", "SinBackward", true, grad_output, input)};
 }
 
 std::vector<std::shared_ptr<Tensor>> Cos::Forward(
@@ -102,9 +250,7 @@ std::vector<std::shared_ptr<Tensor>> Cos::Forward(
   CHECK_EQ(input_tensors.size(), 1);
   const auto &input = input_tensors[0];
 
-  auto device = input->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "CosForward"}, input)};
+  return {RunPointwise("Cos", "CosForward", false, input, nullptr)};
 }
 
 void Cos::SetupContext(
@@ -122,9 +268,7 @@ std::vector<std::shared_ptr<Tensor>> Cos::Backward(
   CHECK_EQ(grad_outputs.size(), 1);
   const auto &grad_output = grad_outputs[0];
 
-  auto device = input->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "CosBackward"}, grad_output, input)};
+  return {RunPointwise("Cos", "CosBackward", true, grad_output, input)};
 }
 
 std::vector<std::shared_ptr<Tensor>> Tanh::Forward(
@@ -132,9 +276,7 @@ std::vector<std::shared_ptr<Tensor>> Tanh::Forward(
   CHECK_EQ(input_tensors.size(), 1);
   const auto &input = input_tensors[0];
 
-  auto device = input->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "TanhForward"}, input)};
+  return {RunPointwise("Tanh", "TanhForward", false, input, nullptr)};
 }
 
 void Tanh::SetupContext(
@@ -152,9 +294,7 @@ std::vector<std::shared_ptr<Tensor>> Tanh::Backward(
   CHECK_EQ(grad_outputs.size(), 1);
   const auto &grad_output = grad_outputs[0];
 
-  auto device = output->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "TanhBackward"}, grad_output, output)};
+  return {RunPointwise("Tanh", "TanhBackward", true, grad_output, output)};
 }
 
 std::vector<std::shared_ptr<Tensor>> Pow::Forward(
@@ -162,9 +302,8 @@ std::vector<std::shared_ptr<Tensor>> Pow::Forward(
   CHECK_EQ(input_tensors.size(), 1);
   const auto &input = input_tensors[0];
 
-  auto device = input->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "PowForward"}, input, exponent_, scalar_is_base_)};
+  return {RunPointwise("Pow", "PowForward", false, input, nullptr, exponent_,
+                       scalar_is_base_)};
 }
 
 void Pow::SetupContext(
@@ -182,9 +321,8 @@ std::vector<std::shared_ptr<Tensor>> Pow::Backward(
   CHECK_EQ(grad_outputs.size(), 1);
   const auto &grad_output = grad_outputs[0];
 
-  auto device = input->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "PowBackward"}, grad_output, input, exponent_, scalar_is_base_)};
+  return {RunPointwise("Pow", "PowBackward", true, grad_output, input,
+                       exponent_, scalar_is_base_)};
 }
 
 std::vector<std::shared_ptr<Tensor>> Rsqrt::Forward(
@@ -192,9 +330,7 @@ std::vector<std::shared_ptr<Tensor>> Rsqrt::Forward(
   CHECK_EQ(input_tensors.size(), 1);
   const auto &input = input_tensors[0];
 
-  auto device = input->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "RsqrtForward"}, input)};
+  return {RunPointwise("Rsqrt", "RsqrtForward", false, input, nullptr)};
 }
 
 void Rsqrt::SetupContext(
@@ -212,9 +348,7 @@ std::vector<std::shared_ptr<Tensor>> Rsqrt::Backward(
   CHECK_EQ(grad_outputs.size(), 1);
   const auto &grad_output = grad_outputs[0];
 
-  auto device = input->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "RsqrtBackward"}, grad_output, input)};
+  return {RunPointwise("Rsqrt", "RsqrtBackward", true, grad_output, input)};
 }
 
 std::vector<std::shared_ptr<Tensor>> Exp::Forward(
@@ -222,9 +356,7 @@ std::vector<std::shared_ptr<Tensor>> Exp::Forward(
   CHECK_EQ(input_tensors.size(), 1);
   const auto &input = input_tensors[0];
 
-  auto device = input->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "ExpForward"}, input)};
+  return {RunPointwise("Exp", "ExpForward", false, input, nullptr)};
 }
 
 void Exp::SetupContext(
@@ -242,9 +374,7 @@ std::vector<std::shared_ptr<Tensor>> Exp::Backward(
   CHECK_EQ(grad_outputs.size(), 1);
   const auto &grad_output = grad_outputs[0];
 
-  auto device = output->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "ExpBackward"}, grad_output, output)};
+  return {RunPointwise("Exp", "ExpBackward", true, grad_output, output)};
 }
 
 std::vector<std::shared_ptr<Tensor>> Log::Forward(
@@ -252,9 +382,7 @@ std::vector<std::shared_ptr<Tensor>> Log::Forward(
   CHECK_EQ(input_tensors.size(), 1);
   const auto &input = input_tensors[0];
 
-  auto device = input->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "LogForward"}, input)};
+  return {RunPointwise("Log", "LogForward", false, input, nullptr)};
 }
 
 void Log::SetupContext(
@@ -272,9 +400,7 @@ std::vector<std::shared_ptr<Tensor>> Log::Backward(
   CHECK_EQ(grad_outputs.size(), 1);
   const auto &grad_output = grad_outputs[0];
 
-  auto device = input->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "LogBackward"}, grad_output, input)};
+  return {RunPointwise("Log", "LogBackward", true, grad_output, input)};
 }
 
 std::vector<std::shared_ptr<Tensor>> Equals::Forward(
@@ -283,9 +409,9 @@ std::vector<std::shared_ptr<Tensor>> Equals::Forward(
   const auto &input = input_tensors[0];
   const auto &other = input_tensors[1];
 
-  auto device = input->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "EqualsForward"}, input, other)};
+  auto result = RunPointwise("Equals", "EqualsForward", false, input, other);
+  ctx_.MarkNonDifferentiable({result});
+  return {result};
 }
 
 std::vector<std::shared_ptr<Tensor>> Equals::Backward(
@@ -299,9 +425,10 @@ std::vector<std::shared_ptr<Tensor>> EqualsScalar::Forward(
   CHECK_EQ(input_tensors.size(), 1);
   const auto &input = input_tensors[0];
 
-  auto device = input->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "EqualsScalarForward"}, input, scalar_)};
+  auto result = RunPointwise("EqualsScalar", "EqualsScalarForward", false,
+                             input, nullptr, scalar_);
+  ctx_.MarkNonDifferentiable({result});
+  return {result};
 }
 
 std::vector<std::shared_ptr<Tensor>> EqualsScalar::Backward(
@@ -316,9 +443,9 @@ std::vector<std::shared_ptr<Tensor>> Lt::Forward(
   const auto &a = input_tensors[0];
   const auto &b = input_tensors[1];
 
-  auto device = a->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "LtForward"}, a, b)};
+  auto result = RunPointwise("Lt", "LtForward", false, a, b);
+  ctx_.MarkNonDifferentiable({result});
+  return {result};
 }
 
 std::vector<std::shared_ptr<Tensor>> Lt::Backward(
@@ -332,9 +459,10 @@ std::vector<std::shared_ptr<Tensor>> LtScalar::Forward(
   CHECK_EQ(input_tensors.size(), 1);
   const auto &input = input_tensors[0];
 
-  auto device = input->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "LtScalarForward"}, input, scalar_)};
+  auto result = RunPointwise("LtScalar", "LtScalarForward", false, input,
+                             nullptr, scalar_);
+  ctx_.MarkNonDifferentiable({result});
+  return {result};
 }
 
 std::vector<std::shared_ptr<Tensor>> LtScalar::Backward(
@@ -349,9 +477,9 @@ std::vector<std::shared_ptr<Tensor>> Le::Forward(
   const auto &a = input_tensors[0];
   const auto &b = input_tensors[1];
 
-  auto device = a->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "LeForward"}, a, b)};
+  auto result = RunPointwise("Le", "LeForward", false, a, b);
+  ctx_.MarkNonDifferentiable({result});
+  return {result};
 }
 
 std::vector<std::shared_ptr<Tensor>> Le::Backward(
@@ -365,9 +493,10 @@ std::vector<std::shared_ptr<Tensor>> LeScalar::Forward(
   CHECK_EQ(input_tensors.size(), 1);
   const auto &input = input_tensors[0];
 
-  auto device = input->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "LeScalarForward"}, input, scalar_)};
+  auto result = RunPointwise("LeScalar", "LeScalarForward", false, input,
+                             nullptr, scalar_);
+  ctx_.MarkNonDifferentiable({result});
+  return {result};
 }
 
 std::vector<std::shared_ptr<Tensor>> LeScalar::Backward(
@@ -382,9 +511,9 @@ std::vector<std::shared_ptr<Tensor>> Gt::Forward(
   const auto &a = input_tensors[0];
   const auto &b = input_tensors[1];
 
-  auto device = a->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "GtForward"}, a, b)};
+  auto result = RunPointwise("Gt", "GtForward", false, a, b);
+  ctx_.MarkNonDifferentiable({result});
+  return {result};
 }
 
 std::vector<std::shared_ptr<Tensor>> Gt::Backward(
@@ -398,9 +527,10 @@ std::vector<std::shared_ptr<Tensor>> GtScalar::Forward(
   CHECK_EQ(input_tensors.size(), 1);
   const auto &input = input_tensors[0];
 
-  auto device = input->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "GtScalarForward"}, input, scalar_)};
+  auto result = RunPointwise("GtScalar", "GtScalarForward", false, input,
+                             nullptr, scalar_);
+  ctx_.MarkNonDifferentiable({result});
+  return {result};
 }
 
 std::vector<std::shared_ptr<Tensor>> GtScalar::Backward(
@@ -415,9 +545,9 @@ std::vector<std::shared_ptr<Tensor>> Ge::Forward(
   const auto &a = input_tensors[0];
   const auto &b = input_tensors[1];
 
-  auto device = a->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "GeForward"}, a, b)};
+  auto result = RunPointwise("Ge", "GeForward", false, a, b);
+  ctx_.MarkNonDifferentiable({result});
+  return {result};
 }
 
 std::vector<std::shared_ptr<Tensor>> Ge::Backward(
@@ -431,9 +561,10 @@ std::vector<std::shared_ptr<Tensor>> GeScalar::Forward(
   CHECK_EQ(input_tensors.size(), 1);
   const auto &input = input_tensors[0];
 
-  auto device = input->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "GeScalarForward"}, input, scalar_)};
+  auto result = RunPointwise("GeScalar", "GeScalarForward", false, input,
+                             nullptr, scalar_);
+  ctx_.MarkNonDifferentiable({result});
+  return {result};
 }
 
 std::vector<std::shared_ptr<Tensor>> GeScalar::Backward(
@@ -448,9 +579,9 @@ std::vector<std::shared_ptr<Tensor>> Or::Forward(
   const auto &a = input_tensors[0];
   const auto &b = input_tensors[1];
 
-  auto device = a->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "OrForward"}, a, b)};
+  auto result = RunPointwise("Or", "OrForward", false, a, b);
+  ctx_.MarkNonDifferentiable({result});
+  return {result};
 }
 
 std::vector<std::shared_ptr<Tensor>> Or::Backward(
@@ -465,9 +596,9 @@ std::vector<std::shared_ptr<Tensor>> And::Forward(
   const auto &a = input_tensors[0];
   const auto &b = input_tensors[1];
 
-  auto device = a->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "AndForward"}, a, b)};
+  auto result = RunPointwise("And", "AndForward", false, a, b);
+  ctx_.MarkNonDifferentiable({result});
+  return {result};
 }
 
 std::vector<std::shared_ptr<Tensor>> And::Backward(
@@ -482,29 +613,7 @@ std::vector<std::shared_ptr<Tensor>> Add::Forward(
   const auto &a = input_tensors[0];
   const auto &b = input_tensors[1];
 
-  if (layout_options_.shared_views) {
-    if (a->Dims() != b->Dims() || !a->NumElements() ||
-        a->NumElements() > INT32_MAX || a->GetDevice() != b->GetDevice() ||
-        a->Dtype() != DataType::kFLOAT32 || b->Dtype() != a->Dtype())
-      throw std::invalid_argument(
-          "shared views require same-shape nonempty FP32 Add");
-    LayoutPlan plan("Add");
-    plan.PlanLayout({{*a, LayoutRole::kRead}, {*b, LayoutRole::kRead}},
-                    "AddForward", nullptr, true);
-    auto left = plan.PrepareRead(a, 0);
-    auto right = plan.PrepareRead(b, 1);
-    LayoutRead lhs(*left);
-    LayoutRead rhs(*right);
-    using Ptr = std::shared_ptr<Tensor>;
-    auto output = Dispatcher::Instance()
-                      .GetKernel({a->GetDevice().type(), plan.Kernel()})
-                      .Call<Ptr, const Ptr &, const Ptr &>(left, right);
-    plan.Output(*output);
-    return {output};
-  }
-  auto device = a->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "AddForward"}, a, b)};
+  return {RunPointwise("Add", "AddForward", false, a, b)};
 }
 
 void Add::SetupContext(
@@ -517,18 +626,8 @@ void Add::SetupContext(
 std::vector<std::shared_ptr<Tensor>> Add::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
   CHECK_EQ(grad_outputs.size(), 1);
-  const auto &grad_output = grad_outputs[0];
-
-  // Shared Add accepts equal shapes only. Both input edges read the
-  // same seed. The graph owns any writable accumulation buffers.
-  if (layout_options_.shared_views) return {grad_output, grad_output};
-
-  auto device = grad_output->GetDevice().type();
-  auto [grad_a, grad_b] =
-      Dispatcher::Instance()
-          .Call<std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>>(
-              {device, "AddBackward"}, grad_output, a_dims_, b_dims_);
-  return {grad_a, grad_b};
+  return RunBinaryBackward("Add", "AddBackward", grad_outputs[0], a_dims_,
+                           b_dims_);
 }
 
 std::vector<std::shared_ptr<Tensor>> AddScalar::Forward(
@@ -536,9 +635,8 @@ std::vector<std::shared_ptr<Tensor>> AddScalar::Forward(
   CHECK_EQ(input_tensors.size(), 1);
   const auto &input = input_tensors[0];
 
-  auto device = input->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "AddScalarForward"}, input, scalar_)};
+  return {RunPointwise("AddScalar", "AddScalarForward", false, input, nullptr,
+                       scalar_)};
 }
 
 std::vector<std::shared_ptr<Tensor>> AddScalar::Backward(
@@ -546,9 +644,8 @@ std::vector<std::shared_ptr<Tensor>> AddScalar::Backward(
   CHECK_EQ(grad_outputs.size(), 1);
   const auto &grad_output = grad_outputs[0];
 
-  auto device = grad_output->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "AddScalarBackward"}, grad_output)};
+  return {RunPointwise("AddScalar", "AddScalarBackward", true, grad_output,
+                       nullptr)};
 }
 
 std::vector<std::shared_ptr<Tensor>> Sub::Forward(
@@ -557,9 +654,7 @@ std::vector<std::shared_ptr<Tensor>> Sub::Forward(
   const auto &a = input_tensors[0];
   const auto &b = input_tensors[1];
 
-  auto device = a->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "SubForward"}, a, b)};
+  return {RunPointwise("Sub", "SubForward", false, a, b)};
 }
 
 void Sub::SetupContext(
@@ -572,18 +667,11 @@ void Sub::SetupContext(
 std::vector<std::shared_ptr<Tensor>> Sub::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
   CHECK_EQ(grad_outputs.size(), 1);
-  const auto &grad_output = grad_outputs[0];
-
-  auto device = grad_output->GetDevice().type();
-  auto [grad_a, grad_b] =
-      Dispatcher::Instance()
-          .Call<std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>>(
-              {device, "SubBackward"}, grad_output, a_dims_, b_dims_);
-  return {grad_a, grad_b};
+  return RunBinaryBackward("Sub", "SubBackward", grad_outputs[0], a_dims_,
+                           b_dims_);
 }
 
 namespace {
-using TensorPtr = std::shared_ptr<Tensor>;
 
 std::vector<TensorPtr> RunMul(const TensorPtr &a, const TensorPtr &b,
                               const TensorPtr &dy, bool stale = false) {
@@ -605,8 +693,7 @@ std::vector<TensorPtr> RunMul(const TensorPtr &a, const TensorPtr &b,
                     /*allow_legacy=*/true);
   }
   if (stale) plan.Reject("version_mismatch");
-  if ((CurrentLayoutOptions().shared_views || !a->IsContiguous() ||
-       !b->IsContiguous()) &&
+  if ((!a->IsContiguous() || !b->IsContiguous()) &&
       (a->requires_grad() || b->requires_grad()) &&
       (a->HasExternalWriter() || b->HasExternalWriter()))
     plan.Reject("external_writer");
@@ -670,6 +757,9 @@ std::vector<TensorPtr> RunMul(const TensorPtr &a, const TensorPtr &b,
 std::vector<std::shared_ptr<Tensor>> Mul::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 2);
+  if (layout_options_.shared_views)
+    return {RunPointwise("Mul", "MulForward", false, input_tensors[0],
+                         input_tensors[1])};
   return RunMul(input_tensors[0], input_tensors[1], nullptr);
 }
 
@@ -694,6 +784,10 @@ std::vector<std::shared_ptr<Tensor>> Mul::Backward(
                       version_a_ != saved[0]->StorageVersion()) ||
                      (saved_b_.lock().get() == saved[1].get() &&
                       version_b_ != saved[1]->StorageVersion());
+  if (layout_options_.shared_views)
+    return RunBinaryBackward("Mul", "MulBackward", grad_outputs[0],
+                             saved[0]->Dims(), saved[1]->Dims(), saved[0],
+                             saved[1]);
   return RunMul(saved[0], saved[1], grad_outputs[0], stale);
 }
 
@@ -702,9 +796,8 @@ std::vector<std::shared_ptr<Tensor>> MulScalar::Forward(
   CHECK_EQ(input_tensors.size(), 1);
   const auto &input = input_tensors[0];
 
-  auto device = input->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "MulScalarForward"}, input, scalar_)};
+  return {RunPointwise("MulScalar", "MulScalarForward", false, input, nullptr,
+                       scalar_)};
 }
 
 std::vector<std::shared_ptr<Tensor>> MulScalar::Backward(
@@ -712,9 +805,8 @@ std::vector<std::shared_ptr<Tensor>> MulScalar::Backward(
   CHECK_EQ(grad_outputs.size(), 1);
   const auto &grad_output = grad_outputs[0];
 
-  auto device = grad_output->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "MulScalarBackward"}, grad_output, scalar_)};
+  return {RunPointwise("MulScalar", "MulScalarBackward", true, grad_output,
+                       nullptr, scalar_)};
 }
 
 std::vector<std::shared_ptr<Tensor>> Div::Forward(
@@ -723,9 +815,7 @@ std::vector<std::shared_ptr<Tensor>> Div::Forward(
   const auto &a = input_tensors[0];
   const auto &b = input_tensors[1];
 
-  auto device = a->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "DivForward"}, a, b)};
+  return {RunPointwise("Div", "DivForward", false, a, b)};
 }
 
 void Div::SetupContext(
@@ -743,13 +833,7 @@ std::vector<std::shared_ptr<Tensor>> Div::Backward(
   const auto &a = saved_tensors[0];
   const auto &b = saved_tensors[1];
   CHECK_EQ(grad_outputs.size(), 1);
-  const auto &grad_output = grad_outputs[0];
-
-  auto device = grad_output->GetDevice().type();
-  auto [grad_a, grad_b] =
-      Dispatcher::Instance()
-          .Call<std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>>(
-              {device, "DivBackward"}, grad_output, a, b);
-  return {grad_a, grad_b};
+  return RunBinaryBackward("Div", "DivBackward", grad_outputs[0], a->Dims(),
+                           b->Dims(), a, b);
 }
 }  // namespace infini_train::autograd

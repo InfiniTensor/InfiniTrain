@@ -86,10 +86,10 @@ TEST_P(ExpandTest, BroadcastTrainingStep) {
   for (const auto &r : log->records) {
     if (r.op == "Add" && !r.backward) {
       add = true;
-      EXPECT_EQ(r.path, LayoutPath::kMaterialize);
-      ASSERT_EQ(r.copies.size(), 2);
-      EXPECT_EQ(r.copies[0].bytes, 24);
-      EXPECT_EQ(r.copies[1].bytes, 24);
+      EXPECT_EQ(r.path, LayoutPath::kDirect);
+      EXPECT_EQ(r.kernel, "AddForward");
+      EXPECT_EQ(r.reason, "stride_supported");
+      EXPECT_TRUE(r.copies.empty());
       ASSERT_GE(r.arguments.size(), 2);
       EXPECT_TRUE(r.arguments[1].overlapping);
     }

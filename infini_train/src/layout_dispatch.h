@@ -53,7 +53,8 @@ class LayoutPlan {
       const std::vector<std::shared_ptr<Tensor>> &leaves);
   void PlanLayout(std::initializer_list<LayoutOperand> operands,
                   const char *compact, const char *strided = nullptr,
-                  bool allow_legacy = false);
+                  bool allow_legacy = false,
+                  const char *direct_reason = nullptr);
   bool PlanCopy(const Tensor &src, const Tensor &dst, bool initializing);
   void Output(const Tensor &output);
   [[noreturn]] void Reject(const char *reason);
