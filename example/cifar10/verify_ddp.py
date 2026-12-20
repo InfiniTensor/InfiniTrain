@@ -82,15 +82,27 @@ def compare_tensor_dicts(lhs, rhs, name_filter=None):
 STEP_TIMEOUT_SECONDS = None
 
 
-def run_trainer(executable, args_list, log_path, env_overrides=None):
+def build_ddp_launch(launcher, infini_run, numa_wrapper):
+    if launcher == "thread":
+        return [], "--nthread_per_process=2"
+    prefix = [str(infini_run), "--nnodes=1", "--nproc_per_node=2"]
+    if numa_wrapper is not None:
+        prefix.append(str(numa_wrapper))
+    return prefix, "--nthread_per_process=1"
+
+
+def run_trainer(
+    executable, args_list, log_path, env_overrides=None, launcher_prefix=None
+):
     env = dict(os.environ)
     if env_overrides:
         env.update(env_overrides)
     err_path = log_path.with_suffix(".stderr.log")
+    cmd = [*(launcher_prefix or []), str(executable), *args_list]
     try:
         with log_path.open("w") as out_f, err_path.open("w") as err_f:
             subprocess.run(
-                [str(executable), *args_list],
+                cmd,
                 env=env,
                 stdout=out_f,
                 stderr=err_f,
@@ -138,7 +150,9 @@ def check_sample_coverage(dump_dir, world_size, expected_total):
     }
 
 
-def verify_grad_sync(exe, dataset, out_dir, arch, batch_size, backend):
+def verify_grad_sync(
+    exe, dataset, out_dir, arch, batch_size, backend, ddp_prefix, ddp_thread_flag
+):
     env = {"INFINI_CONV_BACKEND": backend}
     ref_dir = out_dir / "grad_ref_1gpu_accum2"
     ddp_dir = out_dir / "grad_ddp_2gpu_interleaved"
@@ -169,7 +183,7 @@ def verify_grad_sync(exe, dataset, out_dir, arch, batch_size, backend):
         [
             f"--arch={arch}",
             "--device=cuda",
-            "--nthread_per_process=2",
+            ddp_thread_flag,
             "--ddp_tail_mode=interleaved",
             f"--dataset={dataset}",
             f"--batch_size={batch_size}",
@@ -185,6 +199,7 @@ def verify_grad_sync(exe, dataset, out_dir, arch, batch_size, backend):
         ],
         out_dir / "grad_ddp_2gpu.log",
         env,
+        launcher_prefix=ddp_prefix,
     )
 
     ref_grads = decode_state_dict(ref_dir / "grads_rank_0.ckpt")
@@ -205,7 +220,9 @@ def verify_grad_sync(exe, dataset, out_dir, arch, batch_size, backend):
     }
 
 
-def verify_tail_modes(exe, dataset, out_dir, arch, batch_size, backend):
+def verify_tail_modes(
+    exe, dataset, out_dir, arch, batch_size, backend, ddp_prefix, ddp_thread_flag
+):
     env = {"INFINI_CONV_BACKEND": backend}
     results = {}
     for mode in ("contiguous", "interleaved"):
@@ -215,7 +232,7 @@ def verify_tail_modes(exe, dataset, out_dir, arch, batch_size, backend):
             [
                 f"--arch={arch}",
                 "--device=cuda",
-                "--nthread_per_process=2",
+                ddp_thread_flag,
                 f"--ddp_tail_mode={mode}",
                 f"--dataset={dataset}",
                 f"--batch_size={batch_size}",
@@ -228,12 +245,15 @@ def verify_tail_modes(exe, dataset, out_dir, arch, batch_size, backend):
             ],
             out_dir / f"coverage_{mode}.log",
             env,
+            launcher_prefix=ddp_prefix,
         )
         results[mode] = check_sample_coverage(dump_dir, 2, 50000)
     return results
 
 
-def verify_broadcast_buffers_ab(exe, dataset, out_dir, arch, batch_size, backend):
+def verify_broadcast_buffers_ab(
+    exe, dataset, out_dir, arch, batch_size, backend, ddp_prefix, ddp_thread_flag
+):
     env = {"INFINI_CONV_BACKEND": backend}
     results = {}
     for flag in ("true", "false"):
@@ -243,7 +263,7 @@ def verify_broadcast_buffers_ab(exe, dataset, out_dir, arch, batch_size, backend
             [
                 f"--arch={arch}",
                 "--device=cuda",
-                "--nthread_per_process=2",
+                ddp_thread_flag,
                 "--ddp_tail_mode=interleaved",
                 f"--broadcast_buffers={flag}",
                 "--log_all_ranks=true",
@@ -260,6 +280,7 @@ def verify_broadcast_buffers_ab(exe, dataset, out_dir, arch, batch_size, backend
             ],
             out_dir / f"bn_bcast_{flag}.log",
             env,
+            launcher_prefix=ddp_prefix,
         )
         s0 = decode_state_dict(dump_dir / "state_rank_0.ckpt")
         s1 = decode_state_dict(dump_dir / "state_rank_1.ckpt")
@@ -292,7 +313,17 @@ def verify_broadcast_buffers_ab(exe, dataset, out_dir, arch, batch_size, backend
     return results
 
 
-def verify_speedup(exe, dataset, out_dir, arch, batch_size, epochs, backend):
+def verify_speedup(
+    exe,
+    dataset,
+    out_dir,
+    arch,
+    batch_size,
+    epochs,
+    backend,
+    ddp_prefix,
+    ddp_thread_flag,
+):
     env = {"INFINI_CONV_BACKEND": backend}
     log_1gpu = run_trainer(
         exe,
@@ -317,7 +348,7 @@ def verify_speedup(exe, dataset, out_dir, arch, batch_size, epochs, backend):
         [
             f"--arch={arch}",
             "--device=cuda",
-            "--nthread_per_process=2",
+            ddp_thread_flag,
             "--ddp_tail_mode=interleaved",
             "--broadcast_buffers=true",
             f"--dataset={dataset}",
@@ -332,6 +363,7 @@ def verify_speedup(exe, dataset, out_dir, arch, batch_size, epochs, backend):
         ],
         out_dir / f"speedup_{arch}_2gpu.log",
         env,
+        launcher_prefix=ddp_prefix,
     )
     ips_1 = parse_metric(
         log_1gpu, r"train_samples=\d+ .*?images_per_second=([0-9.eE+-]+)"
@@ -356,12 +388,14 @@ def verify_speedup(exe, dataset, out_dir, arch, batch_size, epochs, backend):
     }
 
 
-def verify_ddp_resume(exe, dataset, out_dir, arch, batch_size, backend):
+def verify_ddp_resume(
+    exe, dataset, out_dir, arch, batch_size, backend, ddp_prefix, ddp_thread_flag
+):
     env = {"INFINI_CONV_BACKEND": backend}
     common = [
         f"--arch={arch}",
         "--device=cuda",
-        "--nthread_per_process=2",
+        ddp_thread_flag,
         "--ddp_tail_mode=interleaved",
         "--broadcast_buffers=true",
         f"--dataset={dataset}",
@@ -384,12 +418,14 @@ def verify_ddp_resume(exe, dataset, out_dir, arch, batch_size, backend):
         [*common, "--train_steps=6", f"--save_checkpoint={straight_dir}"],
         out_dir / "resume_straight.log",
         env,
+        launcher_prefix=ddp_prefix,
     )
     log_p1 = run_trainer(
         exe,
         [*common, "--train_steps=3", f"--save_checkpoint={part1_dir}"],
         out_dir / "resume_part1.log",
         env,
+        launcher_prefix=ddp_prefix,
     )
     log_p2 = run_trainer(
         exe,
@@ -401,6 +437,7 @@ def verify_ddp_resume(exe, dataset, out_dir, arch, batch_size, backend):
         ],
         out_dir / "resume_part2.log",
         env,
+        launcher_prefix=ddp_prefix,
     )
 
     m_s, o_s, sched_s, ts_s = read_checkpoint_dir(straight_dir)
@@ -450,6 +487,23 @@ def main():
     parser.add_argument("--speedup_epochs", type=int, default=3)
     parser.add_argument("--backend", default="gemm", choices=("gemm", "cudnn"))
     parser.add_argument(
+        "--launcher",
+        choices=("thread", "process"),
+        default="thread",
+        help="2-GPU DDP launch mode: thread (--nthread_per_process=2) or process (infini_run)",
+    )
+    parser.add_argument(
+        "--infini_run",
+        type=Path,
+        default=None,
+        help="Path to infini_run launcher (defaults to sibling of --exe when --launcher=process)",
+    )
+    parser.add_argument(
+        "--numa_bind",
+        action="store_true",
+        help="With --launcher=process, bind each rank to NUMA node LOCAL_RANK via numactl",
+    )
+    parser.add_argument(
         "--step_timeout",
         type=int,
         default=900,
@@ -463,9 +517,56 @@ def main():
     out_dir = args.out.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    summary = {}
+    infini_run_path = args.infini_run or args.exe.with_name("infini_run")
+    numa_wrapper = None
+    if args.launcher == "process":
+        if not infini_run_path.exists():
+            parser.error(f"--infini_run executable not found: {infini_run_path}")
+        if args.numa_bind:
+            numa_wrapper = out_dir / "_numa_exec.sh"
+            numa_wrapper.write_text(
+                "#!/usr/bin/env bash\n"
+                "if command -v numactl >/dev/null 2>&1; then\n"
+                '  rank="${LOCAL_RANK:-0}"\n'
+                '  node=""\n'
+                "  if command -v nvidia-smi >/dev/null 2>&1; then\n"
+                '    bus_id="$(nvidia-smi --id="${rank}" '
+                "--query-gpu=pci.bus_id --format=csv,noheader 2>/dev/null "
+                '| head -n1 | tr "[:upper:]" "[:lower:]" '
+                '| sed -E "s/^00000000:/0000:/")"\n'
+                '    if [ -n "${bus_id}" ] && '
+                '[ -r "/sys/bus/pci/devices/${bus_id}/numa_node" ]; then\n'
+                '      cand="$(cat "/sys/bus/pci/devices/${bus_id}/numa_node")"\n'
+                '      if [ "${cand}" -ge 0 ] 2>/dev/null; then node="${cand}"; fi\n'
+                "    fi\n"
+                "  fi\n"
+                '  if [ -z "${node}" ]; then node="${rank}"; fi\n'
+                '  if numactl --cpunodebind="${node}" --membind="${node}" '
+                "true 2>/dev/null; then\n"
+                '    exec numactl --cpunodebind="${node}" '
+                '--membind="${node}" "$@"\n'
+                '  elif numactl --cpunodebind="${node}" '
+                "true 2>/dev/null; then\n"
+                '    exec numactl --cpunodebind="${node}" "$@"\n'
+                "  fi\n"
+                "fi\n"
+                'exec "$@"\n'
+            )
+            numa_wrapper.chmod(0o755)
+    ddp_prefix, ddp_thread_flag = build_ddp_launch(
+        args.launcher, infini_run_path, numa_wrapper
+    )
+
+    summary = {"launcher": args.launcher, "numa_bind": bool(args.numa_bind)}
     summary["grad_sync"] = verify_grad_sync(
-        args.exe, args.dataset, out_dir, args.arch, batch_size=16, backend="gemm"
+        args.exe,
+        args.dataset,
+        out_dir,
+        args.arch,
+        batch_size=16,
+        backend="gemm",
+        ddp_prefix=ddp_prefix,
+        ddp_thread_flag=ddp_thread_flag,
     )
     summary["tail_coverage"] = verify_tail_modes(
         args.exe,
@@ -474,6 +575,8 @@ def main():
         args.arch,
         batch_size=args.batch_size,
         backend=args.backend,
+        ddp_prefix=ddp_prefix,
+        ddp_thread_flag=ddp_thread_flag,
     )
     summary["broadcast_buffers_ab"] = verify_broadcast_buffers_ab(
         args.exe,
@@ -482,6 +585,8 @@ def main():
         args.arch,
         batch_size=args.batch_size,
         backend=args.backend,
+        ddp_prefix=ddp_prefix,
+        ddp_thread_flag=ddp_thread_flag,
     )
     summary["speedup"] = verify_speedup(
         args.exe,
@@ -491,9 +596,18 @@ def main():
         batch_size=args.batch_size,
         epochs=args.speedup_epochs,
         backend=args.backend,
+        ddp_prefix=ddp_prefix,
+        ddp_thread_flag=ddp_thread_flag,
     )
     summary["ddp_resume"] = verify_ddp_resume(
-        args.exe, args.dataset, out_dir, args.arch, batch_size=16, backend="gemm"
+        args.exe,
+        args.dataset,
+        out_dir,
+        args.arch,
+        batch_size=16,
+        backend="gemm",
+        ddp_prefix=ddp_prefix,
+        ddp_thread_flag=ddp_thread_flag,
     )
 
     report_path = out_dir / "ddp_verification_summary.json"
@@ -503,6 +617,8 @@ def main():
     all_ok = (
         summary["grad_sync"]["pass"]
         and all(v["ok"] for v in summary["tail_coverage"].values())
+        and summary["broadcast_buffers_ab"]["true"]["bn_buffer_max_abs_r0_vs_r1"]
+        <= 1e-5
         and summary["speedup"]["pass"]
         and summary["ddp_resume"]["pass"]
     )

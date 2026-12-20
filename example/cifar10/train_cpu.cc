@@ -112,7 +112,7 @@ std::mutex &LogMutex() {
 
 void EmitLine(const std::string &line) {
   std::lock_guard<std::mutex> lock(LogMutex());
-  std::cout << line << '\n';
+  std::cout << line << '\n' << std::flush;
 }
 
 DistributedTailMode ParseTailMode(const std::string &mode) {
