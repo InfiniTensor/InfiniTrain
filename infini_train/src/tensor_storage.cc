@@ -334,37 +334,51 @@ void CheckViewInput(const Tensor &input) {
 }
 }  // namespace
 
+// Slice has checked the logical intervals and normalized their endpoints.
 std::shared_ptr<Tensor> Tensor::SliceAlias(
-    const std::vector<int64_t> &starts, const std::vector<int64_t> &ends,
+    const std::vector<int64_t> &starts, const std::vector<int64_t> &sizes,
     const std::vector<int64_t> &steps) const {
   CheckViewInput(*this);
-  auto sizes = dims_;
   auto strides = strides_;
   auto offset = storage_offset_;
-  if (starts.size() != sizes.size() || ends.size() != sizes.size() ||
-      steps.size() != sizes.size())
-    throw std::invalid_argument("Slice rank mismatch");
   for (size_t d = 0; d < sizes.size(); ++d) {
-    const auto first = starts[d] < 0 ? starts[d] + dims_[d] : starts[d];
-    const auto end = ends[d] < 0 ? ends[d] + dims_[d] : ends[d];
-    if (first < 0 || first > end || end > dims_[d] || steps[d] <= 0)
-      throw std::invalid_argument("invalid Slice interval or step");
-    const auto length = end - first;
-    sizes[d] = length / steps[d] + (length % steps[d] != 0);
-    offset = CheckedSum(offset, CheckedProduct(first, strides_[d]));
+    offset = CheckedSum(offset, CheckedProduct(starts[d], strides_[d]));
     strides[d] = CheckedProduct(strides_[d], steps[d]);
   }
+  // Multiple valid starts can combine past the end of an empty view.
+  // Keep representable offsets, including one-past, without forming a pointer.
+  if (std::find(sizes.begin(), sizes.end(), 0) != sizes.end()) {
+    const auto capacity = buffer_->Size() / kDataTypeToSize.at(dtype_);
+    offset = std::min(offset, static_cast<int64_t>(capacity));
+  }
   return MakeAlias(sizes, strides, offset);
+}
+
+std::shared_ptr<Tensor> Tensor::PermuteAlias(const std::vector<int64_t> &order,
+                                             bool inverse) const {
+  CheckViewInput(*this);
+  if (order.size() != dims_.size())
+    throw std::invalid_argument("Permute rank mismatch");
+  std::vector<int64_t> sizes(order.size()), strides(order.size());
+  std::vector<bool> seen(order.size());
+  for (size_t i = 0; i < order.size(); ++i) {
+    const auto axis = static_cast<size_t>(NormalizeAxis(order[i]));
+    if (seen[axis]) throw std::invalid_argument("duplicate Permute axis");
+    seen[axis] = true;
+    // Forward axis i comes from axis order[i]. Backward sends it back.
+    const auto from = inverse ? i : axis;
+    const auto to = inverse ? axis : i;
+    sizes[to] = dims_[from];
+    strides[to] = strides_[from];
+  }
+  return MakeAlias(sizes, strides, storage_offset_);
 }
 
 std::shared_ptr<Tensor> Tensor::TransposeAlias(int64_t dim0,
                                                int64_t dim1) const {
   CheckViewInput(*this);
-  const auto rank = static_cast<int64_t>(dims_.size());
-  if (dim0 < 0) dim0 += rank;
-  if (dim1 < 0) dim1 += rank;
-  if (dim0 < 0 || dim1 < 0 || dim0 >= rank || dim1 >= rank)
-    throw std::out_of_range("Transpose axis out of range");
+  dim0 = NormalizeAxis(dim0);
+  dim1 = NormalizeAxis(dim1);
   auto sizes = dims_;
   auto strides = strides_;
   std::swap(sizes[dim0], sizes[dim1]);

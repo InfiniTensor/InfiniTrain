@@ -24,6 +24,7 @@ class Event;
 namespace autograd {
 class Function;
 class FunctionCtx;
+class Permute;
 class Slice;
 class Transpose;
 class AccumulateGrad;
@@ -211,7 +212,12 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   std::vector<std::shared_ptr<Tensor>> Split(int split_size, int dim = 0);
   std::shared_ptr<Tensor> Gather(int dim, const std::shared_ptr<Tensor> &index);
 
-  std::shared_ptr<Tensor> Transpose(int dim0, int dim1);
+  // Enable LayoutOptions::shared_views before building a view graph.
+  // Legacy graphs retain copying Slice/Transpose. Narrow and Permute
+  // require shared views. Slice uses strict half-open bounds and step > 0.
+  std::shared_ptr<Tensor> Transpose(int64_t dim0, int64_t dim1);
+  std::shared_ptr<Tensor> Permute(const std::vector<int64_t> &dims);
+  std::shared_ptr<Tensor> Narrow(int64_t dim, int64_t start, int64_t length);
   std::shared_ptr<Tensor> Slice(const std::vector<int64_t> &starts,
                                 const std::vector<int64_t> &ends,
                                 const std::vector<int64_t> &steps);
@@ -317,10 +323,14 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   friend class LayoutDispatchTest;
   friend class autograd::FunctionCtx;
   friend class autograd::Function;
+  friend class autograd::Permute;
   friend class autograd::Slice;
   friend class autograd::Transpose;
+  int64_t NormalizeAxis(int64_t dim) const;
+  std::shared_ptr<Tensor> PermuteAlias(const std::vector<int64_t> &order,
+                                       bool inverse) const;
   std::shared_ptr<Tensor> SliceAlias(const std::vector<int64_t> &starts,
-                                     const std::vector<int64_t> &ends,
+                                     const std::vector<int64_t> &sizes,
                                      const std::vector<int64_t> &steps) const;
   std::shared_ptr<Tensor> TransposeAlias(int64_t dim0, int64_t dim1) const;
   friend class autograd::AccumulateGrad;

@@ -57,6 +57,21 @@ class Transpose : public Function {
   int64_t dim1_ = 0;
 };
 
+class Permute : public Function {
+ public:
+  static constexpr char kType[] = "PermuteFunction";
+
+  explicit Permute(const std::vector<int64_t> &dims)
+      : Function(kType, StrideSupport::kSharedViews), dims_(dims) {}
+  std::vector<std::shared_ptr<Tensor>> Forward(
+      const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
+  std::vector<std::shared_ptr<Tensor>> Backward(
+      const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
+
+ private:
+  const std::vector<int64_t> dims_;
+};
+
 class Mask : public Function {
  public:
   static constexpr char kType[] = "MaskFunction";

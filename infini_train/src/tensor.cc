@@ -28,6 +28,7 @@
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
+#include "infini_train/include/layout_dispatch.h"
 #include "infini_train/include/nn/init.h"
 
 namespace infini_train {
@@ -310,10 +311,7 @@ std::shared_ptr<Tensor> Tensor::Slice(const std::vector<int64_t> &starts,
 
 std::shared_ptr<Tensor> Tensor::Slice(int64_t dim, int64_t start, int64_t end,
                                       int64_t step) {
-  const auto rank = static_cast<int64_t>(dims_.size());
-  if (dim < 0) dim += rank;
-  if (dim < 0 || dim >= rank)
-    throw std::out_of_range("Slice axis out of range");
+  dim = NormalizeAxis(dim);
   std::vector<int64_t> starts(dims_.size(), 0);
   std::vector<int64_t> ends = dims_;
   std::vector<int64_t> steps(dims_.size(), 1);
@@ -324,7 +322,31 @@ std::shared_ptr<Tensor> Tensor::Slice(int64_t dim, int64_t start, int64_t end,
   return Slice(starts, ends, steps);
 }
 
-std::shared_ptr<Tensor> Tensor::Transpose(int dim0, int dim1) {
+int64_t Tensor::NormalizeAxis(int64_t dim) const {
+  const auto rank = static_cast<int64_t>(dims_.size());
+  if (dim < -rank || dim >= rank)
+    throw std::out_of_range("tensor axis out of range");
+  return dim < 0 ? dim + rank : dim;
+}
+
+std::shared_ptr<Tensor> Tensor::Narrow(int64_t dim, int64_t start,
+                                       int64_t length) {
+  if (!CurrentLayoutOptions().shared_views)
+    throw std::logic_error("Narrow requires shared views");
+  dim = NormalizeAxis(dim);
+  const auto size = dims_[dim];
+  if (start < 0) start += size;
+  if (start < 0 || start > size || length < 0 || length > size - start)
+    throw std::invalid_argument("invalid Narrow start or length");
+  return Slice(dim, start, start + length);
+}
+
+std::shared_ptr<Tensor> Tensor::Permute(const std::vector<int64_t> &dims) {
+  return std::make_shared<autograd::Permute>(dims)->Apply(
+      {shared_from_this()})[0];
+}
+
+std::shared_ptr<Tensor> Tensor::Transpose(int64_t dim0, int64_t dim1) {
   return std::make_shared<autograd::Transpose>(dim0, dim1)
       ->Apply({shared_from_this()})[0];
 }
