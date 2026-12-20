@@ -19,6 +19,9 @@ class DistributedDataParallelConfig {
   // Max capacity for each bucket(in MB).
   size_t first_bucket_cap_mb = kFirstBucketCapMB;
   size_t normal_bucket_cap_mb = kNormalBucketCapMB;
+  // Optional byte-granular overrides (> 0 takes precedence over *_mb).
+  size_t first_bucket_cap_bytes = 0;
+  size_t normal_bucket_cap_bytes = 0;
 
   // When set true, map param.grad directly to the slice of bucket.flat(same
   // address in memory) instead of memcpy.
@@ -76,5 +79,9 @@ class DistributedDataParallelConfig {
 
   // Whether to pad bucket sizes to improve NCCL bus bandwidth utilization.
   bool pad_buckets_for_high_nccl_busbw = false;
+
+  // Whether to broadcast module buffers (e.g., BatchNorm running statistics)
+  // from rank 0 in the dense data-parallel group before each training forward.
+  bool broadcast_buffers = false;
 };
 }  // namespace infini_train::nn::parallel

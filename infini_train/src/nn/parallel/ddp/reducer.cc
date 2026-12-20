@@ -273,19 +273,19 @@ void Reducer::RebuildBuckets() {
     }
   }
 
-  std::vector<std::shared_ptr<Tensor>> tensors_in_order;
-  tensors_in_order.reserve(full_order.size());
-  for (auto global_idx : full_order) {
-    CHECK_LT(global_idx, params_.size());
-    tensors_in_order.push_back(params_[global_idx]);
-  }
-
-  const size_t first_cap_bytes = ddp_config_.first_bucket_cap_mb * kBytesPerMB;
+  const size_t first_cap_bytes =
+      ddp_config_.first_bucket_cap_bytes > 0
+          ? ddp_config_.first_bucket_cap_bytes
+          : ddp_config_.first_bucket_cap_mb * kBytesPerMB;
   const size_t normal_cap_bytes =
-      ddp_config_.normal_bucket_cap_mb * kBytesPerMB;
+      ddp_config_.normal_bucket_cap_bytes > 0
+          ? ddp_config_.normal_bucket_cap_bytes
+          : ddp_config_.normal_bucket_cap_mb * kBytesPerMB;
   std::vector<size_t> bucket_size_limits = {first_cap_bytes, normal_cap_bytes};
-  auto new_bucket_indices = ComputeBucketAssignmentBySize(
-      tensors_in_order, bucket_size_limits, full_order);
+  // Pass params_ (not a reordered copy) because ComputeBucketAssignmentBySize
+  // indexes tensors[idx_in_order] using each global index in full_order.
+  auto new_bucket_indices =
+      ComputeBucketAssignmentBySize(params_, bucket_size_limits, full_order);
 
   InitializeBuckets(new_bucket_indices);
 }
@@ -430,6 +430,28 @@ void Reducer::MarkVariableReadyDense(size_t variable_index) {
 
 void Reducer::MarkBucketReady(size_t bucket_index) {
   // NOTE(zbl): Assume mutex is on when entering this function
+  if (!has_rebuilt_bucket_) {
+    // On the very first iteration, defer launching overlapped collectives until
+    // all buckets on this rank are ready. This avoids single-process
+    // multi-thread deadlocks between an in-flight NCCL collective and
+    // cold-start CUDA mempool growth / cuDNN algorithm selection on peer ranks,
+    // while still recording the exact grad-ready order for RebuildBuckets().
+    for (const auto &bucket : buckets_) {
+      if (bucket.pending != 0) {
+        return;
+      }
+    }
+    for (size_t i = 0; i < buckets_.size(); ++i) {
+      FinalizeBucketDense(i);
+    }
+    next_bucket_ = buckets_.size();
+    all_buckets_ready_this_iter_ = true;
+    if (!grad_ready_order_indices_.empty()) {
+      need_rebuild_ = true;
+    }
+    return;
+  }
+
   if (bucket_index > next_bucket_) {
     // Only when bucket_index == next_bucket_ will we launch all-reduce
     // bucket_index > next_bucket_ means that there are still buckets before

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstddef>
 #include <memory>
 #include <unordered_map>
 #include <vector>
@@ -45,6 +46,8 @@ class DistributedDataParallel : public nn::Module {
 
   void FinishGradSync();
 
+  void BroadcastBuffers();
+
   DistributedDataParallelConfig ddp_config() const;
 
   const std::vector<std::shared_ptr<ParamAndGradBuffer>> &param_grad_buffers()
@@ -67,6 +70,8 @@ class DistributedDataParallel : public nn::Module {
       const std::vector<std::shared_ptr<Tensor>> &params);
   void OnGradReady(const std::shared_ptr<Tensor> &param);
   void SetIsLastMicrobatch(bool is_last_microbatch);
+  bool PrepareCoalescedBroadcastBuffers(
+      const std::vector<std::shared_ptr<Tensor>> &buffers);
 
  private:
   // Whether to enable grad sync on last microbatch (DDP naive path)
@@ -86,6 +91,13 @@ class DistributedDataParallel : public nn::Module {
   std::vector<std::shared_ptr<ParamAndGradBucketGroup>> bucket_groups_;
   std::unordered_map<Tensor *, std::shared_ptr<ParamAndGradBucketGroup>>
       param_to_bucket_group_;
+
+  // Cached state for coalesced single-collective BroadcastBuffers().
+  std::vector<std::shared_ptr<Tensor>> cached_broadcast_buffers_;
+  std::vector<const void *> cached_broadcast_ptrs_;
+  std::shared_ptr<Tensor> coalesced_broadcast_flat_;
+  std::shared_ptr<Tensor> coalesced_broadcast_meta_;
+  size_t coalesced_broadcast_total_bytes_ = 0;
 };
 
 }  // namespace infini_train::nn::parallel
