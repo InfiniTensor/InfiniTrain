@@ -96,6 +96,29 @@ void CudaGuardImpl::InitSingleHandle(Device device) {
   CUDA_CHECK(cudaSetDevice(current_device));
 }
 
+// Release explicitly while CUDA is alive. Static destruction can run too
+// late. A handle reserved by another thread must stay in the pool.
+void CudaGuardImpl::ReleaseUnusedBlasHandles() {
+  for (int idx = 0; idx < kMaxGpus; ++idx) {
+    std::vector<std::shared_ptr<CudaBlasHandle>> unused;
+    {
+      std::lock_guard<std::mutex> lock(cuda_blas_handle_pool.mutex);
+      cuda_blas_handles[idx].reset();
+      std::erase_if(cuda_blas_handle_pool.handles[idx],
+                    [&](const auto &handle) {
+                      if (handle.use_count() != 1) return false;
+                      unused.push_back(handle);
+                      return true;
+                    });
+    }
+    if (unused.empty()) continue;
+    // cublasDestroy can synchronize. Don't hold the pool lock here.
+    DeviceGuard guard(Device(Device::DeviceType::kCUDA, idx));
+    for (const auto &handle : unused)
+      CUBLAS_CHECK(cublasDestroy(handle->cublas_handle()));
+  }
+}
+
 CudaGuardImpl::CudaGuardImpl() {}
 
 // device

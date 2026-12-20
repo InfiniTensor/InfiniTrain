@@ -16,6 +16,10 @@ class CudaGuardImpl final : public DeviceGuardImpl {
 
   static void InitSingleHandle(Device device);
 
+  // Release the caller's reservations and drain idle handles before CUDA
+  // teardown. The caller must have finished using its borrowed handles.
+  static void ReleaseUnusedBlasHandles();
+
   CudaGuardImpl();
 
   // device

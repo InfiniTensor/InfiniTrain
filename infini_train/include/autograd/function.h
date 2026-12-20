@@ -7,13 +7,13 @@
 #include <memory>
 #include <optional>
 #include <string>
-#include <utility>
 #include <vector>
 
 #include "infini_train/include/autocast.h"
 #include "infini_train/include/layout_dispatch.h"
 
 namespace infini_train {
+enum class DataType : int8_t;
 class Tensor;
 class HookHandle;
 template <typename HookType>
@@ -137,7 +137,12 @@ class Function : public std::enable_shared_from_this<Function> {
   LayoutOptions layout_options_ = CurrentLayoutOptions();
 
  private:
-  std::vector<std::pair<std::shared_ptr<Function>, int>> next_functions_;
+  struct InputEdge {
+    std::shared_ptr<Function> function;
+    int output_idx;
+    DataType dtype;
+  };
+  std::vector<InputEdge> next_functions_;
   int dependencies_number_ = 0;
   int dependencies_reached_ = 0;
   int grad_outputs_reached_ = 0;

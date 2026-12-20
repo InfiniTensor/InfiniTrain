@@ -3,6 +3,7 @@
 #include <ostream>
 #include <stdexcept>
 #include <unordered_map>
+#include <utility>
 
 #include "glog/logging.h"
 
@@ -12,6 +13,7 @@
 #include "infini_train/include/autograd/transform.h"
 #include "infini_train/include/common/hook.h"  // IWYU pragma: keep
 #include "infini_train/include/core/runtime/device_guard.h"
+#include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
@@ -309,16 +311,18 @@ std::vector<std::shared_ptr<Tensor>> Function::Apply(
       for (int idx = 0; idx < input_tensors.size(); ++idx) {
         const auto &input_tensor = input_tensors[idx];
         if (!input_tensor) {
-          next_functions_.emplace_back(nullptr, 0);
+          next_functions_.push_back({});
           continue;
         }
         if (input_tensor->requires_grad() && input_tensor->is_leaf()) {
           // A segment promoted to a leaf may have a nonzero source
           // index. Every leaf accumulator has exactly one destination.
-          next_functions_.emplace_back(input_tensor->grad_accumulator(), 0);
+          next_functions_.push_back(
+              {input_tensor->grad_accumulator(), 0, input_tensor->Dtype()});
         } else {
-          next_functions_.emplace_back(input_tensor->grad_fn(),
-                                       input_tensor->output_idx());
+          next_functions_.push_back({input_tensor->grad_fn(),
+                                     input_tensor->output_idx(),
+                                     input_tensor->Dtype()});
         }
       }
     }
@@ -380,8 +384,8 @@ void Function::RunBackward(const std::shared_ptr<Tensor> &seed,
       if (layout_options_.shared_views) node->ctx_.CheckSavedVersions();
       // A pending multi-output node has already counted its outgoing edges.
       if (node->dependencies_number_) continue;
-      for (const auto &[next, slot] : node->next_functions_) {
-        if (next) pending.push_back(next);
+      for (const auto &edge : node->next_functions_) {
+        if (edge.function) pending.push_back(edge.function);
       }
     }
   }
@@ -472,11 +476,24 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
     dependencies_number_ = 0;
 
     CHECK_EQ(grad_inputs.size(), next_functions_.size());
+    // Autocast changes compute inputs and BF16 products yield FP32 gradients.
+    // Restore the original floating edge type before publishing any branch:
+    // inverse views and sibling contributions meet before AccumulateGrad.
+    if (layout_options_.shared_views) {
+      for (size_t i = 0; i < grad_inputs.size(); ++i) {
+        const auto &edge = next_functions_[i];
+        auto &grad = grad_inputs[i];
+        if (edge.function && grad && grad->Dtype() != edge.dtype &&
+            IsFloatingPointDType(grad->Dtype()) &&
+            IsFloatingPointDType(edge.dtype))
+          grad = std::make_shared<Tensor>(grad->To(edge.dtype));
+      }
+    }
     auto propagate_grad_input = [&](size_t idx) {
       auto grad_input = std::move(grad_inputs[idx]);
-      auto &[next_function, output_idx] = next_functions_[idx];
-      if (grad_input && next_function) {
-        next_function->BackwardPartial(std::move(grad_input), output_idx);
+      const auto &edge = next_functions_[idx];
+      if (grad_input && edge.function) {
+        edge.function->BackwardPartial(std::move(grad_input), edge.output_idx);
       }
       grad_inputs[idx].reset();
     };
@@ -489,14 +506,14 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
     // retention pattern, so flush AccumulateGrad edges before recursing
     // into non-leaf activation edges.
     for (size_t idx = 0; idx < grad_inputs.size(); ++idx) {
-      const auto &next_function = next_functions_[idx].first;
+      const auto &next_function = next_functions_[idx].function;
       if (next_function &&
           std::dynamic_pointer_cast<AccumulateGrad>(next_function)) {
         propagate_grad_input(idx);
       }
     }
     for (size_t idx = 0; idx < grad_inputs.size(); ++idx) {
-      const auto &next_function = next_functions_[idx].first;
+      const auto &next_function = next_functions_[idx].function;
       if (next_function &&
           !std::dynamic_pointer_cast<AccumulateGrad>(next_function)) {
         propagate_grad_input(idx);

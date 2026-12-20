@@ -212,7 +212,8 @@ void LayoutPlan::CheckGradientBindings(
 
 void LayoutPlan::PlanLayout(std::initializer_list<LayoutOperand> operands,
                             const char *compact, const char *strided,
-                            bool allow_legacy, const char *direct_reason) {
+                            bool allow_legacy, const char *direct_reason,
+                            const char *packing_reason) {
   if (!operands.size()) Reject("missing_operands");
   const Tensor &first = operands.begin()->tensor;
   bool linear = true;
@@ -256,7 +257,7 @@ void LayoutPlan::PlanLayout(std::initializer_list<LayoutOperand> operands,
     Select(LayoutPath::kLegacy, compact,
            force ? "forced_legacy" : "missing_kernel");
   } else if (!linear) {
-    Select(LayoutPath::kMaterialize, compact, "layout_unsupported");
+    Select(LayoutPath::kMaterialize, compact, packing_reason);
   } else {
     Select(LayoutPath::kDirect, compact,
            direct_reason ? direct_reason : "contiguous");

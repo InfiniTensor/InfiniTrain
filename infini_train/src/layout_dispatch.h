@@ -54,7 +54,8 @@ class LayoutPlan {
   void PlanLayout(std::initializer_list<LayoutOperand> operands,
                   const char *compact, const char *strided = nullptr,
                   bool allow_legacy = false,
-                  const char *direct_reason = nullptr);
+                  const char *direct_reason = nullptr,
+                  const char *packing_reason = "layout_unsupported");
   bool PlanCopy(const Tensor &src, const Tensor &dst, bool initializing);
   void Output(const Tensor &output);
   void Empty();
