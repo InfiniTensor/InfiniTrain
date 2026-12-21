@@ -1,0 +1,12 @@
+resnet18-32-b8 0 0
+mobilenet_v2-32-b8 0 0
+resnet18-64-b8 0 0
+mobilenet_v2-64-b8 0 0
+resnet18-32-b1 0 0
+mobilenet_v2-32-b1 0 0
+resnet18-64-b1 0 0
+mobilenet_v2-64-b1 0 0
+resnet18-32-b128 0 0
+mobilenet_v2-32-b128 0 0
+resnet18-64-b128 0 0
+mobilenet_v2-64-b128 0 0

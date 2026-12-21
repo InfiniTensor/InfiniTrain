@@ -177,3 +177,15 @@ cmake -S . -B build/cuda -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TEST=ON \
   -DCMAKE_CUDA_ARCHITECTURES=120 -DCUDNN_FRONTEND_INCLUDE_DIR="$CUDNN_FRONTEND_INCLUDE_DIR"
 cmake --build build/cuda -j8 --target cifar_resnet18 cifar_mobilenet_v2
 ```
+
+## 9. 12 月 21 日有卡 CUDA 复测
+
+复测使用个人 Fork 提交 `51f8f50525e02e812d439cff95bbc8b82f967ca7` 对应源码。设备为 RTX 5090，驱动 610.43.02、CUDA 12.8.61、cuDNN 9.7。开启 CUDA、测试和可选 cuDNN，关闭 NCCL，编译 `sm_120`。完成完整构建后 CTest 316 项通过、20 项跳过、0 项失败，10 项 CUDA 测试全部通过。
+
+两款模型分别完成 3 步 CUDA 短训、checkpoint 独立重载和完整测试集评估。ResNet-18 训练内和重载评估都命中 999/10,000。MobileNetV2 都命中 1,000/10,000。短训结果用于验证运行链路，不代表 20 轮精度。
+
+CUDA 三步对齐覆盖两款模型、batch 1/8/128、32×32/64×64，共 12 格。与确定性 PyTorch CUDA 参考比较，12 格全部通过，17,220 个张量检查无失败。Logits 最大绝对误差为 `2.861e-6`，relative L2 最大值为 `1.477e-6`。参数梯度 3,960 项、模型与 BN 状态 7,848 项逐元素一致。Loss 最大绝对误差 `9.537e-7`，多步 loss 相对误差最大值 `1.898e-7`。
+
+严格对齐官方状态仍为 `PARTIAL`。这组 CUDA 结果使用确定性 PyTorch 参考，历史参考下出现的差异仍待评审确认。完整分项见 [CUDA 复测结果](cuda-20261221/README.md)、[逐组误差表](cuda-20261221/summary.csv) 和 [12 格张量对照](cuda-20261221/matrix/)。
+
+![12 月 21 日 CUDA 测试结果](cuda-log-20261221.png)
