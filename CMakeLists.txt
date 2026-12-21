@@ -115,7 +115,11 @@ if(USE_CUDA)
   file(GLOB_RECURSE CUDA_KERNELS ${PROJECT_SOURCE_DIR}/infini_train/src/*.cu)
 
   add_library(infini_train_cuda_kernels STATIC ${CUDA_KERNELS})
-  set_target_properties(infini_train_cuda_kernels PROPERTIES CUDA_ARCHITECTURES "75;80;90")
+  if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+    set(CMAKE_CUDA_ARCHITECTURES "75;80;90")
+  endif()
+  set_target_properties(infini_train_cuda_kernels PROPERTIES
+    CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
 
   target_link_libraries(infini_train_cuda_kernels
     PUBLIC
@@ -239,6 +243,19 @@ add_executable(mnist
   example/mnist/net.cc
 )
 link_infini_train_exe(mnist)
+
+add_executable(cifar10
+  example/cifar10/main.cc
+  example/cifar10/dataset.cc
+  example/cifar10/net.cc
+)
+link_infini_train_exe(cifar10)
+
+add_executable(cifar10_precision_check
+  example/cifar10/precision_check.cc
+  example/cifar10/net.cc
+)
+link_infini_train_exe(cifar10_precision_check)
 
 add_executable(gpt2
   example/gpt2/main.cc
