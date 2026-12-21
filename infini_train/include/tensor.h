@@ -160,6 +160,11 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
 
   std::shared_ptr<Tensor> RepeatInterleave(int64_t repeat, int64_t dim);
 
+  std::shared_ptr<Tensor> Narrow(int64_t dim, int64_t start, int64_t length);
+  std::shared_ptr<Tensor> Permute(const std::vector<int64_t> &axes);
+  std::shared_ptr<Tensor> Reshape(const std::vector<int64_t> &shape);
+  std::shared_ptr<Tensor> Expand(const std::vector<int64_t> &sizes);
+  std::vector<std::shared_ptr<Tensor>> Chunk(int chunks, int dim = 0);
   std::shared_ptr<Tensor> View(const std::vector<int64_t> &dims);
   std::shared_ptr<Tensor> Contiguous();
   bool IsContiguous() const;

@@ -18,11 +18,11 @@
 #include "glog/logging.h"
 
 #include "infini_train/include/autograd/accumulate.h"
+#include "infini_train/include/autograd/contiguous.h"
 #include "infini_train/include/autograd/elementwise.h"
 #include "infini_train/include/autograd/function.h"
 #include "infini_train/include/autograd/gather.h"
 #include "infini_train/include/autograd/matmul.h"
-#include "infini_train/include/autograd/no_op.h"
 #include "infini_train/include/autograd/outer.h"
 #include "infini_train/include/autograd/reduction.h"
 #include "infini_train/include/autograd/transform.h"
@@ -31,6 +31,7 @@
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/nn/init.h"
+#include "infini_train/include/stride_feedback.h"
 #include "infini_train/include/tensor_layout.h"
 
 namespace infini_train {
@@ -237,6 +238,11 @@ Tensor Tensor::To(Device device) {
     return new_tensor;
   }
 
+  if (!IsContiguous()) {
+    StrideFeedback::Record("ToDevice", 0, *this, StridePath::kMaterialized,
+                           "cross-device transfer");
+    return Contiguous()->To(device);
+  }
   Tensor new_tensor;
   if (device.type() == Device::DeviceType::kCPU) {
     // D2H
@@ -536,6 +542,10 @@ std::vector<std::shared_ptr<Tensor>> Tensor::Split(int split_size, int dim) {
   if (dim < 0) {
     dim += dims_.size();
   }
+  CHECK_GT(split_size, 0);
+  CHECK_GE(dim, 0);
+  CHECK_LT(dim, dims_.size());
+  if (!dims_[dim]) return {View(dims_)};
   return std::make_shared<autograd::Split>(split_size, dim)
       ->Apply({shared_from_this()});
 }
@@ -556,13 +566,15 @@ std::shared_ptr<Tensor> Tensor::RepeatInterleave(int64_t repeat, int64_t dim) {
       ->Apply({shared_from_this()})[0];
 }
 
-std::shared_ptr<Tensor> Tensor::View(const std::vector<int64_t> &dims) {
-  return std::make_shared<autograd::NoOp>(dims)->Apply({shared_from_this()})[0];
-}
-
 std::shared_ptr<Tensor> Tensor::Contiguous() {
-  return std::make_shared<autograd::NoOp>(dims_)->Apply(
-      {shared_from_this()})[0];
+  if (IsContiguous()) {
+    return shared_from_this();
+  }
+  auto result =
+      std::make_shared<autograd::Contiguous>()->Apply({shared_from_this()})[0];
+  result->sequence_parallel_ = sequence_parallel_;
+  result->is_expert_parallel_ = is_expert_parallel_;
+  return result;
 }
 
 bool Tensor::IsContiguous() const {
@@ -588,7 +600,7 @@ std::shared_ptr<Tensor> Tensor::Flatten(int64_t start, int64_t end) {
     }
   }
 
-  return Contiguous()->View(new_shape);
+  return Reshape(new_shape);
 }
 
 std::shared_ptr<Tensor> Tensor::Squeeze(int64_t dim) {
@@ -604,7 +616,7 @@ std::shared_ptr<Tensor> Tensor::Squeeze(int64_t dim) {
 
   new_shape.erase(new_shape.begin() + dim);
 
-  return Contiguous()->View(new_shape);
+  return Reshape(new_shape);
 }
 
 std::shared_ptr<Tensor> Tensor::Unsqueeze(int64_t dim) {
@@ -617,7 +629,7 @@ std::shared_ptr<Tensor> Tensor::Unsqueeze(int64_t dim) {
   std::vector<int64_t> new_shape = dims_;
   new_shape.insert(new_shape.begin() + dim, 1);
 
-  return Contiguous()->View(new_shape);
+  return Reshape(new_shape);
 }
 
 std::shared_ptr<Tensor> Tensor::Slice(const std::vector<int64_t> &starts,
@@ -652,7 +664,10 @@ std::shared_ptr<Tensor> Tensor::Transpose(int dim0, int dim1) {
 
 std::shared_ptr<Tensor> Tensor::MaskedFill(const std::shared_ptr<Tensor> &mask,
                                            float value) {
-  return std::make_shared<autograd::Mask>(mask, value)
+  if (!mask->IsContiguous())
+    StrideFeedback::Record("MaskedFill", 1, *mask, StridePath::kMaterialized,
+                           "mask must be dense");
+  return std::make_shared<autograd::Mask>(mask->Contiguous(), value)
       ->Apply({shared_from_this()})[0];
 }
 
