@@ -275,6 +275,15 @@ add_executable(mnist
 )
 link_infini_train_exe(mnist)
 
+add_executable(cifar_resnet18 example/cifar10/resnet_main.cc example/cifar10/resnet18.cc
+  example/cifar10/basic_block.cc example/cifar10/cifar_dataset.cc)
+link_infini_train_exe(cifar_resnet18)
+
+add_executable(cifar_mobilenet_v2 example/cifar10/resnet_main.cc example/cifar10/mobilenet_v2.cc
+  example/cifar10/cifar_dataset.cc)
+target_compile_definitions(cifar_mobilenet_v2 PRIVATE CIFAR_MOBILENET_V2)
+link_infini_train_exe(cifar_mobilenet_v2)
+
 add_executable(gpt2
   example/gpt2/main.cc
   example/common/tiny_shakespeare_dataset.cc
