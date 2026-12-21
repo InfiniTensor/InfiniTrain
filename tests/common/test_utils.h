@@ -110,6 +110,16 @@ inline void ExpectTensorNear(const std::shared_ptr<Tensor> &val1, float val2,
     }                                  \
   } while (0)
 
+// A death test forks, and the child cannot reinitialize an accelerator, so a
+// statement that reaches the device aborts before the check under test runs.
+// Assert the rejection on CPU and keep the rest of the case on every device.
+#define EXPECT_DEATH_ON_CPU(statement, matcher) \
+  do {                                          \
+    if (!IsAccelerator()) {                     \
+      EXPECT_DEATH(statement, matcher);         \
+    }                                           \
+  } while (0)
+
 class InfiniTrainTest : public ::testing::TestWithParam<Device::DeviceType> {
  protected:
   Device GetDevice() const;

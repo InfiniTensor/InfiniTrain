@@ -147,10 +147,10 @@ TEST_P(TensorStrideTest, StridedWriteSafety) {
         .Call<void>(src, dst);
   };
   Tensor other({4}, DataType::kFLOAT32, GetDevice());
-  EXPECT_DEATH(copy(source, other.AsStrided({4}, {0}, 0)), "overlap");
-  EXPECT_DEATH(copy(storage.AsStrided({2, 2}, {2, 1}, 0),
-                    other.AsStrided({2, 2}, {1, 1}, 0)),
-               "overlap");
+  EXPECT_DEATH_ON_CPU(copy(source, other.AsStrided({4}, {0}, 0)), "overlap");
+  EXPECT_DEATH_ON_CPU(copy(storage.AsStrided({2, 2}, {2, 1}, 0),
+                           other.AsStrided({2, 2}, {1, 1}, 0)),
+                      "overlap");
   copy(source, target);
   ExpectTensorFloatEqual(target, {1, 2, 3, 4});
 }
@@ -166,12 +166,12 @@ TEST_P(TensorStrideTest, InterleavedCopyDestination) {
         .Call<void>(source.AsStrided(dims, Shape(dims.size(), 0), 0),
                     storage.AsStrided(dims, strides, 0));
   };
-  EXPECT_DEATH(copy({3, 2}, {2, 2}), "overlap");
+  EXPECT_DEATH_ON_CPU(copy({3, 2}, {2, 2}), "overlap");
   Dispatcher::Instance()
       .GetKernel({GetDevice().type(), "StridedCopyInto"})
       .Call<void>(source.Detach(), storage.AsStrided({3, 2}, {2, 3}, 0));
   ExpectTensorFloatEqual(storage.Detach(), {1, -1, 3, 2, 5, 4, -1, 6});
-  EXPECT_DEATH(copy({2, 2, 2}, {1, 2, 3}), "overlap");
+  EXPECT_DEATH_ON_CPU(copy({2, 2, 2}, {1, 2, 3}), "overlap");
   Tensor larger({11}, DataType::kFLOAT32, GetDevice());
   larger.Detach()->Fill(-1);
   Dispatcher::Instance()
