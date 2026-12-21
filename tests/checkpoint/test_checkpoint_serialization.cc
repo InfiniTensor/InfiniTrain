@@ -586,6 +586,27 @@ TEST(CheckpointOptimizerShardingTest, AdamMomentUsesOptimizerStateDtype) {
   EXPECT_EQ(optimizer.tensors.at("adam.v.weight").dtype, DataType::kFLOAT32);
 }
 
+TEST(CheckpointOptimizerShardingTest, SGDVelocityReusesModelShardMetadata) {
+  ShardedStateDict model;
+  model.tensors["weight"] = {.key = "weight",
+                             .dtype = DataType::kFLOAT32,
+                             .global_shape = {8, 4},
+                             .local_shape = {4, 4},
+                             .global_offset = {4, 0},
+                             .axis_fragmentations = {2, 1}};
+  auto velocity = std::make_shared<Tensor>(std::vector<int64_t>{4, 4},
+                                           DataType::kFLOAT32, Device());
+
+  const auto optimizer = checkpoint::BuildOptimizerShardedStateDict(
+      model, {{"sgd.velocity.weight", velocity}});
+  ASSERT_TRUE(optimizer.tensors.contains("sgd.velocity.weight"));
+  const auto &state = optimizer.tensors.at("sgd.velocity.weight");
+  EXPECT_EQ(state.global_shape, model.tensors.at("weight").global_shape);
+  EXPECT_EQ(state.local_shape, model.tensors.at("weight").local_shape);
+  EXPECT_EQ(state.global_offset, model.tensors.at("weight").global_offset);
+  EXPECT_EQ(state.local_key, "sgd.velocity.weight");
+}
+
 TEST(CheckpointLoadPlannerTest, RejectsUnknownCheckpointDtype) {
   auto metadata = Checkpoint::CheckpointMetadata{};
   metadata.tensors = {MakeSavedShard("weight", 1, 0, 16, "rank_0/model.ckpt")};

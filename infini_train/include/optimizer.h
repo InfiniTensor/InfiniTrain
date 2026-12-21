@@ -61,6 +61,8 @@ class Optimizer {
 };
 
 namespace optimizers {
+inline constexpr std::string_view kSGDOptimizerPrefix = "sgd.";
+inline constexpr std::string_view kSGDVelocityPrefix = "sgd.velocity.";
 inline constexpr std::string_view kAdamOptimizerPrefix = "adam.";
 inline constexpr std::string_view kAdamFirstMomentPrefix = "adam.m.";
 inline constexpr std::string_view kAdamSecondMomentPrefix = "adam.v.";

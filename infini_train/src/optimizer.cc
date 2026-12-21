@@ -79,10 +79,6 @@ void Optimizer::set_initial_learning_rate(float lr) {
 
 namespace optimizers {
 
-namespace {
-constexpr std::string_view kSGDVelocityPrefix = "sgd.velocity.";
-}
-
 SGD::SGD(const std::vector<std::shared_ptr<Tensor>> &params,
          float learning_rate, float momentum, float weight_decay)
     : Optimizer(params, learning_rate),
