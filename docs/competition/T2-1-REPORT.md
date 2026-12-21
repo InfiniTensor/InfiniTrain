@@ -9,7 +9,7 @@
 - CPU/CUDA stride 专项测试：6/6 通过。
 - Context Parallel 双卡 `zigzag.p2p_cp2`：通过。
 - 全量清单：341 项中 339 项由 CTest 通过；2 个固定 10 秒超时程序独立运行均 0 失败。
-- Nsight Systems `StandardAttention`：视图相关搬运 GPU 时间 16.192 μs → 1.408 μs，下降 91.3%；全部 GPU kernel 时间 33.824 μs → 19.648 μs，下降 41.9%。
+- Nsight Systems `StandardAttention`：视图相关搬运 GPU 时间 16.192 μs → 1.408 μs，下降 91.3%；全部 GPU kernel 时间 33.856 μs → 19.648 μs，下降 42.0%。
 
 ## 设计要点
 

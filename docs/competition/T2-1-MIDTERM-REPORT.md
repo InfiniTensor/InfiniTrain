@@ -10,7 +10,7 @@
 | 提交分支 | `2026-fall-hongwei-2026-T2-1` |
 | 仓库 | <https://github.com/hongwei-2026/InfiniTrain> |
 | 基线提交 | `9df8a0c` |
-| 当前分支提交 | `646fb9d` |
+| 核心实现提交 | `b05ef62` |
 | 报告日期 | 2026-12-21 |
 | 当前阶段 | 功能开发、正确性回归和局部性能验证已完成，等待正式赛题文档给出最终模型与计时口径 |
 
@@ -25,7 +25,7 @@
 - `test_lora_cuda` 独立运行 **19/19 通过**，耗时 5.92 秒。
 - `test_transformer_cuda` 独立运行 **19 项通过、2 项 CPU-only 跳过、0 失败**，耗时 10.95 秒。
 - 双卡 Context Parallel `zigzag.p2p_cp2` 通过。
-- Nsight Systems 对同一 `StandardAttention` 用例的对比显示，视图相关搬运 GPU 时间由 16.192 μs 降至 1.408 μs，下降 **91.3%**；全部 GPU kernel 时间由 33.824 μs 降至 19.648 μs，下降 **41.9%**。
+- Nsight Systems 对同一 `StandardAttention` 用例的对比显示，视图相关搬运 GPU 时间由 16.192 μs 降至 1.408 μs，下降 **91.3%**；全部 GPU kernel 时间由 33.856 μs 降至 19.648 μs，下降 **42.0%**。
 
 上述数据证明当前实现不仅补齐了功能，还显著减少了注意力路径中由布局转换引起的冗余搬运。报告不把该微型注意力用例等同于官方大模型最终 step-time；正式评分配置发布后仍需按统一模型、batch、warm-up 和迭代次数复测。
 
@@ -132,6 +132,8 @@ strided attention mask 与标量比较按逻辑索引直接读取视图，避免
 
 本分支相对上游主要修改以下模块：
 
+代码实现部分相对上游共修改 **17 个文件**，新增 1,115 行、删除 174 行；统计排除了报告、声明和图片资源。
+
 | 模块 | 完成内容 |
 | --- | --- |
 | Tensor | stride、storage offset、连续性判断、view-stride 推导和视图构造 |
@@ -177,11 +179,17 @@ strided attention mask 与标量比较按逻辑索引直接读取视图，避免
 | --- | ---: | ---: | ---: |
 | 视图相关搬运实例数 | 9 | 1 | -88.9% |
 | 视图相关搬运 GPU 时间 | 16.192 μs | 1.408 μs | **-91.3%** |
-| 全部 GPU kernel 时间 | 33.824 μs | 19.648 μs | **-41.9%** |
+| 全部 GPU kernel 时间 | 33.856 μs | 19.648 μs | **-42.0%** |
 
 ![StandardAttention GPU kernel 时间对比](assets/attention-performance-comparison.png)
 
 图 4 StandardAttention 基线与当前实现的 GPU kernel 时间对比。
+
+原始证据分别来自 `/data/t2-1-upstream.nsys-rep` 与 `/data/t2-1-current-grouped.nsys-rep`，使用 Nsight Systems 2024.6.2 的 `cuda_gpu_kern_sum` 报告汇总。
+
+![Nsight Systems 原始汇总证据](assets/t2-1-nsys-log-evidence.png)
+
+图 5 Windows Terminal 真实截图：Nsight Systems 原始报告路径、kernel 实例数与时间汇总。
 
 剩余 1 次物化来自注意力输出 `(B,H,T,D) -> (B,T,H,D)` 后，为线性层构造连续 `(B,T,C)`。该物化属于当前下游布局要求，是下一阶段继续优化的明确位置。
 
