@@ -911,6 +911,8 @@ std::shared_ptr<Tensor> UnaryForward(const std::shared_ptr<Tensor> &input,
                   DataType::kFLOAT32)
     DISPATCH_CASE(WRAP(LaunchForward<nv_bfloat16>(unary_fn, output, input);),
                   DataType::kBFLOAT16)
+    DISPATCH_CASE(WRAP(LaunchForward<half>(unary_fn, output, input);),
+                  DataType::kFLOAT16)
     DISPATCH_CASE(WRAP(LaunchForward<int64_t>(unary_fn, output, input);),
                   DataType::kINT64)
     default:
@@ -949,6 +951,11 @@ std::shared_ptr<Tensor> UnaryBackward(
                         unary_fn, output, grad_output_promoted, a_promoted);
                   }),
                   DataType::kBFLOAT16)
+    DISPATCH_CASE(WRAP({
+                    LaunchBackward<half>(unary_fn, output, grad_output_promoted,
+                                         a_promoted);
+                  }),
+                  DataType::kFLOAT16)
     DISPATCH_CASE(WRAP({
                     LaunchBackward<int64_t>(unary_fn, output,
                                             grad_output_promoted, a_promoted);
@@ -991,6 +998,9 @@ std::shared_ptr<Tensor> BinaryForward(const std::shared_ptr<Tensor> &a,
     DISPATCH_CASE(WRAP(LaunchForward<nv_bfloat16>(binary_fn, output, a_promoted,
                                                   b_promoted);),
                   DataType::kBFLOAT16)
+    DISPATCH_CASE(
+        WRAP(LaunchForward<half>(binary_fn, output, a_promoted, b_promoted);),
+        DataType::kFLOAT16)
     DISPATCH_CASE(WRAP(LaunchForward<int64_t>(binary_fn, output, a_promoted,
                                               b_promoted);),
                   DataType::kINT64)
@@ -1073,6 +1083,16 @@ std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> BinaryBackward(
                         grad_output_promoted, a_promoted, b_promoted);
                   }),
                   DataType::kBFLOAT16)
+    DISPATCH_CASE(WRAP({
+                    if (needs_broadcast) {
+                      grad_a->Fill(0.0f);
+                      grad_b->Fill(0.0f);
+                    }
+                    LaunchBackward<half>(fn_a, fn_b, grad_a, grad_b, a_dims,
+                                         b_dims, grad_output_promoted,
+                                         a_promoted, b_promoted);
+                  }),
+                  DataType::kFLOAT16)
       // FIXME(zbl): AtomicAdd does not support int64_t
       // DISPATCH_CASE(WRAP({
       //                   grad_a->Fill(0.0);
