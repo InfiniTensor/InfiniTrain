@@ -96,29 +96,40 @@ void Optimizer::set_initial_learning_rate(float lr) {
 
 namespace optimizers {
 
-SGD::SGD(const std::vector<std::shared_ptr<Tensor>> &params,
-         float learning_rate)
-    : Optimizer(params, learning_rate) {
+namespace {
+std::vector<std::shared_ptr<Tensor>> UniqueParameters(
+    std::vector<std::shared_ptr<Tensor>> params) {
   std::unordered_set<const Tensor *> seen;
-  std::erase_if(params_,
-                [&](const auto &p) { return !seen.insert(p.get()).second; });
+  std::erase_if(params, [&](const auto &p) {
+    if (!p) throw std::invalid_argument("null optimizer parameter");
+    return !seen.insert(p.get()).second;
+  });
+  return params;
 }
 
-SGD::SGD(const NamedParameterList &named_params, float learning_rate)
-    : Optimizer(NamedParameterList{}, learning_rate) {
+NamedParameterList UniqueParameters(const NamedParameterList &params) {
   std::unordered_map<const Tensor *, std::string> seen;
   std::unordered_set<std::string> names;
-  params_.reserve(named_params.size());
-  parameter_names_.reserve(named_params.size());
-  for (const auto &[name, p] : named_params) {
+  NamedParameterList result;
+  result.reserve(params.size());
+  for (const auto &[name, p] : params) {
+    if (!p) throw std::invalid_argument("null optimizer parameter");
     auto [it, added] = seen.emplace(p.get(), name);
     if (!added && it->second == name) continue;
     if (!added || !names.insert(name).second)
-      throw std::invalid_argument("conflicting SGD parameter names");
-    params_.push_back(p);
-    parameter_names_.push_back(name);
+      throw std::invalid_argument("conflicting optimizer parameter names");
+    result.emplace_back(name, p);
   }
+  return result;
 }
+}  // namespace
+
+SGD::SGD(const std::vector<std::shared_ptr<Tensor>> &params,
+         float learning_rate)
+    : Optimizer(UniqueParameters(params), learning_rate) {}
+
+SGD::SGD(const NamedParameterList &named_params, float learning_rate)
+    : Optimizer(UniqueParameters(named_params), learning_rate) {}
 
 void SGD::Step() {
   autograd::NoGradGuard guard;
@@ -156,11 +167,25 @@ OptimizerCreatorNamed SGD::CreateNamed(float learning_rate) {
 
 Adam::Adam(const std::vector<std::shared_ptr<Tensor>> &params,
            float learning_rate, float beta1, float beta2, float eps)
-    : Optimizer(params, learning_rate),
+    : Optimizer(UniqueParameters(params), learning_rate),
       t_(0),
       beta1_(beta1),
       beta2_(beta2),
       eps_(eps) {
+  InitializeMoments();
+}
+
+Adam::Adam(const NamedParameterList &named_params, float learning_rate,
+           float beta1, float beta2, float eps)
+    : Optimizer(UniqueParameters(named_params), learning_rate),
+      t_(0),
+      beta1_(beta1),
+      beta2_(beta2),
+      eps_(eps) {
+  InitializeMoments();
+}
+
+void Adam::InitializeMoments() {
   for (const auto &param : params_) {
     m_.emplace_back(std::make_shared<Tensor>(param->Dims(), param->Dtype(),
                                              param->GetDevice()));
@@ -171,42 +196,47 @@ Adam::Adam(const std::vector<std::shared_ptr<Tensor>> &params,
   }
 }
 
-Adam::Adam(const NamedParameterList &named_params, float learning_rate,
-           float beta1, float beta2, float eps)
-    : Optimizer(named_params, learning_rate),
-      t_(0),
-      beta1_(beta1),
-      beta2_(beta2),
-      eps_(eps) {
-  for (const auto &[name, param] : named_params) {
-    m_.emplace_back(std::make_shared<Tensor>(param->Dims(), param->Dtype(),
-                                             param->GetDevice()));
-    v_.emplace_back(std::make_shared<Tensor>(param->Dims(), param->Dtype(),
-                                             param->GetDevice()));
-    m_.back()->Fill(0.0);
-    v_.back()->Fill(0.0);
-  }
+void Adam::CheckBindings() const {
+  // StateDict exposes the live moments. Include them in the same range
+  // check as every parameter and gradient, including skipped parameters.
+  auto targets = params_;
+  targets.insert(targets.end(), m_.begin(), m_.end());
+  targets.insert(targets.end(), v_.begin(), v_.end());
+  LayoutPlan::CheckGradientBindings(targets);
+}
+
+void Adam::ZeroGrad(bool set_to_none) {
+  if (!set_to_none) CheckBindings();
+  Optimizer::ZeroGrad(set_to_none);
 }
 
 void Adam::Step() {
-  ++t_;
-
-  for (size_t i = 0; i < params_.size(); ++i) {
-    auto &param = params_[i];
-    const auto &grad = param->grad();
-    if (!grad) {
-      LOG(INFO) << "Skipping param with null grad.";
-      continue;
+  autograd::NoGradGuard guard;
+  {
+    LayoutGuard preflight({false, false, nullptr});
+    CheckBindings();
+    for (size_t i = 0; i < params_.size(); ++i) {
+      const auto &param = params_[i];
+      LayoutPlan plan("Adam");
+      if (auto grad = param->grad())
+        PlanAdamUpdate(plan, *grad, *param, *m_[i], *v_[i]);
+      else
+        PlanAdamTarget(plan, *param, *m_[i], *v_[i]);
     }
-    auto &m = m_[i];
-    auto &v = v_[i];
-
+  }
+  ++t_;
+  for (size_t i = 0; i < params_.size(); ++i) {
+    const auto &param = params_[i];
+    const auto &grad = param->grad();
+    if (!grad || !grad->NumElements()) continue;
     auto device = param->GetDevice();
-    core::DeviceGuard guard(device);
+    core::DeviceGuard device_guard(device);
     auto kernel =
         Dispatcher::Instance().GetKernel({device.type(), "AdamAccumulateGrad"});
-    kernel.Call<void>(grad, param, m, v, learning_rate_, beta1_, beta2_, eps_,
-                      t_);
+    using Input = const std::shared_ptr<Tensor> &;
+    kernel.Call<void, Input, Input, Input, Input, float, float, float, float,
+                int64_t>(grad, param, m_[i], v_[i], learning_rate_, beta1_,
+                         beta2_, eps_, t_);
   }
 }
 

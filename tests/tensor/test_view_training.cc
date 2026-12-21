@@ -1,13 +1,16 @@
 #include <stdint.h>
 
+#include <initializer_list>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include "gtest/gtest.h"
 
+#include "infini_train/include/autograd/function.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/layout_dispatch.h"
@@ -400,6 +403,469 @@ TEST_P(ViewTrainingTest, RejectBeforeLegacyTransformDispatch) {
   ASSERT_EQ(log->records.size(), 2);
   EXPECT_EQ(log->records[0].op, "TransposeFunction");
   EXPECT_EQ(log->records[1].op, "SliceFunction");
+}
+
+TEST_P(ViewTrainingTest, GradientCannotOverwriteAnotherBranchSavedInput) {
+  LayoutGuard guard({true, false, nullptr, true});
+  auto p = Make({1, 2}, {2})->RequiresGrad();
+  auto x = Make({3, 4}, {2})->RequiresGrad();
+  auto w = Make({5, 7}, {2});
+  p->set_grad(w->Detach());
+  // The direct leaf is visited before Mul reads the saved constant.
+  auto root = p->Add(x->Mul(w));
+  auto seed = Make({2, -3}, {2});
+  EXPECT_THROW(root->Backward(seed), std::logic_error);
+  EXPECT_EQ(w->StorageVersion(), 0);
+  ExpectDense(w, {5, 7});
+  EXPECT_FALSE(x->grad());
+
+  // Rejection must leave the graph intact for a valid destination.
+  p->ZeroGrad();
+  root->Backward(seed);
+  ExpectDense(p->grad(), {2, -3});
+  ExpectDense(x->grad(), {10, -21});
+}
+
+TEST_P(ViewTrainingTest, SavedStridedConstantOutlivesItsBase) {
+  LayoutGuard guard({true, false, nullptr, true});
+  auto x = Make({1, 2, 3, 4, 5, 6}, {2, 3})->RequiresGrad();
+  std::weak_ptr<Tensor> owner, saved;
+  Ptr y;
+  {
+    auto base = Make({1, 2, 3, 4, 5, 6, 7, 8, 9}, {3, 3});
+    auto w = base->Slice(1, 1, 3)->Transpose(0, 1);
+    ASSERT_TRUE(w->SharesStorageWith(*base));
+    ASSERT_FALSE(w->IsContiguous());
+    owner = base;
+    saved = w;
+    y = x->Mul(w);
+    EXPECT_THROW(w->SetData(*x, 0), std::logic_error);
+  }
+  EXPECT_TRUE(owner.expired());
+  y->Backward(Make({1, -2, 3, -4, 5, -6}, {2, 3}));
+  ASSERT_TRUE(x->grad());
+  EXPECT_EQ(x->grad()->Dims(), x->Dims());
+  ExpectDense(x->grad(), {2, -10, 24, -12, 30, -54});
+  EXPECT_TRUE(saved.expired());
+}
+
+TEST_P(ViewTrainingTest, RestoringBytesDoesNotRestoreSavedVersion) {
+  LayoutGuard guard({true, false, nullptr, true});
+  auto p = Make({1, 2, 3, 4}, {4})->RequiresGrad();
+  auto stale = p->Mul(p)->Sum(0);
+  auto middle = p->Detach()->Narrow(0, 1, 2);
+  ASSERT_TRUE(middle->SharesStorageWith(*p));
+  middle->Fill(9.0f);
+  ExpectDense(p, {1, 9, 9, 4});
+  middle->CopyFrom(Make({2, 3}, {2}));
+  ExpectDense(p, {1, 2, 3, 4});
+  EXPECT_EQ(p->StorageVersion(), 2);
+
+  // An unreachable stale branch must not invalidate this new forward.
+  auto fresh = p->Mul(p)->Sum(0);
+  ExpectDense(fresh, {30});
+  fresh->Backward();
+  ExpectDense(p->grad(), {2, 4, 6, 8});
+  ASSERT_TRUE(p->grad());
+  const auto version = p->grad()->StorageVersion();
+  EXPECT_THROW(stale->Backward(), std::logic_error);
+  EXPECT_EQ(p->grad()->StorageVersion(), version);
+  ExpectDense(p->grad(), {2, 4, 6, 8});
+}
+
+TEST_P(ViewTrainingTest, PackedSavedValueIsIndependentOfSourceWrites) {
+  LayoutGuard guard({true, false, nullptr, true});
+  auto p = Make({1, 2, 3, 4, 5, 6}, {2, 3})->RequiresGrad();
+  auto packed = p->Transpose(0, 1)->Contiguous();
+  ASSERT_FALSE(packed->SharesStorageWith(*p));
+  auto y = packed->Mul(packed);
+  const auto version = packed->StorageVersion();
+  p->Detach()->Fill(9.0f);
+  EXPECT_EQ(packed->StorageVersion(), version);
+  ExpectDense(packed, {1, 4, 2, 5, 3, 6});
+  y->Backward(Make({1, 2, 3, 4, 5, 6}, {3, 2}));
+  ExpectDense(p->grad(), {2, 12, 30, 16, 40, 72});
+}
+
+TEST_P(ViewTrainingTest, BorrowedSavedInputRejectsBeforeFirstLeaf) {
+  LayoutGuard guard({true, false, nullptr, true});
+  auto p = Make({1, 2}, {2})->RequiresGrad();
+  auto x = Make({3, 4}, {2})->RequiresGrad();
+  auto w = Make({5, 7}, {2});
+  auto root = p->Add(x->Mul(w));
+  auto seed = Make({2, -3}, {2});
+  {
+    auto read = w->ReadLayout();
+    EXPECT_THROW(root->Backward(seed), std::logic_error);
+    EXPECT_FALSE(p->grad());
+    EXPECT_FALSE(x->grad());
+  }
+  root->Backward(seed);
+  ExpectDense(p->grad(), {2, -3});
+  ExpectDense(x->grad(), {10, -21});
+}
+
+TEST_P(ViewTrainingTest, AdamUpdatesOriginalOnceAndAllowsNextForward) {
+  LayoutGuard guard({true, false, nullptr, true});
+  auto p = Make({1, 2, 3, 4}, {4})->RequiresGrad();
+  auto left = p->Slice(0, 0, 3);
+  auto right = p->Slice(0, 1, 4);
+  auto seed = Make({1, -2, 3}, {3});
+  left->Add(right)->Backward(seed);
+  ExpectDense(p->grad(), {1, -1, 1, 3});
+  auto unused = Make({9}, {1})->RequiresGrad();
+  optimizers::Adam adam(NamedParameterList{{"p", p}, {"p", p}, {"q", unused}},
+                        .125f, .5f, .5f);
+  EXPECT_EQ(adam.NamedParameters().size(), 2);
+  const auto state = adam.StateDict();
+  ASSERT_EQ(state.size(), 5);
+  EXPECT_EQ(state.at("adam.m.q")->Dims(), unused->Dims());
+  EXPECT_EQ(state.at("adam.v.q")->Dims(), unused->Dims());
+  EXPECT_THROW(optimizers::Adam(NamedParameterList{{"p", p}, {"q", p}}),
+               std::invalid_argument);
+  EXPECT_THROW(optimizers::Adam(NamedParameterList{{"p", p}, {"p", unused}}),
+               std::invalid_argument);
+  adam.Step();
+  EXPECT_EQ(p->StorageVersion(), 1);
+  EXPECT_FALSE(p->HasExternalWriter());
+  ExpectDense(p, {.875f, 2.125f, 2.875f, 3.875f});
+  ExpectDense(unused, {9});
+  EXPECT_EQ(unused->StorageVersion(), 0);
+  ExpectDense(state.at("adam.m.q"), {0});
+  ExpectDense(state.at("adam.v.q"), {0});
+  ExpectDense(state.at("adam.m.p"), {.5f, -.5f, .5f, 1.5f});
+  ExpectDense(state.at("adam.v.p"), {.5f, .5f, .5f, 4.5f});
+  adam.ZeroGrad();
+  p->Mul(p)->Sum(0)->Backward();
+  ExpectDense(p->grad(), {1.75f, 4.25f, 5.75f, 7.75f});
+}
+
+TEST_P(ViewTrainingTest, AdamChecksAllStateAndGradientsBeforeStep) {
+  LayoutGuard guard({true, false, nullptr, true});
+  auto p = Make({1, 2}, {2})->RequiresGrad();
+  auto q = Make({3, 4}, {2})->RequiresGrad();
+  optimizers::Adam adam(std::vector<Ptr>{p, q, q}, .125f, .5f, .5f);
+  EXPECT_EQ(adam.NamedParameters().size(), 2);
+  auto state = adam.StateDict();
+  auto step = [&]() {
+    return *static_cast<const int64_t *>(
+        adam.StateDict().at("adam.t")->ReadLayout().data);
+  };
+  p->set_grad(Make({1, -2}, {2}));
+  q->set_grad(state.at("adam.m.0")->Detach());
+  EXPECT_THROW(adam.Step(), std::logic_error);
+  EXPECT_EQ(step(), 0);
+  ExpectDense(p, {1, 2});
+  ExpectDense(state.at("adam.m.0"), {0, 0});
+  auto bucket = Make({99, -3, 99, 4}, {4});
+  q->set_grad(bucket->Slice(0, 1, 4, 2));
+  {
+    auto read = state.at("adam.v.1")->ReadLayout();
+    EXPECT_THROW(adam.Step(), std::logic_error);
+  }
+  EXPECT_EQ(step(), 0);
+  EXPECT_EQ(p->StorageVersion(), 0);
+  ExpectDense(state.at("adam.v.0"), {0, 0});
+  adam.Step();
+  EXPECT_EQ(step(), 1);
+  ExpectDense(p, {.875f, 2.125f});
+  ExpectDense(q, {3.125f, 3.875f});
+  ExpectDense(state.at("adam.m.1"), {-1.5f, 2});
+  ExpectDense(state.at("adam.v.1"), {4.5f, 8});
+  ExpectDense(bucket, {99, -3, 99, 4});
+}
+
+TEST_P(ViewTrainingTest, OverlappingBranchesWithPackedReshapeAndPartialSplit) {
+  for (bool legacy : {false, true}) {
+    SCOPED_TRACE(legacy);
+    for (bool scalar : {false, true}) {
+      SCOPED_TRACE(scalar);
+      LayoutGuard guard({true, legacy, nullptr, true});
+      auto p = Make({0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14}, {5, 3})
+                   ->RequiresGrad();
+      auto b = Make({2, -1, 3}, {1, 3})->RequiresGrad();
+      auto unused = Make({11}, {1})->RequiresGrad();
+      optimizers::SGD opt(
+          NamedParameterList{{"p", p}, {"b", b}, {"p", p}, {"unused", unused}},
+          .125f);
+      const auto p_data = p->ReadLayout().data;
+      const auto b_data = b->ReadLayout().data;
+      auto t = p->Slice(0, 1, 3)->Transpose(0, 1);
+      auto a = t->Reshape({2, 3});
+      auto parts = p->Split(2);
+      auto r = parts.at(1);
+      auto ignored = parts.at(2)->Mul(unused->Expand({1, 3}));
+      auto scale = b->Expand({2, 3});
+      ASSERT_TRUE(t->SharesStorageWith(*p));
+      ASSERT_FALSE(a->SharesStorageWith(*p));
+      ASSERT_TRUE(r->SharesStorageWith(*p));
+      ASSERT_TRUE(scale->SharesStorageWith(*b));
+      auto y = a->Mul(scale)->Add(r->Mul(r));
+      ExpectDense(y, {42, 43, 76, 95, 95, 145});
+      auto weights = Make({99, 99, 1, 4, -2, 5, 3, -6}, {4, 2});
+      auto seed = weights->Slice(0, 1, 4)->Transpose(0, 1);
+      ASSERT_FALSE(seed->IsContiguous());
+      if (scalar) {
+        auto loss = y->Mul(seed)->Sum(-1)->Sum(-1);
+        ExpectDense(loss, {169});
+        loss->Backward();
+      } else {
+        y->Backward(seed);
+      }
+
+      // Row 2 receives [2,8,-18] through a and [12,-28,48] through r.
+      auto dp = p->grad();
+      auto db = b->grad();
+      ASSERT_TRUE(dp);
+      ASSERT_TRUE(db);
+      EXPECT_EQ(dp->Dims(), p->Dims());
+      EXPECT_EQ(db->Dims(), b->Dims());
+      ExpectDense(dp, {0, 0, 0, 2, 9, -5, 14, -20, 30, 72, 100, -132, 0, 0, 0});
+      ExpectDense(db, {31, 13, -36});
+      EXPECT_FALSE(unused->grad());
+      EXPECT_FALSE(ignored->grad());
+      ExpectDense(p, {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14});
+      ExpectDense(b, {2, -1, 3});
+      EXPECT_EQ(p->StorageVersion(), 0);
+      EXPECT_EQ(b->StorageVersion(), 0);
+      opt.Step();
+      EXPECT_EQ(p->ReadLayout().data, p_data);
+      EXPECT_EQ(b->ReadLayout().data, b_data);
+      EXPECT_EQ(p->StorageVersion(), 1);
+      EXPECT_EQ(b->StorageVersion(), 1);
+      ExpectDense(p, {0, 1, 2, 2.75f, 2.875f, 5.625f, 4.25f, 9.5f, 4.25f, 0,
+                      -2.5f, 27.5f, 12, 13, 14});
+      ExpectDense(b, {-1.875f, -2.625f, 7.5f});
+      ExpectDense(r, {4.25f, 9.5f, 4.25f, 0, -2.5f, 27.5f});
+      ExpectDense(a, {3, 6, 4, 7, 5, 8});
+      EXPECT_EQ(unused->StorageVersion(), 0);
+      ExpectDense(unused, {11});
+      opt.ZeroGrad(false);
+      EXPECT_EQ(p->grad(), dp);
+      EXPECT_EQ(b->grad(), db);
+      ExpectDense(dp, std::vector<float>(15));
+      ExpectDense(db, {0, 0, 0});
+      EXPECT_FALSE(unused->grad());
+      opt.ZeroGrad();
+      EXPECT_FALSE(p->grad());
+      EXPECT_FALSE(b->grad());
+      ExpectDense(weights, {99, 99, 1, 4, -2, 5, 3, -6});
+    }
+  }
+}
+
+TEST_P(ViewTrainingTest, AdamRejectsStateAliasBeforeZeroingGradients) {
+  auto p = Make({1, 2}, {2})->RequiresGrad();
+  optimizers::Adam adam(std::vector<Ptr>{p});
+  auto m = adam.StateDict().at("adam.m.0");
+  m->Fill(3);
+  p->set_grad(m->Detach());
+  EXPECT_THROW(adam.ZeroGrad(false), std::logic_error);
+  adam.ZeroGrad();
+  EXPECT_FALSE(p->grad());
+  ExpectDense(m, {3, 3});
+}
+
+TEST_P(ViewTrainingTest, AdamDistinguishesCancellationFromMissingGradient) {
+  LayoutGuard guard({true, false, nullptr, true});
+  auto p = Make({1, 2}, {2})->RequiresGrad();
+  auto q = Make({1, 2}, {2})->RequiresGrad();
+  auto empty =
+      std::make_shared<Tensor>(Shape{0}, DataType::kFLOAT32, GetDevice())
+          ->RequiresGrad();
+  optimizers::Adam adam(std::vector<Ptr>{p, q, empty}, .125f, .5f, .5f);
+  auto state = adam.StateDict();
+  p->Add(q)->Backward(Make({2, -4}, {2}));
+  adam.Step();
+  adam.ZeroGrad();
+  p->Expand({2, 2})->Backward(Make({1, -3, -1, 3}, {2, 2}));
+  empty->Backward(
+      std::make_shared<Tensor>(Shape{0}, DataType::kFLOAT32, GetDevice()));
+  ExpectDense(p->grad(), {0, 0});
+  EXPECT_FALSE(q->grad());
+  ASSERT_TRUE(empty->grad());
+  EXPECT_EQ(empty->grad()->Dims(), empty->Dims());
+  adam.Step();
+  ExpectDense(state.at("adam.m.0"), {.5f, -1});
+  ExpectDense(state.at("adam.m.1"), {1, -2});
+  ExpectDense(q, {.875f, 2.125f});
+  EXPECT_EQ(p->StorageVersion(), 2);
+  EXPECT_EQ(q->StorageVersion(), 1);
+  EXPECT_EQ(empty->StorageVersion(), 0);
+}
+
+TEST_P(ViewTrainingTest, AdamChecksDtypeBeforeUpdatingEarlierParameter) {
+  auto p = Make({1, 2}, {2})->RequiresGrad();
+  auto q = Make({3, 4}, {2})->Cast(DataType::kFLOAT16)->RequiresGrad();
+  optimizers::Adam adam(std::vector<Ptr>{p, q}, .125f, .5f, .5f);
+  auto step = [&]() {
+    return *static_cast<const int64_t *>(
+        adam.StateDict().at("adam.t")->ReadLayout().data);
+  };
+  p->set_grad(Make({2, -4}, {2}));
+  q->set_grad(Make({1, -1}, {2})->Cast(DataType::kFLOAT16));
+  if (IsAccelerator()) {
+    adam.Step();
+    EXPECT_EQ(step(), 1);
+    ExpectDense(p, {.875f, 2.125f});
+    ExpectDense(q->Cast(DataType::kFLOAT32), {2.875f, 4.125f});
+  } else {
+    EXPECT_THROW(adam.Step(), std::logic_error);
+    EXPECT_EQ(step(), 0);
+    EXPECT_EQ(p->StorageVersion(), 0);
+    ExpectDense(p, {1, 2});
+    ExpectDense(adam.StateDict().at("adam.m.0"), {0, 0});
+  }
+}
+
+TEST_P(ViewTrainingTest, BorrowedSeedRejectsBeforeConsumingViewGraph) {
+  LayoutGuard guard({true, false, nullptr, true});
+  auto p = Make({1, 2, 3, 4}, {2, 2})->RequiresGrad();
+  auto y = p->Transpose(0, 1);
+  auto seed = Make({5, -6, 7, -8}, {2, 2});
+  {
+    auto read = seed->ReadLayout();
+    EXPECT_THROW(y->Backward(seed), std::logic_error);
+    EXPECT_FALSE(p->grad());
+  }
+  y->Backward(seed);
+  ASSERT_TRUE(p->grad());
+  ExpectDense(p->grad(), {5, 7, -6, -8});
+}
+
+TEST_P(ViewTrainingTest, AdamRejectsNonContiguousAndInvalidSkippedParameter) {
+  LayoutGuard guard({true, false, nullptr, true});
+  auto p = Make({1, 2, 3, 4}, {2, 2})->RequiresGrad();
+  auto base = Make({5, 6, 7, 8}, {2, 2});
+  auto noncontig = base->Transpose(0, 1)->Detach()->RequiresGrad();
+  ASSERT_FALSE(noncontig->IsContiguous());
+  optimizers::Adam adam(std::vector<Ptr>{p, noncontig}, .125f, .5f, .5f);
+  auto step = [&]() {
+    return *static_cast<const int64_t *>(
+        adam.StateDict().at("adam.t")->ReadLayout().data);
+  };
+  p->set_grad(Make({2, -4, 6, -8}, {2, 2}));
+  EXPECT_FALSE(noncontig->grad());
+  EXPECT_THROW(adam.Step(), std::logic_error);
+  EXPECT_EQ(step(), 0);
+  EXPECT_EQ(p->StorageVersion(), 0);
+  ExpectDense(p, {1, 2, 3, 4});
+  ExpectDense(adam.StateDict().at("adam.m.0"), {0, 0, 0, 0});
+
+  // A skipped parameter with unsupported dtype must also fail preflight on CPU.
+  auto half = Make({3, 4}, {2})->Cast(DataType::kFLOAT16)->RequiresGrad();
+  const auto half_version = half->StorageVersion();
+  auto p2 = Make({1, 2}, {2})->RequiresGrad();
+  optimizers::Adam mixed(std::vector<Ptr>{p2, half}, .125f, .5f, .5f);
+  auto mixed_step = [&]() {
+    return *static_cast<const int64_t *>(
+        mixed.StateDict().at("adam.t")->ReadLayout().data);
+  };
+  p2->set_grad(Make({2, -4}, {2}));
+  EXPECT_FALSE(half->grad());
+  if (IsAccelerator()) {
+    mixed.Step();
+    EXPECT_EQ(mixed_step(), 1);
+    ExpectDense(p2, {.875f, 2.125f});
+    EXPECT_EQ(half->StorageVersion(), half_version);
+    ExpectDense(half->Cast(DataType::kFLOAT32), {3, 4});
+  } else {
+    EXPECT_THROW(mixed.Step(), std::logic_error);
+    EXPECT_EQ(mixed_step(), 0);
+    EXPECT_EQ(p2->StorageVersion(), 0);
+    ExpectDense(p2, {1, 2});
+  }
+}
+
+namespace {
+class ScaledPairFunction final : public autograd::Function {
+ public:
+  ScaledPairFunction() : Function("ScaledPair", StrideSupport::kAlways) {}
+
+  std::vector<std::shared_ptr<Tensor>> Forward(
+      const std::vector<std::shared_ptr<Tensor>> &inputs) override {
+    return {inputs[0]->Mul(2.0f), inputs[0]->Mul(3.0f)};
+  }
+
+  std::vector<std::shared_ptr<Tensor>> Backward(
+      const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override {
+    return {grad_outputs[0]->Mul(2.0f)->Add(grad_outputs[1]->Mul(3.0f))};
+  }
+};
+}  // namespace
+
+TEST_P(ViewTrainingTest, SharedViewsValidatesMultiOutputFunctionSlots) {
+  LayoutGuard guard({true, false, nullptr, true});
+  auto p = Make({1, 2, 3}, {3})->RequiresGrad();
+  auto outs = std::make_shared<ScaledPairFunction>()->Apply({p});
+  auto w0 = Make({1, -2, 4}, {3});
+  auto w1 = Make({-3, 5, 2}, {3});
+  auto loss = outs[0]->Mul(w0)->Add(outs[1]->Mul(w1))->Sum(-1);
+  loss->Backward();
+  // dL/dp = 2 * w0 + 3 * w1 = [2 - 9, -4 + 15, 8 + 6] = [-7, 11, 14].
+  ExpectDense(p->grad(), {-7, 11, 14});
+
+  // Using only slot 0 (even twice) leaves slot 1 missing and must be rejected
+  // before modifying p->grad().
+  auto outs2 = std::make_shared<ScaledPairFunction>()->Apply({p});
+  auto partial = outs2[0]->Add(outs2[0])->Sum(-1);
+  EXPECT_THROW(partial->Backward(), std::logic_error);
+  ExpectDense(p->grad(), {-7, 11, 14});
+}
+
+TEST_P(ViewTrainingTest, SavedOutputCastFromAndExternalWriterAreProtected) {
+  LayoutGuard guard({true, false, nullptr, true});
+  auto seed = Make({2, -3}, {2});
+
+  // Saved output (Tanh saves its output tensor) detects detached alias write.
+  {
+    auto p = Make({1, 2}, {2})->RequiresGrad();
+    auto x = Make({0.5f, -0.5f}, {2})->RequiresGrad();
+    auto t = x->Tanh();
+    auto root = p->Add(t);
+    t->Detach()->Fill(0.25f);
+    EXPECT_THROW(root->Backward(seed), std::logic_error);
+    EXPECT_FALSE(p->grad());
+    EXPECT_FALSE(x->grad());
+  }
+
+  // CastFrom on a detached alias bumps version and rejects before first leaf.
+  {
+    auto p = Make({1, 2}, {2})->RequiresGrad();
+    auto x = Make({3, 4}, {2})->RequiresGrad();
+    auto w = Make({5, 7}, {2});
+    auto root = p->Add(x->Mul(w));
+    w->Detach()->CastFrom(*Make({6, 8}, {2}));
+    EXPECT_THROW(root->Backward(seed), std::logic_error);
+    EXPECT_FALSE(p->grad());
+    EXPECT_FALSE(x->grad());
+  }
+
+  // Mutable DataPtr() after forward marks external writer without version bump.
+  {
+    auto p = Make({1, 2}, {2})->RequiresGrad();
+    auto x = Make({3, 4}, {2})->RequiresGrad();
+    auto w = Make({5, 7}, {2});
+    auto root = p->Add(x->Mul(w));
+    EXPECT_EQ(w->StorageVersion(), 0);
+    (void)w->DataPtr();
+    EXPECT_EQ(w->StorageVersion(), 0);
+    EXPECT_TRUE(w->HasExternalWriter());
+    EXPECT_THROW(root->Backward(seed), std::logic_error);
+    EXPECT_FALSE(p->grad());
+    EXPECT_FALSE(x->grad());
+  }
+
+  // Copying Reshape produces an independent buffer unaffected by source writes.
+  {
+    auto p = Make({1, 2, 3, 4, 5, 6}, {2, 3})->RequiresGrad();
+    auto packed = p->Transpose(0, 1)->Reshape({2, 3});
+    ASSERT_FALSE(packed->SharesStorageWith(*p));
+    auto y = packed->Mul(packed);
+    p->Detach()->Fill(9.0f);
+    y->Backward(Make({1, 2, 3, 4, 5, 6}, {2, 3}));
+    ExpectDense(p->grad(), {2, 12, 30, 16, 40, 72});
+  }
 }
 
 INFINI_TRAIN_REGISTER_TEST(ViewTrainingTest);

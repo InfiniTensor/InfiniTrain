@@ -8,6 +8,7 @@
 
 #include "infini_train/src/core/runtime/cuda/cuda_dispatch.h"
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
+#include "infini_train/src/layout_dispatch.h"
 
 namespace infini_train::kernels::cuda {
 
@@ -79,6 +80,10 @@ void AdamAccumulateGrad(const std::shared_ptr<Tensor> &grad,
                         const std::shared_ptr<Tensor> &m,
                         const std::shared_ptr<Tensor> &v, float learning_rate,
                         float beta1, float beta2, float eps, int64_t t) {
+  LayoutPlan plan("Adam");
+  PlanAdamUpdate(plan, *grad, *param, *m, *v);
+  if (!grad->NumElements()) return;
+  auto input = plan.PrepareRead(grad, 0);
   size_t num_elements = grad->NumElements();
 
   const float bias_correction_m = 1.0f - std::pow(beta1, t);
@@ -88,6 +93,7 @@ void AdamAccumulateGrad(const std::shared_ptr<Tensor> &grad,
   int num_blocks = (num_elements + threads_per_block - 1) / threads_per_block;
 
   auto device = grad->GetDevice();
+  core::DeviceGuard guard(device);
   const auto &cuda_stream =
       dynamic_cast<infini_train::core::cuda::CudaStream *>(
           infini_train::core::GetDeviceGuardImpl(device.type())
@@ -96,14 +102,18 @@ void AdamAccumulateGrad(const std::shared_ptr<Tensor> &grad,
 
   core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
       grad->Dtype(),
-      [=]<typename T>() {
+      [&]<typename T>() {
+        auto read = input->ReadLayout();
+        auto weight = param->BeginWrite();
+        auto first = m->BeginWrite();
+        auto second = v->BeginWrite();
         AdamAccumulateGradKernel<<<num_blocks, threads_per_block, 0,
                                    cuda_stream>>>(
-            static_cast<const T *>(grad->DataPtr()),
-            static_cast<T *>(param->DataPtr()), num_elements,
-            static_cast<T *>(m->DataPtr()), static_cast<T *>(v->DataPtr()),
-            learning_rate, beta1, beta2, eps, bias_correction_m,
-            bias_correction_v);
+            static_cast<const T *>(read.data),
+            static_cast<T *>(weight.MutableDataPtr()), num_elements,
+            static_cast<T *>(first.MutableDataPtr()),
+            static_cast<T *>(second.MutableDataPtr()), learning_rate, beta1,
+            beta2, eps, bias_correction_m, bias_correction_v);
       },
       "CUDA AdamAccumulateGrad");
 }

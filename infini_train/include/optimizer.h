@@ -85,6 +85,7 @@ class Adam : public Optimizer {
   Adam(const NamedParameterList &named_params, float learning_rate = 1e-3,
        float beta1 = 0.9, float beta2 = 0.999, float eps = 1e-8);
 
+  void ZeroGrad(bool set_to_none = true) override;
   void Step() override;
 
   std::unordered_map<std::string, std::shared_ptr<Tensor>> StateDict()
@@ -101,6 +102,9 @@ class Adam : public Optimizer {
                                            float eps = 1e-8);
 
  private:
+  void InitializeMoments();
+  void CheckBindings() const;
+
   int64_t t_;
   const float beta1_;
   const float beta2_;

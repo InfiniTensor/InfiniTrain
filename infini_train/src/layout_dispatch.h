@@ -49,8 +49,10 @@ class LayoutPlan {
   LayoutPlan(const LayoutPlan &) = delete;
   LayoutPlan &operator=(const LayoutPlan &) = delete;
 
+  static void CheckReadable(const Tensor &tensor);
   static void CheckGradientBindings(
-      const std::vector<std::shared_ptr<Tensor>> &leaves);
+      const std::vector<std::shared_ptr<Tensor>> &leaves,
+      const std::vector<const Tensor *> &saved = {});
   void PlanLayout(std::initializer_list<LayoutOperand> operands,
                   const char *compact, const char *strided = nullptr,
                   bool allow_legacy = false,
@@ -79,6 +81,10 @@ class LayoutPlan {
 };
 
 void PlanFill(LayoutPlan &plan, const Tensor &target);
+void PlanAdamTarget(LayoutPlan &plan, const Tensor &param, const Tensor &m,
+                    const Tensor &v);
+void PlanAdamUpdate(LayoutPlan &plan, const Tensor &grad, const Tensor &param,
+                    const Tensor &m, const Tensor &v);
 void PlanGradientUpdate(LayoutPlan &plan,
                         const std::shared_ptr<Tensor> &gradient,
                         const std::shared_ptr<Tensor> &target);

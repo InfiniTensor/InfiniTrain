@@ -7,9 +7,11 @@
 #include <stdexcept>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 #include "infini_train/include/autograd/grad_mode.h"
+#include "infini_train/include/datatype.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/layout_dispatch.h"
 #include "infini_train/include/tensor.h"
@@ -177,10 +179,20 @@ void LayoutPlan::Output(const Tensor &output) {
   if (record_) Check(output, LayoutRole::kWrite, true);
 }
 
+void LayoutPlan::CheckReadable(const Tensor &tensor) {
+  if (!tensor.buffer_) throw std::logic_error("unbound tensor");
+  if (tensor.NumElements() && tensor.buffer_->in_use_)
+    throw std::logic_error("storage already borrowed");
+}
+
 // Check the full reachable set before publishing the first gradient.
 // Use conservative spans for strided targets, allowing disjoint bucket windows.
 void LayoutPlan::CheckGradientBindings(
-    const std::vector<std::shared_ptr<Tensor>> &leaves) {
+    const std::vector<std::shared_ptr<Tensor>> &leaves,
+    const std::vector<const Tensor *> &saved) {
+  // A leaf can publish before another branch reads its saved input. A
+  // write anywhere in the same storage invalidates that input's version.
+  std::unordered_set<const TensorBuffer *> destinations;
   using Range = std::pair<int64_t, int64_t>;
   std::unordered_map<const TensorBuffer *, std::vector<Range>> ranges;
   const auto add_range = [&](const Tensor &t) {
@@ -198,8 +210,16 @@ void LayoutPlan::CheckGradientBindings(
       param->CheckGradBinding(*grad);
       if (grad->buffer_->in_use_)
         throw std::logic_error("gradient storage already borrowed");
+      if (!saved.empty() && grad->NumElements())
+        destinations.insert(grad->buffer_.get());
       add_range(*grad);
     }
+  }
+  for (const auto *tensor : saved) {
+    if (tensor->buffer_->in_use_)
+      throw std::logic_error("saved storage already borrowed");
+    if (destinations.contains(tensor->buffer_.get()))
+      throw std::logic_error("gradient destination aliases saved storage");
   }
   for (auto &[storage, intervals] : ranges) {
     std::sort(intervals.begin(), intervals.end());
@@ -262,6 +282,35 @@ void LayoutPlan::PlanLayout(std::initializer_list<LayoutOperand> operands,
     Select(LayoutPath::kDirect, compact,
            direct_reason ? direct_reason : "contiguous");
   }
+}
+
+void PlanAdamTarget(LayoutPlan &plan, const Tensor &param, const Tensor &m,
+                    const Tensor &v) {
+  if (param.GetDevice().IsCUDA() && param.NumElements() > INT32_MAX)
+    plan.Reject("kernel_size_limit");
+  if (!param.IsContiguous() || !m.IsContiguous() || !v.IsContiguous())
+    plan.Reject("noncontiguous_adam_target");
+  for (const auto *tensor : {&m, &v}) {
+    if (tensor->GetDevice() != param.GetDevice())
+      plan.Reject("device_mismatch");
+    if (tensor->Dims() != param.Dims() || tensor->Dtype() != param.Dtype())
+      plan.Reject("shape_or_dtype_mismatch");
+  }
+  if (!IsFloatingPointDType(param.Dtype()) ||
+      (param.GetDevice().IsCPU() && param.Dtype() != DataType::kFLOAT32))
+    plan.Reject("unsupported_dtype");
+}
+
+void PlanAdamUpdate(LayoutPlan &plan, const Tensor &grad, const Tensor &param,
+                    const Tensor &m, const Tensor &v) {
+  plan.PlanLayout({{grad, LayoutRole::kRead},
+                   {param, LayoutRole::kReadWrite},
+                   {m, LayoutRole::kReadWrite},
+                   {v, LayoutRole::kReadWrite}},
+                  "AdamAccumulateGrad");
+  PlanAdamTarget(plan, param, m, v);
+  if (grad.Dims() != param.Dims() || grad.Dtype() != param.Dtype())
+    plan.Reject("shape_or_dtype_mismatch");
 }
 
 bool LayoutPlan::PlanCopy(const Tensor &src, const Tensor &dst,
