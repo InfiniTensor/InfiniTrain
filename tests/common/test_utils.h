@@ -1,7 +1,6 @@
 #pragma once
 
-#include <stddef.h>
-
+#include <cstddef>
 #include <memory>
 #include <vector>
 
@@ -9,10 +8,25 @@
 
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
+#include "infini_train/include/stride_feedback.h"
 #include "infini_train/include/tensor.h"
 
 namespace infini_train {
 namespace test {
+
+// Use on the controlling thread and join rank workers before teardown.
+// Save the active settings without installing thread-local layout overrides.
+class StrideFeedbackGuard {
+ public:
+  StrideFeedbackGuard();
+  ~StrideFeedbackGuard();
+  StrideFeedbackGuard(const StrideFeedbackGuard &) = delete;
+  StrideFeedbackGuard &operator=(const StrideFeedbackGuard &) = delete;
+
+ private:
+  StrideFeedback::Mode mode_;
+  bool forced_, legacy_;
+};
 
 // Compares flattened FP32 values with EXPECT_FLOAT_EQ (up to 4 ULPs, not
 // bitwise equality). Use when the operation should preserve or
@@ -28,7 +42,8 @@ inline void ExpectTensorFloatEqual(const std::shared_ptr<Tensor> &val1,
   ASSERT_EQ(val1_cpu.NumElements(), val2.size());
   const float *val1_data = static_cast<const float *>(val1_cpu.DataPtr());
   for (size_t i = 0; i < val2.size(); ++i) {
-    EXPECT_FLOAT_EQ(val1_data[i], val2[i]) << "Mismatch at flat index " << i;
+    EXPECT_FLOAT_EQ(val1_data[val1_cpu.ElementOffset(i)], val2[i])
+        << "Mismatch at flat index " << i;
   }
 }
 
@@ -40,7 +55,8 @@ inline void ExpectTensorFloatEqual(const std::shared_ptr<Tensor> &val1,
   auto val1_cpu = val1->To(Device());
   const float *val1_data = static_cast<const float *>(val1_cpu.DataPtr());
   for (size_t i = 0; i < val1_cpu.NumElements(); ++i) {
-    EXPECT_FLOAT_EQ(val1_data[i], val2) << "Mismatch at flat index " << i;
+    EXPECT_FLOAT_EQ(val1_data[val1_cpu.ElementOffset(i)], val2)
+        << "Mismatch at flat index " << i;
   }
 }
 
@@ -59,7 +75,7 @@ inline void ExpectTensorNear(const std::shared_ptr<Tensor> &val1,
   ASSERT_EQ(val1_cpu.NumElements(), val2.size());
   const float *val1_data = static_cast<const float *>(val1_cpu.DataPtr());
   for (size_t i = 0; i < val2.size(); ++i) {
-    EXPECT_NEAR(val1_data[i], val2[i], abs_error)
+    EXPECT_NEAR(val1_data[val1_cpu.ElementOffset(i)], val2[i], abs_error)
         << "Mismatch at flat index " << i;
   }
 }
@@ -73,7 +89,7 @@ inline void ExpectTensorNear(const std::shared_ptr<Tensor> &val1, float val2,
   auto val1_cpu = val1->To(Device());
   const float *val1_data = static_cast<const float *>(val1_cpu.DataPtr());
   for (size_t i = 0; i < val1_cpu.NumElements(); ++i) {
-    EXPECT_NEAR(val1_data[i], val2, abs_error)
+    EXPECT_NEAR(val1_data[val1_cpu.ElementOffset(i)], val2, abs_error)
         << "Mismatch at flat index " << i;
   }
 }
@@ -117,8 +133,7 @@ class InfiniTrainTest : public ::testing::TestWithParam<Device::DeviceType> {
 
 #if defined(INFINI_TRAIN_TEST_DEVICE_TYPE) != \
     defined(INFINI_TRAIN_TEST_DEVICE_PREFIX)
-#error \
-    "INFINI_TRAIN_TEST_DEVICE_TYPE and INFINI_TRAIN_TEST_DEVICE_PREFIX must be defined together"
+#error "Define both test device type and prefix"
 #endif
 
 #define INFINI_TRAIN_REGISTER_TEST(TestName)                               \

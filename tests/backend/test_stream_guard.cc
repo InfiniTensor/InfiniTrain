@@ -1,8 +1,13 @@
+#include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <stdexcept>
 #include <thread>
 #include <type_traits>
+#include <vector>
 
 #include <cuda_runtime_api.h>
 
@@ -10,6 +15,8 @@
 
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/core/runtime/stream_guard.h"
+#include "infini_train/include/datatype.h"
+#include "infini_train/include/device.h"
 #include "infini_train/include/tensor.h"
 
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
@@ -58,6 +65,64 @@ class StreamGuardTest : public ::testing::Test {
   core::Stream *original_stream0_ = nullptr;
   core::Stream *original_stream1_ = nullptr;
 };
+
+TEST_F(StreamGuardTest, PageableUploadsSurviveImmediateHostReuseAcrossStreams) {
+  std::unique_ptr<core::Stream> alternate(impl_->CreateStream(device0_));
+  std::vector<std::shared_ptr<Tensor>> uploaded;
+  const std::vector<int64_t> dims{2048};
+  Tensor host(dims, DataType::kFLOAT32);
+  auto *values = static_cast<float *>(host.DataPtr());
+  EXPECT_TRUE(impl_->StagesHostCopy(values));
+  for (int i = 0; i < 24; ++i) {
+    core::StreamGuard active(device0_,
+                             (i / 4) % 2 ? alternate.get() : original_stream0_);
+    std::fill_n(values, 2048, static_cast<float>(i + 1));
+    if (i % 3 == 0)
+      uploaded.push_back(
+          std::make_shared<Tensor>(values, dims, DataType::kFLOAT32, device0_));
+    else
+      uploaded.push_back(std::make_shared<Tensor>(host.To(device0_)));
+    std::fill_n(values, 2048, -1.f);
+  }
+  impl_->SynchronizeDevice(device0_);
+  for (size_t i = 0; i < uploaded.size(); ++i) {
+    auto result = uploaded[i]->To(Device());
+    const auto *data = static_cast<const float *>(result.DataPtr());
+    EXPECT_TRUE(std::all_of(data, data + 2048,
+                            [i](float value) { return value == i + 1; }));
+  }
+}
+
+TEST_F(StreamGuardTest, PinnedUploadSurvivesImmediateHostOverwrite) {
+  constexpr int64_t kCount = 4096;
+  void *allocation = nullptr;
+  ASSERT_EQ(cudaMallocHost(&allocation, kCount * sizeof(float)), cudaSuccess);
+  std::unique_ptr<float, decltype(&cudaFreeHost)> source(
+      static_cast<float *>(allocation), cudaFreeHost);
+  EXPECT_FALSE(impl_->StagesHostCopy(source.get()));
+  std::fill_n(source.get(), kCount, 17.f);
+
+  std::unique_ptr<core::Stream> stream(impl_->CreateStream(device0_));
+  core::StreamGuard active(device0_, stream.get());
+  auto *cuda_stream = dynamic_cast<core::cuda::CudaStream *>(stream.get());
+  ASSERT_NE(cuda_stream, nullptr);
+  // Keep the copy queued while the caller attempts to reuse its source.
+  ASSERT_EQ(cudaLaunchHostFunc(
+                cuda_stream->cuda_stream(),
+                [](void *) {
+                  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                },
+                nullptr),
+            cudaSuccess);
+  Tensor uploaded(source.get(), {kCount}, DataType::kFLOAT32, device0_);
+  std::fill_n(source.get(), kCount, -1.f);
+  EXPECT_EQ(cudaStreamQuery(cuda_stream->cuda_stream()), cudaSuccess);
+  auto result = uploaded.To(Device());
+  impl_->SynchronizeStream(stream.get());
+  const auto *values = static_cast<const float *>(result.DataPtr());
+  EXPECT_TRUE(std::all_of(values, values + kCount,
+                          [](float value) { return value == 17.f; }));
+}
 
 TEST_F(StreamGuardTest, NestedSameDeviceRestoresPreviousStream) {
   std::unique_ptr<core::Stream> first(impl_->CreateStream(device0_));

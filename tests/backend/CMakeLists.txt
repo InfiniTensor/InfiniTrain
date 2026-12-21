@@ -1,5 +1,5 @@
 infini_train_add_test(test_privateuse1_backend
-  SOURCES test_privateuse1_backend.cc
+  SOURCES test_privateuse1_backend.cc fake_privateuse1_runtime.cc
   LABELS cpu
 )
 

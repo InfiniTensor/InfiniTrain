@@ -1,15 +1,17 @@
-#include <stddef.h>
-
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <initializer_list>
 #include <iterator>
 #include <map>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
+#include <system_error>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -34,12 +36,33 @@
 #include "infini_train/include/shard_spec.h"
 #include "infini_train/include/tensor.h"
 
+#include "tests/common/layout_test_support.h"
 #include "tests/common/test_utils.h"
 
 using namespace infini_train;
 namespace nn = infini_train::nn;
 
 namespace {
+
+class TempCheckpointDir {
+ public:
+  TempCheckpointDir() {
+    auto pattern =
+        (std::filesystem::temp_directory_path() / "infinitrain-XXXXXX")
+            .string();
+    if (!mkdtemp(pattern.data())) {
+      throw std::runtime_error("Cannot create checkpoint directory");
+    }
+    path = pattern;
+  }
+  ~TempCheckpointDir() {
+    std::error_code error;
+    std::filesystem::remove_all(path, error);
+  }
+  TempCheckpointDir(const TempCheckpointDir &) = delete;
+  TempCheckpointDir &operator=(const TempCheckpointDir &) = delete;
+  std::filesystem::path path;
+};
 
 class NamedParameterModule : public nn::Module {
  public:
@@ -201,9 +224,26 @@ TEST(ShardedStateDictTest, PackedSwiGLUDoesNotClassifyLoRAAByShape) {
   EXPECT_EQ(lora_b.segments, weight.segments);
 }
 
+TEST_P(CheckpointSerializationTest, RoundTripsStridedTensorInLogicalOrder) {
+  REQUIRE_LAYOUT_SUPPORT({});
+  test::StrideFeedbackGuard guard;
+  const std::vector<float> data{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
+  auto host = std::make_shared<Tensor>(data.data(), std::vector<int64_t>{3, 4},
+                                       DataType::kFLOAT32);
+  auto base = std::make_shared<Tensor>(host->To(GetDevice()));
+  auto value = base->Slice(1, 1, 4, 2)->Transpose(0, 1);
+  ASSERT_FALSE(value->IsContiguous());
+  const TempCheckpointDir temp;
+  const auto path = temp.path / "strided.state";
+  Checkpoint::SaveStateDictFile(path, {{"view", value}});
+  const auto loaded = Checkpoint::LoadStateDictFile(path).at("view");
+  EXPECT_EQ(loaded->Dims(), (std::vector<int64_t>{2, 3}));
+  test::ExpectTensorFloatEqual(loaded, {1, 5, 9, 3, 7, 11});
+}
+
 TEST_P(CheckpointSerializationTest, SaveAndLoadModelFP32) {
-  auto dir = std::filesystem::temp_directory_path() / "test_ckpt_fp32";
-  std::filesystem::remove_all(dir);
+  const TempCheckpointDir temp;
+  const auto &dir = temp.path;
 
   auto model1 = std::make_shared<nn::Linear>(3, 2, true, GetDevice());
   auto p1 = std::make_shared<Tensor>(std::vector<int64_t>{2, 3},
@@ -237,14 +277,11 @@ TEST_P(CheckpointSerializationTest, SaveAndLoadModelFP32) {
   EXPECT_EQ(loaded.consumed_train_samples, 100);
 
   test::ExpectTensorNear(model2->parameter("weight"), 0.42f, 1e-6f);
-
-  std::filesystem::remove_all(dir);
 }
 
 TEST_P(CheckpointSerializationTest, DirectMetadataOffsetSupportsColumnSlices) {
-  auto dir = std::filesystem::temp_directory_path() / "test_ckpt_region";
-  std::filesystem::remove_all(dir);
-  std::filesystem::create_directories(dir);
+  const TempCheckpointDir temp;
+  const auto &dir = temp.path;
   auto matrix = std::make_shared<Tensor>(std::vector<int64_t>{4, 4},
                                          DataType::kFLOAT32, Device());
   auto *values = static_cast<float *>(matrix->DataPtr());
@@ -286,14 +323,11 @@ TEST_P(CheckpointSerializationTest, DirectMetadataOffsetSupportsColumnSlices) {
       EXPECT_FLOAT_EQ(planned_data[row * 2 + column], row * 10.0f + column + 1);
     }
   }
-
-  std::filesystem::remove_all(dir);
 }
 
 TEST_P(CheckpointSerializationTest, ConvertsSavedBF16TensorToFP32Target) {
-  auto dir = std::filesystem::temp_directory_path() / "test_ckpt_bf16_to_fp32";
-  std::filesystem::remove_all(dir);
-  std::filesystem::create_directories(dir);
+  const TempCheckpointDir temp;
+  const auto &dir = temp.path;
 
   auto source_fp32 = std::make_shared<Tensor>(std::vector<int64_t>{2, 2},
                                               DataType::kFLOAT32, Device());
@@ -333,15 +367,11 @@ TEST_P(CheckpointSerializationTest, ConvertsSavedBF16TensorToFP32Target) {
   for (int i = 0; i < 4; ++i) {
     EXPECT_FLOAT_EQ(loaded_data[i], source_data[i]);
   }
-
-  std::filesystem::remove_all(dir);
 }
 
 TEST(CheckpointLoadPlannerTest, PadsVocabularyTailWhenTargetTpUsesPaddedVocab) {
-  const auto dir =
-      std::filesystem::temp_directory_path() / "test_vocab_padding_reshard";
-  std::filesystem::remove_all(dir);
-  std::filesystem::create_directories(dir);
+  const TempCheckpointDir temp;
+  const auto &dir = temp.path;
 
   auto source = std::make_shared<Tensor>(std::vector<int64_t>{5, 2},
                                          DataType::kFLOAT32, Device());
@@ -387,15 +417,11 @@ TEST(CheckpointLoadPlannerTest, PadsVocabularyTailWhenTargetTpUsesPaddedVocab) {
   for (int i = 2; i < 8; ++i) {
     EXPECT_FLOAT_EQ(values[i], 0.0f);
   }
-
-  std::filesystem::remove_all(dir);
 }
 
 TEST(CheckpointMetadataTest, RejectsMalformedIntegerArrays) {
-  const auto dir = std::filesystem::temp_directory_path() /
-                   "test_malformed_checkpoint_metadata";
-  std::filesystem::remove_all(dir);
-  std::filesystem::create_directories(dir);
+  const TempCheckpointDir temp;
+  const auto &dir = temp.path;
   {
     std::ofstream metadata_file(dir / checkpoint::kMetadataFilename);
     metadata_file << R"({
@@ -413,13 +439,11 @@ TEST(CheckpointMetadataTest, RejectsMalformedIntegerArrays) {
 
   EXPECT_DEATH(Checkpoint::LoadMetadata(dir),
                "Invalid integer in checkpoint metadata field global_shape");
-  std::filesystem::remove_all(dir);
 }
 
 TEST_P(CheckpointSerializationTest, GlobalMetadataRoundTrip) {
-  auto dir = std::filesystem::temp_directory_path() / "test_global_metadata";
-  std::filesystem::remove_all(dir);
-  std::filesystem::create_directories(dir);
+  const TempCheckpointDir temp;
+  const auto &dir = temp.path;
   Checkpoint::CheckpointMetadata metadata;
   metadata.version = checkpoint::kDistributedCheckpointVersion;
   metadata.has_metadata = true;
@@ -453,7 +477,6 @@ TEST_P(CheckpointSerializationTest, GlobalMetadataRoundTrip) {
   ASSERT_EQ(loaded.tensors[0].segments.size(), 1);
   EXPECT_EQ(loaded.tensors[0].segments[0],
             (ShardSegment{.global_offset = 0, .local_offset = 0, .length = 4}));
-  std::filesystem::remove_all(dir);
 }
 
 INFINI_TRAIN_REGISTER_TEST(CheckpointSerializationTest);
@@ -749,9 +772,8 @@ TEST(CheckpointLoadPlannerTest,
 }
 
 TEST(CheckpointLoadPlannerTest, PackedSwiGLUExecutesTensorParallelTwoToOne) {
-  const auto dir =
-      std::filesystem::temp_directory_path() / "test_swiglu_tp2_to_tp1";
-  std::filesystem::remove_all(dir);
+  const TempCheckpointDir temp;
+  const auto &dir = temp.path;
   const std::string key = "c_fc.weight";
   const auto data_offset = SingleTensorDataOffset(key, 2);
 
@@ -807,14 +829,12 @@ TEST(CheckpointLoadPlannerTest, PackedSwiGLUExecutesTensorParallelTwoToOne) {
   for (int row = 0; row < 8; ++row) {
     EXPECT_FLOAT_EQ(data[row], static_cast<float>(row));
   }
-  std::filesystem::remove_all(dir);
 }
 
 TEST(CheckpointLoadPlannerTest, PackedSwiGLUExecutesTensorParallelOneToTwo) {
-  const auto dir =
-      std::filesystem::temp_directory_path() / "test_swiglu_tp1_to_tp2";
+  const TempCheckpointDir temp;
+  const auto &dir = temp.path;
   const auto rank_dir = dir / "rank_0";
-  std::filesystem::remove_all(dir);
   std::filesystem::create_directories(rank_dir);
   const std::string key = "c_fc.weight";
   const auto tensor = MakeColumnTensor({0, 1, 2, 3, 4, 5, 6, 7});
@@ -862,7 +882,6 @@ TEST(CheckpointLoadPlannerTest, PackedSwiGLUExecutesTensorParallelOneToTwo) {
   for (size_t row = 0; row < expected.size(); ++row) {
     EXPECT_FLOAT_EQ(data[row], expected[row]);
   }
-  std::filesystem::remove_all(dir);
 }
 
 TEST(CheckpointLoadPlannerTest, PipelineReshardPlansOnlyTargetStageKeys) {

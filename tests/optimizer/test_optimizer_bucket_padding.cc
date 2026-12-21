@@ -1,20 +1,24 @@
-#include <stddef.h>
-#include <stdint.h>
-
 #include <algorithm>
+#include <cstddef>
+#include <cstdint>
 #include <initializer_list>
 #include <memory>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 #include "gtest/gtest.h"
 
 #include "infini_train/include/datatype.h"
+#include "infini_train/include/layout_config.h"
 #include "infini_train/include/nn/parallel/ddp/distributed_data_parallel_config.h"
 #include "infini_train/include/nn/parallel/ddp/param_and_grad_buffer.h"
 #include "infini_train/include/optimizer.h"
 #include "infini_train/include/tensor.h"
 
+#include "tests/common/layout_test_support.h"
 #include "tests/common/test_utils.h"
+#include "tests/tensor/tensor_test_utils.h"
 
 using namespace infini_train;
 
@@ -34,6 +38,7 @@ TEST_P(OptimizerBucketPaddingTest,
     config.zero_stage = stage;
     nn::parallel::ParamAndGradBuffer buffer({first, second}, dtype, dtype,
                                             nullptr, 1.0f, config);
+    buffer.Reset(false);
     ASSERT_EQ(buffer.buckets().size(), 1);
     const auto bucket = buffer.buckets()[0];
     size_t begin = 0, end = 0;
@@ -112,6 +117,7 @@ TEST_P(OptimizerBucketPaddingTest,
     config.bucket_size_in_elements = 128;
     nn::parallel::ParamAndGradBuffer buffer(params, dtype, dtype, nullptr, 1.0f,
                                             config);
+    buffer.Reset(false);
     const auto buckets = buffer.buckets();
     ASSERT_EQ(buckets.size(), 2);
     // Packing is reversed: params[3] and params[2] fill the first bucket;
@@ -136,6 +142,97 @@ TEST_P(OptimizerBucketPaddingTest,
       }
     }
   }
+}
+
+TEST_P(OptimizerBucketPaddingTest, BucketWritesInvalidateLocalAndRootAliases) {
+  LegacyViewsGuard views(false);
+  for (int stage : {1, 2}) {
+    SCOPED_TRACE(stage);
+    nn::parallel::DistributedDataParallelConfig config;
+    config.zero_stage = stage;
+    config.bucket_size_in_elements = 64;
+    auto dtype = DataType::kFLOAT32;
+    std::vector<std::shared_ptr<Tensor>> params;
+    for (int i = 0; i < 3; ++i) {
+      auto x = std::make_shared<Tensor>(std::vector<int64_t>{2}, dtype,
+                                        GetDevice(), true);
+      x->Fill(1.f);
+      params.push_back(x);
+    }
+    nn::parallel::ParamAndGradBuffer buffer(params, dtype, dtype, nullptr, 1.f,
+                                            config);
+    buffer.Reset(false);
+    const auto buckets = buffer.buckets();
+    ASSERT_EQ(buckets.size(), 2u);
+    auto root = buffer.param_buffer();
+    const auto &a = params[0], &b = params[1], &c = params[2];
+    ASSERT_EQ(a->Storage(), root->Storage());
+    EXPECT_EQ(a->StorageOffset(), buckets[1]->offset());
+    EXPECT_EQ(b->StorageOffset(), 64u);
+    auto saved_a = a->Pow(2)->Sum(0);
+    auto saved_b = b->Pow(2)->Sum(0);
+    auto root_view = root->Narrow(0, buckets[0]->offset(), 2)->RequiresGrad();
+    ASSERT_EQ(root_view->Storage(), root->Storage());
+    auto saved_root = root_view->Pow(2)->Sum(0);
+    const auto va = a->Version();
+    const auto vb = b->Version();
+    const auto initial_root_version = root->Version();
+    auto alias = c->Narrow(0, 0, 1)->Detach();
+    ASSERT_EQ(alias->Storage(), c->Storage());
+    buckets[0]->param_data()->Fill(0.f);
+    EXPECT_EQ(alias->Version(), vb + 1);
+    EXPECT_EQ(b->Version(), vb + 1);
+    EXPECT_EQ(a->Version(), va);
+    EXPECT_EQ(root->Version(), initial_root_version + 1);
+    EXPECT_EQ(root_view->Version(), root->Version());
+    EXPECT_THROW(saved_root->Backward(), std::runtime_error);
+    EXPECT_THROW(saved_b->Backward(), std::runtime_error);
+    EXPECT_NO_THROW(saved_a->Backward());
+    test::ExpectTensorFloatEqual(a->grad(), 2.f);
+
+    const auto vr = root->Version();
+    auto saved_local = a->Pow(2)->Sum(0);
+    buckets[1]->param_data()->Fill(1.f);
+    EXPECT_EQ(a->Version(), va + 1);
+    EXPECT_EQ(root->Version(), vr + 1);
+    EXPECT_EQ(b->Version(), vb + 1);
+    EXPECT_THROW(saved_local->Backward(), std::runtime_error);
+
+    auto saved = a->Pow(2)->Sum(0);
+    root->Fill(0.f);
+    EXPECT_EQ(root->Version(), vr + 2);
+    EXPECT_EQ(a->Version(), va + 2);
+    EXPECT_EQ(b->Version(), vb + 2);
+    EXPECT_THROW(saved->Backward(), std::runtime_error);
+  }
+}
+
+TEST_P(OptimizerBucketPaddingTest, ZeRO2AccumulatesTwoStridedMicrobatches) {
+  LegacyViewsGuard views(false);
+  REQUIRE_LAYOUT_SUPPORT({"AccumulateGrad"});
+  nn::parallel::DistributedDataParallelConfig config;
+  config.zero_stage = 2;
+  auto dtype = DataType::kFLOAT32;
+  auto param =
+      std::make_shared<Tensor>(std::vector<int64_t>{2, 3}, dtype, GetDevice());
+  param->Fill(0.f);
+  nn::parallel::ParamAndGradBuffer buffer({param}, dtype, dtype, nullptr, 1.f,
+                                          config);
+  nn::parallel::ParamAndGradBucketGroup group(buffer.buckets(), nullptr, 1,
+                                              config);
+  const float values[] = {1, 10, 2, -20, 3, 30, 4, -40, 5, 50, 6, -60};
+  auto source = std::make_shared<Tensor>(values, std::vector<int64_t>{2, 6},
+                                         dtype, GetDevice());
+  auto first = source->Slice(1, 0, 6, 2);
+  auto second = source->Slice(1, 1, 6, 2);
+  ASSERT_FALSE(first->IsContiguous());
+  ASSERT_FALSE(second->IsContiguous());
+  group.AccumulateParamGrad(param, first, /*overwrite=*/true, 1.f);
+  group.AccumulateParamGrad(param, second, /*overwrite=*/false, 0.5f);
+  group.FinishGradSync();
+  std::vector<float> expected{6, -8, 18, -16, 30, -24};
+  expected.resize(128, 0.f);
+  test::ExpectHostFloatsNear(group.GetLocalGradShardBuffer(0), expected);
 }
 
 TEST_P(OptimizerBucketPaddingTest,

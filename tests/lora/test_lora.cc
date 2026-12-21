@@ -1,6 +1,5 @@
-#include <stdint.h>
-
 #include <cmath>
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <string>
@@ -250,6 +249,7 @@ TEST_P(LoRATest, LoRALinearForward) {
   auto input = std::make_shared<Tensor>(std::vector<int64_t>{2, 10, 64},
                                         DataType::kFLOAT32, GetDevice());
 
+  input->Fill(1.0f);
   auto output = (*model)({input})[0];
 
   EXPECT_EQ(output->Dims().size(), 3);

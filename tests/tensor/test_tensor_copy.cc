@@ -1,5 +1,4 @@
-#include <stdint.h>
-
+#include <cstdint>
 #include <initializer_list>
 #include <memory>
 #include <vector>
@@ -30,6 +29,7 @@ TEST_P(TensorCopyTest, CopiesPreservesDataType) {
                                          DataType::kFLOAT32, GetDevice());
   auto target = std::make_shared<Tensor>(std::vector<int64_t>{2, 3},
                                          DataType::kFLOAT32, GetDevice());
+  source->Fill(1.0f);
   EXPECT_EQ(source->Dtype(), target->Dtype());
   target->CopyFrom(source);
   EXPECT_EQ(target->Dtype(), DataType::kFLOAT32);

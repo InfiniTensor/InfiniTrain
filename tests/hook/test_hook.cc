@@ -1,5 +1,4 @@
-#include <stdint.h>
-
+#include <cstdint>
 #include <memory>
 #include <vector>
 
@@ -59,6 +58,8 @@ TEST_P(HookTest, HookRemove) {
   a->set_requires_grad(true);
   b->set_requires_grad(true);
 
+  a->Fill(1.0f);
+  b->Fill(2.0f);
   int hook1_count = 0, hook2_count = 0, hook3_count = 0;
   auto add_fn = std::make_shared<autograd::Add>();
 
