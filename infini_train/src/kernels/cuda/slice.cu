@@ -1,11 +1,18 @@
+#include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <stdexcept>
+#include <vector>
 
-#include "glog/logging.h"
+#include <cuda_runtime.h>
 
 #include "infini_train/include/common/cuda/common_cuda.h"
 #include "infini_train/include/core/runtime/device_guard.h"
+#include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/dtype_dispatch.h"
+#include "infini_train/include/layout.h"
+#include "infini_train/include/scalar.h"
 #include "infini_train/include/tensor.h"
 
 #include "infini_train/src/core/runtime/cuda/cuda_dispatch.h"
@@ -20,7 +27,7 @@ __global__ void SliceForwardKernel(const T *input, T *output,
                                    const int64_t *in_strides,
                                    const int64_t *out_strides, int num_dims,
                                    int64_t total_elements) {
-  int64_t out_idx = blockIdx.x * blockDim.x + threadIdx.x;
+  int64_t out_idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (out_idx >= total_elements) {
     return;
   }
@@ -38,40 +45,21 @@ std::shared_ptr<Tensor> SliceForward(const std::shared_ptr<Tensor> &input,
                                      const std::vector<int64_t> &starts,
                                      const std::vector<int64_t> &ends,
                                      const std::vector<int64_t> &steps) {
-  CHECK_EQ(starts.size(), ends.size());
-  CHECK_EQ(starts.size(), steps.size());
-  auto &dims = input->Dims();
-  CHECK_EQ(starts.size(), dims.size());
-  const int64_t num_dims = dims.size();
-
-  std::vector<int64_t> new_dims;
-  for (int i = 0; i < starts.size(); ++i) {
-    CHECK_LE(starts[i], ends[i]);
-    CHECK_LE(0, steps[i]);
-    new_dims.push_back((ends[i] - starts[i] + steps[i] - 1) / steps[i]);
-  }
+  const auto &dims = input->Dims();
+  const int num_dims = static_cast<int>(dims.size());
+  const auto new_dims = layout::SliceShape(dims, starts, ends, steps);
 
   auto dtype = input->Dtype();
   auto new_tensor =
       std::make_shared<Tensor>(new_dims, dtype, input->GetDevice());
-  // SliceForwardKernel writes every output index in [0, total_elements); no
-  // Fill is needed.
-
-  std::vector<int64_t> src_strides(dims.size(), 0),
-      dst_strides(new_dims.size(), 0);
-  int64_t stride = 1;
-  for (int i = dims.size() - 1; i >= 0; --i) {
-    src_strides[i] = stride;
-    stride *= dims[i];
+  const auto total_elements = new_tensor->NumElements();
+  if (total_elements == 0) return new_tensor;
+  if (dims.empty()) {
+    new_tensor->CopyFrom(*input);
+    return new_tensor;
   }
-
-  stride = 1;
-  for (int i = new_dims.size() - 1; i >= 0; --i) {
-    dst_strides[i] = stride;
-    stride *= new_dims[i];
-  }
-
-  int64_t total_elements = stride;
+  const auto &src_strides = input->Strides();
+  const auto &dst_strides = new_tensor->Strides();
 
   int64_t *new_dims_dev, *starts_dev, *steps_dev, *input_strides_dev,
       *output_strides_dev;
@@ -82,33 +70,28 @@ std::shared_ptr<Tensor> SliceForward(const std::shared_ptr<Tensor> &input,
                                ->GetStream(device))
                            ->cuda_stream();
 
-  cudaMallocAsync(&new_dims_dev,
-                  (ends.size() + starts.size() + steps.size() + dims.size() +
-                   new_dims.size()) *
-                      sizeof(int64_t),
-                  stream);
-  starts_dev = new_dims_dev + ends.size();
-  steps_dev = starts_dev + starts.size();
-  input_strides_dev = steps_dev + steps.size();
-  output_strides_dev = input_strides_dev + dims.size();
+  const size_t bytes = dims.size() * sizeof(int64_t);
+  CUDA_CHECK(cudaMallocAsync(&new_dims_dev, 5 * bytes, stream));
+  starts_dev = new_dims_dev + num_dims;
+  steps_dev = starts_dev + num_dims;
+  input_strides_dev = steps_dev + num_dims;
+  output_strides_dev = input_strides_dev + num_dims;
 
-  cudaMemcpyAsync(new_dims_dev, new_dims.data(), ends.size() * sizeof(int64_t),
-                  cudaMemcpyHostToDevice, stream);
-  cudaMemcpyAsync(starts_dev, starts.data(), starts.size() * sizeof(int64_t),
-                  cudaMemcpyHostToDevice, stream);
-  cudaMemcpyAsync(steps_dev, steps.data(), steps.size() * sizeof(int64_t),
-                  cudaMemcpyHostToDevice, stream);
-  cudaMemcpyAsync(input_strides_dev, src_strides.data(),
-                  dims.size() * sizeof(int64_t), cudaMemcpyHostToDevice,
-                  stream);
-  cudaMemcpyAsync(output_strides_dev, dst_strides.data(),
-                  new_dims.size() * sizeof(int64_t), cudaMemcpyHostToDevice,
-                  stream);
+  CUDA_CHECK(cudaMemcpyAsync(new_dims_dev, new_dims.data(), bytes,
+                             cudaMemcpyHostToDevice, stream));
+  CUDA_CHECK(cudaMemcpyAsync(starts_dev, starts.data(), bytes,
+                             cudaMemcpyHostToDevice, stream));
+  CUDA_CHECK(cudaMemcpyAsync(steps_dev, steps.data(), bytes,
+                             cudaMemcpyHostToDevice, stream));
+  CUDA_CHECK(cudaMemcpyAsync(input_strides_dev, src_strides.data(), bytes,
+                             cudaMemcpyHostToDevice, stream));
+  CUDA_CHECK(cudaMemcpyAsync(output_strides_dev, dst_strides.data(), bytes,
+                             cudaMemcpyHostToDevice, stream));
 
   int threads_per_block = 256;
   int num_blocks = (total_elements + threads_per_block - 1) / threads_per_block;
 
-  core::cuda::DispatchCudaFunc<INFINI_ALL_NUMERIC_TYPES>(
+  core::cuda::DispatchCudaFunc<INFINI_ALL_NUMERIC_TYPES, INFINI_LOGICAL_TYPES>(
       dtype,
       [=]<typename T>() {
         SliceForwardKernel<<<num_blocks, threads_per_block, 0, stream>>>(
@@ -119,7 +102,8 @@ std::shared_ptr<Tensor> SliceForward(const std::shared_ptr<Tensor> &input,
       },
       "CUDA SliceForward");
 
-  cudaFreeAsync(new_dims_dev, stream);
+  CUDA_CHECK(cudaGetLastError());
+  CUDA_CHECK(cudaFreeAsync(new_dims_dev, stream));
 
   return new_tensor;
 }
@@ -131,7 +115,7 @@ __global__ void SliceBackwardKernel(const T *grad_output, T *grad_input,
                                     const int64_t *in_strides,
                                     const int64_t *out_strides, int num_dims,
                                     int64_t total_elements) {
-  int64_t out_idx = blockIdx.x * blockDim.x + threadIdx.x;
+  int64_t out_idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (out_idx >= total_elements) {
     return;
   }
@@ -148,41 +132,26 @@ std::shared_ptr<Tensor> SliceBackward(
     const std::shared_ptr<Tensor> &grad_output,
     const std::shared_ptr<Tensor> &input, const std::vector<int64_t> &starts,
     const std::vector<int64_t> &ends, const std::vector<int64_t> &steps) {
-  CHECK_EQ(starts.size(), ends.size());
-  CHECK_EQ(starts.size(), steps.size());
-  auto &dims = input->Dims();
-  CHECK_EQ(starts.size(), dims.size());
-  const int64_t num_dims = dims.size();
+  const auto &dims = input->Dims();
+  const int num_dims = static_cast<int>(dims.size());
+  const auto new_dims = layout::SliceShape(dims, starts, ends, steps);
 
-  std::vector<int64_t> new_dims;
-  for (int i = 0; i < starts.size(); ++i) {
-    CHECK_LE(starts[i], ends[i]);
-    CHECK_LE(0, steps[i]);
-    new_dims.push_back((ends[i] - starts[i] + steps[i] - 1) / steps[i]);
-  }
-
+  if (grad_output->Dims() != new_dims)
+    throw std::invalid_argument("Slice gradient shape mismatch");
   auto grad_output_dtype = grad_output->Dtype();
   auto grad_input = std::make_shared<Tensor>(input->Dims(), grad_output_dtype,
                                              grad_output->GetDevice());
   grad_input->Fill(0.0);
 
-  std::vector<int64_t> src_strides(dims.size());
-  int64_t stride = 1;
-  for (int i = src_strides.size() - 1; i >= 0; --i) {
-    src_strides[i] = stride;
-    stride *= dims[i];
+  const auto total_elements = grad_output->NumElements();
+  if (total_elements == 0) return grad_input;
+  if (dims.empty()) {
+    grad_input->CopyFrom(*grad_output);
+    return grad_input;
   }
+  const auto &src_strides = grad_input->Strides();
+  const auto dst_strides = layout::ContiguousStrides(new_dims);
 
-  std::vector<int64_t> dst_strides(new_dims.size());
-  stride = 1;
-  for (int i = dst_strides.size() - 1; i >= 0; --i) {
-    dst_strides[i] = stride;
-    stride *= new_dims[i];
-  }
-
-  int64_t total_elements = stride;
-
-  int dims_size = dims.size();
   int64_t *new_dims_dev, *starts_dev, *steps_dev, *input_strides_dev,
       *output_strides_dev;
 
@@ -191,33 +160,28 @@ std::shared_ptr<Tensor> SliceBackward(
                            infini_train::core::GetDeviceGuardImpl(device.type())
                                ->GetStream(device))
                            ->cuda_stream();
-  cudaMallocAsync(&new_dims_dev,
-                  (ends.size() + starts.size() + steps.size() + dims.size() +
-                   new_dims.size()) *
-                      sizeof(int64_t),
-                  stream);
-  starts_dev = new_dims_dev + ends.size();
-  steps_dev = starts_dev + starts.size();
-  input_strides_dev = steps_dev + steps.size();
-  output_strides_dev = input_strides_dev + dims.size();
+  const size_t bytes = dims.size() * sizeof(int64_t);
+  CUDA_CHECK(cudaMallocAsync(&new_dims_dev, 5 * bytes, stream));
+  starts_dev = new_dims_dev + num_dims;
+  steps_dev = starts_dev + num_dims;
+  input_strides_dev = steps_dev + num_dims;
+  output_strides_dev = input_strides_dev + num_dims;
 
-  cudaMemcpyAsync(new_dims_dev, new_dims.data(), ends.size() * sizeof(int64_t),
-                  cudaMemcpyHostToDevice, stream);
-  cudaMemcpyAsync(starts_dev, starts.data(), starts.size() * sizeof(int64_t),
-                  cudaMemcpyHostToDevice, stream);
-  cudaMemcpyAsync(steps_dev, steps.data(), steps.size() * sizeof(int64_t),
-                  cudaMemcpyHostToDevice, stream);
-  cudaMemcpyAsync(input_strides_dev, src_strides.data(),
-                  dims.size() * sizeof(int64_t), cudaMemcpyHostToDevice,
-                  stream);
-  cudaMemcpyAsync(output_strides_dev, dst_strides.data(),
-                  new_dims.size() * sizeof(int64_t), cudaMemcpyHostToDevice,
-                  stream);
+  CUDA_CHECK(cudaMemcpyAsync(new_dims_dev, new_dims.data(), bytes,
+                             cudaMemcpyHostToDevice, stream));
+  CUDA_CHECK(cudaMemcpyAsync(starts_dev, starts.data(), bytes,
+                             cudaMemcpyHostToDevice, stream));
+  CUDA_CHECK(cudaMemcpyAsync(steps_dev, steps.data(), bytes,
+                             cudaMemcpyHostToDevice, stream));
+  CUDA_CHECK(cudaMemcpyAsync(input_strides_dev, src_strides.data(), bytes,
+                             cudaMemcpyHostToDevice, stream));
+  CUDA_CHECK(cudaMemcpyAsync(output_strides_dev, dst_strides.data(), bytes,
+                             cudaMemcpyHostToDevice, stream));
 
   int threads_per_block = 256;
   int num_blocks = (total_elements + threads_per_block - 1) / threads_per_block;
 
-  core::cuda::DispatchCudaFunc<INFINI_ALL_NUMERIC_TYPES>(
+  core::cuda::DispatchCudaFunc<INFINI_ALL_NUMERIC_TYPES, INFINI_LOGICAL_TYPES>(
       grad_output_dtype,
       [=]<typename T>() {
         SliceBackwardKernel<<<num_blocks, threads_per_block, 0, stream>>>(
@@ -228,15 +192,17 @@ std::shared_ptr<Tensor> SliceBackward(
       },
       "CUDA SliceBackward");
 
-  cudaFreeAsync(new_dims_dev, stream);
+  CUDA_CHECK(cudaGetLastError());
+  CUDA_CHECK(cudaFreeAsync(new_dims_dev, stream));
 
   return grad_input;
 }
 }  // namespace infini_train::kernels::cuda
 
-#define REGISTER_CUDA_SLICE_KERNEL(kernel_name)                         \
-  REGISTER_KERNEL(infini_train::Device::DeviceType::kCUDA, kernel_name, \
-                  infini_train::kernels::cuda::kernel_name)
+#define REGISTER_CUDA_SLICE_KERNEL(kernel_name)             \
+  REGISTER_KERNEL_WITH_CAPABILITIES(                        \
+      infini_train::Device::DeviceType::kCUDA, kernel_name, \
+      infini_train::kernels::cuda::kernel_name, false, false)
 
 REGISTER_CUDA_SLICE_KERNEL(SliceForward)
 REGISTER_CUDA_SLICE_KERNEL(SliceBackward)

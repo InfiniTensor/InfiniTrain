@@ -1,12 +1,20 @@
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <vector>
+
 #include "glog/logging.h"
 
 #include "infini_train/include/common/cuda/common_cuda.h"
 #include "infini_train/include/core/runtime/device_guard.h"
+#include "infini_train/include/datatype.h"
+#include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
 
 #include "infini_train/src/core/runtime/cuda/cuda_dispatch.h"
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
+#include "infini_train/src/kernels/cuda/common/index_math.cuh"
 
 namespace infini_train::kernels::cuda {
 
@@ -17,7 +25,7 @@ __global__ void TopKForwardKernel(const T *__restrict__ input,
                                   int64_t rows, int64_t dim_size,
                                   int64_t inner_size, int64_t topk,
                                   bool largest) {
-  int64_t row = blockIdx.x * blockDim.x + threadIdx.x;
+  int64_t row = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (row >= rows) {
     return;
   }
@@ -84,13 +92,15 @@ std::vector<std::shared_ptr<Tensor>> TopKForward(
   auto top_indices =
       std::make_shared<Tensor>(topk_dims, DataType::kINT64, input->GetDevice());
 
+  if (!rows) return {top_values, top_indices};
   auto device = input->GetDevice();
   const auto &stream = dynamic_cast<infini_train::core::cuda::CudaStream *>(
                            infini_train::core::GetDeviceGuardImpl(device.type())
                                ->GetStream(device))
                            ->cuda_stream();
   const int threads = 256;
-  const int blocks = static_cast<int>((rows + threads - 1) / threads);
+  const int blocks =
+      CheckedGridBlocks(rows, threads, "CUDA TopKForward blocks");
 
   core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
       input->Dtype(),
@@ -100,6 +110,7 @@ std::vector<std::shared_ptr<Tensor>> TopKForward(
             static_cast<T *>(top_values->DataPtr()),
             static_cast<int64_t *>(top_indices->DataPtr()), rows, dim_size,
             inner_size, topk, largest);
+        CUDA_CHECK(cudaGetLastError());
       },
       "CUDA TopKForward");
 
@@ -112,7 +123,7 @@ __global__ void TopKBackwardKernel(const T *__restrict__ grad_values,
                                    T *__restrict__ grad_input, int64_t rows,
                                    int64_t dim_size, int64_t inner_size,
                                    int64_t topk) {
-  int64_t row = blockIdx.x * blockDim.x + threadIdx.x;
+  int64_t row = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (row >= rows) {
     return;
   }
@@ -157,6 +168,7 @@ std::shared_ptr<Tensor> TopKBackward(const std::shared_ptr<Tensor> &grad_values,
 
   auto grad_input = std::make_shared<Tensor>(input_dims, grad_values->Dtype(),
                                              grad_values->GetDevice());
+  if (!rows) return grad_input;
   auto device = grad_values->GetDevice();
   const auto &stream = dynamic_cast<infini_train::core::cuda::CudaStream *>(
                            infini_train::core::GetDeviceGuardImpl(device.type())
@@ -166,7 +178,8 @@ std::shared_ptr<Tensor> TopKBackward(const std::shared_ptr<Tensor> &grad_values,
                              grad_input->SizeInBytes(), stream));
 
   const int threads = 256;
-  const int blocks = static_cast<int>((rows + threads - 1) / threads);
+  const int blocks =
+      CheckedGridBlocks(rows, threads, "CUDA TopKBackward blocks");
   core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
       grad_values->Dtype(),
       [=]<typename T>() {
@@ -175,6 +188,7 @@ std::shared_ptr<Tensor> TopKBackward(const std::shared_ptr<Tensor> &grad_values,
             static_cast<const int64_t *>(indices->DataPtr()),
             static_cast<T *>(grad_input->DataPtr()), rows, dim_size, inner_size,
             topk);
+        CUDA_CHECK(cudaGetLastError());
       },
       "CUDA TopKBackward");
 
@@ -183,9 +197,10 @@ std::shared_ptr<Tensor> TopKBackward(const std::shared_ptr<Tensor> &grad_values,
 
 }  // namespace infini_train::kernels::cuda
 
-#define REGISTER_CUDA_TOPK_KERNEL(kernel_name)                          \
-  REGISTER_KERNEL(infini_train::Device::DeviceType::kCUDA, kernel_name, \
-                  infini_train::kernels::cuda::kernel_name)
+#define REGISTER_CUDA_TOPK_KERNEL(kernel_name)              \
+  REGISTER_KERNEL_WITH_CAPABILITIES(                        \
+      infini_train::Device::DeviceType::kCUDA, kernel_name, \
+      infini_train::kernels::cuda::kernel_name, false, false)
 
 REGISTER_CUDA_TOPK_KERNEL(TopKForward)
 REGISTER_CUDA_TOPK_KERNEL(TopKBackward)

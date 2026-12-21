@@ -176,9 +176,10 @@ std::vector<std::shared_ptr<Tensor>> StackBackward(
 
 }  // namespace infini_train::kernels::cuda
 
-#define REGISTER_CUDA_STACK_KERNEL(kernel_name)                         \
-  REGISTER_KERNEL(infini_train::Device::DeviceType::kCUDA, kernel_name, \
-                  infini_train::kernels::cuda::kernel_name)
+#define REGISTER_CUDA_STACK_KERNEL(kernel_name)             \
+  REGISTER_KERNEL_WITH_CAPABILITIES(                        \
+      infini_train::Device::DeviceType::kCUDA, kernel_name, \
+      infini_train::kernels::cuda::kernel_name, false, false)
 
 REGISTER_CUDA_STACK_KERNEL(StackForward)
 REGISTER_CUDA_STACK_KERNEL(StackBackward)

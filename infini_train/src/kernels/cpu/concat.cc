@@ -1,12 +1,13 @@
-#include <stdint.h>
-
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <ostream>
+#include <stdexcept>
 #include <unordered_map>
 #include <vector>
 
@@ -35,6 +36,7 @@ std::shared_ptr<Tensor> ConcatForward(
   auto dtype = inputs[0]->Dtype();
   auto device = inputs[0]->GetDevice();
 
+  int64_t total_dim = 0;
   for (const auto &t : inputs) {
     CHECK(t->Dtype() == dtype);
     CHECK_EQ(t->Dims().size(), base_dims.size());
@@ -45,14 +47,19 @@ std::shared_ptr<Tensor> ConcatForward(
       CHECK_EQ(t->Dims()[ax], base_dims[ax])
           << "All non-concat dims must match";
     }
+    if (t->Dims()[dim] > std::numeric_limits<int64_t>::max() - total_dim) {
+      throw std::overflow_error("Concat dimension exceeds int64");
+    }
+    total_dim += t->Dims()[dim];
     Ks.push_back(t->Dims()[dim]);
   }
 
   std::vector<int64_t> output_dims = base_dims;
-  const int64_t K_total = std::accumulate(Ks.begin(), Ks.end(), int64_t{0});
-  output_dims[dim] = K_total;
+  output_dims[dim] = total_dim;
 
   auto output = std::make_shared<Tensor>(output_dims, dtype, device);
+
+  if (!output->NumElements()) return output;
 
   const int64_t outer_size =
       std::accumulate(output_dims.begin(), output_dims.begin() + dim, 1LL,
@@ -65,16 +72,23 @@ std::shared_ptr<Tensor> ConcatForward(
   auto *dst_ptr_base = static_cast<std::byte *>(output->DataPtr());
   for (int64_t n = 0; n < outer_size; ++n) {
     int64_t offset_k = 0;
-    auto *dst_block = dst_ptr_base + n * K_total * inner_size * elem_size;
+    auto *dst_block = dst_ptr_base + n * total_dim * inner_size * elem_size;
 
     for (size_t i = 0; i < inputs.size(); ++i) {
       const int64_t Ki = Ks[i];
-      const auto *src_ptr =
-          static_cast<const std::byte *>(inputs[i]->DataPtr()) +
-          n * Ki * inner_size * elem_size;
-      auto *dst_ptr = dst_block + offset_k * inner_size * elem_size;
-      std::memcpy(dst_ptr, src_ptr,
-                  static_cast<size_t>(Ki) * inner_size * elem_size);
+      if (!Ki) continue;
+      const auto &input = inputs[i];
+      const auto *src = static_cast<const std::byte *>(input->DataPtr());
+      auto *dst = dst_block + offset_k * inner_size * elem_size;
+      const auto width = Ki * inner_size;
+      if (input->IsContiguous()) {
+        std::memcpy(dst, src + n * width * elem_size, width * elem_size);
+      } else {
+        for (int64_t j = 0; j < width; ++j) {
+          const auto offset = input->ElementOffset(n * width + j);
+          std::memcpy(dst + j * elem_size, src + offset * elem_size, elem_size);
+        }
+      }
       offset_k += Ki;
     }
   }
@@ -120,29 +134,27 @@ std::vector<std::shared_ptr<Tensor>> ConcatBackward(
       input_dims_list[0].begin() + dim + 1, input_dims_list[0].end(), 1LL,
       std::multiplies<int64_t>());
   const int64_t K_total = std::accumulate(Ks.begin(), Ks.end(), int64_t{0});
-  const size_t elem_size = sizeof(float);
-
-  auto dtype = grad_output->Dtype();
-  CHECK(dtype == DataType::kFLOAT32) << "CPU ConcatBackward assumes float32";
+  const auto dtype = grad_output->Dtype();
+  const size_t block_bytes = inner_size * kDataTypeToSize.at(dtype);
   std::vector<std::shared_ptr<Tensor>> grads;
   grads.reserve(input_dims_list.size());
   for (const auto &d : input_dims_list) {
-    grads.emplace_back(std::make_shared<Tensor>(d, DataType::kFLOAT32));
+    grads.emplace_back(std::make_shared<Tensor>(d, dtype));
   }
+  if (!grad_output->NumElements()) return grads;
 
-  const float *src_base = static_cast<const float *>(grad_output->DataPtr());
+  const auto *src_base = static_cast<const std::byte *>(grad_output->DataPtr());
 
   for (int64_t n = 0; n < outer_size; ++n) {
     int64_t offset_k = 0;
-    const float *src_block = src_base + n * K_total * inner_size;
+    const auto *src_block = src_base + n * K_total * block_bytes;
 
     for (size_t i = 0; i < grads.size(); ++i) {
       const int64_t Ki = Ks[i];
-      const float *src_ptr = src_block + offset_k * inner_size;
-      float *dst_ptr =
-          static_cast<float *>(grads[i]->DataPtr()) + n * Ki * inner_size;
-      std::memcpy(dst_ptr, src_ptr,
-                  static_cast<size_t>(Ki) * inner_size * elem_size);
+      if (!Ki) continue;
+      auto *dst = static_cast<std::byte *>(grads[i]->DataPtr());
+      std::memcpy(dst + n * Ki * block_bytes,
+                  src_block + offset_k * block_bytes, Ki * block_bytes);
       offset_k += Ki;
     }
   }
@@ -152,11 +164,11 @@ std::vector<std::shared_ptr<Tensor>> ConcatBackward(
 
 }  // namespace infini_train::kernels::cpu
 
-#define REGISTER_CPU_CONCAT_KERNEL(kernel_name)                        \
-  REGISTER_KERNEL(infini_train::Device::DeviceType::kCPU, kernel_name, \
-                  infini_train::kernels::cpu::kernel_name)
-
-REGISTER_CPU_CONCAT_KERNEL(ConcatForward)
-REGISTER_CPU_CONCAT_KERNEL(ConcatBackward)
-
-#undef REGISTER_CPU_CONCAT_KERNEL
+REGISTER_KERNEL_WITH_CAPABILITIES(infini_train::Device::DeviceType::kCPU,
+                                  ConcatForward,
+                                  infini_train::kernels::cpu::ConcatForward,
+                                  true, false)
+REGISTER_KERNEL_WITH_CAPABILITIES(infini_train::Device::DeviceType::kCPU,
+                                  ConcatBackward,
+                                  infini_train::kernels::cpu::ConcatBackward,
+                                  false, false)

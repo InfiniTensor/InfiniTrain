@@ -1,6 +1,5 @@
-#include <stdint.h>
-
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -116,6 +115,7 @@ std::shared_ptr<Tensor> TopKBackward(const std::shared_ptr<Tensor> &grad_values,
 
   auto grad_input = std::make_shared<Tensor>(input_dims, grad_values->Dtype(),
                                              grad_values->GetDevice());
+  if (!grad_input->NumElements()) return grad_input;
   std::memset(grad_input->DataPtr(), 0, grad_input->SizeInBytes());
 
   const size_t elem_size = kDataTypeToSize.at(grad_values->Dtype());
@@ -143,9 +143,10 @@ std::shared_ptr<Tensor> TopKBackward(const std::shared_ptr<Tensor> &grad_values,
 
 }  // namespace infini_train::kernels::cpu
 
-#define REGISTER_CPU_TOPK_KERNEL(kernel_name)                          \
-  REGISTER_KERNEL(infini_train::Device::DeviceType::kCPU, kernel_name, \
-                  infini_train::kernels::cpu::kernel_name)
+#define REGISTER_CPU_TOPK_KERNEL(kernel_name)              \
+  REGISTER_KERNEL_WITH_CAPABILITIES(                       \
+      infini_train::Device::DeviceType::kCPU, kernel_name, \
+      infini_train::kernels::cpu::kernel_name, false, false)
 
 REGISTER_CPU_TOPK_KERNEL(TopKForward)
 REGISTER_CPU_TOPK_KERNEL(TopKBackward)

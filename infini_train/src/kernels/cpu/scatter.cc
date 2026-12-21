@@ -1,6 +1,5 @@
-#include <stdint.h>
-
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <memory>
 #include <ostream>
@@ -39,6 +38,7 @@ std::shared_ptr<Tensor> ScatterForward(
 
   auto output = std::make_shared<Tensor>(output_dims, values->Dtype(),
                                          values->GetDevice());
+  if (!output->NumElements()) return output;
   std::memset(output->DataPtr(), 0, output->SizeInBytes());
 
   const size_t elem_size = kDataTypeToSize.at(values->Dtype());
@@ -93,9 +93,10 @@ std::shared_ptr<Tensor> ScatterBackward(
 
 }  // namespace infini_train::kernels::cpu
 
-#define REGISTER_CPU_SCATTER_KERNEL(kernel_name)                       \
-  REGISTER_KERNEL(infini_train::Device::DeviceType::kCPU, kernel_name, \
-                  infini_train::kernels::cpu::kernel_name)
+#define REGISTER_CPU_SCATTER_KERNEL(kernel_name)           \
+  REGISTER_KERNEL_WITH_CAPABILITIES(                       \
+      infini_train::Device::DeviceType::kCPU, kernel_name, \
+      infini_train::kernels::cpu::kernel_name, false, false)
 
 REGISTER_CPU_SCATTER_KERNEL(ScatterForward)
 REGISTER_CPU_SCATTER_KERNEL(ScatterBackward)

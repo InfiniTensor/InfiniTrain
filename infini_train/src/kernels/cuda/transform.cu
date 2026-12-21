@@ -1,32 +1,39 @@
 #include <algorithm>
+#include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <numeric>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "infini_train/include/common/cuda/common_cuda.h"
 #include "infini_train/include/common/cuda/kernel_helper.cuh"
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/layout.h"
 #include "infini_train/include/tensor.h"
 
 #include "infini_train/src/core/runtime/cuda/cuda_dispatch.h"
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
+#include "infini_train/src/kernels/cuda/common/index_math.cuh"
+#include "infini_train/src/kernels/cuda/common/layout_cuda.cuh"
 
 namespace infini_train::kernels::cuda {
 
 template <typename T>
-__global__ void TrilForwardKernel(const T *input, T *output, int rows, int cols,
-                                  int64_t diagonal) {
-  int idx = blockIdx.x * blockDim.x + threadIdx.x;
+__global__ void TrilForwardKernel(const T *input, T *output, int64_t rows,
+                                  int64_t cols, int64_t diagonal) {
+  int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx >= rows * cols) {
     return;
   }
 
-  int row = idx / cols;
-  int col = idx % cols;
+  int64_t row = idx / cols;
+  int64_t col = idx % cols;
 
-  if (row - col + diagonal >= 0) {
+  if (col - row <= diagonal) {
     output[idx] = input[idx];
   } else {
     output[idx] = T(0);
@@ -39,11 +46,13 @@ std::shared_ptr<Tensor> TrilForward(const std::shared_ptr<Tensor> &input,
   int64_t rows = input->Dims()[0];
   int64_t cols = input->Dims()[1];
 
+  int threads_per_block = 256;
+  int num_blocks = CheckedGridBlocks(rows * cols, threads_per_block,
+                                     "CUDA TrilForward blocks");
+
   auto output = std::make_shared<Tensor>(input->Dims(), input->Dtype(),
                                          input->GetDevice());
-
-  int threads_per_block = 256;
-  int num_blocks = (rows * cols + threads_per_block - 1) / threads_per_block;
+  if (output->NumElements() == 0) return output;
 
   auto device = input->GetDevice();
   const auto &cuda_stream =
@@ -58,6 +67,7 @@ std::shared_ptr<Tensor> TrilForward(const std::shared_ptr<Tensor> &input,
         TrilForwardKernel<<<num_blocks, threads_per_block, 0, cuda_stream>>>(
             static_cast<T *>(input->DataPtr()),
             static_cast<T *>(output->DataPtr()), rows, cols, diagonal);
+        CUDA_CHECK(cudaGetLastError());
       },
       "CUDA TrilForward");
 
@@ -66,16 +76,17 @@ std::shared_ptr<Tensor> TrilForward(const std::shared_ptr<Tensor> &input,
 
 template <typename T>
 __global__ void TrilBackwardKernel(const T *grad_output, T *grad_input,
-                                   int rows, int cols, int64_t diagonal) {
-  int idx = blockIdx.x * blockDim.x + threadIdx.x;
+                                   int64_t rows, int64_t cols,
+                                   int64_t diagonal) {
+  int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx >= rows * cols) {
     return;
   }
 
-  int row = idx / cols;
-  int col = idx % cols;
+  int64_t row = idx / cols;
+  int64_t col = idx % cols;
 
-  if (row - col + diagonal >= 0) {
+  if (col - row <= diagonal) {
     grad_input[idx] = grad_output[idx];
   } else {
     grad_input[idx] = T(0);
@@ -84,15 +95,17 @@ __global__ void TrilBackwardKernel(const T *grad_output, T *grad_input,
 
 std::shared_ptr<Tensor> TrilBackward(const std::shared_ptr<Tensor> &grad_output,
                                      int64_t diagonal) {
-  int rows = grad_output->Dims()[0];
-  int cols = grad_output->Dims()[1];
+  int64_t rows = grad_output->Dims()[0];
+  int64_t cols = grad_output->Dims()[1];
+
+  int threads_per_block = 256;
+  int num_blocks = CheckedGridBlocks(rows * cols, threads_per_block,
+                                     "CUDA TrilBackward blocks");
 
   auto dtype = grad_output->Dtype();
   auto grad_input = std::make_shared<Tensor>(grad_output->Dims(), dtype,
                                              grad_output->GetDevice());
-
-  int threads_per_block = 256;
-  int num_blocks = (rows * cols + threads_per_block - 1) / threads_per_block;
+  if (grad_input->NumElements() == 0) return grad_input;
 
   auto device = grad_output->GetDevice();
   const auto &cuda_stream =
@@ -104,10 +117,10 @@ std::shared_ptr<Tensor> TrilBackward(const std::shared_ptr<Tensor> &grad_output,
   core::cuda::DispatchCudaFunc<INFINI_ALL_NUMERIC_TYPES>(
       dtype,
       [=]<typename T>() {
-        grad_input->Fill(0.0);
         TrilBackwardKernel<<<num_blocks, threads_per_block, 0, cuda_stream>>>(
             static_cast<const T *>(grad_output->DataPtr()),
             static_cast<T *>(grad_input->DataPtr()), rows, cols, diagonal);
+        CUDA_CHECK(cudaGetLastError());
       },
       "CUDA TrilBackward");
 
@@ -115,17 +128,17 @@ std::shared_ptr<Tensor> TrilBackward(const std::shared_ptr<Tensor> &grad_output,
 }
 
 template <typename T>
-__global__ void TriuForwardKernel(const T *input, T *output, int rows, int cols,
-                                  int64_t diagonal) {
-  int idx = blockIdx.x * blockDim.x + threadIdx.x;
+__global__ void TriuForwardKernel(const T *input, T *output, int64_t rows,
+                                  int64_t cols, int64_t diagonal) {
+  int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx >= rows * cols) {
     return;
   }
 
-  int row = idx / cols;
-  int col = idx % cols;
+  int64_t row = idx / cols;
+  int64_t col = idx % cols;
 
-  if (row - col + diagonal <= 0) {
+  if (col - row >= diagonal) {
     output[idx] = input[idx];
   } else {
     output[idx] = T(0);
@@ -138,11 +151,13 @@ std::shared_ptr<Tensor> TriuForward(const std::shared_ptr<Tensor> &input,
   int64_t rows = input->Dims()[0];
   int64_t cols = input->Dims()[1];
 
+  int threads_per_block = 256;
+  int num_blocks = CheckedGridBlocks(rows * cols, threads_per_block,
+                                     "CUDA TriuForward blocks");
+
   auto output = std::make_shared<Tensor>(input->Dims(), input->Dtype(),
                                          input->GetDevice());
-
-  int threads_per_block = 256;
-  int num_blocks = (rows * cols + threads_per_block - 1) / threads_per_block;
+  if (output->NumElements() == 0) return output;
 
   auto device = input->GetDevice();
   const auto &cuda_stream =
@@ -157,6 +172,7 @@ std::shared_ptr<Tensor> TriuForward(const std::shared_ptr<Tensor> &input,
         TriuForwardKernel<<<num_blocks, threads_per_block, 0, cuda_stream>>>(
             static_cast<const T *>(input->DataPtr()),
             static_cast<T *>(output->DataPtr()), rows, cols, diagonal);
+        CUDA_CHECK(cudaGetLastError());
       },
       "CUDA TriuForward");
 
@@ -165,16 +181,17 @@ std::shared_ptr<Tensor> TriuForward(const std::shared_ptr<Tensor> &input,
 
 template <typename T>
 __global__ void TriuBackwardKernel(const T *grad_output, T *grad_input,
-                                   int rows, int cols, int64_t diagonal) {
-  int idx = blockIdx.x * blockDim.x + threadIdx.x;
+                                   int64_t rows, int64_t cols,
+                                   int64_t diagonal) {
+  int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx >= rows * cols) {
     return;
   }
 
-  int row = idx / cols;
-  int col = idx % cols;
+  int64_t row = idx / cols;
+  int64_t col = idx % cols;
 
-  if (row - col + diagonal <= 0) {
+  if (col - row >= diagonal) {
     grad_input[idx] = grad_output[idx];
   } else {
     grad_input[idx] = T(0);
@@ -183,15 +200,18 @@ __global__ void TriuBackwardKernel(const T *grad_output, T *grad_input,
 
 std::shared_ptr<Tensor> TriuBackward(const std::shared_ptr<Tensor> &grad_output,
                                      int64_t diagonal) {
-  int rows = grad_output->Dims()[0];
-  int cols = grad_output->Dims()[1];
+  int64_t rows = grad_output->Dims()[0];
+  int64_t cols = grad_output->Dims()[1];
+
+  int threads_per_block = 256;
+  int num_blocks = CheckedGridBlocks(rows * cols, threads_per_block,
+                                     "CUDA TriuBackward blocks");
 
   auto dtype = grad_output->Dtype();
   auto grad_input = std::make_shared<Tensor>(grad_output->Dims(), dtype,
                                              grad_output->GetDevice());
+  if (grad_input->NumElements() == 0) return grad_input;
 
-  int threads_per_block = 256;
-  int num_blocks = (rows * cols + threads_per_block - 1) / threads_per_block;
   auto device = grad_output->GetDevice();
   const auto &cuda_stream =
       dynamic_cast<infini_train::core::cuda::CudaStream *>(
@@ -202,10 +222,10 @@ std::shared_ptr<Tensor> TriuBackward(const std::shared_ptr<Tensor> &grad_output,
   core::cuda::DispatchCudaFunc<INFINI_ALL_NUMERIC_TYPES>(
       dtype,
       [=]<typename T>() {
-        grad_input->Fill(0.0);
         TriuBackwardKernel<<<num_blocks, threads_per_block, 0, cuda_stream>>>(
             static_cast<const T *>(grad_output->DataPtr()),
             static_cast<T *>(grad_input->DataPtr()), rows, cols, diagonal);
+        CUDA_CHECK(cudaGetLastError());
       },
       "CUDA TriuBackward");
 
@@ -213,106 +233,50 @@ std::shared_ptr<Tensor> TriuBackward(const std::shared_ptr<Tensor> &grad_output,
 }
 
 template <typename T>
-__global__ void TransposeForwardKernel(const T *input, T *output,
-                                       const int64_t *in_dims,
-                                       const int64_t *in_strides,
-                                       const int64_t *out_strides, int64_t ndim,
-                                       int64_t dim0, int64_t dim1,
-                                       int64_t num_elements) {
-  int64_t idx = blockIdx.x * blockDim.x + threadIdx.x;
-  if (idx >= num_elements) {
-    return;
+__global__ void TransposeForwardKernel(
+    const T *input, T *output, int64_t count,
+    const INFINITRAIN_GRID_CONSTANT CudaUnaryLayout layout) {
+  const int64_t index =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (index < count) {
+    const auto offset =
+        CudaOffset(index, layout.ndim, layout.out_strides, layout.in_strides);
+    output[index] = input[offset];
   }
-
-  int64_t remaining = idx;
-  // TODO(zbl): assume ndim <= 8 here
-  int64_t coords[8];
-
-  // 1. decode coord from output index
-  for (int i = 0; i < ndim; ++i) {
-    coords[i] = remaining / out_strides[i];
-    remaining %= out_strides[i];
-  }
-
-  // 2. swap the coordinates
-  int64_t tmp = coords[dim0];
-  coords[dim0] = coords[dim1];
-  coords[dim1] = tmp;
-
-  // 3. compute input flat index
-  int64_t in_flat_idx = 0;
-  for (int i = 0; i < ndim; ++i) {
-    in_flat_idx += coords[i] * in_strides[i];
-  }
-
-  output[idx] = input[in_flat_idx];
 }
 
 std::shared_ptr<Tensor> TransposeForward(const std::shared_ptr<Tensor> &input,
                                          int64_t dim0, int64_t dim1) {
-  // TODO(zbl): assume ndim <= 8 here
-  CHECK_LE(input->Dims().size(), 8);
-  dim0 = dim0 < 0 ? dim0 + input->Dims().size() : dim0;
-  dim1 = dim1 < 0 ? dim1 + input->Dims().size() : dim1;
-  CHECK(dim0 >= 0 && dim0 < input->Dims().size() && dim1 >= 0 &&
-        dim1 < input->Dims().size());
+  auto dims = input->Dims();
+  dim0 = layout::NormalizeDim(dim0, dims.size());
+  dim1 = layout::NormalizeDim(dim1, dims.size());
+  std::swap(dims[dim0], dims[dim1]);
+  const auto device = input->GetDevice();
+  auto output = std::make_shared<Tensor>(dims, input->Dtype(), device);
+  const int64_t count = input->NumElements();
+  if (!count) return output;
 
-  auto in_dims = input->Dims();
-  std::vector<int64_t> out_dims = in_dims;
-  std::swap(out_dims[dim0], out_dims[dim1]);
-
-  auto dtype = input->Dtype();
-  auto output = std::make_shared<Tensor>(out_dims, dtype, input->GetDevice());
-  int64_t ndim = in_dims.size();
-  int64_t num_elements = output->NumElements();
-
-  // compute strides of in_dims and out_dims
-  std::vector<int64_t> in_strides(ndim, 1);
-  std::vector<int64_t> out_strides(ndim, 1);
-  for (int i = ndim - 2; i >= 0; --i) {
-    in_strides[i] = in_strides[i + 1] * in_dims[i + 1];
-    out_strides[i] = out_strides[i + 1] * out_dims[i + 1];
-  }
-
-  auto device = input->GetDevice();
-  const auto &stream = dynamic_cast<infini_train::core::cuda::CudaStream *>(
-                           infini_train::core::GetDeviceGuardImpl(device.type())
-                               ->GetStream(device))
-                           ->cuda_stream();
-
-  // Allocate device memory for dims and strides
-  // TODO(zbl): avoid using cudaMalloc?
-  int64_t *device_buffer;
-  cudaMallocAsync(&device_buffer, 3 * ndim * sizeof(int64_t), stream);
-
-  int64_t *in_dims_dev = device_buffer;
-  int64_t *in_strides_dev = device_buffer + ndim;
-  int64_t *out_strides_dev = device_buffer + 2 * ndim;
-
-  std::vector<int64_t> host_buffer;
-  host_buffer.insert(host_buffer.end(), in_dims.begin(), in_dims.end());
-  host_buffer.insert(host_buffer.end(), in_strides.begin(), in_strides.end());
-  host_buffer.insert(host_buffer.end(), out_strides.begin(), out_strides.end());
-
-  cudaMemcpyAsync(device_buffer, host_buffer.data(), 3 * ndim * sizeof(int64_t),
-                  cudaMemcpyHostToDevice, stream);
-
-  int threads_per_block = 256;
-  int num_blocks = (num_elements + threads_per_block - 1) / threads_per_block;
-
-  core::cuda::DispatchCudaFunc<INFINI_ALL_NUMERIC_TYPES>(
-      dtype,
+  // Pass the collapsed layout as a kernel argument. Swapping source strides
+  // expresses the permutation without allocating device-side metadata.
+  auto strides = input->Strides();
+  std::swap(strides[dim0], strides[dim1]);
+  const auto mapping = MakeCudaUnaryLayout(dims, strides);
+  constexpr int threads = 256;
+  const int blocks =
+      CheckedGridBlocks(count, threads, "CUDA TransposeForward blocks");
+  const auto stream =
+      dynamic_cast<core::cuda::CudaStream *>(
+          core::GetDeviceGuardImpl(device.type())->GetStream(device))
+          ->cuda_stream();
+  core::cuda::DispatchCudaFunc<INFINI_ALL_NUMERIC_TYPES, INFINI_LOGICAL_TYPES>(
+      input->Dtype(),
       [=]<typename T>() {
-        output->Fill(0.0);
-        TransposeForwardKernel<<<num_blocks, threads_per_block, 0, stream>>>(
+        TransposeForwardKernel<<<blocks, threads, 0, stream>>>(
             static_cast<const T *>(input->DataPtr()),
-            static_cast<T *>(output->DataPtr()), in_dims_dev, in_strides_dev,
-            out_strides_dev, ndim, dim0, dim1, num_elements);
+            static_cast<T *>(output->DataPtr()), count, mapping);
+        CUDA_CHECK(cudaGetLastError());
       },
       "CUDA TransposeForward");
-
-  cudaFreeAsync(device_buffer, stream);
-
   return output;
 }
 
@@ -322,220 +286,97 @@ std::shared_ptr<Tensor> TransposeBackward(
 }
 
 namespace {
-enum class MaskMode { kLead, kTail };
+struct DenseMask {};
 
-static bool IsLeadMaskShape(const std::vector<int64_t> &in,
-                            const std::vector<int64_t> &mk) {
-  if (mk.empty() || in.empty()) {
-    return false;
-  }
-  if (mk.size() > in.size()) {
-    return false;
-  }
-  for (size_t d = 0; d < mk.size(); ++d) {
-    if (!(mk[d] == in[d] || mk[d] == 1)) {
-      return false;
+template <typename T, bool strided, typename Layout>
+__global__ void MaskKernel(const T *src, const T *mask, T *dst, T value,
+                           int64_t count, bool lead, int64_t period,
+                           const INFINITRAIN_GRID_CONSTANT Layout layout) {
+  for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       i < count; i += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+    int64_t src_off, mask_off;
+    if constexpr (strided) {
+      CudaOffsets2(i, layout.ndim, layout.out_strides, layout.a_strides,
+                   layout.b_strides, src_off, mask_off);
+    } else {
+      src_off = i;
+      mask_off = lead ? i / period : i % period;
     }
+    dst[i] = mask[mask_off] == T(1) ? value : src[src_off];
   }
-  return true;
 }
 
-static bool IsTailMaskShape(const std::vector<int64_t> &in,
-                            const std::vector<int64_t> &mk) {
-  if (mk.size() > in.size()) {
-    return false;
-  }
-  size_t k = mk.size();
-  for (size_t i = 0; i < k; ++i) {
-    int64_t in_dim = in[in.size() - k + i];
-    int64_t mk_dim = mk[i];
-    if (!(mk_dim == in_dim || mk_dim == 1)) {
-      return false;
-    }
-  }
-  return true;
-}
-
-static MaskMode DecideMaskMode(const std::vector<int64_t> &in,
-                               const std::vector<int64_t> &mk) {
-  bool lead = IsLeadMaskShape(in, mk);
-  bool tail = IsTailMaskShape(in, mk);
-  CHECK(lead || tail)
-      << "Mask must align/broadcast to either leading or trailing axes.";
-  // By default mask along tailing dims
-  return tail ? MaskMode::kTail : MaskMode::kLead;
+std::shared_ptr<Tensor> ApplyMask(const std::shared_ptr<Tensor> &input,
+                                  const std::shared_ptr<Tensor> &mask,
+                                  float value) {
+  const auto &dims = input->Dims();
+  const auto &mask_dims = mask->Dims();
+  const bool lead =
+      layout::DecideMaskMode(dims, mask_dims) == layout::MaskMode::kLead;
+  const size_t start = lead ? 0 : dims.size() - mask_dims.size();
+  const auto dtype = input->Dtype();
+  auto output = std::make_shared<Tensor>(dims, dtype, input->GetDevice());
+  if (output->NumElements() == 0) return output;
+  const auto cast_mask =
+      mask->Dtype() == dtype ? mask : std::make_shared<Tensor>(mask->To(dtype));
+  const bool dense =
+      input->IsContiguous() && cast_mask->IsContiguous() &&
+      std::equal(mask_dims.begin(), mask_dims.end(), dims.begin() + start);
+  const int64_t count = output->NumElements();
+  const int64_t period =
+      lead ? count / mask->NumElements() : mask->NumElements();
+  const auto device = input->GetDevice();
+  const auto stream =
+      dynamic_cast<core::cuda::CudaStream *>(
+          core::GetDeviceGuardImpl(device.type())->GetStream(device))
+          ->cuda_stream();
+  const int blocks =
+      static_cast<int>(std::min<int64_t>((count - 1) / 256 + 1, 65535));
+  core::cuda::DispatchCudaFunc<INFINI_ALL_NUMERIC_TYPES>(
+      dtype,
+      [&]<typename T>() {
+        auto launch = [&]<bool strided>(const auto &layout) {
+          MaskKernel<T, strided><<<blocks, 256, 0, stream>>>(
+              static_cast<const T *>(input->DataPtr()),
+              static_cast<const T *>(cast_mask->DataPtr()),
+              static_cast<T *>(output->DataPtr()), common::cuda::Cast<T>(value),
+              count, lead, period, layout);
+          CUDA_CHECK(cudaGetLastError());
+        };
+        if (dense) {
+          launch.template operator()<false>(DenseMask{});
+        } else {
+          auto shape = mask_dims;
+          auto strides = cast_mask->Strides();
+          if (lead) {
+            shape.resize(dims.size(), 1);
+            strides.resize(dims.size(), 0);
+          }
+          launch.template operator()<true>(MakeCudaBinaryBroadcastLayout(
+              dims, {dims, input->Strides()}, {shape, strides}));
+        }
+      },
+      "CUDA Mask");
+  return output;
 }
 }  // namespace
-
-template <typename T>
-__global__ void MaskForwardKernel(const T *input, const T *mask, T *output,
-                                  T value, int batch_size, int mask_size) {
-  int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < batch_size * mask_size) {
-    output[i] = (mask[i % mask_size] == T(1)) ? value : input[i];
-  }
-}
-
-template <typename T>
-__global__ void MaskLeadsForwardKernel(const T *input, const T *mask, T *output,
-                                       T value, int rows, int inner) {
-  int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < rows * inner) {
-    output[i] = (mask[i / inner] == T(1)) ? value : input[i];
-  }
-}
 
 std::shared_ptr<Tensor> MaskForward(const std::shared_ptr<Tensor> &input,
                                     const std::shared_ptr<Tensor> &mask,
                                     float value) {
-  auto input_shape = input->Dims();
-  auto mask_shape = mask->Dims();
-  auto dtype = input->Dtype();
-  auto mask_casted =
-      mask->Dtype() == dtype ? mask : std::make_shared<Tensor>(mask->To(dtype));
-  // TODO(zbl): support bool mask
-  CHECK_EQ(static_cast<int>(dtype), static_cast<int>(mask_casted->Dtype()))
-      << "For now, input/mask dtypes must match.";
-
-  MaskMode mode = DecideMaskMode(input_shape, mask_shape);
-
-  auto output =
-      std::make_shared<Tensor>(input_shape, dtype, input->GetDevice());
-  auto device = output->GetDevice();
-  const auto &cuda_stream =
-      dynamic_cast<infini_train::core::cuda::CudaStream *>(
-          infini_train::core::GetDeviceGuardImpl(device.type())
-              ->GetStream(device))
-          ->cuda_stream();
-
-  int threads_per_block = 256;
-
-  if (mode == MaskMode::kLead) {
-    int64_t rows = mask->NumElements();
-    int64_t inner = input->NumElements() / rows;
-    int num_blocks = static_cast<int>(
-        (input->NumElements() + threads_per_block - 1) / threads_per_block);
-
-    core::cuda::DispatchCudaFunc<INFINI_ALL_NUMERIC_TYPES>(
-        dtype,
-        [=]<typename T>() {
-          MaskLeadsForwardKernel<T>
-              <<<num_blocks, threads_per_block, 0, cuda_stream>>>(
-                  static_cast<const T *>(input->DataPtr()),
-                  static_cast<const T *>(mask_casted->DataPtr()),
-                  static_cast<T *>(output->DataPtr()),
-                  common::cuda::Cast<T>(value), rows, inner);
-        },
-        "CUDA MaskForward(rows)");
-  } else {  // kTail
-    int64_t mask_size = mask->NumElements();
-    int64_t batch_size = input->NumElements() / mask_size;
-    int num_blocks = static_cast<int>(
-        (input->NumElements() + threads_per_block - 1) / threads_per_block);
-
-    core::cuda::DispatchCudaFunc<INFINI_ALL_NUMERIC_TYPES>(
-        dtype,
-        [=]<typename T>() {
-          MaskForwardKernel<T>
-              <<<num_blocks, threads_per_block, 0, cuda_stream>>>(
-                  static_cast<const T *>(input->DataPtr()),
-                  static_cast<const T *>(mask_casted->DataPtr()),
-                  static_cast<T *>(output->DataPtr()),
-                  common::cuda::Cast<T>(value), static_cast<int>(batch_size),
-                  static_cast<int>(mask_size));
-        },
-        "CUDA MaskForward(tail)");
-  }
-
-  return output;
-}
-
-template <typename T>
-__global__ void MaskBackwardKernel(const T *grad_output, const T *mask,
-                                   T *grad_input, int batch_size,
-                                   int mask_size) {
-  int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < batch_size * mask_size) {
-    grad_input[i] = (mask[i % mask_size] == T(1)) ? T(0) : grad_output[i];
-  }
-}
-
-template <typename T>
-__global__ void MaskLeadsBackwardKernel(const T *grad_output, const T *mask,
-                                        T *grad_input, int rows, int inner) {
-  int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < rows * inner) {
-    grad_input[i] = (mask[i / inner] == T(1)) ? T(0) : grad_output[i];
-  }
+  return ApplyMask(input, mask, value);
 }
 
 std::shared_ptr<Tensor> MaskBackward(const std::shared_ptr<Tensor> &grad_output,
                                      const std::shared_ptr<Tensor> &mask) {
-  auto output_shape = grad_output->Dims();
-  auto mask_shape = mask->Dims();
-  auto dtype = grad_output->Dtype();
-  auto mask_casted = std::make_shared<Tensor>(mask->To(dtype));
-
-  MaskMode mode = DecideMaskMode(output_shape, mask_shape);
-
-  auto grad_input =
-      std::make_shared<Tensor>(output_shape, dtype, grad_output->GetDevice());
-  auto device = grad_output->GetDevice();
-  const auto &cuda_stream =
-      dynamic_cast<infini_train::core::cuda::CudaStream *>(
-          infini_train::core::GetDeviceGuardImpl(device.type())
-              ->GetStream(device))
-          ->cuda_stream();
-
-  int threads_per_block = 256;
-
-  if (mode == MaskMode::kLead) {
-    int64_t rows = mask->NumElements();
-    int64_t inner = grad_output->NumElements() / rows;
-    int num_blocks =
-        static_cast<int>((grad_output->NumElements() + threads_per_block - 1) /
-                         threads_per_block);
-
-    core::cuda::DispatchCudaFunc<INFINI_ALL_NUMERIC_TYPES>(
-        dtype,
-        [=]<typename T>() {
-          grad_input->Fill(0.0);
-          MaskLeadsBackwardKernel<T>
-              <<<num_blocks, threads_per_block, 0, cuda_stream>>>(
-                  static_cast<const T *>(grad_output->DataPtr()),
-                  static_cast<const T *>(mask_casted->DataPtr()),
-                  static_cast<T *>(grad_input->DataPtr()), rows, inner);
-        },
-        "CUDA MaskBackward(rows)");
-  } else {  // kTail
-    int64_t mask_size = mask->NumElements();
-    int64_t batch_size = grad_output->NumElements() / mask_size;
-    int num_blocks =
-        static_cast<int>((grad_output->NumElements() + threads_per_block - 1) /
-                         threads_per_block);
-
-    core::cuda::DispatchCudaFunc<INFINI_ALL_NUMERIC_TYPES>(
-        dtype,
-        [=]<typename T>() {
-          grad_input->Fill(0.0);
-          MaskBackwardKernel<T>
-              <<<num_blocks, threads_per_block, 0, cuda_stream>>>(
-                  static_cast<const T *>(grad_output->DataPtr()),
-                  static_cast<const T *>(mask_casted->DataPtr()),
-                  static_cast<T *>(grad_input->DataPtr()),
-                  static_cast<int>(batch_size), static_cast<int>(mask_size));
-        },
-        "CUDA MaskBackward(tail)");
-  }
-
-  return grad_input;
+  return ApplyMask(grad_output, mask, 0.0f);
 }
 
 template <typename T>
 __global__ void RepeatInterleaveForwardKernel(const T *input, T *output,
                                               int64_t outer, int64_t dim_size,
                                               int64_t inner, int64_t repeat) {
-  int64_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+  int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   int64_t total = outer * dim_size * repeat * inner;
   if (idx >= total) {
     return;
@@ -558,21 +399,24 @@ std::shared_ptr<Tensor> RepeatInterleaveForward(
 
   const auto &input_dims = input->Dims();
   const int64_t outer =
-      std::accumulate(input_dims.begin(), input_dims.begin() + dim, 1,
+      std::accumulate(input_dims.begin(), input_dims.begin() + dim, int64_t{1},
                       std::multiplies<int64_t>());
   const int64_t inner =
-      std::accumulate(input_dims.begin() + dim + 1, input_dims.end(), 1,
-                      std::multiplies<int64_t>());
+      std::accumulate(input_dims.begin() + dim + 1, input_dims.end(),
+                      int64_t{1}, std::multiplies<int64_t>());
   const int64_t dim_size = input_dims[dim];
 
   std::vector<int64_t> output_dims = input_dims;
-  output_dims[dim] = dim_size * repeat;
+  output_dims[dim] =
+      CheckedMulInt64(dim_size, repeat, "CUDA RepeatInterleave dimension");
+  const int64_t total_elements = layout::Numel(output_dims);
+  int threads_per_block = 256;
+  int num_blocks = CheckedGridBlocks(total_elements, threads_per_block,
+                                     "CUDA RepeatInterleaveForward blocks");
   auto output =
       std::make_shared<Tensor>(output_dims, input->Dtype(), input->GetDevice());
 
-  int64_t total_elements = outer * dim_size * repeat * inner;
-  int threads_per_block = 256;
-  int num_blocks = (total_elements + threads_per_block - 1) / threads_per_block;
+  if (total_elements == 0) return output;
   auto device = input->GetDevice();
   const auto &cuda_stream =
       dynamic_cast<infini_train::core::cuda::CudaStream *>(
@@ -588,6 +432,7 @@ std::shared_ptr<Tensor> RepeatInterleaveForward(
             static_cast<const T *>(input->DataPtr()),
             static_cast<T *>(output->DataPtr()), outer, dim_size, inner,
             repeat);
+        CUDA_CHECK(cudaGetLastError());
       },
       "CUDA RepeatInterleaveForward");
 
@@ -599,7 +444,7 @@ __global__ void RepeatInterleaveBackwardKernel(const T *grad_output,
                                                T *grad_input, int64_t outer,
                                                int64_t dim_size, int64_t inner,
                                                int64_t repeat) {
-  int64_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+  int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   int64_t total = outer * dim_size * inner;
   if (idx >= total) {
     return;
@@ -611,12 +456,15 @@ __global__ void RepeatInterleaveBackwardKernel(const T *grad_output,
   int64_t o = i / dim_size;
   int64_t di = i % dim_size;
 
-  T sum = T(0);
+  using Acc = std::conditional_t<
+      std::is_integral_v<T>, uint64_t,
+      std::conditional_t<std::is_same_v<T, double>, double, float>>;
+  Acc sum = Acc(0);
   for (int64_t r = 0; r < repeat; ++r) {
     int64_t out_idx = ((o * dim_size * repeat + di * repeat + r) * inner) + j;
-    sum += grad_output[out_idx];
+    sum += common::cuda::Cast<Acc>(grad_output[out_idx]);
   }
-  grad_input[idx] = sum;
+  grad_input[idx] = common::cuda::Cast<T>(sum);
 }
 
 std::shared_ptr<Tensor> RepeatInterleaveBackward(
@@ -625,23 +473,30 @@ std::shared_ptr<Tensor> RepeatInterleaveBackward(
   CHECK_GE(dim, 0);
   CHECK_LT(dim, input_dims.size());
 
+  const int64_t total_elements = layout::Numel(input_dims);
+  int threads_per_block = 256;
+  int num_blocks = CheckedGridBlocks(total_elements, threads_per_block,
+                                     "CUDA RepeatInterleaveBackward blocks");
+  auto grad_input = std::make_shared<Tensor>(input_dims, grad_output->Dtype(),
+                                             grad_output->GetDevice());
+  if (grad_input->NumElements() == 0) return grad_input;
+
   const int64_t outer =
-      std::accumulate(input_dims.begin(), input_dims.begin() + dim, 1,
+      std::accumulate(input_dims.begin(), input_dims.begin() + dim, int64_t{1},
                       std::multiplies<int64_t>());
   const int64_t inner =
-      std::accumulate(input_dims.begin() + dim + 1, input_dims.end(), 1,
-                      std::multiplies<int64_t>());
+      std::accumulate(input_dims.begin() + dim + 1, input_dims.end(),
+                      int64_t{1}, std::multiplies<int64_t>());
   const int64_t dim_size = input_dims[dim];
 
   int64_t repeat = grad_output->Dims()[dim] / dim_size;
   CHECK_EQ(grad_output->Dims()[dim], dim_size * repeat);
 
-  auto grad_input = std::make_shared<Tensor>(input_dims, grad_output->Dtype(),
-                                             grad_output->GetDevice());
+  if (repeat == 0) {
+    grad_input->Fill(0.0);
+    return grad_input;
+  }
 
-  int64_t total_elements = outer * dim_size * inner;
-  int threads_per_block = 256;
-  int num_blocks = (total_elements + threads_per_block - 1) / threads_per_block;
   auto device = grad_output->GetDevice();
   const auto &cuda_stream =
       dynamic_cast<infini_train::core::cuda::CudaStream *>(
@@ -652,12 +507,12 @@ std::shared_ptr<Tensor> RepeatInterleaveBackward(
   core::cuda::DispatchCudaFunc<INFINI_ALL_NUMERIC_TYPES>(
       grad_output->Dtype(),
       [=]<typename T>() {
-        grad_input->Fill(0.0);
         RepeatInterleaveBackwardKernel<<<num_blocks, threads_per_block, 0,
                                          cuda_stream>>>(
             static_cast<const T *>(grad_output->DataPtr()),
             static_cast<T *>(grad_input->DataPtr()), outer, dim_size, inner,
             repeat);
+        CUDA_CHECK(cudaGetLastError());
       },
       "CUDA RepeatInterleaveBackward");
 
@@ -665,9 +520,10 @@ std::shared_ptr<Tensor> RepeatInterleaveBackward(
 }
 }  // namespace infini_train::kernels::cuda
 
-#define REGISTER_CUDA_TRANSFORM_KERNEL(kernel_name)                     \
-  REGISTER_KERNEL(infini_train::Device::DeviceType::kCUDA, kernel_name, \
-                  infini_train::kernels::cuda::kernel_name)
+#define REGISTER_CUDA_TRANSFORM_KERNEL(kernel_name)         \
+  REGISTER_KERNEL_WITH_CAPABILITIES(                        \
+      infini_train::Device::DeviceType::kCUDA, kernel_name, \
+      infini_train::kernels::cuda::kernel_name, false, false)
 
 REGISTER_CUDA_TRANSFORM_KERNEL(TrilForward)
 REGISTER_CUDA_TRANSFORM_KERNEL(TrilBackward)
@@ -675,8 +531,14 @@ REGISTER_CUDA_TRANSFORM_KERNEL(TriuForward)
 REGISTER_CUDA_TRANSFORM_KERNEL(TriuBackward)
 REGISTER_CUDA_TRANSFORM_KERNEL(TransposeForward)
 REGISTER_CUDA_TRANSFORM_KERNEL(TransposeBackward)
-REGISTER_CUDA_TRANSFORM_KERNEL(MaskForward)
-REGISTER_CUDA_TRANSFORM_KERNEL(MaskBackward)
+REGISTER_KERNEL_WITH_CAPABILITIES(infini_train::Device::DeviceType::kCUDA,
+                                  MaskForward,
+                                  infini_train::kernels::cuda::MaskForward,
+                                  true, false)
+REGISTER_KERNEL_WITH_CAPABILITIES(infini_train::Device::DeviceType::kCUDA,
+                                  MaskBackward,
+                                  infini_train::kernels::cuda::MaskBackward,
+                                  true, false)
 REGISTER_CUDA_TRANSFORM_KERNEL(RepeatInterleaveForward)
 REGISTER_CUDA_TRANSFORM_KERNEL(RepeatInterleaveBackward)
 
