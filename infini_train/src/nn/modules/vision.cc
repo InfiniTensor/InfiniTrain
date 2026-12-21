@@ -117,14 +117,14 @@ InvertedResidual::InvertedResidual(int64_t in_channels, int64_t out_channels,
                                               1, 0, 1, false, device));
     layers.push_back(std::make_shared<BatchNorm2d>(hidden_channels, 1e-5f, 0.1f,
                                                    true, true, device));
-    layers.push_back(std::make_shared<ReLU>());
+    layers.push_back(std::make_shared<ReLU6>());
   }
   layers.push_back(std::make_shared<Conv2d>(hidden_channels, hidden_channels, 3,
                                             stride, 1, hidden_channels, false,
                                             device));
   layers.push_back(std::make_shared<BatchNorm2d>(hidden_channels, 1e-5f, 0.1f,
                                                  true, true, device));
-  layers.push_back(std::make_shared<ReLU>());
+  layers.push_back(std::make_shared<ReLU6>());
   layers.push_back(std::make_shared<Conv2d>(hidden_channels, out_channels, 1, 1,
                                             0, 1, false, device));
   layers.push_back(std::make_shared<BatchNorm2d>(out_channels, 1e-5f, 0.1f,
@@ -151,7 +151,7 @@ MobileNetV2::MobileNetV2(int64_t num_classes, Device device)
       std::make_shared<Conv2d>(3, 32, 3, 1, 1, 1, false, device));
   features.push_back(
       std::make_shared<BatchNorm2d>(32, 1e-5f, 0.1f, true, true, device));
-  features.push_back(std::make_shared<ReLU>());
+  features.push_back(std::make_shared<ReLU6>());
 
   struct Stage {
     int64_t expand_ratio;
@@ -175,7 +175,7 @@ MobileNetV2::MobileNetV2(int64_t num_classes, Device device)
                                               false, device));
   features.push_back(
       std::make_shared<BatchNorm2d>(1280, 1e-5f, 0.1f, true, true, device));
-  features.push_back(std::make_shared<ReLU>());
+  features.push_back(std::make_shared<ReLU6>());
   modules_["features"] = std::make_shared<Sequential>(std::move(features));
   modules_["pool"] = std::make_shared<GlobalAvgPool2d>();
   modules_["classifier"] =
