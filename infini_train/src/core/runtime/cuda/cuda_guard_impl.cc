@@ -5,6 +5,8 @@
 #include <mutex>
 #include <vector>
 
+#include <cuda_runtime_api.h>
+
 #include "infini_train/include/common/cuda/common_cuda.h"
 #include "infini_train/include/core/runtime/runtime_common.h"
 #include "infini_train/include/device.h"
@@ -332,6 +334,20 @@ void CudaGuardImpl::MemcpyAsync(void *dst, const void *src, size_t count,
           "CudaGuardImpl::MemcpyAsync got invalid MemcpyKind={}",
           MemcpyKindToString(kind));
   }
+}
+
+bool CudaGuardImpl::SupportsStreamOrderedMemory() const { return true; }
+
+bool CudaGuardImpl::StagesHostCopy(const void *src) const {
+  if (!src) return false;
+  cudaPointerAttributes attrs{};
+  const auto status = cudaPointerGetAttributes(&attrs, src);
+  if (status != cudaSuccess) {
+    // Clear the failed probe before another runtime call checks the last error.
+    (void)cudaGetLastError();
+    return false;
+  }
+  return attrs.type == cudaMemoryTypeUnregistered;
 }
 
 void CudaGuardImpl::ResetMemPoolHighWatermarks(Device device) const {

@@ -84,6 +84,10 @@ class CudaGuardImpl final : public DeviceGuardImpl {
   void MemcpyAsync(void *dst, const void *src, size_t count, MemcpyKind kind,
                    Stream *stream) override;
 
+  bool StagesHostCopy(const void *src) const override;
+
+  bool SupportsStreamOrderedMemory() const override;
+
   void ResetMemPoolHighWatermarks(Device device) const override;
 
   std::pair<size_t, size_t> GetMemPoolPeakMB(Device device) const override;

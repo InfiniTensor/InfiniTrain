@@ -1,8 +1,7 @@
 #pragma once
 
-#include <stdint.h>
-
 #include <chrono>
+#include <cstdint>
 #include <functional>
 #include <iostream>
 #include <map>
@@ -22,6 +21,18 @@ inline thread_local int g_profiling_depth = 0;
 struct ProfileContext {
   std::string name;
   Device::DeviceType device;
+};
+
+// Balance nested records when a kernel or its argument preparation throws.
+class ProfileRecordGuard {
+ public:
+  explicit ProfileRecordGuard(const ProfileContext &context);
+  ~ProfileRecordGuard();
+  ProfileRecordGuard(const ProfileRecordGuard &) = delete;
+  ProfileRecordGuard &operator=(const ProfileRecordGuard &) = delete;
+
+ private:
+  ProfileContext context_;
 };
 
 inline thread_local ProfileContext g_profile_context;

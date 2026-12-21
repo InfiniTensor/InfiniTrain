@@ -31,12 +31,25 @@ inline std::string GetCurrentTimestamp() {
 }
 }  // namespace
 
+ProfileRecordGuard::ProfileRecordGuard(const ProfileContext &context)
+    : context_(context) {
+  Profiler::Instance().StartRecord(context_.name, context_.device);
+}
+
+ProfileRecordGuard::~ProfileRecordGuard() {
+  Profiler::Instance().EndRecord(context_.name, context_.device);
+}
+
 Profiler &Profiler::Instance() {
   static Profiler profiler;
   return profiler;
 }
 
 int GetRank(Device::DeviceType device) {
+  if (device == Device::DeviceType::kCPU ||
+      !core::DeviceGuardImplRegistry::Instance().Has(device)) {
+    return 0;
+  }
   auto impl = core::GetDeviceGuardImpl(device);
   return impl->GetDevice().index();
 }
@@ -47,7 +60,8 @@ void Profiler::StartRecord(const std::string &name, Device::DeviceType device) {
   }
   cpu_timing_map_[name] = std::chrono::high_resolution_clock::now();
 
-  if (device == Device::DeviceType::kCPU) {
+  if (device == Device::DeviceType::kCPU ||
+      !core::DeviceGuardImplRegistry::Instance().Has(device)) {
     return;
   }
 
@@ -86,7 +100,8 @@ void Profiler::EndRecord(const std::string &name, Device::DeviceType device) {
   std::string device_str = "cpu";
   int rank = GetRank(device);
 
-  if (device != Device::DeviceType::kCPU) {
+  if (device != Device::DeviceType::kCPU &&
+      core::DeviceGuardImplRegistry::Instance().Has(device)) {
     auto *impl = core::GetDeviceGuardImpl(device);
     auto current_device = Device(device, static_cast<int8_t>(rank));
     auto *stream = impl->GetStream(current_device);

@@ -23,21 +23,6 @@ DataType ParseDtype(std::string_view dtype) {
 namespace detail {
 
 // ---------------------------
-// BF16 helpers
-// ---------------------------
-uint16_t FloatToBf16Bits(float value) {
-  const uint32_t bits = std::bit_cast<uint32_t>(value);
-  const uint32_t lsb = (bits >> 16) & 1u;
-  const uint32_t rounding_bias = 0x7fffu + lsb;
-  return static_cast<uint16_t>((bits + rounding_bias) >> 16);
-}
-
-float Bf16BitsToFloat(uint16_t bits) {
-  const uint32_t u32 = static_cast<uint32_t>(bits) << 16;
-  return std::bit_cast<float>(u32);
-}
-
-// ---------------------------
 // FP16 helpers
 // Pure software IEEE-754 half <-> float conversion for framework fallback use.
 // ---------------------------
@@ -165,12 +150,10 @@ FP16 &FP16::operator++() {
 // -----------------------------------------------------------------------------
 // BF16
 // -----------------------------------------------------------------------------
-BF16::BF16(float value) : x(detail::FloatToBf16Bits(value)) {}
 BF16::BF16(double value) : BF16(static_cast<float>(value)) {}
 BF16::BF16(int value) : BF16(static_cast<float>(value)) {}
 BF16::BF16(int64_t value) : BF16(static_cast<float>(value)) {}
 
-BF16::operator float() const { return detail::Bf16BitsToFloat(x); }
 BF16::operator double() const {
   return static_cast<double>(static_cast<float>(*this));
 }

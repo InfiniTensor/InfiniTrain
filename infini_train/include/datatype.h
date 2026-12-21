@@ -1,5 +1,6 @@
 #pragma once
 
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -29,8 +30,21 @@ namespace detail {
 // ---------------------------
 // BF16 helpers
 // ---------------------------
-uint16_t FloatToBf16Bits(float value);
-float Bf16BitsToFloat(uint16_t bits);
+// Keep the scalar conversion visible to CPU cast loops so the compiler can
+// vectorize contiguous batches without a separate rounding implementation.
+constexpr uint16_t FloatToBf16Bits(float value) {
+  const auto bits = std::bit_cast<uint32_t>(value);
+  // Truncating or rounding a NaN payload can otherwise yield infinity or zero.
+  if ((bits & 0x7fffffffU) > 0x7f800000U) {
+    return static_cast<uint16_t>((bits >> 16) | 0x0040U);
+  }
+  const uint32_t lsb = (bits >> 16) & 1U;
+  return static_cast<uint16_t>((bits + 0x7fffU + lsb) >> 16);
+}
+
+constexpr float Bf16BitsToFloat(uint16_t bits) {
+  return std::bit_cast<float>(static_cast<uint32_t>(bits) << 16);
+}
 
 // ---------------------------
 // FP16 helpers
@@ -70,12 +84,14 @@ struct alignas(2) BF16 {
   constexpr BF16() = default;
   constexpr BF16(uint16_t bits, from_bits_t) : x(bits) {}
 
-  explicit BF16(float value);
+  constexpr explicit BF16(float value) : x(detail::FloatToBf16Bits(value)) {}
   explicit BF16(double value);
   explicit BF16(int value);
   explicit BF16(int64_t value);
 
-  explicit operator float() const;
+  constexpr explicit operator float() const {
+    return detail::Bf16BitsToFloat(x);
+  }
   explicit operator double() const;
 
   BF16 &operator++();

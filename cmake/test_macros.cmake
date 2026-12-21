@@ -139,6 +139,13 @@ function(infini_train_add_test)
 
   # Hardware discovery would execute accelerator binaries during the build.
   # Register them as one CTest entry and defer execution to ctest.
+  set(test_properties TIMEOUT ${test_timeout})
+  if("cpu" IN_LIST labels)
+    list(APPEND test_properties ENVIRONMENT "OMP_NUM_THREADS=1")
+  endif()
+  if(ARG_RUN_SERIAL)
+    list(APPEND test_properties RUN_SERIAL TRUE)
+  endif()
   if(ARG_BINARY_REGISTRATION)
     set(_binary_test_args)
     if(ARG_TEST_FILTER)
@@ -149,31 +156,16 @@ function(infini_train_add_test)
       NAME ${ARG_TEST_NAME}
       COMMAND $<TARGET_FILE:${ARG_TEST_NAME}> ${_binary_test_args}
     )
-    set_tests_properties(${ARG_TEST_NAME}
-      PROPERTIES
-        LABELS "${labels}"
-        TIMEOUT ${test_timeout}
-    )
-    if(ARG_RUN_SERIAL)
-      set_tests_properties(${ARG_TEST_NAME} PROPERTIES RUN_SERIAL TRUE)
-    endif()
+    set_tests_properties(${ARG_TEST_NAME} PROPERTIES LABELS "${labels}" ${test_properties})
   elseif(ARG_TEST_FILTER)
-    set(_discovered_test_properties LABELS "${labels}" TIMEOUT ${test_timeout})
-    if(ARG_RUN_SERIAL)
-      list(APPEND _discovered_test_properties RUN_SERIAL TRUE)
-    endif()
     gtest_discover_tests(${ARG_TEST_NAME}
       TEST_FILTER "${ARG_TEST_FILTER}"
       DISCOVERY_TIMEOUT 10
-      PROPERTIES ${_discovered_test_properties}
+      PROPERTIES LABELS "${labels}" ${test_properties}
     )
   else()
-    set(_discovered_test_properties LABELS "${labels}" TIMEOUT ${test_timeout})
-    if(ARG_RUN_SERIAL)
-      list(APPEND _discovered_test_properties RUN_SERIAL TRUE)
-    endif()
     gtest_discover_tests(${ARG_TEST_NAME}
-      PROPERTIES ${_discovered_test_properties}
+      PROPERTIES LABELS "${labels}" ${test_properties}
     )
   endif()
 endfunction()

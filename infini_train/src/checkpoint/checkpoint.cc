@@ -384,8 +384,9 @@ Checkpoint::SavedTensorLocations Checkpoint::SaveStateDict(
       ofs.write(reinterpret_cast<const char *>(&dim), sizeof(dim));
     }
 
-    Tensor cpu_tensor = tensor->To(Device());
-    uint64_t bytes = static_cast<uint64_t>(cpu_tensor.SizeInBytes());
+    auto cpu_tensor =
+        std::make_shared<Tensor>(tensor->To(Device()))->Contiguous();
+    uint64_t bytes = static_cast<uint64_t>(cpu_tensor->SizeInBytes());
     ofs.write(reinterpret_cast<const char *>(&bytes), sizeof(bytes));
     const auto data_offset = ofs.tellp();
     CHECK(data_offset != std::streampos(-1))
@@ -394,7 +395,7 @@ Checkpoint::SavedTensorLocations Checkpoint::SaveStateDict(
         name, SavedTensorLocation{.data_offset = static_cast<uint64_t>(
                                       static_cast<std::streamoff>(data_offset)),
                                   .byte_size = bytes});
-    ofs.write(reinterpret_cast<const char *>(cpu_tensor.DataPtr()),
+    ofs.write(reinterpret_cast<const char *>(cpu_tensor->DataPtr()),
               static_cast<std::streamsize>(bytes));
   }
   return locations;

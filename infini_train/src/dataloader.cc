@@ -1,10 +1,8 @@
 #include "infini_train/include/dataloader.h"
 
-#include <stdint.h>
-
 #include <algorithm>
 #include <cstddef>
-#include <cstring>
+#include <cstdint>
 #include <functional>
 #include <numeric>
 #include <ostream>
@@ -44,8 +42,8 @@ std::shared_ptr<Tensor> Stack(
 
   size_t offset = 0;
   for (const auto &tensor : tensors) {
-    memcpy(reinterpret_cast<uint8_t *>(stacked_tensor->DataPtr()) + offset,
-           tensor->DataPtr(), tensor->SizeInBytes());
+    Tensor row(*stacked_tensor, offset, tensor->Dims());
+    row.CopyFrom(*tensor);
     offset += tensor->SizeInBytes();
   }
   return stacked_tensor;

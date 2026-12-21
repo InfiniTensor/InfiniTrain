@@ -1,11 +1,13 @@
 #pragma once
 
-#include <stddef.h>
-
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -13,6 +15,7 @@
 
 namespace infini_train {
 class Tensor;
+class TensorBuffer;
 class HookHandle;
 template <typename HookType>
 class HookHandleImpl;
@@ -60,6 +63,17 @@ class FunctionCtx {
  private:
   struct SavedTensorEntry {
     std::shared_ptr<Tensor> tensor;
+    // Outputs are detached to break graph cycles. Check the original binding
+    // as long as the caller still holds the output.
+    std::weak_ptr<Tensor> original_output;
+    uint64_t version = 0;
+    size_t byte_offset = 0;
+    // Only the non-hook path keeps the allocation alive. Hooks retain the
+    // version counter even after the original storage has been released.
+    std::shared_ptr<TensorBuffer> storage;
+    std::shared_ptr<const std::atomic<uint64_t>> version_counter;
+    std::weak_ptr<const TensorBuffer> weak_storage;
+    std::weak_ptr<Tensor> original_tensor;
     std::shared_ptr<void> hook_state;
     SavedTensorUnpackHook unpack;
   };
@@ -93,6 +107,9 @@ class Function : public std::enable_shared_from_this<Function> {
       const std::vector<std::shared_ptr<Tensor>> &)>;
 
   static constexpr char kUndefinedType[] = "Undefined";
+  static constexpr char kOutputRebound[] =
+      "Tensor saved for backward was modified in-place: output rebound via "
+      "SetData";
 
   Function();
   explicit Function(const std::string &type);
@@ -112,6 +129,9 @@ class Function : public std::enable_shared_from_this<Function> {
   virtual void BackwardPartial(std::shared_ptr<Tensor> grad_output, int idx);
 
   void IncreaseDependenciesNumber();
+  void PrepareBackward();
+  void MarkOutputRebound(int output_idx);
+  bool HasReboundOutput(int output_idx) const;
 
   std::shared_ptr<infini_train::HookHandle> RegisterForwardPreHook(
       FunctionPreHook hook);
@@ -125,19 +145,66 @@ class Function : public std::enable_shared_from_this<Function> {
   const std::string &type() const;
 
  protected:
+  virtual void AutocastInputs(std::vector<std::shared_ptr<Tensor>> &inputs);
+  // Check only a validated input from GetSavedTensors(). A kernel must
+  // separately support the input layout and reading it before overwriting.
+  bool CanReuseSavedInput(
+      const std::vector<std::shared_ptr<Tensor>> &grad_outputs, size_t index,
+      const std::shared_ptr<Tensor> &input) const;
+  // A consuming engine invocation can release inputs after their last reader.
+  // Explicit Backward calls and post-hooks retain the original inputs.
+  void ReleaseBackwardInputs(
+      const std::vector<std::shared_ptr<Tensor>> &grad_outputs);
+  struct LeafGradTarget {
+    std::shared_ptr<Tensor> grad;
+    Function *direct_leaf = nullptr;
+    std::shared_ptr<Tensor> Commit() const;
+  };
+  LeafGradTarget TryGetInPlaceLeafGradTarget(
+      const std::vector<std::shared_ptr<Tensor>> &grad_outputs,
+      size_t input_index) const;
   FunctionCtx ctx_;
 
  private:
+  friend class AccumulateGrad;
+
+  struct OuterState {
+    std::weak_ptr<Function> node;
+    int dependencies_number;
+    int dependencies_reached;
+    int consumed_eager_edges = 0;
+    std::vector<std::shared_ptr<Tensor>> grad_outputs;
+  };
+
+  std::unordered_map<Function *, int> CountDependencies();
+  void ReleaseGraphEdges() noexcept;
+  void AccumulateOutputGrad(std::shared_ptr<Tensor> grad, size_t idx);
+  void ExecuteReadyBackward();
+  void ResetGradOutputs();
+
   std::vector<std::pair<std::shared_ptr<Function>, int>> next_functions_;
+  std::vector<std::shared_ptr<Tensor>> retained_leaves_;
+  int active_backward_count_ = 0;
+  int active_prepared_count_ = 0;
+  int abandoned_eager_edges_ = 0;
+  int consumed_eager_edges_ = 0;
   int dependencies_number_ = 0;
   int dependencies_reached_ = 0;
-  int grad_outputs_reached_ = 0;
+  size_t num_outputs_ = 0;
   std::vector<std::shared_ptr<Tensor>> grad_outputs_;
+  std::vector<uint8_t> rebound_outputs_;
+  std::vector<std::pair<std::weak_ptr<Function>, int>> prepared_plan_;
+  uint64_t prepared_token_ = 0;
+  size_t prepared_at_depth_ = 0;
   const std::string type_ = kUndefinedType;
   std::vector<FunctionPreHook> forward_pre_hooks_;
   std::vector<FunctionPostHook> forward_post_hooks_;
   std::vector<FunctionPreHook> backward_pre_hooks_;
   std::vector<FunctionPostHook> backward_post_hooks_;
   bool precision_check_registered_ = false;
+  bool counted_dependencies_ = false;
+  bool backward_consumed_ = false;
+  bool in_engine_backward_call_ = false;
+  bool leaf_grad_accumulated_ = false;
 };
 }  // namespace infini_train::autograd

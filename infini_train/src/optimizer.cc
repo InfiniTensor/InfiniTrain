@@ -1,7 +1,6 @@
 #include "infini_train/include/optimizer.h"
 
-#include <stddef.h>
-
+#include <cstddef>
 #include <ostream>
 #include <string>
 #include <unordered_map>
@@ -14,6 +13,8 @@
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
+
+#include "infini_train/src/tensor_access.h"
 
 namespace infini_train {
 Optimizer::Optimizer(const std::vector<std::shared_ptr<Tensor>> &params,
@@ -95,7 +96,9 @@ void SGD::Step() {
     core::DeviceGuard guard(device);
     auto kernel =
         Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
+    const auto version = param->Version();
     kernel.Call<void>(param->grad(), -learning_rate_, param);
+    if (param->Version() == version) TensorAccess::BumpVersion(*param);
   }
 }
 
@@ -162,8 +165,14 @@ void Adam::Step() {
     core::DeviceGuard guard(device);
     auto kernel =
         Dispatcher::Instance().GetKernel({device.type(), "AdamAccumulateGrad"});
+    const auto param_version = param->Version();
+    const auto m_version = m->Version();
+    const auto v_version = v->Version();
     kernel.Call<void>(grad, param, m, v, learning_rate_, beta1_, beta2_, eps_,
                       t_);
+    if (param->Version() == param_version) TensorAccess::BumpVersion(*param);
+    if (m->Version() == m_version) TensorAccess::BumpVersion(*m);
+    if (v->Version() == v_version) TensorAccess::BumpVersion(*v);
   }
 }
 

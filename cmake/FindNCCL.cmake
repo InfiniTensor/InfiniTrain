@@ -4,6 +4,7 @@
 #   NCCL_FOUND          - true if NCCL found
 #   NCCL_INCLUDE_DIRS   - where to find nccl.h
 #   NCCL_LIBRARIES      - full path to libnccl.so / .a
+#   NCCL::NCCL          - imported target with its include directory
 #
 # You can override automatic search with:
 #   -D NCCL_ROOT=/your/nccl/root
@@ -40,4 +41,11 @@ find_package_handle_standard_args(NCCL
 if (NCCL_FOUND)
     set(NCCL_INCLUDE_DIRS ${NCCL_INCLUDE_DIR})
     set(NCCL_LIBRARIES ${NCCL_LIBRARY})
+    if (NOT TARGET NCCL::NCCL)
+        add_library(NCCL::NCCL UNKNOWN IMPORTED)
+        set_target_properties(NCCL::NCCL PROPERTIES
+            IMPORTED_LOCATION "${NCCL_LIBRARY}"
+            INTERFACE_INCLUDE_DIRECTORIES "${NCCL_INCLUDE_DIR}"
+        )
+    endif()
 endif()
