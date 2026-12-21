@@ -6,7 +6,9 @@
 #include <cstdio>
 #include <map>
 #include <ostream>
+#include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -16,6 +18,7 @@
 #include "infini_train/include/autograd/grad_mode.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
+#include "infini_train/include/layout_dispatch.h"
 #include "infini_train/include/nn/functional.h"
 #include "infini_train/include/nn/init.h"
 #include "infini_train/include/nn/modules/container.h"
@@ -52,17 +55,51 @@ std::vector<std::shared_ptr<Tensor>> RunTransformerLayers(
 std::vector<std::shared_ptr<Tensor>> CheckpointTransformerLayers(
     const std::shared_ptr<nn::ModuleList> &layers, size_t start, size_t end,
     const std::vector<std::shared_ptr<Tensor>> &inputs) {
+  // Non-reentrant hooks replace saved tensors, bypassing the binding and
+  // version checks required for shared views. Include the layer state read
+  // by the closure in the reentrant checkpoint's saved inputs as well.
+  const bool use_reentrant = CurrentLayoutOptions().shared_views;
+  auto layer_state = [layers, start, end] {
+    std::vector<std::shared_ptr<Tensor>> state;
+    for (size_t i = start; i < end; ++i) {
+      const auto &layer = (*layers)[i];
+      for (const auto &parameter : layer->Parameters())
+        state.push_back(parameter);
+      for (const auto &buffer : layer->Buffers()) state.push_back(buffer);
+    }
+    return state;
+  };
+  auto saved = inputs;
+  std::vector<std::shared_ptr<Tensor>> state;
+  if (use_reentrant) {
+    state = layer_state();
+    saved.insert(saved.end(), state.begin(), state.end());
+  }
   auto forward_fn =
-      [layers, start,
-       end](const std::vector<std::shared_ptr<Tensor>> &checkpoint_inputs) {
-        return RunTransformerLayers(layers, start, end, checkpoint_inputs);
+      [layers, start, end, count = inputs.size(), layer_state,
+       state = std::move(state), use_reentrant](
+          const std::vector<std::shared_ptr<Tensor>> &checkpoint_inputs) {
+        // Replay consults the live modules. Swapping a parameter or buffer
+        // handle leaves the original saved tensor's version unchanged.
+        if (use_reentrant && autograd::GradMode::IsEnabled()) {
+          const auto current = layer_state();
+          if (!std::equal(current.begin(), current.end(), state.begin(),
+                          state.end(), [](const auto &a, const auto &b) {
+                            return a.get() == b.get();
+                          }))
+            throw std::logic_error("checkpointed layer state was replaced");
+        }
+        // Only activations are forwarded. The modules use their own parameters
+        // during replay, so the extra inputs supply no second gradient.
+        return RunTransformerLayers(
+            layers, start, end,
+            {checkpoint_inputs.begin(), checkpoint_inputs.begin() + count});
       };
-  constexpr bool kUseReentrant = false;
   // FIXME(zbl): RNG state preservation is not implemented. Checkpointed layers
   //             must not use Dropout or other random ops that need identical
   //             replay.
   constexpr bool kPreserveRngState = false;
-  return utils::checkpoint::Checkpoint(forward_fn, inputs, kUseReentrant,
+  return utils::checkpoint::Checkpoint(forward_fn, saved, use_reentrant,
                                        kPreserveRngState);
 }
 

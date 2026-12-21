@@ -466,8 +466,10 @@ std::shared_ptr<Tensor> Tensor::ReshapeLayout(
 
 class Tensor::ExpandView final : public autograd::Function {
  public:
-  explicit ExpandView(const std::vector<int64_t> &sizes)
-      : Function("Expand", StrideSupport::kSharedViews), sizes_(sizes) {}
+  explicit ExpandView(const std::vector<int64_t> &sizes, bool repeat = false)
+      : Function("Expand", StrideSupport::kSharedViews, AutocastGrad::kFloat32),
+        sizes_(sizes),
+        repeat_(repeat) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &inputs) override {
@@ -522,10 +524,29 @@ class Tensor::ExpandView final : public autograd::Function {
       }
     }
     if (repeats == 1) return {ReshapeLayout(dy, input_dims_, true, true)};
+    // Repeating a singleton axis is equivalent to RepeatInterleave.
+    // Preserve its FP32 addition order, including for transposed K/V seeds.
+    if (repeat_ && dy->GetDevice().IsCUDA() &&
+        dy->Dtype() == DataType::kFLOAT32) {
+      LayoutPlan plan("Expand", true);
+      plan.PlanLayout({{*dy, LayoutRole::kRead}}, "RepeatInterleaveBackward");
+      if (dy->NumElements() > INT32_MAX) plan.Reject("kernel_size_limit");
+      auto dense = plan.PrepareRead(dy, 0);
+      LayoutRead read(*dense);
+      auto grad = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+          {dy->GetDevice().type(), plan.Kernel()}, dense, input_dims_,
+          reduced.front());
+      plan.Output(*grad);
+      return {grad};
+    }
     order.insert(order.end(), reduced.begin(), reduced.end());
     auto grouped = dy->PermuteAlias(order, false);
     LayoutPlan plan("Expand", true);
-    plan.PlanLayout({{*grouped, LayoutRole::kRead}}, "SumForward");
+    // A long FP32 fold can discard every small contribution after a large
+    // term. Widen only the expansion reduction, not unrelated Sum calls.
+    const bool widen = !repeat_ && dy->Dtype() == DataType::kFLOAT32;
+    plan.PlanLayout({{*grouped, LayoutRole::kRead}},
+                    widen ? "ExpandSumForward" : "SumForward");
     if (dy->NumElements() > INT32_MAX) plan.Reject("kernel_size_limit");
     // CPU Sum is only valid on a dense last axis. Pack at most once
     // even when several nonadjacent axes were expanded.
@@ -544,8 +565,22 @@ class Tensor::ExpandView final : public autograd::Function {
 
  private:
   const std::vector<int64_t> sizes_;
+  const bool repeat_;
   std::vector<int64_t> input_dims_;
 };
+
+std::shared_ptr<Tensor> Tensor::ExpandAsRepeat(int64_t dim, int64_t repeats) {
+  if (!CurrentLayoutOptions().shared_views)
+    throw std::logic_error("ExpandAsRepeat requires shared views");
+  auto sizes = Dims();
+  if (dim < 0 || static_cast<size_t>(dim) >= sizes.size() || sizes[dim] != 1 ||
+      repeats < 0)
+    throw std::invalid_argument(
+        "expected a singleton axis and nonnegative repeat count");
+  sizes[dim] = repeats;
+  return std::make_shared<ExpandView>(sizes, true)
+      ->Apply({shared_from_this()})[0];
+}
 
 std::shared_ptr<Tensor> Tensor::Expand(const std::vector<int64_t> &sizes) {
   if (!CurrentLayoutOptions().shared_views)
@@ -556,7 +591,8 @@ std::shared_ptr<Tensor> Tensor::Expand(const std::vector<int64_t> &sizes) {
 class Tensor::SingletonAxis final : public autograd::Function {
  public:
   SingletonAxis(int64_t dim, bool insert)
-      : Function(insert ? "Unsqueeze" : "Squeeze", StrideSupport::kSharedViews),
+      : Function(insert ? "Unsqueeze" : "Squeeze", StrideSupport::kSharedViews,
+                 AutocastGrad::kFloat32),
         dim_(dim),
         insert_(insert) {}
 
@@ -1037,7 +1073,9 @@ void Tensor::CopyFrom(const std::shared_ptr<Tensor> &src) { CopyFrom(*src); }
 
 class Tensor::ContiguousCopy final : public autograd::Function {
  public:
-  ContiguousCopy() : Function("ContiguousCopy", StrideSupport::kAlways) {}
+  ContiguousCopy()
+      : Function("ContiguousCopy", StrideSupport::kAlways,
+                 AutocastGrad::kFloat32) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &inputs) override {

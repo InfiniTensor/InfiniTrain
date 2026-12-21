@@ -19,7 +19,7 @@ class NoOp : public Function {
 
   explicit NoOp(const std::vector<int64_t> &output_dims,
                 bool allow_copy = false)
-      : Function(kType, StrideSupport::kSharedViews),
+      : Function(kType, StrideSupport::kSharedViews, AutocastGrad::kFloat32),
         output_dims_(output_dims),
         allow_copy_(allow_copy) {}
 

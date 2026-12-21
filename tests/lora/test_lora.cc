@@ -1,6 +1,7 @@
 #include <stdint.h>
 
 #include <cmath>
+#include <initializer_list>
 #include <map>
 #include <memory>
 #include <string>
@@ -13,6 +14,7 @@
 
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
+#include "infini_train/include/layout_dispatch.h"
 #include "infini_train/include/nn/lora/lora_config.h"
 #include "infini_train/include/nn/lora/lora_linear.h"
 #include "infini_train/include/nn/lora/lora_parallel_linear.h"
@@ -130,6 +132,25 @@ TEST_P(LoRATest, ParallelLoRAShardedStateDictIncludesAdapterParameters) {
       (std::vector<int>{1, nn::parallel::global::GetTensorParallelSize()}));
   EXPECT_EQ(row_state.tensors.at("row.lora_B").axis_fragmentations,
             (std::vector<int>{1, 1}));
+}
+
+TEST_P(LoRATest, RowParallelLoRAColumnsReadyForScatter) {
+  const float data[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+  for (bool shared : {false, true}) {
+    LayoutGuard guard({true, false, nullptr, shared});
+    auto weight = std::make_shared<Tensor>(data, std::vector<int64_t>{2, 6},
+                                           DataType::kFLOAT32, GetDevice());
+    auto shards = nn::lora::detail::SplitLoRAColumnsForScatter(weight, 2);
+    ASSERT_EQ(shards.size(), 3);
+    for (const auto &shard : shards) {
+      ASSERT_EQ(shard->Dims(), (std::vector<int64_t>{2, 2}));
+      // Scatter reads both the root and remote inputs as flat buffers.
+      ASSERT_TRUE(shard->IsContiguous());
+    }
+    test::ExpectTensorFloatEqual(shards[0], {1, 2, 7, 8});
+    test::ExpectTensorFloatEqual(shards[1], {3, 4, 9, 10});
+    test::ExpectTensorFloatEqual(shards[2], {5, 6, 11, 12});
+  }
 }
 
 TEST_P(LoRATest, PackedQKVShardGPTStyle) {

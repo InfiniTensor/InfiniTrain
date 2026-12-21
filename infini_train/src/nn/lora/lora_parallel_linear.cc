@@ -385,6 +385,13 @@ LoRARowParallelLinear::LoRARowParallelLinear(
   FreezeBaseWeights();
 }
 
+std::vector<std::shared_ptr<Tensor>> detail::SplitLoRAColumnsForScatter(
+    const std::shared_ptr<Tensor> &weight, int64_t local_columns) {
+  auto shards = weight->Split(local_columns, 1);
+  for (auto &shard : shards) shard = shard->Contiguous();
+  return shards;
+}
+
 void LoRARowParallelLinear::InitLoRAWeights() {
   // lora_A: [rank, in_features_per_partition] - sharded
   // lora_B: [out_features, rank] - replicated
@@ -412,7 +419,8 @@ void LoRARowParallelLinear::InitLoRAWeights() {
       } else {
         init::Normal(full_lora_A, 0.0f, 0.02f);
       }
-      scatter_inputs = full_lora_A->Split(in_features_per_partition_, 1);
+      scatter_inputs = detail::SplitLoRAColumnsForScatter(
+          full_lora_A, in_features_per_partition_);
     }
     tp_group->Scatter({parameters_[kParamLoraAName]}, scatter_inputs, 0);
   } else {

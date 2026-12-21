@@ -37,6 +37,7 @@
 #include "infini_train/include/layout_dispatch.h"
 #include "infini_train/include/nn/functional.h"
 #include "infini_train/include/nn/modules/transformer/moe/moe_utils.h"
+#include "infini_train/include/nn/modules/transformer/moe/token_dispatcher.h"
 #include "infini_train/include/nn/modules/transformer/transformer_config.h"
 #include "infini_train/include/nn/parallel/ddp/distributed_data_parallel_config.h"
 #include "infini_train/include/nn/parallel/ddp/param_and_grad_buffer.h"
@@ -1348,6 +1349,80 @@ TEST_P(SharedKernelTest, ReviewMoERoutingAndPermuteNoPollution) {
                         routing_probs, routing_map, restored, loss}) {
     EXPECT_FALSE(t->HasExternalWriter());
   }
+}
+
+TEST_P(SharedKernelTest, MoELocalExpertColumns) {
+  // Use the post-AllGather layout, with the last two experts on this rank.
+  nn::TransformerConfig config;
+  config.moe_config = nn::MoEConfig{};
+  config.moe_config->num_experts = 4;
+  nn::moe::MoEAllGatherTokenDispatcher dispatcher(2, {2, 3}, config, nullptr);
+  auto tokens = TensorFrom({1, 2, 3, 4, 5, 6}, {3, 2})->RequiresGrad();
+  auto probs =
+      TensorFrom({0, 0, .25f, .75f, .5f, 0, 0, .5f, 0, .25f, .75f, 0}, {3, 4})
+          ->RequiresGrad();
+  auto map = TensorFrom({0, 0, 1, 1, 1, 0, 0, 1, 0, 1, 1, 0}, {3, 4})
+                 ->Cast(DataType::kUINT8);
+  auto pre = dispatcher.DispatchPreprocess(tokens, map, probs);
+  auto perm = dispatcher.DispatchPostprocess(pre[0], pre[1]);
+  CheckInt64(perm.metadata.tokens_per_expert, {2, 2});
+  CheckInt64(perm.metadata.sorted_indices, {0, 2, 0, 1});
+  test::ExpectTensorFloatEqual(perm.permuted_probs, {.25f, .75f, .75f, .5f});
+
+  auto weighted = perm.permuted_input->Mul(perm.permuted_probs->Unsqueeze(-1));
+  auto combined = dispatcher.CombinePreprocess(weighted);
+  ASSERT_TRUE(combined->IsContiguous());
+  test::ExpectTensorFloatEqual(combined, {1, 2, 1.5f, 2, 3.75f, 4.5f});
+  combined->Sum(-1)->Sum(-1)->Backward();
+  test::ExpectTensorFloatEqual(tokens->grad(), {1, 1, .5f, .5f, .75f, .75f});
+  test::ExpectTensorFloatEqual(probs->grad(),
+                               {0, 0, 3, 3, 0, 0, 0, 7, 0, 0, 11, 0});
+}
+
+TEST_P(SharedKernelTest, MoEAllGatherInputsAreContiguous) {
+  nn::TransformerConfig config;
+  config.moe_config = nn::MoEConfig{};
+  config.moe_config->num_experts = 2;
+  nn::moe::MoEAllGatherTokenDispatcher dispatcher(1, {1}, config, nullptr);
+  auto tokens = TensorFrom({0, 1, 2, 0, 3, 4}, {1, 2, 3})->Slice(2, 1, 3);
+  auto probs = TensorFrom({0, 1, 0, 0, 0, 1}, {2, 3})->Slice(1, 1, 3);
+  auto pre = dispatcher.DispatchPreprocess(tokens, probs->Cast(DataType::kBOOL),
+                                           probs);
+  ASSERT_TRUE(pre[0]->IsContiguous());
+  ASSERT_TRUE(pre[1]->IsContiguous());
+  EXPECT_EQ(pre[0]->Dims(), (std::vector<int64_t>{2, 2}));
+  test::ExpectTensorFloatEqual(pre[0], {1, 2, 3, 4});
+  test::ExpectTensorFloatEqual(pre[1], {1, 0, 0, 1});
+}
+
+TEST_P(SharedKernelTest, MoEEmptyLocalExpertColumns) {
+  nn::TransformerConfig config;
+  config.moe_config = nn::MoEConfig{};
+  config.moe_config->num_experts = 2;
+  nn::moe::MoEAllGatherTokenDispatcher dispatcher(1, {1}, config, nullptr);
+  auto tokens = Matrix({1, 2, 3, 4})->RequiresGrad();
+  auto probs = Matrix({1, 0, 1, 0})->RequiresGrad();
+  auto map = probs->Detach()->Cast(DataType::kUINT8);
+  auto pre = dispatcher.DispatchPreprocess(tokens, map, probs);
+  auto perm = dispatcher.DispatchPostprocess(pre[0], pre[1]);
+  CheckInt64(perm.metadata.tokens_per_expert, {0});
+  auto combined = dispatcher.CombinePreprocess(perm.permuted_input);
+  ASSERT_TRUE(combined->IsContiguous());
+  test::ExpectTensorFloatEqual(combined, {0, 0, 0, 0});
+  combined->Sum(-1)->Sum(-1)->Backward();
+  test::ExpectTensorFloatEqual(tokens->grad(), {0, 0, 0, 0});
+  test::ExpectTensorFloatEqual(probs->grad(), {0, 0, 0, 0});
+}
+
+TEST_P(SharedKernelTest, MoESingleExpertColumn) {
+  auto tokens = Matrix({1, 2, 3, 4});
+  auto probs = Matrix({.75f, .25f, 1, 0})->RequiresGrad();
+  auto map = Matrix({1, 1, 1, 0})->Cast(DataType::kBOOL)->Slice(1, 1, 2);
+  auto perm = nn::moe::Permute(tokens, probs->Slice(1, 1, 2), map);
+  CheckInt64(perm.metadata.tokens_per_expert, {1});
+  test::ExpectTensorFloatEqual(perm.permuted_probs, std::vector<float>{.25f});
+  perm.permuted_probs->Sum(-1)->Backward();
+  test::ExpectTensorFloatEqual(probs->grad(), {0, 1, 0, 0});
 }
 
 TEST_P(SharedKernelTest, ReviewDDPBucketAndCommNoPollution) {

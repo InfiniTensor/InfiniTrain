@@ -183,8 +183,9 @@ bool FunctionCtx::IsNonDifferentiable(
 
 Function::Function() : ctx_(), type_(kUndefinedType) {}
 
-Function::Function(const std::string &type, StrideSupport strides)
-    : ctx_(), type_(type), strides_(strides) {}
+Function::Function(const std::string &type, StrideSupport strides,
+                   AutocastGrad autocast_grad)
+    : ctx_(), type_(type), strides_(strides), autocast_grad_(autocast_grad) {}
 
 void Function::CheckLayout(const Tensor &input, bool backward) const {
   if (input.IsContiguous() || strides_ == StrideSupport::kAlways ||
@@ -203,6 +204,10 @@ void Function::SetupContext(const std::vector<std::shared_ptr<Tensor>> &,
                             const std::vector<std::shared_ptr<Tensor>> &) {}
 
 const std::string &Function::type() const { return type_; }
+
+DataType Function::InputGradientDtype(size_t index) const {
+  return next_functions_.at(index).dtype;
+}
 
 std::vector<std::shared_ptr<Tensor>> Function::Apply(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
@@ -338,9 +343,25 @@ std::vector<std::shared_ptr<Tensor>> Function::Apply(
           next_functions_.push_back(
               {input_tensor->grad_accumulator(), 0, input_tensor->Dtype()});
         } else {
-          next_functions_.push_back({input_tensor->grad_fn(),
-                                     input_tensor->output_idx(),
-                                     input_tensor->Dtype()});
+          // Siblings must agree even if some consumers run outside autocast.
+          // Use the producer's forward policy so FP32 branches accumulate
+          // without an intermediate round trip through BF16.
+          const auto &producer = input_tensor->grad_fn();
+          auto dtype = input_tensor->Dtype();
+          if (layout_options_.shared_views && producer &&
+              producer->autocast_grad_ == AutocastGrad::kFloat32 &&
+              dtype == DataType::kBFLOAT16 &&
+              input_tensor->GetDevice().IsCUDA()) {
+            const auto &amp = producer->ctx_.forward_autocast_context_;
+            if (amp && amp->enabled &&
+                amp->device_type == Device::DeviceType::kCUDA &&
+                amp->autocast_dtype == dtype)
+              dtype = DataType::kFLOAT32;
+          }
+          const bool pack = dtype != input_tensor->Dtype() &&
+                            producer->strides_ == StrideSupport::kDenseOnly;
+          next_functions_.push_back(
+              {producer, input_tensor->output_idx(), dtype, pack});
         }
       }
     }
@@ -667,6 +688,10 @@ void Function::ExecuteBackward() {
           IsFloatingPointDType(grad->Dtype()) &&
           IsFloatingPointDType(edge.dtype))
         grad = std::make_shared<Tensor>(grad->To(edge.dtype));
+      // FP32 accumulation can elide the cast that used to materialize a
+      // strided seed. Keep dense-only producers' layout contract intact.
+      if (edge.pack_promoted_gradient && grad && !grad->IsContiguous())
+        grad = grad->CopyLogical(true);
     }
   }
   auto propagate_grad_input = [&](size_t idx) {

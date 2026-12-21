@@ -1,5 +1,6 @@
 #include <stdint.h>
 
+#include <initializer_list>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -128,6 +129,46 @@ TEST_P(ExpandTest, ReducesOnlyAxesIntroducedByEachNode) {
   Check(b->grad(), {1, 2, 1}, {30, 48});
 }
 
+TEST_P(ExpandTest, SingleAxisGradientFollowsRepeatOrder) {
+  LayoutGuard guard({true, false, nullptr, true});
+  // Repeated attention heads get a transposed gradient. The middle
+  // contributions cancel exactly before the last head is added.
+  const Shape dims{1, 1, 1, 2, 3};
+  const std::vector<float> zeros(6, 0.f);
+  auto x = Make(dims, zeros)->RequiresGrad();
+  auto y = x->Expand({1, 1, 4, 2, 3});
+  ASSERT_TRUE(x->SharesStorageWith(*y));
+  std::vector<float> values;
+  for (float v : {0.f, -268435456.f, 268435456.f})
+    values.insert(values.end(), 6, v);
+  values.insert(values.end(), {1, 2, 3, 4, 5, 6});
+  auto seed = Make({1, 1, 4, 3, 2}, values)->Transpose(3, 4);
+  ASSERT_FALSE(seed->IsContiguous());
+  y->Backward(seed);
+  Check(x->grad(), dims, {1, 3, 5, 2, 4, 6});
+}
+
+TEST_P(ExpandTest, PreservesSmallContributions) {
+  LayoutGuard guard({true, false, nullptr, true});
+  for (bool leading : {false, true}) {
+    const Shape shape = leading ? Shape{1} : Shape{1, 1};
+    auto x = Make(shape, {0})->RequiresGrad();
+    auto y = x->Expand({8, 1});
+    y->Backward(Make({8, 1}, {16777216, 0, 1, 1, -16777216, 0, 0, 0}));
+    Check(x->grad(), shape, {2});
+  }
+
+  constexpr int64_t count = 1 << 18;
+  std::vector<float> values(count + 2, 0x1p-24f);
+  values.front() = 1.f;
+  for (float last : {-1.f, 0.f}) {
+    values.back() = last;
+    auto x = Make({1}, {0})->RequiresGrad();
+    x->Expand({count + 2})->Backward(Make({count + 2}, values));
+    Check(x->grad(), {1}, {1.f + last + 0.015625f});
+  }
+}
+
 TEST_P(ExpandTest, ScalarAndTransposedSeed) {
   LayoutGuard guard({true, false, nullptr, true});
   auto x = Make({}, {2})->RequiresGrad();
@@ -185,12 +226,29 @@ TEST_P(ExpandTest, EmptyExpansionAndZeroReduction) {
   Check(b->grad(), {1, 2}, {0, 0});
 }
 
+TEST_P(ExpandTest, RepeatSingletonSharesStorageAndAllowsZero) {
+  LayoutGuard guard({true, false, nullptr, true});
+  auto x = Make({1, 2}, {1, 2})->RequiresGrad();
+  auto y = x->ExpandAsRepeat(0, 3);
+  ASSERT_TRUE(x->SharesStorageWith(*y));
+  EXPECT_EQ(y->Strides(), (Shape{0, 1}));
+  auto empty = x->ExpandAsRepeat(0, 0);
+  EXPECT_EQ(empty->Dims(), (Shape{0, 2}));
+  empty->Backward(Make({0, 2}, {}));
+  Check(x->grad(), {1, 2}, {0, 0});
+}
+
 TEST_P(ExpandTest, RejectsBadShapeOrPolicy) {
   auto x = Make({1, 2}, {1, 2});
   EXPECT_THROW(x->Expand({3, 2}), std::logic_error);
+  EXPECT_THROW(x->ExpandAsRepeat(0, 3), std::logic_error);
   LayoutGuard guard({true, false, nullptr, true});
   const auto before = CurrentLayoutCounts();
   EXPECT_THROW(x->Expand({2}), std::invalid_argument);
+  EXPECT_THROW(x->ExpandAsRepeat(0, -1), std::invalid_argument);
+  EXPECT_THROW(x->ExpandAsRepeat(-1, 2), std::invalid_argument);
+  EXPECT_THROW(x->ExpandAsRepeat(2, 2), std::invalid_argument);
+  EXPECT_THROW(x->ExpandAsRepeat(1, 3), std::invalid_argument);
   EXPECT_THROW(x->Expand({-1, 1, 2}), std::invalid_argument);
   EXPECT_THROW(x->Expand({-2, -1}), std::invalid_argument);
   EXPECT_THROW(x->Expand({2, 3}), std::invalid_argument);

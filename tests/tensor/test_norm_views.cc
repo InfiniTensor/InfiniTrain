@@ -184,6 +184,42 @@ TEST_P(NormViewsTest, RMSNorm) {
   }
 }
 
+TEST_P(NormViewsTest, LayerNormCudaBFloatBoundary) {
+  // At GPT-2 width each of 256 CUDA lanes sums 1, 6e-5, -1 in FP32.
+  // The resulting mean (~1.9987425e-5) puts each middle output above
+  // the BF16 midpoint 205.5 * 2^-22. An FP64 sum puts it below.
+  Values row(768, 6e-5f);
+  for (int i = 0; i < 256; ++i) {
+    row[i] = 1;
+    row[512 + i] = -1;
+  }
+  for (bool shared : {false, true}) {
+    LayoutGuard guard({true, false, nullptr, shared});
+    auto x = Make({1, 1, 768}, row);
+    auto w = Make({768}, Values(768, 1));
+    auto b = Make({768}, Values(768, 0));
+    auto out = std::make_shared<autograd::LayerNorm>(1e-5f)->Apply({x, w, b});
+    auto y = out[0]->Cast(DataType::kBFLOAT16)->Cast(kFloat);
+    auto middle = y->Slice(2, 256, 512);
+    ASSERT_EQ(middle->NumElements(), 256);
+    const float expected = GetDevice().IsCUDA() ? 206.f : 205.f;
+    test::ExpectTensorFloatEqual(middle, expected * 0x1p-22f);
+  }
+}
+
+TEST_P(NormViewsTest, CancellationDoesNotEraseSmallMean) {
+  Values row(768, 1.f);
+  for (int i = 0; i < 256; ++i) {
+    row[i] = 0x1p24f;
+    row[512 + i] = -0x1p24f;
+  }
+  auto x = Make({1, 1, 768}, row);
+  auto w = Make({768}, Values(768, 1));
+  auto b = Make({768}, Values(768, 0));
+  auto out = std::make_shared<autograd::LayerNorm>(1e-5f)->Apply({x, w, b});
+  test::ExpectTensorNear(out[1], 1.f / 3, 1e-6f);
+}
+
 TEST_P(NormViewsTest, ConstantOddLengthPreservesMean) {
   LayoutGuard shared({true, false, nullptr, true});
   // This FP32 value is exact, but seven times the value rounds in FP32.

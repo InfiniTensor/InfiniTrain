@@ -10,12 +10,16 @@
 
 #include "gtest/gtest.h"
 
+#include "infini_train/include/autocast.h"
 #include "infini_train/include/autograd/function.h"
 #include "infini_train/include/autograd/function_hook.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/layout_dispatch.h"
 #include "infini_train/include/nn/functional.h"
+#include "infini_train/include/nn/modules/activations.h"
+#include "infini_train/include/nn/modules/module.h"
+#include "infini_train/include/nn/parallel/tensor_parallel.h"
 #include "infini_train/include/optimizer.h"
 #include "infini_train/include/tensor.h"
 #include "infini_train/include/utils/checkpoint.h"
@@ -124,6 +128,120 @@ class ViewTrainingTest : public test::InfiniTrainTest {
                                  {2.875f, 5.75f, 3.625f, 6.5f, 4.375f, 7.25f});
   }
 };
+
+TEST_P(ViewTrainingTest, AutocastViewBranchesAccumulateBeforeRounding) {
+  SKIP_CPU();
+  LayoutGuard guard({true, false, nullptr, true});
+  for (int mode : {0, 1, 2, 3}) {
+    SCOPED_TRACE(mode);
+    auto x = Make({1}, {1})->Cast(DataType::kBFLOAT16)->RequiresGrad();
+    Ptr y;
+    {
+      AutocastGuard autocast(GetDevice().type(), DataType::kBFLOAT16);
+      if (mode == 0) y = x->View({1, 1});
+      if (mode == 1) y = x->Unsqueeze(0);
+      if (mode == 2) y = x->Expand({1, 1});
+      if (mode == 3) y = x->View({1, 1, 1})->Squeeze(0);
+    }
+    // Both consumers are outside autocast. BF16 would round 257 to 256.
+    auto a = y->Mul(Make({257}, {1, 1}));
+    auto b = y->Mul(Make({-256}, {1, 1}));
+    a->Add(b)->Backward(Make({1}, {1, 1}));
+    ASSERT_EQ(x->grad()->Dtype(), DataType::kBFLOAT16);
+    ExpectDense(x->grad()->Cast(DataType::kFLOAT32), {1});
+  }
+}
+
+TEST_P(ViewTrainingTest, AutocastTransformerGradientsAccumulateBeforeRounding) {
+  SKIP_CPU();
+  LayoutGuard guard({true, false, nullptr, true});
+  for (const std::string op : {"Add", "ReduceFromTP", "SwiGLU", "Cast"}) {
+    SCOPED_TRACE(op);
+    auto x = Make({0, 2}, {1, 2})->Cast(DataType::kBFLOAT16)->RequiresGrad();
+    Ptr y, other;
+    {
+      AutocastGuard autocast(GetDevice().type(), DataType::kBFLOAT16);
+      auto v = x->View({1, 2});
+      if (op == "Add") y = v->Add(v->Detach());
+      if (op == "ReduceFromTP")
+        y = nn::parallel::ReduceFromTPRegionFunc(v).front();
+      if (op == "SwiGLU") y = nn::SwiGLU().Forward({v}).front();
+      if (op == "Cast") {
+        y = v->Cast(DataType::kFLOAT32);
+        other = v;
+      }
+    }
+    ASSERT_TRUE(y);
+    const auto dims = y->Dims();
+    const auto n = y->NumElements();
+    auto positive = y->Mul(Make(std::vector<float>(n, 257.f), dims));
+    auto negative =
+        (other ? other : y)->Mul(Make(std::vector<float>(n, -256.f), dims));
+    positive->Add(negative)->Backward(Make(std::vector<float>(n, 1.f), dims));
+    ASSERT_EQ(x->grad()->Dtype(), DataType::kBFLOAT16);
+    // At gate=0 and up=2 the gate derivative is 2*sigmoid(0) and dUp is zero.
+    ExpectDense(x->grad()->Cast(DataType::kFLOAT32),
+                {1.f, op == "SwiGLU" ? 0.f : 1.f});
+  }
+}
+
+TEST_P(ViewTrainingTest, AutocastCastPacksStridedGradientForSwiGLU) {
+  SKIP_CPU();
+  LayoutGuard guard({true, false, nullptr, true});
+  auto x =
+      Make({0, 0, 2, 2}, {1, 4})->Cast(DataType::kBFLOAT16)->RequiresGrad();
+  Ptr y;
+  {
+    AutocastGuard autocast(GetDevice().type(), DataType::kBFLOAT16);
+    y = nn::SwiGLU().Forward({x}).front()->Cast(DataType::kFLOAT32);
+  }
+  auto seed = Make({9, 1, 9, 2}, {1, 4})->Slice(1, 1, 4, 2);
+  ASSERT_FALSE(seed->IsContiguous());
+  y->Backward(seed);
+  ExpectDense(x->grad()->Cast(DataType::kFLOAT32), {1, 2, 0, 0});
+}
+
+TEST_P(ViewTrainingTest, AutocastInverseViewPacksGradientForSwiGLU) {
+  SKIP_CPU();
+  LayoutGuard guard({true, false, nullptr, true});
+  auto x = Make({0, 0, 2, 2, 0, 0, 2, 2}, {2, 4})
+               ->Cast(DataType::kBFLOAT16)
+               ->RequiresGrad();
+  Ptr y;
+  {
+    AutocastGuard autocast(GetDevice().type(), DataType::kBFLOAT16);
+    y = nn::SwiGLU().Forward({x}).front()->Transpose(0, 1)->Cast(
+        DataType::kFLOAT32);
+  }
+  y->Backward(Make({1, 2, 3, 4}, {2, 2}));
+  ExpectDense(x->grad()->Cast(DataType::kFLOAT32), {1, 3, 0, 0, 2, 4, 0, 0});
+}
+
+TEST_P(ViewTrainingTest, AutocastGeluAccumulatesBeforeRounding) {
+  SKIP_CPU();
+  LayoutGuard guard({true, false, nullptr, true});
+  auto gelu = std::make_shared<nn::NewGELU>();
+  std::vector<float> values(65);
+  for (int i = 0; i < 65; ++i) values[i] = (i - 32) / 16.f;
+  auto x = Make(values, {1, 1, 65})->Cast(DataType::kBFLOAT16)->RequiresGrad();
+  auto ref = Make(values, {1, 1, 65})->RequiresGrad();
+  auto seed = Make(std::vector<float>(65, 1.f), {1, 1, 65});
+  (*gelu)({ref})[0]->Backward(seed);
+  Ptr out;
+  {
+    AutocastGuard autocast(GetDevice().type(), DataType::kBFLOAT16);
+    out = (*gelu)({x->View({1, 1, 65})})[0];
+  }
+  ASSERT_EQ(out->Dtype(), DataType::kFLOAT32);
+  out->Backward(seed);
+  ASSERT_EQ(x->grad()->Dtype(), DataType::kBFLOAT16);
+  const auto expected = ref->grad()
+                            ->Cast(DataType::kBFLOAT16)
+                            ->Cast(DataType::kFLOAT32)
+                            ->To(Device());
+  const auto *data = static_cast<const float *>(expected.DataPtr());
+  ExpectDense(x->grad()->Cast(DataType::kFLOAT32), {data, data + 65});
+}
 
 TEST_P(ViewTrainingTest, Minimal) { Train(false); }
 

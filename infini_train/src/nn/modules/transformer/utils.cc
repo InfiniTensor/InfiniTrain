@@ -94,7 +94,7 @@ std::shared_ptr<Tensor> RepeatKVHeads(const std::shared_ptr<Tensor> &x,
   auto heads = x->View({B, H, 1, T, D});
   // The singleton repeat axis can broadcast even when K/V are transposed.
   if (CurrentLayoutOptions().shared_views)
-    return heads->Expand({B, H, n_rep, T, D})->Reshape({B, H * n_rep, T, D});
+    return heads->ExpandAsRepeat(2, n_rep)->Reshape({B, H * n_rep, T, D});
   return heads->RepeatInterleave(n_rep, 2)->Contiguous()->View(
       {B, H * n_rep, T, D});
 }

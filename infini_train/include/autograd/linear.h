@@ -38,7 +38,8 @@ class Linear : public Function {
  public:
   static constexpr char kType[] = "LinearFunction";
 
-  Linear() : Function(kType, StrideSupport::kSharedViews) {}
+  Linear()
+      : Function(kType, StrideSupport::kSharedViews, AutocastGrad::kFloat32) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;

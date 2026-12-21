@@ -107,8 +107,11 @@ class Function : public std::enable_shared_from_this<Function> {
     kSharedBackward,
     kAlways
   };
+  // Opt in only when Backward accepts FP32 gradients for BF16 outputs.
+  enum class AutocastGrad { kOutput, kFloat32 };
   explicit Function(const std::string &type,
-                    StrideSupport strides = StrideSupport::kDenseOnly);
+                    StrideSupport strides = StrideSupport::kDenseOnly,
+                    AutocastGrad autocast_grad = AutocastGrad::kOutput);
 
   virtual ~Function();
 
@@ -138,6 +141,9 @@ class Function : public std::enable_shared_from_this<Function> {
   const std::string &type() const;
 
  protected:
+  // During Backward, use the same accumulation type as sibling edges.
+  DataType InputGradientDtype(size_t index) const;
+
   // Recomputed input gradients are needed immediately by Checkpoint.
   // Captured parameter gradients belong to the surrounding traversal.
   void BackwardRecomputed(const std::shared_ptr<Tensor> &output,
@@ -151,6 +157,7 @@ class Function : public std::enable_shared_from_this<Function> {
     std::shared_ptr<Function> function;
     int output_idx;
     DataType dtype;
+    bool pack_promoted_gradient = false;
   };
   std::vector<InputEdge> next_functions_;
   int dependencies_number_ = 0;
@@ -167,6 +174,7 @@ class Function : public std::enable_shared_from_this<Function> {
   void PropagateNullEdge();
   void CheckLayout(const Tensor &input, bool backward) const;
   StrideSupport strides_ = StrideSupport::kDenseOnly;
+  AutocastGrad autocast_grad_ = AutocastGrad::kOutput;
   bool precision_check_registered_ = false;
 };
 }  // namespace infini_train::autograd

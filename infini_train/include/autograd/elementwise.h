@@ -319,7 +319,8 @@ class Add : public Function {
  public:
   static constexpr char kType[] = "AddFunction";
 
-  explicit Add() : Function(kType, StrideSupport::kSharedViews) {}
+  explicit Add()
+      : Function(kType, StrideSupport::kSharedViews, AutocastGrad::kFloat32) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
@@ -395,7 +396,8 @@ class MulScalar : public Function {
   static constexpr char kType[] = "MulScalarFunction";
 
   explicit MulScalar(float scalar)
-      : Function(kType, StrideSupport::kSharedViews), scalar_(scalar) {}
+      : Function(kType, StrideSupport::kSharedViews, AutocastGrad::kFloat32),
+        scalar_(scalar) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;

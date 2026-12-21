@@ -1,5 +1,7 @@
+#include <stddef.h>
 #include <stdint.h>
 
+#include <algorithm>
 #include <initializer_list>
 #include <memory>
 #include <string>
@@ -9,6 +11,7 @@
 #include "gtest/gtest.h"
 
 #include "infini_train/include/datatype.h"
+#include "infini_train/include/device.h"
 #include "infini_train/include/layout_dispatch.h"
 #include "infini_train/include/nn/modules/module.h"
 #include "infini_train/include/nn/modules/normalization.h"
@@ -47,6 +50,58 @@ TEST_P(Qwen3ArchitectureTest, AttentionRegistersQKNormParameters) {
       std::string(nn::CausalSelfAttention::kKNormLayerName) + "." +
       nn::RMSNorm::kParamWeightName));
   EXPECT_EQ(attention->Parameters().size(), 6);
+}
+
+TEST_P(Qwen3ArchitectureTest, SharedQKNormMatchesPackedAttention) {
+  nn::TransformerConfig config;
+  config.block_size = 3;
+  config.n_head = 4;
+  config.n_kv_head = 2;
+  config.n_embd = 8;
+  config.add_bias_linear = false;
+  config.qk_layernorm = true;
+
+  // Adjacent tokens are 16 elements apart in QKV. Q uses the first 8
+  // elements of each token and K the next 4.
+  auto attention = std::make_shared<nn::CausalSelfAttention>(config);
+  attention->To(GetDevice());
+  const std::vector<int64_t> shape{2, 3, config.n_embd};
+  std::vector<float> values;
+  for (int i = 0; i < 2 * config.block_size * config.n_embd; ++i)
+    values.push_back((i % 11 - 5) / 8.f);
+  auto run = [&](bool shared) {
+    LayoutGuard guard({true, false, nullptr, shared});
+    auto input = std::make_shared<Tensor>(values.data(), shape,
+                                          DataType::kFLOAT32, GetDevice())
+                     ->RequiresGrad();
+    auto output = (*attention)({input}).at(0);
+    output->Backward(std::make_shared<Tensor>(values.data(), shape,
+                                              DataType::kFLOAT32, GetDevice()));
+    std::vector<std::shared_ptr<Tensor>> result{output->Detach(),
+                                                input->grad()};
+    for (auto &param : attention->Parameters()) {
+      result.push_back(param->grad());
+      param->ZeroGrad();
+    }
+    return result;
+  };
+  auto packed = run(false);
+  auto shared = run(true);
+  // Output, input gradient, and gradients of both projections and both norms.
+  ASSERT_EQ(packed.size(), 6);
+  ASSERT_EQ(shared.size(), packed.size());
+  for (size_t i = 0; i < packed.size(); ++i) {
+    SCOPED_TRACE(i);
+    ASSERT_TRUE(packed[i]);
+    ASSERT_TRUE(shared[i]);
+    EXPECT_EQ(shared[i]->Dims(), packed[i]->Dims());
+    const auto cpu = packed[i]->Detach()->Contiguous()->To(Device());
+    const auto *data = static_cast<const float *>(cpu.DataPtr());
+    const std::vector<float> expected(data, data + cpu.NumElements());
+    EXPECT_TRUE(std::any_of(expected.begin(), expected.end(),
+                            [](float v) { return v > 1e-5f || v < -1e-5f; }));
+    test::ExpectTensorNear(shared[i], expected, 1e-5f);
+  }
 }
 
 TEST_P(Qwen3ArchitectureTest, QwenStyleModelForward) {
@@ -95,6 +150,23 @@ TEST_P(Qwen3ArchitectureTest, RotaryEmbeddingSupportsInterleavedAndHalfSplit) {
       half_split_q, {1.0f, 2.0f, 3.0f, 4.0f, -7.0f, -8.0f, 5.0f, 6.0f});
   test::ExpectTensorFloatEqual(
       half_split_k, {9.0f, 10.0f, 11.0f, 12.0f, -15.0f, -16.0f, 13.0f, 14.0f});
+}
+
+TEST_P(Qwen3ArchitectureTest, RepeatHeadsKeepsLegacyAccumulation) {
+  // Repetition must keep the same FP32 fold in the shared and copying graphs.
+  const float value = 0;
+  const float weights[] = {16777216, 0, 1, 1, -16777216, 0, 0, 0};
+  for (bool shared : {false, true}) {
+    LayoutGuard guard({true, false, nullptr, shared});
+    auto x = std::make_shared<Tensor>(&value, std::vector<int64_t>{1, 1, 1, 1},
+                                      DataType::kFLOAT32, GetDevice())
+                 ->RequiresGrad();
+    auto y = RepeatKVHeads(x, 8);
+    y->Backward(std::make_shared<Tensor>(weights, y->Dims(), DataType::kFLOAT32,
+                                         GetDevice()));
+    ASSERT_TRUE(x->grad());
+    test::ExpectTensorNear(x->grad(), std::vector<float>{0.f}, 0.f);
+  }
 }
 
 TEST_P(Qwen3ArchitectureTest, SharedRepeatTransposedKVHeads) {

@@ -133,7 +133,8 @@ __global__ void GenericReduceBackwardKernel(T *grad_input, const T *grad_output,
 }  // namespace
 
 // Common forward implementation for reduce ops
-template <typename ReduceFunc, template <typename> class FinalizeOp>
+template <typename ReduceFunc, template <typename> class FinalizeOp,
+          bool Widen = false>
 std::shared_ptr<Tensor> ReduceOpForward(const std::shared_ptr<Tensor> &input,
                                         const int64_t dim,
                                         const bool keep_dim) {
@@ -189,7 +190,10 @@ std::shared_ptr<Tensor> ReduceOpForward(const std::shared_ptr<Tensor> &input,
               return;
             }
           }
-          launch.template operator()<T>();
+          if constexpr (Widen && std::is_same_v<T, float>)
+            launch.template operator()<double>();
+          else
+            launch.template operator()<T>();
         });
       },
       "CUDA ReductionForward");
@@ -260,6 +264,13 @@ std::shared_ptr<Tensor> SumForward(const std::shared_ptr<Tensor> &input,
   return ReduceOpForward<CubSumOp, IdentityFinalize>(input, dim, keep_dim);
 }
 
+std::shared_ptr<Tensor> ExpandSumForward(const std::shared_ptr<Tensor> &input,
+                                         const int64_t dim,
+                                         const bool keep_dim) {
+  return ReduceOpForward<CubSumOp, IdentityFinalize, true>(input, dim,
+                                                           keep_dim);
+}
+
 std::shared_ptr<Tensor> MaxForward(const std::shared_ptr<Tensor> &input,
                                    const int64_t dim, const bool keep_dim) {
   return ReduceOpForward<CubMaxOp, IdentityFinalize>(input, dim, keep_dim);
@@ -308,6 +319,7 @@ std::shared_ptr<Tensor> MinBackward(const std::shared_ptr<Tensor> &grad_output,
 
 REGISTER_CUDA_REDUCTION_KERNEL(MeanForward)
 REGISTER_CUDA_REDUCTION_KERNEL(SumForward)
+REGISTER_CUDA_REDUCTION_KERNEL(ExpandSumForward)
 REGISTER_CUDA_REDUCTION_KERNEL(MaxForward)
 REGISTER_CUDA_REDUCTION_KERNEL(MinForward)
 REGISTER_CUDA_REDUCTION_KERNEL(MeanBackward)

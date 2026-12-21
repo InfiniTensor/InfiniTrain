@@ -181,7 +181,9 @@ class ReduceFromTPRegion : public autograd::Function {
  public:
   static constexpr char kType[] = "ReduceFromTPRegionFunction";
 
-  explicit ReduceFromTPRegion() : autograd::Function(kType) {}
+  explicit ReduceFromTPRegion()
+      : autograd::Function(kType, StrideSupport::kDenseOnly,
+                           AutocastGrad::kFloat32) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override {

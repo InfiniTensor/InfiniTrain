@@ -1,5 +1,7 @@
 #include "infini_train/src/kernels/layernorm.h"
 
+#include <float.h>
+
 #include <cub/block/block_reduce.cuh>
 
 #include "infini_train/include/common/cuda/common_cuda.h"
@@ -51,31 +53,55 @@ __global__ void LayerNormForwardKernel(const T *input, const T *weight,
   const T *x = input + RowOffset(xs, token_idx);
   T *y = output + token_idx * embed_dim;
 
-  // Round once after division, even when a constant row's sum is not
-  // representable in FP32.
-  double sum = 0.0;
-  for (int i = threadIdx.x; i < embed_dim; i += BLOCK_SIZE)
-    sum += common::cuda::Cast<float>(x[i * xs.feature]);
-  double total_sum = MeanReduce(temp_storage_mean).Sum(sum);
+  // Keep the original reduction order for well-conditioned rows. Even
+  // a one-ulp change in the statistics can cross a subsequent BF16 midpoint.
+  __shared__ typename BlockReduce::TempStorage temp_storage_sum;
+  __shared__ bool centered;
+  double precise_sum = 0.0;
+  float sum = 0.f;
+  float sqsum = 0.f;
+  for (int i = threadIdx.x; i < embed_dim; i += BLOCK_SIZE) {
+    float val = common::cuda::Cast<float>(x[i * xs.feature]);
+    precise_sum += val;
+    sum += val;
+    sqsum += val * val;
+  }
+  const double precise_total = MeanReduce(temp_storage_mean).Sum(precise_sum);
+  const float total = BlockReduce(temp_storage_sum).Sum(sum);
+  const float squares = BlockReduce(temp_storage_rstd).Sum(sqsum);
   if (threadIdx.x == 0) {
-    shared_mean = total_sum / embed_dim;
-    mean_out[token_idx] = shared_mean;
+    const float mean = total / embed_dim;
+    const float second = squares / embed_dim;
+    // Limit cancellation: the variance must retain at least half the
+    // second moment. Recompute near-constant and overflowing rows below.
+    // Large opposite-signed values can also cancel in the mean itself.
+    // Allow one FP32 epsilon per level of the block reduction tree.
+    const float reference = precise_total / embed_dim;
+    centered = !isfinite(second) || mean * mean > 0.5f * second ||
+               fabsf(mean - reference) >
+                   8.f * FLT_EPSILON * fmaxf(1.f, fabsf(reference));
+    if (centered) shared_mean = reference;
+    if (!centered) {
+      shared_mean = mean;
+      shared_rstd = rsqrtf((second - mean * mean) + eps);
+    }
   }
   __syncthreads();
 
-  // Subtract before squaring: E[x^2] - E[x]^2 loses the variance of
-  // nearly constant rows, even with an FP32 accumulator.
-  float sqsum = 0.0f;
-  for (int i = threadIdx.x; i < embed_dim; i += BLOCK_SIZE) {
-    float d = common::cuda::Cast<float>(x[i * xs.feature]) - shared_mean;
-    sqsum += d * d;
+  if (centered) {
+    float deviations = 0.f;
+    for (int i = threadIdx.x; i < embed_dim; i += BLOCK_SIZE) {
+      float d = common::cuda::Cast<float>(x[i * xs.feature]) - shared_mean;
+      deviations += d * d;
+    }
+    const float variance_sum = BlockReduce(temp_storage_rstd).Sum(deviations);
+    if (threadIdx.x == 0) shared_rstd = rsqrtf(variance_sum / embed_dim + eps);
+    __syncthreads();
   }
-  float total_sqsum = BlockReduce(temp_storage_rstd).Sum(sqsum);
   if (threadIdx.x == 0) {
-    shared_rstd = rsqrtf(total_sqsum / embed_dim + eps);
+    mean_out[token_idx] = shared_mean;
     rstd_out[token_idx] = shared_rstd;
   }
-  __syncthreads();
 
   for (int i = threadIdx.x; i < embed_dim; i += BLOCK_SIZE) {
     float norm = (common::cuda::Cast<float>(x[i * xs.feature]) - shared_mean) *

@@ -266,5 +266,48 @@ TEST_P(BinaryViewsTest, AliasedReadsAndStaleDenominator) {
   EXPECT_FALSE(a->grad());
 }
 
+TEST_P(BinaryViewsTest, DenseRightBroadcastWithStorageOffsets) {
+  LayoutGuard guard({true, false, nullptr, true});
+  auto input = Make({3, 3}, {99, 99, 99, 1, 2, 3, 4, 5, 6});
+  auto x = input->Slice(0, 1, 3)->Detach()->RequiresGrad();
+  auto y = Make({4}, {99, 2, 3, 4})->Slice(0, 1, 4)->Detach()->RequiresGrad();
+  auto seed = Make({3, 3}, {99, 99, 99, 1, 2, 3, 4, 5, 6})->Slice(0, 1, 3);
+  ASSERT_EQ(x->StorageOffset(), 3);
+  ASSERT_EQ(y->StorageOffset(), 1);
+  ASSERT_EQ(seed->StorageOffset(), 3);
+
+  x->Mul(y)->Backward(seed);
+  CheckDense(x->grad(), {2, 3}, {2, 6, 12, 8, 15, 24});
+  CheckDense(y->grad(), {3}, {17, 29, 45});
+  CheckDense(input, {3, 3}, {99, 99, 99, 1, 2, 3, 4, 5, 6});
+}
+
+#ifdef USE_CUDA
+TEST_P(BinaryViewsTest, BroadcastGradientKeepsCancellingWarpContributions) {
+  if (!GetDevice().IsCUDA()) GTEST_SKIP() << "CUDA warp reduction";
+  LayoutGuard guard({true, false, nullptr, true});
+  for (int width : {5, 7, 32, 128, 2048, 4096}) {
+    SCOPED_TRACE(width);
+    // Adding each unit to 2^24 separately loses both. The two adjacent
+    // units must meet before cancellation, as in the dense CUDA reduction.
+    Values values(width, 0.f);
+    values[0] = 16777216.f;
+    values[2] = values[3] = 1.f;
+    values[4] = -16777216.f;
+    auto scale = Make({1, 1, 1}, {1.f})->RequiresGrad();
+    auto input = Make({1, 1, width}, values);
+    auto seed = Make({1, 1, width}, Values(width, 1.f));
+    input->Mul(scale)->Backward(seed);
+    CheckDense(scale->grad(), {1, 1, 1}, {2.f});
+
+    // Broadcast the other operand and read a non-contiguous seed.
+    auto left = Make({1}, {1.f})->RequiresGrad();
+    auto padded = Make({1, 1, width * 2}, Values(width * 2, 1.f));
+    left->Mul(input)->Backward(padded->Slice(2, 1, width * 2, 2));
+    CheckDense(left->grad(), {1}, {2.f});
+  }
+}
+#endif
+
 INFINI_TRAIN_REGISTER_TEST(BinaryViewsTest);
 }  // namespace infini_train

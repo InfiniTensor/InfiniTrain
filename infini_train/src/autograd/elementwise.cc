@@ -168,10 +168,8 @@ std::vector<TensorPtr> RunBinaryBackward(const char *op, const char *key,
     grads = call(dy, x, y);
   }
   auto &[da, db] = grads;
-  if (a) {
-    da = PromoteTo(da, a->Dtype());
-    db = PromoteTo(db, b->Dtype());
-  }
+  // ExecuteBackward converts each contribution once, to the destination
+  // edge's accumulation dtype (which can be wider under autocast).
   // Equal-shape Add may pass its read-only seed down both edges.
   if (da.get() != dy.get()) plan.Output(*da);
   if (db.get() != dy.get()) plan.Output(*db);

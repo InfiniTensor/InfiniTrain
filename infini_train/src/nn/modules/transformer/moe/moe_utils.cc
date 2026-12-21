@@ -84,7 +84,8 @@ PermutationMetadata BuildPermutationMetadata(
   CHECK_GT(num_tokens, 0);
   CHECK_GT(num_experts, 0);
 
-  const Tensor routing_map_cpu = routing_map->To(Device());
+  // A same-device transfer preserves the stride of a local CPU slice.
+  const Tensor routing_map_cpu = routing_map->Contiguous()->To(Device());
   const auto *routing_map_ptr =
       static_cast<const bool *>(routing_map_cpu.DataPtr());
 
@@ -169,8 +170,10 @@ PermutationResult Permute(const std::shared_ptr<Tensor> &tokens,
           metadata.expanded_sorted_indices->RepeatInterleave(hidden_size, 1);
     }
     permuted_input = tokens->Gather(0, expanded_sorted_indices);
-    permuted_probs = probs->View({static_cast<int64_t>(probs->NumElements())})
-                         ->Gather(0, metadata.selected_probs_indices);
+    // Gather uses dense indices into the local expert columns. Flattening
+    // one column alone can still leave a strided vector.
+    permuted_probs = probs->Contiguous()->View({-1})->Gather(
+        0, metadata.selected_probs_indices);
   }
 
   return {permuted_input, permuted_probs, metadata};

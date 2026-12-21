@@ -200,6 +200,19 @@ std::shared_ptr<Tensor> SumForward(const std::shared_ptr<Tensor> &input,
       });
 }
 
+std::shared_ptr<Tensor> ExpandSumForward(const std::shared_ptr<Tensor> &input,
+                                         const int64_t dim,
+                                         const bool keep_dim) {
+  return ReduceOpForward(
+      input, dim, keep_dim,
+      []<typename T>(const T *data, int64_t len, int64_t stride) {
+        double sum = 0;
+        for (int64_t i = 0; i < len; ++i)
+          sum += static_cast<double>(data[i * stride]);
+        return sum;
+      });
+}
+
 std::shared_ptr<Tensor> SumBackward(const std::shared_ptr<Tensor> &grad_output,
                                     const std::vector<int64_t> &input_dims,
                                     const int64_t dim, const bool keep_dim) {
@@ -258,6 +271,7 @@ std::shared_ptr<Tensor> MinBackward(const std::shared_ptr<Tensor> &grad_output,
 REGISTER_CPU_REDUCTION_KERNEL(MeanForward)
 REGISTER_CPU_REDUCTION_KERNEL(MeanBackward)
 REGISTER_CPU_REDUCTION_KERNEL(SumForward)
+REGISTER_CPU_REDUCTION_KERNEL(ExpandSumForward)
 REGISTER_CPU_REDUCTION_KERNEL(SumBackward)
 REGISTER_CPU_REDUCTION_KERNEL(MaxForward)
 REGISTER_CPU_REDUCTION_KERNEL(MaxBackward)

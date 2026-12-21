@@ -228,6 +228,9 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   std::vector<std::shared_ptr<Tensor>> Chunk(int64_t chunks, int64_t dim = 0);
   // Right-aligned, -1 keeps an existing axis. Repeated addresses are read-only.
   std::shared_ptr<Tensor> Expand(const std::vector<int64_t> &sizes);
+  // Expand a singleton as a replacement for RepeatInterleave, preserving
+  // its FP32 gradient accumulation order for repeated attention heads.
+  std::shared_ptr<Tensor> ExpandAsRepeat(int64_t dim, int64_t repeats);
   std::shared_ptr<Tensor> Gather(int dim, const std::shared_ptr<Tensor> &index);
 
   // Enable LayoutOptions::shared_views before building a view graph.

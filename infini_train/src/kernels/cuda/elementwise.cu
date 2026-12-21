@@ -1,3 +1,4 @@
+#include <climits>
 #include <cstddef>
 #include <optional>
 #include <stdexcept>
@@ -172,6 +173,28 @@ void LaunchStridedUnary(Func fn, Tensor &output, const Tensor *x,
       static_cast<T *>(write.MutableDataPtr()), fn, count, meta, input, seed);
 }
 
+// Match the dense FP32 kernel's pairwise reduction when all live lanes
+// contribute to one logical gradient. Summing one lane at a time can lose
+// small terms before cancellation. Different warps still arrive unordered.
+template <typename T, typename Acc>
+__device__ void AccumulateBroadcast(Acc *dst, int64_t index, Acc value,
+                                    unsigned mask) {
+  if constexpr (std::is_same_v<T, float>) {
+    const auto first = __shfl_sync(mask, index, 0);
+    if (__all_sync(mask, index == first)) {
+      const int lane = threadIdx.x % kLogicalWarpSize;
+      const int live = __popc(mask);
+      for (int delta = 1; delta < kLogicalWarpSize; delta *= 2) {
+        const float peer = __shfl_down_sync(mask, value, delta);
+        if (lane + delta < live) value += peer;
+      }
+      if (lane == 0) atomicAdd(dst + index, value);
+      return;
+    }
+  }
+  atomicAdd(dst + index, value);
+}
+
 // Input and seed offsets are physical. Gradient slots are dense logical
 // coordinates and only coincide along axes broadcast by this operation.
 template <typename T, typename FuncA, typename FuncB>
@@ -181,6 +204,11 @@ __global__ void StridedBinaryBackwardKernel(void *da, void *db, FuncA fn_a,
                                             ReadMap<T> b, ReadMap<T> dy,
                                             bool reduce_a, bool reduce_b) {
   size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  // Blocks contain whole warps. Only the final warp can have a short
+  // prefix of live lanes, which always includes lane zero.
+  unsigned mask = 0;
+  if constexpr (std::is_same_v<T, float>)
+    mask = __ballot_sync(0xffffffffu, i < count);
   if (i >= count) return;
   int64_t ia = 0, ib = 0, ig = 0, ja = 0, jb = 0;
   size_t rem = i;
@@ -201,11 +229,11 @@ __global__ void StridedBinaryBackwardKernel(void *da, void *db, FuncA fn_a,
   const Acc ga = g * fn_a(x, y);
   const Acc gb = g * fn_b(x, y);
   if (reduce_a)
-    atomicAdd(static_cast<Acc *>(da) + ja, ga);
+    AccumulateBroadcast<T>(static_cast<Acc *>(da), ja, ga, mask);
   else
     static_cast<T *>(da)[i] = Cast<T>(ga);
   if (reduce_b)
-    atomicAdd(static_cast<Acc *>(db) + jb, gb);
+    AccumulateBroadcast<T>(static_cast<Acc *>(db), jb, gb, mask);
   else
     static_cast<T *>(db)[i] = Cast<T>(gb);
 }
@@ -898,9 +926,16 @@ void LaunchBackward(FuncA fun_a, FuncB fun_b,
   auto wb = output_b->BeginWrite();
   const auto &[a, b] = std::tie(inputs...);
   const auto &shape = grad_output->Dims();
-  if ((CurrentLayoutOptions().shared_views || std::is_same_v<T, double>)&&(
-          a_dims != shape || b_dims != shape || !grad_output->IsContiguous() ||
-          (a && !a->IsContiguous()) || (b && !b->IsContiguous()))) {
+  // Keep the original warp reduction and launch geometry for dense FP32
+  // right broadcasts. The dense kernel writes the left gradient directly
+  // and uses 32-bit launch arithmetic, including the padded final block.
+  const bool needs_strides =
+      a_dims != shape || !grad_output->IsContiguous() ||
+      (a && !a->IsContiguous()) || (b && !b->IsContiguous()) ||
+      (b_dims != shape &&
+       (!std::is_same_v<T, float> || grad_output->NumElements() > INT_MAX));
+  if (needs_strides &&
+      (CurrentLayoutOptions().shared_views || std::is_same_v<T, double>)) {
     const auto meta = MakeBroadcastMeta(a_dims, b_dims, shape);
     std::optional<LayoutRead> left, right;
     if (a) left.emplace(*a);

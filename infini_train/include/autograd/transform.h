@@ -47,7 +47,7 @@ class Transpose : public Function {
   static constexpr char kType[] = "TransposeFunction";
 
   Transpose(int64_t dim0, int64_t dim1)
-      : Function(kType, StrideSupport::kSharedViews),
+      : Function(kType, StrideSupport::kSharedViews, AutocastGrad::kFloat32),
         dim0_(dim0),
         dim1_(dim1) {}
   std::vector<std::shared_ptr<Tensor>> Forward(
@@ -65,7 +65,8 @@ class Permute : public Function {
   static constexpr char kType[] = "PermuteFunction";
 
   explicit Permute(const std::vector<int64_t> &dims)
-      : Function(kType, StrideSupport::kSharedViews), dims_(dims) {}
+      : Function(kType, StrideSupport::kSharedViews, AutocastGrad::kFloat32),
+        dims_(dims) {}
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
   std::vector<std::shared_ptr<Tensor>> Backward(
@@ -80,7 +81,9 @@ class Mask : public Function {
   static constexpr char kType[] = "MaskFunction";
 
   Mask(std::shared_ptr<Tensor> mask, float value)
-      : Function(kType), mask_(mask), value_(value) {}
+      : Function(kType, StrideSupport::kDenseOnly, AutocastGrad::kFloat32),
+        mask_(mask),
+        value_(value) {}
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
   void SetupContext(
@@ -192,7 +195,7 @@ class Slice : public Function {
 
   Slice(const std::vector<int64_t> &starts, const std::vector<int64_t> &ends,
         const std::vector<int64_t> &steps)
-      : Function(kType, StrideSupport::kSharedViews),
+      : Function(kType, StrideSupport::kSharedViews, AutocastGrad::kFloat32),
         starts_(starts),
         ends_(ends),
         steps_(steps) {}

@@ -73,7 +73,14 @@ class CastFunction final : public autograd::Function {
 
   std::vector<std::shared_ptr<Tensor>> Backward(
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override {
-    return {CastValue(*grad_outputs.front(), from_, true)};
+    // An autocast producer can accumulate FP32 contributions even though
+    // its activation was BF16. Avoid narrowing and immediately widening
+    // this branch before it meets the others. Leaves retain their dtype.
+    const auto dtype =
+        layout_options_.shared_views ? InputGradientDtype(0) : from_;
+    if (dtype != from_ && dtype == grad_outputs.front()->Dtype())
+      return {grad_outputs.front()};
+    return {CastValue(*grad_outputs.front(), dtype, true)};
   }
 
  private:

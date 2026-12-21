@@ -6,13 +6,16 @@
 #include <format>
 #include <memory>
 #include <ostream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "glog/logging.h"
 
 #include "infini_train/include/autocast.h"
+#include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
+#include "infini_train/include/layout_dispatch.h"
 #include "infini_train/include/nn/modules/module.h"
 #include "infini_train/include/nn/parallel/global.h"
 #include "infini_train/include/nn/parallel/model_parallel_config.h"
@@ -328,15 +331,29 @@ float PipelineSchedule::Step(std::shared_ptr<Tensor> input,
                              const std::shared_ptr<Optimizer> &optimizer,
                              const std::shared_ptr<Module> &loss_fn,
                              DataType dtype) {
+  if (num_micro_batches_ <= 0)
+    throw std::invalid_argument("expected a positive microbatch count");
+  auto split_batch = [this](const std::shared_ptr<Tensor> &batch) {
+    if (!batch || batch->Dims().empty() || batch->Dims()[0] == 0 ||
+        batch->Dims()[0] % num_micro_batches_ != 0)
+      throw std::invalid_argument(
+          "expected equally sized pipeline microbatches");
+    const auto width = batch->Dims()[0] / num_micro_batches_;
+    if (!CurrentLayoutOptions().shared_views ||
+        IsFloatingPointDType(batch->Dtype()))
+      return batch->Split(width);
+    // Token and target indices need only a row window. Shared Split requires
+    // floating inputs, while Narrow supports non-differentiable index views.
+    std::vector<std::shared_ptr<Tensor>> parts;
+    parts.reserve(num_micro_batches_);
+    for (int i = 0; i < num_micro_batches_; ++i)
+      parts.push_back(batch->Narrow(0, i * width, width));
+    return parts;
+  };
   std::vector<std::shared_ptr<Tensor>> micro_batches(num_micro_batches_);
   std::vector<std::shared_ptr<Tensor>> target_mbs(num_micro_batches_);
-  if (stage_->IsFirstStage()) {
-    micro_batches = input->Split(input->Dims()[0] / num_micro_batches_);
-  }
-
-  if (stage_->IsLastStage()) {
-    target_mbs = target->Split(target->Dims()[0] / num_micro_batches_);
-  }
+  if (stage_->IsFirstStage()) micro_batches = split_batch(input);
+  if (stage_->IsLastStage()) target_mbs = split_batch(target);
 
   optimizer->ZeroGrad();
 
