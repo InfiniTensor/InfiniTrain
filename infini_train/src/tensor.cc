@@ -199,6 +199,18 @@ std::shared_ptr<Tensor> Tensor::Detach() const {
 }
 
 void Tensor::Fill(Scalar value) {
+  if (!NumElements()) return;
+  if (StrideFeedback::Enabled())
+    StrideFeedback::Record(
+        "Fill", 0, *this,
+        IsContiguous() ? StridePath::kDense : StridePath::kStrided);
+  if (!IsContiguous() && layout::HasBroadcast(dims_, strides_)) {
+    auto unique = dims_;
+    for (size_t i = 0; i < unique.size(); ++i)
+      if (!strides_[i]) unique[i] = 1;
+    std::make_shared<Tensor>(*this, unique, strides_)->Fill(value);
+    return;
+  }
   auto device = GetDevice();
   core::DeviceGuard guard(device);
   auto kernel = Dispatcher::Instance().GetKernel({device.type(), "Fill"});
