@@ -1,6 +1,7 @@
 #include "infini_train/include/nn/modules/normalization.h"
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -8,10 +9,14 @@
 #include "infini_train/include/autograd/normalization.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
+#include "infini_train/include/dispatcher.h"
+#include "infini_train/include/layout_config.h"
 #include "infini_train/include/nn/functional.h"
 #include "infini_train/include/nn/init.h"
 #include "infini_train/include/nn/parallel/global.h"
 #include "infini_train/include/tensor.h"
+
+#include "infini_train/src/view_geometry.h"
 
 namespace infini_train::nn {
 LayerNorm::LayerNorm(const std::vector<int64_t> &normalized_shape, float eps,
@@ -59,10 +64,43 @@ RMSNorm::RMSNorm(int64_t dim, float eps, Device device)
 
 std::vector<std::shared_ptr<Tensor>> RMSNorm::Forward(
     const std::vector<std::shared_ptr<Tensor>> &x) {
-  // broadcasted Mul([4, 64, 2048] * [4, 64, 1])
+  const auto &input = x[0];
+  const auto &weight = parameters_[kParamWeightName];
+  const auto device = input->GetDevice();
+  const auto &registry = Dispatcher::Instance();
+  const auto &dims = input->Dims();
+  const auto supports = [&](const Dispatcher::LookupKey &key) {
+    return registry.HasKernel(key) &&
+           registry.GetKernel(key).Capabilities().SupportsDtype(input->Dtype());
+  };
+  if ((input->Dtype() == DataType::kFLOAT32 ||
+       input->Dtype() == DataType::kBFLOAT16) &&
+      weight->Dtype() == input->Dtype() && !dims.empty() &&
+      input->NumElements() && weight->Dims().size() == 1 &&
+      weight->Dims()[0] == dims.back() && !LayoutConfig::Forced() &&
+      !LayoutConfig::LegacyViews() && LayoutConfig::FusedRMSNorm() &&
+      supports({device.type(), "RMSNormForward"}) &&
+      supports({device.type(), "RMSNormBackward"})) {
+    auto fused = [&](const std::shared_ptr<Tensor> &rows) {
+      return std::make_shared<autograd::RMSNorm>(eps_)->Apply(
+          {rows, weight})[0];
+    };
+    if (dims.size() == 3) {
+      return {fused(input)};
+    }
+    // Preserve the kernel's [batch, token, channel] contract. In particular
+    // [B,T,H,D] split from QKV becomes [B*T,H,D] with a gap between tokens.
+    const auto tokens = dims.size() == 1 ? 1 : dims[dims.size() - 2];
+    const auto batches =
+        static_cast<int64_t>(input->NumElements()) / dims.back() / tokens;
+    const std::vector<int64_t> shape{batches, tokens, dims.back()};
+    if (layout::ViewStrides(dims, input->Strides(), shape)) {
+      return {fused(input->View(shape))->View(dims)};
+    }
+  }
   auto norm =
-      x[0] *
-      function::Rsqrt(function::Mean(function::Pow(x[0], 2), -1, true) + eps_);
-  return {norm * parameters_[kParamWeightName]};
+      input *
+      function::Rsqrt(function::Mean(function::Pow(input, 2), -1, true) + eps_);
+  return {norm * weight};
 }
 }  // namespace infini_train::nn

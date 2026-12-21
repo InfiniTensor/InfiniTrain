@@ -27,4 +27,22 @@ class LayerNorm : public Function {
  private:
   const float eps_ = 1e-5f;
 };
+
+class RMSNorm : public Function {
+ public:
+  static constexpr char kType[] = "RMSNormFunction";
+
+  explicit RMSNorm(float eps) : Function(kType), eps_(eps) {}
+
+  std::vector<std::shared_ptr<Tensor>> Forward(
+      const std::vector<std::shared_ptr<Tensor>> &inputs) override;
+  void SetupContext(
+      const std::vector<std::shared_ptr<Tensor>> &inputs,
+      const std::vector<std::shared_ptr<Tensor>> &outputs) override;
+  std::vector<std::shared_ptr<Tensor>> Backward(
+      const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
+
+ private:
+  const float eps_;
+};
 }  // namespace infini_train::autograd

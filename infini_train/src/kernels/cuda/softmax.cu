@@ -1,7 +1,14 @@
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <memory>
+#include <type_traits>
+#include <vector>
 
 #include <cub/block/block_reduce.cuh>
+#include <cuda_runtime.h>
 
 #include "glog/logging.h"
 
@@ -9,253 +16,198 @@
 #include "infini_train/include/common/cuda/cub_compat.cuh"
 #include "infini_train/include/common/cuda/kernel_helper.cuh"
 #include "infini_train/include/core/runtime/device_guard.h"
+#include "infini_train/include/datatype.h"
+#include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/layout.h"
 #include "infini_train/include/tensor.h"
 
 #include "infini_train/src/core/runtime/cuda/cuda_dispatch.h"
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
+#include "infini_train/src/kernels/cuda/common/layout_cuda.cuh"
 
 namespace infini_train::kernels::cuda {
-template <size_t BLOCK_SIZE, typename T>
-__global__ void SoftmaxForwardKernel(T *output, const T *input,
-                                     int64_t outer_size, int64_t axis_size,
-                                     int64_t inner_size) {
+namespace {
+struct DenseRows {};
+struct StridedRows {
+  CudaUnaryLayout rows;
+  int64_t axis_stride;
+};
+
+template <bool strided>
+using RowLayout = std::conditional_t<strided, StridedRows, DenseRows>;
+
+// Forward reads x. Backward reads the saved softmax output x and dy.
+template <int BLOCK_SIZE, typename T, bool strided, bool backward,
+          bool inner_one>
+__global__ void SoftmaxKernel(
+    T *dst, const T *x, const T *dy, int64_t total_rows, int64_t width,
+    int64_t inner, const INFINITRAIN_GRID_CONSTANT RowLayout<strided> x_layout,
+    const INFINITRAIN_GRID_CONSTANT RowLayout<strided> dy_layout) {
   using BlockReduce = cub::BlockReduce<float, BLOCK_SIZE>;
+  __shared__ typename BlockReduce::TempStorage storage;
+  __shared__ float reduced;
+  __shared__ int64_t x_base, dy_base;
 
-  __shared__ typename BlockReduce::TempStorage temp_storage_max;
-  __shared__ typename BlockReduce::TempStorage temp_storage_sum;
-  __shared__ float row_max;
-  __shared__ float row_sum;
+  const int64_t step = inner_one ? 1 : inner;
+  for (int64_t row = blockIdx.x; row < total_rows; row += gridDim.x) {
+    const int64_t base =
+        inner_one ? row * width : (row / inner) * width * inner + row % inner;
+    int64_t x_off = base, dy_off = base;
+    int64_t x_step = step, dy_step = step;
+    if constexpr (strided) {
+      if (threadIdx.x == 0) {
+        const auto &l = x_layout.rows;
+        x_base = CudaOffset(row, l.ndim, l.out_strides, l.in_strides);
+        if constexpr (backward) {
+          const auto &g = dy_layout.rows;
+          dy_base = CudaOffset(row, g.ndim, g.out_strides, g.in_strides);
+        }
+      }
+      __syncthreads();
+      x_off = x_base;
+      x_step = x_layout.axis_stride;
+      if constexpr (backward) {
+        dy_off = dy_base;
+        dy_step = dy_layout.axis_stride;
+      }
+    }
 
-  const int64_t group = blockIdx.x;      // row of the grid
-  const int64_t inner_idx = blockIdx.y;  // column of the grid
-  const int tid = threadIdx.x;
-
-  // calculate the maximum for each group
-  float thread_max = -INFINITY;
-  for (int64_t axis = tid; axis < axis_size; axis += BLOCK_SIZE) {
-    int64_t idx = (group * axis_size + axis) * inner_size + inner_idx;
-    thread_max = max(thread_max, common::cuda::Cast<float>(input[idx]));
-  }
-  float block_max =
-      BlockReduce(temp_storage_max).Reduce(thread_max, CubMaxOp());
-
-  if (tid == 0) {
-    row_max = block_max;
-  }
-  __syncthreads();
-
-  // calculate the sum of exponents
-  float thread_sum = 0;
-  for (int64_t axis = tid; axis < axis_size; axis += BLOCK_SIZE) {
-    int64_t idx = (group * axis_size + axis) * inner_size + inner_idx;
-    float exp_val = exp(common::cuda::Cast<float>(input[idx]) - row_max);
-    output[idx] = common::cuda::Cast<T>(exp_val);
-    thread_sum += exp_val;
-  }
-  float block_sum = BlockReduce(temp_storage_sum).Sum(thread_sum);
-
-  if (tid == 0) {
-    row_sum = block_sum;
-  }
-  __syncthreads();
-
-  // normalize
-  for (int64_t axis = tid; axis < axis_size; axis += BLOCK_SIZE) {
-    int64_t idx = (group * axis_size + axis) * inner_size + inner_idx;
-    output[idx] =
-        common::cuda::Cast<T>(common::cuda::Cast<float>(output[idx]) / row_sum);
+    float sum = 0;
+    float row_max = 0, first_exp = 0;
+    if constexpr (backward) {
+      for (int64_t j = threadIdx.x; j < width; j += BLOCK_SIZE) {
+        // Keep the product and the centering subtraction in FP32. A BF16
+        // dot product can round all the way to dy on a saturated row.
+        sum += common::cuda::Cast<float>(x[x_off + j * x_step]) *
+               common::cuda::Cast<float>(dy[dy_off + j * dy_step]);
+      }
+    } else {
+      float maximum = -INFINITY;
+      for (int64_t j = threadIdx.x; j < width; j += BLOCK_SIZE) {
+        maximum =
+            fmaxf(maximum, common::cuda::Cast<float>(x[x_off + j * x_step]));
+      }
+      const float block_max = BlockReduce(storage).Reduce(maximum, CubMaxOp());
+      if (threadIdx.x == 0) reduced = block_max;
+      __syncthreads();
+      row_max = reduced;
+      for (int64_t j = threadIdx.x; j < width; j += BLOCK_SIZE) {
+        const float v =
+            expf(common::cuda::Cast<float>(x[x_off + j * x_step]) - row_max);
+        // Cache the rounded numerator in a register to avoid an extra global
+        // write. The denominator still sums the unrounded exponentials.
+        if (j == threadIdx.x)
+          first_exp = common::cuda::Cast<float>(common::cuda::Cast<T>(v));
+        sum += v;
+      }
+      __syncthreads();
+    }
+    const float block_sum = BlockReduce(storage).Sum(sum);
+    if (threadIdx.x == 0) reduced = block_sum;
+    __syncthreads();
+    for (int64_t j = threadIdx.x; j < width; j += BLOCK_SIZE) {
+      const int64_t idx = base + j * step;
+      if constexpr (backward) {
+        const float probability =
+            common::cuda::Cast<float>(x[x_off + j * x_step]);
+        const float grad = common::cuda::Cast<float>(dy[dy_off + j * dy_step]);
+        dst[idx] = common::cuda::Cast<T>(probability * (grad - reduced));
+      } else {
+        const float v =
+            j == threadIdx.x
+                ? first_exp
+                : common::cuda::Cast<float>(common::cuda::Cast<T>(
+                      expf(common::cuda::Cast<float>(x[x_off + j * x_step]) -
+                           row_max)));
+        dst[idx] = common::cuda::Cast<T>(v / reduced);
+      }
+    }
+    if (row + gridDim.x < total_rows) __syncthreads();
   }
 }
 
-template <size_t BLOCK_SIZE, typename T>
-void LaunchForward(const std::shared_ptr<Tensor> &output,
-                   const std::shared_ptr<Tensor> &input, int64_t dim) {
-  const auto &input_dims = input->Dims();
-  int64_t outer_size = 1;
-  int64_t axis_size = input_dims[dim];
-  int64_t inner_size = 1;
-
-  for (int i = 0; i < dim; ++i) {
-    outer_size *= input_dims[i];
-  };
-  for (int i = dim + 1; i < input_dims.size(); ++i) {
-    inner_size *= input_dims[i];
-  };
-  if (axis_size == 0) {
-    LOG_LOC(INFO, "CUDA softmax forward: 'input_dims[dim] == 0'");
-    return;
-  }
-  if (outer_size == 0) {
-    return;
-  }
-
-  T *output_ptr = static_cast<T *>(output->DataPtr());
-  const T *input_ptr = static_cast<const T *>(input->DataPtr());
-
-  if (BLOCK_SIZE > 1024) {
-    LOG_LOC(FATAL,
-            "CUDA softmax forward: 'BLOCK_SIZE used is larger than the max "
-            "number of thread per block'");
-  }
-  dim3 block_dims(BLOCK_SIZE);
-  dim3 grid_dims(outer_size, inner_size);
-
-  auto device = output->GetDevice();
-  const auto &cuda_stream =
-      dynamic_cast<infini_train::core::cuda::CudaStream *>(
-          infini_train::core::GetDeviceGuardImpl(device.type())
-              ->GetStream(device))
+template <bool backward>
+std::shared_ptr<Tensor> Softmax(const std::shared_ptr<Tensor> &x,
+                                const std::shared_ptr<Tensor> &dy,
+                                int64_t dim) {
+  const auto &dims = x->Dims();
+  dim = layout::NormalizeDim(dim, dims.size());
+  auto device = x->GetDevice();
+  auto dst = std::make_shared<Tensor>(dims, x->Dtype(), device);
+  if (dst->NumElements() == 0) return dst;
+  const int64_t width = dims[dim];
+  const int64_t rows = dst->NumElements() / width;
+  const int64_t inner = dst->Strides()[dim];
+  const int blocks = static_cast<int>(
+      std::min<int64_t>(rows, std::numeric_limits<int>::max()));
+  const auto stream =
+      dynamic_cast<core::cuda::CudaStream *>(
+          core::GetDeviceGuardImpl(device.type())->GetStream(device))
           ->cuda_stream();
-  SoftmaxForwardKernel<BLOCK_SIZE, T>
-      <<<grid_dims, block_dims, 0, cuda_stream>>>(
-          output_ptr, input_ptr, outer_size, axis_size, inner_size);
+  core::cuda::DispatchCudaFunc<DataType::kFLOAT32, DataType::kBFLOAT16>(
+      x->Dtype(),
+      [&]<typename T>() {
+        const auto launch = [&]<bool strided>(
+                                const RowLayout<strided> &x_layout,
+                                const RowLayout<strided> &dy_layout) {
+          const auto run = [&]<bool inner_one>() {
+            SoftmaxKernel<256, T, strided, backward, inner_one>
+                <<<blocks, 256, 0, stream>>>(
+                    static_cast<T *>(dst->DataPtr()),
+                    static_cast<const T *>(x->DataPtr()),
+                    dy ? static_cast<const T *>(dy->DataPtr()) : nullptr, rows,
+                    width, inner, x_layout, dy_layout);
+            CUDA_CHECK(cudaGetLastError());
+          };
+          if (inner == 1)
+            run.template operator()<true>();
+          else
+            run.template operator()<false>();
+        };
+        if (x->IsContiguous() && (!dy || dy->IsContiguous())) {
+          launch.template operator()<false>({}, {});
+        } else {
+          const auto row_layout = [&](const Tensor &tensor) {
+            auto rows = MakeCudaUnaryLayout(
+                dims, tensor.Strides(),
+                [dim](size_t d) { return static_cast<int64_t>(d) != dim; });
+            return StridedRows{rows, tensor.Strides()[dim]};
+          };
+          launch.template operator()<true>(
+              row_layout(*x), dy ? row_layout(*dy) : StridedRows{});
+        }
+      },
+      "CUDA Softmax");
+  return dst;
 }
+}  // namespace
 
 std::shared_ptr<Tensor> SoftmaxForward(const std::shared_ptr<Tensor> &input,
                                        int64_t dim) {
-  auto dtype = input->Dtype();
-  const auto &input_dims = input->Dims();
-  dim = dim < 0 ? dim + input_dims.size() : dim;
-  CHECK(dim >= 0 && dim < input_dims.size());
-  auto output = std::make_shared<Tensor>(input_dims, dtype, input->GetDevice());
-
-  switch (dtype) {
-    DISPATCH_CASE(WRAP(LaunchForward<256, float>(output, input, dim);),
-                  DataType::kFLOAT32)
-    DISPATCH_CASE(WRAP(LaunchForward<256, nv_bfloat16>(output, input, dim);),
-                  DataType::kBFLOAT16)
-    default:
-      LOG_LOC(FATAL, "CUDA softmax forward: 'Unsupported data type'");
-  }
-  return output;
-}
-
-template <size_t BLOCK_SIZE, typename T>
-__global__ void SoftmaxBackwardKernel(T *grad_input, const T *grad_output,
-                                      const T *output, int64_t outer_size,
-                                      int64_t axis_size, int64_t inner_size) {
-  using BlockReduce = cub::BlockReduce<float, BLOCK_SIZE>;
-
-  __shared__ typename BlockReduce::TempStorage temp_storage_sum;
-  __shared__ float row_sum;
-
-  const int64_t group = blockIdx.x;
-  const int64_t inner_idx = blockIdx.y;
-  const int tid = threadIdx.x;
-
-  // calculate the sum of the dot product of gradients
-  float thread_sum = 0;
-  for (int64_t axis = tid; axis < axis_size; axis += BLOCK_SIZE) {
-    const int64_t idx = (group * axis_size + axis) * inner_size + inner_idx;
-    thread_sum += common::cuda::Cast<float>(grad_output[idx] * output[idx]);
-  }
-  float block_sum = BlockReduce(temp_storage_sum).Sum(thread_sum);
-
-  if (tid == 0) {
-    row_sum = block_sum;
-  }
-  __syncthreads();
-
-  // update the input gradient
-  for (int64_t axis = tid; axis < axis_size; axis += BLOCK_SIZE) {
-    const int64_t idx = (group * axis_size + axis) * inner_size + inner_idx;
-    grad_input[idx] =
-        output[idx] * (grad_output[idx] - common::cuda::Cast<T>(row_sum));
-  }
-}
-
-template <size_t BLOCK_SIZE, typename T>
-void LaunchBackward(const std::shared_ptr<Tensor> &grad_input,
-                    const std::shared_ptr<Tensor> &grad_output,
-                    const std::shared_ptr<Tensor> &output, int64_t dim) {
-  const auto &output_dims = output->Dims();
-  int64_t outer_size = 1;
-  int64_t axis_size = output_dims[dim];
-  int64_t inner_size = 1;
-
-  for (int i = 0; i < dim; ++i) {
-    outer_size *= output_dims[i];
-  };
-  for (int i = dim + 1; i < output_dims.size(); ++i) {
-    inner_size *= output_dims[i];
-  };
-  if (axis_size == 0) {
-    LOG_LOC(INFO, "CUDA softmax backward: 'output_dims[dim] == 0'");
-    return;
-  }
-  if (outer_size == 0) {
-    return;
-  }
-
-  T *grad_input_ptr = static_cast<T *>(grad_input->DataPtr());
-  const T *grad_output_ptr = static_cast<const T *>(grad_output->DataPtr());
-  const T *output_ptr = static_cast<const T *>(output->DataPtr());
-
-  if (BLOCK_SIZE > 1024) {
-    LOG_LOC(FATAL,
-            "CUDA softmax backward: 'BLOCK_SIZE used is larger than the max "
-            "number of thread per block'");
-  }
-  dim3 block(BLOCK_SIZE);
-  dim3 grid(outer_size, inner_size);
-
-  auto device = output->GetDevice();
-  const auto &cuda_stream =
-      dynamic_cast<infini_train::core::cuda::CudaStream *>(
-          infini_train::core::GetDeviceGuardImpl(device.type())
-              ->GetStream(device))
-          ->cuda_stream();
-  SoftmaxBackwardKernel<BLOCK_SIZE, T><<<grid, block, 0, cuda_stream>>>(
-      grad_input_ptr, grad_output_ptr, output_ptr, outer_size, axis_size,
-      inner_size);
+  return Softmax<false>(input, nullptr, dim);
 }
 
 std::shared_ptr<Tensor> SoftmaxBackward(
     const std::shared_ptr<Tensor> &grad_output,
     const std::shared_ptr<Tensor> &output, int64_t dim) {
-  auto grad_output_dtype = grad_output->Dtype();
-  auto output_dtype = output->Dtype();
-  DataType promoted_type = PromoteDataTypes(grad_output_dtype, output_dtype);
-
-  auto grad_output_promoted =
-      grad_output_dtype == promoted_type
-          ? grad_output
-          : std::make_shared<Tensor>(grad_output->To(promoted_type));
-  auto output_promoted =
-      output_dtype == promoted_type
-          ? output
-          : std::make_shared<Tensor>(output->To(promoted_type));
-
-  const auto &output_dims = output->Dims();
-  dim = dim < 0 ? dim + output->Dims().size() : dim;
-  CHECK(dim >= 0 && dim < output->Dims().size());
-
-  auto grad_input =
-      std::make_shared<Tensor>(output_dims, promoted_type, output->GetDevice());
-  // For non-empty tensors, the grid covers every outer/axis/inner index exactly
-  // once; no Fill is needed.
-
-  switch (promoted_type) {
-    DISPATCH_CASE(
-        WRAP(LaunchBackward<256, float>(grad_input, grad_output_promoted,
-                                        output_promoted, dim);),
-        DataType::kFLOAT32)
-    DISPATCH_CASE(
-        WRAP(LaunchBackward<256, nv_bfloat16>(grad_input, grad_output_promoted,
-                                              output_promoted, dim);),
-        DataType::kBFLOAT16)
-    default:
-      LOG_LOC(FATAL, "CUDA softmax backward: 'Unsupported data type'");
-  }
-
-  return grad_input;
+  CHECK(grad_output->Dims() == output->Dims());
+  auto dtype = PromoteDataTypes(grad_output->Dtype(), output->Dtype());
+  auto promote = [dtype](const std::shared_ptr<Tensor> &t) {
+    return t->Dtype() == dtype ? t : std::make_shared<Tensor>(t->To(dtype));
+  };
+  return Softmax<true>(promote(output), promote(grad_output), dim);
 }
+
+constexpr auto kSoftmaxCapabilities = DtypeCapabilities(
+    true, AllowedDtypes<DataType::kFLOAT32, DataType::kBFLOAT16>());
 }  // namespace infini_train::kernels::cuda
 
-#define REGISTER_CUDA_SOFTMAX_KERNEL(kernel_name)                       \
-  REGISTER_KERNEL(infini_train::Device::DeviceType::kCUDA, kernel_name, \
-                  infini_train::kernels::cuda::kernel_name)
+#define REGISTER_CUDA_SOFTMAX_KERNEL(kernel_name)           \
+  REGISTER_KERNEL_WITH_CAPABILITIES(                        \
+      infini_train::Device::DeviceType::kCUDA, kernel_name, \
+      infini_train::kernels::cuda::kernel_name,             \
+      infini_train::kernels::cuda::kSoftmaxCapabilities)
 
 REGISTER_CUDA_SOFTMAX_KERNEL(SoftmaxForward)
 REGISTER_CUDA_SOFTMAX_KERNEL(SoftmaxBackward)
