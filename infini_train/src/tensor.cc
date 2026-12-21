@@ -312,9 +312,17 @@ Tensor Tensor::To(DataType dtype) {
   auto device = GetDevice();
   core::DeviceGuard guard(device);
 
+  if (StrideFeedback::Enabled() && !IsContiguous()) {
+    if (device.IsCUDA())
+      StrideFeedback::Record("Cast", 0, *this, StridePath::kStrided);
+    else
+      StrideFeedback::Record("Cast", 0, *this, StridePath::kMaterialized,
+                             "CPU cast requires dense input");
+  }
   auto kernel = Dispatcher::Instance().GetKernel({device.type(), "Cast"});
-  auto new_tensor =
-      *kernel.Call<std::shared_ptr<Tensor>>(shared_from_this(), dtype);
+  auto new_tensor = *kernel.Call<std::shared_ptr<Tensor>>(
+      (device.IsCUDA() || IsContiguous()) ? shared_from_this() : Contiguous(),
+      dtype);
 
   if (grad_) {
     new_tensor.grad_ = std::make_unique<Tensor>(grad_->To(dtype));
@@ -341,6 +349,20 @@ void Tensor::CopyFrom(const Tensor &src) {
   if (!nbytes || &src == this) return;
   CHECK(!layout::HasBroadcast(dims_, strides_))
       << "CopyFrom cannot write overlapping expanded elements";
+  if (dst_dev == src_dev && dst_dev.IsCUDA()) {
+    if (SharesStorageWith(src)) {
+      Tensor snapshot(src.Dims(), src.Dtype(), src_dev);
+      snapshot.CopyFrom(src);
+      CopyFrom(snapshot);
+      return;
+    }
+    if (!IsContiguous() || !src.IsContiguous()) {
+      core::DeviceGuard guard(dst_dev);
+      Dispatcher::Instance().Call<void>({dst_dev.type(), "CopyStrided"}, &src,
+                                        this);
+      return;
+    }
+  }
   if (dst_dev.type() == Device::DeviceType::kCPU &&
       src_dev.type() == Device::DeviceType::kCPU &&
       (!IsContiguous() || !src.IsContiguous() || SharesStorageWith(src))) {

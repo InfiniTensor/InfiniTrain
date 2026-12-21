@@ -18,6 +18,31 @@
 
 namespace infini_train::kernels::cuda {
 
+namespace {
+void RunLinearGemm(const Tensor &a, const Tensor &b, GemmParams params) {
+  auto adapt = [](const Tensor &tensor, GemmTranspose &op, int &ld) {
+    if (tensor.IsContiguous()) {
+      return;
+    }
+    const auto &strides = tensor.Strides();
+    CHECK_EQ(strides.size(), 2);
+    if (strides[1] == 1 && strides[0] >= tensor.Dims()[1]) {
+      ld = static_cast<int>(strides[0]);
+    } else {
+      CHECK_EQ(strides[0], 1);
+      CHECK_GE(strides[1], tensor.Dims()[0]);
+      op = op == GemmTranspose::kTranspose ? GemmTranspose::kNoTranspose
+                                           : GemmTranspose::kTranspose;
+      ld = static_cast<int>(strides[1]);
+    }
+  };
+  adapt(a, params.trans_a, params.lda);
+  adapt(b, params.trans_b, params.ldb);
+  const auto device = a.GetDevice();
+  Dispatcher::Instance().Call<void>({device.type(), "Gemm"}, device, params);
+}
+}  // namespace
+
 template <typename T>
 __global__ void BiasCopyKernel(T *output, const T *bias, int bs,
                                int out_features) {
@@ -97,7 +122,8 @@ std::shared_ptr<Tensor> LinearForward(const std::shared_ptr<Tensor> &input,
   // When bs==1 and fp32, use cublasSgemv (more efficient than GEMM for
   // matrix-vector). cublasSgemv does not support bf16, so bf16 falls through to
   // Gemm.
-  if (bs == 1 && dtype == DataType::kFLOAT32) {
+  if (bs == 1 && input->IsContiguous() && weight->IsContiguous() &&
+      dtype == DataType::kFLOAT32) {
     SgemvCuda(
         device,
         SgemvParams{
@@ -126,8 +152,8 @@ std::shared_ptr<Tensor> LinearForward(const std::shared_ptr<Tensor> &input,
     // C = output.T[out_features, bs]
     // A = weight.T[out_features, in_features]
     // B = input.T[in_features, bs]
-    Dispatcher::Instance().Call<void>(
-        {device.type(), "Gemm"}, device,
+    RunLinearGemm(
+        *weight, *input,
         GemmParams{
             .trans_a = transpose ? GemmTranspose::kTranspose
                                  : GemmTranspose::kNoTranspose,
@@ -202,7 +228,9 @@ std::shared_ptr<Tensor> LinearBackwardInput(
   // When bs==1 and fp32, use cublasSgemv (more efficient than GEMM for
   // matrix-vector). cublasSgemv does not support bf16, so bf16 falls through to
   // Gemm.
-  if (bs == 1 && compute_dtype == DataType::kFLOAT32) {
+  if (bs == 1 && weight->IsContiguous() &&
+      grad_output_promoted->IsContiguous() &&
+      compute_dtype == DataType::kFLOAT32) {
     SgemvCuda(
         grad_output->GetDevice(),
         SgemvParams{
@@ -231,8 +259,8 @@ std::shared_ptr<Tensor> LinearBackwardInput(
     // C = d_input.T[in_features, bs]
     // A = weight.T[out_features, in_features]
     // B = d_output.T[out_features, bs]
-    Dispatcher::Instance().Call<void>(
-        {grad_output->GetDevice().type(), "Gemm"}, grad_output->GetDevice(),
+    RunLinearGemm(
+        *weight, *grad_output_promoted,
         GemmParams{
             .trans_a = transpose ? GemmTranspose::kNoTranspose
                                  : GemmTranspose::kTranspose,
@@ -304,8 +332,9 @@ std::shared_ptr<Tensor> LinearBackwardWeight(
   const int lda = static_cast<int>(transpose ? in_features : out_features);
   const int ldb = static_cast<int>(transpose ? out_features : in_features);
 
-  Dispatcher::Instance().Call<void>(
-      {grad_output->GetDevice().type(), "Gemm"}, grad_output->GetDevice(),
+  RunLinearGemm(
+      transpose ? *input : *grad_output_promoted,
+      transpose ? *grad_output_promoted : *input,
       GemmParams{
           .trans_a = GemmTranspose::kNoTranspose,
           .trans_b = GemmTranspose::kTranspose,

@@ -1,4 +1,6 @@
+#include <algorithm>
 #include <cstddef>
+#include <cstdint>
 
 #include <cub/warp/warp_reduce.cuh>
 
@@ -11,6 +13,7 @@
 #include "infini_train/include/tensor.h"
 
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
+#include "infini_train/src/kernels/cuda/common/stride.cuh"
 
 namespace infini_train::kernels::cuda {
 namespace {
@@ -88,6 +91,13 @@ __global__ void UnaryForwardKernel(T *output, Func fn, size_t num_elements,
   if (idx < num_elements) {
     output[idx] = fn(input[idx]);
   }
+}
+
+template <class T, class F>
+__global__ void UnaryLayout(T *output, F fn, const T *input, size_t n,
+                            StrideIndex layout) {
+  size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < n) output[i] = fn(input[layout.Offset(i)]);
 }
 
 // Helper for broadcast indexing
@@ -260,9 +270,18 @@ void LaunchForward(Func func, const std::shared_ptr<Tensor> &output,
           infini_train::core::GetDeviceGuardImpl(device.type())
               ->GetStream(device))
           ->cuda_stream();
+  if (!output->NumElements()) return;
   T *output_ptr = static_cast<T *>(output->DataPtr());
 
   if constexpr (sizeof...(inputs) == 1) {
+    auto arg = std::get<0>(std::tie(inputs...));
+    if (!arg->IsContiguous()) {
+      auto n = output->NumElements();
+      UnaryLayout<<<(n + 255) / 256, 256, 0, cuda_stream>>>(
+          output_ptr, func, static_cast<const T *>(arg->DataPtr()), n,
+          IndexOf(*arg));
+      return;
+    }
     // Unary case
     LaunchKernel<T>(
         [&](dim3 grid, dim3 block, size_t offset, auto... ptrs) {
@@ -299,7 +318,12 @@ void LaunchForward(Func func, const std::shared_ptr<Tensor> &output,
       // memory. This avoids the per-call
       // cudaMallocAsync/cudaMemcpyAsync/cudaFreeAsync that previously dominated
       // the host-side jitter floor (especially under LoRA training).
+      CHECK_LE(b_dims.size(), out_dims.size());
       BroadcastMeta meta = MakeBroadcastMeta(a_dims, b_dims, out_dims);
+      std::copy_backward(input_a->Strides().begin(), input_a->Strides().end(),
+                         meta.a_strides + meta.ndim);
+      std::copy_backward(input_b->Strides().begin(), input_b->Strides().end(),
+                         meta.b_strides + meta.ndim);
 
       LaunchKernel<T>(
           [&](dim3 grid, dim3 block, size_t /*offset*/, const T *a_ptr,

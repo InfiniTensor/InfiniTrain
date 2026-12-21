@@ -10,8 +10,15 @@
 
 #include "infini_train/src/core/runtime/cuda/cuda_dispatch.h"
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
+#include "infini_train/src/kernels/cuda/common/stride.cuh"
 
 namespace infini_train::kernels::cuda {
+
+template <class D, class S>
+__global__ void CastLayout(D *dst, const S *src, size_t n, StrideIndex layout) {
+  size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < n) dst[i] = common::cuda::Cast<D>(src[layout.Offset(i)]);
+}
 
 template <typename Tdst, typename Tsrc>
 __global__ void CastKernel(Tdst *dst, const Tsrc *src, size_t num_elements,
@@ -34,6 +41,7 @@ std::shared_ptr<Tensor> Cast(std::shared_ptr<Tensor> input, DataType dtype) {
           ->cuda_stream();
 
   const size_t num_elements = input->NumElements();
+  if (!num_elements) return dst_tensor;
   dim3 block_dims(256);
   dim3 grid_dims(CEIL_DIV(num_elements, block_dims.x));
   const size_t step = grid_dims.x * block_dims.x;
@@ -46,6 +54,11 @@ std::shared_ptr<Tensor> Cast(std::shared_ptr<Tensor> input, DataType dtype) {
         auto dst = static_cast<Tdst *>(dst_tensor->DataPtr());
         auto src = static_cast<const Tsrc *>(input->DataPtr());
 
+        if (!input->IsContiguous()) {
+          CastLayout<<<grid_dims, block_dims, 0, cuda_stream>>>(
+              dst, src, num_elements, IndexOf(*input));
+          return;
+        }
         for (size_t offset = 0; offset < num_elements; offset += step) {
           CastKernel<<<grid_dims, block_dims, 0, cuda_stream>>>(
               dst, src, num_elements, offset);
