@@ -1,5 +1,6 @@
 #include <cstdint>
 #include <memory>
+#include <stdexcept>
 #include <tuple>
 #include <vector>
 
@@ -19,6 +20,10 @@ std::shared_ptr<Tensor> OuterForward(const std::shared_ptr<Tensor> &input,
   output shape: [input.size(0), other.size(0)]
   */
 
+  if (input->Dtype() != DataType::kFLOAT32 ||
+      other->Dtype() != DataType::kFLOAT32) {
+    throw std::invalid_argument("CPU Outer requires FP32 inputs");
+  }
   const auto &input_dims = input->Dims();
   const auto &other_dims = other->Dims();
   // TODO(zbl): support batched outer?
@@ -43,6 +48,13 @@ std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> OuterBackward(
   grad_other[j] = sum_i(grad_output[i, j] * input[i])
   */
 
+  if (input->Dtype() != DataType::kFLOAT32 ||
+      other->Dtype() != DataType::kFLOAT32 ||
+      grad_output->Dtype() != DataType::kFLOAT32) {
+    throw std::invalid_argument("CPU OuterBackward requires FP32 tensors");
+  }
+  CHECK_EQ(input->Dims().size(), 1);
+  CHECK_EQ(other->Dims().size(), 1);
   const int64_t m = input->Dims()[0];
   const int64_t n = other->Dims()[0];
   // TODO(zbl): support batched outer?
@@ -67,9 +79,10 @@ std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> OuterBackward(
 
 }  // namespace infini_train::kernels::cpu
 
-#define REGISTER_CPU_OUTER_KERNEL(kernel_name)                         \
-  REGISTER_KERNEL(infini_train::Device::DeviceType::kCPU, kernel_name, \
-                  infini_train::kernels::cpu::kernel_name)
+#define REGISTER_CPU_OUTER_KERNEL(kernel_name)             \
+  REGISTER_KERNEL_WITH_CAPABILITIES(                       \
+      infini_train::Device::DeviceType::kCPU, kernel_name, \
+      infini_train::kernels::cpu::kernel_name, false, true)
 
 REGISTER_CPU_OUTER_KERNEL(OuterForward)
 REGISTER_CPU_OUTER_KERNEL(OuterBackward)

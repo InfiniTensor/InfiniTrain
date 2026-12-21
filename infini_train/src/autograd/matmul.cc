@@ -4,6 +4,7 @@
 
 #include "glog/logging.h"
 
+#include "infini_train/include/autocast.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
@@ -57,22 +58,42 @@ std::vector<std::shared_ptr<Tensor>> Matmul::Backward(
   bool need_grad_input2 =
       ctx_.needs_input_grad().size() > 1 && ctx_.needs_input_grad()[1];
 
+  if (!need_grad_input1 && !need_grad_input2) return {nullptr, nullptr};
+  CHECK(!need_grad_input1 || input2) << "Missing saved right operand";
+  CHECK(!need_grad_input2 || input1) << "Missing saved left operand";
+  const bool forward_autocast_enabled = ctx_.forward_autocast_context().enabled;
+  const auto input1_dtype = input1 ? input1->Dtype() : input2->Dtype();
+  const auto input2_dtype = input2 ? input2->Dtype() : input1->Dtype();
   auto device = grad_output->GetDevice().type();
 
   std::shared_ptr<Tensor> grad_input = nullptr;
   std::shared_ptr<Tensor> grad_other = nullptr;
 
+  auto gemm_grad = grad_output;
+  if (input1_dtype == input2_dtype && grad_output->Dtype() != input1_dtype) {
+    gemm_grad = std::make_shared<Tensor>(grad_output->To(input1_dtype));
+  }
   if (need_grad_input1) {
-    CHECK(input2 != nullptr) << "input2 not saved but need_grad_input1 is true";
     grad_input = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-        {device, "MatmulBackwardInput"}, input2, grad_output, input1_dims_);
+        {device, "MatmulBackwardInput"}, input2, gemm_grad, input1_dims_);
   }
   if (need_grad_input2) {
-    CHECK(input1 != nullptr) << "input1 not saved but need_grad_input2 is true";
+    ReleaseBackwardInputs(grad_outputs);
+    saved_tensors[1].reset();
     grad_other = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-        {device, "MatmulBackwardOther"}, input1, grad_output, input2_dims_);
+        {device, "MatmulBackwardOther"}, input1, gemm_grad, input2_dims_);
   }
 
+  // An autocast GEMM can carry FP32 accumulation back to its FP32 inputs.
+  // With explicit BF16 operands the next operation receives BF16 gradients.
+  if (!forward_autocast_enabled) {
+    if (grad_input && grad_input->Dtype() != input1_dtype) {
+      grad_input = std::make_shared<Tensor>(grad_input->To(input1_dtype));
+    }
+    if (grad_other && grad_other->Dtype() != input2_dtype) {
+      grad_other = std::make_shared<Tensor>(grad_other->To(input2_dtype));
+    }
+  }
   return {grad_input, grad_other};
 }
 }  // namespace infini_train::autograd
