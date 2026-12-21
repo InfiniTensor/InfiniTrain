@@ -1,6 +1,10 @@
 #include "infini_train/include/autograd/function.h"
 
+#include <climits>
 #include <ostream>
+#include <string>
+#include <unordered_set>
+#include <vector>
 
 #include "glog/logging.h"
 
@@ -11,6 +15,7 @@
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/stride_feedback.h"
 #include "infini_train/include/tensor.h"
 #include "infini_train/include/utils/precision_check_config.h"
 #include "infini_train/include/utils/precision_checker.h"
@@ -214,6 +219,55 @@ std::vector<std::shared_ptr<Tensor>> Function::Apply(
     // before saving this Function's tensors and propagating output metadata.
     autograd::PropagateRequiresGradGuard no_propagate(false);
     // no_grad in autograd.Function.Forward()
+    // Legacy kernels assume dense input. Keep packing outside the recorded
+    // graph: its derivative is the logical identity, and edges below still
+    // connect this Function to the original inputs.
+    const bool view = type_ == "TransposeFunction" || type_ == "NoOpFunction" ||
+                      type_ == "SliceFunction" || type_ == "SplitFunction" ||
+                      type_ == "ExpandFunction" || type_ == "PermuteFunction";
+    const bool copy = type_ == "ContiguousFunction";
+    const bool native =
+        view || copy || type_ == "AddFunction" ||
+        (device.IsCUDA() &&
+         (type_ == "MatmulFunction" || type_ == "NegFunction" ||
+          type_ == "EqualsScalarFunction" || type_ == "AddScalarFunction" ||
+          type_ == "MulScalarFunction" || type_ == "TanhFunction"));
+    const bool forced = !view && !copy && StrideFeedback::Forced();
+    const bool report = StrideFeedback::Enabled();
+    if (!native || forced || report) {
+      for (size_t i = 0; i < compute_inputs.size(); ++i) {
+        auto &input = compute_inputs[i];
+        if (!input) continue;
+        if (view || input->IsContiguous()) {
+          if (report)
+            StrideFeedback::Record(
+                type_, i, *input,
+                view ? StridePath::kView : StridePath::kDense);
+          continue;
+        }
+        const auto &strides = input->Strides();
+        const auto &dims = input->Dims();
+        const bool linear = device.IsCUDA() && type_ == "LinearFunction" &&
+                            dims.size() == 2 &&
+                            ((strides[1] == 1 && strides[0] >= dims[1] &&
+                              strides[0] <= INT_MAX) ||
+                             (strides[0] == 1 && strides[1] >= dims[0] &&
+                              strides[1] <= INT_MAX));
+        if (!forced && (native || linear)) {
+          if (report && type_ != "MatmulFunction" && !copy)
+            StrideFeedback::Record(type_, i, *input, StridePath::kStrided);
+          continue;
+        }
+        const auto *reason =
+            forced ? "forced dense execution" : "kernel requires dense input";
+        if (report)
+          StrideFeedback::Record(type_, i, *input, StridePath::kMaterialized,
+                                 reason);
+        VLOG(1) << "Stride fallback: " << type_ << " input " << i << " "
+                << reason;
+        input = input->Contiguous();
+      }
+    }
     output_tensors = Forward(compute_inputs);
     SetupContext(compute_inputs, output_tensors);
   }
@@ -271,13 +325,9 @@ std::vector<std::shared_ptr<Tensor>> Function::Apply(
         if (input_tensor->requires_grad() && input_tensor->is_leaf()) {
           next_functions_.emplace_back(input_tensor->grad_accumulator(),
                                        input_tensor->output_idx());
-          input_tensor->grad_accumulator()->IncreaseDependenciesNumber();
         } else {
           next_functions_.emplace_back(input_tensor->grad_fn(),
                                        input_tensor->output_idx());
-          if (input_tensor->grad_fn()) {
-            input_tensor->grad_fn()->IncreaseDependenciesNumber();
-          }
         }
       }
     }
@@ -302,10 +352,45 @@ std::vector<std::shared_ptr<Tensor>> Function::Apply(
   return output_tensors;
 }
 
+void Function::PrepareBackward() {
+  std::vector<Function *> pending{this};
+  std::unordered_set<Function *> visited{this};
+  dependencies_number_ = 0;
+  while (!pending.empty()) {
+    auto *current = pending.back();
+    pending.pop_back();
+    for (const auto &edge : current->next_functions_) {
+      auto *parent = edge.first.get();
+      if (!parent) continue;
+      if (visited.insert(parent).second) {
+        parent->dependencies_number_ = 0;
+        pending.push_back(parent);
+      }
+      parent->IncreaseDependenciesNumber();
+    }
+  }
+}
+
 void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
                                int grad_output_idx) {
   auto device = grad_output->GetDevice();
   core::DeviceGuard guard(device);
+  // Preserve a view when each output contributes exactly once. Fan-in needs
+  // dense accumulation and cannot write back through a strided gradient.
+  const bool view_backward =
+      device.IsCUDA() &&
+      (type_ == "TransposeFunction" || type_ == "NoOpFunction" ||
+       type_ == "SplitFunction" || type_ == "MatmulFunction" ||
+       type_ == "RotaryPackedFunction" || type_ == "SliceFunction") &&
+      dependencies_number_ <= static_cast<int>(grad_outputs_.size());
+  if (!view_backward && !grad_output->IsContiguous()) {
+    if (StrideFeedback::Enabled())
+      StrideFeedback::Record(type_ + "Backward", grad_output_idx, *grad_output,
+                             StridePath::kMaterialized,
+                             "dense gradient accumulation");
+    autograd::NoGradGuard no_grad;
+    grad_output = grad_output->Contiguous();
+  }
 
   // NOTE(dcj): The accumulate autograd function has no grad_outputs.
   // Temporarily resize the vector to hold one nullptr as a buffer.
@@ -316,12 +401,23 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
     grad_outputs_[grad_output_idx] = std::move(grad_output);
     ++grad_outputs_reached_;
   } else {
+    auto &buffer = grad_outputs_.at(grad_output_idx);
+    if (!buffer->IsContiguous() || !buffer->HasUniqueStorage() ||
+        buffer.use_count() > 1) {
+      auto owned =
+          std::make_shared<Tensor>(buffer->Dims(), buffer->Dtype(), device);
+      owned->CopyFrom(buffer);
+      buffer = owned;
+    }
+    grad_output = grad_output->Contiguous();
     auto kernel =
         Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
     kernel.Call<void>(grad_output, 1.0f, grad_outputs_.at(grad_output_idx));
   }
   ++dependencies_reached_;
-  if (grad_outputs_reached_ == grad_outputs_.size() &&
+  // Unused split outputs contribute zero once all active edges arrive.
+  if ((grad_outputs_reached_ == grad_outputs_.size() ||
+       type_ == "SplitFunction") &&
       (dependencies_reached_ == dependencies_number_ ||
        dependencies_number_ == 0)) {
     // Call backward pre-hooks

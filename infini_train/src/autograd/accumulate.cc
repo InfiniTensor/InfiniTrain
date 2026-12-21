@@ -27,7 +27,7 @@ std::vector<std::shared_ptr<Tensor>> AccumulateGrad::Forward(
 std::vector<std::shared_ptr<Tensor>> AccumulateGrad::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
   CHECK_EQ(grad_outputs.size(), 1);
-  auto grad_output = grad_outputs[0];
+  const auto &grad_output = grad_outputs[0];
 
   auto device = tensor_->GetDevice();
   core::DeviceGuard guard(device);
@@ -68,10 +68,15 @@ std::vector<std::shared_ptr<Tensor>> AccumulateGrad::Backward(
             Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
         kernel.Call<void>(grad_output, learning_rate_, grad);
       }
+    } else if (device.IsCUDA() && grad_output.use_count() == 1 &&
+               grad_output->HasUniqueStorage() && grad_output->IsContiguous() &&
+               !grad_output->requires_grad() && !grad_output->grad_fn()) {
+      // A private buffer can become the leaf gradient without a D2D copy.
+      tensor_->set_grad(grad_output);
     } else {
-      // FIXME(zbl): check whether need to do copying instead of slicing
-      auto new_grad =
-          std::make_shared<Tensor>(*grad_output.get(), 0, grad_output->Dims());
+      auto new_grad = std::make_shared<Tensor>(
+          grad_output->Dims(), grad_output->Dtype(), grad_output->GetDevice());
+      new_grad->CopyFrom(grad_output);
       tensor_->set_grad(new_grad);
     }
     auto post_hook = tensor_->post_accumulate_grad_hook();

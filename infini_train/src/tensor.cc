@@ -763,6 +763,7 @@ void Tensor::Backward(std::shared_ptr<Tensor> gradient, bool retain_graph,
         CHECK_EQ(dims_[idx], gradient->Dims()[idx]);
       }
     }
+    grad_fn_->PrepareBackward();
     grad_fn_->BackwardPartial(gradient, output_idx_);
   }
 }
