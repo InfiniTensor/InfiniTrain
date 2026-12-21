@@ -12,6 +12,8 @@
 
 #include "glog/logging.h"
 
+#include "infini_train/include/autograd/function.h"
+#include "infini_train/include/datatype.h"
 #include "infini_train/include/nn/init.h"
 #include "infini_train/include/nn/modules/activations.h"
 #include "infini_train/include/nn/modules/container.h"
@@ -33,6 +35,45 @@ int64_t MakeDivisible(float v, int64_t divisor = 8) {
     new_v += divisor;
   }
   return new_v;
+}
+
+class CastDtypeFunction : public autograd::Function {
+ public:
+  static constexpr char kType[] = "CastDtypeFunction";
+
+  explicit CastDtypeFunction(DataType target_dtype)
+      : Function(kType), target_dtype_(target_dtype) {}
+
+  std::vector<std::shared_ptr<Tensor>> Forward(
+      const std::vector<std::shared_ptr<Tensor>> &input_tensors) override {
+    CHECK_EQ(input_tensors.size(), 1U);
+    input_dtype_ = input_tensors[0]->Dtype();
+    if (input_dtype_ == target_dtype_) {
+      return input_tensors;
+    }
+    return {std::make_shared<Tensor>(input_tensors[0]->To(target_dtype_))};
+  }
+
+  std::vector<std::shared_ptr<Tensor>> Backward(
+      const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override {
+    CHECK_EQ(grad_outputs.size(), 1U);
+    if (grad_outputs[0]->Dtype() == input_dtype_) {
+      return grad_outputs;
+    }
+    return {std::make_shared<Tensor>(grad_outputs[0]->To(input_dtype_))};
+  }
+
+ private:
+  DataType target_dtype_ = DataType::kFLOAT32;
+  DataType input_dtype_ = DataType::kFLOAT32;
+};
+
+std::vector<std::shared_ptr<Tensor>> CastToFloat32IfNeeded(
+    const std::vector<std::shared_ptr<Tensor>> &x) {
+  if (x[0]->Dtype() == DataType::kFLOAT32) {
+    return x;
+  }
+  return std::make_shared<CastDtypeFunction>(DataType::kFLOAT32)->Apply(x);
 }
 }  // namespace
 
@@ -151,6 +192,7 @@ std::vector<std::shared_ptr<Tensor>> CifarResNet18::Forward(
   x = (*modules_["layer4"])(x);
   x = (*modules_["avgpool"])(x);
   x = (*modules_["flatten"])(x);
+  x = CastToFloat32IfNeeded(x);
   return (*modules_["fc"])(x);
 }
 
@@ -300,6 +342,7 @@ std::vector<std::shared_ptr<Tensor>> CifarMobileNetV2::Forward(
   auto x = (*modules_["features"])(input_tensors);
   x = (*modules_["avgpool"])(x);
   x = (*modules_["flatten"])(x);
+  x = CastToFloat32IfNeeded(x);
   return (*modules_["classifier"])(x);
 }
 

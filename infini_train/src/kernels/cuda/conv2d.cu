@@ -80,6 +80,65 @@ void *GetScratchWorkspace(const Device &device, size_t bytes) {
   return workspaces[device.index()].Ensure(device.index(), bytes);
 }
 
+void *GetAuxWorkspace(const Device &device, size_t bytes) {
+  thread_local std::unordered_map<int, DeviceWorkspace> workspaces;
+  return workspaces[device.index()].Ensure(device.index(), bytes);
+}
+
+template <typename T>
+__global__ void PackNCHWToCNHWKernel(const T *__restrict__ src,
+                                     T *__restrict__ dst, int64_t cur_b,
+                                     int64_t c_stride, int64_t c_g,
+                                     int64_t hw) {
+  const int64_t total = cur_b * c_g * hw;
+  const int64_t idx =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total) {
+    return;
+  }
+  const int64_t s = idx % hw;
+  const int64_t tmp = idx / hw;
+  const int64_t c = tmp % c_g;
+  const int64_t b = tmp / c_g;
+  dst[c * (cur_b * hw) + b * hw + s] = src[(b * c_stride + c) * hw + s];
+}
+
+template <typename T>
+__global__ void BatchedIm2ColPackKDimKernel(
+    const T *__restrict__ x, T *__restrict__ col, int64_t cur_b, int64_t c_in,
+    int64_t c_in_g, int64_t h_in, int64_t w_in, int64_t k_h, int64_t k_w,
+    int64_t stride_h, int64_t stride_w, int64_t pad_h, int64_t pad_w,
+    int64_t h_out, int64_t w_out) {
+  const int64_t out_hw = h_out * w_out;
+  const int64_t k_dim = c_in_g * k_h * k_w;
+  const int64_t total = cur_b * k_dim * out_hw;
+  const int64_t idx =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total) {
+    return;
+  }
+  const int64_t k_total = cur_b * out_hw;
+  const int64_t s_all = idx % k_total;
+  const int64_t k_idx = idx / k_total;
+  const int64_t b = s_all / out_hw;
+  const int64_t hw = s_all % out_hw;
+  const int64_t oh = hw / w_out;
+  const int64_t ow = hw % w_out;
+
+  const int64_t kw = k_idx % k_w;
+  const int64_t t1 = k_idx / k_w;
+  const int64_t kh = t1 % k_h;
+  const int64_t ci = t1 / k_h;
+
+  const int64_t ih = oh * stride_h - pad_h + kh;
+  const int64_t iw = ow * stride_w - pad_w + kw;
+  if (ih >= 0 && ih < h_in && iw >= 0 && iw < w_in) {
+    col[idx] = x[((b * c_in + ci) * h_in + ih) * w_in + iw];
+  } else {
+    col[idx] = common::cuda::Cast<T>(0.0f);
+  }
+}
+
 // -----------------------------------------------------------------------------
 // Shared helper kernels (bias add, bias backward, im2col, col2im, depthwise,
 // naive)
@@ -1309,35 +1368,51 @@ std::shared_ptr<Tensor> Conv2dBackwardWeight(
   auto *dw_bytes = static_cast<uint8_t *>(grad_weight->DataPtr());
 
   if (is_1x1_direct) {
-    for (int64_t ni = 0; ni < n; ++ni) {
-      const float beta = ni == 0 ? 0.0f : 1.0f;
-      for (int64_t g = 0; g < groups; ++g) {
-        const void *x_ng =
-            x_bytes + ((ni * c_in + g * c_in_g) * in_hw) * elem_bytes;
-        const void *dy_ng =
-            dy_bytes + ((ni * c_out + g * c_out_g) * out_hw) * elem_bytes;
-        void *dw_g = dw_bytes + (g * c_out_g * c_in_g) * elem_bytes;
-        Dispatcher::Instance().Call<void>(
-            {device.type(), "Gemm"}, device,
-            GemmParams{
-                .trans_a = GemmTranspose::kTranspose,
-                .trans_b = GemmTranspose::kNoTranspose,
-                .m = static_cast<int>(c_in_g),
-                .n = static_cast<int>(c_out_g),
-                .k = static_cast<int>(out_hw),
-                .A = x_ng,
-                .lda = static_cast<int>(out_hw),
-                .B = dy_ng,
-                .ldb = static_cast<int>(out_hw),
-                .C = dw_g,
-                .ldc = static_cast<int>(c_in_g),
-                .alpha = 1.0f,
-                .beta = beta,
-                .batch_count = 1,
-                .input_dtype = dtype,
-                .output_dtype = dtype,
-            });
-      }
+    const size_t x_pack_bytes =
+        static_cast<size_t>(n * c_in_g * in_hw) * elem_bytes;
+    const size_t dy_pack_bytes =
+        static_cast<size_t>(n * c_out_g * out_hw) * elem_bytes;
+    void *x_pack = GetScratchWorkspace(device, x_pack_bytes);
+    void *dy_pack = GetAuxWorkspace(device, dy_pack_bytes);
+    const int x_blocks =
+        static_cast<int>((n * c_in_g * in_hw + kBlockSize - 1) / kBlockSize);
+    const int dy_blocks =
+        static_cast<int>((n * c_out_g * out_hw + kBlockSize - 1) / kBlockSize);
+    for (int64_t g = 0; g < groups; ++g) {
+      const void *x_g = x_bytes + (g * c_in_g * in_hw) * elem_bytes;
+      const void *dy_g = dy_bytes + (g * c_out_g * out_hw) * elem_bytes;
+      void *dw_g = dw_bytes + (g * c_out_g * c_in_g) * elem_bytes;
+      core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
+          dtype,
+          [=]<typename T>() {
+            PackNCHWToCNHWKernel<T><<<x_blocks, kBlockSize, 0, stream>>>(
+                static_cast<const T *>(x_g), static_cast<T *>(x_pack), n, c_in,
+                c_in_g, in_hw);
+            PackNCHWToCNHWKernel<T><<<dy_blocks, kBlockSize, 0, stream>>>(
+                static_cast<const T *>(dy_g), static_cast<T *>(dy_pack), n,
+                c_out, c_out_g, out_hw);
+          },
+          "CUDA Conv2dBackwardWeight 1x1 Pack");
+      Dispatcher::Instance().Call<void>(
+          {device.type(), "Gemm"}, device,
+          GemmParams{
+              .trans_a = GemmTranspose::kTranspose,
+              .trans_b = GemmTranspose::kNoTranspose,
+              .m = static_cast<int>(c_in_g),
+              .n = static_cast<int>(c_out_g),
+              .k = static_cast<int>(n * out_hw),
+              .A = x_pack,
+              .lda = static_cast<int>(n * out_hw),
+              .B = dy_pack,
+              .ldb = static_cast<int>(n * out_hw),
+              .C = dw_g,
+              .ldc = static_cast<int>(c_in_g),
+              .alpha = 1.0f,
+              .beta = 0.0f,
+              .batch_count = 1,
+              .input_dtype = dtype,
+              .output_dtype = dtype,
+          });
     }
     return grad_weight;
   }
@@ -1349,55 +1424,59 @@ std::shared_ptr<Tensor> Conv2dBackwardWeight(
                               std::max<size_t>(1, per_sample_col_bytes)));
   const int64_t chunk_size = std::min<int64_t>(n, max_chunk);
   void *col_ws = GetScratchWorkspace(device, chunk_size * per_sample_col_bytes);
+  void *dy_ws = GetAuxWorkspace(
+      device, static_cast<size_t>(chunk_size * c_out_g * out_hw) * elem_bytes);
 
   for (int64_t n0 = 0; n0 < n; n0 += chunk_size) {
     const int64_t cur_b = std::min<int64_t>(chunk_size, n - n0);
+    const float beta = (n0 == 0) ? 0.0f : 1.0f;
+    const int64_t k_total = cur_b * out_hw;
     for (int64_t g = 0; g < groups; ++g) {
       const void *x_ng =
           x_bytes + ((n0 * c_in + g * c_in_g) * in_hw) * elem_bytes;
+      const void *dy_ng =
+          dy_bytes + ((n0 * c_out + g * c_out_g) * out_hw) * elem_bytes;
       void *dw_g = dw_bytes + (g * c_out_g * k_dim) * elem_bytes;
 
       const int64_t total_col = cur_b * k_dim * out_hw;
-      const int blocks =
+      const int col_blocks =
           static_cast<int>((total_col + kBlockSize - 1) / kBlockSize);
+      const int dy_blocks = static_cast<int>(
+          (cur_b * c_out_g * out_hw + kBlockSize - 1) / kBlockSize);
       core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
           dtype,
           [=]<typename T>() {
-            BatchedIm2ColKernel<T><<<blocks, kBlockSize, 0, stream>>>(
-                static_cast<const T *>(x_ng), static_cast<T *>(col_ws), cur_b,
-                c_in, c_in_g, h_in, w_in, k_h, k_w, stride_h, stride_w, pad_h,
-                pad_w, h_out, w_out);
+            BatchedIm2ColPackKDimKernel<T>
+                <<<col_blocks, kBlockSize, 0, stream>>>(
+                    static_cast<const T *>(x_ng), static_cast<T *>(col_ws),
+                    cur_b, c_in, c_in_g, h_in, w_in, k_h, k_w, stride_h,
+                    stride_w, pad_h, pad_w, h_out, w_out);
+            PackNCHWToCNHWKernel<T><<<dy_blocks, kBlockSize, 0, stream>>>(
+                static_cast<const T *>(dy_ng), static_cast<T *>(dy_ws), cur_b,
+                c_out, c_out_g, out_hw);
           },
-          "CUDA BatchedIm2Col BackwardWeight");
+          "CUDA BatchedIm2ColPack BackwardWeight");
 
-      const auto *col_bytes = static_cast<const uint8_t *>(col_ws);
-      for (int64_t b = 0; b < cur_b; ++b) {
-        const float beta = (n0 == 0 && b == 0) ? 0.0f : 1.0f;
-        const void *col_b = col_bytes + (b * k_dim * out_hw) * elem_bytes;
-        const void *dy_b =
-            dy_bytes +
-            (((n0 + b) * c_out + g * c_out_g) * out_hw) * elem_bytes;
-        Dispatcher::Instance().Call<void>(
-            {device.type(), "Gemm"}, device,
-            GemmParams{
-                .trans_a = GemmTranspose::kTranspose,
-                .trans_b = GemmTranspose::kNoTranspose,
-                .m = static_cast<int>(k_dim),
-                .n = static_cast<int>(c_out_g),
-                .k = static_cast<int>(out_hw),
-                .A = col_b,
-                .lda = static_cast<int>(out_hw),
-                .B = dy_b,
-                .ldb = static_cast<int>(out_hw),
-                .C = dw_g,
-                .ldc = static_cast<int>(k_dim),
-                .alpha = 1.0f,
-                .beta = beta,
-                .batch_count = 1,
-                .input_dtype = dtype,
-                .output_dtype = dtype,
-            });
-      }
+      Dispatcher::Instance().Call<void>(
+          {device.type(), "Gemm"}, device,
+          GemmParams{
+              .trans_a = GemmTranspose::kTranspose,
+              .trans_b = GemmTranspose::kNoTranspose,
+              .m = static_cast<int>(k_dim),
+              .n = static_cast<int>(c_out_g),
+              .k = static_cast<int>(k_total),
+              .A = col_ws,
+              .lda = static_cast<int>(k_total),
+              .B = dy_ws,
+              .ldb = static_cast<int>(k_total),
+              .C = dw_g,
+              .ldc = static_cast<int>(k_dim),
+              .alpha = 1.0f,
+              .beta = beta,
+              .batch_count = 1,
+              .input_dtype = dtype,
+              .output_dtype = dtype,
+          });
     }
   }
   return grad_weight;

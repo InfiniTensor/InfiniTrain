@@ -110,6 +110,8 @@ void Conv2d::SetupContext(
   has_bias_ = (input_tensors.size() == 3U);
   input_dims_ = input->Dims();
   weight_dims_ = weight->Dims();
+  weight_dtype_ = weight->Dtype();
+  bias_dtype_ = has_bias_ ? input_tensors[2]->Dtype() : DataType::kFLOAT32;
 }
 
 std::vector<std::shared_ptr<Tensor>> Conv2d::Backward(
@@ -146,10 +148,16 @@ std::vector<std::shared_ptr<Tensor>> Conv2d::Backward(
         {device, "Conv2dBackwardWeight"}, grad_output, input, weight_dims_,
         stride_.first, stride_.second, padding_.first, padding_.second,
         groups_);
+    if (grad_weight->Dtype() != weight_dtype_) {
+      grad_weight = std::make_shared<Tensor>(grad_weight->To(weight_dtype_));
+    }
   }
   if (need_grad_bias) {
     grad_bias = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
         {device, "Conv2dBackwardBias"}, grad_output);
+    if (grad_bias->Dtype() != bias_dtype_) {
+      grad_bias = std::make_shared<Tensor>(grad_bias->To(bias_dtype_));
+    }
   }
 
   if (has_bias_) {

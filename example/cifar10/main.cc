@@ -225,9 +225,6 @@ void RunBenchmarkMode(const nn::parallel::Rank &rank, const Device &device,
   auto base_model = vision::BuildCifarModel(
       FLAGS_model, 10, static_cast<float>(FLAGS_width_mult), FLAGS_seed);
   base_model->To(device);
-  if (dtype != DataType::kFLOAT32) {
-    base_model->To(dtype);
-  }
   base_model->train();
 
   std::shared_ptr<nn::Module> model = base_model;
@@ -278,9 +275,6 @@ void RunBenchmarkMode(const nn::parallel::Rank &rank, const Device &device,
     optimizer->ZeroGrad();
     auto outputs = (*model)({x_dev});
     auto logits = outputs[0];
-    if (logits->Dtype() != DataType::kFLOAT32 && dtype == DataType::kFLOAT16) {
-      logits = std::make_shared<Tensor>(logits->To(DataType::kFLOAT32));
-    }
     auto loss = loss_fn->Forward({logits, y_dev})[0];
     loss->Backward();
     if (auto ddp =
@@ -558,9 +552,6 @@ void TrainWorker(const nn::parallel::Rank &rank) {
   auto base_model = vision::BuildCifarModel(
       FLAGS_model, 10, static_cast<float>(FLAGS_width_mult), FLAGS_seed);
   base_model->To(device);
-  if (dtype != DataType::kFLOAT32) {
-    base_model->To(dtype);
-  }
   base_model->train();
 
   std::shared_ptr<nn::Module> model = base_model;
@@ -675,9 +666,6 @@ void TrainWorker(const nn::parallel::Rank &rank) {
       optimizer->ZeroGrad();
       auto outputs = (*model)({img_dev});
       auto logits = outputs[0];
-      if (logits->Dtype() != DataType::kFLOAT32 && dtype == DataType::kFLOAT16) {
-        logits = std::make_shared<Tensor>(logits->To(DataType::kFLOAT32));
-      }
       auto loss = loss_fn->Forward({logits, lbl_dev})[0];
       loss->Backward();
       if (auto ddp =
@@ -731,6 +719,19 @@ void TrainWorker(const nn::parallel::Rank &rank) {
     const double throughput =
         static_cast<double>(train_dataset.Size()) / (epoch_ms / 1e3);
     const double avg_step_ms = epoch_ms / std::max<int64_t>(1, epoch_batches);
+
+    if (ddp_pg != nullptr) {
+      for (const auto &[buf_name, buf] : base_model->NamedBuffers()) {
+        if (buf->Dtype() == DataType::kFLOAT32 ||
+            buf->Dtype() == DataType::kBFLOAT16 ||
+            buf->Dtype() == DataType::kFLOAT16) {
+          if (auto w = ddp_pg->AllReduce(
+                  buf, nn::parallel::comm::ReduceOpType::kAvg, false)) {
+            w->Synchronize();
+          }
+        }
+      }
+    }
 
     if (rank.IsMainRank()) {
       const auto [test_loss, test_acc] = EvaluateModel(
