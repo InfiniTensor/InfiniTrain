@@ -207,6 +207,9 @@ TEST_P(TensorStrideTest, CudaCopyOverlap) {
 
 TEST_P(TensorStrideTest, CudaFillWriters) {
   if (!GetDevice().IsCUDA()) GTEST_SKIP();
+  // A forced contiguous run rejects every strided write, so the strided
+  // kernel under test is unreachable there.
+  if (StrideFeedback::ForceContiguous()) GTEST_SKIP();
   const float values[] = {-1, -1, -1, -1};
   Tensor storage(values, {4}, DataType::kFLOAT32, GetDevice());
   auto run = [&](const Shape &strides, int threads) {
@@ -239,6 +242,7 @@ TEST_P(TensorStrideTest, CudaFillGridStride) {
   Tensor padded({2 * count}, DataType::kUINT8);
   std::memset(padded.DataPtr(), 91, 2 * count);
   auto backing = padded.To(GetDevice());
+  if (StrideFeedback::ForceContiguous()) return;
   kernels::cuda::last_fill = {};
   backing.AsStrided({count}, {2}, 1)->Fill(7);
   EXPECT_EQ(kernels::cuda::last_fill.blocks, 65535);
