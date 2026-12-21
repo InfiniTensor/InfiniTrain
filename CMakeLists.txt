@@ -248,6 +248,12 @@ add_executable(mnist
 )
 link_infini_train_exe(mnist)
 
+add_executable(cifar10
+  example/cifar10/main.cc
+  example/cifar10/dataset.cc
+)
+link_infini_train_exe(cifar10)
+
 add_executable(gpt2
   example/gpt2/main.cc
   example/common/tiny_shakespeare_dataset.cc
