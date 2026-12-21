@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <vector>
 
@@ -8,6 +9,11 @@
 #include "infini_train/include/nn/parallel/pp/pipeline_parallel.h"
 #include "infini_train/include/shard_spec.h"
 #include "infini_train/include/tensor.h"
+
+namespace infini_train {
+class Device;
+enum class DataType : int8_t;
+}  // namespace infini_train
 
 namespace infini_train::nn {
 class TransformerLayer : public CloneableModule<TransformerLayer> {
@@ -47,11 +53,22 @@ class TransformerChunk : public CloneableModule<TransformerChunk> {
 
   TransformerChunk(const TransformerConfig &config, int start_layer,
                    int end_layer);
+  TransformerChunk(const TransformerChunk &other);
+
+  void To(Device device) override;
+  void To(DataType dtype) override;
 
   std::vector<std::shared_ptr<infini_train::Tensor>> Forward(
       const std::vector<std::shared_ptr<infini_train::Tensor>> &x) override;
 
  private:
+  void ResetRotaryCache();
+  std::shared_ptr<Tensor> EnsureRotaryDevice(Device device);
+
+  // Derived constants stay out of checkpoints. Keep a detached source view
+  // to detect storage rebinding, device moves and in-place updates.
+  std::shared_ptr<Tensor> rotary_source_, rotary_rows_;
+  uint64_t rotary_version_ = 0;
   const TransformerConfig config_;
 };
 

@@ -1,6 +1,5 @@
 #include "infini_train/include/nn/parallel/context_parallel.h"
 
-#include <algorithm>
 #include <memory>
 #include <ostream>
 #include <string>
@@ -11,7 +10,6 @@
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/nn/functional.h"
-#include "infini_train/include/nn/init.h"
 #include "infini_train/include/nn/modules/transformer/utils.h"
 #include "infini_train/include/nn/parallel/global.h"
 #include "infini_train/include/nn/parallel/model_parallel_config.h"
@@ -50,28 +48,27 @@ std::shared_ptr<Tensor> MakeCausalMaskAlongCPRegionFunc(int64_t local_t,
   const int cp_size = global::GetContextParallelSize();
   const int rank = GetContextParallelRank();
   const int64_t full_t = local_t * cp_size;
-  auto keys = nn::init::Arange(0, full_t, DataType::kFLOAT32, device);
-  std::vector<int64_t> query_positions(local_t);
-  if (global::GetAttentionCPLayout() == "zigzag" && cp_size > 1) {
-    CHECK_EQ(local_t % 2, 0)
-        << "Zigzag CP sequence length must contain two equal halves";
-    const int64_t half = local_t / 2;
-    for (int64_t i = 0; i < half; ++i) {
-      query_positions[i] = rank * half + i;
-      query_positions[half + i] = (2 * cp_size - rank - 1) * half + i;
-    }
-  } else {
-    for (int64_t i = 0; i < local_t; ++i) {
-      query_positions[i] = rank * local_t + i;
-    }
+  if (local_t == 0) {
+    return std::make_shared<Tensor>(std::vector<int64_t>{1, 1, 0, 0},
+                                    DataType::kFLOAT32, device);
   }
 
-  std::vector<std::shared_ptr<Tensor>> mask_rows;
-  mask_rows.reserve(local_t);
-  for (const int64_t query_position : query_positions) {
-    mask_rows.push_back(keys->Gt(query_position));
+  const bool zigzag = cp_size > 1 && global::GetAttentionCPLayout() == "zigzag";
+  if (zigzag) {
+    CHECK_EQ(local_t % 2, 0)
+        << "Zigzag CP sequence length must contain two equal halves";
   }
-  return nn::function::Concat(mask_rows, 0)->View({1, 1, local_t, full_t});
+  const int64_t rows = zigzag ? local_t / 2 : local_t;
+  auto ones = std::make_shared<Tensor>(std::vector<int64_t>{rows, full_t},
+                                       DataType::kFLOAT32, device);
+  ones->Fill(1.0f);
+  auto mask = nn::function::Triu(ones, rank * rows + 1);
+  if (zigzag) {
+    auto bottom =
+        nn::function::Triu(ones, (2LL * cp_size - rank - 1) * rows + 1);
+    mask = nn::function::Concat({mask, bottom}, 0);
+  }
+  return mask->View({1, 1, local_t, full_t});
 }
 
 // CP Attention Backend Functions

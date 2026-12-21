@@ -1,9 +1,8 @@
 #include "infini_train/include/nn/modules/transformer/transformer.h"
 
-#include <stdint.h>
-
 #include <algorithm>
-#include <cstdio>
+#include <cstddef>
+#include <cstdint>
 #include <map>
 #include <ostream>
 #include <string>
@@ -16,6 +15,8 @@
 #include "infini_train/include/autograd/grad_mode.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
+#include "infini_train/include/dispatcher.h"
+#include "infini_train/include/layout_config.h"
 #include "infini_train/include/nn/functional.h"
 #include "infini_train/include/nn/init.h"
 #include "infini_train/include/nn/modules/container.h"
@@ -34,6 +35,8 @@
 #include "infini_train/include/nn/parallel/utils.h"
 #include "infini_train/include/tensor.h"
 #include "infini_train/include/utils/checkpoint.h"
+
+#include "infini_train/src/layout_internal.h"
 
 namespace infini_train::nn {
 namespace {
@@ -224,6 +227,44 @@ TransformerChunk::TransformerChunk(const TransformerConfig &config,
   modules_[kHLayerName] = std::make_shared<nn::ModuleList>(std::move(h));
 }
 
+TransformerChunk::TransformerChunk(const TransformerChunk &other)
+    : CloneableModule(other), config_(other.config_) {}
+
+void TransformerChunk::ResetRotaryCache() {
+  rotary_source_.reset();
+  rotary_rows_.reset();
+  rotary_version_ = 0;
+}
+
+std::shared_ptr<Tensor> TransformerChunk::EnsureRotaryDevice(Device device) {
+  if ((rotary_source_ && rotary_source_->GetDevice() != device) ||
+      (rotary_rows_ && rotary_rows_->GetDevice() != device)) {
+    ResetRotaryCache();
+  }
+  auto it = buffers_.find(kFreqsCisName);
+  if (it == buffers_.end() || !it->second) return nullptr;
+  if (it->second->GetDevice() != device) {
+    autograd::NoGradGuard no_grad;
+    it->second = std::make_shared<Tensor>(it->second->To(device));
+  }
+  return it->second;
+}
+
+void TransformerChunk::To(Device device) {
+  if (device != device_) {
+    ResetRotaryCache();
+  } else {
+    // Module::To skips this case, but lazy RoPE buffers follow the input.
+    EnsureRotaryDevice(device);
+  }
+  Module::To(device);
+}
+
+void TransformerChunk::To(DataType dtype) {
+  ResetRotaryCache();
+  Module::To(dtype);
+}
+
 std::vector<std::shared_ptr<Tensor>> TransformerChunk::Forward(
     const std::vector<std::shared_ptr<Tensor>> &x) {
   auto x1 = x[0];
@@ -234,17 +275,14 @@ std::vector<std::shared_ptr<Tensor>> TransformerChunk::Forward(
   // Check if we need to pass RoPE parameters (for LLaMA3 style models).
   std::vector<std::shared_ptr<Tensor>> layer_inputs = {x1};
   if (config_.position_embedding_type == PositionEmbeddingType::kRoPE) {
-    // For RoPE models, we need to prepare freqs_cis and potentially other
-    // parameters
     const auto device = x1->GetDevice();
-
-    // Init freqs_cis on device only once
-    if (buffers_[kFreqsCisName] == nullptr) {
-      int64_t head_dim = config_.n_embd / config_.n_head;
+    auto freqs = EnsureRotaryDevice(device);
+    if (!freqs) {
       autograd::NoGradGuard no_grad;
-      buffers_[kFreqsCisName] = PrecomputeFreqsCis(
-          head_dim, config_.block_size * 2, config_.rope_theta,
-          config_.use_scaled_rope, device);
+      freqs = PrecomputeFreqsCis(config_.n_embd / config_.n_head,
+                                 config_.block_size * 2, config_.rope_theta,
+                                 config_.use_scaled_rope, device);
+      buffers_[kFreqsCisName] = freqs;
     }
 
     const auto local_t =
@@ -252,8 +290,34 @@ std::vector<std::shared_ptr<Tensor>> TransformerChunk::Forward(
     const auto full_t =
         local_t * nn::parallel::global::GetContextParallelSize();
 
+    int64_t freqs_seq_dim = 0;
+    const auto &dispatcher = Dispatcher::Instance();
+    if (config_.rotary_interleaved && detail::UseLayoutViews(*freqs) &&
+        !LayoutConfig::Forced() &&
+        dispatcher.HasKernel({device.type(), "StackForward"}) &&
+        dispatcher.HasKernel({device.type(), "ConcatForward"}) &&
+        dispatcher.HasKernel({device.type(), "MulScalarForward"}) &&
+        dispatcher.HasKernel({device.type(), "MulForward"}) &&
+        dispatcher.HasKernel({device.type(), "AddForward"})) {
+      if (!rotary_source_ || rotary_rows_->Dims()[1] < full_t ||
+          rotary_source_->Storage() != freqs->Storage() ||
+          rotary_version_ != freqs->Version() ||
+          rotary_source_->Dims() != freqs->Dims() ||
+          rotary_source_->Strides() != freqs->Strides() ||
+          rotary_source_->StorageOffset() != freqs->StorageOffset()) {
+        autograd::NoGradGuard no_grad;
+        // Expand only the requested prefix. The four derived rows would
+        // otherwise retain four times the full frequency buffer per chunk.
+        // Slice across context-parallel ranks only after building this table.
+        rotary_rows_ = RotaryCoefficientRows(freqs->Narrow(0, 0, full_t));
+        rotary_source_ = freqs->Detach();
+        rotary_version_ = freqs->Version();
+      }
+      freqs = rotary_rows_;
+      freqs_seq_dim = 1;
+    }
     auto freqs_view = nn::parallel::SliceAlongCPRegionFunc(
-        buffers_[kFreqsCisName]->Slice(0, 0, full_t, 1), 0);
+        freqs->Slice(freqs_seq_dim, 0, full_t, 1), freqs_seq_dim);
 
     std::shared_ptr<Tensor> mask;
     if (nn::parallel::global::GetContextParallelSize() == 1) {
@@ -485,8 +549,7 @@ std::vector<std::shared_ptr<Tensor>> TransformerModel::Forward(
     x1 = (*modules_[kPPChunkNamePrefix + std::to_string(chunk_idx)])(x1);
   }
 
-  auto res = (*modules_[kPPLastStageName])(x1);
-  return res;
+  return (*modules_.at(kPPLastStageName))(x1);
 }
 
 const TransformerConfig &TransformerModel::Config() const { return config_; }

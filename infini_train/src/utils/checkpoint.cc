@@ -1,12 +1,12 @@
 #include "infini_train/include/utils/checkpoint.h"
 
-#include <stddef.h>
-#include <stdint.h>
-
 #include <algorithm>
 #include <atomic>
+#include <cstddef>
+#include <cstdint>
 #include <exception>
 #include <ostream>
+#include <stdexcept>
 #include <unordered_map>
 #include <utility>
 
@@ -26,6 +26,54 @@ std::atomic<int64_t> g_checkpoint_gid{0};
 
 int64_t NextCheckpointGid() { return g_checkpoint_gid.fetch_add(1) + 1; }
 
+// The detached input owns the data needed for replay, but must not keep its
+// graph alive. A live original can also be rebound without changing version.
+struct CheckpointInput {
+  std::shared_ptr<Tensor> value;
+  std::weak_ptr<Tensor> original;
+  uint64_t version = 0;
+  bool requires_grad = false;
+};
+
+std::vector<CheckpointInput> SaveInputs(
+    const std::vector<std::shared_ptr<Tensor>> &inputs) {
+  std::vector<CheckpointInput> saved;
+  saved.reserve(inputs.size());
+  for (const auto &input : inputs) {
+    if (input) {
+      saved.push_back(
+          {input->Detach(), input, input->Version(), input->requires_grad()});
+    } else {
+      saved.emplace_back();
+    }
+  }
+  return saved;
+}
+
+std::vector<std::shared_ptr<Tensor>> RestoreInputs(
+    const std::vector<CheckpointInput> &saved) {
+  std::vector<std::shared_ptr<Tensor>> inputs;
+  inputs.reserve(saved.size());
+  for (const auto &input : saved) {
+    if (!input.value) {
+      inputs.push_back(nullptr);
+      continue;
+    }
+    const auto original = input.original.lock();
+    if (input.value->Version() != input.version ||
+        (original &&
+         (original->Storage() != input.value->Storage() ||
+          original->StorageOffset() != input.value->StorageOffset())))
+      throw std::runtime_error(
+          "Checkpoint input was modified in-place or rebound before "
+          "recomputation");
+    auto leaf = input.value->Detach();
+    leaf->set_requires_grad(input.requires_grad);
+    inputs.push_back(std::move(leaf));
+  }
+  return inputs;
+}
+
 class CheckpointFunction : public autograd::Function {
  public:
   explicit CheckpointFunction(CheckpointForwardFn forward_fn);
@@ -40,8 +88,7 @@ class CheckpointFunction : public autograd::Function {
 
  private:
   CheckpointForwardFn forward_fn_;
-  std::vector<std::shared_ptr<Tensor>> saved_inputs_;
-  std::vector<bool> saved_inputs_requires_grad_;
+  std::vector<CheckpointInput> saved_inputs_;
 };
 
 struct SavedTensorMeta {
@@ -66,8 +113,7 @@ struct SavedTensorHolder {
 
 struct CheckpointFrame {
   CheckpointForwardFn forward_fn;
-  std::vector<std::shared_ptr<Tensor>> inputs;
-  std::vector<bool> inputs_requires_grad;
+  std::vector<CheckpointInput> inputs;
   AutocastContext autocast_context;
   std::vector<SavedTensorMeta> forward_metas;
   bool early_stop = true;
@@ -121,19 +167,7 @@ struct CheckpointFrame {
     size_t filled = 0;
     size_t recompute_index = 0;
 
-    std::vector<std::shared_ptr<Tensor>> detached_inputs;
-    detached_inputs.reserve(inputs.size());
-    for (size_t i = 0; i < inputs.size(); ++i) {
-      if (!inputs[i]) {
-        detached_inputs.push_back(nullptr);
-        continue;
-      }
-      auto detached = inputs[i]->Detach();
-      detached->set_requires_grad(inputs_requires_grad[i]);
-      detached->set_is_leaf(true);
-      detached->set_grad_fn(nullptr);
-      detached_inputs.push_back(detached);
-    }
+    auto detached_inputs = RestoreInputs(inputs);
 
     AutocastGuard autocast_guard(autocast_context);
     // Unlike PyTorch's engine, this autograd implementation mutates
@@ -206,7 +240,6 @@ struct CheckpointFrame {
 
     // Break potential reference cycles once recomputation is done.
     inputs.clear();
-    inputs_requires_grad.clear();
     forward_fn = nullptr;
   }
 };
@@ -216,19 +249,7 @@ CheckpointFunction::CheckpointFunction(CheckpointForwardFn forward_fn)
 
 std::vector<std::shared_ptr<Tensor>> CheckpointFunction::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
-  saved_inputs_.clear();
-  saved_inputs_requires_grad_.clear();
-  saved_inputs_.reserve(input_tensors.size());
-  saved_inputs_requires_grad_.reserve(input_tensors.size());
-  for (const auto &input : input_tensors) {
-    if (!input) {
-      saved_inputs_requires_grad_.push_back(false);
-      saved_inputs_.push_back(nullptr);
-      continue;
-    }
-    saved_inputs_requires_grad_.push_back(input->requires_grad());
-    saved_inputs_.push_back(input->Detach());
-  }
+  saved_inputs_ = SaveInputs(input_tensors);
 
   // TODO(zbl): RNG state is not captured yet. Dropout or random ops are not
   // supported.
@@ -253,19 +274,7 @@ std::vector<std::shared_ptr<Tensor>> CheckpointFunction::Backward(
   AutocastGuard autocast_guard(ctx_.forward_autocast_context());
   autograd::EnableGradGuard enable_grad;
 
-  std::vector<std::shared_ptr<Tensor>> detached_inputs;
-  detached_inputs.reserve(saved_inputs_.size());
-  for (size_t i = 0; i < saved_inputs_.size(); ++i) {
-    if (!saved_inputs_[i]) {
-      detached_inputs.push_back(nullptr);
-      continue;
-    }
-    auto detached = saved_inputs_[i]->Detach();
-    detached->set_requires_grad(saved_inputs_requires_grad_[i]);
-    detached->set_is_leaf(true);
-    detached->set_grad_fn(nullptr);
-    detached_inputs.push_back(detached);
-  }
+  auto detached_inputs = RestoreInputs(saved_inputs_);
 
   auto outputs = forward_fn_(detached_inputs);
   // TODO(zbl): Support multiple-output forward.
@@ -287,7 +296,6 @@ std::vector<std::shared_ptr<Tensor>> CheckpointFunction::Backward(
   }
 
   saved_inputs_.clear();
-  saved_inputs_requires_grad_.clear();
   return grad_inputs;
 }
 
@@ -322,17 +330,7 @@ std::vector<std::shared_ptr<Tensor>> Checkpoint(
   frame->forward_fn = forward_fn;
   frame->early_stop = early_stop;
   frame->determinism_check = determinism_check;
-  frame->inputs.reserve(inputs.size());
-  frame->inputs_requires_grad.reserve(inputs.size());
-  for (const auto &input : inputs) {
-    if (input) {
-      frame->inputs.push_back(input->Detach());
-      frame->inputs_requires_grad.push_back(input->requires_grad());
-    } else {
-      frame->inputs.push_back(nullptr);
-      frame->inputs_requires_grad.push_back(false);
-    }
-  }
+  frame->inputs = SaveInputs(inputs);
   frame->autocast_context = GetCurrentAutocastContext();
 
   autograd::FunctionCtx::SavedTensorHooks placeholder_hooks;

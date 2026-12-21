@@ -1,6 +1,7 @@
 #include "infini_train/include/nn/modules/transformer/causal_self_attention.h"
 
 #include <cmath>
+#include <cstddef>
 #include <limits>
 #include <map>
 #include <memory>
@@ -13,6 +14,9 @@
 
 #include "glog/logging.h"
 
+#include "infini_train/include/autograd/grad_mode.h"
+#include "infini_train/include/datatype.h"
+#include "infini_train/include/device.h"
 #include "infini_train/include/nn/functional.h"
 #include "infini_train/include/nn/lora/lora_parallel_linear.h"
 #include "infini_train/include/nn/modules/normalization.h"
@@ -24,7 +28,26 @@
 #include "infini_train/include/nn/parallel/tensor_parallel.h"
 #include "infini_train/include/tensor.h"
 
+#include "infini_train/src/layout_internal.h"
+
 namespace infini_train::nn {
+namespace {
+// After rotary embedding, Q and K have their own storage. Saving the V
+// view for Matmul backward would retain all three projections per layer.
+// Pack only the KV heads, before any expansion to the query head count.
+bool ShouldCompactValue(const Tensor &value) {
+  const bool record_context = autograd::GradMode::IsEnabled() ||
+                              autograd::GradMode::PropagateRequiresGrad();
+  if (value.GetDevice().IsCPU() || value.Dtype() != DataType::kFLOAT32 ||
+      !record_context || !value.requires_grad() || value.IsContiguous()) {
+    return false;
+  }
+  constexpr size_t kMinSavings = 32u << 20;
+  const auto retained = value.Storage()->Size();
+  const auto compact = value.SizeInBytes();
+  return retained > compact && retained - compact >= kMinSavings;
+}
+}  // namespace
 
 CausalSelfAttention::CausalSelfAttention(const TransformerConfig &config)
     : CloneableModule(kType), config_(config) {
@@ -207,29 +230,22 @@ std::vector<std::shared_ptr<infini_train::Tensor>> CausalSelfAttention::Forward(
   if (use_context_parallel && !mask) {
     mask = parallel::MakeCausalMaskAlongCPRegionFunc(T, x[0]->GetDevice());
   }
-  // NOTE(zbl): torch script uses torch.split({...}, dim) to split tensors into
-  // sub-tensors in different sizes
-  //            use Slice() to work around here
-  const int64_t q_size_local = H_local * D;
-  const int64_t kv_size_local = KV_local * D;
-  // -> Split into q, k, v
-  // q: (B, T, H_local, D)
-  auto q = qkv->Slice(2, 0, q_size_local)->View({B, T, H_local, D});
-  // k: (B, T, KV_local, D)
-  auto k = qkv->Slice(2, q_size_local, q_size_local + kv_size_local)
-               ->View({B, T, KV_local, D});
-  // v: (B, T, KV_local, D)
-  auto v = qkv->Slice(2, q_size_local + kv_size_local,
-                      q_size_local + 2 * kv_size_local)
-               ->View({B, T, KV_local, D});
+  auto parts = qkv->View({B, T, H_local + 2 * KV_local, D})
+                   ->Split({H_local, KV_local, KV_local}, 2);
+  auto q = parts[0], k = parts[1], v = parts[2];
   if (config_.qk_layernorm) {
-    auto q_shape = q->Dims();
-    q = (*modules_[kQNormLayerName])({q->View({B * T * H_local, D})})[0]->View(
-        q_shape);
+    if (detail::UseLayoutViews(*q)) {
+      q = (*modules_[kQNormLayerName])({q})[0];
+      k = (*modules_[kKNormLayerName])({k})[0];
+    } else {
+      auto q_shape = q->Dims();
+      q = (*modules_[kQNormLayerName])({q->Reshape({B * T * H_local, D})})[0]
+              ->View(q_shape);
 
-    auto k_shape = k->Dims();
-    k = (*modules_[kKNormLayerName])({k->View({B * T * KV_local, D})})[0]->View(
-        k_shape);
+      auto k_shape = k->Dims();
+      k = (*modules_[kKNormLayerName])({k->Reshape({B * T * KV_local, D})})[0]
+              ->View(k_shape);
+    }
   }
 
   if (config_.position_embedding_type == PositionEmbeddingType::kRoPE) {
@@ -243,10 +259,36 @@ std::vector<std::shared_ptr<infini_train::Tensor>> CausalSelfAttention::Forward(
 
   // (B, T, H_local, D) -> (B, H_local, T, D)
   q = q->Transpose(1, 2);
+
+  const bool share_kv =
+      !use_context_parallel && n_rep_ > 1 && UseFiveDimensionalGQA(*q);
+  // Cast Q in [B,H,T,D] order before choosing the layout. When Matmul
+  // needs this cast anyway, its dense result lets one GEMM consume all
+  // queries for a KV head and accumulate dK/dV without replica gradients.
+  if (share_kv) {
+    q = AutocastGQAOperand(q);
+  }
+  const bool grouped = share_kv && q->IsContiguous();
+  const bool five = share_kv && !grouped;
+  if (five) {
+    k = AutocastGQAOperand(k);
+    v = AutocastGQAOperand(v);
+  }
   k = k->Transpose(1, 2);
   v = v->Transpose(1, 2);
-
-  if (!use_context_parallel) {
+  // Composite RoPE and QK normalization save views of the projection for
+  // backward. Packing V cannot release that storage in either case.
+  if (share_kv && !config_.qk_layernorm &&
+      config_.position_embedding_type == PositionEmbeddingType::kRoPE &&
+      freqs_cis->Dims().size() == 4 && ShouldCompactValue(*v)) {
+    v = v->Contiguous();
+  }
+  if (five) {
+    q = q->View({B, KV_local, n_rep_, T, D});
+    v = v->Unsqueeze(2)->Expand({B, KV_local, n_rep_, T, D});
+  } else if (grouped) {
+    q = q->View({B, KV_local, n_rep_ * T, D});
+  } else if (!use_context_parallel) {
     // align n_head in GQA
     k = RepeatKVHeads(k, n_rep_);
     v = RepeatKVHeads(v, n_rep_);
@@ -261,8 +303,10 @@ std::vector<std::shared_ptr<infini_train::Tensor>> CausalSelfAttention::Forward(
   } else {
     // Keep the non-CP path equivalent to the original attention
     // implementation; the shared helper is only for CP backends.
-    auto att = q->Matmul(k->Transpose(-2, -1)) *
-               (1.0f / std::sqrt(static_cast<float>(D)));
+    auto k_t = k->Transpose(-2, -1);
+    if (five) k_t = k_t->Unsqueeze(2)->Expand({B, KV_local, n_rep_, D, T});
+    auto att = q->Matmul(k_t) * (1.0f / std::sqrt(static_cast<float>(D)));
+    if (grouped || five) att = att->View({B, H_local, T, T});
     if (mask) {
       att = att->MaskedFill(mask, std::numeric_limits<float>::lowest());
     } else {
@@ -272,7 +316,10 @@ std::vector<std::shared_ptr<infini_train::Tensor>> CausalSelfAttention::Forward(
                             -std::numeric_limits<float>::infinity());
     }
     att = nn::function::Softmax(att, -1);
+    if (grouped) att = att->View({B, KV_local, n_rep_ * T, T});
+    if (five) att = att->View({B, KV_local, n_rep_, T, T});
     y = att->Matmul(v);
+    if (grouped || five) y = y->View({B, H_local, T, D});
   }
   // (B, H_local, T, D) -> Transpose(1, 2) -> (B, T, H_local, D) -> (B, T,
   // C_local)

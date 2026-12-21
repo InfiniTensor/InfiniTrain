@@ -1,7 +1,6 @@
 #pragma once
 
-#include <stdint.h>
-
+#include <cstdint>
 #include <memory>
 #include <vector>
 
@@ -19,6 +18,11 @@ namespace infini_train::nn::parallel {
 // constructor before any Device exists
 //            On other occasions, should use Device::Rank()
 extern thread_local int tp_rank;
+
+// A storage-sharing sequence-major rank shard for TP communication and GEMM.
+// Offsets are relative to the input, including when it is itself a view.
+std::shared_ptr<Tensor> SequenceChunk(const std::shared_ptr<Tensor> &tensor,
+                                      int rank, int tp_size);
 
 // TP/SP communication helpers.
 std::shared_ptr<Tensor> GatherTensorParallelShard(

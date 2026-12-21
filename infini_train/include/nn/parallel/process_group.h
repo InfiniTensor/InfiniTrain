@@ -1,8 +1,7 @@
 #pragma once
 
-#include <stdint.h>
-
 #include <condition_variable>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -12,7 +11,6 @@
 #include <vector>
 
 #include "infini_train/include/core/ccl/ccl_common.h"
-#include "infini_train/include/core/runtime/runtime_common.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/nn/parallel/reduce_op_type.h"
 
@@ -21,6 +19,7 @@ class Tensor;
 
 namespace core {
 class CclImpl;
+class Stream;
 class DeviceGuardImpl;
 }  // namespace core
 namespace nn {
@@ -123,6 +122,10 @@ class ProcessGroup {
       const std::shared_ptr<Tensor> &tensor, std::vector<Device> devices,
       int64_t dim) const;
 
+  virtual std::vector<std::shared_ptr<Tensor>> ScatterWithSizes(
+      const std::shared_ptr<Tensor> &tensor, const std::vector<Device> &devices,
+      int64_t dim, const std::vector<int64_t> &sizes) const;
+
   virtual std::shared_ptr<Tensor> Gather(
       const std::vector<std::shared_ptr<Tensor>> &tensors, Device destination,
       int64_t dim) const;
@@ -153,10 +156,9 @@ class ProcessGroup {
   core::CclImpl *ccl_impl_ = nullptr;
 
   std::vector<std::unique_ptr<core::CclComm>> comms_;
-  std::vector<std::unique_ptr<core::Stream>> comm_streams_;
   std::unordered_map<int, core::CclComm *>
       device_comm_map_;  // device_index : comm
-  std::unordered_map<int, core::Stream *>
+  std::unordered_map<int, std::shared_ptr<core::Stream>>
       device_stream_map_;  // device_index : comm_stream
 };
 

@@ -1,7 +1,6 @@
 #pragma once
 
-#include <stdint.h>
-
+#include <cstdint>
 #include <memory>
 #include <vector>
 
@@ -14,6 +13,7 @@ enum class ReduceOpType : int8_t;
 
 namespace infini_train {
 
+enum class DataType : int8_t;
 class Tensor;
 
 namespace nn::parallel {
@@ -22,6 +22,12 @@ class ProcessGroup;
 }  // namespace infini_train
 
 namespace infini_train::autograd::comm {
+struct OutputMetadata {
+  std::vector<int64_t> dims;
+  DataType dtype;
+  Device device;
+};
+
 class AllGather : public autograd::Function {
  public:
   static constexpr char kType[] = "AllGatherFunction";
@@ -93,6 +99,7 @@ class Scatter : public autograd::Function {
  private:
   const infini_train::nn::parallel::ProcessGroup *pg_ = nullptr;
   std::vector<Device> target_gpus_;
+  std::vector<OutputMetadata> output_metadata_;
   Device input_device_;
   int64_t dim_ = 0;
 };
@@ -118,6 +125,7 @@ class Gather : public autograd::Function {
   const infini_train::nn::parallel::ProcessGroup *pg_ = nullptr;
   Device target_device_;
   std::vector<Device> input_gpus_;
+  std::vector<int64_t> input_sizes_;
   int64_t dim_ = 0;
   bool unsqueezed_scalar_ = false;
 };
@@ -144,6 +152,7 @@ class Broadcast : public autograd::Function {
   const infini_train::nn::parallel::ProcessGroup *pg_ = nullptr;
   std::vector<Device> target_gpus_;
   int64_t num_inputs_ = 0;
+  std::vector<OutputMetadata> output_metadata_;
   Device input_device_;
 };
 

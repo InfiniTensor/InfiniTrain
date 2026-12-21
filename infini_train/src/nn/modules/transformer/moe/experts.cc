@@ -1,5 +1,6 @@
 #include "infini_train/include/nn/modules/transformer/moe/experts.h"
 
+#include <cstddef>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -15,6 +16,8 @@
 #include "infini_train/include/nn/modules/transformer/moe/moe_utils.h"
 #include "infini_train/include/nn/modules/transformer/transformer_config.h"
 #include "infini_train/include/tensor.h"
+
+#include "infini_train/src/layout_internal.h"
 
 namespace infini_train::nn::moe {
 
@@ -50,25 +53,44 @@ std::vector<std::shared_ptr<Tensor>> SequentialMLP::Forward(
       static_cast<const int64_t *>(tokens_per_expert->DataPtr());
 
   std::vector<std::shared_ptr<Tensor>> expert_outputs;
-  int64_t start = 0;
-  for (int64_t expert_idx = 0; expert_idx < num_local_experts_; ++expert_idx) {
-    const int64_t num_tokens_for_expert = tokens_per_expert_ptr[expert_idx];
-    const int64_t end = start + num_tokens_for_expert;
-    if (num_tokens_for_expert == 0) {
-      start = end;
-      continue;
+  std::vector<int64_t> active_experts, active_sizes;
+  auto remaining = permuted_input->Dims()[0];
+  for (int64_t expert = 0; expert < num_local_experts_; ++expert) {
+    const auto count =
+        tokens_per_expert_ptr[tokens_per_expert->ElementOffset(expert)];
+    CHECK_GE(count, 0);
+    CHECK_LE(count, remaining);
+    if (!count) continue;
+    remaining -= count;
+    active_experts.push_back(expert);
+    active_sizes.push_back(count);
+  }
+  CHECK_EQ(remaining, 0);
+  const bool views = detail::UseLayoutViews(*permuted_input) &&
+                     detail::UseLayoutViews(*permuted_probs);
+  std::vector<std::shared_ptr<Tensor>> inputs, probs;
+  if (views && !active_sizes.empty()) {
+    if (active_sizes.size() == 1) {
+      inputs = {permuted_input};
+      probs = {permuted_probs};
+    } else {
+      inputs = permuted_input->Split(active_sizes, 0);
+      probs = permuted_probs->Split(active_sizes, 0);
     }
-
-    auto expert_input = permuted_input->Slice(0, start, end);
-    auto expert_probs =
-        permuted_probs->Slice(0, start, end)->View({num_tokens_for_expert, 1});
+  }
+  int64_t start = 0;
+  for (size_t i = 0; i < active_sizes.size(); ++i) {
+    const auto end = start + active_sizes[i];
+    auto expert_input =
+        views ? inputs[i] : permuted_input->Slice(0, start, end);
+    auto expert_probs = views ? probs[i] : permuted_probs->Slice(0, start, end);
     auto expert_name =
-        std::string(kExpertNamePrefix) + std::to_string(expert_idx);
+        std::string(kExpertNamePrefix) + std::to_string(active_experts[i]);
     auto expert_output = (*modules_.at(expert_name))({expert_input})[0];
-    expert_outputs.push_back(expert_output * expert_probs);
+    expert_outputs.push_back(expert_output *
+                             expert_probs->View({active_sizes[i], 1}));
     start = end;
   }
-  CHECK_EQ(start, permuted_input->Dims()[0]);
   std::shared_ptr<Tensor> permuted_expert_output;
   if (expert_outputs.empty()) {
     auto output_dtype = permuted_input->Dtype();
