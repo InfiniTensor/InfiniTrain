@@ -49,13 +49,15 @@
 | SGD momentum + weight decay | 通过 |
 | SGD checkpoint 保存与恢复 | 通过 |
 | ResNet18，20 epoch，测试准确率 | **91.62%** |
-| ResNet18，batch 128，训练吞吐 | **约 4,060 samples/s** |
+| ResNet18，第 20 epoch 测试 loss | **0.262754** |
+| ResNet18，第 20 epoch 训练 loss | **0.091362** |
+| ResNet18，batch 128，训练吞吐 | **4,067 samples/s** |
 | MobileNetV2，20 epoch，测试准确率 | **87.50%** |
 | MobileNetV2，第 20 epoch 测试 loss | **0.371760** |
 | MobileNetV2，第 20 epoch 训练 loss | **0.302905** |
 | MobileNetV2，batch 128，训练吞吐 | **约 1,774 samples/s** |
 
-ResNet18 从第 9 epoch 起超过 80%（81.84%），最终第 20 epoch 为 91.62%。单轮训练约 12.3 秒；吞吐统计包含数据读取、增强、前向、反向与 SGD 更新，不包含每轮结束后的测试集评测和 checkpoint 写入。
+ResNet18 从第 9 epoch 起超过 80%（81.84%），最终第 20 epoch 测试准确率为 91.62%、测试 loss 为 0.262754、训练 loss 为 0.091362。单轮训练 12.29 秒，吞吐 4,067 samples/s；吞吐统计包含数据读取、增强、前向、反向与 SGD 更新，不包含每轮结束后的测试集评测和 checkpoint 写入。
 
 MobileNetV2 在第 16、17、18、19、20 epoch 的测试准确率依次为 84.28%、85.69%、86.66%、87.20%、87.50%。第 20 epoch 单轮训练耗时 28.18 秒，吞吐 1,774 samples/s；最终 checkpoint 保存于 `/data/checkpoints/mobilenetv2-20e/epoch_020`。该结果为单卡实测，不包含 DDP 或双卡加速。
 

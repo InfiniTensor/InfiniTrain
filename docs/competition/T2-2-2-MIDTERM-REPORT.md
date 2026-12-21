@@ -10,7 +10,7 @@
 | 提交分支 | `2026-fall-hongwei-2026-T2-2-2` |
 | 仓库 | <https://github.com/hongwei-2026/InfiniTrain> |
 | 基线提交 | `9df8a0c` |
-| 当前分支提交 | `887a271` |
+| 代码与验收基线提交 | `887a271` |
 | 报告日期 | 2026-12-21 |
 | 当前阶段 | 基础算子、模型、数据管线、训练闭环、checkpoint、精度与单卡性能验收已完成 |
 
@@ -20,7 +20,7 @@
 
 在单张 RTX 5090 32 GB 上，以 batch size 128、20 epoch 和统一数据管线实测：
 
-- ResNet18 最终测试准确率 **91.62%**，单轮训练约 12.3 秒，训练吞吐约 **4,060 samples/s**。
+- ResNet18 最终测试准确率 **91.62%**，最终测试 loss **0.262754**，训练 loss **0.091362**，第 20 轮耗时 12.29 秒，训练吞吐 **4,067 samples/s**。
 - MobileNetV2 最终测试准确率 **87.50%**，最终测试 loss **0.371760**，训练 loss **0.302905**，第 20 轮耗时 28.18 秒，训练吞吐约 **1,774 samples/s**。
 - 两种模型均超过当前 80% 精度验收门槛。
 - 模块、优化器和 checkpoint 的 CPU/CUDA 六套回归合计 **148/148 通过**。
@@ -107,6 +107,8 @@ flowchart LR
 方案遵循“先算子正确、再模型前向、再单步训练、最后完整精度”的顺序。CPU 实现用于参考与硬件无关回归，CUDA 实现承担性能目标；两条路径共享相同的 Module 与 Autograd 接口。
 
 ## 7. 核心实现
+
+代码实现部分相对上游共修改 **36 个文件**，新增 2,150 行、删除 34 行；统计排除了报告、声明和图片资源。
 
 ### 7.1 Conv2d
 
@@ -225,31 +227,47 @@ MobileNetV2 使用 CIFAR stem 和 InvertedResidual。每个 inverted residual �
 | `test_checkpoint_cuda` | 37 | 0 |
 | **合计** | **148** | **0** |
 
+![CPU 与 CUDA 回归日志证据](assets/cifar-regression-evidence.png)
+
+图 4 Windows Terminal 真实截图：在提交 3260f15 上重新编译并实跑六套模块、优化器与 checkpoint 测试。
+
 checkpoint 测试过程中出现 GoogleTest 关于多线程 death test 使用 `fork()` 的警告，但所有测试均完成并通过，没有超时或失败。
 
 ## 10. 训练结果
+
+| 证据 | 原始来源 |
+| --- | --- |
+| ResNet18 完整训练日志 | `/data/cifar-resnet18-20e.log` |
+| MobileNetV2 完整训练日志 | `/data/cifar-mobilenetv2-20e.log` |
+| ResNet18 最终 checkpoint | `/data/checkpoints/resnet18-20e/epoch_020` |
+| MobileNetV2 最终 checkpoint | `/data/checkpoints/mobilenetv2-20e/epoch_020` |
+| CPU/CUDA 回归 | 六个 GoogleTest 二进制的 `--gtest_brief=1` 输出 |
 
 ### 10.1 模型结果汇总
 
 | 模型 | 最终测试准确率 | 最终测试 loss | 第 20 轮训练 loss | 单轮训练时间 | 训练吞吐 |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| ResNet18 | **91.62%** | 未单独固化 | 未单独固化 | 约 12.3 s | 约 **4,060 samples/s** |
+| ResNet18 | **91.62%** | **0.262754** | **0.091362** | 12.29 s | **4,067 samples/s** |
 | MobileNetV2 | **87.50%** | **0.371760** | **0.302905** | 28.18 s | **1,774 samples/s** |
 
 ![模型精度与吞吐对比](assets/model-results-comparison.png)
 
-图 4 ResNet18 与 MobileNetV2 在单张 RTX 5090 上的 20 epoch 结果。
+图 5 ResNet18 与 MobileNetV2 在单张 RTX 5090 上的 20 epoch 结果。
+
+![两种模型第 20 轮训练日志证据](assets/cifar-final-log-evidence.png)
+
+图 6 Windows Terminal 真实截图：两种模型完整训练日志中的第 20 轮 loss、准确率、吞吐和 checkpoint 路径。
 
 ### 10.2 ResNet18 结果
 
-ResNet18 在第 9 epoch 达到 81.84%，首次超过 80% 门槛；第 20 epoch 达到 91.62%。单轮训练时间约 12.3 秒，峰值吞吐约 4,060 samples/s。
+ResNet18 在第 9 epoch 达到 81.84%，首次超过 80% 门槛；第 20 epoch 达到 91.62%。最终训练 loss 为 0.091362，测试 loss 为 0.262754，单轮训练时间 12.29 秒，吞吐 4,067 samples/s。
 
 ### 10.3 MobileNetV2 后 8 轮结果
 
 | Epoch | Train loss | Test loss | Test accuracy | Epoch time | Throughput |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 13 | 未固化 | 未固化 | 78.16% | 约 28.2 s | 约 1,775 samples/s |
-| 14 | 0.538818 | 未固化 | 80.67% | 28.18 s | 1,774 samples/s |
+| 13 | 0.576527 | 0.645653 | 78.16% | 28.11 s | 1,779 samples/s |
+| 14 | 0.538818 | 0.573904 | 80.67% | 28.18 s | 1,774 samples/s |
 | 15 | 0.485915 | 0.526715 | 82.38% | 28.06 s | 1,782 samples/s |
 | 16 | 0.440679 | 0.454015 | 84.28% | 28.11 s | 1,778 samples/s |
 | 17 | 0.390159 | 0.426693 | 85.69% | 28.17 s | 1,775 samples/s |
@@ -257,11 +275,9 @@ ResNet18 在第 9 epoch 达到 81.84%，首次超过 80% 门槛；第 20 epoch �
 | 19 | 0.321938 | 0.380107 | 87.20% | 28.17 s | 1,775 samples/s |
 | 20 | 0.302905 | 0.371760 | **87.50%** | 28.18 s | 1,774 samples/s |
 
-表中“未固化”表示当前保存的摘要日志没有保留该项，报告不使用估计值补齐。
-
 ![MobileNetV2 准确率曲线](assets/mobilenetv2-accuracy-curve.png)
 
-图 5 MobileNetV2 第 13 至 20 epoch 的测试准确率。
+图 7 MobileNetV2 第 13 至 20 epoch 的测试准确率。
 
 第 14 epoch 首次超过 80%，之后准确率连续提升至 87.50%，同时 test loss 从第 15 epoch 的 0.526715 下降到第 20 epoch 的 0.371760。
 
