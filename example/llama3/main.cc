@@ -434,7 +434,7 @@ void Train(const nn::parallel::Rank &rank) {
   } else if (dp_cp_world_size > 1) {
     // NOTE(dcj): Complete all device (.to(device)) and dtype (.to(dtype))
     // conversions before wrapping the model with DistributedDataParallel (DDP).
-    // Otherwise, DDP’s gradient hooks may be lost because new parameter tensors
+    // Otherwise, DDP's gradient hooks may be lost because new parameter tensors
     // are created during the conversion.
 
     auto ddp_config =
@@ -662,11 +662,13 @@ void Train(const nn::parallel::Rank &rank) {
         }
 
         LOG(INFO) << "Rank " << rank.GlobalRank() << ": start forward";
-        // (bs, seq_len, vocab_size)
-        auto logits = (*model)({x, y})[0];
-        LOG(INFO) << "Rank " << rank.GlobalRank()
-                  << ": finish model forward, start loss forward";
-        auto loss = (*loss_fn)({logits, y})[0];
+        std::shared_ptr<Tensor> loss;
+        {
+          auto logits = (*model)({x, y})[0];
+          LOG(INFO) << "Rank " << rank.GlobalRank()
+                    << ": finish model forward, start loss forward";
+          loss = (*loss_fn)({logits, y})[0];
+        }
         // FIXME(jym): verify gradient accumulation precision
         loss = loss / grad_accum_steps;
 

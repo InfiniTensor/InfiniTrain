@@ -1,11 +1,19 @@
 #include "infini_train/src/core/runtime/cuda/cuda_guard_impl.h"
 
 #include <array>
+#include <charconv>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
 #include <memory>
 #include <mutex>
+#include <system_error>
 #include <vector>
 
 #include <cuda_runtime_api.h>
+
+#include "glog/logging.h"
 
 #include "infini_train/include/common/cuda/common_cuda.h"
 #include "infini_train/include/core/runtime/runtime_common.h"
@@ -17,6 +25,23 @@ namespace infini_train::core::cuda {
 namespace {
 constexpr int kMaxGpus = 8;
 constexpr size_t kBytesPerMB = 1024ULL * 1024ULL;
+
+uint64_t MemPoolReleaseThresholdBytes() {
+  constexpr char kEnv[] = "INFINITRAIN_CUDA_MEMPOOL_RELEASE_THRESHOLD_MB";
+  const char *pure = std::getenv("INFINITRAIN_PURE_LAYOUT_ABLATION");
+  const uint64_t default_mb = pure && std::strcmp(pure, "1") == 0 ? 0 : 512;
+  if (const char *value = std::getenv(kEnv); value && *value) {
+    const char *end = value + std::strlen(value);
+    uint64_t mb = 0;
+    const auto [ptr, ec] = std::from_chars(value, end, mb);
+    if (ec == std::errc{} && ptr == end &&
+        mb <= std::numeric_limits<uint64_t>::max() / kBytesPerMB) {
+      return mb * kBytesPerMB;
+    }
+    LOG(WARNING) << "Invalid " << kEnv << ", using " << default_mb << " MiB";
+  }
+  return default_mb * kBytesPerMB;
+}
 
 static std::array<std::unique_ptr<CudaStream>, kMaxGpus> cuda_streams;
 static thread_local std::array<Stream *, kMaxGpus> current_streams = {};
@@ -63,6 +88,16 @@ void CudaGuardImpl::InitSingleStream(Device device) {
   CUDA_CHECK(cudaSetDevice(device.index()));
 
   cuda_streams[device.index()] = std::make_unique<CudaStream>();
+  uint64_t threshold = MemPoolReleaseThresholdBytes();
+  if (threshold > 0) {
+    cudaMemPool_t pool;
+    if (cudaDeviceGetDefaultMemPool(&pool, device.index()) != cudaSuccess ||
+        cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold,
+                                &threshold) != cudaSuccess) {
+      // Some CUDA-compatible runtimes do not support tuning the default pool.
+      (void)cudaGetLastError();
+    }
+  }
   current_streams[device.index()] = cuda_streams[device.index()].get();
 
   CUDA_CHECK(cudaSetDevice(current_device));
