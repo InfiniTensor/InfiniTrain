@@ -15,7 +15,13 @@
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
+#ifdef USE_CUDA
+#include "infini_train/src/kernels/cuda/deterministic.h"
+#endif
 
+#ifdef USE_VISION_CPU_REFERENCE
+#include "infini_train/src/kernels/cpu/vision_onednn.h"
+#endif
 namespace infini_train {
 Optimizer::Optimizer(const std::vector<std::shared_ptr<Tensor>> &params,
                      float learning_rate)
@@ -111,6 +117,36 @@ void SGD::Step() {
     auto kernel =
         Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
     auto direction = param->grad();
+#if defined(USE_CUDA) || defined(USE_VISION_CPU_REFERENCE)
+    bool fused = false;
+#ifdef USE_CUDA
+    fused = device.type() == Device::DeviceType::kCUDA &&
+            kernels::cuda::DeterministicVision();
+#endif
+#ifdef USE_VISION_CPU_REFERENCE
+    fused = fused || (device.type() == Device::DeviceType::kCPU &&
+                      kernels::cpu::vision_dnn::Enabled());
+#endif
+    if (fused && param->Dtype() == DataType::kFLOAT32 &&
+        direction->Dtype() == DataType::kFLOAT32) {
+      std::shared_ptr<Tensor> velocity;
+      bool first = false;
+      if (momentum_ != 0) {
+        auto key = "sgd.m." + (parameter_names_.empty() ? std::to_string(i)
+                                                        : parameter_names_[i]);
+        auto &slot = velocity_[key];
+        first = !slot;
+        if (first)
+          slot =
+              std::make_shared<Tensor>(param->Dims(), param->Dtype(), device);
+        velocity = slot;
+      }
+      Dispatcher::Instance().Call<void>(
+          {device.type(), "SGDFp32"}, param, direction, velocity, first,
+          learning_rate_, momentum_, weight_decay_);
+      continue;
+    }
+#endif
     if (weight_decay_ != 0)
       direction = direction->Add(param->Mul(weight_decay_));
     if (momentum_ != 0) {

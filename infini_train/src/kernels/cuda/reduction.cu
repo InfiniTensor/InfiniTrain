@@ -1,3 +1,5 @@
+#include <type_traits>
+
 #include <cub/cub.cuh>
 
 #include "infini_train/include/common/cuda/common_cuda.h"
@@ -9,7 +11,7 @@
 
 #include "infini_train/src/core/runtime/cuda/cuda_dispatch.h"
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
-
+#include "infini_train/src/kernels/cuda/deterministic.h"
 namespace infini_train::kernels::cuda {
 namespace {
 __host__ __device__ constexpr float kInfinity =
@@ -123,6 +125,27 @@ __global__ void GenericReduceBackwardKernel(T *grad_input, const T *grad_output,
 }  // namespace
 
 // Common forward implementation for reduce ops
+// Contiguous short rows. Preserve the four independent FP32 partial sums.
+__global__ void MeanRows(const float *x, float *y, int64_t rows, int64_t cols) {
+  auto row = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (row >= rows) return;
+  if (cols >= 64) {
+    // Reduce four interleaved groups, then combine the groups in a tree.
+    float groups[4] = {};
+    for (int g = 0; g < 4; ++g) {
+      float partial[4] = {};
+      for (int64_t j = g; j < cols; j += 4)
+        partial[(j / 4) % 4] += x[row * cols + j];
+      groups[g] = partial[0] + partial[1] + partial[2] + partial[3];
+    }
+    y[row] = ((groups[0] + groups[2]) + (groups[1] + groups[3])) / float(cols);
+    return;
+  }
+  float partial[4] = {};
+  for (int64_t j = 0; j < cols; ++j) partial[j % 4] += x[row * cols + j];
+  y[row] = (partial[0] + partial[1] + partial[2] + partial[3]) / float(cols);
+}
+
 template <typename ReduceFunc, template <typename> class FinalizeOp>
 std::shared_ptr<Tensor> ReduceOpForward(const std::shared_ptr<Tensor> &input,
                                         const int64_t dim,
@@ -161,6 +184,16 @@ std::shared_ptr<Tensor> ReduceOpForward(const std::shared_ptr<Tensor> &input,
               ->GetStream(device))
           ->cuda_stream();
 
+  if constexpr (std::is_same_v<FinalizeOp<float>, MeanFinalize<float>>) {
+    if (DeterministicVision() && dtype == DataType::kFLOAT32 && W == 1 &&
+        N > 0 && H > 0 && H <= 256) {
+      MeanRows<<<(N + 127) / 128, 128, 0, cuda_stream>>>(
+          static_cast<const float *>(input->DataPtr()),
+          static_cast<float *>(output->DataPtr()), N, H);
+      CHECK_EQ(cudaGetLastError(), cudaSuccess);
+      return output;
+    }
+  }
   core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
       dtype,
       [=]<typename T>() {

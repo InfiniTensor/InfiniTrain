@@ -1,6 +1,7 @@
 #include <cmath>
 #include <limits>
 #include <numeric>
+#include <type_traits>
 
 #include <cub/block/block_reduce.cuh>
 #include <cuda_runtime.h>
@@ -14,7 +15,7 @@
 
 #include "infini_train/src/core/runtime/cuda/cuda_dispatch.h"
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
-
+#include "infini_train/src/kernels/cuda/deterministic.h"
 namespace infini_train::kernels::cuda {
 namespace {
 constexpr float kNegativeInfinity = -std::numeric_limits<float>::infinity();
@@ -208,6 +209,25 @@ __global__ void CrossEntropyBackwardKernel(
   }
 }
 
+// All 16 lanes participate, including padding. Round log probabilities
+// before exponentiating, just as in a separate log-softmax backward.
+template <typename Label>
+__global__ void SmallCrossEntropyGrad(const float *x, float *dx,
+                                      const Label *target, const float *grad,
+                                      int rows, int cols) {
+  int j = threadIdx.x;
+  auto i = int64_t(blockIdx.x) * cols + j;
+  float z = j < cols ? x[i] : kNegativeInfinity;
+  float top = z;
+  for (int d = 8; d; d /= 2)
+    top = fmaxf(top, __shfl_xor_sync(0xffff, top, d, 16));
+  float sum = expf(z - top);
+  for (int d = 8; d; d /= 2) sum += __shfl_xor_sync(0xffff, sum, d, 16);
+  if (j < cols)
+    dx[i] = (expf((z - top) - logf(sum)) - float(j == target[blockIdx.x])) *
+            (grad[0] / rows);
+}
+
 std::shared_ptr<Tensor> CrossEntropyBackward(
     const std::shared_ptr<Tensor> &input, const std::shared_ptr<Tensor> &target,
     const std::shared_ptr<Tensor> &grad_output) {
@@ -247,6 +267,16 @@ std::shared_ptr<Tensor> CrossEntropyBackward(
             static_cast<const Tinput *>(input_casted->DataPtr());
         Tinput *input_grad_ptr = static_cast<Tinput *>(grad_input->DataPtr());
 
+        if constexpr (std::is_same_v<Tinput, float>) {
+          if (DeterministicVision() && num_classes > 0 && num_classes <= 16 &&
+              bs > 0) {
+            SmallCrossEntropyGrad<<<bs, 16, 0, cuda_stream>>>(
+                input_ptr, input_grad_ptr, target_ptr, output_grad_ptr, bs,
+                num_classes);
+            CHECK_EQ(cudaGetLastError(), cudaSuccess);
+            return;
+          }
+        }
         CrossEntropyBackwardKernel<threads_per_block, Ttarget, Tinput>
             <<<num_blocks, threads_per_block, 0, cuda_stream>>>(
                 input_ptr, input_grad_ptr, target_ptr, output_grad_ptr, bs,

@@ -14,6 +14,9 @@
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
 
+#ifdef USE_VISION_CPU_REFERENCE
+#include "infini_train/src/kernels/cpu/vision_onednn.h"
+#endif
 namespace infini_train::kernels::cpu {
 std::shared_ptr<Tensor> ReduceOpForward(
     const std::shared_ptr<Tensor> &input, const int64_t dim,
@@ -133,6 +136,11 @@ std::shared_ptr<Tensor> ReduceOpBackward(
 
 std::shared_ptr<Tensor> MeanForward(const std::shared_ptr<Tensor> &input,
                                     const int64_t dim, const bool keep_dim) {
+#ifdef USE_VISION_CPU_REFERENCE
+  if (vision_dnn::Enabled() &&
+      (dim == -1 || dim == static_cast<int64_t>(input->Dims().size()) - 1))
+    return ReduceOpForward(input, dim, keep_dim, vision_dnn::MeanRow);
+#endif
   return ReduceOpForward(input, dim, keep_dim,
                          [](const float *data, int64_t len) {
                            float sum = 0.0f;
