@@ -166,6 +166,9 @@ TEST_P(RandomStrideTest, OverlappingStridedSlide) {
 }
 
 TEST_P(RandomStrideTest, NegativeStepRejected) {
+  // The forked child of a death test cannot reinitialize CUDA, so it aborts
+  // before reaching the check. The rejection itself is device independent.
+  if (GetDevice().IsCUDA()) GTEST_SKIP();
   std::mt19937 rng(3403);
   const int64_t width = 5 + rng() % 10;
   auto input = Make(GetDevice(), {width}, Sample(width, rng));
