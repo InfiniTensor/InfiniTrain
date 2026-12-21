@@ -1415,9 +1415,65 @@ std::shared_ptr<Tensor> AddForward(const std::shared_ptr<Tensor> &a,
            , INFINI_ALL_FLOATING_TYPES)
 }
 
+// Trailing-axis broadcasts (bias and position embeddings) are reductions
+// over rows. Assign one fixed reduction tree per column, without FP atomics.
+template <class T>
+__global__ void AddRowsBackward(const T *grad, T *da, T *db, size_t rows,
+                                size_t cols) {
+  __shared__ float partial[8][32];
+  int lane = threadIdx.x, group = threadIdx.y;
+  size_t col = blockIdx.x * 32 + lane;
+  float sum = 0;
+  if (col < cols) {
+    for (size_t r = group; r < rows; r += 8) {
+      auto i = r * cols + col;
+      T v = grad[i];
+      da[i] = v;
+      sum += common::cuda::Cast<float>(v);
+    }
+  }
+  partial[group][lane] = sum;
+  __syncthreads();
+  if (group == 0 && col < cols) {
+    for (int g = 1; g < 8; ++g) sum += partial[g][lane];
+    db[col] = common::cuda::Cast<T>(sum);
+  }
+}
+
 std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> AddBackward(
     const std::shared_ptr<Tensor> &grad_output,
     const std::vector<int64_t> &a_dims, const std::vector<int64_t> &b_dims) {
+  if (a_dims == grad_output->Dims() && a_dims != b_dims &&
+      b_dims.size() <= a_dims.size() && grad_output->NumElements() > 0) {
+    auto first = std::find_if(b_dims.begin(), b_dims.end(),
+                              [](auto d) { return d != 1; });
+    if (std::equal(std::make_reverse_iterator(b_dims.end()),
+                   std::make_reverse_iterator(first), a_dims.rbegin())) {
+      auto device = grad_output->GetDevice();
+      auto dtype = grad_output->Dtype();
+      auto da = std::make_shared<Tensor>(a_dims, dtype, device);
+      auto db = std::make_shared<Tensor>(b_dims, dtype, device);
+      auto cols = db->NumElements();
+      auto stream =
+          dynamic_cast<core::cuda::CudaStream *>(
+              core::GetDeviceGuardImpl(device.type())->GetStream(device))
+              ->cuda_stream();
+      auto launch = [&]<typename T>() {
+        AddRowsBackward<<<(cols + 31) / 32, dim3(32, 8), 0, stream>>>(
+            static_cast<const T *>(grad_output->DataPtr()),
+            static_cast<T *>(da->DataPtr()), static_cast<T *>(db->DataPtr()),
+            da->NumElements() / cols, cols);
+      };
+      if (dtype == DataType::kFLOAT32)
+        launch.template operator()<float>();
+      else if (dtype == DataType::kBFLOAT16)
+        launch.template operator()<nv_bfloat16>();
+      else
+        LOG(FATAL) << "Unsupported AddBackward dtype";
+      CUDA_CHECK(cudaGetLastError());
+      return {da, db};
+    }
+  }
   auto fn = [] __device__(auto x, auto y) { return decltype(x){1}; };
   return BinaryBackward(grad_output, nullptr, nullptr, a_dims, b_dims, fn, fn);
 }
@@ -1467,9 +1523,82 @@ std::shared_ptr<Tensor> MulForward(const std::shared_ptr<Tensor> &a,
            , INFINI_ALL_FLOATING_TYPES)
 }
 
+// Assign each broadcast gradient to a fixed set of lanes. In RMSNorm both
+// the per-token inverse scale and the channel weight are reduced this way.
+// Separate product rounding matches the unfused elementwise gradient.
+template <bool PerRow>
+__global__ void MulBroadcastGrad(const float *x, const float *scale,
+                                 const float *dy, float *dx, float *ds,
+                                 int rows, int cols) {
+  const int lane = threadIdx.x;
+  const int row_group = threadIdx.y;
+  const int target = PerRow ? blockIdx.x : blockIdx.x * 32 + lane;
+  float sum = 0;
+  if (PerRow || target < cols) {
+    const int start = PerRow ? row_group * 32 + lane : row_group;
+    for (int j = start; j < (PerRow ? cols : rows); j += PerRow ? 256 : 8) {
+      int i = PerRow ? target * cols + j : j * cols + target;
+      const float g = dy[i];
+      dx[i] = g * scale[target];
+      sum += __fmul_rn(g, x[i]);
+    }
+  }
+  __shared__ float partial[8][32];
+  if constexpr (PerRow) {
+    for (int d = 16; d; d /= 2) sum += __shfl_down_sync(0xffffffff, sum, d);
+    if (!lane) partial[row_group][0] = sum;
+  } else {
+    partial[row_group][lane] = sum;
+  }
+  __syncthreads();
+  if (!row_group && (PerRow ? !lane : target < cols)) {
+    float total = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) total += partial[i][lane];
+    ds[target] = total;
+  }
+}
+
 std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> MulBackward(
     const std::shared_ptr<Tensor> &grad_output,
     const std::shared_ptr<Tensor> &a, const std::shared_ptr<Tensor> &b) {
+  const auto &shape = a->Dims();
+  if (shape.size() >= 2 && a->NumElements() > b->NumElements() &&
+      b->NumElements() && a->NumElements() <= INT32_MAX - 256 &&
+      a->Dtype() == DataType::kFLOAT32 && b->Dtype() == a->Dtype() &&
+      grad_output->Dtype() == a->Dtype() && grad_output->Dims() == shape &&
+      a->IsContiguous() && b->IsContiguous() && grad_output->IsContiguous()) {
+    const int cols = shape.back();
+    const int rows = a->NumElements() / cols;
+    const auto &dims = b->Dims();
+    bool channel = dims.size() == 1 && dims[0] == cols;
+    bool token = dims.size() == shape.size() && dims.back() == 1 &&
+                 std::equal(shape.begin(), shape.end() - 1, dims.begin());
+    if (channel || token) {
+      auto device = a->GetDevice();
+      auto stream =
+          dynamic_cast<core::cuda::CudaStream *>(
+              core::GetDeviceGuardImpl(device.type())->GetStream(device))
+              ->cuda_stream();
+      auto dx = std::make_shared<Tensor>(shape, a->Dtype(), device);
+      auto ds = std::make_shared<Tensor>(dims, b->Dtype(), device);
+      auto launch = [&]<bool PerRow>() {
+        MulBroadcastGrad<PerRow>
+            <<<PerRow ? rows : (cols - 1) / 32 + 1, dim3(32, 8), 0, stream>>>(
+                static_cast<const float *>(a->DataPtr()),
+                static_cast<const float *>(b->DataPtr()),
+                static_cast<const float *>(grad_output->DataPtr()),
+                static_cast<float *>(dx->DataPtr()),
+                static_cast<float *>(ds->DataPtr()), rows, cols);
+      };
+      if (token)
+        launch.template operator()<true>();
+      else
+        launch.template operator()<false>();
+      CUDA_CHECK(cudaGetLastError());
+      return {dx, ds};
+    }
+  }
   DISPATCH_WITH_DEFAULT(
       grad_output->Dtype(), return BinaryBackward(
                                 grad_output, a, b, a->Dims(), b->Dims(),

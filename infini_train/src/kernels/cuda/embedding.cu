@@ -1,6 +1,9 @@
 #include <memory>
 
+#include <cub/device/device_radix_sort.cuh>
+
 #include "infini_train/include/common/cuda/common_cuda.h"
+#include "infini_train/include/common/cuda/kernel_helper.cuh"
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
@@ -77,25 +80,27 @@ std::shared_ptr<Tensor> EmbeddingForward(
   return output;
 }
 
+// Stable sorting gives every repeated token a fixed accumulation order.
+// Only the first row of each run writes to the gradient.
 template <typename T>
-__global__ void EmbeddingBackwardKernel(const int64_t *input_ptr,
-                                        const T *grad_output_ptr,
-                                        T *grad_weight_ptr, int num_tokens,
-                                        int embedding_dim, int vocab_size) {
-  int idx = blockIdx.x * blockDim.x + threadIdx.x;
-  if (idx >= num_tokens) {
-    return;
+__global__ void EmbeddingBackwardKernel(const int64_t *ids, const int *order,
+                                        const T *grad, T *weight, int count,
+                                        int width, int vocab) {
+  int row = blockIdx.x;
+  auto id = ids[row];
+  if (id < 0 || id >= vocab || (row && ids[row - 1] == id)) return;
+  for (int j = threadIdx.x; j < width; j += blockDim.x) {
+    float sum = 0;
+    for (int i = row; i < count && ids[i] == id; ++i)
+      sum += common::cuda::Cast<float>(
+          grad[static_cast<size_t>(order[i]) * width + j]);
+    weight[id * width + j] = common::cuda::Cast<T>(sum);
   }
+}
 
-  int token_id = static_cast<int>(input_ptr[idx]);
-  if (token_id < 0 || token_id >= vocab_size) {
-    return;
-  }
-
-  for (int j = 0; j < embedding_dim; ++j) {
-    atomicAdd(&grad_weight_ptr[token_id * embedding_dim + j],
-              grad_output_ptr[idx * embedding_dim + j]);
-  }
+__global__ void InitTokenOrder(int *order, int count) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < count) order[i] = i;
 }
 
 std::shared_ptr<Tensor> EmbeddingBackward(
@@ -123,23 +128,41 @@ std::shared_ptr<Tensor> EmbeddingBackward(
   auto grad_weight =
       std::make_shared<Tensor>(weight_dims, dtype, grad_output->GetDevice());
   const int num_tokens = input->NumElements();
-  const int threads_per_block = 256;
-  const int num_blocks =
-      (num_tokens + threads_per_block - 1) / threads_per_block;
-
+  grad_weight->Fill(0.0);
+  if (!num_tokens) return grad_weight;
+  auto ids = static_cast<const int64_t *>(input->DataPtr());
+  int64_t *sorted;
+  int *indices;
+  CUDA_CHECK(
+      cudaMallocAsync(&sorted, sizeof(int64_t) * num_tokens, cuda_stream));
+  CUDA_CHECK(
+      cudaMallocAsync(&indices, 2 * sizeof(int) * num_tokens, cuda_stream));
+  InitTokenOrder<<<(num_tokens + 255) / 256, 256, 0, cuda_stream>>>(indices,
+                                                                    num_tokens);
+  void *scratch = nullptr;
+  size_t bytes = 0;
+  auto sort = [&]() {
+    return cub::DeviceRadixSort::SortPairs(scratch, bytes, ids, sorted, indices,
+                                           indices + num_tokens, num_tokens, 0,
+                                           64, cuda_stream);
+  };
+  CUDA_CHECK(sort());
+  CUDA_CHECK(cudaMallocAsync(&scratch, bytes, cuda_stream));
+  CUDA_CHECK(sort());
   core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
       dtype,
       [=]<typename T>() {
-        grad_weight->Fill(0.0);
-        EmbeddingBackwardKernel<<<num_blocks, threads_per_block, 0,
-                                  cuda_stream>>>(
-            static_cast<const int64_t *>(input->DataPtr()),
+        EmbeddingBackwardKernel<<<num_tokens, 256, 0, cuda_stream>>>(
+            sorted, indices + num_tokens,
             static_cast<const T *>(grad_output->DataPtr()),
             static_cast<T *>(grad_weight->DataPtr()), num_tokens, embedding_dim,
             vocab_size);
       },
       "CUDA EmbeddingBackward");
-
+  CUDA_CHECK(cudaGetLastError());
+  CUDA_CHECK(cudaFreeAsync(scratch, cuda_stream));
+  CUDA_CHECK(cudaFreeAsync(indices, cuda_stream));
+  CUDA_CHECK(cudaFreeAsync(sorted, cuda_stream));
   return grad_weight;
 }
 }  // namespace infini_train::kernels::cuda
