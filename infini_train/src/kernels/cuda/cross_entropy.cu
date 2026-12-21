@@ -72,7 +72,7 @@ template <size_t BLOCK_SIZE, typename TargetType, typename InputType>
 __global__ void CrossEntropyForwardKernel(
     const InputType *__restrict__ input_ptr,
     const TargetType *__restrict__ target_ptr, InputType *__restrict__ loss_ptr,
-    int bs, int num_classes, int *__restrict__ invalid
+    int bs, int num_classes
 #ifdef INFINI_TRAIN_TEST_CUDA_LAUNCH
     ,
     size_t *probe = nullptr
@@ -103,7 +103,8 @@ __global__ void CrossEntropyForwardKernel(
   if (tid == 0) {
     shared.target_class = target_ptr[sample_idx];
     shared.valid = ValidCrossEntropyLabel(shared.target_class, num_classes);
-    if (!shared.valid) atomicExch(invalid, 1);
+    // Every offending block stores the same value into the trailing slot.
+    if (!shared.valid) loss_ptr[bs] = common::cuda::Cast<InputType>(1.0f);
   }
   __syncthreads();
 
@@ -153,7 +154,7 @@ size_t ProbeCrossEntropyOffset(int row, int classes) {
   CHECK_EQ(cudaMalloc(&probe, sizeof(offset)), cudaSuccess);
   CrossEntropyForwardKernel<kCrossEntropyThreads, int64_t, float>
       <<<row + 1, kCrossEntropyThreads>>>(nullptr, nullptr, nullptr, row + 1,
-                                          classes, nullptr, probe);
+                                          classes, probe);
   CHECK_EQ(cudaMemcpy(&offset, probe, sizeof(offset), cudaMemcpyDeviceToHost),
            cudaSuccess);
   CHECK_EQ(cudaFree(probe), cudaSuccess);
@@ -169,8 +170,9 @@ std::shared_ptr<Tensor> CrossEntropyForward(
   const int bs = shape.rows;
   const int num_classes = shape.classes;
 
+  // One trailing slot carries an invalid label back with the losses.
   auto batched_output = std::make_shared<Tensor>(
-      std::vector<int64_t>{bs}, input->Dtype(), input->GetDevice());
+      std::vector<int64_t>{bs + 1}, input->Dtype(), input->GetDevice());
 
   constexpr int threads_per_block = kCrossEntropyThreads;
   int num_blocks = bs;
@@ -189,9 +191,9 @@ std::shared_ptr<Tensor> CrossEntropyForward(
       [=]<typename Ttarget, typename Tinput>() {
         const Ttarget *target_ptr =
             static_cast<const Ttarget *>(labels->DataPtr());
-        Tensor status({}, DataType::kINT32, device);
-        auto *flag = static_cast<int *>(status.DataPtr());
-        CHECK_EQ(cudaMemsetAsync(flag, 0, sizeof(int), cuda_stream),
+        CHECK_EQ(cudaMemsetAsync(
+                     static_cast<Tinput *>(batched_output->DataPtr()) + bs, 0,
+                     sizeof(Tinput), cuda_stream),
                  cudaSuccess);
         const Tinput *input_ptr = static_cast<const Tinput *>(input->DataPtr());
         Tinput *batched_loss_ptr =
@@ -201,15 +203,12 @@ std::shared_ptr<Tensor> CrossEntropyForward(
         // synchronization.
         CrossEntropyForwardKernel<threads_per_block, Ttarget, Tinput>
             <<<num_blocks, threads_per_block, 0, cuda_stream>>>(
-                input_ptr, target_ptr, batched_loss_ptr, bs, num_classes, flag);
+                input_ptr, target_ptr, batched_loss_ptr, bs, num_classes);
 
-        // This copy drains the stream, so reading the flag costs no extra wait.
+        // The flag rides along with the losses, so reporting costs no copy.
         auto loss_cpu = batched_output->To(Device());
-        int invalid = 0;
-        CHECK_EQ(
-            cudaMemcpy(&invalid, flag, sizeof(invalid), cudaMemcpyDeviceToHost),
-            cudaSuccess);
-        CHECK_EQ(invalid, 0)
+        const auto *reported = static_cast<const Tinput *>(loss_cpu.DataPtr());
+        CHECK_EQ(common::cuda::Cast<float>(reported[bs]), 0.0f)
             << "Cross entropy label out of range [0, " << num_classes << ")";
         validated = {labels, labels->Version(), num_classes};
         auto loss = std::make_shared<Tensor>(std::vector<int64_t>{},
