@@ -1509,6 +1509,27 @@ std::shared_ptr<Tensor> SigmoidForward(const std::shared_ptr<Tensor> &input) {
       , INFINI_ALL_FLOATING_TYPES)
 }
 
+std::shared_ptr<Tensor> ReLUForward(const std::shared_ptr<Tensor> &input) {
+  DISPATCH(input->Dtype(),
+           return UnaryForward(input,
+                               [] __device__(auto x) {
+                                 return x > decltype(x){0} ? x : decltype(x){0};
+                               });
+           , INFINI_ALL_FLOATING_TYPES)
+}
+
+std::shared_ptr<Tensor> ReLUBackward(
+    const std::shared_ptr<Tensor> &input,
+    const std::shared_ptr<Tensor> &grad_output) {
+  DISPATCH(grad_output->Dtype(),
+           return UnaryBackward(grad_output, input,
+                                [] __device__(auto x) {
+                                  return x > decltype(x){0} ? decltype(x){1}
+                                                            : decltype(x){0};
+                                });
+           , INFINI_ALL_FLOATING_TYPES)
+}
+
 std::shared_ptr<Tensor> SigmoidBackward(
     const std::shared_ptr<Tensor> &output,
     const std::shared_ptr<Tensor> &grad_output) {
@@ -1569,5 +1590,7 @@ REGISTER_CUDA_ELEMENTWISE_KERNEL(DivForward)
 REGISTER_CUDA_ELEMENTWISE_KERNEL(DivBackward)
 REGISTER_CUDA_ELEMENTWISE_KERNEL(SigmoidForward)
 REGISTER_CUDA_ELEMENTWISE_KERNEL(SigmoidBackward)
+REGISTER_CUDA_ELEMENTWISE_KERNEL(ReLUForward)
+REGISTER_CUDA_ELEMENTWISE_KERNEL(ReLUBackward)
 
 #undef REGISTER_CUDA_ELEMENTWISE_KERNEL

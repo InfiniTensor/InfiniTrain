@@ -43,4 +43,28 @@ class RMSNorm : public CloneableModule<RMSNorm> {
  private:
   float eps_ = 1e-5f;
 };
+
+class BatchNorm2d : public CloneableModule<BatchNorm2d> {
+ public:
+  static constexpr char kType[] = "BatchNorm2d";
+  static constexpr char kParamWeightName[] = "weight";
+  static constexpr char kParamBiasName[] = "bias";
+  static constexpr char kRunningMeanName[] = "running_mean";
+  static constexpr char kRunningVarianceName[] = "running_var";
+
+  explicit BatchNorm2d(int64_t num_features, float eps = 1e-5f,
+                       float momentum = 0.1f, bool affine = true,
+                       bool track_running_stats = true,
+                       Device device = Device());
+
+  std::vector<std::shared_ptr<Tensor>> Forward(
+      const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
+
+ private:
+  int64_t num_features_;
+  float eps_;
+  float momentum_;
+  bool affine_;
+  bool track_running_stats_;
+};
 }  // namespace infini_train::nn
