@@ -19,6 +19,7 @@
 #include "infini_train/include/nn/modules/loss.h"
 #include "infini_train/include/nn/modules/module.h"
 #include "infini_train/include/nn/modules/vision.h"
+#include "infini_train/include/nn/parallel/global.h"
 #include "infini_train/include/optimizer.h"
 #include "infini_train/include/tensor.h"
 
@@ -141,6 +142,7 @@ int main(int argc, char *argv[]) {
       std::string(argv[0]) + " --dataset=<cifar10_dir> [options]");
   example::ParseModelFlags(&argc, &argv, "example/cifar10/");
   google::InitGoogleLogging(argv[0]);
+  nn::parallel::global::InitAllEnv(1);
 
   CHECK(!FLAGS_dataset.empty()) << "--dataset is required";
   CHECK_GT(FLAGS_batch_size, 0);
