@@ -86,6 +86,20 @@ class Module : public std::enable_shared_from_this<Module> {
 
   virtual std::vector<std::shared_ptr<Tensor>> Buffers() const;
 
+  // Non-trainable state that must follow the module through device/dtype moves
+  // and checkpoints, e.g. BatchNorm2d's running_mean / running_var.
+  // Unlike parameters, buffers are never handed to the Optimizer.
+  void RegisterBuffer(const std::string &name,
+                      const std::shared_ptr<Tensor> &buffer);
+  bool has_buffer(const std::string &name) const;
+  const std::shared_ptr<Tensor> &buffer(const std::string &name) const;
+
+  // Recursively switch training mode, mirroring torch.nn.Module.train/eval.
+  // Affects behaviour of modules such as BatchNorm2d and Dropout.
+  virtual void train(bool mode = true);
+  void eval();
+  bool is_training() const;
+
   std::vector<std::shared_ptr<Module>> modules();
   std::shared_ptr<Module> &mutable_module(const std::string &name);
   const Module &module(const std::string &name) const;
@@ -148,6 +162,8 @@ class Module : public std::enable_shared_from_this<Module> {
  protected:
   Device device_;
   const std::string type_ = kUndefinedType;
+  // Default true, matching PyTorch's Module.__init__.
+  bool training_ = true;
   std::unordered_map<std::string, std::shared_ptr<Module>> modules_;
   std::unordered_map<std::string, std::shared_ptr<Tensor>> parameters_;
   std::unordered_map<std::string, std::shared_ptr<Tensor>> buffers_;

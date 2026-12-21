@@ -137,6 +137,36 @@ std::vector<std::shared_ptr<Tensor>> Module::Buffers() const {
   return buffers;
 }
 
+void Module::RegisterBuffer(const std::string &name,
+                            const std::shared_ptr<Tensor> &buffer) {
+  CHECK(buffer != nullptr) << "Cannot register a null buffer: " << name;
+  CHECK(!parameters_.contains(name))
+      << "Buffer name '" << name << "' collides with an existing parameter";
+  buffers_[name] = buffer;
+}
+
+bool Module::has_buffer(const std::string &name) const {
+  return buffers_.find(name) != buffers_.end();
+}
+
+const std::shared_ptr<Tensor> &Module::buffer(const std::string &name) const {
+  const auto it = buffers_.find(name);
+  CHECK(it != buffers_.end()) << "Buffer not found: " << name;
+  return it->second;
+}
+
+void Module::train(bool mode) {
+  // Set children first, then self: same order as PyTorch's Module.train().
+  for (auto &[_, module] : modules_) {
+    module->train(mode);
+  }
+  training_ = mode;
+}
+
+void Module::eval() { train(false); }
+
+bool Module::is_training() const { return training_; }
+
 std::vector<std::shared_ptr<Module>> Module::modules() {
   std::vector<std::shared_ptr<Module>> modules;
   auto named_modules = NamedModules();

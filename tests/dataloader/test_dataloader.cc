@@ -2,6 +2,8 @@
 
 #include <cstdint>
 #include <memory>
+#include <set>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -112,4 +114,46 @@ TEST(DataLoaderTest, DistributedDataLoaderCanRestartAtGlobalBatchBoundary) {
   EXPECT_EQ(iter, loader.end());
   iter = loader.begin();
   EXPECT_EQ(TensorValues((*iter).first), (std::vector<int64_t>{4, 5}));
+}
+
+TEST(DataLoaderTest,
+     DistributedDataLoaderCoversFullDatasetWithoutOverlapWhenKeepingTail) {
+  for (const auto [dataset_size, batch_size, world_size] :
+       std::vector<std::tuple<size_t, size_t, size_t>>{
+           {10, 2, 2}, {13, 2, 3}, {25, 4, 2}, {12, 3, 2}}) {
+    const auto dataset = std::make_shared<IndexDataset>(dataset_size);
+    std::set<size_t> all_seen;
+    size_t expected_batches = 0;
+
+    for (size_t rank = 0; rank < world_size; ++rank) {
+      DistributedDataLoader loader(dataset, batch_size, rank, world_size,
+                                   /*shuffle=*/true, /*seed=*/42,
+                                   /*drop_last=*/false);
+      if (rank == 0) {
+        expected_batches = loader.NumBatches();
+      } else {
+        EXPECT_EQ(loader.NumBatches(), expected_batches);
+      }
+
+      size_t batch_count = 0;
+      for (auto it = loader.begin(); it != loader.end(); ++it) {
+        const auto indices = it.BatchIndices();
+        const auto values = TensorValues((*it).first);
+        ASSERT_EQ(indices.size(), values.size());
+        EXPECT_GT(indices.size(), 0U);
+        for (size_t i = 0; i < indices.size(); ++i) {
+          EXPECT_EQ(static_cast<int64_t>(indices[i]), values[i]);
+          EXPECT_TRUE(all_seen.insert(indices[i]).second)
+              << "Duplicate index " << indices[i] << " on rank " << rank;
+        }
+        ++batch_count;
+      }
+      EXPECT_EQ(batch_count, expected_batches);
+    }
+
+    EXPECT_EQ(all_seen.size(), dataset_size);
+    for (size_t idx = 0; idx < dataset_size; ++idx) {
+      EXPECT_TRUE(all_seen.contains(idx)) << "Missing index " << idx;
+    }
+  }
 }

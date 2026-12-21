@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cmath>
 #include <memory>
 
@@ -106,6 +107,108 @@ void AdamAccumulateGrad(const std::shared_ptr<Tensor> &grad,
       },
       "CUDA AdamAccumulateGrad");
 }
+template <typename T>
+__global__ void SgdAccumulateGradKernel(const T *grad_ptr, T *param_ptr,
+                                        T *momentum_ptr, size_t num_elements,
+                                        float learning_rate, float momentum,
+                                        float dampening, float weight_decay,
+                                        bool nesterov, bool first_step) {
+  size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx < num_elements) {
+    float g = common::cuda::Cast<float>(grad_ptr[idx]);
+    if (weight_decay != 0.0f) {
+      g += weight_decay * common::cuda::Cast<float>(param_ptr[idx]);
+    }
+
+    if (momentum != 0.0f && momentum_ptr != nullptr) {
+      const float prev =
+          first_step ? g
+                     : momentum * common::cuda::Cast<float>(momentum_ptr[idx]) +
+                           (1.0f - dampening) * g;
+      momentum_ptr[idx] = common::cuda::Cast<T>(prev);
+      g = nesterov ? g + momentum * prev : prev;
+    }
+
+    param_ptr[idx] = common::cuda::Sub(
+        param_ptr[idx], common::cuda::Cast<T>(learning_rate * g));
+  }
+}
+
+void SgdAccumulateGrad(const std::shared_ptr<Tensor> &grad,
+                       const std::shared_ptr<Tensor> &param,
+                       const std::shared_ptr<Tensor> &momentum_buffer,
+                       float learning_rate, float momentum, float dampening,
+                       float weight_decay, bool nesterov, bool first_step) {
+  size_t num_elements = grad->NumElements();
+
+  int threads_per_block = 256;
+  int num_blocks = (num_elements + threads_per_block - 1) / threads_per_block;
+
+  auto device = param->GetDevice();
+  const auto &cuda_stream =
+      dynamic_cast<infini_train::core::cuda::CudaStream *>(
+          infini_train::core::GetDeviceGuardImpl(device.type())
+              ->GetStream(device))
+          ->cuda_stream();
+
+  core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
+      grad->Dtype(),
+      [=]<typename T>() {
+        SgdAccumulateGradKernel<<<num_blocks, threads_per_block, 0,
+                                  cuda_stream>>>(
+            static_cast<const T *>(grad->DataPtr()),
+            static_cast<T *>(param->DataPtr()),
+            momentum_buffer ? static_cast<T *>(momentum_buffer->DataPtr())
+                            : nullptr,
+            num_elements, learning_rate, momentum, dampening, weight_decay,
+            nesterov, first_step);
+      },
+      "CUDA SgdAccumulateGrad");
+}
+
+template <typename T>
+__global__ void UnscaleAndCheckInfKernel(T *__restrict__ grad_ptr,
+                                         size_t num_elements, float inv_scale,
+                                         float *__restrict__ found_inf) {
+  bool overflow = false;
+  for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       idx < num_elements; idx += static_cast<size_t>(gridDim.x) * blockDim.x) {
+    const float v = common::cuda::Cast<float>(grad_ptr[idx]) * inv_scale;
+    grad_ptr[idx] = common::cuda::Cast<T>(v);
+    if (!isfinite(v)) {
+      overflow = true;
+    }
+  }
+  if (overflow) {
+    *found_inf = 1.0f;
+  }
+}
+
+void UnscaleAndCheckInf(const std::shared_ptr<Tensor> &grad, float inv_scale,
+                        const std::shared_ptr<Tensor> &found_inf) {
+  const size_t num_elements = grad->NumElements();
+  if (num_elements == 0) {
+    return;
+  }
+  constexpr int kThreads = 256;
+  const int num_blocks = static_cast<int>(
+      std::min<size_t>((num_elements + kThreads - 1) / kThreads, 65535));
+  auto device = grad->GetDevice();
+  const auto &cuda_stream =
+      dynamic_cast<infini_train::core::cuda::CudaStream *>(
+          infini_train::core::GetDeviceGuardImpl(device.type())
+              ->GetStream(device))
+          ->cuda_stream();
+
+  core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
+      grad->Dtype(),
+      [=]<typename T>() {
+        UnscaleAndCheckInfKernel<T><<<num_blocks, kThreads, 0, cuda_stream>>>(
+            static_cast<T *>(grad->DataPtr()), num_elements, inv_scale,
+            static_cast<float *>(found_inf->DataPtr()));
+      },
+      "CUDA UnscaleAndCheckInf");
+}
 }  // namespace infini_train::kernels::cuda
 
 #define REGISTER_CUDA_ACCUMULATE_GRAD_KERNEL(kernel_name)               \
@@ -114,5 +217,7 @@ void AdamAccumulateGrad(const std::shared_ptr<Tensor> &grad,
 
 REGISTER_CUDA_ACCUMULATE_GRAD_KERNEL(AccumulateGrad)
 REGISTER_CUDA_ACCUMULATE_GRAD_KERNEL(AdamAccumulateGrad)
+REGISTER_CUDA_ACCUMULATE_GRAD_KERNEL(SgdAccumulateGrad)
+REGISTER_CUDA_ACCUMULATE_GRAD_KERNEL(UnscaleAndCheckInf)
 
 #undef REGISTER_CUDA_ACCUMULATE_GRAD_KERNEL
