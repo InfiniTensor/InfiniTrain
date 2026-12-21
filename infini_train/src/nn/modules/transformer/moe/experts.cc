@@ -3,6 +3,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "glog/logging.h"
@@ -47,7 +48,7 @@ std::vector<std::shared_ptr<Tensor>> SequentialMLP::Forward(
         (std::vector<int64_t>{permuted_input->Dims()[0]}));
   CHECK(permuted_probs->GetDevice() == permuted_input->GetDevice());
   const auto *tokens_per_expert_ptr =
-      static_cast<const int64_t *>(tokens_per_expert->DataPtr());
+      static_cast<const int64_t *>(std::as_const(*tokens_per_expert).DataPtr());
 
   std::vector<std::shared_ptr<Tensor>> expert_outputs;
   int64_t start = 0;

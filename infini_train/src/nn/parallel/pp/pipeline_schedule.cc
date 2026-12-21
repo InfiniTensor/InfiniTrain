@@ -307,8 +307,8 @@ float PipelineSchedule::StepMicroBatches(
         loss->Backward();
         // Defer the loss D2H copy until after backward; reading it earlier
         // would synchronize CUDA between forward and backward.
-        total_loss +=
-            static_cast<const float *>(loss->To(Device()).DataPtr())[0];
+        const Tensor loss_cpu = loss->To(Device());
+        total_loss += static_cast<const float *>(loss_cpu.DataPtr())[0];
       } else {
         auto out_tensor = activations[task.local_chunk_idx][mb][0];
 

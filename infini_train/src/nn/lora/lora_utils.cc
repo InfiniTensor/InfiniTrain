@@ -890,7 +890,7 @@ void SaveLoRAWeights(const std::shared_ptr<Module> &model,
 
     // Write tensor data (copy to CPU first if needed)
     int64_t num_elements = tensor->NumElements();
-    Tensor cpu_tensor = tensor->To(Device(Device::DeviceType::kCPU, 0));
+    const Tensor cpu_tensor = tensor->To(Device(Device::DeviceType::kCPU, 0));
     file.write(reinterpret_cast<const char *>(cpu_tensor.DataPtr()),
                num_elements * sizeof(float));
   }
@@ -947,8 +947,11 @@ void LoadLoRAWeights(std::shared_ptr<Module> model,
     // Read tensor data into a temporary CPU tensor
     auto cpu_tensor = std::make_shared<Tensor>(
         dims, DataType::kFLOAT32, Device(Device::DeviceType::kCPU, 0));
-    file.read(reinterpret_cast<char *>(cpu_tensor->DataPtr()),
-              num_elements * sizeof(float));
+    {
+      auto write = cpu_tensor->BeginWrite();
+      file.read(reinterpret_cast<char *>(write.MutableDataPtr()),
+                num_elements * sizeof(float));
+    }
 
     const auto resolved_name = ResolveLoRAStateDictKey(name, model_state_dict);
     LoadLoRATensorIntoModel(resolved_name, cpu_tensor, model_state_dict,

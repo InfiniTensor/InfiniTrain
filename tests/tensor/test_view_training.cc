@@ -11,11 +11,14 @@
 #include "gtest/gtest.h"
 
 #include "infini_train/include/autograd/function.h"
+#include "infini_train/include/autograd/function_hook.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/layout_dispatch.h"
+#include "infini_train/include/nn/functional.h"
 #include "infini_train/include/optimizer.h"
 #include "infini_train/include/tensor.h"
+#include "infini_train/include/utils/checkpoint.h"
 
 #include "tests/common/test_utils.h"
 
@@ -865,6 +868,348 @@ TEST_P(ViewTrainingTest, SavedOutputCastFromAndExternalWriterAreProtected) {
     p->Detach()->Fill(9.0f);
     y->Backward(Make({1, 2, 3, 4, 5, 6}, {2, 3}));
     ExpectDense(p->grad(), {2, 12, 30, 16, 40, 72});
+  }
+}
+
+TEST_P(ViewTrainingTest, ReviewMaskProtectsSavedValue) {
+  LayoutGuard guard({true, false, nullptr, true});
+  auto p = Make({1, 2, 3, 4}, {2, 2})->RequiresGrad();
+  auto mask = Make({1, 0, 0, 1}, {2, 2});
+  auto seed = Make({1, 2, 3, 4}, {2, 2});
+  auto y = p->MaskedFill(mask, 0);
+  mask->Detach()->Fill(0);
+  EXPECT_THROW(y->Backward(seed), std::logic_error);
+  EXPECT_FALSE(p->grad());
+
+  auto fresh = p->MaskedFill(mask, 0);
+  fresh->Backward(seed);
+  ExpectDense(p->grad(), {1, 2, 3, 4});
+}
+
+TEST_P(ViewTrainingTest, ReviewCheckpointProtectsSavedSlice) {
+  LayoutGuard guard({true, false, nullptr, true});
+  auto p = Make({1, 2, 3, 4}, {4})->RequiresGrad();
+  auto y = utils::checkpoint::Checkpoint(
+               [](const std::vector<Ptr> &in) {
+                 return std::vector<Ptr>{in[0]->Mul(in[0])};
+               },
+               {p->Slice(0, 1, 3)}, true)
+               .at(0);
+  p->Detach()->Fill(0);
+  EXPECT_THROW(y->Backward(Make({2, 3}, {2})), std::logic_error);
+  EXPECT_FALSE(p->grad());
+}
+
+TEST_P(ViewTrainingTest, ReviewCheckpointChecksSiblingGradAlias) {
+  LayoutGuard guard({true, false, nullptr, true});
+  auto p = Make({1, 2}, {2})->RequiresGrad();
+  auto q = Make({3, 4}, {2})->RequiresGrad();
+  auto w = Make({5, 7}, {2});
+  auto y = utils::checkpoint::Checkpoint(
+               [](const std::vector<Ptr> &in) {
+                 return std::vector<Ptr>{in[0]->Mul(in[1])};
+               },
+               {p, w}, true)
+               .at(0);
+  auto root = q->Add(y);
+  auto seed = Make({2, -3}, {2});
+  q->set_grad(w->Detach());
+  ASSERT_THROW(root->Backward(seed), std::logic_error);
+  EXPECT_FALSE(p->grad());
+  EXPECT_EQ(w->StorageVersion(), 0);
+  ExpectDense(w, {5, 7});
+  q->ZeroGrad();
+  root->Backward(seed);
+  ExpectDense(p->grad(), {10, -21});
+  ExpectDense(q->grad(), {2, -3});
+}
+
+TEST_P(ViewTrainingTest, ReviewRuntimeFailureLeavesGradientsUntouched) {
+  LayoutGuard guard({true, false, nullptr, true});
+  auto p = Make({1, 2, 3, 4}, {2, 2})->RequiresGrad();
+  auto q = Make({5, 6, 7, 8}, {2, 2})->RequiresGrad();
+  auto seed = Make({1, -2, 3, -4}, {2, 2});
+  auto dp = Make({4, 3, 2, 1}, {2, 2});
+  p->set_grad(dp);
+  auto root = p->Add(nn::function::Tril(q, 0)->Transpose(0, 1));
+  EXPECT_THROW(root->Backward(seed), std::logic_error);
+  EXPECT_EQ(p->grad(), dp);
+  EXPECT_EQ(dp->StorageVersion(), 0);
+  ExpectDense(dp, {4, 3, 2, 1});
+  EXPECT_FALSE(q->grad());
+}
+
+TEST_P(ViewTrainingTest, ReviewNestedFailureRestoresPendingContribution) {
+  LayoutGuard guard({true, false, nullptr, true});
+  auto p = Make({1, 2, 3, 4}, {2, 2})->RequiresGrad();
+  auto q = Make({5, 6, 7, 8}, {2, 2})->RequiresGrad();
+  auto seed = Make({1, -2, 3, -4}, {2, 2});
+  auto inner = p->Add(nn::function::Tril(q, 0)->Transpose(0, 1));
+  auto twice = p->Mul(2.0f);
+  auto hook = twice->grad_fn()->RegisterBackwardPreHook(
+      [&](autograd::Function *, const std::vector<Ptr> &) {
+        // The outer root already contributed one edge to p.
+        EXPECT_THROW(inner->Backward(seed), std::logic_error);
+        EXPECT_FALSE(p->grad());
+      });
+  p->Add(twice)->Backward(seed);
+  ExpectDense(p->grad(), {3, -6, 9, -12});
+  EXPECT_FALSE(q->grad());
+  ExpectDense(seed, {1, -2, 3, -4});
+}
+
+TEST_P(ViewTrainingTest, ReviewLeafRootRejectsGradAliasingSeed) {
+  LayoutGuard guard({true, false, nullptr, true});
+  auto p = Make({1, 2}, {2})->RequiresGrad();
+  auto seed = Make({3, 4}, {2});
+  p->set_grad(seed->Detach());
+  EXPECT_THROW(p->Backward(seed), std::logic_error);
+  EXPECT_EQ(seed->StorageVersion(), 0);
+  ExpectDense(seed, {3, 4});
+}
+
+TEST_P(ViewTrainingTest, ReviewReentrantLeafPublishesOnlyOnce) {
+  LayoutGuard guard({true, false, nullptr, true});
+  auto p = Make({1, 2}, {2})->RequiresGrad();
+  auto q = Make({3, 4}, {2})->RequiresGrad();
+  const auto y = utils::checkpoint::Checkpoint(
+                     [p](const std::vector<Ptr> &in) {
+                       return std::vector<Ptr>{p->Mul(in[0])};
+                     },
+                     {q}, true)
+                     .at(0);
+  auto seed = Make({2, -3}, {2});
+  p->Add(y)->Backward(seed);
+  ExpectDense(p->grad(), {8, -15});
+  ExpectDense(q->grad(), {2, -6});
+  ExpectDense(seed, {2, -3});
+}
+
+TEST_P(ViewTrainingTest, ReviewRuntimeMissingSlotRejectsBeforeLeafUpdates) {
+  LayoutGuard guard({true, false, nullptr, true});
+  for (int used : {0, 1}) {
+    auto p = Make({1, 2}, {2})->RequiresGrad();
+    auto q = Make({3, 4}, {2})->RequiresGrad();
+    auto outputs = std::make_shared<ScaledPairFunction>()->Apply({p});
+    auto y = utils::checkpoint::Checkpoint(
+                 [used](const std::vector<Ptr> &in) {
+                   return std::vector<Ptr>{in[used]->Mul(3.f)};
+                 },
+                 outputs, true)
+                 .at(0);
+    auto root = q->Add(y);
+    EXPECT_THROW(root->Backward(Make({2, -3}, {2})), std::logic_error);
+    EXPECT_FALSE(p->grad());
+    EXPECT_FALSE(q->grad());
+    q->Mul(2.f)->Backward(Make({1, -2}, {2}));
+    ExpectDense(q->grad(), {2, -4});
+  }
+}
+
+TEST_P(ViewTrainingTest, ReviewReentrantCapturedLeafWaitsForOuterGraph) {
+  LayoutGuard guard({true, false, nullptr, true});
+  auto p = Make({1, 2, 3, 4}, {2, 2})->RequiresGrad();
+  auto q = Make({5, 6, 7, 8}, {2, 2})->RequiresGrad();
+  auto r = Make({2, 3, 4, 5}, {2, 2})->RequiresGrad();
+  auto seed = Make({1, -2, 3, -4}, {2, 2});
+  auto branch = [&]() {
+    return utils::checkpoint::Checkpoint(
+               [p](const std::vector<Ptr> &in) {
+                 return std::vector<Ptr>{p->Mul(in[0])};
+               },
+               {q}, true)
+        .at(0);
+  };
+  auto root = branch()->Add(nn::function::Tril(r, 0)->Transpose(0, 1));
+  EXPECT_THROW(root->Backward(seed), std::logic_error);
+  EXPECT_FALSE(p->grad());
+  EXPECT_FALSE(q->grad());
+  EXPECT_FALSE(r->grad());
+  branch()->Add(branch())->Backward(seed);
+  ExpectDense(p->grad(), {10, -24, 42, -64});
+  ExpectDense(q->grad(), {2, -8, 18, -32});
+}
+
+TEST_P(ViewTrainingTest, ReviewCapturedGradientCannotOverwriteOuterSavedValue) {
+  LayoutGuard guard({true, false, nullptr, true});
+  for (bool first : {false, true}) {
+    auto p = Make({1, 2}, {2})->RequiresGrad();
+    auto q = Make({3, 4}, {2})->RequiresGrad();
+    auto r = Make({5, 6}, {2})->RequiresGrad();
+    auto w = Make({7, 8}, {2});
+    p->set_grad(w->Detach());
+    auto y = utils::checkpoint::Checkpoint(
+                 [p](const std::vector<Ptr> &in) {
+                   return std::vector<Ptr>{p->Mul(in[0])};
+                 },
+                 {q}, true)
+                 .at(0);
+    auto z = r->Mul(w);
+    auto root = first ? y->Add(z) : z->Add(y);
+    EXPECT_THROW(root->Backward(Make({2, -3}, {2})), std::logic_error);
+    EXPECT_EQ(w->StorageVersion(), 0);
+    ExpectDense(w, {7, 8});
+    EXPECT_FALSE(q->grad());
+    EXPECT_FALSE(r->grad());
+  }
+}
+
+TEST_P(ViewTrainingTest, StagingPreservesLeafCompletionOrder) {
+  class Record final : public autograd::PostAccumulateGradHook {
+   public:
+    Record(std::vector<int> &order, int id) : order_(order), id_(id) {}
+    void operator()(const Ptr &) override { order_.push_back(id_); }
+
+   private:
+    std::vector<int> &order_;
+    int id_;
+  };
+  LayoutGuard guard({true, false, nullptr, true});
+  std::vector<int> order;
+  auto p = Make({1, 2}, {2})->RequiresGrad();
+  auto q = Make({3, 4}, {2})->RequiresGrad();
+  p->RegisterPostAccumulateGradHook(std::make_shared<Record>(order, 1));
+  q->RegisterPostAccumulateGradHook(std::make_shared<Record>(order, 2));
+  auto seed = Make({2, -3}, {2});
+  p->Add(q)->Backward(seed);
+  EXPECT_EQ(order, (std::vector<int>{1, 2}));
+  order.clear();
+  // Direct leaves are ready before contributions via non-leaf edges.
+  p->Mul(2.f)->Add(q)->Backward(seed);
+  EXPECT_EQ(order, (std::vector<int>{2, 1}));
+  order.clear();
+  // The last contribution to p, not its first visit, makes p ready.
+  p->Add(p->Add(q))->Backward(seed);
+  EXPECT_EQ(order, (std::vector<int>{1, 2}));
+  ExpectDense(p->grad(), {10, -15});
+  ExpectDense(q->grad(), {6, -9});
+}
+
+TEST_P(ViewTrainingTest, ReviewMutablePreHookIsolatedFromSiblingAndSeed) {
+  class FillHook final : public autograd::PreAccumulateGradHook {
+   public:
+    void operator()(const std::shared_ptr<Tensor> &grad) override {
+      grad->Fill(9);
+    }
+  };
+  LayoutGuard guard({true, false, nullptr, true});
+  auto p = Make({1, 2}, {2})->RequiresGrad();
+  auto q = Make({3, 4}, {2})->RequiresGrad();
+  auto seed = Make({5, 6}, {2});
+  p->RegisterPreAccumulateGradHook(std::make_shared<FillHook>());
+  p->Add(q)->Backward(seed);
+  ExpectDense(p->grad(), {9, 9});
+  ExpectDense(q->grad(), {5, 6});
+  EXPECT_EQ(seed->StorageVersion(), 0);
+  ExpectDense(seed, {5, 6});
+}
+
+TEST_P(ViewTrainingTest, ReviewBypassPreHookIsolatedFromSiblingAndSeed) {
+  class BypassFillHook final : public autograd::PreAccumulateGradHook {
+   public:
+    bool TryBypassAccumulate(const std::shared_ptr<Tensor> &,
+                             const std::shared_ptr<Tensor> &grad, bool,
+                             float) override {
+      grad->Fill(9);
+      captured = grad;
+      return true;
+    }
+
+    void operator()(const std::shared_ptr<Tensor> &) override {
+      ADD_FAILURE() << "operator() must not run when bypassed";
+    }
+
+    Ptr captured;
+  };
+  LayoutGuard guard({true, false, nullptr, true});
+  auto p = Make({1, 2}, {2})->RequiresGrad();
+  auto q = Make({3, 4}, {2})->RequiresGrad();
+  auto seed = Make({5, 6}, {2});
+  auto hook = std::make_shared<BypassFillHook>();
+  p->RegisterPreAccumulateGradHook(hook);
+  p->Add(q)->Backward(seed);
+  EXPECT_FALSE(p->grad());
+  ExpectDense(hook->captured, {9, 9});
+  ExpectDense(q->grad(), {5, 6});
+  EXPECT_EQ(seed->StorageVersion(), 0);
+  ExpectDense(seed, {5, 6});
+}
+
+TEST_P(ViewTrainingTest, ReviewLeafRootRejectsBorrowedSeed) {
+  LayoutGuard guard({true, false, nullptr, true});
+  auto p = Make({1, 2}, {2})->RequiresGrad();
+  auto seed = Make({3, 4}, {2});
+  {
+    auto borrowed = seed->ReadLayout();
+    EXPECT_THROW(p->Backward(seed), std::logic_error);
+  }
+  EXPECT_FALSE(p->grad());
+  p->Backward(seed);
+  ExpectDense(p->grad(), {3, 4});
+}
+
+TEST_P(ViewTrainingTest, ReviewMaskSiblingAliasAndReleaseAfterBackward) {
+  LayoutGuard guard({true, false, nullptr, true});
+  {
+    auto p = Make({1, 2, 3, 4}, {2, 2})->RequiresGrad();
+    auto q = Make({5, 6, 7, 8}, {2, 2})->RequiresGrad();
+    auto mask = Make({1, 0, 0, 1}, {2, 2});
+    auto root = q->Add(p->MaskedFill(mask, 0));
+    auto seed = Make({2, 3, 4, 5}, {2, 2});
+    q->set_grad(mask->Detach());
+    ASSERT_THROW(root->Backward(seed), std::logic_error);
+    EXPECT_FALSE(p->grad());
+    EXPECT_EQ(mask->StorageVersion(), 0);
+    ExpectDense(mask, {1, 0, 0, 1});
+    q->ZeroGrad();
+    root->Backward(seed);
+    ExpectDense(p->grad(), {0, 3, 4, 0});
+    ExpectDense(q->grad(), {2, 3, 4, 5});
+  }
+  {
+    auto p = Make({1, 2, 3, 4}, {2, 2})->RequiresGrad();
+    auto mask = Make({1, 0, 0, 1}, {2, 2});
+    auto y = p->MaskedFill(mask, 0);
+    std::weak_ptr<Tensor> weak_mask = mask;
+    mask.reset();
+    ASSERT_FALSE(weak_mask.expired());
+    y->Backward(Make({2, 3, 4, 5}, {2, 2}));
+    ExpectDense(p->grad(), {0, 3, 4, 0});
+    EXPECT_TRUE(weak_mask.expired());
+  }
+}
+
+TEST_P(ViewTrainingTest, ReviewCheckpointUnusedInputPreservesSibling) {
+  for (bool shared_views : {false, true}) {
+    for (bool first : {false, true}) {
+      SCOPED_TRACE(shared_views ? (first ? "shared/first" : "shared/second")
+                                : (first ? "legacy/first" : "legacy/second"));
+      LayoutGuard guard({shared_views, false, nullptr, shared_views});
+      auto p = Make({1, 2}, {2})->RequiresGrad();
+      auto q = Make({3, 4}, {2})->RequiresGrad();
+      auto unused = Make({5, 6}, {2})->RequiresGrad();
+      auto branch = q->Mul(2.f);
+      auto dead_q = q->Mul(5.f);
+      auto dead_unused = unused->Mul(4.f);
+      auto second_graph = q->Mul(3.f);
+      auto y = utils::checkpoint::Checkpoint(
+                   [](const std::vector<Ptr> &in) {
+                     return std::vector<Ptr>{in[0]->Mul(3.f)};
+                   },
+                   {p, q, branch, dead_q, unused, dead_unused}, true)
+                   .at(0);
+      auto other = q->Add(branch);
+      auto root = first ? y->Add(other) : other->Add(y);
+      root->Backward(Make({2, -3}, {2}));
+      ExpectDense(p->grad(), {6, -9});
+      ExpectDense(q->grad(), {6, -9});
+      EXPECT_FALSE(unused->grad());
+
+      // A live sibling graph sharing q's accumulator must not see stale state.
+      q->ZeroGrad(true);
+      second_graph->Backward(Make({1, -2}, {2}));
+      ExpectDense(q->grad(), {3, -6});
+    }
   }
 }
 

@@ -25,9 +25,9 @@ using OptimizerCreatorNamed = std::function<std::shared_ptr<Optimizer>(
 class Optimizer {
  public:
   explicit Optimizer(const std::vector<std::shared_ptr<Tensor>> &params,
-                     float learning_rate);
+                     double learning_rate);
 
-  Optimizer(const NamedParameterList &named_params, float learning_rate);
+  Optimizer(const NamedParameterList &named_params, double learning_rate);
 
   virtual void ZeroGrad(bool set_to_none = true);
 
@@ -42,9 +42,9 @@ class Optimizer {
       const std::unordered_map<std::string, std::shared_ptr<Tensor>>
           &state_dict) {}
 
-  virtual void set_learning_rate(float lr);
+  virtual void set_learning_rate(double lr);
 
-  virtual float learning_rate() const;
+  virtual double learning_rate() const;
 
   float initial_learning_rate() const;
 
@@ -55,7 +55,7 @@ class Optimizer {
  protected:
   std::vector<std::shared_ptr<Tensor>> params_;
   std::vector<std::string> parameter_names_;
-  float learning_rate_ = 0.0f;
+  double learning_rate_ = 0.0;
   float initial_learning_rate_ = 0.0f;
   bool initial_lr_set_ = false;
 };
@@ -65,6 +65,7 @@ inline constexpr std::string_view kAdamOptimizerPrefix = "adam.";
 inline constexpr std::string_view kAdamFirstMomentPrefix = "adam.m.";
 inline constexpr std::string_view kAdamSecondMomentPrefix = "adam.v.";
 inline constexpr std::string_view kAdamStepKey = "adam.t";
+inline constexpr std::string_view kAdamParameterStepPrefix = "adam.t.";
 
 class SGD : public Optimizer {
  public:
@@ -80,10 +81,10 @@ class SGD : public Optimizer {
 class Adam : public Optimizer {
  public:
   Adam(const std::vector<std::shared_ptr<Tensor>> &params,
-       float learning_rate = 1e-3, float beta1 = 0.9, float beta2 = 0.999,
-       float eps = 1e-8);
-  Adam(const NamedParameterList &named_params, float learning_rate = 1e-3,
-       float beta1 = 0.9, float beta2 = 0.999, float eps = 1e-8);
+       double learning_rate = 1e-3, double beta1 = 0.9, double beta2 = 0.999,
+       double eps = 1e-8);
+  Adam(const NamedParameterList &named_params, double learning_rate = 1e-3,
+       double beta1 = 0.9, double beta2 = 0.999, double eps = 1e-8);
 
   void ZeroGrad(bool set_to_none = true) override;
   void Step() override;
@@ -94,21 +95,25 @@ class Adam : public Optimizer {
   void LoadStateDict(
       const std::unordered_map<std::string, std::shared_ptr<Tensor>>
           &state_dict) override;
-  static OptimizerCreator Create(float learning_rate = 1e-3, float beta1 = 0.9,
-                                 float beta2 = 0.999, float eps = 1e-8);
-  static OptimizerCreatorNamed CreateNamed(float learning_rate = 1e-3,
-                                           float beta1 = 0.9,
-                                           float beta2 = 0.999,
-                                           float eps = 1e-8);
+  static OptimizerCreator Create(double learning_rate = 1e-3,
+                                 double beta1 = 0.9, double beta2 = 0.999,
+                                 double eps = 1e-8);
+  static OptimizerCreatorNamed CreateNamed(double learning_rate = 1e-3,
+                                           double beta1 = 0.9,
+                                           double beta2 = 0.999,
+                                           double eps = 1e-8);
 
  private:
   void InitializeMoments();
   void CheckBindings() const;
 
+  // Keep the historical Step() call counter for checkpoint compatibility.
+  // Bias correction uses the number of defined gradients per parameter.
   int64_t t_;
-  const float beta1_;
-  const float beta2_;
-  const float eps_;
+  std::vector<int64_t> steps_;
+  const double beta1_;
+  const double beta2_;
+  const double eps_;
   std::vector<std::shared_ptr<Tensor>> m_;
   std::vector<std::shared_ptr<Tensor>> v_;
 };

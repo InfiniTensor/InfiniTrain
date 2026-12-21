@@ -53,6 +53,7 @@ class LayoutPlan {
   static void CheckGradientBindings(
       const std::vector<std::shared_ptr<Tensor>> &leaves,
       const std::vector<const Tensor *> &saved = {});
+  static void *CollectiveWritePtr(Tensor &tensor);
   void PlanLayout(std::initializer_list<LayoutOperand> operands,
                   const char *compact, const char *strided = nullptr,
                   bool allow_legacy = false,
@@ -88,6 +89,8 @@ void PlanAdamUpdate(LayoutPlan &plan, const Tensor &grad, const Tensor &param,
 void PlanGradientUpdate(LayoutPlan &plan,
                         const std::shared_ptr<Tensor> &gradient,
                         const std::shared_ptr<Tensor> &target);
+bool IsLegacyArgument(const Tensor *tensor);
 void AccumulateGradient(const std::shared_ptr<Tensor> &gradient, float rate,
                         const std::shared_ptr<Tensor> &target);
+void ScaleGradient(const std::shared_ptr<Tensor> &target, float scale);
 }  // namespace infini_train

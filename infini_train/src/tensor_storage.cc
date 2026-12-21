@@ -341,8 +341,8 @@ void Tensor::CheckViewLayout() const {
 
 void Tensor::CheckViewInput() const {
   CheckViewLayout();
-  if (Dtype() != DataType::kFLOAT32)
-    throw std::invalid_argument("shared view requires FP32");
+  if (!IsFloatingPointDType(Dtype()))
+    throw std::invalid_argument("shared view requires floating inputs");
 }
 
 void Tensor::CheckReshapeInput(size_t rank) const {
@@ -711,6 +711,20 @@ void *Tensor::DataPtr() {
   return data;
 }
 
+bool IsLegacyArgument(const Tensor *tensor) {
+  return tensor && legacy_argument == tensor;
+}
+
+void *LayoutPlan::CollectiveWritePtr(Tensor &tensor) {
+  auto *data = const_cast<void *>(std::as_const(tensor).DataPtr());
+  if (data && tensor.buffer_) {
+    if (tensor.buffer_->version_ == UINT64_MAX)
+      throw std::overflow_error("tensor version overflow");
+    ++tensor.buffer_->version_;
+  }
+  return data;
+}
+
 size_t Tensor::SizeInBytes() const {
   return kDataTypeToSize.at(dtype_) * num_elements_;
 }
@@ -841,13 +855,18 @@ void Tensor::Fill(Scalar value) {
 void PlanGradientUpdate(LayoutPlan &plan,
                         const std::shared_ptr<Tensor> &gradient,
                         const std::shared_ptr<Tensor> &target) {
-  plan.PlanLayout(
-      {{*gradient, LayoutRole::kRead}, {*target, LayoutRole::kReadWrite}},
-      "AccumulateGrad");
+  if (gradient) {
+    plan.PlanLayout(
+        {{*gradient, LayoutRole::kRead}, {*target, LayoutRole::kReadWrite}},
+        "AccumulateGrad");
+    if (gradient->Dims() != target->Dims() ||
+        gradient->Dtype() != target->Dtype())
+      plan.Reject("shape_or_dtype_mismatch");
+  } else {
+    // SGD still validates skipped parameters during batch preflight.
+    plan.PlanLayout({{*target, LayoutRole::kReadWrite}}, "AccumulateGrad");
+  }
   const auto device = target->GetDevice();
-  if (gradient->Dims() != target->Dims() ||
-      gradient->Dtype() != target->Dtype())
-    plan.Reject("shape_or_dtype_mismatch");
   if (device.IsPrivateUse1() || !IsFloatingPointDType(target->Dtype()))
     plan.Reject("unsupported_dtype");
   if (device.IsCUDA() && target->NumElements() > INT32_MAX)
@@ -858,7 +877,7 @@ void AccumulateGradient(const std::shared_ptr<Tensor> &gradient, float rate,
                         const std::shared_ptr<Tensor> &target) {
   LayoutPlan plan("AccumulateGrad", true);
   PlanGradientUpdate(plan, gradient, target);
-  if (!target->NumElements()) return;
+  if (!gradient || !target->NumElements()) return;
   const auto device = target->GetDevice();
   core::DeviceGuard guard(device);
   auto input = plan.PrepareRead(gradient, 0);
@@ -874,6 +893,19 @@ void AccumulateGradient(const std::shared_ptr<Tensor> &gradient, float rate,
                 const std::shared_ptr<Tensor> &>(input, rate, result);
   }
   plan.WriteBack(*target, *result, 1);
+}
+
+void ScaleGradient(const std::shared_ptr<Tensor> &target, float scale) {
+  if (!target || !target->NumElements() || scale == 1.f) return;
+  const auto device = target->GetDevice();
+  core::DeviceGuard guard(device);
+  auto kernel =
+      Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
+  auto write = target->BeginWrite();
+  LegacyArgument legacy(target.get());
+  write.MutableDataPtr();
+  kernel.Call<void, const std::shared_ptr<Tensor> &, float,
+              const std::shared_ptr<Tensor> &>(target, scale - 1.f, target);
 }
 
 void Tensor::CopyHostData(const void *data, bool initializing) {

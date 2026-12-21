@@ -30,7 +30,7 @@ std::vector<std::shared_ptr<Tensor>> Mean::Forward(
       input->NumElements() > INT32_MAX)
     plan.Reject("unsupported_reduction_shape");
   if ((input->GetDevice().IsCPU() || layout_options_.shared_views) &&
-      input->Dtype() != DataType::kFLOAT32)
+      !IsFloatingPointDType(input->Dtype()))
     plan.Reject("unsupported_dtype");
   auto dense = plan.PrepareRead(input, 0);
   LayoutRead read(*dense);
@@ -87,8 +87,9 @@ std::vector<std::shared_ptr<Tensor>> Sum::Forward(
     const auto rank = static_cast<int64_t>(input->Dims().size());
     if (!rank || (dim_ != -1 && dim_ != rank - 1) ||
         input->NumElements() > INT32_MAX ||
-        input->Dtype() != DataType::kFLOAT32)
-      throw std::invalid_argument("shared views require FP32 last-axis Sum");
+        !IsFloatingPointDType(input->Dtype()))
+      throw std::invalid_argument(
+          "shared views require floating last-axis Sum");
     if (!input->NumElements()) {
       auto dims = input->Dims();
       if (keep_dim_)

@@ -25,8 +25,10 @@ using TensorPtr = std::shared_ptr<Tensor>;
 using Shape = std::vector<int64_t>;
 using Gradients = std::pair<TensorPtr, TensorPtr>;
 
-void CheckOperand(LayoutPlan &plan, const Tensor &t) {
-  if (t.Dtype() != DataType::kFLOAT32) plan.Reject("unsupported_dtype");
+void CheckOperand(LayoutPlan &plan, const Tensor &t, bool allow_int64 = false) {
+  const bool valid_dtype = IsFloatingPointDType(t.Dtype()) ||
+                           (allow_int64 && t.Dtype() == DataType::kINT64);
+  if (!valid_dtype) plan.Reject("unsupported_dtype");
   if (!t.GetDevice().IsCPU() && !t.GetDevice().IsCUDA())
     plan.Reject("unsupported_device");
   if (t.GetDevice().IsCUDA() &&
@@ -34,9 +36,14 @@ void CheckOperand(LayoutPlan &plan, const Tensor &t) {
     plan.Reject("kernel_size_limit");
 }
 
+TensorPtr PromoteTo(const TensorPtr &t, DataType target) {
+  if (!t || t->Dtype() == target) return t;
+  return std::make_shared<Tensor>(t->To(target));
+}
+
 // Plan reads at the autograd boundary. The same registered kernel handles
 // compact and strided inputs. Legacy mode packs only the actual reads.
-template <class... Args>
+template <bool kAllowInt64 = false, class... Args>
 TensorPtr RunPointwise(const char *op, const char *key, bool backward,
                        const TensorPtr &first, const TensorPtr &second,
                        Args... args) {
@@ -60,12 +67,16 @@ TensorPtr RunPointwise(const char *op, const char *key, bool backward,
   if (second) {
     plan.PlanLayout({{*first, LayoutRole::kRead}, {*second, LayoutRole::kRead}},
                     key, key, !reason, reason);
-    CheckOperand(plan, *second);
+    CheckOperand(plan, *second, kAllowInt64);
+    if (first->Dtype() != second->Dtype() &&
+        (!IsFloatingPointDType(first->Dtype()) ||
+         !IsFloatingPointDType(second->Dtype())))
+      plan.Reject("unsupported_dtype");
     if (backward && !same) plan.Reject("gradient_shape_mismatch");
   } else {
     plan.PlanLayout({{*first, LayoutRole::kRead}}, key, key, !reason, reason);
   }
-  CheckOperand(plan, *first);
+  CheckOperand(plan, *first, kAllowInt64);
   if (!same) {
     Shape shape;
     try {
@@ -83,6 +94,11 @@ TensorPtr RunPointwise(const char *op, const char *key, bool backward,
   }
   auto x = plan.PrepareRead(first, 0);
   auto y = second ? plan.PrepareRead(second, 1) : nullptr;
+  if (y && x->Dtype() != y->Dtype()) {
+    const auto promoted = PromoteDataTypes(x->Dtype(), y->Dtype());
+    x = PromoteTo(x, promoted);
+    y = PromoteTo(y, promoted);
+  }
   LayoutRead left(*x);
   std::optional<LayoutRead> right;
   if (y) right.emplace(*y);
@@ -134,13 +150,28 @@ std::vector<TensorPtr> RunBinaryBackward(const char *op, const char *key,
   auto x = a ? plan.PrepareRead(a, 0) : nullptr;
   auto y = b ? plan.PrepareRead(b, 1) : nullptr;
   auto dy = plan.PrepareRead(seed, a ? 2 : 0);
-  std::optional<LayoutRead> left, right;
-  if (a) {
-    left.emplace(*x);
-    right.emplace(*y);
+  if (x) {
+    const auto promoted =
+        PromoteDataTypes(PromoteDataTypes(x->Dtype(), y->Dtype()), dy->Dtype());
+    x = PromoteTo(x, promoted);
+    y = PromoteTo(y, promoted);
+    dy = PromoteTo(dy, promoted);
   }
-  LayoutRead upstream(*dy);
-  auto [da, db] = call(dy, x, y);
+  Gradients grads;
+  {
+    std::optional<LayoutRead> left, right;
+    if (x) {
+      left.emplace(*x);
+      right.emplace(*y);
+    }
+    LayoutRead upstream(*dy);
+    grads = call(dy, x, y);
+  }
+  auto &[da, db] = grads;
+  if (a) {
+    da = PromoteTo(da, a->Dtype());
+    db = PromoteTo(db, b->Dtype());
+  }
   // Equal-shape Add may pass its read-only seed down both edges.
   if (da.get() != dy.get()) plan.Output(*da);
   if (db.get() != dy.get()) plan.Output(*db);
@@ -409,7 +440,8 @@ std::vector<std::shared_ptr<Tensor>> Equals::Forward(
   const auto &input = input_tensors[0];
   const auto &other = input_tensors[1];
 
-  auto result = RunPointwise("Equals", "EqualsForward", false, input, other);
+  auto result =
+      RunPointwise<true>("Equals", "EqualsForward", false, input, other);
   ctx_.MarkNonDifferentiable({result});
   return {result};
 }
@@ -425,8 +457,8 @@ std::vector<std::shared_ptr<Tensor>> EqualsScalar::Forward(
   CHECK_EQ(input_tensors.size(), 1);
   const auto &input = input_tensors[0];
 
-  auto result = RunPointwise("EqualsScalar", "EqualsScalarForward", false,
-                             input, nullptr, scalar_);
+  auto result = RunPointwise<true>("EqualsScalar", "EqualsScalarForward", false,
+                                   input, nullptr, scalar_);
   ctx_.MarkNonDifferentiable({result});
   return {result};
 }
@@ -443,7 +475,7 @@ std::vector<std::shared_ptr<Tensor>> Lt::Forward(
   const auto &a = input_tensors[0];
   const auto &b = input_tensors[1];
 
-  auto result = RunPointwise("Lt", "LtForward", false, a, b);
+  auto result = RunPointwise<true>("Lt", "LtForward", false, a, b);
   ctx_.MarkNonDifferentiable({result});
   return {result};
 }
@@ -459,8 +491,8 @@ std::vector<std::shared_ptr<Tensor>> LtScalar::Forward(
   CHECK_EQ(input_tensors.size(), 1);
   const auto &input = input_tensors[0];
 
-  auto result = RunPointwise("LtScalar", "LtScalarForward", false, input,
-                             nullptr, scalar_);
+  auto result = RunPointwise<true>("LtScalar", "LtScalarForward", false, input,
+                                   nullptr, scalar_);
   ctx_.MarkNonDifferentiable({result});
   return {result};
 }
@@ -477,7 +509,7 @@ std::vector<std::shared_ptr<Tensor>> Le::Forward(
   const auto &a = input_tensors[0];
   const auto &b = input_tensors[1];
 
-  auto result = RunPointwise("Le", "LeForward", false, a, b);
+  auto result = RunPointwise<true>("Le", "LeForward", false, a, b);
   ctx_.MarkNonDifferentiable({result});
   return {result};
 }
@@ -493,8 +525,8 @@ std::vector<std::shared_ptr<Tensor>> LeScalar::Forward(
   CHECK_EQ(input_tensors.size(), 1);
   const auto &input = input_tensors[0];
 
-  auto result = RunPointwise("LeScalar", "LeScalarForward", false, input,
-                             nullptr, scalar_);
+  auto result = RunPointwise<true>("LeScalar", "LeScalarForward", false, input,
+                                   nullptr, scalar_);
   ctx_.MarkNonDifferentiable({result});
   return {result};
 }
@@ -511,7 +543,7 @@ std::vector<std::shared_ptr<Tensor>> Gt::Forward(
   const auto &a = input_tensors[0];
   const auto &b = input_tensors[1];
 
-  auto result = RunPointwise("Gt", "GtForward", false, a, b);
+  auto result = RunPointwise<true>("Gt", "GtForward", false, a, b);
   ctx_.MarkNonDifferentiable({result});
   return {result};
 }
@@ -527,8 +559,8 @@ std::vector<std::shared_ptr<Tensor>> GtScalar::Forward(
   CHECK_EQ(input_tensors.size(), 1);
   const auto &input = input_tensors[0];
 
-  auto result = RunPointwise("GtScalar", "GtScalarForward", false, input,
-                             nullptr, scalar_);
+  auto result = RunPointwise<true>("GtScalar", "GtScalarForward", false, input,
+                                   nullptr, scalar_);
   ctx_.MarkNonDifferentiable({result});
   return {result};
 }
@@ -545,7 +577,7 @@ std::vector<std::shared_ptr<Tensor>> Ge::Forward(
   const auto &a = input_tensors[0];
   const auto &b = input_tensors[1];
 
-  auto result = RunPointwise("Ge", "GeForward", false, a, b);
+  auto result = RunPointwise<true>("Ge", "GeForward", false, a, b);
   ctx_.MarkNonDifferentiable({result});
   return {result};
 }
@@ -561,8 +593,8 @@ std::vector<std::shared_ptr<Tensor>> GeScalar::Forward(
   CHECK_EQ(input_tensors.size(), 1);
   const auto &input = input_tensors[0];
 
-  auto result = RunPointwise("GeScalar", "GeScalarForward", false, input,
-                             nullptr, scalar_);
+  auto result = RunPointwise<true>("GeScalar", "GeScalarForward", false, input,
+                                   nullptr, scalar_);
   ctx_.MarkNonDifferentiable({result});
   return {result};
 }
@@ -579,7 +611,7 @@ std::vector<std::shared_ptr<Tensor>> Or::Forward(
   const auto &a = input_tensors[0];
   const auto &b = input_tensors[1];
 
-  auto result = RunPointwise("Or", "OrForward", false, a, b);
+  auto result = RunPointwise<true>("Or", "OrForward", false, a, b);
   ctx_.MarkNonDifferentiable({result});
   return {result};
 }
@@ -596,7 +628,7 @@ std::vector<std::shared_ptr<Tensor>> And::Forward(
   const auto &a = input_tensors[0];
   const auto &b = input_tensors[1];
 
-  auto result = RunPointwise("And", "AndForward", false, a, b);
+  auto result = RunPointwise<true>("And", "AndForward", false, a, b);
   ctx_.MarkNonDifferentiable({result});
   return {result};
 }
@@ -635,8 +667,12 @@ std::vector<std::shared_ptr<Tensor>> AddScalar::Forward(
   CHECK_EQ(input_tensors.size(), 1);
   const auto &input = input_tensors[0];
 
-  return {RunPointwise("AddScalar", "AddScalarForward", false, input, nullptr,
-                       scalar_)};
+  auto result = RunPointwise<true>("AddScalar", "AddScalarForward", false,
+                                   input, nullptr, scalar_);
+  if (!IsFloatingPointDType(input->Dtype())) {
+    ctx_.MarkNonDifferentiable({result});
+  }
+  return {result};
 }
 
 std::vector<std::shared_ptr<Tensor>> AddScalar::Backward(

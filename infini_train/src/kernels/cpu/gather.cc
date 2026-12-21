@@ -12,6 +12,8 @@
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
 
+#include "infini_train/src/kernels/output.h"
+
 namespace infini_train::kernels::cpu {
 std::shared_ptr<Tensor> GatherForward(const std::shared_ptr<Tensor> &input,
                                       const std::shared_ptr<Tensor> &index,
@@ -61,9 +63,12 @@ std::shared_ptr<Tensor> GatherForward(const std::shared_ptr<Tensor> &input,
     total *= v;
   }
 
+  const auto index_read = ReadDense(index.get());
+  const auto input_read = ReadDense(input.get());
+
   std::vector<int64_t> norm_index(total);
   {
-    const int64_t *idx_ptr = static_cast<const int64_t *>(index->DataPtr());
+    const int64_t *idx_ptr = static_cast<const int64_t *>(index_read.data);
     for (int64_t i = 0; i < total; ++i) {
       int64_t v = idx_ptr[i];
       // Normalize like PyTorch: allow negative, clamp to [0, dim_size_gather-1]
@@ -81,38 +86,40 @@ std::shared_ptr<Tensor> GatherForward(const std::shared_ptr<Tensor> &input,
   std::vector<int64_t> dst_index(idx_dims.size(), 0);
   std::vector<int64_t> src_index(in_dims.size(), 0);
 
-  const float *in_ptr = static_cast<const float *>(input->DataPtr());
-  float *out_ptr = static_cast<float *>(out->DataPtr());
+  const float *in_ptr = static_cast<const float *>(input_read.data);
+  WriteOutput(*out, [&](void *ptr) {
+    float *out_ptr = static_cast<float *>(ptr);
 
-  std::function<void(int)> recurse = [&](int d) {
-    if (d == (int)in_dims.size()) {
-      int64_t dst_offset = 0;
-      for (int i = (int)idx_dims.size() - 1; i >= 0; --i) {
-        dst_offset += dst_index[i] * out_strides[i];
+    std::function<void(int)> recurse = [&](int d) {
+      if (d == (int)in_dims.size()) {
+        int64_t dst_offset = 0;
+        for (int i = (int)idx_dims.size() - 1; i >= 0; --i) {
+          dst_offset += dst_index[i] * out_strides[i];
+        }
+
+        int64_t gather_j = norm_index[dst_offset];
+        for (int i = 0; i < (int)in_dims.size(); ++i) {
+          src_index[i] = (i == dim) ? gather_j : dst_index[i];
+        }
+
+        int64_t src_offset = 0;
+        for (int i = (int)in_dims.size() - 1; i >= 0; --i) {
+          src_offset += src_index[i] * in_strides[i];
+        }
+
+        out_ptr[dst_offset] = in_ptr[src_offset];
+        return;
       }
 
-      int64_t gather_j = norm_index[dst_offset];
-      for (int i = 0; i < (int)in_dims.size(); ++i) {
-        src_index[i] = (i == dim) ? gather_j : dst_index[i];
+      int64_t limit = idx_dims[d];
+      for (int64_t i = 0; i < limit; ++i) {
+        dst_index[d] = i;
+        recurse(d + 1);
       }
+    };
 
-      int64_t src_offset = 0;
-      for (int i = (int)in_dims.size() - 1; i >= 0; --i) {
-        src_offset += src_index[i] * in_strides[i];
-      }
-
-      out_ptr[dst_offset] = in_ptr[src_offset];
-      return;
-    }
-
-    int64_t limit = idx_dims[d];
-    for (int64_t i = 0; i < limit; ++i) {
-      dst_index[d] = i;
-      recurse(d + 1);
-    }
-  };
-
-  recurse(0);
+    recurse(0);
+  });
   return out;
 }
 
@@ -166,9 +173,12 @@ std::shared_ptr<Tensor> GatherBackward(
     total *= v;
   }
 
+  const auto index_read = ReadDense(index.get());
+  const auto grad_output_read = ReadDense(grad_output.get());
+
   std::vector<int64_t> norm_index(total);
   {
-    const int64_t *idx_ptr = static_cast<const int64_t *>(index->DataPtr());
+    const int64_t *idx_ptr = static_cast<const int64_t *>(index_read.data);
     for (int64_t i = 0; i < total; ++i) {
       int64_t v = idx_ptr[i];
       // Normalize like PyTorch: allow negative, clamp to [0, dim_size_gather-1]
@@ -186,35 +196,37 @@ std::shared_ptr<Tensor> GatherBackward(
   std::vector<int64_t> dst_index(idx_dims.size(), 0);
   std::vector<int64_t> src_index(in_dims.size(), 0);
 
-  const float *go_ptr = static_cast<const float *>(grad_output->DataPtr());
-  float *gi_ptr = static_cast<float *>(grad_input->DataPtr());
+  const float *go_ptr = static_cast<const float *>(grad_output_read.data);
+  WriteOutput(*grad_input, [&](void *ptr) {
+    float *gi_ptr = static_cast<float *>(ptr);
 
-  std::function<void(int)> recurse = [&](int d) {
-    if (d == (int)in_dims.size()) {
-      int64_t dst_offset = 0;
-      for (int i = (int)idx_dims.size() - 1; i >= 0; --i) {
-        dst_offset += dst_index[i] * out_strides[i];
+    std::function<void(int)> recurse = [&](int d) {
+      if (d == (int)in_dims.size()) {
+        int64_t dst_offset = 0;
+        for (int i = (int)idx_dims.size() - 1; i >= 0; --i) {
+          dst_offset += dst_index[i] * out_strides[i];
+        }
+        int64_t gather_j = norm_index[dst_offset];
+        for (int i = 0; i < (int)in_dims.size(); ++i) {
+          src_index[i] = (i == dim) ? gather_j : dst_index[i];
+        }
+        int64_t src_offset = 0;
+        for (int i = (int)in_dims.size() - 1; i >= 0; --i) {
+          src_offset += src_index[i] * in_strides[i];
+        }
+        gi_ptr[src_offset] += go_ptr[dst_offset];
+        return;
       }
-      int64_t gather_j = norm_index[dst_offset];
-      for (int i = 0; i < (int)in_dims.size(); ++i) {
-        src_index[i] = (i == dim) ? gather_j : dst_index[i];
-      }
-      int64_t src_offset = 0;
-      for (int i = (int)in_dims.size() - 1; i >= 0; --i) {
-        src_offset += src_index[i] * in_strides[i];
-      }
-      gi_ptr[src_offset] += go_ptr[dst_offset];
-      return;
-    }
 
-    int64_t limit = idx_dims[d];
-    for (int64_t i = 0; i < limit; ++i) {
-      dst_index[d] = i;
-      recurse(d + 1);
-    }
-  };
+      int64_t limit = idx_dims[d];
+      for (int64_t i = 0; i < limit; ++i) {
+        dst_index[d] = i;
+        recurse(d + 1);
+      }
+    };
 
-  recurse(0);
+    recurse(0);
+  });
   return grad_input;
 }
 

@@ -244,7 +244,9 @@ void LayoutPlan::PlanLayout(std::initializer_list<LayoutOperand> operands,
     if (role != LayoutRole::kRead) {
       for (const auto &other : operands) {
         if (&other == &operand) continue;
-        if (t.SharesStorageWith(other.tensor)) Reject("aliased_update");
+        if (t.NumElements() && other.tensor.NumElements() &&
+            t.SharesStorageWith(other.tensor))
+          Reject("aliased_update");
       }
     }
     linear &= t.IsContiguous();
@@ -284,8 +286,9 @@ void LayoutPlan::PlanLayout(std::initializer_list<LayoutOperand> operands,
   }
 }
 
-void PlanAdamTarget(LayoutPlan &plan, const Tensor &param, const Tensor &m,
-                    const Tensor &v) {
+namespace {
+void CheckAdamTarget(LayoutPlan &plan, const Tensor &param, const Tensor &m,
+                     const Tensor &v) {
   if (param.GetDevice().IsCUDA() && param.NumElements() > INT32_MAX)
     plan.Reject("kernel_size_limit");
   if (!param.IsContiguous() || !m.IsContiguous() || !v.IsContiguous())
@@ -301,6 +304,17 @@ void PlanAdamTarget(LayoutPlan &plan, const Tensor &param, const Tensor &m,
     plan.Reject("unsupported_dtype");
 }
 
+}  // namespace
+
+void PlanAdamTarget(LayoutPlan &plan, const Tensor &param, const Tensor &m,
+                    const Tensor &v) {
+  plan.PlanLayout({{param, LayoutRole::kReadWrite},
+                   {m, LayoutRole::kReadWrite},
+                   {v, LayoutRole::kReadWrite}},
+                  "AdamAccumulateGrad");
+  CheckAdamTarget(plan, param, m, v);
+}
+
 void PlanAdamUpdate(LayoutPlan &plan, const Tensor &grad, const Tensor &param,
                     const Tensor &m, const Tensor &v) {
   plan.PlanLayout({{grad, LayoutRole::kRead},
@@ -308,7 +322,7 @@ void PlanAdamUpdate(LayoutPlan &plan, const Tensor &grad, const Tensor &param,
                    {m, LayoutRole::kReadWrite},
                    {v, LayoutRole::kReadWrite}},
                   "AdamAccumulateGrad");
-  PlanAdamTarget(plan, param, m, v);
+  CheckAdamTarget(plan, param, m, v);
   if (grad.Dims() != param.Dims() || grad.Dtype() != param.Dtype())
     plan.Reject("shape_or_dtype_mismatch");
 }

@@ -9,8 +9,9 @@
 #include "infini_train/include/device.h"
 
 namespace infini_train {
+enum class DataType : int8_t;
 class Tensor;
-}
+}  // namespace infini_train
 
 namespace infini_train::autograd {
 class Tril : public Function {
@@ -82,6 +83,9 @@ class Mask : public Function {
       : Function(kType), mask_(mask), value_(value) {}
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
+  void SetupContext(
+      const std::vector<std::shared_ptr<Tensor>> &input_tensors,
+      const std::vector<std::shared_ptr<Tensor>> &output_tensors) override;
   std::vector<std::shared_ptr<Tensor>> Backward(
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
@@ -137,6 +141,7 @@ class Split : public Function {
   const int64_t dim_;
   std::vector<int64_t> lengths_;
   int axis_ = 0;
+  DataType dtype_{};
   Device device_;
   std::vector<int64_t> input_dims_;
 };
@@ -145,7 +150,8 @@ class Stack : public Function {
  public:
   static constexpr char kType[] = "StackFunction";
 
-  Stack(int64_t dim) : Function(kType), dim_(dim) {}
+  Stack(int64_t dim)
+      : Function(kType, StrideSupport::kSharedBackward), dim_(dim) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
@@ -164,7 +170,8 @@ class Concat : public Function {
  public:
   static constexpr char kType[] = "ConcatFunction";
 
-  Concat(int64_t dim) : Function(kType), dim_(dim) {}
+  Concat(int64_t dim)
+      : Function(kType, StrideSupport::kSharedBackward), dim_(dim) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;

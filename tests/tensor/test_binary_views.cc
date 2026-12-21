@@ -221,11 +221,23 @@ TEST_P(BinaryViewsTest, RejectUnsupportedInputsBeforeAccess) {
   auto bf16 =
       std::make_shared<Tensor>(Shape{6}, DataType::kBFLOAT16, GetDevice());
   if (!IsAccelerator()) EXPECT_THROW(x->Add(bf16), std::invalid_argument);
-  auto log = std::make_shared<Feedback>(4);
+  auto int32 =
+      std::make_shared<Tensor>(Shape{6}, DataType::kINT32, GetDevice());
+  auto boolean =
+      std::make_shared<Tensor>(Shape{6}, DataType::kBOOL, GetDevice());
+  auto int64 =
+      std::make_shared<Tensor>(Shape{6}, DataType::kINT64, GetDevice());
+  auto log = std::make_shared<Feedback>(8);
   LayoutGuard guard({true, false, log, true});
-  EXPECT_THROW(x->Add(bf16), std::logic_error);
-  ASSERT_EQ(log->records.size(), 1);
+  EXPECT_THROW(x->Add(int32), std::logic_error);
   EXPECT_EQ(log->records.back().reason, "unsupported_dtype");
+  EXPECT_THROW(x->Add(boolean), std::logic_error);
+  EXPECT_EQ(log->records.back().reason, "unsupported_dtype");
+  EXPECT_THROW(x->Add(int64), std::logic_error);
+  EXPECT_EQ(log->records.back().reason, "unsupported_dtype");
+  EXPECT_THROW(x->Equals(int64), std::logic_error);
+  EXPECT_EQ(log->records.back().reason, "unsupported_dtype");
+  ASSERT_EQ(log->records.size(), 4);
   if (IsAccelerator()) {
     auto column = Make({65536, 1}, Values(65536, 1));
     EXPECT_THROW(column->Add(column->Transpose(0, 1)), std::logic_error);

@@ -195,9 +195,9 @@ TEST_P(ExpandTest, RejectsBadShapeOrPolicy) {
   EXPECT_THROW(x->Expand({-2, -1}), std::invalid_argument);
   EXPECT_THROW(x->Expand({2, 3}), std::invalid_argument);
   EXPECT_THROW(x->Expand({INT64_MAX, -1}), std::overflow_error);
-  auto half =
-      std::make_shared<Tensor>(Shape{1}, DataType::kBFLOAT16, GetDevice());
-  EXPECT_THROW(half->Expand({2}), std::invalid_argument);
+  auto integer =
+      std::make_shared<Tensor>(Shape{1}, DataType::kINT64, GetDevice());
+  EXPECT_THROW(integer->Expand({2}), std::invalid_argument);
   if (IsAccelerator())
     EXPECT_THROW(x->Expand(Shape(9, 2)), std::invalid_argument);
   EXPECT_EQ(CurrentLayoutCounts().copies, before.copies);

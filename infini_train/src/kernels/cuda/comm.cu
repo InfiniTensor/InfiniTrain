@@ -9,6 +9,8 @@
 #include "infini_train/include/nn/functional.h"
 #include "infini_train/include/tensor.h"
 
+#include "infini_train/src/layout_dispatch.h"
+
 namespace infini_train::kernels::cuda::comm {
 
 std::vector<std::shared_ptr<Tensor>> Broadcast(
@@ -40,16 +42,10 @@ std::vector<std::shared_ptr<Tensor>> ReduceAddCoalesced(
           std::make_shared<Tensor>(grads[i][j]->To(destination)));
     }
   }
-  // NOTE(zbl): To ensure Profiler works correctly, there should not be any
-  // other kernel calls
-  //            between GetKernel and kernel.Call, otherwise ProfileContext
-  //            would be tainted
-  auto kernel =
-      Dispatcher::Instance().GetKernel({destination.type(), "AccumulateGrad"});
   for (int i = 0; i < grads.size(); ++i) {
     for (int j = 0; j < grads[i].size(); ++j) {
-      kernel.Call<void>(to_destination_grads[i][j], static_cast<float>(1.0),
-                        outputs[j]);
+      AccumulateGradient(to_destination_grads[i][j], static_cast<float>(1.0),
+                         outputs[j]);
     }
   }
   return outputs;

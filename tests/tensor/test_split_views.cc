@@ -254,14 +254,14 @@ TEST_P(SplitViewsTest, RejectUnrepresentableOutputCountBeforeAllocation) {
 
 TEST_P(SplitViewsTest, RejectUnsupportedSharedLayouts) {
   LayoutGuard guard({true, false, nullptr, true});
-  auto half =
-      std::make_shared<Tensor>(Shape{2}, DataType::kBFLOAT16, GetDevice());
-  EXPECT_THROW(half->Split(1), std::invalid_argument);
-  EXPECT_THROW(half->Chunk(2), std::invalid_argument);
-  EXPECT_THROW(half->Split({1, 1}), std::invalid_argument);
-  auto empty_half =
-      std::make_shared<Tensor>(Shape{0}, DataType::kBFLOAT16, GetDevice());
-  EXPECT_THROW(empty_half->Split({}), std::invalid_argument);
+  auto integer =
+      std::make_shared<Tensor>(Shape{2}, DataType::kINT64, GetDevice());
+  EXPECT_THROW(integer->Split(1), std::invalid_argument);
+  EXPECT_THROW(integer->Chunk(2), std::invalid_argument);
+  EXPECT_THROW(integer->Split({1, 1}), std::invalid_argument);
+  auto empty_integer =
+      std::make_shared<Tensor>(Shape{0}, DataType::kINT64, GetDevice());
+  EXPECT_THROW(empty_integer->Split({}), std::invalid_argument);
   if (IsAccelerator()) {
     auto wide = Range(Shape(9, 1));
     EXPECT_THROW(wide->Split(1), std::invalid_argument);

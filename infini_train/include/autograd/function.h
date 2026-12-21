@@ -101,7 +101,12 @@ class Function : public std::enable_shared_from_this<Function> {
   static constexpr char kUndefinedType[] = "Undefined";
 
   Function();
-  enum class StrideSupport { kDenseOnly, kSharedViews, kAlways };
+  enum class StrideSupport {
+    kDenseOnly,
+    kSharedViews,
+    kSharedBackward,
+    kAlways
+  };
   explicit Function(const std::string &type,
                     StrideSupport strides = StrideSupport::kDenseOnly);
 
@@ -133,6 +138,11 @@ class Function : public std::enable_shared_from_this<Function> {
   const std::string &type() const;
 
  protected:
+  // Recomputed input gradients are needed immediately by Checkpoint.
+  // Captured parameter gradients belong to the surrounding traversal.
+  void BackwardRecomputed(const std::shared_ptr<Tensor> &output,
+                          const std::shared_ptr<Tensor> &seed,
+                          const std::vector<std::shared_ptr<Tensor>> &inputs);
   FunctionCtx ctx_;
   LayoutOptions layout_options_ = CurrentLayoutOptions();
 
@@ -152,6 +162,9 @@ class Function : public std::enable_shared_from_this<Function> {
   std::vector<FunctionPostHook> forward_post_hooks_;
   std::vector<FunctionPreHook> backward_pre_hooks_;
   std::vector<FunctionPostHook> backward_post_hooks_;
+  void ExecuteBackward();
+  void SkipBackward();
+  void PropagateNullEdge();
   void CheckLayout(const Tensor &input, bool backward) const;
   StrideSupport strides_ = StrideSupport::kDenseOnly;
   bool precision_check_registered_ = false;

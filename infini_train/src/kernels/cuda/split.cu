@@ -9,6 +9,8 @@
 
 #include "infini_train/src/core/runtime/cuda/cuda_dispatch.h"
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
+#include "infini_train/src/kernels/cuda/dense_pointers.cuh"
+#include "infini_train/src/kernels/output.h"
 
 namespace infini_train::kernels::cuda {
 template <typename T>
@@ -70,10 +72,16 @@ std::vector<std::shared_ptr<Tensor>> SplitForward(
 
     core::cuda::DispatchCudaFunc<INFINI_ALL_NUMERIC_TYPES>(
         dtype,
-        [=]<typename T>() {
-          SplitForwardKernel<<<num_blocks, threads_per_block, 0, cuda_stream>>>(
-              static_cast<const T *>(input->DataPtr()),
-              static_cast<T *>(output->DataPtr()), N, H_in, H_out, W, start);
+        [&]<typename T>() {
+          const auto input_read = ReadDense(input.get());
+          WriteOutput(*output, [&](void *ptr) {
+            if (num_blocks > 0) {
+              SplitForwardKernel<<<num_blocks, threads_per_block, 0,
+                                   cuda_stream>>>(
+                  static_cast<const T *>(input_read.data),
+                  static_cast<T *>(ptr), N, H_in, H_out, W, start);
+            }
+          });
         },
         "CUDA SplitForward");
 
@@ -143,24 +151,21 @@ std::shared_ptr<Tensor> LaunchSplitBackward(
                            infini_train::core::GetDeviceGuardImpl(device.type())
                                ->GetStream(device))
                            ->cuda_stream();
-  // init the array of grad_output ptrs
-  std::vector<const T *> host_grad_output_ptrs;
-  for (const auto &grad_output : grad_outputs) {
-    host_grad_output_ptrs.push_back(
-        static_cast<const T *>(grad_output->DataPtr()));
+  int64_t total_elements = N * H_in * W;
+  if (total_elements == 0) {
+    return grad_input;
   }
 
-  void *device_ptr;
-  const T **device_grad_output_ptrs;
-  int64_t *device_H_outs;
-  cudaMallocAsync(&device_ptr, (sizeof(T *) + sizeof(int64_t)) * num_splits,
-                  stream);
-  device_grad_output_ptrs = (const T **)(device_ptr);
-  device_H_outs =
-      reinterpret_cast<int64_t *>(device_grad_output_ptrs + num_splits);
+  auto read = ReadInputs<T>(grad_outputs);
 
-  cudaMemcpyAsync(device_grad_output_ptrs, host_grad_output_ptrs.data(),
-                  sizeof(T *) * num_splits, cudaMemcpyHostToDevice, stream);
+  AsyncDeviceBuffer<const T *> device_grad_output_ptrs(
+      static_cast<size_t>(num_splits), stream);
+  AsyncDeviceBuffer<int64_t> device_H_outs(static_cast<size_t>(num_splits),
+                                           stream);
+
+  CUDA_CHECK(cudaMemcpyAsync(device_grad_output_ptrs.data, read.pointers.data(),
+                             sizeof(T *) * num_splits, cudaMemcpyHostToDevice,
+                             stream));
 
   // init H_out for each split
   std::vector<int64_t> H_outs(num_splits);
@@ -168,18 +173,18 @@ std::shared_ptr<Tensor> LaunchSplitBackward(
     H_outs[i] = std::min(split_size, H_in - i * split_size);
   }
 
-  cudaMemcpyAsync(device_H_outs, H_outs.data(), sizeof(int64_t) * num_splits,
-                  cudaMemcpyHostToDevice, stream);
+  CUDA_CHECK(cudaMemcpyAsync(device_H_outs.data, H_outs.data(),
+                             sizeof(int64_t) * num_splits,
+                             cudaMemcpyHostToDevice, stream));
 
-  int64_t total_elements = N * H_in * W;
   int threads_per_block = 256;
   int num_blocks = (total_elements + threads_per_block - 1) / threads_per_block;
 
-  SplitBackwardKernel<<<num_blocks, threads_per_block, 0, stream>>>(
-      device_grad_output_ptrs, static_cast<T *>(grad_input->DataPtr()), N, H_in,
-      W, split_size, num_splits, device_H_outs);
-
-  cudaFreeAsync(device_ptr, stream);
+  WriteOutput(*grad_input, [&](void *ptr) {
+    SplitBackwardKernel<<<num_blocks, threads_per_block, 0, stream>>>(
+        device_grad_output_ptrs.data, static_cast<T *>(ptr), N, H_in, W,
+        split_size, num_splits, device_H_outs.data);
+  });
 
   return grad_input;
 }

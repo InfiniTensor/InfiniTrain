@@ -1,6 +1,8 @@
 #include "infini_train/include/autograd/function.h"
 
+#include <algorithm>
 #include <ostream>
+#include <set>
 #include <stdexcept>
 #include <unordered_map>
 #include <utility>
@@ -26,6 +28,20 @@ namespace infini_train::autograd {
 
 namespace {
 thread_local std::vector<FunctionCtx::SavedTensorHooks> tls_saved_tensor_hooks;
+
+// A checkpoint can discover leaves that aren't in the outer forward graph.
+// Keep their accumulators alive until the enclosing propagation succeeds.
+struct BackwardFrame {
+  static thread_local BackwardFrame *active;
+  BackwardFrame *parent = std::exchange(active, this);
+  const std::vector<std::shared_ptr<Tensor>> *recomputed_inputs = nullptr;
+  // Publish in the order the last contribution reached each leaf, including
+  // null edges. Preflight walks a stack and can visit siblings in reverse.
+  std::vector<AccumulateGrad *> ready;
+  std::vector<std::shared_ptr<AccumulateGrad>> captured;
+  ~BackwardFrame() { active = parent; }
+};
+thread_local BackwardFrame *BackwardFrame::active = nullptr;
 
 }  // namespace
 
@@ -172,7 +188,9 @@ Function::Function(const std::string &type, StrideSupport strides)
 
 void Function::CheckLayout(const Tensor &input, bool backward) const {
   if (input.IsContiguous() || strides_ == StrideSupport::kAlways ||
-      (strides_ == StrideSupport::kSharedViews && layout_options_.shared_views))
+      (layout_options_.shared_views &&
+       (strides_ == StrideSupport::kSharedViews ||
+        (backward && strides_ == StrideSupport::kSharedBackward))))
     return;
   // Reject before legacy kernels allocate scratch or enqueue device work.
   LayoutPlan plan(type_.c_str(), backward);
@@ -347,6 +365,24 @@ std::vector<std::shared_ptr<Tensor>> Function::Apply(
   return output_tensors;
 }
 
+void Function::BackwardRecomputed(
+    const std::shared_ptr<Tensor> &output, const std::shared_ptr<Tensor> &seed,
+    const std::vector<std::shared_ptr<Tensor>> &inputs) {
+  auto *frame = BackwardFrame::active;
+  if (!frame || !layout_options_.shared_views) {
+    output->Backward(seed);
+    return;
+  }
+  frame->recomputed_inputs = &inputs;
+  try {
+    output->Backward(seed);
+  } catch (...) {
+    frame->recomputed_inputs = nullptr;
+    throw;
+  }
+  frame->recomputed_inputs = nullptr;
+}
+
 // Count edges from this backward root only. Duplicate arguments contribute
 // separately, but each Function propagates to its inputs just once.
 void Function::RunBackward(const std::shared_ptr<Tensor> &seed,
@@ -420,19 +456,117 @@ void Function::RunBackward(const std::shared_ptr<Tensor> &seed,
     }
     LayoutPlan::CheckGradientBindings(leaves, saved);
   }
-  // Publish only after validation. A reentrant checkpoint can contribute
-  // to an accumulator that is still waiting for edges from the outer root.
+  // Checkpoint recomputation can expose new gradient destinations after
+  // ReleaseVariables has destroyed the saved Tensor objects. Remember only
+  // storage identities, without retaining the activations themselves.
+  std::vector<std::weak_ptr<TensorBuffer>> saved_buffers;
+  saved_buffers.reserve(saved.size());
+  for (const auto *tensor : saved) saved_buffers.emplace_back(tensor->buffer_);
+
+  // Reentrant backward can add into a slot owned by an outer traversal.
+  // Accumulation writes in place, so isolate those slots before adding any
+  // edges. The common case (no pending nodes) takes no gradient snapshots.
+  struct PendingState {
+    int expected;
+    int reached;
+    int slots;
+    std::vector<std::shared_ptr<Tensor>> gradients;
+  };
+  std::unordered_map<Function *, PendingState> previous;
+  for (const auto &[node, count] : incoming) {
+    if (!node->dependencies_number_) continue;
+    PendingState state{node->dependencies_number_, node->dependencies_reached_,
+                       node->grad_outputs_reached_, node->grad_outputs_};
+    // A new root supplying a missing legacy Split output never updates
+    // earlier slots. Clone only existing destinations of an incoming edge.
+    const auto slots = reached_slots.find(node.get());
+    for (size_t i = 0; i < state.gradients.size(); ++i) {
+      auto &grad = state.gradients[i];
+      if (grad && (slots == reached_slots.end() || slots->second[i]))
+        grad = grad->CopyLogical(true);
+    }
+    previous.emplace(node.get(), std::move(state));
+  }
+  for (auto &[node, state] : previous)
+    node->grad_outputs_.swap(state.gradients);
   for (const auto &[node, count] : incoming)
     node->dependencies_number_ += count;
+  BackwardFrame frame;
   try {
     BackwardPartial(seed, output_idx);
+    // Structural preflight counts input edges, but a checkpoint may send
+    // nullptr on one of them. A non-Split with only some actual gradients
+    // must not stall silently while its siblings publish.
+    if (layout_options_.shared_views) {
+      for (const auto &[node, count] : incoming) {
+        if (node->dependencies_number_ && !previous.contains(node.get()) &&
+            !dynamic_cast<AccumulateGrad *>(node.get()))
+          throw std::logic_error(
+              "function does not support missing output gradients");
+      }
+    }
+    if (!frame.captured.empty()) {
+      std::set<std::weak_ptr<TensorBuffer>, std::owner_less<>>
+          protected_buffers(saved_buffers.begin(), saved_buffers.end());
+      for (const auto &leaf : frame.captured) {
+        const auto &grad = leaf->tensor_->grad();
+        if (grad && grad->NumElements() &&
+            protected_buffers.contains(grad->buffer_))
+          throw std::logic_error("gradient destination aliases saved storage");
+        leaves.push_back(leaf->tensor_);
+      }
+      LayoutPlan::CheckGradientBindings(leaves, {seed.get()});
+    }
+    // A view may send a non-contiguous gradient to a dense-only parent.
+    // Only publish after all such edges and backward kernels have succeeded.
+    // An outer traversal owns publication of a shared accumulator, even
+    // if a reentrant checkpoint supplied its final contribution.
+    for (auto *leaf : frame.ready) {
+      if (previous.contains(leaf) ||
+          leaf->dependencies_reached_ != leaf->dependencies_number_)
+        continue;
+      const bool has_grad =
+          std::any_of(leaf->grad_outputs_.begin(), leaf->grad_outputs_.end(),
+                      [](const auto &grad) { return grad != nullptr; });
+      if (!has_grad) {
+        leaf->SkipBackward();
+        continue;
+      }
+      if (frame.parent && frame.parent->recomputed_inputs) {
+        const auto &inputs = *frame.parent->recomputed_inputs;
+        if (std::none_of(inputs.begin(), inputs.end(),
+                         [leaf](const auto &input) {
+                           return input.get() == leaf->tensor_.get();
+                         })) {
+          frame.parent->ready.push_back(leaf);
+          frame.parent->captured.push_back(
+              std::static_pointer_cast<AccumulateGrad>(
+                  leaf->shared_from_this()));
+          continue;
+        }
+      }
+      LayoutGuard layout_guard(leaf->layout_options_);
+      core::DeviceGuard guard(leaf->tensor_->GetDevice());
+      leaf->ExecuteBackward();
+    }
   } catch (...) {
-    // A rejected seed or a throwing hook must not leave a sibling waiting
-    // for this root. Preserve pending edges owned by an earlier invocation.
+    for (const auto &leaf : frame.captured) {
+      leaf->grad_outputs_.clear();
+      leaf->grad_outputs_reached_ = 0;
+      leaf->dependencies_reached_ = 0;
+      leaf->dependencies_number_ = 0;
+    }
     for (const auto &[node, count] : incoming) {
       if (!node->dependencies_number_) continue;
-      node->dependencies_number_ -= count;
-      if (node->dependencies_number_) continue;
+      if (auto it = previous.find(node.get()); it != previous.end()) {
+        auto &state = it->second;
+        node->dependencies_number_ = state.expected;
+        node->dependencies_reached_ = state.reached;
+        node->grad_outputs_reached_ = state.slots;
+        node->grad_outputs_ = std::move(state.gradients);
+        continue;
+      }
+      node->dependencies_number_ = 0;
       node->dependencies_reached_ = 0;
       for (auto &grad : node->grad_outputs_) {
         if (grad) {
@@ -464,8 +598,12 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
       grad_output = grad_output->CopyLogical(true);
     grad_outputs_[grad_output_idx] = std::move(grad_output);
     ++grad_outputs_reached_;
-  } else if (layout_options_.shared_views) {
-    AccumulateGradient(grad_output, 1.0f, grad_outputs_.at(grad_output_idx));
+  } else if (layout_options_.shared_views || !device.IsPrivateUse1()) {
+    auto &target = grad_outputs_.at(grad_output_idx);
+    if (grad_output->NumElements() && grad_output->SharesStorageWith(*target)) {
+      grad_output = grad_output->CopyLogical(true);
+    }
+    AccumulateGradient(grad_output, 1.0f, target);
   } else {
     auto kernel =
         Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
@@ -478,78 +616,135 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
        grad_outputs_reached_ == grad_outputs_.size()) &&
       (dependencies_reached_ == dependencies_number_ ||
        dependencies_number_ == 0)) {
-    // Call backward pre-hooks
-    for (const auto &hook : backward_pre_hooks_) {
-      if (hook) {
-        hook(this, grad_outputs_);
+    // Shared-view roots publish their staged leaf gradients in RunBackward.
+    if (layout_options_.shared_views && dependencies_number_) {
+      if (auto *leaf = dynamic_cast<AccumulateGrad *>(this)) {
+        BackwardFrame::active->ready.push_back(leaf);
+        return;
       }
     }
+    ExecuteBackward();
+  }
+}
 
-    std::vector<std::shared_ptr<Tensor>> grad_inputs;
-    {
-      autograd::NoGradGuard no_grad;
-      // no_grad in autograd.Function.Backward()
-      grad_inputs = Backward(grad_outputs_);
+void Function::ExecuteBackward() {
+  // Call backward pre-hooks
+  for (const auto &hook : backward_pre_hooks_) {
+    if (hook) {
+      hook(this, grad_outputs_);
     }
+  }
 
-    // Call backward post-hooks
-    for (const auto &hook : backward_post_hooks_) {
-      if (hook) {
-        hook(this, grad_inputs, grad_outputs_);
-      }
+  std::vector<std::shared_ptr<Tensor>> grad_inputs;
+  {
+    autograd::NoGradGuard no_grad;
+    // no_grad in autograd.Function.Backward()
+    grad_inputs = Backward(grad_outputs_);
+  }
+
+  // Call backward post-hooks
+  for (const auto &hook : backward_post_hooks_) {
+    if (hook) {
+      hook(this, grad_inputs, grad_outputs_);
     }
+  }
 
-    ctx_.ReleaseVariables();
-    grad_outputs_.clear();
-    grad_outputs_reached_ = 0;
-    dependencies_reached_ = 0;
-    dependencies_number_ = 0;
+  ctx_.ReleaseVariables();
+  grad_outputs_.clear();
+  grad_outputs_reached_ = 0;
+  dependencies_reached_ = 0;
+  dependencies_number_ = 0;
 
-    CHECK_EQ(grad_inputs.size(), next_functions_.size());
-    // Autocast changes compute inputs and BF16 products yield FP32 gradients.
-    // Restore the original floating edge type before publishing any branch:
-    // inverse views and sibling contributions meet before AccumulateGrad.
-    if (layout_options_.shared_views) {
-      for (size_t i = 0; i < grad_inputs.size(); ++i) {
-        const auto &edge = next_functions_[i];
-        auto &grad = grad_inputs[i];
-        if (edge.function && grad && grad->Dtype() != edge.dtype &&
-            IsFloatingPointDType(grad->Dtype()) &&
-            IsFloatingPointDType(edge.dtype))
-          grad = std::make_shared<Tensor>(grad->To(edge.dtype));
-      }
+  CHECK_EQ(grad_inputs.size(), next_functions_.size());
+  // Autocast changes compute inputs and BF16 products yield FP32 gradients.
+  // Restore the original floating edge type before publishing any branch:
+  // inverse views and sibling contributions meet before AccumulateGrad.
+  if (layout_options_.shared_views) {
+    for (size_t i = 0; i < grad_inputs.size(); ++i) {
+      const auto &edge = next_functions_[i];
+      auto &grad = grad_inputs[i];
+      if (edge.function && grad && grad->Dtype() != edge.dtype &&
+          IsFloatingPointDType(grad->Dtype()) &&
+          IsFloatingPointDType(edge.dtype))
+        grad = std::make_shared<Tensor>(grad->To(edge.dtype));
     }
-    auto propagate_grad_input = [&](size_t idx) {
-      auto grad_input = std::move(grad_inputs[idx]);
-      const auto &edge = next_functions_[idx];
-      if (grad_input && edge.function) {
+  }
+  auto propagate_grad_input = [&](size_t idx) {
+    auto grad_input = std::move(grad_inputs[idx]);
+    const auto &edge = next_functions_[idx];
+    if (edge.function) {
+      if (grad_input) {
         edge.function->BackwardPartial(std::move(grad_input), edge.output_idx);
+      } else {
+        edge.function->PropagateNullEdge();
       }
-      grad_inputs[idx].reset();
-    };
+    }
+    grad_inputs[idx].reset();
+  };
 
-    // Send leaf gradients out first. This recursive engine keeps the
-    // current function's full grad_inputs vector alive while traversing
-    // earlier inputs; for ops like Linear(input, weight, bias), visiting
-    // input first would retain weight/bias gradients across all preceding
-    // layers. PyTorch's non-recursive engine does not have that stack
-    // retention pattern, so flush AccumulateGrad edges before recursing
-    // into non-leaf activation edges.
-    for (size_t idx = 0; idx < grad_inputs.size(); ++idx) {
-      const auto &next_function = next_functions_[idx].function;
-      if (next_function &&
-          std::dynamic_pointer_cast<AccumulateGrad>(next_function)) {
-        propagate_grad_input(idx);
-      }
+  // Send leaf gradients out first. This recursive engine keeps the
+  // current function's full grad_inputs vector alive while traversing
+  // earlier inputs; for ops like Linear(input, weight, bias), visiting
+  // input first would retain weight/bias gradients across all preceding
+  // layers. PyTorch's non-recursive engine does not have that stack
+  // retention pattern, so flush AccumulateGrad edges before recursing
+  // into non-leaf activation edges.
+  for (size_t idx = 0; idx < grad_inputs.size(); ++idx) {
+    const auto &next_function = next_functions_[idx].function;
+    if (next_function &&
+        std::dynamic_pointer_cast<AccumulateGrad>(next_function)) {
+      propagate_grad_input(idx);
     }
-    for (size_t idx = 0; idx < grad_inputs.size(); ++idx) {
-      const auto &next_function = next_functions_[idx].function;
-      if (next_function &&
-          !std::dynamic_pointer_cast<AccumulateGrad>(next_function)) {
-        propagate_grad_input(idx);
-      }
+  }
+  for (size_t idx = 0; idx < grad_inputs.size(); ++idx) {
+    const auto &next_function = next_functions_[idx].function;
+    if (next_function &&
+        !std::dynamic_pointer_cast<AccumulateGrad>(next_function)) {
+      propagate_grad_input(idx);
     }
-    next_functions_.clear();
+  }
+  next_functions_.clear();
+}
+
+void Function::SkipBackward() {
+  ctx_.ReleaseVariables();
+  grad_outputs_.clear();
+  grad_outputs_reached_ = 0;
+  dependencies_reached_ = 0;
+  dependencies_number_ = 0;
+  auto edges = std::move(next_functions_);
+  next_functions_.clear();
+  for (const auto &edge : edges) {
+    if (edge.function) edge.function->PropagateNullEdge();
+  }
+}
+
+void Function::PropagateNullEdge() {
+  ++dependencies_reached_;
+  if (dependencies_reached_ != dependencies_number_) return;
+  // Shared-view roots finalize their staged accumulators in RunBackward.
+  if (layout_options_.shared_views && dependencies_number_) {
+    if (auto *leaf = dynamic_cast<AccumulateGrad *>(this)) {
+      BackwardFrame::active->ready.push_back(leaf);
+      return;
+    }
+  }
+  std::shared_ptr<Tensor> first_grad;
+  for (const auto &grad : grad_outputs_) {
+    if (grad) {
+      first_grad = grad;
+      break;
+    }
+  }
+  if (!first_grad) {
+    SkipBackward();
+    return;
+  }
+  if ((layout_options_.shared_views && dynamic_cast<Split *>(this)) ||
+      grad_outputs_reached_ == grad_outputs_.size()) {
+    LayoutGuard layout_guard(layout_options_);
+    core::DeviceGuard guard(first_grad->GetDevice());
+    ExecuteBackward();
   }
 }
 

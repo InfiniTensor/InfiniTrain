@@ -14,6 +14,7 @@
 
 #include "infini_train/src/core/runtime/cuda/cuda_dispatch.h"
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
+#include "infini_train/src/kernels/output.h"
 
 namespace infini_train::kernels::cuda {
 template <size_t BLOCK_SIZE, typename T>
@@ -90,26 +91,29 @@ void LaunchForward(const std::shared_ptr<Tensor> &output,
     return;
   }
 
-  T *output_ptr = static_cast<T *>(output->DataPtr());
-  const T *input_ptr = static_cast<const T *>(input->DataPtr());
+  const auto input_read = ReadDense(input.get());
+  WriteOutput(*output, [&](void *ptr) {
+    T *output_ptr = static_cast<T *>(ptr);
+    const T *input_ptr = static_cast<const T *>(input_read.data);
 
-  if (BLOCK_SIZE > 1024) {
-    LOG_LOC(FATAL,
-            "CUDA softmax forward: 'BLOCK_SIZE used is larger than the max "
-            "number of thread per block'");
-  }
-  dim3 block_dims(BLOCK_SIZE);
-  dim3 grid_dims(outer_size, inner_size);
+    if (BLOCK_SIZE > 1024) {
+      LOG_LOC(FATAL,
+              "CUDA softmax forward: 'BLOCK_SIZE used is larger than the max "
+              "number of thread per block'");
+    }
+    dim3 block_dims(BLOCK_SIZE);
+    dim3 grid_dims(outer_size, inner_size);
 
-  auto device = output->GetDevice();
-  const auto &cuda_stream =
-      dynamic_cast<infini_train::core::cuda::CudaStream *>(
-          infini_train::core::GetDeviceGuardImpl(device.type())
-              ->GetStream(device))
-          ->cuda_stream();
-  SoftmaxForwardKernel<BLOCK_SIZE, T>
-      <<<grid_dims, block_dims, 0, cuda_stream>>>(
-          output_ptr, input_ptr, outer_size, axis_size, inner_size);
+    auto device = output->GetDevice();
+    const auto &cuda_stream =
+        dynamic_cast<infini_train::core::cuda::CudaStream *>(
+            infini_train::core::GetDeviceGuardImpl(device.type())
+                ->GetStream(device))
+            ->cuda_stream();
+    SoftmaxForwardKernel<BLOCK_SIZE, T>
+        <<<grid_dims, block_dims, 0, cuda_stream>>>(
+            output_ptr, input_ptr, outer_size, axis_size, inner_size);
+  });
 }
 
 std::shared_ptr<Tensor> SoftmaxForward(const std::shared_ptr<Tensor> &input,
@@ -188,27 +192,31 @@ void LaunchBackward(const std::shared_ptr<Tensor> &grad_input,
     return;
   }
 
-  T *grad_input_ptr = static_cast<T *>(grad_input->DataPtr());
-  const T *grad_output_ptr = static_cast<const T *>(grad_output->DataPtr());
-  const T *output_ptr = static_cast<const T *>(output->DataPtr());
+  const auto grad_output_read = ReadDense(grad_output.get());
+  const auto output_read = ReadDense(output.get());
+  WriteOutput(*grad_input, [&](void *ptr) {
+    T *grad_input_ptr = static_cast<T *>(ptr);
+    const T *grad_output_ptr = static_cast<const T *>(grad_output_read.data);
+    const T *output_ptr = static_cast<const T *>(output_read.data);
 
-  if (BLOCK_SIZE > 1024) {
-    LOG_LOC(FATAL,
-            "CUDA softmax backward: 'BLOCK_SIZE used is larger than the max "
-            "number of thread per block'");
-  }
-  dim3 block(BLOCK_SIZE);
-  dim3 grid(outer_size, inner_size);
+    if (BLOCK_SIZE > 1024) {
+      LOG_LOC(FATAL,
+              "CUDA softmax backward: 'BLOCK_SIZE used is larger than the max "
+              "number of thread per block'");
+    }
+    dim3 block(BLOCK_SIZE);
+    dim3 grid(outer_size, inner_size);
 
-  auto device = output->GetDevice();
-  const auto &cuda_stream =
-      dynamic_cast<infini_train::core::cuda::CudaStream *>(
-          infini_train::core::GetDeviceGuardImpl(device.type())
-              ->GetStream(device))
-          ->cuda_stream();
-  SoftmaxBackwardKernel<BLOCK_SIZE, T><<<grid, block, 0, cuda_stream>>>(
-      grad_input_ptr, grad_output_ptr, output_ptr, outer_size, axis_size,
-      inner_size);
+    auto device = output->GetDevice();
+    const auto &cuda_stream =
+        dynamic_cast<infini_train::core::cuda::CudaStream *>(
+            infini_train::core::GetDeviceGuardImpl(device.type())
+                ->GetStream(device))
+            ->cuda_stream();
+    SoftmaxBackwardKernel<BLOCK_SIZE, T><<<grid, block, 0, cuda_stream>>>(
+        grad_input_ptr, grad_output_ptr, output_ptr, outer_size, axis_size,
+        inner_size);
+  });
 }
 
 std::shared_ptr<Tensor> SoftmaxBackward(

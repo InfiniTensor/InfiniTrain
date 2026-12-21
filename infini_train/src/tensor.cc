@@ -455,7 +455,12 @@ void Tensor::Backward(std::shared_ptr<Tensor> gradient, bool retain_graph,
     // Contiguous() is an identity on a leaf. It has no synthetic NoOp edge.
     auto self = std::const_pointer_cast<Tensor>(shared_from_this());
     auto accumulator = std::make_shared<autograd::AccumulateGrad>(self);
-    accumulator->BackwardPartial(gradient->CopyLogical(true), 0);
+    if (CurrentLayoutOptions().shared_views) {
+      // Validate the original seed against the destination before copying.
+      accumulator->RunBackward(gradient, 0);
+    } else {
+      accumulator->BackwardPartial(gradient->CopyLogical(true), 0);
+    }
   }
 }
 

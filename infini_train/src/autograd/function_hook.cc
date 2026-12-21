@@ -2,11 +2,10 @@
 
 #include <utility>
 
-#include "infini_train/include/device.h"
-#include "infini_train/include/dispatcher.h"
 #include "infini_train/include/nn/parallel/comm.h"
 #include "infini_train/include/nn/parallel/process_group.h"
-#include "infini_train/include/tensor.h"
+
+#include "infini_train/src/layout_dispatch.h"
 
 namespace infini_train::nn::parallel::comm {
 enum class ReduceOpType : int8_t;
@@ -37,9 +36,7 @@ void AllReducePostAccumulateHook::operator()(
     return;
   }
   if (gradient_scaling_factor_ != 1.f) {
-    auto kernel = Dispatcher::Instance().GetKernel(
-        {tensor->GetDevice().type(), "AccumulateGrad"});
-    kernel.Call<void>(tensor, gradient_scaling_factor_ - 1.f, tensor);
+    ScaleGradient(tensor, gradient_scaling_factor_);
   }
   infini_train::nn::parallel::comm::AllReduce(tensor, reduce_op_, pg_);
 }

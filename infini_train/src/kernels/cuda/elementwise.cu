@@ -1,6 +1,8 @@
 #include <cstddef>
 #include <optional>
 #include <stdexcept>
+#include <type_traits>
+#include <utility>
 
 #include <cub/warp/warp_reduce.cuh>
 
@@ -13,6 +15,7 @@
 #include "infini_train/include/layout_dispatch.h"
 #include "infini_train/include/tensor.h"
 
+#include "infini_train/src/core/runtime/cuda/cuda_dispatch.h"
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
 #include "infini_train/src/elementwise_layout.h"
 #include "infini_train/src/kernels/output.h"
@@ -114,16 +117,18 @@ __device__ inline int64_t CalcOffset(int64_t idx, int ndim,
 
 // LayoutRead already accounts for storage_offset. Pass only relative
 // strides to the device, padding new leading axes with zeros.
+template <typename T>
 struct ReadMap {
-  const float *data;
+  const T *data;
   int64_t strides[kMaxBroadcastDims];
 };
 
-ReadMap MapInput(const Tensor *input, const Tensor &output,
-                 const LayoutRead *read) {
-  ReadMap map{};
+template <typename T>
+ReadMap<T> MapInput(const Tensor *input, const Tensor &output,
+                    const LayoutRead *read) {
+  ReadMap<T> map{};
   if (input) {
-    map.data = static_cast<const float *>(read->Data());
+    map.data = static_cast<const T *>(read->Data());
     auto strides =
         BroadcastStrides(input->Dims(), input->Strides(), output.Dims());
     if (strides.size() > kMaxBroadcastDims)
@@ -133,14 +138,15 @@ ReadMap MapInput(const Tensor *input, const Tensor &output,
   return map;
 }
 
-template <bool Backward, typename Func>
-__global__ void StridedUnaryKernel(float *dst, Func fn, size_t count,
-                                   BroadcastMeta meta, ReadMap x, ReadMap dy) {
+template <bool Backward, typename T, typename Func>
+__global__ void StridedUnaryKernel(T *dst, Func fn, size_t count,
+                                   BroadcastMeta meta, ReadMap<T> x,
+                                   ReadMap<T> dy) {
   size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i >= count) return;
-  const float v = x.data ? x.data[CalcOffset(i, meta.ndim, x.strides,
-                                             meta.a_shape, meta.out_strides)]
-                         : 0.f;
+  const T v = x.data ? x.data[CalcOffset(i, meta.ndim, x.strides, meta.a_shape,
+                                         meta.out_strides)]
+                     : T(0);
   if constexpr (Backward) {
     dst[i] = dy.data[CalcOffset(i, meta.ndim, dy.strides, meta.a_shape,
                                 meta.out_strides)] *
@@ -150,7 +156,7 @@ __global__ void StridedUnaryKernel(float *dst, Func fn, size_t count,
   }
 }
 
-template <bool Backward, typename Func>
+template <bool Backward, typename T, typename Func>
 void LaunchStridedUnary(Func fn, Tensor &output, const Tensor *x,
                         const Tensor *dy, cudaStream_t stream) {
   const auto &shape = output.Dims();
@@ -160,21 +166,20 @@ void LaunchStridedUnary(Func fn, Tensor &output, const Tensor *x,
   if (Backward && x) saved.emplace(*x);
   auto write = output.BeginWrite();
   const auto count = output.NumElements();
-  const auto input = MapInput(x, output, Backward && x ? &*saved : &first);
-  const auto seed = MapInput(dy, output, &first);
+  const auto input = MapInput<T>(x, output, Backward && x ? &*saved : &first);
+  const auto seed = MapInput<T>(dy, output, &first);
   StridedUnaryKernel<Backward><<<CEIL_DIV(count, 256), 256, 0, stream>>>(
-      static_cast<float *>(write.MutableDataPtr()), fn, count, meta, input,
-      seed);
+      static_cast<T *>(write.MutableDataPtr()), fn, count, meta, input, seed);
 }
 
 // Input and seed offsets are physical. Gradient slots are dense logical
 // coordinates and only coincide along axes broadcast by this operation.
-template <typename FuncA, typename FuncB>
-__global__ void StridedBinaryBackwardKernel(float *da, float *db, FuncA fn_a,
+template <typename T, typename FuncA, typename FuncB>
+__global__ void StridedBinaryBackwardKernel(void *da, void *db, FuncA fn_a,
                                             FuncB fn_b, BroadcastMeta meta,
-                                            size_t count, ReadMap a, ReadMap b,
-                                            ReadMap dy, bool reduce_a,
-                                            bool reduce_b) {
+                                            size_t count, ReadMap<T> a,
+                                            ReadMap<T> b, ReadMap<T> dy,
+                                            bool reduce_a, bool reduce_b) {
   size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i >= count) return;
   int64_t ia = 0, ib = 0, ig = 0, ja = 0, jb = 0;
@@ -188,19 +193,21 @@ __global__ void StridedBinaryBackwardKernel(float *da, float *db, FuncA fn_a,
     if (meta.a_shape[d] != 1) ja += coord * meta.a_strides[d];
     if (meta.b_shape[d] != 1) jb += coord * meta.b_strides[d];
   }
-  const float x = a.data ? a.data[ia] : 0.f;
-  const float y = b.data ? b.data[ib] : 0.f;
-  const float g = dy.data[ig];
-  const float ga = g * fn_a(x, y);
-  const float gb = g * fn_b(x, y);
+  // Reduced FP16/BF16 outputs accumulate in FP32 before one final cast.
+  using Acc = std::conditional_t<(sizeof(T) < sizeof(float)), float, T>;
+  const Acc x = a.data ? Cast<Acc>(a.data[ia]) : Acc(0);
+  const Acc y = b.data ? Cast<Acc>(b.data[ib]) : Acc(0);
+  const Acc g = Cast<Acc>(dy.data[ig]);
+  const Acc ga = g * fn_a(x, y);
+  const Acc gb = g * fn_b(x, y);
   if (reduce_a)
-    atomicAdd(da + ja, ga);
+    atomicAdd(static_cast<Acc *>(da) + ja, ga);
   else
-    da[i] = ga;
+    static_cast<T *>(da)[i] = Cast<T>(ga);
   if (reduce_b)
-    atomicAdd(db + jb, gb);
+    atomicAdd(static_cast<Acc *>(db) + jb, gb);
   else
-    db[i] = gb;
+    static_cast<T *>(db)[i] = Cast<T>(gb);
 }
 
 inline bool ShapesEqual(const std::vector<int64_t> &a,
@@ -331,7 +338,8 @@ template <typename T, typename Kernel, typename... Inputs>
 void LaunchKernel(Kernel &&kernel, const std::shared_ptr<Tensor> &output,
                   const Inputs &...inputs) {
   auto extract_ptrs = [](const auto &...ts) {
-    return std::make_tuple(static_cast<T *>(ts ? ts->DataPtr() : nullptr)...);
+    return std::make_tuple(
+        static_cast<const T *>(ts ? std::as_const(*ts).DataPtr() : nullptr)...);
   };
   auto input_ptrs = extract_ptrs(inputs...);
 
@@ -361,13 +369,13 @@ void LaunchForward(Func func, const std::shared_ptr<Tensor> &output,
               ->GetStream(device))
           ->cuda_stream();
   if constexpr (sizeof...(inputs) == 1) {
-    if constexpr (std::is_same_v<T, float>) {
-      const auto &x = std::get<0>(std::tie(inputs...));
-      if (!x->IsContiguous()) {
-        LaunchStridedUnary<false>(func, *output, x.get(), nullptr, cuda_stream);
-        return;
-      }
+    const auto &x = std::get<0>(std::tie(inputs...));
+    if (!x->IsContiguous()) {
+      LaunchStridedUnary<false, T>(func, *output, x.get(), nullptr,
+                                   cuda_stream);
+      return;
     }
+    const auto x_read = ReadDense(x.get());
     WriteOutput(*output, [&](void *ptr) {
       LaunchKernel<T>(
           [&](dim3 grid, dim3 block, size_t offset, auto... ptrs) {
@@ -394,8 +402,10 @@ void LaunchForward(Func func, const std::shared_ptr<Tensor> &output,
     if (ShapesEqual(a_dims, out_dims) && ShapesEqual(b_dims, out_dims) &&
         input_a->IsContiguous() && input_b->IsContiguous()) {
       const size_t num_elements = output->NumElements();
-      const T *a_ptr = static_cast<const T *>(input_a->DataPtr());
-      const T *b_ptr = static_cast<const T *>(input_b->DataPtr());
+      const auto a_read = ReadDense(input_a.get());
+      const auto b_read = ReadDense(input_b.get());
+      const T *a_ptr = static_cast<const T *>(a_read.data);
+      const T *b_ptr = static_cast<const T *>(b_read.data);
       dim3 block_dims = ChooseBlockDims(num_elements);
       dim3 grid_dims(std::min(CEIL_DIV(num_elements, block_dims.x),
                               static_cast<size_t>(65535)));
@@ -849,15 +859,15 @@ void LaunchBackward(Func func, const std::shared_ptr<Tensor> &output,
               ->GetStream(device))
           ->cuda_stream();
 
-  if constexpr (std::is_same_v<T, float>) {
-    const auto &x = std::get<0>(std::tie(inputs...));
-    if (!grad_output->IsContiguous() || (x && !x->IsContiguous())) {
-      LaunchStridedUnary<true>(func, *output, x.get(), grad_output.get(),
-                               cuda_stream);
-      return;
-    }
+  const auto &x = std::get<0>(std::tie(inputs...));
+  if (!grad_output->IsContiguous() || (x && !x->IsContiguous())) {
+    LaunchStridedUnary<true, T>(func, *output, x.get(), grad_output.get(),
+                                cuda_stream);
+    return;
   }
-  const T *grad_ptr = static_cast<const T *>(grad_output->DataPtr());
+  const auto grad_read = ReadDense(grad_output.get());
+  const auto x_read = ReadDense(x.get());
+  const T *grad_ptr = static_cast<const T *>(grad_read.data);
   WriteOutput(*output, [&](void *ptr) {
     LaunchKernel<T>(
         [=](dim3 grid, dim3 block, size_t offset, auto... ptrs) {
@@ -884,34 +894,34 @@ void LaunchBackward(FuncA fun_a, FuncB fun_b,
                                ->GetStream(device))
                            ->cuda_stream();
 
-  if constexpr (std::is_same_v<T, float>) {
-    const auto &[a, b] = std::tie(inputs...);
-    const auto &shape = grad_output->Dims();
-    if (CurrentLayoutOptions().shared_views &&
-        (a_dims != shape || b_dims != shape || !grad_output->IsContiguous() ||
-         (a && !a->IsContiguous()) || (b && !b->IsContiguous()))) {
-      const auto meta = MakeBroadcastMeta(a_dims, b_dims, shape);
-      std::optional<LayoutRead> left, right;
-      if (a) left.emplace(*a);
-      if (b) right.emplace(*b);
-      LayoutRead seed(*grad_output);
-      auto wa = output_a->BeginWrite();
-      auto wb = output_b->BeginWrite();
-      const auto count = grad_output->NumElements();
-      const auto x = MapInput(a.get(), *grad_output, a ? &*left : nullptr);
-      const auto y = MapInput(b.get(), *grad_output, b ? &*right : nullptr);
-      const auto dy = MapInput(grad_output.get(), *grad_output, &seed);
-      StridedBinaryBackwardKernel<<<CEIL_DIV(count, 256), 256, 0, stream>>>(
-          static_cast<float *>(wa.MutableDataPtr()),
-          static_cast<float *>(wb.MutableDataPtr()), fun_a, fun_b, meta, count,
-          x, y, dy, a_dims != shape, b_dims != shape);
-      return;
-    }
+  auto wa = output_a->BeginWrite();
+  auto wb = output_b->BeginWrite();
+  const auto &[a, b] = std::tie(inputs...);
+  const auto &shape = grad_output->Dims();
+  if ((CurrentLayoutOptions().shared_views || std::is_same_v<T, double>)&&(
+          a_dims != shape || b_dims != shape || !grad_output->IsContiguous() ||
+          (a && !a->IsContiguous()) || (b && !b->IsContiguous()))) {
+    const auto meta = MakeBroadcastMeta(a_dims, b_dims, shape);
+    std::optional<LayoutRead> left, right;
+    if (a) left.emplace(*a);
+    if (b) right.emplace(*b);
+    LayoutRead seed(*grad_output);
+    const auto count = grad_output->NumElements();
+    const auto x = MapInput<T>(a.get(), *grad_output, a ? &*left : nullptr);
+    const auto y = MapInput<T>(b.get(), *grad_output, b ? &*right : nullptr);
+    const auto dy = MapInput<T>(grad_output.get(), *grad_output, &seed);
+    StridedBinaryBackwardKernel<<<CEIL_DIV(count, 256), 256, 0, stream>>>(
+        wa.MutableDataPtr(), wb.MutableDataPtr(), fun_a, fun_b, meta, count, x,
+        y, dy, a_dims != shape, b_dims != shape);
+    return;
   }
 
-  T *output_a_ptr = static_cast<T *>(output_a->DataPtr());
-  T *output_b_ptr = static_cast<T *>(output_b->DataPtr());
-  const T *grad_output_ptr = static_cast<const T *>(grad_output->DataPtr());
+  T *output_a_ptr = static_cast<T *>(wa.MutableDataPtr());
+  T *output_b_ptr = static_cast<T *>(wb.MutableDataPtr());
+  const auto grad_read = ReadDense(grad_output.get());
+  const auto a_read = ReadDense(a.get());
+  const auto b_read = ReadDense(b.get());
+  const T *grad_output_ptr = static_cast<const T *>(grad_read.data);
 
   const auto &out_dims = grad_output->Dims();
   const size_t num_elements = grad_output->NumElements();
@@ -922,11 +932,8 @@ void LaunchBackward(FuncA fun_a, FuncB fun_b,
   // support is added later.
   if (ShapesEqual(a_dims, b_dims) && ShapesEqual(a_dims, out_dims) &&
       grad_output->IsContiguous()) {
-    auto extract_ptrs = [](const auto &...ts) {
-      return std::make_tuple(
-          static_cast<const T *>(ts ? ts->DataPtr() : nullptr)...);
-    };
-    auto [input_a_ptr, input_b_ptr] = extract_ptrs(inputs...);
+    const T *input_a_ptr = static_cast<const T *>(a_read.data);
+    const T *input_b_ptr = static_cast<const T *>(b_read.data);
 
     constexpr int VecSize = kVecSize<T>;
     // Use vectorized kernel if all pointers are 16-byte aligned and numel is
@@ -1058,17 +1065,9 @@ std::shared_ptr<Tensor> UnaryForward(const std::shared_ptr<Tensor> &input,
   auto output =
       std::make_shared<Tensor>(input->Dims(), dtype, input->GetDevice());
 
-  switch (dtype) {
-    DISPATCH_CASE(WRAP(LaunchForward<float>(unary_fn, output, input);),
-                  DataType::kFLOAT32)
-    DISPATCH_CASE(WRAP(LaunchForward<nv_bfloat16>(unary_fn, output, input);),
-                  DataType::kBFLOAT16)
-    DISPATCH_CASE(WRAP(LaunchForward<int64_t>(unary_fn, output, input);),
-                  DataType::kINT64)
-    default:
-      LOG_LOC(FATAL, "CUDA unary forward: 'Unsupported data type'");
-  }
-
+  core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES, DataType::kINT64>(
+      dtype, [&]<typename T>() { LaunchForward<T>(unary_fn, output, input); },
+      "CUDA unary forward");
   return output;
 }
 
@@ -1090,26 +1089,12 @@ std::shared_ptr<Tensor> UnaryBackward(
   auto output = std::make_shared<Tensor>(grad_output->Dims(), promoted_type,
                                          grad_output->GetDevice());
 
-  switch (promoted_type) {
-    DISPATCH_CASE(WRAP({
-                    LaunchBackward<float>(unary_fn, output,
-                                          grad_output_promoted, a_promoted);
-                  }),
-                  DataType::kFLOAT32)
-    DISPATCH_CASE(WRAP({
-                    LaunchBackward<nv_bfloat16>(
-                        unary_fn, output, grad_output_promoted, a_promoted);
-                  }),
-                  DataType::kBFLOAT16)
-    DISPATCH_CASE(WRAP({
-                    LaunchBackward<int64_t>(unary_fn, output,
-                                            grad_output_promoted, a_promoted);
-                  }),
-                  DataType::kINT64)
-    default:
-      LOG_LOC(FATAL, "CUDA unary backward: 'Unsupported data type'");
-  }
-
+  core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES, DataType::kINT64>(
+      promoted_type,
+      [&]<typename T>() {
+        LaunchBackward<T>(unary_fn, output, grad_output_promoted, a_promoted);
+      },
+      "CUDA unary backward");
   return output;
 }
 
@@ -1135,20 +1120,12 @@ std::shared_ptr<Tensor> BinaryForward(const std::shared_ptr<Tensor> &a,
         "legacy CUDA binary requires right-side broadcast");
   auto output = std::make_shared<Tensor>(shape, promoted_type, a->GetDevice());
 
-  switch (promoted_type) {
-    DISPATCH_CASE(
-        WRAP(LaunchForward<float>(binary_fn, output, a_promoted, b_promoted);),
-        DataType::kFLOAT32)
-    DISPATCH_CASE(WRAP(LaunchForward<nv_bfloat16>(binary_fn, output, a_promoted,
-                                                  b_promoted);),
-                  DataType::kBFLOAT16)
-    DISPATCH_CASE(WRAP(LaunchForward<int64_t>(binary_fn, output, a_promoted,
-                                              b_promoted);),
-                  DataType::kINT64)
-    default:
-      LOG_LOC(FATAL, "CUDA binary forward: 'Unsupported data type'");
-  }
-
+  core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES, DataType::kINT64>(
+      promoted_type,
+      [&]<typename T>() {
+        LaunchForward<T>(binary_fn, output, a_promoted, b_promoted);
+      },
+      "CUDA binary forward");
   return output;
 }
 
@@ -1196,52 +1173,34 @@ std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> BinaryBackward(
         std::make_shared<Tensor>(grad_output_promoted->To(promoted_type));
   }
 
-  auto grad_a = std::make_shared<Tensor>(a_dims, promoted_type, device);
-  auto grad_b = std::make_shared<Tensor>(b_dims, promoted_type, device);
-
-  // Only Fill(0) when broadcast is needed (atomicAdd requires zero-init).
-  // The no-broadcast fast path writes every element directly.
-  const bool needs_broadcast =
-      !ShapesEqual(a_dims, b_dims) || !ShapesEqual(a_dims, grad_output->Dims());
-
-  switch (promoted_type) {
-    DISPATCH_CASE(WRAP({
-                    if (needs_broadcast) {
-                      if (!CurrentLayoutOptions().shared_views ||
-                          a_dims != grad_output->Dims())
-                        grad_a->Fill(0.0f);
-                      if (!CurrentLayoutOptions().shared_views ||
-                          b_dims != grad_output->Dims())
-                        grad_b->Fill(0.0f);
-                    }
-                    if (grad_output->NumElements())
-                      LaunchBackward<float>(fn_a, fn_b, grad_a, grad_b, a_dims,
-                                            b_dims, grad_output_promoted,
-                                            a_promoted, b_promoted);
-                  }),
-                  DataType::kFLOAT32)
-    DISPATCH_CASE(WRAP({
-                    if (needs_broadcast) {
-                      grad_a->Fill(0.0f);
-                      grad_b->Fill(0.0f);
-                    }
-                    LaunchBackward<nv_bfloat16>(
-                        fn_a, fn_b, grad_a, grad_b, a_dims, b_dims,
-                        grad_output_promoted, a_promoted, b_promoted);
-                  }),
-                  DataType::kBFLOAT16)
-      // FIXME(zbl): AtomicAdd does not support int64_t
-      // DISPATCH_CASE(WRAP({
-      //                   grad_a->Fill(0.0);
-      //                   grad_b->Fill(0.0);
-      //                   LaunchBackward<int64_t>(fn_a, fn_b, grad_a, grad_b,
-      //                   a_dims, b_dims, grad_output, a, b);
-      //               }),
-      //               DataType::kINT64)
-    default:
-      LOG_LOC(FATAL, "CUDA binary backward: 'Unsupported data type'");
+  const auto &shape = grad_output->Dims();
+  const bool shared = CurrentLayoutOptions().shared_views;
+  const bool broadcast = a_dims != shape || b_dims != shape;
+  auto make_grad = [&](const std::vector<int64_t> &dims) {
+    const bool reduce = dims != shape;
+    const bool widen = shared && reduce &&
+                       (promoted_type == DataType::kBFLOAT16 ||
+                        promoted_type == DataType::kFLOAT16);
+    auto out = std::make_shared<Tensor>(
+        dims, widen ? DataType::kFLOAT32 : promoted_type, device);
+    if (reduce || (broadcast && !shared)) out->Fill(0.0f);
+    return out;
+  };
+  auto grad_a = make_grad(a_dims);
+  auto grad_b = make_grad(b_dims);
+  if (grad_output->NumElements()) {
+    core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
+        promoted_type,
+        [&]<typename T>() {
+          LaunchBackward<T>(fn_a, fn_b, grad_a, grad_b, a_dims, b_dims,
+                            grad_output_promoted, a_promoted, b_promoted);
+        },
+        "CUDA binary backward");
   }
-
+  for (auto *grad : {&grad_a, &grad_b}) {
+    if ((*grad)->Dtype() != promoted_type)
+      *grad = std::make_shared<Tensor>((*grad)->To(promoted_type));
+  }
   return {grad_a, grad_b};
 }
 }  // namespace
@@ -1418,14 +1377,20 @@ std::shared_ptr<Tensor> EqualsForward(const std::shared_ptr<Tensor> &a,
 
 std::shared_ptr<Tensor> EqualsScalarForward(const std::shared_ptr<Tensor> &a,
                                             float scalar) {
-  DISPATCH(a->Dtype(),
-           return UnaryForward(a,
-                               [scalar] __device__(auto x) {
-                                 return x == static_cast<decltype(x)>(scalar)
-                                            ? decltype(x){1}
-                                            : decltype(x){0};
-                               });
-           , INFINI_ALL_FLOATING_TYPES)
+  DISPATCH(a->Dtype(), return UnaryForward(
+                           a,
+                           [scalar] __device__(auto x) {
+                             using T = decltype(x);
+                             if constexpr (std::is_same_v<T, int64_t>) {
+                               return static_cast<double>(x) ==
+                                              static_cast<double>(scalar)
+                                          ? T{1}
+                                          : T{0};
+                             } else {
+                               return x == static_cast<T>(scalar) ? T{1} : T{0};
+                             }
+                           });
+           , INFINI_ALL_NUMERIC_TYPES)
 }
 
 std::shared_ptr<Tensor> LtForward(const std::shared_ptr<Tensor> &a,
@@ -1441,12 +1406,18 @@ std::shared_ptr<Tensor> LtForward(const std::shared_ptr<Tensor> &a,
 std::shared_ptr<Tensor> LtScalarForward(const std::shared_ptr<Tensor> &a,
                                         float scalar) {
   DISPATCH(a->Dtype(),
-           return UnaryForward(a,
-                               [scalar] __device__(auto x) {
-                                 return (x < static_cast<decltype(x)>(scalar))
-                                            ? decltype(x){1}
-                                            : decltype(x){0};
-                               });
+           return UnaryForward(
+               a,
+               [scalar] __device__(auto x) {
+                 using T = decltype(x);
+                 if constexpr (std::is_same_v<T, int64_t>) {
+                   return static_cast<double>(x) < static_cast<double>(scalar)
+                              ? T{1}
+                              : T{0};
+                 } else {
+                   return (x < static_cast<T>(scalar)) ? T{1} : T{0};
+                 }
+               });
            , INFINI_ALL_NUMERIC_TYPES)
 }
 
@@ -1463,12 +1434,18 @@ std::shared_ptr<Tensor> LeForward(const std::shared_ptr<Tensor> &a,
 std::shared_ptr<Tensor> LeScalarForward(const std::shared_ptr<Tensor> &a,
                                         float scalar) {
   DISPATCH(a->Dtype(),
-           return UnaryForward(a,
-                               [scalar] __device__(auto x) {
-                                 return (x <= static_cast<decltype(x)>(scalar))
-                                            ? decltype(x){1}
-                                            : decltype(x){0};
-                               });
+           return UnaryForward(
+               a,
+               [scalar] __device__(auto x) {
+                 using T = decltype(x);
+                 if constexpr (std::is_same_v<T, int64_t>) {
+                   return static_cast<double>(x) <= static_cast<double>(scalar)
+                              ? T{1}
+                              : T{0};
+                 } else {
+                   return (x <= static_cast<T>(scalar)) ? T{1} : T{0};
+                 }
+               });
            , INFINI_ALL_NUMERIC_TYPES)
 }
 
@@ -1485,12 +1462,18 @@ std::shared_ptr<Tensor> GtForward(const std::shared_ptr<Tensor> &a,
 std::shared_ptr<Tensor> GtScalarForward(const std::shared_ptr<Tensor> &a,
                                         float scalar) {
   DISPATCH(a->Dtype(),
-           return UnaryForward(a,
-                               [scalar] __device__(auto x) {
-                                 return (x > static_cast<decltype(x)>(scalar))
-                                            ? decltype(x){1}
-                                            : decltype(x){0};
-                               });
+           return UnaryForward(
+               a,
+               [scalar] __device__(auto x) {
+                 using T = decltype(x);
+                 if constexpr (std::is_same_v<T, int64_t>) {
+                   return static_cast<double>(x) > static_cast<double>(scalar)
+                              ? T{1}
+                              : T{0};
+                 } else {
+                   return (x > static_cast<T>(scalar)) ? T{1} : T{0};
+                 }
+               });
            , INFINI_ALL_NUMERIC_TYPES)
 }
 
@@ -1507,12 +1490,18 @@ std::shared_ptr<Tensor> GeForward(const std::shared_ptr<Tensor> &a,
 std::shared_ptr<Tensor> GeScalarForward(const std::shared_ptr<Tensor> &a,
                                         float scalar) {
   DISPATCH(a->Dtype(),
-           return UnaryForward(a,
-                               [scalar] __device__(auto x) {
-                                 return (x >= static_cast<decltype(x)>(scalar))
-                                            ? decltype(x){1}
-                                            : decltype(x){0};
-                               });
+           return UnaryForward(
+               a,
+               [scalar] __device__(auto x) {
+                 using T = decltype(x);
+                 if constexpr (std::is_same_v<T, int64_t>) {
+                   return static_cast<double>(x) >= static_cast<double>(scalar)
+                              ? T{1}
+                              : T{0};
+                 } else {
+                   return (x >= static_cast<T>(scalar)) ? T{1} : T{0};
+                 }
+               });
            , INFINI_ALL_NUMERIC_TYPES)
 }
 

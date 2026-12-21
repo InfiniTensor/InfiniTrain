@@ -13,6 +13,8 @@
 
 #include "infini_train/src/core/runtime/cuda/cuda_dispatch.h"
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
+#include "infini_train/src/kernels/cuda/dense_pointers.cuh"
+#include "infini_train/src/kernels/output.h"
 
 namespace infini_train::kernels::cuda {
 __device__ __forceinline__ int64_t UpperBoundI64(const int64_t *offsets,
@@ -37,7 +39,7 @@ __global__ void ConcatForwardKernel(const T **inputs, T *output,
                                     const int64_t *offsets, int64_t N,
                                     int64_t D, int64_t num_inputs,
                                     int64_t K_total) {
-  int64_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+  int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   int64_t total = N * K_total * D;
   if (idx >= total) {
     return;
@@ -111,40 +113,32 @@ std::shared_ptr<Tensor> ConcatForward(
                            ->cuda_stream();
 
   int64_t total = N * K_total * D;
+  if (!total) return output;
   int threads_per_block = 256;
   int num_blocks =
       static_cast<int>((total + threads_per_block - 1) / threads_per_block);
 
   core::cuda::DispatchCudaFunc<INFINI_ALL_NUMERIC_TYPES>(
       dtype,
-      [=, &inputs, &host_offsets]<typename T>() {
-        std::vector<const T *> host_input_ptrs;
-        host_input_ptrs.reserve(inputs.size());
-        for (const auto &t : inputs) {
-          host_input_ptrs.push_back(static_cast<const T *>(t->DataPtr()));
-        }
-
-        const T **device_input_ptrs = nullptr;
-        int64_t *device_offsets = nullptr;
-
-        CUDA_CHECK(cudaMallocAsync(&device_input_ptrs, sizeof(T *) * num_inputs,
-                                   stream));
-        CUDA_CHECK(cudaMemcpyAsync(device_input_ptrs, host_input_ptrs.data(),
+      [&]<typename T>() {
+        auto read = ReadInputs<T>(inputs);
+        AsyncDeviceBuffer<const T *> device_input_ptrs(
+            static_cast<size_t>(num_inputs), stream);
+        CUDA_CHECK(cudaMemcpyAsync(device_input_ptrs.data, read.pointers.data(),
                                    sizeof(T *) * num_inputs,
                                    cudaMemcpyHostToDevice, stream));
 
-        CUDA_CHECK(cudaMallocAsync(&device_offsets,
-                                   sizeof(int64_t) * (num_inputs + 1), stream));
-        CUDA_CHECK(cudaMemcpyAsync(device_offsets, host_offsets.data(),
+        AsyncDeviceBuffer<int64_t> device_offsets(
+            static_cast<size_t>(num_inputs + 1), stream);
+        CUDA_CHECK(cudaMemcpyAsync(device_offsets.data, host_offsets.data(),
                                    sizeof(int64_t) * (num_inputs + 1),
                                    cudaMemcpyHostToDevice, stream));
 
-        ConcatForwardKernel<T><<<num_blocks, threads_per_block, 0, stream>>>(
-            device_input_ptrs, static_cast<T *>(output->DataPtr()),
-            device_offsets, N, D, num_inputs, K_total);
-
-        CUDA_CHECK(cudaFreeAsync(device_input_ptrs, stream));
-        CUDA_CHECK(cudaFreeAsync(device_offsets, stream));
+        WriteOutput(*output, [&](void *ptr) {
+          ConcatForwardKernel<T><<<num_blocks, threads_per_block, 0, stream>>>(
+              device_input_ptrs.data, static_cast<T *>(ptr),
+              device_offsets.data, N, D, num_inputs, K_total);
+        });
       },
       "CUDA ConcatForward");
 
@@ -156,7 +150,7 @@ __global__ void ConcatBackwardKernel(const T *grad_output, T **grad_inputs,
                                      const int64_t *offsets, int64_t N,
                                      int64_t D, int64_t num_inputs,
                                      int64_t K_total) {
-  int64_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+  int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   int64_t total = N * K_total * D;
   if (idx >= total) {
     return;
@@ -232,40 +226,31 @@ std::vector<std::shared_ptr<Tensor>> ConcatBackward(
                            ->cuda_stream();
 
   int64_t total = N * K_total * D;
+  if (!total) return grads;
   int threads_per_block = 256;
   int num_blocks =
       static_cast<int>((total + threads_per_block - 1) / threads_per_block);
 
   core::cuda::DispatchCudaFunc<INFINI_ALL_NUMERIC_TYPES>(
       dtype,
-      [=, &grads, &host_offsets]<typename T>() {
-        std::vector<T *> host_ptrs;
-        host_ptrs.reserve(grads.size());
-        for (auto &t : grads) {
-          host_ptrs.push_back(static_cast<T *>(t->DataPtr()));
-        }
-
-        T **device_ptrs = nullptr;
-        int64_t *device_offsets = nullptr;
-
-        CUDA_CHECK(
-            cudaMallocAsync(&device_ptrs, sizeof(T *) * num_inputs, stream));
-        CUDA_CHECK(cudaMemcpyAsync(device_ptrs, host_ptrs.data(),
+      [&]<typename T>() {
+        const auto read = ReadDense(grad_output.get());
+        auto write = WriteOutputs<T>(grads);
+        AsyncDeviceBuffer<T *> device_ptrs(static_cast<size_t>(num_inputs),
+                                           stream);
+        CUDA_CHECK(cudaMemcpyAsync(device_ptrs.data, write.pointers.data(),
                                    sizeof(T *) * num_inputs,
                                    cudaMemcpyHostToDevice, stream));
 
-        CUDA_CHECK(cudaMallocAsync(&device_offsets,
-                                   sizeof(int64_t) * (num_inputs + 1), stream));
-        CUDA_CHECK(cudaMemcpyAsync(device_offsets, host_offsets.data(),
+        AsyncDeviceBuffer<int64_t> device_offsets(
+            static_cast<size_t>(num_inputs + 1), stream);
+        CUDA_CHECK(cudaMemcpyAsync(device_offsets.data, host_offsets.data(),
                                    sizeof(int64_t) * (num_inputs + 1),
                                    cudaMemcpyHostToDevice, stream));
 
         ConcatBackwardKernel<T><<<num_blocks, threads_per_block, 0, stream>>>(
-            static_cast<const T *>(grad_output->DataPtr()), device_ptrs,
-            device_offsets, N, D, num_inputs, K_total);
-
-        CUDA_CHECK(cudaFreeAsync(device_ptrs, stream));
-        CUDA_CHECK(cudaFreeAsync(device_offsets, stream));
+            static_cast<const T *>(read.data), device_ptrs.data,
+            device_offsets.data, N, D, num_inputs, K_total);
       },
       "CUDA ConcatBackward");
 

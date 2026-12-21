@@ -10,6 +10,7 @@
 #include "infini_train/include/tensor.h"
 
 #include "infini_train/src/core/runtime/cpu/cpu_dispatch.h"
+#include "infini_train/src/kernels/output.h"
 #include "infini_train/src/layout_dispatch.h"
 
 namespace infini_train::kernels::cpu {
@@ -31,10 +32,12 @@ void FillStrided(Tensor &tensor, Scalar scalar) {
 void Fill(std::shared_ptr<Tensor> tensor, Scalar scalar) {
   core::cpu::DispatchCpuFunc<INFINI_ALL_NUMERIC_TYPES>(
       tensor->Dtype(),
-      [=]<typename T>() {
-        auto data = reinterpret_cast<T *>(tensor->DataPtr());
-        const T casted_value = scalar.to<T>();
-        std::fill(data, data + tensor->NumElements(), casted_value);
+      [&]<typename T>() {
+        WriteTarget(*tensor, [&](void *ptr) {
+          auto data = static_cast<T *>(ptr);
+          const T casted_value = scalar.to<T>();
+          std::fill(data, data + tensor->NumElements(), casted_value);
+        });
       },
       "CPU Fill");
 }

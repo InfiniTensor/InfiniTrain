@@ -12,11 +12,12 @@
 #include "infini_train/include/autograd/function_hook.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
-#include "infini_train/include/dispatcher.h"
 #include "infini_train/include/nn/parallel/process_group.h"
 #include "infini_train/include/nn/parallel/reduce_op_type.h"
 #include "infini_train/include/nn/parallel/work.h"
 #include "infini_train/include/tensor.h"
+
+#include "infini_train/src/layout_dispatch.h"
 
 namespace infini_train::nn::parallel {
 namespace {
@@ -438,10 +439,7 @@ void Reducer::FinalizeBucketDense(size_t bucket_index) {
   // NOTE(zbl): Assume mutex is on when entering this function
   auto &bucket = buckets_.at(bucket_index);
   if (gradient_scaling_factor_ != 1.f) {
-    auto kernel = Dispatcher::Instance().GetKernel(
-        {bucket.contents->GetDevice().type(), "AccumulateGrad"});
-    kernel.Call<void>(bucket.contents, gradient_scaling_factor_ - 1.f,
-                      bucket.contents);
+    ScaleGradient(bucket.contents, gradient_scaling_factor_);
   }
   if (comm_hook_) {
     std::vector<std::shared_ptr<Tensor>> bucket_view{bucket.contents};

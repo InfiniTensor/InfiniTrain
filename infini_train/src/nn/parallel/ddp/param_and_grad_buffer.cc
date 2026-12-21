@@ -10,13 +10,14 @@
 #include "glog/logging.h"
 
 #include "infini_train/include/device.h"
-#include "infini_train/include/dispatcher.h"
 #include "infini_train/include/nn/parallel/ddp/distributed_data_parallel_config.h"
 #include "infini_train/include/nn/parallel/process_group.h"
 #include "infini_train/include/nn/parallel/rank.h"
 #include "infini_train/include/nn/parallel/reduce_op_type.h"
 #include "infini_train/include/nn/parallel/work.h"
 #include "infini_train/include/tensor.h"
+
+#include "infini_train/src/layout_dispatch.h"
 
 namespace infini_train::nn::parallel {
 
@@ -143,9 +144,7 @@ void ParamAndGradBucket::ScaleGradients(float scaling_factor) {
   if (!grad_data_ || scaling_factor == 1.f) {
     return;
   }
-  auto kernel = Dispatcher::Instance().GetKernel(
-      {grad_data_->GetDevice().type(), "AccumulateGrad"});
-  kernel.Call<void>(grad_data_, scaling_factor - 1.f, grad_data_);
+  ScaleGradient(grad_data_, scaling_factor);
 }
 
 ParamAndGradBucketGroup::ParamAndGradBucketGroup(
@@ -305,10 +304,7 @@ void ParamAndGradBucketGroup::AccumulateParamGrad(
   if (overwrite) {
     bucket_grad_view->CopyFrom(*grad);
   } else {
-    auto device = parameter->GetDevice();
-    auto kernel =
-        Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
-    kernel.Call<void>(grad, learning_rate, bucket_grad_view);
+    AccumulateGradient(grad, learning_rate, bucket_grad_view);
   }
 }
 
@@ -385,11 +381,7 @@ void ParamAndGradBucketGroup::StartGradSync() {
         temp_full_grad_buffer_list_[i] = full_grad_buffer;
       }
       if (bucket->gradient_scaling_factor() != 1.f) {
-        auto kernel = Dispatcher::Instance().GetKernel(
-            {full_grad_buffer->GetDevice().type(), "AccumulateGrad"});
-        kernel.Call<void>(full_grad_buffer,
-                          bucket->gradient_scaling_factor() - 1.f,
-                          full_grad_buffer);
+        ScaleGradient(full_grad_buffer, bucket->gradient_scaling_factor());
       }
       CHECK(grad_shard_buffer_list_[i])
           << "ParamAndGradBucketGroup: grad shard buffer missing.";

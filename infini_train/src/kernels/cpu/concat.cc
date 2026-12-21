@@ -1,6 +1,5 @@
 #include <stdint.h>
 
-#include <algorithm>
 #include <cstddef>
 #include <cstring>
 #include <functional>
@@ -16,6 +15,8 @@
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
+
+#include "infini_train/src/kernels/output.h"
 
 namespace infini_train::kernels::cpu {
 
@@ -60,24 +61,20 @@ std::shared_ptr<Tensor> ConcatForward(
   const int64_t inner_size =
       std::accumulate(output_dims.begin() + dim + 1, output_dims.end(), 1LL,
                       std::multiplies<int64_t>());
-  const size_t elem_size = kDataTypeToSize.at(dtype);
-
-  auto *dst_ptr_base = static_cast<std::byte *>(output->DataPtr());
-  for (int64_t n = 0; n < outer_size; ++n) {
-    int64_t offset_k = 0;
-    auto *dst_block = dst_ptr_base + n * K_total * inner_size * elem_size;
-
+  const size_t width = inner_size * kDataTypeToSize.at(dtype);
+  WriteOutput(*output, [&](void *ptr) {
+    auto *dst = static_cast<std::byte *>(ptr);
+    size_t offset = 0;
     for (size_t i = 0; i < inputs.size(); ++i) {
-      const int64_t Ki = Ks[i];
-      const auto *src_ptr =
-          static_cast<const std::byte *>(inputs[i]->DataPtr()) +
-          n * Ki * inner_size * elem_size;
-      auto *dst_ptr = dst_block + offset_k * inner_size * elem_size;
-      std::memcpy(dst_ptr, src_ptr,
-                  static_cast<size_t>(Ki) * inner_size * elem_size);
-      offset_k += Ki;
+      const auto input = ReadDense(inputs[i].get());
+      const auto *src = static_cast<const std::byte *>(input.data);
+      const size_t block = Ks[i] * width;
+      if (!block) continue;
+      for (int64_t n = 0; n < outer_size; ++n)
+        std::memcpy(dst + n * K_total * width + offset, src + n * block, block);
+      offset += block;
     }
-  }
+  });
 
   return output;
 }
@@ -120,31 +117,24 @@ std::vector<std::shared_ptr<Tensor>> ConcatBackward(
       input_dims_list[0].begin() + dim + 1, input_dims_list[0].end(), 1LL,
       std::multiplies<int64_t>());
   const int64_t K_total = std::accumulate(Ks.begin(), Ks.end(), int64_t{0});
-  const size_t elem_size = sizeof(float);
-
-  auto dtype = grad_output->Dtype();
-  CHECK(dtype == DataType::kFLOAT32) << "CPU ConcatBackward assumes float32";
+  const auto dtype = grad_output->Dtype();
+  const size_t width = inner_size * kDataTypeToSize.at(dtype);
+  const auto read = ReadDense(grad_output.get());
+  const auto *src = static_cast<const std::byte *>(read.data);
   std::vector<std::shared_ptr<Tensor>> grads;
   grads.reserve(input_dims_list.size());
-  for (const auto &d : input_dims_list) {
-    grads.emplace_back(std::make_shared<Tensor>(d, DataType::kFLOAT32));
-  }
-
-  const float *src_base = static_cast<const float *>(grad_output->DataPtr());
-
-  for (int64_t n = 0; n < outer_size; ++n) {
-    int64_t offset_k = 0;
-    const float *src_block = src_base + n * K_total * inner_size;
-
-    for (size_t i = 0; i < grads.size(); ++i) {
-      const int64_t Ki = Ks[i];
-      const float *src_ptr = src_block + offset_k * inner_size;
-      float *dst_ptr =
-          static_cast<float *>(grads[i]->DataPtr()) + n * Ki * inner_size;
-      std::memcpy(dst_ptr, src_ptr,
-                  static_cast<size_t>(Ki) * inner_size * elem_size);
-      offset_k += Ki;
-    }
+  size_t offset = 0;
+  for (size_t i = 0; i < input_dims_list.size(); ++i) {
+    auto grad = std::make_shared<Tensor>(input_dims_list[i], dtype);
+    const size_t block = Ks[i] * width;
+    WriteOutput(*grad, [&](void *ptr) {
+      auto *dst = static_cast<std::byte *>(ptr);
+      if (!block) return;
+      for (int64_t n = 0; n < outer_size; ++n)
+        std::memcpy(dst + n * block, src + n * K_total * width + offset, block);
+    });
+    offset += block;
+    grads.push_back(grad);
   }
 
   return grads;

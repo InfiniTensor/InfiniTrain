@@ -1,6 +1,7 @@
 #include "infini_train/include/nn/modules/transformer/moe/moe_utils.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <ostream>
 
 #include "glog/logging.h"
@@ -83,10 +84,9 @@ PermutationMetadata BuildPermutationMetadata(
   CHECK_GT(num_tokens, 0);
   CHECK_GT(num_experts, 0);
 
-  Tensor routing_map_cpu_storage = routing_map->To(Device());
-  auto routing_map_cpu = std::make_shared<Tensor>(routing_map_cpu_storage);
+  const Tensor routing_map_cpu = routing_map->To(Device());
   const auto *routing_map_ptr =
-      static_cast<const bool *>(routing_map_cpu->DataPtr());
+      static_cast<const bool *>(routing_map_cpu.DataPtr());
 
   std::vector<int64_t> sorted_indices_host;
   std::vector<int64_t> selected_probs_indices_host;
@@ -119,21 +119,18 @@ PermutationMetadata BuildPermutationMetadata(
                                DataType::kINT64, Device());
   auto tokens_per_expert_cpu = std::make_shared<Tensor>(
       std::vector<int64_t>{num_experts}, DataType::kINT64, Device());
-  auto *sorted_indices_ptr =
-      static_cast<int64_t *>(sorted_indices_cpu->DataPtr());
-  auto *selected_probs_indices_ptr =
-      static_cast<int64_t *>(selected_probs_indices_cpu->DataPtr());
-  auto *expanded_sorted_indices_ptr =
-      static_cast<int64_t *>(expanded_sorted_indices_cpu->DataPtr());
-  auto *tokens_per_expert_ptr =
-      static_cast<int64_t *>(tokens_per_expert_cpu->DataPtr());
-  for (int64_t idx = 0; idx < num_dispatched_tokens; ++idx) {
-    sorted_indices_ptr[idx] = sorted_indices_host[idx];
-    selected_probs_indices_ptr[idx] = selected_probs_indices_host[idx];
-    expanded_sorted_indices_ptr[idx] = sorted_indices_host[idx];
+  if (num_dispatched_tokens > 0) {
+    const size_t dispatched_bytes =
+        static_cast<size_t>(num_dispatched_tokens) * sizeof(int64_t);
+    sorted_indices_cpu->CopyFromHost(sorted_indices_host.data(),
+                                     dispatched_bytes);
+    selected_probs_indices_cpu->CopyFromHost(selected_probs_indices_host.data(),
+                                             dispatched_bytes);
+    expanded_sorted_indices_cpu->CopyFromHost(sorted_indices_host.data(),
+                                              dispatched_bytes);
   }
-  std::copy(tokens_per_expert.begin(), tokens_per_expert.end(),
-            tokens_per_expert_ptr);
+  tokens_per_expert_cpu->CopyFromHost(
+      tokens_per_expert.data(), tokens_per_expert.size() * sizeof(int64_t));
   auto to_device = [&](const std::shared_ptr<Tensor> &cpu_tensor)
       -> std::shared_ptr<Tensor> {
     if (routing_map->GetDevice().type() == Device::DeviceType::kCPU) {

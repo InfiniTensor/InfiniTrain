@@ -49,6 +49,10 @@ std::vector<std::shared_ptr<Tensor>> AccumulateGrad::Backward(
     const bool overwrite = tensor_->ConsumeGradOverwriteFlag();
     auto pre_hook = tensor_->pre_accumulate_grad_hook();
     if (pre_hook) {
+      // Add can forward one read-only seed to multiple leaves. Both hook
+      // entry points may write their argument in place.
+      if (layout_options_.shared_views)
+        grad_output = grad_output->CopyLogical(true);
       if (pre_hook->TryBypassAccumulate(tensor_, grad_output, overwrite,
                                         learning_rate_)) {
         tensor_->ResetAccumulator();

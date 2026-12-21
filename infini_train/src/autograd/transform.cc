@@ -113,13 +113,20 @@ std::vector<std::shared_ptr<Tensor>> Mask::Forward(
       {device, "MaskForward"}, input, mask_, value_)};
 }
 
+void Mask::SetupContext(const std::vector<std::shared_ptr<Tensor>> &,
+                        const std::vector<std::shared_ptr<Tensor>> &) {
+  ctx_.SaveForBackward({mask_});
+  mask_.reset();
+}
+
 std::vector<std::shared_ptr<Tensor>> Mask::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
   const auto &grad_output = grad_outputs[0];
+  auto mask = ctx_.GetSavedTensors().at(0);
 
   auto device = grad_output->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "MaskBackward"}, grad_output, mask_)};
+      {device, "MaskBackward"}, grad_output, mask)};
 }
 
 std::vector<std::shared_ptr<Tensor>> RepeatInterleave::Forward(
@@ -210,6 +217,7 @@ std::vector<std::shared_ptr<Tensor>> Split::Forward(
 void Split::SetupContext(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors,
     const std::vector<std::shared_ptr<Tensor>> &) {
+  dtype_ = input_tensors[0]->Dtype();
   input_dims_ = input_tensors[0]->Dims();
   device_ = input_tensors[0]->GetDevice();
 }
@@ -233,8 +241,7 @@ std::vector<std::shared_ptr<Tensor>> Split::Backward(
     throw std::invalid_argument("Split gradient count mismatch");
   // Logical segments are disjoint even if the original input was expanded.
   // Leave the reduction of repeated addresses to its own Expand node.
-  auto grad =
-      std::make_shared<Tensor>(input_dims_, DataType::kFLOAT32, device_);
+  auto grad = std::make_shared<Tensor>(input_dims_, dtype_, device_);
   if (std::any_of(grad_outputs.begin(), grad_outputs.end(),
                   [](const auto &dy) { return !dy; }))
     grad->Fill(0.f);
@@ -271,7 +278,9 @@ void Stack::SetupContext(
 
 std::vector<std::shared_ptr<Tensor>> Stack::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
-  const auto &grad_output = grad_outputs[0];
+  LayoutPlan plan("Stack", true);
+  plan.PlanLayout({{*grad_outputs[0], LayoutRole::kRead}}, "StackBackward");
+  auto grad_output = plan.PrepareRead(grad_outputs[0], 0);
 
   auto device = grad_output->GetDevice().type();
   return {Dispatcher::Instance().Call<std::vector<std::shared_ptr<Tensor>>>(
@@ -297,7 +306,9 @@ void Concat::SetupContext(
 
 std::vector<std::shared_ptr<Tensor>> Concat::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
-  const auto &grad_output = grad_outputs[0];
+  LayoutPlan plan("Concat", true);
+  plan.PlanLayout({{*grad_outputs[0], LayoutRole::kRead}}, "ConcatBackward");
+  auto grad_output = plan.PrepareRead(grad_outputs[0], 0);
 
   auto device = grad_output->GetDevice().type();
   auto kernel = Dispatcher::Instance().GetKernel({device, "ConcatBackward"});

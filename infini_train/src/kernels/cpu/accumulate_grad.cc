@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstddef>
 #include <memory>
+#include <optional>
 
 #include "infini_train/include/common/cpu/common_cpu.h"
 #include "infini_train/include/device.h"
@@ -11,6 +12,7 @@
 #include "infini_train/include/tensor.h"
 
 #include "infini_train/src/core/runtime/cpu/cpu_dispatch.h"
+#include "infini_train/src/kernels/output.h"
 #include "infini_train/src/layout_dispatch.h"
 
 namespace infini_train::kernels::cpu {
@@ -21,22 +23,27 @@ void AccumulateGrad(const std::shared_ptr<Tensor> &gradient, float rate,
   core::cpu::DispatchCpuFunc<INFINI_ALL_FLOATING_TYPES>(
       gradient->Dtype(),
       [&]<typename T>() {
-        const auto *src = static_cast<const T *>(gradient->DataPtr());
-        auto *dst = static_cast<T *>(tensor->DataPtr());
-        if constexpr (sizeof(T) < sizeof(float)) {
-          const float scale = static_cast<float>(common::cpu::Cast<T>(rate));
-          for (size_t idx = 0; idx < count; ++idx) {
-            const T delta =
-                common::cpu::Cast<T>(static_cast<float>(src[idx]) * scale);
-            dst[idx] = common::cpu::Cast<T>(static_cast<float>(dst[idx]) +
-                                            static_cast<float>(delta));
+        WriteTarget(*tensor, [&](void *dst_ptr) {
+          const bool same_tensor = gradient.get() == tensor.get();
+          const auto grad_read = same_tensor ? DenseInput{std::nullopt, dst_ptr}
+                                             : ReadDense(gradient.get());
+          const auto *src = static_cast<const T *>(grad_read.data);
+          auto *dst = static_cast<T *>(dst_ptr);
+          if constexpr (sizeof(T) < sizeof(float)) {
+            const float scale = static_cast<float>(common::cpu::Cast<T>(rate));
+            for (size_t idx = 0; idx < count; ++idx) {
+              const T delta =
+                  common::cpu::Cast<T>(static_cast<float>(src[idx]) * scale);
+              dst[idx] = common::cpu::Cast<T>(static_cast<float>(dst[idx]) +
+                                              static_cast<float>(delta));
+            }
+          } else {
+            const T scale = common::cpu::Cast<T>(rate);
+            for (size_t idx = 0; idx < count; ++idx) {
+              dst[idx] += scale * src[idx];
+            }
           }
-        } else {
-          const T scale = common::cpu::Cast<T>(rate);
-          for (size_t idx = 0; idx < count; ++idx) {
-            dst[idx] += scale * src[idx];
-          }
-        }
+        });
       },
       "CPU AccumulateGrad");
 }
@@ -44,8 +51,12 @@ void AccumulateGrad(const std::shared_ptr<Tensor> &gradient, float rate,
 void AdamAccumulateGrad(const std::shared_ptr<Tensor> &grad,
                         const std::shared_ptr<Tensor> &param,
                         const std::shared_ptr<Tensor> &m,
-                        const std::shared_ptr<Tensor> &v, float learning_rate,
-                        float beta1, float beta2, float eps, int64_t t) {
+                        const std::shared_ptr<Tensor> &v, double lr, double b1,
+                        double b2, double epsilon, int64_t t) {
+  const float learning_rate = static_cast<float>(lr);
+  const float beta1 = static_cast<float>(b1);
+  const float beta2 = static_cast<float>(b2);
+  const float eps = static_cast<float>(epsilon);
   LayoutPlan plan("Adam");
   PlanAdamUpdate(plan, *grad, *param, *m, *v);
   if (!grad->NumElements()) return;
