@@ -99,10 +99,6 @@ MNISTDataset::MNISTDataset(const std::string &dataset, bool train)
                       train ? kTrainPrefix : kTestPrefix))),
       image_dims_(image_file_.dims.begin() + 1, image_file_.dims.end()),
       label_dims_(label_file_.dims.begin() + 1, label_file_.dims.end()),
-      image_size_in_bytes_(kSN3TypeToSize.at(image_file_.type) *
-                           std::accumulate(image_dims_.begin(),
-                                           image_dims_.end(), 1,
-                                           std::multiplies<int>())),
       label_size_in_bytes_(kSN3TypeToSize.at(label_file_.type) *
                            std::accumulate(label_dims_.begin(),
                                            label_dims_.end(), 1,
@@ -135,9 +131,12 @@ MNISTDataset::MNISTDataset(const std::string &dataset, bool train)
 std::pair<std::shared_ptr<infini_train::Tensor>,
           std::shared_ptr<infini_train::Tensor>>
 MNISTDataset::operator[](size_t idx) const {
-  CHECK_LT(idx, image_file_.dims[0]);
+  const size_t num_images = Size();
+  CHECK_LT(idx, num_images);
+  const size_t image_size_in_bytes =
+      image_file_.tensor.SizeInBytes() / num_images;
   return {std::make_shared<infini_train::Tensor>(
-              image_file_.tensor, idx * image_size_in_bytes_, image_dims_),
+              image_file_.tensor, idx * image_size_in_bytes, image_dims_),
           std::make_shared<infini_train::Tensor>(
               label_file_.tensor, idx * label_size_in_bytes_, label_dims_)};
 }
