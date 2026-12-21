@@ -46,6 +46,30 @@ __global__ void SplitBackwardKernel(const T *const *grad_outputs, T *grad_input,
   grad_input[(n * H_in + h) * W + w] = value;
 }
 
+// Merge three split gradients directly into [B,T,3,H,D], including a
+// transposed key. One pass, independent of the input row pitches.
+template <class T>
+struct HeadGradient {
+  const T *data;
+  int64_t b, t, h, d;
+};
+
+template <class T>
+__global__ void MergeHeads(HeadGradient<T> q, HeadGradient<T> k,
+                           HeadGradient<T> v, T *out, int n, int tokens,
+                           int heads, int width) {
+  unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  int row = i / width;
+  int h = row % heads;
+  row /= heads;
+  int group = row % 3;
+  row /= 3;
+  auto x = group == 0 ? q : (group == 1 ? k : v);
+  out[i] = x.data[(row / tokens) * x.b + (row % tokens) * x.t + h * x.h +
+                  (i % width) * x.d];
+}
+
 template <typename T>
 std::shared_ptr<Tensor> LaunchSplitBackward(
     const std::vector<int64_t> &input_dims, int64_t split_size, int dim,
@@ -59,7 +83,6 @@ std::shared_ptr<Tensor> LaunchSplitBackward(
   auto grad_input =
       std::make_shared<Tensor>(input_dims, dtype, grad->GetDevice());
   if (!grad_input->NumElements()) return grad_input;
-
   int64_t N = std::accumulate(input_dims.begin(), input_dims.begin() + dim, 1,
                               std::multiplies<int64_t>());
   int64_t W = std::accumulate(input_dims.begin() + dim + 1, input_dims.end(), 1,
@@ -72,6 +95,22 @@ std::shared_ptr<Tensor> LaunchSplitBackward(
                            infini_train::core::GetDeviceGuardImpl(device.type())
                                ->GetStream(device))
                            ->cuda_stream();
+  if (input_dims.size() == 5 && dim == 2 && split_size == 1 && H_in == 3 &&
+      num_splits == 3 && grad_input->NumElements() <= INT32_MAX) {
+    auto arg = [&](int i) {
+      const auto &x = grad_outputs[i];
+      CHECK(x->Dtype() == dtype);
+      const auto &s = x->Strides();
+      return HeadGradient<T>{static_cast<const T *>(x->DataPtr()), s[0], s[1],
+                             s[3], s[4]};
+    };
+    auto n = grad_input->NumElements();
+    MergeHeads<<<(n + 255) / 256, 256, 0, stream>>>(
+        arg(0), arg(1), arg(2), static_cast<T *>(grad_input->DataPtr()), n,
+        input_dims[1], input_dims[3], input_dims[4]);
+    CUDA_CHECK(cudaGetLastError());
+    return grad_input;
+  }
   grad_input->Fill(0.0);
   std::vector<std::shared_ptr<Tensor>> packed;
   // init the array of grad_output ptrs

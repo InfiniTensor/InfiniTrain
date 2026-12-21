@@ -63,8 +63,9 @@ void RunMatmul(Device device, std::shared_ptr<Tensor> a,
 }
 }  // namespace
 
-std::shared_ptr<Tensor> MatmulForward(const std::shared_ptr<Tensor> &input,
-                                      const std::shared_ptr<Tensor> &other) {
+static std::shared_ptr<Tensor> MatmulImpl(
+    bool interleave, const std::shared_ptr<Tensor> &input,
+    const std::shared_ptr<Tensor> &other) {
   /*
    output[*, m, n] = input[*, m, k] * other[*, k, n]
    */
@@ -93,6 +94,10 @@ std::shared_ptr<Tensor> MatmulForward(const std::shared_ptr<Tensor> &input,
       std::make_shared<Tensor>(output_dims, dtype, input->GetDevice());
 
   auto device = input->GetDevice();
+  const bool indexed =
+      interleave && input_dims.size() == 4 && input_dims[1] > 1;
+  const auto heads = indexed ? input_dims[1] : 1;
+  CHECK_LE(n * heads, INT32_MAX);
 
   // cuBLAS is colmun-major
   // output = input * other --> output.T = other.T * input.T
@@ -114,18 +119,31 @@ std::shared_ptr<Tensor> MatmulForward(const std::shared_ptr<Tensor> &input,
                 .B = input->DataPtr(),
                 .ldb = static_cast<int>(k),
                 .C = output->DataPtr(),
-                .ldc = static_cast<int>(n),
+                .ldc = static_cast<int>(n * heads),
                 .alpha = 1.0f,
                 .beta = 0.0f,
                 .batch_count = static_cast<int>(bs),
                 .stride_a = bs > 1 ? n * k : 0,
                 .stride_b = bs > 1 ? k * m : 0,
-                .stride_c = bs > 1 ? m * n : 0,
+                .stride_c = indexed ? n : (bs > 1 ? m * n : 0),
                 .input_dtype = dtype,
                 .output_dtype = dtype,
             });
 
+  if (indexed)
+    return std::make_shared<Tensor>(
+        *output, output_dims,
+        std::vector<int64_t>{m * n * heads, n, n * heads, 1});
   return output;
+}
+
+std::shared_ptr<Tensor> MatmulForward(const std::shared_ptr<Tensor> &a,
+                                      const std::shared_ptr<Tensor> &b) {
+  return MatmulImpl(false, a, b);
+}
+std::shared_ptr<Tensor> AttentionMatmulForward(
+    const std::shared_ptr<Tensor> &a, const std::shared_ptr<Tensor> &b) {
+  return MatmulImpl(true, a, b);
 }
 
 std::shared_ptr<Tensor> MatmulBackwardInput(
@@ -292,6 +310,7 @@ std::shared_ptr<Tensor> MatmulBackwardOther(
                   infini_train::kernels::cuda::kernel_name)
 
 REGISTER_CUDA_MATMUL_KERNEL(MatmulForward)
+REGISTER_CUDA_MATMUL_KERNEL(AttentionMatmulForward)
 REGISTER_CUDA_MATMUL_KERNEL(MatmulBackwardInput)
 REGISTER_CUDA_MATMUL_KERNEL(MatmulBackwardOther)
 
