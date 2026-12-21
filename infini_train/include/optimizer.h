@@ -68,13 +68,24 @@ inline constexpr std::string_view kAdamStepKey = "adam.t";
 
 class SGD : public Optimizer {
  public:
-  SGD(const std::vector<std::shared_ptr<Tensor>> &params, float learning_rate);
-  SGD(const NamedParameterList &named_params, float learning_rate);
+  SGD(const std::vector<std::shared_ptr<Tensor>> &params, float learning_rate,
+      float momentum = 0, float weight_decay = 0);
+  SGD(const NamedParameterList &named_params, float learning_rate,
+      float momentum = 0, float weight_decay = 0);
 
   void Step() override;
 
+  std::unordered_map<std::string, std::shared_ptr<Tensor>> StateDict()
+      const override;
+  void LoadStateDict(
+      const std::unordered_map<std::string, std::shared_ptr<Tensor>> &state)
+      override;
   static OptimizerCreator Create(float learning_rate);
   static OptimizerCreatorNamed CreateNamed(float learning_rate);
+
+ private:
+  float momentum_, weight_decay_;
+  std::unordered_map<std::string, std::shared_ptr<Tensor>> velocity_;
 };
 
 class Adam : public Optimizer {
