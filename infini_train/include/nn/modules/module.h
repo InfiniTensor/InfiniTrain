@@ -68,7 +68,7 @@ class Module : public std::enable_shared_from_this<Module> {
   explicit Module(const std::string &type);
   Module(const Module &) = default;
 
-  virtual ~Module() {};
+  virtual ~Module(){};
 
   const std::string &type() const;
 
