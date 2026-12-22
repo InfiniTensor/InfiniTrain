@@ -12,6 +12,7 @@
 #include <numeric>
 #include <sstream>
 #include <unordered_map>
+#include <utility>
 
 #include "Eigen/Dense"
 #include "glog/logging.h"
@@ -58,14 +59,56 @@ Device TensorBuffer::GetDevice() const { return device_; }
 
 size_t TensorBuffer::Size() const { return size_; }
 
+namespace {
+std::vector<int64_t> DenseStrides(const std::vector<int64_t> &dims) {
+  std::vector<int64_t> strides(dims.size());
+  int64_t stride = 1;
+  for (size_t i = dims.size(); i > 0; --i) {
+    CHECK_GE(dims[i - 1], 0);
+    strides[i - 1] = stride;
+    const int64_t extent = std::max<int64_t>(dims[i - 1], 1);
+    CHECK_LE(stride, std::numeric_limits<int64_t>::max() / extent);
+    stride *= extent;
+  }
+  return strides;
+}
+
+size_t ElementCount(const std::vector<int64_t> &dims) {
+  return std::accumulate(dims.begin(), dims.end(), int64_t{1},
+                         std::multiplies<int64_t>());
+}
+
+bool IsDenseLayout(const std::vector<int64_t> &dims,
+                   const std::vector<int64_t> &strides) {
+  if (dims.size() != strides.size()) {
+    return false;
+  }
+  if (std::find(dims.begin(), dims.end(), 0) != dims.end()) {
+    return true;
+  }
+
+  int64_t expected_stride = 1;
+  for (size_t i = dims.size(); i > 0; --i) {
+    if (dims[i - 1] > 1 && strides[i - 1] != expected_stride) {
+      return false;
+    }
+    expected_stride *= dims[i - 1];
+  }
+  return true;
+}
+}  // namespace
+
 // Tensor implementation
 Tensor::Tensor(const std::vector<int64_t> &dims, DataType dtype, Device device,
                bool requires_grad)
-    : dims_(dims), dtype_(dtype), requires_grad_(requires_grad) {
-  num_elements_ =
-      std::accumulate(dims.begin(), dims.end(), 1, std::multiplies<int64_t>());
-  buffer_ = std::make_shared<TensorBuffer>(
-      device, kDataTypeToSize.at(dtype) * num_elements_);
+    : dims_(dims),
+      strides_(DenseStrides(dims)),
+      num_elements_(ElementCount(dims)),
+      dtype_(dtype),
+      requires_grad_(requires_grad) {
+  CHECK_LE(num_elements_,
+           std::numeric_limits<size_t>::max() / kDataTypeToSize.at(dtype));
+  buffer_ = std::make_shared<TensorBuffer>(device, SizeInBytes());
 }
 
 Tensor::Tensor(const Tensor &tensor, size_t offset,
@@ -73,26 +116,25 @@ Tensor::Tensor(const Tensor &tensor, size_t offset,
     : buffer_(tensor.buffer_),
       offset_(tensor.offset_ + offset),
       dims_(dims),
-      num_elements_(std::accumulate(dims.begin(), dims.end(), 1,
-                                    std::multiplies<int64_t>())),
+      strides_(offset == 0 && dims == tensor.dims_ ? tensor.strides_
+                                                   : DenseStrides(dims)),
+      num_elements_(ElementCount(dims)),
       dtype_(tensor.dtype_),
       is_expert_parallel_(tensor.is_expert_parallel_) {
-  CHECK_LE(offset_ + kDataTypeToSize.at(dtype_) * num_elements_,
-           buffer_->Size());
+  CHECK_LE(offset, buffer_->Size() - tensor.offset_);
+  if (offset != 0 || dims != tensor.dims_) {
+    CHECK(IsContiguous());
+    CHECK_LE(num_elements_,
+             (buffer_->Size() - offset_) / kDataTypeToSize.at(dtype_));
+  }
   sequence_parallel_ = tensor.sequence_parallel_;
 }
 
 Tensor::Tensor(const float *data, const std::vector<int64_t> &dims,
                DataType dtype, Device device)
-    : dims_(dims),
-      dtype_(dtype),
-      num_elements_(std::accumulate(dims.begin(), dims.end(), 1,
-                                    std::multiplies<int64_t>())) {
+    : Tensor(dims, dtype, device) {
   // TODO(dcj): support more datatype
   CHECK(dtype == DataType::kFLOAT32);
-
-  buffer_ = std::make_shared<TensorBuffer>(
-      device, kDataTypeToSize.at(dtype) * num_elements_);
 
   core::DeviceGuard guard(device);
   auto *impl = core::GetDeviceGuardImpl(device.type());
@@ -135,6 +177,16 @@ size_t Tensor::SizeInBytes() const {
 
 const std::vector<int64_t> &Tensor::Dims() const { return dims_; }
 
+const std::vector<int64_t> &Tensor::Strides() const { return strides_; }
+
+size_t Tensor::StorageOffset() const {
+  return buffer_ ? offset_ / kDataTypeToSize.at(dtype_) : 0;
+}
+
+bool Tensor::SharesStorageWith(const Tensor &other) const {
+  return buffer_ && buffer_ == other.buffer_;
+}
+
 size_t Tensor::NumElements() const { return num_elements_; }
 
 DataType Tensor::Dtype() const { return dtype_; }
@@ -175,6 +227,12 @@ Tensor::EigenVector() {
 
 Tensor Tensor::To(Device device) {
   const auto buffer_device = buffer_->GetDevice();
+  if (device != buffer_device && !IsContiguous()) {
+    auto contiguous = Detach()->Contiguous();
+    contiguous->requires_grad_ = requires_grad_;
+    contiguous->grad_ = grad_;
+    return contiguous->To(device);
+  }
   if (device == buffer_device) {
     auto new_tensor = Tensor(*this, 0, dims_);
     new_tensor.requires_grad_ = requires_grad_;
@@ -245,8 +303,11 @@ Tensor Tensor::To(DataType dtype) {
   core::DeviceGuard guard(device);
 
   auto kernel = Dispatcher::Instance().GetKernel({device.type(), "Cast"});
-  auto new_tensor =
-      *kernel.Call<std::shared_ptr<Tensor>>(shared_from_this(), dtype);
+  auto input = IsContiguous() ? shared_from_this() : Detach();
+  if (device.type() != Device::DeviceType::kCUDA && !input->IsContiguous()) {
+    input = input->Contiguous();
+  }
+  auto new_tensor = *kernel.Call<std::shared_ptr<Tensor>>(input, dtype);
 
   if (grad_) {
     new_tensor.grad_ = std::make_unique<Tensor>(grad_->To(dtype));
@@ -266,6 +327,11 @@ void Tensor::CopyFrom(const Tensor &src) {
       << "Tensor::CopyFrom element count mismatch";
   CHECK(Dims() == src.Dims()) << "Tensor::CopyFrom shape mismatch";
 
+  CHECK(IsContiguous()) << "Tensor::CopyFrom requires a contiguous destination";
+  if (!src.IsContiguous()) {
+    CopyFrom(*src.Detach()->Contiguous());
+    return;
+  }
   const size_t nbytes = SizeInBytes();
   const Device dst_dev = GetDevice();
   const Device src_dev = src.GetDevice();
@@ -468,6 +534,27 @@ std::vector<std::shared_ptr<Tensor>> Tensor::Split(int split_size, int dim) {
       ->Apply({shared_from_this()});
 }
 
+std::vector<std::shared_ptr<Tensor>> Tensor::Chunk(int chunks, int dim) {
+  CHECK_GT(chunks, 0);
+  const auto rank = static_cast<int>(dims_.size());
+  if (dim < 0) {
+    dim += rank;
+  }
+  CHECK_GE(dim, 0);
+  CHECK_LT(dim, rank);
+  if (dims_[dim] == 0) {
+    std::vector<std::shared_ptr<Tensor>> result;
+    result.reserve(chunks);
+    for (int i = 0; i < chunks; ++i) {
+      result.emplace_back(Narrow(dim, 0, 0));
+    }
+    return result;
+  }
+  const int64_t split_size = 1 + (dims_[dim] - 1) / chunks;
+  CHECK_LE(split_size, std::numeric_limits<int>::max());
+  return Split(static_cast<int>(split_size), dim);
+}
+
 std::shared_ptr<Tensor> Tensor::Gather(int dim,
                                        const std::shared_ptr<Tensor> &index) {
   CHECK(GetDevice() == index->GetDevice())
@@ -484,20 +571,148 @@ std::shared_ptr<Tensor> Tensor::RepeatInterleave(int64_t repeat, int64_t dim) {
       ->Apply({shared_from_this()})[0];
 }
 
+std::vector<int64_t> Tensor::InferShape(
+    const std::vector<int64_t> &dims) const {
+  auto shape = dims;
+  size_t inferred_dim = dims.size();
+  for (size_t i = 0; i < dims.size(); ++i) {
+    if (dims[i] == -1) {
+      CHECK_EQ(inferred_dim, dims.size())
+          << "Only one dimension can be inferred";
+      inferred_dim = i;
+      shape[i] = 1;
+    }
+  }
+  DenseStrides(shape);
+  const size_t known_elements = ElementCount(shape);
+  if (inferred_dim != dims.size()) {
+    CHECK_GT(known_elements, 0)
+        << "Cannot infer a dimension with zero known elements";
+    CHECK_EQ(num_elements_ % known_elements, 0);
+    shape[inferred_dim] = num_elements_ / known_elements;
+  } else {
+    CHECK_EQ(known_elements, num_elements_)
+        << "Tensor shape element count mismatch";
+  }
+  return shape;
+}
+
 std::shared_ptr<Tensor> Tensor::View(const std::vector<int64_t> &dims) {
-  return std::make_shared<autograd::NoOp>(dims)->Apply({shared_from_this()})[0];
+  return std::make_shared<autograd::NoOp>(InferShape(dims))
+      ->Apply({shared_from_this()})[0];
+}
+
+std::shared_ptr<Tensor> Tensor::Reshape(const std::vector<int64_t> &dims) {
+  const auto shape = InferShape(dims);
+  if (ViewStrides(shape)) {
+    return View(shape);
+  }
+  return Contiguous()->View(shape);
+}
+
+std::shared_ptr<Tensor> Tensor::Expand(const std::vector<int64_t> &dims) {
+  return std::make_shared<autograd::Expand>(dims)->Apply(
+      {shared_from_this()})[0];
+}
+
+std::shared_ptr<Tensor> Tensor::ViewStorage(
+    const std::vector<int64_t> &dims) const {
+  const auto strides = ViewStrides(dims);
+  CHECK(strides.has_value())
+      << "Tensor::View layout is incompatible with the requested shape";
+  return AliasView(dims, *strides, 0);
+}
+
+std::optional<std::vector<int64_t>> Tensor::ViewStrides(
+    const std::vector<int64_t> &dims) const {
+  if (dims == dims_) {
+    return strides_;
+  }
+  auto strides = DenseStrides(dims);
+  if (!IsContiguous() && !dims_.empty()) {
+    // A new dimension may subdivide a contiguous group of input dimensions,
+    // but it cannot span a gap between groups in storage.
+    int64_t output_dim = static_cast<int64_t>(dims.size()) - 1;
+    int64_t input_elements = 1;
+    int64_t output_elements = 1;
+    int64_t base_stride = strides_.back();
+    for (size_t i = dims_.size(); i > 0; --i) {
+      input_elements *= dims_[i - 1];
+      if (i > 1 && (dims_[i - 2] == 1 ||
+                    (strides_[i - 2] % input_elements == 0 &&
+                     strides_[i - 2] / input_elements == base_stride))) {
+        continue;
+      }
+      while (output_dim >= 0 &&
+             (output_elements < input_elements || dims[output_dim] == 1)) {
+        CHECK_LE(base_stride,
+                 std::numeric_limits<int64_t>::max() / output_elements);
+        strides[output_dim] = output_elements * base_stride;
+        output_elements *= dims[output_dim--];
+      }
+      if (input_elements != output_elements) {
+        return std::nullopt;
+      }
+      if (i > 1) {
+        base_stride = strides_[i - 2];
+        input_elements = 1;
+        output_elements = 1;
+      }
+    }
+    if (output_dim != -1) {
+      return std::nullopt;
+    }
+  }
+  return strides;
 }
 
 std::shared_ptr<Tensor> Tensor::Contiguous() {
+  if (!IsContiguous()) {
+    return std::make_shared<autograd::MakeContiguous>()->Apply(
+        {shared_from_this()})[0];
+  }
   return std::make_shared<autograd::NoOp>(dims_)->Apply(
       {shared_from_this()})[0];
 }
 
-// FIXME: Requires stride tracking in the Tensor class before this can be
-// implemented correctly. Currently always returns true as a placeholder. The
-// contiguous guard in elementwise.cu ensures non-contiguous tensors fall back
-// to the broadcast path.
-bool Tensor::IsContiguous() const { return true; }
+bool Tensor::IsContiguous() const { return IsDenseLayout(dims_, strides_); }
+
+std::shared_ptr<Tensor> Tensor::AliasView(const std::vector<int64_t> &dims,
+                                          const std::vector<int64_t> &strides,
+                                          size_t element_offset) const {
+  CHECK_EQ(dims.size(), strides.size());
+  const size_t item_size = kDataTypeToSize.at(dtype_);
+  const size_t available_elements = (buffer_->Size() - offset_) / item_size;
+  bool has_elements = true;
+  for (const auto dim : dims) {
+    CHECK_GE(dim, 0);
+    has_elements &= dim != 0;
+  }
+  if (!has_elements) {
+    element_offset = std::min(element_offset, available_elements);
+  } else {
+    CHECK_LT(element_offset, available_elements);
+    size_t maximum_offset = element_offset;
+    for (size_t i = 0; i < dims.size(); ++i) {
+      CHECK_GE(strides[i], 0);
+      if (dims[i] > 1) {
+        const auto extent = static_cast<size_t>(dims[i] - 1);
+        const auto stride = static_cast<size_t>(strides[i]);
+        CHECK_LE(stride, (available_elements - 1 - maximum_offset) / extent);
+        maximum_offset += extent * stride;
+      }
+    }
+  }
+  DenseStrides(dims);
+  auto result = Detach();
+  result->offset_ += element_offset * item_size;
+  result->dims_ = dims;
+  result->strides_ = strides;
+  result->num_elements_ = ElementCount(dims);
+  CHECK_LE(result->num_elements_,
+           std::numeric_limits<size_t>::max() / item_size);
+  return result;
+}
 
 std::shared_ptr<Tensor> Tensor::Flatten(int64_t start, int64_t end) {
   auto ndim = dims_.size();
@@ -518,7 +733,7 @@ std::shared_ptr<Tensor> Tensor::Flatten(int64_t start, int64_t end) {
     }
   }
 
-  return Contiguous()->View(new_shape);
+  return Reshape(new_shape);
 }
 
 std::shared_ptr<Tensor> Tensor::Squeeze(int64_t dim) {
@@ -534,7 +749,7 @@ std::shared_ptr<Tensor> Tensor::Squeeze(int64_t dim) {
 
   new_shape.erase(new_shape.begin() + dim);
 
-  return Contiguous()->View(new_shape);
+  return Reshape(new_shape);
 }
 
 std::shared_ptr<Tensor> Tensor::Unsqueeze(int64_t dim) {
@@ -547,7 +762,7 @@ std::shared_ptr<Tensor> Tensor::Unsqueeze(int64_t dim) {
   std::vector<int64_t> new_shape = dims_;
   new_shape.insert(new_shape.begin() + dim, 1);
 
-  return Contiguous()->View(new_shape);
+  return Reshape(new_shape);
 }
 
 std::shared_ptr<Tensor> Tensor::Slice(const std::vector<int64_t> &starts,
@@ -573,6 +788,29 @@ std::shared_ptr<Tensor> Tensor::Slice(int64_t dim, int64_t start, int64_t end,
   ends[dim] = end;
   steps[dim] = step;
   return Slice(starts, ends, steps);
+}
+
+std::shared_ptr<Tensor> Tensor::Narrow(int64_t dim, int64_t start,
+                                       int64_t length) {
+  const int64_t rank = dims_.size();
+  if (dim < 0) {
+    dim += rank;
+  }
+  CHECK_GE(dim, 0);
+  CHECK_LT(dim, rank);
+  if (start < 0) {
+    start += dims_[dim];
+  }
+  CHECK_GE(start, 0);
+  CHECK_LE(start, dims_[dim]);
+  CHECK_GE(length, 0);
+  CHECK_LE(length, dims_[dim] - start);
+  return Slice(dim, start, start + length);
+}
+
+std::shared_ptr<Tensor> Tensor::Permute(const std::vector<int64_t> &dims) {
+  return std::make_shared<autograd::Permute>(dims)->Apply(
+      {shared_from_this()})[0];
 }
 
 std::shared_ptr<Tensor> Tensor::Transpose(int dim0, int dim1) {
@@ -678,7 +916,7 @@ void Tensor::Backward(std::shared_ptr<Tensor> gradient, bool retain_graph,
         CHECK_EQ(dims_[idx], gradient->Dims()[idx]);
       }
     }
-    grad_fn_->BackwardPartial(gradient, output_idx_);
+    grad_fn_->BackwardFrom(std::move(gradient), output_idx_);
   }
 }
 

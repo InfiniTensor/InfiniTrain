@@ -1,5 +1,8 @@
 #include <cstddef>
+#include <cstdint>
+#include <limits>
 
+#include <cub/block/block_reduce.cuh>
 #include <cub/warp/warp_reduce.cuh>
 
 #include "infini_train/include/common/common.h"
@@ -11,6 +14,7 @@
 #include "infini_train/include/tensor.h"
 
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
+#include "infini_train/src/kernels/cuda/common/strided_index.cuh"
 
 namespace infini_train::kernels::cuda {
 namespace {
@@ -42,66 +46,219 @@ constexpr int kMaxBroadcastDims = 8;
 // memory.
 struct BroadcastMeta {
   int ndim;
+  bool use_fast_divmod;
   int64_t a_strides[kMaxBroadcastDims];
   int64_t b_strides[kMaxBroadcastDims];
-  int64_t out_strides[kMaxBroadcastDims];
+  int64_t a_read_strides[kMaxBroadcastDims];
+  int64_t b_read_strides[kMaxBroadcastDims];
+  int64_t out_shape[kMaxBroadcastDims];
   int64_t a_shape[kMaxBroadcastDims];
   int64_t b_shape[kMaxBroadcastDims];
+  FastDivmod32 out_divmod[kMaxBroadcastDims];
 };
 
-// Build a BroadcastMeta on the host from input/output dim vectors. Right-aligns
-// a_dims/b_dims to out_dims's rank (the broadcasting convention) and computes
-// contiguous strides for each.
+// Build a coalesced BroadcastMeta on the host from input/output dim vectors.
+// Drops singleton output axes, merges adjacent non-broadcast/broadcast axes
+// with compatible strides, and precomputes FastDivmod32 constants so GPU
+// kernels decode coordinates in a single pass without 64-bit integer division.
 inline BroadcastMeta MakeBroadcastMeta(const std::vector<int64_t> &a_dims,
                                        const std::vector<int64_t> &b_dims,
-                                       const std::vector<int64_t> &out_dims) {
+                                       const std::vector<int64_t> &out_dims,
+                                       const Tensor *a, const Tensor *b) {
   BroadcastMeta m{};
-  const int ndim = static_cast<int>(out_dims.size());
-  CHECK_LE(ndim, kMaxBroadcastDims)
+  const int raw_ndim = static_cast<int>(out_dims.size());
+  CHECK_LE(raw_ndim, kMaxBroadcastDims)
       << "Broadcast ndim exceeds kMaxBroadcastDims (" << kMaxBroadcastDims
       << ")";
-  m.ndim = ndim;
+  CHECK_LE(a_dims.size(), out_dims.size());
+  CHECK_LE(b_dims.size(), out_dims.size());
 
-  std::vector<int64_t> a_shape(ndim, 1), b_shape(ndim, 1);
+  std::vector<int64_t> a_shape(raw_ndim, 1), b_shape(raw_ndim, 1);
   std::copy_backward(a_dims.begin(), a_dims.end(), a_shape.end());
   std::copy_backward(b_dims.begin(), b_dims.end(), b_shape.end());
 
   auto a_str = ComputeStrides(a_shape);
   auto b_str = ComputeStrides(b_shape);
-  auto out_str = ComputeStrides(out_dims);
-
-  for (int i = 0; i < ndim; ++i) {
-    m.a_strides[i] = a_str[i];
-    m.b_strides[i] = b_str[i];
-    m.out_strides[i] = out_str[i];
-    m.a_shape[i] = a_shape[i];
-    m.b_shape[i] = b_shape[i];
+  auto a_read = a_str;
+  auto b_read = b_str;
+  if (a && !a->IsContiguous()) {
+    std::copy_backward(a->Strides().begin(), a->Strides().end(), a_read.end());
   }
+  if (b && !b->IsContiguous()) {
+    std::copy_backward(b->Strides().begin(), b->Strides().end(), b_read.end());
+  }
+
+  auto axis_mergeable = [](int64_t prev_dim, int64_t cur_dim, int64_t prev_out,
+                           int64_t cur_out, int64_t prev_s, int64_t cur_s,
+                           int64_t prev_rs, int64_t cur_rs) {
+    if (prev_dim == 1 && cur_dim == 1) {
+      return true;
+    }
+    if (prev_dim != prev_out || cur_dim != cur_out) {
+      return false;
+    }
+    const bool log_ok =
+        (cur_s == 0) ? (prev_s == 0)
+                     : (prev_s % cur_out == 0 && prev_s / cur_out == cur_s);
+    const bool read_ok =
+        (cur_rs == 0) ? (prev_rs == 0)
+                      : (prev_rs % cur_out == 0 && prev_rs / cur_out == cur_rs);
+    return log_ok && read_ok;
+  };
+
+  int collapsed = 0;
+  int64_t total_elements = 1;
+  for (int i = 0; i < raw_ndim; ++i) {
+    const int64_t cur_out = out_dims[i];
+    total_elements *= cur_out;
+    if (cur_out == 1) {
+      continue;
+    }
+    const int64_t cur_a = a_shape[i];
+    const int64_t cur_b = b_shape[i];
+    if (collapsed > 0 &&
+        axis_mergeable(m.a_shape[collapsed - 1], cur_a,
+                       m.out_shape[collapsed - 1], cur_out,
+                       m.a_strides[collapsed - 1], a_str[i],
+                       m.a_read_strides[collapsed - 1], a_read[i]) &&
+        axis_mergeable(m.b_shape[collapsed - 1], cur_b,
+                       m.out_shape[collapsed - 1], cur_out,
+                       m.b_strides[collapsed - 1], b_str[i],
+                       m.b_read_strides[collapsed - 1], b_read[i])) {
+      m.out_shape[collapsed - 1] *= cur_out;
+      if (m.a_shape[collapsed - 1] != 1) {
+        m.a_shape[collapsed - 1] *= cur_a;
+        m.a_strides[collapsed - 1] = a_str[i];
+        m.a_read_strides[collapsed - 1] = a_read[i];
+      }
+      if (m.b_shape[collapsed - 1] != 1) {
+        m.b_shape[collapsed - 1] *= cur_b;
+        m.b_strides[collapsed - 1] = b_str[i];
+        m.b_read_strides[collapsed - 1] = b_read[i];
+      }
+    } else {
+      m.out_shape[collapsed] = cur_out;
+      m.a_shape[collapsed] = cur_a;
+      m.b_shape[collapsed] = cur_b;
+      m.a_strides[collapsed] = (cur_a == 1) ? 0 : a_str[i];
+      m.b_strides[collapsed] = (cur_b == 1) ? 0 : b_str[i];
+      m.a_read_strides[collapsed] = (cur_a == 1) ? 0 : a_read[i];
+      m.b_read_strides[collapsed] = (cur_b == 1) ? 0 : b_read[i];
+      ++collapsed;
+    }
+  }
+
+  m.ndim = collapsed;
+  bool fast_ok = total_elements <= std::numeric_limits<uint32_t>::max();
+  for (int i = 0; i < collapsed; ++i) {
+    if (m.out_shape[i] <= 0 ||
+        m.out_shape[i] > std::numeric_limits<uint32_t>::max()) {
+      fast_ok = false;
+    } else {
+      m.out_divmod[i].Init(static_cast<uint32_t>(m.out_shape[i]));
+    }
+  }
+  m.use_fast_divmod = fast_ok;
   return m;
 }
 
 template <typename T, typename Func>
-__global__ void UnaryForwardKernel(T *output, Func fn, size_t num_elements,
-                                   size_t offset, const T *input) {
-  size_t idx = blockIdx.x * blockDim.x + threadIdx.x + offset;
-
+__global__ void UnaryForwardContiguousKernel(T *__restrict__ output, Func fn,
+                                             size_t num_elements, size_t offset,
+                                             const T *__restrict__ input) {
+  const size_t idx = blockIdx.x * blockDim.x + threadIdx.x + offset;
   if (idx < num_elements) {
     output[idx] = fn(input[idx]);
   }
 }
 
-// Helper for broadcast indexing
-__device__ inline int64_t CalcOffset(int64_t idx, int ndim,
-                                     const int64_t *strides,
-                                     const int64_t *shape,
-                                     const int64_t *out_strides) {
-  int64_t offset = 0;
-  for (int i = 0; i < ndim; ++i) {
-    int64_t out_index = (idx / out_strides[i]) % shape[i];
-    int64_t index = shape[i] == 1 ? 0 : out_index;
-    offset += index * strides[i];
+template <typename T, typename Func>
+__global__ void UnaryForwardKernel(T *output, Func fn, size_t num_elements,
+                                   size_t offset, const T *input,
+                                   StridedIndex input_layout) {
+  size_t idx = blockIdx.x * blockDim.x + threadIdx.x + offset;
+
+  if (idx < num_elements) {
+    output[idx] = fn(input[input_layout.Offset(static_cast<int64_t>(idx))]);
   }
-  return offset;
+}
+
+__device__ __forceinline__ void CalcBinaryForwardOffsets(
+    int64_t idx, const BroadcastMeta &meta, int64_t &a_read_off,
+    int64_t &b_read_off) {
+  a_read_off = 0;
+  b_read_off = 0;
+  if (meta.ndim == 0) {
+    return;
+  }
+  if (meta.use_fast_divmod) {
+    uint32_t rem = static_cast<uint32_t>(idx);
+    for (int d = meta.ndim - 1; d > 0; --d) {
+      uint32_t coord = 0;
+      rem = meta.out_divmod[d].Divmod(rem, coord);
+      const int64_t c = static_cast<int64_t>(coord);
+      a_read_off += c * meta.a_read_strides[d];
+      b_read_off += c * meta.b_read_strides[d];
+    }
+    const int64_t c0 = static_cast<int64_t>(rem);
+    a_read_off += c0 * meta.a_read_strides[0];
+    b_read_off += c0 * meta.b_read_strides[0];
+    return;
+  }
+  int64_t rem = idx;
+  for (int d = meta.ndim - 1; d > 0; --d) {
+    const int64_t out_dim = meta.out_shape[d];
+    const int64_t coord = rem % out_dim;
+    rem /= out_dim;
+    a_read_off += coord * meta.a_read_strides[d];
+    b_read_off += coord * meta.b_read_strides[d];
+  }
+  a_read_off += rem * meta.a_read_strides[0];
+  b_read_off += rem * meta.b_read_strides[0];
+}
+
+__device__ __forceinline__ void CalcBinaryBackwardOffsets(
+    int64_t idx, const BroadcastMeta &meta, int64_t &a_off, int64_t &b_off,
+    int64_t &a_read_off, int64_t &b_read_off) {
+  a_off = 0;
+  b_off = 0;
+  a_read_off = 0;
+  b_read_off = 0;
+  if (meta.ndim == 0) {
+    return;
+  }
+  if (meta.use_fast_divmod) {
+    uint32_t rem = static_cast<uint32_t>(idx);
+    for (int d = meta.ndim - 1; d > 0; --d) {
+      uint32_t coord = 0;
+      rem = meta.out_divmod[d].Divmod(rem, coord);
+      const int64_t c = static_cast<int64_t>(coord);
+      a_off += c * meta.a_strides[d];
+      a_read_off += c * meta.a_read_strides[d];
+      b_off += c * meta.b_strides[d];
+      b_read_off += c * meta.b_read_strides[d];
+    }
+    const int64_t c0 = static_cast<int64_t>(rem);
+    a_off += c0 * meta.a_strides[0];
+    a_read_off += c0 * meta.a_read_strides[0];
+    b_off += c0 * meta.b_strides[0];
+    b_read_off += c0 * meta.b_read_strides[0];
+    return;
+  }
+  int64_t rem = idx;
+  for (int d = meta.ndim - 1; d > 0; --d) {
+    const int64_t out_dim = meta.out_shape[d];
+    const int64_t coord = rem % out_dim;
+    rem /= out_dim;
+    a_off += coord * meta.a_strides[d];
+    a_read_off += coord * meta.a_read_strides[d];
+    b_off += coord * meta.b_strides[d];
+    b_read_off += coord * meta.b_read_strides[d];
+  }
+  a_off += rem * meta.a_strides[0];
+  a_read_off += rem * meta.a_read_strides[0];
+  b_off += rem * meta.b_strides[0];
+  b_read_off += rem * meta.b_read_strides[0];
 }
 
 inline bool ShapesEqual(const std::vector<int64_t> &a,
@@ -117,33 +274,149 @@ inline bool ShapesEqual(const std::vector<int64_t> &a,
   return true;
 }
 
-template <typename T, typename Func>
+template <typename T, typename TA, typename TB, typename Func>
 __global__ void BinaryForwardKernel(T *output, Func fn, BroadcastMeta meta,
-                                    const T *a, const T *b,
+                                    const TA *a, const TB *b,
                                     size_t num_elements) {
   size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
   if (idx >= num_elements) {
     return;
   }
 
-  int64_t a_offset = CalcOffset(idx, meta.ndim, meta.a_strides, meta.a_shape,
-                                meta.out_strides);
-  int64_t b_offset = CalcOffset(idx, meta.ndim, meta.b_strides, meta.b_shape,
-                                meta.out_strides);
-
-  output[idx] = fn(a[a_offset], b[b_offset]);
+  int64_t a_read_off = 0;
+  int64_t b_read_off = 0;
+  CalcBinaryForwardOffsets(static_cast<int64_t>(idx), meta, a_read_off,
+                           b_read_off);
+  const T a_val = common::cuda::Cast<T>(a[a_read_off]);
+  const T b_val = common::cuda::Cast<T>(b[b_read_off]);
+  output[idx] = fn(a_val, b_val);
 }
 
 // Fast path: no broadcast, contiguous tensors — skip CalcOffset entirely
-template <typename T, typename Func>
+template <typename T, typename TA, typename TB, typename Func>
 __global__ void BinaryForwardKernelNoBroadcast(T *__restrict__ output, Func fn,
-                                               const T *__restrict__ a,
-                                               const T *__restrict__ b,
+                                               const TA *__restrict__ a,
+                                               const TB *__restrict__ b,
                                                size_t num_elements) {
   const size_t grid_stride = static_cast<size_t>(gridDim.x) * blockDim.x;
   for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
        idx < num_elements; idx += grid_stride) {
+    output[idx] =
+        fn(common::cuda::Cast<T>(a[idx]), common::cuda::Cast<T>(b[idx]));
+  }
+}
+
+template <typename Func>
+__global__ void BinaryForwardFloatNoBroadcastVec4Kernel(
+    float *__restrict__ output, Func fn, const float *__restrict__ a,
+    const float *__restrict__ b, size_t num_elements) {
+  const size_t num_vecs = num_elements / 4;
+  const size_t grid_stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+  const auto *a4 = reinterpret_cast<const float4 *>(a);
+  const auto *b4 = reinterpret_cast<const float4 *>(b);
+  auto *out4 = reinterpret_cast<float4 *>(output);
+  for (size_t vid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       vid < num_vecs; vid += grid_stride) {
+    const float4 av = a4[vid];
+    const float4 bv = b4[vid];
+    out4[vid] = make_float4(fn(av.x, bv.x), fn(av.y, bv.y), fn(av.z, bv.z),
+                            fn(av.w, bv.w));
+  }
+  const size_t tail_start = num_vecs * 4;
+  for (size_t idx = tail_start + static_cast<size_t>(blockIdx.x) * blockDim.x +
+                    threadIdx.x;
+       idx < num_elements; idx += grid_stride) {
     output[idx] = fn(a[idx], b[idx]);
+  }
+}
+
+template <typename Func>
+__global__ void BinaryForwardFloat2DOuterBcastVec4Kernel(
+    float *__restrict__ output, Func fn, const float *__restrict__ a,
+    const float *__restrict__ b, size_t total_vecs, size_t inner_vecs,
+    FastDivmod32 div_inner, bool use_fast) {
+  const size_t grid_stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+  const auto *a4 = reinterpret_cast<const float4 *>(a);
+  const auto *b4 = reinterpret_cast<const float4 *>(b);
+  auto *out4 = reinterpret_cast<float4 *>(output);
+  for (size_t vid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       vid < total_vecs; vid += grid_stride) {
+    size_t col_vec = 0;
+    if (use_fast) {
+      uint32_t rem = 0;
+      (void)div_inner.Divmod(static_cast<uint32_t>(vid), rem);
+      col_vec = rem;
+    } else {
+      col_vec = vid % inner_vecs;
+    }
+    const float4 av = a4[vid];
+    const float4 bv = b4[col_vec];
+    out4[vid] = make_float4(fn(av.x, bv.x), fn(av.y, bv.y), fn(av.z, bv.z),
+                            fn(av.w, bv.w));
+  }
+}
+
+template <typename Func>
+__global__ void BinaryForwardFloat2DInnerBcastVec4Kernel(
+    float *__restrict__ output, Func fn, const float *__restrict__ a,
+    const float *__restrict__ b, size_t total_vecs, size_t inner_vecs,
+    int64_t b_rs0, FastDivmod32 div_inner, bool use_fast) {
+  const size_t grid_stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+  const auto *a4 = reinterpret_cast<const float4 *>(a);
+  auto *out4 = reinterpret_cast<float4 *>(output);
+  for (size_t vid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       vid < total_vecs; vid += grid_stride) {
+    int64_t row = 0;
+    if (use_fast) {
+      uint32_t rem = 0;
+      row = div_inner.Divmod(static_cast<uint32_t>(vid), rem);
+    } else {
+      row = static_cast<int64_t>(vid / inner_vecs);
+    }
+    const float4 av = a4[vid];
+    const float bv = b[row * b_rs0];
+    out4[vid] =
+        make_float4(fn(av.x, bv), fn(av.y, bv), fn(av.z, bv), fn(av.w, bv));
+  }
+}
+
+template <typename Func>
+__global__ void BinaryForwardFloat4DBcast02Vec4Kernel(
+    float *__restrict__ output, Func fn, const float *__restrict__ a,
+    const float *__restrict__ b, size_t total_vecs, int64_t T, int64_t H,
+    int64_t D_vecs, int64_t b_rs1, int64_t b_rs3, FastDivmod32 div_dvecs,
+    FastDivmod32 div_h, FastDivmod32 div_t, bool use_fast) {
+  const size_t grid_stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+  const auto *a4 = reinterpret_cast<const float4 *>(a);
+  auto *out4 = reinterpret_cast<float4 *>(output);
+  for (size_t vid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       vid < total_vecs; vid += grid_stride) {
+    int64_t t = 0;
+    int64_t d_vec = 0;
+    if (use_fast) {
+      uint32_t dv_u = 0;
+      uint32_t h_u = 0;
+      uint32_t t_u = 0;
+      const uint32_t bth = div_dvecs.Divmod(static_cast<uint32_t>(vid), dv_u);
+      const uint32_t bt = div_h.Divmod(bth, h_u);
+      (void)h_u;
+      (void)div_t.Divmod(bt, t_u);
+      t = t_u;
+      d_vec = dv_u;
+    } else {
+      const int64_t bth = static_cast<int64_t>(vid) / D_vecs;
+      d_vec = static_cast<int64_t>(vid) % D_vecs;
+      const int64_t bt = bth / H;
+      t = bt % T;
+    }
+    const int64_t b_base = t * b_rs1 + (d_vec * 4) * b_rs3;
+    const float b0 = b[b_base];
+    const float b1 = b[b_base + b_rs3];
+    const float b2 = b[b_base + 2 * b_rs3];
+    const float b3 = b[b_base + 3 * b_rs3];
+    const float4 av = a4[vid];
+    out4[vid] =
+        make_float4(fn(av.x, b0), fn(av.y, b1), fn(av.z, b2), fn(av.w, b3));
   }
 }
 
@@ -262,14 +535,41 @@ void LaunchForward(Func func, const std::shared_ptr<Tensor> &output,
           ->cuda_stream();
   T *output_ptr = static_cast<T *>(output->DataPtr());
 
+  if (output->NumElements() == 0) {
+    return;
+  }
   if constexpr (sizeof...(inputs) == 1) {
     // Unary case
-    LaunchKernel<T>(
-        [&](dim3 grid, dim3 block, size_t offset, auto... ptrs) {
-          UnaryForwardKernel<<<grid, block, 0, cuda_stream>>>(
-              output_ptr, func, output->NumElements(), offset, ptrs...);
-        },
-        output, inputs...);
+    auto input = std::get<0>(std::make_tuple(inputs...));
+    if constexpr (std::is_same_v<T, int64_t>) {
+      if (!input->IsContiguous()) {
+        input = input->Detach()->Contiguous();
+      }
+      LaunchKernel<T>(
+          [&](dim3 grid, dim3 block, size_t offset, auto... ptrs) {
+            UnaryForwardContiguousKernel<<<grid, block, 0, cuda_stream>>>(
+                output_ptr, func, output->NumElements(), offset, ptrs...);
+          },
+          output, input);
+    } else {
+      const auto input_layout = PrepareStridedIndex(input, "UnaryForward");
+      if (input_layout.rank == 0) {
+        LaunchKernel<T>(
+            [&](dim3 grid, dim3 block, size_t offset, auto... ptrs) {
+              UnaryForwardContiguousKernel<<<grid, block, 0, cuda_stream>>>(
+                  output_ptr, func, output->NumElements(), offset, ptrs...);
+            },
+            output, input);
+      } else {
+        LaunchKernel<T>(
+            [&](dim3 grid, dim3 block, size_t offset, auto... ptrs) {
+              UnaryForwardKernel<<<grid, block, 0, cuda_stream>>>(
+                  output_ptr, func, output->NumElements(), offset, ptrs...,
+                  input_layout);
+            },
+            output, input);
+      }
+    }
   } else if constexpr (sizeof...(inputs) == 2) {
     // Binary case
     auto input_tuple = std::make_tuple(inputs...);
@@ -281,30 +581,141 @@ void LaunchForward(Func func, const std::shared_ptr<Tensor> &output,
     const auto &out_dims = output->Dims();
 
     // Fast path: no broadcast, contiguous — skip cudaMalloc/Memcpy/CalcOffset.
-    // The IsContiguous() guards ensure non-contiguous tensors fall back to the
-    // broadcast path, keeping the fast path correct when non-contiguous support
-    // is added later.
+    // The broadcast kernel also handles reads from non-contiguous inputs.
     if (ShapesEqual(a_dims, out_dims) && ShapesEqual(b_dims, out_dims) &&
         input_a->IsContiguous() && input_b->IsContiguous()) {
       const size_t num_elements = output->NumElements();
       const T *a_ptr = static_cast<const T *>(input_a->DataPtr());
       const T *b_ptr = static_cast<const T *>(input_b->DataPtr());
+      if constexpr (std::is_same_v<T, float>) {
+        if (num_elements >= 4 &&
+            reinterpret_cast<uintptr_t>(output_ptr) % 16 == 0 &&
+            reinterpret_cast<uintptr_t>(a_ptr) % 16 == 0 &&
+            reinterpret_cast<uintptr_t>(b_ptr) % 16 == 0) {
+          const size_t num_vecs = num_elements / 4;
+          constexpr size_t kBlock = 256;
+          const size_t grid =
+              std::min(CEIL_DIV(num_vecs, kBlock), static_cast<size_t>(65535));
+          BinaryForwardFloatNoBroadcastVec4Kernel<<<grid, kBlock, 0,
+                                                    cuda_stream>>>(
+              output_ptr, func, a_ptr, b_ptr, num_elements);
+          return;
+        }
+      }
       dim3 block_dims = ChooseBlockDims(num_elements);
       dim3 grid_dims(std::min(CEIL_DIV(num_elements, block_dims.x),
                               static_cast<size_t>(65535)));
-      BinaryForwardKernelNoBroadcast<<<grid_dims, block_dims, 0, cuda_stream>>>(
-          output_ptr, func, a_ptr, b_ptr, num_elements);
+      BinaryForwardKernelNoBroadcast<T, T, T>
+          <<<grid_dims, block_dims, 0, cuda_stream>>>(output_ptr, func, a_ptr,
+                                                      b_ptr, num_elements);
     } else {
       // Broadcast path: pass strides/shapes by value via kernel parameter
-      // memory. This avoids the per-call
-      // cudaMallocAsync/cudaMemcpyAsync/cudaFreeAsync that previously dominated
-      // the host-side jitter floor (especially under LoRA training).
-      BroadcastMeta meta = MakeBroadcastMeta(a_dims, b_dims, out_dims);
+      // memory.
+      BroadcastMeta meta = MakeBroadcastMeta(a_dims, b_dims, out_dims,
+                                             input_a.get(), input_b.get());
+
+      if constexpr (std::is_same_v<T, float>) {
+        if (meta.ndim == 2 && meta.a_shape[0] == meta.out_shape[0] &&
+            meta.a_shape[1] == meta.out_shape[1] &&
+            meta.a_read_strides[1] == 1 &&
+            meta.a_read_strides[0] == meta.out_shape[1] &&
+            (meta.out_shape[1] % 4) == 0) {
+          const float *a_ptr = static_cast<const float *>(input_a->DataPtr());
+          const float *b_ptr = static_cast<const float *>(input_b->DataPtr());
+          const size_t inner_vecs = static_cast<size_t>(meta.out_shape[1] / 4);
+          const size_t total_vecs = output->NumElements() / 4;
+          const bool aligned_ao =
+              (reinterpret_cast<uintptr_t>(output_ptr) % 16 == 0) &&
+              (reinterpret_cast<uintptr_t>(a_ptr) % 16 == 0);
+          if (aligned_ao && total_vecs > 0) {
+            const bool use_fast =
+                total_vecs <= std::numeric_limits<uint32_t>::max() &&
+                inner_vecs <= std::numeric_limits<uint32_t>::max();
+            FastDivmod32 div_inner;
+            if (use_fast) {
+              div_inner.Init(static_cast<uint32_t>(inner_vecs));
+            }
+            constexpr size_t kBlock = 256;
+            const size_t grid = std::min(CEIL_DIV(total_vecs, kBlock),
+                                         static_cast<size_t>(65535));
+            if (meta.b_shape[0] == 1 && meta.b_shape[1] == meta.out_shape[1] &&
+                meta.b_read_strides[1] == 1 &&
+                reinterpret_cast<uintptr_t>(b_ptr) % 16 == 0) {
+              BinaryForwardFloat2DOuterBcastVec4Kernel<<<grid, kBlock, 0,
+                                                         cuda_stream>>>(
+                  output_ptr, func, a_ptr, b_ptr, total_vecs, inner_vecs,
+                  div_inner, use_fast);
+              return;
+            }
+            if (meta.b_shape[0] == meta.out_shape[0] && meta.b_shape[1] == 1) {
+              BinaryForwardFloat2DInnerBcastVec4Kernel<<<grid, kBlock, 0,
+                                                         cuda_stream>>>(
+                  output_ptr, func, a_ptr, b_ptr, total_vecs, inner_vecs,
+                  meta.b_read_strides[0], div_inner, use_fast);
+              return;
+            }
+          }
+        }
+        const bool is_4d_bcast02 =
+            meta.ndim == 4 && meta.a_shape[0] == meta.out_shape[0] &&
+            meta.a_shape[1] == meta.out_shape[1] &&
+            meta.a_shape[2] == meta.out_shape[2] &&
+            meta.a_shape[3] == meta.out_shape[3] && meta.b_shape[0] == 1 &&
+            meta.b_shape[1] == meta.out_shape[1] && meta.b_shape[2] == 1 &&
+            meta.b_shape[3] == meta.out_shape[3];
+        const bool is_3d_bcast1 =
+            meta.ndim == 3 && meta.a_shape[0] == meta.out_shape[0] &&
+            meta.a_shape[1] == meta.out_shape[1] &&
+            meta.a_shape[2] == meta.out_shape[2] &&
+            meta.b_shape[0] == meta.out_shape[0] && meta.b_shape[1] == 1 &&
+            meta.b_shape[2] == meta.out_shape[2];
+        if ((is_4d_bcast02 || is_3d_bcast1) && input_a->IsContiguous()) {
+          const int t_idx = is_4d_bcast02 ? 1 : 0;
+          const int h_idx = is_4d_bcast02 ? 2 : 1;
+          const int d_idx = is_4d_bcast02 ? 3 : 2;
+          const int64_t dim_t = meta.out_shape[t_idx];
+          const int64_t dim_h = meta.out_shape[h_idx];
+          const int64_t dim_d = meta.out_shape[d_idx];
+          const float *a_ptr = static_cast<const float *>(input_a->DataPtr());
+          const float *b_ptr = static_cast<const float *>(input_b->DataPtr());
+          if ((dim_d % 4) == 0 &&
+              reinterpret_cast<uintptr_t>(output_ptr) % 16 == 0 &&
+              reinterpret_cast<uintptr_t>(a_ptr) % 16 == 0) {
+            const int64_t d_vecs = dim_d / 4;
+            const size_t total_vecs = output->NumElements() / 4;
+            if (total_vecs > 0) {
+              const bool use_fast =
+                  total_vecs <= std::numeric_limits<uint32_t>::max() &&
+                  d_vecs <= std::numeric_limits<uint32_t>::max() &&
+                  dim_h <= std::numeric_limits<uint32_t>::max() &&
+                  dim_t <= std::numeric_limits<uint32_t>::max();
+              FastDivmod32 div_dvecs;
+              FastDivmod32 div_h;
+              FastDivmod32 div_t;
+              if (use_fast) {
+                div_dvecs.Init(static_cast<uint32_t>(d_vecs));
+                div_h.Init(static_cast<uint32_t>(dim_h));
+                div_t.Init(static_cast<uint32_t>(dim_t));
+              }
+              constexpr size_t kBlock = 256;
+              const size_t grid = std::min(CEIL_DIV(total_vecs, kBlock),
+                                           static_cast<size_t>(65535));
+              BinaryForwardFloat4DBcast02Vec4Kernel<<<grid, kBlock, 0,
+                                                      cuda_stream>>>(
+                  output_ptr, func, a_ptr, b_ptr, total_vecs, dim_t, dim_h,
+                  d_vecs, meta.b_read_strides[t_idx],
+                  meta.b_read_strides[d_idx], div_dvecs, div_h, div_t,
+                  use_fast);
+              return;
+            }
+          }
+        }
+      }
 
       LaunchKernel<T>(
           [&](dim3 grid, dim3 block, size_t /*offset*/, const T *a_ptr,
               const T *b_ptr) {
-            BinaryForwardKernel<<<grid, block, 0, cuda_stream>>>(
+            BinaryForwardKernel<T, T, T><<<grid, block, 0, cuda_stream>>>(
                 output_ptr, func, meta, a_ptr, b_ptr, output->NumElements());
           },
           output, inputs...);
@@ -316,27 +727,40 @@ void LaunchForward(Func func, const std::shared_ptr<Tensor> &output,
   }
 }
 
-// Backward kernel for unary operators
 template <typename T, typename Func>
-__global__ void UnaryBackwardKernel(T *output, Func fn, size_t num_elements,
-                                    size_t offset, const T *grad_output,
-                                    const T *input) {
-  size_t idx = blockIdx.x * blockDim.x + threadIdx.x + offset;
-
+__global__ void UnaryBackwardContiguousKernel(T *__restrict__ output, Func fn,
+                                              size_t num_elements,
+                                              size_t offset,
+                                              const T *__restrict__ grad_output,
+                                              const T *__restrict__ input) {
+  const size_t idx = blockIdx.x * blockDim.x + threadIdx.x + offset;
   if (idx < num_elements) {
     output[idx] = Mul<T>(grad_output[idx], fn(input ? input[idx] : T(0)));
   }
 }
 
-enum class BF16Path { NoBroadcast, TwoPassHist, BlockReduce };
+// Backward kernel for unary operators
+template <typename T, typename Func>
+__global__ void UnaryBackwardKernel(T *output, Func fn, size_t num_elements,
+                                    size_t offset, const T *grad_output,
+                                    StridedIndex grad_layout, const T *input,
+                                    StridedIndex input_layout) {
+  size_t idx = blockIdx.x * blockDim.x + threadIdx.x + offset;
+
+  if (idx < num_elements) {
+    const T grad_val =
+        grad_output[grad_layout.Offset(static_cast<int64_t>(idx))];
+    const T in_val =
+        input ? input[input_layout.Offset(static_cast<int64_t>(idx))] : T(0);
+    output[idx] = Mul<T>(grad_val, fn(in_val));
+  }
+}
+
+enum class BF16Path { TwoPassHist, BlockReduce };
 
 // Lightweight and stable selector for bf16/half execution paths.
 inline BF16Path DecideBF16Path(const std::vector<int64_t> &b_shape,
-                               const std::vector<int64_t> &out_shape,
                                size_t b_num_elements) {
-  if (ShapesEqual(b_shape, out_shape)) {
-    return BF16Path::NoBroadcast;
-  }
   const bool varies_last = (b_shape.back() > 1);
   if (varies_last) {
     if (b_num_elements <= 4096) {
@@ -356,13 +780,12 @@ __global__ void BinaryBackwardKernelNoBroadcast(
   const size_t grid_stride = static_cast<size_t>(gridDim.x) * blockDim.x;
   for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
        idx < numel; idx += grid_stride) {
-    const int64_t a_off = CalcOffset(idx, meta.ndim, meta.a_strides,
-                                     meta.a_shape, meta.out_strides);
-    const int64_t b_off = CalcOffset(idx, meta.ndim, meta.b_strides,
-                                     meta.b_shape, meta.out_strides);
+    int64_t a_off = 0, b_off = 0, a_read_off = 0, b_read_off = 0;
+    CalcBinaryBackwardOffsets(static_cast<int64_t>(idx), meta, a_off, b_off,
+                              a_read_off, b_read_off);
 
-    const T a = inA ? inA[a_off] : T(0);
-    const T b = inB ? inB[b_off] : T(0);
+    const T a = inA ? inA[a_read_off] : T(0);
+    const T b = inB ? inB[b_read_off] : T(0);
 
     // Gradient for A has a one-to-one mapping, so we write directly.
     outA[a_off] = Mul<T>(grad_out[idx], fn_a(a, b));
@@ -394,18 +817,14 @@ __global__ void BinaryBackwardBhistPass1Kernel(
   const size_t total_threads = (size_t)gridDim.x * blockDim.x;
   for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
        idx < numel; idx += total_threads) {
-    // Linearized offset for B under general broadcasting.
-    const int64_t b_off = CalcOffset(idx, meta.ndim, meta.b_strides,
-                                     meta.b_shape, meta.out_strides);
+    int64_t a_off = 0, b_off = 0, a_read_off = 0, b_read_off = 0;
+    CalcBinaryBackwardOffsets(static_cast<int64_t>(idx), meta, a_off, b_off,
+                              a_read_off, b_read_off);
     const int bin = static_cast<int>(b_off);  // assume K fits in a 32-bit int
     const int pbin = bin + (bin >> 5);        // apply padding mapping
 
-    // Compute the offset for A under broadcasting.
-    const int64_t a_off = CalcOffset(idx, meta.ndim, meta.a_strides,
-                                     meta.a_shape, meta.out_strides);
-
-    const T a = inA ? inA[a_off] : T(0);
-    const T b = inB ? inB[bin] : T(0);  // B is indexed via the flattened bin
+    const T a = inA ? inA[a_read_off] : T(0);
+    const T b = inB ? inB[b_read_off] : T(0);
 
     // A is not broadcast, so gradients can be written directly.
     outA[a_off] = Mul<T>(grad_out[idx], fn_a(a, b));
@@ -557,14 +976,340 @@ void BinaryBackwardBhistLaunch(FuncA fn_a, FuncB fn_b, T *outA, T *outB,
   CUDA_CHECK(cudaFreeAsync(work, stream));
 }
 
+// Specialized low-contention FP32 broadcast backward kernels supporting both
+// homogeneous (TA=float) and mixed-precision (TA=nv_bfloat16) inputs without
+// materializing a temporary float cast of input_a.
+template <typename TA, typename FuncA, typename FuncB>
+__global__ void BinaryBackwardFloat2DOuterBcastKernel(
+    float *__restrict__ output_a, float *__restrict__ output_b, FuncA fn_a,
+    FuncB fn_b, int64_t outer, int64_t inner, int64_t a_rs0, int64_t a_rs1,
+    int64_t b_rs1, const float *__restrict__ grad_output,
+    const TA *__restrict__ input_a, const float *__restrict__ input_b) {
+  const int64_t col =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (col >= inner) {
+    return;
+  }
+  const float b_val = input_b ? input_b[col * b_rs1] : 0.0f;
+  float acc = 0.0f;
+  for (int64_t r = blockIdx.y; r < outer; r += gridDim.y) {
+    const int64_t idx = r * inner + col;
+    const float a_val =
+        input_a ? common::cuda::Cast<float>(input_a[r * a_rs0 + col * a_rs1])
+                : 0.0f;
+    const float g = grad_output[idx];
+    output_a[idx] = g * fn_a(a_val, b_val);
+    acc += g * fn_b(a_val, b_val);
+  }
+  if (gridDim.y == 1) {
+    output_b[col] = acc;
+  } else {
+    atomicAdd(&output_b[col], acc);
+  }
+}
+
+template <typename FuncA, typename FuncB>
+__global__ void BinaryBackwardFloat2DOuterBcastVec4Kernel(
+    float *__restrict__ output_a, float *__restrict__ output_b, FuncA fn_a,
+    FuncB fn_b, int64_t outer, int64_t inner_vecs,
+    const float *__restrict__ grad_output, const float *__restrict__ input_a,
+    const float *__restrict__ input_b) {
+  const int64_t col_vec =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (col_vec >= inner_vecs) {
+    return;
+  }
+  const auto *go4 = reinterpret_cast<const float4 *>(grad_output);
+  const auto *a4 = reinterpret_cast<const float4 *>(input_a);
+  const auto *b4 = reinterpret_cast<const float4 *>(input_b);
+  auto *out_a4 = reinterpret_cast<float4 *>(output_a);
+
+  const float4 bv = input_b ? b4[col_vec] : make_float4(0.f, 0.f, 0.f, 0.f);
+  const int64_t rows_per_block = (outer + gridDim.y - 1) / gridDim.y;
+  const int64_t r_begin = static_cast<int64_t>(blockIdx.y) * rows_per_block;
+  const int64_t r_end = min(r_begin + rows_per_block, outer);
+
+  float acc0 = 0.0f;
+  float acc1 = 0.0f;
+  float acc2 = 0.0f;
+  float acc3 = 0.0f;
+  for (int64_t r = r_begin; r < r_end; ++r) {
+    const int64_t vidx = r * inner_vecs + col_vec;
+    const float4 av = input_a ? a4[vidx] : make_float4(0.f, 0.f, 0.f, 0.f);
+    const float4 gv = go4[vidx];
+    out_a4[vidx] =
+        make_float4(gv.x * fn_a(av.x, bv.x), gv.y * fn_a(av.y, bv.y),
+                    gv.z * fn_a(av.z, bv.z), gv.w * fn_a(av.w, bv.w));
+    acc0 += gv.x * fn_b(av.x, bv.x);
+    acc1 += gv.y * fn_b(av.y, bv.y);
+    acc2 += gv.z * fn_b(av.z, bv.z);
+    acc3 += gv.w * fn_b(av.w, bv.w);
+  }
+  const int64_t col = col_vec * 4;
+  if (gridDim.y == 1) {
+    reinterpret_cast<float4 *>(output_b)[col_vec] =
+        make_float4(acc0, acc1, acc2, acc3);
+  } else {
+    atomicAdd(&output_b[col], acc0);
+    atomicAdd(&output_b[col + 1], acc1);
+    atomicAdd(&output_b[col + 2], acc2);
+    atomicAdd(&output_b[col + 3], acc3);
+  }
+}
+
+template <int BLOCK_SIZE, typename FuncA, typename FuncB>
+__global__ void BinaryBackwardFloat2DInnerBcastVec4Kernel(
+    float *__restrict__ output_a, float *__restrict__ output_b, FuncA fn_a,
+    FuncB fn_b, int64_t inner_vecs, int64_t b_rs0,
+    const float *__restrict__ grad_output, const float *__restrict__ input_a,
+    const float *__restrict__ input_b) {
+  using BlockReduce = cub::BlockReduce<float, BLOCK_SIZE>;
+  __shared__ typename BlockReduce::TempStorage temp_storage;
+
+  const int64_t row = blockIdx.x;
+  const float bv = input_b ? input_b[row * b_rs0] : 0.0f;
+  const int64_t row_base_vec = row * inner_vecs;
+  const auto *go4 = reinterpret_cast<const float4 *>(grad_output);
+  const auto *a4 = reinterpret_cast<const float4 *>(input_a);
+  auto *out_a4 = reinterpret_cast<float4 *>(output_a);
+
+  float acc = 0.0f;
+  for (int64_t cv = threadIdx.x; cv < inner_vecs; cv += BLOCK_SIZE) {
+    const int64_t vidx = row_base_vec + cv;
+    const float4 av = input_a ? a4[vidx] : make_float4(0.f, 0.f, 0.f, 0.f);
+    const float4 gv = go4[vidx];
+    out_a4[vidx] = make_float4(gv.x * fn_a(av.x, bv), gv.y * fn_a(av.y, bv),
+                               gv.z * fn_a(av.z, bv), gv.w * fn_a(av.w, bv));
+    acc += gv.x * fn_b(av.x, bv) + gv.y * fn_b(av.y, bv) +
+           gv.z * fn_b(av.z, bv) + gv.w * fn_b(av.w, bv);
+  }
+  const float total = BlockReduce(temp_storage).Sum(acc);
+  if (threadIdx.x == 0) {
+    output_b[row] = total;
+  }
+}
+
+template <int BLOCK_SIZE, typename TA, typename FuncA, typename FuncB>
+__global__ void BinaryBackwardFloat2DInnerBcastKernel(
+    float *__restrict__ output_a, float *__restrict__ output_b, FuncA fn_a,
+    FuncB fn_b, int64_t inner, int64_t a_rs0, int64_t a_rs1, int64_t b_rs0,
+    const float *__restrict__ grad_output, const TA *__restrict__ input_a,
+    const float *__restrict__ input_b) {
+  using BlockReduce = cub::BlockReduce<float, BLOCK_SIZE>;
+  __shared__ typename BlockReduce::TempStorage temp_storage;
+
+  const int64_t row = blockIdx.x;
+  const float b_val = input_b ? input_b[row * b_rs0] : 0.0f;
+  const int64_t row_base = row * inner;
+  const int64_t a_row_base = row * a_rs0;
+
+  float acc = 0.0f;
+  for (int64_t col = threadIdx.x; col < inner; col += BLOCK_SIZE) {
+    const int64_t idx = row_base + col;
+    const float a_val =
+        input_a ? common::cuda::Cast<float>(input_a[a_row_base + col * a_rs1])
+                : 0.0f;
+    const float g = grad_output[idx];
+    output_a[idx] = g * fn_a(a_val, b_val);
+    acc += g * fn_b(a_val, b_val);
+  }
+  const float total = BlockReduce(temp_storage).Sum(acc);
+  if (threadIdx.x == 0) {
+    output_b[row] = total;
+  }
+}
+
+template <typename TA, typename FuncA, typename FuncB>
+__global__ void BinaryBackwardFloat4DBcast02Kernel(
+    float *__restrict__ output_a, float *__restrict__ output_b, FuncA fn_a,
+    FuncB fn_b, int64_t B, int64_t T, int64_t H, int64_t D, int64_t a_rs0,
+    int64_t a_rs1, int64_t a_rs2, int64_t a_rs3, int64_t b_rs1, int64_t b_rs3,
+    FastDivmod32 div_d, bool use_fast, const float *__restrict__ grad_output,
+    const TA *__restrict__ input_a, const float *__restrict__ input_b) {
+  const int64_t K = T * D;
+  const int64_t k = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (k >= K) {
+    return;
+  }
+  int64_t t = 0;
+  int64_t d = 0;
+  if (use_fast) {
+    uint32_t d_u = 0;
+    t = div_d.Divmod(static_cast<uint32_t>(k), d_u);
+    d = d_u;
+  } else {
+    t = k / D;
+    d = k % D;
+  }
+  const float b_val = input_b ? input_b[t * b_rs1 + d * b_rs3] : 0.0f;
+  const int64_t td_a_off = t * a_rs1 + d * a_rs3;
+  const int64_t hd = H * D;
+  const int64_t thd = T * hd;
+  float acc = 0.0f;
+  for (int64_t b_idx = blockIdx.y; b_idx < B; b_idx += gridDim.y) {
+    int64_t idx = b_idx * thd + t * hd + d;
+    int64_t a_off = b_idx * a_rs0 + td_a_off;
+    for (int64_t h = 0; h < H; ++h) {
+      const float a_val =
+          input_a ? common::cuda::Cast<float>(input_a[a_off]) : 0.0f;
+      const float g = grad_output[idx];
+      output_a[idx] = g * fn_a(a_val, b_val);
+      acc += g * fn_b(a_val, b_val);
+      idx += D;
+      a_off += a_rs2;
+    }
+  }
+  if (gridDim.y == 1) {
+    output_b[k] = acc;
+  } else {
+    atomicAdd(&output_b[k], acc);
+  }
+}
+
+template <typename FuncA, typename FuncB>
+__global__ void BinaryBackwardFloat4DBcast02BF16Step2Vec4Kernel(
+    float *__restrict__ output_a, float *__restrict__ output_b, FuncA fn_a,
+    FuncB fn_b, int64_t B, int64_t T, int64_t H, int64_t D_vecs,
+    int64_t a_rs0_u4, int64_t a_rs1_u4, int64_t a_rs2_u4, int64_t a_rs0,
+    int64_t a_rs1, int64_t a_rs2, int64_t max_valid_a_off, int64_t b_rs1,
+    int64_t b_rs3, int parity, FastDivmod32 div_dvecs, FastDivmod32 div_h,
+    bool use_fast_k, bool use_fast_bh, const float *__restrict__ grad_output,
+    const nv_bfloat16 *__restrict__ aligned_a,
+    const nv_bfloat16 *__restrict__ orig_a, const float *__restrict__ input_b) {
+  const int64_t K_vecs = T * D_vecs;
+  const int64_t kv =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (kv >= K_vecs) {
+    return;
+  }
+  int64_t t = 0;
+  int64_t d_vec = 0;
+  if (use_fast_k) {
+    uint32_t dv_u = 0;
+    t = div_dvecs.Divmod(static_cast<uint32_t>(kv), dv_u);
+    d_vec = dv_u;
+  } else {
+    t = kv / D_vecs;
+    d_vec = kv % D_vecs;
+  }
+  const int64_t b_base = t * b_rs1 + (d_vec * 4) * b_rs3;
+  const float b0 = input_b ? input_b[b_base] : 0.0f;
+  const float b1 = input_b ? input_b[b_base + b_rs3] : 0.0f;
+  const float b2 = input_b ? input_b[b_base + 2 * b_rs3] : 0.0f;
+  const float b3 = input_b ? input_b[b_base + 3 * b_rs3] : 0.0f;
+
+  const auto *go4 = reinterpret_cast<const float4 *>(grad_output);
+  auto *out_a4 = reinterpret_cast<float4 *>(output_a);
+  const auto *a_u4 = reinterpret_cast<const uint4 *>(aligned_a);
+
+  const int64_t hd_vecs = H * D_vecs;
+  const int64_t thd_vecs = T * hd_vecs;
+  const int64_t td_u4 = t * a_rs1_u4 + d_vec;
+  const int64_t td_elem = t * a_rs1 + d_vec * 8;
+  const int64_t total_bh = B * H;
+
+  float acc0 = 0.0f;
+  float acc1 = 0.0f;
+  float acc2 = 0.0f;
+  float acc3 = 0.0f;
+
+  for (int64_t bh = blockIdx.y; bh < total_bh; bh += gridDim.y) {
+    int64_t b_idx = 0;
+    int64_t h_idx = 0;
+    if (use_fast_bh) {
+      uint32_t h_u = 0;
+      b_idx = div_h.Divmod(static_cast<uint32_t>(bh), h_u);
+      h_idx = h_u;
+    } else {
+      b_idx = bh / H;
+      h_idx = bh % H;
+    }
+    const int64_t vidx =
+        b_idx * thd_vecs + t * hd_vecs + h_idx * D_vecs + d_vec;
+    const float4 gv = go4[vidx];
+
+    float a0 = 0.0f;
+    float a1 = 0.0f;
+    float a2 = 0.0f;
+    float a3 = 0.0f;
+    if (orig_a) {
+      const int64_t elem_off = b_idx * a_rs0 + td_elem + h_idx * a_rs2;
+      if (parity == 1 || elem_off + 7 <= max_valid_a_off) {
+        const uint4 packed = a_u4[b_idx * a_rs0_u4 + td_u4 + h_idx * a_rs2_u4];
+        const float2 f0 = __bfloat1622float2(
+            *reinterpret_cast<const nv_bfloat162 *>(&packed.x));
+        const float2 f1 = __bfloat1622float2(
+            *reinterpret_cast<const nv_bfloat162 *>(&packed.y));
+        const float2 f2 = __bfloat1622float2(
+            *reinterpret_cast<const nv_bfloat162 *>(&packed.z));
+        const float2 f3 = __bfloat1622float2(
+            *reinterpret_cast<const nv_bfloat162 *>(&packed.w));
+        if (parity == 0) {
+          a0 = f0.x;
+          a1 = f1.x;
+          a2 = f2.x;
+          a3 = f3.x;
+        } else {
+          a0 = f0.y;
+          a1 = f1.y;
+          a2 = f2.y;
+          a3 = f3.y;
+        }
+      } else {
+        a0 = __bfloat162float(orig_a[elem_off]);
+        a1 = __bfloat162float(orig_a[elem_off + 2]);
+        a2 = __bfloat162float(orig_a[elem_off + 4]);
+        a3 = __bfloat162float(orig_a[elem_off + 6]);
+      }
+    }
+
+    out_a4[vidx] = make_float4(gv.x * fn_a(a0, b0), gv.y * fn_a(a1, b1),
+                               gv.z * fn_a(a2, b2), gv.w * fn_a(a3, b3));
+    acc0 += gv.x * fn_b(a0, b0);
+    acc1 += gv.y * fn_b(a1, b1);
+    acc2 += gv.z * fn_b(a2, b2);
+    acc3 += gv.w * fn_b(a3, b3);
+  }
+
+  const int64_t out_b_base = kv * 4;
+  if (gridDim.y == 1) {
+    reinterpret_cast<float4 *>(output_b)[kv] =
+        make_float4(acc0, acc1, acc2, acc3);
+  } else {
+    atomicAdd(&output_b[out_b_base], acc0);
+    atomicAdd(&output_b[out_b_base + 1], acc1);
+    atomicAdd(&output_b[out_b_base + 2], acc2);
+    atomicAdd(&output_b[out_b_base + 3], acc3);
+  }
+}
+
+template <typename TA, typename FuncA, typename FuncB>
+__global__ void BinaryBackwardFloatNoBroadcastMixedKernel(
+    float *__restrict__ outA, float *__restrict__ outB, FuncA fn_a, FuncB fn_b,
+    BroadcastMeta meta, size_t numel, const float *__restrict__ grad_out,
+    const TA *__restrict__ inA, const float *__restrict__ inB) {
+  const size_t grid_stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+  for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       idx < numel; idx += grid_stride) {
+    int64_t a_off = 0, b_off = 0, a_read_off = 0, b_read_off = 0;
+    CalcBinaryBackwardOffsets(static_cast<int64_t>(idx), meta, a_off, b_off,
+                              a_read_off, b_read_off);
+    const float a = inA ? common::cuda::Cast<float>(inA[a_read_off]) : 0.0f;
+    const float b = inB ? inB[b_read_off] : 0.0f;
+    const float g = grad_out[idx];
+    outA[a_off] = g * fn_a(a, b);
+    outB[b_off] = g * fn_b(a, b);
+  }
+}
+
 // Backward kernel for binary operators
 // TODO(lzm): determining and passing b_is_broadcasted from the caller; optimize
 // further
-template <typename T, typename FuncA, typename FuncB>
+template <typename T, typename TA, typename FuncA, typename FuncB>
 __global__ void BinaryBackwardKernel(T *output_a, T *output_b, FuncA fn_a,
                                      FuncB fn_b, BroadcastMeta meta,
                                      size_t num_elements, const T *grad_output,
-                                     const T *input_a, const T *input_b) {
+                                     const TA *input_a, const T *input_b) {
   extern __shared__ char shared_memory[];
   const int tid = threadIdx.x;
   const int lane_id = tid % kLogicalWarpSize;
@@ -582,12 +1327,11 @@ __global__ void BinaryBackwardKernel(T *output_a, T *output_b, FuncA fn_a,
   float grad_val = 0.0f;
 
   if (in_bounds) {
-    a_offset = CalcOffset(idx, meta.ndim, meta.a_strides, meta.a_shape,
-                          meta.out_strides);
-    b_offset = CalcOffset(idx, meta.ndim, meta.b_strides, meta.b_shape,
-                          meta.out_strides);
-    a_val = input_a ? input_a[a_offset] : T(0);
-    b_val = input_b ? input_b[b_offset] : T(0);
+    int64_t a_read_off = 0, b_read_off = 0;
+    CalcBinaryBackwardOffsets(static_cast<int64_t>(idx), meta, a_offset,
+                              b_offset, a_read_off, b_read_off);
+    a_val = input_a ? common::cuda::Cast<T>(input_a[a_read_off]) : T(0);
+    b_val = input_b ? input_b[b_read_off] : T(0);
     output_a[a_offset] = Mul<T>(grad_output[idx], fn_a(a_val, b_val));
     grad_val =
         common::cuda::Cast<float>(Mul<T>(grad_output[idx], fn_b(a_val, b_val)));
@@ -614,19 +1358,9 @@ __global__ void BinaryBackwardKernel(T *output_a, T *output_b, FuncA fn_a,
   // so warp_uniform agrees across all lanes before Sum.
   const int64_t common_offset =
       __shfl_sync(logical_lane_mask, b_offset, leader, kLogicalWarpSize);
-
-  bool warp_uniform = true;
-  for (int i = 0; i < kLogicalWarpSize; ++i) {
-    if (!(logical_active_mask & (unsigned{1} << i))) {
-      continue;
-    }
-    const int64_t offset_i =
-        __shfl_sync(logical_lane_mask, b_offset, i, kLogicalWarpSize);
-    if (offset_i != common_offset) {
-      warp_uniform = false;
-      break;
-    }
-  }
+  const WarpMask match_mask =
+      __ballot_sync(full_mask, in_bounds && (b_offset == common_offset));
+  const bool warp_uniform = ((match_mask & active_mask) == active_mask);
 
   if (warp_uniform) {
     const float reduced =
@@ -672,13 +1406,12 @@ __global__ void BinaryBackwardKernel(T *output_a, T *output_b, FuncA fn_a,
   T a_val = T(0), b_val = T(0);
 
   if (in_bounds) {
-    a_offset = CalcOffset(global_idx, meta.ndim, meta.a_strides, meta.a_shape,
-                          meta.out_strides);
-    b_offset = CalcOffset(global_idx, meta.ndim, meta.b_strides, meta.b_shape,
-                          meta.out_strides);
+    int64_t a_read_off = 0, b_read_off = 0;
+    CalcBinaryBackwardOffsets(static_cast<int64_t>(global_idx), meta, a_offset,
+                              b_offset, a_read_off, b_read_off);
 
-    a_val = input_a ? input_a[a_offset] : T(0);
-    b_val = input_b ? input_b[b_offset] : T(0);
+    a_val = input_a ? input_a[a_read_off] : T(0);
+    b_val = input_b ? input_b[b_read_off] : T(0);
 
     // Compute gradient contribution for output_a
     output_a[a_offset] = Mul<T>(grad_output[global_idx], fn_a(a_val, b_val));
@@ -724,6 +1457,9 @@ template <typename T, typename Func, typename... Inputs>
 void LaunchBackward(Func func, const std::shared_ptr<Tensor> &output,
                     const std::shared_ptr<Tensor> &grad_output,
                     const Inputs &...inputs) {
+  if (output->NumElements() == 0) {
+    return;
+  }
   auto device = output->GetDevice();
   const auto &cuda_stream =
       dynamic_cast<infini_train::core::cuda::CudaStream *>(
@@ -731,15 +1467,270 @@ void LaunchBackward(Func func, const std::shared_ptr<Tensor> &output,
               ->GetStream(device))
           ->cuda_stream();
 
-  T *output_ptr = static_cast<T *>(output->DataPtr());
-  const T *grad_ptr = static_cast<const T *>(grad_output->DataPtr());
+  auto grad_src = grad_output;
+  auto input_src = std::get<0>(std::make_tuple(inputs...));
 
-  LaunchKernel<T>(
-      [=](dim3 grid, dim3 block, size_t offset, auto... ptrs) {
-        UnaryBackwardKernel<<<grid, block, 0, cuda_stream>>>(
-            output_ptr, func, output->NumElements(), offset, grad_ptr, ptrs...);
-      },
-      output, inputs...);
+  T *output_ptr = static_cast<T *>(output->DataPtr());
+
+  if constexpr (std::is_same_v<T, int64_t>) {
+    if (!grad_src->IsContiguous()) {
+      grad_src = grad_src->Detach()->Contiguous();
+    }
+    if (input_src && !input_src->IsContiguous()) {
+      input_src = input_src->Detach()->Contiguous();
+    }
+    const T *grad_ptr = static_cast<const T *>(grad_src->DataPtr());
+    LaunchKernel<T>(
+        [=](dim3 grid, dim3 block, size_t offset, auto... ptrs) {
+          UnaryBackwardContiguousKernel<<<grid, block, 0, cuda_stream>>>(
+              output_ptr, func, output->NumElements(), offset, grad_ptr,
+              ptrs...);
+        },
+        output, input_src);
+  } else {
+    const auto grad_layout = PrepareStridedIndex(grad_src, "UnaryBackward");
+    const auto input_layout = PrepareStridedIndex(input_src, "UnaryBackward");
+    const T *grad_ptr = static_cast<const T *>(grad_src->DataPtr());
+    if (grad_layout.rank == 0 && input_layout.rank == 0) {
+      LaunchKernel<T>(
+          [=](dim3 grid, dim3 block, size_t offset, auto... ptrs) {
+            UnaryBackwardContiguousKernel<<<grid, block, 0, cuda_stream>>>(
+                output_ptr, func, output->NumElements(), offset, grad_ptr,
+                ptrs...);
+          },
+          output, input_src);
+    } else {
+      LaunchKernel<T>(
+          [=](dim3 grid, dim3 block, size_t offset, auto... ptrs) {
+            UnaryBackwardKernel<<<grid, block, 0, cuda_stream>>>(
+                output_ptr, func, output->NumElements(), offset, grad_ptr,
+                grad_layout, ptrs..., input_layout);
+          },
+          output, input_src);
+    }
+  }
+}
+
+template <typename TA, typename FuncA, typename FuncB>
+void LaunchBackwardFloatBroadcast(FuncA fun_a, FuncB fun_b, float *output_a_ptr,
+                                  float *output_b_ptr,
+                                  const float *grad_output_ptr,
+                                  const TA *input_a_ptr,
+                                  const float *input_b_ptr,
+                                  const BroadcastMeta &meta, bool a_matches_out,
+                                  size_t num_elements, cudaStream_t stream,
+                                  int64_t input_a_storage_offset = 0) {
+  if (a_matches_out) {
+    if (meta.ndim == 2 && meta.b_shape[0] == 1 &&
+        meta.b_shape[1] == meta.out_shape[1]) {
+      const int64_t outer = meta.out_shape[0];
+      const int64_t inner = meta.out_shape[1];
+      if constexpr (std::is_same_v<TA, float>) {
+        if ((inner % 4) == 0 && meta.a_read_strides[1] == 1 &&
+            meta.a_read_strides[0] == inner && meta.b_read_strides[1] == 1 &&
+            reinterpret_cast<uintptr_t>(output_a_ptr) % 16 == 0 &&
+            reinterpret_cast<uintptr_t>(output_b_ptr) % 16 == 0 &&
+            reinterpret_cast<uintptr_t>(grad_output_ptr) % 16 == 0 &&
+            (!input_a_ptr ||
+             reinterpret_cast<uintptr_t>(input_a_ptr) % 16 == 0) &&
+            (!input_b_ptr ||
+             reinterpret_cast<uintptr_t>(input_b_ptr) % 16 == 0)) {
+          const int64_t inner_vecs = inner / 4;
+          constexpr int kBlock = 128;
+          const int grid_x =
+              static_cast<int>((inner_vecs + kBlock - 1) / kBlock);
+          const int64_t rows_per_cta = (outer >= 1024) ? 64 : 16;
+          const int grid_y = static_cast<int>(std::max<int64_t>(
+              1, std::min<int64_t>((outer + rows_per_cta - 1) / rows_per_cta,
+                                   64)));
+          BinaryBackwardFloat2DOuterBcastVec4Kernel<<<dim3(grid_x, grid_y),
+                                                      kBlock, 0, stream>>>(
+              output_a_ptr, output_b_ptr, fun_a, fun_b, outer, inner_vecs,
+              grad_output_ptr, input_a_ptr, input_b_ptr);
+          return;
+        }
+      }
+      constexpr int kBlock = 256;
+      const int grid_x = static_cast<int>((inner + kBlock - 1) / kBlock);
+      const int grid_y = static_cast<int>(
+          std::max<int64_t>(1, std::min<int64_t>((outer + 63) / 64, 64)));
+      BinaryBackwardFloat2DOuterBcastKernel<TA>
+          <<<dim3(grid_x, grid_y), kBlock, 0, stream>>>(
+              output_a_ptr, output_b_ptr, fun_a, fun_b, outer, inner,
+              meta.a_read_strides[0], meta.a_read_strides[1],
+              meta.b_read_strides[1], grad_output_ptr, input_a_ptr,
+              input_b_ptr);
+      return;
+    }
+    if (meta.ndim == 2 && meta.b_shape[0] == meta.out_shape[0] &&
+        meta.b_shape[1] == 1 && meta.out_shape[0] <= 65535) {
+      constexpr int kBlock = 256;
+      if constexpr (std::is_same_v<TA, float>) {
+        const int64_t inner = meta.out_shape[1];
+        if ((inner % 4) == 0 && meta.a_read_strides[1] == 1 &&
+            meta.a_read_strides[0] == inner &&
+            reinterpret_cast<uintptr_t>(output_a_ptr) % 16 == 0 &&
+            reinterpret_cast<uintptr_t>(grad_output_ptr) % 16 == 0 &&
+            (!input_a_ptr ||
+             reinterpret_cast<uintptr_t>(input_a_ptr) % 16 == 0)) {
+          BinaryBackwardFloat2DInnerBcastVec4Kernel<kBlock>
+              <<<static_cast<unsigned int>(meta.out_shape[0]), kBlock, 0,
+                 stream>>>(output_a_ptr, output_b_ptr, fun_a, fun_b, inner / 4,
+                           meta.b_read_strides[0], grad_output_ptr, input_a_ptr,
+                           input_b_ptr);
+          return;
+        }
+      }
+      BinaryBackwardFloat2DInnerBcastKernel<kBlock, TA>
+          <<<static_cast<unsigned int>(meta.out_shape[0]), kBlock, 0, stream>>>(
+              output_a_ptr, output_b_ptr, fun_a, fun_b, meta.out_shape[1],
+              meta.a_read_strides[0], meta.a_read_strides[1],
+              meta.b_read_strides[0], grad_output_ptr, input_a_ptr,
+              input_b_ptr);
+      return;
+    }
+    if (meta.ndim == 4 && meta.b_shape[0] == 1 && meta.b_shape[2] == 1 &&
+        meta.b_shape[1] == meta.out_shape[1] &&
+        meta.b_shape[3] == meta.out_shape[3]) {
+      const int64_t B = meta.out_shape[0];
+      const int64_t T = meta.out_shape[1];
+      const int64_t H = meta.out_shape[2];
+      const int64_t D = meta.out_shape[3];
+      if constexpr (std::is_same_v<TA, nv_bfloat16>) {
+        const uintptr_t a_addr = reinterpret_cast<uintptr_t>(input_a_ptr);
+        const bool even_aligned = !input_a_ptr || (a_addr % 16 == 0);
+        const bool odd_aligned =
+            input_a_ptr && (a_addr % 16 == 2) && (input_a_storage_offset >= 1);
+        if ((D % 4) == 0 && (even_aligned || odd_aligned) &&
+            reinterpret_cast<uintptr_t>(output_a_ptr) % 16 == 0 &&
+            reinterpret_cast<uintptr_t>(output_b_ptr) % 16 == 0 &&
+            reinterpret_cast<uintptr_t>(grad_output_ptr) % 16 == 0 &&
+            (!input_a_ptr ||
+             (meta.a_read_strides[3] == 2 && meta.a_read_strides[0] >= 0 &&
+              meta.a_read_strides[1] >= 0 && meta.a_read_strides[2] >= 0 &&
+              (meta.a_read_strides[0] % 8) == 0 &&
+              (meta.a_read_strides[1] % 8) == 0 &&
+              (meta.a_read_strides[2] % 8) == 0))) {
+          const int64_t D_vecs = D / 4;
+          const int64_t K_vecs = T * D_vecs;
+          const int64_t total_bh = B * H;
+          constexpr int kBlock = 64;
+          const int grid_x = static_cast<int>((K_vecs + kBlock - 1) / kBlock);
+          const int64_t bh_per_cta = (total_bh >= 256) ? 16 : 4;
+          const int grid_y = static_cast<int>(std::max<int64_t>(
+              1,
+              std::min<int64_t>((total_bh + bh_per_cta - 1) / bh_per_cta, 32)));
+          const bool use_fast_k =
+              K_vecs <= std::numeric_limits<uint32_t>::max() &&
+              D_vecs <= std::numeric_limits<uint32_t>::max();
+          const bool use_fast_bh =
+              total_bh <= std::numeric_limits<uint32_t>::max() &&
+              H <= std::numeric_limits<uint32_t>::max();
+          FastDivmod32 div_dvecs;
+          FastDivmod32 div_h;
+          if (use_fast_k) {
+            div_dvecs.Init(static_cast<uint32_t>(D_vecs));
+          }
+          if (use_fast_bh) {
+            div_h.Init(static_cast<uint32_t>(H));
+          }
+          const int parity = (input_a_ptr && odd_aligned) ? 1 : 0;
+          const nv_bfloat16 *aligned_a =
+              (input_a_ptr && odd_aligned) ? (input_a_ptr - 1) : input_a_ptr;
+          const int64_t max_valid_a_off = (B - 1) * meta.a_read_strides[0] +
+                                          (T - 1) * meta.a_read_strides[1] +
+                                          (H - 1) * meta.a_read_strides[2] +
+                                          (D - 1) * 2;
+          BinaryBackwardFloat4DBcast02BF16Step2Vec4Kernel<<<
+              dim3(grid_x, grid_y), kBlock, 0, stream>>>(
+              output_a_ptr, output_b_ptr, fun_a, fun_b, B, T, H, D_vecs,
+              meta.a_read_strides[0] / 8, meta.a_read_strides[1] / 8,
+              meta.a_read_strides[2] / 8, meta.a_read_strides[0],
+              meta.a_read_strides[1], meta.a_read_strides[2], max_valid_a_off,
+              meta.b_read_strides[1], meta.b_read_strides[3], parity, div_dvecs,
+              div_h, use_fast_k, use_fast_bh, grad_output_ptr, aligned_a,
+              input_a_ptr, input_b_ptr);
+          return;
+        }
+      }
+      const int64_t K = T * D;
+      constexpr int kBlock = 128;
+      const int grid_x = static_cast<int>((K + kBlock - 1) / kBlock);
+      const int grid_y = static_cast<int>(std::min<int64_t>(B, 32));
+      const bool use_fast = K <= std::numeric_limits<uint32_t>::max() &&
+                            D <= std::numeric_limits<uint32_t>::max();
+      FastDivmod32 div_d;
+      if (use_fast) {
+        div_d.Init(static_cast<uint32_t>(D));
+      }
+      BinaryBackwardFloat4DBcast02Kernel<TA>
+          <<<dim3(grid_x, grid_y), kBlock, 0, stream>>>(
+              output_a_ptr, output_b_ptr, fun_a, fun_b, B, T, H, D,
+              meta.a_read_strides[0], meta.a_read_strides[1],
+              meta.a_read_strides[2], meta.a_read_strides[3],
+              meta.b_read_strides[1], meta.b_read_strides[3], div_d, use_fast,
+              grad_output_ptr, input_a_ptr, input_b_ptr);
+      return;
+    }
+  }
+
+  dim3 block_dims = ChooseBlockDims(num_elements);
+  dim3 grid_dims(CEIL_DIV(num_elements, block_dims.x));
+  const int block_threads = static_cast<int>(block_dims.x);
+  const int num_warps = CEIL_DIV(block_threads, kLogicalWarpSize);
+  const size_t smem_size =
+      num_warps * sizeof(cub::WarpReduce<float, kLogicalWarpSize>::TempStorage);
+  BinaryBackwardKernel<float, TA><<<grid_dims, block_dims, smem_size, stream>>>(
+      output_a_ptr, output_b_ptr, fun_a, fun_b, meta, num_elements,
+      grad_output_ptr, input_a_ptr, input_b_ptr);
+}
+
+template <typename FuncA, typename FuncB>
+void LaunchBackwardMixedBF16A(FuncA fun_a, FuncB fun_b,
+                              const std::shared_ptr<Tensor> &output_a,
+                              const std::shared_ptr<Tensor> &output_b,
+                              const std::vector<int64_t> &a_dims,
+                              const std::vector<int64_t> &b_dims,
+                              const std::shared_ptr<Tensor> &grad_output,
+                              const std::shared_ptr<Tensor> &input_a,
+                              const std::shared_ptr<Tensor> &input_b) {
+  const size_t num_elements = grad_output->NumElements();
+  if (num_elements == 0) {
+    return;
+  }
+  auto device = output_a->GetDevice();
+  const auto &stream = dynamic_cast<infini_train::core::cuda::CudaStream *>(
+                           infini_train::core::GetDeviceGuardImpl(device.type())
+                               ->GetStream(device))
+                           ->cuda_stream();
+  const auto &out_dims = grad_output->Dims();
+  BroadcastMeta meta =
+      MakeBroadcastMeta(a_dims, b_dims, out_dims, input_a.get(), input_b.get());
+  auto *output_a_ptr = static_cast<float *>(output_a->DataPtr());
+  auto *output_b_ptr = static_cast<float *>(output_b->DataPtr());
+  const auto *grad_output_ptr =
+      static_cast<const float *>(grad_output->DataPtr());
+  const auto *input_a_ptr =
+      input_a ? static_cast<const nv_bfloat16 *>(input_a->DataPtr()) : nullptr;
+  const auto *input_b_ptr =
+      input_b ? static_cast<const float *>(input_b->DataPtr()) : nullptr;
+
+  if (ShapesEqual(a_dims, out_dims) &&
+      output_b->NumElements() == num_elements) {
+    dim3 block_dims = ChooseBlockDims(num_elements);
+    dim3 grid_dims(std::min(CEIL_DIV(num_elements, block_dims.x),
+                            static_cast<size_t>(65535)));
+    BinaryBackwardFloatNoBroadcastMixedKernel<nv_bfloat16>
+        <<<grid_dims, block_dims, 0, stream>>>(
+            output_a_ptr, output_b_ptr, fun_a, fun_b, meta, num_elements,
+            grad_output_ptr, input_a_ptr, input_b_ptr);
+    return;
+  }
+
+  LaunchBackwardFloatBroadcast<nv_bfloat16>(
+      fun_a, fun_b, output_a_ptr, output_b_ptr, grad_output_ptr, input_a_ptr,
+      input_b_ptr, meta, ShapesEqual(a_dims, out_dims), num_elements, stream,
+      input_a ? input_a->StorageOffset() : 0);
 }
 
 // launch binary operator's backward kernel
@@ -761,15 +1752,18 @@ void LaunchBackward(FuncA fun_a, FuncB fun_b,
   T *output_b_ptr = static_cast<T *>(output_b->DataPtr());
   const T *grad_output_ptr = static_cast<const T *>(grad_output->DataPtr());
 
+  const auto &[input_a, input_b] = std::tie(inputs...);
   const auto &out_dims = grad_output->Dims();
   const size_t num_elements = grad_output->NumElements();
+  if (num_elements == 0) {
+    return;
+  }
 
   // Fast path: no broadcast, contiguous — skip cudaMalloc/Memcpy/CalcOffset.
-  // The IsContiguous() guard ensures non-contiguous grad_output falls back to
-  // the broadcast path, keeping the fast path correct when non-contiguous
-  // support is added later.
+  // The vectorized and flat kernels require dense input and gradient storage.
   if (ShapesEqual(a_dims, b_dims) && ShapesEqual(a_dims, out_dims) &&
-      grad_output->IsContiguous()) {
+      grad_output->IsContiguous() && (!input_a || input_a->IsContiguous()) &&
+      (!input_b || input_b->IsContiguous())) {
     auto extract_ptrs = [](const auto &...ts) {
       return std::make_tuple(
           static_cast<const T *>(ts ? ts->DataPtr() : nullptr)...);
@@ -818,53 +1812,42 @@ void LaunchBackward(FuncA fun_a, FuncB fun_b,
   // This avoids the per-call cudaMallocAsync/cudaMemcpyAsync/cudaFreeAsync that
   // previously dominated the host-side jitter floor (especially under LoRA
   // training).
-  BroadcastMeta meta = MakeBroadcastMeta(a_dims, b_dims, out_dims);
+  BroadcastMeta meta =
+      MakeBroadcastMeta(a_dims, b_dims, out_dims, input_a.get(), input_b.get());
 
-  if constexpr (std::is_same_v<T, float>) {
+  if (ShapesEqual(a_dims, out_dims) &&
+      output_b->NumElements() == num_elements) {
+    // No broadcast: write gradients directly without shared memory or
+    // atomics.
     LaunchKernel<T>(
         [=](dim3 grid, dim3 block, size_t /*offset*/, auto... ptrs) {
-          const int block_threads = static_cast<int>(block.x);
-          const int num_warps = CEIL_DIV(block_threads, kLogicalWarpSize);
-          const size_t smem_size =
-              num_warps *
-              sizeof(cub::WarpReduce<float, kLogicalWarpSize>::TempStorage);
-          BinaryBackwardKernel<<<grid, block, smem_size, stream>>>(
-              output_a_ptr, output_b_ptr, fun_a, fun_b, meta, num_elements,
-              grad_output_ptr, ptrs...);
+          BinaryBackwardKernelNoBroadcast<T, FuncA, FuncB>
+              <<<grid, block, 0, stream>>>(output_a_ptr, output_b_ptr, fun_a,
+                                           fun_b, meta, num_elements,
+                                           grad_output_ptr, ptrs...);
         },
         output_a, inputs...);
+    return;
+  }
+
+  if constexpr (std::is_same_v<T, float>) {
+    LaunchBackwardFloatBroadcast<float>(
+        fun_a, fun_b, output_a_ptr, output_b_ptr, grad_output_ptr,
+        input_a ? static_cast<const float *>(input_a->DataPtr()) : nullptr,
+        input_b ? static_cast<const float *>(input_b->DataPtr()) : nullptr,
+        meta, ShapesEqual(a_dims, out_dims), num_elements, stream);
   } else if constexpr (std::is_same_v<T, __half> ||
                        std::is_same_v<T, __nv_bfloat16>) {
     // Dynamically choose the most efficient bf16/half strategy based on
-    // broadcast pattern. Reconstruct right-aligned b_shape (stack-only, no
-    // device allocations) for DecideBF16Path which still operates on
-    // std::vector.
-    const int ndim = meta.ndim;
-    std::vector<int64_t> b_shape(meta.b_shape, meta.b_shape + ndim);
-    const std::vector<int64_t> &out_shape = out_dims;
+    // uncoalesced right-aligned b_shape.
+    std::vector<int64_t> b_shape(out_dims.size(), 1);
+    std::copy_backward(b_dims.begin(), b_dims.end(), b_shape.end());
 
-    size_t b_num_elements = 1;
-    for (auto v : b_shape) {
-      b_num_elements *= static_cast<size_t>(v);
-    }
+    const size_t b_num_elements = output_b->NumElements();
     const int K_linear = static_cast<int>(b_num_elements);
 
     // Select the execution path.
-    const BF16Path path = DecideBF16Path(b_shape, out_shape, b_num_elements);
-
-    if (path == BF16Path::NoBroadcast) {
-      // No broadcast: write gradients directly without shared memory or
-      // atomics.
-      LaunchKernel<T>(
-          [=](dim3 grid, dim3 block, size_t /*offset*/, auto... ptrs) {
-            BinaryBackwardKernelNoBroadcast<T, FuncA, FuncB>
-                <<<grid, block, 0, stream>>>(output_a_ptr, output_b_ptr, fun_a,
-                                             fun_b, meta, num_elements,
-                                             grad_output_ptr, ptrs...);
-          },
-          output_a, inputs...);
-      return;
-    }
+    const BF16Path path = DecideBF16Path(b_shape, b_num_elements);
 
     if (path == BF16Path::TwoPassHist) {
       // Small K with variation in the innermost dimension: use two-pass
@@ -970,17 +1953,17 @@ std::shared_ptr<Tensor> BinaryForward(const std::shared_ptr<Tensor> &a,
 
   DataType promoted_type = PromoteDataTypes(a_dtype, b_dtype);
 
+  // Currently a and b should have the same data type and only one-way
+  // broadcasting from b to a is assumed by default
+  CHECK(a->NumElements() >= b->NumElements() &&
+        a->NumElements() % b->NumElements() == 0);
+
   auto a_promoted = a_dtype == promoted_type
                         ? a
                         : std::make_shared<Tensor>(a->To(promoted_type));
   auto b_promoted = b_dtype == promoted_type
                         ? b
                         : std::make_shared<Tensor>(b->To(promoted_type));
-  // Currently a and b should have the same data type and only one-way
-  // broadcasting from b to a is assumed by default
-  CHECK(a->NumElements() >= b->NumElements() &&
-        a->NumElements() % b->NumElements() == 0);
-
   auto output =
       std::make_shared<Tensor>(a->Dims(), promoted_type, a->GetDevice());
 
@@ -1028,6 +2011,11 @@ std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> BinaryBackward(
   CHECK(a_num_elements >= b_num_elements &&
         a_num_elements % b_num_elements == 0);
 
+  const bool mixed_bf16_a =
+      promoted_type == DataType::kFLOAT32 && a_promoted &&
+      a_promoted->Dtype() == DataType::kBFLOAT16 &&
+      (!b_promoted || b_promoted->Dtype() == DataType::kFLOAT32);
+
   auto promote_if_needed = [&](std::shared_ptr<Tensor> &t,
                                size_t expected_numel, DataType promoted_type) {
     if (t) {
@@ -1037,7 +2025,11 @@ std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> BinaryBackward(
       }
     }
   };
-  promote_if_needed(a_promoted, a_num_elements, promoted_type);
+  if (mixed_bf16_a) {
+    CHECK(a_num_elements == a_promoted->NumElements());
+  } else {
+    promote_if_needed(a_promoted, a_num_elements, promoted_type);
+  }
   promote_if_needed(b_promoted, b_num_elements, promoted_type);
   if (dtype != promoted_type) {
     grad_output_promoted =
@@ -1047,25 +2039,36 @@ std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> BinaryBackward(
   auto grad_a = std::make_shared<Tensor>(a_dims, promoted_type, device);
   auto grad_b = std::make_shared<Tensor>(b_dims, promoted_type, device);
 
-  // Only Fill(0) when broadcast is needed (atomicAdd requires zero-init).
-  // The no-broadcast fast path writes every element directly.
-  const bool needs_broadcast =
-      !ShapesEqual(a_dims, b_dims) || !ShapesEqual(a_dims, grad_output->Dims());
+  // Only zero-initialize tensors that actually receive broadcast-accumulated
+  // gradients. When a_dims == grad_output->Dims(), every element of grad_a is
+  // overwritten directly without atomics.
+  const bool a_needs_zero = !ShapesEqual(a_dims, grad_output->Dims());
+  const bool b_needs_zero = !ShapesEqual(b_dims, grad_output->Dims());
 
   switch (promoted_type) {
     DISPATCH_CASE(WRAP({
-                    if (needs_broadcast) {
+                    if (a_needs_zero) {
                       grad_a->Fill(0.0f);
+                    }
+                    if (b_needs_zero) {
                       grad_b->Fill(0.0f);
                     }
-                    LaunchBackward<float>(fn_a, fn_b, grad_a, grad_b, a_dims,
-                                          b_dims, grad_output_promoted,
-                                          a_promoted, b_promoted);
+                    if (mixed_bf16_a) {
+                      LaunchBackwardMixedBF16A(
+                          fn_a, fn_b, grad_a, grad_b, a_dims, b_dims,
+                          grad_output_promoted, a_promoted, b_promoted);
+                    } else {
+                      LaunchBackward<float>(fn_a, fn_b, grad_a, grad_b, a_dims,
+                                            b_dims, grad_output_promoted,
+                                            a_promoted, b_promoted);
+                    }
                   }),
                   DataType::kFLOAT32)
     DISPATCH_CASE(WRAP({
-                    if (needs_broadcast) {
+                    if (a_needs_zero) {
                       grad_a->Fill(0.0f);
+                    }
+                    if (b_needs_zero) {
                       grad_b->Fill(0.0f);
                     }
                     LaunchBackward<nv_bfloat16>(

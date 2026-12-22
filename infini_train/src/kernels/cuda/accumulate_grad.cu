@@ -1,6 +1,10 @@
+#include <algorithm>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 
+#include "infini_train/include/common/common.h"
 #include "infini_train/include/common/cuda/kernel_helper.cuh"
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/dispatcher.h"
@@ -10,11 +14,47 @@
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
 
 namespace infini_train::kernels::cuda {
+namespace {
+
+template <typename T, int N>
+struct __align__(sizeof(T) * N) AccumAlignedVec {
+  T val[N];
+};
+
+template <typename T, int VecSize>
+__global__ void AccumulateGradVecKernel(const T *__restrict__ grad_ptr, T rate,
+                                        T *__restrict__ tensor_ptr,
+                                        size_t num_elements) {
+  using VecT = AccumAlignedVec<T, VecSize>;
+  const size_t num_vecs = num_elements / VecSize;
+  const size_t grid_stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+
+  for (size_t vid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       vid < num_vecs; vid += grid_stride) {
+    const size_t base = vid * VecSize;
+    const VecT g = *reinterpret_cast<const VecT *>(grad_ptr + base);
+    VecT t = *reinterpret_cast<const VecT *>(tensor_ptr + base);
+#pragma unroll
+    for (int i = 0; i < VecSize; ++i) {
+      t.val[i] += common::cuda::Mul(g.val[i], rate);
+    }
+    *reinterpret_cast<VecT *>(tensor_ptr + base) = t;
+  }
+
+  const size_t tail_start = num_vecs * VecSize;
+  for (size_t idx = tail_start + static_cast<size_t>(blockIdx.x) * blockDim.x +
+                    threadIdx.x;
+       idx < num_elements; idx += grid_stride) {
+    tensor_ptr[idx] += common::cuda::Mul(grad_ptr[idx], rate);
+  }
+}
+
+}  // namespace
 
 template <typename T>
 __global__ void AccumulateGradKernel(const T *grad_ptr, float rate,
                                      T *tensor_ptr, size_t num_elements) {
-  int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx < num_elements) {
     tensor_ptr[idx] +=
         common::cuda::Mul(grad_ptr[idx], common::cuda::Cast<T>(rate));
@@ -24,9 +64,12 @@ __global__ void AccumulateGradKernel(const T *grad_ptr, float rate,
 void AccumulateGrad(const std::shared_ptr<Tensor> &gradient, float rate,
                     const std::shared_ptr<Tensor> &tensor) {
   size_t num_elements = gradient->NumElements();
+  if (num_elements == 0) {
+    return;
+  }
 
-  int threads_per_block = 256;
-  int num_blocks = (num_elements + threads_per_block - 1) / threads_per_block;
+  constexpr size_t kThreadsPerBlock = 256;
+  constexpr size_t kMaxGrid = 65535;
 
   auto device = tensor->GetDevice();
   const auto &cuda_stream =
@@ -38,9 +81,27 @@ void AccumulateGrad(const std::shared_ptr<Tensor> &gradient, float rate,
   core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
       gradient->Dtype(),
       [=]<typename T>() {
-        AccumulateGradKernel<<<num_blocks, threads_per_block, 0, cuda_stream>>>(
-            static_cast<const T *>(gradient->DataPtr()), rate,
-            static_cast<T *>(tensor->DataPtr()), num_elements);
+        const auto *grad_ptr = static_cast<const T *>(gradient->DataPtr());
+        auto *tensor_ptr = static_cast<T *>(tensor->DataPtr());
+        constexpr int kVec = (sizeof(T) <= 16) ? (16 / sizeof(T)) : 1;
+        if constexpr (kVec > 1) {
+          if (num_elements >= static_cast<size_t>(kVec) &&
+              reinterpret_cast<uintptr_t>(grad_ptr) % 16 == 0 &&
+              reinterpret_cast<uintptr_t>(tensor_ptr) % 16 == 0) {
+            const size_t num_vecs = num_elements / kVec;
+            const size_t grid =
+                std::min(CEIL_DIV(num_vecs, kThreadsPerBlock), kMaxGrid);
+            AccumulateGradVecKernel<T, kVec>
+                <<<grid, kThreadsPerBlock, 0, cuda_stream>>>(
+                    grad_ptr, common::cuda::Cast<T>(rate), tensor_ptr,
+                    num_elements);
+            return;
+          }
+        }
+        const int num_blocks = static_cast<int>(
+            (num_elements + kThreadsPerBlock - 1) / kThreadsPerBlock);
+        AccumulateGradKernel<<<num_blocks, kThreadsPerBlock, 0, cuda_stream>>>(
+            grad_ptr, rate, tensor_ptr, num_elements);
       },
       "CUDA AccumulateGrad");
 }

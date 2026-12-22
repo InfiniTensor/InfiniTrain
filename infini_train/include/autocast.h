@@ -60,7 +60,7 @@ inline constexpr std::array kFP32Ops = {
     "Exp",        "Log",          "Sqrt",
     "Reciprocal", "Rsqrt",        "Prod",
     "Pow",        "CrossEntropy", "VocabParallelCrossEntropy",
-    "LayerNorm"};
+    "LayerNorm",  "RMSNorm"};
 
 // Mapping from operation names to their cast policies. This is the primary
 // construct that is used in autocasting. The op names should match the ones
@@ -94,6 +94,7 @@ inline const std::unordered_map<std::string_view, CastPolicy> kOpCastPolicyMap =
         {"CrossEntropy", CastPolicy::kFP32},
         {"VocabParallelCrossEntropy", CastPolicy::kFP32},
         {"LayerNorm", CastPolicy::kFP32},
+        {"RMSNorm", CastPolicy::kFP32},
 };
 
 inline DataType GetDefaultAutocastDtype(Device::DeviceType device_type) {

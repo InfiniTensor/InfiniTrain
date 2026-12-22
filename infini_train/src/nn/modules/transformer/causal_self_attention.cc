@@ -207,29 +207,20 @@ std::vector<std::shared_ptr<infini_train::Tensor>> CausalSelfAttention::Forward(
   if (use_context_parallel && !mask) {
     mask = parallel::MakeCausalMaskAlongCPRegionFunc(T, x[0]->GetDevice());
   }
-  // NOTE(zbl): torch script uses torch.split({...}, dim) to split tensors into
-  // sub-tensors in different sizes
-  //            use Slice() to work around here
-  const int64_t q_size_local = H_local * D;
-  const int64_t kv_size_local = KV_local * D;
-  // -> Split into q, k, v
-  // q: (B, T, H_local, D)
-  auto q = qkv->Slice(2, 0, q_size_local)->View({B, T, H_local, D});
-  // k: (B, T, KV_local, D)
-  auto k = qkv->Slice(2, q_size_local, q_size_local + kv_size_local)
-               ->View({B, T, KV_local, D});
-  // v: (B, T, KV_local, D)
-  auto v = qkv->Slice(2, q_size_local + kv_size_local,
-                      q_size_local + 2 * kv_size_local)
-               ->View({B, T, KV_local, D});
+  // Split by head after exposing the head axis. Backpropagation can scatter
+  // the head gradients into QKV before merging the head and channel axes.
+  auto heads = qkv->View({B, T, H_local + 2 * KV_local, D});
+  auto q = heads->Narrow(2, 0, H_local);
+  auto k = heads->Narrow(2, H_local, KV_local);
+  auto v = heads->Narrow(2, H_local + KV_local, KV_local);
   if (config_.qk_layernorm) {
-    auto q_shape = q->Dims();
-    q = (*modules_[kQNormLayerName])({q->View({B * T * H_local, D})})[0]->View(
-        q_shape);
+    const auto q_shape = q->Dims();
+    q = (*modules_[kQNormLayerName])({q->Reshape({B * T * H_local, D})})[0]
+            ->View(q_shape);
 
-    auto k_shape = k->Dims();
-    k = (*modules_[kKNormLayerName])({k->View({B * T * KV_local, D})})[0]->View(
-        k_shape);
+    const auto k_shape = k->Dims();
+    k = (*modules_[kKNormLayerName])({k->Reshape({B * T * KV_local, D})})[0]
+            ->View(k_shape);
   }
 
   if (config_.position_embedding_type == PositionEmbeddingType::kRoPE) {

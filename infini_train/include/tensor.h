@@ -22,6 +22,12 @@ class Function;
 class AccumulateGrad;
 class PreAccumulateGradHook;
 class PostAccumulateGradHook;
+class Slice;
+class Transpose;
+class NoOp;
+class Expand;
+class Permute;
+class Split;
 }  // namespace autograd
 
 namespace {
@@ -81,6 +87,10 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   size_t SizeInBytes() const;
 
   const std::vector<int64_t> &Dims() const;
+  const std::vector<int64_t> &Strides() const;
+  // Offset from the start of the shared buffer, in elements.
+  size_t StorageOffset() const;
+  bool SharesStorageWith(const Tensor &other) const;
   size_t NumElements() const;
   DataType Dtype() const;
 
@@ -140,23 +150,24 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   std::shared_ptr<Tensor> Max(int64_t dim, bool keep_dim = false);
 
   std::vector<std::shared_ptr<Tensor>> Split(int split_size, int dim = 0);
+  std::vector<std::shared_ptr<Tensor>> Chunk(int chunks, int dim = 0);
   std::shared_ptr<Tensor> Gather(int dim, const std::shared_ptr<Tensor> &index);
 
   std::shared_ptr<Tensor> Transpose(int dim0, int dim1);
+  std::shared_ptr<Tensor> Permute(const std::vector<int64_t> &dims);
   std::shared_ptr<Tensor> Slice(const std::vector<int64_t> &starts,
                                 const std::vector<int64_t> &ends,
                                 const std::vector<int64_t> &steps);
   std::shared_ptr<Tensor> Slice(int64_t dim, int64_t start, int64_t end,
                                 int64_t step = 1);
 
+  std::shared_ptr<Tensor> Narrow(int64_t dim, int64_t start, int64_t length);
   std::shared_ptr<Tensor> RepeatInterleave(int64_t repeat, int64_t dim);
 
   std::shared_ptr<Tensor> View(const std::vector<int64_t> &dims);
+  std::shared_ptr<Tensor> Reshape(const std::vector<int64_t> &dims);
+  std::shared_ptr<Tensor> Expand(const std::vector<int64_t> &dims);
   std::shared_ptr<Tensor> Contiguous();
-  // FIXME: Currently returns true unconditionally. Requires stride tracking in
-  // the Tensor class before this can be implemented correctly. The guard in
-  // elementwise.cu ensures non-contiguous tensors fall back to the broadcast
-  // path until this is resolved.
   bool IsContiguous() const;
   std::shared_ptr<Tensor> Flatten(int64_t start = 0, int64_t end = -1);
   std::shared_ptr<Tensor> Squeeze(int64_t dim);
@@ -243,9 +254,26 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
                               std::optional<bool> sci_mode = std::nullopt);
 
  private:
+  friend class autograd::Slice;
+  friend class autograd::Transpose;
+  friend class autograd::NoOp;
+  friend class autograd::Expand;
+  friend class autograd::Permute;
+  friend class autograd::Split;
+
+  std::shared_ptr<Tensor> ViewStorage(const std::vector<int64_t> &dims) const;
+
+  std::shared_ptr<Tensor> AliasView(const std::vector<int64_t> &dims,
+                                    const std::vector<int64_t> &strides,
+                                    size_t element_offset) const;
+  std::vector<int64_t> InferShape(const std::vector<int64_t> &dims) const;
+  std::optional<std::vector<int64_t>> ViewStrides(
+      const std::vector<int64_t> &dims) const;
+
   std::shared_ptr<TensorBuffer> buffer_;
   size_t offset_ = 0;
   std::vector<int64_t> dims_;
+  std::vector<int64_t> strides_;
   size_t num_elements_ = 0;
   DataType dtype_;
 

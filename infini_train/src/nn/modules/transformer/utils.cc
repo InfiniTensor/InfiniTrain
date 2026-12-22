@@ -92,7 +92,6 @@ std::shared_ptr<Tensor> RepeatKVHeads(const std::shared_ptr<Tensor> &x,
   const int64_t B = shape[0], H = shape[1], T = shape[2], D = shape[3];
   return x->View({B, H, 1, T, D})
       ->RepeatInterleave(n_rep, 2)
-      ->Contiguous()
       ->View({B, H * n_rep, T, D});
 }
 
