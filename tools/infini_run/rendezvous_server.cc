@@ -93,7 +93,13 @@ class RendezvousServer::Impl {
   }
 
   ~Impl() {
-    stopping_.store(true);
+    {
+      // Publish shutdown under the same mutex used by the GET wait predicate.
+      // This closes the window where a worker could observe stopping=false,
+      // release the mutex, and enter wait after notify_all() has already run.
+      std::lock_guard<std::mutex> lock(mutex_);
+      stopping_.store(true);
+    }
     if (shutdown(fd_, SHUT_RDWR) < 0 && errno != ENOTCONN && errno != EINVAL) {
       PLOG(ERROR) << "Failed to shutdown rendezvous listen socket " << fd_;
     }

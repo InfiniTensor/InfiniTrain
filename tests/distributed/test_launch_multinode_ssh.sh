@@ -113,6 +113,44 @@ if FAKE_MODE=fail "$launcher" --hosts local.test --local-host local.test \
 fi
 grep -q 'exit_code=17' "$tmp/logs/failure-test/metadata.txt"
 
+if "$launcher" --hosts local.test --local-host local.test --workdir "$repo" \
+  --infini-run "$tmp/fake_infini_run" --rdzv-id relative-log-test \
+  --log-root "$tmp/logs" --remote-log-root relative/remote --skip-gpu-check \
+  -- /bin/true >"$tmp/relative-log-error" 2>&1; then
+  echo "relative remote log root unexpectedly accepted" >&2
+  exit 1
+fi
+grep -q 'remote-log-root must be an absolute path' "$tmp/relative-log-error"
+
+# A slow node must observe the cancellation marker created by cleanup before
+# starting its ranks. This exercises the PID-write handshake race after one
+# node has already failed.
+mkdir -p "$tmp/bin"
+cat >"$tmp/bin/ssh" <<'SSH'
+#!/usr/bin/env bash
+command=${@: -1:1}
+destination=${@: -2:1}
+if [[ $destination == delayed && $command == *'setsid '* ]]; then
+  sleep 2
+fi
+bash -c "$command"
+SSH
+chmod +x "$tmp/bin/ssh"
+cat >"$tmp/failing_infini_run" <<'RUN'
+#!/usr/bin/env bash
+exit 17
+RUN
+chmod +x "$tmp/failing_infini_run"
+set +e
+PATH="$tmp/bin:$PATH" FAKE_MODE=fail "$launcher" --hosts alpha,delayed \
+  --workdir "$repo" --infini-run "$tmp/failing_infini_run" \
+  --rdzv-id delayed-pid-test --log-root "$tmp/logs" \
+  --remote-log-root "$tmp/remote-delayed" --skip-gpu-check -- /bin/true
+delayed_rc=$?
+set -e
+[[ $delayed_rc == 17 ]] || { echo "delayed-PID test returned $delayed_rc" >&2; exit 1; }
+[[ ! -e "$tmp/remote-delayed/delayed-pid-test/node-1/launcher.pid" ]]
+
 FAKE_MODE=sleep "$launcher" --hosts local.test --local-host local.test \
   --workdir "$repo" --infini-run "$tmp/fake_infini_run" \
   --rdzv-id signal-test --log-root "$tmp/logs" \

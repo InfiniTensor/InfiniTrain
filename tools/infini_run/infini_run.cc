@@ -94,6 +94,49 @@ int ExitCodeFromStatus(int status) {
   return 1;
 }
 
+// Reclaim children through the same TERM/timeout/KILL sequence as the normal
+// control loop. This is used when startup fails midway and the main loop is
+// not entered.
+void ReapChildrenWithTimeout(
+    std::unordered_set<pid_t> &children,
+    std::chrono::seconds term_timeout = std::chrono::seconds(10),
+    std::chrono::seconds kill_timeout = std::chrono::seconds(5)) {
+  if (children.empty()) return;
+
+  TerminateChildren(children);
+  auto deadline = std::chrono::steady_clock::now() + term_timeout;
+  while (!children.empty() && std::chrono::steady_clock::now() < deadline) {
+    int status;
+    pid_t child = waitpid(-1, &status, WNOHANG);
+    if (child > 0) {
+      children.erase(child);
+      continue;
+    }
+    if (child < 0 && errno != EINTR) {
+      if (errno != ECHILD) perror("wait failed during startup cleanup");
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+
+  if (children.empty()) return;
+  TerminateChildren(children, SIGKILL);
+  deadline = std::chrono::steady_clock::now() + kill_timeout;
+  while (!children.empty() && std::chrono::steady_clock::now() < deadline) {
+    int status;
+    pid_t child = waitpid(-1, &status, WNOHANG);
+    if (child > 0) {
+      children.erase(child);
+      continue;
+    }
+    if (child < 0 && errno != EINTR && errno != ECHILD) {
+      perror("wait failed after startup SIGKILL");
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+}
+
 std::string GenerateLocalRunId() {
   const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
   return std::to_string(getpid()) + "_" + std::to_string(now);
@@ -175,8 +218,7 @@ int main(int argc, char **argv) {
     if (pid < 0) {
       PLOG(ERROR) << "fork failed after starting " << running_children.size()
                   << " rank processes";
-      TerminateChildren(running_children);
-      for (pid_t child : running_children) waitpid(child, nullptr, 0);
+      ReapChildrenWithTimeout(running_children);
       return 1;
     }
     if (pid == 0) {
@@ -236,10 +278,13 @@ int main(int argc, char **argv) {
     if (term_sent &&
         std::chrono::steady_clock::now() - term_time > std::chrono::seconds(10))
       TerminateChildren(running_children, SIGKILL);
+    // SIGTERM is process-directed and may be consumed by a rendezvous
+    // thread. Polling also keeps the 10-second SIGKILL deadline running even
+    // if that handler does not interrupt the main thread.
     int status;
-    pid_t child = waitpid(-1, &status, term_sent ? WNOHANG : 0);
+    pid_t child = waitpid(-1, &status, WNOHANG);
     if (child == 0) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
       continue;
     }
     if (child < 0) {

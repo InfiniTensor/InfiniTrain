@@ -69,6 +69,7 @@ master_addr=${master_addr:-${hosts[0]}}
 rdzv_id=${rdzv_id:-"infinitrain-$(date -u +%Y%m%dT%H%M%SZ)-$$-$RANDOM"}
 [[ $rdzv_id =~ ^[A-Za-z0-9_.-]+$ ]] || die "rdzv-id may contain only letters, digits, dot, underscore, dash"
 remote_log_root=${remote_log_root:-"$workdir/logs"}
+[[ $remote_log_root == /* ]] || die "--remote-log-root must be an absolute path"
 job_dir="$log_root/$rdzv_id"; mkdir -p "$job_dir"
 train=("$@"); nnodes=${#hosts[@]}; expected_sha= reference_fingerprint=
 if [[ -d $workdir/.git ]]; then expected_sha=$(git -c safe.directory="$workdir" -C "$workdir" rev-parse HEAD 2>/dev/null || true); fi
@@ -137,8 +138,15 @@ cleanup_nodes() {
   ((stopping == 0)) || return; stopping=1
   local -a cleanup_pids=()
   for rank in "${!hosts[@]}"; do
-    host=${hosts[$rank]}; printf -v qdir '%q' "$remote_job_dir"; printf -v qid '%q' "$rdzv_id"
-    cleanup=$(quote_command bash -c 'p=$1; id=$2; if test -r "$p"; then pid=$(cat "$p"); case "$pid" in ""|*[!0-9]*) exit 0;; esac; if test -r /proc/$pid/cmdline && tr "\0" " " </proc/$pid/cmdline | grep -F -- "$id" >/dev/null; then kill -TERM -- -$pid 2>/dev/null || true; sleep 1; kill -KILL -- -$pid 2>/dev/null || true; fi; fi' _ "$remote_job_dir/node-$rank/launcher.pid" "$rdzv_id")
+    host=${hosts[$rank]}
+    printf -v qdir '%q' "$remote_job_dir"
+    printf -v qid '%q' "$rdzv_id"
+    printf -v qcancel '%q' "$remote_job_dir/node-$rank/cancel"
+    # The launcher on a slow node may not have written its PID yet. Mark the
+    # job cancelled first, wait briefly for the PID handshake to complete, and
+    # then reclaim the process group. This prevents one failing node from
+    # leaking another node that started cleanup late.
+    cleanup=$(quote_command bash -c 'cancel=$1; p=$2; id=$3; mkdir -p "$(dirname "$cancel")" 2>/dev/null || true; : >"$cancel" 2>/dev/null || true; deadline=$((SECONDS + 10)); while ((SECONDS < deadline)); do if test -s "$p"; then pid=$(cat "$p"); case "$pid" in ""|*[!0-9]*) exit 0;; esac; if test -r /proc/$pid/cmdline && tr "\0" " " </proc/$pid/cmdline | grep -F -- "$id" >/dev/null; then kill -TERM -- -$pid 2>/dev/null || true; sleep 1; kill -KILL -- -$pid 2>/dev/null || true; fi; exit 0; fi; sleep 0.1; done; exit 0' _ "$qcancel" "$remote_job_dir/node-$rank/launcher.pid" "$rdzv_id")
     node_shell "$host" "$cleanup" >/dev/null 2>&1 & cleanup_pids+=("$!")
   done
   for pid in "${cleanup_pids[@]}"; do wait "$pid" 2>/dev/null || true; done
@@ -155,10 +163,12 @@ for rank in "${!hosts[@]}"; do
   node_cmd=("$infini_run" "--nnodes=$nnodes" "--nproc_per_node=$nproc" "--node_rank=$rank"
     "--rdzv_endpoint=$master_addr:$master_port" "--rdzv_id=$rdzv_id" "--rdzv_timeout=$rdzv_timeout"
     "--log_dir=$node_log_dir" "${train[@]}")
-  printf -v qwork '%q' "$workdir"; printf -v qdir '%q' "$remote_job_dir"
-  command="set -e; mkdir -p $qdir/node-$rank; cd $qwork; "
+  printf -v qwork '%q' "$workdir"
+  printf -v qdir '%q' "$remote_job_dir"
+  printf -v qcancel '%q' "$remote_job_dir/node-$rank/cancel"
+  command="set -e; mkdir -p $qdir/node-$rank; test ! -e $qcancel || exit 0; cd $qwork; "
   for entry in "${exports[@]}"; do printf -v qentry '%q' "$entry"; command+="export $qentry; "; done
-  command+="setsid $(quote_command "${node_cmd[@]}") & pid=\$!; echo \$pid >$qdir/node-$rank/launcher.pid; trap 'kill -TERM -- -\$pid 2>/dev/null || true' INT TERM HUP EXIT; wait \$pid"
+  command+="setsid $(quote_command "${node_cmd[@]}") & pid=\$!; echo \$pid >$qdir/node-$rank/launcher.pid; if test -e $qcancel; then kill -TERM -- -\$pid 2>/dev/null || true; fi; trap 'kill -TERM -- -\$pid 2>/dev/null || true' INT TERM HUP EXIT; wait \$pid"
   echo "launch node=$rank host=$host log=$job_dir/node-$rank-controller.log"
   if ((dry_run)); then echo "$command"; continue; fi
   node_shell "$host" "$command" >"$job_dir/node-$rank-controller.log" 2>&1 &
