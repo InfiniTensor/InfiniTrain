@@ -92,7 +92,9 @@ TEST(TensorParallelViewTest, ReduceLogicalColumns) {
         ASSERT_NE(actual, nullptr);
         ASSERT_EQ(actual->NumElements(), expected.size());
         EXPECT_TRUE(actual->IsContiguous());
-        if (actual != base) EXPECT_FALSE(actual->SharesStorage(*base));
+        // Compare the pointers: Tensor's own operator!= is elementwise.
+        if (actual.get() != base.get())
+          EXPECT_FALSE(actual->SharesStorage(*base));
         auto result = actual->To(Device());
         ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
         const auto *data = static_cast<const float *>(result.DataPtr());
