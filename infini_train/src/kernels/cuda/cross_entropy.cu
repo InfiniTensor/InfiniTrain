@@ -312,7 +312,10 @@ std::shared_ptr<Tensor> CrossEntropyBackward(
       input->Dtype() == grad_output->Dtype()
           ? input
           : std::make_shared<Tensor>(input->To(grad_output->Dtype()));
-  if (input->Dims().size() > 8) input_casted = stride::Prepare(input_casted);
+  // A strided class axis makes every row read uncoalesced; one tiled packing
+  // copy is cheaper than reading the logits in place.
+  if (input->Dims().size() > 8 || input_casted->Strides().back() != 1)
+    input_casted = stride::Prepare(input_casted);
   const auto layout = LayoutOf(input_casted);
   const auto class_stride = input_casted->Strides().back();
   const auto labels = stride::Prepare(target);

@@ -154,7 +154,8 @@ TEST_P(AutogradViewTest, StridedCrossEntropy) {
   auto actual = view_ce->Backward({seed}).front();
   const bool cuda_view =
       GetDevice().type() == Device::DeviceType::kCUDA && input->UseViewPath();
-  if (cuda_view) EXPECT_EQ(feedback.Copies(), before);
+  // A strided class axis is packed once; rows read in place otherwise.
+  if (cuda_view) EXPECT_EQ(feedback.Copies(), before + 1);
   auto expected = dense_ce->Backward({seed}).front();
   CheckDenseReference(actual, expected);
   if (GetDevice().type() != Device::DeviceType::kCUDA) return;
@@ -171,7 +172,7 @@ TEST_P(AutogradViewTest, StridedCrossEntropy) {
   };
   const auto start = feedback.Copies();
   auto from_sparse = backward(input, sparse);
-  if (cuda_view) EXPECT_EQ(feedback.Copies(), start + 1);
+  if (cuda_view) EXPECT_EQ(feedback.Copies(), start + 2);
   CheckDenseReference(from_sparse, expected);
   auto mixed = Parameter(GetDevice())
                    ->To(DataType::kBFLOAT16)
