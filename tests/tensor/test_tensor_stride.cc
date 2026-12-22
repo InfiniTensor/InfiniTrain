@@ -856,6 +856,40 @@ TEST_P(TensorStrideTest, ForceContiguous) {
   }
 }
 
+TEST_P(TensorStrideTest, CudaTransposeCopyMatchesHost) {
+  if (GetDevice().type() != Device::DeviceType::kCUDA) GTEST_SKIP();
+  // Partial tiles, a batch axis, a padded column stride and merged axes all
+  // take the tiled transpose; the host copy is the reference.
+  const auto check = [&](DataType dtype, const Shape &dims, auto view) {
+    Tensor host(dims, dtype);
+    auto *bytes = static_cast<unsigned char *>(host.DataPtr());
+    for (size_t index = 0; index < host.SizeInBytes(); ++index)
+      bytes[index] = static_cast<unsigned char>(index * 131 + 7);
+    auto source = std::make_shared<Tensor>(host);
+    auto device = std::make_shared<Tensor>(host.To(GetDevice()));
+    auto expected = view(source)->Contiguous();
+    auto actual = view(device)->Contiguous()->To(Device());
+    ASSERT_EQ(actual.Dims(), expected->Dims());
+    EXPECT_EQ(std::memcmp(actual.DataPtr(), expected->DataPtr(),
+                          expected->SizeInBytes()),
+              0)
+        << "dims " << dims.size() << " dtype " << static_cast<int>(dtype);
+  };
+  for (const auto dtype :
+       {DataType::kFLOAT32, DataType::kBFLOAT16, DataType::kINT64}) {
+    check(dtype, {37, 70},
+          [](const TensorPtr &t) { return t->Transpose(0, 1); });
+    check(dtype, {3, 37, 70},
+          [](const TensorPtr &t) { return t->Transpose(1, 2); });
+    check(dtype, {37, 70}, [](const TensorPtr &t) {
+      return t->Slice(1, 5, 69, 1)->Transpose(0, 1);
+    });
+    check(dtype, {2, 33, 3, 31}, [](const TensorPtr &t) {
+      return t->Permute({0, 2, 3, 1});
+    });
+  }
+}
+
 INFINI_TRAIN_REGISTER_TEST(TensorStrideTest);
 }  // namespace
 }  // namespace infini_train::test
