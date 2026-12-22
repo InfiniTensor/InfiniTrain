@@ -27,8 +27,22 @@
 
 #include "infini_train/src/layout_dispatch.h"
 
+#ifdef USE_CUDA
+#include "infini_train/src/core/runtime/cuda/cuda_guard_impl.h"
+#endif
+
 namespace infini_train {
 namespace {
+// Host sources can be temporary and host destinations must be immediately
+// readable. Keep the wait on the stream that actually submitted the copy.
+void WaitForHostCopy(Device device, core::DeviceGuardImpl *impl,
+                     core::Stream *stream) {
+#ifdef USE_CUDA
+  if (device.IsCUDA()) return core::cuda::SynchronizeHostCopy(device, stream);
+#endif
+  impl->SynchronizeStream(stream);
+}
+
 constexpr auto kMaxElements = std::numeric_limits<int64_t>::max();
 
 // All operands have already been checked for negativity.
@@ -965,7 +979,7 @@ void Tensor::CopyHostData(const void *data, bool initializing) {
       dst, data, SizeInBytes(),
       device.IsCPU() ? core::MemcpyKind::kD2D : core::MemcpyKind::kH2D, stream);
   // The host source may be a temporary vector owned by the caller.
-  if (!device.IsCPU()) impl->SynchronizeStream(stream);
+  if (!device.IsCPU()) WaitForHostCopy(device, impl, stream);
 }
 
 void Tensor::CopyFromHost(const void *data, size_t bytes) {
@@ -1026,7 +1040,8 @@ void Tensor::Transfer(const Tensor &src, bool initializing, LayoutPlan &plan,
                                                       : core::MemcpyKind::kH2D;
       impl->MemcpyAsync(destination(), read.data, SizeInBytes(), direction,
                         stream);
-      if (direction != core::MemcpyKind::kD2D) impl->SynchronizeStream(stream);
+      if (direction != core::MemcpyKind::kD2D)
+        WaitForHostCopy(device, impl, stream);
     }
   }
   plan.Copied(kind, argument, src, *this);

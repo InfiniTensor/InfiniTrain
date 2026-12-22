@@ -5,12 +5,15 @@
 #include <memory>
 #include <numeric>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 #include "gtest/gtest.h"
 
+#include "infini_train/include/autograd/function.h"
 #include "infini_train/include/autograd/transform.h"
 #include "infini_train/include/datatype.h"
+#include "infini_train/include/device.h"
 #include "infini_train/include/layout_dispatch.h"
 #include "infini_train/include/tensor.h"
 
@@ -309,6 +312,98 @@ TEST_P(SlicePermuteTest, RejectUnsupportedLayoutsBeforeKernelDispatch) {
                  std::invalid_argument);
     EXPECT_THROW(wide->Slice(0, 0, 1), std::invalid_argument);
   }
+}
+
+TEST_P(SlicePermuteTest, NestedPartitionsPreserveFlattenedParity) {
+  for (bool reshape : {false, true}) {
+    auto log = std::make_shared<Feedback>(128);
+    LayoutGuard guard({true, false, log, true});
+    auto leaf = Make({1, 2, 3, 4, 5, 6, 7, 8}, {2, 4})->RequiresGrad();
+    auto parent = leaf->View({1, 2, 4});
+    // Each singleton column spans two different rows of the projection.
+    auto branch = [&](int offset, float weight) {
+      auto column = parent->Slice(-1, offset, offset + 1);
+      auto head =
+          reshape ? column->Reshape({1, 1, 1, 2}) : column->View({1, 1, 1, 2});
+      auto even = head->Slice(-1, 0, 2, 2);
+      auto odd = head->Slice(-1, 1, 2, 2);
+      return even->Add(even)->Add(odd->Mul(weight));
+    };
+    auto q = branch(0, 3);
+    auto k = branch(1, 4);
+    auto v = parent->Slice(-1, 2, 4)->Mul(5.f)->View({1, 1, 1, 1, 4})->Sum(-1);
+    q->Add(k)->Add(v)->Backward(Make({1}, {1, 1, 1, 1}));
+    CheckValues(leaf->grad(), {2, 2, 5, 5, 3, 4, 5, 5});
+    int fused = 0;
+    for (const auto &record : log->records) {
+      if (record.kernel != "QkvMerge") continue;
+      ++fused;
+      EXPECT_TRUE(record.backward);
+      EXPECT_EQ(record.copies.size(), 5u);
+      for (const auto &copy : record.copies)
+        EXPECT_EQ(copy.kind, CopyKind::kScatter);
+    }
+    EXPECT_EQ(log->dropped, 0u);
+    EXPECT_EQ(fused, !reshape && GetDevice().IsCUDA() ? 1 : 0);
+  }
+}
+
+TEST_P(SlicePermuteTest, OverlapAndHoleDoNotFormAPartition) {
+  auto log = std::make_shared<Feedback>(64);
+  LayoutGuard guard({true, false, log, true});
+  auto leaf = Make({1, 2, 3, 4}, {4})->RequiresGrad();
+  auto parent = leaf->View({1, 4});
+  auto left = parent->Slice(-1, 0, 2);
+  auto right = parent->Slice(-1, 1, 3);
+  left->Mul(2.f)->Add(right->Mul(3.f))->Backward(Make({1, -2}, {1, 2}));
+  CheckValues(leaf->grad(), {2, -1, -6, 0});
+  for (const auto &record : log->records)
+    EXPECT_NE(record.kernel, "SliceMerge");
+}
+
+// Reuse an already consumed sibling before its inverse is replayed. A
+// hook would disable merging, so trigger reentry from a normal backward.
+namespace {
+class ReuseSlice final : public autograd::Function {
+ public:
+  using Ptr = std::shared_ptr<Tensor>;
+  ReuseSlice(const Ptr &first, const Ptr &nested)
+      : Function("ReuseSlice", StrideSupport::kSharedViews),
+        first_(first),
+        nested_(nested) {}
+  std::vector<Ptr> Forward(const std::vector<Ptr> &inputs) override {
+    return {inputs[0]->Detach()};
+  }
+  std::vector<Ptr> Backward(const std::vector<Ptr> &seeds) override {
+    auto other = std::make_shared<Tensor>(
+        std::vector<int64_t>{1, 8}, DataType::kFLOAT32, seeds[0]->GetDevice());
+    other->Fill(1.f);
+    {
+      LayoutGuard legacy({true, false, nullptr, false});
+      first_->grad_fn()->Apply({other});
+    }
+    nested_->Backward(seeds[0]);
+    return seeds;
+  }
+
+ private:
+  Ptr first_;
+  Ptr nested_;
+};
+}  // namespace
+
+TEST_P(SlicePermuteTest, ReentryReplaysOriginalSliceAfterReuse) {
+  LayoutGuard guard({true, false, nullptr, true});
+  auto x = Make({0, 0, 0, 0}, {4})->RequiresGrad();
+  auto parent = x->View({1, 4});
+  auto even = parent->Slice(-1, 0, 4, 2);
+  auto odd = parent->Slice(-1, 1, 4, 2);
+  auto other = Make({1, 1}, {1, 2})->RequiresGrad();
+  auto right =
+      std::make_shared<ReuseSlice>(even, other->Add(other))->Apply({odd})[0];
+  even->Mul(3.f)->Add(right)->Backward(Make({1, 2}, {1, 2}));
+  CheckValues(x->grad(), {3, 1, 6, 2});
+  CheckValues(other->grad(), {2, 4});
 }
 
 INFINI_TRAIN_REGISTER_TEST(SlicePermuteTest);

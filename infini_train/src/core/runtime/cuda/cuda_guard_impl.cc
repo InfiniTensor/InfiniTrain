@@ -1,15 +1,28 @@
 #include "infini_train/src/core/runtime/cuda/cuda_guard_impl.h"
 
+#include <algorithm>
 #include <array>
+#include <format>
 #include <memory>
 #include <mutex>
+#include <ostream>
+#include <string>
 #include <vector>
+
+#include <cublas_v2.h>
+#include <cuda.h>
+#include <cuda_runtime_api.h>
+
+#include "glog/logging.h"
 
 #include "infini_train/include/common/cuda/common_cuda.h"
 #include "infini_train/include/core/runtime/runtime_common.h"
 #include "infini_train/include/device.h"
 
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
+
+#include <cublas_api.h>
+#include <driver_types.h>
 
 namespace infini_train::core::cuda {
 namespace {
@@ -288,6 +301,62 @@ void CudaGuardImpl::SynchronizeDevice(Device device) const {
 void CudaGuardImpl::SynchronizeStream(Stream *stream) const {
   auto cuda_stream = GetCudaStream(stream);
   CUDA_CHECK(cudaStreamSynchronize(cuda_stream));
+}
+
+namespace {
+// A zero release threshold can return the entire free working set at a
+// host transfer. Keep at most the existing reserve and cap its idle
+// portion at half the remaining device headroom. Never preallocate.
+cuuint64_t HostCopyThreshold(int index, cudaMemPool_t pool) {
+  cudaMemPool_t current;
+  CUDA_CHECK(cudaDeviceGetMemPool(&current, index));
+  if (current != pool) return 0;
+  cuuint64_t previous;
+  CUDA_CHECK(cudaMemPoolGetAttribute(pool, cudaMemPoolAttrReleaseThreshold,
+                                     &previous));
+  if (previous) return 0;
+
+  cuuint64_t reserved, used;
+  size_t available, total;
+  CUDA_CHECK(cudaMemGetInfo(&available, &total));
+  CUDA_CHECK(cudaMemPoolGetAttribute(pool, cudaMemPoolAttrReservedMemCurrent,
+                                     &reserved));
+  CUDA_CHECK(
+      cudaMemPoolGetAttribute(pool, cudaMemPoolAttrUsedMemCurrent, &used));
+  if (reserved <= used || available < 2) return 0;
+  return std::min(reserved, used + available / 2);
+}
+}  // namespace
+
+void SynchronizeHostCopy(Device device, Stream *stream) {
+  CheckCudaDevice(device);
+  auto cuda_stream = GetCudaStream(stream);
+  const auto index = device.index();
+  // Never block another submitting thread on a stream that may depend on it.
+  // A concurrent copy can use the current policy without changing it.
+  static std::array<std::mutex, kMaxGpus> locks;
+  std::unique_lock lock(locks.at(index), std::try_to_lock);
+  cudaMemPool_t pool = nullptr;
+  cuuint64_t threshold = 0;
+  if (lock.owns_lock()) {
+    CUDA_CHECK(cudaDeviceGetDefaultMemPool(&pool, index));
+    threshold = HostCopyThreshold(index, pool);
+    if (threshold)
+      CUDA_CHECK(cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold,
+                                         &threshold));
+  }
+  const auto result = cudaStreamSynchronize(cuda_stream);
+  if (threshold) {
+    cuuint64_t active;
+    CUDA_CHECK(cudaMemPoolGetAttribute(pool, cudaMemPoolAttrReleaseThreshold,
+                                       &active));
+    if (active == threshold) {
+      cuuint64_t zero = 0;
+      CUDA_CHECK(cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold,
+                                         &zero));
+    }
+  }
+  CUDA_CHECK(result);
 }
 
 // blas

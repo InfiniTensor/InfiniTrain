@@ -144,6 +144,9 @@ class Function : public std::enable_shared_from_this<Function> {
   // During Backward, use the same accumulation type as sibling edges.
   DataType InputGradientDtype(size_t index) const;
 
+  bool CanSkipInputGradient(
+      size_t index, const std::vector<std::shared_ptr<Tensor>> &outputs) const;
+
   // Recomputed input gradients are needed immediately by Checkpoint.
   // Captured parameter gradients belong to the surrounding traversal.
   void BackwardRecomputed(const std::shared_ptr<Tensor> &output,
@@ -153,6 +156,7 @@ class Function : public std::enable_shared_from_this<Function> {
   LayoutOptions layout_options_ = CurrentLayoutOptions();
 
  private:
+  struct BackwardFrame;
   struct InputEdge {
     std::shared_ptr<Function> function;
     int output_idx;
@@ -170,6 +174,7 @@ class Function : public std::enable_shared_from_this<Function> {
   std::vector<FunctionPreHook> backward_pre_hooks_;
   std::vector<FunctionPostHook> backward_post_hooks_;
   void ExecuteBackward();
+  bool TryMergeSlices();
   void SkipBackward();
   void PropagateNullEdge();
   void CheckLayout(const Tensor &input, bool backward) const;

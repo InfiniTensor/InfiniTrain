@@ -5,6 +5,7 @@
 #include <optional>
 #include <ostream>
 #include <stdexcept>
+#include <typeinfo>
 #include <utility>
 
 #include "glog/logging.h"
@@ -107,12 +108,10 @@ TensorPtr RunPointwise(const char *op, const char *key, bool backward,
   return out;
 }
 
-std::vector<TensorPtr> RunBinaryBackward(const char *op, const char *key,
-                                         const TensorPtr &seed,
-                                         const Shape &a_dims,
-                                         const Shape &b_dims,
-                                         const TensorPtr &a = nullptr,
-                                         const TensorPtr &b = nullptr) {
+std::vector<TensorPtr> RunBinaryBackward(
+    const char *op, const char *key, const TensorPtr &seed, const Shape &a_dims,
+    const Shape &b_dims, const TensorPtr &a = nullptr,
+    const TensorPtr &b = nullptr, const char *left_only_kernel = nullptr) {
   const auto call = [&](const TensorPtr &dy, const TensorPtr &x,
                         const TensorPtr &y) {
     const auto &kernel =
@@ -128,6 +127,7 @@ std::vector<TensorPtr> RunBinaryBackward(const char *op, const char *key,
     auto [da, db] = call(seed, a, b);
     return {da, db};
   }
+  if (left_only_kernel) key = left_only_kernel;
   LayoutPlan plan(op, true);
   const bool same = a_dims == b_dims;
   const char *reason = !seed->NumElements() ? "empty"
@@ -150,6 +150,16 @@ std::vector<TensorPtr> RunBinaryBackward(const char *op, const char *key,
   auto x = a ? plan.PrepareRead(a, 0) : nullptr;
   auto y = b ? plan.PrepareRead(b, 1) : nullptr;
   auto dy = plan.PrepareRead(seed, a ? 2 : 0);
+  if (left_only_kernel) {
+    LayoutRead right(*y);
+    LayoutRead upstream(*dy);
+    const auto &kernel =
+        Dispatcher::Instance().GetKernel({dy->GetDevice().type(), key});
+    auto da =
+        kernel.Call<TensorPtr, const TensorPtr &, const TensorPtr &>(dy, y);
+    plan.Output(*da);
+    return {da, nullptr};
+  }
   if (x) {
     const auto promoted =
         PromoteDataTypes(PromoteDataTypes(x->Dtype(), y->Dtype()), dy->Dtype());
@@ -818,10 +828,24 @@ std::vector<std::shared_ptr<Tensor>> Mul::Backward(
                       version_a_ != saved[0]->StorageVersion()) ||
                      (saved_b_.lock().get() == saved[1].get() &&
                       version_b_ != saved[1]->StorageVersion());
-  if (layout_options_.shared_views)
-    return RunBinaryBackward("Mul", "MulBackward", grad_outputs[0],
-                             saved[0]->Dims(), saved[1]->Dims(), saved[0],
-                             saved[1]);
+  if (layout_options_.shared_views) {
+    const auto &needs = ctx_.needs_input_grad();
+    const auto &dy = grad_outputs[0];
+    // RoPE broadcasts FP32 frequencies. With no right gradient consumer,
+    // da = dy * b needs neither the promoted left input nor a reduction.
+    const bool left_only =
+        needs.size() == 2 && needs[0] && !needs[1] &&
+        dy->GetDevice().IsCUDA() && !CurrentLayoutOptions().force_legacy &&
+        dy->Dims() == saved[0]->Dims() && dy->Dims() != saved[1]->Dims() &&
+        dy->NumElements() && dy->Dtype() == DataType::kFLOAT32 &&
+        saved[1]->Dtype() == DataType::kFLOAT32 &&
+        (saved[0]->Dtype() == DataType::kBFLOAT16 ||
+         saved[0]->Dtype() == DataType::kFLOAT32) &&
+        CanSkipInputGradient(1, grad_outputs) && typeid(*this) == typeid(Mul);
+    return RunBinaryBackward("Mul", "MulBackward", dy, saved[0]->Dims(),
+                             saved[1]->Dims(), saved[0], saved[1],
+                             left_only ? "MulForward" : nullptr);
+  }
   return RunMul(saved[0], saved[1], grad_outputs[0], stale);
 }
 

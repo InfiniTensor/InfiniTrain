@@ -1,14 +1,18 @@
 #pragma once
 
+#include <stddef.h>
+#include <stdint.h>
+
+#include <utility>
+
 #include "infini_train/include/core/runtime/device_guard.h"
+#include "infini_train/include/core/runtime/runtime_common.h"
 #include "infini_train/include/device.h"
 
-namespace infini_train::core {
-class Stream;
-class BlasHandle;
-}  // namespace infini_train::core
-
 namespace infini_train::core::cuda {
+
+// The caller holds the device guard for the transfer.
+void SynchronizeHostCopy(Device device, Stream *stream);
 
 class CudaGuardImpl final : public DeviceGuardImpl {
  public:

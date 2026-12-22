@@ -32,6 +32,7 @@ class NoOp : public Function {
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
  private:
+  friend class Function;
   const std::vector<int64_t> output_dims_;
   const bool allow_copy_;
   std::vector<int64_t> input_dims_;

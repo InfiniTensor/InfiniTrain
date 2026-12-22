@@ -1,9 +1,14 @@
 #include "infini_train/include/autograd/function.h"
 
+#include <stdint.h>
+
 #include <algorithm>
+#include <array>
 #include <ostream>
 #include <set>
+#include <span>
 #include <stdexcept>
+#include <typeinfo>
 #include <unordered_map>
 #include <utility>
 
@@ -12,6 +17,8 @@
 #include "infini_train/include/autocast.h"
 #include "infini_train/include/autograd/accumulate.h"
 #include "infini_train/include/autograd/grad_mode.h"
+#include "infini_train/include/autograd/linear.h"
+#include "infini_train/include/autograd/no_op.h"
 #include "infini_train/include/autograd/transform.h"
 #include "infini_train/include/common/hook.h"  // IWYU pragma: keep
 #include "infini_train/include/core/runtime/device_guard.h"
@@ -24,14 +31,79 @@
 
 #include "infini_train/src/layout_dispatch.h"
 
+namespace infini_train::core {
+class Stream;
+}
+
 namespace infini_train::autograd {
 
 namespace {
 thread_local std::vector<FunctionCtx::SavedTensorHooks> tls_saved_tensor_hooks;
 
+using Gradients = std::vector<std::shared_ptr<Tensor>>;
+
+std::shared_ptr<Tensor> Merge(const Gradients &inputs,
+                              const std::vector<int64_t> &dims,
+                              bool interleaved, core::Stream *stream) {
+  NoGradGuard no_grad;
+  LayoutPlan plan("Slice", true);
+  const auto read = LayoutRole::kRead;
+  if (inputs.size() == 5)
+    plan.PlanLayout({{*inputs[0], read},
+                     {*inputs[1], read},
+                     {*inputs[2], read},
+                     {*inputs[3], read},
+                     {*inputs[4], read}},
+                    "QkvMerge");
+  else if (inputs.size() == 2)
+    plan.PlanLayout({{*inputs[0], read}, {*inputs[1], read}}, "SliceMerge");
+  else
+    plan.PlanLayout(
+        {{*inputs[0], read}, {*inputs[1], read}, {*inputs[2], read}},
+        "SliceMerge");
+  const auto device = inputs.front()->GetDevice();
+  auto result = std::make_shared<Tensor>(dims, DataType::kFLOAT32, device);
+  const auto &kernel =
+      Dispatcher::Instance().GetKernel({device.type(), plan.Kernel()});
+  if (!stream)
+    stream = core::GetDeviceGuardImpl(device.type())->GetStream(device);
+  if (inputs.size() == 5)
+    kernel.Call<void, const Gradients &, Tensor &, core::Stream *>(
+        inputs, *result, stream);
+  else
+    kernel.Call<void, const Gradients &, Tensor &, bool, core::Stream *>(
+        inputs, *result, interleaved, stream);
+  plan.Output(*result);
+  for (size_t i = 0; i < inputs.size(); ++i)
+    plan.Copied(CopyKind::kScatter, i, *inputs[i], *result);
+  return result;
+}
+
+// Each Slice is owned by the traversal and consumed at arrival. When
+// carrying two halves, snapshot the inverse shape before the consumed
+// View can be reused by another branch.
+struct Piece {
+  const Slice *node;
+  std::shared_ptr<Tensor> seed;
+  std::shared_ptr<Tensor> odd;
+  std::vector<int64_t> inverse_shape;
+
+  void Restore(core::Stream *stream = nullptr) {
+    if (!odd) return;
+    NoGradGuard no_grad;
+    auto shape = seed->Dims();
+    shape.back() *= 2;
+    seed = std::make_shared<Tensor>(*Merge({seed, odd}, shape, true, stream), 0,
+                                    inverse_shape);
+    odd.reset();
+  }
+};
+
+}  // namespace
+
 // A checkpoint can discover leaves that aren't in the outer forward graph.
 // Keep their accumulators alive until the enclosing propagation succeeds.
-struct BackwardFrame {
+struct Function::BackwardFrame {
   static thread_local BackwardFrame *active;
   BackwardFrame *parent = std::exchange(active, this);
   const std::vector<std::shared_ptr<Tensor>> *recomputed_inputs = nullptr;
@@ -39,11 +111,41 @@ struct BackwardFrame {
   // null edges. Preflight walks a stack and can visit siblings in reverse.
   std::vector<AccumulateGrad *> ready;
   std::vector<std::shared_ptr<AccumulateGrad>> captured;
+  struct Partition {
+    size_t expected = 0;
+    // A consumed Slice can be applied again, changing its input shape and
+    // view policy. Only its immutable coordinates are safe to read later.
+    std::vector<int64_t> dims;
+    std::vector<Piece> ready;
+    const core::Stream *stream = nullptr;
+    // Each staged node was consumed at arrival. Only its native inverse
+    // remains, with a contiguous FP32 result and no cast or hooks.
+    void Flush(Function *producer) {
+      for (auto &part : ready) {
+        if (!part.odd) continue;
+        core::DeviceGuard guard(part.seed->GetDevice());
+        part.Restore();
+      }
+      for (auto &part : ready) {
+        core::DeviceGuard guard(part.seed->GetDevice());
+        std::shared_ptr<Tensor> grad;
+        {
+          NoGradGuard no_grad;
+          grad = std::make_shared<Tensor>(dims, DataType::kFLOAT32,
+                                          part.seed->GetDevice());
+          grad->Fill(0.f);
+          grad->SliceAlias(part.node->starts_, part.seed->Dims(),
+                           part.node->steps_)
+              ->CopyFrom(part.seed);
+        }
+        producer->BackwardPartial(std::move(grad), 0);
+      }
+    }
+  };
+  std::unordered_map<Function *, Partition> partitions;
   ~BackwardFrame() { active = parent; }
 };
-thread_local BackwardFrame *BackwardFrame::active = nullptr;
-
-}  // namespace
+thread_local Function::BackwardFrame *Function::BackwardFrame::active = nullptr;
 
 FunctionCtx::SavedTensorHooksGuard::SavedTensorHooksGuard(
     SavedTensorHooks hooks) {
@@ -207,6 +309,14 @@ const std::string &Function::type() const { return type_; }
 
 DataType Function::InputGradientDtype(size_t index) const {
   return next_functions_.at(index).dtype;
+}
+
+bool Function::CanSkipInputGradient(
+    size_t index, const std::vector<std::shared_ptr<Tensor>> &outputs) const {
+  // Direct calls and hooks can observe gradients even for unconnected edges.
+  return &outputs == &grad_outputs_ && backward_pre_hooks_.empty() &&
+         backward_post_hooks_.empty() && index < next_functions_.size() &&
+         !next_functions_[index].function;
 }
 
 std::vector<std::shared_ptr<Tensor>> Function::Apply(
@@ -408,21 +518,49 @@ void Function::BackwardRecomputed(
 // separately, but each Function propagates to its inputs just once.
 void Function::RunBackward(const std::shared_ptr<Tensor> &seed,
                            int output_idx) {
+  // A nested traversal must see the same pending parent contributions as
+  // in the eager path. Do not coalesce across a reentrant boundary.
+  if (auto *outer = BackwardFrame::active) {
+    for (auto &[producer, group] : std::exchange(outer->partitions, {})) {
+      LayoutGuard policy(producer->layout_options_);
+      group.Flush(producer);
+    }
+  }
   LayoutPlan::CheckReadable(*seed);
   // Keep the plan alive until propagation finishes. BackwardPartial releases
   // edges as it runs, so raw node pointers would be unsafe during unwinding.
   std::vector<std::shared_ptr<Tensor>> leaves;
   std::vector<const Tensor *> saved;
-  std::unordered_map<std::shared_ptr<Function>, int> incoming;
-  std::unordered_map<Function *, std::vector<bool>> reached_slots;
-  std::vector<std::pair<std::shared_ptr<Function>, int>> pending{
-      {shared_from_this(), output_idx}};
+  // The existing traversal owns the nodes. Record at most the three
+  // siblings supported by SliceMerge, without retaining any gradients.
+  struct Incoming {
+    int count = 0;
+    int slices = 0;
+    const Slice *parts[3]{};
+    // Single-output nodes always reach slot zero. Only allocate a bitmap
+    // when the traversal has to distinguish several outputs.
+    std::vector<bool> slots;
+  };
+  std::unordered_map<std::shared_ptr<Function>, Incoming> incoming;
+  struct Visit {
+    std::shared_ptr<Function> node;
+    int slot;
+    const Slice *slice = nullptr;
+  };
+  bool consider_slices = layout_options_.shared_views &&
+                         seed->GetDevice().IsCUDA() && !BackwardFrame::active;
+  std::vector<Visit> pending{{shared_from_this(), output_idx}};
   while (!pending.empty()) {
-    auto [node, slot] = std::move(pending.back());
+    auto [node, slot, slice] = std::move(pending.back());
     pending.pop_back();
-    const bool first_visit = ++incoming[node] == 1;
+    auto &edges = incoming[node];
+    const bool first_visit = ++edges.count == 1;
+    if (slice && edges.count <= 3) edges.parts[edges.slices++] = slice;
     auto *leaf = dynamic_cast<AccumulateGrad *>(node.get());
     if (first_visit) {
+      if (consider_slices && (!node->backward_pre_hooks_.empty() ||
+                              !node->backward_post_hooks_.empty()))
+        consider_slices = false;
       if (node->layout_options_.shared_views != layout_options_.shared_views)
         throw std::logic_error("mixed view policies in backward");
       if (leaf) {
@@ -449,23 +587,40 @@ void Function::RunBackward(const std::shared_ptr<Tensor> &seed,
     if (!leaf) {
       if (slot < 0 || static_cast<size_t>(slot) >= node->grad_outputs_.size())
         throw std::out_of_range("backward output index out of range");
-      auto &slots = reached_slots[node.get()];
-      if (slots.empty()) slots.resize(node->grad_outputs_.size(), false);
-      slots[slot] = true;
+      if (node->grad_outputs_.size() > 1) {
+        if (first_visit) edges.slots.resize(node->grad_outputs_.size());
+        edges.slots[slot] = true;
+      }
     }
     // A pending multi-output node has already counted its outgoing edges.
     if (!first_visit || node->dependencies_number_) continue;
+    // Carry a potential slice along its existing graph edge. This avoids
+    // another graph walk and a second hash lookup of each producer.
+    const auto *child = node.get();
+    const bool candidate =
+        consider_slices && node->next_functions_.size() == 1 &&
+        typeid(*child) == typeid(Slice) && !child->layout_options_.force_legacy;
     for (const auto &edge : node->next_functions_) {
-      if (edge.function) pending.emplace_back(edge.function, edge.output_idx);
+      auto *parent = edge.function.get();
+      if (!parent) continue;
+      const bool match =
+          candidate && !edge.output_idx && edge.dtype == DataType::kFLOAT32 &&
+          !parent->layout_options_.force_legacy &&
+          child->layout_options_.feedback == parent->layout_options_.feedback &&
+          child->layout_options_.enabled == parent->layout_options_.enabled &&
+          (typeid(*parent) == typeid(NoOp) ||
+           typeid(*parent) == typeid(Linear));
+      pending.push_back({edge.function, edge.output_idx,
+                         match ? static_cast<const Slice *>(child) : nullptr});
     }
   }
   if (layout_options_.shared_views) {
-    for (const auto &[node, count] : incoming) {
+    for (const auto &[node, edges] : incoming) {
       if (dynamic_cast<AccumulateGrad *>(node.get()) ||
           dynamic_cast<Split *>(node.get()))
         continue;
-      size_t new_slots = 0;
-      const auto &slots = reached_slots.at(node.get());
+      const auto &slots = edges.slots;
+      size_t new_slots = slots.empty() && !node->grad_outputs_[0] ? 1 : 0;
       for (size_t i = 0; i < slots.size(); ++i) {
         if (slots[i] && !node->grad_outputs_[i]) ++new_slots;
       }
@@ -494,26 +649,68 @@ void Function::RunBackward(const std::shared_ptr<Tensor> &seed,
     std::vector<std::shared_ptr<Tensor>> gradients;
   };
   std::unordered_map<Function *, PendingState> previous;
-  for (const auto &[node, count] : incoming) {
+  for (const auto &[node, edges] : incoming) {
     if (!node->dependencies_number_) continue;
     PendingState state{node->dependencies_number_, node->dependencies_reached_,
                        node->grad_outputs_reached_, node->grad_outputs_};
     // A new root supplying a missing legacy Split output never updates
     // earlier slots. Clone only existing destinations of an incoming edge.
-    const auto slots = reached_slots.find(node.get());
+    const auto &slots = edges.slots;
     for (size_t i = 0; i < state.gradients.size(); ++i) {
       auto &grad = state.gradients[i];
-      if (grad && (slots == reached_slots.end() || slots->second[i]))
-        grad = grad->CopyLogical(true);
+      if (grad && (slots.empty() || slots[i])) grad = grad->CopyLogical(true);
     }
     previous.emplace(node.get(), std::move(state));
   }
   for (auto &[node, state] : previous)
     node->grad_outputs_.swap(state.gradients);
-  for (const auto &[node, count] : incoming)
-    node->dependencies_number_ += count;
+  // Match the geometry accepted by TryMergeSlices before the first
+  // private seed can be detached. Equal total lengths can hide a hole
+  // and an overlap. Keep all arrival-time checks and replay semantics.
+  auto covers = [](const Incoming &group) {
+    const auto &dims = group.parts[0]->input_dims_;
+    if (dims.empty()) return false;
+    const auto width = dims.back();
+    for (int i = 0; i < group.count; ++i) {
+      const auto &part = *group.parts[i];
+      if (part.input_dims_ != dims || part.starts_.size() != dims.size() ||
+          part.ends_.size() != dims.size() || part.steps_.size() != dims.size())
+        return false;
+      for (size_t d = 0; d + 1 < dims.size(); ++d)
+        if (part.starts_[d] || part.ends_[d] != dims[d] || part.steps_[d] != 1)
+          return false;
+    }
+    const auto step = group.parts[0]->steps_.back();
+    const bool parity = step == 2;
+    if (parity ? (group.count != 2 || width % 2) : step != 1) return false;
+    // Follow adjacent endpoints in logical order, independent of
+    // traversal order. Each accepted interval advances strictly.
+    int64_t next = 0;
+    for (int i = 0; i < group.count; ++i) {
+      int j = 0;
+      while (j < group.count && group.parts[j]->starts_.back() != next) ++j;
+      if (j == group.count) return false;
+      const auto &part = *group.parts[j];
+      const auto end = part.ends_.back();
+      if (part.steps_.back() != step || end <= next || end > width ||
+          (parity && end != width))
+        return false;
+      next = parity ? next + 1 : end;
+    }
+    return parity || next == width;
+  };
   BackwardFrame frame;
   try {
+    for (const auto &[node, edges] : incoming) {
+      node->dependencies_number_ += edges.count;
+      if (consider_slices && previous.empty() && edges.count >= 2 &&
+          edges.count == edges.slices && covers(edges)) {
+        auto &group = frame.partitions[node.get()];
+        group.expected = edges.count;
+        group.dims = edges.parts[0]->input_dims_;
+        group.ready.reserve(edges.count - 1);
+      }
+    }
     BackwardPartial(seed, output_idx);
     // Structural preflight counts input edges, but a checkpoint may send
     // nullptr on one of them. A non-Split with only some actual gradients
@@ -648,7 +845,214 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
   }
 }
 
+// Only delay private gradients. Borrowed seeds could be mutated by another
+// branch before the final slice arrives. On any mismatch, replay the ready
+// slices in arrival order before continuing with the ordinary backward.
+bool Function::TryMergeSlices() {
+  auto *frame = BackwardFrame::active;
+  if (!frame || frame->partitions.empty() || typeid(*this) != typeid(Slice) ||
+      next_functions_.size() != 1)
+    return false;
+  auto *parent = next_functions_[0].function.get();
+  auto it = frame->partitions.find(parent);
+  if (it == frame->partitions.end()) return false;
+  auto &group = it->second;
+  auto fallback = [&] {
+    auto pending = std::move(group);
+    frame->partitions.erase(it);
+    LayoutGuard policy(parent->layout_options_);
+    pending.Flush(parent);
+    return false;
+  };
+
+  auto eligible = [](const Slice &part, const std::vector<int64_t> &shape,
+                     size_t count) {
+    const auto &dims = part.input_dims_;
+    if (!count || dims.empty() || dims.size() != shape.size() ||
+        part.starts_.size() != dims.size())
+      return false;
+    for (size_t i = 0; i + 1 < dims.size(); ++i)
+      if (part.starts_[i] || part.ends_[i] != dims[i] || part.steps_[i] != 1 ||
+          shape[i] != dims[i])
+        return false;
+    const auto width = dims.back();
+    const auto start = part.starts_.back();
+    const auto end = part.ends_.back();
+    const auto step = part.steps_.back();
+    // Preserve Slice's shape errors and the original CUDA Fill size limit.
+    return start >= 0 && end > start && end <= width &&
+           (step == 1 || step == 2) &&
+           shape.back() == 1 + (end - start - 1) / step &&
+           count / shape.back() <= (INT32_MAX - 255) / width;
+  };
+  auto consume = [](Function *node) {
+    node->ctx_.ReleaseVariables();
+    node->grad_outputs_.clear();
+    node->grad_outputs_reached_ = node->dependencies_reached_ =
+        node->dependencies_number_ = 0;
+    node->next_functions_.clear();
+  };
+  auto &slice = static_cast<Slice &>(*this);
+  auto &dy = grad_outputs_[0];
+  const auto &dims = slice.input_dims_;
+  if (!dy) return fallback();
+  const auto device = dy->GetDevice();
+  if (!device.IsCUDA() || dy->Dtype() != DataType::kFLOAT32 ||
+      !dy->IsContiguous() || !eligible(slice, dy->Dims(), dy->NumElements()) ||
+      !backward_pre_hooks_.empty() || !backward_post_hooks_.empty() ||
+      parent->dependencies_reached_ ||
+      group.expected != parent->dependencies_number_)
+    return fallback();
+
+  auto &ready = group.ready;
+  if (group.dims != dims ||
+      (!ready.empty() && ready.front().seed->GetDevice() != device))
+    return fallback();
+  const auto stream =
+      core::GetDeviceGuardImpl(device.type())->GetStream(device);
+  if (ready.empty()) group.stream = stream;
+  if (stream != group.stream) return fallback();
+  const bool owned = dy.use_count() == 1 && dy->buffer_.use_count() == 1 &&
+                     !dy->HasExternalWriter();
+  if (ready.size() + 1 < group.expected) {
+    if (!owned) return fallback();
+    // Retain the storage, not the caller-visible Tensor.
+    ready.push_back({&slice, dy->Detach(), nullptr, {}});
+    consume(this);
+    return true;
+  }
+
+  auto order = [](auto &parts, Piece &last, std::array<Piece *, 3> &storage) {
+    std::span<Piece *> sorted(storage.data(), parts.size() + 1);
+    for (size_t i = 0; i < parts.size(); ++i) sorted[i] = &parts[i];
+    sorted.back() = &last;
+    std::sort(sorted.begin(), sorted.end(), [](const auto *a, const auto *b) {
+      return a->node->starts_.back() < b->node->starts_.back();
+    });
+    return sorted;
+  };
+  auto complete = [](const auto &parts, int64_t width) {
+    const auto step = parts.front()->node->steps_.back();
+    int64_t next = 0;
+    for (const auto *piece : parts) {
+      const auto *part = piece->node;
+      if (part->starts_.back() != next || part->steps_.back() != step)
+        return false;
+      if (step == 2) {
+        if (parts.size() != 2 || width % 2 || part->ends_.back() != width)
+          return false;
+        ++next;
+      } else {
+        next = part->ends_.back();
+      }
+    }
+    return step == 2 || next == width;
+  };
+
+  Piece last{&slice, dy, nullptr, {}};
+  std::array<Piece *, 3> storage;
+  auto ordered = order(ready, last, storage);
+  if (!complete(ordered, group.dims.back())) return fallback();
+
+  // Cross only an exact, single-use View between a complete alternating
+  // partition and a three-way parent. Never delay a borrowed last half.
+  auto outer_it = frame->partitions.end();
+  auto compose = [&]() -> Slice * {
+    if (slice.steps_.back() != 2 || !owned || typeid(*parent) != typeid(NoOp) ||
+        parent->next_functions_.size() != 1)
+      return nullptr;
+    auto &view = static_cast<NoOp &>(*parent);
+    const auto &edge = view.next_functions_[0];
+    auto *child = edge.function.get();
+    if (view.allow_copy_ || view.output_dims_ != dims || edge.output_idx ||
+        edge.dtype != DataType::kFLOAT32 || !child ||
+        typeid(*child) != typeid(Slice) || child->next_functions_.size() != 1 ||
+        child->dependencies_number_ != 1 || child->dependencies_reached_ ||
+        child->layout_options_.force_legacy ||
+        child->layout_options_.feedback != layout_options_.feedback ||
+        child->layout_options_.enabled != layout_options_.enabled ||
+        !view.backward_pre_hooks_.empty() ||
+        !view.backward_post_hooks_.empty() ||
+        !child->backward_pre_hooks_.empty() ||
+        !child->backward_post_hooks_.empty())
+      return nullptr;
+    auto *part = static_cast<Slice *>(child);
+    if (!eligible(*part, view.input_dims_, 2 * dy->NumElements()) ||
+        part->steps_.back() != 1 ||
+        part->ends_.back() == part->input_dims_.back())
+      return nullptr;
+    auto *root = part->next_functions_[0].function.get();
+    outer_it = frame->partitions.find(root);
+    if (outer_it == frame->partitions.end() || outer_it->second.expected != 3 ||
+        root->dependencies_number_ != 3 || root->dependencies_reached_ ||
+        !root->backward_pre_hooks_.empty() ||
+        !root->backward_post_hooks_.empty())
+      return nullptr;
+    const auto &pending = outer_it->second.ready;
+    if (outer_it->second.dims != part->input_dims_ ||
+        (!pending.empty() && (outer_it->second.stream != stream ||
+                              pending.front().seed->GetDevice() != device)))
+      return nullptr;
+    return part;
+  };
+
+  Piece nested{};
+  std::array<Piece *, 3> outer_storage;
+  if (auto *part = compose()) {
+    auto &outer = outer_it->second;
+    nested = {part, ordered[0]->seed->Detach(), ordered[1]->seed->Detach(),
+              static_cast<NoOp *>(parent)->input_dims_};
+    // Validate the final outer partition before consuming either level.
+    std::span<Piece *> combined;
+    if (outer.ready.size() == 2)
+      combined = order(outer.ready, nested, outer_storage);
+    if (combined.empty() || complete(combined, outer.dims.back())) {
+      consume(this);
+      consume(parent);
+      consume(part);
+      frame->partitions.erase(it);
+      it = outer_it;
+      parent = it->first;
+      last = {};
+      if (combined.empty()) {
+        outer.stream = stream;
+        outer.ready.push_back(std::move(nested));
+        return true;
+      }
+      ordered = combined;
+    } else {
+      nested = {};
+    }
+  }
+
+  Gradients inputs;
+  inputs.reserve(5);
+  const bool fused = owned && ordered.size() == 3 && ordered[0]->odd &&
+                     ordered[1]->odd && !ordered[2]->odd;
+  if (!fused && ordered.size() == 3) {
+    // Restore in arrival order, including on partial matches.
+    for (auto &piece : it->second.ready) piece.Restore(stream);
+    nested.Restore(stream);
+  }
+  for (auto *piece : ordered) {
+    inputs.push_back(piece->seed);
+    if (piece->odd) inputs.push_back(piece->odd);
+  }
+  const auto &first = *ordered.front()->node;
+  auto merged =
+      Merge(inputs, it->second.dims, first.steps_.back() == 2, stream);
+  inputs.clear();
+  if (last.node == &slice) consume(this);
+  last = {};
+  nested = {};
+  frame->partitions.erase(it);
+  parent->dependencies_number_ = 1;
+  parent->BackwardPartial(std::move(merged), 0);
+  return true;
+}
+
 void Function::ExecuteBackward() {
+  if (TryMergeSlices()) return;
   // Call backward pre-hooks
   for (const auto &hook : backward_pre_hooks_) {
     if (hook) {
@@ -732,6 +1136,7 @@ void Function::ExecuteBackward() {
 }
 
 void Function::SkipBackward() {
+  if (TryMergeSlices()) return;
   ctx_.ReleaseVariables();
   grad_outputs_.clear();
   grad_outputs_reached_ = 0;
