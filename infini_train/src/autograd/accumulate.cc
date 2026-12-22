@@ -1,7 +1,6 @@
 #include "infini_train/include/autograd/accumulate.h"
 
 #include <ostream>
-#include <string>
 
 #include "glog/logging.h"
 
