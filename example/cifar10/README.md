@@ -8,7 +8,7 @@ Tested platform:
 - GPU: 1× / 2× NVIDIA GeForce RTX 5090 (`sm_120`, 32 GB)
 - CUDA: 12.8+, Driver 570+
 - NCCL: `>= 2.26.2` on RTX 5090 / Blackwell (`sm_120`, tested with `2.26.5`; note that container images shipping `NCCL 2.25.1` hit a shared-memory launch error on `sm_120` until `libnccl.so.2` is upgraded)
-- CMake: 3.24+, GCC: 11+
+- CMake 3.28+, Ninja and a C++20 compiler with std::format (e.g. GCC 13+)
 
 ### Building with CUDA (RTX 5090: `sm_120`)
 
@@ -85,7 +85,7 @@ CPU-only build (CUDA test cases automatically skip):
 OMP_NUM_THREADS=4 ctest --test-dir build-cpu -L cpu --output-on-failure
 ```
 
-CUDA build (both CPU and CUDA test suites, including `VisionOpsTest` and GPT-2 / LLaMA3 / MNIST regression tests):
+CUDA build (CPU and CUDA suites, including vision and transformer tests):
 
 ```bash
 OMP_NUM_THREADS=4 ctest --test-dir build -L cpu --output-on-failure
@@ -99,6 +99,8 @@ Default baseline hyperparameters match the competition specification:
 - Data augmentation: `RandomCrop(32, padding=4)` + `RandomHorizontalFlip(0.5)` + CIFAR-10 channel normalization (`mean = {0.4914, 0.4822, 0.4465}`, `std = {0.2470, 0.2435, 0.2616}`)
 - Optimizer: `SGD(lr=0.1, momentum=0.9, weight_decay=5e-4)` with per-iteration cosine annealing
 - Shared architecture config: [example/cifar10/model_config.json](model_config.json) (loaded by both C++ `net.cc` and Python `scripts/precision_check/cifar10_model_parity.py`)
+
+Train and test losses are weighted by the actual number of examples, including the final partial batch. The default `--log_every=1` includes every training step. Use `--log_every=50` to sample every 50 steps as in the original benchmarks. Accuracy uses all test examples.
 
 ### Mixed-Precision Training (BF16 / FP16 with `GradScaler`)
 
@@ -224,6 +226,8 @@ Distributed checkpoints save per-rank augmentation RNG streams (`rng_state_rank_
 
 ### Resuming or Evaluating from a Checkpoint
 
+Resume with the original global batch size, total epoch count, step limit, seed and precision. FP16 checkpoints include `grad_scaler.dat` with the loss scale, growth settings, successful-step counter and skipped steps. Older checkpoints without this file resume with a warning and the supplied initial scale.
+
 Each saved epoch directory (`epoch_XXX/`) stores model parameters, BatchNorm buffers (`running_mean`, `running_var`, `num_batches_tracked`), SGD momentum buffers and step count, LR scheduler state, `TrainerState` (`global_step`), and augmentation RNG state (`rng_state.dat` for single-process runs, or `rng_state_rank_XXXXXX.dat` for DDP runs):
 
 ```bash
@@ -271,6 +275,12 @@ python3 scripts/precision_check/cifar10_model_parity.py \
   --output example/cifar10/weights/resnet18-cuda-b128
 ```
 
+The reference scripts use PyTorch 2.6, torchvision 0.21 and NumPy. The script exits with status 1 on a threshold violation after writing `metrics.json`. Optimizer metrics cover named parameters only. BatchNorm buffers have a separate comparison. For the original 16 cases, run each model on CPU and CUDA at (batch, side) = (1, 32), (8, 32), (128, 32), (8, 64), using (1, 64) for MobileNetV2 to keep the last training BatchNorm valid. Set both `--height` and `--width` to the side length and choose a separate output directory for each case.
+
+The default uses the shared residual initialization setting and torchvision weights. Add `--nonzero-residual` to reproduce the earlier ResNet-18 initialization or `--init training` to initialize convolutions with the same fan-in uniform distribution as the training example. Both implementations load identical weights in each run.
+
+For MobileNetV2, `--dump-features` also records `relu6_diagnostic`. After the standard comparison, it repeats the first PyTorch backward pass with the InfiniTrain ReLU6 masks to measure their effect on gradients. Only the original independent pass contributes to the verdict.
+
 ## 6. Dual-GPU DDP Verification (Gradient Sync, Sharding & Distributed Checkpoint)
 
 `scripts/precision_check/cifar10_ddp_verify.py` automates end-to-end 2-GPU DDP verification:
@@ -288,6 +298,8 @@ python3 scripts/precision_check/cifar10_ddp_verify.py \
   --output-dir build/ddp_verify
 ```
 
+Append `--ckpt-dtype fp16` to verify FP16 resume, including scaler state. Use a separate output directory. Gradient comparisons run in FP32 for both models. Sharding and checkpoint comparisons use ResNet-18.
+
 ## 7. Throughput & Memory Benchmark vs PyTorch
 
 ```bash
@@ -298,5 +310,9 @@ python3 scripts/precision_check/cifar10_benchmark.py \
   --threads 12 \
   --output build/benchmark.json
 ```
+
+For the full matrix, add `--full-cuda` on a two-GPU host with NCCL, PyTorch distributed and `infini_run` beside the CUDA executable. The additional `amp_and_ddp` results cover FP32, BF16 and FP16 plus PyTorch TF32, including single-GPU MobileNetV2 at batch size 256 and both models at per-rank batch sizes 64, 128 and 256 on two GPUs. Use `--cpu-only` on hosts without CUDA.
+
+InfiniTrain measures the second training epoch, including preprocessing and transfers, with 60 batches per epoch by default. PyTorch reuses synthetic device-resident inputs and times 60 steps after 10 warmup steps. Throughput ratios compare these two measurement paths. Epoch times are estimates for 50,000 images.
 
 See [docs/cifar10_vision_report.md](../../docs/cifar10_vision_report.md) for the full design document, PyTorch alignment analysis, test coverage, and measured accuracy/performance results.
