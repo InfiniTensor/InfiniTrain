@@ -65,11 +65,6 @@ ProcessGroup::ProcessGroup(Device::DeviceType backend,
   InitStreams();
 }
 
-ProcessGroup::~ProcessGroup() {
-  // NOTE(zbl): The destruction could happen after GPU runtime is destroyed,
-  //            so do not explicitly destroy streams or comms here
-}
-
 void ProcessGroup::InitSingleProcess(const std::vector<int> &ranks) {
   comms_.clear();
   comms_.reserve(world_size_);

@@ -21,7 +21,7 @@
 #include "gflags/gflags.h"
 #include "glog/logging.h"
 
-#include "infini_train/include/core/ccl/rendezvous_server.h"
+#include "rendezvous_server.h"
 
 DEFINE_int32(nnodes, 1, "Total number of nodes");
 DEFINE_int32(nproc_per_node, 1, "Number of processes per node");

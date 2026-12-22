@@ -51,7 +51,9 @@ class ProcessGroup {
                         const std::string &process_group_name,
                         const std::vector<int> &device_indices);
 
-  virtual ~ProcessGroup();
+  // NOTE(zbl): The destruction could happen after GPU runtime is destroyed,
+  //            so do not explicitly destroy streams or comms here.
+  virtual ~ProcessGroup() = default;
 
   virtual int GetGroupRank(int global_rank) const;
   virtual int GetGroupSize() const;

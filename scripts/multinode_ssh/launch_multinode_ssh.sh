@@ -179,9 +179,14 @@ status=0 first_error= deadline=0
 declare -A running=(); for i in "${!pids[@]}"; do running[${pids[$i]}]=${node_for_pid[$i]}; done
 while ((${#running[@]})); do
   if ((deadline > 0 && SECONDS >= deadline)); then status=124; first_error="job timeout after ${job_timeout}s"; cleanup_nodes; break; fi
-  finished=; if wait -n -p finished; then rc=0; else rc=$?; fi
-  [[ -n ${finished:-} ]] || { sleep 1; continue; }
-  node=${running[$finished]}; unset 'running[$finished]'
+  finished=; if wait -n -p finished "${!running[@]}"; then rc=0; else rc=$?; fi
+  node=${running[$finished]-}
+  if [[ -z $node ]]; then
+    printf 'warning: waited pid %q is not a node; continuing\n' "${finished:-}" >&2
+    sleep 0.1
+    continue
+  fi
+  unset 'running[$finished]'
   if ((rc != 0)); then status=$rc; first_error="node $node exited with status $rc"; cleanup_nodes; break; fi
 done
 if ((follow_output)); then sleep 0.3; fi

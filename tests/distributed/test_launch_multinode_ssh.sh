@@ -35,6 +35,14 @@ case "${FAKE_MODE:-ok}" in
     sleep 1
     printf 'live-end rank=%d\n' "$rank" >>"$log_dir/rank-$rank.stderr.log"
     ;;
+  follower-early)
+    mkdir -p "$log_dir"
+    rank=$(((node_rank + 1) * nproc - 1))
+    log="$log_dir/rank-$rank.stderr.log"
+    printf 'live-start rank=%d\n' "$rank" >"$log"
+    sleep 3
+    printf 'live-end rank=%d\n' "$rank" >>"$log"
+    ;;
 esac
 RUN
 chmod +x "$tmp/fake_infini_run"
@@ -66,6 +74,35 @@ FAKE_MODE=output "$launcher" --hosts local.test --local-host local.test \
   -- /bin/true >"$tmp/follow-output.log"
 grep -q 'live-start rank=1' "$tmp/follow-output.log"
 grep -q 'live-end rank=1' "$tmp/follow-output.log"
+
+# A follower is not a node process. Killing it early must not make the launcher
+# mistake the wait result for the node's exit or skip final metadata.
+FAKE_MODE=follower-early "$launcher" --hosts local.test --local-host local.test \
+  --workdir "$repo" --infini-run "$tmp/fake_infini_run" --nproc-per-node 2 \
+  --rdzv-id follower-early-test --log-root "$tmp/logs" \
+  --remote-log-root "$tmp/remote" --skip-gpu-check --follow-output \
+  -- /bin/true >"$tmp/follower-early-output.log" &
+launcher_pid=$!
+follow_file="$tmp/remote/follower-early-test/node-0/rank-1.stderr.log"
+for _ in {1..100}; do
+  grep -q 'live-start rank=1' "$follow_file" 2>/dev/null && break
+  sleep 0.1
+done
+grep -q 'live-start rank=1' "$follow_file"
+follower_pid=$(pgrep -f -- "$follow_file" | head -1)
+[[ -n $follower_pid ]] || { echo "output follower was not started" >&2; exit 1; }
+kill -TERM "$follower_pid"
+sleep 0.5
+kill -0 "$launcher_pid" || { echo "launcher exited when follower exited" >&2; exit 1; }
+sleep 1.5
+kill -0 "$launcher_pid" || { echo "launcher exited before its node completed" >&2; exit 1; }
+for _ in {1..100}; do
+  grep -q 'live-end rank=1' "$follow_file" 2>/dev/null && break
+  sleep 0.1
+done
+grep -q 'live-end rank=1' "$follow_file"
+wait "$launcher_pid"
+grep -q 'exit_code=0' "$tmp/logs/follower-early-test/metadata.txt"
 
 if FAKE_MODE=fail "$launcher" --hosts local.test --local-host local.test \
   --workdir "$repo" --infini-run "$tmp/fake_infini_run" \
@@ -133,3 +170,4 @@ if "$launcher" --hosts local.test --local-host local.test --workdir "$repo" \
 fi
 
 echo "launch_multinode_ssh tests passed"
+

@@ -7,6 +7,9 @@ include(${PROJECT_SOURCE_DIR}/cmake/test_macros.cmake)
 # Common test utilities
 add_subdirectory(common)
 
+# Core protocol utilities
+add_subdirectory(core)
+
 # Distributed tests
 add_subdirectory(distributed)
 # Module tests

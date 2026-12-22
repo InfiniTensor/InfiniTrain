@@ -19,7 +19,7 @@
 #include "glog/logging.h"
 
 #include "infini_train/include/core/ccl/ccl_common.h"
-#include "infini_train/include/core/ccl/rendezvous_protocol.h"
+#include "infini_train/include/core/ccl/rendezvous.h"
 
 #include <netdb.h>
 #include <poll.h>
@@ -36,30 +36,6 @@ int GetEnvInt(const char *name, int fallback) {
         parsed <= std::numeric_limits<int>::max())
       << name << " must be a positive integer, got: " << value;
   return static_cast<int>(parsed);
-}
-
-bool ReadAll(int fd, void *buffer, size_t size) {
-  auto *bytes = static_cast<char *>(buffer);
-  while (size > 0) {
-    const ssize_t count = read(fd, bytes, size);
-    if (count < 0 && errno == EINTR) continue;
-    if (count <= 0) return false;
-    bytes += count;
-    size -= static_cast<size_t>(count);
-  }
-  return true;
-}
-
-bool WriteAll(int fd, const void *buffer, size_t size) {
-  const auto *bytes = static_cast<const char *>(buffer);
-  while (size > 0) {
-    const ssize_t count = write(fd, bytes, size);
-    if (count < 0 && errno == EINTR) continue;
-    if (count <= 0) return false;
-    bytes += count;
-    size -= static_cast<size_t>(count);
-  }
-  return true;
 }
 
 int ConnectRendezvous() {
@@ -130,25 +106,58 @@ int ConnectRendezvous() {
   return fd;
 }
 
+std::string RendezvousEndpoint() {
+  const char *host = std::getenv("MASTER_ADDR");
+  const char *port = std::getenv("MASTER_PORT");
+  CHECK(host != nullptr && port != nullptr)
+      << "MASTER_ADDR and MASTER_PORT are required for multi-node rendezvous";
+  return std::string(host) + ':' + port;
+}
+
 std::string RendezvousRequest(rendezvous::Operation operation,
                               const std::string &key, std::string_view value) {
-  CHECK_LE(key.size(), std::numeric_limits<uint32_t>::max());
-  CHECK_LE(value.size(), std::numeric_limits<uint32_t>::max());
+  CHECK_LE(key.size(), rendezvous::kMaxKeySize)
+      << "Rendezvous key is too large: " << key.size() << " > "
+      << rendezvous::kMaxKeySize;
+  CHECK_LE(value.size(), rendezvous::kMaxValueSize)
+      << "Rendezvous value is too large: " << value.size() << " > "
+      << rendezvous::kMaxValueSize;
+
+  const int timeout = GetEnvInt("INFINI_RDZV_TIMEOUT_SEC", 120);
+  const auto deadline =
+      rendezvous::DeadlineFromNow(std::chrono::seconds(timeout + 1));
   const int fd = ConnectRendezvous();
   const rendezvous::Header header{htonl(rendezvous::kMagic),
                                   htonl(static_cast<uint32_t>(operation)),
                                   htonl(static_cast<uint32_t>(key.size())),
                                   htonl(static_cast<uint32_t>(value.size()))};
-  CHECK(WriteAll(fd, &header, sizeof(header)) &&
-        WriteAll(fd, key.data(), key.size()) &&
-        (value.empty() || WriteAll(fd, value.data(), value.size())))
-      << "Failed to send rendezvous request for " << key;
+  const auto endpoint = RendezvousEndpoint();
+  const auto elapsed = [start = std::chrono::steady_clock::now()] {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now() - start)
+        .count();
+  };
+  CHECK(rendezvous::WriteAllUntil(fd, &header, sizeof(header), deadline) &&
+        rendezvous::WriteAllUntil(fd, key.data(), key.size(), deadline) &&
+        (value.empty() ||
+         rendezvous::WriteAllUntil(fd, value.data(), value.size(), deadline)))
+      << "Failed to send rendezvous request for key " << key << " to "
+      << endpoint << " after " << elapsed() << " ms";
   rendezvous::Response response{};
-  CHECK(ReadAll(fd, &response, sizeof(response)));
+  CHECK(rendezvous::ReadAllUntil(fd, &response, sizeof(response), deadline))
+      << "Timed out reading rendezvous response for key " << key << " from "
+      << endpoint << " after " << elapsed() << " ms";
   CHECK_EQ(ntohl(response.status), 0)
-      << "Rendezvous request failed for " << key;
-  std::string result(ntohl(response.value_size), '\0');
-  CHECK(result.empty() || ReadAll(fd, result.data(), result.size()));
+      << "Rendezvous request failed for key " << key << " at " << endpoint;
+  const uint32_t value_size = ntohl(response.value_size);
+  CHECK_LE(value_size, rendezvous::kMaxValueSize)
+      << "Rendezvous response value is too large for key " << key << ": "
+      << value_size;
+  std::string result(value_size, '\0');
+  CHECK(result.empty() ||
+        rendezvous::ReadAllUntil(fd, result.data(), result.size(), deadline))
+      << "Timed out reading rendezvous value for key " << key << " from "
+      << endpoint << " after " << elapsed() << " ms";
   close(fd);
   return result;
 }
