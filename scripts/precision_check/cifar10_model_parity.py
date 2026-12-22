@@ -25,14 +25,14 @@ def load_model_config():
     return json.loads(MODEL_CONFIG_PATH.read_text(encoding="utf-8"))
 
 
-def make_model(name):
+def make_model(name, *, nonzero_residual=False):
     cfg = load_model_config()
     num_classes = cfg["num_classes"]
     if name == "resnet18":
         rn = cfg["resnet18"]
         model = resnet18(
             weights=None,
-            zero_init_residual=rn["zero_init_residual"],
+            zero_init_residual=rn["zero_init_residual"] and not nonzero_residual,
         )
         model.conv1 = nn.Conv2d(
             rn["stem_in_channels"],
@@ -112,6 +112,10 @@ def tensor_map(values, prefix=""):
 def comparison(actual, expected):
     actual = np.asarray(actual, dtype=np.float64).reshape(-1)
     expected = np.asarray(expected, dtype=np.float64).reshape(-1)
+    if actual.size != expected.size:
+        raise ValueError(f"Element count mismatch: {actual.size} vs {expected.size}")
+    if not np.isfinite(actual).all() or not np.isfinite(expected).all():
+        raise ValueError("Non-finite tensor in numerical comparison")
     difference = np.abs(actual - expected)
     return {
         "elements": int(actual.size),
@@ -156,6 +160,52 @@ def worst_tensor_differences(actual, expected, limit=12):
     return sorted(differences, key=lambda item: item["max_abs"], reverse=True)[:limit]
 
 
+def diagnose_relu6(model, images, labels, output, infini_gradients):
+    """Isolate the effect of ReLU6 boundary crossings in a separate backward pass."""
+    initial = read_state_dict(output / "initial_weights.bin")
+    model.load_state_dict(
+        {
+            name: torch.from_numpy(initial[name].copy()).reshape(t.shape)
+            for name, t in model.state_dict().items()
+        }
+    )
+    model.zero_grad(set_to_none=True)
+    counts = {"elements": 0, "different_masks": 0}
+
+    def backward_with_mask(mask):
+        def hook(module, grad_input, grad_output):
+            return (grad_output[0] * mask.reshape_as(grad_output[0]),)
+
+        return hook
+
+    for name, layer in model.named_modules():
+        if not isinstance(layer, nn.ReLU6):
+            continue
+        actual = np.fromfile(
+            output / "infinitrain" / "activations" / f"{name}.bin", dtype="<f4"
+        )
+        expected = np.fromfile(
+            output / "torch_activations" / f"{name}.bin", dtype="<f4"
+        )
+        mask = (actual > 0) & (actual < 6)
+        counts["elements"] += mask.size
+        counts["different_masks"] += int(
+            np.count_nonzero(mask != ((expected > 0) & (expected < 6)))
+        )
+        layer.inplace = False
+        layer.register_full_backward_hook(
+            backward_with_mask(torch.from_numpy(mask).to(images.device))
+        )
+    F.cross_entropy(model(images), labels).backward()
+    gradients = tensor_map(
+        {name: p.grad for name, p in model.named_parameters()}, prefix="grad/"
+    )
+    counts["gradient_relative_l2_with_shared_mask"] = comparison(
+        flatten_state(infini_gradients, "grad/"), flatten_state(gradients, "grad/")
+    )["relative_l2"]
+    return counts
+
+
 def run(args):
     torch.set_num_threads(args.threads)
     torch.manual_seed(args.seed)
@@ -166,7 +216,14 @@ def run(args):
     output = Path(args.output)
     output.mkdir(parents=True, exist_ok=True)
 
-    model = make_model(args.model).to(device=device, dtype=torch.float32)
+    model = make_model(args.model, nonzero_residual=args.nonzero_residual)
+    if args.init == "training":
+        # torchvision overrides Conv2d's fan-in uniform initialization with
+        # fan-out normal, which particularly affects depthwise filters.
+        for layer in model.modules():
+            if isinstance(layer, nn.Conv2d):
+                layer.reset_parameters()
+    model = model.to(device=device, dtype=torch.float32)
     model.train()
     write_state_dict(output / "initial_weights.bin", model.state_dict())
 
@@ -254,7 +311,7 @@ def run(args):
     write_state_dict(output / "torch_gradients.bin", gradients)
 
     optimizer.step()
-    torch_parameters = tensor_map(model.state_dict())
+    torch_parameters = tensor_map(dict(model.named_parameters()))
     write_state_dict(output / "torch_parameters_after_step.bin", torch_parameters)
     for _ in range(1, args.steps):
         optimizer.zero_grad(set_to_none=True)
@@ -291,7 +348,8 @@ def run(args):
     infini_losses = np.fromfile(infini_dir / "losses.bin", dtype="<f4")
     infini_gradients = read_state_dict(infini_dir / "gradients.ckpt")
     infini_running = read_state_dict(infini_dir / "running_stats.ckpt")
-    infini_parameters = read_state_dict(infini_dir / "parameters_after_step.ckpt")
+    state = read_state_dict(infini_dir / "parameters_after_step.ckpt")
+    infini_parameters = {k: v for k, v in state.items() if k not in running_stats}
 
     failures = []
     is_cuda = args.device == "cuda"
@@ -300,6 +358,9 @@ def run(args):
     gradient_relative = 1e-3 if is_cuda else 1e-4
     metrics = {
         "model": args.model,
+        "init": args.init,
+        "nonzero_residual": args.nonzero_residual,
+        "seed": args.seed,
         "device": args.device,
         "batch_size": args.batch_size,
         "resolution": [args.height, args.width],
@@ -379,6 +440,11 @@ def run(args):
             )
             feature_metrics[name] = comparison(actual, expected)
         metrics["feature_activations"] = feature_metrics
+        for handle in handles:
+            handle.remove()
+        metrics["relu6_diagnostic"] = diagnose_relu6(
+            model, images, labels, output, infini_gradients
+        )
     if args.dump_gradients and args.model == "mobilenetv2":
         gradient_metrics = {}
         for name, expected in sorted(torch_grad_activations.items()):
@@ -411,6 +477,14 @@ def main():
     parser.add_argument("--model", choices=("resnet18", "mobilenetv2"), required=True)
     parser.add_argument("--device", choices=("cpu", "cuda"), required=True)
     parser.add_argument("--output", required=True)
+    parser.add_argument(
+        "--init", choices=("training", "torchvision"), default="torchvision"
+    )
+    parser.add_argument(
+        "--nonzero-residual",
+        action="store_true",
+        help="Reproduce the original ResNet-18 comparison without zeroing bn2.weight",
+    )
     parser.add_argument("--batch-size", type=int, default=1)
     parser.add_argument("--height", type=int, default=32)
     parser.add_argument("--width", type=int, default=32)

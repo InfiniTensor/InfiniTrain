@@ -238,6 +238,8 @@ def verify_gradient_sync(build_dir, out_dir, model_name, batch_size, nproc, seed
     passed = (
         same_vs_single["max_abs"] <= 1e-5
         and same_r0_vs_r1["max_abs"] <= 1e-6
+        and same_params_vs_single["max_abs"] <= 1e-5
+        and same_params_r0_vs_r1["max_abs"] <= 1e-6
         and shard_vs_avg["max_abs"] <= 1e-5
         and shard_r0_vs_r1["max_abs"] <= 1e-6
     )
@@ -256,7 +258,7 @@ def verify_gradient_sync(build_dir, out_dir, model_name, batch_size, nproc, seed
 
 
 def verify_sharding_and_checkpoint(
-    build_dir, dataset_dir, out_dir, model_name, per_rank_bs, nproc
+    build_dir, dataset_dir, out_dir, model_name, per_rank_bs, nproc, dtype
 ):
     infini_run = build_dir / "infini_run"
     cifar10_exe = build_dir / "cifar10"
@@ -278,6 +280,7 @@ def verify_sharding_and_checkpoint(
             "--device=cuda",
             f"--model={model_name}",
             f"--bs={per_rank_bs}",
+            f"--dtype={dtype}",
             "--num_epoch=4",
             "--seed=0",
             f"--save={cont_ckpt}",
@@ -307,7 +310,9 @@ def verify_sharding_and_checkpoint(
         "rank_sample_counts": rank_counts,
         "union_count": len(union_set),
         "overlap_count": inter_size,
-        "covers_exact_0_to_49999": union_set == expected_full and inter_size == 0,
+        "covers_exact_0_to_49999": union_set == expected_full
+        and inter_size == 0
+        and all(count == 25000 for count in rank_counts.values()),
     }
 
     # Evaluate epoch_002 checkpoint on single GPU (cross-topology load check).
@@ -318,6 +323,7 @@ def verify_sharding_and_checkpoint(
             "--device=cuda",
             f"--model={model_name}",
             f"--bs={per_rank_bs}",
+            f"--dtype={dtype}",
             f"--load={cont_ckpt / 'epoch_002'}",
             "--eval_only",
         ],
@@ -335,6 +341,7 @@ def verify_sharding_and_checkpoint(
             "--device=cuda",
             f"--model={model_name}",
             f"--bs={per_rank_bs}",
+            f"--dtype={dtype}",
             "--num_epoch=4",
             "--seed=0",
             f"--load={cont_ckpt / 'epoch_002'}",
@@ -368,7 +375,12 @@ def verify_sharding_and_checkpoint(
         ts_match = (r_dir / "trainer_state.json").read_text() == (
             c_dir / "trainer_state.json"
         ).read_text()
+        scaler_match = dtype != "fp16" or (
+            (r_dir / "grad_scaler.dat").read_bytes()
+            == (c_dir / "grad_scaler.dat").read_bytes()
+        )
         ckpt_diffs[ep] = {
+            "scaler_state_match": scaler_match,
             "model_ckpt": m_diff,
             "optimizer_ckpt": o_diff,
             "lr_scheduler_bit_identical": lr_match,
@@ -382,19 +394,34 @@ def verify_sharding_and_checkpoint(
     cont_epochs = EPOCH_RE.findall(cont_log)
     res_epochs = EPOCH_RE.findall(res_log)
 
-    passed = sharding_result["covers_exact_0_to_49999"] and all(
-        d["model_ckpt"]["bit_identical"]
-        and d["optimizer_ckpt"]["bit_identical"]
-        and d["lr_scheduler_bit_identical"]
-        and d["rng_state_all_ranks_bit_identical"]
-        and d["trainer_state_exact_match"]
-        for d in ckpt_diffs.values()
+    # --eval_only prints six significant digits, training prints six decimals.
+    eval_matches = bool(
+        eval_only_match
+        and [int(row[0]) for row in cont_evals] == [0, 1, 2, 3]
+        and res_evals == cont_evals[2:]
+        and abs(float(eval_only_match.group(1)) - float(cont_evals[1][2])) <= 1e-5
+        and float(eval_only_match.group(2)) == float(cont_evals[1][3])
+    )
+    passed = (
+        eval_matches
+        and sharding_result["covers_exact_0_to_49999"]
+        and all(
+            d["model_ckpt"]["bit_identical"]
+            and d["optimizer_ckpt"]["bit_identical"]
+            and d["lr_scheduler_bit_identical"]
+            and d["rng_state_all_ranks_bit_identical"]
+            and d["trainer_state_exact_match"]
+            and d["scaler_state_match"]
+            for d in ckpt_diffs.values()
+        )
     )
     return {
         "model": model_name,
+        "dtype": dtype,
         "per_rank_bs": per_rank_bs,
         "global_bs": per_rank_bs * nproc,
         "sharding": sharding_result,
+        "eval_matches_continuous": eval_matches,
         "eval_only_single_gpu_ep2": (
             {
                 "test_loss": float(eval_only_match.group(1)),
@@ -445,9 +472,12 @@ def main():
     parser.add_argument("--build-dir", required=True)
     parser.add_argument("--dataset", required=True)
     parser.add_argument("--output-dir", required=True)
-    parser.add_argument("--nproc", type=int, default=2)
+    parser.add_argument("--nproc", type=int, choices=[2], default=2)
     parser.add_argument("--grad-bs", type=int, default=16)
     parser.add_argument("--ckpt-per-rank-bs", type=int, default=64)
+    parser.add_argument(
+        "--ckpt-dtype", choices=["fp32", "bf16", "fp16"], default="fp32"
+    )
     args = parser.parse_args()
 
     build_dir = Path(args.build_dir).resolve()
@@ -461,7 +491,13 @@ def main():
             build_dir, out_dir, model_name, args.grad_bs, args.nproc
         )
     summary["sharding_and_checkpoint"]["resnet18"] = verify_sharding_and_checkpoint(
-        build_dir, dataset_dir, out_dir, "resnet18", args.ckpt_per_rank_bs, args.nproc
+        build_dir,
+        dataset_dir,
+        out_dir,
+        "resnet18",
+        args.ckpt_per_rank_bs,
+        args.nproc,
+        args.ckpt_dtype,
     )
 
     out_path = out_dir / "ddp_verify_summary.json"
