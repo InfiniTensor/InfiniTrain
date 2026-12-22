@@ -2,6 +2,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <format>
+#include <istream>
+#include <ostream>
+#include <string>
 
 #include "glog/logging.h"
 
@@ -19,7 +23,7 @@ GradScaler::GradScaler(bool enabled, float init_scale, float growth_factor,
       growth_factor_(growth_factor),
       backoff_factor_(backoff_factor),
       growth_interval_(growth_interval) {
-  CHECK_GT(init_scale, 0.0f);
+  CHECK(std::isfinite(init_scale) && init_scale > 0.0f);
   CHECK_GT(growth_factor, 1.0f);
   CHECK_GT(backoff_factor, 0.0f);
   CHECK_LT(backoff_factor, 1.0f);
@@ -86,6 +90,25 @@ void GradScaler::Update(bool found_inf) {
     scale_ *= growth_factor_;
     growth_tracker_ = 0;
   }
+}
+
+void GradScaler::Save(std::ostream &out) const {
+  out << std::format("{} {} {} {} {} {}\n", scale_, growth_factor_,
+                     backoff_factor_, growth_interval_, growth_tracker_,
+                     skipped_steps_);
+  CHECK(out.good()) << "Failed to save GradScaler state";
+}
+
+void GradScaler::Load(std::istream &in) {
+  float scale, growth, backoff;
+  int64_t interval, tracker, skipped;
+  CHECK(in >> scale >> growth >> backoff >> interval >> tracker >> skipped)
+      << "Invalid GradScaler state";
+  CHECK(std::isfinite(growth) && tracker >= 0 && tracker < interval &&
+        skipped >= 0);
+  *this = GradScaler(enabled_, scale, growth, backoff, interval);
+  growth_tracker_ = tracker;
+  skipped_steps_ = skipped;
 }
 
 bool GradScaler::enabled() const { return enabled_; }

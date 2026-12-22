@@ -1,5 +1,8 @@
 #include "infini_train/include/autograd/vision.h"
 
+#include <stddef.h>
+#include <stdint.h>
+
 #include <memory>
 #include <ostream>
 #include <utility>
@@ -7,6 +10,7 @@
 
 #include "glog/logging.h"
 
+#include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
@@ -23,10 +27,22 @@ std::shared_ptr<Tensor> CallKernel(Device::DeviceType device, const char *name,
 // Layout validation lives at the autograd boundary so individual backend
 // kernels can assume contiguous NCHW / OIHW buffers without duplicating checks.
 std::shared_ptr<Tensor> EnsureContiguous(const std::shared_ptr<Tensor> &t) {
+  if (t && t->GetDevice().type() == Device::DeviceType::kCPU) {
+    CHECK(t->Dtype() == DataType::kFLOAT32)
+        << "CPU vision operators require FP32";
+  }
   if (t && !t->IsContiguous()) {
     return t->Contiguous();
   }
   return t;
+}
+
+void CheckWindow(int64_t kernel, int64_t stride, int64_t padding,
+                 int64_t input) {
+  CHECK_GT(kernel, 0);
+  CHECK_GT(stride, 0);
+  CHECK_GE(padding, 0);
+  CHECK_GE(input + 2 * padding, kernel) << "Kernel exceeds padded input";
 }
 
 std::shared_ptr<Tensor> MatchDtype(const std::shared_ptr<Tensor> &t,
@@ -94,6 +110,9 @@ std::vector<std::shared_ptr<Tensor>> MaxPool2d::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
   const auto input = EnsureContiguous(input_tensors[0]);
+  CHECK_EQ(input->Dims().size(), 4);
+  CheckWindow(kernel_h_, stride_h_, pad_h_, input->Dims()[2]);
+  CheckWindow(kernel_w_, stride_w_, pad_w_, input->Dims()[3]);
   auto result =
       Dispatcher::Instance().Call<std::vector<std::shared_ptr<Tensor>>>(
           {input->GetDevice().type(), "MaxPool2dForward"}, input, kernel_h_,
@@ -156,6 +175,17 @@ std::vector<std::shared_ptr<Tensor>> Conv2d::Forward(
   const auto weight = EnsureContiguous(input_tensors[1]);
   const auto bias =
       input_tensors.size() == 3 ? EnsureContiguous(input_tensors[2]) : nullptr;
+  CHECK_EQ(input->Dims().size(), 4);
+  CHECK_EQ(weight->Dims().size(), 4);
+  CHECK(weight->GetDevice() == input->GetDevice() &&
+        weight->Dtype() == input->Dtype());
+  if (bias) {
+    CHECK(bias->GetDevice() == input->GetDevice() &&
+          bias->Dtype() == input->Dtype());
+    CHECK_EQ(bias->NumElements(), weight->Dims()[0]);
+  }
+  CheckWindow(weight->Dims()[2], stride_h_, pad_h_, input->Dims()[2]);
+  CheckWindow(weight->Dims()[3], stride_w_, pad_w_, input->Dims()[3]);
   return {CallKernel(input->GetDevice().type(), "Conv2dForward", input, weight,
                      bias, stride_h_, stride_w_, pad_h_, pad_w_, dilation_h_,
                      dilation_w_, groups_)};
@@ -222,6 +252,15 @@ std::vector<std::shared_ptr<Tensor>> BatchNorm2d::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_GE(input_tensors.size(), 3);
   const auto input = EnsureContiguous(input_tensors[0]);
+  CHECK_EQ(input->Dims().size(), 4);
+  for (size_t i = 1; i < input_tensors.size(); ++i) {
+    if (const auto &param = input_tensors[i]) {
+      CHECK(param->GetDevice() == input->GetDevice());
+      CHECK_EQ(param->Dims().size(), 1);
+      CHECK_EQ(param->Dims()[0], input->Dims()[1])
+          << "BatchNorm2d channel mismatch";
+    }
+  }
   const auto weight = EnsureContiguous(input_tensors[1]);
   const auto bias = EnsureContiguous(input_tensors[2]);
   const auto running_mean =

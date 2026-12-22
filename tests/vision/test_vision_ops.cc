@@ -5,6 +5,7 @@
 #include <initializer_list>
 #include <limits>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <tuple>
 #include <unordered_map>
@@ -389,6 +390,13 @@ TEST_P(VisionOpsTest, Conv2dForwardBackward) {
   auto f = std::make_shared<autograd::Conv2d>(1, 1, 1, 1, 1, 1, 1);
   auto out = f->Apply({x, w, b})[0];
   ExpectClose(out, RefValues{}.kConvOut, tol, "conv2d forward");
+  if (device.type() == Device::DeviceType::kCPU) {
+    AutocastGuard guard(device.type());
+    auto conv = std::make_shared<autograd::Conv2d>(1, 1, 1, 1, 1, 1, 1);
+    auto result = conv->Apply({x, w, b})[0];
+    ASSERT_EQ(result->Dtype(), DataType::kFLOAT32);
+    ExpectClose(result, RefValues{}.kConvOut, tol, "CPU autocast Conv2d");
+  }
 
   auto grad_out = MakeTensor(out->Dims(), device);
   auto grads = f->Backward({grad_out});
@@ -852,6 +860,15 @@ TEST_P(VisionOpsTest, GradScalerUnscalesAndDetectsOverflow) {
   scaler.Update(inf2);
   EXPECT_FLOAT_EQ(scaler.scale(), 16.0f);
   EXPECT_EQ(scaler.skipped_steps(), 1);
+  scaler.Update(false);
+  std::stringstream state;
+  scaler.Save(state);
+  GradScaler restored;
+  restored.Load(state);
+  EXPECT_EQ(restored.skipped_steps(), 1);
+  EXPECT_EQ(restored.growth_tracker(), 1);
+  restored.Update(false);
+  EXPECT_FLOAT_EQ(restored.scale(), 32.0f);
 }
 
 TEST_P(VisionOpsTest, BatchNorm2dMultiBlockMatchesCpuOnLargeBatch) {

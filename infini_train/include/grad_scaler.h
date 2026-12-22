@@ -2,6 +2,7 @@
 
 #include <stdint.h>
 
+#include <iosfwd>
 #include <memory>
 #include <vector>
 
@@ -27,6 +28,8 @@ class GradScaler {
       const std::vector<std::shared_ptr<Tensor>> &params) const;
 
   void Update(bool found_inf);
+  void Save(std::ostream &out) const;
+  void Load(std::istream &in);
 
   bool enabled() const;
   float scale() const;

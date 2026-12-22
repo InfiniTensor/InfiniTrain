@@ -141,6 +141,12 @@ Conv2d::Conv2d(int64_t in_channels, int64_t out_channels,
   device_ = device;
   CHECK_GT(in_channels_, 0);
   CHECK_GT(out_channels_, 0);
+  CHECK_GT(kernel_h_, 0);
+  CHECK_GT(kernel_w_, 0);
+  CHECK_GT(stride_h_, 0);
+  CHECK_GT(stride_w_, 0);
+  CHECK_GE(pad_h_, 0);
+  CHECK_GE(pad_w_, 0);
   CHECK_GT(groups_, 0);
   CHECK_EQ(in_channels_ % groups_, 0)
       << "in_channels must be divisible by groups";
@@ -259,6 +265,9 @@ void BatchNorm2d::ResetParameters() {
 std::vector<std::shared_ptr<Tensor>> BatchNorm2d::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
+  CHECK_EQ(input_tensors[0]->Dims().size(), 4);
+  CHECK_EQ(input_tensors[0]->Dims()[1], num_features_)
+      << "BatchNorm2d channel mismatch";
   std::vector<std::shared_ptr<Tensor>> inputs = input_tensors;
   inputs.push_back(affine_ ? parameters_.at(kParamWeightName) : nullptr);
   inputs.push_back(affine_ ? parameters_.at(kParamBiasName) : nullptr);

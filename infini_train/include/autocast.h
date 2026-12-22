@@ -130,7 +130,11 @@ struct AutocastContext {
       return;
     }
 
-    auto map_it = kOpCastPolicyMap.find(GetBaseOpName(op_name));
+    const auto base_op = GetBaseOpName(op_name);
+    if (device_type == Device::DeviceType::kCPU && base_op == "Conv2d") {
+      return;  // CPU vision kernels compute in FP32.
+    }
+    auto map_it = kOpCastPolicyMap.find(base_op);
     if (map_it == kOpCastPolicyMap.end()) {
       return;
     }

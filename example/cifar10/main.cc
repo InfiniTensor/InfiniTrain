@@ -58,7 +58,8 @@ DEFINE_int32(seed, 0, "seed for shuffling and data augmentation");
 DEFINE_bool(augment, true, "random crop (padding 4) and horizontal flip");
 DEFINE_string(save, "", "directory to write per-epoch checkpoints into");
 DEFINE_string(load, "", "checkpoint directory to resume from");
-DEFINE_int32(log_every, 50, "log every N training steps");
+DEFINE_int32(log_every, 1,
+             "sample train loss every N steps (1 for full epoch mean)");
 DEFINE_bool(eval_only, false, "skip training and only evaluate --load");
 DEFINE_bool(shuffle, true, "shuffle the training set every epoch");
 DEFINE_int32(limit_batches, 0,
@@ -81,6 +82,13 @@ DEFINE_bool(skip_eval, false,
 DEFINE_validator(device, [](const char *, const std::string &value) {
   return value == "cpu" || value == "cuda";
 });
+DEFINE_validator(bs, [](const char *, int32_t value) { return value > 0; });
+DEFINE_validator(num_epoch,
+                 [](const char *, int32_t value) { return value > 0; });
+DEFINE_validator(log_every,
+                 [](const char *, int32_t value) { return value > 0; });
+DEFINE_validator(limit_batches,
+                 [](const char *, int32_t value) { return value >= 0; });
 DEFINE_validator(model, [](const char *, const std::string &value) {
   return value == "resnet18" || value == "mobilenetv2";
 });
@@ -96,6 +104,7 @@ namespace {
 constexpr int64_t kNumClasses = 10;
 constexpr double kPi = 3.14159265358979323846;
 constexpr char kRngStateFilename[] = "rng_state.dat";
+constexpr char kScalerFilename[] = "grad_scaler.dat";
 
 std::shared_ptr<Tensor> MoveTo(const std::shared_ptr<Tensor> &tensor,
                                Device device) {
@@ -135,7 +144,6 @@ EvalResult Evaluate(nn::Module *model, nn::Module *loss_fn,
   double total_loss = 0.0;
   int64_t correct = 0;
   int64_t total = 0;
-  size_t batches = 0;
   for (const auto &[image, label] : loader) {
     auto x = MoveTo(image, device);
     auto y = MoveTo(label, device);
@@ -145,10 +153,9 @@ EvalResult Evaluate(nn::Module *model, nn::Module *loss_fn,
     auto logits_cpu = logits->To(cpu);
     auto label_cpu = y->To(cpu);
     auto loss_cpu = loss->To(cpu);
-    total_loss +=
-        static_cast<double>(*static_cast<float *>(loss_cpu.DataPtr()));
-
     const int64_t batch = logits_cpu.Dims()[0];
+    total_loss += batch * static_cast<double>(
+                              *static_cast<const float *>(loss_cpu.DataPtr()));
     const auto *values = static_cast<const float *>(logits_cpu.DataPtr());
     const auto *targets = static_cast<const int64_t *>(label_cpu.DataPtr());
     for (int64_t i = 0; i < batch; ++i) {
@@ -157,9 +164,8 @@ EvalResult Evaluate(nn::Module *model, nn::Module *loss_fn,
       correct += predicted == targets[i] ? 1 : 0;
     }
     total += batch;
-    ++batches;
   }
-  return {.loss = batches == 0 ? 0.0 : total_loss / batches,
+  return {.loss = total == 0 ? 0.0 : total_loss / total,
           .accuracy = total == 0 ? 0.0 : static_cast<double>(correct) / total};
 }
 
@@ -368,14 +374,23 @@ int main(int argc, char *argv[]) {
 
   int64_t start_epoch = 0;
   int64_t global_step = 0;
+  int64_t consumed_samples = 0;
   if (!FLAGS_load.empty()) {
     TrainerState state;
     Checkpoint::Load(FLAGS_load, *model, optimizer.get(), state,
                      scheduler.get());
     global_step = state.global_step;
     start_epoch = steps_per_epoch == 0 ? 0 : global_step / steps_per_epoch;
-    LoadRngState(FLAGS_load, train_dataset.get(), rank.GlobalRank(),
-                 ddp_world_size);
+    if (!FLAGS_eval_only) {
+      LoadRngState(FLAGS_load, train_dataset.get(), rank.GlobalRank(),
+                   ddp_world_size);
+      consumed_samples = state.consumed_train_samples;
+      // Earlier checkpoints counted the partial final batch as a full batch.
+      if (steps_per_epoch == static_cast<int64_t>(train_loader.NumBatches()) &&
+          consumed_samples == global_step * FLAGS_bs * ddp_world_size) {
+        consumed_samples = start_epoch * train_dataset->Size();
+      }
+    }
     if (rank.GlobalRank() == 0) {
       LOG(ERROR) << "Resumed from " << FLAGS_load << " at epoch " << start_epoch
                  << ", step " << global_step;
@@ -393,6 +408,16 @@ int main(int argc, char *argv[]) {
                     static_cast<float>(FLAGS_init_loss_scale),
                     /*growth_factor=*/2.0f, /*backoff_factor=*/0.5f,
                     FLAGS_growth_interval);
+  if (scaler.enabled() && !FLAGS_load.empty() && !FLAGS_eval_only) {
+    const auto path = std::filesystem::path(FLAGS_load) / kScalerFilename;
+    if (std::filesystem::exists(path)) {
+      std::ifstream in(path);
+      scaler.Load(in);
+    } else {
+      LOG(WARNING)
+          << "No GradScaler state in checkpoint, using initial loss scale";
+    }
+  }
 
   if (rank.GlobalRank() == 0) {
     LOG(ERROR) << "Model: " << FLAGS_model << ", device: " << device.ToString()
@@ -433,7 +458,7 @@ int main(int argc, char *argv[]) {
     impl->SynchronizeDevice(device);
     const auto epoch_start = std::chrono::high_resolution_clock::now();
     double sampled_loss = 0.0;
-    int64_t sampled_steps = 0;
+    int64_t sampled_samples = 0;
     int64_t processed_samples = 0;
     size_t step = 0;
     for (auto it = train_loader.begin(); it != train_loader.end(); ++it) {
@@ -488,11 +513,12 @@ int main(int argc, char *argv[]) {
       ++global_step;
       processed_samples += image->Dims()[0];
 
-      // Reading the loss synchronises the device, so only sample it.
+      // Weigh each batch mean by its actual size, including the partial tail.
       if (step % static_cast<size_t>(FLAGS_log_every) == 0) {
         sampled_loss +=
-            static_cast<double>(*static_cast<float *>(loss->To(cpu).DataPtr()));
-        ++sampled_steps;
+            image->Dims()[0] * static_cast<double>(*static_cast<const float *>(
+                                   loss->To(cpu).DataPtr()));
+        sampled_samples += image->Dims()[0];
       }
       ++step;
       if (FLAGS_limit_batches > 0 &&
@@ -508,13 +534,16 @@ int main(int argc, char *argv[]) {
     const auto [peak_used_mb, peak_reserved_mb] =
         impl->GetMemPoolPeakMB(device);
 
-    const double local_avg_loss =
-        sampled_steps == 0 ? 0.0 : sampled_loss / sampled_steps;
-    const double global_avg_loss = AllReduceScalar(
-        local_avg_loss, device, ddp_pg, nn::parallel::comm::ReduceOpType::kAvg);
+    const double loss_sum = AllReduceScalar(
+        sampled_loss, device, ddp_pg, nn::parallel::comm::ReduceOpType::kSum);
+    const double loss_count =
+        AllReduceScalar(sampled_samples, device, ddp_pg,
+                        nn::parallel::comm::ReduceOpType::kSum);
+    const double global_avg_loss = loss_sum / loss_count;
     const double global_samples =
         AllReduceScalar(static_cast<double>(processed_samples), device, ddp_pg,
                         nn::parallel::comm::ReduceOpType::kSum);
+    consumed_samples += static_cast<int64_t>(global_samples);
 
     if (record_indices) {
       DumpIndices(FLAGS_dump_indices, rank.GlobalRank(), epoch_indices);
@@ -553,12 +582,22 @@ int main(int argc, char *argv[]) {
                        std::format("epoch_{:03d}", epoch + 1);
       TrainerState state;
       state.global_step = global_step;
-      state.consumed_train_samples =
-          global_step * static_cast<int64_t>(batch_size) * ddp_world_size;
+      state.consumed_train_samples = consumed_samples;
       state.ddp_size = ddp_world_size;
-      Checkpoint::Save(dir, *model, optimizer.get(), state, scheduler.get());
+      std::filesystem::create_directories(dir);
+      if (rank.GlobalRank() == 0) {
+        const auto path = dir / kScalerFilename;
+        if (scaler.enabled()) {
+          std::ofstream out(path);
+          scaler.Save(out);
+          out.close();
+          CHECK(out.good()) << "Cannot write " << path;
+        } else {
+          std::filesystem::remove(path);
+        }
+      }
       SaveRngState(dir, *train_dataset, rank.GlobalRank(), ddp_world_size);
-      SynchronizeRanks(device, ddp_pg);
+      Checkpoint::Save(dir, *model, optimizer.get(), state, scheduler.get());
       if (rank.GlobalRank() == 0) {
         LOG(ERROR) << "Saved checkpoint to " << dir;
       }
