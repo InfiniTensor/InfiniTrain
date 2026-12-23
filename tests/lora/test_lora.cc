@@ -6,6 +6,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "Eigen/Dense"
@@ -34,12 +35,12 @@ class LoRATest : public infini_train::test::InfiniTrainTest {};
 // Helper: sum tensor values on any device by copying to CPU if needed.
 static float TensorSum(const std::shared_ptr<Tensor> &t) {
   if (t->GetDevice().IsCPU()) {
-    return t->EigenMatrix().sum();
+    return std::as_const(*t).EigenMatrix().sum();
   }
   auto cpu = std::make_shared<Tensor>(t->Dims(), t->Dtype(),
                                       Device(Device::DeviceType::kCPU, 0));
   cpu->CopyFrom(t);
-  return cpu->EigenMatrix().sum();
+  return std::as_const(*cpu).EigenMatrix().sum();
 }
 
 static std::shared_ptr<Tensor> MakeFilledTensor(
@@ -81,7 +82,7 @@ static void ExpectRows(const std::shared_ptr<Tensor> &tensor,
   ASSERT_EQ(tensor->Dims()[0], static_cast<int64_t>(source_rows.size()));
 
   auto cpu_tensor = tensor->To(Device(Device::DeviceType::kCPU, 0));
-  auto matrix = cpu_tensor.EigenMatrix();
+  auto matrix = std::as_const(cpu_tensor).EigenMatrix();
   for (int64_t row = 0; row < static_cast<int64_t>(source_rows.size()); ++row) {
     for (int64_t col = 0; col < tensor->Dims()[1]; ++col) {
       EXPECT_FLOAT_EQ(matrix(row, col), RowValue(source_rows[row], col));

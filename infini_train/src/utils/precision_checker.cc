@@ -21,6 +21,7 @@
 #include "infini_train/include/device.h"
 #include "infini_train/include/nn/modules/module.h"
 #include "infini_train/include/nn/parallel/global.h"
+#include "infini_train/include/strided_copy.h"
 #include "infini_train/include/tensor.h"
 #include "infini_train/include/utils/global_module_hook_registry.h"
 #include "infini_train/include/utils/precision_check_config.h"
@@ -29,6 +30,7 @@
 namespace infini_train::utils {
 
 static std::unordered_map<const nn::Module *, std::string> g_module_name_map;
+static std::vector<std::unique_ptr<HookHandle>> g_precision_hook_handles;
 
 namespace {
 
@@ -184,13 +186,16 @@ std::string ComputeMD5(const void *data, size_t size) {
 std::ostream &GetLogStream() {
   thread_local std::ofstream tls_log_file;
   thread_local std::mutex tls_init_mutex;
-  thread_local bool tls_initialized = false;
+  thread_local std::string tls_output_path;
 
-  if (!tls_initialized) {
+  const auto &output_path = PrecisionCheckEnv::Instance().GetOutputPath();
+  if (tls_output_path != output_path) {
     std::lock_guard<std::mutex> lock(tls_init_mutex);
-    if (!tls_initialized) {
-      const auto &output_path = PrecisionCheckEnv::Instance().GetOutputPath();
-      int global_rank = nn::parallel::global::thread_global_rank;
+    if (tls_output_path != output_path) {
+      if (tls_log_file.is_open()) {
+        tls_log_file.close();
+      }
+      int global_rank = nn::parallel::global::GetThreadGlobalRank();
       std::string filename = output_path + "/precision_check_rank_" +
                              std::to_string(global_rank) + ".log";
       tls_log_file.open(filename, std::ios::out | std::ios::trunc);
@@ -202,7 +207,7 @@ std::ostream &GetLogStream() {
         std::cout << "[Rank " << global_rank
                   << "] Precision check output: " << filename << std::endl;
       }
-      tls_initialized = true;
+      tls_output_path = output_path;
     }
   }
 
@@ -320,7 +325,7 @@ void PrecisionChecker::CheckTensors(
     return;
   }
 
-  const int rank = nn::parallel::global::thread_global_rank;
+  const int rank = nn::parallel::global::GetThreadGlobalRank();
 
   for (size_t i = 0; i < tensors.size(); ++i) {
     if (!tensors[i]) {
@@ -329,11 +334,11 @@ void PrecisionChecker::CheckTensors(
 
     auto &tensor = tensors[i];
 
-    // Copy tensor to CPU if it's on GPU
+    // Materialize a dense, synchronized CPU snapshot in logical element order
+    // before reading raw bytes for MD5, statistics, or NPY export.
     std::shared_ptr<Tensor> cpu_tensor =
-        std::make_shared<Tensor>(tensor->To(Device()));
+        std::make_shared<Tensor>(layout::ContiguousHostSnapshot(*tensor));
 
-    const float *float_data = static_cast<const float *>(cpu_tensor->DataPtr());
     const size_t byte_size = cpu_tensor->SizeInBytes();
     const size_t num_elements = cpu_tensor->NumElements();
 
@@ -384,7 +389,17 @@ void PrecisionChecker::CheckTensors(
                  << "shape=" << FormatShape(cpu_tensor->Dims()) << " "
                  << "md5=" << md5 << std::endl;
     } else {
-      // Simple format (default)
+      // Simple format (default): convert non-FP32 snapshots to FP32 before
+      // computing float statistics or printing values.
+      std::shared_ptr<Tensor> float32_tensor = cpu_tensor;
+      if (num_elements > 0 && cpu_tensor->Dtype() != DataType::kFLOAT32) {
+        float32_tensor =
+            std::make_shared<Tensor>(cpu_tensor->To(DataType::kFLOAT32));
+      }
+      const float *float_data =
+          num_elements > 0
+              ? static_cast<const float *>(float32_tensor->DataPtr())
+              : nullptr;
       TensorStats stats = ComputeStats(float_data, num_elements);
 
       const bool has_error = (config.check_nan && stats.nan_count > 0) ||
@@ -427,32 +442,40 @@ const PrecisionChecker::Config &PrecisionChecker::DefaultConfig() {
 
 void PrecisionChecker::Init(const PrecisionCheckConfig &global_config,
                             const Config &config) {
+  for (auto &handle : g_precision_hook_handles) {
+    if (handle) {
+      handle->Remove();
+    }
+  }
+  g_precision_hook_handles.clear();
   if (global_config.level == PrecisionCheckLevel::kOff) {
     return;
   }
 
   // Register global module forward hook (checks outputs on every forward)
-  GlobalModuleHookRegistry::Instance().RegisterModuleForwardHook(
-      [config](nn::Module *module,
-               const std::vector<std::shared_ptr<Tensor>> &inputs,
-               const std::vector<std::shared_ptr<Tensor>> &outputs) {
-        auto it = g_module_name_map.find(module);
-        const std::string &name =
-            (it != g_module_name_map.end()) ? it->second : module->type();
-        CheckTensors("Forward Output", name, outputs, config);
-      });
+  g_precision_hook_handles.push_back(
+      GlobalModuleHookRegistry::Instance().RegisterModuleForwardHook(
+          [config](nn::Module *module,
+                   const std::vector<std::shared_ptr<Tensor>> &inputs,
+                   const std::vector<std::shared_ptr<Tensor>> &outputs) {
+            auto it = g_module_name_map.find(module);
+            const std::string &name =
+                (it != g_module_name_map.end()) ? it->second : module->type();
+            CheckTensors("Forward Output", name, outputs, config);
+          }));
 
   // Register global module full backward hook (checks gradients on every
   // backward)
-  GlobalModuleHookRegistry::Instance().RegisterModuleFullBackwardHook(
-      [config](nn::Module *module,
-               const std::vector<std::shared_ptr<Tensor>> &grad_outputs,
-               const std::vector<std::shared_ptr<Tensor>> &grad_inputs) {
-        auto it = g_module_name_map.find(module);
-        const std::string &name =
-            (it != g_module_name_map.end()) ? it->second : module->type();
-        CheckTensors("GradOutputs", name, grad_outputs, config);
-      });
+  g_precision_hook_handles.push_back(
+      GlobalModuleHookRegistry::Instance().RegisterModuleFullBackwardHook(
+          [config](nn::Module *module,
+                   const std::vector<std::shared_ptr<Tensor>> &grad_outputs,
+                   const std::vector<std::shared_ptr<Tensor>> &grad_inputs) {
+            auto it = g_module_name_map.find(module);
+            const std::string &name =
+                (it != g_module_name_map.end()) ? it->second : module->type();
+            CheckTensors("GradOutputs", name, grad_outputs, config);
+          }));
 }
 
 static inline bool ShouldSkipNameMap(std::string_view name) {

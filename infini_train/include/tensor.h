@@ -8,6 +8,7 @@
 #include <optional>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "Eigen/Dense"
@@ -17,6 +18,10 @@
 #include "infini_train/include/scalar.h"
 
 namespace infini_train {
+class AliasState;
+class Storage;
+class VersionCounter;
+
 namespace autograd {
 class Function;
 class AccumulateGrad;
@@ -61,17 +66,17 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
 
   Tensor(const std::vector<int64_t> &dims, DataType dtype, Device device,
          bool requires_grad = false);
-  Tensor(const std::vector<int64_t> &dims, DataType dtype)
-      : Tensor(dims, dtype, Device()) {}
+  Tensor(const std::vector<int64_t> &dims, DataType dtype);
 
+  // Legacy alias constructor: a contiguous sub-block of a *contiguous* source
+  // starting `offset` bytes after the source's first element.
   Tensor(const Tensor &tensor, size_t offset, const std::vector<int64_t> &dims);
 
   void SetData(const Tensor &tensor, size_t offset, bool preserve_data = false);
 
   Tensor(const float *data, const std::vector<int64_t> &dims, DataType dtype,
          Device device);
-  Tensor(const float *data, const std::vector<int64_t> &dims, DataType dtype)
-      : Tensor(data, dims, dtype, Device()) {}
+  Tensor(const float *data, const std::vector<int64_t> &dims, DataType dtype);
 
   Device GetDevice() const;
 
@@ -84,6 +89,35 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   size_t NumElements() const;
   DataType Dtype() const;
 
+  // ---- Layout & storage metadata (all sizes/strides/offsets in elements) ----
+  // Storage (Storage -> TensorBuffer) is decoupled from view geometry
+  // (dims_, strides_, offset_): many views may alias one Storage while sharing
+  // a TensorImpl-level VersionCounter and AliasState.
+  const std::shared_ptr<Storage> &GetStorage() const;
+  const std::vector<int64_t> &Strides() const;
+  int64_t StorageOffset() const;
+  size_t StorageNbytes() const;
+  // True when this tensor aliases storage it did not allocate itself.
+  bool IsView() const;
+  bool SharesStorage(const Tensor &other) const;
+  // Conservative byte-interval overlap test between two tensors.
+  bool MayOverlap(const Tensor &other) const;
+  uint64_t Version() const;
+  const std::shared_ptr<VersionCounter> &VersionCounterPtr() const;
+  void BumpVersion();
+  void MarkInAutogradGraph();
+  bool InAutogradGraph() const;
+  void MarkReadOnly();
+  bool IsReadOnly() const;
+  void CheckWritable(const char *op_name) const;
+
+  // Internal primitive (no autograd): returns a new tensor aliasing this
+  // tensor's storage with arbitrary geometry. Bounds are checked against the
+  // storage size; negative strides are rejected.
+  std::shared_ptr<Tensor> AsStridedInternal(const std::vector<int64_t> &dims,
+                                            const std::vector<int64_t> &strides,
+                                            int64_t storage_offset) const;
+
   void set_sequence_parallel(bool enabled);
   bool sequence_parallel() const;
 
@@ -91,11 +125,18 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
 
   void Fill(Scalar value);
 
+  // Mutable Eigen views enforce contiguity, CPU FP32 storage, writability, and
+  // version notification; use the const overloads for read-only access.
   Eigen::Map<
       Eigen::Matrix<float, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>>
   EigenMatrix();
+  Eigen::Map<const Eigen::Matrix<float, Eigen::Dynamic, Eigen::Dynamic,
+                                 Eigen::RowMajor>>
+  EigenMatrix() const;
   Eigen::Map<Eigen::Matrix<float, 1, Eigen::Dynamic, Eigen::RowMajor>>
   EigenVector();
+  Eigen::Map<const Eigen::Matrix<float, 1, Eigen::Dynamic, Eigen::RowMajor>>
+  EigenVector() const;
 
   // TODO(dcj): return shared_ptr<Tensor> instead of Tensor later
   Tensor To(Device device);
@@ -151,12 +192,22 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
 
   std::shared_ptr<Tensor> RepeatInterleave(int64_t repeat, int64_t dim);
 
+  // ---- Zero-copy view operations (PyTorch semantics) ----
+  // These APIs are available in both modes. Reshape materializes a copy
+  // when strides are incompatible. Legacy Slice/Transpose/Split copy, while
+  // View and Contiguous on contiguous inputs still alias via NoOp.
+  std::shared_ptr<Tensor> Narrow(int64_t dim, int64_t start, int64_t length);
+  std::shared_ptr<Tensor> Permute(const std::vector<int64_t> &dims);
+  std::shared_ptr<Tensor> Reshape(const std::vector<int64_t> &dims);
+  std::shared_ptr<Tensor> Expand(const std::vector<int64_t> &sizes);
+  std::vector<std::shared_ptr<Tensor>> Chunk(int64_t chunks, int64_t dim = 0);
+  std::vector<std::shared_ptr<Tensor>> SplitWithSizes(
+      const std::vector<int64_t> &split_sizes, int64_t dim = 0);
+  std::vector<std::shared_ptr<Tensor>> Unbind(int64_t dim = 0);
+
   std::shared_ptr<Tensor> View(const std::vector<int64_t> &dims);
   std::shared_ptr<Tensor> Contiguous();
-  // FIXME: Currently returns true unconditionally. Requires stride tracking in
-  // the Tensor class before this can be implemented correctly. The guard in
-  // elementwise.cu ensures non-contiguous tensors fall back to the broadcast
-  // path until this is resolved.
+  // Row-major contiguity computed from (dims_, strides_) with PyTorch rules.
   bool IsContiguous() const;
   std::shared_ptr<Tensor> Flatten(int64_t start = 0, int64_t end = -1);
   std::shared_ptr<Tensor> Squeeze(int64_t dim);
@@ -243,11 +294,26 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
                               std::optional<bool> sci_mode = std::nullopt);
 
  private:
-  std::shared_ptr<TensorBuffer> buffer_;
-  size_t offset_ = 0;
+  // Alias constructor used by AsStridedInternal.
+  Tensor(std::shared_ptr<Storage> storage,
+         std::shared_ptr<VersionCounter> version,
+         std::shared_ptr<AliasState> alias, DataType dtype,
+         const std::vector<int64_t> &dims, const std::vector<int64_t> &strides,
+         int64_t storage_offset);
+
+  void RefreshLayoutCache();
+  std::pair<size_t, size_t> ByteRange() const;
+
+  std::shared_ptr<Storage> storage_;
+  std::shared_ptr<VersionCounter> version_;
+  std::shared_ptr<AliasState> alias_;
+  size_t offset_ = 0;  // storage offset in bytes (== StorageOffset() * elem)
   std::vector<int64_t> dims_;
+  std::vector<int64_t> strides_;  // in elements
   size_t num_elements_ = 0;
   DataType dtype_;
+  bool is_contiguous_ = true;
+  bool is_view_ = false;
 
   // autograd related
  public:
@@ -299,9 +365,10 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   bool is_leaf_ = true;
   std::shared_ptr<autograd::Function> grad_fn_ = nullptr;
   int output_idx_ = 0;
-  // FIXME(dcj): This should be a weak_ptr. The autograd graph should hold
-  // a strong reference to the accumulator to manage its lifetime.
-  std::shared_ptr<autograd::AccumulateGrad> grad_accumulator_ = nullptr;
+  // Weak reference avoids a strong leaf <-> AccumulateGrad cycle when a graph
+  // is abandoned without running backward; live Function::next_functions_ edges
+  // keep the accumulator alive for the lifetime of the graph.
+  std::weak_ptr<autograd::AccumulateGrad> grad_accumulator_;
   std::shared_ptr<autograd::PreAccumulateGradHook> pre_accumulate_grad_hook_ =
       nullptr;
   std::shared_ptr<autograd::PostAccumulateGradHook> post_accumulate_grad_hook_ =

@@ -20,7 +20,9 @@
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
+#include "infini_train/include/strided_copy.h"
 #include "infini_train/include/tensor.h"
+#include "infini_train/include/tensor_layout.h"
 
 namespace infini_train::core {
 class Stream;
@@ -42,11 +44,47 @@ constexpr int kRandomSeed = 42;
 //   - add default generator management (per device)
 //   - refactor random ops to consume Generator
 static std::mt19937 gen(kRandomSeed);
+
+// Safe initializer write path: enforces FP32 dtype, graph
+// writability, and non-overlapping destination layout BEFORE mutating memory;
+// routes through layout::StridedCopy so strided views work and versions bump
+// once, with stream sync before host staging teardown.
+void WriteHostFloatBuffer(const std::shared_ptr<Tensor> &tensor,
+                          const std::vector<float> &buffer,
+                          const char *op_name) {
+  CHECK(tensor != nullptr);
+  CHECK_EQ(static_cast<int>(tensor->Dtype()),
+           static_cast<int>(DataType::kFLOAT32))
+      << op_name << ": currently supports FLOAT32 only";
+  tensor->CheckWritable(op_name);
+  CHECK(!layout::HasInternalOverlap(tensor->Dims(), tensor->Strides()))
+      << op_name
+      << ": unsupported operation: more than one element of the written-to "
+         "tensor refers to a single memory location";
+  if (tensor->NumElements() == 0) {
+    return;
+  }
+  Tensor host(buffer.data(), tensor->Dims(), DataType::kFLOAT32, Device());
+  layout::StridedCopy(*tensor, host);
+  if (tensor->GetDevice().type() != Device::DeviceType::kCPU) {
+    const Device dev = tensor->GetDevice();
+    core::DeviceGuard guard(dev);
+    auto *impl = core::GetDeviceGuardImpl(dev.type());
+    impl->SynchronizeStream(impl->GetStream(dev));
+  }
+}
 }  // namespace
 
 std::shared_ptr<Tensor> Normal(const std::shared_ptr<Tensor> &tensor,
                                float mean, float std,
                                std::optional<std::mt19937> generator) {
+  CHECK(tensor != nullptr);
+  CHECK_EQ(static_cast<int>(tensor->Dtype()),
+           static_cast<int>(DataType::kFLOAT32));
+  tensor->CheckWritable("Normal");
+  CHECK(!layout::HasInternalOverlap(tensor->Dims(), tensor->Strides()))
+      << "Normal: unsupported operation: more than one element of the "
+         "written-to tensor refers to a single memory location";
   const int64_t num_elements = tensor->NumElements();
   std::vector<float> buffer(num_elements);
 
@@ -68,15 +106,7 @@ std::shared_ptr<Tensor> Normal(const std::shared_ptr<Tensor> &tensor,
   });
 #endif
 
-  auto device = tensor->GetDevice();
-  core::DeviceGuard guard(device);
-  auto impl = core::GetDeviceGuardImpl(device.type());
-
-  impl->MemcpyAsync(
-      tensor->DataPtr(), buffer.data(), num_elements * sizeof(float),
-      device.type() == Device::DeviceType::kCPU ? core::MemcpyKind::kD2D
-                                                : core::MemcpyKind::kH2D,
-      impl->GetStream(device));
+  WriteHostFloatBuffer(tensor, buffer, "Normal");
   return tensor;
 }
 
@@ -157,6 +187,13 @@ std::shared_ptr<Tensor> KaimingUniform(const std::shared_ptr<Tensor> &tensor,
 std::shared_ptr<Tensor> Uniform(const std::shared_ptr<Tensor> &tensor, float a,
                                 float b,
                                 std::optional<std::mt19937> generator) {
+  CHECK(tensor != nullptr);
+  CHECK_EQ(static_cast<int>(tensor->Dtype()),
+           static_cast<int>(DataType::kFLOAT32));
+  tensor->CheckWritable("Uniform");
+  CHECK(!layout::HasInternalOverlap(tensor->Dims(), tensor->Strides()))
+      << "Uniform: unsupported operation: more than one element of the "
+         "written-to tensor refers to a single memory location";
   const int64_t num_elements = tensor->NumElements();
   std::vector<float> buffer(num_elements);
 
@@ -178,59 +215,37 @@ std::shared_ptr<Tensor> Uniform(const std::shared_ptr<Tensor> &tensor, float a,
   });
 #endif
 
-  auto device = tensor->GetDevice();
-
-  core::DeviceGuard guard(device);
-  auto impl = core::GetDeviceGuardImpl(device.type());
-
-  impl->MemcpyAsync(
-      tensor->DataPtr(), buffer.data(), num_elements * sizeof(float),
-      device.type() == Device::DeviceType::kCPU ? core::MemcpyKind::kD2D
-                                                : core::MemcpyKind::kH2D,
-      impl->GetStream(device));
-
+  WriteHostFloatBuffer(tensor, buffer, "Uniform");
   return tensor;
 }
 
 std::shared_ptr<Tensor> Ones(const std::shared_ptr<Tensor> &tensor) {
   // TODO(dcj): Support other data types later.
+  CHECK(tensor != nullptr);
   CHECK_EQ(static_cast<int>(tensor->Dtype()),
            static_cast<int>(DataType::kFLOAT32));
+  tensor->CheckWritable("Ones");
+  CHECK(!layout::HasInternalOverlap(tensor->Dims(), tensor->Strides()))
+      << "Ones: unsupported operation: more than one element of the written-to "
+         "tensor refers to a single memory location";
   const int64_t num_elements = tensor->NumElements();
   std::vector<float> buffer(num_elements, 1.0f);
-
-  auto device = tensor->GetDevice();
-  core::DeviceGuard guard(device);
-
-  auto impl = core::GetDeviceGuardImpl(device.type());
-
-  impl->MemcpyAsync(
-      tensor->DataPtr(), buffer.data(), num_elements * sizeof(float),
-      device.type() == Device::DeviceType::kCPU ? core::MemcpyKind::kD2D
-                                                : core::MemcpyKind::kH2D,
-      impl->GetStream(device));
-
+  WriteHostFloatBuffer(tensor, buffer, "Ones");
   return tensor;
 }
 
 std::shared_ptr<Tensor> Zeros(const std::shared_ptr<Tensor> &tensor) {
   // TODO(dcj): Support other data types later.
+  CHECK(tensor != nullptr);
   CHECK_EQ(static_cast<int>(tensor->Dtype()),
            static_cast<int>(DataType::kFLOAT32));
+  tensor->CheckWritable("Zeros");
+  CHECK(!layout::HasInternalOverlap(tensor->Dims(), tensor->Strides()))
+      << "Zeros: unsupported operation: more than one element of the "
+         "written-to tensor refers to a single memory location";
   const int64_t num_elements = tensor->NumElements();
   std::vector<float> buffer(num_elements, 0.0f);
-
-  auto device = tensor->GetDevice();
-  core::DeviceGuard guard(device);
-
-  auto impl = core::GetDeviceGuardImpl(device.type());
-
-  impl->MemcpyAsync(
-      tensor->DataPtr(), buffer.data(), num_elements * sizeof(float),
-      device.type() == Device::DeviceType::kCPU ? core::MemcpyKind::kD2D
-                                                : core::MemcpyKind::kH2D,
-      impl->GetStream(device));
-
+  WriteHostFloatBuffer(tensor, buffer, "Zeros");
   return tensor;
 }
 
@@ -240,6 +255,9 @@ std::shared_ptr<Tensor> Zeros(const std::shared_ptr<Tensor> &tensor) {
     std::iota(buffer.begin(), buffer.end(), static_cast<TYPE>(start)); \
     impl->MemcpyAsync(tensor->DataPtr(), buffer.data(),                \
                       num_elements * sizeof(TYPE), kind, stream);      \
+    if (!device.IsCPU()) {                                             \
+      impl->SynchronizeStream(stream);                                 \
+    }                                                                  \
     break;                                                             \
   }
 

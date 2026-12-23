@@ -25,6 +25,8 @@ namespace infini_train::nn::parallel::global {
 
 thread_local int thread_global_rank = 0;
 
+int GetThreadGlobalRank() { return thread_global_rank; }
+
 namespace {
 
 std::array<bool, kAxisCount> MakeAxisMask(std::initializer_list<Axis> axes) {
