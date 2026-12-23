@@ -447,6 +447,23 @@ Tensor::EigenVector() {
       reinterpret_cast<float *>(DataPtr()), 1, dims_[0]);
 }
 
+Tensor Tensor::ContiguousCopy() const {
+  if (IsContiguous()) {
+    return Tensor(*this, 0, dims_, strides_);
+  }
+  const auto device = GetDevice();
+  const auto device_type = device.type();
+  CHECK(Dispatcher::Instance().HasKernel({device_type, "Contiguous"}))
+      << "Backend " << device.ToString()
+      << " does not register a 'Contiguous' kernel; refusing silent "
+         "non-contiguous materialization (see ISS-001).";
+  core::DeviceGuard guard(device);
+  auto view = std::make_shared<Tensor>(*this, 0, dims_, strides_);
+  auto materialized = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+      {device_type, "Contiguous"}, view);
+  return *materialized;
+}
+
 Tensor Tensor::To(Device device) {
   const auto buffer_device = buffer_->GetDevice();
   if (device == buffer_device) {
@@ -461,9 +478,9 @@ Tensor Tensor::To(Device device) {
     return new_tensor;
   }
 
-  CHECK(IsContiguous())
-      << "Tensor::To(Device) cross-device transfer requires contiguous layout "
-         "before P5.2 materialization is enabled.";
+  // Materialize non-contiguous source on its home device before D2H/H2D so
+  // logical element order is preserved without requiring shared_from_this().
+  Tensor contig_src = ContiguousCopy();
 
   Tensor new_tensor(dims_, dtype_, device);
   if (num_elements_ > 0) {
@@ -471,19 +488,21 @@ Tensor Tensor::To(Device device) {
       // D2H
       core::DeviceGuard guard(buffer_device);
       auto impl = core::GetDeviceGuardImpl(buffer_device.type());
-      impl->MemcpyAsync(new_tensor.DataPtr(), DataPtr(), SizeInBytes(),
-                        core::MemcpyKind::kD2H, impl->GetStream(buffer_device));
+      impl->MemcpyAsync(new_tensor.DataPtr(), contig_src.DataPtr(),
+                        SizeInBytes(), core::MemcpyKind::kD2H,
+                        impl->GetStream(buffer_device));
 
     } else if (buffer_device.type() == Device::DeviceType::kCPU) {
       // H2D
       core::DeviceGuard guard(device);
       auto *impl = core::GetDeviceGuardImpl(device.type());
-      impl->MemcpyAsync(new_tensor.DataPtr(), DataPtr(), SizeInBytes(),
-                        core::MemcpyKind::kH2D, impl->GetStream(device));
+      impl->MemcpyAsync(new_tensor.DataPtr(), contig_src.DataPtr(),
+                        SizeInBytes(), core::MemcpyKind::kH2D,
+                        impl->GetStream(device));
     } else {
       // P2P
       //  1. D2H
-      Tensor cpu_tensor = To(Device());
+      Tensor cpu_tensor = contig_src.To(Device());
       //  2. H2D
       // FIXME: Use the destination device for the guard, runtime
       // implementation, and stream when cross-backend copies are supported.
@@ -519,15 +538,15 @@ Tensor Tensor::To(DataType dtype) {
     return new_tensor;
   }
 
-  CHECK(IsContiguous())
-      << "Tensor::To(DataType) currently requires a contiguous tensor.";
-
   auto device = GetDevice();
   core::DeviceGuard guard(device);
 
+  auto src_for_cast =
+      IsContiguous() ? std::make_shared<Tensor>(*this, 0, dims_, strides_)
+                     : std::make_shared<Tensor>(ContiguousCopy());
   auto kernel = Dispatcher::Instance().GetKernel({device.type(), "Cast"});
   auto new_tensor =
-      *kernel.Call<std::shared_ptr<Tensor>>(shared_from_this(), dtype);
+      *kernel.Call<std::shared_ptr<Tensor>>(src_for_cast, dtype);
 
   if (grad_) {
     new_tensor.grad_ = std::make_unique<Tensor>(grad_->To(dtype));
@@ -549,8 +568,8 @@ void Tensor::CopyFrom(const Tensor &src) {
   CHECK(!HasInternalOverlap())
       << "Tensor::CopyFrom cannot write into a tensor with internal memory "
          "overlap.";
-  CHECK(IsContiguous() && src.IsContiguous())
-      << "Tensor::CopyFrom currently requires contiguous tensors.";
+  CHECK(IsContiguous())
+      << "Tensor::CopyFrom currently requires a contiguous destination tensor.";
 
   if (num_elements_ == 0) {
     return;
@@ -560,29 +579,55 @@ void Tensor::CopyFrom(const Tensor &src) {
   const Device dst_dev = GetDevice();
   const Device src_dev = src.GetDevice();
 
+  // Materialize non-contiguous source, or stage through a temporary contiguous
+  // copy if src and dst alias overlapping byte ranges of the same Storage.
+  Tensor staged_src;
+  const Tensor *copy_src = &src;
+  if (!src.IsContiguous()) {
+    staged_src = src.ContiguousCopy();
+    copy_src = &staged_src;
+  } else if (SharesStorage(src)) {
+    const size_t dst_begin = offset_;
+    const size_t dst_end = offset_ + nbytes;
+    const size_t src_begin = src.offset_;
+    const size_t src_end = src.offset_ + nbytes;
+    if (dst_begin == src_begin) {
+      return;  // Exact self-copy is a no-op.
+    }
+    const bool ranges_overlap = (dst_begin < src_end) && (src_begin < dst_end);
+    if (ranges_overlap) {
+      staged_src = Tensor(dims_, dtype_, src_dev);
+      core::DeviceGuard guard(src_dev);
+      auto *impl = core::GetDeviceGuardImpl(src_dev.type());
+      impl->MemcpyAsync(staged_src.DataPtr(), src.DataPtr(), nbytes,
+                        core::MemcpyKind::kD2D, impl->GetStream(src_dev));
+      copy_src = &staged_src;
+    }
+  }
+
   if (dst_dev == src_dev) {
     core::DeviceGuard guard(dst_dev);
     auto *impl = core::GetDeviceGuardImpl(dst_dev.type());
-    impl->MemcpyAsync(DataPtr(), src.DataPtr(), nbytes, core::MemcpyKind::kD2D,
-                      impl->GetStream(dst_dev));
+    impl->MemcpyAsync(DataPtr(), copy_src->DataPtr(), nbytes,
+                      core::MemcpyKind::kD2D, impl->GetStream(dst_dev));
   } else if (dst_dev.type() == Device::DeviceType::kCPU) {
     // D2H
     core::DeviceGuard guard(src_dev);
     auto *impl = core::GetDeviceGuardImpl(src_dev.type());
-    impl->MemcpyAsync(DataPtr(), src.DataPtr(), nbytes, core::MemcpyKind::kD2H,
-                      impl->GetStream(src_dev));
+    impl->MemcpyAsync(DataPtr(), copy_src->DataPtr(), nbytes,
+                      core::MemcpyKind::kD2H, impl->GetStream(src_dev));
   } else if (src_dev.type() == Device::DeviceType::kCPU) {
     // H2D
     core::DeviceGuard guard(dst_dev);
     auto *impl = core::GetDeviceGuardImpl(dst_dev.type());
-    impl->MemcpyAsync(DataPtr(), src.DataPtr(), nbytes, core::MemcpyKind::kH2D,
-                      impl->GetStream(dst_dev));
+    impl->MemcpyAsync(DataPtr(), copy_src->DataPtr(), nbytes,
+                      core::MemcpyKind::kH2D, impl->GetStream(dst_dev));
   } else {
     // TODO(dcj): maybe support p2p api later
     // P2P
     //  1. D2H
     Tensor cpu_tensor(dims_, dtype_, Device());
-    cpu_tensor.CopyFrom(src);
+    cpu_tensor.CopyFrom(*copy_src);
     //  2. H2D
     core::DeviceGuard guard(dst_dev);
     auto *impl = core::GetDeviceGuardImpl(dst_dev.type());
@@ -779,7 +824,10 @@ std::shared_ptr<Tensor> Tensor::View(const std::vector<int64_t> &dims) {
 }
 
 std::shared_ptr<Tensor> Tensor::Contiguous() {
-  return std::make_shared<autograd::NoOp>(dims_)->Apply(
+  if (IsContiguous()) {
+    return shared_from_this();
+  }
+  return std::make_shared<autograd::Contiguous>()->Apply(
       {shared_from_this()})[0];
 }
 

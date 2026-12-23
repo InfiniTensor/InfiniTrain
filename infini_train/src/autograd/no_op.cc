@@ -34,4 +34,23 @@ std::vector<std::shared_ptr<Tensor>> NoOp::Backward(
       {device, "NoOpBackward"}, input_dims_, grad_output)};
 }
 
+std::vector<std::shared_ptr<Tensor>> Contiguous::Forward(
+    const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
+  CHECK_EQ(input_tensors.size(), 1);
+  const auto &input = input_tensors[0];
+  const auto device_type = input->GetDevice().type();
+  CHECK(Dispatcher::Instance().HasKernel({device_type, "Contiguous"}))
+      << "Backend " << input->GetDevice().ToString()
+      << " does not register a 'Contiguous' kernel; refusing silent "
+         "non-contiguous fallback (see ISS-001).";
+  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+      {device_type, "Contiguous"}, input)};
+}
+
+std::vector<std::shared_ptr<Tensor>> Contiguous::Backward(
+    const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
+  CHECK_EQ(grad_outputs.size(), 1);
+  return {grad_outputs[0]};
+}
+
 }  // namespace infini_train::autograd
