@@ -25,7 +25,12 @@ def load_model_config():
     return json.loads(MODEL_CONFIG_PATH.read_text(encoding="utf-8"))
 
 
-def make_model(name, *, nonzero_residual=False):
+def default_init(name):
+    return "training" if name == "mobilenetv2" else "torchvision"
+
+
+def make_model(name, *, nonzero_residual=False, init=None):
+    init = init or default_init(name)
     cfg = load_model_config()
     num_classes = cfg["num_classes"]
     if name == "resnet18":
@@ -44,15 +49,31 @@ def make_model(name, *, nonzero_residual=False):
         )
         model.maxpool = nn.Identity()
         model.fc = nn.Linear(model.fc.in_features, num_classes)
-        return model
-    mv2 = cfg["mobilenetv2"]
-    model = mobilenet_v2(
-        weights=None,
-        width_mult=mv2["width_mult"],
-        inverted_residual_setting=mv2["inverted_residual_setting"],
-    )
-    model.classifier[0] = nn.Identity()
-    model.classifier[1] = nn.Linear(mv2["last_channel"], num_classes)
+    else:
+        mv2 = cfg["mobilenetv2"]
+        model = mobilenet_v2(
+            weights=None,
+            width_mult=mv2["width_mult"],
+            inverted_residual_setting=mv2["inverted_residual_setting"],
+        )
+        model.classifier[0] = nn.Identity()
+        model.classifier[1] = nn.Linear(mv2["last_channel"], num_classes)
+        if init == "training":
+            nn.init.constant_(model.features[-1][1].weight, mv2["relu6_bn_scale"])
+            nn.init.constant_(model.features[-1][1].bias, mv2["head_bn_bias"])
+            for block in model.features[1:-1]:
+                # Expansion (when present) and depthwise Conv-BN-ReLU6.
+                for layer in block.conv[:-2]:
+                    bn = layer[1]
+                    nn.init.constant_(bn.weight, mv2["relu6_bn_scale"])
+                    nn.init.constant_(bn.bias, mv2["relu6_bn_bias"])
+                if block.use_res_connect:
+                    nn.init.constant_(block.conv[-1].weight, mv2["residual_bn_scale"])
+    if init == "training":
+        # Match the training example's fan-in uniform convolution weights.
+        for layer in model.modules():
+            if isinstance(layer, nn.Conv2d):
+                layer.reset_parameters()
     return model
 
 
@@ -216,13 +237,8 @@ def run(args):
     output = Path(args.output)
     output.mkdir(parents=True, exist_ok=True)
 
-    model = make_model(args.model, nonzero_residual=args.nonzero_residual)
-    if args.init == "training":
-        # torchvision overrides Conv2d's fan-in uniform initialization with
-        # fan-out normal, which particularly affects depthwise filters.
-        for layer in model.modules():
-            if isinstance(layer, nn.Conv2d):
-                layer.reset_parameters()
+    init = args.init or default_init(args.model)
+    model = make_model(args.model, nonzero_residual=args.nonzero_residual, init=init)
     model = model.to(device=device, dtype=torch.float32)
     model.train()
     write_state_dict(output / "initial_weights.bin", model.state_dict())
@@ -358,7 +374,7 @@ def run(args):
     gradient_relative = 1e-3 if is_cuda else 1e-4
     metrics = {
         "model": args.model,
-        "init": args.init,
+        "init": init,
         "nonzero_residual": args.nonzero_residual,
         "seed": args.seed,
         "device": args.device,
@@ -478,7 +494,9 @@ def main():
     parser.add_argument("--device", choices=("cpu", "cuda"), required=True)
     parser.add_argument("--output", required=True)
     parser.add_argument(
-        "--init", choices=("training", "torchvision"), default="torchvision"
+        "--init",
+        choices=("training", "torchvision"),
+        help="Defaults to training for MobileNetV2 and torchvision for ResNet-18",
     )
     parser.add_argument(
         "--nonzero-residual",

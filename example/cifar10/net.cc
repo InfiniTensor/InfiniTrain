@@ -9,6 +9,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -67,6 +68,10 @@ struct MobileNetV2Config {
   int64_t stem_out_channels = 32;
   int64_t stem_stride = 2;
   int64_t last_channel = 1280;
+  float relu6_bn_scale = 0.25f;
+  float relu6_bn_bias = 0.5f;
+  float residual_bn_scale = 0.01f;
+  float head_bn_bias = 0.25f;
   std::vector<MobileNetBlockConfig> inverted_residual_setting = {
       {1, 16, 1, 1}, {6, 24, 2, 2},  {6, 32, 3, 2},  {6, 64, 4, 2},
       {6, 96, 3, 1}, {6, 160, 3, 2}, {6, 320, 1, 1},
@@ -120,8 +125,8 @@ std::string_view ExtractSection(std::string_view text, std::string_view key,
   return {};
 }
 
-bool ParseIntField(std::string_view section, std::string_view key,
-                   int64_t *out) {
+template <typename T>
+bool ParseNumberField(std::string_view section, std::string_view key, T *out) {
   const std::string token = "\"" + std::string(key) + "\"";
   const size_t pos = section.find(token);
   if (pos == std::string_view::npos) {
@@ -137,11 +142,16 @@ bool ParseIntField(std::string_view section, std::string_view key,
     ++i;
   }
   char *end = nullptr;
-  const long long val = std::strtoll(section.data() + i, &end, 10);
+  T val;
+  if constexpr (std::is_floating_point<T>::value) {
+    val = std::strtof(section.data() + i, &end);
+  } else {
+    val = std::strtoll(section.data() + i, &end, 10);
+  }
   if (end == section.data() + i) {
     return false;
   }
-  *out = static_cast<int64_t>(val);
+  *out = val;
   return true;
 }
 
@@ -181,11 +191,12 @@ const SharedModelConfigs &GetSharedModelConfigs() {
 
     const auto rn = ExtractSection(json, "resnet18", '{', '}');
     if (!rn.empty()) {
-      ParseIntField(rn, "stem_in_channels", &cfg.resnet18.stem_in_channels);
-      ParseIntField(rn, "stem_out_channels", &cfg.resnet18.stem_out_channels);
-      ParseIntField(rn, "stem_kernel_size", &cfg.resnet18.stem_kernel_size);
-      ParseIntField(rn, "stem_stride", &cfg.resnet18.stem_stride);
-      ParseIntField(rn, "stem_padding", &cfg.resnet18.stem_padding);
+      ParseNumberField(rn, "stem_in_channels", &cfg.resnet18.stem_in_channels);
+      ParseNumberField(rn, "stem_out_channels",
+                       &cfg.resnet18.stem_out_channels);
+      ParseNumberField(rn, "stem_kernel_size", &cfg.resnet18.stem_kernel_size);
+      ParseNumberField(rn, "stem_stride", &cfg.resnet18.stem_stride);
+      ParseNumberField(rn, "stem_padding", &cfg.resnet18.stem_padding);
       ParseBoolField(rn, "zero_init_residual",
                      &cfg.resnet18.zero_init_residual);
       const auto stages_arr = ExtractSection(rn, "stages", '[', ']');
@@ -199,9 +210,9 @@ const SharedModelConfigs &GetSharedModelConfigs() {
           }
           const auto obj = stages_arr.substr(pos, end - pos + 1);
           ResNetStageConfig stage;
-          if (ParseIntField(obj, "out_channels", &stage.out_channels) &&
-              ParseIntField(obj, "blocks", &stage.blocks) &&
-              ParseIntField(obj, "stride", &stage.stride)) {
+          if (ParseNumberField(obj, "out_channels", &stage.out_channels) &&
+              ParseNumberField(obj, "blocks", &stage.blocks) &&
+              ParseNumberField(obj, "stride", &stage.stride)) {
             parsed_stages.push_back(stage);
           }
           pos = end + 1;
@@ -214,11 +225,17 @@ const SharedModelConfigs &GetSharedModelConfigs() {
 
     const auto mv2 = ExtractSection(json, "mobilenetv2", '{', '}');
     if (!mv2.empty()) {
-      ParseIntField(mv2, "stem_in_channels", &cfg.mobilenetv2.stem_in_channels);
-      ParseIntField(mv2, "stem_out_channels",
-                    &cfg.mobilenetv2.stem_out_channels);
-      ParseIntField(mv2, "stem_stride", &cfg.mobilenetv2.stem_stride);
-      ParseIntField(mv2, "last_channel", &cfg.mobilenetv2.last_channel);
+      ParseNumberField(mv2, "stem_in_channels",
+                       &cfg.mobilenetv2.stem_in_channels);
+      ParseNumberField(mv2, "stem_out_channels",
+                       &cfg.mobilenetv2.stem_out_channels);
+      ParseNumberField(mv2, "stem_stride", &cfg.mobilenetv2.stem_stride);
+      ParseNumberField(mv2, "last_channel", &cfg.mobilenetv2.last_channel);
+      ParseNumberField(mv2, "relu6_bn_scale", &cfg.mobilenetv2.relu6_bn_scale);
+      ParseNumberField(mv2, "relu6_bn_bias", &cfg.mobilenetv2.relu6_bn_bias);
+      ParseNumberField(mv2, "head_bn_bias", &cfg.mobilenetv2.head_bn_bias);
+      ParseNumberField(mv2, "residual_bn_scale",
+                       &cfg.mobilenetv2.residual_bn_scale);
       const auto setting =
           ExtractSection(mv2, "inverted_residual_setting", '[', ']');
       if (!setting.empty()) {
@@ -407,11 +424,15 @@ InvertedResidual::InvertedResidual(int64_t in_channels, int64_t out_channels,
                                    int64_t stride, int64_t expand_ratio) {
   const int64_t hidden = in_channels * expand_ratio;
   std::vector<std::shared_ptr<Module>> layers;
-  const auto conv_bn_relu6 = [](std::shared_ptr<Module> conv,
-                                int64_t channels) {
-    return std::make_shared<Sequential>(MakeSequentialLayers(
-        {std::move(conv), std::make_shared<BatchNorm2d>(channels),
-         std::make_shared<ReLU6>()}));
+  const auto &cfg = GetSharedModelConfigs().mobilenetv2;
+  const auto conv_bn_relu6 = [&cfg](std::shared_ptr<Module> conv,
+                                    int64_t channels) {
+    // Reduce sensitivity to rounding near the ReLU6 boundaries at startup.
+    auto bn = std::make_shared<BatchNorm2d>(channels);
+    bn->parameter(BatchNorm2d::kParamWeightName)->Fill(cfg.relu6_bn_scale);
+    bn->parameter(BatchNorm2d::kParamBiasName)->Fill(cfg.relu6_bn_bias);
+    return std::make_shared<Sequential>(
+        MakeSequentialLayers({std::move(conv), bn, std::make_shared<ReLU6>()}));
   };
   if (expand_ratio != 1) {
     layers.push_back(
@@ -422,11 +443,17 @@ InvertedResidual::InvertedResidual(int64_t in_channels, int64_t out_channels,
   layers.push_back(
       conv_bn_relu6(MakeConv(hidden, hidden, 3, stride, 1, hidden), hidden));
   layers.push_back(MakeConv(hidden, out_channels, 1, 1, 0, 1));
-  layers.push_back(std::make_shared<BatchNorm2d>(out_channels));
+  auto projection_bn = std::make_shared<BatchNorm2d>(out_channels);
+  use_residual_ = stride == 1 && in_channels == out_channels;
+  if (use_residual_) {
+    // Start near identity while retaining gradients through the branch.
+    projection_bn->parameter(BatchNorm2d::kParamWeightName)
+        ->Fill(cfg.residual_bn_scale);
+  }
+  layers.push_back(projection_bn);
 
   conv_ = std::make_shared<Sequential>(std::move(layers));
   modules_["conv"] = conv_;
-  use_residual_ = stride == 1 && in_channels == out_channels;
 }
 
 std::vector<std::shared_ptr<Tensor>> InvertedResidual::Forward(
@@ -460,10 +487,14 @@ MobileNetV2::MobileNetV2(int64_t num_classes)
       in_channels = block.out_channels;
     }
   }
+  // The final ReLU6 precedes global pooling. A smaller shift keeps it
+  // nonlinear even with just four spatial values per channel.
+  auto head_bn = std::make_shared<BatchNorm2d>(cfg.last_channel);
+  head_bn->parameter(BatchNorm2d::kParamWeightName)->Fill(cfg.relu6_bn_scale);
+  head_bn->parameter(BatchNorm2d::kParamBiasName)->Fill(cfg.head_bn_bias);
   features.push_back(std::make_shared<Sequential>(
       MakeSequentialLayers({MakeConv(in_channels, cfg.last_channel, 1, 1, 0, 1),
-                            std::make_shared<BatchNorm2d>(cfg.last_channel),
-                            std::make_shared<ReLU6>()})));
+                            head_bn, std::make_shared<ReLU6>()})));
 
   features_ = std::make_shared<Sequential>(std::move(features));
   avgpool_ = std::make_shared<AdaptiveAvgPool2d>(1);
