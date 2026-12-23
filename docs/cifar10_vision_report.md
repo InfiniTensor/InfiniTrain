@@ -73,7 +73,7 @@ CUDA 端实现时遇到了两个硬件相关问题：一是 RTX 5090 这类消�
 | `AdaptiveAvgPool2d` | 动态区间 $i_0=\lfloor o_i H/O_H\rfloor$、$i_1=\lceil(o_i+1)H/O_H\rceil$ 内均值；反向累加 $dy / \lvert W_{o_i,o_j} \rvert$ | 支持任意 `output_size`；CUDA 反向采用确定性 gather（`1x1` 直接除以 `H*W`），无 `atomicAdd` |
 | `Flatten` | 合并 `[start_dim, end_dim]`（默认 `1..-1`） | 委托 `Tensor::Flatten` 自动反传 |
 | `Add` / `Linear` / `CrossEntropyLoss` | 复用仓库已有算子 | 为 `elementwise.cu` 和 `linear.cu` 补了 `kFLOAT16` 分发以支持 FP16 训练 |
-| `SGD` | 按 `torch.optim.SGD` 顺序执行 weight decay、momentum（首步 `buf=g`）/ dampening / nesterov、参数更新 | CPU / CUDA 新增 `SgdAccumulateGrad`；`momentum != 0` 时持久化 `sgd.momentum_buffer.<name>` 与 `sgd.step` |
+| `SGD` | 每个参数首次收到梯度时用 `buf=g`，随后执行带 dampening 的动量更新，支持 weight decay 和 Nesterov | 动量和步数保存为 `sgd.momentum.<name>`、`sgd.t`。启用 dampening 时另存 `sgd.initialized.<name>` |
 | `DataLoader` | 修复 `Stack()` 保留 `{N, d0, d1, ...}` 多维形状；增加 `mt19937_64` per-epoch `shuffle` 与 `set_seed()` | `DistributedDataLoader` 增加 `drop_last=false` 与 `BatchIndices()`，默认 `drop_last=true` 保持兼容 |
 
 ## 1.3 网络结构、各层 Shape 与初始化
@@ -112,7 +112,7 @@ MobileNetV2（`width_mult = 1.0`）按 `torchvision.models.mobilenet_v2` 的 `in
 
 在 `infini_train/include/nn/modules/module.h` 和 `src/nn/modules/module.cc` 中加入了递归 `Module::train(bool)`、`eval()`、`is_training()` 以及 `RegisterBuffer()`。`buffers_` 会跟随 `StateDict()`、`LoadStateDict()`、`BuildShardedStateDict()` 和 `To(device)`，但不进入 `Parameters()`，保证优化器不会更新或衰减 BN 统计量。同时修正了 `Sequential::Forward()` 里用 `const_cast` 原地改动调用方 `input_tensors` 的问题。
 
-对于 `num_batches_tracked`，如果在每个训练步直接更新 GPU 上的标量 buffer 会多一次小 kernel 或同步。`BatchNorm2d` 改为在 host 侧维护增量计数 `pending_batches_tracked_`，训练前向只做 host 自增；等到调用 `StateDict()` 或 `BuildShardedStateDict()` 时再把设备端当前值读回、加上增量后写回并清零。用增量而不是绝对值，能避免从 Checkpoint 恢复后继续训练时把原计数覆盖归零的问题。
+`BatchNorm2d` 在训练前向时先在主机累计批次数。读取 `num_batches_tracked`、枚举 buffers 或导出状态字典时，才把增量加到原有计数上并清零，减少逐步同步。切换浮点精度时，计数器保留 INT64 类型。
 
 每轮保存模型参数、BN buffers、SGD 动量和步数、学习率调度器、已消费样本数及各 rank 的增强随机数状态。打乱顺序使用 `seed + epoch`，恢复时需沿用原来的批量、步数限制和训练计划。当前实现按实际批量累计样本数，FP16 另存 `grad_scaler.dat`，包含缩放因子、增长与回退参数、增长计数及跳步数。旧版缺少该文件时按启动参数重新初始化并提示。第 3.3 节的端到端续训验证覆盖双卡 FP32 和 FP16。
 
@@ -149,12 +149,12 @@ FP16 动态损失缩放封装在 `infini_train/include/grad_scaler.h` 和 `src/g
 | 组件 | PyTorch 参考 | InfiniTrain 实现 | 对齐情况 |
 |---|---|---|---|
 | `Conv2d` | 标准 / 分组 / Depthwise / `1x1`，支持标量或二元组 `k/s/p` | `nn::Conv2d` 按名称对应参数，`bias` 位于 `groups` 前 | 一致（`dilation=1`） |
-| `BatchNorm2d` | 训练态有偏归一化 + 无偏 `running_var`；eval 用 running stats；维护 `num_batches_tracked` | `nn::BatchNorm2d` + FP32 内循环与块级 FP64 归约（CUDA）/ 两遍 FP64（CPU）+ 延迟增量回写 | 一致 |
+| `BatchNorm2d` | 训练用有偏方差归一化，以无偏方差更新 `running_var` | 使用批次统计量时每通道至少需两个值。使用已保存统计量评估时允许单值 | 一致 |
 | `ReLU` / `ReLU6` | 激活与端点零梯度 | `nn::ReLU` / `nn::ReLU6` | 一致 |
 | `MaxPool2d` | `stride` 默认等于 `kernel_size`，保存 argmax 反传 | `nn::MaxPool2d` 同默认规则 | 基本一致（无 `ceil_mode`） |
 | `AdaptiveAvgPool2d` | 动态区间 `floor(i*H/OH)..ceil((i+1)*H/OH)` 均值 | `nn::AdaptiveAvgPool2d` 同公式 | 一致 |
 | `Flatten` | 合并 `[start_dim, end_dim]` | 委托 `Tensor::Flatten` | 一致 |
-| `SGD` | 先 weight decay 后 momentum（首步克隆）/ dampening / nesterov | `optimizers::SGD` 同公式与状态字典 | 一致 |
+| `SGD` | 首次收到梯度时直接初始化该参数的动量 | 按参数记录首次更新，兼容只保存总步数的旧断点 | 一致 |
 | `Module` 状态 | 递归 `train()`/`eval()`，buffer 与 parameter 分离 | 递归切换子模块和当前模块 | 一致 |
 | 混合精度 | `torch.amp.autocast` + `torch.amp.GradScaler` | `AutocastGuard` + `infini_train::GradScaler`（含 DDP 溢出同步） | 核心语义一致 |
 
@@ -210,14 +210,14 @@ MobileNetV2 早期采用 `--init torchvision`，8 组中有 7 组超限。为定
 
 ## 3.1 单元测试、基线回归与代码检查
 
-新增了 `tests/vision/test_vision_ops.cc`（19 项参数化用例）和 `tests/dataloader/test_dataloader.cc`（无重叠全量分片用例）。`VisionOpsTest` 覆盖卷积与池化（标准、分组、多样本、Depthwise `3x3` + Pointwise `1x1`、CUDA/CPU 跨形状校验、`MaxPool2d`、`AdaptiveAvgPool2d`）、BatchNorm 与模块状态（train/eval 切换、`num_batches_tracked` 跨 load 持久化、大批量多块/单块双路径、`ReLU`/`ReLU6` 边界、`Sequential` 输入保护、buffer 与 parameter 分离），以及优化器和混合精度（`SGD` 全选项、`GradScaler` 溢出恢复、`Autocast` BF16/FP16 前反向）。
+`tests/vision/test_vision_ops.cc` 包括 19 项参数化测试和 1 项 BatchNorm 边界测试，覆盖卷积、池化、激活函数、训练与评估切换、计数器读写、混合精度和 SGD。另在 `tests/checkpoint/test_trainer_state.cc` 验证了参数在断点恢复后才首次收到梯度的情况，在 `tests/dataloader/test_dataloader.cc` 检查了多卡分片。
 
-CPU-only 回归和静态分析在 Ubuntu 24.04 arm64 上运行。MobileNetV2 的新版数值对照和单卡 FP32 训练在单卡 RTX 5090 服务器上复验。双卡断点、CUDA 回归和性能基准采用前期双卡服务器的结果。静态分析使用 CPU-only 编译数据库，CUDA 内核另经 nvcc 编译和设备测试。
+CPU-only 测试和静态分析在 Ubuntu 24.04 arm64 上运行。单卡 RTX 5090 复验了视觉测试、SGD 断点恢复、两个模型的数值对照和 MobileNetV2 的 FP32 训练。双卡断点、完整 CUDA 回归和性能基准沿用前期双卡实验。
 
 | 检查项 | 执行方式 | 结果 | 备注 |
 |---|---|---|---|
-| `VisionOpsTest` | `ctest -R "VisionOpsTest\|test_vision_ops_cuda"` | CPU 16 pass / 3 auto-skip；CUDA 19/19 pass | 跳过项为 CUDA 专项交叉测试 |
-| CPU-only `ctest` | `ctest -L cpu -j 3` | 309 通过，21 跳过，0 失败 | 共 330 项 |
+| 视觉测试 | `test_vision_ops_cpu`、`test_vision_ops_cuda` | CPU 17 通过、3 跳过，CUDA 构建 20/20 通过 | 跳过项依赖 CUDA |
+| CPU-only `ctest` | `ctest -L cpu -j 3` | 311 通过，21 跳过，0 失败 | 共 332 项 |
 | CUDA `ctest`（2× RTX 5090） | `OMP_NUM_THREADS=4 ctest -L cuda` | 26 / 26 pass | 含视觉、Transformer 与多卡上下文并行测试 |
 | 基线目标编译 | CPU-only / CUDA / `PROFILE_MODE=ON` | 全部通过 | `gpt2`、`llama3`、`mnist`、`cifar10`、`cifar10_precision_check`、`infini_run` |
 | 代码格式 | `clang-format-16` + `Black` | 0 违规 | 356 个 C/C++/CUDA 文件 + 12 个 Python 文件 |
@@ -226,7 +226,7 @@ CPU-only 回归和静态分析在 Ubuntu 24.04 arm64 上运行。MobileNetV2 的
 
 ## 3.2 PyTorch 数值对齐结果
 
-对比条件：PyTorch `2.6.0a0`（FP32，CUDA 下关闭 TF32），初始权重由 PyTorch 导出并由 InfiniTrain 无转换加载，相同输入和标签下用 `SGD(lr=0.01, momentum=0.9, weight_decay=5e-4)` 跑 3 步，并单独核对 `eval()` 前向输出。
+对比条件：PyTorch `2.6.0a0`（FP32，CUDA 下关闭 TF32，CPU 对照关闭 NNPACK），初始权重由 PyTorch 导出并由 InfiniTrain 无转换加载，相同输入和标签下用 `SGD(lr=0.01, momentum=0.9, weight_decay=5e-4)` 跑 3 步，并单独核对 `eval()` 前向输出。
 
 ### 3.2.1 共享配置下的 16 组独立对照
 
@@ -239,46 +239,56 @@ CPU-only 回归和静态分析在 Ubuntu 24.04 arm64 上运行。MobileNetV2 的
 | resnet18-cpu-b8-r32 | `8.20e-08` | 3.28e-07 / 5.41e-07 | `2.38e-07` | `3.90e-07` | `1.49e-08` | `1.19e-07` | `1.13e-07` | 达标 |
 | resnet18-cuda-b8-r32 | `3.73e-08` | 1.64e-07 / 2.77e-07 | `0.00e+00` | `4.30e-07` | `1.19e-07` | `1.19e-07` | `1.13e-07` | 达标 |
 | resnet18-cpu-b128-r32 | `8.94e-08` | 4.77e-07 / 5.24e-07 | `4.77e-07` | `4.97e-07` | `1.49e-08` | `5.96e-08` | `2.06e-07` | 达标 |
-| resnet18-cuda-b128-r32 | `1.12e-07` | 3.87e-07 / 4.68e-07 | `0.00e+00` | `3.34e-07` | `1.49e-08` | `1.19e-07` | `1.04e-07` | 达标 |
+| resnet18-cuda-b128-r32 | `1.12e-07` | 3.87e-07 / 4.68e-07 | `0.00e+00` | `3.33e-07` | `1.49e-08` | `1.19e-07` | `1.04e-07` | 达标 |
 | resnet18-cpu-b8-r64 | `5.96e-08` | 3.13e-07 / 5.44e-07 | `2.38e-07` | `2.55e-07` | `1.49e-08` | `5.96e-08` | `2.11e-07` | 达标 |
-| resnet18-cuda-b8-r64 | `3.73e-08` | 1.19e-07 / 2.65e-07 | `0.00e+00` | `2.39e-07` | `1.49e-08` | `5.96e-08` | `1.06e-07` | 达标 |
+| resnet18-cuda-b8-r64 | `3.73e-08` | 1.19e-07 / 2.65e-07 | `0.00e+00` | `2.38e-07` | `1.49e-08` | `5.96e-08` | `0.00e+00` | 达标 |
 | mobilenetv2-cpu-b1-r64 | `1.34e-07` | 2.38e-07 / 7.38e-07 | `2.38e-07` | `2.28e-05` | `1.19e-07` | `1.01e-06` | `1.12e-07` | 达标 |
 | mobilenetv2-cuda-b1-r64 | `5.96e-08` | 1.79e-07 / 7.78e-07 | `2.38e-07` | `2.69e-05` | `1.19e-07` | `1.07e-06` | `1.56e-06` | 达标 |
 | mobilenetv2-cpu-b8-r32 | `1.27e-07` | 1.21e-06 / 2.51e-06 | `2.38e-07` | `5.69e-06` | `5.96e-08` | `5.36e-07` | `1.68e-07` | 达标 |
-| mobilenetv2-cuda-b8-r32 | `5.96e-08` | 1.61e-06 / 2.92e-06 | `2.38e-07` | `5.90e-06` | `5.96e-08` | `5.96e-07` | `1.30e-07` | 达标 |
+| mobilenetv2-cuda-b8-r32 | `5.96e-08` | 1.61e-06 / 2.92e-06 | `2.38e-07` | `5.90e-06` | `5.96e-08` | `5.96e-07` | `1.68e-07` | 达标 |
 | mobilenetv2-cpu-b128-r32 | `1.40e-07` | 1.22e-06 / 1.86e-06 | `2.38e-07` | `3.60e-06` | `5.96e-08` | `5.96e-08` | `1.03e-07` | 达标 |
 | mobilenetv2-cuda-b128-r32 | `1.34e-07` | 1.88e-06 / 2.07e-06 | `0.00e+00` | `3.67e-06` | `5.96e-08` | `1.19e-07` | `0.00e+00` | 达标 |
 | mobilenetv2-cpu-b8-r64 | `1.49e-07` | 3.58e-07 / 8.51e-07 | `0.00e+00` | `1.44e-06` | `2.98e-08` | `1.19e-07` | `1.10e-07` | 达标 |
 | mobilenetv2-cuda-b8-r64 | `8.94e-08` | 5.33e-07 / 1.07e-06 | `0.00e+00` | `1.56e-06` | `2.98e-08` | `1.19e-07` | `1.10e-07` | 达标 |
 
-MobileNetV2 在输入边长 32、批量 1 时，深层特征图为 `1×1`，PyTorch 训练态 BN 每通道只有一个值，因此批量 1 使用边长 64。
+批量 1、输入 32×32 时，MobileNetV2 深层特征图缩至 1×1，训练态 BN 每通道只有一个值。脚本对单样本默认使用 64×64。CIFAR-10 训练时，每卡每批至少需要两个样本，包括尾批。
 
 ### 3.2.2 基准配置误差分布（批量 128，32×32）
 
 | 配置与对比项 | 元素数 | `max_abs` | `mean_abs` | `p50_abs` | `p90_abs` | `p99_abs` | `relative_l2` |
 |---|---:|---|---|---|---|---|---|
+| resnet18 cpu / eval_logits | 1,280 | 8.941e-08 | 1.577e-08 | 1.490e-08 | 3.353e-08 | 5.960e-08 | 3.535e-07 |
 | resnet18 cpu / logits | 1,280 | 4.768e-07 | 8.572e-08 | 6.706e-08 | 1.788e-07 | 2.980e-07 | 5.241e-07 |
+| resnet18 cpu / 3-step loss | 3 | 4.768e-07 | 2.384e-07 | 2.384e-07 | 4.292e-07 | 4.721e-07 | 1.336e-07 |
 | resnet18 cpu / gradients | 11,173,962 | 5.262e-08 | 6.809e-12 | 0.000e+00 | 0.000e+00 | 1.455e-10 | 4.969e-07 |
 | resnet18 cpu / opt_step | 11,173,962 | 1.490e-08 | 7.307e-14 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 6.225e-10 |
 | resnet18 cpu / bn_stats | 9,620 | 5.960e-08 | 2.153e-09 | 0.000e+00 | 3.725e-09 | 5.960e-08 | 1.372e-08 |
+| resnet18 cuda / eval_logits | 1,280 | 1.118e-07 | 1.794e-08 | 1.490e-08 | 3.912e-08 | 5.960e-08 | 3.967e-07 |
 | resnet18 cuda / logits | 1,280 | 3.874e-07 | 7.662e-08 | 5.960e-08 | 1.639e-07 | 2.682e-07 | 4.677e-07 |
-| resnet18 cuda / gradients | 11,173,962 | 2.724e-08 | 5.952e-12 | 0.000e+00 | 0.000e+00 | 1.310e-10 | 3.338e-07 |
-| resnet18 cuda / opt_step | 11,173,962 | 1.490e-08 | 6.054e-14 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 5.129e-10 |
+| resnet18 cuda / 3-step loss | 3 | 2.384e-07 | 1.589e-07 | 2.384e-07 | 2.384e-07 | 2.384e-07 | 8.452e-08 |
+| resnet18 cuda / gradients | 11,173,962 | 2.724e-08 | 5.939e-12 | 0.000e+00 | 0.000e+00 | 1.310e-10 | 3.333e-07 |
+| resnet18 cuda / opt_step | 11,173,962 | 1.490e-08 | 5.632e-14 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 4.823e-10 |
 | resnet18 cuda / bn_stats | 9,620 | 1.192e-07 | 5.971e-09 | 0.000e+00 | 1.490e-08 | 5.960e-08 | 2.246e-08 |
+| mobilenetv2 cpu / eval_logits | 1,280 | 1.397e-07 | 5.160e-08 | 5.402e-08 | 9.686e-08 | 1.192e-07 | 4.150e-07 |
 | mobilenetv2 cpu / logits | 1,280 | 1.222e-06 | 3.004e-07 | 2.533e-07 | 6.035e-07 | 9.835e-07 | 1.862e-06 |
+| mobilenetv2 cpu / 3-step loss | 3 | 2.384e-07 | 7.947e-08 | 0.000e+00 | 1.907e-07 | 2.337e-07 | 6.035e-08 |
 | mobilenetv2 cpu / gradients | 2,236,682 | 9.878e-07 | 1.221e-09 | 1.164e-10 | 3.114e-09 | 1.071e-08 | 3.598e-06 |
 | mobilenetv2 cpu / opt_step | 2,236,682 | 5.960e-08 | 1.219e-11 | 0.000e+00 | 0.000e+00 | 1.164e-10 | 2.945e-09 |
 | mobilenetv2 cpu / bn_stats | 34,164 | 5.960e-08 | 3.520e-09 | 0.000e+00 | 7.940e-09 | 5.960e-08 | 1.748e-08 |
+| mobilenetv2 cuda / eval_logits | 1,280 | 1.341e-07 | 4.639e-08 | 4.470e-08 | 8.801e-08 | 1.129e-07 | 3.590e-07 |
 | mobilenetv2 cuda / logits | 1,280 | 1.878e-06 | 3.314e-07 | 2.831e-07 | 6.855e-07 | 1.128e-06 | 2.066e-06 |
-| mobilenetv2 cuda / gradients | 2,236,682 | 9.878e-07 | 1.277e-09 | 1.164e-10 | 3.260e-09 | 1.118e-08 | 3.666e-06 |
-| mobilenetv2 cuda / opt_step | 2,236,682 | 5.960e-08 | 1.271e-11 | 0.000e+00 | 0.000e+00 | 1.164e-10 | 2.822e-09 |
+| mobilenetv2 cuda / 3-step loss | 3 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 | 0.000e+00 |
+| mobilenetv2 cuda / gradients | 2,236,682 | 9.878e-07 | 1.276e-09 | 1.164e-10 | 3.260e-09 | 1.118e-08 | 3.666e-06 |
+| mobilenetv2 cuda / opt_step | 2,236,682 | 5.960e-08 | 1.271e-11 | 0.000e+00 | 0.000e+00 | 1.164e-10 | 2.824e-09 |
 | mobilenetv2 cuda / bn_stats | 34,164 | 1.192e-07 | 3.532e-09 | 0.000e+00 | 7.812e-09 | 5.960e-08 | 1.742e-08 |
 
-MobileNetV2 在 CUDA 批量 128 下的梯度相对误差为 3.67e-6，更新后最大参数误差为 5.96e-8。另用 `seed=1,2,3,42` 复验。合计 40 组中，CPU 和 CUDA 最大梯度相对误差分别为 2.28e-5 和 2.06e-4，均低于各自阈值 1e-4 和 1e-3。附加实验见 `parity/seeds/`，旧初始化见 `parity/torchvision/`。
+首步 Loss 为标量，其绝对误差的均值和各分位数均等于第 3.2.1 节 的最大值。MobileNetV2 在 CUDA 批量 128 下的梯度相对误差为 3.67e-6，更新后最大参数误差为 5.96e-8。另用 `seed=1,2,3,42` 复验。合计 40 组中，CPU 和 CUDA 最大梯度相对误差分别为 2.28e-5 和 2.06e-4，均低于各自阈值 1e-4 和 1e-3。附加实验见 `parity/seeds/`，旧初始化见 `parity/torchvision/`。
+
+在 Apple M3 上另测了 6 个种子（0、1、2、3、42、2026）。PyTorch 2.6.0 关闭 NNPACK 后，24 组 MobileNetV2 对照的最大梯度相对误差为 4.65e-5。恢复默认后端，`seed=1`、批量 128、32×32 的误差由 2.30e-6 升至 1.03223e-4，超过 CPU 阈值。该组有 1 个 ReLU6 掩码差异，统一掩码后的诊断值为 3.32e-6。记录见 `parity/mac/`。
 
 ## 3.3 Checkpoint 断点续训与双卡 DDP 校验
 
-连续训练 4 轮，与加载 `epoch_002` 后继续两轮的结果进行比较。单卡为前期 FP32 记录，双卡为本次复验。双卡另用单卡加载同一检查点评估，结果与保存时一致。
+连续训练 4 轮，与加载 `epoch_002` 后继续两轮的结果进行比较。下表沿用前期单卡和双卡记录。双卡保存的断点也在单卡上加载评估，结果与保存时一致。
 
 | 验证配置 | `--eval_only`（加载 `epoch_002`）vs 连续 epoch 1 | 续训 epoch 2 / 3 精度 | `model.ckpt`（含 BN） | `optimizer.ckpt` | 调度器 / RNG / `trainer_state` |
 |---|---|---|---|---|---|
@@ -339,13 +349,13 @@ xychart-beta
 
 | 配置（`global_bs=128`, 20 Epoch） | 精度 | Ep0 / Ep9 / Ep19 Test Acc | 末轮 Train / Test Loss | 总耗时（均值吞吐） | 每卡峰值显存 (Alloc / Res) | 备注 |
 |---|---|---|---:|---:|---:|---|
-| ResNet-18 1-GPU (`bs=128`) | FP32 | 45.64% / 84.39% / 92.38% | 0.0671 / 0.2420 | 165.16 s (6,055 sps) | 1,013 / 1,632 MB | 本次复验 |
+| ResNet-18 1-GPU (`bs=128`) | FP32 | 45.64% / 84.39% / 92.38% | 0.0671 / 0.2420 | 165.16 s (6,055 sps) | 1,013 / 1,632 MB | 前期单卡 |
 | ResNet-18 1-GPU (`bs=128`) | BF16 | 42.96% / 84.70% / 92.61% | 0.0515 / 0.2447 | 71.5 s (13,990 sps) | 572 / 992 MB | 显存 -43.5% |
 | ResNet-18 1-GPU (`bs=128`) | FP16 | 46.33% / 85.46% / 92.40% | 0.0659 / 0.2476 | 77.6 s (12,885 sps) | 572 / 960 MB | `scale=524,288`，0 溢出 |
 | ResNet-18 2-GPU DDP (`bs=64`) | FP32 | 49.68% / 84.73% / 92.41% | 0.0802 / 0.2420 | 124.2 s (8,050 sps) | 579 / 864 MB | 前期双卡 |
 | ResNet-18 2-GPU DDP (`bs=64`) | BF16 | 46.79% / 83.89% / 92.18% | 0.0761 / 0.2491 | 51.2 s (19,512 sps) | 380 / 544 MB | 显存 -34.4% |
 | ResNet-18 2-GPU DDP (`bs=64`) | FP16 | 49.52% / 82.11% / 92.27% | 0.0719 / 0.2576 | 55.0 s (18,195 sps) | 380 / 544 MB | `scale=524,288`，0 溢出 |
-| MobileNetV2 1-GPU (`bs=128`) | FP32 | 39.77% / 65.48% / 77.07% | 0.6524 / 0.6593 | 43.58 s (22,946 sps) | 214 / 256 MB | 新初始化 |
+| MobileNetV2 1-GPU (`bs=128`) | FP32 | 39.77% / 65.48% / 77.07% | 0.6524 / 0.6593 | 41.96 s (23,832 sps) | 214 / 224 MB | 新初始化 |
 | MobileNetV2 1-GPU (`bs=128`) | BF16 | 25.67% / 55.87% / 79.50% | 0.6083 / 0.5969 | 41.8 s (23,941 sps) | 122 / 160 MB | 前期单卡 |
 | MobileNetV2 1-GPU (`bs=128`) | FP16 | 28.57% / 61.37% / 78.70% | 0.6508 / 0.6155 | 45.3 s (22,056 sps) | 122 / 160 MB | 早期 8 次溢出自动恢复，`scale=2,048` |
 | MobileNetV2 2-GPU DDP (`bs=64`) | FP32 | 25.86% / 60.15% / 76.35% | 0.7660 / 0.6818 | 46.1 s (21,668 sps) | 124 / 128 MB | 前期双卡 |
@@ -486,7 +496,7 @@ python3 scripts/precision_check/cifar10_model_parity.py \
   --executable build/cifar10_precision_check --model resnet18 --device cuda \
   --batch-size 128 --height 32 --width 32 --steps 3 --output example/cifar10/weights/resnet18-cuda-b128
 
-# MobileNetV2 使用 --model mobilenetv2 --init training 和独立输出目录。
+# MobileNetV2 单样本默认 64×64。CPU 复查默认后端用 --allow-nnpack。
 # --init torchvision 可复现第 2.3 节旧配置，追加 --dump-features 可记录掩码。
 python3 scripts/precision_check/cifar10_ddp_verify.py \
   --build-dir build --dataset data/cifar10/cifar-10-batches-bin --output-dir build/ddp_verify
