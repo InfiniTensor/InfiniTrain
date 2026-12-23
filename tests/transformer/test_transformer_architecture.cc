@@ -11,8 +11,11 @@
 
 #include "gtest/gtest.h"
 
+#include "infini_train/include/autocast.h"
+#include "infini_train/include/autograd/function.h"
 #include "infini_train/include/autograd/topk.h"
 #include "infini_train/include/datatype.h"
+#include "infini_train/include/device.h"
 #include "infini_train/include/nn/modules/module.h"
 #include "infini_train/include/nn/modules/normalization.h"
 #include "infini_train/include/nn/modules/sparse.h"
@@ -31,7 +34,10 @@
 using namespace infini_train;
 namespace nn = infini_train::nn;
 
-class TransformerModuleTest : public infini_train::test::InfiniTrainTest {};
+class TransformerModuleTest : public infini_train::test::InfiniTrainTest {
+ protected:
+  void CheckGroupedQueryAttention(DataType dtype);
+};
 
 TEST(TransformerConfigTest, MLPDefaultsFFNHiddenSizeToFourTimesHiddenSize) {
   nn::TransformerConfig config;
@@ -160,6 +166,109 @@ TEST_P(TransformerModuleTest, StandardAttention) {
                                         DataType::kFLOAT32, GetDevice());
   auto output = (*attn)({input});
   EXPECT_EQ(output[0]->Dims(), input->Dims());
+}
+
+void TransformerModuleTest::CheckGroupedQueryAttention(DataType dtype) {
+  nn::TransformerConfig config;
+  config.block_size = 3;
+  config.n_embd = 4;
+  config.n_head = 2;
+  config.n_kv_head = 1;
+  config.position_embedding_type = nn::PositionEmbeddingType::kRoPE;
+  config.rotary_interleaved = true;
+  config.add_bias_linear = false;
+  nn::CausalSelfAttention attention(config);
+  attention.To(GetDevice());
+  auto state = attention.StateDict();
+  std::vector<float> qkv_weights(32);
+  for (int i = 0; i < 32; ++i) {
+    qkv_weights[i] = ((3 * i + 2) % 11 - 5) / 8.0f;
+  }
+  const float identity[]{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+  state.at("c_attn.weight")
+      ->CopyFrom(
+          Tensor(qkv_weights.data(), {8, 4}, DataType::kFLOAT32, GetDevice()));
+  state.at("c_proj.weight")
+      ->CopyFrom(Tensor(identity, {4, 4}, DataType::kFLOAT32, GetDevice()));
+  const auto tensor = [&](const float *values,
+                          const std::vector<int64_t> &dims) {
+    return std::make_shared<Tensor>(values, dims, DataType::kFLOAT32,
+                                    GetDevice());
+  };
+  const float x_values[]{1, -2, 3, 0, 2, 0, -1, 1, -1, 3, 0, 2};
+  const float rotary_pairs[]{1, 0, 0, 1, -1, 0};
+  const float causal_mask[]{0, 1, 1, 0, 0, 1, 0, 0, 0};
+  auto x = tensor(x_values, {1, 3, 4})->RequiresGrad();
+
+  // Matmul saves its RHS for dQ. Check the actual model passed the K view.
+  int saved_key_views = 0;
+  autograd::FunctionCtx::SavedTensorHooksGuard hooks(
+      {[&](const std::shared_ptr<Tensor> &t) {
+         if (t->Dims() == std::vector<int64_t>{1, 2, 2, 3} &&
+             t->Strides() == std::vector<int64_t>{12, 6, 1, 2} &&
+             t->Dtype() == dtype) {
+           ++saved_key_views;
+         }
+         return t;
+       },
+       [](const std::shared_ptr<void> &state) {
+         return std::static_pointer_cast<Tensor>(state);
+       }});
+  AutocastGuard autocast(GetDevice().type(), dtype);
+  if (dtype == DataType::kFLOAT32) {
+    autocast.Disable();
+  }
+  auto output = attention({x, tensor(rotary_pairs, {3, 1, 2}), nullptr,
+                           tensor(causal_mask, {1, 1, 3, 3})})[0];
+  autocast.Disable();  // The training loop runs backward outside autocast.
+  EXPECT_EQ(saved_key_views, 1);
+  EXPECT_EQ(output->Dims(), x->Dims());
+  ASSERT_EQ(output->Dtype(), dtype);
+  const float upstream[]{1, 2, -1, 3, -2, 0, 2, 1, 3, -1, 1, -2};
+  auto grad = tensor(upstream, x->Dims());
+  output->Backward(std::make_shared<Tensor>(grad->To(dtype)));
+  if (dtype == DataType::kBFLOAT16) {
+    // PyTorch 2.5.1 CPU BF16 autocast, with FP32 RoPE and input leaves.
+    // Absolute bounds are one BF16 ULP at the largest respective magnitudes.
+    test::ExpectTensorNear(
+        std::make_shared<Tensor>(output->To(DataType::kFLOAT32)),
+        {0.875f, 1.125f, 0.875f, 1.125f, 0.91015625f, 1.15625f, 0.890625f,
+         1.140625f, 0.2109375f, 0.53125f, -0.1376953125f, 0.203125f},
+        0.0078125f);
+    test::ExpectTensorNear(
+        x->grad(),
+        {2.859375f, -2.8125f, -1.03125f, 1.3046875f, 0.1650390625f, -0.890625f,
+         -0.2294921875f, -0.00946044921875f, 0.71484375f, 0.26171875f, -2.0f,
+         0.82421875f},
+        0.015625f);
+    return;
+  }
+  // FP32 PyTorch reference with the same rotary pairs, head repeat and mask.
+  test::ExpectTensorNear(
+      output,
+      {0.875f, 1.125f, 0.875f, 1.125f, 0.91010028f, 1.16010022f, 0.88895178f,
+       1.13895178f, 0.20952708f, 0.53047121f, -0.13576835f, 0.20498013f},
+      1e-5f);
+  test::ExpectTensorNear(x->grad(),
+                         {2.86462021f, -2.82277441f, -1.03308964f, 1.30553627f,
+                          0.16596252f, -0.88932645f, -0.23908117f, -0.00898565f,
+                          0.71267623f, 0.26779759f, -1.99707115f, 0.82174969f},
+                         1e-5f);
+}
+
+TEST_P(TransformerModuleTest, GroupedQueryAttentionSavesTransposedKeyView) {
+  if (GetDevice().IsPrivateUse1()) {
+    GTEST_SKIP() << "This backend does not implement transpose views";
+  }
+  CheckGroupedQueryAttention(DataType::kFLOAT32);
+}
+
+TEST_P(TransformerModuleTest,
+       GroupedQueryAttentionSavesBFloat16TransposedKeyView) {
+  if (!GetDevice().IsCUDA()) {
+    GTEST_SKIP() << "Requires CUDA BF16 autocast";
+  }
+  CheckGroupedQueryAttention(DataType::kBFLOAT16);
 }
 
 TEST_P(TransformerModuleTest, GPT2TransformerLayer) {

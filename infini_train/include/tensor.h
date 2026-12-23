@@ -22,6 +22,8 @@ class Function;
 class AccumulateGrad;
 class PreAccumulateGradHook;
 class PostAccumulateGradHook;
+class Transpose;
+class NoOp;
 }  // namespace autograd
 
 namespace {
@@ -57,6 +59,7 @@ class TensorBuffer {
 
 class Tensor : public std::enable_shared_from_this<Tensor> {
  public:
+  static constexpr int kMaxCudaTransposeRank = 8;
   Tensor() = default;
 
   Tensor(const std::vector<int64_t> &dims, DataType dtype, Device device,
@@ -75,12 +78,20 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
 
   Device GetDevice() const;
 
+  // Accessors for kernels that require contiguous data.
   void *DataPtr();
   const void *DataPtr() const;
+
+  // Raw address of logical element zero. Use Strides() or ElementOffset()
+  // to access the remaining elements.
+  void *RawDataPtr();
+  const void *RawDataPtr() const;
 
   size_t SizeInBytes() const;
 
   const std::vector<int64_t> &Dims() const;
+  const std::vector<int64_t> &Strides() const;
+  int64_t ElementOffset(int64_t linear_index) const;
   size_t NumElements() const;
   DataType Dtype() const;
 
@@ -143,6 +154,9 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   std::shared_ptr<Tensor> Gather(int dim, const std::shared_ptr<Tensor> &index);
 
   std::shared_ptr<Tensor> Transpose(int dim0, int dim1);
+  // CPU/CUDA view that shares storage. Call Contiguous() before passing the
+  // result to a kernel that requires a contiguous tensor.
+  std::shared_ptr<Tensor> TransposeView(int dim0, int dim1);
   std::shared_ptr<Tensor> Slice(const std::vector<int64_t> &starts,
                                 const std::vector<int64_t> &ends,
                                 const std::vector<int64_t> &steps);
@@ -153,10 +167,6 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
 
   std::shared_ptr<Tensor> View(const std::vector<int64_t> &dims);
   std::shared_ptr<Tensor> Contiguous();
-  // FIXME: Currently returns true unconditionally. Requires stride tracking in
-  // the Tensor class before this can be implemented correctly. The guard in
-  // elementwise.cu ensures non-contiguous tensors fall back to the broadcast
-  // path until this is resolved.
   bool IsContiguous() const;
   std::shared_ptr<Tensor> Flatten(int64_t start = 0, int64_t end = -1);
   std::shared_ptr<Tensor> Squeeze(int64_t dim);
@@ -243,11 +253,20 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
                               std::optional<bool> sci_mode = std::nullopt);
 
  private:
+  friend class autograd::Transpose;
+  friend class autograd::NoOp;
+  std::shared_ptr<Tensor> MakeTransposeView(int64_t dim0, int64_t dim1) const;
+  // Reorder a dense-storage permutation using the provider's ordinary dense
+  // transpose. A null destination requests contiguous logical order.
+  std::shared_ptr<Tensor> PackPrivateUse1(const Tensor *destination) const;
+
   std::shared_ptr<TensorBuffer> buffer_;
   size_t offset_ = 0;
   std::vector<int64_t> dims_;
+  std::vector<int64_t> strides_;
   size_t num_elements_ = 0;
   DataType dtype_;
+  bool is_contiguous_ = true;
 
   // autograd related
  public:

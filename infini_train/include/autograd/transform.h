@@ -43,8 +43,11 @@ class Transpose : public Function {
  public:
   static constexpr char kType[] = "TransposeFunction";
 
-  Transpose(int64_t dim0, int64_t dim1)
-      : Function(kType), dim0_(dim0), dim1_(dim1) {}
+  Transpose(int64_t dim0, int64_t dim1, bool share_storage = false)
+      : Function(kType),
+        dim0_(dim0),
+        dim1_(dim1),
+        share_storage_(share_storage) {}
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
   std::vector<std::shared_ptr<Tensor>> Backward(
@@ -53,6 +56,7 @@ class Transpose : public Function {
  private:
   int64_t dim0_ = 0;
   int64_t dim1_ = 0;
+  bool share_storage_ = false;
 };
 
 class Mask : public Function {

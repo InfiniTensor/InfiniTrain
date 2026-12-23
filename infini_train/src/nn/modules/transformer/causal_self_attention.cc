@@ -13,9 +13,12 @@
 
 #include "glog/logging.h"
 
+#include "infini_train/include/core/privateuse1_backend.h"
+#include "infini_train/include/device.h"
 #include "infini_train/include/nn/functional.h"
 #include "infini_train/include/nn/lora/lora_parallel_linear.h"
 #include "infini_train/include/nn/modules/normalization.h"
+#include "infini_train/include/nn/modules/transformer/qkv_split.h"
 #include "infini_train/include/nn/modules/transformer/transformer_config.h"
 #include "infini_train/include/nn/modules/transformer/utils.h"
 #include "infini_train/include/nn/parallel/context_parallel.h"
@@ -207,21 +210,16 @@ std::vector<std::shared_ptr<infini_train::Tensor>> CausalSelfAttention::Forward(
   if (use_context_parallel && !mask) {
     mask = parallel::MakeCausalMaskAlongCPRegionFunc(T, x[0]->GetDevice());
   }
-  // NOTE(zbl): torch script uses torch.split({...}, dim) to split tensors into
-  // sub-tensors in different sizes
-  //            use Slice() to work around here
   const int64_t q_size_local = H_local * D;
   const int64_t kv_size_local = KV_local * D;
-  // -> Split into q, k, v
-  // q: (B, T, H_local, D)
-  auto q = qkv->Slice(2, 0, q_size_local)->View({B, T, H_local, D});
-  // k: (B, T, KV_local, D)
-  auto k = qkv->Slice(2, q_size_local, q_size_local + kv_size_local)
-               ->View({B, T, KV_local, D});
-  // v: (B, T, KV_local, D)
-  auto v = qkv->Slice(2, q_size_local + kv_size_local,
-                      q_size_local + 2 * kv_size_local)
-               ->View({B, T, KV_local, D});
+  const auto parts =
+      qkv->GetDevice().IsCUDA() && !use_context_parallel
+          ? std::make_shared<QkvSplit>(q_size_local, kv_size_local)
+                ->Apply({qkv})
+          : QkvSplit::SliceParts(qkv, q_size_local, kv_size_local);
+  auto q = parts[0]->View({B, T, H_local, D});
+  auto k = parts[1]->View({B, T, KV_local, D});
+  auto v = parts[2]->View({B, T, KV_local, D});
   if (config_.qk_layernorm) {
     auto q_shape = q->Dims();
     q = (*modules_[kQNormLayerName])({q->View({B * T * H_local, D})})[0]->View(
@@ -261,8 +259,14 @@ std::vector<std::shared_ptr<infini_train::Tensor>> CausalSelfAttention::Forward(
   } else {
     // Keep the non-CP path equivalent to the original attention
     // implementation; the shared helper is only for CP backends.
-    auto att = q->Matmul(k->Transpose(-2, -1)) *
-               (1.0f / std::sqrt(static_cast<float>(D)));
+    const auto device = k->GetDevice();
+    const bool use_view = device.IsCPU() || device.IsCUDA() ||
+                          (device.IsPrivateUse1() &&
+                           core::PrivateUse1SupportsMatmulTransposeView());
+    auto kt = use_view ? k->TransposeView(-2, -1) : k->Transpose(-2, -1);
+    VLOG(1) << "Attention K transpose shares storage: "
+            << (kt->RawDataPtr() == k->RawDataPtr());
+    auto att = q->Matmul(kt) * (1.0f / std::sqrt(static_cast<float>(D)));
     if (mask) {
       att = att->MaskedFill(mask, std::numeric_limits<float>::lowest());
     } else {

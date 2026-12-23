@@ -1,0 +1,102 @@
+WSL CPU   |   转置视图、梯度与回退
+送审代码  ·  CTest 共 328 项，跳过 21 项  ·  测试行省略对齐点号
+
+[redo-cpu-tests.log]
+33/328 Test #311: PrivateUse1BackendTest.DenseOnlyMulPacksViewsAndPropagatesGradients ...   Passed    0.12 sec
+206/328 Test #160: CPU/AutogradMatmulBackwardTest.StridedBatchesAndUpstreamGradient/1-byte object <00> ...   Passed    0.17 sec
+235/328 Test #191: CPU/AutogradTransformBackwardTest.MulBroadcastsTransposeView/1-byte object <00> ...   Passed    0.08 sec
+240/328 Test #195: CPU/AutogradTransformForwardTest.StrideFeedbackCountsMaterializations/1-byte object <00> ...   Passed    0.12 sec
+244/328 Test #198: CPU/AutogradTransformForwardTest.CopyFromAliasedTransposeView/1-byte object <00> ...   Passed    0.15 sec
+
+100% tests passed, 0 tests failed out of 328
+Total Test time (real) =  26.89 sec
+
+[Exit codes]
+redo-cpu.exit = 0
+official-format.exit = 0
+official-black.exit = 0
+redo-tidy.exit = 0
+redo-iwyu.exit = 0
+
+Dell RTX 4090   |   单层注意力 QKV 对照
+B80  ·  T64  ·  预热 8 步，计时 30 步  ·  首末步摘录和各轮中位数
+
+[b80-1-old.log]   summary.json  /  median_ms = 17.3106
+STEP batch=80 step=0 ms=17.9887 used_mib=468 reserved_mib=576
+STEP batch=80 step=29 ms=17.8634 used_mib=468 reserved_mib=576
+
+[b80-1-new.log]   summary.json  /  median_ms = 15.8383
+STEP batch=80 step=0 ms=16.8059 used_mib=438 reserved_mib=544
+STEP batch=80 step=29 ms=15.0076 used_mib=438 reserved_mib=544
+
+[b80-2-new.log]   summary.json  /  median_ms = 16.02785
+STEP batch=80 step=0 ms=17.7783 used_mib=438 reserved_mib=544
+STEP batch=80 step=29 ms=15.0992 used_mib=438 reserved_mib=544
+
+[b80-2-old.log]   summary.json  /  median_ms = 16.9966
+STEP batch=80 step=0 ms=17.6196 used_mib=468 reserved_mib=576
+STEP batch=80 step=29 ms=16.5137 used_mib=468 reserved_mib=576
+
+沐曦 C500   |   固定归约下的两轮对照
+早期实验后端  ·  合成权重  ·  16 层 BF16  ·  B1，T64  ·  各轮计时 12 步
+
+[experiment.log]
+1 dense {'steps': 12, 'median_ms': 363.11, 'tokens': 768, 'sum_ms': 4310.72, 'aggregate_tok_s': 178.16, 'ms_range': [318.32, 377.27], 'peak_pool_used_MiB': 22913, 'peak_pool_reserved_MiB': 22913}
+1 view {'steps': 12, 'median_ms': 363.725, 'tokens': 768, 'sum_ms': 4363.04, 'aggregate_tok_s': 176.024, 'ms_range': [347.49, 375.13], 'peak_pool_used_MiB': 22913, 'peak_pool_reserved_MiB': 22913}
+2 view {'steps': 12, 'median_ms': 360.82, 'tokens': 768, 'sum_ms': 4285.25, 'aggregate_tok_s': 179.219, 'ms_range': [342.41, 367.12], 'peak_pool_used_MiB': 22913, 'peak_pool_reserved_MiB': 22913}
+2 dense {'steps': 12, 'median_ms': 366.005, 'tokens': 768, 'sum_ms': 4394.94, 'aggregate_tok_s': 174.746, 'ms_range': [353.91, 382.15], 'peak_pool_used_MiB': 22913, 'peak_pool_reserved_MiB': 22913}
+
+[verified.json]
+pooled.dense = {"steps": 24, "median_ms": 364.745, "tokens": 1536, "sum_ms": 8705.66, "aggregate_tok_s": 176.437, "ms_range": [318.32, 382.15], "peak_pool_used_MiB": 22913, "peak_pool_reserved_MiB": 22913}
+pooled.view = {"steps": 24, "median_ms": 361.82, "tokens": 1536, "sum_ms": 8648.29, "aggregate_tok_s": 177.607, "ms_range": [342.41, 375.13], "peak_pool_used_MiB": 22913, "peak_pool_reserved_MiB": 22913}
+pairs_pct = [-1.1991638857310472, 2.5597106353188126]
+pooled_pct = 0.6633681340473041
+max_loss_gap = 0.0038640000000000896
+
+RTX 5090   |   CUDA 单元测试与步长反馈
+GPU 实测快照  ·  GTest 摘录  ·  反馈来自另一次 B16 单步诊断
+
+[autograd.log]
+[       OK ] CUDA/AutogradTransformForwardTest.StrideFeedbackCountsMaterializations/0 (0 ms)
+[       OK ] CUDA/AutogradTransformForwardTest.TransposeViewSharesStorage/0 (84 ms)
+[       OK ] CUDA/AutogradTransformForwardTest.CopyFromAliasedTransposeView/0 (0 ms)
+[       OK ] CUDA/AutogradTransformForwardTest.CopiesTransposeViewAcrossHostAndCuda/0 (0 ms)
+[  PASSED  ] 150 tests.
+[  SKIPPED ] 3 tests, listed below:
+
+[transformer.log]
+[       OK ] CUDA/QkvSplitTest.UnequalWidthsMatchIndependentSlices/0 (224 ms)
+[       OK ] CUDA/TransformerModuleTest.GroupedQueryAttentionSavesBFloat16TransposedKeyView/0 (185 ms)
+[  PASSED  ] 22 tests.
+[  SKIPPED ] 2 tests, listed below:
+
+[feedback.log]
+StrideFeedback op=CUDA.Matmul support=native count=32 reason=packed matrix transpose
+StrideFeedback op=Contiguous support=fallback count=16 reason=non-contiguous input
+StrideFeedback op=TransposeView support=native count=16 reason=shared storage
+
+RTX 5090   |   Llama-3.2-1B 训练与损失复核
+A 为基线，B 为优化快照  ·  BF16  ·  B16 末两步及 B80 显存边界  ·  省略路径与日志前缀
+
+[B16 / A / timing]
+step    9/10 | train loss 3.696244 | lr 1.00e-05 | (101.67 ms | 10071 tok/s | peak used: 23583 MB | peak reserved: 24736 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+step   10/10 | train loss 3.744765 | lr 1.00e-05 | (101.86 ms | 10053 tok/s | peak used: 23583 MB | peak reserved: 24736 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+[EXIT_CODE] 0
+
+[B16 / B / timing]
+step    9/10 | train loss 3.695494 | lr 1.00e-05 | (100.06 ms | 10234 tok/s | peak used: 23430 MB | peak reserved: 24064 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+step   10/10 | train loss 3.744139 | lr 1.00e-05 | (99.88 ms | 10252 tok/s | peak used: 23430 MB | peak reserved: 24064 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+[EXIT_CODE] 0
+
+[compare_loss_bf16.log]
+  bfloat16: 3/3 test cases passed (threshold: 1e-02)
+  Total:   3/3 test cases passed
+
+[B80 / full-block-2 / A / timing]
+CUDA Error: out of memory
+[EXIT_CODE] 134
+[FAILED] llama3_2_recompute_block2_bfloat16: continuing to the next test.
+[B80 / full-block-2 / B / timing]
+CUDA Error: out of memory
+[EXIT_CODE] 134
+[FAILED] llama3_2_recompute_block2_bfloat16: continuing to the next test.

@@ -1,0 +1,42 @@
+{
+  "b16": {
+    "dtype": "bfloat16",
+    "batch_size": 16,
+    "total_batch_size": 1024,
+    "num_iteration": 10,
+    "sequence_length": 64
+  },
+  "b80_block2": {
+    "dtype": "bfloat16",
+    "num_iteration": 10,
+    "batch_size": 80,
+    "total_batch_size": 5120,
+    "activation_recompute": true,
+    "recompute_granularity": "full",
+    "recompute_method": "block",
+    "recompute_num_layers": 2,
+    "sequence_length": 64
+  },
+  "b40_block2": {
+    "dtype": "bfloat16",
+    "num_iteration": 10,
+    "batch_size": 40,
+    "total_batch_size": 2560,
+    "activation_recompute": true,
+    "recompute_granularity": "full",
+    "recompute_method": "block",
+    "recompute_num_layers": 2,
+    "sequence_length": 64
+  },
+  "b80_uniform2": {
+    "dtype": "bfloat16",
+    "num_iteration": 10,
+    "batch_size": 80,
+    "total_batch_size": 5120,
+    "activation_recompute": true,
+    "recompute_granularity": "full",
+    "recompute_method": "uniform",
+    "recompute_num_layers": 2,
+    "sequence_length": 64
+  }
+}

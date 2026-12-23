@@ -25,6 +25,7 @@ struct PrivateUse1BackendState {
   Status status = Status::kUnregistered;
   std::string name;
   std::optional<DataType> default_autocast_dtype;
+  bool supports_matmul_transpose_view = false;
 };
 
 PrivateUse1BackendState g_backend_state;
@@ -48,6 +49,12 @@ bool IsValidBackendName(std::string_view name) {
 
 void RegisterPrivateUse1Backend(
     const PrivateUse1BackendRegistration &registration) {
+  RegisterPrivateUse1Backend(registration, false);
+}
+
+void RegisterPrivateUse1Backend(
+    const PrivateUse1BackendRegistration &registration,
+    bool supports_matmul_transpose_view) {
   CHECK(IsValidBackendName(registration.name))
       << "PrivateUse1 backend name must be non-reserved and contain only "
          "lowercase ASCII letters, digits, and "
@@ -68,6 +75,8 @@ void RegisterPrivateUse1Backend(
     g_backend_state.name = registration.name;
     g_backend_state.default_autocast_dtype =
         registration.default_autocast_dtype;
+    g_backend_state.supports_matmul_transpose_view =
+        supports_matmul_transpose_view;
   }
 
   CHECK(
@@ -90,6 +99,13 @@ void RegisterPrivateUse1Backend(
 bool HasPrivateUse1Backend() {
   std::lock_guard<std::mutex> lock(g_backend_mutex);
   return g_backend_state.status == PrivateUse1BackendState::Status::kRegistered;
+}
+
+bool PrivateUse1SupportsMatmulTransposeView() {
+  std::lock_guard<std::mutex> lock(g_backend_mutex);
+  return g_backend_state.status ==
+             PrivateUse1BackendState::Status::kRegistered &&
+         g_backend_state.supports_matmul_transpose_view;
 }
 
 std::string GetPrivateUse1BackendName() {

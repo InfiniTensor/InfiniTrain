@@ -1,5 +1,6 @@
 #include <stdint.h>
 
+#include <algorithm>
 #include <memory>
 #include <vector>
 
@@ -232,6 +233,25 @@ TEST_P(AutogradElementwiseForwardTest, EqualsForward) {
   auto eq_fn = std::make_shared<autograd::Equals>();
   auto result = eq_fn->Apply({a, b});
   EXPECT_EQ(result.size(), 1);
+}
+
+TEST_P(AutogradElementwiseForwardTest, EqualsInt64ViewPreservesIndexPrecision) {
+  ONLY_CPU();
+  const int64_t large = int64_t{1} << 54;
+  const std::vector<int64_t> values{large,     large + 1, 17,
+                                    large + 1, large,     large + 2};
+  auto indices = std::make_shared<Tensor>(std::vector<int64_t>{2, 3},
+                                          DataType::kINT64, GetDevice());
+  std::copy(values.begin(), values.end(),
+            static_cast<int64_t *>(indices->DataPtr()));
+  auto expected_indices = std::make_shared<Tensor>(
+      std::vector<int64_t>{2}, DataType::kINT64, GetDevice());
+  auto *data = static_cast<int64_t *>(expected_indices->DataPtr());
+  data[0] = large;
+  data[1] = large + 2;
+  auto mask = indices->TransposeView(0, 1)->Equals(expected_indices);
+  EXPECT_EQ(mask->Dims(), (std::vector<int64_t>{3, 2}));
+  test::ExpectTensorFloatEqual(mask, {1, 0, 0, 0, 0, 1});
 }
 
 TEST_P(AutogradElementwiseForwardTest, AndForward) {

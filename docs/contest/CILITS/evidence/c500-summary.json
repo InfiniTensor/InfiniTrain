@@ -1,0 +1,44 @@
+{
+  "first_loss": {
+    "dense": 12.030723,
+    "view": 12.031383
+  },
+  "last_loss": {
+    "dense": 12.214466,
+    "view": 12.21716
+  },
+  "max_loss_gap": 0.0038640000000000896,
+  "pooled": {
+    "dense": {
+      "steps": 24,
+      "median_ms": 364.745,
+      "tokens": 1536,
+      "sum_ms": 8705.66,
+      "aggregate_tok_s": 176.437,
+      "ms_range": [
+        318.32,
+        382.15
+      ],
+      "peak_pool_used_MiB": 22913,
+      "peak_pool_reserved_MiB": 22913
+    },
+    "view": {
+      "steps": 24,
+      "median_ms": 361.82,
+      "tokens": 1536,
+      "sum_ms": 8648.29,
+      "aggregate_tok_s": 177.607,
+      "ms_range": [
+        342.41,
+        375.13
+      ],
+      "peak_pool_used_MiB": 22913,
+      "peak_pool_reserved_MiB": 22913
+    }
+  },
+  "pairs_pct": [
+    -1.1991638857310472,
+    2.5597106353188126
+  ],
+  "pooled_pct": 0.6633681340473041
+}

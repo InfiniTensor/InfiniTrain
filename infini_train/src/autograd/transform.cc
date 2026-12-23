@@ -50,18 +50,30 @@ std::vector<std::shared_ptr<Tensor>> Transpose::Forward(
   CHECK_EQ(input_tensors.size(), 1);
   const auto &input = input_tensors[0];
 
-  auto device = input->GetDevice().type();
+  if (share_storage_) {
+    return {input->MakeTransposeView(dim0_, dim1_)};
+  }
+
+  const auto dense_input = input->IsContiguous() ? input : input->Contiguous();
+  auto device = dense_input->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "TransposeForward"}, input, dim0_, dim1_)};
+      {device, "TransposeForward"}, dense_input, dim0_, dim1_)};
 }
 
 std::vector<std::shared_ptr<Tensor>> Transpose::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
   const auto &grad_output = grad_outputs[0];
 
-  auto device = grad_output->GetDevice().type();
+  if (share_storage_) {
+    // Leaf gradient accumulation still requires contiguous gradients.
+    return {grad_output->MakeTransposeView(dim1_, dim0_)->Contiguous()};
+  }
+
+  const auto dense_grad =
+      grad_output->IsContiguous() ? grad_output : grad_output->Contiguous();
+  auto device = dense_grad->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "TransposeBackward"}, grad_output, dim0_, dim1_)};
+      {device, "TransposeBackward"}, dense_grad, dim0_, dim1_)};
 }
 
 std::vector<std::shared_ptr<Tensor>> Mask::Forward(
