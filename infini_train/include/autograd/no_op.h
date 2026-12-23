@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "infini_train/include/autograd/function.h"
+#include "infini_train/include/device.h"
 
 namespace infini_train {
 class Tensor;
@@ -28,6 +29,10 @@ class NoOp : public Function {
   std::vector<std::shared_ptr<Tensor>> Backward(
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
+  bool AcceptsNonContiguousInputs(Device::DeviceType device_type) const override;
+  bool AcceptsNonContiguousGradOutputs(
+      Device::DeviceType device_type) const override;
+
  private:
   const std::vector<int64_t> output_dims_;
   std::vector<int64_t> input_dims_;
@@ -43,6 +48,13 @@ class Contiguous : public Function {
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
   std::vector<std::shared_ptr<Tensor>> Backward(
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
+
+  bool AcceptsNonContiguousInputs(Device::DeviceType) const override {
+    return true;
+  }
+  bool AcceptsNonContiguousGradOutputs(Device::DeviceType) const override {
+    return true;
+  }
 };
 
 }  // namespace infini_train::autograd

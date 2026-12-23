@@ -81,6 +81,12 @@ bool ForceLegacyView();
 // Returns true if the backend registers a "Contiguous" materialization kernel.
 bool BackendSupportsContiguous(Device::DeviceType device_type);
 
+// Centralized capability gate for zero-copy View ops (`Transpose`, `Slice`,
+// `Split`, etc.): enabled only when `INFINITRAIN_FORCE_LEGACY_VIEW` is false
+// AND the backend registers a verified `Contiguous` materialization kernel
+// (protecting read-only native MACA / PrivateUse1 backends per ISS-001).
+bool CanUseZeroCopyView(Device::DeviceType device_type);
+
 // Returns human-readable backend name ("cpu", "cuda", or PrivateUse1 name).
 std::string GetBackendName(Device::DeviceType device_type);
 

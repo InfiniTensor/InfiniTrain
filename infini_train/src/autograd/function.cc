@@ -22,14 +22,6 @@ namespace infini_train::autograd {
 namespace {
 thread_local std::vector<FunctionCtx::SavedTensorHooks> tls_saved_tensor_hooks;
 
-bool FunctionAcceptsNonContiguousInputs(const std::string &type) {
-  return type == Contiguous::kType || type == NoOp::kType;
-}
-
-bool FunctionAcceptsNonContiguousGradOutputs(const std::string &type) {
-  return type == Contiguous::kType || type == NoOp::kType;
-}
-
 }  // namespace
 
 FunctionCtx::SavedTensorHooksGuard::SavedTensorHooksGuard(
@@ -56,6 +48,12 @@ std::vector<std::shared_ptr<Tensor>> FunctionCtx::GetSavedTensors() const {
   saved_tensors.reserve(saved_tensor_entries_.size());
   for (const auto &entry : saved_tensor_entries_) {
     if (entry.tensor) {
+      CHECK_EQ(entry.tensor->StorageVersion(), entry.saved_version)
+          << "One of the variables needed for gradient computation has been "
+             "modified by an inplace operation (shared Storage version "
+             "mismatch: saved="
+          << entry.saved_version
+          << ", current=" << entry.tensor->StorageVersion() << ").";
       saved_tensors.push_back(entry.tensor);
     } else if (entry.unpack) {
       saved_tensors.push_back(entry.unpack(entry.hook_state));
@@ -119,6 +117,7 @@ void FunctionCtx::SaveVariables(
       }
     }
     auto tensor_to_save = is_output ? tensor->Detach() : tensor;
+    entry.saved_version = tensor_to_save->StorageVersion();
     if (tls_saved_tensor_hooks.empty()) {
       entry.tensor = std::move(tensor_to_save);
     } else {
@@ -219,7 +218,7 @@ std::vector<std::shared_ptr<Tensor>> Function::Apply(
   // compute inputs for operators that have not yet opted into native strided
   // execution, while leaving caller `input_tensors` untouched so
   // `next_functions_` preserves the original autograd graph.
-  if (!FunctionAcceptsNonContiguousInputs(type_)) {
+  if (!AcceptsNonContiguousInputs(device.type())) {
     for (auto &t : compute_inputs) {
       if (t && !t->IsContiguous()) {
         t = core::EnsureContiguous(t, type_,
@@ -352,10 +351,16 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
     kernel.Call<void>(grad_output, 1.0f, grad_outputs_.at(grad_output_idx));
   }
   ++dependencies_reached_;
-  if (grad_outputs_reached_ == grad_outputs_.size() &&
-      (dependencies_reached_ == dependencies_number_ ||
-       dependencies_number_ == 0)) {
-    if (!FunctionAcceptsNonContiguousGradOutputs(type_)) {
+  // Multi-output ops (e.g. Split/Chunk) may have only a subset of outputs
+  // connected to the loss; when dependencies_number_ > 0, fire as soon as all
+  // connected edges have delivered their gradients (unconsumed outputs stay
+  // nullptr). When dependencies_number_ == 0 (direct root Backward call),
+  // fire immediately.
+  const bool ready = (dependencies_number_ > 0)
+                         ? (dependencies_reached_ == dependencies_number_)
+                         : true;
+  if (ready) {
+    if (!AcceptsNonContiguousGradOutputs(device.type())) {
       for (auto &grad_out : grad_outputs_) {
         if (grad_out && !grad_out->IsContiguous()) {
           grad_out = core::EnsureContiguous(

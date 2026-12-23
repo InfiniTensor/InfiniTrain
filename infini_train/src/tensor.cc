@@ -553,6 +553,10 @@ void Tensor::Fill(Scalar value) {
          "overlap (e.g., expanded zero-stride view).";
   CHECK(IsContiguous())
       << "Tensor::Fill currently requires a contiguous tensor.";
+  CHECK(!(requires_grad_ && !is_leaf_))
+      << "Tensor::Fill does not allow in-place modification of a non-leaf "
+         "tensor that requires grad (e.g., differentiable View sharing "
+         "Storage).";
   if (num_elements_ == 0) {
     return;
   }
@@ -560,6 +564,7 @@ void Tensor::Fill(Scalar value) {
   core::DeviceGuard guard(device);
   auto kernel = Dispatcher::Instance().GetKernel({device.type(), "Fill"});
   kernel.Call<void>(shared_from_this(), value);
+  BumpStorageVersion();
 }
 
 Eigen::Map<
@@ -712,6 +717,10 @@ void Tensor::CopyFrom(const Tensor &src) {
          "overlap.";
   CHECK(IsContiguous())
       << "Tensor::CopyFrom currently requires a contiguous destination tensor.";
+  CHECK(!(requires_grad_ && !is_leaf_))
+      << "Tensor::CopyFrom does not allow in-place modification of a non-leaf "
+         "tensor that requires grad (e.g., differentiable View sharing "
+         "Storage).";
 
   if (num_elements_ == 0) {
     return;
@@ -778,6 +787,7 @@ void Tensor::CopyFrom(const Tensor &src) {
     impl->MemcpyAsync(DataPtr(), cpu_tensor.DataPtr(), nbytes,
                       core::MemcpyKind::kH2D, impl->GetStream(dst_dev));
   }
+  BumpStorageVersion();
 }
 
 void Tensor::CopyFrom(const std::shared_ptr<Tensor> &src) { CopyFrom(*src); }

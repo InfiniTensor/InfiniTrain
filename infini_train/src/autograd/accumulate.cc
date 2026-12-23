@@ -75,6 +75,7 @@ std::vector<std::shared_ptr<Tensor>> AccumulateGrad::Backward(
         auto kernel =
             Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
         kernel.Call<void>(grad_output, learning_rate_, grad);
+        grad->BumpStorageVersion();
       }
     } else {
       // FIXME(zbl): check whether need to do copying instead of slicing

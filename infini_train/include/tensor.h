@@ -2,6 +2,7 @@
 
 #include <stddef.h>
 
+#include <atomic>
 #include <cstdint>
 #include <iostream>
 #include <memory>
@@ -50,10 +51,14 @@ class TensorBuffer {
   size_t Size() const;
   size_t nbytes() const { return size_; }
 
+  uint64_t version() const { return version_.load(std::memory_order_relaxed); }
+  void bump_version() { version_.fetch_add(1, std::memory_order_relaxed); }
+
  private:
   Device device_;
   size_t size_ = 0;
   void *data_ = nullptr;
+  std::atomic<uint64_t> version_{0};
 };
 
 using Storage = TensorBuffer;
@@ -122,6 +127,12 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   DataType Dtype() const;
   bool SharesStorage(const Tensor &other) const;
   bool HasInternalOverlap() const;
+  uint64_t StorageVersion() const { return buffer_ ? buffer_->version() : 0; }
+  void BumpStorageVersion() {
+    if (buffer_) {
+      buffer_->bump_version();
+    }
+  }
 
   void set_sequence_parallel(bool enabled);
   bool sequence_parallel() const;

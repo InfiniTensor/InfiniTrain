@@ -373,6 +373,49 @@ TEST_P(TensorViewGuardrailsTest, RejectsIncompatibleViewAndInvalidGuards) {
   p_nc->set_grad(MakeSequentialFloat({3, 2}, dev));
   optimizers::SGD sgd({p_nc}, 0.1f);
   EXPECT_DEATH(sgd.Step(), "contiguous");
+
+  // Differentiable non-leaf View must reject in-place mutation.
+  auto leaf = MakeSequentialFloat({2, 3}, dev, /*requires_grad=*/true);
+  auto diff_view = leaf->View({3, 2});
+  EXPECT_DEATH(diff_view->Fill(0.0f), "non-leaf");
+  EXPECT_DEATH(diff_view->CopyFrom(MakeSequentialFloat({3, 2}, dev)),
+               "non-leaf");
+
+  // Modifying a contiguous shared-Storage alias after SaveForBackward must be
+  // detected via StorageVersion mismatch during Backward.
+  auto x_ver = MakeSequentialFloat({2, 3}, dev, /*requires_grad=*/true);
+  auto alias = x_ver->Detach();
+  auto y_ver = x_ver->Mul(x_ver)->View({6})->Sum(0);
+  alias->Fill(0.0f);
+  EXPECT_DEATH(y_ver->Backward(), "version mismatch");
+}
+
+TEST_P(TensorViewGuardrailsTest, HighRank9DNonCollapsibleContiguousWorks) {
+  const auto dev = GetDevice();
+  auto base = MakeSequentialFloat({512}, dev);
+  // Strictly increasing strides -> 9 non-collapsible dimensions on both CPU and
+  // CUDA (exercises CUDA ContiguousHighRankKernel fallback).
+  std::vector<int64_t> dims(9, 2);
+  std::vector<int64_t> strides = {1, 2, 4, 8, 16, 32, 64, 128, 256};
+  auto v9 = Tensor::MakeStridedView(base, dims, strides, 0);
+  EXPECT_FALSE(v9->IsContiguous());
+  auto c9 = v9->Contiguous();
+  EXPECT_TRUE(c9->IsContiguous());
+  EXPECT_EQ(c9->Dims(), dims);
+
+  const auto vals = ReadFloatValues(c9);
+  ASSERT_EQ(vals.size(), 512U);
+  for (size_t idx = 0; idx < 512; ++idx) {
+    // Bit-reversal of 9-bit index: coord d corresponds to bit (8 - d) of idx,
+    // and stride[d] == (1 << d), so src_offset = bit_reverse_9(idx).
+    size_t rev = 0;
+    for (int b = 0; b < 9; ++b) {
+      if ((idx >> (8 - b)) & 1U) {
+        rev |= (size_t{1} << b);
+      }
+    }
+    EXPECT_FLOAT_EQ(vals[idx], static_cast<float>(rev + 1));
+  }
 }
 
 INFINI_TRAIN_REGISTER_TEST(TensorViewGuardrailsTest);

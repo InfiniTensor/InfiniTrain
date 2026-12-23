@@ -140,6 +140,13 @@ bool BackendSupportsContiguous(Device::DeviceType device_type) {
   return Dispatcher::Instance().HasKernel({device_type, "Contiguous"});
 }
 
+bool CanUseZeroCopyView(Device::DeviceType device_type) {
+  if (ForceLegacyView()) {
+    return false;
+  }
+  return BackendSupportsContiguous(device_type);
+}
+
 std::string GetBackendName(Device::DeviceType device_type) {
   switch (device_type) {
     case Device::DeviceType::kCPU:

@@ -51,6 +51,14 @@ std::vector<std::shared_ptr<Tensor>> NoOp::Backward(
   return {Tensor::MakeViewNoGrad(grad_output, input_dims_)};
 }
 
+bool NoOp::AcceptsNonContiguousInputs(Device::DeviceType) const {
+  return !core::ForceLegacyView();
+}
+
+bool NoOp::AcceptsNonContiguousGradOutputs(Device::DeviceType) const {
+  return !core::ForceLegacyView();
+}
+
 std::vector<std::shared_ptr<Tensor>> Contiguous::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);

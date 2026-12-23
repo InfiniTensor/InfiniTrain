@@ -49,6 +49,9 @@ std::shared_ptr<Tensor> Normal(const std::shared_ptr<Tensor> &tensor,
                                std::optional<std::mt19937> generator) {
   CHECK(tensor->IsContiguous() && !tensor->HasInternalOverlap())
       << "nn::init::Normal requires contiguous non-overlapping tensor.";
+  CHECK(!(tensor->requires_grad() && !tensor->is_leaf()))
+      << "nn::init::Normal does not allow in-place modification of a non-leaf "
+         "tensor that requires grad.";
   const int64_t num_elements = tensor->NumElements();
   std::vector<float> buffer(num_elements);
 
@@ -79,6 +82,7 @@ std::shared_ptr<Tensor> Normal(const std::shared_ptr<Tensor> &tensor,
       device.type() == Device::DeviceType::kCPU ? core::MemcpyKind::kD2D
                                                 : core::MemcpyKind::kH2D,
       impl->GetStream(device));
+  tensor->BumpStorageVersion();
   return tensor;
 }
 
@@ -161,6 +165,9 @@ std::shared_ptr<Tensor> Uniform(const std::shared_ptr<Tensor> &tensor, float a,
                                 std::optional<std::mt19937> generator) {
   CHECK(tensor->IsContiguous() && !tensor->HasInternalOverlap())
       << "nn::init::Uniform requires contiguous non-overlapping tensor.";
+  CHECK(!(tensor->requires_grad() && !tensor->is_leaf()))
+      << "nn::init::Uniform does not allow in-place modification of a non-leaf "
+         "tensor that requires grad.";
   const int64_t num_elements = tensor->NumElements();
   std::vector<float> buffer(num_elements);
 
@@ -193,12 +200,16 @@ std::shared_ptr<Tensor> Uniform(const std::shared_ptr<Tensor> &tensor, float a,
                                                 : core::MemcpyKind::kH2D,
       impl->GetStream(device));
 
+  tensor->BumpStorageVersion();
   return tensor;
 }
 
 std::shared_ptr<Tensor> Ones(const std::shared_ptr<Tensor> &tensor) {
   CHECK(tensor->IsContiguous() && !tensor->HasInternalOverlap())
       << "nn::init::Ones requires contiguous non-overlapping tensor.";
+  CHECK(!(tensor->requires_grad() && !tensor->is_leaf()))
+      << "nn::init::Ones does not allow in-place modification of a non-leaf "
+         "tensor that requires grad.";
   // TODO(dcj): Support other data types later.
   CHECK_EQ(static_cast<int>(tensor->Dtype()),
            static_cast<int>(DataType::kFLOAT32));
@@ -216,12 +227,16 @@ std::shared_ptr<Tensor> Ones(const std::shared_ptr<Tensor> &tensor) {
                                                 : core::MemcpyKind::kH2D,
       impl->GetStream(device));
 
+  tensor->BumpStorageVersion();
   return tensor;
 }
 
 std::shared_ptr<Tensor> Zeros(const std::shared_ptr<Tensor> &tensor) {
   CHECK(tensor->IsContiguous() && !tensor->HasInternalOverlap())
       << "nn::init::Zeros requires contiguous non-overlapping tensor.";
+  CHECK(!(tensor->requires_grad() && !tensor->is_leaf()))
+      << "nn::init::Zeros does not allow in-place modification of a non-leaf "
+         "tensor that requires grad.";
   // TODO(dcj): Support other data types later.
   CHECK_EQ(static_cast<int>(tensor->Dtype()),
            static_cast<int>(DataType::kFLOAT32));
@@ -239,6 +254,7 @@ std::shared_ptr<Tensor> Zeros(const std::shared_ptr<Tensor> &tensor) {
                                                 : core::MemcpyKind::kH2D,
       impl->GetStream(device));
 
+  tensor->BumpStorageVersion();
   return tensor;
 }
 

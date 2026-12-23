@@ -89,6 +89,7 @@ void SGD::Step() {
     auto kernel =
         Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
     kernel.Call<void>(grad, -learning_rate_, param);
+    param->BumpStorageVersion();
   }
 }
 
@@ -163,6 +164,7 @@ void Adam::Step() {
         Dispatcher::Instance().GetKernel({device.type(), "AdamAccumulateGrad"});
     kernel.Call<void>(grad, param, m, v, learning_rate_, beta1_, beta2_, eps_,
                       t_);
+    param->BumpStorageVersion();
   }
 }
 

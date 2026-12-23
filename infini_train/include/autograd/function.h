@@ -62,6 +62,7 @@ class FunctionCtx {
     std::shared_ptr<Tensor> tensor;
     std::shared_ptr<void> hook_state;
     SavedTensorUnpackHook unpack;
+    uint64_t saved_version = 0;
   };
 
   friend class Function;
@@ -123,6 +124,17 @@ class Function : public std::enable_shared_from_this<Function> {
       FunctionPostHook hook);
 
   const std::string &type() const;
+
+  // Capability hooks for non-contiguous tensor layouts. Override in metadata
+  // View ops (gated by backend capability and INFINITRAIN_FORCE_LEGACY_VIEW)
+  // and `Contiguous` so `Function::Apply` / `BackwardPartial` do not eagerly
+  // materialize inputs or grad_outputs that the op natively handles.
+  virtual bool AcceptsNonContiguousInputs(Device::DeviceType) const {
+    return false;
+  }
+  virtual bool AcceptsNonContiguousGradOutputs(Device::DeviceType) const {
+    return false;
+  }
 
  protected:
   FunctionCtx ctx_;
