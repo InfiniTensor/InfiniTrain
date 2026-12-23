@@ -48,12 +48,15 @@ class TensorBuffer {
 
   Device GetDevice() const;
   size_t Size() const;
+  size_t nbytes() const { return size_; }
 
  private:
   Device device_;
   size_t size_ = 0;
   void *data_ = nullptr;
 };
+
+using Storage = TensorBuffer;
 
 class Tensor : public std::enable_shared_from_this<Tensor> {
  public:
@@ -65,6 +68,19 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
       : Tensor(dims, dtype, Device()) {}
 
   Tensor(const Tensor &tensor, size_t offset, const std::vector<int64_t> &dims);
+
+  // Controlled strided view constructor: `byte_offset` is relative to
+  // `tensor.ByteOffset()` and must be aligned to element size.
+  Tensor(const Tensor &tensor, size_t byte_offset,
+         const std::vector<int64_t> &dims, const std::vector<int64_t> &strides);
+
+  // Controlled internal strided view factory (aligned with torch.as_strided
+  // semantics where `storage_offset_elems` is measured from the beginning of
+  // `base->storage()`). Read-only / controlled use only in Phase 5; rejects
+  // negative strides, unaligned offsets, overflow, and out-of-bounds spans.
+  static std::shared_ptr<Tensor> MakeStridedView(
+      const std::shared_ptr<Tensor> &base, const std::vector<int64_t> &dims,
+      const std::vector<int64_t> &strides, int64_t storage_offset_elems);
 
   void SetData(const Tensor &tensor, size_t offset, bool preserve_data = false);
 
@@ -80,9 +96,16 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
 
   size_t SizeInBytes() const;
 
+  std::shared_ptr<TensorBuffer> storage() const;
   const std::vector<int64_t> &Dims() const;
+  const std::vector<int64_t> &Strides() const;
+  int64_t Stride(int64_t dim) const;
+  int64_t StorageOffset() const;
+  size_t ByteOffset() const;
   size_t NumElements() const;
   DataType Dtype() const;
+  bool SharesStorage(const Tensor &other) const;
+  bool HasInternalOverlap() const;
 
   void set_sequence_parallel(bool enabled);
   bool sequence_parallel() const;
@@ -153,10 +176,6 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
 
   std::shared_ptr<Tensor> View(const std::vector<int64_t> &dims);
   std::shared_ptr<Tensor> Contiguous();
-  // FIXME: Currently returns true unconditionally. Requires stride tracking in
-  // the Tensor class before this can be implemented correctly. The guard in
-  // elementwise.cu ensures non-contiguous tensors fall back to the broadcast
-  // path until this is resolved.
   bool IsContiguous() const;
   std::shared_ptr<Tensor> Flatten(int64_t start = 0, int64_t end = -1);
   std::shared_ptr<Tensor> Squeeze(int64_t dim);
@@ -243,11 +262,15 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
                               std::optional<bool> sci_mode = std::nullopt);
 
  private:
+  void RefreshContiguity();
+
   std::shared_ptr<TensorBuffer> buffer_;
   size_t offset_ = 0;
   std::vector<int64_t> dims_;
+  std::vector<int64_t> strides_;
   size_t num_elements_ = 0;
-  DataType dtype_;
+  DataType dtype_ = DataType::kFLOAT32;
+  bool is_contiguous_ = true;
 
   // autograd related
  public:
