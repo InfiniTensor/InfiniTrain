@@ -16,7 +16,7 @@ class Matmul : public Function {
  public:
   static constexpr char kType[] = "MatmulFunction";
 
-  Matmul() : Function(kType) {}
+  Matmul();
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
@@ -27,8 +27,15 @@ class Matmul : public Function {
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
  private:
-  int64_t out_features_ = 0;
+  bool gemm_compatible_ = false;
   std::vector<int64_t> input1_dims_;
   std::vector<int64_t> input2_dims_;
+  // Cached contiguous copies when Forward had to materialize irregular strided
+  // operands for the fallback kernel, avoiding duplicate Stage-A copies in
+  // Backward while still validating the original saved tensor versions.
+  std::shared_ptr<Tensor> forward_dense1_;
+  std::shared_ptr<Tensor> forward_dense2_;
+  std::shared_ptr<Tensor> cached_dense1_;
+  std::shared_ptr<Tensor> cached_dense2_;
 };
 }  // namespace infini_train::autograd

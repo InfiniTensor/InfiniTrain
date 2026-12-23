@@ -1,14 +1,81 @@
 #include "infini_train/include/autograd/linear.h"
 
+#include <algorithm>
+#include <functional>
+#include <numeric>
+#include <optional>
 #include <ostream>
 
 #include "glog/logging.h"
 
+#include "infini_train/include/autograd/grad_mode.h"
+#include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/gemm_planner.h"
 #include "infini_train/include/tensor.h"
+#include "infini_train/include/tensor_layout.h"
+#include "infini_train/include/view_mode.h"
 
 namespace infini_train::autograd {
+namespace {
+
+bool IsGemmDtype(DataType dtype) {
+  return dtype == DataType::kFLOAT32 || dtype == DataType::kBFLOAT16;
+}
+
+// Views an N-D tensor (N >= 2) as [rows, last_dim] without copying when the
+// leading dimensions can be collapsed into a single uniformly strided axis.
+std::shared_ptr<Tensor> CollapseTo2DView(const std::shared_ptr<Tensor> &tensor,
+                                         int64_t rows, int64_t cols) {
+  if (tensor->Dims().size() == 2) {
+    CHECK_EQ(tensor->Dims()[0], rows);
+    CHECK_EQ(tensor->Dims()[1], cols);
+    return tensor;
+  }
+  const std::vector<int64_t> target{rows, cols};
+  auto strides =
+      layout::ComputeViewStrides(tensor->Dims(), tensor->Strides(), target);
+  if (!strides.has_value()) {
+    return nullptr;
+  }
+  return tensor->AsStridedInternal(target, *strides, tensor->StorageOffset());
+}
+
+std::shared_ptr<Tensor> Transpose2DView(const std::shared_ptr<Tensor> &tensor) {
+  CHECK_EQ(tensor->Dims().size(), 2);
+  return tensor->AsStridedInternal({tensor->Dims()[1], tensor->Dims()[0]},
+                                   {tensor->Strides()[1], tensor->Strides()[0]},
+                                   tensor->StorageOffset());
+}
+
+int64_t LeadingBatchRows(const std::vector<int64_t> &dims) {
+  return std::accumulate(dims.begin(), dims.end() - 1, int64_t{1},
+                         std::multiplies<int64_t>{});
+}
+
+std::shared_ptr<Tensor> Zeros(const std::vector<int64_t> &dims, DataType dtype,
+                              Device device) {
+  auto result = std::make_shared<Tensor>(dims, dtype, device);
+  if (result->NumElements() != 0) {
+    result->Fill(0.f);
+  }
+  return result;
+}
+
+// Initialize GEMM's destination directly. Repeating one row avoids both a
+// rank-dependent broadcast and the span-copy fallback for zero strides.
+std::shared_ptr<Tensor> BroadcastBias(const std::shared_ptr<Tensor> &bias,
+                                      int64_t rows) {
+  auto row = bias->AsStridedInternal(
+      {1, bias->Dims()[0]}, {0, bias->Strides()[0]}, bias->StorageOffset());
+  return Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+      {bias->GetDevice().type(), "RepeatInterleaveForward"}, row, rows,
+      int64_t{0});
+}
+
+}  // namespace
+
 namespace linear {
 std::shared_ptr<Tensor> Forward(const std::shared_ptr<Tensor> &input,
                                 const std::shared_ptr<Tensor> &weight,
@@ -48,10 +115,62 @@ std::shared_ptr<Tensor> BackwardBias(const std::shared_ptr<Tensor> &grad_output,
 
 std::vector<std::shared_ptr<Tensor>> Linear::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
-  CHECK_GE(input_tensors.size(), 2);
+  CHECK(input_tensors.size() == 2 || input_tensors.size() == 3);
   const auto &input = input_tensors[0];
   const auto &weight = input_tensors[1];
-  const auto &bias = input_tensors.size() == 3 ? input_tensors[2] : nullptr;
+  const auto bias = input_tensors.size() == 3 ? input_tensors[2] : nullptr;
+  CHECK(input && weight);
+  CHECK_GE(input->Dims().size(), 2);
+  CHECK_EQ(weight->Dims().size(), 2);
+  const auto device = input->GetDevice();
+  const auto dtype = input->Dtype();
+  const int64_t in_features = weight->Dims()[1];
+  const int64_t out_features = weight->Dims()[0];
+  CHECK_EQ(input->Dims().back(), in_features);
+  CHECK(weight->GetDevice() == device && weight->Dtype() == dtype);
+  if (bias) {
+    CHECK_EQ(bias->Dims().size(), 1);
+    CHECK_EQ(bias->Dims()[0], out_features);
+    CHECK(bias->GetDevice() == device && bias->Dtype() == dtype);
+  }
+
+  const bool try_gemm =
+      IsStridedViewMode() &&
+      (!input->IsContiguous() || !weight->IsContiguous()) &&
+      IsGemmDtype(dtype) &&
+      Dispatcher::Instance().HasKernel({device.type(), "Gemm"});
+  if (!try_gemm && input->NumElements() != 0 && out_features != 0) {
+    return {linear::Forward(input, weight, /*transpose=*/true, bias)};
+  }
+
+  const int64_t bs = LeadingBatchRows(input->Dims());
+  auto output_dims = input->Dims();
+  output_dims.back() = out_features;
+  if (bs == 0 || out_features == 0) {
+    return {std::make_shared<Tensor>(output_dims, dtype, device)};
+  }
+  auto restore_shape = [&](const std::shared_ptr<Tensor> &output) {
+    return output->AsStridedInternal(output_dims,
+                                     layout::ContiguousStrides(output_dims),
+                                     output->StorageOffset());
+  };
+  if (in_features == 0) {
+    return {bias ? restore_shape(BroadcastBias(bias, bs))
+                 : Zeros(output_dims, dtype, device)};
+  }
+
+  if (auto input_2d = CollapseTo2DView(input, bs, in_features)) {
+    auto output_2d =
+        bias ? BroadcastBias(bias, bs)
+             : std::make_shared<Tensor>(std::vector<int64_t>{bs, out_features},
+                                        dtype, device);
+    auto weight_t = Transpose2DView(weight);
+    // Include bias in the FP32 accumulator before rounding to BF16.
+    if (layout::ExecuteGemm(*input_2d, *weight_t, *output_2d, 1.f,
+                            bias ? 1.f : 0.f)) {
+      return {restore_shape(output_2d)};
+    }
+  }
 
   return {linear::Forward(input, weight, /*transpose=*/true, bias)};
 }
@@ -97,12 +216,88 @@ std::vector<std::shared_ptr<Tensor>> Linear::Backward(
   std::shared_ptr<Tensor> grad_weight = nullptr;
   std::shared_ptr<Tensor> grad_bias = nullptr;
 
-  if (need_grad_input) {
+  const auto device = grad_output->GetDevice();
+  const auto bs = LeadingBatchRows(input_dims_);
+  CHECK_EQ(grad_output->Dims().size(), input_dims_.size());
+  CHECK_EQ(grad_output->Dims().back(), out_features_);
+  CHECK(std::equal(input_dims_.begin(), input_dims_.end() - 1,
+                   grad_output->Dims().begin()));
+  const auto &operand = input ? input : weight;
+  const auto compute_dtype = operand ? operand->Dtype() : grad_output->Dtype();
+  const auto output_dtype =
+      compute_dtype == DataType::kBFLOAT16 ? DataType::kFLOAT32 : compute_dtype;
+  auto cast_grad = [&](DataType dtype) {
+    if (grad_output->Dtype() == dtype) {
+      return grad_output;
+    }
+    return Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+        {device.type(), "Cast"}, grad_output, dtype);
+  };
+
+  if (bs == 0 || in_features_ == 0 || out_features_ == 0) {
+    if (need_grad_input) {
+      grad_input = Zeros(input_dims_, output_dtype, device);
+    }
+    if (need_grad_weight) {
+      grad_weight = Zeros({out_features_, in_features_}, output_dtype, device);
+    }
+    if (need_grad_bias) {
+      if (bs == 0 || out_features_ == 0) {
+        grad_bias = Zeros({out_features_}, output_dtype, device);
+      } else {
+        // A zero-width input still contributes one bias per output row.
+        grad_bias =
+            linear::BackwardBias(cast_grad(output_dtype), out_features_);
+      }
+    }
+    if (bias_) {
+      return {grad_input, grad_weight, grad_bias};
+    }
+    return {grad_input, grad_weight};
+  }
+
+  const bool try_gemm_input =
+      need_grad_input && weight != nullptr &&
+      (!weight->IsContiguous() || !grad_output->IsContiguous()) &&
+      weight->GetDevice() == device && IsGemmDtype(weight->Dtype());
+  const bool try_gemm_weight =
+      need_grad_weight && input != nullptr &&
+      (!input->IsContiguous() || !grad_output->IsContiguous()) &&
+      input->GetDevice() == device && IsGemmDtype(input->Dtype());
+  if ((try_gemm_input || try_gemm_weight) && IsStridedViewMode() &&
+      Dispatcher::Instance().HasKernel({device.type(), "Gemm"})) {
+    NoGradGuard guard;
+    const auto go_2d =
+        CollapseTo2DView(cast_grad(compute_dtype), bs, out_features_);
+    if (go_2d && try_gemm_input) {
+      auto candidate =
+          std::make_shared<Tensor>(input_dims_, output_dtype, device);
+      auto gi_2d = candidate->AsStridedInternal({bs, in_features_},
+                                                {in_features_, 1}, 0);
+      if (layout::ExecuteGemm(*go_2d, *weight, *gi_2d, 1.0f, 0.0f)) {
+        grad_input = candidate;
+      }
+    }
+    if (go_2d && try_gemm_weight) {
+      auto in_2d = CollapseTo2DView(input, bs, in_features_);
+      if (in_2d) {
+        auto candidate = std::make_shared<Tensor>(
+            std::vector<int64_t>{out_features_, in_features_}, output_dtype,
+            device);
+        auto go_2d_t = Transpose2DView(go_2d);
+        if (layout::ExecuteGemm(*go_2d_t, *in_2d, *candidate, 1.0f, 0.0f)) {
+          grad_weight = candidate;
+        }
+      }
+    }
+  }
+
+  if (need_grad_input && !grad_input) {
     grad_input =
         linear::BackwardInput(weight, grad_output, /*transpose=*/true,
                               in_features_, out_features_, input_dims_);
   }
-  if (need_grad_weight) {
+  if (need_grad_weight && !grad_weight) {
     grad_weight = linear::BackwardWeight(input, grad_output, /*transpose=*/true,
                                          in_features_, out_features_);
   }
