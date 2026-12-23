@@ -8,6 +8,7 @@
 #include <memory>
 #include <ostream>
 #include <random>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -296,16 +297,19 @@ void BatchNorm2d::FlushNumBatchesTracked() const {
     return;
   }
   const auto &buf = buffers_.at(kBufferNumBatchesName);
+  CHECK(buf->Dtype() == DataType::kINT64 && buf->NumElements() == 1);
   auto host = std::make_shared<Tensor>(buf->To(Device()));
   *static_cast<int64_t *>(host->DataPtr()) += pending_batches_tracked_;
   buf->CopyFrom(*host);
   pending_batches_tracked_ = 0;
 }
 
-std::unordered_map<std::string, std::shared_ptr<Tensor>>
-BatchNorm2d::StateDict() const {
-  FlushNumBatchesTracked();
-  return Module::StateDict();
+const std::shared_ptr<Tensor> &BatchNorm2d::buffer(
+    const std::string &name) const {
+  if (name == kBufferNumBatchesName) {
+    FlushNumBatchesTracked();
+  }
+  return Module::buffer(name);
 }
 
 ShardedStateDict BatchNorm2d::BuildShardedStateDict(

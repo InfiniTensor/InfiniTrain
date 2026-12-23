@@ -92,7 +92,7 @@ class Module : public std::enable_shared_from_this<Module> {
   void RegisterBuffer(const std::string &name,
                       const std::shared_ptr<Tensor> &buffer);
   bool has_buffer(const std::string &name) const;
-  const std::shared_ptr<Tensor> &buffer(const std::string &name) const;
+  virtual const std::shared_ptr<Tensor> &buffer(const std::string &name) const;
 
   // Recursively switch training mode, mirroring torch.nn.Module.train/eval.
   // Affects behaviour of modules such as BatchNorm2d and Dropout.

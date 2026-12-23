@@ -126,8 +126,8 @@ const std::shared_ptr<Tensor> &Module::parameter(
 
 std::vector<std::shared_ptr<Tensor>> Module::Buffers() const {
   std::vector<std::shared_ptr<Tensor>> buffers;
-  for (auto &[_, buffer] : buffers_) {
-    buffers.push_back(buffer);
+  for (const auto &[name, _] : buffers_) {
+    buffers.push_back(buffer(name));
   }
   for (auto &[_, module] : modules_) {
     for (auto &buffer : module->Buffers()) {
@@ -242,8 +242,8 @@ std::unordered_map<std::string, std::shared_ptr<Tensor>> Module::StateDict()
   for (auto &[name, param] : parameters_) {
     state.emplace(name, param);
   }
-  for (auto &[name, buffer] : buffers_) {
-    state.emplace(name, buffer);
+  for (const auto &[name, _] : buffers_) {
+    state.emplace(name, buffer(name));
   }
   for (auto &[name, module] : modules_) {
     if (name.starts_with("__pp")) {
@@ -464,7 +464,13 @@ void Module::To(DataType dtype) {
     new_parameters.emplace(name, std::make_shared<Tensor>(param->To(dtype)));
   }
   for (auto &[name, buffer] : buffers_) {
-    new_buffers.emplace(name, std::make_shared<Tensor>(buffer->To(dtype)));
+    // Integer counters and masks keep their storage type across precision
+    // changes.
+    if (IsFloatingPointDType(buffer->Dtype())) {
+      new_buffers.emplace(name, std::make_shared<Tensor>(buffer->To(dtype)));
+    } else {
+      new_buffers.emplace(name, buffer);
+    }
   }
   parameters_ = std::move(new_parameters);
   buffers_ = std::move(new_buffers);

@@ -363,6 +363,16 @@ int main(int argc, char *argv[]) {
           : static_cast<int64_t>(train_loader.NumBatches());
   const int64_t total_iters =
       static_cast<int64_t>(FLAGS_num_epoch) * steps_per_epoch;
+  if (!FLAGS_eval_only && FLAGS_model == "mobilenetv2") {
+    // The last feature map is 1x1. Each rank needs at least two samples,
+    // including in a partial final batch. Validate before the first update.
+    const size_t tail = train_dataset->Size() % (batch_size * ddp_world_size);
+    const bool use_tail =
+        steps_per_epoch == static_cast<int64_t>(train_loader.NumBatches());
+    CHECK(batch_size > 1 && !(use_tail && tail / ddp_world_size == 1))
+        << "MobileNetV2 training requires at least two samples per rank in "
+           "every batch for BatchNorm2d. Choose another --bs (e.g. 128).";
+  }
   auto scheduler = lr_schedulers::LambdaLR::Create<lr_schedulers::LambdaLR>(
       optimizer, [total_iters](int64_t step) {
         const double progress = total_iters == 0

@@ -5,7 +5,6 @@
 #include <memory>
 #include <string>
 #include <tuple>
-#include <unordered_map>
 #include <vector>
 
 #include "infini_train/include/device.h"
@@ -150,9 +149,8 @@ class BatchNorm2d : public CloneableModule<BatchNorm2d> {
 
   // num_batches_tracked counts training forwards. Updates are accumulated on
   // the host so each step avoids device synchronisation, and flushed into the
-  // buffer tensor whenever StateDict() or BuildShardedStateDict() is called.
-  std::unordered_map<std::string, std::shared_ptr<Tensor>> StateDict()
-      const override;
+  // buffer tensor when the counter is read or checkpointed.
+  const std::shared_ptr<Tensor> &buffer(const std::string &name) const override;
   using Module::BuildShardedStateDict;
   ShardedStateDict BuildShardedStateDict(
       const ShardedStateDictBuildContext &context) const override;

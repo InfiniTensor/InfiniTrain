@@ -253,6 +253,11 @@ std::vector<std::shared_ptr<Tensor>> BatchNorm2d::Forward(
   CHECK_GE(input_tensors.size(), 3);
   const auto input = EnsureContiguous(input_tensors[0]);
   CHECK_EQ(input->Dims().size(), 4);
+  if (training_) {
+    const auto &dims = input->Dims();
+    CHECK_GT(dims[0] * dims[2] * dims[3], 1)
+        << "BatchNorm2d training requires more than one value per channel";
+  }
   for (size_t i = 1; i < input_tensors.size(); ++i) {
     if (const auto &param = input_tensors[i]) {
       CHECK(param->GetDevice() == input->GetDevice());

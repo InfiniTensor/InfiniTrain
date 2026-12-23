@@ -609,6 +609,33 @@ TEST_P(VisionOpsTest, BatchNormBuffersAreNotParameters) {
   EXPECT_TRUE(state.contains("running_var"));
   EXPECT_TRUE(state.contains("weight"));
   EXPECT_TRUE(state.contains("bias"));
+
+  auto x = MakeTensor({2, 8, 1, 1}, Device());
+  (*bn)({x});
+  bn->To(DataType::kFLOAT32);
+  const auto &count = bn->buffer("num_batches_tracked");
+  ASSERT_EQ(count->Dtype(), DataType::kINT64);
+  EXPECT_EQ(*static_cast<const int64_t *>(count->DataPtr()), 1);
+  bn->To(DataType::kBFLOAT16);
+  EXPECT_EQ(bn->StateDict().at("num_batches_tracked")->Dtype(),
+            DataType::kINT64);
+  bn->To(DataType::kFLOAT32);
+  (*bn)({x});
+  const auto saved = bn->StateDict();
+  EXPECT_EQ(
+      *static_cast<const int64_t *>(saved.at("num_batches_tracked")->DataPtr()),
+      2);
+}
+
+TEST(VisionBatchNormTest, SingleValuePerChannelRequiresRunningStats) {
+  nn::BatchNorm2d bn(3);
+  auto x = MakeTensor({1, 3, 1, 1}, Device());
+  EXPECT_DEATH(bn({x}), "more than one value per channel");
+  bn.eval();
+  EXPECT_EQ(bn({x})[0]->Dims(), x->Dims());
+  nn::BatchNorm2d untracked(3, 1e-5f, 0.1f, true, false);
+  untracked.eval();
+  EXPECT_DEATH(untracked({x}), "more than one value per channel");
 }
 
 TEST_P(VisionOpsTest, SgdMomentumMatchesPyTorch) {
