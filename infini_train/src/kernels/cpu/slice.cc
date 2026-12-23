@@ -1,5 +1,6 @@
 #include <stdint.h>
 
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <vector>
@@ -85,13 +86,21 @@ std::shared_ptr<Tensor> SliceBackward(
   std::vector<int64_t> new_dims;
   for (int i = 0; i < starts.size(); ++i) {
     CHECK_LE(starts[i], ends[i]);
-    CHECK_LE(0, steps[i]);
-    new_dims.push_back((ends[i] - starts[i] + steps[i] - 1) / steps[i]);
+    CHECK_GT(steps[i], 0);
+    new_dims.push_back(
+        ends[i] > starts[i] ? (ends[i] - starts[i] - 1) / steps[i] + 1 : 0);
   }
 
-  auto new_tensor = std::make_shared<Tensor>(input->Dims(), input->Dtype(),
-                                             input->GetDevice());
+  auto new_tensor = std::make_shared<Tensor>(
+      input->Dims(), grad_output->Dtype(), grad_output->GetDevice());
   new_tensor->Fill(0.0);
+  if (grad_output->NumElements() == 0) {
+    return new_tensor;
+  }
+
+  const size_t elem_size = kDataTypeToSize.at(grad_output->Dtype());
+  auto *dst_bytes = static_cast<uint8_t *>(new_tensor->DataPtr());
+  const auto *src_bytes = static_cast<const uint8_t *>(grad_output->DataPtr());
 
   std::vector<int64_t> src_strides(dims.size());
   int64_t stride = 1;
@@ -118,8 +127,9 @@ std::shared_ptr<Tensor> SliceBackward(
         src_offset += src_index[i] * src_strides[i];
         dst_offset += dst_index[i] * dst_strides[i];
       }
-      static_cast<float *>(new_tensor->DataPtr())[src_offset] =
-          static_cast<const float *>(grad_output->DataPtr())[dst_offset];
+      std::memcpy(dst_bytes + static_cast<size_t>(src_offset) * elem_size,
+                  src_bytes + static_cast<size_t>(dst_offset) * elem_size,
+                  elem_size);
       return;
     }
 

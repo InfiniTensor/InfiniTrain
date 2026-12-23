@@ -194,10 +194,15 @@ class Slice : public Function {
   std::vector<std::shared_ptr<Tensor>> Backward(
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
+  bool AcceptsNonContiguousInputs(Device::DeviceType device_type) const override;
+
  private:
   const std::vector<int64_t> starts_;
   const std::vector<int64_t> ends_;
   const std::vector<int64_t> steps_;
+  std::vector<int64_t> norm_starts_;
+  std::vector<int64_t> norm_ends_;
+  std::vector<int64_t> norm_steps_;
 };
 
 }  // namespace infini_train::autograd

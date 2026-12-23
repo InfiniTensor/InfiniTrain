@@ -463,6 +463,104 @@ std::shared_ptr<Tensor> Tensor::MakePermuteViewNoGrad(
   return MakeStridedView(input, new_dims, new_strides, input->StorageOffset());
 }
 
+void Tensor::NormalizeSliceParams(const std::vector<int64_t> &dims,
+                                  const std::vector<int64_t> &starts,
+                                  const std::vector<int64_t> &ends,
+                                  const std::vector<int64_t> &steps,
+                                  std::vector<int64_t> *norm_starts,
+                                  std::vector<int64_t> *norm_ends,
+                                  std::vector<int64_t> *norm_steps,
+                                  std::vector<int64_t> *out_dims) {
+  const size_t ndim = dims.size();
+  CHECK_EQ(starts.size(), ndim) << "Tensor::Slice: starts rank mismatch.";
+  CHECK_EQ(ends.size(), ndim) << "Tensor::Slice: ends rank mismatch.";
+  CHECK_EQ(steps.size(), ndim) << "Tensor::Slice: steps rank mismatch.";
+
+  norm_starts->resize(ndim);
+  norm_ends->resize(ndim);
+  norm_steps->resize(ndim);
+  out_dims->resize(ndim);
+
+  for (size_t i = 0; i < ndim; ++i) {
+    const int64_t dim_size = dims[i];
+    const int64_t step = steps[i];
+    CHECK_GT(step, 0)
+        << "Tensor::Slice: step must be strictly positive (dim=" << i
+        << ", step=" << step << "; step=0 and negative steps are unsupported).";
+
+    int64_t s = starts[i];
+    if (s < 0) {
+      s += dim_size;
+    }
+    s = std::clamp<int64_t>(s, 0, dim_size);
+
+    int64_t e = ends[i];
+    if (e < 0) {
+      e += dim_size;
+    }
+    e = std::clamp<int64_t>(e, 0, dim_size);
+    if (e < s) {
+      e = s;
+    }
+
+    const int64_t out_d = (e > s) ? ((e - s - 1) / step + 1) : 0;
+    (*norm_starts)[i] = s;
+    (*norm_ends)[i] = e;
+    (*norm_steps)[i] = step;
+    (*out_dims)[i] = out_d;
+  }
+}
+
+std::shared_ptr<Tensor> Tensor::MakeSliceViewNoGrad(
+    const std::shared_ptr<Tensor> &input, const std::vector<int64_t> &starts,
+    const std::vector<int64_t> &ends, const std::vector<int64_t> &steps) {
+  CHECK_NOTNULL(input);
+  const auto &in_dims = input->Dims();
+  const auto &in_strides = input->Strides();
+  const size_t ndim = in_dims.size();
+
+  std::vector<int64_t> norm_starts, norm_ends, norm_steps, new_dims;
+  NormalizeSliceParams(in_dims, starts, ends, steps, &norm_starts, &norm_ends,
+                       &norm_steps, &new_dims);
+
+  bool is_empty = false;
+  for (int64_t d : new_dims) {
+    if (d == 0) {
+      is_empty = true;
+      break;
+    }
+  }
+
+  const unsigned __int128 max_i64 =
+      static_cast<unsigned __int128>(std::numeric_limits<int64_t>::max());
+  std::vector<int64_t> new_strides(ndim, 0);
+  unsigned __int128 offset_elems =
+      static_cast<unsigned __int128>(input->StorageOffset());
+
+  for (size_t i = 0; i < ndim; ++i) {
+    const unsigned __int128 s_in = static_cast<unsigned __int128>(in_strides[i]);
+    const unsigned __int128 step_u =
+        static_cast<unsigned __int128>(norm_steps[i]);
+    CHECK(step_u == 0 || s_in <= max_i64 / step_u)
+        << "Tensor::Slice: strided step multiplication overflows int64_t.";
+    new_strides[i] = static_cast<int64_t>(s_in * step_u);
+
+    if (!is_empty && norm_starts[i] > 0 && in_strides[i] > 0) {
+      const unsigned __int128 start_u =
+          static_cast<unsigned __int128>(norm_starts[i]);
+      CHECK(start_u <= max_i64 / s_in)
+          << "Tensor::Slice: start * stride overflows int64_t.";
+      const unsigned __int128 delta = start_u * s_in;
+      CHECK(delta <= max_i64 - offset_elems)
+          << "Tensor::Slice: storage offset overflows int64_t.";
+      offset_elems += delta;
+    }
+  }
+
+  return MakeStridedView(input, new_dims, new_strides,
+                         static_cast<int64_t>(offset_elems));
+}
+
 Tensor::Tensor(const float *data, const std::vector<int64_t> &dims,
                DataType dtype, Device device)
     : dims_(dims), dtype_(dtype) {
@@ -1134,6 +1232,35 @@ std::shared_ptr<Tensor> Tensor::Slice(int64_t dim, int64_t start, int64_t end,
   ends[dim] = end;
   steps[dim] = step;
   return Slice(starts, ends, steps);
+}
+
+std::shared_ptr<Tensor> Tensor::Narrow(int64_t dim, int64_t start,
+                                       int64_t length) {
+  const int64_t ndim = static_cast<int64_t>(dims_.size());
+  CHECK_GT(ndim, 0) << "Tensor::Narrow: cannot narrow a 0-D scalar tensor.";
+  if (dim < 0) {
+    dim += ndim;
+  }
+  CHECK_GE(dim, 0) << "Tensor::Narrow: dim out of range.";
+  CHECK_LT(dim, ndim) << "Tensor::Narrow: dim out of range.";
+
+  const int64_t dim_size = dims_[static_cast<size_t>(dim)];
+  int64_t norm_start = start;
+  if (norm_start < 0) {
+    norm_start += dim_size;
+  }
+  CHECK_GE(norm_start, 0) << "Tensor::Narrow: start out of range (" << start
+                          << " for dim size " << dim_size << ").";
+  CHECK_LE(norm_start, dim_size)
+      << "Tensor::Narrow: start out of range (" << start << " for dim size "
+      << dim_size << ").";
+  CHECK_GE(length, 0) << "Tensor::Narrow: length must be non-negative (got "
+                      << length << ").";
+  CHECK_LE(length, dim_size - norm_start)
+      << "Tensor::Narrow: start (" << norm_start << ") + length (" << length
+      << ") exceeds dim size (" << dim_size << ").";
+
+  return Slice(dim, norm_start, norm_start + length, 1);
 }
 
 std::shared_ptr<Tensor> Tensor::Transpose(int dim0, int dim1) {

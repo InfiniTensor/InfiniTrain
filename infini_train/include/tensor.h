@@ -106,6 +106,17 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
       const std::shared_ptr<Tensor> &input, int64_t dim0, int64_t dim1);
   static std::shared_ptr<Tensor> MakePermuteViewNoGrad(
       const std::shared_ptr<Tensor> &input, const std::vector<int64_t> &dims);
+  static std::shared_ptr<Tensor> MakeSliceViewNoGrad(
+      const std::shared_ptr<Tensor> &input, const std::vector<int64_t> &starts,
+      const std::vector<int64_t> &ends, const std::vector<int64_t> &steps);
+  static void NormalizeSliceParams(const std::vector<int64_t> &dims,
+                                   const std::vector<int64_t> &starts,
+                                   const std::vector<int64_t> &ends,
+                                   const std::vector<int64_t> &steps,
+                                   std::vector<int64_t> *norm_starts,
+                                   std::vector<int64_t> *norm_ends,
+                                   std::vector<int64_t> *norm_steps,
+                                   std::vector<int64_t> *out_dims);
 
   void SetData(const Tensor &tensor, size_t offset, bool preserve_data = false);
 
@@ -203,6 +214,7 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
                                 const std::vector<int64_t> &steps);
   std::shared_ptr<Tensor> Slice(int64_t dim, int64_t start, int64_t end,
                                 int64_t step = 1);
+  std::shared_ptr<Tensor> Narrow(int64_t dim, int64_t start, int64_t length);
 
   std::shared_ptr<Tensor> RepeatInterleave(int64_t repeat, int64_t dim);
 

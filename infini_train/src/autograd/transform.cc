@@ -262,15 +262,26 @@ std::vector<std::shared_ptr<Tensor>> Slice::Forward(
   const auto &input = input_tensors[0];
 
   auto device = input->GetDevice().type();
+  if (core::CanUseZeroCopyView(device)) {
+    return {Tensor::MakeSliceViewNoGrad(input, starts_, ends_, steps_)};
+  }
+  std::vector<int64_t> ns, ne, nst, out_dims;
+  Tensor::NormalizeSliceParams(input->Dims(), starts_, ends_, steps_, &ns, &ne,
+                               &nst, &out_dims);
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "SliceForward"}, input, starts_, ends_, steps_)};
+      {device, "SliceForward"}, input, ns, ne, nst)};
 }
 
 void Slice::SetupContext(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors,
     const std::vector<std::shared_ptr<Tensor>> &) {
-  // FIXME(dcj): only input's dim need to be saved
+  // FIXME(dcj): only input's dim need to be saved (kept for SliceBackward
+  // kernel signature compatibility with read-only backend repos).
   const auto &input = input_tensors[0];
+  std::vector<int64_t> out_dims;
+  Tensor::NormalizeSliceParams(input->Dims(), starts_, ends_, steps_,
+                               &norm_starts_, &norm_ends_, &norm_steps_,
+                               &out_dims);
   ctx_.SaveForBackward({input});
 }
 
@@ -281,9 +292,21 @@ std::vector<std::shared_ptr<Tensor>> Slice::Backward(
   const auto &input = saved_tensors[0];
   const auto &grad_output = grad_outputs[0];
 
+  if (grad_output->NumElements() == 0) {
+    auto grad_input = std::make_shared<Tensor>(
+        input->Dims(), grad_output->Dtype(), grad_output->GetDevice());
+    grad_input->Fill(0.0);
+    return {grad_input};
+  }
+
   auto device = input->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "SliceBackward"}, grad_output, input, starts_, ends_, steps_)};
+      {device, "SliceBackward"}, grad_output, input, norm_starts_, norm_ends_,
+      norm_steps_)};
+}
+
+bool Slice::AcceptsNonContiguousInputs(Device::DeviceType device_type) const {
+  return core::CanUseZeroCopyView(device_type);
 }
 
 }  // namespace infini_train::autograd

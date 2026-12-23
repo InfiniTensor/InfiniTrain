@@ -47,13 +47,17 @@ std::shared_ptr<Tensor> SliceForward(const std::shared_ptr<Tensor> &input,
   std::vector<int64_t> new_dims;
   for (int i = 0; i < starts.size(); ++i) {
     CHECK_LE(starts[i], ends[i]);
-    CHECK_LE(0, steps[i]);
-    new_dims.push_back((ends[i] - starts[i] + steps[i] - 1) / steps[i]);
+    CHECK_GT(steps[i], 0);
+    new_dims.push_back(
+        ends[i] > starts[i] ? (ends[i] - starts[i] - 1) / steps[i] + 1 : 0);
   }
 
   auto dtype = input->Dtype();
   auto new_tensor =
       std::make_shared<Tensor>(new_dims, dtype, input->GetDevice());
+  if (new_tensor->NumElements() == 0) {
+    return new_tensor;
+  }
   // SliceForwardKernel writes every output index in [0, total_elements); no
   // Fill is needed.
 
@@ -157,14 +161,18 @@ std::shared_ptr<Tensor> SliceBackward(
   std::vector<int64_t> new_dims;
   for (int i = 0; i < starts.size(); ++i) {
     CHECK_LE(starts[i], ends[i]);
-    CHECK_LE(0, steps[i]);
-    new_dims.push_back((ends[i] - starts[i] + steps[i] - 1) / steps[i]);
+    CHECK_GT(steps[i], 0);
+    new_dims.push_back(
+        ends[i] > starts[i] ? (ends[i] - starts[i] - 1) / steps[i] + 1 : 0);
   }
 
   auto grad_output_dtype = grad_output->Dtype();
   auto grad_input = std::make_shared<Tensor>(input->Dims(), grad_output_dtype,
                                              grad_output->GetDevice());
   grad_input->Fill(0.0);
+  if (grad_output->NumElements() == 0) {
+    return grad_input;
+  }
 
   std::vector<int64_t> src_strides(dims.size());
   int64_t stride = 1;
