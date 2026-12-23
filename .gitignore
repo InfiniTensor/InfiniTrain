@@ -8,3 +8,8 @@ build/
 
 __pycache__/
 /data/
+
+/.venv/
+/runs/
+/example/cifar10/weights/
+/CMakeUserPresets.json

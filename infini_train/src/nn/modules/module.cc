@@ -49,6 +49,29 @@ std::unique_ptr<NoSyncGuard> Module::no_sync() { return nullptr; }
 
 const std::string &Module::type() const { return type_; }
 
+Module &Module::train(bool mode) {
+  std::vector<Module *> pending{this};
+  std::unordered_set<Module *> visited;
+  while (!pending.empty()) {
+    auto *current = pending.back();
+    pending.pop_back();
+    if (!visited.insert(current).second) {
+      continue;
+    }
+    current->training_ = mode;
+    for (const auto &[name, child] : current->modules_) {
+      if (child) {
+        pending.push_back(child.get());
+      }
+    }
+  }
+  return *this;
+}
+
+Module &Module::eval() { return train(false); }
+
+bool Module::training() const { return training_; }
+
 std::vector<std::shared_ptr<Tensor>> Module::Parameters() const {
   const auto &named_parameters = NamedParameters();
 

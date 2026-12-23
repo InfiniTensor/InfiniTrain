@@ -1,11 +1,14 @@
 #include <stdint.h>
 
+#include <cstring>
 #include <functional>
 #include <memory>
+#include <unordered_map>
 #include <vector>
 
 #include "glog/logging.h"
 
+#include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
@@ -47,6 +50,7 @@ std::shared_ptr<Tensor> SliceForward(const std::shared_ptr<Tensor> &input,
   std::vector<int64_t> dst_index(new_dims.size(), 0);
   std::vector<int64_t> src_index(dims.size(), 0);
 
+  const size_t element_size = kDataTypeToSize.at(input->Dtype());
   std::function<void(int)> recurse = [&](int d) {
     if (d == dims.size()) {
       int64_t src_offset = 0;
@@ -55,8 +59,11 @@ std::shared_ptr<Tensor> SliceForward(const std::shared_ptr<Tensor> &input,
         src_offset += src_index[i] * src_strides[i];
         dst_offset += dst_index[i] * dst_strides[i];
       }
-      static_cast<float *>(new_tensor->DataPtr())[dst_offset] =
-          static_cast<const float *>(input->DataPtr())[src_offset];
+      std::memcpy(static_cast<char *>(new_tensor->DataPtr()) +
+                      dst_offset * element_size,
+                  static_cast<const char *>(input->DataPtr()) +
+                      src_offset * element_size,
+                  element_size);
       return;
     }
 
@@ -110,6 +117,7 @@ std::shared_ptr<Tensor> SliceBackward(
   std::vector<int64_t> dst_index(new_dims.size(), 0);
   std::vector<int64_t> src_index(dims.size(), 0);
 
+  const size_t element_size = kDataTypeToSize.at(input->Dtype());
   std::function<void(int)> recurse = [&](int d) {
     if (d == dims.size()) {
       int64_t src_offset = 0;
@@ -118,8 +126,11 @@ std::shared_ptr<Tensor> SliceBackward(
         src_offset += src_index[i] * src_strides[i];
         dst_offset += dst_index[i] * dst_strides[i];
       }
-      static_cast<float *>(new_tensor->DataPtr())[src_offset] =
-          static_cast<const float *>(grad_output->DataPtr())[dst_offset];
+      std::memcpy(static_cast<char *>(new_tensor->DataPtr()) +
+                      src_offset * element_size,
+                  static_cast<const char *>(grad_output->DataPtr()) +
+                      dst_offset * element_size,
+                  element_size);
       return;
     }
 

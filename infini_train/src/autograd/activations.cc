@@ -4,11 +4,43 @@
 
 #include "glog/logging.h"
 
+#include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
 
 namespace infini_train::autograd {
+ReLU::ReLU(bool capped) : Function(kType), capped_(capped) {}
+
+std::vector<std::shared_ptr<Tensor>> ReLU::Forward(
+    const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
+  CHECK_EQ(input_tensors.size(), 1);
+  const auto &input = input_tensors[0];
+  CHECK(input->Dtype() == DataType::kFLOAT32);
+  CHECK(input->IsContiguous());
+  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+      {input->GetDevice().type(), "ReLUForward"}, input, capped_)};
+}
+
+void ReLU::SetupContext(
+    const std::vector<std::shared_ptr<Tensor>> &input_tensors,
+    const std::vector<std::shared_ptr<Tensor>> &) {
+  ctx_.SaveForBackward({input_tensors[0]});
+}
+
+std::vector<std::shared_ptr<Tensor>> ReLU::Backward(
+    const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
+  auto saved = ctx_.GetSavedTensors();
+  CHECK_EQ(saved.size(), 1);
+  CHECK_EQ(grad_outputs.size(), 1);
+  CHECK(grad_outputs[0]->Dtype() == DataType::kFLOAT32);
+  CHECK(grad_outputs[0]->GetDevice() == saved[0]->GetDevice());
+  CHECK(grad_outputs[0]->Dims() == saved[0]->Dims());
+  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+      {saved[0]->GetDevice().type(), "ReLUBackward"}, saved[0], grad_outputs[0],
+      capped_)};
+}
+
 std::vector<std::shared_ptr<Tensor>> Sigmoid::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);

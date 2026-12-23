@@ -65,16 +65,33 @@ inline constexpr std::string_view kAdamOptimizerPrefix = "adam.";
 inline constexpr std::string_view kAdamFirstMomentPrefix = "adam.m.";
 inline constexpr std::string_view kAdamSecondMomentPrefix = "adam.v.";
 inline constexpr std::string_view kAdamStepKey = "adam.t";
+inline constexpr std::string_view kSGDMomentumPrefix = "sgd.momentum.";
 
 class SGD : public Optimizer {
  public:
   SGD(const std::vector<std::shared_ptr<Tensor>> &params, float learning_rate);
   SGD(const NamedParameterList &named_params, float learning_rate);
+  SGD(const std::vector<std::shared_ptr<Tensor>> &params, float learning_rate,
+      float momentum, float weight_decay);
+  SGD(const NamedParameterList &named_params, float learning_rate,
+      float momentum, float weight_decay);
 
   void Step() override;
+  void set_learning_rate(float lr) override;
+  std::unordered_map<std::string, std::shared_ptr<Tensor>> StateDict()
+      const override;
+  void LoadStateDict(
+      const std::unordered_map<std::string, std::shared_ptr<Tensor>>
+          &state_dict) override;
 
   static OptimizerCreator Create(float learning_rate);
   static OptimizerCreatorNamed CreateNamed(float learning_rate);
+
+ private:
+  void ValidateParameters() const;
+  const float momentum_;
+  const float weight_decay_;
+  std::vector<std::shared_ptr<Tensor>> momentum_buffers_;
 };
 
 class Adam : public Optimizer {

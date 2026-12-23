@@ -1,0 +1,69 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 28,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "vision-base",
+      "hidden": true,
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "BUILD_TEST": "ON"
+      }
+    },
+    {
+      "name": "vision-cpu",
+      "inherits": "vision-base",
+      "cacheVariables": {
+        "USE_CUDA": "OFF",
+        "USE_NCCL": "OFF"
+      }
+    },
+    {
+      "name": "vision-cuda-ddp",
+      "inherits": "vision-base",
+      "cacheVariables": {
+        "USE_CUDA": "ON",
+        "USE_NCCL": "ON",
+        "CMAKE_CUDA_ARCHITECTURES": "120"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "vision-cpu",
+      "configurePreset": "vision-cpu"
+    },
+    {
+      "name": "vision-cuda-ddp",
+      "configurePreset": "vision-cuda-ddp"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "vision-cpu",
+      "configurePreset": "vision-cpu",
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error"
+      }
+    },
+    {
+      "name": "vision-cuda-ddp",
+      "configurePreset": "vision-cuda-ddp",
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error"
+      }
+    }
+  ]
+}

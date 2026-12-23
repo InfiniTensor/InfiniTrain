@@ -10,6 +10,23 @@ class Tensor;
 }
 
 namespace infini_train::autograd {
+class ReLU : public Function {
+ public:
+  static constexpr char kType[] = "ReLUFunction";
+
+  explicit ReLU(bool capped = false);
+  std::vector<std::shared_ptr<Tensor>> Forward(
+      const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
+  void SetupContext(
+      const std::vector<std::shared_ptr<Tensor>> &input_tensors,
+      const std::vector<std::shared_ptr<Tensor>> &output_tensors) override;
+  std::vector<std::shared_ptr<Tensor>> Backward(
+      const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
+
+ private:
+  bool capped_;
+};
+
 class Sigmoid : public Function {
  public:
   static constexpr char kType[] = "SigmoidFunction";

@@ -30,45 +30,27 @@ std::shared_ptr<Tensor> CrossEntropyForward(
                                      1, std::multiplies<int64_t>{});
   const int num_classes = *input_dims.rbegin();
 
+  const bool byte_targets = target->Dtype() == DataType::kUINT8;
+  CHECK(byte_targets || target->Dtype() == DataType::kINT64)
+      << "Unsupported target data type: " << static_cast<int>(target->Dtype());
+  const auto *logits = static_cast<const float *>(input->DataPtr());
+  double loss_sum = 0.0;
+  for (int64_t i = 0; i < bs; ++i) {
+    const float *row = logits + i * num_classes;
+    const float max_logit = *std::max_element(row, row + num_classes);
+    float sum_exp = 0.0f;
+    for (int j = 0; j < num_classes; ++j) {
+      sum_exp += std::exp(row[j] - max_logit);
+    }
+    const int64_t label =
+        byte_targets ? static_cast<const uint8_t *>(target->DataPtr())[i]
+                     : static_cast<const int64_t *>(target->DataPtr())[i];
+    loss_sum +=
+        std::log(sum_exp) + (static_cast<double>(max_logit) - row[label]);
+  }
   auto output =
       std::make_shared<Tensor>(std::vector<int64_t>{}, DataType::kFLOAT32);
-  static_cast<float *>(output->DataPtr())[0] = 0.0f;
-  for (int64_t i = 0; i < bs; ++i) {
-    float max_logit = kNegativeInfinity;
-    for (int64_t j = 0; j < num_classes; ++j) {
-      max_logit = std::max(
-          max_logit,
-          static_cast<const float *>(input->DataPtr())[i * num_classes + j]);
-    }
-    float sum_exp = 0.0f;
-    for (int64_t j = 0; j < num_classes; ++j) {
-      sum_exp += exp(
-          static_cast<const float *>(input->DataPtr())[i * num_classes + j] -
-          max_logit);
-    }
-    // TODO(dcj): support multi datatypes later
-    if (target->Dtype() == DataType::kUINT8) {
-      static_cast<float *>(output->DataPtr())[0] -=
-          log(exp(static_cast<const float *>(
-                      input->DataPtr())[i * num_classes +
-                                        static_cast<const uint8_t *>(
-                                            target->DataPtr())[i]] -
-                  max_logit) /
-              sum_exp);
-    } else if (target->Dtype() == DataType::kINT64) {
-      static_cast<float *>(output->DataPtr())[0] -=
-          log(exp(static_cast<const float *>(
-                      input->DataPtr())[i * num_classes +
-                                        static_cast<const int64_t *>(
-                                            target->DataPtr())[i]] -
-                  max_logit) /
-              sum_exp);
-    } else {
-      LOG(FATAL) << "Unsupported target data type: "
-                 << static_cast<int>(target->Dtype());
-    }
-  }
-  static_cast<float *>(output->DataPtr())[0] /= bs;
+  *static_cast<float *>(output->DataPtr()) = static_cast<float>(loss_sum / bs);
   return {output};
 }
 
