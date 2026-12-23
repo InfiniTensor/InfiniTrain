@@ -5,6 +5,7 @@
 #include <cstring>
 #include <memory>
 #include <ostream>
+#include <utility>
 #include <vector>
 
 #include <cub/block/block_reduce.cuh>
@@ -1948,10 +1949,13 @@ std::shared_ptr<Tensor> Conv2dForward(const std::shared_ptr<Tensor> &input,
 
   const Conv2dAlgo algo = GetConv2dAlgo();
 #ifdef USE_CUDNN_VISION
-  if (algo == Conv2dAlgo::kAuto && groups == 1 && !bias && in_c > 1 &&
-      core::cuda::TryCudnnConv(core::cuda::ConvPass::kForward, cuda_stream,
-                               *input, *weight, *output, stride_h, stride_w,
-                               padding_h, padding_w)) {
+  const auto cudnn_mode = nn::vision::GetCudnnVisionMode();
+  if (cudnn_mode != nn::vision::CudnnVisionMode::kOff &&
+      algo == Conv2dAlgo::kAuto && groups == 1 && !bias && in_c > 1 &&
+      core::cuda::TryCudnnConv(
+          core::cuda::ConvPass::kForward, cuda_stream, *input, *weight, *output,
+          stride_h, stride_w, padding_h, padding_w,
+          cudnn_mode == nn::vision::CudnnVisionMode::kDeterministic)) {
     return output;
   }
 #endif
@@ -2539,10 +2543,13 @@ std::shared_ptr<Tensor> Conv2dBackwardInput(
   const int in_w_log2 = Log2IfPowerOfTwo(in_w);
 
 #ifdef USE_CUDNN_VISION
-  if (algo == Conv2dAlgo::kAuto && groups == 1 && in_c > 1 &&
-      core::cuda::TryCudnnConv(core::cuda::ConvPass::kInputGrad, cuda_stream,
-                               *grad_input, *weight, *grad_out_promoted,
-                               stride_h, stride_w, padding_h, padding_w)) {
+  const auto cudnn_mode = nn::vision::GetCudnnVisionMode();
+  if (cudnn_mode != nn::vision::CudnnVisionMode::kOff &&
+      algo == Conv2dAlgo::kAuto && groups == 1 && in_c > 1 &&
+      core::cuda::TryCudnnConv(
+          core::cuda::ConvPass::kInputGrad, cuda_stream, *grad_input, *weight,
+          *grad_out_promoted, stride_h, stride_w, padding_h, padding_w,
+          cudnn_mode == nn::vision::CudnnVisionMode::kDeterministic)) {
     return grad_input;
   }
 #endif
@@ -3116,10 +3123,13 @@ std::shared_ptr<Tensor> Conv2dBackwardWeight(
   const int in_c_log2 = Log2IfPowerOfTwo(in_c);
 
 #ifdef USE_CUDNN_VISION
-  if (algo == Conv2dAlgo::kAuto && groups == 1 && in_c > 1 &&
-      core::cuda::TryCudnnConv(core::cuda::ConvPass::kWeightGrad, cuda_stream,
-                               *input, *grad_weight, *grad_out_promoted,
-                               stride_h, stride_w, padding_h, padding_w)) {
+  const auto cudnn_mode = nn::vision::GetCudnnVisionMode();
+  if (cudnn_mode != nn::vision::CudnnVisionMode::kOff &&
+      algo == Conv2dAlgo::kAuto && groups == 1 && in_c > 1 &&
+      core::cuda::TryCudnnConv(
+          core::cuda::ConvPass::kWeightGrad, cuda_stream, *input, *grad_weight,
+          *grad_out_promoted, stride_h, stride_w, padding_h, padding_w,
+          cudnn_mode == nn::vision::CudnnVisionMode::kDeterministic)) {
     return grad_weight;
   }
 #endif
@@ -3133,7 +3143,8 @@ std::shared_ptr<Tensor> Conv2dBackwardWeight(
          output_dtype == DataType::kFLOAT32);
     if (can_tiled_dw3x3) {
 #ifdef USE_CUDNN_VISION
-      if (algo == Conv2dAlgo::kAuto && compute_dtype == DataType::kFLOAT32) {
+      if (cudnn_mode == nn::vision::CudnnVisionMode::kDeterministic &&
+          algo == Conv2dAlgo::kAuto && compute_dtype == DataType::kFLOAT32) {
         Depthwise3x3WeightByImageKernel<<<
             in_c * 9, 32 * std::min<int64_t>(n, 8), 0, cuda_stream>>>(
             static_cast<const float *>(input->DataPtr()),
@@ -3550,6 +3561,312 @@ std::shared_ptr<Tensor> Conv2dBackwardWeight(
   return grad_weight;
 }
 
+std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>
+Conv2dBackwardInputWeight(const std::shared_ptr<Tensor> &input,
+                          const std::shared_ptr<Tensor> &weight,
+                          const std::shared_ptr<Tensor> &grad_output,
+                          int64_t stride_h, int64_t stride_w, int64_t padding_h,
+                          int64_t padding_w, int64_t groups) {
+  const auto shape = nn::vision::ValidateConv2dInputs(
+      input, weight, /*bias=*/nullptr, stride_h, stride_w, padding_h, padding_w,
+      groups, "Conv2dBackwardInputWeight");
+  const auto dy_shape =
+      nn::vision::ValidateNCHWInput(grad_output, "Conv2dBackwardInputWeight");
+  CHECK_EQ(dy_shape.n, shape.input.n);
+  CHECK_EQ(dy_shape.c, shape.out_channels);
+  CHECK_EQ(dy_shape.h, shape.out_h);
+  CHECK_EQ(dy_shape.w, shape.out_w);
+
+  const int64_t n = shape.input.n;
+  const int64_t in_c = shape.input.c;
+  const int64_t in_h = shape.input.h;
+  const int64_t in_w = shape.input.w;
+  const int64_t out_c = shape.out_channels;
+  const int64_t in_c_per_g = shape.in_channels_per_group;
+  const int64_t kh = shape.kernel_h;
+  const int64_t kw = shape.kernel_w;
+  const int64_t out_h = shape.out_h;
+  const int64_t out_w = shape.out_w;
+  const int64_t out_hw = out_h * out_w;
+  const int64_t k_per_g = in_c_per_g * kh * kw;
+
+  const auto device = input->GetDevice();
+  const auto compute_dtype = input->Dtype();
+  const auto dx_output_dtype = compute_dtype;
+  const auto dw_output_dtype = (compute_dtype == DataType::kBFLOAT16 ||
+                                compute_dtype == DataType::kFLOAT16)
+                                   ? DataType::kFLOAT32
+                                   : compute_dtype;
+  const Conv2dAlgo algo = GetConv2dAlgo();
+  const bool prefer_packed =
+      (algo != Conv2dAlgo::kBatched && algo != Conv2dAlgo::kNaive);
+  const bool is_depthwise = (groups == in_c && out_c == in_c);
+  const bool is_1x1_direct =
+      (kh == 1 && kw == 1 && stride_h == 1 && stride_w == 1 && padding_h == 0 &&
+       padding_w == 0);
+  const bool can_winograd =
+      (groups == 1 && kh == 3 && kw == 3 && stride_h == 1 && stride_w == 1 &&
+       padding_h == 1 && padding_w == 1 && in_h == out_h && in_w == out_w &&
+       in_h >= 2 && in_w >= 2 && dw_output_dtype == DataType::kFLOAT32);
+  const int64_t tiles_h = (in_h + 1) / 2;
+  const int64_t tiles_w = (in_w + 1) / 2;
+  const int64_t tiles_hw = tiles_h * tiles_w;
+  const bool use_winograd =
+      can_winograd && (algo == Conv2dAlgo::kWinograd ||
+                       (algo == Conv2dAlgo::kAuto && in_c >= 16 &&
+                        out_c >= 16 && n * tiles_hw >= 64));
+
+  bool use_cudnn_candidate = false;
+#ifdef USE_CUDNN_VISION
+  use_cudnn_candidate =
+      (nn::vision::GetCudnnVisionMode() != nn::vision::CudnnVisionMode::kOff &&
+       algo == Conv2dAlgo::kAuto && groups == 1 && in_c > 1 &&
+       compute_dtype == DataType::kFLOAT32);
+#endif
+
+  // Fuse dX + dW for standard packed Conv2d when both passes pack grad_output
+  // into [C_out, cur_n * out_hw], eliminating the duplicate dy transpose and
+  // reusing the temporary column/packed buffer between dX and dW.
+  const bool can_fuse_packed =
+      (groups == 1 && !is_depthwise && prefer_packed && !use_cudnn_candidate &&
+       n > 1 && weight->Dtype() == compute_dtype &&
+       ((is_1x1_direct && out_hw <= 128) || (!is_1x1_direct && !use_winograd)));
+
+  if (!can_fuse_packed) {
+    auto grad_input =
+        Conv2dBackwardInput(weight, grad_output, input->Dims(), stride_h,
+                            stride_w, padding_h, padding_w, groups);
+    auto grad_weight =
+        Conv2dBackwardWeight(input, grad_output, weight->Dims(), stride_h,
+                             stride_w, padding_h, padding_w, groups);
+    return {std::move(grad_input), std::move(grad_weight)};
+  }
+
+  auto grad_out_promoted =
+      grad_output->Dtype() == compute_dtype
+          ? grad_output
+          : std::make_shared<Tensor>(grad_output->To(compute_dtype));
+  auto grad_input =
+      std::make_shared<Tensor>(input->Dims(), dx_output_dtype, device);
+  auto grad_weight =
+      std::make_shared<Tensor>(weight->Dims(), dw_output_dtype, device);
+
+  const auto cuda_stream =
+      dynamic_cast<core::cuda::CudaStream *>(
+          core::GetDeviceGuardImpl(device.type())->GetStream(device))
+          ->cuda_stream();
+
+  const int out_w_log2 = Log2IfPowerOfTwo(out_w);
+  const int out_hw_log2 = Log2IfPowerOfTwo(out_hw);
+  const int out_c_log2 = Log2IfPowerOfTwo(out_c);
+  const int in_c_log2 = Log2IfPowerOfTwo(in_c);
+  const int in_h_log2 = Log2IfPowerOfTwo(in_h);
+  const int in_w_log2 = Log2IfPowerOfTwo(in_w);
+
+  const size_t elem_bytes = kDataTypeToSize.at(compute_dtype);
+  const auto *x_bytes = static_cast<const uint8_t *>(input->DataPtr());
+  const auto *dy_bytes =
+      static_cast<const uint8_t *>(grad_out_promoted->DataPtr());
+  auto *dx_bytes = static_cast<uint8_t *>(grad_input->DataPtr());
+  const int64_t x_sample_bytes =
+      in_c * in_h * in_w * static_cast<int64_t>(elem_bytes);
+  const int64_t dy_sample_bytes =
+      out_c * out_hw * static_cast<int64_t>(elem_bytes);
+  const int64_t dx_sample_bytes = x_sample_bytes;
+
+  const int64_t chunk_n =
+      ComputeBatchChunkSize(n, (out_c + k_per_g) * out_hw, compute_dtype);
+  const int64_t first_n = std::min(chunk_n, n);
+  constexpr int64_t kMaxSplitKBytes = 8LL * 1024LL * 1024LL;
+  const int split_k =
+      (dw_output_dtype == DataType::kFLOAT32 && k_per_g * out_c <= 2048 &&
+       first_n * out_hw >= 32768)
+          ? ChooseBwdWeightSplitK(k_per_g, out_c, first_n * out_hw,
+                                  /*base_batches=*/1, kMaxSplitKBytes,
+                                  /*min_k_slice=*/512,
+                                  /*elem_bytes=*/sizeof(float))
+          : 1;
+  std::shared_ptr<Tensor> partial_dw =
+      split_k > 1 ? std::make_shared<Tensor>(
+                        std::vector<int64_t>{split_k, out_c * k_per_g},
+                        DataType::kFLOAT32, device)
+                  : nullptr;
+
+  auto dy_packed = chunk_n > 1
+                       ? std::make_shared<Tensor>(
+                             std::vector<int64_t>{out_c, chunk_n * out_hw},
+                             compute_dtype, device)
+                       : nullptr;
+  auto scratch_col = (is_1x1_direct && chunk_n == 1)
+                         ? nullptr
+                         : std::make_shared<Tensor>(
+                               std::vector<int64_t>{k_per_g, chunk_n * out_hw},
+                               compute_dtype, device);
+  const bool is_3x3_s2_p1 = (kh == 3 && kw == 3 && stride_h == 2 &&
+                             stride_w == 2 && padding_h == 1 && padding_w == 1);
+
+  for (int64_t n_start = 0; n_start < n; n_start += chunk_n) {
+    const int64_t cur_n = std::min(chunk_n, n - n_start);
+    const int64_t bs = cur_n * out_hw;
+    const void *x_chunk = x_bytes + n_start * x_sample_bytes;
+    const void *dy_chunk = dy_bytes + n_start * dy_sample_bytes;
+    void *dx_chunk = dx_bytes + n_start * dx_sample_bytes;
+
+    // 1) Transpose grad_output once per chunk and share across dX and dW.
+    const void *dy_ptr = dy_chunk;
+    if (cur_n > 1) {
+      core::cuda::DispatchCudaFunc<DataType::kFLOAT32, DataType::kFLOAT16,
+                                   DataType::kBFLOAT16>(
+          compute_dtype,
+          [=]<typename T>() {
+            LaunchTransposeBCStoCBS(static_cast<const T *>(dy_chunk),
+                                    static_cast<T *>(dy_packed->DataPtr()),
+                                    cur_n, out_c, out_hw, out_hw_log2,
+                                    out_c_log2, cuda_stream);
+          },
+          "CUDA PackDY Conv2dBackwardInputWeight");
+      dy_ptr = dy_packed->DataPtr();
+    }
+
+    // 2) Compute dX into scratch_col (or dx_chunk directly for 1x1 cur_n == 1),
+    // then unpack / Col2Im to dx_chunk.
+    void *dx_c_ptr =
+        (is_1x1_direct && cur_n == 1) ? dx_chunk : scratch_col->DataPtr();
+    Dispatcher::Instance().Call<void>(
+        {device.type(), "Gemm"}, device,
+        GemmParams{
+            .trans_a = GemmTranspose::kNoTranspose,
+            .trans_b = GemmTranspose::kTranspose,
+            .m = static_cast<int>(bs),
+            .n = static_cast<int>(k_per_g),
+            .k = static_cast<int>(out_c),
+            .A = dy_ptr,
+            .lda = static_cast<int>(bs),
+            .B = weight->DataPtr(),
+            .ldb = static_cast<int>(k_per_g),
+            .C = dx_c_ptr,
+            .ldc = static_cast<int>(bs),
+            .alpha = 1.0f,
+            .beta = 0.0f,
+            .batch_count = 1,
+            .input_dtype = compute_dtype,
+            .output_dtype = dx_output_dtype,
+        });
+
+    if (is_1x1_direct) {
+      if (cur_n > 1) {
+        core::cuda::DispatchCudaFunc<DataType::kFLOAT32, DataType::kFLOAT16,
+                                     DataType::kBFLOAT16>(
+            dx_output_dtype,
+            [=]<typename T>() {
+              LaunchUnpackCBStoBCS(
+                  static_cast<const T *>(scratch_col->DataPtr()),
+                  static_cast<const T *>(nullptr), static_cast<T *>(dx_chunk),
+                  cur_n, in_c, out_hw, out_hw_log2, in_c_log2, cuda_stream);
+            },
+            "CUDA Unpack1x1 Conv2dBackwardInputWeight");
+      }
+    } else {
+      const int64_t dx_total = cur_n * in_c * in_h * in_w;
+      const int num_blocks =
+          static_cast<int>((dx_total + kThreads - 1) / kThreads);
+      core::cuda::DispatchCudaFunc<DataType::kFLOAT32, DataType::kFLOAT16,
+                                   DataType::kBFLOAT16>(
+          dx_output_dtype,
+          [=]<typename T>() {
+            if (is_3x3_s2_p1) {
+              Col2ImPacked3x3S2P1Kernel<<<num_blocks, kThreads, 0,
+                                          cuda_stream>>>(
+                  static_cast<const T *>(scratch_col->DataPtr()),
+                  static_cast<T *>(dx_chunk), cur_n, in_c, in_h, in_w, out_h,
+                  out_w, in_w_log2, in_h_log2, in_c_log2);
+            } else {
+              Col2ImPackedKernel<<<num_blocks, kThreads, 0, cuda_stream>>>(
+                  static_cast<const T *>(scratch_col->DataPtr()),
+                  static_cast<T *>(dx_chunk), cur_n, in_c, in_h, in_w, kh, kw,
+                  stride_h, stride_w, padding_h, padding_w, out_h, out_w,
+                  in_w_log2, in_h_log2, in_c_log2);
+            }
+          },
+          "CUDA Col2ImPacked Conv2dBackwardInputWeight");
+    }
+
+    // 3) Pack input into the same scratch_col buffer and compute dW reusing
+    // dy_ptr.
+    const void *a_ptr = x_chunk;
+    if (is_1x1_direct) {
+      if (cur_n > 1) {
+        core::cuda::DispatchCudaFunc<DataType::kFLOAT32, DataType::kFLOAT16,
+                                     DataType::kBFLOAT16>(
+            compute_dtype,
+            [=]<typename T>() {
+              LaunchTransposeBCStoCBS(static_cast<const T *>(x_chunk),
+                                      static_cast<T *>(scratch_col->DataPtr()),
+                                      cur_n, in_c, out_hw, out_hw_log2,
+                                      in_c_log2, cuda_stream);
+            },
+            "CUDA PackX1x1 Conv2dBackwardInputWeight");
+        a_ptr = scratch_col->DataPtr();
+      }
+    } else {
+      const int col_blocks =
+          static_cast<int>((k_per_g * bs + kThreads - 1) / kThreads);
+      core::cuda::DispatchCudaFunc<DataType::kFLOAT32, DataType::kFLOAT16,
+                                   DataType::kBFLOAT16>(
+          compute_dtype,
+          [=]<typename T>() {
+            Im2ColPackedKernel<<<col_blocks, kThreads, 0, cuda_stream>>>(
+                static_cast<const T *>(x_chunk),
+                static_cast<T *>(scratch_col->DataPtr()), cur_n, in_c, in_h,
+                in_w, kh, kw, stride_h, stride_w, padding_h, padding_w, out_h,
+                out_w, out_w_log2, out_hw_log2);
+          },
+          "CUDA Im2ColPacked Conv2dBackwardInputWeight");
+      a_ptr = scratch_col->DataPtr();
+    }
+
+    const int cur_split_k = (split_k > 1 && bs % split_k == 0) ? split_k : 1;
+    const int64_t k_slice = bs / cur_split_k;
+    void *dw_c_ptr =
+        split_k > 1 ? partial_dw->DataPtr() : grad_weight->DataPtr();
+
+    Dispatcher::Instance().Call<void>(
+        {device.type(), "Gemm"}, device,
+        GemmParams{
+            .trans_a = GemmTranspose::kTranspose,
+            .trans_b = GemmTranspose::kNoTranspose,
+            .m = static_cast<int>(k_per_g),
+            .n = static_cast<int>(out_c),
+            .k = static_cast<int>(k_slice),
+            .A = a_ptr,
+            .lda = static_cast<int>(bs),
+            .B = dy_ptr,
+            .ldb = static_cast<int>(bs),
+            .C = dw_c_ptr,
+            .ldc = static_cast<int>(k_per_g),
+            .alpha = 1.0f,
+            .beta = n_start == 0 ? 0.0f : 1.0f,
+            .batch_count = cur_split_k,
+            .stride_a = cur_split_k > 1 ? static_cast<long long>(k_slice) : 0LL,
+            .stride_b = cur_split_k > 1 ? static_cast<long long>(k_slice) : 0LL,
+            .stride_c =
+                cur_split_k > 1 ? static_cast<long long>(out_c * k_per_g) : 0LL,
+            .input_dtype = compute_dtype,
+            .output_dtype = dw_output_dtype,
+        });
+  }
+
+  if (split_k > 1) {
+    const int64_t elems = out_c * k_per_g;
+    const int r_blocks = static_cast<int>((elems + kThreads - 1) / kThreads);
+    ReduceSplitKFloatKernel<<<r_blocks, kThreads, 0, cuda_stream>>>(
+        static_cast<const float *>(partial_dw->DataPtr()),
+        static_cast<float *>(grad_weight->DataPtr()), elems, split_k);
+  }
+
+  return {std::move(grad_input), std::move(grad_weight)};
+}
+
 std::shared_ptr<Tensor> Conv2dBackwardBias(
     const std::shared_ptr<Tensor> &grad_output) {
   const auto dy_shape =
@@ -3606,6 +3923,7 @@ std::shared_ptr<Tensor> Conv2dBackwardBias(
 REGISTER_CUDA_CONV2D_KERNEL(Conv2dForward)
 REGISTER_CUDA_CONV2D_KERNEL(Conv2dBackwardInput)
 REGISTER_CUDA_CONV2D_KERNEL(Conv2dBackwardWeight)
+REGISTER_CUDA_CONV2D_KERNEL(Conv2dBackwardInputWeight)
 REGISTER_CUDA_CONV2D_KERNEL(Conv2dBackwardBias)
 
 #undef REGISTER_CUDA_CONV2D_KERNEL

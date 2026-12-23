@@ -186,7 +186,9 @@ std::vector<std::shared_ptr<Tensor>> BatchNorm2d::Backward(
 
   auto device = input->GetDevice().type();
 #ifdef USE_CUDNN_VISION
-  if (input->GetDevice().IsCUDA() && training_ && track_running_stats_ &&
+  if (nn::vision::GetCudnnVisionMode() ==
+          nn::vision::CudnnVisionMode::kDeterministic &&
+      input->GetDevice().IsCUDA() && training_ && track_running_stats_ &&
       has_affine_ && input->Dtype() == DataType::kFLOAT32 &&
       input->NumElements() > weight->NumElements() &&
       input->NumElements() <= INT32_MAX) {

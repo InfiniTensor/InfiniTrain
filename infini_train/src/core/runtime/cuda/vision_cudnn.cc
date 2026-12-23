@@ -1,6 +1,7 @@
 #include "infini_train/src/core/runtime/cuda/vision_cudnn.h"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -12,6 +13,7 @@
 
 #include "glog/logging.h"
 
+#include "infini_train/include/common/cuda/common_cuda.h"
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
@@ -30,18 +32,92 @@ void CheckCudnn(cudnnStatus_t status) {
   }
 }
 
-using ConvKey = std::array<int64_t, 13>;
+using ConvKey = std::array<int64_t, 14>;
+using BatchNormKey = std::array<int64_t, 4>;
+
+struct Descriptor {
+  cudnnTensorDescriptor_t value = nullptr;
+  Descriptor() { CheckCudnn(cudnnCreateTensorDescriptor(&value)); }
+  Descriptor(const Descriptor &) = delete;
+  Descriptor &operator=(const Descriptor &) = delete;
+  ~Descriptor() {
+    if (value != nullptr) {
+      cudnnDestroyTensorDescriptor(value);
+    }
+  }
+};
+
+struct BatchNormDescriptors {
+  Descriptor data, stats;
+  explicit BatchNormDescriptors(const Tensor &input) {
+    const auto &d = input.Dims();
+    CheckCudnn(cudnnSetTensor4dDescriptor(data.value, CUDNN_TENSOR_NCHW,
+                                          CUDNN_DATA_FLOAT, d[0], d[1], d[2],
+                                          d[3]));
+    CheckCudnn(cudnnDeriveBNTensorDescriptor(stats.value, data.value,
+                                             CUDNN_BATCHNORM_SPATIAL));
+  }
+};
 
 struct Context {
+  static constexpr size_t kMaxCachedWorkspaceBytes = 64ULL * 1024ULL * 1024ULL;
+
   cudnnHandle_t handle = nullptr;
+  cudaStream_t last_stream = nullptr;
   std::map<ConvKey, std::optional<fe::ExecutionPlan>> plans;
+  std::map<BatchNormKey, std::unique_ptr<BatchNormDescriptors>> bn_descs;
+  void *workspace = nullptr;
+  size_t workspace_bytes = 0;
 
   Context() { CheckCudnn(cudnnCreate(&handle)); }
   Context(const Context &) = delete;
   Context &operator=(const Context &) = delete;
   ~Context() {
+    if (workspace != nullptr) {
+      (void)cudaFree(workspace);
+      workspace = nullptr;
+      workspace_bytes = 0;
+    }
+    bn_descs.clear();
     plans.clear();
-    cudnnDestroy(handle);
+    if (handle != nullptr) {
+      cudnnDestroy(handle);
+    }
+  }
+
+  void *EnsureWorkspace(size_t bytes, cudaStream_t stream) {
+    if (bytes == 0 || bytes > kMaxCachedWorkspaceBytes) {
+      return nullptr;
+    }
+    if (workspace != nullptr && last_stream != nullptr &&
+        last_stream != stream) {
+      CUDA_CHECK(cudaStreamSynchronize(last_stream));
+    }
+    if (bytes > workspace_bytes) {
+      if (workspace != nullptr) {
+        CUDA_CHECK(cudaFree(workspace));
+        workspace = nullptr;
+        workspace_bytes = 0;
+      }
+      CUDA_CHECK(cudaMalloc(&workspace, bytes));
+      workspace_bytes = bytes;
+    }
+    last_stream = stream;
+    return workspace;
+  }
+
+  const BatchNormDescriptors &GetBatchNormDescriptors(const Tensor &input) {
+    const auto &d = input.Dims();
+    const BatchNormKey key{d[0], d[1], d[2], d[3]};
+    auto it = bn_descs.find(key);
+    if (it == bn_descs.end()) {
+      if (bn_descs.size() >= 128) {
+        bn_descs.clear();
+      }
+      it = bn_descs.emplace(key, std::make_unique<BatchNormDescriptors>(input))
+               .first;
+    }
+    return *it->second;
   }
 };
 
@@ -64,12 +140,10 @@ fe::Tensor Describe(int64_t id, const Tensor &tensor) {
       .build();
 }
 
-std::optional<fe::ExecutionPlan> MakePlan(ConvPass pass, cudnnHandle_t handle,
-                                          const Tensor &input,
-                                          const Tensor &weight,
-                                          const Tensor &output,
-                                          const int64_t *stride,
-                                          const int64_t *pad) {
+std::optional<fe::ExecutionPlan> MakePlan(
+    ConvPass pass, cudnnHandle_t handle, const Tensor &input,
+    const Tensor &weight, const Tensor &output, const int64_t *stride,
+    const int64_t *pad, bool deterministic) {
   auto x = Describe('x', input);
   auto w = Describe('w', weight);
   auto y = Describe('y', output);
@@ -109,7 +183,8 @@ std::optional<fe::ExecutionPlan> MakePlan(ConvPass pass, cudnnHandle_t handle,
                   .build();
   for (auto &cfg : heur.getEngineConfig(heur.getEngineConfigCount())) {
     auto desc = cfg->get_backend_descriptor();
-    if (fe::hasNumericalNote<CUDNN_NUMERICAL_NOTE_NONDETERMINISTIC>(desc) ||
+    if ((deterministic &&
+         fe::hasNumericalNote<CUDNN_NUMERICAL_NOTE_NONDETERMINISTIC>(desc)) ||
         fe::hasNumericalNote<CUDNN_NUMERICAL_NOTE_DOWN_CONVERT_INPUTS>(desc) ||
         fe::hasNumericalNote<CUDNN_NUMERICAL_NOTE_TENSOR_CORE>(desc)) {
       continue;
@@ -120,7 +195,7 @@ std::optional<fe::ExecutionPlan> MakePlan(ConvPass pass, cudnnHandle_t handle,
                       .setEngineConfig(cfg, graph.getTag())
                       .build();
       // FFT input gradients can require more than 1.5 GiB even on 4x4
-      // maps. Keep looking for a smaller deterministic plan in that case.
+      // maps. Keep looking for a smaller plan in that case.
       constexpr int64_t kInputGradWorkspaceLimit = 512LL * 1024 * 1024;
       if (pass == ConvPass::kInputGrad &&
           plan.getWorkspaceSize() > kInputGradWorkspaceLimit) {
@@ -136,31 +211,12 @@ std::optional<fe::ExecutionPlan> MakePlan(ConvPass pass, cudnnHandle_t handle,
   }
   return std::nullopt;
 }
-
-struct Descriptor {
-  cudnnTensorDescriptor_t value = nullptr;
-  Descriptor() { CheckCudnn(cudnnCreateTensorDescriptor(&value)); }
-  Descriptor(const Descriptor &) = delete;
-  Descriptor &operator=(const Descriptor &) = delete;
-  ~Descriptor() { cudnnDestroyTensorDescriptor(value); }
-};
-
-struct BatchNormDescriptors {
-  Descriptor data, stats;
-  explicit BatchNormDescriptors(const Tensor &input) {
-    const auto &d = input.Dims();
-    CheckCudnn(cudnnSetTensor4dDescriptor(data.value, CUDNN_TENSOR_NCHW,
-                                          CUDNN_DATA_FLOAT, d[0], d[1], d[2],
-                                          d[3]));
-    CheckCudnn(cudnnDeriveBNTensorDescriptor(stats.value, data.value,
-                                             CUDNN_BATCHNORM_SPATIAL));
-  }
-};
 }  // namespace
 
 bool TryCudnnConv(ConvPass pass, cudaStream_t stream, Tensor &input,
                   Tensor &weight, Tensor &output, int64_t stride_h,
-                  int64_t stride_w, int64_t pad_h, int64_t pad_w) {
+                  int64_t stride_w, int64_t pad_h, int64_t pad_w,
+                  bool deterministic) {
   for (auto *tensor : {&input, &weight, &output}) {
     if (tensor->Dtype() != DataType::kFLOAT32 ||
         reinterpret_cast<uintptr_t>(tensor->DataPtr()) % 16 != 0) {
@@ -183,21 +239,24 @@ bool TryCudnnConv(ConvPass pass, cudaStream_t stream, Tensor &input,
                     stride_w,
                     pad_h,
                     pad_w,
-                    static_cast<int64_t>(pass)};
+                    static_cast<int64_t>(pass),
+                    static_cast<int64_t>(deterministic)};
   auto it = ctx.plans.find(key);
   if (it == ctx.plans.end()) {
     const int64_t stride[] = {stride_h, stride_w};
     const int64_t pad[] = {pad_h, pad_w};
     std::optional<fe::ExecutionPlan> plan;
     try {
-      plan = MakePlan(pass, ctx.handle, input, weight, output, stride, pad);
+      plan = MakePlan(pass, ctx.handle, input, weight, output, stride, pad,
+                      deterministic);
     } catch (fe::cudnnException &e) {
       if (e.getCudnnStatus() != CUDNN_STATUS_NOT_SUPPORTED) {
         throw;
       }
     }
     if (!plan) {
-      VLOG(1) << "Using native convolution: no deterministic FP32 cuDNN plan";
+      VLOG(1) << "Using native convolution: no FP32 cuDNN plan (deterministic="
+              << deterministic << ")";
     }
     if (ctx.plans.size() >= 128) {
       ctx.plans.clear();
@@ -209,19 +268,23 @@ bool TryCudnnConv(ConvPass pass, cudaStream_t stream, Tensor &input,
   }
   const auto &plan = *it->second;
   const int64_t bytes = plan.getWorkspaceSize();
-  std::unique_ptr<Tensor> workspace;
+  std::optional<Tensor> temp_workspace;
+  void *workspace_ptr = nullptr;
   if (bytes > 0) {
-    workspace = std::make_unique<Tensor>(std::vector<int64_t>{bytes},
-                                         DataType::kUINT8, input.GetDevice());
+    workspace_ptr = ctx.EnsureWorkspace(static_cast<size_t>(bytes), stream);
+    if (workspace_ptr == nullptr) {
+      temp_workspace.emplace(std::vector<int64_t>{bytes}, DataType::kUINT8,
+                             input.GetDevice());
+      workspace_ptr = temp_workspace->DataPtr();
+    }
   }
   int64_t ids[] = {'x', 'w', 'y'};
   void *ptrs[] = {input.DataPtr(), weight.DataPtr(), output.DataPtr()};
-  auto pack =
-      fe::VariantPackBuilder()
-          .setWorkspacePointer(workspace ? workspace->DataPtr() : nullptr)
-          .setDataPointers(3, ptrs)
-          .setUids(3, ids)
-          .build();
+  auto pack = fe::VariantPackBuilder()
+                  .setWorkspacePointer(workspace_ptr)
+                  .setDataPointers(3, ptrs)
+                  .setUids(3, ids)
+                  .build();
   CheckCudnn(cudnnBackendExecute(ctx.handle, plan.get_raw_desc(),
                                  pack.get_raw_desc()));
   return true;
@@ -233,11 +296,11 @@ void CudnnBatchNormForward(cudaStream_t stream, Tensor &input, Tensor &weight,
                            float momentum, float eps) {
   DeviceGuard guard(input.GetDevice());
   auto &ctx = GetContext(input.GetDevice(), stream);
-  auto [data, stats] = BatchNormDescriptors(input);
+  const auto &descs = ctx.GetBatchNormDescriptors(input);
   const float alpha = 1.0f, beta = 0.0f;
   CheckCudnn(cudnnBatchNormalizationForwardTraining(
-      ctx.handle, CUDNN_BATCHNORM_SPATIAL, &alpha, &beta, data.value,
-      input.DataPtr(), data.value, output.DataPtr(), stats.value,
+      ctx.handle, CUDNN_BATCHNORM_SPATIAL, &alpha, &beta, descs.data.value,
+      input.DataPtr(), descs.data.value, output.DataPtr(), descs.stats.value,
       weight.DataPtr(), bias.DataPtr(), momentum, running_mean.DataPtr(),
       running_var.DataPtr(), eps, mean.DataPtr(), invstd.DataPtr()));
 }
@@ -247,12 +310,12 @@ void CudnnBatchNormBackward(cudaStream_t stream, Tensor &input, Tensor &weight,
                             Tensor &dx, Tensor &dw, Tensor &db, float eps) {
   DeviceGuard guard(input.GetDevice());
   auto &ctx = GetContext(input.GetDevice(), stream);
-  auto [data, stats] = BatchNormDescriptors(input);
+  const auto &descs = ctx.GetBatchNormDescriptors(input);
   const float alpha = 1.0f, beta = 0.0f;
   CheckCudnn(cudnnBatchNormalizationBackward(
       ctx.handle, CUDNN_BATCHNORM_SPATIAL, &alpha, &beta, &alpha, &beta,
-      data.value, input.DataPtr(), data.value, dy.DataPtr(), data.value,
-      dx.DataPtr(), stats.value, weight.DataPtr(), dw.DataPtr(), db.DataPtr(),
-      eps, mean.DataPtr(), invstd.DataPtr()));
+      descs.data.value, input.DataPtr(), descs.data.value, dy.DataPtr(),
+      descs.data.value, dx.DataPtr(), descs.stats.value, weight.DataPtr(),
+      dw.DataPtr(), db.DataPtr(), eps, mean.DataPtr(), invstd.DataPtr()));
 }
 }  // namespace infini_train::core::cuda

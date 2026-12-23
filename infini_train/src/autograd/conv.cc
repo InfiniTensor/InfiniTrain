@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <memory>
 #include <ostream>
+#include <utility>
 #include <vector>
 
 #include "glog/logging.h"
@@ -80,13 +81,23 @@ std::vector<std::shared_ptr<Tensor>> Conv2d::Backward(
   std::shared_ptr<Tensor> grad_weight = nullptr;
   std::shared_ptr<Tensor> grad_bias = nullptr;
 
-  if (need_grad_input) {
+  if (need_grad_input && need_grad_weight) {
+    auto input_contig = nn::vision::EnsureContiguous(input);
+    auto weight_contig = nn::vision::EnsureContiguous(weight);
+    auto [dx, dw] =
+        Dispatcher::Instance()
+            .Call<std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>>(
+                {device, "Conv2dBackwardInputWeight"}, input_contig,
+                weight_contig, grad_output, stride_h_, stride_w_, padding_h_,
+                padding_w_, groups_);
+    grad_input = std::move(dx);
+    grad_weight = std::move(dw);
+  } else if (need_grad_input) {
     auto weight_contig = nn::vision::EnsureContiguous(weight);
     grad_input = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
         {device, "Conv2dBackwardInput"}, weight_contig, grad_output,
         input_dims_, stride_h_, stride_w_, padding_h_, padding_w_, groups_);
-  }
-  if (need_grad_weight) {
+  } else if (need_grad_weight) {
     auto input_contig = nn::vision::EnsureContiguous(input);
     grad_weight = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
         {device, "Conv2dBackwardWeight"}, input_contig, grad_output,

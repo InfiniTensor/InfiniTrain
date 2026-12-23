@@ -1,7 +1,7 @@
 #include "infini_train/include/nn/vision_utils.h"
 
-#include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <ostream>
 #include <string_view>
@@ -157,6 +157,34 @@ void ValidateAdaptivePool2dOutputSize(int64_t out_h, int64_t out_w,
                                       std::string_view op_name) {
   CHECK_GT(out_h, 0) << op_name << ": output_h must be > 0, got " << out_h;
   CHECK_GT(out_w, 0) << op_name << ": output_w must be > 0, got " << out_w;
+}
+
+CudnnVisionMode ParseCudnnVisionMode(std::string_view value) {
+  if (value.empty() || value == "1" || value == "true" || value == "TRUE" ||
+      value == "on" || value == "ON" || value == "deterministic" ||
+      value == "det") {
+    return CudnnVisionMode::kDeterministic;
+  }
+  if (value == "0" || value == "false" || value == "FALSE" || value == "off" ||
+      value == "OFF" || value == "native") {
+    return CudnnVisionMode::kOff;
+  }
+  if (value == "fast" || value == "FAST" || value == "nondet" ||
+      value == "nondeterministic") {
+    return CudnnVisionMode::kFast;
+  }
+  LOG(WARNING) << "Unknown INFINI_CUDNN_VISION='" << value
+               << "', defaulting to deterministic";
+  return CudnnVisionMode::kDeterministic;
+}
+
+CudnnVisionMode GetCudnnVisionMode() {
+  static const CudnnVisionMode mode = []() {
+    const char *env = std::getenv("INFINI_CUDNN_VISION");
+    return ParseCudnnVisionMode(env != nullptr ? std::string_view(env)
+                                               : std::string_view{});
+  }();
+  return mode;
 }
 
 }  // namespace infini_train::nn::vision

@@ -327,14 +327,14 @@ run_align() {
   local dev model bs img
   for dev in "${devices[@]}"; do
     local ref_args=()
-    if [[ "$dev" == cuda ]]; then ref_args=("${CUDA_REF_ARGS[@]}"); fi
+    if [[ "$dev" == cuda && ${#CUDA_REF_ARGS[@]} -gt 0 ]]; then ref_args=("${CUDA_REF_ARGS[@]}"); fi
     local ops_case="align_ops_${dev}"
     local ops_ref="${ARTIFACTS_DIR}/ops_ref_${dev}"
     local ops_act="${ARTIFACTS_DIR}/ops_act_${dev}"
     local ops_json="${ARTIFACTS_DIR}/${ops_case}.json"
     CURRENT_CASE="${ops_case}"
 
-    "${PYTHON_BIN}" "${SCRIPTS_DIR}/export_pytorch_ref.py" --mode ops --device "${dev}" --output-dir "${ops_ref}" "${ref_args[@]}"
+    "${PYTHON_BIN}" "${SCRIPTS_DIR}/export_pytorch_ref.py" --mode ops --device "${dev}" --output-dir "${ops_ref}" ${ref_args[@]+"${ref_args[@]}"}
     "${BUILD_DIR}/cifar10" --mode=align_ops --device="${dev}" \
       --align_ref_dir="${ops_ref}" --align_out_dir="${ops_act}"
 
@@ -366,7 +366,7 @@ run_align() {
 
         "${PYTHON_BIN}" "${SCRIPTS_DIR}/export_pytorch_ref.py" --mode model \
           --model "${model}" --device "${dev}" --batch-size "${bs}" \
-          --image-size "${img}" --num-steps 5 --output-dir "${ref_dir}" "${ref_args[@]}"
+          --image-size "${img}" --num-steps 5 --output-dir "${ref_dir}" ${ref_args[@]+"${ref_args[@]}"}
         "${BUILD_DIR}/cifar10" --mode=align --model="${model}" --device="${dev}" \
           --align_ref_dir="${ref_dir}" --align_out_dir="${act_dir}" --align_steps=5
 
@@ -477,32 +477,39 @@ run_ddp() {
 
   "${PYTHON_BIN}" "${SCRIPTS_DIR}/download_cifar10.py" --output-dir "$(dirname "${DATASET_DIR}")"
 
-  # 1. Gradient synchronization checks:
+  # 1. Gradient synchronization checks (both ResNet-18 and MobileNetV2):
   #    (a) Split-batch: distinct local grads average to identical synced grads
   #    (b) Same-input: synced DDP grads match standalone single-GPU grads <= 1e-5
-  local ddp_ref="${ARTIFACTS_DIR}/ddp_grad_ref"
-  local ddp_split_out="${ARTIFACTS_DIR}/ddp_grad_split"
-  local ddp_same_out="${ARTIFACTS_DIR}/ddp_grad_same"
-  "${PYTHON_BIN}" "${SCRIPTS_DIR}/export_pytorch_ref.py" --mode model \
-    --model resnet18 --device cuda --batch-size 8 --image-size 32 \
-    --num-steps 1 --output-dir "${ddp_ref}" "${CUDA_REF_ARGS[@]}"
+  local grad_model
+  for grad_model in resnet18 mobilenetv2; do
+    local suffix=""
+    if [[ "${grad_model}" != "resnet18" ]]; then
+      suffix="_${grad_model}"
+    fi
+    local ddp_ref="${ARTIFACTS_DIR}/ddp_grad_ref${suffix}"
+    local ddp_split_out="${ARTIFACTS_DIR}/ddp_grad_split${suffix}"
+    local ddp_same_out="${ARTIFACTS_DIR}/ddp_grad_same${suffix}"
+    "${PYTHON_BIN}" "${SCRIPTS_DIR}/export_pytorch_ref.py" --mode model \
+      --model "${grad_model}" --device cuda --batch-size 8 --image-size 32 \
+      --num-steps 1 --output-dir "${ddp_ref}" ${CUDA_REF_ARGS[@]+"${CUDA_REF_ARGS[@]}"}
 
-  "${BUILD_DIR}/infini_run" --nproc_per_node="${NPROC_DDP}" \
-    "${BUILD_DIR}/cifar10" --mode=verify_ddp_grad --model=resnet18 --device=cuda \
-    --verify_ddp_split_batch=true --align_ref_dir="${ddp_ref}" --align_out_dir="${ddp_split_out}"
-  "${PYTHON_BIN}" "${SCRIPTS_DIR}/verify_alignment.py" ddp-grads \
-    --dir "${ddp_split_out}" --world-size "${NPROC_DDP}" \
-    --sync-tol 1e-6 --avg-tol 1e-5 --min-local-diff 1e-4
+    "${BUILD_DIR}/infini_run" --nproc_per_node="${NPROC_DDP}" \
+      "${BUILD_DIR}/cifar10" --mode=verify_ddp_grad --model="${grad_model}" --device=cuda \
+      --verify_ddp_split_batch=true --align_ref_dir="${ddp_ref}" --align_out_dir="${ddp_split_out}"
+    "${PYTHON_BIN}" "${SCRIPTS_DIR}/verify_alignment.py" ddp-grads \
+      --dir "${ddp_split_out}" --world-size "${NPROC_DDP}" \
+      --sync-tol 1e-6 --avg-tol 1e-5 --min-local-diff 1e-4
 
-  "${BUILD_DIR}/infini_run" --nproc_per_node="${NPROC_DDP}" \
-    "${BUILD_DIR}/cifar10" --mode=verify_ddp_grad --model=resnet18 --device=cuda \
-    --verify_ddp_split_batch=false --align_ref_dir="${ddp_ref}" --align_out_dir="${ddp_same_out}"
-  "${PYTHON_BIN}" "${SCRIPTS_DIR}/verify_alignment.py" exact \
-    --a "${ddp_same_out}/ddp_rank_0_grads.bin" \
-    --b "${ddp_same_out}/ddp_rank_1_grads.bin" --tol 1e-5
-  "${PYTHON_BIN}" "${SCRIPTS_DIR}/verify_alignment.py" exact \
-    --a "${ddp_same_out}/ddp_rank_0_grads.bin" \
-    --b "${ddp_same_out}/ddp_rank_0_local_grads.bin" --tol 1e-5
+    "${BUILD_DIR}/infini_run" --nproc_per_node="${NPROC_DDP}" \
+      "${BUILD_DIR}/cifar10" --mode=verify_ddp_grad --model="${grad_model}" --device=cuda \
+      --verify_ddp_split_batch=false --align_ref_dir="${ddp_ref}" --align_out_dir="${ddp_same_out}"
+    "${PYTHON_BIN}" "${SCRIPTS_DIR}/verify_alignment.py" exact \
+      --a "${ddp_same_out}/ddp_rank_0_grads.bin" \
+      --b "${ddp_same_out}/ddp_rank_1_grads.bin" --tol 1e-5
+    "${PYTHON_BIN}" "${SCRIPTS_DIR}/verify_alignment.py" exact \
+      --a "${ddp_same_out}/ddp_rank_0_grads.bin" \
+      --b "${ddp_same_out}/ddp_rank_0_local_grads.bin" --tol 1e-5
+  done
 
   # 2. 2-GPU ResNet-18 + MobileNetV2 DDP training + sample index sharding + DDP checkpoint resume
   local model
@@ -590,7 +597,7 @@ run_bench_pair() {
   local model="$1" dev="$2" dtype="$3" bs="$4" metrics="$5" tf32="${6:-0}"
   local bundle="${ARTIFACTS_DIR}/bench_inputs/${model}_${dtype}_bs${bs}_tf32${tf32}"
   local flags=(--export-bench-dir "$bundle" --metrics-jsonl "$metrics")
-  if [[ "$dev" == cuda ]]; then flags+=("${CUDA_REF_ARGS[@]}"); fi
+  if [[ "$dev" == cuda && ${#CUDA_REF_ARGS[@]} -gt 0 ]]; then flags+=("${CUDA_REF_ARGS[@]}"); fi
   if [[ "$tf32" == 1 ]]; then flags+=(--allow-tf32); fi
   "${PYTHON_BIN}" "${SCRIPTS_DIR}/benchmark_pytorch.py" --model "$model" \
     --device "$dev" --dtype "$dtype" --batch-size "$bs" --image-size 32 \
@@ -628,7 +635,7 @@ run_bench() {
       for dtype in float32 bfloat16 float16; do
         "${PYTHON_BIN}" "${SCRIPTS_DIR}/benchmark_pytorch.py" --model "${model}" \
           --device cuda --dtype "${dtype}" --cudnn-benchmark --batch-size 128 \
-          --image-size 32 "${pt_args[@]}" "${CUDA_REF_ARGS[@]}" \
+          --image-size 32 "${pt_args[@]}" ${CUDA_REF_ARGS[@]+"${CUDA_REF_ARGS[@]}"} \
           --metrics-jsonl "${cudnn_bench_jsonl}"
       done
     fi

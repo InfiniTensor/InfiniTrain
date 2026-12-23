@@ -4,7 +4,7 @@
 
 - **赛题编号 / 名称**：训练系统赛道 · 赛题 2-2（`T2-2-2`，`InfiniTrain` 小型视觉模型训练支持）
 - **GitHub ID**：`Xio-Shark`
-- **提交日期**：`2026-12-04`
+- **提交日期**：`2026-12-24`
 
 ---
 
@@ -21,7 +21,8 @@
 4. **本人对参考内容的修改与优化说明**：
    - 在现有 `Module` 基类上扩展递归 `Train(bool)` / `Eval()`、`NamedBuffers` 与 `To(DataType)` 非浮点 buffer 保护；
    - 在框架层新建 `nn::vision` 统一布局与连续性校验边界；
-   - 独立设计并实现了 `Conv2d`（含 NHW-Packed 单次 GEMM、Winograd `F(2×2, 3×3)`、Shared-Memory Halo-Tiled 3×3 Depthwise、1×1 零拷贝直连 GEMM、grouped conv 与原子无冲突 gather `col2im`）、`BatchNorm2d`（含 Split-N 块平移零内循环 FP64 除法统计 + Chan 并行 Welford 合并 + 128-bit 向量化与混合精度激活原生支持）、`MaxPool2d`、`AdaptiveAvgPool2d`、`ReLU`、`ReLU6`、`Flatten`、`KaimingNormal` 与 `SGD(momentum, weight_decay)` 全部 CPU/CUDA 前反向算子；
+   - 独立设计并实现了 `Conv2d`（含 NHW-Packed 单次 GEMM、合并反向 `Conv2dBackwardInputWeight` 单次 `dy` 转置与工作区复用、Winograd `F(2×2, 3×3)`、Shared-Memory Halo-Tiled 3×3 Depthwise、1×1 零拷贝直连 GEMM、grouped conv 与原子无冲突 gather `col2im`）、`BatchNorm2d`（含 Split-N 块平移零内循环 FP64 除法统计 + Chan 并行 Welford 合并 + 训练态位级等价 `BN+ReLU/ReLU6` 融合 + 128-bit 向量化与混合精度激活原生支持）、`MaxPool2d`、`AdaptiveAvgPool2d`、`ReLU`、`ReLU6`、`Flatten`、`KaimingNormal` 与 `SGD(momentum, weight_decay)` 全部 CPU/CUDA 前反向算子；
+   - 在 `CudaBlasHandle` 中新增可选 `INFINI_CUBLAS_WORKSPACE_MB` 工作区配置（默认 `0` 保持原行为）；
    - 扩展 `Linear` / `Elementwise` / `AccumulateGrad` CUDA Kernel 支持 `kFLOAT16` 并补充轻量动态 `GradScaler`；
    - 独立实现模块化 CIFAR-10 ResNet-18 / MobileNetV2、双缓冲确定性异步 `VisionDataLoader`、ViT `PatchEmbed` 扩展性单测、PyTorch 单一配置对齐管线与双卡 DDP 验证脚本。
 5. **开源协议类型**：Apache-2.0
@@ -83,9 +84,9 @@
 1. **参考开源项目/资源名称**：NVIDIA cuDNN Frontend 和 cuDNN 运行库（可选）。
 2. **参考资源链接**：<https://github.com/NVIDIA/cudnn-frontend>、<https://docs.nvidia.com/deeplearning/cudnn/>。
 3. **参考的具体内容**：Frontend 计划构建、数值属性、工作区管理和 cuDNN spatial BatchNorm 前反向接口。
-4. **本人实现**：`vision_cudnn.cc` 按线程和设备复用句柄并绑定当前流，缓存合格的 FP32 普通卷积计划，对输入梯度工作区设置 512 MiB 上限。框架负责张量分配、自动求导、激活、计数器、优化器、训练和检查点。自研 depthwise 实现继续使用 CUDA kernel。
+4. **本人实现**：`vision_cudnn.cc` 按线程和设备复用句柄、绑定当前流并缓存可复用的设备 workspace（单次上限 64 MiB，大尺寸回退至流有序临时 Tensor）与 `BatchNorm2d` 张量描述符，按 `(形状, 方向, deterministic)` 缓存合格的 FP32 普通卷积计划，对输入梯度工作区设置 512 MiB 上限。并通过纯 C++ 环境变量 `INFINI_CUDNN_VISION=deterministic|fast|off`（默认 `deterministic`）在单份二进制内运行时切换严格对齐、非确定性快速 cuDNN 与零 cuDNN 原生高速路径。框架负责张量分配、自动求导、激活、计数器、优化器、训练和检查点。自研 depthwise 实现继续使用 CUDA kernel。
 5. **许可说明**：Frontend 和 cuDNN 运行库分别遵循各自的上游许可，仓库不分发 NVIDIA 库和头文件。
-6. **启用方式**：仅 `USE_CUDA=ON` 且 `USE_CUDNN_VISION=ON` 时链接 cuDNN，默认关闭。实测使用 cuDNN 9.17。PyTorch 仅用于离线对照、诊断和基准测试。
+6. **启用方式**：仅 `USE_CUDA=ON` 且 `USE_CUDNN_VISION=ON` 时链接 cuDNN，默认关闭。实测使用 cuDNN 9.17 / 9.20。PyTorch 仅用于离线对照、诊断和基准测试。
 
 ---
 

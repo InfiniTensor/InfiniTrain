@@ -5,6 +5,7 @@
 #include <memory>
 #include <ostream>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 #if defined(__AVX2__) && defined(__FMA__)
@@ -429,7 +430,7 @@ std::shared_ptr<Tensor> Conv2dForward(const std::shared_ptr<Tensor> &input,
 
   // Path B: dedicated direct depthwise kernel (groups == in_c == out_c).
   if (groups == in_c && out_c == in_c) {
-    const int dw_threads = ChooseCpuOmpThreads(n * out_c);
+    [[maybe_unused]] const int dw_threads = ChooseCpuOmpThreads(n * out_c);
 #pragma omp parallel for collapse(2) num_threads(dw_threads)
     for (int64_t ni = 0; ni < n; ++ni) {
       for (int64_t c = 0; c < out_c; ++c) {
@@ -471,7 +472,7 @@ std::shared_ptr<Tensor> Conv2dForward(const std::shared_ptr<Tensor> &input,
       (kh == 1 && kw == 1 && stride_h == 1 && stride_w == 1 && padding_h == 0 &&
        padding_w == 0);
   const int64_t k_per_g = in_c_per_g * kh * kw;
-  const int num_threads = ChooseCpuOmpThreads(n);
+  [[maybe_unused]] const int num_threads = ChooseCpuOmpThreads(n);
 
 #pragma omp parallel num_threads(num_threads)
   {
@@ -629,7 +630,7 @@ std::shared_ptr<Tensor> Conv2dBackwardInput(
 
   // Path B: direct depthwise backward input.
   if (groups == in_c && out_c == in_c) {
-    const int dw_threads = ChooseCpuOmpThreads(n * in_c);
+    [[maybe_unused]] const int dw_threads = ChooseCpuOmpThreads(n * in_c);
 #pragma omp parallel for collapse(2) num_threads(dw_threads)
     for (int64_t ni = 0; ni < n; ++ni) {
       for (int64_t c = 0; c < in_c; ++c) {
@@ -669,7 +670,7 @@ std::shared_ptr<Tensor> Conv2dBackwardInput(
       (kh == 1 && kw == 1 && stride_h == 1 && stride_w == 1 && padding_h == 0 &&
        padding_w == 0);
   const int64_t k_per_g = in_c_per_g * kh * kw;
-  const int num_threads = ChooseCpuOmpThreads(n);
+  [[maybe_unused]] const int num_threads = ChooseCpuOmpThreads(n);
 
 #pragma omp parallel num_threads(num_threads)
   {
@@ -804,7 +805,7 @@ std::shared_ptr<Tensor> Conv2dBackwardWeight(
 
   // Path B: direct depthwise backward weight (parallel across channels).
   if (groups == in_c && out_c == in_c) {
-    const int dw_threads = ChooseCpuOmpThreads(out_c);
+    [[maybe_unused]] const int dw_threads = ChooseCpuOmpThreads(out_c);
 #pragma omp parallel for num_threads(dw_threads)
     for (int64_t c = 0; c < out_c; ++c) {
       float *dw_c = dw_ptr + c * kh * kw;
@@ -936,7 +937,8 @@ std::shared_ptr<Tensor> Conv2dBackwardWeight(
   }
 
   if (num_threads > 1) {
-    const int red_threads = ChooseCpuOmpThreads(dw_numel / 4096 + 1);
+    [[maybe_unused]] const int red_threads =
+        ChooseCpuOmpThreads(dw_numel / 4096 + 1);
 #pragma omp parallel for schedule(static) num_threads(red_threads)
     for (int64_t idx = 0; idx < dw_numel; ++idx) {
       float acc = 0.0f;
@@ -950,6 +952,21 @@ std::shared_ptr<Tensor> Conv2dBackwardWeight(
   }
 
   return grad_weight;
+}
+
+std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>
+Conv2dBackwardInputWeight(const std::shared_ptr<Tensor> &input,
+                          const std::shared_ptr<Tensor> &weight,
+                          const std::shared_ptr<Tensor> &grad_output,
+                          int64_t stride_h, int64_t stride_w, int64_t padding_h,
+                          int64_t padding_w, int64_t groups) {
+  auto grad_input =
+      Conv2dBackwardInput(weight, grad_output, input->Dims(), stride_h,
+                          stride_w, padding_h, padding_w, groups);
+  auto grad_weight =
+      Conv2dBackwardWeight(input, grad_output, weight->Dims(), stride_h,
+                           stride_w, padding_h, padding_w, groups);
+  return {std::move(grad_input), std::move(grad_weight)};
 }
 
 std::shared_ptr<Tensor> Conv2dBackwardBias(
@@ -968,7 +985,7 @@ std::shared_ptr<Tensor> Conv2dBackwardBias(
   const float *dy_ptr = static_cast<const float *>(grad_output->DataPtr());
   float *db_ptr = static_cast<float *>(grad_bias->DataPtr());
 
-  const int bias_threads = ChooseCpuOmpThreads(out_c);
+  [[maybe_unused]] const int bias_threads = ChooseCpuOmpThreads(out_c);
 #pragma omp parallel for num_threads(bias_threads)
   for (int64_t oc = 0; oc < out_c; ++oc) {
     double acc = 0.0;
@@ -993,6 +1010,7 @@ std::shared_ptr<Tensor> Conv2dBackwardBias(
 REGISTER_CPU_CONV2D_KERNEL(Conv2dForward)
 REGISTER_CPU_CONV2D_KERNEL(Conv2dBackwardInput)
 REGISTER_CPU_CONV2D_KERNEL(Conv2dBackwardWeight)
+REGISTER_CPU_CONV2D_KERNEL(Conv2dBackwardInputWeight)
 REGISTER_CPU_CONV2D_KERNEL(Conv2dBackwardBias)
 
 #undef REGISTER_CPU_CONV2D_KERNEL

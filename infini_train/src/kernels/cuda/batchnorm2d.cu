@@ -1241,7 +1241,9 @@ BatchNorm2dActForward(const std::shared_ptr<Tensor> &input,
           ->cuda_stream();
 
 #ifdef USE_CUDNN_VISION
-  if (use_batch_stats && update_running_stats && activation == 0 &&
+  if (nn::vision::GetCudnnVisionMode() ==
+          nn::vision::CudnnVisionMode::kDeterministic &&
+      use_batch_stats && update_running_stats && activation == 0 &&
       dtype == DataType::kFLOAT32 && stats_are_fp32 && weight && bias &&
       m > 1 && total <= INT32_MAX) {
     core::cuda::CudnnBatchNormForward(cuda_stream, *input, *weight, *bias,

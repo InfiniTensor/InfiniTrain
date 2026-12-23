@@ -17,6 +17,9 @@
 #include "infini_train/include/nn/functional.h"
 #include "infini_train/include/nn/init.h"
 #include "infini_train/include/nn/parallel/global.h"
+#ifdef USE_CUDNN_VISION
+#include "infini_train/include/nn/vision_utils.h"
+#endif
 #include "infini_train/include/tensor.h"
 
 namespace infini_train::nn {
@@ -148,8 +151,10 @@ std::vector<std::shared_ptr<Tensor>> BatchNorm2d::Forward(
 
   bool fuse = allow_fused_act;
 #ifdef USE_CUDNN_VISION
-  // Use the actual cuDNN output for the activation's backward mask.
-  if (device_.IsCUDA() && is_training() && affine_ && track_running_stats_ &&
+  // Use the actual cuDNN output for the activation's backward mask in
+  // deterministic alignment mode; fast/off modes retain fused BN+Act.
+  if (vision::GetCudnnVisionMode() == vision::CudnnVisionMode::kDeterministic &&
+      device_.IsCUDA() && is_training() && affine_ && track_running_stats_ &&
       input_tensors[0]->Dtype() == DataType::kFLOAT32) {
     fuse = false;
   }

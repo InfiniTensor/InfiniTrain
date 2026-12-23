@@ -65,4 +65,19 @@ void ValidateAdaptivePool2dOutputSize(
     int64_t out_h, int64_t out_w,
     std::string_view op_name = "AdaptiveAvgPool2d");
 
+// Runtime dispatch mode when built with USE_CUDNN_VISION=ON.
+enum class CudnnVisionMode {
+  kOff = 0,
+  kDeterministic = 1,
+  kFast = 2,
+};
+
+// Parse an INFINI_CUDNN_VISION setting ("0"/"off"/"native",
+// "1"/"on"/"deterministic", or "fast"/"nondet"). Defaults to kDeterministic
+// for empty or unrecognized values to preserve strict alignment defaults.
+CudnnVisionMode ParseCudnnVisionMode(std::string_view value);
+
+// Cached runtime cuDNN vision mode parsed from INFINI_CUDNN_VISION.
+CudnnVisionMode GetCudnnVisionMode();
+
 }  // namespace infini_train::nn::vision

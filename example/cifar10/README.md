@@ -12,7 +12,7 @@ End-to-end vision training example for **InfiniTrain**, supporting **CIFAR-10 Re
   - `Checkpoint` / `SavePlanner` support for `sgd.` optimizer states and `TrainerState{epoch, rng_state}` for bit-exact checkpoint resume
   - Mixed-precision `Autocast` (`Conv2d` in lower precision; `BatchNorm2d` preserves input activation dtype with FP32/FP64 internal statistics; `Linear` / `Elementwise` / `AccumulateGrad` extended with `kFLOAT16`). CPU vision execution supports `--dtype=float32` only (`bfloat16`/`float16` requires `--device=cuda` and is explicitly rejected on CPU).
 - **Vision Operators (CPU + CUDA, Forward + Backward Autograd)**:
-  - `Conv2d` (`infini_train/src/kernels/cuda/conv2d.cu`: `L1-637` algo/workspace & `1x1`/NHW-packed kernels, `L638-1035` Winograd `F(2x2, 3x3)`, `L1036-1761` tiled `3x3` depthwise & bias grad, `L1764-3371` host dispatch) with runtime algorithm selector `INFINI_CONV2D_ALGO=auto|winograd|packed|batched|naive` (default `auto`) and configurable L2-resident workspace chunking (`INFINI_CONV2D_WORKSPACE_MB`, default `32`):
+  - `Conv2d` (`infini_train/src/kernels/cuda/conv2d.cu`) with runtime algorithm selector `INFINI_CONV2D_ALGO=auto|winograd|packed|batched|naive` (default `auto`), configurable L2-resident workspace chunking (`INFINI_CONV2D_WORKSPACE_MB`, default `32`), optional cuBLAS workspace (`INFINI_CUBLAS_WORKSPACE_MB`, default `0`, valid `0..1024`), and fused `Conv2dBackwardInputWeight` (eliminates duplicate `grad_output` transposes and reuses the packed scratch buffer for standard `1x1` and `im2col`-packed convolutions):
     - **Winograd `F(2x2, 3x3)`** forward, backward-input (output-coalesced filter transform), and backward-weight transforms with power-of-two shift indexing for `3x3, stride=1, padding=1, groups=1`
     - **NHW-Packed single GEMM** with power-of-two bit-shift indexing and parity-unrolled `3x3 stride=2` `col2im`
     - **Shared-Memory Halo-Tiled 3x3 Depthwise** kernels with multi-plane small-spatial (`4x4`/`8x8`) packing, parity-unrolled `stride=2` tiled backward-input, and high-occupancy multi-image Split-N weight gradient reduction
@@ -64,17 +64,18 @@ cmake --build build-vision -j 12
 ctest --test-dir build-vision --no-tests=error --output-on-failure
 ```
 
-With `INFINI_CONV2D_ALGO=auto`, eligible dense FP32 convolutions use cuDNN
-for bias-free forward, input gradients and weight gradients. Plans exclude
-nondeterministic algorithms, input down-conversion and Tensor Cores. The
-input-gradient workspace limit is 512 MiB per operation, independent of
-native convolution chunking. An unsupported plan falls back to the native
-kernel. Depthwise convolution stays native and the optional FP32 3×3 weight
-gradient reduces spatial contributions by image before combining the batch.
-Training BN with FP32 affine parameters, tracked FP32 statistics and multiple
-values per channel uses spatial cuDNN BN and separate activation masks. Eval
-BN and lower-precision paths retain their native implementations. The C++
-executable does not load PyTorch.
+With `INFINI_CONV2D_ALGO=auto`, runtime behavior under a `USE_CUDNN_VISION=ON`
+build is controlled by `INFINI_CUDNN_VISION` (default `deterministic`):
+- `deterministic` (default, aliases `1`/`on`/`det`): eligible dense FP32 convolutions use deterministic cuDNN plans (excluding nondeterministic algorithms, input down-conversion and Tensor Cores), `Depthwise3x3WeightByImageKernel` is used for deterministic FP32 3×3 depthwise weight gradients, and training FP32 BN uses spatial cuDNN BN with separate activation masks.
+- `fast` (aliases `nondet`/`nondeterministic`): eligible dense FP32 convolutions allow fast non-deterministic strict-FP32 cuDNN plans (still excluding input down-conversion and Tensor Cores), while keeping the native tiled depthwise kernels and bit-exact fused `BatchNorm2d+ReLU/ReLU6` path.
+- `off` (aliases `0`/`native`): bypasses cuDNN completely at runtime and runs the zero-cuDNN native CUDA kernels + fused `BatchNorm2d+ReLU/ReLU6` + fused `Conv2dBackwardInputWeight` from the same binary.
+
+Across cuDNN modes, `vision_cudnn.cc` caches per-thread device workspaces up to
+64 MiB (falling back to stream-ordered temporary tensors for larger outliers,
+capped at 512 MiB for input gradients) and caches BatchNorm descriptors by
+shape. An unsupported plan falls back to the native kernel. Eval BN and
+lower-precision (`BF16`/`FP16`) paths always retain their native implementations.
+The C++ executable does not load PyTorch.
 
 In the default CPU build on AVX2/FMA hosts, eligible 1×1 and 3×3 convolutions accumulate four output
 channels and 16 positions per tile. Other shapes use Eigen or the existing
@@ -424,21 +425,33 @@ and successful updates. When step counters are present, all three must
 be provided: `bench_steps == updated_steps > 0` and `skipped_steps == 0`.
 Legacy metric-only series cannot establish update coverage.
 
-The DDP stage checks epoch-boundary and mid-epoch
-ResNet-18 resumes with zero absolute tolerance.
+The DDP stage checks split-batch and same-input gradient synchronization for
+both ResNet-18 (62 parameters) and MobileNetV2 (158 parameters), plus
+epoch-boundary and mid-epoch ResNet-18 resumes with zero absolute tolerance.
 
 Native x86 builds probe AVX2 and FMA on the configure host. Set
 `-DUSE_CPU_SIMD=OFF` for binaries deployed to older CPUs.
 
+### Regression Fixes Included for Existing Examples
+
+To keep all existing InfiniTrain examples working cleanly alongside the vision
+extension, this branch also includes three minimal bug fixes:
+- `example/mnist/main.cc`: instantiate `MNIST` via `std::make_shared<MNIST>()` so `Module::shared_from_this()` never throws `std::bad_weak_ptr`.
+- `example/mnist/dataset.cc`: compute normalized FP32 tensor view byte strides with `sizeof(float)` instead of raw `uint8` SN3 element size.
+- `example/llama3/main.cc`: initialize `VocabParallelEmbedding` with `KaimingNormal` when training from scratch (`--load` empty) so RoPE models break symmetry without a pretrained checkpoint.
+
 ## Verified RTX 5090 Summary (`bs=128`, `32x32` unless noted)
+
+The table below reflects verified 2×RTX 5090 (`sm_120`, CUDA 13.0, PyTorch 2.13 + cuDNN 9.20, single `USE_CUDNN_VISION=ON USE_ONEDNN_VISION=ON` binary) RC4 measurements, plus bit-exact (`0.000e+00`) deterministic equivalence against the `3df1b6d` baseline (48/48 paired strict PASS on CUDA 13.1 + PyTorch 2.10 + cuDNN 9.17).
 
 | Check / Workload | Result | Reference / Notes |
 | --- | --- | --- |
-| Full CTest Suite (2x RTX 5090 / CPU-only) | **372/372** / **346/346 PASS** | Includes all upstream GPT-2/LLaMA3/MNIST + 94 vision/SGD/ckpt tests |
-| Standalone Ops Alignment (CPU & CUDA) | **49/49 PASS** | Worst `op_forward max_abs <= 5.7e-6`, `op_bn_stats <= 2.4e-7` |
-| 20-Epoch CIFAR-10 Accuracy (ResNet-18 / MobileNetV2) | **92.84%** (`BF16`) / **91.09%** (`FP16`) | End-to-end training: `20.4k` / `22.6k` (1-GPU), `33.5k` / `40.0k img/s` (2-GPU DDP); resume `0.000e+00` |
-| ResNet-18 Throughput (`FP32` / `TF32` / `BF16` / `FP16`) | **7,165** / **13,262** / **20,966** / **24,570 img/s** | `BF16` = **108.4%**, `FP16` = **158.1%** of PyTorch `torch.amp` (default `cudnn.benchmark=False`); `2x DDP 224x224` = **1.995x** scaling |
-| MobileNetV2 Throughput (`FP32` / `TF32` / `BF16` / `FP16`) | **9,512** / **14,860** / **23,576** / **22,965 img/s** | `BF16` = **193.7%**, `FP16` = **197.1%** (DDP 1-GPU peak `23,766` = **203.9%**) of PyTorch `torch.amp` without cuDNN; `2x DDP FP16` = **42,318 img/s** |
+| Full CTest Suite (CUDA / CPU-only) | **399/399** / **373/373** (0 failed) | Verified across all 4 builds (`cpu`, `cpu-onednn`, `cuda-native`, `cuda-joint`), plus 25/25 targeted CTest across `INFINI_CUDNN_VISION=off\|fast\|deterministic` and 25/25 Python alignment unit tests |
+| Numerical Equivalence & Standalone Ops | **10/10 bit-exact (`0.000e+00`)** / **49/49 PASS** | RC4 `deterministic` matches `3df1b6d` bit-for-bit across all 3,310 tensors + 5-step losses (CPU+CUDA, ResNet-18+MobileNetV2, BS 1/8/128); standalone ops CPU 49/49 & CUDA 49/49 PASS (`op_bn_stats = 0.000e+00`) |
+| 20-Epoch CIFAR-10 Accuracy (1-GPU & 2-GPU DDP) | **91.65% / 92.22% / 92.01%** (R18 FP32/BF16/FP16)<br>**91.31% / 91.47% / 91.67%** (MV2 FP32/BF16/FP16) | 10/10 Ep10→Ep20 resumes byte-identical (`worst_max_abs = 0.000e+00`, matching SHA-256) across 1-GPU FP32/BF16/FP16 & 2-GPU DDP (`deterministic` & `off`); 2-GPU DDP 20-epoch converges to 90.21%–91.01% across all 3 modes (MV2 `off` in `41.4 s`) |
+| ResNet-18 CUDA Throughput (`FP32` `det`/`fast`/`off` \| `TF32` \| `BF16` \| `FP16`) | **9,656** / **11,353** / **9,597** \| **15,428** \| **22,075** \| **25,418 img/s** | `fast` = **103.3%** of PyTorch default (`717 MB` vs `793 MB`), `det` = **104.2%** of PyTorch-det; `fast` beats PyTorch across all BS 32/64/128/256 (`119.4%`/`104.8%`/`103.3%`/`105.5%`); `TF32=107.8%`, `BF16=110.8%`, `FP16=162.6%` |
+| MobileNetV2 CUDA Throughput (`FP32` `det`/`fast`/`off` \| `TF32` \| `BF16` \| `FP16`) | **5,955** / **12,732** / **13,436** \| **17,723** \| **27,668** \| **27,769 img/s** | `off` = **141.2%** & `fast` = **133.8%** of PyTorch default (`1,630 MB` vs `2,433 MB`, **-803 MB VRAM**), `det` = **106.5%** of PyTorch-det; `TF32=144.6%`, `BF16=213.5%`, `FP16=330.6%` |
+| 2×RTX 5090 DDP Verification & Scaling | **1.937×–1.956×** (`32×32`) / **1.985×–1.999×** (`224×224`) | Bit-exact gradient sync (`worst_sync_max_abs = 0.0`) verified for both ResNet-18 (62 params) and MobileNetV2 (158 params); 5-trial interleaved scaling across all 3 modes; 76.8%/75.1% NCCL backward overlap (`nsys`) |
 
 ## Compliance & Reference
 

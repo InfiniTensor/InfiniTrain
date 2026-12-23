@@ -59,6 +59,7 @@ class CudaBlasHandle : public BlasHandle {
 
  private:
   cublasHandle_t cublas_handle_;
+  void *workspace_ = nullptr;
 };
 
 }  // namespace infini_train::core::cuda

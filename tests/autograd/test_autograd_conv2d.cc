@@ -18,6 +18,7 @@
 #include "infini_train/include/core/runtime/stream_guard.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
+#include "infini_train/include/dispatcher.h"
 #include "infini_train/include/nn/modules/activations.h"
 #include "infini_train/include/nn/modules/conv.h"
 #include "infini_train/include/nn/modules/flatten.h"
@@ -26,6 +27,7 @@
 #include "infini_train/include/nn/modules/module.h"
 #include "infini_train/include/nn/modules/normalization.h"
 #include "infini_train/include/nn/modules/pooling.h"
+#include "infini_train/include/nn/vision_utils.h"
 #include "infini_train/include/optimizer.h"
 #include "infini_train/include/tensor.h"
 
@@ -603,6 +605,126 @@ TEST_P(AutogradConv2dTest, MiniVisionStackAutocastBFloat16AndFloat16) {
     opt.Step();
     opt.ZeroGrad();
   }
+}
+
+TEST_P(AutogradConv2dTest, FusedBackwardInputWeightMatchesSeparateKernels) {
+  struct ShapeCase {
+    int64_t n;
+    int64_t in_c;
+    int64_t in_h;
+    int64_t in_w;
+    int64_t out_c;
+    int64_t kh;
+    int64_t kw;
+    int64_t stride;
+    int64_t pad;
+    int64_t groups;
+    uint32_t seed;
+  };
+  const std::vector<ShapeCase> cases = {
+      {4, 16, 8, 8, 32, 1, 1, 1, 0, 1, 201},    // 1x1 packed (out_hw <= 128)
+      {4, 32, 4, 4, 64, 1, 1, 1, 0, 1, 202},    // 1x1 small spatial (4x4)
+      {4, 16, 16, 16, 32, 3, 3, 2, 1, 1, 203},  // 3x3 stride-2 packed
+      {4, 3, 16, 16, 16, 3, 3, 1, 1, 1, 204},  // 3x3 skinny stem (non-Winograd)
+  };
+
+  const Device device = GetDevice();
+  std::vector<DataType> dtypes = {DataType::kFLOAT32};
+  if (device.IsCUDA()) {
+    dtypes.push_back(DataType::kBFLOAT16);
+  }
+
+  for (const DataType dtype : dtypes) {
+    for (const auto &c : cases) {
+      const int64_t out_h = (c.in_h + 2 * c.pad - c.kh) / c.stride + 1;
+      const int64_t out_w = (c.in_w + 2 * c.pad - c.kw) / c.stride + 1;
+      std::mt19937 gen(c.seed);
+      std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+
+      std::vector<float> x_vals(
+          static_cast<size_t>(c.n * c.in_c * c.in_h * c.in_w));
+      std::vector<float> w_vals(
+          static_cast<size_t>(c.out_c * (c.in_c / c.groups) * c.kh * c.kw));
+      std::vector<float> dy_vals(
+          static_cast<size_t>(c.n * c.out_c * out_h * out_w));
+      for (float &v : x_vals) {
+        v = dist(gen);
+      }
+      for (float &v : w_vals) {
+        v = dist(gen);
+      }
+      for (float &v : dy_vals) {
+        v = dist(gen);
+      }
+
+      const std::vector<int64_t> x_dims{c.n, c.in_c, c.in_h, c.in_w};
+      const std::vector<int64_t> w_dims{c.out_c, c.in_c / c.groups, c.kh, c.kw};
+      const std::vector<int64_t> dy_dims{c.n, c.out_c, out_h, out_w};
+
+      auto x_f32 = std::make_shared<Tensor>(x_vals.data(), x_dims,
+                                            DataType::kFLOAT32, device);
+      auto w_f32 = std::make_shared<Tensor>(w_vals.data(), w_dims,
+                                            DataType::kFLOAT32, device);
+      auto dy_f32 = std::make_shared<Tensor>(dy_vals.data(), dy_dims,
+                                             DataType::kFLOAT32, device);
+      auto x = (dtype == DataType::kFLOAT32)
+                   ? x_f32
+                   : std::make_shared<Tensor>(x_f32->To(dtype));
+      auto w = (dtype == DataType::kFLOAT32)
+                   ? w_f32
+                   : std::make_shared<Tensor>(w_f32->To(dtype));
+      auto dy = (dtype == DataType::kFLOAT32)
+                    ? dy_f32
+                    : std::make_shared<Tensor>(dy_f32->To(dtype));
+
+      auto [fused_dx, fused_dw] =
+          Dispatcher::Instance()
+              .Call<
+                  std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>>(
+                  {device.type(), "Conv2dBackwardInputWeight"}, x, w, dy,
+                  c.stride, c.stride, c.pad, c.pad, c.groups);
+      auto ref_dx = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+          {device.type(), "Conv2dBackwardInput"}, w, dy, x_dims, c.stride,
+          c.stride, c.pad, c.pad, c.groups);
+      auto ref_dw = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+          {device.type(), "Conv2dBackwardWeight"}, x, dy, w_dims, c.stride,
+          c.stride, c.pad, c.pad, c.groups);
+
+      EXPECT_EQ(fused_dx->Dtype(), ref_dx->Dtype());
+      EXPECT_EQ(fused_dw->Dtype(), ref_dw->Dtype());
+      EXPECT_EQ(fused_dx->Dims(), ref_dx->Dims());
+      EXPECT_EQ(fused_dw->Dims(), ref_dw->Dims());
+
+      const float tol = (dtype == DataType::kFLOAT32) ? 1e-5f : 1e-4f;
+      auto fused_dx_f32 =
+          std::make_shared<Tensor>(fused_dx->To(DataType::kFLOAT32));
+      auto ref_dx_f32 =
+          std::make_shared<Tensor>(ref_dx->To(DataType::kFLOAT32));
+      test::ExpectTensorNear(fused_dx_f32, ToHostVector(ref_dx_f32), tol);
+      test::ExpectTensorNear(fused_dw, ToHostVector(ref_dw), tol);
+    }
+  }
+}
+
+TEST(VisionUtilsTest, ParseCudnnVisionModeHandlesAllAliases) {
+  using nn::vision::CudnnVisionMode;
+  using nn::vision::ParseCudnnVisionMode;
+
+  for (const char *det :
+       {"", "1", "true", "TRUE", "on", "ON", "deterministic", "det"}) {
+    EXPECT_EQ(ParseCudnnVisionMode(det), CudnnVisionMode::kDeterministic)
+        << "value=" << det;
+  }
+  for (const char *off : {"0", "false", "FALSE", "off", "OFF", "native"}) {
+    EXPECT_EQ(ParseCudnnVisionMode(off), CudnnVisionMode::kOff)
+        << "value=" << off;
+  }
+  for (const char *fast : {"fast", "FAST", "nondet", "nondeterministic"}) {
+    EXPECT_EQ(ParseCudnnVisionMode(fast), CudnnVisionMode::kFast)
+        << "value=" << fast;
+  }
+  EXPECT_EQ(ParseCudnnVisionMode("unexpected_value"),
+            CudnnVisionMode::kDeterministic);
 }
 
 INFINI_TRAIN_REGISTER_TEST(AutogradConv2dTest);
