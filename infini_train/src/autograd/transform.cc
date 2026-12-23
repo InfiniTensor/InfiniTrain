@@ -309,4 +309,82 @@ bool Slice::AcceptsNonContiguousInputs(Device::DeviceType device_type) const {
   return core::CanUseZeroCopyView(device_type);
 }
 
+std::vector<std::shared_ptr<Tensor>> Expand::Forward(
+    const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
+  CHECK_EQ(input_tensors.size(), 1);
+  const auto &input = input_tensors[0];
+  const auto device = input->GetDevice().type();
+  auto view = Tensor::MakeExpandViewNoGrad(input, target_dims_);
+  if (!view->IsContiguous() && !core::BackendSupportsContiguous(device)) {
+    LOG(FATAL) << "Expand on backend " << input->GetDevice().ToString()
+               << " produced a non-contiguous broadcast view, but the backend "
+                  "does not register a 'Contiguous' kernel (see ISS-001).";
+  }
+  return {std::move(view)};
+}
+
+void Expand::SetupContext(
+    const std::vector<std::shared_ptr<Tensor>> &input_tensors,
+    const std::vector<std::shared_ptr<Tensor>> &output_tensors) {
+  input_dims_ = input_tensors[0]->Dims();
+  output_dims_ = output_tensors[0]->Dims();
+}
+
+std::vector<std::shared_ptr<Tensor>> Expand::Backward(
+    const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
+  CHECK_EQ(grad_outputs.size(), 1);
+  auto grad = grad_outputs[0];
+  const auto device = grad->GetDevice();
+  const auto orig_dtype = grad->Dtype();
+
+  if (input_dims_ == output_dims_) {
+    return {grad};
+  }
+
+  // Empty expanded output (e.g., singleton 1 -> 0): sum over 0 elements is 0.
+  if (grad->NumElements() == 0) {
+    auto zero_grad = std::make_shared<Tensor>(input_dims_, orig_dtype, device);
+    zero_grad->Fill(0.0);
+    return {zero_grad};
+  }
+
+  // CPU SumForward kernel is FP32-only; upcast non-FP32 CPU grads for exact
+  // accumulation and cast back to original dtype.
+  const bool cpu_upcast =
+      device.IsCPU() && orig_dtype != DataType::kFLOAT32;
+  if (cpu_upcast) {
+    grad = std::make_shared<Tensor>(grad->To(DataType::kFLOAT32));
+  }
+
+  const size_t lead = output_dims_.size() - input_dims_.size();
+  for (size_t i = 0; i < lead; ++i) {
+    if (grad->Dims()[0] == 1) {
+      std::vector<int64_t> next_dims(grad->Dims().begin() + 1,
+                                     grad->Dims().end());
+      grad = Tensor::MakeViewNoGrad(grad, next_dims);
+    } else {
+      grad = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+          {device.type(), "SumForward"}, grad, int64_t{0}, false);
+    }
+  }
+
+  for (size_t j = 0; j < input_dims_.size(); ++j) {
+    if (input_dims_[j] == 1 && grad->Dims()[j] != 1) {
+      grad = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+          {device.type(), "SumForward"}, grad, static_cast<int64_t>(j), true);
+    }
+  }
+
+  if (cpu_upcast) {
+    grad = std::make_shared<Tensor>(grad->To(orig_dtype));
+  }
+  CHECK(grad->Dims() == input_dims_)
+      << "Expand::Backward shape mismatch after broadcast reduction.";
+  return {grad};
+}
+
+bool Expand::AcceptsNonContiguousInputs(Device::DeviceType device_type) const {
+  return core::BackendSupportsContiguous(device_type);
+}
+
 }  // namespace infini_train::autograd

@@ -109,6 +109,9 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   static std::shared_ptr<Tensor> MakeSliceViewNoGrad(
       const std::shared_ptr<Tensor> &input, const std::vector<int64_t> &starts,
       const std::vector<int64_t> &ends, const std::vector<int64_t> &steps);
+  static std::shared_ptr<Tensor> MakeExpandViewNoGrad(
+      const std::shared_ptr<Tensor> &input,
+      const std::vector<int64_t> &target_dims);
   static void NormalizeSliceParams(const std::vector<int64_t> &dims,
                                    const std::vector<int64_t> &starts,
                                    const std::vector<int64_t> &ends,
@@ -215,6 +218,7 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   std::shared_ptr<Tensor> Slice(int64_t dim, int64_t start, int64_t end,
                                 int64_t step = 1);
   std::shared_ptr<Tensor> Narrow(int64_t dim, int64_t start, int64_t length);
+  std::shared_ptr<Tensor> Expand(const std::vector<int64_t> &dims);
 
   std::shared_ptr<Tensor> RepeatInterleave(int64_t repeat, int64_t dim);
 

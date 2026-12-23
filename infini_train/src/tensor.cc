@@ -561,6 +561,59 @@ std::shared_ptr<Tensor> Tensor::MakeSliceViewNoGrad(
                          static_cast<int64_t>(offset_elems));
 }
 
+std::shared_ptr<Tensor> Tensor::MakeExpandViewNoGrad(
+    const std::shared_ptr<Tensor> &input,
+    const std::vector<int64_t> &target_dims) {
+  CHECK_NOTNULL(input);
+  const auto &in_dims = input->Dims();
+  const auto &in_strides = input->Strides();
+  const size_t in_rank = in_dims.size();
+  const size_t out_rank = target_dims.size();
+  CHECK_GE(out_rank, in_rank)
+      << "Tensor::Expand: target rank (" << out_rank
+      << ") must be >= input rank (" << in_rank << ").";
+
+  const size_t lead = out_rank - in_rank;
+  std::vector<int64_t> new_dims(out_rank, 0);
+  std::vector<int64_t> new_strides(out_rank, 0);
+
+  for (size_t i = 0; i < lead; ++i) {
+    const int64_t req = target_dims[i];
+    CHECK_GE(req, 0)
+        << "Tensor::Expand: newly prepended dimension at index " << i
+        << " cannot be negative (got " << req << "; -1 is only allowed on "
+        << "existing dimensions).";
+    new_dims[i] = req;
+    new_strides[i] = 0;
+  }
+
+  for (size_t j = 0; j < in_rank; ++j) {
+    const size_t i = lead + j;
+    const int64_t req = target_dims[i];
+    if (req == -1) {
+      new_dims[i] = in_dims[j];
+      new_strides[i] = in_strides[j];
+    } else {
+      CHECK_GE(req, 0)
+          << "Tensor::Expand: invalid negative dimension " << req
+          << " at index " << i << ".";
+      if (req == in_dims[j]) {
+        new_dims[i] = in_dims[j];
+        new_strides[i] = in_strides[j];
+      } else if (in_dims[j] == 1) {
+        new_dims[i] = req;
+        new_strides[i] = 0;
+      } else {
+        LOG(FATAL) << "Tensor::Expand: expanded size (" << req
+                   << ") must match existing size (" << in_dims[j]
+                   << ") at non-singleton dimension " << i << ".";
+      }
+    }
+  }
+
+  return MakeStridedView(input, new_dims, new_strides, input->StorageOffset());
+}
+
 Tensor::Tensor(const float *data, const std::vector<int64_t> &dims,
                DataType dtype, Device device)
     : dims_(dims), dtype_(dtype) {
@@ -1261,6 +1314,11 @@ std::shared_ptr<Tensor> Tensor::Narrow(int64_t dim, int64_t start,
       << ") exceeds dim size (" << dim_size << ").";
 
   return Slice(dim, norm_start, norm_start + length, 1);
+}
+
+std::shared_ptr<Tensor> Tensor::Expand(const std::vector<int64_t> &dims) {
+  return std::make_shared<autograd::Expand>(dims)
+      ->Apply({shared_from_this()})[0];
 }
 
 std::shared_ptr<Tensor> Tensor::Transpose(int dim0, int dim1) {

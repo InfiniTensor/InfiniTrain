@@ -205,4 +205,26 @@ class Slice : public Function {
   std::vector<int64_t> norm_steps_;
 };
 
+class Expand : public Function {
+ public:
+  static constexpr char kType[] = "ExpandFunction";
+
+  explicit Expand(const std::vector<int64_t> &target_dims)
+      : Function(kType), target_dims_(target_dims) {}
+  std::vector<std::shared_ptr<Tensor>> Forward(
+      const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
+  void SetupContext(
+      const std::vector<std::shared_ptr<Tensor>> &input_tensors,
+      const std::vector<std::shared_ptr<Tensor>> &output_tensors) override;
+  std::vector<std::shared_ptr<Tensor>> Backward(
+      const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
+
+  bool AcceptsNonContiguousInputs(Device::DeviceType device_type) const override;
+
+ private:
+  std::vector<int64_t> target_dims_;
+  std::vector<int64_t> input_dims_;
+  std::vector<int64_t> output_dims_;
+};
+
 }  // namespace infini_train::autograd
