@@ -1,0 +1,642 @@
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <initializer_list>
+#include <memory>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "gtest/gtest.h"
+
+#include "infini_train/include/autocast.h"
+#include "infini_train/include/autograd/attention_ultra.h"
+#include "infini_train/include/autograd/function.h"
+#include "infini_train/include/autograd/grad_mode.h"
+#include "infini_train/include/autograd/linear.h"
+#include "infini_train/include/datatype.h"
+#include "infini_train/include/device.h"
+#include "infini_train/include/dispatcher.h"
+#include "infini_train/include/layout_feedback.h"
+#include "infini_train/include/nn/functional.h"
+#include "infini_train/include/nn/modules/module.h"
+#include "infini_train/include/nn/modules/transformer/causal_self_attention.h"
+#include "infini_train/include/nn/modules/transformer/transformer.h"
+#include "infini_train/include/nn/modules/transformer/transformer_config.h"
+#include "infini_train/include/nn/modules/transformer/utils.h"
+#include "infini_train/include/tensor.h"
+#include "infini_train/include/tensor_layout.h"
+#include "infini_train/include/utils/global_module_hook_registry.h"
+#include "infini_train/include/view_mode.h"
+
+#include "tests/common/test_utils.h"
+#include "tests/view/view_test_utils.h"
+
+using namespace infini_train;
+
+namespace {
+using Ptr = std::shared_ptr<Tensor>;
+using Shape = std::vector<int64_t>;
+using Tensors = std::vector<Ptr>;
+
+class ScopedEnv {
+ public:
+  ScopedEnv(const char *name, const char *value) : name_(name) {
+    if (const char *previous = std::getenv(name)) {
+      previous_ = previous;
+    }
+    EXPECT_EQ(setenv(name, value, 1), 0);
+  }
+
+  ~ScopedEnv() {
+    if (previous_) {
+      setenv(name_, previous_->c_str(), 1);
+    } else {
+      unsetenv(name_);
+    }
+  }
+
+ private:
+  const char *name_;
+  std::optional<std::string> previous_;
+};
+
+Ptr Sample(const Shape &dims, Device device, int seed, float amplitude = 0.25f,
+           float center = 0.f) {
+  std::vector<float> values(layout::NumElements(dims));
+  for (size_t i = 0; i < values.size(); ++i) {
+    values[i] = center + amplitude * std::sin((i + 1) * (0.37f + seed * 0.17f));
+  }
+  return test::MakeTensor(values, dims, device);
+}
+
+Ptr Convert(const Ptr &x, DataType dtype) {
+  return x->Dtype() == dtype ? x : std::make_shared<Tensor>(x->To(dtype));
+}
+
+void ExpectClose(const Ptr &actual, const Ptr &expected, float tolerance) {
+  ASSERT_TRUE(actual);
+  ASSERT_TRUE(expected);
+  ASSERT_EQ(actual->Dims(), expected->Dims());
+  auto a = test::HostValues(Convert(actual, DataType::kFLOAT32));
+  auto b = test::HostValues(Convert(expected, DataType::kFLOAT32));
+  for (size_t i = 0; i < a.size(); ++i) {
+    ASSERT_NEAR(a[i], b[i], tolerance) << "flat index " << i;
+  }
+}
+
+nn::TransformerConfig Llama() {
+  nn::TransformerConfig config;
+  config.block_size = 16;
+  config.n_layer = 2;
+  config.n_head = 4;
+  config.n_kv_head = 2;
+  config.n_embd = 16;
+  config.ffn_hidden_size = 32;
+  config.position_embedding_type = nn::PositionEmbeddingType::kRoPE;
+  config.activation_type = nn::MLPType::kSwiGLU;
+  config.norm_type = nn::NormType::kRMSNorm;
+  config.add_bias_linear = false;
+  config.rotary_interleaved = true;
+  return config;
+}
+
+void CompareChunk(const nn::TransformerConfig &config, Device device,
+                  bool bf16 = false, bool expect_ultra = true,
+                  int64_t batch_size = 2, int64_t seq_len = 5) {
+  const float tolerance = bf16 ? 1e-2f : 1e-4f;
+  SCOPED_TRACE(bf16 ? "BF16" : "FP32");
+  auto chunk =
+      std::make_shared<nn::TransformerChunk>(config, 0, config.n_layer);
+  chunk->To(device);
+  const auto parameters = chunk->NamedParameters();
+  ASSERT_FALSE(parameters.empty());
+  bool q_norm = false, k_norm = false, qkv_bias = false;
+  int seed = 0;
+  for (const auto &[name, p] : parameters) {
+    const bool norm = p->Dims().size() == 1 && name.ends_with("weight");
+    p->CopyFrom(Sample(p->Dims(), device, ++seed, 0.08f, norm ? 1.f : 0.f));
+    q_norm |= name.ends_with("q_norm.weight");
+    k_norm |= name.ends_with("k_norm.weight");
+    qkv_bias |= name.ends_with("c_attn.bias");
+  }
+  ASSERT_EQ(q_norm, config.qk_layernorm);
+  ASSERT_EQ(k_norm, config.qk_layernorm);
+  ASSERT_EQ(qkv_bias, config.add_bias_linear);
+  auto x =
+      Sample({batch_size, seq_len, config.n_embd}, device, 11)->RequiresGrad();
+  auto grad = Sample(x->Dims(), device, 12, 0.1f);
+  auto run = [&](ViewMode mode) {
+    ViewModeGuard guard(mode);
+    Ptr out;
+    {
+      AutocastGuard autocast(
+          AutocastContext{bf16, device.type(), DataType::kBFLOAT16});
+      out = (*chunk)({x})[0];
+    }
+    EXPECT_FALSE(autograd::GetChunkUltraContext().active);
+    EXPECT_EQ(out->grad_fn()->type() == autograd::ChunkLayoutTranspose::kType,
+              mode == ViewMode::kStrided && expect_ultra);
+    out->Backward(grad);
+    EXPECT_FALSE(autograd::GetChunkUltraContext().active);
+    return out;
+  };
+  auto expected = run(ViewMode::kLegacy);
+  const auto dx = x->grad();
+  x->ZeroGrad();
+  Tensors grads;
+  for (const auto &[name, p] : parameters) {
+    ASSERT_TRUE(p->grad()) << name;
+    grads.push_back(p->grad());
+    p->ZeroGrad();
+  }
+  LayoutFeedback::Instance().Reset();
+  auto actual = run(ViewMode::kStrided);
+  if (expect_ultra) {
+    EXPECT_EQ(LayoutFeedback::Instance().TotalCount(), 0);
+  }
+  ExpectClose(actual, expected, tolerance);
+  ExpectClose(x->grad(), dx, tolerance);
+  for (size_t i = 0; i < parameters.size(); ++i) {
+    SCOPED_TRACE(parameters[i].first);
+    ExpectClose(parameters[i].second->grad(), grads[i], tolerance);
+  }
+}
+}  // namespace
+
+class AttentionLayoutTest : public test::InfiniTrainTest {
+ protected:
+  void SetUp() override {
+    if (!Dispatcher::Instance().HasKernel({GetDevice().type(), "Gemm"})) {
+      GTEST_SKIP() << "No Gemm kernel registered on this device";
+    }
+    if (!autograd::IsPathAUltraEnabled()) {
+      GTEST_SKIP() << "Path A-Ultra disabled by environment";
+    }
+  }
+  ViewModeGuard guard_{ViewMode::kStrided};
+};
+
+TEST_P(AttentionLayoutTest, SplitQKVLinearMatchesPackedLinearForwardBackward) {
+  auto device = GetDevice();
+  for (bool bias : {false, true}) {
+    const int64_t h = bias ? 3 : 4, g = bias ? 3 : 2;
+    const int64_t c = h * 4, total = (h + 2 * g) * 4;
+    // Exercise both the full accumulation and missing Q/V gradients.
+    for (bool only_key : {false, true}) {
+      Tensors inputs{Sample({5, 2, c}, device, 1)->RequiresGrad(),
+                     Sample({total, c}, device, 2)->RequiresGrad()};
+      if (bias) {
+        inputs.push_back(Sample({total}, device, 3)->RequiresGrad());
+      }
+      Tensors reference;
+      for (auto &p : inputs) {
+        reference.push_back(p->Detach()->RequiresGrad());
+      }
+      auto split =
+          std::make_shared<autograd::SplitQKVLinear>(h, g, 4)->Apply(inputs);
+      ASSERT_EQ(split.size(), 3);
+      Tensors slices;
+      {
+        ViewModeGuard legacy(ViewMode::kLegacy);
+        auto packed = std::make_shared<autograd::Linear>()->Apply(reference)[0];
+        int64_t start = 0;
+        for (auto heads : {h, g, g}) {
+          slices.push_back(packed->Slice(2, start, start + heads * 4)
+                               ->View({5, 2, heads, 4}));
+          start += heads * 4;
+        }
+      }
+      for (int s = 0; s < 3; ++s) {
+        EXPECT_TRUE(split[s]->IsContiguous());
+        ExpectClose(split[s], slices[s], 1e-5f);
+      }
+      auto join = [&](const Tensors &parts) {
+        return only_key ? parts[1] : nn::function::Concat(parts, 2);
+      };
+      auto y = join(split);
+      auto dy = Sample(y->Dims(), device, 4);
+      y->Backward(dy);
+      {
+        ViewModeGuard legacy(ViewMode::kLegacy);
+        join(slices)->Backward(dy);
+      }
+      for (size_t i = 0; i < inputs.size(); ++i) {
+        ExpectClose(inputs[i]->grad(), reference[i]->grad(), 1e-4f);
+      }
+    }
+  }
+}
+
+TEST_P(AttentionLayoutTest,
+       BatchedTRoPEMatchesReferenceInterleavedAndHalfSplit) {
+  const auto device = GetDevice();
+  for (int64_t t : {1, 5}) {
+    for (bool interleaved : {true, false}) {
+      auto freqs = PrecomputeFreqsCis(8, t, 10000.f, false, device);
+      auto [rf, rb] = autograd::GetOrBuildRoPEMatrices(
+          freqs, t, 8, 10000.f, false, interleaved, device);
+      for (auto dtype : {DataType::kFLOAT32, DataType::kBFLOAT16}) {
+        const auto tolerance = dtype == DataType::kFLOAT32 ? 1e-5f : 1e-2f;
+        auto q =
+            Convert(Sample({t, 2, 4, 8}, device, 1), dtype)->RequiresGrad();
+        auto k =
+            Convert(Sample({t, 2, 2, 8}, device, 2), dtype)->RequiresGrad();
+        auto result =
+            std::make_shared<autograd::BatchedTRoPE>(rf, rb)->Apply({q, k});
+        ASSERT_EQ(result[0]->Dtype(), dtype);
+        ASSERT_EQ(result[1]->Dtype(), dtype);
+        auto grad = Convert(Sample({t, 2, 6, 8}, device, 3), dtype);
+        nn::function::Concat(result, 2)->Backward(grad);
+        ViewModeGuard legacy(ViewMode::kLegacy);
+        auto ref_q = Convert(q->Detach(), DataType::kFLOAT32)->RequiresGrad();
+        auto ref_k = Convert(k->Detach(), DataType::kFLOAT32)->RequiresGrad();
+        auto [rq, rk] = ApplyRotaryEmbedding(
+            ref_q->Transpose(0, 1), ref_k->Transpose(0, 1), freqs, interleaved);
+        rq = rq->Transpose(0, 1);
+        rk = rk->Transpose(0, 1);
+        ExpectClose(result[0], rq, tolerance);
+        ExpectClose(result[1], rk, tolerance);
+        nn::function::Concat({rq, rk}, 2)
+            ->Backward(Convert(grad, DataType::kFLOAT32));
+        ExpectClose(q->grad(), ref_q->grad(), tolerance);
+        ExpectClose(k->grad(), ref_k->grad(), tolerance);
+      }
+    }
+  }
+}
+
+TEST_P(AttentionLayoutTest, SplitQKVLinearReducesBiasBeforeBf16Rounding) {
+  const auto device = GetDevice();
+  auto linear = std::make_shared<autograd::SplitQKVLinear>(1, 1, 2);
+  auto x = Convert(Sample({3, 1, 2}, device, 1), DataType::kBFLOAT16);
+  auto w = Convert(Sample({6, 2}, device, 2), DataType::kBFLOAT16);
+  auto b = Convert(Sample({6}, device, 3), DataType::kBFLOAT16);
+  linear->Apply({x->RequiresGrad(), w, b->RequiresGrad()});
+  // The second column loses its unit residual if 257 is rounded to BF16.
+  auto dy =
+      test::MakeTensor({256, 257, 1, 0, -256, -256}, {3, 1, 1, 2}, device);
+  const auto grads = linear->Backward({dy, nullptr, dy});
+  ASSERT_TRUE(grads[2]);
+  EXPECT_EQ(grads[2]->Dtype(), DataType::kFLOAT32);
+  test::ExpectValues(grads[2], {1, 1, 0, 0, 1, 1});
+}
+
+TEST_P(AttentionLayoutTest, FastRoPEUsesAdjointOfRoundedCoefficients) {
+  const auto device = GetDevice();
+  auto freqs = test::MakeTensor({0.6f, 0.8f}, {1, 1, 2}, device);
+  auto [rf, rb] = autograd::GetOrBuildRoPEMatrices(freqs, 1, 2, 10000.f, false,
+                                                   true, device);
+  auto rope = std::make_shared<autograd::BatchedTRoPE>(rf, rb);
+  // A basis vector makes the forward product exact in BF16. Inspect the
+  // FP32 adjoint before leaf gradient accumulation rounds it again.
+  auto x = Convert(test::MakeTensor({1, 0}, {1, 1, 1, 2}, device),
+                   DataType::kBFLOAT16)
+               ->RequiresGrad();
+  Tensors y;
+  {
+    ScopedEnv fast("INFINITRAIN_ROPE_FP32", "0");
+    y = rope->Apply({x, x});
+  }
+  auto dy = test::MakeTensor({1, 1}, x->Dims(), device);
+  auto dx = rope->Backward({dy, nullptr});
+  const auto rx = test::HostValues(Convert(y[0], DataType::kFLOAT32));
+  const auto adjoint = test::HostValues(dx[0]);
+  EXPECT_FLOAT_EQ(adjoint[0], rx[0] + rx[1]);
+  EXPECT_FLOAT_EQ(adjoint[1], rx[0] - rx[1]);
+  EXPECT_FALSE(dx[1]);
+}
+
+TEST_P(AttentionLayoutTest,
+       InterleavedGqaAttentionMatchesLegacyLlamaForwardBackward) {
+  CompareChunk(Llama(), GetDevice());
+  CompareChunk(Llama(), GetDevice(), true);
+}
+
+TEST_P(AttentionLayoutTest, PathAUltraPreservesQwen3QKNorm) {
+  auto config = Llama();
+  config.n_layer = 1;
+  config.qk_layernorm = true;
+  config.rotary_interleaved = false;
+  CompareChunk(config, GetDevice());
+  CompareChunk(config, GetDevice(), true);
+}
+
+TEST_P(AttentionLayoutTest, PathAUltraMatchesLegacyGPT2WithBias) {
+  nn::TransformerConfig config;
+  config.n_layer = 2;
+  config.n_head = config.n_kv_head = 3;
+  config.n_embd = 12;
+  config.block_size = 16;
+  config.position_embedding_type = nn::PositionEmbeddingType::kLearnedAbsolute;
+  config.add_bias_linear = true;
+  config.norm_type = nn::NormType::kLayerNorm;
+  config.activation_type = nn::MLPType::kGELU;
+  CompareChunk(config, GetDevice());
+  // Small-batch biased BF16 MHA (B * T <= 512) intentionally falls back to the
+  // standard strided path for exact BF16 parity; larger batches use Ultra.
+  CompareChunk(config, GetDevice(), /*bf16=*/true, /*expect_ultra=*/false);
+  CompareChunk(config, GetDevice(), /*bf16=*/true, /*expect_ultra=*/true,
+               /*batch_size=*/36, /*seq_len=*/16);
+}
+
+TEST_P(AttentionLayoutTest, PathAUltraWorksWithActivationRecompute) {
+  using Method = nn::ActivationRecomputeMethod;
+  for (auto method : {Method::kNone, Method::kUniform, Method::kBlock}) {
+    auto config = Llama();
+    config.recompute_granularity = nn::ActivationRecomputeGranularity::kFull;
+    config.recompute_method = method;
+    config.recompute_num_layers = method == Method::kUniform ? 2 : 1;
+    CompareChunk(config, GetDevice());
+  }
+}
+
+TEST_P(AttentionLayoutTest, StridedMatmulZeroCopyViaGemm) {
+  auto device = GetDevice();
+  for (bool transpose_a : {false, true}) {
+    auto a = Sample(transpose_a ? Shape{2, 4, 5} : Shape{2, 5, 4}, device, 1)
+                 ->RequiresGrad();
+    auto b = Sample({2, 3, 4}, device, 2)->RequiresGrad();
+    auto grad = Sample({2, 5, 3}, device, 3);
+    auto run = [&] {
+      auto x = transpose_a ? a->Transpose(-2, -1) : a;
+      auto result = x->Matmul(b->Transpose(-2, -1));
+      result->Backward(grad);
+      return result;
+    };
+    Ptr expected;
+    {
+      ViewModeGuard legacy(ViewMode::kLegacy);
+      expected = run();
+    }
+    auto da = a->grad(), db = b->grad();
+    a->ZeroGrad();
+    b->ZeroGrad();
+    LayoutFeedback::Instance().Reset();
+    auto actual = run();
+    EXPECT_EQ(LayoutFeedback::Instance().TotalCount(), 0);
+    ExpectClose(actual, expected, 1e-5f);
+    ExpectClose(a->grad(), da, 1e-5f);
+    ExpectClose(b->grad(), db, 1e-5f);
+  }
+}
+
+INFINI_TRAIN_REGISTER_TEST(AttentionLayoutTest);
+
+class ChunkLayoutTest : public test::InfiniTrainTest {};
+
+TEST_P(ChunkLayoutTest, RestoresContextAndMaterializesTranspose) {
+  ViewModeGuard strided(ViewMode::kStrided);
+  auto device = GetDevice();
+  auto x = test::MakeTensor(test::Iota(6), {2, 3, 1}, device)->RequiresGrad();
+  auto y = std::make_shared<autograd::ChunkLayoutTranspose>()->Apply({x})[0];
+  EXPECT_TRUE(y->IsContiguous());
+  EXPECT_FALSE(y->SharesStorage(*x));
+  EXPECT_EQ(y->Dims(), (Shape{3, 2, 1}));
+  test::ExpectValues(y, {0, 3, 1, 4, 2, 5});
+  y->Backward(test::MakeTensor(test::Iota(6), y->Dims(), device));
+  test::ExpectValues(x->grad(), {0, 2, 4, 1, 3, 5});
+  EXPECT_FALSE(autograd::GetChunkUltraContext().active);
+  {
+    autograd::ChunkUltraContext context;
+    context.active = true;
+    context.seq_len = 3;
+    autograd::ChunkUltraContextGuard outer(context);
+    {
+      autograd::ChunkUltraContextGuard inner(autograd::ChunkUltraContext{});
+      EXPECT_FALSE(autograd::GetChunkUltraContext().active);
+    }
+    EXPECT_EQ(autograd::GetChunkUltraContext().seq_len, 3);
+  }
+  EXPECT_FALSE(autograd::GetChunkUltraContext().active);
+}
+
+TEST_P(ChunkLayoutTest, CacheUsesOnlyRequestedPrefixAndEvictsOldest) {
+  auto device = GetDevice();
+  auto mask = autograd::GetOrBuildCausalMask(3, device);
+  EXPECT_EQ(mask->Dims(), (Shape{1, 1, 3, 3}));
+  test::ExpectValues(mask, {0, 1, 1, 0, 0, 1, 0, 0, 0});
+  auto ones = autograd::GetOrBuildOnesVector(4, DataType::kFLOAT32, device);
+  EXPECT_EQ(ones->Dims(), (Shape{4}));
+  test::ExpectValues(ones, {1, 1, 1, 1});
+  auto freqs = test::MakeTensor({1, 2, 3, 4, 5, 6, 7, 8}, {2, 2, 2}, device);
+  for (bool interleaved : {true, false}) {
+    auto build = [&](float theta) {
+      return autograd::GetOrBuildRoPEMatrices(freqs, 1, 4, theta, false,
+                                              interleaved, device);
+    };
+    auto [rf, rb] = build(12345.f);
+    EXPECT_EQ(rf->Dims(), (Shape{1, 4, 4}));
+    EXPECT_EQ(rb->Dtype(), DataType::kBFLOAT16);
+    auto [rf_hit, rb_hit] = build(12345.f);
+    EXPECT_EQ(rf->GetStorage(), rf_hit->GetStorage());
+    EXPECT_EQ(rb->GetStorage(), rb_hit->GetStorage());
+    EXPECT_NE(rf.get(), rf_hit.get());
+    EXPECT_NE(rb.get(), rb_hit.get());
+    if (interleaved) {
+      test::ExpectValues(rf,
+                         {1, 2, 0, 0, -2, 1, 0, 0, 0, 0, 3, 4, 0, 0, -4, 3});
+    } else {
+      test::ExpectValues(rf,
+                         {1, 0, 2, 0, 0, 3, 0, 4, -2, 0, 1, 0, 0, -4, 0, 3});
+    }
+    ExpectClose(rb, rf, 0.f);
+    for (int i = 1; i <= 9; ++i) {
+      (void)build(12345.f + static_cast<float>(i));
+    }
+    EXPECT_NE(rf->GetStorage(), build(12345.f).first->GetStorage());
+  }
+}
+
+TEST_P(ChunkLayoutTest, Qwen3StridedFallbackMatchesLegacy) {
+  ScopedEnv fallback("INFINITRAIN_PATH_A_ULTRA", "0");
+  auto config = Llama();
+  config.n_layer = 1;
+  config.qk_layernorm = true;
+  config.rotary_interleaved = false;
+  CompareChunk(config, GetDevice(), /*bf16=*/false, /*expect_ultra=*/false);
+}
+
+TEST_P(ChunkLayoutTest, ProjectionHooksRunWithUltraEnabled) {
+  ScopedEnv enabled("INFINITRAIN_PATH_A_ULTRA", "1");
+  ViewModeGuard strided(ViewMode::kStrided);
+  auto config = Llama();
+  auto chunk = std::make_shared<nn::TransformerChunk>(config, 0, 1);
+  chunk->To(GetDevice());
+  auto projection =
+      chunk->mutable_module(nn::TransformerChunk::kHLayerName)
+          ->mutable_module("0")
+          ->mutable_module(nn::TransformerLayer::kAttnLayerName)
+          ->mutable_module(nn::CausalSelfAttention::kCAttnLayerName);
+  int calls = 0;
+  auto hook = projection->RegisterForwardPreHook(
+      [&](nn::Module *, const Tensors &inputs) {
+        ++calls;
+        EXPECT_FALSE(autograd::GetChunkUltraContext().active);
+        EXPECT_EQ(inputs[0]->Dims(), (Shape{2, 5, config.n_embd}));
+      });
+  auto x = Sample({2, 5, config.n_embd}, GetDevice(), 1)->RequiresGrad();
+  auto y = (*chunk)({x})[0];
+  EXPECT_NE(y->grad_fn()->type(), autograd::ChunkLayoutTranspose::kType);
+  EXPECT_EQ(calls, 1);
+}
+
+TEST_P(ChunkLayoutTest, RoPECacheTracksStorageOffsetAndVersion) {
+  ViewModeGuard strided(ViewMode::kStrided);
+  const auto device = GetDevice();
+  auto build = [&](const Ptr &freqs) {
+    return autograd::GetOrBuildRoPEMatrices(freqs, 1, 2, 10000.f, false, true,
+                                            device)
+        .first;
+  };
+  auto table = test::MakeTensor({1, 0, 0, 1}, {2, 1, 2}, device);
+  auto first = build(table);
+  auto second = build(table->Detach());
+  EXPECT_EQ(first->GetStorage(), second->GetStorage());
+  EXPECT_TRUE(first->IsReadOnly());
+  test::ExpectValues(first, {1, 0, 0, 1});
+  test::ExpectValues(build(table->Narrow(0, 1, 1)), {0, 1, -1, 0});
+  auto other = test::MakeTensor({-1, 0}, {1, 1, 2}, device);
+  test::ExpectValues(build(other), {-1, 0, 0, -1});
+  table->Narrow(0, 0, 1)->CopyFrom(other);
+  auto updated = build(table);
+  test::ExpectValues(updated, {-1, 0, 0, -1});
+  if (Dispatcher::Instance().HasKernel({device.type(), "Gemm"})) {
+    auto x = test::MakeTensor({3, 4}, {1, 1, 1, 2}, device);
+    auto rope = std::make_shared<autograd::BatchedTRoPE>(updated, nullptr);
+    test::ExpectValues(rope->Apply({x, x})[0], {-3, -4});
+  }
+  if (device.IsCPU()) {
+    // Cached RoPE matrices are immutable even under NoGradGuard.
+    auto bad_fill = [&] {
+      autograd::NoGradGuard ng;
+      first->Fill(0.f);
+    };
+    EXPECT_DEATH(bad_fill(), "read-only");
+    auto bad_rebind = [&] {
+      autograd::NoGradGuard ng;
+      first->SetData(*test::MakeTensor({0, 0, 0, 0}, {1, 2, 2}, device), 0,
+                     false);
+    };
+    EXPECT_DEATH(bad_rebind(), "read-only");
+  }
+}
+
+TEST_P(ChunkLayoutTest, BatchedTRoPERejectsMutatedAndReboundCustomMatrices) {
+  if (!Dispatcher::Instance().HasKernel({GetDevice().type(), "Gemm"})) {
+    GTEST_SKIP() << "Device does not provide Gemm";
+  }
+  ViewModeGuard strided(ViewMode::kStrided);
+  const auto device = GetDevice();
+  for (bool fast_bf16 : {false, true}) {
+    for (bool rebind : {false, true}) {
+      SCOPED_TRACE(fast_bf16);
+      SCOPED_TRACE(rebind);
+      ScopedEnv rope_env("INFINITRAIN_ROPE_FP32", fast_bf16 ? "0" : "1");
+      auto r_f32 = test::MakeTensor({1, 0, 0, 1}, {1, 2, 2}, device);
+      auto r_bf16 = Convert(r_f32, DataType::kBFLOAT16);
+      auto q_base = test::MakeTensor({2, 3}, {1, 1, 1, 2}, device);
+      auto q = (fast_bf16 ? Convert(q_base, DataType::kBFLOAT16) : q_base)
+                   ->RequiresGrad();
+      auto k = q->Detach()->RequiresGrad();
+      auto outs = std::make_shared<autograd::BatchedTRoPE>(r_f32, r_bf16)
+                      ->Apply({q, k});
+      auto &target_rot = fast_bf16 ? r_bf16 : r_f32;
+      {
+        autograd::NoGradGuard ng;
+        if (rebind) {
+          auto replacement = test::MakeTensor({0, 1, -1, 0}, {1, 2, 2}, device);
+          if (fast_bf16) {
+            replacement = Convert(replacement, DataType::kBFLOAT16);
+          }
+          target_rot->SetData(*replacement, 0, false);
+        } else {
+          target_rot->Fill(0.f);
+        }
+      }
+      auto dy = test::MakeTensor({1, 1}, {1, 1, 1, 2}, device);
+      if (fast_bf16) {
+        dy = Convert(dy, DataType::kBFLOAT16);
+      }
+      EXPECT_DEATH(outs[0]->Backward(dy), "modified by an inplace operation");
+    }
+  }
+}
+
+TEST_P(ChunkLayoutTest, GlobalHooksDisableChunkUltraAndRestoreWhenRemoved) {
+  if (!Dispatcher::Instance().HasKernel({GetDevice().type(), "Gemm"})) {
+    GTEST_SKIP() << "Device does not provide Gemm";
+  }
+  ViewModeGuard strided(ViewMode::kStrided);
+  const auto config = Llama();
+  auto chunk = std::make_shared<nn::TransformerChunk>(config, 0, 1);
+  chunk->To(GetDevice());
+  int global_calls = 0;
+  auto handle =
+      utils::GlobalModuleHookRegistry::Instance().RegisterModuleForwardHook(
+          [&](nn::Module *, const Tensors &inputs, const Tensors &) {
+            ++global_calls;
+            EXPECT_FALSE(autograd::GetChunkUltraContext().active);
+          });
+  auto x = Sample({2, 5, config.n_embd}, GetDevice(), 1)->RequiresGrad();
+  auto y = (*chunk)({x})[0];
+  EXPECT_NE(y->grad_fn()->type(), autograd::ChunkLayoutTranspose::kType);
+  EXPECT_GT(global_calls, 0);
+  handle->Remove();
+  auto y2 = (*chunk)({x})[0];
+  EXPECT_EQ(y2->grad_fn()->type(), autograd::ChunkLayoutTranspose::kType);
+}
+
+TEST_P(ChunkLayoutTest, RoPECacheValidatesFrequencyTableBeforeLookup) {
+  ONLY_CPU();
+  auto freqs = test::MakeTensor({1, 0}, {1, 1, 2}, GetDevice());
+  auto build = [&](const Ptr &table) {
+    return autograd::GetOrBuildRoPEMatrices(table, 1, 2, 10000.f, false, true,
+                                            GetDevice());
+  };
+  ASSERT_TRUE(build(freqs).first);
+  EXPECT_DEATH(build(nullptr), "freqs_cis");
+  EXPECT_DEATH(build(freqs->View({1, 2})), "Dims");
+  EXPECT_DEATH(build(Convert(freqs, DataType::kBFLOAT16)), "FLOAT32");
+}
+
+TEST_P(ChunkLayoutTest, FallsBackWhenGemmIsUnavailable) {
+  if (Dispatcher::Instance().HasKernel({GetDevice().type(), "Gemm"})) {
+    GTEST_SKIP() << "Device provides Gemm";
+  }
+  CompareChunk(Llama(), GetDevice(), false, false);
+}
+
+TEST_P(ChunkLayoutTest, FrequencyInitializationMatchesLegacyWithoutPacking) {
+  auto device = GetDevice();
+  ViewModeGuard legacy(ViewMode::kLegacy);
+  EXPECT_FALSE(autograd::IsPathAUltraEnabled());
+  auto expected = PrecomputeFreqsCis(8, 10, 10000.f, false, device);
+  ViewModeGuard strided(ViewMode::kStrided);
+  autograd::ChunkUltraContext context;
+  context.active = true;
+  autograd::ChunkUltraContextGuard guard(context);
+  LayoutFeedback::Instance().Reset();
+  auto actual = PrecomputeFreqsCis(8, 10, 10000.f, false, device);
+  EXPECT_EQ(LayoutFeedback::Instance().TotalCount(), 0);
+  ExpectClose(actual, expected, 0.f);
+}
+
+TEST_P(ChunkLayoutTest, BiasSlicesRespectBaseStorageOffsets) {
+  auto device = GetDevice();
+  ViewModeGuard strided(ViewMode::kStrided);
+  auto x = Sample({5, 2, 12}, device, 1);
+  auto weight = Sample({38, 12}, device, 2)->Narrow(0, 2, 36);
+  auto bias = Sample({37}, device, 3)->Narrow(0, 1, 36);
+  auto parts = std::make_shared<autograd::SplitQKVLinear>(3, 3, 4)->Apply(
+      {x, weight, bias});
+  auto packed = autograd::linear::Forward(x, weight, true, bias);
+  for (int s = 0; s < 3; ++s) {
+    EXPECT_TRUE(parts[s]->IsContiguous());
+    ExpectClose(parts[s]->View({5, 2, 12}), packed->Narrow(2, s * 12, 12),
+                1e-5f);
+  }
+}
+
+INFINI_TRAIN_REGISTER_TEST(ChunkLayoutTest);
