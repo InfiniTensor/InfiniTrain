@@ -156,8 +156,16 @@ Device::DeviceType CudaGuardImpl::Type() const {
   return Device::DeviceType::kCUDA;
 }
 
+bool IsDefaultStream(Device device, const Stream *stream) {
+  return stream == cuda_streams.at(device.index()).get();
+}
+
 // stream
 Stream *CudaGuardImpl::GetStream(Device device) const {
+  // A populated TLS slot was initialized by GetStream or ExchangeStream.
+  if (device.IsCUDA() && static_cast<size_t>(device.index()) < kMaxGpus) {
+    if (auto *stream = current_streams[device.index()]) return stream;
+  }
   CheckCudaDevice(device);
   // FIXME(dcj): call_once is process-scoped and assumes single initialization.
   // This can be problematic if the CUDA backend is initialized multiple
@@ -304,6 +312,13 @@ void CudaGuardImpl::SynchronizeStream(Stream *stream) const {
 }
 
 namespace {
+struct HostCopyState {
+  std::mutex mutex;
+  size_t active = 0;
+  cudaMemPool_t pool = nullptr;
+  cuuint64_t threshold = 0;
+};
+
 // A zero release threshold can return the entire free working set at a
 // host transfer. Keep at most the existing reserve and cap its idle
 // portion at half the remaining device headroom. Never preallocate.
@@ -318,6 +333,10 @@ cuuint64_t HostCopyThreshold(int index, cudaMemPool_t pool) {
 
   cuuint64_t reserved, used;
   size_t available, total;
+  // cudaMemGetInfo queries the calling thread's current device.
+  int current_device;
+  CUDA_CHECK(cudaGetDevice(&current_device));
+  CHECK_EQ(current_device, index);
   CUDA_CHECK(cudaMemGetInfo(&available, &total));
   CUDA_CHECK(cudaMemPoolGetAttribute(pool, cudaMemPoolAttrReservedMemCurrent,
                                      &reserved));
@@ -332,31 +351,38 @@ void SynchronizeHostCopy(Device device, Stream *stream) {
   CheckCudaDevice(device);
   auto cuda_stream = GetCudaStream(stream);
   const auto index = device.index();
-  // Never block another submitting thread on a stream that may depend on it.
-  // A concurrent copy can use the current policy without changing it.
-  static std::array<std::mutex, kMaxGpus> locks;
-  std::unique_lock lock(locks.at(index), std::try_to_lock);
-  cudaMemPool_t pool = nullptr;
-  cuuint64_t threshold = 0;
-  if (lock.owns_lock()) {
-    CUDA_CHECK(cudaDeviceGetDefaultMemPool(&pool, index));
-    threshold = HostCopyThreshold(index, pool);
-    if (threshold)
-      CUDA_CHECK(cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold,
-                                         &threshold));
-  }
-  const auto result = cudaStreamSynchronize(cuda_stream);
-  if (threshold) {
-    cuuint64_t active;
-    CUDA_CHECK(cudaMemPoolGetAttribute(pool, cudaMemPoolAttrReleaseThreshold,
-                                       &active));
-    if (active == threshold) {
-      cuuint64_t zero = 0;
-      CUDA_CHECK(cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold,
-                                         &zero));
+  static std::array<HostCopyState, kMaxGpus> states;
+  auto &state = states.at(index);
+  {
+    std::lock_guard lock(state.mutex);
+    if (state.active++ == 0) {
+      CUDA_CHECK(cudaDeviceGetDefaultMemPool(&state.pool, index));
+      state.threshold = HostCopyThreshold(index, state.pool);
+      if (state.threshold)
+        CUDA_CHECK(cudaMemPoolSetAttribute(
+            state.pool, cudaMemPoolAttrReleaseThreshold, &state.threshold));
     }
   }
-  CUDA_CHECK(result);
+
+  // Never hold the lock while waiting for a stream that may depend on a
+  // concurrent copy. The last copy restores the policy for the whole group.
+  const auto sync_err = cudaStreamSynchronize(cuda_stream);
+  auto restore_err = cudaSuccess;
+  {
+    std::lock_guard lock(state.mutex);
+    if (--state.active == 0 && state.threshold) {
+      cuuint64_t current;
+      restore_err = cudaMemPoolGetAttribute(
+          state.pool, cudaMemPoolAttrReleaseThreshold, &current);
+      if (restore_err == cudaSuccess && current == state.threshold) {
+        cuuint64_t zero = 0;
+        restore_err = cudaMemPoolSetAttribute(
+            state.pool, cudaMemPoolAttrReleaseThreshold, &zero);
+      }
+    }
+  }
+  CUDA_CHECK(sync_err);
+  CUDA_CHECK(restore_err);
 }
 
 // blas

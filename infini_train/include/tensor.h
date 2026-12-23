@@ -21,6 +21,8 @@
 namespace infini_train {
 namespace core {
 class Event;
+class Stream;
+class DeviceGuardImpl;
 }  // namespace core
 namespace autograd {
 class Function;
@@ -69,13 +71,18 @@ class TensorBuffer {
   friend class Tensor;
   friend class TensorAccess;
   friend class LayoutRead;
+  friend class CollectiveWrites;
   friend class LayoutPlan;
-  void Acquire();
-  void Release();
-  void WaitForUse() const;
-  void RecordUse();
+  void Acquire(core::Stream *stream = nullptr);
+  void Release(core::Stream *stream = nullptr);
+  void WaitForUse(core::Stream *stream);
+  void RecordUse(core::Stream *stream);
 
-  // Serialize managed uses, including reads, through a single tail event.
+  // Only the process-lifetime CUDA default stream can be remembered.
+  // Once materialized, the event orders every subsequent use. Access to
+  // both fields is exclusive under in_use_ or during construction/teardown.
+  core::DeviceGuardImpl *impl_ = nullptr;
+  core::Stream *last_stream_ = nullptr;
   core::Event *tail_ = nullptr;
   std::atomic<bool> in_use_{false};
   std::atomic<bool> externally_mutable_{false};
@@ -149,6 +156,7 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   bool HasExternalWriter() const;
   TensorAccess ReadLayout() const;
   TensorAccess BeginWrite();
+  TensorAccess BeginDenseWrite();
 
   size_t SizeInBytes() const;
 
@@ -340,6 +348,7 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
  private:
   friend class TensorAccess;
   friend class LayoutRead;
+  friend class CollectiveWrites;
   friend class LayoutPlan;
   friend class TensorLayoutTest;
   friend class LayoutDispatchTest;

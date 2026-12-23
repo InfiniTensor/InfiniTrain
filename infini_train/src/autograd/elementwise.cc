@@ -26,13 +26,22 @@ using TensorPtr = std::shared_ptr<Tensor>;
 using Shape = std::vector<int64_t>;
 using Gradients = std::pair<TensorPtr, TensorPtr>;
 
+// Apply sets one needs_input_grad entry per input when it will consume
+// output metadata (including checkpoint recomputation).
+std::vector<TensorPtr> ComparisonResult(FunctionCtx &ctx, TensorPtr result) {
+  std::vector<TensorPtr> outputs;
+  outputs.push_back(std::move(result));
+  if (!ctx.needs_input_grad().empty()) ctx.MarkNonDifferentiable(outputs);
+  return outputs;
+}
+
 void CheckOperand(LayoutPlan &plan, const Tensor &t, bool allow_int64 = false) {
   const bool valid_dtype = IsFloatingPointDType(t.Dtype()) ||
                            (allow_int64 && t.Dtype() == DataType::kINT64);
   if (!valid_dtype) plan.Reject("unsupported_dtype");
-  if (!t.GetDevice().IsCPU() && !t.GetDevice().IsCUDA())
-    plan.Reject("unsupported_device");
-  if (t.GetDevice().IsCUDA() &&
+  const auto device = t.GetDevice();
+  if (!device.IsCPU() && !device.IsCUDA()) plan.Reject("unsupported_device");
+  if (device.IsCUDA() &&
       (t.Dims().size() > kMaxCudaLayoutRank || t.NumElements() > INT32_MAX))
     plan.Reject("kernel_size_limit");
 }
@@ -48,9 +57,16 @@ template <bool kAllowInt64 = false, class... Args>
 TensorPtr RunPointwise(const char *op, const char *key, bool backward,
                        const TensorPtr &first, const TensorPtr &second,
                        Args... args) {
+  const KernelFunction *resolved = nullptr;
   const auto call = [&](const TensorPtr &x, const TensorPtr &y) {
+#ifdef PROFILE_MODE
+    // GetKernel sets the current profiling context immediately before Call.
+    resolved = nullptr;
+#endif
     const auto &kernel =
-        Dispatcher::Instance().GetKernel({x->GetDevice().type(), key});
+        resolved
+            ? *resolved
+            : Dispatcher::Instance().GetKernel({x->GetDevice().type(), key});
     if (y)
       return kernel
           .Call<TensorPtr, const TensorPtr &, const TensorPtr &, Args...>(
@@ -66,16 +82,21 @@ TensorPtr RunPointwise(const char *op, const char *key, bool backward,
       !first->NumElements() || (second && !second->NumElements());
   const char *reason = empty ? "empty" : same ? nullptr : "broadcast";
   if (second) {
-    plan.PlanLayout({{*first, LayoutRole::kRead}, {*second, LayoutRole::kRead}},
-                    key, key, !reason, reason);
-    CheckOperand(plan, *second, kAllowInt64);
+    resolved = plan.PlanLayout(
+        {{*first, LayoutRole::kRead}, {*second, LayoutRole::kRead}}, key, key,
+        !reason, reason);
+    // PlanLayout has checked device equality. Equal shape and dtype imply
+    // identical rank, element count and dtype constraints for both operands.
+    if (!same || first->Dtype() != second->Dtype())
+      CheckOperand(plan, *second, kAllowInt64);
     if (first->Dtype() != second->Dtype() &&
         (!IsFloatingPointDType(first->Dtype()) ||
          !IsFloatingPointDType(second->Dtype())))
       plan.Reject("unsupported_dtype");
     if (backward && !same) plan.Reject("gradient_shape_mismatch");
   } else {
-    plan.PlanLayout({{*first, LayoutRole::kRead}}, key, key, !reason, reason);
+    resolved = plan.PlanLayout({{*first, LayoutRole::kRead}}, key, key, !reason,
+                               reason);
   }
   CheckOperand(plan, *first, kAllowInt64);
   if (!same) {
@@ -92,6 +113,16 @@ TensorPtr RunPointwise(const char *op, const char *key, bool backward,
         count *= dim;
       }
     }
+  }
+  // CUDA forward kernels lease dense inputs themselves. For direct,
+  // same-dtype calls there is nothing to pack or promote at this boundary.
+  if (!backward && plan.Direct() && first->GetDevice().IsCUDA() &&
+      first->IsContiguous() &&
+      (!second ||
+       (second->IsContiguous() && first->Dtype() == second->Dtype()))) {
+    auto out = call(first, second);
+    plan.Output(*out);
+    return out;
   }
   auto x = plan.PrepareRead(first, 0);
   auto y = second ? plan.PrepareRead(second, 1) : nullptr;
@@ -147,7 +178,7 @@ std::vector<TensorPtr> RunBinaryBackward(
   if (same ? seed->Dims() != a_dims
            : seed->Dims() != BroadcastShape(a_dims, b_dims))
     plan.Reject("gradient_shape_mismatch");
-  auto x = a ? plan.PrepareRead(a, 0) : nullptr;
+  auto x = a && !left_only_kernel ? plan.PrepareRead(a, 0) : nullptr;
   auto y = b ? plan.PrepareRead(b, 1) : nullptr;
   auto dy = plan.PrepareRead(seed, a ? 2 : 0);
   if (left_only_kernel) {
@@ -450,8 +481,7 @@ std::vector<std::shared_ptr<Tensor>> Equals::Forward(
 
   auto result =
       RunPointwise<true>("Equals", "EqualsForward", false, input, other);
-  ctx_.MarkNonDifferentiable({result});
-  return {result};
+  return ComparisonResult(ctx_, std::move(result));
 }
 
 std::vector<std::shared_ptr<Tensor>> Equals::Backward(
@@ -467,8 +497,7 @@ std::vector<std::shared_ptr<Tensor>> EqualsScalar::Forward(
 
   auto result = RunPointwise<true>("EqualsScalar", "EqualsScalarForward", false,
                                    input, nullptr, scalar_);
-  ctx_.MarkNonDifferentiable({result});
-  return {result};
+  return ComparisonResult(ctx_, std::move(result));
 }
 
 std::vector<std::shared_ptr<Tensor>> EqualsScalar::Backward(
@@ -484,8 +513,7 @@ std::vector<std::shared_ptr<Tensor>> Lt::Forward(
   const auto &b = input_tensors[1];
 
   auto result = RunPointwise<true>("Lt", "LtForward", false, a, b);
-  ctx_.MarkNonDifferentiable({result});
-  return {result};
+  return ComparisonResult(ctx_, std::move(result));
 }
 
 std::vector<std::shared_ptr<Tensor>> Lt::Backward(
@@ -501,8 +529,7 @@ std::vector<std::shared_ptr<Tensor>> LtScalar::Forward(
 
   auto result = RunPointwise<true>("LtScalar", "LtScalarForward", false, input,
                                    nullptr, scalar_);
-  ctx_.MarkNonDifferentiable({result});
-  return {result};
+  return ComparisonResult(ctx_, std::move(result));
 }
 
 std::vector<std::shared_ptr<Tensor>> LtScalar::Backward(
@@ -518,8 +545,7 @@ std::vector<std::shared_ptr<Tensor>> Le::Forward(
   const auto &b = input_tensors[1];
 
   auto result = RunPointwise<true>("Le", "LeForward", false, a, b);
-  ctx_.MarkNonDifferentiable({result});
-  return {result};
+  return ComparisonResult(ctx_, std::move(result));
 }
 
 std::vector<std::shared_ptr<Tensor>> Le::Backward(
@@ -535,8 +561,7 @@ std::vector<std::shared_ptr<Tensor>> LeScalar::Forward(
 
   auto result = RunPointwise<true>("LeScalar", "LeScalarForward", false, input,
                                    nullptr, scalar_);
-  ctx_.MarkNonDifferentiable({result});
-  return {result};
+  return ComparisonResult(ctx_, std::move(result));
 }
 
 std::vector<std::shared_ptr<Tensor>> LeScalar::Backward(
@@ -552,8 +577,7 @@ std::vector<std::shared_ptr<Tensor>> Gt::Forward(
   const auto &b = input_tensors[1];
 
   auto result = RunPointwise<true>("Gt", "GtForward", false, a, b);
-  ctx_.MarkNonDifferentiable({result});
-  return {result};
+  return ComparisonResult(ctx_, std::move(result));
 }
 
 std::vector<std::shared_ptr<Tensor>> Gt::Backward(
@@ -569,8 +593,7 @@ std::vector<std::shared_ptr<Tensor>> GtScalar::Forward(
 
   auto result = RunPointwise<true>("GtScalar", "GtScalarForward", false, input,
                                    nullptr, scalar_);
-  ctx_.MarkNonDifferentiable({result});
-  return {result};
+  return ComparisonResult(ctx_, std::move(result));
 }
 
 std::vector<std::shared_ptr<Tensor>> GtScalar::Backward(
@@ -586,8 +609,7 @@ std::vector<std::shared_ptr<Tensor>> Ge::Forward(
   const auto &b = input_tensors[1];
 
   auto result = RunPointwise<true>("Ge", "GeForward", false, a, b);
-  ctx_.MarkNonDifferentiable({result});
-  return {result};
+  return ComparisonResult(ctx_, std::move(result));
 }
 
 std::vector<std::shared_ptr<Tensor>> Ge::Backward(
@@ -603,8 +625,7 @@ std::vector<std::shared_ptr<Tensor>> GeScalar::Forward(
 
   auto result = RunPointwise<true>("GeScalar", "GeScalarForward", false, input,
                                    nullptr, scalar_);
-  ctx_.MarkNonDifferentiable({result});
-  return {result};
+  return ComparisonResult(ctx_, std::move(result));
 }
 
 std::vector<std::shared_ptr<Tensor>> GeScalar::Backward(
@@ -620,8 +641,7 @@ std::vector<std::shared_ptr<Tensor>> Or::Forward(
   const auto &b = input_tensors[1];
 
   auto result = RunPointwise<true>("Or", "OrForward", false, a, b);
-  ctx_.MarkNonDifferentiable({result});
-  return {result};
+  return ComparisonResult(ctx_, std::move(result));
 }
 
 std::vector<std::shared_ptr<Tensor>> Or::Backward(
@@ -637,8 +657,7 @@ std::vector<std::shared_ptr<Tensor>> And::Forward(
   const auto &b = input_tensors[1];
 
   auto result = RunPointwise<true>("And", "AndForward", false, a, b);
-  ctx_.MarkNonDifferentiable({result});
-  return {result};
+  return ComparisonResult(ctx_, std::move(result));
 }
 
 std::vector<std::shared_ptr<Tensor>> And::Backward(
@@ -725,16 +744,19 @@ std::vector<TensorPtr> RunMul(const TensorPtr &a, const TensorPtr &b,
   const bool native =
       same_shape && device.IsCPU() && a->Dtype() == DataType::kFLOAT32;
   LayoutPlan plan("Mul", backward);
+  const KernelFunction *resolved;
   if (backward) {
-    plan.PlanLayout({{*a, LayoutRole::kRead},
-                     {*b, LayoutRole::kRead},
-                     {*dy, LayoutRole::kRead}},
-                    "MulBackward", native ? "StridedMulBackward" : nullptr,
-                    /*allow_legacy=*/true);
+    resolved =
+        plan.PlanLayout({{*a, LayoutRole::kRead},
+                         {*b, LayoutRole::kRead},
+                         {*dy, LayoutRole::kRead}},
+                        "MulBackward", native ? "StridedMulBackward" : nullptr,
+                        /*allow_legacy=*/true);
   } else {
-    plan.PlanLayout({{*a, LayoutRole::kRead}, {*b, LayoutRole::kRead}},
-                    "MulForward", native ? "StridedMulForward" : nullptr,
-                    /*allow_legacy=*/true);
+    resolved =
+        plan.PlanLayout({{*a, LayoutRole::kRead}, {*b, LayoutRole::kRead}},
+                        "MulForward", native ? "StridedMulForward" : nullptr,
+                        /*allow_legacy=*/true);
   }
   if (stale) plan.Reject("version_mismatch");
   if ((!a->IsContiguous() || !b->IsContiguous()) &&
@@ -770,26 +792,28 @@ std::vector<TensorPtr> RunMul(const TensorPtr &a, const TensorPtr &b,
   }
   if (!a->NumElements()) plan.Reject("empty_legacy_kernel");
 
-  auto left = plan.PrepareRead(a, 0);
-  auto right = plan.PrepareRead(b, 1);
+  TensorPtr packed_left, packed_right;
+  const auto &left = plan.Direct() ? a : (packed_left = plan.PrepareRead(a, 0));
+  const auto &right =
+      plan.Direct() ? b : (packed_right = plan.PrepareRead(b, 1));
   auto seed = dy ? plan.PrepareRead(dy, 2) : nullptr;
   LayoutRead read_left(*left);
   LayoutRead read_right(*right);
+#ifdef PROFILE_MODE
+  resolved = &Dispatcher::Instance().GetKernel({device.type(), plan.Kernel()});
+#endif
   if (!backward) {
-    const auto &kernel =
-        Dispatcher::Instance().GetKernel({device.type(), plan.Kernel()});
-    auto output = kernel.Call<TensorPtr, const TensorPtr &, const TensorPtr &>(
-        left, right);
+    auto output =
+        resolved->Call<TensorPtr, const TensorPtr &, const TensorPtr &>(left,
+                                                                        right);
     plan.Output(*output);
     return {output};
   }
 
   LayoutRead read_seed(*seed);
-  const auto &kernel =
-      Dispatcher::Instance().GetKernel({device.type(), plan.Kernel()});
   auto [da, db] =
-      kernel.Call<std::pair<TensorPtr, TensorPtr>, const TensorPtr &,
-                  const TensorPtr &, const TensorPtr &>(seed, left, right);
+      resolved->Call<std::pair<TensorPtr, TensorPtr>, const TensorPtr &,
+                     const TensorPtr &, const TensorPtr &>(seed, left, right);
   plan.Output(*da);
   plan.Output(*db);
   // Preserve the compute dtype on intermediate edges. Only the leaf
@@ -816,7 +840,7 @@ void Mul::SetupContext(
   saved_b_ = b;
   version_a_ = a->StorageVersion();
   version_b_ = b->StorageVersion();
-  ctx_.SaveForBackward({a, b});
+  ctx_.SaveForBackward(input_tensors);
 }
 
 std::vector<std::shared_ptr<Tensor>> Mul::Backward(
@@ -879,9 +903,7 @@ std::vector<std::shared_ptr<Tensor>> Div::Forward(
 void Div::SetupContext(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors,
     const std::vector<std::shared_ptr<Tensor>> &) {
-  const auto &a = input_tensors[0];
-  const auto &b = input_tensors[1];
-  ctx_.SaveForBackward({a, b});
+  ctx_.SaveForBackward(input_tensors);
 }
 
 std::vector<std::shared_ptr<Tensor>> Div::Backward(

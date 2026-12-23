@@ -10,6 +10,10 @@
 #include "infini_train/include/layout_dispatch.h"
 
 namespace infini_train {
+namespace core {
+class Stream;
+}
+class KernelFunction;
 class Tensor;
 class TensorBuffer;
 
@@ -24,6 +28,7 @@ class LayoutRead {
   LayoutRead &operator=(const LayoutRead &) = delete;
   const void *Data() const;
   static bool Contains(const Tensor *tensor);
+  static const LayoutRead *Find(const Tensor *tensor);
 
  private:
   const Tensor *tensor_;
@@ -34,6 +39,22 @@ class LayoutRead {
 
 size_t LayoutOffset(size_t linear, const std::vector<int64_t> &dims,
                     const std::vector<int64_t> &strides);
+
+// Declare before a CclGroupGuard so GroupEnd submits all writes before
+// their stream dependencies are published. A null stream selects each
+// output device's current compute stream.
+class CollectiveWrites {
+ public:
+  explicit CollectiveWrites(core::Stream *stream = nullptr);
+  ~CollectiveWrites();
+  CollectiveWrites(const CollectiveWrites &) = delete;
+  CollectiveWrites &operator=(const CollectiveWrites &) = delete;
+  void *CollectiveWritePtr(Tensor &tensor);
+
+ private:
+  core::Stream *stream_;
+  std::vector<std::shared_ptr<TensorBuffer>> buffers_;
+};
 
 struct LayoutOperand {
   const Tensor &tensor;
@@ -53,12 +74,11 @@ class LayoutPlan {
   static void CheckGradientBindings(
       const std::vector<std::shared_ptr<Tensor>> &leaves,
       const std::vector<const Tensor *> &saved = {});
-  static void *CollectiveWritePtr(Tensor &tensor);
-  void PlanLayout(std::initializer_list<LayoutOperand> operands,
-                  const char *compact, const char *strided = nullptr,
-                  bool allow_legacy = false,
-                  const char *direct_reason = nullptr,
-                  const char *packing_reason = "layout_unsupported");
+  const KernelFunction *PlanLayout(
+      std::initializer_list<LayoutOperand> operands, const char *compact,
+      const char *strided = nullptr, bool allow_legacy = false,
+      const char *direct_reason = nullptr,
+      const char *packing_reason = "layout_unsupported");
   bool PlanCopy(const Tensor &src, const Tensor &dst, bool initializing);
   void Output(const Tensor &output);
   void Empty();

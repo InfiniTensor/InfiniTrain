@@ -15,15 +15,17 @@ namespace infini_train::kernels {
 // const accessor even in legacy mode and retain its contiguity check.
 struct DenseInput {
   std::optional<LayoutRead> lease;
-  const void *data;
+  const void *data = lease ? lease->Data() : nullptr;
 };
 
 [[nodiscard]] inline DenseInput ReadDense(const Tensor *tensor) {
   if (!tensor) return {std::nullopt, nullptr};
-  if (CurrentLayoutOptions().shared_views)
-    return {std::optional<LayoutRead>(std::in_place, *tensor),
-            tensor->DataPtr()};
-  return {std::nullopt, tensor->DataPtr()};
+  if (!tensor->IsContiguous()) return {std::nullopt, tensor->DataPtr()};
+  if (const auto *read = LayoutRead::Find(tensor))
+    return {std::nullopt, read->Data()};
+  if (!CurrentLayoutOptions().shared_views)
+    return {std::nullopt, tensor->DataPtr()};
+  return {std::optional<LayoutRead>(std::in_place, *tensor)};
 }
 
 [[nodiscard]] inline DenseInput ReadDense(const Tensor *tensor,
@@ -35,11 +37,11 @@ struct DenseInput {
 
 // A fresh dense kernel output can be saved by the next node, including across
 // a shared_views=false -> shared_views=true boundary. Always scope the write
-// through BeginWrite so no mutable address escapes and externally_mutable_
+// through BeginDenseWrite so no mutable address escapes and externally_mutable_
 // stays false.
 template <typename Submit>
 void WriteOutput(Tensor &output, Submit submit) {
-  auto write = output.BeginWrite();
+  auto write = output.BeginDenseWrite();
   submit(write.MutableDataPtr());
 }
 

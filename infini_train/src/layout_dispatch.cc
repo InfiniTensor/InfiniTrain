@@ -68,10 +68,14 @@ LayoutRead::~LayoutRead() {
 const void *LayoutRead::Data() const { return data_; }
 
 bool LayoutRead::Contains(const Tensor *tensor) {
+  return Find(tensor) != nullptr;
+}
+
+const LayoutRead *LayoutRead::Find(const Tensor *tensor) {
   for (auto *it = current_read; it; it = it->previous_) {
-    if (it->tensor_ == tensor) return true;
+    if (it->tensor_ == tensor) return it;
   }
-  return false;
+  return nullptr;
 }
 
 size_t LayoutOffset(size_t linear, const std::vector<int64_t> &dims,
@@ -147,8 +151,8 @@ bool LayoutPlan::Direct() const { return path_ == LayoutPath::kDirect; }
 
 void LayoutPlan::Check(const Tensor &t, LayoutRole role, bool noop) {
   if (!t.buffer_) Reject("unbound_tensor");
-  const auto device = t.GetDevice();
   if (record_) {
+    const auto device = t.GetDevice();
     if (record_->arguments.empty()) record_->device = device;
     auto &storage = t.buffer_->feedback_id_;
     uint64_t id = storage.load();
@@ -175,7 +179,8 @@ void LayoutPlan::Check(const Tensor &t, LayoutRole role, bool noop) {
 }
 
 void LayoutPlan::Output(const Tensor &output) {
-  output.buffer_->RecordUse();
+  // All output kernels submit under a write lease. Its release publishes
+  // the tail, even when Output runs before the lease goes out of scope.
   if (record_) Check(output, LayoutRole::kWrite, true);
 }
 
@@ -230,17 +235,18 @@ void LayoutPlan::CheckGradientBindings(
   }
 }
 
-void LayoutPlan::PlanLayout(std::initializer_list<LayoutOperand> operands,
-                            const char *compact, const char *strided,
-                            bool allow_legacy, const char *direct_reason,
-                            const char *packing_reason) {
+const KernelFunction *LayoutPlan::PlanLayout(
+    std::initializer_list<LayoutOperand> operands, const char *compact,
+    const char *strided, bool allow_legacy, const char *direct_reason,
+    const char *packing_reason) {
   if (!operands.size()) Reject("missing_operands");
   const Tensor &first = operands.begin()->tensor;
   bool linear = true;
   for (const auto &operand : operands) {
     const auto &[t, role] = operand;
     Check(t, role);
-    if (t.GetDevice() != first.GetDevice()) Reject("device_mismatch");
+    if (&t != &first && t.buffer_->device_ != first.buffer_->device_)
+      Reject("device_mismatch");
     if (role != LayoutRole::kRead) {
       for (const auto &other : operands) {
         if (&other == &operand) continue;
@@ -252,25 +258,28 @@ void LayoutPlan::PlanLayout(std::initializer_list<LayoutOperand> operands,
     linear &= t.IsContiguous();
   }
   const auto device = first.GetDevice();
-  const auto has = [&](const char *key) {
-    return key && Dispatcher::Instance().HasKernel({device.type(), key});
+  const auto find = [&](const char *key) {
+    return Dispatcher::Instance().FindKernel({device.type(), key});
   };
   if (!compact) Reject("unknown_consumer");
   const bool force = options.force_legacy && allow_legacy;
-  if (!linear && strided && !force && has(strided)) {
-    Select(LayoutPath::kDirect, strided,
-           direct_reason ? direct_reason : "stride_supported");
-    return;
+  if (!linear && strided && !force) {
+    if (const auto *kernel = find(strided)) {
+      Select(LayoutPath::kDirect, strided,
+             direct_reason ? direct_reason : "stride_supported");
+      return kernel;
+    }
   }
-  if (!has(compact)) Reject("missing_kernel");
+  const auto *kernel = find(compact);
+  if (!kernel) Reject("missing_kernel");
   if (!linear && !device.IsCPU()) {
     for (const auto &[t, role] : operands) {
       if (t.IsContiguous()) continue;
       if (!device.IsCUDA() || t.Dims().size() > kMaxCudaLayoutRank)
         Reject("unsupported_layout");
-      if (role != LayoutRole::kWrite && !has("LayoutGather"))
+      if (role != LayoutRole::kWrite && !find("LayoutGather"))
         Reject("missing_gather");
-      if (role != LayoutRole::kRead && !has("LayoutScatter"))
+      if (role != LayoutRole::kRead && !find("LayoutScatter"))
         Reject("missing_scatter");
     }
   }
@@ -284,6 +293,7 @@ void LayoutPlan::PlanLayout(std::initializer_list<LayoutOperand> operands,
     Select(LayoutPath::kDirect, compact,
            direct_reason ? direct_reason : "contiguous");
   }
+  return kernel;
 }
 
 namespace {

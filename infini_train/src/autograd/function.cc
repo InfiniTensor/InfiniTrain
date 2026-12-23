@@ -380,10 +380,13 @@ std::vector<std::shared_ptr<Tensor>> Function::Apply(
   // backward can explicitly restore the forward autocast context from
   // FunctionCtx if needed.
   ctx_.set_forward_autocast_context(GetCurrentAutocastContext());
-  auto compute_inputs = input_tensors;
-  for (auto &t : compute_inputs) {
-    tls_autocast_context.Autocast(type_, t);
+  std::vector<std::shared_ptr<Tensor>> cast_inputs;
+  if (tls_autocast_context.enabled) {
+    cast_inputs = input_tensors;
+    for (auto &t : cast_inputs) tls_autocast_context.Autocast(type_, t);
   }
+  const auto &compute_inputs =
+      cast_inputs.empty() ? input_tensors : cast_inputs;
 
   std::vector<std::shared_ptr<Tensor>> output_tensors;
   {

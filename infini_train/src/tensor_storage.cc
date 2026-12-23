@@ -76,46 +76,57 @@ TensorBuffer::TensorBuffer(Device device, size_t size)
     : device_(device), size_(size) {
   if (!size) return;
   core::DeviceGuard guard(device);
-  auto *impl = core::GetDeviceGuardImpl(device.type());
-  auto *stream = impl->GetStream(device);
-  impl->MallocAsync(&data_, size, stream);
+  impl_ = core::GetDeviceGuardImpl(device.type());
+  auto *stream = impl_->GetStream(device);
+  impl_->MallocAsync(&data_, size, stream);
   if (!data_) throw std::bad_alloc();
-  if (!device.IsCPU()) {
-    try {
-      impl->EventCreateWithFlags(&tail_, core::EventFlag::kDisableTiming);
-      impl->EventRecord(tail_, stream);
-    } catch (...) {
-      if (tail_) impl->EventDestroy(tail_);
-      impl->FreeAsync(data_, stream);
-      throw;
-    }
+  if (device.IsCPU()) return;
+#ifdef USE_CUDA
+  if (device.IsCUDA() && core::cuda::IsDefaultStream(device, stream)) {
+    last_stream_ = stream;
+    return;
+  }
+#endif
+  try {
+    impl_->EventCreateWithFlags(&tail_, core::EventFlag::kDisableTiming);
+    impl_->EventRecord(tail_, stream);
+  } catch (...) {
+    if (tail_) impl_->EventDestroy(tail_);
+    impl_->FreeAsync(data_, stream);
+    throw;
   }
 }
 
 TensorBuffer::~TensorBuffer() {
   if (!data_) return;
   core::DeviceGuard guard(device_);
-  auto *impl = core::GetDeviceGuardImpl(device_.type());
-  auto *stream = impl->GetStream(device_);
-  if (tail_) {
-    impl->StreamWaitEvent(stream, tail_, 0);
-    impl->EventDestroy(tail_);
+  auto *stream = impl_->GetStream(device_);
+  WaitForUse(stream);
+  if (tail_) impl_->EventDestroy(tail_);
+  impl_->FreeAsync(data_, stream);
+}
+
+void TensorBuffer::WaitForUse(core::Stream *stream) {
+  if (!data_ || device_.IsCPU()) return;
+  if (!stream) stream = impl_->GetStream(device_);
+  if (!tail_ && stream == last_stream_) return;
+  core::DeviceGuard guard(device_);
+  if (!tail_) {
+    // First handoff. Never record on a borrowed stream after its scope.
+    impl_->EventCreateWithFlags(&tail_, core::EventFlag::kDisableTiming);
+    impl_->EventRecord(tail_, last_stream_);
+    last_stream_ = nullptr;
   }
-  impl->FreeAsync(data_, stream);
+  impl_->StreamWaitEvent(stream, tail_, 0);
 }
 
-void TensorBuffer::WaitForUse() const {
-  if (!tail_) return;
+void TensorBuffer::RecordUse(core::Stream *stream) {
+  if (!data_ || device_.IsCPU()) return;
+  if (!stream) stream = impl_->GetStream(device_);
+  if (!tail_ && stream == last_stream_) return;
   core::DeviceGuard guard(device_);
-  auto *impl = core::GetDeviceGuardImpl(device_.type());
-  impl->StreamWaitEvent(impl->GetStream(device_), tail_, 0);
-}
-
-void TensorBuffer::RecordUse() {
-  if (!tail_) return;
-  core::DeviceGuard guard(device_);
-  auto *impl = core::GetDeviceGuardImpl(device_.type());
-  impl->EventRecord(tail_, impl->GetStream(device_));
+  if (!tail_) WaitForUse(stream);
+  impl_->EventRecord(tail_, stream);
 }
 
 void *TensorBuffer::DataPtr() { return data_; }
@@ -192,9 +203,9 @@ Tensor::Tensor(const std::vector<int64_t> &dims, DataType dtype, Device device,
 }
 
 void Tensor::Allocate(Device device) {
-  buffer_ = std::make_shared<TensorBuffer>(device, SizeInBytes());
-  if (reinterpret_cast<uintptr_t>(buffer_->DataPtr()) %
-      kDataTypeToSize.at(dtype_)) {
+  const auto width = kDataTypeToSize.at(dtype_);
+  buffer_ = std::make_shared<TensorBuffer>(device, num_elements_ * width);
+  if (reinterpret_cast<uintptr_t>(buffer_->DataPtr()) % width) {
     throw std::invalid_argument("unaligned tensor allocation");
   }
 }
@@ -738,6 +749,7 @@ Device Tensor::GetDevice() const {
 void *Tensor::LogicalStart() const {
   if (!buffer_) throw std::logic_error("unbound tensor");
   if (!num_elements_) return nullptr;
+  if (!storage_offset_) return buffer_->DataPtr();
   return static_cast<uint8_t *>(buffer_->DataPtr()) +
          storage_offset_ * kDataTypeToSize.at(dtype_);
 }
@@ -765,13 +777,32 @@ bool IsLegacyArgument(const Tensor *tensor) {
   return tensor && legacy_argument == tensor;
 }
 
-void *LayoutPlan::CollectiveWritePtr(Tensor &tensor) {
-  auto *data = const_cast<void *>(std::as_const(tensor).DataPtr());
-  if (data && tensor.buffer_) {
-    if (tensor.buffer_->version_ == UINT64_MAX)
-      throw std::overflow_error("tensor version overflow");
-    ++tensor.buffer_->version_;
+CollectiveWrites::CollectiveWrites(core::Stream *stream) : stream_(stream) {}
+
+CollectiveWrites::~CollectiveWrites() {
+  for (auto &buffer : buffers_) buffer->Release(stream_);
+}
+
+void *CollectiveWrites::CollectiveWritePtr(Tensor &tensor) {
+  if (!tensor.IsContiguous())
+    throw std::logic_error("noncontiguous collective output");
+  auto *data = tensor.LogicalStart();
+  if (!data) return nullptr;
+
+  // Several receive windows may belong to one gradient bucket.
+  auto &buffer = tensor.buffer_;
+  if (std::find(buffers_.begin(), buffers_.end(), buffer) == buffers_.end()) {
+    buffers_.push_back(buffer);
+    try {
+      buffer->Acquire(stream_);
+    } catch (...) {
+      buffers_.pop_back();
+      throw;
+    }
   }
+  if (buffer->version_ == UINT64_MAX)
+    throw std::overflow_error("tensor version overflow");
+  ++buffer->version_;
   return data;
 }
 
@@ -825,19 +856,19 @@ TensorAccess::TensorAccess(const Tensor &tensor, bool write,
   buffer_->Acquire();
 }
 
-void TensorBuffer::Acquire() {
+void TensorBuffer::Acquire(core::Stream *stream) {
   if (in_use_.exchange(true))
     throw std::logic_error("storage already borrowed");
   try {
-    WaitForUse();
+    WaitForUse(stream);
   } catch (...) {
     in_use_ = false;
     throw;
   }
 }
 
-void TensorBuffer::Release() {
-  RecordUse();
+void TensorBuffer::Release(core::Stream *stream) {
+  RecordUse(stream);
   in_use_ = false;
 }
 
@@ -858,6 +889,11 @@ TensorAccess Tensor::ReadLayout() const {
   return TensorAccess(*this, false, true);
 }
 TensorAccess Tensor::BeginWrite() { return TensorAccess(*this, true, true); }
+
+TensorAccess Tensor::BeginDenseWrite() {
+  if (!IsContiguous()) throw std::logic_error("expected a dense output");
+  return TensorAccess(*this, true, false);
+}
 
 void PlanFill(LayoutPlan &plan, const Tensor &target) {
   plan.PlanLayout({{target, LayoutRole::kWrite}}, "Fill", "FillStrided",

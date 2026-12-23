@@ -255,16 +255,20 @@ template <typename T, typename Func>
 __global__ void BinaryForwardKernel(T *output, Func fn, BroadcastMeta meta,
                                     const T *a, const T *b,
                                     size_t num_elements) {
-  size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
-  if (idx >= num_elements) {
-    return;
+  const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= num_elements) return;
+
+  // Both inputs use the same output coordinates. BroadcastStrides already
+  // supplies zeros for padded and expanded axes. Keep physical offsets wide.
+  int64_t remaining = idx;
+  int64_t a_offset = 0, b_offset = 0;
+  for (int d = 0; d < meta.ndim; ++d) {
+    const auto stride = meta.out_strides[d];
+    const auto coord = remaining / stride;
+    remaining -= coord * stride;
+    a_offset += coord * meta.a_strides[d];
+    b_offset += coord * meta.b_strides[d];
   }
-
-  int64_t a_offset = CalcOffset(idx, meta.ndim, meta.a_strides, meta.a_shape,
-                                meta.out_strides);
-  int64_t b_offset = CalcOffset(idx, meta.ndim, meta.b_strides, meta.b_shape,
-                                meta.out_strides);
-
   output[idx] = fn(a[a_offset], b[b_offset]);
 }
 
@@ -404,18 +408,17 @@ void LaunchForward(Func func, const std::shared_ptr<Tensor> &output,
       return;
     }
     const auto x_read = ReadDense(x.get());
+    const auto count = output->NumElements();
+    const auto block = ChooseBlockDims(count);
+    const dim3 grid(CEIL_DIV(count, block.x));
     WriteOutput(*output, [&](void *ptr) {
-      LaunchKernel<T>(
-          [&](dim3 grid, dim3 block, size_t offset, auto... ptrs) {
-            UnaryForwardKernel<<<grid, block, 0, cuda_stream>>>(
-                static_cast<T *>(ptr), func, output->NumElements(), offset,
-                ptrs...);
-          },
-          output, inputs...);
+      UnaryForwardKernel<<<grid, block, 0, cuda_stream>>>(
+          static_cast<T *>(ptr), func, count, 0,
+          static_cast<const T *>(x_read.data));
     });
   } else if constexpr (sizeof...(inputs) == 2) {
     // Binary case
-    auto input_tuple = std::make_tuple(inputs...);
+    auto input_tuple = std::tie(inputs...);
     const auto &input_a = std::get<0>(input_tuple);
     const auto &input_b = std::get<1>(input_tuple);
 
@@ -1142,24 +1145,28 @@ std::shared_ptr<Tensor> BinaryForward(const std::shared_ptr<Tensor> &a,
 
   DataType promoted_type = PromoteDataTypes(a_dtype, b_dtype);
 
-  auto a_promoted = a_dtype == promoted_type
-                        ? a
-                        : std::make_shared<Tensor>(a->To(promoted_type));
-  auto b_promoted = b_dtype == promoted_type
-                        ? b
-                        : std::make_shared<Tensor>(b->To(promoted_type));
-  const auto shape = BroadcastShape(a->Dims(), b->Dims());
+  std::shared_ptr<Tensor> cast_a, cast_b;
+  const auto &x =
+      a_dtype == promoted_type
+          ? a
+          : (cast_a = std::make_shared<Tensor>(a->To(promoted_type)));
+  const auto &y =
+      b_dtype == promoted_type
+          ? b
+          : (cast_b = std::make_shared<Tensor>(b->To(promoted_type)));
+  const bool same_shape = a->Dims() == b->Dims();
+  std::vector<int64_t> broadcast;
+  if (!same_shape) broadcast = BroadcastShape(a->Dims(), b->Dims());
+  const auto &shape = same_shape ? a->Dims() : broadcast;
   if (!CurrentLayoutOptions().shared_views &&
-      (shape != a->Dims() || !b->NumElements()))
+      ((!same_shape && shape != a->Dims()) || !b->NumElements()))
     throw std::invalid_argument(
         "legacy CUDA binary requires right-side broadcast");
   auto output = std::make_shared<Tensor>(shape, promoted_type, a->GetDevice());
 
   core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES, DataType::kINT64>(
       promoted_type,
-      [&]<typename T>() {
-        LaunchForward<T>(binary_fn, output, a_promoted, b_promoted);
-      },
+      [&]<typename T>() { LaunchForward<T>(binary_fn, output, x, y); },
       "CUDA binary forward");
   return output;
 }

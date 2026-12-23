@@ -36,7 +36,7 @@ __device__ int64_t RowOffset(RowLayout layout, int r) {
 }
 }  // namespace
 
-template <int BLOCK_SIZE, typename T>
+template <int BLOCK_SIZE, int CacheSize, typename T>
 __global__ void LayerNormForwardKernel(const T *input, const T *weight,
                                        const T *bias, float *mean_out,
                                        float *rstd_out, T *output, float eps,
@@ -50,18 +50,23 @@ __global__ void LayerNormForwardKernel(const T *input, const T *weight,
   __shared__ float shared_rstd;
 
   const int token_idx = blockIdx.x;
-  const T *x = input + RowOffset(xs, token_idx);
+  const T *x =
+      input + (CacheSize ? token_idx * embed_dim : RowOffset(xs, token_idx));
   T *y = output + token_idx * embed_dim;
 
   // Keep the original reduction order for well-conditioned rows. Even
   // a one-ulp change in the statistics can cross a subsequent BF16 midpoint.
   __shared__ typename BlockReduce::TempStorage temp_storage_sum;
   __shared__ bool centered;
+  // Reuse each lane's input values for centered variance and output.
+  // Keep the same reduction order, including on short, partial rows.
+  __shared__ float values[CacheSize ? CacheSize : 1];
   double precise_sum = 0.0;
   float sum = 0.f;
   float sqsum = 0.f;
   for (int i = threadIdx.x; i < embed_dim; i += BLOCK_SIZE) {
-    float val = common::cuda::Cast<float>(x[i * xs.feature]);
+    float val = common::cuda::Cast<float>(x[CacheSize ? i : i * xs.feature]);
+    if constexpr (CacheSize > 0) values[i] = val;
     precise_sum += val;
     sum += val;
     sqsum += val * val;
@@ -91,7 +96,9 @@ __global__ void LayerNormForwardKernel(const T *input, const T *weight,
   if (centered) {
     float deviations = 0.f;
     for (int i = threadIdx.x; i < embed_dim; i += BLOCK_SIZE) {
-      float d = common::cuda::Cast<float>(x[i * xs.feature]) - shared_mean;
+      float d = (CacheSize ? values[i]
+                           : common::cuda::Cast<float>(x[i * xs.feature])) -
+                shared_mean;
       deviations += d * d;
     }
     const float variance_sum = BlockReduce(temp_storage_rstd).Sum(deviations);
@@ -104,11 +111,13 @@ __global__ void LayerNormForwardKernel(const T *input, const T *weight,
   }
 
   for (int i = threadIdx.x; i < embed_dim; i += BLOCK_SIZE) {
-    float norm = (common::cuda::Cast<float>(x[i * xs.feature]) - shared_mean) *
+    float norm = ((CacheSize ? values[i]
+                             : common::cuda::Cast<float>(x[i * xs.feature])) -
+                  shared_mean) *
                  shared_rstd;
-    y[i] =
-        common::cuda::Cast<T>(norm * common::cuda::Cast<float>(weight[i * ws]) +
-                              common::cuda::Cast<float>(bias[i * bs]));
+    y[i] = common::cuda::Cast<T>(
+        norm * common::cuda::Cast<float>(weight[CacheSize ? i : i * ws]) +
+        common::cuda::Cast<float>(bias[CacheSize ? i : i * bs]));
   }
 }
 
@@ -132,9 +141,9 @@ NormTriple LayerNormForward(const NormTensor &input, const NormTensor &weight,
     return {output, mean, rstd};
   }
   LayoutRead rx(*x), rw(*w), rb(*b);
-  auto write_y = output->BeginWrite();
-  auto write_m = mean->BeginWrite();
-  auto write_s = rstd->BeginWrite();
+  auto write_y = output->BeginDenseWrite();
+  auto write_m = mean->BeginDenseWrite();
+  auto write_s = rstd->BeginDenseWrite();
   constexpr int BLOCK_SIZE = 256;
   const int num_blocks = dims[0] * dims[1];
   auto device = input->GetDevice();
@@ -147,15 +156,23 @@ NormTriple LayerNormForward(const NormTensor &input, const NormTensor &weight,
   core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
       dtype,
       [&]<typename T>() {
-        LayerNormForwardKernel<BLOCK_SIZE>
-            <<<num_blocks, BLOCK_SIZE, 0, cuda_stream>>>(
-                static_cast<const T *>(rx.Data()),
-                static_cast<const T *>(rw.Data()),
-                static_cast<const T *>(rb.Data()),
-                static_cast<float *>(write_m.MutableDataPtr()),
-                static_cast<float *>(write_s.MutableDataPtr()),
-                static_cast<T *>(write_y.MutableDataPtr()), eps, dims[2],
-                Rows(*x), w->Strides()[0], b->Strides()[0]);
+        constexpr int kCacheSize = BLOCK_SIZE * 8;
+        auto launch = [&]<int CacheSize>() {
+          LayerNormForwardKernel<BLOCK_SIZE, CacheSize>
+              <<<num_blocks, BLOCK_SIZE, 0, cuda_stream>>>(
+                  static_cast<const T *>(rx.Data()),
+                  static_cast<const T *>(rw.Data()),
+                  static_cast<const T *>(rb.Data()),
+                  static_cast<float *>(write_m.MutableDataPtr()),
+                  static_cast<float *>(write_s.MutableDataPtr()),
+                  static_cast<T *>(write_y.MutableDataPtr()), eps, dims[2],
+                  Rows(*x), w->Strides()[0], b->Strides()[0]);
+        };
+        if (dims[2] <= kCacheSize && x->IsContiguous() && w->IsContiguous() &&
+            b->IsContiguous())
+          launch.template operator()<kCacheSize>();
+        else
+          launch.template operator()<0>();
       },
       "CUDA LayerNormForward");
   plan.Output(*output);

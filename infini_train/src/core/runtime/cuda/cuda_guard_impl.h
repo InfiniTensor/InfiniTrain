@@ -11,6 +11,9 @@
 
 namespace infini_train::core::cuda {
 
+// Compare a stream returned by GetStream after device initialization.
+bool IsDefaultStream(Device device, const Stream *stream);
+
 // The caller holds the device guard for the transfer.
 void SynchronizeHostCopy(Device device, Stream *stream);
 
