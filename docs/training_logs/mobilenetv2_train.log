@@ -1,0 +1,345 @@
+I20261219 05:59:48.037019 140360013193216 mobilenetv2_train.cc:212] device: cuda, bs=128 epochs=20 lr=0.1
+I20261219 05:59:48.462546 140360013193216 mobilenetv2_train.cc:98] loaded train: 50000 samples
+I20261219 05:59:48.542897 140360013193216 mobilenetv2_train.cc:98] loaded test: 10000 samples
+I20261219 05:59:54.839617 140360013193216 mobilenetv2_train.cc:260] steps per epoch: 391
+I20261219 05:59:54.839693 140360013193216 checkpoint_manager.cc:48] No checkpoint specified for resume. Starting training from scratch.
+I20261219 05:59:55.017662 140360013193216 mobilenetv2_train.cc:420] [grad-check] epoch 0 step 0: params with grad=158/158
+I20261219 05:59:55.097379 140360013193216 mobilenetv2_train.cc:453] epoch 0/20 step 0/391 loss=2.37046 lr=0.1
+I20261219 05:59:59.660281 140360013193216 mobilenetv2_train.cc:453] epoch 0/20 step 50/391 loss=1.98185 lr=0.0999899
+I20261219 06:00:04.053910 140360013193216 mobilenetv2_train.cc:453] epoch 0/20 step 100/391 loss=2.00276 lr=0.0999597
+I20261219 06:00:08.600346 140360013193216 mobilenetv2_train.cc:453] epoch 0/20 step 150/391 loss=1.89104 lr=0.0999092
+I20261219 06:00:13.154554 140360013193216 mobilenetv2_train.cc:453] epoch 0/20 step 200/391 loss=1.83591 lr=0.0998387
+I20261219 06:00:17.705658 140360013193216 mobilenetv2_train.cc:453] epoch 0/20 step 250/391 loss=1.78974 lr=0.099748
+I20261219 06:00:22.254470 140360013193216 mobilenetv2_train.cc:453] epoch 0/20 step 300/391 loss=1.68804 lr=0.0996373
+I20261219 06:00:26.671339 140360013193216 mobilenetv2_train.cc:453] epoch 0/20 step 350/391 loss=1.78186 lr=0.0995065
+I20261219 06:00:30.279120 140360013193216 mobilenetv2_train.cc:484] === epoch 0 done === train_loss=2.0051 train_acc=27.086% time=35.4392s
+I20261219 06:00:30.597014 140360013193216 mobilenetv2_train.cc:514] === test accuracy: 36.83% ===
+I20261219 06:00:30.598291 140360013193216 checkpoint.cc:532] [CKPT] SaveLocalShard begin: dir="/data/ckpt_mobilenetv2/iter_0000391/rank_000000", rank=0
+I20261219 06:00:30.624787 140360013193216 checkpoint.cc:679] [CKPT] metadata.json written
+E20261219 06:00:30.624808 140360013193216 checkpoint.cc:682] [CKPT] SaveLocalShard done: dir="/data/ckpt_mobilenetv2/iter_0000391/rank_000000"
+I20261219 06:00:30.627230 140360013193216 checkpoint.cc:862] [CKPT] Loaded metadata.json: 420 tensor shards
+I20261219 06:00:30.627409 140360013193216 checkpoint.cc:895] [CKPT] Aggregated 420 tensor shards from rank manifests
+I20261219 06:00:30.628650 140360013193216 checkpoint_manager.cc:192] Checkpoint saved at: /data/ckpt_mobilenetv2/iter_0000391 (31.57 ms)
+I20261219 06:00:30.639077 140360013193216 mobilenetv2_train.cc:420] [grad-check] epoch 1 step 0: params with grad=158/158
+I20261219 06:00:30.721781 140360013193216 mobilenetv2_train.cc:453] epoch 1/20 step 0/391 loss=1.72844 lr=0.0993844
+I20261219 06:00:35.273647 140360013193216 mobilenetv2_train.cc:453] epoch 1/20 step 50/391 loss=1.68914 lr=0.0992173
+I20261219 06:00:39.825477 140360013193216 mobilenetv2_train.cc:453] epoch 1/20 step 100/391 loss=1.78423 lr=0.0990304
+I20261219 06:00:44.372215 140360013193216 mobilenetv2_train.cc:453] epoch 1/20 step 150/391 loss=1.63871 lr=0.0988237
+I20261219 06:00:48.924887 140360013193216 mobilenetv2_train.cc:453] epoch 1/20 step 200/391 loss=1.67498 lr=0.0985973
+I20261219 06:00:53.324634 140360013193216 mobilenetv2_train.cc:453] epoch 1/20 step 250/391 loss=1.65314 lr=0.0983513
+I20261219 06:00:57.875273 140360013193216 mobilenetv2_train.cc:453] epoch 1/20 step 300/391 loss=1.63124 lr=0.0980858
+I20261219 06:01:02.425565 140360013193216 mobilenetv2_train.cc:453] epoch 1/20 step 350/391 loss=1.4346 lr=0.0978009
+I20261219 06:01:06.029036 140360013193216 mobilenetv2_train.cc:484] === epoch 1 done === train_loss=1.60853 train_acc=40.046% time=35.4002s
+I20261219 06:01:06.338655 140360013193216 mobilenetv2_train.cc:514] === test accuracy: 46.88% ===
+I20261219 06:01:06.339804 140360013193216 checkpoint.cc:532] [CKPT] SaveLocalShard begin: dir="/data/ckpt_mobilenetv2/iter_0000782/rank_000000", rank=0
+I20261219 06:01:06.367306 140360013193216 checkpoint.cc:679] [CKPT] metadata.json written
+E20261219 06:01:06.367327 140360013193216 checkpoint.cc:682] [CKPT] SaveLocalShard done: dir="/data/ckpt_mobilenetv2/iter_0000782/rank_000000"
+I20261219 06:01:06.369748 140360013193216 checkpoint.cc:862] [CKPT] Loaded metadata.json: 420 tensor shards
+I20261219 06:01:06.369929 140360013193216 checkpoint.cc:895] [CKPT] Aggregated 420 tensor shards from rank manifests
+I20261219 06:01:06.371210 140360013193216 checkpoint_manager.cc:192] Checkpoint saved at: /data/ckpt_mobilenetv2/iter_0000782 (32.50 ms)
+I20261219 06:01:06.382605 140360013193216 mobilenetv2_train.cc:420] [grad-check] epoch 2 step 0: params with grad=158/158
+I20261219 06:01:06.465335 140360013193216 mobilenetv2_train.cc:453] epoch 2/20 step 0/391 loss=1.38084 lr=0.0975528
+I20261219 06:01:11.011004 140360013193216 mobilenetv2_train.cc:453] epoch 2/20 step 50/391 loss=1.49839 lr=0.0972329
+I20261219 06:01:15.424979 140360013193216 mobilenetv2_train.cc:453] epoch 2/20 step 100/391 loss=1.49277 lr=0.0968939
+I20261219 06:01:19.980950 140360013193216 mobilenetv2_train.cc:453] epoch 2/20 step 150/391 loss=1.52251 lr=0.096536
+I20261219 06:01:24.496794 140360013193216 mobilenetv2_train.cc:453] epoch 2/20 step 200/391 loss=1.3868 lr=0.0961593
+I20261219 06:01:29.042786 140360013193216 mobilenetv2_train.cc:453] epoch 2/20 step 250/391 loss=1.38445 lr=0.095764
+I20261219 06:01:33.586139 140360013193216 mobilenetv2_train.cc:453] epoch 2/20 step 300/391 loss=1.52657 lr=0.0953502
+I20261219 06:01:38.130239 140360013193216 mobilenetv2_train.cc:453] epoch 2/20 step 350/391 loss=1.54193 lr=0.0949182
+I20261219 06:01:41.617033 140360013193216 mobilenetv2_train.cc:484] === epoch 2 done === train_loss=1.42556 train_acc=47.94% time=35.2456s
+I20261219 06:01:41.928698 140360013193216 mobilenetv2_train.cc:514] === test accuracy: 52.04% ===
+I20261219 06:01:41.929847 140360013193216 checkpoint.cc:532] [CKPT] SaveLocalShard begin: dir="/data/ckpt_mobilenetv2/iter_0001173/rank_000000", rank=0
+I20261219 06:01:41.956637 140360013193216 checkpoint.cc:679] [CKPT] metadata.json written
+E20261219 06:01:41.956655 140360013193216 checkpoint.cc:682] [CKPT] SaveLocalShard done: dir="/data/ckpt_mobilenetv2/iter_0001173/rank_000000"
+I20261219 06:01:41.959083 140360013193216 checkpoint.cc:862] [CKPT] Loaded metadata.json: 420 tensor shards
+I20261219 06:01:41.959261 140360013193216 checkpoint.cc:895] [CKPT] Aggregated 420 tensor shards from rank manifests
+I20261219 06:01:41.960523 140360013193216 checkpoint_manager.cc:192] Checkpoint saved at: /data/ckpt_mobilenetv2/iter_0001173 (31.78 ms)
+I20261219 06:01:41.970283 140360013193216 mobilenetv2_train.cc:420] [grad-check] epoch 3 step 0: params with grad=158/158
+I20261219 06:01:42.050407 140360013193216 mobilenetv2_train.cc:453] epoch 3/20 step 0/391 loss=1.44735 lr=0.0945503
+I20261219 06:01:46.595334 140360013193216 mobilenetv2_train.cc:453] epoch 3/20 step 50/391 loss=1.25327 lr=0.0940854
+I20261219 06:01:51.151874 140360013193216 mobilenetv2_train.cc:453] epoch 3/20 step 100/391 loss=1.31802 lr=0.0936027
+I20261219 06:01:55.696776 140360013193216 mobilenetv2_train.cc:453] epoch 3/20 step 150/391 loss=1.25942 lr=0.0931024
+I20261219 06:02:00.240942 140360013193216 mobilenetv2_train.cc:453] epoch 3/20 step 200/391 loss=1.3208 lr=0.0925847
+I20261219 06:02:04.796597 140360013193216 mobilenetv2_train.cc:453] epoch 3/20 step 250/391 loss=1.19564 lr=0.0920498
+I20261219 06:02:09.206120 140360013193216 mobilenetv2_train.cc:453] epoch 3/20 step 300/391 loss=1.14992 lr=0.091498
+I20261219 06:02:13.756676 140360013193216 mobilenetv2_train.cc:453] epoch 3/20 step 350/391 loss=1.40622 lr=0.0909294
+I20261219 06:02:17.368236 140360013193216 mobilenetv2_train.cc:484] === epoch 3 done === train_loss=1.2537 train_acc=54.64% time=35.4075s
+I20261219 06:02:17.678704 140360013193216 mobilenetv2_train.cc:514] === test accuracy: 56.48% ===
+I20261219 06:02:17.679839 140360013193216 checkpoint.cc:532] [CKPT] SaveLocalShard begin: dir="/data/ckpt_mobilenetv2/iter_0001564/rank_000000", rank=0
+I20261219 06:02:17.705520 140360013193216 checkpoint.cc:679] [CKPT] metadata.json written
+E20261219 06:02:17.705538 140360013193216 checkpoint.cc:682] [CKPT] SaveLocalShard done: dir="/data/ckpt_mobilenetv2/iter_0001564/rank_000000"
+I20261219 06:02:17.707944 140360013193216 checkpoint.cc:862] [CKPT] Loaded metadata.json: 420 tensor shards
+I20261219 06:02:17.708119 140360013193216 checkpoint.cc:895] [CKPT] Aggregated 420 tensor shards from rank manifests
+I20261219 06:02:17.712574 140360013193216 checkpoint_manager.cc:192] Checkpoint saved at: /data/ckpt_mobilenetv2/iter_0001564 (33.82 ms)
+I20261219 06:02:17.722566 140360013193216 mobilenetv2_train.cc:420] [grad-check] epoch 4 step 0: params with grad=158/158
+I20261219 06:02:17.802395 140360013193216 mobilenetv2_train.cc:453] epoch 4/20 step 0/391 loss=1.04382 lr=0.0904508
+I20261219 06:02:22.352170 140360013193216 mobilenetv2_train.cc:453] epoch 4/20 step 50/391 loss=1.16593 lr=0.0898524
+I20261219 06:02:26.899681 140360013193216 mobilenetv2_train.cc:453] epoch 4/20 step 100/391 loss=1.11685 lr=0.0892379
+I20261219 06:02:31.329004 140360013193216 mobilenetv2_train.cc:453] epoch 4/20 step 150/391 loss=1.11784 lr=0.0886075
+I20261219 06:02:35.886149 140360013193216 mobilenetv2_train.cc:453] epoch 4/20 step 200/391 loss=1.13531 lr=0.0879615
+I20261219 06:02:40.430854 140360013193216 mobilenetv2_train.cc:453] epoch 4/20 step 250/391 loss=1.12978 lr=0.0873003
+I20261219 06:02:44.974831 140360013193216 mobilenetv2_train.cc:453] epoch 4/20 step 300/391 loss=0.865805 lr=0.086624
+I20261219 06:02:49.532256 140360013193216 mobilenetv2_train.cc:453] epoch 4/20 step 350/391 loss=0.804296 lr=0.0859329
+I20261219 06:02:53.131808 140360013193216 mobilenetv2_train.cc:484] === epoch 4 done === train_loss=1.08576 train_acc=61.462% time=35.419s
+I20261219 06:02:53.439853 140360013193216 mobilenetv2_train.cc:514] === test accuracy: 65.45% ===
+I20261219 06:02:53.440985 140360013193216 checkpoint.cc:532] [CKPT] SaveLocalShard begin: dir="/data/ckpt_mobilenetv2/iter_0001955/rank_000000", rank=0
+I20261219 06:02:53.467292 140360013193216 checkpoint.cc:679] [CKPT] metadata.json written
+E20261219 06:02:53.467310 140360013193216 checkpoint.cc:682] [CKPT] SaveLocalShard done: dir="/data/ckpt_mobilenetv2/iter_0001955/rank_000000"
+I20261219 06:02:53.469724 140360013193216 checkpoint.cc:862] [CKPT] Loaded metadata.json: 420 tensor shards
+I20261219 06:02:53.469898 140360013193216 checkpoint.cc:895] [CKPT] Aggregated 420 tensor shards from rank manifests
+I20261219 06:02:53.474701 140360013193216 checkpoint_manager.cc:192] Checkpoint saved at: /data/ckpt_mobilenetv2/iter_0001955 (34.79 ms)
+I20261219 06:02:53.485020 140360013193216 mobilenetv2_train.cc:420] [grad-check] epoch 5 step 0: params with grad=158/158
+I20261219 06:02:53.564661 140360013193216 mobilenetv2_train.cc:453] epoch 5/20 step 0/391 loss=0.970301 lr=0.0853553
+I20261219 06:02:57.976502 140360013193216 mobilenetv2_train.cc:453] epoch 5/20 step 50/391 loss=0.879323 lr=0.0846381
+I20261219 06:03:02.522169 140360013193216 mobilenetv2_train.cc:453] epoch 5/20 step 100/391 loss=1.08942 lr=0.0839068
+I20261219 06:03:07.135627 140360013193216 mobilenetv2_train.cc:453] epoch 5/20 step 150/391 loss=0.976284 lr=0.0831619
+I20261219 06:03:11.659901 140360013193216 mobilenetv2_train.cc:453] epoch 5/20 step 200/391 loss=0.883583 lr=0.0824036
+I20261219 06:03:16.232246 140360013193216 mobilenetv2_train.cc:453] epoch 5/20 step 250/391 loss=0.867792 lr=0.0816322
+I20261219 06:03:20.644759 140360013193216 mobilenetv2_train.cc:453] epoch 5/20 step 300/391 loss=0.811439 lr=0.0808481
+I20261219 06:03:25.205420 140360013193216 mobilenetv2_train.cc:453] epoch 5/20 step 350/391 loss=0.860265 lr=0.0800515
+I20261219 06:03:28.811024 140360013193216 mobilenetv2_train.cc:484] === epoch 5 done === train_loss=0.961346 train_acc=66.196% time=35.3361s
+I20261219 06:03:29.123471 140360013193216 mobilenetv2_train.cc:514] === test accuracy: 62.48% ===
+I20261219 06:03:29.124590 140360013193216 checkpoint.cc:532] [CKPT] SaveLocalShard begin: dir="/data/ckpt_mobilenetv2/iter_0002346/rank_000000", rank=0
+I20261219 06:03:29.150557 140360013193216 checkpoint.cc:679] [CKPT] metadata.json written
+E20261219 06:03:29.150579 140360013193216 checkpoint.cc:682] [CKPT] SaveLocalShard done: dir="/data/ckpt_mobilenetv2/iter_0002346/rank_000000"
+I20261219 06:03:29.152995 140360013193216 checkpoint.cc:862] [CKPT] Loaded metadata.json: 420 tensor shards
+I20261219 06:03:29.153174 140360013193216 checkpoint.cc:895] [CKPT] Aggregated 420 tensor shards from rank manifests
+I20261219 06:03:29.157747 140360013193216 checkpoint_manager.cc:192] Checkpoint saved at: /data/ckpt_mobilenetv2/iter_0002346 (34.22 ms)
+I20261219 06:03:29.168319 140360013193216 mobilenetv2_train.cc:420] [grad-check] epoch 6 step 0: params with grad=158/158
+I20261219 06:03:29.249022 140360013193216 mobilenetv2_train.cc:453] epoch 6/20 step 0/391 loss=0.726125 lr=0.0793893
+I20261219 06:03:33.800218 140360013193216 mobilenetv2_train.cc:453] epoch 6/20 step 50/391 loss=0.956387 lr=0.0785709
+I20261219 06:03:38.357405 140360013193216 mobilenetv2_train.cc:453] epoch 6/20 step 100/391 loss=0.893591 lr=0.0777409
+I20261219 06:03:42.908208 140360013193216 mobilenetv2_train.cc:453] epoch 6/20 step 150/391 loss=0.850773 lr=0.0768998
+I20261219 06:03:47.325454 140360013193216 mobilenetv2_train.cc:453] epoch 6/20 step 200/391 loss=1.02976 lr=0.0760478
+I20261219 06:03:51.867411 140360013193216 mobilenetv2_train.cc:453] epoch 6/20 step 250/391 loss=0.775265 lr=0.0751853
+I20261219 06:03:56.379674 140360013193216 mobilenetv2_train.cc:453] epoch 6/20 step 300/391 loss=0.829139 lr=0.0743127
+I20261219 06:04:00.933968 140360013193216 mobilenetv2_train.cc:453] epoch 6/20 step 350/391 loss=0.885947 lr=0.0734302
+I20261219 06:04:04.534836 140360013193216 mobilenetv2_train.cc:484] === epoch 6 done === train_loss=0.855373 train_acc=70.214% time=35.3769s
+I20261219 06:04:04.848946 140360013193216 mobilenetv2_train.cc:514] === test accuracy: 68.96% ===
+I20261219 06:04:04.850262 140360013193216 checkpoint.cc:532] [CKPT] SaveLocalShard begin: dir="/data/ckpt_mobilenetv2/iter_0002737/rank_000000", rank=0
+I20261219 06:04:04.884268 140360013193216 checkpoint.cc:679] [CKPT] metadata.json written
+E20261219 06:04:04.884287 140360013193216 checkpoint.cc:682] [CKPT] SaveLocalShard done: dir="/data/ckpt_mobilenetv2/iter_0002737/rank_000000"
+I20261219 06:04:04.886736 140360013193216 checkpoint.cc:862] [CKPT] Loaded metadata.json: 420 tensor shards
+I20261219 06:04:04.886915 140360013193216 checkpoint.cc:895] [CKPT] Aggregated 420 tensor shards from rank manifests
+I20261219 06:04:04.891476 140360013193216 checkpoint_manager.cc:192] Checkpoint saved at: /data/ckpt_mobilenetv2/iter_0002737 (42.47 ms)
+I20261219 06:04:04.900827 140360013193216 mobilenetv2_train.cc:420] [grad-check] epoch 7 step 0: params with grad=158/158
+I20261219 06:04:04.980932 140360013193216 mobilenetv2_train.cc:453] epoch 7/20 step 0/391 loss=0.736886 lr=0.0726995
+I20261219 06:04:09.484731 140360013193216 mobilenetv2_train.cc:453] epoch 7/20 step 50/391 loss=0.746915 lr=0.0718001
+I20261219 06:04:13.857690 140360013193216 mobilenetv2_train.cc:453] epoch 7/20 step 100/391 loss=0.593391 lr=0.0708919
+I20261219 06:04:18.414252 140360013193216 mobilenetv2_train.cc:453] epoch 7/20 step 150/391 loss=1.00214 lr=0.0699753
+I20261219 06:04:22.958706 140360013193216 mobilenetv2_train.cc:453] epoch 7/20 step 200/391 loss=0.661306 lr=0.0690506
+I20261219 06:04:27.517367 140360013193216 mobilenetv2_train.cc:453] epoch 7/20 step 250/391 loss=0.639187 lr=0.0681183
+I20261219 06:04:32.083299 140360013193216 mobilenetv2_train.cc:453] epoch 7/20 step 300/391 loss=0.580508 lr=0.0671786
+I20261219 06:04:36.476973 140360013193216 mobilenetv2_train.cc:453] epoch 7/20 step 350/391 loss=0.637455 lr=0.066232
+I20261219 06:04:40.081122 140360013193216 mobilenetv2_train.cc:484] === epoch 7 done === train_loss=0.793447 train_acc=72.454% time=35.1894s
+I20261219 06:04:40.388478 140360013193216 mobilenetv2_train.cc:514] === test accuracy: 67.9% ===
+I20261219 06:04:40.389598 140360013193216 checkpoint.cc:532] [CKPT] SaveLocalShard begin: dir="/data/ckpt_mobilenetv2/iter_0003128/rank_000000", rank=0
+I20261219 06:04:40.418691 140360013193216 checkpoint.cc:679] [CKPT] metadata.json written
+E20261219 06:04:40.418714 140360013193216 checkpoint.cc:682] [CKPT] SaveLocalShard done: dir="/data/ckpt_mobilenetv2/iter_0003128/rank_000000"
+I20261219 06:04:40.421249 140360013193216 checkpoint.cc:862] [CKPT] Loaded metadata.json: 420 tensor shards
+I20261219 06:04:40.421430 140360013193216 checkpoint.cc:895] [CKPT] Aggregated 420 tensor shards from rank manifests
+I20261219 06:04:40.426142 140360013193216 checkpoint_manager.cc:192] Checkpoint saved at: /data/ckpt_mobilenetv2/iter_0003128 (37.61 ms)
+I20261219 06:04:40.436205 140360013193216 mobilenetv2_train.cc:420] [grad-check] epoch 8 step 0: params with grad=158/158
+I20261219 06:04:40.518948 140360013193216 mobilenetv2_train.cc:453] epoch 8/20 step 0/391 loss=0.645349 lr=0.0654508
+I20261219 06:04:45.073017 140360013193216 mobilenetv2_train.cc:453] epoch 8/20 step 50/391 loss=0.662806 lr=0.0644926
+I20261219 06:04:49.634679 140360013193216 mobilenetv2_train.cc:453] epoch 8/20 step 100/391 loss=0.600696 lr=0.0635285
+I20261219 06:04:54.185192 140360013193216 mobilenetv2_train.cc:453] epoch 8/20 step 150/391 loss=0.631779 lr=0.062559
+I20261219 06:04:58.743215 140360013193216 mobilenetv2_train.cc:453] epoch 8/20 step 200/391 loss=0.600049 lr=0.0615844
+I20261219 06:05:03.143893 140360013193216 mobilenetv2_train.cc:453] epoch 8/20 step 250/391 loss=0.847753 lr=0.0606051
+I20261219 06:05:07.708626 140360013193216 mobilenetv2_train.cc:453] epoch 8/20 step 300/391 loss=0.621604 lr=0.0596215
+I20261219 06:05:12.253366 140360013193216 mobilenetv2_train.cc:453] epoch 8/20 step 350/391 loss=0.655393 lr=0.0586341
+I20261219 06:05:15.858557 140360013193216 mobilenetv2_train.cc:484] === epoch 8 done === train_loss=0.738018 train_acc=74.264% time=35.4322s
+I20261219 06:05:16.169110 140360013193216 mobilenetv2_train.cc:514] === test accuracy: 66.33% ===
+I20261219 06:05:16.170241 140360013193216 checkpoint.cc:532] [CKPT] SaveLocalShard begin: dir="/data/ckpt_mobilenetv2/iter_0003519/rank_000000", rank=0
+I20261219 06:05:16.198936 140360013193216 checkpoint.cc:679] [CKPT] metadata.json written
+E20261219 06:05:16.198953 140360013193216 checkpoint.cc:682] [CKPT] SaveLocalShard done: dir="/data/ckpt_mobilenetv2/iter_0003519/rank_000000"
+I20261219 06:05:16.201419 140360013193216 checkpoint.cc:862] [CKPT] Loaded metadata.json: 420 tensor shards
+I20261219 06:05:16.201599 140360013193216 checkpoint.cc:895] [CKPT] Aggregated 420 tensor shards from rank manifests
+I20261219 06:05:16.206705 140360013193216 checkpoint_manager.cc:192] Checkpoint saved at: /data/ckpt_mobilenetv2/iter_0003519 (37.54 ms)
+I20261219 06:05:16.217639 140360013193216 mobilenetv2_train.cc:420] [grad-check] epoch 9 step 0: params with grad=158/158
+I20261219 06:05:16.297689 140360013193216 mobilenetv2_train.cc:453] epoch 9/20 step 0/391 loss=0.619386 lr=0.0578217
+I20261219 06:05:20.842667 140360013193216 mobilenetv2_train.cc:453] epoch 9/20 step 50/391 loss=0.772103 lr=0.0568282
+I20261219 06:05:25.239285 140360013193216 mobilenetv2_train.cc:453] epoch 9/20 step 100/391 loss=0.749329 lr=0.055832
+I20261219 06:05:29.783490 140360013193216 mobilenetv2_train.cc:453] epoch 9/20 step 150/391 loss=0.709118 lr=0.0548334
+I20261219 06:05:34.340203 140360013193216 mobilenetv2_train.cc:453] epoch 9/20 step 200/391 loss=0.61319 lr=0.0538328
+I20261219 06:05:38.898155 140360013193216 mobilenetv2_train.cc:453] epoch 9/20 step 250/391 loss=0.796174 lr=0.0528307
+I20261219 06:05:43.454968 140360013193216 mobilenetv2_train.cc:453] epoch 9/20 step 300/391 loss=0.793398 lr=0.0518275
+I20261219 06:05:48.011419 140360013193216 mobilenetv2_train.cc:453] epoch 9/20 step 350/391 loss=0.604139 lr=0.0508235
+I20261219 06:05:51.480472 140360013193216 mobilenetv2_train.cc:484] === epoch 9 done === train_loss=0.685484 train_acc=76.068% time=35.2735s
+I20261219 06:05:51.788663 140360013193216 mobilenetv2_train.cc:514] === test accuracy: 76.44% ===
+I20261219 06:05:51.789789 140360013193216 checkpoint.cc:532] [CKPT] SaveLocalShard begin: dir="/data/ckpt_mobilenetv2/iter_0003910/rank_000000", rank=0
+I20261219 06:05:51.819355 140360013193216 checkpoint.cc:679] [CKPT] metadata.json written
+E20261219 06:05:51.819388 140360013193216 checkpoint.cc:682] [CKPT] SaveLocalShard done: dir="/data/ckpt_mobilenetv2/iter_0003910/rank_000000"
+I20261219 06:05:51.821823 140360013193216 checkpoint.cc:862] [CKPT] Loaded metadata.json: 420 tensor shards
+I20261219 06:05:51.822004 140360013193216 checkpoint.cc:895] [CKPT] Aggregated 420 tensor shards from rank manifests
+I20261219 06:05:51.826531 140360013193216 checkpoint_manager.cc:192] Checkpoint saved at: /data/ckpt_mobilenetv2/iter_0003910 (37.82 ms)
+I20261219 06:05:51.836982 140360013193216 mobilenetv2_train.cc:420] [grad-check] epoch 10 step 0: params with grad=158/158
+I20261219 06:05:51.917020 140360013193216 mobilenetv2_train.cc:453] epoch 10/20 step 0/391 loss=0.582312 lr=0.05
+I20261219 06:05:56.462119 140360013193216 mobilenetv2_train.cc:453] epoch 10/20 step 50/391 loss=0.509164 lr=0.0489957
+I20261219 06:06:01.015728 140360013193216 mobilenetv2_train.cc:453] epoch 10/20 step 100/391 loss=0.759947 lr=0.0479918
+I20261219 06:06:05.572396 140360013193216 mobilenetv2_train.cc:453] epoch 10/20 step 150/391 loss=0.650621 lr=0.0469888
+I20261219 06:06:10.125677 140360013193216 mobilenetv2_train.cc:453] epoch 10/20 step 200/391 loss=0.739399 lr=0.0459869
+I20261219 06:06:14.682938 140360013193216 mobilenetv2_train.cc:453] epoch 10/20 step 250/391 loss=0.496582 lr=0.0449867
+I20261219 06:06:16.690597 140360013193216 mobilenetv2_train.cc:453] epoch 10/20 step 300/391 loss=0.629059 lr=0.0439885
+I20261219 06:06:18.632595 140360013193216 mobilenetv2_train.cc:453] epoch 10/20 step 350/391 loss=0.583176 lr=0.0429927
+I20261219 06:06:20.171956 140360013193216 mobilenetv2_train.cc:484] === epoch 10 done === train_loss=0.642193 train_acc=77.864% time=28.3452s
+I20261219 06:06:20.378636 140360013193216 mobilenetv2_train.cc:514] === test accuracy: 78.56% ===
+I20261219 06:06:20.379753 140360013193216 checkpoint.cc:532] [CKPT] SaveLocalShard begin: dir="/data/ckpt_mobilenetv2/iter_0004301/rank_000000", rank=0
+I20261219 06:06:20.408199 140360013193216 checkpoint.cc:679] [CKPT] metadata.json written
+E20261219 06:06:20.408219 140360013193216 checkpoint.cc:682] [CKPT] SaveLocalShard done: dir="/data/ckpt_mobilenetv2/iter_0004301/rank_000000"
+I20261219 06:06:20.410707 140360013193216 checkpoint.cc:862] [CKPT] Loaded metadata.json: 420 tensor shards
+I20261219 06:06:20.410882 140360013193216 checkpoint.cc:895] [CKPT] Aggregated 420 tensor shards from rank manifests
+I20261219 06:06:20.415708 140360013193216 checkpoint_manager.cc:192] Checkpoint saved at: /data/ckpt_mobilenetv2/iter_0004301 (37.03 ms)
+I20261219 06:06:20.422622 140360013193216 mobilenetv2_train.cc:420] [grad-check] epoch 11 step 0: params with grad=158/158
+I20261219 06:06:20.454588 140360013193216 mobilenetv2_train.cc:453] epoch 11/20 step 0/391 loss=0.557361 lr=0.0421783
+I20261219 06:06:22.388036 140360013193216 mobilenetv2_train.cc:453] epoch 11/20 step 50/391 loss=0.461939 lr=0.0411879
+I20261219 06:06:24.329015 140360013193216 mobilenetv2_train.cc:453] epoch 11/20 step 100/391 loss=0.555415 lr=0.0402012
+I20261219 06:06:26.269884 140360013193216 mobilenetv2_train.cc:453] epoch 11/20 step 150/391 loss=0.564571 lr=0.0392183
+I20261219 06:06:28.211793 140360013193216 mobilenetv2_train.cc:453] epoch 11/20 step 200/391 loss=0.550207 lr=0.0382399
+I20261219 06:06:30.154944 140360013193216 mobilenetv2_train.cc:453] epoch 11/20 step 250/391 loss=0.52099 lr=0.0372661
+I20261219 06:06:32.096190 140360013193216 mobilenetv2_train.cc:453] epoch 11/20 step 300/391 loss=0.442662 lr=0.0362975
+I20261219 06:06:34.037888 140360013193216 mobilenetv2_train.cc:453] epoch 11/20 step 350/391 loss=0.634255 lr=0.0353345
+I20261219 06:06:35.580866 140360013193216 mobilenetv2_train.cc:484] === epoch 11 done === train_loss=0.590202 train_acc=79.702% time=15.1649s
+I20261219 06:06:35.752389 140360013193216 mobilenetv2_train.cc:514] === test accuracy: 80.27% ===
+I20261219 06:06:35.754150 140360013193216 checkpoint.cc:532] [CKPT] SaveLocalShard begin: dir="/data/ckpt_mobilenetv2/iter_0004692/rank_000000", rank=0
+I20261219 06:06:35.787163 140360013193216 checkpoint.cc:679] [CKPT] metadata.json written
+E20261219 06:06:35.787190 140360013193216 checkpoint.cc:682] [CKPT] SaveLocalShard done: dir="/data/ckpt_mobilenetv2/iter_0004692/rank_000000"
+I20261219 06:06:35.789625 140360013193216 checkpoint.cc:862] [CKPT] Loaded metadata.json: 420 tensor shards
+I20261219 06:06:35.789800 140360013193216 checkpoint.cc:895] [CKPT] Aggregated 420 tensor shards from rank manifests
+I20261219 06:06:35.794851 140360013193216 checkpoint_manager.cc:192] Checkpoint saved at: /data/ckpt_mobilenetv2/iter_0004692 (42.41 ms)
+I20261219 06:06:35.801891 140360013193216 mobilenetv2_train.cc:420] [grad-check] epoch 12 step 0: params with grad=158/158
+I20261219 06:06:35.833830 140360013193216 mobilenetv2_train.cc:453] epoch 12/20 step 0/391 loss=0.536112 lr=0.0345492
+I20261219 06:06:37.774294 140360013193216 mobilenetv2_train.cc:453] epoch 12/20 step 50/391 loss=0.48157 lr=0.0335971
+I20261219 06:06:39.714223 140360013193216 mobilenetv2_train.cc:453] epoch 12/20 step 100/391 loss=0.598315 lr=0.0326518
+I20261219 06:06:41.651332 140360013193216 mobilenetv2_train.cc:453] epoch 12/20 step 150/391 loss=0.445998 lr=0.0317134
+I20261219 06:06:43.587512 140360013193216 mobilenetv2_train.cc:453] epoch 12/20 step 200/391 loss=0.572442 lr=0.0307823
+I20261219 06:06:45.523111 140360013193216 mobilenetv2_train.cc:453] epoch 12/20 step 250/391 loss=0.478528 lr=0.0298591
+I20261219 06:06:47.457985 140360013193216 mobilenetv2_train.cc:453] epoch 12/20 step 300/391 loss=0.466741 lr=0.028944
+I20261219 06:06:49.393519 140360013193216 mobilenetv2_train.cc:453] epoch 12/20 step 350/391 loss=0.710345 lr=0.0280373
+I20261219 06:06:50.926953 140360013193216 mobilenetv2_train.cc:484] === epoch 12 done === train_loss=0.546222 train_acc=81.034% time=15.1319s
+I20261219 06:06:51.098343 140360013193216 mobilenetv2_train.cc:514] === test accuracy: 80.99% ===
+I20261219 06:06:51.099445 140360013193216 checkpoint.cc:532] [CKPT] SaveLocalShard begin: dir="/data/ckpt_mobilenetv2/iter_0005083/rank_000000", rank=0
+I20261219 06:06:51.127897 140360013193216 checkpoint.cc:679] [CKPT] metadata.json written
+E20261219 06:06:51.127916 140360013193216 checkpoint.cc:682] [CKPT] SaveLocalShard done: dir="/data/ckpt_mobilenetv2/iter_0005083/rank_000000"
+I20261219 06:06:51.130342 140360013193216 checkpoint.cc:862] [CKPT] Loaded metadata.json: 420 tensor shards
+I20261219 06:06:51.130516 140360013193216 checkpoint.cc:895] [CKPT] Aggregated 420 tensor shards from rank manifests
+I20261219 06:06:51.135682 140360013193216 checkpoint_manager.cc:192] Checkpoint saved at: /data/ckpt_mobilenetv2/iter_0005083 (37.29 ms)
+I20261219 06:06:51.142672 140360013193216 mobilenetv2_train.cc:420] [grad-check] epoch 13 step 0: params with grad=158/158
+I20261219 06:06:51.174459 140360013193216 mobilenetv2_train.cc:453] epoch 13/20 step 0/391 loss=0.760156 lr=0.0273005
+I20261219 06:06:53.103036 140360013193216 mobilenetv2_train.cc:453] epoch 13/20 step 50/391 loss=0.452486 lr=0.0264102
+I20261219 06:06:55.032702 140360013193216 mobilenetv2_train.cc:453] epoch 13/20 step 100/391 loss=0.512816 lr=0.0255295
+I20261219 06:06:56.959962 140360013193216 mobilenetv2_train.cc:453] epoch 13/20 step 150/391 loss=0.381442 lr=0.0246587
+I20261219 06:06:58.887090 140360013193216 mobilenetv2_train.cc:453] epoch 13/20 step 200/391 loss=0.551276 lr=0.023798
+I20261219 06:07:00.814519 140360013193216 mobilenetv2_train.cc:453] epoch 13/20 step 250/391 loss=0.652816 lr=0.022948
+I20261219 06:07:02.741305 140360013193216 mobilenetv2_train.cc:453] epoch 13/20 step 300/391 loss=0.442955 lr=0.0221089
+I20261219 06:07:04.666785 140360013193216 mobilenetv2_train.cc:453] epoch 13/20 step 350/391 loss=0.4809 lr=0.021281
+I20261219 06:07:06.193655 140360013193216 mobilenetv2_train.cc:484] === epoch 13 done === train_loss=0.500375 train_acc=82.676% time=15.0578s
+I20261219 06:07:06.364910 140360013193216 mobilenetv2_train.cc:514] === test accuracy: 82.34% ===
+I20261219 06:07:06.366038 140360013193216 checkpoint.cc:532] [CKPT] SaveLocalShard begin: dir="/data/ckpt_mobilenetv2/iter_0005474/rank_000000", rank=0
+I20261219 06:07:06.394313 140360013193216 checkpoint.cc:679] [CKPT] metadata.json written
+E20261219 06:07:06.394332 140360013193216 checkpoint.cc:682] [CKPT] SaveLocalShard done: dir="/data/ckpt_mobilenetv2/iter_0005474/rank_000000"
+I20261219 06:07:06.396760 140360013193216 checkpoint.cc:862] [CKPT] Loaded metadata.json: 420 tensor shards
+I20261219 06:07:06.396946 140360013193216 checkpoint.cc:895] [CKPT] Aggregated 420 tensor shards from rank manifests
+I20261219 06:07:06.402074 140360013193216 checkpoint_manager.cc:192] Checkpoint saved at: /data/ckpt_mobilenetv2/iter_0005474 (37.11 ms)
+I20261219 06:07:06.408925 140360013193216 mobilenetv2_train.cc:420] [grad-check] epoch 14 step 0: params with grad=158/158
+I20261219 06:07:06.440848 140360013193216 mobilenetv2_train.cc:453] epoch 14/20 step 0/391 loss=0.511909 lr=0.0206107
+I20261219 06:07:08.369872 140360013193216 mobilenetv2_train.cc:453] epoch 14/20 step 50/391 loss=0.50462 lr=0.0198042
+I20261219 06:07:10.298825 140360013193216 mobilenetv2_train.cc:453] epoch 14/20 step 100/391 loss=0.54281 lr=0.0190098
+I20261219 06:07:12.226639 140360013193216 mobilenetv2_train.cc:453] epoch 14/20 step 150/391 loss=0.393534 lr=0.018228
+I20261219 06:07:14.156467 140360013193216 mobilenetv2_train.cc:453] epoch 14/20 step 200/391 loss=0.564861 lr=0.0174589
+I20261219 06:07:16.085646 140360013193216 mobilenetv2_train.cc:453] epoch 14/20 step 250/391 loss=0.441585 lr=0.016703
+I20261219 06:07:18.014865 140360013193216 mobilenetv2_train.cc:453] epoch 14/20 step 300/391 loss=0.404795 lr=0.0159605
+I20261219 06:07:19.944014 140360013193216 mobilenetv2_train.cc:453] epoch 14/20 step 350/391 loss=0.360955 lr=0.0152318
+I20261219 06:07:21.473010 140360013193216 mobilenetv2_train.cc:484] === epoch 14 done === train_loss=0.456474 train_acc=84.288% time=15.0707s
+I20261219 06:07:21.645140 140360013193216 mobilenetv2_train.cc:514] === test accuracy: 84.21% ===
+I20261219 06:07:21.646463 140360013193216 checkpoint.cc:532] [CKPT] SaveLocalShard begin: dir="/data/ckpt_mobilenetv2/iter_0005865/rank_000000", rank=0
+I20261219 06:07:21.679480 140360013193216 checkpoint.cc:679] [CKPT] metadata.json written
+E20261219 06:07:21.679500 140360013193216 checkpoint.cc:682] [CKPT] SaveLocalShard done: dir="/data/ckpt_mobilenetv2/iter_0005865/rank_000000"
+I20261219 06:07:21.681941 140360013193216 checkpoint.cc:862] [CKPT] Loaded metadata.json: 420 tensor shards
+I20261219 06:07:21.682118 140360013193216 checkpoint.cc:895] [CKPT] Aggregated 420 tensor shards from rank manifests
+I20261219 06:07:21.686932 140360013193216 checkpoint_manager.cc:192] Checkpoint saved at: /data/ckpt_mobilenetv2/iter_0005865 (41.74 ms)
+I20261219 06:07:21.693802 140360013193216 mobilenetv2_train.cc:420] [grad-check] epoch 15 step 0: params with grad=158/158
+I20261219 06:07:21.725659 140360013193216 mobilenetv2_train.cc:453] epoch 15/20 step 0/391 loss=0.489338 lr=0.0146447
+I20261219 06:07:23.655176 140360013193216 mobilenetv2_train.cc:453] epoch 15/20 step 50/391 loss=0.453919 lr=0.0139417
+I20261219 06:07:25.581645 140360013193216 mobilenetv2_train.cc:453] epoch 15/20 step 100/391 loss=0.483913 lr=0.0132532
+I20261219 06:07:27.510698 140360013193216 mobilenetv2_train.cc:453] epoch 15/20 step 150/391 loss=0.487486 lr=0.0125796
+I20261219 06:07:29.439527 140360013193216 mobilenetv2_train.cc:453] epoch 15/20 step 200/391 loss=0.452611 lr=0.0119211
+I20261219 06:07:31.368771 140360013193216 mobilenetv2_train.cc:453] epoch 15/20 step 250/391 loss=0.436623 lr=0.0112779
+I20261219 06:07:33.297611 140360013193216 mobilenetv2_train.cc:453] epoch 15/20 step 300/391 loss=0.385076 lr=0.0106504
+I20261219 06:07:35.227045 140360013193216 mobilenetv2_train.cc:453] epoch 15/20 step 350/391 loss=0.490055 lr=0.0100387
+I20261219 06:07:36.757776 140360013193216 mobilenetv2_train.cc:484] === epoch 15 done === train_loss=0.411255 train_acc=85.946% time=15.0706s
+I20261219 06:07:36.965304 140360013193216 mobilenetv2_train.cc:514] === test accuracy: 85.29% ===
+I20261219 06:07:36.969194 140360013193216 checkpoint.cc:532] [CKPT] SaveLocalShard begin: dir="/data/ckpt_mobilenetv2/iter_0006256/rank_000000", rank=0
+I20261219 06:07:36.995107 140360013193216 checkpoint.cc:679] [CKPT] metadata.json written
+E20261219 06:07:36.995125 140360013193216 checkpoint.cc:682] [CKPT] SaveLocalShard done: dir="/data/ckpt_mobilenetv2/iter_0006256/rank_000000"
+I20261219 06:07:36.997562 140360013193216 checkpoint.cc:862] [CKPT] Loaded metadata.json: 420 tensor shards
+I20261219 06:07:36.997738 140360013193216 checkpoint.cc:895] [CKPT] Aggregated 420 tensor shards from rank manifests
+I20261219 06:07:37.002660 140360013193216 checkpoint_manager.cc:192] Checkpoint saved at: /data/ckpt_mobilenetv2/iter_0006256 (34.53 ms)
+I20261219 06:07:37.009514 140360013193216 mobilenetv2_train.cc:420] [grad-check] epoch 16 step 0: params with grad=158/158
+I20261219 06:07:37.041464 140360013193216 mobilenetv2_train.cc:453] epoch 16/20 step 0/391 loss=0.444536 lr=0.00954915
+I20261219 06:07:38.972200 140360013193216 mobilenetv2_train.cc:453] epoch 16/20 step 50/391 loss=0.351877 lr=0.00896701
+I20261219 06:07:40.902716 140360013193216 mobilenetv2_train.cc:453] epoch 16/20 step 100/391 loss=0.38515 lr=0.00840143
+I20261219 06:07:42.831843 140360013193216 mobilenetv2_train.cc:453] epoch 16/20 step 150/391 loss=0.37629 lr=0.00785263
+I20261219 06:07:44.762362 140360013193216 mobilenetv2_train.cc:453] epoch 16/20 step 200/391 loss=0.41998 lr=0.00732083
+I20261219 06:07:46.691755 140360013193216 mobilenetv2_train.cc:453] epoch 16/20 step 250/391 loss=0.482202 lr=0.00680626
+I20261219 06:07:48.631381 140360013193216 mobilenetv2_train.cc:453] epoch 16/20 step 300/391 loss=0.323373 lr=0.00630911
+I20261219 06:07:50.572512 140360013193216 mobilenetv2_train.cc:453] epoch 16/20 step 350/391 loss=0.389326 lr=0.00582959
+I20261219 06:07:52.111182 140360013193216 mobilenetv2_train.cc:484] === epoch 16 done === train_loss=0.373078 train_acc=86.932% time=15.1083s
+I20261219 06:07:52.283151 140360013193216 mobilenetv2_train.cc:514] === test accuracy: 86.42% ===
+I20261219 06:07:52.284269 140360013193216 checkpoint.cc:532] [CKPT] SaveLocalShard begin: dir="/data/ckpt_mobilenetv2/iter_0006647/rank_000000", rank=0
+I20261219 06:07:52.312301 140360013193216 checkpoint.cc:679] [CKPT] metadata.json written
+E20261219 06:07:52.312319 140360013193216 checkpoint.cc:682] [CKPT] SaveLocalShard done: dir="/data/ckpt_mobilenetv2/iter_0006647/rank_000000"
+I20261219 06:07:52.314753 140360013193216 checkpoint.cc:862] [CKPT] Loaded metadata.json: 420 tensor shards
+I20261219 06:07:52.314932 140360013193216 checkpoint.cc:895] [CKPT] Aggregated 420 tensor shards from rank manifests
+I20261219 06:07:52.319767 140360013193216 checkpoint_manager.cc:192] Checkpoint saved at: /data/ckpt_mobilenetv2/iter_0006647 (36.56 ms)
+I20261219 06:07:52.326685 140360013193216 mobilenetv2_train.cc:420] [grad-check] epoch 17 step 0: params with grad=158/158
+I20261219 06:07:52.358599 140360013193216 mobilenetv2_train.cc:453] epoch 17/20 step 0/391 loss=0.423058 lr=0.00544967
+I20261219 06:07:54.293380 140360013193216 mobilenetv2_train.cc:453] epoch 17/20 step 50/391 loss=0.42451 lr=0.00500273
+I20261219 06:07:56.228361 140360013193216 mobilenetv2_train.cc:453] epoch 17/20 step 100/391 loss=0.387226 lr=0.00457394
+I20261219 06:07:58.162508 140360013193216 mobilenetv2_train.cc:453] epoch 17/20 step 150/391 loss=0.332808 lr=0.00416348
+I20261219 06:08:00.103825 140360013193216 mobilenetv2_train.cc:453] epoch 17/20 step 200/391 loss=0.369567 lr=0.00377151
+I20261219 06:08:02.050818 140360013193216 mobilenetv2_train.cc:453] epoch 17/20 step 250/391 loss=0.411893 lr=0.00339819
+I20261219 06:08:03.996109 140360013193216 mobilenetv2_train.cc:453] epoch 17/20 step 300/391 loss=0.266882 lr=0.00304368
+I20261219 06:08:05.940099 140360013193216 mobilenetv2_train.cc:453] epoch 17/20 step 350/391 loss=0.365307 lr=0.00270811
+I20261219 06:08:07.481193 140360013193216 mobilenetv2_train.cc:484] === epoch 17 done === train_loss=0.340402 train_acc=88.218% time=15.1612s
+I20261219 06:08:07.651787 140360013193216 mobilenetv2_train.cc:514] === test accuracy: 87.1% ===
+I20261219 06:08:07.653070 140360013193216 checkpoint.cc:532] [CKPT] SaveLocalShard begin: dir="/data/ckpt_mobilenetv2/iter_0007038/rank_000000", rank=0
+I20261219 06:08:07.685737 140360013193216 checkpoint.cc:679] [CKPT] metadata.json written
+E20261219 06:08:07.685757 140360013193216 checkpoint.cc:682] [CKPT] SaveLocalShard done: dir="/data/ckpt_mobilenetv2/iter_0007038/rank_000000"
+I20261219 06:08:07.688201 140360013193216 checkpoint.cc:862] [CKPT] Loaded metadata.json: 420 tensor shards
+I20261219 06:08:07.688377 140360013193216 checkpoint.cc:895] [CKPT] Aggregated 420 tensor shards from rank manifests
+I20261219 06:08:07.693357 140360013193216 checkpoint_manager.cc:192] Checkpoint saved at: /data/ckpt_mobilenetv2/iter_0007038 (41.51 ms)
+I20261219 06:08:07.700283 140360013193216 mobilenetv2_train.cc:420] [grad-check] epoch 18 step 0: params with grad=158/158
+I20261219 06:08:07.732187 140360013193216 mobilenetv2_train.cc:453] epoch 18/20 step 0/391 loss=0.4397 lr=0.00244717
+I20261219 06:08:09.664388 140360013193216 mobilenetv2_train.cc:453] epoch 18/20 step 50/391 loss=0.282089 lr=0.00214643
+I20261219 06:08:11.596237 140360013193216 mobilenetv2_train.cc:453] epoch 18/20 step 100/391 loss=0.367897 lr=0.00186499
+I20261219 06:08:13.527360 140360013193216 mobilenetv2_train.cc:453] epoch 18/20 step 150/391 loss=0.276556 lr=0.00160297
+I20261219 06:08:15.458035 140360013193216 mobilenetv2_train.cc:453] epoch 18/20 step 200/391 loss=0.306956 lr=0.00136048
+I20261219 06:08:17.388942 140360013193216 mobilenetv2_train.cc:453] epoch 18/20 step 250/391 loss=0.337552 lr=0.00113762
+I20261219 06:08:19.321139 140360013193216 mobilenetv2_train.cc:453] epoch 18/20 step 300/391 loss=0.17298 lr=0.000934465
+I20261219 06:08:21.253869 140360013193216 mobilenetv2_train.cc:453] epoch 18/20 step 350/391 loss=0.290273 lr=0.00075111
+I20261219 06:08:22.786891 140360013193216 mobilenetv2_train.cc:484] === epoch 18 done === train_loss=0.313043 train_acc=89.182% time=15.0933s
+I20261219 06:08:22.956874 140360013193216 mobilenetv2_train.cc:514] === test accuracy: 87.71% ===
+I20261219 06:08:22.957970 140360013193216 checkpoint.cc:532] [CKPT] SaveLocalShard begin: dir="/data/ckpt_mobilenetv2/iter_0007429/rank_000000", rank=0
+I20261219 06:08:22.983021 140360013193216 checkpoint.cc:679] [CKPT] metadata.json written
+E20261219 06:08:22.983038 140360013193216 checkpoint.cc:682] [CKPT] SaveLocalShard done: dir="/data/ckpt_mobilenetv2/iter_0007429/rank_000000"
+I20261219 06:08:22.985446 140360013193216 checkpoint.cc:862] [CKPT] Loaded metadata.json: 420 tensor shards
+I20261219 06:08:22.985626 140360013193216 checkpoint.cc:895] [CKPT] Aggregated 420 tensor shards from rank manifests
+I20261219 06:08:22.990251 140360013193216 checkpoint_manager.cc:192] Checkpoint saved at: /data/ckpt_mobilenetv2/iter_0007429 (33.33 ms)
+I20261219 06:08:22.997054 140360013193216 mobilenetv2_train.cc:420] [grad-check] epoch 19 step 0: params with grad=158/158
+I20261219 06:08:23.028962 140360013193216 mobilenetv2_train.cc:453] epoch 19/20 step 0/391 loss=0.333355 lr=0.000615583
+I20261219 06:08:24.956145 140360013193216 mobilenetv2_train.cc:453] epoch 19/20 step 50/391 loss=0.304405 lr=0.000468442
+I20261219 06:08:26.882742 140360013193216 mobilenetv2_train.cc:453] epoch 19/20 step 100/391 loss=0.278977 lr=0.000341285
+I20261219 06:08:28.809061 140360013193216 mobilenetv2_train.cc:453] epoch 19/20 step 150/391 loss=0.383593 lr=0.000234165
+I20261219 06:08:30.736031 140360013193216 mobilenetv2_train.cc:453] epoch 19/20 step 200/391 loss=0.234998 lr=0.000147123
+I20261219 06:08:32.663023 140360013193216 mobilenetv2_train.cc:453] epoch 19/20 step 250/391 loss=0.225057 lr=8.01952e-05
+I20261219 06:08:34.589959 140360013193216 mobilenetv2_train.cc:453] epoch 19/20 step 300/391 loss=0.261856 lr=3.34088e-05
+I20261219 06:08:36.516457 140360013193216 mobilenetv2_train.cc:453] epoch 19/20 step 350/391 loss=0.385799 lr=6.78241e-06
+I20261219 06:08:38.043456 140360013193216 mobilenetv2_train.cc:484] === epoch 19 done === train_loss=0.30751 train_acc=89.408% time=15.053s
+I20261219 06:08:38.213821 140360013193216 mobilenetv2_train.cc:514] === test accuracy: 87.76% ===
+I20261219 06:08:38.214938 140360013193216 checkpoint.cc:532] [CKPT] SaveLocalShard begin: dir="/data/ckpt_mobilenetv2/iter_0007820/rank_000000", rank=0
+I20261219 06:08:38.243466 140360013193216 checkpoint.cc:679] [CKPT] metadata.json written
+E20261219 06:08:38.243484 140360013193216 checkpoint.cc:682] [CKPT] SaveLocalShard done: dir="/data/ckpt_mobilenetv2/iter_0007820/rank_000000"
+I20261219 06:08:38.245897 140360013193216 checkpoint.cc:862] [CKPT] Loaded metadata.json: 420 tensor shards
+I20261219 06:08:38.246072 140360013193216 checkpoint.cc:895] [CKPT] Aggregated 420 tensor shards from rank manifests
+I20261219 06:08:38.250949 140360013193216 checkpoint_manager.cc:192] Checkpoint saved at: /data/ckpt_mobilenetv2/iter_0007820 (37.08 ms)

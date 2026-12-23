@@ -30,3 +30,4 @@ train_images.bin
 train_labels.bin
 test_images.bin
 test_labels.bin
+!docs/training_logs/*.log
