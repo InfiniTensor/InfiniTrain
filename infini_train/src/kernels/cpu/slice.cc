@@ -30,6 +30,13 @@ std::shared_ptr<Tensor> SliceForward(const std::shared_ptr<Tensor> &input,
 
   auto new_tensor =
       std::make_shared<Tensor>(new_dims, input->Dtype(), input->GetDevice());
+  if (new_tensor->NumElements() == 0) {
+    return new_tensor;
+  }
+
+  const size_t elem_size = kDataTypeToSize.at(input->Dtype());
+  auto *dst_bytes = static_cast<uint8_t *>(new_tensor->DataPtr());
+  const auto *src_bytes = static_cast<const uint8_t *>(input->DataPtr());
 
   std::vector<int64_t> src_strides(dims.size());
   int64_t stride = 1;
@@ -56,8 +63,9 @@ std::shared_ptr<Tensor> SliceForward(const std::shared_ptr<Tensor> &input,
         src_offset += src_index[i] * src_strides[i];
         dst_offset += dst_index[i] * dst_strides[i];
       }
-      static_cast<float *>(new_tensor->DataPtr())[dst_offset] =
-          static_cast<const float *>(input->DataPtr())[src_offset];
+      std::memcpy(dst_bytes + static_cast<size_t>(dst_offset) * elem_size,
+                  src_bytes + static_cast<size_t>(src_offset) * elem_size,
+                  elem_size);
       return;
     }
 

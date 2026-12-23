@@ -1160,9 +1160,52 @@ std::shared_ptr<Tensor> Tensor::Max(int64_t dim, bool keep_dim) {
 }
 
 std::vector<std::shared_ptr<Tensor>> Tensor::Split(int split_size, int dim) {
+  const int64_t ndim = static_cast<int64_t>(dims_.size());
+  CHECK_GT(ndim, 0) << "Tensor::Split: cannot split a 0-D scalar tensor.";
+  CHECK_GT(split_size, 0)
+      << "Tensor::Split: split_size must be positive (got " << split_size
+      << ").";
   if (dim < 0) {
-    dim += dims_.size();
+    dim += static_cast<int>(ndim);
   }
+  CHECK_GE(dim, 0) << "Tensor::Split: dim out of range.";
+  CHECK_LT(dim, ndim) << "Tensor::Split: dim out of range.";
+  return std::make_shared<autograd::Split>(static_cast<int64_t>(split_size),
+                                           dim)
+      ->Apply({shared_from_this()});
+}
+
+std::vector<std::shared_ptr<Tensor>> Tensor::Split(
+    const std::vector<int64_t> &split_sections, int dim) {
+  const int64_t ndim = static_cast<int64_t>(dims_.size());
+  CHECK_GT(ndim, 0) << "Tensor::Split: cannot split a 0-D scalar tensor.";
+  if (dim < 0) {
+    dim += static_cast<int>(ndim);
+  }
+  CHECK_GE(dim, 0) << "Tensor::Split: dim out of range.";
+  CHECK_LT(dim, ndim) << "Tensor::Split: dim out of range.";
+  return std::make_shared<autograd::Split>(split_sections, dim)
+      ->Apply({shared_from_this()});
+}
+
+std::vector<std::shared_ptr<Tensor>> Tensor::Chunk(int64_t chunks, int dim) {
+  const int64_t ndim = static_cast<int64_t>(dims_.size());
+  CHECK_GT(ndim, 0) << "Tensor::Chunk: cannot chunk a 0-D scalar tensor.";
+  CHECK_GT(chunks, 0) << "Tensor::Chunk: chunks must be positive (got "
+                      << chunks << ").";
+  if (dim < 0) {
+    dim += static_cast<int>(ndim);
+  }
+  CHECK_GE(dim, 0) << "Tensor::Chunk: dim out of range.";
+  CHECK_LT(dim, ndim) << "Tensor::Chunk: dim out of range.";
+  const int64_t dim_size = dims_[static_cast<size_t>(dim)];
+  if (dim_size == 0) {
+    return Split(std::vector<int64_t>(static_cast<size_t>(chunks), 0), dim);
+  }
+  // Overflow-safe ceil(dim_size / chunks); matches PyTorch torch.chunk which
+  // returns fewer than `chunks` tensors when dim_size is not divisible and
+  // the last chunk is absorbed.
+  const int64_t split_size = 1 + (dim_size - 1) / chunks;
   return std::make_shared<autograd::Split>(split_size, dim)
       ->Apply({shared_from_this()});
 }

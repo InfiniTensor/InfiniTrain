@@ -111,6 +111,9 @@ std::shared_ptr<Tensor> ConcatForward(
                            ->cuda_stream();
 
   int64_t total = N * K_total * D;
+  if (total == 0) {
+    return output;
+  }
   int threads_per_block = 256;
   int num_blocks =
       static_cast<int>((total + threads_per_block - 1) / threads_per_block);
@@ -232,6 +235,9 @@ std::vector<std::shared_ptr<Tensor>> ConcatBackward(
                            ->cuda_stream();
 
   int64_t total = N * K_total * D;
+  if (total == 0) {
+    return grads;
+  }
   int threads_per_block = 256;
   int num_blocks =
       static_cast<int>((total + threads_per_block - 1) / threads_per_block);

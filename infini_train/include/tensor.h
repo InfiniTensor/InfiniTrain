@@ -208,6 +208,9 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   std::shared_ptr<Tensor> Max(int64_t dim, bool keep_dim = false);
 
   std::vector<std::shared_ptr<Tensor>> Split(int split_size, int dim = 0);
+  std::vector<std::shared_ptr<Tensor>> Split(
+      const std::vector<int64_t> &split_sections, int dim = 0);
+  std::vector<std::shared_ptr<Tensor>> Chunk(int64_t chunks, int dim = 0);
   std::shared_ptr<Tensor> Gather(int dim, const std::shared_ptr<Tensor> &index);
 
   std::shared_ptr<Tensor> Transpose(int dim0, int dim1);

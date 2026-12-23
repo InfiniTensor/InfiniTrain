@@ -69,12 +69,14 @@ std::shared_ptr<Tensor> ConcatForward(
 
     for (size_t i = 0; i < inputs.size(); ++i) {
       const int64_t Ki = Ks[i];
-      const auto *src_ptr =
-          static_cast<const std::byte *>(inputs[i]->DataPtr()) +
-          n * Ki * inner_size * elem_size;
-      auto *dst_ptr = dst_block + offset_k * inner_size * elem_size;
-      std::memcpy(dst_ptr, src_ptr,
-                  static_cast<size_t>(Ki) * inner_size * elem_size);
+      if (Ki > 0 && inner_size > 0) {
+        const auto *src_ptr =
+            static_cast<const std::byte *>(inputs[i]->DataPtr()) +
+            n * Ki * inner_size * elem_size;
+        auto *dst_ptr = dst_block + offset_k * inner_size * elem_size;
+        std::memcpy(dst_ptr, src_ptr,
+                    static_cast<size_t>(Ki) * inner_size * elem_size);
+      }
       offset_k += Ki;
     }
   }

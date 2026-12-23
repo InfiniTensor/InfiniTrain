@@ -125,7 +125,16 @@ class Split : public Function {
   static constexpr char kType[] = "SplitFunction";
 
   Split(int64_t split_size, int dim = 0)
-      : Function(kType), split_size_(split_size), dim_(dim) {}
+      : Function(kType),
+        split_size_(split_size),
+        dim_(dim),
+        use_sections_(false) {}
+  Split(const std::vector<int64_t> &split_sections, int dim = 0)
+      : Function(kType),
+        split_size_(0),
+        split_sections_(split_sections),
+        dim_(dim),
+        use_sections_(true) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
@@ -135,9 +144,18 @@ class Split : public Function {
   std::vector<std::shared_ptr<Tensor>> Backward(
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
+  bool AcceptsNonContiguousInputs(Device::DeviceType device_type) const override;
+
  private:
+  std::vector<int64_t> ResolveSections(const std::vector<int64_t> &input_dims,
+                                       int64_t *norm_dim_out) const;
+
   const int64_t split_size_ = 0;
+  std::vector<int64_t> split_sections_;
   const int dim_ = 0;
+  const bool use_sections_ = false;
+  int64_t norm_dim_ = 0;
+  std::vector<int64_t> resolved_sections_;
   std::vector<int64_t> input_dims_;
 };
 

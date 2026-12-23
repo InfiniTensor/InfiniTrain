@@ -179,14 +179,108 @@ std::vector<std::shared_ptr<Tensor>> RepeatInterleave::Backward(
       {device, "RepeatInterleaveBackward"}, grad_output, input_dims_, dim_)};
 }
 
+std::vector<int64_t> Split::ResolveSections(
+    const std::vector<int64_t> &input_dims, int64_t *norm_dim_out) const {
+  const int64_t ndim = static_cast<int64_t>(input_dims.size());
+  CHECK_GT(ndim, 0) << "Split: cannot split a 0-D scalar tensor.";
+  int64_t norm_dim = dim_;
+  if (norm_dim < 0) {
+    norm_dim += ndim;
+  }
+  CHECK_GE(norm_dim, 0) << "Split: dim out of range (" << dim_ << " for rank "
+                        << ndim << ").";
+  CHECK_LT(norm_dim, ndim) << "Split: dim out of range (" << dim_
+                           << " for rank " << ndim << ").";
+  if (norm_dim_out != nullptr) {
+    *norm_dim_out = norm_dim;
+  }
+  const int64_t dim_size = input_dims[static_cast<size_t>(norm_dim)];
+
+  if (use_sections_) {
+    __int128 sum = 0;
+    for (int64_t sec : split_sections_) {
+      CHECK_GE(sec, 0) << "Split: section size must be non-negative (got "
+                       << sec << ").";
+      sum += static_cast<__int128>(sec);
+    }
+    CHECK(sum == static_cast<__int128>(dim_size))
+        << "Split: sum of split_sections does not match dim size (" << dim_size
+        << ").";
+    return split_sections_;
+  }
+
+  CHECK_GT(split_size_, 0) << "Split: split_size must be positive (got "
+                           << split_size_ << ").";
+  if (dim_size == 0) {
+    // Matches PyTorch: torch.split(empty(0, ...), split_size, dim=0) returns a
+    // single empty view with the same shape.
+    return {0};
+  }
+  std::vector<int64_t> sections;
+  for (int64_t start = 0; start < dim_size; start += split_size_) {
+    sections.push_back(std::min(split_size_, dim_size - start));
+  }
+  return sections;
+}
+
 std::vector<std::shared_ptr<Tensor>> Split::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
   const auto &input = input_tensors[0];
+  const auto &input_dims = input->Dims();
+  int64_t norm_dim = 0;
+  const auto sections = ResolveSections(input_dims, &norm_dim);
 
-  auto device = input->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::vector<std::shared_ptr<Tensor>>>(
-      {device, "SplitForward"}, input, split_size_, dim_)};
+  const auto device = input->GetDevice().type();
+  if (core::CanUseZeroCopyView(device)) {
+    std::vector<std::shared_ptr<Tensor>> outputs;
+    outputs.reserve(sections.size());
+    std::vector<int64_t> starts(input_dims.size(), 0);
+    std::vector<int64_t> ends = input_dims;
+    const std::vector<int64_t> steps(input_dims.size(), 1);
+    int64_t offset = 0;
+    for (int64_t sec : sections) {
+      starts[static_cast<size_t>(norm_dim)] = offset;
+      ends[static_cast<size_t>(norm_dim)] = offset + sec;
+      outputs.push_back(
+          Tensor::MakeSliceViewNoGrad(input, starts, ends, steps));
+      offset += sec;
+    }
+    return outputs;
+  }
+
+  // Legacy materializing fallback (INFINITRAIN_FORCE_LEGACY_VIEW=1 or backends
+  // without a registered Contiguous kernel, e.g. read-only MACA).
+  if (!use_sections_ && input_dims[static_cast<size_t>(norm_dim)] > 0 &&
+      (device != Device::DeviceType::kCPU ||
+       input->Dtype() == DataType::kFLOAT32)) {
+    return Dispatcher::Instance().Call<std::vector<std::shared_ptr<Tensor>>>(
+        {device, "SplitForward"}, input, split_size_,
+        static_cast<int>(norm_dim));
+  }
+
+  std::vector<std::shared_ptr<Tensor>> outputs;
+  outputs.reserve(sections.size());
+  std::vector<int64_t> starts(input_dims.size(), 0);
+  std::vector<int64_t> ends = input_dims;
+  const std::vector<int64_t> steps(input_dims.size(), 1);
+  int64_t offset = 0;
+  for (int64_t sec : sections) {
+    auto out_dims = input_dims;
+    out_dims[static_cast<size_t>(norm_dim)] = sec;
+    if (sec == 0 || input->NumElements() == 0) {
+      outputs.push_back(
+          std::make_shared<Tensor>(out_dims, input->Dtype(),
+                                   input->GetDevice()));
+    } else {
+      starts[static_cast<size_t>(norm_dim)] = offset;
+      ends[static_cast<size_t>(norm_dim)] = offset + sec;
+      outputs.push_back(Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+          {device, "SliceForward"}, input, starts, ends, steps));
+    }
+    offset += sec;
+  }
+  return outputs;
 }
 
 void Split::SetupContext(
@@ -194,14 +288,78 @@ void Split::SetupContext(
     const std::vector<std::shared_ptr<Tensor>> &) {
   const auto &input = input_tensors[0];
   input_dims_ = input->Dims();
+  resolved_sections_ = ResolveSections(input_dims_, &norm_dim_);
 }
 
 std::vector<std::shared_ptr<Tensor>> Split::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
-  auto device = grad_outputs[0]->GetDevice();
+  CHECK_EQ(grad_outputs.size(), resolved_sections_.size());
+
+  std::shared_ptr<Tensor> first_grad = nullptr;
+  bool has_null = false;
+  for (const auto &g : grad_outputs) {
+    if (g) {
+      if (!first_grad) {
+        first_grad = g;
+      }
+    } else {
+      has_null = true;
+    }
+  }
+  if (!first_grad) {
+    return {nullptr};
+  }
+
+  const auto grad_device = first_grad->GetDevice();
+  const auto grad_dtype = first_grad->Dtype();
+  const auto dev_type = grad_device.type();
+
+  int64_t total_input_numel = 1;
+  for (int64_t d : input_dims_) {
+    total_input_numel *= d;
+  }
+  if (total_input_numel == 0) {
+    return {std::make_shared<Tensor>(input_dims_, grad_dtype, grad_device)};
+  }
+
+  if (resolved_sections_.size() == 1) {
+    return {grad_outputs[0]};
+  }
+
+  if (!core::CanUseZeroCopyView(dev_type) && !use_sections_ && !has_null &&
+      input_dims_[static_cast<size_t>(norm_dim_)] > 0 &&
+      (dev_type != Device::DeviceType::kCPU ||
+       grad_dtype == DataType::kFLOAT32)) {
+    return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+        {dev_type, "SplitBackward"}, input_dims_, split_size_,
+        static_cast<int>(norm_dim_), grad_outputs)};
+  }
+
+  // General path supporting arbitrary sections, 0-sized sections, partial
+  // grad_outputs (unconsumed outputs receive zero gradient), and FP32/BF16 on
+  // both CPU and CUDA via ConcatForward.
+  std::vector<std::shared_ptr<Tensor>> full_grads;
+  full_grads.reserve(resolved_sections_.size());
+  for (size_t i = 0; i < resolved_sections_.size(); ++i) {
+    if (grad_outputs[i]) {
+      full_grads.push_back(grad_outputs[i]);
+    } else {
+      auto sec_dims = input_dims_;
+      sec_dims[static_cast<size_t>(norm_dim_)] = resolved_sections_[i];
+      auto zero_grad =
+          std::make_shared<Tensor>(sec_dims, grad_dtype, grad_device);
+      if (zero_grad->NumElements() > 0) {
+        zero_grad->Fill(0.0);
+      }
+      full_grads.push_back(std::move(zero_grad));
+    }
+  }
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device.type(), "SplitBackward"}, input_dims_, split_size_, dim_,
-      grad_outputs)};
+      {dev_type, "ConcatForward"}, full_grads, norm_dim_)};
+}
+
+bool Split::AcceptsNonContiguousInputs(Device::DeviceType device_type) const {
+  return core::CanUseZeroCopyView(device_type);
 }
 
 std::vector<std::shared_ptr<Tensor>> Stack::Forward(
