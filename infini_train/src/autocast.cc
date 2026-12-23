@@ -2,6 +2,9 @@
 
 namespace infini_train {
 
+AutocastGuard::AutocastGuard(Device::DeviceType device_type)
+    : AutocastGuard(device_type, GetDefaultAutocastDtype(device_type)) {}
+
 AutocastGuard::AutocastGuard(const AutocastContext &context) {
   saved_context_ = tls_autocast_context;
   tls_autocast_context = context;

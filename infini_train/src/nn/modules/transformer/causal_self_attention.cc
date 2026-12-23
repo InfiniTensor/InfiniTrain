@@ -13,6 +13,7 @@
 
 #include "glog/logging.h"
 
+#include "infini_train/include/autograd/attention_ultra.h"
 #include "infini_train/include/nn/functional.h"
 #include "infini_train/include/nn/lora/lora_parallel_linear.h"
 #include "infini_train/include/nn/modules/normalization.h"
@@ -180,6 +181,57 @@ ShardedStateDict CausalSelfAttention::BuildShardedStateDict(
 
 std::vector<std::shared_ptr<infini_train::Tensor>> CausalSelfAttention::Forward(
     const std::vector<std::shared_ptr<infini_train::Tensor>> &x) {
+  const auto &ultra_ctx = autograd::GetChunkUltraContext();
+  if (ultra_ctx.active) {
+    const auto T = ultra_ctx.seq_len;
+    const auto B = ultra_ctx.batch_size;
+    CHECK_EQ(x[0]->Dims()[0], T);
+    CHECK_EQ(x[0]->Dims()[1], B);
+    CHECK_EQ(x[0]->Dims()[2], n_embd_);
+    const auto H_local = local_n_head_;
+    const auto KV_local =
+        n_kv_head_ / parallel::global::GetTensorParallelSize();
+    const auto D = head_dim_;
+    using Projection = parallel::ColumnParallelLinear;
+    const auto *c_attn =
+        dynamic_cast<const Projection *>(modules_.at(kCAttnLayerName).get());
+    CHECK(c_attn);
+    auto x_in = c_attn->input_is_parallel()
+                    ? x[0]
+                    : parallel::CopyToTPRegionFunc(x[0])[0];
+    std::vector<std::shared_ptr<Tensor>> inputs{
+        x_in, c_attn->parameter(Projection::kParamWeightName)};
+    if (c_attn->bias()) {
+      inputs.push_back(c_attn->parameter(Projection::kParamBiasName));
+    }
+    auto qkv = std::make_shared<autograd::SplitQKVLinear>(H_local, KV_local, D)
+                   ->Apply(inputs);
+    auto q = qkv[0], k = qkv[1], v = qkv[2];
+    if (config_.qk_layernorm) {
+      const auto q_shape = q->Dims();
+      q = (*modules_[kQNormLayerName])({q->View({T * B * H_local, D})})[0]
+              ->View(q_shape);
+      const auto k_shape = k->Dims();
+      k = (*modules_[kKNormLayerName])({k->View({T * B * KV_local, D})})[0]
+              ->View(k_shape);
+    }
+    if (config_.position_embedding_type == PositionEmbeddingType::kRoPE) {
+      auto rot = std::make_shared<autograd::BatchedTRoPE>(ultra_ctx.rope_r_f32,
+                                                          ultra_ctx.rope_r_bf16)
+                     ->Apply({q, k});
+      q = rot[0];
+      k = rot[1];
+    }
+    const float scale = 1.f / std::sqrt(static_cast<float>(D));
+    auto att =
+        std::make_shared<autograd::InterleavedGqaQK>(scale)->Apply({q, k})[0];
+    att = att->MaskedFill(ultra_ctx.causal_mask, ultra_ctx.mask_fill_value);
+    att = nn::function::Softmax(att, -1);
+    auto y = std::make_shared<autograd::InterleavedGqaPV>(B, H_local)
+                 ->Apply({att, v})[0];
+    return {(*modules_[kCProjLayerName])({y->View({T, B, H_local * D})})[0]};
+  }
+
   const auto B = x[0]->Dims()[0];  // bs
   const auto C = x[0]->Dims()[2];  // n_embd
 
@@ -224,12 +276,12 @@ std::vector<std::shared_ptr<infini_train::Tensor>> CausalSelfAttention::Forward(
                ->View({B, T, KV_local, D});
   if (config_.qk_layernorm) {
     auto q_shape = q->Dims();
-    q = (*modules_[kQNormLayerName])({q->View({B * T * H_local, D})})[0]->View(
-        q_shape);
+    q = (*modules_[kQNormLayerName])({q->Reshape({B * T * H_local, D})})[0]
+            ->View(q_shape);
 
     auto k_shape = k->Dims();
-    k = (*modules_[kKNormLayerName])({k->View({B * T * KV_local, D})})[0]->View(
-        k_shape);
+    k = (*modules_[kKNormLayerName])({k->Reshape({B * T * KV_local, D})})[0]
+            ->View(k_shape);
   }
 
   if (config_.position_embedding_type == PositionEmbeddingType::kRoPE) {
