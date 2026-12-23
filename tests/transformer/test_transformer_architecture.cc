@@ -69,6 +69,7 @@ TEST_P(TransformerModuleTest, Embedding) {
 
   auto input = std::make_shared<Tensor>(std::vector<int64_t>{2, 16},
                                         DataType::kINT64, GetDevice());
+  input->Fill(0);
   auto output = (*embedding)({input});
   EXPECT_EQ(output.size(), 1);
   EXPECT_EQ(output[0]->Dims(), (std::vector<int64_t>{2, 16, 128}));
