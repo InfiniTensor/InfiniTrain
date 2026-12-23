@@ -122,6 +122,13 @@ class Module : public std::enable_shared_from_this<Module> {
 
   virtual std::unique_ptr<NoSyncGuard> no_sync();
 
+  void Train(bool training = true);
+  void Eval();
+  bool IsTraining() const;
+  bool HasForwardHooks() const;
+  // A fused operation must preserve local and global module callbacks.
+  bool HasHooks() const;
+
   virtual void To(Device device);
 
   virtual void To(DataType dtype);
@@ -146,6 +153,7 @@ class Module : public std::enable_shared_from_this<Module> {
       ModulePostHook hook);
 
  protected:
+  bool training_ = true;
   Device device_;
   const std::string type_ = kUndefinedType;
   std::unordered_map<std::string, std::shared_ptr<Module>> modules_;

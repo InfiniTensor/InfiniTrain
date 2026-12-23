@@ -146,6 +146,10 @@ HF_TOKEN=hf_xxx \
 
 The generated files can be passed directly to the corresponding executables:
 
+##### CIFAR-10 (CPU and CUDA)
+
+Build, train, evaluate, resume and compare CIFAR ResNet-18 and MobileNetV2 with the [CPU and CUDA guide](example/cifar10/README.md). The [midterm technical notes](example/cifar10/MIDTERM.md) describe the two-rank checks, current implementation and limitations. The [V7 measurements](example/cifar10/RTX5090_V7.md) preserve the original single-GPU reference.
+
 ##### MNIST
 
 ```bash

@@ -66,15 +66,44 @@ inline constexpr std::string_view kAdamFirstMomentPrefix = "adam.m.";
 inline constexpr std::string_view kAdamSecondMomentPrefix = "adam.v.";
 inline constexpr std::string_view kAdamStepKey = "adam.t";
 
+inline constexpr std::string_view kSgdMomentumPrefix = "sgd.momentum.";
+bool IsOptimizerStateKey(std::string_view key);
+
 class SGD : public Optimizer {
  public:
-  SGD(const std::vector<std::shared_ptr<Tensor>> &params, float learning_rate);
-  SGD(const NamedParameterList &named_params, float learning_rate);
+  SGD(const std::vector<std::shared_ptr<Tensor>> &params, float learning_rate,
+      float momentum = 0, float weight_decay = 0);
+  SGD(const NamedParameterList &named_params, float learning_rate,
+      float momentum = 0, float weight_decay = 0);
 
   void Step() override;
+  // grad_scale multiplies the gradient before decay and momentum. This leaves
+  // the stored gradients untouched, including when undoing a loss scale.
+  // If provided, the CUDA scalar is marked NaN on any non-finite update.
+  // The caller must inspect it before accepting the step or saving state.
+  void StepWithDeviceLR(const std::shared_ptr<Tensor> &lr_device,
+                        float grad_scale = 1.f,
+                        const std::shared_ptr<Tensor> &status = nullptr);
 
-  static OptimizerCreator Create(float learning_rate);
-  static OptimizerCreatorNamed CreateNamed(float learning_rate);
+  std::unordered_map<std::string, std::shared_ptr<Tensor>> StateDict()
+      const override;
+  void LoadStateDict(
+      const std::unordered_map<std::string, std::shared_ptr<Tensor>> &state)
+      override;
+
+  static OptimizerCreator Create(float learning_rate, float momentum = 0,
+                                 float weight_decay = 0);
+  static OptimizerCreatorNamed CreateNamed(float learning_rate,
+                                           float momentum = 0,
+                                           float weight_decay = 0);
+
+ private:
+  void InitMomentum();
+  void StepImpl(const std::shared_ptr<Tensor> &lr_device,
+                float grad_scale = 1.f,
+                const std::shared_ptr<Tensor> &status = nullptr);
+  float momentum_, weight_decay_;
+  std::vector<std::shared_ptr<Tensor>> velocity_;
 };
 
 class Adam : public Optimizer {

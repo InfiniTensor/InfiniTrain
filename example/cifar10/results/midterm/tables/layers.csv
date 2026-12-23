@@ -1,0 +1,459 @@
+model,side,index,layer,op,inputs,output,parameters,configuration,output_name
+resnet18,32,0,x,placeholder,,Nx3x32x32,0,,x
+resnet18,32,1,features.0,Conv2d,x Nx3x32x32,Nx64x32x32,1728,k=3 stride=1 pad=1 groups=1 bias=False,features_0
+resnet18,32,2,features.1,BatchNorm2d,features_0 Nx64x32x32,Nx64x32x32,128,eps=1e-05 momentum=0.1 affine=True,features_1
+resnet18,32,3,features.2,ReLU,features_1 Nx64x32x32,Nx64x32x32,0,,features_2
+resnet18,32,4,features.3.body.0,Conv2d,features_2 Nx64x32x32,Nx64x32x32,36864,k=3 stride=1 pad=1 groups=1 bias=False,features_3_body_0
+resnet18,32,5,features.3.body.1,BatchNorm2d,features_3_body_0 Nx64x32x32,Nx64x32x32,128,eps=1e-05 momentum=0.1 affine=True,features_3_body_1
+resnet18,32,6,features.3.body.2,ReLU,features_3_body_1 Nx64x32x32,Nx64x32x32,0,,features_3_body_2
+resnet18,32,7,features.3.body.3,Conv2d,features_3_body_2 Nx64x32x32,Nx64x32x32,36864,k=3 stride=1 pad=1 groups=1 bias=False,features_3_body_3
+resnet18,32,8,features.3.body.4,BatchNorm2d,features_3_body_3 Nx64x32x32,Nx64x32x32,128,eps=1e-05 momentum=0.1 affine=True,features_3_body_4
+resnet18,32,9,features.3.skip,Identity,features_2 Nx64x32x32,Nx64x32x32,0,,features_3_skip
+resnet18,32,10,add,add,features_3_body_4 Nx64x32x32 | features_3_skip Nx64x32x32,Nx64x32x32,0,,add
+resnet18,32,11,relu,relu,add Nx64x32x32,Nx64x32x32,0,,relu
+resnet18,32,12,features.4.body.0,Conv2d,relu Nx64x32x32,Nx64x32x32,36864,k=3 stride=1 pad=1 groups=1 bias=False,features_4_body_0
+resnet18,32,13,features.4.body.1,BatchNorm2d,features_4_body_0 Nx64x32x32,Nx64x32x32,128,eps=1e-05 momentum=0.1 affine=True,features_4_body_1
+resnet18,32,14,features.4.body.2,ReLU,features_4_body_1 Nx64x32x32,Nx64x32x32,0,,features_4_body_2
+resnet18,32,15,features.4.body.3,Conv2d,features_4_body_2 Nx64x32x32,Nx64x32x32,36864,k=3 stride=1 pad=1 groups=1 bias=False,features_4_body_3
+resnet18,32,16,features.4.body.4,BatchNorm2d,features_4_body_3 Nx64x32x32,Nx64x32x32,128,eps=1e-05 momentum=0.1 affine=True,features_4_body_4
+resnet18,32,17,features.4.skip,Identity,relu Nx64x32x32,Nx64x32x32,0,,features_4_skip
+resnet18,32,18,add_1,add,features_4_body_4 Nx64x32x32 | features_4_skip Nx64x32x32,Nx64x32x32,0,,add_1
+resnet18,32,19,relu_1,relu,add_1 Nx64x32x32,Nx64x32x32,0,,relu_1
+resnet18,32,20,features.5.body.0,Conv2d,relu_1 Nx64x32x32,Nx128x16x16,73728,k=3 stride=2 pad=1 groups=1 bias=False,features_5_body_0
+resnet18,32,21,features.5.body.1,BatchNorm2d,features_5_body_0 Nx128x16x16,Nx128x16x16,256,eps=1e-05 momentum=0.1 affine=True,features_5_body_1
+resnet18,32,22,features.5.body.2,ReLU,features_5_body_1 Nx128x16x16,Nx128x16x16,0,,features_5_body_2
+resnet18,32,23,features.5.body.3,Conv2d,features_5_body_2 Nx128x16x16,Nx128x16x16,147456,k=3 stride=1 pad=1 groups=1 bias=False,features_5_body_3
+resnet18,32,24,features.5.body.4,BatchNorm2d,features_5_body_3 Nx128x16x16,Nx128x16x16,256,eps=1e-05 momentum=0.1 affine=True,features_5_body_4
+resnet18,32,25,features.5.skip.0,Conv2d,relu_1 Nx64x32x32,Nx128x16x16,8192,k=1 stride=2 pad=0 groups=1 bias=False,features_5_skip_0
+resnet18,32,26,features.5.skip.1,BatchNorm2d,features_5_skip_0 Nx128x16x16,Nx128x16x16,256,eps=1e-05 momentum=0.1 affine=True,features_5_skip_1
+resnet18,32,27,add_2,add,features_5_body_4 Nx128x16x16 | features_5_skip_1 Nx128x16x16,Nx128x16x16,0,,add_2
+resnet18,32,28,relu_2,relu,add_2 Nx128x16x16,Nx128x16x16,0,,relu_2
+resnet18,32,29,features.6.body.0,Conv2d,relu_2 Nx128x16x16,Nx128x16x16,147456,k=3 stride=1 pad=1 groups=1 bias=False,features_6_body_0
+resnet18,32,30,features.6.body.1,BatchNorm2d,features_6_body_0 Nx128x16x16,Nx128x16x16,256,eps=1e-05 momentum=0.1 affine=True,features_6_body_1
+resnet18,32,31,features.6.body.2,ReLU,features_6_body_1 Nx128x16x16,Nx128x16x16,0,,features_6_body_2
+resnet18,32,32,features.6.body.3,Conv2d,features_6_body_2 Nx128x16x16,Nx128x16x16,147456,k=3 stride=1 pad=1 groups=1 bias=False,features_6_body_3
+resnet18,32,33,features.6.body.4,BatchNorm2d,features_6_body_3 Nx128x16x16,Nx128x16x16,256,eps=1e-05 momentum=0.1 affine=True,features_6_body_4
+resnet18,32,34,features.6.skip,Identity,relu_2 Nx128x16x16,Nx128x16x16,0,,features_6_skip
+resnet18,32,35,add_3,add,features_6_body_4 Nx128x16x16 | features_6_skip Nx128x16x16,Nx128x16x16,0,,add_3
+resnet18,32,36,relu_3,relu,add_3 Nx128x16x16,Nx128x16x16,0,,relu_3
+resnet18,32,37,features.7.body.0,Conv2d,relu_3 Nx128x16x16,Nx256x8x8,294912,k=3 stride=2 pad=1 groups=1 bias=False,features_7_body_0
+resnet18,32,38,features.7.body.1,BatchNorm2d,features_7_body_0 Nx256x8x8,Nx256x8x8,512,eps=1e-05 momentum=0.1 affine=True,features_7_body_1
+resnet18,32,39,features.7.body.2,ReLU,features_7_body_1 Nx256x8x8,Nx256x8x8,0,,features_7_body_2
+resnet18,32,40,features.7.body.3,Conv2d,features_7_body_2 Nx256x8x8,Nx256x8x8,589824,k=3 stride=1 pad=1 groups=1 bias=False,features_7_body_3
+resnet18,32,41,features.7.body.4,BatchNorm2d,features_7_body_3 Nx256x8x8,Nx256x8x8,512,eps=1e-05 momentum=0.1 affine=True,features_7_body_4
+resnet18,32,42,features.7.skip.0,Conv2d,relu_3 Nx128x16x16,Nx256x8x8,32768,k=1 stride=2 pad=0 groups=1 bias=False,features_7_skip_0
+resnet18,32,43,features.7.skip.1,BatchNorm2d,features_7_skip_0 Nx256x8x8,Nx256x8x8,512,eps=1e-05 momentum=0.1 affine=True,features_7_skip_1
+resnet18,32,44,add_4,add,features_7_body_4 Nx256x8x8 | features_7_skip_1 Nx256x8x8,Nx256x8x8,0,,add_4
+resnet18,32,45,relu_4,relu,add_4 Nx256x8x8,Nx256x8x8,0,,relu_4
+resnet18,32,46,features.8.body.0,Conv2d,relu_4 Nx256x8x8,Nx256x8x8,589824,k=3 stride=1 pad=1 groups=1 bias=False,features_8_body_0
+resnet18,32,47,features.8.body.1,BatchNorm2d,features_8_body_0 Nx256x8x8,Nx256x8x8,512,eps=1e-05 momentum=0.1 affine=True,features_8_body_1
+resnet18,32,48,features.8.body.2,ReLU,features_8_body_1 Nx256x8x8,Nx256x8x8,0,,features_8_body_2
+resnet18,32,49,features.8.body.3,Conv2d,features_8_body_2 Nx256x8x8,Nx256x8x8,589824,k=3 stride=1 pad=1 groups=1 bias=False,features_8_body_3
+resnet18,32,50,features.8.body.4,BatchNorm2d,features_8_body_3 Nx256x8x8,Nx256x8x8,512,eps=1e-05 momentum=0.1 affine=True,features_8_body_4
+resnet18,32,51,features.8.skip,Identity,relu_4 Nx256x8x8,Nx256x8x8,0,,features_8_skip
+resnet18,32,52,add_5,add,features_8_body_4 Nx256x8x8 | features_8_skip Nx256x8x8,Nx256x8x8,0,,add_5
+resnet18,32,53,relu_5,relu,add_5 Nx256x8x8,Nx256x8x8,0,,relu_5
+resnet18,32,54,features.9.body.0,Conv2d,relu_5 Nx256x8x8,Nx512x4x4,1179648,k=3 stride=2 pad=1 groups=1 bias=False,features_9_body_0
+resnet18,32,55,features.9.body.1,BatchNorm2d,features_9_body_0 Nx512x4x4,Nx512x4x4,1024,eps=1e-05 momentum=0.1 affine=True,features_9_body_1
+resnet18,32,56,features.9.body.2,ReLU,features_9_body_1 Nx512x4x4,Nx512x4x4,0,,features_9_body_2
+resnet18,32,57,features.9.body.3,Conv2d,features_9_body_2 Nx512x4x4,Nx512x4x4,2359296,k=3 stride=1 pad=1 groups=1 bias=False,features_9_body_3
+resnet18,32,58,features.9.body.4,BatchNorm2d,features_9_body_3 Nx512x4x4,Nx512x4x4,1024,eps=1e-05 momentum=0.1 affine=True,features_9_body_4
+resnet18,32,59,features.9.skip.0,Conv2d,relu_5 Nx256x8x8,Nx512x4x4,131072,k=1 stride=2 pad=0 groups=1 bias=False,features_9_skip_0
+resnet18,32,60,features.9.skip.1,BatchNorm2d,features_9_skip_0 Nx512x4x4,Nx512x4x4,1024,eps=1e-05 momentum=0.1 affine=True,features_9_skip_1
+resnet18,32,61,add_6,add,features_9_body_4 Nx512x4x4 | features_9_skip_1 Nx512x4x4,Nx512x4x4,0,,add_6
+resnet18,32,62,relu_6,relu,add_6 Nx512x4x4,Nx512x4x4,0,,relu_6
+resnet18,32,63,features.10.body.0,Conv2d,relu_6 Nx512x4x4,Nx512x4x4,2359296,k=3 stride=1 pad=1 groups=1 bias=False,features_10_body_0
+resnet18,32,64,features.10.body.1,BatchNorm2d,features_10_body_0 Nx512x4x4,Nx512x4x4,1024,eps=1e-05 momentum=0.1 affine=True,features_10_body_1
+resnet18,32,65,features.10.body.2,ReLU,features_10_body_1 Nx512x4x4,Nx512x4x4,0,,features_10_body_2
+resnet18,32,66,features.10.body.3,Conv2d,features_10_body_2 Nx512x4x4,Nx512x4x4,2359296,k=3 stride=1 pad=1 groups=1 bias=False,features_10_body_3
+resnet18,32,67,features.10.body.4,BatchNorm2d,features_10_body_3 Nx512x4x4,Nx512x4x4,1024,eps=1e-05 momentum=0.1 affine=True,features_10_body_4
+resnet18,32,68,features.10.skip,Identity,relu_6 Nx512x4x4,Nx512x4x4,0,,features_10_skip
+resnet18,32,69,add_7,add,features_10_body_4 Nx512x4x4 | features_10_skip Nx512x4x4,Nx512x4x4,0,,add_7
+resnet18,32,70,relu_7,relu,add_7 Nx512x4x4,Nx512x4x4,0,,relu_7
+resnet18,32,71,adaptive_avg_pool2d,adaptive_avg_pool2d,relu_7 Nx512x4x4,Nx512x1x1,0,,adaptive_avg_pool2d
+resnet18,32,72,flatten,flatten,adaptive_avg_pool2d Nx512x1x1,Nx512,0,,flatten
+resnet18,32,73,fc,Linear,flatten Nx512,Nx10,5130,in=512 out=10 bias=True,fc
+resnet18,32,74,output,output,fc Nx10,Nx10,0,,output
+resnet18,64,0,x,placeholder,,Nx3x64x64,0,,x
+resnet18,64,1,features.0,Conv2d,x Nx3x64x64,Nx64x64x64,1728,k=3 stride=1 pad=1 groups=1 bias=False,features_0
+resnet18,64,2,features.1,BatchNorm2d,features_0 Nx64x64x64,Nx64x64x64,128,eps=1e-05 momentum=0.1 affine=True,features_1
+resnet18,64,3,features.2,ReLU,features_1 Nx64x64x64,Nx64x64x64,0,,features_2
+resnet18,64,4,features.3.body.0,Conv2d,features_2 Nx64x64x64,Nx64x64x64,36864,k=3 stride=1 pad=1 groups=1 bias=False,features_3_body_0
+resnet18,64,5,features.3.body.1,BatchNorm2d,features_3_body_0 Nx64x64x64,Nx64x64x64,128,eps=1e-05 momentum=0.1 affine=True,features_3_body_1
+resnet18,64,6,features.3.body.2,ReLU,features_3_body_1 Nx64x64x64,Nx64x64x64,0,,features_3_body_2
+resnet18,64,7,features.3.body.3,Conv2d,features_3_body_2 Nx64x64x64,Nx64x64x64,36864,k=3 stride=1 pad=1 groups=1 bias=False,features_3_body_3
+resnet18,64,8,features.3.body.4,BatchNorm2d,features_3_body_3 Nx64x64x64,Nx64x64x64,128,eps=1e-05 momentum=0.1 affine=True,features_3_body_4
+resnet18,64,9,features.3.skip,Identity,features_2 Nx64x64x64,Nx64x64x64,0,,features_3_skip
+resnet18,64,10,add,add,features_3_body_4 Nx64x64x64 | features_3_skip Nx64x64x64,Nx64x64x64,0,,add
+resnet18,64,11,relu,relu,add Nx64x64x64,Nx64x64x64,0,,relu
+resnet18,64,12,features.4.body.0,Conv2d,relu Nx64x64x64,Nx64x64x64,36864,k=3 stride=1 pad=1 groups=1 bias=False,features_4_body_0
+resnet18,64,13,features.4.body.1,BatchNorm2d,features_4_body_0 Nx64x64x64,Nx64x64x64,128,eps=1e-05 momentum=0.1 affine=True,features_4_body_1
+resnet18,64,14,features.4.body.2,ReLU,features_4_body_1 Nx64x64x64,Nx64x64x64,0,,features_4_body_2
+resnet18,64,15,features.4.body.3,Conv2d,features_4_body_2 Nx64x64x64,Nx64x64x64,36864,k=3 stride=1 pad=1 groups=1 bias=False,features_4_body_3
+resnet18,64,16,features.4.body.4,BatchNorm2d,features_4_body_3 Nx64x64x64,Nx64x64x64,128,eps=1e-05 momentum=0.1 affine=True,features_4_body_4
+resnet18,64,17,features.4.skip,Identity,relu Nx64x64x64,Nx64x64x64,0,,features_4_skip
+resnet18,64,18,add_1,add,features_4_body_4 Nx64x64x64 | features_4_skip Nx64x64x64,Nx64x64x64,0,,add_1
+resnet18,64,19,relu_1,relu,add_1 Nx64x64x64,Nx64x64x64,0,,relu_1
+resnet18,64,20,features.5.body.0,Conv2d,relu_1 Nx64x64x64,Nx128x32x32,73728,k=3 stride=2 pad=1 groups=1 bias=False,features_5_body_0
+resnet18,64,21,features.5.body.1,BatchNorm2d,features_5_body_0 Nx128x32x32,Nx128x32x32,256,eps=1e-05 momentum=0.1 affine=True,features_5_body_1
+resnet18,64,22,features.5.body.2,ReLU,features_5_body_1 Nx128x32x32,Nx128x32x32,0,,features_5_body_2
+resnet18,64,23,features.5.body.3,Conv2d,features_5_body_2 Nx128x32x32,Nx128x32x32,147456,k=3 stride=1 pad=1 groups=1 bias=False,features_5_body_3
+resnet18,64,24,features.5.body.4,BatchNorm2d,features_5_body_3 Nx128x32x32,Nx128x32x32,256,eps=1e-05 momentum=0.1 affine=True,features_5_body_4
+resnet18,64,25,features.5.skip.0,Conv2d,relu_1 Nx64x64x64,Nx128x32x32,8192,k=1 stride=2 pad=0 groups=1 bias=False,features_5_skip_0
+resnet18,64,26,features.5.skip.1,BatchNorm2d,features_5_skip_0 Nx128x32x32,Nx128x32x32,256,eps=1e-05 momentum=0.1 affine=True,features_5_skip_1
+resnet18,64,27,add_2,add,features_5_body_4 Nx128x32x32 | features_5_skip_1 Nx128x32x32,Nx128x32x32,0,,add_2
+resnet18,64,28,relu_2,relu,add_2 Nx128x32x32,Nx128x32x32,0,,relu_2
+resnet18,64,29,features.6.body.0,Conv2d,relu_2 Nx128x32x32,Nx128x32x32,147456,k=3 stride=1 pad=1 groups=1 bias=False,features_6_body_0
+resnet18,64,30,features.6.body.1,BatchNorm2d,features_6_body_0 Nx128x32x32,Nx128x32x32,256,eps=1e-05 momentum=0.1 affine=True,features_6_body_1
+resnet18,64,31,features.6.body.2,ReLU,features_6_body_1 Nx128x32x32,Nx128x32x32,0,,features_6_body_2
+resnet18,64,32,features.6.body.3,Conv2d,features_6_body_2 Nx128x32x32,Nx128x32x32,147456,k=3 stride=1 pad=1 groups=1 bias=False,features_6_body_3
+resnet18,64,33,features.6.body.4,BatchNorm2d,features_6_body_3 Nx128x32x32,Nx128x32x32,256,eps=1e-05 momentum=0.1 affine=True,features_6_body_4
+resnet18,64,34,features.6.skip,Identity,relu_2 Nx128x32x32,Nx128x32x32,0,,features_6_skip
+resnet18,64,35,add_3,add,features_6_body_4 Nx128x32x32 | features_6_skip Nx128x32x32,Nx128x32x32,0,,add_3
+resnet18,64,36,relu_3,relu,add_3 Nx128x32x32,Nx128x32x32,0,,relu_3
+resnet18,64,37,features.7.body.0,Conv2d,relu_3 Nx128x32x32,Nx256x16x16,294912,k=3 stride=2 pad=1 groups=1 bias=False,features_7_body_0
+resnet18,64,38,features.7.body.1,BatchNorm2d,features_7_body_0 Nx256x16x16,Nx256x16x16,512,eps=1e-05 momentum=0.1 affine=True,features_7_body_1
+resnet18,64,39,features.7.body.2,ReLU,features_7_body_1 Nx256x16x16,Nx256x16x16,0,,features_7_body_2
+resnet18,64,40,features.7.body.3,Conv2d,features_7_body_2 Nx256x16x16,Nx256x16x16,589824,k=3 stride=1 pad=1 groups=1 bias=False,features_7_body_3
+resnet18,64,41,features.7.body.4,BatchNorm2d,features_7_body_3 Nx256x16x16,Nx256x16x16,512,eps=1e-05 momentum=0.1 affine=True,features_7_body_4
+resnet18,64,42,features.7.skip.0,Conv2d,relu_3 Nx128x32x32,Nx256x16x16,32768,k=1 stride=2 pad=0 groups=1 bias=False,features_7_skip_0
+resnet18,64,43,features.7.skip.1,BatchNorm2d,features_7_skip_0 Nx256x16x16,Nx256x16x16,512,eps=1e-05 momentum=0.1 affine=True,features_7_skip_1
+resnet18,64,44,add_4,add,features_7_body_4 Nx256x16x16 | features_7_skip_1 Nx256x16x16,Nx256x16x16,0,,add_4
+resnet18,64,45,relu_4,relu,add_4 Nx256x16x16,Nx256x16x16,0,,relu_4
+resnet18,64,46,features.8.body.0,Conv2d,relu_4 Nx256x16x16,Nx256x16x16,589824,k=3 stride=1 pad=1 groups=1 bias=False,features_8_body_0
+resnet18,64,47,features.8.body.1,BatchNorm2d,features_8_body_0 Nx256x16x16,Nx256x16x16,512,eps=1e-05 momentum=0.1 affine=True,features_8_body_1
+resnet18,64,48,features.8.body.2,ReLU,features_8_body_1 Nx256x16x16,Nx256x16x16,0,,features_8_body_2
+resnet18,64,49,features.8.body.3,Conv2d,features_8_body_2 Nx256x16x16,Nx256x16x16,589824,k=3 stride=1 pad=1 groups=1 bias=False,features_8_body_3
+resnet18,64,50,features.8.body.4,BatchNorm2d,features_8_body_3 Nx256x16x16,Nx256x16x16,512,eps=1e-05 momentum=0.1 affine=True,features_8_body_4
+resnet18,64,51,features.8.skip,Identity,relu_4 Nx256x16x16,Nx256x16x16,0,,features_8_skip
+resnet18,64,52,add_5,add,features_8_body_4 Nx256x16x16 | features_8_skip Nx256x16x16,Nx256x16x16,0,,add_5
+resnet18,64,53,relu_5,relu,add_5 Nx256x16x16,Nx256x16x16,0,,relu_5
+resnet18,64,54,features.9.body.0,Conv2d,relu_5 Nx256x16x16,Nx512x8x8,1179648,k=3 stride=2 pad=1 groups=1 bias=False,features_9_body_0
+resnet18,64,55,features.9.body.1,BatchNorm2d,features_9_body_0 Nx512x8x8,Nx512x8x8,1024,eps=1e-05 momentum=0.1 affine=True,features_9_body_1
+resnet18,64,56,features.9.body.2,ReLU,features_9_body_1 Nx512x8x8,Nx512x8x8,0,,features_9_body_2
+resnet18,64,57,features.9.body.3,Conv2d,features_9_body_2 Nx512x8x8,Nx512x8x8,2359296,k=3 stride=1 pad=1 groups=1 bias=False,features_9_body_3
+resnet18,64,58,features.9.body.4,BatchNorm2d,features_9_body_3 Nx512x8x8,Nx512x8x8,1024,eps=1e-05 momentum=0.1 affine=True,features_9_body_4
+resnet18,64,59,features.9.skip.0,Conv2d,relu_5 Nx256x16x16,Nx512x8x8,131072,k=1 stride=2 pad=0 groups=1 bias=False,features_9_skip_0
+resnet18,64,60,features.9.skip.1,BatchNorm2d,features_9_skip_0 Nx512x8x8,Nx512x8x8,1024,eps=1e-05 momentum=0.1 affine=True,features_9_skip_1
+resnet18,64,61,add_6,add,features_9_body_4 Nx512x8x8 | features_9_skip_1 Nx512x8x8,Nx512x8x8,0,,add_6
+resnet18,64,62,relu_6,relu,add_6 Nx512x8x8,Nx512x8x8,0,,relu_6
+resnet18,64,63,features.10.body.0,Conv2d,relu_6 Nx512x8x8,Nx512x8x8,2359296,k=3 stride=1 pad=1 groups=1 bias=False,features_10_body_0
+resnet18,64,64,features.10.body.1,BatchNorm2d,features_10_body_0 Nx512x8x8,Nx512x8x8,1024,eps=1e-05 momentum=0.1 affine=True,features_10_body_1
+resnet18,64,65,features.10.body.2,ReLU,features_10_body_1 Nx512x8x8,Nx512x8x8,0,,features_10_body_2
+resnet18,64,66,features.10.body.3,Conv2d,features_10_body_2 Nx512x8x8,Nx512x8x8,2359296,k=3 stride=1 pad=1 groups=1 bias=False,features_10_body_3
+resnet18,64,67,features.10.body.4,BatchNorm2d,features_10_body_3 Nx512x8x8,Nx512x8x8,1024,eps=1e-05 momentum=0.1 affine=True,features_10_body_4
+resnet18,64,68,features.10.skip,Identity,relu_6 Nx512x8x8,Nx512x8x8,0,,features_10_skip
+resnet18,64,69,add_7,add,features_10_body_4 Nx512x8x8 | features_10_skip Nx512x8x8,Nx512x8x8,0,,add_7
+resnet18,64,70,relu_7,relu,add_7 Nx512x8x8,Nx512x8x8,0,,relu_7
+resnet18,64,71,adaptive_avg_pool2d,adaptive_avg_pool2d,relu_7 Nx512x8x8,Nx512x1x1,0,,adaptive_avg_pool2d
+resnet18,64,72,flatten,flatten,adaptive_avg_pool2d Nx512x1x1,Nx512,0,,flatten
+resnet18,64,73,fc,Linear,flatten Nx512,Nx10,5130,in=512 out=10 bias=True,fc
+resnet18,64,74,output,output,fc Nx10,Nx10,0,,output
+mobilenetv2,32,0,x,placeholder,,Nx3x32x32,0,,x
+mobilenetv2,32,1,features.0,Conv2d,x Nx3x32x32,Nx32x32x32,864,k=3 stride=1 pad=1 groups=1 bias=False,features_0
+mobilenetv2,32,2,features.1,BatchNorm2d,features_0 Nx32x32x32,Nx32x32x32,64,eps=1e-05 momentum=0.1 affine=True,features_1
+mobilenetv2,32,3,features.2,ReLU6,features_1 Nx32x32x32,Nx32x32x32,0,,features_2
+mobilenetv2,32,4,features.3.body.0,Conv2d,features_2 Nx32x32x32,Nx32x32x32,288,k=3 stride=1 pad=1 groups=32 bias=False,features_3_body_0
+mobilenetv2,32,5,features.3.body.1,BatchNorm2d,features_3_body_0 Nx32x32x32,Nx32x32x32,64,eps=1e-05 momentum=0.1 affine=True,features_3_body_1
+mobilenetv2,32,6,features.3.body.2,ReLU6,features_3_body_1 Nx32x32x32,Nx32x32x32,0,,features_3_body_2
+mobilenetv2,32,7,features.3.body.3,Conv2d,features_3_body_2 Nx32x32x32,Nx16x32x32,512,k=1 stride=1 pad=0 groups=1 bias=False,features_3_body_3
+mobilenetv2,32,8,features.3.body.4,BatchNorm2d,features_3_body_3 Nx16x32x32,Nx16x32x32,32,eps=1e-05 momentum=0.1 affine=True,features_3_body_4
+mobilenetv2,32,9,features.4.body.0,Conv2d,features_3_body_4 Nx16x32x32,Nx96x32x32,1536,k=1 stride=1 pad=0 groups=1 bias=False,features_4_body_0
+mobilenetv2,32,10,features.4.body.1,BatchNorm2d,features_4_body_0 Nx96x32x32,Nx96x32x32,192,eps=1e-05 momentum=0.1 affine=True,features_4_body_1
+mobilenetv2,32,11,features.4.body.2,ReLU6,features_4_body_1 Nx96x32x32,Nx96x32x32,0,,features_4_body_2
+mobilenetv2,32,12,features.4.body.3,Conv2d,features_4_body_2 Nx96x32x32,Nx96x32x32,864,k=3 stride=1 pad=1 groups=96 bias=False,features_4_body_3
+mobilenetv2,32,13,features.4.body.4,BatchNorm2d,features_4_body_3 Nx96x32x32,Nx96x32x32,192,eps=1e-05 momentum=0.1 affine=True,features_4_body_4
+mobilenetv2,32,14,features.4.body.5,ReLU6,features_4_body_4 Nx96x32x32,Nx96x32x32,0,,features_4_body_5
+mobilenetv2,32,15,features.4.body.6,Conv2d,features_4_body_5 Nx96x32x32,Nx24x32x32,2304,k=1 stride=1 pad=0 groups=1 bias=False,features_4_body_6
+mobilenetv2,32,16,features.4.body.7,BatchNorm2d,features_4_body_6 Nx24x32x32,Nx24x32x32,48,eps=1e-05 momentum=0.1 affine=True,features_4_body_7
+mobilenetv2,32,17,features.5.body.0,Conv2d,features_4_body_7 Nx24x32x32,Nx144x32x32,3456,k=1 stride=1 pad=0 groups=1 bias=False,features_5_body_0
+mobilenetv2,32,18,features.5.body.1,BatchNorm2d,features_5_body_0 Nx144x32x32,Nx144x32x32,288,eps=1e-05 momentum=0.1 affine=True,features_5_body_1
+mobilenetv2,32,19,features.5.body.2,ReLU6,features_5_body_1 Nx144x32x32,Nx144x32x32,0,,features_5_body_2
+mobilenetv2,32,20,features.5.body.3,Conv2d,features_5_body_2 Nx144x32x32,Nx144x32x32,1296,k=3 stride=1 pad=1 groups=144 bias=False,features_5_body_3
+mobilenetv2,32,21,features.5.body.4,BatchNorm2d,features_5_body_3 Nx144x32x32,Nx144x32x32,288,eps=1e-05 momentum=0.1 affine=True,features_5_body_4
+mobilenetv2,32,22,features.5.body.5,ReLU6,features_5_body_4 Nx144x32x32,Nx144x32x32,0,,features_5_body_5
+mobilenetv2,32,23,features.5.body.6,Conv2d,features_5_body_5 Nx144x32x32,Nx24x32x32,3456,k=1 stride=1 pad=0 groups=1 bias=False,features_5_body_6
+mobilenetv2,32,24,features.5.body.7,BatchNorm2d,features_5_body_6 Nx24x32x32,Nx24x32x32,48,eps=1e-05 momentum=0.1 affine=True,features_5_body_7
+mobilenetv2,32,25,add,add,features_5_body_7 Nx24x32x32 | features_4_body_7 Nx24x32x32,Nx24x32x32,0,,add
+mobilenetv2,32,26,features.6.body.0,Conv2d,add Nx24x32x32,Nx144x32x32,3456,k=1 stride=1 pad=0 groups=1 bias=False,features_6_body_0
+mobilenetv2,32,27,features.6.body.1,BatchNorm2d,features_6_body_0 Nx144x32x32,Nx144x32x32,288,eps=1e-05 momentum=0.1 affine=True,features_6_body_1
+mobilenetv2,32,28,features.6.body.2,ReLU6,features_6_body_1 Nx144x32x32,Nx144x32x32,0,,features_6_body_2
+mobilenetv2,32,29,features.6.body.3,Conv2d,features_6_body_2 Nx144x32x32,Nx144x16x16,1296,k=3 stride=2 pad=1 groups=144 bias=False,features_6_body_3
+mobilenetv2,32,30,features.6.body.4,BatchNorm2d,features_6_body_3 Nx144x16x16,Nx144x16x16,288,eps=1e-05 momentum=0.1 affine=True,features_6_body_4
+mobilenetv2,32,31,features.6.body.5,ReLU6,features_6_body_4 Nx144x16x16,Nx144x16x16,0,,features_6_body_5
+mobilenetv2,32,32,features.6.body.6,Conv2d,features_6_body_5 Nx144x16x16,Nx32x16x16,4608,k=1 stride=1 pad=0 groups=1 bias=False,features_6_body_6
+mobilenetv2,32,33,features.6.body.7,BatchNorm2d,features_6_body_6 Nx32x16x16,Nx32x16x16,64,eps=1e-05 momentum=0.1 affine=True,features_6_body_7
+mobilenetv2,32,34,features.7.body.0,Conv2d,features_6_body_7 Nx32x16x16,Nx192x16x16,6144,k=1 stride=1 pad=0 groups=1 bias=False,features_7_body_0
+mobilenetv2,32,35,features.7.body.1,BatchNorm2d,features_7_body_0 Nx192x16x16,Nx192x16x16,384,eps=1e-05 momentum=0.1 affine=True,features_7_body_1
+mobilenetv2,32,36,features.7.body.2,ReLU6,features_7_body_1 Nx192x16x16,Nx192x16x16,0,,features_7_body_2
+mobilenetv2,32,37,features.7.body.3,Conv2d,features_7_body_2 Nx192x16x16,Nx192x16x16,1728,k=3 stride=1 pad=1 groups=192 bias=False,features_7_body_3
+mobilenetv2,32,38,features.7.body.4,BatchNorm2d,features_7_body_3 Nx192x16x16,Nx192x16x16,384,eps=1e-05 momentum=0.1 affine=True,features_7_body_4
+mobilenetv2,32,39,features.7.body.5,ReLU6,features_7_body_4 Nx192x16x16,Nx192x16x16,0,,features_7_body_5
+mobilenetv2,32,40,features.7.body.6,Conv2d,features_7_body_5 Nx192x16x16,Nx32x16x16,6144,k=1 stride=1 pad=0 groups=1 bias=False,features_7_body_6
+mobilenetv2,32,41,features.7.body.7,BatchNorm2d,features_7_body_6 Nx32x16x16,Nx32x16x16,64,eps=1e-05 momentum=0.1 affine=True,features_7_body_7
+mobilenetv2,32,42,add_1,add,features_7_body_7 Nx32x16x16 | features_6_body_7 Nx32x16x16,Nx32x16x16,0,,add_1
+mobilenetv2,32,43,features.8.body.0,Conv2d,add_1 Nx32x16x16,Nx192x16x16,6144,k=1 stride=1 pad=0 groups=1 bias=False,features_8_body_0
+mobilenetv2,32,44,features.8.body.1,BatchNorm2d,features_8_body_0 Nx192x16x16,Nx192x16x16,384,eps=1e-05 momentum=0.1 affine=True,features_8_body_1
+mobilenetv2,32,45,features.8.body.2,ReLU6,features_8_body_1 Nx192x16x16,Nx192x16x16,0,,features_8_body_2
+mobilenetv2,32,46,features.8.body.3,Conv2d,features_8_body_2 Nx192x16x16,Nx192x16x16,1728,k=3 stride=1 pad=1 groups=192 bias=False,features_8_body_3
+mobilenetv2,32,47,features.8.body.4,BatchNorm2d,features_8_body_3 Nx192x16x16,Nx192x16x16,384,eps=1e-05 momentum=0.1 affine=True,features_8_body_4
+mobilenetv2,32,48,features.8.body.5,ReLU6,features_8_body_4 Nx192x16x16,Nx192x16x16,0,,features_8_body_5
+mobilenetv2,32,49,features.8.body.6,Conv2d,features_8_body_5 Nx192x16x16,Nx32x16x16,6144,k=1 stride=1 pad=0 groups=1 bias=False,features_8_body_6
+mobilenetv2,32,50,features.8.body.7,BatchNorm2d,features_8_body_6 Nx32x16x16,Nx32x16x16,64,eps=1e-05 momentum=0.1 affine=True,features_8_body_7
+mobilenetv2,32,51,add_2,add,features_8_body_7 Nx32x16x16 | add_1 Nx32x16x16,Nx32x16x16,0,,add_2
+mobilenetv2,32,52,features.9.body.0,Conv2d,add_2 Nx32x16x16,Nx192x16x16,6144,k=1 stride=1 pad=0 groups=1 bias=False,features_9_body_0
+mobilenetv2,32,53,features.9.body.1,BatchNorm2d,features_9_body_0 Nx192x16x16,Nx192x16x16,384,eps=1e-05 momentum=0.1 affine=True,features_9_body_1
+mobilenetv2,32,54,features.9.body.2,ReLU6,features_9_body_1 Nx192x16x16,Nx192x16x16,0,,features_9_body_2
+mobilenetv2,32,55,features.9.body.3,Conv2d,features_9_body_2 Nx192x16x16,Nx192x8x8,1728,k=3 stride=2 pad=1 groups=192 bias=False,features_9_body_3
+mobilenetv2,32,56,features.9.body.4,BatchNorm2d,features_9_body_3 Nx192x8x8,Nx192x8x8,384,eps=1e-05 momentum=0.1 affine=True,features_9_body_4
+mobilenetv2,32,57,features.9.body.5,ReLU6,features_9_body_4 Nx192x8x8,Nx192x8x8,0,,features_9_body_5
+mobilenetv2,32,58,features.9.body.6,Conv2d,features_9_body_5 Nx192x8x8,Nx64x8x8,12288,k=1 stride=1 pad=0 groups=1 bias=False,features_9_body_6
+mobilenetv2,32,59,features.9.body.7,BatchNorm2d,features_9_body_6 Nx64x8x8,Nx64x8x8,128,eps=1e-05 momentum=0.1 affine=True,features_9_body_7
+mobilenetv2,32,60,features.10.body.0,Conv2d,features_9_body_7 Nx64x8x8,Nx384x8x8,24576,k=1 stride=1 pad=0 groups=1 bias=False,features_10_body_0
+mobilenetv2,32,61,features.10.body.1,BatchNorm2d,features_10_body_0 Nx384x8x8,Nx384x8x8,768,eps=1e-05 momentum=0.1 affine=True,features_10_body_1
+mobilenetv2,32,62,features.10.body.2,ReLU6,features_10_body_1 Nx384x8x8,Nx384x8x8,0,,features_10_body_2
+mobilenetv2,32,63,features.10.body.3,Conv2d,features_10_body_2 Nx384x8x8,Nx384x8x8,3456,k=3 stride=1 pad=1 groups=384 bias=False,features_10_body_3
+mobilenetv2,32,64,features.10.body.4,BatchNorm2d,features_10_body_3 Nx384x8x8,Nx384x8x8,768,eps=1e-05 momentum=0.1 affine=True,features_10_body_4
+mobilenetv2,32,65,features.10.body.5,ReLU6,features_10_body_4 Nx384x8x8,Nx384x8x8,0,,features_10_body_5
+mobilenetv2,32,66,features.10.body.6,Conv2d,features_10_body_5 Nx384x8x8,Nx64x8x8,24576,k=1 stride=1 pad=0 groups=1 bias=False,features_10_body_6
+mobilenetv2,32,67,features.10.body.7,BatchNorm2d,features_10_body_6 Nx64x8x8,Nx64x8x8,128,eps=1e-05 momentum=0.1 affine=True,features_10_body_7
+mobilenetv2,32,68,add_3,add,features_10_body_7 Nx64x8x8 | features_9_body_7 Nx64x8x8,Nx64x8x8,0,,add_3
+mobilenetv2,32,69,features.11.body.0,Conv2d,add_3 Nx64x8x8,Nx384x8x8,24576,k=1 stride=1 pad=0 groups=1 bias=False,features_11_body_0
+mobilenetv2,32,70,features.11.body.1,BatchNorm2d,features_11_body_0 Nx384x8x8,Nx384x8x8,768,eps=1e-05 momentum=0.1 affine=True,features_11_body_1
+mobilenetv2,32,71,features.11.body.2,ReLU6,features_11_body_1 Nx384x8x8,Nx384x8x8,0,,features_11_body_2
+mobilenetv2,32,72,features.11.body.3,Conv2d,features_11_body_2 Nx384x8x8,Nx384x8x8,3456,k=3 stride=1 pad=1 groups=384 bias=False,features_11_body_3
+mobilenetv2,32,73,features.11.body.4,BatchNorm2d,features_11_body_3 Nx384x8x8,Nx384x8x8,768,eps=1e-05 momentum=0.1 affine=True,features_11_body_4
+mobilenetv2,32,74,features.11.body.5,ReLU6,features_11_body_4 Nx384x8x8,Nx384x8x8,0,,features_11_body_5
+mobilenetv2,32,75,features.11.body.6,Conv2d,features_11_body_5 Nx384x8x8,Nx64x8x8,24576,k=1 stride=1 pad=0 groups=1 bias=False,features_11_body_6
+mobilenetv2,32,76,features.11.body.7,BatchNorm2d,features_11_body_6 Nx64x8x8,Nx64x8x8,128,eps=1e-05 momentum=0.1 affine=True,features_11_body_7
+mobilenetv2,32,77,add_4,add,features_11_body_7 Nx64x8x8 | add_3 Nx64x8x8,Nx64x8x8,0,,add_4
+mobilenetv2,32,78,features.12.body.0,Conv2d,add_4 Nx64x8x8,Nx384x8x8,24576,k=1 stride=1 pad=0 groups=1 bias=False,features_12_body_0
+mobilenetv2,32,79,features.12.body.1,BatchNorm2d,features_12_body_0 Nx384x8x8,Nx384x8x8,768,eps=1e-05 momentum=0.1 affine=True,features_12_body_1
+mobilenetv2,32,80,features.12.body.2,ReLU6,features_12_body_1 Nx384x8x8,Nx384x8x8,0,,features_12_body_2
+mobilenetv2,32,81,features.12.body.3,Conv2d,features_12_body_2 Nx384x8x8,Nx384x8x8,3456,k=3 stride=1 pad=1 groups=384 bias=False,features_12_body_3
+mobilenetv2,32,82,features.12.body.4,BatchNorm2d,features_12_body_3 Nx384x8x8,Nx384x8x8,768,eps=1e-05 momentum=0.1 affine=True,features_12_body_4
+mobilenetv2,32,83,features.12.body.5,ReLU6,features_12_body_4 Nx384x8x8,Nx384x8x8,0,,features_12_body_5
+mobilenetv2,32,84,features.12.body.6,Conv2d,features_12_body_5 Nx384x8x8,Nx64x8x8,24576,k=1 stride=1 pad=0 groups=1 bias=False,features_12_body_6
+mobilenetv2,32,85,features.12.body.7,BatchNorm2d,features_12_body_6 Nx64x8x8,Nx64x8x8,128,eps=1e-05 momentum=0.1 affine=True,features_12_body_7
+mobilenetv2,32,86,add_5,add,features_12_body_7 Nx64x8x8 | add_4 Nx64x8x8,Nx64x8x8,0,,add_5
+mobilenetv2,32,87,features.13.body.0,Conv2d,add_5 Nx64x8x8,Nx384x8x8,24576,k=1 stride=1 pad=0 groups=1 bias=False,features_13_body_0
+mobilenetv2,32,88,features.13.body.1,BatchNorm2d,features_13_body_0 Nx384x8x8,Nx384x8x8,768,eps=1e-05 momentum=0.1 affine=True,features_13_body_1
+mobilenetv2,32,89,features.13.body.2,ReLU6,features_13_body_1 Nx384x8x8,Nx384x8x8,0,,features_13_body_2
+mobilenetv2,32,90,features.13.body.3,Conv2d,features_13_body_2 Nx384x8x8,Nx384x8x8,3456,k=3 stride=1 pad=1 groups=384 bias=False,features_13_body_3
+mobilenetv2,32,91,features.13.body.4,BatchNorm2d,features_13_body_3 Nx384x8x8,Nx384x8x8,768,eps=1e-05 momentum=0.1 affine=True,features_13_body_4
+mobilenetv2,32,92,features.13.body.5,ReLU6,features_13_body_4 Nx384x8x8,Nx384x8x8,0,,features_13_body_5
+mobilenetv2,32,93,features.13.body.6,Conv2d,features_13_body_5 Nx384x8x8,Nx96x8x8,36864,k=1 stride=1 pad=0 groups=1 bias=False,features_13_body_6
+mobilenetv2,32,94,features.13.body.7,BatchNorm2d,features_13_body_6 Nx96x8x8,Nx96x8x8,192,eps=1e-05 momentum=0.1 affine=True,features_13_body_7
+mobilenetv2,32,95,features.14.body.0,Conv2d,features_13_body_7 Nx96x8x8,Nx576x8x8,55296,k=1 stride=1 pad=0 groups=1 bias=False,features_14_body_0
+mobilenetv2,32,96,features.14.body.1,BatchNorm2d,features_14_body_0 Nx576x8x8,Nx576x8x8,1152,eps=1e-05 momentum=0.1 affine=True,features_14_body_1
+mobilenetv2,32,97,features.14.body.2,ReLU6,features_14_body_1 Nx576x8x8,Nx576x8x8,0,,features_14_body_2
+mobilenetv2,32,98,features.14.body.3,Conv2d,features_14_body_2 Nx576x8x8,Nx576x8x8,5184,k=3 stride=1 pad=1 groups=576 bias=False,features_14_body_3
+mobilenetv2,32,99,features.14.body.4,BatchNorm2d,features_14_body_3 Nx576x8x8,Nx576x8x8,1152,eps=1e-05 momentum=0.1 affine=True,features_14_body_4
+mobilenetv2,32,100,features.14.body.5,ReLU6,features_14_body_4 Nx576x8x8,Nx576x8x8,0,,features_14_body_5
+mobilenetv2,32,101,features.14.body.6,Conv2d,features_14_body_5 Nx576x8x8,Nx96x8x8,55296,k=1 stride=1 pad=0 groups=1 bias=False,features_14_body_6
+mobilenetv2,32,102,features.14.body.7,BatchNorm2d,features_14_body_6 Nx96x8x8,Nx96x8x8,192,eps=1e-05 momentum=0.1 affine=True,features_14_body_7
+mobilenetv2,32,103,add_6,add,features_14_body_7 Nx96x8x8 | features_13_body_7 Nx96x8x8,Nx96x8x8,0,,add_6
+mobilenetv2,32,104,features.15.body.0,Conv2d,add_6 Nx96x8x8,Nx576x8x8,55296,k=1 stride=1 pad=0 groups=1 bias=False,features_15_body_0
+mobilenetv2,32,105,features.15.body.1,BatchNorm2d,features_15_body_0 Nx576x8x8,Nx576x8x8,1152,eps=1e-05 momentum=0.1 affine=True,features_15_body_1
+mobilenetv2,32,106,features.15.body.2,ReLU6,features_15_body_1 Nx576x8x8,Nx576x8x8,0,,features_15_body_2
+mobilenetv2,32,107,features.15.body.3,Conv2d,features_15_body_2 Nx576x8x8,Nx576x8x8,5184,k=3 stride=1 pad=1 groups=576 bias=False,features_15_body_3
+mobilenetv2,32,108,features.15.body.4,BatchNorm2d,features_15_body_3 Nx576x8x8,Nx576x8x8,1152,eps=1e-05 momentum=0.1 affine=True,features_15_body_4
+mobilenetv2,32,109,features.15.body.5,ReLU6,features_15_body_4 Nx576x8x8,Nx576x8x8,0,,features_15_body_5
+mobilenetv2,32,110,features.15.body.6,Conv2d,features_15_body_5 Nx576x8x8,Nx96x8x8,55296,k=1 stride=1 pad=0 groups=1 bias=False,features_15_body_6
+mobilenetv2,32,111,features.15.body.7,BatchNorm2d,features_15_body_6 Nx96x8x8,Nx96x8x8,192,eps=1e-05 momentum=0.1 affine=True,features_15_body_7
+mobilenetv2,32,112,add_7,add,features_15_body_7 Nx96x8x8 | add_6 Nx96x8x8,Nx96x8x8,0,,add_7
+mobilenetv2,32,113,features.16.body.0,Conv2d,add_7 Nx96x8x8,Nx576x8x8,55296,k=1 stride=1 pad=0 groups=1 bias=False,features_16_body_0
+mobilenetv2,32,114,features.16.body.1,BatchNorm2d,features_16_body_0 Nx576x8x8,Nx576x8x8,1152,eps=1e-05 momentum=0.1 affine=True,features_16_body_1
+mobilenetv2,32,115,features.16.body.2,ReLU6,features_16_body_1 Nx576x8x8,Nx576x8x8,0,,features_16_body_2
+mobilenetv2,32,116,features.16.body.3,Conv2d,features_16_body_2 Nx576x8x8,Nx576x4x4,5184,k=3 stride=2 pad=1 groups=576 bias=False,features_16_body_3
+mobilenetv2,32,117,features.16.body.4,BatchNorm2d,features_16_body_3 Nx576x4x4,Nx576x4x4,1152,eps=1e-05 momentum=0.1 affine=True,features_16_body_4
+mobilenetv2,32,118,features.16.body.5,ReLU6,features_16_body_4 Nx576x4x4,Nx576x4x4,0,,features_16_body_5
+mobilenetv2,32,119,features.16.body.6,Conv2d,features_16_body_5 Nx576x4x4,Nx160x4x4,92160,k=1 stride=1 pad=0 groups=1 bias=False,features_16_body_6
+mobilenetv2,32,120,features.16.body.7,BatchNorm2d,features_16_body_6 Nx160x4x4,Nx160x4x4,320,eps=1e-05 momentum=0.1 affine=True,features_16_body_7
+mobilenetv2,32,121,features.17.body.0,Conv2d,features_16_body_7 Nx160x4x4,Nx960x4x4,153600,k=1 stride=1 pad=0 groups=1 bias=False,features_17_body_0
+mobilenetv2,32,122,features.17.body.1,BatchNorm2d,features_17_body_0 Nx960x4x4,Nx960x4x4,1920,eps=1e-05 momentum=0.1 affine=True,features_17_body_1
+mobilenetv2,32,123,features.17.body.2,ReLU6,features_17_body_1 Nx960x4x4,Nx960x4x4,0,,features_17_body_2
+mobilenetv2,32,124,features.17.body.3,Conv2d,features_17_body_2 Nx960x4x4,Nx960x4x4,8640,k=3 stride=1 pad=1 groups=960 bias=False,features_17_body_3
+mobilenetv2,32,125,features.17.body.4,BatchNorm2d,features_17_body_3 Nx960x4x4,Nx960x4x4,1920,eps=1e-05 momentum=0.1 affine=True,features_17_body_4
+mobilenetv2,32,126,features.17.body.5,ReLU6,features_17_body_4 Nx960x4x4,Nx960x4x4,0,,features_17_body_5
+mobilenetv2,32,127,features.17.body.6,Conv2d,features_17_body_5 Nx960x4x4,Nx160x4x4,153600,k=1 stride=1 pad=0 groups=1 bias=False,features_17_body_6
+mobilenetv2,32,128,features.17.body.7,BatchNorm2d,features_17_body_6 Nx160x4x4,Nx160x4x4,320,eps=1e-05 momentum=0.1 affine=True,features_17_body_7
+mobilenetv2,32,129,add_8,add,features_17_body_7 Nx160x4x4 | features_16_body_7 Nx160x4x4,Nx160x4x4,0,,add_8
+mobilenetv2,32,130,features.18.body.0,Conv2d,add_8 Nx160x4x4,Nx960x4x4,153600,k=1 stride=1 pad=0 groups=1 bias=False,features_18_body_0
+mobilenetv2,32,131,features.18.body.1,BatchNorm2d,features_18_body_0 Nx960x4x4,Nx960x4x4,1920,eps=1e-05 momentum=0.1 affine=True,features_18_body_1
+mobilenetv2,32,132,features.18.body.2,ReLU6,features_18_body_1 Nx960x4x4,Nx960x4x4,0,,features_18_body_2
+mobilenetv2,32,133,features.18.body.3,Conv2d,features_18_body_2 Nx960x4x4,Nx960x4x4,8640,k=3 stride=1 pad=1 groups=960 bias=False,features_18_body_3
+mobilenetv2,32,134,features.18.body.4,BatchNorm2d,features_18_body_3 Nx960x4x4,Nx960x4x4,1920,eps=1e-05 momentum=0.1 affine=True,features_18_body_4
+mobilenetv2,32,135,features.18.body.5,ReLU6,features_18_body_4 Nx960x4x4,Nx960x4x4,0,,features_18_body_5
+mobilenetv2,32,136,features.18.body.6,Conv2d,features_18_body_5 Nx960x4x4,Nx160x4x4,153600,k=1 stride=1 pad=0 groups=1 bias=False,features_18_body_6
+mobilenetv2,32,137,features.18.body.7,BatchNorm2d,features_18_body_6 Nx160x4x4,Nx160x4x4,320,eps=1e-05 momentum=0.1 affine=True,features_18_body_7
+mobilenetv2,32,138,add_9,add,features_18_body_7 Nx160x4x4 | add_8 Nx160x4x4,Nx160x4x4,0,,add_9
+mobilenetv2,32,139,features.19.body.0,Conv2d,add_9 Nx160x4x4,Nx960x4x4,153600,k=1 stride=1 pad=0 groups=1 bias=False,features_19_body_0
+mobilenetv2,32,140,features.19.body.1,BatchNorm2d,features_19_body_0 Nx960x4x4,Nx960x4x4,1920,eps=1e-05 momentum=0.1 affine=True,features_19_body_1
+mobilenetv2,32,141,features.19.body.2,ReLU6,features_19_body_1 Nx960x4x4,Nx960x4x4,0,,features_19_body_2
+mobilenetv2,32,142,features.19.body.3,Conv2d,features_19_body_2 Nx960x4x4,Nx960x4x4,8640,k=3 stride=1 pad=1 groups=960 bias=False,features_19_body_3
+mobilenetv2,32,143,features.19.body.4,BatchNorm2d,features_19_body_3 Nx960x4x4,Nx960x4x4,1920,eps=1e-05 momentum=0.1 affine=True,features_19_body_4
+mobilenetv2,32,144,features.19.body.5,ReLU6,features_19_body_4 Nx960x4x4,Nx960x4x4,0,,features_19_body_5
+mobilenetv2,32,145,features.19.body.6,Conv2d,features_19_body_5 Nx960x4x4,Nx320x4x4,307200,k=1 stride=1 pad=0 groups=1 bias=False,features_19_body_6
+mobilenetv2,32,146,features.19.body.7,BatchNorm2d,features_19_body_6 Nx320x4x4,Nx320x4x4,640,eps=1e-05 momentum=0.1 affine=True,features_19_body_7
+mobilenetv2,32,147,features.20,Conv2d,features_19_body_7 Nx320x4x4,Nx1280x4x4,409600,k=1 stride=1 pad=0 groups=1 bias=False,features_20
+mobilenetv2,32,148,features.21,BatchNorm2d,features_20 Nx1280x4x4,Nx1280x4x4,2560,eps=1e-05 momentum=0.1 affine=True,features_21
+mobilenetv2,32,149,features.22,ReLU6,features_21 Nx1280x4x4,Nx1280x4x4,0,,features_22
+mobilenetv2,32,150,adaptive_avg_pool2d,adaptive_avg_pool2d,features_22 Nx1280x4x4,Nx1280x1x1,0,,adaptive_avg_pool2d
+mobilenetv2,32,151,flatten,flatten,adaptive_avg_pool2d Nx1280x1x1,Nx1280,0,,flatten
+mobilenetv2,32,152,fc,Linear,flatten Nx1280,Nx10,12810,in=1280 out=10 bias=True,fc
+mobilenetv2,32,153,output,output,fc Nx10,Nx10,0,,output
+mobilenetv2,64,0,x,placeholder,,Nx3x64x64,0,,x
+mobilenetv2,64,1,features.0,Conv2d,x Nx3x64x64,Nx32x64x64,864,k=3 stride=1 pad=1 groups=1 bias=False,features_0
+mobilenetv2,64,2,features.1,BatchNorm2d,features_0 Nx32x64x64,Nx32x64x64,64,eps=1e-05 momentum=0.1 affine=True,features_1
+mobilenetv2,64,3,features.2,ReLU6,features_1 Nx32x64x64,Nx32x64x64,0,,features_2
+mobilenetv2,64,4,features.3.body.0,Conv2d,features_2 Nx32x64x64,Nx32x64x64,288,k=3 stride=1 pad=1 groups=32 bias=False,features_3_body_0
+mobilenetv2,64,5,features.3.body.1,BatchNorm2d,features_3_body_0 Nx32x64x64,Nx32x64x64,64,eps=1e-05 momentum=0.1 affine=True,features_3_body_1
+mobilenetv2,64,6,features.3.body.2,ReLU6,features_3_body_1 Nx32x64x64,Nx32x64x64,0,,features_3_body_2
+mobilenetv2,64,7,features.3.body.3,Conv2d,features_3_body_2 Nx32x64x64,Nx16x64x64,512,k=1 stride=1 pad=0 groups=1 bias=False,features_3_body_3
+mobilenetv2,64,8,features.3.body.4,BatchNorm2d,features_3_body_3 Nx16x64x64,Nx16x64x64,32,eps=1e-05 momentum=0.1 affine=True,features_3_body_4
+mobilenetv2,64,9,features.4.body.0,Conv2d,features_3_body_4 Nx16x64x64,Nx96x64x64,1536,k=1 stride=1 pad=0 groups=1 bias=False,features_4_body_0
+mobilenetv2,64,10,features.4.body.1,BatchNorm2d,features_4_body_0 Nx96x64x64,Nx96x64x64,192,eps=1e-05 momentum=0.1 affine=True,features_4_body_1
+mobilenetv2,64,11,features.4.body.2,ReLU6,features_4_body_1 Nx96x64x64,Nx96x64x64,0,,features_4_body_2
+mobilenetv2,64,12,features.4.body.3,Conv2d,features_4_body_2 Nx96x64x64,Nx96x64x64,864,k=3 stride=1 pad=1 groups=96 bias=False,features_4_body_3
+mobilenetv2,64,13,features.4.body.4,BatchNorm2d,features_4_body_3 Nx96x64x64,Nx96x64x64,192,eps=1e-05 momentum=0.1 affine=True,features_4_body_4
+mobilenetv2,64,14,features.4.body.5,ReLU6,features_4_body_4 Nx96x64x64,Nx96x64x64,0,,features_4_body_5
+mobilenetv2,64,15,features.4.body.6,Conv2d,features_4_body_5 Nx96x64x64,Nx24x64x64,2304,k=1 stride=1 pad=0 groups=1 bias=False,features_4_body_6
+mobilenetv2,64,16,features.4.body.7,BatchNorm2d,features_4_body_6 Nx24x64x64,Nx24x64x64,48,eps=1e-05 momentum=0.1 affine=True,features_4_body_7
+mobilenetv2,64,17,features.5.body.0,Conv2d,features_4_body_7 Nx24x64x64,Nx144x64x64,3456,k=1 stride=1 pad=0 groups=1 bias=False,features_5_body_0
+mobilenetv2,64,18,features.5.body.1,BatchNorm2d,features_5_body_0 Nx144x64x64,Nx144x64x64,288,eps=1e-05 momentum=0.1 affine=True,features_5_body_1
+mobilenetv2,64,19,features.5.body.2,ReLU6,features_5_body_1 Nx144x64x64,Nx144x64x64,0,,features_5_body_2
+mobilenetv2,64,20,features.5.body.3,Conv2d,features_5_body_2 Nx144x64x64,Nx144x64x64,1296,k=3 stride=1 pad=1 groups=144 bias=False,features_5_body_3
+mobilenetv2,64,21,features.5.body.4,BatchNorm2d,features_5_body_3 Nx144x64x64,Nx144x64x64,288,eps=1e-05 momentum=0.1 affine=True,features_5_body_4
+mobilenetv2,64,22,features.5.body.5,ReLU6,features_5_body_4 Nx144x64x64,Nx144x64x64,0,,features_5_body_5
+mobilenetv2,64,23,features.5.body.6,Conv2d,features_5_body_5 Nx144x64x64,Nx24x64x64,3456,k=1 stride=1 pad=0 groups=1 bias=False,features_5_body_6
+mobilenetv2,64,24,features.5.body.7,BatchNorm2d,features_5_body_6 Nx24x64x64,Nx24x64x64,48,eps=1e-05 momentum=0.1 affine=True,features_5_body_7
+mobilenetv2,64,25,add,add,features_5_body_7 Nx24x64x64 | features_4_body_7 Nx24x64x64,Nx24x64x64,0,,add
+mobilenetv2,64,26,features.6.body.0,Conv2d,add Nx24x64x64,Nx144x64x64,3456,k=1 stride=1 pad=0 groups=1 bias=False,features_6_body_0
+mobilenetv2,64,27,features.6.body.1,BatchNorm2d,features_6_body_0 Nx144x64x64,Nx144x64x64,288,eps=1e-05 momentum=0.1 affine=True,features_6_body_1
+mobilenetv2,64,28,features.6.body.2,ReLU6,features_6_body_1 Nx144x64x64,Nx144x64x64,0,,features_6_body_2
+mobilenetv2,64,29,features.6.body.3,Conv2d,features_6_body_2 Nx144x64x64,Nx144x32x32,1296,k=3 stride=2 pad=1 groups=144 bias=False,features_6_body_3
+mobilenetv2,64,30,features.6.body.4,BatchNorm2d,features_6_body_3 Nx144x32x32,Nx144x32x32,288,eps=1e-05 momentum=0.1 affine=True,features_6_body_4
+mobilenetv2,64,31,features.6.body.5,ReLU6,features_6_body_4 Nx144x32x32,Nx144x32x32,0,,features_6_body_5
+mobilenetv2,64,32,features.6.body.6,Conv2d,features_6_body_5 Nx144x32x32,Nx32x32x32,4608,k=1 stride=1 pad=0 groups=1 bias=False,features_6_body_6
+mobilenetv2,64,33,features.6.body.7,BatchNorm2d,features_6_body_6 Nx32x32x32,Nx32x32x32,64,eps=1e-05 momentum=0.1 affine=True,features_6_body_7
+mobilenetv2,64,34,features.7.body.0,Conv2d,features_6_body_7 Nx32x32x32,Nx192x32x32,6144,k=1 stride=1 pad=0 groups=1 bias=False,features_7_body_0
+mobilenetv2,64,35,features.7.body.1,BatchNorm2d,features_7_body_0 Nx192x32x32,Nx192x32x32,384,eps=1e-05 momentum=0.1 affine=True,features_7_body_1
+mobilenetv2,64,36,features.7.body.2,ReLU6,features_7_body_1 Nx192x32x32,Nx192x32x32,0,,features_7_body_2
+mobilenetv2,64,37,features.7.body.3,Conv2d,features_7_body_2 Nx192x32x32,Nx192x32x32,1728,k=3 stride=1 pad=1 groups=192 bias=False,features_7_body_3
+mobilenetv2,64,38,features.7.body.4,BatchNorm2d,features_7_body_3 Nx192x32x32,Nx192x32x32,384,eps=1e-05 momentum=0.1 affine=True,features_7_body_4
+mobilenetv2,64,39,features.7.body.5,ReLU6,features_7_body_4 Nx192x32x32,Nx192x32x32,0,,features_7_body_5
+mobilenetv2,64,40,features.7.body.6,Conv2d,features_7_body_5 Nx192x32x32,Nx32x32x32,6144,k=1 stride=1 pad=0 groups=1 bias=False,features_7_body_6
+mobilenetv2,64,41,features.7.body.7,BatchNorm2d,features_7_body_6 Nx32x32x32,Nx32x32x32,64,eps=1e-05 momentum=0.1 affine=True,features_7_body_7
+mobilenetv2,64,42,add_1,add,features_7_body_7 Nx32x32x32 | features_6_body_7 Nx32x32x32,Nx32x32x32,0,,add_1
+mobilenetv2,64,43,features.8.body.0,Conv2d,add_1 Nx32x32x32,Nx192x32x32,6144,k=1 stride=1 pad=0 groups=1 bias=False,features_8_body_0
+mobilenetv2,64,44,features.8.body.1,BatchNorm2d,features_8_body_0 Nx192x32x32,Nx192x32x32,384,eps=1e-05 momentum=0.1 affine=True,features_8_body_1
+mobilenetv2,64,45,features.8.body.2,ReLU6,features_8_body_1 Nx192x32x32,Nx192x32x32,0,,features_8_body_2
+mobilenetv2,64,46,features.8.body.3,Conv2d,features_8_body_2 Nx192x32x32,Nx192x32x32,1728,k=3 stride=1 pad=1 groups=192 bias=False,features_8_body_3
+mobilenetv2,64,47,features.8.body.4,BatchNorm2d,features_8_body_3 Nx192x32x32,Nx192x32x32,384,eps=1e-05 momentum=0.1 affine=True,features_8_body_4
+mobilenetv2,64,48,features.8.body.5,ReLU6,features_8_body_4 Nx192x32x32,Nx192x32x32,0,,features_8_body_5
+mobilenetv2,64,49,features.8.body.6,Conv2d,features_8_body_5 Nx192x32x32,Nx32x32x32,6144,k=1 stride=1 pad=0 groups=1 bias=False,features_8_body_6
+mobilenetv2,64,50,features.8.body.7,BatchNorm2d,features_8_body_6 Nx32x32x32,Nx32x32x32,64,eps=1e-05 momentum=0.1 affine=True,features_8_body_7
+mobilenetv2,64,51,add_2,add,features_8_body_7 Nx32x32x32 | add_1 Nx32x32x32,Nx32x32x32,0,,add_2
+mobilenetv2,64,52,features.9.body.0,Conv2d,add_2 Nx32x32x32,Nx192x32x32,6144,k=1 stride=1 pad=0 groups=1 bias=False,features_9_body_0
+mobilenetv2,64,53,features.9.body.1,BatchNorm2d,features_9_body_0 Nx192x32x32,Nx192x32x32,384,eps=1e-05 momentum=0.1 affine=True,features_9_body_1
+mobilenetv2,64,54,features.9.body.2,ReLU6,features_9_body_1 Nx192x32x32,Nx192x32x32,0,,features_9_body_2
+mobilenetv2,64,55,features.9.body.3,Conv2d,features_9_body_2 Nx192x32x32,Nx192x16x16,1728,k=3 stride=2 pad=1 groups=192 bias=False,features_9_body_3
+mobilenetv2,64,56,features.9.body.4,BatchNorm2d,features_9_body_3 Nx192x16x16,Nx192x16x16,384,eps=1e-05 momentum=0.1 affine=True,features_9_body_4
+mobilenetv2,64,57,features.9.body.5,ReLU6,features_9_body_4 Nx192x16x16,Nx192x16x16,0,,features_9_body_5
+mobilenetv2,64,58,features.9.body.6,Conv2d,features_9_body_5 Nx192x16x16,Nx64x16x16,12288,k=1 stride=1 pad=0 groups=1 bias=False,features_9_body_6
+mobilenetv2,64,59,features.9.body.7,BatchNorm2d,features_9_body_6 Nx64x16x16,Nx64x16x16,128,eps=1e-05 momentum=0.1 affine=True,features_9_body_7
+mobilenetv2,64,60,features.10.body.0,Conv2d,features_9_body_7 Nx64x16x16,Nx384x16x16,24576,k=1 stride=1 pad=0 groups=1 bias=False,features_10_body_0
+mobilenetv2,64,61,features.10.body.1,BatchNorm2d,features_10_body_0 Nx384x16x16,Nx384x16x16,768,eps=1e-05 momentum=0.1 affine=True,features_10_body_1
+mobilenetv2,64,62,features.10.body.2,ReLU6,features_10_body_1 Nx384x16x16,Nx384x16x16,0,,features_10_body_2
+mobilenetv2,64,63,features.10.body.3,Conv2d,features_10_body_2 Nx384x16x16,Nx384x16x16,3456,k=3 stride=1 pad=1 groups=384 bias=False,features_10_body_3
+mobilenetv2,64,64,features.10.body.4,BatchNorm2d,features_10_body_3 Nx384x16x16,Nx384x16x16,768,eps=1e-05 momentum=0.1 affine=True,features_10_body_4
+mobilenetv2,64,65,features.10.body.5,ReLU6,features_10_body_4 Nx384x16x16,Nx384x16x16,0,,features_10_body_5
+mobilenetv2,64,66,features.10.body.6,Conv2d,features_10_body_5 Nx384x16x16,Nx64x16x16,24576,k=1 stride=1 pad=0 groups=1 bias=False,features_10_body_6
+mobilenetv2,64,67,features.10.body.7,BatchNorm2d,features_10_body_6 Nx64x16x16,Nx64x16x16,128,eps=1e-05 momentum=0.1 affine=True,features_10_body_7
+mobilenetv2,64,68,add_3,add,features_10_body_7 Nx64x16x16 | features_9_body_7 Nx64x16x16,Nx64x16x16,0,,add_3
+mobilenetv2,64,69,features.11.body.0,Conv2d,add_3 Nx64x16x16,Nx384x16x16,24576,k=1 stride=1 pad=0 groups=1 bias=False,features_11_body_0
+mobilenetv2,64,70,features.11.body.1,BatchNorm2d,features_11_body_0 Nx384x16x16,Nx384x16x16,768,eps=1e-05 momentum=0.1 affine=True,features_11_body_1
+mobilenetv2,64,71,features.11.body.2,ReLU6,features_11_body_1 Nx384x16x16,Nx384x16x16,0,,features_11_body_2
+mobilenetv2,64,72,features.11.body.3,Conv2d,features_11_body_2 Nx384x16x16,Nx384x16x16,3456,k=3 stride=1 pad=1 groups=384 bias=False,features_11_body_3
+mobilenetv2,64,73,features.11.body.4,BatchNorm2d,features_11_body_3 Nx384x16x16,Nx384x16x16,768,eps=1e-05 momentum=0.1 affine=True,features_11_body_4
+mobilenetv2,64,74,features.11.body.5,ReLU6,features_11_body_4 Nx384x16x16,Nx384x16x16,0,,features_11_body_5
+mobilenetv2,64,75,features.11.body.6,Conv2d,features_11_body_5 Nx384x16x16,Nx64x16x16,24576,k=1 stride=1 pad=0 groups=1 bias=False,features_11_body_6
+mobilenetv2,64,76,features.11.body.7,BatchNorm2d,features_11_body_6 Nx64x16x16,Nx64x16x16,128,eps=1e-05 momentum=0.1 affine=True,features_11_body_7
+mobilenetv2,64,77,add_4,add,features_11_body_7 Nx64x16x16 | add_3 Nx64x16x16,Nx64x16x16,0,,add_4
+mobilenetv2,64,78,features.12.body.0,Conv2d,add_4 Nx64x16x16,Nx384x16x16,24576,k=1 stride=1 pad=0 groups=1 bias=False,features_12_body_0
+mobilenetv2,64,79,features.12.body.1,BatchNorm2d,features_12_body_0 Nx384x16x16,Nx384x16x16,768,eps=1e-05 momentum=0.1 affine=True,features_12_body_1
+mobilenetv2,64,80,features.12.body.2,ReLU6,features_12_body_1 Nx384x16x16,Nx384x16x16,0,,features_12_body_2
+mobilenetv2,64,81,features.12.body.3,Conv2d,features_12_body_2 Nx384x16x16,Nx384x16x16,3456,k=3 stride=1 pad=1 groups=384 bias=False,features_12_body_3
+mobilenetv2,64,82,features.12.body.4,BatchNorm2d,features_12_body_3 Nx384x16x16,Nx384x16x16,768,eps=1e-05 momentum=0.1 affine=True,features_12_body_4
+mobilenetv2,64,83,features.12.body.5,ReLU6,features_12_body_4 Nx384x16x16,Nx384x16x16,0,,features_12_body_5
+mobilenetv2,64,84,features.12.body.6,Conv2d,features_12_body_5 Nx384x16x16,Nx64x16x16,24576,k=1 stride=1 pad=0 groups=1 bias=False,features_12_body_6
+mobilenetv2,64,85,features.12.body.7,BatchNorm2d,features_12_body_6 Nx64x16x16,Nx64x16x16,128,eps=1e-05 momentum=0.1 affine=True,features_12_body_7
+mobilenetv2,64,86,add_5,add,features_12_body_7 Nx64x16x16 | add_4 Nx64x16x16,Nx64x16x16,0,,add_5
+mobilenetv2,64,87,features.13.body.0,Conv2d,add_5 Nx64x16x16,Nx384x16x16,24576,k=1 stride=1 pad=0 groups=1 bias=False,features_13_body_0
+mobilenetv2,64,88,features.13.body.1,BatchNorm2d,features_13_body_0 Nx384x16x16,Nx384x16x16,768,eps=1e-05 momentum=0.1 affine=True,features_13_body_1
+mobilenetv2,64,89,features.13.body.2,ReLU6,features_13_body_1 Nx384x16x16,Nx384x16x16,0,,features_13_body_2
+mobilenetv2,64,90,features.13.body.3,Conv2d,features_13_body_2 Nx384x16x16,Nx384x16x16,3456,k=3 stride=1 pad=1 groups=384 bias=False,features_13_body_3
+mobilenetv2,64,91,features.13.body.4,BatchNorm2d,features_13_body_3 Nx384x16x16,Nx384x16x16,768,eps=1e-05 momentum=0.1 affine=True,features_13_body_4
+mobilenetv2,64,92,features.13.body.5,ReLU6,features_13_body_4 Nx384x16x16,Nx384x16x16,0,,features_13_body_5
+mobilenetv2,64,93,features.13.body.6,Conv2d,features_13_body_5 Nx384x16x16,Nx96x16x16,36864,k=1 stride=1 pad=0 groups=1 bias=False,features_13_body_6
+mobilenetv2,64,94,features.13.body.7,BatchNorm2d,features_13_body_6 Nx96x16x16,Nx96x16x16,192,eps=1e-05 momentum=0.1 affine=True,features_13_body_7
+mobilenetv2,64,95,features.14.body.0,Conv2d,features_13_body_7 Nx96x16x16,Nx576x16x16,55296,k=1 stride=1 pad=0 groups=1 bias=False,features_14_body_0
+mobilenetv2,64,96,features.14.body.1,BatchNorm2d,features_14_body_0 Nx576x16x16,Nx576x16x16,1152,eps=1e-05 momentum=0.1 affine=True,features_14_body_1
+mobilenetv2,64,97,features.14.body.2,ReLU6,features_14_body_1 Nx576x16x16,Nx576x16x16,0,,features_14_body_2
+mobilenetv2,64,98,features.14.body.3,Conv2d,features_14_body_2 Nx576x16x16,Nx576x16x16,5184,k=3 stride=1 pad=1 groups=576 bias=False,features_14_body_3
+mobilenetv2,64,99,features.14.body.4,BatchNorm2d,features_14_body_3 Nx576x16x16,Nx576x16x16,1152,eps=1e-05 momentum=0.1 affine=True,features_14_body_4
+mobilenetv2,64,100,features.14.body.5,ReLU6,features_14_body_4 Nx576x16x16,Nx576x16x16,0,,features_14_body_5
+mobilenetv2,64,101,features.14.body.6,Conv2d,features_14_body_5 Nx576x16x16,Nx96x16x16,55296,k=1 stride=1 pad=0 groups=1 bias=False,features_14_body_6
+mobilenetv2,64,102,features.14.body.7,BatchNorm2d,features_14_body_6 Nx96x16x16,Nx96x16x16,192,eps=1e-05 momentum=0.1 affine=True,features_14_body_7
+mobilenetv2,64,103,add_6,add,features_14_body_7 Nx96x16x16 | features_13_body_7 Nx96x16x16,Nx96x16x16,0,,add_6
+mobilenetv2,64,104,features.15.body.0,Conv2d,add_6 Nx96x16x16,Nx576x16x16,55296,k=1 stride=1 pad=0 groups=1 bias=False,features_15_body_0
+mobilenetv2,64,105,features.15.body.1,BatchNorm2d,features_15_body_0 Nx576x16x16,Nx576x16x16,1152,eps=1e-05 momentum=0.1 affine=True,features_15_body_1
+mobilenetv2,64,106,features.15.body.2,ReLU6,features_15_body_1 Nx576x16x16,Nx576x16x16,0,,features_15_body_2
+mobilenetv2,64,107,features.15.body.3,Conv2d,features_15_body_2 Nx576x16x16,Nx576x16x16,5184,k=3 stride=1 pad=1 groups=576 bias=False,features_15_body_3
+mobilenetv2,64,108,features.15.body.4,BatchNorm2d,features_15_body_3 Nx576x16x16,Nx576x16x16,1152,eps=1e-05 momentum=0.1 affine=True,features_15_body_4
+mobilenetv2,64,109,features.15.body.5,ReLU6,features_15_body_4 Nx576x16x16,Nx576x16x16,0,,features_15_body_5
+mobilenetv2,64,110,features.15.body.6,Conv2d,features_15_body_5 Nx576x16x16,Nx96x16x16,55296,k=1 stride=1 pad=0 groups=1 bias=False,features_15_body_6
+mobilenetv2,64,111,features.15.body.7,BatchNorm2d,features_15_body_6 Nx96x16x16,Nx96x16x16,192,eps=1e-05 momentum=0.1 affine=True,features_15_body_7
+mobilenetv2,64,112,add_7,add,features_15_body_7 Nx96x16x16 | add_6 Nx96x16x16,Nx96x16x16,0,,add_7
+mobilenetv2,64,113,features.16.body.0,Conv2d,add_7 Nx96x16x16,Nx576x16x16,55296,k=1 stride=1 pad=0 groups=1 bias=False,features_16_body_0
+mobilenetv2,64,114,features.16.body.1,BatchNorm2d,features_16_body_0 Nx576x16x16,Nx576x16x16,1152,eps=1e-05 momentum=0.1 affine=True,features_16_body_1
+mobilenetv2,64,115,features.16.body.2,ReLU6,features_16_body_1 Nx576x16x16,Nx576x16x16,0,,features_16_body_2
+mobilenetv2,64,116,features.16.body.3,Conv2d,features_16_body_2 Nx576x16x16,Nx576x8x8,5184,k=3 stride=2 pad=1 groups=576 bias=False,features_16_body_3
+mobilenetv2,64,117,features.16.body.4,BatchNorm2d,features_16_body_3 Nx576x8x8,Nx576x8x8,1152,eps=1e-05 momentum=0.1 affine=True,features_16_body_4
+mobilenetv2,64,118,features.16.body.5,ReLU6,features_16_body_4 Nx576x8x8,Nx576x8x8,0,,features_16_body_5
+mobilenetv2,64,119,features.16.body.6,Conv2d,features_16_body_5 Nx576x8x8,Nx160x8x8,92160,k=1 stride=1 pad=0 groups=1 bias=False,features_16_body_6
+mobilenetv2,64,120,features.16.body.7,BatchNorm2d,features_16_body_6 Nx160x8x8,Nx160x8x8,320,eps=1e-05 momentum=0.1 affine=True,features_16_body_7
+mobilenetv2,64,121,features.17.body.0,Conv2d,features_16_body_7 Nx160x8x8,Nx960x8x8,153600,k=1 stride=1 pad=0 groups=1 bias=False,features_17_body_0
+mobilenetv2,64,122,features.17.body.1,BatchNorm2d,features_17_body_0 Nx960x8x8,Nx960x8x8,1920,eps=1e-05 momentum=0.1 affine=True,features_17_body_1
+mobilenetv2,64,123,features.17.body.2,ReLU6,features_17_body_1 Nx960x8x8,Nx960x8x8,0,,features_17_body_2
+mobilenetv2,64,124,features.17.body.3,Conv2d,features_17_body_2 Nx960x8x8,Nx960x8x8,8640,k=3 stride=1 pad=1 groups=960 bias=False,features_17_body_3
+mobilenetv2,64,125,features.17.body.4,BatchNorm2d,features_17_body_3 Nx960x8x8,Nx960x8x8,1920,eps=1e-05 momentum=0.1 affine=True,features_17_body_4
+mobilenetv2,64,126,features.17.body.5,ReLU6,features_17_body_4 Nx960x8x8,Nx960x8x8,0,,features_17_body_5
+mobilenetv2,64,127,features.17.body.6,Conv2d,features_17_body_5 Nx960x8x8,Nx160x8x8,153600,k=1 stride=1 pad=0 groups=1 bias=False,features_17_body_6
+mobilenetv2,64,128,features.17.body.7,BatchNorm2d,features_17_body_6 Nx160x8x8,Nx160x8x8,320,eps=1e-05 momentum=0.1 affine=True,features_17_body_7
+mobilenetv2,64,129,add_8,add,features_17_body_7 Nx160x8x8 | features_16_body_7 Nx160x8x8,Nx160x8x8,0,,add_8
+mobilenetv2,64,130,features.18.body.0,Conv2d,add_8 Nx160x8x8,Nx960x8x8,153600,k=1 stride=1 pad=0 groups=1 bias=False,features_18_body_0
+mobilenetv2,64,131,features.18.body.1,BatchNorm2d,features_18_body_0 Nx960x8x8,Nx960x8x8,1920,eps=1e-05 momentum=0.1 affine=True,features_18_body_1
+mobilenetv2,64,132,features.18.body.2,ReLU6,features_18_body_1 Nx960x8x8,Nx960x8x8,0,,features_18_body_2
+mobilenetv2,64,133,features.18.body.3,Conv2d,features_18_body_2 Nx960x8x8,Nx960x8x8,8640,k=3 stride=1 pad=1 groups=960 bias=False,features_18_body_3
+mobilenetv2,64,134,features.18.body.4,BatchNorm2d,features_18_body_3 Nx960x8x8,Nx960x8x8,1920,eps=1e-05 momentum=0.1 affine=True,features_18_body_4
+mobilenetv2,64,135,features.18.body.5,ReLU6,features_18_body_4 Nx960x8x8,Nx960x8x8,0,,features_18_body_5
+mobilenetv2,64,136,features.18.body.6,Conv2d,features_18_body_5 Nx960x8x8,Nx160x8x8,153600,k=1 stride=1 pad=0 groups=1 bias=False,features_18_body_6
+mobilenetv2,64,137,features.18.body.7,BatchNorm2d,features_18_body_6 Nx160x8x8,Nx160x8x8,320,eps=1e-05 momentum=0.1 affine=True,features_18_body_7
+mobilenetv2,64,138,add_9,add,features_18_body_7 Nx160x8x8 | add_8 Nx160x8x8,Nx160x8x8,0,,add_9
+mobilenetv2,64,139,features.19.body.0,Conv2d,add_9 Nx160x8x8,Nx960x8x8,153600,k=1 stride=1 pad=0 groups=1 bias=False,features_19_body_0
+mobilenetv2,64,140,features.19.body.1,BatchNorm2d,features_19_body_0 Nx960x8x8,Nx960x8x8,1920,eps=1e-05 momentum=0.1 affine=True,features_19_body_1
+mobilenetv2,64,141,features.19.body.2,ReLU6,features_19_body_1 Nx960x8x8,Nx960x8x8,0,,features_19_body_2
+mobilenetv2,64,142,features.19.body.3,Conv2d,features_19_body_2 Nx960x8x8,Nx960x8x8,8640,k=3 stride=1 pad=1 groups=960 bias=False,features_19_body_3
+mobilenetv2,64,143,features.19.body.4,BatchNorm2d,features_19_body_3 Nx960x8x8,Nx960x8x8,1920,eps=1e-05 momentum=0.1 affine=True,features_19_body_4
+mobilenetv2,64,144,features.19.body.5,ReLU6,features_19_body_4 Nx960x8x8,Nx960x8x8,0,,features_19_body_5
+mobilenetv2,64,145,features.19.body.6,Conv2d,features_19_body_5 Nx960x8x8,Nx320x8x8,307200,k=1 stride=1 pad=0 groups=1 bias=False,features_19_body_6
+mobilenetv2,64,146,features.19.body.7,BatchNorm2d,features_19_body_6 Nx320x8x8,Nx320x8x8,640,eps=1e-05 momentum=0.1 affine=True,features_19_body_7
+mobilenetv2,64,147,features.20,Conv2d,features_19_body_7 Nx320x8x8,Nx1280x8x8,409600,k=1 stride=1 pad=0 groups=1 bias=False,features_20
+mobilenetv2,64,148,features.21,BatchNorm2d,features_20 Nx1280x8x8,Nx1280x8x8,2560,eps=1e-05 momentum=0.1 affine=True,features_21
+mobilenetv2,64,149,features.22,ReLU6,features_21 Nx1280x8x8,Nx1280x8x8,0,,features_22
+mobilenetv2,64,150,adaptive_avg_pool2d,adaptive_avg_pool2d,features_22 Nx1280x8x8,Nx1280x1x1,0,,adaptive_avg_pool2d
+mobilenetv2,64,151,flatten,flatten,adaptive_avg_pool2d Nx1280x1x1,Nx1280,0,,flatten
+mobilenetv2,64,152,fc,Linear,flatten Nx1280,Nx10,12810,in=1280 out=10 bias=True,fc
+mobilenetv2,64,153,output,output,fc Nx10,Nx10,0,,output

@@ -1,0 +1,22 @@
+InfiniTrain   /   T2-2-2   /   CIFAR-10          2026-12-22 15:10 UTC
+Sources  sha256   8c2b3771f7ceba815339b742c9b5c679
+cifar10  sha256   b03f3557daf8a9da8a8953d508c6a8b0
+index, name, driver_version, memory.total [MiB]
+0, NVIDIA GeForce RTX 5090, 580.76.05, 32607 MiB
+1, NVIDIA GeForce RTX 5090, 580.76.05, 32607 MiB
+------------------------------------------------------------------------
+PyTorch 2.12.1+cu130  | FP32 | threads 1 | cuda
+100% tests passed, 0 tests failed out of 26
+Total Test time (real) =  22.87 sec
+CTest skipped 0
+Alignment comparisons 11040 | outside tolerance 0
+DDP    same inputs | tensors 62 | max abs 0.0
+DDP    weighted [3, 2] | max abs 2.98023224e-08
+Ranks  [25000, 25000] | union 50000 | intersection 0
+Tail   [40, 40] | identical rank gradients True
+Checkpoint / exact state, losses and indices
+  resnet18      world=1    True   True   True
+  resnet18      world=2    True   True   True
+  mobilenetv2   world=1    True   True   True
+  mobilenetv2   world=2    True   True   True
+========= ERROR SUMMARY: 0 errors

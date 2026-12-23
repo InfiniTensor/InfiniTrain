@@ -1,0 +1,18 @@
+{
+  "binary_sha256": "2153235183a594af741f0c19f2924ee53207d9e78f6fd8b65291687b5aad771e",
+  "torch": "2.15.0",
+  "models": {
+    "resnet18": {
+      "state_tensors": 122,
+      "parameter_tensors": 62,
+      "parameters": 11173962,
+      "weight_sha256": "99919cdb3449be2152ad0faab277c86d26750c6c2eec553818e91aaf2d62475d"
+    },
+    "mobilenetv2": {
+      "state_tensors": 314,
+      "parameter_tensors": 158,
+      "parameters": 2236682,
+      "weight_sha256": "6b8689c5f6064e66504275e53d5dfe715bbbd40a6c4b52768964f86c374887ce"
+    }
+  }
+}

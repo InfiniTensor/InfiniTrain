@@ -617,7 +617,7 @@ void ParamAndGradBuffer::BuildBuckets(DataType param_dtype,
 
   // Param start must be multiple of 64
   auto PadParamStartIfNeeded = [&](size_t start) -> size_t {
-    if (ddp_config_.zero_stage >= 1) {
+    if (ddp_config_.zero_stage >= 1 || ddp_config_.align_grad_views) {
       // According to Megatron-LM, make sure each param starts at 128B aligned
       // address (by default align to 64 elements for precision >=16-bit）
       return PadTo(start, kParamStartAlignElements);

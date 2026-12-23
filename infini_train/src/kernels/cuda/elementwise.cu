@@ -147,6 +147,34 @@ __global__ void BinaryForwardKernelNoBroadcast(T *__restrict__ output, Func fn,
   }
 }
 
+// Vectorized fast path forward: no broadcast, contiguous (128-bit loads/stores)
+template <typename T, int VecSize, typename Func>
+__global__ void BinaryForwardKernelNoBroadcastVectorized(
+    T *__restrict__ output, Func fn, const T *__restrict__ a,
+    const T *__restrict__ b, size_t num_elements) {
+  using VecT = aligned_vector<T, VecSize>;
+  const size_t num_vecs = num_elements / VecSize;
+  const size_t grid_stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+  for (size_t vid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       vid < num_vecs; vid += grid_stride) {
+    const size_t base = vid * VecSize;
+    VecT a_vec = *reinterpret_cast<const VecT *>(&a[base]);
+    VecT b_vec = *reinterpret_cast<const VecT *>(&b[base]);
+    VecT out_vec;
+#pragma unroll
+    for (int i = 0; i < VecSize; ++i) {
+      out_vec.val[i] = fn(a_vec.val[i], b_vec.val[i]);
+    }
+    *reinterpret_cast<VecT *>(&output[base]) = out_vec;
+  }
+  const size_t tail_start = num_vecs * VecSize;
+  for (size_t idx = tail_start + static_cast<size_t>(blockIdx.x) * blockDim.x +
+                    threadIdx.x;
+       idx < num_elements; idx += grid_stride) {
+    output[idx] = fn(a[idx], b[idx]);
+  }
+}
+
 // Fast path backward: no broadcast, contiguous — skip CalcOffset entirely
 template <typename T, typename FuncA, typename FuncB>
 __global__ void BinaryBackwardKernelNoBroadcastFast(
@@ -289,11 +317,31 @@ void LaunchForward(Func func, const std::shared_ptr<Tensor> &output,
       const size_t num_elements = output->NumElements();
       const T *a_ptr = static_cast<const T *>(input_a->DataPtr());
       const T *b_ptr = static_cast<const T *>(input_b->DataPtr());
-      dim3 block_dims = ChooseBlockDims(num_elements);
-      dim3 grid_dims(std::min(CEIL_DIV(num_elements, block_dims.x),
-                              static_cast<size_t>(65535)));
-      BinaryForwardKernelNoBroadcast<<<grid_dims, block_dims, 0, cuda_stream>>>(
-          output_ptr, func, a_ptr, b_ptr, num_elements);
+      constexpr int VecSize = kVecSize<T>;
+      const bool can_vectorize =
+          (num_elements >= static_cast<size_t>(VecSize)) &&
+          (reinterpret_cast<uintptr_t>(output_ptr) % (sizeof(T) * VecSize) ==
+           0) &&
+          (reinterpret_cast<uintptr_t>(a_ptr) % (sizeof(T) * VecSize) == 0) &&
+          (reinterpret_cast<uintptr_t>(b_ptr) % (sizeof(T) * VecSize) == 0);
+      if (can_vectorize) {
+        const size_t num_vecs = num_elements / VecSize;
+        dim3 block_dims(
+            std::min(static_cast<size_t>(256),
+                     std::min(num_vecs, static_cast<size_t>(1024))));
+        dim3 grid_dims(std::min(CEIL_DIV(num_vecs, block_dims.x),
+                                static_cast<size_t>(65535)));
+        BinaryForwardKernelNoBroadcastVectorized<T, VecSize>
+            <<<grid_dims, block_dims, 0, cuda_stream>>>(output_ptr, func, a_ptr,
+                                                        b_ptr, num_elements);
+      } else {
+        dim3 block_dims = ChooseBlockDims(num_elements);
+        dim3 grid_dims(std::min(CEIL_DIV(num_elements, block_dims.x),
+                                static_cast<size_t>(65535)));
+        BinaryForwardKernelNoBroadcast<<<grid_dims, block_dims, 0,
+                                         cuda_stream>>>(output_ptr, func, a_ptr,
+                                                        b_ptr, num_elements);
+      }
     } else {
       // Broadcast path: pass strides/shapes by value via kernel parameter
       // memory. This avoids the per-call
@@ -991,6 +1039,9 @@ std::shared_ptr<Tensor> BinaryForward(const std::shared_ptr<Tensor> &a,
     DISPATCH_CASE(WRAP(LaunchForward<nv_bfloat16>(binary_fn, output, a_promoted,
                                                   b_promoted);),
                   DataType::kBFLOAT16)
+    DISPATCH_CASE(
+        WRAP(LaunchForward<half>(binary_fn, output, a_promoted, b_promoted);),
+        DataType::kFLOAT16)
     DISPATCH_CASE(WRAP(LaunchForward<int64_t>(binary_fn, output, a_promoted,
                                               b_promoted);),
                   DataType::kINT64)
@@ -1073,6 +1124,16 @@ std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> BinaryBackward(
                         grad_output_promoted, a_promoted, b_promoted);
                   }),
                   DataType::kBFLOAT16)
+    DISPATCH_CASE(WRAP({
+                    if (needs_broadcast) {
+                      grad_a->Fill(0.0f);
+                      grad_b->Fill(0.0f);
+                    }
+                    LaunchBackward<half>(fn_a, fn_b, grad_a, grad_b, a_dims,
+                                         b_dims, grad_output_promoted,
+                                         a_promoted, b_promoted);
+                  }),
+                  DataType::kFLOAT16)
       // FIXME(zbl): AtomicAdd does not support int64_t
       // DISPATCH_CASE(WRAP({
       //                   grad_a->Fill(0.0);
@@ -1383,19 +1444,68 @@ std::shared_ptr<Tensor> AndForward(const std::shared_ptr<Tensor> &a,
            , INFINI_ALL_NUMERIC_TYPES)
 }
 
+__global__ void CopyDualVec128Kernel(const uint4 *__restrict__ src,
+                                     uint4 *__restrict__ dst_a,
+                                     uint4 *__restrict__ dst_b, size_t n16) {
+  const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < n16) {
+    const uint4 v = src[i];
+    dst_a[i] = v;
+    dst_b[i] = v;
+  }
+}
+
 std::shared_ptr<Tensor> AddForward(const std::shared_ptr<Tensor> &a,
                                    const std::shared_ptr<Tensor> &b) {
+  std::shared_ptr<Tensor> out;
   DISPATCH(a->Dtype(),
-           return BinaryForward(
+           out = BinaryForward(
                a, b, [] __device__(auto x, auto y) { return Add(x, y); });
            , INFINI_ALL_FLOATING_TYPES)
+  if (a->is_nhwc() && b->is_nhwc()) {
+    out->set_nhwc(true);
+  }
+  return out;
 }
 
 std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> AddBackward(
     const std::shared_ptr<Tensor> &grad_output,
     const std::vector<int64_t> &a_dims, const std::vector<int64_t> &b_dims) {
+  if (ShapesEqual(a_dims, b_dims) && ShapesEqual(a_dims, grad_output->Dims())) {
+    const size_t nbytes = grad_output->SizeInBytes();
+    if (nbytes >= 16 && (nbytes & 15) == 0 &&
+        (reinterpret_cast<uintptr_t>(grad_output->DataPtr()) & 15) == 0) {
+      auto device = grad_output->GetDevice();
+      auto da = std::make_shared<Tensor>(a_dims, grad_output->Dtype(), device);
+      auto db = std::make_shared<Tensor>(b_dims, grad_output->Dtype(), device);
+      da->set_nhwc(grad_output->is_nhwc());
+      db->set_nhwc(grad_output->is_nhwc());
+      if ((reinterpret_cast<uintptr_t>(da->DataPtr()) & 15) == 0 &&
+          (reinterpret_cast<uintptr_t>(db->DataPtr()) & 15) == 0) {
+        const auto cuda_stream =
+            dynamic_cast<infini_train::core::cuda::CudaStream *>(
+                infini_train::core::GetDeviceGuardImpl(device.type())
+                    ->GetStream(device))
+                ->cuda_stream();
+        const size_t n16 = nbytes >> 4;
+        const int blocks = static_cast<int>((n16 + 255) / 256);
+        CopyDualVec128Kernel<<<blocks, 256, 0, cuda_stream>>>(
+            static_cast<const uint4 *>(grad_output->DataPtr()),
+            static_cast<uint4 *>(da->DataPtr()),
+            static_cast<uint4 *>(db->DataPtr()), n16);
+        return {da, db};
+      }
+    }
+  }
   auto fn = [] __device__(auto x, auto y) { return decltype(x){1}; };
-  return BinaryBackward(grad_output, nullptr, nullptr, a_dims, b_dims, fn, fn);
+  auto res =
+      BinaryBackward(grad_output, nullptr, nullptr, a_dims, b_dims, fn, fn);
+  if (grad_output->is_nhwc() && ShapesEqual(a_dims, grad_output->Dims()) &&
+      ShapesEqual(b_dims, grad_output->Dims())) {
+    res.first->set_nhwc(true);
+    res.second->set_nhwc(true);
+  }
+  return res;
 }
 
 std::shared_ptr<Tensor> AddScalarForward(const std::shared_ptr<Tensor> &a,
