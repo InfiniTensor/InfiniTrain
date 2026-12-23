@@ -18,7 +18,7 @@ constexpr int64_t kImageBytes = kChannels * kImageSide * kImageSide;
 constexpr int64_t kRecordBytes = 1 + kImageBytes;
 constexpr int64_t kCropPadding = 4;
 
-// Standard CIFAR-10 normalisation; mirrored by example/cifar10/alignment.py.
+// Per-channel CIFAR-10 statistics, in RGB order.
 constexpr float kMean[kChannels] = {0.4914f, 0.4822f, 0.4465f};
 constexpr float kStd[kChannels] = {0.2470f, 0.2435f, 0.2616f};
 

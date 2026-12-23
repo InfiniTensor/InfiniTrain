@@ -275,7 +275,11 @@ python3 scripts/precision_check/cifar10_model_parity.py \
   --output example/cifar10/weights/resnet18-cuda-b128
 ```
 
-The reference scripts use PyTorch 2.6, torchvision 0.21 and NumPy. The script exits with status 1 on a threshold violation after writing `metrics.json`. Optimizer metrics cover named parameters only. BatchNorm buffers have a separate comparison. For the original 16 cases, run each model on CPU and CUDA at (batch, side) = (1, 32), (8, 32), (128, 32), (8, 64), using (1, 64) for MobileNetV2 to keep the last training BatchNorm valid. Set both `--height` and `--width` to the side length and choose a separate output directory for each case.
+The reference scripts use PyTorch 2.6, torchvision 0.21 and NumPy. The script exits with status 1 on a threshold violation after writing `metrics.json`. Optimizer metrics cover named parameters only. BatchNorm buffers have a separate comparison. For the original 16 cases, run each model on CPU and CUDA at (batch, side) = (1, 32), (8, 32), (128, 32), (8, 64), using (1, 64) for MobileNetV2 to keep the last training BatchNorm valid. The default side length is 64 for single-sample MobileNetV2 and 32 otherwise. For CIFAR-10 training at 32×32, MobileNetV2 needs at least two samples per rank, including the last batch. Evaluation with saved running statistics allows a single sample.
+
+Use a separate output directory under `example/cifar10/weights/` for each case. Weights, gradients, running statistics and updated parameters use `.bin`. Training checkpoints use `.ckpt`. The DDP verifier uses temporary directories under the same weights directory for gradient checks and writes its summary and training checkpoints to `--output-dir`.
+
+CPU comparisons disable PyTorch NNPACK for the duration of the reference run and record this setting in `metrics.json`. To reproduce the default-backend diagnostic on Apple M3, use `--model mobilenetv2 --device cpu --batch-size 128 --seed 1 --allow-nnpack --dump-features`. With PyTorch 2.6.0 this configuration exceeds the CPU gradient tolerance (relative L2 1.03223e-4 vs 1e-4). The same case with NNPACK disabled gives 2.30e-6.
 
 ResNet-18 uses the shared residual initialization setting and torchvision weights by default. Add `--nonzero-residual` for the earlier ResNet-18 initialization or `--init training` for fan-in uniform convolution weights.
 

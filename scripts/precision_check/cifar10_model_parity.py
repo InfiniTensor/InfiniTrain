@@ -4,6 +4,7 @@
 import argparse
 import json
 import math
+import platform
 import struct
 import subprocess
 from pathlib import Path
@@ -228,6 +229,16 @@ def diagnose_relu6(model, images, labels, output, infini_gradients):
 
 
 def run(args):
+    # NNPACK can select a different convolution algorithm on ARM. Keep the
+    # reference in FP32 and isolate the backend setting to this comparison.
+    if args.device == "cpu" and not args.allow_nnpack:
+        with torch.backends.nnpack.flags(enabled=False):
+            compare_model(args)
+    else:
+        compare_model(args)
+
+
+def compare_model(args):
     torch.set_num_threads(args.threads)
     torch.manual_seed(args.seed)
     if args.device == "cuda":
@@ -362,9 +373,9 @@ def run(args):
         infini_dir / "logits_gradient.bin", dtype="<f4"
     )
     infini_losses = np.fromfile(infini_dir / "losses.bin", dtype="<f4")
-    infini_gradients = read_state_dict(infini_dir / "gradients.ckpt")
-    infini_running = read_state_dict(infini_dir / "running_stats.ckpt")
-    state = read_state_dict(infini_dir / "parameters_after_step.ckpt")
+    infini_gradients = read_state_dict(infini_dir / "gradients.bin")
+    infini_running = read_state_dict(infini_dir / "running_stats.bin")
+    state = read_state_dict(infini_dir / "parameters_after_step.bin")
     infini_parameters = {k: v for k, v in state.items() if k not in running_stats}
 
     failures = []
@@ -378,6 +389,9 @@ def run(args):
         "nonzero_residual": args.nonzero_residual,
         "seed": args.seed,
         "device": args.device,
+        "architecture": platform.machine(),
+        "nnpack_disabled_for_comparison": args.device == "cpu"
+        and not args.allow_nnpack,
         "batch_size": args.batch_size,
         "resolution": [args.height, args.width],
         "torch": torch.__version__,
@@ -504,14 +518,35 @@ def main():
         help="Reproduce the original ResNet-18 comparison without zeroing bn2.weight",
     )
     parser.add_argument("--batch-size", type=int, default=1)
-    parser.add_argument("--height", type=int, default=32)
-    parser.add_argument("--width", type=int, default=32)
+    parser.add_argument("--height", type=int)
+    parser.add_argument("--width", type=int)
     parser.add_argument("--steps", type=int, default=3)
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--dump-features", action="store_true")
     parser.add_argument("--dump-gradients", action="store_true")
-    run(parser.parse_args())
+    parser.add_argument(
+        "--allow-nnpack",
+        action="store_true",
+        help="Keep PyTorch's default CPU backend selection for diagnostics",
+    )
+    args = parser.parse_args()
+    single_mobile = args.model == "mobilenetv2" and args.batch_size == 1
+    default_side = 64 if single_mobile else 32
+    if args.height is None:
+        args.height = default_side
+    if args.width is None:
+        args.width = default_side
+    if min(args.batch_size, args.height, args.width, args.threads, args.steps) < 1:
+        parser.error(
+            "Batch size, image dimensions, thread count and steps must be positive"
+        )
+    if single_mobile and max(args.height, args.width) <= 32:
+        parser.error(
+            "MobileNetV2 training BatchNorm needs more than one value per channel. "
+            "Use --height 64 --width 64 or --batch-size 8."
+        )
+    run(args)
 
 
 if __name__ == "__main__":

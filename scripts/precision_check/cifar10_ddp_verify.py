@@ -8,11 +8,13 @@ import re
 import shutil
 import subprocess
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
 import torch
 
 from cifar10_model_parity import (
+    MODEL_CONFIG_PATH,
     comparison,
     flatten_state,
     make_model,
@@ -210,8 +212,8 @@ def verify_gradient_sync(build_dir, out_dir, model_name, batch_size, nproc, seed
         rdzv_id=f"grad_shard_{model_name}",
     )
 
-    g_a = read_state_dict(single_a_dir / "gradients.ckpt")
-    g_b = read_state_dict(single_b_dir / "gradients.ckpt")
+    g_a = read_state_dict(single_a_dir / "gradients.bin")
+    g_b = read_state_dict(single_b_dir / "gradients.bin")
     g_avg = {
         k: ((g_a[k].astype(np.float64) + g_b[k].astype(np.float64)) * 0.5).astype(
             np.float32
@@ -219,14 +221,14 @@ def verify_gradient_sync(build_dir, out_dir, model_name, batch_size, nproc, seed
         for k in g_a
     }
 
-    g_same_r0 = read_state_dict(ddp_same_dir / "rank_0" / "gradients.ckpt")
-    g_same_r1 = read_state_dict(ddp_same_dir / "rank_1" / "gradients.ckpt")
-    p_same_r0 = read_state_dict(ddp_same_dir / "rank_0" / "parameters_after_step.ckpt")
-    p_same_r1 = read_state_dict(ddp_same_dir / "rank_1" / "parameters_after_step.ckpt")
-    p_single_a = read_state_dict(single_a_dir / "parameters_after_step.ckpt")
+    g_same_r0 = read_state_dict(ddp_same_dir / "rank_0" / "gradients.bin")
+    g_same_r1 = read_state_dict(ddp_same_dir / "rank_1" / "gradients.bin")
+    p_same_r0 = read_state_dict(ddp_same_dir / "rank_0" / "parameters_after_step.bin")
+    p_same_r1 = read_state_dict(ddp_same_dir / "rank_1" / "parameters_after_step.bin")
+    p_single_a = read_state_dict(single_a_dir / "parameters_after_step.bin")
 
-    g_shard_r0 = read_state_dict(ddp_shard_dir / "rank_0" / "gradients.ckpt")
-    g_shard_r1 = read_state_dict(ddp_shard_dir / "rank_1" / "gradients.ckpt")
+    g_shard_r0 = read_state_dict(ddp_shard_dir / "rank_0" / "gradients.bin")
+    g_shard_r1 = read_state_dict(ddp_shard_dir / "rank_1" / "gradients.bin")
 
     same_vs_single = compare_state_dicts(g_same_r0, g_a)
     same_r0_vs_r1 = compare_state_dicts(g_same_r0, g_same_r1)
@@ -479,6 +481,10 @@ def main():
         "--ckpt-dtype", choices=["fp32", "bf16", "fp16"], default="fp32"
     )
     args = parser.parse_args()
+    if args.grad_bs < 2:
+        parser.error(
+            "MobileNetV2 at 32x32 requires --grad-bs >= 2 for training BatchNorm"
+        )
 
     build_dir = Path(args.build_dir).resolve()
     dataset_dir = Path(args.dataset).resolve()
@@ -486,10 +492,13 @@ def main():
     out_dir.mkdir(parents=True, exist_ok=True)
 
     summary = {"gradient_sync": {}, "sharding_and_checkpoint": {}}
-    for model_name in ("resnet18", "mobilenetv2"):
-        summary["gradient_sync"][model_name] = verify_gradient_sync(
-            build_dir, out_dir, model_name, args.grad_bs, args.nproc
-        )
+    weights = MODEL_CONFIG_PATH.parent / "weights"
+    weights.mkdir(exist_ok=True)
+    with TemporaryDirectory(dir=weights, prefix="ddp-") as scratch:
+        for model_name in ("resnet18", "mobilenetv2"):
+            summary["gradient_sync"][model_name] = verify_gradient_sync(
+                build_dir, Path(scratch), model_name, args.grad_bs, args.nproc
+            )
     summary["sharding_and_checkpoint"]["resnet18"] = verify_sharding_and_checkpoint(
         build_dir,
         dataset_dir,

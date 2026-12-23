@@ -106,6 +106,11 @@ int main(int argc, char **argv) {
   CHECK_GT(FLAGS_height, 0);
   CHECK_GT(FLAGS_width, 0);
   CHECK_GT(FLAGS_num_steps, 0);
+  if (FLAGS_model == "mobilenetv2" && FLAGS_batch_size == 1) {
+    CHECK(FLAGS_height > 32 || FLAGS_width > 32)
+        << "MobileNetV2 training BatchNorm requires more than one value per "
+           "channel. Use 64x64 inputs or a larger batch.";
+  }
 
   CHECK(FLAGS_device == "cpu" || FLAGS_device == "cuda");
   nn::parallel::global::InitAllEnv(1, nn::parallel::ModelParallelConfig{});
@@ -273,7 +278,7 @@ int main(int argc, char **argv) {
           running_stats.emplace(name, value);
         }
       }
-      SaveStateDict(output_dir / "running_stats.ckpt", running_stats);
+      SaveStateDict(output_dir / "running_stats.bin", running_stats);
       const auto logits_function = logits->grad_fn();
       CHECK(logits_function);
       logits_gradient_hook = logits_function->RegisterBackwardPreHook(
@@ -302,12 +307,12 @@ int main(int argc, char **argv) {
         CHECK(gradient) << "Missing gradient for parameter " << name;
         gradients.emplace("grad/" + name, gradient);
       }
-      SaveStateDict(output_dir / "gradients.ckpt", gradients);
+      SaveStateDict(output_dir / "gradients.bin", gradients);
     }
     optimizer.Step();
     if (step == 0) {
       parameters_after_step = base_model->StateDict();
-      SaveStateDict(output_dir / "parameters_after_step.ckpt",
+      SaveStateDict(output_dir / "parameters_after_step.bin",
                     parameters_after_step);
     }
   }

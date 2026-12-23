@@ -18,8 +18,6 @@
 // Samples are normalised with the standard CIFAR-10 channel mean/std:
 //   mean = (0.4914, 0.4822, 0.4465)
 //   std  = (0.2470, 0.2435, 0.2616)
-// The reference training recipe (and example/cifar10/alignment.py) must use the
-// same constants.
 class CIFAR10Dataset : public infini_train::Dataset {
  public:
   struct Options {
