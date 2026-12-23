@@ -22,6 +22,7 @@
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/layout_dispatch.h"
 #include "infini_train/include/nn/functional.h"
 #include "infini_train/include/nn/modules/transformer/utils.h"
 #include "infini_train/include/nn/parallel/global.h"
@@ -55,9 +56,9 @@ std::shared_ptr<Tensor> SliceCPRank(const std::shared_ptr<Tensor> &input,
     return first;
   }
   const int last = chunks - rank - 1;
-  return nn::function::Concat(
-      {first, input->Slice(dim, last * chunk_size, (last + 1) * chunk_size)},
-      dim);
+  // Concat requires dense inputs even when a sequence slice is a view.
+  auto second = input->Slice(dim, last * chunk_size, (last + 1) * chunk_size);
+  return nn::function::Concat({first->Contiguous(), second->Contiguous()}, dim);
 }
 
 // Rank-major pairs [0, 2C-1, 1, 2C-2, ...] <-> sequence order [0, 1, ...].
@@ -90,6 +91,7 @@ std::shared_ptr<Tensor> ReorderCPSequence(const std::shared_ptr<Tensor> &input,
                                     (2 * cp_size - rank) * chunk_size));
     }
   }
+  for (auto &chunk : chunks) chunk = chunk->Contiguous();
   return nn::function::Concat(chunks, dim);
 }
 
@@ -114,7 +116,7 @@ std::shared_ptr<Tensor> GatherAlongFirstDim(
   output_shape[0] *= cp_size;
   auto output = std::make_shared<Tensor>(output_shape, tensor->Dtype(),
                                          tensor->GetDevice());
-  cp_group->AllGather(output, tensor, false);
+  cp_group->AllGather(output, tensor->Contiguous(), false);
   return output;
 }
 
@@ -133,7 +135,8 @@ std::shared_ptr<Tensor> ReduceScatterAlongFirstDim(
   output_shape[0] /= cp_size;
   auto output = std::make_shared<Tensor>(output_shape, tensor->Dtype(),
                                          tensor->GetDevice());
-  cp_group->ReduceScatter(output, tensor, comm::ReduceOpType::kSum, false);
+  cp_group->ReduceScatter(output, tensor->Contiguous(),
+                          comm::ReduceOpType::kSum, false);
   return output;
 }
 
@@ -310,7 +313,11 @@ std::shared_ptr<Tensor> SumRepeatedKVHeads(const std::shared_ptr<Tensor> &x,
   const auto &shape = x->Dims();
   const int64_t B = shape[0], H = shape[1], T = shape[2], D = shape[3];
   CHECK_EQ(H % n_rep, 0);
-  return x->View({B, H / n_rep, n_rep, T, D})->Sum(2);
+  auto grouped = x->View({B, H / n_rep, n_rep, T, D});
+  // Shared Sum reduces the last axis. Keep the original order of the heads.
+  if (CurrentLayoutOptions().shared_views)
+    return grouped->Permute({0, 1, 3, 4, 2})->Sum(-1);
+  return grouped->Sum(2);
 }
 
 // Autograd Function Definitions
@@ -318,7 +325,8 @@ class GatherFromCPRegion : public autograd::Function {
  public:
   static constexpr char kType[] = "GatherFromCPRegionFunction";
 
-  explicit GatherFromCPRegion() : autograd::Function(kType) {}
+  explicit GatherFromCPRegion()
+      : autograd::Function(kType, StrideSupport::kSharedBackward) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override {
@@ -351,7 +359,8 @@ class AllToAllSeqToHeadCPRegion : public autograd::Function {
   static constexpr char kType[] = "AllToAllSeqToHeadCPRegionFunction";
 
   explicit AllToAllSeqToHeadCPRegion(const ProcessGroup *cp_group)
-      : autograd::Function(kType), cp_group_(cp_group) {}
+      : autograd::Function(kType, StrideSupport::kSharedBackward),
+        cp_group_(cp_group) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override {
@@ -360,7 +369,7 @@ class AllToAllSeqToHeadCPRegion : public autograd::Function {
 
   std::vector<std::shared_ptr<Tensor>> Backward(
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override {
-    return {AllToAllHeadToSeq(grad_outputs[0], cp_group_)};
+    return {AllToAllHeadToSeq(grad_outputs[0]->Contiguous(), cp_group_)};
   }
 
  private:
@@ -372,7 +381,8 @@ class AllToAllHeadToSeqCPRegion : public autograd::Function {
   static constexpr char kType[] = "AllToAllHeadToSeqCPRegionFunction";
 
   explicit AllToAllHeadToSeqCPRegion(const ProcessGroup *cp_group)
-      : autograd::Function(kType), cp_group_(cp_group) {}
+      : autograd::Function(kType, StrideSupport::kSharedBackward),
+        cp_group_(cp_group) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override {
@@ -381,7 +391,7 @@ class AllToAllHeadToSeqCPRegion : public autograd::Function {
 
   std::vector<std::shared_ptr<Tensor>> Backward(
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override {
-    return {AllToAllSeqToHead(grad_outputs[0], cp_group_)};
+    return {AllToAllSeqToHead(grad_outputs[0]->Contiguous(), cp_group_)};
   }
 
  private:
@@ -393,7 +403,8 @@ class AttnWithCPAndKVP2P : public autograd::Function {
   static constexpr char kType[] = "AttnWithCPAndKVP2PFunction";
 
   explicit AttnWithCPAndKVP2P(const ProcessGroup *cp_group)
-      : autograd::Function(kType), cp_group_(cp_group) {}
+      : autograd::Function(kType, StrideSupport::kSharedBackward),
+        cp_group_(cp_group) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override {
@@ -559,7 +570,7 @@ class AttnWithCPAndKVP2P : public autograd::Function {
         if (kv_length < local_t) {
           invalid_mask = invalid_mask->Slice(-1, 0, kv_length);
         }
-        scores = scores->MaskedFill(invalid_mask,
+        scores = scores->MaskedFill(invalid_mask->Contiguous(),
                                     std::numeric_limits<float>::lowest());
 
         // Match Softmax's FP32 statistics. Casting only inside Exp would
@@ -682,7 +693,7 @@ class AttnWithCPAndKVP2P : public autograd::Function {
     // softmax_sum: (B, H_q, T_l, 1)
     const auto &softmax_sum = saved_tensors[6];
     // grad_output: (B, H_q, T_l, D)
-    auto grad_output = grad_outputs[0];
+    auto grad_output = grad_outputs[0]->Contiguous();
 
     // NOTE(zbl): Backward recomputes per-chunk scores/probs instead of saving
     //            the full attn matrix. Saving probs would require activation
@@ -837,7 +848,7 @@ class AttnWithCPAndKVP2P : public autograd::Function {
         if (kv_length < local_t) {
           invalid_mask = invalid_mask->Slice(-1, 0, kv_length);
         }
-        scores = scores->MaskedFill(invalid_mask,
+        scores = scores->MaskedFill(invalid_mask->Contiguous(),
                                     std::numeric_limits<float>::lowest());
 
         // probs: (B, H_q, T_q, T_k)
@@ -895,7 +906,8 @@ class AttnWithCPAndKVP2P : public autograd::Function {
                 {device, "MatmulBackwardOther"}, query, grad_scores_scaled,
                 k_for_attn->Transpose(-2, -1)->Dims());
         // grad_k_repeated: (B, H_q, T_k, D)
-        auto grad_k_repeated = grad_k_transposed->Transpose(-2, -1);
+        auto grad_k_repeated =
+            grad_k_transposed->Transpose(-2, -1)->Contiguous();
 
         // Sum repeated GQA heads, then restore the owner's full KV layout.
         local_grad_k = SumRepeatedKVHeads(grad_k_repeated, n_rep);

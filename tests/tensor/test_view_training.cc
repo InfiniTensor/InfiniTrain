@@ -4,6 +4,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -247,13 +248,75 @@ TEST_P(ViewTrainingTest, Minimal) { Train(false); }
 
 TEST_P(ViewTrainingTest, ForcedLegacyMulPreservesAliases) { Train(true); }
 
-TEST_P(ViewTrainingTest, DefaultTransformsStillCopy) {
+TEST_P(ViewTrainingTest, SharedViewsAreTheThreadDefault) {
+  EXPECT_TRUE(LayoutOptions{}.shared_views);
+  EXPECT_TRUE(CurrentLayoutOptions().shared_views);
+  {
+    LayoutGuard legacy({.shared_views = false});
+    EXPECT_FALSE(CurrentLayoutOptions().shared_views);
+    bool child_shared = false;
+    std::thread child(
+        [&] { child_shared = CurrentLayoutOptions().shared_views; });
+    child.join();
+    EXPECT_TRUE(child_shared);
+    EXPECT_FALSE(CurrentLayoutOptions().shared_views);
+  }
+  EXPECT_TRUE(CurrentLayoutOptions().shared_views);
+
   auto p = Parameter();
+  const auto before = CurrentLayoutCounts();
   auto u = p->Slice(0, 1, 3);
   auto v = u->Transpose(0, 1);
-  EXPECT_FALSE(u->SharesStorageWith(*p));
-  EXPECT_FALSE(v->SharesStorageWith(*u));
-  ExpectDense(v, {3, 6, 4, 7, 5, 8});
+  EXPECT_TRUE(u->SharesStorageWith(*p));
+  EXPECT_TRUE(v->SharesStorageWith(*p));
+  EXPECT_EQ(CurrentLayoutCounts().copies, before.copies);
+  ExpectDense(v->Contiguous(), {3, 6, 4, 7, 5, 8});
+  v->Backward(Make({1, 2, 3, 4, 5, 6}, {3, 2}));
+  ExpectDense(p->grad(), {0, 0, 0, 1, 3, 5, 2, 4, 6, 0, 0, 0});
+}
+
+TEST_P(ViewTrainingTest, ExplicitOptOutKeepsTransformCopies) {
+  auto p = Parameter();
+  Ptr v;
+  {
+    LayoutGuard legacy({.shared_views = false});
+    auto u = p->Slice(0, 1, 3);
+    v = u->Transpose(0, 1);
+    EXPECT_FALSE(u->SharesStorageWith(*p));
+    EXPECT_FALSE(v->SharesStorageWith(*u));
+    ExpectDense(v, {3, 6, 4, 7, 5, 8});
+  }
+  // Backward must use the policy captured during forward.
+  EXPECT_TRUE(CurrentLayoutOptions().shared_views);
+  v->Backward(Make({1, 2, 3, 4, 5, 6}, {3, 2}));
+  ExpectDense(p->grad(), {0, 0, 0, 1, 3, 5, 2, 4, 6, 0, 0, 0});
+  EXPECT_TRUE(CurrentLayoutOptions().shared_views);
+}
+
+TEST_P(ViewTrainingTest, RepeatBackwardAcceptsInverseTranspose) {
+  auto p = Make({1, 2, 3, 4}, {2, 2})->RequiresGrad();
+  auto repeated = p->RepeatInterleave(2, 1);
+  auto v = repeated->Transpose(0, 1);
+  EXPECT_TRUE(v->SharesStorageWith(*repeated));
+  v->Backward(Make({1, 2, 3, 4, 5, 6, 7, 8}, {4, 2}));
+  ExpectDense(p->grad(), {4, 12, 6, 14});
+}
+
+TEST_P(ViewTrainingTest, DefaultCheckpointRespectsViewPolicy) {
+  for (bool shared : {false, true}) {
+    LayoutGuard policy({.shared_views = shared});
+    auto p = Make({1, 2, 3}, {3})->RequiresGrad();
+    auto y = utils::checkpoint::Checkpoint(
+                 [](const std::vector<Ptr> &in) {
+                   return std::vector<Ptr>{in[0]->Mul(in[0])};
+                 },
+                 {p})
+                 .at(0);
+    ASSERT_TRUE(y->grad_fn());
+    EXPECT_EQ(y->grad_fn()->type() == "Checkpoint", shared);
+    y->Backward(Make({1, 2, 3}, {3}));
+    ExpectDense(p->grad(), {2, 8, 18});
+  }
 }
 
 TEST_P(ViewTrainingTest, RejectUnknownReadAndActiveWrites) {
@@ -352,6 +415,7 @@ TEST_P(ViewTrainingTest, ProtectActiveAliasesAndPolicy) {
     EXPECT_EQ(p->StorageVersion(), 0);
     EXPECT_THROW(u->Sum(0), std::invalid_argument);
   }
+  LayoutGuard legacy({.shared_views = false});
   EXPECT_THROW(u->Transpose(0, 1), std::logic_error);
 }
 
@@ -477,6 +541,7 @@ TEST_P(ViewTrainingTest, PreflightSavedValuesBeforePublishingOtherBranch) {
 }
 
 TEST_P(ViewTrainingTest, LeafCannotMixLiveGraphPolicies) {
+  LayoutGuard legacy({.shared_views = false});
   auto p = Make({0, 1, 2, 3}, {4})->RequiresGrad();
   Ptr trial;
   {
@@ -518,7 +583,7 @@ TEST_P(ViewTrainingTest, RejectBeforeLegacyTransformDispatch) {
     EXPECT_THROW(p->Add(Make({1, 2}, {2})), std::logic_error);
   }
   auto log = std::make_shared<Feedback>(4);
-  LayoutGuard guard({true, false, log});
+  LayoutGuard guard({true, false, log, false});
   EXPECT_THROW(v->Transpose(0, 1), std::logic_error);
   EXPECT_THROW(v->Slice(0, 0, 2), std::logic_error);
   ASSERT_EQ(log->records.size(), 2);

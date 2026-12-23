@@ -47,6 +47,8 @@
 #include "infini_train/include/utils/precision_checker.h"
 
 #if defined(USE_CUDA) && defined(USE_NCCL)
+#include <string>
+
 #include "infini_train/include/nn/parallel/process_group.h"
 #include "infini_train/include/nn/parallel/reduce_op_type.h"
 #endif
@@ -213,7 +215,8 @@ TEST_P(AutogradForwardTest, SavedOutputIsPackedWithoutAutogradMeta) {
   ASSERT_EQ(outputs.size(), 1);
   ASSERT_NE(fn->GetSavedTensor(), nullptr);
   EXPECT_NE(fn->GetSavedTensor().get(), outputs[0].get());
-  EXPECT_EQ(fn->GetSavedTensor()->DataPtr(), outputs[0]->DataPtr());
+  EXPECT_EQ(std::as_const(*fn->GetSavedTensor()).DataPtr(),
+            std::as_const(*outputs[0]).DataPtr());
   EXPECT_FALSE(fn->GetSavedTensor()->requires_grad());
   EXPECT_EQ(fn->GetSavedTensor()->grad_fn(), nullptr);
 }
@@ -253,6 +256,7 @@ TEST_P(AutogradForwardTest, MarkNonDifferentiableOutput) {
 }
 
 TEST_P(AutogradForwardTest, FunctionCtxSavedTensorHooksPackAndUnpack) {
+  LayoutGuard legacy({.shared_views = false});
   auto input = std::make_shared<Tensor>(std::vector<int64_t>{2, 2},
                                         DataType::kFLOAT32, GetDevice(), true);
   input->Fill(1.0f);

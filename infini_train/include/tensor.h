@@ -241,7 +241,8 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   std::shared_ptr<Tensor> ExpandAsRepeat(int64_t dim, int64_t repeats);
   std::shared_ptr<Tensor> Gather(int dim, const std::shared_ptr<Tensor> &index);
 
-  // Enable LayoutOptions::shared_views before building a view graph.
+  // Transforms share storage by default. Set LayoutOptions::shared_views
+  // to false before building a graph to use legacy transforms.
   // Legacy graphs retain copying Slice/Transpose. Narrow and Permute
   // require shared views. Slice uses strict half-open bounds and step > 0.
   std::shared_ptr<Tensor> Transpose(int64_t dim0, int64_t dim1);

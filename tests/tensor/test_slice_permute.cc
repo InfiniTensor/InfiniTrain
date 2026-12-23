@@ -248,6 +248,7 @@ TEST_P(SlicePermuteTest, RejectInvalidAxesIntervalsAndOverflowBeforeWriting) {
 }
 
 TEST_P(SlicePermuteTest, LegacyValidatesBeforeDispatchAndKeepsCopies) {
+  LayoutGuard legacy({.shared_views = false});
   auto base = Make({0, 1, 2, 3, 4, 5}, {2, 3})->RequiresGrad();
   EXPECT_THROW(base->Narrow(1, 0, 1), std::logic_error);
   EXPECT_THROW(base->Permute({1, 0}), std::logic_error);
@@ -290,6 +291,7 @@ TEST_P(SlicePermuteTest,
 }
 
 TEST_P(SlicePermuteTest, RejectUnsupportedLayoutsBeforeKernelDispatch) {
+  LayoutGuard legacy({.shared_views = false});
   auto wide =
       std::make_shared<Tensor>(Shape(9, 1), DataType::kFLOAT32, GetDevice());
   auto half =

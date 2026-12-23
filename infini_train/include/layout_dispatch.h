@@ -73,9 +73,9 @@ struct LayoutOptions {
   bool enabled = true;
   bool force_legacy = false;
   std::shared_ptr<Feedback> feedback;
-  // Opt in before graph construction. This policy is independent of tracing
-  // and force_legacy, which only selects equivalent consumer kernels.
-  bool shared_views = false;
+  // Set to false before graph construction to use copying transforms.
+  // Tracing and force_legacy do not change this policy.
+  bool shared_views = true;
 };
 
 const LayoutOptions &CurrentLayoutOptions();

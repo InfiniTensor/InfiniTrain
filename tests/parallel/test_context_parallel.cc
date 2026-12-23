@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <initializer_list>
 #include <limits>
 #include <thread>
 
@@ -25,8 +26,11 @@
 #include "infini_train/include/autocast.h"
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/nn/functional.h"
+#include "infini_train/include/nn/parallel/model_parallel_config.h"
 #include "infini_train/include/nn/parallel/process_group.h"
 #include "infini_train/include/nn/parallel/utils.h"
+
+#include <driver_types.h>
 #endif
 
 namespace infini_train::test {
@@ -197,7 +201,8 @@ AttentionReference DenseReference(const std::vector<float> &q,
 }
 
 void CheckAttentionAgainstDoubleReference(bool bf16, bool mixed_inputs = false,
-                                          bool single_key = false) {
+                                          bool single_key = false,
+                                          bool transposed = false) {
   const int world = global::GetWorldSize();
   const int cp_size = global::GetContextParallelSize();
   int gpu_count = 0;
@@ -312,6 +317,17 @@ void CheckAttentionAgainstDoubleReference(bool bf16, bool mixed_inputs = false,
                     ->Matmul(identity)
                     ->View(v_local->Dims());
           }
+          // Model the transposed projections and output gradient used by
+          // causal self-attention without changing the reference values.
+          auto as_transposed = [](const std::shared_ptr<Tensor> &t) {
+            return t->Transpose(1, 2)->Contiguous()->Transpose(1, 2);
+          };
+          if (transposed) {
+            query = as_transposed(query);
+            key = as_transposed(key);
+            value = as_transposed(value);
+            EXPECT_FALSE(query->IsContiguous());
+          }
           auto output = parallel::AttnForwardFuncWithCP(
               query, key, value,
               parallel::SliceAlongCPRegionFunc(full_mask, 2));
@@ -321,7 +337,14 @@ void CheckAttentionAgainstDoubleReference(bool bf16, bool mixed_inputs = false,
           auto zero = std::make_shared<Tensor>(std::vector<int64_t>{1},
                                                DataType::kFLOAT32, device);
           zero->Fill(0.0f);
-          (output + zero)->Backward(make_tensor(dout, heads, false, true));
+          auto upstream = make_tensor(dout, heads, false, true);
+          if (transposed) {
+            auto seed = as_transposed(upstream);
+            EXPECT_FALSE(seed->IsContiguous());
+            output->Backward(seed);
+          } else {
+            (output + zero)->Backward(upstream);
+          }
           const auto positions = LocalPositions(parallel::cp_rank, sequence);
           auto compare = [&](const char *name,
                              const std::shared_ptr<Tensor> &actual,
@@ -474,6 +497,10 @@ TEST(ContextParallelAttentionTest, ForwardBackwardMatchesDoubleReference) {
 TEST(ContextParallelAttentionTest,
      Bfloat16ForwardBackwardMatchesDoubleReference) {
   CheckAttentionAgainstDoubleReference(true);
+}
+
+TEST(ContextParallelAttentionTest, TransposedInputsAndSeedMatchReference) {
+  CheckAttentionAgainstDoubleReference(false, false, false, true);
 }
 
 TEST(ContextParallelAttentionTest, MixedPrecisionMatchesSingleDeviceAttention) {

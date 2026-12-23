@@ -148,8 +148,8 @@ void RepeatInterleave::SetupContext(
 
 std::vector<std::shared_ptr<Tensor>> RepeatInterleave::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
-  const auto &grad_output = grad_outputs[0];
-
+  // A shared transpose can return a strided seed to this dense kernel.
+  auto grad_output = grad_outputs[0]->Contiguous();
   auto device = grad_output->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
       {device, "RepeatInterleaveBackward"}, grad_output, input_dims_, dim_)};

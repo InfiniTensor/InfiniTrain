@@ -102,7 +102,9 @@ class RepeatInterleave : public Function {
   static constexpr char kType[] = "RepeatInterleaveFunction";
 
   RepeatInterleave(int64_t repeat, int64_t dim)
-      : Function(kType), repeat_(repeat), dim_(dim) {}
+      : Function(kType, StrideSupport::kSharedBackward),
+        repeat_(repeat),
+        dim_(dim) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &inputs) override;

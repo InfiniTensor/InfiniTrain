@@ -239,6 +239,7 @@ TEST_P(ExpandTest, RepeatSingletonSharesStorageAndAllowsZero) {
 }
 
 TEST_P(ExpandTest, RejectsBadShapeOrPolicy) {
+  LayoutGuard legacy({.shared_views = false});
   auto x = Make({1, 2}, {1, 2});
   EXPECT_THROW(x->Expand({3, 2}), std::logic_error);
   EXPECT_THROW(x->ExpandAsRepeat(0, 3), std::logic_error);

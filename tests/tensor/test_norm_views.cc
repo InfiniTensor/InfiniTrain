@@ -256,6 +256,7 @@ TEST_P(NormViewsTest, NearConstantAndSavedStatistics) {
 }
 
 TEST_P(NormViewsTest, NonLastReductionAxis) {
+  LayoutGuard legacy({.shared_views = false});
   auto x = Make({2, 3}, {4, 2, 6, 1, 5, 3});
   Check(std::make_shared<autograd::Mean>(0)->Apply({x})[0], {2.5f, 3.5f, 4.5f},
         kFloat);

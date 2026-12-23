@@ -18,7 +18,7 @@
 
 namespace infini_train {
 namespace {
-thread_local LayoutOptions options;
+thread_local LayoutOptions options{};
 thread_local LayoutCounts counts;
 thread_local uint64_t parent_id = 0;
 thread_local uint64_t next_id = 0;

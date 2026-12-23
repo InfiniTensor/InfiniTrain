@@ -35,7 +35,7 @@ TEST_P(PrecisionCheckTest, SimpleFormat) {
   x->RequiresGrad();
 
   auto y = x->Mul(x);
-  auto loss = y->Sum(0, false)->Sum(0, false);
+  auto loss = y->Sum(-1, false)->Sum(-1, false);
   loss->Backward();
 
   EXPECT_NE(x->DataPtr(), nullptr);
@@ -51,7 +51,7 @@ TEST_P(PrecisionCheckTest, ModuleForwardBackward) {
 
   std::vector<std::shared_ptr<Tensor>> inputs = {x};
   auto outputs = (*model)(inputs);
-  auto loss = outputs[0]->Sum(0, false)->Sum(0, false);
+  auto loss = outputs[0]->Sum(-1, false)->Sum(-1, false);
   loss->Backward();
 
   EXPECT_TRUE(x->requires_grad());
@@ -68,7 +68,7 @@ TEST_P(PrecisionCheckTest, MultiIteration) {
 
     std::vector<std::shared_ptr<Tensor>> inputs = {x};
     auto outputs = (*model)(inputs);
-    auto loss = outputs[0]->Sum(0, false)->Sum(0, false);
+    auto loss = outputs[0]->Sum(-1, false)->Sum(-1, false);
     loss->Backward();
   }
 

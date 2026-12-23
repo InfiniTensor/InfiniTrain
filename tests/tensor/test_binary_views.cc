@@ -12,6 +12,12 @@
 #include "infini_train/include/layout_dispatch.h"
 #include "infini_train/include/tensor.h"
 
+#ifdef USE_CUDA
+#include <initializer_list>
+
+#include "infini_train/include/device.h"
+#endif
+
 #include "tests/common/test_utils.h"
 
 namespace infini_train {
@@ -216,6 +222,7 @@ TEST_P(BinaryViewsTest, DefaultRouterIndexEquality) {
 }
 
 TEST_P(BinaryViewsTest, RejectUnsupportedInputsBeforeAccess) {
+  LayoutGuard legacy({.shared_views = false});
   auto x = Make({6}, Values(6, 1));
   EXPECT_THROW(x->Add(Make({2, 3}, Values(6, 2))), std::invalid_argument);
   auto bf16 =

@@ -47,7 +47,7 @@ TEST_P(LayoutDispatchTest, MultiplyBothGradientsWithStridedSeed) {
     auto log = std::make_shared<Feedback>(8);
     Ptr product;
     {
-      LayoutGuard guard({true, legacy, log});
+      LayoutGuard guard({true, legacy, log, false});
       product = a->Mul(b);
     }
     // Backward must retain the policy and receiver of this forward.
@@ -143,7 +143,7 @@ TEST_P(LayoutDispatchTest, ContiguousUsesOriginalKernelWithoutPacking) {
   auto seed = Make({4, 3, 2, 1}, {2, 2});
   Ptr output;
   {
-    LayoutGuard guard({true, false, log});
+    LayoutGuard guard({true, false, log, false});
     output = a->Mul(b);
     output->Backward(seed);
   }
@@ -159,6 +159,7 @@ TEST_P(LayoutDispatchTest, ContiguousUsesOriginalKernelWithoutPacking) {
 }
 
 TEST_P(LayoutDispatchTest, AliasedInputsAndBroadcastSeedUseDistinctOffsets) {
+  LayoutGuard legacy({.shared_views = false});
   auto base = Make({0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}, {3, 4});
   auto a = Alias(base, {2, 2}, {1, 4}, 6)->RequiresGrad();
   auto b = Alias(base, {2, 2}, {4, 1}, 1)->RequiresGrad();
@@ -336,7 +337,7 @@ TEST_P(LayoutDispatchTest, InvalidInputsAndStaleSavedAliasFailClosed) {
   auto other = Make({1, 2, 3, 4, 5, 6}, {3, 2});
   auto log = std::make_shared<Feedback>(8);
   {
-    LayoutGuard guard({true, true, log});
+    LayoutGuard guard({true, true, log, false});
     EXPECT_THROW(view->Mul(Make({1, 2, 3}, {3})), std::logic_error);
     EXPECT_THROW(view->DataPtr(), std::logic_error);
     ASSERT_EQ(log->records.size(), 2);
@@ -386,7 +387,7 @@ TEST_P(LayoutDispatchTest, UnknownConsumerCannotTreatHolesAsDense) {
   auto view = Transposed();
   auto log = std::make_shared<Feedback>(1);
   {
-    LayoutGuard guard({true, false, log});
+    LayoutGuard guard({true, false, log, false});
     EXPECT_THROW(view->Mul(2.0f), std::logic_error);
   }
   ASSERT_EQ(log->records.size(), 1);
@@ -466,6 +467,7 @@ TEST_P(LayoutDispatchTest, UnsupportedKernelAndLateOutputFailBeforeWrites) {
 }
 
 TEST_P(LayoutDispatchTest, PreservePromotedGradientUntilLeafAccumulation) {
+  LayoutGuard legacy({.shared_views = false});
   auto leaf =
       std::make_shared<Tensor>(Make({2, 3}, {2})->To(DataType::kBFLOAT16));
   leaf->RequiresGrad();

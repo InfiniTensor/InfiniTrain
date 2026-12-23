@@ -271,6 +271,7 @@ TEST_P(SplitViewsTest, RejectUnsupportedSharedLayouts) {
 }
 
 TEST_P(SplitViewsTest, LegacyFixedWidthStillCopies) {
+  LayoutGuard legacy({.shared_views = false});
   auto x = Range({2, 3});
   EXPECT_THROW(x->Chunk(2), std::logic_error);
   EXPECT_THROW(x->Split({1, 1}), std::logic_error);
