@@ -47,6 +47,8 @@ static std::mt19937 gen(kRandomSeed);
 std::shared_ptr<Tensor> Normal(const std::shared_ptr<Tensor> &tensor,
                                float mean, float std,
                                std::optional<std::mt19937> generator) {
+  CHECK(tensor->IsContiguous() && !tensor->HasInternalOverlap())
+      << "nn::init::Normal requires contiguous non-overlapping tensor.";
   const int64_t num_elements = tensor->NumElements();
   std::vector<float> buffer(num_elements);
 
@@ -157,6 +159,8 @@ std::shared_ptr<Tensor> KaimingUniform(const std::shared_ptr<Tensor> &tensor,
 std::shared_ptr<Tensor> Uniform(const std::shared_ptr<Tensor> &tensor, float a,
                                 float b,
                                 std::optional<std::mt19937> generator) {
+  CHECK(tensor->IsContiguous() && !tensor->HasInternalOverlap())
+      << "nn::init::Uniform requires contiguous non-overlapping tensor.";
   const int64_t num_elements = tensor->NumElements();
   std::vector<float> buffer(num_elements);
 
@@ -193,6 +197,8 @@ std::shared_ptr<Tensor> Uniform(const std::shared_ptr<Tensor> &tensor, float a,
 }
 
 std::shared_ptr<Tensor> Ones(const std::shared_ptr<Tensor> &tensor) {
+  CHECK(tensor->IsContiguous() && !tensor->HasInternalOverlap())
+      << "nn::init::Ones requires contiguous non-overlapping tensor.";
   // TODO(dcj): Support other data types later.
   CHECK_EQ(static_cast<int>(tensor->Dtype()),
            static_cast<int>(DataType::kFLOAT32));
@@ -214,6 +220,8 @@ std::shared_ptr<Tensor> Ones(const std::shared_ptr<Tensor> &tensor) {
 }
 
 std::shared_ptr<Tensor> Zeros(const std::shared_ptr<Tensor> &tensor) {
+  CHECK(tensor->IsContiguous() && !tensor->HasInternalOverlap())
+      << "nn::init::Zeros requires contiguous non-overlapping tensor.";
   // TODO(dcj): Support other data types later.
   CHECK_EQ(static_cast<int>(tensor->Dtype()),
            static_cast<int>(DataType::kFLOAT32));

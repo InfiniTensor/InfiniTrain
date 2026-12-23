@@ -383,6 +383,9 @@ void DistributedDataParallel::FinishGradSync() {
       const auto scaling_factor =
           GradientScalingFactorForParameter(param->is_expert_parallel());
       if (scaling_factor != 1.f) {
+        CHECK(grad->IsContiguous() && !grad->HasInternalOverlap())
+            << "DistributedDataParallel::FinishGradSync requires contiguous "
+               "grad.";
         auto kernel = Dispatcher::Instance().GetKernel(
             {grad->GetDevice().type(), "AccumulateGrad"});
         kernel.Call<void>(grad, scaling_factor - 1.f, grad);

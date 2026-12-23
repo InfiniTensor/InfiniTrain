@@ -26,6 +26,7 @@
 #include "infini_train/include/autograd/reduction.h"
 #include "infini_train/include/autograd/transform.h"
 #include "infini_train/include/core/runtime/device_guard.h"
+#include "infini_train/include/core/stride_feedback.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
@@ -270,6 +271,139 @@ std::shared_ptr<Tensor> Tensor::MakeStridedView(
   return view;
 }
 
+std::vector<int64_t> Tensor::InferViewShape(
+    size_t num_elements, const std::vector<int64_t> &dims) {
+  std::vector<int64_t> resolved = dims;
+  int64_t infer_idx = -1;
+  unsigned __int128 known_product = 1;
+  const unsigned __int128 max_i64 =
+      static_cast<unsigned __int128>(std::numeric_limits<int64_t>::max());
+
+  for (size_t i = 0; i < dims.size(); ++i) {
+    if (dims[i] == -1) {
+      CHECK_EQ(infer_idx, -1)
+          << "Tensor::View/Reshape: only one dimension can be inferred (-1).";
+      infer_idx = static_cast<int64_t>(i);
+    } else {
+      CHECK_GE(dims[i], 0)
+          << "Tensor::View/Reshape: invalid negative dimension " << dims[i]
+          << " at index " << i;
+      if (dims[i] == 0) {
+        known_product = 0;
+      } else if (known_product > 0) {
+        CHECK(known_product <= max_i64 / static_cast<unsigned __int128>(dims[i]))
+            << "Tensor::View/Reshape: shape product overflows int64_t";
+        known_product *= static_cast<unsigned __int128>(dims[i]);
+      }
+    }
+  }
+
+  const unsigned __int128 total = static_cast<unsigned __int128>(num_elements);
+  if (infer_idx >= 0) {
+    CHECK(known_product > 0)
+        << "Tensor::View/Reshape: cannot infer -1 dimension when another "
+           "dimension is 0.";
+    CHECK(total % known_product == 0)
+        << "Tensor::View/Reshape: shape is invalid for input of size "
+        << num_elements;
+    const unsigned __int128 inferred = total / known_product;
+    CHECK(inferred <= max_i64)
+        << "Tensor::View/Reshape: inferred dimension overflows int64_t";
+    resolved[static_cast<size_t>(infer_idx)] = static_cast<int64_t>(inferred);
+  } else {
+    CHECK(known_product == total)
+        << "Tensor::View/Reshape: element count mismatch (input=" << num_elements
+        << ")";
+  }
+  return resolved;
+}
+
+std::optional<std::vector<int64_t>> Tensor::ComputeViewStrides(
+    const std::vector<int64_t> &dims, const std::vector<int64_t> &strides,
+    const std::vector<int64_t> &new_dims) {
+  CHECK_EQ(dims.size(), strides.size());
+
+  // Empty tensors touch no memory: any shape with 0 elements is view-compatible
+  // and receives standard contiguous strides for `new_dims`.
+  for (int64_t d : dims) {
+    if (d == 0) {
+      return ComputeContiguousStrides(new_dims);
+    }
+  }
+
+  // Filter out size-1 dimensions so spurious strides on singleton axes never
+  // break chunk merging (PyTorch c10::computeStride semantics).
+  std::vector<int64_t> eff_dims;
+  std::vector<int64_t> eff_strides;
+  eff_dims.reserve(dims.size());
+  eff_strides.reserve(dims.size());
+  for (size_t i = 0; i < dims.size(); ++i) {
+    if (dims[i] > 1) {
+      eff_dims.push_back(dims[i]);
+      eff_strides.push_back(strides[i]);
+    }
+  }
+
+  // Scalar or all-size-1 tensor (num_elements == 1): any all-1s / scalar target
+  // shape is trivially view-compatible.
+  if (eff_dims.empty()) {
+    return ComputeContiguousStrides(new_dims);
+  }
+
+  if (new_dims.empty()) {
+    // Non-singleton tensor cannot be viewed as a 0-D scalar.
+    return std::nullopt;
+  }
+
+  std::vector<int64_t> new_strides(new_dims.size(), 0);
+  int64_t view_d = static_cast<int64_t>(new_dims.size()) - 1;
+  int64_t chunk_base_stride = eff_strides.back();
+  int64_t tensor_numel = 1;
+  int64_t view_numel = 1;
+
+  for (int64_t tensor_d = static_cast<int64_t>(eff_dims.size()) - 1;
+       tensor_d >= 0; --tensor_d) {
+    tensor_numel *= eff_dims[tensor_d];
+    const bool end_of_chunk =
+        (tensor_d == 0) ||
+        (eff_strides[tensor_d - 1] != tensor_numel * chunk_base_stride);
+    if (end_of_chunk) {
+      while (view_d >= 0 &&
+             (view_numel < tensor_numel || new_dims[view_d] == 1)) {
+        new_strides[view_d] = view_numel * chunk_base_stride;
+        view_numel *= new_dims[view_d];
+        --view_d;
+      }
+      if (view_numel != tensor_numel) {
+        return std::nullopt;
+      }
+      if (tensor_d > 0) {
+        chunk_base_stride = eff_strides[tensor_d - 1];
+        tensor_numel = 1;
+        view_numel = 1;
+      }
+    }
+  }
+  if (view_d != -1) {
+    return std::nullopt;
+  }
+  return new_strides;
+}
+
+std::shared_ptr<Tensor> Tensor::MakeViewNoGrad(
+    const std::shared_ptr<Tensor> &input, const std::vector<int64_t> &dims) {
+  CHECK_NOTNULL(input);
+  const auto target_dims = InferViewShape(input->NumElements(), dims);
+  const auto maybe_strides =
+      ComputeViewStrides(input->Dims(), input->Strides(), target_dims);
+  CHECK(maybe_strides.has_value())
+      << "Tensor::View: requested view shape is not compatible with input "
+         "tensor's size and stride (at least one dimension spans across two "
+         "contiguous subspaces). Use Reshape() or Contiguous()->View() instead.";
+  return MakeStridedView(input, target_dims, *maybe_strides,
+                         input->StorageOffset());
+}
+
 Tensor::Tensor(const float *data, const std::vector<int64_t> &dims,
                DataType dtype, Device device)
     : dims_(dims), dtype_(dtype) {
@@ -480,6 +614,10 @@ Tensor Tensor::To(Device device) {
 
   // Materialize non-contiguous source on its home device before D2H/H2D so
   // logical element order is preserved without requiring shared_from_this().
+  if (!IsContiguous()) {
+    core::RecordMaterialization(*this, "Tensor::To(Device)",
+                                "cross_device_copy_non_contiguous");
+  }
   Tensor contig_src = ContiguousCopy();
 
   Tensor new_tensor(dims_, dtype_, device);
@@ -541,6 +679,10 @@ Tensor Tensor::To(DataType dtype) {
   auto device = GetDevice();
   core::DeviceGuard guard(device);
 
+  if (!IsContiguous()) {
+    core::RecordMaterialization(*this, "Tensor::To(DataType)",
+                                "cast_input_non_contiguous");
+  }
   auto src_for_cast =
       IsContiguous() ? std::make_shared<Tensor>(*this, 0, dims_, strides_)
                      : std::make_shared<Tensor>(ContiguousCopy());
@@ -584,6 +726,8 @@ void Tensor::CopyFrom(const Tensor &src) {
   Tensor staged_src;
   const Tensor *copy_src = &src;
   if (!src.IsContiguous()) {
+    core::RecordMaterialization(src, "Tensor::CopyFrom",
+                                "copy_from_src_non_contiguous");
     staged_src = src.ContiguousCopy();
     copy_src = &staged_src;
   } else if (SharesStorage(src)) {
@@ -820,7 +964,23 @@ std::shared_ptr<Tensor> Tensor::RepeatInterleave(int64_t repeat, int64_t dim) {
 }
 
 std::shared_ptr<Tensor> Tensor::View(const std::vector<int64_t> &dims) {
-  return std::make_shared<autograd::NoOp>(dims)->Apply({shared_from_this()})[0];
+  const auto target_dims = InferViewShape(num_elements_, dims);
+  CHECK(ComputeViewStrides(dims_, strides_, target_dims).has_value())
+      << "Tensor::View: view size is not compatible with input tensor's size "
+         "and stride (at least one dimension spans across two contiguous "
+         "subspaces). Use Reshape() or Contiguous()->View() instead.";
+  return std::make_shared<autograd::NoOp>(target_dims)
+      ->Apply({shared_from_this()})[0];
+}
+
+std::shared_ptr<Tensor> Tensor::Reshape(const std::vector<int64_t> &dims) {
+  const auto target_dims = InferViewShape(num_elements_, dims);
+  if (ComputeViewStrides(dims_, strides_, target_dims).has_value()) {
+    return std::make_shared<autograd::NoOp>(target_dims)
+        ->Apply({shared_from_this()})[0];
+  }
+  core::RecordMaterialization(*this, "Reshape", "reshape_incompatible_stride");
+  return Contiguous()->View(target_dims);
 }
 
 std::shared_ptr<Tensor> Tensor::Contiguous() {
@@ -830,8 +990,6 @@ std::shared_ptr<Tensor> Tensor::Contiguous() {
   return std::make_shared<autograd::Contiguous>()->Apply(
       {shared_from_this()})[0];
 }
-
-bool Tensor::IsContiguous() const { return is_contiguous_; }
 
 std::shared_ptr<Tensor> Tensor::Flatten(int64_t start, int64_t end) {
   auto ndim = dims_.size();
@@ -852,7 +1010,7 @@ std::shared_ptr<Tensor> Tensor::Flatten(int64_t start, int64_t end) {
     }
   }
 
-  return Contiguous()->View(new_shape);
+  return Reshape(new_shape);
 }
 
 std::shared_ptr<Tensor> Tensor::Squeeze(int64_t dim) {
@@ -868,7 +1026,7 @@ std::shared_ptr<Tensor> Tensor::Squeeze(int64_t dim) {
 
   new_shape.erase(new_shape.begin() + dim);
 
-  return Contiguous()->View(new_shape);
+  return View(new_shape);
 }
 
 std::shared_ptr<Tensor> Tensor::Unsqueeze(int64_t dim) {
@@ -881,7 +1039,7 @@ std::shared_ptr<Tensor> Tensor::Unsqueeze(int64_t dim) {
   std::vector<int64_t> new_shape = dims_;
   new_shape.insert(new_shape.begin() + dim, 1);
 
-  return Contiguous()->View(new_shape);
+  return View(new_shape);
 }
 
 std::shared_ptr<Tensor> Tensor::Slice(const std::vector<int64_t> &starts,

@@ -7,8 +7,10 @@
 #include "infini_train/include/autocast.h"
 #include "infini_train/include/autograd/accumulate.h"
 #include "infini_train/include/autograd/grad_mode.h"
+#include "infini_train/include/autograd/no_op.h"
 #include "infini_train/include/common/hook.h"  // IWYU pragma: keep
 #include "infini_train/include/core/runtime/device_guard.h"
+#include "infini_train/include/core/stride_feedback.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
@@ -19,6 +21,14 @@ namespace infini_train::autograd {
 
 namespace {
 thread_local std::vector<FunctionCtx::SavedTensorHooks> tls_saved_tensor_hooks;
+
+bool FunctionAcceptsNonContiguousInputs(const std::string &type) {
+  return type == Contiguous::kType || type == NoOp::kType;
+}
+
+bool FunctionAcceptsNonContiguousGradOutputs(const std::string &type) {
+  return type == Contiguous::kType || type == NoOp::kType;
+}
 
 }  // namespace
 
@@ -205,6 +215,18 @@ std::vector<std::shared_ptr<Tensor>> Function::Apply(
   for (auto &t : compute_inputs) {
     tls_autocast_context.Autocast(type_, t);
   }
+  // Global non-recursive contiguity guardrail: materialize non-contiguous
+  // compute inputs for operators that have not yet opted into native strided
+  // execution, while leaving caller `input_tensors` untouched so
+  // `next_functions_` preserves the original autograd graph.
+  if (!FunctionAcceptsNonContiguousInputs(type_)) {
+    for (auto &t : compute_inputs) {
+      if (t && !t->IsContiguous()) {
+        t = core::EnsureContiguous(t, type_,
+                                   "autograd_forward_input_non_contiguous");
+      }
+    }
+  }
 
   std::vector<std::shared_ptr<Tensor>> output_tensors;
   {
@@ -316,6 +338,15 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
     grad_outputs_[grad_output_idx] = std::move(grad_output);
     ++grad_outputs_reached_;
   } else {
+    if (!grad_outputs_.at(grad_output_idx)->IsContiguous()) {
+      grad_outputs_[grad_output_idx] = core::EnsureContiguous(
+          grad_outputs_.at(grad_output_idx), type_,
+          "autograd_grad_accum_dst_non_contiguous");
+    }
+    if (!grad_output->IsContiguous()) {
+      grad_output = core::EnsureContiguous(
+          grad_output, type_, "autograd_grad_accum_src_non_contiguous");
+    }
     auto kernel =
         Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
     kernel.Call<void>(grad_output, 1.0f, grad_outputs_.at(grad_output_idx));
@@ -324,6 +355,14 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
   if (grad_outputs_reached_ == grad_outputs_.size() &&
       (dependencies_reached_ == dependencies_number_ ||
        dependencies_number_ == 0)) {
+    if (!FunctionAcceptsNonContiguousGradOutputs(type_)) {
+      for (auto &grad_out : grad_outputs_) {
+        if (grad_out && !grad_out->IsContiguous()) {
+          grad_out = core::EnsureContiguous(
+              grad_out, type_, "autograd_backward_grad_output_non_contiguous");
+        }
+      }
+    }
     // Call backward pre-hooks
     for (const auto &hook : backward_pre_hooks_) {
       if (hook) {

@@ -82,6 +82,22 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
       const std::shared_ptr<Tensor> &base, const std::vector<int64_t> &dims,
       const std::vector<int64_t> &strides, int64_t storage_offset_elems);
 
+  // Resolves at most one -1 dimension and validates total element count.
+  static std::vector<int64_t> InferViewShape(
+      size_t num_elements, const std::vector<int64_t> &dims);
+
+  // PyTorch-aligned view-stride compatibility solver. Returns the zero-copy
+  // output strides for viewing (dims, strides) as `new_dims`, or std::nullopt
+  // if the view spans incompatible non-contiguous subspaces.
+  static std::optional<std::vector<int64_t>> ComputeViewStrides(
+      const std::vector<int64_t> &dims, const std::vector<int64_t> &strides,
+      const std::vector<int64_t> &new_dims);
+
+  // Creates a zero-copy metadata view (no autograd attachment). Fails loudly
+  // if the requested shape is not view-compatible with `input`'s strides.
+  static std::shared_ptr<Tensor> MakeViewNoGrad(
+      const std::shared_ptr<Tensor> &input, const std::vector<int64_t> &dims);
+
   void SetData(const Tensor &tensor, size_t offset, bool preserve_data = false);
 
   Tensor(const float *data, const std::vector<int64_t> &dims, DataType dtype,
@@ -175,10 +191,11 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   std::shared_ptr<Tensor> RepeatInterleave(int64_t repeat, int64_t dim);
 
   std::shared_ptr<Tensor> View(const std::vector<int64_t> &dims);
+  std::shared_ptr<Tensor> Reshape(const std::vector<int64_t> &dims);
   std::shared_ptr<Tensor> Contiguous();
   // Value-safe materialization helper (does not require shared_from_this()).
   Tensor ContiguousCopy() const;
-  bool IsContiguous() const;
+  bool IsContiguous() const { return is_contiguous_; }
   std::shared_ptr<Tensor> Flatten(int64_t start = 0, int64_t end = -1);
   std::shared_ptr<Tensor> Squeeze(int64_t dim);
   std::shared_ptr<Tensor> Unsqueeze(int64_t dim);

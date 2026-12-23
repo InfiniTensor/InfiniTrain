@@ -1,5 +1,7 @@
 #include "infini_train/include/checkpoint/checkpoint.h"
 
+#include "infini_train/include/core/stride_feedback.h"
+
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -292,6 +294,11 @@ void Checkpoint::SaveStateDict(
     }
 
     Tensor cpu_tensor = tensor->To(Device());
+    if (!cpu_tensor.IsContiguous()) {
+      core::RecordMaterialization(cpu_tensor, "Checkpoint::SaveStateDict",
+                                  "checkpoint_serialize_non_contiguous");
+      cpu_tensor = cpu_tensor.ContiguousCopy();
+    }
     uint64_t bytes = static_cast<uint64_t>(cpu_tensor.SizeInBytes());
     ofs.write(reinterpret_cast<const char *>(&bytes), sizeof(bytes));
     ofs.write(reinterpret_cast<const char *>(cpu_tensor.DataPtr()),

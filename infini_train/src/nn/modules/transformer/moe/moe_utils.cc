@@ -8,6 +8,7 @@
 #include "infini_train/include/autograd/scatter.h"
 #include "infini_train/include/autograd/scatter_add.h"
 #include "infini_train/include/autograd/topk.h"
+#include "infini_train/include/core/stride_feedback.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
@@ -61,9 +62,13 @@ std::vector<std::shared_ptr<Tensor>> TopkRoutingWithScoreFunction(
                            ->Apply({top_probs, top_indices})[0];
   auto routing_map_values = std::make_shared<Tensor>(
       top_indices->Equals(top_indices)->To(DataType::kBOOL));
+  auto scatter_values = core::EnsureContiguous(
+      routing_map_values, "MoE::ScatterForward", "moe_scatter_non_contiguous");
+  auto scatter_indices = core::EnsureContiguous(
+      top_indices, "MoE::ScatterForward", "moe_scatter_non_contiguous");
   auto routing_map = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {logits->GetDevice().type(), "ScatterForward"}, routing_map_values,
-      top_indices, logits->Dims());
+      {logits->GetDevice().type(), "ScatterForward"}, scatter_values,
+      scatter_indices, logits->Dims());
   return {routing_probs, routing_map};
 }
 
@@ -83,7 +88,7 @@ PermutationMetadata BuildPermutationMetadata(
   CHECK_GT(num_tokens, 0);
   CHECK_GT(num_experts, 0);
 
-  Tensor routing_map_cpu_storage = routing_map->To(Device());
+  Tensor routing_map_cpu_storage = routing_map->To(Device()).ContiguousCopy();
   auto routing_map_cpu = std::make_shared<Tensor>(routing_map_cpu_storage);
   const auto *routing_map_ptr =
       static_cast<const bool *>(routing_map_cpu->DataPtr());

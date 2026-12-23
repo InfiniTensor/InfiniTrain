@@ -158,6 +158,10 @@ void ProcessGroup::InitStreams() {
 std::shared_ptr<Work> ProcessGroup::AllReduce(
     const std::shared_ptr<Tensor> &tensor, comm::ReduceOpType reduce_op,
     bool async_op) const {
+  CHECK_NOTNULL(tensor);
+  CHECK(tensor->IsContiguous() && !tensor->HasInternalOverlap())
+      << "ProcessGroup::AllReduce requires a contiguous non-overlapping "
+         "tensor.";
   auto device = tensor->GetDevice();
   core::DeviceGuard guard(device);
   auto *compute_stream = runtime_impl_->GetStream(device);
@@ -183,6 +187,13 @@ std::shared_ptr<Work> ProcessGroup::AllReduce(
 std::shared_ptr<Work> ProcessGroup::AllGather(
     const std::shared_ptr<Tensor> &output, const std::shared_ptr<Tensor> &input,
     bool async_op) const {
+  CHECK_NOTNULL(output);
+  CHECK_NOTNULL(input);
+  CHECK(input->IsContiguous())
+      << "ProcessGroup::AllGather requires a contiguous input tensor.";
+  CHECK(output->IsContiguous() && !output->HasInternalOverlap())
+      << "ProcessGroup::AllGather requires a contiguous non-overlapping output "
+         "tensor.";
   auto device = input->GetDevice();
   core::DeviceGuard guard(device);
   auto *compute_stream = runtime_impl_->GetStream(device);
@@ -207,6 +218,13 @@ std::shared_ptr<Work> ProcessGroup::AllGather(
 std::shared_ptr<Work> ProcessGroup::ReduceScatter(
     const std::shared_ptr<Tensor> &output, const std::shared_ptr<Tensor> &input,
     comm::ReduceOpType reduce_op, bool async_op) const {
+  CHECK_NOTNULL(output);
+  CHECK_NOTNULL(input);
+  CHECK(input->IsContiguous())
+      << "ProcessGroup::ReduceScatter requires a contiguous input tensor.";
+  CHECK(output->IsContiguous() && !output->HasInternalOverlap())
+      << "ProcessGroup::ReduceScatter requires a contiguous non-overlapping "
+         "output tensor.";
   auto device = input->GetDevice();
   core::DeviceGuard guard(device);
   auto *compute_stream = runtime_impl_->GetStream(device);
@@ -250,6 +268,9 @@ std::shared_ptr<Work> ProcessGroup::Broadcast(
   for (const auto &tensor : tensors) {
     CHECK_NOTNULL(tensor);
     CHECK_EQ(device, tensor->GetDevice());
+    CHECK(tensor->IsContiguous() && !tensor->HasInternalOverlap())
+        << "ProcessGroup::Broadcast requires contiguous non-overlapping "
+           "tensors.";
     const void *send_buffer =
         (group_rank == root_rank_in_group) ? tensor->DataPtr() : nullptr;
     ccl_impl_->Broadcast(send_buffer, tensor->DataPtr(), tensor->NumElements(),
@@ -285,6 +306,9 @@ std::shared_ptr<Work> ProcessGroup::Scatter(
   for (const auto &output_tensor : output_tensors) {
     CHECK_NOTNULL(output_tensor);
     CHECK_EQ(device, output_tensor->GetDevice());
+    CHECK(output_tensor->IsContiguous() && !output_tensor->HasInternalOverlap())
+        << "ProcessGroup::Scatter requires contiguous non-overlapping output "
+           "tensors.";
   }
 
   const bool is_root = group_rank == root_rank_in_group;
@@ -296,6 +320,8 @@ std::shared_ptr<Work> ProcessGroup::Scatter(
     for (const auto &input_tensor : input_tensors) {
       CHECK_NOTNULL(input_tensor);
       CHECK_EQ(device, input_tensor->GetDevice());
+      CHECK(input_tensor->IsContiguous())
+          << "ProcessGroup::Scatter requires contiguous input tensors.";
     }
     for (size_t tensor_idx = 0; tensor_idx < num_outputs; ++tensor_idx) {
       const auto &local_input =
@@ -357,6 +383,11 @@ std::shared_ptr<Work> ProcessGroup::AlltoAll(
     bool async_op) const {
   auto device = input->GetDevice();
   CHECK_EQ(device, output->GetDevice());
+  CHECK(input->IsContiguous())
+      << "ProcessGroup::AlltoAll requires a contiguous input tensor.";
+  CHECK(output->IsContiguous() && !output->HasInternalOverlap())
+      << "ProcessGroup::AlltoAll requires a contiguous non-overlapping output "
+         "tensor.";
   CHECK(input->Dtype() == output->Dtype());
   CHECK_EQ(input->NumElements(), output->NumElements());
   CHECK_EQ(input->NumElements() % world_size_, 0)
@@ -398,6 +429,8 @@ std::shared_ptr<Work> ProcessGroup::Send(
   for (const auto &tensor : tensors) {
     CHECK_NOTNULL(tensor);
     CHECK_EQ(device, tensor->GetDevice());
+    CHECK(tensor->IsContiguous())
+        << "ProcessGroup::Send requires contiguous tensors.";
     ccl_impl_->Send(tensor->DataPtr(), tensor->NumElements(), tensor->Dtype(),
                     dest_rank, comm, comm_stream);
   }
@@ -427,6 +460,8 @@ std::shared_ptr<Work> ProcessGroup::Recv(
   for (const auto &tensor : tensors) {
     CHECK_NOTNULL(tensor);
     CHECK_EQ(device, tensor->GetDevice());
+    CHECK(tensor->IsContiguous() && !tensor->HasInternalOverlap())
+        << "ProcessGroup::Recv requires contiguous non-overlapping tensors.";
     ccl_impl_->Recv(tensor->DataPtr(), tensor->NumElements(), tensor->Dtype(),
                     src_rank, comm, comm_stream);
   }
@@ -462,9 +497,14 @@ std::shared_ptr<Work> ProcessGroup::BatchSendRecv(const std::vector<P2POp> &ops,
       CHECK_GE(op.peer_rank, 0);
       CHECK_LT(op.peer_rank, world_size_);
       if (op.type == P2POpType::kSend) {
+        CHECK(op.tensor->IsContiguous())
+            << "ProcessGroup::BatchSendRecv(kSend) requires contiguous tensor.";
         ccl_impl_->Send(op.tensor->DataPtr(), op.tensor->NumElements(),
                         op.tensor->Dtype(), op.peer_rank, comm, comm_stream);
       } else {
+        CHECK(op.tensor->IsContiguous() && !op.tensor->HasInternalOverlap())
+            << "ProcessGroup::BatchSendRecv(kRecv) requires contiguous "
+               "non-overlapping tensor.";
         ccl_impl_->Recv(op.tensor->DataPtr(), op.tensor->NumElements(),
                         op.tensor->Dtype(), op.peer_rank, comm, comm_stream);
       }

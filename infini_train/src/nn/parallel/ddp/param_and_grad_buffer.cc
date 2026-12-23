@@ -1,5 +1,7 @@
 #include "infini_train/include/nn/parallel/ddp/param_and_grad_buffer.h"
 
+#include "infini_train/include/core/stride_feedback.h"
+
 #include <algorithm>
 #include <cstddef>
 #include <functional>
@@ -129,6 +131,8 @@ void ParamAndGradBucket::ScaleGradients(float scaling_factor) {
   if (!grad_data_ || scaling_factor == 1.f) {
     return;
   }
+  CHECK(grad_data_->IsContiguous() && !grad_data_->HasInternalOverlap())
+      << "ParamAndGradBucket::ScaleGradients requires contiguous grad buffer.";
   auto kernel = Dispatcher::Instance().GetKernel(
       {grad_data_->GetDevice().type(), "AccumulateGrad"});
   kernel.Call<void>(grad_data_, scaling_factor - 1.f, grad_data_);
@@ -293,10 +297,12 @@ void ParamAndGradBucketGroup::AccumulateParamGrad(
   if (overwrite) {
     bucket_grad_view->CopyFrom(*grad);
   } else {
+    auto contig_grad = core::EnsureContiguous(
+        grad, "DDP::AccumulateParamGrad", "ddp_grad_non_contiguous");
     auto device = parameter->GetDevice();
     auto kernel =
         Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
-    kernel.Call<void>(grad, learning_rate, bucket_grad_view);
+    kernel.Call<void>(contig_grad, learning_rate, bucket_grad_view);
   }
 }
 
@@ -373,6 +379,8 @@ void ParamAndGradBucketGroup::StartGradSync() {
         temp_full_grad_buffer_list_[i] = full_grad_buffer;
       }
       if (bucket->gradient_scaling_factor() != 1.f) {
+        CHECK(full_grad_buffer->IsContiguous() &&
+              !full_grad_buffer->HasInternalOverlap());
         auto kernel = Dispatcher::Instance().GetKernel(
             {full_grad_buffer->GetDevice().type(), "AccumulateGrad"});
         kernel.Call<void>(full_grad_buffer,

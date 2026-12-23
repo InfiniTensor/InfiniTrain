@@ -9,6 +9,7 @@
 #include "glog/logging.h"
 
 #include "infini_train/include/core/runtime/device_guard.h"
+#include "infini_train/include/core/stride_feedback.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
@@ -79,11 +80,15 @@ void SGD::Step() {
       LOG(INFO) << "Skipping param with null grad.";
       continue;
     }
+    CHECK(param->IsContiguous() && !param->HasInternalOverlap())
+        << "SGD::Step requires contiguous non-overlapping parameter tensor.";
+    auto grad = core::EnsureContiguous(param->grad(), "SGD::Step",
+                                       "optimizer_grad_non_contiguous");
     auto device = param->GetDevice();
     core::DeviceGuard guard(device);
     auto kernel =
         Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
-    kernel.Call<void>(param->grad(), -learning_rate_, param);
+    kernel.Call<void>(grad, -learning_rate_, param);
   }
 }
 
@@ -138,13 +143,19 @@ void Adam::Step() {
 
   for (size_t i = 0; i < params_.size(); ++i) {
     auto &param = params_[i];
-    const auto &grad = param->grad();
+    auto grad = param->grad();
     if (!grad) {
       LOG(INFO) << "Skipping param with null grad.";
       continue;
     }
+    CHECK(param->IsContiguous() && !param->HasInternalOverlap())
+        << "Adam::Step requires contiguous non-overlapping parameter tensor.";
+    grad = core::EnsureContiguous(grad, "Adam::Step",
+                                  "optimizer_grad_non_contiguous");
     auto &m = m_[i];
     auto &v = v_[i];
+    CHECK(m->IsContiguous() && v->IsContiguous())
+        << "Adam::Step requires contiguous optimizer moment buffers.";
 
     auto device = param->GetDevice();
     core::DeviceGuard guard(device);

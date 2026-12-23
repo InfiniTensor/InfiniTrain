@@ -459,6 +459,9 @@ void Reducer::FinalizeBucketDense(size_t bucket_index) {
   // NOTE(zbl): Assume mutex is on when entering this function
   auto &bucket = buckets_.at(bucket_index);
   if (gradient_scaling_factor_ != 1.f) {
+    CHECK(bucket.contents->IsContiguous() &&
+          !bucket.contents->HasInternalOverlap())
+        << "Reducer::FinalizeBucketDense requires contiguous bucket buffer.";
     auto kernel = Dispatcher::Instance().GetKernel(
         {bucket.contents->GetDevice().type(), "AccumulateGrad"});
     kernel.Call<void>(bucket.contents, gradient_scaling_factor_ - 1.f,

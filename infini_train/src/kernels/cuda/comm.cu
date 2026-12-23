@@ -4,6 +4,7 @@
 
 #include "glog/logging.h"
 
+#include "infini_train/include/core/stride_feedback.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/nn/functional.h"
@@ -36,8 +37,9 @@ std::vector<std::shared_ptr<Tensor>> ReduceAddCoalesced(
   for (int i = 0; i < grads.size(); ++i) {
     to_destination_grads.push_back(std::vector<std::shared_ptr<Tensor>>());
     for (int j = 0; j < grads[i].size(); ++j) {
-      to_destination_grads[i].push_back(
-          std::make_shared<Tensor>(grads[i][j]->To(destination)));
+      auto dst_grad = std::make_shared<Tensor>(grads[i][j]->To(destination));
+      to_destination_grads[i].push_back(core::EnsureContiguous(
+          dst_grad, "Comm::ReduceAddCoalesced", "comm_grad_non_contiguous"));
     }
   }
   // NOTE(zbl): To ensure Profiler works correctly, there should not be any
@@ -74,7 +76,9 @@ std::shared_ptr<Tensor> Gather(
     int64_t dim) {
   std::vector<std::shared_ptr<Tensor>> outputs;
   for (const auto &tensor : tensors) {
-    outputs.push_back(std::make_shared<Tensor>(tensor->To(destination)));
+    auto dst_t = std::make_shared<Tensor>(tensor->To(destination));
+    outputs.push_back(core::EnsureContiguous(dst_t, "Comm::Gather",
+                                             "comm_gather_non_contiguous"));
   }
   auto kernel = Dispatcher::Instance().GetKernel(
       {tensors[0]->GetDevice().type(), "StackForward"});

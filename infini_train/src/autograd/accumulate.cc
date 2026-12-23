@@ -8,6 +8,7 @@
 
 #include "infini_train/include/autograd/function_hook.h"
 #include "infini_train/include/core/runtime/device_guard.h"
+#include "infini_train/include/core/stride_feedback.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
@@ -33,6 +34,10 @@ std::vector<std::shared_ptr<Tensor>> AccumulateGrad::Backward(
   core::DeviceGuard guard(device);
 
   if (grad_output) {
+    if (!grad_output->IsContiguous()) {
+      grad_output = core::EnsureContiguous(
+          grad_output, "AccumulateGrad", "leaf_grad_non_contiguous");
+    }
     if (grad_output->Dtype() != tensor_->Dtype()) {
       LOG(WARNING) << "AccumulateGrad: grad dtype ("
                    << kDataTypeToDesc.at(grad_output->Dtype())
@@ -57,6 +62,9 @@ std::vector<std::shared_ptr<Tensor>> AccumulateGrad::Backward(
 
     auto grad = tensor_->grad();
     if (grad) {
+      CHECK(grad->IsContiguous() && !grad->HasInternalOverlap())
+          << "AccumulateGrad requires contiguous non-overlapping leaf grad "
+             "buffer.";
       if (overwrite) {
         // If the tensor is marked to overrite its current grad on next grad
         // update See notes in
