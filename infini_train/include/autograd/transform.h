@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "infini_train/include/autograd/function.h"
+#include "infini_train/include/device.h"
 
 namespace infini_train {
 class Tensor;
@@ -50,9 +51,36 @@ class Transpose : public Function {
   std::vector<std::shared_ptr<Tensor>> Backward(
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
+  bool AcceptsNonContiguousInputs(Device::DeviceType device_type) const override;
+  bool AcceptsNonContiguousGradOutputs(
+      Device::DeviceType device_type) const override;
+
  private:
   int64_t dim0_ = 0;
   int64_t dim1_ = 0;
+};
+
+class Permute : public Function {
+ public:
+  static constexpr char kType[] = "PermuteFunction";
+
+  explicit Permute(const std::vector<int64_t> &dims)
+      : Function(kType), dims_(dims) {}
+  std::vector<std::shared_ptr<Tensor>> Forward(
+      const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
+  void SetupContext(
+      const std::vector<std::shared_ptr<Tensor>> &input_tensors,
+      const std::vector<std::shared_ptr<Tensor>> &output_tensors) override;
+  std::vector<std::shared_ptr<Tensor>> Backward(
+      const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
+
+  bool AcceptsNonContiguousInputs(Device::DeviceType device_type) const override;
+  bool AcceptsNonContiguousGradOutputs(
+      Device::DeviceType device_type) const override;
+
+ private:
+  std::vector<int64_t> dims_;
+  std::vector<int64_t> inv_dims_;
 };
 
 class Mask : public Function {

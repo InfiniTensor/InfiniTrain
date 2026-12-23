@@ -102,6 +102,10 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   // if the requested shape is not view-compatible with `input`'s strides.
   static std::shared_ptr<Tensor> MakeViewNoGrad(
       const std::shared_ptr<Tensor> &input, const std::vector<int64_t> &dims);
+  static std::shared_ptr<Tensor> MakeTransposeViewNoGrad(
+      const std::shared_ptr<Tensor> &input, int64_t dim0, int64_t dim1);
+  static std::shared_ptr<Tensor> MakePermuteViewNoGrad(
+      const std::shared_ptr<Tensor> &input, const std::vector<int64_t> &dims);
 
   void SetData(const Tensor &tensor, size_t offset, bool preserve_data = false);
 
@@ -193,6 +197,7 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   std::shared_ptr<Tensor> Gather(int dim, const std::shared_ptr<Tensor> &index);
 
   std::shared_ptr<Tensor> Transpose(int dim0, int dim1);
+  std::shared_ptr<Tensor> Permute(const std::vector<int64_t> &dims);
   std::shared_ptr<Tensor> Slice(const std::vector<int64_t> &starts,
                                 const std::vector<int64_t> &ends,
                                 const std::vector<int64_t> &steps);

@@ -2,6 +2,7 @@
 
 #include "glog/logging.h"
 
+#include "infini_train/include/core/stride_feedback.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
@@ -51,17 +52,86 @@ std::vector<std::shared_ptr<Tensor>> Transpose::Forward(
   const auto &input = input_tensors[0];
 
   auto device = input->GetDevice().type();
+  if (core::CanUseZeroCopyView(device)) {
+    return {Tensor::MakeTransposeViewNoGrad(input, dim0_, dim1_)};
+  }
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
       {device, "TransposeForward"}, input, dim0_, dim1_)};
 }
 
 std::vector<std::shared_ptr<Tensor>> Transpose::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
+  CHECK_EQ(grad_outputs.size(), 1);
   const auto &grad_output = grad_outputs[0];
 
   auto device = grad_output->GetDevice().type();
+  if (core::CanUseZeroCopyView(device)) {
+    return {Tensor::MakeTransposeViewNoGrad(grad_output, dim1_, dim0_)};
+  }
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
       {device, "TransposeBackward"}, grad_output, dim0_, dim1_)};
+}
+
+bool Transpose::AcceptsNonContiguousInputs(
+    Device::DeviceType device_type) const {
+  return core::CanUseZeroCopyView(device_type);
+}
+
+bool Transpose::AcceptsNonContiguousGradOutputs(
+    Device::DeviceType device_type) const {
+  return core::CanUseZeroCopyView(device_type);
+}
+
+std::vector<std::shared_ptr<Tensor>> Permute::Forward(
+    const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
+  CHECK_EQ(input_tensors.size(), 1);
+  const auto &input = input_tensors[0];
+  const auto device = input->GetDevice().type();
+  auto view = Tensor::MakePermuteViewNoGrad(input, dims_);
+  if (!view->IsContiguous() && !core::BackendSupportsContiguous(device)) {
+    LOG(FATAL) << "Permute on backend " << input->GetDevice().ToString()
+               << " produced a non-contiguous view, but the backend does not "
+                  "register a 'Contiguous' kernel (see ISS-001).";
+  }
+  return {std::move(view)};
+}
+
+void Permute::SetupContext(
+    const std::vector<std::shared_ptr<Tensor>> &input_tensors,
+    const std::vector<std::shared_ptr<Tensor>> &) {
+  const auto &input = input_tensors[0];
+  const int64_t ndim = static_cast<int64_t>(input->Dims().size());
+  inv_dims_.assign(static_cast<size_t>(ndim), 0);
+  for (int64_t i = 0; i < ndim; ++i) {
+    const int64_t raw_d = dims_[static_cast<size_t>(i)];
+    const int64_t d = raw_d < 0 ? raw_d + ndim : raw_d;
+    inv_dims_[static_cast<size_t>(d)] = i;
+  }
+}
+
+std::vector<std::shared_ptr<Tensor>> Permute::Backward(
+    const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
+  CHECK_EQ(grad_outputs.size(), 1);
+  const auto &grad_output = grad_outputs[0];
+  const auto device = grad_output->GetDevice().type();
+  auto view = Tensor::MakePermuteViewNoGrad(grad_output, inv_dims_);
+  if (!view->IsContiguous() && !core::BackendSupportsContiguous(device)) {
+    LOG(FATAL) << "Permute::Backward on backend "
+               << grad_output->GetDevice().ToString()
+               << " produced a non-contiguous view, but the backend does not "
+                  "register a 'Contiguous' kernel (see ISS-001).";
+  }
+  return {std::move(view)};
+}
+
+bool Permute::AcceptsNonContiguousInputs(
+    Device::DeviceType device_type) const {
+  return core::BackendSupportsContiguous(device_type);
+}
+
+bool Permute::AcceptsNonContiguousGradOutputs(
+    Device::DeviceType device_type) const {
+  return core::BackendSupportsContiguous(device_type);
 }
 
 std::vector<std::shared_ptr<Tensor>> Mask::Forward(

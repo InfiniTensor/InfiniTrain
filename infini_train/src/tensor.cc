@@ -404,6 +404,65 @@ std::shared_ptr<Tensor> Tensor::MakeViewNoGrad(
                          input->StorageOffset());
 }
 
+std::shared_ptr<Tensor> Tensor::MakeTransposeViewNoGrad(
+    const std::shared_ptr<Tensor> &input, int64_t dim0, int64_t dim1) {
+  CHECK_NOTNULL(input);
+  const int64_t ndim = static_cast<int64_t>(input->Dims().size());
+  if (ndim == 0) {
+    CHECK((dim0 == 0 || dim0 == -1) && (dim1 == 0 || dim1 == -1))
+        << "Tensor::Transpose: invalid dim for 0-D scalar tensor (dim0=" << dim0
+        << ", dim1=" << dim1 << ").";
+    return MakeStridedView(input, {}, {}, input->StorageOffset());
+  }
+  const int64_t d0 = dim0 < 0 ? dim0 + ndim : dim0;
+  const int64_t d1 = dim1 < 0 ? dim1 + ndim : dim1;
+  CHECK_GE(d0, 0) << "Tensor::Transpose: dim0 out of range (" << dim0
+                  << " for ndim=" << ndim << ").";
+  CHECK_LT(d0, ndim) << "Tensor::Transpose: dim0 out of range (" << dim0
+                     << " for ndim=" << ndim << ").";
+  CHECK_GE(d1, 0) << "Tensor::Transpose: dim1 out of range (" << dim1
+                  << " for ndim=" << ndim << ").";
+  CHECK_LT(d1, ndim) << "Tensor::Transpose: dim1 out of range (" << dim1
+                     << " for ndim=" << ndim << ").";
+
+  auto new_dims = input->Dims();
+  auto new_strides = input->Strides();
+  std::swap(new_dims[static_cast<size_t>(d0)],
+            new_dims[static_cast<size_t>(d1)]);
+  std::swap(new_strides[static_cast<size_t>(d0)],
+            new_strides[static_cast<size_t>(d1)]);
+  return MakeStridedView(input, new_dims, new_strides, input->StorageOffset());
+}
+
+std::shared_ptr<Tensor> Tensor::MakePermuteViewNoGrad(
+    const std::shared_ptr<Tensor> &input, const std::vector<int64_t> &dims) {
+  CHECK_NOTNULL(input);
+  const int64_t ndim = static_cast<int64_t>(input->Dims().size());
+  CHECK_EQ(static_cast<int64_t>(dims.size()), ndim)
+      << "Tensor::Permute: number of dims in permutation (" << dims.size()
+      << ") does not match tensor rank (" << ndim << ").";
+
+  std::vector<bool> seen(static_cast<size_t>(ndim), false);
+  std::vector<int64_t> new_dims(static_cast<size_t>(ndim));
+  std::vector<int64_t> new_strides(static_cast<size_t>(ndim));
+  const auto &in_dims = input->Dims();
+  const auto &in_strides = input->Strides();
+  for (int64_t i = 0; i < ndim; ++i) {
+    const int64_t raw_d = dims[static_cast<size_t>(i)];
+    const int64_t d = raw_d < 0 ? raw_d + ndim : raw_d;
+    CHECK_GE(d, 0) << "Tensor::Permute: dim out of range (" << raw_d
+                   << " for ndim=" << ndim << ").";
+    CHECK_LT(d, ndim) << "Tensor::Permute: dim out of range (" << raw_d
+                      << " for ndim=" << ndim << ").";
+    CHECK(!seen[static_cast<size_t>(d)])
+        << "Tensor::Permute: duplicate dimension " << d << " in permutation.";
+    seen[static_cast<size_t>(d)] = true;
+    new_dims[static_cast<size_t>(i)] = in_dims[static_cast<size_t>(d)];
+    new_strides[static_cast<size_t>(i)] = in_strides[static_cast<size_t>(d)];
+  }
+  return MakeStridedView(input, new_dims, new_strides, input->StorageOffset());
+}
+
 Tensor::Tensor(const float *data, const std::vector<int64_t> &dims,
                DataType dtype, Device device)
     : dims_(dims), dtype_(dtype) {
@@ -1079,6 +1138,11 @@ std::shared_ptr<Tensor> Tensor::Slice(int64_t dim, int64_t start, int64_t end,
 
 std::shared_ptr<Tensor> Tensor::Transpose(int dim0, int dim1) {
   return std::make_shared<autograd::Transpose>(dim0, dim1)
+      ->Apply({shared_from_this()})[0];
+}
+
+std::shared_ptr<Tensor> Tensor::Permute(const std::vector<int64_t> &dims) {
+  return std::make_shared<autograd::Permute>(dims)
       ->Apply({shared_from_this()})[0];
 }
 
