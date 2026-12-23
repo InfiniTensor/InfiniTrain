@@ -100,15 +100,17 @@ SGD::SGD(const NamedParameterList &named_params, float learning_rate,
 }
 
 void SGD::InitMomentumBuffers() {
+  CHECK_GE(momentum_, 0.0f);
+  CHECK(!nesterov_ || (momentum_ > 0.0f && dampening_ == 0.0f))
+      << "Nesterov momentum requires momentum > 0 and dampening == 0";
   if (momentum_ == 0.0f) {
     return;
   }
-  CHECK(!nesterov_ || (momentum_ > 0.0f && dampening_ == 0.0f))
-      << "Nesterov momentum requires momentum > 0 and dampening == 0";
   CHECK(dampening_ >= 0.0f && dampening_ < 1.0f)
       << "Invalid dampening: " << dampening_;
 
   momentum_buffers_.reserve(params_.size());
+  momentum_initialized_.resize(params_.size(), false);
   for (const auto &param : params_) {
     // Zeros on the first step are equivalent to PyTorch's lazy clone because
     // Step() takes the first_step branch, which overwrites the buffer.
@@ -121,7 +123,6 @@ void SGD::InitMomentumBuffers() {
 
 void SGD::Step() {
   ++step_count_;
-  const bool first_step = step_count_ == 1;
 
   for (size_t i = 0; i < params_.size(); ++i) {
     auto param = params_[i];
@@ -133,10 +134,14 @@ void SGD::Step() {
     core::DeviceGuard guard(device);
     auto kernel =
         Dispatcher::Instance().GetKernel({device.type(), "SgdAccumulateGrad"});
+    const bool first_step = momentum_ != 0.0f && !momentum_initialized_[i];
     kernel.Call<void>(param->grad(), param,
                       momentum_ != 0.0f ? momentum_buffers_[i] : nullptr,
                       learning_rate_, momentum_, dampening_, weight_decay_,
                       nesterov_, first_step);
+    if (first_step) {
+      momentum_initialized_[i] = true;
+    }
   }
 }
 
@@ -154,6 +159,13 @@ std::unordered_map<std::string, std::shared_ptr<Tensor>> SGD::StateDict()
         parameter_names_.empty() ? std::to_string(i) : parameter_names_[i];
     state.emplace(std::string(kSgdMomentumBufferPrefix) + suffix,
                   momentum_buffers_[i]);
+    // Without dampening, updating a zero buffer is equivalent to cloning g.
+    if (dampening_ != 0.0f) {
+      auto flag = std::make_shared<Tensor>(std::vector<int64_t>{},
+                                           DataType::kINT64, Device());
+      *static_cast<int64_t *>(flag->DataPtr()) = momentum_initialized_[i];
+      state.emplace(std::string(kSgdInitializedPrefix) + suffix, flag);
+    }
   }
 
   auto step_tensor = std::make_shared<Tensor>(std::vector<int64_t>{},
@@ -169,18 +181,29 @@ void SGD::LoadStateDict(
   if (momentum_ == 0.0f) {
     return;
   }
+  const auto step = state_dict.find(std::string(kSgdStepKey));
+  step_count_ = 0;
+  if (step != state_dict.end()) {
+    const Tensor step_cpu = step->second->To(Device());
+    CHECK(step_cpu.Dtype() == DataType::kINT64 && step_cpu.NumElements() == 1);
+    step_count_ = *static_cast<const int64_t *>(step_cpu.DataPtr());
+  }
   for (size_t i = 0; i < momentum_buffers_.size(); ++i) {
     const auto suffix =
         parameter_names_.empty() ? std::to_string(i) : parameter_names_[i];
     const auto key = std::string(kSgdMomentumBufferPrefix) + suffix;
     CHECK(state_dict.contains(key)) << "Missing optimizer state: " << key;
     momentum_buffers_[i]->CopyFrom(state_dict.at(key));
-  }
-
-  const std::string step_key(kSgdStepKey);
-  if (state_dict.contains(step_key)) {
-    const Tensor step_cpu = state_dict.at(step_key)->To(Device());
-    step_count_ = *static_cast<const int64_t *>(step_cpu.DataPtr());
+    // Older checkpoints only recorded the global step.
+    momentum_initialized_[i] = step_count_ > 0;
+    const auto flag =
+        state_dict.find(std::string(kSgdInitializedPrefix) + suffix);
+    if (flag != state_dict.end()) {
+      const Tensor value = flag->second->To(Device());
+      CHECK(value.Dtype() == DataType::kINT64 && value.NumElements() == 1);
+      momentum_initialized_[i] =
+          *static_cast<const int64_t *>(value.DataPtr()) != 0;
+    }
   }
 }
 

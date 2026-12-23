@@ -69,6 +69,7 @@ inline constexpr std::string_view kAdamStepKey = "adam.t";
 
 inline constexpr std::string_view kSgdOptimizerPrefix = "sgd.";
 inline constexpr std::string_view kSgdMomentumBufferPrefix = "sgd.momentum.";
+inline constexpr std::string_view kSgdInitializedPrefix = "sgd.initialized.";
 inline constexpr std::string_view kSgdStepKey = "sgd.t";
 
 // Checkpoint serialization distinguishes optimizer tensors from model tensors
@@ -86,7 +87,7 @@ inline bool IsOptimizerStepKey(std::string_view key) {
 // Per-parameter state keys carry the parameter name after this prefix.
 inline std::string_view OptimizerParameterStatePrefix(std::string_view key) {
   for (const auto prefix : {kAdamFirstMomentPrefix, kAdamSecondMomentPrefix,
-                            kSgdMomentumBufferPrefix}) {
+                            kSgdMomentumBufferPrefix, kSgdInitializedPrefix}) {
     if (key.starts_with(prefix)) {
       return prefix;
     }
@@ -137,12 +138,11 @@ class SGD : public Optimizer {
   float dampening_ = 0.0f;
   float weight_decay_ = 0.0f;
   bool nesterov_ = false;
-  // Number of completed Step() calls; 0 means the next update is the first one,
-  // where PyTorch clones the gradient into the momentum buffer instead of
-  // blending it with a zero buffer.
+  // Step calls and first gradients can differ for conditionally used
+  // parameters.
   int64_t step_count_ = 0;
-  // Allocated lazily in the constructor only when momentum_ != 0.
   std::vector<std::shared_ptr<Tensor>> momentum_buffers_;
+  std::vector<bool> momentum_initialized_;
 };
 
 class Adam : public Optimizer {

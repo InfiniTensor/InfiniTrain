@@ -2,6 +2,7 @@
 
 #include <map>
 #include <ostream>
+#include <string_view>
 #include <utility>
 
 #include "glog/logging.h"
@@ -63,7 +64,10 @@ ShardedStateDict BuildOptimizerShardedStateDict(
     }
     const auto global_key = std::string(state_prefix) + global_parameter_key;
 
-    auto info = model_state.tensors.at(global_parameter_key);
+    // First-gradient flags are scalars even when the parameter is sharded.
+    auto info = state_prefix == optimizers::kSgdInitializedPrefix
+                    ? MakeShardedTensor(global_key, tensor->Dtype(), {})
+                    : model_state.tensors.at(global_parameter_key);
     info.key = global_key;
     info.local_key = local_key;
     info.local_tensor = nullptr;
