@@ -18,6 +18,7 @@
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/layout_feedback.h"
 #include "infini_train/include/nn/init.h"
 #include "infini_train/include/nn/modules/module.h"
 #include "infini_train/include/nn/parallel/global.h"
@@ -27,6 +28,7 @@
 #include "infini_train/include/nn/parallel/reduce_op_type.h"
 #include "infini_train/include/nn/parallel/utils.h"
 #include "infini_train/include/nn/parallel/work.h"
+#include "infini_train/include/strided_copy.h"
 #include "infini_train/include/tensor.h"
 
 namespace infini_train::nn::parallel {
@@ -96,8 +98,8 @@ std::shared_ptr<Tensor> Reduce(const std::shared_ptr<Tensor> &tensor) {
       ProcessGroupFactory::Instance(device.type())
           ->Get(GetTensorParallelProcessGroupName(device.Rank().GlobalRank()));
 
-  auto output = std::make_shared<Tensor>(*tensor);
-
+  // AllReduce writes in place. A Tensor copy would still alias the input.
+  auto output = layout::CloneContiguous(tensor, /*record_feedback=*/false);
   tp_group->AllReduce(output, comm::ReduceOpType::kSum, false);
   return output;
 }
@@ -195,6 +197,13 @@ class ReduceFromTPRegion : public autograd::Function {
   };
 };
 
+// Sequence chunks are contiguous byte ranges in [S, B, H] order.
+std::shared_ptr<Tensor> ToSequenceMajor(const std::shared_ptr<Tensor> &tensor) {
+  return layout::MaterializeContiguous(tensor->Transpose(0, 1),
+                                       LayoutEvent::kGateMaterialize,
+                                       "ToSequenceMajor", 0);
+}
+
 class ReduceScatterToSPRegion : public autograd::Function {
  public:
   static constexpr char kType[] = "ReduceScatterToSPRegionFunction";
@@ -203,16 +212,14 @@ class ReduceScatterToSPRegion : public autograd::Function {
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override {
-    // FIXME(zbl): Megatron-LM keeps tensor as [S, B, H] by default
-    return {ReduceScatterAlongFirstDim(input_tensors[0]->Transpose(0, 1))
+    return {ReduceScatterAlongFirstDim(ToSequenceMajor(input_tensors[0]))
                 ->Transpose(0, 1)};
   };
 
   std::vector<std::shared_ptr<Tensor>> Backward(
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override {
-    // FIXME(zbl): Megatron-LM keeps tensor as [S, B, H] by default
     return {
-        GatherAlongFirstDim(grad_outputs[0]->Transpose(0, 1))->Transpose(0, 1)};
+        GatherAlongFirstDim(ToSequenceMajor(grad_outputs[0]))->Transpose(0, 1)};
   };
 };
 
@@ -224,15 +231,13 @@ class GatherFromSPRegion : public autograd::Function {
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override {
-    // FIXME(zbl): Megatron-LM keeps tensor as [S, B, H] by default
-    return {GatherAlongFirstDim(input_tensors[0]->Transpose(0, 1))
+    return {GatherAlongFirstDim(ToSequenceMajor(input_tensors[0]))
                 ->Transpose(0, 1)};
   };
 
   std::vector<std::shared_ptr<Tensor>> Backward(
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override {
-    // FIXME(zbl): Megatron-LM keeps tensor as [S, B, H] by default
-    return {ReduceScatterAlongFirstDim(grad_outputs[0]->Transpose(0, 1))
+    return {ReduceScatterAlongFirstDim(ToSequenceMajor(grad_outputs[0]))
                 ->Transpose(0, 1)};
   };
 };
@@ -339,9 +344,10 @@ std::shared_ptr<Tensor> GemmWhileReduceScatter(
   const int size = global::GetTensorParallelSize();
   const int rank = group->GetGroupRank(input->GetDevice().Rank().GlobalRank());
   for (int shard = 0; shard < size; ++shard) {
-    auto partial = gemm(SequenceChunk(input, shard, size));
-    // Work does not own tensor storage. Retain every partial until the caller
-    // has queued the final communication wait on the compute stream.
+    auto partial = layout::MaterializeContiguous(
+        gemm(SequenceChunk(input, shard, size)), LayoutEvent::kGateMaterialize,
+        "GemmWhileReduceScatter", shard);
+    // Only the last Work is joined, so keep all in-place reductions alive.
     partials.push_back(partial);
     // Reduce waits for this GEMM's output on the communication stream. Do not
     // wait here: the next shard's GEMM can overlap the current reduction.
@@ -378,8 +384,7 @@ class LinearWithGradAccumulationAndAsyncCommunication
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &inputs) override {
     CHECK_EQ(inputs.size(), bias_ ? 3 : 2);
-    // FIXME(zbl): Megatron-LM keeps tensor as [S, B, H] by default
-    const auto input_sequence_major = inputs[0]->Transpose(0, 1);
+    const auto input_sequence_major = ToSequenceMajor(inputs[0]);
     const auto &weight = inputs[1];
     const auto bias = bias_ ? inputs[2] : nullptr;
     const auto &config = global::GetModelParallelConfig();
@@ -430,8 +435,7 @@ class LinearWithGradAccumulationAndAsyncCommunication
   std::vector<std::shared_ptr<Tensor>> Backward(
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override {
     CHECK_EQ(grad_outputs.size(), 1);
-    // FIXME(zbl): Megatron-LM keeps tensor as [S, B, H] by default
-    auto grad_output_sequence_major = grad_outputs[0]->Transpose(0, 1);
+    auto grad_output_sequence_major = ToSequenceMajor(grad_outputs[0]);
     const auto saved = ctx_.GetSavedTensors();
     const auto &saved_input = saved[0];
     const auto &weight = saved[1];
@@ -464,11 +468,10 @@ class LinearWithGradAccumulationAndAsyncCommunication
       }
     }
 
-    // FIXME(zbl): Megatron-LM keeps tensor as [S, B, H] by default
     const auto local_input_sequence_major =
-        need_weight ? saved_input->Transpose(0, 1) : nullptr;
-    // Keep the send buffer alive until the asynchronous AllGather is joined
-    // onto the compute stream; Work does not retain tensor storage.
+        need_weight ? ToSequenceMajor(saved_input) : nullptr;
+    // Keep the local send buffer alive until the asynchronous AllGather is
+    // joined.
     auto input_sequence_major = local_input_sequence_major;
     std::shared_ptr<Work> input_gather_work;
     if (need_weight && column_parallel_) {

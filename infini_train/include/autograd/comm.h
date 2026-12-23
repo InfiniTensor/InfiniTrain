@@ -15,6 +15,7 @@ enum class ReduceOpType : int8_t;
 namespace infini_train {
 
 class Tensor;
+enum class DataType : int8_t;
 
 namespace nn::parallel {
 class ProcessGroup;
@@ -72,6 +73,24 @@ class AlltoAll : public autograd::Function {
   const nn::parallel::ProcessGroup *pg_ = nullptr;
 };
 
+// Collectives need a tensor on every participating device, even when only
+// some outputs are reachable from the loss. Save metadata without retaining
+// output tensors and their autograd graphs.
+class CollectiveGradients {
+ public:
+  void Save(const std::vector<std::shared_ptr<Tensor>> &outputs);
+  std::vector<std::shared_ptr<Tensor>> Complete(
+      const std::vector<std::shared_ptr<Tensor>> &grad_outputs) const;
+
+ private:
+  struct Output {
+    std::vector<int64_t> dims;
+    DataType dtype;
+    Device device;
+  };
+  std::vector<Output> outputs_;
+};
+
 class Scatter : public autograd::Function {
  public:
   static constexpr char kType[] = "ScatterFunction";
@@ -91,6 +110,7 @@ class Scatter : public autograd::Function {
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
  private:
+  CollectiveGradients gradients_;
   const infini_train::nn::parallel::ProcessGroup *pg_ = nullptr;
   std::vector<Device> target_gpus_;
   Device input_device_;
@@ -115,9 +135,11 @@ class Gather : public autograd::Function {
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
  private:
+  CollectiveGradients gradients_;
   const infini_train::nn::parallel::ProcessGroup *pg_ = nullptr;
   Device target_device_;
   std::vector<Device> input_gpus_;
+  std::vector<int64_t> input_sizes_;
   int64_t dim_ = 0;
   bool unsqueezed_scalar_ = false;
 };
@@ -141,6 +163,7 @@ class Broadcast : public autograd::Function {
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
  private:
+  CollectiveGradients gradients_;
   const infini_train::nn::parallel::ProcessGroup *pg_ = nullptr;
   std::vector<Device> target_gpus_;
   int64_t num_inputs_ = 0;
@@ -166,6 +189,7 @@ class ReduceAddCoalesced : public autograd::Function {
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
  private:
+  CollectiveGradients gradients_;
   const infini_train::nn::parallel::ProcessGroup *pg_ = nullptr;
   Device destination_;
   std::vector<Device> target_gpus_;
