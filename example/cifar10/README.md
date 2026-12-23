@@ -277,7 +277,11 @@ python3 scripts/precision_check/cifar10_model_parity.py \
 
 The reference scripts use PyTorch 2.6, torchvision 0.21 and NumPy. The script exits with status 1 on a threshold violation after writing `metrics.json`. Optimizer metrics cover named parameters only. BatchNorm buffers have a separate comparison. For the original 16 cases, run each model on CPU and CUDA at (batch, side) = (1, 32), (8, 32), (128, 32), (8, 64), using (1, 64) for MobileNetV2 to keep the last training BatchNorm valid. Set both `--height` and `--width` to the side length and choose a separate output directory for each case.
 
-The default uses the shared residual initialization setting and torchvision weights. Add `--nonzero-residual` to reproduce the earlier ResNet-18 initialization or `--init training` to initialize convolutions with the same fan-in uniform distribution as the training example. Both implementations load identical weights in each run.
+ResNet-18 uses the shared residual initialization setting and torchvision weights by default. Add `--nonzero-residual` for the earlier ResNet-18 initialization or `--init training` for fan-in uniform convolution weights.
+
+MobileNetV2 defaults to `--init training`. Its convolution weights use fan-in uniform initialization. The C++ example and PyTorch reference read the initial BatchNorm affine values from `model_config.json`. Inside inverted residual blocks the scale and bias before ReLU6 start at 0.25 and 0.5. The projection scale starts at 0.01 only on skip branches. The final Conv-BN-ReLU6 uses a smaller bias of 0.25 to keep the activation nonlinear with small feature maps. All scales and biases remain trainable. Each comparison starts both implementations from the same exported weights.
+
+To reproduce the earlier MobileNetV2 parity experiment, use `--init torchvision` (fan-out normal convolutions and standard BN). For the earlier CIFAR-10 training baseline, set `relu6_bn_scale` and `residual_bn_scale` to 1 and both `relu6_bn_bias` and `head_bn_bias` to 0 in the shared configuration before starting a fresh run. Loading a checkpoint restores its saved parameters.
 
 For MobileNetV2, `--dump-features` also records `relu6_diagnostic`. After the standard comparison, it repeats the first PyTorch backward pass with the InfiniTrain ReLU6 masks to measure their effect on gradients. Only the original independent pass contributes to the verdict.
 
