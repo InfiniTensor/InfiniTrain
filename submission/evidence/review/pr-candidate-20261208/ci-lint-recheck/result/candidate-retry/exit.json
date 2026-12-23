@@ -1,0 +1,11 @@
+{
+  "arm_assessments": {
+    "clang-tidy": "pass",
+    "iwyu": "pass"
+  },
+  "end_utc": "2026-12-08T12:45:06+00:00",
+  "exit_code": 0,
+  "run_id": "infinitrain-lint-20261208-5af886d14c5d-t22142cd0",
+  "start_utc": "2026-12-08T12:35:59+00:00",
+  "wall_seconds": 547.25
+}

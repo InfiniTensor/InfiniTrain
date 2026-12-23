@@ -1,0 +1,65 @@
+{
+  "topic": {
+    "url": "https://gxtctab8no8.feishu.cn/wiki/KKkFw60JfiP9NokIuiScjxaFnsd#MNGDdNkQrof6gdxlE2bcQscDnqg",
+    "title": "🐴 【2026 秋季人工智能大赛】InfiniTrain 小型视觉模型训练支持 - 飞书云文档",
+    "update": "最新修改时间为12月01日",
+    "thresholds": [
+      [
+        "对比项",
+        "判据"
+      ],
+      [
+        "Forward logits",
+        "CPU max_abs <= 1e-4；CUDA max_abs <= 1e-3 且 relative L2 <= 1e-4"
+      ],
+      [
+        "Loss",
+        "max_abs <= 1e-5"
+      ],
+      [
+        "参数梯度",
+        "CPU relative L2 <= 1e-4；CUDA <= 1e-3"
+      ],
+      [
+        "Optimizer Step 后参数",
+        "max_abs <= 1e-5"
+      ],
+      [
+        "BatchNorm running stats",
+        "max_abs <= 1e-5"
+      ],
+      [
+        "多 step loss",
+        "每 step 相对偏差 <= 1e-2，趋势一致"
+      ]
+    ],
+    "scope_line": "CPU 与 CUDA 两列判据需同时满足，仅在单一设备上达标视为未通过。仅约束数值对齐，不要求在 CPU 上完成完整的 20 epoch 训练。",
+    "acceptance": "六、验收要求\n验收标准\n•\n基线已有的 GPT-2 / LLaMA3 / MNIST 构建与测试全部保持通过，不破坏现有公共接口；\n•\nConv2d、BatchNorm2d、MaxPool2d、AdaptiveAvgPool2d、ReLU / ReLU6 在 CPU 与 CUDA 上前向、反向正确；其中有参数的算子（Conv2d、BatchNorm2d）梯度可被 Optimizer 正常更新；\n•\nConv2d 支持分组卷积，Depthwise（groups = in_channels）与 1x1 Pointwise 可用且梯度正确；\n•\nModule 支持 train() / eval() 递归切换，BatchNorm 两种模式行为正确，running statistics 更新与保存一致；\n•\nResNet-18 在 CIFAR-10 上完成 CPU 与 CUDA 端到端训练，每个 epoch 结束评估测试集，以第 20 个 epoch 的测试精度为准，使用基准增强配置时不低于 80%（不使用增强则不低于 75%）；\n•\nMobileNetV2（width_mult = 1.0）完成 CPU 与 CUDA 端到端训练，分组卷积结构前向与反向正确，以第 20 个 epoch 的测试精度为准，使用基准增强配置时不低于 70%（不使用增强则不低于 65%）；\n•\nCheckpoint 保存、加载与断点续训可用，加载后参数与 BatchNorm 状态逐元素一致，续训曲线连续；\n•\nResNet-18 双卡 DDP 训练可用，梯度同步与单卡一致（同输入 allreduce 后梯度逐元素误差 <= 1e-5），数据分片不重叠且覆盖全量；\n•\n数值对齐满足第三节第5小节阈值表，或给出经认可的根因分析；\n•\n单元测试、训练与评测流程可按文档复现，测试在 CPU-only 环境可跑通（CUDA 用例自动 skip）；\n•\n性能方面：基于相同模型、硬件与训练配置对比——给出 CPU / CUDA 吞吐、峰值显存与同配置 PyTorch 的比值；ResNet-18 单卡 CUDA 训练吞吐相对 PyTorch 的参考目标为：使用 cuDNN 时不低于 60%，自写 kernel 时不低于 25%；DDP 双卡相对单卡加速比不低于 1.5。以上为参考目标，具体以实际测试结果为准，未达标需说明瓶颈归因。\n提交要求\n•\n代码以 PR 形式提交至 InfiniTrain 仓库，结构清晰，具备基本可 review 性，PR 需通过 CI；新增与修改的代码遵循仓库已有的格式化与 lint 配置（如 clang-format / clang-tidy），PR 不包含与本题无关的格式化改动；算子接口、Module、网络结构、Dataset、训练示例与 CPU / CUDA Kernel 实现均在该仓库内提交；\n•\n报告提交至：jiyiming@qiyuanlab.com；\n•\n对齐权重与中间数据使用 .safetensors 或 .bin，统一存放于 example/cifar10/weights/，不提交大体积文件；\n•\n构建需覆盖实际使用 GPU 的 compute capability（例如 RTX 5090 为 sm_120，需 CUDA 12.8 及以上），CMAKE_CUDA_ARCHITECTURES 的设置需在文档中说明。",
+    "qualification": "入围基准为满足【六、验收要求】的队伍，其中加分项为附加得分的标准。每题最多有 3 个获奖名额。",
+    "observed_at": "2026-12-02T20:36:16+08:00",
+    "capture": "浏览器已渲染页面文字及表格单元格文本"
+  },
+  "guide": {
+    "url": "https://www.infinitensor.com/contests/autumn2026#2-%E8%AE%AD%E7%BB%83%E7%B3%BB%E7%BB%9F%E8%B5%9B%E9%81%93",
+    "observed_at": "2026-12-02T20:37:39+08:00",
+    "capture": "浏览器已渲染的官网训练赛道提交要求和中期节点",
+    "track_submission": "提交方式：\n\n分支命名需命名为：2026-fall-<GitHub ID>-<赛题号>，例如 ID 为 ABC 的选手选择并提交 T2-2-1 赛题，则该分支需命名为：2026-fall-ABC-T2-2-1\n\nPR 命名规范：[2026秋季][赛题号] GitHub ID\n\nPR 描述中需附上：\n\n该赛题在每个实现的平台上的输出或测试结果的截图\n\n赛题报告\n\n署名的 HONOR_CODE.md 和 其中提及的 REFERENCE.md\n\n其他要求会在之后进行补充与细化",
+    "midterm": "每个赛道每个参赛小组需在2026年12月25日24点前提交中期报告。中期报告需包含：\n\n  - 小组名称与所有成员\n\n  - 所选的赛题\n\n  - 截至撰写时各个赛题的进度与完成情况\n\n  - 中期报告没有字数要求，简明扼要、表述清晰即可\n\n  - **提交要求与方式：**\n\n      - 报告文件命名要求：**\\<小组名称\\>\\_\\<赛道名称\\>\\_中期报告\\.pdf**\n\n      - 提交方式：InfiniTensor 网站上提交。“赛题报名” \\-\\-\\> “我的赛题”"
+  },
+  "registration": {
+    "url": "https://www.infinitensor.com/contests/autumn2026",
+    "observed_at": "2026-12-02T20:39:59+08:00",
+    "view": [
+      "赛题报名",
+      "训练系统赛道"
+    ],
+    "columns": [
+      "序号",
+      "赛题"
+    ],
+    "row": [
+      "2",
+      "InfiniTrain 视觉模型训练支持"
+    ]
+  }
+}

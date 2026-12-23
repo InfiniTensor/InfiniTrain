@@ -1,0 +1,42 @@
+{
+  "tree": "5af886d14c5d6935dc877fb96bfa4baf5a349272",
+  "source_task": "t_8f8759be",
+  "archive": "InfiniTrain-5af886d-CPU-FP32-evidence-20261208.zip",
+  "archive_sha256": "5b805652cbfa73c93aa442545d306274f29fe3646f52795c49494dd5b232bc97",
+  "compressed_bytes": 610844,
+  "uncompressed_bytes": 3787230,
+  "members": 58,
+  "root_sha256_entries": 57,
+  "root_sha256sums_sha256": "5298050b3593ab245897d778c498eee7ab8cb48cf4e7c820268156b90626b79f",
+  "member_provenance_byte_matches": 56,
+  "source_team_sha256_entries_rechecked": 138,
+  "source_team_sha256sums_sha256": "01091c9ec7d76b00d129efdf7ecd3c757bc87364d87f83042961dfe917b72633",
+  "original_frozen_review_archive_sha256": "3bb7dd01ad783fa0a43bcf52b546ff30e1806fd6fd9a2b19819348c16a5e1987",
+  "repeat_build_byte_identical": true,
+  "zip_crc_ok": true,
+  "clean_unpacks": {
+    "python_zipfile_verify_exit": 0,
+    "unzip_verify_exit": 0,
+    "verifier_stdout_byte_identical": true
+  },
+  "negative_controls": {
+    "modified_report_verify_exit": 1,
+    "unlisted_member_verify_exit": 1,
+    "wrong_tensor_verdict_rejudge_exit": 1
+  },
+  "verification_scope": "复判已记录的张量误差与 loss，核对评分报告、原命令退出码及快照摘要",
+  "results": {
+    "scoring_passed": 2,
+    "scoring_exceeded": 4,
+    "comparison_rows": 3080,
+    "thresholded_tensor_rows": 1760,
+    "first_step_gradient_failures": 347,
+    "first_step_update_failures": 129,
+    "relative_loss_failures": 1,
+    "loss_trend_failures": 0,
+    "historical_reports_byte_identical": 6,
+    "pytorch_self_rows_exact_zero": 1422,
+    "repeated_comparison_exit": 1,
+    "repeated_comparison_byte_identical": true
+  }
+}

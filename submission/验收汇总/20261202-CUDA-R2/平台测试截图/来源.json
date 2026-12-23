@@ -1,0 +1,280 @@
+{
+  "version": "conv-batch",
+  "review_zip_sha256": "3bb7dd01ad783fa0a43bcf52b546ff30e1806fd6fd9a2b19819348c16a5e1987",
+  "machine_tar_sha256": "21c8262fa9d7649b7ede5ea4c91a9956242a63d5233902846e8d3f536dca8439",
+  "source": "冻结实测日志的逐用例终态输出，截图于复核时生成",
+  "platforms": {
+    "cpu": {
+      "platform": "CPU",
+      "started_utc": "2026-12-01T09:21:53+00:00",
+      "started_beijing": "2026-12-01 17:21:53",
+      "source_archive": "machine_tar",
+      "source_member": "accept/ctest-cpu.xml",
+      "source_sha256": "7279ebdd9e741a53fadbc417d5e1a0bd6030baba622e886e46dac5a7d82307c1",
+      "test_output": [
+        {
+          "source_case": "CPU/Conv2dTest.ForwardAndGradients/1-byte object <00>",
+          "line": "[       OK ] CPU/Conv2dTest.ForwardAndGradients/0 (0 ms)"
+        },
+        {
+          "source_case": "CPU/Conv2dTest.SelectiveGradients/1-byte object <00>",
+          "line": "[       OK ] CPU/Conv2dTest.SelectiveGradients/0 (0 ms)"
+        },
+        {
+          "source_case": "CPU/Conv2dTest.PointwiseKeepsFloat32Precision/1-byte object <00>",
+          "line": "[       OK ] CPU/Conv2dTest.PointwiseKeepsFloat32Precision/0 (0 ms)"
+        },
+        {
+          "source_case": "CPU/Conv2dTest.NonDefaultStream/1-byte object <00>",
+          "line": "[  SKIPPED ] CPU/Conv2dTest.NonDefaultStream/0 (0 ms)"
+        },
+        {
+          "source_case": "CPU/BatchNorm2dTest.ModuleModesRecurseWithoutChangingParameters/1-byte object <00>",
+          "line": "[       OK ] CPU/BatchNorm2dTest.ModuleModesRecurseWithoutChangingParameters/0 (0 ms)"
+        },
+        {
+          "source_case": "CPU/BatchNorm2dTest.TrainForwardBackwardAndUnbiasedRunningVariance/1-byte object <00>",
+          "line": "[       OK ] CPU/BatchNorm2dTest.TrainForwardBackwardAndUnbiasedRunningVariance/0 (0 ms)"
+        },
+        {
+          "source_case": "CPU/BatchNorm2dTest.EvalBackwardUsesForwardStatisticsAfterTraining/1-byte object <00>",
+          "line": "[       OK ] CPU/BatchNorm2dTest.EvalBackwardUsesForwardStatisticsAfterTraining/0 (0 ms)"
+        },
+        {
+          "source_case": "CPU/BatchNorm2dTest.LoadsBuffersAndPreservesInt64CounterOnDtypeConversion/1-byte object <00>",
+          "line": "[       OK ] CPU/BatchNorm2dTest.LoadsBuffersAndPreservesInt64CounterOnDtypeConversion/0 (0 ms)"
+        },
+        {
+          "source_case": "CPU/BatchNorm2dTest.LargeNchwReductionMatchesDoubleReference/1-byte object <00>",
+          "line": "[       OK ] CPU/BatchNorm2dTest.LargeNchwReductionMatchesDoubleReference/0 (0 ms)"
+        },
+        {
+          "source_case": "CPU/BatchNorm2dTest.SupportsEvalWithOneValueAndRejectsInvalidTrainingInput/1-byte object <00>",
+          "line": "[       OK ] CPU/BatchNorm2dTest.SupportsEvalWithOneValueAndRejectsInvalidTrainingInput/0 (306 ms)"
+        },
+        {
+          "source_case": "CPU/BatchNorm2dTest.UsesSelectedCudaStream/1-byte object <00>",
+          "line": "[  SKIPPED ] CPU/BatchNorm2dTest.UsesSelectedCudaStream/0 (0 ms)"
+        },
+        {
+          "source_case": "CPU/VisionPoolingActivationsTest.ReluBoundaryAndBackward/1-byte object <00>",
+          "line": "[       OK ] CPU/VisionPoolingActivationsTest.ReluBoundaryAndBackward/0 (0 ms)"
+        },
+        {
+          "source_case": "CPU/VisionPoolingActivationsTest.Relu6BoundaryAndBackward/1-byte object <00>",
+          "line": "[       OK ] CPU/VisionPoolingActivationsTest.Relu6BoundaryAndBackward/0 (0 ms)"
+        },
+        {
+          "source_case": "CPU/VisionPoolingActivationsTest.MaxPoolOverlapAndFirstTie/1-byte object <00>",
+          "line": "[       OK ] CPU/VisionPoolingActivationsTest.MaxPoolOverlapAndFirstTie/0 (0 ms)"
+        },
+        {
+          "source_case": "CPU/VisionPoolingActivationsTest.MaxPoolPaddingDoesNotSelectZero/1-byte object <00>",
+          "line": "[       OK ] CPU/VisionPoolingActivationsTest.MaxPoolPaddingDoesNotSelectZero/0 (0 ms)"
+        },
+        {
+          "source_case": "CPU/VisionPoolingActivationsTest.MaxPoolDefaultStrideIsKernelSize/1-byte object <00>",
+          "line": "[       OK ] CPU/VisionPoolingActivationsTest.MaxPoolDefaultStrideIsKernelSize/0 (0 ms)"
+        },
+        {
+          "source_case": "CPU/VisionPoolingActivationsTest.AdaptiveAverageOverlapAndBackward/1-byte object <00>",
+          "line": "[       OK ] CPU/VisionPoolingActivationsTest.AdaptiveAverageOverlapAndBackward/0 (0 ms)"
+        },
+        {
+          "source_case": "CPU/VisionPoolingActivationsTest.AdaptiveAverageGlobal/1-byte object <00>",
+          "line": "[       OK ] CPU/VisionPoolingActivationsTest.AdaptiveAverageGlobal/0 (0 ms)"
+        },
+        {
+          "source_case": "CPU/VisionPoolingActivationsTest.AddAndFlattenAutograd/1-byte object <00>",
+          "line": "[       OK ] CPU/VisionPoolingActivationsTest.AddAndFlattenAutograd/0 (0 ms)"
+        }
+      ],
+      "vision": {
+        "OK": 17,
+        "SKIPPED": 2,
+        "FAILED": 0
+      },
+      "ordinary": [
+        {
+          "case": "resnet18-b1-s64",
+          "passed": true,
+          "failures": 0,
+          "source_member": "review/conv-batch-review/runs/conv-batch/cpu-control/cases/resnet18-b1-s64/ordinary.json",
+          "sha256": "7aece84decd619b6e87c5c439d882a4c12df036dc374b3f7f679900fbfbe1c22"
+        },
+        {
+          "case": "resnet18-b8-s32",
+          "passed": false,
+          "failures": 22,
+          "source_member": "review/conv-batch-review/runs/conv-batch/cpu-control/cases/resnet18-b8-s32/ordinary.json",
+          "sha256": "6e279aa0cb4b61741cef7ab2e7e1dd764e6a115a631a6fb8537b34845d9e267a"
+        },
+        {
+          "case": "resnet18-b128-s32",
+          "passed": false,
+          "failures": 65,
+          "source_member": "review/conv-batch-review/runs/conv-batch/cpu-control/cases/resnet18-b128-s32/ordinary.json",
+          "sha256": "334f9a918d89719ab47a7c596d052be1f9c48c0186b6c12226bcee97098adc16"
+        },
+        {
+          "case": "mobilenet_v2-b1-s64",
+          "passed": true,
+          "failures": 0,
+          "source_member": "review/conv-batch-review/runs/conv-batch/cpu-control/cases/mobilenet_v2-b1-s64/ordinary.json",
+          "sha256": "f784b8a948016a3f6b34725ca42a8726bc38c90e230ba927944036bafefddae9"
+        },
+        {
+          "case": "mobilenet_v2-b8-s32",
+          "passed": false,
+          "failures": 179,
+          "source_member": "review/conv-batch-review/runs/conv-batch/cpu-control/cases/mobilenet_v2-b8-s32/ordinary.json",
+          "sha256": "d073f84a1bd608582168240aab5cba11496c0859b1a3b5a2ec869e5ea796b204"
+        },
+        {
+          "case": "mobilenet_v2-b128-s32",
+          "passed": false,
+          "failures": 211,
+          "source_member": "review/conv-batch-review/runs/conv-batch/cpu-control/cases/mobilenet_v2-b128-s32/ordinary.json",
+          "sha256": "815d467fd25ed38d84fac9b8914378103a239b985a9305fa5f31728f019035d0"
+        }
+      ],
+      "screenshot_sha256": "b8e95ea4c125facd153e6d15d0d5fd20bdbf5e7326a2a43e0f27515f9788d5e3"
+    },
+    "cuda": {
+      "platform": "NVIDIA GeForce RTX 5090 / CUDA",
+      "started_utc": "2026-12-01T09:21:59+00:00",
+      "started_beijing": "2026-12-01 17:21:59",
+      "source_archive": "review_zip",
+      "source_member": "review/conv-batch-review/runs/conv-batch/last-ctest-cuda.log",
+      "source_sha256": "fa9f352dbdb5d363cd509c79639a6b2959bc3a7e46e89a48a410bb9fb5b8e2d6",
+      "test_output": [
+        {
+          "source_line": 998,
+          "line": "[       OK ] CUDA/Conv2dTest.ForwardAndGradients/0 (508 ms)"
+        },
+        {
+          "source_line": 1000,
+          "line": "[       OK ] CUDA/Conv2dTest.SelectiveGradients/0 (0 ms)"
+        },
+        {
+          "source_line": 1002,
+          "line": "[       OK ] CUDA/Conv2dTest.PointwiseKeepsFloat32Precision/0 (6 ms)"
+        },
+        {
+          "source_line": 1004,
+          "line": "[       OK ] CUDA/Conv2dTest.NonDefaultStream/0 (0 ms)"
+        },
+        {
+          "source_line": 1009,
+          "line": "[       OK ] CUDA/BatchNorm2dTest.ModuleModesRecurseWithoutChangingParameters/0 (7 ms)"
+        },
+        {
+          "source_line": 1011,
+          "line": "[       OK ] CUDA/BatchNorm2dTest.TrainForwardBackwardAndUnbiasedRunningVariance/0 (0 ms)"
+        },
+        {
+          "source_line": 1013,
+          "line": "[       OK ] CUDA/BatchNorm2dTest.EvalBackwardUsesForwardStatisticsAfterTraining/0 (0 ms)"
+        },
+        {
+          "source_line": 1015,
+          "line": "[       OK ] CUDA/BatchNorm2dTest.LoadsBuffersAndPreservesInt64CounterOnDtypeConversion/0 (0 ms)"
+        },
+        {
+          "source_line": 1017,
+          "line": "[       OK ] CUDA/BatchNorm2dTest.LargeNchwReductionMatchesDoubleReference/0 (0 ms)"
+        },
+        {
+          "source_line": 1022,
+          "line": "[  SKIPPED ] CUDA/BatchNorm2dTest.SupportsEvalWithOneValueAndRejectsInvalidTrainingInput/0 (0 ms)"
+        },
+        {
+          "source_line": 1024,
+          "line": "[       OK ] CUDA/BatchNorm2dTest.UsesSelectedCudaStream/0 (0 ms)"
+        },
+        {
+          "source_line": 1029,
+          "line": "[       OK ] CUDA/VisionPoolingActivationsTest.ReluBoundaryAndBackward/0 (0 ms)"
+        },
+        {
+          "source_line": 1031,
+          "line": "[       OK ] CUDA/VisionPoolingActivationsTest.Relu6BoundaryAndBackward/0 (0 ms)"
+        },
+        {
+          "source_line": 1033,
+          "line": "[       OK ] CUDA/VisionPoolingActivationsTest.MaxPoolOverlapAndFirstTie/0 (0 ms)"
+        },
+        {
+          "source_line": 1035,
+          "line": "[       OK ] CUDA/VisionPoolingActivationsTest.MaxPoolPaddingDoesNotSelectZero/0 (0 ms)"
+        },
+        {
+          "source_line": 1037,
+          "line": "[       OK ] CUDA/VisionPoolingActivationsTest.MaxPoolDefaultStrideIsKernelSize/0 (0 ms)"
+        },
+        {
+          "source_line": 1039,
+          "line": "[       OK ] CUDA/VisionPoolingActivationsTest.AdaptiveAverageOverlapAndBackward/0 (0 ms)"
+        },
+        {
+          "source_line": 1041,
+          "line": "[       OK ] CUDA/VisionPoolingActivationsTest.AdaptiveAverageGlobal/0 (0 ms)"
+        },
+        {
+          "source_line": 1043,
+          "line": "[       OK ] CUDA/VisionPoolingActivationsTest.AddAndFlattenAutograd/0 (0 ms)"
+        }
+      ],
+      "vision": {
+        "OK": 18,
+        "SKIPPED": 1,
+        "FAILED": 0
+      },
+      "ordinary": [
+        {
+          "case": "resnet18-b1-s64",
+          "passed": true,
+          "failures": 0,
+          "source_member": "review/conv-batch-review/runs/conv-batch/parity/compare-resnet18-b1-s64.json",
+          "sha256": "179b3797594efadb97347164778a337d5d8b172c2de5fdd827fa091dffd77121"
+        },
+        {
+          "case": "resnet18-b8-s32",
+          "passed": false,
+          "failures": 103,
+          "source_member": "review/conv-batch-review/runs/conv-batch/parity/compare-resnet18-b8-s32.json",
+          "sha256": "099d79abd9f63a29be4d97de268f90d9fcbf0b81520fcbf8718af5b3d031ea39"
+        },
+        {
+          "case": "resnet18-b128-s32",
+          "passed": false,
+          "failures": 71,
+          "source_member": "review/conv-batch-review/runs/conv-batch/parity/compare-resnet18-b128-s32.json",
+          "sha256": "899c3cf7ff45242ec948d7b77377e2d3e8406580e4d548ec72a56b1563bb3aac"
+        },
+        {
+          "case": "mobilenet_v2-b1-s64",
+          "passed": true,
+          "failures": 0,
+          "source_member": "review/conv-batch-review/runs/conv-batch/parity/compare-mobilenet_v2-b1-s64.json",
+          "sha256": "2bbd889df94e1494a7358159d77461240826917c464bea3f384d155822eacbc1"
+        },
+        {
+          "case": "mobilenet_v2-b8-s32",
+          "passed": false,
+          "failures": 195,
+          "source_member": "review/conv-batch-review/runs/conv-batch/parity/compare-mobilenet_v2-b8-s32.json",
+          "sha256": "85995b9ca1331f7df39ba8dd86493b5e466038116c1d4a61d33efdd1237e9c57"
+        },
+        {
+          "case": "mobilenet_v2-b128-s32",
+          "passed": false,
+          "failures": 214,
+          "source_member": "review/conv-batch-review/runs/conv-batch/parity/compare-mobilenet_v2-b128-s32.json",
+          "sha256": "a3c3900cbd49201a0a2b11c38d3c496bf162fb25ee27ccc5c1a958ce8ae08279"
+        }
+      ],
+      "screenshot_sha256": "17af3d6ca42027c8304fc5e44da23dd65669e872f021d668518cc11ec6889463"
+    }
+  }
+}

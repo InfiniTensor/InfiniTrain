@@ -1,0 +1,572 @@
+{
+  "archive_inputs": {
+    "initial_iwyu": {
+      "child_stream_copy_hash_index_sha256": "0efe56c92dc161d7f0b2a77a95972511d0161cefe8affc03647d078471546ba0",
+      "child_stream_count": 460,
+      "files": {
+        "result/candidate/iwyu/compile_commands.json": {
+          "copy_bytes": 203707,
+          "copy_sha256": "15665aefa5b85dc54bfcd1d7ea0638798d3719edd8a1ea7dfa8002e7baf597d3",
+          "original_bytes": 331407,
+          "original_sha256": "02eecb4e74bb5bd342725715018774a4984a391df822436964876c943a8d0469",
+          "redactions": {
+            "run_root": 2554
+          }
+        },
+        "result/candidate/iwyu/configuration.json": {
+          "copy_bytes": 10013,
+          "copy_sha256": "ddee1063526fd5d04ea83eba81a0e90f3cf1c305b34c6ada30e69ee1b2a5c580",
+          "original_bytes": 10013,
+          "original_sha256": "ddee1063526fd5d04ea83eba81a0e90f3cf1c305b34c6ada30e69ee1b2a5c580",
+          "redactions": {}
+        },
+        "result/candidate/iwyu/coverage.json": {
+          "copy_bytes": 10267,
+          "copy_sha256": "90ac00b2e1747f7a18570f10e20df401d242f60de2e2bb85ef1e2d14f65b8dcb",
+          "original_bytes": 10267,
+          "original_sha256": "90ac00b2e1747f7a18570f10e20df401d242f60de2e2bb85ef1e2d14f65b8dcb",
+          "redactions": {}
+        },
+        "result/candidate/iwyu/invocations.json": {
+          "copy_bytes": 282335,
+          "copy_sha256": "14b6639a4523c8081076b661be43868e5a081d93f36342fb15e2a151c8aab8e4",
+          "original_bytes": 403585,
+          "original_sha256": "452ce96c4a35b9266a2fc8c9daa5bc6099f497fbf80022510f2c50c30f39890d",
+          "redactions": {
+            "run_root": 2425
+          }
+        },
+        "result/candidate/iwyu/iwyu-raw.txt": {
+          "copy_bytes": 74602,
+          "copy_sha256": "0b5153bca30effb468b842d9070492ba8a0b0a7ce079a1cda907ef96deeec36d",
+          "original_bytes": 93152,
+          "original_sha256": "3a086107892f84550094500277ddfd154529605f865fc16f9493dab0faca5238",
+          "redactions": {
+            "run_root": 371
+          }
+        },
+        "result/candidate/iwyu/observer.json": {
+          "copy_bytes": 253,
+          "copy_sha256": "9018e7042b65a279a9ef41c362735494d070053820a7c67cd5ec302135a0f387",
+          "original_bytes": 253,
+          "original_sha256": "9018e7042b65a279a9ef41c362735494d070053820a7c67cd5ec302135a0f387",
+          "redactions": {}
+        },
+        "result/candidate/iwyu/scan.json": {
+          "copy_bytes": 621,
+          "copy_sha256": "4c8bf3ed6d9af8e8cf1e6a9b02be0b683bc7476e85da8c70719c18f8786281fe",
+          "original_bytes": 721,
+          "original_sha256": "737ebc313ece46a5db1274390521b084c7ab7c7a0a29b57d96b837a6ce867b4c",
+          "redactions": {
+            "run_root": 2
+          }
+        },
+        "result/candidate/iwyu/scan.stderr": {
+          "copy_bytes": 0,
+          "copy_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "original_bytes": 0,
+          "original_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "redactions": {}
+        },
+        "result/candidate/iwyu/scan.stdout": {
+          "copy_bytes": 27028,
+          "copy_sha256": "934a0d133b09d8b65c08d703c1c362b9b4ef1a73081a512b3d8137e289602d4b",
+          "original_bytes": 27178,
+          "original_sha256": "016836124483aa1fc89347380371decd97047675e4f5a51dd7aadbe97e8f9a94",
+          "redactions": {
+            "run_root": 3
+          }
+        },
+        "result/candidate/iwyu/summary.json": {
+          "copy_bytes": 1699,
+          "copy_sha256": "3b513354ee12d065a789401449dda89a27ad199f534a3ea889e94e2832b8e462",
+          "original_bytes": 1699,
+          "original_sha256": "3b513354ee12d065a789401449dda89a27ad199f534a3ea889e94e2832b8e462",
+          "redactions": {}
+        }
+      }
+    },
+    "iwyu_retry": {
+      "child_stream_copy_hash_index_sha256": "e35795ac0dd65c16d7c3c5815853cb4d5e953dec75a8ba6e7f185df7da40c3c8",
+      "child_stream_count": 460,
+      "files": {
+        "result/candidate-retry/iwyu/compile_commands.json": {
+          "copy_bytes": 188120,
+          "copy_sha256": "d8f29e41a2240496291339cf90980d2af8f2e006a3ab3c05d9e6ba5567a4e877",
+          "original_bytes": 315820,
+          "original_sha256": "0773b71cc7aebae9a255405030ce9fc9f36280f2323568a48840c71e410dc4d2",
+          "redactions": {
+            "run_root": 2554
+          }
+        },
+        "result/candidate-retry/iwyu/configuration.json": {
+          "copy_bytes": 10013,
+          "copy_sha256": "932c113cdc670fa3763b50e59b10d5697c18c2424174c51c7949f05cf181ccd9",
+          "original_bytes": 10013,
+          "original_sha256": "932c113cdc670fa3763b50e59b10d5697c18c2424174c51c7949f05cf181ccd9",
+          "redactions": {}
+        },
+        "result/candidate-retry/iwyu/coverage.json": {
+          "copy_bytes": 10267,
+          "copy_sha256": "90ac00b2e1747f7a18570f10e20df401d242f60de2e2bb85ef1e2d14f65b8dcb",
+          "original_bytes": 10267,
+          "original_sha256": "90ac00b2e1747f7a18570f10e20df401d242f60de2e2bb85ef1e2d14f65b8dcb",
+          "redactions": {}
+        },
+        "result/candidate-retry/iwyu/invocations.json": {
+          "copy_bytes": 265903,
+          "copy_sha256": "8365f1b0298d318c5c78242202ba7ebf442468ccc13bf99c4402d51fd096883c",
+          "original_bytes": 387153,
+          "original_sha256": "e2a9fccb7ed44619d6e61eeebb5018c1384e4199c8713ecc5285d4a51445d9e1",
+          "redactions": {
+            "run_root": 2425
+          }
+        },
+        "result/candidate-retry/iwyu/iwyu-raw.txt": {
+          "copy_bytes": 47979,
+          "copy_sha256": "4d12725bd6a0aa22d5e507ec14d34019b00542dce2e47e0ec4614c4dc112de0f",
+          "original_bytes": 66529,
+          "original_sha256": "d42665f723be10f18adbe674ab060b39867748cd4887ff81d5dbc68a45c66d3c",
+          "redactions": {
+            "run_root": 371
+          }
+        },
+        "result/candidate-retry/iwyu/observer.json": {
+          "copy_bytes": 253,
+          "copy_sha256": "9018e7042b65a279a9ef41c362735494d070053820a7c67cd5ec302135a0f387",
+          "original_bytes": 253,
+          "original_sha256": "9018e7042b65a279a9ef41c362735494d070053820a7c67cd5ec302135a0f387",
+          "redactions": {}
+        },
+        "result/candidate-retry/iwyu/scan.json": {
+          "copy_bytes": 625,
+          "copy_sha256": "6415236435e0aed4d73e700ba2de105c5861b135f39706e1e470266402eb230b",
+          "original_bytes": 725,
+          "original_sha256": "c79e7326d7b3d75e80f9727401ef931f1fb7c7dedd737238e556c9145ba10c51",
+          "redactions": {
+            "run_root": 2
+          }
+        },
+        "result/candidate-retry/iwyu/scan.stderr": {
+          "copy_bytes": 0,
+          "copy_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "original_bytes": 0,
+          "original_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "redactions": {}
+        },
+        "result/candidate-retry/iwyu/scan.stdout": {
+          "copy_bytes": 182,
+          "copy_sha256": "9fed62c6fa3e0f8742a75d38819bfb80ca372ffbcae4dcd5b32ff1917639bb8a",
+          "original_bytes": 332,
+          "original_sha256": "817b7861200fcfad21e865e35daa488016ce0aa81fafc63237a0896d5dbf9589",
+          "redactions": {
+            "run_root": 3
+          }
+        },
+        "result/candidate-retry/iwyu/summary.json": {
+          "copy_bytes": 1675,
+          "copy_sha256": "a0c39aee41539add88f9228189b6f5fe09557a5f4fbbb8dd08764bb9fe8d9883",
+          "original_bytes": 1675,
+          "original_sha256": "a0c39aee41539add88f9228189b6f5fe09557a5f4fbbb8dd08764bb9fe8d9883",
+          "redactions": {}
+        }
+      }
+    }
+  },
+  "clang_tidy_retry": {
+    "assessment": "pass",
+    "cmake_version": "3.28.4",
+    "compile_interruption_markers": 0,
+    "distinct_scanned_tus": 200,
+    "files": {
+      "result/candidate-retry/clang-tidy/clang-tidy-raw.txt": {
+        "copy_bytes": 52135,
+        "copy_sha256": "9bbfdabba526a736a3783886891ad042268e2a2d25fb3a4b87dd0f2afaa9dddb",
+        "original_bytes": 92135,
+        "original_sha256": "b488cc19af73983c05411a7a6303795784c027f6ba007efe594fd0a22e89b422",
+        "redactions": {
+          "run_root": 800
+        }
+      },
+      "result/candidate-retry/clang-tidy/module-map-audit.json": {
+        "copy_bytes": 80,
+        "copy_sha256": "dfd2cfe1a7d9f7131e25ed5658e386c020255b72d8822a860101fd89167768f1",
+        "original_bytes": 80,
+        "original_sha256": "dfd2cfe1a7d9f7131e25ed5658e386c020255b72d8822a860101fd89167768f1",
+        "redactions": {}
+      },
+      "result/candidate-retry/clang-tidy/plugin.json": {
+        "copy_bytes": 320,
+        "copy_sha256": "6daba3a3fcaeb8879e488dcf30b75210cd01c742d2c64494b9ae60484fd5cbf8",
+        "original_bytes": 320,
+        "original_sha256": "6daba3a3fcaeb8879e488dcf30b75210cd01c742d2c64494b9ae60484fd5cbf8",
+        "redactions": {}
+      },
+      "result/candidate-retry/clang-tidy/scan.json": {
+        "copy_bytes": 724,
+        "copy_sha256": "e26be9566a1497bfc3c14525afc8580ccc16d3675b9ed61c4a7ec759830b6f08",
+        "original_bytes": 874,
+        "original_sha256": "4959adbde5780788d4ab0bec5e3af9c00773b0fa73aa112b601e6b55a0c9f913",
+        "redactions": {
+          "run_root": 3
+        }
+      },
+      "result/candidate-retry/clang-tidy/verified-coverage.json": {
+        "copy_bytes": 11959,
+        "copy_sha256": "a75160169457ec44420fcf5d67fe27dd3e2bc4b1a5275eb3d3a60bc95bf213b9",
+        "original_bytes": 11959,
+        "original_sha256": "a75160169457ec44420fcf5d67fe27dd3e2bc4b1a5275eb3d3a60bc95bf213b9",
+        "redactions": {}
+      }
+    },
+    "plugin_invocations": 200,
+    "plugin_sha256": "0466bff951a6266006a4dc76ab61b9c8fe731518360351fa8f82110ba52537fd",
+    "raw_diagnostics": 0,
+    "scan_exit_code": 0,
+    "scanner_calls_by_group": {
+      "example": 20,
+      "infini_train": 122,
+      "tests": 57,
+      "tools": 1
+    },
+    "scanner_invocations": 200,
+    "unique_diagnostics": 0
+  },
+  "git_tree": "5af886d14c5d6935dc877fb96bfa4baf5a349272",
+  "host_alias": "research-box",
+  "initial_iwyu": {
+    "affected_distinct_tus": 200,
+    "affected_invocations": 230,
+    "assessment": "environment_failure",
+    "child_exit_codes": {
+      "0": 230
+    },
+    "cmake_version": "3.28.1",
+    "compile_interruption_markers": 230,
+    "database_records": 248,
+    "database_records_with_modmap_argument": 248,
+    "distinct_scanned_tus": 200,
+    "distinct_tus_by_group": {
+      "example": 20,
+      "infini_train": 122,
+      "tests": 57,
+      "tools": 1
+    },
+    "include_suggestion_headings": 0,
+    "invocation_coverage_complete": true,
+    "raw_diagnostics": 230,
+    "raw_unlocated_driver_errors": 230,
+    "scan_exit_code": 0,
+    "scanner_calls_by_group": {
+      "example": 33,
+      "infini_train": 122,
+      "tests": 74,
+      "tools": 1
+    },
+    "scanner_invocations": 230,
+    "unique_diagnostics": 230,
+    "unique_unlocated_driver_errors": 230
+  },
+  "integrity": {
+    "cpu_parent_junit_original_sha256": "a7ee15809aa9d5ec28e9ad4dcb4c93ef3e4f19011cb1c9693a0047322bd325b9",
+    "cpu_parent_junit_team_copy_sha256": "d3a957cf35629cedf739a258cb527e1d68d0c9eee673ea95b14e769a36fa3111",
+    "dependency_files": 2204,
+    "gitlinks_verified": 4,
+    "patch_sha256": "3beb1bc38b0691be60e62affe6124444b4e50181589e0c2c3bc6bd6adf02e03e",
+    "source_manifest_sha256": "3fa7666e378abe5f06d4b37b08f178f9e7ee04d1f085d324a0c4c2e5285c651a"
+  },
+  "iwyu_retry": {
+    "affected_distinct_tus": 0,
+    "affected_invocations": 0,
+    "assessment": "pass",
+    "child_exit_codes": {
+      "0": 230
+    },
+    "cmake_version": "3.28.4",
+    "compile_interruption_markers": 0,
+    "database_records": 248,
+    "database_records_with_modmap_argument": 0,
+    "distinct_scanned_tus": 200,
+    "distinct_tus_by_group": {
+      "example": 20,
+      "infini_train": 122,
+      "tests": 57,
+      "tools": 1
+    },
+    "include_suggestion_headings": 0,
+    "invocation_coverage_complete": true,
+    "raw_diagnostics": 0,
+    "raw_unlocated_driver_errors": 0,
+    "scan_exit_code": 0,
+    "scanner_calls_by_group": {
+      "example": 33,
+      "infini_train": 122,
+      "tests": 74,
+      "tools": 1
+    },
+    "scanner_invocations": 230,
+    "unique_diagnostics": 0,
+    "unique_unlocated_driver_errors": 0
+  },
+  "method": {
+    "assessment": "Missing compiler module maps invalidate the first scan despite zero process exit status. The archived retry has complete coverage and no driver errors or other interruption markers.",
+    "child_stream_copy_hash_index": "SHA-256 of UTF-8 lines, sorted by archive-relative path, each containing copy SHA-256, two spaces, relative path and LF.",
+    "cross_check": "Match each child transcript block to its two stream files and invocations.json entry, then compare missing-module-map line multisets against combined scan stdout/stderr. Match the observed TU multiset to selected rows in compile_commands.json.",
+    "diagnostics": "Count source-located and unlocated diagnostics from child streams. Count missing module-map lines as compiler interruption markers. Deduplicate by exact full diagnostic line.",
+    "source": "Team copies verified against the archive checksum list and the remote-original/copy manifest."
+  },
+  "original_iwyu_summary": {
+    "assessment": "pass",
+    "compile_interruption_markers": 0,
+    "path": "result/candidate/iwyu/summary.json",
+    "raw_diagnostics": 0,
+    "scan_exit_code": 0,
+    "unique_diagnostics": 0
+  },
+  "record_type": "recount_from_archived_logs",
+  "run_id": "infinitrain-lint-20261208-5af886d14c5d-t22142cd0",
+  "same_tu_archive_comparison": {
+    "cmake_3.28.1": {
+      "exit_code": 0,
+      "missing_modmap_errors": 1
+    },
+    "cmake_3.28.4": {
+      "exit_code": 0,
+      "missing_modmap_errors": 0
+    },
+    "iwyu_binary_sha256": "944f421efbd9dafc44c72ee5e9fa535b1d19046052ece385638290b5a87683ed",
+    "unit": "infini_train/src/autograd/grad_mode.cc"
+  },
+  "unique_initial_driver_error_messages": [
+    "error: no such file or directory: '@CMakeFiles/cifar10.dir/example/cifar10/dataset.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/cifar10.dir/example/cifar10/execution.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/cifar10.dir/example/cifar10/main.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/cifar10.dir/example/cifar10/models.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/cifar10.dir/example/cifar10/training_checkpoint.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/cifar10_probe.dir/example/cifar10/execution.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/cifar10_probe.dir/example/cifar10/models.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/cifar10_probe.dir/example/cifar10/probe.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/gpt2.dir/example/common/tiny_shakespeare_dataset.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/gpt2.dir/example/common/tokenizer.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/gpt2.dir/example/common/utils.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/gpt2.dir/example/gpt2/checkpoint_loader.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/gpt2.dir/example/gpt2/main.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/autocast.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/autograd/accumulate.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/autograd/activations.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/autograd/comm.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/autograd/conv2d.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/autograd/elementwise.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/autograd/function.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/autograd/function_hook.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/autograd/gather.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/autograd/grad_mode.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/autograd/linear.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/autograd/loss.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/autograd/matmul.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/autograd/no_op.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/autograd/normalization.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/autograd/outer.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/autograd/pooling.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/autograd/reduction.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/autograd/scatter.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/autograd/scatter_add.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/autograd/softmax.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/autograd/sparse.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/autograd/topk.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/autograd/transform.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/checkpoint/checkpoint.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/checkpoint/checkpoint_manager.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/checkpoint/load_planner.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/checkpoint/load_strategy.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/checkpoint/save_planner.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/core/ccl/ccl.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/core/ccl/ccl_utils.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/core/privateuse1_backend.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/core/runtime/cpu/cpu_guard_impl.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/core/runtime/device_guard.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/core/runtime/stream_guard.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/dataloader.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/datatype.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/device.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/dispatcher.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/lr_scheduler.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/nn/functional.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/nn/init.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/nn/lora/lora_config.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/nn/lora/lora_linear.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/nn/lora/lora_parallel_linear.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/nn/lora/lora_utils.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/nn/modules/activations.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/nn/modules/batch_norm2d.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/nn/modules/container.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/nn/modules/conv2d.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/nn/modules/linear.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/nn/modules/loss.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/nn/modules/module.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/nn/modules/normalization.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/nn/modules/pooling.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/nn/modules/sparse.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/nn/modules/transformer/causal_self_attention.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/nn/modules/transformer/mlp.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/nn/modules/transformer/moe/experts.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/nn/modules/transformer/moe/moe_layer.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/nn/modules/transformer/moe/moe_utils.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/nn/modules/transformer/moe/router.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/nn/modules/transformer/moe/token_dispatcher.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/nn/modules/transformer/transformer.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/nn/modules/transformer/transformer_config.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/nn/modules/transformer/utils.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/nn/parallel/comm.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/nn/parallel/cp/context_parallel.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/nn/parallel/cp/cp_common.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/nn/parallel/data_parallel.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/nn/parallel/ddp/distributed_data_parallel.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/nn/parallel/ddp/distributed_optimizer.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/nn/parallel/ddp/param_and_grad_buffer.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/nn/parallel/ddp/reducer.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/nn/parallel/global.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/nn/parallel/parallel_functional.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/nn/parallel/pp/pipeline_parallel.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/nn/parallel/pp/pipeline_schedule.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/nn/parallel/pp/pipeline_stage.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/nn/parallel/pp/send_recv.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/nn/parallel/process_group.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/nn/parallel/rank.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/nn/parallel/tensor_parallel.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/nn/parallel/utils.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/nn/parallel/work.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/optimizer.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/profiler.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/shard_spec.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/tensor.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/utils/checkpoint.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/utils/global_module_hook_registry.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/utils/precision_check_config.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/utils/precision_check_context.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/utils/precision_checker.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train.dir/infini_train/src/utils/string_utils.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/accumulate_grad.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/activations.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/batch_norm2d.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/cast.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/concat.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/conv2d.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/cross_entropy.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/elementwise.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/embedding.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/fill.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/gather.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/layernorm.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/linear.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/matmul.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/no_op.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/outer.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/pooling.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/reduction.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/scatter.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/sigmoid.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/slice.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/softmax.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/split.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/stack.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/swiglu.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/topk.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/transform.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/llama3.dir/example/common/tiny_shakespeare_dataset.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/llama3.dir/example/common/tokenizer.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/llama3.dir/example/common/utils.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/llama3.dir/example/llama3/checkpoint_loader.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/llama3.dir/example/llama3/main.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/mixtral.dir/example/common/tiny_shakespeare_dataset.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/mixtral.dir/example/common/utils.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/mixtral.dir/example/mixtral/checkpoint_loader.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/mixtral.dir/example/mixtral/main.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/mnist.dir/example/mnist/dataset.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/mnist.dir/example/mnist/main.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/mnist.dir/example/mnist/net.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/qwen3.dir/example/common/tiny_shakespeare_dataset.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/qwen3.dir/example/common/tokenizer.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/qwen3.dir/example/common/utils.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/qwen3.dir/example/qwen3/checkpoint_loader.cc.o.modmap'",
+    "error: no such file or directory: '@CMakeFiles/qwen3.dir/example/qwen3/main.cc.o.modmap'",
+    "error: no such file or directory: '@tests/CMakeFiles/test_autograd_cpu.dir/autograd/test_activation_checkpoint.cc.o.modmap'",
+    "error: no such file or directory: '@tests/CMakeFiles/test_autograd_cpu.dir/autograd/test_autograd.cc.o.modmap'",
+    "error: no such file or directory: '@tests/CMakeFiles/test_autograd_cpu.dir/autograd/test_autograd_elementwise_backward.cc.o.modmap'",
+    "error: no such file or directory: '@tests/CMakeFiles/test_autograd_cpu.dir/autograd/test_autograd_elementwise_forward.cc.o.modmap'",
+    "error: no such file or directory: '@tests/CMakeFiles/test_autograd_cpu.dir/autograd/test_autograd_linear_backward.cc.o.modmap'",
+    "error: no such file or directory: '@tests/CMakeFiles/test_autograd_cpu.dir/autograd/test_autograd_linear_forward.cc.o.modmap'",
+    "error: no such file or directory: '@tests/CMakeFiles/test_autograd_cpu.dir/autograd/test_autograd_loss.cc.o.modmap'",
+    "error: no such file or directory: '@tests/CMakeFiles/test_autograd_cpu.dir/autograd/test_autograd_matmul_backward.cc.o.modmap'",
+    "error: no such file or directory: '@tests/CMakeFiles/test_autograd_cpu.dir/autograd/test_autograd_matmul_forward.cc.o.modmap'",
+    "error: no such file or directory: '@tests/CMakeFiles/test_autograd_cpu.dir/autograd/test_autograd_normalization_backward.cc.o.modmap'",
+    "error: no such file or directory: '@tests/CMakeFiles/test_autograd_cpu.dir/autograd/test_autograd_normalization_forward.cc.o.modmap'",
+    "error: no such file or directory: '@tests/CMakeFiles/test_autograd_cpu.dir/autograd/test_autograd_reduction_backward.cc.o.modmap'",
+    "error: no such file or directory: '@tests/CMakeFiles/test_autograd_cpu.dir/autograd/test_autograd_reduction_forward.cc.o.modmap'",
+    "error: no such file or directory: '@tests/CMakeFiles/test_autograd_cpu.dir/autograd/test_autograd_softmax_backward.cc.o.modmap'",
+    "error: no such file or directory: '@tests/CMakeFiles/test_autograd_cpu.dir/autograd/test_autograd_softmax_forward.cc.o.modmap'",
+    "error: no such file or directory: '@tests/CMakeFiles/test_autograd_cpu.dir/autograd/test_autograd_transform_backward.cc.o.modmap'",
+    "error: no such file or directory: '@tests/CMakeFiles/test_autograd_cpu.dir/autograd/test_autograd_transform_forward.cc.o.modmap'",
+    "error: no such file or directory: '@tests/CMakeFiles/test_autograd_cpu.dir/common/test_utils.cc.o.modmap'",
+    "error: no such file or directory: '@tests/CMakeFiles/test_checkpoint_cpu.dir/checkpoint/test_checkpoint_serialization.cc.o.modmap'",
+    "error: no such file or directory: '@tests/CMakeFiles/test_checkpoint_cpu.dir/checkpoint/test_lr_scheduler_state.cc.o.modmap'",
+    "error: no such file or directory: '@tests/CMakeFiles/test_checkpoint_cpu.dir/checkpoint/test_optimizer_state.cc.o.modmap'",
+    "error: no such file or directory: '@tests/CMakeFiles/test_checkpoint_cpu.dir/checkpoint/test_trainer_state.cc.o.modmap'",
+    "error: no such file or directory: '@tests/CMakeFiles/test_checkpoint_cpu.dir/common/test_utils.cc.o.modmap'",
+    "error: no such file or directory: '@tests/CMakeFiles/test_dtype_cpu.dir/common/test_utils.cc.o.modmap'",
+    "error: no such file or directory: '@tests/CMakeFiles/test_dtype_cpu.dir/dtype/test_dtype_dispatch.cc.o.modmap'",
+    "error: no such file or directory: '@tests/CMakeFiles/test_dtype_cpu.dir/dtype/test_scalar.cc.o.modmap'",
+    "error: no such file or directory: '@tests/CMakeFiles/test_hook_cpu.dir/common/test_utils.cc.o.modmap'",
+    "error: no such file or directory: '@tests/CMakeFiles/test_hook_cpu.dir/hook/test_hook.cc.o.modmap'",
+    "error: no such file or directory: '@tests/CMakeFiles/test_hook_cpu.dir/hook/test_precision_check.cc.o.modmap'",
+    "error: no such file or directory: '@tests/CMakeFiles/test_lora_cpu.dir/common/test_utils.cc.o.modmap'",
+    "error: no such file or directory: '@tests/CMakeFiles/test_lora_cpu.dir/lora/test_lora.cc.o.modmap'",
+    "error: no such file or directory: '@tests/CMakeFiles/test_module_cpu.dir/common/test_utils.cc.o.modmap'",
+    "error: no such file or directory: '@tests/CMakeFiles/test_module_cpu.dir/module/test_named_parameters.cc.o.modmap'",
+    "error: no such file or directory: '@tests/CMakeFiles/test_optimizer_cpu.dir/common/test_utils.cc.o.modmap'",
+    "error: no such file or directory: '@tests/CMakeFiles/test_optimizer_cpu.dir/optimizer/test_lr_scheduler.cc.o.modmap'",
+    "error: no such file or directory: '@tests/CMakeFiles/test_optimizer_cpu.dir/optimizer/test_optimizer_bucket_padding.cc.o.modmap'",
+    "error: no such file or directory: '@tests/CMakeFiles/test_optimizer_cpu.dir/optimizer/test_optimizer_creation.cc.o.modmap'",
+    "error: no such file or directory: '@tests/CMakeFiles/test_optimizer_cpu.dir/optimizer/test_optimizer_parameter_names.cc.o.modmap'",
+    "error: no such file or directory: '@tests/CMakeFiles/test_optimizer_cpu.dir/optimizer/test_optimizer_step.cc.o.modmap'",
+    "error: no such file or directory: '@tests/CMakeFiles/test_tensor_cpu.dir/common/test_utils.cc.o.modmap'",
+    "error: no such file or directory: '@tests/CMakeFiles/test_tensor_cpu.dir/tensor/test_tensor.cc.o.modmap'",
+    "error: no such file or directory: '@tests/CMakeFiles/test_tensor_cpu.dir/tensor/test_tensor_accelerator_copy.cc.o.modmap'",
+    "error: no such file or directory: '@tests/CMakeFiles/test_tensor_cpu.dir/tensor/test_tensor_copy.cc.o.modmap'",
+    "error: no such file or directory: '@tests/CMakeFiles/test_tensor_cpu.dir/tensor/test_tensor_create.cc.o.modmap'",
+    "error: no such file or directory: '@tests/CMakeFiles/test_tensor_cpu.dir/tensor/test_tensor_delete.cc.o.modmap'",
+    "error: no such file or directory: '@tests/CMakeFiles/test_transformer_cpu.dir/common/test_utils.cc.o.modmap'",
+    "error: no such file or directory: '@tests/CMakeFiles/test_transformer_cpu.dir/transformer/test_qwen3_architecture.cc.o.modmap'",
+    "error: no such file or directory: '@tests/CMakeFiles/test_transformer_cpu.dir/transformer/test_transformer_architecture.cc.o.modmap'",
+    "error: no such file or directory: '@tests/CMakeFiles/test_vision_cpu.dir/common/test_utils.cc.o.modmap'",
+    "error: no such file or directory: '@tests/CMakeFiles/test_vision_cpu.dir/vision/test_batch_norm2d.cc.o.modmap'",
+    "error: no such file or directory: '@tests/CMakeFiles/test_vision_cpu.dir/vision/test_conv2d.cc.o.modmap'",
+    "error: no such file or directory: '@tests/CMakeFiles/test_vision_cpu.dir/vision/test_pooling_activations.cc.o.modmap'",
+    "error: no such file or directory: '@tests/CMakeFiles/test_vision_state_cpu.dir/__/example/cifar10/dataset.cc.o.modmap'",
+    "error: no such file or directory: '@tests/CMakeFiles/test_vision_state_cpu.dir/__/example/cifar10/training_checkpoint.cc.o.modmap'",
+    "error: no such file or directory: '@tests/CMakeFiles/test_vision_state_cpu.dir/__/example/mnist/dataset.cc.o.modmap'",
+    "error: no such file or directory: '@tests/CMakeFiles/test_vision_state_cpu.dir/common/test_utils.cc.o.modmap'",
+    "error: no such file or directory: '@tests/CMakeFiles/test_vision_state_cpu.dir/vision/test_cifar10_data.cc.o.modmap'",
+    "error: no such file or directory: '@tests/CMakeFiles/test_vision_state_cpu.dir/vision/test_mnist_dataset.cc.o.modmap'",
+    "error: no such file or directory: '@tests/CMakeFiles/test_vision_state_cpu.dir/vision/test_training_checkpoint.cc.o.modmap'",
+    "error: no such file or directory: '@tests/backend/CMakeFiles/test_privateuse1_backend.dir/__/common/test_utils.cc.o.modmap'",
+    "error: no such file or directory: '@tests/backend/CMakeFiles/test_privateuse1_backend.dir/test_privateuse1_backend.cc.o.modmap'",
+    "error: no such file or directory: '@tests/backend/CMakeFiles/test_privateuse1_backend_validation.dir/__/common/test_utils.cc.o.modmap'",
+    "error: no such file or directory: '@tests/backend/CMakeFiles/test_privateuse1_backend_validation.dir/test_privateuse1_backend_validation.cc.o.modmap'",
+    "error: no such file or directory: '@tests/common/CMakeFiles/test_main.dir/test_main.cc.o.modmap'",
+    "error: no such file or directory: '@tests/dataloader/CMakeFiles/test_dataloader.dir/__/common/test_utils.cc.o.modmap'",
+    "error: no such file or directory: '@tests/dataloader/CMakeFiles/test_dataloader.dir/test_dataloader.cc.o.modmap'",
+    "error: no such file or directory: '@tests/distributed/CMakeFiles/test_rank.dir/__/common/test_utils.cc.o.modmap'",
+    "error: no such file or directory: '@tests/distributed/CMakeFiles/test_rank.dir/test_rank.cc.o.modmap'",
+    "error: no such file or directory: '@tests/parallel/CMakeFiles/test_context_parallel.dir/__/common/test_utils.cc.o.modmap'",
+    "error: no such file or directory: '@tests/parallel/CMakeFiles/test_context_parallel.dir/test_context_parallel.cc.o.modmap'",
+    "error: no such file or directory: '@tests/parallel/CMakeFiles/test_context_parallel.dir/test_context_parallel_main.cc.o.modmap'",
+    "error: no such file or directory: '@tests/parallel/CMakeFiles/test_parallel_topology.dir/__/common/test_utils.cc.o.modmap'",
+    "error: no such file or directory: '@tests/parallel/CMakeFiles/test_parallel_topology.dir/test_global_env.cc.o.modmap'",
+    "error: no such file or directory: '@tests/parallel/CMakeFiles/test_parallel_topology.dir/test_global_env_main.cc.o.modmap'",
+    "error: no such file or directory: '@tests/tensor/CMakeFiles/test_tensor_cpu_only.dir/__/common/test_utils.cc.o.modmap'",
+    "error: no such file or directory: '@tests/tensor/CMakeFiles/test_tensor_cpu_only.dir/cpu_only/test_slice.cc.o.modmap'",
+    "error: no such file or directory: '@tests/tensor/CMakeFiles/test_tensor_cpu_only.dir/cpu_only/test_tensor_copy.cc.o.modmap'",
+    "error: no such file or directory: '@tools/infini_run/CMakeFiles/infini_run.dir/infini_run.cc.o.modmap'"
+  ]
+}

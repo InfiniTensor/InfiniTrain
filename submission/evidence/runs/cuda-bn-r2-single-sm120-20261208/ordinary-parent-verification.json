@@ -1,0 +1,292 @@
+{
+  "task": "t_28240f33",
+  "run": "qiyuan-r2-sm120-ordinary-20261208-t_28240f33",
+  "verified_utc": "2026-12-08T13:29:41+00:00",
+  "scope": "原 CUDA 阈值下的跨设备单卡普通 FP32 对照",
+  "product_device": {
+    "name": "NVIDIA RTX 6000D",
+    "visible_devices": 1,
+    "compute_capability": "12.0",
+    "driver": "595.112.07"
+  },
+  "frozen_reference_device": {
+    "model": "NVIDIA GeForce RTX 5090",
+    "torch": "2.6.0a0+ecf3bae40a.nv25.01",
+    "cudnn": "9.7.0"
+  },
+  "frozen_inputs": {
+    "tool_bundle_sha256": "91091fe21ee4406a0edb21b23d8c304ad85faa9462f1ec459732f0b379d55810",
+    "frozen_reference_sha256": "fad7eee6dcc9495e0bd495177157b66ed022df7e9d0cd9c8485173dc81718cb0"
+  },
+  "archive": {
+    "filename": "InfiniTrain-R2-6000D-ordinary-evidence-v2.zip",
+    "bytes": 3846680,
+    "sha256": "0bba9ea85e83bb320b6c225adb1f7d1c627d7b1dfd261cae49cc161986c5cd5c",
+    "members": 661,
+    "checksum_entries": 660,
+    "checksums_sha256": "b6f62e7c1d7099477fca3d52439fc1551b48bdee24112edcfa0c665c2814e143",
+    "stage_payload_members": 608,
+    "workdir_all_members_byte_identical": true
+  },
+  "independent_checks": {
+    "package_exit": 0,
+    "cross_evidence_exit": 0,
+    "threshold_recount_exit": 0,
+    "threshold_recount_sha256": "83edafa06914c559e2ee0e76d7cb930abd55d7d4aff49a633e5d9938c6583109",
+    "threshold_recount_matches_archived_bytes": true,
+    "device_and_snapshot_checks": 24,
+    "source_fixture_members": 18,
+    "frozen_reference_members": 16,
+    "dynamic_dependency_members": 24,
+    "pytorch_reference_self_compare_passed": 6,
+    "b_on_mobilenet_v2_b8_offline_repeat_equal": true,
+    "off_config_compare_files_byte_identical": 6,
+    "off_config_snapshot_hash_matches": 10
+  },
+  "controller_exit_in_receipt": 0,
+  "product_successful_exits": 24,
+  "reported_comparison_rows": 12320,
+  "configurations": {
+    "frozen-conv/off": {
+      "archived_probe_sha256": "2319d1512cfa240732dc12c3b36a69649b06cd24c8adfb6030da5f3a938b9e2b",
+      "cases": {
+        "resnet18-b1-s64": {
+          "passed": true,
+          "report_sha256": "00f22c39a7ef11700ebc884ba4c2eee92151cf15641985ffbb4cd35918829269",
+          "comparisons": 124,
+          "step1_failures": {}
+        },
+        "resnet18-b8-s32": {
+          "passed": false,
+          "report_sha256": "fd8219846e659ba59e684ae32eb34fe67243f6a7659472f866f4c2add9e919b6",
+          "comparisons": 558,
+          "step1_failures": {
+            "gradient": 56,
+            "parameter": 47
+          }
+        },
+        "resnet18-b128-s32": {
+          "passed": false,
+          "report_sha256": "425d5fbc82dd99b24dab3f48d020b8f9656905ec0a6920c98f8911a6e550b905",
+          "comparisons": 186,
+          "step1_failures": {
+            "gradient": 58,
+            "parameter": 13
+          }
+        },
+        "mobilenet_v2-b1-s64": {
+          "passed": true,
+          "report_sha256": "d01fc68b40f52eaf7b8a62aa0cb46f34eca702cd96b83dacdcdc25db75543998",
+          "comparisons": 316,
+          "step1_failures": {}
+        },
+        "mobilenet_v2-b8-s32": {
+          "passed": false,
+          "report_sha256": "62e7a20d7c71f19071eea3bf3e1abdcce4c3dc3d87de619c967d44649f859c2c",
+          "comparisons": 1422,
+          "step1_failures": {
+            "gradient": 123,
+            "parameter": 71
+          }
+        },
+        "mobilenet_v2-b128-s32": {
+          "passed": false,
+          "report_sha256": "0dd7321c22ea62cbc5ddb4cd3c4a2f920ac8ac3a2de1f3f3d2a15a8fc74558ba",
+          "comparisons": 474,
+          "step1_failures": {
+            "gradient": 155,
+            "parameter": 59
+          }
+        }
+      },
+      "passed_cases": 2,
+      "executed_cases": 6,
+      "comparisons": 3080,
+      "mobilenet_v2_b8_step3_relative_loss": 0.03131880831044053
+    },
+    "frozen-conv/on": {
+      "archived_probe_sha256": "fd4c86b19dc07403de59b98c64658bd8a076a97441bbfe6ee1814056807664d7",
+      "cases": {
+        "resnet18-b1-s64": {
+          "passed": true,
+          "report_sha256": "00f22c39a7ef11700ebc884ba4c2eee92151cf15641985ffbb4cd35918829269",
+          "comparisons": 124,
+          "step1_failures": {}
+        },
+        "resnet18-b8-s32": {
+          "passed": false,
+          "report_sha256": "8a8c92788488bd383b47882d25d047f9950149a0c6ea55ef27429e05a10d177e",
+          "comparisons": 558,
+          "step1_failures": {
+            "gradient": 56,
+            "parameter": 47
+          }
+        },
+        "resnet18-b128-s32": {
+          "passed": false,
+          "report_sha256": "970444cb975199116bc806d8150d8318ad4f5a4690ba9f894e23afa9ddd29a07",
+          "comparisons": 186,
+          "step1_failures": {
+            "gradient": 58,
+            "parameter": 18
+          }
+        },
+        "mobilenet_v2-b1-s64": {
+          "passed": true,
+          "report_sha256": "d01fc68b40f52eaf7b8a62aa0cb46f34eca702cd96b83dacdcdc25db75543998",
+          "comparisons": 316,
+          "step1_failures": {}
+        },
+        "mobilenet_v2-b8-s32": {
+          "passed": false,
+          "report_sha256": "df70a7f60307a4ce9b7b60e5bf3e9a4dc2ad2a6cf5feb1126ad63a933a667e89",
+          "comparisons": 1422,
+          "step1_failures": {
+            "gradient": 123,
+            "parameter": 71
+          }
+        },
+        "mobilenet_v2-b128-s32": {
+          "passed": false,
+          "report_sha256": "0f9ee260d65b629203e485ea1b0bcca416fc417301b9b7548b49aa5861e1da49",
+          "comparisons": 474,
+          "step1_failures": {
+            "gradient": 155,
+            "parameter": 61
+          }
+        }
+      },
+      "passed_cases": 2,
+      "executed_cases": 6,
+      "comparisons": 3080,
+      "mobilenet_v2_b8_step3_relative_loss": 0.013414441959103221
+    },
+    "B/off": {
+      "archived_probe_sha256": "e576a49cb327dde95420063cfd835d494117d5318df6425bce354aafe8278df6",
+      "cases": {
+        "resnet18-b1-s64": {
+          "passed": true,
+          "report_sha256": "00f22c39a7ef11700ebc884ba4c2eee92151cf15641985ffbb4cd35918829269",
+          "comparisons": 124,
+          "step1_failures": {}
+        },
+        "resnet18-b8-s32": {
+          "passed": false,
+          "report_sha256": "fd8219846e659ba59e684ae32eb34fe67243f6a7659472f866f4c2add9e919b6",
+          "comparisons": 558,
+          "step1_failures": {
+            "gradient": 56,
+            "parameter": 47
+          }
+        },
+        "resnet18-b128-s32": {
+          "passed": false,
+          "report_sha256": "425d5fbc82dd99b24dab3f48d020b8f9656905ec0a6920c98f8911a6e550b905",
+          "comparisons": 186,
+          "step1_failures": {
+            "gradient": 58,
+            "parameter": 13
+          }
+        },
+        "mobilenet_v2-b1-s64": {
+          "passed": true,
+          "report_sha256": "d01fc68b40f52eaf7b8a62aa0cb46f34eca702cd96b83dacdcdc25db75543998",
+          "comparisons": 316,
+          "step1_failures": {}
+        },
+        "mobilenet_v2-b8-s32": {
+          "passed": false,
+          "report_sha256": "62e7a20d7c71f19071eea3bf3e1abdcce4c3dc3d87de619c967d44649f859c2c",
+          "comparisons": 1422,
+          "step1_failures": {
+            "gradient": 123,
+            "parameter": 71
+          }
+        },
+        "mobilenet_v2-b128-s32": {
+          "passed": false,
+          "report_sha256": "0dd7321c22ea62cbc5ddb4cd3c4a2f920ac8ac3a2de1f3f3d2a15a8fc74558ba",
+          "comparisons": 474,
+          "step1_failures": {
+            "gradient": 155,
+            "parameter": 59
+          }
+        }
+      },
+      "passed_cases": 2,
+      "executed_cases": 6,
+      "comparisons": 3080,
+      "mobilenet_v2_b8_step3_relative_loss": 0.03131880831044053
+    },
+    "B/on": {
+      "archived_probe_sha256": "0ba44d8557cfef49099fce29449f5900a1e82b92da88240f531ba9ff97baf616",
+      "cases": {
+        "resnet18-b1-s64": {
+          "passed": true,
+          "report_sha256": "459eddcf45c7cd0e90ace2f659b5343d307cd2ecf48fbffbf4b8dd0606e94200",
+          "comparisons": 124,
+          "step1_failures": {}
+        },
+        "resnet18-b8-s32": {
+          "passed": true,
+          "report_sha256": "91e99b82a81a6b52fbcf55e870db32ed6f64e2f8330a4bafffe9a35d6ff305fb",
+          "comparisons": 558,
+          "step1_failures": {}
+        },
+        "resnet18-b128-s32": {
+          "passed": true,
+          "report_sha256": "086fcc58325e524eb2c916318c742e9d910b30c1aea3b7378dca0d276cbbe692",
+          "comparisons": 186,
+          "step1_failures": {}
+        },
+        "mobilenet_v2-b1-s64": {
+          "passed": true,
+          "report_sha256": "66115cb58a14cdc661a66599c7d2522abffdc6e19ad34a27e0cf4449c8272415",
+          "comparisons": 316,
+          "step1_failures": {}
+        },
+        "mobilenet_v2-b8-s32": {
+          "passed": false,
+          "report_sha256": "ea2cc833c4cd60a5b1f5cb0b1f5370f2f8241052e122089b16615fe4de999dff",
+          "comparisons": 1422,
+          "step1_failures": {
+            "gradient": 17
+          }
+        },
+        "mobilenet_v2-b128-s32": {
+          "passed": false,
+          "report_sha256": "c6d360b3957250141efd507a6d63662c2e8983e7dc476ff5e386e711090dcb05",
+          "comparisons": 474,
+          "step1_failures": {
+            "gradient": 18
+          }
+        }
+      },
+      "passed_cases": 4,
+      "executed_cases": 6,
+      "comparisons": 3080,
+      "mobilenet_v2_b8_step3_relative_loss": 0.004481706884669874
+    }
+  },
+  "b_on_mobilenet_v2_affine_gradient_failures": {
+    "mobilenet_v2-b8-s32": {
+      "affine_bias": 17,
+      "affine_weight": 0,
+      "first_failed_weight": null,
+      "comparison": 1422
+    },
+    "mobilenet_v2-b128-s32": {
+      "affine_bias": 17,
+      "affine_weight": 1,
+      "first_failed_weight": "features.0.1.weight",
+      "comparison": 474
+    }
+  },
+  "working_evidence": "ordinary-frozen-reference/README.md",
+  "pending_acceptance": [
+    "目标 RTX 5090 同机普通 FP32 对照",
+    "双 RTX 5090 同版 DDP",
+    "同版长训、恢复、性能及回归"
+  ],
+  "artifact_visibility": "原附件含私有主机标记，供项目内核验。送审稿引用经复核的脱敏结果。"
+}

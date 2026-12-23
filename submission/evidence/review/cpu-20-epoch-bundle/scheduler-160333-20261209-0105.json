@@ -1,0 +1,17 @@
+{
+  "observed_at": "2026-12-09T01:05:26+08:00",
+  "source": ["squeue", "sacct"],
+  "query_exit_code": 0,
+  "squeue_exit_code": 0,
+  "sacct_exit_code": 0,
+  "designated_evaluation": {
+    "job_id": 160333,
+    "state": "PENDING",
+    "reason": "AssocGrpJobsLimit",
+    "requested_cpus": 4,
+    "allocated_cpus": 0,
+    "estimated_start": "N/A"
+  },
+  "earlier_scheduler_receipt": "scheduler-160333-20261209-0004.json",
+  "alternate_evaluation_receipt": "../../runs/cpu-continued-20/resnet18-checkpoint-eval/epoch20-research-recheck/receipt.json"
+}

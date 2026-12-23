@@ -1,0 +1,181 @@
+{
+  "historical_version": "conv-batch",
+  "historical_device": "NVIDIA RTX 5090",
+  "candidate_tree": "5af886d14c5d6935dc877fb96bfa4baf5a349272",
+  "candidate_device": "NVIDIA RTX 6000D",
+  "shared_reference_device": "NVIDIA RTX 5090",
+  "verified_common_fixture_members": 12,
+  "verified_common_reference_snapshots": 10,
+  "frozen_replay_sha256": "d9a23b18d37232487476115c1b5447dff498c994c44fffadda2a50ced8b35fbf",
+  "candidate_summary_sha256": "d67671e60a002df96c06d893d308a9489999fd9d3568b19f010569e7e3b20bc3",
+  "candidate_frozen_input_sha256": "b404f4b4c7b01e0b9677e2bc759cb2f8e907bfd00ae0f06b6bf4f3f2f2d6c50e",
+  "error_metrics": [
+    "max_abs",
+    "mean_abs",
+    "p50_abs",
+    "p95_abs",
+    "p99_abs",
+    "relative_l2"
+  ],
+  "totals": {
+    "rows": 3080,
+    "first_step_rows": 1760,
+    "rows_with_changed_metrics": 1695,
+    "first_step_rows_with_changed_metrics": 524,
+    "matched_failure_labels": 583,
+    "candidate_gradient_failures": 392,
+    "candidate_gradient_failures_max_abs_le_1e_5": 75,
+    "candidate_bn_bias_gradient_failures": 134,
+    "candidate_bn_bias_gradient_failures_max_abs_le_1e_5": 39,
+    "new_failures": 0,
+    "resolved_failures": 0
+  },
+  "cases": [
+    {
+      "case": "resnet18-b1-s64",
+      "steps": 1,
+      "rows": 124,
+      "first_step_rows": 124,
+      "historical_report_sha256": "179b3797594efadb97347164778a337d5d8b172c2de5fdd827fa091dffd77121",
+      "candidate_report_sha256": "00f22c39a7ef11700ebc884ba4c2eee92151cf15641985ffbb4cd35918829269",
+      "rows_with_changed_metrics": 1,
+      "first_step_rows_with_changed_metrics": 1,
+      "matched_failure_labels": 0,
+      "new_failures": [],
+      "resolved_failures": [],
+      "candidate_gradient_failures": 0,
+      "candidate_gradient_failures_max_abs_le_1e_5": 0,
+      "candidate_bn_bias_gradient_failures": 0,
+      "candidate_bn_bias_gradient_failures_max_abs_le_1e_5": 0,
+      "frozen_relative_loss_by_step": [
+        1.1909935637513846e-07
+      ],
+      "candidate_relative_loss_by_step": [
+        1.1909935637513846e-07
+      ]
+    },
+    {
+      "case": "resnet18-b8-s32",
+      "steps": 3,
+      "rows": 558,
+      "first_step_rows": 186,
+      "historical_report_sha256": "099d79abd9f63a29be4d97de268f90d9fcbf0b81520fcbf8718af5b3d031ea39",
+      "candidate_report_sha256": "fd8219846e659ba59e684ae32eb34fe67243f6a7659472f866f4c2add9e919b6",
+      "rows_with_changed_metrics": 439,
+      "first_step_rows_with_changed_metrics": 108,
+      "matched_failure_labels": 103,
+      "new_failures": [],
+      "resolved_failures": [],
+      "candidate_gradient_failures": 56,
+      "candidate_gradient_failures_max_abs_le_1e_5": 0,
+      "candidate_bn_bias_gradient_failures": 19,
+      "candidate_bn_bias_gradient_failures_max_abs_le_1e_5": 0,
+      "frozen_relative_loss_by_step": [
+        2.9099230412641435e-07,
+        9.349077533446508e-05,
+        0.004467508122083928
+      ],
+      "candidate_relative_loss_by_step": [
+        2.9099230412641435e-07,
+        9.349077533446508e-05,
+        0.004479701640612996
+      ]
+    },
+    {
+      "case": "resnet18-b128-s32",
+      "steps": 1,
+      "rows": 186,
+      "first_step_rows": 186,
+      "historical_report_sha256": "899c3cf7ff45242ec948d7b77377e2d3e8406580e4d548ec72a56b1563bb3aac",
+      "candidate_report_sha256": "425d5fbc82dd99b24dab3f48d020b8f9656905ec0a6920c98f8911a6e550b905",
+      "rows_with_changed_metrics": 109,
+      "first_step_rows_with_changed_metrics": 109,
+      "matched_failure_labels": 71,
+      "new_failures": [],
+      "resolved_failures": [],
+      "candidate_gradient_failures": 58,
+      "candidate_gradient_failures_max_abs_le_1e_5": 4,
+      "candidate_bn_bias_gradient_failures": 19,
+      "candidate_bn_bias_gradient_failures_max_abs_le_1e_5": 1,
+      "frozen_relative_loss_by_step": [
+        1.0174233753016134e-07
+      ],
+      "candidate_relative_loss_by_step": [
+        1.0174233753016134e-07
+      ]
+    },
+    {
+      "case": "mobilenet_v2-b1-s64",
+      "steps": 1,
+      "rows": 316,
+      "first_step_rows": 316,
+      "historical_report_sha256": "2bbd889df94e1494a7358159d77461240826917c464bea3f384d155822eacbc1",
+      "candidate_report_sha256": "d01fc68b40f52eaf7b8a62aa0cb46f34eca702cd96b83dacdcdc25db75543998",
+      "rows_with_changed_metrics": 1,
+      "first_step_rows_with_changed_metrics": 1,
+      "matched_failure_labels": 0,
+      "new_failures": [],
+      "resolved_failures": [],
+      "candidate_gradient_failures": 0,
+      "candidate_gradient_failures_max_abs_le_1e_5": 0,
+      "candidate_bn_bias_gradient_failures": 0,
+      "candidate_bn_bias_gradient_failures_max_abs_le_1e_5": 0,
+      "frozen_relative_loss_by_step": [
+        0.0
+      ],
+      "candidate_relative_loss_by_step": [
+        0.0
+      ]
+    },
+    {
+      "case": "mobilenet_v2-b8-s32",
+      "steps": 3,
+      "rows": 1422,
+      "first_step_rows": 474,
+      "historical_report_sha256": "85995b9ca1331f7df39ba8dd86493b5e466038116c1d4a61d33efdd1237e9c57",
+      "candidate_report_sha256": "62e7a20d7c71f19071eea3bf3e1abdcce4c3dc3d87de619c967d44649f859c2c",
+      "rows_with_changed_metrics": 856,
+      "first_step_rows_with_changed_metrics": 16,
+      "matched_failure_labels": 195,
+      "new_failures": [],
+      "resolved_failures": [],
+      "candidate_gradient_failures": 123,
+      "candidate_gradient_failures_max_abs_le_1e_5": 29,
+      "candidate_bn_bias_gradient_failures": 44,
+      "candidate_bn_bias_gradient_failures_max_abs_le_1e_5": 17,
+      "frozen_relative_loss_by_step": [
+        1.0103124613551202e-07,
+        0.0034849732596862093,
+        0.029714020388789012
+      ],
+      "candidate_relative_loss_by_step": [
+        1.0103124613551202e-07,
+        0.0034848377129928472,
+        0.03131880831044053
+      ]
+    },
+    {
+      "case": "mobilenet_v2-b128-s32",
+      "steps": 1,
+      "rows": 474,
+      "first_step_rows": 474,
+      "historical_report_sha256": "a3c3900cbd49201a0a2b11c38d3c496bf162fb25ee27ccc5c1a958ce8ae08279",
+      "candidate_report_sha256": "0dd7321c22ea62cbc5ddb4cd3c4a2f920ac8ac3a2de1f3f3d2a15a8fc74558ba",
+      "rows_with_changed_metrics": 289,
+      "first_step_rows_with_changed_metrics": 289,
+      "matched_failure_labels": 214,
+      "new_failures": [],
+      "resolved_failures": [],
+      "candidate_gradient_failures": 155,
+      "candidate_gradient_failures_max_abs_le_1e_5": 42,
+      "candidate_bn_bias_gradient_failures": 52,
+      "candidate_bn_bias_gradient_failures_max_abs_le_1e_5": 21,
+      "frozen_relative_loss_by_step": [
+        2.0550397177517391e-07
+      ],
+      "candidate_relative_loss_by_step": [
+        2.0550397177517391e-07
+      ]
+    }
+  ]
+}
