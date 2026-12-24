@@ -1,6 +1,7 @@
 #include <memory>
 
 #include "infini_train/include/common/common.h"
+#include "infini_train/include/common/cuda/common_cuda.h"
 #include "infini_train/include/common/cuda/kernel_helper.cuh"
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/datatype.h"
@@ -20,6 +21,18 @@ __global__ void CastKernel(Tdst *dst, const Tsrc *src, size_t num_elements,
 
   if (idx < num_elements) {
     dst[idx] = common::cuda::Cast<Tdst>(src[idx]);
+  }
+}
+
+template <typename Tdst, typename Tsrc>
+__global__ void CastKernelStrided(Tdst *dst, const Tsrc *src,
+                                  common::cuda::CudaStrideMeta meta,
+                                  size_t num_elements, size_t offset) {
+  size_t idx = blockIdx.x * blockDim.x + threadIdx.x + offset;
+
+  if (idx < num_elements) {
+    const auto off = common::cuda::LinearToStridedOffsetCUDA(idx, meta);
+    dst[idx] = common::cuda::Cast<Tdst>(src[off]);
   }
 }
 
@@ -46,9 +59,18 @@ std::shared_ptr<Tensor> Cast(std::shared_ptr<Tensor> input, DataType dtype) {
         auto dst = static_cast<Tdst *>(dst_tensor->DataPtr());
         auto src = static_cast<const Tsrc *>(input->DataPtr());
 
-        for (size_t offset = 0; offset < num_elements; offset += step) {
-          CastKernel<<<grid_dims, block_dims, 0, cuda_stream>>>(
-              dst, src, num_elements, offset);
+        if (input->IsContiguous()) {
+          for (size_t offset = 0; offset < num_elements; offset += step) {
+            CastKernel<<<grid_dims, block_dims, 0, cuda_stream>>>(
+                dst, src, num_elements, offset);
+          }
+        } else {
+          auto meta =
+              common::cuda::MakeCudaStrideMeta(input->Dims(), input->Strides());
+          for (size_t offset = 0; offset < num_elements; offset += step) {
+            CastKernelStrided<<<grid_dims, block_dims, 0, cuda_stream>>>(
+                dst, src, meta, num_elements, offset);
+          }
         }
       },
       "CUDA Cast");

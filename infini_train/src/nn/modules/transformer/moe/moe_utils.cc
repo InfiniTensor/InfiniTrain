@@ -11,6 +11,7 @@
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/feedback.h"
 #include "infini_train/include/nn/functional.h"
 #include "infini_train/include/tensor.h"
 
@@ -61,9 +62,17 @@ std::vector<std::shared_ptr<Tensor>> TopkRoutingWithScoreFunction(
                            ->Apply({top_probs, top_indices})[0];
   auto routing_map_values = std::make_shared<Tensor>(
       top_indices->Equals(top_indices)->To(DataType::kBOOL));
+  auto prep_map_vals = FeedbackManager::Instance().EnsureContiguous(
+      routing_map_values, "ScatterForward", "values",
+      FallbackReason::kKernelNotStrideAware,
+      "MoE ScatterForward requires contiguous values");
+  auto prep_indices = FeedbackManager::Instance().EnsureContiguous(
+      top_indices, "ScatterForward", "indices",
+      FallbackReason::kKernelNotStrideAware,
+      "MoE ScatterForward requires contiguous indices");
   auto routing_map = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {logits->GetDevice().type(), "ScatterForward"}, routing_map_values,
-      top_indices, logits->Dims());
+      {logits->GetDevice().type(), "ScatterForward"}, prep_map_vals,
+      prep_indices, logits->Dims());
   return {routing_probs, routing_map};
 }
 

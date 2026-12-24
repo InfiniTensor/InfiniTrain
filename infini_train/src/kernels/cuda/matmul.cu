@@ -6,6 +6,7 @@
 #include <cublas_v2.h>
 
 #include "infini_train/include/common/cuda/common_cuda.h"
+#include "infini_train/include/core/gemm_stride_helper.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
 
@@ -52,28 +53,19 @@ std::shared_ptr<Tensor> MatmulForward(const std::shared_ptr<Tensor> &input,
   // B = input.T[*, k, m]
   // NOTE(zbl): the last cublasGemmAlgo_t param has no effect on GPU arch >=
   // sm_80(Ampere)
-  Dispatcher::Instance().Call<void>({device.type(), "Gemm"}, device,
-                                    GemmParams{
-                                        .trans_a = GemmTranspose::kNoTranspose,
-                                        .trans_b = GemmTranspose::kNoTranspose,
-                                        .m = static_cast<int>(n),
-                                        .n = static_cast<int>(m),
-                                        .k = static_cast<int>(k),
-                                        .A = other->DataPtr(),
-                                        .lda = static_cast<int>(n),
-                                        .B = input->DataPtr(),
-                                        .ldb = static_cast<int>(k),
-                                        .C = output->DataPtr(),
-                                        .ldc = static_cast<int>(n),
-                                        .alpha = 1.0f,
-                                        .beta = 0.0f,
-                                        .batch_count = static_cast<int>(bs),
-                                        .stride_a = bs > 1 ? n * k : 0,
-                                        .stride_b = bs > 1 ? k * m : 0,
-                                        .stride_c = bs > 1 ? m * n : 0,
-                                        .input_dtype = dtype,
-                                        .output_dtype = dtype,
-                                    });
+  core::GemmMatrixLayout in_layout, other_layout;
+  auto prep_in = core::PrepareGemmOperand(
+      input, /*allow_batched=*/true, 0, "MatmulForward", "input1", &in_layout);
+  auto prep_other =
+      core::PrepareGemmOperand(other, /*allow_batched=*/true, 0,
+                               "MatmulForward", "input2", &other_layout);
+
+  Dispatcher::Instance().Call<void>(
+      {device.type(), "Gemm"}, device,
+      core::BuildColMajorGemmParams(
+          prep_in->DataPtr(), in_layout, /*want_left_trans=*/false,
+          prep_other->DataPtr(), other_layout, /*want_right_trans=*/false,
+          output->DataPtr(), m, n, k, dtype, dtype));
 
   return output;
 }
@@ -131,28 +123,20 @@ std::shared_ptr<Tensor> MatmulBackwardInput(
   // C = A.T * B ==> grad_input.T[*, k, m] = other[*, k, n] * grad_output.T[*,
   // n, m] C = grad_input.T[*, k, m] A = other.T[*, n, k] B = grad_output.T[*,
   // n, m]
-  Dispatcher::Instance().Call<void>({device.type(), "Gemm"}, device,
-                                    GemmParams{
-                                        .trans_a = GemmTranspose::kTranspose,
-                                        .trans_b = GemmTranspose::kNoTranspose,
-                                        .m = static_cast<int>(k),
-                                        .n = static_cast<int>(m),
-                                        .k = static_cast<int>(n),
-                                        .A = other->DataPtr(),
-                                        .lda = static_cast<int>(n),
-                                        .B = grad_output_promoted->DataPtr(),
-                                        .ldb = static_cast<int>(n),
-                                        .C = grad_input->DataPtr(),
-                                        .ldc = static_cast<int>(k),
-                                        .alpha = 1.0f,
-                                        .beta = 0.0f,
-                                        .batch_count = static_cast<int>(bs),
-                                        .stride_a = bs > 1 ? k * n : 0,
-                                        .stride_b = bs > 1 ? n * m : 0,
-                                        .stride_c = bs > 1 ? m * k : 0,
-                                        .input_dtype = compute_dtype,
-                                        .output_dtype = output_dtype,
-                                    });
+  core::GemmMatrixLayout g_layout, other_layout;
+  auto prep_g =
+      core::PrepareGemmOperand(grad_output_promoted, /*allow_batched=*/true, 0,
+                               "MatmulBackwardInput", "grad_output", &g_layout);
+  auto prep_other =
+      core::PrepareGemmOperand(other, /*allow_batched=*/true, 0,
+                               "MatmulBackwardInput", "other", &other_layout);
+
+  Dispatcher::Instance().Call<void>(
+      {device.type(), "Gemm"}, device,
+      core::BuildColMajorGemmParams(
+          prep_g->DataPtr(), g_layout, /*want_left_trans=*/false,
+          prep_other->DataPtr(), other_layout, /*want_right_trans=*/true,
+          grad_input->DataPtr(), m, k, n, compute_dtype, output_dtype));
 
   return grad_input;
 }
@@ -209,28 +193,20 @@ std::shared_ptr<Tensor> MatmulBackwardOther(
   // C = A * B.T ==> grad_other.T[*, n, k] = grad_output.T[*, n, m] * input[*,
   // m, k] C = grad_other.T[*, n, k] A = grad_output.T[*, n, m] B = input.T[*,
   // k, m]
-  Dispatcher::Instance().Call<void>({device.type(), "Gemm"}, device,
-                                    GemmParams{
-                                        .trans_a = GemmTranspose::kNoTranspose,
-                                        .trans_b = GemmTranspose::kTranspose,
-                                        .m = static_cast<int>(n),
-                                        .n = static_cast<int>(k),
-                                        .k = static_cast<int>(m),
-                                        .A = grad_output_promoted->DataPtr(),
-                                        .lda = static_cast<int>(n),
-                                        .B = input1->DataPtr(),
-                                        .ldb = static_cast<int>(k),
-                                        .C = grad_other->DataPtr(),
-                                        .ldc = static_cast<int>(n),
-                                        .alpha = 1.0f,
-                                        .beta = 0.0f,
-                                        .batch_count = static_cast<int>(bs),
-                                        .stride_a = bs > 1 ? n * m : 0,
-                                        .stride_b = bs > 1 ? k * m : 0,
-                                        .stride_c = bs > 1 ? n * k : 0,
-                                        .input_dtype = compute_dtype,
-                                        .output_dtype = output_dtype,
-                                    });
+  core::GemmMatrixLayout in_layout, g_layout;
+  auto prep_in =
+      core::PrepareGemmOperand(input1, /*allow_batched=*/true, 0,
+                               "MatmulBackwardOther", "input1", &in_layout);
+  auto prep_g =
+      core::PrepareGemmOperand(grad_output_promoted, /*allow_batched=*/true, 0,
+                               "MatmulBackwardOther", "grad_output", &g_layout);
+
+  Dispatcher::Instance().Call<void>(
+      {device.type(), "Gemm"}, device,
+      core::BuildColMajorGemmParams(
+          prep_in->DataPtr(), in_layout, /*want_left_trans=*/true,
+          prep_g->DataPtr(), g_layout, /*want_right_trans=*/false,
+          grad_other->DataPtr(), k, n, m, compute_dtype, output_dtype));
 
   return grad_other;
 }

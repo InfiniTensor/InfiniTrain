@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <tuple>
 
@@ -27,5 +28,6 @@ std::shared_ptr<Tensor> RepeatKVHeads(const std::shared_ptr<Tensor> &x,
 std::shared_ptr<Tensor> ScaledDotProductAttention(
     const std::shared_ptr<Tensor> &q, const std::shared_ptr<Tensor> &k,
     const std::shared_ptr<Tensor> &v, int64_t num_gqa_groups,
-    const std::shared_ptr<Tensor> &mask);
+    const std::shared_ptr<Tensor> &mask,
+    float mask_fill_value = std::numeric_limits<float>::lowest());
 }  // namespace infini_train

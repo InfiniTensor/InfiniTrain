@@ -4,6 +4,7 @@
 
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/feedback.h"
 #include "infini_train/include/nn/parallel/comm.h"
 #include "infini_train/include/nn/parallel/process_group.h"
 #include "infini_train/include/tensor.h"
@@ -36,11 +37,15 @@ void AllReducePostAccumulateHook::operator()(
   if (enabled_ && !enabled_->load(std::memory_order_relaxed)) {
     return;
   }
+  auto contig = FeedbackManager::Instance().EnsureContiguous(
+      tensor, "AllReducePostAccumulateHook", "tensor",
+      FallbackReason::kCommunicationRequiresContiguous,
+      "AllReduce hook requires contiguous tensor");
   if (gradient_scaling_factor_ != 1.f) {
     auto kernel = Dispatcher::Instance().GetKernel(
-        {tensor->GetDevice().type(), "AccumulateGrad"});
-    kernel.Call<void>(tensor, gradient_scaling_factor_ - 1.f, tensor);
+        {contig->GetDevice().type(), "AccumulateGrad"});
+    kernel.Call<void>(contig, gradient_scaling_factor_ - 1.f, contig);
   }
-  infini_train::nn::parallel::comm::AllReduce(tensor, reduce_op_, pg_);
+  infini_train::nn::parallel::comm::AllReduce(contig, reduce_op_, pg_);
 }
 }  // namespace infini_train::autograd

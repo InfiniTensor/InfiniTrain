@@ -4,6 +4,7 @@
 
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/feedback.h"
 #include "infini_train/include/tensor.h"
 
 namespace infini_train::autograd {
@@ -13,8 +14,11 @@ std::vector<std::shared_ptr<Tensor>> NoOp::Forward(
   const auto &input = input_tensors[0];
 
   auto device = input->GetDevice().type();
+  auto prep_input = FeedbackManager::Instance().EnsureContiguous(
+      input, "NoOpForward", "input", FallbackReason::kKernelNotStrideAware,
+      "NoOp kernel requires contiguous input");
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "NoOpForward"}, input, output_dims_)};
+      {device, "NoOpForward"}, prep_input, output_dims_)};
 }
 
 void NoOp::SetupContext(
@@ -30,8 +34,12 @@ std::vector<std::shared_ptr<Tensor>> NoOp::Backward(
   const auto &grad_output = grad_outputs[0];
 
   auto device = grad_output->GetDevice().type();
+  auto prep_grad = FeedbackManager::Instance().EnsureContiguous(
+      grad_output, "NoOpBackward", "grad_output",
+      FallbackReason::kKernelNotStrideAware,
+      "NoOp backward requires contiguous grad_output");
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "NoOpBackward"}, input_dims_, grad_output)};
+      {device, "NoOpBackward"}, input_dims_, prep_grad)};
 }
 
 }  // namespace infini_train::autograd

@@ -38,6 +38,7 @@
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/dataloader.h"
 #include "infini_train/include/device.h"
+#include "infini_train/include/feedback.h"
 #include "infini_train/include/lr_scheduler.h"
 #include "infini_train/include/nn/lora/lora_utils.h"
 #include "infini_train/include/nn/modules/loss.h"
@@ -846,6 +847,11 @@ int main(int argc, char *argv[]) {
                             nn::parallel::global::GetNprocPerNode(),
                             FLAGS_nthread_per_process);
     Train(rank);
+  }
+
+  if (const char *fb_path = std::getenv("INFINITRAIN_FEEDBACK_REPORT_PATH");
+      fb_path != nullptr && fb_path[0] != '\0') {
+    FeedbackManager::Instance().ReportToFile(fb_path);
   }
 
   gflags::ShutDownCommandLineFlags();

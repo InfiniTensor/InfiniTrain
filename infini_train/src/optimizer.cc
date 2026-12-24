@@ -9,10 +9,13 @@
 
 #include "glog/logging.h"
 
+#include "infini_train/include/autocast.h"
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/feedback.h"
+#include "infini_train/include/storage_impl.h"
 #include "infini_train/include/tensor.h"
 
 namespace infini_train {
@@ -93,9 +96,15 @@ void SGD::Step() {
     }
     auto device = param->GetDevice();
     core::DeviceGuard guard(device);
+    auto prep_grad = FeedbackManager::Instance().EnsureContiguous(
+        param->grad(), "SGD::Step", "grad",
+        FallbackReason::kKernelNotStrideAware,
+        "SGD AccumulateGrad requires contiguous grad");
     auto kernel =
         Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
-    kernel.Call<void>(param->grad(), -learning_rate_, param);
+    kernel.Call<void>(prep_grad, -learning_rate_, param);
+    param->Storage()->BumpVersion();
+    InvalidateAutocastCacheForStorage(param->Storage()->UniqueId());
   }
 }
 
@@ -160,10 +169,15 @@ void Adam::Step() {
 
     auto device = param->GetDevice();
     core::DeviceGuard guard(device);
+    auto prep_grad = FeedbackManager::Instance().EnsureContiguous(
+        grad, "Adam::Step", "grad", FallbackReason::kKernelNotStrideAware,
+        "AdamAccumulateGrad requires contiguous grad");
     auto kernel =
         Dispatcher::Instance().GetKernel({device.type(), "AdamAccumulateGrad"});
-    kernel.Call<void>(grad, param, m, v, learning_rate_, beta1_, beta2_, eps_,
-                      t_);
+    kernel.Call<void>(prep_grad, param, m, v, learning_rate_, beta1_, beta2_,
+                      eps_, t_);
+    param->Storage()->BumpVersion();
+    InvalidateAutocastCacheForStorage(param->Storage()->UniqueId());
   }
 }
 

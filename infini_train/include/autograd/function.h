@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stddef.h>
+#include <stdint.h>
 
 #include <functional>
 #include <memory>
@@ -10,15 +11,43 @@
 #include <vector>
 
 #include "infini_train/include/autocast.h"
+#include "infini_train/include/device.h"
 
 namespace infini_train {
 class Tensor;
 class HookHandle;
 template <typename HookType>
 class HookHandleImpl;
+enum class DataType : int8_t;
 }  // namespace infini_train
 
 namespace infini_train::autograd {
+
+// Lazy destination buffer shared across sibling Split backward producers so
+// stride-aware ops (e.g. Output-Layout-Aware Matmul) can write gradients
+// directly into their final storage slices and eliminate ConcatForward.
+struct SharedGradDestination {
+  std::vector<int64_t> full_dims;
+  std::vector<int64_t> full_strides;
+  Device device;
+  size_t total_chunks = 0;
+  std::vector<uint8_t> chunk_claimed;
+  size_t claimed_count = 0;
+  bool valid = true;
+  std::shared_ptr<Tensor> buffer;
+
+  bool ClaimChunk(size_t chunk_idx);
+  bool AllChunksClaimed() const;
+  std::shared_ptr<Tensor> EnsureBuffer(DataType dtype);
+};
+
+struct GradDestinationHint {
+  std::shared_ptr<SharedGradDestination> shared_dest;
+  size_t chunk_idx = 0;
+  int64_t storage_offset = 0;
+  std::vector<int64_t> dims;
+  std::vector<int64_t> strides;
+};
 
 class FunctionCtx {
  public:
@@ -111,7 +140,22 @@ class Function : public std::enable_shared_from_this<Function> {
       const std::vector<std::shared_ptr<Tensor>> &input_tensors);
   virtual void BackwardPartial(std::shared_ptr<Tensor> grad_output, int idx);
 
+  // Producer-consumer split-gradient fusion hooks: allows a parent Function
+  // (e.g., Linear) to consume chunked gradients directly from a child Split
+  // backward without an intermediate ConcatForward materialization copy.
+  virtual bool CanAcceptSplitGrad(int output_idx, int64_t split_dim,
+                                  size_t num_chunks) const;
+  virtual void BackwardPartialSplitChunks(
+      std::vector<std::shared_ptr<Tensor>> grad_chunks, int64_t split_dim,
+      int output_idx);
+  virtual bool TryFusedBackwardDispatch(
+      const std::vector<std::shared_ptr<Tensor>> &grad_outputs);
+
   void IncreaseDependenciesNumber();
+  int dependencies_number() const;
+  bool has_backward_hooks() const;
+  const std::vector<std::pair<std::shared_ptr<Function>, int>> &next_functions()
+      const;
 
   std::shared_ptr<infini_train::HookHandle> RegisterForwardPreHook(
       FunctionPreHook hook);
@@ -125,6 +169,8 @@ class Function : public std::enable_shared_from_this<Function> {
   const std::string &type() const;
 
  protected:
+  void DispatchGradInputs(std::vector<std::shared_ptr<Tensor>> &grad_inputs);
+
   FunctionCtx ctx_;
 
  private:

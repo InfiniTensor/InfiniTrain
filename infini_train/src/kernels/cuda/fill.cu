@@ -1,6 +1,7 @@
 #include <cstddef>
 #include <memory>
 
+#include "infini_train/include/common/cuda/common_cuda.h"
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
@@ -16,6 +17,17 @@ __global__ void FillKernel(T *data, T value, size_t size) {
   size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
   if (idx < size) {
     data[idx] = value;
+  }
+}
+
+template <typename T>
+__global__ void FillKernelStrided(T *data, T value,
+                                  common::cuda::CudaStrideMeta meta,
+                                  size_t size) {
+  size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx < size) {
+    const auto off = common::cuda::LinearToStridedOffsetCUDA(idx, meta);
+    data[off] = value;
   }
 }
 
@@ -36,9 +48,18 @@ void Fill(std::shared_ptr<Tensor> tensor, Scalar scalar) {
       tensor->Dtype(),
       [=]<typename T>() {
         const T casted_value = scalar.to<T>();
-        FillKernel<T><<<num_blocks, threads_per_block, 0, cuda_stream>>>(
-            static_cast<T *>(tensor->DataPtr()), casted_value,
-            tensor->NumElements());
+        if (tensor->IsContiguous()) {
+          FillKernel<T><<<num_blocks, threads_per_block, 0, cuda_stream>>>(
+              static_cast<T *>(tensor->DataPtr()), casted_value,
+              tensor->NumElements());
+        } else {
+          auto meta = common::cuda::MakeCudaStrideMeta(tensor->Dims(),
+                                                       tensor->Strides());
+          FillKernelStrided<T>
+              <<<num_blocks, threads_per_block, 0, cuda_stream>>>(
+                  static_cast<T *>(tensor->DataPtr()), casted_value, meta,
+                  tensor->NumElements());
+        }
       },
       "CUDA Fill");
 }

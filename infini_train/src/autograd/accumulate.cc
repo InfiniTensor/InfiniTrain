@@ -11,6 +11,8 @@
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/feedback.h"
+#include "infini_train/include/storage_impl.h"
 #include "infini_train/include/tensor.h"
 
 namespace infini_train::autograd {
@@ -45,33 +47,74 @@ std::vector<std::shared_ptr<Tensor>> AccumulateGrad::Backward(
     }
 
     const bool overwrite = tensor_->ConsumeGradOverwriteFlag();
+    const bool grad_is_zero = tensor_->IsGradZero();
     auto pre_hook = tensor_->pre_accumulate_grad_hook();
     if (pre_hook) {
-      if (pre_hook->TryBypassAccumulate(tensor_, grad_output, overwrite,
+      if (pre_hook->TryBypassAccumulate(tensor_, grad_output,
+                                        overwrite || grad_is_zero,
                                         learning_rate_)) {
+        tensor_->ClearGradZero();
         tensor_->ResetAccumulator();
         return {};
       }
+      grad_output = FeedbackManager::Instance().EnsureContiguous(
+          grad_output, "AccumulateGradPreHook", "grad_output",
+          FallbackReason::kKernelNotStrideAware,
+          "AccumulateGrad pre-hook requires contiguous grad_output");
       (*pre_hook)(grad_output);
     }
 
-    auto grad = tensor_->grad();
+    auto grad = tensor_->raw_grad();
     if (grad) {
-      if (overwrite) {
-        // If the tensor is marked to overrite its current grad on next grad
-        // update See notes in
-        // `infini_train::nn::parallel::Reducer::PrepareForBackward()`
-        // NOTE(zbl): must copy, cannot change grad buffer address
-        grad->CopyFrom(grad_output);
+      if (overwrite || grad_is_zero) {
+        // When the gradient was lazily zeroed (and not pinned by an external
+        // alias / DDP bucket), steal the contiguous unique-storage grad buffer
+        // in O(1) without launching Fill(0), CopyFrom, or AccumulateGrad.
+        if (!overwrite && !pre_hook && grad.use_count() == 2 &&
+            grad->Storage().use_count() == 1 && grad_output->IsContiguous() &&
+            grad_output->Dims() == grad->Dims() &&
+            grad_output->Dtype() == grad->Dtype() &&
+            grad_output->Storage().use_count() == 1) {
+          tensor_->set_grad(grad_output);
+        } else {
+          // NOTE(zbl): must copy, cannot change grad buffer address
+          grad->CopyFrom(grad_output);
+          tensor_->ClearGradZero();
+        }
       } else {
+        grad_output = FeedbackManager::Instance().EnsureContiguous(
+            grad_output, "AccumulateGrad", "grad_output",
+            FallbackReason::kKernelNotStrideAware,
+            "AccumulateGrad kernel requires contiguous grad_output");
+        if (!grad->IsContiguous()) {
+          grad = FeedbackManager::Instance().EnsureContiguous(
+              grad, "AccumulateGrad", "grad",
+              FallbackReason::kKernelNotStrideAware,
+              "AccumulateGrad kernel requires contiguous target grad");
+          tensor_->set_grad(grad);
+        }
         auto kernel =
             Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
         kernel.Call<void>(grad_output, learning_rate_, grad);
+        grad->Storage()->BumpVersion();
       }
     } else {
-      // FIXME(zbl): check whether need to do copying instead of slicing
-      auto new_grad =
-          std::make_shared<Tensor>(*grad_output.get(), 0, grad_output->Dims());
+      grad_output = FeedbackManager::Instance().EnsureContiguous(
+          grad_output, "AccumulateGrad", "grad_output",
+          FallbackReason::kKernelNotStrideAware,
+          "Leaf gradient buffer materialized to contiguous storage");
+      std::shared_ptr<Tensor> new_grad;
+      if (grad_output->Storage().use_count() > 1) {
+        // Copy-on-Write: avoid aliasing a leaf parameter's grad buffer with
+        // another live tensor sharing the same storage.
+        new_grad =
+            std::make_shared<Tensor>(grad_output->Dims(), grad_output->Dtype(),
+                                     grad_output->GetDevice());
+        new_grad->CopyFrom(*grad_output);
+      } else {
+        new_grad = std::make_shared<Tensor>(*grad_output.get(), 0,
+                                            grad_output->Dims());
+      }
       tensor_->set_grad(new_grad);
     }
     auto post_hook = tensor_->post_accumulate_grad_hook();

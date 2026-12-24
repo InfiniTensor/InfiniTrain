@@ -21,6 +21,13 @@
 namespace infini_train {
 class Tensor;
 
+// Storage-version-guarded autocast cache for leaf parameters (eliminates
+// redundant FP32->BF16 casts during activation recomputation and gradient
+// accumulation without leaking stale weights after optimizer updates).
+std::shared_ptr<Tensor> GetCachedAutocastTensor(
+    const std::shared_ptr<Tensor> &tensor, DataType target_dtype);
+void InvalidateAutocastCacheForStorage(uint64_t storage_id);
+
 namespace {
 inline std::string_view GetBaseOpName(std::string_view op) {
   constexpr std::string_view function_suffix = "Function";
@@ -60,7 +67,7 @@ inline constexpr std::array kFP32Ops = {
     "Exp",        "Log",          "Sqrt",
     "Reciprocal", "Rsqrt",        "Prod",
     "Pow",        "CrossEntropy", "VocabParallelCrossEntropy",
-    "LayerNorm"};
+    "LayerNorm",  "RMSNorm"};
 
 // Mapping from operation names to their cast policies. This is the primary
 // construct that is used in autocasting. The op names should match the ones
@@ -94,6 +101,7 @@ inline const std::unordered_map<std::string_view, CastPolicy> kOpCastPolicyMap =
         {"CrossEntropy", CastPolicy::kFP32},
         {"VocabParallelCrossEntropy", CastPolicy::kFP32},
         {"LayerNorm", CastPolicy::kFP32},
+        {"RMSNorm", CastPolicy::kFP32},
 };
 
 inline DataType GetDefaultAutocastDtype(Device::DeviceType device_type) {
@@ -161,7 +169,7 @@ struct AutocastContext {
           if (is_floating_point(current_dtype)) {
             DataType target_dtype = get_target_dtype();
             if (current_dtype != target_dtype) {
-              arg = std::make_shared<Tensor>(arg->To(target_dtype));
+              arg = GetCachedAutocastTensor(arg, target_dtype);
             }
           }
         }

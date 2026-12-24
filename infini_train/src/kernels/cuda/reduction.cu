@@ -84,6 +84,36 @@ __global__ void GenericReduceKernel(const T *input, T *output, int64_t N,
   }
 }
 
+template <typename T, typename ReduceFunc, typename FinalizeOp, int BLOCK_SIZE>
+__global__ void GenericReduceStridedKernel(const T *input, T *output,
+                                           common::cuda::CudaStrideMeta meta,
+                                           int64_t N, int64_t H, int64_t W,
+                                           FinalizeOp finalize_op) {
+  using BlockReduce = cub::BlockReduce<T, BLOCK_SIZE>;
+  __shared__ typename BlockReduce::TempStorage temp_storage;
+
+  int64_t idx = blockIdx.x;
+  if (idx >= N * W) {
+    return;
+  }
+
+  int64_t n = idx / W;
+  int64_t w = idx % W;
+
+  T acc = CubOp<T, ReduceFunc>::Init();
+  for (int64_t h = threadIdx.x; h < H; h += blockDim.x) {
+    const int64_t input_idx = common::cuda::LinearToStridedOffsetCUDA(
+        static_cast<size_t>((n * H + h) * W + w), meta);
+    acc = CubOp<T, ReduceFunc>::Reduce(acc, input[input_idx]);
+  }
+
+  T reduced = BlockReduce(temp_storage).Reduce(acc, CubOp<T, ReduceFunc>::Op());
+
+  if (threadIdx.x == 0) {
+    output[idx] = finalize_op(reduced, H);
+  }
+}
+
 // Unified backward kernel for Mean, Sum, Max, and Min
 template <typename T>
 __global__ void GenericReduceBackwardKernel(T *grad_input, const T *grad_output,
@@ -111,6 +141,47 @@ __global__ void GenericReduceBackwardKernel(T *grad_input, const T *grad_output,
       T H_casted;
       // TODO(lzm): directly use Cast<T> when (half and nv_bfloat16) <->
       // (integral types) is supported
+      if constexpr (std::is_same_v<T, half> || std::is_same_v<T, nv_bfloat16>) {
+        H_casted = common::cuda::Cast<T>(static_cast<float>(H));
+      } else {
+        H_casted = common::cuda::Cast<T>(H);
+      }
+      grad_input[idx] /= H_casted;
+    }
+  }
+}
+
+template <typename T>
+__global__ void GenericReduceBackwardStridedKernel(
+    T *grad_input, const T *grad_output, const T *input, const T *reduced,
+    common::cuda::CudaStrideMeta grad_meta,
+    common::cuda::CudaStrideMeta in_meta, common::cuda::CudaStrideMeta red_meta,
+    int64_t N, int64_t H, int64_t W, bool is_mean, bool is_masked) {
+  int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= N * H * W) {
+    return;
+  }
+
+  int64_t n = idx / (H * W);
+  int64_t hw = idx % (H * W);
+  int64_t w = hw % W;
+
+  int64_t reduced_idx = n * W + w;
+  const int64_t grad_off = common::cuda::LinearToStridedOffsetCUDA(
+      static_cast<size_t>(reduced_idx), grad_meta);
+
+  if (is_masked) {
+    const int64_t red_off = common::cuda::LinearToStridedOffsetCUDA(
+        static_cast<size_t>(reduced_idx), red_meta);
+    const int64_t in_off = common::cuda::LinearToStridedOffsetCUDA(
+        static_cast<size_t>(idx), in_meta);
+    T selected = reduced[red_off];
+    T value = input[in_off];
+    grad_input[idx] = (value == selected) ? grad_output[grad_off] : T(0);
+  } else {
+    grad_input[idx] = grad_output[grad_off];
+    if (is_mean) {
+      T H_casted;
       if constexpr (std::is_same_v<T, half> || std::is_same_v<T, nv_bfloat16>) {
         H_casted = common::cuda::Cast<T>(static_cast<float>(H));
       } else {
@@ -164,10 +235,21 @@ std::shared_ptr<Tensor> ReduceOpForward(const std::shared_ptr<Tensor> &input,
   core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
       dtype,
       [=]<typename T>() {
-        GenericReduceKernel<T, ReduceFunc, FinalizeOp<T>, BLOCK_SIZE>
-            <<<num_blocks, threads_per_block, 0, cuda_stream>>>(
-                static_cast<const T *>(input->DataPtr()),
-                static_cast<T *>(output->DataPtr()), N, H, W, FinalizeOp<T>{});
+        if (input->IsContiguous()) {
+          GenericReduceKernel<T, ReduceFunc, FinalizeOp<T>, BLOCK_SIZE>
+              <<<num_blocks, threads_per_block, 0, cuda_stream>>>(
+                  static_cast<const T *>(input->DataPtr()),
+                  static_cast<T *>(output->DataPtr()), N, H, W,
+                  FinalizeOp<T>{});
+        } else {
+          auto meta =
+              common::cuda::MakeCudaStrideMeta(input_dims, input->Strides());
+          GenericReduceStridedKernel<T, ReduceFunc, FinalizeOp<T>, BLOCK_SIZE>
+              <<<num_blocks, threads_per_block, 0, cuda_stream>>>(
+                  static_cast<const T *>(input->DataPtr()),
+                  static_cast<T *>(output->DataPtr()), meta, N, H, W,
+                  FinalizeOp<T>{});
+        }
       },
       "CUDA ReductionForward");
   return output;
@@ -205,18 +287,39 @@ std::shared_ptr<Tensor> ReduceOpBackward(
               ->GetStream(device))
           ->cuda_stream();
 
+  const bool all_contiguous = grad_output->IsContiguous() &&
+                              (!input || input->IsContiguous()) &&
+                              (!reduced || reduced->IsContiguous());
   core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
       dtype,
       [=]<typename T>() {
-        // The backward kernel assigns every grad_input element on all reduction
-        // branches; no Fill is needed.
-        GenericReduceBackwardKernel<<<num_blocks, threads_per_block, 0,
-                                      cuda_stream>>>(
-            static_cast<T *>(grad_input->DataPtr()),
-            static_cast<const T *>(grad_output->DataPtr()),
-            input ? static_cast<const T *>(input->DataPtr()) : nullptr,
-            reduced ? static_cast<const T *>(reduced->DataPtr()) : nullptr, N,
-            H, W, is_mean, is_masked);
+        if (all_contiguous) {
+          // The backward kernel assigns every grad_input element on all
+          // reduction branches; no Fill is needed.
+          GenericReduceBackwardKernel<<<num_blocks, threads_per_block, 0,
+                                        cuda_stream>>>(
+              static_cast<T *>(grad_input->DataPtr()),
+              static_cast<const T *>(grad_output->DataPtr()),
+              input ? static_cast<const T *>(input->DataPtr()) : nullptr,
+              reduced ? static_cast<const T *>(reduced->DataPtr()) : nullptr, N,
+              H, W, is_mean, is_masked);
+        } else {
+          auto grad_meta = common::cuda::MakeCudaStrideMeta(
+              grad_output->Dims(), grad_output->Strides());
+          auto in_meta = input ? common::cuda::MakeCudaStrideMeta(
+                                     input->Dims(), input->Strides())
+                               : common::cuda::CudaStrideMeta{};
+          auto red_meta = reduced ? common::cuda::MakeCudaStrideMeta(
+                                        reduced->Dims(), reduced->Strides())
+                                  : common::cuda::CudaStrideMeta{};
+          GenericReduceBackwardStridedKernel<<<num_blocks, threads_per_block, 0,
+                                               cuda_stream>>>(
+              static_cast<T *>(grad_input->DataPtr()),
+              static_cast<const T *>(grad_output->DataPtr()),
+              input ? static_cast<const T *>(input->DataPtr()) : nullptr,
+              reduced ? static_cast<const T *>(reduced->DataPtr()) : nullptr,
+              grad_meta, in_meta, red_meta, N, H, W, is_mean, is_masked);
+        }
       },
       "CUDA ReductionBackward");
   return grad_input;
