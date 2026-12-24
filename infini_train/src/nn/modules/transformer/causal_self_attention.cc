@@ -60,6 +60,66 @@ class GroupedRotary final : public autograd::Function {
             nullptr};
   }
 };
+// Only called with the three fresh GroupedRotary siblings. Save the
+// rounded probability matrix rather than recomputing attention in backward.
+class FusedGqa64 final : public autograd::Function {
+  using Ptr = std::shared_ptr<Tensor>;
+  using List = std::vector<Ptr>;
+
+ public:
+  FusedGqa64() : Function("FusedGqa64Function") {}
+  bool SupportsStridedInput(const Tensor &) const override { return true; }
+  List Forward(const List &a) override {
+    CHECK(a[0]->SharesStorageWith(*a[1]) && a[0]->SharesStorageWith(*a[2]));
+    return Dispatcher::Instance().Call<List>(
+        {a[0]->GetDevice().type(), "FusedGqaForward"}, a[0], a[3]);
+  }
+  void SetupContext(const List &a, const List &y) override {
+    ctx_.MarkNonDifferentiable({y[1]});
+    ctx_.SaveForBackward({a[0], a[1], a[2], a[3], y[1]});
+  }
+  List Backward(const List &g) override {
+    const auto a = ctx_.GetSavedTensors();
+    const auto &shape = a[0]->Dims();
+    const auto device = a[0]->GetDevice().type();
+    const auto dy =
+        g[0]->View({shape[0], 64, 8, 4, 64})->Permute({0, 2, 3, 1, 4});
+    auto gy = std::make_shared<Tensor>(dy->ToData(DataType::kBFLOAT16));
+    auto gemm = [&](const char *name, const Ptr &x, const Ptr &grad) {
+      return Dispatcher::Instance().Call<Ptr>({device, name}, x, grad, shape);
+    };
+    auto dp = gemm("MatmulBackwardInput", a[2], gy);
+    auto dv = gemm("MatmulBackwardOther", a[4], gy);
+    auto ds = Dispatcher::Instance().Call<Ptr>({device, "AttentionGrad64"}, dp,
+                                               a[4], a[3]);
+    dp.reset();
+    return {gemm("MatmulBackwardInputTransposedOther", a[1], ds),
+            gemm("MatmulBackwardOtherTransposedOther", a[0], ds), dv, nullptr};
+  }
+};
+// Private to the BF16 QK -> scores -> PV chain. Only QK backward reads
+// dScores, so apply its BF16 input conversion after all FP32 derivatives.
+class ScaledAttention64 final : public autograd::Function {
+  using Ptr = std::shared_ptr<Tensor>;
+  using List = std::vector<Ptr>;
+
+ public:
+  ScaledAttention64() : Function("ScaledAttention64") {}
+  List Forward(const List &args) override {
+    return {Dispatcher::Instance().Call<Ptr>(
+        {args[0]->GetDevice().type(), "AttentionProb64"}, args[0], args[1])};
+  }
+  void SetupContext(const List &args, const List &out) override {
+    ctx_.SaveForBackward({out[0], args[1]});
+  }
+  List Backward(const List &grads) override {
+    auto saved = ctx_.GetSavedTensors();
+    return {Dispatcher::Instance().Call<Ptr>(
+                {grads[0]->GetDevice().type(), "AttentionGrad64"}, grads[0],
+                saved[0], saved[1]),
+            nullptr};
+  }
+};
 }  // namespace
 
 CausalSelfAttention::CausalSelfAttention(const TransformerConfig &config)
@@ -333,7 +393,19 @@ std::vector<std::shared_ptr<infini_train::Tensor>> CausalSelfAttention::Forward(
 
   stage.Set("qk");
   std::shared_ptr<Tensor> y;
-  if (use_context_parallel) {
+  const bool fused = packed && KV_local == 8 && interleave_bmm_output && mask &&
+                     mask->IsContiguous() && !mask->requires_grad() &&
+                     mask->GetDevice() == q->GetDevice() &&
+                     mask->Dtype() == DataType::kFLOAT32 &&
+                     mask->Dims() == std::vector<int64_t>({1, 1, 64, 64}) &&
+                     !std::getenv("INFINITRAIN_DISABLE_FUSED_GQA") &&
+                     !std::getenv("INFINITRAIN_DISABLE_ATTN64") &&
+                     Dispatcher::Instance().Call<bool>(
+                         {q->GetDevice().type(), "SupportsFusedGqa"}, q.get());
+  if (fused) {
+    stage.Set("gqa");
+    y = std::make_shared<FusedGqa64>()->Apply({q, k, v, mask})[0];
+  } else if (use_context_parallel) {
     y = parallel::AttnForwardFuncWithCP(q->Contiguous(), k->Contiguous(),
                                         v->Contiguous(), mask);
   } else {
@@ -347,16 +419,26 @@ std::vector<std::shared_ptr<infini_train::Tensor>> CausalSelfAttention::Forward(
     auto scores = packed ? q->Matmul(k, true) : q->Matmul(k->Transpose(-2, -1));
     if (use_grouped_kv) scores = scores->View({B, H_local, T, T});
     std::shared_ptr<Tensor> att;
-    att = scores * (1.0f / std::sqrt(static_cast<float>(D)));
-    if (mask) {
-      att = att->MaskedFill(mask, std::numeric_limits<float>::lowest());
+    if (use_grouped_kv && T == 64 && D == 64 && B > 0 && mask &&
+        !mask->requires_grad() && mask->GetDevice() == scores->GetDevice() &&
+        mask->Dtype() == DataType::kFLOAT32 &&
+        mask->Dims() == std::vector<int64_t>({1, 1, 64, 64}) &&
+        scores->Dtype() == DataType::kBFLOAT16 &&
+        scores->NumElements() <= (1ull << 35) &&
+        !std::getenv("INFINITRAIN_DISABLE_ATTN64")) {
+      att = std::make_shared<ScaledAttention64>()->Apply({scores, mask})[0];
     } else {
-      auto causal_mask = buffers_[kParamBiasName]->Slice(
-          {0, 0, 0, 0}, {1, 1, T, T}, {1, 1, 1, 1});
-      att = att->MaskedFill(causal_mask == 0,
-                            -std::numeric_limits<float>::infinity());
+      att = scores * (1.0f / std::sqrt(static_cast<float>(D)));
+      if (mask) {
+        att = att->MaskedFill(mask, std::numeric_limits<float>::lowest());
+      } else {
+        auto causal_mask = buffers_[kParamBiasName]->Slice(
+            {0, 0, 0, 0}, {1, 1, T, T}, {1, 1, 1, 1});
+        att = att->MaskedFill(causal_mask == 0,
+                              -std::numeric_limits<float>::infinity());
+      }
+      att = nn::function::Softmax(att, -1);
     }
-    att = nn::function::Softmax(att, -1);
     stage.Set("pv");
     if (use_grouped_kv) {
       y = att->View({B, KV_local, n_rep_, T, T})
@@ -369,7 +451,7 @@ std::vector<std::shared_ptr<infini_train::Tensor>> CausalSelfAttention::Forward(
   stage.Set("output");
   // (B, H_local, T, D) -> Transpose(1, 2) -> (B, T, H_local, D) -> (B, T,
   // C_local)
-  y = y->Transpose(1, 2)->Reshape({B, T, C_local});
+  if (!fused) y = y->Transpose(1, 2)->Reshape({B, T, C_local});
   // output projection
   // (B, T, C_local) -> RowParallelLinear(C, C) -> (B, T, C)
   y = (*modules_[kCProjLayerName])({y})[0];
