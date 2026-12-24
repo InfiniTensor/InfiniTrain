@@ -24,4 +24,17 @@ class CrossEntropy : public Function {
   std::vector<std::shared_ptr<Tensor>> Backward(
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 };
+
+// Internal loss for a BF16 projection whose backward GEMMs consume BF16 dY.
+class BFloat16ProjectionLoss : public Function {
+ public:
+  BFloat16ProjectionLoss();
+  std::vector<std::shared_ptr<Tensor>> Forward(
+      const std::vector<std::shared_ptr<Tensor>> &inputs) override;
+  void SetupContext(
+      const std::vector<std::shared_ptr<Tensor>> &inputs,
+      const std::vector<std::shared_ptr<Tensor>> &outputs) override;
+  std::vector<std::shared_ptr<Tensor>> Backward(
+      const std::vector<std::shared_ptr<Tensor>> &grads) override;
+};
 }  // namespace infini_train::autograd

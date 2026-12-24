@@ -134,6 +134,30 @@ TEST_P(AutogradLinearBackwardTest, TransposedPaddedInputWeightAndGradient) {
       std::make_shared<autograd::Linear>()->Apply({row, w})[0], {-2, 29});
 }
 
+TEST_P(AutogradLinearBackwardTest, ProjectionLossPreservesExternalView) {
+  if (!GetDevice().IsCUDA()) GTEST_SKIP();
+  auto x = std::make_shared<Tensor>(std::vector<int64_t>{2, 8},
+                                    DataType::kFLOAT32, GetDevice(), true);
+  auto w = std::make_shared<Tensor>(std::vector<int64_t>{8, 8},
+                                    DataType::kFLOAT32, GetDevice(), true);
+  auto target = std::make_shared<Tensor>(std::vector<int64_t>{2},
+                                         DataType::kINT64, GetDevice());
+  x->Fill(1.f);
+  w->Fill(2.f);
+  target->Fill(0);
+  AutocastGuard guard(GetDevice().type(), DataType::kBFLOAT16);
+  auto logits = std::make_shared<autograd::Linear>()->Apply({x, w})[0];
+  auto alias = logits->Transpose(0, 1)->Detach();
+  auto loss = std::make_shared<autograd::BFloat16ProjectionLoss>()->Apply(
+      {logits, target})[0];
+  guard.Disable();
+  logits.reset();
+  loss->Backward();
+  test::ExpectTensorFloatEqual(
+      std::make_shared<Tensor>(alias->Contiguous()->ToData(DataType::kFLOAT32)),
+      std::vector<float>(16, 16.f));
+  ASSERT_TRUE(w->grad());
+}
 TEST_P(AutogradLinearBackwardTest, EmptyMatrixAndZeroReductionDimensions) {
   if (!GetDevice().IsCUDA()) GTEST_SKIP();
   auto tensor = [&](std::vector<int64_t> dims) {

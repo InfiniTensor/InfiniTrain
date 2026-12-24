@@ -25,6 +25,6 @@ std::vector<std::shared_ptr<Tensor>> NewGELU::Forward(
 
 std::vector<std::shared_ptr<Tensor>> SwiGLU::Forward(
     const std::vector<std::shared_ptr<Tensor>> &x) {
-  return std::make_shared<autograd::SwiGLU>()->Apply(x);
+  return std::make_shared<autograd::SwiGLU>(use_projection_grad_)->Apply(x);
 }
 }  // namespace infini_train::nn

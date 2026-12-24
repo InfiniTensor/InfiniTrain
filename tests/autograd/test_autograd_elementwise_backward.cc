@@ -118,6 +118,31 @@ TEST_P(AutogradElementwiseBackwardTest, SwiGLUAutocastBackward) {
   test::ExpectTensorNear(grad_inputs[0], expected_grad, 2e-3f);
 }
 
+TEST_P(AutogradElementwiseBackwardTest, SwiGLUProjectionRoundsAfterFp32) {
+  SKIP_CPU();
+  const std::vector<int64_t> input_dims{2, 6};
+  const std::vector<float> values{-1.0f, 0.31f, 2.0f, -2.0f, 0.0f,  1.5f,
+                                  0.25f, -3.0f, 1.0f, 0.5f,  -1.0f, 2.0f};
+  const std::vector<float> grads{0.19f, -0.53f, 2.0f, -1.5f, 0.25f, 0.77f};
+  auto input = std::make_shared<Tensor>(
+      Tensor(values.data(), input_dims, DataType::kFLOAT32, GetDevice())
+          .To(DataType::kBFLOAT16));
+  auto dy = std::make_shared<Tensor>(grads.data(), std::vector<int64_t>{2, 3},
+                                     DataType::kFLOAT32, GetDevice());
+  auto fn = std::make_shared<autograd::SwiGLU>();
+  fn->Apply({input});
+  auto expected = fn->Backward({dy})[0]->To(DataType::kBFLOAT16).To(Device());
+  auto actual = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+      {GetDevice().type(), "SwiGLUBackwardProjection"}, input, dy);
+  EXPECT_EQ(actual->Dtype(), DataType::kBFLOAT16);
+  EXPECT_EQ(actual->Dims(), input_dims);
+  auto expected_fp32 = expected.To(DataType::kFLOAT32);
+  const auto *data = static_cast<const float *>(expected_fp32.DataPtr());
+  test::ExpectTensorNear(
+      std::make_shared<Tensor>(actual->To(DataType::kFLOAT32)),
+      std::vector<float>(data, data + values.size()), 0.0f);
+}
+
 TEST_P(AutogradElementwiseBackwardTest, LastDimMulBackwardWithRowPadding) {
   SKIP_CPU();
   constexpr int64_t rows = 69;

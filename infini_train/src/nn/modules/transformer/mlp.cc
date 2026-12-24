@@ -53,7 +53,8 @@ MLP::MLP(const TransformerConfig &config, bool is_expert)
   if (config.activation_type == MLPType::kGELU) {
     modules_[kGeluLayerName] = std::make_shared<NewGELU>();
   } else if (config.activation_type == MLPType::kSwiGLU) {
-    modules_[kSwiGLULayerName] = std::make_shared<SwiGLU>();
+    modules_[kSwiGLULayerName] =
+        std::make_shared<SwiGLU>(!config.add_bias_linear);
   }
 
   // c_proj: RowParallel (input parallel, output full)
