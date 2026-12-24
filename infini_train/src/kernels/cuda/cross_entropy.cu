@@ -81,6 +81,22 @@ __global__ void CrossEntropyForwardKernel(
   }
 }
 
+// Keep the scalar on the current stream. Use FP64 for the reduction
+// as in the original host implementation, then cast the mean once.
+template <int Threads, typename T>
+__global__ void MeanLoss(const T *losses, int count, T *output) {
+  using Reduce = cub::BlockReduce<double, Threads>;
+  __shared__ typename Reduce::TempStorage storage;
+  double sum = 0;
+  for (int i = threadIdx.x; i < count; i += Threads) {
+    sum += static_cast<double>(common::cuda::Cast<float>(losses[i]));
+  }
+  const double total = Reduce(storage).Sum(sum);
+  if (threadIdx.x == 0) {
+    *output = common::cuda::Cast<T>(static_cast<float>(total / count));
+  }
+}
+
 std::shared_ptr<Tensor> CrossEntropyForward(
     const std::shared_ptr<Tensor> &input,
     const std::shared_ptr<Tensor> &target) {
@@ -113,28 +129,16 @@ std::shared_ptr<Tensor> CrossEntropyForward(
         const Tinput *input_ptr = static_cast<const Tinput *>(input->DataPtr());
         Tinput *batched_loss_ptr =
             static_cast<Tinput *>(batched_output->DataPtr());
-        // FIXME(dcj): Replace the host FP64 accumulation below with a GPU FP32
-        // hierarchical reduction to remove the D2H/H2D transfers and host
-        // synchronization.
         CrossEntropyForwardKernel<threads_per_block, Ttarget, Tinput>
             <<<num_blocks, threads_per_block, 0, cuda_stream>>>(
                 input_ptr, target_ptr, batched_loss_ptr, bs, num_classes);
 
-        auto loss_cpu = batched_output->To(Device());
         auto loss = std::make_shared<Tensor>(std::vector<int64_t>{},
-                                             input->Dtype(), Device());
-        auto loss_cpu_typed_ptr =
-            static_cast<const Tinput *>(loss_cpu.DataPtr());
-        const double loss_sum = std::accumulate(
-            loss_cpu_typed_ptr, loss_cpu_typed_ptr + bs, 0.0,
-            [](double acc, const Tinput &val) {
-              return acc + static_cast<double>(common::cuda::Cast<float>(val));
-            });
-        const float loss_mean =
-            static_cast<float>(loss_sum / static_cast<double>(bs));
-        static_cast<Tinput *>(loss->DataPtr())[0] = loss_mean;
-
-        return std::make_shared<Tensor>(loss->To(input->GetDevice()));
+                                             input->Dtype(), device);
+        MeanLoss<threads_per_block><<<1, threads_per_block, 0, cuda_stream>>>(
+            batched_loss_ptr, bs, static_cast<Tinput *>(loss->DataPtr()));
+        CUDA_CHECK(cudaGetLastError());
+        return loss;
       },
       "CUDA CrossEntropyForward");
 }
