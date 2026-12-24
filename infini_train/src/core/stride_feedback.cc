@@ -166,10 +166,9 @@ bool BackendSupportsStridedOp(Device::DeviceType device_type, StridedOp op) {
     case StridedOp::kElementwiseBinary:
     case StridedOp::kMatmul:
     case StridedOp::kLinear:
-      return is_cpu_or_cuda;
     case StridedOp::kLayerNorm:
     case StridedOp::kReduction:
-      return false;
+      return is_cpu_or_cuda;
     default:
       return false;
   }

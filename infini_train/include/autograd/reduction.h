@@ -6,18 +6,36 @@
 #include <vector>
 
 #include "infini_train/include/autograd/function.h"
+#include "infini_train/include/core/stride_feedback.h"
 
 namespace infini_train {
 class Tensor;
 }
 
 namespace infini_train::autograd {
-class Mean : public Function {
+
+class StridedReductionFunction : public Function {
+ public:
+  using Function::Function;
+
+  bool AcceptsNonContiguousInputs(
+      Device::DeviceType device_type) const override {
+    return core::BackendSupportsStridedOp(device_type,
+                                          core::StridedOp::kReduction);
+  }
+  bool AcceptsNonContiguousGradOutputs(
+      Device::DeviceType device_type) const override {
+    return core::BackendSupportsStridedOp(device_type,
+                                          core::StridedOp::kReduction);
+  }
+};
+
+class Mean : public StridedReductionFunction {
  public:
   static constexpr char kType[] = "MeanFunction";
 
   explicit Mean(int64_t dim, bool keep_dim = false)
-      : Function(kType), dim_(dim), keep_dim_(keep_dim) {}
+      : StridedReductionFunction(kType), dim_(dim), keep_dim_(keep_dim) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
@@ -33,12 +51,12 @@ class Mean : public Function {
   bool keep_dim_ = false;
 };
 
-class Sum : public Function {
+class Sum : public StridedReductionFunction {
  public:
   static constexpr char kType[] = "SumFunction";
 
   explicit Sum(int64_t dim, bool keep_dim = false)
-      : Function(kType), dim_(dim), keep_dim_(keep_dim) {}
+      : StridedReductionFunction(kType), dim_(dim), keep_dim_(keep_dim) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
@@ -54,12 +72,12 @@ class Sum : public Function {
   bool keep_dim_ = false;
 };
 
-class Max : public Function {
+class Max : public StridedReductionFunction {
  public:
   static constexpr char kType[] = "MaxFunction";
 
   explicit Max(int64_t dim, bool keep_dim = false)
-      : Function(kType), dim_(dim), keep_dim_(keep_dim) {}
+      : StridedReductionFunction(kType), dim_(dim), keep_dim_(keep_dim) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
@@ -74,12 +92,12 @@ class Max : public Function {
   bool keep_dim_ = false;
 };
 
-class Min : public Function {
+class Min : public StridedReductionFunction {
  public:
   static constexpr char kType[] = "MinFunction";
 
   explicit Min(int64_t dim, bool keep_dim = false)
-      : Function(kType), dim_(dim), keep_dim_(keep_dim) {}
+      : StridedReductionFunction(kType), dim_(dim), keep_dim_(keep_dim) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
