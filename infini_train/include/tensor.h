@@ -333,14 +333,9 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   bool is_leaf_ = true;
   std::shared_ptr<autograd::Function> grad_fn_ = nullptr;
   int output_idx_ = 0;
-  // FIXME(dcj): This should be a weak_ptr. The autograd graph should hold
-  // a strong reference to the accumulator to manage its lifetime.
-  std::shared_ptr<autograd::AccumulateGrad> grad_accumulator_ = nullptr;
-  std::shared_ptr<autograd::PreAccumulateGradHook> pre_accumulate_grad_hook_ =
-      nullptr;
-  std::shared_ptr<autograd::PostAccumulateGradHook> post_accumulate_grad_hook_ =
-      nullptr;
-
+  struct LeafState;
+  LeafState &MutableLeafState();
+  std::shared_ptr<LeafState> leaf_;
   bool grad_overwrite_once_ = false;
 };
 

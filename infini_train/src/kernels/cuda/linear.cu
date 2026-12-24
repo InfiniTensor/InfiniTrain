@@ -293,8 +293,8 @@ std::shared_ptr<Tensor> LinearBackwardInput(
   return grad_input;
 }
 
-std::shared_ptr<Tensor> LinearBackwardWeight(
-    const std::shared_ptr<Tensor> &input,
+static std::shared_ptr<Tensor> LinearBackwardWeightImpl(
+    const std::shared_ptr<Tensor> &buffer, const std::shared_ptr<Tensor> &input,
     const std::shared_ptr<Tensor> &grad_output, bool transpose,
     int64_t in_features, int64_t out_features) {
   const auto &grad_output_dims = grad_output->Dims();
@@ -318,12 +318,14 @@ std::shared_ptr<Tensor> LinearBackwardWeight(
   const std::vector<int64_t> weight_dims =
       transpose ? std::vector<int64_t>{out_features, in_features}
                 : std::vector<int64_t>{in_features, out_features};
-  auto grad_weight = std::make_shared<Tensor>(weight_dims, output_dtype,
-                                              grad_output->GetDevice());
+  auto grad_weight = buffer
+                         ? buffer
+                         : std::make_shared<Tensor>(weight_dims, output_dtype,
+                                                    grad_output->GetDevice());
 
   if (!grad_weight->NumElements()) return grad_weight;
   if (!bs) {
-    grad_weight->Fill(0.f);
+    if (!buffer) grad_weight->Fill(0.f);
     return grad_weight;
   }
   // - if transpose:
@@ -361,13 +363,28 @@ std::shared_ptr<Tensor> LinearBackwardWeight(
           .C = grad_weight->DataPtr(),
           .ldc = static_cast<int>(transpose ? in_features : out_features),
           .alpha = 1.0f,
-          .beta = 0.0f,
+          .beta = buffer ? 1.0f : 0.0f,
           .batch_count = 1,
           .input_dtype = compute_dtype,
           .output_dtype = output_dtype,
       });
 
   return grad_weight;
+}
+
+std::shared_ptr<Tensor> LinearBackwardWeight(
+    const std::shared_ptr<Tensor> &input,
+    const std::shared_ptr<Tensor> &grad_output, bool transpose,
+    int64_t in_features, int64_t out_features) {
+  return LinearBackwardWeightImpl(nullptr, input, grad_output, transpose,
+                                  in_features, out_features);
+}
+
+void LinearAccumulateWeight(const std::shared_ptr<Tensor> &input,
+                            const std::shared_ptr<Tensor> &grad_output,
+                            const std::shared_ptr<Tensor> &buffer) {
+  LinearBackwardWeightImpl(buffer, input, grad_output, true,
+                           buffer->Dims().at(1), buffer->Dims().at(0));
 }
 
 std::shared_ptr<Tensor> LinearBackwardBias(
@@ -433,6 +450,7 @@ std::shared_ptr<Tensor> LinearBackwardBias(
 REGISTER_CUDA_LINEAR_KERNEL(LinearForward)
 REGISTER_CUDA_LINEAR_KERNEL(LinearBackwardInput)
 REGISTER_CUDA_LINEAR_KERNEL(LinearBackwardWeight)
+REGISTER_CUDA_LINEAR_KERNEL(LinearAccumulateWeight)
 REGISTER_CUDA_LINEAR_KERNEL(LinearBackwardBias)
 
 #undef REGISTER_CUDA_LINEAR_KERNEL

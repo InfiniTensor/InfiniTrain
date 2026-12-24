@@ -1181,6 +1181,21 @@ void Tensor::Backward(std::shared_ptr<Tensor> gradient, bool retain_graph,
   }
 }
 
+// Hooks and the accumulator are leaf-only. Preserve value-copy semantics
+// of their shared_ptr fields by splitting the holder before mutation.
+struct Tensor::LeafState {
+  std::shared_ptr<autograd::AccumulateGrad> accumulator;
+  std::shared_ptr<autograd::PreAccumulateGradHook> pre;
+  std::shared_ptr<autograd::PostAccumulateGradHook> post;
+};
+Tensor::LeafState &Tensor::MutableLeafState() {
+  if (!leaf_)
+    leaf_ = std::make_shared<LeafState>();
+  else if (leaf_.use_count() != 1)
+    leaf_ = std::make_shared<LeafState>(*leaf_);
+  return *leaf_;
+}
+
 std::shared_ptr<autograd::AccumulateGrad> Tensor::grad_accumulator() {
   CHECK_EQ(grad_fn_, nullptr)
       << "grad_accumulator() should only be called on leaf tensors";
@@ -1191,17 +1206,17 @@ std::shared_ptr<autograd::AccumulateGrad> Tensor::grad_accumulator() {
 
   // TODO(dcj): should lock in multi-thread environment
 
-  if (grad_accumulator_ == nullptr) {
-    grad_accumulator_ =
+  if (!leaf_ || !leaf_->accumulator) {
+    MutableLeafState().accumulator =
         std::make_shared<autograd::AccumulateGrad>(shared_from_this());
   }
 
-  return grad_accumulator_;
+  return leaf_->accumulator;
 }
 
 void Tensor::ResetAccumulator() {
-  if (grad_accumulator_) {
-    grad_accumulator_.reset();
+  if (leaf_ && leaf_->accumulator) {
+    MutableLeafState().accumulator.reset();
   }
 }
 
@@ -1213,11 +1228,11 @@ void Tensor::RegisterPreAccumulateGradHook(
   CHECK_EQ(grad_fn_, nullptr)
       << "pre accumulate grad hooks cannot be registered on non-leaf tensors";
 
-  pre_accumulate_grad_hook_ = hook;
+  MutableLeafState().pre = hook;
 }
 
 autograd::PreAccumulateGradHook *Tensor::pre_accumulate_grad_hook() const {
-  return pre_accumulate_grad_hook_.get();
+  return leaf_ ? leaf_->pre.get() : nullptr;
 }
 
 void Tensor::RegisterPostAccumulateGradHook(
@@ -1228,11 +1243,11 @@ void Tensor::RegisterPostAccumulateGradHook(
   CHECK_EQ(grad_fn_, nullptr)
       << "post accumulate grad hooks cannot be registered on non-leaf tensors";
 
-  post_accumulate_grad_hook_ = hook;
+  MutableLeafState().post = hook;
 }
 
 autograd::PostAccumulateGradHook *Tensor::post_accumulate_grad_hook() const {
-  return post_accumulate_grad_hook_.get();
+  return leaf_ ? leaf_->post.get() : nullptr;
 }
 
 std::ostream &operator<<(std::ostream &os, const Tensor &tensor) {

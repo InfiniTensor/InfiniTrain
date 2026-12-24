@@ -4,6 +4,7 @@
 
 #include "glog/logging.h"
 
+#include "infini_train/include/autograd/accumulate.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
@@ -135,8 +136,24 @@ std::vector<std::shared_ptr<Tensor>> Linear::Backward(
     saved_tensors[1].reset();
   }
   if (need_grad_weight) {
-    grad_weight = linear::BackwardWeight(input, gemm_grad, /*transpose=*/true,
-                                         in_features_, out_features_);
+    std::shared_ptr<Tensor> buffer;
+    if (!bias_ && !HasBackwardHooks() && input->GetDevice().IsCUDA() &&
+        input->Dtype() == DataType::kBFLOAT16 &&
+        gemm_grad->Dtype() == input->Dtype() && input->IsContiguous() &&
+        gemm_grad->IsContiguous()) {
+      auto leaf = std::dynamic_pointer_cast<AccumulateGrad>(InputFunction(1));
+      if (leaf)
+        buffer =
+            leaf->TryAcquireGradBuffer(*input, {out_features_, in_features_});
+    }
+    if (buffer) {
+      Dispatcher::Instance().Call<void>(
+          {input->GetDevice().type(), "LinearAccumulateWeight"}, input,
+          gemm_grad, buffer);
+    } else {
+      grad_weight = linear::BackwardWeight(input, gemm_grad, /*transpose=*/true,
+                                           in_features_, out_features_);
+    }
   }
   if (need_grad_bias) {
     grad_bias = linear::BackwardBias(grad_output, out_features_);

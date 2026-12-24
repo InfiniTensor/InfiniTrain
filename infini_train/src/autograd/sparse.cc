@@ -2,6 +2,8 @@
 
 #include "glog/logging.h"
 
+#include "infini_train/include/autograd/accumulate.h"
+#include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
@@ -35,6 +37,20 @@ std::vector<std::shared_ptr<Tensor>> Embedding::Backward(
   const auto &grad_output = grad_outputs[0];
 
   auto device = input->GetDevice().type();
+  if (input->GetDevice().IsCUDA() && !HasBackwardHooks() &&
+      grad_output->Dtype() == DataType::kFLOAT32 &&
+      grad_output->IsContiguous() && input->IsContiguous()) {
+    auto leaf = std::dynamic_pointer_cast<AccumulateGrad>(InputFunction(1));
+    if (leaf) {
+      auto buffer = leaf->TryAcquireGradBuffer(*grad_output, weight_dims_);
+      if (buffer) {
+        Dispatcher::Instance().Call<void>({device, "EmbeddingAccumulateWeight"},
+                                          input, weight_dims_, grad_output,
+                                          buffer);
+        return {nullptr, nullptr};
+      }
+    }
+  }
   auto grad_weight = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
       {device, "EmbeddingBackward"}, input, weight_dims_, grad_output);
   return {nullptr, grad_weight};

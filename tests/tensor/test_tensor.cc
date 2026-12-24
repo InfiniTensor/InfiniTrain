@@ -668,4 +668,18 @@ TEST_P(TensorOpTest, ExtremaPreserveSavedDtypeWithMixedGradients) {
   }
 }
 
+TEST_P(TensorOpTest, LeafStateCopyKeepsIndependentSlots) {
+  auto x = std::make_shared<Tensor>(std::vector<int64_t>{4}, DataType::kFLOAT32,
+                                    GetDevice());
+  x->set_requires_grad(true);
+  auto first = x->grad_accumulator();
+  auto y = std::make_shared<Tensor>(*x);
+  EXPECT_EQ(y->grad_accumulator(), first);
+  y->ResetAccumulator();
+  EXPECT_NE(y->grad_accumulator(), first);
+  EXPECT_EQ(x->grad_accumulator(), first);
+  x->ResetAccumulator();
+  y->ResetAccumulator();
+}
+
 INFINI_TRAIN_REGISTER_TEST(TensorOpTest);
