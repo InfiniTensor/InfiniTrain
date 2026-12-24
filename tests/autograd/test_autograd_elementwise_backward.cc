@@ -167,6 +167,34 @@ TEST_P(AutogradElementwiseBackwardTest, MulBackward) {
   EXPECT_EQ(grad_inputs.size(), 2);
 }
 
+TEST_P(AutogradElementwiseBackwardTest, LargeSameShapeMulKeepsGradientValues) {
+  ONLY_CPU();
+  constexpr int64_t count = 262144;
+  const std::vector<int64_t> dims{2, 32, 64, 64};
+  std::vector<float> x(count), y(count), dy(count);
+  std::vector<float> expected(count), dx(count), dy_input(count);
+  for (int64_t i = 0; i < count; ++i) {
+    x[i] = static_cast<float>(i % 13 - 6) * 0.25f;
+    y[i] = static_cast<float>(i % 17 - 8) * 0.125f;
+    dy[i] = static_cast<float>(i % 5 - 2);
+    expected[i] = x[i] * y[i];
+    dx[i] = dy[i] * y[i];
+    dy_input[i] = 0.0f + dy[i] * x[i];
+  }
+  auto make = [&](const std::vector<float> &values) {
+    return std::make_shared<Tensor>(values.data(), dims, DataType::kFLOAT32,
+                                    Device());
+  };
+  auto a = make(x)->RequiresGrad();
+  auto b = make(y)->RequiresGrad();
+  auto out = std::make_shared<autograd::Mul>()->Apply({a, b})[0];
+  test::ExpectTensorNear(out, expected, 0.0f);
+  out->Backward(make(dy));
+  test::ExpectTensorNear(a->grad(), dx, 0.0f);
+  test::ExpectTensorNear(b->grad(), dy_input, 0.0f);
+  EXPECT_NE(a->grad()->DataPtr(), b->grad()->DataPtr());
+}
+
 TEST_P(AutogradElementwiseBackwardTest,
        Float32MulBroadcastBackwardAcrossLogicalWarps) {
   auto a = std::make_shared<Tensor>(std::vector<int64_t>{2, 64},

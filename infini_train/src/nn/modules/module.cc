@@ -67,16 +67,35 @@ Module::NamedParameters(const std::string &prefix, bool recurse,
                         bool remove_duplicate) const {
   std::vector<std::pair<std::string, std::shared_ptr<Tensor>>> named_parameters;
   std::unordered_set<const Tensor *> visited_parameters;
+  std::unordered_set<const Module *> visited_modules;
 
-  std::vector<std::pair<std::string, std::shared_ptr<Module>>> named_modules;
-
-  if (recurse) {
-    named_modules = const_cast<Module *>(this)->NamedModules(
-        /*memory=*/nullptr, prefix, remove_duplicate);
-  } else {
-    named_modules.emplace_back(
-        prefix, std::const_pointer_cast<Module>(shared_from_this()));
-  }
+  std::vector<std::pair<std::string, const Module *>> named_modules;
+  std::function<void(const Module *, const std::string &)> collect_modules =
+      [&](const Module *current, const std::string &current_prefix) {
+        if (remove_duplicate && !visited_modules.insert(current).second) {
+          return;
+        }
+        named_modules.emplace_back(current_prefix, current);
+        if (!recurse) {
+          return;
+        }
+        std::vector<std::pair<std::string, const Module *>> children;
+        children.reserve(current->modules_.size());
+        for (const auto &[name, child] : current->modules_) {
+          if (child != nullptr) {
+            children.emplace_back(name, child.get());
+          }
+        }
+        std::sort(
+            children.begin(), children.end(),
+            [](const auto &a, const auto &b) { return a.first < b.first; });
+        for (const auto &[name, child] : children) {
+          const auto sub_prefix =
+              current_prefix.empty() ? name : current_prefix + "." + name;
+          collect_modules(child, sub_prefix);
+        }
+      };
+  collect_modules(this, prefix);
 
   for (const auto &[module_prefix, module] : named_modules) {
     std::vector<std::pair<std::string, std::shared_ptr<Tensor>>>
@@ -135,6 +154,69 @@ std::vector<std::shared_ptr<Tensor>> Module::Buffers() const {
     }
   }
   return buffers;
+}
+
+std::vector<std::pair<std::string, std::shared_ptr<Tensor>>>
+Module::NamedBuffers(const std::string &prefix, bool recurse,
+                     bool remove_duplicate) const {
+  std::vector<std::pair<std::string, std::shared_ptr<Tensor>>> named_buffers;
+  std::unordered_set<const Tensor *> visited_buffers;
+  std::unordered_set<const Module *> visited_modules;
+
+  std::vector<std::pair<std::string, const Module *>> named_modules;
+  std::function<void(const Module *, const std::string &)> collect_modules =
+      [&](const Module *current, const std::string &current_prefix) {
+        if (remove_duplicate && !visited_modules.insert(current).second) {
+          return;
+        }
+        named_modules.emplace_back(current_prefix, current);
+        if (!recurse) {
+          return;
+        }
+        std::vector<std::pair<std::string, const Module *>> children;
+        children.reserve(current->modules_.size());
+        for (const auto &[name, child] : current->modules_) {
+          if (child != nullptr) {
+            children.emplace_back(name, child.get());
+          }
+        }
+        std::sort(
+            children.begin(), children.end(),
+            [](const auto &a, const auto &b) { return a.first < b.first; });
+        for (const auto &[name, child] : children) {
+          const auto sub_prefix =
+              current_prefix.empty() ? name : current_prefix + "." + name;
+          collect_modules(child, sub_prefix);
+        }
+      };
+  collect_modules(this, prefix);
+
+  for (const auto &[module_prefix, module] : named_modules) {
+    std::vector<std::pair<std::string, std::shared_ptr<Tensor>>> local_buffers;
+    local_buffers.reserve(module->buffers_.size());
+
+    for (const auto &[name, buffer] : module->buffers_) {
+      if (buffer != nullptr) {
+        local_buffers.emplace_back(name, buffer);
+      }
+    }
+
+    std::sort(
+        local_buffers.begin(), local_buffers.end(),
+        [](const auto &lhs, const auto &rhs) { return lhs.first < rhs.first; });
+
+    for (const auto &[name, buffer] : local_buffers) {
+      if (remove_duplicate && !visited_buffers.insert(buffer.get()).second) {
+        continue;
+      }
+
+      const std::string full_name =
+          module_prefix.empty() ? name : module_prefix + "." + name;
+      named_buffers.emplace_back(full_name, buffer);
+    }
+  }
+
+  return named_buffers;
 }
 
 std::vector<std::shared_ptr<Module>> Module::modules() {
@@ -430,11 +512,19 @@ void Module::To(Device device) {
 void Module::To(DataType dtype) {
   std::unordered_map<std::string, std::shared_ptr<Tensor>> new_parameters;
   std::unordered_map<std::string, std::shared_ptr<Tensor>> new_buffers;
+  // torch.nn.Module.to(dtype) only casts floating point tensors. Integer
+  // buffers such as BatchNorm2d.num_batches_tracked must keep their dtype,
+  // otherwise the StateDict contract with PyTorch breaks.
   for (auto &[name, param] : parameters_) {
-    new_parameters.emplace(name, std::make_shared<Tensor>(param->To(dtype)));
+    new_parameters.emplace(name,
+                           IsFloatingPointDType(param->Dtype())
+                               ? std::make_shared<Tensor>(param->To(dtype))
+                               : param);
   }
   for (auto &[name, buffer] : buffers_) {
-    new_buffers.emplace(name, std::make_shared<Tensor>(buffer->To(dtype)));
+    new_buffers.emplace(name, IsFloatingPointDType(buffer->Dtype())
+                                  ? std::make_shared<Tensor>(buffer->To(dtype))
+                                  : buffer);
   }
   parameters_ = std::move(new_parameters);
   buffers_ = std::move(new_buffers);
@@ -450,6 +540,17 @@ void Module::Apply(std::function<void(Module *)> fn) {
   }
   fn(this);
 }
+
+void Module::Train(bool mode) {
+  training_ = mode;
+  for (auto &[_, module] : modules_) {
+    module->Train(mode);
+  }
+}
+
+void Module::Eval() { Train(false); }
+
+bool Module::is_training() const { return training_; }
 
 std::shared_ptr<Module> Module::ReplicateForDataParallel(int device_idx) const {
   // TODO(dcj): use device_idx later

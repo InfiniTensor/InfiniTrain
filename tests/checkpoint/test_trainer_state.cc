@@ -40,6 +40,8 @@ TEST_P(TrainerStateTest, DefaultValues) {
   EXPECT_EQ(state.sp_size, 1);
   EXPECT_EQ(state.pp_size, 1);
   EXPECT_EQ(state.vpp_size, 1);
+  EXPECT_EQ(state.epoch, 0);
+  EXPECT_EQ(state.rng_seed, 0u);
 }
 
 TEST_P(TrainerStateTest, TrainerStateFileCreated) {
@@ -86,6 +88,8 @@ TEST_P(TrainerStateTest, RoundTrip) {
       .sp_size = 1,
       .pp_size = 2,
       .vpp_size = 2,
+      .epoch = 5,
+      .rng_seed = 123456789ull,
   };
 
   auto model1 = std::make_shared<nn::Linear>(1, 3, true, GetDevice());
@@ -123,6 +127,48 @@ TEST_P(TrainerStateTest, RoundTrip) {
                                 : 1);
   EXPECT_EQ(loaded.vpp_size,
             nn::parallel::global::GetVirtualPipelineParallelSize());
+  EXPECT_EQ(loaded.epoch, 5);
+  EXPECT_EQ(loaded.rng_seed, 123456789ull);
+
+  std::filesystem::remove_all(dir);
+}
+
+TEST_P(TrainerStateTest, LegacyJsonMissingEpochAndRngSeedDefaultsToZero) {
+  auto dir = std::filesystem::temp_directory_path() / "test_trainer_legacy";
+  std::filesystem::remove_all(dir);
+
+  auto model = std::make_shared<nn::Linear>(1, 3, true, GetDevice());
+  TrainerState saved{.global_step = 11, .consumed_train_samples = 44};
+  Checkpoint::Save(dir, *model, nullptr, saved, nullptr);
+
+  // Overwrite trainer_state.json with a legacy payload lacking epoch/rng_seed.
+  {
+    std::ofstream ofs(dir / checkpoint::kTrainerStateFilename);
+    ofs << R"({
+  "n_layer": 12,
+  "n_head": 12,
+  "n_kv_head": 12,
+  "n_embd": 768,
+  "original_vocab_size": 50257,
+  "padded_vocab_size": 50304,
+  "global_step": 11,
+  "consumed_train_samples": 44,
+  "ddp_size": 1,
+  "tp_size": 1,
+  "sp_size": 1,
+  "cp_size": 1,
+  "pp_size": 1,
+  "vpp_size": 1
+})";
+  }
+
+  TrainerState loaded;
+  Checkpoint::Load(dir, *model, nullptr, loaded, nullptr);
+  EXPECT_EQ(loaded.global_step, 11);
+  EXPECT_EQ(loaded.consumed_train_samples, 44);
+  EXPECT_EQ(loaded.n_layer, 12);
+  EXPECT_EQ(loaded.epoch, 0);
+  EXPECT_EQ(loaded.rng_seed, 0u);
 
   std::filesystem::remove_all(dir);
 }

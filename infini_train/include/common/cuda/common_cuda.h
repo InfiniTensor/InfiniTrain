@@ -3,6 +3,9 @@
 #include <cublas_v2.h>
 #include <cuda.h>
 #include <cuda_runtime.h>
+#ifdef USE_CUDNN
+#include <cudnn.h>
+#endif
 #ifdef USE_NCCL
 #include <nccl.h>
 #endif
@@ -54,6 +57,17 @@ inline size_t ChooseBlockSize(size_t num_elements) {
                  << "): " << (err_str ? err_str : "Unknown error"); \
     }                                                               \
   } while (0)
+
+#ifdef USE_CUDNN
+#define CUDNN_CHECK(call)                                                    \
+  do {                                                                       \
+    cudnnStatus_t status = call;                                             \
+    if (status != CUDNN_STATUS_SUCCESS) {                                    \
+      LOG(FATAL) << "CUDNN Error: " << cudnnGetErrorString(status) << " at " \
+                 << __FILE__ << ":" << __LINE__;                             \
+    }                                                                        \
+  } while (0)
+#endif
 
 #ifdef USE_NCCL
 #define NCCL_CHECK(expr)                                                    \

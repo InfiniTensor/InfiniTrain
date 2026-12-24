@@ -1,6 +1,7 @@
 cmake_minimum_required(VERSION 3.28)
 
 option(USE_CUDA "Support NVIDIA CUDA" OFF)
+option(USE_CUDNN "Use cuDNN for CUDA vision kernels" OFF)
 option(PROFILE_MODE "ENABLE PROFILE MODE" OFF)
 option(USE_OMP "Use OpenMP as backend for Eigen" ON)
 option(USE_NCCL "Build project for distributed running on CUDA using NCCL" ON)
@@ -79,8 +80,13 @@ list(FILTER SRC EXCLUDE REGEX ".*kernels/cpu/.*")
 # include path.
 if(NOT USE_CUDA)
   list(FILTER SRC EXCLUDE REGEX ".*/(ccl|runtime)/cuda/.*")
-elseif(NOT USE_NCCL)
-  list(FILTER SRC EXCLUDE REGEX ".*/ccl/cuda/.*")
+else()
+  if(NOT USE_NCCL)
+    list(FILTER SRC EXCLUDE REGEX ".*/ccl/cuda/.*")
+  endif()
+  if(NOT USE_CUDNN)
+    list(FILTER SRC EXCLUDE REGEX ".*/runtime/cuda/cuda_dnn_handle\\.cc$")
+  endif()
 endif()
 
 # CPU kernels (*.cc)
@@ -104,6 +110,10 @@ endif()
 
 if(USE_CUDA)
   add_compile_definitions(USE_CUDA=1)
+  # Keep the legacy default, but let CMake honor explicit architectures and CUDAARCHS.
+  if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES AND "$ENV{CUDAARCHS}" STREQUAL "")
+    set(CMAKE_CUDA_ARCHITECTURES "75;80;90" CACHE STRING "CUDA architectures to build for")
+  endif()
   enable_language(CUDA)
   find_package(CUDAToolkit REQUIRED)
   include_directories(${CUDAToolkit_INCLUDE_DIRS})
@@ -115,7 +125,6 @@ if(USE_CUDA)
   file(GLOB_RECURSE CUDA_KERNELS ${PROJECT_SOURCE_DIR}/infini_train/src/*.cu)
 
   add_library(infini_train_cuda_kernels STATIC ${CUDA_KERNELS})
-  set_target_properties(infini_train_cuda_kernels PROPERTIES CUDA_ARCHITECTURES "75;80;90")
 
   target_link_libraries(infini_train_cuda_kernels
     PUBLIC
@@ -132,6 +141,17 @@ if(USE_CUDA)
     add_compile_definitions(USE_NCCL=1)
     target_link_libraries(infini_train_cuda_kernels PUBLIC nccl)
   endif()
+
+  if(USE_CUDNN)
+    message(STATUS "Add USE_CUDNN, use cuDNN for CUDA vision kernels")
+    list(APPEND CMAKE_MODULE_PATH ${PROJECT_SOURCE_DIR}/cmake)
+    find_package(CUDNN REQUIRED)
+    add_compile_definitions(USE_CUDNN=1)
+    target_include_directories(infini_train_cuda_kernels PUBLIC ${CUDNN_INCLUDE_DIRS})
+    target_link_libraries(infini_train_cuda_kernels PUBLIC ${CUDNN_LIBRARIES})
+  endif()
+elseif(USE_CUDNN)
+  message(WARNING "USE_CUDNN=ON is ignored because USE_CUDA=OFF")
 endif()
 
 # ------------------------------------------------------------------------------
@@ -169,6 +189,11 @@ if(USE_CUDA)
     # If your core library code also directly references NCCL symbols (not only kernels),
     # keep this. Otherwise it's harmless.
     target_link_libraries(infini_train PUBLIC nccl)
+  endif()
+
+  if(USE_CUDNN)
+    target_include_directories(infini_train PUBLIC ${CUDNN_INCLUDE_DIRS})
+    target_link_libraries(infini_train PUBLIC ${CUDNN_LIBRARIES})
   endif()
 endif()
 
@@ -239,6 +264,35 @@ add_executable(mnist
   example/mnist/net.cc
 )
 link_infini_train_exe(mnist)
+
+add_executable(cifar10_resnet18_smoke
+  example/cifar10/mobilenetv2.cc
+  example/cifar10/resnet18_smoke.cc
+  example/cifar10/resnet18.cc
+)
+link_infini_train_exe(cifar10_resnet18_smoke)
+
+add_executable(cifar10_resnet18_cpu
+  example/cifar10/mobilenetv2.cc
+  example/cifar10/train_cpu.cc
+  example/cifar10/dataset.cc
+  example/cifar10/resnet18.cc
+)
+link_infini_train_exe(cifar10_resnet18_cpu)
+
+add_executable(cifar10_benchmark_cpu
+  example/cifar10/benchmark_cpu.cc
+  example/cifar10/mobilenetv2.cc
+  example/cifar10/resnet18.cc
+)
+link_infini_train_exe(cifar10_benchmark_cpu)
+
+add_executable(cifar10_vision_perf
+  example/cifar10/vision_perf.cc
+  example/cifar10/mobilenetv2.cc
+  example/cifar10/resnet18.cc
+)
+link_infini_train_exe(cifar10_vision_perf)
 
 add_executable(gpt2
   example/gpt2/main.cc

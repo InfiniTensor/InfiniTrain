@@ -1,8 +1,9 @@
 #include "infini_train/include/nn/parallel/ddp/distributed_data_parallel.h"
 
-#include <stddef.h>
+#include <stdint.h>
 
 #include <algorithm>
+#include <cstring>
 #include <map>
 #include <memory>
 #include <ostream>
@@ -14,6 +15,7 @@
 #include "glog/logging.h"
 
 #include "infini_train/include/autograd/function_hook.h"
+#include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
@@ -127,9 +129,14 @@ DistributedDataParallel::DistributedDataParallel(
   } else if (ddp_config.gradient_bucketing_enabled &&
              deferred_sync_params_.empty()) {
     // Bucket Assignment
-    const size_t first_cap_bytes = ddp_config.first_bucket_cap_mb * kBytesPerMB;
+    const size_t first_cap_bytes =
+        ddp_config.first_bucket_cap_bytes > 0
+            ? ddp_config.first_bucket_cap_bytes
+            : ddp_config.first_bucket_cap_mb * kBytesPerMB;
     const size_t normal_cap_bytes =
-        ddp_config.normal_bucket_cap_mb * kBytesPerMB;
+        ddp_config.normal_bucket_cap_bytes > 0
+            ? ddp_config.normal_bucket_cap_bytes
+            : ddp_config.normal_bucket_cap_mb * kBytesPerMB;
     std::vector<size_t> bucket_size_limits = {first_cap_bytes,
                                               normal_cap_bytes};
     std::map<bool, std::vector<std::shared_ptr<Tensor>>> domain_to_params;
@@ -338,6 +345,9 @@ ShardedStateDict DistributedDataParallel::BuildShardedStateDict(
 
 std::vector<std::shared_ptr<Tensor>> DistributedDataParallel::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
+  if (ddp_config_.broadcast_buffers && dense_dp_pg_ && is_training()) {
+    BroadcastBuffers();
+  }
   deferred_sync_pending_ = !deferred_sync_params_.empty();
   auto outputs = (*modules_[kModuleName])(input_tensors);
   for (auto &reducer : reducers_) {
@@ -349,6 +359,119 @@ std::vector<std::shared_ptr<Tensor>> DistributedDataParallel::Forward(
     }
   }
   return outputs;
+}
+
+bool DistributedDataParallel::PrepareCoalescedBroadcastBuffers(
+    const std::vector<std::shared_ptr<Tensor>> &buffers) {
+  if (buffers.size() <= 1) {
+    return false;
+  }
+  const auto device = buffers[0]->GetDevice();
+  auto &dispatcher = Dispatcher::Instance();
+  if (!dispatcher.HasKernel({device.type(), "PackByteBuffers"}) ||
+      !dispatcher.HasKernel({device.type(), "UnpackByteBuffers"})) {
+    return false;
+  }
+  bool unchanged = (cached_broadcast_ptrs_.size() == buffers.size()) &&
+                   coalesced_broadcast_flat_ != nullptr &&
+                   coalesced_broadcast_meta_ != nullptr;
+  if (unchanged) {
+    for (size_t i = 0; i < buffers.size(); ++i) {
+      if (buffers[i]->GetDevice() != device ||
+          buffers[i]->DataPtr() != cached_broadcast_ptrs_[i]) {
+        unchanged = false;
+        break;
+      }
+    }
+  }
+  if (unchanged) {
+    return true;
+  }
+
+  constexpr size_t kAlign = 8;
+  size_t total_bytes = 0;
+  std::vector<uint64_t> host_meta;
+  host_meta.reserve(buffers.size() * 3);
+  cached_broadcast_ptrs_.clear();
+  cached_broadcast_ptrs_.reserve(buffers.size());
+  for (const auto &buf : buffers) {
+    if (buf->GetDevice() != device) {
+      return false;
+    }
+    const size_t nbytes = buf->SizeInBytes();
+    const size_t aligned_offset = (total_bytes + kAlign - 1) & ~(kAlign - 1);
+    host_meta.push_back(
+        static_cast<uint64_t>(reinterpret_cast<uintptr_t>(buf->DataPtr())));
+    host_meta.push_back(static_cast<uint64_t>(aligned_offset));
+    host_meta.push_back(static_cast<uint64_t>(nbytes));
+    cached_broadcast_ptrs_.push_back(buf->DataPtr());
+    total_bytes = aligned_offset + nbytes;
+  }
+  total_bytes = (total_bytes + kAlign - 1) & ~(kAlign - 1);
+  if (total_bytes == 0) {
+    return false;
+  }
+
+  auto host_meta_tensor = std::make_shared<Tensor>(
+      std::vector<int64_t>{static_cast<int64_t>(host_meta.size())},
+      DataType::kUINT64, Device());
+  std::memcpy(host_meta_tensor->DataPtr(), host_meta.data(),
+              host_meta.size() * sizeof(uint64_t));
+  coalesced_broadcast_meta_ =
+      std::make_shared<Tensor>(host_meta_tensor->To(device));
+  {
+    core::DeviceGuard guard(device);
+    auto *impl = core::GetDeviceGuardImpl(device.type());
+    impl->SynchronizeStream(impl->GetStream(device));
+  }
+  if (!coalesced_broadcast_flat_ ||
+      coalesced_broadcast_total_bytes_ != total_bytes ||
+      coalesced_broadcast_flat_->GetDevice() != device) {
+    coalesced_broadcast_flat_ = std::make_shared<Tensor>(
+        std::vector<int64_t>{static_cast<int64_t>(total_bytes)},
+        DataType::kUINT8, device);
+    coalesced_broadcast_total_bytes_ = total_bytes;
+  }
+  return true;
+}
+
+void DistributedDataParallel::BroadcastBuffers() {
+  if (!dense_dp_pg_) {
+    return;
+  }
+  if (cached_broadcast_buffers_.empty()) {
+    for (const auto &[_, buffer] : modules_.at(kModuleName)->NamedBuffers()) {
+      if (buffer != nullptr && buffer->NumElements() > 0) {
+        cached_broadcast_buffers_.push_back(buffer);
+      }
+    }
+  }
+  if (cached_broadcast_buffers_.empty()) {
+    return;
+  }
+
+  if (PrepareCoalescedBroadcastBuffers(cached_broadcast_buffers_)) {
+    const auto device = cached_broadcast_buffers_[0]->GetDevice();
+    const int group_rank =
+        dense_dp_pg_->GetGroupRank(device.Rank().GlobalRank());
+    const size_t num_buffers = cached_broadcast_buffers_.size();
+    auto &dispatcher = Dispatcher::Instance();
+    if (group_rank == 0) {
+      dispatcher.Call<void>({device.type(), "PackByteBuffers"},
+                            coalesced_broadcast_meta_,
+                            coalesced_broadcast_flat_, num_buffers);
+    }
+    dense_dp_pg_->Broadcast({coalesced_broadcast_flat_},
+                            /*root_rank_in_group=*/0);
+    if (group_rank != 0) {
+      dispatcher.Call<void>({device.type(), "UnpackByteBuffers"},
+                            coalesced_broadcast_meta_,
+                            coalesced_broadcast_flat_, num_buffers);
+    }
+    return;
+  }
+
+  dense_dp_pg_->Broadcast(cached_broadcast_buffers_, /*root_rank_in_group=*/0);
 }
 
 std::shared_ptr<nn::Module> DistributedDataParallel::module() const {

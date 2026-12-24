@@ -85,6 +85,9 @@ class Module : public std::enable_shared_from_this<Module> {
   const std::shared_ptr<Tensor> &parameter(const std::string &name) const;
 
   virtual std::vector<std::shared_ptr<Tensor>> Buffers() const;
+  virtual std::vector<std::pair<std::string, std::shared_ptr<Tensor>>>
+  NamedBuffers(const std::string &prefix = "", bool recurse = true,
+               bool remove_duplicate = true) const;
 
   std::vector<std::shared_ptr<Module>> modules();
   std::shared_ptr<Module> &mutable_module(const std::string &name);
@@ -128,6 +131,14 @@ class Module : public std::enable_shared_from_this<Module> {
 
   void Apply(std::function<void(Module *)> fn);
 
+  // Recursively switch this module and every submodule between training and
+  // evaluation mode. Modules whose behaviour depends on the mode (for example
+  // BatchNorm2d, which uses per-batch statistics while training and running
+  // statistics while evaluating) read is_training() in their Forward().
+  void Train(bool mode = true);
+  void Eval();
+  bool is_training() const;
+
   virtual std::shared_ptr<Module> ReplicateForDataParallel(
       int device_idx) const;
 
@@ -147,6 +158,7 @@ class Module : public std::enable_shared_from_this<Module> {
 
  protected:
   Device device_;
+  bool training_ = true;
   const std::string type_ = kUndefinedType;
   std::unordered_map<std::string, std::shared_ptr<Module>> modules_;
   std::unordered_map<std::string, std::shared_ptr<Tensor>> parameters_;

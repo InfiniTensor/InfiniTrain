@@ -48,7 +48,17 @@ Build Options:
 
   Enable NCCL-based distributed communication.
 
-> Both options are optional and can be disabled for CPU-only builds.
+- `CMAKE_CUDA_ARCHITECTURES`
+
+  Override the default CUDA architectures (`75;80;90`). For an RTX 5090
+  (`sm_120`), use CUDA Toolkit 12.8 or newer and configure a separate build:
+
+  ```bash
+  cmake -S . -B build-5090 -DUSE_CUDA=ON -DUSE_NCCL=OFF -DCMAKE_CUDA_ARCHITECTURES=120
+  cmake --build build-5090 --parallel
+  ```
+
+> For CPU-only builds, set `USE_CUDA=OFF` and `USE_NCCL=OFF`.
 
 ## ✨ InfiniTrain Overview
 

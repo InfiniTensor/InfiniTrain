@@ -12,6 +12,12 @@ class BlasHandle {
   virtual ~BlasHandle() = default;
 };
 
+class DnnHandle {
+ public:
+  DnnHandle() = default;
+  virtual ~DnnHandle() = default;
+};
+
 class Event {
  public:
   Event() = default;
