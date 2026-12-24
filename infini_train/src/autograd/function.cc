@@ -20,6 +20,14 @@ namespace infini_train::autograd {
 namespace {
 thread_local std::vector<FunctionCtx::SavedTensorHooks> tls_saved_tensor_hooks;
 
+bool AcceptsStridedInput(const std::string &type, Device::DeviceType device) {
+  return type == "NoOpFunction" || type == "ContiguousFunction" ||
+         type == "TransposeFunction" || type == "SliceFunction" ||
+         type == "SplitFunction" || type == "ExpandFunction" ||
+         (device == Device::DeviceType::kCUDA &&
+          (type == "MatmulFunction" || type == "EqualsScalarFunction"));
+}
+
 }  // namespace
 
 FunctionCtx::SavedTensorHooksGuard::SavedTensorHooksGuard(
@@ -202,8 +210,19 @@ std::vector<std::shared_ptr<Tensor>> Function::Apply(
   // FunctionCtx if needed.
   ctx_.set_forward_autocast_context(GetCurrentAutocastContext());
   auto compute_inputs = input_tensors;
-  for (auto &t : compute_inputs) {
-    tls_autocast_context.Autocast(type_, t);
+  {
+    autograd::NoGradGuard no_grad;
+    for (auto &t : compute_inputs) {
+      tls_autocast_context.Autocast(type_, t);
+    }
+  }
+  if (!AcceptsStridedInput(type_, device.type())) {
+    autograd::NoGradGuard no_grad;
+    for (auto &tensor : compute_inputs) {
+      if (tensor && !tensor->IsContiguous()) {
+        tensor = tensor->Contiguous();
+      }
+    }
   }
 
   std::vector<std::shared_ptr<Tensor>> output_tensors;
@@ -306,6 +325,14 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
                                int grad_output_idx) {
   auto device = grad_output->GetDevice();
   core::DeviceGuard guard(device);
+
+  // Backward kernels and gradient accumulation currently use contiguous
+  // indexing. A view function may return a strided gradient, so materialize it
+  // at the autograd edge before it is accumulated or dispatched downstream.
+  if (!grad_output->IsContiguous()) {
+    autograd::NoGradGuard no_grad;
+    grad_output = grad_output->Contiguous();
+  }
 
   // NOTE(dcj): The accumulate autograd function has no grad_outputs.
   // Temporarily resize the vector to hold one nullptr as a buffer.

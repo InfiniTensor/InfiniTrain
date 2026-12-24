@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <utility>
 #include <vector>
 
 #include "infini_train/include/autograd/function.h"
@@ -53,6 +54,25 @@ class Transpose : public Function {
  private:
   int64_t dim0_ = 0;
   int64_t dim1_ = 0;
+};
+
+class Expand : public Function {
+ public:
+  static constexpr char kType[] = "ExpandFunction";
+
+  explicit Expand(std::vector<int64_t> output_dims)
+      : Function(kType), output_dims_(std::move(output_dims)) {}
+  std::vector<std::shared_ptr<Tensor>> Forward(
+      const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
+  void SetupContext(
+      const std::vector<std::shared_ptr<Tensor>> &input_tensors,
+      const std::vector<std::shared_ptr<Tensor>> &output_tensors) override;
+  std::vector<std::shared_ptr<Tensor>> Backward(
+      const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
+
+ private:
+  std::vector<int64_t> output_dims_;
+  std::vector<int64_t> input_dims_;
 };
 
 class Mask : public Function {

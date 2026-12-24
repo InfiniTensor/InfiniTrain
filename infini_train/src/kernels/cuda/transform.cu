@@ -324,6 +324,21 @@ std::shared_ptr<Tensor> TransposeBackward(
 namespace {
 enum class MaskMode { kLead, kTail };
 
+struct StridedMaskMetadata {
+  int64_t dims[16]{};
+  int64_t strides[16]{};
+  int64_t rank = 0;
+};
+
+static StridedMaskMetadata GetStridedMaskMetadata(const Tensor &mask) {
+  CHECK_LE(mask.Dims().size(), 16);
+  StridedMaskMetadata metadata;
+  metadata.rank = mask.Dims().size();
+  std::copy(mask.Dims().begin(), mask.Dims().end(), metadata.dims);
+  std::copy(mask.Strides().begin(), mask.Strides().end(), metadata.strides);
+  return metadata;
+}
+
 static bool IsLeadMaskShape(const std::vector<int64_t> &in,
                             const std::vector<int64_t> &mk) {
   if (mk.empty() || in.empty()) {
@@ -367,21 +382,35 @@ static MaskMode DecideMaskMode(const std::vector<int64_t> &in,
 }
 }  // namespace
 
+__device__ int64_t GetMaskOffset(int64_t linear, StridedMaskMetadata metadata) {
+  int64_t offset = 0;
+  for (int64_t dim = metadata.rank - 1; dim >= 0; --dim) {
+    const int64_t coordinate = linear % metadata.dims[dim];
+    linear /= metadata.dims[dim];
+    offset += coordinate * metadata.strides[dim];
+  }
+  return offset;
+}
+
 template <typename T>
 __global__ void MaskForwardKernel(const T *input, const T *mask, T *output,
-                                  T value, int batch_size, int mask_size) {
+                                  T value, int batch_size, int mask_size,
+                                  StridedMaskMetadata metadata) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < batch_size * mask_size) {
-    output[i] = (mask[i % mask_size] == T(1)) ? value : input[i];
+    const auto mask_offset = GetMaskOffset(i % mask_size, metadata);
+    output[i] = (mask[mask_offset] == T(1)) ? value : input[i];
   }
 }
 
 template <typename T>
 __global__ void MaskLeadsForwardKernel(const T *input, const T *mask, T *output,
-                                       T value, int rows, int inner) {
+                                       T value, int rows, int inner,
+                                       StridedMaskMetadata metadata) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < rows * inner) {
-    output[i] = (mask[i / inner] == T(1)) ? value : input[i];
+    const auto mask_offset = GetMaskOffset(i / inner, metadata);
+    output[i] = (mask[mask_offset] == T(1)) ? value : input[i];
   }
 }
 
@@ -398,6 +427,7 @@ std::shared_ptr<Tensor> MaskForward(const std::shared_ptr<Tensor> &input,
       << "For now, input/mask dtypes must match.";
 
   MaskMode mode = DecideMaskMode(input_shape, mask_shape);
+  const auto mask_metadata = GetStridedMaskMetadata(*mask_casted);
 
   auto output =
       std::make_shared<Tensor>(input_shape, dtype, input->GetDevice());
@@ -424,7 +454,7 @@ std::shared_ptr<Tensor> MaskForward(const std::shared_ptr<Tensor> &input,
                   static_cast<const T *>(input->DataPtr()),
                   static_cast<const T *>(mask_casted->DataPtr()),
                   static_cast<T *>(output->DataPtr()),
-                  common::cuda::Cast<T>(value), rows, inner);
+                  common::cuda::Cast<T>(value), rows, inner, mask_metadata);
         },
         "CUDA MaskForward(rows)");
   } else {  // kTail
@@ -442,7 +472,7 @@ std::shared_ptr<Tensor> MaskForward(const std::shared_ptr<Tensor> &input,
                   static_cast<const T *>(mask_casted->DataPtr()),
                   static_cast<T *>(output->DataPtr()),
                   common::cuda::Cast<T>(value), static_cast<int>(batch_size),
-                  static_cast<int>(mask_size));
+                  static_cast<int>(mask_size), mask_metadata);
         },
         "CUDA MaskForward(tail)");
   }
@@ -452,20 +482,23 @@ std::shared_ptr<Tensor> MaskForward(const std::shared_ptr<Tensor> &input,
 
 template <typename T>
 __global__ void MaskBackwardKernel(const T *grad_output, const T *mask,
-                                   T *grad_input, int batch_size,
-                                   int mask_size) {
+                                   T *grad_input, int batch_size, int mask_size,
+                                   StridedMaskMetadata metadata) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < batch_size * mask_size) {
-    grad_input[i] = (mask[i % mask_size] == T(1)) ? T(0) : grad_output[i];
+    const auto mask_offset = GetMaskOffset(i % mask_size, metadata);
+    grad_input[i] = (mask[mask_offset] == T(1)) ? T(0) : grad_output[i];
   }
 }
 
 template <typename T>
 __global__ void MaskLeadsBackwardKernel(const T *grad_output, const T *mask,
-                                        T *grad_input, int rows, int inner) {
+                                        T *grad_input, int rows, int inner,
+                                        StridedMaskMetadata metadata) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < rows * inner) {
-    grad_input[i] = (mask[i / inner] == T(1)) ? T(0) : grad_output[i];
+    const auto mask_offset = GetMaskOffset(i / inner, metadata);
+    grad_input[i] = (mask[mask_offset] == T(1)) ? T(0) : grad_output[i];
   }
 }
 
@@ -474,9 +507,11 @@ std::shared_ptr<Tensor> MaskBackward(const std::shared_ptr<Tensor> &grad_output,
   auto output_shape = grad_output->Dims();
   auto mask_shape = mask->Dims();
   auto dtype = grad_output->Dtype();
-  auto mask_casted = std::make_shared<Tensor>(mask->To(dtype));
+  auto mask_casted =
+      mask->Dtype() == dtype ? mask : std::make_shared<Tensor>(mask->To(dtype));
 
   MaskMode mode = DecideMaskMode(output_shape, mask_shape);
+  const auto mask_metadata = GetStridedMaskMetadata(*mask_casted);
 
   auto grad_input =
       std::make_shared<Tensor>(output_shape, dtype, grad_output->GetDevice());
@@ -504,7 +539,8 @@ std::shared_ptr<Tensor> MaskBackward(const std::shared_ptr<Tensor> &grad_output,
               <<<num_blocks, threads_per_block, 0, cuda_stream>>>(
                   static_cast<const T *>(grad_output->DataPtr()),
                   static_cast<const T *>(mask_casted->DataPtr()),
-                  static_cast<T *>(grad_input->DataPtr()), rows, inner);
+                  static_cast<T *>(grad_input->DataPtr()), rows, inner,
+                  mask_metadata);
         },
         "CUDA MaskBackward(rows)");
   } else {  // kTail
@@ -523,7 +559,8 @@ std::shared_ptr<Tensor> MaskBackward(const std::shared_ptr<Tensor> &grad_output,
                   static_cast<const T *>(grad_output->DataPtr()),
                   static_cast<const T *>(mask_casted->DataPtr()),
                   static_cast<T *>(grad_input->DataPtr()),
-                  static_cast<int>(batch_size), static_cast<int>(mask_size));
+                  static_cast<int>(batch_size), static_cast<int>(mask_size),
+                  mask_metadata);
         },
         "CUDA MaskBackward(tail)");
   }

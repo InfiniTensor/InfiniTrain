@@ -16,7 +16,21 @@ void Fill(std::shared_ptr<Tensor> tensor, Scalar scalar) {
       [=]<typename T>() {
         auto data = reinterpret_cast<T *>(tensor->DataPtr());
         const T casted_value = scalar.to<T>();
-        std::fill(data, data + tensor->NumElements(), casted_value);
+        if (tensor->IsContiguous()) {
+          std::fill(data, data + tensor->NumElements(), casted_value);
+          return;
+        }
+        for (int64_t linear = 0; linear < tensor->NumElements(); ++linear) {
+          int64_t remaining = linear;
+          int64_t offset = 0;
+          for (int64_t dim = static_cast<int64_t>(tensor->Dims().size()) - 1;
+               dim >= 0; --dim) {
+            const int64_t coordinate = remaining % tensor->Dims()[dim];
+            remaining /= tensor->Dims()[dim];
+            offset += coordinate * tensor->Strides()[dim];
+          }
+          data[offset] = casted_value;
+        }
       },
       "CPU Fill");
 }

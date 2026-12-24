@@ -49,6 +49,21 @@ struct BroadcastMeta {
   int64_t b_shape[kMaxBroadcastDims];
 };
 
+struct UnaryMeta {
+  int ndim;
+  int64_t dims[kMaxBroadcastDims];
+  int64_t strides[kMaxBroadcastDims];
+};
+
+inline UnaryMeta MakeUnaryMeta(const Tensor &input) {
+  CHECK_LE(input.Dims().size(), kMaxBroadcastDims);
+  UnaryMeta meta{};
+  meta.ndim = input.Dims().size();
+  std::copy(input.Dims().begin(), input.Dims().end(), meta.dims);
+  std::copy(input.Strides().begin(), input.Strides().end(), meta.strides);
+  return meta;
+}
+
 // Build a BroadcastMeta on the host from input/output dim vectors. Right-aligns
 // a_dims/b_dims to out_dims's rank (the broadcasting convention) and computes
 // contiguous strides for each.
@@ -88,6 +103,24 @@ __global__ void UnaryForwardKernel(T *output, Func fn, size_t num_elements,
   if (idx < num_elements) {
     output[idx] = fn(input[idx]);
   }
+}
+
+template <typename T, typename Func>
+__global__ void StridedUnaryForwardKernel(T *output, Func fn,
+                                          size_t num_elements, size_t offset,
+                                          const T *input, UnaryMeta meta) {
+  const size_t idx = blockIdx.x * blockDim.x + threadIdx.x + offset;
+  if (idx >= num_elements) {
+    return;
+  }
+  int64_t remaining = idx;
+  int64_t input_offset = 0;
+  for (int dim = meta.ndim - 1; dim >= 0; --dim) {
+    const int64_t coordinate = remaining % meta.dims[dim];
+    remaining /= meta.dims[dim];
+    input_offset += coordinate * meta.strides[dim];
+  }
+  output[idx] = fn(input[input_offset]);
 }
 
 // Helper for broadcast indexing
@@ -264,10 +297,18 @@ void LaunchForward(Func func, const std::shared_ptr<Tensor> &output,
 
   if constexpr (sizeof...(inputs) == 1) {
     // Unary case
+    auto input_tuple = std::make_tuple(inputs...);
+    const auto &input = std::get<0>(input_tuple);
+    const auto meta = MakeUnaryMeta(*input);
     LaunchKernel<T>(
         [&](dim3 grid, dim3 block, size_t offset, auto... ptrs) {
-          UnaryForwardKernel<<<grid, block, 0, cuda_stream>>>(
-              output_ptr, func, output->NumElements(), offset, ptrs...);
+          if (input->IsContiguous()) {
+            UnaryForwardKernel<<<grid, block, 0, cuda_stream>>>(
+                output_ptr, func, output->NumElements(), offset, ptrs...);
+          } else {
+            StridedUnaryForwardKernel<<<grid, block, 0, cuda_stream>>>(
+                output_ptr, func, output->NumElements(), offset, ptrs..., meta);
+          }
         },
         output, inputs...);
   } else if constexpr (sizeof...(inputs) == 2) {
