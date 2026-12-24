@@ -28,6 +28,10 @@ std::vector<std::shared_ptr<Tensor>> Matmul::Forward(
   const auto device = input1->GetDevice().type();
   const char *kernel = "MatmulForward";
   if (transpose_other_) kernel = "MatmulForwardTransposedOther";
+  if (interleave_heads_ && input1->GetDevice().IsCUDA()) {
+    CHECK(!transpose_other_);
+    kernel = "MatmulForwardInterleavedHeads";
+  }
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>({device, kernel},
                                                                input1, input2)};
 }

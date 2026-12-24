@@ -154,4 +154,56 @@ TEST_P(AutogradMatmulBackwardTest, HeadBatchesWithNonUniformSpacing) {
   check(k->grad(), k_ref->grad());
 }
 
+TEST_P(AutogradMatmulBackwardTest, GroupedStridesMatchMaterializedKV) {
+  const std::vector<int64_t> q_shape{2, 2, 2, 3, 4};
+  const std::vector<int64_t> kv_shape{2, 2, 1, 5, 4};
+  const std::vector<int64_t> expanded_shape{2, 2, 2, 5, 4};
+  auto make = [&](const std::vector<int64_t> &shape, int count, int period) {
+    std::vector<float> values(count);
+    for (int i = 0; i < count; ++i) values[i] = float(i % period - 3) / 8.0f;
+    auto tensor = std::make_shared<Tensor>(values.data(), shape,
+                                           DataType::kFLOAT32, GetDevice());
+    tensor->set_requires_grad(true);
+    return tensor;
+  };
+  auto q = make(q_shape, 96, 7);
+  auto k = make(kv_shape, 80, 5);
+  auto v = make(kv_shape, 80, 11);
+  auto q_ref = make(q_shape, 96, 7);
+  auto k_ref = make(kv_shape, 80, 5);
+  auto v_ref = make(kv_shape, 80, 11);
+  auto k_group = k->Expand(expanded_shape);
+  EXPECT_EQ(k_group->DataPtr(), k->DataPtr());
+  EXPECT_EQ(k_group->Strides()[2], 0);
+  auto scores = q->Matmul(k_group, /*transpose_other=*/true);
+  auto context = scores->Matmul(v->Expand(expanded_shape), false, true);
+  if (GetDevice().IsCUDA()) {
+    EXPECT_EQ(context->Strides(), (std::vector<int64_t>{48, 8, 4, 16, 1}));
+    EXPECT_TRUE(context->Detach()
+                    ->View({2, 4, 3, 4})
+                    ->Permute({0, 2, 1, 3})
+                    ->IsContiguous());
+  }
+  auto scores_ref =
+      q_ref->Matmul(k_ref->RepeatInterleave(2, 2)->Transpose(-2, -1));
+  auto context_ref = scores_ref->Matmul(v_ref->RepeatInterleave(2, 2));
+  auto incoming = make(q_shape, 96, 13);
+  context->Backward(incoming);
+  context_ref->Backward(incoming);
+  auto check = [](const std::shared_ptr<Tensor> &actual,
+                  const std::shared_ptr<Tensor> &expected) {
+    ASSERT_NE(actual, nullptr);
+    ASSERT_NE(expected, nullptr);
+    auto host = expected->To(Device());
+    const auto *data = static_cast<const float *>(host.DataPtr());
+    infini_train::test::ExpectTensorNear(
+        actual, std::vector<float>(data, data + host.NumElements()), 1e-5f);
+  };
+  check(scores, scores_ref);
+  check(context->Detach()->Contiguous(), context_ref);
+  check(q->grad(), q_ref->grad());
+  check(k->grad(), k_ref->grad());
+  check(v->grad(), v_ref->grad());
+}
+
 INFINI_TRAIN_REGISTER_TEST(AutogradMatmulBackwardTest);

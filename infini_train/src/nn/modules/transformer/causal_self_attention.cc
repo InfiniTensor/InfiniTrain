@@ -1,6 +1,7 @@
 #include "infini_train/include/nn/modules/transformer/causal_self_attention.h"
 
 #include <cmath>
+#include <cstdlib>
 #include <limits>
 #include <map>
 #include <memory>
@@ -13,6 +14,8 @@
 
 #include "glog/logging.h"
 
+#include "infini_train/include/autograd/function.h"
+#include "infini_train/include/device.h"
 #include "infini_train/include/nn/functional.h"
 #include "infini_train/include/nn/lora/lora_parallel_linear.h"
 #include "infini_train/include/nn/modules/normalization.h"
@@ -198,6 +201,7 @@ std::vector<std::shared_ptr<infini_train::Tensor>> CausalSelfAttention::Forward(
   }
 
   // (B, T, C) -> (B, T, (H + 2 * n_kv_head) * D)
+  autograd::LayoutRegion stage("qkv");
   auto qkv = (*modules_[kCAttnLayerName])({x[0]})[0];
   // NOTE(zbl): Acquire full T after AllGather is performed in
   // ColumnParallelLinear
@@ -207,49 +211,65 @@ std::vector<std::shared_ptr<infini_train::Tensor>> CausalSelfAttention::Forward(
   if (use_context_parallel && !mask) {
     mask = parallel::MakeCausalMaskAlongCPRegionFunc(T, x[0]->GetDevice());
   }
-  // NOTE(zbl): torch script uses torch.split({...}, dim) to split tensors into
-  // sub-tensors in different sizes
-  //            use Slice() to work around here
-  const int64_t q_size_local = H_local * D;
-  const int64_t kv_size_local = KV_local * D;
-  // -> Split into q, k, v
-  // q: (B, T, H_local, D)
-  auto q = qkv->Slice(2, 0, q_size_local)->View({B, T, H_local, D});
-  // k: (B, T, KV_local, D)
-  auto k = qkv->Slice(2, q_size_local, q_size_local + kv_size_local)
-               ->View({B, T, KV_local, D});
-  // v: (B, T, KV_local, D)
-  auto v = qkv->Slice(2, q_size_local + kv_size_local,
-                      q_size_local + 2 * kv_size_local)
-               ->View({B, T, KV_local, D});
+  // A head is contiguous within a token. Moving to the next token skips
+  // the other projections in the packed QKV row.
+  const auto q_width = H_local * D;
+  const auto kv_width = KV_local * D;
+  const bool use_strided_heads =
+      !use_context_parallel && qkv->GetDevice().IsCUDA() &&
+      config_.position_embedding_type == PositionEmbeddingType::kRoPE &&
+      !config_.qk_layernorm;
+  const bool interleave_bmm_output =
+      use_strided_heads &&
+      !std::getenv("INFINITRAIN_DISABLE_INTERLEAVED_BMM_OUTPUT");
+  const bool use_grouped_kv = use_strided_heads && n_rep_ > 1 &&
+                              !std::getenv("INFINITRAIN_DISABLE_GROUPED_KV");
+  std::shared_ptr<Tensor> q, k, v;
+  auto projections = qkv->Split({q_width, kv_width, kv_width}, -1);
+  q = projections[0]->View({B, T, H_local, D});
+  k = projections[1]->View({B, T, KV_local, D});
+  v = projections[2]->View({B, T, KV_local, D});
   if (config_.qk_layernorm) {
     q = (*modules_[kQNormLayerName])({q})[0];
     k = (*modules_[kKNormLayerName])({k})[0];
   }
 
+  stage.Set("rope");
   if (config_.position_embedding_type == PositionEmbeddingType::kRoPE) {
     // q: (B, T, H_local, D), k: (B, T, KV_local, D)
     std::tie(q, k) =
         ApplyRotaryEmbedding(q, k, freqs_cis, config_.rotary_interleaved);
   }
 
+  stage.Set("heads");
   // TODO(zbl): use kv cache during inference
   // if (use_kv_) { ... }
 
   // (B, T, H_local, D) -> (B, H_local, T, D)
+  if (use_strided_heads && n_rep_ > 1 && !use_grouped_kv) {
+    k = k->RepeatInterleave(n_rep_, 2);
+    v = v->RepeatInterleave(n_rep_, 2);
+  }
   q = q->Transpose(1, 2);
   k = k->Transpose(1, 2);
-  v = v->Transpose(1, 2);
-
-  if (!use_context_parallel) {
-    // align n_head in GQA
+  if (use_grouped_kv) {
+    // Reduce the expanded gradient in token-major order so the QKV split
+    // can consume dV directly, without packing the transpose in View
+    // backward.
+    v = v->View({B, T, KV_local, 1, D})
+            ->Expand({B, T, KV_local, n_rep_, D})
+            ->Permute({0, 2, 3, 1, 4});
+  } else {
+    v = v->Transpose(1, 2);
+  }
+  if (!use_strided_heads && !use_context_parallel) {
     k = RepeatKVHeads(k, n_rep_);
     v = RepeatKVHeads(v, n_rep_);
   }
-
   // TODO(zbl): support flash attention later
   // if (flash_) { ... }
 
+  stage.Set("qk");
   std::shared_ptr<Tensor> y;
   if (use_context_parallel) {
     y = parallel::AttnForwardFuncWithCP(q->Contiguous(), k->Contiguous(),
@@ -257,8 +277,15 @@ std::vector<std::shared_ptr<infini_train::Tensor>> CausalSelfAttention::Forward(
   } else {
     // Keep the non-CP path equivalent to the original attention
     // implementation; the shared helper is only for CP backends.
-    auto att = q->Matmul(k->Transpose(-2, -1)) *
-               (1.0f / std::sqrt(static_cast<float>(D)));
+    const std::vector<int64_t> group_shape{B, KV_local, n_rep_, T, D};
+    if (use_grouped_kv) {
+      q = q->View(group_shape);
+      k = k->View({B, KV_local, 1, T, D})->Expand(group_shape);
+    }
+    auto scores = q->Matmul(k->Transpose(-2, -1));
+    if (use_grouped_kv) scores = scores->View({B, H_local, T, T});
+    std::shared_ptr<Tensor> att;
+    att = scores * (1.0f / std::sqrt(static_cast<float>(D)));
     if (mask) {
       att = att->MaskedFill(mask, std::numeric_limits<float>::lowest());
     } else {
@@ -268,11 +295,19 @@ std::vector<std::shared_ptr<infini_train::Tensor>> CausalSelfAttention::Forward(
                             -std::numeric_limits<float>::infinity());
     }
     att = nn::function::Softmax(att, -1);
-    y = att->Matmul(v);
+    stage.Set("pv");
+    if (use_grouped_kv) {
+      y = att->View({B, KV_local, n_rep_, T, T})
+              ->Matmul(v, /*transpose_other=*/false, interleave_bmm_output)
+              ->View({B, H_local, T, D});
+    } else {
+      y = att->Matmul(v, /*transpose_other=*/false, interleave_bmm_output);
+    }
   }
+  stage.Set("output");
   // (B, H_local, T, D) -> Transpose(1, 2) -> (B, T, H_local, D) -> (B, T,
   // C_local)
-  y = y->Transpose(1, 2)->Contiguous()->View({B, T, C_local});
+  y = y->Transpose(1, 2)->Reshape({B, T, C_local});
   // output projection
   // (B, T, C_local) -> RowParallelLinear(C, C) -> (B, T, C)
   y = (*modules_[kCProjLayerName])({y})[0];

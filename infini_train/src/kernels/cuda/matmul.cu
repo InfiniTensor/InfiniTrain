@@ -135,7 +135,8 @@ void RunGemm(Device device, const Tensor &a, const Tensor &b, Tensor &c,
 }
 
 std::shared_ptr<Tensor> MatmulForwardImpl(const Tensor &input,
-                                          const Tensor &other) {
+                                          const Tensor &other,
+                                          bool interleave_heads = false) {
   /*
    output[*, m, n] = input[*, m, k] * other[*, k, n]
    */
@@ -160,7 +161,27 @@ std::shared_ptr<Tensor> MatmulForwardImpl(const Tensor &input,
   auto dtype = input.Dtype();
   std::vector<int64_t> output_dims = input_dims;
   output_dims[output_dims.size() - 1] = n;
-  auto output = std::make_shared<Tensor>(output_dims, dtype, input.GetDevice());
+  std::shared_ptr<Tensor> output;
+  if (interleave_heads) {
+    CHECK(output_dims.size() == 4 || output_dims.size() == 5);
+    const auto batches = output_dims[0];
+    const auto groups = output_dims[1];
+    const auto repeats = output_dims.size() == 5 ? output_dims[2] : 1;
+    CHECK(n == 0 ||
+          groups * repeats <= std::numeric_limits<int64_t>::max() / n);
+    const auto token_stride = groups * repeats * n;
+    CHECK(m == 0 || token_stride <= std::numeric_limits<int64_t>::max() / m);
+    auto physical =
+        std::make_shared<Tensor>(std::vector<int64_t>{batches, m, token_stride},
+                                 dtype, input.GetDevice());
+    std::vector<int64_t> strides{m * token_stride, repeats * n};
+    if (output_dims.size() == 5) strides.push_back(n);
+    strides.push_back(token_stride);
+    strides.push_back(1);
+    output = std::make_shared<Tensor>(*physical, 0, output_dims, strides);
+  } else {
+    output = std::make_shared<Tensor>(output_dims, dtype, input.GetDevice());
+  }
 
   auto device = input.GetDevice();
 
@@ -355,6 +376,12 @@ std::shared_ptr<Tensor> MatmulForward(const std::shared_ptr<Tensor> &input,
   return MatmulForwardImpl(*input, *other);
 }
 
+std::shared_ptr<Tensor> MatmulForwardInterleavedHeads(
+    const std::shared_ptr<Tensor> &input,
+    const std::shared_ptr<Tensor> &other) {
+  return MatmulForwardImpl(*input, *other, true);
+}
+
 std::shared_ptr<Tensor> MatmulForwardTransposedOther(
     const std::shared_ptr<Tensor> &input,
     const std::shared_ptr<Tensor> &other) {
@@ -398,6 +425,7 @@ std::shared_ptr<Tensor> MatmulBackwardOtherTransposedOther(
 
 REGISTER_CUDA_MATMUL_KERNEL(MatmulSupportsLayout)
 REGISTER_CUDA_MATMUL_KERNEL(MatmulForward)
+REGISTER_CUDA_MATMUL_KERNEL(MatmulForwardInterleavedHeads)
 REGISTER_CUDA_MATMUL_KERNEL(MatmulBackwardInput)
 REGISTER_CUDA_MATMUL_KERNEL(MatmulBackwardOther)
 REGISTER_CUDA_MATMUL_KERNEL(MatmulForwardTransposedOther)

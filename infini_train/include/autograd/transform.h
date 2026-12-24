@@ -178,6 +178,7 @@ class RepeatInterleave : public Function {
   RepeatInterleave(int64_t repeat, int64_t dim)
       : Function(kType), repeat_(repeat), dim_(dim) {}
 
+  bool SupportsStridedInput(const Tensor &input) const override;
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &inputs) override;
   void SetupContext(

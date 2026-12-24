@@ -196,7 +196,8 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
 
   // transpose_other swaps the last two axes of the right operand.
   std::shared_ptr<Tensor> Matmul(const std::shared_ptr<Tensor> &other,
-                                 bool transpose_other = false);
+                                 bool transpose_other = false,
+                                 bool interleave_heads = false);
   std::shared_ptr<Tensor> Outer(const std::shared_ptr<Tensor> &other);
   std::shared_ptr<Tensor> MaskedFill(const std::shared_ptr<Tensor> &mask,
                                      float value);

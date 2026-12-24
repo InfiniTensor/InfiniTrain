@@ -53,15 +53,21 @@ ApplyRotaryEmbedding(const std::shared_ptr<Tensor> &xq,
   std::vector<int64_t> target_shape = {1, T, 1, D / 2, 2};
   auto cos_sin = freqs_cis->View(target_shape);  // -> (1, T, 1, D/2, 2)
 
-  auto cos = cos_sin->Slice(-1, 0, 1, 1)->Squeeze(-1);  // (1, T, 1, D/2)
-  auto sin = cos_sin->Slice(-1, 1, 2, 1)->Squeeze(-1);  // (1, T, 1, D/2)
+  const std::vector<int64_t> frequency_shape{1, T, 1, D / 2};
+  auto cos = cos_sin->Slice(-1, 0, 1)->View(frequency_shape);
+  auto sin = cos_sin->Slice(-1, 1, 2)->View(frequency_shape);
 
   auto slice_pair = [rotary_interleaved](const std::shared_ptr<Tensor> &x) {
     const auto dim = x->Dims().back();
     if (rotary_interleaved) {
-      return std::make_pair(x->Slice(-1, 0, dim, 2), x->Slice(-1, 1, dim, 2));
+      auto pairs = x->Dims();
+      pairs.back() = dim / 2;
+      pairs.push_back(2);
+      auto parts = x->View(pairs)->Split(1, -1);
+      return std::make_pair(parts[0]->Squeeze(-1), parts[1]->Squeeze(-1));
     }
-    return std::make_pair(x->Slice(-1, 0, dim / 2), x->Slice(-1, dim / 2, dim));
+    auto parts = x->Split({dim / 2, dim - dim / 2}, -1);
+    return std::make_pair(parts[0], parts[1]);
   };
 
   auto rotate = [&](const std::shared_ptr<Tensor> &x) {

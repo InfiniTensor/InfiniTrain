@@ -1049,7 +1049,8 @@ std::shared_ptr<Tensor> Tensor::MaskedFill(const std::shared_ptr<Tensor> &mask,
 }
 
 std::shared_ptr<Tensor> Tensor::Matmul(const std::shared_ptr<Tensor> &other,
-                                       bool transpose_other) {
+                                       bool transpose_other,
+                                       bool interleave_heads) {
   auto left = shared_from_this();
   auto right = other;
   CHECK(!dims_.empty() && !other->Dims().empty());
@@ -1072,7 +1073,7 @@ std::shared_ptr<Tensor> Tensor::Matmul(const std::shared_ptr<Tensor> &other,
     right = broadcast(right);
   }
   if (left.get() != this || right.get() != other.get()) {
-    auto result = left->Matmul(right, transpose_other);
+    auto result = left->Matmul(right, transpose_other, interleave_heads);
     if (vector_left) result = result->Squeeze(-2);
     if (vector_right) result = result->Squeeze(-1);
     return result;
@@ -1085,7 +1086,7 @@ std::shared_ptr<Tensor> Tensor::Matmul(const std::shared_ptr<Tensor> &other,
             << ", bytes=" << other->SizeInBytes();
     return Matmul(other->Transpose(-2, -1));
   }
-  return std::make_shared<autograd::Matmul>(transpose_other)
+  return std::make_shared<autograd::Matmul>(transpose_other, interleave_heads)
       ->Apply({shared_from_this(), other})[0];
 }
 

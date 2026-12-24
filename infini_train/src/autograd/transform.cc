@@ -407,6 +407,10 @@ std::vector<std::shared_ptr<Tensor>> Mask::Backward(
       {device, "MaskBackward"}, grad_output, ctx_.GetSavedTensors().at(0))};
 }
 
+bool RepeatInterleave::SupportsStridedInput(const Tensor &input) const {
+  return input.GetDevice().IsCUDA() && input.Dims().size() == 4;
+}
+
 std::vector<std::shared_ptr<Tensor>> RepeatInterleave::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
@@ -482,6 +486,22 @@ std::vector<std::shared_ptr<Tensor>> Split::Backward(
       std::make_shared<Tensor>(input_dims_, dtype, (*first)->GetDevice());
   if (grad->NumElements() == 0) return {grad};
   CHECK_EQ(grads.size(), sizes_.size());
+  const bool pack_last_dim =
+      grad->GetDevice().IsCUDA() &&
+      (sizes_.size() == 2 || sizes_.size() == 3) &&
+      dim_ + 1 == static_cast<int>(input_dims_.size()) &&
+      std::all_of(grads.begin(), grads.end(), [dtype](const auto &g) {
+        return !g || (g->IsContiguous() && g->Dtype() == dtype);
+      });
+  if (pack_last_dim) {
+    VLOG(2) << "layout_write stage=" << LayoutRegion::Current()
+            << " op=PackLastDimGradient bytes=" << grad->SizeInBytes();
+    Dispatcher::Instance().Call<void>(
+        {grad->GetDevice().type(), "PackQKVGradient"}, grad, grads,
+        std::array<int64_t, 3>{sizes_[0], sizes_[1],
+                               sizes_.size() == 3 ? sizes_[2] : 0});
+    return {grad};
+  }
   int64_t start = 0;
   for (size_t i = 0; i < grads.size(); ++i) {
     auto part = SplitPart(*grad, dim_, start, sizes_[i]);

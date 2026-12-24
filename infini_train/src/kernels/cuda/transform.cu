@@ -428,11 +428,12 @@ std::shared_ptr<Tensor> MaskBackward(const std::shared_ptr<Tensor> &grad_output,
   return grad_input;
 }
 
-template <typename T>
+template <typename T, bool Strided>
 __global__ void RepeatInterleaveForwardKernel(const T *input, T *output,
                                               int64_t outer, int64_t dim_size,
-                                              int64_t inner, int64_t repeat) {
-  int64_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+                                              int64_t inner, int64_t repeat,
+                                              StridedIterator<1> layout) {
+  int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   int64_t total = outer * dim_size * repeat * inner;
   if (idx >= total) {
     return;
@@ -444,7 +445,8 @@ __global__ void RepeatInterleaveForwardKernel(const T *input, T *output,
   int64_t o = i / (dim_size * repeat);
   int64_t di = (i / repeat) % dim_size;
 
-  output[idx] = input[(o * dim_size + di) * inner + j];
+  output[idx] = input[Strided ? layout.Offset((o * dim_size + di) * inner + j)
+                              : (o * dim_size + di) * inner + j];
 }
 
 std::shared_ptr<Tensor> RepeatInterleaveForward(
@@ -454,20 +456,25 @@ std::shared_ptr<Tensor> RepeatInterleaveForward(
   CHECK_LT(dim, input->Dims().size());
 
   const auto &input_dims = input->Dims();
-  const int64_t outer =
-      std::accumulate(input_dims.begin(), input_dims.begin() + dim, 1,
-                      std::multiplies<int64_t>());
-  const int64_t inner =
-      std::accumulate(input_dims.begin() + dim + 1, input_dims.end(), 1,
-                      std::multiplies<int64_t>());
   const int64_t dim_size = input_dims[dim];
 
   std::vector<int64_t> output_dims = input_dims;
+  CHECK_LE(dim_size, std::numeric_limits<int64_t>::max() / repeat);
   output_dims[dim] = dim_size * repeat;
   auto output =
       std::make_shared<Tensor>(output_dims, input->Dtype(), input->GetDevice());
 
-  int64_t total_elements = outer * dim_size * repeat * inner;
+  const auto total_elements = output->NumElements();
+  if (total_elements == 0) return output;
+  const int64_t outer =
+      std::accumulate(input_dims.begin(), input_dims.begin() + dim, int64_t{1},
+                      std::multiplies<int64_t>());
+  const int64_t inner =
+      std::accumulate(input_dims.begin() + dim + 1, input_dims.end(),
+                      int64_t{1}, std::multiplies<int64_t>());
+  const bool strided = !input->IsContiguous();
+  const auto layout = strided ? StridedIterator<1>::From(*input, {input.get()})
+                              : StridedIterator<1>{};
   int threads_per_block = 256;
   int num_blocks = (total_elements + threads_per_block - 1) / threads_per_block;
   auto device = input->GetDevice();
@@ -480,11 +487,17 @@ std::shared_ptr<Tensor> RepeatInterleaveForward(
   core::cuda::DispatchCudaFunc<INFINI_ALL_NUMERIC_TYPES>(
       input->Dtype(),
       [=]<typename T>() {
-        RepeatInterleaveForwardKernel<<<num_blocks, threads_per_block, 0,
-                                        cuda_stream>>>(
-            static_cast<const T *>(input->DataPtr()),
-            static_cast<T *>(output->DataPtr()), outer, dim_size, inner,
-            repeat);
+        auto *src = static_cast<const T *>(input->DataPtr());
+        auto *dst = static_cast<T *>(output->DataPtr());
+        if (strided) {
+          RepeatInterleaveForwardKernel<T, true>
+              <<<num_blocks, threads_per_block, 0, cuda_stream>>>(
+                  src, dst, outer, dim_size, inner, repeat, layout);
+        } else {
+          RepeatInterleaveForwardKernel<T, false>
+              <<<num_blocks, threads_per_block, 0, cuda_stream>>>(
+                  src, dst, outer, dim_size, inner, repeat, layout);
+        }
       },
       "CUDA RepeatInterleaveForward");
 
@@ -633,6 +646,47 @@ std::shared_ptr<Tensor> SumExpandedGradient(std::shared_ptr<Tensor> grad,
   return out;
 }
 
+template <typename T>
+__global__ void PackLastDimGradientKernel(T *output, const T *q, const T *k,
+                                          const T *v, size_t elements,
+                                          int64_t qw, int64_t kw, int64_t vw) {
+  const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= elements) return;
+  const size_t row = i / (qw + kw + vw);
+  auto col = static_cast<int64_t>(i % (qw + kw + vw));
+  if (col < qw) {
+    output[i] = q ? q[row * qw + col] : T{};
+  } else if ((col -= qw) < kw) {
+    output[i] = k ? k[row * kw + col] : T{};
+  } else {
+    output[i] = v ? v[row * vw + col - kw] : T{};
+  }
+}
+
+void PackQKVGradient(std::shared_ptr<Tensor> output,
+                     std::vector<std::shared_ptr<Tensor>> grads,
+                     std::array<int64_t, 3> widths) {
+  const auto device = output->GetDevice();
+  const auto stream =
+      static_cast<core::cuda::CudaStream *>(
+          core::GetDeviceGuardImpl(device.type())->GetStream(device))
+          ->cuda_stream();
+  const auto count = output->NumElements();
+  core::cuda::DispatchCudaFunc<INFINI_ALL_NUMERIC_TYPES>(
+      output->Dtype(),
+      [&]<typename T>() {
+        const auto data = [&](size_t index) {
+          return index < grads.size() && grads[index]
+                     ? static_cast<const T *>(grads[index]->DataPtr())
+                     : nullptr;
+        };
+        PackLastDimGradientKernel<<<(count + 255) / 256, 256, 0, stream>>>(
+            static_cast<T *>(output->DataPtr()), data(0), data(1), data(2),
+            count, widths[0], widths[1], widths[2]);
+      },
+      "CUDA PackQKVGradient");
+}
+
 }  // namespace infini_train::kernels::cuda
 
 #define REGISTER_CUDA_TRANSFORM_KERNEL(kernel_name)                     \
@@ -647,6 +701,7 @@ REGISTER_CUDA_TRANSFORM_KERNEL(MaskForward)
 REGISTER_CUDA_TRANSFORM_KERNEL(MaskBackward)
 REGISTER_CUDA_TRANSFORM_KERNEL(RepeatInterleaveForward)
 REGISTER_CUDA_TRANSFORM_KERNEL(RepeatInterleaveBackward)
+REGISTER_CUDA_TRANSFORM_KERNEL(PackQKVGradient)
 REGISTER_CUDA_TRANSFORM_KERNEL(SumExpandedGradient)
 
 #undef REGISTER_CUDA_TRANSFORM_KERNEL
