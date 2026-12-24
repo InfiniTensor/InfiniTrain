@@ -7,6 +7,7 @@
 
 #include "gtest/gtest.h"
 
+#include "infini_train/include/autograd/grad_mode.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/tensor.h"
@@ -21,10 +22,11 @@ namespace test {
 // element count and flat order, but not the tensor shape.
 inline void ExpectTensorFloatEqual(const std::shared_ptr<Tensor> &val1,
                                    const std::vector<float> &val2) {
+  autograd::NoGradGuard no_grad;
   ASSERT_NE(val1, nullptr);
   ASSERT_EQ(val1->Dtype(), DataType::kFLOAT32);
 
-  auto val1_cpu = val1->To(Device());
+  auto val1_cpu = val1->Contiguous()->To(Device());
   ASSERT_EQ(val1_cpu.NumElements(), val2.size());
   const float *val1_data = static_cast<const float *>(val1_cpu.DataPtr());
   for (size_t i = 0; i < val2.size(); ++i) {
@@ -34,10 +36,11 @@ inline void ExpectTensorFloatEqual(const std::shared_ptr<Tensor> &val1,
 
 inline void ExpectTensorFloatEqual(const std::shared_ptr<Tensor> &val1,
                                    float val2) {
+  autograd::NoGradGuard no_grad;
   ASSERT_NE(val1, nullptr);
   ASSERT_EQ(val1->Dtype(), DataType::kFLOAT32);
 
-  auto val1_cpu = val1->To(Device());
+  auto val1_cpu = val1->Contiguous()->To(Device());
   const float *val1_data = static_cast<const float *>(val1_cpu.DataPtr());
   for (size_t i = 0; i < val1_cpu.NumElements(); ++i) {
     EXPECT_FLOAT_EQ(val1_data[i], val2) << "Mismatch at flat index " << i;
@@ -51,11 +54,12 @@ inline void ExpectTensorFloatEqual(const std::shared_ptr<Tensor> &val1,
 // overload checks the element count and flat order, but not the tensor shape.
 inline void ExpectTensorNear(const std::shared_ptr<Tensor> &val1,
                              const std::vector<float> &val2, float abs_error) {
+  autograd::NoGradGuard no_grad;
   ASSERT_NE(val1, nullptr);
   ASSERT_EQ(val1->Dtype(), DataType::kFLOAT32);
   ASSERT_GE(abs_error, 0.0f);
 
-  auto val1_cpu = val1->To(Device());
+  auto val1_cpu = val1->Contiguous()->To(Device());
   ASSERT_EQ(val1_cpu.NumElements(), val2.size());
   const float *val1_data = static_cast<const float *>(val1_cpu.DataPtr());
   for (size_t i = 0; i < val2.size(); ++i) {
@@ -66,11 +70,12 @@ inline void ExpectTensorNear(const std::shared_ptr<Tensor> &val1,
 
 inline void ExpectTensorNear(const std::shared_ptr<Tensor> &val1, float val2,
                              float abs_error) {
+  autograd::NoGradGuard no_grad;
   ASSERT_NE(val1, nullptr);
   ASSERT_EQ(val1->Dtype(), DataType::kFLOAT32);
   ASSERT_GE(abs_error, 0.0f);
 
-  auto val1_cpu = val1->To(Device());
+  auto val1_cpu = val1->Contiguous()->To(Device());
   const float *val1_data = static_cast<const float *>(val1_cpu.DataPtr());
   for (size_t i = 0; i < val1_cpu.NumElements(); ++i) {
     EXPECT_NEAR(val1_data[i], val2, abs_error)

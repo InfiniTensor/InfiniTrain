@@ -156,11 +156,17 @@ void Tokenizer::GenerateText(infini_train::nn::Module &model,
         x->To(device));  // CPU->calc device
     // TODO(jym): use no_grad forward later
     auto logits = model.Forward({x})[0];
-    auto logits_orignal = nn::function::Softmax(logits, -1);
-    auto logits_cpu = logits_orignal->To(cpu_device);
-    auto data = logits_cpu.DataPtr();
+    // Sample only the next position in the first sequence. The sampler
+    // reads FP32 probabilities even when the model emits BF16 logits.
+    auto row = logits->Slice(0, 0, 1, 1)->Slice(1, t - 1, t, 1);
+    if (row->Dtype() != DataType::kFLOAT32) {
+      row = std::make_shared<Tensor>(row->To(DataType::kFLOAT32));
+    }
+    auto probabilities = nn::function::Softmax(row, -1);
+    auto logits_cpu = probabilities->To(cpu_device);
+    CHECK(logits_cpu.Dtype() == DataType::kFLOAT32);
     auto vocab_size = logits->Dims()[2];
-    float *probs = static_cast<float *>(data) + (t - 1) * vocab_size;
+    auto *probs = static_cast<float *>(logits_cpu.DataPtr());
     float coin = RandomF32(rng_state);
     int next_token = SampleMult(probs, vocab_size, coin);
 

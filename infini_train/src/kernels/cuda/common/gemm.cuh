@@ -11,6 +11,10 @@ namespace infini_train::kernels::cuda {
  */
 void Gemm(Device device, GemmParams p);
 
+// For [batch,head,...] views where the stride changes at batch boundaries.
+void IndexedGemm(Device device, GemmParams p, int heads, int64_t batch_a,
+                 int64_t batch_b);
+
 /**
  * Parameter bundle for a single SGEMV call (fp32 only):
  *   y = alpha * op(A) * x + beta * y

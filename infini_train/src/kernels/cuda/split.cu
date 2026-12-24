@@ -5,84 +5,15 @@
 #include "infini_train/include/common/cuda/common_cuda.h"
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/stride_feedback.h"
 #include "infini_train/include/tensor.h"
 
 #include "infini_train/src/core/runtime/cuda/cuda_dispatch.h"
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
+#include "infini_train/src/kernels/common/views.h"
 
 namespace infini_train::kernels::cuda {
-template <typename T>
-__global__ void SplitForwardKernel(const T *input, T *output, int64_t N,
-                                   int64_t H_in, int64_t H_out, int64_t W,
-                                   int64_t start_idx) {
-  int idx = blockIdx.x * blockDim.x + threadIdx.x;
-  int total = N * H_out * W;
-
-  if (idx < total) {
-    int w = idx % W;
-    int h = (idx / W) % H_out;
-    int n = idx / (H_out * W);
-
-    int input_h = h + start_idx;
-    int input_idx = n * H_in * W + input_h * W + w;
-    int output_idx = n * H_out * W + h * W + w;
-
-    output[output_idx] = input[input_idx];
-  }
-}
-
-std::vector<std::shared_ptr<Tensor>> SplitForward(
-    const std::shared_ptr<Tensor> &input, int64_t split_size, int dim) {
-  CHECK_GT(split_size, 0);
-  CHECK_GE(dim, 0) << "Currently we do not support negative dimension";
-  const auto &input_dims = input->Dims();
-  CHECK_LT(dim, input_dims.size());
-
-  std::vector<std::shared_ptr<Tensor>> outputs;
-  auto dtype = input->Dtype();
-
-  const int64_t N =
-      std::accumulate(input_dims.begin(), input_dims.begin() + dim, 1,
-                      std::multiplies<int64_t>());
-  const int64_t W =
-      std::accumulate(input_dims.begin() + dim + 1, input_dims.end(), 1,
-                      std::multiplies<int64_t>());
-  const int64_t H_in = input_dims[dim];
-
-  for (int64_t start = 0; start < H_in; start += split_size) {
-    auto output_dims = input_dims;
-    const int64_t H_out = std::min(split_size, H_in - start);
-    output_dims[dim] = H_out;
-
-    auto output =
-        std::make_shared<Tensor>(output_dims, dtype, input->GetDevice());
-
-    int64_t total = N * H_out * W;
-    int threads_per_block = 256;
-    int num_blocks = (total + threads_per_block - 1) / threads_per_block;
-
-    auto device = input->GetDevice();
-    const auto &cuda_stream =
-        dynamic_cast<infini_train::core::cuda::CudaStream *>(
-            infini_train::core::GetDeviceGuardImpl(device.type())
-                ->GetStream(device))
-            ->cuda_stream();
-
-    core::cuda::DispatchCudaFunc<INFINI_ALL_NUMERIC_TYPES>(
-        dtype,
-        [=]<typename T>() {
-          SplitForwardKernel<<<num_blocks, threads_per_block, 0, cuda_stream>>>(
-              static_cast<const T *>(input->DataPtr()),
-              static_cast<T *>(output->DataPtr()), N, H_in, H_out, W, start);
-        },
-        "CUDA SplitForward");
-
-    outputs.push_back(std::move(output));
-  }
-
-  return outputs;
-}
-
+using views::SplitForward;
 template <typename T>
 __global__ void SplitBackwardKernel(const T *const *grad_outputs, T *grad_input,
                                     int64_t N, int64_t H_in, int64_t W,
@@ -115,6 +46,30 @@ __global__ void SplitBackwardKernel(const T *const *grad_outputs, T *grad_input,
   grad_input[(n * H_in + h) * W + w] = value;
 }
 
+// Merge three split gradients directly into [B,T,3,H,D], including a
+// transposed key. One pass, independent of the input row pitches.
+template <class T>
+struct HeadGradient {
+  const T *data;
+  int64_t b, t, h, d;
+};
+
+template <class T>
+__global__ void MergeHeads(HeadGradient<T> q, HeadGradient<T> k,
+                           HeadGradient<T> v, T *out, int n, int tokens,
+                           int heads, int width) {
+  unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  int row = i / width;
+  int h = row % heads;
+  row /= heads;
+  int group = row % 3;
+  row /= 3;
+  auto x = group == 0 ? q : (group == 1 ? k : v);
+  out[i] = x.data[(row / tokens) * x.b + (row % tokens) * x.t + h * x.h +
+                  (i % width) * x.d];
+}
+
 template <typename T>
 std::shared_ptr<Tensor> LaunchSplitBackward(
     const std::vector<int64_t> &input_dims, int64_t split_size, int dim,
@@ -127,10 +82,7 @@ std::shared_ptr<Tensor> LaunchSplitBackward(
   auto dtype = grad->Dtype();
   auto grad_input =
       std::make_shared<Tensor>(input_dims, dtype, grad->GetDevice());
-  // Keep initialization: defensive early returns in SplitBackwardKernel can
-  // leave elements unwritten.
-  grad_input->Fill(0.0);
-
+  if (!grad_input->NumElements()) return grad_input;
   int64_t N = std::accumulate(input_dims.begin(), input_dims.begin() + dim, 1,
                               std::multiplies<int64_t>());
   int64_t W = std::accumulate(input_dims.begin() + dim + 1, input_dims.end(), 1,
@@ -143,11 +95,33 @@ std::shared_ptr<Tensor> LaunchSplitBackward(
                            infini_train::core::GetDeviceGuardImpl(device.type())
                                ->GetStream(device))
                            ->cuda_stream();
+  if (input_dims.size() == 5 && dim == 2 && split_size == 1 && H_in == 3 &&
+      num_splits == 3 && grad_input->NumElements() <= INT32_MAX) {
+    auto arg = [&](int i) {
+      const auto &x = grad_outputs[i];
+      CHECK(x->Dtype() == dtype);
+      const auto &s = x->Strides();
+      return HeadGradient<T>{static_cast<const T *>(x->DataPtr()), s[0], s[1],
+                             s[3], s[4]};
+    };
+    auto n = grad_input->NumElements();
+    MergeHeads<<<(n + 255) / 256, 256, 0, stream>>>(
+        arg(0), arg(1), arg(2), static_cast<T *>(grad_input->DataPtr()), n,
+        input_dims[1], input_dims[3], input_dims[4]);
+    CUDA_CHECK(cudaGetLastError());
+    return grad_input;
+  }
+  grad_input->Fill(0.0);
+  std::vector<std::shared_ptr<Tensor>> packed;
   // init the array of grad_output ptrs
   std::vector<const T *> host_grad_output_ptrs;
   for (const auto &grad_output : grad_outputs) {
+    if (!grad_output->IsContiguous())
+      StrideFeedback::Record("SplitBackward", packed.size(), *grad_output,
+                             StridePath::kMaterialized, "dense merge");
+    packed.push_back(grad_output->Contiguous());
     host_grad_output_ptrs.push_back(
-        static_cast<const T *>(grad_output->DataPtr()));
+        static_cast<const T *>(packed.back()->DataPtr()));
   }
 
   void *device_ptr;

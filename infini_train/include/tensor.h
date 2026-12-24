@@ -66,6 +66,10 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
 
   Tensor(const Tensor &tensor, size_t offset, const std::vector<int64_t> &dims);
 
+  // Metadata alias. The additional offset is in elements, relative to tensor.
+  Tensor(const Tensor &tensor, const std::vector<int64_t> &dims,
+         const std::vector<int64_t> &strides, size_t element_offset = 0);
+
   void SetData(const Tensor &tensor, size_t offset, bool preserve_data = false);
 
   Tensor(const float *data, const std::vector<int64_t> &dims, DataType dtype,
@@ -82,6 +86,11 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
 
   const std::vector<int64_t> &Dims() const;
   size_t NumElements() const;
+  const std::vector<int64_t> &Strides() const;
+  size_t StorageOffset() const;
+  bool HasUniqueStorage() const;
+  bool SharesStorageWith(const Tensor &other) const;
+  size_t ElementOffset(size_t logical_index) const;
   DataType Dtype() const;
 
   void set_sequence_parallel(bool enabled);
@@ -151,12 +160,13 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
 
   std::shared_ptr<Tensor> RepeatInterleave(int64_t repeat, int64_t dim);
 
+  std::shared_ptr<Tensor> Narrow(int64_t dim, int64_t start, int64_t length);
+  std::shared_ptr<Tensor> Permute(const std::vector<int64_t> &axes);
+  std::shared_ptr<Tensor> Reshape(const std::vector<int64_t> &shape);
+  std::shared_ptr<Tensor> Expand(const std::vector<int64_t> &sizes);
+  std::vector<std::shared_ptr<Tensor>> Chunk(int chunks, int dim = 0);
   std::shared_ptr<Tensor> View(const std::vector<int64_t> &dims);
   std::shared_ptr<Tensor> Contiguous();
-  // FIXME: Currently returns true unconditionally. Requires stride tracking in
-  // the Tensor class before this can be implemented correctly. The guard in
-  // elementwise.cu ensures non-contiguous tensors fall back to the broadcast
-  // path until this is resolved.
   bool IsContiguous() const;
   std::shared_ptr<Tensor> Flatten(int64_t start = 0, int64_t end = -1);
   std::shared_ptr<Tensor> Squeeze(int64_t dim);
@@ -246,6 +256,7 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   std::shared_ptr<TensorBuffer> buffer_;
   size_t offset_ = 0;
   std::vector<int64_t> dims_;
+  std::vector<int64_t> strides_;
   size_t num_elements_ = 0;
   DataType dtype_;
 

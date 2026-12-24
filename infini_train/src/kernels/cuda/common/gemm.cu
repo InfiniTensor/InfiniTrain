@@ -79,6 +79,50 @@ void Gemm(Device device, GemmParams p) {
   }
 }
 
+namespace {
+__global__ void MakeBatchPointers(void **pointers, const char *a, const char *b,
+                                  char *c, int count, int heads,
+                                  int64_t batch_a, int64_t batch_b,
+                                  int64_t head_a, int64_t head_b,
+                                  int64_t step_c, int64_t batch_c) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= count) return;
+  int batch = i / heads, head = i % heads;
+  pointers[i] = const_cast<char *>(a + batch * batch_a + head * head_a);
+  pointers[count + i] = const_cast<char *>(b + batch * batch_b + head * head_b);
+  pointers[2 * count + i] = c + batch * batch_c + head * step_c;
+}
+}  // namespace
+
+void IndexedGemm(Device device, GemmParams p, int heads, int64_t batch_a,
+                 int64_t batch_b) {
+  auto impl = core::GetDeviceGuardImpl(device.type());
+  auto handle =
+      dynamic_cast<core::cuda::CudaBlasHandle *>(impl->GetBlasHandle(device))
+          ->cublas_handle();
+  cudaStream_t stream;
+  CUBLAS_CHECK(cublasGetStream(handle, &stream));
+  const int count = p.batch_count;
+  int64_t in_size = kDataTypeToSize.at(p.input_dtype),
+          out_size = kDataTypeToSize.at(p.output_dtype);
+  void **ptrs = nullptr;
+  CUDA_CHECK(cudaMallocAsync(&ptrs, 3 * sizeof(void *) * count, stream));
+  MakeBatchPointers<<<(count + 255) / 256, 256, 0, stream>>>(
+      ptrs, static_cast<const char *>(p.A), static_cast<const char *>(p.B),
+      static_cast<char *>(p.C), count, heads, batch_a * in_size,
+      batch_b * in_size, p.stride_a * in_size, p.stride_b * in_size,
+      p.stride_c * out_size,
+      static_cast<int64_t>(p.m) * p.n * heads * out_size);
+  CUDA_CHECK(cudaGetLastError());
+  auto dtype = ToCudaDataType(p.input_dtype);
+  CUBLAS_CHECK(cublasGemmBatchedEx(
+      handle, ToCublasOperation(p.trans_a), ToCublasOperation(p.trans_b), p.m,
+      p.n, p.k, &p.alpha, ptrs, dtype, p.lda, ptrs + count, dtype, p.ldb,
+      &p.beta, ptrs + 2 * count, ToCudaDataType(p.output_dtype), p.ldc, count,
+      CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+  CUDA_CHECK(cudaFreeAsync(ptrs, stream));
+}
+
 void SgemvCuda(const Device &device, const SgemvParams &p) {
   const cublasHandle_t blas_handle =
       dynamic_cast<infini_train::core::cuda::CudaBlasHandle *>(

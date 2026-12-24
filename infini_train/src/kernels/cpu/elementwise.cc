@@ -5,6 +5,7 @@
 #include <functional>
 #include <memory>
 #include <numeric>
+#include <ostream>
 #include <utility>
 #include <vector>
 
@@ -47,14 +48,19 @@ std::shared_ptr<Tensor> BinaryForward(
     std::function<float(float, float)> binary_fn) {
   // Currently a and b should have the same data type and only one-way
   // broadcasting from b to a is assumed by default
-  CHECK(a->Dtype() == b->Dtype() && a->NumElements() >= b->NumElements() &&
-        a->NumElements() % b->NumElements() == 0);
+  CHECK(a->Dtype() == b->Dtype());
+  CHECK_GE(a->Dims().size(), b->Dims().size());
+  const size_t leading = a->Dims().size() - b->Dims().size();
+  for (size_t d = 0; d < b->Dims().size(); ++d) {
+    CHECK(b->Dims()[d] == 1 || b->Dims()[d] == a->Dims()[leading + d])
+        << "CPU binary operands are not broadcast-compatible";
+  }
   auto out_dims = a->Dims();
   auto output = std::make_shared<Tensor>(out_dims, DataType::kFLOAT32);
   int64_t num_elements = output->NumElements();
 
   auto out_strides = ComputeStrides(out_dims);
-  auto b_strides = ComputeStrides(b->Dims());
+  auto b_strides = b->Strides();
 
   int ndim = out_dims.size();
   std::vector<int64_t> b_padded_dims = b->Dims();
@@ -64,6 +70,7 @@ std::shared_ptr<Tensor> BinaryForward(
   float *out_ptr = static_cast<float *>(output->DataPtr());
   const float *a_ptr = static_cast<float *>(a->DataPtr());
   const float *b_ptr = static_cast<float *>(b->DataPtr());
+  const bool a_contiguous = a->IsContiguous();
 
   for (int64_t idx = 0; idx < num_elements; ++idx) {
     int64_t tmp = idx, b_offset = 0;
@@ -72,7 +79,9 @@ std::shared_ptr<Tensor> BinaryForward(
       tmp %= out_strides[i];
       b_offset += (b_padded_dims[i] == 1 ? 0 : index) * b_strides[i];
     }
-    out_ptr[idx] = binary_fn(a_ptr[idx], b_ptr[b_offset]);
+    const auto a_offset =
+        a_contiguous ? static_cast<size_t>(idx) : a->ElementOffset(idx);
+    out_ptr[idx] = binary_fn(a_ptr[a_offset], b_ptr[b_offset]);
   }
 
   return output;

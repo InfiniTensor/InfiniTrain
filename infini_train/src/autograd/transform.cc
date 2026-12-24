@@ -1,5 +1,11 @@
 #include "infini_train/include/autograd/transform.h"
 
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <vector>
+
 #include "glog/logging.h"
 
 #include "infini_train/include/device.h"
@@ -128,10 +134,24 @@ void Split::SetupContext(
 
 std::vector<std::shared_ptr<Tensor>> Split::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
-  auto device = grad_outputs[0]->GetDevice();
+  const auto found = std::find_if(grad_outputs.begin(), grad_outputs.end(),
+                                  [](const auto &g) { return g != nullptr; });
+  CHECK(found != grad_outputs.end());
+  const auto device = (*found)->GetDevice();
+  std::vector<std::shared_ptr<Tensor>> complete;
+  for (size_t i = 0; i < grad_outputs.size(); ++i) {
+    if (grad_outputs[i]) continue;
+    if (complete.empty()) complete = grad_outputs;
+    auto shape = input_dims_;
+    shape[dim_] = std::min<int64_t>(
+        split_size_, shape[dim_] - static_cast<int64_t>(i) * split_size_);
+    auto zero = std::make_shared<Tensor>(shape, (*found)->Dtype(), device);
+    zero->Fill(0);
+    complete[i] = zero;
+  }
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
       {device.type(), "SplitBackward"}, input_dims_, split_size_, dim_,
-      grad_outputs)};
+      complete.empty() ? grad_outputs : complete)};
 }
 
 std::vector<std::shared_ptr<Tensor>> Stack::Forward(

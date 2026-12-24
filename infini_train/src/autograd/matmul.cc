@@ -17,7 +17,10 @@ std::vector<std::shared_ptr<Tensor>> Matmul::Forward(
 
   auto device = input1->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "MatmulForward"}, input1, input2)};
+      {device, interleave_heads_ && input1->GetDevice().IsCUDA()
+                   ? "AttentionMatmulForward"
+                   : "MatmulForward"},
+      input1, input2)};
 }
 
 void Matmul::SetupContext(

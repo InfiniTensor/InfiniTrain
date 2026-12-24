@@ -1,5 +1,7 @@
 #include "infini_train/include/nn/modules/transformer/causal_self_attention.h"
 
+#include <stddef.h>
+
 #include <cmath>
 #include <limits>
 #include <map>
@@ -13,6 +15,11 @@
 
 #include "glog/logging.h"
 
+#include "infini_train/include/autograd/function.h"
+#include "infini_train/include/autograd/matmul.h"
+#include "infini_train/include/datatype.h"
+#include "infini_train/include/device.h"
+#include "infini_train/include/dispatcher.h"
 #include "infini_train/include/nn/functional.h"
 #include "infini_train/include/nn/lora/lora_parallel_linear.h"
 #include "infini_train/include/nn/modules/normalization.h"
@@ -22,9 +29,41 @@
 #include "infini_train/include/nn/parallel/global.h"
 #include "infini_train/include/nn/parallel/model_parallel_config.h"
 #include "infini_train/include/nn/parallel/tensor_parallel.h"
+#include "infini_train/include/stride_feedback.h"
 #include "infini_train/include/tensor.h"
 
 namespace infini_train::nn {
+namespace {
+// This node is internal to attention, where all three outputs are consumed.
+// Its linear derivative needs only the rotation table, not the QKV buffer.
+class RotaryPacked final : public autograd::Function {
+ public:
+  using Tensors = std::vector<std::shared_ptr<Tensor>>;
+  RotaryPacked(int heads, int groups, int width)
+      : Function("RotaryPackedFunction"),
+        heads_(heads),
+        groups_(groups),
+        width_(width) {}
+  Tensors Forward(const Tensors &x) override {
+    return Dispatcher::Instance().Call<Tensors>(
+        {x[0]->GetDevice().type(), "RotaryPackedForward"}, x[0], x[1], heads_,
+        groups_, width_);
+  }
+  void SetupContext(const Tensors &x, const Tensors &) override {
+    ctx_.SaveForBackward({x[1]});
+  }
+  Tensors Backward(const Tensors &grads) override {
+    auto freq = ctx_.GetSavedTensors().at(0);
+    return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+                {freq->GetDevice().type(), "RotaryPackedBackward"}, grads, freq,
+                heads_, groups_, width_),
+            nullptr};
+  }
+
+ private:
+  int heads_, groups_, width_;
+};
+}  // namespace
 
 CausalSelfAttention::CausalSelfAttention(const TransformerConfig &config)
     : CloneableModule(kType), config_(config) {
@@ -212,44 +251,77 @@ std::vector<std::shared_ptr<infini_train::Tensor>> CausalSelfAttention::Forward(
   //            use Slice() to work around here
   const int64_t q_size_local = H_local * D;
   const int64_t kv_size_local = KV_local * D;
-  // -> Split into q, k, v
-  // q: (B, T, H_local, D)
-  auto q = qkv->Slice(2, 0, q_size_local)->View({B, T, H_local, D});
-  // k: (B, T, KV_local, D)
-  auto k = qkv->Slice(2, q_size_local, q_size_local + kv_size_local)
-               ->View({B, T, KV_local, D});
-  // v: (B, T, KV_local, D)
-  auto v = qkv->Slice(2, q_size_local + kv_size_local,
-                      q_size_local + 2 * kv_size_local)
-               ->View({B, T, KV_local, D});
-  if (config_.qk_layernorm) {
-    auto q_shape = q->Dims();
-    q = (*modules_[kQNormLayerName])({q->View({B * T * H_local, D})})[0]->View(
-        q_shape);
+  std::shared_ptr<Tensor> q, k, v;
+  const bool fuse_rotary =
+      qkv->GetDevice().IsCUDA() && !use_context_parallel &&
+      config_.position_embedding_type == PositionEmbeddingType::kRoPE &&
+      config_.rotary_interleaved && !config_.qk_layernorm &&
+      !StrideFeedback::Forced() && !freqs_cis->requires_grad() &&
+      freqs_cis->GetDevice() == qkv->GetDevice() &&
+      freqs_cis->Dtype() == DataType::kFLOAT32 &&
+      (qkv->Dtype() == DataType::kFLOAT32 ||
+       qkv->Dtype() == DataType::kBFLOAT16) &&
+      qkv->IsContiguous() && freqs_cis->IsContiguous() && H_local > 0 &&
+      KV_local > 0 && H_local % KV_local == 0 && D > 0 && D % 2 == 0 && B > 0 &&
+      T > 0 && qkv->NumElements() <= std::numeric_limits<int>::max() - 512 &&
+      qkv->Dims() ==
+          std::vector<int64_t>{B, T, q_size_local + 2 * kv_size_local} &&
+      freqs_cis->NumElements() == static_cast<size_t>(T * D);
+  if (fuse_rotary) {
+    auto heads = std::make_shared<RotaryPacked>(H_local, KV_local, D)
+                     ->Apply({qkv, freqs_cis});
+    q = heads[0];
+    k = heads[1];
+    v = heads[2];
+  } else {
+    if (qkv->GetDevice().IsCUDA() && H_local == KV_local &&
+        !use_context_parallel && !config_.qk_layernorm &&
+        config_.position_embedding_type != PositionEmbeddingType::kRoPE) {
+      // One split lets backward assemble Q/K/V once, without three full-size
+      // zero-padded gradients. Keep the group axis explicit until that point.
+      auto parts = qkv->View({B, T, 3, H_local, D})->Split(1, 2);
+      q = parts[0]->View({B, T, H_local, D});
+      k = parts[1]->View({B, T, H_local, D});
+      v = parts[2]->View({B, T, H_local, D});
+    } else {
+      q = qkv->Slice(2, 0, q_size_local)->View({B, T, H_local, D});
+      k = qkv->Slice(2, q_size_local, q_size_local + kv_size_local)
+              ->View({B, T, KV_local, D});
+      v = qkv->Slice(2, q_size_local + kv_size_local,
+                     q_size_local + 2 * kv_size_local)
+              ->View({B, T, KV_local, D});
+    }
+    if (config_.qk_layernorm) {
+      auto q_shape = q->Dims();
+      q = (*modules_[kQNormLayerName])(
+              {q->Contiguous()->View({B * T * H_local, D})})[0]
+              ->View(q_shape);
 
-    auto k_shape = k->Dims();
-    k = (*modules_[kKNormLayerName])({k->View({B * T * KV_local, D})})[0]->View(
-        k_shape);
-  }
+      auto k_shape = k->Dims();
+      k = (*modules_[kKNormLayerName])(
+              {k->Contiguous()->View({B * T * KV_local, D})})[0]
+              ->View(k_shape);
+    }
 
-  if (config_.position_embedding_type == PositionEmbeddingType::kRoPE) {
-    // q: (B, T, H_local, D), k: (B, T, KV_local, D)
-    std::tie(q, k) =
-        ApplyRotaryEmbedding(q, k, freqs_cis, config_.rotary_interleaved);
-  }
+    if (config_.position_embedding_type == PositionEmbeddingType::kRoPE) {
+      // q: (B, T, H_local, D), k: (B, T, KV_local, D)
+      std::tie(q, k) =
+          ApplyRotaryEmbedding(q, k, freqs_cis, config_.rotary_interleaved);
+    }
 
-  // TODO(zbl): use kv cache during inference
-  // if (use_kv_) { ... }
+    // TODO(zbl): use kv cache during inference
+    // if (use_kv_) { ... }
 
-  // (B, T, H_local, D) -> (B, H_local, T, D)
-  q = q->Transpose(1, 2);
-  k = k->Transpose(1, 2);
-  v = v->Transpose(1, 2);
+    // (B, T, H_local, D) -> (B, H_local, T, D)
+    q = q->Transpose(1, 2);
+    k = k->Transpose(1, 2);
+    v = v->Transpose(1, 2);
 
-  if (!use_context_parallel) {
-    // align n_head in GQA
-    k = RepeatKVHeads(k, n_rep_);
-    v = RepeatKVHeads(v, n_rep_);
+    if (!use_context_parallel) {
+      // align n_head in GQA
+      k = RepeatKVHeads(k, n_rep_);
+      v = RepeatKVHeads(v, n_rep_);
+    }
   }
 
   // TODO(zbl): support flash attention later
@@ -257,7 +329,8 @@ std::vector<std::shared_ptr<infini_train::Tensor>> CausalSelfAttention::Forward(
 
   std::shared_ptr<Tensor> y;
   if (use_context_parallel) {
-    y = parallel::AttnForwardFuncWithCP(q, k, v, mask);
+    y = parallel::AttnForwardFuncWithCP(q->Contiguous(), k->Contiguous(),
+                                        v->Contiguous(), mask);
   } else {
     // Keep the non-CP path equivalent to the original attention
     // implementation; the shared helper is only for CP backends.
@@ -272,7 +345,8 @@ std::vector<std::shared_ptr<infini_train::Tensor>> CausalSelfAttention::Forward(
                             -std::numeric_limits<float>::infinity());
     }
     att = nn::function::Softmax(att, -1);
-    y = att->Matmul(v);
+    // Write [B,H,T,D] in physical [B,T,H,D] order for the projection.
+    y = std::make_shared<autograd::Matmul>(true)->Apply({att, v})[0];
   }
   // (B, H_local, T, D) -> Transpose(1, 2) -> (B, T, H_local, D) -> (B, T,
   // C_local)

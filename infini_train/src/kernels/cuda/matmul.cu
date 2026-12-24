@@ -7,14 +7,65 @@
 
 #include "infini_train/include/common/cuda/common_cuda.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/stride_feedback.h"
 #include "infini_train/include/tensor.h"
 
 #include "infini_train/src/kernels/cuda/common/gemm.cuh"
 
 namespace infini_train::kernels::cuda {
 
-std::shared_ptr<Tensor> MatmulForward(const std::shared_ptr<Tensor> &input,
-                                      const std::shared_ptr<Tensor> &other) {
+namespace {
+// Convert each logical matrix to the column-major cuBLAS operand. Flip the
+// transpose flag also for dA and dB, which already have algebraic transposes.
+void RunMatmul(Device device, std::shared_ptr<Tensor> a,
+               std::shared_ptr<Tensor> b, GemmParams p) {
+  auto adapt = [&](std::shared_ptr<Tensor> &x, GemmTranspose &op, int &ld,
+                   long long &step, size_t index) {
+    if (x->IsContiguous()) return;
+    const auto &s = x->Strides();
+    const auto &d = x->Dims();
+    size_t rank = d.size();
+    bool normal = s.back() == 1 && s[rank - 2] >= d.back();
+    bool trans = s[rank - 2] == 1 && s.back() >= d[rank - 2];
+    auto pitch = normal ? s[rank - 2] : s.back();
+    if (rank > 4 || (!normal && !trans) || pitch > INT32_MAX ||
+        (p.batch_count > 1 && !s[rank - 3])) {
+      VLOG(1) << "Stride fallback: Matmul unsupported matrix or batch stride";
+      StrideFeedback::Record("MatmulFunction", index, *x,
+                             StridePath::kMaterialized,
+                             "unsupported pitch or batch stride");
+      x = x->Contiguous();
+      return;
+    }
+    StrideFeedback::Record("MatmulFunction", index, *x, StridePath::kStrided);
+    if (!normal)
+      op = op == GemmTranspose::kTranspose ? GemmTranspose::kNoTranspose
+                                           : GemmTranspose::kTranspose;
+    ld = static_cast<int>(pitch);
+    if (p.batch_count > 1) step = s[rank - 3];
+  };
+  adapt(a, p.trans_a, p.lda, p.stride_a, 1);
+  adapt(b, p.trans_b, p.ldb, p.stride_b, 0);
+  p.A = a->DataPtr();
+  p.B = b->DataPtr();
+  if (a->Dims().size() == 4 && a->Dims()[0] > 1 && a->Dims()[1] > 1) {
+    int heads = a->Dims()[1];
+    if (p.ldc != p.m || a->Strides()[0] != heads * p.stride_a ||
+        b->Strides()[0] != heads * p.stride_b) {
+      IndexedGemm(device, p, heads, a->Strides()[0], b->Strides()[0]);
+      return;
+    }
+  } else if (a->Dims().size() == 4 && a->Dims()[1] == 1 && p.batch_count > 1) {
+    p.stride_a = a->Strides()[0];
+    p.stride_b = b->Strides()[0];
+  }
+  Dispatcher::Instance().Call<void>({device.type(), "Gemm"}, device, p);
+}
+}  // namespace
+
+static std::shared_ptr<Tensor> MatmulImpl(
+    bool interleave, const std::shared_ptr<Tensor> &input,
+    const std::shared_ptr<Tensor> &other) {
   /*
    output[*, m, n] = input[*, m, k] * other[*, k, n]
    */
@@ -43,6 +94,10 @@ std::shared_ptr<Tensor> MatmulForward(const std::shared_ptr<Tensor> &input,
       std::make_shared<Tensor>(output_dims, dtype, input->GetDevice());
 
   auto device = input->GetDevice();
+  const bool indexed =
+      interleave && input_dims.size() == 4 && input_dims[1] > 1;
+  const auto heads = indexed ? input_dims[1] : 1;
+  CHECK_LE(n * heads, INT32_MAX);
 
   // cuBLAS is colmun-major
   // output = input * other --> output.T = other.T * input.T
@@ -52,30 +107,43 @@ std::shared_ptr<Tensor> MatmulForward(const std::shared_ptr<Tensor> &input,
   // B = input.T[*, k, m]
   // NOTE(zbl): the last cublasGemmAlgo_t param has no effect on GPU arch >=
   // sm_80(Ampere)
-  Dispatcher::Instance().Call<void>({device.type(), "Gemm"}, device,
-                                    GemmParams{
-                                        .trans_a = GemmTranspose::kNoTranspose,
-                                        .trans_b = GemmTranspose::kNoTranspose,
-                                        .m = static_cast<int>(n),
-                                        .n = static_cast<int>(m),
-                                        .k = static_cast<int>(k),
-                                        .A = other->DataPtr(),
-                                        .lda = static_cast<int>(n),
-                                        .B = input->DataPtr(),
-                                        .ldb = static_cast<int>(k),
-                                        .C = output->DataPtr(),
-                                        .ldc = static_cast<int>(n),
-                                        .alpha = 1.0f,
-                                        .beta = 0.0f,
-                                        .batch_count = static_cast<int>(bs),
-                                        .stride_a = bs > 1 ? n * k : 0,
-                                        .stride_b = bs > 1 ? k * m : 0,
-                                        .stride_c = bs > 1 ? m * n : 0,
-                                        .input_dtype = dtype,
-                                        .output_dtype = dtype,
-                                    });
+  RunMatmul(device, other, input,
+            GemmParams{
+                .trans_a = GemmTranspose::kNoTranspose,
+                .trans_b = GemmTranspose::kNoTranspose,
+                .m = static_cast<int>(n),
+                .n = static_cast<int>(m),
+                .k = static_cast<int>(k),
+                .A = other->DataPtr(),
+                .lda = static_cast<int>(n),
+                .B = input->DataPtr(),
+                .ldb = static_cast<int>(k),
+                .C = output->DataPtr(),
+                .ldc = static_cast<int>(n * heads),
+                .alpha = 1.0f,
+                .beta = 0.0f,
+                .batch_count = static_cast<int>(bs),
+                .stride_a = bs > 1 ? n * k : 0,
+                .stride_b = bs > 1 ? k * m : 0,
+                .stride_c = indexed ? n : (bs > 1 ? m * n : 0),
+                .input_dtype = dtype,
+                .output_dtype = dtype,
+            });
 
+  if (indexed)
+    return std::make_shared<Tensor>(
+        *output, output_dims,
+        std::vector<int64_t>{m * n * heads, n, n * heads, 1});
   return output;
+}
+
+std::shared_ptr<Tensor> MatmulForward(const std::shared_ptr<Tensor> &a,
+                                      const std::shared_ptr<Tensor> &b) {
+  return MatmulImpl(false, a, b);
+}
+std::shared_ptr<Tensor> AttentionMatmulForward(
+    const std::shared_ptr<Tensor> &a, const std::shared_ptr<Tensor> &b) {
+  return MatmulImpl(true, a, b);
 }
 
 std::shared_ptr<Tensor> MatmulBackwardInput(
@@ -131,28 +199,28 @@ std::shared_ptr<Tensor> MatmulBackwardInput(
   // C = A.T * B ==> grad_input.T[*, k, m] = other[*, k, n] * grad_output.T[*,
   // n, m] C = grad_input.T[*, k, m] A = other.T[*, n, k] B = grad_output.T[*,
   // n, m]
-  Dispatcher::Instance().Call<void>({device.type(), "Gemm"}, device,
-                                    GemmParams{
-                                        .trans_a = GemmTranspose::kTranspose,
-                                        .trans_b = GemmTranspose::kNoTranspose,
-                                        .m = static_cast<int>(k),
-                                        .n = static_cast<int>(m),
-                                        .k = static_cast<int>(n),
-                                        .A = other->DataPtr(),
-                                        .lda = static_cast<int>(n),
-                                        .B = grad_output_promoted->DataPtr(),
-                                        .ldb = static_cast<int>(n),
-                                        .C = grad_input->DataPtr(),
-                                        .ldc = static_cast<int>(k),
-                                        .alpha = 1.0f,
-                                        .beta = 0.0f,
-                                        .batch_count = static_cast<int>(bs),
-                                        .stride_a = bs > 1 ? k * n : 0,
-                                        .stride_b = bs > 1 ? n * m : 0,
-                                        .stride_c = bs > 1 ? m * k : 0,
-                                        .input_dtype = compute_dtype,
-                                        .output_dtype = output_dtype,
-                                    });
+  RunMatmul(device, other, grad_output_promoted,
+            GemmParams{
+                .trans_a = GemmTranspose::kTranspose,
+                .trans_b = GemmTranspose::kNoTranspose,
+                .m = static_cast<int>(k),
+                .n = static_cast<int>(m),
+                .k = static_cast<int>(n),
+                .A = other->DataPtr(),
+                .lda = static_cast<int>(n),
+                .B = grad_output_promoted->DataPtr(),
+                .ldb = static_cast<int>(n),
+                .C = grad_input->DataPtr(),
+                .ldc = static_cast<int>(k),
+                .alpha = 1.0f,
+                .beta = 0.0f,
+                .batch_count = static_cast<int>(bs),
+                .stride_a = bs > 1 ? k * n : 0,
+                .stride_b = bs > 1 ? n * m : 0,
+                .stride_c = bs > 1 ? m * k : 0,
+                .input_dtype = compute_dtype,
+                .output_dtype = output_dtype,
+            });
 
   return grad_input;
 }
@@ -209,28 +277,28 @@ std::shared_ptr<Tensor> MatmulBackwardOther(
   // C = A * B.T ==> grad_other.T[*, n, k] = grad_output.T[*, n, m] * input[*,
   // m, k] C = grad_other.T[*, n, k] A = grad_output.T[*, n, m] B = input.T[*,
   // k, m]
-  Dispatcher::Instance().Call<void>({device.type(), "Gemm"}, device,
-                                    GemmParams{
-                                        .trans_a = GemmTranspose::kNoTranspose,
-                                        .trans_b = GemmTranspose::kTranspose,
-                                        .m = static_cast<int>(n),
-                                        .n = static_cast<int>(k),
-                                        .k = static_cast<int>(m),
-                                        .A = grad_output_promoted->DataPtr(),
-                                        .lda = static_cast<int>(n),
-                                        .B = input1->DataPtr(),
-                                        .ldb = static_cast<int>(k),
-                                        .C = grad_other->DataPtr(),
-                                        .ldc = static_cast<int>(n),
-                                        .alpha = 1.0f,
-                                        .beta = 0.0f,
-                                        .batch_count = static_cast<int>(bs),
-                                        .stride_a = bs > 1 ? n * m : 0,
-                                        .stride_b = bs > 1 ? k * m : 0,
-                                        .stride_c = bs > 1 ? n * k : 0,
-                                        .input_dtype = compute_dtype,
-                                        .output_dtype = output_dtype,
-                                    });
+  RunMatmul(device, grad_output_promoted, input1,
+            GemmParams{
+                .trans_a = GemmTranspose::kNoTranspose,
+                .trans_b = GemmTranspose::kTranspose,
+                .m = static_cast<int>(n),
+                .n = static_cast<int>(k),
+                .k = static_cast<int>(m),
+                .A = grad_output_promoted->DataPtr(),
+                .lda = static_cast<int>(n),
+                .B = input1->DataPtr(),
+                .ldb = static_cast<int>(k),
+                .C = grad_other->DataPtr(),
+                .ldc = static_cast<int>(n),
+                .alpha = 1.0f,
+                .beta = 0.0f,
+                .batch_count = static_cast<int>(bs),
+                .stride_a = bs > 1 ? n * m : 0,
+                .stride_b = bs > 1 ? k * m : 0,
+                .stride_c = bs > 1 ? n * k : 0,
+                .input_dtype = compute_dtype,
+                .output_dtype = output_dtype,
+            });
 
   return grad_other;
 }
@@ -242,6 +310,7 @@ std::shared_ptr<Tensor> MatmulBackwardOther(
                   infini_train::kernels::cuda::kernel_name)
 
 REGISTER_CUDA_MATMUL_KERNEL(MatmulForward)
+REGISTER_CUDA_MATMUL_KERNEL(AttentionMatmulForward)
 REGISTER_CUDA_MATMUL_KERNEL(MatmulBackwardInput)
 REGISTER_CUDA_MATMUL_KERNEL(MatmulBackwardOther)
 

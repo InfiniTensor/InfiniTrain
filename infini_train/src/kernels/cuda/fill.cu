@@ -8,20 +8,22 @@
 
 #include "infini_train/src/core/runtime/cuda/cuda_dispatch.h"
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
+#include "infini_train/src/kernels/cuda/common/stride.cuh"
 
 namespace infini_train::kernels::cuda {
 
 template <typename T>
-__global__ void FillKernel(T *data, T value, size_t size) {
+__global__ void FillKernel(T *data, T value, size_t size, StrideIndex layout) {
   size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
   if (idx < size) {
-    data[idx] = value;
+    data[layout.Offset(idx)] = value;
   }
 }
 
 // TODO(dcj): refactor Fill kernel with elementwise template
 void Fill(std::shared_ptr<Tensor> tensor, Scalar scalar) {
-  const int num_tokens = tensor->NumElements();
+  const size_t num_tokens = tensor->NumElements();
+  if (!num_tokens) return;
   const int threads_per_block = 256;
   const int num_blocks =
       (num_tokens + threads_per_block - 1) / threads_per_block;
@@ -38,7 +40,7 @@ void Fill(std::shared_ptr<Tensor> tensor, Scalar scalar) {
         const T casted_value = scalar.to<T>();
         FillKernel<T><<<num_blocks, threads_per_block, 0, cuda_stream>>>(
             static_cast<T *>(tensor->DataPtr()), casted_value,
-            tensor->NumElements());
+            tensor->NumElements(), IndexOf(*tensor));
       },
       "CUDA Fill");
 }
