@@ -6,10 +6,14 @@
 
 #include "gtest/gtest.h"
 
+#include "infini_train/include/autocast.h"
+#include "infini_train/include/autograd/function.h"
 #include "infini_train/include/autograd/linear.h"
+#include "infini_train/include/autograd/loss.h"
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
+#include "infini_train/include/optimizer.h"
 #include "infini_train/include/tensor.h"
 
 #include "tests/common/test_utils.h"
@@ -100,6 +104,54 @@ TEST_P(AutogradLinearBackwardTest, RawLinearSupportsBothWeightLayouts) {
   }
   test::ExpectTensorFloatEqual(autograd::linear::BackwardBias(grad, 2),
                                std::vector<float>{0, 5});
+}
+
+TEST_P(AutogradLinearBackwardTest, TransposedPaddedInputWeightAndGradient) {
+  const float data[]{1, 4, 0, 2, 5, 0, 3, 6, 0};
+  const float weights[]{1, 2, 0, 0, 3, 0, -1, 1, 0};
+  const float dy[]{1, -1, 0, 2, 3, 0};
+  auto col = [&](const float *values, int64_t width) {
+    return std::make_shared<Tensor>(values, std::vector<int64_t>{width, 3},
+                                    DataType::kFLOAT32, GetDevice())
+        ->Narrow(1, 0, 2)
+        ->Transpose(0, 1)
+        ->Detach()
+        ->RequiresGrad();
+  };
+  auto x = col(data, 3), w = col(weights, 3), g = col(dy, 2);
+  g->set_requires_grad(false);
+  auto b = std::make_shared<Tensor>(std::vector<int64_t>{2}, DataType::kFLOAT32,
+                                    GetDevice(), true);
+  b->Fill(0.f);
+  auto result = std::make_shared<autograd::Linear>()->Apply({x, w, b})[0];
+  test::ExpectTensorFloatEqual(result, {-2, 11, -2, 29});
+  result->Backward(g);
+  test::ExpectTensorFloatEqual(x->grad(), {5, 6, 1, 5, 9, 4});
+  test::ExpectTensorFloatEqual(w->grad(), {-3, -3, -3, 14, 19, 24});
+  test::ExpectTensorFloatEqual(b->grad(), {0, 5});
+  auto row = x->Narrow(0, 1, 1);
+  test::ExpectTensorFloatEqual(
+      std::make_shared<autograd::Linear>()->Apply({row, w})[0], {-2, 29});
+}
+
+TEST_P(AutogradLinearBackwardTest, EmptyMatrixAndZeroReductionDimensions) {
+  if (!GetDevice().IsCUDA()) GTEST_SKIP();
+  auto tensor = [&](std::vector<int64_t> dims) {
+    return std::make_shared<Tensor>(dims, DataType::kFLOAT32, GetDevice(),
+                                    true);
+  };
+  auto x = tensor({2, 0}), w = tensor({3, 0}), b = tensor({3});
+  b->Fill(5.f);
+  auto y = std::make_shared<autograd::Linear>()->Apply({x, w, b})[0];
+  test::ExpectTensorFloatEqual(y, 5.f);
+  auto dy = tensor({2, 3});
+  dy->Fill(1.f);
+  y->Backward(dy);
+  ASSERT_NE(x->grad(), nullptr);
+  ASSERT_NE(w->grad(), nullptr);
+  EXPECT_EQ(x->grad()->NumElements(), 0u);
+  EXPECT_EQ(w->grad()->NumElements(), 0u);
+  test::ExpectTensorFloatEqual(b->grad(), 2.f);
 }
 
 INFINI_TRAIN_REGISTER_TEST(AutogradLinearBackwardTest);

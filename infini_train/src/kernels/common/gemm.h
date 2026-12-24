@@ -34,6 +34,28 @@ inline int MatrixBatchCount(const Dims &shape, size_t tail) {
   return static_cast<int>(count);
 }
 
+struct MatrixLayout {
+  int leading_dim = 0;
+  bool column_major = false;
+};
+
+// Linear and BMM share the same matrix legality test. An unused singleton
+// stride does not describe a physical step and must not constrain the layout.
+inline MatrixLayout MatrixAxes(int64_t rows, int64_t cols, int64_t row_step,
+                               int64_t col_step) {
+  constexpr auto limit = std::numeric_limits<int>::max();
+  if (rows > limit || cols > limit) return {};
+  const int64_t width = std::max<int64_t>(1, cols);
+  const int64_t height = std::max<int64_t>(1, rows);
+  if (rows <= 1) row_step = width;
+  if (cols <= 1) col_step = height;
+  if ((cols <= 1 || col_step == 1) && row_step >= width && row_step <= limit)
+    return {static_cast<int>(row_step), false};
+  if ((rows <= 1 || row_step == 1) && col_step >= height && col_step <= limit)
+    return {static_cast<int>(col_step), true};
+  return {};
+}
+
 // Return the element step of the flattened prefix, or -1 for irregular rows.
 // Only check strides that are observable, avoiding unused end-stride overflow.
 template <typename TensorType>
@@ -50,6 +72,34 @@ inline int64_t FlatStride(const TensorType &tensor, size_t end) {
     inner *= shape[i];
   }
   return stride;
+}
+
+template <typename TensorType>
+inline MatrixLayout GetMatrixLayout(const TensorType &t) {
+  const auto &shape = t.Dims();
+  const auto &steps = t.Strides();
+  const auto n = shape.size();
+  if (n < 2) return {};
+  return MatrixAxes(shape[n - 2], shape.back(), steps[n - 2], steps.back());
+}
+
+template <typename TensorType>
+inline MatrixLayout GetLinearLayout(const TensorType &t) {
+  const auto &shape = t.Dims();
+  if (shape.size() < 2) return {};
+  if (!t.NumElements()) return {1, false};
+  if (t.IsContiguous() && shape.back() <= std::numeric_limits<int>::max())
+    return {static_cast<int>(shape.back()), false};
+  const auto rows = static_cast<int64_t>(t.NumElements() / shape.back());
+  const auto step = FlatStride(t, shape.size() - 1);
+  return MatrixAxes(rows, shape.back(), step, t.Strides().back());
+}
+
+inline GemmTranspose ResolveTranspose(const MatrixLayout &layout,
+                                      GemmTranspose op) {
+  const bool transpose = op == GemmTranspose::kTranspose;
+  return transpose != layout.column_major ? GemmTranspose::kTranspose
+                                          : GemmTranspose::kNoTranspose;
 }
 
 /**

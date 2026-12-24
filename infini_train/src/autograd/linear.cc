@@ -4,9 +4,12 @@
 
 #include "glog/logging.h"
 
+#include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
+
+#include "infini_train/src/kernels/common/gemm.h"
 
 namespace infini_train::autograd {
 namespace linear {
@@ -45,6 +48,15 @@ std::shared_ptr<Tensor> BackwardBias(const std::shared_ptr<Tensor> &grad_output,
       out_features);
 }
 }  // namespace linear
+
+bool Linear::SupportsStridedArgument(size_t index, const Tensor &input) const {
+  if (index > 1 || !input.GetDevice().IsCUDA()) return false;
+  return kernels::GetLinearLayout(input).leading_dim > 0;
+}
+
+bool Linear::SupportsStridedGradOutput(const Tensor &grad) const {
+  return SupportsStridedArgument(0, grad);
+}
 
 std::vector<std::shared_ptr<Tensor>> Linear::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
@@ -97,13 +109,21 @@ std::vector<std::shared_ptr<Tensor>> Linear::Backward(
   std::shared_ptr<Tensor> grad_weight = nullptr;
   std::shared_ptr<Tensor> grad_bias = nullptr;
 
+  auto gemm_grad = grad_output;
+  if (need_grad_input && need_grad_weight &&
+      grad_output->GetDevice().IsCUDA() && input->Dtype() == weight->Dtype() &&
+      grad_output->Dtype() != weight->Dtype()) {
+    // dX and dW consume the same compute-dtype buffer. db still reduces the
+    // original gradient.
+    gemm_grad = std::make_shared<Tensor>(grad_output->ToData(weight->Dtype()));
+  }
   if (need_grad_input) {
     grad_input =
-        linear::BackwardInput(weight, grad_output, /*transpose=*/true,
+        linear::BackwardInput(weight, gemm_grad, /*transpose=*/true,
                               in_features_, out_features_, input_dims_);
   }
   if (need_grad_weight) {
-    grad_weight = linear::BackwardWeight(input, grad_output, /*transpose=*/true,
+    grad_weight = linear::BackwardWeight(input, gemm_grad, /*transpose=*/true,
                                          in_features_, out_features_);
   }
   if (need_grad_bias) {

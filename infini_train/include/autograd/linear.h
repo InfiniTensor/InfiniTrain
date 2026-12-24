@@ -1,5 +1,7 @@
 #pragma once
 
+#include <stddef.h>
+
 #include <cstdint>
 #include <memory>
 #include <vector>
@@ -39,6 +41,9 @@ class Linear : public Function {
   static constexpr char kType[] = "LinearFunction";
 
   Linear() : Function(kType) {}
+  bool SupportsStridedGradOutput(const Tensor &grad) const override;
+  bool SupportsStridedArgument(size_t index,
+                               const Tensor &input) const override;
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
