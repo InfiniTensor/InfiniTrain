@@ -134,8 +134,9 @@ TEST_P(AutogradLinearBackwardTest, TransposedPaddedInputWeightAndGradient) {
       std::make_shared<autograd::Linear>()->Apply({row, w})[0], {-2, 29});
 }
 
-TEST_P(AutogradLinearBackwardTest, LeafGradientAccumulationAndHooks) {
+TEST_P(AutogradLinearBackwardTest, CachedWeightVersionsAndAccumulation) {
   if (!GetDevice().IsCUDA()) GTEST_SKIP();
+  autograd::LinearWeightCacheGuard cache(true);
   auto x = std::make_shared<Tensor>(std::vector<int64_t>{2, 8},
                                     DataType::kFLOAT32, GetDevice(), true);
   auto w = std::make_shared<Tensor>(std::vector<int64_t>{8, 8},

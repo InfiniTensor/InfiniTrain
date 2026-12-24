@@ -29,6 +29,73 @@
 
 namespace infini_train::autograd {
 namespace {
+struct WeightEntry {
+  std::shared_ptr<std::atomic<uint64_t>> counter;
+  std::shared_ptr<Tensor> converted;
+  uint64_t version;
+  uint64_t converted_version;
+};
+thread_local std::optional<std::unordered_map<const Tensor *, WeightEntry>>
+    weight_cache;
+
+bool UseCachedWeight(std::shared_ptr<Tensor> &t) {
+  if (!t || !tls_autocast_context.enabled ||
+      tls_autocast_context.autocast_dtype != DataType::kBFLOAT16 ||
+      !t->GetDevice().IsCUDA() || t->Dtype() != DataType::kFLOAT32 ||
+      !t->requires_grad() || !t->is_leaf() || t->Dims().size() != 2 ||
+      !t->IsContiguous() || !t->OwnsStorage() || t->StorageOffset() != 0)
+    return false;
+  auto &entry = (*weight_cache)[t.get()];
+  const auto version = t->MutationCounter()->load(std::memory_order_relaxed);
+  if (!entry.converted || entry.counter != t->MutationCounter() ||
+      entry.version != version ||
+      entry.converted->MutationCounter()->load(std::memory_order_relaxed) !=
+          entry.converted_version ||
+      entry.converted->Dims() != t->Dims() ||
+      entry.converted->GetDevice() != t->GetDevice()) {
+    auto cast = std::make_shared<Tensor>(t->ToData(DataType::kBFLOAT16));
+    entry = {t->MutationCounter(), cast, version,
+             cast->MutationCounter()->load(std::memory_order_relaxed)};
+  }
+  t = entry.converted;
+  return true;
+}
+}  // namespace
+
+LinearWeightCacheGuard::LinearWeightCacheGuard(bool enable) : enabled_(enable) {
+  if (enabled_) {
+    CHECK(!weight_cache.has_value());
+    weight_cache.emplace();
+  }
+}
+
+std::shared_ptr<Tensor> LinearWeightCacheGuard::PrepareAdamCast(
+    const Tensor &weight) {
+  if (!weight_cache) return nullptr;
+  auto it = weight_cache->find(&weight);
+  if (it == weight_cache->end()) return nullptr;
+  auto &entry = it->second;
+  auto &cast = entry.converted;
+  // A saved tensor, view or observer of the previous forward must not see
+  // a later update. Leave its version intact and recast on the next use.
+  if (entry.counter != weight.MutationCounter() || cast.use_count() != 1 ||
+      !cast->OwnsStorage() || cast->MutationCounter().use_count() != 1 ||
+      cast->Dims() != weight.Dims() ||
+      cast->GetDevice() != weight.GetDevice() ||
+      weight.Dtype() != DataType::kFLOAT32 || !weight.IsContiguous())
+    return nullptr;
+  cast->MarkModified();
+  entry.converted_version =
+      cast->MutationCounter()->load(std::memory_order_relaxed);
+  entry.version = entry.counter->load(std::memory_order_relaxed);
+  return cast;
+}
+
+LinearWeightCacheGuard::~LinearWeightCacheGuard() {
+  if (enabled_) weight_cache.reset();
+}
+
+namespace {
 thread_local std::string_view active_layout_region;
 }  // namespace
 LayoutRegion::LayoutRegion(std::string_view name)
@@ -332,6 +399,9 @@ std::vector<std::shared_ptr<Tensor>> Function::Apply(
   auto compute_inputs = input_tensors;
   for (size_t index = 0; index < compute_inputs.size(); ++index) {
     auto &t = compute_inputs[index];
+    if (weight_cache && index == 1 && type_ == "LinearFunction" &&
+        tls_saved_tensor_hooks.empty() && UseCachedWeight(t))
+      continue;
     tls_autocast_context.Autocast(type_, t);
     if (!t || t->IsContiguous()) continue;
     if (SupportsStridedArgument(index, *t)) {

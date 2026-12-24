@@ -36,6 +36,21 @@ class LayoutRegion {
   std::string_view previous_;
 };
 
+// Scoped to a single-stream training loop. FP32 parameters remain
+// authoritative. Writers must mark mutations. Adam may refresh a private BF16
+// copy in its epilogue.
+class LinearWeightCacheGuard {
+ public:
+  explicit LinearWeightCacheGuard(bool enable);
+  ~LinearWeightCacheGuard();
+  static std::shared_ptr<Tensor> PrepareAdamCast(const Tensor &weight);
+  LinearWeightCacheGuard(const LinearWeightCacheGuard &) = delete;
+  LinearWeightCacheGuard &operator=(const LinearWeightCacheGuard &) = delete;
+
+ private:
+  bool enabled_;
+};
+
 class FunctionCtx {
  public:
   using SavedTensorPackHook =

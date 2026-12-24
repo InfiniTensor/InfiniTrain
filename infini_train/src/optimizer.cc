@@ -192,11 +192,12 @@ void Adam::Step() {
     auto target = param->Contiguous();
     auto dense_grad = grad->Contiguous();
     target->MarkModified();
+    auto cast = autograd::LinearWeightCacheGuard::PrepareAdamCast(*target);
     bool handled = false;
     if (moment_flags_ && device.IsCUDA() &&
         !moment_flags_->exposed.load(std::memory_order_relaxed)) {
       auto &flags = moment_flags_->tiles[i];
-      if (target->Dtype() != DataType::kFLOAT32) {
+      if (cast || target->Dtype() != DataType::kFLOAT32) {
         flags.reset();
       } else {
         flags = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
@@ -205,7 +206,11 @@ void Adam::Step() {
         handled = static_cast<bool>(flags);
       }
     }
-    if (!handled) {
+    if (cast) {
+      Dispatcher::Instance().Call<void>(
+          {device.type(), "AdamWithBFloat16Cast"}, dense_grad, target, m, v,
+          learning_rate_, beta1_, beta2_, eps_, t_, cast);
+    } else if (!handled) {
       kernel.Call<void>(dense_grad, target, m, v, learning_rate_, beta1_,
                         beta2_, eps_, t_);
     }
