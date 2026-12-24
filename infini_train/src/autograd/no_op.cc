@@ -12,6 +12,21 @@ std::vector<std::shared_ptr<Tensor>> NoOp::Forward(
   CHECK_EQ(input_tensors.size(), 1);
   const auto &input = input_tensors[0];
 
+  if (make_contiguous_ && !input->IsContiguous()) {
+    CHECK(output_dims_ == input->Dims());
+    std::shared_ptr<Tensor> output;
+    if (input->GetDevice().IsPrivateUse1()) {
+      output = input->PackPrivateUse1(nullptr);
+    } else {
+      output = std::make_shared<Tensor>(input->Dims(), input->Dtype(),
+                                        input->GetDevice());
+      output->CopyFrom(*input);
+    }
+    output->set_sequence_parallel(input->sequence_parallel());
+    output->set_is_expert_parallel(input->is_expert_parallel());
+    return {output};
+  }
+
   auto device = input->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
       {device, "NoOpForward"}, input, output_dims_)};
@@ -29,9 +44,11 @@ std::vector<std::shared_ptr<Tensor>> NoOp::Backward(
   CHECK_EQ(grad_outputs.size(), 1);
   const auto &grad_output = grad_outputs[0];
 
-  auto device = grad_output->GetDevice().type();
+  const auto dense_grad =
+      grad_output->IsContiguous() ? grad_output : grad_output->Contiguous();
+  auto device = dense_grad->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "NoOpBackward"}, input_dims_, grad_output)};
+      {device, "NoOpBackward"}, input_dims_, dense_grad)};
 }
 
 }  // namespace infini_train::autograd

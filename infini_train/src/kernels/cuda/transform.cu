@@ -212,6 +212,59 @@ std::shared_ptr<Tensor> TriuBackward(const std::shared_ptr<Tensor> &grad_output,
   return grad_input;
 }
 
+namespace {
+// Small, by-value kernel argument: no device allocation for shape metadata.
+struct CopyLayout {
+  int rank;
+  int64_t dims[Tensor::kMaxCudaTransposeRank];
+  int64_t src_strides[Tensor::kMaxCudaTransposeRank];
+  int64_t dst_strides[Tensor::kMaxCudaTransposeRank];
+};
+
+template <typename T>
+__global__ void CopyStridedKernel(const T *src, T *dst, int64_t count,
+                                  CopyLayout layout) {
+  for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       i < count; i += static_cast<int64_t>(blockDim.x) * gridDim.x) {
+    int64_t index = i, src_offset = 0, dst_offset = 0;
+    for (int dim = layout.rank - 1; dim >= 0; --dim) {
+      const int64_t coordinate = index % layout.dims[dim];
+      index /= layout.dims[dim];
+      src_offset += coordinate * layout.src_strides[dim];
+      dst_offset += coordinate * layout.dst_strides[dim];
+    }
+    dst[dst_offset] = src[src_offset];
+  }
+}
+}  // namespace
+
+void CopyStrided(const Tensor *src, Tensor *dst) {
+  const int64_t count = src->NumElements();
+  if (count == 0) {
+    return;
+  }
+  CopyLayout layout{};
+  CHECK_LE(src->Dims().size(), Tensor::kMaxCudaTransposeRank);
+  layout.rank = static_cast<int>(src->Dims().size());
+  std::copy(src->Dims().begin(), src->Dims().end(), layout.dims);
+  std::copy(src->Strides().begin(), src->Strides().end(), layout.src_strides);
+  std::copy(dst->Strides().begin(), dst->Strides().end(), layout.dst_strides);
+  const auto device = src->GetDevice();
+  auto *stream = dynamic_cast<core::cuda::CudaStream *>(
+      core::GetDeviceGuardImpl(device.type())->GetStream(device));
+  constexpr int threads = 256;
+  const int blocks = std::min<int64_t>((count - 1) / threads + 1, 65535);
+  core::cuda::DispatchCudaFunc<INFINI_ALL_NUMERIC_TYPES, INFINI_LOGICAL_TYPES>(
+      src->Dtype(),
+      [&]<typename T>() {
+        CopyStridedKernel<<<blocks, threads, 0, stream->cuda_stream()>>>(
+            static_cast<const T *>(src->RawDataPtr()),
+            static_cast<T *>(dst->RawDataPtr()), count, layout);
+      },
+      "CUDA CopyStrided");
+  CUDA_CHECK(cudaGetLastError());
+}
+
 template <typename T>
 __global__ void TransposeForwardKernel(const T *input, T *output,
                                        const int64_t *in_dims,
@@ -226,7 +279,7 @@ __global__ void TransposeForwardKernel(const T *input, T *output,
 
   int64_t remaining = idx;
   // TODO(zbl): assume ndim <= 8 here
-  int64_t coords[8];
+  int64_t coords[Tensor::kMaxCudaTransposeRank];
 
   // 1. decode coord from output index
   for (int i = 0; i < ndim; ++i) {
@@ -251,7 +304,7 @@ __global__ void TransposeForwardKernel(const T *input, T *output,
 std::shared_ptr<Tensor> TransposeForward(const std::shared_ptr<Tensor> &input,
                                          int64_t dim0, int64_t dim1) {
   // TODO(zbl): assume ndim <= 8 here
-  CHECK_LE(input->Dims().size(), 8);
+  CHECK_LE(input->Dims().size(), Tensor::kMaxCudaTransposeRank);
   dim0 = dim0 < 0 ? dim0 + input->Dims().size() : dim0;
   dim1 = dim1 < 0 ? dim1 + input->Dims().size() : dim1;
   CHECK(dim0 >= 0 && dim0 < input->Dims().size() && dim1 >= 0 &&
@@ -675,6 +728,7 @@ REGISTER_CUDA_TRANSFORM_KERNEL(TriuForward)
 REGISTER_CUDA_TRANSFORM_KERNEL(TriuBackward)
 REGISTER_CUDA_TRANSFORM_KERNEL(TransposeForward)
 REGISTER_CUDA_TRANSFORM_KERNEL(TransposeBackward)
+REGISTER_CUDA_TRANSFORM_KERNEL(CopyStrided)
 REGISTER_CUDA_TRANSFORM_KERNEL(MaskForward)
 REGISTER_CUDA_TRANSFORM_KERNEL(MaskBackward)
 REGISTER_CUDA_TRANSFORM_KERNEL(RepeatInterleaveForward)

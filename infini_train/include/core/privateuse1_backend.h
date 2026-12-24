@@ -21,6 +21,13 @@ struct PrivateUse1BackendRegistration {
 void RegisterPrivateUse1Backend(
     const PrivateUse1BackendRegistration &registration);
 
+// Opt in only when MatmulForward and MatmulBackwardInput both read a packed
+// last-two-axis transpose without materializing it.
+void RegisterPrivateUse1Backend(
+    const PrivateUse1BackendRegistration &registration,
+    bool supports_matmul_transpose_view);
+bool PrivateUse1SupportsMatmulTransposeView();
+
 bool HasPrivateUse1Backend();
 
 std::string GetPrivateUse1BackendName();

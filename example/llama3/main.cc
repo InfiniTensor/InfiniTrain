@@ -24,6 +24,7 @@
 #include "infini_train/include/nn/lora/lora_config.h"
 #include "infini_train/include/nn/modules/transformer/transformer_config.h"
 #include "infini_train/include/nn/parallel/ddp/distributed_data_parallel_config.h"
+#include "infini_train/include/stride_feedback.h"
 #include "infini_train/include/tensor.h"
 
 // Out-of-tree builds inject the selected provider's declaration without adding
@@ -783,6 +784,8 @@ void Train(const nn::parallel::Rank &rank) {
 }
 
 int main(int argc, char *argv[]) {
+  const char *feedback = std::getenv("INFINITRAIN_STRIDE_FEEDBACK");
+  StrideFeedback::SetEnabled(feedback && std::string(feedback) == "1");
   gflags::SetUsageMessage("Train a LLaMA 3 model with InfiniTrain.\nUsage: " +
                           std::string(argv[0]) +
                           " --input_bin=<training.bin> [options]\n"
@@ -848,6 +851,9 @@ int main(int argc, char *argv[]) {
     Train(rank);
   }
 
+  if (StrideFeedback::Enabled()) {
+    LOG(INFO) << StrideFeedback::Summary();
+  }
   gflags::ShutDownCommandLineFlags();
   google::ShutdownGoogleLogging();
 

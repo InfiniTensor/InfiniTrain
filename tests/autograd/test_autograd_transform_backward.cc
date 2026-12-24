@@ -31,6 +31,68 @@ TEST_P(AutogradTransformBackwardTest, TransposeBackward) {
   EXPECT_EQ(grad_inputs.size(), 1);
 }
 
+TEST_P(AutogradTransformBackwardTest, TransposeViewMulAccumulatesGradients) {
+  if (IsAccelerator()) {
+    GTEST_SKIP() << "TransposeView is supported on CPU";
+  }
+  const float input_values[]{0, 1, 2, 3, 4, 5};
+  const float weight_values[]{1, 2, 3, 4, 5, 6};
+  auto input =
+      std::make_shared<Tensor>(input_values, std::vector<int64_t>{2, 3},
+                               DataType::kFLOAT32, GetDevice())
+          ->RequiresGrad();
+  auto weights =
+      std::make_shared<Tensor>(weight_values, std::vector<int64_t>{3, 2},
+                               DataType::kFLOAT32, GetDevice())
+          ->RequiresGrad();
+
+  auto forward_backward = [&] {
+    auto view = input->TransposeView(0, 1);
+    EXPECT_EQ(view->RawDataPtr(), input->DataPtr());
+    auto product = view->Mul(weights);
+    test::ExpectTensorFloatEqual(product, {0, 6, 3, 16, 10, 30});
+    auto loss = product->Sum(1)->Sum(0);
+    test::ExpectTensorFloatEqual(loss, 65.0f);
+    loss->Backward();
+  };
+
+  forward_backward();
+  ASSERT_NE(input->grad(), nullptr);
+  EXPECT_TRUE(input->grad()->IsContiguous());
+  test::ExpectTensorFloatEqual(input->grad(), {1, 3, 5, 2, 4, 6});
+  test::ExpectTensorFloatEqual(weights->grad(), {0, 3, 1, 4, 2, 5});
+
+  forward_backward();
+  test::ExpectTensorFloatEqual(input->grad(), {2, 6, 10, 4, 8, 12});
+  test::ExpectTensorFloatEqual(weights->grad(), {0, 6, 2, 8, 4, 10});
+}
+
+TEST_P(AutogradTransformBackwardTest, MulBroadcastsTransposeView) {
+  if (IsAccelerator()) {
+    GTEST_SKIP() << "TransposeView is supported on CPU";
+  }
+  const float input_values[]{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+  const float weight_values[]{1, 2, 3, 4, 5, 6};
+  auto input =
+      std::make_shared<Tensor>(input_values, std::vector<int64_t>{2, 3, 2},
+                               DataType::kFLOAT32, GetDevice())
+          ->RequiresGrad();
+  auto weights =
+      std::make_shared<Tensor>(weight_values, std::vector<int64_t>{2, 3},
+                               DataType::kFLOAT32, GetDevice())
+          ->RequiresGrad();
+
+  auto product = input->Mul(weights->TransposeView(0, 1));
+  test::ExpectTensorFloatEqual(product,
+                               {1, 8, 6, 20, 15, 36, 7, 32, 18, 50, 33, 72});
+  auto loss = product->Sum(2)->Sum(1)->Sum(0);
+  test::ExpectTensorFloatEqual(loss, 298.0f);
+  loss->Backward();
+  test::ExpectTensorFloatEqual(input->grad(),
+                               {1, 4, 2, 5, 3, 6, 1, 4, 2, 5, 3, 6});
+  test::ExpectTensorFloatEqual(weights->grad(), {8, 12, 16, 10, 14, 18});
+}
+
 TEST_P(AutogradTransformBackwardTest, SplitBackwardValues) {
   auto input = std::make_shared<Tensor>(std::vector<int64_t>{2, 5},
                                         DataType::kFLOAT32, GetDevice(), true);

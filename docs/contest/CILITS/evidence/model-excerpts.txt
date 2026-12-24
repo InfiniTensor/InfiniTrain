@@ -1,0 +1,179 @@
+b16 / A     RUN_ID 20261221_074215
+llama3_b16.log
+timing
+E20261221 07:42:26.271747 140626856665088 main.cc:729] step    1/10 | train loss 4.890557 | lr 1.00e-05 | (181.26 ms | 5649 tok/s | peak used: 23583 MB | peak reserved: 24416 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:42:26.373345 140626856665088 main.cc:729] step    2/10 | train loss 4.648771 | lr 1.00e-05 | (101.55 ms | 10084 tok/s | peak used: 23583 MB | peak reserved: 24704 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:42:26.475051 140626856665088 main.cc:729] step    3/10 | train loss 4.127185 | lr 1.00e-05 | (101.67 ms | 10072 tok/s | peak used: 23583 MB | peak reserved: 24736 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:42:26.577158 140626856665088 main.cc:729] step    4/10 | train loss 3.993696 | lr 1.00e-05 | (102.09 ms | 10031 tok/s | peak used: 23583 MB | peak reserved: 24736 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:42:26.678822 140626856665088 main.cc:729] step    5/10 | train loss 3.805515 | lr 1.00e-05 | (101.64 ms | 10074 tok/s | peak used: 23583 MB | peak reserved: 24736 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:42:26.780477 140626856665088 main.cc:729] step    6/10 | train loss 4.195393 | lr 1.00e-05 | (101.63 ms | 10075 tok/s | peak used: 23583 MB | peak reserved: 24736 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:42:26.882141 140626856665088 main.cc:729] step    7/10 | train loss 3.809377 | lr 1.00e-05 | (101.64 ms | 10075 tok/s | peak used: 23583 MB | peak reserved: 24736 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:42:26.983834 140626856665088 main.cc:729] step    8/10 | train loss 3.593263 | lr 1.00e-05 | (101.67 ms | 10072 tok/s | peak used: 23583 MB | peak reserved: 24736 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:42:27.085528 140626856665088 main.cc:729] step    9/10 | train loss 3.696244 | lr 1.00e-05 | (101.67 ms | 10071 tok/s | peak used: 23583 MB | peak reserved: 24736 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:42:27.187408 140626856665088 main.cc:729] step   10/10 | train loss 3.744765 | lr 1.00e-05 | (101.86 ms | 10053 tok/s | peak used: 23583 MB | peak reserved: 24736 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+[EXIT_CODE] 0
+profile
+E20261221 07:42:47.029463 139994888474624 main.cc:729] step    1/10 | train loss 4.890557 | lr 1.00e-05 | (317.76 ms | 3223 tok/s | peak used: 23583 MB | peak reserved: 23840 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:42:47.270267 139994888474624 main.cc:729] step    2/10 | train loss 4.648554 | lr 1.00e-05 | (240.74 ms | 4254 tok/s | peak used: 23583 MB | peak reserved: 23840 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:42:47.519911 139994888474624 main.cc:729] step    3/10 | train loss 4.128261 | lr 1.00e-05 | (249.60 ms | 4103 tok/s | peak used: 23583 MB | peak reserved: 23840 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:42:47.759773 139994888474624 main.cc:729] step    4/10 | train loss 3.991887 | lr 1.00e-05 | (239.83 ms | 4270 tok/s | peak used: 23583 MB | peak reserved: 23840 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:42:47.999866 139994888474624 main.cc:729] step    5/10 | train loss 3.804302 | lr 1.00e-05 | (240.06 ms | 4266 tok/s | peak used: 23583 MB | peak reserved: 23840 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:42:48.239890 139994888474624 main.cc:729] step    6/10 | train loss 4.195268 | lr 1.00e-05 | (239.99 ms | 4267 tok/s | peak used: 23583 MB | peak reserved: 23840 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:42:48.479416 139994888474624 main.cc:729] step    7/10 | train loss 3.811307 | lr 1.00e-05 | (239.49 ms | 4276 tok/s | peak used: 23583 MB | peak reserved: 23840 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:42:48.719512 139994888474624 main.cc:729] step    8/10 | train loss 3.594051 | lr 1.00e-05 | (240.06 ms | 4266 tok/s | peak used: 23583 MB | peak reserved: 23840 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:42:48.977731 139994888474624 main.cc:729] step    9/10 | train loss 3.694540 | lr 1.00e-05 | (258.19 ms | 3966 tok/s | peak used: 23583 MB | peak reserved: 23840 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:42:49.217754 139994888474624 main.cc:729] step   10/10 | train loss 3.743405 | lr 1.00e-05 | (239.99 ms | 4267 tok/s | peak used: 23583 MB | peak reserved: 23840 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+[EXIT_CODE] 0
+
+b16 / B     RUN_ID 20261221_074259
+llama3_b16.log
+timing
+E20261221 07:43:08.833649 140539839545344 main.cc:730] step    1/10 | train loss 4.890557 | lr 1.00e-05 | (179.27 ms | 5712 tok/s | peak used: 23430 MB | peak reserved: 24032 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:43:08.933500 140539839545344 main.cc:730] step    2/10 | train loss 4.648966 | lr 1.00e-05 | (99.80 ms | 10260 tok/s | peak used: 23430 MB | peak reserved: 24064 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:43:09.034044 140539839545344 main.cc:730] step    3/10 | train loss 4.129228 | lr 1.00e-05 | (100.51 ms | 10188 tok/s | peak used: 23430 MB | peak reserved: 24064 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:43:09.134149 140539839545344 main.cc:730] step    4/10 | train loss 3.992959 | lr 1.00e-05 | (100.09 ms | 10231 tok/s | peak used: 23430 MB | peak reserved: 24064 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:43:09.233977 140539839545344 main.cc:730] step    5/10 | train loss 3.806070 | lr 1.00e-05 | (99.81 ms | 10260 tok/s | peak used: 23430 MB | peak reserved: 24064 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:43:09.334014 140539839545344 main.cc:730] step    6/10 | train loss 4.192667 | lr 1.00e-05 | (100.02 ms | 10238 tok/s | peak used: 23430 MB | peak reserved: 24064 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:43:09.433902 140539839545344 main.cc:730] step    7/10 | train loss 3.810470 | lr 1.00e-05 | (99.87 ms | 10253 tok/s | peak used: 23430 MB | peak reserved: 24064 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:43:09.533756 140539839545344 main.cc:730] step    8/10 | train loss 3.593070 | lr 1.00e-05 | (99.84 ms | 10257 tok/s | peak used: 23430 MB | peak reserved: 24064 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:43:09.633836 140539839545344 main.cc:730] step    9/10 | train loss 3.695494 | lr 1.00e-05 | (100.06 ms | 10234 tok/s | peak used: 23430 MB | peak reserved: 24064 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:43:09.733738 140539839545344 main.cc:730] step   10/10 | train loss 3.744139 | lr 1.00e-05 | (99.88 ms | 10252 tok/s | peak used: 23430 MB | peak reserved: 24064 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+[EXIT_CODE] 0
+profile
+E20261221 07:43:29.492908 140004759289856 main.cc:730] step    1/10 | train loss 4.890557 | lr 1.00e-05 | (314.15 ms | 3260 tok/s | peak used: 23430 MB | peak reserved: 23584 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:43:29.729488 140004759289856 main.cc:730] step    2/10 | train loss 4.648704 | lr 1.00e-05 | (236.52 ms | 4329 tok/s | peak used: 23430 MB | peak reserved: 23584 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:43:29.965695 140004759289856 main.cc:730] step    3/10 | train loss 4.127601 | lr 1.00e-05 | (236.16 ms | 4336 tok/s | peak used: 23430 MB | peak reserved: 23584 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:43:30.201068 140004759289856 main.cc:730] step    4/10 | train loss 3.994481 | lr 1.00e-05 | (235.34 ms | 4351 tok/s | peak used: 23430 MB | peak reserved: 23584 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:43:30.436725 140004759289856 main.cc:730] step    5/10 | train loss 3.805602 | lr 1.00e-05 | (235.63 ms | 4346 tok/s | peak used: 23430 MB | peak reserved: 23584 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:43:30.678696 140004759289856 main.cc:730] step    6/10 | train loss 4.195025 | lr 1.00e-05 | (241.95 ms | 4232 tok/s | peak used: 23430 MB | peak reserved: 23584 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:43:30.913945 140004759289856 main.cc:730] step    7/10 | train loss 3.808752 | lr 1.00e-05 | (235.22 ms | 4353 tok/s | peak used: 23430 MB | peak reserved: 23584 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:43:31.149048 140004759289856 main.cc:730] step    8/10 | train loss 3.593073 | lr 1.00e-05 | (235.07 ms | 4356 tok/s | peak used: 23430 MB | peak reserved: 23584 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:43:31.384850 140004759289856 main.cc:730] step    9/10 | train loss 3.695687 | lr 1.00e-05 | (235.77 ms | 4343 tok/s | peak used: 23430 MB | peak reserved: 23584 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:43:31.620597 140004759289856 main.cc:730] step   10/10 | train loss 3.742805 | lr 1.00e-05 | (235.72 ms | 4344 tok/s | peak used: 23430 MB | peak reserved: 23584 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+[EXIT_CODE] 0
+
+b80_block2 / A     RUN_ID 20261221_074215
+llama3_2_recompute_block2_bfloat16.log
+timing
+F20261221 07:42:37.115721 139809013231616 cuda_guard_impl.cc:289] CUDA Error: out of memory
+[EXIT_CODE] 134
+profile
+F20261221 07:42:58.988495 140355418443776 cuda_guard_impl.cc:289] CUDA Error: out of memory
+[EXIT_CODE] 134
+
+b80_block2 / B     RUN_ID 20261221_074259
+llama3_2_recompute_block2_bfloat16.log
+timing
+F20261221 07:43:19.590286 140499563220992 cuda_guard_impl.cc:289] CUDA Error: out of memory
+[EXIT_CODE] 134
+profile
+F20261221 07:43:41.484805 140284480229376 cuda_guard_impl.cc:289] CUDA Error: out of memory
+[EXIT_CODE] 134
+
+b40_block2 / A     RUN_ID 20261221_074417
+llama3_b40_block2.log
+timing
+E20261221 07:44:26.465918 140418843926528 main.cc:729] step    1/10 | train loss 4.823744 | lr 1.00e-05 | (267.52 ms | 9570 tok/s | peak used: 27235 MB | peak reserved: 27360 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:44:26.657728 140418843926528 main.cc:729] step    2/10 | train loss 4.385457 | lr 1.00e-05 | (191.76 ms | 13350 tok/s | peak used: 27235 MB | peak reserved: 28064 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:44:26.848757 140418843926528 main.cc:729] step    3/10 | train loss 4.092208 | lr 1.00e-05 | (190.98 ms | 13405 tok/s | peak used: 27235 MB | peak reserved: 28064 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:44:27.040043 140418843926528 main.cc:729] step    4/10 | train loss 3.948396 | lr 1.00e-05 | (191.26 ms | 13385 tok/s | peak used: 27235 MB | peak reserved: 28064 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:44:27.230817 140418843926528 main.cc:729] step    5/10 | train loss 3.755397 | lr 1.00e-05 | (190.75 ms | 13421 tok/s | peak used: 27235 MB | peak reserved: 28064 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:44:27.421929 140418843926528 main.cc:729] step    6/10 | train loss 3.413424 | lr 1.00e-05 | (191.09 ms | 13397 tok/s | peak used: 27235 MB | peak reserved: 28064 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:44:27.612762 140418843926528 main.cc:729] step    7/10 | train loss 3.619467 | lr 1.00e-05 | (190.81 ms | 13416 tok/s | peak used: 27235 MB | peak reserved: 28064 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:44:27.803855 140418843926528 main.cc:729] step    8/10 | train loss 3.656035 | lr 1.00e-05 | (191.07 ms | 13398 tok/s | peak used: 27235 MB | peak reserved: 28064 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:44:27.994721 140418843926528 main.cc:729] step    9/10 | train loss 3.471077 | lr 1.00e-05 | (190.84 ms | 13414 tok/s | peak used: 27235 MB | peak reserved: 28064 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:44:28.185785 140418843926528 main.cc:729] step   10/10 | train loss 3.510094 | lr 1.00e-05 | (191.04 ms | 13400 tok/s | peak used: 27235 MB | peak reserved: 28064 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+[EXIT_CODE] 0
+profile
+E20261221 07:44:51.906866 139939755773952 main.cc:729] step    1/10 | train loss 4.823744 | lr 1.00e-05 | (505.74 ms | 5062 tok/s | peak used: 27235 MB | peak reserved: 27328 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:44:52.361770 139939755773952 main.cc:729] step    2/10 | train loss 4.384563 | lr 1.00e-05 | (454.83 ms | 5628 tok/s | peak used: 27235 MB | peak reserved: 27328 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:44:52.784324 139939755773952 main.cc:729] step    3/10 | train loss 4.092782 | lr 1.00e-05 | (422.53 ms | 6059 tok/s | peak used: 27235 MB | peak reserved: 27328 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:44:53.219798 139939755773952 main.cc:729] step    4/10 | train loss 3.949247 | lr 1.00e-05 | (435.45 ms | 5879 tok/s | peak used: 27235 MB | peak reserved: 27360 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:44:53.646971 139939755773952 main.cc:729] step    5/10 | train loss 3.756153 | lr 1.00e-05 | (427.14 ms | 5993 tok/s | peak used: 27235 MB | peak reserved: 27360 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:44:54.074281 139939755773952 main.cc:729] step    6/10 | train loss 3.412717 | lr 1.00e-05 | (427.28 ms | 5991 tok/s | peak used: 27235 MB | peak reserved: 27360 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:44:54.611478 139939755773952 main.cc:729] step    7/10 | train loss 3.616773 | lr 1.00e-05 | (537.16 ms | 4766 tok/s | peak used: 27235 MB | peak reserved: 27360 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:44:55.047935 139939755773952 main.cc:729] step    8/10 | train loss 3.652915 | lr 1.00e-05 | (436.42 ms | 5866 tok/s | peak used: 27235 MB | peak reserved: 27360 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:44:55.540409 139939755773952 main.cc:729] step    9/10 | train loss 3.469670 | lr 1.00e-05 | (492.45 ms | 5199 tok/s | peak used: 27235 MB | peak reserved: 27360 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:44:55.975576 139939755773952 main.cc:729] step   10/10 | train loss 3.511441 | lr 1.00e-05 | (435.13 ms | 5883 tok/s | peak used: 27235 MB | peak reserved: 27328 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+[EXIT_CODE] 0
+
+b40_block2 / B     RUN_ID 20261221_074515
+llama3_b40_block2.log
+timing
+E20261221 07:45:24.753709 140180804829184 main.cc:730] step    1/10 | train loss 4.823744 | lr 1.00e-05 | (262.97 ms | 9735 tok/s | peak used: 27025 MB | peak reserved: 27168 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:45:24.940917 140180804829184 main.cc:730] step    2/10 | train loss 4.385538 | lr 1.00e-05 | (187.16 ms | 13678 tok/s | peak used: 27025 MB | peak reserved: 27840 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:45:25.127565 140180804829184 main.cc:730] step    3/10 | train loss 4.092570 | lr 1.00e-05 | (186.63 ms | 13717 tok/s | peak used: 27025 MB | peak reserved: 27840 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:45:25.313695 140180804829184 main.cc:730] step    4/10 | train loss 3.949176 | lr 1.00e-05 | (186.11 ms | 13755 tok/s | peak used: 27025 MB | peak reserved: 27840 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:45:25.500231 140180804829184 main.cc:730] step    5/10 | train loss 3.758288 | lr 1.00e-05 | (186.52 ms | 13725 tok/s | peak used: 27025 MB | peak reserved: 27840 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:45:25.686459 140180804829184 main.cc:730] step    6/10 | train loss 3.411002 | lr 1.00e-05 | (186.21 ms | 13748 tok/s | peak used: 27025 MB | peak reserved: 27840 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:45:25.872708 140180804829184 main.cc:730] step    7/10 | train loss 3.617168 | lr 1.00e-05 | (186.23 ms | 13746 tok/s | peak used: 27025 MB | peak reserved: 27840 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:45:26.059496 140180804829184 main.cc:730] step    8/10 | train loss 3.658798 | lr 1.00e-05 | (186.77 ms | 13707 tok/s | peak used: 27025 MB | peak reserved: 27840 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:45:26.245973 140180804829184 main.cc:730] step    9/10 | train loss 3.469710 | lr 1.00e-05 | (186.46 ms | 13730 tok/s | peak used: 27025 MB | peak reserved: 27840 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:45:26.432554 140180804829184 main.cc:730] step   10/10 | train loss 3.509563 | lr 1.00e-05 | (186.56 ms | 13722 tok/s | peak used: 27025 MB | peak reserved: 27840 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+[EXIT_CODE] 0
+profile
+E20261221 07:45:50.852241 140643824267264 main.cc:730] step    1/10 | train loss 4.823744 | lr 1.00e-05 | (554.74 ms | 4615 tok/s | peak used: 27025 MB | peak reserved: 27104 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:45:51.252888 140643824267264 main.cc:730] step    2/10 | train loss 4.385225 | lr 1.00e-05 | (400.59 ms | 6391 tok/s | peak used: 27025 MB | peak reserved: 27104 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:45:51.658926 140643824267264 main.cc:730] step    3/10 | train loss 4.092316 | lr 1.00e-05 | (406.01 ms | 6305 tok/s | peak used: 27025 MB | peak reserved: 27168 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:45:52.125859 140643824267264 main.cc:730] step    4/10 | train loss 3.949342 | lr 1.00e-05 | (466.90 ms | 5483 tok/s | peak used: 27025 MB | peak reserved: 27168 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:45:52.525255 140643824267264 main.cc:730] step    5/10 | train loss 3.758055 | lr 1.00e-05 | (399.36 ms | 6410 tok/s | peak used: 27025 MB | peak reserved: 27168 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:45:52.932676 140643824267264 main.cc:730] step    6/10 | train loss 3.410241 | lr 1.00e-05 | (407.39 ms | 6284 tok/s | peak used: 27025 MB | peak reserved: 27168 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:45:53.337589 140643824267264 main.cc:730] step    7/10 | train loss 3.615713 | lr 1.00e-05 | (404.89 ms | 6323 tok/s | peak used: 27025 MB | peak reserved: 27168 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:45:53.862402 140643824267264 main.cc:730] step    8/10 | train loss 3.658048 | lr 1.00e-05 | (524.78 ms | 4878 tok/s | peak used: 27025 MB | peak reserved: 27168 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:45:54.266729 140643824267264 main.cc:730] step    9/10 | train loss 3.470118 | lr 1.00e-05 | (404.30 ms | 6332 tok/s | peak used: 27025 MB | peak reserved: 27104 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:45:54.680321 140643824267264 main.cc:730] step   10/10 | train loss 3.509968 | lr 1.00e-05 | (413.56 ms | 6190 tok/s | peak used: 27025 MB | peak reserved: 27104 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+[EXIT_CODE] 0
+
+b80_uniform2 / A     RUN_ID 20261221_074417
+llama3_b80_uniform2.log
+timing
+E20261221 07:44:38.233817 139733131780096 main.cc:729] step    1/10 | train loss 4.726999 | lr 1.00e-05 | (559.76 ms | 9147 tok/s | peak used: 26607 MB | peak reserved: 28032 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:44:38.658713 139733131780096 main.cc:729] step    2/10 | train loss 4.375715 | lr 1.00e-05 | (424.84 ms | 12052 tok/s | peak used: 26607 MB | peak reserved: 28032 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:44:39.083218 139733131780096 main.cc:729] step    3/10 | train loss 3.782579 | lr 1.00e-05 | (424.48 ms | 12062 tok/s | peak used: 26607 MB | peak reserved: 28032 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:44:39.507912 139733131780096 main.cc:729] step    4/10 | train loss 3.849204 | lr 1.00e-05 | (424.67 ms | 12056 tok/s | peak used: 26607 MB | peak reserved: 28032 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:44:39.933252 139733131780096 main.cc:729] step    5/10 | train loss 3.562039 | lr 1.00e-05 | (425.32 ms | 12038 tok/s | peak used: 26607 MB | peak reserved: 28032 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:44:40.358180 139733131780096 main.cc:729] step    6/10 | train loss 3.511833 | lr 1.00e-05 | (424.91 ms | 12050 tok/s | peak used: 26607 MB | peak reserved: 28032 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:44:40.783265 139733131780096 main.cc:729] step    7/10 | train loss 3.464000 | lr 1.00e-05 | (425.06 ms | 12045 tok/s | peak used: 26607 MB | peak reserved: 28032 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:44:41.208407 139733131780096 main.cc:729] step    8/10 | train loss 3.592390 | lr 1.00e-05 | (425.12 ms | 12044 tok/s | peak used: 26607 MB | peak reserved: 28032 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:44:41.633533 139733131780096 main.cc:729] step    9/10 | train loss 3.606458 | lr 1.00e-05 | (425.10 ms | 12044 tok/s | peak used: 26607 MB | peak reserved: 28032 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:44:42.058711 139733131780096 main.cc:729] step   10/10 | train loss 3.408828 | lr 1.00e-05 | (425.16 ms | 12043 tok/s | peak used: 26607 MB | peak reserved: 28032 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+[EXIT_CODE] 0
+profile
+E20261221 07:45:06.213891 139965629452288 main.cc:729] step    1/10 | train loss 4.726999 | lr 1.00e-05 | (1026.30 ms | 4989 tok/s | peak used: 26607 MB | peak reserved: 26912 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:45:07.167407 139965629452288 main.cc:729] step    2/10 | train loss 4.376424 | lr 1.00e-05 | (953.45 ms | 5370 tok/s | peak used: 26607 MB | peak reserved: 26944 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:45:08.137604 139965629452288 main.cc:729] step    3/10 | train loss 3.781272 | lr 1.00e-05 | (970.17 ms | 5277 tok/s | peak used: 26607 MB | peak reserved: 26944 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:45:09.097223 139965629452288 main.cc:729] step    4/10 | train loss 3.849554 | lr 1.00e-05 | (959.58 ms | 5336 tok/s | peak used: 26607 MB | peak reserved: 26976 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:45:10.064928 139965629452288 main.cc:729] step    5/10 | train loss 3.562967 | lr 1.00e-05 | (967.68 ms | 5291 tok/s | peak used: 26607 MB | peak reserved: 26912 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:45:11.098970 139965629452288 main.cc:729] step    6/10 | train loss 3.511290 | lr 1.00e-05 | (1034.00 ms | 4952 tok/s | peak used: 26607 MB | peak reserved: 26976 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:45:12.065262 139965629452288 main.cc:729] step    7/10 | train loss 3.465229 | lr 1.00e-05 | (966.26 ms | 5299 tok/s | peak used: 26607 MB | peak reserved: 26912 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:45:13.041893 139965629452288 main.cc:729] step    8/10 | train loss 3.591684 | lr 1.00e-05 | (976.59 ms | 5243 tok/s | peak used: 26607 MB | peak reserved: 26976 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:45:13.998978 139965629452288 main.cc:729] step    9/10 | train loss 3.606649 | lr 1.00e-05 | (957.06 ms | 5350 tok/s | peak used: 26607 MB | peak reserved: 26912 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:45:14.999527 139965629452288 main.cc:729] step   10/10 | train loss 3.410118 | lr 1.00e-05 | (1000.51 ms | 5117 tok/s | peak used: 26607 MB | peak reserved: 26976 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+[EXIT_CODE] 0
+
+b80_uniform2 / B     RUN_ID 20261221_074515
+llama3_b80_uniform2.log
+timing
+E20261221 07:45:36.171033 139823389126656 main.cc:730] step    1/10 | train loss 4.726999 | lr 1.00e-05 | (485.74 ms | 10541 tok/s | peak used: 25707 MB | peak reserved: 27136 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:45:36.583017 139823389126656 main.cc:730] step    2/10 | train loss 4.376837 | lr 1.00e-05 | (411.93 ms | 12429 tok/s | peak used: 25707 MB | peak reserved: 27136 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:45:36.994722 139823389126656 main.cc:730] step    3/10 | train loss 3.782357 | lr 1.00e-05 | (411.69 ms | 12437 tok/s | peak used: 25707 MB | peak reserved: 27136 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:45:37.407418 139823389126656 main.cc:730] step    4/10 | train loss 3.849104 | lr 1.00e-05 | (412.67 ms | 12407 tok/s | peak used: 25707 MB | peak reserved: 27136 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:45:37.820230 139823389126656 main.cc:730] step    5/10 | train loss 3.563115 | lr 1.00e-05 | (412.79 ms | 12403 tok/s | peak used: 25707 MB | peak reserved: 27136 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:45:38.232859 139823389126656 main.cc:730] step    6/10 | train loss 3.511748 | lr 1.00e-05 | (412.61 ms | 12409 tok/s | peak used: 25707 MB | peak reserved: 27136 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:45:38.645420 139823389126656 main.cc:730] step    7/10 | train loss 3.464354 | lr 1.00e-05 | (412.54 ms | 12411 tok/s | peak used: 25707 MB | peak reserved: 27136 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:45:39.058333 139823389126656 main.cc:730] step    8/10 | train loss 3.591572 | lr 1.00e-05 | (412.89 ms | 12400 tok/s | peak used: 25707 MB | peak reserved: 27136 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:45:39.470953 139823389126656 main.cc:730] step    9/10 | train loss 3.606469 | lr 1.00e-05 | (412.60 ms | 12409 tok/s | peak used: 25707 MB | peak reserved: 27136 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:45:39.883644 139823389126656 main.cc:730] step   10/10 | train loss 3.409728 | lr 1.00e-05 | (412.67 ms | 12407 tok/s | peak used: 25707 MB | peak reserved: 27136 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+[EXIT_CODE] 0
+profile
+E20261221 07:46:04.969487 139707223695360 main.cc:730] step    1/10 | train loss 4.726999 | lr 1.00e-05 | (951.08 ms | 5383 tok/s | peak used: 25707 MB | peak reserved: 26016 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:46:05.947024 139707223695360 main.cc:730] step    2/10 | train loss 4.376206 | lr 1.00e-05 | (977.48 ms | 5238 tok/s | peak used: 25707 MB | peak reserved: 25984 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:46:06.905887 139707223695360 main.cc:730] step    3/10 | train loss 3.782282 | lr 1.00e-05 | (958.83 ms | 5340 tok/s | peak used: 25707 MB | peak reserved: 26016 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:46:07.784249 139707223695360 main.cc:730] step    4/10 | train loss 3.848622 | lr 1.00e-05 | (878.33 ms | 5829 tok/s | peak used: 25707 MB | peak reserved: 26016 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:46:08.665664 139707223695360 main.cc:730] step    5/10 | train loss 3.563797 | lr 1.00e-05 | (881.38 ms | 5809 tok/s | peak used: 25707 MB | peak reserved: 26016 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:46:09.550711 139707223695360 main.cc:730] step    6/10 | train loss 3.512154 | lr 1.00e-05 | (885.02 ms | 5785 tok/s | peak used: 25707 MB | peak reserved: 26016 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:46:10.417328 139707223695360 main.cc:730] step    7/10 | train loss 3.465001 | lr 1.00e-05 | (866.58 ms | 5908 tok/s | peak used: 25707 MB | peak reserved: 25984 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:46:11.316018 139707223695360 main.cc:730] step    8/10 | train loss 3.591737 | lr 1.00e-05 | (898.66 ms | 5697 tok/s | peak used: 25707 MB | peak reserved: 26080 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:46:12.209403 139707223695360 main.cc:730] step    9/10 | train loss 3.606037 | lr 1.00e-05 | (893.35 ms | 5731 tok/s | peak used: 25707 MB | peak reserved: 26016 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261221 07:46:13.254571 139707223695360 main.cc:730] step   10/10 | train loss 3.409547 | lr 1.00e-05 | (1045.13 ms | 4899 tok/s | peak used: 25707 MB | peak reserved: 26048 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+[EXIT_CODE] 0

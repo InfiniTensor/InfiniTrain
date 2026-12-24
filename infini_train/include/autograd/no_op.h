@@ -17,8 +17,11 @@ class NoOp : public Function {
  public:
   static constexpr char kType[] = "NoOpFunction";
 
-  explicit NoOp(const std::vector<int64_t> &output_dims)
-      : Function(kType), output_dims_(output_dims) {}
+  explicit NoOp(const std::vector<int64_t> &output_dims,
+                bool make_contiguous = false)
+      : Function(kType),
+        output_dims_(output_dims),
+        make_contiguous_(make_contiguous) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
@@ -30,6 +33,7 @@ class NoOp : public Function {
 
  private:
   const std::vector<int64_t> output_dims_;
+  const bool make_contiguous_;
   std::vector<int64_t> input_dims_;
 };
 

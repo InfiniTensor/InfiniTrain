@@ -10,6 +10,15 @@
 #include "infini_train/include/tensor.h"
 
 namespace infini_train::autograd {
+namespace {
+std::shared_ptr<Tensor> DenseForProviderMul(const std::shared_ptr<Tensor> &t) {
+  if (!t->IsContiguous() && t->GetDevice().IsPrivateUse1()) {
+    return t->Contiguous();
+  }
+  return t;
+}
+}  // namespace
+
 std::vector<std::shared_ptr<Tensor>> Neg::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
@@ -554,20 +563,15 @@ std::vector<std::shared_ptr<Tensor>> Sub::Backward(
 std::vector<std::shared_ptr<Tensor>> Mul::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 2);
-  const auto &a = input_tensors[0];
-  const auto &b = input_tensors[1];
+  const auto a = DenseForProviderMul(input_tensors[0]);
+  const auto b = DenseForProviderMul(input_tensors[1]);
+  // MulBackward needs the values consumed by MulForward. Save the dense
+  // operands once while Apply still wires gradient edges to the input views.
+  ctx_.SaveForBackward({a, b});
 
   auto device = a->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
       {device, "MulForward"}, a, b)};
-}
-
-void Mul::SetupContext(
-    const std::vector<std::shared_ptr<Tensor>> &input_tensors,
-    const std::vector<std::shared_ptr<Tensor>> &) {
-  const auto &a = input_tensors[0];
-  const auto &b = input_tensors[1];
-  ctx_.SaveForBackward({a, b});
 }
 
 std::vector<std::shared_ptr<Tensor>> Mul::Backward(
@@ -577,7 +581,7 @@ std::vector<std::shared_ptr<Tensor>> Mul::Backward(
   const auto &a = saved_tensors[0];
   const auto &b = saved_tensors[1];
   CHECK_EQ(grad_outputs.size(), 1);
-  const auto &grad_output = grad_outputs[0];
+  const auto grad_output = DenseForProviderMul(grad_outputs[0]);
 
   auto device = grad_output->GetDevice().type();
   auto [grad_a, grad_b] =

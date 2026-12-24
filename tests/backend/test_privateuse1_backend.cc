@@ -1,9 +1,11 @@
 #include <stdint.h>
 
 #include <cstring>
+#include <initializer_list>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -18,6 +20,7 @@
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/scalar.h"
+#include "infini_train/include/stride_feedback.h"
 #include "infini_train/include/tensor.h"
 
 namespace infini_train::test {
@@ -178,14 +181,58 @@ void InitializeFakeBackend() {
     registration.name = "fake";
     registration.default_autocast_dtype = DataType::kBFLOAT16;
     core::RegisterPrivateUse1Backend(registration);
+    EXPECT_EQ(g_fake_runtime_initialize_count, 0);
   });
+}
+
+using TensorPtr = std::shared_ptr<Tensor>;
+int transpose_calls = 0;
+
+TensorPtr DenseTranspose(const TensorPtr &input, int64_t a, int64_t b) {
+  CHECK(input->IsContiguous());
+  ++transpose_calls;
+  return Dispatcher::Instance().Call<TensorPtr>(
+      {Device::DeviceType::kCPU, "TransposeForward"}, input, a, b);
+}
+
+TensorPtr DenseMul(const TensorPtr &a, const TensorPtr &b) {
+  CHECK(a->IsContiguous() && b->IsContiguous());
+  auto out = Dispatcher::Instance().Call<TensorPtr>(
+      {Device::DeviceType::kCPU, "MulForward"}, a, b);
+  return std::make_shared<Tensor>(out->To(a->GetDevice()));
+}
+
+std::pair<TensorPtr, TensorPtr> DenseMulBackward(const TensorPtr &dy,
+                                                 const TensorPtr &a,
+                                                 const TensorPtr &b) {
+  CHECK(dy->IsContiguous() && a->IsContiguous() && b->IsContiguous());
+  auto [da, db] = Dispatcher::Instance().Call<std::pair<TensorPtr, TensorPtr>>(
+      {Device::DeviceType::kCPU, "MulBackward"}, dy, a, b);
+  return {std::make_shared<Tensor>(da->To(a->GetDevice())),
+          std::make_shared<Tensor>(db->To(b->GetDevice()))};
+}
+
+REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, TransposeForward,
+                DenseTranspose)
+REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, TransposeBackward,
+                DenseTranspose)
+REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, MulForward, DenseMul)
+REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, MulBackward, DenseMulBackward)
+
+void ExpectDenseValues(const TensorPtr &tensor,
+                       const std::vector<float> &values) {
+  ASSERT_TRUE(tensor && tensor->GetDevice().IsPrivateUse1() &&
+              tensor->IsContiguous());
+  ASSERT_EQ(tensor->NumElements(), values.size());
+  auto data = static_cast<const float *>(tensor->DataPtr());
+  EXPECT_EQ(std::vector<float>(data, data + values.size()), values);
 }
 
 TEST(PrivateUse1BackendTest, RegistersRuntimeMetadataAndBasicKernels) {
   InitializeFakeBackend();
 
-  EXPECT_EQ(g_fake_runtime_initialize_count, 0);
   EXPECT_TRUE(core::HasPrivateUse1Backend());
+  EXPECT_FALSE(core::PrivateUse1SupportsMatmulTransposeView());
   EXPECT_EQ(core::GetPrivateUse1BackendName(), "fake");
   EXPECT_EQ(core::GetPrivateUse1BackendDefaultAutocastDtype(),
             DataType::kBFLOAT16);
@@ -221,6 +268,89 @@ TEST(PrivateUse1BackendTest, RegistersRuntimeMetadataAndBasicKernels) {
   auto view = tensor->View({3, 2});
   EXPECT_EQ(view->Dims(), (std::vector<int64_t>{3, 2}));
   EXPECT_EQ(view->DataPtr(), tensor->DataPtr());
+}
+
+TEST(PrivateUse1BackendTest, MatchesC500ProbeInputsInBothModes) {
+  InitializeFakeBackend();
+  Device device(Device::DeviceType::kPrivateUse1, 0);
+  const std::vector<int64_t> src{2, 3}, dst{3, 2};
+  const float x[]{0, 1, 2, 3, 4, 5}, w[]{1, 2, 3, 4, 5, 6};
+  for (bool use_view : {false, true}) {
+    SCOPED_TRACE(use_view);
+    auto a = std::make_shared<Tensor>(x, src, DataType::kFLOAT32, device)
+                 ->RequiresGrad();
+    auto b = std::make_shared<Tensor>(w, dst, DataType::kFLOAT32, device)
+                 ->RequiresGrad();
+    const int before = transpose_calls;
+    auto t = use_view ? a->TransposeView(0, 1) : a->Transpose(0, 1);
+    EXPECT_EQ(t->RawDataPtr() == a->RawDataPtr(), use_view);
+    EXPECT_EQ(transpose_calls - before, use_view ? 0 : 1);
+    auto product = t->Mul(b);
+    ExpectDenseValues(product, {0, 6, 3, 16, 10, 30});
+    EXPECT_EQ(transpose_calls - before, 1);
+    // d(sum(product))/d(product) is one at every position.
+    auto ones = std::make_shared<Tensor>(dst, DataType::kFLOAT32, device);
+    ones->Fill(Scalar(1.0F));
+    product->Backward(ones);
+    ExpectDenseValues(a->grad(), {1, 3, 5, 2, 4, 6});
+    ExpectDenseValues(b->grad(), {0, 3, 1, 4, 2, 5});
+    EXPECT_EQ(transpose_calls - before, 2);
+  }
+}
+
+TEST(PrivateUse1BackendTest, DenseOnlyMulPacksViewsAndPropagatesGradients) {
+  InitializeFakeBackend();
+  Device device(Device::DeviceType::kPrivateUse1, 0);
+  const std::vector<int64_t> dims{2, 3};
+  const float x[]{0, 1, 2, 3, 4, 5}, w[]{1, 3, 5, 2, 4, 6};
+  auto a = std::make_shared<Tensor>(x, dims, DataType::kFLOAT32, device)
+               ->RequiresGrad();
+  auto b = std::make_shared<Tensor>(w, dims, DataType::kFLOAT32, device)
+               ->RequiresGrad();
+  const int before = transpose_calls;
+  auto av = a->TransposeView(0, 1), bv = b->TransposeView(0, 1);
+  EXPECT_EQ(av->RawDataPtr(), a->RawDataPtr());
+  EXPECT_EQ(av->Strides(), (std::vector<int64_t>{1, 3}));
+  EXPECT_EQ(transpose_calls, before);
+  auto product = av->Mul(bv);
+  ExpectDenseValues(product, {0, 6, 3, 16, 10, 30});
+  EXPECT_EQ(transpose_calls, before + 2);
+  auto upstream = b->Detach()->TransposeView(0, 1);
+  product->Backward(upstream);
+  ExpectDenseValues(a->grad(), {1, 9, 25, 4, 16, 36});
+  ExpectDenseValues(b->grad(), {0, 3, 10, 6, 16, 30});
+  EXPECT_EQ(transpose_calls, before + 5);
+}
+
+TEST(PrivateUse1BackendTest, PermutedCopyPreservesOffsetAndSingletonAxis) {
+  InitializeFakeBackend();
+  Device device(Device::DeviceType::kPrivateUse1, 0);
+  const float x[]{-1, 0, 1, 2, 3, 4, 5, 6, 7, -2};
+  auto base = std::make_shared<Tensor>(x, std::vector<int64_t>{10},
+                                       DataType::kFLOAT32, device);
+  auto src = std::make_shared<Tensor>(*base, sizeof(float),
+                                      std::vector<int64_t>{2, 1, 2, 2});
+  auto view = src->TransposeView(0, 2)->TransposeView(2, 3);
+  EXPECT_EQ(src->RawDataPtr(), view->RawDataPtr());
+  const bool enabled = StrideFeedback::Enabled();
+  StrideFeedback::Reset();
+  StrideFeedback::SetEnabled(true);
+  auto packed = view->Contiguous();
+  EXPECT_EQ(packed->Dims(), src->Dims());
+  ExpectDenseValues(packed, {0, 4, 1, 5, 2, 6, 3, 7});
+  view->CopyFrom(src);
+  const auto report = StrideFeedback::Summary();
+  StrideFeedback::SetEnabled(enabled);
+  StrideFeedback::Reset();
+  EXPECT_NE(report.find("op=PackPrivateUse1 support=fallback count=1 "
+                        "reason=dense provider input"),
+            std::string::npos);
+  EXPECT_NE(
+      report.find(
+          "op=PackPrivateUse1 support=fallback count=1 reason=CopyFrom layout"),
+      std::string::npos);
+  ExpectDenseValues(src, {0, 2, 4, 6, 1, 3, 5, 7});
+  ExpectDenseValues(base, {-1, 0, 2, 4, 6, 1, 3, 5, 7, -2});
 }
 
 }  // namespace

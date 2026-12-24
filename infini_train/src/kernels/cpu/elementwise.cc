@@ -16,6 +16,8 @@
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
 
+#include "infini_train/src/core/runtime/cpu/cpu_dispatch.h"
+
 namespace infini_train::kernels::cpu {
 namespace {
 
@@ -42,14 +44,16 @@ std::shared_ptr<Tensor> UnaryBackward(
   return grad_input;
 }
 
-std::shared_ptr<Tensor> BinaryForward(
-    const std::shared_ptr<Tensor> &a, const std::shared_ptr<Tensor> &b,
-    std::function<float(float, float)> binary_fn) {
+template <DataType input_dtype = DataType::kFLOAT32, typename BinaryOp>
+std::shared_ptr<Tensor> BinaryForward(const std::shared_ptr<Tensor> &a,
+                                      const std::shared_ptr<Tensor> &b,
+                                      BinaryOp binary_fn) {
   // Currently a and b should have the same data type and only one-way
   // broadcasting from b to a is assumed by default
-  CHECK(a->Dtype() == b->Dtype() && a->NumElements() >= b->NumElements() &&
-        a->NumElements() % b->NumElements() == 0);
+  CHECK(a->Dtype() == input_dtype && b->Dtype() == input_dtype);
+  using Value = typename core::cpu::CpuTypeMap<input_dtype>::type;
   auto out_dims = a->Dims();
+  CHECK_GE(out_dims.size(), b->Dims().size());
   auto output = std::make_shared<Tensor>(out_dims, DataType::kFLOAT32);
   int64_t num_elements = output->NumElements();
 
@@ -60,10 +64,15 @@ std::shared_ptr<Tensor> BinaryForward(
   std::vector<int64_t> b_padded_dims = b->Dims();
   b_padded_dims.insert(b_padded_dims.begin(), ndim - b_padded_dims.size(), 1);
   b_strides.insert(b_strides.begin(), ndim - b_strides.size(), 0);
+  for (int dim = 0; dim < ndim; ++dim) {
+    CHECK(b_padded_dims[dim] == 1 || b_padded_dims[dim] == out_dims[dim]);
+  }
 
   float *out_ptr = static_cast<float *>(output->DataPtr());
-  const float *a_ptr = static_cast<float *>(a->DataPtr());
-  const float *b_ptr = static_cast<float *>(b->DataPtr());
+  const auto *a_ptr = static_cast<const Value *>(a->RawDataPtr());
+  const auto *b_ptr = static_cast<const Value *>(b->RawDataPtr());
+  const bool a_contiguous = a->IsContiguous();
+  const bool b_contiguous = b->IsContiguous();
 
   for (int64_t idx = 0; idx < num_elements; ++idx) {
     int64_t tmp = idx, b_offset = 0;
@@ -72,7 +81,10 @@ std::shared_ptr<Tensor> BinaryForward(
       tmp %= out_strides[i];
       b_offset += (b_padded_dims[i] == 1 ? 0 : index) * b_strides[i];
     }
-    out_ptr[idx] = binary_fn(a_ptr[idx], b_ptr[b_offset]);
+    const int64_t a_storage_index = a_contiguous ? idx : a->ElementOffset(idx);
+    const int64_t b_storage_index =
+        b_contiguous ? b_offset : b->ElementOffset(b_offset);
+    out_ptr[idx] = binary_fn(a_ptr[a_storage_index], b_ptr[b_storage_index]);
   }
 
   return output;
@@ -94,11 +106,14 @@ std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> BinaryBackward(
       b_dims.begin(), b_dims.end(), 1LL, std::multiplies<int64_t>());
 
   CHECK(a_num_elements == grad_output->NumElements());
+  CHECK(grad_output->Dtype() == DataType::kFLOAT32);
   if (a) {
     CHECK_EQ(a_num_elements, a->NumElements());
+    CHECK(a->Dtype() == DataType::kFLOAT32);
   }
   if (b) {
     CHECK_EQ(b_num_elements, b->NumElements());
+    CHECK(b->Dtype() == DataType::kFLOAT32);
   }
 
   auto grad_a = std::make_shared<Tensor>(a_dims, DataType::kFLOAT32);
@@ -113,6 +128,15 @@ std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> BinaryBackward(
   b_padded_dims.insert(b_padded_dims.begin(), ndim - b_dims.size(), 1);
   b_strides.insert(b_strides.begin(), ndim - b_strides.size(), 0);
 
+  const auto *a_ptr = a ? static_cast<const float *>(a->RawDataPtr()) : nullptr;
+  const auto *b_ptr = b ? static_cast<const float *>(b->RawDataPtr()) : nullptr;
+  const auto *grad_ptr = static_cast<const float *>(grad_output->RawDataPtr());
+  auto *grad_a_ptr = static_cast<float *>(grad_a->DataPtr());
+  auto *grad_b_ptr = static_cast<float *>(grad_b->DataPtr());
+  const bool a_contiguous = !a || a->IsContiguous();
+  const bool b_contiguous = !b || b->IsContiguous();
+  const bool grad_contiguous = grad_output->IsContiguous();
+
   for (int64_t idx = 0; idx < a_num_elements; ++idx) {
     int64_t tmp = idx, b_offset = 0;
     for (size_t i = 0; i < ndim; ++i) {
@@ -121,13 +145,17 @@ std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> BinaryBackward(
       b_offset += (b_padded_dims[i] == 1 ? 0 : index) * b_strides[i];
     }
 
-    const float x = a ? static_cast<const float *>(a->DataPtr())[idx] : 0.0f;
-    const float y =
-        b ? static_cast<const float *>(b->DataPtr())[b_offset] : 0.0f;
-    const float grad = static_cast<const float *>(grad_output->DataPtr())[idx];
+    const int64_t a_storage_index = a_contiguous ? idx : a->ElementOffset(idx);
+    const int64_t b_storage_index =
+        b_contiguous ? b_offset : b->ElementOffset(b_offset);
+    const int64_t grad_storage_index =
+        grad_contiguous ? idx : grad_output->ElementOffset(idx);
+    const float x = a_ptr ? a_ptr[a_storage_index] : 0.0f;
+    const float y = b_ptr ? b_ptr[b_storage_index] : 0.0f;
+    const float grad = grad_ptr[grad_storage_index];
 
-    static_cast<float *>(grad_a->DataPtr())[idx] = grad * fn_a(x, y);
-    static_cast<float *>(grad_b->DataPtr())[b_offset] += grad * fn_b(x, y);
+    grad_a_ptr[idx] = grad * fn_a(x, y);
+    grad_b_ptr[b_offset] += grad * fn_b(x, y);
   }
   return {grad_a, grad_b};
 }
@@ -236,8 +264,10 @@ std::shared_ptr<Tensor> LogBackward(const std::shared_ptr<Tensor> &grad_output,
 
 std::shared_ptr<Tensor> EqualsForward(const std::shared_ptr<Tensor> &a,
                                       const std::shared_ptr<Tensor> &b) {
-  return BinaryForward(a, b,
-                       [](float x, float y) { return (x == y) ? 1.0f : 0.0f; });
+  if (a->Dtype() == DataType::kINT64) {
+    return BinaryForward<DataType::kINT64>(a, b, std::equal_to<int64_t>{});
+  }
+  return BinaryForward(a, b, std::equal_to<float>{});
 }
 
 std::shared_ptr<Tensor> EqualsScalarForward(const std::shared_ptr<Tensor> &a,
