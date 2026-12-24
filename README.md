@@ -27,7 +27,7 @@ A from-scratch C++ training framework for large-scale models with multi-dimensio
 
 - **CUDA / NCCL**: Latest stable versions
 - **gcc / g++**: Version **13+**
-- **CMake**: Version **3.13+**
+- **CMake**: Version **3.28+**
 
 ### Installation
 
@@ -249,6 +249,11 @@ a distinct `node_rank`:
     --pipeline_parallel 2 \
     --sequence_parallel
 ```
+
+Alternatively, use `scripts/multinode_ssh/launch_multinode_ssh.sh` to launch the
+same `infini_run` command on every node from one controller. The launcher
+supports host lists and hostfiles, local hosts, remote Docker containers, log
+collection, and job-timeout cleanup.
 
 `--nproc_per_node` and `--nthread_per_process` can be combined. The total
 training world size is:
