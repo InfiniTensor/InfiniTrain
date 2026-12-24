@@ -149,6 +149,24 @@ TEST_P(TensorOpTest, PackedQKVAccumulatesSharedBranches) {
                                {0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1});
 }
 
+TEST_P(TensorOpTest, StridedElementwiseBroadcastGradient) {
+  const float values[]{-1, 2, -3, 4, -5, 6, -7, 8};
+  auto src = std::make_shared<Tensor>(values, std::vector<int64_t>{2, 4},
+                                      DataType::kFLOAT32, GetDevice());
+  src->set_requires_grad(true);
+  const float scales[]{2, 3};
+  auto scale = std::make_shared<Tensor>(scales, std::vector<int64_t>{1, 2},
+                                        DataType::kFLOAT32, GetDevice());
+  scale->set_requires_grad(true);
+  auto result = src->SliceView(-1, 1, 4, 2)->Mul(scale)->Neg();
+  test::ExpectTensorFloatEqual(result->Detach(), {-4, -12, -12, -24});
+  result->Sum(1)->Sum(0)->Backward();
+  ASSERT_NE(src->grad(), nullptr);
+  ASSERT_NE(scale->grad(), nullptr);
+  test::ExpectTensorFloatEqual(src->grad(), {0, -2, 0, -3, 0, -2, 0, -3});
+  test::ExpectTensorFloatEqual(scale->grad(), {-8, -12});
+}
+
 TEST_P(TensorOpTest, ExpandUsesZeroStrideAndReducesBroadcastGradient) {
   const float data[]{1, 2};
   auto base = std::make_shared<Tensor>(data, std::vector<int64_t>{1, 2},
@@ -400,6 +418,22 @@ TEST_P(TensorOpTest, SplitAcceptsUnusedOutputsAndStridedGradients) {
   test::ExpectTensorFloatEqual(x->grad(), {0, 1, 3, 0, 0, 2, 4, 0});
 }
 
+TEST_P(TensorOpTest, BothOperandsBroadcastAcrossStridedAxes) {
+  const float x[]{-9, 2, -9, 3};
+  const float y[]{4, 5, 6};
+  auto left = std::make_shared<Tensor>(x, std::vector<int64_t>{2, 2},
+                                       DataType::kFLOAT32, GetDevice())
+                  ->RequiresGrad();
+  auto right = std::make_shared<Tensor>(y, std::vector<int64_t>{1, 3},
+                                        DataType::kFLOAT32, GetDevice())
+                   ->RequiresGrad();
+  auto product = left->Narrow(1, 1, 1)->Mul(right);
+  test::ExpectTensorFloatEqual(product, {8, 10, 12, 12, 15, 18});
+  product->Sum(1)->Sum(0)->Backward();
+  test::ExpectTensorFloatEqual(left->grad(), {0, 15, 0, 15});
+  test::ExpectTensorFloatEqual(right->grad(), {5, 5, 5});
+}
+
 TEST_P(TensorOpTest, EmptyViewsRetainLogicalOffset) {
   auto x = std::make_shared<Tensor>(std::vector<int64_t>{3, 4},
                                     DataType::kFLOAT32, GetDevice());
@@ -500,6 +534,23 @@ TEST_P(TensorOpTest, CoalescedAndIrregularHighRanks) {
                                     GetDevice());
   test::ExpectTensorFloatEqual(
       y->Permute({8, 7, 6, 5, 4, 3, 2, 1, 0})->Contiguous(), expected);
+}
+
+TEST_P(TensorOpTest, BroadcastReductionAcrossThreeNonAdjacentAxes) {
+  auto x = std::make_shared<Tensor>(std::vector<int64_t>{1, 2, 1, 3, 1},
+                                    DataType::kFLOAT32, GetDevice(), true);
+  auto y = std::make_shared<Tensor>(std::vector<int64_t>{2, 1, 4, 1, 5},
+                                    DataType::kFLOAT32, GetDevice(), true);
+  x->Fill(2.f);
+  y->Fill(3.f);
+  auto z = x->Mul(y);
+  test::ExpectTensorFloatEqual(z, 6.f);
+  auto dy = std::make_shared<Tensor>(std::vector<int64_t>{5, 2, 4, 3, 2},
+                                     DataType::kFLOAT32, GetDevice());
+  dy->Fill(1.f);
+  z->Backward(dy->Transpose(0, 4));
+  test::ExpectTensorFloatEqual(x->grad(), 120.f);
+  test::ExpectTensorFloatEqual(y->grad(), 12.f);
 }
 
 TEST_P(TensorOpTest, LayoutQueriesAndSingletonStrides) {

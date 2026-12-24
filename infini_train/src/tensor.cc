@@ -27,6 +27,7 @@
 #include "infini_train/include/autograd/outer.h"
 #include "infini_train/include/autograd/reduction.h"
 #include "infini_train/include/autograd/transform.h"
+#include "infini_train/include/common/broadcast.h"
 #include "infini_train/include/common/common.h"
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/datatype.h"
@@ -642,10 +643,49 @@ void Tensor::CopyFrom(const Tensor &src) {
 
 void Tensor::CopyFrom(const std::shared_ptr<Tensor> &src) { CopyFrom(*src); }
 
+namespace {
+std::shared_ptr<Tensor> ApplyBinary(
+    const std::shared_ptr<autograd::Function> &function,
+    const std::shared_ptr<Tensor> &a, const std::shared_ptr<Tensor> &b) {
+  if (!a->GetDevice().IsCUDA() ||
+      std::max(a->Dims().size(), b->Dims().size()) <= 8)
+    return function->Apply({a, b})[0];
+  const auto shape = BroadcastShape(a->Dims(), b->Dims());
+  auto left = a->Dims() == shape ? a : a->Expand(shape);
+  auto right = b->Dims() == shape ? b : b->Expand(shape);
+  std::vector<int64_t> compact;
+  size_t previous = 0;
+  for (size_t axis = 0; axis < shape.size(); ++axis) {
+    if (shape[axis] == 1) continue;
+    auto joins = [&](const Tensor &tensor) {
+      const auto stride = tensor.Strides()[axis];
+      return shape[axis] > 0 &&
+             tensor.Strides()[previous] / shape[axis] == stride &&
+             tensor.Strides()[previous] % shape[axis] == 0;
+    };
+    if (!compact.empty() && joins(*left) && joins(*right))
+      compact.back() *= shape[axis];
+    else
+      compact.push_back(shape[axis]);
+    previous = axis;
+  }
+  if (compact.size() > 8) {
+    VLOG(1) << function->type() << ": packing uncoalescible broadcast rank "
+            << compact.size()
+            << " bytes=" << left->SizeInBytes() + right->SizeInBytes();
+    left = left->Contiguous();
+    right = right->Contiguous();
+    compact = {static_cast<int64_t>(left->NumElements())};
+  }
+  return function->Apply({left->View(compact), right->View(compact)})[0]->View(
+      shape);
+}
+}  // namespace
+
 // operator overloading
 std::shared_ptr<Tensor> Tensor::Equals(const std::shared_ptr<Tensor> &other) {
-  return std::make_shared<autograd::Equals>()->Apply(
-      {shared_from_this(), other})[0];
+  return ApplyBinary(std::make_shared<autograd::Equals>(), shared_from_this(),
+                     other);
 }
 
 std::shared_ptr<Tensor> Tensor::Equals(float scalar) {
@@ -654,8 +694,8 @@ std::shared_ptr<Tensor> Tensor::Equals(float scalar) {
 }
 
 std::shared_ptr<Tensor> Tensor::Lt(const std::shared_ptr<Tensor> &other) {
-  return std::make_shared<autograd::Lt>()->Apply(
-      {shared_from_this(), other})[0];
+  return ApplyBinary(std::make_shared<autograd::Lt>(), shared_from_this(),
+                     other);
 }
 
 std::shared_ptr<Tensor> Tensor::Lt(float scalar) {
@@ -664,8 +704,8 @@ std::shared_ptr<Tensor> Tensor::Lt(float scalar) {
 }
 
 std::shared_ptr<Tensor> Tensor::Gt(const std::shared_ptr<Tensor> &other) {
-  return std::make_shared<autograd::Gt>()->Apply(
-      {shared_from_this(), other})[0];
+  return ApplyBinary(std::make_shared<autograd::Gt>(), shared_from_this(),
+                     other);
 }
 
 std::shared_ptr<Tensor> Tensor::Gt(float scalar) {
@@ -674,8 +714,8 @@ std::shared_ptr<Tensor> Tensor::Gt(float scalar) {
 }
 
 std::shared_ptr<Tensor> Tensor::Le(const std::shared_ptr<Tensor> &other) {
-  return std::make_shared<autograd::Le>()->Apply(
-      {shared_from_this(), other})[0];
+  return ApplyBinary(std::make_shared<autograd::Le>(), shared_from_this(),
+                     other);
 }
 
 std::shared_ptr<Tensor> Tensor::Le(float scalar) {
@@ -684,8 +724,8 @@ std::shared_ptr<Tensor> Tensor::Le(float scalar) {
 }
 
 std::shared_ptr<Tensor> Tensor::Ge(const std::shared_ptr<Tensor> &other) {
-  return std::make_shared<autograd::Ge>()->Apply(
-      {shared_from_this(), other})[0];
+  return ApplyBinary(std::make_shared<autograd::Ge>(), shared_from_this(),
+                     other);
 }
 
 std::shared_ptr<Tensor> Tensor::Ge(float scalar) {
@@ -694,20 +734,20 @@ std::shared_ptr<Tensor> Tensor::Ge(float scalar) {
 }
 
 std::shared_ptr<Tensor> Tensor::And(const std::shared_ptr<Tensor> &other) {
-  return std::make_shared<autograd::And>()->Apply(
-      {shared_from_this(), other})[0];
+  return ApplyBinary(std::make_shared<autograd::And>(), shared_from_this(),
+                     other);
 }
 
 std::shared_ptr<Tensor> Tensor::Or(const std::shared_ptr<Tensor> &other) {
-  return std::make_shared<autograd::Or>()->Apply(
-      {shared_from_this(), other})[0];
+  return ApplyBinary(std::make_shared<autograd::Or>(), shared_from_this(),
+                     other);
 }
 
 std::shared_ptr<Tensor> Tensor::Add(const std::shared_ptr<Tensor> &other) {
   CHECK_EQ(static_cast<int>(GetDevice().type()),
            static_cast<int>(other->GetDevice().type()));
-  return std::make_shared<autograd::Add>()->Apply(
-      {shared_from_this(), other})[0];
+  return ApplyBinary(std::make_shared<autograd::Add>(), shared_from_this(),
+                     other);
 }
 
 std::shared_ptr<Tensor> Tensor::Add(float scalar) {
@@ -718,15 +758,15 @@ std::shared_ptr<Tensor> Tensor::Add(float scalar) {
 std::shared_ptr<Tensor> Tensor::Sub(const std::shared_ptr<Tensor> &other) {
   CHECK_EQ(static_cast<int>(GetDevice().type()),
            static_cast<int>(other->GetDevice().type()));
-  return std::make_shared<autograd::Sub>()->Apply(
-      {shared_from_this(), other})[0];
+  return ApplyBinary(std::make_shared<autograd::Sub>(), shared_from_this(),
+                     other);
 }
 
 std::shared_ptr<Tensor> Tensor::Mul(const std::shared_ptr<Tensor> &other) {
   CHECK_EQ(static_cast<int>(GetDevice().type()),
            static_cast<int>(other->GetDevice().type()));
-  return std::make_shared<autograd::Mul>()->Apply(
-      {shared_from_this(), other})[0];
+  return ApplyBinary(std::make_shared<autograd::Mul>(), shared_from_this(),
+                     other);
 }
 
 std::shared_ptr<Tensor> Tensor::Mul(float scalar) {
@@ -737,8 +777,8 @@ std::shared_ptr<Tensor> Tensor::Mul(float scalar) {
 std::shared_ptr<Tensor> Tensor::Div(const std::shared_ptr<Tensor> &other) {
   CHECK_EQ(static_cast<int>(GetDevice().type()),
            static_cast<int>(other->GetDevice().type()));
-  return std::make_shared<autograd::Div>()->Apply(
-      {shared_from_this(), other})[0];
+  return ApplyBinary(std::make_shared<autograd::Div>(), shared_from_this(),
+                     other);
 }
 
 std::shared_ptr<Tensor> Tensor::Neg() {
