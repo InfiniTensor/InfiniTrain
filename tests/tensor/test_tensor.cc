@@ -8,8 +8,10 @@
 #include "gtest/gtest.h"
 
 #include "infini_train/include/autograd/function.h"
+#include "infini_train/include/autograd/grad_mode.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
+#include "infini_train/include/dispatcher.h"
 #include "infini_train/include/optimizer.h"
 #include "infini_train/include/tensor.h"
 
@@ -54,6 +56,106 @@ TEST_P(TensorOpTest, Detach) {
   EXPECT_EQ(data->output_idx(), 0);
 }
 
+TEST_P(TensorOpTest, NarrowSplitsHeadsWithoutCopying) {
+  const float data[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
+  auto base = std::make_shared<Tensor>(data, std::vector<int64_t>{1, 2, 6},
+                                       DataType::kFLOAT32, GetDevice());
+  auto part = base->Narrow(-1, 2, 4);
+  auto heads = part->View({1, 2, 2, 2});
+  EXPECT_FALSE(heads->IsContiguous());
+  EXPECT_EQ(heads->Strides(), (std::vector<int64_t>{12, 6, 2, 1}));
+  EXPECT_EQ(heads->StorageOffset(), 2u);
+  EXPECT_EQ(heads->DataPtr(), static_cast<float *>(base->DataPtr()) + 2);
+  EXPECT_EQ(heads->Detach()->Strides(), heads->Strides());
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  EXPECT_DEATH(heads->View({4, 2}), "stride gap");
+  auto packed = heads->Contiguous();
+  EXPECT_TRUE(packed->IsContiguous());
+  EXPECT_NE(packed->DataPtr(), heads->DataPtr());
+  test::ExpectTensorFloatEqual(packed, {2, 3, 4, 5, 8, 9, 10, 11});
+  heads->Fill(17.0f);
+  test::ExpectTensorFloatEqual(base,
+                               {0, 1, 17, 17, 17, 17, 6, 7, 17, 17, 17, 17});
+  base.reset();
+  part.reset();
+  test::ExpectTensorFloatEqual(heads->Contiguous(), 17.0f);
+}
+
+TEST_P(TensorOpTest, NarrowBackwardReachesPackedInput) {
+  auto base = std::make_shared<Tensor>(std::vector<int64_t>{2, 6},
+                                       DataType::kFLOAT32, GetDevice(), true);
+  auto part = base->Narrow(1, 1, 4)->View({2, 2, 2});
+  const float weights[] = {1, 2, 3, 4, 5, 6, 7, 8};
+  auto grad = std::make_shared<Tensor>(weights, part->Dims(),
+                                       DataType::kFLOAT32, GetDevice());
+  part->Backward(grad);
+  ASSERT_NE(base->grad(), nullptr);
+  test::ExpectTensorFloatEqual(base->grad(),
+                               {0, 1, 2, 3, 4, 0, 0, 5, 6, 7, 8, 0});
+}
+
+TEST_P(TensorOpTest, PermuteAndStepSliceKeepStorageAndGradients) {
+  const float data[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
+  auto input = std::make_shared<Tensor>(data, std::vector<int64_t>{3, 4},
+                                        DataType::kFLOAT32, GetDevice());
+  input->set_requires_grad(true);
+  auto view = input->Permute({1, 0})->SliceView(0, 1, 4, 2);
+  EXPECT_EQ(view->StorageOffset(), 1u);
+  EXPECT_EQ(view->Strides(), (std::vector<int64_t>{2, 4}));
+  EXPECT_EQ(view->DataPtr(), static_cast<float *>(input->DataPtr()) + 1);
+  test::ExpectTensorFloatEqual(view->Detach()->Contiguous(),
+                               {1, 5, 9, 3, 7, 11});
+  auto cast = std::make_shared<Tensor>(view->To(DataType::kBFLOAT16));
+  test::ExpectTensorFloatEqual(
+      std::make_shared<Tensor>(cast->To(DataType::kFLOAT32)),
+      {1, 5, 9, 3, 7, 11});
+  auto grad =
+      std::make_shared<Tensor>(view->Dims(), view->Dtype(), GetDevice());
+  grad->Fill(1.0f);
+  view->Backward(grad);
+  ASSERT_NE(input->grad(), nullptr);
+  test::ExpectTensorFloatEqual(input->grad(),
+                               {0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1});
+  view->Fill(19.0f);
+  test::ExpectTensorFloatEqual(input,
+                               {0, 19, 2, 19, 4, 19, 6, 19, 8, 19, 10, 19});
+}
+
+TEST_P(TensorOpTest, StridedViewChainPreservesStorageAndGradientOrder) {
+  auto x = std::make_shared<Tensor>(std::vector<int64_t>{2, 6},
+                                    DataType::kFLOAT32, GetDevice(), true);
+  x->Fill(0.f);
+  auto odds = x->Slice(1, 1, 6, 2);
+  auto flat = odds->Reshape({-1});
+  auto expanded = flat->Unsqueeze(-2);
+  auto squeezed = expanded->Squeeze(0);
+  auto view = squeezed->View({3, -1});
+
+  ASSERT_NE(flat->grad_fn(), nullptr);
+  EXPECT_EQ(flat->grad_fn()->type(), "ReshapeFunction");
+  EXPECT_EQ(expanded->Strides(), (std::vector<int64_t>{12, 2}));
+  EXPECT_EQ(squeezed->Strides(), (std::vector<int64_t>{2}));
+  EXPECT_EQ(view->Strides(), (std::vector<int64_t>{4, 2}));
+  for (const auto &alias : {expanded, squeezed, view}) {
+    ASSERT_NE(alias->grad_fn(), nullptr);
+    EXPECT_EQ(alias->grad_fn()->type(), "ViewFunction");
+    EXPECT_TRUE(alias->SharesStorageWith(*x));
+    EXPECT_EQ(alias->StorageOffset(), 1u);
+    EXPECT_EQ(alias->MutationCounter(), x->MutationCounter());
+  }
+  const auto version = x->MutationCounter()->load();
+  view->Fill(7.f);
+  EXPECT_GT(x->MutationCounter()->load(), version);
+  test::ExpectTensorFloatEqual(x, {0, 7, 0, 7, 0, 7, 0, 7, 0, 7, 0, 7});
+
+  // Restoring a flat gradient requires reading the transpose in logical order.
+  const float data[]{1, 2, 3, 4, 5, 6};
+  auto grad = std::make_shared<Tensor>(data, std::vector<int64_t>{2, 3},
+                                       DataType::kFLOAT32, GetDevice());
+  view->Backward(grad->Transpose(0, 1));
+  test::ExpectTensorFloatEqual(x->grad(), {0, 1, 0, 4, 0, 2, 0, 5, 0, 3, 0, 6});
+}
+
 TEST_P(TensorOpTest, TransposedReshapeCopiesOnlyAcrossStrideGaps) {
   const float data[]{1, 2, 3, 4, 5, 6};
   auto x = std::make_shared<Tensor>(data, std::vector<int64_t>{2, 3},
@@ -81,6 +183,61 @@ TEST_P(TensorOpTest, TransposedReshapeCopiesOnlyAcrossStrideGaps) {
                                        DataType::kFLOAT32, GetDevice());
   packed->Backward(grad->Transpose(0, 1));
   test::ExpectTensorFloatEqual(x->grad(), {1, 5, 4, 3, 2, 6});
+}
+
+TEST_P(TensorOpTest, ContiguousPreservesIdentityOrCopiesLogicalRows) {
+  const float data[]{0, 1, 2, 3, 4, 5, 6, 7};
+  auto x = std::make_shared<Tensor>(data, std::vector<int64_t>{2, 4},
+                                    DataType::kFLOAT32, GetDevice());
+  x->set_requires_grad(true);
+  EXPECT_EQ(x->Contiguous().get(), x.get());
+  EXPECT_EQ(x->grad_fn(), nullptr);
+  auto rows = x->Narrow(1, 1, 2);
+  auto flat = rows->Reshape({-1});
+  EXPECT_FALSE(flat->SharesStorageWith(*x));
+  test::ExpectTensorFloatEqual(flat, {1, 2, 5, 6});
+  auto dense = rows->Contiguous();
+  ASSERT_NE(dense->grad_fn(), nullptr);
+  EXPECT_EQ(dense->grad_fn()->type(), "ContiguousFunction");
+  const auto node = dense->grad_fn();
+  EXPECT_EQ(dense->Contiguous().get(), dense.get());
+  EXPECT_EQ(dense->grad_fn(), node);
+  EXPECT_EQ(dense->Dims(), rows->Dims());
+  EXPECT_EQ(dense->StorageOffset(), 0u);
+  EXPECT_TRUE(dense->IsContiguous());
+  EXPECT_FALSE(dense->SharesStorageWith(*x));
+  EXPECT_NE(dense->MutationCounter(), x->MutationCounter());
+  test::ExpectTensorFloatEqual(dense, {1, 2, 5, 6});
+
+  auto grad = x->Detach()->Narrow(1, 2, 2)->Transpose(0, 1);
+  ASSERT_FALSE(grad->IsContiguous());
+  EXPECT_EQ(dense->grad_fn()->Backward({grad}).at(0).get(), grad.get());
+  dense->Backward(grad);
+  test::ExpectTensorFloatEqual(x->grad(), {0, 2, 6, 0, 0, 3, 7, 0});
+}
+
+TEST_P(TensorOpTest, CudaGatherCollapsesStackedViews) {
+  const auto device = GetDevice();
+  if (!device.IsCUDA()) GTEST_SKIP() << "CUDA communication kernel";
+  const float data[]{1, 2, 3, 4, 5, 6};
+  auto x = std::make_shared<Tensor>(data, std::vector<int64_t>{2, 3},
+                                    DataType::kFLOAT32, device);
+  const std::vector<std::shared_ptr<Tensor>> parts{x->Narrow(1, 0, 2),
+                                                   x->Narrow(1, 1, 2)};
+  const auto &kernel =
+      Dispatcher::Instance().GetKernel({device.type(), "Gather"});
+  auto gather = [&](int64_t dim) {
+    return kernel
+        .Call<std::shared_ptr<Tensor>,
+              const std::vector<std::shared_ptr<Tensor>> &, Device, int64_t>(
+            parts, device, dim);
+  };
+  auto gathered = gather(0);
+  EXPECT_EQ(gathered->Dims(), (std::vector<int64_t>{4, 2}));
+  EXPECT_TRUE(gathered->IsContiguous());
+  EXPECT_EQ(gathered->grad_fn(), nullptr);
+  test::ExpectTensorFloatEqual(gathered, {1, 2, 4, 5, 2, 3, 5, 6});
+  test::ExpectTensorFloatEqual(gather(1), {1, 2, 2, 3, 4, 5, 5, 6});
 }
 
 TEST_P(TensorOpTest, ReshapeScalarAndEmptyInference) {
@@ -121,6 +278,22 @@ TEST_P(TensorOpTest, SavedAliasDetectsMutation) {
   EXPECT_DEATH(squared->Backward(), "modified in place");
 }
 
+TEST_P(TensorOpTest, PublicViewsBackwardAndAdam) {
+  auto base = std::make_shared<Tensor>(std::vector<int64_t>{2, 4},
+                                       DataType::kFLOAT32, GetDevice(), true);
+  base->Fill(2.f);
+  auto transposed = base->Slice(1, 1, 4, 2)->Transpose(0, 1);
+  const float coeff[]{1, -2, 3, -4};
+  auto weights = std::make_shared<Tensor>(coeff, transposed->Dims(),
+                                          DataType::kFLOAT32, GetDevice());
+  transposed->Mul(weights)->Sum(1)->Sum(0)->Backward();
+  ASSERT_NE(base->grad(), nullptr);
+  test::ExpectTensorFloatEqual(base->grad(), {0, 1, 0, 3, 0, -2, 0, -4});
+  optimizers::Adam adam(std::vector<std::shared_ptr<Tensor>>{base}, 0.01f);
+  adam.Step();
+  test::ExpectTensorNear(base, {2, 1.99f, 2, 1.99f, 2, 2.01f, 2, 2.01f}, 2e-6f);
+}
+
 TEST_P(TensorOpTest, ExplicitFloatingCastBackpropagatesToSource) {
   auto x = std::make_shared<Tensor>(std::vector<int64_t>{2}, DataType::kFLOAT32,
                                     GetDevice(), true);
@@ -137,6 +310,25 @@ TEST_P(TensorOpTest, ExplicitFloatingCastBackpropagatesToSource) {
   optimizers::Adam adam(std::vector<std::shared_ptr<Tensor>>{x}, 0.01f);
   adam.Step();
   test::ExpectTensorNear(x, 2.99f, 2e-6f);
+}
+
+TEST_P(TensorOpTest, CastBranchesPreserveViewsAndDetachIntegers) {
+  auto x = std::make_shared<Tensor>(std::vector<int64_t>{3, 4},
+                                    DataType::kFLOAT32, GetDevice(), true);
+  x->Fill(2.f);
+  auto part = x->Slice(1, 1, 4, 2);
+  auto low = std::make_shared<Tensor>(part->To(DataType::kBFLOAT16));
+  auto a = std::make_shared<Tensor>(low->To(DataType::kFLOAT32));
+  auto b = std::make_shared<Tensor>(low->To(DataType::kFLOAT32));
+  (a + b)->Sum(1)->Sum(0)->Backward();
+  test::ExpectTensorFloatEqual(x->grad(), {0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2});
+  auto integer = part->To(DataType::kINT64);
+  EXPECT_FALSE(integer.requires_grad());
+  EXPECT_EQ(integer.grad_fn(), nullptr);
+  autograd::NoGradGuard no_grad;
+  auto detached = part->To(DataType::kBFLOAT16);
+  EXPECT_FALSE(detached.requires_grad());
+  EXPECT_EQ(detached.grad_fn(), nullptr);
 }
 
 TEST_P(TensorOpTest, CoalescedAndIrregularHighRanks) {
@@ -167,22 +359,64 @@ TEST_P(TensorOpTest, CoalescedAndIrregularHighRanks) {
       y->Permute({8, 7, 6, 5, 4, 3, 2, 1, 0})->Contiguous(), expected);
 }
 
-TEST_P(TensorOpTest, ContiguousPreservesIdentityOrCopiesLogicalRows) {
-  const float data[]{0, 1, 2, 3, 4, 5, 6, 7};
-  auto x = std::make_shared<Tensor>(data, std::vector<int64_t>{2, 4},
+TEST_P(TensorOpTest, RebindingAndOverlappingCopiesShareWriteVersion) {
+  const float values[]{0, 1, 2, 3, 4, 5};
+  auto x = std::make_shared<Tensor>(values, std::vector<int64_t>{6},
                                     DataType::kFLOAT32, GetDevice());
-  EXPECT_EQ(x->Contiguous().get(), x.get());
-  auto rows =
-      std::make_shared<Tensor>(*x, sizeof(float), std::vector<int64_t>{2, 2},
-                               std::vector<int64_t>{4, 1});
-  EXPECT_TRUE(rows->SharesStorageWith(*x));
-  EXPECT_EQ(rows->StorageOffset(), 1u);
-  auto dense = rows->Contiguous();
-  EXPECT_FALSE(dense->SharesStorageWith(*x));
-  test::ExpectTensorFloatEqual(dense, {1, 2, 5, 6});
-  test::ExpectTensorFloatEqual(rows->Neg(), {-1, -2, -5, -6});
-  rows->Fill(7.f);
-  test::ExpectTensorFloatEqual(x, {0, 7, 7, 3, 4, 7, 7, 7});
+  x->Narrow(0, 1, 4)->CopyFrom(x->Narrow(0, 0, 4));
+  test::ExpectTensorFloatEqual(x, {0, 0, 1, 2, 3, 5});
+  x->Narrow(0, 4, 2)->CopyFrom(x->Narrow(0, 1, 2));
+  test::ExpectTensorFloatEqual(x, {0, 0, 1, 2, 0, 1});
+  auto bound = std::make_shared<Tensor>(std::vector<int64_t>{2},
+                                        DataType::kFLOAT32, GetDevice(), true);
+  bound->SetData(*x, sizeof(float));
+  auto loss = bound->Pow(2.f)->Sum(0);
+  {
+    autograd::NoGradGuard no_grad;
+    x->Fill(2.f);
+  }
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  EXPECT_DEATH(loss->Backward(), "modified in place");
+}
+
+TEST_P(TensorOpTest, InterleavedCopiesPreserveOrderAndVersion) {
+  const float values[]{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
+  auto base = std::make_shared<Tensor>(values, std::vector<int64_t>{2, 6},
+                                       DataType::kFLOAT32, GetDevice());
+  auto version = base->MutationCounter();
+  auto before = version->load();
+  base->Slice(1, 1, 6, 2)->CopyFrom(base->Slice(1, 0, 6, 2));
+  test::ExpectTensorFloatEqual(base, {0, 0, 2, 2, 4, 4, 6, 6, 8, 8, 10, 10});
+  EXPECT_EQ(version->load(), before + 1);
+  base->Narrow(1, 0, 2)->CopyFrom(base->Narrow(1, 4, 2));
+  test::ExpectTensorFloatEqual(base, {4, 4, 2, 2, 4, 4, 10, 10, 8, 8, 10, 10});
+  base->Narrow(1, 1, 4)->CopyFrom(base->Narrow(1, 0, 4));
+  test::ExpectTensorFloatEqual(base, {4, 4, 4, 2, 2, 4, 10, 10, 10, 8, 8, 10});
+  EXPECT_EQ(version->load(), before + 3);
+  base->CopyFrom(*base);
+  EXPECT_EQ(version->load(), before + 3);
+}
+
+TEST_P(TensorOpTest, StridedTransfersKeepPaddingAndOffsets) {
+  const float values[]{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
+  auto h = std::make_shared<Tensor>(values, std::vector<int64_t>{3, 4},
+                                    DataType::kFLOAT32, Device());
+  auto d = std::make_shared<Tensor>(h->Dims(), h->Dtype(), GetDevice());
+  d->Fill(-1.f);
+  d->Narrow(1, 2, 2)->CopyFrom(h->Narrow(1, 1, 2));
+  test::ExpectTensorFloatEqual(d, {-1, -1, 1, 2, -1, -1, 5, 6, -1, -1, 9, 10});
+  h->Narrow(1, 0, 2)->CopyFrom(d->Narrow(1, 2, 2));
+  test::ExpectTensorFloatEqual(h, {1, 2, 2, 3, 5, 6, 6, 7, 9, 10, 10, 11});
+  d->Slice(1, 1, 4, 2)
+      ->Transpose(0, 1)
+      ->CopyFrom(h->Slice(1, 0, 4, 2)->Transpose(0, 1));
+  test::ExpectTensorFloatEqual(d, {-1, 1, 1, 2, -1, 5, 5, 6, -1, 9, 9, 10});
+  h->Fill(0.f);
+  h->Slice(1, 0, 4, 2)->CopyFrom(d->Slice(1, 1, 4, 2));
+  test::ExpectTensorFloatEqual(h, {1, 0, 2, 0, 5, 0, 6, 0, 9, 0, 10, 0});
+  auto packed = d->Transpose(0, 1)->ToData(Device());
+  test::ExpectTensorFloatEqual(std::make_shared<Tensor>(packed),
+                               {-1, -1, -1, 1, 5, 9, 1, 5, 9, 2, 6, 10});
 }
 
 INFINI_TRAIN_REGISTER_TEST(TensorOpTest);

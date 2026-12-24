@@ -116,6 +116,34 @@ std::shared_ptr<Tensor> TransposeStorage(const Tensor &input, int64_t first,
   return PermuteStorage(input, order);
 }
 
+size_t AddScaledOffset(size_t base, int64_t index, size_t stride) {
+  CHECK(stride == 0 ||
+        static_cast<size_t>(index) <=
+            (std::numeric_limits<size_t>::max() - base) / stride);
+  return base + static_cast<size_t>(index) * stride;
+}
+
+std::shared_ptr<Tensor> SliceStorage(const Tensor &input,
+                                     const std::vector<int64_t> &starts,
+                                     const std::vector<int64_t> &ends,
+                                     const std::vector<int64_t> &steps) {
+  auto shape = input.Dims();
+  auto strides = input.Strides();
+  size_t offset = 0;
+  for (size_t axis = 0; axis < shape.size(); ++axis) {
+    const auto length = ends[axis] - starts[axis];
+    shape[axis] = length / steps[axis] + (length % steps[axis] != 0);
+    offset = AddScaledOffset(offset, starts[axis], strides[axis]);
+    CHECK(strides[axis] == 0 ||
+          steps[axis] <= std::numeric_limits<int64_t>::max() / strides[axis]);
+    strides[axis] *= steps[axis];
+  }
+  CHECK_LE(offset, std::numeric_limits<size_t>::max() /
+                       kDataTypeToSize.at(input.Dtype()));
+  return std::make_shared<Tensor>(
+      input, offset * kDataTypeToSize.at(input.Dtype()), shape, strides);
+}
+
 }  // namespace
 std::vector<std::shared_ptr<Tensor>> Tril::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
@@ -384,34 +412,41 @@ std::vector<std::shared_ptr<Tensor>> Concat::Backward(
       grad_output, input_dims_list_, dim_);
 }
 
-std::vector<std::shared_ptr<Tensor>> Slice::Forward(
-    const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
-  CHECK_EQ(input_tensors.size(), 1);
-  const auto &input = input_tensors[0];
+bool Slice::SupportsStridedInput(const Tensor &) const { return true; }
+bool Slice::SupportsStridedGradOutput(const Tensor &) const { return true; }
 
-  auto device = input->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "SliceForward"}, input, starts_, ends_, steps_)};
+std::vector<std::shared_ptr<Tensor>> Slice::Forward(
+    const std::vector<std::shared_ptr<Tensor>> &inputs) {
+  const auto &input = *inputs.at(0);
+  const auto &shape = input.Dims();
+  CHECK_EQ(starts_.size(), shape.size());
+  CHECK_EQ(ends_.size(), shape.size());
+  CHECK_EQ(steps_.size(), shape.size());
+  for (size_t d = 0; d < shape.size(); ++d) {
+    CHECK_GT(steps_[d], 0);
+    auto normalize = [&](int64_t index) {
+      return std::clamp(index < 0 ? shape[d] + index : index, int64_t{0},
+                        shape[d]);
+    };
+    starts_[d] = normalize(starts_[d]);
+    ends_[d] = std::max(starts_[d], normalize(ends_[d]));
+  }
+  return {SliceStorage(input, starts_, ends_, steps_)};
 }
 
-void Slice::SetupContext(
-    const std::vector<std::shared_ptr<Tensor>> &input_tensors,
-    const std::vector<std::shared_ptr<Tensor>> &) {
-  // FIXME(dcj): only input's dim need to be saved
-  const auto &input = input_tensors[0];
-  ctx_.SaveForBackward({input});
+void Slice::SetupContext(const std::vector<std::shared_ptr<Tensor>> &inputs,
+                         const std::vector<std::shared_ptr<Tensor>> &) {
+  input_shape_ = inputs.at(0)->Dims();
 }
 
 std::vector<std::shared_ptr<Tensor>> Slice::Backward(
-    const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
-  auto saved_tensors = ctx_.GetSavedTensors();
-  CHECK_EQ(saved_tensors.size(), 1);
-  const auto &input = saved_tensors[0];
-  const auto &grad_output = grad_outputs[0];
-
-  auto device = input->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "SliceBackward"}, grad_output, input, starts_, ends_, steps_)};
+    const std::vector<std::shared_ptr<Tensor>> &grads) {
+  const auto &grad = grads.at(0);
+  auto result =
+      std::make_shared<Tensor>(input_shape_, grad->Dtype(), grad->GetDevice());
+  if (result->NumElements() != grad->NumElements()) result->Fill(0.f);
+  SliceStorage(*result, starts_, ends_, steps_)->CopyFrom(grad);
+  return {result};
 }
 
 }  // namespace infini_train::autograd

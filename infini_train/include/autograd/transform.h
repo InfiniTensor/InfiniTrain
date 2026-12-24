@@ -239,6 +239,8 @@ class Slice : public Function {
   Slice(const std::vector<int64_t> &starts, const std::vector<int64_t> &ends,
         const std::vector<int64_t> &steps)
       : Function(kType), starts_(starts), ends_(ends), steps_(steps) {}
+  bool SupportsStridedInput(const Tensor &input) const override;
+  bool SupportsStridedGradOutput(const Tensor &) const override;
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
   void SetupContext(
@@ -248,9 +250,10 @@ class Slice : public Function {
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
  private:
-  const std::vector<int64_t> starts_;
-  const std::vector<int64_t> ends_;
+  std::vector<int64_t> starts_;
+  std::vector<int64_t> ends_;
   const std::vector<int64_t> steps_;
+  std::vector<int64_t> input_shape_;
 };
 
 }  // namespace infini_train::autograd

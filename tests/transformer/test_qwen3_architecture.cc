@@ -1,5 +1,7 @@
 #include <stdint.h>
 
+#include <cmath>
+#include <initializer_list>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -93,6 +95,40 @@ TEST_P(Qwen3ArchitectureTest, RotaryEmbeddingSupportsInterleavedAndHalfSplit) {
       half_split_q, {1.0f, 2.0f, 3.0f, 4.0f, -7.0f, -8.0f, 5.0f, 6.0f});
   test::ExpectTensorFloatEqual(
       half_split_k, {9.0f, 10.0f, 11.0f, 12.0f, -15.0f, -16.0f, 13.0f, 14.0f});
+}
+
+TEST_P(Qwen3ArchitectureTest,
+       NormalizesStridedHeadsAndBackpropagatesToPackedRows) {
+  const float values[] = {9, 1, 2, 3, 4, 9, 9, -2, 3, -1, 1, 9};
+  const std::vector<int64_t> dims{1, 2, 6};
+  auto packed =
+      std::make_shared<Tensor>(values, dims, DataType::kFLOAT32, GetDevice());
+  packed->RequiresGrad();
+  auto heads = packed->Narrow(2, 1, 4)->View({1, 2, 2, 2});
+  auto norm = std::make_shared<nn::RMSNorm>(2, 1e-6f, GetDevice());
+  auto output = (*norm)({heads})[0];
+  ASSERT_EQ(output->Dims(), heads->Dims());
+  auto dy =
+      std::make_shared<Tensor>(output->Dims(), DataType::kFLOAT32, GetDevice());
+  dy->Fill(1.0f);
+  output->Backward(dy);
+
+  std::vector<float> expected, dx(12, 0.0f), dw(2, 0.0f);
+  for (int start : {1, 3, 7, 9}) {
+    const float a = values[start], b = values[start + 1];
+    const float inv = 1.0f / std::sqrt((a * a + b * b) / 2 + 1e-6f);
+    const float y0 = a * inv, y1 = b * inv;
+    expected.push_back(y0);
+    expected.push_back(y1);
+    dw[0] += y0;
+    dw[1] += y1;
+    dx[start] = inv * (1.0f - y0 * (y0 + y1) / 2);
+    dx[start + 1] = inv * (1.0f - y1 * (y0 + y1) / 2);
+  }
+  test::ExpectTensorNear(output, expected, 1e-5f);
+  test::ExpectTensorNear(packed->grad(), dx, 1e-5f);
+  test::ExpectTensorNear(norm->parameter(nn::RMSNorm::kParamWeightName)->grad(),
+                         dw, 1e-5f);
 }
 
 INFINI_TRAIN_REGISTER_TEST(Qwen3ArchitectureTest);

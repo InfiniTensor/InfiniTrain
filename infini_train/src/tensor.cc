@@ -949,6 +949,24 @@ std::shared_ptr<Tensor> Tensor::Slice(int64_t dim, int64_t start, int64_t end,
   return Slice(starts, ends, steps);
 }
 
+std::shared_ptr<Tensor> Tensor::Narrow(int64_t dim, int64_t start,
+                                       int64_t length) {
+  if (dim < 0) dim += static_cast<int64_t>(dims_.size());
+  CHECK_GE(dim, 0);
+  CHECK_LT(static_cast<size_t>(dim), dims_.size());
+  if (start < 0) start += dims_[dim];
+  CHECK_GE(start, 0);
+  CHECK_LE(start, dims_[dim]);
+  CHECK_GE(length, 0);
+  CHECK_LE(length, dims_[dim] - start);
+  return SliceView(dim, start, start + length);
+}
+
+std::shared_ptr<Tensor> Tensor::SliceView(int64_t dim, int64_t start,
+                                          int64_t end, int64_t step) {
+  return Slice(dim, start, end, step);
+}
+
 std::shared_ptr<Tensor> Tensor::Permute(const std::vector<int64_t> &order) {
   return std::make_shared<autograd::Permute>(order)->Apply(
       {shared_from_this()})[0];
