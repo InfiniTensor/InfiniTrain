@@ -1,6 +1,8 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 #include "glog/logging.h"
@@ -27,7 +29,19 @@
 inline std::vector<int64_t> ComputeStrides(const std::vector<int64_t> &dims) {
   std::vector<int64_t> strides(dims.size(), 1);
   for (int i = dims.size() - 2; i >= 0; --i) {
-    strides[i] = strides[i + 1] * dims[i + 1];
+    const auto extent = std::max<int64_t>(1, dims[i + 1]);
+    CHECK_LE(strides[i + 1], std::numeric_limits<int64_t>::max() / extent);
+    strides[i] = strides[i + 1] * extent;
   }
   return strides;
+}
+
+inline size_t StridedOffset(size_t index, const std::vector<int64_t> &dims,
+                            const std::vector<int64_t> &strides) {
+  size_t offset = 0;
+  for (size_t i = dims.size(); i-- > 0;) {
+    offset += (index % dims[i]) * strides[i];
+    index /= dims[i];
+  }
+  return offset;
 }

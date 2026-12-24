@@ -6,6 +6,7 @@
 #include "gtest/gtest.h"
 
 #include "infini_train/include/datatype.h"
+#include "infini_train/include/device.h"
 #include "infini_train/include/tensor.h"
 
 #include "tests/common/test_utils.h"
@@ -47,6 +48,18 @@ TEST_P(TensorOpTest, Detach) {
   EXPECT_TRUE(data->is_leaf());
   EXPECT_EQ(data->grad_fn(), nullptr);
   EXPECT_EQ(data->output_idx(), 0);
+}
+
+TEST_P(TensorOpTest, PaddedStorageAlias) {
+  const float data[]{0, 1, 2, 3, 4, 5, 6, 7};
+  auto x = std::make_shared<Tensor>(data, std::vector<int64_t>{2, 4},
+                                    DataType::kFLOAT32, GetDevice());
+  auto rows =
+      std::make_shared<Tensor>(*x, sizeof(float), std::vector<int64_t>{2, 2},
+                               std::vector<int64_t>{4, 1});
+  EXPECT_TRUE(rows->SharesStorageWith(*x));
+  EXPECT_EQ(rows->StorageOffset(), 1u);
+  EXPECT_FALSE(rows->IsContiguous());
 }
 
 INFINI_TRAIN_REGISTER_TEST(TensorOpTest);

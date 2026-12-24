@@ -2,6 +2,8 @@
 
 #include <stddef.h>
 
+#include <array>
+#include <atomic>
 #include <cstdint>
 #include <iostream>
 #include <memory>
@@ -66,6 +68,10 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
 
   Tensor(const Tensor &tensor, size_t offset, const std::vector<int64_t> &dims);
 
+  // Offset is relative to tensor.DataPtr() in bytes; strides are in elements.
+  Tensor(const Tensor &tensor, size_t offset, const std::vector<int64_t> &dims,
+         const std::vector<int64_t> &strides);
+
   void SetData(const Tensor &tensor, size_t offset, bool preserve_data = false);
 
   Tensor(const float *data, const std::vector<int64_t> &dims, DataType dtype,
@@ -82,6 +88,14 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
 
   const std::vector<int64_t> &Dims() const;
   size_t NumElements() const;
+  const std::vector<int64_t> &Strides() const;
+  size_t StorageOffset() const;
+  const std::shared_ptr<std::atomic<uint64_t>> &MutationCounter() const;
+  void MarkModified();
+  bool OwnsStorage() const;
+  bool IsNonOverlapping() const;
+  bool IsNonOverlappingAndDense() const;
+  bool SharesStorageWith(const Tensor &other) const;
   DataType Dtype() const;
 
   void set_sequence_parallel(bool enabled);
@@ -153,11 +167,8 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
 
   std::shared_ptr<Tensor> View(const std::vector<int64_t> &dims);
   std::shared_ptr<Tensor> Contiguous();
-  // FIXME: Currently returns true unconditionally. Requires stride tracking in
-  // the Tensor class before this can be implemented correctly. The guard in
-  // elementwise.cu ensures non-contiguous tensors fall back to the broadcast
-  // path until this is resolved.
   bool IsContiguous() const;
+  int64_t MatrixRowStride() const;
   std::shared_ptr<Tensor> Flatten(int64_t start = 0, int64_t end = -1);
   std::shared_ptr<Tensor> Squeeze(int64_t dim);
   std::shared_ptr<Tensor> Unsqueeze(int64_t dim);
@@ -244,8 +255,12 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
 
  private:
   std::shared_ptr<TensorBuffer> buffer_;
+  std::shared_ptr<std::atomic<uint64_t>> mutation_counter_ =
+      std::make_shared<std::atomic<uint64_t>>(0);
   size_t offset_ = 0;
   std::vector<int64_t> dims_;
+  std::vector<int64_t> strides_;
+  bool is_contiguous_ = true;
   size_t num_elements_ = 0;
   DataType dtype_;
 
