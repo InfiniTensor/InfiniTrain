@@ -13,6 +13,7 @@
 
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/device.h"
+#include "infini_train/include/nn/parallel/global.h"
 
 namespace infini_train {
 namespace {
@@ -29,16 +30,27 @@ inline std::string GetCurrentTimestamp() {
   std::strftime(buffer, sizeof(buffer), "%Y-%m-%d %H:%M:%S", &tm_buf);
   return std::string(buffer);
 }
+
+// Device indices are local to a node, and every process sees CPU 0. Only
+// attribute records to logical ranks owned by this process, even during setup
+// or on a helper thread without a bound training rank.
+int ProfileRank(Device::DeviceType device, int index) {
+  namespace global = nn::parallel::global;
+  if (!global::GlobalEnv::Instance().initialized()) {
+    return index;
+  }
+  const int threads = global::GetNthreadPerProc();
+  const int first = global::GetGlobalProcRank() * threads;
+  const int offset = device == Device::DeviceType::kCPU
+                         ? global::thread_global_rank - first
+                         : index - global::GetDeviceIndex(0);
+  return offset >= 0 && offset < threads ? first + offset : first;
+}
 }  // namespace
 
 Profiler &Profiler::Instance() {
   static Profiler profiler;
   return profiler;
-}
-
-int GetRank(Device::DeviceType device) {
-  auto impl = core::GetDeviceGuardImpl(device);
-  return impl->GetDevice().index();
 }
 
 void Profiler::StartRecord(const std::string &name, Device::DeviceType device) {
@@ -84,11 +96,12 @@ void Profiler::EndRecord(const std::string &name, Device::DeviceType device) {
   int64_t host_us = 0, device_us = 0;
   int64_t peak_mem_mb = 0;
   std::string device_str = "cpu";
-  int rank = GetRank(device);
+  int device_index = 0;
 
   if (device != Device::DeviceType::kCPU) {
     auto *impl = core::GetDeviceGuardImpl(device);
-    auto current_device = Device(device, static_cast<int8_t>(rank));
+    const auto current_device = impl->GetDevice();
+    device_index = current_device.index();
     auto *stream = impl->GetStream(current_device);
 
     auto it = device_timing_map_.find(name);
@@ -119,7 +132,8 @@ void Profiler::EndRecord(const std::string &name, Device::DeviceType device) {
           .count();
   cpu_timing_map_.erase(name);
 
-  RecordKernel(name, rank, device_str, host_us, device_us, peak_mem_mb);
+  RecordKernel(name, ProfileRank(device, device_index), device_str, host_us,
+               device_us, peak_mem_mb);
 }
 
 void Profiler::RecordKernel(const std::string &name, const int &rank,

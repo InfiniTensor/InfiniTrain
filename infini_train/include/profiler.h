@@ -92,9 +92,9 @@ class Profiler {
 
   mutable std::mutex mtx_;
   std::vector<KernelCallRecord> call_records_;
-  std::string current_tag_ = "Untagged";
 
   // thread-local tracking
+  thread_local static inline std::string current_tag_ = "Untagged";
   thread_local static inline std::map<
       std::string, std::chrono::high_resolution_clock::time_point>
       cpu_timing_map_;

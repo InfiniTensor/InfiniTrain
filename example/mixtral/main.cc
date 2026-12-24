@@ -353,14 +353,6 @@ void Train(const nn::parallel::Rank &rank) {
                              duration_sum_ms / averaged_steps)
               << std::endl;
   }
-
-#ifdef PROFILE_MODE
-  if (rank.IsLastRank()) {
-    Profiler::Instance().Report("mixtral.report",
-                                Profiler::SortBy::kDeviceTimePercentage);
-    Profiler::Instance().PrintRecords("mixtral.records.log");
-  }
-#endif
 }
 
 int main(int argc, char *argv[]) {
@@ -421,6 +413,12 @@ int main(int argc, char *argv[]) {
         nn::parallel::global::GetNprocPerNode(), /*thread_size=*/1);
     Train(rank);
   }
+
+#ifdef PROFILE_MODE
+  Profiler::Instance().Report("mixtral.report",
+                              Profiler::SortBy::kDeviceTimePercentage);
+  Profiler::Instance().PrintRecords("mixtral.records.log");
+#endif
 
 #ifdef INFINITRAIN_EXAMPLE_EXTERNAL_BACKEND_WORKAROUNDS
   // Capture the policy before shutting down gflags. Match the other external
