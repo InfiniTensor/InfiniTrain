@@ -182,6 +182,29 @@ std::shared_ptr<Tensor> Slice(const std::shared_ptr<Tensor> &input,
                               const std::vector<int64_t> &ends,
                               const std::vector<int64_t> &steps);
 
+std::shared_ptr<Tensor> Narrow(const std::shared_ptr<Tensor> &input,
+                               int64_t dim, int64_t start, int64_t length);
+
+std::shared_ptr<Tensor> Permute(const std::shared_ptr<Tensor> &input,
+                                const std::vector<int64_t> &dims);
+
+std::shared_ptr<Tensor> View(const std::shared_ptr<Tensor> &input,
+                             const std::vector<int64_t> &dims);
+
+std::shared_ptr<Tensor> Reshape(const std::shared_ptr<Tensor> &input,
+                                const std::vector<int64_t> &dims);
+
+std::shared_ptr<Tensor> Expand(const std::shared_ptr<Tensor> &input,
+                               const std::vector<int64_t> &sizes);
+
+std::vector<std::shared_ptr<Tensor>> Split(const std::shared_ptr<Tensor> &input,
+                                           int split_size, int dim = 0);
+
+std::vector<std::shared_ptr<Tensor>> Chunk(const std::shared_ptr<Tensor> &input,
+                                           int64_t chunks, int64_t dim = 0);
+
+std::shared_ptr<Tensor> Contiguous(const std::shared_ptr<Tensor> &input);
+
 // Concatenates a sequence of tensors along a new dimension.
 //
 // Args:

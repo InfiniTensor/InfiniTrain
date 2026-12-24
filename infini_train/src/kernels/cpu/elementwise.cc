@@ -15,16 +15,50 @@
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
+#include "infini_train/include/utils/stride_feedback.h"
+#include "infini_train/include/utils/view_utils.h"
 
 namespace infini_train::kernels::cpu {
 namespace {
 
+inline int64_t CalcStridedOffset(int64_t linear_idx, int ndim,
+                                 const std::vector<int64_t> &strides,
+                                 const std::vector<int64_t> &shape,
+                                 const std::vector<int64_t> &out_strides) {
+  int64_t offset = 0;
+  int64_t rem = linear_idx;
+  for (int i = 0; i < ndim; ++i) {
+    const int64_t coord = rem / out_strides[i];
+    rem %= out_strides[i];
+    offset += (shape[i] == 1 ? 0 : coord) * strides[i];
+  }
+  return offset;
+}
+
 std::shared_ptr<Tensor> UnaryForward(const std::shared_ptr<Tensor> &input,
                                      std::function<float(float)> unary_fn) {
   auto output = std::make_shared<Tensor>(input->Dims(), DataType::kFLOAT32);
-  for (int64_t idx = 0; idx < output->NumElements(); ++idx) {
-    static_cast<float *>(output->DataPtr())[idx] =
-        unary_fn(static_cast<float *>(input->DataPtr())[idx]);
+  const int64_t numel = static_cast<int64_t>(output->NumElements());
+  if (numel == 0) {
+    return output;
+  }
+  float *out_ptr = static_cast<float *>(output->DataPtr());
+  const float *in_ptr = static_cast<const float *>(input->DataPtr());
+  if (input->IsContiguous()) {
+    for (int64_t idx = 0; idx < numel; ++idx) {
+      out_ptr[idx] = unary_fn(in_ptr[idx]);
+    }
+    return output;
+  }
+
+  const auto &dims = input->Dims();
+  const auto &in_strides = input->Strides();
+  const auto out_strides = utils::ComputeDefaultStrides(dims);
+  const int ndim = static_cast<int>(dims.size());
+  for (int64_t idx = 0; idx < numel; ++idx) {
+    const int64_t in_off =
+        CalcStridedOffset(idx, ndim, in_strides, dims, out_strides);
+    out_ptr[idx] = unary_fn(in_ptr[in_off]);
   }
   return output;
 }
@@ -34,10 +68,35 @@ std::shared_ptr<Tensor> UnaryBackward(
     const std::shared_ptr<Tensor> &a, std::function<float(float)> unary_fn) {
   auto grad_input =
       std::make_shared<Tensor>(grad_output->Dims(), DataType::kFLOAT32);
-  for (int idx = 0; idx < grad_input->NumElements(); ++idx) {
-    const float x = a ? static_cast<float *>(a->DataPtr())[idx] : 0.0f;
-    const float grad = static_cast<float *>(grad_output->DataPtr())[idx];
-    static_cast<float *>(grad_input->DataPtr())[idx] = grad * unary_fn(x);
+  const int64_t numel = static_cast<int64_t>(grad_input->NumElements());
+  if (numel == 0) {
+    return grad_input;
+  }
+  float *dst_ptr = static_cast<float *>(grad_input->DataPtr());
+  const float *g_ptr = static_cast<const float *>(grad_output->DataPtr());
+  const float *a_ptr = a ? static_cast<const float *>(a->DataPtr()) : nullptr;
+
+  if (grad_output->IsContiguous() && (!a || a->IsContiguous())) {
+    for (int64_t idx = 0; idx < numel; ++idx) {
+      const float x = a_ptr ? a_ptr[idx] : 0.0f;
+      dst_ptr[idx] = g_ptr[idx] * unary_fn(x);
+    }
+    return grad_input;
+  }
+
+  const auto &dims = grad_output->Dims();
+  const auto &g_strides = grad_output->Strides();
+  const auto a_strides =
+      a ? a->Strides() : std::vector<int64_t>(dims.size(), 0);
+  const auto out_strides = utils::ComputeDefaultStrides(dims);
+  const int ndim = static_cast<int>(dims.size());
+  for (int64_t idx = 0; idx < numel; ++idx) {
+    const int64_t g_off =
+        CalcStridedOffset(idx, ndim, g_strides, dims, out_strides);
+    const int64_t a_off =
+        a_ptr ? CalcStridedOffset(idx, ndim, a_strides, dims, out_strides) : 0;
+    const float x = a_ptr ? a_ptr[a_off] : 0.0f;
+    dst_ptr[idx] = g_ptr[g_off] * unary_fn(x);
   }
   return grad_input;
 }
@@ -46,33 +105,50 @@ std::shared_ptr<Tensor> BinaryForward(
     const std::shared_ptr<Tensor> &a, const std::shared_ptr<Tensor> &b,
     std::function<float(float, float)> binary_fn) {
   // Currently a and b should have the same data type and only one-way
-  // broadcasting from b to a is assumed by default
+  // broadcasting from b to a is assumed by default.
   CHECK(a->Dtype() == b->Dtype() && a->NumElements() >= b->NumElements() &&
-        a->NumElements() % b->NumElements() == 0);
+        (b->NumElements() == 0 || a->NumElements() % b->NumElements() == 0));
   auto out_dims = a->Dims();
   auto output = std::make_shared<Tensor>(out_dims, DataType::kFLOAT32);
-  int64_t num_elements = output->NumElements();
-
-  auto out_strides = ComputeStrides(out_dims);
-  auto b_strides = ComputeStrides(b->Dims());
-
-  int ndim = out_dims.size();
-  std::vector<int64_t> b_padded_dims = b->Dims();
-  b_padded_dims.insert(b_padded_dims.begin(), ndim - b_padded_dims.size(), 1);
-  b_strides.insert(b_strides.begin(), ndim - b_strides.size(), 0);
+  int64_t num_elements = static_cast<int64_t>(output->NumElements());
+  if (num_elements == 0) {
+    return output;
+  }
 
   float *out_ptr = static_cast<float *>(output->DataPtr());
-  const float *a_ptr = static_cast<float *>(a->DataPtr());
-  const float *b_ptr = static_cast<float *>(b->DataPtr());
+  const float *a_ptr = static_cast<const float *>(a->DataPtr());
+  const float *b_ptr = static_cast<const float *>(b->DataPtr());
+
+  if (a->Dims() == b->Dims() && a->IsContiguous() && b->IsContiguous()) {
+    for (int64_t idx = 0; idx < num_elements; ++idx) {
+      out_ptr[idx] = binary_fn(a_ptr[idx], b_ptr[idx]);
+    }
+    return output;
+  }
+
+  const auto out_strides = utils::ComputeDefaultStrides(out_dims);
+  const int ndim = static_cast<int>(out_dims.size());
+
+  const auto &a_dims = a->Dims();
+  const auto &a_strides = a->Strides();
+
+  std::vector<int64_t> b_padded_dims = b->Dims();
+  std::vector<int64_t> b_padded_strides = b->Strides();
+  b_padded_dims.insert(b_padded_dims.begin(), ndim - b_padded_dims.size(), 1);
+  b_padded_strides.insert(b_padded_strides.begin(),
+                          ndim - b_padded_strides.size(), 0);
 
   for (int64_t idx = 0; idx < num_elements; ++idx) {
-    int64_t tmp = idx, b_offset = 0;
+    int64_t tmp = idx;
+    int64_t a_offset = 0;
+    int64_t b_offset = 0;
     for (int i = 0; i < ndim; ++i) {
-      int64_t index = tmp / out_strides[i];
+      const int64_t index = tmp / out_strides[i];
       tmp %= out_strides[i];
-      b_offset += (b_padded_dims[i] == 1 ? 0 : index) * b_strides[i];
+      a_offset += (a_dims[i] == 1 ? 0 : index) * a_strides[i];
+      b_offset += (b_padded_dims[i] == 1 ? 0 : index) * b_padded_strides[i];
     }
-    out_ptr[idx] = binary_fn(a_ptr[idx], b_ptr[b_offset]);
+    out_ptr[idx] = binary_fn(a_ptr[a_offset], b_ptr[b_offset]);
   }
 
   return output;
@@ -85,49 +161,76 @@ std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> BinaryBackward(
     std::function<float(float, float)> fn_a,
     std::function<float(float, float)> fn_b) {
   // Currently a and b should have the same data type and only one-way
-  // broadcasting from b to a is assumed by default
+  // broadcasting from b to a is assumed by default.
   CHECK(a_dims.size() >= b_dims.size());
 
   const int64_t a_num_elements = std::accumulate(
-      a_dims.begin(), a_dims.end(), 1LL, std::multiplies<int64_t>());
+      a_dims.begin(), a_dims.end(), int64_t{1}, std::multiplies<int64_t>());
   const int64_t b_num_elements = std::accumulate(
-      b_dims.begin(), b_dims.end(), 1LL, std::multiplies<int64_t>());
+      b_dims.begin(), b_dims.end(), int64_t{1}, std::multiplies<int64_t>());
 
-  CHECK(a_num_elements == grad_output->NumElements());
+  CHECK_EQ(static_cast<size_t>(a_num_elements), grad_output->NumElements());
   if (a) {
-    CHECK_EQ(a_num_elements, a->NumElements());
+    CHECK_EQ(static_cast<size_t>(a_num_elements), a->NumElements());
   }
   if (b) {
-    CHECK_EQ(b_num_elements, b->NumElements());
+    CHECK_EQ(static_cast<size_t>(b_num_elements), b->NumElements());
   }
 
   auto grad_a = std::make_shared<Tensor>(a_dims, DataType::kFLOAT32);
   auto grad_b = std::make_shared<Tensor>(b_dims, DataType::kFLOAT32);
   grad_a->Fill(0.0);
   grad_b->Fill(0.0);
+  if (a_num_elements == 0) {
+    return {grad_a, grad_b};
+  }
 
-  int ndim = a_dims.size();
-  auto out_strides = ComputeStrides(a_dims);
-  auto b_strides = ComputeStrides(b_dims);
+  const int ndim = static_cast<int>(a_dims.size());
+  const auto out_strides = utils::ComputeDefaultStrides(a_dims);
+  const auto &g_strides = grad_output->Strides();
+  const auto a_read_strides =
+      a ? a->Strides() : std::vector<int64_t>(a_dims.size(), 0);
+
   std::vector<int64_t> b_padded_dims = b_dims;
   b_padded_dims.insert(b_padded_dims.begin(), ndim - b_dims.size(), 1);
-  b_strides.insert(b_strides.begin(), ndim - b_strides.size(), 0);
+
+  std::vector<int64_t> b_read_strides =
+      b ? b->Strides() : utils::ComputeDefaultStrides(b_dims);
+  b_read_strides.insert(b_read_strides.begin(), ndim - b_read_strides.size(),
+                        0);
+
+  std::vector<int64_t> b_write_strides = utils::ComputeDefaultStrides(b_dims);
+  b_write_strides.insert(b_write_strides.begin(),
+                         ndim - b_write_strides.size(), 0);
+
+  const float *a_ptr = a ? static_cast<const float *>(a->DataPtr()) : nullptr;
+  const float *b_ptr = b ? static_cast<const float *>(b->DataPtr()) : nullptr;
+  const float *g_ptr = static_cast<const float *>(grad_output->DataPtr());
+  float *ga_ptr = static_cast<float *>(grad_a->DataPtr());
+  float *gb_ptr = static_cast<float *>(grad_b->DataPtr());
 
   for (int64_t idx = 0; idx < a_num_elements; ++idx) {
-    int64_t tmp = idx, b_offset = 0;
-    for (size_t i = 0; i < ndim; ++i) {
-      int64_t index = tmp / out_strides[i];
+    int64_t tmp = idx;
+    int64_t g_offset = 0;
+    int64_t a_read_off = 0;
+    int64_t b_read_off = 0;
+    int64_t b_write_off = 0;
+    for (int i = 0; i < ndim; ++i) {
+      const int64_t index = tmp / out_strides[i];
       tmp %= out_strides[i];
-      b_offset += (b_padded_dims[i] == 1 ? 0 : index) * b_strides[i];
+      g_offset += index * g_strides[i];
+      a_read_off += (a_dims[i] == 1 ? 0 : index) * a_read_strides[i];
+      const int64_t b_idx = (b_padded_dims[i] == 1 ? 0 : index);
+      b_read_off += b_idx * b_read_strides[i];
+      b_write_off += b_idx * b_write_strides[i];
     }
 
-    const float x = a ? static_cast<const float *>(a->DataPtr())[idx] : 0.0f;
-    const float y =
-        b ? static_cast<const float *>(b->DataPtr())[b_offset] : 0.0f;
-    const float grad = static_cast<const float *>(grad_output->DataPtr())[idx];
+    const float x = a_ptr ? a_ptr[a_read_off] : 0.0f;
+    const float y = b_ptr ? b_ptr[b_read_off] : 0.0f;
+    const float grad = g_ptr[g_offset];
 
-    static_cast<float *>(grad_a->DataPtr())[idx] = grad * fn_a(x, y);
-    static_cast<float *>(grad_b->DataPtr())[b_offset] += grad * fn_b(x, y);
+    ga_ptr[idx] = grad * fn_a(x, y);
+    gb_ptr[b_write_off] += grad * fn_b(x, y);
   }
   return {grad_a, grad_b};
 }
@@ -430,5 +533,8 @@ REGISTER_CPU_ELEMENTWISE_KERNEL(MulScalarForward)
 REGISTER_CPU_ELEMENTWISE_KERNEL(MulScalarBackward)
 REGISTER_CPU_ELEMENTWISE_KERNEL(DivForward)
 REGISTER_CPU_ELEMENTWISE_KERNEL(DivBackward)
+REGISTER_STRIDE_CAPABILITY(
+    infini_train::Device::DeviceType::kCPU, Elementwise,
+    infini_train::utils::StrideSupportLevel::kFullStride)
 
 #undef REGISTER_CPU_ELEMENTWISE_KERNEL

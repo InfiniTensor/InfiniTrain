@@ -8,12 +8,14 @@
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
+#include "infini_train/include/utils/stride_feedback.h"
 
 namespace infini_train::autograd {
 std::vector<std::shared_ptr<Tensor>> Mean::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
-  const auto &input = input_tensors[0];
+  const auto input = utils::EnsureLayout(
+      "Reduction", input_tensors[0], utils::StrideSupportLevel::kFullStride);
 
   auto device = input->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
@@ -30,7 +32,8 @@ void Mean::SetupContext(
 std::vector<std::shared_ptr<Tensor>> Mean::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
   CHECK_EQ(grad_outputs.size(), 1);
-  const auto &grad_output = grad_outputs[0];
+  const auto grad_output = utils::EnsureLayout(
+      "Reduction", grad_outputs[0], utils::StrideSupportLevel::kFullStride);
 
   auto device = grad_output->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
@@ -40,7 +43,8 @@ std::vector<std::shared_ptr<Tensor>> Mean::Backward(
 std::vector<std::shared_ptr<Tensor>> Sum::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
-  const auto &input = input_tensors[0];
+  const auto input = utils::EnsureLayout(
+      "Reduction", input_tensors[0], utils::StrideSupportLevel::kFullStride);
 
   auto device = input->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
@@ -57,7 +61,8 @@ void Sum::SetupContext(
 std::vector<std::shared_ptr<Tensor>> Sum::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
   CHECK_EQ(grad_outputs.size(), 1);
-  const auto &grad_output = grad_outputs[0];
+  const auto grad_output = utils::EnsureLayout(
+      "Reduction", grad_outputs[0], utils::StrideSupportLevel::kFullStride);
 
   auto device = grad_output->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
@@ -67,7 +72,8 @@ std::vector<std::shared_ptr<Tensor>> Sum::Backward(
 std::vector<std::shared_ptr<Tensor>> Max::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
-  const auto &input = input_tensors[0];
+  const auto input = utils::EnsureLayout(
+      "Reduction", input_tensors[0], utils::StrideSupportLevel::kFullStride);
 
   auto device = input->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
@@ -87,8 +93,10 @@ std::vector<std::shared_ptr<Tensor>> Max::Backward(
   CHECK_EQ(grad_outputs.size(), 1);
   auto saved_tensors = ctx_.GetSavedTensors();
   CHECK_EQ(saved_tensors.size(), 2);
-  const auto &grad_output = grad_outputs[0];
-  const auto &input = saved_tensors[0];
+  const auto grad_output = utils::EnsureLayout(
+      "Reduction", grad_outputs[0], utils::StrideSupportLevel::kFullStride);
+  const auto input = utils::EnsureLayout(
+      "Reduction", saved_tensors[0], utils::StrideSupportLevel::kFullStride);
   const auto &reduced = saved_tensors[1];
 
   auto device = input->GetDevice().type();
@@ -99,7 +107,8 @@ std::vector<std::shared_ptr<Tensor>> Max::Backward(
 std::vector<std::shared_ptr<Tensor>> Min::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
-  const auto &input = input_tensors[0];
+  const auto input = utils::EnsureLayout(
+      "Reduction", input_tensors[0], utils::StrideSupportLevel::kFullStride);
 
   auto device = input->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
@@ -119,8 +128,10 @@ std::vector<std::shared_ptr<Tensor>> Min::Backward(
   CHECK_EQ(grad_outputs.size(), 1);
   auto saved_tensors = ctx_.GetSavedTensors();
   CHECK_EQ(saved_tensors.size(), 2);
-  const auto &grad_output = grad_outputs[0];
-  const auto &input = saved_tensors[0];
+  const auto grad_output = utils::EnsureLayout(
+      "Reduction", grad_outputs[0], utils::StrideSupportLevel::kFullStride);
+  const auto input = utils::EnsureLayout(
+      "Reduction", saved_tensors[0], utils::StrideSupportLevel::kFullStride);
   const auto &reduced = saved_tensors[1];
 
   auto device = input->GetDevice().type();

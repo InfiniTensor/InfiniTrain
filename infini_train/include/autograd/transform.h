@@ -111,6 +111,7 @@ class Split : public Function {
   const int64_t split_size_ = 0;
   const int dim_ = 0;
   std::vector<int64_t> input_dims_;
+  bool used_legacy_ = false;
 };
 
 class Stack : public Function {
@@ -170,6 +171,111 @@ class Slice : public Function {
   const std::vector<int64_t> starts_;
   const std::vector<int64_t> ends_;
   const std::vector<int64_t> steps_;
+  std::vector<int64_t> input_dims_;
+  bool used_legacy_ = false;
+};
+
+class Narrow : public Function {
+ public:
+  static constexpr char kType[] = "NarrowFunction";
+
+  Narrow(int64_t dim, int64_t start, int64_t length);
+  std::vector<std::shared_ptr<Tensor>> Forward(
+      const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
+  void SetupContext(
+      const std::vector<std::shared_ptr<Tensor>> &input_tensors,
+      const std::vector<std::shared_ptr<Tensor>> &output_tensors) override;
+  std::vector<std::shared_ptr<Tensor>> Backward(
+      const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
+
+ private:
+  int64_t dim_ = 0;
+  int64_t start_ = 0;
+  int64_t length_ = 0;
+  std::vector<int64_t> input_dims_;
+};
+
+class Permute : public Function {
+ public:
+  static constexpr char kType[] = "PermuteFunction";
+
+  explicit Permute(const std::vector<int64_t> &dims);
+  std::vector<std::shared_ptr<Tensor>> Forward(
+      const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
+  void SetupContext(
+      const std::vector<std::shared_ptr<Tensor>> &input_tensors,
+      const std::vector<std::shared_ptr<Tensor>> &output_tensors) override;
+  std::vector<std::shared_ptr<Tensor>> Backward(
+      const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
+
+ private:
+  std::vector<int64_t> dims_;
+  std::vector<int64_t> inv_dims_;
+};
+
+class View : public Function {
+ public:
+  static constexpr char kType[] = "ViewFunction";
+
+  explicit View(const std::vector<int64_t> &target_dims);
+  std::vector<std::shared_ptr<Tensor>> Forward(
+      const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
+  void SetupContext(
+      const std::vector<std::shared_ptr<Tensor>> &input_tensors,
+      const std::vector<std::shared_ptr<Tensor>> &output_tensors) override;
+  std::vector<std::shared_ptr<Tensor>> Backward(
+      const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
+
+ private:
+  std::vector<int64_t> target_dims_;
+  std::vector<int64_t> input_dims_;
+};
+
+class Reshape : public Function {
+ public:
+  static constexpr char kType[] = "ReshapeFunction";
+
+  explicit Reshape(const std::vector<int64_t> &target_dims);
+  std::vector<std::shared_ptr<Tensor>> Forward(
+      const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
+  void SetupContext(
+      const std::vector<std::shared_ptr<Tensor>> &input_tensors,
+      const std::vector<std::shared_ptr<Tensor>> &output_tensors) override;
+  std::vector<std::shared_ptr<Tensor>> Backward(
+      const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
+
+ private:
+  std::vector<int64_t> target_dims_;
+  std::vector<int64_t> input_dims_;
+};
+
+class Expand : public Function {
+ public:
+  static constexpr char kType[] = "ExpandFunction";
+
+  explicit Expand(const std::vector<int64_t> &target_sizes);
+  std::vector<std::shared_ptr<Tensor>> Forward(
+      const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
+  void SetupContext(
+      const std::vector<std::shared_ptr<Tensor>> &input_tensors,
+      const std::vector<std::shared_ptr<Tensor>> &output_tensors) override;
+  std::vector<std::shared_ptr<Tensor>> Backward(
+      const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
+
+ private:
+  std::vector<int64_t> target_sizes_;
+  std::vector<int64_t> input_dims_;
+};
+
+class Contiguous : public Function {
+ public:
+  static constexpr char kType[] = "ContiguousFunction";
+
+  Contiguous();
+  std::vector<std::shared_ptr<Tensor>> Forward(
+      const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
+  std::vector<std::shared_ptr<Tensor>> Backward(
+      const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 };
 
 }  // namespace infini_train::autograd

@@ -8,12 +8,20 @@
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
+#include "infini_train/include/utils/stride_feedback.h"
 
 namespace infini_train::autograd {
+namespace {
+std::shared_ptr<Tensor> GuardElem(const std::shared_ptr<Tensor> &t) {
+  return utils::EnsureLayout("Elementwise", t,
+                             utils::StrideSupportLevel::kFullStride);
+}
+}  // namespace
+
 std::vector<std::shared_ptr<Tensor>> Neg::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
-  const auto &input = input_tensors[0];
+  const auto input = GuardElem(input_tensors[0]);
 
   auto device = input->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
@@ -23,7 +31,7 @@ std::vector<std::shared_ptr<Tensor>> Neg::Forward(
 std::vector<std::shared_ptr<Tensor>> Neg::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
   CHECK_EQ(grad_outputs.size(), 1);
-  const auto &grad_output = grad_outputs[0];
+  const auto grad_output = GuardElem(grad_outputs[0]);
 
   auto device = grad_output->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
@@ -33,7 +41,7 @@ std::vector<std::shared_ptr<Tensor>> Neg::Backward(
 std::vector<std::shared_ptr<Tensor>> Reciprocal::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
-  const auto &input = input_tensors[0];
+  const auto input = GuardElem(input_tensors[0]);
 
   auto device = input->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
@@ -51,9 +59,9 @@ std::vector<std::shared_ptr<Tensor>> Reciprocal::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
   auto saved_tensors = ctx_.GetSavedTensors();
   CHECK_EQ(saved_tensors.size(), 1);
-  const auto &input = saved_tensors[0];
+  const auto input = GuardElem(saved_tensors[0]);
   CHECK_EQ(grad_outputs.size(), 1);
-  const auto &grad_output = grad_outputs[0];
+  const auto grad_output = GuardElem(grad_outputs[0]);
 
   auto device = input->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
@@ -63,7 +71,7 @@ std::vector<std::shared_ptr<Tensor>> Reciprocal::Backward(
 std::vector<std::shared_ptr<Tensor>> Sin::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
-  const auto &input = input_tensors[0];
+  const auto input = GuardElem(input_tensors[0]);
 
   auto device = input->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
@@ -81,9 +89,9 @@ std::vector<std::shared_ptr<Tensor>> Sin::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
   auto saved_tensors = ctx_.GetSavedTensors();
   CHECK_EQ(saved_tensors.size(), 1);
-  const auto &input = saved_tensors[0];
+  const auto input = GuardElem(saved_tensors[0]);
   CHECK_EQ(grad_outputs.size(), 1);
-  const auto &grad_output = grad_outputs[0];
+  const auto grad_output = GuardElem(grad_outputs[0]);
 
   auto device = input->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
@@ -93,7 +101,7 @@ std::vector<std::shared_ptr<Tensor>> Sin::Backward(
 std::vector<std::shared_ptr<Tensor>> Cos::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
-  const auto &input = input_tensors[0];
+  const auto input = GuardElem(input_tensors[0]);
 
   auto device = input->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
@@ -111,9 +119,9 @@ std::vector<std::shared_ptr<Tensor>> Cos::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
   auto saved_tensors = ctx_.GetSavedTensors();
   CHECK_EQ(saved_tensors.size(), 1);
-  const auto &input = saved_tensors[0];
+  const auto input = GuardElem(saved_tensors[0]);
   CHECK_EQ(grad_outputs.size(), 1);
-  const auto &grad_output = grad_outputs[0];
+  const auto grad_output = GuardElem(grad_outputs[0]);
 
   auto device = input->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
@@ -123,7 +131,7 @@ std::vector<std::shared_ptr<Tensor>> Cos::Backward(
 std::vector<std::shared_ptr<Tensor>> Tanh::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
-  const auto &input = input_tensors[0];
+  const auto input = GuardElem(input_tensors[0]);
 
   auto device = input->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
@@ -141,9 +149,9 @@ std::vector<std::shared_ptr<Tensor>> Tanh::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
   auto saved_tensors = ctx_.GetSavedTensors();
   CHECK_EQ(saved_tensors.size(), 1);
-  const auto &output = saved_tensors[0];
+  const auto output = GuardElem(saved_tensors[0]);
   CHECK_EQ(grad_outputs.size(), 1);
-  const auto &grad_output = grad_outputs[0];
+  const auto grad_output = GuardElem(grad_outputs[0]);
 
   auto device = output->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
@@ -153,7 +161,7 @@ std::vector<std::shared_ptr<Tensor>> Tanh::Backward(
 std::vector<std::shared_ptr<Tensor>> Pow::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
-  const auto &input = input_tensors[0];
+  const auto input = GuardElem(input_tensors[0]);
 
   auto device = input->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
@@ -171,9 +179,9 @@ std::vector<std::shared_ptr<Tensor>> Pow::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
   auto saved_tensors = ctx_.GetSavedTensors();
   CHECK_EQ(saved_tensors.size(), 1);
-  const auto &input = saved_tensors[0];
+  const auto input = GuardElem(saved_tensors[0]);
   CHECK_EQ(grad_outputs.size(), 1);
-  const auto &grad_output = grad_outputs[0];
+  const auto grad_output = GuardElem(grad_outputs[0]);
 
   auto device = input->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
@@ -183,7 +191,7 @@ std::vector<std::shared_ptr<Tensor>> Pow::Backward(
 std::vector<std::shared_ptr<Tensor>> Rsqrt::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
-  const auto &input = input_tensors[0];
+  const auto input = GuardElem(input_tensors[0]);
 
   auto device = input->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
@@ -201,9 +209,9 @@ std::vector<std::shared_ptr<Tensor>> Rsqrt::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
   auto saved_tensors = ctx_.GetSavedTensors();
   CHECK_EQ(saved_tensors.size(), 1);
-  const auto &input = saved_tensors[0];
+  const auto input = GuardElem(saved_tensors[0]);
   CHECK_EQ(grad_outputs.size(), 1);
-  const auto &grad_output = grad_outputs[0];
+  const auto grad_output = GuardElem(grad_outputs[0]);
 
   auto device = input->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
@@ -213,7 +221,7 @@ std::vector<std::shared_ptr<Tensor>> Rsqrt::Backward(
 std::vector<std::shared_ptr<Tensor>> Exp::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
-  const auto &input = input_tensors[0];
+  const auto input = GuardElem(input_tensors[0]);
 
   auto device = input->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
@@ -231,9 +239,9 @@ std::vector<std::shared_ptr<Tensor>> Exp::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
   auto saved_tensors = ctx_.GetSavedTensors();
   CHECK_EQ(saved_tensors.size(), 1);
-  const auto &output = saved_tensors[0];
+  const auto output = GuardElem(saved_tensors[0]);
   CHECK_EQ(grad_outputs.size(), 1);
-  const auto &grad_output = grad_outputs[0];
+  const auto grad_output = GuardElem(grad_outputs[0]);
 
   auto device = output->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
@@ -243,7 +251,7 @@ std::vector<std::shared_ptr<Tensor>> Exp::Backward(
 std::vector<std::shared_ptr<Tensor>> Log::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
-  const auto &input = input_tensors[0];
+  const auto input = GuardElem(input_tensors[0]);
 
   auto device = input->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
@@ -261,9 +269,9 @@ std::vector<std::shared_ptr<Tensor>> Log::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
   auto saved_tensors = ctx_.GetSavedTensors();
   CHECK_EQ(saved_tensors.size(), 1);
-  const auto &input = saved_tensors[0];
+  const auto input = GuardElem(saved_tensors[0]);
   CHECK_EQ(grad_outputs.size(), 1);
-  const auto &grad_output = grad_outputs[0];
+  const auto grad_output = GuardElem(grad_outputs[0]);
 
   auto device = input->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
@@ -273,8 +281,8 @@ std::vector<std::shared_ptr<Tensor>> Log::Backward(
 std::vector<std::shared_ptr<Tensor>> Equals::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 2);
-  const auto &input = input_tensors[0];
-  const auto &other = input_tensors[1];
+  const auto input = GuardElem(input_tensors[0]);
+  const auto other = GuardElem(input_tensors[1]);
 
   auto device = input->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
@@ -290,7 +298,7 @@ std::vector<std::shared_ptr<Tensor>> Equals::Backward(
 std::vector<std::shared_ptr<Tensor>> EqualsScalar::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
-  const auto &input = input_tensors[0];
+  const auto input = GuardElem(input_tensors[0]);
 
   auto device = input->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
@@ -306,8 +314,8 @@ std::vector<std::shared_ptr<Tensor>> EqualsScalar::Backward(
 std::vector<std::shared_ptr<Tensor>> Lt::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 2);
-  const auto &a = input_tensors[0];
-  const auto &b = input_tensors[1];
+  const auto a = GuardElem(input_tensors[0]);
+  const auto b = GuardElem(input_tensors[1]);
 
   auto device = a->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
@@ -323,7 +331,7 @@ std::vector<std::shared_ptr<Tensor>> Lt::Backward(
 std::vector<std::shared_ptr<Tensor>> LtScalar::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
-  const auto &input = input_tensors[0];
+  const auto input = GuardElem(input_tensors[0]);
 
   auto device = input->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
@@ -339,8 +347,8 @@ std::vector<std::shared_ptr<Tensor>> LtScalar::Backward(
 std::vector<std::shared_ptr<Tensor>> Le::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 2);
-  const auto &a = input_tensors[0];
-  const auto &b = input_tensors[1];
+  const auto a = GuardElem(input_tensors[0]);
+  const auto b = GuardElem(input_tensors[1]);
 
   auto device = a->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
@@ -356,7 +364,7 @@ std::vector<std::shared_ptr<Tensor>> Le::Backward(
 std::vector<std::shared_ptr<Tensor>> LeScalar::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
-  const auto &input = input_tensors[0];
+  const auto input = GuardElem(input_tensors[0]);
 
   auto device = input->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
@@ -372,8 +380,8 @@ std::vector<std::shared_ptr<Tensor>> LeScalar::Backward(
 std::vector<std::shared_ptr<Tensor>> Gt::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 2);
-  const auto &a = input_tensors[0];
-  const auto &b = input_tensors[1];
+  const auto a = GuardElem(input_tensors[0]);
+  const auto b = GuardElem(input_tensors[1]);
 
   auto device = a->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
@@ -389,7 +397,7 @@ std::vector<std::shared_ptr<Tensor>> Gt::Backward(
 std::vector<std::shared_ptr<Tensor>> GtScalar::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
-  const auto &input = input_tensors[0];
+  const auto input = GuardElem(input_tensors[0]);
 
   auto device = input->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
@@ -405,8 +413,8 @@ std::vector<std::shared_ptr<Tensor>> GtScalar::Backward(
 std::vector<std::shared_ptr<Tensor>> Ge::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 2);
-  const auto &a = input_tensors[0];
-  const auto &b = input_tensors[1];
+  const auto a = GuardElem(input_tensors[0]);
+  const auto b = GuardElem(input_tensors[1]);
 
   auto device = a->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
@@ -422,7 +430,7 @@ std::vector<std::shared_ptr<Tensor>> Ge::Backward(
 std::vector<std::shared_ptr<Tensor>> GeScalar::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
-  const auto &input = input_tensors[0];
+  const auto input = GuardElem(input_tensors[0]);
 
   auto device = input->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
@@ -438,8 +446,8 @@ std::vector<std::shared_ptr<Tensor>> GeScalar::Backward(
 std::vector<std::shared_ptr<Tensor>> Or::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 2);
-  const auto &a = input_tensors[0];
-  const auto &b = input_tensors[1];
+  const auto a = GuardElem(input_tensors[0]);
+  const auto b = GuardElem(input_tensors[1]);
 
   auto device = a->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
@@ -455,8 +463,8 @@ std::vector<std::shared_ptr<Tensor>> Or::Backward(
 std::vector<std::shared_ptr<Tensor>> And::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 2);
-  const auto &a = input_tensors[0];
-  const auto &b = input_tensors[1];
+  const auto a = GuardElem(input_tensors[0]);
+  const auto b = GuardElem(input_tensors[1]);
 
   auto device = a->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
@@ -472,8 +480,8 @@ std::vector<std::shared_ptr<Tensor>> And::Backward(
 std::vector<std::shared_ptr<Tensor>> Add::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 2);
-  const auto &a = input_tensors[0];
-  const auto &b = input_tensors[1];
+  const auto a = GuardElem(input_tensors[0]);
+  const auto b = GuardElem(input_tensors[1]);
 
   auto device = a->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
@@ -490,7 +498,7 @@ void Add::SetupContext(
 std::vector<std::shared_ptr<Tensor>> Add::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
   CHECK_EQ(grad_outputs.size(), 1);
-  const auto &grad_output = grad_outputs[0];
+  const auto grad_output = GuardElem(grad_outputs[0]);
 
   auto device = grad_output->GetDevice().type();
   auto [grad_a, grad_b] =
@@ -503,7 +511,7 @@ std::vector<std::shared_ptr<Tensor>> Add::Backward(
 std::vector<std::shared_ptr<Tensor>> AddScalar::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
-  const auto &input = input_tensors[0];
+  const auto input = GuardElem(input_tensors[0]);
 
   auto device = input->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
@@ -513,7 +521,7 @@ std::vector<std::shared_ptr<Tensor>> AddScalar::Forward(
 std::vector<std::shared_ptr<Tensor>> AddScalar::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
   CHECK_EQ(grad_outputs.size(), 1);
-  const auto &grad_output = grad_outputs[0];
+  const auto grad_output = GuardElem(grad_outputs[0]);
 
   auto device = grad_output->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
@@ -523,8 +531,8 @@ std::vector<std::shared_ptr<Tensor>> AddScalar::Backward(
 std::vector<std::shared_ptr<Tensor>> Sub::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 2);
-  const auto &a = input_tensors[0];
-  const auto &b = input_tensors[1];
+  const auto a = GuardElem(input_tensors[0]);
+  const auto b = GuardElem(input_tensors[1]);
 
   auto device = a->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
@@ -541,7 +549,7 @@ void Sub::SetupContext(
 std::vector<std::shared_ptr<Tensor>> Sub::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
   CHECK_EQ(grad_outputs.size(), 1);
-  const auto &grad_output = grad_outputs[0];
+  const auto grad_output = GuardElem(grad_outputs[0]);
 
   auto device = grad_output->GetDevice().type();
   auto [grad_a, grad_b] =
@@ -554,8 +562,8 @@ std::vector<std::shared_ptr<Tensor>> Sub::Backward(
 std::vector<std::shared_ptr<Tensor>> Mul::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 2);
-  const auto &a = input_tensors[0];
-  const auto &b = input_tensors[1];
+  const auto a = GuardElem(input_tensors[0]);
+  const auto b = GuardElem(input_tensors[1]);
 
   auto device = a->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
@@ -574,10 +582,10 @@ std::vector<std::shared_ptr<Tensor>> Mul::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
   auto saved_tensors = ctx_.GetSavedTensors();
   CHECK_EQ(saved_tensors.size(), 2);
-  const auto &a = saved_tensors[0];
-  const auto &b = saved_tensors[1];
+  const auto a = GuardElem(saved_tensors[0]);
+  const auto b = GuardElem(saved_tensors[1]);
   CHECK_EQ(grad_outputs.size(), 1);
-  const auto &grad_output = grad_outputs[0];
+  const auto grad_output = GuardElem(grad_outputs[0]);
 
   auto device = grad_output->GetDevice().type();
   auto [grad_a, grad_b] =
@@ -590,7 +598,7 @@ std::vector<std::shared_ptr<Tensor>> Mul::Backward(
 std::vector<std::shared_ptr<Tensor>> MulScalar::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
-  const auto &input = input_tensors[0];
+  const auto input = GuardElem(input_tensors[0]);
 
   auto device = input->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
@@ -600,7 +608,7 @@ std::vector<std::shared_ptr<Tensor>> MulScalar::Forward(
 std::vector<std::shared_ptr<Tensor>> MulScalar::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
   CHECK_EQ(grad_outputs.size(), 1);
-  const auto &grad_output = grad_outputs[0];
+  const auto grad_output = GuardElem(grad_outputs[0]);
 
   auto device = grad_output->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
@@ -610,8 +618,8 @@ std::vector<std::shared_ptr<Tensor>> MulScalar::Backward(
 std::vector<std::shared_ptr<Tensor>> Div::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 2);
-  const auto &a = input_tensors[0];
-  const auto &b = input_tensors[1];
+  const auto a = GuardElem(input_tensors[0]);
+  const auto b = GuardElem(input_tensors[1]);
 
   auto device = a->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
@@ -630,10 +638,10 @@ std::vector<std::shared_ptr<Tensor>> Div::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
   auto saved_tensors = ctx_.GetSavedTensors();
   CHECK_EQ(saved_tensors.size(), 2);
-  const auto &a = saved_tensors[0];
-  const auto &b = saved_tensors[1];
+  const auto a = GuardElem(saved_tensors[0]);
+  const auto b = GuardElem(saved_tensors[1]);
   CHECK_EQ(grad_outputs.size(), 1);
-  const auto &grad_output = grad_outputs[0];
+  const auto grad_output = GuardElem(grad_outputs[0]);
 
   auto device = grad_output->GetDevice().type();
   auto [grad_a, grad_b] =

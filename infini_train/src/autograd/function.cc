@@ -316,6 +316,13 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
     grad_outputs_[grad_output_idx] = std::move(grad_output);
     ++grad_outputs_reached_;
   } else {
+    if (!grad_outputs_.at(grad_output_idx)->IsContiguous()) {
+      grad_outputs_[grad_output_idx] =
+          grad_outputs_.at(grad_output_idx)->Contiguous();
+    }
+    if (!grad_output->IsContiguous()) {
+      grad_output = grad_output->Contiguous();
+    }
     auto kernel =
         Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
     kernel.Call<void>(grad_output, 1.0f, grad_outputs_.at(grad_output_idx));

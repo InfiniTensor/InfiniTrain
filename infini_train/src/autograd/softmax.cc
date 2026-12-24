@@ -5,12 +5,14 @@
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
+#include "infini_train/include/utils/stride_feedback.h"
 
 namespace infini_train::autograd {
 std::vector<std::shared_ptr<Tensor>> Softmax::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
-  const auto &input = input_tensors[0];
+  const auto input = utils::EnsureLayout(
+      "Softmax", input_tensors[0], utils::StrideSupportLevel::kContiguousOnly);
 
   auto device = input->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
@@ -30,7 +32,8 @@ std::vector<std::shared_ptr<Tensor>> Softmax::Backward(
   CHECK_EQ(saved_tensors.size(), 1);
   const auto &output = saved_tensors[0];
   CHECK_EQ(grad_outputs.size(), 1);
-  const auto &grad_output = grad_outputs[0];
+  const auto grad_output = utils::EnsureLayout(
+      "Softmax", grad_outputs[0], utils::StrideSupportLevel::kContiguousOnly);
 
   auto device = output->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(

@@ -33,6 +33,9 @@ std::vector<std::shared_ptr<Tensor>> AccumulateGrad::Backward(
   core::DeviceGuard guard(device);
 
   if (grad_output) {
+    if (!grad_output->IsContiguous()) {
+      grad_output = grad_output->Contiguous();
+    }
     if (grad_output->Dtype() != tensor_->Dtype()) {
       LOG(WARNING) << "AccumulateGrad: grad dtype ("
                    << kDataTypeToDesc.at(grad_output->Dtype())
