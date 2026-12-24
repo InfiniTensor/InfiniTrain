@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "infini_train/include/autograd/function.h"
+#include "infini_train/include/core/stride_feedback.h"
 
 namespace infini_train {
 class Tensor;
@@ -17,6 +18,15 @@ class Matmul : public Function {
   static constexpr char kType[] = "MatmulFunction";
 
   Matmul() : Function(kType) {}
+
+  bool AcceptsNonContiguousInputs(
+      Device::DeviceType device_type) const override {
+    return core::BackendSupportsStridedOp(device_type, core::StridedOp::kMatmul);
+  }
+  bool AcceptsNonContiguousGradOutputs(
+      Device::DeviceType device_type) const override {
+    return core::BackendSupportsStridedOp(device_type, core::StridedOp::kMatmul);
+  }
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;

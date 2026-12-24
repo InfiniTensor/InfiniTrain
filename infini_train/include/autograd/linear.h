@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "infini_train/include/autograd/function.h"
+#include "infini_train/include/core/stride_feedback.h"
 
 namespace infini_train {
 class Tensor;
@@ -17,6 +18,15 @@ class Linear : public Function {
   static constexpr char kType[] = "LinearFunction";
 
   Linear() : Function(kType) {}
+
+  bool AcceptsNonContiguousInputs(
+      Device::DeviceType device_type) const override {
+    return core::BackendSupportsStridedOp(device_type, core::StridedOp::kLinear);
+  }
+  bool AcceptsNonContiguousGradOutputs(
+      Device::DeviceType device_type) const override {
+    return core::BackendSupportsStridedOp(device_type, core::StridedOp::kLinear);
+  }
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
