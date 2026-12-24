@@ -12,10 +12,16 @@
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
 
+#include "infini_train/src/kernels/cpu/amp_compat.h"
+
 namespace infini_train::kernels::cpu {
 
-std::shared_ptr<Tensor> MatmulForward(const std::shared_ptr<Tensor> &input,
-                                      const std::shared_ptr<Tensor> &other) {
+std::shared_ptr<Tensor> MatmulForward(std::shared_ptr<Tensor> input,
+                                      std::shared_ptr<Tensor> other) {
+  // AMP: widen autocast inputs to FP32 for CPU reference kernels.
+  input = ToFloat32(input);
+  other = ToFloat32(other);
+
   /*
   output[*, m, n] = input[*, m, k] * other[*, k, n]
   */
@@ -60,9 +66,12 @@ std::shared_ptr<Tensor> MatmulForward(const std::shared_ptr<Tensor> &input,
 }
 
 std::shared_ptr<Tensor> MatmulBackwardInput(
-    const std::shared_ptr<Tensor> &other,
-    const std::shared_ptr<Tensor> &grad_output,
+    std::shared_ptr<Tensor> other, std::shared_ptr<Tensor> grad_output,
     const std::vector<int64_t> &input_dims) {
+  // AMP: widen autocast inputs to FP32 for CPU reference kernels.
+  other = ToFloat32(other);
+  grad_output = ToFloat32(grad_output);
+
   /*
   grad_input[*, m, k] = grad_output[*, m, n] * other[*, k, n]^T
   */
@@ -104,9 +113,12 @@ std::shared_ptr<Tensor> MatmulBackwardInput(
 }
 
 std::shared_ptr<Tensor> MatmulBackwardOther(
-    const std::shared_ptr<Tensor> &input1,
-    const std::shared_ptr<Tensor> &grad_output,
+    std::shared_ptr<Tensor> input1, std::shared_ptr<Tensor> grad_output,
     const std::vector<int64_t> &other_dims) {
+  // AMP: widen autocast inputs to FP32 for CPU reference kernels.
+  input1 = ToFloat32(input1);
+  grad_output = ToFloat32(grad_output);
+
   /*
   grad_other[*, k, n] = input[*, m, k]^T * grad_output[*, m, n]
   */
