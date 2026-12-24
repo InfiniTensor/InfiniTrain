@@ -136,6 +136,25 @@ class Permute : public Function {
   std::vector<int64_t> inverse_;
 };
 
+class Expand : public Function {
+ public:
+  static constexpr char kType[] = "ExpandFunction";
+
+  explicit Expand(const std::vector<int64_t> &shape)
+      : Function(kType), shape_(shape) {}
+  bool SupportsStridedInput(const Tensor &) const override;
+  bool SupportsStridedGradOutput(const Tensor &input) const override;
+  std::vector<std::shared_ptr<Tensor>> Forward(
+      const std::vector<std::shared_ptr<Tensor>> &inputs) override;
+  std::vector<std::shared_ptr<Tensor>> Backward(
+      const std::vector<std::shared_ptr<Tensor>> &grads) override;
+
+ private:
+  std::vector<int64_t> shape_;
+  std::vector<int64_t> input_shape_;
+  std::vector<int64_t> reduced_axes_;
+};
+
 class Mask : public Function {
  public:
   static constexpr char kType[] = "MaskFunction";

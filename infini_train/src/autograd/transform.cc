@@ -298,6 +298,94 @@ std::vector<std::shared_ptr<Tensor>> Permute::Backward(
   return {PermuteStorage(*grad_outputs[0], inverse_)};
 }
 
+bool Expand::SupportsStridedGradOutput(const Tensor &input) const {
+  return input.GetDevice().IsCUDA() && input.Dims().size() <= 8;
+}
+
+bool Expand::SupportsStridedInput(const Tensor &) const { return true; }
+
+std::vector<std::shared_ptr<Tensor>> Expand::Forward(
+    const std::vector<std::shared_ptr<Tensor>> &inputs) {
+  const auto &input = inputs.at(0);
+  input_shape_ = input->Dims();
+  reduced_axes_.clear();
+  CHECK_GE(shape_.size(), input_shape_.size());
+  const auto padding = shape_.size() - input_shape_.size();
+  std::vector<int64_t> strides(shape_.size());
+  for (size_t i = 0; i < shape_.size(); ++i) {
+    const auto current = i < padding ? 1 : input_shape_[i - padding];
+    if (shape_[i] == -1 && i >= padding) shape_[i] = current;
+    CHECK_GE(shape_[i], 0);
+    CHECK(current == 1 || current == shape_[i]) << "Expand extent mismatch";
+    if (i >= padding && current == shape_[i]) {
+      strides[i] = input->Strides()[i - padding];
+    }
+    if (current != shape_[i]) reduced_axes_.push_back(static_cast<int64_t>(i));
+  }
+  for (size_t i = padding; i-- > 0;) {
+    if (shape_[i] == 1 && i + 1 < shape_.size()) {
+      CHECK(shape_[i + 1] == 0 ||
+            strides[i + 1] <=
+                std::numeric_limits<int64_t>::max() / shape_[i + 1]);
+      strides[i] = shape_[i + 1] * strides[i + 1];
+    }
+  }
+  return {std::make_shared<Tensor>(*input, 0, shape_, strides)};
+}
+
+std::vector<std::shared_ptr<Tensor>> Expand::Backward(
+    const std::vector<std::shared_ptr<Tensor>> &grads) {
+  auto grad = grads.at(0);
+  if (grad->NumElements() == 0) {
+    auto empty = std::make_shared<Tensor>(input_shape_, grad->Dtype(),
+                                          grad->GetDevice());
+    if (empty->NumElements() > 0) empty->Fill(0.0f);
+    return {empty};
+  }
+  const auto dtype = grad->Dtype();
+  const bool low_precision =
+      dtype == DataType::kBFLOAT16 || dtype == DataType::kFLOAT16;
+  if (low_precision && reduced_axes_.size() > 1 && grad->GetDevice().IsCUDA() &&
+      grad->Dims().size() <= 8) {
+    size_t repeats = 1;
+    for (auto axis : reduced_axes_) repeats *= grad->Dims()[axis];
+    const size_t rows = grad->NumElements() / repeats;
+    // A block per output underfills the GPU on very long reductions with few
+    // rows. Keep the parallel staged reduction for that regime; both paths
+    // round only once.
+    if (rows >= 128 || repeats <= 8192) {
+      VLOG(2) << "Expand backward path=joint-fp32 rows=" << rows
+              << " repeats=" << repeats;
+      return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+          {grad->GetDevice().type(), "SumExpandedGradient"}, grad,
+          input_shape_)};
+    }
+    VLOG(2) << "Expand backward path=staged-fp32 rows=" << rows
+            << " repeats=" << repeats;
+  }
+  const bool promote =
+      low_precision && !reduced_axes_.empty() &&
+      (!grad->GetDevice().IsCUDA() || reduced_axes_.size() > 1);
+  if (promote)
+    grad = std::make_shared<Tensor>(grad->ToData(DataType::kFLOAT32));
+  for (const auto axis : reduced_axes_) {
+    if (grad->GetDevice().IsCUDA()) {
+      auto reduced_shape = grad->Dims();
+      reduced_shape[axis] = 1;
+      auto kernel = Dispatcher::Instance().GetKernel(
+          {grad->GetDevice().type(), "RepeatInterleaveBackward"});
+      grad =
+          kernel.Call<std::shared_ptr<Tensor>, const std::shared_ptr<Tensor> &,
+                      const std::vector<int64_t> &, int64_t>(
+              grad, reduced_shape, axis);
+    } else {
+      grad = grad->Sum(axis, true);
+    }
+  }
+  if (promote) grad = std::make_shared<Tensor>(grad->ToData(dtype));
+  return {grad->Reshape(input_shape_)};
+}
+
 std::vector<std::shared_ptr<Tensor>> Mask::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);

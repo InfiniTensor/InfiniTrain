@@ -987,6 +987,11 @@ std::vector<std::shared_ptr<Tensor>> Tensor::SplitPackedQKV(
   return Split(std::vector<int64_t>(widths.begin(), widths.end()), -1);
 }
 
+std::shared_ptr<Tensor> Tensor::Expand(const std::vector<int64_t> &shape) {
+  return std::make_shared<autograd::Expand>(shape)->Apply(
+      {shared_from_this()})[0];
+}
+
 std::shared_ptr<Tensor> Tensor::Permute(const std::vector<int64_t> &order) {
   return std::make_shared<autograd::Permute>(order)->Apply(
       {shared_from_this()})[0];

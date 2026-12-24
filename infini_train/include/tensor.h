@@ -167,6 +167,7 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
 
   std::shared_ptr<Tensor> Transpose(int dim0, int dim1);
   std::shared_ptr<Tensor> Permute(const std::vector<int64_t> &order);
+  std::shared_ptr<Tensor> Expand(const std::vector<int64_t> &shape);
   std::shared_ptr<Tensor> Reshape(const std::vector<int64_t> &shape);
   std::vector<std::shared_ptr<Tensor>> SplitPackedQKV(
       const std::array<int64_t, 3> &widths);

@@ -1,8 +1,13 @@
 #include <algorithm>
+#include <array>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <numeric>
+#include <type_traits>
 #include <vector>
+
+#include <cub/block/block_reduce.cuh>
 
 #include "infini_train/include/common/cuda/common_cuda.h"
 #include "infini_train/include/common/cuda/kernel_helper.cuh"
@@ -12,6 +17,7 @@
 
 #include "infini_train/src/core/runtime/cuda/cuda_dispatch.h"
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
+#include "infini_train/src/kernels/cuda/common/strided_layout.cuh"
 
 namespace infini_train::kernels::cuda {
 
@@ -489,8 +495,10 @@ template <typename T>
 __global__ void RepeatInterleaveBackwardKernel(const T *grad_output,
                                                T *grad_input, int64_t outer,
                                                int64_t dim_size, int64_t inner,
-                                               int64_t repeat) {
-  int64_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+                                               int64_t repeat,
+                                               StridedIterator<1> outer_layout,
+                                               int64_t repeat_stride) {
+  int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   int64_t total = outer * dim_size * inner;
   if (idx >= total) {
     return;
@@ -502,12 +510,15 @@ __global__ void RepeatInterleaveBackwardKernel(const T *grad_output,
   int64_t o = i / dim_size;
   int64_t di = i % dim_size;
 
-  T sum = T(0);
+  const auto first = (o * dim_size + di) * repeat * inner + j;
+  const auto base = outer_layout.rank ? outer_layout.Offset(first) : first;
+  using Acc = std::conditional_t<
+      std::is_same_v<T, __nv_bfloat16> || std::is_same_v<T, __half>, float, T>;
+  Acc sum = Acc(0);
   for (int64_t r = 0; r < repeat; ++r) {
-    int64_t out_idx = ((o * dim_size * repeat + di * repeat + r) * inner) + j;
-    sum += grad_output[out_idx];
+    sum += common::cuda::Cast<Acc>(grad_output[base + r * repeat_stride]);
   }
-  grad_input[idx] = sum;
+  grad_input[idx] = common::cuda::Cast<T>(sum);
 }
 
 std::shared_ptr<Tensor> RepeatInterleaveBackward(
@@ -516,19 +527,19 @@ std::shared_ptr<Tensor> RepeatInterleaveBackward(
   CHECK_GE(dim, 0);
   CHECK_LT(dim, input_dims.size());
 
-  const int64_t outer =
-      std::accumulate(input_dims.begin(), input_dims.begin() + dim, 1,
-                      std::multiplies<int64_t>());
-  const int64_t inner =
-      std::accumulate(input_dims.begin() + dim + 1, input_dims.end(), 1,
-                      std::multiplies<int64_t>());
   const int64_t dim_size = input_dims[dim];
-
-  int64_t repeat = grad_output->Dims()[dim] / dim_size;
-  CHECK_EQ(grad_output->Dims()[dim], dim_size * repeat);
 
   auto grad_input = std::make_shared<Tensor>(input_dims, grad_output->Dtype(),
                                              grad_output->GetDevice());
+  if (!grad_input->NumElements()) return grad_input;
+  const int64_t outer =
+      std::accumulate(input_dims.begin(), input_dims.begin() + dim, int64_t{1},
+                      std::multiplies<int64_t>());
+  const int64_t inner =
+      std::accumulate(input_dims.begin() + dim + 1, input_dims.end(),
+                      int64_t{1}, std::multiplies<int64_t>());
+  int64_t repeat = grad_output->Dims()[dim] / dim_size;
+  CHECK_EQ(grad_output->Dims()[dim], dim_size * repeat);
 
   int64_t total_elements = outer * dim_size * inner;
   int threads_per_block = 256;
@@ -543,17 +554,85 @@ std::shared_ptr<Tensor> RepeatInterleaveBackward(
   core::cuda::DispatchCudaFunc<INFINI_ALL_NUMERIC_TYPES>(
       grad_output->Dtype(),
       [=]<typename T>() {
-        grad_input->Fill(0.0);
+        const auto layout =
+            grad_output->IsContiguous()
+                ? StridedIterator<1>{}
+                : StridedIterator<1>::From(*grad_output, {grad_output.get()});
         RepeatInterleaveBackwardKernel<<<num_blocks, threads_per_block, 0,
                                          cuda_stream>>>(
             static_cast<const T *>(grad_output->DataPtr()),
             static_cast<T *>(grad_input->DataPtr()), outer, dim_size, inner,
-            repeat);
+            repeat, layout, grad_output->Strides()[dim]);
       },
       "CUDA RepeatInterleaveBackward");
 
   return grad_input;
 }
+// Each block produces one source element. Only expanded coordinates vary
+// in the inner sum; all reductions accumulate in FP32 before one final cast.
+template <typename T, int Threads>
+__global__ void SumExpandedGradientKernel(const T *dy, T *dx,
+                                          StridedIterator<1> outer,
+                                          StridedIterator<1> reduced,
+                                          size_t repeats, size_t rows) {
+  using Reduce = cub::BlockReduce<float, Threads>;
+  __shared__ typename Reduce::TempStorage scratch;
+  for (size_t row = blockIdx.x; row < rows; row += gridDim.x) {
+    const size_t base = outer.Offset(row);
+    float sum = 0.f;
+    for (size_t r = threadIdx.x; r < repeats; r += Threads) {
+      sum += common::cuda::Cast<float>(dy[base + reduced.Offset(r)]);
+    }
+    const float total = Reduce(scratch).Sum(sum);
+    if (threadIdx.x == 0) dx[row] = common::cuda::Cast<T>(total);
+    __syncthreads();
+  }
+}
+
+std::shared_ptr<Tensor> SumExpandedGradient(std::shared_ptr<Tensor> grad,
+                                            std::vector<int64_t> shape) {
+  const auto device = grad->GetDevice();
+  auto out = std::make_shared<Tensor>(shape, grad->Dtype(), device);
+  const size_t rows = out->NumElements();
+  CHECK_GT(rows, 0u);
+  StridedIterator<1> outer, reduced;
+  std::vector<int> axes;
+  const auto padding = grad->Dims().size() - shape.size();
+  for (size_t i = 0; i < grad->Dims().size(); ++i) {
+    const auto size = i < padding ? 1 : shape[i - padding];
+    if (size != grad->Dims()[i]) {
+      axes.push_back(i);
+    } else {
+      CHECK(outer.Append(*grad, i, {grad.get()}));
+    }
+  }
+  // Preserve the previous reduction order (smallest physical stride first).
+  std::sort(axes.begin(), axes.end(), [&](int a, int b) {
+    return grad->Strides()[a] > grad->Strides()[b];
+  });
+  for (auto axis : axes) {
+    CHECK(reduced.Append(*grad, axis, {grad.get()}));
+  }
+  outer.narrow = outer.Fits32();
+  reduced.narrow = reduced.Fits32();
+  const auto stream =
+      static_cast<core::cuda::CudaStream *>(
+          core::GetDeviceGuardImpl(device.type())->GetStream(device))
+          ->cuda_stream();
+  constexpr int threads = 128;
+  core::cuda::DispatchCudaFunc<DataType::kBFLOAT16, DataType::kFLOAT16>(
+      grad->Dtype(),
+      [&]<typename T>() {
+        SumExpandedGradientKernel<T, threads>
+            <<<std::min<size_t>(rows, 65535), threads, 0, stream>>>(
+                static_cast<const T *>(grad->DataPtr()),
+                static_cast<T *>(out->DataPtr()), outer, reduced,
+                grad->NumElements() / rows, rows);
+      },
+      "CUDA SumExpandedGradient");
+  return out;
+}
+
 }  // namespace infini_train::kernels::cuda
 
 #define REGISTER_CUDA_TRANSFORM_KERNEL(kernel_name)                     \
@@ -568,5 +647,6 @@ REGISTER_CUDA_TRANSFORM_KERNEL(MaskForward)
 REGISTER_CUDA_TRANSFORM_KERNEL(MaskBackward)
 REGISTER_CUDA_TRANSFORM_KERNEL(RepeatInterleaveForward)
 REGISTER_CUDA_TRANSFORM_KERNEL(RepeatInterleaveBackward)
+REGISTER_CUDA_TRANSFORM_KERNEL(SumExpandedGradient)
 
 #undef REGISTER_CUDA_TRANSFORM_KERNEL

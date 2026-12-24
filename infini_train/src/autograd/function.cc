@@ -56,7 +56,7 @@ void LogLayoutPayload(std::string_view type, std::string_view region,
                       bool backward) {
   if (type != View::kType && type != Reshape::kType &&
       type != Contiguous::kType && type != Transpose::kType &&
-      type != Permute::kType && type != Slice::kType &&
+      type != Permute::kType && type != Slice::kType && type != Expand::kType &&
       type != Split::kType && type != RepeatInterleave::kType &&
       type != Stack::kType)
     return;

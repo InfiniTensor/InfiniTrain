@@ -149,6 +149,27 @@ TEST_P(TensorOpTest, PackedQKVAccumulatesSharedBranches) {
                                {0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1});
 }
 
+TEST_P(TensorOpTest, ExpandUsesZeroStrideAndReducesBroadcastGradient) {
+  const float data[]{1, 2};
+  auto base = std::make_shared<Tensor>(data, std::vector<int64_t>{1, 2},
+                                       DataType::kFLOAT32, GetDevice());
+  base->set_requires_grad(true);
+  auto expanded = base->Expand({3, -1});
+  EXPECT_EQ(expanded->DataPtr(), base->DataPtr());
+  EXPECT_EQ(expanded->Strides(), (std::vector<int64_t>{0, 1}));
+  test::ExpectTensorFloatEqual(expanded->Detach()->Contiguous(),
+                               {1, 2, 1, 2, 1, 2});
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  expanded->Fill(3.f);
+  test::ExpectTensorFloatEqual(base, {3, 3});
+  auto src = std::make_shared<Tensor>(expanded->Dims(), expanded->Dtype(),
+                                      GetDevice());
+  EXPECT_DEATH(expanded->CopyFrom(src), "Cannot write");
+  expanded->Sum(1)->Sum(0)->Backward();
+  ASSERT_NE(base->grad(), nullptr);
+  test::ExpectTensorFloatEqual(base->grad(), {3, 3});
+}
+
 TEST_P(TensorOpTest, StridedViewChainPreservesStorageAndGradientOrder) {
   auto x = std::make_shared<Tensor>(std::vector<int64_t>{2, 6},
                                     DataType::kFLOAT32, GetDevice(), true);
@@ -327,6 +348,29 @@ TEST_P(TensorOpTest, SavedAliasDetectsMutation) {
   EXPECT_DEATH(squared->Backward(), "modified in place");
 }
 
+TEST_P(TensorOpTest, StridedReductionReadsLogicalRowsAndGradients) {
+  const float a[]{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
+  auto x = std::make_shared<Tensor>(a, std::vector<int64_t>{2, 2, 3},
+                                    DataType::kFLOAT32, GetDevice())
+               ->RequiresGrad();
+  const float g[]{1, 2, 3, 4};
+  auto dy = std::make_shared<Tensor>(g, std::vector<int64_t>{2, 2}, x->Dtype(),
+                                     GetDevice())
+                ->Transpose(0, 1);
+  auto y = x->Transpose(1, 2);
+  test::ExpectTensorFloatEqual(y->Sum(1, true), {3, 12, 21, 30});
+  test::ExpectTensorFloatEqual(y->Mean(1), {1, 4, 7, 10});
+  test::ExpectTensorFloatEqual(y->Min(1), {0, 3, 6, 9});
+  auto mx = y->Max(1);
+  test::ExpectTensorFloatEqual(mx, {2, 5, 8, 11});
+  mx->Backward(dy);
+  test::ExpectTensorFloatEqual(x->grad(), {0, 0, 1, 0, 0, 3, 0, 0, 2, 0, 0, 4});
+  auto singleton = std::make_shared<Tensor>(std::vector<int64_t>{1, 4},
+                                            x->Dtype(), GetDevice());
+  singleton->Fill(2.f);
+  test::ExpectTensorFloatEqual(singleton->Expand({3, 4})->Sum(0), 6.f);
+}
+
 TEST_P(TensorOpTest, PublicViewsBackwardAndAdam) {
   auto base = std::make_shared<Tensor>(std::vector<int64_t>{2, 4},
                                        DataType::kFLOAT32, GetDevice(), true);
@@ -387,6 +431,30 @@ TEST_P(TensorOpTest, ExplicitFloatingCastBackpropagatesToSource) {
   test::ExpectTensorNear(x, 2.99f, 2e-6f);
 }
 
+TEST_P(TensorOpTest, ExpandAccumulatesLowPrecisionInFloat) {
+  for (int64_t n : {1, 4, 256, 512, 1024}) {
+    auto x = std::make_shared<Tensor>(std::vector<int64_t>{1},
+                                      DataType::kBFLOAT16, GetDevice(), true);
+    auto dy = std::make_shared<Tensor>(std::vector<int64_t>{n}, x->Dtype(),
+                                       GetDevice());
+    dy->Fill(1.f);
+    x->Expand({n})->Backward(dy);
+    ASSERT_NE(x->grad(), nullptr);
+    EXPECT_EQ(x->grad()->Dtype(), x->Dtype());
+    test::ExpectTensorFloatEqual(
+        std::make_shared<Tensor>(x->grad()->To(DataType::kFLOAT32)),
+        static_cast<float>(n));
+  }
+  auto x = std::make_shared<Tensor>(std::vector<int64_t>{1, 2, 1},
+                                    DataType::kBFLOAT16, GetDevice(), true);
+  auto dy = std::make_shared<Tensor>(std::vector<int64_t>{513, 2, 3},
+                                     x->Dtype(), GetDevice());
+  dy->Fill(1.f);
+  x->Expand({3, 2, 513})->Backward(dy->Transpose(0, 2));
+  test::ExpectTensorFloatEqual(
+      std::make_shared<Tensor>(x->grad()->To(DataType::kFLOAT32)), 1536.f);
+}
+
 TEST_P(TensorOpTest, CastBranchesPreserveViewsAndDetachIntegers) {
   auto x = std::make_shared<Tensor>(std::vector<int64_t>{3, 4},
                                     DataType::kFLOAT32, GetDevice(), true);
@@ -432,6 +500,20 @@ TEST_P(TensorOpTest, CoalescedAndIrregularHighRanks) {
                                     GetDevice());
   test::ExpectTensorFloatEqual(
       y->Permute({8, 7, 6, 5, 4, 3, 2, 1, 0})->Contiguous(), expected);
+}
+
+TEST_P(TensorOpTest, LayoutQueriesAndSingletonStrides) {
+  auto x = std::make_shared<Tensor>(std::vector<int64_t>{3, 4},
+                                    DataType::kFLOAT32, GetDevice());
+  auto tr = x->Transpose(0, 1);
+  auto gap = x->Narrow(1, 0, 2);
+  EXPECT_TRUE(tr->IsNonOverlappingAndDense());
+  EXPECT_TRUE(gap->IsNonOverlapping());
+  EXPECT_FALSE(gap->IsNonOverlappingAndDense());
+  auto singleton = tr->Unsqueeze(0);
+  EXPECT_EQ(singleton->Strides(), (std::vector<int64_t>{4, 1, 4}));
+  EXPECT_TRUE(singleton->SharesStorageWith(*x));
+  EXPECT_EQ(x->Expand({1, 3, 4})->Strides(), (std::vector<int64_t>{12, 4, 1}));
 }
 
 TEST_P(TensorOpTest, RebindingAndOverlappingCopiesShareWriteVersion) {
@@ -492,6 +574,32 @@ TEST_P(TensorOpTest, StridedTransfersKeepPaddingAndOffsets) {
   auto packed = d->Transpose(0, 1)->ToData(Device());
   test::ExpectTensorFloatEqual(std::make_shared<Tensor>(packed),
                                {-1, -1, -1, 1, 5, 9, 1, 5, 9, 2, 6, 10});
+}
+
+TEST_P(TensorOpTest, ExtremaPreserveSavedDtypeWithMixedGradients) {
+  if (!GetDevice().IsCUDA()) GTEST_SKIP();
+  const float data[]{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
+  const float grad[]{1, 2, 3, 4};
+  auto fp = std::make_shared<Tensor>(data, std::vector<int64_t>{2, 2, 3},
+                                     DataType::kFLOAT32, GetDevice());
+  auto dy = std::make_shared<Tensor>(grad, std::vector<int64_t>{2, 2},
+                                     DataType::kFLOAT32, GetDevice())
+                ->Transpose(0, 1);
+  auto residual =
+      std::make_shared<Tensor>(dy->Dims(), dy->Dtype(), GetDevice());
+  residual->Fill(1.f);
+  for (bool maximum : {false, true}) {
+    auto x = std::make_shared<Tensor>(fp->ToData(DataType::kBFLOAT16))
+                 ->RequiresGrad();
+    auto y = x->Transpose(1, 2);
+    auto z = maximum ? y->Max(1) : y->Min(1);
+    z->Add(residual)->Backward(dy);
+    ASSERT_NE(x->grad(), nullptr);
+    test::ExpectTensorFloatEqual(
+        std::make_shared<Tensor>(x->grad()->ToData(DataType::kFLOAT32)),
+        maximum ? std::vector<float>{0, 0, 1, 0, 0, 3, 0, 0, 2, 0, 0, 4}
+                : std::vector<float>{1, 0, 0, 3, 0, 0, 2, 0, 0, 4, 0, 0});
+  }
 }
 
 INFINI_TRAIN_REGISTER_TEST(TensorOpTest);

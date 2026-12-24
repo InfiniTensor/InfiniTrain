@@ -10,6 +10,14 @@
 #include "infini_train/include/tensor.h"
 
 namespace infini_train::autograd {
+bool Reduction::SupportsStridedInput(const Tensor &input) const {
+  return input.GetDevice().IsCUDA() && input.Dims().size() <= 8;
+}
+
+bool Reduction::SupportsStridedGradOutput(const Tensor &grad) const {
+  return SupportsStridedInput(grad);
+}
+
 std::vector<std::shared_ptr<Tensor>> Mean::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
