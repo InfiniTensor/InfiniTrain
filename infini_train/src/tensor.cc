@@ -800,10 +800,25 @@ std::shared_ptr<Tensor> Tensor::Max(int64_t dim, bool keep_dim) {
 }
 
 std::vector<std::shared_ptr<Tensor>> Tensor::Split(int split_size, int dim) {
-  if (dim < 0) {
-    dim += dims_.size();
-  }
+  CHECK_GE(split_size, 0);
   return std::make_shared<autograd::Split>(split_size, dim)
+      ->Apply({shared_from_this()});
+}
+
+std::vector<std::shared_ptr<Tensor>> Tensor::Split(
+    const std::vector<int64_t> &sizes, int dim) {
+  return std::make_shared<autograd::Split>(sizes, dim)
+      ->Apply({shared_from_this()});
+}
+
+std::vector<std::shared_ptr<Tensor>> Tensor::Chunk(int chunks, int dim) {
+  CHECK_GT(chunks, 0);
+  if (dim < 0) dim += static_cast<int>(dims_.size());
+  CHECK(dim >= 0 && dim < static_cast<int>(dims_.size()));
+  const auto extent = dims_[dim];
+  if (!extent) return Split(std::vector<int64_t>(chunks, 0), dim);
+  return std::make_shared<autograd::Split>(
+             extent / chunks + (extent % chunks != 0), dim)
       ->Apply({shared_from_this()});
 }
 
@@ -965,6 +980,11 @@ std::shared_ptr<Tensor> Tensor::Narrow(int64_t dim, int64_t start,
 std::shared_ptr<Tensor> Tensor::SliceView(int64_t dim, int64_t start,
                                           int64_t end, int64_t step) {
   return Slice(dim, start, end, step);
+}
+
+std::vector<std::shared_ptr<Tensor>> Tensor::SplitPackedQKV(
+    const std::array<int64_t, 3> &widths) {
+  return Split(std::vector<int64_t>(widths.begin(), widths.end()), -1);
 }
 
 std::shared_ptr<Tensor> Tensor::Permute(const std::vector<int64_t> &order) {

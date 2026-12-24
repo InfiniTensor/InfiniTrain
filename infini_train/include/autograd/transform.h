@@ -179,7 +179,12 @@ class Split : public Function {
 
   Split(int64_t split_size, int dim = 0)
       : Function(kType), split_size_(split_size), dim_(dim) {}
+  Split(const std::vector<int64_t> &sizes, int dim)
+      : Function(kType), sizes_(sizes), dim_(dim) {}
+  bool SupportsStridedInput(const Tensor &) const override;
+  bool AllowsUnusedOutputs() const override;
 
+  bool SupportsStridedGradOutput(const Tensor &) const override;
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
   void SetupContext(
@@ -189,9 +194,16 @@ class Split : public Function {
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
  private:
-  const int64_t split_size_ = 0;
-  const int dim_ = 0;
+  int64_t split_size_ = -1;
+  std::vector<int64_t> sizes_;
+  int dim_ = 0;
   std::vector<int64_t> input_dims_;
+};
+
+class SplitPackedQKV : public Split {
+ public:
+  explicit SplitPackedQKV(const std::array<int64_t, 3> &widths)
+      : Split(std::vector<int64_t>(widths.begin(), widths.end()), -1) {}
 };
 
 class Stack : public Function {
@@ -200,6 +212,7 @@ class Stack : public Function {
 
   Stack(int64_t dim) : Function(kType), dim_(dim) {}
 
+  bool SupportsStridedGradOutput(const Tensor &input) const override;
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
   void SetupContext(

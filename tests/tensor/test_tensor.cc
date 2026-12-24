@@ -121,6 +121,34 @@ TEST_P(TensorOpTest, PermuteAndStepSliceKeepStorageAndGradients) {
                                {0, 19, 2, 19, 4, 19, 6, 19, 8, 19, 10, 19});
 }
 
+TEST_P(TensorOpTest, PackedQKVAccumulatesSharedBranches) {
+  auto make_packed = [&] {
+    auto packed = std::make_shared<Tensor>(
+        std::vector<int64_t>{2, 6}, DataType::kFLOAT32, GetDevice(), true);
+    packed->Fill(0.0f);
+    return packed;
+  };
+  auto packed = make_packed();
+  auto parts = packed->SplitPackedQKV({3, 2, 1});
+  EXPECT_EQ(parts[2]->StorageOffset(), 5u);
+  EXPECT_EQ(parts[2]->DataPtr(), static_cast<float *>(packed->DataPtr()) + 5);
+  auto q = parts[0]->Sum(1)->Sum(0);
+  auto k = parts[1]->Sum(1)->Sum(0);
+  auto v = parts[2]->Sum(1)->Sum(0);
+  (q + k + k * 2.0f + v)->Backward();
+  ASSERT_NE(packed->grad(), nullptr);
+  test::ExpectTensorFloatEqual(packed->grad(),
+                               {1, 1, 1, 3, 3, 1, 1, 1, 1, 3, 3, 1});
+
+  auto single = make_packed();
+  auto unused = single->SplitPackedQKV({3, 2, 1});
+  auto discarded = unused[1]->Mul(4.0f);
+  unused[2]->Sum(1)->Sum(0)->Backward();
+  ASSERT_NE(single->grad(), nullptr);
+  test::ExpectTensorFloatEqual(single->grad(),
+                               {0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1});
+}
+
 TEST_P(TensorOpTest, StridedViewChainPreservesStorageAndGradientOrder) {
   auto x = std::make_shared<Tensor>(std::vector<int64_t>{2, 6},
                                     DataType::kFLOAT32, GetDevice(), true);
@@ -268,6 +296,27 @@ TEST_P(TensorOpTest, ReshapePacksWhenDimensionsCrossStrideGaps) {
   test::ExpectTensorFloatEqual(flat, {1, 4, 2, 5, 3, 6});
 }
 
+TEST_P(TensorOpTest, PublicViewsKeepOffsetsAndWriteThrough) {
+  auto base = std::make_shared<Tensor>(std::vector<int64_t>{2, 3, 4},
+                                       DataType::kFLOAT32, GetDevice());
+  base->Fill(1.f);
+  auto odd = base->Slice(-1, 1, 4, 2);
+  auto flat = odd->Flatten(1);
+  EXPECT_EQ(flat->DataPtr(), static_cast<float *>(base->DataPtr()) + 1);
+  EXPECT_EQ(flat->Strides(), (std::vector<int64_t>{12, 2}));
+  EXPECT_EQ(flat->View({-1})->Strides(), (std::vector<int64_t>{2}));
+  auto transposed = flat->Unsqueeze(0)->Squeeze(0)->Transpose(0, 1);
+  auto chunks = transposed->Chunk(4);
+  ASSERT_EQ(chunks.size(), 3u);
+  EXPECT_EQ(chunks[2]->StorageOffset(), 9u);
+  chunks[2]->Fill(7.f);
+  test::ExpectTensorFloatEqual(base, {1, 1, 1, 1, 1, 1, 1, 1, 1, 7, 1, 7,
+                                      1, 1, 1, 1, 1, 1, 1, 1, 1, 7, 1, 7});
+  auto empty = base->Slice(0, 2, 2);
+  EXPECT_EQ(empty->Chunk(3).size(), 3u);
+  EXPECT_EQ(empty->Reshape({0, 24})->NumElements(), 0u);
+}
+
 TEST_P(TensorOpTest, SavedAliasDetectsMutation) {
   auto x = std::make_shared<Tensor>(std::vector<int64_t>{1}, DataType::kFLOAT32,
                                     GetDevice(), true);
@@ -292,6 +341,32 @@ TEST_P(TensorOpTest, PublicViewsBackwardAndAdam) {
   optimizers::Adam adam(std::vector<std::shared_ptr<Tensor>>{base}, 0.01f);
   adam.Step();
   test::ExpectTensorNear(base, {2, 1.99f, 2, 1.99f, 2, 2.01f, 2, 2.01f}, 2e-6f);
+}
+
+TEST_P(TensorOpTest, SplitAcceptsUnusedOutputsAndStridedGradients) {
+  auto x = std::make_shared<Tensor>(std::vector<int64_t>{2, 4},
+                                    DataType::kFLOAT32, GetDevice(), true);
+  auto parts = x->Split({1, 2, 1}, 1);
+  const float data[]{1, 2, 3, 4};
+  auto incoming = std::make_shared<Tensor>(data, std::vector<int64_t>{2, 2},
+                                           DataType::kFLOAT32, GetDevice())
+                      ->Transpose(0, 1);
+  parts[1]->Backward(incoming);
+  ASSERT_NE(x->grad(), nullptr);
+  test::ExpectTensorFloatEqual(x->grad(), {0, 1, 3, 0, 0, 2, 4, 0});
+}
+
+TEST_P(TensorOpTest, EmptyViewsRetainLogicalOffset) {
+  auto x = std::make_shared<Tensor>(std::vector<int64_t>{3, 4},
+                                    DataType::kFLOAT32, GetDevice());
+  auto empty = x->Slice({3, 4}, {3, 4}, {1, 1});
+  EXPECT_EQ(empty->StorageOffset(), 16u);
+  EXPECT_EQ(empty->DataPtr(), nullptr);
+  EXPECT_EQ(empty->Reshape({0})->StorageOffset(), 16u);
+  EXPECT_EQ(x->Split({4, 0}, 1)[1]->StorageOffset(), 4u);
+  auto scalar = std::make_shared<Tensor>(std::vector<int64_t>{},
+                                         DataType::kFLOAT32, GetDevice());
+  EXPECT_EQ(scalar->Squeeze(-1)->DataPtr(), scalar->DataPtr());
 }
 
 TEST_P(TensorOpTest, ExplicitFloatingCastBackpropagatesToSource) {

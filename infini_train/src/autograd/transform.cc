@@ -144,6 +144,16 @@ std::shared_ptr<Tensor> SliceStorage(const Tensor &input,
       input, offset * kDataTypeToSize.at(input.Dtype()), shape, strides);
 }
 
+std::shared_ptr<Tensor> SplitPart(const Tensor &input, int dim, int64_t start,
+                                  int64_t size) {
+  auto shape = input.Dims();
+  shape[dim] = size;
+  const auto elements = AddScaledOffset(0, start, input.Strides()[dim]);
+  const auto width = kDataTypeToSize.at(input.Dtype());
+  CHECK_LE(elements, std::numeric_limits<size_t>::max() / width);
+  const size_t offset = elements * width;
+  return std::make_shared<Tensor>(input, offset, shape, input.Strides());
+}
 }  // namespace
 std::vector<std::shared_ptr<Tensor>> Tril::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
@@ -335,29 +345,68 @@ std::vector<std::shared_ptr<Tensor>> RepeatInterleave::Backward(
       {device, "RepeatInterleaveBackward"}, grad_output, input_dims_, dim_)};
 }
 
-std::vector<std::shared_ptr<Tensor>> Split::Forward(
-    const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
-  CHECK_EQ(input_tensors.size(), 1);
-  const auto &input = input_tensors[0];
+bool Split::SupportsStridedInput(const Tensor &) const { return true; }
+bool Split::SupportsStridedGradOutput(const Tensor &) const { return true; }
+bool Split::AllowsUnusedOutputs() const { return true; }
 
-  auto device = input->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::vector<std::shared_ptr<Tensor>>>(
-      {device, "SplitForward"}, input, split_size_, dim_)};
+std::vector<std::shared_ptr<Tensor>> Split::Forward(
+    const std::vector<std::shared_ptr<Tensor>> &inputs) {
+  const auto &input = *inputs.at(0);
+  const int rank = input.Dims().size();
+  if (dim_ < 0) dim_ += rank;
+  CHECK(dim_ >= 0 && dim_ < rank);
+  const auto extent = input.Dims()[dim_];
+  if (split_size_ >= 0) {
+    CHECK(split_size_ > 0 || extent == 0);
+    sizes_.clear();
+    if (extent == 0) sizes_.push_back(0);
+    for (int64_t start = 0; start < extent;) {
+      sizes_.push_back(std::min(split_size_, extent - start));
+      start += sizes_.back();
+    }
+  }
+  std::vector<std::shared_ptr<Tensor>> outputs;
+  int64_t start = 0;
+  for (auto size : sizes_) {
+    CHECK(size >= 0 && size <= extent - start);
+    outputs.push_back(SplitPart(input, dim_, start, size));
+    start += size;
+  }
+  CHECK_EQ(start, extent);
+  return outputs;
 }
 
-void Split::SetupContext(
-    const std::vector<std::shared_ptr<Tensor>> &input_tensors,
-    const std::vector<std::shared_ptr<Tensor>> &) {
-  const auto &input = input_tensors[0];
-  input_dims_ = input->Dims();
+void Split::SetupContext(const std::vector<std::shared_ptr<Tensor>> &inputs,
+                         const std::vector<std::shared_ptr<Tensor>> &) {
+  input_dims_ = inputs.at(0)->Dims();
 }
 
 std::vector<std::shared_ptr<Tensor>> Split::Backward(
-    const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
-  auto device = grad_outputs[0]->GetDevice();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device.type(), "SplitBackward"}, input_dims_, split_size_, dim_,
-      grad_outputs)};
+    const std::vector<std::shared_ptr<Tensor>> &grads) {
+  const auto first =
+      std::find_if(grads.begin(), grads.end(),
+                   [](const auto &grad) { return grad != nullptr; });
+  CHECK(first != grads.end());
+  auto dtype = (*first)->Dtype();
+  for (const auto &g : grads)
+    if (g && g->Dtype() == DataType::kFLOAT32) dtype = g->Dtype();
+  auto grad =
+      std::make_shared<Tensor>(input_dims_, dtype, (*first)->GetDevice());
+  if (grad->NumElements() == 0) return {grad};
+  CHECK_EQ(grads.size(), sizes_.size());
+  int64_t start = 0;
+  for (size_t i = 0; i < grads.size(); ++i) {
+    auto part = SplitPart(*grad, dim_, start, sizes_[i]);
+    if (grads[i]) {
+      if (grads[i]->Dtype() == dtype)
+        part->CopyFrom(grads[i]);
+      else
+        part->CopyFrom(grads[i]->To(dtype));
+    } else
+      part->Fill(0.f);
+    start += sizes_[i];
+  }
+  return {grad};
 }
 
 std::vector<std::shared_ptr<Tensor>> Stack::Forward(
@@ -376,13 +425,24 @@ void Stack::SetupContext(
   input_dims_ = input->Dims();
 }
 
+bool Stack::SupportsStridedGradOutput(const Tensor &) const { return true; }
+
 std::vector<std::shared_ptr<Tensor>> Stack::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
   const auto &grad_output = grad_outputs[0];
 
-  auto device = grad_output->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::vector<std::shared_ptr<Tensor>>>(
-      {device, "StackBackward"}, input_dims_, dim_, grad_output)};
+  const int64_t axis =
+      dim_ < 0 ? dim_ + static_cast<int64_t>(grad_output->Dims().size()) : dim_;
+  auto strides = grad_output->Strides();
+  const size_t step = strides[axis] * kDataTypeToSize.at(grad_output->Dtype());
+  strides.erase(strides.begin() + axis);
+  std::vector<std::shared_ptr<Tensor>> parts;
+  for (int64_t i = 0; i < grad_output->Dims()[axis]; ++i) {
+    const size_t offset = grad_output->NumElements() == 0 ? 0 : i * step;
+    parts.push_back(
+        std::make_shared<Tensor>(*grad_output, offset, input_dims_, strides));
+  }
+  return parts;
 }
 
 std::vector<std::shared_ptr<Tensor>> Concat::Forward(

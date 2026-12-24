@@ -118,6 +118,7 @@ class Function : public std::enable_shared_from_this<Function> {
   virtual ~Function();
   virtual bool SupportsStridedInput(const Tensor &input) const;
   virtual bool SupportsStridedArgument(size_t index, const Tensor &input) const;
+  virtual bool AllowsUnusedOutputs() const;
   virtual bool SupportsStridedGradOutput(const Tensor &input) const;
 
   virtual std::vector<std::shared_ptr<Tensor>> Forward(

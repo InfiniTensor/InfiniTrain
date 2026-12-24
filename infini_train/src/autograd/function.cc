@@ -54,10 +54,11 @@ void LogLayoutPayload(std::string_view type, std::string_view region,
                       const std::vector<std::shared_ptr<Tensor>> &inputs,
                       const std::vector<std::shared_ptr<Tensor>> &outputs,
                       bool backward) {
-  if (type != Contiguous::kType && type != Transpose::kType &&
-      type != Slice::kType && type != Split::kType &&
-      type != RepeatInterleave::kType && type != Stack::kType &&
-      type != View::kType && type != Reshape::kType && type != Permute::kType)
+  if (type != View::kType && type != Reshape::kType &&
+      type != Contiguous::kType && type != Transpose::kType &&
+      type != Permute::kType && type != Slice::kType &&
+      type != Split::kType && type != RepeatInterleave::kType &&
+      type != Stack::kType)
     return;
 
   // Split may have unused outputs with no incoming gradient.
@@ -245,6 +246,8 @@ bool Function::SupportsStridedInput(const Tensor &) const { return false; }
 bool Function::SupportsStridedArgument(size_t, const Tensor &input) const {
   return SupportsStridedInput(input);
 }
+
+bool Function::AllowsUnusedOutputs() const { return false; }
 
 bool Function::SupportsStridedGradOutput(const Tensor &) const { return false; }
 
@@ -525,7 +528,7 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
   const int expected = active_backward_edges ? active_backward_edges->at(this)
                                              : dependencies_number_;
   const bool all_outputs_ready = grad_outputs_reached_ == grad_outputs_.size();
-  if (all_outputs_ready &&
+  if ((all_outputs_ready || AllowsUnusedOutputs()) &&
       (dependencies_reached_ == expected || expected == 0)) {
     // Call backward pre-hooks
     for (const auto &hook : backward_pre_hooks_) {
