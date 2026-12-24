@@ -32,7 +32,9 @@ __global__ void SplitForwardKernel(const T *input, T *output, int64_t N,
 }
 
 std::vector<std::shared_ptr<Tensor>> SplitForward(
-    const std::shared_ptr<Tensor> &input, int64_t split_size, int dim) {
+    const std::shared_ptr<Tensor> &input_raw, int64_t split_size, int dim) {
+  // Kernel 按线性下标读写，非连续输入先物化（回退路径，Feedback 会记录）
+  const auto input = input_raw->ContiguousForOp("SplitForward");
   CHECK_GT(split_size, 0);
   CHECK_GE(dim, 0) << "Currently we do not support negative dimension";
   const auto &input_dims = input->Dims();
@@ -186,7 +188,13 @@ std::shared_ptr<Tensor> LaunchSplitBackward(
 
 std::shared_ptr<Tensor> SplitBackward(
     const std::vector<int64_t> &input_dims, int64_t split_size, int dim,
-    const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
+    const std::vector<std::shared_ptr<Tensor>> &grad_outputs_raw) {
+  // Kernel 按线性下标读写，非连续输入先物化（回退路径，Feedback 会记录）
+  std::vector<std::shared_ptr<Tensor>> grad_outputs;
+  grad_outputs.reserve(grad_outputs_raw.size());
+  for (const auto &grad_output_raw : grad_outputs_raw) {
+    grad_outputs.push_back(grad_output_raw->ContiguousForOp("SplitBackward"));
+  }
   CHECK_GT(split_size, 0);
   CHECK_GE(dim, 0) << "Currently we do not support negative dimension";
   CHECK_LT(dim, input_dims.size());

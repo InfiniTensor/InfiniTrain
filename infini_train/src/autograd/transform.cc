@@ -45,23 +45,160 @@ std::vector<std::shared_ptr<Tensor>> Triu::Backward(
       {device, "TriuBackward"}, grad_output, diagonal_)};
 }
 
+namespace {
+// 归一化维度下标（支持负数）
+int64_t NormalizeDim(int64_t dim, int64_t ndim) {
+  return dim < 0 ? dim + ndim : dim;
+}
+}  // namespace
+
 std::vector<std::shared_ptr<Tensor>> Transpose::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
   const auto &input = input_tensors[0];
 
-  auto device = input->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "TransposeForward"}, input, dim0_, dim1_)};
+  // 零拷贝视图：交换两个维度的 size 与 stride
+  auto dims = input->Dims();
+  auto strides = input->Strides();
+  const int64_t ndim = static_cast<int64_t>(dims.size());
+  const int64_t d0 = NormalizeDim(dim0_, ndim);
+  const int64_t d1 = NormalizeDim(dim1_, ndim);
+  CHECK_GE(d0, 0);
+  CHECK_GE(d1, 0);
+  CHECK_LT(d0, ndim);
+  CHECK_LT(d1, ndim);
+  std::swap(dims[d0], dims[d1]);
+  std::swap(strides[d0], strides[d1]);
+  return {input->AsStrided(dims, strides, input->StorageOffset())};
 }
 
 std::vector<std::shared_ptr<Tensor>> Transpose::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
   const auto &grad_output = grad_outputs[0];
 
+  // 转置是自逆映射，反向同样只是交换 stride
+  auto dims = grad_output->Dims();
+  auto strides = grad_output->Strides();
+  const int64_t ndim = static_cast<int64_t>(dims.size());
+  const int64_t d0 = NormalizeDim(dim0_, ndim);
+  const int64_t d1 = NormalizeDim(dim1_, ndim);
+  std::swap(dims[d0], dims[d1]);
+  std::swap(strides[d0], strides[d1]);
+  return {grad_output->AsStrided(dims, strides, grad_output->StorageOffset())};
+}
+
+std::vector<std::shared_ptr<Tensor>> Permute::Forward(
+    const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
+  CHECK_EQ(input_tensors.size(), 1);
+  const auto &input = input_tensors[0];
+  const auto &in_dims = input->Dims();
+  const auto &in_strides = input->Strides();
+  CHECK_EQ(perm_.size(), in_dims.size())
+      << "Permute: permutation size must match tensor dims";
+
+  std::vector<int64_t> dims(in_dims.size());
+  std::vector<int64_t> strides(in_strides.size());
+  std::vector<bool> seen(in_dims.size(), false);
+  for (size_t i = 0; i < perm_.size(); ++i) {
+    const int64_t src =
+        NormalizeDim(perm_[i], static_cast<int64_t>(in_dims.size()));
+    CHECK(src >= 0 && src < static_cast<int64_t>(in_dims.size()))
+        << "Permute: dim out of range: " << perm_[i];
+    CHECK(!seen[src]) << "Permute: repeated dim in permutation";
+    seen[src] = true;
+    dims[i] = in_dims[src];
+    strides[i] = in_strides[src];
+  }
+  return {input->AsStrided(dims, strides, input->StorageOffset())};
+}
+
+void Permute::SetupContext(
+    const std::vector<std::shared_ptr<Tensor>> &input_tensors,
+    const std::vector<std::shared_ptr<Tensor>> &) {
+  input_dims_ = input_tensors[0]->Dims();
+}
+
+std::vector<std::shared_ptr<Tensor>> Permute::Backward(
+    const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
+  const auto &grad_output = grad_outputs[0];
+  // 反向置换 = 正向置换的逆
+  std::vector<int64_t> inverse(perm_.size());
+  for (size_t i = 0; i < perm_.size(); ++i) {
+    inverse[NormalizeDim(perm_[i], static_cast<int64_t>(perm_.size()))] =
+        static_cast<int64_t>(i);
+  }
+  return {std::make_shared<Permute>(inverse)->Forward({grad_output})[0]};
+}
+
+std::vector<std::shared_ptr<Tensor>> Expand::Forward(
+    const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
+  CHECK_EQ(input_tensors.size(), 1);
+  const auto &input = input_tensors[0];
+  const auto &in_dims = input->Dims();
+  const auto &in_strides = input->Strides();
+  CHECK_GE(sizes_.size(), in_dims.size())
+      << "Expand: target ndim must be >= input ndim";
+
+  const size_t out_ndim = sizes_.size();
+  const size_t pad = out_ndim - in_dims.size();
+  std::vector<int64_t> dims(out_ndim);
+  std::vector<int64_t> strides(out_ndim, 0);
+  for (size_t i = 0; i < out_ndim; ++i) {
+    if (i < pad) {
+      CHECK_GE(sizes_[i], 0);
+      dims[i] = sizes_[i];
+      strides[i] = 0;  // 新增前导维度：广播
+      continue;
+    }
+    const int64_t in_dim = in_dims[i - pad];
+    int64_t out_dim = sizes_[i];
+    if (out_dim < 0) {
+      out_dim = in_dim;  // -1 表示保持原尺寸
+    }
+    if (in_dim == out_dim) {
+      dims[i] = out_dim;
+      strides[i] = in_strides[i - pad];
+    } else {
+      CHECK_EQ(in_dim, 1) << "Expand: expanded dim " << i
+                          << " must be 1 or equal to target size";
+      CHECK_GT(out_dim, 0);
+      dims[i] = out_dim;
+      strides[i] = 0;  // stride 0 表示广播
+    }
+  }
+  return {input->AsStrided(dims, strides, input->StorageOffset())};
+}
+
+void Expand::SetupContext(
+    const std::vector<std::shared_ptr<Tensor>> &input_tensors,
+    const std::vector<std::shared_ptr<Tensor>> &) {
+  input_dims_ = input_tensors[0]->Dims();
+}
+
+std::vector<std::shared_ptr<Tensor>> Expand::Backward(
+    const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
+  const auto &grad_output = grad_outputs[0];
   auto device = grad_output->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "TransposeBackward"}, grad_output, dim0_, dim1_)};
+      {device, "ExpandBackward"}, grad_output, input_dims_)};
+}
+
+std::vector<std::shared_ptr<Tensor>> ContiguousCopy::Forward(
+    const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
+  CHECK_EQ(input_tensors.size(), 1);
+  const auto &input = input_tensors[0];
+  if (input->IsContiguous()) {
+    // 已连续：返回共享 Storage 的视图，不搬运数据
+    return {input->AsStrided(input->Dims(), input->Strides(),
+                             input->StorageOffset())};
+  }
+  return {input->CopiedContiguous()};
+}
+
+std::vector<std::shared_ptr<Tensor>> ContiguousCopy::Backward(
+    const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
+  // 逐元素恒等映射，梯度直接透传
+  return {grad_outputs[0]};
 }
 
 std::vector<std::shared_ptr<Tensor>> Mask::Forward(
@@ -113,10 +250,24 @@ std::vector<std::shared_ptr<Tensor>> Split::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
   const auto &input = input_tensors[0];
+  const auto &dims = input->Dims();
+  const int64_t ndim = static_cast<int64_t>(dims.size());
+  const int64_t axis = NormalizeDim(dim_, ndim);
+  CHECK(axis >= 0 && axis < ndim) << "Split: dim out of range";
+  CHECK_GT(split_size_, 0) << "Split: split_size must be positive";
 
-  auto device = input->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::vector<std::shared_ptr<Tensor>>>(
-      {device, "SplitForward"}, input, split_size_, dim_)};
+  // 零拷贝切分：沿 axis 依次建立子视图
+  std::vector<std::shared_ptr<Tensor>> outputs;
+  std::vector<int64_t> new_dims(dims);
+  std::vector<int64_t> new_strides(input->Strides());
+  int64_t offset = input->StorageOffset();
+  for (int64_t start = 0; start < dims[axis]; start += split_size_) {
+    const int64_t length = std::min<int64_t>(split_size_, dims[axis] - start);
+    new_dims[axis] = length;
+    outputs.push_back(input->AsStrided(new_dims, new_strides,
+                                       offset + start * new_strides[axis]));
+  }
+  return outputs;
 }
 
 void Split::SetupContext(
@@ -129,9 +280,13 @@ void Split::SetupContext(
 std::vector<std::shared_ptr<Tensor>> Split::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
   auto device = grad_outputs[0]->GetDevice();
+  std::vector<std::shared_ptr<Tensor>> grads;
+  grads.reserve(grad_outputs.size());
+  for (const auto &grad : grad_outputs) {
+    grads.push_back(grad->IsContiguous() ? grad : grad->Contiguous());
+  }
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device.type(), "SplitBackward"}, input_dims_, split_size_, dim_,
-      grad_outputs)};
+      {device.type(), "SplitBackward"}, input_dims_, split_size_, dim_, grads)};
 }
 
 std::vector<std::shared_ptr<Tensor>> Stack::Forward(
@@ -190,10 +345,26 @@ std::vector<std::shared_ptr<Tensor>> Slice::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
   const auto &input = input_tensors[0];
+  const auto &dims = input->Dims();
+  const auto &in_strides = input->Strides();
+  CHECK_EQ(starts_.size(), dims.size());
+  CHECK_EQ(ends_.size(), dims.size());
+  CHECK_EQ(steps_.size(), dims.size());
 
-  auto device = input->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "SliceForward"}, input, starts_, ends_, steps_)};
+  // 零拷贝切片：新 stride = 原 stride * step，偏移按起点累加
+  std::vector<int64_t> new_dims(dims.size());
+  std::vector<int64_t> new_strides(in_strides.size());
+  int64_t offset = input->StorageOffset();
+  for (size_t i = 0; i < dims.size(); ++i) {
+    CHECK_GT(steps_[i], 0) << "Slice: step must be positive";
+    const int64_t start = std::max<int64_t>(0, starts_[i]);
+    const int64_t end = std::min<int64_t>(dims[i], ends_[i]);
+    CHECK_LE(start, end) << "Slice: start > end on dim " << i;
+    new_dims[i] = (end - start + steps_[i] - 1) / steps_[i];
+    new_strides[i] = in_strides[i] * steps_[i];
+    offset += start * in_strides[i];
+  }
+  return {input->AsStrided(new_dims, new_strides, offset)};
 }
 
 void Slice::SetupContext(
@@ -209,7 +380,10 @@ std::vector<std::shared_ptr<Tensor>> Slice::Backward(
   auto saved_tensors = ctx_.GetSavedTensors();
   CHECK_EQ(saved_tensors.size(), 1);
   const auto &input = saved_tensors[0];
-  const auto &grad_output = grad_outputs[0];
+  // 反向 kernel 按连续布局写回，因此先确保梯度连续
+  const auto &grad_output = grad_outputs[0]->IsContiguous()
+                                ? grad_outputs[0]
+                                : grad_outputs[0]->Contiguous();
 
   auto device = input->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(

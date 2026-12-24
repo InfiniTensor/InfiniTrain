@@ -9,7 +9,10 @@
 #include "infini_train/include/tensor.h"
 
 namespace infini_train::kernels::cpu {
-std::shared_ptr<Tensor> SigmoidForward(const std::shared_ptr<Tensor> &input) {
+std::shared_ptr<Tensor> SigmoidForward(
+    const std::shared_ptr<Tensor> &input_raw) {
+  // Kernel 按线性下标读写，非连续输入先物化（回退路径，Feedback 会记录）
+  const auto input = input_raw->ContiguousForOp("SigmoidForward");
   auto output = std::make_shared<Tensor>(input->Dims(), DataType::kFLOAT32);
   const float *input_ptr = static_cast<const float *>(input->DataPtr());
   float *output_ptr = static_cast<float *>(output->DataPtr());
@@ -23,8 +26,11 @@ std::shared_ptr<Tensor> SigmoidForward(const std::shared_ptr<Tensor> &input) {
 }
 
 std::shared_ptr<Tensor> SigmoidBackward(
-    const std::shared_ptr<Tensor> &output,
-    const std::shared_ptr<Tensor> &grad_output) {
+    const std::shared_ptr<Tensor> &output_raw,
+    const std::shared_ptr<Tensor> &grad_output_raw) {
+  // Kernel 按线性下标读写，非连续输入先物化（回退路径，Feedback 会记录）
+  const auto output = output_raw->ContiguousForOp("SigmoidBackward");
+  const auto grad_output = grad_output_raw->ContiguousForOp("SigmoidBackward");
   auto grad_input =
       std::make_shared<Tensor>(output->Dims(), DataType::kFLOAT32);
   const float *output_ptr = static_cast<const float *>(output->DataPtr());

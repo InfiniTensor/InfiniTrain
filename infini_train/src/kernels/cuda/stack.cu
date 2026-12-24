@@ -34,7 +34,13 @@ __global__ void StackForwardKernel(const T **inputs, T *output, int64_t N,
 }
 
 std::shared_ptr<Tensor> StackForward(
-    const std::vector<std::shared_ptr<Tensor>> &inputs, int64_t dim) {
+    const std::vector<std::shared_ptr<Tensor>> &inputs_raw, int64_t dim) {
+  // Kernel 按线性下标读写，非连续输入先物化（回退路径，Feedback 会记录）
+  std::vector<std::shared_ptr<Tensor>> inputs;
+  inputs.reserve(inputs_raw.size());
+  for (const auto &input_raw : inputs_raw) {
+    inputs.push_back(input_raw->ContiguousForOp("StackForward"));
+  }
   CHECK(!inputs.empty());
 
   const auto &base_dims = inputs[0]->Dims();
@@ -117,7 +123,9 @@ __global__ void StackBackwardKernel(const T *grad_output, T **grad_inputs,
 
 std::vector<std::shared_ptr<Tensor>> StackBackward(
     const std::vector<int64_t> &input_dims, int64_t dim,
-    const std::shared_ptr<Tensor> &grad_output) {
+    const std::shared_ptr<Tensor> &grad_output_raw) {
+  // Kernel 按线性下标读写，非连续输入先物化（回退路径，Feedback 会记录）
+  const auto grad_output = grad_output_raw->ContiguousForOp("StackBackward");
   if (dim < 0) {
     dim += input_dims.size() + 1;
   }

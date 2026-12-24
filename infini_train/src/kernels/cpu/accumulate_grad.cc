@@ -9,19 +9,23 @@
 #include "infini_train/include/tensor.h"
 
 namespace infini_train::kernels::cpu {
-void AccumulateGrad(const std::shared_ptr<Tensor> &gradient, float rate,
+void AccumulateGrad(const std::shared_ptr<Tensor> &gradient_raw, float rate,
                     const std::shared_ptr<Tensor> &tensor) {
+  // 梯度可能来自 view（非连续），被写入的 param.grad 恒为连续布局
+  const auto gradient = gradient_raw->ContiguousForOp("AccumulateGrad");
   for (int64_t idx = 0; idx < gradient->NumElements(); ++idx) {
     static_cast<float *>(tensor->DataPtr())[idx] +=
         rate * static_cast<const float *>(gradient->DataPtr())[idx];
   }
 }
 
-void AdamAccumulateGrad(const std::shared_ptr<Tensor> &grad,
+void AdamAccumulateGrad(const std::shared_ptr<Tensor> &grad_raw,
                         const std::shared_ptr<Tensor> &param,
                         const std::shared_ptr<Tensor> &m,
                         const std::shared_ptr<Tensor> &v, float learning_rate,
                         float beta1, float beta2, float eps, int64_t t) {
+  // 梯度可能来自 view（非连续），param/m/v 恒为连续布局
+  const auto grad = grad_raw->ContiguousForOp("AdamAccumulateGrad");
   const float *grad_data = static_cast<const float *>(grad->DataPtr());
   float *m_data = static_cast<float *>(m->DataPtr());
   float *v_data = static_cast<float *>(v->DataPtr());

@@ -12,7 +12,10 @@
 #include "infini_train/include/tensor.h"
 
 namespace infini_train::kernels::cpu {
-std::shared_ptr<Tensor> SwiGLUForward(const std::shared_ptr<Tensor> &input) {
+std::shared_ptr<Tensor> SwiGLUForward(
+    const std::shared_ptr<Tensor> &input_raw) {
+  // Kernel 按线性下标读写，非连续输入先物化（回退路径，Feedback 会记录）
+  const auto input = input_raw->ContiguousForOp("SwiGLUForward");
   CHECK(input->Dtype() == DataType::kFLOAT32);
   CHECK(input->IsContiguous());
   auto output_dims = input->Dims();
@@ -40,8 +43,11 @@ std::shared_ptr<Tensor> SwiGLUForward(const std::shared_ptr<Tensor> &input) {
 }
 
 std::shared_ptr<Tensor> SwiGLUBackward(
-    const std::shared_ptr<Tensor> &input,
-    const std::shared_ptr<Tensor> &grad_output) {
+    const std::shared_ptr<Tensor> &input_raw,
+    const std::shared_ptr<Tensor> &grad_output_raw) {
+  // Kernel 按线性下标读写，非连续输入先物化（回退路径，Feedback 会记录）
+  const auto input = input_raw->ContiguousForOp("SwiGLUBackward");
+  const auto grad_output = grad_output_raw->ContiguousForOp("SwiGLUBackward");
   CHECK(input->Dtype() == DataType::kFLOAT32);
   CHECK(grad_output->Dtype() == input->Dtype());
   CHECK(input->IsContiguous());

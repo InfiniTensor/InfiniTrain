@@ -14,8 +14,11 @@
 
 namespace infini_train::kernels::cuda {
 
-std::shared_ptr<Tensor> OuterForward(const std::shared_ptr<Tensor> &input,
-                                     const std::shared_ptr<Tensor> &other) {
+std::shared_ptr<Tensor> OuterForward(const std::shared_ptr<Tensor> &input_raw,
+                                     const std::shared_ptr<Tensor> &other_raw) {
+  // Kernel 按线性下标读写，非连续输入先物化（回退路径，Feedback 会记录）
+  const auto input = input_raw->ContiguousForOp("OuterForward");
+  const auto other = other_raw->ContiguousForOp("OuterForward");
   /*
   Computes outer product: output[i, j] = input[i] * other[j]
   Equivalent to: input: [M, 1], other: [1, N] → output: [M, N]
@@ -65,8 +68,13 @@ std::shared_ptr<Tensor> OuterForward(const std::shared_ptr<Tensor> &input,
 }
 
 std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> OuterBackward(
-    const std::shared_ptr<Tensor> &input, const std::shared_ptr<Tensor> &other,
-    const std::shared_ptr<Tensor> &grad_output) {
+    const std::shared_ptr<Tensor> &input_raw,
+    const std::shared_ptr<Tensor> &other_raw,
+    const std::shared_ptr<Tensor> &grad_output_raw) {
+  // Kernel 按线性下标读写，非连续输入先物化（回退路径，Feedback 会记录）
+  const auto input = input_raw->ContiguousForOp("OuterBackward");
+  const auto other = other_raw->ContiguousForOp("OuterBackward");
+  const auto grad_output = grad_output_raw->ContiguousForOp("OuterBackward");
   /*
   grad_input: [M] = grad_output: [M, N] × other: [N]
   grad_other: [N] = grad_output.T: [N, M] × input: [M]
