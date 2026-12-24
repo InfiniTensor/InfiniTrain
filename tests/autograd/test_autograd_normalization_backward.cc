@@ -1,12 +1,16 @@
 #include <stdint.h>
 
+#include <cmath>
 #include <memory>
 #include <vector>
 
 #include "gtest/gtest.h"
 
+#include "infini_train/include/autocast.h"
 #include "infini_train/include/autograd/normalization.h"
 #include "infini_train/include/datatype.h"
+#include "infini_train/include/device.h"
+#include "infini_train/include/nn/modules/normalization.h"
 #include "infini_train/include/tensor.h"
 
 #include "tests/common/test_utils.h"
@@ -70,6 +74,65 @@ TEST_P(AutogradNormalizationBackwardTest, LayerNormBackwardZeroBias) {
   grad->Fill(1.0f);
   auto grad_inputs = layernorm_fn->Backward({grad});
   EXPECT_EQ(grad_inputs.size(), 3);
+}
+
+TEST_P(AutogradNormalizationBackwardTest, RMSNormAutocastTailAndFrozenInputs) {
+  // A partial 64-row tile and a partial 32-column warp.
+  constexpr int rows = 67, width = 35;
+  constexpr float eps = 1e-5f;
+  const std::vector<int64_t> shape{rows, width};
+  std::vector<float> x(rows * width), w(width), dy(x.size()), y(x.size()),
+      dx(x.size()), dw(width), padded(2 * x.size(), 100.f);
+  for (int col = 0; col < width; ++col) w[col] = (col % 9 - 4) * 0.25f;
+  for (int row = 0; row < rows; ++row) {
+    double square = 0, dot = 0;
+    for (int col = 0; col < width; ++col) {
+      const int i = row * width + col;
+      x[i] = padded[2 * i + 1] = (i % 19 - 9) * 0.125f;
+      dy[i] = (i % 13 - 6) * 0.125f;
+      square += x[i] * x[i];
+      dot += x[i] * dy[i] * w[col];
+    }
+    const double inv = 1.0 / std::sqrt(square / width + eps);
+    for (int col = 0; col < width; ++col) {
+      const int i = row * width + col;
+      y[i] = x[i] * inv * w[col];
+      dx[i] = inv * (dy[i] * w[col] - x[i] * inv * inv * dot / width);
+      dw[col] += dy[i] * x[i] * inv;
+    }
+  }
+  auto check = [&](bool train_x, bool train_w, bool strided) {
+    nn::RMSNorm norm(width, eps, GetDevice());
+    auto weight = norm.parameter(nn::RMSNorm::kParamWeightName);
+    weight->CopyFrom(
+        Tensor(w.data(), weight->Dims(), DataType::kFLOAT32, GetDevice()));
+    weight->set_requires_grad(train_w);
+    auto input = std::make_shared<Tensor>(x.data(), shape, DataType::kFLOAT32,
+                                          GetDevice());
+    if (strided) {
+      auto base = std::make_shared<Tensor>(
+          padded.data(), std::vector<int64_t>{rows, 2 * width},
+          DataType::kFLOAT32, GetDevice());
+      input = base->Slice(1, 1, 2 * width, 2)->Detach();
+      ASSERT_FALSE(input->IsContiguous());
+    }
+    input->set_requires_grad(train_x);
+    AutocastGuard guard(GetDevice().type(), DataType::kBFLOAT16);
+    auto result = norm.Forward({input})[0];
+    guard.Disable();
+    ASSERT_EQ(result->Dims(), shape);
+    test::ExpectTensorNear(result, y, 2e-6f);
+    result->Backward(std::make_shared<Tensor>(dy.data(), shape,
+                                              DataType::kFLOAT32, GetDevice()));
+    EXPECT_EQ(input->grad() != nullptr, train_x);
+    EXPECT_EQ(weight->grad() != nullptr, train_w);
+    if (train_x) test::ExpectTensorNear(input->grad(), dx, 3e-6f);
+    if (train_w) test::ExpectTensorNear(weight->grad(), dw, 2e-5f);
+  };
+  check(true, true, false);
+  check(false, true, false);
+  check(true, false, false);
+  check(true, true, true);
 }
 
 INFINI_TRAIN_REGISTER_TEST(AutogradNormalizationBackwardTest);

@@ -1,5 +1,12 @@
 #pragma once
 
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+
+#include "glog/logging.h"
+
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 
@@ -9,6 +16,41 @@ enum class GemmTranspose : int {
   kNoTranspose = 0,
   kTranspose = 1,
 };
+
+// Check before narrowing to the dimensions accepted by the BLAS entry points.
+template <typename Dims>
+inline int MatrixBatchCount(const Dims &shape, size_t tail) {
+  CHECK_GE(shape.size(), tail);
+  const auto end = shape.size() - tail;
+  int64_t count = 1;
+  for (size_t i = 0; i < shape.size(); ++i) {
+    CHECK_LE(shape[i], std::numeric_limits<int>::max());
+    if (i < end) {
+      const auto extent = shape[i];
+      if (extent > 0) CHECK_LE(count, std::numeric_limits<int>::max() / extent);
+      count *= extent;
+    }
+  }
+  return static_cast<int>(count);
+}
+
+// Return the element step of the flattened prefix, or -1 for irregular rows.
+// Only check strides that are observable, avoiding unused end-stride overflow.
+template <typename TensorType>
+inline int64_t FlatStride(const TensorType &tensor, size_t end) {
+  const auto &shape = tensor.Dims();
+  const auto &strides = tensor.Strides();
+  int64_t stride = -1, inner = 1;
+  for (size_t i = end; i-- > 0;) {
+    if (shape[i] <= 1) continue;
+    const auto step = strides[i];
+    if (stride < 0) stride = step;
+    if (step / inner != stride || step % inner != 0) return -1;
+    if (shape[i] > std::numeric_limits<int64_t>::max() / inner) return -1;
+    inner *= shape[i];
+  }
+  return stride;
+}
 
 /**
  * Parameter bundle for a single GEMM call:

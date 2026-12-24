@@ -1,13 +1,20 @@
 #include "infini_train/include/nn/modules/normalization.h"
 
+#include <algorithm>
+#include <cstdlib>
 #include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
+#include "glog/logging.h"
+
+#include "infini_train/include/autocast.h"
+#include "infini_train/include/autograd/function.h"
 #include "infini_train/include/autograd/normalization.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
+#include "infini_train/include/dispatcher.h"
 #include "infini_train/include/nn/functional.h"
 #include "infini_train/include/nn/init.h"
 #include "infini_train/include/nn/parallel/global.h"
@@ -34,10 +41,23 @@ LayerNorm::LayerNorm(const std::vector<int64_t> &normalized_shape, float eps,
 
 std::vector<std::shared_ptr<Tensor>> LayerNorm::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
-  auto outputs = std::make_shared<autograd::LayerNorm>(eps_)->Apply(
-      {input_tensors[0], parameters_[kParamWeightName],
-       parameters_[kParamBiasName]});
-  return {outputs[0]};
+  const auto &x = input_tensors.at(0);
+  auto weight = parameters_[kParamWeightName];
+  auto bias = parameters_[kParamBiasName];
+  const auto &shape = x->Dims();
+  const auto &normalized_shape = weight->Dims();
+  CHECK(!normalized_shape.empty() && shape.size() >= normalized_shape.size());
+  CHECK(std::equal(normalized_shape.rbegin(), normalized_shape.rend(),
+                   shape.rbegin()));
+  auto fn = std::make_shared<autograd::LayerNorm>(eps_);
+  if (shape.size() == 3 && normalized_shape.size() == 1)
+    return {fn->Apply({x, weight, bias})[0]};
+  const int64_t width = weight->NumElements();
+  CHECK_GT(width, 0);
+  const int64_t rows = x->NumElements() / width;
+  auto flat = fn->Apply({x->Reshape({1, rows, width}), weight->Reshape({width}),
+                         bias->Reshape({width})})[0];
+  return {flat->Reshape(shape)};
 }
 
 void LayerNorm::ResetParameters() {
@@ -59,6 +79,38 @@ RMSNorm::RMSNorm(int64_t dim, float eps, Device device)
 
 std::vector<std::shared_ptr<Tensor>> RMSNorm::Forward(
     const std::vector<std::shared_ptr<Tensor>> &x) {
+  const auto &input = x.at(0);
+  const auto &weight = parameters_[kParamWeightName];
+  if (!GetCurrentAutocastContext().enabled &&
+      (input->Dtype() == DataType::kBFLOAT16 ||
+       input->Dtype() == DataType::kFLOAT16)) {
+    if (input->Dtype() == DataType::kBFLOAT16 && !input->Dims().empty() &&
+        input->Dims().size() <= 8 && input->NumElements() > 0 &&
+        Dispatcher::Instance().HasKernel(
+            {input->GetDevice().type(), "RMSNormalizeHeadsForward"})) {
+      auto normalized =
+          std::make_shared<autograd::RMSNormalizeHeads>(eps_)->Apply(
+              {input})[0];
+      auto rounded = std::make_shared<Tensor>(normalized->To(input->Dtype()));
+      return {rounded->Mul(weight)};
+    }
+    auto fp = std::make_shared<Tensor>(input->To(DataType::kFLOAT32));
+    auto normalized = fp->Mul(fp->Pow(2)->Mean(-1, true)->Add(eps_)->Rsqrt());
+    auto rounded = std::make_shared<Tensor>(normalized->To(input->Dtype()));
+    return {rounded->Mul(weight)};
+  }
+  if (!input->IsContiguous() && !input->Dims().empty() &&
+      input->Dims().size() <= 8 && input->NumElements() > 0 &&
+      weight->Dtype() == DataType::kFLOAT32 &&
+      (input->Dtype() == DataType::kFLOAT32 ||
+       (input->Dtype() == DataType::kBFLOAT16 &&
+        GetCurrentAutocastContext().enabled)) &&
+      Dispatcher::Instance().HasKernel(
+          {input->GetDevice().type(), "RMSNormalizeHeadsForward"})) {
+    auto normalized =
+        std::make_shared<autograd::RMSNormalizeHeads>(eps_)->Apply({input})[0];
+    return {normalized * weight};
+  }
   // broadcasted Mul([4, 64, 2048] * [4, 64, 1])
   auto norm =
       x[0] *

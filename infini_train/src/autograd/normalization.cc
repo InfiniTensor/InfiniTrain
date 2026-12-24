@@ -10,6 +10,41 @@
 
 namespace infini_train::autograd {
 
+RMSNormalizeHeads::RMSNormalizeHeads(float eps)
+    : Function("RMSNormalizeHeadsFunction"), eps_(eps) {}
+
+bool RMSNormalizeHeads::SupportsStridedInput(const Tensor &) const {
+  return true;
+}
+
+std::vector<std::shared_ptr<Tensor>> RMSNormalizeHeads::Forward(
+    const std::vector<std::shared_ptr<Tensor>> &inputs) {
+  const auto &input = inputs.at(0);
+  return Dispatcher::Instance().Call<std::vector<std::shared_ptr<Tensor>>>(
+      {input->GetDevice().type(), "RMSNormalizeHeadsForward"}, input, eps_);
+}
+
+void RMSNormalizeHeads::SetupContext(
+    const std::vector<std::shared_ptr<Tensor>> &,
+    const std::vector<std::shared_ptr<Tensor>> &outputs) {
+  ctx_.MarkNonDifferentiable({outputs.at(1)});
+  ctx_.SaveForBackward(outputs);
+}
+
+std::vector<std::shared_ptr<Tensor>> RMSNormalizeHeads::Backward(
+    const std::vector<std::shared_ptr<Tensor>> &grads) {
+  const auto saved = ctx_.GetSavedTensors();
+  const auto &normalized = saved.at(0);
+  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+      {normalized->GetDevice().type(), "RMSNormalizeHeadsBackward"}, normalized,
+      saved.at(1), grads.at(0))};
+}
+
+bool LayerNorm::SupportsStridedArgument(size_t index,
+                                        const Tensor &input) const {
+  return index == 0 && input.GetDevice().IsCUDA() && input.Dims().size() == 3;
+}
+
 std::vector<std::shared_ptr<Tensor>> LayerNorm::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 3);
