@@ -41,6 +41,7 @@ class Linear : public Function {
   static constexpr char kType[] = "LinearFunction";
 
   Linear() : Function(kType) {}
+  bool CanUseBf16GradOutput() const;
   bool SupportsStridedGradOutput(const Tensor &grad) const override;
   bool SupportsStridedArgument(size_t index,
                                const Tensor &input) const override;

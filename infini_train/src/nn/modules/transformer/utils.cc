@@ -10,11 +10,56 @@
 
 #include "glog/logging.h"
 
+#include "infini_train/include/autograd/function.h"
 #include "infini_train/include/datatype.h"
+#include "infini_train/include/dispatcher.h"
 #include "infini_train/include/nn/functional.h"
 #include "infini_train/include/nn/init.h"
 
 namespace infini_train {
+namespace {
+using TensorPtr = std::shared_ptr<Tensor>;
+
+TensorPtr RotatePairs(const TensorPtr &input, const TensorPtr &freq,
+                      bool inverse) {
+  return Dispatcher::Instance()
+      .GetKernel({input->GetDevice().type(), "InterleavedRotary"})
+      .Call<TensorPtr, const TensorPtr &, const TensorPtr &, bool>(input, freq,
+                                                                   inverse);
+}
+
+class InterleavedRotary : public autograd::Function {
+ public:
+  explicit InterleavedRotary(bool project)
+      : Function("InterleavedRotaryFunction"), project_(project) {}
+  bool SupportsStridedInput(const Tensor &) const override { return true; }
+  bool SupportsStridedGradOutput(const Tensor &) const override { return true; }
+
+  std::vector<TensorPtr> Forward(const std::vector<TensorPtr> &args) override {
+    if (project_)
+      return {Dispatcher::Instance().Call<TensorPtr>(
+          {args[0]->GetDevice().type(), "RotaryForMatmul"}, args[0], args[1])};
+    return {RotatePairs(args[0], args[1], false)};
+  }
+
+  void SetupContext(const std::vector<TensorPtr> &args,
+                    const std::vector<TensorPtr> &) override {
+    ctx_.SaveForBackward({args[1]});
+  }
+
+  std::vector<TensorPtr> Backward(
+      const std::vector<TensorPtr> &grads) override {
+    auto dy = grads.at(0);
+    if (dy->Dtype() != DataType::kFLOAT32 && dy->Dtype() != DataType::kBFLOAT16)
+      dy = std::make_shared<Tensor>(dy->ToData(DataType::kFLOAT32));
+    return {RotatePairs(dy, ctx_.GetSavedTensors().at(0), true), nullptr};
+  }
+
+ private:
+  bool project_;
+};
+}  // namespace
+
 std::shared_ptr<Tensor> PrecomputeFreqsCis(int64_t dim, int64_t end,
                                            float theta, bool use_scaled,
                                            Device device) {
@@ -45,7 +90,7 @@ std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>
 ApplyRotaryEmbedding(const std::shared_ptr<Tensor> &xq,
                      const std::shared_ptr<Tensor> &xk,
                      const std::shared_ptr<Tensor> &freqs_cis,
-                     bool rotary_interleaved) {
+                     bool rotary_interleaved, bool project) {
   const auto &x_shape = xq->Dims();  // (B, T, H, D)
   const int64_t T = x_shape[1];
   const int64_t D = x_shape[3];
@@ -54,6 +99,21 @@ ApplyRotaryEmbedding(const std::shared_ptr<Tensor> &xq,
   auto cos_sin = freqs_cis->View(target_shape);  // -> (1, T, 1, D/2, 2)
 
   const std::vector<int64_t> frequency_shape{1, T, 1, D / 2};
+  const auto compatible = [&](const TensorPtr &x) {
+    return x->GetDevice() == freqs_cis->GetDevice() && x->Dims().size() == 4 &&
+           x->Dims()[1] == T && x->Dims()[3] == D && x->NumElements() > 0 &&
+           (x->Dtype() == DataType::kBFLOAT16 ||
+            x->Dtype() == DataType::kFLOAT32);
+  };
+  if (rotary_interleaved && xq->GetDevice().IsCUDA() && D % 2 == 0 &&
+      freqs_cis->IsContiguous() && freqs_cis->Dtype() == DataType::kFLOAT32 &&
+      !freqs_cis->requires_grad() && compatible(xq) && compatible(xk)) {
+    auto rotate = [&](const TensorPtr &x) {
+      return std::make_shared<InterleavedRotary>(project)->Apply(
+          {x, freqs_cis})[0];
+    };
+    return {rotate(xq), rotate(xk)};
+  }
   auto cos = cos_sin->Slice(-1, 0, 1)->View(frequency_shape);
   auto sin = cos_sin->Slice(-1, 1, 2)->View(frequency_shape);
 

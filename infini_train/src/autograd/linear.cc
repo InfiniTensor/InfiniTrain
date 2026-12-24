@@ -49,6 +49,10 @@ std::shared_ptr<Tensor> BackwardBias(const std::shared_ptr<Tensor> &grad_output,
 }
 }  // namespace linear
 
+bool Linear::CanUseBf16GradOutput() const {
+  return !bias_ && HasSingleConsumer() && !HasBackwardHooks();
+}
+
 bool Linear::SupportsStridedArgument(size_t index, const Tensor &input) const {
   if (index > 1 || !input.GetDevice().IsCUDA()) return false;
   return kernels::GetLinearLayout(input).leading_dim > 0;

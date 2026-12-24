@@ -14,8 +14,12 @@
 
 #include "glog/logging.h"
 
+#include "infini_train/include/autocast.h"
 #include "infini_train/include/autograd/function.h"
+#include "infini_train/include/autograd/linear.h"
+#include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
+#include "infini_train/include/dispatcher.h"
 #include "infini_train/include/nn/functional.h"
 #include "infini_train/include/nn/lora/lora_parallel_linear.h"
 #include "infini_train/include/nn/modules/normalization.h"
@@ -28,6 +32,35 @@
 #include "infini_train/include/tensor.h"
 
 namespace infini_train::nn {
+
+namespace {
+// The grouped outputs are sibling views of fresh storage. Their shared
+// version counter protects all saved aliases, even when K/V broadcast.
+class GroupedRotary final : public autograd::Function {
+  using Ptr = std::shared_ptr<Tensor>;
+  using List = std::vector<Ptr>;
+
+ public:
+  GroupedRotary() : Function("GroupedRotaryFunction") {}
+  List Forward(const List &a) override {
+    return Dispatcher::Instance().Call<List>(
+        {a[0]->GetDevice().type(), "GroupedRotaryForward"}, a[0], a[1]);
+  }
+  void SetupContext(const List &a, const List &) override {
+    ctx_.SaveForBackward({a[1]});
+  }
+  List Backward(const List &g) override {
+    auto linear = std::dynamic_pointer_cast<autograd::Linear>(InputFunction(0));
+    const bool direct = IsExecutingBackward() && linear &&
+                        linear->CanUseBf16GradOutput() && !HasBackwardHooks() &&
+                        !std::getenv("INFINITRAIN_DISABLE_DIRECT");
+    return {Dispatcher::Instance().Call<Ptr>(
+                {g[0]->GetDevice().type(), "GroupedRotaryBackward"}, g,
+                ctx_.GetSavedTensors().at(0), direct),
+            nullptr};
+  }
+};
+}  // namespace
 
 CausalSelfAttention::CausalSelfAttention(const TransformerConfig &config)
     : CloneableModule(kType), config_(config) {
@@ -224,47 +257,76 @@ std::vector<std::shared_ptr<infini_train::Tensor>> CausalSelfAttention::Forward(
       !std::getenv("INFINITRAIN_DISABLE_INTERLEAVED_BMM_OUTPUT");
   const bool use_grouped_kv = use_strided_heads && n_rep_ > 1 &&
                               !std::getenv("INFINITRAIN_DISABLE_GROUPED_KV");
+  const auto mode = GetCurrentAutocastContext();
+  const bool packed =
+      use_grouped_kv && T == 64 && D == 64 && n_rep_ == 4 && B > 0 &&
+      KV_local > 0 && qkv->NumElements() <= (1ull << 30) &&
+      qkv->IsContiguous() && qkv->Dtype() == DataType::kBFLOAT16 &&
+      qkv->Dims() == std::vector<int64_t>({B, T, 6 * KV_local * 64}) &&
+      config_.rotary_interleaved && mode.enabled &&
+      mode.device_type == Device::DeviceType::kCUDA &&
+      mode.autocast_dtype == DataType::kBFLOAT16 && freqs_cis->IsContiguous() &&
+      freqs_cis->NumElements() == 4096 && !freqs_cis->requires_grad() &&
+      freqs_cis->Dtype() == DataType::kFLOAT32 &&
+      freqs_cis->GetDevice() == qkv->GetDevice() &&
+      !std::getenv("INFINITRAIN_DISABLE_GROUPED_ROPE");
   std::shared_ptr<Tensor> q, k, v;
-  auto projections = qkv->Split({q_width, kv_width, kv_width}, -1);
-  q = projections[0]->View({B, T, H_local, D});
-  k = projections[1]->View({B, T, KV_local, D});
-  v = projections[2]->View({B, T, KV_local, D});
-  if (config_.qk_layernorm) {
-    q = (*modules_[kQNormLayerName])({q})[0];
-    k = (*modules_[kKNormLayerName])({k})[0];
-  }
-
-  stage.Set("rope");
-  if (config_.position_embedding_type == PositionEmbeddingType::kRoPE) {
-    // q: (B, T, H_local, D), k: (B, T, KV_local, D)
-    std::tie(q, k) =
-        ApplyRotaryEmbedding(q, k, freqs_cis, config_.rotary_interleaved);
-  }
-
-  stage.Set("heads");
-  // TODO(zbl): use kv cache during inference
-  // if (use_kv_) { ... }
-
-  // (B, T, H_local, D) -> (B, H_local, T, D)
-  if (use_strided_heads && n_rep_ > 1 && !use_grouped_kv) {
-    k = k->RepeatInterleave(n_rep_, 2);
-    v = v->RepeatInterleave(n_rep_, 2);
-  }
-  q = q->Transpose(1, 2);
-  k = k->Transpose(1, 2);
-  if (use_grouped_kv) {
-    // Reduce the expanded gradient in token-major order so the QKV split
-    // can consume dV directly, without packing the transpose in View
-    // backward.
-    v = v->View({B, T, KV_local, 1, D})
-            ->Expand({B, T, KV_local, n_rep_, D})
-            ->Permute({0, 2, 3, 1, 4});
+  if (packed) {
+    stage.Set("rope");
+    auto heads = std::make_shared<GroupedRotary>()->Apply({qkv, freqs_cis});
+    q = heads[0];
+    k = heads[1];
+    v = heads[2];
   } else {
-    v = v->Transpose(1, 2);
-  }
-  if (!use_strided_heads && !use_context_parallel) {
-    k = RepeatKVHeads(k, n_rep_);
-    v = RepeatKVHeads(v, n_rep_);
+    auto projections = qkv->Split({q_width, kv_width, kv_width}, -1);
+    q = projections[0]->View({B, T, H_local, D});
+    k = projections[1]->View({B, T, KV_local, D});
+    v = projections[2]->View({B, T, KV_local, D});
+    if (config_.qk_layernorm) {
+      q = (*modules_[kQNormLayerName])({q})[0];
+      k = (*modules_[kKNormLayerName])({k})[0];
+    }
+
+    stage.Set("rope");
+    if (config_.position_embedding_type == PositionEmbeddingType::kRoPE) {
+      // q: (B, T, H_local, D), k: (B, T, KV_local, D)
+      const auto amp = GetCurrentAutocastContext();
+      // Q and K flow directly to a BF16 autocast matmul. Round at the
+      // final store, preserving both FP32 products and the FP32 sum.
+      const bool project = amp.enabled &&
+                           amp.device_type == Device::DeviceType::kCUDA &&
+                           amp.autocast_dtype == DataType::kBFLOAT16 &&
+                           !use_context_parallel && !config_.qk_layernorm &&
+                           !std::getenv("INFINITRAIN_DISABLE_ROPE_CAST");
+      std::tie(q, k) = ApplyRotaryEmbedding(
+          q, k, freqs_cis, config_.rotary_interleaved, project);
+    }
+
+    stage.Set("heads");
+    // TODO(zbl): use kv cache during inference
+    // if (use_kv_) { ... }
+
+    // (B, T, H_local, D) -> (B, H_local, T, D)
+    if (use_strided_heads && n_rep_ > 1 && !use_grouped_kv) {
+      k = k->RepeatInterleave(n_rep_, 2);
+      v = v->RepeatInterleave(n_rep_, 2);
+    }
+    q = q->Transpose(1, 2);
+    k = k->Transpose(1, 2);
+    if (use_grouped_kv) {
+      // Reduce the expanded gradient in token-major order so the QKV split
+      // can consume dV directly, without packing the transpose in View
+      // backward.
+      v = v->View({B, T, KV_local, 1, D})
+              ->Expand({B, T, KV_local, n_rep_, D})
+              ->Permute({0, 2, 3, 1, 4});
+    } else {
+      v = v->Transpose(1, 2);
+    }
+    if (!use_strided_heads && !use_context_parallel) {
+      k = RepeatKVHeads(k, n_rep_);
+      v = RepeatKVHeads(v, n_rep_);
+    }
   }
   // TODO(zbl): support flash attention later
   // if (flash_) { ... }
@@ -278,11 +340,11 @@ std::vector<std::shared_ptr<infini_train::Tensor>> CausalSelfAttention::Forward(
     // Keep the non-CP path equivalent to the original attention
     // implementation; the shared helper is only for CP backends.
     const std::vector<int64_t> group_shape{B, KV_local, n_rep_, T, D};
-    if (use_grouped_kv) {
+    if (use_grouped_kv && !packed) {
       q = q->View(group_shape);
       k = k->View({B, KV_local, 1, T, D})->Expand(group_shape);
     }
-    auto scores = q->Matmul(k->Transpose(-2, -1));
+    auto scores = packed ? q->Matmul(k, true) : q->Matmul(k->Transpose(-2, -1));
     if (use_grouped_kv) scores = scores->View({B, H_local, T, T});
     std::shared_ptr<Tensor> att;
     att = scores * (1.0f / std::sqrt(static_cast<float>(D)));

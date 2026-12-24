@@ -1,9 +1,12 @@
 #include <stdint.h>
 
+#include <cmath>
+#include <cstring>
 #include <map>
 #include <memory>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -11,8 +14,10 @@
 
 #include "gtest/gtest.h"
 
+#include "infini_train/include/autocast.h"
 #include "infini_train/include/autograd/topk.h"
 #include "infini_train/include/datatype.h"
+#include "infini_train/include/device.h"
 #include "infini_train/include/nn/modules/module.h"
 #include "infini_train/include/nn/modules/normalization.h"
 #include "infini_train/include/nn/modules/sparse.h"
@@ -57,6 +62,40 @@ TEST(TransformerConfigTest, MLPUsesConfiguredFFNHiddenSize) {
             (std::vector<int64_t>{192, config.n_embd}));
   EXPECT_EQ(state.at("c_proj.weight")->Dims(),
             (std::vector<int64_t>{config.n_embd, 96}));
+}
+
+TEST_P(TransformerModuleTest, InterleavedRotaryMatchesCompositeOnStridedInput) {
+  if (!GetDevice().IsCUDA()) GTEST_SKIP();
+  std::vector<float> values(2 * 3 * 4 * 10);
+  for (size_t i = 0; i < values.size(); ++i) values[i] = std::sin(float(i));
+  auto data =
+      std::make_shared<Tensor>(values.data(), std::vector<int64_t>{2, 3, 4, 10},
+                               DataType::kFLOAT32, GetDevice());
+  auto freq = PrecomputeFreqsCis(8, 3, 1000, false, GetDevice());
+  // A differentiable frequency table selects the composite implementation.
+  auto reference_freq = freq->Detach()->RequiresGrad();
+  auto x = std::make_shared<Tensor>(data->ToData(DataType::kBFLOAT16))
+               ->Narrow(-1, 1, 8)
+               ->Detach()
+               ->RequiresGrad();
+  auto ref_x = x->Detach()->RequiresGrad();
+  auto output = std::get<0>(ApplyRotaryEmbedding(x, x, freq, true));
+  auto reference =
+      std::get<0>(ApplyRotaryEmbedding(ref_x, ref_x, reference_freq, true));
+  auto compare = [](const std::shared_ptr<Tensor> &a,
+                    const std::shared_ptr<Tensor> &b) {
+    auto left = a->Contiguous()->To(Device());
+    auto right = b->Contiguous()->To(Device());
+    ASSERT_EQ(left.Dims(), right.Dims());
+    ASSERT_EQ(left.Dtype(), right.Dtype());
+    EXPECT_EQ(std::memcmp(left.DataPtr(), right.DataPtr(), left.SizeInBytes()),
+              0);
+  };
+  compare(output, reference);
+  auto dy = data->Narrow(-1, 0, 8);
+  output->Backward(dy);
+  reference->Backward(dy);
+  compare(x->grad(), ref_x->grad());
 }
 
 TEST_P(TransformerModuleTest, Embedding) {

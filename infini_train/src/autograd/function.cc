@@ -254,6 +254,17 @@ bool Function::SupportsStridedGradOutput(const Tensor &) const { return false; }
 void Function::SetupContext(const std::vector<std::shared_ptr<Tensor>> &,
                             const std::vector<std::shared_ptr<Tensor>> &) {}
 
+std::shared_ptr<Function> Function::InputFunction(size_t index) const {
+  return index < next_functions_.size() ? next_functions_[index].first
+                                        : nullptr;
+}
+
+bool Function::HasBackwardHooks() const {
+  return !backward_pre_hooks_.empty() || !backward_post_hooks_.empty();
+}
+
+bool Function::HasSingleConsumer() const { return dependencies_number_ == 1; }
+
 const std::string &Function::type() const { return type_; }
 
 std::vector<std::shared_ptr<Tensor>> Function::Apply(
@@ -448,6 +459,10 @@ class ScopedBackwardEdges {
   const BackwardEdges *previous_;
 };
 }  // namespace
+
+bool Function::IsExecutingBackward() const {
+  return active_backward_edges && active_backward_edges->contains(this);
+}
 
 void Function::BackwardFromRoot(const std::shared_ptr<Tensor> &gradient,
                                 int output) {
