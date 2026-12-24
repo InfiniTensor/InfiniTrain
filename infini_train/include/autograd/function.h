@@ -11,7 +11,6 @@
 #include <vector>
 
 #include "infini_train/include/autocast.h"
-#include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 
 namespace infini_train {
@@ -19,6 +18,7 @@ class Tensor;
 class HookHandle;
 template <typename HookType>
 class HookHandleImpl;
+enum class DataType : int8_t;
 }  // namespace infini_train
 
 namespace infini_train::autograd {
@@ -36,25 +36,8 @@ struct SharedGradDestination {
   bool valid = true;
   std::shared_ptr<Tensor> buffer;
 
-  bool ClaimChunk(size_t chunk_idx) {
-    if (!valid || chunk_idx >= chunk_claimed.size()) {
-      valid = false;
-      return false;
-    }
-    if (chunk_claimed[chunk_idx]) {
-      // Fan-out > 1 on the same chunk: disable direct-write to avoid aliasing.
-      valid = false;
-      return false;
-    }
-    chunk_claimed[chunk_idx] = 1;
-    ++claimed_count;
-    return true;
-  }
-
-  bool AllChunksClaimed() const {
-    return valid && total_chunks > 0 && claimed_count == total_chunks;
-  }
-
+  bool ClaimChunk(size_t chunk_idx);
+  bool AllChunksClaimed() const;
   std::shared_ptr<Tensor> EnsureBuffer(DataType dtype);
 };
 

@@ -323,7 +323,8 @@ __global__ void LayerNormInputGradStridedKernel(
   for (int i = tid; i < embed_dim; i += BLOCK_SIZE) {
     float norm =
         (common::cuda::Cast<float>(input_ptr[i * in_s2]) - mean_val) * rstd_val;
-    float grad_output_val = common::cuda::Cast<float>(grad_output_ptr[i * g_s2]);
+    float grad_output_val =
+        common::cuda::Cast<float>(grad_output_ptr[i * g_s2]);
 
     grad_input_ptr[i] = common::cuda::Cast<T>(
         (common::cuda::Cast<float>(weight[i * w_s]) * grad_output_val -
@@ -355,9 +356,9 @@ __global__ void LayerNormParameterGradStridedKernel(
     int64_t in_off = b * in_s0 + t * in_s1 + feature_idx * in_s2;
     int64_t g_off = b * g_s0 + t * g_s1 + feature_idx * g_s2;
     float grad_output_val = common::cuda::Cast<float>(grad_output[g_off]);
-    float norm = (common::cuda::Cast<float>(input[in_off]) -
-                  mean[b * m_s0 + t * m_s1]) *
-                 rstd[b * r_s0 + t * r_s1];
+    float norm =
+        (common::cuda::Cast<float>(input[in_off]) - mean[b * m_s0 + t * m_s1]) *
+        rstd[b * r_s0 + t * r_s1];
     grad_weight_sum += grad_output_val * norm;
     grad_bias_sum += grad_output_val;
   }
@@ -411,10 +412,9 @@ LayerNormBackward(const std::shared_ptr<Tensor> &input,
           infini_train::core::GetDeviceGuardImpl(device.type())
               ->GetStream(device))
           ->cuda_stream();
-  const bool all_contiguous =
-      input->IsContiguous() && weight->IsContiguous() &&
-      mean->IsContiguous() && rstd->IsContiguous() &&
-      grad_output->IsContiguous();
+  const bool all_contiguous = input->IsContiguous() && weight->IsContiguous() &&
+                              mean->IsContiguous() && rstd->IsContiguous() &&
+                              grad_output->IsContiguous();
   core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
       dtype,
       [=]<typename T>() {

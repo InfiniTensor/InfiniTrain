@@ -5,24 +5,28 @@
 #include <functional>
 #include <numeric>
 #include <ostream>
+#include <unordered_map>
+#include <utility>
 
 #include "glog/logging.h"
 
 #include "infini_train/include/autograd/grad_mode.h"
 #include "infini_train/include/core/gemm_stride_helper.h"
 #include "infini_train/include/core/runtime/device_guard.h"
+#include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/feedback.h"
 #include "infini_train/include/tensor.h"
+
 #include "infini_train/src/kernels/common/gemm.h"
 
 namespace infini_train::autograd {
 namespace linear {
 namespace {
-std::shared_ptr<Tensor> PrepareLinearCpu(
-    const std::shared_ptr<Tensor> &tensor, const char *op_name,
-    const char *role) {
+std::shared_ptr<Tensor> PrepareLinearCpu(const std::shared_ptr<Tensor> &tensor,
+                                         const char *op_name,
+                                         const char *role) {
   if (tensor && !tensor->IsContiguous()) {
     FeedbackManager::Instance().RecordNativeStride(
         op_name, Device::DeviceType::kCPU, *tensor, role,
@@ -73,14 +77,15 @@ std::shared_ptr<Tensor> Forward(const std::shared_ptr<Tensor> &input,
   auto prep_in =
       core::PrepareGemmOperand(input, /*allow_batched=*/false, in_features,
                                "LinearForward", "input", &in_layout);
-  auto prep_w = core::PrepareGemmOperand(
-      weight, /*allow_batched=*/false, weight_dims.back(), "LinearForward",
-      "weight", &w_layout);
+  auto prep_w = core::PrepareGemmOperand(weight, /*allow_batched=*/false,
+                                         weight_dims.back(), "LinearForward",
+                                         "weight", &w_layout);
 
   auto output_dims = input_dims;
   output_dims.back() = out_features;
   const auto dtype = prep_in->Dtype();
-  auto output = std::make_shared<Tensor>(output_dims, dtype, input->GetDevice());
+  auto output =
+      std::make_shared<Tensor>(output_dims, dtype, input->GetDevice());
   Dispatcher::Instance().Call<void>(
       {device, "Gemm"}, input->GetDevice(),
       core::BuildColMajorGemmParams(
@@ -126,8 +131,9 @@ std::shared_ptr<Tensor> BackwardInput(
   const int64_t bs = std::accumulate(g_dims.rbegin() + 1, g_dims.rend(),
                                      int64_t{1}, std::multiplies<int64_t>{});
   const auto compute_dtype = weight->Dtype();
-  const auto output_dtype =
-      (compute_dtype == DataType::kBFLOAT16) ? DataType::kFLOAT32 : compute_dtype;
+  const auto output_dtype = (compute_dtype == DataType::kBFLOAT16)
+                                ? DataType::kFLOAT32
+                                : compute_dtype;
   auto g_prom = PromoteDtypeIfNeeded(grad_output, compute_dtype);
 
   core::GemmMatrixLayout g_layout, w_layout;
@@ -173,17 +179,18 @@ std::shared_ptr<Tensor> BackwardWeight(
   const int64_t bs = std::accumulate(in_dims.rbegin() + 1, in_dims.rend(),
                                      int64_t{1}, std::multiplies<int64_t>{});
   const auto compute_dtype = input->Dtype();
-  const auto output_dtype =
-      (compute_dtype == DataType::kBFLOAT16) ? DataType::kFLOAT32 : compute_dtype;
+  const auto output_dtype = (compute_dtype == DataType::kBFLOAT16)
+                                ? DataType::kFLOAT32
+                                : compute_dtype;
   auto g_prom = PromoteDtypeIfNeeded(grad_output, compute_dtype);
 
   core::GemmMatrixLayout in_layout, g_layout;
   auto prep_in =
       core::PrepareGemmOperand(input, /*allow_batched=*/false, in_features,
                                "LinearBackwardWeight", "input", &in_layout);
-  auto prep_g = core::PrepareGemmOperand(
-      g_prom, /*allow_batched=*/false, out_features, "LinearBackwardWeight",
-      "grad_output", &g_layout);
+  auto prep_g = core::PrepareGemmOperand(g_prom, /*allow_batched=*/false,
+                                         out_features, "LinearBackwardWeight",
+                                         "grad_output", &g_layout);
 
   const std::vector<int64_t> weight_dims =
       transpose ? std::vector<int64_t>{out_features, in_features}
@@ -293,10 +300,8 @@ bool Linear::CanAcceptSplitGrad(int output_idx, int64_t split_dim,
   const auto &cost = core::GemmHardwareCostModel::Default();
   // ConcatForward reads + writes out_features elements (~145 GB/s effective
   // scalar Concat bandwidth on C550).
-  const double concat_bytes =
-      static_cast<double>(bs * out_features_) * 4.0;
-  const double concat_us =
-      cost.copy_base_us + concat_bytes / (145.0 * 1e3);
+  const double concat_bytes = static_cast<double>(bs * out_features_) * 4.0;
+  const double concat_us = cost.copy_base_us + concat_bytes / (145.0 * 1e3);
   // Each extra chunk incurs a full dgrad read+write (2 * bs * in_features * 4B)
   // plus launch/tile overhead.
   const double extra_chunks = static_cast<double>(num_chunks - 1);
@@ -377,9 +382,9 @@ void Linear::BackwardPartialSplitChunks(
           input_device_);
     }
     if (need_grad_bias) {
-      grad_bias = std::make_shared<Tensor>(std::vector<int64_t>{out_features_},
-                                           grad_chunks[0]->Dtype(),
-                                           input_device_);
+      grad_bias =
+          std::make_shared<Tensor>(std::vector<int64_t>{out_features_},
+                                   grad_chunks[0]->Dtype(), input_device_);
     }
 
     int64_t feat_off = 0;
@@ -512,9 +517,9 @@ std::vector<std::shared_ptr<Tensor>> Linear::Backward(
                                        out_features_, input_dims_);
   }
   if (need_grad_weight) {
-    grad_weight = linear::BackwardWeight(input, grad_output_for_gemm,
-                                         /*transpose=*/true, in_features_,
-                                         out_features_);
+    grad_weight =
+        linear::BackwardWeight(input, grad_output_for_gemm,
+                               /*transpose=*/true, in_features_, out_features_);
   }
   if (need_grad_bias) {
     grad_bias = linear::BackwardBias(grad_output, out_features_);

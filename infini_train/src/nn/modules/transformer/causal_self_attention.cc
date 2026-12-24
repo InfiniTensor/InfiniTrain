@@ -1,6 +1,5 @@
 #include "infini_train/include/nn/modules/transformer/causal_self_attention.h"
 
-#include <cmath>
 #include <limits>
 #include <map>
 #include <memory>

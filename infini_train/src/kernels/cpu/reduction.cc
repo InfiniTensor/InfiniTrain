@@ -1,3 +1,4 @@
+#include <stddef.h>
 #include <stdint.h>
 
 #include <algorithm>
@@ -58,7 +59,8 @@ std::shared_ptr<Tensor> ReduceOpForward(
     }
   } else {
     const auto &in_strides = input->Strides();
-    const auto contig_strides = TensorImpl::ComputeContiguousStrides(input_dims);
+    const auto contig_strides =
+        TensorImpl::ComputeContiguousStrides(input_dims);
     const size_t ndim = input_dims.size();
     for (int64_t n = 0; n < N; ++n) {
       for (int64_t w = 0; w < W; ++w) {
@@ -104,9 +106,9 @@ std::shared_ptr<Tensor> ReduceOpBackwardMask(
   const float *reduced_ptr = static_cast<const float *>(reduced->DataPtr());
   float *grad_input_ptr = static_cast<float *>(grad_input->DataPtr());
 
-  const bool all_contiguous =
-      input->IsContiguous() && grad_output->IsContiguous() &&
-      reduced->IsContiguous();
+  const bool all_contiguous = input->IsContiguous() &&
+                              grad_output->IsContiguous() &&
+                              reduced->IsContiguous();
   if (all_contiguous) {
     for (int64_t n = 0; n < N; ++n) {
       for (int64_t w = 0; w < W; ++w) {

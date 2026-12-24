@@ -1,3 +1,5 @@
+#include <stddef.h>
+
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -7,7 +9,6 @@
 
 #include "glog/logging.h"
 
-#include "infini_train/include/common/cpu/common_cpu.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"

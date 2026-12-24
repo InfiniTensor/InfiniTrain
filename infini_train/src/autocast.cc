@@ -1,10 +1,13 @@
 #include "infini_train/include/autocast.h"
 
+#include <algorithm>
+#include <compare>
 #include <cstdlib>
 #include <deque>
 #include <map>
 #include <mutex>
 #include <tuple>
+#include <vector>
 
 #include "infini_train/include/storage_impl.h"
 #include "infini_train/include/tensor.h"
@@ -133,8 +136,7 @@ std::shared_ptr<Tensor> GetCachedAutocastTensor(
     if (it != cache.entries.end()) {
       return it->second;
     }
-    while (!cache.fifo.empty() &&
-           cache.cached_bytes + out_bytes > max_bytes) {
+    while (!cache.fifo.empty() && cache.cached_bytes + out_bytes > max_bytes) {
       const auto &evict_key = cache.fifo.front();
       auto evict_it = cache.entries.find(evict_key);
       if (evict_it != cache.entries.end()) {

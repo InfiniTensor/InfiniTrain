@@ -9,9 +9,9 @@
 
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
-#include "infini_train/include/storage_impl.h"
 
 namespace infini_train {
+class StorageImpl;
 
 /**
  * @brief Stores layout metadata (sizes, strides, storage_offset, dtype) and a
@@ -46,7 +46,8 @@ class TensorImpl {
   bool IsContiguous() const;
   bool HasBroadcastStride() const;
   // Returns true if the tensor's elements form a tight, gap-free permutation of
-  // a contiguous storage span starting at storage_offset_ (zero broadcast dims).
+  // a contiguous storage span starting at storage_offset_ (zero broadcast
+  // dims).
   bool IsCompactPermutation() const;
   // Returns true if `dim` is the innermost contiguous axis (stride == 1) and
   // all outer dims form a compact permutation of [outer_numel, sizes_[dim]].

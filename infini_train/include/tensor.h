@@ -15,10 +15,11 @@
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/scalar.h"
-#include "infini_train/include/storage_impl.h"
-#include "infini_train/include/tensor_impl.h"
 
 namespace infini_train {
+class StorageImpl;
+class TensorImpl;
+
 namespace autograd {
 class Function;
 class AccumulateGrad;

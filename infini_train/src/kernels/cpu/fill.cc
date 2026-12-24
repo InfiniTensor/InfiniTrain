@@ -1,6 +1,9 @@
+#include <stdint.h>
+
 #include <algorithm>
 #include <cstddef>
 #include <memory>
+#include <vector>
 
 #include "infini_train/include/common/cpu/common_cpu.h"
 #include "infini_train/include/device.h"
@@ -25,7 +28,8 @@ void Fill(std::shared_ptr<Tensor> tensor, Scalar scalar) {
         } else {
           const auto &dims = tensor->Dims();
           const auto &strides = tensor->Strides();
-          const auto contig_strides = TensorImpl::ComputeContiguousStrides(dims);
+          const auto contig_strides =
+              TensorImpl::ComputeContiguousStrides(dims);
 #pragma omp parallel for
           for (size_t i = 0; i < num_elements; ++i) {
             const auto off = common::cpu::LinearToStridedOffset(

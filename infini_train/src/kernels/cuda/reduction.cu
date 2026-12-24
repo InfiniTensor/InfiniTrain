@@ -157,8 +157,7 @@ __global__ void GenericReduceBackwardStridedKernel(
     common::cuda::CudaStrideMeta grad_meta,
     common::cuda::CudaStrideMeta in_meta, common::cuda::CudaStrideMeta red_meta,
     int64_t N, int64_t H, int64_t W, bool is_mean, bool is_masked) {
-  int64_t idx =
-      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx >= N * H * W) {
     return;
   }
@@ -288,9 +287,9 @@ std::shared_ptr<Tensor> ReduceOpBackward(
               ->GetStream(device))
           ->cuda_stream();
 
-  const bool all_contiguous =
-      grad_output->IsContiguous() && (!input || input->IsContiguous()) &&
-      (!reduced || reduced->IsContiguous());
+  const bool all_contiguous = grad_output->IsContiguous() &&
+                              (!input || input->IsContiguous()) &&
+                              (!reduced || reduced->IsContiguous());
   core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
       dtype,
       [=]<typename T>() {
@@ -307,14 +306,12 @@ std::shared_ptr<Tensor> ReduceOpBackward(
         } else {
           auto grad_meta = common::cuda::MakeCudaStrideMeta(
               grad_output->Dims(), grad_output->Strides());
-          auto in_meta =
-              input ? common::cuda::MakeCudaStrideMeta(input->Dims(),
-                                                       input->Strides())
-                    : common::cuda::CudaStrideMeta{};
-          auto red_meta =
-              reduced ? common::cuda::MakeCudaStrideMeta(reduced->Dims(),
-                                                         reduced->Strides())
-                      : common::cuda::CudaStrideMeta{};
+          auto in_meta = input ? common::cuda::MakeCudaStrideMeta(
+                                     input->Dims(), input->Strides())
+                               : common::cuda::CudaStrideMeta{};
+          auto red_meta = reduced ? common::cuda::MakeCudaStrideMeta(
+                                        reduced->Dims(), reduced->Strides())
+                                  : common::cuda::CudaStrideMeta{};
           GenericReduceBackwardStridedKernel<<<num_blocks, threads_per_block, 0,
                                                cuda_stream>>>(
               static_cast<T *>(grad_input->DataPtr()),

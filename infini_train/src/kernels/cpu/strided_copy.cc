@@ -1,6 +1,8 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <ostream>
+#include <unordered_map>
 #include <vector>
 
 #include "glog/logging.h"

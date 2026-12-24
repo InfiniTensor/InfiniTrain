@@ -54,10 +54,11 @@ void Fill(std::shared_ptr<Tensor> tensor, Scalar scalar) {
               tensor->NumElements());
         } else {
           auto meta = common::cuda::MakeCudaStrideMeta(tensor->Dims(),
-                                                         tensor->Strides());
-          FillKernelStrided<T><<<num_blocks, threads_per_block, 0, cuda_stream>>>(
-              static_cast<T *>(tensor->DataPtr()), casted_value, meta,
-              tensor->NumElements());
+                                                       tensor->Strides());
+          FillKernelStrided<T>
+              <<<num_blocks, threads_per_block, 0, cuda_stream>>>(
+                  static_cast<T *>(tensor->DataPtr()), casted_value, meta,
+                  tensor->NumElements());
         }
       },
       "CUDA Fill");

@@ -3,18 +3,23 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
-#include <cstddef>
+#include <compare>
 #include <cstdint>
 #include <cstdlib>
 #include <map>
 #include <mutex>
 #include <numeric>
-#include <tuple>
+#include <ostream>
+#include <ratio>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "glog/logging.h"
 
 #include "infini_train/include/core/runtime/device_guard.h"
+#include "infini_train/include/datatype.h"
+#include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/storage_impl.h"
 #include "infini_train/include/tensor_impl.h"
@@ -334,9 +339,12 @@ GemmHardwareCostModel GemmHardwareCostModel::CalibrateOnDevice(Device device) {
 
   // Measure async small-GEMM launch overhead (64x64x64 FP32, 32 calls).
   const DataType dt = DataType::kFLOAT32;
-  auto a = std::make_shared<Tensor>(std::vector<int64_t>{4, 64, 64}, dt, device);
-  auto b = std::make_shared<Tensor>(std::vector<int64_t>{4, 64, 64}, dt, device);
-  auto c = std::make_shared<Tensor>(std::vector<int64_t>{4, 64, 64}, dt, device);
+  auto a =
+      std::make_shared<Tensor>(std::vector<int64_t>{4, 64, 64}, dt, device);
+  auto b =
+      std::make_shared<Tensor>(std::vector<int64_t>{4, 64, 64}, dt, device);
+  auto c =
+      std::make_shared<Tensor>(std::vector<int64_t>{4, 64, 64}, dt, device);
   a->Fill(0.01f);
   b->Fill(0.01f);
   kernels::GemmParams p{
@@ -370,12 +378,11 @@ GemmHardwareCostModel GemmHardwareCostModel::CalibrateOnDevice(Device device) {
     Dispatcher::Instance().Call<void>({device.type(), "Gemm"}, device, p);
   }
   impl->SynchronizeStream(stream);
-  const double launch_total_us =
-      std::chrono::duration<double, std::micro>(
-          std::chrono::steady_clock::now() - t0)
-          .count();
-  model.launch_overhead_us =
-      std::clamp(launch_total_us / static_cast<double>(kLaunchIters), 2.0, 50.0);
+  const double launch_total_us = std::chrono::duration<double, std::micro>(
+                                     std::chrono::steady_clock::now() - t0)
+                                     .count();
+  model.launch_overhead_us = std::clamp(
+      launch_total_us / static_cast<double>(kLaunchIters), 2.0, 50.0);
 
   // Measure effective contiguous materialization bandwidth on a 4 MB transpose.
   auto src = std::make_shared<Tensor>(std::vector<int64_t>{16, 64, 16, 64}, dt,
@@ -392,11 +399,10 @@ GemmHardwareCostModel GemmHardwareCostModel::CalibrateOnDevice(Device device) {
     (void)mat;
   }
   impl->SynchronizeStream(stream);
-  const double copy_us =
-      std::chrono::duration<double, std::micro>(
-          std::chrono::steady_clock::now() - tc0)
-          .count() /
-      static_cast<double>(kCopyIters);
+  const double copy_us = std::chrono::duration<double, std::micro>(
+                             std::chrono::steady_clock::now() - tc0)
+                             .count() /
+                         static_cast<double>(kCopyIters);
   const double bytes = static_cast<double>(src->SizeInBytes());
   if (copy_us > model.copy_base_us + 5.0) {
     model.copy_bw_gbps =
@@ -658,8 +664,7 @@ GemmPlanDecision PlanMatmulExecution(const Tensor &left, const Tensor &right,
       copy_bytes += static_cast<int64_t>(right.SizeInBytes());
     }
     decision.estimated_materialize_us =
-        cost.EstimateCopyUs(copy_bytes) +
-        cost.EstimateMultiBatchOverheadUs(1);
+        cost.EstimateCopyUs(copy_bytes) + cost.EstimateMultiBatchOverheadUs(1);
     if (copy_bytes > 0 &&
         decision.estimated_materialize_us < decision.estimated_direct_us) {
       decision.strategy = GemmExecutionStrategy::kMaterializeAndBatchedGemm;
@@ -1010,9 +1015,8 @@ void ExecuteStridedMatmulGemm(
     return;
   }
 
-  const auto plan_ptr = GetCachedMultiBatchGemmPlan(*left, *right,
-                                                    output->Dims(),
-                                                    output->Strides());
+  const auto plan_ptr = GetCachedMultiBatchGemmPlan(
+      *left, *right, output->Dims(), output->Strides());
   const auto &plan = *plan_ptr;
   if (plan.supported) {
     // Adaptive cost check: when output is contiguous and non-reducing
@@ -1032,15 +1036,15 @@ void ExecuteStridedMatmulGemm(
       }
       const double multi_us =
           cost.EstimateMultiBatchOverheadUs(plan.loop_total);
-      const double materialize_us =
-          cost.EstimateCopyUs(copy_bytes) +
-          cost.EstimateMultiBatchOverheadUs(1);
+      const double materialize_us = cost.EstimateCopyUs(copy_bytes) +
+                                    cost.EstimateMultiBatchOverheadUs(1);
       if (copy_bytes > 0 && materialize_us < multi_us) {
         use_multi_batch = false;
         FeedbackManager::Instance().RecordPlannerDecision(
             op_name, device.type(), "materialize",
             static_cast<uint64_t>(copy_bytes),
-            "Adaptive planner selected selective materialization over multi-batch GEMM");
+            "Adaptive planner selected selective materialization over "
+            "multi-batch GEMM");
       }
     }
 

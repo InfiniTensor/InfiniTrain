@@ -1,6 +1,9 @@
 #include "infini_train/include/autograd/reduction.h"
 
+#include <stddef.h>
+
 #include <memory>
+#include <utility>
 #include <vector>
 
 #include "glog/logging.h"

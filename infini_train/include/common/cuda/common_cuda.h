@@ -27,7 +27,7 @@ struct CudaStrideMeta {
 };
 
 inline CudaStrideMeta MakeCudaStrideMeta(const std::vector<int64_t> &dims,
-                                           const std::vector<int64_t> &strides) {
+                                         const std::vector<int64_t> &strides) {
   CudaStrideMeta m{};
   const int ndim = static_cast<int>(dims.size());
   CHECK_LE(ndim, kMaxCudaStrideDims)

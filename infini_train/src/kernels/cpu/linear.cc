@@ -18,9 +18,9 @@ int64_t OuterRowOffset(int64_t row_idx, int64_t cols,
                        const std::vector<int64_t> &dims,
                        const std::vector<int64_t> &contig_strides,
                        const std::vector<int64_t> &strides) {
-  return common::cpu::LinearToStridedOffset(
-      row_idx * cols, dims.size(), dims.data(), contig_strides.data(),
-      strides.data());
+  return common::cpu::LinearToStridedOffset(row_idx * cols, dims.size(),
+                                            dims.data(), contig_strides.data(),
+                                            strides.data());
 }
 }  // namespace
 
@@ -83,7 +83,8 @@ std::shared_ptr<Tensor> LinearForward(const std::shared_ptr<Tensor> &input,
 
   const auto *in_ptr = static_cast<const float *>(input->DataPtr());
   const auto *w_ptr = static_cast<const float *>(weight->DataPtr());
-  const auto *b_ptr = bias ? static_cast<const float *>(bias->DataPtr()) : nullptr;
+  const auto *b_ptr =
+      bias ? static_cast<const float *>(bias->DataPtr()) : nullptr;
   auto *out_ptr = static_cast<float *>(output->DataPtr());
 
   for (int64_t row = 0; row < bs; ++row) {
@@ -92,7 +93,8 @@ std::shared_ptr<Tensor> LinearForward(const std::shared_ptr<Tensor> &input,
     for (int64_t o = 0; o < out_features; ++o) {
       float acc = b_ptr ? b_ptr[o * bias_s] : 0.0f;
       for (int64_t i = 0; i < in_features; ++i) {
-        const int64_t w_off = transpose ? (o * w_sr + i * w_sc) : (i * w_sr + o * w_sc);
+        const int64_t w_off =
+            transpose ? (o * w_sr + i * w_sc) : (i * w_sr + o * w_sc);
         acc += in_ptr[in_row_base + i * in_sc] * w_ptr[w_off];
       }
       out_ptr[row * out_features + o] = acc;

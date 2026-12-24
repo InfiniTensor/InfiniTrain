@@ -1,15 +1,21 @@
 #pragma once
 
+#include <stddef.h>
+
 #include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
 
-#include "infini_train/include/datatype.h"
 #include "infini_train/include/feedback.h"
 #include "infini_train/include/tensor.h"
 
 #include "infini_train/src/kernels/common/gemm.h"
+
+namespace infini_train {
+class Device;
+enum class DataType : int8_t;
+}  // namespace infini_train
 
 namespace infini_train::core {
 

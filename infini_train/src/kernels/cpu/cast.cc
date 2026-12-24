@@ -39,7 +39,8 @@ std::shared_ptr<Tensor> Cast(std::shared_ptr<Tensor> input, DataType dtype) {
         } else {
           const auto &dims = input->Dims();
           const auto &strides = input->Strides();
-          const auto contig_strides = TensorImpl::ComputeContiguousStrides(dims);
+          const auto contig_strides =
+              TensorImpl::ComputeContiguousStrides(dims);
 #pragma omp parallel for
           for (size_t i = 0; i < num_elements; ++i) {
             const auto off = common::cpu::LinearToStridedOffset(

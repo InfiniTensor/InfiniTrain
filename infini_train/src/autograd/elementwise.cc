@@ -1,12 +1,13 @@
 #include "infini_train/include/autograd/elementwise.h"
 
 #include <algorithm>
+#include <compare>
 #include <cstddef>
-#include <cstdint>
 #include <map>
 #include <mutex>
 #include <ostream>
 #include <tuple>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -16,6 +17,7 @@
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/feedback.h"
+#include "infini_train/include/storage_impl.h"
 #include "infini_train/include/tensor.h"
 #include "infini_train/include/tensor_impl.h"
 
@@ -65,8 +67,8 @@ GradSkipFlags ComputeGradSkipFlags(const std::vector<bool> &needs) {
   return {.skip_a = !need_a && need_b, .skip_b = !need_b && need_a};
 }
 
-std::shared_ptr<Tensor> AliasContiguousShape(
-    const std::shared_ptr<Tensor> &t, const std::vector<int64_t> &dims) {
+std::shared_ptr<Tensor> AliasContiguousShape(const std::shared_ptr<Tensor> &t,
+                                             const std::vector<int64_t> &dims) {
   if (t->Dims() == dims) {
     return t;
   }
@@ -144,15 +146,15 @@ std::shared_ptr<Tensor> GetCachedOnesVector(int64_t len, DataType dtype,
   // runtime teardown.
   static auto *mu = new std::mutex();
   static auto *cache = new std::map<Key, std::shared_ptr<Tensor>>();
-  const Key key{len, static_cast<int>(dtype),
-                static_cast<int>(device.type()), device.index()};
+  const Key key{len, static_cast<int>(dtype), static_cast<int>(device.type()),
+                device.index()};
   std::lock_guard<std::mutex> lock(*mu);
   auto it = cache->find(key);
   if (it != cache->end()) {
     return it->second;
   }
-  auto ones = std::make_shared<Tensor>(std::vector<int64_t>{len, 1}, dtype,
-                                       device);
+  auto ones =
+      std::make_shared<Tensor>(std::vector<int64_t>{len, 1}, dtype, device);
   ones->Fill(1.0);
   cache->emplace(key, ones);
   return ones;
@@ -305,8 +307,8 @@ std::shared_ptr<Tensor> ComputeSingleInputMulGrad(
       other_aligned = GetCachedPromotedConstTensor(other, grad_output->Dtype());
     }
   }
-  auto grad = DispatchCoalescedBinaryForward("MulForward", grad_output,
-                                             other_aligned);
+  auto grad =
+      DispatchCoalescedBinaryForward("MulForward", grad_output, other_aligned);
   if (grad->Dims() != target_dims) {
     const int64_t out_rank = static_cast<int64_t>(grad->Dims().size());
     const int64_t target_rank = static_cast<int64_t>(target_dims.size());
@@ -1054,8 +1056,8 @@ std::vector<std::shared_ptr<Tensor>> Mul::Backward(
     if (coal.coalesced) {
       auto [grad_a, grad_b] =
           Dispatcher::Instance()
-              .Call<std::pair<std::shared_ptr<Tensor>,
-                              std::shared_ptr<Tensor>>>(
+              .Call<
+                  std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>>(
                   {device, "MulBackward"},
                   AliasContiguousShape(prep_g, coal.a_dims),
                   AliasContiguousShape(prep_a, coal.a_dims),

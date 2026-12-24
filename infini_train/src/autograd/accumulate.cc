@@ -12,6 +12,7 @@
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/feedback.h"
+#include "infini_train/include/storage_impl.h"
 #include "infini_train/include/tensor.h"
 
 namespace infini_train::autograd {
@@ -106,8 +107,9 @@ std::vector<std::shared_ptr<Tensor>> AccumulateGrad::Backward(
       if (grad_output->Storage().use_count() > 1) {
         // Copy-on-Write: avoid aliasing a leaf parameter's grad buffer with
         // another live tensor sharing the same storage.
-        new_grad = std::make_shared<Tensor>(
-            grad_output->Dims(), grad_output->Dtype(), grad_output->GetDevice());
+        new_grad =
+            std::make_shared<Tensor>(grad_output->Dims(), grad_output->Dtype(),
+                                     grad_output->GetDevice());
         new_grad->CopyFrom(*grad_output);
       } else {
         new_grad = std::make_shared<Tensor>(*grad_output.get(), 0,

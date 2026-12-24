@@ -77,7 +77,7 @@ LayerNormForward(const std::shared_ptr<Tensor> &input,
 
       for (int i = 0; i < embed_dim; ++i) {
         float n = (s * (in_ptr[row_base + i * in_s2] - m));  // normalize
-        float o = n * w_ptr[i * w_s] + b_ptr[i * b_s];      // scale and shift
+        float o = n * w_ptr[i * w_s] + b_ptr[i * b_s];       // scale and shift
         out_ptr[b * max_seqlen * embed_dim + t * embed_dim + i] = o;  // write
       }
       // cache the mean and rstd for the backward pass later

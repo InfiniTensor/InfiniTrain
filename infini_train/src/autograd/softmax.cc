@@ -23,10 +23,10 @@ std::vector<std::shared_ptr<Tensor>> Softmax::Forward(
     const int64_t actual_dim = dim_ < 0 ? dim_ + ndim : dim_;
     const int64_t k = input->Dims()[actual_dim];
     const int64_t outer = static_cast<int64_t>(input->NumElements()) / k;
-    auto flat_2d = std::make_shared<Tensor>(
-        input->Storage(), input->StorageOffset(),
-        std::vector<int64_t>{outer, k}, std::vector<int64_t>{k, 1},
-        input->Dtype());
+    auto flat_2d =
+        std::make_shared<Tensor>(input->Storage(), input->StorageOffset(),
+                                 std::vector<int64_t>{outer, k},
+                                 std::vector<int64_t>{k, 1}, input->Dtype());
     FeedbackManager::Instance().RecordNativeStride(
         "SoftmaxForward", device, *input, "input",
         "Layout-preserving inner-contiguous compact-permutation Softmax");
@@ -71,13 +71,14 @@ std::vector<std::shared_ptr<Tensor>> Softmax::Backward(
         grad_output->Storage(), grad_output->StorageOffset(),
         std::vector<int64_t>{outer, k}, std::vector<int64_t>{k, 1},
         grad_output->Dtype());
-    auto flat_out = std::make_shared<Tensor>(
-        output->Storage(), output->StorageOffset(),
-        std::vector<int64_t>{outer, k}, std::vector<int64_t>{k, 1},
-        output->Dtype());
+    auto flat_out =
+        std::make_shared<Tensor>(output->Storage(), output->StorageOffset(),
+                                 std::vector<int64_t>{outer, k},
+                                 std::vector<int64_t>{k, 1}, output->Dtype());
     FeedbackManager::Instance().RecordNativeStride(
         "SoftmaxBackward", device, *output, "output",
-        "Layout-preserving inner-contiguous compact-permutation SoftmaxBackward");
+        "Layout-preserving inner-contiguous compact-permutation "
+        "SoftmaxBackward");
     auto res_2d = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
         {device, "SoftmaxBackward"}, flat_grad, flat_out, int64_t{-1});
     return {std::make_shared<Tensor>(res_2d->Storage(), res_2d->StorageOffset(),

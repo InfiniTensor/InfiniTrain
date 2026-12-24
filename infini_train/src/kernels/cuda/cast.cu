@@ -65,8 +65,8 @@ std::shared_ptr<Tensor> Cast(std::shared_ptr<Tensor> input, DataType dtype) {
                 dst, src, num_elements, offset);
           }
         } else {
-          auto meta = common::cuda::MakeCudaStrideMeta(input->Dims(),
-                                                         input->Strides());
+          auto meta =
+              common::cuda::MakeCudaStrideMeta(input->Dims(), input->Strides());
           for (size_t offset = 0; offset < num_elements; offset += step) {
             CastKernelStrided<<<grid_dims, block_dims, 0, cuda_stream>>>(
                 dst, src, meta, num_elements, offset);

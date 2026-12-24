@@ -104,7 +104,8 @@ inline UnaryStridedMeta MakeUnaryStridedMeta(
 // broadcasting convention).
 inline BroadcastMeta MakeBroadcastMeta(
     const std::vector<int64_t> &a_dims, const std::vector<int64_t> &b_dims,
-    const std::vector<int64_t> &out_dims, const std::shared_ptr<Tensor> &input_a,
+    const std::vector<int64_t> &out_dims,
+    const std::shared_ptr<Tensor> &input_a,
     const std::shared_ptr<Tensor> &input_b,
     const std::shared_ptr<Tensor> &grad_output = nullptr) {
   BroadcastMeta m{};
@@ -417,10 +418,9 @@ __global__ void UnaryBackwardStridedKernel(T *output, Func fn,
   if (idx < num_elements) {
     const int64_t grad_off = CalcOffset(idx, meta.ndim, meta.grad_strides,
                                         meta.shape, meta.out_strides);
-    const int64_t in_off =
-        input ? CalcOffset(idx, meta.ndim, meta.in_strides, meta.shape,
-                           meta.out_strides)
-              : 0;
+    const int64_t in_off = input ? CalcOffset(idx, meta.ndim, meta.in_strides,
+                                              meta.shape, meta.out_strides)
+                                 : 0;
     output[idx] =
         Mul<T>(grad_output[grad_off], fn(input ? input[in_off] : T(0)));
   }
@@ -778,11 +778,10 @@ __global__ void BinaryBackwardKernel(T *output_a, T *output_b, FuncA fn_a,
   if (in_bounds) {
     a_offset = CalcOffset(global_idx, meta.ndim, meta.a_strides, meta.a_shape,
                           meta.out_strides);
-    const int64_t b_in_offset =
-        CalcOffset(global_idx, meta.ndim, meta.b_strides, meta.b_shape,
-                   meta.out_strides);
-    b_offset = CalcOffset(global_idx, meta.ndim, meta.b_out_strides, meta.b_shape,
-                          meta.out_strides);
+    const int64_t b_in_offset = CalcOffset(
+        global_idx, meta.ndim, meta.b_strides, meta.b_shape, meta.out_strides);
+    b_offset = CalcOffset(global_idx, meta.ndim, meta.b_out_strides,
+                          meta.b_shape, meta.out_strides);
     const int64_t grad_offset =
         CalcOffset(global_idx, meta.ndim, meta.grad_strides, meta.out_shape,
                    meta.out_strides);
@@ -791,8 +790,7 @@ __global__ void BinaryBackwardKernel(T *output_a, T *output_b, FuncA fn_a,
     b_val = input_b ? input_b[b_in_offset] : T(0);
 
     // Compute gradient contribution for contiguous output_a
-    output_a[global_idx] =
-        Mul<T>(grad_output[grad_offset], fn_a(a_val, b_val));
+    output_a[global_idx] = Mul<T>(grad_output[grad_offset], fn_a(a_val, b_val));
     // Store gradient contribution for output_b in float for accumulation
     grad_val = common::cuda::Cast<float>(
         Mul<T>(grad_output[grad_offset], fn_b(a_val, b_val)));

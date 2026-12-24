@@ -12,9 +12,14 @@
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/feedback.h"
+#include "infini_train/include/storage_impl.h"
 #include "infini_train/include/tensor.h"
 #include "infini_train/include/utils/precision_check_config.h"
 #include "infini_train/include/utils/precision_checker.h"
+
+namespace infini_train {
+enum class DataType : int8_t;
+}  // namespace infini_train
 
 namespace infini_train::autograd {
 
@@ -141,6 +146,25 @@ bool FunctionCtx::IsNonDifferentiable(
     }
   }
   return false;
+}
+
+bool SharedGradDestination::ClaimChunk(size_t chunk_idx) {
+  if (!valid || chunk_idx >= chunk_claimed.size()) {
+    valid = false;
+    return false;
+  }
+  if (chunk_claimed[chunk_idx]) {
+    // Fan-out > 1 on the same chunk: disable direct-write to avoid aliasing.
+    valid = false;
+    return false;
+  }
+  chunk_claimed[chunk_idx] = 1;
+  ++claimed_count;
+  return true;
+}
+
+bool SharedGradDestination::AllChunksClaimed() const {
+  return valid && total_chunks > 0 && claimed_count == total_chunks;
 }
 
 std::shared_ptr<Tensor> SharedGradDestination::EnsureBuffer(DataType dtype) {

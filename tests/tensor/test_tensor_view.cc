@@ -1,5 +1,8 @@
+#include <stddef.h>
+
 #include <cmath>
 #include <cstdint>
+#include <initializer_list>
 #include <limits>
 #include <memory>
 #include <numeric>
@@ -8,16 +11,19 @@
 #include "gtest/gtest.h"
 
 #include "infini_train/include/autograd/linear.h"
+#include "infini_train/include/autograd/matmul.h"
 #include "infini_train/include/autograd/normalization.h"
 #include "infini_train/include/autograd/transform.h"
-#include "infini_train/include/autograd/matmul.h"
 #include "infini_train/include/core/gemm_stride_helper.h"
 #include "infini_train/include/datatype.h"
+#include "infini_train/include/device.h"
 #include "infini_train/include/feedback.h"
 #include "infini_train/include/nn/functional.h"
 #include "infini_train/include/nn/modules/transformer/utils.h"
 #include "infini_train/include/optimizer.h"
+#include "infini_train/include/storage_impl.h"
 #include "infini_train/include/tensor.h"
+#include "infini_train/include/tensor_impl.h"
 
 #include "tests/common/test_utils.h"
 
@@ -644,27 +650,28 @@ TEST_P(TensorViewTest, OutputLayoutAwareMatmulAndBroadcastReductionAutograd) {
 
   auto q_5d = q_phys->Transpose(1, 2)->View({B, KV, n_rep, T, D});
   auto kt_5d = k_phys->Transpose(1, 2)->Transpose(-2, -1)->Unsqueeze(2);
-  auto out_5d = std::make_shared<autograd::Matmul>(
-                    std::vector<int64_t>{0, 3, 1, 2, 4})
-                    ->Apply({q_5d, kt_5d})[0];
+  auto out_5d =
+      std::make_shared<autograd::Matmul>(std::vector<int64_t>{0, 3, 1, 2, 4})
+          ->Apply({q_5d, kt_5d})[0];
   auto out_bthd = out_5d->View({B, H, T, T})->Transpose(1, 2);
-  auto loss =
-      (out_bthd * w)->Sum(3, false)->Sum(2, false)->Sum(1, false)->Sum(0, false);
+  auto loss = (out_bthd * w)
+                  ->Sum(3, false)
+                  ->Sum(2, false)
+                  ->Sum(1, false)
+                  ->Sum(0, false);
   loss->Backward();
 
   // Reference using explicit Expand
   auto q_ref = MakeTensor(a_vals, {B, T, H, D}, GetDevice(), true);
   auto k_ref = MakeTensor(b_vals, {B, T, KV, D}, GetDevice(), true);
   auto q_ref_5d = q_ref->Transpose(1, 2)->View({B, KV, n_rep, T, D});
-  auto kt_ref_5d = k_ref->Transpose(1, 2)->Transpose(-2, -1)->Unsqueeze(2)
-                       ->Expand({B, KV, n_rep, D, T});
+  auto kt_ref_5d =
+      k_ref->Transpose(1, 2)->Transpose(-2, -1)->Unsqueeze(2)->Expand(
+          {B, KV, n_rep, D, T});
   auto out_ref =
       q_ref_5d->Matmul(kt_ref_5d)->View({B, H, T, T})->Transpose(1, 2);
-  auto loss_ref = (out_ref * w)
-                      ->Sum(3, false)
-                      ->Sum(2, false)
-                      ->Sum(1, false)
-                      ->Sum(0, false);
+  auto loss_ref =
+      (out_ref * w)->Sum(3, false)->Sum(2, false)->Sum(1, false)->Sum(0, false);
   loss_ref->Backward();
 
   ExpectVecNear(out_bthd->Contiguous(), ToHostVector(out_ref->Contiguous()),
@@ -887,8 +894,8 @@ TEST_P(TensorViewTest, StorageVersionLazyZeroGradAndDestinationAwareSplit) {
   auto v_ref = ch_ref[2]->Contiguous()->View({B, T, H, D})->Transpose(1, 2);
   auto att_ref =
       nn::function::Softmax(q_ref->Matmul(k_ref->Transpose(-2, -1)), -1);
-  auto y_ref = att_ref->Matmul(v_ref)->Transpose(1, 2)->Contiguous()->View(
-      {B, T, C});
+  auto y_ref =
+      att_ref->Matmul(v_ref)->Transpose(1, 2)->Contiguous()->View({B, T, C});
   auto loss_ref = (y_ref * gw_ref)->Sum(2, false)->Sum(1, false)->Sum(0, false);
   loss_ref->Backward();
 
@@ -902,9 +909,10 @@ TEST_P(TensorViewTest, StorageVersionLazyZeroGradAndDestinationAwareSplit) {
   auto w_b = MakeTensor(w_vals, {3 * C, C}, GetDevice(), true);
   auto qkv_b = std::make_shared<autograd::Linear>()->Apply({x_ng, w_b})[0];
   auto ch_b = qkv_b->Split(std::vector<int64_t>{C, C, C}, 2);
-  auto l_b = (ch_b[0] * gw)->Sum(2, false)->Sum(1, false)->Sum(0, false) +
-             (ch_b[1] * gw * 2.0f)->Sum(2, false)->Sum(1, false)->Sum(0, false) +
-             (ch_b[2] * gw * -0.5f)->Sum(2, false)->Sum(1, false)->Sum(0, false);
+  auto l_b =
+      (ch_b[0] * gw)->Sum(2, false)->Sum(1, false)->Sum(0, false) +
+      (ch_b[1] * gw * 2.0f)->Sum(2, false)->Sum(1, false)->Sum(0, false) +
+      (ch_b[2] * gw * -0.5f)->Sum(2, false)->Sum(1, false)->Sum(0, false);
   l_b->Backward();
 
   auto x_ng_ref = MakeTensor(x_vals, {B, T, C}, Device(), false);
@@ -914,8 +922,14 @@ TEST_P(TensorViewTest, StorageVersionLazyZeroGradAndDestinationAwareSplit) {
   auto ch_b_ref = qkv_b_ref->Split(std::vector<int64_t>{C, C, C}, 2);
   auto l_b_ref =
       (ch_b_ref[0] * gw_ref)->Sum(2, false)->Sum(1, false)->Sum(0, false) +
-      (ch_b_ref[1] * gw_ref * 2.0f)->Sum(2, false)->Sum(1, false)->Sum(0, false) +
-      (ch_b_ref[2] * gw_ref * -0.5f)->Sum(2, false)->Sum(1, false)->Sum(0, false);
+      (ch_b_ref[1] * gw_ref * 2.0f)
+          ->Sum(2, false)
+          ->Sum(1, false)
+          ->Sum(0, false) +
+      (ch_b_ref[2] * gw_ref * -0.5f)
+          ->Sum(2, false)
+          ->Sum(1, false)
+          ->Sum(0, false);
   l_b_ref->Backward();
   ExpectVecNear(w_b->grad(), ToHostVector(w_b_ref->grad()), 1e-4f);
 }
@@ -945,11 +959,12 @@ TEST_P(TensorViewTest, AnalyticBlasRMSNormAutogradParity) {
   auto w_ref = MakeTensor(w_vals, {N}, Device(), true);
   auto g_ref = MakeTensor(g_vals, {B, T, N}, Device(), false);
   auto norm_ref =
-      x_ref * nn::function::Rsqrt(
-                  nn::function::Mean(nn::function::Pow(x_ref, 2), -1, true) +
-                  1e-5f);
+      x_ref *
+      nn::function::Rsqrt(
+          nn::function::Mean(nn::function::Pow(x_ref, 2), -1, true) + 1e-5f);
   auto out_ref = norm_ref * w_ref;
-  auto loss_ref = (out_ref * g_ref)->Sum(2, false)->Sum(1, false)->Sum(0, false);
+  auto loss_ref =
+      (out_ref * g_ref)->Sum(2, false)->Sum(1, false)->Sum(0, false);
   loss_ref->Backward();
 
   ExpectVecNear(out, ToHostVector(out_ref), 1e-4f);
@@ -965,7 +980,8 @@ TEST_P(TensorViewTest, CompactPermutationOpsGemmPlanCacheAndFeedbackV2) {
   }
   auto a = MakeTensor(a_vals, {2, 3, 4}, GetDevice(), false);
   auto b = MakeTensor(b_vals, {2, 3, 4}, GetDevice(), false);
-  auto a_t = a->Transpose(0, 1);  // [3, 2, 4] compact permutation, inner stride 1
+  auto a_t =
+      a->Transpose(0, 1);  // [3, 2, 4] compact permutation, inner stride 1
   auto b_t = b->Transpose(0, 1);
   EXPECT_TRUE(a_t->Impl()->IsCompactPermutation());
   EXPECT_TRUE(a_t->Impl()->IsInnerContiguousCompactPermutation(-1));
@@ -987,13 +1003,18 @@ TEST_P(TensorViewTest, CompactPermutationOpsGemmPlanCacheAndFeedbackV2) {
     EXPECT_EQ(sm_t->Strides(), a_t->Strides());
   }
 
-  auto a_ref = MakeTensor(a_vals, {2, 3, 4}, Device(), false)->Transpose(0, 1)->Contiguous();
-  auto b_ref = MakeTensor(b_vals, {2, 3, 4}, Device(), false)->Transpose(0, 1)->Contiguous();
+  auto a_ref = MakeTensor(a_vals, {2, 3, 4}, Device(), false)
+                   ->Transpose(0, 1)
+                   ->Contiguous();
+  auto b_ref = MakeTensor(b_vals, {2, 3, 4}, Device(), false)
+                   ->Transpose(0, 1)
+                   ->Contiguous();
   ExpectVecNear(neg_t, ToHostVector(-a_ref), 1e-5f);
   ExpectVecNear(scaled_t, ToHostVector(a_ref * 2.5f), 1e-5f);
   ExpectVecNear(sum_bin_t, ToHostVector(a_ref + b_ref), 1e-5f);
   ExpectVecNear(sm_t, ToHostVector(nn::function::Softmax(a_ref, -1)), 1e-5f);
-  ExpectVecNear(mean_t, ToHostVector(nn::function::Mean(a_ref, -1, false)), 1e-5f);
+  ExpectVecNear(mean_t, ToHostVector(nn::function::Mean(a_ref, -1, false)),
+                1e-5f);
   ExpectVecNear(sum_t, ToHostVector(a_ref->Sum(-1, true)), 1e-5f);
 
   // Verify GEMM plan cache & general PlanMatmulExecution.

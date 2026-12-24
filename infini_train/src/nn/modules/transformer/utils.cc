@@ -1,7 +1,7 @@
 #include "infini_train/include/nn/modules/transformer/utils.h"
 
 #include <cmath>
-#include <limits>
+#include <compare>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -20,6 +20,7 @@
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/nn/functional.h"
 #include "infini_train/include/nn/init.h"
+#include "infini_train/include/storage_impl.h"
 #include "infini_train/include/tensor_impl.h"
 
 namespace infini_train {
@@ -181,33 +182,33 @@ class RotaryEmbeddingFunction : public autograd::Function {
                  : chunks[1];
     }
 
-    auto c = (grad_out->Dtype() == cos_bwd_->Dtype())
-                 ? cos_bwd_
-                 : (grad_out->Dtype() == cos_fwd_->Dtype()
-                        ? cos_fwd_
-                        : std::make_shared<Tensor>(
-                              cos_bwd_->To(grad_out->Dtype())));
-    auto s = (grad_out->Dtype() == sin_bwd_->Dtype())
-                 ? sin_bwd_
-                 : (grad_out->Dtype() == sin_fwd_->Dtype()
-                        ? sin_fwd_
-                        : std::make_shared<Tensor>(
-                              sin_bwd_->To(grad_out->Dtype())));
+    auto c =
+        (grad_out->Dtype() == cos_bwd_->Dtype())
+            ? cos_bwd_
+            : (grad_out->Dtype() == cos_fwd_->Dtype()
+                   ? cos_fwd_
+                   : std::make_shared<Tensor>(cos_bwd_->To(grad_out->Dtype())));
+    auto s =
+        (grad_out->Dtype() == sin_bwd_->Dtype())
+            ? sin_bwd_
+            : (grad_out->Dtype() == sin_fwd_->Dtype()
+                   ? sin_fwd_
+                   : std::make_shared<Tensor>(sin_bwd_->To(grad_out->Dtype())));
 
     // Exact inverse orthogonal rotation R(-theta):
     //   g_left  = g_rl * c + g_rr * s
     //   g_right = g_rr * c - g_rl * s
-    auto gl1 = disp.Call<std::shared_ptr<Tensor>>({dev_type, "MulForward"},
-                                                  g_rl, c);
-    auto gl2 = disp.Call<std::shared_ptr<Tensor>>({dev_type, "MulForward"},
-                                                  g_rr, s);
+    auto gl1 =
+        disp.Call<std::shared_ptr<Tensor>>({dev_type, "MulForward"}, g_rl, c);
+    auto gl2 =
+        disp.Call<std::shared_ptr<Tensor>>({dev_type, "MulForward"}, g_rr, s);
     auto g_left =
         disp.Call<std::shared_ptr<Tensor>>({dev_type, "AddForward"}, gl1, gl2);
 
-    auto gr1 = disp.Call<std::shared_ptr<Tensor>>({dev_type, "MulForward"},
-                                                  g_rr, c);
-    auto gr2 = disp.Call<std::shared_ptr<Tensor>>({dev_type, "MulForward"},
-                                                  g_rl, s);
+    auto gr1 =
+        disp.Call<std::shared_ptr<Tensor>>({dev_type, "MulForward"}, g_rr, c);
+    auto gr2 =
+        disp.Call<std::shared_ptr<Tensor>>({dev_type, "MulForward"}, g_rl, s);
     auto g_right =
         disp.Call<std::shared_ptr<Tensor>>({dev_type, "SubForward"}, gr1, gr2);
 
@@ -215,12 +216,12 @@ class RotaryEmbeddingFunction : public autograd::Function {
       auto unit_dims = g_left->Dims();
       unit_dims.push_back(1);
       const auto unit_strides = TensorImpl::ComputeContiguousStrides(unit_dims);
-      auto gl_u = std::make_shared<Tensor>(g_left->Storage(),
-                                           g_left->StorageOffset(), unit_dims,
-                                           unit_strides, g_left->Dtype());
-      auto gr_u = std::make_shared<Tensor>(g_right->Storage(),
-                                           g_right->StorageOffset(), unit_dims,
-                                           unit_strides, g_right->Dtype());
+      auto gl_u =
+          std::make_shared<Tensor>(g_left->Storage(), g_left->StorageOffset(),
+                                   unit_dims, unit_strides, g_left->Dtype());
+      auto gr_u =
+          std::make_shared<Tensor>(g_right->Storage(), g_right->StorageOffset(),
+                                   unit_dims, unit_strides, g_right->Dtype());
       auto cat = disp.Call<std::shared_ptr<Tensor>>(
           {dev_type, "ConcatForward"},
           std::vector<std::shared_ptr<Tensor>>{gl_u, gr_u},
@@ -281,9 +282,9 @@ ApplyRotaryEmbedding(const std::shared_ptr<Tensor> &xq,
       int dev_idx;
       bool operator<(const TrigKey &o) const {
         return std::tie(storage_id, storage_offset, b, t, h, d, dtype, dev_type,
-                        dev_idx) <
-               std::tie(o.storage_id, o.storage_offset, o.b, o.t, o.h, o.d,
-                        o.dtype, o.dev_type, o.dev_idx);
+                        dev_idx) < std::tie(o.storage_id, o.storage_offset, o.b,
+                                            o.t, o.h, o.d, o.dtype, o.dev_type,
+                                            o.dev_idx);
       }
     };
     static auto *mu = new std::mutex();
@@ -366,8 +367,8 @@ ApplyRotaryEmbedding(const std::shared_ptr<Tensor> &xq,
         c->Dims() == std::vector<int64_t>{B, T, x->Dims()[2], D / 2}) {
       auto [c_f32, s_f32] =
           get_cached_trig(B, x->Dims()[2], DataType::kFLOAT32);
-      return std::make_shared<RotaryEmbeddingFunction>(
-                 c, s, c_f32, s_f32, rotary_interleaved)
+      return std::make_shared<RotaryEmbeddingFunction>(c, s, c_f32, s_f32,
+                                                       rotary_interleaved)
           ->Apply({x})[0];
     }
     auto [left, right] = slice_pair(x);
@@ -438,9 +439,8 @@ std::shared_ptr<Tensor> ScaledDotProductAttention(
       static_cast<float>(1.0 / std::sqrt(static_cast<double>(D)));
   const bool is_accel = q->GetDevice().type() != Device::DeviceType::kCPU;
   const bool use_direct_strided =
-      is_accel &&
-      core::ShouldUseDirectStridedAttention(B, num_gqa_groups, n_rep, T_q, T_k,
-                                            D, q->Dtype());
+      is_accel && core::ShouldUseDirectStridedAttention(
+                      B, num_gqa_groups, n_rep, T_q, T_k, D, q->Dtype());
 
   if (use_direct_strided) {
     if (n_rep > 1) {

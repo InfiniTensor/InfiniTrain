@@ -31,8 +31,7 @@ StridedCopyMeta MakeMeta(const std::shared_ptr<Tensor> &src,
   const auto &dims = src->Dims();
   const int ndim = static_cast<int>(dims.size());
   CHECK_LE(ndim, kMaxStridedDims)
-      << "StridedCopy ndim exceeds kMaxStridedDims (" << kMaxStridedDims
-      << ")";
+      << "StridedCopy ndim exceeds kMaxStridedDims (" << kMaxStridedDims << ")";
   StridedCopyMeta meta{};
   meta.ndim = ndim;
   int64_t lin = 1;
@@ -51,7 +50,8 @@ __global__ void StridedCopyKernel(const T *__restrict__ src,
                                   T *__restrict__ dst, StridedCopyMeta meta,
                                   int64_t numel) {
   const int64_t grid_stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
-  for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  for (int64_t idx =
+           static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
        idx < numel; idx += grid_stride) {
     int64_t rem = idx;
     int64_t src_off = 0;
@@ -75,12 +75,13 @@ __global__ void StridedCopyKernel(const T *__restrict__ src,
 
 template <typename T>
 void LaunchStridedCopy(const std::shared_ptr<Tensor> &src,
-                       const std::shared_ptr<Tensor> &dst, cudaStream_t stream) {
+                       const std::shared_ptr<Tensor> &dst,
+                       cudaStream_t stream) {
   const int64_t numel = static_cast<int64_t>(src->NumElements());
   const StridedCopyMeta meta = MakeMeta(src, dst);
   const int threads = 256;
-  const int blocks =
-      static_cast<int>(std::min<int64_t>((numel + threads - 1) / threads, 65535));
+  const int blocks = static_cast<int>(
+      std::min<int64_t>((numel + threads - 1) / threads, 65535));
   const auto *src_ptr = static_cast<const T *>(src->DataPtr());
   auto *dst_ptr = static_cast<T *>(dst->DataPtr());
   if (dst->IsContiguous()) {

@@ -12,6 +12,7 @@
 #include <numeric>
 #include <sstream>
 #include <unordered_map>
+#include <utility>
 
 #include "Eigen/Dense"
 #include "glog/logging.h"
@@ -75,9 +76,9 @@ void CopyViaCpuStrided(const Tensor &src, const Tensor &dst) {
                     cpu_src_storage->Size(), core::MemcpyKind::kD2H, stream);
   impl->SynchronizeStream(stream);
 
-  auto cpu_src = std::make_shared<Tensor>(
-      cpu_src_storage, src.StorageOffset() - src_min, src.Dims(), src.Strides(),
-      dtype);
+  auto cpu_src =
+      std::make_shared<Tensor>(cpu_src_storage, src.StorageOffset() - src_min,
+                               src.Dims(), src.Strides(), dtype);
 
   if (dst.IsContiguous()) {
     auto cpu_dst = std::make_shared<Tensor>(dst.Dims(), dtype, Device());
@@ -100,14 +101,14 @@ void CopyViaCpuStrided(const Tensor &src, const Tensor &dst) {
                     cpu_dst_storage->Size(), core::MemcpyKind::kD2H, stream);
   impl->SynchronizeStream(stream);
 
-  auto cpu_dst = std::make_shared<Tensor>(
-      cpu_dst_storage, dst.StorageOffset() - dst_min, dst.Dims(), dst.Strides(),
-      dtype);
+  auto cpu_dst =
+      std::make_shared<Tensor>(cpu_dst_storage, dst.StorageOffset() - dst_min,
+                               dst.Dims(), dst.Strides(), dtype);
   Dispatcher::Instance().Call<void>({Device::DeviceType::kCPU, "StridedCopy"},
                                     cpu_src, cpu_dst);
   impl->MemcpyAsync(
-      static_cast<uint8_t *>(const_cast<StorageImpl *>(dst.Storage().get())
-                                 ->DataPtr()) +
+      static_cast<uint8_t *>(
+          const_cast<StorageImpl *>(dst.Storage().get())->DataPtr()) +
           static_cast<size_t>(dst_min) * elem_size,
       cpu_dst_storage->DataPtr(), cpu_dst_storage->Size(),
       core::MemcpyKind::kH2D, stream);
@@ -161,8 +162,9 @@ void CopySameDeviceStrided(const Tensor &src, Tensor *dst) {
       --split_dim;
     }
     const int64_t num_chunks =
-        contig_elems > 0 ? static_cast<int64_t>(src.NumElements()) / contig_elems
-                         : 0;
+        contig_elems > 0
+            ? static_cast<int64_t>(src.NumElements()) / contig_elems
+            : 0;
     if (contig_elems > 0 && num_chunks > 0 && num_chunks <= 16) {
       core::DeviceGuard guard(dev);
       auto *impl = core::GetDeviceGuardImpl(dev.type());
@@ -177,12 +179,11 @@ void CopySameDeviceStrided(const Tensor &src, Tensor *dst) {
           s_off += idx[d] * s_str[d];
           d_off += idx[d] * d_str[d];
         }
-        impl->MemcpyAsync(
-            static_cast<uint8_t *>(dst->DataPtr()) +
-                static_cast<size_t>(d_off) * elem_size,
-            static_cast<const uint8_t *>(src.DataPtr()) +
-                static_cast<size_t>(s_off) * elem_size,
-            chunk_bytes, core::MemcpyKind::kD2D, stream);
+        impl->MemcpyAsync(static_cast<uint8_t *>(dst->DataPtr()) +
+                              static_cast<size_t>(d_off) * elem_size,
+                          static_cast<const uint8_t *>(src.DataPtr()) +
+                              static_cast<size_t>(s_off) * elem_size,
+                          chunk_bytes, core::MemcpyKind::kD2D, stream);
         for (int d = outer_ndim - 1; d >= 0; --d) {
           if (++idx[d] < dims[d]) {
             break;
@@ -352,8 +353,7 @@ void Tensor::Fill(Scalar value) {
   }
   if (!IsContiguous()) {
     FeedbackManager::Instance().RecordNativeStride(
-        "Fill", device.type(), *this, "self",
-        "Native strided Fill execution");
+        "Fill", device.type(), *this, "self", "Native strided Fill execution");
   }
   auto kernel = Dispatcher::Instance().GetKernel({device.type(), "Fill"});
   kernel.Call<void>(shared_from_this(), value);
@@ -476,8 +476,8 @@ Tensor Tensor::To(DataType dtype) {
           FallbackReason::kBackendUnsupportedLayout,
           "PrivateUse1 Cast requires contiguous input");
     }
-  } else if (device.type() == Device::DeviceType::kCUDA &&
-             Dims().size() > 8 && !IsContiguous()) {
+  } else if (device.type() == Device::DeviceType::kCUDA && Dims().size() > 8 &&
+             !IsContiguous()) {
     input_for_cast = FeedbackManager::Instance().EnsureContiguous(
         input_for_cast, "Cast", "input",
         FallbackReason::kRankOrDimExceedsKernelLimit,
@@ -488,7 +488,8 @@ Tensor Tensor::To(DataType dtype) {
         "Native strided Cast execution");
   }
   auto kernel = Dispatcher::Instance().GetKernel({device.type(), "Cast"});
-  auto cast_result = kernel.Call<std::shared_ptr<Tensor>>(input_for_cast, dtype);
+  auto cast_result =
+      kernel.Call<std::shared_ptr<Tensor>>(input_for_cast, dtype);
   Tensor new_tensor = preserve_perm_layout
                           ? Tensor(cast_result->Storage(), /*storage_offset=*/0,
                                    Dims(), Strides(), dtype)
@@ -765,7 +766,8 @@ std::vector<std::shared_ptr<Tensor>> Tensor::Chunk(int64_t chunks, int dim) {
   CHECK_LT(dim, static_cast<int>(dims.size()));
   const int64_t dim_size = dims[dim];
   const int64_t split_size =
-      dim_size == 0 ? 1 : std::max<int64_t>(1, (dim_size + chunks - 1) / chunks);
+      dim_size == 0 ? 1
+                    : std::max<int64_t>(1, (dim_size + chunks - 1) / chunks);
   if (dim_size == 0) {
     std::vector<int64_t> zero_sizes(static_cast<size_t>(chunks), 0);
     return Split(zero_sizes, dim);
@@ -796,8 +798,7 @@ std::shared_ptr<Tensor> Tensor::View(const std::vector<int64_t> &dims) {
     auto input_contig = FeedbackManager::Instance().EnsureContiguous(
         shared_from_this(), "View", "input",
         FallbackReason::kForcedLegacyFallback, "Forced legacy NoOp View");
-    return std::make_shared<autograd::NoOp>(inferred)->Apply(
-        {input_contig})[0];
+    return std::make_shared<autograd::NoOp>(inferred)->Apply({input_contig})[0];
   }
   return std::make_shared<autograd::View>(dims)->Apply({shared_from_this()})[0];
 }
@@ -948,8 +949,8 @@ std::shared_ptr<Tensor> TryMaterializeContiguousOnDevice(const Tensor &src) {
       return nullptr;
     }
 
-    auto parent_alias = std::make_shared<Tensor>(
-        src.Storage(), 0, parent_dims, parent_strides, src.Dtype());
+    auto parent_alias = std::make_shared<Tensor>(src.Storage(), 0, parent_dims,
+                                                 parent_strides, src.Dtype());
     cur = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
         {Device::DeviceType::kPrivateUse1, "SliceForward"}, parent_alias,
         starts, ends, steps);
@@ -980,9 +981,9 @@ std::shared_ptr<Tensor> TryMaterializeContiguousOnDevice(const Tensor &src) {
   }
 
   if (cur->Dims() != dims) {
-    return std::make_shared<Tensor>(
-        cur->Storage(), cur->StorageOffset(), dims,
-        TensorImpl::ComputeContiguousStrides(dims), src.Dtype());
+    return std::make_shared<Tensor>(cur->Storage(), cur->StorageOffset(), dims,
+                                    TensorImpl::ComputeContiguousStrides(dims),
+                                    src.Dtype());
   }
   return cur;
 }
@@ -1092,8 +1093,8 @@ std::shared_ptr<Tensor> Tensor::Transpose(int dim0, int dim1) {
 }
 
 std::shared_ptr<Tensor> Tensor::Permute(const std::vector<int64_t> &dims) {
-  return std::make_shared<autograd::Permute>(dims)
-      ->Apply({shared_from_this()})[0];
+  return std::make_shared<autograd::Permute>(dims)->Apply(
+      {shared_from_this()})[0];
 }
 
 std::shared_ptr<Tensor> Tensor::MaskedFill(const std::shared_ptr<Tensor> &mask,

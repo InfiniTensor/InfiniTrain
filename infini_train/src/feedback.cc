@@ -1,6 +1,7 @@
 #include "infini_train/include/feedback.h"
 
 #include <atomic>
+#include <compare>
 #include <cstdlib>
 #include <deque>
 #include <fstream>
@@ -8,7 +9,6 @@
 #include <map>
 #include <memory>
 #include <mutex>
-#include <ostream>
 #include <sstream>
 #include <string>
 #include <tuple>
@@ -88,8 +88,8 @@ struct MatCacheKey {
 };
 
 struct MaterializationReuseCache {
-  static constexpr size_t kMaxCacheBytes = 32ULL << 20;   // 32 MB budget
-  static constexpr size_t kMaxEntryBytes = 8ULL << 20;    // <= 8 MB per entry
+  static constexpr size_t kMaxCacheBytes = 32ULL << 20;  // 32 MB budget
+  static constexpr size_t kMaxEntryBytes = 8ULL << 20;   // <= 8 MB per entry
   std::mutex mu;
   std::map<MatCacheKey, std::shared_ptr<Tensor>> entries;
   std::deque<MatCacheKey> fifo;
@@ -154,8 +154,7 @@ bool FeedbackManager::Key::operator<(const Key &other) const {
 
 FeedbackManager::FeedbackManager() {
   const char *verbose_env = std::getenv("INFINITRAIN_FEEDBACK_VERBOSE");
-  verbose_logging_ =
-      verbose_env != nullptr && std::string(verbose_env) == "1";
+  verbose_logging_ = verbose_env != nullptr && std::string(verbose_env) == "1";
 
   const char *legacy_env = std::getenv("INFINITRAIN_FORCE_LEGACY_VIEW");
   force_legacy_fallback_ =
@@ -419,9 +418,8 @@ std::shared_ptr<Tensor> FeedbackManager::EnsureContiguous(
   if (cache_eligible && storage->Version() == cache_key.storage_version) {
     auto &mc = GetMaterializationCache();
     std::lock_guard<std::mutex> lock(mc.mu);
-    while (!mc.fifo.empty() &&
-           mc.cached_bytes + nbytes >
-               MaterializationReuseCache::kMaxCacheBytes) {
+    while (!mc.fifo.empty() && mc.cached_bytes + nbytes >
+                                   MaterializationReuseCache::kMaxCacheBytes) {
       const auto &evict_key = mc.fifo.front();
       auto evict_it = mc.entries.find(evict_key);
       if (evict_it != mc.entries.end()) {
@@ -458,8 +456,7 @@ uint64_t FeedbackManager::GetStatusCount(StrideSupportStatus status,
   std::lock_guard<std::mutex> lock(mutex_);
   uint64_t total = 0;
   for (const auto &[key, rec] : aggregates_) {
-    if (key.status == status &&
-        (op_name.empty() || key.op_name == op_name)) {
+    if (key.status == status && (op_name.empty() || key.op_name == op_name)) {
       total += rec.entry.count;
     }
   }
@@ -522,8 +519,8 @@ std::string FeedbackManager::FormatReport() const {
         << StrideSupportStatusToString(e.status) << std::setw(30)
         << FallbackReasonToString(e.reason) << std::setw(14) << e.tensor_role
         << std::setw(9) << e.count << std::setw(12) << std::fixed
-        << std::setprecision(2) << mb << std::setw(9)
-        << e.unique_storage_count << "dims=" << FormatIntVec(e.sample_dims)
+        << std::setprecision(2) << mb << std::setw(9) << e.unique_storage_count
+        << "dims=" << FormatIntVec(e.sample_dims)
         << " strides=" << FormatIntVec(e.sample_strides)
         << " offset=" << e.sample_offset;
     if (!e.sample_detail.empty()) {

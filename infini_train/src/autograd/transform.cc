@@ -1,23 +1,28 @@
 #include "infini_train/include/autograd/transform.h"
 
+#include <stddef.h>
+
 #include <algorithm>
+#include <compare>
 #include <cstdint>
 #include <map>
 #include <memory>
 #include <mutex>
-#include <numeric>
+#include <optional>
+#include <ostream>
 #include <tuple>
 #include <utility>
 #include <vector>
 
 #include "glog/logging.h"
 
-#include "infini_train/include/core/gemm_stride_helper.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/feedback.h"
 #include "infini_train/include/tensor.h"
 #include "infini_train/include/tensor_impl.h"
+
+#include "infini_train/src/kernels/common/gemm.h"
 
 namespace infini_train::autograd {
 namespace {

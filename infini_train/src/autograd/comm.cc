@@ -16,7 +16,8 @@ namespace {
 std::shared_ptr<Tensor> EnsureCommContiguous(
     const std::shared_ptr<Tensor> &tensor, const char *op_name) {
   return FeedbackManager::Instance().EnsureContiguous(
-      tensor, op_name, "input", FallbackReason::kCommunicationRequiresContiguous,
+      tensor, op_name, "input",
+      FallbackReason::kCommunicationRequiresContiguous,
       "Collective/communication boundary requires contiguous tensor");
 }
 
@@ -44,8 +45,8 @@ std::vector<std::shared_ptr<Tensor>> AllGather::Forward(
   CHECK(!output_shape.empty());
   output_shape[0] *= pg_->GetGroupSize();
   auto prep = EnsureCommContiguous(input, "AllGather");
-  auto output = std::make_shared<Tensor>(output_shape, prep->Dtype(),
-                                         prep->GetDevice());
+  auto output =
+      std::make_shared<Tensor>(output_shape, prep->Dtype(), prep->GetDevice());
   pg_->AllGather(output, prep, false);
   return {output};
 }
@@ -73,8 +74,8 @@ std::vector<std::shared_ptr<Tensor>> ReduceScatter::Forward(
   CHECK_EQ(output_shape[0] % pg_->GetGroupSize(), 0);
   output_shape[0] /= pg_->GetGroupSize();
   auto prep = EnsureCommContiguous(input, "ReduceScatter");
-  auto output = std::make_shared<Tensor>(output_shape, prep->Dtype(),
-                                         prep->GetDevice());
+  auto output =
+      std::make_shared<Tensor>(output_shape, prep->Dtype(), prep->GetDevice());
   pg_->ReduceScatter(output, prep, reduce_op_, false);
   return {output};
 }
@@ -97,8 +98,8 @@ std::vector<std::shared_ptr<Tensor>> AlltoAll::Forward(
   CHECK_EQ(input_tensors.size(), 1);
   const auto &input = input_tensors[0];
   auto prep = EnsureCommContiguous(input, "AlltoAll");
-  auto output = std::make_shared<Tensor>(prep->Dims(), prep->Dtype(),
-                                         prep->GetDevice());
+  auto output =
+      std::make_shared<Tensor>(prep->Dims(), prep->Dtype(), prep->GetDevice());
   pg_->AlltoAll(output, prep, false);
   return {output};
 }
@@ -243,10 +244,9 @@ std::vector<std::shared_ptr<Tensor>> ReduceAddCoalesced::Forward(
        ++device_idx) {
     tensor_reshaped[device_idx].resize(num_inputs_);
     for (auto tensor_idx = 0; tensor_idx < num_inputs_; ++tensor_idx) {
-      tensor_reshaped[device_idx][tensor_idx] =
-          EnsureCommContiguous(
-              input_tensors[device_idx * num_inputs_ + tensor_idx],
-              "ReduceAddCoalesced");
+      tensor_reshaped[device_idx][tensor_idx] = EnsureCommContiguous(
+          input_tensors[device_idx * num_inputs_ + tensor_idx],
+          "ReduceAddCoalesced");
     }
   }
 

@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <ostream>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -245,9 +247,8 @@ std::vector<int64_t> TensorImpl::InferViewShape(
         << "Shape is invalid for input of size " << numel;
     inferred[infer_dim] = numel / known_product;
   } else {
-    CHECK_EQ(known_product, numel)
-        << "Shape element count " << known_product
-        << " does not match tensor numel " << numel;
+    CHECK_EQ(known_product, numel) << "Shape element count " << known_product
+                                   << " does not match tensor numel " << numel;
   }
   return inferred;
 }
@@ -347,8 +348,8 @@ TensorImpl::ComputeExpandSizesAndStrides(
   const int64_t old_ndim = static_cast<int64_t>(old_sizes.size());
   const int64_t new_ndim = static_cast<int64_t>(target_sizes.size());
   CHECK_GE(new_ndim, old_ndim)
-      << "Expand target rank (" << new_ndim
-      << ") must be >= tensor rank (" << old_ndim << ").";
+      << "Expand target rank (" << new_ndim << ") must be >= tensor rank ("
+      << old_ndim << ").";
 
   std::vector<int64_t> expanded_sizes(new_ndim);
   std::vector<int64_t> expanded_strides(new_ndim);
@@ -363,7 +364,8 @@ TensorImpl::ComputeExpandSizesAndStrides(
       if (target == -1) {
         target = src_size;
       }
-      CHECK_GE(target, 0) << "Invalid expand size at dim " << i << ": " << target;
+      CHECK_GE(target, 0) << "Invalid expand size at dim " << i << ": "
+                          << target;
       if (src_size == target) {
         expanded_sizes[i] = target;
         expanded_strides[i] = src_stride;
@@ -376,8 +378,8 @@ TensorImpl::ComputeExpandSizesAndStrides(
                    << ") at non-singleton dimension " << i << ".";
       }
     } else {
-      CHECK_GE(target, 0)
-          << "Cannot use -1 for newly added leading dimension " << i << ".";
+      CHECK_GE(target, 0) << "Cannot use -1 for newly added leading dimension "
+                          << i << ".";
       expanded_sizes[i] = target;
       expanded_strides[i] = 0;
     }

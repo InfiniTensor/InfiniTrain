@@ -18,7 +18,8 @@ class Matmul : public Function {
   static constexpr char kType[] = "MatmulFunction";
 
   explicit Matmul(std::vector<int64_t> output_physical_perm = {})
-      : Function(kType), output_physical_perm_(std::move(output_physical_perm)) {}
+      : Function(kType),
+        output_physical_perm_(std::move(output_physical_perm)) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;

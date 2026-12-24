@@ -129,12 +129,12 @@ std::shared_ptr<Tensor> LinearForward(const std::shared_ptr<Tensor> &input,
     // A = weight.T[out_features, in_features]
     // B = input.T[in_features, bs]
     core::GemmMatrixLayout in_layout, w_layout;
-    auto prep_in = core::PrepareGemmOperand(
-        input, /*allow_batched=*/false, input_dims.back(), "LinearForward",
-        "input", &in_layout);
-    auto prep_w = core::PrepareGemmOperand(
-        weight, /*allow_batched=*/false, weight_dims.back(), "LinearForward",
-        "weight", &w_layout);
+    auto prep_in = core::PrepareGemmOperand(input, /*allow_batched=*/false,
+                                            input_dims.back(), "LinearForward",
+                                            "input", &in_layout);
+    auto prep_w = core::PrepareGemmOperand(weight, /*allow_batched=*/false,
+                                           weight_dims.back(), "LinearForward",
+                                           "weight", &w_layout);
     Dispatcher::Instance().Call<void>(
         {device.type(), "Gemm"}, device,
         core::BuildColMajorGemmParams(
@@ -310,9 +310,9 @@ std::shared_ptr<Tensor> LinearBackwardWeight(
   // A = d_output.T[out_features, bs]
   // B = input.T[in_features, bs]
   core::GemmMatrixLayout in_layout, g_layout;
-  auto prep_in = core::PrepareGemmOperand(
-      input, /*allow_batched=*/false, in_features, "LinearBackwardWeight",
-      "input", &in_layout);
+  auto prep_in =
+      core::PrepareGemmOperand(input, /*allow_batched=*/false, in_features,
+                               "LinearBackwardWeight", "input", &in_layout);
   auto prep_g = core::PrepareGemmOperand(
       grad_output_promoted, /*allow_batched=*/false, out_features,
       "LinearBackwardWeight", "grad_output", &g_layout);
@@ -390,7 +390,7 @@ std::shared_ptr<Tensor> LinearBackwardBias(
     }
   } else {
     auto meta = common::cuda::MakeCudaStrideMeta(grad_output->Dims(),
-                                                   grad_output->Strides());
+                                                 grad_output->Strides());
     switch (compute_dtype) {
       DISPATCH_CASE(
           WRAP({

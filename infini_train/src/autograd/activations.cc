@@ -1,5 +1,7 @@
 #include "infini_train/include/autograd/activations.h"
 
+#include <stdint.h>
+
 #include <ostream>
 #include <vector>
 

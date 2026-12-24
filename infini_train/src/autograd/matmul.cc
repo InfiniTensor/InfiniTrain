@@ -1,7 +1,7 @@
 #include "infini_train/include/autograd/matmul.h"
 
-#include <algorithm>
-#include <numeric>
+#include <stddef.h>
+
 #include <optional>
 #include <ostream>
 #include <vector>
@@ -9,11 +9,11 @@
 #include "glog/logging.h"
 
 #include "infini_train/include/core/gemm_stride_helper.h"
+#include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/feedback.h"
 #include "infini_train/include/tensor.h"
-#include "infini_train/include/tensor_impl.h"
 
 namespace infini_train::autograd {
 namespace {
@@ -149,8 +149,7 @@ std::vector<std::shared_ptr<Tensor>> Matmul::Forward(
     }
   }
   if (!output) {
-    output =
-        std::make_shared<Tensor>(output_dims, dtype, input1->GetDevice());
+    output = std::make_shared<Tensor>(output_dims, dtype, input1->GetDevice());
   }
   core::ExecuteStridedMatmulGemm(b_in1, /*want_left_trans=*/false, b_in2,
                                  /*want_right_trans=*/false, output, m, n, k,
@@ -181,9 +180,9 @@ void Matmul::SetupContext(
   input2_strides_ = input2->Strides();
   out_features_ = output->Dims()[0];
 
-  auto try_claim_dest = [&](const std::shared_ptr<Tensor> &t,
-                            const std::vector<int64_t> &dims,
-                            bool need_grad) -> std::shared_ptr<GradDestinationHint> {
+  auto try_claim_dest =
+      [&](const std::shared_ptr<Tensor> &t, const std::vector<int64_t> &dims,
+          bool need_grad) -> std::shared_ptr<GradDestinationHint> {
     const auto &hint = t ? t->grad_dest_hint() : nullptr;
     if (!need_grad || !hint || !hint->shared_dest ||
         t->GetDevice().type() == Device::DeviceType::kCPU) {
@@ -275,14 +274,13 @@ std::vector<std::shared_ptr<Tensor>> Matmul::Backward(
         grad_input = ReduceBroadcastBatchDimsCpu(grad_input, input1_dims_);
       }
     } else {
-      const bool use_dest1 =
-          has_gemm && input1_dest_hint_ && input1_dest_hint_->shared_dest &&
-          input1_dest_hint_->shared_dest->AllChunksClaimed();
+      const bool use_dest1 = has_gemm && input1_dest_hint_ &&
+                             input1_dest_hint_->shared_dest &&
+                             input1_dest_hint_->shared_dest->AllChunksClaimed();
       const auto target_in1_strides =
-          (!use_dest1 && has_gemm)
-              ? core::ComputeCompactLayoutMatchingOrder(input1_dims_,
-                                                        input1_strides_)
-              : std::vector<int64_t>{};
+          (!use_dest1 && has_gemm) ? core::ComputeCompactLayoutMatchingOrder(
+                                         input1_dims_, input1_strides_)
+                                   : std::vector<int64_t>{};
       const bool input1_has_target_perm = !target_in1_strides.empty();
       if ((!use_dest1 && !input1_has_target_perm && !input1_needs_reduce &&
            b_in2->IsContiguous() && grad_output->IsContiguous()) ||
@@ -351,14 +349,13 @@ std::vector<std::shared_ptr<Tensor>> Matmul::Backward(
         grad_other = ReduceBroadcastBatchDimsCpu(grad_other, input2_dims_);
       }
     } else {
-      const bool use_dest2 =
-          has_gemm && input2_dest_hint_ && input2_dest_hint_->shared_dest &&
-          input2_dest_hint_->shared_dest->AllChunksClaimed();
+      const bool use_dest2 = has_gemm && input2_dest_hint_ &&
+                             input2_dest_hint_->shared_dest &&
+                             input2_dest_hint_->shared_dest->AllChunksClaimed();
       const auto target_in2_strides =
-          (!use_dest2 && has_gemm)
-              ? core::ComputeCompactLayoutMatchingOrder(input2_dims_,
-                                                        input2_strides_)
-              : std::vector<int64_t>{};
+          (!use_dest2 && has_gemm) ? core::ComputeCompactLayoutMatchingOrder(
+                                         input2_dims_, input2_strides_)
+                                   : std::vector<int64_t>{};
       const bool input2_has_target_perm = !target_in2_strides.empty();
       if ((!use_dest2 && !input2_has_target_perm && !input2_needs_reduce &&
            b_in1->IsContiguous() && grad_output->IsContiguous()) ||

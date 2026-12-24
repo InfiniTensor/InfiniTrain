@@ -56,9 +56,9 @@ std::shared_ptr<Tensor> MatmulForward(const std::shared_ptr<Tensor> &input,
   core::GemmMatrixLayout in_layout, other_layout;
   auto prep_in = core::PrepareGemmOperand(
       input, /*allow_batched=*/true, 0, "MatmulForward", "input1", &in_layout);
-  auto prep_other = core::PrepareGemmOperand(
-      other, /*allow_batched=*/true, 0, "MatmulForward", "input2",
-      &other_layout);
+  auto prep_other =
+      core::PrepareGemmOperand(other, /*allow_batched=*/true, 0,
+                               "MatmulForward", "input2", &other_layout);
 
   Dispatcher::Instance().Call<void>(
       {device.type(), "Gemm"}, device,
@@ -124,12 +124,12 @@ std::shared_ptr<Tensor> MatmulBackwardInput(
   // n, m] C = grad_input.T[*, k, m] A = other.T[*, n, k] B = grad_output.T[*,
   // n, m]
   core::GemmMatrixLayout g_layout, other_layout;
-  auto prep_g = core::PrepareGemmOperand(
-      grad_output_promoted, /*allow_batched=*/true, 0, "MatmulBackwardInput",
-      "grad_output", &g_layout);
-  auto prep_other = core::PrepareGemmOperand(
-      other, /*allow_batched=*/true, 0, "MatmulBackwardInput", "other",
-      &other_layout);
+  auto prep_g =
+      core::PrepareGemmOperand(grad_output_promoted, /*allow_batched=*/true, 0,
+                               "MatmulBackwardInput", "grad_output", &g_layout);
+  auto prep_other =
+      core::PrepareGemmOperand(other, /*allow_batched=*/true, 0,
+                               "MatmulBackwardInput", "other", &other_layout);
 
   Dispatcher::Instance().Call<void>(
       {device.type(), "Gemm"}, device,
@@ -194,12 +194,12 @@ std::shared_ptr<Tensor> MatmulBackwardOther(
   // m, k] C = grad_other.T[*, n, k] A = grad_output.T[*, n, m] B = input.T[*,
   // k, m]
   core::GemmMatrixLayout in_layout, g_layout;
-  auto prep_in = core::PrepareGemmOperand(
-      input1, /*allow_batched=*/true, 0, "MatmulBackwardOther", "input1",
-      &in_layout);
-  auto prep_g = core::PrepareGemmOperand(
-      grad_output_promoted, /*allow_batched=*/true, 0, "MatmulBackwardOther",
-      "grad_output", &g_layout);
+  auto prep_in =
+      core::PrepareGemmOperand(input1, /*allow_batched=*/true, 0,
+                               "MatmulBackwardOther", "input1", &in_layout);
+  auto prep_g =
+      core::PrepareGemmOperand(grad_output_promoted, /*allow_batched=*/true, 0,
+                               "MatmulBackwardOther", "grad_output", &g_layout);
 
   Dispatcher::Instance().Call<void>(
       {device.type(), "Gemm"}, device,

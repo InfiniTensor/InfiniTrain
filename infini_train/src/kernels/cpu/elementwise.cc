@@ -1,6 +1,6 @@
-#include <stddef.h>
 #include <stdint.h>
 
+#include <algorithm>
 #include <cmath>
 #include <functional>
 #include <memory>
@@ -10,7 +10,6 @@
 
 #include "glog/logging.h"
 
-#include "infini_train/include/common/common.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
@@ -27,7 +26,8 @@ std::vector<int64_t> ComputeStridedOffsetTable(
   std::vector<int64_t> padded_dims(ndim, 1);
   std::vector<int64_t> padded_strides(ndim, 0);
   std::copy_backward(in_dims.begin(), in_dims.end(), padded_dims.end());
-  std::copy_backward(in_strides.begin(), in_strides.end(), padded_strides.end());
+  std::copy_backward(in_strides.begin(), in_strides.end(),
+                     padded_strides.end());
   for (int i = 0; i < ndim; ++i) {
     if (padded_dims[i] == 1 && out_dims[i] > 1) {
       padded_strides[i] = 0;
