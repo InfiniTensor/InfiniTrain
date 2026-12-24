@@ -682,4 +682,30 @@ TEST_P(TensorOpTest, LeafStateCopyKeepsIndependentSlots) {
   y->ResetAccumulator();
 }
 
+TEST_P(TensorOpTest, ScratchOutlivesGuardAndChecksViewLifetime) {
+  if (!GetDevice().IsCUDA()) GTEST_SKIP();
+  auto make = [&](int n) {
+    return std::make_shared<Tensor>(std::vector<int64_t>{n}, DataType::kFLOAT32,
+                                    GetDevice());
+  };
+  std::shared_ptr<Tensor> keep;
+  {
+    BufferReuseGuard guard(true, GetDevice(), 4096, 2048);
+    auto a = make(1024), b = make(512);
+    auto view = a->Detach();
+    auto old = view->DataPtr();
+    a.reset();
+    auto c = make(512);
+    EXPECT_NE(c->DataPtr(), old);
+    view.reset();
+    keep = make(512);
+    EXPECT_EQ(keep->DataPtr(), old);
+    EXPECT_EQ(keep->SizeInBytes(), 2048);
+    EXPECT_EQ(keep->MutationCounter()->load(), 0);
+  }
+  keep->Fill(3.f);
+  auto dst = keep->To(Device());
+  EXPECT_EQ(*static_cast<const float *>(dst.DataPtr()), 3.f);
+}
+
 INFINI_TRAIN_REGISTER_TEST(TensorOpTest);

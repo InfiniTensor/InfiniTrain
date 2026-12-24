@@ -40,6 +40,20 @@ struct PrintOptions {
 };
 }  // namespace
 
+// Scoped cache of two large allocation sizes in a fixed-shape,
+// single-stream loop. Only idle raw blocks are reused. A live tensor or
+// any of its aliases may outlast the scope.
+class BufferReuseGuard {
+ public:
+  BufferReuseGuard(bool enable, Device device, size_t large, size_t small);
+  ~BufferReuseGuard();
+  BufferReuseGuard(const BufferReuseGuard &) = delete;
+  BufferReuseGuard &operator=(const BufferReuseGuard &) = delete;
+
+ private:
+  bool active_;
+};
+
 class TensorBuffer {
  public:
   TensorBuffer(Device device, size_t size);

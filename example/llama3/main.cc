@@ -611,6 +611,18 @@ void Train(const nn::parallel::Rank &rank) {
       dtype == DataType::kBFLOAT16 && tp_world_size == 1 &&
       dp_cp_world_size == 1 && !lora_enabled && !FLAGS_activation_recompute &&
       FLAGS_precision_check.empty());
+  // The projection gradient and the logits overlap. Embedding dW
+  // can reuse the logits block only after its last alias is gone.
+  const size_t vocab = model_config.vocab_size;
+  infini_train::BufferReuseGuard reuse(
+      vocab * model_config.n_embd * sizeof(float) >= (512ull << 20) &&
+          grad_accum_steps == 1 && FLAGS_cache_linear_weights &&
+          pp_world_size == 1 && dtype == DataType::kBFLOAT16 &&
+          tp_world_size == 1 && dp_cp_world_size == 1 && !lora_enabled &&
+          !FLAGS_activation_recompute && FLAGS_precision_check.empty() &&
+          !std::getenv("INFINITRAIN_DISABLE_SLOTS"),
+      device, vocab * tokens_per_fwdbwd * 2,
+      vocab * model_config.n_embd * sizeof(float));
   for (int step = start_step; step < FLAGS_num_iteration + 1; ++step) {
     // Reset precision check counters at start of each iteration for file
     // overwrite

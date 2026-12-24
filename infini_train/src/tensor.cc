@@ -42,17 +42,80 @@ PrintOptions &PrintOptions::Get() {
   return instance;
 }
 
+namespace {
+struct BlockSlot {
+  size_t capacity;
+  void *data = nullptr;
+  bool idle = false;
+  const TensorBuffer *owner = nullptr;
+};
+struct ReuseState {
+  Device device;
+  const void *stream;
+  BlockSlot slots[2];
+};
+thread_local std::optional<ReuseState> reuse;
+}  // namespace
+
+BufferReuseGuard::BufferReuseGuard(bool enable, Device device, size_t large,
+                                   size_t small)
+    : active_(enable && device.IsCUDA() && large >= small && small > 0) {
+  if (!active_) return;
+  CHECK(!reuse);
+  auto *impl = core::GetDeviceGuardImpl(device.type());
+  reuse.emplace(
+      ReuseState{device, impl->GetStream(device), {{small}, {large}}});
+}
+
+BufferReuseGuard::~BufferReuseGuard() {
+  if (!active_) return;
+  core::DeviceGuard guard(reuse->device);
+  auto *impl = core::GetDeviceGuardImpl(reuse->device.type());
+  auto *stream = impl->GetStream(reuse->device);
+  CHECK(stream == reuse->stream);
+  for (auto &slot : reuse->slots)
+    if (slot.idle) impl->FreeAsync(slot.data, stream);
+  reuse.reset();
+}
+
 TensorBuffer::TensorBuffer(Device device, size_t size)
     : device_(device), size_(size) {
   core::DeviceGuard guard(device);
   auto *impl = core::GetDeviceGuardImpl(device.type());
-  impl->MallocAsync(&data_, size, impl->GetStream(device));
+  VLOG(3) << "Storage alloc device=" << device.ToString() << " bytes=" << size;
+  if (size == 0) return;
+  auto *stream = impl->GetStream(device);
+  if (reuse && reuse->device == device && reuse->stream == stream &&
+      (size == reuse->slots[0].capacity || size == reuse->slots[1].capacity)) {
+    for (auto &slot : reuse->slots) {
+      if (slot.capacity < size || (!slot.idle && slot.data)) continue;
+      if (!slot.data) impl->MallocAsync(&slot.data, slot.capacity, stream);
+      slot.owner = this;
+      data_ = slot.data;
+      slot.idle = false;
+      return;
+    }
+  }
+  impl->MallocAsync(&data_, size, stream);
 }
 
 TensorBuffer::~TensorBuffer() {
   core::DeviceGuard guard(device_);
   auto *impl = core::GetDeviceGuardImpl(device_.type());
-  impl->FreeAsync(data_, impl->GetStream(device_));
+  if (!data_) return;
+  auto *stream = impl->GetStream(device_);
+  if (reuse && reuse->device == device_) {
+    for (auto &slot : reuse->slots)
+      if (data_ == slot.data && this == slot.owner) {
+        slot.owner = nullptr;
+        if (reuse->stream == stream) {
+          slot.idle = true;
+          return;
+        }
+        slot.data = nullptr;
+      }
+  }
+  impl->FreeAsync(data_, stream);
 }
 
 void *TensorBuffer::DataPtr() { return data_; }
