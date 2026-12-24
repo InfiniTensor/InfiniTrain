@@ -4,6 +4,17 @@
 #include <cuda_fp16.h>
 
 namespace infini_train::common::cuda {
+// Aligned vector type for 128-bit vectorized loads/stores.
+template <typename T, int N>
+struct __align__(sizeof(T) * N) aligned_vector {
+  T val[N];
+};
+
+// Elements per 128-bit vector load/store: float -> 4, bf16/half -> 8,
+// double -> 2.
+template <typename T>
+constexpr int kVecSize = 16 / sizeof(T);
+
 /**
  * Converts a value between arbitrary types with specialized handling for
  * CUDA floating-point precisions. For primitive types, this offers perfect
