@@ -1,8 +1,6 @@
 #include "infini_train/include/autograd/accumulate.h"
 
 #include <ostream>
-#include <string>
-#include <unordered_map>
 
 #include "glog/logging.h"
 
@@ -34,14 +32,9 @@ std::vector<std::shared_ptr<Tensor>> AccumulateGrad::Backward(
 
   if (grad_output) {
     if (grad_output->Dtype() != tensor_->Dtype()) {
-      LOG(WARNING) << "AccumulateGrad: grad dtype ("
-                   << kDataTypeToDesc.at(grad_output->Dtype())
-                   << ") does not match parameter dtype ("
-                   << kDataTypeToDesc.at(tensor_->Dtype())
-                   << "). This indicates a dtype mismatch in the autograd "
-                      "graph (e.g. autocast "
-                      "running before autograd). The grad is not cast and will "
-                      "be used as-is.";
+      CHECK(IsFloatingPointDType(grad_output->Dtype()) &&
+            IsFloatingPointDType(tensor_->Dtype()));
+      grad_output = std::make_shared<Tensor>(grad_output->To(tensor_->Dtype()));
     }
 
     const bool overwrite = tensor_->ConsumeGradOverwriteFlag();

@@ -1,5 +1,8 @@
 #include "infini_train/include/autograd/no_op.h"
 
+#include <optional>
+#include <ostream>
+
 #include "glog/logging.h"
 
 #include "infini_train/include/device.h"
@@ -12,9 +15,7 @@ std::vector<std::shared_ptr<Tensor>> NoOp::Forward(
   CHECK_EQ(input_tensors.size(), 1);
   const auto &input = input_tensors[0];
 
-  auto device = input->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "NoOpForward"}, input, output_dims_)};
+  return {input->ViewStorage(output_dims_)};
 }
 
 void NoOp::SetupContext(
@@ -29,6 +30,15 @@ std::vector<std::shared_ptr<Tensor>> NoOp::Backward(
   CHECK_EQ(grad_outputs.size(), 1);
   const auto &grad_output = grad_outputs[0];
 
+  if (!grad_output->IsContiguous()) {
+    const auto strides = grad_output->ViewStrides(input_dims_);
+    if (strides) {
+      return {grad_output->AliasView(input_dims_, *strides, 0)};
+    }
+    VLOG(1)
+        << "View backward materializes a gradient with incompatible strides";
+    return {grad_output->Reshape(input_dims_)};
+  }
   auto device = grad_output->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
       {device, "NoOpBackward"}, input_dims_, grad_output)};

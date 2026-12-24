@@ -51,8 +51,54 @@ class Transpose : public Function {
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
  private:
+  std::shared_ptr<Tensor> TryView(const Tensor &input) const;
+
   int64_t dim0_ = 0;
   int64_t dim1_ = 0;
+};
+
+class Permute : public Function {
+ public:
+  static constexpr char kType[] = "PermuteFunction";
+  explicit Permute(const std::vector<int64_t> &dims)
+      : Function(kType), dims_(dims) {}
+  std::vector<std::shared_ptr<Tensor>> Forward(
+      const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
+  std::vector<std::shared_ptr<Tensor>> Backward(
+      const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
+
+ private:
+  std::shared_ptr<Tensor> ApplyPermutation(
+      const Tensor &input, const std::vector<int64_t> &order) const;
+  const std::vector<int64_t> dims_;
+  std::vector<int64_t> inverse_;
+};
+
+class Expand : public Function {
+ public:
+  static constexpr char kType[] = "ExpandFunction";
+  explicit Expand(const std::vector<int64_t> &dims)
+      : Function(kType), dims_(dims) {}
+  std::vector<std::shared_ptr<Tensor>> Forward(
+      const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
+  std::vector<std::shared_ptr<Tensor>> Backward(
+      const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
+
+ private:
+  std::vector<int64_t> dims_;
+  std::vector<int64_t> input_dims_;
+  std::vector<int64_t> reduce_dims_;
+};
+
+class MakeContiguous : public Function {
+ public:
+  static constexpr char kType[] = "MakeContiguousFunction";
+
+  MakeContiguous() : Function(kType) {}
+  std::vector<std::shared_ptr<Tensor>> Forward(
+      const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
+  std::vector<std::shared_ptr<Tensor>> Backward(
+      const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 };
 
 class Mask : public Function {

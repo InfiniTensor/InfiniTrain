@@ -1,19 +1,23 @@
 #include "infini_train/include/autograd/function.h"
 
 #include <ostream>
+#include <unordered_set>
 
 #include "glog/logging.h"
 
 #include "infini_train/include/autocast.h"
 #include "infini_train/include/autograd/accumulate.h"
 #include "infini_train/include/autograd/grad_mode.h"
+#include "infini_train/include/autograd/transform.h"
 #include "infini_train/include/common/hook.h"  // IWYU pragma: keep
 #include "infini_train/include/core/runtime/device_guard.h"
+#include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
 #include "infini_train/include/utils/precision_check_config.h"
 #include "infini_train/include/utils/precision_checker.h"
+#include "infini_train/include/utils/stride_feedback.h"
 
 namespace infini_train::autograd {
 
@@ -202,6 +206,40 @@ std::vector<std::shared_ptr<Tensor>> Function::Apply(
   // FunctionCtx if needed.
   ctx_.set_forward_autocast_context(GetCurrentAutocastContext());
   auto compute_inputs = input_tensors;
+  bool has_non_contiguous = false;
+  for (const auto &t : compute_inputs) {
+    if (t && !t->IsContiguous()) {
+      has_non_contiguous = true;
+      break;
+    }
+  }
+  if (has_non_contiguous) {
+    auto &feedback = utils::StrideFeedback::Instance();
+    const bool accepts_strided =
+        feedback.AcceptsStridedForward(type_, device.type());
+    const char *fallback_reason =
+        feedback.fallback_mode() != utils::StrideFallbackMode::kNone
+            ? "fallback_mode_enabled"
+            : "op_not_strided_enabled";
+    for (auto &t : compute_inputs) {
+      if (t && !t->IsContiguous()) {
+        if (accepts_strided) {
+          feedback.Record(type_, "forward", device.type(),
+                          utils::StrideSupportStatus::kDirectStrided,
+                          "native_strided_forward", t->Dims(), t->Strides(),
+                          t->StorageOffset());
+        } else {
+          feedback.Record(type_, "forward", device.type(),
+                          utils::StrideSupportStatus::kMaterializedFallback,
+                          fallback_reason, t->Dims(), t->Strides(),
+                          t->StorageOffset());
+          const bool requires_grad = t->requires_grad();
+          t = t->Detach()->Contiguous();
+          t->set_requires_grad(requires_grad);
+        }
+      }
+    }
+  }
   for (auto &t : compute_inputs) {
     tls_autocast_context.Autocast(type_, t);
   }
@@ -302,10 +340,53 @@ std::vector<std::shared_ptr<Tensor>> Function::Apply(
   return output_tensors;
 }
 
+void Function::BackwardFrom(std::shared_ptr<Tensor> gradient, int output_idx) {
+  std::vector<Function *> pending{this};
+  std::unordered_set<Function *> visited{this};
+  dependencies_number_ = 1;
+  while (!pending.empty()) {
+    auto *current = pending.back();
+    pending.pop_back();
+    for (const auto &edge : current->next_functions_) {
+      auto *parent = edge.first.get();
+      if (!parent) {
+        continue;
+      }
+      if (visited.insert(parent).second) {
+        parent->dependencies_number_ = 0;
+        pending.push_back(parent);
+      }
+      ++parent->dependencies_number_;
+    }
+  }
+  BackwardPartial(std::move(gradient), output_idx);
+}
+
 void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
                                int grad_output_idx) {
   auto device = grad_output->GetDevice();
   core::DeviceGuard guard(device);
+  if (!grad_output->IsContiguous()) {
+    auto &feedback = utils::StrideFeedback::Instance();
+    const bool accepts_strided_gradient =
+        feedback.AcceptsStridedBackward(type_, device.type());
+    if (accepts_strided_gradient) {
+      feedback.Record(type_, "backward", device.type(),
+                      utils::StrideSupportStatus::kDirectStrided,
+                      "native_strided_backward", grad_output->Dims(),
+                      grad_output->Strides(), grad_output->StorageOffset());
+    } else {
+      const char *fallback_reason =
+          feedback.fallback_mode() != utils::StrideFallbackMode::kNone
+              ? "fallback_mode_enabled"
+              : "op_not_strided_enabled";
+      feedback.Record(type_, "backward", device.type(),
+                      utils::StrideSupportStatus::kMaterializedFallback,
+                      fallback_reason, grad_output->Dims(),
+                      grad_output->Strides(), grad_output->StorageOffset());
+      grad_output = grad_output->Detach()->Contiguous();
+    }
+  }
 
   // NOTE(dcj): The accumulate autograd function has no grad_outputs.
   // Temporarily resize the vector to hold one nullptr as a buffer.
@@ -316,12 +397,42 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
     grad_outputs_[grad_output_idx] = std::move(grad_output);
     ++grad_outputs_reached_;
   } else {
+    auto &accumulated = grad_outputs_.at(grad_output_idx);
+    if (accumulated->Dtype() != grad_output->Dtype()) {
+      CHECK(IsFloatingPointDType(accumulated->Dtype()) &&
+            IsFloatingPointDType(grad_output->Dtype()));
+      const auto dtype =
+          PromoteDataTypes(accumulated->Dtype(), grad_output->Dtype());
+      if (accumulated->Dtype() != dtype) {
+        accumulated = std::make_shared<Tensor>(accumulated->To(dtype));
+      }
+      if (grad_output->Dtype() != dtype) {
+        grad_output = std::make_shared<Tensor>(grad_output->To(dtype));
+      }
+    }
+    if (!accumulated->IsContiguous()) {
+      utils::StrideFeedback::Instance().Record(
+          type_, "backward_accum", device.type(),
+          utils::StrideSupportStatus::kMaterializedFallback,
+          "grad_accum_requires_contiguous", accumulated->Dims(),
+          accumulated->Strides(), accumulated->StorageOffset());
+      accumulated = accumulated->Detach()->Contiguous();
+    }
+    if (!grad_output->IsContiguous()) {
+      utils::StrideFeedback::Instance().Record(
+          type_, "backward_accum", device.type(),
+          utils::StrideSupportStatus::kMaterializedFallback,
+          "grad_accum_requires_contiguous", grad_output->Dims(),
+          grad_output->Strides(), grad_output->StorageOffset());
+      grad_output = grad_output->Detach()->Contiguous();
+    }
     auto kernel =
         Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
-    kernel.Call<void>(grad_output, 1.0f, grad_outputs_.at(grad_output_idx));
+    kernel.Call<void>(grad_output, 1.0f, accumulated);
   }
   ++dependencies_reached_;
-  if (grad_outputs_reached_ == grad_outputs_.size() &&
+  if ((grad_outputs_reached_ == grad_outputs_.size() ||
+       type_ == Split::kType) &&
       (dependencies_reached_ == dependencies_number_ ||
        dependencies_number_ == 0)) {
     // Call backward pre-hooks

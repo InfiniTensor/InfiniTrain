@@ -109,6 +109,7 @@ class Function : public std::enable_shared_from_this<Function> {
 
   std::vector<std::shared_ptr<Tensor>> Apply(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors);
+  void BackwardFrom(std::shared_ptr<Tensor> gradient, int output_idx);
   virtual void BackwardPartial(std::shared_ptr<Tensor> grad_output, int idx);
 
   void IncreaseDependenciesNumber();

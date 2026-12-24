@@ -114,7 +114,7 @@ std::shared_ptr<Tensor> GatherAlongFirstDim(
   output_shape[0] *= cp_size;
   auto output = std::make_shared<Tensor>(output_shape, tensor->Dtype(),
                                          tensor->GetDevice());
-  cp_group->AllGather(output, tensor, false);
+  cp_group->AllGather(output, tensor->Contiguous(), false);
   return output;
 }
 
@@ -133,7 +133,8 @@ std::shared_ptr<Tensor> ReduceScatterAlongFirstDim(
   output_shape[0] /= cp_size;
   auto output = std::make_shared<Tensor>(output_shape, tensor->Dtype(),
                                          tensor->GetDevice());
-  cp_group->ReduceScatter(output, tensor, comm::ReduceOpType::kSum, false);
+  cp_group->ReduceScatter(output, tensor->Contiguous(),
+                          comm::ReduceOpType::kSum, false);
   return output;
 }
 
@@ -153,7 +154,7 @@ std::shared_ptr<Tensor> AllToAllAlongFirstDim(
       << "First dimension must be divisible by CP size";
   auto output = std::make_shared<Tensor>(output_shape, tensor->Dtype(),
                                          tensor->GetDevice());
-  cp_group->AlltoAll(output, tensor, false);
+  cp_group->AlltoAll(output, tensor->Contiguous(), false);
   return output;
 }
 
@@ -882,8 +883,9 @@ class AttnWithCPAndKVP2P : public autograd::Function {
         // grad_q_chunk: (B, H_q, T_q, D), then pad to the local Q layout.
         auto grad_q_chunk =
             Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-                {device, "MatmulBackwardInput"}, k_for_attn->Transpose(-2, -1),
-                grad_scores_scaled, query->Dims());
+                {device, "MatmulBackwardInput"},
+                k_for_attn->Transpose(-2, -1)->Contiguous(), grad_scores_scaled,
+                query->Dims());
         if (query_start > 0) {
           grad_q_chunk = nn::function::Concat(
               {NewZeroTensorLike(grad_q_chunk), grad_q_chunk}, 2);
