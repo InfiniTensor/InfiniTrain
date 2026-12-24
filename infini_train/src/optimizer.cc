@@ -1,7 +1,7 @@
 #include "infini_train/include/optimizer.h"
 
-#include <stddef.h>
-
+#include <atomic>
+#include <cstdlib>
 #include <ostream>
 #include <string>
 #include <unordered_map>
@@ -9,6 +9,7 @@
 
 #include "glog/logging.h"
 
+#include "infini_train/include/autograd/function.h"
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
@@ -115,9 +116,30 @@ OptimizerCreatorNamed SGD::CreateNamed(float learning_rate) {
   };
 }
 
+struct Adam::MomentFlags {
+  std::atomic<bool> exposed{false};
+  std::vector<std::shared_ptr<Tensor>> tiles;
+
+  // Modes 4-7 add private moment tracking to modes 0-3 respectively.
+  static std::shared_ptr<MomentFlags> Create(
+      const std::vector<std::shared_ptr<Tensor>> &params) {
+    const char *mode = std::getenv("INFINITRAIN_ADAM_MODE");
+    if (mode && !(std::atoi(mode) & 4)) return nullptr;
+    for (const auto &p : params) {
+      if (p->GetDevice().IsCUDA()) {
+        auto state = std::make_shared<MomentFlags>();
+        state->tiles.resize(params.size());
+        return state;
+      }
+    }
+    return nullptr;
+  }
+};
+
 Adam::Adam(const std::vector<std::shared_ptr<Tensor>> &params,
            float learning_rate, float beta1, float beta2, float eps)
     : Optimizer(params, learning_rate),
+      moment_flags_(MomentFlags::Create(params_)),
       t_(0),
       beta1_(beta1),
       beta2_(beta2),
@@ -135,6 +157,7 @@ Adam::Adam(const std::vector<std::shared_ptr<Tensor>> &params,
 Adam::Adam(const NamedParameterList &named_params, float learning_rate,
            float beta1, float beta2, float eps)
     : Optimizer(named_params, learning_rate),
+      moment_flags_(MomentFlags::Create(params_)),
       t_(0),
       beta1_(beta1),
       beta2_(beta2),
@@ -169,8 +192,23 @@ void Adam::Step() {
     auto target = param->Contiguous();
     auto dense_grad = grad->Contiguous();
     target->MarkModified();
-    kernel.Call<void>(dense_grad, target, m, v, learning_rate_, beta1_, beta2_,
-                      eps_, t_);
+    bool handled = false;
+    if (moment_flags_ && device.IsCUDA() &&
+        !moment_flags_->exposed.load(std::memory_order_relaxed)) {
+      auto &flags = moment_flags_->tiles[i];
+      if (target->Dtype() != DataType::kFLOAT32) {
+        flags.reset();
+      } else {
+        flags = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+            {device.type(), "AdamWithMomentFlags"}, dense_grad, target, m, v,
+            learning_rate_, beta1_, beta2_, eps_, t_, flags);
+        handled = static_cast<bool>(flags);
+      }
+    }
+    if (!handled) {
+      kernel.Call<void>(dense_grad, target, m, v, learning_rate_, beta1_,
+                        beta2_, eps_, t_);
+    }
     if (target.get() != param.get()) param->CopyFrom(target);
   }
 }
@@ -192,6 +230,10 @@ OptimizerCreatorNamed Adam::CreateNamed(float learning_rate, float beta1,
 
 std::unordered_map<std::string, std::shared_ptr<Tensor>> Adam::StateDict()
     const {
+  // This is the only API exporting m_ and v_. From this call on, writers
+  // could hold raw pointers even after releasing their tensor handles.
+  if (moment_flags_)
+    moment_flags_->exposed.store(true, std::memory_order_relaxed);
   std::unordered_map<std::string, std::shared_ptr<Tensor>> state;
   for (size_t i = 0; i < m_.size(); ++i) {
     const auto suffix =
@@ -210,6 +252,9 @@ std::unordered_map<std::string, std::shared_ptr<Tensor>> Adam::StateDict()
 void Adam::LoadStateDict(
     const std::unordered_map<std::string, std::shared_ptr<Tensor>>
         &state_dict) {
+  if (moment_flags_) {
+    for (auto &flags : moment_flags_->tiles) flags.reset();
+  }
   for (size_t i = 0; i < m_.size(); ++i) {
     const auto suffix =
         parameter_names_.empty() ? std::to_string(i) : parameter_names_[i];

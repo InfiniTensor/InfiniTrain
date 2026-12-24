@@ -1,6 +1,6 @@
-#include <stddef.h>
 #include <stdint.h>
 
+#include <cstring>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -8,6 +8,7 @@
 
 #include "gtest/gtest.h"
 
+#include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/optimizer.h"
@@ -20,6 +21,69 @@ using namespace infini_train;
 class OptimizerStateTest : public test::InfiniTrainTest {};
 
 // ---------- Adam StateDict ----------
+TEST_P(OptimizerStateTest, AdamMomentFlags) {
+  if (!GetDevice().IsCUDA()) GTEST_SKIP();
+  constexpr int64_t kSize = 65536 + 128;
+  const auto make = [&](int64_t n) {
+    auto tensor = std::make_shared<Tensor>(std::vector<int64_t>{n},
+                                           DataType::kFLOAT32, GetDevice());
+    tensor->Fill(0.f);
+    return tensor;
+  };
+  const auto same = [&](const std::shared_ptr<Tensor> &a,
+                        const std::shared_ptr<Tensor> &b) {
+    auto x = a->To(Device());
+    auto y = b->To(Device());
+    core::GetDeviceGuardImpl(GetDevice().type())
+        ->SynchronizeDevice(GetDevice());
+    ASSERT_EQ(x.SizeInBytes(), y.SizeInBytes());
+    EXPECT_EQ(std::memcmp(x.DataPtr(), y.DataPtr(), x.SizeInBytes()), 0);
+  };
+  auto p = make(kSize);
+  auto q = make(kSize + 1)->Narrow(0, 1, kSize);
+  auto g = make(kSize);
+  p->set_grad(g);
+  q->set_grad(g);
+  // The offset forces the reference through the scalar fallback.
+  optimizers::Adam candidate(std::vector<std::shared_ptr<Tensor>>{p});
+  optimizers::Adam reference(std::vector<std::shared_ptr<Tensor>>{q});
+  auto step = [&] {
+    candidate.Step();
+    reference.Step();
+    same(p, q);
+  };
+  step();
+  step();
+  g->Narrow(0, kSize - 1, 1)->Fill(1.f);
+  step();
+  g->Fill(0.f);
+  step();
+  auto donor = make(kSize);
+  optimizers::Adam other(std::vector<std::shared_ptr<Tensor>>{donor});
+  auto saved = other.StateDict();
+  saved.at("adam.m.0")->Fill(0.25f);
+  saved.at("adam.v.0")->Fill(0.125f);
+  candidate.LoadStateDict(saved);
+  reference.LoadStateDict(saved);
+  step();
+  saved.at("adam.m.0")->Fill(0.f);
+  saved.at("adam.v.0")->Fill(0.f);
+  candidate.LoadStateDict(saved);
+  reference.LoadStateDict(saved);
+  step();
+  // An optimizer copy can expose the same physical moments.
+  auto copy = candidate;
+  auto alias = copy.StateDict();
+  auto ref = reference.StateDict();
+  alias.at("adam.m.0")->Fill(-0.125f);
+  alias.at("adam.v.0")->Fill(0.0625f);
+  ref.at("adam.m.0")->Fill(-0.125f);
+  ref.at("adam.v.0")->Fill(0.0625f);
+  step();
+  same(alias.at("adam.m.0"), ref.at("adam.m.0"));
+  same(alias.at("adam.v.0"), ref.at("adam.v.0"));
+}
+
 TEST_P(OptimizerStateTest, AdamStateDictKeys) {
   auto param = std::make_shared<Tensor>(std::vector<int64_t>{3, 4},
                                         DataType::kFLOAT32, GetDevice());
