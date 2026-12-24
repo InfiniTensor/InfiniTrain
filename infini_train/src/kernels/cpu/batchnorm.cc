@@ -122,7 +122,8 @@ BatchNorm2dBackward(std::shared_ptr<Tensor> grad_output,
                     std::shared_ptr<Tensor> input,
                     std::shared_ptr<Tensor> weight,
                     std::shared_ptr<Tensor> save_mean,
-                    std::shared_ptr<Tensor> save_invstd, bool training) {
+                    std::shared_ptr<Tensor> save_invstd, bool training,
+                    float /*eps*/) {
   // AMP: widen autocast inputs to FP32 for CPU reference kernels.
   grad_output = ToFloat32(grad_output);
   input = ToFloat32(input);

@@ -118,7 +118,7 @@ std::vector<std::shared_ptr<Tensor>> BatchNorm2d::Backward(
           .Call<std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
                            std::shared_ptr<Tensor>>>(
               {device, "BatchNorm2dBackward"}, grad_output, input, weight,
-              save_mean, save_invstd, training_);
+              save_mean, save_invstd, training_, eps_);
   return {grad_input, grad_weight, grad_bias};
 }
 }  // namespace infini_train::autograd

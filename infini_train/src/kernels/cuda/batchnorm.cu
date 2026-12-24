@@ -3,9 +3,14 @@
 #include <cstdint>
 #include <memory>
 #include <tuple>
+#include <unordered_map>
 #include <vector>
 
 #include <cub/block/block_reduce.cuh>
+
+#ifdef USE_CUDNN
+#include <cudnn.h>
+#endif
 
 #include "glog/logging.h"
 
@@ -321,6 +326,41 @@ __global__ void BatchNorm2dBackwardInputPlaneKernel(
   }
 }
 
+#ifdef USE_CUDNN
+
+#define CUDNN_BN_CHECK(call)                               \
+  do {                                                     \
+    cudnnStatus_t status = (call);                         \
+    CHECK_EQ(status, CUDNN_STATUS_SUCCESS)                 \
+        << "cuDNN error: " << cudnnGetErrorString(status); \
+  } while (0)
+
+cudnnHandle_t GetCudnnHandle(const Device &device, cudaStream_t stream) {
+  struct HandleHolder {
+    cudnnHandle_t handle = nullptr;
+    int dev_idx = -1;
+    ~HandleHolder() {
+      if (handle != nullptr) {
+        int prev_dev = 0;
+        cudaGetDevice(&prev_dev);
+        cudaSetDevice(dev_idx);
+        cudnnDestroy(handle);
+        cudaSetDevice(prev_dev);
+      }
+    }
+  };
+  thread_local std::unordered_map<int, HandleHolder> handles;
+  auto &holder = handles[device.index()];
+  if (holder.handle == nullptr) {
+    CUDNN_BN_CHECK(cudnnCreate(&holder.handle));
+    holder.dev_idx = device.index();
+  }
+  CUDNN_BN_CHECK(cudnnSetStream(holder.handle, stream));
+  return holder.handle;
+}
+
+#endif
+
 cudaStream_t GetCudaStream(const Device &device) {
   return dynamic_cast<infini_train::core::cuda::CudaStream *>(
              infini_train::core::GetDeviceGuardImpl(device.type())
@@ -353,6 +393,44 @@ BatchNorm2dForward(const std::shared_ptr<Tensor> &input,
   auto save_invstd = std::make_shared<Tensor>(std::vector<int64_t>{C},
                                               DataType::kFLOAT32, device);
   const auto stream = GetCudaStream(device);
+
+#ifdef USE_CUDNN
+  if (training && input->Dtype() == DataType::kFLOAT32 && N * HW >= 8192 &&
+      running_mean != nullptr && running_var != nullptr &&
+      weight->Dtype() == DataType::kFLOAT32 &&
+      bias->Dtype() == DataType::kFLOAT32) {
+    cudnnHandle_t handle = GetCudnnHandle(device, stream);
+    cudnnTensorDescriptor_t x_desc = nullptr;
+    cudnnTensorDescriptor_t y_desc = nullptr;
+    cudnnTensorDescriptor_t p_desc = nullptr;
+    CUDNN_BN_CHECK(cudnnCreateTensorDescriptor(&x_desc));
+    CUDNN_BN_CHECK(cudnnSetTensor4dDescriptor(
+        x_desc, CUDNN_TENSOR_NCHW, CUDNN_DATA_FLOAT, static_cast<int>(N),
+        static_cast<int>(C), static_cast<int>(H), static_cast<int>(W)));
+    CUDNN_BN_CHECK(cudnnCreateTensorDescriptor(&y_desc));
+    CUDNN_BN_CHECK(cudnnSetTensor4dDescriptor(
+        y_desc, CUDNN_TENSOR_NCHW, CUDNN_DATA_FLOAT, static_cast<int>(N),
+        static_cast<int>(C), static_cast<int>(H), static_cast<int>(W)));
+    CUDNN_BN_CHECK(cudnnCreateTensorDescriptor(&p_desc));
+    CUDNN_BN_CHECK(cudnnSetTensor4dDescriptor(p_desc, CUDNN_TENSOR_NCHW,
+                                              CUDNN_DATA_FLOAT, 1,
+                                              static_cast<int>(C), 1, 1));
+    const float alpha = 1.0f;
+    const float beta = 0.0f;
+    CUDNN_BN_CHECK(cudnnBatchNormalizationForwardTraining(
+        handle, CUDNN_BATCHNORM_SPATIAL, &alpha, &beta, x_desc,
+        input->DataPtr(), y_desc, output->DataPtr(), p_desc, weight->DataPtr(),
+        bias->DataPtr(), momentum,
+        static_cast<float *>(running_mean->DataPtr()),
+        static_cast<float *>(running_var->DataPtr()), eps,
+        static_cast<float *>(save_mean->DataPtr()),
+        static_cast<float *>(save_invstd->DataPtr())));
+    CUDNN_BN_CHECK(cudnnDestroyTensorDescriptor(x_desc));
+    CUDNN_BN_CHECK(cudnnDestroyTensorDescriptor(y_desc));
+    CUDNN_BN_CHECK(cudnnDestroyTensorDescriptor(p_desc));
+    return {output, save_mean, save_invstd};
+  }
+#endif
 
   if (training) {
     float *rm_ptr =
@@ -428,7 +506,8 @@ BatchNorm2dBackward(const std::shared_ptr<Tensor> &grad_output,
                     const std::shared_ptr<Tensor> &input,
                     const std::shared_ptr<Tensor> &weight,
                     const std::shared_ptr<Tensor> &save_mean,
-                    const std::shared_ptr<Tensor> &save_invstd, bool training) {
+                    const std::shared_ptr<Tensor> &save_invstd, bool training,
+                    float eps) {
   CHECK_EQ(input->Dims().size(), 4);
   const int64_t N = input->Dims()[0];
   const int64_t C = input->Dims()[1];
@@ -445,6 +524,49 @@ BatchNorm2dBackward(const std::shared_ptr<Tensor> &grad_output,
   auto grad_bias = std::make_shared<Tensor>(std::vector<int64_t>{C},
                                             DataType::kFLOAT32, device);
   const auto stream = GetCudaStream(device);
+
+#ifdef USE_CUDNN
+  if (training && input->Dtype() == DataType::kFLOAT32 && N * HW >= 8192) {
+    cudnnHandle_t handle = GetCudnnHandle(device, stream);
+    cudnnTensorDescriptor_t x_desc = nullptr;
+    cudnnTensorDescriptor_t dy_desc = nullptr;
+    cudnnTensorDescriptor_t dx_desc = nullptr;
+    cudnnTensorDescriptor_t p_desc = nullptr;
+    CUDNN_BN_CHECK(cudnnCreateTensorDescriptor(&x_desc));
+    CUDNN_BN_CHECK(cudnnSetTensor4dDescriptor(
+        x_desc, CUDNN_TENSOR_NCHW, CUDNN_DATA_FLOAT, static_cast<int>(N),
+        static_cast<int>(C), static_cast<int>(H), static_cast<int>(W)));
+    CUDNN_BN_CHECK(cudnnCreateTensorDescriptor(&dy_desc));
+    CUDNN_BN_CHECK(cudnnSetTensor4dDescriptor(
+        dy_desc, CUDNN_TENSOR_NCHW, CUDNN_DATA_FLOAT, static_cast<int>(N),
+        static_cast<int>(C), static_cast<int>(H), static_cast<int>(W)));
+    CUDNN_BN_CHECK(cudnnCreateTensorDescriptor(&dx_desc));
+    CUDNN_BN_CHECK(cudnnSetTensor4dDescriptor(
+        dx_desc, CUDNN_TENSOR_NCHW, CUDNN_DATA_FLOAT, static_cast<int>(N),
+        static_cast<int>(C), static_cast<int>(H), static_cast<int>(W)));
+    CUDNN_BN_CHECK(cudnnCreateTensorDescriptor(&p_desc));
+    CUDNN_BN_CHECK(cudnnSetTensor4dDescriptor(p_desc, CUDNN_TENSOR_NCHW,
+                                              CUDNN_DATA_FLOAT, 1,
+                                              static_cast<int>(C), 1, 1));
+    const float alpha_data_diff = 1.0f;
+    const float beta_data_diff = 0.0f;
+    const float alpha_param_diff = 1.0f;
+    const float beta_param_diff = 0.0f;
+    CUDNN_BN_CHECK(cudnnBatchNormalizationBackward(
+        handle, CUDNN_BATCHNORM_SPATIAL, &alpha_data_diff, &beta_data_diff,
+        &alpha_param_diff, &beta_param_diff, x_desc, input->DataPtr(), dy_desc,
+        grad_output->DataPtr(), dx_desc, grad_input->DataPtr(), p_desc,
+        weight->DataPtr(), static_cast<float *>(grad_weight->DataPtr()),
+        static_cast<float *>(grad_bias->DataPtr()), eps,
+        static_cast<const float *>(save_mean->DataPtr()),
+        static_cast<const float *>(save_invstd->DataPtr())));
+    CUDNN_BN_CHECK(cudnnDestroyTensorDescriptor(x_desc));
+    CUDNN_BN_CHECK(cudnnDestroyTensorDescriptor(dy_desc));
+    CUDNN_BN_CHECK(cudnnDestroyTensorDescriptor(dx_desc));
+    CUDNN_BN_CHECK(cudnnDestroyTensorDescriptor(p_desc));
+    return {grad_input, grad_weight, grad_bias};
+  }
+#endif
 
   const int split = ChooseChannelSplit(N, C);
   auto partial = std::make_shared<Tensor>(std::vector<int64_t>{C * split * 2},
