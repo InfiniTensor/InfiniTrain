@@ -40,8 +40,6 @@
 #include <cuda_runtime_api.h>
 
 #include "infini_train/include/core/runtime/device_guard.h"
-
-#include <cuda_profiler_api.h>
 #endif
 
 #include "infini_train/include/nn/modules/loss.h"
@@ -548,14 +546,12 @@ TEST_P(ViewTrainingTest, DISABLED_ProfileTinyLlama) {
   ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
   auto &feedback = StrideFeedback::Instance();
   feedback.Reset();
-  ASSERT_EQ(cudaProfilerStart(), cudaSuccess);
   auto started = std::chrono::steady_clock::now();
   auto loss = step();
   ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
   double first_ms = std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - started)
                         .count();
-  ASSERT_EQ(cudaProfilerStop(), cudaSuccess);
   auto elapsed = [&] {
     return std::chrono::duration<double, std::milli>(
                std::chrono::steady_clock::now() - started)
