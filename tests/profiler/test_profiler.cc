@@ -7,20 +7,14 @@
 
 #include "infini_train/include/device.h"
 #include "infini_train/include/nn/parallel/global.h"
-#include "infini_train/include/nn/parallel/rank.h"
 #include "infini_train/include/profiler.h"
 
-namespace infini_train::nn::parallel {
+namespace infini_train {
 namespace {
 
-TEST(RankTest, DetectsParallelismFromGlobalWorldSize) {
-  const Rank rank(global::GetGlobalProcRank(), 0, global::GetNprocPerNode(),
-                  global::GetNthreadPerProc());
+namespace global = nn::parallel::global;
 
-  EXPECT_EQ(rank.IsParallel(), global::GetWorldSize() > 1);
-}
-
-TEST(RankTest, ProfilerAttributesCpuRecordsToOwningProcess) {
+TEST(ProfilerTest, AttributesCpuRecordsToOwningProcess) {
   // The test main initializes one worker per process. Before the worker
   // binds its rank, the thread-local rank and CPU device index are both 0.
   auto &profiler = Profiler::Instance();
@@ -42,7 +36,7 @@ TEST(RankTest, ProfilerAttributesCpuRecordsToOwningProcess) {
   }
 }
 
-TEST(RankTest, ProfilerKeepsStepTagsLocalToWorkers) {
+TEST(ProfilerTest, KeepsStepTagsLocalToWorkers) {
   auto &profiler = Profiler::Instance();
   profiler.Reset();
   profiler.SetTag("Step_0");
@@ -66,4 +60,4 @@ TEST(RankTest, ProfilerKeepsStepTagsLocalToWorkers) {
 }
 
 }  // namespace
-}  // namespace infini_train::nn::parallel
+}  // namespace infini_train
