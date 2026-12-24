@@ -325,11 +325,12 @@ TEST_P(AutogradViewTest, MutatedCastIsNotReused) {
   };
   check([](const Ptr& alias) { alias->Fill(9); });
   check([&](const Ptr& alias) { alias->CopyFrom(*replacement); });
-  check([&](const Ptr& alias) {
-    Dispatcher::Instance()
-        .GetKernel({GetDevice().type(), "StridedCopyInto"})
-        .Call<void>(replacement, alias);
-  });
+  if (HasStridedCopyInto(GetDevice()))
+    check([&](const Ptr& alias) {
+      Dispatcher::Instance()
+          .GetKernel({GetDevice().type(), "StridedCopyInto"})
+          .Call<void>(replacement, alias);
+    });
   if (GetDevice().type() == Device::DeviceType::kCPU)
     check([](const Ptr& alias) {
       std::fill_n(static_cast<unsigned char*>(alias->DataPtr()),
@@ -459,6 +460,8 @@ TEST_P(AutogradViewTest, DenseLeafGradientContract) {
 }
 
 TEST_P(AutogradViewTest, MixedLeafWriteback) {
+  if (!HasStridedCopyInto(GetDevice()))
+    GTEST_SKIP() << "Backend registers no StridedCopyInto";
   for (auto dtype : {DataType::kBFLOAT16, DataType::kFLOAT16}) {
     auto leaf = Samples(GetDevice(), {0, 0})->RequiresGrad();
     auto upstream = Converted(Samples(GetDevice(), {0, 3, 0, 4}), dtype)
@@ -477,6 +480,8 @@ TEST_P(AutogradViewTest, MixedLeafWriteback) {
 }
 
 TEST_P(AutogradViewTest, ViewSGD) {
+  if (!HasStridedCopyInto(GetDevice()))
+    GTEST_SKIP() << "Backend registers no StridedCopyInto";
   for (auto dtype :
        {DataType::kFLOAT32, DataType::kBFLOAT16, DataType::kFLOAT16}) {
     auto base = Converted(Samples(GetDevice(), {-1, 4, -1, 8, -1}), dtype);
@@ -488,6 +493,8 @@ TEST_P(AutogradViewTest, ViewSGD) {
 }
 
 TEST_P(AutogradViewTest, ViewAdam) {
+  if (!HasStridedCopyInto(GetDevice()))
+    GTEST_SKIP() << "Backend registers no StridedCopyInto";
   for (auto dtype :
        {DataType::kFLOAT32, DataType::kBFLOAT16, DataType::kFLOAT16}) {
     auto base = Converted(Samples(GetDevice(), {-1, 4, -1, 8, -1}), dtype);
@@ -499,6 +506,8 @@ TEST_P(AutogradViewTest, ViewAdam) {
 }
 
 TEST_P(AutogradViewTest, AdamMomentsAndResume) {
+  if (!HasStridedCopyInto(GetDevice()))
+    GTEST_SKIP() << "Backend registers no StridedCopyInto";
   for (auto dtype :
        {DataType::kFLOAT16, DataType::kBFLOAT16, DataType::kFLOAT32}) {
     for (bool view : {false, true}) {

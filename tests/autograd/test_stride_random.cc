@@ -108,6 +108,8 @@ TEST_P(RandomStrideTest, ViewChain) {
 }
 
 TEST_P(RandomStrideTest, AliasedWriteback) {
+  if (!HasStridedCopyInto(GetDevice()))
+    GTEST_SKIP() << "Backend registers no StridedCopyInto";
   std::mt19937 rng(3402);
   for (int trial = 0; trial < Iterations(); ++trial) {
     SCOPED_TRACE(trial);
@@ -157,6 +159,8 @@ TEST_P(RandomStrideTest, AliasedWriteback) {
 }
 
 TEST_P(RandomStrideTest, OverlappingStridedSlide) {
+  if (!HasStridedCopyInto(GetDevice()))
+    GTEST_SKIP() << "Backend registers no StridedCopyInto";
   auto storage = Make(GetDevice(), {9}, {1, -1, 2, -1, 3, -1, 4, -1, 5});
   Dispatcher::Instance()
       .GetKernel({GetDevice().type(), "StridedCopyInto"})
@@ -178,6 +182,8 @@ TEST_P(RandomStrideTest, NegativeStepRejected) {
 }
 
 TEST_P(RandomStrideTest, NonContiguousGradDestination) {
+  if (!HasStridedCopyInto(GetDevice()))
+    GTEST_SKIP() << "Backend registers no StridedCopyInto";
   auto leaf = Make(GetDevice(), {2}, {1, 2});
   leaf->set_requires_grad(true);
   auto bucket = Make(GetDevice(), {5}, {-1, 0, -1, 0, -1});

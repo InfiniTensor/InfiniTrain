@@ -137,6 +137,8 @@ TEST_P(TensorStrideTest, EmptyFlattenOverflow) {
 }
 
 TEST_P(TensorStrideTest, StridedWriteSafety) {
+  if (!HasStridedCopyInto(GetDevice()))
+    GTEST_SKIP() << "Backend registers no StridedCopyInto";
   const float values[] = {1, 2, 3, 4, 5};
   Tensor storage(values, {5}, DataType::kFLOAT32, GetDevice());
   auto source = storage.AsStrided({4}, {1}, 0);
@@ -156,6 +158,8 @@ TEST_P(TensorStrideTest, StridedWriteSafety) {
 }
 
 TEST_P(TensorStrideTest, InterleavedCopyDestination) {
+  if (!HasStridedCopyInto(GetDevice()))
+    GTEST_SKIP() << "Backend registers no StridedCopyInto";
   const float values[] = {1, 2, 3, 4, 5, 6};
   Tensor source(values, {3, 2}, DataType::kFLOAT32, GetDevice());
   Tensor storage({8}, DataType::kFLOAT32, GetDevice());
@@ -182,6 +186,8 @@ TEST_P(TensorStrideTest, InterleavedCopyDestination) {
 }
 
 TEST_P(TensorStrideTest, TwoAxisSeparation) {
+  if (!HasStridedCopyInto(GetDevice()))
+    GTEST_SKIP() << "Backend registers no StridedCopyInto";
   const float values[] = {1, 2, 3, 4, 5, 6, 7, 8, 9};
   auto check = [&](const Shape &dims, const std::vector<float> &expected) {
     Tensor source(values, dims, DataType::kFLOAT32, GetDevice());

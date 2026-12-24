@@ -9,10 +9,18 @@
 
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
+#include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
 
 namespace infini_train {
 namespace test {
+
+// A backend that registers no StridedCopyInto runs the contiguous fallback
+// instead, so tests that call that kernel directly have nothing to exercise
+// there. The MACA provider is one such backend.
+inline bool HasStridedCopyInto(const Device &device) {
+  return Dispatcher::Instance().HasKernel({device.type(), "StridedCopyInto"});
+}
 
 // Compares flattened FP32 values with EXPECT_FLOAT_EQ (up to 4 ULPs, not
 // bitwise equality). Use when the operation should preserve or
