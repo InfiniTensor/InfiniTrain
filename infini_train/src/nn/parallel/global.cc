@@ -443,6 +443,8 @@ void GlobalEnv::Init(int nthread_per_process,
   initialized_ = true;
 }
 
+bool GlobalEnv::initialized() const { return initialized_; }
+
 const ModelParallelConfig &GlobalEnv::model_parallel_config() const {
   CHECK(initialized_) << "GlobalEnv is not initialized!";
   return model_parallel_config_;

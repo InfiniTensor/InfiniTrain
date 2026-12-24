@@ -72,6 +72,7 @@ class GlobalEnv {
   static GlobalEnv &Instance();
 
   void Init(int threads_per_process, const ModelParallelConfig &config);
+  bool initialized() const;
   const ModelParallelConfig &model_parallel_config() const;
 
   int nnodes() const;

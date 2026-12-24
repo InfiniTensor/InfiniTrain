@@ -792,12 +792,6 @@ void Train(const nn::parallel::Rank &rank) {
     nn::lora::SaveLoRAWeights(model, FLAGS_lora_save_path);
   }
 
-#ifdef PROFILE_MODE
-  Profiler::Instance().Report("gpt2.report",
-                              Profiler::SortBy::kDeviceTimePercentage);
-  Profiler::Instance().PrintRecords("gpt2.records.log");
-#endif
-
 #ifdef INFINITRAIN_EXAMPLE_EXTERNAL_BACKEND_WORKAROUNDS
   // FIXME(cx): MACA needs synchronization before training teardown.
   if (INFINITRAIN_EXAMPLE_EXTERNAL_BACKEND_WORKAROUNDS &&
@@ -872,6 +866,12 @@ int main(int argc, char *argv[]) {
                             FLAGS_nthread_per_process);
     Train(rank);
   }
+
+#ifdef PROFILE_MODE
+  Profiler::Instance().Report("gpt2.report",
+                              Profiler::SortBy::kDeviceTimePercentage);
+  Profiler::Instance().PrintRecords("gpt2.records.log");
+#endif
 
   gflags::ShutDownCommandLineFlags();
   google::ShutdownGoogleLogging();

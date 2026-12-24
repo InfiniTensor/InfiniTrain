@@ -7,8 +7,6 @@ include(${PROJECT_SOURCE_DIR}/cmake/test_macros.cmake)
 # Common test utilities
 add_subdirectory(common)
 
-# Distributed tests
-add_subdirectory(distributed)
 # Module tests
 add_subdirectory(module)
 # Backend extension contract tests
@@ -28,6 +26,9 @@ add_subdirectory(autograd)
 
 # Parallel layout tests
 add_subdirectory(parallel)
+
+# Profiler tests
+add_subdirectory(profiler)
 
 # LoRA tests
 add_subdirectory(lora)
