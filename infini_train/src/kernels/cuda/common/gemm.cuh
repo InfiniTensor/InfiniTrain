@@ -2,6 +2,9 @@
 
 #include "infini_train/src/kernels/common/gemm.h"
 
+namespace infini_train {
+class Tensor;
+}
 namespace infini_train::kernels::cuda {
 
 /**
@@ -10,6 +13,10 @@ namespace infini_train::kernels::cuda {
  * Arguments are passed by value to match Dispatcher function erasure reliably.
  */
 void Gemm(Device device, GemmParams p);
+
+// Apply physical transpose, pitch and batch indexing without repacking inputs.
+void ViewGemm(Device device, GemmParams params, const Tensor &a,
+              const Tensor &b);
 
 /**
  * Parameter bundle for a single SGEMV call (fp32 only):

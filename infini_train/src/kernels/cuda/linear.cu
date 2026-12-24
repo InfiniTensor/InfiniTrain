@@ -46,7 +46,7 @@ std::shared_ptr<Tensor> LinearForward(const std::shared_ptr<Tensor> &input,
   const auto &input_dims = input->Dims();
   CHECK_GE(input_dims.size(), 2);
   const int64_t bs = std::accumulate(input_dims.rbegin() + 1, input_dims.rend(),
-                                     1, std::multiplies<int64_t>{});
+                                     int64_t{1}, std::multiplies<int64_t>{});
   const int64_t in_features = *input_dims.rbegin();
 
   const auto &weight_dims = weight->Dims();
@@ -74,6 +74,9 @@ std::shared_ptr<Tensor> LinearForward(const std::shared_ptr<Tensor> &input,
               ->GetStream(device))
           ->cuda_stream();
 
+  if (!output->NumElements()) {
+    return output;
+  }
   const float beta = bias ? 1.0f : 0.0f;
   if (bias) {
     CHECK_EQ(bias->Dims().size(), 1);
@@ -91,13 +94,20 @@ std::shared_ptr<Tensor> LinearForward(const std::shared_ptr<Tensor> &input,
         },
         "CUDA LinearForward");
   }
+  if (!in_features) {
+    if (!bias) {
+      output->Fill(0.0f);
+    }
+    return output;
+  }
   // In the no-bias path, beta=0 makes cuBLAS fully overwrite output; no Fill is
   // needed.
 
   // When bs==1 and fp32, use cublasSgemv (more efficient than GEMM for
   // matrix-vector). cublasSgemv does not support bf16, so bf16 falls through to
   // Gemm.
-  if (bs == 1 && dtype == DataType::kFLOAT32) {
+  if (bs == 1 && dtype == DataType::kFLOAT32 && weight->IsContiguous() &&
+      input->IsContiguous()) {
     SgemvCuda(
         device,
         SgemvParams{
@@ -126,8 +136,8 @@ std::shared_ptr<Tensor> LinearForward(const std::shared_ptr<Tensor> &input,
     // C = output.T[out_features, bs]
     // A = weight.T[out_features, in_features]
     // B = input.T[in_features, bs]
-    Dispatcher::Instance().Call<void>(
-        {device.type(), "Gemm"}, device,
+    ViewGemm(
+        device,
         GemmParams{
             .trans_a = transpose ? GemmTranspose::kTranspose
                                  : GemmTranspose::kNoTranspose,
@@ -146,7 +156,8 @@ std::shared_ptr<Tensor> LinearForward(const std::shared_ptr<Tensor> &input,
             .batch_count = 1,
             .input_dtype = dtype,
             .output_dtype = dtype,
-        });
+        },
+        *weight, *input);
   }
 
   return output;
@@ -180,7 +191,7 @@ std::shared_ptr<Tensor> LinearBackwardInput(
     const std::vector<int64_t> &input_dims) {
   CHECK_GE(input_dims.size(), 2);
   const int64_t bs = std::accumulate(input_dims.rbegin() + 1, input_dims.rend(),
-                                     1, std::multiplies<int64_t>{});
+                                     int64_t{1}, std::multiplies<int64_t>{});
 
   auto compute_dtype = weight->Dtype();
   auto grad_output_dtype = grad_output->Dtype();
@@ -202,7 +213,15 @@ std::shared_ptr<Tensor> LinearBackwardInput(
   // When bs==1 and fp32, use cublasSgemv (more efficient than GEMM for
   // matrix-vector). cublasSgemv does not support bf16, so bf16 falls through to
   // Gemm.
-  if (bs == 1 && compute_dtype == DataType::kFLOAT32) {
+  if (!grad_input->NumElements()) {
+    return grad_input;
+  }
+  if (!out_features) {
+    grad_input->Fill(0.0f);
+    return grad_input;
+  }
+  if (bs == 1 && compute_dtype == DataType::kFLOAT32 &&
+      weight->IsContiguous()) {
     SgemvCuda(
         grad_output->GetDevice(),
         SgemvParams{
@@ -231,8 +250,8 @@ std::shared_ptr<Tensor> LinearBackwardInput(
     // C = d_input.T[in_features, bs]
     // A = weight.T[out_features, in_features]
     // B = d_output.T[out_features, bs]
-    Dispatcher::Instance().Call<void>(
-        {grad_output->GetDevice().type(), "Gemm"}, grad_output->GetDevice(),
+    ViewGemm(
+        grad_output->GetDevice(),
         GemmParams{
             .trans_a = transpose ? GemmTranspose::kNoTranspose
                                  : GemmTranspose::kTranspose,
@@ -251,7 +270,8 @@ std::shared_ptr<Tensor> LinearBackwardInput(
             .batch_count = 1,
             .input_dtype = compute_dtype,
             .output_dtype = output_dtype,
-        });
+        },
+        *weight, *grad_output_promoted);
   }
 
   return grad_input;
@@ -304,26 +324,27 @@ std::shared_ptr<Tensor> LinearBackwardWeight(
   const int lda = static_cast<int>(transpose ? in_features : out_features);
   const int ldb = static_cast<int>(transpose ? out_features : in_features);
 
-  Dispatcher::Instance().Call<void>(
-      {grad_output->GetDevice().type(), "Gemm"}, grad_output->GetDevice(),
-      GemmParams{
-          .trans_a = GemmTranspose::kNoTranspose,
-          .trans_b = GemmTranspose::kTranspose,
-          .m = static_cast<int>(transpose ? in_features : out_features),
-          .n = static_cast<int>(transpose ? out_features : in_features),
-          .k = static_cast<int>(bs),
-          .A = a,
-          .lda = lda,
-          .B = b,
-          .ldb = ldb,
-          .C = grad_weight->DataPtr(),
-          .ldc = static_cast<int>(transpose ? in_features : out_features),
-          .alpha = 1.0f,
-          .beta = 0.0f,
-          .batch_count = 1,
-          .input_dtype = compute_dtype,
-          .output_dtype = output_dtype,
-      });
+  ViewGemm(grad_output->GetDevice(),
+           GemmParams{
+               .trans_a = GemmTranspose::kNoTranspose,
+               .trans_b = GemmTranspose::kTranspose,
+               .m = static_cast<int>(transpose ? in_features : out_features),
+               .n = static_cast<int>(transpose ? out_features : in_features),
+               .k = static_cast<int>(bs),
+               .A = a,
+               .lda = lda,
+               .B = b,
+               .ldb = ldb,
+               .C = grad_weight->DataPtr(),
+               .ldc = static_cast<int>(transpose ? in_features : out_features),
+               .alpha = 1.0f,
+               .beta = 0.0f,
+               .batch_count = 1,
+               .input_dtype = compute_dtype,
+               .output_dtype = output_dtype,
+           },
+           *(transpose ? input : grad_output_promoted),
+           *(transpose ? grad_output_promoted : input));
 
   return grad_weight;
 }
@@ -353,6 +374,9 @@ std::shared_ptr<Tensor> LinearBackwardBias(
               ->GetStream(device))
           ->cuda_stream();
 
+  if (!out_features) {
+    return grad_bias;
+  }
   // d_bias = \sum_i(i=0, bs-1) d_output[i]
   // TODO(dcj): use thrust::fill or reduce kernel do this
   constexpr int BLOCK_SIZE = 256;

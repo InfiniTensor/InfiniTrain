@@ -16,7 +16,7 @@ class Matmul : public Function {
  public:
   static constexpr char kType[] = "MatmulFunction";
 
-  Matmul() : Function(kType) {}
+  Matmul() : Function(kType, InputLayout::kMatmul) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;

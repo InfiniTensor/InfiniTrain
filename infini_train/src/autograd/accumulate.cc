@@ -11,6 +11,7 @@
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/layout.h"
 #include "infini_train/include/tensor.h"
 
 namespace infini_train::autograd {
@@ -69,9 +70,11 @@ std::vector<std::shared_ptr<Tensor>> AccumulateGrad::Backward(
         kernel.Call<void>(grad_output, learning_rate_, grad);
       }
     } else {
-      // FIXME(zbl): check whether need to do copying instead of slicing
+      // Never let subsequent accumulation mutate a caller-owned seed or alias.
       auto new_grad =
-          std::make_shared<Tensor>(*grad_output.get(), 0, grad_output->Dims());
+          grad_output->HasSharedStorage() || grad_output.use_count() > 2
+              ? layout::Materialize(*grad_output)
+              : grad_output->Detach();
       tensor_->set_grad(new_grad);
     }
     auto post_hook = tensor_->post_accumulate_grad_hook();

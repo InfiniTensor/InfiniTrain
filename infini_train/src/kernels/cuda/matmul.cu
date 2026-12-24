@@ -31,7 +31,7 @@ std::shared_ptr<Tensor> MatmulForward(const std::shared_ptr<Tensor> &input,
   const int64_t n = other_dims[other_dims.size() - 1];
 
   const int64_t bs = std::accumulate(input_dims.rbegin() + 2, input_dims.rend(),
-                                     1, std::multiplies<int64_t>{});
+                                     int64_t{1}, std::multiplies<int64_t>{});
   for (int64_t i = 0; i < static_cast<int64_t>(input_dims.size()) - 2; ++i) {
     CHECK_EQ(input_dims[i], other_dims[i]) << "Batch dims must match";
   }
@@ -52,28 +52,29 @@ std::shared_ptr<Tensor> MatmulForward(const std::shared_ptr<Tensor> &input,
   // B = input.T[*, k, m]
   // NOTE(zbl): the last cublasGemmAlgo_t param has no effect on GPU arch >=
   // sm_80(Ampere)
-  Dispatcher::Instance().Call<void>({device.type(), "Gemm"}, device,
-                                    GemmParams{
-                                        .trans_a = GemmTranspose::kNoTranspose,
-                                        .trans_b = GemmTranspose::kNoTranspose,
-                                        .m = static_cast<int>(n),
-                                        .n = static_cast<int>(m),
-                                        .k = static_cast<int>(k),
-                                        .A = other->DataPtr(),
-                                        .lda = static_cast<int>(n),
-                                        .B = input->DataPtr(),
-                                        .ldb = static_cast<int>(k),
-                                        .C = output->DataPtr(),
-                                        .ldc = static_cast<int>(n),
-                                        .alpha = 1.0f,
-                                        .beta = 0.0f,
-                                        .batch_count = static_cast<int>(bs),
-                                        .stride_a = bs > 1 ? n * k : 0,
-                                        .stride_b = bs > 1 ? k * m : 0,
-                                        .stride_c = bs > 1 ? m * n : 0,
-                                        .input_dtype = dtype,
-                                        .output_dtype = dtype,
-                                    });
+  ViewGemm(device,
+           GemmParams{
+               .trans_a = GemmTranspose::kNoTranspose,
+               .trans_b = GemmTranspose::kNoTranspose,
+               .m = static_cast<int>(n),
+               .n = static_cast<int>(m),
+               .k = static_cast<int>(k),
+               .A = other->DataPtr(),
+               .lda = static_cast<int>(n),
+               .B = input->DataPtr(),
+               .ldb = static_cast<int>(k),
+               .C = output->DataPtr(),
+               .ldc = static_cast<int>(n),
+               .alpha = 1.0f,
+               .beta = 0.0f,
+               .batch_count = static_cast<int>(bs),
+               .stride_a = bs > 1 ? n * k : 0,
+               .stride_b = bs > 1 ? k * m : 0,
+               .stride_c = bs > 1 ? m * n : 0,
+               .input_dtype = dtype,
+               .output_dtype = dtype,
+           },
+           *other, *input);
 
   return output;
 }
@@ -100,8 +101,8 @@ std::shared_ptr<Tensor> MatmulBackwardInput(
   CHECK_EQ(n, grad_output_dims[grad_output_dims.size() - 1]);
 
   const int64_t bs =
-      std::accumulate(grad_output_dims.rbegin() + 2, grad_output_dims.rend(), 1,
-                      std::multiplies<int64_t>{});
+      std::accumulate(grad_output_dims.rbegin() + 2, grad_output_dims.rend(),
+                      int64_t{1}, std::multiplies<int64_t>{});
   for (int64_t i = 0; i < static_cast<int64_t>(grad_output_dims.size()) - 2;
        ++i) {
     CHECK_EQ(grad_output_dims[i], other_dims[i]) << "Batch dims must match";
@@ -131,28 +132,29 @@ std::shared_ptr<Tensor> MatmulBackwardInput(
   // C = A.T * B ==> grad_input.T[*, k, m] = other[*, k, n] * grad_output.T[*,
   // n, m] C = grad_input.T[*, k, m] A = other.T[*, n, k] B = grad_output.T[*,
   // n, m]
-  Dispatcher::Instance().Call<void>({device.type(), "Gemm"}, device,
-                                    GemmParams{
-                                        .trans_a = GemmTranspose::kTranspose,
-                                        .trans_b = GemmTranspose::kNoTranspose,
-                                        .m = static_cast<int>(k),
-                                        .n = static_cast<int>(m),
-                                        .k = static_cast<int>(n),
-                                        .A = other->DataPtr(),
-                                        .lda = static_cast<int>(n),
-                                        .B = grad_output_promoted->DataPtr(),
-                                        .ldb = static_cast<int>(n),
-                                        .C = grad_input->DataPtr(),
-                                        .ldc = static_cast<int>(k),
-                                        .alpha = 1.0f,
-                                        .beta = 0.0f,
-                                        .batch_count = static_cast<int>(bs),
-                                        .stride_a = bs > 1 ? k * n : 0,
-                                        .stride_b = bs > 1 ? n * m : 0,
-                                        .stride_c = bs > 1 ? m * k : 0,
-                                        .input_dtype = compute_dtype,
-                                        .output_dtype = output_dtype,
-                                    });
+  ViewGemm(device,
+           GemmParams{
+               .trans_a = GemmTranspose::kTranspose,
+               .trans_b = GemmTranspose::kNoTranspose,
+               .m = static_cast<int>(k),
+               .n = static_cast<int>(m),
+               .k = static_cast<int>(n),
+               .A = other->DataPtr(),
+               .lda = static_cast<int>(n),
+               .B = grad_output_promoted->DataPtr(),
+               .ldb = static_cast<int>(n),
+               .C = grad_input->DataPtr(),
+               .ldc = static_cast<int>(k),
+               .alpha = 1.0f,
+               .beta = 0.0f,
+               .batch_count = static_cast<int>(bs),
+               .stride_a = bs > 1 ? k * n : 0,
+               .stride_b = bs > 1 ? n * m : 0,
+               .stride_c = bs > 1 ? m * k : 0,
+               .input_dtype = compute_dtype,
+               .output_dtype = output_dtype,
+           },
+           *other, *grad_output_promoted);
 
   return grad_input;
 }
@@ -179,7 +181,7 @@ std::shared_ptr<Tensor> MatmulBackwardOther(
            other_dims[other_dims.size() - 2]);
 
   const int64_t bs = std::accumulate(input_dims.rbegin() + 2, input_dims.rend(),
-                                     1, std::multiplies<int64_t>{});
+                                     int64_t{1}, std::multiplies<int64_t>{});
   for (int64_t i = 0; i < static_cast<int64_t>(input_dims.size()) - 2; ++i) {
     CHECK_EQ(input_dims[i], grad_output_dims[i]) << "Batch dims must match";
     CHECK_EQ(input_dims[i], other_dims[i]) << "Batch dims must match";
@@ -209,28 +211,29 @@ std::shared_ptr<Tensor> MatmulBackwardOther(
   // C = A * B.T ==> grad_other.T[*, n, k] = grad_output.T[*, n, m] * input[*,
   // m, k] C = grad_other.T[*, n, k] A = grad_output.T[*, n, m] B = input.T[*,
   // k, m]
-  Dispatcher::Instance().Call<void>({device.type(), "Gemm"}, device,
-                                    GemmParams{
-                                        .trans_a = GemmTranspose::kNoTranspose,
-                                        .trans_b = GemmTranspose::kTranspose,
-                                        .m = static_cast<int>(n),
-                                        .n = static_cast<int>(k),
-                                        .k = static_cast<int>(m),
-                                        .A = grad_output_promoted->DataPtr(),
-                                        .lda = static_cast<int>(n),
-                                        .B = input1->DataPtr(),
-                                        .ldb = static_cast<int>(k),
-                                        .C = grad_other->DataPtr(),
-                                        .ldc = static_cast<int>(n),
-                                        .alpha = 1.0f,
-                                        .beta = 0.0f,
-                                        .batch_count = static_cast<int>(bs),
-                                        .stride_a = bs > 1 ? n * m : 0,
-                                        .stride_b = bs > 1 ? k * m : 0,
-                                        .stride_c = bs > 1 ? n * k : 0,
-                                        .input_dtype = compute_dtype,
-                                        .output_dtype = output_dtype,
-                                    });
+  ViewGemm(device,
+           GemmParams{
+               .trans_a = GemmTranspose::kNoTranspose,
+               .trans_b = GemmTranspose::kTranspose,
+               .m = static_cast<int>(n),
+               .n = static_cast<int>(k),
+               .k = static_cast<int>(m),
+               .A = grad_output_promoted->DataPtr(),
+               .lda = static_cast<int>(n),
+               .B = input1->DataPtr(),
+               .ldb = static_cast<int>(k),
+               .C = grad_other->DataPtr(),
+               .ldc = static_cast<int>(n),
+               .alpha = 1.0f,
+               .beta = 0.0f,
+               .batch_count = static_cast<int>(bs),
+               .stride_a = bs > 1 ? n * m : 0,
+               .stride_b = bs > 1 ? k * m : 0,
+               .stride_c = bs > 1 ? n * k : 0,
+               .input_dtype = compute_dtype,
+               .output_dtype = output_dtype,
+           },
+           *grad_output_promoted, *input1);
 
   return grad_other;
 }

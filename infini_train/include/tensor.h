@@ -2,6 +2,7 @@
 
 #include <stddef.h>
 
+#include <atomic>
 #include <cstdint>
 #include <iostream>
 #include <memory>
@@ -50,6 +51,8 @@ class TensorBuffer {
   size_t Size() const;
 
  private:
+  friend class Tensor;
+  std::atomic<size_t> version_{0};
   Device device_;
   size_t size_ = 0;
   void *data_ = nullptr;
@@ -66,6 +69,11 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
 
   Tensor(const Tensor &tensor, size_t offset, const std::vector<int64_t> &dims);
 
+  // Low-level alias constructor. Strides and relative offset are in elements.
+  // The legacy three-argument constructor above takes a byte offset.
+  Tensor(const Tensor &base, const std::vector<int64_t> &sizes,
+         const std::vector<int64_t> &strides, size_t relative_offset);
+
   void SetData(const Tensor &tensor, size_t offset, bool preserve_data = false);
 
   Tensor(const float *data, const std::vector<int64_t> &dims, DataType dtype,
@@ -81,6 +89,17 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   size_t SizeInBytes() const;
 
   const std::vector<int64_t> &Dims() const;
+  const std::vector<int64_t> &Strides() const;
+  size_t StorageOffset() const;
+  size_t StorageSizeInBytes() const;
+  bool SharesStorage(const Tensor &other) const;
+  bool HasSharedStorage() const;
+  size_t StorageVersion() const;
+  // Call after external in-place kernels that write through DataPtr().
+  void MarkModified();
+  bool HasInternalOverlap() const;
+  // Relative to DataPtr(), which already incorporates StorageOffset().
+  size_t LogicalOffset(size_t flat_index) const;
   size_t NumElements() const;
   DataType Dtype() const;
 
@@ -140,6 +159,13 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   std::shared_ptr<Tensor> Max(int64_t dim, bool keep_dim = false);
 
   std::vector<std::shared_ptr<Tensor>> Split(int split_size, int dim = 0);
+  std::vector<std::shared_ptr<Tensor>> Split(
+      const std::vector<int64_t> &sections, int dim = 0);
+  std::vector<std::shared_ptr<Tensor>> Chunk(int chunks, int dim = 0);
+  std::shared_ptr<Tensor> Narrow(int64_t dim, int64_t start, int64_t length);
+  std::shared_ptr<Tensor> Permute(const std::vector<int64_t> &order);
+  std::shared_ptr<Tensor> Expand(const std::vector<int64_t> &sizes);
+  std::shared_ptr<Tensor> Reshape(const std::vector<int64_t> &dims);
   std::shared_ptr<Tensor> Gather(int dim, const std::shared_ptr<Tensor> &index);
 
   std::shared_ptr<Tensor> Transpose(int dim0, int dim1);
@@ -153,10 +179,6 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
 
   std::shared_ptr<Tensor> View(const std::vector<int64_t> &dims);
   std::shared_ptr<Tensor> Contiguous();
-  // FIXME: Currently returns true unconditionally. Requires stride tracking in
-  // the Tensor class before this can be implemented correctly. The guard in
-  // elementwise.cu ensures non-contiguous tensors fall back to the broadcast
-  // path until this is resolved.
   bool IsContiguous() const;
   std::shared_ptr<Tensor> Flatten(int64_t start = 0, int64_t end = -1);
   std::shared_ptr<Tensor> Squeeze(int64_t dim);
@@ -246,6 +268,7 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   std::shared_ptr<TensorBuffer> buffer_;
   size_t offset_ = 0;
   std::vector<int64_t> dims_;
+  std::vector<int64_t> strides_;
   size_t num_elements_ = 0;
   DataType dtype_;
 

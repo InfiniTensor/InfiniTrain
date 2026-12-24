@@ -62,6 +62,8 @@ class FunctionCtx {
     std::shared_ptr<Tensor> tensor;
     std::shared_ptr<void> hook_state;
     SavedTensorUnpackHook unpack;
+    size_t version = 0;
+    const void *origin = nullptr;
   };
 
   friend class Function;
@@ -95,7 +97,18 @@ class Function : public std::enable_shared_from_this<Function> {
   static constexpr char kUndefinedType[] = "Undefined";
 
   Function();
-  explicit Function(const std::string &type);
+  // Dense is the safe default for legacy kernels. Views never prepare a copy.
+  enum class InputLayout {
+    kDense,
+    kView,
+    kStrided,
+    kStridedBoth,
+    kMatmul,
+    kLinear,
+    kLayerNorm
+  };
+  explicit Function(const std::string &type,
+                    InputLayout layout = InputLayout::kDense);
 
   virtual ~Function();
 
@@ -111,7 +124,9 @@ class Function : public std::enable_shared_from_this<Function> {
       const std::vector<std::shared_ptr<Tensor>> &input_tensors);
   virtual void BackwardPartial(std::shared_ptr<Tensor> grad_output, int idx);
 
-  void IncreaseDependenciesNumber();
+  // Count only consumers reachable from the selected loss. Unused views do
+  // not send gradients and must not keep an accumulator waiting forever.
+  void PrepareBackward();
 
   std::shared_ptr<infini_train::HookHandle> RegisterForwardPreHook(
       FunctionPreHook hook);
@@ -134,6 +149,7 @@ class Function : public std::enable_shared_from_this<Function> {
   int grad_outputs_reached_ = 0;
   std::vector<std::shared_ptr<Tensor>> grad_outputs_;
   const std::string type_ = kUndefinedType;
+  const InputLayout input_layout_ = InputLayout::kDense;
   std::vector<FunctionPreHook> forward_pre_hooks_;
   std::vector<FunctionPostHook> forward_post_hooks_;
   std::vector<FunctionPreHook> backward_pre_hooks_;
