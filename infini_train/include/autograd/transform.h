@@ -173,8 +173,12 @@ class Stack : public Function {
   std::vector<std::shared_ptr<Tensor>> Backward(
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
+  bool AcceptsNonContiguousGradOutputs(
+      Device::DeviceType device_type) const override;
+
  private:
   int64_t dim_ = 0;
+  size_t num_inputs_ = 0;
   std::vector<int64_t> input_dims_;
 };
 

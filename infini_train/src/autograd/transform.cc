@@ -375,16 +375,82 @@ void Stack::SetupContext(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors,
     const std::vector<std::shared_ptr<Tensor>> &) {
   const auto &input = input_tensors[0];
+  num_inputs_ = input_tensors.size();
   input_dims_ = input->Dims();
 }
 
 std::vector<std::shared_ptr<Tensor>> Stack::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
+  CHECK_EQ(grad_outputs.size(), 1);
   const auto &grad_output = grad_outputs[0];
+  const auto &grad_dims = grad_output->Dims();
+  const int64_t grad_ndim = static_cast<int64_t>(grad_dims.size());
+  const int64_t actual_dim = dim_ < 0 ? dim_ + grad_ndim : dim_;
+  CHECK_GE(actual_dim, 0) << "Stack::Backward dim out of range: " << dim_;
+  CHECK_LT(actual_dim, grad_ndim)
+      << "Stack::Backward dim out of range: " << dim_;
 
-  auto device = grad_output->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::vector<std::shared_ptr<Tensor>>>(
-      {device, "StackBackward"}, input_dims_, dim_, grad_output)};
+  const int64_t num_inputs = grad_dims[static_cast<size_t>(actual_dim)];
+  if (num_inputs_ > 0) {
+    CHECK_EQ(static_cast<size_t>(num_inputs), num_inputs_);
+  }
+
+  const auto device = grad_output->GetDevice().type();
+  const auto &needs_grad = ctx_.needs_input_grad();
+
+  if (core::CanUseZeroCopyView(device) &&
+      core::BackendSupportsStridedOp(device, core::StridedOp::kStackBackward)) {
+    const auto &grad_strides = grad_output->Strides();
+    const int64_t stack_stride = grad_strides[static_cast<size_t>(actual_dim)];
+    const int64_t base_offset = grad_output->StorageOffset();
+
+    std::vector<int64_t> new_strides;
+    new_strides.reserve(grad_strides.size() - 1);
+    for (int64_t d = 0; d < grad_ndim; ++d) {
+      if (d != actual_dim) {
+        new_strides.push_back(grad_strides[static_cast<size_t>(d)]);
+      }
+    }
+
+    const bool is_empty = (grad_output->NumElements() == 0);
+    std::vector<std::shared_ptr<Tensor>> grads;
+    grads.reserve(static_cast<size_t>(num_inputs));
+    for (int64_t i = 0; i < num_inputs; ++i) {
+      if (!needs_grad.empty() && !needs_grad[static_cast<size_t>(i)]) {
+        grads.push_back(nullptr);
+        continue;
+      }
+      const int64_t elem_offset =
+          is_empty ? base_offset : (base_offset + i * stack_stride);
+      grads.push_back(Tensor::MakeStridedView(grad_output, input_dims_,
+                                              new_strides, elem_offset));
+    }
+    return grads;
+  }
+
+  if (grad_output->NumElements() == 0) {
+    std::vector<std::shared_ptr<Tensor>> grads;
+    grads.reserve(static_cast<size_t>(num_inputs));
+    for (int64_t i = 0; i < num_inputs; ++i) {
+      if (!needs_grad.empty() && !needs_grad[static_cast<size_t>(i)]) {
+        grads.push_back(nullptr);
+      } else {
+        grads.push_back(std::make_shared<Tensor>(
+            input_dims_, grad_output->Dtype(), grad_output->GetDevice()));
+      }
+    }
+    return grads;
+  }
+
+  return Dispatcher::Instance().Call<std::vector<std::shared_ptr<Tensor>>>(
+      {device, "StackBackward"}, input_dims_, dim_, grad_output);
+}
+
+bool Stack::AcceptsNonContiguousGradOutputs(
+    Device::DeviceType device_type) const {
+  return core::CanUseZeroCopyView(device_type) &&
+         core::BackendSupportsStridedOp(device_type,
+                                        core::StridedOp::kStackBackward);
 }
 
 std::vector<std::shared_ptr<Tensor>> Concat::Forward(

@@ -66,6 +66,9 @@ std::shared_ptr<Tensor> StackForward(
                            ->cuda_stream();
 
   int64_t total = N * num_inputs * D;
+  if (total == 0) {
+    return output;
+  }
   int threads_per_block = 256;
   int num_blocks = (total + threads_per_block - 1) / threads_per_block;
 
@@ -145,6 +148,9 @@ std::vector<std::shared_ptr<Tensor>> StackBackward(
                            ->cuda_stream();
 
   int64_t total = N * num_inputs * D;
+  if (total == 0) {
+    return grads;
+  }
   int threads_per_block = 256;
   int num_blocks = (total + threads_per_block - 1) / threads_per_block;
 
