@@ -1209,9 +1209,114 @@ std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> BinaryBackward(
 
   return {grad_a, grad_b};
 }
+constexpr int kMulGradColumns = 32;
+constexpr int kMulGradRowLanes = 8;
+constexpr int kMulGradRows = 64;
+
+// A warp reads adjacent columns. Row lanes accumulate a tile of dWeight
+// contributions into FP32 and write a single partial sum per column.
+template <typename T>
+__global__ void LastDimMulBackwardTile(T *grad_a, float *partials,
+                                       const T *grad_output, const T *a,
+                                       const T *b, int64_t rows, int64_t cols,
+                                       int64_t a_stride, int64_t grad_stride) {
+  __shared__ float sums[kMulGradRowLanes][kMulGradColumns];
+  const int64_t col = int64_t(blockIdx.x) * kMulGradColumns + threadIdx.x;
+  const int64_t row_start = int64_t(blockIdx.y) * kMulGradRows;
+  float sum = 0.0f;
+  if (col < cols) {
+    const auto weight = grad_a ? b[col] : T{};
+    for (int64_t i = threadIdx.y; i < kMulGradRows && row_start + i < rows;
+         i += kMulGradRowLanes) {
+      const auto row = row_start + i;
+      const auto dy = grad_output[row * grad_stride + col];
+      if (grad_a) grad_a[row * cols + col] = Mul(dy, weight);
+      if (partials) sum += Cast<float>(Mul(dy, a[row * a_stride + col]));
+    }
+  }
+  if (!partials) return;
+  sums[threadIdx.y][threadIdx.x] = sum;
+  __syncthreads();
+  if (threadIdx.y == 0 && col < cols) {
+    for (int lane = 1; lane < kMulGradRowLanes; ++lane) {
+      sum += sums[lane][threadIdx.x];
+    }
+    partials[blockIdx.y * cols + col] = sum;
+  }
+}
+
+template <typename T>
+__global__ void LastDimMulBackwardReduce(T *grad_b, const float *partials,
+                                         int64_t tiles, int64_t cols) {
+  const int64_t col = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (col >= cols) return;
+  float sum = 0.0f;
+  for (int64_t tile = 0; tile < tiles; ++tile) {
+    sum += partials[tile * cols + col];
+  }
+  grad_b[col] = Cast<T>(sum);
+}
+
+std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> LastDimMulBackward(
+    const Tensor &dy, const Tensor &a, const Tensor &b, bool need_a,
+    bool need_b, int64_t a_stride, int64_t grad_stride, int64_t rows,
+    int64_t cols) {
+  auto device = dy.GetDevice();
+  auto dtype = dy.Dtype();
+  auto da =
+      need_a ? std::make_shared<Tensor>(a.Dims(), dtype, device) : nullptr;
+  auto db =
+      need_b ? std::make_shared<Tensor>(b.Dims(), dtype, device) : nullptr;
+  const int64_t tiles = CEIL_DIV(rows, kMulGradRows);
+  auto partial =
+      db ? std::make_shared<Tensor>(std::vector<int64_t>{tiles, cols},
+                                    DataType::kFLOAT32, device)
+         : nullptr;
+  const auto stream =
+      static_cast<core::cuda::CudaStream *>(
+          core::GetDeviceGuardImpl(device.type())->GetStream(device))
+          ->cuda_stream();
+  const dim3 grid(CEIL_DIV(cols, kMulGradColumns), tiles);
+  const dim3 block(kMulGradColumns, kMulGradRowLanes);
+  core::cuda::DispatchCudaFunc<DataType::kFLOAT32, DataType::kBFLOAT16>(
+      dtype,
+      [&]<typename T>() {
+        auto *partial_data =
+            partial ? static_cast<float *>(partial->DataPtr()) : nullptr;
+        LastDimMulBackwardTile<<<grid, block, 0, stream>>>(
+            da ? static_cast<T *>(da->DataPtr()) : nullptr, partial_data,
+            static_cast<const T *>(dy.DataPtr()),
+            static_cast<const T *>(a.DataPtr()),
+            static_cast<const T *>(b.DataPtr()), rows, cols, a_stride,
+            grad_stride);
+        if (db) {
+          LastDimMulBackwardReduce<<<CEIL_DIV(cols, 128), 128, 0, stream>>>(
+              static_cast<T *>(db->DataPtr()), partial_data, tiles, cols);
+        }
+      },
+      "CUDA last-dimension Mul backward");
+  return {da, db};
+}
+
 std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> MulBackwardImpl(
     const std::shared_ptr<Tensor> &dy, const std::shared_ptr<Tensor> &a,
     const std::shared_ptr<Tensor> &b, bool need_a, bool need_b) {
+  const auto dtype = dy->Dtype();
+  if ((dtype == DataType::kFLOAT32 || dtype == DataType::kBFLOAT16) &&
+      dtype == a->Dtype() && dtype == b->Dtype() && a->Dims().size() >= 2 &&
+      b->Dims().size() == 1 && b->IsContiguous() &&
+      b->Dims().front() == a->Dims().back() && b->Dims().front() >= 32 &&
+      dy->Dims() == a->Dims() && (need_a || need_b)) {
+    const auto cols = b->Dims().front();
+    const int64_t rows = a->NumElements() / cols;
+    const auto a_stride = a->MatrixRowStride();
+    const auto grad_stride = dy->MatrixRowStride();
+    if (a_stride > 0 && grad_stride > 0 && rows >= 2 &&
+        CEIL_DIV(rows, kMulGradRows) <= 65535) {
+      return LastDimMulBackward(*dy, *a, *b, need_a, need_b, a_stride,
+                                grad_stride, rows, cols);
+    }
+  }
   return BinaryBackward(
       dy, a, b, a->Dims(), b->Dims(), [] __device__(auto, auto y) { return y; },
       [] __device__(auto x, auto) { return x; }, need_a, need_b);
@@ -1548,9 +1653,72 @@ std::shared_ptr<Tensor> AddForward(const std::shared_ptr<Tensor> &a,
            , INFINI_ALL_FLOATING_TYPES)
 }
 
+// If b is the contiguous suffix of a, each output column owns its entire
+// gradient. Use a fixed FP32 reduction order and copy dA in the same pass.
+// Preserve input order for each column. Issue multiple independent reads
+// before consuming a tile so the FP32 addition chain need not wait on each
+// global load. A narrow block distributes long columns across more SMs.
+template <int Rows>
+__global__ void AddSuffixGrad(const float *dy, float *da, float *db, int rows,
+                              int cols) {
+  const int col = blockIdx.x * blockDim.x + threadIdx.x;
+  if (col >= cols) return;
+  float sum = 0.f;
+  int r = 0;
+  for (; r + Rows <= rows; r += Rows) {
+    float x[Rows];
+#pragma unroll
+    for (int j = 0; j < Rows; ++j)
+      x[j] = dy[static_cast<size_t>(r + j) * cols + col];
+#pragma unroll
+    for (int j = 0; j < Rows; ++j) {
+      da[static_cast<size_t>(r + j) * cols + col] = x[j];
+      sum = __fadd_rn(sum, x[j]);
+    }
+  }
+  for (; r < rows; ++r) {
+    const auto i = static_cast<size_t>(r) * cols + col;
+    const float x = dy[i];
+    da[i] = x;
+    sum = __fadd_rn(sum, x);
+  }
+  db[col] = sum;
+}
+
 std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> AddBackward(
     const std::shared_ptr<Tensor> &grad_output,
     const std::vector<int64_t> &a_dims, const std::vector<int64_t> &b_dims) {
+  const bool bias =
+      b_dims.size() == 1 && a_dims.size() > 1 && b_dims[0] == a_dims.back();
+  const bool position = a_dims.size() == 3 && b_dims.size() == 2 &&
+                        a_dims[1] == b_dims[0] && a_dims[2] == b_dims[1];
+  if ((bias || position) && grad_output->Dims() == a_dims &&
+      grad_output->IsContiguous() && grad_output->NumElements() > 0 &&
+      grad_output->Dtype() == DataType::kFLOAT32) {
+    const auto cols = bias ? b_dims[0] : b_dims[0] * b_dims[1];
+    const auto rows = grad_output->NumElements() / cols;
+    if (cols <= (1 << 26) && rows <= 8192 && (cols >= 256 || rows <= 128)) {
+      auto device = grad_output->GetDevice();
+      auto da = std::make_shared<Tensor>(a_dims, DataType::kFLOAT32, device);
+      auto db = std::make_shared<Tensor>(b_dims, DataType::kFLOAT32, device);
+      auto stream =
+          static_cast<core::cuda::CudaStream *>(
+              core::GetDeviceGuardImpl(device.type())->GetStream(device))
+              ->cuda_stream();
+      const auto *dy = static_cast<const float *>(grad_output->DataPtr());
+      auto *x = static_cast<float *>(da->DataPtr());
+      auto *y = static_cast<float *>(db->DataPtr());
+      if (rows <= 128 && cols >= 4096) {
+        AddSuffixGrad<8>
+            <<<CEIL_DIV(cols, 256), 256, 0, stream>>>(dy, x, y, rows, cols);
+      } else {
+        AddSuffixGrad<32>
+            <<<CEIL_DIV(cols, 32), 32, 0, stream>>>(dy, x, y, rows, cols);
+      }
+      CUDA_CHECK(cudaGetLastError());
+      return {da, db};
+    }
+  }
   auto fn = [] __device__(auto x, auto y) { return decltype(x){1}; };
   return BinaryBackward(grad_output, nullptr, nullptr, a_dims, b_dims, fn, fn);
 }
