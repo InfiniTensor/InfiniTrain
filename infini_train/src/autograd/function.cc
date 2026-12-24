@@ -128,6 +128,11 @@ std::vector<std::shared_ptr<Tensor>> FunctionCtx::GetSavedTensors() const {
   std::vector<std::shared_ptr<Tensor>> saved_tensors;
   saved_tensors.reserve(saved_tensor_entries_.size());
   for (const auto &entry : saved_tensor_entries_) {
+    if (entry.mutation_counter) {
+      CHECK_EQ(entry.mutation_counter->load(std::memory_order_relaxed),
+               entry.saved_version)
+          << "Tensor saved for backward was modified in place";
+    }
     if (entry.tensor) {
       saved_tensors.push_back(entry.tensor);
     } else if (entry.unpack) {
@@ -184,6 +189,9 @@ void FunctionCtx::SaveVariables(
       continue;
     }
 
+    entry.mutation_counter = tensor->MutationCounter();
+    entry.saved_version =
+        entry.mutation_counter->load(std::memory_order_relaxed);
     bool is_output = false;
     for (const auto &output : outputs) {
       if (tensor.get() == output.get()) {
@@ -422,6 +430,39 @@ std::vector<std::shared_ptr<Tensor>> Function::Apply(
   return output_tensors;
 }
 
+namespace {
+using BackwardEdges = std::unordered_map<const Function *, int>;
+thread_local const BackwardEdges *active_backward_edges = nullptr;
+
+class ScopedBackwardEdges {
+ public:
+  explicit ScopedBackwardEdges(const BackwardEdges *edges)
+      : previous_(std::exchange(active_backward_edges, edges)) {}
+  ~ScopedBackwardEdges() { active_backward_edges = previous_; }
+
+ private:
+  const BackwardEdges *previous_;
+};
+}  // namespace
+
+void Function::BackwardFromRoot(const std::shared_ptr<Tensor> &gradient,
+                                int output) {
+  // Count edges reachable from this loss. An unused split branch may still
+  // have forward consumers that never receive a gradient.
+  BackwardEdges edges{{this, 1}};
+  std::vector<const Function *> nodes{this};
+  for (size_t i = 0; i < nodes.size(); ++i) {
+    for (const auto &[parent, parent_output] : nodes[i]->next_functions_) {
+      if (!parent) continue;
+      auto [entry, inserted] = edges.try_emplace(parent.get(), 0);
+      ++entry->second;
+      if (inserted) nodes.push_back(parent.get());
+    }
+  }
+  ScopedBackwardEdges scope(&edges);
+  BackwardPartial(gradient, output);
+}
+
 void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
                                int grad_output_idx) {
   auto device = grad_output->GetDevice();
@@ -456,14 +497,35 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
     grad_outputs_[grad_output_idx] = std::move(grad_output);
     ++grad_outputs_reached_;
   } else {
+    NoGradGuard no_grad;
+    if (!grad_output->IsContiguous()) grad_output = grad_output->Contiguous();
+    auto &buffer = grad_outputs_.at(grad_output_idx);
+    if (buffer->Dtype() != grad_output->Dtype()) {
+      const auto dtype =
+          PromoteDataTypes(buffer->Dtype(), grad_output->Dtype());
+      if (buffer->Dtype() != dtype)
+        buffer = std::make_shared<Tensor>(buffer->ToData(dtype));
+      if (grad_output->Dtype() != dtype)
+        grad_output = std::make_shared<Tensor>(grad_output->ToData(dtype));
+    }
+    if (!buffer->IsContiguous() || !buffer->OwnsStorage() ||
+        buffer.use_count() != 1) {
+      auto writable =
+          std::make_shared<Tensor>(buffer->Dims(), buffer->Dtype(), device);
+      writable->CopyFrom(buffer);
+      buffer = std::move(writable);
+    }
+    buffer->MarkModified();
     auto kernel =
         Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
     kernel.Call<void>(grad_output, 1.0f, grad_outputs_.at(grad_output_idx));
   }
   ++dependencies_reached_;
-  if (grad_outputs_reached_ == grad_outputs_.size() &&
-      (dependencies_reached_ == dependencies_number_ ||
-       dependencies_number_ == 0)) {
+  const int expected = active_backward_edges ? active_backward_edges->at(this)
+                                             : dependencies_number_;
+  const bool all_outputs_ready = grad_outputs_reached_ == grad_outputs_.size();
+  if (all_outputs_ready &&
+      (dependencies_reached_ == expected || expected == 0)) {
     // Call backward pre-hooks
     for (const auto &hook : backward_pre_hooks_) {
       if (hook) {

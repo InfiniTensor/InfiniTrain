@@ -312,9 +312,81 @@ Tensor::EigenVector() {
       reinterpret_cast<float *>(DataPtr()), 1, dims_[0]);
 }
 
-Tensor Tensor::To(Device device) { return ToData(device, true); }
+namespace {
+class TensorConversion : public autograd::Function {
+ public:
+  TensorConversion(DataType dtype, Device device)
+      : Function("ToCopyFunction"), dtype_(dtype), device_(device) {}
 
-Tensor Tensor::To(DataType dtype) { return ToData(dtype, true); }
+  bool SupportsStridedInput(const Tensor &) const override { return true; }
+  bool SupportsStridedGradOutput(const Tensor &) const override { return true; }
+
+  std::vector<std::shared_ptr<Tensor>> Forward(
+      const std::vector<std::shared_ptr<Tensor>> &inputs) override {
+    const auto &source = inputs.at(0);
+    source_dtype_ = source->Dtype();
+    source_device_ = source->GetDevice();
+    auto output = std::make_shared<Tensor>(
+        source_device_ == device_
+            ? source->ToData(dtype_, dtype_ == source_dtype_)
+            : source->ToData(device_));
+    if (source_dtype_ != dtype_ || source_device_ != device_)
+      output->set_grad(nullptr);
+    return {output};
+  }
+
+  std::vector<std::shared_ptr<Tensor>> Backward(
+      const std::vector<std::shared_ptr<Tensor>> &grads) override {
+    const auto &grad = grads.at(0);
+    if (source_device_ != device_)
+      return {std::make_shared<Tensor>(grad->ToData(source_device_))};
+    return {std::make_shared<Tensor>(grad->ToData(source_dtype_))};
+  }
+
+ private:
+  DataType dtype_, source_dtype_;
+  Device device_, source_device_;
+};
+}  // namespace
+
+Tensor Tensor::To(Device device) {
+  if (device == GetDevice() && !is_leaf_) return *this;
+  if (requires_grad_ && IsFloatingPointDType(dtype_) &&
+      (autograd::GradMode::IsEnabled() ||
+       autograd::GradMode::PropagateRequiresGrad())) {
+    auto self = weak_from_this().lock();
+    if (!self && !is_leaf_) self = std::make_shared<Tensor>(*this);
+    CHECK(self) << "Differentiable leaf tensors require shared ownership";
+    return *std::make_shared<TensorConversion>(dtype_, device)
+                ->Apply({self})[0];
+  }
+  auto output = ToData(device, device == GetDevice());
+  if (GetDevice() != device) {
+    output.set_requires_grad(false);
+    output.set_grad(nullptr);
+  }
+  return output;
+}
+
+Tensor Tensor::To(DataType dtype) {
+  if (dtype == dtype_ && !is_leaf_) return *this;
+  if (requires_grad_ && IsFloatingPointDType(dtype_) &&
+      IsFloatingPointDType(dtype) &&
+      (autograd::GradMode::IsEnabled() ||
+       autograd::GradMode::PropagateRequiresGrad())) {
+    auto self = weak_from_this().lock();
+    if (!self && !is_leaf_) self = std::make_shared<Tensor>(*this);
+    CHECK(self) << "Differentiable leaf tensors require shared ownership";
+    return *std::make_shared<TensorConversion>(dtype, GetDevice())
+                ->Apply({self})[0];
+  }
+  auto output = ToData(dtype, dtype == dtype_);
+  if (dtype != dtype_) {
+    output.set_requires_grad(false);
+    output.set_grad(nullptr);
+  }
+  return output;
+}
 
 Tensor Tensor::ToData(Device device, bool copy_grad) {
   const auto buffer_device = buffer_->GetDevice();
@@ -960,7 +1032,7 @@ void Tensor::Backward(std::shared_ptr<Tensor> gradient, bool retain_graph,
         CHECK_EQ(dims_[idx], gradient->Dims()[idx]);
       }
     }
-    grad_fn_->BackwardPartial(gradient, output_idx_);
+    grad_fn_->BackwardFromRoot(gradient, output_idx_);
   }
 }
 

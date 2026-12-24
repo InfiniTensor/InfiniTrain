@@ -1,12 +1,16 @@
 #include <stdint.h>
 
+#include <atomic>
+#include <initializer_list>
 #include <memory>
 #include <vector>
 
 #include "gtest/gtest.h"
 
+#include "infini_train/include/autograd/function.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
+#include "infini_train/include/optimizer.h"
 #include "infini_train/include/tensor.h"
 
 #include "tests/common/test_utils.h"
@@ -48,6 +52,34 @@ TEST_P(TensorOpTest, Detach) {
   EXPECT_TRUE(data->is_leaf());
   EXPECT_EQ(data->grad_fn(), nullptr);
   EXPECT_EQ(data->output_idx(), 0);
+}
+
+TEST_P(TensorOpTest, SavedAliasDetectsMutation) {
+  auto x = std::make_shared<Tensor>(std::vector<int64_t>{1}, DataType::kFLOAT32,
+                                    GetDevice(), true);
+  x->Fill(2.f);
+  auto squared = x->Pow(2.f)->Sum(0);
+  x->Detach()->Fill(3.f);
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  EXPECT_DEATH(squared->Backward(), "modified in place");
+}
+
+TEST_P(TensorOpTest, ExplicitFloatingCastBackpropagatesToSource) {
+  auto x = std::make_shared<Tensor>(std::vector<int64_t>{2}, DataType::kFLOAT32,
+                                    GetDevice(), true);
+  x->Fill(3.f);
+  auto z = std::make_shared<Tensor>(x->Mul(2.f)->To(DataType::kBFLOAT16));
+  ASSERT_NE(z->grad_fn(), nullptr);
+  EXPECT_FALSE(z->is_leaf());
+  auto one = std::make_shared<Tensor>(z->Dims(), z->Dtype(), GetDevice());
+  one->Fill(1.f);
+  z->Backward(one);
+  ASSERT_NE(x->grad(), nullptr);
+  EXPECT_EQ(x->grad()->Dtype(), DataType::kFLOAT32);
+  test::ExpectTensorFloatEqual(x->grad(), 2.f);
+  optimizers::Adam adam(std::vector<std::shared_ptr<Tensor>>{x}, 0.01f);
+  adam.Step();
+  test::ExpectTensorNear(x, 2.99f, 2e-6f);
 }
 
 TEST_P(TensorOpTest, ContiguousPreservesIdentityOrCopiesLogicalRows) {

@@ -1,8 +1,6 @@
 #include "infini_train/include/autograd/accumulate.h"
 
 #include <ostream>
-#include <string>
-#include <unordered_map>
 
 #include "glog/logging.h"
 
@@ -34,14 +32,10 @@ std::vector<std::shared_ptr<Tensor>> AccumulateGrad::Backward(
 
   if (grad_output) {
     if (grad_output->Dtype() != tensor_->Dtype()) {
-      LOG(WARNING) << "AccumulateGrad: grad dtype ("
-                   << kDataTypeToDesc.at(grad_output->Dtype())
-                   << ") does not match parameter dtype ("
-                   << kDataTypeToDesc.at(tensor_->Dtype())
-                   << "). This indicates a dtype mismatch in the autograd "
-                      "graph (e.g. autocast "
-                      "running before autograd). The grad is not cast and will "
-                      "be used as-is.";
+      CHECK(IsFloatingPointDType(grad_output->Dtype()) &&
+            IsFloatingPointDType(tensor_->Dtype()));
+      grad_output =
+          std::make_shared<Tensor>(grad_output->ToData(tensor_->Dtype()));
     }
 
     const bool overwrite = tensor_->ConsumeGradOverwriteFlag();
@@ -66,13 +60,22 @@ std::vector<std::shared_ptr<Tensor>> AccumulateGrad::Backward(
       } else {
         auto kernel =
             Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
-        kernel.Call<void>(grad_output, learning_rate_, grad);
+        auto writable = grad->Contiguous();
+        writable->MarkModified();
+        kernel.Call<void>(grad_output, learning_rate_, writable);
+        if (writable.get() != grad.get()) grad->CopyFrom(writable);
       }
     } else {
-      // FIXME(zbl): check whether need to do copying instead of slicing
-      auto new_grad =
-          std::make_shared<Tensor>(*grad_output.get(), 0, grad_output->Dims());
-      tensor_->set_grad(new_grad);
+      // Keep separate storage if a view or another edge still owns this
+      // gradient.
+      if (!grad_output->OwnsStorage() || grad_output.use_count() > 2) {
+        auto owned = std::make_shared<Tensor>(grad_output->Dims(),
+                                              grad_output->Dtype(), device);
+        owned->CopyFrom(grad_output);
+        tensor_->set_grad(owned);
+      } else {
+        tensor_->set_grad(grad_output->Detach());
+      }
     }
     auto post_hook = tensor_->post_accumulate_grad_hook();
     if (post_hook != nullptr) {

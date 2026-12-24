@@ -95,7 +95,11 @@ void SGD::Step() {
     core::DeviceGuard guard(device);
     auto kernel =
         Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
-    kernel.Call<void>(param->grad(), -learning_rate_, param);
+    auto target = param->Contiguous();
+    auto grad = param->grad()->Contiguous();
+    target->MarkModified();
+    kernel.Call<void>(grad, -learning_rate_, target);
+    if (target.get() != param.get()) param->CopyFrom(target);
   }
 }
 
@@ -162,8 +166,12 @@ void Adam::Step() {
     core::DeviceGuard guard(device);
     auto kernel =
         Dispatcher::Instance().GetKernel({device.type(), "AdamAccumulateGrad"});
-    kernel.Call<void>(grad, param, m, v, learning_rate_, beta1_, beta2_, eps_,
-                      t_);
+    auto target = param->Contiguous();
+    auto dense_grad = grad->Contiguous();
+    target->MarkModified();
+    kernel.Call<void>(dense_grad, target, m, v, learning_rate_, beta1_, beta2_,
+                      eps_, t_);
+    if (target.get() != param.get()) param->CopyFrom(target);
   }
 }
 

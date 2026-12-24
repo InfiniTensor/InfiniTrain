@@ -75,6 +75,8 @@ class FunctionCtx {
 
  private:
   struct SavedTensorEntry {
+    std::shared_ptr<const std::atomic<uint64_t>> mutation_counter;
+    uint64_t saved_version = 0;
     std::shared_ptr<Tensor> tensor;
     std::shared_ptr<void> hook_state;
     SavedTensorUnpackHook unpack;
@@ -128,6 +130,7 @@ class Function : public std::enable_shared_from_this<Function> {
 
   std::vector<std::shared_ptr<Tensor>> Apply(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors);
+  void BackwardFromRoot(const std::shared_ptr<Tensor> &gradient, int output);
   virtual void BackwardPartial(std::shared_ptr<Tensor> grad_output, int idx);
 
   void IncreaseDependenciesNumber();
