@@ -6,17 +6,56 @@
 #include <vector>
 
 #include "infini_train/include/autograd/function.h"
+#include "infini_train/include/core/stride_feedback.h"
 
 namespace infini_train {
 class Tensor;
 }
 
 namespace infini_train::autograd {
-class Neg : public Function {
+
+// Shared base for unary elementwise Functions: opts into native strided inputs
+// and grad_outputs strictly via the per-device capability gate (never
+// unconditionally enabling unverified PrivateUse1 backends).
+class StridedUnaryElementwiseFunction : public Function {
+ public:
+  using Function::Function;
+
+  bool AcceptsNonContiguousInputs(
+      Device::DeviceType device_type) const override {
+    return core::BackendSupportsStridedOp(device_type,
+                                          core::StridedOp::kElementwiseUnary);
+  }
+  bool AcceptsNonContiguousGradOutputs(
+      Device::DeviceType device_type) const override {
+    return core::BackendSupportsStridedOp(device_type,
+                                          core::StridedOp::kElementwiseUnary);
+  }
+};
+
+// Shared base for binary elementwise Functions: opts into native strided
+// inputs and grad_outputs strictly via the per-device capability gate.
+class StridedBinaryElementwiseFunction : public Function {
+ public:
+  using Function::Function;
+
+  bool AcceptsNonContiguousInputs(
+      Device::DeviceType device_type) const override {
+    return core::BackendSupportsStridedOp(device_type,
+                                          core::StridedOp::kElementwiseBinary);
+  }
+  bool AcceptsNonContiguousGradOutputs(
+      Device::DeviceType device_type) const override {
+    return core::BackendSupportsStridedOp(device_type,
+                                          core::StridedOp::kElementwiseBinary);
+  }
+};
+
+class Neg : public StridedUnaryElementwiseFunction {
  public:
   static constexpr char kType[] = "NegFunction";
 
-  Neg() : Function(kType) {}
+  Neg() : StridedUnaryElementwiseFunction(kType) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
@@ -24,11 +63,11 @@ class Neg : public Function {
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 };
 
-class Reciprocal : public Function {
+class Reciprocal : public StridedUnaryElementwiseFunction {
  public:
   static constexpr char kType[] = "ReciprocalFunction";
 
-  Reciprocal() : Function(kType) {}
+  Reciprocal() : StridedUnaryElementwiseFunction(kType) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
@@ -39,11 +78,11 @@ class Reciprocal : public Function {
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 };
 
-class Sin : public Function {
+class Sin : public StridedUnaryElementwiseFunction {
  public:
   static constexpr char kType[] = "SinFunction";
 
-  Sin() : Function(kType) {}
+  Sin() : StridedUnaryElementwiseFunction(kType) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
@@ -54,11 +93,11 @@ class Sin : public Function {
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 };
 
-class Cos : public Function {
+class Cos : public StridedUnaryElementwiseFunction {
  public:
   static constexpr char kType[] = "CosFunction";
 
-  Cos() : Function(kType) {}
+  Cos() : StridedUnaryElementwiseFunction(kType) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
@@ -69,11 +108,11 @@ class Cos : public Function {
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 };
 
-class Tanh : public Function {
+class Tanh : public StridedUnaryElementwiseFunction {
  public:
   static constexpr char kType[] = "TanhFunction";
 
-  Tanh() : Function(kType) {}
+  Tanh() : StridedUnaryElementwiseFunction(kType) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
@@ -84,12 +123,14 @@ class Tanh : public Function {
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 };
 
-class Pow : public Function {
+class Pow : public StridedUnaryElementwiseFunction {
  public:
   static constexpr char kType[] = "PowFunction";
 
   explicit Pow(float exponent, bool scalar_is_base = false)
-      : Function(kType), exponent_(exponent), scalar_is_base_(scalar_is_base) {}
+      : StridedUnaryElementwiseFunction(kType),
+        exponent_(exponent),
+        scalar_is_base_(scalar_is_base) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
@@ -104,11 +145,11 @@ class Pow : public Function {
   const bool scalar_is_base_ = false;
 };
 
-class Rsqrt : public Function {
+class Rsqrt : public StridedUnaryElementwiseFunction {
  public:
   static constexpr char kType[] = "RsqrtFunction";
 
-  explicit Rsqrt() : Function(kType) {}
+  explicit Rsqrt() : StridedUnaryElementwiseFunction(kType) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
@@ -119,11 +160,11 @@ class Rsqrt : public Function {
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 };
 
-class Exp : public Function {
+class Exp : public StridedUnaryElementwiseFunction {
  public:
   static constexpr char kType[] = "ExpFunction";
 
-  explicit Exp() : Function(kType) {}
+  explicit Exp() : StridedUnaryElementwiseFunction(kType) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
@@ -134,11 +175,11 @@ class Exp : public Function {
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 };
 
-class Log : public Function {
+class Log : public StridedUnaryElementwiseFunction {
  public:
   static constexpr char kType[] = "LogFunction";
 
-  explicit Log() : Function(kType) {}
+  explicit Log() : StridedUnaryElementwiseFunction(kType) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
@@ -149,11 +190,11 @@ class Log : public Function {
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 };
 
-class Equals : public Function {
+class Equals : public StridedBinaryElementwiseFunction {
  public:
   static constexpr char kType[] = "EqualsFunction";
 
-  explicit Equals() : Function(kType) {}
+  explicit Equals() : StridedBinaryElementwiseFunction(kType) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
@@ -161,11 +202,12 @@ class Equals : public Function {
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 };
 
-class EqualsScalar : public Function {
+class EqualsScalar : public StridedUnaryElementwiseFunction {
  public:
   static constexpr char kType[] = "EqualsScalarFunction";
 
-  explicit EqualsScalar(float scalar) : Function(kType), scalar_(scalar) {}
+  explicit EqualsScalar(float scalar)
+      : StridedUnaryElementwiseFunction(kType), scalar_(scalar) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
@@ -176,11 +218,11 @@ class EqualsScalar : public Function {
   const float scalar_ = 0.0f;
 };
 
-class Lt : public Function {
+class Lt : public StridedBinaryElementwiseFunction {
  public:
   static constexpr char kType[] = "LtFunction";
 
-  explicit Lt() : Function(kType) {}
+  explicit Lt() : StridedBinaryElementwiseFunction(kType) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
@@ -188,11 +230,12 @@ class Lt : public Function {
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 };
 
-class LtScalar : public Function {
+class LtScalar : public StridedUnaryElementwiseFunction {
  public:
   static constexpr char kType[] = "LtScalarFunction";
 
-  explicit LtScalar(float scalar) : Function(kType), scalar_(scalar) {}
+  explicit LtScalar(float scalar)
+      : StridedUnaryElementwiseFunction(kType), scalar_(scalar) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
@@ -203,11 +246,11 @@ class LtScalar : public Function {
   const float scalar_ = 0.0f;
 };
 
-class Le : public Function {
+class Le : public StridedBinaryElementwiseFunction {
  public:
   static constexpr char kType[] = "LeFunction";
 
-  explicit Le() : Function(kType) {}
+  explicit Le() : StridedBinaryElementwiseFunction(kType) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
@@ -215,11 +258,12 @@ class Le : public Function {
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 };
 
-class LeScalar : public Function {
+class LeScalar : public StridedUnaryElementwiseFunction {
  public:
   static constexpr char kType[] = "LeScalarFunction";
 
-  explicit LeScalar(float scalar) : Function(kType), scalar_(scalar) {}
+  explicit LeScalar(float scalar)
+      : StridedUnaryElementwiseFunction(kType), scalar_(scalar) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
@@ -230,11 +274,11 @@ class LeScalar : public Function {
   const float scalar_ = 0.0f;
 };
 
-class Gt : public Function {
+class Gt : public StridedBinaryElementwiseFunction {
  public:
   static constexpr char kType[] = "GtFunction";
 
-  explicit Gt() : Function(kType) {}
+  explicit Gt() : StridedBinaryElementwiseFunction(kType) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
@@ -242,11 +286,12 @@ class Gt : public Function {
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 };
 
-class GtScalar : public Function {
+class GtScalar : public StridedUnaryElementwiseFunction {
  public:
   static constexpr char kType[] = "GtScalarFunction";
 
-  explicit GtScalar(float scalar) : Function(kType), scalar_(scalar) {}
+  explicit GtScalar(float scalar)
+      : StridedUnaryElementwiseFunction(kType), scalar_(scalar) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
@@ -257,11 +302,11 @@ class GtScalar : public Function {
   const float scalar_ = 0.0f;
 };
 
-class Ge : public Function {
+class Ge : public StridedBinaryElementwiseFunction {
  public:
   static constexpr char kType[] = "GeFunction";
 
-  explicit Ge() : Function(kType) {}
+  explicit Ge() : StridedBinaryElementwiseFunction(kType) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
@@ -269,11 +314,12 @@ class Ge : public Function {
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 };
 
-class GeScalar : public Function {
+class GeScalar : public StridedUnaryElementwiseFunction {
  public:
   static constexpr char kType[] = "GeScalarFunction";
 
-  explicit GeScalar(float scalar) : Function(kType), scalar_(scalar) {}
+  explicit GeScalar(float scalar)
+      : StridedUnaryElementwiseFunction(kType), scalar_(scalar) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
@@ -284,11 +330,11 @@ class GeScalar : public Function {
   const float scalar_ = 0.0f;
 };
 
-class And : public Function {
+class And : public StridedBinaryElementwiseFunction {
  public:
   static constexpr char kType[] = "AndFunction";
 
-  explicit And() : Function(kType) {}
+  explicit And() : StridedBinaryElementwiseFunction(kType) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
@@ -296,11 +342,11 @@ class And : public Function {
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 };
 
-class Or : public Function {
+class Or : public StridedBinaryElementwiseFunction {
  public:
   static constexpr char kType[] = "OrFunction";
 
-  explicit Or() : Function(kType) {}
+  explicit Or() : StridedBinaryElementwiseFunction(kType) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
@@ -308,11 +354,11 @@ class Or : public Function {
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 };
 
-class Add : public Function {
+class Add : public StridedBinaryElementwiseFunction {
  public:
   static constexpr char kType[] = "AddFunction";
 
-  explicit Add() : Function(kType) {}
+  explicit Add() : StridedBinaryElementwiseFunction(kType) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
@@ -327,11 +373,12 @@ class Add : public Function {
   std::vector<int64_t> b_dims_;
 };
 
-class AddScalar : public Function {
+class AddScalar : public StridedUnaryElementwiseFunction {
  public:
   static constexpr char kType[] = "AddScalarFunction";
 
-  explicit AddScalar(float scalar) : Function(kType), scalar_(scalar) {}
+  explicit AddScalar(float scalar)
+      : StridedUnaryElementwiseFunction(kType), scalar_(scalar) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
@@ -342,11 +389,11 @@ class AddScalar : public Function {
   const float scalar_ = 0.0f;
 };
 
-class Sub : public Function {
+class Sub : public StridedBinaryElementwiseFunction {
  public:
   static constexpr char kType[] = "SubFunction";
 
-  explicit Sub() : Function(kType) {}
+  explicit Sub() : StridedBinaryElementwiseFunction(kType) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
@@ -361,11 +408,11 @@ class Sub : public Function {
   std::vector<int64_t> b_dims_;
 };
 
-class Mul : public Function {
+class Mul : public StridedBinaryElementwiseFunction {
  public:
   static constexpr char kType[] = "MulFunction";
 
-  explicit Mul() : Function(kType) {}
+  explicit Mul() : StridedBinaryElementwiseFunction(kType) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
@@ -376,11 +423,12 @@ class Mul : public Function {
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 };
 
-class MulScalar : public Function {
+class MulScalar : public StridedUnaryElementwiseFunction {
  public:
   static constexpr char kType[] = "MulScalarFunction";
 
-  explicit MulScalar(float scalar) : Function(kType), scalar_(scalar) {}
+  explicit MulScalar(float scalar)
+      : StridedUnaryElementwiseFunction(kType), scalar_(scalar) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
@@ -391,11 +439,11 @@ class MulScalar : public Function {
   const float scalar_ = 0.0f;
 };
 
-class Div : public Function {
+class Div : public StridedBinaryElementwiseFunction {
  public:
   static constexpr char kType[] = "DivFunction";
 
-  explicit Div() : Function(kType) {}
+  explicit Div() : StridedBinaryElementwiseFunction(kType) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;

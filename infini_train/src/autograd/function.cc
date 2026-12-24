@@ -225,6 +225,12 @@ std::vector<std::shared_ptr<Tensor>> Function::Apply(
                                    "autograd_forward_input_non_contiguous");
       }
     }
+  } else if (core::StrideFeedback::Instance().IsEnabled()) {
+    for (const auto &t : compute_inputs) {
+      if (t && !t->IsContiguous()) {
+        core::RecordNativeStridedHit(*t, type_, "native_strided_forward_input");
+      }
+    }
   }
 
   std::vector<std::shared_ptr<Tensor>> output_tensors;
@@ -365,6 +371,13 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
         if (grad_out && !grad_out->IsContiguous()) {
           grad_out = core::EnsureContiguous(
               grad_out, type_, "autograd_backward_grad_output_non_contiguous");
+        }
+      }
+    } else if (core::StrideFeedback::Instance().IsEnabled()) {
+      for (const auto &grad_out : grad_outputs_) {
+        if (grad_out && !grad_out->IsContiguous()) {
+          core::RecordNativeStridedHit(*grad_out, type_,
+                                       "native_strided_backward_grad_output");
         }
       }
     }

@@ -301,12 +301,23 @@ TEST_P(TensorViewGuardrailsTest, GlobalGuardrailsPreserveValuesGradsAndCkpt) {
   EXPECT_EQ(ReadFloatValues(dst_param),
             (std::vector<float>{2, 5, 3, 6, 4, 7}));
 
-  // Verify Feedback recorded materializations accurately without recursion.
+  // Verify Feedback accurately distinguishes native strided execution from
+  // fallback materializations (including Checkpoint::Save).
   const auto stats = core::StrideFeedback::Instance().GetStats();
-  EXPECT_GE(stats.materialized_events, 3U);
+  EXPECT_GE(stats.materialized_events, 1U);
   EXPECT_GT(stats.total_copied_bytes, 0U);
-  EXPECT_GE(stats.op_materializations.at("AddFunction"), 2U);
-  EXPECT_GE(stats.op_materializations.at("MatmulFunction"), 1U);
+  if (core::BackendSupportsStridedOp(dev.type(),
+                                     core::StridedOp::kElementwiseBinary)) {
+    EXPECT_EQ(stats.op_materializations.count("AddFunction"), 0U);
+    EXPECT_GE(stats.total_events - stats.materialized_events, 2U);
+  } else {
+    EXPECT_GE(stats.op_materializations.at("AddFunction"), 2U);
+  }
+  if (core::BackendSupportsStridedOp(dev.type(), core::StridedOp::kMatmul)) {
+    EXPECT_EQ(stats.op_materializations.count("MatmulFunction"), 0U);
+  } else {
+    EXPECT_GE(stats.op_materializations.at("MatmulFunction"), 1U);
+  }
 }
 
 TEST_P(TensorViewGuardrailsTest, OptimizerGuardsNonContiguousGrad) {

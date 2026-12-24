@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cstddef>
 
 #include <cub/warp/warp_reduce.cuh>
@@ -5,7 +6,9 @@
 #include "infini_train/include/common/common.h"
 #include "infini_train/include/common/cuda/common_cuda.h"
 #include "infini_train/include/common/cuda/kernel_helper.cuh"
+#include "infini_train/include/common/strided_layout.h"
 #include "infini_train/include/core/runtime/device_guard.h"
+#include "infini_train/include/core/stride_feedback.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/dtype_dispatch.h"
 #include "infini_train/include/tensor.h"
@@ -36,48 +39,250 @@ constexpr int kVecSize = 16 / sizeof(T);
 // parameter limit.
 constexpr int kMaxBroadcastDims = 8;
 
-// POD metadata for broadcast kernels. Passed by value into __global__ kernels
-// so the data lives in CUDA kernel parameter memory (constant cache) instead of
-// being uploaded via a per-call cudaMallocAsync + cudaMemcpyAsync into global
-// memory.
-struct BroadcastMeta {
+// POD metadata for strided unary backward (reads grad_output & optional saved
+// input `a` with their true strides in a single coordinate-decomposition loop).
+struct StridedPairMeta {
   int ndim;
+  int64_t out_strides[kMaxBroadcastDims];
+  int64_t go_strides[kMaxBroadcastDims];
+  int64_t a_strides[kMaxBroadcastDims];
+};
+
+// POD metadata for strided binary forward (reads `a` and `b` with their true
+// right-aligned, coalesced strides; broadcast/singleton dims carry stride 0).
+struct StridedBinaryMeta {
+  int ndim;
+  int64_t out_strides[kMaxBroadcastDims];
   int64_t a_strides[kMaxBroadcastDims];
   int64_t b_strides[kMaxBroadcastDims];
+};
+
+// POD metadata for strided binary backward: separates real input strides
+// (`go_strides`, `a_in_strides`, `b_in_strides`) from contiguous output
+// reduction strides (`b_out_strides`), passed by value via kernel parameter
+// memory (zero per-call cudaMallocAsync / H2D copy).
+struct BroadcastMeta {
+  int ndim;
   int64_t out_strides[kMaxBroadcastDims];
-  int64_t a_shape[kMaxBroadcastDims];
+  int64_t go_strides[kMaxBroadcastDims];
+  int64_t a_in_strides[kMaxBroadcastDims];
+  int64_t b_in_strides[kMaxBroadcastDims];
+  int64_t b_out_strides[kMaxBroadcastDims];
   int64_t b_shape[kMaxBroadcastDims];
 };
 
-// Build a BroadcastMeta on the host from input/output dim vectors. Right-aligns
-// a_dims/b_dims to out_dims's rank (the broadcasting convention) and computes
-// contiguous strides for each.
-inline BroadcastMeta MakeBroadcastMeta(const std::vector<int64_t> &a_dims,
-                                       const std::vector<int64_t> &b_dims,
-                                       const std::vector<int64_t> &out_dims) {
-  BroadcastMeta m{};
-  const int ndim = static_cast<int>(out_dims.size());
-  CHECK_LE(ndim, kMaxBroadcastDims)
-      << "Broadcast ndim exceeds kMaxBroadcastDims (" << kMaxBroadcastDims
-      << ")";
-  m.ndim = ndim;
-
-  std::vector<int64_t> a_shape(ndim, 1), b_shape(ndim, 1);
-  std::copy_backward(a_dims.begin(), a_dims.end(), a_shape.end());
-  std::copy_backward(b_dims.begin(), b_dims.end(), b_shape.end());
-
-  auto a_str = ComputeStrides(a_shape);
-  auto b_str = ComputeStrides(b_shape);
-  auto out_str = ComputeStrides(out_dims);
-
-  for (int i = 0; i < ndim; ++i) {
-    m.a_strides[i] = a_str[i];
-    m.b_strides[i] = b_str[i];
-    m.out_strides[i] = out_str[i];
-    m.a_shape[i] = a_shape[i];
-    m.b_shape[i] = b_shape[i];
+inline std::vector<int64_t> ComputeBroadcastShape(
+    const std::vector<int64_t> &a_dims, const std::vector<int64_t> &b_dims) {
+  const size_t ndim = std::max(a_dims.size(), b_dims.size());
+  std::vector<int64_t> out_dims(ndim, 1);
+  for (size_t i = 0; i < ndim; ++i) {
+    const int64_t da =
+        (i < ndim - a_dims.size()) ? 1 : a_dims[i - (ndim - a_dims.size())];
+    const int64_t db =
+        (i < ndim - b_dims.size()) ? 1 : b_dims[i - (ndim - b_dims.size())];
+    CHECK(da == db || da == 1 || db == 1)
+        << "CUDA elementwise: incompatible broadcast dims " << da << " vs "
+        << db;
+    out_dims[i] = (da == 0 || db == 0) ? 0 : std::max(da, db);
   }
-  return m;
+  return out_dims;
+}
+
+inline std::vector<int64_t> RightAlignStrides(
+    const std::vector<int64_t> &dims, const std::vector<int64_t> &strides,
+    size_t ndim) {
+  std::vector<int64_t> aligned(ndim, 0);
+  const size_t pad = ndim - dims.size();
+  for (size_t i = 0; i < dims.size(); ++i) {
+    aligned[pad + i] = (dims[i] == 1) ? 0 : strides[i];
+  }
+  return aligned;
+}
+
+inline bool TryBuildStridedPairMeta(const std::vector<int64_t> &dims,
+                                    const std::vector<int64_t> &go_strides,
+                                    const std::vector<int64_t> &a_strides,
+                                    StridedPairMeta *meta_out) {
+  std::vector<int64_t> eff_dims, eff_go, eff_a;
+  for (size_t i = 0; i < dims.size(); ++i) {
+    if (dims[i] == 1) {
+      continue;
+    }
+    if (!eff_dims.empty() &&
+        static_cast<__int128>(eff_go.back()) ==
+            static_cast<__int128>(go_strides[i]) *
+                static_cast<__int128>(dims[i]) &&
+        static_cast<__int128>(eff_a.back()) ==
+            static_cast<__int128>(a_strides[i]) *
+                static_cast<__int128>(dims[i])) {
+      eff_dims.back() *= dims[i];
+      eff_go.back() = go_strides[i];
+      eff_a.back() = a_strides[i];
+    } else {
+      eff_dims.push_back(dims[i]);
+      eff_go.push_back(go_strides[i]);
+      eff_a.push_back(a_strides[i]);
+    }
+  }
+  if (eff_dims.empty()) {
+    eff_dims.push_back(1);
+    eff_go.push_back(0);
+    eff_a.push_back(0);
+  }
+  if (eff_dims.size() > static_cast<size_t>(kMaxBroadcastDims)) {
+    return false;
+  }
+  StridedPairMeta m{};
+  m.ndim = static_cast<int>(eff_dims.size());
+  const auto out_str = common::ComputeLinearStrides(eff_dims);
+  for (int i = 0; i < m.ndim; ++i) {
+    m.out_strides[i] = out_str[i];
+    m.go_strides[i] = eff_go[i];
+    m.a_strides[i] = eff_a[i];
+  }
+  *meta_out = m;
+  return true;
+}
+
+inline bool TryBuildStridedBinaryMeta(const std::vector<int64_t> &a_dims,
+                                      const std::vector<int64_t> &a_strides,
+                                      const std::vector<int64_t> &b_dims,
+                                      const std::vector<int64_t> &b_strides,
+                                      const std::vector<int64_t> &out_dims,
+                                      StridedBinaryMeta *meta_out) {
+  const size_t raw_ndim = out_dims.size();
+  const auto a_al = RightAlignStrides(a_dims, a_strides, raw_ndim);
+  const auto b_al = RightAlignStrides(b_dims, b_strides, raw_ndim);
+  std::vector<int64_t> eff_dims, eff_a, eff_b;
+  for (size_t i = 0; i < raw_ndim; ++i) {
+    if (out_dims[i] == 1) {
+      continue;
+    }
+    if (!eff_dims.empty() &&
+        static_cast<__int128>(eff_a.back()) ==
+            static_cast<__int128>(a_al[i]) *
+                static_cast<__int128>(out_dims[i]) &&
+        static_cast<__int128>(eff_b.back()) ==
+            static_cast<__int128>(b_al[i]) *
+                static_cast<__int128>(out_dims[i])) {
+      eff_dims.back() *= out_dims[i];
+      eff_a.back() = a_al[i];
+      eff_b.back() = b_al[i];
+    } else {
+      eff_dims.push_back(out_dims[i]);
+      eff_a.push_back(a_al[i]);
+      eff_b.push_back(b_al[i]);
+    }
+  }
+  if (eff_dims.empty()) {
+    eff_dims.push_back(1);
+    eff_a.push_back(0);
+    eff_b.push_back(0);
+  }
+  if (eff_dims.size() > static_cast<size_t>(kMaxBroadcastDims)) {
+    return false;
+  }
+  StridedBinaryMeta m{};
+  m.ndim = static_cast<int>(eff_dims.size());
+  const auto out_str = common::ComputeLinearStrides(eff_dims);
+  for (int i = 0; i < m.ndim; ++i) {
+    m.out_strides[i] = out_str[i];
+    m.a_strides[i] = eff_a[i];
+    m.b_strides[i] = eff_b[i];
+  }
+  *meta_out = m;
+  return true;
+}
+
+// Build BroadcastMeta for BinaryBackward using true input strides for reading
+// (`go_strides`, `a_in_strides`, `b_in_strides`) and contiguous strides for
+// reducing/writing into newly allocated `grad_b` (`b_out_strides`).
+inline bool TryBuildBroadcastMeta(const std::vector<int64_t> &out_dims,
+                                  const std::vector<int64_t> &go_strides,
+                                  const std::vector<int64_t> &a_dims,
+                                  const std::vector<int64_t> *a_strides,
+                                  const std::vector<int64_t> &b_dims,
+                                  const std::vector<int64_t> *b_strides,
+                                  bool coalesce, BroadcastMeta *meta_out) {
+  const size_t raw_ndim = out_dims.size();
+  const auto a_in_al =
+      a_strides ? RightAlignStrides(a_dims, *a_strides, raw_ndim)
+                : std::vector<int64_t>(raw_ndim, 0);
+  const auto b_in_al =
+      b_strides ? RightAlignStrides(b_dims, *b_strides, raw_ndim)
+                : std::vector<int64_t>(raw_ndim, 0);
+  const auto b_out_al =
+      RightAlignStrides(b_dims, ComputeStrides(b_dims), raw_ndim);
+  std::vector<int64_t> b_shape_al(raw_ndim, 1);
+  std::copy_backward(b_dims.begin(), b_dims.end(), b_shape_al.end());
+
+  std::vector<int64_t> eff_dims, eff_go, eff_ain, eff_bin, eff_bout, eff_bsh;
+  if (coalesce) {
+    for (size_t i = 0; i < raw_ndim; ++i) {
+      if (out_dims[i] == 1) {
+        continue;
+      }
+      if (!eff_dims.empty() &&
+          static_cast<__int128>(eff_go.back()) ==
+              static_cast<__int128>(go_strides[i]) *
+                  static_cast<__int128>(out_dims[i]) &&
+          static_cast<__int128>(eff_ain.back()) ==
+              static_cast<__int128>(a_in_al[i]) *
+                  static_cast<__int128>(out_dims[i]) &&
+          static_cast<__int128>(eff_bin.back()) ==
+              static_cast<__int128>(b_in_al[i]) *
+                  static_cast<__int128>(out_dims[i]) &&
+          static_cast<__int128>(eff_bout.back()) ==
+              static_cast<__int128>(b_out_al[i]) *
+                  static_cast<__int128>(out_dims[i])) {
+        eff_dims.back() *= out_dims[i];
+        eff_go.back() = go_strides[i];
+        eff_ain.back() = a_in_al[i];
+        eff_bin.back() = b_in_al[i];
+        eff_bout.back() = b_out_al[i];
+        eff_bsh.back() *= b_shape_al[i];
+      } else {
+        eff_dims.push_back(out_dims[i]);
+        eff_go.push_back(go_strides[i]);
+        eff_ain.push_back(a_in_al[i]);
+        eff_bin.push_back(b_in_al[i]);
+        eff_bout.push_back(b_out_al[i]);
+        eff_bsh.push_back(b_shape_al[i]);
+      }
+    }
+    if (eff_dims.empty()) {
+      eff_dims.push_back(1);
+      eff_go.push_back(0);
+      eff_ain.push_back(0);
+      eff_bin.push_back(0);
+      eff_bout.push_back(0);
+      eff_bsh.push_back(1);
+    }
+  } else {
+    eff_dims = out_dims;
+    eff_go = go_strides;
+    eff_ain = a_in_al;
+    eff_bin = b_in_al;
+    eff_bout = b_out_al;
+    eff_bsh = b_shape_al;
+  }
+
+  if (eff_dims.size() > static_cast<size_t>(kMaxBroadcastDims)) {
+    return false;
+  }
+  BroadcastMeta m{};
+  m.ndim = static_cast<int>(eff_dims.size());
+  const auto out_str = common::ComputeLinearStrides(eff_dims);
+  for (int i = 0; i < m.ndim; ++i) {
+    m.out_strides[i] = out_str[i];
+    m.go_strides[i] = eff_go[i];
+    m.a_in_strides[i] = eff_ain[i];
+    m.b_in_strides[i] = eff_bin[i];
+    m.b_out_strides[i] = eff_bout[i];
+    m.b_shape[i] = eff_bsh[i];
+  }
+  *meta_out = m;
+  return true;
 }
 
 template <typename T, typename Func>
@@ -90,18 +295,51 @@ __global__ void UnaryForwardKernel(T *output, Func fn, size_t num_elements,
   }
 }
 
-// Helper for broadcast indexing
-__device__ inline int64_t CalcOffset(int64_t idx, int ndim,
-                                     const int64_t *strides,
-                                     const int64_t *shape,
-                                     const int64_t *out_strides) {
-  int64_t offset = 0;
-  for (int i = 0; i < ndim; ++i) {
-    int64_t out_index = (idx / out_strides[i]) % shape[i];
-    int64_t index = shape[i] == 1 ? 0 : out_index;
-    offset += index * strides[i];
+template <typename T, typename Func>
+__global__ void UnaryForwardStridedKernel(T *__restrict__ output, Func fn,
+                                          common::StridedLayoutMeta meta,
+                                          const T *__restrict__ input,
+                                          size_t num_elements) {
+  const size_t grid_stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+  for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       idx < num_elements; idx += grid_stride) {
+    int64_t rem = static_cast<int64_t>(idx);
+    int64_t src_off = 0;
+#pragma unroll
+    for (int d = 0; d < common::kMaxStridedDims; ++d) {
+      if (d < meta.ndim) {
+        const int64_t coord = rem / meta.linear_strides[d];
+        rem %= meta.linear_strides[d];
+        src_off += coord * meta.strides[d];
+      }
+    }
+    output[idx] = fn(input[src_off]);
   }
-  return offset;
+}
+
+template <typename T, typename Func>
+__global__ void UnaryBackwardStridedKernel(T *__restrict__ output, Func fn,
+                                           StridedPairMeta meta,
+                                           size_t num_elements,
+                                           const T *__restrict__ grad_output,
+                                           const T *__restrict__ input) {
+  const size_t grid_stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+  for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       idx < num_elements; idx += grid_stride) {
+    int64_t rem = static_cast<int64_t>(idx);
+    int64_t go_off = 0;
+    int64_t a_off = 0;
+#pragma unroll
+    for (int d = 0; d < kMaxBroadcastDims; ++d) {
+      if (d < meta.ndim) {
+        const int64_t coord = rem / meta.out_strides[d];
+        rem %= meta.out_strides[d];
+        go_off += coord * meta.go_strides[d];
+        a_off += coord * meta.a_strides[d];
+      }
+    }
+    output[idx] = Mul<T>(grad_output[go_off], fn(input ? input[a_off] : T(0)));
+  }
 }
 
 inline bool ShapesEqual(const std::vector<int64_t> &a,
@@ -118,20 +356,28 @@ inline bool ShapesEqual(const std::vector<int64_t> &a,
 }
 
 template <typename T, typename Func>
-__global__ void BinaryForwardKernel(T *output, Func fn, BroadcastMeta meta,
-                                    const T *a, const T *b,
+__global__ void BinaryForwardKernel(T *__restrict__ output, Func fn,
+                                    StridedBinaryMeta meta,
+                                    const T *__restrict__ a,
+                                    const T *__restrict__ b,
                                     size_t num_elements) {
-  size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
-  if (idx >= num_elements) {
-    return;
+  const size_t grid_stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+  for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       idx < num_elements; idx += grid_stride) {
+    int64_t rem = static_cast<int64_t>(idx);
+    int64_t a_offset = 0;
+    int64_t b_offset = 0;
+#pragma unroll
+    for (int d = 0; d < kMaxBroadcastDims; ++d) {
+      if (d < meta.ndim) {
+        const int64_t coord = rem / meta.out_strides[d];
+        rem %= meta.out_strides[d];
+        a_offset += coord * meta.a_strides[d];
+        b_offset += coord * meta.b_strides[d];
+      }
+    }
+    output[idx] = fn(a[a_offset], b[b_offset]);
   }
-
-  int64_t a_offset = CalcOffset(idx, meta.ndim, meta.a_strides, meta.a_shape,
-                                meta.out_strides);
-  int64_t b_offset = CalcOffset(idx, meta.ndim, meta.b_strides, meta.b_shape,
-                                meta.out_strides);
-
-  output[idx] = fn(a[a_offset], b[b_offset]);
 }
 
 // Fast path: no broadcast, contiguous tensors — skip CalcOffset entirely
@@ -264,12 +510,42 @@ void LaunchForward(Func func, const std::shared_ptr<Tensor> &output,
 
   if constexpr (sizeof...(inputs) == 1) {
     // Unary case
-    LaunchKernel<T>(
-        [&](dim3 grid, dim3 block, size_t offset, auto... ptrs) {
-          UnaryForwardKernel<<<grid, block, 0, cuda_stream>>>(
-              output_ptr, func, output->NumElements(), offset, ptrs...);
-        },
-        output, inputs...);
+    auto input_tuple = std::make_tuple(inputs...);
+    const auto &input = std::get<0>(input_tuple);
+    const size_t num_elements = output->NumElements();
+    if (num_elements == 0) {
+      return;
+    }
+    if (input->IsContiguous()) {
+      LaunchKernel<T>(
+          [&](dim3 grid, dim3 block, size_t offset, auto... ptrs) {
+            UnaryForwardKernel<<<grid, block, 0, cuda_stream>>>(
+                output_ptr, func, num_elements, offset, ptrs...);
+          },
+          output, inputs...);
+    } else {
+      std::vector<int64_t> eff_dims, eff_strides;
+      common::CollapseStridedDims(input->Dims(), input->Strides(), eff_dims,
+                                  eff_strides);
+      if (eff_dims.size() <= static_cast<size_t>(common::kMaxStridedDims)) {
+        const auto meta = common::MakeStridedLayoutMeta(eff_dims, eff_strides);
+        dim3 block_dims = ChooseBlockDims(num_elements);
+        dim3 grid_dims(std::min(CEIL_DIV(num_elements, block_dims.x),
+                                static_cast<size_t>(65535)));
+        UnaryForwardStridedKernel<<<grid_dims, block_dims, 0, cuda_stream>>>(
+            output_ptr, func, meta, static_cast<const T *>(input->DataPtr()),
+            num_elements);
+      } else {
+        auto contig = core::EnsureContiguous(
+            input, "CUDA UnaryForward", "elementwise_rank_exceeds_8");
+        LaunchKernel<T>(
+            [&](dim3 grid, dim3 block, size_t offset, auto... ptrs) {
+              UnaryForwardKernel<<<grid, block, 0, cuda_stream>>>(
+                  output_ptr, func, num_elements, offset, ptrs...);
+            },
+            output, contig);
+      }
+    }
   } else if constexpr (sizeof...(inputs) == 2) {
     // Binary case
     auto input_tuple = std::make_tuple(inputs...);
@@ -279,14 +555,14 @@ void LaunchForward(Func func, const std::shared_ptr<Tensor> &output,
     const auto &a_dims = input_a->Dims();
     const auto &b_dims = input_b->Dims();
     const auto &out_dims = output->Dims();
+    const size_t num_elements = output->NumElements();
+    if (num_elements == 0) {
+      return;
+    }
 
-    // Fast path: no broadcast, contiguous — skip cudaMalloc/Memcpy/CalcOffset.
-    // The IsContiguous() guards ensure non-contiguous tensors fall back to the
-    // broadcast path, keeping the fast path correct when non-contiguous support
-    // is added later.
+    // Fast path: no broadcast, contiguous — skip coordinate decomposition.
     if (ShapesEqual(a_dims, out_dims) && ShapesEqual(b_dims, out_dims) &&
         input_a->IsContiguous() && input_b->IsContiguous()) {
-      const size_t num_elements = output->NumElements();
       const T *a_ptr = static_cast<const T *>(input_a->DataPtr());
       const T *b_ptr = static_cast<const T *>(input_b->DataPtr());
       dim3 block_dims = ChooseBlockDims(num_elements);
@@ -295,19 +571,31 @@ void LaunchForward(Func func, const std::shared_ptr<Tensor> &output,
       BinaryForwardKernelNoBroadcast<<<grid_dims, block_dims, 0, cuda_stream>>>(
           output_ptr, func, a_ptr, b_ptr, num_elements);
     } else {
-      // Broadcast path: pass strides/shapes by value via kernel parameter
-      // memory. This avoids the per-call
-      // cudaMallocAsync/cudaMemcpyAsync/cudaFreeAsync that previously dominated
-      // the host-side jitter floor (especially under LoRA training).
-      BroadcastMeta meta = MakeBroadcastMeta(a_dims, b_dims, out_dims);
+      std::shared_ptr<Tensor> a_eff = input_a;
+      std::shared_ptr<Tensor> b_eff = input_b;
+      StridedBinaryMeta meta{};
+      if (!TryBuildStridedBinaryMeta(a_dims, a_eff->Strides(), b_dims,
+                                     b_eff->Strides(), out_dims, &meta)) {
+        if (!a_eff->IsContiguous()) {
+          a_eff = core::EnsureContiguous(a_eff, "CUDA BinaryForward",
+                                         "elementwise_rank_exceeds_8");
+        }
+        if (!b_eff->IsContiguous()) {
+          b_eff = core::EnsureContiguous(b_eff, "CUDA BinaryForward",
+                                         "elementwise_rank_exceeds_8");
+        }
+        CHECK(TryBuildStridedBinaryMeta(a_dims, a_eff->Strides(), b_dims,
+                                        b_eff->Strides(), out_dims, &meta))
+            << "CUDA BinaryForward: coalesced broadcast rank exceeds "
+            << kMaxBroadcastDims;
+      }
 
-      LaunchKernel<T>(
-          [&](dim3 grid, dim3 block, size_t /*offset*/, const T *a_ptr,
-              const T *b_ptr) {
-            BinaryForwardKernel<<<grid, block, 0, cuda_stream>>>(
-                output_ptr, func, meta, a_ptr, b_ptr, output->NumElements());
-          },
-          output, inputs...);
+      dim3 block_dims = ChooseBlockDims(num_elements);
+      dim3 grid_dims(std::min(CEIL_DIV(num_elements, block_dims.x),
+                              static_cast<size_t>(65535)));
+      BinaryForwardKernel<<<grid_dims, block_dims, 0, cuda_stream>>>(
+          output_ptr, func, meta, static_cast<const T *>(a_eff->DataPtr()),
+          static_cast<const T *>(b_eff->DataPtr()), num_elements);
     }
   } else {
     static_assert(
@@ -346,8 +634,8 @@ inline BF16Path DecideBF16Path(const std::vector<int64_t> &b_shape,
   return BF16Path::BlockReduce;  // fallback to block reduction kernel otherwise
 }
 
-// Each B element is used exactly once, so gradients can be written directly
-// without reduction.
+// Each element maps one-to-one to newly allocated contiguous outA[idx] and
+// outB[idx], while reading grad_out, inA, and inB with their true strides.
 template <typename T, typename FuncA, typename FuncB>
 __global__ void BinaryBackwardKernelNoBroadcast(
     T *__restrict__ outA, T *__restrict__ outB, FuncA fn_a, FuncB fn_b,
@@ -356,20 +644,25 @@ __global__ void BinaryBackwardKernelNoBroadcast(
   const size_t grid_stride = static_cast<size_t>(gridDim.x) * blockDim.x;
   for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
        idx < numel; idx += grid_stride) {
-    const int64_t a_off = CalcOffset(idx, meta.ndim, meta.a_strides,
-                                     meta.a_shape, meta.out_strides);
-    const int64_t b_off = CalcOffset(idx, meta.ndim, meta.b_strides,
-                                     meta.b_shape, meta.out_strides);
+    int64_t rem = static_cast<int64_t>(idx);
+    int64_t go_off = 0, a_off = 0, b_off = 0;
+#pragma unroll
+    for (int d = 0; d < kMaxBroadcastDims; ++d) {
+      if (d < meta.ndim) {
+        const int64_t coord = rem / meta.out_strides[d];
+        rem %= meta.out_strides[d];
+        go_off += coord * meta.go_strides[d];
+        a_off += coord * meta.a_in_strides[d];
+        b_off += coord * meta.b_in_strides[d];
+      }
+    }
 
     const T a = inA ? inA[a_off] : T(0);
     const T b = inB ? inB[b_off] : T(0);
+    const T go = grad_out[go_off];
 
-    // Gradient for A has a one-to-one mapping, so we write directly.
-    outA[a_off] = Mul<T>(grad_out[idx], fn_a(a, b));
-
-    // Gradient for B also maps one-to-one; no atomics or reductions are
-    // required.
-    outB[b_off] = common::cuda::Cast<T>(Mul<T>(grad_out[idx], fn_b(a, b)));
+    outA[idx] = Mul<T>(go, fn_a(a, b));
+    outB[idx] = common::cuda::Cast<T>(Mul<T>(go, fn_b(a, b)));
   }
 }
 
@@ -394,26 +687,32 @@ __global__ void BinaryBackwardBhistPass1Kernel(
   const size_t total_threads = (size_t)gridDim.x * blockDim.x;
   for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
        idx < numel; idx += total_threads) {
-    // Linearized offset for B under general broadcasting.
-    const int64_t b_off = CalcOffset(idx, meta.ndim, meta.b_strides,
-                                     meta.b_shape, meta.out_strides);
-    const int bin = static_cast<int>(b_off);  // assume K fits in a 32-bit int
-    const int pbin = bin + (bin >> 5);        // apply padding mapping
+    int64_t rem = static_cast<int64_t>(idx);
+    int64_t go_off = 0, a_in_off = 0, b_in_off = 0, b_out_off = 0;
+#pragma unroll
+    for (int d = 0; d < kMaxBroadcastDims; ++d) {
+      if (d < meta.ndim) {
+        const int64_t coord = rem / meta.out_strides[d];
+        rem %= meta.out_strides[d];
+        go_off += coord * meta.go_strides[d];
+        a_in_off += coord * meta.a_in_strides[d];
+        b_in_off += coord * meta.b_in_strides[d];
+        b_out_off += coord * meta.b_out_strides[d];
+      }
+    }
+    const int bin = static_cast<int>(b_out_off);  // contiguous bin in [0, K)
+    const int pbin = bin + (bin >> 5);            // apply padding mapping
 
-    // Compute the offset for A under broadcasting.
-    const int64_t a_off = CalcOffset(idx, meta.ndim, meta.a_strides,
-                                     meta.a_shape, meta.out_strides);
+    const T a = inA ? inA[a_in_off] : T(0);
+    const T b = inB ? inB[b_in_off] : T(0);
+    const T go = grad_out[go_off];
 
-    const T a = inA ? inA[a_off] : T(0);
-    const T b = inB ? inB[bin] : T(0);  // B is indexed via the flattened bin
-
-    // A is not broadcast, so gradients can be written directly.
-    outA[a_off] = Mul<T>(grad_out[idx], fn_a(a, b));
+    // A is not broadcast and outA is contiguous, so write directly at idx.
+    outA[idx] = Mul<T>(go, fn_a(a, b));
 
     // Accumulate B's contribution into the shared histogram using float
     // precision.
-    const float g =
-        common::cuda::Cast<float>(Mul<T>(grad_out[idx], fn_b(a, b)));
+    const float g = common::cuda::Cast<float>(Mul<T>(go, fn_b(a, b)));
     atomicAdd(&s_hist[pbin], g);
   }
   __syncthreads();
@@ -577,20 +876,29 @@ __global__ void BinaryBackwardKernel(T *output_a, T *output_b, FuncA fn_a,
   size_t idx = blockIdx.x * blockDim.x + tid;
   bool in_bounds = (idx < num_elements);
 
-  int64_t a_offset = 0, b_offset = 0;
+  int64_t b_offset = 0;
   T a_val = T(0), b_val = T(0);
   float grad_val = 0.0f;
 
   if (in_bounds) {
-    a_offset = CalcOffset(idx, meta.ndim, meta.a_strides, meta.a_shape,
-                          meta.out_strides);
-    b_offset = CalcOffset(idx, meta.ndim, meta.b_strides, meta.b_shape,
-                          meta.out_strides);
-    a_val = input_a ? input_a[a_offset] : T(0);
-    b_val = input_b ? input_b[b_offset] : T(0);
-    output_a[a_offset] = Mul<T>(grad_output[idx], fn_a(a_val, b_val));
-    grad_val =
-        common::cuda::Cast<float>(Mul<T>(grad_output[idx], fn_b(a_val, b_val)));
+    int64_t rem = static_cast<int64_t>(idx);
+    int64_t go_off = 0, a_in_off = 0, b_in_off = 0;
+#pragma unroll
+    for (int d = 0; d < kMaxBroadcastDims; ++d) {
+      if (d < meta.ndim) {
+        const int64_t coord = rem / meta.out_strides[d];
+        rem %= meta.out_strides[d];
+        go_off += coord * meta.go_strides[d];
+        a_in_off += coord * meta.a_in_strides[d];
+        b_in_off += coord * meta.b_in_strides[d];
+        b_offset += coord * meta.b_out_strides[d];
+      }
+    }
+    a_val = input_a ? input_a[a_in_off] : T(0);
+    b_val = input_b ? input_b[b_in_off] : T(0);
+    const T go = grad_output[go_off];
+    output_a[idx] = Mul<T>(go, fn_a(a_val, b_val));
+    grad_val = common::cuda::Cast<float>(Mul<T>(go, fn_b(a_val, b_val)));
   }
 
   using WarpMask = decltype(__ballot_sync(~uint64_t{0}, true));
@@ -666,25 +974,34 @@ __global__ void BinaryBackwardKernel(T *output_a, T *output_b, FuncA fn_a,
   // Padding: insert one slot per 32 threads to avoid bank conflicts.
   const int padded_tid = tid + (tid >> 5);
 
-  // Each thread calculates its own a_offset and b_offset
-  int64_t a_offset = 0, b_offset = 0;
+  // Each thread calculates its own input offsets and contiguous b_offset
+  int64_t b_offset = 0;
   float grad_val = 0.0f;
   T a_val = T(0), b_val = T(0);
 
   if (in_bounds) {
-    a_offset = CalcOffset(global_idx, meta.ndim, meta.a_strides, meta.a_shape,
-                          meta.out_strides);
-    b_offset = CalcOffset(global_idx, meta.ndim, meta.b_strides, meta.b_shape,
-                          meta.out_strides);
+    int64_t rem = static_cast<int64_t>(global_idx);
+    int64_t go_off = 0, a_in_off = 0, b_in_off = 0;
+#pragma unroll
+    for (int d = 0; d < kMaxBroadcastDims; ++d) {
+      if (d < meta.ndim) {
+        const int64_t coord = rem / meta.out_strides[d];
+        rem %= meta.out_strides[d];
+        go_off += coord * meta.go_strides[d];
+        a_in_off += coord * meta.a_in_strides[d];
+        b_in_off += coord * meta.b_in_strides[d];
+        b_offset += coord * meta.b_out_strides[d];
+      }
+    }
 
-    a_val = input_a ? input_a[a_offset] : T(0);
-    b_val = input_b ? input_b[b_offset] : T(0);
+    a_val = input_a ? input_a[a_in_off] : T(0);
+    b_val = input_b ? input_b[b_in_off] : T(0);
+    const T go = grad_output[go_off];
 
-    // Compute gradient contribution for output_a
-    output_a[a_offset] = Mul<T>(grad_output[global_idx], fn_a(a_val, b_val));
+    // Compute gradient contribution for contiguous output_a
+    output_a[global_idx] = Mul<T>(go, fn_a(a_val, b_val));
     // Store gradient contribution for output_b in float for accumulation
-    grad_val = common::cuda::Cast<float>(
-        Mul<T>(grad_output[global_idx], fn_b(a_val, b_val)));
+    grad_val = common::cuda::Cast<float>(Mul<T>(go, fn_b(a_val, b_val)));
   }
 
   // Store partial results in shared memory.
@@ -724,6 +1041,10 @@ template <typename T, typename Func, typename... Inputs>
 void LaunchBackward(Func func, const std::shared_ptr<Tensor> &output,
                     const std::shared_ptr<Tensor> &grad_output,
                     const Inputs &...inputs) {
+  const size_t num_elements = output->NumElements();
+  if (num_elements == 0) {
+    return;
+  }
   auto device = output->GetDevice();
   const auto &cuda_stream =
       dynamic_cast<infini_train::core::cuda::CudaStream *>(
@@ -732,17 +1053,56 @@ void LaunchBackward(Func func, const std::shared_ptr<Tensor> &output,
           ->cuda_stream();
 
   T *output_ptr = static_cast<T *>(output->DataPtr());
-  const T *grad_ptr = static_cast<const T *>(grad_output->DataPtr());
 
-  LaunchKernel<T>(
-      [=](dim3 grid, dim3 block, size_t offset, auto... ptrs) {
-        UnaryBackwardKernel<<<grid, block, 0, cuda_stream>>>(
-            output_ptr, func, output->NumElements(), offset, grad_ptr, ptrs...);
-      },
-      output, inputs...);
+  auto input_tuple = std::make_tuple(inputs...);
+  const auto &input_a = std::get<0>(input_tuple);
+  if (grad_output->IsContiguous() && (!input_a || input_a->IsContiguous())) {
+    const T *grad_ptr = static_cast<const T *>(grad_output->DataPtr());
+    LaunchKernel<T>(
+        [=](dim3 grid, dim3 block, size_t offset, auto... ptrs) {
+          UnaryBackwardKernel<<<grid, block, 0, cuda_stream>>>(
+              output_ptr, func, num_elements, offset, grad_ptr, ptrs...);
+        },
+        output, inputs...);
+    return;
+  }
+
+  std::shared_ptr<Tensor> go_eff = grad_output;
+  std::shared_ptr<Tensor> a_eff = input_a;
+  const std::vector<int64_t> zero_strides(output->Dims().size(), 0);
+  StridedPairMeta meta{};
+  if (!TryBuildStridedPairMeta(output->Dims(), go_eff->Strides(),
+                               a_eff ? a_eff->Strides() : zero_strides,
+                               &meta)) {
+    if (!go_eff->IsContiguous()) {
+      go_eff = core::EnsureContiguous(go_eff, "CUDA UnaryBackward",
+                                      "elementwise_rank_exceeds_8");
+    }
+    if (a_eff && !a_eff->IsContiguous()) {
+      a_eff = core::EnsureContiguous(a_eff, "CUDA UnaryBackward",
+                                     "elementwise_rank_exceeds_8");
+    }
+    const T *grad_ptr = static_cast<const T *>(go_eff->DataPtr());
+    LaunchKernel<T>(
+        [=](dim3 grid, dim3 block, size_t offset, auto... ptrs) {
+          UnaryBackwardKernel<<<grid, block, 0, cuda_stream>>>(
+              output_ptr, func, num_elements, offset, grad_ptr, ptrs...);
+        },
+        output, a_eff);
+    return;
+  }
+
+  dim3 block_dims = ChooseBlockDims(num_elements);
+  dim3 grid_dims(std::min(CEIL_DIV(num_elements, block_dims.x),
+                          static_cast<size_t>(65535)));
+  UnaryBackwardStridedKernel<<<grid_dims, block_dims, 0, cuda_stream>>>(
+      output_ptr, func, meta, num_elements,
+      static_cast<const T *>(go_eff->DataPtr()),
+      a_eff ? static_cast<const T *>(a_eff->DataPtr()) : nullptr);
 }
 
-// launch binary operator's backward kernel
+// launch binary operator's backward kernel (supports contiguous fast path,
+// same-shape strided path, and one-way broadcast `b -> a` with real strides).
 template <typename T, typename FuncA, typename FuncB, typename... Inputs>
 void LaunchBackward(FuncA fun_a, FuncB fun_b,
                     const std::shared_ptr<Tensor> &output_a,
@@ -759,26 +1119,33 @@ void LaunchBackward(FuncA fun_a, FuncB fun_b,
 
   T *output_a_ptr = static_cast<T *>(output_a->DataPtr());
   T *output_b_ptr = static_cast<T *>(output_b->DataPtr());
-  const T *grad_output_ptr = static_cast<const T *>(grad_output->DataPtr());
 
   const auto &out_dims = grad_output->Dims();
   const size_t num_elements = grad_output->NumElements();
+  if (num_elements == 0) {
+    return;
+  }
 
-  // Fast path: no broadcast, contiguous — skip cudaMalloc/Memcpy/CalcOffset.
-  // The IsContiguous() guard ensures non-contiguous grad_output falls back to
-  // the broadcast path, keeping the fast path correct when non-contiguous
-  // support is added later.
-  if (ShapesEqual(a_dims, b_dims) && ShapesEqual(a_dims, out_dims) &&
-      grad_output->IsContiguous()) {
-    auto extract_ptrs = [](const auto &...ts) {
-      return std::make_tuple(
-          static_cast<const T *>(ts ? ts->DataPtr() : nullptr)...);
-    };
-    auto [input_a_ptr, input_b_ptr] = extract_ptrs(inputs...);
+  auto input_tuple = std::make_tuple(inputs...);
+  std::shared_ptr<Tensor> in_a = std::get<0>(input_tuple);
+  std::shared_ptr<Tensor> in_b = std::get<1>(input_tuple);
+  std::shared_ptr<Tensor> go_eff = grad_output;
+
+  const bool no_broadcast =
+      ShapesEqual(a_dims, b_dims) && ShapesEqual(a_dims, out_dims);
+  const bool all_contiguous = go_eff->IsContiguous() &&
+                              (!in_a || in_a->IsContiguous()) &&
+                              (!in_b || in_b->IsContiguous());
+
+  // Fast path: no broadcast, contiguous — 128-bit vectorized loads/stores.
+  if (no_broadcast && all_contiguous) {
+    const T *grad_output_ptr = static_cast<const T *>(go_eff->DataPtr());
+    const T *input_a_ptr =
+        in_a ? static_cast<const T *>(in_a->DataPtr()) : nullptr;
+    const T *input_b_ptr =
+        in_b ? static_cast<const T *>(in_b->DataPtr()) : nullptr;
 
     constexpr int VecSize = kVecSize<T>;
-    // Use vectorized kernel if all pointers are 16-byte aligned and numel is
-    // large enough
     const bool can_vectorize =
         (num_elements >= static_cast<size_t>(VecSize)) &&
         (reinterpret_cast<uintptr_t>(output_a_ptr) % (sizeof(T) * VecSize) ==
@@ -814,11 +1181,69 @@ void LaunchBackward(FuncA fun_a, FuncB fun_b,
     return;
   }
 
-  // Broadcast path: pass strides/shapes by value via kernel parameter memory.
-  // This avoids the per-call cudaMallocAsync/cudaMemcpyAsync/cudaFreeAsync that
-  // previously dominated the host-side jitter floor (especially under LoRA
-  // training).
-  BroadcastMeta meta = MakeBroadcastMeta(a_dims, b_dims, out_dims);
+  // Same-shape strided (no broadcast) path: direct contiguous writes, zero
+  // atomics, zero Fill(0), works identically for FP32 and BF16.
+  if (no_broadcast) {
+    BroadcastMeta meta{};
+    if (!TryBuildBroadcastMeta(out_dims, go_eff->Strides(), a_dims,
+                               in_a ? &in_a->Strides() : nullptr, b_dims,
+                               in_b ? &in_b->Strides() : nullptr,
+                               /*coalesce=*/true, &meta)) {
+      if (!go_eff->IsContiguous()) {
+        go_eff = core::EnsureContiguous(go_eff, "CUDA BinaryBackward",
+                                        "elementwise_rank_exceeds_8");
+      }
+      if (in_a && !in_a->IsContiguous()) {
+        in_a = core::EnsureContiguous(in_a, "CUDA BinaryBackward",
+                                      "elementwise_rank_exceeds_8");
+      }
+      if (in_b && !in_b->IsContiguous()) {
+        in_b = core::EnsureContiguous(in_b, "CUDA BinaryBackward",
+                                      "elementwise_rank_exceeds_8");
+      }
+      CHECK(TryBuildBroadcastMeta(out_dims, go_eff->Strides(), a_dims,
+                                  in_a ? &in_a->Strides() : nullptr, b_dims,
+                                  in_b ? &in_b->Strides() : nullptr,
+                                  /*coalesce=*/true, &meta));
+    }
+    dim3 block_dims = ChooseBlockDims(num_elements);
+    dim3 grid_dims(std::min(CEIL_DIV(num_elements, block_dims.x),
+                            static_cast<size_t>(65535)));
+    BinaryBackwardKernelNoBroadcast<T, FuncA, FuncB>
+        <<<grid_dims, block_dims, 0, stream>>>(
+            output_a_ptr, output_b_ptr, fun_a, fun_b, meta, num_elements,
+            static_cast<const T *>(go_eff->DataPtr()),
+            in_a ? static_cast<const T *>(in_a->DataPtr()) : nullptr,
+            in_b ? static_cast<const T *>(in_b->DataPtr()) : nullptr);
+    return;
+  }
+
+  // Broadcast path (one-way `b -> a`): pass real input strides & contiguous
+  // output reduction strides by value via kernel parameter memory.
+  BroadcastMeta meta{};
+  if (!TryBuildBroadcastMeta(out_dims, go_eff->Strides(), a_dims,
+                             in_a ? &in_a->Strides() : nullptr, b_dims,
+                             in_b ? &in_b->Strides() : nullptr,
+                             /*coalesce=*/false, &meta)) {
+    if (!go_eff->IsContiguous()) {
+      go_eff = core::EnsureContiguous(go_eff, "CUDA BinaryBackward",
+                                      "elementwise_rank_exceeds_8");
+    }
+    if (in_a && !in_a->IsContiguous()) {
+      in_a = core::EnsureContiguous(in_a, "CUDA BinaryBackward",
+                                    "elementwise_rank_exceeds_8");
+    }
+    if (in_b && !in_b->IsContiguous()) {
+      in_b = core::EnsureContiguous(in_b, "CUDA BinaryBackward",
+                                    "elementwise_rank_exceeds_8");
+    }
+    CHECK(TryBuildBroadcastMeta(out_dims, go_eff->Strides(), a_dims,
+                                in_a ? &in_a->Strides() : nullptr, b_dims,
+                                in_b ? &in_b->Strides() : nullptr,
+                                /*coalesce=*/true, &meta))
+        << "CUDA BinaryBackward: broadcast rank exceeds " << kMaxBroadcastDims;
+  }
+  const T *grad_output_ptr = static_cast<const T *>(go_eff->DataPtr());
 
   if constexpr (std::is_same_v<T, float>) {
     LaunchKernel<T>(
@@ -832,13 +1257,9 @@ void LaunchBackward(FuncA fun_a, FuncB fun_b,
               output_a_ptr, output_b_ptr, fun_a, fun_b, meta, num_elements,
               grad_output_ptr, ptrs...);
         },
-        output_a, inputs...);
+        output_a, in_a, in_b);
   } else if constexpr (std::is_same_v<T, __half> ||
                        std::is_same_v<T, __nv_bfloat16>) {
-    // Dynamically choose the most efficient bf16/half strategy based on
-    // broadcast pattern. Reconstruct right-aligned b_shape (stack-only, no
-    // device allocations) for DecideBF16Path which still operates on
-    // std::vector.
     const int ndim = meta.ndim;
     std::vector<int64_t> b_shape(meta.b_shape, meta.b_shape + ndim);
     const std::vector<int64_t> &out_shape = out_dims;
@@ -849,12 +1270,9 @@ void LaunchBackward(FuncA fun_a, FuncB fun_b,
     }
     const int K_linear = static_cast<int>(b_num_elements);
 
-    // Select the execution path.
     const BF16Path path = DecideBF16Path(b_shape, out_shape, b_num_elements);
 
     if (path == BF16Path::NoBroadcast) {
-      // No broadcast: write gradients directly without shared memory or
-      // atomics.
       LaunchKernel<T>(
           [=](dim3 grid, dim3 block, size_t /*offset*/, auto... ptrs) {
             BinaryBackwardKernelNoBroadcast<T, FuncA, FuncB>
@@ -862,13 +1280,11 @@ void LaunchBackward(FuncA fun_a, FuncB fun_b,
                                              fun_b, meta, num_elements,
                                              grad_output_ptr, ptrs...);
           },
-          output_a, inputs...);
+          output_a, in_a, in_b);
       return;
     }
 
     if (path == BF16Path::TwoPassHist) {
-      // Small K with variation in the innermost dimension: use two-pass
-      // histogram strategy.
       LaunchKernel<T>(
           [=](dim3 /*grid*/, dim3 /*block*/, size_t /*offset*/,
               const T *input_a_ptr, const T *input_b_ptr) {
@@ -876,13 +1292,10 @@ void LaunchBackward(FuncA fun_a, FuncB fun_b,
                 fun_a, fun_b, output_a_ptr, output_b_ptr, grad_output_ptr, meta,
                 num_elements, K_linear, input_a_ptr, input_b_ptr, stream);
           },
-          output_a, inputs...);
-
+          output_a, in_a, in_b);
       return;
     }
 
-    // Otherwise fall back to the block-reduction kernel with SoA layout and
-    // fast atomics.
     LaunchKernel<T>(
         [=](dim3 grid, dim3 block, size_t /*offset*/, auto... ptrs) {
           const int block_threads = static_cast<int>(block.x);
@@ -895,8 +1308,24 @@ void LaunchBackward(FuncA fun_a, FuncB fun_b,
               output_b->NumElements(), grad_output_ptr, ptrs...,
               /*fast_atomics=*/true);
         },
-        output_a, inputs...);
+        output_a, in_a, in_b);
   }
+}
+
+std::shared_ptr<Tensor> ReduceGradToShapeCuda(
+    std::shared_ptr<Tensor> grad, const std::vector<int64_t> &target_dims) {
+  const auto dev_type = grad->GetDevice().type();
+  while (grad->Dims().size() > target_dims.size()) {
+    grad = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+        {dev_type, "SumForward"}, grad, int64_t{0}, false);
+  }
+  for (size_t d = 0; d < target_dims.size(); ++d) {
+    if (target_dims[d] == 1 && grad->Dims()[d] != 1) {
+      grad = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+          {dev_type, "SumForward"}, grad, static_cast<int64_t>(d), true);
+    }
+  }
+  return grad;
 }
 
 template <typename Func>
@@ -976,13 +1405,11 @@ std::shared_ptr<Tensor> BinaryForward(const std::shared_ptr<Tensor> &a,
   auto b_promoted = b_dtype == promoted_type
                         ? b
                         : std::make_shared<Tensor>(b->To(promoted_type));
-  // Currently a and b should have the same data type and only one-way
-  // broadcasting from b to a is assumed by default
-  CHECK(a->NumElements() >= b->NumElements() &&
-        a->NumElements() % b->NumElements() == 0);
-
+  // Supports general bidirectional and different-rank broadcasting with real
+  // input strides on both `a` and `b`.
+  const auto out_dims = ComputeBroadcastShape(a->Dims(), b->Dims());
   auto output =
-      std::make_shared<Tensor>(a->Dims(), promoted_type, a->GetDevice());
+      std::make_shared<Tensor>(out_dims, promoted_type, a->GetDevice());
 
   switch (promoted_type) {
     DISPATCH_CASE(
@@ -1007,9 +1434,13 @@ std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> BinaryBackward(
     const std::shared_ptr<Tensor> &a, const std::shared_ptr<Tensor> &b,
     const std::vector<int64_t> &a_dims, const std::vector<int64_t> &b_dims,
     FuncA fn_a, FuncB fn_b) {
-  const auto a_num_elements = std::accumulate(a_dims.begin(), a_dims.end(), 1,
+  const auto out_dims = ComputeBroadcastShape(a_dims, b_dims);
+  CHECK(grad_output->Dims() == out_dims);
+  const auto a_num_elements = std::accumulate(a_dims.begin(), a_dims.end(),
+                                              int64_t{1},
                                               std::multiplies<int64_t>());
-  const auto b_num_elements = std::accumulate(b_dims.begin(), b_dims.end(), 1,
+  const auto b_num_elements = std::accumulate(b_dims.begin(), b_dims.end(),
+                                              int64_t{1},
                                               std::multiplies<int64_t>());
 
   std::shared_ptr<Tensor> a_promoted = a;
@@ -1025,9 +1456,6 @@ std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> BinaryBackward(
   // grad_output
   DataType promoted_type = PromoteDataTypes(a_dtype, b_dtype);
 
-  CHECK(a_num_elements >= b_num_elements &&
-        a_num_elements % b_num_elements == 0);
-
   auto promote_if_needed = [&](std::shared_ptr<Tensor> &t,
                                size_t expected_numel, DataType promoted_type) {
     if (t) {
@@ -1037,25 +1465,108 @@ std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> BinaryBackward(
       }
     }
   };
-  promote_if_needed(a_promoted, a_num_elements, promoted_type);
-  promote_if_needed(b_promoted, b_num_elements, promoted_type);
+  promote_if_needed(a_promoted, static_cast<size_t>(a_num_elements),
+                    promoted_type);
+  promote_if_needed(b_promoted, static_cast<size_t>(b_num_elements),
+                    promoted_type);
   if (dtype != promoted_type) {
     grad_output_promoted =
         std::make_shared<Tensor>(grad_output_promoted->To(promoted_type));
   }
 
+  if (grad_output_promoted->NumElements() == 0) {
+    auto grad_a = std::make_shared<Tensor>(a_dims, promoted_type, device);
+    auto grad_b = std::make_shared<Tensor>(b_dims, promoted_type, device);
+    if (grad_a->NumElements() > 0) grad_a->Fill(0.0f);
+    if (grad_b->NumElements() > 0) grad_b->Fill(0.0f);
+    return {grad_a, grad_b};
+  }
+
+  // General bidirectional broadcast (`a_dims != out_dims`): compute full-shape
+  // unreduced gradients in one fused strided pass, then sum-reduce along each
+  // operand's broadcasted/prepended dimensions via SumForward.
+  if (!ShapesEqual(a_dims, out_dims)) {
+    auto full_a = std::make_shared<Tensor>(out_dims, promoted_type, device);
+    auto full_b = std::make_shared<Tensor>(out_dims, promoted_type, device);
+    const auto &stream =
+        dynamic_cast<infini_train::core::cuda::CudaStream *>(
+            infini_train::core::GetDeviceGuardImpl(device.type())
+                ->GetStream(device))
+            ->cuda_stream();
+    std::shared_ptr<Tensor> go_eff = grad_output_promoted;
+    std::shared_ptr<Tensor> a_eff = a_promoted;
+    std::shared_ptr<Tensor> b_eff = b_promoted;
+    BroadcastMeta meta{};
+    if (!TryBuildBroadcastMeta(out_dims, go_eff->Strides(), a_dims,
+                               a_eff ? &a_eff->Strides() : nullptr, b_dims,
+                               b_eff ? &b_eff->Strides() : nullptr,
+                               /*coalesce=*/true, &meta)) {
+      if (!go_eff->IsContiguous()) {
+        go_eff = core::EnsureContiguous(go_eff, "CUDA BinaryBackward",
+                                        "elementwise_rank_exceeds_8");
+      }
+      if (a_eff && !a_eff->IsContiguous()) {
+        a_eff = core::EnsureContiguous(a_eff, "CUDA BinaryBackward",
+                                       "elementwise_rank_exceeds_8");
+      }
+      if (b_eff && !b_eff->IsContiguous()) {
+        b_eff = core::EnsureContiguous(b_eff, "CUDA BinaryBackward",
+                                       "elementwise_rank_exceeds_8");
+      }
+      CHECK(TryBuildBroadcastMeta(out_dims, go_eff->Strides(), a_dims,
+                                  a_eff ? &a_eff->Strides() : nullptr, b_dims,
+                                  b_eff ? &b_eff->Strides() : nullptr,
+                                  /*coalesce=*/true, &meta));
+    }
+    const size_t numel = go_eff->NumElements();
+    dim3 block_dims = ChooseBlockDims(numel);
+    dim3 grid_dims(
+        std::min(CEIL_DIV(numel, block_dims.x), static_cast<size_t>(65535)));
+    switch (promoted_type) {
+      DISPATCH_CASE(
+          WRAP({
+            BinaryBackwardKernelNoBroadcast<float, FuncA, FuncB>
+                <<<grid_dims, block_dims, 0, stream>>>(
+                    static_cast<float *>(full_a->DataPtr()),
+                    static_cast<float *>(full_b->DataPtr()), fn_a, fn_b, meta,
+                    numel, static_cast<const float *>(go_eff->DataPtr()),
+                    a_eff ? static_cast<const float *>(a_eff->DataPtr())
+                          : nullptr,
+                    b_eff ? static_cast<const float *>(b_eff->DataPtr())
+                          : nullptr);
+          }),
+          DataType::kFLOAT32)
+      DISPATCH_CASE(
+          WRAP({
+            BinaryBackwardKernelNoBroadcast<nv_bfloat16, FuncA, FuncB>
+                <<<grid_dims, block_dims, 0, stream>>>(
+                    static_cast<nv_bfloat16 *>(full_a->DataPtr()),
+                    static_cast<nv_bfloat16 *>(full_b->DataPtr()), fn_a, fn_b,
+                    meta, numel,
+                    static_cast<const nv_bfloat16 *>(go_eff->DataPtr()),
+                    a_eff ? static_cast<const nv_bfloat16 *>(a_eff->DataPtr())
+                          : nullptr,
+                    b_eff ? static_cast<const nv_bfloat16 *>(b_eff->DataPtr())
+                          : nullptr);
+          }),
+          DataType::kBFLOAT16)
+      default:
+        LOG_LOC(FATAL, "CUDA binary backward: 'Unsupported data type'");
+    }
+    return {ReduceGradToShapeCuda(full_a, a_dims),
+            ReduceGradToShapeCuda(full_b, b_dims)};
+  }
+
   auto grad_a = std::make_shared<Tensor>(a_dims, promoted_type, device);
   auto grad_b = std::make_shared<Tensor>(b_dims, promoted_type, device);
 
-  // Only Fill(0) when broadcast is needed (atomicAdd requires zero-init).
-  // The no-broadcast fast path writes every element directly.
-  const bool needs_broadcast =
-      !ShapesEqual(a_dims, b_dims) || !ShapesEqual(a_dims, grad_output->Dims());
+  // Only Fill(0) grad_b when broadcast is needed (grad_a is written 1-to-1 at
+  // idx without atomics, so grad_a never needs Fill(0)!).
+  const bool needs_b_broadcast = !ShapesEqual(a_dims, b_dims);
 
   switch (promoted_type) {
     DISPATCH_CASE(WRAP({
-                    if (needs_broadcast) {
-                      grad_a->Fill(0.0f);
+                    if (needs_b_broadcast) {
                       grad_b->Fill(0.0f);
                     }
                     LaunchBackward<float>(fn_a, fn_b, grad_a, grad_b, a_dims,
@@ -1064,8 +1575,7 @@ std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> BinaryBackward(
                   }),
                   DataType::kFLOAT32)
     DISPATCH_CASE(WRAP({
-                    if (needs_broadcast) {
-                      grad_a->Fill(0.0f);
+                    if (needs_b_broadcast) {
                       grad_b->Fill(0.0f);
                     }
                     LaunchBackward<nv_bfloat16>(
