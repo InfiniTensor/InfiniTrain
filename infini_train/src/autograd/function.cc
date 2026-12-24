@@ -9,6 +9,7 @@
 #include "infini_train/include/autograd/grad_mode.h"
 #include "infini_train/include/common/hook.h"  // IWYU pragma: keep
 #include "infini_train/include/core/runtime/device_guard.h"
+#include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
@@ -125,6 +126,7 @@ void FunctionCtx::ReleaseVariables() {
   to_save_.clear();
   saved_tensor_entries_.clear();
   needs_input_grad_.clear();
+  autocast_input_dtypes_.clear();
   non_differentiable_.clear();
   forward_autocast_context_.reset();
 }
@@ -201,6 +203,15 @@ std::vector<std::shared_ptr<Tensor>> Function::Apply(
   // backward can explicitly restore the forward autocast context from
   // FunctionCtx if needed.
   ctx_.set_forward_autocast_context(GetCurrentAutocastContext());
+  if (record_context && ctx_.forward_autocast_context().enabled) {
+    ctx_.autocast_input_dtypes_.resize(input_tensors.size());
+    for (size_t idx = 0; idx < input_tensors.size(); ++idx) {
+      if (input_tensors[idx] &&
+          IsFloatingPointDType(input_tensors[idx]->Dtype())) {
+        ctx_.autocast_input_dtypes_[idx] = input_tensors[idx]->Dtype();
+      }
+    }
+  }
   auto compute_inputs = input_tensors;
   for (auto &t : compute_inputs) {
     tls_autocast_context.Autocast(type_, t);
@@ -336,6 +347,17 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
       autograd::NoGradGuard no_grad;
       // no_grad in autograd.Function.Backward()
       grad_inputs = Backward(grad_outputs_);
+      if (!ctx_.autocast_input_dtypes_.empty()) {
+        CHECK_EQ(grad_inputs.size(), ctx_.autocast_input_dtypes_.size());
+        for (size_t idx = 0; idx < grad_inputs.size(); ++idx) {
+          const auto dtype = ctx_.autocast_input_dtypes_[idx];
+          if (grad_inputs[idx] && dtype &&
+              grad_inputs[idx]->Dtype() != *dtype) {
+            grad_inputs[idx] =
+                std::make_shared<Tensor>(grad_inputs[idx]->To(*dtype));
+          }
+        }
+      }
     }
 
     // Call backward post-hooks
