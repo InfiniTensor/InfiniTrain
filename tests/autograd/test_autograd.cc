@@ -12,7 +12,6 @@
 #include "infini_train/include/autograd/function.h"
 #include "infini_train/include/autograd/linear.h"
 #include "infini_train/include/autograd/matmul.h"
-#include "infini_train/include/autograd/no_op.h"
 #include "infini_train/include/autograd/normalization.h"
 #include "infini_train/include/autograd/outer.h"
 #include "infini_train/include/autograd/reduction.h"
@@ -724,12 +723,12 @@ TEST_P(AutogradForwardTest, OrForward) {
   EXPECT_EQ(result.size(), 1);
 }
 
-TEST_P(AutogradForwardTest, NoOpForward) {
+TEST_P(AutogradForwardTest, ViewForward) {
   auto a = std::make_shared<Tensor>(std::vector<int64_t>{2, 3},
                                     DataType::kFLOAT32, GetDevice(), true);
   a->Fill(1.0f);
   auto result =
-      std::make_shared<autograd::NoOp>(std::vector<int64_t>{2, 3})->Apply({a});
+      std::make_shared<autograd::View>(std::vector<int64_t>{2, 3})->Apply({a});
   EXPECT_EQ(result.size(), 1);
   EXPECT_EQ(result[0]->Dims(), (std::vector<int64_t>{2, 3}));
 }

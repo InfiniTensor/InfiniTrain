@@ -20,12 +20,102 @@
 
 namespace infini_train::autograd {
 namespace {
+// A reshaped dimension can split a contiguous stride block, but cannot
+// combine blocks separated by gaps in storage.
+std::optional<std::vector<int64_t>> ViewStrides(
+    const Tensor &input, const std::vector<int64_t> &shape) {
+  if (shape == input.Dims()) return input.Strides();
+  if (input.IsContiguous()) return ComputeStrides(shape);
+  std::vector<int64_t> strides(shape.size());
+  int64_t out = static_cast<int64_t>(shape.size()) - 1;
+  int64_t block = 1;
+  int64_t inner_stride = input.Strides().back();
+  for (int64_t in = static_cast<int64_t>(input.Dims().size()) - 1; in >= 0;
+       --in) {
+    block *= input.Dims()[in];
+    if (in > 0 && (input.Dims()[in - 1] == 1 ||
+                   input.Strides()[in - 1] == block * inner_stride))
+      continue;
+    // Match whole output dimensions to this block, from right to left.
+    // A singleton can be assigned even after the block has been consumed.
+    int64_t used = 1;
+    while (out >= 0 && (used < block || shape[out] == 1)) {
+      strides[out] = used * inner_stride;
+      used *= shape[out--];
+    }
+    if (used != block) return std::nullopt;
+    if (in > 0) inner_stride = input.Strides()[in - 1];
+    block = 1;
+  }
+  if (out != -1) return std::nullopt;
+  return strides;
+}
+
+void InferShape(std::vector<int64_t> &shape, size_t numel) {
+  int64_t product = 1;
+  int64_t inferred = -1;
+  for (size_t i = 0; i < shape.size(); ++i) {
+    const auto extent = shape[i];
+    if (extent == -1) {
+      CHECK_EQ(inferred, -1) << "Multiple inferred dimensions";
+      inferred = static_cast<int64_t>(i);
+    } else {
+      CHECK_GE(extent, 0);
+      CHECK(extent == 0 ||
+            product <= std::numeric_limits<int64_t>::max() / extent);
+      product *= extent;
+    }
+  }
+  if (inferred >= 0) {
+    CHECK(product > 0 && numel % product == 0)
+        << "Ambiguous or invalid inferred dimension";
+    shape[inferred] = numel / product;
+  } else {
+    CHECK_EQ(static_cast<size_t>(product), numel);
+  }
+}
+
 std::shared_ptr<Tensor> DenseCopy(const Tensor &input) {
   auto result =
       std::make_shared<Tensor>(input.Dims(), input.Dtype(), input.GetDevice());
   result->CopyFrom(input);
   return result;
 }
+
+// The shape is already resolved. Backward must consider the gradient's own
+// strides, even when the forward was a zero-copy view.
+std::shared_ptr<Tensor> ReshapeStorage(const Tensor &input,
+                                       const std::vector<int64_t> &shape) {
+  if (auto strides = ViewStrides(input, shape)) {
+    return std::make_shared<Tensor>(input, 0, shape, *strides);
+  }
+  auto dense = DenseCopy(input);
+  return std::make_shared<Tensor>(*dense, 0, shape);
+}
+
+std::shared_ptr<Tensor> PermuteStorage(const Tensor &input,
+                                       const std::vector<int64_t> &order) {
+  std::vector<int64_t> dims, strides;
+  dims.reserve(order.size());
+  strides.reserve(order.size());
+  for (const auto axis : order) {
+    dims.push_back(input.Dims()[axis]);
+    strides.push_back(input.Strides()[axis]);
+  }
+  return std::make_shared<Tensor>(input, 0, dims, strides);
+}
+std::shared_ptr<Tensor> TransposeStorage(const Tensor &input, int64_t first,
+                                         int64_t second) {
+  const int64_t rank = input.Dims().size();
+  if (first < 0) first += rank;
+  if (second < 0) second += rank;
+  CHECK(first >= 0 && first < rank && second >= 0 && second < rank);
+  std::vector<int64_t> order(rank);
+  std::iota(order.begin(), order.end(), 0);
+  std::swap(order[first], order[second]);
+  return PermuteStorage(input, order);
+}
+
 }  // namespace
 std::vector<std::shared_ptr<Tensor>> Tril::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
@@ -65,6 +155,55 @@ std::vector<std::shared_ptr<Tensor>> Triu::Backward(
       {device, "TriuBackward"}, grad_output, diagonal_)};
 }
 
+bool View::SupportsStridedInput(const Tensor &) const { return true; }
+bool View::SupportsStridedGradOutput(const Tensor &) const { return true; }
+
+std::vector<std::shared_ptr<Tensor>> View::Forward(
+    const std::vector<std::shared_ptr<Tensor>> &inputs) {
+  CHECK_EQ(inputs.size(), 1);
+  const auto &input = *inputs[0];
+  InferShape(shape_, input.NumElements());
+  if (strides_) {
+    return {std::make_shared<Tensor>(input, 0, shape_, *strides_)};
+  }
+  auto strides = ViewStrides(input, shape_);
+  CHECK(strides) << "View cannot merge dimensions across a stride gap";
+  return {std::make_shared<Tensor>(input, 0, shape_, *strides)};
+}
+
+void View::SetupContext(const std::vector<std::shared_ptr<Tensor>> &inputs,
+                        const std::vector<std::shared_ptr<Tensor>> &) {
+  input_shape_ = inputs[0]->Dims();
+}
+
+std::vector<std::shared_ptr<Tensor>> View::Backward(
+    const std::vector<std::shared_ptr<Tensor>> &grads) {
+  CHECK_EQ(grads.size(), 1);
+  return {ReshapeStorage(*grads[0], input_shape_)};
+}
+
+bool Reshape::SupportsStridedInput(const Tensor &) const { return true; }
+bool Reshape::SupportsStridedGradOutput(const Tensor &) const { return true; }
+
+std::vector<std::shared_ptr<Tensor>> Reshape::Forward(
+    const std::vector<std::shared_ptr<Tensor>> &inputs) {
+  CHECK_EQ(inputs.size(), 1);
+  const auto &input = *inputs[0];
+  InferShape(shape_, input.NumElements());
+  return {ReshapeStorage(input, shape_)};
+}
+
+void Reshape::SetupContext(const std::vector<std::shared_ptr<Tensor>> &inputs,
+                           const std::vector<std::shared_ptr<Tensor>> &) {
+  input_shape_ = inputs[0]->Dims();
+}
+
+std::vector<std::shared_ptr<Tensor>> Reshape::Backward(
+    const std::vector<std::shared_ptr<Tensor>> &grads) {
+  CHECK_EQ(grads.size(), 1);
+  return {ReshapeStorage(*grads[0], input_shape_)};
+}
+
 bool Contiguous::SupportsStridedInput(const Tensor &) const { return true; }
 bool Contiguous::SupportsStridedGradOutput(const Tensor &) const {
   return true;
@@ -83,23 +222,42 @@ std::vector<std::shared_ptr<Tensor>> Contiguous::Backward(
   return {grads[0]};
 }
 
-std::vector<std::shared_ptr<Tensor>> Transpose::Forward(
-    const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
-  CHECK_EQ(input_tensors.size(), 1);
-  const auto &input = input_tensors[0];
+bool Transpose::SupportsStridedInput(const Tensor &) const { return true; }
+bool Transpose::SupportsStridedGradOutput(const Tensor &) const { return true; }
+bool Permute::SupportsStridedGradOutput(const Tensor &) const { return true; }
 
-  auto device = input->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "TransposeForward"}, input, dim0_, dim1_)};
+std::vector<std::shared_ptr<Tensor>> Transpose::Forward(
+    const std::vector<std::shared_ptr<Tensor>> &inputs) {
+  return {TransposeStorage(*inputs.at(0), dim0_, dim1_)};
 }
 
 std::vector<std::shared_ptr<Tensor>> Transpose::Backward(
-    const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
-  const auto &grad_output = grad_outputs[0];
+    const std::vector<std::shared_ptr<Tensor>> &grads) {
+  return {TransposeStorage(*grads.at(0), dim0_, dim1_)};
+}
 
-  auto device = grad_output->GetDevice().type();
-  return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "TransposeBackward"}, grad_output, dim0_, dim1_)};
+bool Permute::SupportsStridedInput(const Tensor &) const { return true; }
+
+std::vector<std::shared_ptr<Tensor>> Permute::Forward(
+    const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
+  const auto &input = input_tensors[0];
+  CHECK_EQ(order_.size(), input->Dims().size());
+  const auto rank = static_cast<int64_t>(order_.size());
+  inverse_.assign(rank, -1);
+  for (int64_t i = 0; i < rank; ++i) {
+    auto &axis = order_[i];
+    if (axis < 0) axis += rank;
+    CHECK_GE(axis, 0);
+    CHECK_LT(axis, rank);
+    CHECK_EQ(inverse_[axis], -1) << "Duplicate permutation axis";
+    inverse_[axis] = i;
+  }
+  return {PermuteStorage(*input, order_)};
+}
+
+std::vector<std::shared_ptr<Tensor>> Permute::Backward(
+    const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
+  return {PermuteStorage(*grad_outputs[0], inverse_)};
 }
 
 std::vector<std::shared_ptr<Tensor>> Mask::Forward(
@@ -108,6 +266,8 @@ std::vector<std::shared_ptr<Tensor>> Mask::Forward(
   const auto &input = input_tensors[0];
 
   auto device = input->GetDevice().type();
+  mask_ = mask_->Contiguous();
+  ctx_.SaveForBackward({mask_});
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
       {device, "MaskForward"}, input, mask_, value_)};
 }
@@ -118,7 +278,7 @@ std::vector<std::shared_ptr<Tensor>> Mask::Backward(
 
   auto device = grad_output->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "MaskBackward"}, grad_output, mask_)};
+      {device, "MaskBackward"}, grad_output, ctx_.GetSavedTensors().at(0))};
 }
 
 std::vector<std::shared_ptr<Tensor>> RepeatInterleave::Forward(

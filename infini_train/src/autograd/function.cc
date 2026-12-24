@@ -56,7 +56,8 @@ void LogLayoutPayload(std::string_view type, std::string_view region,
                       bool backward) {
   if (type != Contiguous::kType && type != Transpose::kType &&
       type != Slice::kType && type != Split::kType &&
-      type != RepeatInterleave::kType && type != Stack::kType)
+      type != RepeatInterleave::kType && type != Stack::kType &&
+      type != View::kType && type != Reshape::kType && type != Permute::kType)
     return;
 
   // Split may have unused outputs with no incoming gradient.

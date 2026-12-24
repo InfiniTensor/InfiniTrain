@@ -41,6 +41,52 @@ class Triu : public Function {
   int64_t diagonal_ = 0;
 };
 
+class View : public Function {
+ public:
+  static constexpr char kType[] = "ViewFunction";
+
+  explicit View(const std::vector<int64_t> &shape)
+      : Function(kType), shape_(shape) {}
+  // Squeeze and Unsqueeze preserve the strides of the untouched axes.
+  View(const std::vector<int64_t> &shape, const std::vector<int64_t> &strides)
+      : Function(kType), shape_(shape), strides_(strides) {}
+  bool SupportsStridedInput(const Tensor &) const override;
+  bool SupportsStridedGradOutput(const Tensor &) const override;
+  std::vector<std::shared_ptr<Tensor>> Forward(
+      const std::vector<std::shared_ptr<Tensor>> &inputs) override;
+  void SetupContext(
+      const std::vector<std::shared_ptr<Tensor>> &inputs,
+      const std::vector<std::shared_ptr<Tensor>> &outputs) override;
+  std::vector<std::shared_ptr<Tensor>> Backward(
+      const std::vector<std::shared_ptr<Tensor>> &grads) override;
+
+ private:
+  std::vector<int64_t> shape_;
+  std::optional<std::vector<int64_t>> strides_;
+  std::vector<int64_t> input_shape_;
+};
+
+class Reshape : public Function {
+ public:
+  static constexpr char kType[] = "ReshapeFunction";
+
+  explicit Reshape(const std::vector<int64_t> &shape)
+      : Function(kType), shape_(shape) {}
+  bool SupportsStridedInput(const Tensor &) const override;
+  bool SupportsStridedGradOutput(const Tensor &) const override;
+  std::vector<std::shared_ptr<Tensor>> Forward(
+      const std::vector<std::shared_ptr<Tensor>> &inputs) override;
+  void SetupContext(
+      const std::vector<std::shared_ptr<Tensor>> &inputs,
+      const std::vector<std::shared_ptr<Tensor>> &outputs) override;
+  std::vector<std::shared_ptr<Tensor>> Backward(
+      const std::vector<std::shared_ptr<Tensor>> &grads) override;
+
+ private:
+  std::vector<int64_t> shape_;
+  std::vector<int64_t> input_shape_;
+};
+
 class Contiguous : public Function {
  public:
   static constexpr char kType[] = "ContiguousFunction";
@@ -60,6 +106,8 @@ class Transpose : public Function {
 
   Transpose(int64_t dim0, int64_t dim1)
       : Function(kType), dim0_(dim0), dim1_(dim1) {}
+  bool SupportsStridedInput(const Tensor &input) const override;
+  bool SupportsStridedGradOutput(const Tensor &) const override;
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
   std::vector<std::shared_ptr<Tensor>> Backward(
@@ -68,6 +116,24 @@ class Transpose : public Function {
  private:
   int64_t dim0_ = 0;
   int64_t dim1_ = 0;
+};
+
+class Permute : public Function {
+ public:
+  static constexpr char kType[] = "PermuteFunction";
+
+  explicit Permute(const std::vector<int64_t> &order)
+      : Function(kType), order_(order) {}
+  bool SupportsStridedInput(const Tensor &) const override;
+  bool SupportsStridedGradOutput(const Tensor &) const override;
+  std::vector<std::shared_ptr<Tensor>> Forward(
+      const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
+  std::vector<std::shared_ptr<Tensor>> Backward(
+      const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
+
+ private:
+  std::vector<int64_t> order_;
+  std::vector<int64_t> inverse_;
 };
 
 class Mask : public Function {

@@ -30,11 +30,9 @@ struct PrivateUse1BackendState {
 PrivateUse1BackendState g_backend_state;
 std::mutex g_backend_mutex;
 
-constexpr std::array<std::string_view, 4> kRequiredKernels = {
+constexpr std::array<std::string_view, 2> kRequiredKernels = {
     "Cast",
     "Fill",
-    "NoOpForward",
-    "NoOpBackward",
 };
 
 bool IsValidBackendName(std::string_view name) {

@@ -54,6 +54,63 @@ TEST_P(TensorOpTest, Detach) {
   EXPECT_EQ(data->output_idx(), 0);
 }
 
+TEST_P(TensorOpTest, TransposedReshapeCopiesOnlyAcrossStrideGaps) {
+  const float data[]{1, 2, 3, 4, 5, 6};
+  auto x = std::make_shared<Tensor>(data, std::vector<int64_t>{2, 3},
+                                    DataType::kFLOAT32, GetDevice());
+  x->set_requires_grad(true);
+  auto t = x->Transpose(0, 1);
+  auto alias = t->Reshape({3, 1, -1});
+  EXPECT_TRUE(alias->SharesStorageWith(*x));
+  auto view = t->View({3, 1, 2});
+  EXPECT_TRUE(view->SharesStorageWith(*x));
+  EXPECT_EQ(alias->Strides(), view->Strides());
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  EXPECT_DEATH(t->View({2, -1}), "stride gap");
+
+  auto packed = t->Reshape({2, -1});
+  ASSERT_NE(packed->grad_fn(), nullptr);
+  EXPECT_EQ(packed->grad_fn()->type(), "ReshapeFunction");
+  EXPECT_EQ(packed->Dims(), x->Dims());
+  EXPECT_TRUE(packed->IsContiguous());
+  EXPECT_FALSE(packed->SharesStorageWith(*x));
+  EXPECT_NE(packed->MutationCounter(), x->MutationCounter());
+  test::ExpectTensorFloatEqual(packed, {1, 4, 2, 5, 3, 6});
+
+  auto grad = std::make_shared<Tensor>(data, std::vector<int64_t>{3, 2},
+                                       DataType::kFLOAT32, GetDevice());
+  packed->Backward(grad->Transpose(0, 1));
+  test::ExpectTensorFloatEqual(x->grad(), {1, 5, 4, 3, 2, 6});
+}
+
+TEST_P(TensorOpTest, ReshapeScalarAndEmptyInference) {
+  auto scalar = std::make_shared<Tensor>(std::vector<int64_t>{},
+                                         DataType::kFLOAT32, GetDevice(), true);
+  auto result = scalar->View({1, -1})->Reshape({});
+  EXPECT_TRUE(result->SharesStorageWith(*scalar));
+  result->Backward();
+  test::ExpectTensorFloatEqual(scalar->grad(), 1.f);
+
+  auto empty = std::make_shared<Tensor>(std::vector<int64_t>{2, 0, 3},
+                                        DataType::kFLOAT32, GetDevice());
+  auto view = empty->View({-1, 6});
+  EXPECT_EQ(view->Dims(), (std::vector<int64_t>{0, 6}));
+  EXPECT_TRUE(view->SharesStorageWith(*empty));
+  EXPECT_EQ(view->Contiguous().get(), view.get());
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  EXPECT_DEATH(empty->Reshape({0, -1}), "Ambiguous");
+  EXPECT_DEATH(scalar->View({-1, -1}), "Multiple inferred");
+}
+
+TEST_P(TensorOpTest, ReshapePacksWhenDimensionsCrossStrideGaps) {
+  const float data[]{1, 2, 3, 4, 5, 6};
+  auto base = std::make_shared<Tensor>(data, std::vector<int64_t>{2, 3},
+                                       DataType::kFLOAT32, GetDevice());
+  auto flat = base->Permute({1, 0})->Reshape({6});
+  EXPECT_NE(flat->DataPtr(), base->DataPtr());
+  test::ExpectTensorFloatEqual(flat, {1, 4, 2, 5, 3, 6});
+}
+
 TEST_P(TensorOpTest, SavedAliasDetectsMutation) {
   auto x = std::make_shared<Tensor>(std::vector<int64_t>{1}, DataType::kFLOAT32,
                                     GetDevice(), true);
@@ -80,6 +137,34 @@ TEST_P(TensorOpTest, ExplicitFloatingCastBackpropagatesToSource) {
   optimizers::Adam adam(std::vector<std::shared_ptr<Tensor>>{x}, 0.01f);
   adam.Step();
   test::ExpectTensorNear(x, 2.99f, 2e-6f);
+}
+
+TEST_P(TensorOpTest, CoalescedAndIrregularHighRanks) {
+  const float data[]{1, 2, 3, 4, 5, 6, 7, 8};
+  const std::vector<int64_t> shape{1, 1, 1, 1, 2, 1, 2, 1, 1, 2};
+  auto x =
+      std::make_shared<Tensor>(data, shape, DataType::kFLOAT32, GetDevice());
+  auto v = x->Transpose(4, 9);
+  const std::vector<float> want{1, 5, 3, 7, 2, 6, 4, 8};
+  test::ExpectTensorFloatEqual(v->Contiguous(), want);
+  auto low = v->ToData(DataType::kBFLOAT16);
+  test::ExpectTensorFloatEqual(
+      std::make_shared<Tensor>(low.ToData(DataType::kFLOAT32)), want);
+  v->Fill(4.f);
+  test::ExpectTensorFloatEqual(x, 4.f);
+
+  std::vector<int64_t> dims(9, 2);
+  std::vector<float> values(512), expected(512);
+  for (int i = 0; i < 512; ++i) {
+    values[i] = static_cast<float>(i);
+    int offset = 0;
+    for (int j = 0; j < 9; ++j) offset = offset * 2 + ((i >> j) & 1);
+    expected[i] = static_cast<float>(offset);
+  }
+  auto y = std::make_shared<Tensor>(values.data(), dims, DataType::kFLOAT32,
+                                    GetDevice());
+  test::ExpectTensorFloatEqual(
+      y->Permute({8, 7, 6, 5, 4, 3, 2, 1, 0})->Contiguous(), expected);
 }
 
 TEST_P(TensorOpTest, ContiguousPreservesIdentityOrCopiesLogicalRows) {

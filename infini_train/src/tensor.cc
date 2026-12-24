@@ -24,7 +24,6 @@
 #include "infini_train/include/autograd/gather.h"
 #include "infini_train/include/autograd/grad_mode.h"
 #include "infini_train/include/autograd/matmul.h"
-#include "infini_train/include/autograd/no_op.h"
 #include "infini_train/include/autograd/outer.h"
 #include "infini_train/include/autograd/reduction.h"
 #include "infini_train/include/autograd/transform.h"
@@ -824,8 +823,13 @@ std::shared_ptr<Tensor> Tensor::RepeatInterleave(int64_t repeat, int64_t dim) {
       ->Apply({shared_from_this()})[0];
 }
 
+std::shared_ptr<Tensor> Tensor::Reshape(const std::vector<int64_t> &shape) {
+  return std::make_shared<autograd::Reshape>(shape)->Apply(
+      {shared_from_this()})[0];
+}
+
 std::shared_ptr<Tensor> Tensor::View(const std::vector<int64_t> &dims) {
-  return std::make_shared<autograd::NoOp>(dims)->Apply({shared_from_this()})[0];
+  return std::make_shared<autograd::View>(dims)->Apply({shared_from_this()})[0];
 }
 
 std::shared_ptr<Tensor> Tensor::Contiguous() {
@@ -854,10 +858,14 @@ int64_t Tensor::MatrixRowStride() const {
 }
 
 std::shared_ptr<Tensor> Tensor::Flatten(int64_t start, int64_t end) {
-  auto ndim = dims_.size();
+  const auto ndim = static_cast<int64_t>(dims_.size());
+  if (ndim == 0) {
+    CHECK((start == 0 || start == -1) && (end == 0 || end == -1));
+    return View({1});
+  }
   auto start_dim = start >= 0 ? start : start + ndim;
   auto end_dim = end >= 0 ? end : end + ndim;
-  CHECK(start_dim >= 0 && end_dim >= start_dim && end_dim <= ndim);
+  CHECK(start_dim >= 0 && end_dim >= start_dim && end_dim < ndim);
 
   std::vector<int64_t> new_shape;
   int64_t flatten_size = 1;
@@ -872,23 +880,27 @@ std::shared_ptr<Tensor> Tensor::Flatten(int64_t start, int64_t end) {
     }
   }
 
-  return Contiguous()->View(new_shape);
+  return Reshape(new_shape);
 }
 
 std::shared_ptr<Tensor> Tensor::Squeeze(int64_t dim) {
+  if (dims_.empty()) {
+    CHECK(dim == -1 || dim == 0);
+    return View({});
+  }
   std::vector<int64_t> new_shape = dims_;
   if (dim < 0) {
     dim += new_shape.size();
   }
   CHECK_GE(dim, 0);
   CHECK_LT(dim, new_shape.size());
-  CHECK_EQ(new_shape[dim], 1)
-      << "Cannot squeeze dim " << dim << " because size (" << new_shape[dim]
-      << ") != 1.";
+  if (new_shape[dim] != 1) return View(new_shape);
 
   new_shape.erase(new_shape.begin() + dim);
-
-  return Contiguous()->View(new_shape);
+  auto strides = strides_;
+  strides.erase(strides.begin() + dim);
+  return std::make_shared<autograd::View>(new_shape, strides)
+      ->Apply({shared_from_this()})[0];
 }
 
 std::shared_ptr<Tensor> Tensor::Unsqueeze(int64_t dim) {
@@ -900,8 +912,16 @@ std::shared_ptr<Tensor> Tensor::Unsqueeze(int64_t dim) {
 
   std::vector<int64_t> new_shape = dims_;
   new_shape.insert(new_shape.begin() + dim, 1);
-
-  return Contiguous()->View(new_shape);
+  auto strides = strides_;
+  int64_t stride = 1;
+  if (dim < static_cast<int64_t>(dims_.size())) {
+    CHECK(dims_[dim] == 0 ||
+          strides_[dim] <= std::numeric_limits<int64_t>::max() / dims_[dim]);
+    stride = dims_[dim] * strides_[dim];
+  }
+  strides.insert(strides.begin() + dim, stride);
+  return std::make_shared<autograd::View>(new_shape, strides)
+      ->Apply({shared_from_this()})[0];
 }
 
 std::shared_ptr<Tensor> Tensor::Slice(const std::vector<int64_t> &starts,
@@ -927,6 +947,11 @@ std::shared_ptr<Tensor> Tensor::Slice(int64_t dim, int64_t start, int64_t end,
   ends[dim] = end;
   steps[dim] = step;
   return Slice(starts, ends, steps);
+}
+
+std::shared_ptr<Tensor> Tensor::Permute(const std::vector<int64_t> &order) {
+  return std::make_shared<autograd::Permute>(order)->Apply(
+      {shared_from_this()})[0];
 }
 
 std::shared_ptr<Tensor> Tensor::Transpose(int dim0, int dim1) {

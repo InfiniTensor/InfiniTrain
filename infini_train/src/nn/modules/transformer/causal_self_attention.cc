@@ -257,7 +257,8 @@ std::vector<std::shared_ptr<infini_train::Tensor>> CausalSelfAttention::Forward(
 
   std::shared_ptr<Tensor> y;
   if (use_context_parallel) {
-    y = parallel::AttnForwardFuncWithCP(q, k, v, mask);
+    y = parallel::AttnForwardFuncWithCP(q->Contiguous(), k->Contiguous(),
+                                        v->Contiguous(), mask);
   } else {
     // Keep the non-CP path equivalent to the original attention
     // implementation; the shared helper is only for CP backends.
