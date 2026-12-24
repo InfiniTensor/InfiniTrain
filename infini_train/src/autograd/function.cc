@@ -150,6 +150,18 @@ const std::vector<bool> &FunctionCtx::needs_input_grad() const {
   return needs_input_grad_;
 }
 
+bool FunctionCtx::OwnsSavedTensor(size_t index) const {
+  const auto &entry = saved_tensor_entries_.at(index);
+  // Exclude saved-tensor hooks, views, external owners and any other
+  // outstanding saved versions (including aliases held by checkpointing).
+  return entry.tensor && entry.tensor.use_count() == 1 &&
+         entry.tensor->OwnsStorage() && entry.mutation_counter.use_count() == 2;
+}
+
+void FunctionCtx::ReleaseSavedTensor(size_t index) {
+  saved_tensor_entries_.at(index).tensor.reset();
+}
+
 void FunctionCtx::SaveForBackward(
     const std::vector<std::shared_ptr<Tensor>> &tensors) {
   to_save_ = tensors;
@@ -464,6 +476,29 @@ bool Function::IsExecutingBackward() const {
   return active_backward_edges && active_backward_edges->contains(this);
 }
 
+// Only the last incoming edge may absorb a private accumulated gradient.
+// Return it as the producer's normal result. BackwardPartial will put it
+// back in the same slot and account for this edge exactly once.
+std::shared_ptr<Tensor> Function::TakePendingAddGradient(const Tensor &like) {
+  if (!IsExecutingBackward() || HasBackwardHooks() || next_functions_.empty())
+    return nullptr;
+  auto &[node, idx] = next_functions_[0];
+  if (!node || idx != 0 || node->type() != "AddFunction" ||
+      node->HasBackwardHooks() || !node->IsExecutingBackward() ||
+      node->grad_outputs_.size() != 1 || node->grad_outputs_reached_ != 1 ||
+      active_backward_edges->at(node.get()) != node->dependencies_reached_ + 1)
+    return nullptr;
+  auto &g = node->grad_outputs_[0];
+  if (!g || g.use_count() != 1 || !g->OwnsStorage() ||
+      g->MutationCounter().use_count() != 1 || !g->IsContiguous() ||
+      g->requires_grad() || g->GetDevice() != like.GetDevice() ||
+      g->Dtype() != like.Dtype() || g->Dims() != like.Dims())
+    return nullptr;
+  --node->grad_outputs_reached_;
+  g->MarkModified();
+  return std::move(g);
+}
+
 void Function::BackwardFromRoot(const std::shared_ptr<Tensor> &gradient,
                                 int output) {
   // Count edges reachable from this loss. An unused split branch may still
@@ -538,6 +573,9 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
     auto kernel =
         Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
     kernel.Call<void>(grad_output, 1.0f, grad_outputs_.at(grad_output_idx));
+    // The queued add is the last read on the current stream. Do not
+    // pin its source for the entire recursive descent through the graph.
+    grad_output.reset();
   }
   ++dependencies_reached_;
   const int expected = active_backward_edges ? active_backward_edges->at(this)

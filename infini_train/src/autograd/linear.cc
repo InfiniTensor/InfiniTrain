@@ -94,6 +94,8 @@ void Linear::SetupContext(
 
 std::vector<std::shared_ptr<Tensor>> Linear::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
+  const bool release_weight =
+      IsExecutingBackward() && !HasBackwardHooks() && ctx_.OwnsSavedTensor(1);
   auto saved_tensors = ctx_.GetSavedTensors();
   CHECK_EQ(saved_tensors.size(), 2);
   const auto &input = saved_tensors[0];
@@ -125,6 +127,12 @@ std::vector<std::shared_ptr<Tensor>> Linear::Backward(
     grad_input =
         linear::BackwardInput(weight, gemm_grad, /*transpose=*/true,
                               in_features_, out_features_, input_dims_);
+  }
+  // After dX has been queued on this stream, dW no longer needs the
+  // private autocast copy. Leave shared parameters and saved hooks alone.
+  if (release_weight && weight->GetDevice().IsCUDA()) {
+    ctx_.ReleaseSavedTensor(1);
+    saved_tensors[1].reset();
   }
   if (need_grad_weight) {
     grad_weight = linear::BackwardWeight(input, gemm_grad, /*transpose=*/true,

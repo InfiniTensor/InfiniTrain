@@ -7,6 +7,7 @@
 
 #include "glog/logging.h"
 
+#include "infini_train/include/autograd/linear.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
@@ -507,6 +508,18 @@ std::vector<std::shared_ptr<Tensor>> Add::Backward(
   if (a_dims_ == b_dims_) {
     if (!grad_output->IsContiguous())
       return {grad_output->Detach(), grad_output->Detach()};
+    // A residual add and its bias-free projection both consume dY read-only.
+    // The engine copies shared buffers before accumulating a second edge.
+    if (grad_output->GetDevice().IsCUDA() && !HasBackwardHooks()) {
+      for (size_t i = 0; i < 2; ++i) {
+        auto projection = std::dynamic_pointer_cast<Linear>(InputFunction(i));
+        auto residual = std::dynamic_pointer_cast<Add>(InputFunction(1 - i));
+        if (projection && projection->CanUseBf16GradOutput() && residual &&
+            !residual->HasBackwardHooks()) {
+          return {grad_output->Detach(), grad_output->Detach()};
+        }
+      }
+    }
   }
 
   auto device = grad_output->GetDevice().type();

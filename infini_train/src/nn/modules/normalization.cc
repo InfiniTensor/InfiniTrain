@@ -21,6 +21,41 @@
 #include "infini_train/include/tensor.h"
 
 namespace infini_train::nn {
+namespace {
+using TensorPtr = std::shared_ptr<Tensor>;
+class DenseRMSNormalize : public autograd::Function {
+ public:
+  explicit DenseRMSNormalize(float eps)
+      : Function("DenseRMSNormalizeFunction"), eps_(eps) {}
+  std::vector<TensorPtr> Forward(
+      const std::vector<TensorPtr> &inputs) override {
+    return Dispatcher::Instance().Call<std::vector<TensorPtr>>(
+        {inputs[0]->GetDevice().type(), "WeightedRMSNormalizeDenseForward"},
+        inputs[0], inputs[1], eps_);
+  }
+  void SetupContext(const std::vector<TensorPtr> &inputs,
+                    const std::vector<TensorPtr> &outputs) override {
+    ctx_.MarkNonDifferentiable({outputs[1], outputs[2]});
+    ctx_.SaveForBackward({inputs[0], inputs[1], outputs[1], outputs[2]});
+  }
+  std::vector<TensorPtr> Backward(
+      const std::vector<TensorPtr> &grads) override {
+    const auto saved = ctx_.GetSavedTensors();
+    TensorPtr residual;
+    if (ctx_.needs_input_grad()[0] &&
+        !std::getenv("INFINITRAIN_DISABLE_RESIDUAL_GRAD"))
+      residual = TakePendingAddGradient(*saved[0]);
+    return Dispatcher::Instance().Call<std::vector<TensorPtr>>(
+        {saved[0]->GetDevice().type(), "WeightedRMSNormalizeDenseBackward"},
+        saved[0], saved[1], saved[2], saved[3], grads[0],
+        static_cast<bool>(ctx_.needs_input_grad()[0]),
+        static_cast<bool>(ctx_.needs_input_grad()[1]), residual);
+  }
+
+ private:
+  float eps_;
+};
+}  // namespace
 LayerNorm::LayerNorm(const std::vector<int64_t> &normalized_shape, float eps,
                      Device device)
     : CloneableModule(kType), eps_(eps) {
@@ -98,6 +133,20 @@ std::vector<std::shared_ptr<Tensor>> RMSNorm::Forward(
     auto normalized = fp->Mul(fp->Pow(2)->Mean(-1, true)->Add(eps_)->Rsqrt());
     auto rounded = std::make_shared<Tensor>(normalized->To(input->Dtype()));
     return {rounded->Mul(weight)};
+  }
+  // Keep the existing dtype policy: under BF16 autocast the normalization
+  // arithmetic is promoted to FP32, as in the composite Pow/Rsqrt path.
+  if (input->GetDevice().IsCUDA() && GetCurrentAutocastContext().enabled &&
+      input->IsContiguous() && input->Dtype() == DataType::kFLOAT32 &&
+      weight->Dtype() == DataType::kFLOAT32 && !input->Dims().empty() &&
+      input->NumElements() > 0 && weight->IsContiguous() &&
+      weight->Dims().size() == 1 &&
+      input->Dims().back() == weight->NumElements() &&
+      weight->GetDevice() == input->GetDevice() &&
+      input->NumElements() / input->Dims().back() <= 64LL * 65535) {
+    // Save the residual and row statistics, without a full normalized copy.
+    auto fn = std::make_shared<DenseRMSNormalize>(eps_);
+    return {fn->Apply({input, weight})[0]};
   }
   if (!input->IsContiguous() && !input->Dims().empty() &&
       input->Dims().size() <= 8 && input->NumElements() > 0 &&

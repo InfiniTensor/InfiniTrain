@@ -137,6 +137,38 @@ TEST_P(TransformerModuleTest, RMSNorm) {
   EXPECT_EQ(output[0]->Dims(), input->Dims());
 }
 
+TEST_P(TransformerModuleTest, DenseRMSMatchesCompositeUnderAutocast) {
+  if (!GetDevice().IsCUDA()) GTEST_SKIP();
+  constexpr int width = 513;
+  std::vector<float> values(3 * width);
+  for (size_t i = 0; i < values.size(); ++i)
+    values[i] = std::sin(static_cast<float>(i));
+  auto x =
+      std::make_shared<Tensor>(values.data(), std::vector<int64_t>{3, width},
+                               DataType::kFLOAT32, GetDevice())
+          ->RequiresGrad();
+  auto ref_input = x->Detach()->RequiresGrad();
+  auto rms = std::make_shared<nn::RMSNorm>(width, 1e-5f, GetDevice());
+  auto reference = (*rms)({ref_input})[0];
+  std::shared_ptr<Tensor> fused;
+  {
+    AutocastGuard guard(GetDevice().type(), DataType::kBFLOAT16);
+    fused = (*rms)({x})[0];
+  }
+  auto before = reference->To(Device());
+  auto after = fused->To(Device());
+  EXPECT_EQ(
+      std::memcmp(before.DataPtr(), after.DataPtr(), before.SizeInBytes()), 0);
+  auto dy = x->Detach()->Cos();
+  reference->Backward(dy);
+  fused->Backward(dy);
+  auto expected = ref_input->grad()->To(Device());
+  auto actual = x->grad()->To(Device());
+  for (size_t i = 0; i < values.size(); ++i)
+    EXPECT_NEAR(static_cast<const float *>(expected.DataPtr())[i],
+                static_cast<const float *>(actual.DataPtr())[i], 1e-5f);
+}
+
 TEST_P(TransformerModuleTest, GPT2MLP) {
   SKIP_CPU();
   nn::TransformerConfig config;

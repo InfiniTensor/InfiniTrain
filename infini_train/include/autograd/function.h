@@ -66,6 +66,10 @@ class FunctionCtx {
 
   std::vector<std::shared_ptr<Tensor>> GetSavedTensors() const;
 
+  // Query before GetSavedTensors creates temporary references.
+  bool OwnsSavedTensor(size_t index) const;
+  void ReleaseSavedTensor(size_t index);
+
   void MarkNonDifferentiable(
       const std::vector<std::shared_ptr<Tensor>> &outputs);
 
@@ -152,6 +156,7 @@ class Function : public std::enable_shared_from_this<Function> {
  protected:
   bool IsExecutingBackward() const;
   std::shared_ptr<Function> InputFunction(size_t index) const;
+  std::shared_ptr<Tensor> TakePendingAddGradient(const Tensor &like);
   FunctionCtx ctx_;
 
  private:
