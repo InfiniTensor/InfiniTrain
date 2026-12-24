@@ -1,0 +1,43 @@
+--- clang-tidy ---
+Full scan database: 207 compile commands in <home>/qiyuan2026/lint-tidy/clang-tidy-full
++ /usr/bin/run-clang-tidy-18 -p <home>/qiyuan2026/lint-tidy/clang-tidy-full -config-file <repo>/.clang-tidy -j 3 -quiet -load <home>/qiyuan2026/clang-tidy-plugin/InfiniTrainTidy.so
+Unique diagnostics: 0; raw diagnostics: 0; duplicates removed: 0.
+Raw log: <home>/qiyuan2026/lint-tidy/clang-tidy-report/clang-tidy-raw.txt
+Deduplicated report: <home>/qiyuan2026/lint-tidy/clang-tidy-report/clang-tidy-unique.txt
+
+--- iwyu ---
++ /usr/bin/iwyu_tool -j 3 -p <home>/qiyuan2026/lint-iwyu <184 translation units> -- -Xiwyu --cxx17ns -Xiwyu --mapping_file=<repo>/scripts/iwyu.imp -Xiwyu --error=1
+
+--- black ---
+All done! ✨ 🍰 ✨
+17 files would be left unchanged.
+
+--- unit-analysis ---
+test_distinguish_move_table_and_transfer (test_analysis.Trace.test_distinguish_move_table_and_transfer) ... ok
+test_incomplete_or_overlapping_intervals (test_analysis.Trace.test_incomplete_or_overlapping_intervals) ... ok
+test_missing_or_misplaced_positive_control (test_analysis.Trace.test_missing_or_misplaced_positive_control) ... ok
+test_reject_corrupt_steps (test_analysis.Trials.test_reject_corrupt_steps) ... ok
+test_reject_different_reference_binary (test_analysis.Trials.test_reject_different_reference_binary) ... ok
+test_reject_invalid_limits (test_analysis.Trials.test_reject_invalid_limits) ... ok
+test_reject_unfinished_or_duplicated_runs (test_analysis.Trials.test_reject_unfinished_or_duplicated_runs) ... ok
+test_warmup_counts_for_loss_only (test_analysis.Trials.test_warmup_counts_for_loss_only) ... ok
+
+----------------------------------------------------------------------
+Ran 8 tests in 0.008s
+
+OK
+
+--- binary-check ---
+basegpu/stride_ops: OK
+basegpu/stride_train: OK
+fastgpu/stride_ops: OK
+fastgpu/stride_train: OK
+fastgpu/stride_oracle: OK
+fastcpu/stride_oracle: OK
+
+--- recorded exit codes ---
+format-all 0
+format-new 0
+black 0
+clang-tidy 0
+iwyu 0

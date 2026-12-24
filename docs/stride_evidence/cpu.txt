@@ -1,0 +1,31 @@
+InfiniTrain  /  4d21f31  /  cpu
+
+Specialized tests    |    last 11 lines
+[ RUN      ] CPU/StridedViewTest.StackOwnedValuesRetainStorageAndVersionOnFill/0
+[       OK ] CPU/StridedViewTest.StackOwnedValuesRetainStorageAndVersionOnFill/0 (0 ms)
+[ RUN      ] CPU/StridedViewTest.VersionGuardRejectsSavedAliasAfterOptimizerUpdate/0
+[       OK ] CPU/StridedViewTest.VersionGuardRejectsSavedAliasAfterOptimizerUpdate/0 (0 ms)
+[ RUN      ] CPU/StridedViewTest.SingletonStrideIsNotAlwaysAReshapeStride/0
+[       OK ] CPU/StridedViewTest.SingletonStrideIsNotAlwaysAReshapeStride/0 (0 ms)
+[----------] 29 tests from CPU/StridedViewTest (3 ms total)
+
+[----------] Global test environment tear-down
+[==========] 29 tests from 1 test suite ran. (3 ms total)
+[  PASSED  ] 29 tests.
+
+Full CTest    |    log and JUnit summary
+100% tests passed, 0 tests failed out of 339
+Total Test time (real) =   0.91 sec
+{'tests': '339', 'failures': '0', 'skipped': '18'}
+
+PyTorch comparison    |    cpu    |    normal
+torch=2.16.0+cpu   reference=cpu   device=cpu   dense_policy=False
+seeds=[20261225, 17, 113, 997]   atol=2e-05   rtol=2e-05
+records=576   passed=576   elements=25377
+max_abs=3.5762786865234375e-07   max_rel=1.1594673196668737e-05
+
+PyTorch comparison    |    cpu    |    dense
+torch=2.16.0+cpu   reference=cpu   device=cpu   dense_policy=True
+seeds=[20261225, 17, 113, 997]   atol=2e-05   rtol=2e-05
+records=576   passed=576   elements=25377
+max_abs=3.5762786865234375e-07   max_rel=1.1594673196668737e-05

@@ -1,0 +1,17 @@
+event,operation,bytes,reason,offset,shape,strides
+layout,Contiguous,2621440,explicit dense layout,offset=0,shape=80x64x8x32x,strides=16384x32x2048x1x
+layout,Contiguous,2621440,explicit dense layout,offset=0,shape=80x64x8x32x,strides=16384x32x2048x1x
+layout,Contiguous,2621440,explicit dense layout,offset=0,shape=80x64x8x32x,strides=16384x32x2048x1x
+layout,Contiguous,2621440,explicit dense layout,offset=0,shape=80x64x8x32x,strides=16384x32x2048x1x
+layout,Contiguous,2621440,explicit dense layout,offset=0,shape=80x64x8x32x,strides=16384x32x2048x1x
+layout,Contiguous,2621440,explicit dense layout,offset=0,shape=80x64x8x32x,strides=16384x32x2048x1x
+layout,Contiguous,2621440,explicit dense layout,offset=0,shape=80x64x8x32x,strides=16384x32x2048x1x
+layout,Contiguous,2621440,explicit dense layout,offset=0,shape=80x64x8x32x,strides=16384x32x2048x1x
+layout,Contiguous,2621440,explicit dense layout,offset=0,shape=80x64x8x32x,strides=16384x32x2048x1x
+layout,Contiguous,2621440,explicit dense layout,offset=0,shape=80x64x8x32x,strides=16384x32x2048x1x
+layout,Contiguous,2621440,explicit dense layout,offset=0,shape=80x64x8x32x,strides=16384x32x2048x1x
+layout,Contiguous,2621440,explicit dense layout,offset=0,shape=80x64x8x32x,strides=16384x32x2048x1x
+layout,Contiguous,2621440,explicit dense layout,offset=0,shape=80x64x8x32x,strides=16384x32x2048x1x
+layout,Contiguous,2621440,explicit dense layout,offset=0,shape=80x64x8x32x,strides=16384x32x2048x1x
+layout,Contiguous,2621440,explicit dense layout,offset=0,shape=80x64x8x32x,strides=16384x32x2048x1x
+layout,Contiguous,2621440,explicit dense layout,offset=0,shape=80x64x8x32x,strides=16384x32x2048x1x

@@ -1,0 +1,101 @@
+--- compare-model-loss ---
+Baseline: <workspace>/runner/base/logs/basic
+Test:     <workspace>/runner/candidate/logs/basic
+
+
+
+==================================================
+Overall Summary:
+  fp32:    1/1 test cases passed (threshold: 1e-05)
+  bfloat16: 1/1 test cases passed (threshold: 1e-02)
+  Total:   2/2 test cases passed
+==================================================
+
+--- compare-model-tps ---
+Baseline: <workspace>/runner/base/logs/basic
+Test:     <workspace>/runner/candidate/logs/basic
+
+==================================================
+Large improvements (>20%)
+==================================================
+[PASS] llama3_1.log
+  average tok/s: 8230.22 vs 12083.89  (+46.8%)
+  effective steps: 9 vs 9 (step > 1)
+
+[PASS] llama3_1_bfloat16.log
+  average tok/s: 7661.00 vs 10880.11  (+42.0%)
+  effective steps: 9 vs 9 (step > 1)
+
+==================================================
+Summary: 2/2 test cases passed
+failed regressions : 0
+large improvements : 2
+within threshold   : 0
+total cases        : 2
+==================================================
+
+--- compare-loss ---
+Baseline: <home>/qiyuan2026/official-small-base/20261225/master_4503ea0/logs
+Test:     <home>/qiyuan2026/official-small-4d21f31/20261225/2026-fall-ppp110888-T2-1_4d21f31/logs
+
+==================================================
+Overall Summary:
+  fp32:    3/3 test cases passed (threshold: 1e-05)
+  bfloat16: 1/1 test cases passed (threshold: 1e-02)
+  Total:   4/4 test cases passed
+==================================================
+
+--- compare-tps ---
+Baseline: <home>/qiyuan2026/official-small-base/20261225/master_4503ea0/logs
+Test:     <home>/qiyuan2026/official-small-4d21f31/20261225/2026-fall-ppp110888-T2-1_4d21f31/logs
+
+==================================================
+Large improvements (>20%)
+==================================================
+[PASS] llama3_1.log
+  average tok/s: 8230.22 vs 12083.89  (+46.8%)
+  effective steps: 9 vs 9 (step > 1)
+
+[PASS] llama3_1_bfloat16.log
+  average tok/s: 7661.00 vs 10880.11  (+42.0%)
+  effective steps: 9 vs 9 (step > 1)
+
+==================================================
+FAILED regressions (>20%)
+==================================================
+[FAIL] local_scaled.log
+  average tok/s: 0.00 vs 0.00  (+0.0%)
+  effective steps: 0 vs 0 (step > 1)
+
+[FAIL] test_summary.log
+  average tok/s: 0.00 vs 0.00  (+0.0%)
+  effective steps: 0 vs 0 (step > 1)
+
+==================================================
+Summary: 2/4 test cases passed
+failed regressions : 2
+large improvements : 2
+within threshold   : 0
+total cases        : 4
+==================================================
+
+--- official-prereqs ---
+Names of unavailable official input files:
+GPT2_INPUT_BIN
+GPT2_LLMC_FILEPATH
+LLAMA3_INPUT_BIN
+LLAMA3_LLMC_FILEPATH
+LLAMA3_LORA_WEIGHTS_DIR
+QWEN3_INPUT_BIN
+QWEN3_LLMC_FILEPATH
+QWEN3_LORA_WEIGHTS_DIR
+GPT2_LORA_WEIGHTS_DIR
+MIXTRAL_INPUT_BIN
+MIXTRAL_LLMC_FILEPATH
+
+--- official-runner ---
+[1;33mRun metadata:[0m <home>/qiyuan2026/official-preflight/20261225/unknown_unknown/logs/run_metadata.log
+[1;33mRun log dir:[0m 20261225/unknown_unknown/logs
+[1;33mRun profile log dir:[0m 20261225/unknown_unknown/profile_logs
+Error: missing MIXTRAL_INPUT_BIN: /data1/shared/InfiniTrain-dev/data/llmc/llama3/tinyshakespeare/tiny_shakespeare_train.bin
+official runner exit=1

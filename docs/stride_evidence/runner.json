@@ -1,0 +1,185 @@
+{
+  "base": {
+    "run_id": "20261225_021635",
+    "commit": "4503ea0e8cb8a1687bfb58a0856a06d361f4e411",
+    "models": {
+      "llama3_1.log": {
+        "steps": 10,
+        "profiler_files": [],
+        "loss": [
+          11.797961,
+          11.785825,
+          11.778386,
+          11.768113,
+          11.778978,
+          11.771998,
+          11.765134,
+          11.757951,
+          11.766048,
+          11.759999
+        ],
+        "avg_tps_excluding_first": 8230.222222222223,
+        "peak_used": 710
+      },
+      "llama3_1_bfloat16.log": {
+        "steps": 10,
+        "profiler_files": [],
+        "loss": [
+          11.7978,
+          11.785887,
+          11.77836,
+          11.768198,
+          11.778876,
+          11.772082,
+          11.765176,
+          11.757825,
+          11.765918,
+          11.76013
+        ],
+        "avg_tps_excluding_first": 7661.0,
+        "peak_used": 738
+      },
+      "llama3_1_bfloat16_profile.log": {
+        "steps": 10,
+        "profiler_files": [
+          "llama3_1_bfloat16_profile_llama3.records.log.rank0",
+          "llama3_1_bfloat16_profile_llama3.report.rank0"
+        ],
+        "loss": [
+          11.7978,
+          11.785887,
+          11.77836,
+          11.768198,
+          11.778876,
+          11.772103,
+          11.765273,
+          11.757884,
+          11.76597,
+          11.760025
+        ],
+        "avg_tps_excluding_first": 2090.3333333333335,
+        "peak_used": 738
+      },
+      "llama3_1_profile.log": {
+        "steps": 10,
+        "profiler_files": [
+          "llama3_1_profile_llama3.records.log.rank0",
+          "llama3_1_profile_llama3.report.rank0"
+        ],
+        "loss": [
+          11.797961,
+          11.785825,
+          11.778386,
+          11.768113,
+          11.778978,
+          11.771998,
+          11.765134,
+          11.757951,
+          11.766048,
+          11.76
+        ],
+        "avg_tps_excluding_first": 2159.777777777778,
+        "peak_used": 710
+      }
+    }
+  },
+  "candidate": {
+    "run_id": "20261225_025005",
+    "commit": "4d21f31b92c9e2941630a22d46242cee20779399",
+    "models": {
+      "llama3_1.log": {
+        "steps": 10,
+        "profiler_files": [],
+        "loss": [
+          11.797961,
+          11.785825,
+          11.778386,
+          11.768113,
+          11.778978,
+          11.771998,
+          11.765134,
+          11.757951,
+          11.766048,
+          11.76
+        ],
+        "avg_tps_excluding_first": 12083.888888888889,
+        "peak_used": 708
+      },
+      "llama3_1_bfloat16.log": {
+        "steps": 10,
+        "profiler_files": [],
+        "loss": [
+          11.7978,
+          11.785887,
+          11.77836,
+          11.768198,
+          11.778876,
+          11.772061,
+          11.765252,
+          11.757936,
+          11.766042,
+          11.760035
+        ],
+        "avg_tps_excluding_first": 10880.111111111111,
+        "peak_used": 737
+      },
+      "llama3_1_bfloat16_profile.log": {
+        "steps": 10,
+        "profiler_files": [
+          "llama3_1_bfloat16_profile_llama3.records.log.rank0",
+          "llama3_1_bfloat16_profile_llama3.report.rank0"
+        ],
+        "loss": [
+          11.7978,
+          11.785887,
+          11.77836,
+          11.768198,
+          11.778876,
+          11.772108,
+          11.765156,
+          11.757957,
+          11.766021,
+          11.76004
+        ],
+        "avg_tps_excluding_first": 3135.8888888888887,
+        "peak_used": 737
+      },
+      "llama3_1_profile.log": {
+        "steps": 10,
+        "profiler_files": [
+          "llama3_1_profile_llama3.records.log.rank0",
+          "llama3_1_profile_llama3.report.rank0"
+        ],
+        "loss": [
+          11.797961,
+          11.785825,
+          11.778386,
+          11.768113,
+          11.778978,
+          11.771998,
+          11.765134,
+          11.757951,
+          11.766048,
+          11.76
+        ],
+        "avg_tps_excluding_first": 3430.6666666666665,
+        "peak_used": 708
+      }
+    }
+  },
+  "fixture": {
+    "synthetic": true,
+    "seed": 20261225,
+    "numpy": "2.5.5",
+    "vocab": 128256,
+    "width": 128,
+    "heads": 4,
+    "kv_heads": 1,
+    "layers": 4,
+    "ffn": 384,
+    "sha256": {
+      "tokens.bin": "51994a113d2960a6918a175e82002dde4b01ade481655e27008358fbc8c93db6",
+      "synthetic.llmc": "75fd0e110df49201ab66c62b9c90e947c520278267163f860f98c158ff7b1886"
+    }
+  }
+}
