@@ -1,7 +1,9 @@
 #include <stddef.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
+#include <numeric>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -99,6 +101,37 @@ TEST(DataLoaderTest, DistributedDataLoaderPartitionsEachStepByRank) {
   EXPECT_EQ(r0, rank0.end());
   EXPECT_EQ(r1, rank1.end());
   EXPECT_EQ(r2, rank2.end());
+}
+
+TEST(DataLoaderTest, DistributedDataLoaderTwoRanksPartitionIndices) {
+  const auto dataset = std::make_shared<IndexDataset>(16);
+  const size_t batch_size = 2;
+  DistributedDataLoader rank0(dataset, batch_size, 0, 2);
+  DistributedDataLoader rank1(dataset, batch_size, 1, 2);
+
+  auto r0 = rank0.begin();
+  auto r1 = rank1.begin();
+  EXPECT_EQ(TensorValues((*r0).first), (std::vector<int64_t>{0, 1}));
+  EXPECT_EQ(TensorValues((*r1).first), (std::vector<int64_t>{2, 3}));
+  ++r0;
+  ++r1;
+  EXPECT_EQ(TensorValues((*r0).first), (std::vector<int64_t>{4, 5}));
+  EXPECT_EQ(TensorValues((*r1).first), (std::vector<int64_t>{6, 7}));
+
+  // Both ranks together must cover every sample exactly once.
+  std::vector<int64_t> all;
+  for (auto it = rank0.begin(); it != rank0.end(); ++it) {
+    auto values = TensorValues((*it).first);
+    all.insert(all.end(), values.begin(), values.end());
+  }
+  for (auto it = rank1.begin(); it != rank1.end(); ++it) {
+    auto values = TensorValues((*it).first);
+    all.insert(all.end(), values.begin(), values.end());
+  }
+  std::sort(all.begin(), all.end());
+  std::vector<int64_t> expected(16);
+  std::iota(expected.begin(), expected.end(), 0);
+  EXPECT_EQ(all, expected);
 }
 
 TEST(DataLoaderTest, DistributedDataLoaderCanRestartAtGlobalBatchBoundary) {

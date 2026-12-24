@@ -23,6 +23,16 @@
 #include "infini_train/include/nn/parallel/work.h"
 #include "infini_train/include/tensor.h"
 
+#if defined(USE_CUDA) && defined(USE_NCCL)
+#include <array>
+#include <atomic>
+#include <cstdlib>
+
+#include <cuda_runtime_api.h>
+
+#include "infini_train/src/core/ccl/cuda/host_allreduce.h"
+#endif
+
 namespace infini_train::nn::parallel {
 namespace {
 core::Stream *CreateOwnedStream(
@@ -36,6 +46,33 @@ core::Stream *CreateOwnedStream(
 
 std::mutex g_process_group_factory_mutex;
 std::unique_ptr<ProcessGroupFactory> g_process_group_factory_instance = nullptr;
+
+#if defined(USE_CUDA) && defined(USE_NCCL)
+// HostAllReduce helps on systems where NCCL's SHM transport serializes copies
+// against compute, but its host-staged round trip includes per-bucket worker
+// handoffs and a host wait at finalize. On Blackwell (sm_120+) the NCCL SHM
+// collective is faster for both models tested, so select the generic NCCL path
+// there and keep HostAllReduce for earlier architectures.
+bool UseHostStagedAllReduce(const Device &device) {
+  constexpr int kMaxCachedDevices = 16;
+  static std::array<std::atomic<int>, kMaxCachedDevices> major_cache{};
+  const int index = device.index();
+  if (index < 0 || index >= kMaxCachedDevices) {
+    return false;
+  }
+  int major = major_cache[index].load(std::memory_order_acquire);
+  if (major == 0) {
+    int queried = 0;
+    if (cudaDeviceGetAttribute(&queried, cudaDevAttrComputeCapabilityMajor,
+                               index) != cudaSuccess) {
+      return false;
+    }
+    major = queried;
+    major_cache[index].store(major, std::memory_order_release);
+  }
+  return major < 12;
+}
+#endif
 }  // namespace
 
 int ProcessGroup::GetGroupRank(int global_rank) const {
@@ -164,6 +201,35 @@ std::shared_ptr<Work> ProcessGroup::AllReduce(
   auto *comm_stream = device_stream_map_.at(device.index());
   auto comm = device_comm_map_.at(device.index());
 
+#if defined(USE_CUDA) && defined(USE_NCCL)
+  // On a two-GPU single-node host without P2P, NCCL's SHM transport serializes
+  // copies against compute. Stage the reduction through pinned shared memory
+  // with copy engines and CPU threads so it overlaps later backward kernels.
+  const bool host_staged_eligible =
+      device.type() == Device::DeviceType::kCUDA &&
+      UseHostStagedAllReduce(device) && world_size_ == 2 &&
+      global::GetNnodes() == 1 && global::GetNprocPerNode() == 2 &&
+      global::GetNthreadPerProc() == 1 &&
+      tensor->Dtype() == DataType::kFLOAT32 &&
+      (reduce_op == comm::ReduceOpType::kSum ||
+       reduce_op == comm::ReduceOpType::kAvg) &&
+      std::getenv("INFINI_RUN_ID") != nullptr &&
+      tensor->NumElements() * sizeof(float) <=
+          core::cuda::HostAllReduce::kMaxTensorBytes &&
+      tensor->NumElements() > 0;
+  if (host_staged_eligible) {
+    if (!host_allreduce_attempted_) {
+      host_allreduce_attempted_ = true;
+      host_allreduce_ = core::cuda::HostAllReduce::Create(
+          device, GetGroupRank(device.Rank().GlobalRank()), world_size_, name_);
+    }
+    if (host_allreduce_) {
+      return host_allreduce_->AllReduce(tensor, reduce_op, compute_stream,
+                                        async_op);
+    }
+  }
+#endif
+
   auto work = std::make_shared<Work>(device, comm);
   runtime_impl_->EventRecord(work->ready_event(), compute_stream);
   runtime_impl_->StreamWaitEvent(comm_stream, work->ready_event(), 0);
@@ -279,14 +345,23 @@ std::shared_ptr<Work> ProcessGroup::Broadcast(
   auto work = std::make_shared<Work>(device, comm);
   runtime_impl_->EventRecord(work->ready_event(), compute_stream);
   runtime_impl_->StreamWaitEvent(comm_stream, work->ready_event(), 0);
-  for (const auto &tensor : tensors) {
-    CHECK_NOTNULL(tensor);
-    CHECK_EQ(device, tensor->GetDevice());
-    const void *send_buffer =
-        (group_rank == root_rank_in_group) ? tensor->DataPtr() : nullptr;
-    ccl_impl_->Broadcast(send_buffer, tensor->DataPtr(), tensor->NumElements(),
-                         tensor->Dtype(), root_rank_in_group, comm,
-                         comm_stream);
+  {
+    // Batch per-buffer broadcasts into one NCCL group. Module buffers (such
+    // as every BatchNorm running statistic) are numerous and small; grouping
+    // them avoids serial host launch overhead on every DDP forward.
+    std::unique_ptr<core::CclGroupGuard> ccl_group_guard;
+    if (device.type() == Device::DeviceType::kCUDA) {
+      ccl_group_guard = std::make_unique<core::CclGroupGuard>(device.type());
+    }
+    for (const auto &tensor : tensors) {
+      CHECK_NOTNULL(tensor);
+      CHECK_EQ(device, tensor->GetDevice());
+      const void *send_buffer =
+          (group_rank == root_rank_in_group) ? tensor->DataPtr() : nullptr;
+      ccl_impl_->Broadcast(send_buffer, tensor->DataPtr(),
+                           tensor->NumElements(), tensor->Dtype(),
+                           root_rank_in_group, comm, comm_stream);
+    }
   }
   runtime_impl_->EventRecord(work->done_event(), comm_stream);
 

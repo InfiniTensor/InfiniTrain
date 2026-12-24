@@ -1,0 +1,16 @@
+infini,resnet18,compute,bs32,step_ms,4.3877,data_ms,0.0015,img_s,7290.5
+torch,resnet18,bs32,step_ms,4.3052,img_s,7432.9,p10,4.2705,p90,4.5611
+infini,resnet18,compute,bs64,step_ms,6.9759,data_ms,0.0019,img_s,9171.9
+torch,resnet18,bs64,step_ms,5.6482,img_s,11331.0,p10,5.4721,p90,5.8138
+infini,resnet18,compute,bs128,step_ms,13.2470,data_ms,0.0036,img_s,9660.0
+torch,resnet18,bs128,step_ms,9.7204,img_s,13168.2,p10,9.6917,p90,9.7611
+infini,resnet18,compute,bs256,step_ms,28.8166,data_ms,0.0061,img_s,8881.9
+torch,resnet18,bs256,step_ms,20.4600,img_s,12512.2,p10,20.4454,p90,20.4858
+infini,mobilenetv2,compute,bs32,step_ms,5.4399,data_ms,0.0016,img_s,5880.7
+torch,mobilenetv2,bs32,step_ms,7.5202,img_s,4255.2,p10,7.4904,p90,8.0028
+infini,mobilenetv2,compute,bs64,step_ms,7.5487,data_ms,0.0028,img_s,8475.2
+torch,mobilenetv2,bs64,step_ms,8.5219,img_s,7510.1,p10,8.4706,p90,8.6980
+infini,mobilenetv2,compute,bs128,step_ms,11.9592,data_ms,0.0035,img_s,10700.0
+torch,mobilenetv2,bs128,step_ms,8.1452,img_s,15714.8,p10,8.1070,p90,11.3009
+infini,mobilenetv2,compute,bs256,step_ms,18.0161,data_ms,0.0035,img_s,14206.7
+torch,mobilenetv2,bs256,step_ms,12.0276,img_s,21284.5,p10,11.9941,p90,12.2013

@@ -3,6 +3,7 @@ cmake_minimum_required(VERSION 3.28)
 option(USE_CUDA "Support NVIDIA CUDA" OFF)
 option(PROFILE_MODE "ENABLE PROFILE MODE" OFF)
 option(USE_OMP "Use OpenMP as backend for Eigen" ON)
+option(USE_DNNL "Use oneDNN for optimized CPU convolution when available" ON)
 option(USE_NCCL "Build project for distributed running on CUDA using NCCL" ON)
 option(BUILD_TEST "Build InfiniTrain tests" OFF)
 
@@ -56,6 +57,7 @@ include_directories(${glog_SOURCE_DIR}/src)
 if(USE_OMP)
   find_package(OpenMP REQUIRED)
 endif()
+
 add_subdirectory(third_party/eigen)
 include_directories(${PROJECT_SOURCE_DIR}/third_party/eigen)
 
@@ -93,8 +95,23 @@ file(GLOB_RECURSE CPU_KERNELS ${PROJECT_SOURCE_DIR}/infini_train/src/kernels/cpu
 add_library(infini_train_cpu_kernels STATIC ${CPU_KERNELS})
 target_link_libraries(infini_train_cpu_kernels PUBLIC glog Eigen3::Eigen)
 
+if(USE_DNNL)
+  find_package(DNNL CONFIG QUIET)
+  if(TARGET DNNL::dnnl)
+    target_compile_definitions(infini_train_cpu_kernels PRIVATE USE_DNNL=1)
+    target_link_libraries(infini_train_cpu_kernels PUBLIC DNNL::dnnl)
+  else()
+    message(WARNING
+      "oneDNN was not found; CPU convolution will use the fallback kernels")
+  endif()
+endif()
+
 if(USE_OMP)
   add_compile_definitions(USE_OMP=1)
+  # Eigen only enables threaded GEMM when its own parallel backend is selected.
+  # Linking OpenMP without this macro silently leaves the CPU matrix kernels
+  # single-threaded, which dominates ResNet/MobileNet convolution cost.
+  add_compile_definitions(EIGEN_USE_OPENMP=1)
   target_link_libraries(infini_train_cpu_kernels PUBLIC OpenMP::OpenMP_CXX)
 endif()
 
@@ -102,11 +119,26 @@ endif()
 # CUDA kernels library (optional)
 # ------------------------------------------------------------------------------
 
+option(USE_CUDNN "Support cuDNN-accelerated Conv2d" OFF)
+
 if(USE_CUDA)
   add_compile_definitions(USE_CUDA=1)
   enable_language(CUDA)
   find_package(CUDAToolkit REQUIRED)
   include_directories(${CUDAToolkit_INCLUDE_DIRS})
+
+  if(USE_CUDNN)
+    find_path(CUDNN_INCLUDE_DIR NAMES cudnn.h)
+    find_path(CUDNN_FRONTEND_INCLUDE_DIR NAMES cudnn_frontend.h)
+    find_library(CUDNN_LIBRARY NAMES cudnn)
+    if(NOT CUDNN_INCLUDE_DIR OR NOT CUDNN_FRONTEND_INCLUDE_DIR OR NOT CUDNN_LIBRARY)
+      message(FATAL_ERROR "USE_CUDNN=ON requires CUDNN_INCLUDE_DIR, "
+        "CUDNN_FRONTEND_INCLUDE_DIR and CUDNN_LIBRARY to be set")
+    endif()
+    message(STATUS "cuDNN: ${CUDNN_LIBRARY}")
+    include_directories(${CUDNN_INCLUDE_DIR} ${CUDNN_FRONTEND_INCLUDE_DIR})
+    add_compile_definitions(USE_CUDNN=1)
+  endif()
 
   # CUDA compilation options
   set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} --expt-extended-lambda --expt-relaxed-constexpr")
@@ -115,7 +147,12 @@ if(USE_CUDA)
   file(GLOB_RECURSE CUDA_KERNELS ${PROJECT_SOURCE_DIR}/infini_train/src/*.cu)
 
   add_library(infini_train_cuda_kernels STATIC ${CUDA_KERNELS})
-  set_target_properties(infini_train_cuda_kernels PROPERTIES CUDA_ARCHITECTURES "75;80;90")
+  # Default covers Turing/Ampere/Hopper plus Ada and Blackwell (RTX 5090 is
+  # sm_120). Override with -DINFINI_CUDA_ARCHITECTURES=... for faster local
+  # builds that target a single GPU.
+  set(INFINI_CUDA_ARCHITECTURES "75;80;90;120" CACHE STRING
+      "CUDA architectures to compile for")
+  set_target_properties(infini_train_cuda_kernels PROPERTIES CUDA_ARCHITECTURES "${INFINI_CUDA_ARCHITECTURES}")
 
   target_link_libraries(infini_train_cuda_kernels
     PUBLIC
@@ -124,13 +161,17 @@ if(USE_CUDA)
       CUDA::cublas
       CUDA::cuda_driver
   )
+  if(USE_CUDNN)
+    target_link_libraries(infini_train_cuda_kernels PUBLIC ${CUDNN_LIBRARY})
+  endif()
 
   if(USE_NCCL)
     message(STATUS "Add USE_NCCL, use NCCL with CUDA")
     list(APPEND CMAKE_MODULE_PATH ${PROJECT_SOURCE_DIR}/cmake)
     find_package(NCCL REQUIRED)
+    include_directories(${NCCL_INCLUDE_DIRS})
     add_compile_definitions(USE_NCCL=1)
-    target_link_libraries(infini_train_cuda_kernels PUBLIC nccl)
+    target_link_libraries(infini_train_cuda_kernels PUBLIC ${NCCL_LIBRARIES})
   endif()
 endif()
 
@@ -164,11 +205,14 @@ if(USE_CUDA)
       CUDA::cublas
       CUDA::cuda_driver
   )
+  if(USE_CUDNN)
+    target_link_libraries(infini_train PUBLIC ${CUDNN_LIBRARY})
+  endif()
 
   if(USE_NCCL)
     # If your core library code also directly references NCCL symbols (not only kernels),
     # keep this. Otherwise it's harmless.
-    target_link_libraries(infini_train PUBLIC nccl)
+    target_link_libraries(infini_train PUBLIC ${NCCL_LIBRARIES})
   endif()
 endif()
 
@@ -239,6 +283,42 @@ add_executable(mnist
   example/mnist/net.cc
 )
 link_infini_train_exe(mnist)
+
+add_executable(cifar10
+  example/cifar10/main.cc
+  example/cifar10/dataset.cc
+  example/cifar10/models.cc
+)
+link_infini_train_exe(cifar10)
+
+add_executable(bench_train
+  example/cifar10/bench_train.cc
+  example/cifar10/dataset.cc
+  example/cifar10/models.cc
+)
+link_infini_train_exe(bench_train)
+
+add_executable(align_infini_networks
+  example/cifar10/align_infini_networks.cc
+  example/cifar10/models.cc
+)
+link_infini_train_exe(align_infini_networks)
+
+add_executable(align_matrix_infini
+  example/cifar10/align_matrix_infini.cc
+  example/cifar10/models.cc
+)
+link_infini_train_exe(align_matrix_infini)
+
+add_executable(align_ops_infini
+  example/cifar10/align_ops_infini.cc
+)
+link_infini_train_exe(align_ops_infini)
+
+if(USE_CUDA)
+  add_executable(bench_vision_ops example/cifar10/bench_vision_ops.cc)
+  link_infini_train_exe(bench_vision_ops)
+endif()
 
 add_executable(gpt2
   example/gpt2/main.cc

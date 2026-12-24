@@ -246,6 +246,8 @@ void Reducer::BuildBuckets(
     bucket.pending = bucket.variables.size();
 
     bucket.variable_indices = bucket_indices[bucket_idx];
+    bucket.deferred_flags.assign(bucket.variables.size(), 0);
+    bucket.pack_args = {};
     InitializeBucketViews(bucket);
     buckets_.push_back(std::move(bucket));
   }
@@ -273,19 +275,16 @@ void Reducer::RebuildBuckets() {
     }
   }
 
-  std::vector<std::shared_ptr<Tensor>> tensors_in_order;
-  tensors_in_order.reserve(full_order.size());
-  for (auto global_idx : full_order) {
-    CHECK_LT(global_idx, params_.size());
-    tensors_in_order.push_back(params_[global_idx]);
-  }
-
   const size_t first_cap_bytes = ddp_config_.first_bucket_cap_mb * kBytesPerMB;
   const size_t normal_cap_bytes =
       ddp_config_.normal_bucket_cap_mb * kBytesPerMB;
   std::vector<size_t> bucket_size_limits = {first_cap_bytes, normal_cap_bytes};
-  auto new_bucket_indices = ComputeBucketAssignmentBySize(
-      tensors_in_order, bucket_size_limits, full_order);
+  // Keep the parameter vector in its original index space and pass the ready
+  // order as the permutation. Reordering the vector and then applying the same
+  // permutation a second time estimates bucket sizes from the wrong tensors,
+  // which can produce poorly balanced buckets and reduce communication overlap.
+  auto new_bucket_indices =
+      ComputeBucketAssignmentBySize(params_, bucket_size_limits, full_order);
 
   InitializeBuckets(new_bucket_indices);
 }
@@ -322,36 +321,47 @@ void Reducer::PrepareForBackward() {
 
   for (auto &bucket : buckets_) {
     bucket.pending = bucket.variables.size();
-    if (ddp_config_.gradient_as_bucket_view) {
-      for (size_t i = 0; i < bucket.variables.size(); ++i) {
-        // Tie each param.grad to slice of contents
-        const auto &param = bucket.variables[i];
-        auto view = bucket.bucket_views_in[i];
-        auto grad = param->grad();
-
-        // NOTE(zbl): This will affect behaviors in
-        // `infini_train::autograd::AccumulateGrad::Backward()` If
-        // ZeroGrad(set_to_none=True), grad is nullptr at this point If
-        // ZeroGrad(set_to_none=False), grad is set to view of bucket.contents
-        // (or modified by user) Either way, we reset grad to view of
-        // bucket.contents Since bucket.contents might not be zeroed, we might
-        // need to overwrite it on next grad accumulation
-        if (!grad || (grad.get() != view.get())) {
-          if (grad) {
-            // Buckets might be rebuilt between micro-batches when grad
-            // accumulation is on. In this case, the old grad may point to a
-            // diffrent previous bucket view, the new bucket view should
-            // continue accumulating from the same value left in old bucket view
-            // on next backward.
-            view->CopyFrom(grad);
-          } else {
-            // In this case, ZeroGrad(set_to_none=true) leaves grad null.
-            // Bucket view may contain stale data, so we must overwrite it on
-            // next backward.
-            param->MarkGradOverwriteOnNextAccum();
-          }
+    bucket.use_deferred_pack = false;
+    bucket.deferred_flags.assign(bucket.variables.size(), 0);
+    bucket.pack_args = {};
+    if (!ddp_config_.gradient_as_bucket_view) {
+      continue;
+    }
+    // Batch fresh gradient outputs into the flat bucket with one kernel launch
+    // instead of one D2D copy per parameter. Only CUDA buckets small enough to
+    // pass all source descriptors by value use this path; other devices and
+    // oversized buckets keep the per-parameter copy strategy.
+    const bool defer_eligible =
+        bucket.contents->GetDevice().type() == Device::DeviceType::kCUDA &&
+        bucket.variables.size() <=
+            static_cast<size_t>(kernels::kMaxPackGradParams);
+    bucket.use_deferred_pack = defer_eligible;
+    for (size_t i = 0; i < bucket.variables.size(); ++i) {
+      // Tie each param.grad to slice of contents.
+      const auto &param = bucket.variables[i];
+      auto view = bucket.bucket_views_in[i];
+      auto grad = param->grad();
+      if (!grad) {
+        if (defer_eligible) {
+          // Leave grad null so AccumulateGrad aliases the freshly computed
+          // gradient output without a copy; MarkVariableReadyDense gathers all
+          // such outputs into the bucket when the bucket becomes ready.
+          bucket.deferred_flags[i] = 1;
+        } else {
+          // In this case, ZeroGrad(set_to_none=true) leaves grad null.
+          // Bucket view may contain stale data, so we must overwrite it on
+          // next backward.
+          param->MarkGradOverwriteOnNextAccum();
           param->set_grad(view);
         }
+      } else if (grad.get() != view.get()) {
+        // Buckets might be rebuilt between micro-batches when grad
+        // accumulation is on. In this case, the old grad may point to a
+        // diffrent previous bucket view, the new bucket view should
+        // continue accumulating from the same value left in old bucket view
+        // on next backward.
+        view->CopyFrom(grad);
+        param->set_grad(view);
       }
     }
   }
@@ -369,9 +379,9 @@ void Reducer::AttachHooksToParameters() {
       BucketHook(std::weak_ptr<Reducer> reducer, size_t var_index)
           : reducer_(std::move(reducer)), var_index_(var_index) {}
 
-      void operator()(const std::shared_ptr<Tensor> &) override {
+      void operator()(const std::shared_ptr<Tensor> &grad) override {
         if (auto r = reducer_.lock()) {
-          r->MarkVariableReadyDense(var_index_);
+          r->MarkVariableReadyDense(var_index_, grad);
         }
       }
 
@@ -388,7 +398,8 @@ void Reducer::AttachHooksToParameters() {
   }
 }
 
-void Reducer::MarkVariableReadyDense(size_t variable_index) {
+void Reducer::MarkVariableReadyDense(size_t variable_index,
+                                     const std::shared_ptr<Tensor> &grad) {
   std::unique_lock<std::mutex> lock(mutex_);
   if (!is_last_microbatch_) {
     return;
@@ -404,11 +415,34 @@ void Reducer::MarkVariableReadyDense(size_t variable_index) {
   }
 
   if (!ddp_config_.gradient_as_bucket_view) {
-    auto grad = bucket.variables[loc.intra_bucket_index]->grad();
-    CHECK(grad && grad->Dtype() == bucket.dtype &&
-          grad->GetDevice() == bucket.contents->GetDevice());
-    CopyGradToBucket(grad, bucket.contents,
+    auto param_grad = bucket.variables[loc.intra_bucket_index]->grad();
+    CHECK(param_grad && param_grad->Dtype() == bucket.dtype &&
+          param_grad->GetDevice() == bucket.contents->GetDevice());
+    CopyGradToBucket(param_grad, bucket.contents,
                      bucket.offsets[loc.intra_bucket_index]);
+  } else if (bucket.use_deferred_pack &&
+             bucket.deferred_flags[loc.intra_bucket_index] != 0) {
+    CHECK(grad && grad->DataPtr() != nullptr);
+    CHECK(grad->Dtype() == bucket.dtype);
+    const int64_t element_size =
+        static_cast<int64_t>(kDataTypeToSize.at(bucket.dtype));
+    const int64_t bytes =
+        static_cast<int64_t>(bucket.lengths[loc.intra_bucket_index]) *
+        element_size;
+    if (bytes > 0) {
+      CHECK_LT(bucket.pack_args.num_params, kernels::kMaxPackGradParams);
+      auto &entry = bucket.pack_args.params[bucket.pack_args.num_params];
+      entry.src = grad->DataPtr();
+      entry.dst_offset =
+          static_cast<int64_t>(bucket.offsets[loc.intra_bucket_index]) *
+          element_size;
+      entry.bytes = bytes;
+      entry.block_prefix = bucket.pack_args.total_blocks;
+      bucket.pack_args.total_blocks +=
+          (bytes + kernels::kPackGradBlockBytes - 1) /
+          kernels::kPackGradBlockBytes;
+      ++bucket.pack_args.num_params;
+    }
   }
 
   CHECK(bucket.pending > 0);
@@ -417,6 +451,21 @@ void Reducer::MarkVariableReadyDense(size_t variable_index) {
   bool should_launch_next = (bucket.pending == 0);
 
   if (should_launch_next) {
+    if (bucket.use_deferred_pack) {
+      if (bucket.pack_args.num_params > 0) {
+        auto kernel = Dispatcher::Instance().GetKernel(
+            {bucket.contents->GetDevice().type(), "PackGrads"});
+        kernel.Call<void>(bucket.contents, bucket.pack_args);
+      }
+      // Release the per-parameter gradient outputs only after the gather
+      // kernel has been enqueued, then expose the reduced bucket slices to the
+      // optimizer through the usual gradient views.
+      for (size_t i = 0; i < bucket.variables.size(); ++i) {
+        if (bucket.deferred_flags[i] != 0) {
+          bucket.variables[i]->set_grad(bucket.bucket_views_in[i]);
+        }
+      }
+    }
     MarkBucketReady(loc.bucket_index);
   }
 

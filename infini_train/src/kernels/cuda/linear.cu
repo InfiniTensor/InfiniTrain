@@ -1,6 +1,9 @@
+#include <array>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <numeric>
+#include <unordered_map>
 #include <vector>
 
 #include <cub/block/block_reduce.cuh>
@@ -16,6 +19,8 @@
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
 #include "infini_train/src/kernels/cuda/common/gemm.cuh"
 
+#include <cublasLt.h>
+
 namespace infini_train::kernels::cuda {
 
 template <typename T>
@@ -28,6 +33,134 @@ __global__ void BiasCopyKernel(T *output, const T *bias, int bs,
   int j = idx % out_features;
   output[idx] = bias[j];
 }
+
+namespace {
+// FP32 GEMM + bias epilogue via cuBLASLt, matching PyTorch's CUDA addmm path.
+// The plain cublasGemmEx beta=1/pre-filled bias path rounds differently for
+// larger batch shapes; cuBLASLt fuses the bias into the epilogue like PyTorch.
+struct LtKey {
+  int device = 0;
+  int trans_a = 0;
+  int m = 0;
+  int n = 0;
+  int k = 0;
+  int lda = 0;
+  int ldb = 0;
+  int ldc = 0;
+  bool operator==(const LtKey &) const = default;
+};
+
+struct LtKeyHash {
+  size_t operator()(const LtKey &key) const {
+    uint64_t h = static_cast<uint64_t>(key.device);
+    for (int v :
+         {key.trans_a, key.m, key.n, key.k, key.lda, key.ldb, key.ldc}) {
+      h = (h ^ static_cast<uint64_t>(v)) * 0x9E3779B97F4A7C15ULL;
+    }
+    return static_cast<size_t>(h ^ (h >> 32));
+  }
+};
+
+struct LtPlan {
+  cublasLtMatrixLayout_t layout_a = nullptr;
+  cublasLtMatrixLayout_t layout_b = nullptr;
+  cublasLtMatrixLayout_t layout_c = nullptr;
+  cublasLtMatmulDesc_t op_desc = nullptr;
+  cublasLtMatmulPreference_t pref = nullptr;
+  cublasLtMatmulHeuristicResult_t result{};
+  ~LtPlan() {
+    if (pref != nullptr) {
+      cublasLtMatmulPreferenceDestroy(pref);
+    }
+    if (op_desc != nullptr) {
+      cublasLtMatmulDescDestroy(op_desc);
+    }
+    if (layout_c != nullptr) {
+      cublasLtMatrixLayoutDestroy(layout_c);
+    }
+    if (layout_b != nullptr) {
+      cublasLtMatrixLayoutDestroy(layout_b);
+    }
+    if (layout_a != nullptr) {
+      cublasLtMatrixLayoutDestroy(layout_a);
+    }
+  }
+};
+
+void GemmAndBiasLt(const Device &device, GemmTranspose trans_a, int m, int n,
+                   int k, const void *A, int lda, const void *B, int ldb,
+                   const void *bias, void *C, int ldc, cudaStream_t stream) {
+  constexpr int kMaxDevices = 8;
+  static std::array<cublasLtHandle_t, kMaxDevices> handles{};
+  static std::array<void *, kMaxDevices> workspaces{};
+  static std::mutex mutex;
+  CHECK_GE(device.index(), 0);
+  CHECK_LT(device.index(), kMaxDevices);
+  {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (handles.at(device.index()) == nullptr) {
+      CUBLAS_CHECK(cublasLtCreate(&handles.at(device.index())));
+      constexpr size_t kWorkspaceBytes = 1ull * 1024 * 1024;
+      CUDA_CHECK(cudaMalloc(&workspaces.at(device.index()), kWorkspaceBytes));
+    }
+  }
+  cublasLtHandle_t lt = handles.at(device.index());
+  void *workspace = workspaces.at(device.index());
+  constexpr size_t kWorkspaceBytes = 1ull * 1024 * 1024;
+
+  const cublasOperation_t op_a =
+      trans_a == GemmTranspose::kTranspose ? CUBLAS_OP_T : CUBLAS_OP_N;
+  const cublasOperation_t op_b = CUBLAS_OP_N;
+  const LtKey key{
+      device.index(), static_cast<int>(trans_a), m, n, k, lda, ldb, ldc};
+  thread_local std::unordered_map<LtKey, std::unique_ptr<LtPlan>, LtKeyHash>
+      plans;
+  auto it = plans.find(key);
+  LtPlan *plan = nullptr;
+  if (it == plans.end()) {
+    auto created = std::make_unique<LtPlan>();
+    CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&created->layout_a, CUDA_R_32F,
+                                            op_a == CUBLAS_OP_N ? m : k,
+                                            op_a == CUBLAS_OP_N ? k : m, lda));
+    CUBLAS_CHECK(
+        cublasLtMatrixLayoutCreate(&created->layout_b, CUDA_R_32F, k, n, ldb));
+    CUBLAS_CHECK(
+        cublasLtMatrixLayoutCreate(&created->layout_c, CUDA_R_32F, m, n, ldc));
+    CUBLAS_CHECK(cublasLtMatmulDescCreate(&created->op_desc, CUBLAS_COMPUTE_32F,
+                                          CUDA_R_32F));
+    CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(
+        created->op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &op_a, sizeof(op_a)));
+    CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(
+        created->op_desc, CUBLASLT_MATMUL_DESC_TRANSB, &op_b, sizeof(op_b)));
+    const cublasLtEpilogue_t epilogue = CUBLASLT_EPILOGUE_BIAS;
+    CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(created->op_desc,
+                                                CUBLASLT_MATMUL_DESC_EPILOGUE,
+                                                &epilogue, sizeof(epilogue)));
+    CUBLAS_CHECK(cublasLtMatmulPreferenceCreate(&created->pref));
+    CUBLAS_CHECK(cublasLtMatmulPreferenceSetAttribute(
+        created->pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+        &kWorkspaceBytes, sizeof(kWorkspaceBytes)));
+    int found = 0;
+    CUBLAS_CHECK(cublasLtMatmulAlgoGetHeuristic(
+        lt, created->op_desc, created->layout_a, created->layout_b,
+        created->layout_c, created->layout_c, created->pref, 1,
+        &created->result, &found));
+    CHECK_GT(found, 0) << "cuBLASLt found no GEMM+bias algorithm";
+    plan = created.get();
+    plans.emplace(key, std::move(created));
+  } else {
+    plan = it->second.get();
+  }
+  CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(
+      plan->op_desc, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias, sizeof(bias)));
+  const float alpha = 1.0f;
+  const float beta = 0.0f;
+  CUBLAS_CHECK(cublasLtMatmul(lt, plan->op_desc, &alpha, A, plan->layout_a, B,
+                              plan->layout_b, &beta, C, plan->layout_c, C,
+                              plan->layout_c, &plan->result.algo, workspace,
+                              kWorkspaceBytes, stream));
+}
+}  // namespace
 
 std::shared_ptr<Tensor> LinearForward(const std::shared_ptr<Tensor> &input,
                                       const std::shared_ptr<Tensor> &weight,
@@ -74,30 +207,39 @@ std::shared_ptr<Tensor> LinearForward(const std::shared_ptr<Tensor> &input,
               ->GetStream(device))
           ->cuda_stream();
 
+  // For bs == 1 without bias, cublasSgemv avoids GEMM overhead. Any FP32 bias
+  // uses the cuBLASLt epilogue instead of pre-filling the output and relying
+  // on Sgemv beta=1, whose rounding differs by up to 1 ULP from PyTorch's
+  // addmm output for the same shape.
+  const bool use_sgemv = bs == 1 && dtype == DataType::kFLOAT32 && !bias;
   const float beta = bias ? 1.0f : 0.0f;
+  const bool use_lt_bias = bias && dtype == DataType::kFLOAT32;
   if (bias) {
     CHECK_EQ(bias->Dims().size(), 1);
     CHECK_EQ(bias->Dims()[0], out_features);
-    int threads_per_block = 256;
-    int num_blocks =
-        (bs * out_features + threads_per_block - 1) / threads_per_block;
+    if (!use_lt_bias) {
+      int threads_per_block = 256;
+      int num_blocks =
+          (bs * out_features + threads_per_block - 1) / threads_per_block;
 
-    core::cuda::DispatchCudaFunc<DataType::kFLOAT32, DataType::kBFLOAT16>(
-        dtype,
-        [=]<typename T>() {
-          BiasCopyKernel<<<num_blocks, threads_per_block, 0, cuda_stream>>>(
-              static_cast<T *>(output->DataPtr()),
-              static_cast<const T *>(bias->DataPtr()), bs, out_features);
-        },
-        "CUDA LinearForward");
+      core::cuda::DispatchCudaFunc<DataType::kFLOAT32, DataType::kFLOAT16,
+                                   DataType::kBFLOAT16>(
+          dtype,
+          [=]<typename T>() {
+            BiasCopyKernel<<<num_blocks, threads_per_block, 0, cuda_stream>>>(
+                static_cast<T *>(output->DataPtr()),
+                static_cast<const T *>(bias->DataPtr()), bs, out_features);
+          },
+          "CUDA LinearForward");
+    }
   }
   // In the no-bias path, beta=0 makes cuBLAS fully overwrite output; no Fill is
   // needed.
 
-  // When bs==1 and fp32, use cublasSgemv (more efficient than GEMM for
-  // matrix-vector). cublasSgemv does not support bf16, so bf16 falls through to
-  // Gemm.
-  if (bs == 1 && dtype == DataType::kFLOAT32) {
+  // When bs==1, fp32, and bias-free, use cublasSgemv (more efficient than GEMM
+  // for matrix-vector). cublasSgemv does not support bf16, so bf16 falls
+  // through to Gemm.
+  if (use_sgemv) {
     SgemvCuda(
         device,
         SgemvParams{
@@ -112,6 +254,15 @@ std::shared_ptr<Tensor> LinearForward(const std::shared_ptr<Tensor> &input,
             .alpha = 1.0f,
             .beta = beta,
         });
+  } else if (use_lt_bias) {
+    GemmAndBiasLt(
+        device,
+        transpose ? GemmTranspose::kTranspose : GemmTranspose::kNoTranspose,
+        static_cast<int>(out_features), static_cast<int>(bs),
+        static_cast<int>(in_features), weight->DataPtr(),
+        static_cast<int>(transpose ? in_features : out_features),
+        input->DataPtr(), static_cast<int>(in_features), bias->DataPtr(),
+        output->DataPtr(), static_cast<int>(out_features), cuda_stream);
   } else {
     // cuBLAS is colmun-major
     // - if a is transposed:
@@ -171,6 +322,38 @@ __global__ void ReduceRowsKernel(const TIn *__restrict__ input,
   if (threadIdx.x == 0) {
     output[col] = common::cuda::Cast<TOut>(reduced);
   }
+}
+
+// PyTorch's CUDA sum over dim 0 reduces each output with vt0=4 independent
+// accumulators over the row index (stride 1 in the reduction iterator), then
+// combines accumulators left-to-right. Matching that order keeps Linear bias
+// gradients bitwise-aligned with the PyTorch CUDA reference.
+__global__ void ReduceRowsPyTorchKernel(const float *__restrict__ input,
+                                        float *__restrict__ output,
+                                        int64_t num_rows, int64_t num_cols) {
+  const int64_t col =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (col >= num_cols) {
+    return;
+  }
+  const float *col_ptr = input + col;
+  float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  int64_t idx = 0;
+  while (idx + 3 < num_rows) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      acc[i] += col_ptr[(idx + i) * num_cols];
+    }
+    idx += 4;
+  }
+  for (int i = 0; i < 4 && idx < num_rows; ++i, ++idx) {
+    acc[i] += col_ptr[idx * num_cols];
+  }
+  float total = acc[0];
+  total += acc[1];
+  total += acc[2];
+  total += acc[3];
+  output[col] = total;
 }
 
 std::shared_ptr<Tensor> LinearBackwardInput(
@@ -358,11 +541,11 @@ std::shared_ptr<Tensor> LinearBackwardBias(
   constexpr int BLOCK_SIZE = 256;
   switch (compute_dtype) {
     DISPATCH_CASE(WRAP({
-                    ReduceRowsKernel<BLOCK_SIZE>
-                        <<<out_features, BLOCK_SIZE, 0, cuda_stream>>>(
-                            static_cast<const float *>(grad_output->DataPtr()),
-                            static_cast<float *>(grad_bias->DataPtr()), bs,
-                            out_features);
+                    ReduceRowsPyTorchKernel<<<(out_features + 127) / 128, 128,
+                                              0, cuda_stream>>>(
+                        static_cast<const float *>(grad_output->DataPtr()),
+                        static_cast<float *>(grad_bias->DataPtr()), bs,
+                        out_features);
                   }),
                   DataType::kFLOAT32)
     DISPATCH_CASE(

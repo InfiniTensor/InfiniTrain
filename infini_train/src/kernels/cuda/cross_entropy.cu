@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <numeric>
@@ -18,7 +19,60 @@
 namespace infini_train::kernels::cuda {
 namespace {
 constexpr float kNegativeInfinity = -std::numeric_limits<float>::infinity();
+
+inline int Log2Ceil(int value) {
+  int log2_value = 0;
+  while ((1 << log2_value) < value) ++log2_value;
+  return log2_value;
 }
+
+// Mirrors PyTorch's persistent warp softmax path used by log_softmax for
+// inner_size == 1 and dim_size <= 2048: every lane reduces its elements with
+// an XOR butterfly tree over warp_size lanes (the same order as
+// PersistentSoftmax.cuh). Keeping this arithmetic identical makes
+// CrossEntropyLoss gradients bitwise-aligned with PyTorch CUDA.
+template <typename ElementOp>
+__device__ __forceinline__ void WarpRowReduce(float &value, int warp_size,
+                                              ElementOp op) {
+  for (int offset = warp_size / 2; offset > 0; offset /= 2) {
+    value = op(value, __shfl_xor_sync(0xffffffffu, value, offset, warp_size));
+  }
+}
+
+struct MaxOp {
+  __device__ __forceinline__ float operator()(float a, float b) const {
+    return a < b ? b : a;
+  }
+};
+
+struct AddOp {
+  __device__ __forceinline__ float operator()(float a, float b) const {
+    return a + b;
+  }
+};
+
+__device__ __forceinline__ float LogSoftMaxRowLogSum(const float *input,
+                                                     int base, int num_classes,
+                                                     int warp_size, int lane,
+                                                     float &max_value) {
+  max_value = kNegativeInfinity;
+  for (int cls = lane; cls < num_classes; cls += warp_size) {
+    max_value = MaxOp()(max_value, input[base + cls]);
+  }
+  WarpRowReduce(max_value, warp_size, MaxOp());
+  float sum = 0.0f;
+  for (int cls = lane; cls < num_classes; cls += warp_size) {
+    sum += expf(input[base + cls] - max_value);
+  }
+  WarpRowReduce(sum, warp_size, AddOp());
+  return logf(sum);
+}
+
+__device__ __forceinline__ float LsElement(float element, float max_value,
+                                           float log_sum) {
+  return element - max_value - log_sum;
+}
+}  // namespace
 
 template <size_t BLOCK_SIZE, typename TargetType, typename InputType>
 __global__ void CrossEntropyForwardKernel(
@@ -81,6 +135,106 @@ __global__ void CrossEntropyForwardKernel(
   }
 }
 
+// Reduce the per-sample losses to their mean entirely on the device.
+template <size_t BLOCK_SIZE, typename InputType>
+__global__ void CrossEntropyMeanKernel(const InputType *__restrict__ losses,
+                                       InputType *__restrict__ out, int n) {
+  __shared__ typename cub::BlockReduce<float, BLOCK_SIZE>::TempStorage reduce;
+  float thread_sum = 0.0f;
+  for (int i = threadIdx.x; i < n; i += BLOCK_SIZE) {
+    thread_sum += common::cuda::Cast<float>(losses[i]);
+  }
+  const float total =
+      cub::BlockReduce<float, BLOCK_SIZE>(reduce).Sum(thread_sum);
+  if (threadIdx.x == 0) {
+    *out = common::cuda::Cast<InputType>(total / static_cast<float>(n));
+  }
+}
+
+template <typename TargetType>
+__global__ void CrossEntropyWarpForwardKernel(
+    const float *__restrict__ input_ptr,
+    const TargetType *__restrict__ target_ptr, float *__restrict__ loss_ptr,
+    int bs, int num_classes, int warp_size, int rows_per_block) {
+  const int lane = threadIdx.x;
+  const int row = blockIdx.x * rows_per_block + threadIdx.y;
+  const bool valid = lane < warp_size && row < bs;
+  const int safe_row = row < bs ? row : bs - 1;
+  const int base = safe_row * num_classes;
+  const float *row_ptr = input_ptr + base;
+  float max_value = kNegativeInfinity;
+  const float log_sum =
+      LogSoftMaxRowLogSum(row_ptr, 0, num_classes, warp_size, lane, max_value);
+  if (valid && lane == 0) {
+    const int target = static_cast<int>(target_ptr[safe_row]);
+    const float ls = LsElement(row_ptr[target], max_value, log_sum);
+    loss_ptr[safe_row] = -ls;
+  }
+}
+
+__global__ void CrossEntropyMeanPyTorchKernel(const float *__restrict__ losses,
+                                              float *__restrict__ out, int n,
+                                              int num_threads) {
+  extern __shared__ float shared[];
+  float acc = 0.0f;
+  float weight = 0.0f;
+  for (int i = threadIdx.x; i < n; i += num_threads) {
+    acc += losses[i];
+    weight += 1.0f;
+  }
+  shared[threadIdx.x] = acc;
+  shared[num_threads + threadIdx.x] = weight;
+  __syncthreads();
+  for (int stride = num_threads / 2; stride > 0; stride >>= 1) {
+    if (threadIdx.x < stride) {
+      shared[threadIdx.x] += shared[threadIdx.x + stride];
+      shared[num_threads + threadIdx.x] +=
+          shared[num_threads + threadIdx.x + stride];
+    }
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) {
+    *out = shared[0] / shared[num_threads];
+  }
+}
+
+template <typename TargetType>
+__global__ void CrossEntropyWarpBackwardKernel(
+    const float *__restrict__ input_ptr, float *__restrict__ input_grad_ptr,
+    const TargetType *__restrict__ target_ptr,
+    const float *__restrict__ output_grad_ptr, int bs, int num_classes,
+    int warp_size, int rows_per_block, float total_weight) {
+  const int lane = threadIdx.x;
+  const int row = blockIdx.x * rows_per_block + threadIdx.y;
+  const bool valid = lane < warp_size && row < bs;
+  const int safe_row = row < bs ? row : bs - 1;
+  const int base = safe_row * num_classes;
+  const float *row_ptr = input_ptr + base;
+  float max_value = kNegativeInfinity;
+  const float log_sum =
+      LogSoftMaxRowLogSum(row_ptr, 0, num_classes, warp_size, lane, max_value);
+  const int target = static_cast<int>(target_ptr[safe_row]);
+  // nll_loss_backward (mean reduction): grad at target =
+  // -(grad_output / total_weight), zero elsewhere.
+  const float upstream = output_grad_ptr[0];
+  const float grad_target = -(upstream / total_weight);
+  float grad_sum = 0.0f;
+  for (int cls = lane; cls < num_classes; cls += warp_size) {
+    if (cls == target) {
+      grad_sum = grad_target;
+    }
+  }
+  WarpRowReduce(grad_sum, warp_size, AddOp());
+  if (valid) {
+    for (int cls = lane; cls < num_classes; cls += warp_size) {
+      const float ls = LsElement(row_ptr[cls], max_value, log_sum);
+      const float grad_reg = cls == target ? grad_target : 0.0f;
+      // log_softmax_backward: grad - exp(log_softmax) * sum(grad).
+      input_grad_ptr[base + cls] = grad_reg - expf(ls) * grad_sum;
+    }
+  }
+}
+
 std::shared_ptr<Tensor> CrossEntropyForward(
     const std::shared_ptr<Tensor> &input,
     const std::shared_ptr<Tensor> &target) {
@@ -113,28 +267,41 @@ std::shared_ptr<Tensor> CrossEntropyForward(
         const Tinput *input_ptr = static_cast<const Tinput *>(input->DataPtr());
         Tinput *batched_loss_ptr =
             static_cast<Tinput *>(batched_output->DataPtr());
-        // FIXME(dcj): Replace the host FP64 accumulation below with a GPU FP32
-        // hierarchical reduction to remove the D2H/H2D transfers and host
-        // synchronization.
+        auto loss = std::make_shared<Tensor>(
+            std::vector<int64_t>{}, input->Dtype(), input->GetDevice());
+        if constexpr (std::is_same_v<Tinput, float>) {
+          if (num_classes <= 2048) {
+            constexpr int kThreadsPerBlock = 128;
+            const int log2 = Log2Ceil(num_classes);
+            const int warp_size = std::min(1 << log2, 32);
+            const int rows_per_block =
+                std::max(1, kThreadsPerBlock / warp_size);
+            const int grid = (bs + rows_per_block - 1) / rows_per_block;
+            CrossEntropyWarpForwardKernel<Ttarget>
+                <<<grid, dim3(warp_size, rows_per_block), 0, cuda_stream>>>(
+                    input_ptr, target_ptr, batched_loss_ptr, bs, num_classes,
+                    warp_size, rows_per_block);
+            const int mean_shift = static_cast<int>(
+                std::lround(std::log2(static_cast<double>(bs) / 16.0)));
+            const int mean_threads =
+                mean_shift <= 5
+                    ? 32
+                    : std::clamp(1 << std::min(mean_shift, 20), 32, 1024);
+            const size_t shmem = 2 * mean_threads * sizeof(float);
+            CrossEntropyMeanPyTorchKernel<<<1, mean_threads, shmem,
+                                            cuda_stream>>>(
+                batched_loss_ptr, static_cast<Tinput *>(loss->DataPtr()), bs,
+                mean_threads);
+            return loss;
+          }
+        }
         CrossEntropyForwardKernel<threads_per_block, Ttarget, Tinput>
             <<<num_blocks, threads_per_block, 0, cuda_stream>>>(
                 input_ptr, target_ptr, batched_loss_ptr, bs, num_classes);
-
-        auto loss_cpu = batched_output->To(Device());
-        auto loss = std::make_shared<Tensor>(std::vector<int64_t>{},
-                                             input->Dtype(), Device());
-        auto loss_cpu_typed_ptr =
-            static_cast<const Tinput *>(loss_cpu.DataPtr());
-        const double loss_sum = std::accumulate(
-            loss_cpu_typed_ptr, loss_cpu_typed_ptr + bs, 0.0,
-            [](double acc, const Tinput &val) {
-              return acc + static_cast<double>(common::cuda::Cast<float>(val));
-            });
-        const float loss_mean =
-            static_cast<float>(loss_sum / static_cast<double>(bs));
-        static_cast<Tinput *>(loss->DataPtr())[0] = loss_mean;
-
-        return std::make_shared<Tensor>(loss->To(input->GetDevice()));
+        CrossEntropyMeanKernel<threads_per_block, Tinput>
+            <<<1, threads_per_block, 0, cuda_stream>>>(
+                batched_loss_ptr, static_cast<Tinput *>(loss->DataPtr()), bs);
+        return loss;
       },
       "CUDA CrossEntropyForward");
 }
@@ -247,10 +414,29 @@ std::shared_ptr<Tensor> CrossEntropyBackward(
             static_cast<const Tinput *>(input_casted->DataPtr());
         Tinput *input_grad_ptr = static_cast<Tinput *>(grad_input->DataPtr());
 
-        CrossEntropyBackwardKernel<threads_per_block, Ttarget, Tinput>
-            <<<num_blocks, threads_per_block, 0, cuda_stream>>>(
-                input_ptr, input_grad_ptr, target_ptr, output_grad_ptr, bs,
-                num_classes);
+        bool handled = false;
+        if constexpr (std::is_same_v<Tinput, float>) {
+          if (num_classes <= 1024) {
+            constexpr int kThreadsPerBlock = 128;
+            const int log2 = Log2Ceil(num_classes);
+            const int warp_size = std::min(1 << log2, 32);
+            const int rows_per_block =
+                std::max(1, kThreadsPerBlock / warp_size);
+            const int grid = (bs + rows_per_block - 1) / rows_per_block;
+            CrossEntropyWarpBackwardKernel<Ttarget>
+                <<<grid, dim3(warp_size, rows_per_block), 0, cuda_stream>>>(
+                    input_ptr, input_grad_ptr, target_ptr, output_grad_ptr, bs,
+                    num_classes, warp_size, rows_per_block,
+                    static_cast<float>(bs));
+            handled = true;
+          }
+        }
+        if (!handled) {
+          CrossEntropyBackwardKernel<threads_per_block, Ttarget, Tinput>
+              <<<num_blocks, threads_per_block, 0, cuda_stream>>>(
+                  input_ptr, input_grad_ptr, target_ptr, output_grad_ptr, bs,
+                  num_classes);
+        }
       },
       "CUDA CrossEntropyBackward");
 

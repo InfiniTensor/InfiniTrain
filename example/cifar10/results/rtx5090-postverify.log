@@ -1,0 +1,40 @@
+=== ENV 2026-12-19T17:16:19Z ===
+0, NVIDIA GeForce RTX 5090, 2 MiB, 0 %
+1, NVIDIA GeForce RTX 5090, 2 MiB, 0 %
+Filesystem      Size  Used Avail Use% Mounted on
+shm             2.0G     0  2.0G   0% /dev/shm
+ops_rc=0
+PASS cuda linear_single_wide
+summary: 45/45 PASS -> /root/work/ops5090_exact_report.md
+Result: **45/45 PASS**.
+suite conv rc=0
+suite vision rc=0
+suite general rc=0
+suite bn rc=0
+57 /root/work/rtx5090-final-aligned-operators.csv
+torch_det resnet18 32 rc=0
+torch_det resnet18 64 rc=0
+torch_det resnet18 128 rc=0
+torch_det resnet18 256 rc=0
+torch_det mobilenetv2 32 rc=0
+torch_det mobilenetv2 64 rc=0
+torch_det mobilenetv2 128 rc=0
+torch_det mobilenetv2 256 rc=0
+torch,resnet18,bs32,step_ms,6.3854,img_s,5011.5,p10,5.9433,p90,6.4239
+torch,resnet18,bs64,step_ms,7.9760,img_s,8024.0,p10,7.9358,p90,8.4497
+torch,resnet18,bs128,step_ms,13.9755,img_s,9158.9,p10,13.9404,p90,14.0031
+torch,resnet18,bs256,step_ms,29.9494,img_s,8547.8,p10,29.9129,p90,29.9831
+torch,mobilenetv2,bs32,step_ms,10.5117,img_s,3044.2,p10,10.4766,p90,10.7969
+torch,mobilenetv2,bs64,step_ms,11.5167,img_s,5557.1,p10,11.4902,p90,12.1568
+torch,mobilenetv2,bs128,step_ms,15.7625,img_s,8120.5,p10,15.1155,p90,17.4323
+torch,mobilenetv2,bs256,step_ms,21.0599,img_s,12155.8,p10,20.7588,p90,21.9883
+repeat resnet18 r1 rc=0
+repeat resnet18 r2 rc=0
+repeat mobilenetv2 r1 rc=0
+repeat mobilenetv2 r2 rc=0
+repeat resnet18 files=12 same=YES hash1=20d6d770ca45c5855dd37b4d15d1036d5e32accc0eea42c1d459bd9c2456b3ba hash2=20d6d770ca45c5855dd37b4d15d1036d5e32accc0eea42c1d459bd9c2456b3ba
+repeat mobilenetv2 files=12 same=YES hash1=89838fd2396d9f0662a8905e1946520df7781bb74b74c60b922262d0197ddacb hash2=89838fd2396d9f0662a8905e1946520df7781bb74b74c60b922262d0197ddacb
+=== POST CHECK
+Filesystem      Size  Used Avail Use% Mounted on
+shm             2.0G     0  2.0G   0% /dev/shm
+DONE
