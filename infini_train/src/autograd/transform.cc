@@ -158,10 +158,14 @@ std::vector<std::shared_ptr<Tensor>> RepeatInterleave::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
   const auto &input = input_tensors[0];
+  const int64_t ndim = static_cast<int64_t>(input->Dims().size());
+  const int64_t norm_dim = dim_ < 0 ? dim_ + ndim : dim_;
+  CHECK_GE(norm_dim, 0) << "RepeatInterleave: dim out of range: " << dim_;
+  CHECK_LT(norm_dim, ndim) << "RepeatInterleave: dim out of range: " << dim_;
 
   auto device = input->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "RepeatInterleaveForward"}, input, repeat_, dim_)};
+      {device, "RepeatInterleaveForward"}, input, repeat_, norm_dim)};
 }
 
 void RepeatInterleave::SetupContext(
@@ -169,6 +173,8 @@ void RepeatInterleave::SetupContext(
     const std::vector<std::shared_ptr<Tensor>> &) {
   const auto &input = input_tensors[0];
   input_dims_ = input->Dims();
+  const int64_t ndim = static_cast<int64_t>(input_dims_.size());
+  norm_dim_ = dim_ < 0 ? dim_ + ndim : dim_;
 }
 
 std::vector<std::shared_ptr<Tensor>> RepeatInterleave::Backward(
@@ -177,7 +183,20 @@ std::vector<std::shared_ptr<Tensor>> RepeatInterleave::Backward(
 
   auto device = grad_output->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "RepeatInterleaveBackward"}, grad_output, input_dims_, dim_)};
+      {device, "RepeatInterleaveBackward"}, grad_output, input_dims_,
+      norm_dim_)};
+}
+
+bool RepeatInterleave::AcceptsNonContiguousInputs(
+    Device::DeviceType device_type) const {
+  return core::BackendSupportsStridedOp(device_type,
+                                        core::StridedOp::kRepeatInterleave);
+}
+
+bool RepeatInterleave::AcceptsNonContiguousGradOutputs(
+    Device::DeviceType device_type) const {
+  return core::BackendSupportsStridedOp(device_type,
+                                        core::StridedOp::kRepeatInterleave);
 }
 
 std::vector<int64_t> Split::ResolveSections(

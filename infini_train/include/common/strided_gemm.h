@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <vector>
 
@@ -303,7 +304,23 @@ inline MultiDimBatchPlan PlanMultiDimBatchedGemm(
     size_t copied_bytes_if_materialized) {
   constexpr int64_t kIntMax = std::numeric_limits<int>::max();
   constexpr int64_t kMaxOuterIters = 64;
-  constexpr size_t kMinBytesPerOuterIter = 512ULL * 1024ULL;  // 512 KiB
+  // Default threshold empirically validated on Mars X203 (ARM host + HPCC
+  // cu-bridge) across BS=80, Seq=64 GPT-2 (225.97 ms @ 512 KiB vs 237.18 ms
+  // always-materialize) and Llama-3.2-1B (633.79 ms @ 512 KiB vs 646.87 ms
+  // always-materialize). Note: this threshold is hardware- and shape-dependent;
+  // overridable via INFINITRAIN_GEMM_LOOP_MIN_KIB for other GPUs / seq lengths.
+  size_t min_bytes_per_outer_iter = 512ULL * 1024ULL;  // 512 KiB default
+  if (const char *env = std::getenv("INFINITRAIN_GEMM_LOOP_MIN_KIB")) {
+    size_t kib = 0;
+    bool has_digit = false;
+    for (const char *p = env; *p >= '0' && *p <= '9'; ++p) {
+      has_digit = true;
+      kib = kib * 10ULL + static_cast<size_t>(*p - '0');
+    }
+    if (has_digit) {
+      min_bytes_per_outer_iter = kib * 1024ULL;
+    }
+  }
 
   MultiDimBatchPlan plan;
   if (batch_dims.empty()) {
@@ -347,7 +364,7 @@ inline MultiDimBatchPlan PlanMultiDimBatchedGemm(
       (outer == 1) ||
       (outer <= kMaxOuterIters &&
        copied_bytes_if_materialized >=
-           static_cast<size_t>(outer) * kMinBytesPerOuterIter);
+           static_cast<size_t>(outer) * min_bytes_per_outer_iter);
   return plan;
 }
 

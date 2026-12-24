@@ -12,10 +12,15 @@
 
 #include "glog/logging.h"
 
+#include "infini_train/include/common/cpu/common_cpu.h"
+#include "infini_train/include/common/strided_layout.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/dtype_dispatch.h"
 #include "infini_train/include/tensor.h"
+
+#include "infini_train/src/core/runtime/cpu/cpu_dispatch.h"
 
 namespace infini_train::kernels::cpu {
 
@@ -194,79 +199,151 @@ std::shared_ptr<Tensor> MaskBackward(const std::shared_ptr<Tensor> &grad_output,
 std::shared_ptr<Tensor> RepeatInterleaveForward(
     const std::shared_ptr<Tensor> &input, int64_t repeat, int64_t dim) {
   CHECK_GT(repeat, 0);
-  CHECK_GE(dim, 0);
-  CHECK_LT(dim, input->Dims().size());
-
   const auto &input_dims = input->Dims();
+  if (dim < 0) {
+    dim += static_cast<int64_t>(input_dims.size());
+  }
+  CHECK_GE(dim, 0);
+  CHECK_LT(dim, static_cast<int64_t>(input_dims.size()));
+
   const int64_t outer =
-      std::accumulate(input_dims.begin(), input_dims.begin() + dim, 1,
+      std::accumulate(input_dims.begin(), input_dims.begin() + dim, int64_t{1},
                       std::multiplies<int64_t>());
   const int64_t inner =
-      std::accumulate(input_dims.begin() + dim + 1, input_dims.end(), 1,
-                      std::multiplies<int64_t>());
-  const int64_t dim_size = input_dims[dim];
+      std::accumulate(input_dims.begin() + dim + 1, input_dims.end(),
+                      int64_t{1}, std::multiplies<int64_t>());
+  const int64_t dim_size = input_dims[static_cast<size_t>(dim)];
 
   std::vector<int64_t> output_dims = input_dims;
-  output_dims[dim] = dim_size * repeat;
+  output_dims[static_cast<size_t>(dim)] = dim_size * repeat;
   auto output =
       std::make_shared<Tensor>(output_dims, input->Dtype(), input->GetDevice());
+  if (output->NumElements() == 0) {
+    return output;
+  }
 
   const size_t elem_size = kDataTypeToSize.at(input->Dtype());
   const auto *input_ptr = static_cast<const std::byte *>(input->DataPtr());
   auto *output_ptr = static_cast<std::byte *>(output->DataPtr());
 
-  for (int64_t o = 0; o < outer; ++o) {
-    for (int64_t i = 0; i < dim_size; ++i) {
-      for (int r = 0; r < repeat; ++r) {
-        std::memcpy(output_ptr + ((o * dim_size * repeat + i * repeat + r) *
-                                  inner * elem_size),
-                    input_ptr + ((o * dim_size + i) * inner * elem_size),
-                    elem_size * inner);
+  if (input->IsContiguous()) {
+    for (int64_t o = 0; o < outer; ++o) {
+      for (int64_t i = 0; i < dim_size; ++i) {
+        for (int64_t r = 0; r < repeat; ++r) {
+          std::memcpy(output_ptr + ((o * dim_size * repeat + i * repeat + r) *
+                                    inner * elem_size),
+                      input_ptr + ((o * dim_size + i) * inner * elem_size),
+                      elem_size * inner);
+        }
       }
     }
+    return output;
   }
 
+  std::vector<int64_t> eff_dims, eff_strides;
+  common::CollapseStridedDims(input_dims, input->Strides(), eff_dims,
+                              eff_strides);
+  const auto linear_strides = common::ComputeLinearStrides(eff_dims);
+  const size_t eff_ndim = eff_dims.size();
+  const int64_t total = outer * dim_size * repeat * inner;
+
+  for (int64_t idx = 0; idx < total; ++idx) {
+    int64_t i = idx / inner;
+    int64_t j = idx - i * inner;
+    int64_t o = i / (dim_size * repeat);
+    int64_t di = (i / repeat) % dim_size;
+    int64_t rem = (o * dim_size + di) * inner + j;
+    int64_t in_off = 0;
+    for (size_t d = 0; d < eff_ndim; ++d) {
+      int64_t c = rem / linear_strides[d];
+      rem -= c * linear_strides[d];
+      in_off += c * eff_strides[d];
+    }
+    std::memcpy(output_ptr + static_cast<size_t>(idx) * elem_size,
+                input_ptr + static_cast<size_t>(in_off) * elem_size, elem_size);
+  }
   return output;
 }
 
 std::shared_ptr<Tensor> RepeatInterleaveBackward(
     const std::shared_ptr<Tensor> &grad_output,
     const std::vector<int64_t> &input_dims, int64_t dim) {
+  if (dim < 0) {
+    dim += static_cast<int64_t>(input_dims.size());
+  }
   CHECK_GE(dim, 0);
-  CHECK_LT(dim, input_dims.size());
+  CHECK_LT(dim, static_cast<int64_t>(input_dims.size()));
 
   const int64_t outer =
-      std::accumulate(input_dims.begin(), input_dims.begin() + dim, 1,
+      std::accumulate(input_dims.begin(), input_dims.begin() + dim, int64_t{1},
                       std::multiplies<int64_t>());
   const int64_t inner =
-      std::accumulate(input_dims.begin() + dim + 1, input_dims.end(), 1,
-                      std::multiplies<int64_t>());
-  const int64_t dim_size = input_dims[dim];
-
-  int repeat = grad_output->Dims()[dim] / dim_size;
-  CHECK_EQ(grad_output->Dims()[dim], dim_size * repeat);
+      std::accumulate(input_dims.begin() + dim + 1, input_dims.end(),
+                      int64_t{1}, std::multiplies<int64_t>());
+  const int64_t dim_size = input_dims[static_cast<size_t>(dim)];
 
   auto grad_input = std::make_shared<Tensor>(input_dims, grad_output->Dtype(),
                                              grad_output->GetDevice());
-  grad_input->Fill(0.0);
-
-  const float *grad_out_ptr =
-      static_cast<const float *>(grad_output->DataPtr());
-  float *grad_in_ptr = static_cast<float *>(grad_input->DataPtr());
-
-  for (int64_t o = 0; o < outer; ++o) {
-    for (int64_t i = 0; i < dim_size; ++i) {
-      for (int64_t j = 0; j < inner; ++j) {
-        float sum = 0.0f;
-        for (int r = 0; r < repeat; ++r) {
-          sum +=
-              grad_out_ptr[((o * dim_size * repeat + i * repeat + r) * inner) +
-                           j];
-        }
-        grad_in_ptr[(o * dim_size + i) * inner + j] = sum;
-      }
-    }
+  const int64_t total = outer * dim_size * inner;
+  if (total == 0) {
+    return grad_input;
   }
+
+  int64_t repeat = grad_output->Dims()[static_cast<size_t>(dim)] / dim_size;
+  CHECK_EQ(grad_output->Dims()[static_cast<size_t>(dim)], dim_size * repeat);
+
+  const bool is_contig = grad_output->IsContiguous();
+  std::vector<int64_t> eff_dims, eff_strides, linear_strides;
+  int64_t step_r = 0;
+  if (!is_contig) {
+    common::CollapseStridedDims(grad_output->Dims(), grad_output->Strides(),
+                                eff_dims, eff_strides);
+    linear_strides = common::ComputeLinearStrides(eff_dims);
+    step_r = grad_output->Strides()[static_cast<size_t>(dim)];
+  }
+  const size_t eff_ndim = eff_dims.size();
+
+  core::cpu::DispatchCpuFunc<INFINI_ALL_NUMERIC_TYPES>(
+      grad_output->Dtype(),
+      [&]<typename T>() {
+        const T *grad_out_ptr = static_cast<const T *>(grad_output->DataPtr());
+        T *grad_in_ptr = static_cast<T *>(grad_input->DataPtr());
+        for (int64_t idx = 0; idx < total; ++idx) {
+          int64_t i = idx / inner;
+          int64_t j = idx - i * inner;
+          int64_t o = i / dim_size;
+          int64_t di = i - o * dim_size;
+          int64_t base_linear =
+              (o * dim_size * repeat + di * repeat) * inner + j;
+          int64_t base_off = base_linear;
+          int64_t stride_r = inner;
+          if (!is_contig) {
+            int64_t rem = base_linear;
+            base_off = 0;
+            for (size_t d = 0; d < eff_ndim; ++d) {
+              int64_t c = rem / linear_strides[d];
+              rem -= c * linear_strides[d];
+              base_off += c * eff_strides[d];
+            }
+            stride_r = step_r;
+          }
+          if constexpr (!std::is_integral_v<T> && !std::is_same_v<T, float> &&
+                        !std::is_same_v<T, double>) {
+            float sum = 0.0f;
+            for (int64_t r = 0; r < repeat; ++r) {
+              sum += common::cpu::Cast<float>(grad_out_ptr[base_off + r * stride_r]);
+            }
+            grad_in_ptr[idx] = common::cpu::Cast<T>(sum);
+          } else {
+            T sum = T(0);
+            for (int64_t r = 0; r < repeat; ++r) {
+              sum += grad_out_ptr[base_off + r * stride_r];
+            }
+            grad_in_ptr[idx] = sum;
+          }
+        }
+      },
+      "CPU RepeatInterleaveBackward");
 
   return grad_input;
 }

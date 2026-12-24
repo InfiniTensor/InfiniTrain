@@ -114,9 +114,14 @@ class RepeatInterleave : public Function {
   std::vector<std::shared_ptr<Tensor>> Backward(
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
+  bool AcceptsNonContiguousInputs(Device::DeviceType device_type) const override;
+  bool AcceptsNonContiguousGradOutputs(
+      Device::DeviceType device_type) const override;
+
  private:
   int64_t repeat_ = 0;
   int64_t dim_ = 0;
+  int64_t norm_dim_ = 0;
   std::vector<int64_t> input_dims_;
 };
 
