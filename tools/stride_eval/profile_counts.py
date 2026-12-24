@@ -2,6 +2,7 @@
 
 import argparse
 import collections
+from contextlib import closing
 import json
 from pathlib import Path
 import re
@@ -17,12 +18,20 @@ MOVEMENT = re.compile(
 
 
 def analyze(path, label="measured_step"):
-    db = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        return summarize(db, path.name, label)
+
+
+def summarize(db, filename, label):
     rows = db.execute(
-        "SELECT start,end FROM NVTX_EVENTS WHERE text=? AND end IS NOT NULL ORDER BY start",
+        "SELECT start,end FROM NVTX_EVENTS WHERE text=? ORDER BY start",
         (label,),
     ).fetchall()
-    if not rows or any(a[1] > b[0] for a, b in zip(rows, rows[1:])):
+    if (
+        not rows
+        or any(a is None or b is None or a >= b for a, b in rows)
+        or any(a[1] > b[0] for a, b in zip(rows, rows[1:]))
+    ):
         raise ValueError(f"Need non-overlapping completed {label} ranges")
     names = {
         x[0] for x in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
@@ -30,9 +39,13 @@ def analyze(path, label="measured_step"):
     if label == "views":
         # An empty view range is meaningful only if the immediately following
         # dense control captured GPU work in this very same trace.
+        if len(rows) != 1:
+            raise ValueError("Expected one view interval per trace")
         control = db.execute(
             "SELECT COUNT(*) FROM CUPTI_ACTIVITY_KIND_KERNEL k JOIN NVTX_EVENTS n "
-            "ON k.start>=n.start AND k.end<=n.end WHERE n.text='dense/neg'"
+            "ON k.start>=n.start AND k.end<=n.end WHERE n.text='dense/neg' "
+            "AND n.start>=?",
+            (rows[0][1],),
         ).fetchone()[0]
         if not control:
             raise RuntimeError("No CUDA control work in the view trace")
@@ -56,10 +69,10 @@ def analyze(path, label="measured_step"):
                 "WHERE start>=? AND end<=? GROUP BY copyKind",
                 (start, end),
             ):
-                label = {1: "H2D", 2: "D2H", 8: "D2D", 10: "P2P"}.get(
+                transfer_kind = {1: "H2D", 2: "D2H", 8: "D2D", 10: "P2P"}.get(
                     kind, f"kind{kind}"
                 )
-                transfers[label] = {"calls": count, "bytes": size}
+                transfers[transfer_kind] = {"calls": count, "bytes": size}
         steps.append(
             {
                 "kernels": kernels,
@@ -73,7 +86,6 @@ def analyze(path, label="measured_step"):
                 "range_ns": [start, end],
             }
         )
-    db.close()
     summary = {
         key: statistics.mean(s[key] for s in steps)
         for key in (
@@ -89,7 +101,7 @@ def analyze(path, label="measured_step"):
     )
     if label == "views":
         summary["dense_control_kernels"] = control
-    return {"file": path.name, "summary": summary, "steps": steps}
+    return {"file": filename, "summary": summary, "steps": steps}
 
 
 def main():
