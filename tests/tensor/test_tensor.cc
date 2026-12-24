@@ -567,6 +567,21 @@ TEST_P(TensorOpTest, LayoutQueriesAndSingletonStrides) {
   EXPECT_EQ(x->Expand({1, 3, 4})->Strides(), (std::vector<int64_t>{12, 4, 1}));
 }
 
+TEST_P(TensorOpTest, BatchedMatrixVectorAccumulatesBroadcastGradient) {
+  const float values[]{1, 2, 3, 4, 5, 6, 7, 8};
+  auto x = std::make_shared<Tensor>(values, std::vector<int64_t>{2, 2, 2},
+                                    DataType::kFLOAT32, GetDevice())
+               ->RequiresGrad();
+  const float vector[]{2, 3};
+  auto v = std::make_shared<Tensor>(vector, std::vector<int64_t>{2},
+                                    DataType::kFLOAT32, GetDevice())
+               ->RequiresGrad();
+  auto y = x->Matmul(v);
+  test::ExpectTensorFloatEqual(y, {8, 18, 28, 38});
+  y->Sum(1)->Sum(0)->Backward();
+  test::ExpectTensorFloatEqual(v->grad(), {16, 20});
+}
+
 TEST_P(TensorOpTest, RebindingAndOverlappingCopiesShareWriteVersion) {
   const float values[]{0, 1, 2, 3, 4, 5};
   auto x = std::make_shared<Tensor>(values, std::vector<int64_t>{6},

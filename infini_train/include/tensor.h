@@ -194,7 +194,9 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
       float from = 0.0f, float to = 1.0f,
       std::optional<std::mt19937> generator = std::nullopt);
 
-  std::shared_ptr<Tensor> Matmul(const std::shared_ptr<Tensor> &other);
+  // transpose_other swaps the last two axes of the right operand.
+  std::shared_ptr<Tensor> Matmul(const std::shared_ptr<Tensor> &other,
+                                 bool transpose_other = false);
   std::shared_ptr<Tensor> Outer(const std::shared_ptr<Tensor> &other);
   std::shared_ptr<Tensor> MaskedFill(const std::shared_ptr<Tensor> &mask,
                                      float value);

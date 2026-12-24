@@ -152,6 +152,10 @@ TEST_P(AutogradLinearBackwardTest, EmptyMatrixAndZeroReductionDimensions) {
   EXPECT_EQ(x->grad()->NumElements(), 0u);
   EXPECT_EQ(w->grad()->NumElements(), 0u);
   test::ExpectTensorFloatEqual(b->grad(), 2.f);
+  auto lhs = tensor({2, 3, 0}), rhs = tensor({2, 0, 4});
+  auto z = lhs->Matmul(rhs);
+  test::ExpectTensorFloatEqual(z, 0.f);
+  EXPECT_EQ(tensor({0, 3, 4})->Matmul(tensor({0, 4, 5}))->NumElements(), 0u);
 }
 
 INFINI_TRAIN_REGISTER_TEST(AutogradLinearBackwardTest);

@@ -11,6 +11,20 @@ namespace infini_train::kernels::cuda {
  */
 void Gemm(Device device, GemmParams p);
 
+struct GemmBatchShape {
+  static constexpr int kMaxRank = 3;
+  int rank = 0;
+  int64_t sizes[kMaxRank]{};
+};
+
+struct MatrixBatchStrides {
+  int64_t bytes[GemmBatchShape::kMaxRank]{};
+};
+
+void GemmPointerBatch(Device device, const GemmParams &params,
+                      GemmBatchShape shape, MatrixBatchStrides a,
+                      MatrixBatchStrides b, MatrixBatchStrides c);
+
 /**
  * Parameter bundle for a single SGEMV call (fp32 only):
  *   y = alpha * op(A) * x + beta * y

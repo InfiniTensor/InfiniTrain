@@ -1,5 +1,8 @@
 #include "infini_train/src/kernels/cuda/common/gemm.cuh"
 
+#include <cstdint>
+#include <cstdlib>
+
 #include <cublas_v2.h>
 
 #include "glog/logging.h"
@@ -10,6 +13,8 @@
 #include "infini_train/include/dispatcher.h"
 
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
+
+#include <cublasLt.h>
 
 namespace infini_train::kernels::cuda {
 
@@ -77,6 +82,60 @@ void Gemm(Device device, GemmParams p) {
         p.lda, p.stride_a, p.B, type_b, p.ldb, p.stride_b, &p.beta, p.C, type_c,
         p.ldc, p.stride_c, p.batch_count, compute_type, CUBLAS_GEMM_DEFAULT));
   }
+}
+
+namespace {
+__global__ void BuildGemmPointers(const char *a, const char *b, char *c,
+                                  const void **a_ptrs, const void **b_ptrs,
+                                  void **c_ptrs, int count,
+                                  GemmBatchShape shape, MatrixBatchStrides as,
+                                  MatrixBatchStrides bs,
+                                  MatrixBatchStrides cs) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= count) return;
+  int64_t a_offset = 0, b_offset = 0, c_offset = 0;
+  int64_t index = i;
+  for (int axis = shape.rank - 1; axis >= 0; --axis) {
+    const auto coord = index % shape.sizes[axis];
+    index /= shape.sizes[axis];
+    a_offset += coord * as.bytes[axis];
+    b_offset += coord * bs.bytes[axis];
+    c_offset += coord * cs.bytes[axis];
+  }
+  a_ptrs[i] = a + a_offset;
+  b_ptrs[i] = b + b_offset;
+  c_ptrs[i] = c + c_offset;
+}
+}  // namespace
+
+void GemmPointerBatch(Device device, const GemmParams &p, GemmBatchShape shape,
+                      MatrixBatchStrides as, MatrixBatchStrides bs,
+                      MatrixBatchStrides cs) {
+  auto *impl = core::GetDeviceGuardImpl(device.type());
+  const auto stream =
+      static_cast<core::cuda::CudaStream *>(impl->GetStream(device))
+          ->cuda_stream();
+  const auto handle =
+      static_cast<core::cuda::CudaBlasHandle *>(impl->GetBlasHandle(device))
+          ->cublas_handle();
+  void *scratch = nullptr;
+  const auto count = p.batch_count;
+  CUDA_CHECK(
+      cudaMallocAsync(&scratch, 3 * size_t(count) * sizeof(void *), stream));
+  auto **a_ptrs = static_cast<const void **>(scratch);
+  auto **b_ptrs = a_ptrs + count;
+  auto **c_ptrs = static_cast<void **>(scratch) + 2 * size_t(count);
+  BuildGemmPointers<<<(count + 127) / 128, 128, 0, stream>>>(
+      static_cast<const char *>(p.A), static_cast<const char *>(p.B),
+      static_cast<char *>(p.C), a_ptrs, b_ptrs, c_ptrs, count, shape, as, bs,
+      cs);
+  const auto input_type = ToCudaDataType(p.input_dtype);
+  CUBLAS_CHECK(cublasGemmBatchedEx(
+      handle, ToCublasOperation(p.trans_a), ToCublasOperation(p.trans_b), p.m,
+      p.n, p.k, &p.alpha, a_ptrs, input_type, p.lda, b_ptrs, input_type, p.ldb,
+      &p.beta, c_ptrs, ToCudaDataType(p.output_dtype), p.ldc, count,
+      CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+  CUDA_CHECK(cudaFreeAsync(scratch, stream));
 }
 
 void SgemvCuda(const Device &device, const SgemvParams &p) {

@@ -1048,9 +1048,45 @@ std::shared_ptr<Tensor> Tensor::MaskedFill(const std::shared_ptr<Tensor> &mask,
       ->Apply({shared_from_this()})[0];
 }
 
-std::shared_ptr<Tensor> Tensor::Matmul(const std::shared_ptr<Tensor> &other) {
-  return std::make_shared<autograd::Matmul>()->Apply(
-      {shared_from_this(), other})[0];
+std::shared_ptr<Tensor> Tensor::Matmul(const std::shared_ptr<Tensor> &other,
+                                       bool transpose_other) {
+  auto left = shared_from_this();
+  auto right = other;
+  CHECK(!dims_.empty() && !other->Dims().empty());
+  const bool vector_left = dims_.size() == 1;
+  const bool vector_right = other->Dims().size() == 1;
+  if (vector_left) left = left->Unsqueeze(0);
+  if (vector_right) right = right->Unsqueeze(-1);
+  const auto &ls = left->Dims(), &rs = right->Dims();
+  if (ls.size() != rs.size() ||
+      !std::equal(ls.begin(), ls.end() - 2, rs.begin(), rs.end() - 2)) {
+    const auto batch =
+        BroadcastShape({ls.begin(), ls.end() - 2}, {rs.begin(), rs.end() - 2});
+    auto broadcast = [&](const std::shared_ptr<Tensor> &operand) {
+      auto shape = batch;
+      shape.insert(shape.end(), operand->Dims().end() - 2,
+                   operand->Dims().end());
+      return shape == operand->Dims() ? operand : operand->Expand(shape);
+    };
+    left = broadcast(left);
+    right = broadcast(right);
+  }
+  if (left.get() != this || right.get() != other.get()) {
+    auto result = left->Matmul(right, transpose_other);
+    if (vector_left) result = result->Squeeze(-2);
+    if (vector_right) result = result->Squeeze(-1);
+    return result;
+  }
+  if (transpose_other &&
+      !Dispatcher::Instance().HasKernel(
+          {GetDevice().type(), "MatmulForwardTransposedOther"})) {
+    VLOG(1) << "Matmul: materializing RHS transpose because the backend "
+            << "has no transposed RHS kernel, device=" << GetDevice().ToString()
+            << ", bytes=" << other->SizeInBytes();
+    return Matmul(other->Transpose(-2, -1));
+  }
+  return std::make_shared<autograd::Matmul>(transpose_other)
+      ->Apply({shared_from_this(), other})[0];
 }
 
 std::shared_ptr<Tensor> Tensor::Outer(const std::shared_ptr<Tensor> &other) {
