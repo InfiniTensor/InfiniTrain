@@ -371,6 +371,70 @@ Tensor Tensor::To(DataType dtype) {
   return new_tensor;
 }
 
+namespace {
+// Every address lies in a (possibly repeated) contiguous run whose start
+// differs from the storage offset by a multiple of period, in elements.
+struct CopyPattern {
+  size_t run = 1;
+  size_t period = 0;
+};
+
+CopyPattern AnalyzeCopy(const Tensor &t) {
+  CopyPattern result;
+  bool suffix = true;
+  for (size_t i = t.Dims().size(); i-- > 0;) {
+    if (t.Dims()[i] <= 1) continue;
+    const auto stride = static_cast<size_t>(t.Strides()[i]);
+    if (suffix && result.run == stride) {
+      result.run *= t.Dims()[i];
+    } else {
+      suffix = false;
+      result.period = std::gcd(result.period, stride);
+    }
+  }
+  return result;
+}
+
+// A disjoint pair of modular intervals proves disjoint storage even for
+// interleaved columns. An inconclusive result always takes a snapshot.
+bool DisjointCopyRuns(const Tensor &dst, const Tensor &src) {
+  const auto a = AnalyzeCopy(dst);
+  const auto b = AnalyzeCopy(src);
+  const size_t period = std::gcd(a.period, b.period);
+  if (period == 0) return false;
+  const size_t x = dst.StorageOffset() % period;
+  const size_t y = src.StorageOffset() % period;
+  const size_t delta = y >= x ? y - x : period - (x - y);
+  return delta >= a.run && period - delta >= b.run;
+}
+
+// Carry the two offsets in logical order. The destination is proven unique,
+// and source and destination storage ranges cannot intersect.
+void CopyHostRuns(Tensor &dst, const Tensor &src, size_t run) {
+  const size_t width = kDataTypeToSize.at(src.Dtype());
+  auto *out = static_cast<uint8_t *>(dst.DataPtr());
+  auto *in = static_cast<const uint8_t *>(src.DataPtr());
+  const auto &dims = dst.Dims();
+  size_t outer = dims.size();
+  for (size_t n = run; n > 1; n /= dims[outer]) --outer;
+  std::vector<int64_t> cursor(outer, 0);
+  size_t a = 0, b = 0;
+  for (size_t pos = 0; pos < dst.NumElements(); pos += run) {
+    std::memcpy(out + a * width, in + b * width, run * width);
+    for (size_t axis = outer; axis-- > 0;) {
+      if (++cursor[axis] < dims[axis]) {
+        a += dst.Strides()[axis];
+        b += src.Strides()[axis];
+        break;
+      }
+      cursor[axis] = 0;
+      a -= static_cast<size_t>(dims[axis] - 1) * dst.Strides()[axis];
+      b -= static_cast<size_t>(dims[axis] - 1) * src.Strides()[axis];
+    }
+  }
+}
+}  // namespace
+
 void Tensor::CopyFrom(const Tensor &src) {
   CHECK(Dtype() == src.Dtype())
       << "Tensor::CopyFrom dtype mismatch: dst=" << static_cast<int>(Dtype())
@@ -383,6 +447,86 @@ void Tensor::CopyFrom(const Tensor &src) {
   const Device dst_dev = GetDevice();
   const Device src_dev = src.GetDevice();
 
+  if (NumElements() == 0 || (buffer_ == src.buffer_ && offset_ == src.offset_ &&
+                             strides_ == src.strides_))
+    return;
+  CHECK(IsNonOverlapping()) << "Cannot write into an overlapping view";
+  VLOG_IF(2, !IsContiguous() || !src.IsContiguous())
+      << "CopyFrom"
+      << " shape=" << utils::DimsToString(dims_)
+      << " src_strides=" << utils::DimsToString(src.strides_)
+      << " dst_strides=" << utils::DimsToString(strides_)
+      << " src_offset=" << src.StorageOffset()
+      << " dst_offset=" << StorageOffset() << " bytes=" << nbytes;
+  auto span_bytes = [](const Tensor &tensor) {
+    if (tensor.IsContiguous()) return tensor.SizeInBytes();
+    size_t span = 1;
+    for (size_t d = 0; d < tensor.dims_.size(); ++d)
+      span += static_cast<size_t>(tensor.dims_[d] - 1) * tensor.strides_[d];
+    return span * kDataTypeToSize.at(tensor.dtype_);
+  };
+  if (buffer_ == src.buffer_ && offset_ < src.offset_ + span_bytes(src) &&
+      src.offset_ < offset_ + span_bytes(*this)) {
+    if (!DisjointCopyRuns(*this, src)) {
+      VLOG(2) << "CopyFrom path=snapshot reason=possible_overlap bytes="
+              << nbytes;
+      Tensor tmp(dims_, dtype_, dst_dev);
+      tmp.CopyFrom(src);
+      CopyFrom(tmp);
+      return;
+    }
+    VLOG(2) << "CopyFrom path=direct reason=disjoint_runs bytes=" << nbytes;
+  }
+  if ((!IsContiguous() || !src.IsContiguous()) &&
+      ((src_dev.IsCPU() && dst_dev.IsCUDA()) ||
+       (dst_dev.IsCPU() && src_dev.IsCUDA()))) {
+    const auto device = dst_dev.IsCPU() ? src_dev : dst_dev;
+    core::DeviceGuard guard(device);
+    Dispatcher::Instance().Call<void>({device.type(), "CopyHostDeviceStrided"},
+                                      this, &src);
+    return;
+  }
+  MarkModified();
+  if ((!IsContiguous() || !src.IsContiguous()) && dst_dev == src_dev &&
+      dst_dev.IsCUDA()) {
+    core::DeviceGuard guard(dst_dev);
+    if (Dispatcher::Instance().Call<bool>({dst_dev.type(), "CopyStrided"}, this,
+                                          &src))
+      return;
+  }
+  if ((!IsContiguous() || !src.IsContiguous()) &&
+      (dst_dev == src_dev || dst_dev.IsCPU() || src_dev.IsCPU())) {
+    const auto device = dst_dev.IsCPU() ? src_dev : dst_dev;
+    core::DeviceGuard guard(device);
+    auto *impl = core::GetDeviceGuardImpl(device.type());
+    auto *stream = impl->GetStream(device);
+    auto kind = dst_dev == src_dev ? core::MemcpyKind::kD2D
+                : dst_dev.IsCPU()  ? core::MemcpyKind::kD2H
+                                   : core::MemcpyKind::kH2D;
+    const size_t width = kDataTypeToSize.at(dtype_);
+    size_t run = 1;
+    for (size_t i = dims_.size(); i-- > 0;) {
+      if (dims_[i] == 1) continue;
+      if (strides_[i] != static_cast<int64_t>(run) ||
+          src.strides_[i] != static_cast<int64_t>(run))
+        break;
+      run *= dims_[i];
+    }
+    if (dst_dev == src_dev && dst_dev.IsCPU()) {
+      VLOG(2) << "CopyFrom path=host_runs block_bytes=" << run * width;
+      CopyHostRuns(*this, src, run);
+      return;
+    }
+    VLOG(2) << "CopyFrom path=fallback block_bytes=" << run * width;
+    for (size_t i = 0; i < NumElements(); i += run) {
+      auto *dst = static_cast<uint8_t *>(DataPtr()) +
+                  width * StridedOffset(i, dims_, strides_);
+      auto *from = static_cast<const uint8_t *>(src.DataPtr()) +
+                   width * StridedOffset(i, dims_, src.strides_);
+      impl->MemcpyAsync(dst, from, run * width, kind, stream);
+    }
+    return;
+  }
   if (dst_dev == src_dev) {
     core::DeviceGuard guard(dst_dev);
     auto *impl = core::GetDeviceGuardImpl(dst_dev.type());
@@ -407,10 +551,7 @@ void Tensor::CopyFrom(const Tensor &src) {
     Tensor cpu_tensor(dims_, dtype_, Device());
     cpu_tensor.CopyFrom(src);
     //  2. H2D
-    core::DeviceGuard guard(dst_dev);
-    auto *impl = core::GetDeviceGuardImpl(dst_dev.type());
-    impl->MemcpyAsync(DataPtr(), cpu_tensor.DataPtr(), nbytes,
-                      core::MemcpyKind::kH2D, impl->GetStream(dst_dev));
+    CopyFrom(cpu_tensor);
   }
 }
 

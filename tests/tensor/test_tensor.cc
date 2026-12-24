@@ -59,7 +59,10 @@ TEST_P(TensorOpTest, PaddedStorageAlias) {
                                std::vector<int64_t>{4, 1});
   EXPECT_TRUE(rows->SharesStorageWith(*x));
   EXPECT_EQ(rows->StorageOffset(), 1u);
-  EXPECT_FALSE(rows->IsContiguous());
+  auto dense = std::make_shared<Tensor>(rows->Dims(), x->Dtype(), GetDevice());
+  dense->CopyFrom(*rows);
+  EXPECT_FALSE(dense->SharesStorageWith(*x));
+  test::ExpectTensorFloatEqual(dense, {1, 2, 5, 6});
 }
 
 INFINI_TRAIN_REGISTER_TEST(TensorOpTest);
