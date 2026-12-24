@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "infini_train/include/autocast.h"
+#include "infini_train/include/core/stride_feedback.h"
 
 namespace infini_train {
 class Tensor;
@@ -112,7 +113,35 @@ class Function : public std::enable_shared_from_this<Function> {
       const std::vector<std::shared_ptr<Tensor>> &input_tensors);
   virtual void BackwardPartial(std::shared_ptr<Tensor> grad_output, int idx);
 
-  void IncreaseDependenciesNumber();
+  void IncreaseDependenciesNumber(int output_idx = 0);
+
+  // Pure value-only slice consumer metadata registered during forward wiring
+  // (no shared_ptr back-references to child Functions -> zero reference cycles).
+  struct SliceConsumerSpec {
+    int output_idx = 0;
+    std::vector<int64_t> parent_dims;
+    std::vector<int64_t> starts;
+    std::vector<int64_t> ends;
+    std::vector<int64_t> steps;
+  };
+
+  void RegisterSliceConsumer(SliceConsumerSpec spec);
+
+  // Layer 2/3 safe direct slice gradient delivery into this logical Function
+  // node's `grad_outputs_[output_idx]` slot. Identifies ownership strictly by
+  // logical Autograd slot `(this, output_idx)` (never Storage address or
+  // TensorBuffer refcount). Does NOT trigger recursive parent Backward yet;
+  // caller invokes `CompleteDirectGradDelivery(output_idx)` after releasing
+  // its own saved tensors and grad_outputs.
+  bool TryAcceptDirectSliceGrad(int output_idx,
+                                const std::shared_ptr<Tensor> &grad_output,
+                                const std::vector<int64_t> &parent_dims,
+                                const std::vector<int64_t> &starts,
+                                const std::vector<int64_t> &ends,
+                                const std::vector<int64_t> &steps,
+                                core::SliceBackwardMode mode);
+
+  void CompleteDirectGradDelivery(int output_idx);
 
   std::shared_ptr<infini_train::HookHandle> RegisterForwardPreHook(
       FunctionPreHook hook);
@@ -137,10 +166,47 @@ class Function : public std::enable_shared_from_this<Function> {
   }
 
  protected:
+  // Optional hook called at the end of `Function::Apply` once `next_functions_`
+  // edges have been wired (only when grad_enabled && has_differentiable_output).
+  virtual void OnEdgesWired() {}
+
+  const std::vector<std::pair<std::shared_ptr<Function>, int>> &
+  next_functions() const {
+    return next_functions_;
+  }
+  bool HasBackwardPostHooks() const { return !backward_post_hooks_.empty(); }
+  void MarkDirectDeliveredInput(size_t input_idx);
+
   FunctionCtx ctx_;
 
  private:
+  struct PendingSliceGrad {
+    std::shared_ptr<Tensor> grad_output;
+    std::vector<int64_t> parent_dims;
+    std::vector<int64_t> starts;
+    std::vector<int64_t> ends;
+    std::vector<int64_t> steps;
+  };
+
+  struct FusedSlicePlan {
+    bool analyzed = false;
+    bool fusable = false;
+    bool is_interleaved = false;
+    int64_t slice_dim = -1;
+    std::vector<int64_t> parent_dims;
+    size_t expected_slices = 0;
+  };
+
+  void EnsureFusedSlicePlan(int output_idx);
+  void FlushPendingFusedSlicesToShared(int output_idx);
+  void FinishBackwardIfReady(Device device);
+
   std::vector<std::pair<std::shared_ptr<Function>, int>> next_functions_;
+  std::vector<bool> direct_delivered_inputs_;
+  std::vector<int> slot_dependencies_;
+  std::vector<std::vector<SliceConsumerSpec>> slice_consumers_;
+  std::vector<FusedSlicePlan> fused_slice_plans_;
+  std::vector<std::vector<PendingSliceGrad>> pending_fused_slices_;
   int dependencies_number_ = 0;
   int dependencies_reached_ = 0;
   int grad_outputs_reached_ = 0;

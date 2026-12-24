@@ -1,5 +1,7 @@
 #include "infini_train/include/autograd/function.h"
 
+#include <algorithm>
+#include <numeric>
 #include <ostream>
 
 #include "glog/logging.h"
@@ -298,15 +300,18 @@ std::vector<std::shared_ptr<Tensor>> Function::Apply(
         if (input_tensor->requires_grad() && input_tensor->is_leaf()) {
           next_functions_.emplace_back(input_tensor->grad_accumulator(),
                                        input_tensor->output_idx());
-          input_tensor->grad_accumulator()->IncreaseDependenciesNumber();
+          input_tensor->grad_accumulator()->IncreaseDependenciesNumber(
+              input_tensor->output_idx());
         } else {
           next_functions_.emplace_back(input_tensor->grad_fn(),
                                        input_tensor->output_idx());
           if (input_tensor->grad_fn()) {
-            input_tensor->grad_fn()->IncreaseDependenciesNumber();
+            input_tensor->grad_fn()->IncreaseDependenciesNumber(
+                input_tensor->output_idx());
           }
         }
       }
+      OnEdgesWired();
     }
   }
 
@@ -329,6 +334,320 @@ std::vector<std::shared_ptr<Tensor>> Function::Apply(
   return output_tensors;
 }
 
+void Function::MarkDirectDeliveredInput(size_t input_idx) {
+  if (direct_delivered_inputs_.size() <= input_idx) {
+    direct_delivered_inputs_.resize(input_idx + 1, false);
+  }
+  direct_delivered_inputs_[input_idx] = true;
+}
+
+void Function::RegisterSliceConsumer(SliceConsumerSpec spec) {
+  if (spec.output_idx < 0) {
+    return;
+  }
+  const size_t slot = static_cast<size_t>(spec.output_idx);
+  if (slice_consumers_.size() <= slot) {
+    slice_consumers_.resize(slot + 1);
+  }
+  slice_consumers_[slot].push_back(std::move(spec));
+  if (fused_slice_plans_.size() > slot) {
+    fused_slice_plans_[slot].analyzed = false;
+  }
+}
+
+void Function::EnsureFusedSlicePlan(int output_idx) {
+  if (output_idx < 0) {
+    return;
+  }
+  const size_t slot = static_cast<size_t>(output_idx);
+  if (fused_slice_plans_.size() <= slot) {
+    fused_slice_plans_.resize(slot + 1);
+  }
+  auto &plan = fused_slice_plans_[slot];
+  if (plan.analyzed) {
+    return;
+  }
+  plan = FusedSlicePlan{};
+  plan.analyzed = true;
+
+  if (slot >= slice_consumers_.size() || slot >= slot_dependencies_.size()) {
+    return;
+  }
+  const auto &specs = slice_consumers_[slot];
+  if (specs.size() < 2 ||
+      slot_dependencies_[slot] != static_cast<int>(specs.size())) {
+    return;
+  }
+
+  const auto &parent_dims = specs[0].parent_dims;
+  if (parent_dims.empty()) {
+    return;
+  }
+  int64_t total_numel = 1;
+  for (int64_t d : parent_dims) {
+    if (d <= 0) {
+      return;
+    }
+    total_numel *= d;
+  }
+  if (total_numel == 0) {
+    return;
+  }
+
+  // Every consumer must share the same parent_dims and slice strictly along
+  // the same single axis.
+  int64_t common_dim = -1;
+  for (const auto &sp : specs) {
+    if (sp.parent_dims != parent_dims ||
+        sp.starts.size() != parent_dims.size() ||
+        sp.ends.size() != parent_dims.size() ||
+        sp.steps.size() != parent_dims.size()) {
+      return;
+    }
+    int64_t local_dim = -1;
+    for (size_t d = 0; d < parent_dims.size(); ++d) {
+      const bool full =
+          (sp.starts[d] == 0 && sp.ends[d] == parent_dims[d] && sp.steps[d] == 1);
+      if (!full) {
+        if (local_dim != -1) {
+          return;  // Multi-axis slice: fall back to Layer 2 shared scatter-add.
+        }
+        local_dim = static_cast<int64_t>(d);
+      }
+    }
+    if (local_dim == -1) {
+      return;
+    }
+    if (common_dim == -1) {
+      common_dim = local_dim;
+    } else if (common_dim != local_dim) {
+      return;
+    }
+  }
+
+  const size_t sd = static_cast<size_t>(common_dim);
+  const int64_t axis_len = parent_dims[sd];
+  const size_t k = specs.size();
+
+  // Case 1: Contiguous disjoint partition (all steps == 1, sorted intervals
+  // tile [0, axis_len) with zero overlap and zero gaps).
+  bool all_step_one = true;
+  for (const auto &sp : specs) {
+    if (sp.steps[sd] != 1) {
+      all_step_one = false;
+      break;
+    }
+  }
+  if (all_step_one) {
+    std::vector<std::pair<int64_t, int64_t>> intervals;
+    intervals.reserve(k);
+    for (const auto &sp : specs) {
+      if (sp.ends[sd] <= sp.starts[sd]) {
+        return;
+      }
+      intervals.emplace_back(sp.starts[sd], sp.ends[sd]);
+    }
+    std::sort(intervals.begin(), intervals.end());
+    if (intervals.front().first != 0 || intervals.back().second != axis_len) {
+      return;
+    }
+    for (size_t i = 1; i < intervals.size(); ++i) {
+      if (intervals[i].first != intervals[i - 1].second) {
+        return;
+      }
+    }
+    plan.fusable = true;
+    plan.is_interleaved = false;
+    plan.slice_dim = common_dim;
+    plan.parent_dims = parent_dims;
+    plan.expected_slices = k;
+    return;
+  }
+
+  // Case 2: Interleaved disjoint partition (all steps == K, ends == axis_len,
+  // starts form an exact permutation of {0, 1, ..., K-1}).
+  std::vector<bool> seen(k, false);
+  for (const auto &sp : specs) {
+    if (sp.steps[sd] != static_cast<int64_t>(k) || sp.ends[sd] != axis_len) {
+      return;
+    }
+    const int64_t st = sp.starts[sd];
+    if (st < 0 || st >= static_cast<int64_t>(k) ||
+        seen[static_cast<size_t>(st)]) {
+      return;
+    }
+    seen[static_cast<size_t>(st)] = true;
+  }
+  plan.fusable = true;
+  plan.is_interleaved = true;
+  plan.slice_dim = common_dim;
+  plan.parent_dims = parent_dims;
+  plan.expected_slices = k;
+}
+
+void Function::FlushPendingFusedSlicesToShared(int output_idx) {
+  const size_t slot = static_cast<size_t>(output_idx);
+  if (slot >= pending_fused_slices_.size() ||
+      pending_fused_slices_[slot].empty()) {
+    return;
+  }
+  auto pending = std::move(pending_fused_slices_[slot]);
+  pending_fused_slices_[slot].clear();
+  for (const auto &item : pending) {
+    CHECK(TryAcceptDirectSliceGrad(output_idx, item.grad_output,
+                                   item.parent_dims, item.starts, item.ends,
+                                   item.steps,
+                                   core::SliceBackwardMode::kShared))
+        << "Fallback flush of pending fused slices failed unexpectedly.";
+  }
+}
+
+bool Function::TryAcceptDirectSliceGrad(
+    int output_idx, const std::shared_ptr<Tensor> &grad_output,
+    const std::vector<int64_t> &parent_dims,
+    const std::vector<int64_t> &starts, const std::vector<int64_t> &ends,
+    const std::vector<int64_t> &steps, core::SliceBackwardMode mode) {
+  if (!grad_output || output_idx < 0) {
+    return false;
+  }
+  const auto device = grad_output->GetDevice();
+  const auto dev_type = device.type();
+  if (!Dispatcher::Instance().HasKernel(
+          {dev_type, "SliceBackwardScatterAdd"})) {
+    return false;
+  }
+  core::DeviceGuard guard(device);
+
+  if (grad_outputs_.size() <= static_cast<size_t>(output_idx)) {
+    grad_outputs_.resize(static_cast<size_t>(output_idx) + 1, nullptr);
+  }
+  const size_t slot = static_cast<size_t>(output_idx);
+
+  // Layer 3: Provably disjoint full-coverage fused single-kernel write
+  // (zero Fill(0), zero AccumulateGrad, single allocation).
+  if (mode == core::SliceBackwardMode::kFused &&
+      grad_outputs_[slot] == nullptr &&
+      Dispatcher::Instance().HasKernel({dev_type, "SliceBackwardFused"})) {
+    EnsureFusedSlicePlan(output_idx);
+    const auto &plan = fused_slice_plans_[slot];
+    if (plan.fusable && parent_dims == plan.parent_dims) {
+      if (pending_fused_slices_.size() <= slot) {
+        pending_fused_slices_.resize(slot + 1);
+      }
+      auto &pending = pending_fused_slices_[slot];
+      pending.push_back(
+          PendingSliceGrad{grad_output, parent_dims, starts, ends, steps});
+      if (pending.size() < plan.expected_slices) {
+        return true;
+      }
+
+      // All K sibling slices have arrived: verify uniform dtype & device.
+      const auto dtype = pending[0].grad_output->Dtype();
+      bool uniform = true;
+      for (const auto &p : pending) {
+        if (!p.grad_output || p.grad_output->Dtype() != dtype ||
+            p.grad_output->GetDevice() != device) {
+          uniform = false;
+          break;
+        }
+      }
+      if (!uniform) {
+        FlushPendingFusedSlicesToShared(output_idx);
+        return true;
+      }
+
+      const size_t sd = static_cast<size_t>(plan.slice_dim);
+      std::sort(pending.begin(), pending.end(),
+                [sd](const PendingSliceGrad &a, const PendingSliceGrad &b) {
+                  return a.starts[sd] < b.starts[sd];
+                });
+
+      std::vector<std::shared_ptr<Tensor>> grads_vec;
+      std::vector<int64_t> starts_vec;
+      std::vector<int64_t> steps_vec;
+      grads_vec.reserve(pending.size());
+      starts_vec.reserve(pending.size());
+      steps_vec.reserve(pending.size());
+      for (const auto &p : pending) {
+        grads_vec.push_back(p.grad_output);
+        starts_vec.push_back(p.starts[sd]);
+        steps_vec.push_back(p.steps[sd]);
+      }
+
+      auto fused_grad = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+          {dev_type, "SliceBackwardFused"}, grads_vec, plan.parent_dims,
+          plan.slice_dim, starts_vec, steps_vec, plan.is_interleaved);
+      grad_outputs_[slot] = std::move(fused_grad);
+      ++grad_outputs_reached_;
+      pending.clear();
+      return true;
+    }
+  }
+
+  // Layer 2: Safe shared parent gradient buffer + direct scatter-write/add
+  // identified strictly by logical Autograd slot `(this, output_idx)`.
+  if (slot < pending_fused_slices_.size() &&
+      !pending_fused_slices_[slot].empty()) {
+    FlushPendingFusedSlicesToShared(output_idx);
+  }
+
+  bool first_writer = false;
+  if (!grad_outputs_[slot]) {
+    auto parent_grad = std::make_shared<Tensor>(
+        parent_dims, grad_output->Dtype(), device);
+    if (parent_grad->NumElements() > 0) {
+      parent_grad->Fill(0.0);
+    }
+    grad_outputs_[slot] = std::move(parent_grad);
+    ++grad_outputs_reached_;
+    first_writer = true;
+  } else {
+    auto &dst = grad_outputs_[slot];
+    if (dst->Dims() != parent_dims || dst->Dtype() != grad_output->Dtype() ||
+        dst->GetDevice() != device) {
+      return false;
+    }
+    // COW alias safety: never scatter-add in-place into a non-contiguous,
+    // internally overlapping, or externally shared buffer.
+    if (!dst->IsContiguous() || dst->HasInternalOverlap() ||
+        dst.use_count() > 1 || dst->StorageUseCount() > 1) {
+      if (!dst->IsContiguous()) {
+        dst = core::EnsureContiguous(
+            dst, type_, "autograd_slice_scatter_dst_non_contiguous");
+      } else {
+        auto private_dst =
+            std::make_shared<Tensor>(dst->Dims(), dst->Dtype(), device);
+        private_dst->CopyFrom(*dst);
+        dst = std::move(private_dst);
+      }
+    }
+  }
+
+  if (grad_output->NumElements() > 0) {
+    auto kernel = Dispatcher::Instance().GetKernel(
+        {dev_type, "SliceBackwardScatterAdd"});
+    kernel.Call<void>(grad_output, grad_outputs_[slot], starts, ends, steps,
+                      !first_writer);
+    grad_outputs_[slot]->BumpStorageVersion();
+  }
+  return true;
+}
+
+void Function::CompleteDirectGradDelivery(int output_idx) {
+  ++dependencies_reached_;
+  Device device;
+  const size_t slot = static_cast<size_t>(output_idx);
+  if (slot < grad_outputs_.size() && grad_outputs_[slot]) {
+    device = grad_outputs_[slot]->GetDevice();
+  } else if (slot < pending_fused_slices_.size() &&
+             !pending_fused_slices_[slot].empty() &&
+             pending_fused_slices_[slot][0].grad_output) {
+    device = pending_fused_slices_[slot][0].grad_output->GetDevice();
+  }
+  core::DeviceGuard guard(device);
+  FinishBackwardIfReady(device);
+}
+
 void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
                                int grad_output_idx) {
   auto device = grad_output->GetDevice();
@@ -338,6 +657,10 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
   // Temporarily resize the vector to hold one nullptr as a buffer.
   if (grad_outputs_.empty()) {
     grad_outputs_.resize(1, nullptr);
+  }
+  if (static_cast<size_t>(grad_output_idx) < pending_fused_slices_.size() &&
+      !pending_fused_slices_[static_cast<size_t>(grad_output_idx)].empty()) {
+    FlushPendingFusedSlicesToShared(grad_output_idx);
   }
   if (!grad_outputs_.at(grad_output_idx)) {
     grad_outputs_[grad_output_idx] = std::move(grad_output);
@@ -374,6 +697,10 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
                               "backward_partial_accum");
   }
   ++dependencies_reached_;
+  FinishBackwardIfReady(device);
+}
+
+void Function::FinishBackwardIfReady(Device device) {
   // Multi-output ops (e.g. Split/Chunk) may have only a subset of outputs
   // connected to the loss; when dependencies_number_ > 0, fire as soon as all
   // connected edges have delivered their gradients (unconsumed outputs stay
@@ -383,6 +710,13 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
                          ? (dependencies_reached_ == dependencies_number_)
                          : true;
   if (ready) {
+    // Safety flush: if any slot still holds pending fused slices (e.g. an
+    // unexpected unconsumed sibling edge), materialize them before Backward.
+    for (size_t s = 0; s < pending_fused_slices_.size(); ++s) {
+      if (!pending_fused_slices_[s].empty()) {
+        FlushPendingFusedSlicesToShared(static_cast<int>(s));
+      }
+    }
     if (!AcceptsNonContiguousGradOutputs(device.type())) {
       for (auto &grad_out : grad_outputs_) {
         if (grad_out && !grad_out->IsContiguous()) {
@@ -405,6 +739,7 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
       }
     }
 
+    direct_delivered_inputs_.clear();
     std::vector<std::shared_ptr<Tensor>> grad_inputs;
     {
       autograd::NoGradGuard no_grad;
@@ -423,12 +758,23 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
     grad_outputs_.clear();
     grad_outputs_reached_ = 0;
     dependencies_reached_ = 0;
+    slice_consumers_.clear();
+    fused_slice_plans_.clear();
+    pending_fused_slices_.clear();
+    slot_dependencies_.clear();
+
+    auto direct_delivered = std::move(direct_delivered_inputs_);
+    direct_delivered_inputs_.clear();
 
     CHECK_EQ(grad_inputs.size(), next_functions_.size());
     auto propagate_grad_input = [&](size_t idx) {
       auto grad_input = std::move(grad_inputs[idx]);
       auto &[next_function, output_idx] = next_functions_[idx];
-      if (grad_input && next_function) {
+      const bool was_direct =
+          (idx < direct_delivered.size() && direct_delivered[idx]);
+      if (was_direct && next_function) {
+        next_function->CompleteDirectGradDelivery(output_idx);
+      } else if (grad_input && next_function) {
         next_function->BackwardPartial(std::move(grad_input), output_idx);
       }
       grad_inputs[idx].reset();
@@ -459,7 +805,16 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
   }
 }
 
-void Function::IncreaseDependenciesNumber() { ++dependencies_number_; }
+void Function::IncreaseDependenciesNumber(int output_idx) {
+  ++dependencies_number_;
+  if (output_idx >= 0) {
+    const size_t slot = static_cast<size_t>(output_idx);
+    if (slot_dependencies_.size() <= slot) {
+      slot_dependencies_.resize(slot + 1, 0);
+    }
+    ++slot_dependencies_[slot];
+  }
+}
 
 std::shared_ptr<infini_train::HookHandle> Function::RegisterForwardPreHook(
     FunctionPreHook hook) {

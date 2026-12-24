@@ -112,6 +112,21 @@ bool ForceLegacyStridedOps();
 // etc.) from Phase 7 strided forward/backward ops in ablation benchmarks.
 bool ForceLegacyBackwardOpt();
 
+// Controls the SliceBackward execution tier for A/B/C/D evaluation:
+//   kLegacy (A): original SliceBackward (alloc + Fill(0) + H2D meta + Accum)
+//   kPod    (B): Layer 1 POD metadata + native strided grad_output + fast index
+//   kShared (C): Layer 2 safe shared parent grad buffer + direct scatter-add
+//   kFused  (D): Layer 3 provably disjoint full-cover fused scatter (falls back
+//                to kShared for partial/overlapping slices)
+enum class SliceBackwardMode : int {
+  kLegacy = 0,
+  kPod = 1,
+  kShared = 2,
+  kFused = 3,
+};
+
+SliceBackwardMode GetSliceBackwardMode();
+
 // Returns true if the backend registers a "Contiguous" materialization kernel.
 bool BackendSupportsContiguous(Device::DeviceType device_type);
 

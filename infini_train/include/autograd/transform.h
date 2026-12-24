@@ -217,11 +217,17 @@ class Slice : public Function {
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
   bool AcceptsNonContiguousInputs(Device::DeviceType device_type) const override;
+  bool AcceptsNonContiguousGradOutputs(
+      Device::DeviceType device_type) const override;
+
+ protected:
+  void OnEdgesWired() override;
 
  private:
   const std::vector<int64_t> starts_;
   const std::vector<int64_t> ends_;
   const std::vector<int64_t> steps_;
+  std::vector<int64_t> input_dims_;
   std::vector<int64_t> norm_starts_;
   std::vector<int64_t> norm_ends_;
   std::vector<int64_t> norm_steps_;

@@ -167,6 +167,26 @@ bool ForceLegacyBackwardOpt() {
   return val == "1" || val == "true" || val == "on" || val == "yes";
 }
 
+SliceBackwardMode GetSliceBackwardMode() {
+  if (ForceLegacyBackwardOpt() || ForceLegacyStridedOps()) {
+    return SliceBackwardMode::kLegacy;
+  }
+  const std::string val =
+      ToLowerCopy(std::getenv("INFINITRAIN_SLICE_BWD_MODE"));
+  if (val == "legacy" || val == "a" || val == "0") {
+    return SliceBackwardMode::kLegacy;
+  }
+  if (val == "pod" || val == "b" || val == "1") {
+    return SliceBackwardMode::kPod;
+  }
+  if (val == "shared" || val == "c" || val == "2") {
+    return SliceBackwardMode::kShared;
+  }
+  // Default: Layer 3 provably-disjoint fused scatter with automatic fallback
+  // to Layer 2 safe shared-buffer scatter-add.
+  return SliceBackwardMode::kFused;
+}
+
 bool BackendSupportsContiguous(Device::DeviceType device_type) {
   return Dispatcher::Instance().HasKernel({device_type, "Contiguous"});
 }

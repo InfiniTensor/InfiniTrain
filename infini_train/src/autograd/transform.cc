@@ -2,6 +2,7 @@
 
 #include "glog/logging.h"
 
+#include "infini_train/include/autograd/accumulate.h"
 #include "infini_train/include/core/stride_feedback.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
@@ -502,11 +503,27 @@ void Slice::SetupContext(
   // FIXME(dcj): only input's dim need to be saved (kept for SliceBackward
   // kernel signature compatibility with read-only backend repos).
   const auto &input = input_tensors[0];
+  input_dims_ = input->Dims();
   std::vector<int64_t> out_dims;
-  Tensor::NormalizeSliceParams(input->Dims(), starts_, ends_, steps_,
+  Tensor::NormalizeSliceParams(input_dims_, starts_, ends_, steps_,
                                &norm_starts_, &norm_ends_, &norm_steps_,
                                &out_dims);
   ctx_.SaveForBackward({input});
+}
+
+void Slice::OnEdgesWired() {
+  if (next_functions().size() != 1) {
+    return;
+  }
+  const auto &[parent_fn, parent_out_idx] = next_functions()[0];
+  if (!parent_fn || std::dynamic_pointer_cast<AccumulateGrad>(parent_fn)) {
+    return;
+  }
+  // Register pure value-only slice metadata on the logical parent node so
+  // Layer 3 fused scatter can prove disjoint full coverage without holding
+  // any shared_ptr back-reference.
+  parent_fn->RegisterSliceConsumer(Function::SliceConsumerSpec{
+      parent_out_idx, input_dims_, norm_starts_, norm_ends_, norm_steps_});
 }
 
 std::vector<std::shared_ptr<Tensor>> Slice::Backward(
@@ -515,6 +532,22 @@ std::vector<std::shared_ptr<Tensor>> Slice::Backward(
   CHECK_EQ(saved_tensors.size(), 1);
   const auto &input = saved_tensors[0];
   const auto &grad_output = grad_outputs[0];
+  const auto device = input->GetDevice().type();
+
+  const auto mode = core::GetSliceBackwardMode();
+  if (mode >= core::SliceBackwardMode::kShared &&
+      core::BackendSupportsStridedOp(device, core::StridedOp::kSliceBackward) &&
+      !HasBackwardPostHooks() && next_functions().size() == 1) {
+    const auto &[parent_fn, parent_out_idx] = next_functions()[0];
+    if (parent_fn && !std::dynamic_pointer_cast<AccumulateGrad>(parent_fn)) {
+      if (parent_fn->TryAcceptDirectSliceGrad(parent_out_idx, grad_output,
+                                              input_dims_, norm_starts_,
+                                              norm_ends_, norm_steps_, mode)) {
+        MarkDirectDeliveredInput(0);
+        return {nullptr};
+      }
+    }
+  }
 
   if (grad_output->NumElements() == 0) {
     auto grad_input = std::make_shared<Tensor>(
@@ -523,7 +556,6 @@ std::vector<std::shared_ptr<Tensor>> Slice::Backward(
     return {grad_input};
   }
 
-  auto device = input->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
       {device, "SliceBackward"}, grad_output, input, norm_starts_, norm_ends_,
       norm_steps_)};
@@ -531,6 +563,13 @@ std::vector<std::shared_ptr<Tensor>> Slice::Backward(
 
 bool Slice::AcceptsNonContiguousInputs(Device::DeviceType device_type) const {
   return core::CanUseZeroCopyView(device_type);
+}
+
+bool Slice::AcceptsNonContiguousGradOutputs(
+    Device::DeviceType device_type) const {
+  return core::GetSliceBackwardMode() != core::SliceBackwardMode::kLegacy &&
+         core::BackendSupportsStridedOp(device_type,
+                                        core::StridedOp::kSliceBackward);
 }
 
 std::vector<std::shared_ptr<Tensor>> Expand::Forward(
