@@ -68,15 +68,14 @@ std::shared_ptr<Tensor> Normal(const std::shared_ptr<Tensor> &tensor,
   });
 #endif
 
+  CHECK(tensor->Dtype() == DataType::kFLOAT32);
+  Tensor host(buffer.data(), tensor->Dims(), DataType::kFLOAT32);
+  tensor->CopyFrom(host);
   auto device = tensor->GetDevice();
-  core::DeviceGuard guard(device);
-  auto impl = core::GetDeviceGuardImpl(device.type());
-
-  impl->MemcpyAsync(
-      tensor->DataPtr(), buffer.data(), num_elements * sizeof(float),
-      device.type() == Device::DeviceType::kCPU ? core::MemcpyKind::kD2D
-                                                : core::MemcpyKind::kH2D,
-      impl->GetStream(device));
+  if (!device.IsCPU()) {
+    auto *impl = core::GetDeviceGuardImpl(device.type());
+    impl->SynchronizeStream(impl->GetStream(device));
+  }
   return tensor;
 }
 
@@ -178,59 +177,24 @@ std::shared_ptr<Tensor> Uniform(const std::shared_ptr<Tensor> &tensor, float a,
   });
 #endif
 
+  CHECK(tensor->Dtype() == DataType::kFLOAT32);
+  Tensor host(buffer.data(), tensor->Dims(), DataType::kFLOAT32);
+  tensor->CopyFrom(host);
   auto device = tensor->GetDevice();
-
-  core::DeviceGuard guard(device);
-  auto impl = core::GetDeviceGuardImpl(device.type());
-
-  impl->MemcpyAsync(
-      tensor->DataPtr(), buffer.data(), num_elements * sizeof(float),
-      device.type() == Device::DeviceType::kCPU ? core::MemcpyKind::kD2D
-                                                : core::MemcpyKind::kH2D,
-      impl->GetStream(device));
-
+  if (!device.IsCPU()) {
+    auto *impl = core::GetDeviceGuardImpl(device.type());
+    impl->SynchronizeStream(impl->GetStream(device));
+  }
   return tensor;
 }
 
 std::shared_ptr<Tensor> Ones(const std::shared_ptr<Tensor> &tensor) {
-  // TODO(dcj): Support other data types later.
-  CHECK_EQ(static_cast<int>(tensor->Dtype()),
-           static_cast<int>(DataType::kFLOAT32));
-  const int64_t num_elements = tensor->NumElements();
-  std::vector<float> buffer(num_elements, 1.0f);
-
-  auto device = tensor->GetDevice();
-  core::DeviceGuard guard(device);
-
-  auto impl = core::GetDeviceGuardImpl(device.type());
-
-  impl->MemcpyAsync(
-      tensor->DataPtr(), buffer.data(), num_elements * sizeof(float),
-      device.type() == Device::DeviceType::kCPU ? core::MemcpyKind::kD2D
-                                                : core::MemcpyKind::kH2D,
-      impl->GetStream(device));
-
+  tensor->Fill(1.0f);
   return tensor;
 }
 
 std::shared_ptr<Tensor> Zeros(const std::shared_ptr<Tensor> &tensor) {
-  // TODO(dcj): Support other data types later.
-  CHECK_EQ(static_cast<int>(tensor->Dtype()),
-           static_cast<int>(DataType::kFLOAT32));
-  const int64_t num_elements = tensor->NumElements();
-  std::vector<float> buffer(num_elements, 0.0f);
-
-  auto device = tensor->GetDevice();
-  core::DeviceGuard guard(device);
-
-  auto impl = core::GetDeviceGuardImpl(device.type());
-
-  impl->MemcpyAsync(
-      tensor->DataPtr(), buffer.data(), num_elements * sizeof(float),
-      device.type() == Device::DeviceType::kCPU ? core::MemcpyKind::kD2D
-                                                : core::MemcpyKind::kH2D,
-      impl->GetStream(device));
-
+  tensor->Fill(0.0f);
   return tensor;
 }
 

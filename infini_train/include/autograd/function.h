@@ -2,10 +2,13 @@
 
 #include <stddef.h>
 
+#include <atomic>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -19,6 +22,19 @@ class HookHandleImpl;
 }  // namespace infini_train
 
 namespace infini_train::autograd {
+
+// Labels passed to Set must live until the owning scope ends. Functions
+// recording a forward copy the label for later backward attribution.
+class LayoutRegion {
+ public:
+  explicit LayoutRegion(std::string_view name);
+  ~LayoutRegion();
+  static void Set(std::string_view name);
+  static std::string_view Current();
+
+ private:
+  std::string_view previous_;
+};
 
 class FunctionCtx {
  public:
@@ -98,6 +114,9 @@ class Function : public std::enable_shared_from_this<Function> {
   explicit Function(const std::string &type);
 
   virtual ~Function();
+  virtual bool SupportsStridedInput(const Tensor &input) const;
+  virtual bool SupportsStridedArgument(size_t index, const Tensor &input) const;
+  virtual bool SupportsStridedGradOutput(const Tensor &input) const;
 
   virtual std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) = 0;
@@ -133,6 +152,7 @@ class Function : public std::enable_shared_from_this<Function> {
   int dependencies_reached_ = 0;
   int grad_outputs_reached_ = 0;
   std::vector<std::shared_ptr<Tensor>> grad_outputs_;
+  std::string layout_region_;
   const std::string type_ = kUndefinedType;
   std::vector<FunctionPreHook> forward_pre_hooks_;
   std::vector<FunctionPostHook> forward_post_hooks_;

@@ -1,12 +1,32 @@
 #include "infini_train/include/autograd/transform.h"
 
+#include <stddef.h>
+
+#include <algorithm>
+#include <limits>
+#include <numeric>
+#include <ostream>
+#include <string_view>
+#include <unordered_map>
+#include <utility>
+
 #include "glog/logging.h"
 
+#include "infini_train/include/common/common.h"
+#include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
 
 namespace infini_train::autograd {
+namespace {
+std::shared_ptr<Tensor> DenseCopy(const Tensor &input) {
+  auto result =
+      std::make_shared<Tensor>(input.Dims(), input.Dtype(), input.GetDevice());
+  result->CopyFrom(input);
+  return result;
+}
+}  // namespace
 std::vector<std::shared_ptr<Tensor>> Tril::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
@@ -43,6 +63,24 @@ std::vector<std::shared_ptr<Tensor>> Triu::Backward(
   auto device = grad_output->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
       {device, "TriuBackward"}, grad_output, diagonal_)};
+}
+
+bool Contiguous::SupportsStridedInput(const Tensor &) const { return true; }
+bool Contiguous::SupportsStridedGradOutput(const Tensor &) const {
+  return true;
+}
+
+std::vector<std::shared_ptr<Tensor>> Contiguous::Forward(
+    const std::vector<std::shared_ptr<Tensor>> &inputs) {
+  CHECK_EQ(inputs.size(), 1);
+  const auto &input = inputs[0];
+  return {input->IsContiguous() ? input : DenseCopy(*input)};
+}
+
+std::vector<std::shared_ptr<Tensor>> Contiguous::Backward(
+    const std::vector<std::shared_ptr<Tensor>> &grads) {
+  CHECK_EQ(grads.size(), 1);
+  return {grads[0]};
 }
 
 std::vector<std::shared_ptr<Tensor>> Transpose::Forward(

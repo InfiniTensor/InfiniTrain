@@ -413,10 +413,12 @@ void Module::To(Device device) {
   std::unordered_map<std::string, std::shared_ptr<Tensor>> new_parameters;
   std::unordered_map<std::string, std::shared_ptr<Tensor>> new_buffers;
   for (auto &[name, param] : parameters_) {
-    new_parameters.emplace(name, std::make_shared<Tensor>(param->To(device)));
+    new_parameters.emplace(
+        name, std::make_shared<Tensor>(param->ToData(device, true)));
   }
   for (auto &[name, buffer] : buffers_) {
-    new_buffers.emplace(name, std::make_shared<Tensor>(buffer->To(device)));
+    new_buffers.emplace(name,
+                        std::make_shared<Tensor>(buffer->ToData(device, true)));
   }
   parameters_ = std::move(new_parameters);
   buffers_ = std::move(new_buffers);
@@ -431,10 +433,12 @@ void Module::To(DataType dtype) {
   std::unordered_map<std::string, std::shared_ptr<Tensor>> new_parameters;
   std::unordered_map<std::string, std::shared_ptr<Tensor>> new_buffers;
   for (auto &[name, param] : parameters_) {
-    new_parameters.emplace(name, std::make_shared<Tensor>(param->To(dtype)));
+    new_parameters.emplace(
+        name, std::make_shared<Tensor>(param->ToData(dtype, true)));
   }
   for (auto &[name, buffer] : buffers_) {
-    new_buffers.emplace(name, std::make_shared<Tensor>(buffer->To(dtype)));
+    new_buffers.emplace(name,
+                        std::make_shared<Tensor>(buffer->ToData(dtype, true)));
   }
   parameters_ = std::move(new_parameters);
   buffers_ = std::move(new_buffers);

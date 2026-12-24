@@ -263,6 +263,30 @@ std::shared_ptr<Tensor> Tensor::Detach() const {
 }
 
 void Tensor::Fill(Scalar value) {
+  if (NumElements() == 0) return;
+  if (!IsContiguous()) {
+    auto unique_shape = dims_;
+    for (size_t i = 0; i < dims_.size(); ++i)
+      if (strides_[i] == 0) unique_shape[i] = 1;
+    if (unique_shape != dims_) {
+      std::make_shared<Tensor>(*this, 0, unique_shape, strides_)->Fill(value);
+      return;
+    }
+  }
+  CHECK(IsNonOverlapping()) << "Cannot write into an overlapping view";
+  MarkModified();
+  if (!IsContiguous() && !GetDevice().IsCPU()) {
+    if (GetDevice().IsCUDA()) {
+      core::DeviceGuard guard(GetDevice());
+      if (Dispatcher::Instance().Call<bool>({GetDevice().type(), "FillStrided"},
+                                            shared_from_this(), value))
+        return;
+    }
+    auto dense = std::make_shared<Tensor>(dims_, dtype_, GetDevice());
+    dense->Fill(value);
+    CopyFrom(*dense);
+    return;
+  }
   auto device = GetDevice();
   core::DeviceGuard guard(device);
   auto kernel = Dispatcher::Instance().GetKernel({device.type(), "Fill"});
@@ -272,6 +296,7 @@ void Tensor::Fill(Scalar value) {
 Eigen::Map<
     Eigen::Matrix<float, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>>
 Tensor::EigenMatrix() {
+  CHECK(IsContiguous());
   const int64_t bs = std::accumulate(dims_.rbegin() + 1, dims_.rend(), 1,
                                      std::multiplies<int64_t>());
   return Eigen::Map<
@@ -281,57 +306,35 @@ Tensor::EigenMatrix() {
 
 Eigen::Map<Eigen::Matrix<float, 1, Eigen::Dynamic, Eigen::RowMajor>>
 Tensor::EigenVector() {
+  CHECK(IsContiguous());
   CHECK_EQ(dims_.size(), 1);
   return Eigen::Map<Eigen::Matrix<float, 1, Eigen::Dynamic, Eigen::RowMajor>>(
       reinterpret_cast<float *>(DataPtr()), 1, dims_[0]);
 }
 
-Tensor Tensor::To(Device device) {
+Tensor Tensor::To(Device device) { return ToData(device, true); }
+
+Tensor Tensor::To(DataType dtype) { return ToData(dtype, true); }
+
+Tensor Tensor::ToData(Device device, bool copy_grad) {
   const auto buffer_device = buffer_->GetDevice();
   if (device == buffer_device) {
     auto new_tensor = Tensor(*this, 0, dims_);
     new_tensor.requires_grad_ = requires_grad_;
     new_tensor.sequence_parallel_ = sequence_parallel_;
     new_tensor.is_expert_parallel_ = is_expert_parallel_;
-    if (grad_) {
+    if (copy_grad && grad_) {
       new_tensor.grad_ =
           std::make_unique<Tensor>(*grad_.get(), 0, grad_->dims_);
     }
     return new_tensor;
   }
 
-  Tensor new_tensor;
-  if (device.type() == Device::DeviceType::kCPU) {
-    // D2H
-    new_tensor = Tensor(dims_, dtype_, Device());
-    core::DeviceGuard guard(buffer_device);
-    auto impl = core::GetDeviceGuardImpl(buffer_device.type());
-    impl->MemcpyAsync(new_tensor.DataPtr(), DataPtr(), SizeInBytes(),
-                      core::MemcpyKind::kD2H, impl->GetStream(buffer_device));
+  Tensor new_tensor(dims_, dtype_, device);
+  new_tensor.CopyFrom(*this);
 
-  } else if (buffer_device.type() == Device::DeviceType::kCPU) {
-    new_tensor = Tensor(dims_, dtype_, device);
-    // H2D
-    core::DeviceGuard guard(device);
-    auto *impl = core::GetDeviceGuardImpl(device.type());
-    impl->MemcpyAsync(new_tensor.DataPtr(), DataPtr(), SizeInBytes(),
-                      core::MemcpyKind::kH2D, impl->GetStream(device));
-  } else {
-    new_tensor = Tensor(dims_, dtype_, device);
-    // P2P
-    //  1. D2H
-    Tensor cpu_tensor = To(Device());
-    //  2. H2D
-    // FIXME: Use the destination device for the guard, runtime implementation,
-    // and stream when cross-backend copies are supported.
-    core::DeviceGuard guard(buffer_device);
-    auto *impl = core::GetDeviceGuardImpl(buffer_device.type());
-    impl->MemcpyAsync(new_tensor.DataPtr(), cpu_tensor.DataPtr(), SizeInBytes(),
-                      core::MemcpyKind::kH2D, impl->GetStream(buffer_device));
-  }
-
-  if (grad_) {
-    new_tensor.grad_ = std::make_unique<Tensor>(grad_->To(device));
+  if (copy_grad && grad_) {
+    new_tensor.grad_ = std::make_unique<Tensor>(grad_->ToData(device));
   }
 
   new_tensor.requires_grad_ = requires_grad_;
@@ -341,13 +344,13 @@ Tensor Tensor::To(Device device) {
   return new_tensor;
 }
 
-Tensor Tensor::To(DataType dtype) {
+Tensor Tensor::ToData(DataType dtype, bool copy_grad) {
   if (dtype == dtype_) {
     auto new_tensor = Tensor(*this, 0, dims_);
     new_tensor.requires_grad_ = requires_grad_;
     new_tensor.sequence_parallel_ = sequence_parallel_;
     new_tensor.is_expert_parallel_ = is_expert_parallel_;
-    if (grad_) {
+    if (copy_grad && grad_) {
       new_tensor.grad_ =
           std::make_unique<Tensor>(*grad_.get(), 0, grad_->dims_);
     }
@@ -357,12 +360,23 @@ Tensor Tensor::To(DataType dtype) {
   auto device = GetDevice();
   core::DeviceGuard guard(device);
 
-  auto kernel = Dispatcher::Instance().GetKernel({device.type(), "Cast"});
-  auto new_tensor =
-      *kernel.Call<std::shared_ptr<Tensor>>(shared_from_this(), dtype);
+  auto self = weak_from_this().lock();
+  if (!self) self = Detach();
+  std::shared_ptr<Tensor> converted;
+  if (!IsContiguous() && device.IsCUDA()) {
+    converted = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+        {device.type(), "CastStrided"}, self, dtype);
+  }
+  if (!converted) {
+    autograd::NoGradGuard no_grad;
+    auto source = IsContiguous() || device.IsCPU() ? self : self->Contiguous();
+    converted = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+        {device.type(), "Cast"}, source, dtype);
+  }
+  auto new_tensor = *converted;
 
-  if (grad_) {
-    new_tensor.grad_ = std::make_unique<Tensor>(grad_->To(dtype));
+  if (copy_grad && grad_) {
+    new_tensor.grad_ = std::make_unique<Tensor>(grad_->ToData(dtype));
   }
 
   new_tensor.requires_grad_ = requires_grad_;
@@ -452,7 +466,7 @@ void Tensor::CopyFrom(const Tensor &src) {
     return;
   CHECK(IsNonOverlapping()) << "Cannot write into an overlapping view";
   VLOG_IF(2, !IsContiguous() || !src.IsContiguous())
-      << "CopyFrom"
+      << "CopyFrom stage=" << autograd::LayoutRegion::Current()
       << " shape=" << utils::DimsToString(dims_)
       << " src_strides=" << utils::DimsToString(src.strides_)
       << " dst_strides=" << utils::DimsToString(strides_)
@@ -743,7 +757,8 @@ std::shared_ptr<Tensor> Tensor::View(const std::vector<int64_t> &dims) {
 }
 
 std::shared_ptr<Tensor> Tensor::Contiguous() {
-  return std::make_shared<autograd::NoOp>(dims_)->Apply(
+  if (IsContiguous()) return shared_from_this();
+  return std::make_shared<autograd::Contiguous>()->Apply(
       {shared_from_this()})[0];
 }
 

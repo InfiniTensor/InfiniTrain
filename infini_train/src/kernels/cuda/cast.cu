@@ -60,6 +60,73 @@ std::shared_ptr<Tensor> Cast(std::shared_ptr<Tensor> input, DataType dtype) {
 
   return {dst_tensor};
 }
+template <typename Tdst, typename Tsrc>
+__global__ void CastStridedKernel(Tdst *dst, const Tsrc *src, size_t count,
+                                  StridedIterator<1> src_layout) {
+  const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < count) {
+    dst[i] = common::cuda::Cast<Tdst>(src[src_layout.Offset(i)]);
+  }
+}
+
+std::shared_ptr<Tensor> CastStrided(std::shared_ptr<Tensor> input,
+                                    DataType dtype) {
+  StridedIterator<1> input_layout;
+  if (!input_layout.Init(*input, {input.get()})) return nullptr;
+  if (!input->IsContiguous() && input->NumElements() > 0) {
+    auto sizes = input->Dims();
+    bool expanded = false;
+    for (size_t i = 0; i < sizes.size(); ++i) {
+      if (sizes[i] > 1 && input->Strides()[i] == 0) {
+        sizes[i] = 1;
+        expanded = true;
+      }
+    }
+    if (expanded) {
+      auto physical =
+          std::make_shared<Tensor>(*input, 0, sizes, input->Strides());
+      auto converted = physical->IsContiguous() ? Cast(physical, dtype)
+                                                : CastStrided(physical, dtype);
+      if (!converted) return nullptr;
+      auto strides = converted->Strides();
+      for (size_t i = 0; i < sizes.size(); ++i) {
+        if (sizes[i] != input->Dims()[i]) strides[i] = 0;
+      }
+      return std::make_shared<Tensor>(*converted, 0, input->Dims(), strides);
+    }
+  }
+  if (input->NumElements() > 0 && input->IsNonOverlappingAndDense()) {
+    auto physical = Cast(input, dtype);
+    return std::make_shared<Tensor>(*physical, 0, input->Dims(),
+                                    input->Strides());
+  }
+  auto output =
+      std::make_shared<Tensor>(input->Dims(), dtype, input->GetDevice());
+  const auto count = input->NumElements();
+  if (count == 0) return output;
+
+  const auto device = input->GetDevice();
+  const auto stream =
+      dynamic_cast<core::cuda::CudaStream *>(
+          core::GetDeviceGuardImpl(device.type())->GetStream(device))
+          ->cuda_stream();
+  VLOG(2) << "CastStrided rank=" << input_layout.rank
+          << " index_bits=" << (input_layout.narrow ? 32 : 64)
+          << " read_bytes=" << input->SizeInBytes()
+          << " write_bytes=" << output->SizeInBytes();
+  core::cuda::DispatchCudaFunc<
+      DataTypeList<INFINI_ALL_NUMERIC_TYPES, INFINI_LOGICAL_TYPES>,
+      DataTypeList<INFINI_ALL_NUMERIC_TYPES, INFINI_LOGICAL_TYPES>>(
+      {dtype, input->Dtype()},
+      [=]<typename Tdst, typename Tsrc>() {
+        CastStridedKernel<<<CEIL_DIV(count, 256), 256, 0, stream>>>(
+            static_cast<Tdst *>(output->DataPtr()),
+            static_cast<const Tsrc *>(input->DataPtr()), count, input_layout);
+      },
+      "CUDA CastStrided");
+  return output;
+}
+
 template <typename T>
 __global__ void CopyStridedKernel(T *dst, const T *src, size_t count,
                                   StridedIterator<2> layout) {
@@ -171,6 +238,7 @@ void CopyHostDeviceStrided(Tensor *dst, const Tensor *src) {
                   infini_train::kernels::cuda::kernel_name)
 
 REGISTER_CUDA_CAST_KERNEL(Cast)
+REGISTER_CUDA_CAST_KERNEL(CastStrided)
 REGISTER_CUDA_CAST_KERNEL(CopyStrided)
 REGISTER_CUDA_CAST_KERNEL(CopyHostDeviceStrided)
 

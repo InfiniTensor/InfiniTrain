@@ -2,11 +2,22 @@
 
 #include <ostream>
 
+#include "infini_train/include/datatype.h"
+#ifdef USE_CUDA
+#include <cstdlib>
+
+#include <nvtx3/nvToolsExt.h>
+#endif
+#include <unordered_map>
+#include <utility>
+
 #include "glog/logging.h"
+#include "glog/vlog_is_on.h"
 
 #include "infini_train/include/autocast.h"
 #include "infini_train/include/autograd/accumulate.h"
 #include "infini_train/include/autograd/grad_mode.h"
+#include "infini_train/include/autograd/transform.h"
 #include "infini_train/include/common/hook.h"  // IWYU pragma: keep
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/device.h"
@@ -14,10 +25,82 @@
 #include "infini_train/include/tensor.h"
 #include "infini_train/include/utils/precision_check_config.h"
 #include "infini_train/include/utils/precision_checker.h"
+#include "infini_train/include/utils/string_utils.h"
 
 namespace infini_train::autograd {
+namespace {
+thread_local std::string_view active_layout_region;
+}  // namespace
+LayoutRegion::LayoutRegion(std::string_view name)
+    : previous_(active_layout_region) {
+  Set(name);
+}
+LayoutRegion::~LayoutRegion() { Set(previous_); }
+void LayoutRegion::Set(std::string_view name) {
+  static const bool enabled = VLOG_IS_ON(2)
+#ifdef USE_CUDA
+                              ||
+                              std::getenv("INFINITRAIN_TRACE_LAYOUT") != nullptr
+#endif
+      ;
+  if (enabled) active_layout_region = name;
+}
+std::string_view LayoutRegion::Current() { return active_layout_region; }
 
 namespace {
+// Report logical payload separately from CopyFrom traffic. A reshape can
+// share storage in one direction and materialize in the other.
+void LogLayoutPayload(std::string_view type, std::string_view region,
+                      const std::vector<std::shared_ptr<Tensor>> &inputs,
+                      const std::vector<std::shared_ptr<Tensor>> &outputs,
+                      bool backward) {
+  if (type != Contiguous::kType && type != Transpose::kType &&
+      type != Slice::kType && type != Split::kType &&
+      type != RepeatInterleave::kType && type != Stack::kType)
+    return;
+
+  // Split may have unused outputs with no incoming gradient.
+  size_t bytes = 0;
+  bool shared = false;
+  for (const auto &output : outputs) {
+    if (!output) continue;
+    bytes += output->SizeInBytes();
+    shared |= output->SharesStorageWith(*inputs.at(0));
+  }
+  VLOG(2) << "layout_payload stage=" << (region.empty() ? "unscoped" : region)
+          << " op=" << type
+          << " direction=" << (backward ? "backward" : "forward")
+          << " bytes=" << bytes
+          << " storage=" << (shared ? "shared" : "separate");
+}
+
+// Optional CPU launch ranges let Nsight attribute a layout copy to the
+// producing Function, including nested no-grad/autocast calls.
+class LayoutRange {
+ public:
+  LayoutRange(const std::string &name, bool backward) {
+#ifdef USE_CUDA
+    static const bool enabled =
+        std::getenv("INFINITRAIN_TRACE_LAYOUT") != nullptr;
+    if (enabled)
+      nvtxRangePushA((std::string(LayoutRegion::Current()) + "|" + name +
+                      (backward ? "/backward" : "/forward"))
+                         .c_str());
+    active_ = enabled;
+#endif
+  }
+  ~LayoutRange() {
+#ifdef USE_CUDA
+    if (active_) nvtxRangePop();
+#endif
+  }
+
+ private:
+#ifdef USE_CUDA
+  bool active_ = false;
+#endif
+};
+
 thread_local std::vector<FunctionCtx::SavedTensorHooks> tls_saved_tensor_hooks;
 
 }  // namespace
@@ -148,6 +231,14 @@ Function::Function(const std::string &type) : ctx_(), type_(type) {}
 
 Function::~Function() = default;
 
+bool Function::SupportsStridedInput(const Tensor &) const { return false; }
+
+bool Function::SupportsStridedArgument(size_t, const Tensor &input) const {
+  return SupportsStridedInput(input);
+}
+
+bool Function::SupportsStridedGradOutput(const Tensor &) const { return false; }
+
 void Function::SetupContext(const std::vector<std::shared_ptr<Tensor>> &,
                             const std::vector<std::shared_ptr<Tensor>> &) {}
 
@@ -159,6 +250,8 @@ std::vector<std::shared_ptr<Tensor>> Function::Apply(
   auto device = input_tensors[0]->GetDevice();
   core::DeviceGuard guard(device);
 
+  layout_region_ = LayoutRegion::Current();
+  LayoutRange layout_range(type_, false);
   // Register precision check hooks if enabled (before forward)
   if (!precision_check_registered_) {
     auto precision_level =
@@ -202,8 +295,31 @@ std::vector<std::shared_ptr<Tensor>> Function::Apply(
   // FunctionCtx if needed.
   ctx_.set_forward_autocast_context(GetCurrentAutocastContext());
   auto compute_inputs = input_tensors;
-  for (auto &t : compute_inputs) {
+  for (size_t index = 0; index < compute_inputs.size(); ++index) {
+    auto &t = compute_inputs[index];
     tls_autocast_context.Autocast(type_, t);
+    if (!t || t->IsContiguous()) continue;
+    if (SupportsStridedArgument(index, *t)) {
+      VLOG(2) << type_ << " direction=forward path=strided argument=" << index
+              << " device=" << t->GetDevice().ToString()
+              << " dtype=" << kDataTypeToDesc.at(t->Dtype())
+              << " shape=" << utils::DimsToString(t->Dims())
+              << " strides=" << utils::DimsToString(t->Strides())
+              << " offset=" << t->StorageOffset() << " pack_bytes=0";
+    } else {
+      VLOG(1) << type_ << ": materializing unsupported input layout"
+              << " argument=" << index << " offset=" << t->StorageOffset()
+              << " dtype=" << kDataTypeToDesc.at(t->Dtype())
+              << " device=" << t->GetDevice().ToString()
+              << " shape=" << utils::DimsToString(t->Dims())
+              << " strides=" << utils::DimsToString(t->Strides())
+              << " bytes=" << t->SizeInBytes();
+      auto dense =
+          std::make_shared<Tensor>(t->Dims(), t->Dtype(), t->GetDevice());
+      dense->CopyFrom(*t);
+      dense->set_requires_grad(t->requires_grad());
+      t = std::move(dense);
+    }
   }
 
   std::vector<std::shared_ptr<Tensor>> output_tensors;
@@ -215,6 +331,10 @@ std::vector<std::shared_ptr<Tensor>> Function::Apply(
     autograd::PropagateRequiresGradGuard no_propagate(false);
     // no_grad in autograd.Function.Forward()
     output_tensors = Forward(compute_inputs);
+    if (VLOG_IS_ON(2)) {
+      LogLayoutPayload(type_, layout_region_, compute_inputs, output_tensors,
+                       false);
+    }
     SetupContext(compute_inputs, output_tensors);
   }
 
@@ -307,6 +427,26 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
   auto device = grad_output->GetDevice();
   core::DeviceGuard guard(device);
 
+  LayoutRegion restore_region(layout_region_);
+  LayoutRange layout_range(type_, true);
+  if (!grad_output->IsContiguous() && SupportsStridedGradOutput(*grad_output)) {
+    VLOG(2) << type_
+            << " direction=backward path=strided output=" << grad_output_idx
+            << " device=" << device.ToString()
+            << " dtype=" << kDataTypeToDesc.at(grad_output->Dtype())
+            << " shape=" << utils::DimsToString(grad_output->Dims())
+            << " strides=" << utils::DimsToString(grad_output->Strides())
+            << " offset=" << grad_output->StorageOffset() << " pack_bytes=0";
+  } else if (!grad_output->IsContiguous()) {
+    NoGradGuard no_grad;
+    VLOG(1) << type_ << ": materializing backward input " << grad_output_idx
+            << " shape=" << utils::DimsToString(grad_output->Dims())
+            << " strides=" << utils::DimsToString(grad_output->Strides())
+            << " offset=" << grad_output->StorageOffset()
+            << " bytes=" << grad_output->SizeInBytes();
+    grad_output = grad_output->Contiguous();
+  }
+
   // NOTE(dcj): The accumulate autograd function has no grad_outputs.
   // Temporarily resize the vector to hold one nullptr as a buffer.
   if (grad_outputs_.empty()) {
@@ -336,6 +476,10 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
       autograd::NoGradGuard no_grad;
       // no_grad in autograd.Function.Backward()
       grad_inputs = Backward(grad_outputs_);
+      if (VLOG_IS_ON(2)) {
+        LogLayoutPayload(type_, layout_region_, grad_inputs, grad_outputs_,
+                         true);
+      }
     }
 
     // Call backward post-hooks

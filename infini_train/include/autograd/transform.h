@@ -1,7 +1,9 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "infini_train/include/autograd/function.h"
@@ -37,6 +39,19 @@ class Triu : public Function {
 
  private:
   int64_t diagonal_ = 0;
+};
+
+class Contiguous : public Function {
+ public:
+  static constexpr char kType[] = "ContiguousFunction";
+
+  Contiguous() : Function(kType) {}
+  bool SupportsStridedInput(const Tensor &) const override;
+  bool SupportsStridedGradOutput(const Tensor &) const override;
+  std::vector<std::shared_ptr<Tensor>> Forward(
+      const std::vector<std::shared_ptr<Tensor>> &inputs) override;
+  std::vector<std::shared_ptr<Tensor>> Backward(
+      const std::vector<std::shared_ptr<Tensor>> &grads) override;
 };
 
 class Transpose : public Function {

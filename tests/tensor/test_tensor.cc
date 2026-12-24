@@ -50,19 +50,22 @@ TEST_P(TensorOpTest, Detach) {
   EXPECT_EQ(data->output_idx(), 0);
 }
 
-TEST_P(TensorOpTest, PaddedStorageAlias) {
+TEST_P(TensorOpTest, ContiguousPreservesIdentityOrCopiesLogicalRows) {
   const float data[]{0, 1, 2, 3, 4, 5, 6, 7};
   auto x = std::make_shared<Tensor>(data, std::vector<int64_t>{2, 4},
                                     DataType::kFLOAT32, GetDevice());
+  EXPECT_EQ(x->Contiguous().get(), x.get());
   auto rows =
       std::make_shared<Tensor>(*x, sizeof(float), std::vector<int64_t>{2, 2},
                                std::vector<int64_t>{4, 1});
   EXPECT_TRUE(rows->SharesStorageWith(*x));
   EXPECT_EQ(rows->StorageOffset(), 1u);
-  auto dense = std::make_shared<Tensor>(rows->Dims(), x->Dtype(), GetDevice());
-  dense->CopyFrom(*rows);
+  auto dense = rows->Contiguous();
   EXPECT_FALSE(dense->SharesStorageWith(*x));
   test::ExpectTensorFloatEqual(dense, {1, 2, 5, 6});
+  test::ExpectTensorFloatEqual(rows->Neg(), {-1, -2, -5, -6});
+  rows->Fill(7.f);
+  test::ExpectTensorFloatEqual(x, {0, 7, 7, 3, 4, 7, 7, 7});
 }
 
 INFINI_TRAIN_REGISTER_TEST(TensorOpTest);

@@ -114,6 +114,10 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   // TODO(dcj): return shared_ptr<Tensor> instead of Tensor later
   Tensor To(Device device);
   Tensor To(DataType dtype);
+  // Physical conversions for module migration and the autocast dispatcher.
+  // These retain parameter metadata without recording a differentiable edge.
+  Tensor ToData(DataType dtype, bool copy_grad = false);
+  Tensor ToData(Device device, bool copy_grad = false);
 
   void CopyFrom(const Tensor &src);
   void CopyFrom(const std::shared_ptr<Tensor> &src);
