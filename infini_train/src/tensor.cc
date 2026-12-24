@@ -761,16 +761,22 @@ void Tensor::Fill(Scalar value) {
   CHECK(!HasInternalOverlap())
       << "Tensor::Fill does not allow writing to a tensor with internal memory "
          "overlap (e.g., expanded zero-stride view).";
-  CHECK(IsContiguous())
-      << "Tensor::Fill currently requires a contiguous tensor.";
   CHECK(!(requires_grad_ && !is_leaf_))
       << "Tensor::Fill does not allow in-place modification of a non-leaf "
          "tensor that requires grad (e.g., differentiable View sharing "
          "Storage).";
+  auto device = GetDevice();
+  if (!IsContiguous()) {
+    CHECK(core::BackendSupportsStridedOp(device.type(), core::StridedOp::kFill))
+        << "Tensor::Fill on backend " << device.ToString()
+        << " does not support non-contiguous in-place writes (refusing to "
+           "silently write into a temporary copy).";
+    core::RecordNativeStridedHit(*this, "Tensor::Fill", "strided_fill");
+  }
   if (num_elements_ == 0) {
+    BumpStorageVersion();
     return;
   }
-  auto device = GetDevice();
   core::DeviceGuard guard(device);
   auto kernel = Dispatcher::Instance().GetKernel({device.type(), "Fill"});
   kernel.Call<void>(shared_from_this(), value);
@@ -894,13 +900,18 @@ Tensor Tensor::To(DataType dtype) {
   auto device = GetDevice();
   core::DeviceGuard guard(device);
 
-  if (!IsContiguous()) {
+  std::shared_ptr<Tensor> src_for_cast;
+  if (IsContiguous()) {
+    src_for_cast = std::make_shared<Tensor>(*this, 0, dims_, strides_);
+  } else if (core::BackendSupportsStridedOp(device.type(),
+                                            core::StridedOp::kCast)) {
+    core::RecordNativeStridedHit(*this, "Tensor::To(DataType)", "strided_cast");
+    src_for_cast = std::make_shared<Tensor>(*this, 0, dims_, strides_);
+  } else {
     core::RecordMaterialization(*this, "Tensor::To(DataType)",
                                 "cast_input_non_contiguous");
+    src_for_cast = std::make_shared<Tensor>(ContiguousCopy());
   }
-  auto src_for_cast =
-      IsContiguous() ? std::make_shared<Tensor>(*this, 0, dims_, strides_)
-                     : std::make_shared<Tensor>(ContiguousCopy());
   auto kernel = Dispatcher::Instance().GetKernel({device.type(), "Cast"});
   auto new_tensor =
       *kernel.Call<std::shared_ptr<Tensor>>(src_for_cast, dtype);

@@ -78,6 +78,11 @@ class StrideFeedback {
 // variable ("1", "true", "on", "yes").
 bool ForceLegacyView();
 
+// Returns true if INFINITRAIN_FORCE_LEGACY_STRIDED_OPS is enabled via
+// environment variable ("1", "true", "on", "yes"). Allows isolating zero-copy
+// View gains from native strided kernel gains in A/B/C benchmarks.
+bool ForceLegacyStridedOps();
+
 // Returns true if the backend registers a "Contiguous" materialization kernel.
 bool BackendSupportsContiguous(Device::DeviceType device_type);
 
@@ -87,6 +92,22 @@ bool BackendSupportsContiguous(Device::DeviceType device_type);
 // (protecting read-only native MACA / PrivateUse1 backends per ISS-001).
 bool CanUseZeroCopyView(Device::DeviceType device_type);
 
+// Fine-grained per-operator, per-backend native stride capability gate.
+// Never unconditionally enables unverified backends (e.g. read-only MACA
+// kPrivateUse1).
+enum class StridedOp {
+  kCast = 0,
+  kFill,
+  kElementwiseUnary,
+  kElementwiseBinary,
+  kMatmul,
+  kLinear,
+  kLayerNorm,
+  kReduction,
+};
+
+bool BackendSupportsStridedOp(Device::DeviceType device_type, StridedOp op);
+
 // Returns human-readable backend name ("cpu", "cuda", or PrivateUse1 name).
 std::string GetBackendName(Device::DeviceType device_type);
 
@@ -95,6 +116,11 @@ std::string GetBackendName(Device::DeviceType device_type);
 void RecordMaterialization(const Tensor &src, const std::string &op_name,
                            const std::string &fallback_reason,
                            const std::string &debug_info = "");
+
+// Records a native strided execution hit (materialized=false, copied_bytes=0)
+// when StrideFeedback is enabled (zero-cost no-op when mode == kOff).
+void RecordNativeStridedHit(const Tensor &src, const std::string &op_name,
+                            const std::string &debug_info = "");
 
 // Non-recursive, autograd-safe guardrail for operators that require contiguous
 // input tensors.

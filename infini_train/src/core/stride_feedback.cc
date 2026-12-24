@@ -136,6 +136,12 @@ bool ForceLegacyView() {
   return val == "1" || val == "true" || val == "on" || val == "yes";
 }
 
+bool ForceLegacyStridedOps() {
+  const std::string val =
+      ToLowerCopy(std::getenv("INFINITRAIN_FORCE_LEGACY_STRIDED_OPS"));
+  return val == "1" || val == "true" || val == "on" || val == "yes";
+}
+
 bool BackendSupportsContiguous(Device::DeviceType device_type) {
   return Dispatcher::Instance().HasKernel({device_type, "Contiguous"});
 }
@@ -145,6 +151,28 @@ bool CanUseZeroCopyView(Device::DeviceType device_type) {
     return false;
   }
   return BackendSupportsContiguous(device_type);
+}
+
+bool BackendSupportsStridedOp(Device::DeviceType device_type, StridedOp op) {
+  if (ForceLegacyStridedOps()) {
+    return false;
+  }
+  const bool is_cpu_or_cuda = (device_type == Device::DeviceType::kCPU ||
+                               device_type == Device::DeviceType::kCUDA);
+  switch (op) {
+    case StridedOp::kCast:
+    case StridedOp::kFill:
+      return is_cpu_or_cuda;
+    case StridedOp::kElementwiseUnary:
+    case StridedOp::kElementwiseBinary:
+    case StridedOp::kMatmul:
+    case StridedOp::kLinear:
+    case StridedOp::kLayerNorm:
+    case StridedOp::kReduction:
+      return false;
+    default:
+      return false;
+  }
 }
 
 std::string GetBackendName(Device::DeviceType device_type) {
@@ -179,6 +207,28 @@ void RecordMaterialization(const Tensor &src, const std::string &op_name,
   rec.materialized = true;
   rec.fallback_reason = fallback_reason;
   rec.copied_bytes = src.SizeInBytes();
+  rec.debug_info = debug_info;
+  fb.Record(std::move(rec));
+}
+
+void RecordNativeStridedHit(const Tensor &src, const std::string &op_name,
+                            const std::string &debug_info) {
+  auto &fb = StrideFeedback::Instance();
+  if (!fb.IsEnabled()) {
+    return;
+  }
+  const auto device_type = src.GetDevice().type();
+  StrideFeedbackRecord rec;
+  rec.op_name = op_name;
+  rec.device_type = device_type;
+  rec.backend_name = GetBackendName(device_type);
+  rec.dims = src.Dims();
+  rec.strides = src.Strides();
+  rec.storage_offset = src.StorageOffset();
+  rec.native_stride_supported = true;
+  rec.materialized = false;
+  rec.fallback_reason = "";
+  rec.copied_bytes = 0;
   rec.debug_info = debug_info;
   fb.Record(std::move(rec));
 }
