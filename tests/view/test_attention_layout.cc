@@ -639,4 +639,79 @@ TEST_P(ChunkLayoutTest, BiasSlicesRespectBaseStorageOffsets) {
   }
 }
 
+TEST_P(ChunkLayoutTest, FusedBatchedTRoPEMatchesReferenceAndChecksVersion) {
+  const auto device = GetDevice();
+  if (!Dispatcher::Instance().HasKernel({device.type(), "Gemm"}) &&
+      !Dispatcher::Instance().HasKernel(
+          {device.type(), "BatchedTRoPEForward"})) {
+    GTEST_SKIP() << "Device provides neither Gemm nor BatchedTRoPEForward";
+  }
+  ViewModeGuard strided(ViewMode::kStrided);
+  const int64_t B = 2, T = 5, H = 4, KV = 2, D = 8;
+  auto freqs_full = PrecomputeFreqsCis(D, 16, 10000.f, false, device);
+  auto freqs_ref = freqs_full->Slice(0, 0, T, 1);
+
+  std::vector<DataType> dtypes{DataType::kFLOAT32};
+  if (!device.IsCPU()) {
+    dtypes.push_back(DataType::kBFLOAT16);
+  }
+  for (bool interleaved : {true, false}) {
+    auto [r_f32, r_bf16] = autograd::GetOrBuildRoPEMatrices(
+        freqs_full, T, D, 10000.f, false, interleaved, device);
+    for (DataType dt : dtypes) {
+      SCOPED_TRACE(interleaved);
+      SCOPED_TRACE(static_cast<int>(dt));
+      const float tol = dt == DataType::kBFLOAT16 ? 2e-2f : 1e-5f;
+
+      auto q_bt = Convert(Sample({B, T, H, D}, device, 11), dt);
+      auto k_bt = Convert(Sample({B, T, KV, D}, device, 13), dt);
+      auto dq_bt = Convert(Sample({B, T, H, D}, device, 17), dt);
+      auto dk_bt = Convert(Sample({B, T, KV, D}, device, 19), dt);
+
+      auto q_ref = q_bt->Detach()->RequiresGrad();
+      auto k_ref = k_bt->Detach()->RequiresGrad();
+      auto [qr_ref, kr_ref] =
+          ApplyRotaryEmbedding(q_ref, k_ref, freqs_ref, interleaved);
+      auto loss_ref = (qr_ref * dq_bt)->Sum(-1)->Sum(-1)->Sum(-1)->Sum(-1) +
+                      (kr_ref * dk_bt)->Sum(-1)->Sum(-1)->Sum(-1)->Sum(-1);
+      loss_ref->Backward();
+
+      auto q_tb = q_bt->Transpose(0, 1)->Contiguous()->Detach()->RequiresGrad();
+      auto k_tb = k_bt->Transpose(0, 1)->Contiguous()->Detach()->RequiresGrad();
+      auto outs = std::make_shared<autograd::BatchedTRoPE>(
+                      r_f32, r_bf16, freqs_full, interleaved)
+                      ->Apply({q_tb, k_tb});
+      ExpectClose(outs[0]->Transpose(0, 1)->Contiguous(), qr_ref, tol);
+      ExpectClose(outs[1]->Transpose(0, 1)->Contiguous(), kr_ref, tol);
+
+      auto dq_tb = dq_bt->Transpose(0, 1)->Contiguous();
+      auto dk_tb = dk_bt->Transpose(0, 1)->Contiguous();
+      auto loss_fused = (outs[0] * dq_tb)->Sum(-1)->Sum(-1)->Sum(-1)->Sum(-1) +
+                        (outs[1] * dk_tb)->Sum(-1)->Sum(-1)->Sum(-1)->Sum(-1);
+      loss_fused->Backward();
+      ExpectClose(q_tb->grad()->Transpose(0, 1)->Contiguous(), q_ref->grad(),
+                  tol);
+      ExpectClose(k_tb->grad()->Transpose(0, 1)->Contiguous(), k_ref->grad(),
+                  tol);
+    }
+  }
+
+  // Verify freqs_cis mutation between forward and backward is rejected when
+  // fused BatchedTRoPE is active.
+  if (Dispatcher::Instance().HasKernel({device.type(), "BatchedTRoPEForward"})) {
+    auto freqs_mut = PrecomputeFreqsCis(D, 8, 10000.f, false, device);
+    auto q = Sample({T, B, H, D}, device, 23)->RequiresGrad();
+    auto k = Sample({T, B, KV, D}, device, 29)->RequiresGrad();
+    auto outs = std::make_shared<autograd::BatchedTRoPE>(
+                    nullptr, nullptr, freqs_mut, true)
+                    ->Apply({q, k});
+    {
+      autograd::NoGradGuard ng;
+      freqs_mut->Fill(0.f);
+    }
+    auto dy = Sample({T, B, H, D}, device, 31);
+    EXPECT_DEATH(outs[0]->Backward(dy), "modified by an inplace operation");
+  }
+}
+
 INFINI_TRAIN_REGISTER_TEST(ChunkLayoutTest);

@@ -26,6 +26,8 @@ struct ChunkUltraContext {
   int64_t seq_len = 0;
   std::shared_ptr<Tensor> rope_r_f32;
   std::shared_ptr<Tensor> rope_r_bf16;
+  std::shared_ptr<Tensor> freqs_cis;
+  bool rotary_interleaved = true;
   std::shared_ptr<Tensor> causal_mask;
   float mask_fill_value = std::numeric_limits<float>::lowest();
 };
@@ -86,7 +88,9 @@ class SplitQKVLinear : public Function {
 class BatchedTRoPE : public Function {
  public:
   static constexpr char kType[] = "BatchedTRoPEFunction";
-  BatchedTRoPE(std::shared_ptr<Tensor> r_f32, std::shared_ptr<Tensor> r_bf16);
+  BatchedTRoPE(std::shared_ptr<Tensor> r_f32, std::shared_ptr<Tensor> r_bf16,
+               std::shared_ptr<Tensor> freqs_cis = nullptr,
+               bool interleaved = true);
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &inputs) override;
@@ -97,7 +101,9 @@ class BatchedTRoPE : public Function {
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
  private:
-  std::shared_ptr<Tensor> r_f32_, r_bf16_;
+  std::shared_ptr<Tensor> r_f32_, r_bf16_, freqs_cis_;
+  bool interleaved_ = true;
+  bool used_fused_ = false;
   bool fast_q_ = false;
   bool fast_k_ = false;
 };

@@ -396,11 +396,32 @@ Ptr ApplyRotation(const Ptr &input, const Ptr &rotation, bool transpose) {
 }
 }  // namespace
 
-BatchedTRoPE::BatchedTRoPE(Ptr r_f32, Ptr r_bf16)
-    : Function(kType), r_f32_(std::move(r_f32)), r_bf16_(std::move(r_bf16)) {}
+BatchedTRoPE::BatchedTRoPE(Ptr r_f32, Ptr r_bf16, Ptr freqs_cis,
+                           bool interleaved)
+    : Function(kType),
+      r_f32_(std::move(r_f32)),
+      r_bf16_(std::move(r_bf16)),
+      freqs_cis_(std::move(freqs_cis)),
+      interleaved_(interleaved) {}
 
 Tensors BatchedTRoPE::Forward(const Tensors &inputs) {
   CHECK_EQ(inputs.size(), 2);
+  const auto device = inputs[0]->GetDevice();
+  const bool can_use_fused =
+      freqs_cis_ != nullptr &&
+      Dispatcher::Instance().HasKernel({device.type(), "BatchedTRoPEForward"}) &&
+      Dispatcher::Instance().HasKernel({device.type(), "BatchedTRoPEBackward"});
+  if (can_use_fused) {
+    used_fused_ = true;
+    auto q = Dense(inputs[0]);
+    auto k = Dense(inputs[1]);
+    auto q_out = Dispatcher::Instance().Call<Ptr>(
+        {device.type(), "BatchedTRoPEForward"}, q, freqs_cis_, interleaved_);
+    auto k_out = Dispatcher::Instance().Call<Ptr>(
+        {device.type(), "BatchedTRoPEForward"}, k, freqs_cis_, interleaved_);
+    return {q_out, k_out};
+  }
+  used_fused_ = false;
   const bool fast = !IsRoPEPrecisionFirstEnabled();
   auto rotate = [&](const Ptr &input, bool &used_fast) {
     auto x = Dense(input);
@@ -416,10 +437,18 @@ Tensors BatchedTRoPE::Forward(const Tensors &inputs) {
 }
 
 void BatchedTRoPE::SetupContext(const Tensors &, const Tensors &) {
+  if (used_fused_) {
+    ctx_.SaveForBackward({freqs_cis_});
+    freqs_cis_.reset();
+    r_f32_.reset();
+    r_bf16_.reset();
+    return;
+  }
   const bool need_f32 = !fast_q_ || !fast_k_;
   const bool need_bf16 = fast_q_ || fast_k_;
   ctx_.SaveForBackward(
       {need_f32 ? r_f32_ : nullptr, need_bf16 ? r_bf16_ : nullptr});
+  freqs_cis_.reset();
   r_f32_.reset();
   r_bf16_.reset();
 }
@@ -427,6 +456,20 @@ void BatchedTRoPE::SetupContext(const Tensors &, const Tensors &) {
 Tensors BatchedTRoPE::Backward(const Tensors &grad_outputs) {
   CHECK_EQ(grad_outputs.size(), 2);
   const auto saved = ctx_.GetSavedTensors();
+  if (used_fused_) {
+    CHECK_EQ(saved.size(), 1);
+    const auto &freqs = saved[0];
+    auto inverse = [&](const Ptr &grad) -> Ptr {
+      if (!grad) {
+        return nullptr;
+      }
+      auto g = Dense(grad);
+      return Dispatcher::Instance().Call<Ptr>(
+          {g->GetDevice().type(), "BatchedTRoPEBackward"}, g, freqs,
+          interleaved_);
+    };
+    return {inverse(grad_outputs[0]), inverse(grad_outputs[1])};
+  }
   CHECK_EQ(saved.size(), 2);
   const auto &r_f32 = saved[0];
   const auto &r_bf16 = saved[1];
@@ -506,12 +549,22 @@ struct GqaLayout {
     Gemm(GemmTranspose::kNoTranspose, GemmTranspose::kTranspose, d, t, t,
          Query(q, 0), Score(p, 0), Kv(out), batches, scale, 0.f);
     if (repetitions > 1) {
-      auto part = std::make_shared<Tensor>(KvShape(), dtype, device);
-      for (int64_t r = 1; r < repetitions; ++r) {
-        Gemm(GemmTranspose::kNoTranspose, GemmTranspose::kTranspose, d, t, t,
-             Query(q, r), Score(p, r), Kv(part), batches, scale, 0.f);
-        Dispatcher::Instance().Call<void>({device.type(), "AccumulateGrad"},
-                                          part, 1.f, out);
+      if (device.type() == Device::DeviceType::kCUDA &&
+          dtype == DataType::kFLOAT32) {
+        // cuBLAS accumulates beta=1 directly in FP32 for FP32 outputs, avoiding
+        // temporary allocation and per-repetition AccumulateGrad launches.
+        for (int64_t r = 1; r < repetitions; ++r) {
+          Gemm(GemmTranspose::kNoTranspose, GemmTranspose::kTranspose, d, t, t,
+               Query(q, r), Score(p, r), Kv(out), batches, scale, 1.f);
+        }
+      } else {
+        auto part = std::make_shared<Tensor>(KvShape(), dtype, device);
+        for (int64_t r = 1; r < repetitions; ++r) {
+          Gemm(GemmTranspose::kNoTranspose, GemmTranspose::kTranspose, d, t, t,
+               Query(q, r), Score(p, r), Kv(part), batches, scale, 0.f);
+          Dispatcher::Instance().Call<void>({device.type(), "AccumulateGrad"},
+                                            part, 1.f, out);
+        }
       }
     }
     return out;

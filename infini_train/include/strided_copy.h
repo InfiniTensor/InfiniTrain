@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <memory>
 
+#include "infini_train/include/datatype.h"
 #include "infini_train/include/layout_feedback.h"
 
 namespace infini_train {
@@ -10,6 +11,20 @@ class Tensor;
 }
 
 namespace infini_train::layout {
+
+constexpr int kMaxFastStridedCopyRank = 8;
+
+// POD descriptor passed by value to optional accelerator StridedCopy kernels.
+struct StridedCopyParams {
+  void *dst = nullptr;
+  const void *src = nullptr;
+  DataType dtype = DataType::kFLOAT32;
+  int ndim = 0;
+  int64_t sizes[kMaxFastStridedCopyRank]{};
+  int64_t dst_strides[kMaxFastStridedCopyRank]{};
+  int64_t src_strides[kMaxFastStridedCopyRank]{};
+  int64_t num_elements = 0;
+};
 
 // Materialization engine shared by Tensor::Contiguous(), the kernel layout
 // guard and view backward passes.

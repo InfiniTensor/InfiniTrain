@@ -216,8 +216,9 @@ std::vector<std::shared_ptr<infini_train::Tensor>> CausalSelfAttention::Forward(
               ->View(k_shape);
     }
     if (config_.position_embedding_type == PositionEmbeddingType::kRoPE) {
-      auto rot = std::make_shared<autograd::BatchedTRoPE>(ultra_ctx.rope_r_f32,
-                                                          ultra_ctx.rope_r_bf16)
+      auto rot = std::make_shared<autograd::BatchedTRoPE>(
+                     ultra_ctx.rope_r_f32, ultra_ctx.rope_r_bf16,
+                     ultra_ctx.freqs_cis, ultra_ctx.rotary_interleaved)
                      ->Apply({q, k});
       q = rot[0];
       k = rot[1];

@@ -326,10 +326,17 @@ std::vector<std::shared_ptr<Tensor>> TransformerChunk::Forward(
     }
 
     if (use_ultra) {
-      std::tie(ultra_ctx.rope_r_f32, ultra_ctx.rope_r_bf16) =
-          autograd::GetOrBuildRoPEMatrices(
-              buffers_[kFreqsCisName], T, head_dim, config_.rope_theta,
-              config_.use_scaled_rope, config_.rotary_interleaved, device);
+      ultra_ctx.freqs_cis = buffers_[kFreqsCisName];
+      ultra_ctx.rotary_interleaved = config_.rotary_interleaved;
+      if (!Dispatcher::Instance().HasKernel(
+              {device.type(), "BatchedTRoPEForward"}) ||
+          !Dispatcher::Instance().HasKernel(
+              {device.type(), "BatchedTRoPEBackward"})) {
+        std::tie(ultra_ctx.rope_r_f32, ultra_ctx.rope_r_bf16) =
+            autograd::GetOrBuildRoPEMatrices(
+                buffers_[kFreqsCisName], T, head_dim, config_.rope_theta,
+                config_.use_scaled_rope, config_.rotary_interleaved, device);
+      }
       layer_inputs = {x1, buffers_[kFreqsCisName], nullptr,
                       ultra_ctx.causal_mask};
     } else {

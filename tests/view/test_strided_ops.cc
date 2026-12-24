@@ -1006,4 +1006,215 @@ TEST_P(StridedOpsTest, IrregularBatchMatmulMaterializesOnceAndChecksVersion) {
   }
 }
 
+TEST_P(StridedOpsTest, ChainedNonContiguousAutogradParityFP32AndBF16) {
+  ViewModeGuard guard(ViewMode::kStrided);
+  const auto device = GetDevice();
+  auto make_sin = [&](const Shape &dims, float scale, float phase) {
+    std::vector<float> vals(layout::NumElements(dims));
+    for (size_t i = 0; i < vals.size(); ++i) {
+      vals[i] = scale * std::sin(static_cast<float>(i + 1) * 0.29f + phase);
+    }
+    return MakeTensor(vals, dims, device);
+  };
+  auto to_dtype = [&](const Ptr &t, DataType dt) {
+    return t->Dtype() == dt ? t : std::make_shared<Tensor>(t->To(dt));
+  };
+
+  std::vector<DataType> dtypes{DataType::kFLOAT32};
+  if (!device.IsCPU()) {
+    dtypes.push_back(DataType::kBFLOAT16);
+  }
+  for (DataType dt : dtypes) {
+    SCOPED_TRACE(static_cast<int>(dt));
+    const float tol = dt == DataType::kBFLOAT16 ? 5e-2f : 1e-4f;
+
+    // Chain: View -> Transpose -> Slice -> Permute -> Matmul + Linear(bias) ->
+    // Expand -> Add -> Backward.
+    auto x_base = to_dtype(make_sin({4, 6, 8}, 0.4f, 0.1f), dt);
+    auto y_base = to_dtype(make_sin({6, 4, 10}, 0.4f, 0.7f), dt);
+    auto w_base = to_dtype(make_sin({12, 8}, 0.3f, 1.3f), dt);
+    auto b_base = to_dtype(make_sin({12}, 0.2f, 2.1f), dt);
+    auto e_base = to_dtype(make_sin({1, 3, 6}, 0.3f, 0.5f), dt);
+
+    auto run_graph = [&](bool materialize_views) {
+      auto x = x_base->Detach()->RequiresGrad();
+      auto y = y_base->Detach()->RequiresGrad();
+      auto w = w_base->Detach()->RequiresGrad();
+      auto b = b_base->Detach()->RequiresGrad();
+      auto e = e_base->Detach()->RequiresGrad();
+
+      // x: [4,6,8] -> View [2,2,6,8] -> Transpose(1,2) [2,6,2,8]
+      //    -> Slice(1, 1, 6, 2) [2,3,2,8] -> Permute({0,2,1,3}) [2,2,3,8]
+      auto xv = x->View({2, 2, 6, 8})
+                    ->Transpose(1, 2)
+                    ->Slice(1, 1, 6, 2)
+                    ->Permute({0, 2, 1, 3});
+      // y: [6,4,10] -> Transpose(0,1) [4,6,10] -> View [2,2,6,10]
+      //    -> Slice(3, 2, 10) [2,2,6,8] -> Transpose(2,3) [2,2,8,6]
+      auto yv = y->Transpose(0, 1)
+                    ->View({2, 2, 6, 10})
+                    ->Slice(3, 2, 10)
+                    ->Transpose(2, 3);
+      // w: [12,8] -> Narrow(0, 2, 6) [6,8], b: [12] -> Narrow(0, 2, 6) [6]
+      auto wv = w->Narrow(0, 2, 6);
+      auto bv = b->Narrow(0, 2, 6);
+      // e: [1,3,6] -> Expand [2,2,3,6]
+      auto ev = e->Expand({2, 2, 3, 6});
+
+      if (materialize_views) {
+        xv = xv->Contiguous();
+        yv = yv->Contiguous();
+        wv = wv->Contiguous();
+        bv = bv->Contiguous();
+        ev = ev->Contiguous();
+      }
+      auto mm = xv->Matmul(yv);  // [2,2,3,6]
+      auto lin =
+          std::make_shared<autograd::Linear>()->Apply({xv, wv, bv})[0];
+      auto out = mm + lin + ev;
+      auto loss = out->Sum(-1)->Sum(-1)->Sum(-1)->Sum(-1);
+      loss->Backward();
+      return std::vector<Ptr>{out, x->grad(), y->grad(), w->grad(), b->grad(),
+                              e->grad()};
+    };
+
+    auto strided_res = run_graph(/*materialize_views=*/false);
+    auto ref_res = run_graph(/*materialize_views=*/true);
+    ASSERT_EQ(strided_res.size(), ref_res.size());
+    for (size_t i = 0; i < strided_res.size(); ++i) {
+      SCOPED_TRACE(i);
+      ASSERT_NE(strided_res[i], nullptr);
+      ASSERT_NE(ref_res[i], nullptr);
+      auto a = to_dtype(strided_res[i], DataType::kFLOAT32);
+      auto b = to_dtype(ref_res[i], DataType::kFLOAT32);
+      infini_train::test::ExpectTensorNear(a, HostValues(b), tol);
+    }
+  }
+}
+
+TEST_P(StridedOpsTest, CoalescedTiledTransposeSliceMaskAndStridedCopyParity) {
+  ViewModeGuard guard(ViewMode::kStrided);
+  const auto device = GetDevice();
+  auto to_dtype = [&](const Ptr &t, DataType dt) {
+    return t->Dtype() == dt ? t : std::make_shared<Tensor>(t->To(dt));
+  };
+
+  std::vector<DataType> dtypes{DataType::kFLOAT32};
+  if (!device.IsCPU()) {
+    dtypes.push_back(DataType::kBFLOAT16);
+  }
+  for (DataType dt : dtypes) {
+    SCOPED_TRACE(static_cast<int>(dt));
+    const float tol = dt == DataType::kBFLOAT16 ? 1e-2f : 1e-5f;
+
+    // 1. Outer-block transpose [B, T, C] <-> [T, B, C] (aligned C=32 & unaligned
+    //    C=13) via kernel dispatch and strided copy.
+    for (int64_t c : {int64_t{32}, int64_t{13}}) {
+      auto x_f32 = MakeTensor(Iota(3 * 5 * c), {3, 5, c}, device);
+      auto x = to_dtype(x_f32, dt);
+      const auto x_vals = HostValues(to_dtype(x, DataType::kFLOAT32));
+      auto t_kernel = Dispatcher::Instance().Call<Ptr>(
+          {device.type(), "TransposeForward"}, x, int64_t{0}, int64_t{1});
+      auto t_view = x->Transpose(0, 1);
+      infini_train::test::ExpectTensorNear(
+          to_dtype(t_kernel, DataType::kFLOAT32),
+          ReferenceGather(x_vals, t_view->Dims(), t_view->Strides(),
+                          t_view->StorageOffset()),
+          tol);
+      auto t_back = Dispatcher::Instance().Call<Ptr>(
+          {device.type(), "TransposeBackward"}, t_kernel, int64_t{0},
+          int64_t{1});
+      infini_train::test::ExpectTensorNear(
+          to_dtype(t_back, DataType::kFLOAT32), x_vals, tol);
+    }
+
+    // 2. Non-multiple-of-32 2D and batched tiled transpose [B, M, N] -> [B, N, M]
+    //    and 4D non-adjacent transpose [2, 3, 4, 5] swap (1, 3).
+    for (Shape dims : {Shape{33, 65}, Shape{3, 17, 19}}) {
+      auto x =
+          to_dtype(MakeTensor(Iota(layout::NumElements(dims)), dims, device),
+                   dt);
+      const auto x_vals = HostValues(to_dtype(x, DataType::kFLOAT32));
+      const int64_t nd = static_cast<int64_t>(dims.size());
+      auto t_kernel = Dispatcher::Instance().Call<Ptr>(
+          {device.type(), "TransposeForward"}, x, nd - 2, nd - 1);
+      auto t_view = x->Transpose(nd - 2, nd - 1);
+      infini_train::test::ExpectTensorNear(
+          to_dtype(t_kernel, DataType::kFLOAT32),
+          ReferenceGather(x_vals, t_view->Dims(), t_view->Strides(),
+                          t_view->StorageOffset()),
+          tol);
+    }
+    {
+      auto x4 = to_dtype(MakeTensor(Iota(2 * 3 * 4 * 5), {2, 3, 4, 5}, device),
+                         dt);
+      const auto x4_vals = HostValues(to_dtype(x4, DataType::kFLOAT32));
+      auto t4 = Dispatcher::Instance().Call<Ptr>(
+          {device.type(), "TransposeForward"}, x4, int64_t{1}, int64_t{3});
+      auto t4_view = x4->Transpose(1, 3);
+      infini_train::test::ExpectTensorNear(
+          to_dtype(t4, DataType::kFLOAT32),
+          ReferenceGather(x4_vals, t4_view->Dims(), t4_view->Strides(),
+                          t4_view->StorageOffset()),
+          tol);
+    }
+
+    // 3. SliceForward & SliceBackward (contiguous inner span aligned & unaligned
+    //    plus stepped slice) and StridedCopy scatter write-back.
+    {
+      auto x =
+          to_dtype(MakeTensor(Iota(4 * 5 * 24), {4, 5, 24}, device), dt);
+      const auto x_vals = HostValues(to_dtype(x, DataType::kFLOAT32));
+      auto s_aligned = Dispatcher::Instance().Call<Ptr>(
+          {device.type(), "SliceForward"}, x, std::vector<int64_t>{1, 1, 8},
+          std::vector<int64_t>{4, 5, 24}, std::vector<int64_t>{1, 2, 1});
+      auto s_view = x->Slice({1, 1, 8}, {4, 5, 24}, {1, 2, 1});
+      infini_train::test::ExpectTensorNear(
+          to_dtype(s_aligned, DataType::kFLOAT32),
+          ReferenceGather(x_vals, s_view->Dims(), s_view->Strides(),
+                          s_view->StorageOffset()),
+          tol);
+
+      // Scatter via StridedCopy into a non-contiguous slice-transpose view.
+      auto dst_buf = std::make_shared<Tensor>(Shape{4, 5, 24}, dt, device);
+      dst_buf->Fill(0.f);
+      auto dst_view = dst_buf->Slice({1, 1, 8}, {4, 5, 24}, {1, 2, 1});
+      layout::StridedCopy(*dst_view, *s_aligned);
+      auto sb = Dispatcher::Instance().Call<Ptr>(
+          {device.type(), "SliceBackward"}, s_aligned, x,
+          std::vector<int64_t>{1, 1, 8}, std::vector<int64_t>{4, 5, 24},
+          std::vector<int64_t>{1, 2, 1});
+      infini_train::test::ExpectTensorNear(
+          to_dtype(dst_buf, DataType::kFLOAT32),
+          HostValues(to_dtype(sb, DataType::kFLOAT32)), tol);
+    }
+
+    // 4. Vectorized (mask_size=64) and unaligned (mask_size=13) MaskForward /
+    //    MaskBackward (skipping BF16 on CPU where Mask is FP32-only).
+    for (int64_t msz : {int64_t{64}, int64_t{13}}) {
+      std::vector<float> mvals(msz, 0.f);
+      for (int64_t i = 0; i < msz; i += 3) {
+        mvals[i] = 1.f;
+      }
+      auto x = to_dtype(MakeTensor(Iota(4 * msz), {4, msz}, device), dt)
+                   ->RequiresGrad();
+      auto mask = to_dtype(MakeTensor(mvals, {1, msz}, device), dt);
+      auto y = x->MaskedFill(mask, -9.f);
+      auto dy = to_dtype(MakeTensor(Iota(4 * msz, 1.f), {4, msz}, device), dt);
+      y->Backward(dy);
+      auto y_host = HostValues(to_dtype(y, DataType::kFLOAT32));
+      auto gx_host = HostValues(to_dtype(x->grad(), DataType::kFLOAT32));
+      auto x_host = HostValues(to_dtype(x->Detach(), DataType::kFLOAT32));
+      auto dy_host = HostValues(to_dtype(dy, DataType::kFLOAT32));
+      for (int64_t b = 0; b < 4; ++b) {
+        for (int64_t i = 0; i < msz; ++i) {
+          const size_t idx = static_cast<size_t>(b * msz + i);
+          EXPECT_NEAR(y_host[idx], mvals[i] == 1.f ? -9.f : x_host[idx], tol);
+          EXPECT_NEAR(gx_host[idx], mvals[i] == 1.f ? 0.f : dy_host[idx], tol);
+        }
+      }
+    }
+  }
+}
+
 INFINI_TRAIN_REGISTER_TEST(StridedOpsTest);

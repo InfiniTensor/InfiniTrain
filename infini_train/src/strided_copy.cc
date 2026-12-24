@@ -125,8 +125,43 @@ int64_t ForEachRun(const std::vector<int64_t> &sizes,
   return runs;
 }
 
+// Attempts a single-launch device StridedCopy kernel when registered by the
+// backend (e.g. CUDA). Backends that do not register StridedCopy (such as
+// unmodified InfiniTrain-Backends MACA) return false and keep PlanSlicePermute.
+bool TryDeviceStridedCopy(Tensor &dst, const Tensor &src) {
+  const Device device = dst.GetDevice();
+  if (device.type() == Device::DeviceType::kCPU ||
+      !Dispatcher::Instance().HasKernel({device.type(), "StridedCopy"})) {
+    return false;
+  }
+  const CoalescedLayout c =
+      CoalesceDims(dst.Dims(), {dst.Strides(), src.Strides()});
+  const int64_t num_elements = NumElements(c.sizes);
+  if (num_elements == 0) {
+    return true;
+  }
+  if (static_cast<int>(c.sizes.size()) > kMaxFastStridedCopyRank) {
+    return false;
+  }
+  StridedCopyParams params;
+  params.dst = dst.DataPtr();
+  params.src = src.DataPtr();
+  params.dtype = dst.Dtype();
+  params.ndim = static_cast<int>(c.sizes.size());
+  params.num_elements = num_elements;
+  for (int i = 0; i < params.ndim; ++i) {
+    params.sizes[i] = c.sizes[i];
+    params.dst_strides[i] = c.strides[0][i];
+    params.src_strides[i] = c.strides[1][i];
+  }
+  core::DeviceGuard guard(device);
+  Dispatcher::Instance().Call<void>({device.type(), "StridedCopy"}, device,
+                                    params);
+  return true;
+}
+
 // dst and src must be on the same device. Returns the number of memcpy runs
-// issued (0 for CPU loops).
+// issued (0 for CPU loops, 1 for native StridedCopy kernels).
 int64_t CopyRuns(Tensor &dst, const Tensor &src) {
   CHECK(dst.GetDevice() == src.GetDevice());
   const size_t esize = kDataTypeToSize.at(dst.Dtype());
@@ -140,6 +175,9 @@ int64_t CopyRuns(Tensor &dst, const Tensor &src) {
                              run * esize);
                });
     return 0;
+  }
+  if (TryDeviceStridedCopy(dst, src)) {
+    return 1;
   }
   core::DeviceGuard guard(device);
   auto *impl = core::GetDeviceGuardImpl(device.type());
@@ -203,8 +241,20 @@ std::shared_ptr<Tensor> MaterializeFresh(const Tensor &src, LayoutEvent event,
                                          bool record_feedback) {
   const Device device = src.GetDevice();
   int64_t dispatches = 0;
-  const bool use_kernels = device.type() != Device::DeviceType::kCPU ||
-                           g_force_kernel_decomposition.load();
+  const bool force_decomp = g_force_kernel_decomposition.load();
+  if (!src.IsContiguous() && src.NumElements() > 0 && !force_decomp &&
+      device.type() != Device::DeviceType::kCPU &&
+      Dispatcher::Instance().HasKernel({device.type(), "StridedCopy"})) {
+    auto out = std::make_shared<Tensor>(src.Dims(), src.Dtype(), device);
+    if (TryDeviceStridedCopy(*out, src)) {
+      if (record_feedback) {
+        RecordEvent(event, kernel, arg_index, src, /*dispatches=*/1);
+      }
+      return out;
+    }
+  }
+  const bool use_kernels =
+      device.type() != Device::DeviceType::kCPU || force_decomp;
   if (!src.IsContiguous() && src.NumElements() > 0 && use_kernels) {
     if (auto out = DecomposeWithKernels(src, &dispatches)) {
       if (record_feedback) {
