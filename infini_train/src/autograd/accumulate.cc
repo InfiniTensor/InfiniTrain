@@ -76,11 +76,32 @@ std::vector<std::shared_ptr<Tensor>> AccumulateGrad::Backward(
             Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
         kernel.Call<void>(grad_output, learning_rate_, grad);
         grad->BumpStorageVersion();
+        core::RecordGradientAccum(*grad_output, "AccumulateGrad", false,
+                                  "leaf_grad_accum");
       }
     } else {
-      // FIXME(zbl): check whether need to do copying instead of slicing
-      auto new_grad =
-          std::make_shared<Tensor>(*grad_output.get(), 0, grad_output->Dims());
+      // Alias & memory-pinning safety: reuse grad_output's Storage only when
+      // it is uniquely owned (no external Tensor / sibling view shares it) and
+      // tightly backed from offset 0. Otherwise clone into a private contiguous
+      // leaf grad buffer so subsequent in-place AccumulateGrad / ZeroGrad never
+      // corrupt sibling views or caller-held tensors, and slice views cannot
+      // pin oversized parent buffers across steps.
+      const bool grad_is_unique_tight =
+          grad_output->IsContiguous() && !grad_output->HasInternalOverlap() &&
+          grad_output->StorageOffset() == 0 &&
+          grad_output->StorageUseCount() == 1 && grad_output.use_count() <= 2 &&
+          (!grad_output->storage() ||
+           grad_output->storage()->Size() == grad_output->SizeInBytes());
+      std::shared_ptr<Tensor> new_grad;
+      if (grad_is_unique_tight) {
+        new_grad =
+            std::make_shared<Tensor>(*grad_output.get(), 0, grad_output->Dims());
+      } else {
+        new_grad = std::make_shared<Tensor>(grad_output->Dims(),
+                                            grad_output->Dtype(),
+                                            grad_output->GetDevice());
+        new_grad->CopyFrom(*grad_output);
+      }
       tensor_->set_grad(new_grad);
     }
     auto post_hook = tensor_->post_accumulate_grad_hook();

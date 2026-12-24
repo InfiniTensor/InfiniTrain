@@ -22,24 +22,47 @@ enum class StrideFeedbackMode : int {
   kVerbose = 2,
 };
 
+enum class StrideFeedbackEventKind : int {
+  kMaterialization = 0,
+  kNativeStridedHit = 1,
+  kGradientScatter = 2,
+  kGradientAccum = 3,
+  kZeroCopyView = 4,
+};
+
 struct StrideFeedbackRecord {
   std::string op_name;
+  StrideFeedbackEventKind kind = StrideFeedbackEventKind::kMaterialization;
+  bool is_backward = false;
   Device::DeviceType device_type = Device::DeviceType::kCPU;
   std::string backend_name;
   std::vector<int64_t> dims;
   std::vector<int64_t> strides;
   int64_t storage_offset = 0;
+  std::vector<int64_t> out_dims;
+  std::vector<int64_t> out_strides;
   bool native_stride_supported = false;
+  bool allocated_new_storage = false;
   bool materialized = false;
   std::string fallback_reason;
+  // Logical tensor copy bytes for materialization (preserved name for compat).
   size_t copied_bytes = 0;
+  // Explicit host/device transfer bytes (e.g. H2D metadata or cross-device copy).
+  size_t device_transfer_bytes = 0;
+  // Gradient scatter / accumulation compute traffic bytes (distinct from copy).
+  size_t grad_traffic_bytes = 0;
   std::string debug_info;
 };
 
 struct StrideFeedbackStats {
   uint64_t total_events = 0;
   uint64_t materialized_events = 0;
+  uint64_t native_strided_hits = 0;
+  uint64_t gradient_scatter_events = 0;
+  uint64_t gradient_accum_events = 0;
   uint64_t total_copied_bytes = 0;
+  uint64_t total_device_transfer_bytes = 0;
+  uint64_t total_grad_traffic_bytes = 0;
   std::unordered_map<std::string, uint64_t> op_materializations;
   std::unordered_map<std::string, uint64_t> reason_counts;
 };
@@ -83,6 +106,12 @@ bool ForceLegacyView();
 // View gains from native strided kernel gains in A/B/C benchmarks.
 bool ForceLegacyStridedOps();
 
+// Returns true if INFINITRAIN_FORCE_LEGACY_BACKWARD_OPT is enabled via
+// environment variable ("1", "true", "on", "yes"). Allows isolating Phase 8
+// backward optimizations (zero-copy StackBackward, optimized SliceBackward,
+// etc.) from Phase 7 strided forward/backward ops in ablation benchmarks.
+bool ForceLegacyBackwardOpt();
+
 // Returns true if the backend registers a "Contiguous" materialization kernel.
 bool BackendSupportsContiguous(Device::DeviceType device_type);
 
@@ -104,6 +133,9 @@ enum class StridedOp {
   kLinear,
   kLayerNorm,
   kReduction,
+  kStackBackward,
+  kSliceBackward,
+  kRepeatInterleave,
 };
 
 bool BackendSupportsStridedOp(Device::DeviceType device_type, StridedOp op);
@@ -118,9 +150,23 @@ void RecordMaterialization(const Tensor &src, const std::string &op_name,
                            const std::string &debug_info = "");
 
 // Records a native strided execution hit (materialized=false, copied_bytes=0)
-// when StrideFeedback is enabled (zero-cost no-op when mode == kOff).
+// when StrideFeedback is enabled (fast no-op when mode == kOff).
 void RecordNativeStridedHit(const Tensor &src, const std::string &op_name,
                             const std::string &debug_info = "");
+
+// Records a gradient scatter event (e.g. SliceBackward), strictly separating
+// gradient compute traffic and device metadata transfer bytes from logical
+// materialization copy bytes.
+void RecordGradientScatter(const Tensor &grad_out, const Tensor &grad_in,
+                           const std::string &op_name,
+                           bool allocated_new_storage,
+                           size_t device_transfer_bytes,
+                           const std::string &debug_info = "");
+
+// Records a gradient accumulation event (e.g. BackwardPartial / AccumulateGrad).
+void RecordGradientAccum(const Tensor &grad, const std::string &op_name,
+                         bool allocated_new_storage,
+                         const std::string &debug_info = "");
 
 // Non-recursive, autograd-safe guardrail for operators that require contiguous
 // input tensors.

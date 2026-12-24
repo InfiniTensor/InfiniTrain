@@ -14,7 +14,7 @@ namespace infini_train::kernels::cuda {
 template <typename T>
 __global__ void AccumulateGradKernel(const T *grad_ptr, float rate,
                                      T *tensor_ptr, size_t num_elements) {
-  int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx < num_elements) {
     tensor_ptr[idx] +=
         common::cuda::Mul(grad_ptr[idx], common::cuda::Cast<T>(rate));

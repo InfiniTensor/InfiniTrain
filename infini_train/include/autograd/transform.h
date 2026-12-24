@@ -238,6 +238,8 @@ class Expand : public Function {
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
   bool AcceptsNonContiguousInputs(Device::DeviceType device_type) const override;
+  bool AcceptsNonContiguousGradOutputs(
+      Device::DeviceType device_type) const override;
 
  private:
   std::vector<int64_t> target_dims_;

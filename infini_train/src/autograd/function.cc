@@ -343,10 +343,24 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
     grad_outputs_[grad_output_idx] = std::move(grad_output);
     ++grad_outputs_reached_;
   } else {
-    if (!grad_outputs_.at(grad_output_idx)->IsContiguous()) {
-      grad_outputs_[grad_output_idx] = core::EnsureContiguous(
-          grad_outputs_.at(grad_output_idx), type_,
-          "autograd_grad_accum_dst_non_contiguous");
+    auto &accum_dst = grad_outputs_[grad_output_idx];
+    // Copy-on-write alias safety: never mutate a gradient buffer in-place when
+    // it is non-contiguous, has internal overlap, or shares Storage / Tensor
+    // ownership with another live tensor (e.g., zero-copy sibling views from
+    // Stack/Transpose/NoOp backward or a caller-retained grad_output).
+    const bool dst_needs_private_copy =
+        !accum_dst->IsContiguous() || accum_dst->HasInternalOverlap() ||
+        accum_dst.use_count() > 1 || accum_dst->StorageUseCount() > 1;
+    if (dst_needs_private_copy) {
+      if (!accum_dst->IsContiguous()) {
+        accum_dst = core::EnsureContiguous(
+            accum_dst, type_, "autograd_grad_accum_dst_non_contiguous");
+      } else {
+        auto private_dst = std::make_shared<Tensor>(
+            accum_dst->Dims(), accum_dst->Dtype(), accum_dst->GetDevice());
+        private_dst->CopyFrom(*accum_dst);
+        accum_dst = std::move(private_dst);
+      }
     }
     if (!grad_output->IsContiguous()) {
       grad_output = core::EnsureContiguous(
@@ -354,7 +368,10 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
     }
     auto kernel =
         Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
-    kernel.Call<void>(grad_output, 1.0f, grad_outputs_.at(grad_output_idx));
+    kernel.Call<void>(grad_output, 1.0f, accum_dst);
+    accum_dst->BumpStorageVersion();
+    core::RecordGradientAccum(*grad_output, type_, dst_needs_private_copy,
+                              "backward_partial_accum");
   }
   ++dependencies_reached_;
   // Multi-output ops (e.g. Split/Chunk) may have only a subset of outputs

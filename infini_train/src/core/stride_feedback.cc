@@ -68,14 +68,19 @@ void StrideFeedback::Record(StrideFeedbackRecord record) {
 
   if (mode == StrideFeedbackMode::kVerbose) {
     LOG(INFO) << "[StrideFeedback] op=" << record.op_name
+              << " dir=" << (record.is_backward ? "bwd" : "fwd")
+              << " kind=" << static_cast<int>(record.kind)
               << " backend=" << record.backend_name
               << " dims=" << FormatInt64Vec(record.dims)
               << " strides=" << FormatInt64Vec(record.strides)
               << " offset=" << record.storage_offset
               << " native_stride=" << (record.native_stride_supported ? 1 : 0)
+              << " alloc_storage=" << (record.allocated_new_storage ? 1 : 0)
               << " materialized=" << (record.materialized ? 1 : 0)
               << " reason=" << record.fallback_reason
               << " copied_bytes=" << record.copied_bytes
+              << " dev_xfer_bytes=" << record.device_transfer_bytes
+              << " grad_traffic_bytes=" << record.grad_traffic_bytes
               << (record.debug_info.empty() ? "" : (" info=" + record.debug_info));
   }
 
@@ -86,6 +91,15 @@ void StrideFeedback::Record(StrideFeedbackRecord record) {
     stats_.total_copied_bytes += record.copied_bytes;
     ++stats_.op_materializations[record.op_name];
   }
+  if (record.kind == StrideFeedbackEventKind::kNativeStridedHit) {
+    ++stats_.native_strided_hits;
+  } else if (record.kind == StrideFeedbackEventKind::kGradientScatter) {
+    ++stats_.gradient_scatter_events;
+  } else if (record.kind == StrideFeedbackEventKind::kGradientAccum) {
+    ++stats_.gradient_accum_events;
+  }
+  stats_.total_device_transfer_bytes += record.device_transfer_bytes;
+  stats_.total_grad_traffic_bytes += record.grad_traffic_bytes;
   if (!record.fallback_reason.empty()) {
     ++stats_.reason_counts[record.fallback_reason];
   }
@@ -115,7 +129,12 @@ std::string StrideFeedback::FormatSummary() const {
   std::ostringstream oss;
   oss << "StrideFeedback Summary: total_events=" << stats.total_events
       << ", materialized_events=" << stats.materialized_events
-      << ", total_copied_bytes=" << stats.total_copied_bytes;
+      << ", native_strided_hits=" << stats.native_strided_hits
+      << ", gradient_scatter_events=" << stats.gradient_scatter_events
+      << ", gradient_accum_events=" << stats.gradient_accum_events
+      << ", total_copied_bytes=" << stats.total_copied_bytes
+      << ", total_device_transfer_bytes=" << stats.total_device_transfer_bytes
+      << ", total_grad_traffic_bytes=" << stats.total_grad_traffic_bytes;
   if (!stats.op_materializations.empty()) {
     oss << ", by_op={";
     bool first = true;
@@ -139,6 +158,12 @@ bool ForceLegacyView() {
 bool ForceLegacyStridedOps() {
   const std::string val =
       ToLowerCopy(std::getenv("INFINITRAIN_FORCE_LEGACY_STRIDED_OPS"));
+  return val == "1" || val == "true" || val == "on" || val == "yes";
+}
+
+bool ForceLegacyBackwardOpt() {
+  const std::string val =
+      ToLowerCopy(std::getenv("INFINITRAIN_FORCE_LEGACY_BACKWARD_OPT"));
   return val == "1" || val == "true" || val == "on" || val == "yes";
 }
 
@@ -168,7 +193,11 @@ bool BackendSupportsStridedOp(Device::DeviceType device_type, StridedOp op) {
     case StridedOp::kLinear:
     case StridedOp::kLayerNorm:
     case StridedOp::kReduction:
+    case StridedOp::kRepeatInterleave:
       return is_cpu_or_cuda;
+    case StridedOp::kStackBackward:
+    case StridedOp::kSliceBackward:
+      return is_cpu_or_cuda && !ForceLegacyBackwardOpt();
     default:
       return false;
   }
@@ -197,12 +226,18 @@ void RecordMaterialization(const Tensor &src, const std::string &op_name,
   const auto device_type = src.GetDevice().type();
   StrideFeedbackRecord rec;
   rec.op_name = op_name;
+  rec.kind = StrideFeedbackEventKind::kMaterialization;
+  rec.is_backward =
+      (fallback_reason.find("backward") != std::string::npos ||
+       fallback_reason.find("grad") != std::string::npos ||
+       op_name.find("Backward") != std::string::npos);
   rec.device_type = device_type;
   rec.backend_name = GetBackendName(device_type);
   rec.dims = src.Dims();
   rec.strides = src.Strides();
   rec.storage_offset = src.StorageOffset();
   rec.native_stride_supported = false;
+  rec.allocated_new_storage = true;
   rec.materialized = true;
   rec.fallback_reason = fallback_reason;
   rec.copied_bytes = src.SizeInBytes();
@@ -219,15 +254,85 @@ void RecordNativeStridedHit(const Tensor &src, const std::string &op_name,
   const auto device_type = src.GetDevice().type();
   StrideFeedbackRecord rec;
   rec.op_name = op_name;
+  rec.kind = StrideFeedbackEventKind::kNativeStridedHit;
+  rec.is_backward =
+      (debug_info.find("backward") != std::string::npos ||
+       debug_info.find("grad") != std::string::npos ||
+       op_name.find("Backward") != std::string::npos);
   rec.device_type = device_type;
   rec.backend_name = GetBackendName(device_type);
   rec.dims = src.Dims();
   rec.strides = src.Strides();
   rec.storage_offset = src.StorageOffset();
   rec.native_stride_supported = true;
+  rec.allocated_new_storage = false;
   rec.materialized = false;
   rec.fallback_reason = "";
   rec.copied_bytes = 0;
+  rec.debug_info = debug_info;
+  fb.Record(std::move(rec));
+}
+
+void RecordGradientScatter(const Tensor &grad_out, const Tensor &grad_in,
+                           const std::string &op_name,
+                           bool allocated_new_storage,
+                           size_t device_transfer_bytes,
+                           const std::string &debug_info) {
+  auto &fb = StrideFeedback::Instance();
+  if (!fb.IsEnabled()) {
+    return;
+  }
+  const auto device_type = grad_out.GetDevice().type();
+  StrideFeedbackRecord rec;
+  rec.op_name = op_name;
+  rec.kind = StrideFeedbackEventKind::kGradientScatter;
+  rec.is_backward = true;
+  rec.device_type = device_type;
+  rec.backend_name = GetBackendName(device_type);
+  rec.dims = grad_out.Dims();
+  rec.strides = grad_out.Strides();
+  rec.storage_offset = grad_out.StorageOffset();
+  rec.out_dims = grad_in.Dims();
+  rec.out_strides = grad_in.Strides();
+  rec.native_stride_supported = true;
+  rec.allocated_new_storage = allocated_new_storage;
+  rec.materialized = false;
+  rec.fallback_reason = "";
+  rec.copied_bytes = 0;
+  rec.device_transfer_bytes = device_transfer_bytes;
+  // Scatter reads grad_out and writes/updates slice elements in grad_in
+  // (plus full grad_in zero-init when newly allocated).
+  rec.grad_traffic_bytes =
+      2 * grad_out.SizeInBytes() +
+      (allocated_new_storage ? grad_in.SizeInBytes() : 0);
+  rec.debug_info = debug_info;
+  fb.Record(std::move(rec));
+}
+
+void RecordGradientAccum(const Tensor &grad, const std::string &op_name,
+                         bool allocated_new_storage,
+                         const std::string &debug_info) {
+  auto &fb = StrideFeedback::Instance();
+  if (!fb.IsEnabled()) {
+    return;
+  }
+  const auto device_type = grad.GetDevice().type();
+  StrideFeedbackRecord rec;
+  rec.op_name = op_name;
+  rec.kind = StrideFeedbackEventKind::kGradientAccum;
+  rec.is_backward = true;
+  rec.device_type = device_type;
+  rec.backend_name = GetBackendName(device_type);
+  rec.dims = grad.Dims();
+  rec.strides = grad.Strides();
+  rec.storage_offset = grad.StorageOffset();
+  rec.native_stride_supported = grad.IsContiguous();
+  rec.allocated_new_storage = allocated_new_storage;
+  rec.materialized = false;
+  rec.fallback_reason = "";
+  rec.copied_bytes = 0;
+  // Read src + read dst + write dst = 3x tensor bytes.
+  rec.grad_traffic_bytes = 3 * grad.SizeInBytes();
   rec.debug_info = debug_info;
   fb.Record(std::move(rec));
 }

@@ -144,6 +144,7 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   size_t NumElements() const;
   DataType Dtype() const;
   bool SharesStorage(const Tensor &other) const;
+  long StorageUseCount() const { return buffer_ ? buffer_.use_count() : 0; }
   bool HasInternalOverlap() const;
   uint64_t StorageVersion() const { return buffer_ ? buffer_->version() : 0; }
   void BumpStorageVersion() {

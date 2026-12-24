@@ -545,4 +545,10 @@ bool Expand::AcceptsNonContiguousInputs(Device::DeviceType device_type) const {
   return core::BackendSupportsContiguous(device_type);
 }
 
+bool Expand::AcceptsNonContiguousGradOutputs(
+    Device::DeviceType device_type) const {
+  return core::BackendSupportsStridedOp(device_type,
+                                        core::StridedOp::kReduction);
+}
+
 }  // namespace infini_train::autograd
