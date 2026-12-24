@@ -8,9 +8,9 @@ AutocastGuard::AutocastGuard(const AutocastContext &context) {
 }
 
 AutocastGuard::AutocastGuard(Device::DeviceType device_type,
-                             DataType autocast_dtype) {
+                             DataType autocast_dtype, bool enabled) {
   saved_context_ = tls_autocast_context;
-  tls_autocast_context.enabled = true;
+  tls_autocast_context.enabled = enabled;
   tls_autocast_context.device_type = device_type;
   tls_autocast_context.autocast_dtype = autocast_dtype;
 }

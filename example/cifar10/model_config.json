@@ -1,0 +1,55 @@
+{
+  "dataset": {
+    "name": "cifar10",
+    "num_classes": 10,
+    "in_channels": 3,
+    "image_size": 32,
+    "mean": [0.4914, 0.4822, 0.4465],
+    "std": [0.2470, 0.2435, 0.2616]
+  },
+  "resnet18": {
+    "in_channels": 3,
+    "num_classes": 10,
+    "stem": {
+      "out_channels": 64,
+      "kernel_size": 3,
+      "stride": 1,
+      "padding": 1,
+      "bias": false
+    },
+    "bn_eps": 1e-5,
+    "bn_momentum": 0.1,
+    "stages": [
+      { "name": "layer1", "out_channels": 64, "blocks": 2, "stride": 1 },
+      { "name": "layer2", "out_channels": 128, "blocks": 2, "stride": 2 },
+      { "name": "layer3", "out_channels": 256, "blocks": 2, "stride": 2 },
+      { "name": "layer4", "out_channels": 512, "blocks": 2, "stride": 2 }
+    ]
+  },
+  "mobilenet_v2": {
+    "in_channels": 3,
+    "num_classes": 10,
+    "width_mult": 1.0,
+    "round_nearest": 8,
+    "stem": {
+      "out_channels": 32,
+      "kernel_size": 3,
+      "stride": 1,
+      "padding": 1,
+      "bias": false
+    },
+    "last_channel": 1280,
+    "bn_eps": 1e-5,
+    "bn_momentum": 0.1,
+    "dropout": 0.0,
+    "inverted_residual_setting": [
+      [1, 16, 1, 1],
+      [6, 24, 2, 1],
+      [6, 32, 3, 2],
+      [6, 64, 4, 2],
+      [6, 96, 3, 1],
+      [6, 160, 3, 2],
+      [6, 320, 1, 1]
+    ]
+  }
+}

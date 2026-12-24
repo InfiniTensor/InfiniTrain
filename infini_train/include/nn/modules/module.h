@@ -84,7 +84,21 @@ class Module : public std::enable_shared_from_this<Module> {
   std::shared_ptr<Tensor> *mutable_parameter(const std::string &name);
   const std::shared_ptr<Tensor> &parameter(const std::string &name) const;
 
+  // Returns non-parameter state buffers (e.g., BatchNorm running statistics)
+  // ordered deterministically by full buffer name.
   virtual std::vector<std::shared_ptr<Tensor>> Buffers() const;
+  virtual std::vector<std::pair<std::string, std::shared_ptr<Tensor>>>
+  NamedBuffers(const std::string &prefix = "", bool recurse = true,
+               bool remove_duplicate = true) const;
+  bool has_buffer(const std::string &name) const;
+  std::shared_ptr<Tensor> *mutable_buffer(const std::string &name);
+  const std::shared_ptr<Tensor> &buffer(const std::string &name) const;
+
+  // Sets this module and all submodules to training (mode=true) or evaluation
+  // (mode=false) mode, matching torch.nn.Module.train() / eval().
+  virtual void Train(bool mode = true);
+  void Eval();
+  bool training() const;
 
   std::vector<std::shared_ptr<Module>> modules();
   std::shared_ptr<Module> &mutable_module(const std::string &name);
@@ -148,6 +162,7 @@ class Module : public std::enable_shared_from_this<Module> {
  protected:
   Device device_;
   const std::string type_ = kUndefinedType;
+  bool training_ = true;
   std::unordered_map<std::string, std::shared_ptr<Module>> modules_;
   std::unordered_map<std::string, std::shared_ptr<Tensor>> parameters_;
   std::unordered_map<std::string, std::shared_ptr<Tensor>> buffers_;
@@ -158,6 +173,15 @@ class Module : public std::enable_shared_from_this<Module> {
   std::vector<ModulePostHook> backward_post_hooks_;
 
  private:
+  using NamedTensorMap =
+      std::unordered_map<std::string, std::shared_ptr<Tensor>>;
+  void CollectNamedTensors(
+      const NamedTensorMap Module::*member, const std::string &prefix,
+      bool recurse, bool remove_duplicate,
+      std::unordered_set<const Module *> *visited_modules,
+      std::unordered_set<const Tensor *> *visited_tensors,
+      std::vector<std::pair<std::string, std::shared_ptr<Tensor>>> *out) const;
+
   friend std::vector<std::shared_ptr<Module>> parallel::function::Replicate(
       const std::shared_ptr<Module> &network,
       const std::vector<Device> &devices);

@@ -7,15 +7,75 @@
 #include <iomanip>
 #include <iostream>
 #include <map>
+#include <mutex>
 #include <utility>
+#include <vector>
 
 #include "glog/logging.h"
 
 #include "infini_train/include/core/runtime/device_guard.h"
+#include "infini_train/include/core/runtime/runtime_common.h"
 #include "infini_train/include/device.h"
 
 namespace infini_train {
 namespace {
+using DeviceKey = std::pair<Device::DeviceType, int8_t>;
+using RawEventPair = std::pair<core::Event *, core::Event *>;
+
+struct EventPairPool {
+  std::mutex mutex;
+  std::map<DeviceKey, std::vector<RawEventPair>> free_lists;
+};
+
+EventPairPool &GetEventPairPool() {
+  // Intentionally immortal so main-thread teardown after accelerator runtime
+  // unloading never invokes EventDestroy.
+  static auto *pool = new EventPairPool();
+  return *pool;
+}
+
+struct ThreadEventCache {
+  std::map<DeviceKey, RawEventPair> pairs;
+
+  ~ThreadEventCache() {
+    if (pairs.empty()) {
+      return;
+    }
+    auto &pool = GetEventPairPool();
+    std::lock_guard<std::mutex> lock(pool.mutex);
+    for (const auto &[key, pair] : pairs) {
+      pool.free_lists[key].push_back(pair);
+    }
+  }
+};
+
+RawEventPair GetOrCreateThreadEventPair(Device current_device,
+                                        core::DeviceGuardImpl *impl) {
+  thread_local ThreadEventCache cache;
+  const DeviceKey key{current_device.type(), current_device.index()};
+  auto it = cache.pairs.find(key);
+  if (it != cache.pairs.end()) {
+    return it->second;
+  }
+
+  RawEventPair pair{nullptr, nullptr};
+  {
+    auto &pool = GetEventPairPool();
+    std::lock_guard<std::mutex> lock(pool.mutex);
+    auto &free_list = pool.free_lists[key];
+    if (!free_list.empty()) {
+      pair = free_list.back();
+      free_list.pop_back();
+    }
+  }
+  if (pair.first == nullptr) {
+    impl->EventCreate(&pair.first);
+    impl->EventCreate(&pair.second);
+  }
+  cache.pairs.emplace(key, pair);
+  return pair;
+}
+
 inline std::string GetCurrentTimestamp() {
   auto now = std::chrono::system_clock::now();
   auto now_time = std::chrono::system_clock::to_time_t(now);
@@ -56,17 +116,7 @@ void Profiler::StartRecord(const std::string &name, Device::DeviceType device) {
   auto current_device = Device(device, static_cast<int8_t>(device_id));
   auto *stream = impl->GetStream(current_device);
 
-  auto it = device_timing_map_.find(name);
-  if (it != device_timing_map_.end()) {
-    impl->EventDestroy(it->second.start);
-    impl->EventDestroy(it->second.stop);
-    device_timing_map_.erase(it);
-  }
-
-  core::Event *start = nullptr;
-  core::Event *stop = nullptr;
-  impl->EventCreate(&start);
-  impl->EventCreate(&stop);
+  auto [start, stop] = GetOrCreateThreadEventPair(current_device, impl);
 
   // Make sure the compute stream has done waiting, and ready for the execution
   // of next op
@@ -101,8 +151,6 @@ void Profiler::EndRecord(const std::string &name, Device::DeviceType device) {
     impl->EventSynchronize(event_pair.stop);
     device_us = static_cast<int64_t>(
         impl->EventElapsedTime(event_pair.start, event_pair.stop) * 1000.0f);
-    impl->EventDestroy(event_pair.start);
-    impl->EventDestroy(event_pair.stop);
     device_timing_map_.erase(it);
 
     auto [peak_used_mb, peak_reserved_mb] =
@@ -140,7 +188,10 @@ void Profiler::Reset() {
   current_tag_ = "Untagged";
 }
 
-void Profiler::SetTag(const std::string &tag) { current_tag_ = tag; }
+void Profiler::SetTag(const std::string &tag) {
+  std::lock_guard<std::mutex> lock(mtx_);
+  current_tag_ = tag;
+}
 
 void Profiler::ReportGroupedByRank(
     std::function<std::ostream &(int64_t)> get_os, SortBy sort_by) const {
@@ -204,13 +255,13 @@ void Profiler::ReportGroupedByRank(
           case SortBy::kHostTimeTotal:
             return A.host_total_us > B.host_total_us;
           case SortBy::kHostTimePercentage:
-            return A.host_total_us * dev_sum > B.host_total_us * dev_sum;
+            return A.host_total_us > B.host_total_us;
           case SortBy::kHostTimeAverage:
             return A.host_total_us / A.count > B.host_total_us / B.count;
           case SortBy::kDeviceTimeTotal:
             return A.device_total_us > B.device_total_us;
           case SortBy::kDeviceTimePercentage:
-            return A.device_total_us * host_sum > B.device_total_us * host_sum;
+            return A.device_total_us > B.device_total_us;
           case SortBy::kDeviceTimeAverage:
             return A.device_total_us / A.count > B.device_total_us / B.count;
           case SortBy::kCount:

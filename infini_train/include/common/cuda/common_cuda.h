@@ -1,5 +1,8 @@
 #pragma once
 
+#include <algorithm>
+#include <cstddef>
+
 #include <cublas_v2.h>
 #include <cuda.h>
 #include <cuda_runtime.h>
@@ -22,6 +25,13 @@ inline size_t ChooseBlockSize(size_t num_elements) {
     return 256;
   }
   return 512;
+}
+
+inline dim3 ComputeGrid1D(size_t num_elements, size_t block_size) {
+  CHECK_GT(block_size, 0u);
+  constexpr size_t kMaxGrid1D = 65535;
+  const size_t blocks = (num_elements + block_size - 1) / block_size;
+  return dim3(static_cast<unsigned int>(std::min(blocks, kMaxGrid1D)));
 }
 
 // Common CUDA Macros

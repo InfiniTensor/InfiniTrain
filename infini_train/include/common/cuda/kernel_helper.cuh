@@ -1,9 +1,66 @@
 #pragma once
 
+#include <algorithm>
+#include <cstdint>
+#include <limits>
+#include <type_traits>
+#include <utility>
+
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
 namespace infini_train::common::cuda {
+
+template <typename T, int N>
+struct __align__(sizeof(T) * N) AlignedVector {
+  T val[N];
+};
+
+template <typename T>
+constexpr int kVecSize = 16 / sizeof(T);
+
+inline bool IsAligned16(const void *ptr) {
+  return (reinterpret_cast<uintptr_t>(ptr) % 16u) == 0u;
+}
+
+constexpr int kMaxSpatialBlocks = 64;
+constexpr int64_t kTargetElemsPerBlock = 2048;
+// Leave headroom for one maximum 1D grid-stride step (65535 * 1024) so signed
+// int32 loop counters cannot overflow before terminating.
+constexpr int64_t kMaxInt32SafeElems =
+    static_cast<int64_t>(std::numeric_limits<int32_t>::max()) - 65535LL * 1024;
+
+inline int ComputeSpatialBlocks(int64_t m) {
+  const int64_t blocks = (m + kTargetElemsPerBlock - 1) / kTargetElemsPerBlock;
+  return static_cast<int>(
+      std::clamp<int64_t>(blocks, int64_t{1}, int64_t{kMaxSpatialBlocks}));
+}
+
+// Adaptive BatchNorm2d spatial grid sizing: keeps medium spatial planes
+// (e.g., 8x8 and 16x16 with >=32 channels) on the zero-alloc single-block
+// fast path while preserving multi-block parallelism for large m or small C.
+inline int ComputeBatchNormSpatialBlocks(int64_t c, int64_t m, int vec_size) {
+  if (m <= 8192 || (c >= 32 && m <= 32768)) {
+    return 1;
+  }
+  const int64_t target_elems =
+      std::max<int64_t>(4096, int64_t{1024} * static_cast<int64_t>(vec_size));
+  const int64_t blocks = (m + target_elems - 1) / target_elems;
+  return static_cast<int>(
+      std::clamp<int64_t>(blocks, int64_t{1}, int64_t{kMaxSpatialBlocks}));
+}
+
+// Invokes fn.template operator()<int32_t>() when max_elem <= kMaxInt32SafeElems
+// and fn.template operator()<int64_t>() otherwise.
+template <typename Fn>
+inline void DispatchIndexType(int64_t max_elem, Fn &&fn) {
+  if (max_elem <= kMaxInt32SafeElems) {
+    fn.template operator()<int32_t>();
+  } else {
+    fn.template operator()<int64_t>();
+  }
+}
+
 /**
  * Converts a value between arbitrary types with specialized handling for
  * CUDA floating-point precisions. For primitive types, this offers perfect
