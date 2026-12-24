@@ -184,14 +184,17 @@ std::vector<std::shared_ptr<Tensor>> Function::Apply(
   const bool grad_enabled = autograd::GradMode::IsEnabled();
   const bool record_context =
       grad_enabled || autograd::GradMode::PropagateRequiresGrad();
+  std::vector<bool> needs_input_grad(input_tensors.size(), false);
   if (record_context) {
-    std::vector<bool> needs_input_grad(input_tensors.size());
     for (size_t idx = 0; idx < input_tensors.size(); ++idx) {
       needs_input_grad[idx] =
           input_tensors[idx] && input_tensors[idx]->requires_grad();
     }
-    ctx_.set_needs_input_grad(std::move(needs_input_grad));
   }
+  // SetupContext is called for every forward, including inference under
+  // no_grad. Keep a correctly sized all-false vector in that mode so custom
+  // Functions can safely prune saved tensors using needs_input_grad().
+  ctx_.set_needs_input_grad(std::move(needs_input_grad));
 
   // Apply autocast once at the autograd boundary so Forward / SetupContext
   // receive tensors already in the compute dtype. The shared_ptr copies are
