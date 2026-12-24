@@ -1,0 +1,42 @@
+{
+  "dataset": "CIFAR-10",
+  "input_shape_chw": [
+    3,
+    32,
+    32
+  ],
+  "precision": "FP32",
+  "batch_size": 128,
+  "epochs": 20,
+  "train_transforms": {
+    "random_crop": {
+      "size": 32,
+      "padding": 4
+    },
+    "random_horizontal_flip": true,
+    "normalize": true
+  },
+  "optimizer": {
+    "name": "SGD",
+    "initial_lr": 0.1,
+    "momentum": 0.9,
+    "weight_decay": 0.0005
+  },
+  "lr_schedule": "cosine",
+  "models": {
+    "resnet18": {
+      "variant": "cifar",
+      "classes": 10,
+      "min_test_accuracy_with_augmentation": 0.8
+    },
+    "mobilenet_v2": {
+      "width_mult": 1.0,
+      "classes": 10,
+      "min_test_accuracy_with_augmentation": 0.7
+    }
+  },
+  "ddp": {
+    "model": "resnet18",
+    "world_size": 2
+  }
+}

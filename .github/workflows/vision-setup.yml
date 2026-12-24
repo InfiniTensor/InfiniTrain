@@ -1,0 +1,40 @@
+name: Vision CPU checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  cpu-setup:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+          persist-credentials: false
+      - name: Validate the CIFAR-10 configuration
+        run: python3 -m json.tool example/cifar10/baseline.json > /dev/null
+      - name: Install the supported CMake series
+        run: |
+          python3 -m venv "$RUNNER_TEMP/vision-tools"
+          "$RUNNER_TEMP/vision-tools/bin/python" -m pip install 'cmake>=3.28,<3.29' ninja
+          echo "$RUNNER_TEMP/vision-tools/bin" >> "$GITHUB_PATH"
+      - name: Configure the CPU preset and build the launcher
+        run: |
+          cmake --preset vision-cpu
+          cmake --build --preset vision-cpu --target infini_run --parallel 2
+      - name: Build the vision targets and existing examples
+        run: |
+          cmake --build --preset vision-cpu --parallel 2 --target \
+            cifar10 cifar10_probe test_vision_cpu test_vision_state_cpu mnist gpt2 llama3
+      - name: Test vision operators, data loading and checkpoint recovery
+        env:
+          OMP_NUM_THREADS: 2
+        run: |
+          ./build/vision-cpu/tests/vision/test_vision_cpu
+          ./build/vision-cpu/tests/vision/test_vision_state_cpu
+          python3 tests/vision/test_verify_run.py
+          bash -n tests/vision/run_acceptance.sh
+      - name: Check both local ranks
+        run: |
+          actual=$(./build/vision-cpu/infini_run --nnodes=1 --nproc_per_node=2 /bin/sh -c 'echo "$RANK/$WORLD_SIZE"' | sort)
+          test "$actual" = "$(printf '0/2\n1/2')"

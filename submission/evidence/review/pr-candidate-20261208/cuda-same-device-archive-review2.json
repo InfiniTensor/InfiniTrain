@@ -1,0 +1,153 @@
+{
+  "task": "t_85e6ead2",
+  "implementation_run": 87,
+  "candidate_tree": "5af886d14c5d6935dc877fb96bfa4baf5a349272",
+  "verified_at": "2026-12-09T00:49:21+08:00",
+  "attachment_id": 16,
+  "zip": {
+    "file": "InfiniTrain-5af886d-RTX6000D-same-device-FP32-review2.zip",
+    "bytes": 1359337,
+    "members": 605,
+    "sha256": "c91678d500ae69f2253af6f672b4ac21f8740908fd22df351db4cccbe60b00c4",
+    "root_manifest_sha256": "510d26f1d47978c45aae513a78ae18e611f3c370e423cb84b0e99d29310194cb",
+    "first_review_archive_sha256": "5a7ce63240baa15a1066ab84593dd381324b471c378461fe1b6673654c9bb247",
+    "old_members_byte_identical": 601,
+    "remote_originals": 591,
+    "redaction_replacements": 2288,
+    "readme_links_verified": 38
+  },
+  "archive_entries_checked": 605,
+  "unchanged_original_members": 601,
+  "changed_original_members": [
+    "README.md",
+    "SHA256SUMS",
+    "verify.py"
+  ],
+  "new_members": [
+    "test_verify.py"
+  ],
+  "verifier_result": {
+    "run_id": "qiyuan-cuda-same-device-20261208-t_85e6ead2",
+    "state": "complete",
+    "torch": "2.7.1+cu128",
+    "gpu": "NVIDIA RTX 6000D",
+    "gpu_hours": 0.021593616762224377,
+    "passed_cases": 2,
+    "failed_cases": 4,
+    "skipped_cases": 0,
+    "missing_cases": 0,
+    "tensor_rows": 3080,
+    "thresholded_rows": 1760,
+    "record_only_rows": 1320,
+    "tensor_failures": 582,
+    "relative_loss_failures": 1,
+    "loss_direction_failures": 0,
+    "loss_steps": 10
+  },
+  "regression": {
+    "clean_package": {
+      "exit_code": 0,
+      "expected_exit": 0,
+      "diagnostic": "{\"run_id\": \"qiyuan-cuda-same-device-20261208-t_85e6ead2\", \"state\": \"complete\", \"torch\": \"2.7.1+cu128\", \"gpu\": \"NVIDIA RTX 6000D\", \"gpu_hours\": 0.021593616762224377, \"passed_cases\": 2, \"failed_cases\": 4, \"skipped_cases\": 0, \"missing_cases\": 0, \"tensor_rows\": 3080, \"thresholded_rows\": 1760, \"record_only_rows\": 1320, \"tensor_failures\": 582, \"relative_loss_failures\": 1, \"loss_direction_failures\": 0, \"loss_steps\": 10}",
+      "matched": true
+    },
+    "digest_mismatch": {
+      "exit_code": 1,
+      "expected_exit": 1,
+      "diagnostic": "ValueError: package digest differs: stages/score/evidence/score/snapshots-after.json",
+      "matched": true
+    },
+    "threshold_flag": {
+      "exit_code": 1,
+      "expected_exit": 1,
+      "diagnostic": "ValueError: resnet18-b1-s64: incorrect tensor threshold",
+      "matched": true
+    },
+    "passed_cases": {
+      "exit_code": 1,
+      "expected_exit": 1,
+      "diagnostic": "ValueError: summary count differs for passed_cases: reported 3, computed 2",
+      "matched": true
+    },
+    "failed_cases": {
+      "exit_code": 1,
+      "expected_exit": 1,
+      "diagnostic": "ValueError: summary count differs for failed_cases: reported 0, computed 4",
+      "matched": true
+    },
+    "skipped_cases": {
+      "exit_code": 1,
+      "expected_exit": 1,
+      "diagnostic": "ValueError: summary count differs for skipped_cases: reported 2, computed 0",
+      "matched": true
+    },
+    "missing_cases": {
+      "exit_code": 1,
+      "expected_exit": 1,
+      "diagnostic": "ValueError: summary count differs for missing_cases: reported 2, computed 0",
+      "matched": true
+    },
+    "product_result_skipped": {
+      "exit_code": 1,
+      "expected_exit": 1,
+      "diagnostic": "ValueError: product_results/resnet18-b8-s32: skipped differs from execution evidence",
+      "matched": true
+    },
+    "comparison_result_missing": {
+      "exit_code": 1,
+      "expected_exit": 1,
+      "diagnostic": "ValueError: product-vs-new/resnet18-b8-s32: missing differs from execution evidence",
+      "matched": true
+    },
+    "csv_elements": {
+      "exit_code": 1,
+      "expected_exit": 1,
+      "diagnostic": "ValueError: tensor CSV differs from raw report: elements at line 2 (resnet18-b1-s64, step 1, logits)",
+      "matched": true
+    },
+    "csv_p50_abs": {
+      "exit_code": 1,
+      "expected_exit": 1,
+      "diagnostic": "ValueError: tensor CSV differs from raw report: p50_abs at line 2 (resnet18-b1-s64, step 1, logits)",
+      "matched": true
+    },
+    "csv_p95_abs": {
+      "exit_code": 1,
+      "expected_exit": 1,
+      "diagnostic": "ValueError: tensor CSV differs from raw report: p95_abs at line 2 (resnet18-b1-s64, step 1, logits)",
+      "matched": true
+    },
+    "csv_p99_abs": {
+      "exit_code": 1,
+      "expected_exit": 1,
+      "diagnostic": "ValueError: tensor CSV differs from raw report: p99_abs at line 2 (resnet18-b1-s64, step 1, logits)",
+      "matched": true
+    },
+    "repeat_nonzero_metric": {
+      "exit_code": 1,
+      "expected_exit": 1,
+      "diagnostic": "ValueError: repeat-vs-new/mobilenet_v2-b8-s32: all_tensor_metrics_zero differs from raw report",
+      "matched": true
+    },
+    "repeat_nonzero_with_synced_flag": {
+      "exit_code": 1,
+      "expected_exit": 1,
+      "diagnostic": "ValueError: mobilenet_v2-b8-s32: repeat snapshot bytes disagree with tensor errors",
+      "matched": true
+    },
+    "repeat_wrong_loss": {
+      "exit_code": 1,
+      "expected_exit": 1,
+      "diagnostic": "ValueError: mobilenet_v2-b8-s32 step 2: loss differs from original reference",
+      "matched": true
+    },
+    "repeat_step_digest": {
+      "exit_code": 1,
+      "expected_exit": 1,
+      "diagnostic": "ValueError: mobilenet_v2-b8-s32/step_2.bin: repeat snapshot digest differs",
+      "matched": true
+    }
+  },
+  "paired_score_equal_except_archive_manifest": true,
+  "original_numeric_receipt_sha256": "731e753631a26f78fce38157ac407e7051356f5edc3ab672fab5406adc7d80e2"
+}

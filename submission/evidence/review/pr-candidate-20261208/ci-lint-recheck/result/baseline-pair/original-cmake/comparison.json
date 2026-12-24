@@ -1,0 +1,25 @@
+{
+  "baseline": {
+    "compile_database_sha256": "abb51dd99413fb6d4a9679258a86a7378f131a767ce9a2ef7f8491da93f2535e",
+    "missing_modmap": true,
+    "modmap_argument_present": true,
+    "scan_exit_code": 1,
+    "unit": "infini_train/src/autograd/grad_mode.cc",
+    "unit_file_sha256": "b761f80206571b5d3c027dc8b99c152d14d7e1c74054a03e7bcad4e342795e1b"
+  },
+  "candidate": {
+    "compile_database_sha256": "25546232eabe2e4cca706976aad92efa91b6c0e898f1bb716a06a4e091f718cd",
+    "missing_modmap": true,
+    "modmap_argument_present": true,
+    "scan_exit_code": 1,
+    "unit": "infini_train/src/autograd/grad_mode.cc",
+    "unit_file_sha256": "b761f80206571b5d3c027dc8b99c152d14d7e1c74054a03e7bcad4e342795e1b"
+  },
+  "clang_tidy_binary_sha256": "7e27c75038e2061c9586c53b0f242954b61222b2435acf4de95b810ea9c148f0",
+  "cmake_version": "3.28.1",
+  "config_sha256": "d2fd75e9c8354aa52a3f9694ad2cb7bdcf80b6e0f1bff91c11dc96fae5cd9c52",
+  "plugin_sha256": "0466bff951a6266006a4dc76ab61b9c8fe731518360351fa8f82110ba52537fd",
+  "run_id": "infinitrain-lint-20261208-5af886d14c5d-t22142cd0",
+  "same_missing_modmap": true,
+  "source_bytes_match": true
+}

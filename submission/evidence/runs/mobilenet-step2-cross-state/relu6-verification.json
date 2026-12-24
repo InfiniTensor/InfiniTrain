@@ -1,0 +1,36 @@
+{
+  "case": "mobilenet_v2-b8-s32",
+  "execution_device": "cpu",
+  "reference_archive_sha256": "960129fb4852fa5bf5b32f8af8ecea156129631dfa33df8f3a312eb57e4d7a9b",
+  "cross_state_capture_sha256": "54a208ef5f1944e74372df5f44ca3cb54f3bc04589e221eb63dc7908018cd419",
+  "cross_state_report_sha256": "38e6de5ce7e12a80d6a12baf6e374bcd2d99f63841b0fb151a96958b0cda2f65",
+  "probe_sha256": "adc2ea307506f05d1f8ed33da311e0ab5a659a69c0db021b12a9bcf294aeb4b1",
+  "independent_probe_sha256": "ac6b2eb90d4c6b0126ab0fae31d6419e00b46cd08b27f95b8d8e68f684bb1254",
+  "report_sha256": "12bb6a1fb3c01a6a3606efbbe985cd6153f7959d5c17d6a9f75e71c18eaa8b98",
+  "clean_directory_replay": {
+    "exit": 0,
+    "byte_identical": true
+  },
+  "independent_torch_where": {
+    "exit": 0,
+    "calls_per_state": 35,
+    "flips": 15009,
+    "mask_average_projection": {
+      "full_model": 0.9739793358244762,
+      "stem": 0.9909614893715033
+    },
+    "mixed_gradient_hashes_from_torch_where": 316,
+    "ordinary_gradient_hashes_from_captures": 316
+  },
+  "negative_controls": {
+    "altered_projection": {
+      "exit": 1,
+      "diagnostic": "projection full_model"
+    },
+    "wrong_frozen_zip": {
+      "exit": 1,
+      "diagnostic": "冻结 ZIP 摘要不符",
+      "output_created": false
+    }
+  }
+}

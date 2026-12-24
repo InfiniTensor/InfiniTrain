@@ -43,6 +43,8 @@ add_subdirectory(transformer)
 
 # Checkpoint tests
 add_subdirectory(checkpoint)
+# Vision operator, dataset, and training checkpoint tests
+add_subdirectory(vision)
 
 # Suite declaration above is device-independent. Instantiate the built-in
 # devices after every test subdirectory has registered its sources.

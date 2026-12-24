@@ -1,0 +1,82 @@
+{
+  "candidate_tree": "5af886d14c5d6935dc877fb96bfa4baf5a349272",
+  "task": "t_dd3529e7",
+  "implementation_kanban_run": 76,
+  "run": "qiyuan-cuda-sm120-20261208-t_dd3529e7",
+  "independent_artifact_review": {
+    "formal_directory_verify_exit": 0,
+    "fresh_zip_extract_verify_exit": 0,
+    "zip_attachment_id": 12,
+    "zip_bytes": 1967110,
+    "zip_members": 543,
+    "zip_sha256": "80ae2c46a1219adf1ddf40fbc9571100441b46358855046917a378cf52cc43e1",
+    "root_sha256_entries": 542,
+    "root_sha256sums_sha256": "81914ade209e6db453ab713b9d9d08eacb5597ea8792f501a90397b9e9b412a3",
+    "team_summary_sha256": "d67671e60a002df96c06d893d308a9489999fd9d3568b19f010569e7e3b20bc3",
+    "collected_stages": 22,
+    "exported_originals": 492
+  },
+  "build": {
+    "preset": "vision-cuda-ddp",
+    "configuration": "Release",
+    "cuda_architectures": [120],
+    "nvcc": "12.8.93",
+    "cuda_runtime": "12.8.90",
+    "cublas": "12.8.4.1",
+    "nccl": "2.26.2",
+    "full_build_exit": 0,
+    "cuda_translation_units": 29,
+    "ctest_catalog_entries": 372,
+    "full_ctest_suite_executed": false,
+    "native_sm120_cubins": {"cifar10": 29, "cifar10_probe": 29, "test_vision_cuda": 29, "infini_run": 0},
+    "earlier_supervisor_exit_codes": [1, 1],
+    "earlier_supervisor_causes": ["CUDA 目标检查包含 CPU 专用目标", "四目标构建通过后缺少 file 工具"]
+  },
+  "single_gpu": {
+    "model": "NVIDIA RTX 6000D",
+    "visible_count": 1,
+    "driver": "595.112.07",
+    "runtime_probe_exit": 0,
+    "original_controller_exit": 1,
+    "original_controller_cause": "首次视觉测试前的设备利用率采样为 1%，守卫暂停执行。短程恢复已完成，视觉测试与六例沿原窗口续做。",
+    "continuation_controller_exit": 0,
+    "visible_process_wall_seconds": 20.812142417998984,
+    "gtest": {"exit": 0, "passed": 18, "skipped": 1, "failed": 0},
+    "cifar10_smoke": {
+      "exit": 0,
+      "train_images": 32,
+      "eval_images": 32,
+      "epochs": 2,
+      "batch": 8,
+      "resume_from_step": 2,
+      "final_step": 8,
+      "resnet18_matched_entries": 185,
+      "mobilenet_v2_matched_entries": 473,
+      "final_checkpoints_pairwise_byte_identical": true
+    }
+  },
+  "ordinary_fp32": {
+    "reference_device": "NVIDIA GeForce RTX 5090",
+    "reference_origin": "历史冻结 PyTorch CUDA 快照",
+    "reference_snapshots": 10,
+    "original_cuda_thresholds": true,
+    "passed_cases": 2,
+    "threshold_exceeded_cases": 4,
+    "comparison_rows": 3080,
+    "first_step_thresholded_rows": 1760,
+    "first_step_gradient_failures": 392,
+    "first_step_update_failures": 190,
+    "relative_loss_failures": 1,
+    "trend_failures": 0,
+    "mobilenet_v2_batch8_step3_relative_loss": 0.03131880831044053,
+    "cases": [
+      {"case": "resnet18-b1-s64", "product_exit": 0, "score_exit": 0, "rows": 124, "failures": 0},
+      {"case": "resnet18-b8-s32", "product_exit": 0, "score_exit": 1, "rows": 558, "failures": 103},
+      {"case": "resnet18-b128-s32", "product_exit": 0, "score_exit": 1, "rows": 186, "failures": 71},
+      {"case": "mobilenet_v2-b1-s64", "product_exit": 0, "score_exit": 0, "rows": 316, "failures": 0},
+      {"case": "mobilenet_v2-b8-s32", "product_exit": 0, "score_exit": 1, "rows": 1422, "failures": 195},
+      {"case": "mobilenet_v2-b128-s32", "product_exit": 0, "score_exit": 1, "rows": 474, "failures": 214}
+    ]
+  },
+  "remaining_same_version_checks": ["目标 RTX 5090 同机对照", "目标双卡 DDP", "CUDA 长训与吞吐", "CUDA 旧模型回归"]
+}

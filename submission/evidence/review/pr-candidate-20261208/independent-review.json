@@ -1,0 +1,48 @@
+{
+  "delegation_id": "deleg_eca1b68f",
+  "reviewer_model": "group/sol-terra",
+  "passed": true,
+  "summary": "本地补丁重放与已知 Slice 质量增量复核通过。",
+  "candidate": {
+    "base": "9df8a0ce764ca5976d24911c77b763a3a8004c87",
+    "tree": "5af886d14c5d6935dc877fb96bfa4baf5a349272",
+    "patch_bytes": 359034,
+    "patch_sha256": "3beb1bc38b0691be60e62affe6124444b4e50181589e0c2c3bc6bd6adf02e03e",
+    "manifest_bytes": 20460,
+    "manifest_sha256": "78c6a71ff07cd2c98776b883c20ef2eaa298ba13d7f3166d59e9d7241e6f67e8"
+  },
+  "checks": {
+    "git_replay": "私有索引中，严格应用检查、实际应用和 git diff --check 均退出 0。69 个路径全部应用，跳过 0 个。以完整对象 ID 重生成的补丁与交付补丁逐字节一致。",
+    "layered_replay": "将旧正式树 c108c999f3cdeeaef71d429b789e515cc148338d 的改动回放到固定 master，得到 4c2d3eb4f4522410e2980fa7be87c5b76d450a37。再应用存档质量补丁，得到同一候选树。",
+    "clang_format_16.0.6": "独立 WSL 检查各覆盖 378 个路径。未修版退出 1，仅两个 Slice 文件失败。候选退出 0。",
+    "black_25.11.0": "候选 13 个 Python 文件，退出 0。"
+  },
+  "findings": [
+    "69 个路径与清单逐项一致，新增 49 个、修改 20 个。文件共 408456 字节，最大 29785 字节。无数据集、权重、检查点或归档。四个第三方子模块引用及 .gitmodules 一致。",
+    "新旧上游树唯一差异是 scripts/run_models_and_profile.bash。候选继承固定 master 的脚本字节，该脚本位于 69 个改动路径之外，bash -n 退出 0。",
+    "69 个路径中有 67 个与旧正式树逐字节一致。两个 Slice 文件只增加四条直接 include 并调整换行。移除新增 include 后，Clang 词法记号逐项相同。历史对象差异对应 CHECK 诊断、测试断言与注册的源码行号。"
+  ],
+  "slice_files": [
+    {
+      "path": "infini_train/src/kernels/cpu/slice.cc",
+      "includes_added": ["<unordered_map>", "infini_train/include/datatype.h"],
+      "bytes": 5009,
+      "sha256": "38a7fcc8b56a12a488fcba015d639a3218c86ed5187a0a34c4773e940d9ed50f"
+    },
+    {
+      "path": "tests/tensor/cpu_only/test_slice.cc",
+      "includes_added": ["<initializer_list>", "infini_train/include/datatype.h"],
+      "bytes": 1657,
+      "sha256": "2d37e18fc20aea66c9b8522083035401572a4090a4454e2e0be36749e9ddf556"
+    }
+  ],
+  "security_concerns": [],
+  "logic_errors": [],
+  "limits": [
+    "上游比较基于本地浅对象库中的两个固定树。完整祖先链和远端状态未核验。",
+    "clang-tidy、IWYU 和两项 CpuSlice 单测属于旧隔离质量版。训练和双卡结果属于旧正式版。该版普通 FP32 在 CPU 和 CUDA 上各通过 2/6，仍未达标。",
+    "当前树缺少上游 CI 回执。CPU-only 构建、CTest 和目标 CUDA 实机验证待同版本远端运行。"
+  ],
+  "project_or_upstream_files_modified": [],
+  "later_cpu_execution_evidence": "cpu-recheck/README.md"
+}

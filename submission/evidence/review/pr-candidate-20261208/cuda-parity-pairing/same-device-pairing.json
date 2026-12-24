@@ -1,0 +1,492 @@
+{
+  "candidate_tree": "5af886d14c5d6935dc877fb96bfa4baf5a349272",
+  "product_and_new_reference_device": "NVIDIA RTX 6000D",
+  "product_snapshots_reused": 10,
+  "old_reference": {
+    "cudnn": "9.7.0",
+    "fixture_seed": 42,
+    "gpu": "NVIDIA GeForce RTX 5090",
+    "pytorch": "2.6.0a0+ecf3bae40a.nv25.01",
+    "snapshots": 10
+  },
+  "new_reference": {
+    "torch": "2.7.1+cu128",
+    "torchvision": "0.22.1+cu128",
+    "numpy": "2.1.2",
+    "torch_cuda_build": "12.8",
+    "cudnn_api": 90701
+  },
+  "source_sha256": {
+    "parent_summary": "d67671e60a002df96c06d893d308a9489999fd9d3568b19f010569e7e3b20bc3",
+    "binding": "2432d391c5d63bafb4206ce95135d6fe9deb4489b78d7ac398ad63577b002e48",
+    "window": "be1e8f49b25647412d4971dae79ba99077563f5fd4b505a30f262a06f30454a7",
+    "runtime_probe": "936772b15bfe41a6c59782d80f9882514f442782f22351719f460848e48be86e",
+    "score_summary": "368caf1ccc36204a313b94532daf790fd2132203a6240d630c5f85b66e3122f1",
+    "snapshots": "44f3869c15b5474f460de6ed98f94d5328a3ab7e4f2ad040bd4c5004d72fa859",
+    "archive_manifest": "38ad38f9cf692f0fb43077fb5a1f882c3baf13fcd5f20f9abb7c742ea18b70d0"
+  },
+  "passing_cases": {
+    "old": 2,
+    "new": 2,
+    "new_reference_against_old": 5
+  },
+  "case_count": 6,
+  "tensor_rows": 3080,
+  "changed_metrics_rows": 294,
+  "shared_failures": 583,
+  "resolved_failures": 0,
+  "added_failures": 0,
+  "mobile_b8_third_step_relative_loss": {
+    "old": 0.03131880831044053,
+    "new": 0.03131880831044053
+  },
+  "cases": [
+    {
+      "case": "resnet18-b1-s64",
+      "steps": 1,
+      "rows": 124,
+      "first_step_rows": 124,
+      "changed_metrics_rows": 0,
+      "old": {
+        "passed": true,
+        "rows": 124,
+        "first_step_tensor_failures": {},
+        "failed_gradients_with_max_abs_le_1e-5": 0,
+        "loss_relative_fail_steps": [],
+        "multi_step_trend_matches": null,
+        "later_rows_outside_first_step_limits_diagnostic_only": {}
+      },
+      "new": {
+        "passed": true,
+        "rows": 124,
+        "first_step_tensor_failures": {},
+        "failed_gradients_with_max_abs_le_1e-5": 0,
+        "loss_relative_fail_steps": [],
+        "multi_step_trend_matches": null,
+        "later_rows_outside_first_step_limits_diagnostic_only": {}
+      },
+      "new_reference_against_old": {
+        "passed": true,
+        "rows": 124,
+        "first_step_tensor_failures": {},
+        "failed_gradients_with_max_abs_le_1e-5": 0,
+        "loss_relative_fail_steps": [],
+        "multi_step_trend_matches": null,
+        "later_rows_outside_first_step_limits_diagnostic_only": {}
+      },
+      "shared_failures": 0,
+      "resolved_failures": [],
+      "added_failures": [],
+      "reference_failure_labels": [],
+      "reference_failures_also_in_product": 0,
+      "product_loss": [
+        4.003692626953125
+      ],
+      "old_reference_loss": [
+        4.003692150115967
+      ],
+      "new_reference_loss": [
+        4.003692150115967
+      ],
+      "old_relative_loss": [
+        1.1909935637513846e-07
+      ],
+      "new_relative_loss": [
+        1.1909935637513846e-07
+      ],
+      "report_sha256": {
+        "old": "00f22c39a7ef11700ebc884ba4c2eee92151cf15641985ffbb4cd35918829269",
+        "new": "00f22c39a7ef11700ebc884ba4c2eee92151cf15641985ffbb4cd35918829269",
+        "new_reference_against_old": "5af6e9693e32cc0abada8cb36a412a6f5990bb9fe1ee9b5489eb18b4b3bd45f2"
+      }
+    },
+    {
+      "case": "resnet18-b8-s32",
+      "steps": 3,
+      "rows": 558,
+      "first_step_rows": 186,
+      "changed_metrics_rows": 0,
+      "old": {
+        "passed": false,
+        "rows": 558,
+        "first_step_tensor_failures": {
+          "gradient": 56,
+          "updated_parameter": 47
+        },
+        "failed_gradients_with_max_abs_le_1e-5": 0,
+        "loss_relative_fail_steps": [],
+        "multi_step_trend_matches": true,
+        "later_rows_outside_first_step_limits_diagnostic_only": {
+          "gradient": 123,
+          "logits": 2,
+          "loss": 2,
+          "updated_parameter": 123,
+          "bn_statistics": 78
+        }
+      },
+      "new": {
+        "passed": false,
+        "rows": 558,
+        "first_step_tensor_failures": {
+          "gradient": 56,
+          "updated_parameter": 47
+        },
+        "failed_gradients_with_max_abs_le_1e-5": 0,
+        "loss_relative_fail_steps": [],
+        "multi_step_trend_matches": true,
+        "later_rows_outside_first_step_limits_diagnostic_only": {
+          "gradient": 123,
+          "logits": 2,
+          "loss": 2,
+          "updated_parameter": 123,
+          "bn_statistics": 78
+        }
+      },
+      "new_reference_against_old": {
+        "passed": true,
+        "rows": 558,
+        "first_step_tensor_failures": {},
+        "failed_gradients_with_max_abs_le_1e-5": 0,
+        "loss_relative_fail_steps": [],
+        "multi_step_trend_matches": true,
+        "later_rows_outside_first_step_limits_diagnostic_only": {}
+      },
+      "shared_failures": 103,
+      "resolved_failures": [],
+      "added_failures": [],
+      "reference_failure_labels": [],
+      "reference_failures_also_in_product": 0,
+      "product_loss": [
+        2.4579877853393555,
+        5.574178695678711,
+        15.416520118713379
+      ],
+      "old_reference_loss": [
+        2.4579885005950928,
+        5.574699878692627,
+        15.485892295837402
+      ],
+      "new_reference_loss": [
+        2.4579885005950928,
+        5.574699878692627,
+        15.485892295837402
+      ],
+      "old_relative_loss": [
+        2.9099230412641435e-07,
+        9.349077533446508e-05,
+        0.004479701640612996
+      ],
+      "new_relative_loss": [
+        2.9099230412641435e-07,
+        9.349077533446508e-05,
+        0.004479701640612996
+      ],
+      "report_sha256": {
+        "old": "fd8219846e659ba59e684ae32eb34fe67243f6a7659472f866f4c2add9e919b6",
+        "new": "fd8219846e659ba59e684ae32eb34fe67243f6a7659472f866f4c2add9e919b6",
+        "new_reference_against_old": "410bc50ac731fb062c02fd6d354299889ad2000f2bad89fb8441d248aabbfb96"
+      }
+    },
+    {
+      "case": "resnet18-b128-s32",
+      "steps": 1,
+      "rows": 186,
+      "first_step_rows": 186,
+      "changed_metrics_rows": 0,
+      "old": {
+        "passed": false,
+        "rows": 186,
+        "first_step_tensor_failures": {
+          "gradient": 58,
+          "updated_parameter": 13
+        },
+        "failed_gradients_with_max_abs_le_1e-5": 4,
+        "loss_relative_fail_steps": [],
+        "multi_step_trend_matches": null,
+        "later_rows_outside_first_step_limits_diagnostic_only": {}
+      },
+      "new": {
+        "passed": false,
+        "rows": 186,
+        "first_step_tensor_failures": {
+          "gradient": 58,
+          "updated_parameter": 13
+        },
+        "failed_gradients_with_max_abs_le_1e-5": 4,
+        "loss_relative_fail_steps": [],
+        "multi_step_trend_matches": null,
+        "later_rows_outside_first_step_limits_diagnostic_only": {}
+      },
+      "new_reference_against_old": {
+        "passed": true,
+        "rows": 186,
+        "first_step_tensor_failures": {},
+        "failed_gradients_with_max_abs_le_1e-5": 0,
+        "loss_relative_fail_steps": [],
+        "multi_step_trend_matches": null,
+        "later_rows_outside_first_step_limits_diagnostic_only": {}
+      },
+      "shared_failures": 71,
+      "resolved_failures": [],
+      "added_failures": [],
+      "reference_failure_labels": [],
+      "reference_failures_also_in_product": 0,
+      "product_loss": [
+        2.3433568477630615
+      ],
+      "old_reference_loss": [
+        2.3433566093444824
+      ],
+      "new_reference_loss": [
+        2.3433566093444824
+      ],
+      "old_relative_loss": [
+        1.0174233753016134e-07
+      ],
+      "new_relative_loss": [
+        1.0174233753016134e-07
+      ],
+      "report_sha256": {
+        "old": "425d5fbc82dd99b24dab3f48d020b8f9656905ec0a6920c98f8911a6e550b905",
+        "new": "425d5fbc82dd99b24dab3f48d020b8f9656905ec0a6920c98f8911a6e550b905",
+        "new_reference_against_old": "f48c97da5372a6656210d59c2823d3062ae9227ad0e2d166d685f59108a897ca"
+      }
+    },
+    {
+      "case": "mobilenet_v2-b1-s64",
+      "steps": 1,
+      "rows": 316,
+      "first_step_rows": 316,
+      "changed_metrics_rows": 1,
+      "old": {
+        "passed": true,
+        "rows": 316,
+        "first_step_tensor_failures": {},
+        "failed_gradients_with_max_abs_le_1e-5": 0,
+        "loss_relative_fail_steps": [],
+        "multi_step_trend_matches": null,
+        "later_rows_outside_first_step_limits_diagnostic_only": {}
+      },
+      "new": {
+        "passed": true,
+        "rows": 316,
+        "first_step_tensor_failures": {},
+        "failed_gradients_with_max_abs_le_1e-5": 0,
+        "loss_relative_fail_steps": [],
+        "multi_step_trend_matches": null,
+        "later_rows_outside_first_step_limits_diagnostic_only": {}
+      },
+      "new_reference_against_old": {
+        "passed": true,
+        "rows": 316,
+        "first_step_tensor_failures": {},
+        "failed_gradients_with_max_abs_le_1e-5": 0,
+        "loss_relative_fail_steps": [],
+        "multi_step_trend_matches": null,
+        "later_rows_outside_first_step_limits_diagnostic_only": {}
+      },
+      "shared_failures": 0,
+      "resolved_failures": [],
+      "added_failures": [],
+      "reference_failure_labels": [],
+      "reference_failures_also_in_product": 0,
+      "product_loss": [
+        2.29620361328125
+      ],
+      "old_reference_loss": [
+        2.29620361328125
+      ],
+      "new_reference_loss": [
+        2.29620361328125
+      ],
+      "old_relative_loss": [
+        0.0
+      ],
+      "new_relative_loss": [
+        0.0
+      ],
+      "report_sha256": {
+        "old": "d01fc68b40f52eaf7b8a62aa0cb46f34eca702cd96b83dacdcdc25db75543998",
+        "new": "662245c3f021130f3b859d0839513c95fd2743c188144812f3c93ec97fdd13d3",
+        "new_reference_against_old": "4b9c9c36109812560c0ed138b01625a1015b208ab1bfcae722e298e01687b7c4"
+      }
+    },
+    {
+      "case": "mobilenet_v2-b8-s32",
+      "steps": 3,
+      "rows": 1422,
+      "first_step_rows": 474,
+      "changed_metrics_rows": 0,
+      "old": {
+        "passed": false,
+        "rows": 1422,
+        "first_step_tensor_failures": {
+          "gradient": 123,
+          "updated_parameter": 71
+        },
+        "failed_gradients_with_max_abs_le_1e-5": 29,
+        "loss_relative_fail_steps": [
+          3
+        ],
+        "multi_step_trend_matches": true,
+        "later_rows_outside_first_step_limits_diagnostic_only": {
+          "gradient": 316,
+          "logits": 2,
+          "loss": 2,
+          "updated_parameter": 282,
+          "bn_statistics": 163
+        }
+      },
+      "new": {
+        "passed": false,
+        "rows": 1422,
+        "first_step_tensor_failures": {
+          "gradient": 123,
+          "updated_parameter": 71
+        },
+        "failed_gradients_with_max_abs_le_1e-5": 29,
+        "loss_relative_fail_steps": [
+          3
+        ],
+        "multi_step_trend_matches": true,
+        "later_rows_outside_first_step_limits_diagnostic_only": {
+          "gradient": 316,
+          "logits": 2,
+          "loss": 2,
+          "updated_parameter": 282,
+          "bn_statistics": 163
+        }
+      },
+      "new_reference_against_old": {
+        "passed": true,
+        "rows": 1422,
+        "first_step_tensor_failures": {},
+        "failed_gradients_with_max_abs_le_1e-5": 0,
+        "loss_relative_fail_steps": [],
+        "multi_step_trend_matches": true,
+        "later_rows_outside_first_step_limits_diagnostic_only": {}
+      },
+      "shared_failures": 195,
+      "resolved_failures": [],
+      "added_failures": [],
+      "reference_failure_labels": [],
+      "reference_failures_also_in_product": 0,
+      "product_loss": [
+        2.359849691390991,
+        3.505621910095215,
+        7.588302135467529
+      ],
+      "old_reference_loss": [
+        2.3598499298095703,
+        3.517881155014038,
+        7.833642482757568
+      ],
+      "new_reference_loss": [
+        2.3598499298095703,
+        3.517881155014038,
+        7.833642482757568
+      ],
+      "old_relative_loss": [
+        1.0103124613551202e-07,
+        0.0034848377129928472,
+        0.03131880831044053
+      ],
+      "new_relative_loss": [
+        1.0103124613551202e-07,
+        0.0034848377129928472,
+        0.03131880831044053
+      ],
+      "report_sha256": {
+        "old": "62e7a20d7c71f19071eea3bf3e1abdcce4c3dc3d87de619c967d44649f859c2c",
+        "new": "62e7a20d7c71f19071eea3bf3e1abdcce4c3dc3d87de619c967d44649f859c2c",
+        "new_reference_against_old": "ba494f03561c735f6eb92df92d8fc1ad5cf9128861e72f5dec78f380f4dd883c"
+      }
+    },
+    {
+      "case": "mobilenet_v2-b128-s32",
+      "steps": 1,
+      "rows": 474,
+      "first_step_rows": 474,
+      "changed_metrics_rows": 293,
+      "old": {
+        "passed": false,
+        "rows": 474,
+        "first_step_tensor_failures": {
+          "gradient": 155,
+          "updated_parameter": 59
+        },
+        "failed_gradients_with_max_abs_le_1e-5": 42,
+        "loss_relative_fail_steps": [],
+        "multi_step_trend_matches": null,
+        "later_rows_outside_first_step_limits_diagnostic_only": {}
+      },
+      "new": {
+        "passed": false,
+        "rows": 474,
+        "first_step_tensor_failures": {
+          "gradient": 155,
+          "updated_parameter": 59
+        },
+        "failed_gradients_with_max_abs_le_1e-5": 42,
+        "loss_relative_fail_steps": [],
+        "multi_step_trend_matches": null,
+        "later_rows_outside_first_step_limits_diagnostic_only": {}
+      },
+      "new_reference_against_old": {
+        "passed": false,
+        "rows": 474,
+        "first_step_tensor_failures": {
+          "gradient": 18
+        },
+        "failed_gradients_with_max_abs_le_1e-5": 18,
+        "loss_relative_fail_steps": [],
+        "multi_step_trend_matches": null,
+        "later_rows_outside_first_step_limits_diagnostic_only": {}
+      },
+      "shared_failures": 214,
+      "resolved_failures": [],
+      "added_failures": [],
+      "reference_failure_labels": [
+        "step 1 grad.features.0.1.weight",
+        "step 1 grad.features.1.conv.2.bias",
+        "step 1 grad.features.10.conv.3.bias",
+        "step 1 grad.features.11.conv.3.bias",
+        "step 1 grad.features.12.conv.3.bias",
+        "step 1 grad.features.13.conv.3.bias",
+        "step 1 grad.features.14.conv.3.bias",
+        "step 1 grad.features.15.conv.3.bias",
+        "step 1 grad.features.16.conv.3.bias",
+        "step 1 grad.features.17.conv.3.bias",
+        "step 1 grad.features.2.conv.3.bias",
+        "step 1 grad.features.3.conv.3.bias",
+        "step 1 grad.features.4.conv.3.bias",
+        "step 1 grad.features.5.conv.3.bias",
+        "step 1 grad.features.6.conv.3.bias",
+        "step 1 grad.features.7.conv.3.bias",
+        "step 1 grad.features.8.conv.3.bias",
+        "step 1 grad.features.9.conv.3.bias"
+      ],
+      "reference_failures_also_in_product": 18,
+      "product_loss": [
+        2.3203301429748535
+      ],
+      "old_reference_loss": [
+        2.3203306198120117
+      ],
+      "new_reference_loss": [
+        2.3203306198120117
+      ],
+      "old_relative_loss": [
+        2.0550397177517391e-07
+      ],
+      "new_relative_loss": [
+        2.0550397177517391e-07
+      ],
+      "report_sha256": {
+        "old": "0dd7321c22ea62cbc5ddb4cd3c4a2f920ac8ac3a2de1f3f3d2a15a8fc74558ba",
+        "new": "3366df24287c2d20070a8f1e916be7a13607bebabf5d4d0f5b0d6465957916fc",
+        "new_reference_against_old": "10d2bd9b32c81f36d9fa948b291ce8ea2a6064e9537d8e7077cb05a81febfce5"
+      }
+    }
+  ]
+}

@@ -72,6 +72,10 @@ class Module : public std::enable_shared_from_this<Module> {
 
   const std::string &type() const;
 
+  Module &train(bool mode = true);
+  Module &eval();
+  bool training() const;
+
   virtual std::vector<std::shared_ptr<Tensor>> Parameters() const;
 
   // InfiniTrain's NamedParameters returns results ordered by full parameter
@@ -158,6 +162,8 @@ class Module : public std::enable_shared_from_this<Module> {
   std::vector<ModulePostHook> backward_post_hooks_;
 
  private:
+  bool training_ = true;
+
   friend std::vector<std::shared_ptr<Module>> parallel::function::Replicate(
       const std::shared_ptr<Module> &network,
       const std::vector<Device> &devices);
