@@ -815,7 +815,17 @@ std::shared_ptr<Tensor> Conv2dForward(const std::shared_ptr<Tensor> &input,
   const int64_t HW_out = H_out * W_out;
 
 #ifdef USE_CUDNN
-  {
+  // 1x1 pointwise convolutions are plain GEMMs; the batched cuBLAS path below
+  // is faster than cuDNN's generic convolution engines for these shapes.
+  // Set INFINITRAIN_CONV_CUSTOM_POINTWISE=0 to force the cuDNN path.
+  const bool env_custom_pointwise = [] {
+    const char *e = std::getenv("INFINITRAIN_CONV_CUSTOM_POINTWISE");
+    return e == nullptr || std::string(e) != "0";
+  }();
+  const bool skip_cudnn_pointwise = env_custom_pointwise && kH == 1 &&
+                                    kW == 1 && stride_h == 1 && stride_w == 1 &&
+                                    pad_h == 0 && pad_w == 0 && groups == 1;
+  if (!skip_cudnn_pointwise) {
     cudnnHandle_t handle = GetCudnnHandle(device, stream);
     const auto &plan = GetOrCreateCudnnPlan(
         handle, device, dtype, static_cast<int>(N), static_cast<int>(C_in),
@@ -1053,7 +1063,17 @@ std::shared_ptr<Tensor> Conv2dBackwardInput(
   const int threads = 256;
 
 #ifdef USE_CUDNN
-  {
+  // 1x1 pointwise convolutions are plain GEMMs; the batched cuBLAS path below
+  // is faster than cuDNN's generic convolution engines for these shapes.
+  // Set INFINITRAIN_CONV_CUSTOM_POINTWISE=0 to force the cuDNN path.
+  const bool env_custom_pointwise = [] {
+    const char *e = std::getenv("INFINITRAIN_CONV_CUSTOM_POINTWISE");
+    return e == nullptr || std::string(e) != "0";
+  }();
+  const bool skip_cudnn_pointwise = env_custom_pointwise && kH == 1 &&
+                                    kW == 1 && stride_h == 1 && stride_w == 1 &&
+                                    pad_h == 0 && pad_w == 0 && groups == 1;
+  if (!skip_cudnn_pointwise) {
     cudnnHandle_t handle = GetCudnnHandle(device, stream);
     const auto &plan = GetOrCreateCudnnPlan(
         handle, device, dtype, static_cast<int>(N), static_cast<int>(C_in),
@@ -1245,7 +1265,17 @@ std::shared_ptr<Tensor> Conv2dBackwardWeight(
   const int threads = 256;
 
 #ifdef USE_CUDNN
-  {
+  // 1x1 pointwise convolutions are plain GEMMs; the batched cuBLAS path below
+  // is faster than cuDNN's generic convolution engines for these shapes.
+  // Set INFINITRAIN_CONV_CUSTOM_POINTWISE=0 to force the cuDNN path.
+  const bool env_custom_pointwise = [] {
+    const char *e = std::getenv("INFINITRAIN_CONV_CUSTOM_POINTWISE");
+    return e == nullptr || std::string(e) != "0";
+  }();
+  const bool skip_cudnn_pointwise = env_custom_pointwise && kH == 1 &&
+                                    kW == 1 && stride_h == 1 && stride_w == 1 &&
+                                    pad_h == 0 && pad_w == 0 && groups == 1;
+  if (!skip_cudnn_pointwise) {
     cudnnHandle_t handle = GetCudnnHandle(device, stream);
     const auto &plan = GetOrCreateCudnnPlan(
         handle, device, dtype, static_cast<int>(N), static_cast<int>(C_in),
