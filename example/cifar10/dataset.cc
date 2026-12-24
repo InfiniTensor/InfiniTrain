@@ -160,7 +160,12 @@ CIFAR10Dataset::GetBatch(const std::vector<size_t> &indices, bool apply_augment,
     }
   }
 
-#pragma omp parallel for
+  // Cap the worker count: per-batch augmentation is tiny, and on hosts where
+  // the process sees far more cores than it is actually scheduled on (e.g.
+  // containers with a cgroup CPU quota) the default OpenMP thread count
+  // oversubscribes badly and slows the loop down by an order of magnitude.
+  constexpr int kMaxAugmentThreads = 8;
+#pragma omp parallel for num_threads(kMaxAugmentThreads)
   for (int64_t i = 0; i < bs; ++i) {
     const size_t sample_idx = indices[static_cast<size_t>(i)];
     CHECK_LT(sample_idx, raw_labels_.size());

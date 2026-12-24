@@ -1,6 +1,8 @@
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -159,14 +161,21 @@ struct CudnnConvPlan {
   cudnnTensorDescriptor_t y_desc = nullptr;
   cudnnFilterDescriptor_t w_desc = nullptr;
   cudnnConvolutionDescriptor_t conv_desc = nullptr;
-  cudnnConvolutionFwdAlgo_t fwd_algo = CUDNN_CONVOLUTION_FWD_ALGO_IMPLICIT_GEMM;
-  size_t fwd_ws = 0;
-  cudnnConvolutionBwdDataAlgo_t bwd_data_algo =
+  mutable cudnnConvolutionFwdAlgo_t fwd_algo =
+      CUDNN_CONVOLUTION_FWD_ALGO_IMPLICIT_GEMM;
+  mutable size_t fwd_ws = 0;
+  mutable cudnnConvolutionBwdDataAlgo_t bwd_data_algo =
       CUDNN_CONVOLUTION_BWD_DATA_ALGO_0;
-  size_t bwd_data_ws = 0;
-  cudnnConvolutionBwdFilterAlgo_t bwd_filt_algo =
+  mutable size_t bwd_data_ws = 0;
+  mutable cudnnConvolutionBwdFilterAlgo_t bwd_filt_algo =
       CUDNN_CONVOLUTION_BWD_FILTER_ALGO_0;
-  size_t bwd_filt_ws = 0;
+  mutable size_t bwd_filt_ws = 0;
+  // Optional timing-based algorithm search (like
+  // torch.backends.cudnn.benchmark).
+  bool use_benchmark = false;
+  mutable bool fwd_refined = false;
+  mutable bool bwd_data_refined = false;
+  mutable bool bwd_filt_refined = false;
 
   ~CudnnConvPlan() {
     if (x_desc) cudnnDestroyTensorDescriptor(x_desc);
@@ -220,10 +229,19 @@ const CudnnConvPlan &GetOrCreateCudnnPlan(cudnnHandle_t handle,
                                               1, 1, CUDNN_CROSS_CORRELATION,
                                               CUDNN_DATA_FLOAT));
   CUDNN_CHECK(cudnnSetConvolutionGroupCount(plan->conv_desc, groups));
-  // Strict FP32 FMA (no TF32 truncation) for exact numerical alignment.
+  // Strict FP32 FMA (no TF32 truncation) is the default: it keeps results
+  // bit-comparable with the CPU reference. Set INFINITRAIN_CONV_TF32=1 to opt
+  // into TF32 tensor cores for throughput measurements (numerics will differ
+  // at the 1e-3 relative level).
+  static const bool kAllowTf32 = [] {
+    const char *e = std::getenv("INFINITRAIN_CONV_TF32");
+    return e != nullptr && std::string(e) == "1";
+  }();
+  const bool use_tf32 = (dtype == DataType::kFLOAT32) && kAllowTf32;
   CUDNN_CHECK(cudnnSetConvolutionMathType(
-      plan->conv_desc,
-      dtype == DataType::kFLOAT32 ? CUDNN_FMA_MATH : CUDNN_TENSOR_OP_MATH));
+      plan->conv_desc, (dtype == DataType::kFLOAT32 && !use_tf32)
+                           ? CUDNN_FMA_MATH
+                           : CUDNN_TENSOR_OP_MATH));
 
   constexpr size_t kMaxCudnnWs = 128ULL * 1024 * 1024;
   {
@@ -283,8 +301,156 @@ const CudnnConvPlan &GetOrCreateCudnnPlan(cudnnHandle_t handle,
   }
 
   auto &ref = *plan;
+  {
+    const char *bench = std::getenv("INFINITRAIN_CUDNN_BENCHMARK");
+    // Only FP32: the timing search returns algorithms that cuDNN rejects at
+    // execution time for the bf16 autocast path.
+    plan->use_benchmark = (bench == nullptr || std::string(bench) != "0") &&
+                          dtype == DataType::kFLOAT32;
+  }
   plan_cache.emplace(key, std::move(plan));
   return ref;
+}
+
+// Timing-based algorithm selection (opt-in via INFINITRAIN_CUDNN_BENCHMARK=1).
+// The heuristic v7 list is only an estimate; for small CIFAR conv shapes the
+// fastest algorithm is often not the heuristic's first choice.  Mirrors
+// torch.backends.cudnn.benchmark=True: search once per (shape, direction) and
+// cache the winner in the plan.
+constexpr size_t kMaxCudnnBenchWs = 128ULL * 1024 * 1024;
+
+bool PreferDeterministicAlgos() {
+  static const bool prefer = [] {
+    const char *e = std::getenv("INFINITRAIN_CUDNN_BENCHMARK");
+    return e == nullptr || std::string(e) != "fast";
+  }();
+  return prefer;
+}
+
+void RefineCudnnFwdAlgo(const CudnnConvPlan &plan, cudnnHandle_t handle,
+                        const Device &device, const void *x_ptr,
+                        const void *w_ptr, void *y_ptr) {
+  if (!plan.use_benchmark || plan.fwd_refined) {
+    return;
+  }
+  plan.fwd_refined = true;
+  void *ws = GetReusableWorkspace(device, 2, kMaxCudnnBenchWs);
+  cudnnConvolutionFwdAlgoPerf_t perfs[16];
+  int returned = 0;
+  if (cudnnFindConvolutionForwardAlgorithmEx(
+          handle, plan.x_desc, x_ptr, plan.w_desc, w_ptr, plan.conv_desc,
+          plan.y_desc, y_ptr, 16, &returned, perfs, ws,
+          kMaxCudnnBenchWs) != CUDNN_STATUS_SUCCESS) {
+    return;
+  }
+  int pick = -1;
+  if (PreferDeterministicAlgos()) {
+    for (int i = 0; i < returned; ++i) {
+      if (perfs[i].status == CUDNN_STATUS_SUCCESS &&
+          perfs[i].memory <= kMaxCudnnBenchWs &&
+          perfs[i].determinism == CUDNN_DETERMINISTIC) {
+        pick = i;
+        break;
+      }
+    }
+  }
+  if (pick < 0) {
+    for (int i = 0; i < returned; ++i) {
+      if (perfs[i].status == CUDNN_STATUS_SUCCESS &&
+          perfs[i].memory <= kMaxCudnnBenchWs) {
+        pick = i;
+        break;
+      }
+    }
+  }
+  if (pick >= 0) {
+    plan.fwd_algo = perfs[pick].algo;
+    plan.fwd_ws = perfs[pick].memory;
+  }
+}
+
+void RefineCudnnBwdDataAlgo(const CudnnConvPlan &plan, cudnnHandle_t handle,
+                            const Device &device, const void *w_ptr,
+                            const void *dy_ptr, void *dx_ptr) {
+  if (!plan.use_benchmark || plan.bwd_data_refined) {
+    return;
+  }
+  plan.bwd_data_refined = true;
+  void *ws = GetReusableWorkspace(device, 3, kMaxCudnnBenchWs);
+  cudnnConvolutionBwdDataAlgoPerf_t perfs[16];
+  int returned = 0;
+  if (cudnnFindConvolutionBackwardDataAlgorithmEx(
+          handle, plan.w_desc, w_ptr, plan.y_desc, dy_ptr, plan.conv_desc,
+          plan.x_desc, dx_ptr, 16, &returned, perfs, ws,
+          kMaxCudnnBenchWs) != CUDNN_STATUS_SUCCESS) {
+    return;
+  }
+  int pick = -1;
+  if (PreferDeterministicAlgos()) {
+    for (int i = 0; i < returned; ++i) {
+      if (perfs[i].status == CUDNN_STATUS_SUCCESS &&
+          perfs[i].memory <= kMaxCudnnBenchWs &&
+          perfs[i].determinism == CUDNN_DETERMINISTIC) {
+        pick = i;
+        break;
+      }
+    }
+  }
+  if (pick < 0) {
+    for (int i = 0; i < returned; ++i) {
+      if (perfs[i].status == CUDNN_STATUS_SUCCESS &&
+          perfs[i].memory <= kMaxCudnnBenchWs) {
+        pick = i;
+        break;
+      }
+    }
+  }
+  if (pick >= 0) {
+    plan.bwd_data_algo = perfs[pick].algo;
+    plan.bwd_data_ws = perfs[pick].memory;
+  }
+}
+
+void RefineCudnnBwdFiltAlgo(const CudnnConvPlan &plan, cudnnHandle_t handle,
+                            const Device &device, const void *x_ptr,
+                            const void *dy_ptr, void *dw_ptr) {
+  if (!plan.use_benchmark || plan.bwd_filt_refined) {
+    return;
+  }
+  plan.bwd_filt_refined = true;
+  void *ws = GetReusableWorkspace(device, 4, kMaxCudnnBenchWs);
+  cudnnConvolutionBwdFilterAlgoPerf_t perfs[16];
+  int returned = 0;
+  if (cudnnFindConvolutionBackwardFilterAlgorithmEx(
+          handle, plan.x_desc, x_ptr, plan.y_desc, dy_ptr, plan.conv_desc,
+          plan.w_desc, dw_ptr, 16, &returned, perfs, ws,
+          kMaxCudnnBenchWs) != CUDNN_STATUS_SUCCESS) {
+    return;
+  }
+  int pick = -1;
+  if (PreferDeterministicAlgos()) {
+    for (int i = 0; i < returned; ++i) {
+      if (perfs[i].status == CUDNN_STATUS_SUCCESS &&
+          perfs[i].memory <= kMaxCudnnBenchWs &&
+          perfs[i].determinism == CUDNN_DETERMINISTIC) {
+        pick = i;
+        break;
+      }
+    }
+  }
+  if (pick < 0) {
+    for (int i = 0; i < returned; ++i) {
+      if (perfs[i].status == CUDNN_STATUS_SUCCESS &&
+          perfs[i].memory <= kMaxCudnnBenchWs) {
+        pick = i;
+        break;
+      }
+    }
+  }
+  if (pick >= 0) {
+    plan.bwd_filt_algo = perfs[pick].algo;
+    plan.bwd_filt_ws = perfs[pick].memory;
+  }
 }
 
 #endif  // USE_CUDNN
@@ -658,6 +824,8 @@ std::shared_ptr<Tensor> Conv2dForward(const std::shared_ptr<Tensor> &input,
         static_cast<int>(kW), static_cast<int>(stride_h),
         static_cast<int>(stride_w), static_cast<int>(pad_h),
         static_cast<int>(pad_w), static_cast<int>(groups));
+    RefineCudnnFwdAlgo(plan, handle, device, input->DataPtr(),
+                       weight->DataPtr(), output->DataPtr());
     void *ws = plan.fwd_ws > 0 ? GetReusableWorkspace(device, 2, plan.fwd_ws)
                                : nullptr;
     const float alpha = 1.0f;
@@ -894,6 +1062,8 @@ std::shared_ptr<Tensor> Conv2dBackwardInput(
         static_cast<int>(kW), static_cast<int>(stride_h),
         static_cast<int>(stride_w), static_cast<int>(pad_h),
         static_cast<int>(pad_w), static_cast<int>(groups));
+    RefineCudnnBwdDataAlgo(plan, handle, device, weight->DataPtr(),
+                           grad_output->DataPtr(), grad_input->DataPtr());
     void *ws = plan.bwd_data_ws > 0
                    ? GetReusableWorkspace(device, 3, plan.bwd_data_ws)
                    : nullptr;
@@ -1084,6 +1254,8 @@ std::shared_ptr<Tensor> Conv2dBackwardWeight(
         static_cast<int>(kW), static_cast<int>(stride_h),
         static_cast<int>(stride_w), static_cast<int>(pad_h),
         static_cast<int>(pad_w), static_cast<int>(groups));
+    RefineCudnnBwdFiltAlgo(plan, handle, device, input->DataPtr(),
+                           grad_output->DataPtr(), grad_weight->DataPtr());
     void *ws = plan.bwd_filt_ws > 0
                    ? GetReusableWorkspace(device, 4, plan.bwd_filt_ws)
                    : nullptr;
