@@ -614,7 +614,8 @@ std::vector<std::shared_ptr<Tensor>> ColumnParallelLinear::Forward(
   CHECK_EQ(input_tensors.size(), 1)
       << "ColumnParallelLinear takes exactly one input";
 
-  auto input = (input_is_parallel_ || sequence_parallel_)
+  const int tp_size = global::GetTensorParallelSize();
+  auto input = (input_is_parallel_ || sequence_parallel_ || tp_size == 1)
                    ? input_tensors[0]
                    : CopyToTPRegionFunc(input_tensors[0])[0];
 
@@ -626,7 +627,7 @@ std::vector<std::shared_ptr<Tensor>> ColumnParallelLinear::Forward(
     linear_inputs.push_back(bias);
   }
   std::shared_ptr<Tensor> sharded_output;
-  if (sequence_parallel_ && global::GetTensorParallelSize() > 1) {
+  if (sequence_parallel_ && tp_size > 1) {
     const auto *tp_group = GetTPGroup(input->GetDevice());
     sharded_output =
         std::make_shared<LinearWithGradAccumulationAndAsyncCommunication>(
@@ -639,8 +640,9 @@ std::vector<std::shared_ptr<Tensor>> ColumnParallelLinear::Forward(
   }
 
   std::shared_ptr<Tensor> output =
-      gather_output_ ? GatherFromTPRegionFunc(sharded_output)[0]
-                     : sharded_output;
+      (gather_output_ && tp_size > 1)
+          ? GatherFromTPRegionFunc(sharded_output)[0]
+          : sharded_output;
 
   return skip_bias_add_
              ? std::vector<std::shared_ptr<Tensor>>{output,
@@ -755,26 +757,32 @@ std::vector<std::shared_ptr<Tensor>> RowParallelLinear::Forward(
   CHECK_EQ(input_tensors.size(), 1)
       << "RowParallelLinear takes exactly one input";
 
-  auto input = input_is_parallel_ ? input_tensors[0]
-                                  : ScatterToTPRegionFunc(input_tensors[0])[0];
+  const int tp_size = global::GetTensorParallelSize();
+  auto input = (input_is_parallel_ || tp_size == 1)
+                   ? input_tensors[0]
+                   : ScatterToTPRegionFunc(input_tensors[0])[0];
+  const bool fuse_bias = bias_ && !skip_bias_add_ && tp_size == 1;
   std::shared_ptr<Tensor> output;
-  if (sequence_parallel_ && reduce_output_ &&
-      global::GetTensorParallelSize() > 1) {
+  if (sequence_parallel_ && reduce_output_ && tp_size > 1) {
     output = std::make_shared<LinearWithGradAccumulationAndAsyncCommunication>(
                  /*bias=*/false, /*column_parallel=*/false,
                  /*disable_pipeline=*/false, GetTPGroup(input->GetDevice()))
                  ->Apply({input, parameters_.at(kParamWeightName)})[0];
   } else {
-    auto sharded_output = std::make_shared<autograd::Linear>()->Apply(
-        std::vector<std::shared_ptr<Tensor>>{
-            input, parameters_.at(kParamWeightName)})[0];
+    std::vector<std::shared_ptr<Tensor>> linear_inputs{
+        input, parameters_.at(kParamWeightName)};
+    if (fuse_bias) {
+      linear_inputs.push_back(parameters_.at(kParamBiasName));
+    }
+    auto sharded_output =
+        std::make_shared<autograd::Linear>()->Apply(linear_inputs)[0];
     // A reducing SP layer only reaches this branch when TP=1.
-    output = reduce_output_ && global::GetTensorParallelSize() > 1
+    output = reduce_output_ && tp_size > 1
                  ? ReduceFromTPRegionFunc(sharded_output)[0]
                  : sharded_output;
   }
 
-  if (bias_ && !skip_bias_add_) {
+  if (bias_ && !skip_bias_add_ && !fuse_bias) {
     output = output->Add(parameters_[kParamBiasName]);
   }
 
@@ -893,9 +901,11 @@ std::vector<std::shared_ptr<Tensor>> VocabParallelEmbedding::Forward(
         std::make_shared<Tensor>(input_mask->To(local_output->Dtype())), 0.0f);
   }
 
-  auto output = reduce_scatter_embeddings_
-                    ? ReduceScatterToSPRegionFunc(local_output)[0]
-                    : ReduceFromTPRegionFunc(local_output)[0];
+  auto output = (tp_size == 1)
+                    ? local_output
+                    : (reduce_scatter_embeddings_
+                           ? ReduceScatterToSPRegionFunc(local_output)[0]
+                           : ReduceFromTPRegionFunc(local_output)[0]);
 
   return {output};
 }

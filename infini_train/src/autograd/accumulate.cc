@@ -11,6 +11,7 @@
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/stride_feedback.h"
 #include "infini_train/include/tensor.h"
 
 namespace infini_train::autograd {
@@ -44,9 +45,30 @@ std::vector<std::shared_ptr<Tensor>> AccumulateGrad::Backward(
                       "be used as-is.";
     }
 
+    grad_output = grad_output->EnsureContiguous(
+        "AccumulateGrad", FallbackReason::kUnadaptedOp,
+        "AccumulateGrad requires contiguous grad_output");
+
+    auto is_grad_shared = [&]() {
+      const long expected_refs =
+          (grad_output.get() == grad_outputs[0].get()) ? 2L : 1L;
+      return grad_output.use_count() > expected_refs ||
+             (grad_output->GetStorage() &&
+              grad_output->GetStorage().use_count() > 1L);
+    };
+    auto clone_grad_output = [&]() {
+      auto cloned = std::make_shared<Tensor>(
+          grad_output->Dims(), grad_output->Dtype(), grad_output->GetDevice());
+      cloned->CopyFrom(grad_output);
+      return cloned;
+    };
+
     const bool overwrite = tensor_->ConsumeGradOverwriteFlag();
     auto pre_hook = tensor_->pre_accumulate_grad_hook();
     if (pre_hook) {
+      if (is_grad_shared()) {
+        grad_output = clone_grad_output();
+      }
       if (pre_hook->TryBypassAccumulate(tensor_, grad_output, overwrite,
                                         learning_rate_)) {
         tensor_->ResetAccumulator();
@@ -64,14 +86,17 @@ std::vector<std::shared_ptr<Tensor>> AccumulateGrad::Backward(
         // NOTE(zbl): must copy, cannot change grad buffer address
         grad->CopyFrom(grad_output);
       } else {
+        CHECK(grad->IsContiguous())
+            << "AccumulateGrad: target grad tensor must be contiguous";
         auto kernel =
             Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
         kernel.Call<void>(grad_output, learning_rate_, grad);
       }
     } else {
-      // FIXME(zbl): check whether need to do copying instead of slicing
-      auto new_grad =
-          std::make_shared<Tensor>(*grad_output.get(), 0, grad_output->Dims());
+      auto new_grad = is_grad_shared()
+                          ? clone_grad_output()
+                          : std::make_shared<Tensor>(*grad_output.get(), 0,
+                                                     grad_output->Dims());
       tensor_->set_grad(new_grad);
     }
     auto post_hook = tensor_->post_accumulate_grad_hook();

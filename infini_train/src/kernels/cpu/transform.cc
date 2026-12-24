@@ -6,6 +6,7 @@
 #include <functional>
 #include <memory>
 #include <numeric>
+#include <ostream>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -15,6 +16,7 @@
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/stride_utils.h"
 #include "infini_train/include/tensor.h"
 
 namespace infini_train::kernels::cpu {
@@ -147,24 +149,112 @@ std::shared_ptr<Tensor> TransposeBackward(
   return TransposeForward(grad_output, dim1, dim0);
 }
 
+namespace {
+
+bool IsLeadMaskShape(const std::vector<int64_t> &in,
+                     const std::vector<int64_t> &mk) {
+  if (mk.empty() || in.empty() || mk.size() > in.size()) {
+    return false;
+  }
+  for (size_t d = 0; d < mk.size(); ++d) {
+    if (!(mk[d] == in[d] || mk[d] == 1)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool IsTailMaskShape(const std::vector<int64_t> &in,
+                     const std::vector<int64_t> &mk) {
+  if (mk.size() > in.size()) {
+    return false;
+  }
+  const size_t k = mk.size();
+  for (size_t i = 0; i < k; ++i) {
+    const int64_t in_dim = in[in.size() - k + i];
+    const int64_t mk_dim = mk[i];
+    if (!(mk_dim == in_dim || mk_dim == 1)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+std::vector<int64_t> ComputeMaskBroadcastStrides(
+    const std::vector<int64_t> &in_dims, const std::vector<int64_t> &mk_dims,
+    const std::vector<int64_t> &mk_strides) {
+  const bool tail = IsTailMaskShape(in_dims, mk_dims);
+  const bool lead = IsLeadMaskShape(in_dims, mk_dims);
+  CHECK(tail || lead)
+      << "Mask must align/broadcast to either leading or trailing axes.";
+  if (tail) {
+    return ComputeBroadcastStrides(mk_dims, mk_strides, in_dims);
+  }
+  std::vector<int64_t> bcast_strides(in_dims.size(), 0);
+  for (size_t d = 0; d < mk_dims.size(); ++d) {
+    bcast_strides[d] = (mk_dims[d] == 1 && in_dims[d] > 1) ? 0 : mk_strides[d];
+  }
+  return bcast_strides;
+}
+
+int64_t ComputeStridedOffset(int64_t flat_idx, const std::vector<int64_t> &dims,
+                             const std::vector<int64_t> &strides) {
+  int64_t offset = 0;
+  int64_t rem = flat_idx;
+  for (int i = static_cast<int>(dims.size()) - 1; i >= 0; --i) {
+    const int64_t coord = rem % dims[i];
+    rem /= dims[i];
+    offset += coord * strides[i];
+  }
+  return offset;
+}
+
+}  // namespace
+
 std::shared_ptr<Tensor> MaskForward(const std::shared_ptr<Tensor> &input,
                                     const std::shared_ptr<Tensor> &mask,
                                     float value) {
-  CHECK_EQ(input->NumElements() % mask->NumElements(), 0);
   CHECK_EQ(static_cast<int>(input->Dtype()), static_cast<int>(mask->Dtype()));
   auto output = std::make_shared<Tensor>(input->Dims(), input->Dtype(),
                                          input->GetDevice());
+  const int64_t numel = input->NumElements();
+  if (numel == 0) {
+    return output;
+  }
 
   const float *in_ptr = static_cast<const float *>(input->DataPtr());
+  const float *mask_ptr = static_cast<const float *>(mask->DataPtr());
+  float *out_ptr = static_cast<float *>(output->DataPtr());
 
-  for (int i = 0; i < input->NumElements(); ++i) {
-    // TODO(dcj): use bool mask when dtype is enabled.
-    if ((std::abs(static_cast<const float *>(
-                      mask->DataPtr())[i % mask->NumElements()] -
-                  1.0f) < 1e-5)) {
-      static_cast<float *>(output->DataPtr())[i] = value;
+  const auto mk_bcast_strides =
+      ComputeMaskBroadcastStrides(input->Dims(), mask->Dims(), mask->Strides());
+  const auto coalesced =
+      CoalesceDimensions(input->Dims(), {input->Strides(), mk_bcast_strides});
+
+  if (input->IsContiguous() && mask->IsContiguous() &&
+      IsTailMaskShape(input->Dims(), mask->Dims()) && mask->NumElements() > 0 &&
+      numel % mask->NumElements() == 0 && coalesced.dims.size() <= 2) {
+    const int64_t mask_numel = mask->NumElements();
+    for (int64_t i = 0; i < numel; ++i) {
+      // TODO(dcj): use bool mask when dtype is enabled.
+      if (std::abs(mask_ptr[i % mask_numel] - 1.0f) < 1e-5f) {
+        out_ptr[i] = value;
+      } else {
+        out_ptr[i] = in_ptr[i];
+      }
+    }
+    return output;
+  }
+
+  for (int64_t i = 0; i < numel; ++i) {
+    const int64_t in_off =
+        ComputeStridedOffset(i, coalesced.dims, coalesced.strides_list[0]);
+    const int64_t mk_off =
+        ComputeStridedOffset(i, coalesced.dims, coalesced.strides_list[1]);
+    if (std::abs(mask_ptr[mk_off] - 1.0f) < 1e-5f) {
+      out_ptr[i] = value;
     } else {
-      static_cast<float *>(output->DataPtr())[i] = in_ptr[i];
+      out_ptr[i] = in_ptr[in_off];
     }
   }
   return output;
@@ -172,20 +262,48 @@ std::shared_ptr<Tensor> MaskForward(const std::shared_ptr<Tensor> &input,
 
 std::shared_ptr<Tensor> MaskBackward(const std::shared_ptr<Tensor> &grad_output,
                                      const std::shared_ptr<Tensor> &mask) {
-  CHECK_EQ(grad_output->NumElements() % mask->NumElements(), 0);
   CHECK_EQ(static_cast<int>(grad_output->Dtype()),
            static_cast<int>(mask->Dtype()));
   auto grad_input = std::make_shared<Tensor>(
       grad_output->Dims(), grad_output->Dtype(), grad_output->GetDevice());
+  const int64_t numel = grad_output->NumElements();
+  if (numel == 0) {
+    return grad_input;
+  }
 
-  for (int i = 0; i < grad_output->NumElements(); ++i) {
-    if ((std::abs(static_cast<const float *>(
-                      mask->DataPtr())[i % mask->NumElements()] -
-                  1.0f) < 1e-5)) {
-      static_cast<float *>(grad_input->DataPtr())[i] = 0.0;
+  const float *go_ptr = static_cast<const float *>(grad_output->DataPtr());
+  const float *mask_ptr = static_cast<const float *>(mask->DataPtr());
+  float *gi_ptr = static_cast<float *>(grad_input->DataPtr());
+
+  const auto mk_bcast_strides = ComputeMaskBroadcastStrides(
+      grad_output->Dims(), mask->Dims(), mask->Strides());
+  const auto coalesced = CoalesceDimensions(
+      grad_output->Dims(), {grad_output->Strides(), mk_bcast_strides});
+
+  if (grad_output->IsContiguous() && mask->IsContiguous() &&
+      IsTailMaskShape(grad_output->Dims(), mask->Dims()) &&
+      mask->NumElements() > 0 && numel % mask->NumElements() == 0 &&
+      coalesced.dims.size() <= 2) {
+    const int64_t mask_numel = mask->NumElements();
+    for (int64_t i = 0; i < numel; ++i) {
+      if (std::abs(mask_ptr[i % mask_numel] - 1.0f) < 1e-5f) {
+        gi_ptr[i] = 0.0f;
+      } else {
+        gi_ptr[i] = go_ptr[i];
+      }
+    }
+    return grad_input;
+  }
+
+  for (int64_t i = 0; i < numel; ++i) {
+    const int64_t go_off =
+        ComputeStridedOffset(i, coalesced.dims, coalesced.strides_list[0]);
+    const int64_t mk_off =
+        ComputeStridedOffset(i, coalesced.dims, coalesced.strides_list[1]);
+    if (std::abs(mask_ptr[mk_off] - 1.0f) < 1e-5f) {
+      gi_ptr[i] = 0.0f;
     } else {
-      static_cast<float *>(grad_input->DataPtr())[i] =
-          static_cast<const float *>(grad_output->DataPtr())[i];
+      gi_ptr[i] = go_ptr[go_off];
     }
   }
   return grad_input;

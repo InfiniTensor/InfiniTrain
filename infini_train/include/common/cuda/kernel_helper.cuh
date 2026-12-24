@@ -31,42 +31,47 @@ __host__ __device__ DST Cast(SRC &&x) {
 
   // nv_bfloat16 conversions
   if constexpr (std::is_same_v<SRC_base, nv_bfloat16>) {
-    if constexpr (std::is_same_v<DST_base, float>) {
+    if constexpr (std::is_same_v<DST_base, nv_bfloat16>) {
+      return x;
+    } else if constexpr (std::is_same_v<DST_base, float>) {
       return __bfloat162float(x);
-    } else if constexpr (std::is_same_v<DST_base, double>) {
-      return static_cast<double>(__bfloat162float(x));
     } else if constexpr (std::is_same_v<DST_base, half>) {
-      return __half(x);
+      return __float2half(__bfloat162float(x));
+    } else {
+      return static_cast<DST_base>(__bfloat162float(x));
     }
   }
   // half conversions
   else if constexpr (std::is_same_v<SRC_base, half>) {
-    if constexpr (std::is_same_v<DST_base, float>) {
+    if constexpr (std::is_same_v<DST_base, half>) {
+      return x;
+    } else if constexpr (std::is_same_v<DST_base, float>) {
       return __half2float(x);
-    } else if constexpr (std::is_same_v<DST_base, double>) {
-      return static_cast<double>(__half2float(x));
     } else if constexpr (std::is_same_v<DST_base, nv_bfloat16>) {
-      return __nv_bfloat16(x);
+      return __float2bfloat16(__half2float(x));
+    } else {
+      return static_cast<DST_base>(__half2float(x));
     }
   }
-  // float conversions to reduced precision
-  else if constexpr (std::is_same_v<SRC_base, float>) {
-    if constexpr (std::is_same_v<DST_base, nv_bfloat16>) {
-      return __float2bfloat16(x);
-    } else if constexpr (std::is_same_v<DST_base, half>) {
-      return __float2half(x);
-    }
-  }
-  // double conversions to reduced precision
-  else if constexpr (std::is_same_v<SRC_base, double>) {
-    if constexpr (std::is_same_v<DST_base, nv_bfloat16>) {
+  // conversions to nv_bfloat16
+  else if constexpr (std::is_same_v<DST_base, nv_bfloat16>) {
+    if constexpr (std::is_same_v<SRC_base, double>) {
       return __double2bfloat16(x);
-    } else if constexpr (std::is_same_v<DST_base, half>) {
-      return __double2half(x);
+    } else {
+      return __float2bfloat16(static_cast<float>(x));
     }
   }
-  // Fallback for all other conversions
-  return (DST)(std::forward<SRC>(x));
+  // conversions to half
+  else if constexpr (std::is_same_v<DST_base, half>) {
+    if constexpr (std::is_same_v<SRC_base, double>) {
+      return __double2half(x);
+    } else {
+      return __float2half(static_cast<float>(x));
+    }
+  } else {
+    // Fallback for all other conversions
+    return (DST)(std::forward<SRC>(x));
+  }
 }
 
 template <typename T>

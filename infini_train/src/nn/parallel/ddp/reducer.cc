@@ -25,6 +25,9 @@ void CopyGradToBucket(const std::shared_ptr<Tensor> &grad,
                       const std::shared_ptr<Tensor> &flat,
                       size_t dst_elem_offset) {
   CHECK(grad && flat);
+  if (flat->GetStorage()) {
+    flat->GetStorage()->BumpVersion();
+  }
   const size_t element_size_in_bytes = kDataTypeToSize.at(grad->Dtype());
   const size_t bytes = grad->NumElements() * element_size_in_bytes;
   char *dst = static_cast<char *>(flat->DataPtr()) +
@@ -43,6 +46,9 @@ void CopyBucketToGrad(const std::shared_ptr<Tensor> &flat,
                       const std::shared_ptr<Tensor> &grad,
                       size_t src_elem_offset) {
   CHECK(grad && flat);
+  if (grad->GetStorage()) {
+    grad->GetStorage()->BumpVersion();
+  }
   const size_t element_size_in_bytes = kDataTypeToSize.at(grad->Dtype());
   const size_t bytes = grad->NumElements() * element_size_in_bytes;
   const char *src = static_cast<const char *>(flat->DataPtr()) +

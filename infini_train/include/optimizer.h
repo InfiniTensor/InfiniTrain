@@ -11,7 +11,8 @@
 
 namespace infini_train {
 class Tensor;
-}
+class TensorBuffer;
+}  // namespace infini_train
 namespace infini_train {
 class Optimizer;
 
@@ -53,6 +54,12 @@ class Optimizer {
   void set_initial_learning_rate(float lr);
 
  protected:
+  struct ByteSpan {
+    uintptr_t lo = 0;
+    uintptr_t hi = 0;
+    uint8_t is_write = 0;
+  };
+
   std::vector<std::shared_ptr<Tensor>> params_;
   std::vector<std::string> parameter_names_;
   float learning_rate_ = 0.0f;
@@ -75,6 +82,14 @@ class SGD : public Optimizer {
 
   static OptimizerCreator Create(float learning_rate);
   static OptimizerCreatorNamed CreateNamed(float learning_rate);
+
+ private:
+  std::vector<std::shared_ptr<Tensor>> batch_grads_;
+  std::vector<std::shared_ptr<Tensor>> batch_params_;
+  std::vector<ByteSpan> batch_spans_;
+  std::vector<std::shared_ptr<TensorBuffer>> batch_shadow_bufs_;
+  std::vector<uint64_t> batch_shadow_versions_;
+  std::vector<void *> batch_shadow_ptrs_;
 };
 
 class Adam : public Optimizer {
@@ -107,6 +122,14 @@ class Adam : public Optimizer {
   const float eps_;
   std::vector<std::shared_ptr<Tensor>> m_;
   std::vector<std::shared_ptr<Tensor>> v_;
+  std::vector<std::shared_ptr<Tensor>> batch_grads_;
+  std::vector<std::shared_ptr<Tensor>> batch_params_;
+  std::vector<std::shared_ptr<Tensor>> batch_ms_;
+  std::vector<std::shared_ptr<Tensor>> batch_vs_;
+  std::vector<ByteSpan> batch_spans_;
+  std::vector<std::shared_ptr<TensorBuffer>> batch_shadow_bufs_;
+  std::vector<uint64_t> batch_shadow_versions_;
+  std::vector<void *> batch_shadow_ptrs_;
 };
 }  // namespace optimizers
 }  // namespace infini_train

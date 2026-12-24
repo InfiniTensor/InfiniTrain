@@ -1,18 +1,28 @@
 #include "infini_train/include/nn/modules/transformer/causal_self_attention.h"
 
 #include <cmath>
+#include <cstdint>
 #include <limits>
 #include <map>
 #include <memory>
+#include <optional>
 #include <ostream>
 #include <string>
 #include <tuple>
+#include <typeinfo>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include "glog/logging.h"
 
+#include "infini_train/include/autocast.h"
+#include "infini_train/include/autograd/flash_attention.h"
+#include "infini_train/include/autograd/softmax.h"
+#include "infini_train/include/autograd/transform.h"
+#include "infini_train/include/datatype.h"
+#include "infini_train/include/device.h"
+#include "infini_train/include/dispatcher.h"
 #include "infini_train/include/nn/functional.h"
 #include "infini_train/include/nn/lora/lora_parallel_linear.h"
 #include "infini_train/include/nn/modules/normalization.h"
@@ -22,7 +32,9 @@
 #include "infini_train/include/nn/parallel/global.h"
 #include "infini_train/include/nn/parallel/model_parallel_config.h"
 #include "infini_train/include/nn/parallel/tensor_parallel.h"
+#include "infini_train/include/stride_utils.h"
 #include "infini_train/include/tensor.h"
+#include "infini_train/include/utils/precision_check_config.h"
 
 namespace infini_train::nn {
 
@@ -207,76 +219,340 @@ std::vector<std::shared_ptr<infini_train::Tensor>> CausalSelfAttention::Forward(
   if (use_context_parallel && !mask) {
     mask = parallel::MakeCausalMaskAlongCPRegionFunc(T, x[0]->GetDevice());
   }
-  // NOTE(zbl): torch script uses torch.split({...}, dim) to split tensors into
-  // sub-tensors in different sizes
-  //            use Slice() to work around here
+  const bool precision_off =
+      utils::PrecisionCheckEnv::Instance().GetConfig().level ==
+      utils::PrecisionCheckLevel::kOff;
+  const bool no_hooks = !HasHooks();
+  const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+  auto is_aligned_16 = [](const std::shared_ptr<Tensor> &t) {
+    return (reinterpret_cast<std::uintptr_t>(t->DataPtr()) & 15U) == 0U;
+  };
+  auto fa_strides_ok = [](const std::shared_ptr<Tensor> &t) {
+    const auto &st = t->Strides();
+    return st.size() == 4 && st[3] == 1 && (st[0] % 8) == 0 &&
+           (st[1] % 8) == 0 && (st[2] % 8) == 0;
+  };
+  const auto bias_it_fa = buffers_.find(kParamBiasName);
+  const bool has_valid_causal_source_fa =
+      config_.position_embedding_type == PositionEmbeddingType::kRoPE ||
+      (config_.position_embedding_type ==
+           PositionEmbeddingType::kLearnedAbsolute &&
+       bias_it_fa != buffers_.end() && bias_it_fa->second &&
+       bias_it_fa->second->GetDevice() == qkv->GetDevice() &&
+       bias_it_fa->second->Dims().size() == 4 &&
+       bias_it_fa->second->Dims()[2] >= T &&
+       bias_it_fa->second->Dims()[3] >= T);
+  {
+    auto &disp = Dispatcher::Instance();
+    if (!use_context_parallel && !mask && precision_off && no_hooks &&
+        !config_.qk_layernorm &&
+        config_.position_embedding_type != PositionEmbeddingType::kRoPE &&
+        qkv->GetDevice().IsCUDA() && qkv->Dtype() == DataType::kBFLOAT16 &&
+        qkv->IsContiguous() && (D == 64 || D == 128) &&
+        (H_local % KV_local == 0) && has_valid_causal_source_fa &&
+        is_aligned_16(qkv) &&
+        disp.HasKernel(
+            {Device::DeviceType::kCUDA, "FlashAttentionForwardPacked"}) &&
+        disp.HasKernel(
+            {Device::DeviceType::kCUDA, "FlashAttentionBackwardPacked"})) {
+      auto y = std::make_shared<autograd::FlashAttention>(
+                   H_local, KV_local, D, scale, /*is_causal=*/true)
+                   ->Apply({qkv})[0]
+                   ->View({B, T, C_local});
+      y = (*modules_[kCProjLayerName])({y})[0];
+      return {y};
+    }
+    const auto ac_fa = GetCurrentAutocastContext();
+    const bool rope_out_bf16 = ac_fa.enabled &&
+                               ac_fa.device_type == Device::DeviceType::kCUDA &&
+                               ac_fa.autocast_dtype == DataType::kBFLOAT16;
+    if (!use_context_parallel && !mask && precision_off && no_hooks &&
+        config_.position_embedding_type == PositionEmbeddingType::kRoPE &&
+        qkv->GetDevice().IsCUDA() && qkv->Dtype() == DataType::kBFLOAT16 &&
+        qkv->IsContiguous() && (D == 64 || D == 128) &&
+        (H_local % KV_local == 0) && is_aligned_16(qkv) && rope_out_bf16 &&
+        !freqs_cis->requires_grad() &&
+        freqs_cis->GetDevice() == qkv->GetDevice() &&
+        freqs_cis->Dtype() == DataType::kFLOAT32 && is_aligned_16(freqs_cis) &&
+        disp.HasKernel(
+            {Device::DeviceType::kCUDA, "RotaryFlashAttentionForward"}) &&
+        disp.HasKernel(
+            {Device::DeviceType::kCUDA, "RotaryFlashAttentionBackward"})) {
+      auto f_strides = ComputeViewStrides(freqs_cis->Dims(),
+                                          freqs_cis->Strides(), {T, D / 2, 2});
+      const bool freqs_ok = f_strides.has_value() && (*f_strides)[2] == 1 &&
+                            (*f_strides)[1] == 2 &&
+                            (T <= 1 || (*f_strides)[0] == D);
+      if (freqs_ok) {
+        if (!config_.qk_layernorm) {
+          auto y = std::make_shared<autograd::RotaryFlashAttention>(
+                       H_local, KV_local, D, scale, config_.norm_eps,
+                       config_.rotary_interleaved, /*is_causal=*/true)
+                       ->Apply({qkv, freqs_cis})[0]
+                       ->View({B, T, C_local});
+          y = (*modules_[kCProjLayerName])({y})[0];
+          return {y};
+        }
+        const auto &q_norm_mod = modules_[kQNormLayerName];
+        const auto &k_norm_mod = modules_[kKNormLayerName];
+        if (q_norm_mod && k_norm_mod && !q_norm_mod->HasHooks() &&
+            !k_norm_mod->HasHooks() &&
+            typeid(*q_norm_mod) == typeid(nn::RMSNorm) &&
+            typeid(*k_norm_mod) == typeid(nn::RMSNorm)) {
+          auto qw = q_norm_mod->parameter(nn::RMSNorm::kParamWeightName);
+          auto kw = k_norm_mod->parameter(nn::RMSNorm::kParamWeightName);
+          const auto dev = qkv->GetDevice();
+          if (qw && kw && qw->GetDevice() == dev && kw->GetDevice() == dev &&
+              qw->Dtype() == DataType::kFLOAT32 &&
+              kw->Dtype() == DataType::kFLOAT32 && qw->IsContiguous() &&
+              kw->IsContiguous() && qw->Dims().size() == 1 &&
+              qw->Dims()[0] == D && kw->Dims().size() == 1 &&
+              kw->Dims()[0] == D && is_aligned_16(qw) && is_aligned_16(kw)) {
+            auto y = std::make_shared<autograd::RotaryFlashAttention>(
+                         H_local, KV_local, D, scale, config_.norm_eps,
+                         config_.rotary_interleaved, /*is_causal=*/true)
+                         ->Apply({qkv, freqs_cis, qw, kw})[0]
+                         ->View({B, T, C_local});
+            y = (*modules_[kCProjLayerName])({y})[0];
+            return {y};
+          }
+        }
+      }
+    }
+  }
   const int64_t q_size_local = H_local * D;
   const int64_t kv_size_local = KV_local * D;
-  // -> Split into q, k, v
+  // Zero-copy Split into q, k, v so backward writes directly into a single
+  // grad_qkv buffer without 3x Fill(0) + AccumulateGrad overhead.
+  auto qkv_chunks = qkv->Split({q_size_local, kv_size_local, kv_size_local}, 2);
   // q: (B, T, H_local, D)
-  auto q = qkv->Slice(2, 0, q_size_local)->View({B, T, H_local, D});
+  auto q = qkv_chunks[0]->View({B, T, H_local, D});
   // k: (B, T, KV_local, D)
-  auto k = qkv->Slice(2, q_size_local, q_size_local + kv_size_local)
-               ->View({B, T, KV_local, D});
+  auto k = qkv_chunks[1]->View({B, T, KV_local, D});
   // v: (B, T, KV_local, D)
-  auto v = qkv->Slice(2, q_size_local + kv_size_local,
-                      q_size_local + 2 * kv_size_local)
-               ->View({B, T, KV_local, D});
-  if (config_.qk_layernorm) {
-    auto q_shape = q->Dims();
-    q = (*modules_[kQNormLayerName])({q->View({B * T * H_local, D})})[0]->View(
-        q_shape);
-
-    auto k_shape = k->Dims();
-    k = (*modules_[kKNormLayerName])({k->View({B * T * KV_local, D})})[0]->View(
-        k_shape);
+  auto v = qkv_chunks[2]->View({B, T, KV_local, D});
+  const auto ac = GetCurrentAutocastContext();
+  bool rope_transposed = false;
+  bool fused_qk_norm_rope = false;
+  if (config_.qk_layernorm &&
+      config_.position_embedding_type == PositionEmbeddingType::kRoPE &&
+      !use_context_parallel && precision_off && no_hooks &&
+      q->GetDevice().IsCUDA() && D >= 2 && (D % 2) == 0 &&
+      !freqs_cis->requires_grad()) {
+    const auto &q_norm_mod = modules_[kQNormLayerName];
+    const auto &k_norm_mod = modules_[kKNormLayerName];
+    auto is_fp = [](DataType dt) {
+      return dt == DataType::kFLOAT32 || dt == DataType::kBFLOAT16 ||
+             dt == DataType::kFLOAT16;
+    };
+    auto &disp = Dispatcher::Instance();
+    if (q_norm_mod && k_norm_mod && !q_norm_mod->HasHooks() &&
+        !k_norm_mod->HasHooks() && typeid(*q_norm_mod) == typeid(nn::RMSNorm) &&
+        typeid(*k_norm_mod) == typeid(nn::RMSNorm) &&
+        disp.HasKernel(
+            {Device::DeviceType::kCUDA, "RMSNormRotaryEmbeddingForward"}) &&
+        disp.HasKernel(
+            {Device::DeviceType::kCUDA, "RMSNormRotaryEmbeddingBackward"})) {
+      auto qw = q_norm_mod->parameter(nn::RMSNorm::kParamWeightName);
+      auto kw = k_norm_mod->parameter(nn::RMSNorm::kParamWeightName);
+      const auto dev = q->GetDevice();
+      const bool autocast_parity_ok =
+          qw && kw &&
+          (q->Dtype() == DataType::kFLOAT32 ||
+           qw->Dtype() == DataType::kFLOAT32 || !ac.enabled) &&
+          (k->Dtype() == DataType::kFLOAT32 ||
+           kw->Dtype() == DataType::kFLOAT32 || !ac.enabled);
+      if (autocast_parity_ok && k->GetDevice() == dev &&
+          qw->GetDevice() == dev && kw->GetDevice() == dev &&
+          freqs_cis->GetDevice() == dev && qw->Dims().size() == 1 &&
+          qw->Dims()[0] == D && kw->Dims().size() == 1 && kw->Dims()[0] == D &&
+          is_fp(q->Dtype()) && is_fp(k->Dtype()) && is_fp(qw->Dtype()) &&
+          is_fp(kw->Dtype()) && is_fp(freqs_cis->Dtype()) &&
+          ComputeViewStrides(freqs_cis->Dims(), freqs_cis->Strides(),
+                             {T, D / 2, 2})
+              .has_value()) {
+        std::optional<DataType> rope_out_dtype;
+        if (ac.enabled && ac.device_type == Device::DeviceType::kCUDA &&
+            (ac.autocast_dtype == DataType::kBFLOAT16 ||
+             ac.autocast_dtype == DataType::kFLOAT16)) {
+          rope_out_dtype = ac.autocast_dtype;
+        }
+        q = std::make_shared<autograd::RMSNormRotaryEmbedding>(
+                config_.norm_eps, config_.rotary_interleaved, rope_out_dtype,
+                /*transpose_th=*/true)
+                ->Apply({q, qw, freqs_cis})[0];
+        k = std::make_shared<autograd::RMSNormRotaryEmbedding>(
+                config_.norm_eps, config_.rotary_interleaved, rope_out_dtype,
+                /*transpose_th=*/true)
+                ->Apply({k, kw, freqs_cis})[0];
+        rope_transposed = true;
+        fused_qk_norm_rope = true;
+      }
+    }
   }
-
-  if (config_.position_embedding_type == PositionEmbeddingType::kRoPE) {
-    // q: (B, T, H_local, D), k: (B, T, KV_local, D)
-    std::tie(q, k) =
-        ApplyRotaryEmbedding(q, k, freqs_cis, config_.rotary_interleaved);
+  if (!fused_qk_norm_rope) {
+    if (config_.qk_layernorm) {
+      q = (*modules_[kQNormLayerName])({q})[0];
+      k = (*modules_[kKNormLayerName])({k})[0];
+    }
+    if (config_.position_embedding_type == PositionEmbeddingType::kRoPE) {
+      // q: (B, T, H_local, D), k: (B, T, KV_local, D)
+      if (!use_context_parallel && precision_off && no_hooks &&
+          q->GetDevice().IsCUDA()) {
+        std::optional<DataType> rope_out_dtype;
+        if (ac.enabled && ac.device_type == Device::DeviceType::kCUDA &&
+            (ac.autocast_dtype == DataType::kBFLOAT16 ||
+             ac.autocast_dtype == DataType::kFLOAT16)) {
+          rope_out_dtype = ac.autocast_dtype;
+        }
+        std::tie(q, k) = ApplyRotaryEmbedding(
+            q, k, freqs_cis, config_.rotary_interleaved, rope_out_dtype,
+            /*transpose_th=*/true);
+        rope_transposed = true;
+      } else {
+        std::tie(q, k) =
+            ApplyRotaryEmbedding(q, k, freqs_cis, config_.rotary_interleaved);
+      }
+    }
   }
 
   // TODO(zbl): use kv cache during inference
   // if (use_kv_) { ... }
 
   // (B, T, H_local, D) -> (B, H_local, T, D)
-  q = q->Transpose(1, 2);
-  k = k->Transpose(1, 2);
-  v = v->Transpose(1, 2);
-
-  if (!use_context_parallel) {
-    // align n_head in GQA
-    k = RepeatKVHeads(k, n_rep_);
-    v = RepeatKVHeads(v, n_rep_);
+  if (!rope_transposed) {
+    q = q->Transpose(1, 2);
+    k = k->Transpose(1, 2);
   }
+  v = v->Transpose(1, 2);
 
   // TODO(zbl): support flash attention later
   // if (flash_) { ... }
 
   std::shared_ptr<Tensor> y;
+  bool fa_bthd_out = false;
   if (use_context_parallel) {
     y = parallel::AttnForwardFuncWithCP(q, k, v, mask);
   } else {
-    // Keep the non-CP path equivalent to the original attention
-    // implementation; the shared helper is only for CP backends.
-    auto att = q->Matmul(k->Transpose(-2, -1)) *
-               (1.0f / std::sqrt(static_cast<float>(D)));
-    if (mask) {
-      att = att->MaskedFill(mask, std::numeric_limits<float>::lowest());
+    auto &disp = Dispatcher::Instance();
+    const bool can_use_fa =
+        !mask && precision_off && no_hooks && q->GetDevice().IsCUDA() &&
+        q->Dtype() == DataType::kBFLOAT16 && k->GetDevice() == q->GetDevice() &&
+        v->GetDevice() == q->GetDevice() && k->Dtype() == DataType::kBFLOAT16 &&
+        v->Dtype() == DataType::kBFLOAT16 && (D == 64 || D == 128) &&
+        (H_local % KV_local == 0) && has_valid_causal_source_fa &&
+        fa_strides_ok(q) && fa_strides_ok(k) && fa_strides_ok(v) &&
+        is_aligned_16(q) && is_aligned_16(k) && is_aligned_16(v) &&
+        disp.HasKernel({Device::DeviceType::kCUDA, "FlashAttentionForward"}) &&
+        disp.HasKernel({Device::DeviceType::kCUDA, "FlashAttentionBackward"});
+    if (can_use_fa) {
+      y = std::make_shared<autograd::FlashAttention>(H_local, KV_local, D,
+                                                     scale, /*is_causal=*/true)
+              ->Apply({q, k, v})[0];
+      fa_bthd_out = true;
     } else {
-      auto causal_mask = buffers_[kParamBiasName]->Slice(
-          {0, 0, 0, 0}, {1, 1, T, T}, {1, 1, 1, 1});
-      att = att->MaskedFill(causal_mask == 0,
-                            -std::numeric_limits<float>::infinity());
+      std::shared_ptr<Tensor> att;
+      std::shared_ptr<Tensor> v_for_attn;
+      if (n_rep_ > 1) {
+        // Zero-copy GQA: expand KV heads via stride-0 broadcast instead of
+        // materializing RepeatInterleave + Contiguous copies.
+        auto q_gqa = q->View({B, KV_local, n_rep_, T, D});
+        auto k_t_gqa = k->Transpose(-2, -1)->Unsqueeze(2)->Expand(
+            {B, KV_local, n_rep_, D, T});
+        v_for_attn = v->Unsqueeze(2)->Expand({B, KV_local, n_rep_, T, D});
+        att = q_gqa->Matmul(k_t_gqa)->View({B, H_local, T, T});
+      } else {
+        att = q->Matmul(k->Transpose(-2, -1));
+        v_for_attn = v;
+      }
+      auto is_sms_in_dtype = [](DataType dt) {
+        return dt == DataType::kFLOAT32 || dt == DataType::kBFLOAT16 ||
+               dt == DataType::kFLOAT16;
+      };
+      auto is_sms_mask_dtype = [](DataType dt) {
+        return dt == DataType::kFLOAT32 || dt == DataType::kBFLOAT16 ||
+               dt == DataType::kFLOAT16 || dt == DataType::kUINT8 ||
+               dt == DataType::kINT32 || dt == DataType::kINT64;
+      };
+      auto &disp = Dispatcher::Instance();
+      const bool has_sms_kernels =
+          disp.HasKernel(
+              {Device::DeviceType::kCUDA, "ScaledMaskedSoftmaxForward"}) &&
+          disp.HasKernel(
+              {Device::DeviceType::kCUDA, "ScaledMaskedSoftmaxBackward"});
+      const auto bias_it = buffers_.find(kParamBiasName);
+      const bool has_valid_causal_source =
+          config_.position_embedding_type == PositionEmbeddingType::kRoPE ||
+          (config_.position_embedding_type ==
+               PositionEmbeddingType::kLearnedAbsolute &&
+           bias_it != buffers_.end() && bias_it->second &&
+           bias_it->second->GetDevice() == att->GetDevice() &&
+           bias_it->second->Dims().size() == 4 &&
+           bias_it->second->Dims()[2] >= T && bias_it->second->Dims()[3] >= T);
+      const bool use_implicit_causal =
+          !mask && precision_off && no_hooks && att->GetDevice().IsCUDA() &&
+          is_sms_in_dtype(att->Dtype()) && has_sms_kernels &&
+          has_valid_causal_source;
+      if (use_implicit_causal) {
+        att = std::make_shared<autograd::ScaledMaskedSoftmax>(
+                  scale, -std::numeric_limits<float>::infinity(),
+                  /*invert_mask=*/false, /*is_causal=*/true)
+                  ->Apply({att})[0];
+      } else {
+        std::shared_ptr<Tensor> causal_mask;
+        if (!mask) {
+          if (config_.position_embedding_type == PositionEmbeddingType::kRoPE) {
+            auto ones = std::make_shared<Tensor>(
+                nn::function::Ones({T, T})->To(att->GetDevice()));
+            mask = nn::function::Triu(ones, 1)->View({1, 1, T, T});
+          } else {
+            causal_mask = buffers_[kParamBiasName]->Slice(
+                {0, 0, 0, 0}, {1, 1, T, T}, {1, 1, 1, 1});
+          }
+        }
+        const auto &mask_ref = mask ? mask : causal_mask;
+        const bool can_fuse_sms =
+            precision_off && no_hooks && att->GetDevice().IsCUDA() &&
+            is_sms_in_dtype(att->Dtype()) && mask_ref &&
+            !mask_ref->requires_grad() &&
+            mask_ref->GetDevice() == att->GetDevice() &&
+            is_sms_mask_dtype(mask_ref->Dtype()) && att->Dims().size() <= 8 &&
+            mask_ref->Dims().size() <= att->Dims().size() && has_sms_kernels;
+        if (can_fuse_sms) {
+          const bool invert_mask = (mask == nullptr);
+          const float fill_val = invert_mask
+                                     ? -std::numeric_limits<float>::infinity()
+                                     : std::numeric_limits<float>::lowest();
+          att = std::make_shared<autograd::ScaledMaskedSoftmax>(scale, fill_val,
+                                                                invert_mask)
+                    ->Apply({att, mask_ref})[0];
+        } else {
+          att = att * scale;
+          if (mask) {
+            att = att->MaskedFill(mask, std::numeric_limits<float>::lowest());
+          } else {
+            att = att->MaskedFill(causal_mask == 0,
+                                  -std::numeric_limits<float>::infinity());
+          }
+          att = nn::function::Softmax(att, -1);
+        }
+      }
+      if (n_rep_ > 1) {
+        y = att->View({B, KV_local, n_rep_, T, T})
+                ->Matmul(v_for_attn)
+                ->View({B, H_local, T, D});
+      } else {
+        y = att->Matmul(v_for_attn);
+      }
     }
-    att = nn::function::Softmax(att, -1);
-    y = att->Matmul(v);
   }
   // (B, H_local, T, D) -> Transpose(1, 2) -> (B, T, H_local, D) -> (B, T,
   // C_local)
-  y = y->Transpose(1, 2)->Contiguous()->View({B, T, C_local});
+  if (fa_bthd_out) {
+    y = y->View({B, T, C_local});
+  } else {
+    y = y->Transpose(1, 2)->Contiguous()->View({B, T, C_local});
+  }
   // output projection
   // (B, T, C_local) -> RowParallelLinear(C, C) -> (B, T, C)
   y = (*modules_[kCProjLayerName])({y})[0];

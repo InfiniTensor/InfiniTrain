@@ -483,4 +483,15 @@ std::shared_ptr<infini_train::HookHandle> Module::RegisterBackwardPostHook(
   return std::make_shared<ModuleHookHandleImpl<ModulePostHook>>(
       &backward_post_hooks_, backward_post_hooks_.size() - 1);
 }
+
+bool Module::HasHooks() const {
+  auto has_active = [](const auto &hooks) {
+    return !hooks.empty() &&
+           std::any_of(hooks.begin(), hooks.end(),
+                       [](const auto &h) { return static_cast<bool>(h); });
+  };
+  return has_active(forward_pre_hooks_) || has_active(forward_post_hooks_) ||
+         has_active(backward_pre_hooks_) || has_active(backward_post_hooks_) ||
+         utils::GlobalModuleHookRegistry::Instance().HasAnyModuleHooks();
+}
 }  // namespace infini_train::nn

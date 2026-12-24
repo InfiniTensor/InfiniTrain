@@ -54,4 +54,15 @@ if(USE_CUDA AND USE_NCCL)
   add_cp_attention_test(zigzag.tp2_hierarchy22 4 2 a2a+p2p "2,2" zigzag)
   add_cp_attention_test(zigzag.hierarchy14 4 1 a2a+p2p "1,4" zigzag)
   add_cp_attention_test(zigzag.hierarchy41 4 1 a2a+p2p "4,1" zigzag)
+
+  infini_train_add_test(test_process_group_async
+    SOURCES test_process_group_async.cc
+    TEST_MAIN_SOURCE test_process_group_async_main.cc
+    BINARY_REGISTRATION
+    LABELS "cuda;accelerator;hardware"
+    TEST_TIMEOUT 60
+  )
+  set_tests_properties(test_process_group_async PROPERTIES
+    RUN_SERIAL TRUE
+    ENVIRONMENT "NVIDIA_TF32_OVERRIDE=0;OMP_NUM_THREADS=2")
 endif()

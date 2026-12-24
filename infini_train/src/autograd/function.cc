@@ -1,6 +1,9 @@
 #include "infini_train/include/autograd/function.h"
 
+#include <algorithm>
 #include <ostream>
+#include <stdexcept>
+#include <string>
 
 #include "glog/logging.h"
 
@@ -11,6 +14,7 @@
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/stride_feedback.h"
 #include "infini_train/include/tensor.h"
 #include "infini_train/include/utils/precision_check_config.h"
 #include "infini_train/include/utils/precision_checker.h"
@@ -45,13 +49,23 @@ std::vector<std::shared_ptr<Tensor>> FunctionCtx::GetSavedTensors() const {
   std::vector<std::shared_ptr<Tensor>> saved_tensors;
   saved_tensors.reserve(saved_tensor_entries_.size());
   for (const auto &entry : saved_tensor_entries_) {
+    std::shared_ptr<Tensor> tensor;
     if (entry.tensor) {
-      saved_tensors.push_back(entry.tensor);
+      tensor = entry.tensor;
     } else if (entry.unpack) {
-      saved_tensors.push_back(entry.unpack(entry.hook_state));
-    } else {
-      saved_tensors.push_back(nullptr);
+      tensor = entry.unpack(entry.hook_state);
     }
+    if (tensor && entry.has_version && tensor->GetStorage()) {
+      const uint64_t current_version = tensor->GetStorage()->Version();
+      if (current_version != entry.saved_version) {
+        throw std::runtime_error(
+            "One of the variables needed for gradient computation has been "
+            "modified by an inplace operation: saved version " +
+            std::to_string(entry.saved_version) + " vs current version " +
+            std::to_string(current_version));
+      }
+    }
+    saved_tensors.push_back(std::move(tensor));
   }
   return saved_tensors;
 }
@@ -110,6 +124,10 @@ void FunctionCtx::SaveVariables(
     }
     auto tensor_to_save = is_output ? tensor->Detach() : tensor;
     if (tls_saved_tensor_hooks.empty()) {
+      if (tensor_to_save && tensor_to_save->GetStorage()) {
+        entry.saved_version = tensor_to_save->GetStorage()->Version();
+        entry.has_version = true;
+      }
       entry.tensor = std::move(tensor_to_save);
     } else {
       const auto &hooks = tls_saved_tensor_hooks.back();
@@ -152,6 +170,31 @@ void Function::SetupContext(const std::vector<std::shared_ptr<Tensor>> &,
                             const std::vector<std::shared_ptr<Tensor>> &) {}
 
 const std::string &Function::type() const { return type_; }
+
+std::vector<std::shared_ptr<Tensor>> Function::BackwardForEngine(
+    const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
+  return Backward(grad_outputs);
+}
+
+std::optional<DataType> Function::RequiredGradOutputDtype(int /*output_idx*/,
+                                                          int /*depth*/) const {
+  return std::nullopt;
+}
+
+std::optional<std::vector<int64_t>> Function::RequiredGradOutputReducedDims(
+    int /*output_idx*/, int /*depth*/) const {
+  return std::nullopt;
+}
+
+bool Function::AcceptsReshapedGradOutput(
+    int /*output_idx*/, const std::vector<int64_t> & /*actual_dims*/) const {
+  return false;
+}
+
+std::optional<DataType> Function::AuxGradOutputCastDtype(
+    int /*output_idx*/) const {
+  return std::nullopt;
+}
 
 std::vector<std::shared_ptr<Tensor>> Function::Apply(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
@@ -271,12 +314,14 @@ std::vector<std::shared_ptr<Tensor>> Function::Apply(
         if (input_tensor->requires_grad() && input_tensor->is_leaf()) {
           next_functions_.emplace_back(input_tensor->grad_accumulator(),
                                        input_tensor->output_idx());
-          input_tensor->grad_accumulator()->IncreaseDependenciesNumber();
+          input_tensor->grad_accumulator()->IncreaseDependenciesNumber(
+              input_tensor->output_idx());
         } else {
           next_functions_.emplace_back(input_tensor->grad_fn(),
                                        input_tensor->output_idx());
           if (input_tensor->grad_fn()) {
-            input_tensor->grad_fn()->IncreaseDependenciesNumber();
+            input_tensor->grad_fn()->IncreaseDependenciesNumber(
+                input_tensor->output_idx());
           }
         }
       }
@@ -316,26 +361,91 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
     grad_outputs_[grad_output_idx] = std::move(grad_output);
     ++grad_outputs_reached_;
   } else {
-    auto kernel =
-        Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
-    kernel.Call<void>(grad_output, 1.0f, grad_outputs_.at(grad_output_idx));
+    auto &acc = grad_outputs_.at(grad_output_idx);
+    acc = acc->EnsureContiguous("BackwardPartial::AccumulateGrad",
+                                FallbackReason::kUnadaptedOp,
+                                "fan-out gradient accumulation");
+    const bool allow_inplace =
+        acc.use_count() == 1 &&
+        (!acc->GetStorage() || acc->GetStorage().use_count() == 1);
+    grad_output = grad_output->EnsureContiguous(
+        "BackwardPartial::AccumulateGrad", FallbackReason::kUnadaptedOp,
+        "fan-out gradient accumulation");
+
+    const bool is_final_arrival =
+        grad_outputs_reached_ == static_cast<int>(grad_outputs_.size()) &&
+        (dependencies_reached_ + 1 == dependencies_number_ ||
+         dependencies_number_ == 0);
+    std::optional<DataType> aux_cast_dtype;
+    if (is_final_arrival && !precision_check_registered_ &&
+        !HasBackwardPreHooks() && !HasBackwardPostHooks() &&
+        device.type() == Device::DeviceType::kCUDA &&
+        acc->GetDevice().type() == Device::DeviceType::kCUDA &&
+        acc->Dtype() == DataType::kFLOAT32 &&
+        grad_output->Dtype() == DataType::kFLOAT32 && acc->NumElements() > 0) {
+      aux_cast_dtype = AuxGradOutputCastDtype(grad_output_idx);
+      if (aux_cast_dtype.has_value() &&
+          *aux_cast_dtype != DataType::kBFLOAT16 &&
+          *aux_cast_dtype != DataType::kFLOAT16) {
+        aux_cast_dtype.reset();
+      }
+    }
+
+    if (aux_cast_dtype.has_value()) {
+      auto kernel = Dispatcher::Instance().GetKernel(
+          {device.type(), "AccumulateGradWithCast"});
+      auto [new_acc, cast_acc] = kernel.Call<
+          std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>>(
+          grad_output, 1.0f, acc, *aux_cast_dtype, allow_inplace);
+      acc = std::move(new_acc);
+      if (grad_outputs_cast_.size() < grad_outputs_.size()) {
+        grad_outputs_cast_.resize(grad_outputs_.size(), nullptr);
+      }
+      grad_outputs_cast_[grad_output_idx] = std::move(cast_acc);
+    } else {
+      // Copy-on-write before in-place accumulation whenever another tensor
+      // handle (sibling branch, self-alias such as y = x + x, view, or user
+      // caller) shares the accumulator tensor or its underlying storage.
+      if (!allow_inplace) {
+        auto cloned = std::make_shared<Tensor>(acc->Dims(), acc->Dtype(),
+                                               acc->GetDevice());
+        cloned->CopyFrom(acc);
+        acc = std::move(cloned);
+      }
+      auto kernel =
+          Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
+      kernel.Call<void>(grad_output, 1.0f, acc);
+    }
   }
   ++dependencies_reached_;
   if (grad_outputs_reached_ == grad_outputs_.size() &&
       (dependencies_reached_ == dependencies_number_ ||
        dependencies_number_ == 0)) {
-    // Call backward pre-hooks
-    for (const auto &hook : backward_pre_hooks_) {
-      if (hook) {
-        hook(this, grad_outputs_);
+    const bool has_pre_hooks = HasBackwardPreHooks();
+    if (has_pre_hooks) {
+      for (auto &go : grad_outputs_) {
+        if (go && (go.use_count() > 1 ||
+                   (go->GetStorage() && go->GetStorage().use_count() > 1))) {
+          auto cloned = std::make_shared<Tensor>(go->Dims(), go->Dtype(),
+                                                 go->GetDevice());
+          cloned->CopyFrom(go);
+          go = std::move(cloned);
+        }
+      }
+      for (const auto &hook : backward_pre_hooks_) {
+        if (hook) {
+          hook(this, grad_outputs_);
+        }
       }
     }
 
+    const bool has_post_hooks = HasBackwardPostHooks();
     std::vector<std::shared_ptr<Tensor>> grad_inputs;
     {
       autograd::NoGradGuard no_grad;
       // no_grad in autograd.Function.Backward()
-      grad_inputs = Backward(grad_outputs_);
+      grad_inputs = has_post_hooks ? Backward(grad_outputs_)
+                                   : BackwardForEngine(grad_outputs_);
     }
 
     // Call backward post-hooks
@@ -347,6 +457,7 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
 
     ctx_.ReleaseVariables();
     grad_outputs_.clear();
+    grad_outputs_cast_.clear();
     grad_outputs_reached_ = 0;
     dependencies_reached_ = 0;
 
@@ -385,7 +496,92 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
   }
 }
 
-void Function::IncreaseDependenciesNumber() { ++dependencies_number_; }
+void Function::IncreaseDependenciesNumber(int output_idx) {
+  ++dependencies_number_;
+  if (output_idx >= 0) {
+    const size_t idx = static_cast<size_t>(output_idx);
+    if (output_dependencies_.size() <= idx) {
+      output_dependencies_.resize(idx + 1, 0);
+    }
+    ++output_dependencies_[idx];
+  }
+}
+
+bool Function::HasBackwardPreHooks() const {
+  return std::any_of(
+      backward_pre_hooks_.begin(), backward_pre_hooks_.end(),
+      [](const FunctionPreHook &hook) { return static_cast<bool>(hook); });
+}
+
+bool Function::HasBackwardPostHooks() const {
+  return std::any_of(
+      backward_post_hooks_.begin(), backward_post_hooks_.end(),
+      [](const FunctionPostHook &hook) { return static_cast<bool>(hook); });
+}
+
+std::shared_ptr<Tensor> Function::TakeGradOutputCast(size_t output_idx) {
+  if (output_idx >= grad_outputs_cast_.size()) {
+    return nullptr;
+  }
+  return std::move(grad_outputs_cast_[output_idx]);
+}
+
+std::optional<DataType> Function::ConsumerGradInputDtype(size_t input_idx,
+                                                         int depth) const {
+  constexpr int kMaxPassThroughDepth = 8;
+  if (depth > kMaxPassThroughDepth || input_idx >= next_functions_.size()) {
+    return std::nullopt;
+  }
+  const auto &[next_fn, output_idx] = next_functions_[input_idx];
+  if (!next_fn || output_idx < 0 ||
+      static_cast<size_t>(output_idx) >= next_fn->output_dependencies_.size() ||
+      next_fn->output_dependencies_[output_idx] != 1) {
+    return std::nullopt;
+  }
+  if (precision_check_registered_ || next_fn->precision_check_registered_ ||
+      HasBackwardPostHooks() || next_fn->HasBackwardPreHooks() ||
+      next_fn->HasBackwardPostHooks()) {
+    return std::nullopt;
+  }
+  return next_fn->RequiredGradOutputDtype(output_idx, depth);
+}
+
+std::optional<std::vector<int64_t>> Function::ConsumerGradInputReducedDims(
+    size_t input_idx, int depth) const {
+  constexpr int kMaxPassThroughDepth = 8;
+  if (depth > kMaxPassThroughDepth || input_idx >= next_functions_.size()) {
+    return std::nullopt;
+  }
+  const auto &[next_fn, output_idx] = next_functions_[input_idx];
+  if (!next_fn || next_fn->dependencies_number_ != 1) {
+    return std::nullopt;
+  }
+  if (precision_check_registered_ || next_fn->precision_check_registered_ ||
+      HasBackwardPostHooks() || next_fn->HasBackwardPreHooks() ||
+      next_fn->HasBackwardPostHooks()) {
+    return std::nullopt;
+  }
+  return next_fn->RequiredGradOutputReducedDims(output_idx, depth);
+}
+
+bool Function::ConsumerAcceptsReshapedGradInput(
+    size_t input_idx, const std::vector<int64_t> &actual_dims) const {
+  if (input_idx >= next_functions_.size()) {
+    return false;
+  }
+  const auto &[next_fn, output_idx] = next_functions_[input_idx];
+  if (!next_fn || output_idx < 0 ||
+      static_cast<size_t>(output_idx) >= next_fn->output_dependencies_.size() ||
+      next_fn->output_dependencies_[output_idx] != 1) {
+    return false;
+  }
+  if (precision_check_registered_ || next_fn->precision_check_registered_ ||
+      HasBackwardPostHooks() || next_fn->HasBackwardPreHooks() ||
+      next_fn->HasBackwardPostHooks()) {
+    return false;
+  }
+  return next_fn->AcceptsReshapedGradOutput(output_idx, actual_dims);
+}
 
 std::shared_ptr<infini_train::HookHandle> Function::RegisterForwardPreHook(
     FunctionPreHook hook) {

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -50,10 +51,12 @@ class GlobalModuleHookRegistry {
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs,
       const std::vector<std::shared_ptr<Tensor>> &grad_inputs);
   bool HasModuleBackwardHooks() const;
+  bool HasAnyModuleHooks() const;
 
  private:
   GlobalModuleHookRegistry() = default;
 
+  std::atomic<bool> has_registered_{false};
   std::vector<ModuleForwardPreHook> module_forward_pre_hooks_;
   std::vector<ModuleForwardHook> module_forward_hooks_;
   std::vector<ModuleFullBackwardHook> module_full_backward_hooks_;

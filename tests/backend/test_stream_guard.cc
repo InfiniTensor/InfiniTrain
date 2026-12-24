@@ -1,8 +1,11 @@
 #include <atomic>
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <stdexcept>
 #include <thread>
 #include <type_traits>
+#include <vector>
 
 #include <cuda_runtime_api.h>
 
@@ -278,6 +281,254 @@ TEST_F(StreamGuardTest, AllocationAndGemmFollowGuardedStream) {
   for (size_t i = 0; i < cpu.NumElements(); ++i) {
     EXPECT_FLOAT_EQ(values[i], 8.0f);
   }
+}
+
+TEST_F(StreamGuardTest, AsyncAllocatorReusesSameStreamAndRoundsAlignment) {
+  core::Stream *stream = impl_->CreateStream(device0_);
+  ASSERT_NE(stream, nullptr);
+
+  void *p_zero = reinterpret_cast<void *>(0x1);
+  impl_->MallocAsync(&p_zero, 0, stream);
+  EXPECT_EQ(p_zero, nullptr);
+  impl_->FreeAsync(nullptr, stream);
+
+  void *p1 = nullptr;
+  impl_->MallocAsync(&p1, 100, stream);
+  ASSERT_NE(p1, nullptr);
+  EXPECT_EQ(reinterpret_cast<uintptr_t>(p1) % 256, 0U);
+  impl_->FreeAsync(p1, stream);
+
+  // 200 bytes rounds into the same 512-byte bucket as 100 bytes on this stream.
+  void *p2 = nullptr;
+  impl_->MallocAsync(&p2, 200, stream);
+  EXPECT_EQ(p2, p1);
+
+  // A concurrent live allocation in the same bucket gets a distinct block.
+  void *p3 = nullptr;
+  impl_->MallocAsync(&p3, 200, stream);
+  ASSERT_NE(p3, nullptr);
+  EXPECT_NE(p3, p2);
+
+  impl_->FreeAsync(p2, stream);
+  impl_->FreeAsync(p3, stream);
+  impl_->SynchronizeStream(stream);
+  impl_->DestroyStream(stream);
+}
+
+TEST_F(StreamGuardTest, AsyncAllocatorIsolatesCrossStreamBlocks) {
+  core::Stream *stream_a = impl_->CreateStream(device0_);
+  core::Stream *stream_b = impl_->CreateStream(device0_);
+  ASSERT_NE(stream_a, nullptr);
+  ASSERT_NE(stream_b, nullptr);
+
+  constexpr size_t kBytes = 16384;
+  void *pa = nullptr;
+  impl_->MallocAsync(&pa, kBytes, stream_a);
+  ASSERT_NE(pa, nullptr);
+  impl_->FreeAsync(pa, stream_a);
+
+  // stream_b must not bypass the pool to grab a block cached on stream_a.
+  void *pb = nullptr;
+  impl_->MallocAsync(&pb, kBytes, stream_b);
+  ASSERT_NE(pb, nullptr);
+  EXPECT_NE(pb, pa);
+
+  void *pa2 = nullptr;
+  impl_->MallocAsync(&pa2, kBytes, stream_a);
+  EXPECT_EQ(pa2, pa);
+
+  impl_->FreeAsync(pb, stream_b);
+  impl_->FreeAsync(pa2, stream_a);
+  impl_->SynchronizeStream(stream_a);
+  impl_->SynchronizeStream(stream_b);
+  impl_->DestroyStream(stream_a);
+  impl_->DestroyStream(stream_b);
+}
+
+TEST_F(StreamGuardTest, AsyncAllocatorTracksPeakActiveMemoryAfterReset) {
+  core::Stream *stream = impl_->CreateStream(device0_);
+  ASSERT_NE(stream, nullptr);
+
+  impl_->ResetMemPoolHighWatermarks(device0_);
+  const auto [base_used, base_reserved] = impl_->GetMemPoolPeakMB(device0_);
+  (void)base_reserved;
+
+  constexpr size_t kChunkBytes = 32ULL * 1024ULL * 1024ULL;
+  void *ptr = nullptr;
+  impl_->MallocAsync(&ptr, kChunkBytes, stream);
+  ASSERT_NE(ptr, nullptr);
+  impl_->FreeAsync(ptr, stream);
+
+  const auto [peak_used, peak_reserved] = impl_->GetMemPoolPeakMB(device0_);
+  EXPECT_GE(peak_used, base_used + 32);
+  EXPECT_GE(peak_reserved, peak_used);
+
+  // Resetting after free should not count the cached-but-freed block as used.
+  impl_->ResetMemPoolHighWatermarks(device0_);
+  const auto [after_reset_used, after_reset_reserved] =
+      impl_->GetMemPoolPeakMB(device0_);
+  EXPECT_LE(after_reset_used, base_used);
+  EXPECT_GE(after_reset_reserved, 32U);
+
+  impl_->SynchronizeStream(stream);
+  impl_->DestroyStream(stream);
+}
+
+TEST_F(StreamGuardTest, AsyncAllocatorBoundedBestFitReusesNearbySizes) {
+  core::Stream *stream = impl_->CreateStream(device0_);
+  ASSERT_NE(stream, nullptr);
+
+  constexpr size_t kLargeBytes = 1024ULL * 1024ULL;
+  void *p_large = nullptr;
+  impl_->MallocAsync(&p_large, kLargeBytes, stream);
+  ASSERT_NE(p_large, nullptr);
+  impl_->FreeAsync(p_large, stream);
+
+  // 900 KiB fits within 1 MiB (900 KiB * 1.25 = 1125 KiB >= 1024 KiB).
+  void *p_near = nullptr;
+  impl_->MallocAsync(&p_near, 900ULL * 1024ULL, stream);
+  EXPECT_EQ(p_near, p_large);
+  impl_->FreeAsync(p_near, stream);
+
+  // 16 KiB exceeds the bounded waste slack (max_fit = 20 KiB < 1 MiB), so it
+  // must not pin the 1 MiB block.
+  void *p_small = nullptr;
+  impl_->MallocAsync(&p_small, 16ULL * 1024ULL, stream);
+  ASSERT_NE(p_small, nullptr);
+  EXPECT_NE(p_small, p_large);
+
+  // The original 1 MiB block remains reusable with its true tracked capacity.
+  void *p_large_again = nullptr;
+  impl_->MallocAsync(&p_large_again, kLargeBytes, stream);
+  EXPECT_EQ(p_large_again, p_large);
+
+  impl_->FreeAsync(p_small, stream);
+  impl_->FreeAsync(p_large_again, stream);
+  impl_->SynchronizeStream(stream);
+  impl_->DestroyStream(stream);
+}
+
+TEST_F(StreamGuardTest, AsyncAllocatorPeakDoesNotSpikeAfterStreamFlush) {
+  core::Stream *stream = impl_->CreateStream(device0_);
+  ASSERT_NE(stream, nullptr);
+
+  impl_->ResetMemPoolHighWatermarks(device0_);
+  const auto [base_used, base_reserved] = impl_->GetMemPoolPeakMB(device0_);
+  (void)base_reserved;
+
+  constexpr size_t kChunkBytes = 32ULL * 1024ULL * 1024ULL;
+  void *ptr = nullptr;
+  impl_->MallocAsync(&ptr, kChunkBytes, stream);
+  ASSERT_NE(ptr, nullptr);
+  impl_->FreeAsync(ptr, stream);
+  impl_->SynchronizeStream(stream);
+
+  // Reset while the 32 MB block is cached on `stream`, then destroy `stream`.
+  impl_->ResetMemPoolHighWatermarks(device0_);
+  impl_->DestroyStream(stream);
+  impl_->SynchronizeDevice(device0_);
+
+  const auto [after_flush_used, after_flush_reserved] =
+      impl_->GetMemPoolPeakMB(device0_);
+  (void)after_flush_reserved;
+  EXPECT_LE(after_flush_used, base_used + 1U);
+}
+
+TEST_F(StreamGuardTest, AsyncAllocatorConcurrentAllocAndStreamDestroy) {
+  constexpr int kThreads = 4;
+  constexpr int kIters = 16;
+  std::atomic<bool> failed{false};
+  std::vector<std::thread> workers;
+  workers.reserve(kThreads);
+  for (int t = 0; t < kThreads; ++t) {
+    workers.emplace_back([&, t] {
+      for (int i = 0; i < kIters; ++i) {
+        core::Stream *stream = impl_->CreateStream(device0_);
+        if (stream == nullptr) {
+          failed = true;
+          return;
+        }
+        const size_t bytes = 4096ULL * static_cast<size_t>((t + i) % 17 + 1);
+        void *p = nullptr;
+        impl_->MallocAsync(&p, bytes, stream);
+        if (p == nullptr) {
+          failed = true;
+          impl_->DestroyStream(stream);
+          return;
+        }
+        impl_->FreeAsync(p, stream);
+        impl_->SynchronizeStream(stream);
+        impl_->DestroyStream(stream);
+      }
+    });
+  }
+  for (auto &w : workers) {
+    w.join();
+  }
+  EXPECT_FALSE(failed.load());
+}
+
+TEST(DeviceGuardTest, SkipsRedundantSetDeviceCalls) {
+  struct CountingGuardImpl final : public core::DeviceGuardImpl {
+    Device GetDevice() const override { return current; }
+    void SetDevice(Device device) const override {
+      ++set_device_calls;
+      current = device;
+    }
+    Device::DeviceType Type() const override {
+      return Device::DeviceType::kPrivateUse1;
+    }
+    void Malloc(void **, size_t) override {}
+    void Free(void *) override {}
+    void Memcpy(void *, const void *, size_t, core::MemcpyKind) override {}
+
+    mutable Device current{Device::DeviceType::kPrivateUse1, 0};
+    mutable int set_device_calls = 0;
+  };
+
+  auto &reg = core::DeviceGuardImplRegistry::Instance();
+  if (reg.Has(Device::DeviceType::kPrivateUse1)) {
+    GTEST_SKIP() << "PrivateUse1 DeviceGuardImpl already registered";
+  }
+  auto impl = std::make_unique<CountingGuardImpl>();
+  auto *raw = impl.get();
+  reg.Register(Device::DeviceType::kPrivateUse1, std::move(impl));
+
+  const Device d0{Device::DeviceType::kPrivateUse1, 0};
+  const Device d1{Device::DeviceType::kPrivateUse1, 1};
+  {
+    core::DeviceGuard g(d0);
+    EXPECT_EQ(g.original_device(), d0);
+    EXPECT_EQ(g.current_device(), d0);
+    EXPECT_EQ(raw->set_device_calls, 0);
+    g.SetDevice(d0);
+    EXPECT_EQ(raw->set_device_calls, 0);
+  }
+  EXPECT_EQ(raw->set_device_calls, 0);
+  EXPECT_EQ(raw->current, d0);
+
+  {
+    core::DeviceGuard g(d1);
+    EXPECT_EQ(g.original_device(), d0);
+    EXPECT_EQ(g.current_device(), d1);
+    EXPECT_EQ(raw->set_device_calls, 1);
+    EXPECT_EQ(raw->current, d1);
+    g.SetDevice(d1);
+    EXPECT_EQ(raw->set_device_calls, 1);
+  }
+  EXPECT_EQ(raw->set_device_calls, 2);
+  EXPECT_EQ(raw->current, d0);
+
+  {
+    core::DeviceGuard g(d0);
+    EXPECT_EQ(raw->set_device_calls, 2);
+    g.SetDevice(d1);
+    EXPECT_EQ(raw->set_device_calls, 3);
+    g.SetDevice(d0);
+    EXPECT_EQ(raw->set_device_calls, 4);
+  }
+  EXPECT_EQ(raw->set_device_calls, 4);
+  EXPECT_EQ(raw->current, d0);
 }
 
 }  // namespace
