@@ -1,0 +1,348 @@
+[==========] Running 143 tests from 19 test suites.
+[----------] Global test environment set-up.
+[----------] 1 test from ActivationCheckpointGuardTest
+[ RUN      ] ActivationCheckpointGuardTest.RestoresPropagationAfterException
+[       OK ] ActivationCheckpointGuardTest.RestoresPropagationAfterException (0 ms)
+[----------] 1 test from ActivationCheckpointGuardTest (0 ms total)
+
+[----------] 3 tests from CUDA/ActivationCheckpointTest
+[ RUN      ] CUDA/ActivationCheckpointTest.NestedFunctionsPreserveSavedTensorsAndGradients/0
+[       OK ] CUDA/ActivationCheckpointTest.NestedFunctionsPreserveSavedTensorsAndGradients/0 (88 ms)
+[ RUN      ] CUDA/ActivationCheckpointTest.ScalarAndNullSavedEntriesRemainDistinct/0
+[       OK ] CUDA/ActivationCheckpointTest.ScalarAndNullSavedEntriesRemainDistinct/0 (0 ms)
+[ RUN      ] CUDA/ActivationCheckpointTest.PropagationDoesNotLeakIntoNestedFunctions/0
+[       OK ] CUDA/ActivationCheckpointTest.PropagationDoesNotLeakIntoNestedFunctions/0 (0 ms)
+[----------] 3 tests from CUDA/ActivationCheckpointTest (88 ms total)
+
+[----------] 47 tests from CUDA/AutogradForwardTest
+[ RUN      ] CUDA/AutogradForwardTest.SavedOutputIsPackedWithoutAutogradMeta/0
+[       OK ] CUDA/AutogradForwardTest.SavedOutputIsPackedWithoutAutogradMeta/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.FunctionCtxNeedsInputGradAndSaveForBackward/0
+[       OK ] CUDA/AutogradForwardTest.FunctionCtxNeedsInputGradAndSaveForBackward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.MarkNonDifferentiableOutput/0
+[       OK ] CUDA/AutogradForwardTest.MarkNonDifferentiableOutput/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.FunctionCtxSavedTensorHooksPackAndUnpack/0
+[       OK ] CUDA/AutogradForwardTest.FunctionCtxSavedTensorHooksPackAndUnpack/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.FunctionCtxRecordsForwardAutocastContext/0
+[       OK ] CUDA/AutogradForwardTest.FunctionCtxRecordsForwardAutocastContext/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.FunctionCtxRestoresForwardAutocastContextForRecompute/0
+[       OK ] CUDA/AutogradForwardTest.FunctionCtxRestoresForwardAutocastContextForRecompute/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.AutocastGuardRestoresCallerContextAfterForwardAutocastContext/0
+[       OK ] CUDA/AutogradForwardTest.AutocastGuardRestoresCallerContextAfterForwardAutocastContext/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.AddForward/0
+[       OK ] CUDA/AutogradForwardTest.AddForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.SubForward/0
+[       OK ] CUDA/AutogradForwardTest.SubForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.MulForward/0
+[       OK ] CUDA/AutogradForwardTest.MulForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.DivForward/0
+[       OK ] CUDA/AutogradForwardTest.DivForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.NegForward/0
+[       OK ] CUDA/AutogradForwardTest.NegForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.SinForward/0
+[       OK ] CUDA/AutogradForwardTest.SinForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.CosForward/0
+[       OK ] CUDA/AutogradForwardTest.CosForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.TanhForward/0
+[       OK ] CUDA/AutogradForwardTest.TanhForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.ExpForward/0
+[       OK ] CUDA/AutogradForwardTest.ExpForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.LogForward/0
+[       OK ] CUDA/AutogradForwardTest.LogForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.ReciprocalForward/0
+[       OK ] CUDA/AutogradForwardTest.ReciprocalForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.PowForward/0
+[       OK ] CUDA/AutogradForwardTest.PowForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.RsqrtForward/0
+[       OK ] CUDA/AutogradForwardTest.RsqrtForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.SigmoidForward/0
+[       OK ] CUDA/AutogradForwardTest.SigmoidForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.MatmulForward/0
+[       OK ] CUDA/AutogradForwardTest.MatmulForward/0 (59 ms)
+[ RUN      ] CUDA/AutogradForwardTest.SumForward/0
+[       OK ] CUDA/AutogradForwardTest.SumForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.MeanForward/0
+[       OK ] CUDA/AutogradForwardTest.MeanForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.MaxForward/0
+[       OK ] CUDA/AutogradForwardTest.MaxForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.MinForward/0
+[       OK ] CUDA/AutogradForwardTest.MinForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.SoftmaxForward/0
+[       OK ] CUDA/AutogradForwardTest.SoftmaxForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.LayerNormForward/0
+[       OK ] CUDA/AutogradForwardTest.LayerNormForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.LinearForward/0
+[       OK ] CUDA/AutogradForwardTest.LinearForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.TransposeForward/0
+[       OK ] CUDA/AutogradForwardTest.TransposeForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.SliceForward/0
+[       OK ] CUDA/AutogradForwardTest.SliceForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.SplitForward/0
+[       OK ] CUDA/AutogradForwardTest.SplitForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.ConcatForward/0
+[       OK ] CUDA/AutogradForwardTest.ConcatForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.StackForward/0
+[       OK ] CUDA/AutogradForwardTest.StackForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.TrilForward/0
+[       OK ] CUDA/AutogradForwardTest.TrilForward/0 (1 ms)
+[ RUN      ] CUDA/AutogradForwardTest.TriuForward/0
+[       OK ] CUDA/AutogradForwardTest.TriuForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.OuterForward/0
+[       OK ] CUDA/AutogradForwardTest.OuterForward/0 (2 ms)
+[ RUN      ] CUDA/AutogradForwardTest.AddScalarForward/0
+[       OK ] CUDA/AutogradForwardTest.AddScalarForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.MulScalarForward/0
+[       OK ] CUDA/AutogradForwardTest.MulScalarForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.LtForward/0
+[       OK ] CUDA/AutogradForwardTest.LtForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.LeForward/0
+[       OK ] CUDA/AutogradForwardTest.LeForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.GtForward/0
+[       OK ] CUDA/AutogradForwardTest.GtForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.GeForward/0
+[       OK ] CUDA/AutogradForwardTest.GeForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.EqualsForward/0
+[       OK ] CUDA/AutogradForwardTest.EqualsForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.AndForward/0
+[       OK ] CUDA/AutogradForwardTest.AndForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.OrForward/0
+[       OK ] CUDA/AutogradForwardTest.OrForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.NoOpForward/0
+[       OK ] CUDA/AutogradForwardTest.NoOpForward/0 (0 ms)
+[----------] 47 tests from CUDA/AutogradForwardTest (67 ms total)
+
+[----------] 2 tests from CUDA/AutogradBackwardTest
+[ RUN      ] CUDA/AutogradBackwardTest.AddBackward/0
+[       OK ] CUDA/AutogradBackwardTest.AddBackward/0 (0 ms)
+[ RUN      ] CUDA/AutogradBackwardTest.MulBackward/0
+[       OK ] CUDA/AutogradBackwardTest.MulBackward/0 (0 ms)
+[----------] 2 tests from CUDA/AutogradBackwardTest (0 ms total)
+
+[----------] 19 tests from CUDA/AutogradElementwiseBackwardTest
+[ RUN      ] CUDA/AutogradElementwiseBackwardTest.SwiGLUForwardBackward/0
+[       OK ] CUDA/AutogradElementwiseBackwardTest.SwiGLUForwardBackward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseBackwardTest.SwiGLUAutocastBackward/0
+[       OK ] CUDA/AutogradElementwiseBackwardTest.SwiGLUAutocastBackward/0 (4 ms)
+[ RUN      ] CUDA/AutogradElementwiseBackwardTest.AddBackward/0
+[       OK ] CUDA/AutogradElementwiseBackwardTest.AddBackward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseBackwardTest.SubBackward/0
+[       OK ] CUDA/AutogradElementwiseBackwardTest.SubBackward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseBackwardTest.MulBackward/0
+[       OK ] CUDA/AutogradElementwiseBackwardTest.MulBackward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseBackwardTest.Float32MulBroadcastBackwardAcrossLogicalWarps/0
+[       OK ] CUDA/AutogradElementwiseBackwardTest.Float32MulBroadcastBackwardAcrossLogicalWarps/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseBackwardTest.Float32MulBroadcastBackwardPartialLogicalWarps/0
+[       OK ] CUDA/AutogradElementwiseBackwardTest.Float32MulBroadcastBackwardPartialLogicalWarps/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseBackwardTest.BFloat16MulBroadcastBackwardLargeBlock/0
+[       OK ] CUDA/AutogradElementwiseBackwardTest.BFloat16MulBroadcastBackwardLargeBlock/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseBackwardTest.DivBackward/0
+[       OK ] CUDA/AutogradElementwiseBackwardTest.DivBackward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseBackwardTest.NegBackward/0
+[       OK ] CUDA/AutogradElementwiseBackwardTest.NegBackward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseBackwardTest.SinBackward/0
+[       OK ] CUDA/AutogradElementwiseBackwardTest.SinBackward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseBackwardTest.CosBackward/0
+[       OK ] CUDA/AutogradElementwiseBackwardTest.CosBackward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseBackwardTest.TanhBackward/0
+[       OK ] CUDA/AutogradElementwiseBackwardTest.TanhBackward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseBackwardTest.ExpBackward/0
+[       OK ] CUDA/AutogradElementwiseBackwardTest.ExpBackward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseBackwardTest.ExpBackwardAccumulatesIntoLeaf/0
+[       OK ] CUDA/AutogradElementwiseBackwardTest.ExpBackwardAccumulatesIntoLeaf/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseBackwardTest.LogBackward/0
+[       OK ] CUDA/AutogradElementwiseBackwardTest.LogBackward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseBackwardTest.ReciprocalBackward/0
+[       OK ] CUDA/AutogradElementwiseBackwardTest.ReciprocalBackward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseBackwardTest.PowBackward/0
+[       OK ] CUDA/AutogradElementwiseBackwardTest.PowBackward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseBackwardTest.RsqrtBackward/0
+[       OK ] CUDA/AutogradElementwiseBackwardTest.RsqrtBackward/0 (0 ms)
+[----------] 19 tests from CUDA/AutogradElementwiseBackwardTest (7 ms total)
+
+[----------] 23 tests from CUDA/AutogradElementwiseForwardTest
+[ RUN      ] CUDA/AutogradElementwiseForwardTest.AddForward/0
+[       OK ] CUDA/AutogradElementwiseForwardTest.AddForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseForwardTest.SubForward/0
+[       OK ] CUDA/AutogradElementwiseForwardTest.SubForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseForwardTest.MulForward/0
+[       OK ] CUDA/AutogradElementwiseForwardTest.MulForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseForwardTest.DivForward/0
+[       OK ] CUDA/AutogradElementwiseForwardTest.DivForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseForwardTest.NegForward/0
+[       OK ] CUDA/AutogradElementwiseForwardTest.NegForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseForwardTest.SinForward/0
+[       OK ] CUDA/AutogradElementwiseForwardTest.SinForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseForwardTest.CosForward/0
+[       OK ] CUDA/AutogradElementwiseForwardTest.CosForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseForwardTest.TanhForward/0
+[       OK ] CUDA/AutogradElementwiseForwardTest.TanhForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseForwardTest.ExpForward/0
+[       OK ] CUDA/AutogradElementwiseForwardTest.ExpForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseForwardTest.LogForward/0
+[       OK ] CUDA/AutogradElementwiseForwardTest.LogForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseForwardTest.ReciprocalForward/0
+[       OK ] CUDA/AutogradElementwiseForwardTest.ReciprocalForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseForwardTest.PowForward/0
+[       OK ] CUDA/AutogradElementwiseForwardTest.PowForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseForwardTest.RsqrtForward/0
+[       OK ] CUDA/AutogradElementwiseForwardTest.RsqrtForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseForwardTest.SigmoidForward/0
+[       OK ] CUDA/AutogradElementwiseForwardTest.SigmoidForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseForwardTest.AddScalarForward/0
+[       OK ] CUDA/AutogradElementwiseForwardTest.AddScalarForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseForwardTest.MulScalarForward/0
+[       OK ] CUDA/AutogradElementwiseForwardTest.MulScalarForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseForwardTest.LtForward/0
+[       OK ] CUDA/AutogradElementwiseForwardTest.LtForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseForwardTest.LeForward/0
+[       OK ] CUDA/AutogradElementwiseForwardTest.LeForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseForwardTest.GtForward/0
+[       OK ] CUDA/AutogradElementwiseForwardTest.GtForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseForwardTest.GeForward/0
+[       OK ] CUDA/AutogradElementwiseForwardTest.GeForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseForwardTest.EqualsForward/0
+[       OK ] CUDA/AutogradElementwiseForwardTest.EqualsForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseForwardTest.AndForward/0
+[       OK ] CUDA/AutogradElementwiseForwardTest.AndForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseForwardTest.OrForward/0
+[       OK ] CUDA/AutogradElementwiseForwardTest.OrForward/0 (0 ms)
+[----------] 23 tests from CUDA/AutogradElementwiseForwardTest (0 ms total)
+
+[----------] 3 tests from CUDA/AutogradLinearBackwardTest
+[ RUN      ] CUDA/AutogradLinearBackwardTest.LinearBackward/0
+[       OK ] CUDA/AutogradLinearBackwardTest.LinearBackward/0 (11 ms)
+[ RUN      ] CUDA/AutogradLinearBackwardTest.LinearBackwardNoBias/0
+[       OK ] CUDA/AutogradLinearBackwardTest.LinearBackwardNoBias/0 (0 ms)
+[ RUN      ] CUDA/AutogradLinearBackwardTest.RawLinearSupportsBothWeightLayouts/0
+[       OK ] CUDA/AutogradLinearBackwardTest.RawLinearSupportsBothWeightLayouts/0 (0 ms)
+[----------] 3 tests from CUDA/AutogradLinearBackwardTest (11 ms total)
+
+[----------] 3 tests from CUDA/AutogradLinearForwardTest
+[ RUN      ] CUDA/AutogradLinearForwardTest.LinearForward/0
+[       OK ] CUDA/AutogradLinearForwardTest.LinearForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradLinearForwardTest.LinearNoBias/0
+[       OK ] CUDA/AutogradLinearForwardTest.LinearNoBias/0 (3 ms)
+[ RUN      ] CUDA/AutogradLinearForwardTest.LinearBatch/0
+[       OK ] CUDA/AutogradLinearForwardTest.LinearBatch/0 (0 ms)
+[----------] 3 tests from CUDA/AutogradLinearForwardTest (3 ms total)
+
+[----------] 1 test from CUDA/AutogradLossTest
+[ RUN      ] CUDA/AutogradLossTest.CrossEntropyForwardAndBackwardValues/0
+[       OK ] CUDA/AutogradLossTest.CrossEntropyForwardAndBackwardValues/0 (0 ms)
+[----------] 1 test from CUDA/AutogradLossTest (0 ms total)
+
+[----------] 3 tests from CUDA/AutogradMatmulBackwardTest
+[ RUN      ] CUDA/AutogradMatmulBackwardTest.MatmulBackward/0
+[       OK ] CUDA/AutogradMatmulBackwardTest.MatmulBackward/0 (0 ms)
+[ RUN      ] CUDA/AutogradMatmulBackwardTest.MatmulBackwardSquare/0
+[       OK ] CUDA/AutogradMatmulBackwardTest.MatmulBackwardSquare/0 (0 ms)
+[ RUN      ] CUDA/AutogradMatmulBackwardTest.MatmulBackwardDifferentShapes/0
+[       OK ] CUDA/AutogradMatmulBackwardTest.MatmulBackwardDifferentShapes/0 (0 ms)
+[----------] 3 tests from CUDA/AutogradMatmulBackwardTest (0 ms total)
+
+[----------] 4 tests from CUDA/AutogradMatmulForwardTest
+[ RUN      ] CUDA/AutogradMatmulForwardTest.MatmulForward/0
+[       OK ] CUDA/AutogradMatmulForwardTest.MatmulForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradMatmulForwardTest.MatmulDifferentShapes/0
+[       OK ] CUDA/AutogradMatmulForwardTest.MatmulDifferentShapes/0 (0 ms)
+[ RUN      ] CUDA/AutogradMatmulForwardTest.MatmulBatch/0
+[       OK ] CUDA/AutogradMatmulForwardTest.MatmulBatch/0 (0 ms)
+[ RUN      ] CUDA/AutogradMatmulForwardTest.MatmulSquare/0
+[       OK ] CUDA/AutogradMatmulForwardTest.MatmulSquare/0 (0 ms)
+[----------] 4 tests from CUDA/AutogradMatmulForwardTest (0 ms total)
+
+[----------] 2 tests from CUDA/AutogradNormalizationBackwardTest
+[ RUN      ] CUDA/AutogradNormalizationBackwardTest.LayerNormBackward/0
+[       OK ] CUDA/AutogradNormalizationBackwardTest.LayerNormBackward/0 (0 ms)
+[ RUN      ] CUDA/AutogradNormalizationBackwardTest.LayerNormBackwardZeroBias/0
+[       OK ] CUDA/AutogradNormalizationBackwardTest.LayerNormBackwardZeroBias/0 (0 ms)
+[----------] 2 tests from CUDA/AutogradNormalizationBackwardTest (0 ms total)
+
+[----------] 4 tests from CUDA/AutogradNormalizationForwardTest
+[ RUN      ] CUDA/AutogradNormalizationForwardTest.LayerNormForward/0
+[       OK ] CUDA/AutogradNormalizationForwardTest.LayerNormForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradNormalizationForwardTest.LayerNormAutocastPromotesInputsToFp32/0
+[       OK ] CUDA/AutogradNormalizationForwardTest.LayerNormAutocastPromotesInputsToFp32/0 (0 ms)
+[ RUN      ] CUDA/AutogradNormalizationForwardTest.LayerNormZeroBias/0
+[       OK ] CUDA/AutogradNormalizationForwardTest.LayerNormZeroBias/0 (0 ms)
+[ RUN      ] CUDA/AutogradNormalizationForwardTest.LayerNormThreeDim/0
+[       OK ] CUDA/AutogradNormalizationForwardTest.LayerNormThreeDim/0 (0 ms)
+[----------] 4 tests from CUDA/AutogradNormalizationForwardTest (0 ms total)
+
+[----------] 6 tests from CUDA/AutogradReductionBackwardTest
+[ RUN      ] CUDA/AutogradReductionBackwardTest.SumBackward/0
+[       OK ] CUDA/AutogradReductionBackwardTest.SumBackward/0 (0 ms)
+[ RUN      ] CUDA/AutogradReductionBackwardTest.MeanBackward/0
+[       OK ] CUDA/AutogradReductionBackwardTest.MeanBackward/0 (0 ms)
+[ RUN      ] CUDA/AutogradReductionBackwardTest.MaxBackward/0
+[       OK ] CUDA/AutogradReductionBackwardTest.MaxBackward/0 (0 ms)
+[ RUN      ] CUDA/AutogradReductionBackwardTest.MinBackward/0
+[       OK ] CUDA/AutogradReductionBackwardTest.MinBackward/0 (0 ms)
+[ RUN      ] CUDA/AutogradReductionBackwardTest.SumBackwardKeepDim/0
+[       OK ] CUDA/AutogradReductionBackwardTest.SumBackwardKeepDim/0 (0 ms)
+[ RUN      ] CUDA/AutogradReductionBackwardTest.MeanBackwardKeepDim/0
+[       OK ] CUDA/AutogradReductionBackwardTest.MeanBackwardKeepDim/0 (0 ms)
+[----------] 6 tests from CUDA/AutogradReductionBackwardTest (0 ms total)
+
+[----------] 6 tests from CUDA/AutogradReductionForwardTest
+[ RUN      ] CUDA/AutogradReductionForwardTest.SumForward/0
+[       OK ] CUDA/AutogradReductionForwardTest.SumForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradReductionForwardTest.MeanForward/0
+[       OK ] CUDA/AutogradReductionForwardTest.MeanForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradReductionForwardTest.MaxForward/0
+[       OK ] CUDA/AutogradReductionForwardTest.MaxForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradReductionForwardTest.MinForward/0
+[       OK ] CUDA/AutogradReductionForwardTest.MinForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradReductionForwardTest.SumKeepDim/0
+[       OK ] CUDA/AutogradReductionForwardTest.SumKeepDim/0 (0 ms)
+[ RUN      ] CUDA/AutogradReductionForwardTest.MeanKeepDim/0
+[       OK ] CUDA/AutogradReductionForwardTest.MeanKeepDim/0 (0 ms)
+[----------] 6 tests from CUDA/AutogradReductionForwardTest (0 ms total)
+
+[----------] 2 tests from CUDA/AutogradSoftmaxBackwardTest
+[ RUN      ] CUDA/AutogradSoftmaxBackwardTest.SoftmaxBackward/0
+[       OK ] CUDA/AutogradSoftmaxBackwardTest.SoftmaxBackward/0 (0 ms)
+[ RUN      ] CUDA/AutogradSoftmaxBackwardTest.SoftmaxBackwardDim0/0
+[       OK ] CUDA/AutogradSoftmaxBackwardTest.SoftmaxBackwardDim0/0 (0 ms)
+[----------] 2 tests from CUDA/AutogradSoftmaxBackwardTest (0 ms total)
+
+[----------] 3 tests from CUDA/AutogradSoftmaxForwardTest
+[ RUN      ] CUDA/AutogradSoftmaxForwardTest.SoftmaxForward/0
+[       OK ] CUDA/AutogradSoftmaxForwardTest.SoftmaxForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradSoftmaxForwardTest.SoftmaxDim0/0
+[       OK ] CUDA/AutogradSoftmaxForwardTest.SoftmaxDim0/0 (0 ms)
+[ RUN      ] CUDA/AutogradSoftmaxForwardTest.SoftmaxLastDim/0
+[       OK ] CUDA/AutogradSoftmaxForwardTest.SoftmaxLastDim/0 (0 ms)
+[----------] 3 tests from CUDA/AutogradSoftmaxForwardTest (0 ms total)
+
+[----------] 4 tests from CUDA/AutogradTransformBackwardTest
+[ RUN      ] CUDA/AutogradTransformBackwardTest.TransposeBackward/0
+[       OK ] CUDA/AutogradTransformBackwardTest.TransposeBackward/0 (0 ms)
+[ RUN      ] CUDA/AutogradTransformBackwardTest.SplitBackwardValues/0
+[       OK ] CUDA/AutogradTransformBackwardTest.SplitBackwardValues/0 (0 ms)
+[ RUN      ] CUDA/AutogradTransformBackwardTest.StackBackwardValues/0
+[       OK ] CUDA/AutogradTransformBackwardTest.StackBackwardValues/0 (0 ms)
+[ RUN      ] CUDA/AutogradTransformBackwardTest.ConcatBackwardValues/0
+[       OK ] CUDA/AutogradTransformBackwardTest.ConcatBackwardValues/0 (0 ms)
+[----------] 4 tests from CUDA/AutogradTransformBackwardTest (0 ms total)
+
+[----------] 7 tests from CUDA/AutogradTransformForwardTest
+[ RUN      ] CUDA/AutogradTransformForwardTest.TransposeForward/0
+[       OK ] CUDA/AutogradTransformForwardTest.TransposeForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradTransformForwardTest.SliceForward/0
+[       OK ] CUDA/AutogradTransformForwardTest.SliceForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradTransformForwardTest.SplitForward/0
+[       OK ] CUDA/AutogradTransformForwardTest.SplitForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradTransformForwardTest.ConcatForward/0
+[       OK ] CUDA/AutogradTransformForwardTest.ConcatForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradTransformForwardTest.StackForward/0
+[       OK ] CUDA/AutogradTransformForwardTest.StackForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradTransformForwardTest.TrilForward/0
+[       OK ] CUDA/AutogradTransformForwardTest.TrilForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradTransformForwardTest.TriuForward/0
+[       OK ] CUDA/AutogradTransformForwardTest.TriuForward/0 (0 ms)
+[----------] 7 tests from CUDA/AutogradTransformForwardTest (0 ms total)
+
+[----------] Global test environment tear-down
+[==========] 143 tests from 19 test suites ran. (182 ms total)
+[  PASSED  ] 143 tests.

@@ -1,0 +1,10 @@
+E20261210 01:34:27.787490 139979636531200 main.cc:754] step    1/5 | train loss 4.638884 | lr 1.00e-04 | (229.60 ms | 17840 tok/s | peak used:  6418 MB | peak reserved:  6720 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261210 01:34:27.887589 139979636531200 main.cc:754] step    2/5 | train loss 4.597893 | lr 1.00e-04 | (99.58 ms | 41132 tok/s | peak used:  6418 MB | peak reserved:  6720 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261210 01:34:27.984688 139979636531200 main.cc:754] step    3/5 | train loss 4.619952 | lr 1.00e-04 | (97.04 ms | 42210 tok/s | peak used:  6418 MB | peak reserved:  6720 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261210 01:34:28.081443 139979636531200 main.cc:754] step    4/5 | train loss 4.515414 | lr 1.00e-04 | (96.68 ms | 42366 tok/s | peak used:  6418 MB | peak reserved:  6720 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+E20261210 01:34:28.178178 139979636531200 main.cc:754] step    5/5 | train loss 4.177652 | lr 1.00e-04 | (96.68 ms | 42368 tok/s | peak used:  6418 MB | peak reserved:  6720 MB, DP=1, TP=1, SP=1, CP=1, PP=1)
+Collecting data...
+Generating '/tmp/nsys-report-2060.qdstrm'
+[1/1] [0%                          ] nsys_gpt2_bf16_fb1.nsys-rep[1/1] [0%                          ] nsys_gpt2_bf16_fb1.nsys-rep[1/1] [0%                          ] nsys_gpt2_bf16_fb1.nsys-rep[1/1] [==20%                       ] nsys_gpt2_bf16_fb1.nsys-rep[1/1] [==========49%               ] nsys_gpt2_bf16_fb1.nsys-rep[1/1] [==================76%       ] nsys_gpt2_bf16_fb1.nsys-rep[1/1] [========================100%] nsys_gpt2_bf16_fb1.nsys-rep[1/1] [========================100%] nsys_gpt2_bf16_fb1.nsys-rep
+Generated:
+    /data/work/logs_2ea9ff1_4090/nsys_gpt2_bf16_fb1.nsys-rep

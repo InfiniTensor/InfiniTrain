@@ -1,0 +1,1906 @@
+Command exited with code 1.
+
+Command output:
+[{"conclusion":"","databaseId":48326509842,"status":"in_progress","url":"https://github.com/determine123/InfiniTrain/actions/runs/48326509842","workflowName":"CPU Verify (train1)"},{"conclusion":"","databaseId":48326431791,"status":"in_progress","url":"https://github.com/determine123/InfiniTrain/actions/runs/48326431791","workflowName":"clang-tidy"},{"conclusion":"","databaseId":48326431748,"status":"in_progress","url":"https://github.com/determine123/InfiniTrain/actions/runs/48326431748","workflowName":"IWYU"},{"conclusion":"success","databaseId":48326431723,"status":"completed","url":"https://github.com/determine123/InfiniTrain/actions/runs/48326431723","workflowName":"Format Check"}]
+=== UPLOAD FINAL BUNDLE 2ea9ff1 ===
+Warning: Permanently added '[39.145.28.59]:32222' (ED25519) to the list of known hosts.
+Warning: Permanently added '[39.145.28.59]:32222' (ED25519) to the list of known hosts.
+HEAD is now at 69597d7c fix: wrap Sgemv dims cleanly and isolate autograd test chains
+From /tmp/final_work.bundle
+ * branch              HEAD       -> FETCH_HEAD
+Previous HEAD position was 69597d7c fix: wrap Sgemv dims cleanly and isolate autograd test chains
+HEAD is now at 2ea9ff10 fix: guard non-contiguous BinaryBackward on CPU and isolate test assertions with NoGradGuard
+2ea9ff10b8da15f9c964d830f128fb7f2f31457d
+Wed Dec  9 14:40:16 2026       
++-----------------------------------------------------------------------------------------+
+| NVIDIA-SMI 610.43.02              KMD Version: 610.43.02     CUDA UMD Version: 13.3     |
++-----------------------------------------+------------------------+----------------------+
+| GPU  Name                 Persistence-M | Bus-Id          Disp.A | Volatile Uncorr. ECC |
+| Fan  Temp   Perf          Pwr:Usage/Cap |           Memory-Usage | GPU-Util  Compute M. |
+|                                         |                        |               MIG M. |
+|=========================================+========================+======================|
+|   0  NVIDIA GeForce RTX 5090        On  |   00000000:81:00.0 Off |                  N/A |
+|  0%   27C    P8             16W /  575W |       2MiB /  32607MiB |      0%      Default |
+|                                         |                        |                  N/A |
++-----------------------------------------+------------------------+----------------------+
+
++-----------------------------------------------------------------------------------------+
+| Processes:                                                                              |
+|  GPU   GI   CI              PID   Type   Process name                        GPU Memory |
+|        ID   ID                                                               Usage      |
+|=========================================================================================|
+|  No running processes found                                                             |
++-----------------------------------------------------------------------------------------+
+nvcc: NVIDIA (R) Cuda compiler driver
+Copyright (c) 2005-2025 NVIDIA Corporation
+Built on Wed_Jan_15_19:20:09_PST_2025
+Cuda compilation tools, release 12.8, V12.8.61
+Build cuda_12.8.r12.8/compiler.35404655_0
+NVIDIA Nsight Systems version 2024.6.2.225-246235244400v0
+cmake version 3.31.4
+=== CMAKE RELEASE + PROFILE_MODE=ON ===
+-- The CXX compiler identification is GNU 13.3.0
+-- Detecting CXX compiler ABI info
+-- Detecting CXX compiler ABI info - done
+-- Check for working CXX compiler: /usr/bin/c++ - skipped
+-- Detecting CXX compile features
+-- Detecting CXX compile features - done
+-- The C compiler identification is GNU 13.3.0
+-- Detecting C compiler ABI info
+-- Detecting C compiler ABI info - done
+-- Check for working C compiler: /usr/bin/cc - skipped
+-- Detecting C compile features
+-- Detecting C compile features - done
+-- Found Python3: /usr/bin/python3.12 (found version "3.12.3") found components: Interpreter
+-- Performing Test CMAKE_HAVE_LIBC_PTHREAD
+-- Performing Test CMAKE_HAVE_LIBC_PTHREAD - Success
+-- Found Threads: TRUE
+CMake Deprecation Warning at third_party/gflags/CMakeLists.txt:73 (cmake_minimum_required):
+  Compatibility with CMake < 3.10 will be removed from a future version of
+  CMake.
+
+  Update the VERSION argument <min> value.  Or, use the <min>...<max> syntax
+  to tell CMake that the project requires at least <min> but has been updated
+  to work with policies introduced by <max> or earlier.
+
+
+-- Looking for C++ include unistd.h
+-- Looking for C++ include unistd.h - found
+-- Looking for C++ include stdint.h
+-- Looking for C++ include stdint.h - found
+-- Looking for C++ include inttypes.h
+-- Looking for C++ include inttypes.h - found
+-- Looking for C++ include sys/types.h
+-- Looking for C++ include sys/types.h - found
+-- Looking for C++ include sys/stat.h
+-- Looking for C++ include sys/stat.h - found
+-- Looking for C++ include fnmatch.h
+-- Looking for C++ include fnmatch.h - found
+-- Looking for C++ include stddef.h
+-- Looking for C++ include stddef.h - found
+-- Check size of uint32_t
+-- Check size of uint32_t - done
+-- Looking for strtoll
+-- Looking for strtoll - found
+-- Found Unwind: /usr/include/x86_64-linux-gnu (found version "1.6.2")
+-- Looking for _Unwind_Backtrace
+-- Looking for _Unwind_Backtrace - found
+-- Looking for _Unwind_GetIP
+-- Looking for _Unwind_GetIP - found
+-- Looking for unw_get_reg
+-- Looking for unw_get_reg - found
+-- Looking for unw_getcontext
+-- Looking for unw_getcontext - found
+-- Looking for unw_init_local
+-- Looking for unw_init_local - found
+-- Looking for unw_step
+-- Looking for unw_step - found
+-- Looking for C++ include dlfcn.h
+-- Looking for C++ include dlfcn.h - found
+-- Looking for C++ include elf.h
+-- Looking for C++ include elf.h - found
+-- Looking for C++ include glob.h
+-- Looking for C++ include glob.h - found
+-- Looking for C++ include link.h
+-- Looking for C++ include link.h - found
+-- Looking for C++ include pwd.h
+-- Looking for C++ include pwd.h - found
+-- Looking for C++ include sys/exec_elf.h
+-- Looking for C++ include sys/exec_elf.h - not found
+-- Looking for C++ include sys/syscall.h
+-- Looking for C++ include sys/syscall.h - found
+-- Looking for C++ include sys/time.h
+-- Looking for C++ include sys/time.h - found
+-- Looking for C++ include sys/utsname.h
+-- Looking for C++ include sys/utsname.h - found
+-- Looking for C++ include sys/wait.h
+-- Looking for C++ include sys/wait.h - found
+-- Looking for C++ include syscall.h
+-- Looking for C++ include syscall.h - found
+-- Looking for C++ include syslog.h
+-- Looking for C++ include syslog.h - found
+-- Looking for C++ include ucontext.h
+-- Looking for C++ include ucontext.h - found
+-- Check size of mode_t
+-- Check size of mode_t - done
+-- Check size of ssize_t
+-- Check size of ssize_t - done
+-- Looking for dladdr
+-- Looking for dladdr - found
+-- Looking for fcntl
+-- Looking for fcntl - found
+-- Looking for posix_fadvise
+-- Looking for posix_fadvise - found
+-- Looking for pread
+-- Looking for pread - found
+-- Looking for pwrite
+-- Looking for pwrite - found
+-- Looking for sigaction
+-- Looking for sigaction - found
+-- Looking for sigaltstack
+-- Looking for sigaltstack - found
+-- Looking for backtrace
+-- Looking for backtrace - found
+-- Looking for backtrace_symbols
+-- Looking for backtrace_symbols - found
+-- Looking for _chsize_s
+-- Looking for _chsize_s - not found
+-- Looking for UnDecorateSymbolName
+-- Looking for UnDecorateSymbolName - not found
+-- Looking for abi::__cxa_demangle
+-- Looking for abi::__cxa_demangle - found
+-- Looking for __argv
+-- Looking for __argv - not found
+-- Looking for getprogname
+-- Looking for getprogname - not found
+-- Looking for program_invocation_short_name
+-- Looking for program_invocation_short_name - found
+-- Performing Test HAVE___PROGNAME
+-- Performing Test HAVE___PROGNAME - Success
+-- Performing Test HAVE_PC_FROM_UCONTEXT_uc_mcontext_gregs_REG_PC
+-- Performing Test HAVE_PC_FROM_UCONTEXT_uc_mcontext_gregs_REG_PC - Failed
+-- Performing Test HAVE_PC_FROM_UCONTEXT_uc_mcontext_gregs_REG_EIP
+-- Performing Test HAVE_PC_FROM_UCONTEXT_uc_mcontext_gregs_REG_EIP - Failed
+-- Performing Test HAVE_PC_FROM_UCONTEXT_uc_mcontext_gregs_REG_RIP
+-- Performing Test HAVE_PC_FROM_UCONTEXT_uc_mcontext_gregs_REG_RIP - Success
+-- Looking for gmtime_r
+-- Looking for gmtime_r - found
+-- Looking for localtime_r
+-- Looking for localtime_r - found
+-- Performing Test COMPILER_HAS_HIDDEN_VISIBILITY
+-- Performing Test COMPILER_HAS_HIDDEN_VISIBILITY - Success
+-- Performing Test COMPILER_HAS_HIDDEN_INLINE_VISIBILITY
+-- Performing Test COMPILER_HAS_HIDDEN_INLINE_VISIBILITY - Success
+-- Performing Test COMPILER_HAS_DEPRECATED_ATTR
+-- Performing Test COMPILER_HAS_DEPRECATED_ATTR - Success
+-- Found OpenMP_CXX: -fopenmp (found version "4.5")
+-- Found OpenMP: TRUE (found version "4.5")
+-- 
+-- Configured Eigen 3.4.1
+-- 
+-- The CUDA compiler identification is NVIDIA 12.8.61 with host compiler GNU 13.3.0
+-- Detecting CUDA compiler ABI info
+-- Detecting CUDA compiler ABI info - done
+-- Check for working CUDA compiler: /usr/local/cuda/bin/nvcc - skipped
+-- Detecting CUDA compile features
+-- Detecting CUDA compile features - done
+-- Found CUDAToolkit: /usr/local/cuda/targets/x86_64-linux/include (found version "12.8.61")
+-- Configuring done (9.4s)
+-- Generating done (0.1s)
+-- Build files have been written to: /data/work/build_5090
+[1/221] Copying find modules...
+[2/221] Building CXX object third_party/glog/CMakeFiles/glog_internal.dir/src/stacktrace.cc.o
+[3/221] Building CXX object third_party/glog/CMakeFiles/glog_internal.dir/src/demangle.cc.o
+[4/221] Building CXX object third_party/glog/CMakeFiles/glog_internal.dir/src/vlog_is_on.cc.o
+[5/221] Building CXX object third_party/glog/CMakeFiles/glog_internal.dir/src/symbolize.cc.o
+[6/221] Building CXX object third_party/gflags/CMakeFiles/gflags_nothreads_static.dir/src/gflags_reporting.cc.o
+[7/221] Building CXX object third_party/glog/CMakeFiles/glog_internal.dir/src/raw_logging.cc.o
+[8/221] Building CXX object third_party/glog/CMakeFiles/glog_internal.dir/src/flags.cc.o
+[9/221] Building CXX object tests/common/CMakeFiles/test_main.dir/test_main.cc.o
+[10/221] Building CXX object third_party/glog/CMakeFiles/glog_internal.dir/src/utilities.cc.o
+[11/221] Building CXX object third_party/gflags/CMakeFiles/gflags_nothreads_static.dir/src/gflags_completions.cc.o
+[12/221] Building CXX object third_party/glog/CMakeFiles/glog_internal.dir/src/signalhandler.cc.o
+[13/221] Building CXX object third_party/gflags/CMakeFiles/gflags_nothreads_static.dir/src/gflags.cc.o
+[14/221] Linking CXX static library third_party/gflags/libgflags_nothreads.a
+[15/221] Building CXX object third_party/glog/CMakeFiles/glog_internal.dir/src/logging.cc.o
+[16/221] Generating CMakeFiles/glog.cc
+[17/221] Building CXX object CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/accumulate_grad.cc.o
+[18/221] Building CXX object CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/cross_entropy.cc.o
+[19/221] Building CXX object CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/scatter.cc.o
+[20/221] Building CXX object CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/matmul.cc.o
+[21/221] Building CXX object CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/fill.cc.o
+[22/221] Building CXX object CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/gather.cc.o
+[23/221] Building CXX object CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/no_op.cc.o
+[24/221] Building CXX object CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/reduction.cc.o
+[25/221] Building CXX object CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/layernorm.cc.o
+[26/221] Building CXX object CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/concat.cc.o
+[27/221] Building CXX object CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/embedding.cc.o
+[28/221] Building CXX object CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/outer.cc.o
+[29/221] Building CXX object third_party/googletest/googletest/CMakeFiles/gtest.dir/src/gtest-all.cc.o
+[30/221] Building CXX object CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/elementwise.cc.o
+[31/221] Building CXX object CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/sigmoid.cc.o
+[32/221] Building CXX object CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/softmax.cc.o
+[33/221] Building CXX object CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/slice.cc.o
+[34/221] Building CXX object CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/split.cc.o
+[35/221] Building CXX object CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/swiglu.cc.o
+[36/221] Building CXX object CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/stack.cc.o
+[37/221] Building CXX object CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/transform.cc.o
+[38/221] Building CXX object CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/topk.cc.o
+[39/221] Building CXX object CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/linear.cc.o
+[40/221] Building CXX object CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/cast.cc.o
+[41/221] Building CUDA object CMakeFiles/infini_train_cuda_kernels.dir/infini_train/src/kernels/cuda/common/gemm.cu.o
+[42/221] Building CUDA object CMakeFiles/infini_train_cuda_kernels.dir/infini_train/src/kernels/cuda/comm.cu.o
+[43/221] Building CUDA object CMakeFiles/infini_train_cuda_kernels.dir/infini_train/src/kernels/cuda/accumulate_grad.cu.o
+[44/221] Building CUDA object CMakeFiles/infini_train_cuda_kernels.dir/infini_train/src/kernels/cuda/embedding.cu.o
+[45/221] Building CUDA object CMakeFiles/infini_train_cuda_kernels.dir/infini_train/src/kernels/cuda/gather.cu.o
+[46/221] Building CUDA object CMakeFiles/infini_train_cuda_kernels.dir/infini_train/src/kernels/cuda/fill.cu.o
+[47/221] Building CUDA object CMakeFiles/infini_train_cuda_kernels.dir/infini_train/src/kernels/cuda/matmul.cu.o
+[48/221] Building CUDA object CMakeFiles/infini_train_cuda_kernels.dir/infini_train/src/kernels/cuda/outer.cu.o
+[49/221] Building CUDA object CMakeFiles/infini_train_cuda_kernels.dir/infini_train/src/kernels/cuda/no_op.cu.o
+[50/221] Building CUDA object CMakeFiles/infini_train_cuda_kernels.dir/infini_train/src/kernels/cuda/linear.cu.o
+[51/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/autocast.cc.o
+[52/221] Building CUDA object CMakeFiles/infini_train_cuda_kernels.dir/infini_train/src/kernels/cuda/layernorm.cu.o
+[53/221] Building CUDA object CMakeFiles/infini_train_cuda_kernels.dir/infini_train/src/kernels/cuda/cross_entropy.cu.o
+[54/221] Building CUDA object CMakeFiles/infini_train_cuda_kernels.dir/infini_train/src/kernels/cuda/concat.cu.o
+[55/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/autograd/accumulate.cc.o
+[56/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/autograd/activations.cc.o
+[57/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/autograd/comm.cc.o
+[58/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/autograd/elementwise.cc.o
+[59/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/autograd/grad_mode.cc.o
+[60/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/autograd/function_hook.cc.o
+[61/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/autograd/function.cc.o
+[62/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/autograd/gather.cc.o
+[63/221] Building CUDA object CMakeFiles/infini_train_cuda_kernels.dir/infini_train/src/kernels/cuda/reduction.cu.o
+[64/221] Building CUDA object CMakeFiles/infini_train_cuda_kernels.dir/infini_train/src/kernels/cuda/scatter.cu.o
+[65/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/autograd/linear.cc.o
+[66/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/autograd/loss.cc.o
+[67/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/autograd/matmul.cc.o
+[68/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/autograd/no_op.cc.o
+[69/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/autograd/normalization.cc.o
+[70/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/autograd/outer.cc.o
+[71/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/autograd/reduction.cc.o
+[72/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/autograd/scatter.cc.o
+[73/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/autograd/scatter_add.cc.o
+[74/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/autograd/softmax.cc.o
+[75/221] Building CUDA object CMakeFiles/infini_train_cuda_kernels.dir/infini_train/src/kernels/cuda/slice.cu.o
+[76/221] Building CUDA object CMakeFiles/infini_train_cuda_kernels.dir/infini_train/src/kernels/cuda/softmax.cu.o
+[77/221] Building CUDA object CMakeFiles/infini_train_cuda_kernels.dir/infini_train/src/kernels/cuda/swiglu.cu.o
+[78/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/autograd/topk.cc.o
+[79/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/autograd/sparse.cc.o
+[80/221] Building CUDA object CMakeFiles/infini_train_cuda_kernels.dir/infini_train/src/kernels/cuda/topk.cu.o
+[81/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/autograd/transform.cc.o
+[82/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/core/ccl/ccl_utils.cc.o
+[83/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/core/privateuse1_backend.cc.o
+[84/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/checkpoint/load_planner.cc.o
+[85/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/checkpoint/save_planner.cc.o
+[86/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/checkpoint/checkpoint_manager.cc.o
+[87/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/checkpoint/load_strategy.cc.o
+[88/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/core/runtime/cuda/cuda_runtime_common.cc.o
+[89/221] Building CUDA object CMakeFiles/infini_train_cuda_kernels.dir/infini_train/src/kernels/cuda/cast.cu.o
+[90/221] Building CUDA object CMakeFiles/infini_train_cuda_kernels.dir/infini_train/src/kernels/cuda/split.cu.o
+[91/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/core/ccl/ccl.cc.o
+[92/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/core/runtime/stream_guard.cc.o
+[93/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/datatype.cc.o
+[94/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/dispatcher.cc.o
+[95/221] Building CUDA object CMakeFiles/infini_train_cuda_kernels.dir/infini_train/src/kernels/cuda/stack.cu.o
+[96/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/lora/lora_config.cc.o
+[97/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/core/runtime/cpu/cpu_guard_impl.cc.o
+[98/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/checkpoint/checkpoint.cc.o
+[99/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/kernels/common/strided_helper.cc.o
+[100/221] Building CUDA object CMakeFiles/infini_train_cuda_kernels.dir/infini_train/src/kernels/cuda/vocab_parallel_cross_entropy.cu.o
+[101/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/dataloader.cc.o
+[102/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/core/runtime/cuda/cuda_guard_impl.cc.o
+[103/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/core/runtime/device_guard.cc.o
+[104/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/device.cc.o
+[105/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/functional.cc.o
+[106/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/lr_scheduler.cc.o
+[107/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/modules/container.cc.o
+[108/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/init.cc.o
+[109/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/modules/loss.cc.o
+[110/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/lora/lora_linear.cc.o
+[111/221] Building CUDA object CMakeFiles/infini_train_cuda_kernels.dir/infini_train/src/kernels/cuda/transform.cu.o
+[112/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/modules/activations.cc.o
+[113/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/modules/linear.cc.o
+[114/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/modules/normalization.cc.o
+[115/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/modules/sparse.cc.o
+[116/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/lora/lora_parallel_linear.cc.o
+[117/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/modules/transformer/transformer_config.cc.o
+[118/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/modules/transformer/moe/experts.cc.o
+[119/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/modules/transformer/causal_self_attention.cc.o
+[120/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/modules/transformer/moe/token_dispatcher.cc.o
+[121/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/lora/lora_utils.cc.o
+[122/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/modules/transformer/mlp.cc.o
+[123/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/modules/transformer/moe/moe_utils.cc.o
+[124/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/modules/transformer/utils.cc.o
+[125/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/parallel/comm.cc.o
+[126/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/modules/transformer/moe/router.cc.o
+[127/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/modules/transformer/moe/moe_layer.cc.o
+[128/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/parallel/cp/context_parallel.cc.o
+[129/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/modules/module.cc.o
+[130/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/parallel/rank.cc.o
+[131/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/parallel/pp/pipeline_parallel.cc.o
+[132/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/parallel/pp/pipeline_stage.cc.o
+[133/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/modules/transformer/transformer.cc.o
+[134/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/parallel/ddp/distributed_optimizer.cc.o
+[135/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/parallel/pp/send_recv.cc.o
+[136/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/parallel/global.cc.o
+[137/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/parallel/work.cc.o
+[138/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/parallel/parallel_functional.cc.o
+[139/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/parallel/cp/cp_common.cc.o
+[140/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/parallel/data_parallel.cc.o
+[141/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/parallel/ddp/distributed_data_parallel.cc.o
+[142/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/parallel/ddp/reducer.cc.o
+[143/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/utils/precision_check_context.cc.o
+[144/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/parallel/ddp/param_and_grad_buffer.cc.o
+[145/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/utils/string_utils.cc.o
+[146/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/shard_spec.cc.o
+[147/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/utils/strided_feedback.cc.o
+[148/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/utils/precision_check_config.cc.o
+[149/221] Building CXX object CMakeFiles/gpt2.dir/example/common/utils.cc.o
+[150/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/parallel/pp/pipeline_schedule.cc.o
+[151/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/optimizer.cc.o
+[152/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/parallel/utils.cc.o
+[153/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/parallel/process_group.cc.o
+[154/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/utils/global_module_hook_registry.cc.o
+[155/221] Building CXX object CMakeFiles/llama3.dir/example/common/utils.cc.o
+[156/221] Building CXX object third_party/glog/CMakeFiles/glog.dir/CMakeFiles/glog.cc.o
+[157/221] Linking CXX static library lib/libgtest.a
+[158/221] Linking CXX shared library third_party/glog/libglog.so.0.7.1
+[159/221] Creating library symlink third_party/glog/libglog.so.2 third_party/glog/libglog.so
+[160/221] Linking CXX static library libinfini_train_cpu_kernels.a
+[161/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/profiler.cc.o
+[162/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/utils/checkpoint.cc.o
+[163/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/parallel/tensor_parallel.cc.o
+[164/221] Building CXX object CMakeFiles/gpt2.dir/example/common/tiny_shakespeare_dataset.cc.o
+[165/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/utils/precision_checker.cc.o
+[166/221] Building CXX object CMakeFiles/gpt2.dir/example/common/tokenizer.cc.o
+[167/221] Building CXX object CMakeFiles/llama3.dir/example/common/tiny_shakespeare_dataset.cc.o
+[168/221] Building CXX object CMakeFiles/llama3.dir/example/common/tokenizer.cc.o
+[169/221] Building CUDA object CMakeFiles/infini_train_cuda_kernels.dir/infini_train/src/kernels/cuda/elementwise.cu.o
+[170/221] Linking CUDA static library libinfini_train_cuda_kernels.a
+[171/221] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/tensor.cc.o
+[172/221] Linking CXX static library libinfini_train.a
+[173/221] Building CXX object tests/CMakeFiles/test_tensor_cpu.dir/tensor/test_tensor_accelerator_copy.cc.o
+[174/221] Building CXX object tests/CMakeFiles/test_tensor_cpu.dir/tensor/test_tensor.cc.o
+[175/221] Building CXX object CMakeFiles/gpt2.dir/example/gpt2/checkpoint_loader.cc.o
+[176/221] Building CXX object CMakeFiles/llama3.dir/example/llama3/checkpoint_loader.cc.o
+[177/221] Building CXX object CMakeFiles/gpt2.dir/example/gpt2/main.cc.o
+[178/221] Building CXX object tests/CMakeFiles/test_tensor_cpu.dir/tensor/test_tensor_copy.cc.o
+[179/221] Building CXX object tests/CMakeFiles/test_tensor_cpu.dir/common/test_utils.cc.o
+[180/221] Building CXX object tests/CMakeFiles/test_tensor_cpu.dir/tensor/test_tensor_create.cc.o
+[181/221] Linking CXX executable gpt2
+[182/221] Building CXX object tests/CMakeFiles/test_tensor_cpu.dir/tensor/test_view_stride_transpose_bench.cc.o
+[183/221] Building CXX object tests/CMakeFiles/test_tensor_cpu.dir/tensor/test_tensor_delete.cc.o
+[184/221] Building CXX object CMakeFiles/llama3.dir/example/llama3/main.cc.o
+[185/221] Building CXX object tests/CMakeFiles/test_tensor_cuda.dir/tensor/test_tensor.cc.o
+[186/221] Linking CXX executable llama3
+[187/221] Building CXX object tests/CMakeFiles/test_tensor_cpu.dir/tensor/test_view_stride_transpose_golden.cc.o
+[188/221] Building CXX object tests/CMakeFiles/test_tensor_cuda.dir/tensor/test_tensor_accelerator_copy.cc.o
+[189/221] Building CXX object tests/CMakeFiles/test_tensor_cuda.dir/common/test_utils.cc.o
+[190/221] Building CXX object tests/CMakeFiles/test_tensor_cuda.dir/tensor/test_tensor_copy.cc.o
+[191/221] Building CXX object tests/CMakeFiles/test_tensor_cuda.dir/tensor/test_tensor_create.cc.o
+[192/221] Building CXX object tests/CMakeFiles/test_tensor_cuda.dir/tensor/test_tensor_delete.cc.o
+[193/221] Building CXX object tests/CMakeFiles/test_tensor_cuda.dir/tensor/test_view_stride_transpose_bench.cc.o
+[194/221] Building CXX object tests/CMakeFiles/test_tensor_cpu.dir/tensor/test_view_stride_transpose.cc.o
+[195/221] Building CXX object tests/CMakeFiles/test_autograd_cuda.dir/autograd/test_activation_checkpoint.cc.o
+[196/221] Building CXX object tests/CMakeFiles/test_tensor_cuda.dir/tensor/test_view_stride_transpose_golden.cc.o
+[197/221] Linking CXX executable tests/tensor/test_tensor_cpu
+[198/221] Building CXX object tests/CMakeFiles/test_autograd_cuda.dir/autograd/test_autograd_linear_backward.cc.o
+[199/221] Building CXX object tests/CMakeFiles/test_autograd_cuda.dir/autograd/test_autograd_linear_forward.cc.o
+[200/221] Building CXX object tests/CMakeFiles/test_autograd_cuda.dir/autograd/test_autograd_matmul_backward.cc.o
+[201/221] Building CXX object tests/CMakeFiles/test_autograd_cuda.dir/autograd/test_autograd_loss.cc.o
+[202/221] Building CXX object tests/CMakeFiles/test_autograd_cuda.dir/autograd/test_autograd_elementwise_forward.cc.o
+[203/221] Building CXX object tests/CMakeFiles/test_autograd_cuda.dir/autograd/test_autograd_elementwise_backward.cc.o
+[204/221] Building CXX object tests/CMakeFiles/test_autograd_cuda.dir/autograd/test_autograd_matmul_forward.cc.o
+[205/221] Building CXX object tests/CMakeFiles/test_tensor_cuda.dir/tensor/test_view_stride_transpose.cc.o
+[206/221] Building CXX object tests/CMakeFiles/test_autograd_cuda.dir/autograd/test_autograd_normalization_forward.cc.o
+[207/221] Building CXX object tests/CMakeFiles/test_autograd_cuda.dir/autograd/test_autograd_normalization_backward.cc.o
+[208/221] Linking CXX executable tests/tensor/test_tensor_cuda
+[209/221] Building CXX object tests/CMakeFiles/test_autograd_cuda.dir/autograd/test_autograd_reduction_backward.cc.o
+[210/221] Building CXX object tests/CMakeFiles/test_autograd_cuda.dir/autograd/test_autograd.cc.o
+[211/221] Building CXX object tests/CMakeFiles/test_autograd_cuda.dir/autograd/test_autograd_reduction_forward.cc.o
+[212/221] Building CXX object tests/CMakeFiles/test_autograd_cuda.dir/common/test_utils.cc.o
+[213/221] Building CXX object tests/CMakeFiles/test_autograd_cuda.dir/autograd/test_autograd_softmax_forward.cc.o
+[214/221] Building CXX object tests/CMakeFiles/test_dtype_cuda.dir/common/test_utils.cc.o
+[215/221] Building CXX object tests/CMakeFiles/test_autograd_cuda.dir/autograd/test_autograd_softmax_backward.cc.o
+[216/221] Building CXX object tests/CMakeFiles/test_autograd_cuda.dir/autograd/test_autograd_transform_backward.cc.o
+[217/221] Building CXX object tests/CMakeFiles/test_dtype_cuda.dir/dtype/test_dtype_dispatch.cc.o
+[218/221] Building CXX object tests/CMakeFiles/test_autograd_cuda.dir/autograd/test_autograd_transform_forward.cc.o
+[219/221] Linking CXX executable tests/autograd/test_autograd_cuda
+[220/221] Building CXX object tests/CMakeFiles/test_dtype_cuda.dir/dtype/test_scalar.cc.o
+[221/221] Linking CXX executable tests/dtype/test_dtype_cuda
+-- The CXX compiler identification is GNU 13.3.0
+-- Detecting CXX compiler ABI info
+-- Detecting CXX compiler ABI info - done
+-- Check for working CXX compiler: /usr/bin/c++ - skipped
+-- Detecting CXX compile features
+-- Detecting CXX compile features - done
+CMake Deprecation Warning at third_party/gflags/CMakeLists.txt:73 (cmake_minimum_required):
+  Compatibility with CMake < 3.10 will be removed from a future version of
+  CMake.
+
+  Update the VERSION argument <min> value.  Or, use the <min>...<max> syntax
+  to tell CMake that the project requires at least <min> but has been updated
+  to work with policies introduced by <max> or earlier.
+
+
+-- Looking for C++ include unistd.h
+-- Looking for C++ include unistd.h - found
+-- Looking for C++ include stdint.h
+-- Looking for C++ include stdint.h - found
+-- Looking for C++ include inttypes.h
+-- Looking for C++ include inttypes.h - found
+-- Looking for C++ include sys/types.h
+-- Looking for C++ include sys/types.h - found
+-- Looking for C++ include sys/stat.h
+-- Looking for C++ include sys/stat.h - found
+-- Looking for C++ include fnmatch.h
+-- Looking for C++ include fnmatch.h - found
+-- Looking for C++ include stddef.h
+-- Looking for C++ include stddef.h - found
+-- Check size of uint32_t
+-- Check size of uint32_t - done
+-- Looking for strtoll
+-- Looking for strtoll - found
+-- Performing Test CMAKE_HAVE_LIBC_PTHREAD
+-- Performing Test CMAKE_HAVE_LIBC_PTHREAD - Success
+-- Found Threads: TRUE
+-- Found Unwind: /usr/include/x86_64-linux-gnu (found version "1.6.2")
+-- Looking for _Unwind_Backtrace
+-- Looking for _Unwind_Backtrace - found
+-- Looking for _Unwind_GetIP
+-- Looking for _Unwind_GetIP - found
+-- Looking for unw_get_reg
+-- Looking for unw_get_reg - found
+-- Looking for unw_getcontext
+-- Looking for unw_getcontext - found
+-- Looking for unw_init_local
+-- Looking for unw_init_local - found
+-- Looking for unw_step
+-- Looking for unw_step - found
+-- Looking for C++ include dlfcn.h
+-- Looking for C++ include dlfcn.h - found
+-- Looking for C++ include elf.h
+-- Looking for C++ include elf.h - found
+-- Looking for C++ include glob.h
+-- Looking for C++ include glob.h - found
+-- Looking for C++ include link.h
+-- Looking for C++ include link.h - found
+-- Looking for C++ include pwd.h
+-- Looking for C++ include pwd.h - found
+-- Looking for C++ include sys/exec_elf.h
+-- Looking for C++ include sys/exec_elf.h - not found
+-- Looking for C++ include sys/syscall.h
+-- Looking for C++ include sys/syscall.h - found
+-- Looking for C++ include sys/time.h
+-- Looking for C++ include sys/time.h - found
+-- Looking for C++ include sys/utsname.h
+-- Looking for C++ include sys/utsname.h - found
+-- Looking for C++ include sys/wait.h
+-- Looking for C++ include sys/wait.h - found
+-- Looking for C++ include syscall.h
+-- Looking for C++ include syscall.h - found
+-- Looking for C++ include syslog.h
+-- Looking for C++ include syslog.h - found
+-- Looking for C++ include ucontext.h
+-- Looking for C++ include ucontext.h - found
+-- Check size of mode_t
+-- Check size of mode_t - done
+-- Check size of ssize_t
+-- Check size of ssize_t - done
+-- Looking for dladdr
+-- Looking for dladdr - found
+-- Looking for fcntl
+-- Looking for fcntl - found
+-- Looking for posix_fadvise
+-- Looking for posix_fadvise - found
+-- Looking for pread
+-- Looking for pread - found
+-- Looking for pwrite
+-- Looking for pwrite - found
+-- Looking for sigaction
+-- Looking for sigaction - found
+-- Looking for sigaltstack
+-- Looking for sigaltstack - found
+-- Looking for backtrace
+-- Looking for backtrace - found
+-- Looking for backtrace_symbols
+-- Looking for backtrace_symbols - found
+-- Looking for _chsize_s
+-- Looking for _chsize_s - not found
+-- Looking for UnDecorateSymbolName
+-- Looking for UnDecorateSymbolName - not found
+-- Looking for abi::__cxa_demangle
+-- Looking for abi::__cxa_demangle - found
+-- Looking for __argv
+-- Looking for __argv - not found
+-- Looking for getprogname
+-- Looking for getprogname - not found
+-- Looking for program_invocation_short_name
+-- Looking for program_invocation_short_name - found
+-- Performing Test HAVE___PROGNAME
+-- Performing Test HAVE___PROGNAME - Success
+-- Performing Test HAVE_PC_FROM_UCONTEXT_uc_mcontext_gregs_REG_PC
+-- Performing Test HAVE_PC_FROM_UCONTEXT_uc_mcontext_gregs_REG_PC - Failed
+-- Performing Test HAVE_PC_FROM_UCONTEXT_uc_mcontext_gregs_REG_EIP
+-- Performing Test HAVE_PC_FROM_UCONTEXT_uc_mcontext_gregs_REG_EIP - Failed
+-- Performing Test HAVE_PC_FROM_UCONTEXT_uc_mcontext_gregs_REG_RIP
+-- Performing Test HAVE_PC_FROM_UCONTEXT_uc_mcontext_gregs_REG_RIP - Success
+-- Looking for gmtime_r
+-- Looking for gmtime_r - found
+-- Looking for localtime_r
+-- Looking for localtime_r - found
+-- Performing Test COMPILER_HAS_HIDDEN_VISIBILITY
+-- Performing Test COMPILER_HAS_HIDDEN_VISIBILITY - Success
+-- Performing Test COMPILER_HAS_HIDDEN_INLINE_VISIBILITY
+-- Performing Test COMPILER_HAS_HIDDEN_INLINE_VISIBILITY - Success
+-- Performing Test COMPILER_HAS_DEPRECATED_ATTR
+-- Performing Test COMPILER_HAS_DEPRECATED_ATTR - Success
+-- Found OpenMP_CXX: -fopenmp (found version "4.5")
+-- Found OpenMP: TRUE (found version "4.5")
+-- The C compiler identification is GNU 13.3.0
+-- Detecting C compiler ABI info
+-- Detecting C compiler ABI info - done
+-- Check for working C compiler: /usr/bin/cc - skipped
+-- Detecting C compile features
+-- Detecting C compile features - done
+-- 
+-- Configured Eigen 3.4.1
+-- 
+-- The CUDA compiler identification is NVIDIA 12.8.61 with host compiler GNU 13.3.0
+-- Detecting CUDA compiler ABI info
+-- Detecting CUDA compiler ABI info - done
+-- Check for working CUDA compiler: /usr/local/cuda/bin/nvcc - skipped
+-- Detecting CUDA compile features
+-- Detecting CUDA compile features - done
+-- Found CUDAToolkit: /usr/local/cuda/targets/x86_64-linux/include (found version "12.8.61")
+-- Configuring done (7.3s)
+-- Generating done (0.0s)
+-- Build files have been written to: /data/work/build_5090_profile
+[1/175] Copying find modules...
+[2/175] Building CXX object third_party/glog/CMakeFiles/glog_internal.dir/src/stacktrace.cc.o
+[3/175] Building CXX object third_party/glog/CMakeFiles/glog_internal.dir/src/demangle.cc.o
+[4/175] Building CXX object third_party/glog/CMakeFiles/glog_internal.dir/src/vlog_is_on.cc.o
+[5/175] Building CXX object third_party/glog/CMakeFiles/glog_internal.dir/src/symbolize.cc.o
+[6/175] Building CXX object third_party/gflags/CMakeFiles/gflags_nothreads_static.dir/src/gflags_reporting.cc.o
+[7/175] Building CXX object third_party/glog/CMakeFiles/glog_internal.dir/src/flags.cc.o
+[8/175] Building CXX object third_party/glog/CMakeFiles/glog_internal.dir/src/raw_logging.cc.o
+[9/175] Building CXX object third_party/glog/CMakeFiles/glog_internal.dir/src/utilities.cc.o
+[10/175] Building CXX object third_party/glog/CMakeFiles/glog_internal.dir/src/signalhandler.cc.o
+[11/175] Building CXX object third_party/gflags/CMakeFiles/gflags_nothreads_static.dir/src/gflags_completions.cc.o
+[12/175] Building CXX object third_party/gflags/CMakeFiles/gflags_nothreads_static.dir/src/gflags.cc.o
+[13/175] Linking CXX static library third_party/gflags/libgflags_nothreads.a
+[14/175] Building CXX object third_party/glog/CMakeFiles/glog_internal.dir/src/logging.cc.o
+[15/175] Generating CMakeFiles/glog.cc
+[16/175] Building CXX object CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/accumulate_grad.cc.o
+[17/175] Building CXX object CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/sigmoid.cc.o
+[18/175] Building CXX object CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/embedding.cc.o
+[19/175] Building CXX object CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/cross_entropy.cc.o
+[20/175] Building CXX object CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/scatter.cc.o
+[21/175] Building CXX object CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/fill.cc.o
+[22/175] Building CXX object CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/gather.cc.o
+[23/175] Building CXX object CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/matmul.cc.o
+[24/175] Building CXX object CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/reduction.cc.o
+[25/175] Building CXX object CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/concat.cc.o
+[26/175] Building CXX object CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/no_op.cc.o
+[27/175] Building CXX object CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/layernorm.cc.o
+[28/175] Building CXX object CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/outer.cc.o
+[29/175] Building CXX object CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/elementwise.cc.o
+[30/175] Building CXX object CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/slice.cc.o
+[31/175] Building CXX object CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/stack.cc.o
+[32/175] Building CXX object CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/split.cc.o
+[33/175] Building CXX object CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/swiglu.cc.o
+[34/175] Building CXX object CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/softmax.cc.o
+[35/175] Building CXX object CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/topk.cc.o
+[36/175] Building CXX object CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/linear.cc.o
+[37/175] Building CXX object CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/transform.cc.o
+[38/175] Building CXX object CMakeFiles/infini_train_cpu_kernels.dir/infini_train/src/kernels/cpu/cast.cc.o
+[39/175] Building CUDA object CMakeFiles/infini_train_cuda_kernels.dir/infini_train/src/kernels/cuda/common/gemm.cu.o
+[40/175] Building CUDA object CMakeFiles/infini_train_cuda_kernels.dir/infini_train/src/kernels/cuda/accumulate_grad.cu.o
+[41/175] Building CUDA object CMakeFiles/infini_train_cuda_kernels.dir/infini_train/src/kernels/cuda/comm.cu.o
+[42/175] Building CUDA object CMakeFiles/infini_train_cuda_kernels.dir/infini_train/src/kernels/cuda/matmul.cu.o
+[43/175] Building CUDA object CMakeFiles/infini_train_cuda_kernels.dir/infini_train/src/kernels/cuda/gather.cu.o
+[44/175] Building CUDA object CMakeFiles/infini_train_cuda_kernels.dir/infini_train/src/kernels/cuda/outer.cu.o
+[45/175] Building CUDA object CMakeFiles/infini_train_cuda_kernels.dir/infini_train/src/kernels/cuda/embedding.cu.o
+[46/175] Building CUDA object CMakeFiles/infini_train_cuda_kernels.dir/infini_train/src/kernels/cuda/fill.cu.o
+[47/175] Building CUDA object CMakeFiles/infini_train_cuda_kernels.dir/infini_train/src/kernels/cuda/no_op.cu.o
+[48/175] Building CUDA object CMakeFiles/infini_train_cuda_kernels.dir/infini_train/src/kernels/cuda/linear.cu.o
+[49/175] Building CUDA object CMakeFiles/infini_train_cuda_kernels.dir/infini_train/src/kernels/cuda/cross_entropy.cu.o
+[50/175] Building CUDA object CMakeFiles/infini_train_cuda_kernels.dir/infini_train/src/kernels/cuda/concat.cu.o
+[51/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/autocast.cc.o
+[52/175] Building CUDA object CMakeFiles/infini_train_cuda_kernels.dir/infini_train/src/kernels/cuda/layernorm.cu.o
+[53/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/autograd/accumulate.cc.o
+[54/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/autograd/activations.cc.o
+[55/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/autograd/comm.cc.o
+[56/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/autograd/elementwise.cc.o
+[57/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/autograd/grad_mode.cc.o
+[58/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/autograd/function_hook.cc.o
+[59/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/autograd/function.cc.o
+[60/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/autograd/gather.cc.o
+[61/175] Building CUDA object CMakeFiles/infini_train_cuda_kernels.dir/infini_train/src/kernels/cuda/scatter.cu.o
+[62/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/autograd/linear.cc.o
+[63/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/autograd/loss.cc.o
+[64/175] Building CUDA object CMakeFiles/infini_train_cuda_kernels.dir/infini_train/src/kernels/cuda/reduction.cu.o
+[65/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/autograd/matmul.cc.o
+[66/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/autograd/no_op.cc.o
+[67/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/autograd/normalization.cc.o
+[68/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/autograd/outer.cc.o
+[69/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/autograd/reduction.cc.o
+[70/175] Building CUDA object CMakeFiles/infini_train_cuda_kernels.dir/infini_train/src/kernels/cuda/slice.cu.o
+[71/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/autograd/scatter.cc.o
+[72/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/autograd/softmax.cc.o
+[73/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/autograd/scatter_add.cc.o
+[74/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/autograd/sparse.cc.o
+[75/175] Building CUDA object CMakeFiles/infini_train_cuda_kernels.dir/infini_train/src/kernels/cuda/softmax.cu.o
+[76/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/autograd/topk.cc.o
+[77/175] Building CUDA object CMakeFiles/infini_train_cuda_kernels.dir/infini_train/src/kernels/cuda/swiglu.cu.o
+[78/175] Building CUDA object CMakeFiles/infini_train_cuda_kernels.dir/infini_train/src/kernels/cuda/topk.cu.o
+[79/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/core/ccl/ccl_utils.cc.o
+[80/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/core/privateuse1_backend.cc.o
+[81/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/checkpoint/load_strategy.cc.o
+[82/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/checkpoint/save_planner.cc.o
+[83/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/autograd/transform.cc.o
+[84/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/checkpoint/load_planner.cc.o
+[85/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/checkpoint/checkpoint_manager.cc.o
+[86/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/core/ccl/ccl.cc.o
+[87/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/core/runtime/cuda/cuda_runtime_common.cc.o
+[88/175] Building CUDA object CMakeFiles/infini_train_cuda_kernels.dir/infini_train/src/kernels/cuda/cast.cu.o
+[89/175] Building CUDA object CMakeFiles/infini_train_cuda_kernels.dir/infini_train/src/kernels/cuda/split.cu.o
+[90/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/core/runtime/stream_guard.cc.o
+[91/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/datatype.cc.o
+[92/175] Building CUDA object CMakeFiles/infini_train_cuda_kernels.dir/infini_train/src/kernels/cuda/vocab_parallel_cross_entropy.cu.o
+[93/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/lora/lora_config.cc.o
+[94/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/core/runtime/cpu/cpu_guard_impl.cc.o
+[95/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/checkpoint/checkpoint.cc.o
+[96/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/dispatcher.cc.o
+[97/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/dataloader.cc.o
+[98/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/core/runtime/cuda/cuda_guard_impl.cc.o
+[99/175] Building CUDA object CMakeFiles/infini_train_cuda_kernels.dir/infini_train/src/kernels/cuda/stack.cu.o
+[100/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/kernels/common/strided_helper.cc.o
+[101/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/core/runtime/device_guard.cc.o
+[102/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/lr_scheduler.cc.o
+[103/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/device.cc.o
+[104/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/init.cc.o
+[105/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/functional.cc.o
+[106/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/modules/container.cc.o
+[107/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/modules/activations.cc.o
+[108/175] Building CUDA object CMakeFiles/infini_train_cuda_kernels.dir/infini_train/src/kernels/cuda/transform.cu.o
+[109/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/lora/lora_linear.cc.o
+[110/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/modules/linear.cc.o
+[111/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/modules/loss.cc.o
+[112/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/modules/sparse.cc.o
+[113/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/modules/normalization.cc.o
+[114/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/lora/lora_parallel_linear.cc.o
+[115/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/modules/transformer/causal_self_attention.cc.o
+[116/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/modules/transformer/transformer_config.cc.o
+[117/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/modules/transformer/mlp.cc.o
+[118/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/lora/lora_utils.cc.o
+[119/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/modules/transformer/moe/experts.cc.o
+[120/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/modules/transformer/moe/token_dispatcher.cc.o
+[121/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/modules/transformer/moe/moe_utils.cc.o
+[122/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/modules/transformer/moe/moe_layer.cc.o
+[123/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/parallel/comm.cc.o
+[124/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/modules/transformer/moe/router.cc.o
+[125/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/parallel/cp/context_parallel.cc.o
+[126/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/modules/transformer/utils.cc.o
+[127/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/modules/module.cc.o
+[128/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/parallel/pp/pipeline_parallel.cc.o
+[129/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/parallel/rank.cc.o
+[130/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/parallel/pp/pipeline_stage.cc.o
+[131/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/modules/transformer/transformer.cc.o
+[132/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/parallel/ddp/distributed_optimizer.cc.o
+[133/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/parallel/global.cc.o
+[134/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/parallel/work.cc.o
+[135/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/parallel/cp/cp_common.cc.o
+[136/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/parallel/ddp/reducer.cc.o
+[137/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/parallel/data_parallel.cc.o
+[138/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/parallel/parallel_functional.cc.o
+[139/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/parallel/pp/send_recv.cc.o
+[140/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/parallel/ddp/distributed_data_parallel.cc.o
+[141/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/utils/precision_check_context.cc.o
+[142/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/parallel/ddp/param_and_grad_buffer.cc.o
+[143/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/utils/string_utils.cc.o
+[144/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/parallel/pp/pipeline_schedule.cc.o
+[145/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/utils/strided_feedback.cc.o
+[146/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/shard_spec.cc.o
+[147/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/utils/precision_check_config.cc.o
+[148/175] Building CXX object CMakeFiles/gpt2.dir/example/common/utils.cc.o
+[149/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/parallel/utils.cc.o
+[150/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/parallel/process_group.cc.o
+[151/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/optimizer.cc.o
+[152/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/utils/global_module_hook_registry.cc.o
+[153/175] Building CXX object third_party/glog/CMakeFiles/glog.dir/CMakeFiles/glog.cc.o
+[154/175] Building CXX object CMakeFiles/llama3.dir/example/common/utils.cc.o
+[155/175] Linking CXX shared library third_party/glog/libglog.so.0.7.1
+[156/175] Creating library symlink third_party/glog/libglog.so.2 third_party/glog/libglog.so
+[157/175] Linking CXX static library libinfini_train_cpu_kernels.a
+[158/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/utils/checkpoint.cc.o
+[159/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/profiler.cc.o
+[160/175] Building CXX object CMakeFiles/gpt2.dir/example/common/tiny_shakespeare_dataset.cc.o
+[161/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/utils/precision_checker.cc.o
+[162/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/nn/parallel/tensor_parallel.cc.o
+[163/175] Building CXX object CMakeFiles/gpt2.dir/example/common/tokenizer.cc.o
+[164/175] Building CXX object CMakeFiles/llama3.dir/example/common/tiny_shakespeare_dataset.cc.o
+[165/175] Building CXX object CMakeFiles/llama3.dir/example/common/tokenizer.cc.o
+[166/175] Building CXX object CMakeFiles/infini_train.dir/infini_train/src/tensor.cc.o
+[167/175] Building CUDA object CMakeFiles/infini_train_cuda_kernels.dir/infini_train/src/kernels/cuda/elementwise.cu.o
+[168/175] Building CXX object CMakeFiles/gpt2.dir/example/gpt2/checkpoint_loader.cc.o
+[169/175] Linking CXX static library libinfini_train.a
+[170/175] Linking CUDA static library libinfini_train_cuda_kernels.a
+[171/175] Building CXX object CMakeFiles/gpt2.dir/example/gpt2/main.cc.o
+[172/175] Building CXX object CMakeFiles/llama3.dir/example/llama3/checkpoint_loader.cc.o
+[173/175] Linking CXX executable gpt2
+[174/175] Building CXX object CMakeFiles/llama3.dir/example/llama3/main.cc.o
+[175/175] Linking CXX executable llama3
+=== CORRECTNESS GATES ===
+Note: Google Test filter = *ViewStrideTranspose*
+[==========] Running 18 tests from 3 test suites.
+[----------] Global test environment set-up.
+[----------] 15 tests from CUDA/ViewStrideTransposeTest
+[ RUN      ] CUDA/ViewStrideTransposeTest.ContiguousAndNonContiguousMetadata/0
+[       OK ] CUDA/ViewStrideTransposeTest.ContiguousAndNonContiguousMetadata/0 (689 ms)
+[ RUN      ] CUDA/ViewStrideTransposeTest.Transpose2D3D4DAndNegativeDims/0
+[       OK ] CUDA/ViewStrideTransposeTest.Transpose2D3D4DAndNegativeDims/0 (0 ms)
+[ RUN      ] CUDA/ViewStrideTransposeTest.ViewReshapeAndInvalidViewError/0
+[       OK ] CUDA/ViewStrideTransposeTest.ViewReshapeAndInvalidViewError/0 (0 ms)
+[ RUN      ] CUDA/ViewStrideTransposeTest.ZeroCopySliceStorageOffsetAndErrors/0
+[       OK ] CUDA/ViewStrideTransposeTest.ZeroCopySliceStorageOffsetAndErrors/0 (0 ms)
+[ RUN      ] CUDA/ViewStrideTransposeTest.TransposeViewMatmulForwardBackward/0
+[       OK ] CUDA/ViewStrideTransposeTest.TransposeViewMatmulForwardBackward/0 (171 ms)
+[ RUN      ] CUDA/ViewStrideTransposeTest.ExpandZeroCopyAndGradientAccumulation/0
+[       OK ] CUDA/ViewStrideTransposeTest.ExpandZeroCopyAndGradientAccumulation/0 (0 ms)
+[ RUN      ] CUDA/ViewStrideTransposeTest.MultiHeadAttentionTrainingStepLoop/0
+[       OK ] CUDA/ViewStrideTransposeTest.MultiHeadAttentionTrainingStepLoop/0 (1 ms)
+[ RUN      ] CUDA/ViewStrideTransposeTest.StridedFeedbackCountersAndFallbackSwitch/0
+========== InfiniTrain StridedFeedback Summary ==========
+  [Elementwise] zero_copy_hits=0 contiguous_fallbacks=1 last_reason=elementwise_non_contiguous dims=[2,3] strides=[1,1]
+  [Matmul] zero_copy_hits=2 contiguous_fallbacks=0 dims=[2,3] strides=[3,1]
+  TOTAL hits=2 fallbacks=1
+=========================================================
+========== InfiniTrain StridedFeedback Summary ==========
+  [Elementwise] zero_copy_hits=0 contiguous_fallbacks=1 last_reason=elementwise_non_contiguous dims=[2,3] strides=[1,1]
+  [Matmul] zero_copy_hits=2 contiguous_fallbacks=0 dims=[2,3] strides=[3,1]
+  TOTAL hits=2 fallbacks=1
+=========================================================
+[       OK ] CUDA/ViewStrideTransposeTest.StridedFeedbackCountersAndFallbackSwitch/0 (0 ms)
+[ RUN      ] CUDA/ViewStrideTransposeTest.SharedStorageAndExpandOptimizerUpdate/0
+[       OK ] CUDA/ViewStrideTransposeTest.SharedStorageAndExpandOptimizerUpdate/0 (4222 ms)
+[ RUN      ] CUDA/ViewStrideTransposeTest.PackedQKVOuterBatchMatmulAndStridedElementwise/0
+[       OK ] CUDA/ViewStrideTransposeTest.PackedQKVOuterBatchMatmulAndStridedElementwise/0 (3162 ms)
+[ RUN      ] CUDA/ViewStrideTransposeTest.StridedFeedbackThreadSafety/0
+[       OK ] CUDA/ViewStrideTransposeTest.StridedFeedbackThreadSafety/0 (12 ms)
+[ RUN      ] CUDA/ViewStrideTransposeTest.ZeroCopyNarrowPermuteChunkSplitSqueezeUnsqueeze/0
+[       OK ] CUDA/ViewStrideTransposeTest.ZeroCopyNarrowPermuteChunkSplitSqueezeUnsqueeze/0 (0 ms)
+[ RUN      ] CUDA/ViewStrideTransposeTest.StridedFillAndCastZeroCorruption/0
+[       OK ] CUDA/ViewStrideTransposeTest.StridedFillAndCastZeroCorruption/0 (0 ms)
+[ RUN      ] CUDA/ViewStrideTransposeTest.StridedLayerNormRMSNormAndLinearParity/0
+[       OK ] CUDA/ViewStrideTransposeTest.StridedLayerNormRMSNormAndLinearParity/0 (632 ms)
+[ RUN      ] CUDA/ViewStrideTransposeTest.NonContiguousRepeatInterleaveMaskSoftmaxAndReduce/0
+[       OK ] CUDA/ViewStrideTransposeTest.NonContiguousRepeatInterleaveMaskSoftmaxAndReduce/0 (891 ms)
+[----------] 15 tests from CUDA/ViewStrideTransposeTest (9786 ms total)
+
+[----------] 1 test from CUDA/ViewStrideTransposeBench
+[ RUN      ] CUDA/ViewStrideTransposeBench.ProfileTransposeMatmulAndContiguous/0
+/data/InfiniTrain/tests/tensor/test_view_stride_transpose_bench.cc:74: Skipped
+Set INFINI_TRAIN_RUN_BENCH=1 to run performance profile.
+
+[  SKIPPED ] CUDA/ViewStrideTransposeBench.ProfileTransposeMatmulAndContiguous/0 (0 ms)
+[----------] 1 test from CUDA/ViewStrideTransposeBench (0 ms total)
+
+[----------] 2 tests from CUDA/ViewStrideTransposeGoldenTest
+[ RUN      ] CUDA/ViewStrideTransposeGoldenTest.UnaryForwardBackwardParityVsPyTorch/0
+[       OK ] CUDA/ViewStrideTransposeGoldenTest.UnaryForwardBackwardParityVsPyTorch/0 (0 ms)
+[ RUN      ] CUDA/ViewStrideTransposeGoldenTest.MatmulForwardBackwardParityVsPyTorch/0
+[       OK ] CUDA/ViewStrideTransposeGoldenTest.MatmulForwardBackwardParityVsPyTorch/0 (1 ms)
+[----------] 2 tests from CUDA/ViewStrideTransposeGoldenTest (1 ms total)
+
+[----------] Global test environment tear-down
+[==========] 18 tests from 3 test suites ran. (9788 ms total)
+[  PASSED  ] 17 tests.
+[  SKIPPED ] 1 test, listed below:
+[  SKIPPED ] CUDA/ViewStrideTransposeBench.ProfileTransposeMatmulAndContiguous/0
+========== InfiniTrain StridedFeedback Summary ==========
+  [Matmul] zero_copy_hits=26 contiguous_fallbacks=4 last_reason=non_blas_batch_stride dims=[2,4] strides=[16,2]
+  [CudaReduceForward] zero_copy_hits=0 contiguous_fallbacks=1 last_reason=non_contiguous_input dims=[2,2,3,4] strides=[24,4,8,1]
+  [CudaSoftmaxForward] zero_copy_hits=0 contiguous_fallbacks=1 last_reason=non_contiguous_input dims=[2,2,3,4] strides=[24,4,8,1]
+  [CudaLinearBackwardWeight] zero_copy_hits=1 contiguous_fallbacks=0 dims=[2,3,4] strides=[18,6,1]
+  [CudaRepeatInterleaveBackward] zero_copy_hits=0 contiguous_fallbacks=1 last_reason=non_contiguous_grad_output dims=[2,2,2,3,4] strides=[12,48,24,4,1]
+  [CudaLinearBackwardInput] zero_copy_hits=1 contiguous_fallbacks=0 dims=[5,4] strides=[1,5]
+  [CudaRepeatInterleave] zero_copy_hits=1 contiguous_fallbacks=0 dims=[2,2,1,3,4] strides=[24,4,24,8,1]
+  [CudaLinearForward] zero_copy_hits=2 contiguous_fallbacks=0 dims=[2,3,4] strides=[18,6,1]
+  [CudaMaskForward] zero_copy_hits=0 contiguous_fallbacks=2 last_reason=non_contiguous_mask dims=[3,4] strides=[1,3]
+  [CudaElementwise] zero_copy_hits=3 contiguous_fallbacks=2 last_reason=elementwise_non_contiguous dims=[4,2,3,4] strides=[12,48,4,1]
+  [CudaLayerNormBackward] zero_copy_hits=1 contiguous_fallbacks=0 dims=[2,3,4] strides=[18,6,1]
+  [CudaTranspose] zero_copy_hits=47 contiguous_fallbacks=0 dims=[2,3,4,5] strides=[60,1,15,3]
+  [CudaLayerNormForward] zero_copy_hits=1 contiguous_fallbacks=0 dims=[2,3,4] strides=[18,6,1]
+  [CudaFill] zero_copy_hits=1 contiguous_fallbacks=0 dims=[2,2] strides=[4,1]
+  [CudaSplit] zero_copy_hits=5 contiguous_fallbacks=0 dims=[2,1,4] strides=[12,4,1]
+  [CudaPermute] zero_copy_hits=4 contiguous_fallbacks=0 dims=[4,2,3] strides=[1,12,4]
+  [CudaCast] zero_copy_hits=1 contiguous_fallbacks=0 dims=[4,4] strides=[1,4]
+  [CudaSlice] zero_copy_hits=14 contiguous_fallbacks=0 dims=[4,3] strides=[12,2]
+  TOTAL hits=108 fallbacks=11
+=========================================================
+Note: Google Test filter = *ViewStrideTranspose*
+[==========] Running 18 tests from 3 test suites.
+[----------] Global test environment set-up.
+[----------] 15 tests from CPU/ViewStrideTransposeTest
+[ RUN      ] CPU/ViewStrideTransposeTest.ContiguousAndNonContiguousMetadata/0
+[       OK ] CPU/ViewStrideTransposeTest.ContiguousAndNonContiguousMetadata/0 (0 ms)
+[ RUN      ] CPU/ViewStrideTransposeTest.Transpose2D3D4DAndNegativeDims/0
+[       OK ] CPU/ViewStrideTransposeTest.Transpose2D3D4DAndNegativeDims/0 (0 ms)
+[ RUN      ] CPU/ViewStrideTransposeTest.ViewReshapeAndInvalidViewError/0
+[       OK ] CPU/ViewStrideTransposeTest.ViewReshapeAndInvalidViewError/0 (0 ms)
+[ RUN      ] CPU/ViewStrideTransposeTest.ZeroCopySliceStorageOffsetAndErrors/0
+[       OK ] CPU/ViewStrideTransposeTest.ZeroCopySliceStorageOffsetAndErrors/0 (0 ms)
+[ RUN      ] CPU/ViewStrideTransposeTest.TransposeViewMatmulForwardBackward/0
+[       OK ] CPU/ViewStrideTransposeTest.TransposeViewMatmulForwardBackward/0 (0 ms)
+[ RUN      ] CPU/ViewStrideTransposeTest.ExpandZeroCopyAndGradientAccumulation/0
+[       OK ] CPU/ViewStrideTransposeTest.ExpandZeroCopyAndGradientAccumulation/0 (0 ms)
+[ RUN      ] CPU/ViewStrideTransposeTest.MultiHeadAttentionTrainingStepLoop/0
+[       OK ] CPU/ViewStrideTransposeTest.MultiHeadAttentionTrainingStepLoop/0 (0 ms)
+[ RUN      ] CPU/ViewStrideTransposeTest.StridedFeedbackCountersAndFallbackSwitch/0
+========== InfiniTrain StridedFeedback Summary ==========
+  [Elementwise] zero_copy_hits=0 contiguous_fallbacks=1 last_reason=elementwise_non_contiguous dims=[2,3] strides=[1,1]
+  [Matmul] zero_copy_hits=2 contiguous_fallbacks=0 dims=[2,3] strides=[3,1]
+  TOTAL hits=2 fallbacks=1
+=========================================================
+========== InfiniTrain StridedFeedback Summary ==========
+  [Elementwise] zero_copy_hits=0 contiguous_fallbacks=1 last_reason=elementwise_non_contiguous dims=[2,3] strides=[1,1]
+  [Matmul] zero_copy_hits=2 contiguous_fallbacks=0 dims=[2,3] strides=[3,1]
+  TOTAL hits=2 fallbacks=1
+=========================================================
+[       OK ] CPU/ViewStrideTransposeTest.StridedFeedbackCountersAndFallbackSwitch/0 (0 ms)
+[ RUN      ] CPU/ViewStrideTransposeTest.SharedStorageAndExpandOptimizerUpdate/0
+[       OK ] CPU/ViewStrideTransposeTest.SharedStorageAndExpandOptimizerUpdate/0 (930 ms)
+[ RUN      ] CPU/ViewStrideTransposeTest.PackedQKVOuterBatchMatmulAndStridedElementwise/0
+[       OK ] CPU/ViewStrideTransposeTest.PackedQKVOuterBatchMatmulAndStridedElementwise/0 (194 ms)
+[ RUN      ] CPU/ViewStrideTransposeTest.StridedFeedbackThreadSafety/0
+[       OK ] CPU/ViewStrideTransposeTest.StridedFeedbackThreadSafety/0 (104 ms)
+[ RUN      ] CPU/ViewStrideTransposeTest.ZeroCopyNarrowPermuteChunkSplitSqueezeUnsqueeze/0
+[       OK ] CPU/ViewStrideTransposeTest.ZeroCopyNarrowPermuteChunkSplitSqueezeUnsqueeze/0 (0 ms)
+[ RUN      ] CPU/ViewStrideTransposeTest.StridedFillAndCastZeroCorruption/0
+[       OK ] CPU/ViewStrideTransposeTest.StridedFillAndCastZeroCorruption/0 (695 ms)
+[ RUN      ] CPU/ViewStrideTransposeTest.StridedLayerNormRMSNormAndLinearParity/0
+[       OK ] CPU/ViewStrideTransposeTest.StridedLayerNormRMSNormAndLinearParity/0 (0 ms)
+[ RUN      ] CPU/ViewStrideTransposeTest.NonContiguousRepeatInterleaveMaskSoftmaxAndReduce/0
+[       OK ] CPU/ViewStrideTransposeTest.NonContiguousRepeatInterleaveMaskSoftmaxAndReduce/0 (0 ms)
+[----------] 15 tests from CPU/ViewStrideTransposeTest (1927 ms total)
+
+[----------] 1 test from CPU/ViewStrideTransposeBench
+[ RUN      ] CPU/ViewStrideTransposeBench.ProfileTransposeMatmulAndContiguous/0
+/data/InfiniTrain/tests/tensor/test_view_stride_transpose_bench.cc:74: Skipped
+Set INFINI_TRAIN_RUN_BENCH=1 to run performance profile.
+
+[  SKIPPED ] CPU/ViewStrideTransposeBench.ProfileTransposeMatmulAndContiguous/0 (0 ms)
+[----------] 1 test from CPU/ViewStrideTransposeBench (0 ms total)
+
+[----------] 2 tests from CPU/ViewStrideTransposeGoldenTest
+[ RUN      ] CPU/ViewStrideTransposeGoldenTest.UnaryForwardBackwardParityVsPyTorch/0
+[       OK ] CPU/ViewStrideTransposeGoldenTest.UnaryForwardBackwardParityVsPyTorch/0 (0 ms)
+[ RUN      ] CPU/ViewStrideTransposeGoldenTest.MatmulForwardBackwardParityVsPyTorch/0
+[       OK ] CPU/ViewStrideTransposeGoldenTest.MatmulForwardBackwardParityVsPyTorch/0 (0 ms)
+[----------] 2 tests from CPU/ViewStrideTransposeGoldenTest (0 ms total)
+
+[----------] Global test environment tear-down
+[==========] 18 tests from 3 test suites ran. (1929 ms total)
+[  PASSED  ] 17 tests.
+[  SKIPPED ] 1 test, listed below:
+[  SKIPPED ] CPU/ViewStrideTransposeBench.ProfileTransposeMatmulAndContiguous/0
+========== InfiniTrain StridedFeedback Summary ==========
+  [CpuReduceForward] zero_copy_hits=0 contiguous_fallbacks=1 last_reason=non_contiguous_input dims=[2,2,3,4] strides=[24,4,8,1]
+  [CpuSoftmaxForward] zero_copy_hits=0 contiguous_fallbacks=1 last_reason=non_contiguous_input dims=[2,2,3,4] strides=[24,4,8,1]
+  [CpuMaskForward] zero_copy_hits=0 contiguous_fallbacks=2 last_reason=non_contiguous_mask dims=[3,4] strides=[1,3]
+  [CpuLinearBackwardWeight] zero_copy_hits=0 contiguous_fallbacks=1 last_reason=non_contiguous_input dims=[2,3,4] strides=[18,6,1]
+  [CpuLinearBackwardInput] zero_copy_hits=0 contiguous_fallbacks=1 last_reason=non_contiguous_weight dims=[5,4] strides=[1,5]
+  [CpuLinearForward] zero_copy_hits=0 contiguous_fallbacks=2 last_reason=non_contiguous_weight dims=[5,4] strides=[1,5]
+  [Elementwise] zero_copy_hits=0 contiguous_fallbacks=5 last_reason=elementwise_non_contiguous dims=[4,2,3,4] strides=[12,48,4,1]
+  [CpuLayerNormBackward] zero_copy_hits=1 contiguous_fallbacks=0 dims=[2,3,4] strides=[18,6,1]
+  [CpuRepeatInterleaveBackward] zero_copy_hits=0 contiguous_fallbacks=1 last_reason=non_contiguous_grad_output dims=[2,2,2,3,4] strides=[12,48,24,4,1]
+  [CpuLayerNormForward] zero_copy_hits=1 contiguous_fallbacks=0 dims=[2,3,4] strides=[18,6,1]
+  [CpuCast] zero_copy_hits=1 contiguous_fallbacks=0 dims=[4,4] strides=[1,4]
+  [CpuFill] zero_copy_hits=1 contiguous_fallbacks=0 dims=[2,2] strides=[4,1]
+  TOTAL hits=4 fallbacks=14
+=========================================================
+[==========] Running 38 tests from 8 test suites.
+[----------] Global test environment set-up.
+[----------] 2 tests from CUDA/TensorOpTest
+[ RUN      ] CUDA/TensorOpTest.MatmulAllocatesOutputs/0
+[       OK ] CUDA/TensorOpTest.MatmulAllocatesOutputs/0 (339 ms)
+[ RUN      ] CUDA/TensorOpTest.Detach/0
+[       OK ] CUDA/TensorOpTest.Detach/0 (0 ms)
+[----------] 2 tests from CUDA/TensorOpTest (339 ms total)
+
+[----------] 4 tests from CUDA/TensorAcceleratorCopyTest
+[ RUN      ] CUDA/TensorAcceleratorCopyTest.CopiesCPUToAccelerator/0
+[       OK ] CUDA/TensorAcceleratorCopyTest.CopiesCPUToAccelerator/0 (0 ms)
+[ RUN      ] CUDA/TensorAcceleratorCopyTest.CopiesAcceleratorToCPU/0
+[       OK ] CUDA/TensorAcceleratorCopyTest.CopiesAcceleratorToCPU/0 (1 ms)
+[ RUN      ] CUDA/TensorAcceleratorCopyTest.CopiesWithinAccelerator/0
+[       OK ] CUDA/TensorAcceleratorCopyTest.CopiesWithinAccelerator/0 (0 ms)
+[ RUN      ] CUDA/TensorAcceleratorCopyTest.CopiesAcrossAcceleratorDevices/0
+/data/InfiniTrain/tests/tensor/test_tensor_accelerator_copy.cc:58: Skipped
+requires at least 2 devices (found 1)
+
+[  SKIPPED ] CUDA/TensorAcceleratorCopyTest.CopiesAcrossAcceleratorDevices/0 (0 ms)
+[----------] 4 tests from CUDA/TensorAcceleratorCopyTest (1 ms total)
+
+[----------] 4 tests from CUDA/TensorCopyTest
+[ RUN      ] CUDA/TensorCopyTest.CopiesBetweenSameShape/0
+[       OK ] CUDA/TensorCopyTest.CopiesBetweenSameShape/0 (0 ms)
+[ RUN      ] CUDA/TensorCopyTest.CopiesPreservesDataType/0
+[       OK ] CUDA/TensorCopyTest.CopiesPreservesDataType/0 (0 ms)
+[ RUN      ] CUDA/TensorCopyTest.NoOpConversionsPreserveParameterMetadataAndViews/0
+[       OK ] CUDA/TensorCopyTest.NoOpConversionsPreserveParameterMetadataAndViews/0 (0 ms)
+[ RUN      ] CUDA/TensorCopyTest.NoOpConversionsPreserveFrozenTensorMetadata/0
+[       OK ] CUDA/TensorCopyTest.NoOpConversionsPreserveFrozenTensorMetadata/0 (0 ms)
+[----------] 4 tests from CUDA/TensorCopyTest (0 ms total)
+
+[----------] 5 tests from CUDA/TensorCreateTest
+[ RUN      ] CUDA/TensorCreateTest.CreatesTensorWithShapeAndType/0
+[       OK ] CUDA/TensorCreateTest.CreatesTensorWithShapeAndType/0 (0 ms)
+[ RUN      ] CUDA/TensorCreateTest.TracksRequiresGrad/0
+[       OK ] CUDA/TensorCreateTest.TracksRequiresGrad/0 (0 ms)
+[ RUN      ] CUDA/TensorCreateTest.ProvidesDataPointer/0
+[       OK ] CUDA/TensorCreateTest.ProvidesDataPointer/0 (0 ms)
+[ RUN      ] CUDA/TensorCreateTest.SupportsMultipleShapes/0
+[       OK ] CUDA/TensorCreateTest.SupportsMultipleShapes/0 (0 ms)
+[ RUN      ] CUDA/TensorCreateTest.SupportsMultipleDtypes/0
+[       OK ] CUDA/TensorCreateTest.SupportsMultipleDtypes/0 (0 ms)
+[----------] 5 tests from CUDA/TensorCreateTest (0 ms total)
+
+[----------] 5 tests from CUDA/TensorDeleteTest
+[ RUN      ] CUDA/TensorDeleteTest.ReleasesResourcesOnReset/0
+[       OK ] CUDA/TensorDeleteTest.ReleasesResourcesOnReset/0 (0 ms)
+[ RUN      ] CUDA/TensorDeleteTest.MoveTransferKeepsData/0
+[       OK ] CUDA/TensorDeleteTest.MoveTransferKeepsData/0 (0 ms)
+[ RUN      ] CUDA/TensorDeleteTest.NullifiesPointerOnMove/0
+[       OK ] CUDA/TensorDeleteTest.NullifiesPointerOnMove/0 (0 ms)
+[ RUN      ] CUDA/TensorDeleteTest.SharedPtrRefCountOnCopy/0
+[       OK ] CUDA/TensorDeleteTest.SharedPtrRefCountOnCopy/0 (0 ms)
+[ RUN      ] CUDA/TensorDeleteTest.TensorDestroyedAfterScope/0
+[       OK ] CUDA/TensorDeleteTest.TensorDestroyedAfterScope/0 (0 ms)
+[----------] 5 tests from CUDA/TensorDeleteTest (0 ms total)
+
+[----------] 15 tests from CUDA/ViewStrideTransposeTest
+[ RUN      ] CUDA/ViewStrideTransposeTest.ContiguousAndNonContiguousMetadata/0
+[       OK ] CUDA/ViewStrideTransposeTest.ContiguousAndNonContiguousMetadata/0 (0 ms)
+[ RUN      ] CUDA/ViewStrideTransposeTest.Transpose2D3D4DAndNegativeDims/0
+[       OK ] CUDA/ViewStrideTransposeTest.Transpose2D3D4DAndNegativeDims/0 (0 ms)
+[ RUN      ] CUDA/ViewStrideTransposeTest.ViewReshapeAndInvalidViewError/0
+[       OK ] CUDA/ViewStrideTransposeTest.ViewReshapeAndInvalidViewError/0 (0 ms)
+[ RUN      ] CUDA/ViewStrideTransposeTest.ZeroCopySliceStorageOffsetAndErrors/0
+[       OK ] CUDA/ViewStrideTransposeTest.ZeroCopySliceStorageOffsetAndErrors/0 (0 ms)
+[ RUN      ] CUDA/ViewStrideTransposeTest.TransposeViewMatmulForwardBackward/0
+[       OK ] CUDA/ViewStrideTransposeTest.TransposeViewMatmulForwardBackward/0 (122 ms)
+[ RUN      ] CUDA/ViewStrideTransposeTest.ExpandZeroCopyAndGradientAccumulation/0
+[       OK ] CUDA/ViewStrideTransposeTest.ExpandZeroCopyAndGradientAccumulation/0 (0 ms)
+[ RUN      ] CUDA/ViewStrideTransposeTest.MultiHeadAttentionTrainingStepLoop/0
+[       OK ] CUDA/ViewStrideTransposeTest.MultiHeadAttentionTrainingStepLoop/0 (1 ms)
+[ RUN      ] CUDA/ViewStrideTransposeTest.StridedFeedbackCountersAndFallbackSwitch/0
+========== InfiniTrain StridedFeedback Summary ==========
+  [Elementwise] zero_copy_hits=0 contiguous_fallbacks=1
+  [Matmul] zero_copy_hits=2 contiguous_fallbacks=0
+  TOTAL hits=2 fallbacks=1
+=========================================================
+========== InfiniTrain StridedFeedback Summary ==========
+  [Elementwise] zero_copy_hits=0 contiguous_fallbacks=1
+  [Matmul] zero_copy_hits=2 contiguous_fallbacks=0
+  TOTAL hits=2 fallbacks=1
+=========================================================
+[       OK ] CUDA/ViewStrideTransposeTest.StridedFeedbackCountersAndFallbackSwitch/0 (0 ms)
+[ RUN      ] CUDA/ViewStrideTransposeTest.SharedStorageAndExpandOptimizerUpdate/0
+[       OK ] CUDA/ViewStrideTransposeTest.SharedStorageAndExpandOptimizerUpdate/0 (16 ms)
+[ RUN      ] CUDA/ViewStrideTransposeTest.PackedQKVOuterBatchMatmulAndStridedElementwise/0
+[       OK ] CUDA/ViewStrideTransposeTest.PackedQKVOuterBatchMatmulAndStridedElementwise/0 (19 ms)
+[ RUN      ] CUDA/ViewStrideTransposeTest.StridedFeedbackThreadSafety/0
+[       OK ] CUDA/ViewStrideTransposeTest.StridedFeedbackThreadSafety/0 (1 ms)
+[ RUN      ] CUDA/ViewStrideTransposeTest.ZeroCopyNarrowPermuteChunkSplitSqueezeUnsqueeze/0
+[       OK ] CUDA/ViewStrideTransposeTest.ZeroCopyNarrowPermuteChunkSplitSqueezeUnsqueeze/0 (0 ms)
+[ RUN      ] CUDA/ViewStrideTransposeTest.StridedFillAndCastZeroCorruption/0
+[       OK ] CUDA/ViewStrideTransposeTest.StridedFillAndCastZeroCorruption/0 (0 ms)
+[ RUN      ] CUDA/ViewStrideTransposeTest.StridedLayerNormRMSNormAndLinearParity/0
+[       OK ] CUDA/ViewStrideTransposeTest.StridedLayerNormRMSNormAndLinearParity/0 (5 ms)
+[ RUN      ] CUDA/ViewStrideTransposeTest.NonContiguousRepeatInterleaveMaskSoftmaxAndReduce/0
+[       OK ] CUDA/ViewStrideTransposeTest.NonContiguousRepeatInterleaveMaskSoftmaxAndReduce/0 (7 ms)
+[----------] 15 tests from CUDA/ViewStrideTransposeTest (176 ms total)
+
+[----------] 1 test from CUDA/ViewStrideTransposeBench
+[ RUN      ] CUDA/ViewStrideTransposeBench.ProfileTransposeMatmulAndContiguous/0
+/data/InfiniTrain/tests/tensor/test_view_stride_transpose_bench.cc:74: Skipped
+Set INFINI_TRAIN_RUN_BENCH=1 to run performance profile.
+
+[  SKIPPED ] CUDA/ViewStrideTransposeBench.ProfileTransposeMatmulAndContiguous/0 (0 ms)
+[----------] 1 test from CUDA/ViewStrideTransposeBench (0 ms total)
+
+[----------] 2 tests from CUDA/ViewStrideTransposeGoldenTest
+[ RUN      ] CUDA/ViewStrideTransposeGoldenTest.UnaryForwardBackwardParityVsPyTorch/0
+[       OK ] CUDA/ViewStrideTransposeGoldenTest.UnaryForwardBackwardParityVsPyTorch/0 (0 ms)
+[ RUN      ] CUDA/ViewStrideTransposeGoldenTest.MatmulForwardBackwardParityVsPyTorch/0
+[       OK ] CUDA/ViewStrideTransposeGoldenTest.MatmulForwardBackwardParityVsPyTorch/0 (1 ms)
+[----------] 2 tests from CUDA/ViewStrideTransposeGoldenTest (1 ms total)
+
+[----------] Global test environment tear-down
+[==========] 38 tests from 8 test suites ran. (519 ms total)
+[  PASSED  ] 36 tests.
+[  SKIPPED ] 2 tests, listed below:
+[  SKIPPED ] CUDA/TensorAcceleratorCopyTest.CopiesAcrossAcceleratorDevices/0
+[  SKIPPED ] CUDA/ViewStrideTransposeBench.ProfileTransposeMatmulAndContiguous/0
+[==========] Running 143 tests from 19 test suites.
+[----------] Global test environment set-up.
+[----------] 1 test from ActivationCheckpointGuardTest
+[ RUN      ] ActivationCheckpointGuardTest.RestoresPropagationAfterException
+[       OK ] ActivationCheckpointGuardTest.RestoresPropagationAfterException (0 ms)
+[----------] 1 test from ActivationCheckpointGuardTest (0 ms total)
+
+[----------] 3 tests from CUDA/ActivationCheckpointTest
+[ RUN      ] CUDA/ActivationCheckpointTest.NestedFunctionsPreserveSavedTensorsAndGradients/0
+[       OK ] CUDA/ActivationCheckpointTest.NestedFunctionsPreserveSavedTensorsAndGradients/0 (261 ms)
+[ RUN      ] CUDA/ActivationCheckpointTest.ScalarAndNullSavedEntriesRemainDistinct/0
+[       OK ] CUDA/ActivationCheckpointTest.ScalarAndNullSavedEntriesRemainDistinct/0 (0 ms)
+[ RUN      ] CUDA/ActivationCheckpointTest.PropagationDoesNotLeakIntoNestedFunctions/0
+[       OK ] CUDA/ActivationCheckpointTest.PropagationDoesNotLeakIntoNestedFunctions/0 (0 ms)
+[----------] 3 tests from CUDA/ActivationCheckpointTest (261 ms total)
+
+[----------] 47 tests from CUDA/AutogradForwardTest
+[ RUN      ] CUDA/AutogradForwardTest.SavedOutputIsPackedWithoutAutogradMeta/0
+[       OK ] CUDA/AutogradForwardTest.SavedOutputIsPackedWithoutAutogradMeta/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.FunctionCtxNeedsInputGradAndSaveForBackward/0
+[       OK ] CUDA/AutogradForwardTest.FunctionCtxNeedsInputGradAndSaveForBackward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.MarkNonDifferentiableOutput/0
+[       OK ] CUDA/AutogradForwardTest.MarkNonDifferentiableOutput/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.FunctionCtxSavedTensorHooksPackAndUnpack/0
+[       OK ] CUDA/AutogradForwardTest.FunctionCtxSavedTensorHooksPackAndUnpack/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.FunctionCtxRecordsForwardAutocastContext/0
+[       OK ] CUDA/AutogradForwardTest.FunctionCtxRecordsForwardAutocastContext/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.FunctionCtxRestoresForwardAutocastContextForRecompute/0
+[       OK ] CUDA/AutogradForwardTest.FunctionCtxRestoresForwardAutocastContextForRecompute/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.AutocastGuardRestoresCallerContextAfterForwardAutocastContext/0
+[       OK ] CUDA/AutogradForwardTest.AutocastGuardRestoresCallerContextAfterForwardAutocastContext/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.AddForward/0
+[       OK ] CUDA/AutogradForwardTest.AddForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.SubForward/0
+[       OK ] CUDA/AutogradForwardTest.SubForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.MulForward/0
+[       OK ] CUDA/AutogradForwardTest.MulForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.DivForward/0
+[       OK ] CUDA/AutogradForwardTest.DivForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.NegForward/0
+[       OK ] CUDA/AutogradForwardTest.NegForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.SinForward/0
+[       OK ] CUDA/AutogradForwardTest.SinForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.CosForward/0
+[       OK ] CUDA/AutogradForwardTest.CosForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.TanhForward/0
+[       OK ] CUDA/AutogradForwardTest.TanhForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.ExpForward/0
+[       OK ] CUDA/AutogradForwardTest.ExpForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.LogForward/0
+[       OK ] CUDA/AutogradForwardTest.LogForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.ReciprocalForward/0
+[       OK ] CUDA/AutogradForwardTest.ReciprocalForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.PowForward/0
+[       OK ] CUDA/AutogradForwardTest.PowForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.RsqrtForward/0
+[       OK ] CUDA/AutogradForwardTest.RsqrtForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.SigmoidForward/0
+[       OK ] CUDA/AutogradForwardTest.SigmoidForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.MatmulForward/0
+[       OK ] CUDA/AutogradForwardTest.MatmulForward/0 (127 ms)
+[ RUN      ] CUDA/AutogradForwardTest.SumForward/0
+[       OK ] CUDA/AutogradForwardTest.SumForward/0 (1 ms)
+[ RUN      ] CUDA/AutogradForwardTest.MeanForward/0
+[       OK ] CUDA/AutogradForwardTest.MeanForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.MaxForward/0
+[       OK ] CUDA/AutogradForwardTest.MaxForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.MinForward/0
+[       OK ] CUDA/AutogradForwardTest.MinForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.SoftmaxForward/0
+[       OK ] CUDA/AutogradForwardTest.SoftmaxForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.LayerNormForward/0
+[       OK ] CUDA/AutogradForwardTest.LayerNormForward/0 (1 ms)
+[ RUN      ] CUDA/AutogradForwardTest.LinearForward/0
+[       OK ] CUDA/AutogradForwardTest.LinearForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.TransposeForward/0
+[       OK ] CUDA/AutogradForwardTest.TransposeForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.SliceForward/0
+[       OK ] CUDA/AutogradForwardTest.SliceForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.SplitForward/0
+[       OK ] CUDA/AutogradForwardTest.SplitForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.ConcatForward/0
+[       OK ] CUDA/AutogradForwardTest.ConcatForward/0 (341 ms)
+[ RUN      ] CUDA/AutogradForwardTest.StackForward/0
+[       OK ] CUDA/AutogradForwardTest.StackForward/0 (287 ms)
+[ RUN      ] CUDA/AutogradForwardTest.TrilForward/0
+[       OK ] CUDA/AutogradForwardTest.TrilForward/0 (2 ms)
+[ RUN      ] CUDA/AutogradForwardTest.TriuForward/0
+[       OK ] CUDA/AutogradForwardTest.TriuForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.OuterForward/0
+[       OK ] CUDA/AutogradForwardTest.OuterForward/0 (1 ms)
+[ RUN      ] CUDA/AutogradForwardTest.AddScalarForward/0
+[       OK ] CUDA/AutogradForwardTest.AddScalarForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.MulScalarForward/0
+[       OK ] CUDA/AutogradForwardTest.MulScalarForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.LtForward/0
+[       OK ] CUDA/AutogradForwardTest.LtForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.LeForward/0
+[       OK ] CUDA/AutogradForwardTest.LeForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.GtForward/0
+[       OK ] CUDA/AutogradForwardTest.GtForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.GeForward/0
+[       OK ] CUDA/AutogradForwardTest.GeForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.EqualsForward/0
+[       OK ] CUDA/AutogradForwardTest.EqualsForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.AndForward/0
+[       OK ] CUDA/AutogradForwardTest.AndForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.OrForward/0
+[       OK ] CUDA/AutogradForwardTest.OrForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.NoOpForward/0
+[       OK ] CUDA/AutogradForwardTest.NoOpForward/0 (0 ms)
+[----------] 47 tests from CUDA/AutogradForwardTest (764 ms total)
+
+[----------] 2 tests from CUDA/AutogradBackwardTest
+[ RUN      ] CUDA/AutogradBackwardTest.AddBackward/0
+[       OK ] CUDA/AutogradBackwardTest.AddBackward/0 (0 ms)
+[ RUN      ] CUDA/AutogradBackwardTest.MulBackward/0
+[       OK ] CUDA/AutogradBackwardTest.MulBackward/0 (0 ms)
+[----------] 2 tests from CUDA/AutogradBackwardTest (0 ms total)
+
+[----------] 19 tests from CUDA/AutogradElementwiseBackwardTest
+[ RUN      ] CUDA/AutogradElementwiseBackwardTest.SwiGLUForwardBackward/0
+[       OK ] CUDA/AutogradElementwiseBackwardTest.SwiGLUForwardBackward/0 (71 ms)
+[ RUN      ] CUDA/AutogradElementwiseBackwardTest.SwiGLUAutocastBackward/0
+[       OK ] CUDA/AutogradElementwiseBackwardTest.SwiGLUAutocastBackward/0 (12 ms)
+[ RUN      ] CUDA/AutogradElementwiseBackwardTest.AddBackward/0
+[       OK ] CUDA/AutogradElementwiseBackwardTest.AddBackward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseBackwardTest.SubBackward/0
+[       OK ] CUDA/AutogradElementwiseBackwardTest.SubBackward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseBackwardTest.MulBackward/0
+[       OK ] CUDA/AutogradElementwiseBackwardTest.MulBackward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseBackwardTest.Float32MulBroadcastBackwardAcrossLogicalWarps/0
+[       OK ] CUDA/AutogradElementwiseBackwardTest.Float32MulBroadcastBackwardAcrossLogicalWarps/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseBackwardTest.Float32MulBroadcastBackwardPartialLogicalWarps/0
+[       OK ] CUDA/AutogradElementwiseBackwardTest.Float32MulBroadcastBackwardPartialLogicalWarps/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseBackwardTest.BFloat16MulBroadcastBackwardLargeBlock/0
+[       OK ] CUDA/AutogradElementwiseBackwardTest.BFloat16MulBroadcastBackwardLargeBlock/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseBackwardTest.DivBackward/0
+[       OK ] CUDA/AutogradElementwiseBackwardTest.DivBackward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseBackwardTest.NegBackward/0
+[       OK ] CUDA/AutogradElementwiseBackwardTest.NegBackward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseBackwardTest.SinBackward/0
+[       OK ] CUDA/AutogradElementwiseBackwardTest.SinBackward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseBackwardTest.CosBackward/0
+[       OK ] CUDA/AutogradElementwiseBackwardTest.CosBackward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseBackwardTest.TanhBackward/0
+[       OK ] CUDA/AutogradElementwiseBackwardTest.TanhBackward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseBackwardTest.ExpBackward/0
+[       OK ] CUDA/AutogradElementwiseBackwardTest.ExpBackward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseBackwardTest.ExpBackwardAccumulatesIntoLeaf/0
+[       OK ] CUDA/AutogradElementwiseBackwardTest.ExpBackwardAccumulatesIntoLeaf/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseBackwardTest.LogBackward/0
+[       OK ] CUDA/AutogradElementwiseBackwardTest.LogBackward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseBackwardTest.ReciprocalBackward/0
+[       OK ] CUDA/AutogradElementwiseBackwardTest.ReciprocalBackward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseBackwardTest.PowBackward/0
+[       OK ] CUDA/AutogradElementwiseBackwardTest.PowBackward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseBackwardTest.RsqrtBackward/0
+[       OK ] CUDA/AutogradElementwiseBackwardTest.RsqrtBackward/0 (0 ms)
+[----------] 19 tests from CUDA/AutogradElementwiseBackwardTest (85 ms total)
+
+[----------] 23 tests from CUDA/AutogradElementwiseForwardTest
+[ RUN      ] CUDA/AutogradElementwiseForwardTest.AddForward/0
+[       OK ] CUDA/AutogradElementwiseForwardTest.AddForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseForwardTest.SubForward/0
+[       OK ] CUDA/AutogradElementwiseForwardTest.SubForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseForwardTest.MulForward/0
+[       OK ] CUDA/AutogradElementwiseForwardTest.MulForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseForwardTest.DivForward/0
+[       OK ] CUDA/AutogradElementwiseForwardTest.DivForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseForwardTest.NegForward/0
+[       OK ] CUDA/AutogradElementwiseForwardTest.NegForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseForwardTest.SinForward/0
+[       OK ] CUDA/AutogradElementwiseForwardTest.SinForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseForwardTest.CosForward/0
+[       OK ] CUDA/AutogradElementwiseForwardTest.CosForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseForwardTest.TanhForward/0
+[       OK ] CUDA/AutogradElementwiseForwardTest.TanhForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseForwardTest.ExpForward/0
+[       OK ] CUDA/AutogradElementwiseForwardTest.ExpForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseForwardTest.LogForward/0
+[       OK ] CUDA/AutogradElementwiseForwardTest.LogForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseForwardTest.ReciprocalForward/0
+[       OK ] CUDA/AutogradElementwiseForwardTest.ReciprocalForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseForwardTest.PowForward/0
+[       OK ] CUDA/AutogradElementwiseForwardTest.PowForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseForwardTest.RsqrtForward/0
+[       OK ] CUDA/AutogradElementwiseForwardTest.RsqrtForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseForwardTest.SigmoidForward/0
+[       OK ] CUDA/AutogradElementwiseForwardTest.SigmoidForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseForwardTest.AddScalarForward/0
+[       OK ] CUDA/AutogradElementwiseForwardTest.AddScalarForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseForwardTest.MulScalarForward/0
+[       OK ] CUDA/AutogradElementwiseForwardTest.MulScalarForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseForwardTest.LtForward/0
+[       OK ] CUDA/AutogradElementwiseForwardTest.LtForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseForwardTest.LeForward/0
+[       OK ] CUDA/AutogradElementwiseForwardTest.LeForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseForwardTest.GtForward/0
+[       OK ] CUDA/AutogradElementwiseForwardTest.GtForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseForwardTest.GeForward/0
+[       OK ] CUDA/AutogradElementwiseForwardTest.GeForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseForwardTest.EqualsForward/0
+[       OK ] CUDA/AutogradElementwiseForwardTest.EqualsForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseForwardTest.AndForward/0
+[       OK ] CUDA/AutogradElementwiseForwardTest.AndForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseForwardTest.OrForward/0
+[       OK ] CUDA/AutogradElementwiseForwardTest.OrForward/0 (0 ms)
+[----------] 23 tests from CUDA/AutogradElementwiseForwardTest (0 ms total)
+
+[----------] 3 tests from CUDA/AutogradLinearBackwardTest
+[ RUN      ] CUDA/AutogradLinearBackwardTest.LinearBackward/0
+[       OK ] CUDA/AutogradLinearBackwardTest.LinearBackward/0 (1 ms)
+[ RUN      ] CUDA/AutogradLinearBackwardTest.LinearBackwardNoBias/0
+[       OK ] CUDA/AutogradLinearBackwardTest.LinearBackwardNoBias/0 (0 ms)
+[ RUN      ] CUDA/AutogradLinearBackwardTest.RawLinearSupportsBothWeightLayouts/0
+[       OK ] CUDA/AutogradLinearBackwardTest.RawLinearSupportsBothWeightLayouts/0 (0 ms)
+[----------] 3 tests from CUDA/AutogradLinearBackwardTest (1 ms total)
+
+[----------] 3 tests from CUDA/AutogradLinearForwardTest
+[ RUN      ] CUDA/AutogradLinearForwardTest.LinearForward/0
+[       OK ] CUDA/AutogradLinearForwardTest.LinearForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradLinearForwardTest.LinearNoBias/0
+[       OK ] CUDA/AutogradLinearForwardTest.LinearNoBias/0 (39 ms)
+[ RUN      ] CUDA/AutogradLinearForwardTest.LinearBatch/0
+[       OK ] CUDA/AutogradLinearForwardTest.LinearBatch/0 (0 ms)
+[----------] 3 tests from CUDA/AutogradLinearForwardTest (40 ms total)
+
+[----------] 1 test from CUDA/AutogradLossTest
+[ RUN      ] CUDA/AutogradLossTest.CrossEntropyForwardAndBackwardValues/0
+[       OK ] CUDA/AutogradLossTest.CrossEntropyForwardAndBackwardValues/0 (272 ms)
+[----------] 1 test from CUDA/AutogradLossTest (272 ms total)
+
+[----------] 3 tests from CUDA/AutogradMatmulBackwardTest
+[ RUN      ] CUDA/AutogradMatmulBackwardTest.MatmulBackward/0
+[       OK ] CUDA/AutogradMatmulBackwardTest.MatmulBackward/0 (0 ms)
+[ RUN      ] CUDA/AutogradMatmulBackwardTest.MatmulBackwardSquare/0
+[       OK ] CUDA/AutogradMatmulBackwardTest.MatmulBackwardSquare/0 (0 ms)
+[ RUN      ] CUDA/AutogradMatmulBackwardTest.MatmulBackwardDifferentShapes/0
+[       OK ] CUDA/AutogradMatmulBackwardTest.MatmulBackwardDifferentShapes/0 (0 ms)
+[----------] 3 tests from CUDA/AutogradMatmulBackwardTest (0 ms total)
+
+[----------] 4 tests from CUDA/AutogradMatmulForwardTest
+[ RUN      ] CUDA/AutogradMatmulForwardTest.MatmulForward/0
+[       OK ] CUDA/AutogradMatmulForwardTest.MatmulForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradMatmulForwardTest.MatmulDifferentShapes/0
+[       OK ] CUDA/AutogradMatmulForwardTest.MatmulDifferentShapes/0 (0 ms)
+[ RUN      ] CUDA/AutogradMatmulForwardTest.MatmulBatch/0
+[       OK ] CUDA/AutogradMatmulForwardTest.MatmulBatch/0 (0 ms)
+[ RUN      ] CUDA/AutogradMatmulForwardTest.MatmulSquare/0
+[       OK ] CUDA/AutogradMatmulForwardTest.MatmulSquare/0 (0 ms)
+[----------] 4 tests from CUDA/AutogradMatmulForwardTest (0 ms total)
+
+[----------] 2 tests from CUDA/AutogradNormalizationBackwardTest
+[ RUN      ] CUDA/AutogradNormalizationBackwardTest.LayerNormBackward/0
+[       OK ] CUDA/AutogradNormalizationBackwardTest.LayerNormBackward/0 (0 ms)
+[ RUN      ] CUDA/AutogradNormalizationBackwardTest.LayerNormBackwardZeroBias/0
+[       OK ] CUDA/AutogradNormalizationBackwardTest.LayerNormBackwardZeroBias/0 (0 ms)
+[----------] 2 tests from CUDA/AutogradNormalizationBackwardTest (0 ms total)
+
+[----------] 4 tests from CUDA/AutogradNormalizationForwardTest
+[ RUN      ] CUDA/AutogradNormalizationForwardTest.LayerNormForward/0
+[       OK ] CUDA/AutogradNormalizationForwardTest.LayerNormForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradNormalizationForwardTest.LayerNormAutocastPromotesInputsToFp32/0
+[       OK ] CUDA/AutogradNormalizationForwardTest.LayerNormAutocastPromotesInputsToFp32/0 (0 ms)
+[ RUN      ] CUDA/AutogradNormalizationForwardTest.LayerNormZeroBias/0
+[       OK ] CUDA/AutogradNormalizationForwardTest.LayerNormZeroBias/0 (0 ms)
+[ RUN      ] CUDA/AutogradNormalizationForwardTest.LayerNormThreeDim/0
+[       OK ] CUDA/AutogradNormalizationForwardTest.LayerNormThreeDim/0 (0 ms)
+[----------] 4 tests from CUDA/AutogradNormalizationForwardTest (0 ms total)
+
+[----------] 6 tests from CUDA/AutogradReductionBackwardTest
+[ RUN      ] CUDA/AutogradReductionBackwardTest.SumBackward/0
+[       OK ] CUDA/AutogradReductionBackwardTest.SumBackward/0 (0 ms)
+[ RUN      ] CUDA/AutogradReductionBackwardTest.MeanBackward/0
+[       OK ] CUDA/AutogradReductionBackwardTest.MeanBackward/0 (0 ms)
+[ RUN      ] CUDA/AutogradReductionBackwardTest.MaxBackward/0
+[       OK ] CUDA/AutogradReductionBackwardTest.MaxBackward/0 (0 ms)
+[ RUN      ] CUDA/AutogradReductionBackwardTest.MinBackward/0
+[       OK ] CUDA/AutogradReductionBackwardTest.MinBackward/0 (0 ms)
+[ RUN      ] CUDA/AutogradReductionBackwardTest.SumBackwardKeepDim/0
+[       OK ] CUDA/AutogradReductionBackwardTest.SumBackwardKeepDim/0 (0 ms)
+[ RUN      ] CUDA/AutogradReductionBackwardTest.MeanBackwardKeepDim/0
+[       OK ] CUDA/AutogradReductionBackwardTest.MeanBackwardKeepDim/0 (0 ms)
+[----------] 6 tests from CUDA/AutogradReductionBackwardTest (0 ms total)
+
+[----------] 6 tests from CUDA/AutogradReductionForwardTest
+[ RUN      ] CUDA/AutogradReductionForwardTest.SumForward/0
+[       OK ] CUDA/AutogradReductionForwardTest.SumForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradReductionForwardTest.MeanForward/0
+[       OK ] CUDA/AutogradReductionForwardTest.MeanForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradReductionForwardTest.MaxForward/0
+[       OK ] CUDA/AutogradReductionForwardTest.MaxForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradReductionForwardTest.MinForward/0
+[       OK ] CUDA/AutogradReductionForwardTest.MinForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradReductionForwardTest.SumKeepDim/0
+[       OK ] CUDA/AutogradReductionForwardTest.SumKeepDim/0 (0 ms)
+[ RUN      ] CUDA/AutogradReductionForwardTest.MeanKeepDim/0
+[       OK ] CUDA/AutogradReductionForwardTest.MeanKeepDim/0 (0 ms)
+[----------] 6 tests from CUDA/AutogradReductionForwardTest (0 ms total)
+
+[----------] 2 tests from CUDA/AutogradSoftmaxBackwardTest
+[ RUN      ] CUDA/AutogradSoftmaxBackwardTest.SoftmaxBackward/0
+[       OK ] CUDA/AutogradSoftmaxBackwardTest.SoftmaxBackward/0 (0 ms)
+[ RUN      ] CUDA/AutogradSoftmaxBackwardTest.SoftmaxBackwardDim0/0
+[       OK ] CUDA/AutogradSoftmaxBackwardTest.SoftmaxBackwardDim0/0 (0 ms)
+[----------] 2 tests from CUDA/AutogradSoftmaxBackwardTest (0 ms total)
+
+[----------] 3 tests from CUDA/AutogradSoftmaxForwardTest
+[ RUN      ] CUDA/AutogradSoftmaxForwardTest.SoftmaxForward/0
+[       OK ] CUDA/AutogradSoftmaxForwardTest.SoftmaxForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradSoftmaxForwardTest.SoftmaxDim0/0
+[       OK ] CUDA/AutogradSoftmaxForwardTest.SoftmaxDim0/0 (0 ms)
+[ RUN      ] CUDA/AutogradSoftmaxForwardTest.SoftmaxLastDim/0
+[       OK ] CUDA/AutogradSoftmaxForwardTest.SoftmaxLastDim/0 (0 ms)
+[----------] 3 tests from CUDA/AutogradSoftmaxForwardTest (0 ms total)
+
+[----------] 4 tests from CUDA/AutogradTransformBackwardTest
+[ RUN      ] CUDA/AutogradTransformBackwardTest.TransposeBackward/0
+[       OK ] CUDA/AutogradTransformBackwardTest.TransposeBackward/0 (0 ms)
+[ RUN      ] CUDA/AutogradTransformBackwardTest.SplitBackwardValues/0
+[       OK ] CUDA/AutogradTransformBackwardTest.SplitBackwardValues/0 (179 ms)
+[ RUN      ] CUDA/AutogradTransformBackwardTest.StackBackwardValues/0
+[       OK ] CUDA/AutogradTransformBackwardTest.StackBackwardValues/0 (0 ms)
+[ RUN      ] CUDA/AutogradTransformBackwardTest.ConcatBackwardValues/0
+[       OK ] CUDA/AutogradTransformBackwardTest.ConcatBackwardValues/0 (0 ms)
+[----------] 4 tests from CUDA/AutogradTransformBackwardTest (179 ms total)
+
+[----------] 7 tests from CUDA/AutogradTransformForwardTest
+[ RUN      ] CUDA/AutogradTransformForwardTest.TransposeForward/0
+[       OK ] CUDA/AutogradTransformForwardTest.TransposeForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradTransformForwardTest.SliceForward/0
+[       OK ] CUDA/AutogradTransformForwardTest.SliceForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradTransformForwardTest.SplitForward/0
+[       OK ] CUDA/AutogradTransformForwardTest.SplitForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradTransformForwardTest.ConcatForward/0
+[       OK ] CUDA/AutogradTransformForwardTest.ConcatForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradTransformForwardTest.StackForward/0
+[       OK ] CUDA/AutogradTransformForwardTest.StackForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradTransformForwardTest.TrilForward/0
+[       OK ] CUDA/AutogradTransformForwardTest.TrilForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradTransformForwardTest.TriuForward/0
+[       OK ] CUDA/AutogradTransformForwardTest.TriuForward/0 (0 ms)
+[----------] 7 tests from CUDA/AutogradTransformForwardTest (0 ms total)
+
+[----------] Global test environment tear-down
+[==========] 143 tests from 19 test suites ran. (1608 ms total)
+[  PASSED  ] 143 tests.
+[==========] Running 143 tests from 19 test suites.
+[----------] Global test environment set-up.
+[----------] 1 test from ActivationCheckpointGuardTest
+[ RUN      ] ActivationCheckpointGuardTest.RestoresPropagationAfterException
+[       OK ] ActivationCheckpointGuardTest.RestoresPropagationAfterException (0 ms)
+[----------] 1 test from ActivationCheckpointGuardTest (0 ms total)
+
+[----------] 3 tests from CUDA/ActivationCheckpointTest
+[ RUN      ] CUDA/ActivationCheckpointTest.NestedFunctionsPreserveSavedTensorsAndGradients/0
+[       OK ] CUDA/ActivationCheckpointTest.NestedFunctionsPreserveSavedTensorsAndGradients/0 (377 ms)
+[ RUN      ] CUDA/ActivationCheckpointTest.ScalarAndNullSavedEntriesRemainDistinct/0
+[       OK ] CUDA/ActivationCheckpointTest.ScalarAndNullSavedEntriesRemainDistinct/0 (0 ms)
+[ RUN      ] CUDA/ActivationCheckpointTest.PropagationDoesNotLeakIntoNestedFunctions/0
+[       OK ] CUDA/ActivationCheckpointTest.PropagationDoesNotLeakIntoNestedFunctions/0 (0 ms)
+[----------] 3 tests from CUDA/ActivationCheckpointTest (378 ms total)
+
+[----------] 47 tests from CUDA/AutogradForwardTest
+[ RUN      ] CUDA/AutogradForwardTest.SavedOutputIsPackedWithoutAutogradMeta/0
+[       OK ] CUDA/AutogradForwardTest.SavedOutputIsPackedWithoutAutogradMeta/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.FunctionCtxNeedsInputGradAndSaveForBackward/0
+[       OK ] CUDA/AutogradForwardTest.FunctionCtxNeedsInputGradAndSaveForBackward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.MarkNonDifferentiableOutput/0
+[       OK ] CUDA/AutogradForwardTest.MarkNonDifferentiableOutput/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.FunctionCtxSavedTensorHooksPackAndUnpack/0
+[       OK ] CUDA/AutogradForwardTest.FunctionCtxSavedTensorHooksPackAndUnpack/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.FunctionCtxRecordsForwardAutocastContext/0
+[       OK ] CUDA/AutogradForwardTest.FunctionCtxRecordsForwardAutocastContext/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.FunctionCtxRestoresForwardAutocastContextForRecompute/0
+[       OK ] CUDA/AutogradForwardTest.FunctionCtxRestoresForwardAutocastContextForRecompute/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.AutocastGuardRestoresCallerContextAfterForwardAutocastContext/0
+[       OK ] CUDA/AutogradForwardTest.AutocastGuardRestoresCallerContextAfterForwardAutocastContext/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.AddForward/0
+[       OK ] CUDA/AutogradForwardTest.AddForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.SubForward/0
+[       OK ] CUDA/AutogradForwardTest.SubForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.MulForward/0
+[       OK ] CUDA/AutogradForwardTest.MulForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.DivForward/0
+[       OK ] CUDA/AutogradForwardTest.DivForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.NegForward/0
+[       OK ] CUDA/AutogradForwardTest.NegForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.SinForward/0
+[       OK ] CUDA/AutogradForwardTest.SinForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.CosForward/0
+[       OK ] CUDA/AutogradForwardTest.CosForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.TanhForward/0
+[       OK ] CUDA/AutogradForwardTest.TanhForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.ExpForward/0
+[       OK ] CUDA/AutogradForwardTest.ExpForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.LogForward/0
+[       OK ] CUDA/AutogradForwardTest.LogForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.ReciprocalForward/0
+[       OK ] CUDA/AutogradForwardTest.ReciprocalForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.PowForward/0
+[       OK ] CUDA/AutogradForwardTest.PowForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.RsqrtForward/0
+[       OK ] CUDA/AutogradForwardTest.RsqrtForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.SigmoidForward/0
+[       OK ] CUDA/AutogradForwardTest.SigmoidForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.MatmulForward/0
+[       OK ] CUDA/AutogradForwardTest.MatmulForward/0 (150 ms)
+[ RUN      ] CUDA/AutogradForwardTest.SumForward/0
+[       OK ] CUDA/AutogradForwardTest.SumForward/0 (1 ms)
+[ RUN      ] CUDA/AutogradForwardTest.MeanForward/0
+[       OK ] CUDA/AutogradForwardTest.MeanForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.MaxForward/0
+[       OK ] CUDA/AutogradForwardTest.MaxForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.MinForward/0
+[       OK ] CUDA/AutogradForwardTest.MinForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.SoftmaxForward/0
+[       OK ] CUDA/AutogradForwardTest.SoftmaxForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.LayerNormForward/0
+[       OK ] CUDA/AutogradForwardTest.LayerNormForward/0 (1 ms)
+[ RUN      ] CUDA/AutogradForwardTest.LinearForward/0
+[       OK ] CUDA/AutogradForwardTest.LinearForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.TransposeForward/0
+[       OK ] CUDA/AutogradForwardTest.TransposeForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.SliceForward/0
+[       OK ] CUDA/AutogradForwardTest.SliceForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.SplitForward/0
+[       OK ] CUDA/AutogradForwardTest.SplitForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.ConcatForward/0
+[       OK ] CUDA/AutogradForwardTest.ConcatForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.StackForward/0
+[       OK ] CUDA/AutogradForwardTest.StackForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.TrilForward/0
+[       OK ] CUDA/AutogradForwardTest.TrilForward/0 (4 ms)
+[ RUN      ] CUDA/AutogradForwardTest.TriuForward/0
+[       OK ] CUDA/AutogradForwardTest.TriuForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.OuterForward/0
+[       OK ] CUDA/AutogradForwardTest.OuterForward/0 (3 ms)
+[ RUN      ] CUDA/AutogradForwardTest.AddScalarForward/0
+[       OK ] CUDA/AutogradForwardTest.AddScalarForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.MulScalarForward/0
+[       OK ] CUDA/AutogradForwardTest.MulScalarForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.LtForward/0
+[       OK ] CUDA/AutogradForwardTest.LtForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.LeForward/0
+[       OK ] CUDA/AutogradForwardTest.LeForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.GtForward/0
+[       OK ] CUDA/AutogradForwardTest.GtForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.GeForward/0
+[       OK ] CUDA/AutogradForwardTest.GeForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.EqualsForward/0
+[       OK ] CUDA/AutogradForwardTest.EqualsForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.AndForward/0
+[       OK ] CUDA/AutogradForwardTest.AndForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.OrForward/0
+[       OK ] CUDA/AutogradForwardTest.OrForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradForwardTest.NoOpForward/0
+[       OK ] CUDA/AutogradForwardTest.NoOpForward/0 (0 ms)
+[----------] 47 tests from CUDA/AutogradForwardTest (165 ms total)
+
+[----------] 2 tests from CUDA/AutogradBackwardTest
+[ RUN      ] CUDA/AutogradBackwardTest.AddBackward/0
+[       OK ] CUDA/AutogradBackwardTest.AddBackward/0 (0 ms)
+[ RUN      ] CUDA/AutogradBackwardTest.MulBackward/0
+[       OK ] CUDA/AutogradBackwardTest.MulBackward/0 (0 ms)
+[----------] 2 tests from CUDA/AutogradBackwardTest (0 ms total)
+
+[----------] 19 tests from CUDA/AutogradElementwiseBackwardTest
+[ RUN      ] CUDA/AutogradElementwiseBackwardTest.SwiGLUForwardBackward/0
+[       OK ] CUDA/AutogradElementwiseBackwardTest.SwiGLUForwardBackward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseBackwardTest.SwiGLUAutocastBackward/0
+[       OK ] CUDA/AutogradElementwiseBackwardTest.SwiGLUAutocastBackward/0 (13 ms)
+[ RUN      ] CUDA/AutogradElementwiseBackwardTest.AddBackward/0
+[       OK ] CUDA/AutogradElementwiseBackwardTest.AddBackward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseBackwardTest.SubBackward/0
+[       OK ] CUDA/AutogradElementwiseBackwardTest.SubBackward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseBackwardTest.MulBackward/0
+[       OK ] CUDA/AutogradElementwiseBackwardTest.MulBackward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseBackwardTest.Float32MulBroadcastBackwardAcrossLogicalWarps/0
+[       OK ] CUDA/AutogradElementwiseBackwardTest.Float32MulBroadcastBackwardAcrossLogicalWarps/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseBackwardTest.Float32MulBroadcastBackwardPartialLogicalWarps/0
+[       OK ] CUDA/AutogradElementwiseBackwardTest.Float32MulBroadcastBackwardPartialLogicalWarps/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseBackwardTest.BFloat16MulBroadcastBackwardLargeBlock/0
+[       OK ] CUDA/AutogradElementwiseBackwardTest.BFloat16MulBroadcastBackwardLargeBlock/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseBackwardTest.DivBackward/0
+[       OK ] CUDA/AutogradElementwiseBackwardTest.DivBackward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseBackwardTest.NegBackward/0
+[       OK ] CUDA/AutogradElementwiseBackwardTest.NegBackward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseBackwardTest.SinBackward/0
+[       OK ] CUDA/AutogradElementwiseBackwardTest.SinBackward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseBackwardTest.CosBackward/0
+[       OK ] CUDA/AutogradElementwiseBackwardTest.CosBackward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseBackwardTest.TanhBackward/0
+[       OK ] CUDA/AutogradElementwiseBackwardTest.TanhBackward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseBackwardTest.ExpBackward/0
+[       OK ] CUDA/AutogradElementwiseBackwardTest.ExpBackward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseBackwardTest.ExpBackwardAccumulatesIntoLeaf/0
+[       OK ] CUDA/AutogradElementwiseBackwardTest.ExpBackwardAccumulatesIntoLeaf/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseBackwardTest.LogBackward/0
+[       OK ] CUDA/AutogradElementwiseBackwardTest.LogBackward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseBackwardTest.ReciprocalBackward/0
+[       OK ] CUDA/AutogradElementwiseBackwardTest.ReciprocalBackward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseBackwardTest.PowBackward/0
+[       OK ] CUDA/AutogradElementwiseBackwardTest.PowBackward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseBackwardTest.RsqrtBackward/0
+[       OK ] CUDA/AutogradElementwiseBackwardTest.RsqrtBackward/0 (0 ms)
+[----------] 19 tests from CUDA/AutogradElementwiseBackwardTest (16 ms total)
+
+[----------] 23 tests from CUDA/AutogradElementwiseForwardTest
+[ RUN      ] CUDA/AutogradElementwiseForwardTest.AddForward/0
+[       OK ] CUDA/AutogradElementwiseForwardTest.AddForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseForwardTest.SubForward/0
+[       OK ] CUDA/AutogradElementwiseForwardTest.SubForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseForwardTest.MulForward/0
+[       OK ] CUDA/AutogradElementwiseForwardTest.MulForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseForwardTest.DivForward/0
+[       OK ] CUDA/AutogradElementwiseForwardTest.DivForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseForwardTest.NegForward/0
+[       OK ] CUDA/AutogradElementwiseForwardTest.NegForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseForwardTest.SinForward/0
+[       OK ] CUDA/AutogradElementwiseForwardTest.SinForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseForwardTest.CosForward/0
+[       OK ] CUDA/AutogradElementwiseForwardTest.CosForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseForwardTest.TanhForward/0
+[       OK ] CUDA/AutogradElementwiseForwardTest.TanhForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseForwardTest.ExpForward/0
+[       OK ] CUDA/AutogradElementwiseForwardTest.ExpForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseForwardTest.LogForward/0
+[       OK ] CUDA/AutogradElementwiseForwardTest.LogForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseForwardTest.ReciprocalForward/0
+[       OK ] CUDA/AutogradElementwiseForwardTest.ReciprocalForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseForwardTest.PowForward/0
+[       OK ] CUDA/AutogradElementwiseForwardTest.PowForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseForwardTest.RsqrtForward/0
+[       OK ] CUDA/AutogradElementwiseForwardTest.RsqrtForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseForwardTest.SigmoidForward/0
+[       OK ] CUDA/AutogradElementwiseForwardTest.SigmoidForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseForwardTest.AddScalarForward/0
+[       OK ] CUDA/AutogradElementwiseForwardTest.AddScalarForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseForwardTest.MulScalarForward/0
+[       OK ] CUDA/AutogradElementwiseForwardTest.MulScalarForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseForwardTest.LtForward/0
+[       OK ] CUDA/AutogradElementwiseForwardTest.LtForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseForwardTest.LeForward/0
+[       OK ] CUDA/AutogradElementwiseForwardTest.LeForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseForwardTest.GtForward/0
+[       OK ] CUDA/AutogradElementwiseForwardTest.GtForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseForwardTest.GeForward/0
+[       OK ] CUDA/AutogradElementwiseForwardTest.GeForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseForwardTest.EqualsForward/0
+[       OK ] CUDA/AutogradElementwiseForwardTest.EqualsForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseForwardTest.AndForward/0
+[       OK ] CUDA/AutogradElementwiseForwardTest.AndForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradElementwiseForwardTest.OrForward/0
+[       OK ] CUDA/AutogradElementwiseForwardTest.OrForward/0 (0 ms)
+[----------] 23 tests from CUDA/AutogradElementwiseForwardTest (0 ms total)
+
+[----------] 3 tests from CUDA/AutogradLinearBackwardTest
+[ RUN      ] CUDA/AutogradLinearBackwardTest.LinearBackward/0
+[       OK ] CUDA/AutogradLinearBackwardTest.LinearBackward/0 (1 ms)
+[ RUN      ] CUDA/AutogradLinearBackwardTest.LinearBackwardNoBias/0
+[       OK ] CUDA/AutogradLinearBackwardTest.LinearBackwardNoBias/0 (0 ms)
+[ RUN      ] CUDA/AutogradLinearBackwardTest.RawLinearSupportsBothWeightLayouts/0
+[       OK ] CUDA/AutogradLinearBackwardTest.RawLinearSupportsBothWeightLayouts/0 (0 ms)
+[----------] 3 tests from CUDA/AutogradLinearBackwardTest (1 ms total)
+
+[----------] 3 tests from CUDA/AutogradLinearForwardTest
+[ RUN      ] CUDA/AutogradLinearForwardTest.LinearForward/0
+[       OK ] CUDA/AutogradLinearForwardTest.LinearForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradLinearForwardTest.LinearNoBias/0
+[       OK ] CUDA/AutogradLinearForwardTest.LinearNoBias/0 (9 ms)
+[ RUN      ] CUDA/AutogradLinearForwardTest.LinearBatch/0
+[       OK ] CUDA/AutogradLinearForwardTest.LinearBatch/0 (0 ms)
+[----------] 3 tests from CUDA/AutogradLinearForwardTest (10 ms total)
+
+[----------] 1 test from CUDA/AutogradLossTest
+[ RUN      ] CUDA/AutogradLossTest.CrossEntropyForwardAndBackwardValues/0
+[       OK ] CUDA/AutogradLossTest.CrossEntropyForwardAndBackwardValues/0 (1 ms)
+[----------] 1 test from CUDA/AutogradLossTest (1 ms total)
+
+[----------] 3 tests from CUDA/AutogradMatmulBackwardTest
+[ RUN      ] CUDA/AutogradMatmulBackwardTest.MatmulBackward/0
+[       OK ] CUDA/AutogradMatmulBackwardTest.MatmulBackward/0 (0 ms)
+[ RUN      ] CUDA/AutogradMatmulBackwardTest.MatmulBackwardSquare/0
+[       OK ] CUDA/AutogradMatmulBackwardTest.MatmulBackwardSquare/0 (0 ms)
+[ RUN      ] CUDA/AutogradMatmulBackwardTest.MatmulBackwardDifferentShapes/0
+[       OK ] CUDA/AutogradMatmulBackwardTest.MatmulBackwardDifferentShapes/0 (0 ms)
+[----------] 3 tests from CUDA/AutogradMatmulBackwardTest (0 ms total)
+
+[----------] 4 tests from CUDA/AutogradMatmulForwardTest
+[ RUN      ] CUDA/AutogradMatmulForwardTest.MatmulForward/0
+[       OK ] CUDA/AutogradMatmulForwardTest.MatmulForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradMatmulForwardTest.MatmulDifferentShapes/0
+[       OK ] CUDA/AutogradMatmulForwardTest.MatmulDifferentShapes/0 (0 ms)
+[ RUN      ] CUDA/AutogradMatmulForwardTest.MatmulBatch/0
+[       OK ] CUDA/AutogradMatmulForwardTest.MatmulBatch/0 (0 ms)
+[ RUN      ] CUDA/AutogradMatmulForwardTest.MatmulSquare/0
+[       OK ] CUDA/AutogradMatmulForwardTest.MatmulSquare/0 (0 ms)
+[----------] 4 tests from CUDA/AutogradMatmulForwardTest (0 ms total)
+
+[----------] 2 tests from CUDA/AutogradNormalizationBackwardTest
+[ RUN      ] CUDA/AutogradNormalizationBackwardTest.LayerNormBackward/0
+[       OK ] CUDA/AutogradNormalizationBackwardTest.LayerNormBackward/0 (0 ms)
+[ RUN      ] CUDA/AutogradNormalizationBackwardTest.LayerNormBackwardZeroBias/0
+[       OK ] CUDA/AutogradNormalizationBackwardTest.LayerNormBackwardZeroBias/0 (0 ms)
+[----------] 2 tests from CUDA/AutogradNormalizationBackwardTest (0 ms total)
+
+[----------] 4 tests from CUDA/AutogradNormalizationForwardTest
+[ RUN      ] CUDA/AutogradNormalizationForwardTest.LayerNormForward/0
+[       OK ] CUDA/AutogradNormalizationForwardTest.LayerNormForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradNormalizationForwardTest.LayerNormAutocastPromotesInputsToFp32/0
+[       OK ] CUDA/AutogradNormalizationForwardTest.LayerNormAutocastPromotesInputsToFp32/0 (0 ms)
+[ RUN      ] CUDA/AutogradNormalizationForwardTest.LayerNormZeroBias/0
+[       OK ] CUDA/AutogradNormalizationForwardTest.LayerNormZeroBias/0 (0 ms)
+[ RUN      ] CUDA/AutogradNormalizationForwardTest.LayerNormThreeDim/0
+[       OK ] CUDA/AutogradNormalizationForwardTest.LayerNormThreeDim/0 (0 ms)
+[----------] 4 tests from CUDA/AutogradNormalizationForwardTest (0 ms total)
+
+[----------] 6 tests from CUDA/AutogradReductionBackwardTest
+[ RUN      ] CUDA/AutogradReductionBackwardTest.SumBackward/0
+[       OK ] CUDA/AutogradReductionBackwardTest.SumBackward/0 (0 ms)
+[ RUN      ] CUDA/AutogradReductionBackwardTest.MeanBackward/0
+[       OK ] CUDA/AutogradReductionBackwardTest.MeanBackward/0 (0 ms)
+[ RUN      ] CUDA/AutogradReductionBackwardTest.MaxBackward/0
+[       OK ] CUDA/AutogradReductionBackwardTest.MaxBackward/0 (0 ms)
+[ RUN      ] CUDA/AutogradReductionBackwardTest.MinBackward/0
+[       OK ] CUDA/AutogradReductionBackwardTest.MinBackward/0 (0 ms)
+[ RUN      ] CUDA/AutogradReductionBackwardTest.SumBackwardKeepDim/0
+[       OK ] CUDA/AutogradReductionBackwardTest.SumBackwardKeepDim/0 (0 ms)
+[ RUN      ] CUDA/AutogradReductionBackwardTest.MeanBackwardKeepDim/0
+[       OK ] CUDA/AutogradReductionBackwardTest.MeanBackwardKeepDim/0 (0 ms)
+[----------] 6 tests from CUDA/AutogradReductionBackwardTest (0 ms total)
+
+[----------] 6 tests from CUDA/AutogradReductionForwardTest
+[ RUN      ] CUDA/AutogradReductionForwardTest.SumForward/0
+[       OK ] CUDA/AutogradReductionForwardTest.SumForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradReductionForwardTest.MeanForward/0
+[       OK ] CUDA/AutogradReductionForwardTest.MeanForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradReductionForwardTest.MaxForward/0
+[       OK ] CUDA/AutogradReductionForwardTest.MaxForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradReductionForwardTest.MinForward/0
+[       OK ] CUDA/AutogradReductionForwardTest.MinForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradReductionForwardTest.SumKeepDim/0
+[       OK ] CUDA/AutogradReductionForwardTest.SumKeepDim/0 (0 ms)
+[ RUN      ] CUDA/AutogradReductionForwardTest.MeanKeepDim/0
+[       OK ] CUDA/AutogradReductionForwardTest.MeanKeepDim/0 (0 ms)
+[----------] 6 tests from CUDA/AutogradReductionForwardTest (0 ms total)
+
+[----------] 2 tests from CUDA/AutogradSoftmaxBackwardTest
+[ RUN      ] CUDA/AutogradSoftmaxBackwardTest.SoftmaxBackward/0
+[       OK ] CUDA/AutogradSoftmaxBackwardTest.SoftmaxBackward/0 (0 ms)
+[ RUN      ] CUDA/AutogradSoftmaxBackwardTest.SoftmaxBackwardDim0/0
+[       OK ] CUDA/AutogradSoftmaxBackwardTest.SoftmaxBackwardDim0/0 (0 ms)
+[----------] 2 tests from CUDA/AutogradSoftmaxBackwardTest (0 ms total)
+
+[----------] 3 tests from CUDA/AutogradSoftmaxForwardTest
+[ RUN      ] CUDA/AutogradSoftmaxForwardTest.SoftmaxForward/0
+[       OK ] CUDA/AutogradSoftmaxForwardTest.SoftmaxForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradSoftmaxForwardTest.SoftmaxDim0/0
+[       OK ] CUDA/AutogradSoftmaxForwardTest.SoftmaxDim0/0 (0 ms)
+[ RUN      ] CUDA/AutogradSoftmaxForwardTest.SoftmaxLastDim/0
+[       OK ] CUDA/AutogradSoftmaxForwardTest.SoftmaxLastDim/0 (0 ms)
+[----------] 3 tests from CUDA/AutogradSoftmaxForwardTest (0 ms total)
+
+[----------] 4 tests from CUDA/AutogradTransformBackwardTest
+[ RUN      ] CUDA/AutogradTransformBackwardTest.TransposeBackward/0
+[       OK ] CUDA/AutogradTransformBackwardTest.TransposeBackward/0 (0 ms)
+[ RUN      ] CUDA/AutogradTransformBackwardTest.SplitBackwardValues/0
+[       OK ] CUDA/AutogradTransformBackwardTest.SplitBackwardValues/0 (1 ms)
+[ RUN      ] CUDA/AutogradTransformBackwardTest.StackBackwardValues/0
+[       OK ] CUDA/AutogradTransformBackwardTest.StackBackwardValues/0 (0 ms)
+[ RUN      ] CUDA/AutogradTransformBackwardTest.ConcatBackwardValues/0
+[       OK ] CUDA/AutogradTransformBackwardTest.ConcatBackwardValues/0 (0 ms)
+[----------] 4 tests from CUDA/AutogradTransformBackwardTest (1 ms total)
+
+[----------] 7 tests from CUDA/AutogradTransformForwardTest
+[ RUN      ] CUDA/AutogradTransformForwardTest.TransposeForward/0
+[       OK ] CUDA/AutogradTransformForwardTest.TransposeForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradTransformForwardTest.SliceForward/0
+[       OK ] CUDA/AutogradTransformForwardTest.SliceForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradTransformForwardTest.SplitForward/0
+[       OK ] CUDA/AutogradTransformForwardTest.SplitForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradTransformForwardTest.ConcatForward/0
+[       OK ] CUDA/AutogradTransformForwardTest.ConcatForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradTransformForwardTest.StackForward/0
+[       OK ] CUDA/AutogradTransformForwardTest.StackForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradTransformForwardTest.TrilForward/0
+[       OK ] CUDA/AutogradTransformForwardTest.TrilForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradTransformForwardTest.TriuForward/0
+[       OK ] CUDA/AutogradTransformForwardTest.TriuForward/0 (0 ms)
+[----------] 7 tests from CUDA/AutogradTransformForwardTest (0 ms total)
+
+[----------] Global test environment tear-down
+[==========] 143 tests from 19 test suites ran. (578 ms total)
+[  PASSED  ] 143 tests.
+[==========] Running 17 tests from 2 test suites.
+[----------] Global test environment set-up.
+[----------] 3 tests from CUDA/DtypeDispatchTest
+[ RUN      ] CUDA/DtypeDispatchTest.DispatchFP16/0
+[       OK ] CUDA/DtypeDispatchTest.DispatchFP16/0 (0 ms)
+[ RUN      ] CUDA/DtypeDispatchTest.DispatchBF16/0
+[       OK ] CUDA/DtypeDispatchTest.DispatchBF16/0 (0 ms)
+[ RUN      ] CUDA/DtypeDispatchTest.UnallowedDtypeFatals/0
+[       OK ] CUDA/DtypeDispatchTest.UnallowedDtypeFatals/0 (96 ms)
+[----------] 3 tests from CUDA/DtypeDispatchTest (96 ms total)
+
+[----------] 14 tests from CUDA/ScalarTest
+[ RUN      ] CUDA/ScalarTest.DefaultConstructor/0
+[       OK ] CUDA/ScalarTest.DefaultConstructor/0 (0 ms)
+[ RUN      ] CUDA/ScalarTest.BoolConstructor/0
+[       OK ] CUDA/ScalarTest.BoolConstructor/0 (0 ms)
+[ RUN      ] CUDA/ScalarTest.SignedIntConstructor/0
+[       OK ] CUDA/ScalarTest.SignedIntConstructor/0 (0 ms)
+[ RUN      ] CUDA/ScalarTest.UnsignedIntConstructor/0
+[       OK ] CUDA/ScalarTest.UnsignedIntConstructor/0 (0 ms)
+[ RUN      ] CUDA/ScalarTest.FloatConstructor/0
+[       OK ] CUDA/ScalarTest.FloatConstructor/0 (0 ms)
+[ RUN      ] CUDA/ScalarTest.DoubleConstructor/0
+[       OK ] CUDA/ScalarTest.DoubleConstructor/0 (0 ms)
+[ RUN      ] CUDA/ScalarTest.HalfPrecisionConstructor/0
+[       OK ] CUDA/ScalarTest.HalfPrecisionConstructor/0 (0 ms)
+[ RUN      ] CUDA/ScalarTest.ToNumericConversions/0
+[       OK ] CUDA/ScalarTest.ToNumericConversions/0 (0 ms)
+[ RUN      ] CUDA/ScalarTest.ToBoolConversions/0
+[       OK ] CUDA/ScalarTest.ToBoolConversions/0 (0 ms)
+[ RUN      ] CUDA/ScalarTest.ToUnsignedConversions/0
+[       OK ] CUDA/ScalarTest.ToUnsignedConversions/0 (0 ms)
+[ RUN      ] CUDA/ScalarTest.ToHalfPrecisionConversions/0
+[       OK ] CUDA/ScalarTest.ToHalfPrecisionConversions/0 (0 ms)
+[ RUN      ] CUDA/ScalarTest.NumericLimits/0
+[       OK ] CUDA/ScalarTest.NumericLimits/0 (0 ms)
+[ RUN      ] CUDA/ScalarTest.ZeroValues/0
+[       OK ] CUDA/ScalarTest.ZeroValues/0 (0 ms)
+[ RUN      ] CUDA/ScalarTest.HalfPrecisionRoundtrip/0
+[       OK ] CUDA/ScalarTest.HalfPrecisionRoundtrip/0 (0 ms)
+[----------] 14 tests from CUDA/ScalarTest (0 ms total)
+
+[----------] Global test environment tear-down
+[==========] 17 tests from 2 test suites ran. (97 ms total)
+[  PASSED  ] 17 tests.
+=== MICROBENCH 3 ROUNDS ===
+Note: Google Test filter = *ViewStrideTransposeBench*
+[==========] Running 1 test from 1 test suite.
+[----------] Global test environment set-up.
+[----------] 1 test from CUDA/ViewStrideTransposeBench
+[ RUN      ] CUDA/ViewStrideTransposeBench.ProfileTransposeMatmulAndContiguous/0
+[BENCH_JSON] {"case":"2d_aT_b_2048","mode":"zero_copy_cublas_op_t","mean_ms":0.485023,"p50_ms":0.482148,"min_ms":0.478924,"tflops":35.6319}
+[BENCH_JSON] {"case":"3d_qkT_16x512x64","mode":"zero_copy_cublas_op_t","mean_ms":0.0373568,"p50_ms":0.037278,"min_ms":0.036137,"tflops":14.4018}
+[BENCH_JSON] {"case":"4d_attn_qkT_4x16x512x64","mode":"zero_copy_cublas_op_t","mean_ms":0.512054,"p50_ms":0.514008,"min_ms":0.499716,"tflops":4.17792}
+[BENCH_JSON] {"case":"4d_attn_fwd_bwd_4x16x256x64","mode":"zero_copy_cublas_op_t","mean_ms":0.0832596,"p50_ms":0.083281,"min_ms":0.082239}
+[BENCH_JSON] {"case":"transpose_meta_4096","mode":"zero_copy_cublas_op_t","p50_ms":0.57858}
+[BENCH_JSON] {"case":"contiguous_copy_64MB","mode":"zero_copy_cublas_op_t","p50_ms":0.001462,"eff_gb_s":91804.2}
+[       OK ] CUDA/ViewStrideTransposeBench.ProfileTransposeMatmulAndContiguous/0 (452 ms)
+[----------] 1 test from CUDA/ViewStrideTransposeBench (452 ms total)
+
+[----------] Global test environment tear-down
+[==========] 1 test from 1 test suite ran. (452 ms total)
+[  PASSED  ] 1 test.
+========== InfiniTrain StridedFeedback Summary ==========
+FORCE_CONTIGUOUS_FALLBACK: ON
+  [Matmul] zero_copy_hits=0 contiguous_fallbacks=420 last_reason=forced_contiguous_fallback dims=[4,16,256,64] strides=[262144,16384,64,1]
+  [CudaTranspose] zero_copy_hits=0 contiguous_fallbacks=211 last_reason=force_contiguous_fallback dims=[4096,4096] strides=[1,4096]
+  TOTAL hits=0 fallbacks=631
+=========================================================
+Note: Google Test filter = *ViewStrideTransposeBench*
+[==========] Running 1 test from 1 test suite.
+[----------] Global test environment set-up.
+[----------] 1 test from CUDA/ViewStrideTransposeBench
+[ RUN      ] CUDA/ViewStrideTransposeBench.ProfileTransposeMatmulAndContiguous/0
+[BENCH_JSON] {"case":"2d_aT_b_2048","mode":"zero_copy_cublas_op_t","mean_ms":0.498984,"p50_ms":0.490051,"min_ms":0.480726,"tflops":35.0573}
+[BENCH_JSON] {"case":"3d_qkT_16x512x64","mode":"zero_copy_cublas_op_t","mean_ms":0.0342823,"p50_ms":0.033262,"min_ms":0.0315,"tflops":16.1407}
+[BENCH_JSON] {"case":"4d_attn_qkT_4x16x512x64","mode":"zero_copy_cublas_op_t","mean_ms":0.509171,"p50_ms":0.505335,"min_ms":0.491333,"tflops":4.24962}
+[BENCH_JSON] {"case":"4d_attn_fwd_bwd_4x16x256x64","mode":"zero_copy_cublas_op_t","mean_ms":0.0689722,"p50_ms":0.068839,"min_ms":0.068137}
+[BENCH_JSON] {"case":"transpose_meta_4096","mode":"zero_copy_cublas_op_t","p50_ms":0.001883}
+[BENCH_JSON] {"case":"contiguous_copy_64MB","mode":"zero_copy_cublas_op_t","p50_ms":0.574985,"eff_gb_s":233.428}
+[       OK ] CUDA/ViewStrideTransposeBench.ProfileTransposeMatmulAndContiguous/0 (429 ms)
+[----------] 1 test from CUDA/ViewStrideTransposeBench (429 ms total)
+
+[----------] Global test environment tear-down
+[==========] 1 test from 1 test suite ran. (429 ms total)
+[  PASSED  ] 1 test.
+========== InfiniTrain StridedFeedback Summary ==========
+  [Matmul] zero_copy_hits=420 contiguous_fallbacks=0 dims=[4,16,256,64] strides=[262144,16384,64,1]
+  [CudaTranspose] zero_copy_hits=211 contiguous_fallbacks=0 dims=[4096,4096] strides=[1,4096]
+  TOTAL hits=631 fallbacks=0
+=========================================================
+Note: Google Test filter = *ViewStrideTransposeBench*
+[==========] Running 1 test from 1 test suite.
+[----------] Global test environment set-up.
+[----------] 1 test from CUDA/ViewStrideTransposeBench
+[ RUN      ] CUDA/ViewStrideTransposeBench.ProfileTransposeMatmulAndContiguous/0
+[BENCH_JSON] {"case":"2d_aT_b_2048","mode":"zero_copy_cublas_op_t","mean_ms":0.49947,"p50_ms":0.492635,"min_ms":0.487657,"tflops":34.8734}
+[BENCH_JSON] {"case":"3d_qkT_16x512x64","mode":"zero_copy_cublas_op_t","mean_ms":0.0403264,"p50_ms":0.039372,"min_ms":0.038371,"tflops":13.6359}
+[BENCH_JSON] {"case":"4d_attn_qkT_4x16x512x64","mode":"zero_copy_cublas_op_t","mean_ms":0.518528,"p50_ms":0.519347,"min_ms":0.497192,"tflops":4.13497}
+[BENCH_JSON] {"case":"4d_attn_fwd_bwd_4x16x256x64","mode":"zero_copy_cublas_op_t","mean_ms":0.0830583,"p50_ms":0.08227,"min_ms":0.081248}
+[BENCH_JSON] {"case":"transpose_meta_4096","mode":"zero_copy_cublas_op_t","p50_ms":0.577258}
+[BENCH_JSON] {"case":"contiguous_copy_64MB","mode":"zero_copy_cublas_op_t","p50_ms":0.001473,"eff_gb_s":91118.6}
+[       OK ] CUDA/ViewStrideTransposeBench.ProfileTransposeMatmulAndContiguous/0 (439 ms)
+[----------] 1 test from CUDA/ViewStrideTransposeBench (439 ms total)
+
+[----------] Global test environment tear-down
+[==========] 1 test from 1 test suite ran. (439 ms total)
+[  PASSED  ] 1 test.
+========== InfiniTrain StridedFeedback Summary ==========
+FORCE_CONTIGUOUS_FALLBACK: ON
+  [Matmul] zero_copy_hits=0 contiguous_fallbacks=420 last_reason=forced_contiguous_fallback dims=[4,16,256,64] strides=[262144,16384,64,1]
+  [CudaTranspose] zero_copy_hits=0 contiguous_fallbacks=211 last_reason=force_contiguous_fallback dims=[4096,4096] strides=[1,4096]
+  TOTAL hits=0 fallbacks=631
+=========================================================
+Note: Google Test filter = *ViewStrideTransposeBench*
+[==========] Running 1 test from 1 test suite.
+[----------] Global test environment set-up.
+[----------] 1 test from CUDA/ViewStrideTransposeBench
+[ RUN      ] CUDA/ViewStrideTransposeBench.ProfileTransposeMatmulAndContiguous/0
+[BENCH_JSON] {"case":"2d_aT_b_2048","mode":"zero_copy_cublas_op_t","mean_ms":0.493025,"p50_ms":0.487617,"min_ms":0.479294,"tflops":35.2323}
+[BENCH_JSON] {"case":"3d_qkT_16x512x64","mode":"zero_copy_cublas_op_t","mean_ms":0.0325561,"p50_ms":0.032421,"min_ms":0.030779,"tflops":16.5594}
+[BENCH_JSON] {"case":"4d_attn_qkT_4x16x512x64","mode":"zero_copy_cublas_op_t","mean_ms":0.514455,"p50_ms":0.512246,"min_ms":0.499716,"tflops":4.19229}
+[BENCH_JSON] {"case":"4d_attn_fwd_bwd_4x16x256x64","mode":"zero_copy_cublas_op_t","mean_ms":0.0701113,"p50_ms":0.07002,"min_ms":0.068498}
+[BENCH_JSON] {"case":"transpose_meta_4096","mode":"zero_copy_cublas_op_t","p50_ms":0.001873}
+[BENCH_JSON] {"case":"contiguous_copy_64MB","mode":"zero_copy_cublas_op_t","p50_ms":0.584529,"eff_gb_s":229.617}
+[       OK ] CUDA/ViewStrideTransposeBench.ProfileTransposeMatmulAndContiguous/0 (474 ms)
+[----------] 1 test from CUDA/ViewStrideTransposeBench (474 ms total)
+
+[----------] Global test environment tear-down
+[==========] 1 test from 1 test suite ran. (474 ms total)
+[  PASSED  ] 1 test.
+========== InfiniTrain StridedFeedback Summary ==========
+  [Matmul] zero_copy_hits=420 contiguous_fallbacks=0 dims=[4,16,256,64] strides=[262144,16384,64,1]
+  [CudaTranspose] zero_copy_hits=211 contiguous_fallbacks=0 dims=[4096,4096] strides=[1,4096]
+  TOTAL hits=631 fallbacks=0
+=========================================================
+Note: Google Test filter = *ViewStrideTransposeBench*
+[==========] Running 1 test from 1 test suite.
+[----------] Global test environment set-up.
+[----------] 1 test from CUDA/ViewStrideTransposeBench
+[ RUN      ] CUDA/ViewStrideTransposeBench.ProfileTransposeMatmulAndContiguous/0
+[BENCH_JSON] {"case":"2d_aT_b_2048","mode":"zero_copy_cublas_op_t","mean_ms":0.500358,"p50_ms":0.492985,"min_ms":0.482038,"tflops":34.8487}
+[BENCH_JSON] {"case":"3d_qkT_16x512x64","mode":"zero_copy_cublas_op_t","mean_ms":0.0402329,"p50_ms":0.040133,"min_ms":0.03818,"tflops":13.3773}
+[BENCH_JSON] {"case":"4d_attn_qkT_4x16x512x64","mode":"zero_copy_cublas_op_t","mean_ms":0.564353,"p50_ms":0.524455,"min_ms":0.512626,"tflops":4.0947}
+[BENCH_JSON] {"case":"4d_attn_fwd_bwd_4x16x256x64","mode":"zero_copy_cublas_op_t","mean_ms":0.0836055,"p50_ms":0.083301,"min_ms":0.08207}
+[BENCH_JSON] {"case":"transpose_meta_4096","mode":"zero_copy_cublas_op_t","p50_ms":0.582727}
+[BENCH_JSON] {"case":"contiguous_copy_64MB","mode":"zero_copy_cublas_op_t","p50_ms":0.001472,"eff_gb_s":91180.5}
+[       OK ] CUDA/ViewStrideTransposeBench.ProfileTransposeMatmulAndContiguous/0 (478 ms)
+[----------] 1 test from CUDA/ViewStrideTransposeBench (478 ms total)
+
+[----------] Global test environment tear-down
+[==========] 1 test from 1 test suite ran. (478 ms total)
+[  PASSED  ] 1 test.
+========== InfiniTrain StridedFeedback Summary ==========
+FORCE_CONTIGUOUS_FALLBACK: ON
+  [Matmul] zero_copy_hits=0 contiguous_fallbacks=420 last_reason=forced_contiguous_fallback dims=[4,16,256,64] strides=[262144,16384,64,1]
+  [CudaTranspose] zero_copy_hits=0 contiguous_fallbacks=211 last_reason=force_contiguous_fallback dims=[4096,4096] strides=[1,4096]
+  TOTAL hits=0 fallbacks=631
+=========================================================
+Note: Google Test filter = *ViewStrideTransposeBench*
+[==========] Running 1 test from 1 test suite.
+[----------] Global test environment set-up.
+[----------] 1 test from CUDA/ViewStrideTransposeBench
+[ RUN      ] CUDA/ViewStrideTransposeBench.ProfileTransposeMatmulAndContiguous/0
+[BENCH_JSON] {"case":"2d_aT_b_2048","mode":"zero_copy_cublas_op_t","mean_ms":0.487579,"p50_ms":0.482329,"min_ms":0.473324,"tflops":35.6186}
+[BENCH_JSON] {"case":"3d_qkT_16x512x64","mode":"zero_copy_cublas_op_t","mean_ms":0.0316992,"p50_ms":0.031209,"min_ms":0.030619,"tflops":17.2024}
+[BENCH_JSON] {"case":"4d_attn_qkT_4x16x512x64","mode":"zero_copy_cublas_op_t","mean_ms":0.511428,"p50_ms":0.509441,"min_ms":0.491593,"tflops":4.21537}
+[BENCH_JSON] {"case":"4d_attn_fwd_bwd_4x16x256x64","mode":"zero_copy_cublas_op_t","mean_ms":0.0693832,"p50_ms":0.068798,"min_ms":0.068097}
+[BENCH_JSON] {"case":"transpose_meta_4096","mode":"zero_copy_cublas_op_t","p50_ms":0.001883}
+[BENCH_JSON] {"case":"contiguous_copy_64MB","mode":"zero_copy_cublas_op_t","p50_ms":0.584409,"eff_gb_s":229.664}
+[       OK ] CUDA/ViewStrideTransposeBench.ProfileTransposeMatmulAndContiguous/0 (455 ms)
+[----------] 1 test from CUDA/ViewStrideTransposeBench (455 ms total)
+
+[----------] Global test environment tear-down
+[==========] 1 test from 1 test suite ran. (455 ms total)
+[  PASSED  ] 1 test.
+========== InfiniTrain StridedFeedback Summary ==========
+  [Matmul] zero_copy_hits=420 contiguous_fallbacks=0 dims=[4,16,256,64] strides=[262144,16384,64,1]
+  [CudaTranspose] zero_copy_hits=211 contiguous_fallbacks=0 dims=[4096,4096] strides=[1,4096]
+  TOTAL hits=631 fallbacks=0
+=========================================================
+=== CHECK LLAMA3 PREP STATUS ===
+Connection to 39.145.28.59 closed by remote host.

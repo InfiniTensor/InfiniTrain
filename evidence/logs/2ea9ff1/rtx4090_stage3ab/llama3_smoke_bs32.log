@@ -1,0 +1,16 @@
+F20261210 01:34:57.836410 139677237497856 cuda_guard_impl.cc:289] CUDA Error: out of memory at /data/InfiniTrain/infini_train/src/core/runtime/cuda/cuda_guard_impl.cc:289
+    @     0x7f09246692d0  google::LogMessage::Fail()
+    @     0x7f0924669c27  google::LogMessageFatal::~LogMessageFatal()
+    @     0x55e30df4cb17  infini_train::core::cuda::CudaGuardImpl::MallocAsync(void**, unsigned long, infini_train::core::Stream*)
+    @     0x55e30e06648e  infini_train::TensorBuffer::TensorBuffer(infini_train::Device, unsigned long)
+    @     0x55e30e068e79  infini_train::Tensor::Tensor(std::vector<long, std::allocator<long> > const&, infini_train::DataType, infini_train::Device, bool)
+    @     0x55e30e1273d8  infini_train::kernels::cuda::Cast(std::shared_ptr<infini_train::Tensor>, infini_train::DataType)
+    @     0x55e30e06d1b9  infini_train::Tensor::To(infini_train::DataType)
+    @     0x55e30dee6e7a  infini_train::autograd::Function::Apply(std::vector<std::shared_ptr<infini_train::Tensor>, std::allocator<std::shared_ptr<infini_train::Tensor> > > const&)
+    @     0x55e30df9395b  infini_train::nn::CrossEntropyLoss::Forward(std::vector<std::shared_ptr<infini_train::Tensor>, std::allocator<std::shared_ptr<infini_train::Tensor> > > const&)
+    @     0x55e30df96458  infini_train::nn::Module::operator()(std::vector<std::shared_ptr<infini_train::Tensor>, std::allocator<std::shared_ptr<infini_train::Tensor> > > const&)
+    @     0x55e30deb00ab  Train(infini_train::nn::parallel::Rank const&)
+    @     0x55e30de657de  main
+    @     0x7f09186d51ca  (/usr/lib/x86_64-linux-gnu/libc.so.6+0x2a1c9)
+    @     0x7f09186d528b  __libc_start_main
+    @     0x55e30dea97b5  _start
