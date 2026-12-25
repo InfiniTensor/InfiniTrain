@@ -7,6 +7,7 @@
 
 #include "glog/logging.h"
 
+#include "infini_train/include/common/tensor_index.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
@@ -42,15 +43,19 @@ std::shared_ptr<Tensor> MatmulForward(const std::shared_ptr<Tensor> &input,
   output_dims[output_dims.size() - 1] = n;
   auto output = std::make_shared<Tensor>(output_dims, DataType::kFLOAT32);
 
+  const auto left_index = common::MakeTensorIndex(*input);
+  const auto right_index = common::MakeTensorIndex(*other);
   for (int64_t b = 0; b < bs; ++b) {
     for (int64_t i = 0; i < m; ++i) {
       for (int64_t j = 0; j < n; ++j) {
         float acc = 0.0f;
         for (int64_t p = 0; p < k; ++p) {
           acc += static_cast<const float *>(
-                     input->DataPtr())[b * m * k + i * k + p] *
+                     input->DataPtr())[common::TensorIndexOffset(
+                     left_index, b * m * k + i * k + p)] *
                  static_cast<const float *>(
-                     other->DataPtr())[b * k * n + p * n + j];
+                     other->DataPtr())[common::TensorIndexOffset(
+                     right_index, b * k * n + p * n + j)];
         }
         static_cast<float *>(output->DataPtr())[b * m * n + i * n + j] = acc;
       }
@@ -154,7 +159,8 @@ std::shared_ptr<Tensor> MatmulBackwardOther(
   REGISTER_KERNEL(infini_train::Device::DeviceType::kCPU, kernel_name, \
                   infini_train::kernels::cpu::kernel_name)
 
-REGISTER_CPU_MATMUL_KERNEL(MatmulForward)
+REGISTER_STRIDED_KERNEL(infini_train::Device::DeviceType::kCPU, MatmulForward,
+                        infini_train::kernels::cpu::MatmulForward)
 REGISTER_CPU_MATMUL_KERNEL(MatmulBackwardInput)
 REGISTER_CPU_MATMUL_KERNEL(MatmulBackwardOther)
 

@@ -11,6 +11,7 @@
 #include "glog/logging.h"
 
 #include "infini_train/include/common/common.h"
+#include "infini_train/include/common/tensor_index.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
@@ -21,10 +22,12 @@ namespace {
 
 std::shared_ptr<Tensor> UnaryForward(const std::shared_ptr<Tensor> &input,
                                      std::function<float(float)> unary_fn) {
+  const auto input_index = common::MakeTensorIndex(*input);
   auto output = std::make_shared<Tensor>(input->Dims(), DataType::kFLOAT32);
   for (int64_t idx = 0; idx < output->NumElements(); ++idx) {
     static_cast<float *>(output->DataPtr())[idx] =
-        unary_fn(static_cast<float *>(input->DataPtr())[idx]);
+        unary_fn(static_cast<float *>(
+            input->DataPtr())[common::TensorIndexOffset(input_index, idx)]);
   }
   return output;
 }
@@ -32,11 +35,17 @@ std::shared_ptr<Tensor> UnaryForward(const std::shared_ptr<Tensor> &input,
 std::shared_ptr<Tensor> UnaryBackward(
     const std::shared_ptr<Tensor> &grad_output,
     const std::shared_ptr<Tensor> &a, std::function<float(float)> unary_fn) {
+  const auto grad_index = common::MakeTensorIndex(*grad_output);
+  const auto a_index = a ? common::MakeTensorIndex(*a) : common::TensorIndex{};
   auto grad_input =
       std::make_shared<Tensor>(grad_output->Dims(), DataType::kFLOAT32);
   for (int idx = 0; idx < grad_input->NumElements(); ++idx) {
-    const float x = a ? static_cast<float *>(a->DataPtr())[idx] : 0.0f;
-    const float grad = static_cast<float *>(grad_output->DataPtr())[idx];
+    const float x =
+        a ? static_cast<float *>(
+                a->DataPtr())[common::TensorIndexOffset(a_index, idx)]
+          : 0.0f;
+    const float grad = static_cast<float *>(
+        grad_output->DataPtr())[common::TensorIndexOffset(grad_index, idx)];
     static_cast<float *>(grad_input->DataPtr())[idx] = grad * unary_fn(x);
   }
   return grad_input;
@@ -54,13 +63,14 @@ std::shared_ptr<Tensor> BinaryForward(
   int64_t num_elements = output->NumElements();
 
   auto out_strides = ComputeStrides(out_dims);
-  auto b_strides = ComputeStrides(b->Dims());
+  auto b_strides = b->Strides();
 
   int ndim = out_dims.size();
   std::vector<int64_t> b_padded_dims = b->Dims();
   b_padded_dims.insert(b_padded_dims.begin(), ndim - b_padded_dims.size(), 1);
   b_strides.insert(b_strides.begin(), ndim - b_strides.size(), 0);
 
+  const auto a_index = common::MakeTensorIndex(*a);
   float *out_ptr = static_cast<float *>(output->DataPtr());
   const float *a_ptr = static_cast<float *>(a->DataPtr());
   const float *b_ptr = static_cast<float *>(b->DataPtr());
@@ -72,7 +82,8 @@ std::shared_ptr<Tensor> BinaryForward(
       tmp %= out_strides[i];
       b_offset += (b_padded_dims[i] == 1 ? 0 : index) * b_strides[i];
     }
-    out_ptr[idx] = binary_fn(a_ptr[idx], b_ptr[b_offset]);
+    out_ptr[idx] = binary_fn(a_ptr[common::TensorIndexOffset(a_index, idx)],
+                             b_ptr[b_offset]);
   }
 
   return output;
@@ -113,6 +124,9 @@ std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> BinaryBackward(
   b_padded_dims.insert(b_padded_dims.begin(), ndim - b_dims.size(), 1);
   b_strides.insert(b_strides.begin(), ndim - b_strides.size(), 0);
 
+  const auto a_index = a ? common::MakeTensorIndex(*a) : common::TensorIndex{};
+  const auto b_index = b ? common::MakeTensorIndex(*b) : common::TensorIndex{};
+  const auto grad_index = common::MakeTensorIndex(*grad_output);
   for (int64_t idx = 0; idx < a_num_elements; ++idx) {
     int64_t tmp = idx, b_offset = 0;
     for (size_t i = 0; i < ndim; ++i) {
@@ -121,10 +135,16 @@ std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> BinaryBackward(
       b_offset += (b_padded_dims[i] == 1 ? 0 : index) * b_strides[i];
     }
 
-    const float x = a ? static_cast<const float *>(a->DataPtr())[idx] : 0.0f;
+    const float x =
+        a ? static_cast<const float *>(
+                a->DataPtr())[common::TensorIndexOffset(a_index, idx)]
+          : 0.0f;
     const float y =
-        b ? static_cast<const float *>(b->DataPtr())[b_offset] : 0.0f;
-    const float grad = static_cast<const float *>(grad_output->DataPtr())[idx];
+        b ? static_cast<const float *>(
+                b->DataPtr())[common::TensorIndexOffset(b_index, b_offset)]
+          : 0.0f;
+    const float grad = static_cast<const float *>(
+        grad_output->DataPtr())[common::TensorIndexOffset(grad_index, idx)];
 
     static_cast<float *>(grad_a->DataPtr())[idx] = grad * fn_a(x, y);
     static_cast<float *>(grad_b->DataPtr())[b_offset] += grad * fn_b(x, y);
@@ -384,9 +404,9 @@ std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> DivBackward(
 
 }  // namespace infini_train::kernels::cpu
 
-#define REGISTER_CPU_ELEMENTWISE_KERNEL(kernel_name)                   \
-  REGISTER_KERNEL(infini_train::Device::DeviceType::kCPU, kernel_name, \
-                  infini_train::kernels::cpu::kernel_name)
+#define REGISTER_CPU_ELEMENTWISE_KERNEL(kernel_name)                           \
+  REGISTER_STRIDED_KERNEL(infini_train::Device::DeviceType::kCPU, kernel_name, \
+                          infini_train::kernels::cpu::kernel_name)
 
 REGISTER_CPU_ELEMENTWISE_KERNEL(NegForward)
 REGISTER_CPU_ELEMENTWISE_KERNEL(NegBackward)

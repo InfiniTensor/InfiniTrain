@@ -1,10 +1,12 @@
 #include <cstddef>
+#include <string_view>
 
 #include <cub/warp/warp_reduce.cuh>
 
 #include "infini_train/include/common/common.h"
 #include "infini_train/include/common/cuda/common_cuda.h"
 #include "infini_train/include/common/cuda/kernel_helper.cuh"
+#include "infini_train/include/common/tensor_index.h"
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/dtype_dispatch.h"
@@ -52,9 +54,11 @@ struct BroadcastMeta {
 // Build a BroadcastMeta on the host from input/output dim vectors. Right-aligns
 // a_dims/b_dims to out_dims's rank (the broadcasting convention) and computes
 // contiguous strides for each.
-inline BroadcastMeta MakeBroadcastMeta(const std::vector<int64_t> &a_dims,
-                                       const std::vector<int64_t> &b_dims,
-                                       const std::vector<int64_t> &out_dims) {
+inline BroadcastMeta MakeBroadcastMeta(
+    const std::vector<int64_t> &a_dims, const std::vector<int64_t> &b_dims,
+    const std::vector<int64_t> &out_dims,
+    const std::vector<int64_t> *a_layout = nullptr,
+    const std::vector<int64_t> *b_layout = nullptr) {
   BroadcastMeta m{};
   const int ndim = static_cast<int>(out_dims.size());
   CHECK_LE(ndim, kMaxBroadcastDims)
@@ -69,6 +73,10 @@ inline BroadcastMeta MakeBroadcastMeta(const std::vector<int64_t> &a_dims,
   auto a_str = ComputeStrides(a_shape);
   auto b_str = ComputeStrides(b_shape);
   auto out_str = ComputeStrides(out_dims);
+  if (a_layout)
+    std::copy_backward(a_layout->begin(), a_layout->end(), a_str.end());
+  if (b_layout)
+    std::copy_backward(b_layout->begin(), b_layout->end(), b_str.end());
 
   for (int i = 0; i < ndim; ++i) {
     m.a_strides[i] = a_str[i];
@@ -88,6 +96,15 @@ __global__ void UnaryForwardKernel(T *output, Func fn, size_t num_elements,
   if (idx < num_elements) {
     output[idx] = fn(input[idx]);
   }
+}
+
+template <typename T, typename Func>
+__global__ void StridedUnaryForwardKernel(T *output, const T *input, Func fn,
+                                          size_t count,
+                                          common::TensorIndex meta) {
+  for (size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count;
+       i += static_cast<size_t>(blockDim.x) * gridDim.x)
+    output[i] = fn(input[common::TensorIndexOffset(meta, i)]);
 }
 
 // Helper for broadcast indexing
@@ -263,7 +280,17 @@ void LaunchForward(Func func, const std::shared_ptr<Tensor> &output,
   T *output_ptr = static_cast<T *>(output->DataPtr());
 
   if constexpr (sizeof...(inputs) == 1) {
-    // Unary case
+    // Preserve the existing dense fast path.
+    const auto input = std::get<0>(std::make_tuple(inputs...));
+    if (output->NumElements() == 0) return;
+    if (!input->IsContiguous()) {
+      const unsigned blocks = static_cast<unsigned>(
+          std::min<size_t>(65535, (output->NumElements() + 255) / 256));
+      StridedUnaryForwardKernel<<<blocks, 256, 0, cuda_stream>>>(
+          output_ptr, static_cast<const T *>(input->DataPtr()), func,
+          output->NumElements(), common::MakeTensorIndex(*input));
+      return;
+    }
     LaunchKernel<T>(
         [&](dim3 grid, dim3 block, size_t offset, auto... ptrs) {
           UnaryForwardKernel<<<grid, block, 0, cuda_stream>>>(
@@ -299,7 +326,8 @@ void LaunchForward(Func func, const std::shared_ptr<Tensor> &output,
       // memory. This avoids the per-call
       // cudaMallocAsync/cudaMemcpyAsync/cudaFreeAsync that previously dominated
       // the host-side jitter floor (especially under LoRA training).
-      BroadcastMeta meta = MakeBroadcastMeta(a_dims, b_dims, out_dims);
+      BroadcastMeta meta = MakeBroadcastMeta(
+          a_dims, b_dims, out_dims, &input_a->Strides(), &input_b->Strides());
 
       LaunchKernel<T>(
           [&](dim3 grid, dim3 block, size_t /*offset*/, const T *a_ptr,
@@ -1521,9 +1549,10 @@ std::shared_ptr<Tensor> SigmoidBackward(
 }
 }  // namespace infini_train::kernels::cuda
 
-#define REGISTER_CUDA_ELEMENTWISE_KERNEL(kernel_name)                   \
-  REGISTER_KERNEL(infini_train::Device::DeviceType::kCUDA, kernel_name, \
-                  infini_train::kernels::cuda::kernel_name)
+#define REGISTER_CUDA_ELEMENTWISE_KERNEL(kernel_name)                          \
+  REGISTER_KERNEL_LAYOUT(infini_train::Device::DeviceType::kCUDA, kernel_name, \
+                         infini_train::kernels::cuda::kernel_name,             \
+                         std::string_view(#kernel_name).ends_with("Forward"))
 
 REGISTER_CUDA_ELEMENTWISE_KERNEL(NegForward)
 REGISTER_CUDA_ELEMENTWISE_KERNEL(NegBackward)

@@ -2,6 +2,7 @@
 
 #include <stddef.h>
 
+#include <atomic>
 #include <cstdint>
 #include <iostream>
 #include <memory>
@@ -15,6 +16,7 @@
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/scalar.h"
+#include "infini_train/include/tensor_layout.h"
 
 namespace infini_train {
 namespace autograd {
@@ -48,11 +50,14 @@ class TensorBuffer {
 
   Device GetDevice() const;
   size_t Size() const;
+  std::shared_ptr<const std::atomic<uint64_t>> VersionCounter() const;
+  void BumpVersion();
 
  private:
   Device device_;
   size_t size_ = 0;
   void *data_ = nullptr;
+  std::shared_ptr<std::atomic<uint64_t>> version_;
 };
 
 class Tensor : public std::enable_shared_from_this<Tensor> {
@@ -65,6 +70,8 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
       : Tensor(dims, dtype, Device()) {}
 
   Tensor(const Tensor &tensor, size_t offset, const std::vector<int64_t> &dims);
+  // Raw storage alias; autograd view operations attach their own Function.
+  Tensor(const Tensor &tensor, const TensorLayout &layout);
 
   void SetData(const Tensor &tensor, size_t offset, bool preserve_data = false);
 
@@ -81,6 +88,13 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   size_t SizeInBytes() const;
 
   const std::vector<int64_t> &Dims() const;
+  const std::vector<int64_t> &Strides() const;
+  const TensorLayout &Layout() const;
+  // StorageOffset is in elements. The legacy alias constructor and SetData
+  // continue to accept byte offsets for optimizer/communication compatibility.
+  size_t StorageOffset() const;
+  const TensorBuffer &Storage() const;
+  void BumpVersion();
   size_t NumElements() const;
   DataType Dtype() const;
 
@@ -152,11 +166,14 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   std::shared_ptr<Tensor> RepeatInterleave(int64_t repeat, int64_t dim);
 
   std::shared_ptr<Tensor> View(const std::vector<int64_t> &dims);
+  std::shared_ptr<Tensor> Reshape(const std::vector<int64_t> &dims);
+  std::shared_ptr<Tensor> Narrow(int64_t dim, int64_t start, int64_t length);
+  std::shared_ptr<Tensor> Permute(const std::vector<int64_t> &dims);
+  std::shared_ptr<Tensor> Expand(const std::vector<int64_t> &dims);
+  std::vector<std::shared_ptr<Tensor>> Chunk(int64_t chunks, int64_t dim = 0);
   std::shared_ptr<Tensor> Contiguous();
-  // FIXME: Currently returns true unconditionally. Requires stride tracking in
-  // the Tensor class before this can be implemented correctly. The guard in
-  // elementwise.cu ensures non-contiguous tensors fall back to the broadcast
-  // path until this is resolved.
+  // Internal materialization without an autograd edge. Always creates storage.
+  std::shared_ptr<Tensor> DenseCopy() const;
   bool IsContiguous() const;
   std::shared_ptr<Tensor> Flatten(int64_t start = 0, int64_t end = -1);
   std::shared_ptr<Tensor> Squeeze(int64_t dim);
@@ -244,9 +261,7 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
 
  private:
   std::shared_ptr<TensorBuffer> buffer_;
-  size_t offset_ = 0;
-  std::vector<int64_t> dims_;
-  size_t num_elements_ = 0;
+  TensorLayout layout_;
   DataType dtype_;
 
   // autograd related

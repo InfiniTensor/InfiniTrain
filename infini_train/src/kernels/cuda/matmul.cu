@@ -13,6 +13,47 @@
 
 namespace infini_train::kernels::cuda {
 
+namespace {
+struct MatrixLayout {
+  bool supported = false;
+  GemmTranspose transpose = GemmTranspose::kNoTranspose;
+  int64_t leading = 0;
+  int64_t batch_stride = 0;
+};
+MatrixLayout GetMatrixLayout(const Tensor &tensor) {
+  MatrixLayout result;
+  const auto &sizes = tensor.Dims();
+  const auto &strides = tensor.Strides();
+  if (sizes.size() < 2) return result;
+  const size_t rank = sizes.size();
+  // Singleton axes may carry arbitrary (including zero) strides while the
+  // logical tensor is contiguous. Use its canonical BLAS representation.
+  if (tensor.IsContiguous()) {
+    result.supported = true;
+    result.leading = sizes.back();
+    if (rank > 2) result.batch_stride = sizes[rank - 2] * sizes.back();
+    return result;
+  }
+  if (strides[rank - 1] == 1 && strides[rank - 2] >= sizes.back()) {
+    result.leading = strides[rank - 2];
+  } else if (strides[rank - 2] == 1 && strides.back() >= sizes[rank - 2]) {
+    result.transpose = GemmTranspose::kTranspose;
+    result.leading = strides.back();
+  } else
+    return result;
+  if (rank > 2) {
+    result.batch_stride = strides[rank - 3];
+    int64_t expected = result.batch_stride;
+    for (int64_t dim = static_cast<int64_t>(rank) - 3; dim >= 0; --dim) {
+      if (sizes[dim] != 1 && strides[dim] != expected) return result;
+      expected *= sizes[dim];
+    }
+  }
+  result.supported = true;
+  return result;
+}
+}  // namespace
+
 std::shared_ptr<Tensor> MatmulForward(const std::shared_ptr<Tensor> &input,
                                       const std::shared_ptr<Tensor> &other) {
   /*
@@ -39,6 +80,22 @@ std::shared_ptr<Tensor> MatmulForward(const std::shared_ptr<Tensor> &input,
   auto dtype = input->Dtype();
   std::vector<int64_t> output_dims = input_dims;
   output_dims[output_dims.size() - 1] = n;
+  if (TensorLayout(output_dims).NumElements() == 0 || k == 0) {
+    auto empty =
+        std::make_shared<Tensor>(output_dims, dtype, input->GetDevice());
+    if (k == 0 && empty->NumElements() != 0) empty->Fill(0.0f);
+    return empty;
+  }
+  const auto left_layout = GetMatrixLayout(*input);
+  const auto right_layout = GetMatrixLayout(*other);
+  if (!left_layout.supported || !right_layout.supported) {
+    auto left = input;
+    auto right = other;
+    KernelLayoutGuard fallback("MatmulForward", false);
+    if (!left_layout.supported) fallback.Prepare(0, left);
+    if (!right_layout.supported) fallback.Prepare(1, right);
+    return MatmulForward(left, right);
+  }
   auto output =
       std::make_shared<Tensor>(output_dims, dtype, input->GetDevice());
 
@@ -52,28 +109,29 @@ std::shared_ptr<Tensor> MatmulForward(const std::shared_ptr<Tensor> &input,
   // B = input.T[*, k, m]
   // NOTE(zbl): the last cublasGemmAlgo_t param has no effect on GPU arch >=
   // sm_80(Ampere)
-  Dispatcher::Instance().Call<void>({device.type(), "Gemm"}, device,
-                                    GemmParams{
-                                        .trans_a = GemmTranspose::kNoTranspose,
-                                        .trans_b = GemmTranspose::kNoTranspose,
-                                        .m = static_cast<int>(n),
-                                        .n = static_cast<int>(m),
-                                        .k = static_cast<int>(k),
-                                        .A = other->DataPtr(),
-                                        .lda = static_cast<int>(n),
-                                        .B = input->DataPtr(),
-                                        .ldb = static_cast<int>(k),
-                                        .C = output->DataPtr(),
-                                        .ldc = static_cast<int>(n),
-                                        .alpha = 1.0f,
-                                        .beta = 0.0f,
-                                        .batch_count = static_cast<int>(bs),
-                                        .stride_a = bs > 1 ? n * k : 0,
-                                        .stride_b = bs > 1 ? k * m : 0,
-                                        .stride_c = bs > 1 ? m * n : 0,
-                                        .input_dtype = dtype,
-                                        .output_dtype = dtype,
-                                    });
+  Dispatcher::Instance().Call<void>(
+      {device.type(), "Gemm"}, device,
+      GemmParams{
+          .trans_a = right_layout.transpose,
+          .trans_b = left_layout.transpose,
+          .m = static_cast<int>(n),
+          .n = static_cast<int>(m),
+          .k = static_cast<int>(k),
+          .A = other->DataPtr(),
+          .lda = static_cast<int>(right_layout.leading),
+          .B = input->DataPtr(),
+          .ldb = static_cast<int>(left_layout.leading),
+          .C = output->DataPtr(),
+          .ldc = static_cast<int>(n),
+          .alpha = 1.0f,
+          .beta = 0.0f,
+          .batch_count = static_cast<int>(bs),
+          .stride_a = bs > 1 ? right_layout.batch_stride : 0,
+          .stride_b = bs > 1 ? left_layout.batch_stride : 0,
+          .stride_c = bs > 1 ? m * n : 0,
+          .input_dtype = dtype,
+          .output_dtype = dtype,
+      });
 
   return output;
 }
@@ -241,7 +299,8 @@ std::shared_ptr<Tensor> MatmulBackwardOther(
   REGISTER_KERNEL(infini_train::Device::DeviceType::kCUDA, kernel_name, \
                   infini_train::kernels::cuda::kernel_name)
 
-REGISTER_CUDA_MATMUL_KERNEL(MatmulForward)
+REGISTER_STRIDED_KERNEL(infini_train::Device::DeviceType::kCUDA, MatmulForward,
+                        infini_train::kernels::cuda::MatmulForward)
 REGISTER_CUDA_MATMUL_KERNEL(MatmulBackwardInput)
 REGISTER_CUDA_MATMUL_KERNEL(MatmulBackwardOther)
 

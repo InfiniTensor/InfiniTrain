@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "infini_train/include/common/cpu/common_cpu.h"
+#include "infini_train/include/common/tensor_index.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/dtype_dispatch.h"
@@ -19,6 +20,7 @@ enum class DataType : int8_t;
 namespace infini_train::kernels::cpu {
 
 std::shared_ptr<Tensor> Cast(std::shared_ptr<Tensor> input, DataType dtype) {
+  const auto index = common::MakeTensorIndex(*input);
   auto device = input->GetDevice();
   auto dst_tensor = std::make_shared<Tensor>(input->Dims(), dtype, device);
 
@@ -31,7 +33,8 @@ std::shared_ptr<Tensor> Cast(std::shared_ptr<Tensor> input, DataType dtype) {
         auto src = static_cast<const Tsrc *>(input->DataPtr());
 #pragma omp parallel for simd
         for (size_t i = 0; i < dst_tensor->NumElements(); ++i) {
-          dst[i] = common::cpu::Cast<Tdst>(src[i]);
+          dst[i] =
+              common::cpu::Cast<Tdst>(src[common::TensorIndexOffset(index, i)]);
         }
       },
       "CPU Cast");
@@ -40,9 +43,9 @@ std::shared_ptr<Tensor> Cast(std::shared_ptr<Tensor> input, DataType dtype) {
 }
 }  // namespace infini_train::kernels::cpu
 
-#define REGISTER_CPU_CAST_KERNEL(kernel_name)                          \
-  REGISTER_KERNEL(infini_train::Device::DeviceType::kCPU, kernel_name, \
-                  infini_train::kernels::cpu::kernel_name)
+#define REGISTER_CPU_CAST_KERNEL(kernel_name)                                  \
+  REGISTER_STRIDED_KERNEL(infini_train::Device::DeviceType::kCPU, kernel_name, \
+                          infini_train::kernels::cpu::kernel_name)
 
 REGISTER_CPU_CAST_KERNEL(Cast)
 

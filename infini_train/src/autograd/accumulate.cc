@@ -70,8 +70,7 @@ std::vector<std::shared_ptr<Tensor>> AccumulateGrad::Backward(
       }
     } else {
       // FIXME(zbl): check whether need to do copying instead of slicing
-      auto new_grad =
-          std::make_shared<Tensor>(*grad_output.get(), 0, grad_output->Dims());
+      auto new_grad = grad_output->DenseCopy();
       tensor_->set_grad(new_grad);
     }
     auto post_hook = tensor_->post_accumulate_grad_hook();

@@ -2,6 +2,7 @@
 
 #include "infini_train/include/common/common.h"
 #include "infini_train/include/common/cuda/kernel_helper.cuh"
+#include "infini_train/include/common/tensor_index.h"
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
@@ -15,17 +16,19 @@ namespace infini_train::kernels::cuda {
 
 template <typename Tdst, typename Tsrc>
 __global__ void CastKernel(Tdst *dst, const Tsrc *src, size_t num_elements,
-                           size_t offset) {
+                           size_t offset, common::TensorIndex index) {
   size_t idx = blockIdx.x * blockDim.x + threadIdx.x + offset;
 
   if (idx < num_elements) {
-    dst[idx] = common::cuda::Cast<Tdst>(src[idx]);
+    dst[idx] =
+        common::cuda::Cast<Tdst>(src[common::TensorIndexOffset(index, idx)]);
   }
 }
 
 std::shared_ptr<Tensor> Cast(std::shared_ptr<Tensor> input, DataType dtype) {
   auto dst_tensor =
       std::make_shared<Tensor>(input->Dims(), dtype, input->GetDevice());
+  const auto index = common::MakeTensorIndex(*input);
   auto device = input->GetDevice();
   const auto &cuda_stream =
       dynamic_cast<infini_train::core::cuda::CudaStream *>(
@@ -48,7 +51,7 @@ std::shared_ptr<Tensor> Cast(std::shared_ptr<Tensor> input, DataType dtype) {
 
         for (size_t offset = 0; offset < num_elements; offset += step) {
           CastKernel<<<grid_dims, block_dims, 0, cuda_stream>>>(
-              dst, src, num_elements, offset);
+              dst, src, num_elements, offset, index);
         }
       },
       "CUDA Cast");
@@ -57,9 +60,10 @@ std::shared_ptr<Tensor> Cast(std::shared_ptr<Tensor> input, DataType dtype) {
 }
 }  // namespace infini_train::kernels::cuda
 
-#define REGISTER_CUDA_CAST_KERNEL(kernel_name)                          \
-  REGISTER_KERNEL(infini_train::Device::DeviceType::kCUDA, kernel_name, \
-                  infini_train::kernels::cuda::kernel_name)
+#define REGISTER_CUDA_CAST_KERNEL(kernel_name)                     \
+  REGISTER_STRIDED_KERNEL(infini_train::Device::DeviceType::kCUDA, \
+                          kernel_name,                             \
+                          infini_train::kernels::cuda::kernel_name)
 
 REGISTER_CUDA_CAST_KERNEL(Cast)
 

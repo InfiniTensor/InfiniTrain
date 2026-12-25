@@ -196,6 +196,7 @@ const std::unordered_set<std::string> kSupportedLRDecayStyles = {
 
 //
 const std::unordered_map<std::string, nn::TransformerConfig> kModelToConfigs = {
+    {"gpt2", gpt2::GPT2Config()},
     {"d12",
      {.block_size = 1024,
       .vocab_size = 50257,
