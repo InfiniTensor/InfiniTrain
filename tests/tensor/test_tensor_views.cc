@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
@@ -157,6 +158,44 @@ TEST_P(TensorViewTest, StridedWritesPreserveAliasesAndSnapshotOverlaps) {
   EXPECT_THROW(base->Slice(0, 0, 2, 0), std::invalid_argument);
   EXPECT_THROW(base->Narrow(0, 2, 2), std::out_of_range);
   EXPECT_THROW(base->Permute({0, 0}), std::invalid_argument);
+}
+
+TEST_P(TensorViewTest, CopyFromHandlesSparseOffsetsAndBroadcastRuns) {
+  auto source = Sequence(GetDevice(), {5, 8});
+  auto input = source->Slice(0, 1, 5, 2)->Slice(1, 1, 8, 2);
+  auto base = Sequence(GetDevice(), {5, 9});
+  auto output = base->Slice(0, 1, 5, 2)->Slice(1, 1, 9, 2);
+  const auto version = base->Storage().VersionCounter()->load();
+  output->CopyFrom(*input);
+  EXPECT_EQ(base->Storage().VersionCounter()->load(), version + 1);
+  std::vector<float> expected(45);
+  for (size_t i = 0; i < expected.size(); ++i) expected[i] = i;
+  for (size_t row = 0; row < 2; ++row)
+    for (size_t col = 0; col < 4; ++col)
+      expected[(1 + 2 * row) * 9 + 1 + 2 * col] =
+          (1 + 2 * row) * 8 + 1 + 2 * col;
+  Expect(base, expected);
+
+  auto broadcast = Sequence(GetDevice(), {1, 4})->Expand({3, 4});
+  auto dense = Sequence(GetDevice(), {3, 4});
+  dense->CopyFrom(*broadcast);
+  Expect(dense, {0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3});
+}
+
+TEST_P(TensorViewTest, CopyFromSnapshotsOverlappingStridedAliases) {
+  auto base = Sequence(GetDevice(), {3, 6});
+  base->Narrow(1, 1, 4)->CopyFrom(*base->Narrow(1, 0, 4));
+  Expect(base, {0, 0, 1, 2, 3, 5, 6, 6, 7, 8, 9, 11, 12, 12, 13, 14, 15, 17});
+}
+
+TEST_P(TensorViewTest, CopyFromPreservesBfloat16Offsets) {
+  auto source = std::make_shared<Tensor>(
+      Sequence(GetDevice(), {4, 6})->To(DataType::kBFLOAT16));
+  auto input = source->Transpose(0, 1)->Narrow(0, 1, 3);
+  auto output = std::make_shared<Tensor>(
+      Sequence(GetDevice(), {4, 3})->To(DataType::kBFLOAT16));
+  output->Transpose(0, 1)->CopyFrom(*input);
+  Expect(output, {1, 2, 3, 7, 8, 9, 13, 14, 15, 19, 20, 21});
 }
 
 TEST_P(TensorViewTest, ElementwiseCastAndFillConsumeStridesNatively) {

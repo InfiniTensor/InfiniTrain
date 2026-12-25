@@ -1,5 +1,7 @@
 #include "infini_train/include/nn/modules/module.h"
 
+#include <stddef.h>
+
 #include <algorithm>
 #include <compare>
 #include <format>
@@ -24,6 +26,26 @@
 #endif
 
 namespace infini_train::nn {
+namespace {
+using ConvertedTensors =
+    std::unordered_map<const Tensor *, std::shared_ptr<Tensor>>;
+
+// Recursive module transfers must convert a shared parameter only once.
+class TensorTransferScope {
+ public:
+  TensorTransferScope(ConvertedTensors &cache, size_t &depth)
+      : cache_(cache), depth_(depth) {
+    ++depth_;
+  }
+  ~TensorTransferScope() {
+    if (--depth_ == 0) cache_.clear();
+  }
+
+ private:
+  ConvertedTensors &cache_;
+  size_t &depth_;
+};
+}  // namespace
 
 NoSyncGuard::NoSyncGuard(std::function<void()> exit_func)
     : exit_func_(std::move(exit_func)) {}
@@ -410,13 +432,22 @@ void Module::To(Device device) {
     return;
   }
 
+  thread_local ConvertedTensors converted;
+  thread_local size_t transfer_depth = 0;
+  TensorTransferScope scope(converted, transfer_depth);
+  auto convert = [&](const std::shared_ptr<Tensor> &tensor) {
+    auto [it, inserted] = converted.try_emplace(tensor.get(), nullptr);
+    if (inserted) it->second = std::make_shared<Tensor>(tensor->To(device));
+    return it->second;
+  };
+
   std::unordered_map<std::string, std::shared_ptr<Tensor>> new_parameters;
   std::unordered_map<std::string, std::shared_ptr<Tensor>> new_buffers;
   for (auto &[name, param] : parameters_) {
-    new_parameters.emplace(name, std::make_shared<Tensor>(param->To(device)));
+    new_parameters.emplace(name, convert(param));
   }
   for (auto &[name, buffer] : buffers_) {
-    new_buffers.emplace(name, std::make_shared<Tensor>(buffer->To(device)));
+    new_buffers.emplace(name, convert(buffer));
   }
   parameters_ = std::move(new_parameters);
   buffers_ = std::move(new_buffers);

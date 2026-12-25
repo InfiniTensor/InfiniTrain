@@ -363,8 +363,37 @@ void Tensor::CopyFrom(const Tensor &src) {
   if (GetDevice() == src.GetDevice() &&
       (!IsContiguous() || !src.IsContiguous())) {
     core::DeviceGuard guard(GetDevice());
-    Dispatcher::Instance().Call<void>({GetDevice().type(), "StridedCopy"},
-                                      src.Detach(), Detach());
+    const Dispatcher::KeyT key{GetDevice().type(), "StridedCopy"};
+    if (Dispatcher::Instance().HasKernel(key)) {
+      Dispatcher::Instance().Call<void>(key, src.Detach(), Detach());
+      return;
+    }
+
+    // Backends without a strided kernel can still copy through their runtime.
+    // Merge a suffix only when both layouts address it contiguously. Broadcast
+    // axes remain separate runs; device pointers are never dereferenced here.
+    size_t run_elements = 1;
+    for (size_t dim = Dims().size(); dim-- > 0;) {
+      const auto size = static_cast<size_t>(Dims()[dim]);
+      if (size == 1) continue;
+      if (static_cast<size_t>(Strides()[dim]) != run_elements ||
+          static_cast<size_t>(src.Strides()[dim]) != run_elements)
+        break;
+      run_elements *= size;
+    }
+    const auto item_size = kDataTypeToSize.at(Dtype());
+    auto *output = static_cast<char *>(DataPtr());
+    const auto *input = static_cast<const char *>(src.DataPtr());
+    auto *impl = core::GetDeviceGuardImpl(GetDevice().type());
+    auto *stream = impl->GetStream(GetDevice());
+    BumpVersion();
+    for (size_t i = 0; i < NumElements(); i += run_elements) {
+      const auto dst_offset = layout_.StorageIndex(i) - StorageOffset();
+      const auto src_offset = src.layout_.StorageIndex(i) - src.StorageOffset();
+      impl->MemcpyAsync(
+          output + dst_offset * item_size, input + src_offset * item_size,
+          run_elements * item_size, core::MemcpyKind::kD2D, stream);
+    }
     return;
   }
   if (!IsContiguous() || !src.IsContiguous()) {
