@@ -1,0 +1,7 @@
+# Ignore downloaded CIFAR-10 archives/shards and generated alignment/checkpoint artifacts.
+data/
+weights/
+*.bin
+*.jsonl
+*.report
+*.records.log

@@ -1,6 +1,7 @@
 #include "infini_train/include/nn/init.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <functional>
 #include <memory>
@@ -42,6 +43,7 @@ constexpr int kRandomSeed = 42;
 //   - add default generator management (per device)
 //   - refactor random ops to consume Generator
 static std::mt19937 gen(kRandomSeed);
+std::atomic<uint64_t> kaiming_normal_call_counter{0};
 }  // namespace
 
 std::shared_ptr<Tensor> Normal(const std::shared_ptr<Tensor> &tensor,
@@ -152,6 +154,55 @@ std::shared_ptr<Tensor> KaimingUniform(const std::shared_ptr<Tensor> &tensor,
   const float bound =
       sqrt(3.0f) * std;  // Calculate uniform bounds from standard deviation
   return tensor->Uniform(-bound, bound, generator);
+}
+
+std::shared_ptr<Tensor> KaimingNormal(const std::shared_ptr<Tensor> &tensor,
+                                      float a, KaimingMode mode,
+                                      NonLinearityType nonlinearity,
+                                      std::optional<std::mt19937> generator) {
+  CHECK_EQ(static_cast<int>(tensor->Dtype()),
+           static_cast<int>(DataType::kFLOAT32));
+  for (const auto dim : tensor->Dims()) {
+    if (dim == 0) {
+      LOG(WARNING) << "Initializing zero-element tensors is a no-op";
+      return tensor;
+    }
+  }
+  const auto fan = CalculateCorrectFan(tensor, mode);
+  const auto gain = CalculateGain(nonlinearity, a);
+  const float std = gain / std::sqrt(static_cast<float>(fan));
+  const int64_t num_elements = tensor->NumElements();
+  std::vector<float> buffer(num_elements);
+  std::normal_distribution<float> dis(0.0f, std);
+
+  // Use an independent, thread-safe RNG stream per invocation instead of
+  // delegating to Normal()'s OpenMP path (which re-seeds every call with the
+  // same fixed seed and mutates any caller-supplied generator concurrently).
+  if (generator.has_value()) {
+    std::generate(buffer.begin(), buffer.end(),
+                  [&]() { return dis(generator.value()); });
+  } else {
+    const uint64_t call_id =
+        kaiming_normal_call_counter.fetch_add(1, std::memory_order_relaxed);
+    std::seed_seq seq{static_cast<uint32_t>(kRandomSeed),
+                      static_cast<uint32_t>(call_id),
+                      static_cast<uint32_t>(call_id >> 32)};
+    std::mt19937 local_gen(seq);
+    std::generate(buffer.begin(), buffer.end(),
+                  [&]() { return dis(local_gen); });
+  }
+
+  auto device = tensor->GetDevice();
+  core::DeviceGuard guard(device);
+  auto *impl = core::GetDeviceGuardImpl(device.type());
+  auto *stream = impl->GetStream(device);
+  impl->MemcpyAsync(
+      tensor->DataPtr(), buffer.data(), num_elements * sizeof(float),
+      device.IsCPU() ? core::MemcpyKind::kD2D : core::MemcpyKind::kH2D, stream);
+  if (!device.IsCPU()) {
+    impl->SynchronizeStream(stream);
+  }
+  return tensor;
 }
 
 std::shared_ptr<Tensor> Uniform(const std::shared_ptr<Tensor> &tensor, float a,
