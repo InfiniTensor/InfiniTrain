@@ -25,7 +25,7 @@
    - 在 `CudaBlasHandle` 中新增可选 `INFINI_CUBLAS_WORKSPACE_MB` 工作区配置（默认 `0` 保持原行为）；
    - 扩展 `Linear` / `Elementwise` / `AccumulateGrad` CUDA Kernel 支持 `kFLOAT16` 并补充轻量动态 `GradScaler`；
    - 独立实现模块化 CIFAR-10 ResNet-18 / MobileNetV2、双缓冲确定性异步 `VisionDataLoader`、ViT `PatchEmbed` 扩展性单测、PyTorch 单一配置对齐管线与双卡 DDP 验证脚本。
-5. **开源协议类型**：Apache-2.0
+5. **开源协议类型**：MIT
 6. **其他补充说明**：本项目为大赛目标上游仓库。
 
 ---
