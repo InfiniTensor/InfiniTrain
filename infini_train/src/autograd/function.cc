@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <ostream>
+#include <type_traits>
 #include <unordered_map>
 
 #include "glog/logging.h"

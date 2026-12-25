@@ -1,7 +1,9 @@
 #include <stdint.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <compare>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -9,6 +11,7 @@
 #include <optional>
 #include <stdexcept>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 

@@ -1,8 +1,8 @@
 #include <cstdint>
+#include <initializer_list>
 #include <iostream>
 #include <memory>
 #include <numeric>
-#include <tuple>
 #include <vector>
 
 #include "gtest/gtest.h"

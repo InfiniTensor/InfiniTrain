@@ -7,6 +7,7 @@
 
 #include "infini_train/include/autograd/normalization.h"
 #include "infini_train/include/datatype.h"
+#include "infini_train/include/nn/modules/module.h"
 #include "infini_train/include/nn/modules/normalization.h"
 #include "infini_train/include/tensor.h"
 

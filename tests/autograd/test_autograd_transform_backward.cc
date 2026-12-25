@@ -1,12 +1,14 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <initializer_list>
 #include <memory>
 #include <numeric>
 #include <vector>
 
 #include "gtest/gtest.h"
 
+#include "infini_train/include/autograd/function.h"
 #include "infini_train/include/autograd/transform.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/tensor.h"

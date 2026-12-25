@@ -5,6 +5,7 @@
 #include <mutex>
 #include <sstream>
 #include <string_view>
+#include <unordered_map>
 
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/tensor.h"

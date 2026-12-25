@@ -11,6 +11,7 @@
 #include <memory>
 #include <numeric>
 #include <sstream>
+#include <unordered_map>
 #include <utility>
 
 #include "Eigen/Dense"

@@ -1,7 +1,5 @@
 #include "infini_train/include/nn/init.h"
 
-#include <stddef.h>
-
 #include <algorithm>
 #include <cmath>
 #include <functional>
@@ -14,6 +12,8 @@
 #include <vector>
 
 #ifdef USE_OMP
+#include <stddef.h>
+
 #include <omp.h>
 #endif
 
