@@ -8,14 +8,15 @@
 
 #include "infini_train/src/core/runtime/cuda/cuda_dispatch.h"
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
+#include "infini_train/src/kernels/cuda/common/strides.cuh"
 
 namespace infini_train::kernels::cuda {
 
 template <typename T>
-__global__ void FillKernel(T *data, T value, size_t size) {
+__global__ void FillKernel(T *data, T value, size_t size, IndexPlan plan) {
   size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
   if (idx < size) {
-    data[idx] = value;
+    data[PhysicalIndex(idx, plan)] = value;
   }
 }
 
@@ -38,7 +39,7 @@ void Fill(std::shared_ptr<Tensor> tensor, Scalar scalar) {
         const T casted_value = scalar.to<T>();
         FillKernel<T><<<num_blocks, threads_per_block, 0, cuda_stream>>>(
             static_cast<T *>(tensor->DataPtr()), casted_value,
-            tensor->NumElements());
+            tensor->NumElements(), MakeIndexPlan(*tensor));
       },
       "CUDA Fill");
 }

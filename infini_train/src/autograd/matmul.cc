@@ -6,6 +6,7 @@
 
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/layout.h"
 #include "infini_train/include/tensor.h"
 
 namespace infini_train::autograd {
@@ -48,7 +49,7 @@ std::vector<std::shared_ptr<Tensor>> Matmul::Backward(
   const auto &input1 = saved_tensors[0];
   const auto &input2 = saved_tensors[1];
   CHECK_EQ(grad_outputs.size(), 1);
-  const auto &grad_output = grad_outputs[0];
+  auto grad_output = grad_outputs[0];
 
   CHECK(!ctx_.needs_input_grad().empty())
       << "needs_input_grad not populated in Matmul::Backward";
@@ -58,6 +59,18 @@ std::vector<std::shared_ptr<Tensor>> Matmul::Backward(
       ctx_.needs_input_grad().size() > 1 && ctx_.needs_input_grad()[1];
 
   auto device = grad_output->GetDevice().type();
+  if (!grad_output->IsContiguous()) {
+    // Both GEMMs consume the same gradient. Fold packing into the required
+    // cast when autocast has selected a lower precision for the operands.
+    const auto &operand = input1 ? input1 : input2;
+    if (operand && operand->Dtype() != grad_output->Dtype() &&
+        (!input1 || !input2 || input1->Dtype() == input2->Dtype())) {
+      grad_output = std::make_shared<Tensor>(grad_output->To(operand->Dtype()));
+    } else {
+      StrideFeedback::Record(type(), *grad_output, true, "dense GEMM gradient");
+      grad_output = TensorLayout::Materialize(*grad_output);
+    }
+  }
 
   std::shared_ptr<Tensor> grad_input = nullptr;
   std::shared_ptr<Tensor> grad_other = nullptr;

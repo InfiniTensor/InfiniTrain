@@ -13,6 +13,7 @@
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/layout.h"
 #include "infini_train/include/tensor.h"
 
 namespace infini_train {
@@ -95,7 +96,13 @@ void SGD::Step() {
     core::DeviceGuard guard(device);
     auto kernel =
         Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
-    kernel.Call<void>(param->grad(), -learning_rate_, param);
+    auto target = TensorLayout::Prepare(param, "SGD", 0);
+    kernel.Call<void>(TensorLayout::Prepare(param->grad(), "SGD", 1),
+                      -learning_rate_, target);
+    if (target.get() != param.get())
+      param->CopyFrom(*target);
+    else
+      TensorLayout::MarkWrite(*param);
   }
 }
 
@@ -162,8 +169,13 @@ void Adam::Step() {
     core::DeviceGuard guard(device);
     auto kernel =
         Dispatcher::Instance().GetKernel({device.type(), "AdamAccumulateGrad"});
-    kernel.Call<void>(grad, param, m, v, learning_rate_, beta1_, beta2_, eps_,
-                      t_);
+    auto target = TensorLayout::Prepare(param, "Adam", 0);
+    kernel.Call<void>(TensorLayout::Prepare(grad, "Adam", 1), target, m, v,
+                      learning_rate_, beta1_, beta2_, eps_, t_);
+    if (target.get() != param.get())
+      param->CopyFrom(*target);
+    else
+      TensorLayout::MarkWrite(*param);
   }
 }
 
