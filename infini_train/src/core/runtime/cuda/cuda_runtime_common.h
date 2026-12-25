@@ -1,15 +1,9 @@
 #pragma once
 
-#include <cstdint>
-
-#include <cublas_v2.h>
-#include <cuda_runtime.h>
-
 #include "infini_train/include/core/runtime/runtime_common.h"
 
-namespace infini_train::core {
-class Stream;
-}
+#include <cublas_api.h>
+#include <driver_types.h>
 
 namespace infini_train::core::cuda {
 

@@ -1,6 +1,5 @@
 #include "infini_train/include/nn/init.h"
 
-#include <algorithm>
 #include <cmath>
 #include <functional>
 #include <memory>
@@ -13,6 +12,8 @@
 
 #ifdef USE_OMP
 #include <omp.h>
+#else
+#include <algorithm>
 #endif
 
 #include "glog/logging.h"
