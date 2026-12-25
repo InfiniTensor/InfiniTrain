@@ -3,18 +3,37 @@
 #include <cmath>
 #include <cstddef>
 #include <memory>
+#include <vector>
 
+#include "glog/logging.h"
+
+#include "infini_train/include/common/cpu/common_cpu.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/dtype_dispatch.h"
 #include "infini_train/include/tensor.h"
+
+#include "infini_train/src/core/runtime/cpu/cpu_dispatch.h"
 
 namespace infini_train::kernels::cpu {
 void AccumulateGrad(const std::shared_ptr<Tensor> &gradient, float rate,
                     const std::shared_ptr<Tensor> &tensor) {
-  for (int64_t idx = 0; idx < gradient->NumElements(); ++idx) {
-    static_cast<float *>(tensor->DataPtr())[idx] +=
-        rate * static_cast<const float *>(gradient->DataPtr())[idx];
-  }
+  CHECK_EQ(static_cast<int>(gradient->Dtype()),
+           static_cast<int>(tensor->Dtype()));
+  const int64_t numel = static_cast<int64_t>(gradient->NumElements());
+  core::cpu::DispatchCpuFunc<INFINI_ALL_FLOATING_TYPES>(
+      tensor->Dtype(),
+      [=]<typename T>() {
+        const T *grad_ptr = static_cast<const T *>(gradient->DataPtr());
+        T *tensor_ptr = static_cast<T *>(tensor->DataPtr());
+#pragma omp parallel for simd
+        for (int64_t idx = 0; idx < numel; ++idx) {
+          const float updated = common::cpu::Cast<float>(tensor_ptr[idx]) +
+                                rate * common::cpu::Cast<float>(grad_ptr[idx]);
+          tensor_ptr[idx] = common::cpu::Cast<T>(updated);
+        }
+      },
+      "CPU AccumulateGrad");
 }
 
 void AdamAccumulateGrad(const std::shared_ptr<Tensor> &grad,
@@ -43,6 +62,52 @@ void AdamAccumulateGrad(const std::shared_ptr<Tensor> &grad,
   }
 }
 
+void SGDAccumulateGrad(const std::shared_ptr<Tensor> &grad,
+                       const std::shared_ptr<Tensor> &param,
+                       const std::shared_ptr<Tensor> &momentum_buf,
+                       float learning_rate, float momentum, float dampening,
+                       float weight_decay, bool nesterov, bool is_first_step) {
+  CHECK_NE(grad, nullptr);
+  CHECK_NE(param, nullptr);
+  CHECK_EQ(grad->NumElements(), param->NumElements());
+  if (momentum != 0.0f) {
+    CHECK_NE(momentum_buf, nullptr);
+    CHECK_EQ(momentum_buf->NumElements(), param->NumElements());
+  }
+
+  const int64_t numel = static_cast<int64_t>(param->NumElements());
+  core::cpu::DispatchCpuFunc<DataTypeList<INFINI_ALL_FLOATING_TYPES>,
+                             DataTypeList<INFINI_ALL_FLOATING_TYPES>>(
+      {param->Dtype(), grad->Dtype()},
+      [=]<typename TParam, typename TGrad>() {
+        const TGrad *grad_data = static_cast<const TGrad *>(grad->DataPtr());
+        TParam *param_data = static_cast<TParam *>(param->DataPtr());
+        TParam *buf_data = momentum_buf
+                               ? static_cast<TParam *>(momentum_buf->DataPtr())
+                               : nullptr;
+
+#pragma omp parallel for simd
+        for (int64_t idx = 0; idx < numel; ++idx) {
+          const float p = common::cpu::Cast<float>(param_data[idx]);
+          const float g = common::cpu::Cast<float>(grad_data[idx]);
+          float d_p = (weight_decay != 0.0f) ? (g + weight_decay * p) : g;
+          if (momentum != 0.0f) {
+            float b = 0.0f;
+            if (is_first_step) {
+              b = d_p;
+            } else {
+              b = momentum * common::cpu::Cast<float>(buf_data[idx]) +
+                  (1.0f - dampening) * d_p;
+            }
+            buf_data[idx] = common::cpu::Cast<TParam>(b);
+            d_p = nesterov ? (d_p + momentum * b) : b;
+          }
+          param_data[idx] = common::cpu::Cast<TParam>(p - learning_rate * d_p);
+        }
+      },
+      "CPU SGDAccumulateGrad");
+}
+
 }  // namespace infini_train::kernels::cpu
 
 #define REGISTER_CPU_ACCUMULATE_GRAD_KERNEL(kernel_name)               \
@@ -51,5 +116,6 @@ void AdamAccumulateGrad(const std::shared_ptr<Tensor> &grad,
 
 REGISTER_CPU_ACCUMULATE_GRAD_KERNEL(AccumulateGrad)
 REGISTER_CPU_ACCUMULATE_GRAD_KERNEL(AdamAccumulateGrad)
+REGISTER_CPU_ACCUMULATE_GRAD_KERNEL(SGDAccumulateGrad)
 
 #undef REGISTER_CPU_ACCUMULATE_GRAD_KERNEL

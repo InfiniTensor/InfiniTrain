@@ -32,6 +32,38 @@
 #include "infini_train/include/nn/init.h"
 
 namespace infini_train {
+namespace {
+
+size_t ComputeNumElements(const std::vector<int64_t> &dims) {
+  bool has_zero = false;
+  for (int64_t d : dims) {
+    CHECK_GE(d, 0) << "Tensor dimension must be non-negative, got " << d;
+    if (d == 0) {
+      has_zero = true;
+    }
+  }
+  if (has_zero) {
+    return 0;
+  }
+  size_t count = 1;
+  for (int64_t d : dims) {
+    const size_t dim = static_cast<size_t>(d);
+    CHECK_LE(count, std::numeric_limits<size_t>::max() / dim)
+        << "Tensor element count overflow";
+    count *= dim;
+  }
+  return count;
+}
+
+size_t ComputeBufferBytes(size_t num_elements, DataType dtype) {
+  const size_t elem_size = kDataTypeToSize.at(dtype);
+  CHECK_LE(num_elements, std::numeric_limits<size_t>::max() / elem_size)
+      << "Tensor byte size overflow";
+  return num_elements * elem_size;
+}
+
+}  // namespace
+
 PrintOptions &PrintOptions::Get() {
   static PrintOptions instance;
   return instance;
@@ -62,10 +94,9 @@ size_t TensorBuffer::Size() const { return size_; }
 Tensor::Tensor(const std::vector<int64_t> &dims, DataType dtype, Device device,
                bool requires_grad)
     : dims_(dims), dtype_(dtype), requires_grad_(requires_grad) {
-  num_elements_ =
-      std::accumulate(dims.begin(), dims.end(), 1, std::multiplies<int64_t>());
+  num_elements_ = ComputeNumElements(dims);
   buffer_ = std::make_shared<TensorBuffer>(
-      device, kDataTypeToSize.at(dtype) * num_elements_);
+      device, ComputeBufferBytes(num_elements_, dtype));
 }
 
 Tensor::Tensor(const Tensor &tensor, size_t offset,
@@ -73,26 +104,23 @@ Tensor::Tensor(const Tensor &tensor, size_t offset,
     : buffer_(tensor.buffer_),
       offset_(tensor.offset_ + offset),
       dims_(dims),
-      num_elements_(std::accumulate(dims.begin(), dims.end(), 1,
-                                    std::multiplies<int64_t>())),
+      num_elements_(ComputeNumElements(dims)),
       dtype_(tensor.dtype_),
       is_expert_parallel_(tensor.is_expert_parallel_) {
-  CHECK_LE(offset_ + kDataTypeToSize.at(dtype_) * num_elements_,
-           buffer_->Size());
+  const size_t elem_bytes = ComputeBufferBytes(num_elements_, dtype_);
+  CHECK_LE(offset_, buffer_->Size());
+  CHECK_LE(elem_bytes, buffer_->Size() - offset_);
   sequence_parallel_ = tensor.sequence_parallel_;
 }
 
 Tensor::Tensor(const float *data, const std::vector<int64_t> &dims,
                DataType dtype, Device device)
-    : dims_(dims),
-      dtype_(dtype),
-      num_elements_(std::accumulate(dims.begin(), dims.end(), 1,
-                                    std::multiplies<int64_t>())) {
+    : dims_(dims), dtype_(dtype), num_elements_(ComputeNumElements(dims)) {
   // TODO(dcj): support more datatype
   CHECK(dtype == DataType::kFLOAT32);
 
   buffer_ = std::make_shared<TensorBuffer>(
-      device, kDataTypeToSize.at(dtype) * num_elements_);
+      device, ComputeBufferBytes(num_elements_, dtype));
 
   core::DeviceGuard guard(device);
   auto *impl = core::GetDeviceGuardImpl(device.type());
@@ -159,8 +187,8 @@ void Tensor::Fill(Scalar value) {
 Eigen::Map<
     Eigen::Matrix<float, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>>
 Tensor::EigenMatrix() {
-  const int64_t bs = std::accumulate(dims_.rbegin() + 1, dims_.rend(), 1,
-                                     std::multiplies<int64_t>());
+  const int64_t bs = std::accumulate(dims_.rbegin() + 1, dims_.rend(),
+                                     int64_t{1}, std::multiplies<int64_t>());
   return Eigen::Map<
       Eigen::Matrix<float, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>>(
       reinterpret_cast<float *>(DataPtr()), bs, *dims_.rbegin());
@@ -500,10 +528,14 @@ std::shared_ptr<Tensor> Tensor::Contiguous() {
 bool Tensor::IsContiguous() const { return true; }
 
 std::shared_ptr<Tensor> Tensor::Flatten(int64_t start, int64_t end) {
-  auto ndim = dims_.size();
-  auto start_dim = start >= 0 ? start : start + ndim;
-  auto end_dim = end >= 0 ? end : end + ndim;
-  CHECK(start_dim >= 0 && end_dim >= start_dim && end_dim <= ndim);
+  const int64_t ndim = static_cast<int64_t>(dims_.size());
+  if (ndim == 0) {
+    CHECK((start == 0 || start == -1) && (end == 0 || end == -1));
+    return IsContiguous() ? View({1}) : Contiguous()->View({1});
+  }
+  const int64_t start_dim = start >= 0 ? start : start + ndim;
+  const int64_t end_dim = end >= 0 ? end : end + ndim;
+  CHECK(start_dim >= 0 && end_dim >= start_dim && end_dim < ndim);
 
   std::vector<int64_t> new_shape;
   int64_t flatten_size = 1;
@@ -518,7 +550,7 @@ std::shared_ptr<Tensor> Tensor::Flatten(int64_t start, int64_t end) {
     }
   }
 
-  return Contiguous()->View(new_shape);
+  return IsContiguous() ? View(new_shape) : Contiguous()->View(new_shape);
 }
 
 std::shared_ptr<Tensor> Tensor::Squeeze(int64_t dim) {

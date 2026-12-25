@@ -25,6 +25,9 @@ class Module;
 struct TrainerState {
   int64_t global_step = 0;
   int64_t consumed_train_samples = 0;
+  int64_t epoch = 0;
+  int64_t step_in_epoch = 0;
+  uint64_t base_seed = 42;
   int64_t n_layer = 0;
   int64_t n_head = 0;
   int64_t n_kv_head = 0;
@@ -49,6 +52,9 @@ class Checkpoint {
                    nn::Module &model, Optimizer *optimizer, TrainerState &state,
                    LRScheduler *lr_scheduler);
 
+  // Read the saved parallel layout before Load reshards to the current one.
+  static TrainerState LoadTrainerState(const std::filesystem::path &path);
+
   static void SaveStateDictFile(
       const std::filesystem::path &path,
       const std::unordered_map<std::string, std::shared_ptr<Tensor>>
@@ -56,6 +62,18 @@ class Checkpoint {
 
   static std::unordered_map<std::string, std::shared_ptr<Tensor>>
   LoadStateDictFile(const std::filesystem::path &path);
+
+  struct CheckpointRngState {
+    std::string cpu_rng_state;
+    std::string dataloader_rng_state;
+    std::string dataset_aug_rng_state;
+    std::vector<uint8_t> extra_rng_bytes;
+  };
+
+  static void SaveRngState(const std::filesystem::path &checkpoint_dir,
+                           int rank, const CheckpointRngState &rng_state);
+  static bool LoadRngState(const std::filesystem::path &checkpoint_dir,
+                           int rank, CheckpointRngState *rng_state);
 
   struct CheckpointMetadata {
     int version = 0;
@@ -112,7 +130,6 @@ class Checkpoint {
 
   static void SaveTrainerState(const std::filesystem::path &path,
                                const TrainerState &state);
-  static TrainerState LoadTrainerState(const std::filesystem::path &path);
 };
 
 }  // namespace infini_train

@@ -79,35 +79,144 @@ void Optimizer::set_initial_learning_rate(float lr) {
 namespace optimizers {
 
 SGD::SGD(const std::vector<std::shared_ptr<Tensor>> &params,
-         float learning_rate)
-    : Optimizer(params, learning_rate) {}
+         float learning_rate, float momentum, float dampening,
+         float weight_decay, bool nesterov)
+    : Optimizer(params, learning_rate),
+      momentum_(momentum),
+      dampening_(dampening),
+      weight_decay_(weight_decay),
+      nesterov_(nesterov),
+      momentum_buffers_(params_.size(), nullptr) {
+  CHECK_GE(learning_rate_, 0.0f) << "SGD: invalid learning rate";
+  CHECK_GE(momentum_, 0.0f) << "SGD: invalid momentum value";
+  CHECK_GE(weight_decay_, 0.0f) << "SGD: invalid weight_decay value";
+  CHECK(!nesterov_ || (momentum_ > 0.0f && dampening_ == 0.0f))
+      << "SGD: Nesterov momentum requires a momentum > 0 and zero dampening";
+}
 
-SGD::SGD(const NamedParameterList &named_params, float learning_rate)
-    : Optimizer(named_params, learning_rate) {}
+SGD::SGD(const NamedParameterList &named_params, float learning_rate,
+         float momentum, float dampening, float weight_decay, bool nesterov)
+    : Optimizer(named_params, learning_rate),
+      momentum_(momentum),
+      dampening_(dampening),
+      weight_decay_(weight_decay),
+      nesterov_(nesterov),
+      momentum_buffers_(params_.size(), nullptr) {
+  CHECK_GE(learning_rate_, 0.0f) << "SGD: invalid learning rate";
+  CHECK_GE(momentum_, 0.0f) << "SGD: invalid momentum value";
+  CHECK_GE(weight_decay_, 0.0f) << "SGD: invalid weight_decay value";
+  CHECK(!nesterov_ || (momentum_ > 0.0f && dampening_ == 0.0f))
+      << "SGD: Nesterov momentum requires a momentum > 0 and zero dampening";
+}
 
 void SGD::Step() {
-  for (auto param : params_) {
-    if (!param->grad()) {
+  for (size_t i = 0; i < params_.size(); ++i) {
+    auto &param = params_[i];
+    const auto &grad = param->grad();
+    if (!grad) {
       LOG(INFO) << "Skipping param with null grad.";
       continue;
     }
     auto device = param->GetDevice();
     core::DeviceGuard guard(device);
+    if (momentum_ == 0.0f && weight_decay_ == 0.0f) {
+      auto kernel =
+          Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
+      kernel.Call<void>(grad, static_cast<float>(-learning_rate_), param);
+      continue;
+    }
+
+    bool is_first_step = false;
+    if (momentum_ != 0.0f) {
+      if (!momentum_buffers_[i] ||
+          momentum_buffers_[i]->GetDevice() != device ||
+          momentum_buffers_[i]->Dtype() != param->Dtype() ||
+          momentum_buffers_[i]->Dims() != param->Dims()) {
+        momentum_buffers_[i] =
+            std::make_shared<Tensor>(param->Dims(), param->Dtype(), device);
+        is_first_step = true;
+      }
+    }
+
     auto kernel =
-        Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
-    kernel.Call<void>(param->grad(), -learning_rate_, param);
+        Dispatcher::Instance().GetKernel({device.type(), "SGDAccumulateGrad"});
+    kernel
+        .Call<void, const std::shared_ptr<Tensor> &,
+              const std::shared_ptr<Tensor> &, const std::shared_ptr<Tensor> &,
+              float, float, float, float, bool, bool>(
+            grad, param, momentum_buffers_[i],
+            static_cast<float>(learning_rate_), static_cast<float>(momentum_),
+            static_cast<float>(dampening_), static_cast<float>(weight_decay_),
+            static_cast<bool>(nesterov_), static_cast<bool>(is_first_step));
   }
 }
 
-OptimizerCreator SGD::Create(float learning_rate) {
-  return [learning_rate](const std::vector<std::shared_ptr<Tensor>> &params) {
-    return std::make_shared<SGD>(params, learning_rate);
+std::unordered_map<std::string, std::shared_ptr<Tensor>> SGD::StateDict()
+    const {
+  std::unordered_map<std::string, std::shared_ptr<Tensor>> state;
+  if (momentum_ == 0.0f) {
+    return state;
+  }
+  for (size_t i = 0; i < momentum_buffers_.size(); ++i) {
+    if (!momentum_buffers_[i]) {
+      continue;
+    }
+    const auto suffix =
+        parameter_names_.empty() ? std::to_string(i) : parameter_names_[i];
+    state.emplace(std::string(kSGDMomentumBufferPrefix) + suffix,
+                  momentum_buffers_[i]);
+  }
+  return state;
+}
+
+void SGD::LoadStateDict(
+    const std::unordered_map<std::string, std::shared_ptr<Tensor>>
+        &state_dict) {
+  if (momentum_ == 0.0f) {
+    return;
+  }
+  for (size_t i = 0; i < params_.size(); ++i) {
+    const auto suffix =
+        parameter_names_.empty() ? std::to_string(i) : parameter_names_[i];
+    const auto key = std::string(kSGDMomentumBufferPrefix) + suffix;
+    if (!state_dict.contains(key)) {
+      momentum_buffers_[i].reset();
+      continue;
+    }
+    if (!momentum_buffers_[i] ||
+        momentum_buffers_[i]->GetDevice() != params_[i]->GetDevice() ||
+        momentum_buffers_[i]->Dtype() != params_[i]->Dtype() ||
+        momentum_buffers_[i]->Dims() != params_[i]->Dims()) {
+      momentum_buffers_[i] = std::make_shared<Tensor>(
+          params_[i]->Dims(), params_[i]->Dtype(), params_[i]->GetDevice());
+    }
+    momentum_buffers_[i]->CopyFrom(state_dict.at(key));
+  }
+}
+
+float SGD::momentum() const { return momentum_; }
+
+float SGD::dampening() const { return dampening_; }
+
+float SGD::weight_decay() const { return weight_decay_; }
+
+bool SGD::nesterov() const { return nesterov_; }
+
+OptimizerCreator SGD::Create(float learning_rate, float momentum,
+                             float dampening, float weight_decay,
+                             bool nesterov) {
+  return [=](const std::vector<std::shared_ptr<Tensor>> &params) {
+    return std::make_shared<SGD>(params, learning_rate, momentum, dampening,
+                                 weight_decay, nesterov);
   };
 }
 
-OptimizerCreatorNamed SGD::CreateNamed(float learning_rate) {
-  return [learning_rate](const NamedParameterList &named_params) {
-    return std::make_shared<SGD>(named_params, learning_rate);
+OptimizerCreatorNamed SGD::CreateNamed(float learning_rate, float momentum,
+                                       float dampening, float weight_decay,
+                                       bool nesterov) {
+  return [=](const NamedParameterList &named_params) {
+    return std::make_shared<SGD>(named_params, learning_rate, momentum,
+                                 dampening, weight_decay, nesterov);
   };
 }
 

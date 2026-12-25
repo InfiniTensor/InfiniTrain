@@ -46,27 +46,22 @@ std::shared_ptr<Tensor> CrossEntropyForward(
           static_cast<const float *>(input->DataPtr())[i * num_classes + j] -
           max_logit);
     }
-    // TODO(dcj): support multi datatypes later
+    int64_t target_idx = 0;
     if (target->Dtype() == DataType::kUINT8) {
-      static_cast<float *>(output->DataPtr())[0] -=
-          log(exp(static_cast<const float *>(
-                      input->DataPtr())[i * num_classes +
-                                        static_cast<const uint8_t *>(
-                                            target->DataPtr())[i]] -
-                  max_logit) /
-              sum_exp);
+      target_idx = static_cast<const uint8_t *>(target->DataPtr())[i];
     } else if (target->Dtype() == DataType::kINT64) {
-      static_cast<float *>(output->DataPtr())[0] -=
-          log(exp(static_cast<const float *>(
-                      input->DataPtr())[i * num_classes +
-                                        static_cast<const int64_t *>(
-                                            target->DataPtr())[i]] -
-                  max_logit) /
-              sum_exp);
+      target_idx = static_cast<const int64_t *>(target->DataPtr())[i];
     } else {
       LOG(FATAL) << "Unsupported target data type: "
                  << static_cast<int>(target->Dtype());
     }
+    CHECK_GE(target_idx, 0);
+    CHECK_LT(target_idx, num_classes);
+    const float target_logit = static_cast<const float *>(
+        input->DataPtr())[i * num_classes + target_idx];
+    // Taking log after exponentiation loses finite losses for unlikely targets.
+    static_cast<float *>(output->DataPtr())[0] +=
+        std::log(sum_exp) - (target_logit - max_logit);
   }
   static_cast<float *>(output->DataPtr())[0] /= bs;
   return {output};

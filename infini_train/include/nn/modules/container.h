@@ -16,11 +16,17 @@ namespace infini_train::nn {
 class Sequential : public CloneableModule<Sequential> {
  public:
   static constexpr char kType[] = "Sequential";
+  Sequential();
   // TODO(dcj): Use better ctor signature later.
   explicit Sequential(std::vector<std::shared_ptr<Module>> &&layers);
 
+  void AddModule(const std::string &name, std::shared_ptr<Module> module);
+
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
+
+ private:
+  std::vector<std::string> layer_keys_;
 };
 
 class ModuleDict : public CloneableModule<ModuleDict> {

@@ -146,7 +146,13 @@ Function::Function() : ctx_(), type_(kUndefinedType) {}
 
 Function::Function(const std::string &type) : ctx_(), type_(type) {}
 
-Function::~Function() = default;
+Function::~Function() {
+  for (const auto &[next_function, _] : next_functions_) {
+    if (next_function) {
+      next_function->DecreaseDependenciesNumber();
+    }
+  }
+}
 
 void Function::SetupContext(const std::vector<std::shared_ptr<Tensor>> &,
                             const std::vector<std::shared_ptr<Tensor>> &) {}
@@ -260,14 +266,31 @@ std::vector<std::shared_ptr<Tensor>> Function::Apply(
     }
 
     if (!has_differentiable_output) {
+      for (const auto &[next_function, _] : next_functions_) {
+        if (next_function) {
+          next_function->DecreaseDependenciesNumber();
+        }
+      }
       next_functions_.clear();
+      input_dtypes_.clear();
     } else {
+      for (const auto &[next_function, _] : next_functions_) {
+        if (next_function) {
+          next_function->DecreaseDependenciesNumber();
+        }
+      }
+      next_functions_.clear();
+      input_dtypes_.clear();
+      next_functions_.reserve(input_tensors.size());
+      input_dtypes_.reserve(input_tensors.size());
       for (int idx = 0; idx < input_tensors.size(); ++idx) {
         const auto &input_tensor = input_tensors[idx];
         if (!input_tensor) {
           next_functions_.emplace_back(nullptr, 0);
+          input_dtypes_.emplace_back(std::nullopt);
           continue;
         }
+        input_dtypes_.emplace_back(input_tensor->Dtype());
         if (input_tensor->requires_grad() && input_tensor->is_leaf()) {
           next_functions_.emplace_back(input_tensor->grad_accumulator(),
                                        input_tensor->output_idx());
@@ -355,6 +378,11 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
       auto grad_input = std::move(grad_inputs[idx]);
       auto &[next_function, output_idx] = next_functions_[idx];
       if (grad_input && next_function) {
+        if (idx < input_dtypes_.size() && input_dtypes_[idx].has_value() &&
+            grad_input->Dtype() != *input_dtypes_[idx]) {
+          grad_input =
+              std::make_shared<Tensor>(grad_input->To(*input_dtypes_[idx]));
+        }
         next_function->BackwardPartial(std::move(grad_input), output_idx);
       }
       grad_inputs[idx].reset();
@@ -382,10 +410,17 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
       }
     }
     next_functions_.clear();
+    input_dtypes_.clear();
   }
 }
 
 void Function::IncreaseDependenciesNumber() { ++dependencies_number_; }
+
+void Function::DecreaseDependenciesNumber() {
+  if (dependencies_number_ > 0) {
+    --dependencies_number_;
+  }
+}
 
 std::shared_ptr<infini_train::HookHandle> Function::RegisterForwardPreHook(
     FunctionPreHook hook) {
