@@ -1,0 +1,109 @@
+{
+  "device": "Tesla T4",
+  "cuda": "13.0.88",
+  "driver": "580.82.07",
+  "system_cudnn": "9.14.0",
+  "torch_cudnn": "9.24",
+  "torch": "2.14.1+cu130",
+  "tf32": false,
+  "seed": 2026,
+  "ctest_filter": "Vision|Conv2d|ModuleBuffer|SGD|Cosine|CrossEntropy",
+  "ctest": {
+    "cpu_passed": 29,
+    "dual_gpu_skipped": 1
+  },
+  "models": {
+    "resnet18": {
+      "four_steps": "model=resnet18 data=cifar10 steps=2+2 reload_diff=0.000000e+00 max_abs_diff=0.000000e+00 status=PASS",
+      "cli_resume": {
+        "device": "cuda",
+        "model": "resnet18",
+        "final_sha256": {
+          "lr_scheduler.ckpt": "67b4cf0a0439ee46c5be69e70ca6e4864ebacc797f07d57091ddff8bb176702a",
+          "metadata.json": "7a33e07880b62d49d8adad3a76e07cc26e5ff090ad523f1789283307fe273043",
+          "rank_000000/model.ckpt": "a8f28a3bca20a32da19c66b6e89f047cfd103bcc2c3ee30674897bd73f07798e",
+          "rank_000000/optimizer.ckpt": "117099483e50c67d2e56e2c7116668707d2cb7e0217c81e3e0aaaa21a03d5e23",
+          "rng_state_rank_000000.ckpt": "e27c17646f6dcbe0ac33f515173c3391c447305afd45e55eead38c6dd08747fc",
+          "trainer_state.json": "4b58ed7c62db7c1899cf0f3456f8cc03a4a87121193934533268041d68bafef9"
+        },
+        "mismatched_files": {
+          "2": [],
+          "4": []
+        }
+      }
+    },
+    "mobilenetv2": {
+      "four_steps": "model=mobilenetv2 data=cifar10 steps=2+2 reload_diff=0.000000e+00 max_abs_diff=0.000000e+00 status=PASS",
+      "cli_resume": {
+        "device": "cuda",
+        "model": "mobilenetv2",
+        "final_sha256": {
+          "lr_scheduler.ckpt": "67b4cf0a0439ee46c5be69e70ca6e4864ebacc797f07d57091ddff8bb176702a",
+          "metadata.json": "a7425a4e5958eecbbdf586d6488b85fcd4d99627656704373f900654809da973",
+          "rank_000000/model.ckpt": "dcb52180e62f96747d970d5306b40327a754cfaaf9fab1405fc461a913d62a58",
+          "rank_000000/optimizer.ckpt": "1ed9c13b12acbc4296f51e04a783169efd869a569adfdeaedbc72d79a41b8c16",
+          "rng_state_rank_000000.ckpt": "2cf0a7afe8323f5e6cf63b68184b4aceeb8301d329f674de7ecd011fc3cb4909",
+          "trainer_state.json": "4b58ed7c62db7c1899cf0f3456f8cc03a4a87121193934533268041d68bafef9"
+        },
+        "mismatched_files": {
+          "2": [],
+          "4": []
+        }
+      }
+    }
+  },
+  "bnf_0": {
+    "autograd_passed": [
+      "CUDA/AutogradConv2dTest.AllGoldenConfigsAcrossBackends/0",
+      "CUDA/AutogradConv2dTest.AsymmetricKernelAndDepthwiseMultiplier/0",
+      "CUDA/AutogradConv2dTest.ModuleApiInitBoundsAndBackendSwitch/0",
+      "CUDA/AutogradLossTest.CrossEntropyForwardAndBackwardValues/0",
+      "CUDA/AutogradLossTest.CrossEntropyLargeLogitGap/0",
+      "CUDA/AutogradVisionOpsTest.Conv2dStandardStridedAndLeafInputPruning/0",
+      "CUDA/AutogradVisionOpsTest.Conv2dPointwiseBatch1AndGroupedAndDepthwise/0",
+      "CUDA/AutogradVisionOpsTest.Conv2dBackendParityCustomIm2ColAndCudnn/0",
+      "CUDA/AutogradVisionOpsTest.BatchNorm2dTrainUnbiasedStatsAndEvalMode/0",
+      "CUDA/AutogradVisionOpsTest.ReLUAndReLU6ForwardBackward/0",
+      "CUDA/AutogradVisionOpsTest.MaxPool2dAllNegativePaddingAndOverlappingK3S2P1/0",
+      "CUDA/AutogradVisionOpsTest.AdaptiveAvgPool2dGlobalAndGeneralNonDivisible/0",
+      "CUDA/AutogradVisionOpsTest.FlattenDiamondResidualAddAndAutocastBFloat16/0"
+    ],
+    "op_checks_passed": 60
+  },
+  "bnf_1": {
+    "autograd_passed": [
+      "CUDA/AutogradConv2dTest.AllGoldenConfigsAcrossBackends/0",
+      "CUDA/AutogradConv2dTest.AsymmetricKernelAndDepthwiseMultiplier/0",
+      "CUDA/AutogradConv2dTest.ModuleApiInitBoundsAndBackendSwitch/0",
+      "CUDA/AutogradLossTest.CrossEntropyForwardAndBackwardValues/0",
+      "CUDA/AutogradLossTest.CrossEntropyLargeLogitGap/0",
+      "CUDA/AutogradVisionOpsTest.Conv2dStandardStridedAndLeafInputPruning/0",
+      "CUDA/AutogradVisionOpsTest.Conv2dPointwiseBatch1AndGroupedAndDepthwise/0",
+      "CUDA/AutogradVisionOpsTest.Conv2dBackendParityCustomIm2ColAndCudnn/0",
+      "CUDA/AutogradVisionOpsTest.BatchNorm2dTrainUnbiasedStatsAndEvalMode/0",
+      "CUDA/AutogradVisionOpsTest.ReLUAndReLU6ForwardBackward/0",
+      "CUDA/AutogradVisionOpsTest.MaxPool2dAllNegativePaddingAndOverlappingK3S2P1/0",
+      "CUDA/AutogradVisionOpsTest.AdaptiveAvgPool2dGlobalAndGeneralNonDivisible/0",
+      "CUDA/AutogradVisionOpsTest.FlattenDiamondResidualAddAndAutocastBFloat16/0"
+    ],
+    "op_checks_passed": 60
+  },
+  "ws256": {
+    "autograd_passed": [
+      "CUDA/AutogradConv2dTest.AllGoldenConfigsAcrossBackends/0",
+      "CUDA/AutogradConv2dTest.AsymmetricKernelAndDepthwiseMultiplier/0",
+      "CUDA/AutogradConv2dTest.ModuleApiInitBoundsAndBackendSwitch/0",
+      "CUDA/AutogradLossTest.CrossEntropyForwardAndBackwardValues/0",
+      "CUDA/AutogradLossTest.CrossEntropyLargeLogitGap/0",
+      "CUDA/AutogradVisionOpsTest.Conv2dStandardStridedAndLeafInputPruning/0",
+      "CUDA/AutogradVisionOpsTest.Conv2dPointwiseBatch1AndGroupedAndDepthwise/0",
+      "CUDA/AutogradVisionOpsTest.Conv2dBackendParityCustomIm2ColAndCudnn/0",
+      "CUDA/AutogradVisionOpsTest.BatchNorm2dTrainUnbiasedStatsAndEvalMode/0",
+      "CUDA/AutogradVisionOpsTest.ReLUAndReLU6ForwardBackward/0",
+      "CUDA/AutogradVisionOpsTest.MaxPool2dAllNegativePaddingAndOverlappingK3S2P1/0",
+      "CUDA/AutogradVisionOpsTest.AdaptiveAvgPool2dGlobalAndGeneralNonDivisible/0",
+      "CUDA/AutogradVisionOpsTest.FlattenDiamondResidualAddAndAutocastBFloat16/0"
+    ],
+    "op_checks_passed": 60
+  }
+}

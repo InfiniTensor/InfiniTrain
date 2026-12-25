@@ -1,0 +1,75 @@
+{
+  "device": "Intel Core i5-12400",
+  "threads": 4,
+  "dtype": "float32",
+  "batch_size": 8,
+  "seed": 2026,
+  "warmup": 2,
+  "timed": 5,
+  "order": [
+    [
+      "generic",
+      "native128",
+      "torch"
+    ],
+    [
+      "native128",
+      "torch",
+      "generic"
+    ],
+    [
+      "torch",
+      "generic",
+      "native128"
+    ]
+  ],
+  "mean_ms_per_step": {
+    "resnet18": {
+      "generic": [
+        518.267,
+        505.699,
+        518.901
+      ],
+      "native128": [
+        302.008,
+        285.493,
+        282.41
+      ],
+      "torch": [
+        145.068,
+        140.1627,
+        136.915
+      ]
+    },
+    "mobilenetv2": {
+      "generic": [
+        266.63,
+        252.668,
+        256.78
+      ],
+      "native128": [
+        229.528,
+        232.29,
+        237.274
+      ],
+      "torch": [
+        96.0132,
+        83.1705,
+        89.2597
+      ]
+    }
+  },
+  "torch_version": "2.16.0+cpu",
+  "median_images_per_sec": {
+    "resnet18": {
+      "generic": 15.43605901977166,
+      "native128": 28.021702808825435,
+      "torch": 57.07652606577927
+    },
+    "mobilenetv2": {
+      "generic": 31.155074382740093,
+      "native128": 34.43970898445908,
+      "torch": 89.62611346441899
+    }
+  }
+}

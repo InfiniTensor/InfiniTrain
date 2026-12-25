@@ -1,0 +1,1154 @@
+{
+  "device": "cpu",
+  "all_passed": false,
+  "rows": [
+    {
+      "model": "resnet18",
+      "stage": "step1",
+      "passed": 141,
+      "checks": 166,
+      "ok": false,
+      "bn_running_stat(cpu)": {
+        "failed": 0,
+        "max_abs": 3.5762786865234375e-07,
+        "max_abs_tensor": "buffer.layer4.1.bn1.running_var",
+        "rel_l2": 5.466926248633737e-07,
+        "rel_l2_tensor": "buffer.layer4.1.bn1.running_mean"
+      },
+      "grad(cpu)": {
+        "failed": 17,
+        "max_abs": 0.0010330691002309322,
+        "max_abs_tensor": "grad.layer2.0.conv1.weight",
+        "rel_l2": 0.002337134022971866,
+        "rel_l2_tensor": "grad.layer2.0.bn1.bias"
+      },
+      "logits(cpu)": {
+        "failed": 0,
+        "max_abs": 2.6170164346694946e-06,
+        "max_abs_tensor": "logits",
+        "rel_l2": 1.4527528120722638e-06,
+        "rel_l2_tensor": "logits"
+      },
+      "loss(cpu)": {
+        "failed": 0,
+        "max_abs": 7.152557373046875e-07,
+        "max_abs_tensor": "loss",
+        "rel_l2": 2.8851266623487124e-07,
+        "rel_l2_tensor": "loss"
+      },
+      "param_step(cpu)": {
+        "failed": 8,
+        "max_abs": 0.00010330788791179657,
+        "max_abs_tensor": "param.layer2.0.conv1.weight",
+        "rel_l2": 0.0023371337063006815,
+        "rel_l2_tensor": "param.layer2.0.bn1.bias"
+      }
+    },
+    {
+      "model": "resnet18",
+      "stage": "steps10",
+      "passed": 12,
+      "checks": 12,
+      "ok": true,
+      "lr_schedule(diagnostic)": {
+        "failed": 0,
+        "max_abs": 3.725290298461914e-09,
+        "max_abs_tensor": "lr_curve",
+        "rel_l2": 4.9707763778003896e-08,
+        "rel_l2_tensor": "lr_curve"
+      },
+      "multi_step_rel_loss": {
+        "failed": 0,
+        "max_abs": 0.0024068355560302734,
+        "max_abs_tensor": "step_03.loss",
+        "rel_l2": 0.007646741554288901,
+        "rel_l2_tensor": "step_04.loss"
+      },
+      "multi_step_trend": {
+        "failed": 0,
+        "max_abs": 0.0024068355560302734,
+        "max_abs_tensor": "loss_trend_decreasing",
+        "rel_l2": 0.0009972062922859225,
+        "rel_l2_tensor": "loss_trend_decreasing"
+      }
+    },
+    {
+      "model": "resnet18",
+      "stage": "matrix_bs1_res32_train",
+      "passed": 166,
+      "checks": 166,
+      "ok": true,
+      "bn_running_stat(cpu)": {
+        "failed": 0,
+        "max_abs": 1.0728836059570312e-06,
+        "max_abs_tensor": "buffer.layer4.1.bn1.running_var",
+        "rel_l2": 1.6091283379662276e-06,
+        "rel_l2_tensor": "buffer.layer4.1.bn2.running_mean"
+      },
+      "grad(cpu)": {
+        "failed": 0,
+        "max_abs": 7.450580596923828e-06,
+        "max_abs_tensor": "grad.conv1.weight",
+        "rel_l2": 8.941229710166243e-06,
+        "rel_l2_tensor": "grad.layer4.1.conv2.weight"
+      },
+      "logits(cpu)": {
+        "failed": 0,
+        "max_abs": 1.6093254089355469e-06,
+        "max_abs_tensor": "logits",
+        "rel_l2": 1.4101028994805736e-06,
+        "rel_l2_tensor": "logits"
+      },
+      "loss(cpu)": {
+        "failed": 0,
+        "max_abs": 2.384185791015625e-07,
+        "max_abs_tensor": "loss",
+        "rel_l2": 7.510911100553411e-08,
+        "rel_l2_tensor": "loss"
+      },
+      "param_step(cpu)": {
+        "failed": 0,
+        "max_abs": 7.450580596923828e-07,
+        "max_abs_tensor": "param.conv1.weight",
+        "rel_l2": 6.8975355161391295e-06,
+        "rel_l2_tensor": "param.layer4.1.bn1.bias"
+      }
+    },
+    {
+      "model": "resnet18",
+      "stage": "matrix_bs1_res32_eval",
+      "passed": 166,
+      "checks": 166,
+      "ok": true,
+      "bn_running_stat(cpu)": {
+        "failed": 0,
+        "max_abs": 0.0,
+        "max_abs_tensor": "buffer.bn1.running_mean",
+        "rel_l2": 0.0,
+        "rel_l2_tensor": "buffer.bn1.running_mean"
+      },
+      "grad(cpu)": {
+        "failed": 0,
+        "max_abs": 1.3113021850585938e-06,
+        "max_abs_tensor": "grad.fc.weight",
+        "rel_l2": 1.995913289878056e-06,
+        "rel_l2_tensor": "grad.layer3.1.bn2.weight"
+      },
+      "logits(cpu)": {
+        "failed": 0,
+        "max_abs": 8.940696716308594e-07,
+        "max_abs_tensor": "logits",
+        "rel_l2": 1.4256343006459053e-06,
+        "rel_l2_tensor": "logits"
+      },
+      "loss(cpu)": {
+        "failed": 0,
+        "max_abs": 2.384185791015625e-07,
+        "max_abs_tensor": "loss",
+        "rel_l2": 8.74458229403652e-08,
+        "rel_l2_tensor": "loss"
+      },
+      "param_step(cpu)": {
+        "failed": 0,
+        "max_abs": 1.341104507446289e-07,
+        "max_abs_tensor": "param.fc.weight",
+        "rel_l2": 7.478112667920044e-07,
+        "rel_l2_tensor": "param.bn1.bias"
+      }
+    },
+    {
+      "model": "resnet18",
+      "stage": "matrix_bs1_res64_train",
+      "passed": 166,
+      "checks": 166,
+      "ok": true,
+      "bn_running_stat(cpu)": {
+        "failed": 0,
+        "max_abs": 5.960464477539062e-07,
+        "max_abs_tensor": "buffer.layer4.1.bn1.running_var",
+        "rel_l2": 6.95311549707104e-07,
+        "rel_l2_tensor": "buffer.layer4.1.bn1.running_mean"
+      },
+      "grad(cpu)": {
+        "failed": 0,
+        "max_abs": 2.5779008865356445e-06,
+        "max_abs_tensor": "grad.conv1.weight",
+        "rel_l2": 8.874437132760965e-06,
+        "rel_l2_tensor": "grad.layer4.1.bn1.weight"
+      },
+      "logits(cpu)": {
+        "failed": 0,
+        "max_abs": 2.980232238769531e-07,
+        "max_abs_tensor": "logits",
+        "rel_l2": 4.593535601076288e-07,
+        "rel_l2_tensor": "logits"
+      },
+      "loss(cpu)": {
+        "failed": 0,
+        "max_abs": 1.1920928955078125e-07,
+        "max_abs_tensor": "loss",
+        "rel_l2": 6.592938277435635e-08,
+        "rel_l2_tensor": "loss"
+      },
+      "param_step(cpu)": {
+        "failed": 0,
+        "max_abs": 2.5797635316848755e-07,
+        "max_abs_tensor": "param.conv1.weight",
+        "rel_l2": 6.076678789655108e-06,
+        "rel_l2_tensor": "param.layer4.1.bn1.bias"
+      }
+    },
+    {
+      "model": "resnet18",
+      "stage": "matrix_bs1_res64_eval",
+      "passed": 52,
+      "checks": 166,
+      "ok": false,
+      "bn_running_stat(cpu)": {
+        "failed": 0,
+        "max_abs": 0.0,
+        "max_abs_tensor": "buffer.bn1.running_mean",
+        "rel_l2": 0.0,
+        "rel_l2_tensor": "buffer.bn1.running_mean"
+      },
+      "grad(cpu)": {
+        "failed": 60,
+        "max_abs": 0.002504175528883934,
+        "max_abs_tensor": "grad.conv1.weight",
+        "rel_l2": 0.003955192058837946,
+        "rel_l2_tensor": "grad.conv1.weight"
+      },
+      "logits(cpu)": {
+        "failed": 0,
+        "max_abs": 6.332993507385254e-07,
+        "max_abs_tensor": "logits",
+        "rel_l2": 9.330825748308299e-07,
+        "rel_l2_tensor": "logits"
+      },
+      "loss(cpu)": {
+        "failed": 0,
+        "max_abs": 0.0,
+        "max_abs_tensor": "loss",
+        "rel_l2": 0.0,
+        "rel_l2_tensor": "loss"
+      },
+      "param_step(cpu)": {
+        "failed": 54,
+        "max_abs": 0.0002504177391529083,
+        "max_abs_tensor": "param.conv1.weight",
+        "rel_l2": 0.003115236693038313,
+        "rel_l2_tensor": "param.bn1.bias"
+      }
+    },
+    {
+      "model": "resnet18",
+      "stage": "matrix_bs8_res32_train",
+      "passed": 104,
+      "checks": 166,
+      "ok": false,
+      "bn_running_stat(cpu)": {
+        "failed": 0,
+        "max_abs": 3.5762786865234375e-07,
+        "max_abs_tensor": "buffer.layer4.1.bn1.running_var",
+        "rel_l2": 5.547025093808694e-07,
+        "rel_l2_tensor": "buffer.layer4.1.bn1.running_mean"
+      },
+      "grad(cpu)": {
+        "failed": 45,
+        "max_abs": 0.0010735243558883667,
+        "max_abs_tensor": "grad.conv1.weight",
+        "rel_l2": 0.004004030048886797,
+        "rel_l2_tensor": "grad.layer2.1.bn1.bias"
+      },
+      "logits(cpu)": {
+        "failed": 0,
+        "max_abs": 3.039836883544922e-06,
+        "max_abs_tensor": "logits",
+        "rel_l2": 1.4425655487650558e-06,
+        "rel_l2_tensor": "logits"
+      },
+      "loss(cpu)": {
+        "failed": 0,
+        "max_abs": 0.0,
+        "max_abs_tensor": "loss",
+        "rel_l2": 0.0,
+        "rel_l2_tensor": "loss"
+      },
+      "param_step(cpu)": {
+        "failed": 17,
+        "max_abs": 0.00010735262185335159,
+        "max_abs_tensor": "param.conv1.weight",
+        "rel_l2": 0.004004029555000656,
+        "rel_l2_tensor": "param.layer2.1.bn1.bias"
+      }
+    },
+    {
+      "model": "resnet18",
+      "stage": "matrix_bs8_res32_eval",
+      "passed": 117,
+      "checks": 166,
+      "ok": false,
+      "bn_running_stat(cpu)": {
+        "failed": 0,
+        "max_abs": 0.0,
+        "max_abs_tensor": "buffer.bn1.running_mean",
+        "rel_l2": 0.0,
+        "rel_l2_tensor": "buffer.bn1.running_mean"
+      },
+      "grad(cpu)": {
+        "failed": 39,
+        "max_abs": 0.0004363507032394409,
+        "max_abs_tensor": "grad.conv1.weight",
+        "rel_l2": 0.0014785138535948462,
+        "rel_l2_tensor": "grad.layer1.0.bn2.weight"
+      },
+      "logits(cpu)": {
+        "failed": 0,
+        "max_abs": 1.101754605770111e-06,
+        "max_abs_tensor": "logits",
+        "rel_l2": 1.274706780566948e-06,
+        "rel_l2_tensor": "logits"
+      },
+      "loss(cpu)": {
+        "failed": 0,
+        "max_abs": 0.0,
+        "max_abs_tensor": "loss",
+        "rel_l2": 0.0,
+        "rel_l2_tensor": "loss"
+      },
+      "param_step(cpu)": {
+        "failed": 10,
+        "max_abs": 4.3635256588459015e-05,
+        "max_abs_tensor": "param.conv1.weight",
+        "rel_l2": 0.0009844395685790106,
+        "rel_l2_tensor": "param.layer1.1.bn2.bias"
+      }
+    },
+    {
+      "model": "resnet18",
+      "stage": "matrix_bs8_res64_train",
+      "passed": 87,
+      "checks": 166,
+      "ok": false,
+      "bn_running_stat(cpu)": {
+        "failed": 0,
+        "max_abs": 2.384185791015625e-07,
+        "max_abs_tensor": "buffer.layer4.1.bn1.running_var",
+        "rel_l2": 2.638004795467418e-07,
+        "rel_l2_tensor": "buffer.layer4.1.bn1.running_mean"
+      },
+      "grad(cpu)": {
+        "failed": 60,
+        "max_abs": 0.0015315413475036621,
+        "max_abs_tensor": "grad.conv1.weight",
+        "rel_l2": 0.0056896521163343015,
+        "rel_l2_tensor": "grad.layer3.1.bn2.bias"
+      },
+      "logits(cpu)": {
+        "failed": 0,
+        "max_abs": 1.0728836059570312e-06,
+        "max_abs_tensor": "logits",
+        "rel_l2": 8.723750041639612e-07,
+        "rel_l2_tensor": "logits"
+      },
+      "loss(cpu)": {
+        "failed": 0,
+        "max_abs": 0.0,
+        "max_abs_tensor": "loss",
+        "rel_l2": 0.0,
+        "rel_l2_tensor": "loss"
+      },
+      "param_step(cpu)": {
+        "failed": 19,
+        "max_abs": 0.0001531541347503662,
+        "max_abs_tensor": "param.conv1.weight",
+        "rel_l2": 0.005689652354386532,
+        "rel_l2_tensor": "param.layer3.1.bn2.bias"
+      }
+    },
+    {
+      "model": "resnet18",
+      "stage": "matrix_bs8_res64_eval",
+      "passed": 110,
+      "checks": 166,
+      "ok": false,
+      "bn_running_stat(cpu)": {
+        "failed": 0,
+        "max_abs": 0.0,
+        "max_abs_tensor": "buffer.bn1.running_mean",
+        "rel_l2": 0.0,
+        "rel_l2_tensor": "buffer.bn1.running_mean"
+      },
+      "grad(cpu)": {
+        "failed": 54,
+        "max_abs": 0.0002334602177143097,
+        "max_abs_tensor": "grad.conv1.weight",
+        "rel_l2": 0.0010325037378287145,
+        "rel_l2_tensor": "grad.bn1.bias"
+      },
+      "logits(cpu)": {
+        "failed": 0,
+        "max_abs": 1.1324882507324219e-06,
+        "max_abs_tensor": "logits",
+        "rel_l2": 1.0939015872995248e-06,
+        "rel_l2_tensor": "logits"
+      },
+      "loss(cpu)": {
+        "failed": 0,
+        "max_abs": 2.384185791015625e-07,
+        "max_abs_tensor": "loss",
+        "rel_l2": 1.0214931349017252e-07,
+        "rel_l2_tensor": "loss"
+      },
+      "param_step(cpu)": {
+        "failed": 2,
+        "max_abs": 2.3346394300460815e-05,
+        "max_abs_tensor": "param.conv1.weight",
+        "rel_l2": 0.0005088180189489282,
+        "rel_l2_tensor": "param.bn1.bias"
+      }
+    },
+    {
+      "model": "resnet18",
+      "stage": "matrix_bs128_res32_train",
+      "passed": 101,
+      "checks": 166,
+      "ok": false,
+      "bn_running_stat(cpu)": {
+        "failed": 0,
+        "max_abs": 1.1920928955078125e-07,
+        "max_abs_tensor": "buffer.layer1.1.bn1.running_var",
+        "rel_l2": 1.8729984858887959e-07,
+        "rel_l2_tensor": "buffer.bn1.running_mean"
+      },
+      "grad(cpu)": {
+        "failed": 60,
+        "max_abs": 0.0005850102752447128,
+        "max_abs_tensor": "grad.conv1.weight",
+        "rel_l2": 0.004776115046343539,
+        "rel_l2_tensor": "grad.layer1.0.bn1.bias"
+      },
+      "logits(cpu)": {
+        "failed": 0,
+        "max_abs": 2.948567271232605e-06,
+        "max_abs_tensor": "logits",
+        "rel_l2": 1.659936290865306e-06,
+        "rel_l2_tensor": "logits"
+      },
+      "loss(cpu)": {
+        "failed": 0,
+        "max_abs": 0.0,
+        "max_abs_tensor": "loss",
+        "rel_l2": 0.0,
+        "rel_l2_tensor": "loss"
+      },
+      "param_step(cpu)": {
+        "failed": 5,
+        "max_abs": 5.850009620189667e-05,
+        "max_abs_tensor": "param.conv1.weight",
+        "rel_l2": 0.004776113493942315,
+        "rel_l2_tensor": "param.layer1.0.bn1.bias"
+      }
+    },
+    {
+      "model": "resnet18",
+      "stage": "matrix_bs128_res32_eval",
+      "passed": 99,
+      "checks": 166,
+      "ok": false,
+      "bn_running_stat(cpu)": {
+        "failed": 0,
+        "max_abs": 0.0,
+        "max_abs_tensor": "buffer.bn1.running_mean",
+        "rel_l2": 0.0,
+        "rel_l2_tensor": "buffer.bn1.running_mean"
+      },
+      "grad(cpu)": {
+        "failed": 59,
+        "max_abs": 0.0002976427786052227,
+        "max_abs_tensor": "grad.conv1.weight",
+        "rel_l2": 0.004911783816522389,
+        "rel_l2_tensor": "grad.layer1.0.bn2.bias"
+      },
+      "logits(cpu)": {
+        "failed": 0,
+        "max_abs": 1.6838312149047852e-06,
+        "max_abs_tensor": "logits",
+        "rel_l2": 1.430492995975784e-06,
+        "rel_l2_tensor": "logits"
+      },
+      "loss(cpu)": {
+        "failed": 0,
+        "max_abs": 0.0,
+        "max_abs_tensor": "loss",
+        "rel_l2": 0.0,
+        "rel_l2_tensor": "loss"
+      },
+      "param_step(cpu)": {
+        "failed": 8,
+        "max_abs": 2.9765069484710693e-05,
+        "max_abs_tensor": "param.conv1.weight",
+        "rel_l2": 0.0008505494572307379,
+        "rel_l2_tensor": "param.layer1.0.bn2.bias"
+      }
+    },
+    {
+      "model": "resnet18",
+      "stage": "matrix_bs128_res64_train",
+      "passed": 107,
+      "checks": 166,
+      "ok": false,
+      "bn_running_stat(cpu)": {
+        "failed": 0,
+        "max_abs": 1.1920928955078125e-07,
+        "max_abs_tensor": "buffer.layer1.1.bn1.running_var",
+        "rel_l2": 1.3521497275304214e-07,
+        "rel_l2_tensor": "buffer.bn1.running_mean"
+      },
+      "grad(cpu)": {
+        "failed": 58,
+        "max_abs": 0.00040069036185741425,
+        "max_abs_tensor": "grad.conv1.weight",
+        "rel_l2": 0.004958135760454699,
+        "rel_l2_tensor": "grad.layer1.1.bn2.bias"
+      },
+      "logits(cpu)": {
+        "failed": 0,
+        "max_abs": 1.6689300537109375e-06,
+        "max_abs_tensor": "logits",
+        "rel_l2": 9.482067834165093e-07,
+        "rel_l2_tensor": "logits"
+      },
+      "loss(cpu)": {
+        "failed": 0,
+        "max_abs": 4.76837158203125e-07,
+        "max_abs_tensor": "loss",
+        "rel_l2": 1.9162117260652663e-07,
+        "rel_l2_tensor": "loss"
+      },
+      "param_step(cpu)": {
+        "failed": 1,
+        "max_abs": 4.006922245025635e-05,
+        "max_abs_tensor": "param.conv1.weight",
+        "rel_l2": 0.004958138483241622,
+        "rel_l2_tensor": "param.layer1.1.bn2.bias"
+      }
+    },
+    {
+      "model": "resnet18",
+      "stage": "matrix_bs128_res64_eval",
+      "passed": 107,
+      "checks": 166,
+      "ok": false,
+      "bn_running_stat(cpu)": {
+        "failed": 0,
+        "max_abs": 0.0,
+        "max_abs_tensor": "buffer.bn1.running_mean",
+        "rel_l2": 0.0,
+        "rel_l2_tensor": "buffer.bn1.running_mean"
+      },
+      "grad(cpu)": {
+        "failed": 58,
+        "max_abs": 0.00016968511044979095,
+        "max_abs_tensor": "grad.conv1.weight",
+        "rel_l2": 0.0035980270365816025,
+        "rel_l2_tensor": "grad.bn1.weight"
+      },
+      "logits(cpu)": {
+        "failed": 0,
+        "max_abs": 1.3113021850585938e-06,
+        "max_abs_tensor": "logits",
+        "rel_l2": 1.0084982893565966e-06,
+        "rel_l2_tensor": "logits"
+      },
+      "loss(cpu)": {
+        "failed": 0,
+        "max_abs": 2.384185791015625e-07,
+        "max_abs_tensor": "loss",
+        "rel_l2": 9.960089919687634e-08,
+        "rel_l2_tensor": "loss"
+      },
+      "param_step(cpu)": {
+        "failed": 1,
+        "max_abs": 1.696869730949402e-05,
+        "max_abs_tensor": "param.conv1.weight",
+        "rel_l2": 0.0006385401808061624,
+        "rel_l2_tensor": "param.layer1.0.bn2.bias"
+      }
+    },
+    {
+      "model": "mobilenetv2",
+      "stage": "step1",
+      "passed": 169,
+      "checks": 422,
+      "ok": false,
+      "bn_running_stat(cpu)": {
+        "failed": 0,
+        "max_abs": 3.814697265625e-06,
+        "max_abs_tensor": "buffer.features.16.conv.3.running_var",
+        "rel_l2": 1.67543266040877,
+        "rel_l2_tensor": "buffer.features.18.1.running_mean"
+      },
+      "grad(cpu)": {
+        "failed": 155,
+        "max_abs": 0.047578394412994385,
+        "max_abs_tensor": "grad.features.1.conv.0.0.weight",
+        "rel_l2": 1.9812193185213187,
+        "rel_l2_tensor": "grad.features.13.conv.3.bias"
+      },
+      "logits(cpu)": {
+        "failed": 0,
+        "max_abs": 3.7103891372680664e-06,
+        "max_abs_tensor": "logits",
+        "rel_l2": 1.1139639153839045e-05,
+        "rel_l2_tensor": "logits"
+      },
+      "loss(cpu)": {
+        "failed": 0,
+        "max_abs": 0.0,
+        "max_abs_tensor": "loss",
+        "rel_l2": 0.0,
+        "rel_l2_tensor": "loss"
+      },
+      "param_step(cpu)": {
+        "failed": 98,
+        "max_abs": 0.0047578364610672,
+        "max_abs_tensor": "param.features.1.conv.0.0.weight",
+        "rel_l2": 1.9786793654189534,
+        "rel_l2_tensor": "param.features.13.conv.3.bias"
+      }
+    },
+    {
+      "model": "mobilenetv2",
+      "stage": "steps10",
+      "passed": 9,
+      "checks": 12,
+      "ok": false,
+      "lr_schedule(diagnostic)": {
+        "failed": 0,
+        "max_abs": 3.725290298461914e-09,
+        "max_abs_tensor": "lr_curve",
+        "rel_l2": 4.9707763778003896e-08,
+        "rel_l2_tensor": "lr_curve"
+      },
+      "multi_step_rel_loss": {
+        "failed": 3,
+        "max_abs": 0.0856395959854126,
+        "max_abs_tensor": "step_09.loss",
+        "rel_l2": 0.04698662661098487,
+        "rel_l2_tensor": "step_09.loss"
+      },
+      "multi_step_trend": {
+        "failed": 0,
+        "max_abs": 0.0856395959854126,
+        "max_abs_tensor": "loss_trend_decreasing",
+        "rel_l2": 0.014299905268579216,
+        "rel_l2_tensor": "loss_trend_decreasing"
+      }
+    },
+    {
+      "model": "mobilenetv2",
+      "stage": "matrix_bs1_res32_train",
+      "passed": 391,
+      "checks": 422,
+      "ok": false,
+      "bn_running_stat(cpu)": {
+        "failed": 2,
+        "max_abs": 1.800060272216797e-05,
+        "max_abs_tensor": "buffer.features.16.conv.3.running_var",
+        "rel_l2": 1.6804027862856505,
+        "rel_l2_tensor": "buffer.features.18.1.running_mean"
+      },
+      "grad(cpu)": {
+        "failed": 22,
+        "max_abs": 0.00055694580078125,
+        "max_abs_tensor": "grad.features.1.conv.0.0.weight",
+        "rel_l2": 2.014251182904495,
+        "rel_l2_tensor": "grad.features.8.conv.3.bias"
+      },
+      "logits(cpu)": {
+        "failed": 0,
+        "max_abs": 7.82310962677002e-07,
+        "max_abs_tensor": "logits",
+        "rel_l2": 5.104184006754461e-06,
+        "rel_l2_tensor": "logits"
+      },
+      "loss(cpu)": {
+        "failed": 0,
+        "max_abs": 4.76837158203125e-07,
+        "max_abs_tensor": "loss",
+        "rel_l2": 2.1692068078376588e-07,
+        "rel_l2_tensor": "loss"
+      },
+      "param_step(cpu)": {
+        "failed": 7,
+        "max_abs": 5.5789947509765625e-05,
+        "max_abs_tensor": "param.features.1.conv.0.0.weight",
+        "rel_l2": 2.0137845897747977,
+        "rel_l2_tensor": "param.features.8.conv.3.bias"
+      }
+    },
+    {
+      "model": "mobilenetv2",
+      "stage": "matrix_bs1_res32_eval",
+      "passed": 422,
+      "checks": 422,
+      "ok": true,
+      "bn_running_stat(cpu)": {
+        "failed": 0,
+        "max_abs": 0.0,
+        "max_abs_tensor": "buffer.features.0.1.running_mean",
+        "rel_l2": 0.0,
+        "rel_l2_tensor": "buffer.features.0.1.running_mean"
+      },
+      "grad(cpu)": {
+        "failed": 0,
+        "max_abs": 1.1920928955078125e-07,
+        "max_abs_tensor": "grad.classifier.weight",
+        "rel_l2": 9.748717378705593e-07,
+        "rel_l2_tensor": "grad.features.1.conv.2.weight"
+      },
+      "logits(cpu)": {
+        "failed": 0,
+        "max_abs": 6.705522537231445e-08,
+        "max_abs_tensor": "logits",
+        "rel_l2": 2.2007181716394731e-07,
+        "rel_l2_tensor": "logits"
+      },
+      "loss(cpu)": {
+        "failed": 0,
+        "max_abs": 0.0,
+        "max_abs_tensor": "loss",
+        "rel_l2": 0.0,
+        "rel_l2_tensor": "loss"
+      },
+      "param_step(cpu)": {
+        "failed": 0,
+        "max_abs": 2.9802322387695312e-08,
+        "max_abs_tensor": "param.features.9.conv.2.weight",
+        "rel_l2": 6.165476941605698e-07,
+        "rel_l2_tensor": "param.features.3.conv.3.bias"
+      }
+    },
+    {
+      "model": "mobilenetv2",
+      "stage": "matrix_bs1_res64_train",
+      "passed": 241,
+      "checks": 422,
+      "ok": false,
+      "bn_running_stat(cpu)": {
+        "failed": 0,
+        "max_abs": 6.318092346191406e-06,
+        "max_abs_tensor": "buffer.features.16.conv.3.running_var",
+        "rel_l2": 1.5663332442054483,
+        "rel_l2_tensor": "buffer.features.18.1.running_mean"
+      },
+      "grad(cpu)": {
+        "failed": 133,
+        "max_abs": 0.005565524101257324,
+        "max_abs_tensor": "grad.features.2.conv.1.0.weight",
+        "rel_l2": 1.7217546529034047,
+        "rel_l2_tensor": "grad.features.7.conv.3.bias"
+      },
+      "logits(cpu)": {
+        "failed": 0,
+        "max_abs": 2.980232238769531e-07,
+        "max_abs_tensor": "logits",
+        "rel_l2": 1.5584877520285465e-06,
+        "rel_l2_tensor": "logits"
+      },
+      "loss(cpu)": {
+        "failed": 0,
+        "max_abs": 2.384185791015625e-07,
+        "max_abs_tensor": "loss",
+        "rel_l2": 9.87130288858592e-08,
+        "rel_l2_tensor": "loss"
+      },
+      "param_step(cpu)": {
+        "failed": 48,
+        "max_abs": 0.000556550920009613,
+        "max_abs_tensor": "param.features.2.conv.1.0.weight",
+        "rel_l2": 1.721360325058897,
+        "rel_l2_tensor": "param.features.7.conv.3.bias"
+      }
+    },
+    {
+      "model": "mobilenetv2",
+      "stage": "matrix_bs1_res64_eval",
+      "passed": 422,
+      "checks": 422,
+      "ok": true,
+      "bn_running_stat(cpu)": {
+        "failed": 0,
+        "max_abs": 0.0,
+        "max_abs_tensor": "buffer.features.0.1.running_mean",
+        "rel_l2": 0.0,
+        "rel_l2_tensor": "buffer.features.0.1.running_mean"
+      },
+      "grad(cpu)": {
+        "failed": 0,
+        "max_abs": 1.1920928955078125e-07,
+        "max_abs_tensor": "grad.classifier.weight",
+        "rel_l2": 8.276986712255545e-07,
+        "rel_l2_tensor": "grad.features.2.conv.3.bias"
+      },
+      "logits(cpu)": {
+        "failed": 0,
+        "max_abs": 7.450580596923828e-08,
+        "max_abs_tensor": "logits",
+        "rel_l2": 2.4670085786316034e-07,
+        "rel_l2_tensor": "logits"
+      },
+      "loss(cpu)": {
+        "failed": 0,
+        "max_abs": 0.0,
+        "max_abs_tensor": "loss",
+        "rel_l2": 0.0,
+        "rel_l2_tensor": "loss"
+      },
+      "param_step(cpu)": {
+        "failed": 0,
+        "max_abs": 2.9802322387695312e-08,
+        "max_abs_tensor": "param.features.12.conv.2.weight",
+        "rel_l2": 5.875810614942586e-07,
+        "rel_l2_tensor": "param.features.3.conv.3.bias"
+      }
+    },
+    {
+      "model": "mobilenetv2",
+      "stage": "matrix_bs8_res32_train",
+      "passed": 200,
+      "checks": 422,
+      "ok": false,
+      "bn_running_stat(cpu)": {
+        "failed": 0,
+        "max_abs": 3.5762786865234375e-06,
+        "max_abs_tensor": "buffer.features.16.conv.3.running_var",
+        "rel_l2": 1.6438344494422574,
+        "rel_l2_tensor": "buffer.features.9.conv.0.1.running_mean"
+      },
+      "grad(cpu)": {
+        "failed": 154,
+        "max_abs": 0.04618314653635025,
+        "max_abs_tensor": "grad.features.2.conv.1.0.weight",
+        "rel_l2": 2.130267903976901,
+        "rel_l2_tensor": "grad.features.1.conv.2.bias"
+      },
+      "logits(cpu)": {
+        "failed": 0,
+        "max_abs": 3.330409526824951e-06,
+        "max_abs_tensor": "logits",
+        "rel_l2": 1.065397216749487e-05,
+        "rel_l2_tensor": "logits"
+      },
+      "loss(cpu)": {
+        "failed": 0,
+        "max_abs": 9.5367431640625e-07,
+        "max_abs_tensor": "loss",
+        "rel_l2": 4.1830686531483606e-07,
+        "rel_l2_tensor": "loss"
+      },
+      "param_step(cpu)": {
+        "failed": 68,
+        "max_abs": 0.004618315026164055,
+        "max_abs_tensor": "param.features.2.conv.1.0.weight",
+        "rel_l2": 2.1302251615363264,
+        "rel_l2_tensor": "param.features.1.conv.2.bias"
+      }
+    },
+    {
+      "model": "mobilenetv2",
+      "stage": "matrix_bs8_res32_eval",
+      "passed": 422,
+      "checks": 422,
+      "ok": true,
+      "bn_running_stat(cpu)": {
+        "failed": 0,
+        "max_abs": 0.0,
+        "max_abs_tensor": "buffer.features.0.1.running_mean",
+        "rel_l2": 0.0,
+        "rel_l2_tensor": "buffer.features.0.1.running_mean"
+      },
+      "grad(cpu)": {
+        "failed": 0,
+        "max_abs": 5.960464477539063e-08,
+        "max_abs_tensor": "grad.classifier.weight",
+        "rel_l2": 1.603577193989257e-06,
+        "rel_l2_tensor": "grad.features.1.conv.0.0.weight"
+      },
+      "logits(cpu)": {
+        "failed": 0,
+        "max_abs": 9.685754776000977e-08,
+        "max_abs_tensor": "logits",
+        "rel_l2": 2.5812926406521987e-07,
+        "rel_l2_tensor": "logits"
+      },
+      "loss(cpu)": {
+        "failed": 0,
+        "max_abs": 0.0,
+        "max_abs_tensor": "loss",
+        "rel_l2": 0.0,
+        "rel_l2_tensor": "loss"
+      },
+      "param_step(cpu)": {
+        "failed": 0,
+        "max_abs": 5.960464477539063e-08,
+        "max_abs_tensor": "param.features.18.1.weight",
+        "rel_l2": 6.473653169209224e-07,
+        "rel_l2_tensor": "param.features.4.conv.3.bias"
+      }
+    },
+    {
+      "model": "mobilenetv2",
+      "stage": "matrix_bs8_res64_train",
+      "passed": 196,
+      "checks": 422,
+      "ok": false,
+      "bn_running_stat(cpu)": {
+        "failed": 0,
+        "max_abs": 1.5497207641601562e-06,
+        "max_abs_tensor": "buffer.features.16.conv.3.running_var",
+        "rel_l2": 1.6537252291156455,
+        "rel_l2_tensor": "buffer.features.14.conv.0.1.running_mean"
+      },
+      "grad(cpu)": {
+        "failed": 155,
+        "max_abs": 0.016927599906921387,
+        "max_abs_tensor": "grad.features.1.conv.0.0.weight",
+        "rel_l2": 1.7471879781756297,
+        "rel_l2_tensor": "grad.features.10.conv.3.bias"
+      },
+      "logits(cpu)": {
+        "failed": 0,
+        "max_abs": 2.4866312742233276e-06,
+        "max_abs_tensor": "logits",
+        "rel_l2": 6.039036000209528e-06,
+        "rel_l2_tensor": "logits"
+      },
+      "loss(cpu)": {
+        "failed": 0,
+        "max_abs": 0.0,
+        "max_abs_tensor": "loss",
+        "rel_l2": 0.0,
+        "rel_l2_tensor": "loss"
+      },
+      "param_step(cpu)": {
+        "failed": 71,
+        "max_abs": 0.0016927570104599,
+        "max_abs_tensor": "param.features.1.conv.0.0.weight",
+        "rel_l2": 1.7456764780281597,
+        "rel_l2_tensor": "param.features.10.conv.3.bias"
+      }
+    },
+    {
+      "model": "mobilenetv2",
+      "stage": "matrix_bs8_res64_eval",
+      "passed": 402,
+      "checks": 422,
+      "ok": false,
+      "bn_running_stat(cpu)": {
+        "failed": 0,
+        "max_abs": 0.0,
+        "max_abs_tensor": "buffer.features.0.1.running_mean",
+        "rel_l2": 0.0,
+        "rel_l2_tensor": "buffer.features.0.1.running_mean"
+      },
+      "grad(cpu)": {
+        "failed": 20,
+        "max_abs": 4.470348358154297e-08,
+        "max_abs_tensor": "grad.classifier.weight",
+        "rel_l2": 0.0004474242351850577,
+        "rel_l2_tensor": "grad.features.3.conv.0.1.bias"
+      },
+      "logits(cpu)": {
+        "failed": 0,
+        "max_abs": 7.450580596923828e-08,
+        "max_abs_tensor": "logits",
+        "rel_l2": 2.69462231614846e-07,
+        "rel_l2_tensor": "logits"
+      },
+      "loss(cpu)": {
+        "failed": 0,
+        "max_abs": 2.384185791015625e-07,
+        "max_abs_tensor": "loss",
+        "rel_l2": 1.0043641631613473e-07,
+        "rel_l2_tensor": "loss"
+      },
+      "param_step(cpu)": {
+        "failed": 0,
+        "max_abs": 5.960464477539063e-08,
+        "max_abs_tensor": "param.features.16.conv.3.weight",
+        "rel_l2": 5.246540632425069e-05,
+        "rel_l2_tensor": "param.features.2.conv.3.bias"
+      }
+    },
+    {
+      "model": "mobilenetv2",
+      "stage": "matrix_bs128_res32_train",
+      "passed": 209,
+      "checks": 422,
+      "ok": false,
+      "bn_running_stat(cpu)": {
+        "failed": 0,
+        "max_abs": 9.5367431640625e-07,
+        "max_abs_tensor": "buffer.features.16.conv.3.running_var",
+        "rel_l2": 1.640707114305458,
+        "rel_l2_tensor": "buffer.features.2.conv.0.1.running_mean"
+      },
+      "grad(cpu)": {
+        "failed": 155,
+        "max_abs": 0.010443374514579773,
+        "max_abs_tensor": "grad.features.2.conv.1.0.weight",
+        "rel_l2": 2.269788673933232,
+        "rel_l2_tensor": "grad.features.4.conv.3.bias"
+      },
+      "logits(cpu)": {
+        "failed": 0,
+        "max_abs": 4.4852495193481445e-06,
+        "max_abs_tensor": "logits",
+        "rel_l2": 1.0155931532827814e-05,
+        "rel_l2_tensor": "logits"
+      },
+      "loss(cpu)": {
+        "failed": 0,
+        "max_abs": 2.384185791015625e-07,
+        "max_abs_tensor": "loss",
+        "rel_l2": 1.030181113050497e-07,
+        "rel_l2_tensor": "loss"
+      },
+      "param_step(cpu)": {
+        "failed": 58,
+        "max_abs": 0.0010443367063999176,
+        "max_abs_tensor": "param.features.2.conv.1.0.weight",
+        "rel_l2": 2.269538854310494,
+        "rel_l2_tensor": "param.features.4.conv.3.bias"
+      }
+    },
+    {
+      "model": "mobilenetv2",
+      "stage": "matrix_bs128_res32_eval",
+      "passed": 380,
+      "checks": 422,
+      "ok": false,
+      "bn_running_stat(cpu)": {
+        "failed": 0,
+        "max_abs": 0.0,
+        "max_abs_tensor": "buffer.features.0.1.running_mean",
+        "rel_l2": 0.0,
+        "rel_l2_tensor": "buffer.features.0.1.running_mean"
+      },
+      "grad(cpu)": {
+        "failed": 42,
+        "max_abs": 3.725290298461914e-08,
+        "max_abs_tensor": "grad.classifier.weight",
+        "rel_l2": 0.0006934264496046719,
+        "rel_l2_tensor": "grad.features.8.conv.1.0.weight"
+      },
+      "logits(cpu)": {
+        "failed": 0,
+        "max_abs": 1.043081283569336e-07,
+        "max_abs_tensor": "logits",
+        "rel_l2": 2.6722334003660477e-07,
+        "rel_l2_tensor": "logits"
+      },
+      "loss(cpu)": {
+        "failed": 0,
+        "max_abs": 2.384185791015625e-07,
+        "max_abs_tensor": "loss",
+        "rel_l2": 1.0363325765337466e-07,
+        "rel_l2_tensor": "loss"
+      },
+      "param_step(cpu)": {
+        "failed": 0,
+        "max_abs": 2.9802322387695312e-08,
+        "max_abs_tensor": "param.features.12.conv.2.weight",
+        "rel_l2": 2.9791907856136154e-05,
+        "rel_l2_tensor": "param.features.6.conv.3.bias"
+      }
+    },
+    {
+      "model": "mobilenetv2",
+      "stage": "matrix_bs128_res64_train",
+      "passed": 222,
+      "checks": 422,
+      "ok": false,
+      "bn_running_stat(cpu)": {
+        "failed": 0,
+        "max_abs": 4.76837158203125e-07,
+        "max_abs_tensor": "buffer.features.15.conv.3.running_var",
+        "rel_l2": 1.7182755447235498,
+        "rel_l2_tensor": "buffer.features.2.conv.0.1.running_mean"
+      },
+      "grad(cpu)": {
+        "failed": 155,
+        "max_abs": 0.004072461510077119,
+        "max_abs_tensor": "grad.features.2.conv.1.0.weight",
+        "rel_l2": 2.3663747280820018,
+        "rel_l2_tensor": "grad.features.13.conv.3.bias"
+      },
+      "logits(cpu)": {
+        "failed": 0,
+        "max_abs": 2.8312206268310547e-06,
+        "max_abs_tensor": "logits",
+        "rel_l2": 6.378542309090405e-06,
+        "rel_l2_tensor": "logits"
+      },
+      "loss(cpu)": {
+        "failed": 0,
+        "max_abs": 2.384185791015625e-07,
+        "max_abs_tensor": "loss",
+        "rel_l2": 1.0309710933227482e-07,
+        "rel_l2_tensor": "loss"
+      },
+      "param_step(cpu)": {
+        "failed": 45,
+        "max_abs": 0.000407245010137558,
+        "max_abs_tensor": "param.features.2.conv.1.0.weight",
+        "rel_l2": 2.3602889989896685,
+        "rel_l2_tensor": "param.features.13.conv.3.bias"
+      }
+    },
+    {
+      "model": "mobilenetv2",
+      "stage": "matrix_bs128_res64_eval",
+      "passed": 401,
+      "checks": 422,
+      "ok": false,
+      "bn_running_stat(cpu)": {
+        "failed": 0,
+        "max_abs": 0.0,
+        "max_abs_tensor": "buffer.features.0.1.running_mean",
+        "rel_l2": 0.0,
+        "rel_l2_tensor": "buffer.features.0.1.running_mean"
+      },
+      "grad(cpu)": {
+        "failed": 21,
+        "max_abs": 1.0058283805847168e-07,
+        "max_abs_tensor": "grad.classifier.bias",
+        "rel_l2": 0.00040063931255834926,
+        "rel_l2_tensor": "grad.features.0.0.weight"
+      },
+      "logits(cpu)": {
+        "failed": 0,
+        "max_abs": 1.1175870895385742e-07,
+        "max_abs_tensor": "logits",
+        "rel_l2": 2.563112904029108e-07,
+        "rel_l2_tensor": "logits"
+      },
+      "loss(cpu)": {
+        "failed": 0,
+        "max_abs": 0.0,
+        "max_abs_tensor": "loss",
+        "rel_l2": 0.0,
+        "rel_l2_tensor": "loss"
+      },
+      "param_step(cpu)": {
+        "failed": 0,
+        "max_abs": 5.960464477539063e-08,
+        "max_abs_tensor": "param.features.3.conv.2.weight",
+        "rel_l2": 2.653598312621462e-05,
+        "rel_l2_tensor": "param.features.3.conv.3.bias"
+      }
+    }
+  ]
+}

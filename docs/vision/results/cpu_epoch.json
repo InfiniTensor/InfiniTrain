@@ -1,0 +1,289 @@
+{
+  "environment": "Windows 11, i5-12400, MinGW GCC 15.1, native 128-bit build, OMP_NUM_THREADS=4, MKL_NUM_THREADS=4, OPENBLAS_NUM_THREADS=1",
+  "command": "build-native/cifar10.exe --mode=train --device=cpu --model=resnet18 --batch_size=128 --data_dir=data/cifar10 --seed=2026 --augment=true --lr=0.1 --momentum=0.9 --weight_decay=0.0005 --epochs=1 --save_dir=build-tools/evidence/cpu_epoch01/ckpt --save_every=0 --log_every=10",
+  "exe_sha256": "29e69dcb9beb77ad4a129ac8c79f4d7f26473d8fa38e08bffd0ec18117d27705",
+  "log_sha256": "a99caedd2a00dd69d056932ffddb5d68ee91ec06dcd686482acf147d1128c510",
+  "dataset_sha256": {
+    "data_batch_1.bin": "014e562d6e23c72197cc727519169a60359f5eccd8945ad5a09d710285ff4e48",
+    "data_batch_2.bin": "bbe8596564c0f86427f876058170b84dac6670ddf06d79402899d93ceea26f67",
+    "data_batch_3.bin": "a591ca11fa1708a91ee40f54b3da4784ccd871ecf2137de63f51ada8b3fa57ed",
+    "data_batch_4.bin": "755304fc0b379caeae8c14f0dac912fbc7d6cd469eb67a1029a08a39453a9add",
+    "data_batch_5.bin": "cee916563c9f80d84e3cc88e17fdc0941787f1244f00a67874d45b261883ada5",
+    "test_batch.bin": "8e2eb146ae340b09e24670f29cabc6326dba54da8789dab6768acf480273f65b"
+  },
+  "train_examples": 50000,
+  "test_examples": 10000,
+  "final_batch": 80,
+  "wall_seconds_including_evaluation_and_checkpoint": 1433.6666964,
+  "training": {
+    "lr": 0.1,
+    "train_loss": 1.882512,
+    "test_loss": 1.621594,
+    "test_accuracy": 0.4176,
+    "throughput": 37.3,
+    "epoch_time_s": 1340.32
+  },
+  "trainer_state": {
+    "n_layer": 0,
+    "n_head": 0,
+    "n_kv_head": 0,
+    "n_embd": 0,
+    "original_vocab_size": 0,
+    "padded_vocab_size": 0,
+    "global_step": 391,
+    "consumed_train_samples": 50000,
+    "epoch": 1,
+    "step_in_epoch": 0,
+    "base_seed": 2026,
+    "ddp_size": 1,
+    "tp_size": 1,
+    "sp_size": 1,
+    "cp_size": 1,
+    "pp_size": 1,
+    "vpp_size": 1
+  },
+  "checkpoint_sha256": {
+    "lr_scheduler.ckpt": "32c975109698dfd205ab93b9d41f592ab39e62bfa0b673c3902e6016d9156547",
+    "metadata.json": "cfad14d4492a61760d390cddc7151cc37c2440c0efbd946d38dc038e22e03ea4",
+    "rng_state_rank_000000.ckpt": "ae1186320b43615008112872594b8b8d7193091cc9611e2bd714a185098807e1",
+    "trainer_state.json": "532434d94a21f7461d8843a97e5a9cd1fa0c7e1d7d14c6b29600f1b4f57ec0d4",
+    "rank_000000/model.ckpt": "19f25d8f7db2bae1763b1117223f22a13d1645c3e300a2f62300b2c3867f69b1",
+    "rank_000000/optimizer.ckpt": "7134bb46e85a4dd2ae9224de5aee97a69ad48049270763e9fbaedbf391e9c979"
+  },
+  "step_log": [
+    {
+      "step": 10,
+      "lr": 0.1,
+      "train_loss": 2.979679,
+      "throughput": 36.5
+    },
+    {
+      "step": 20,
+      "lr": 0.1,
+      "train_loss": 3.07416,
+      "throughput": 36.9
+    },
+    {
+      "step": 30,
+      "lr": 0.1,
+      "train_loss": 2.452021,
+      "throughput": 37.2
+    },
+    {
+      "step": 40,
+      "lr": 0.1,
+      "train_loss": 2.058562,
+      "throughput": 37.2
+    },
+    {
+      "step": 50,
+      "lr": 0.1,
+      "train_loss": 2.140495,
+      "throughput": 37.2
+    },
+    {
+      "step": 60,
+      "lr": 0.1,
+      "train_loss": 2.068588,
+      "throughput": 37.3
+    },
+    {
+      "step": 70,
+      "lr": 0.1,
+      "train_loss": 2.002241,
+      "throughput": 37.3
+    },
+    {
+      "step": 80,
+      "lr": 0.1,
+      "train_loss": 1.942042,
+      "throughput": 37.3
+    },
+    {
+      "step": 90,
+      "lr": 0.1,
+      "train_loss": 1.999232,
+      "throughput": 37.3
+    },
+    {
+      "step": 100,
+      "lr": 0.1,
+      "train_loss": 1.916087,
+      "throughput": 37.3
+    },
+    {
+      "step": 110,
+      "lr": 0.1,
+      "train_loss": 2.068208,
+      "throughput": 37.3
+    },
+    {
+      "step": 120,
+      "lr": 0.1,
+      "train_loss": 1.779671,
+      "throughput": 37.3
+    },
+    {
+      "step": 130,
+      "lr": 0.1,
+      "train_loss": 1.967031,
+      "throughput": 37.3
+    },
+    {
+      "step": 140,
+      "lr": 0.1,
+      "train_loss": 1.891436,
+      "throughput": 37.4
+    },
+    {
+      "step": 150,
+      "lr": 0.1,
+      "train_loss": 1.837879,
+      "throughput": 37.4
+    },
+    {
+      "step": 160,
+      "lr": 0.1,
+      "train_loss": 1.762754,
+      "throughput": 37.4
+    },
+    {
+      "step": 170,
+      "lr": 0.1,
+      "train_loss": 1.764712,
+      "throughput": 37.3
+    },
+    {
+      "step": 180,
+      "lr": 0.1,
+      "train_loss": 1.915082,
+      "throughput": 37.3
+    },
+    {
+      "step": 190,
+      "lr": 0.1,
+      "train_loss": 1.796125,
+      "throughput": 37.3
+    },
+    {
+      "step": 200,
+      "lr": 0.1,
+      "train_loss": 1.800734,
+      "throughput": 37.3
+    },
+    {
+      "step": 210,
+      "lr": 0.1,
+      "train_loss": 1.711317,
+      "throughput": 37.3
+    },
+    {
+      "step": 220,
+      "lr": 0.1,
+      "train_loss": 1.699964,
+      "throughput": 37.3
+    },
+    {
+      "step": 230,
+      "lr": 0.1,
+      "train_loss": 1.62782,
+      "throughput": 37.3
+    },
+    {
+      "step": 240,
+      "lr": 0.1,
+      "train_loss": 1.606379,
+      "throughput": 37.3
+    },
+    {
+      "step": 250,
+      "lr": 0.1,
+      "train_loss": 1.531724,
+      "throughput": 37.3
+    },
+    {
+      "step": 260,
+      "lr": 0.1,
+      "train_loss": 1.595499,
+      "throughput": 37.3
+    },
+    {
+      "step": 270,
+      "lr": 0.1,
+      "train_loss": 1.715896,
+      "throughput": 37.3
+    },
+    {
+      "step": 280,
+      "lr": 0.1,
+      "train_loss": 1.701476,
+      "throughput": 37.3
+    },
+    {
+      "step": 290,
+      "lr": 0.1,
+      "train_loss": 1.617071,
+      "throughput": 37.3
+    },
+    {
+      "step": 300,
+      "lr": 0.1,
+      "train_loss": 1.61347,
+      "throughput": 37.3
+    },
+    {
+      "step": 310,
+      "lr": 0.1,
+      "train_loss": 1.624659,
+      "throughput": 37.3
+    },
+    {
+      "step": 320,
+      "lr": 0.1,
+      "train_loss": 1.712663,
+      "throughput": 37.3
+    },
+    {
+      "step": 330,
+      "lr": 0.1,
+      "train_loss": 1.761408,
+      "throughput": 37.3
+    },
+    {
+      "step": 340,
+      "lr": 0.1,
+      "train_loss": 1.610178,
+      "throughput": 37.3
+    },
+    {
+      "step": 350,
+      "lr": 0.1,
+      "train_loss": 1.776557,
+      "throughput": 37.3
+    },
+    {
+      "step": 360,
+      "lr": 0.1,
+      "train_loss": 1.668947,
+      "throughput": 37.3
+    },
+    {
+      "step": 370,
+      "lr": 0.1,
+      "train_loss": 1.443801,
+      "throughput": 37.3
+    },
+    {
+      "step": 380,
+      "lr": 0.1,
+      "train_loss": 1.458783,
+      "throughput": 37.3
+    },
+    {
+      "step": 390,
+      "lr": 0.1,
+      "train_loss": 1.58984,
+      "throughput": 37.3
+    }
+  ]
+}

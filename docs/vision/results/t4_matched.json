@@ -1,0 +1,254 @@
+{
+  "source_sha256_lf": {
+    "scripts/vision_match_cudnn.sh": "0257a9aba95ce33b669f3d8f56e1dd44cfd1316eb51b3ecee194ce6cec6c02b9",
+    "infini_train/src/kernels/cuda/batchnorm.cu": "cff5271d54099ecdaaccef8098fdd662bd65987aa1a81f559c7fff0193900fcf",
+    "infini_train/src/kernels/cuda/conv.cu": "a3d1b781dbbbef3b9a5834e5a29f3e02559559913720f9ab1f87ebafa46576b3"
+  },
+  "matrix": {
+    "lib64": {
+      "total_passed": 7228,
+      "resnet18": {
+        "all_passed_scenarios": 7,
+        "step1_passed": 166,
+        "steps10_passed": 10
+      },
+      "mobilenetv2": {
+        "all_passed_scenarios": 5,
+        "step1_passed": 405,
+        "steps10_passed": 9
+      }
+    },
+    "lib256": {
+      "total_passed": 7308,
+      "resnet18": {
+        "all_passed_scenarios": 8,
+        "step1_passed": 166,
+        "steps10_passed": 10
+      },
+      "mobilenetv2": {
+        "all_passed_scenarios": 5,
+        "step1_passed": 405,
+        "steps10_passed": 9
+      }
+    },
+    "eval256": {
+      "total_passed": 7440,
+      "resnet18": {
+        "all_passed_scenarios": 11,
+        "step1_passed": 166,
+        "steps10_passed": 10
+      },
+      "mobilenetv2": {
+        "all_passed_scenarios": 6,
+        "step1_passed": 405,
+        "steps10_passed": 9
+      }
+    },
+    "eval1024": {
+      "total_passed": 7541,
+      "resnet18": {
+        "all_passed_scenarios": 13,
+        "step1_passed": 166,
+        "steps10_passed": 10
+      },
+      "mobilenetv2": {
+        "all_passed_scenarios": 6,
+        "step1_passed": 405,
+        "steps10_passed": 9
+      }
+    }
+  },
+  "provenance": {
+    "torch_version": "2.14.1+cu130",
+    "cuda_version": "13.0",
+    "cudnn_version": 92400,
+    "gpu_name": "Tesla T4",
+    "gpu_count": 1,
+    "cpu_platform": "x86_64",
+    "os": "Linux 6.6.159+",
+    "cpu_num_threads": 1,
+    "allow_tf32": false,
+    "warmup_steps": 5,
+    "measure_steps": 20,
+    "statistics_method": "per-step CUDA Event / perf_counter timing -> mean, p50, p95",
+    "seed": 2026
+  },
+  "benchmarks_bn1_ws256": [
+    {
+      "model": "resnet18",
+      "device": "cuda",
+      "hw_name": "Tesla T4",
+      "batch_size": 32,
+      "mean_ms_per_step": 27.4499,
+      "p50_ms_per_step": 27.3859,
+      "p95_ms_per_step": 27.6909,
+      "est_epoch_sec": 42.9,
+      "images_per_sec": 1165.76,
+      "target_60pct_cudnn_img_s": 699.46,
+      "target_25pct_custom_img_s": 291.44,
+      "peak_cuda_mem_mb": 2618.36,
+      "native": {
+        "step_latency_ms": 30.619,
+        "throughput": 1045.1,
+        "peak_gpu_mem_mb": 416.0
+      },
+      "ratio": 0.8964967060115289
+    },
+    {
+      "model": "resnet18",
+      "device": "cuda",
+      "hw_name": "Tesla T4",
+      "batch_size": 64,
+      "mean_ms_per_step": 47.5953,
+      "p50_ms_per_step": 47.6702,
+      "p95_ms_per_step": 48.0456,
+      "est_epoch_sec": 37.22,
+      "images_per_sec": 1344.67,
+      "target_60pct_cudnn_img_s": 806.8,
+      "target_25pct_custom_img_s": 336.17,
+      "peak_cuda_mem_mb": 2966.12,
+      "native": {
+        "step_latency_ms": 54.496,
+        "throughput": 1174.4,
+        "peak_gpu_mem_mb": 736.0
+      },
+      "ratio": 0.8733741364052147
+    },
+    {
+      "model": "resnet18",
+      "device": "cuda",
+      "hw_name": "Tesla T4",
+      "batch_size": 128,
+      "mean_ms_per_step": 92.8029,
+      "p50_ms_per_step": 92.6801,
+      "p95_ms_per_step": 93.6424,
+      "est_epoch_sec": 36.29,
+      "images_per_sec": 1379.27,
+      "target_60pct_cudnn_img_s": 827.56,
+      "target_25pct_custom_img_s": 344.82,
+      "peak_cuda_mem_mb": 3658.12,
+      "native": {
+        "step_latency_ms": 105.749,
+        "throughput": 1210.4,
+        "peak_gpu_mem_mb": 1184.0
+      },
+      "ratio": 0.8775656687958123
+    },
+    {
+      "model": "resnet18",
+      "device": "cuda",
+      "hw_name": "Tesla T4",
+      "batch_size": 256,
+      "mean_ms_per_step": 185.7605,
+      "p50_ms_per_step": 185.7863,
+      "p95_ms_per_step": 186.6364,
+      "est_epoch_sec": 36.41,
+      "images_per_sec": 1378.12,
+      "target_60pct_cudnn_img_s": 826.87,
+      "target_25pct_custom_img_s": 344.53,
+      "peak_cuda_mem_mb": 5045.87,
+      "native": {
+        "step_latency_ms": 227.917,
+        "throughput": 1123.2,
+        "peak_gpu_mem_mb": 1536.0
+      },
+      "ratio": 0.8150233651641368
+    },
+    {
+      "model": "mobilenetv2",
+      "device": "cuda",
+      "hw_name": "Tesla T4",
+      "batch_size": 32,
+      "mean_ms_per_step": 27.1347,
+      "p50_ms_per_step": 26.993,
+      "p95_ms_per_step": 27.7088,
+      "est_epoch_sec": 42.41,
+      "images_per_sec": 1179.3,
+      "target_60pct_cudnn_img_s": 707.58,
+      "target_25pct_custom_img_s": 294.83,
+      "peak_cuda_mem_mb": 1603.32,
+      "native": {
+        "step_latency_ms": 28.18,
+        "throughput": 1135.6,
+        "peak_gpu_mem_mb": 672.0
+      },
+      "ratio": 0.9629441193928602
+    },
+    {
+      "model": "mobilenetv2",
+      "device": "cuda",
+      "hw_name": "Tesla T4",
+      "batch_size": 64,
+      "mean_ms_per_step": 51.8649,
+      "p50_ms_per_step": 52.0645,
+      "p95_ms_per_step": 52.2799,
+      "est_epoch_sec": 40.56,
+      "images_per_sec": 1233.98,
+      "target_60pct_cudnn_img_s": 740.39,
+      "target_25pct_custom_img_s": 308.49,
+      "peak_cuda_mem_mb": 2270.2,
+      "native": {
+        "step_latency_ms": 53.018,
+        "throughput": 1207.1,
+        "peak_gpu_mem_mb": 1344.0
+      },
+      "ratio": 0.9782168268529473
+    },
+    {
+      "model": "mobilenetv2",
+      "device": "cuda",
+      "hw_name": "Tesla T4",
+      "batch_size": 128,
+      "mean_ms_per_step": 103.7315,
+      "p50_ms_per_step": 103.6376,
+      "p95_ms_per_step": 104.6749,
+      "est_epoch_sec": 40.56,
+      "images_per_sec": 1233.95,
+      "target_60pct_cudnn_img_s": 740.37,
+      "target_25pct_custom_img_s": 308.49,
+      "peak_cuda_mem_mb": 3609.2,
+      "native": {
+        "step_latency_ms": 104.12,
+        "throughput": 1229.3,
+        "peak_gpu_mem_mb": 2624.0
+      },
+      "ratio": 0.9962316139227683
+    },
+    {
+      "model": "mobilenetv2",
+      "device": "cuda",
+      "hw_name": "Tesla T4",
+      "batch_size": 256,
+      "mean_ms_per_step": 207.3234,
+      "p50_ms_per_step": 207.104,
+      "p95_ms_per_step": 209.2345,
+      "est_epoch_sec": 40.64,
+      "images_per_sec": 1234.79,
+      "target_60pct_cudnn_img_s": 740.87,
+      "target_25pct_custom_img_s": 308.7,
+      "peak_cuda_mem_mb": 6303.71,
+      "native": {
+        "step_latency_ms": 202.651,
+        "throughput": 1263.3,
+        "peak_gpu_mem_mb": 4736.0
+      },
+      "ratio": 1.0230889462985608
+    }
+  ],
+  "final_regression_bn2_ws256": {
+    "checkpoints": {
+      "resnet18": 168,
+      "mobilenetv2": 424
+    },
+    "ops": {
+      "cudnn": 60,
+      "custom": 60,
+      "im2col": 60
+    },
+    "gtest_per_bn_mode": [
+      13,
+      13,
+      13
+    ]
+  }
+}

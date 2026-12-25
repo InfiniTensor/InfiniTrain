@@ -1,0 +1,334 @@
+{
+  "resnet18": {
+    "elements": 4456448,
+    "disagreements": 0,
+    "layers": {
+      "relu": {
+        "elements": 524288,
+        "disagreements": 0,
+        "max_abs": 0.0,
+        "max_abs_at_disagreement": 0.0
+      },
+      "layer1.0.relu1": {
+        "elements": 524288,
+        "disagreements": 0,
+        "max_abs": 0.0,
+        "max_abs_at_disagreement": 0.0
+      },
+      "layer1.0.relu2": {
+        "elements": 524288,
+        "disagreements": 0,
+        "max_abs": 0.0,
+        "max_abs_at_disagreement": 0.0
+      },
+      "layer1.1.relu1": {
+        "elements": 524288,
+        "disagreements": 0,
+        "max_abs": 0.0,
+        "max_abs_at_disagreement": 0.0
+      },
+      "layer1.1.relu2": {
+        "elements": 524288,
+        "disagreements": 0,
+        "max_abs": 0.0,
+        "max_abs_at_disagreement": 0.0
+      },
+      "layer2.0.relu1": {
+        "elements": 262144,
+        "disagreements": 0,
+        "max_abs": 0.0,
+        "max_abs_at_disagreement": 0.0
+      },
+      "layer2.0.relu2": {
+        "elements": 262144,
+        "disagreements": 0,
+        "max_abs": 0.0,
+        "max_abs_at_disagreement": 0.0
+      },
+      "layer2.1.relu1": {
+        "elements": 262144,
+        "disagreements": 0,
+        "max_abs": 0.0,
+        "max_abs_at_disagreement": 0.0
+      },
+      "layer2.1.relu2": {
+        "elements": 262144,
+        "disagreements": 0,
+        "max_abs": 0.0,
+        "max_abs_at_disagreement": 0.0
+      },
+      "layer3.0.relu1": {
+        "elements": 131072,
+        "disagreements": 0,
+        "max_abs": 0.0,
+        "max_abs_at_disagreement": 0.0
+      },
+      "layer3.0.relu2": {
+        "elements": 131072,
+        "disagreements": 0,
+        "max_abs": 0.0,
+        "max_abs_at_disagreement": 0.0
+      },
+      "layer3.1.relu1": {
+        "elements": 131072,
+        "disagreements": 0,
+        "max_abs": 0.0,
+        "max_abs_at_disagreement": 0.0
+      },
+      "layer3.1.relu2": {
+        "elements": 131072,
+        "disagreements": 0,
+        "max_abs": 0.0,
+        "max_abs_at_disagreement": 0.0
+      },
+      "layer4.0.relu1": {
+        "elements": 65536,
+        "disagreements": 0,
+        "max_abs": 0.0,
+        "max_abs_at_disagreement": 0.0
+      },
+      "layer4.0.relu2": {
+        "elements": 65536,
+        "disagreements": 0,
+        "max_abs": 0.0,
+        "max_abs_at_disagreement": 0.0
+      },
+      "layer4.1.relu1": {
+        "elements": 65536,
+        "disagreements": 0,
+        "max_abs": 0.0,
+        "max_abs_at_disagreement": 0.0
+      },
+      "layer4.1.relu2": {
+        "elements": 65536,
+        "disagreements": 0,
+        "max_abs": 0.0,
+        "max_abs_at_disagreement": 0.0
+      }
+    },
+    "diagnostic_only": {
+      "original_global_l2": 7.633713668064733e-06,
+      "substituted_gate_global_l2": 7.633713668064733e-06
+    }
+  },
+  "mobilenetv2": {
+    "elements": 12017664,
+    "disagreements": 0,
+    "layers": {
+      "features.0.2": {
+        "elements": 262144,
+        "disagreements": 0,
+        "max_abs": 0.0,
+        "max_abs_at_disagreement": 0.0
+      },
+      "features.1.conv.0.2": {
+        "elements": 262144,
+        "disagreements": 0,
+        "max_abs": 0.0,
+        "max_abs_at_disagreement": 0.0
+      },
+      "features.2.conv.0.2": {
+        "elements": 786432,
+        "disagreements": 0,
+        "max_abs": 0.0,
+        "max_abs_at_disagreement": 0.0
+      },
+      "features.2.conv.1.2": {
+        "elements": 786432,
+        "disagreements": 0,
+        "max_abs": 0.0,
+        "max_abs_at_disagreement": 0.0
+      },
+      "features.3.conv.0.2": {
+        "elements": 1179648,
+        "disagreements": 0,
+        "max_abs": 0.0,
+        "max_abs_at_disagreement": 0.0
+      },
+      "features.3.conv.1.2": {
+        "elements": 1179648,
+        "disagreements": 0,
+        "max_abs": 0.0,
+        "max_abs_at_disagreement": 0.0
+      },
+      "features.4.conv.0.2": {
+        "elements": 1179648,
+        "disagreements": 0,
+        "max_abs": 0.0,
+        "max_abs_at_disagreement": 0.0
+      },
+      "features.4.conv.1.2": {
+        "elements": 294912,
+        "disagreements": 0,
+        "max_abs": 0.0,
+        "max_abs_at_disagreement": 0.0
+      },
+      "features.5.conv.0.2": {
+        "elements": 393216,
+        "disagreements": 0,
+        "max_abs": 0.0,
+        "max_abs_at_disagreement": 0.0
+      },
+      "features.5.conv.1.2": {
+        "elements": 393216,
+        "disagreements": 0,
+        "max_abs": 0.0,
+        "max_abs_at_disagreement": 0.0
+      },
+      "features.6.conv.0.2": {
+        "elements": 393216,
+        "disagreements": 0,
+        "max_abs": 0.0,
+        "max_abs_at_disagreement": 0.0
+      },
+      "features.6.conv.1.2": {
+        "elements": 393216,
+        "disagreements": 0,
+        "max_abs": 0.0,
+        "max_abs_at_disagreement": 0.0
+      },
+      "features.7.conv.0.2": {
+        "elements": 393216,
+        "disagreements": 0,
+        "max_abs": 0.0,
+        "max_abs_at_disagreement": 0.0
+      },
+      "features.7.conv.1.2": {
+        "elements": 98304,
+        "disagreements": 0,
+        "max_abs": 0.0,
+        "max_abs_at_disagreement": 0.0
+      },
+      "features.8.conv.0.2": {
+        "elements": 196608,
+        "disagreements": 0,
+        "max_abs": 0.0,
+        "max_abs_at_disagreement": 0.0
+      },
+      "features.8.conv.1.2": {
+        "elements": 196608,
+        "disagreements": 0,
+        "max_abs": 0.0,
+        "max_abs_at_disagreement": 0.0
+      },
+      "features.9.conv.0.2": {
+        "elements": 196608,
+        "disagreements": 0,
+        "max_abs": 0.0,
+        "max_abs_at_disagreement": 0.0
+      },
+      "features.9.conv.1.2": {
+        "elements": 196608,
+        "disagreements": 0,
+        "max_abs": 0.0,
+        "max_abs_at_disagreement": 0.0
+      },
+      "features.10.conv.0.2": {
+        "elements": 196608,
+        "disagreements": 0,
+        "max_abs": 0.0,
+        "max_abs_at_disagreement": 0.0
+      },
+      "features.10.conv.1.2": {
+        "elements": 196608,
+        "disagreements": 0,
+        "max_abs": 0.0,
+        "max_abs_at_disagreement": 0.0
+      },
+      "features.11.conv.0.2": {
+        "elements": 196608,
+        "disagreements": 0,
+        "max_abs": 0.0,
+        "max_abs_at_disagreement": 0.0
+      },
+      "features.11.conv.1.2": {
+        "elements": 196608,
+        "disagreements": 0,
+        "max_abs": 0.0,
+        "max_abs_at_disagreement": 0.0
+      },
+      "features.12.conv.0.2": {
+        "elements": 294912,
+        "disagreements": 0,
+        "max_abs": 0.0,
+        "max_abs_at_disagreement": 0.0
+      },
+      "features.12.conv.1.2": {
+        "elements": 294912,
+        "disagreements": 0,
+        "max_abs": 0.0,
+        "max_abs_at_disagreement": 0.0
+      },
+      "features.13.conv.0.2": {
+        "elements": 294912,
+        "disagreements": 0,
+        "max_abs": 0.0,
+        "max_abs_at_disagreement": 0.0
+      },
+      "features.13.conv.1.2": {
+        "elements": 294912,
+        "disagreements": 0,
+        "max_abs": 0.0,
+        "max_abs_at_disagreement": 0.0
+      },
+      "features.14.conv.0.2": {
+        "elements": 294912,
+        "disagreements": 0,
+        "max_abs": 0.0,
+        "max_abs_at_disagreement": 0.0
+      },
+      "features.14.conv.1.2": {
+        "elements": 73728,
+        "disagreements": 0,
+        "max_abs": 0.0,
+        "max_abs_at_disagreement": 0.0
+      },
+      "features.15.conv.0.2": {
+        "elements": 122880,
+        "disagreements": 0,
+        "max_abs": 0.0,
+        "max_abs_at_disagreement": 0.0
+      },
+      "features.15.conv.1.2": {
+        "elements": 122880,
+        "disagreements": 0,
+        "max_abs": 0.0,
+        "max_abs_at_disagreement": 0.0
+      },
+      "features.16.conv.0.2": {
+        "elements": 122880,
+        "disagreements": 0,
+        "max_abs": 0.0,
+        "max_abs_at_disagreement": 0.0
+      },
+      "features.16.conv.1.2": {
+        "elements": 122880,
+        "disagreements": 0,
+        "max_abs": 0.0,
+        "max_abs_at_disagreement": 0.0
+      },
+      "features.17.conv.0.2": {
+        "elements": 122880,
+        "disagreements": 0,
+        "max_abs": 0.0,
+        "max_abs_at_disagreement": 0.0
+      },
+      "features.17.conv.1.2": {
+        "elements": 122880,
+        "disagreements": 0,
+        "max_abs": 0.0,
+        "max_abs_at_disagreement": 0.0
+      },
+      "features.18.2": {
+        "elements": 163840,
+        "disagreements": 0,
+        "max_abs": 0.0,
+        "max_abs_at_disagreement": 0.0
+      }
+    },
+    "diagnostic_only": {
+      "original_global_l2": 2.8204483068857714e-06,
+      "substituted_gate_global_l2": 2.8204483068857714e-06
+    }
+  }
+}

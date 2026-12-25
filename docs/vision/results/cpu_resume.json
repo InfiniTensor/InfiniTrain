@@ -1,0 +1,385 @@
+{
+  "seed": 2026,
+  "batch_size": 4,
+  "epochs": 2,
+  "subset": "First 3 records per CIFAR-10 file",
+  "comparisons": [
+    {
+      "device": "cpu",
+      "model": "resnet18",
+      "schedule": "epoch",
+      "final_sha256": {
+        "lr_scheduler.ckpt": "67b4cf0a0439ee46c5be69e70ca6e4864ebacc797f07d57091ddff8bb176702a",
+        "metadata.json": "cfad14d4492a61760d390cddc7151cc37c2440c0efbd946d38dc038e22e03ea4",
+        "rank_000000/model.ckpt": "9a9a3e50092bc356d8d28d932225088bfffd80211350f051497528f6f1f33219",
+        "rank_000000/optimizer.ckpt": "a1c690c680cc25ff49f3b70fd94411da2b73b749e5ed3a5cc5b8341749bd3a4a",
+        "rng_state_rank_000000.ckpt": "e27c17646f6dcbe0ac33f515173c3391c447305afd45e55eead38c6dd08747fc",
+        "trainer_state.json": "31c23cc454b69db39cd3efab3f7ec9d7728a29a3256860d569baefa299a6a88e"
+      },
+      "mismatched_files": {
+        "2": [],
+        "4": []
+      },
+      "logged_reference": {
+        "STEP": [
+          {
+            "step": 1,
+            "lr": 0.1,
+            "train_loss": 2.119464
+          },
+          {
+            "step": 2,
+            "lr": 0.1,
+            "train_loss": 9.421523
+          },
+          {
+            "step": 3,
+            "lr": 0.1,
+            "train_loss": 23.974112
+          },
+          {
+            "step": 4,
+            "lr": 0.1,
+            "train_loss": 20.312294
+          },
+          {
+            "step": 5,
+            "lr": 0.05,
+            "train_loss": 14.483395
+          },
+          {
+            "step": 6,
+            "lr": 0.05,
+            "train_loss": 6.432678
+          },
+          {
+            "step": 7,
+            "lr": 0.05,
+            "train_loss": 10.838279
+          },
+          {
+            "step": 8,
+            "lr": 0.05,
+            "train_loss": 43.538406
+          }
+        ],
+        "EPOCH": [
+          {
+            "step": 4,
+            "lr": 0.1,
+            "test_loss": 1662230.0,
+            "test_accuracy": 0.0
+          },
+          {
+            "step": 8,
+            "lr": 0.05,
+            "test_loss": 880406.6875,
+            "test_accuracy": 0.0
+          }
+        ]
+      },
+      "mismatched_traces": {
+        "2": [],
+        "4": [],
+        "8": []
+      }
+    },
+    {
+      "device": "cpu",
+      "model": "resnet18",
+      "schedule": "step",
+      "final_sha256": {
+        "lr_scheduler.ckpt": "87d978e3ffefce56de4be9fa64f4912a6fdf9de9d48e6fd0a0e38b4fae136f46",
+        "metadata.json": "cfad14d4492a61760d390cddc7151cc37c2440c0efbd946d38dc038e22e03ea4",
+        "rank_000000/model.ckpt": "3eaa9f9346e9fc72590345e140d6decf23f5b6796d9025fff6d2cdd890180da3",
+        "rank_000000/optimizer.ckpt": "a30d08d5b45b333d4677a12c7f229495e5b3b2ebc4a552ccbf5b88d679d7c3a2",
+        "rng_state_rank_000000.ckpt": "e27c17646f6dcbe0ac33f515173c3391c447305afd45e55eead38c6dd08747fc",
+        "trainer_state.json": "31c23cc454b69db39cd3efab3f7ec9d7728a29a3256860d569baefa299a6a88e"
+      },
+      "mismatched_files": {
+        "2": [],
+        "4": []
+      },
+      "logged_reference": {
+        "STEP": [
+          {
+            "step": 1,
+            "lr": 0.1,
+            "train_loss": 2.119464
+          },
+          {
+            "step": 2,
+            "lr": 0.09619398,
+            "train_loss": 9.421523
+          },
+          {
+            "step": 3,
+            "lr": 0.08535534,
+            "train_loss": 23.159479
+          },
+          {
+            "step": 4,
+            "lr": 0.06913418,
+            "train_loss": 19.357346
+          },
+          {
+            "step": 5,
+            "lr": 0.05,
+            "train_loss": 9.661578
+          },
+          {
+            "step": 6,
+            "lr": 0.03086583,
+            "train_loss": 7.443605
+          },
+          {
+            "step": 7,
+            "lr": 0.01464466,
+            "train_loss": 10.352629
+          },
+          {
+            "step": 8,
+            "lr": 0.003806024,
+            "train_loss": 27.460176
+          }
+        ],
+        "EPOCH": [
+          {
+            "step": 4,
+            "lr": 0.05,
+            "test_loss": 95584.914062,
+            "test_accuracy": 0.0
+          },
+          {
+            "step": 8,
+            "lr": 0.0,
+            "test_loss": 40375.0,
+            "test_accuracy": 0.0
+          }
+        ]
+      },
+      "mismatched_traces": {
+        "2": [],
+        "4": [],
+        "8": []
+      }
+    },
+    {
+      "device": "cpu",
+      "model": "mobilenetv2",
+      "schedule": "epoch",
+      "final_sha256": {
+        "lr_scheduler.ckpt": "67b4cf0a0439ee46c5be69e70ca6e4864ebacc797f07d57091ddff8bb176702a",
+        "metadata.json": "eff535ab2d53f3e6dcd9ad12a03f9b39f5a92e9c77ce905ae8b59d6f374cd5d9",
+        "rank_000000/model.ckpt": "d3086d93b409e82144d372ed5655928fa8d5cdee5ba107ccd216abdb2b0ff378",
+        "rank_000000/optimizer.ckpt": "e72c8d292be406b8642bebe4289c86181d5059ecfcfb63fd6911fe14c92400f8",
+        "rng_state_rank_000000.ckpt": "2cf0a7afe8323f5e6cf63b68184b4aceeb8301d329f674de7ecd011fc3cb4909",
+        "trainer_state.json": "31c23cc454b69db39cd3efab3f7ec9d7728a29a3256860d569baefa299a6a88e"
+      },
+      "mismatched_files": {
+        "2": [],
+        "4": []
+      },
+      "logged_reference": {
+        "STEP": [
+          {
+            "step": 1,
+            "lr": 0.1,
+            "train_loss": 2.225057
+          },
+          {
+            "step": 2,
+            "lr": 0.1,
+            "train_loss": 7.401121
+          },
+          {
+            "step": 3,
+            "lr": 0.1,
+            "train_loss": 15.591491
+          },
+          {
+            "step": 4,
+            "lr": 0.1,
+            "train_loss": 13.441157
+          },
+          {
+            "step": 5,
+            "lr": 0.05,
+            "train_loss": 11.08112
+          },
+          {
+            "step": 6,
+            "lr": 0.05,
+            "train_loss": 10.909904
+          },
+          {
+            "step": 7,
+            "lr": 0.05,
+            "train_loss": 19.135897
+          },
+          {
+            "step": 8,
+            "lr": 0.05,
+            "train_loss": 2.22491
+          }
+        ],
+        "EPOCH": [
+          {
+            "step": 4,
+            "lr": 0.1,
+            "test_loss": 3.902092,
+            "test_accuracy": 0.0
+          },
+          {
+            "step": 8,
+            "lr": 0.05,
+            "test_loss": 7.227064,
+            "test_accuracy": 0.0
+          }
+        ]
+      },
+      "mismatched_traces": {
+        "2": [],
+        "4": [],
+        "8": []
+      }
+    },
+    {
+      "device": "cpu",
+      "model": "mobilenetv2",
+      "schedule": "step",
+      "final_sha256": {
+        "lr_scheduler.ckpt": "87d978e3ffefce56de4be9fa64f4912a6fdf9de9d48e6fd0a0e38b4fae136f46",
+        "metadata.json": "eff535ab2d53f3e6dcd9ad12a03f9b39f5a92e9c77ce905ae8b59d6f374cd5d9",
+        "rank_000000/model.ckpt": "724a1d14f4e7f6076a4b07412484373a4fd81913b24de6b972b11305ab4b960b",
+        "rank_000000/optimizer.ckpt": "662e09df21611264cd3bcebeeca871ad7b16b314f24b760f75f2a54239835a41",
+        "rng_state_rank_000000.ckpt": "2cf0a7afe8323f5e6cf63b68184b4aceeb8301d329f674de7ecd011fc3cb4909",
+        "trainer_state.json": "31c23cc454b69db39cd3efab3f7ec9d7728a29a3256860d569baefa299a6a88e"
+      },
+      "mismatched_files": {
+        "2": [],
+        "4": []
+      },
+      "logged_reference": {
+        "STEP": [
+          {
+            "step": 1,
+            "lr": 0.1,
+            "train_loss": 2.225057
+          },
+          {
+            "step": 2,
+            "lr": 0.09619398,
+            "train_loss": 7.401121
+          },
+          {
+            "step": 3,
+            "lr": 0.08535534,
+            "train_loss": 15.051611
+          },
+          {
+            "step": 4,
+            "lr": 0.06913418,
+            "train_loss": 12.628995
+          },
+          {
+            "step": 5,
+            "lr": 0.05,
+            "train_loss": 6.577989
+          },
+          {
+            "step": 6,
+            "lr": 0.03086583,
+            "train_loss": 7.149483
+          },
+          {
+            "step": 7,
+            "lr": 0.01464466,
+            "train_loss": 14.113901
+          },
+          {
+            "step": 8,
+            "lr": 0.003806024,
+            "train_loss": 2.120613
+          }
+        ],
+        "EPOCH": [
+          {
+            "step": 4,
+            "lr": 0.05,
+            "test_loss": 2.884563,
+            "test_accuracy": 0.0
+          },
+          {
+            "step": 8,
+            "lr": 0.0,
+            "test_loss": 5.313859,
+            "test_accuracy": 0.0
+          }
+        ]
+      },
+      "mismatched_traces": {
+        "2": [],
+        "4": [],
+        "8": []
+      }
+    }
+  ],
+  "rejection_tests": [
+    "PASS: Empty CIFAR-10 batch file",
+    "PASS: Incomplete CIFAR-10 record",
+    "PASS: Invalid CIFAR-10 label",
+    "PASS: original --seed",
+    "PASS: Missing or invalid RNG state"
+  ],
+  "local_cpu_shards": [
+    "[DDP-SHARD] epoch=0 rank=1/2 shard_samples=25000 dataset_size=50000 first_10=[28293,15266,46310,5662,34734,39660,15999,40784,44275,4598] last_10=[47685,21478,1905,20559,34374,46054,9303,22709,9475,18924]",
+    "[DDP-SHARD] epoch=0 rank=0/2 shard_samples=25000 dataset_size=50000 first_10=[48730,26557,26583,30970,20423,26723,9686,25720,45707,2914] last_10=[25483,14649,21148,27288,17754,16222,29735,34946,29061,11786]",
+    "[DDP-SHARD-VERIFIED] epoch=0 ranks=2 total_assigned=50000 intersection_count=0 unique_union=50000 expected_usable=50000 disjoint=true"
+  ],
+  "mismatched_topology": {
+    "case": "copy of step_000008, change ddp_size from 1 to 2, one CPU process",
+    "old_exit": 0,
+    "old_log": "Loaded checkpoint from build-tools/evidence/badworld/step_000008 at epoch=2 step_in_epoch=0 global_step=8 lr=0.000000e+00",
+    "new_error": "Check failed: saved.ddp_size == ddp_world_size (2 vs. 1) Resume requires the original data parallel size",
+    "new_exit_windows_unsigned": 3221226505,
+    "retested": [
+      "resnet18",
+      "mobilenetv2"
+    ]
+  },
+  "local_cpu_shard_batches": [
+    {
+      "per_rank_batch": 64,
+      "full_per_rank": 390,
+      "last_per_rank": 40,
+      "coverage": {
+        "ranks": 2,
+        "per_rank": 25000,
+        "union": 50000,
+        "intersection": 0
+      },
+      "records": [
+        "[DDP-SHARD] epoch=0 rank=0/2 shard_samples=25000 dataset_size=50000 first_10=[48730,26557,26583,30970,20423,26723,9686,25720,45707,2914] last_10=[25483,14649,21148,27288,17754,16222,29735,34946,29061,11786]",
+        "[DDP-SHARD] epoch=0 rank=1/2 shard_samples=25000 dataset_size=50000 first_10=[6992,22205,34492,3231,21939,15804,16867,44634,49560,8606] last_10=[47685,21478,1905,20559,34374,46054,9303,22709,9475,18924]",
+        "[DDP-SHARD-VERIFIED] epoch=0 ranks=2 total_assigned=50000 intersection_count=0 unique_union=50000 expected_usable=50000 disjoint=true"
+      ]
+    },
+    {
+      "per_rank_batch": 128,
+      "full_per_rank": 195,
+      "last_per_rank": 40,
+      "coverage": {
+        "ranks": 2,
+        "per_rank": 25000,
+        "union": 50000,
+        "intersection": 0
+      },
+      "records": [
+        "[DDP-SHARD] epoch=0 rank=1/2 shard_samples=25000 dataset_size=50000 first_10=[28293,15266,46310,5662,34734,39660,15999,40784,44275,4598] last_10=[47685,21478,1905,20559,34374,46054,9303,22709,9475,18924]",
+        "[DDP-SHARD] epoch=0 rank=0/2 shard_samples=25000 dataset_size=50000 first_10=[48730,26557,26583,30970,20423,26723,9686,25720,45707,2914] last_10=[25483,14649,21148,27288,17754,16222,29735,34946,29061,11786]",
+        "[DDP-SHARD-VERIFIED] epoch=0 ranks=2 total_assigned=50000 intersection_count=0 unique_union=50000 expected_usable=50000 disjoint=true"
+      ]
+    }
+  ]
+}

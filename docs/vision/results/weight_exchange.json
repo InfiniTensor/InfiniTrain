@@ -1,0 +1,62 @@
+[
+  {
+    "model": "resnet18",
+    "step": 7820,
+    "samples": 10000,
+    "batch_size": 64,
+    "threads": 4,
+    "torch_version": "2.16.0+cpu",
+    "device": "cpu",
+    "source_sha256": "16ec5985f5a7d8567c8cc76e2db91a0abe88fc7e988ccde46599ff4e2e60d11a",
+    "test_sha256": "8e2eb146ae340b09e24670f29cabc6326dba54da8789dab6768acf480273f65b",
+    "converted_sha256": "9277b13d8f2d58db1dd1e45753db84dd53f9e84ef758366ced01e088df6aa109",
+    "fp32_tensors_exact": 102,
+    "reconstructed_bn_counters": 20,
+    "torch": {
+      "test_loss": 0.2373793886423111,
+      "test_accuracy": 0.9219
+    },
+    "native": {
+      "test_loss": 0.237379381,
+      "test_accuracy": 0.9219
+    },
+    "abs_diff": {
+      "test_loss": 7.642311089517406e-09,
+      "test_accuracy": 0.0
+    },
+    "original_native": {
+      "test_loss": 0.237379381,
+      "test_accuracy": 0.9219
+    }
+  },
+  {
+    "model": "mobilenetv2",
+    "step": 7820,
+    "samples": 10000,
+    "batch_size": 64,
+    "threads": 4,
+    "torch_version": "2.16.0+cpu",
+    "device": "cpu",
+    "source_sha256": "77f5ef823f40a766c3c6f029a3b988ad4615ead3f814fea98aab62753e68d24f",
+    "test_sha256": "8e2eb146ae340b09e24670f29cabc6326dba54da8789dab6768acf480273f65b",
+    "converted_sha256": "70456c880a04be9b14f5328fa07a7c0de88aceff017c132e36073a64fe08128c",
+    "fp32_tensors_exact": 262,
+    "reconstructed_bn_counters": 52,
+    "torch": {
+      "test_loss": 0.258303412771225,
+      "test_accuracy": 0.9158
+    },
+    "native": {
+      "test_loss": 0.25830341,
+      "test_accuracy": 0.9158
+    },
+    "abs_diff": {
+      "test_loss": 2.771224971720443e-09,
+      "test_accuracy": 0.0
+    },
+    "original_native": {
+      "test_loss": 0.25830341,
+      "test_accuracy": 0.9158
+    }
+  }
+]

@@ -1,0 +1,3586 @@
+{
+  "provenance": {
+    "python_version": "3.12.3",
+    "torch_version": "2.10.0a0+b4e4ee81d3.nv25.12",
+    "cuda_version": "13.1",
+    "cudnn_version": 91700,
+    "nccl_version": [
+      2,
+      28,
+      9
+    ],
+    "gpu_name": "NVIDIA GeForce RTX 5090",
+    "gpu_count": 2,
+    "total_vram_bytes_per_gpu": 33711521792,
+    "total_vram_bytes_aggregate": 67423043584,
+    "compute_capability": [
+      12,
+      0
+    ],
+    "interconnect_topology": "NODE (PCIe interconnect within NUMA node 1)",
+    "cpu_count_os": 384,
+    "cudnn_workspace_bytes_default_5090": 4213940224,
+    "cudnn_workspace_mib_default_5090": 4018.73,
+    "cudnn_workspace_mib_cap": 4096,
+    "allow_tf32": false,
+    "seed": 2026,
+    "results_archive_sha256": "0008c31d639fcab9df38b8c109658906a52617a5354359ad1d81c9d7ac3a907f",
+    "verified_sources_and_binaries_sha256": {
+      "infini_train/src/kernels/cpu/slice.cc": "617beaa546cc892ecd000535c51d725410929ea82e02b43f52ce114201bb45c6",
+      "infini_train/src/profiler.cc": "339adda2061db8bf8f356626c8e6d199a1f7b6a00ea843d7d61d2d51fda7b9af",
+      "example/cifar10/main.cc": "94b06b19ddc18d4a02f03b6db795bbb5ffcb5a0ffe5dfd7e250ab73d84db6358",
+      "tests/distributed/test_ddp_vision.cc": "bbaefc13b086d85bad19ee56d67f21e342533f26c6b34a4e5b455c3f99e85a96",
+      "scripts/pytorch_ref/check_train_resume.py": "276c6889ffb3851eea9c36c7ac5d298ee9b0ab05d8de46dcb3b09cbb650fcc2f",
+      "scripts/pytorch_ref/test_ddp.py": "1cdbce8ab14c531ebc4b2a7c3a949c3b6c287107a0b90e4bc363b7b9fb1e1b17",
+      "build/cifar10": "9b4bc6e1542a0d6eaf3adb1802a708912e7ec25c36e1813c5be39bf699d18cf6",
+      "build/infini_run": "4e553476990829abc25764a50beb00dcd944759ae13fe7bc9807fb0cf9ab12d0"
+    },
+    "build_flag": "-DPROFILE_MODE=ON",
+    "event_warmup_iters": 3,
+    "event_bench_iters": 10,
+    "nsys_warmup_iters": 5,
+    "nsys_bench_iters": 20,
+    "cuda_event_profile_count": 12,
+    "nsys_profile_count": 4
+  },
+  "cuda_event_multi_rank_profiles": [
+    {
+      "world_size": 2,
+      "model": "mobilenetv2",
+      "conv_backend": "auto",
+      "dtype": "bfloat16",
+      "per_rank_batch_size": 128,
+      "global_batch_size": 256,
+      "resolution": 32,
+      "source_file": "2gpu_mobilenetv2_auto_bfloat16_bs128.rank0",
+      "rank": 0,
+      "tag": "mobilenetv2_bs128_res32",
+      "peak_device_memory_mb": 1248.0,
+      "total_host_us": 325305,
+      "total_device_us": 261510,
+      "operator_count": 22,
+      "operators": [
+        {
+          "name": "Conv2dBackward",
+          "count": 520,
+          "host_total_us": 129508,
+          "host_pct": 39.81,
+          "device_total_us": 115910,
+          "device_pct": 44.32,
+          "avg_host_us": 249,
+          "avg_device_us": 222
+        },
+        {
+          "name": "Conv2dForward",
+          "count": 520,
+          "host_total_us": 71807,
+          "host_pct": 22.07,
+          "device_total_us": 55975,
+          "device_pct": 21.4,
+          "avg_host_us": 138,
+          "avg_device_us": 107
+        },
+        {
+          "name": "BatchNorm2dForward",
+          "count": 520,
+          "host_total_us": 32926,
+          "host_pct": 10.12,
+          "device_total_us": 28756,
+          "device_pct": 11.0,
+          "avg_host_us": 63,
+          "avg_device_us": 55
+        },
+        {
+          "name": "ReLU6Forward",
+          "count": 350,
+          "host_total_us": 21091,
+          "host_pct": 6.48,
+          "device_total_us": 18509,
+          "device_pct": 7.08,
+          "avg_host_us": 60,
+          "avg_device_us": 52
+        },
+        {
+          "name": "BatchNorm2dBackward",
+          "count": 520,
+          "host_total_us": 19125,
+          "host_pct": 5.88,
+          "device_total_us": 15219,
+          "device_pct": 5.82,
+          "avg_host_us": 36,
+          "avg_device_us": 29
+        },
+        {
+          "name": "ReLU6Backward",
+          "count": 350,
+          "host_total_us": 12823,
+          "host_pct": 3.94,
+          "device_total_us": 10223,
+          "device_pct": 3.91,
+          "avg_host_us": 36,
+          "avg_device_us": 29
+        },
+        {
+          "name": "Cast",
+          "count": 1100,
+          "host_total_us": 14953,
+          "host_pct": 4.6,
+          "device_total_us": 6791,
+          "device_pct": 2.6,
+          "avg_host_us": 13,
+          "avg_device_us": 6
+        },
+        {
+          "name": "SGDAccumulateGrad",
+          "count": 1580,
+          "host_total_us": 15010,
+          "host_pct": 4.61,
+          "device_total_us": 5056,
+          "device_pct": 1.93,
+          "avg_host_us": 9,
+          "avg_device_us": 3
+        },
+        {
+          "name": "AddForward",
+          "count": 100,
+          "host_total_us": 2666,
+          "host_pct": 0.82,
+          "device_total_us": 1990,
+          "device_pct": 0.76,
+          "avg_host_us": 26,
+          "avg_device_us": 19
+        },
+        {
+          "name": "AddBackward",
+          "count": 100,
+          "host_total_us": 1610,
+          "host_pct": 0.49,
+          "device_total_us": 893,
+          "device_pct": 0.34,
+          "avg_host_us": 16,
+          "avg_device_us": 8
+        },
+        {
+          "name": "AccumulateGrad",
+          "count": 120,
+          "host_total_us": 1533,
+          "host_pct": 0.47,
+          "device_total_us": 684,
+          "device_pct": 0.26,
+          "avg_host_us": 12,
+          "avg_device_us": 5
+        },
+        {
+          "name": "LinearForward",
+          "count": 10,
+          "host_total_us": 489,
+          "host_pct": 0.15,
+          "device_total_us": 423,
+          "device_pct": 0.16,
+          "avg_host_us": 48,
+          "avg_device_us": 42
+        },
+        {
+          "name": "CrossEntropyForward",
+          "count": 10,
+          "host_total_us": 372,
+          "host_pct": 0.11,
+          "device_total_us": 303,
+          "device_pct": 0.12,
+          "avg_host_us": 37,
+          "avg_device_us": 30
+        },
+        {
+          "name": "LinearBackwardInput",
+          "count": 10,
+          "host_total_us": 276,
+          "host_pct": 0.08,
+          "device_total_us": 206,
+          "device_pct": 0.08,
+          "avg_host_us": 27,
+          "avg_device_us": 20
+        },
+        {
+          "name": "AdaptiveAvgPool2dBackward",
+          "count": 10,
+          "host_total_us": 206,
+          "host_pct": 0.06,
+          "device_total_us": 140,
+          "device_pct": 0.05,
+          "avg_host_us": 20,
+          "avg_device_us": 14
+        },
+        {
+          "name": "LinearBackwardWeight",
+          "count": 10,
+          "host_total_us": 199,
+          "host_pct": 0.06,
+          "device_total_us": 131,
+          "device_pct": 0.05,
+          "avg_host_us": 19,
+          "avg_device_us": 13
+        },
+        {
+          "name": "AdaptiveAvgPool2dForward",
+          "count": 10,
+          "host_total_us": 160,
+          "host_pct": 0.05,
+          "device_total_us": 98,
+          "device_pct": 0.04,
+          "avg_host_us": 16,
+          "avg_device_us": 9
+        },
+        {
+          "name": "CrossEntropyBackward",
+          "count": 10,
+          "host_total_us": 149,
+          "host_pct": 0.05,
+          "device_total_us": 85,
+          "device_pct": 0.03,
+          "avg_host_us": 14,
+          "avg_device_us": 8
+        },
+        {
+          "name": "LinearBackwardBias",
+          "count": 10,
+          "host_total_us": 134,
+          "host_pct": 0.04,
+          "device_total_us": 69,
+          "device_pct": 0.03,
+          "avg_host_us": 13,
+          "avg_device_us": 6
+        },
+        {
+          "name": "Fill",
+          "count": 10,
+          "host_total_us": 121,
+          "host_pct": 0.04,
+          "device_total_us": 49,
+          "device_pct": 0.02,
+          "avg_host_us": 12,
+          "avg_device_us": 4
+        },
+        {
+          "name": "NoOpBackward",
+          "count": 10,
+          "host_total_us": 72,
+          "host_pct": 0.02,
+          "device_total_us": 0,
+          "device_pct": 0.0,
+          "avg_host_us": 7,
+          "avg_device_us": 0
+        },
+        {
+          "name": "NoOpForward",
+          "count": 10,
+          "host_total_us": 75,
+          "host_pct": 0.02,
+          "device_total_us": 0,
+          "device_pct": 0.0,
+          "avg_host_us": 7,
+          "avg_device_us": 0
+        }
+      ]
+    },
+    {
+      "world_size": 2,
+      "model": "mobilenetv2",
+      "conv_backend": "auto",
+      "dtype": "bfloat16",
+      "per_rank_batch_size": 128,
+      "global_batch_size": 256,
+      "resolution": 32,
+      "source_file": "2gpu_mobilenetv2_auto_bfloat16_bs128.rank1",
+      "rank": 1,
+      "tag": "mobilenetv2_bs128_res32",
+      "peak_device_memory_mb": 1248.0,
+      "total_host_us": 303612,
+      "total_device_us": 246915,
+      "operator_count": 22,
+      "operators": [
+        {
+          "name": "Conv2dBackward",
+          "count": 520,
+          "host_total_us": 109688,
+          "host_pct": 36.13,
+          "device_total_us": 101846,
+          "device_pct": 41.25,
+          "avg_host_us": 210,
+          "avg_device_us": 195
+        },
+        {
+          "name": "Conv2dForward",
+          "count": 520,
+          "host_total_us": 71327,
+          "host_pct": 23.49,
+          "device_total_us": 56338,
+          "device_pct": 22.82,
+          "avg_host_us": 137,
+          "avg_device_us": 108
+        },
+        {
+          "name": "BatchNorm2dForward",
+          "count": 520,
+          "host_total_us": 31229,
+          "host_pct": 10.29,
+          "device_total_us": 27112,
+          "device_pct": 10.98,
+          "avg_host_us": 60,
+          "avg_device_us": 52
+        },
+        {
+          "name": "ReLU6Forward",
+          "count": 350,
+          "host_total_us": 23449,
+          "host_pct": 7.72,
+          "device_total_us": 20874,
+          "device_pct": 8.45,
+          "avg_host_us": 66,
+          "avg_device_us": 59
+        },
+        {
+          "name": "BatchNorm2dBackward",
+          "count": 520,
+          "host_total_us": 18037,
+          "host_pct": 5.94,
+          "device_total_us": 14156,
+          "device_pct": 5.73,
+          "avg_host_us": 34,
+          "avg_device_us": 27
+        },
+        {
+          "name": "ReLU6Backward",
+          "count": 350,
+          "host_total_us": 13340,
+          "host_pct": 4.39,
+          "device_total_us": 10807,
+          "device_pct": 4.38,
+          "avg_host_us": 38,
+          "avg_device_us": 30
+        },
+        {
+          "name": "Cast",
+          "count": 1100,
+          "host_total_us": 14727,
+          "host_pct": 4.85,
+          "device_total_us": 6951,
+          "device_pct": 2.82,
+          "avg_host_us": 13,
+          "avg_device_us": 6
+        },
+        {
+          "name": "SGDAccumulateGrad",
+          "count": 1580,
+          "host_total_us": 14970,
+          "host_pct": 4.93,
+          "device_total_us": 4909,
+          "device_pct": 1.99,
+          "avg_host_us": 9,
+          "avg_device_us": 3
+        },
+        {
+          "name": "AddForward",
+          "count": 100,
+          "host_total_us": 1538,
+          "host_pct": 0.51,
+          "device_total_us": 882,
+          "device_pct": 0.36,
+          "avg_host_us": 15,
+          "avg_device_us": 8
+        },
+        {
+          "name": "AddBackward",
+          "count": 100,
+          "host_total_us": 1557,
+          "host_pct": 0.51,
+          "device_total_us": 869,
+          "device_pct": 0.35,
+          "avg_host_us": 15,
+          "avg_device_us": 8
+        },
+        {
+          "name": "AccumulateGrad",
+          "count": 120,
+          "host_total_us": 1540,
+          "host_pct": 0.51,
+          "device_total_us": 704,
+          "device_pct": 0.29,
+          "avg_host_us": 12,
+          "avg_device_us": 5
+        },
+        {
+          "name": "LinearForward",
+          "count": 10,
+          "host_total_us": 478,
+          "host_pct": 0.16,
+          "device_total_us": 409,
+          "device_pct": 0.17,
+          "avg_host_us": 47,
+          "avg_device_us": 40
+        },
+        {
+          "name": "CrossEntropyForward",
+          "count": 10,
+          "host_total_us": 343,
+          "host_pct": 0.11,
+          "device_total_us": 275,
+          "device_pct": 0.11,
+          "avg_host_us": 34,
+          "avg_device_us": 27
+        },
+        {
+          "name": "LinearBackwardInput",
+          "count": 10,
+          "host_total_us": 283,
+          "host_pct": 0.09,
+          "device_total_us": 213,
+          "device_pct": 0.09,
+          "avg_host_us": 28,
+          "avg_device_us": 21
+        },
+        {
+          "name": "AdaptiveAvgPool2dBackward",
+          "count": 10,
+          "host_total_us": 199,
+          "host_pct": 0.07,
+          "device_total_us": 134,
+          "device_pct": 0.05,
+          "avg_host_us": 19,
+          "avg_device_us": 13
+        },
+        {
+          "name": "LinearBackwardWeight",
+          "count": 10,
+          "host_total_us": 202,
+          "host_pct": 0.07,
+          "device_total_us": 133,
+          "device_pct": 0.05,
+          "avg_host_us": 20,
+          "avg_device_us": 13
+        },
+        {
+          "name": "AdaptiveAvgPool2dForward",
+          "count": 10,
+          "host_total_us": 162,
+          "host_pct": 0.05,
+          "device_total_us": 96,
+          "device_pct": 0.04,
+          "avg_host_us": 16,
+          "avg_device_us": 9
+        },
+        {
+          "name": "CrossEntropyBackward",
+          "count": 10,
+          "host_total_us": 145,
+          "host_pct": 0.05,
+          "device_total_us": 81,
+          "device_pct": 0.03,
+          "avg_host_us": 14,
+          "avg_device_us": 8
+        },
+        {
+          "name": "LinearBackwardBias",
+          "count": 10,
+          "host_total_us": 138,
+          "host_pct": 0.05,
+          "device_total_us": 76,
+          "device_pct": 0.03,
+          "avg_host_us": 13,
+          "avg_device_us": 7
+        },
+        {
+          "name": "Fill",
+          "count": 10,
+          "host_total_us": 120,
+          "host_pct": 0.04,
+          "device_total_us": 50,
+          "device_pct": 0.02,
+          "avg_host_us": 12,
+          "avg_device_us": 5
+        },
+        {
+          "name": "NoOpBackward",
+          "count": 10,
+          "host_total_us": 70,
+          "host_pct": 0.02,
+          "device_total_us": 0,
+          "device_pct": 0.0,
+          "avg_host_us": 7,
+          "avg_device_us": 0
+        },
+        {
+          "name": "NoOpForward",
+          "count": 10,
+          "host_total_us": 70,
+          "host_pct": 0.02,
+          "device_total_us": 0,
+          "device_pct": 0.0,
+          "avg_host_us": 7,
+          "avg_device_us": 0
+        }
+      ]
+    },
+    {
+      "world_size": 2,
+      "model": "mobilenetv2",
+      "conv_backend": "auto",
+      "dtype": "float16",
+      "per_rank_batch_size": 128,
+      "global_batch_size": 256,
+      "resolution": 32,
+      "source_file": "2gpu_mobilenetv2_auto_float16_bs128.rank0",
+      "rank": 0,
+      "tag": "mobilenetv2_bs128_res32",
+      "peak_device_memory_mb": 2464.0,
+      "total_host_us": 329491,
+      "total_device_us": 254845,
+      "operator_count": 22,
+      "operators": [
+        {
+          "name": "Conv2dBackward",
+          "count": 520,
+          "host_total_us": 102044,
+          "host_pct": 30.97,
+          "device_total_us": 96820,
+          "device_pct": 37.99,
+          "avg_host_us": 196,
+          "avg_device_us": 186
+        },
+        {
+          "name": "Conv2dForward",
+          "count": 520,
+          "host_total_us": 86148,
+          "host_pct": 26.15,
+          "device_total_us": 62022,
+          "device_pct": 24.34,
+          "avg_host_us": 165,
+          "avg_device_us": 119
+        },
+        {
+          "name": "BatchNorm2dForward",
+          "count": 520,
+          "host_total_us": 37756,
+          "host_pct": 11.46,
+          "device_total_us": 33528,
+          "device_pct": 13.16,
+          "avg_host_us": 72,
+          "avg_device_us": 64
+        },
+        {
+          "name": "ReLU6Forward",
+          "count": 350,
+          "host_total_us": 19089,
+          "host_pct": 5.79,
+          "device_total_us": 16483,
+          "device_pct": 6.47,
+          "avg_host_us": 54,
+          "avg_device_us": 47
+        },
+        {
+          "name": "BatchNorm2dBackward",
+          "count": 520,
+          "host_total_us": 18648,
+          "host_pct": 5.66,
+          "device_total_us": 14706,
+          "device_pct": 5.77,
+          "avg_host_us": 35,
+          "avg_device_us": 28
+        },
+        {
+          "name": "ReLU6Backward",
+          "count": 350,
+          "host_total_us": 10583,
+          "host_pct": 3.21,
+          "device_total_us": 7983,
+          "device_pct": 3.13,
+          "avg_host_us": 30,
+          "avg_device_us": 22
+        },
+        {
+          "name": "MulScalarForward",
+          "count": 1580,
+          "host_total_us": 19015,
+          "host_pct": 5.77,
+          "device_total_us": 7891,
+          "device_pct": 3.1,
+          "avg_host_us": 12,
+          "avg_device_us": 4
+        },
+        {
+          "name": "Cast",
+          "count": 1100,
+          "host_total_us": 14512,
+          "host_pct": 4.4,
+          "device_total_us": 6504,
+          "device_pct": 2.55,
+          "avg_host_us": 13,
+          "avg_device_us": 5
+        },
+        {
+          "name": "SGDAccumulateGrad",
+          "count": 1580,
+          "host_total_us": 14863,
+          "host_pct": 4.51,
+          "device_total_us": 4989,
+          "device_pct": 1.96,
+          "avg_host_us": 9,
+          "avg_device_us": 3
+        },
+        {
+          "name": "AddForward",
+          "count": 100,
+          "host_total_us": 1571,
+          "host_pct": 0.48,
+          "device_total_us": 901,
+          "device_pct": 0.35,
+          "avg_host_us": 15,
+          "avg_device_us": 9
+        },
+        {
+          "name": "AddBackward",
+          "count": 100,
+          "host_total_us": 1572,
+          "host_pct": 0.48,
+          "device_total_us": 867,
+          "device_pct": 0.34,
+          "avg_host_us": 15,
+          "avg_device_us": 8
+        },
+        {
+          "name": "AccumulateGrad",
+          "count": 120,
+          "host_total_us": 1545,
+          "host_pct": 0.47,
+          "device_total_us": 691,
+          "device_pct": 0.27,
+          "avg_host_us": 12,
+          "avg_device_us": 5
+        },
+        {
+          "name": "LinearForward",
+          "count": 10,
+          "host_total_us": 469,
+          "host_pct": 0.14,
+          "device_total_us": 401,
+          "device_pct": 0.16,
+          "avg_host_us": 46,
+          "avg_device_us": 40
+        },
+        {
+          "name": "CrossEntropyForward",
+          "count": 10,
+          "host_total_us": 376,
+          "host_pct": 0.11,
+          "device_total_us": 308,
+          "device_pct": 0.12,
+          "avg_host_us": 37,
+          "avg_device_us": 30
+        },
+        {
+          "name": "LinearBackwardInput",
+          "count": 10,
+          "host_total_us": 288,
+          "host_pct": 0.09,
+          "device_total_us": 217,
+          "device_pct": 0.09,
+          "avg_host_us": 28,
+          "avg_device_us": 21
+        },
+        {
+          "name": "AdaptiveAvgPool2dBackward",
+          "count": 10,
+          "host_total_us": 210,
+          "host_pct": 0.06,
+          "device_total_us": 143,
+          "device_pct": 0.06,
+          "avg_host_us": 21,
+          "avg_device_us": 14
+        },
+        {
+          "name": "LinearBackwardWeight",
+          "count": 10,
+          "host_total_us": 205,
+          "host_pct": 0.06,
+          "device_total_us": 137,
+          "device_pct": 0.05,
+          "avg_host_us": 20,
+          "avg_device_us": 13
+        },
+        {
+          "name": "AdaptiveAvgPool2dForward",
+          "count": 10,
+          "host_total_us": 159,
+          "host_pct": 0.05,
+          "device_total_us": 93,
+          "device_pct": 0.04,
+          "avg_host_us": 15,
+          "avg_device_us": 9
+        },
+        {
+          "name": "CrossEntropyBackward",
+          "count": 10,
+          "host_total_us": 157,
+          "host_pct": 0.05,
+          "device_total_us": 88,
+          "device_pct": 0.03,
+          "avg_host_us": 15,
+          "avg_device_us": 8
+        },
+        {
+          "name": "LinearBackwardBias",
+          "count": 10,
+          "host_total_us": 138,
+          "host_pct": 0.04,
+          "device_total_us": 71,
+          "device_pct": 0.03,
+          "avg_host_us": 13,
+          "avg_device_us": 7
+        },
+        {
+          "name": "NoOpForward",
+          "count": 10,
+          "host_total_us": 73,
+          "host_pct": 0.02,
+          "device_total_us": 2,
+          "device_pct": 0.0,
+          "avg_host_us": 7,
+          "avg_device_us": 0
+        },
+        {
+          "name": "NoOpBackward",
+          "count": 10,
+          "host_total_us": 70,
+          "host_pct": 0.02,
+          "device_total_us": 0,
+          "device_pct": 0.0,
+          "avg_host_us": 7,
+          "avg_device_us": 0
+        }
+      ]
+    },
+    {
+      "world_size": 2,
+      "model": "mobilenetv2",
+      "conv_backend": "auto",
+      "dtype": "float16",
+      "per_rank_batch_size": 128,
+      "global_batch_size": 256,
+      "resolution": 32,
+      "source_file": "2gpu_mobilenetv2_auto_float16_bs128.rank1",
+      "rank": 1,
+      "tag": "mobilenetv2_bs128_res32",
+      "peak_device_memory_mb": 2464.0,
+      "total_host_us": 323246,
+      "total_device_us": 252877,
+      "operator_count": 22,
+      "operators": [
+        {
+          "name": "Conv2dBackward",
+          "count": 520,
+          "host_total_us": 101334,
+          "host_pct": 31.35,
+          "device_total_us": 96304,
+          "device_pct": 38.08,
+          "avg_host_us": 194,
+          "avg_device_us": 185
+        },
+        {
+          "name": "Conv2dForward",
+          "count": 520,
+          "host_total_us": 77755,
+          "host_pct": 24.05,
+          "device_total_us": 55606,
+          "device_pct": 21.99,
+          "avg_host_us": 149,
+          "avg_device_us": 106
+        },
+        {
+          "name": "BatchNorm2dForward",
+          "count": 520,
+          "host_total_us": 39850,
+          "host_pct": 12.33,
+          "device_total_us": 35779,
+          "device_pct": 14.15,
+          "avg_host_us": 76,
+          "avg_device_us": 68
+        },
+        {
+          "name": "ReLU6Forward",
+          "count": 350,
+          "host_total_us": 21828,
+          "host_pct": 6.75,
+          "device_total_us": 19301,
+          "device_pct": 7.63,
+          "avg_host_us": 62,
+          "avg_device_us": 55
+        },
+        {
+          "name": "BatchNorm2dBackward",
+          "count": 520,
+          "host_total_us": 18303,
+          "host_pct": 5.66,
+          "device_total_us": 14551,
+          "device_pct": 5.75,
+          "avg_host_us": 35,
+          "avg_device_us": 27
+        },
+        {
+          "name": "MulScalarForward",
+          "count": 1580,
+          "host_total_us": 18569,
+          "host_pct": 5.74,
+          "device_total_us": 8338,
+          "device_pct": 3.3,
+          "avg_host_us": 11,
+          "avg_device_us": 5
+        },
+        {
+          "name": "ReLU6Backward",
+          "count": 350,
+          "host_total_us": 10380,
+          "host_pct": 3.21,
+          "device_total_us": 8001,
+          "device_pct": 3.16,
+          "avg_host_us": 29,
+          "avg_device_us": 22
+        },
+        {
+          "name": "Cast",
+          "count": 1100,
+          "host_total_us": 14220,
+          "host_pct": 4.4,
+          "device_total_us": 6650,
+          "device_pct": 2.63,
+          "avg_host_us": 12,
+          "avg_device_us": 6
+        },
+        {
+          "name": "SGDAccumulateGrad",
+          "count": 1580,
+          "host_total_us": 14377,
+          "host_pct": 4.45,
+          "device_total_us": 4456,
+          "device_pct": 1.76,
+          "avg_host_us": 9,
+          "avg_device_us": 2
+        },
+        {
+          "name": "AddForward",
+          "count": 100,
+          "host_total_us": 1531,
+          "host_pct": 0.47,
+          "device_total_us": 910,
+          "device_pct": 0.36,
+          "avg_host_us": 15,
+          "avg_device_us": 9
+        },
+        {
+          "name": "AddBackward",
+          "count": 100,
+          "host_total_us": 1503,
+          "host_pct": 0.46,
+          "device_total_us": 835,
+          "device_pct": 0.33,
+          "avg_host_us": 15,
+          "avg_device_us": 8
+        },
+        {
+          "name": "AccumulateGrad",
+          "count": 120,
+          "host_total_us": 1495,
+          "host_pct": 0.46,
+          "device_total_us": 691,
+          "device_pct": 0.27,
+          "avg_host_us": 12,
+          "avg_device_us": 5
+        },
+        {
+          "name": "LinearForward",
+          "count": 10,
+          "host_total_us": 478,
+          "host_pct": 0.15,
+          "device_total_us": 414,
+          "device_pct": 0.16,
+          "avg_host_us": 47,
+          "avg_device_us": 41
+        },
+        {
+          "name": "CrossEntropyForward",
+          "count": 10,
+          "host_total_us": 366,
+          "host_pct": 0.11,
+          "device_total_us": 301,
+          "device_pct": 0.12,
+          "avg_host_us": 36,
+          "avg_device_us": 30
+        },
+        {
+          "name": "LinearBackwardInput",
+          "count": 10,
+          "host_total_us": 275,
+          "host_pct": 0.09,
+          "device_total_us": 211,
+          "device_pct": 0.08,
+          "avg_host_us": 27,
+          "avg_device_us": 21
+        },
+        {
+          "name": "AdaptiveAvgPool2dBackward",
+          "count": 10,
+          "host_total_us": 202,
+          "host_pct": 0.06,
+          "device_total_us": 140,
+          "device_pct": 0.06,
+          "avg_host_us": 20,
+          "avg_device_us": 14
+        },
+        {
+          "name": "LinearBackwardWeight",
+          "count": 10,
+          "host_total_us": 197,
+          "host_pct": 0.06,
+          "device_total_us": 129,
+          "device_pct": 0.05,
+          "avg_host_us": 19,
+          "avg_device_us": 12
+        },
+        {
+          "name": "AdaptiveAvgPool2dForward",
+          "count": 10,
+          "host_total_us": 155,
+          "host_pct": 0.05,
+          "device_total_us": 92,
+          "device_pct": 0.04,
+          "avg_host_us": 15,
+          "avg_device_us": 9
+        },
+        {
+          "name": "CrossEntropyBackward",
+          "count": 10,
+          "host_total_us": 155,
+          "host_pct": 0.05,
+          "device_total_us": 90,
+          "device_pct": 0.04,
+          "avg_host_us": 15,
+          "avg_device_us": 9
+        },
+        {
+          "name": "LinearBackwardBias",
+          "count": 10,
+          "host_total_us": 133,
+          "host_pct": 0.04,
+          "device_total_us": 72,
+          "device_pct": 0.03,
+          "avg_host_us": 13,
+          "avg_device_us": 7
+        },
+        {
+          "name": "NoOpForward",
+          "count": 10,
+          "host_total_us": 70,
+          "host_pct": 0.02,
+          "device_total_us": 5,
+          "device_pct": 0.0,
+          "avg_host_us": 7,
+          "avg_device_us": 0
+        },
+        {
+          "name": "NoOpBackward",
+          "count": 10,
+          "host_total_us": 70,
+          "host_pct": 0.02,
+          "device_total_us": 1,
+          "device_pct": 0.0,
+          "avg_host_us": 7,
+          "avg_device_us": 0
+        }
+      ]
+    },
+    {
+      "world_size": 2,
+      "model": "mobilenetv2",
+      "conv_backend": "cudnn",
+      "dtype": "float32",
+      "per_rank_batch_size": 128,
+      "global_batch_size": 256,
+      "resolution": 32,
+      "source_file": "2gpu_mobilenetv2_cudnn_float32_bs128.rank0",
+      "rank": 0,
+      "tag": "mobilenetv2_bs128_res32",
+      "peak_device_memory_mb": 3648.0,
+      "total_host_us": 414177,
+      "total_device_us": 359401,
+      "operator_count": 21,
+      "operators": [
+        {
+          "name": "Conv2dBackward",
+          "count": 520,
+          "host_total_us": 147320,
+          "host_pct": 35.57,
+          "device_total_us": 125116,
+          "device_pct": 34.81,
+          "avg_host_us": 283,
+          "avg_device_us": 240
+        },
+        {
+          "name": "Conv2dForward",
+          "count": 520,
+          "host_total_us": 70464,
+          "host_pct": 17.01,
+          "device_total_us": 65840,
+          "device_pct": 18.32,
+          "avg_host_us": 135,
+          "avg_device_us": 126
+        },
+        {
+          "name": "BatchNorm2dForward",
+          "count": 520,
+          "host_total_us": 55458,
+          "host_pct": 13.39,
+          "device_total_us": 50938,
+          "device_pct": 14.17,
+          "avg_host_us": 106,
+          "avg_device_us": 97
+        },
+        {
+          "name": "BatchNorm2dBackward",
+          "count": 520,
+          "host_total_us": 41115,
+          "host_pct": 9.93,
+          "device_total_us": 36721,
+          "device_pct": 10.22,
+          "avg_host_us": 79,
+          "avg_device_us": 70
+        },
+        {
+          "name": "ReLU6Forward",
+          "count": 350,
+          "host_total_us": 38031,
+          "host_pct": 9.18,
+          "device_total_us": 35215,
+          "device_pct": 9.8,
+          "avg_host_us": 108,
+          "avg_device_us": 100
+        },
+        {
+          "name": "ReLU6Backward",
+          "count": 350,
+          "host_total_us": 35052,
+          "host_pct": 8.46,
+          "device_total_us": 32028,
+          "device_pct": 8.91,
+          "avg_host_us": 100,
+          "avg_device_us": 91
+        },
+        {
+          "name": "SGDAccumulateGrad",
+          "count": 1580,
+          "host_total_us": 15102,
+          "host_pct": 3.65,
+          "device_total_us": 5141,
+          "device_pct": 1.43,
+          "avg_host_us": 9,
+          "avg_device_us": 3
+        },
+        {
+          "name": "AddBackward",
+          "count": 100,
+          "host_total_us": 3751,
+          "host_pct": 0.91,
+          "device_total_us": 2972,
+          "device_pct": 0.83,
+          "avg_host_us": 37,
+          "avg_device_us": 29
+        },
+        {
+          "name": "AdaptiveAvgPool2dBackward",
+          "count": 10,
+          "host_total_us": 1536,
+          "host_pct": 0.37,
+          "device_total_us": 1456,
+          "device_pct": 0.41,
+          "avg_host_us": 153,
+          "avg_device_us": 145
+        },
+        {
+          "name": "AddForward",
+          "count": 100,
+          "host_total_us": 1744,
+          "host_pct": 0.42,
+          "device_total_us": 1072,
+          "device_pct": 0.3,
+          "avg_host_us": 17,
+          "avg_device_us": 10
+        },
+        {
+          "name": "AccumulateGrad",
+          "count": 120,
+          "host_total_us": 2059,
+          "host_pct": 0.5,
+          "device_total_us": 1066,
+          "device_pct": 0.3,
+          "avg_host_us": 17,
+          "avg_device_us": 8
+        },
+        {
+          "name": "LinearForward",
+          "count": 10,
+          "host_total_us": 705,
+          "host_pct": 0.17,
+          "device_total_us": 633,
+          "device_pct": 0.18,
+          "avg_host_us": 70,
+          "avg_device_us": 63
+        },
+        {
+          "name": "CrossEntropyForward",
+          "count": 10,
+          "host_total_us": 427,
+          "host_pct": 0.1,
+          "device_total_us": 358,
+          "device_pct": 0.1,
+          "avg_host_us": 42,
+          "avg_device_us": 35
+        },
+        {
+          "name": "LinearBackwardWeight",
+          "count": 10,
+          "host_total_us": 348,
+          "host_pct": 0.08,
+          "device_total_us": 279,
+          "device_pct": 0.08,
+          "avg_host_us": 34,
+          "avg_device_us": 27
+        },
+        {
+          "name": "LinearBackwardInput",
+          "count": 10,
+          "host_total_us": 271,
+          "host_pct": 0.07,
+          "device_total_us": 198,
+          "device_pct": 0.06,
+          "avg_host_us": 27,
+          "avg_device_us": 19
+        },
+        {
+          "name": "AdaptiveAvgPool2dForward",
+          "count": 10,
+          "host_total_us": 203,
+          "host_pct": 0.05,
+          "device_total_us": 129,
+          "device_pct": 0.04,
+          "avg_host_us": 20,
+          "avg_device_us": 12
+        },
+        {
+          "name": "CrossEntropyBackward",
+          "count": 10,
+          "host_total_us": 158,
+          "host_pct": 0.04,
+          "device_total_us": 92,
+          "device_pct": 0.03,
+          "avg_host_us": 15,
+          "avg_device_us": 9
+        },
+        {
+          "name": "LinearBackwardBias",
+          "count": 10,
+          "host_total_us": 136,
+          "host_pct": 0.03,
+          "device_total_us": 70,
+          "device_pct": 0.02,
+          "avg_host_us": 13,
+          "avg_device_us": 7
+        },
+        {
+          "name": "Fill",
+          "count": 10,
+          "host_total_us": 128,
+          "host_pct": 0.03,
+          "device_total_us": 65,
+          "device_pct": 0.02,
+          "avg_host_us": 12,
+          "avg_device_us": 6
+        },
+        {
+          "name": "NoOpForward",
+          "count": 10,
+          "host_total_us": 92,
+          "host_pct": 0.02,
+          "device_total_us": 9,
+          "device_pct": 0.0,
+          "avg_host_us": 9,
+          "avg_device_us": 0
+        },
+        {
+          "name": "NoOpBackward",
+          "count": 10,
+          "host_total_us": 77,
+          "host_pct": 0.02,
+          "device_total_us": 3,
+          "device_pct": 0.0,
+          "avg_host_us": 7,
+          "avg_device_us": 0
+        }
+      ]
+    },
+    {
+      "world_size": 2,
+      "model": "mobilenetv2",
+      "conv_backend": "cudnn",
+      "dtype": "float32",
+      "per_rank_batch_size": 128,
+      "global_batch_size": 256,
+      "resolution": 32,
+      "source_file": "2gpu_mobilenetv2_cudnn_float32_bs128.rank1",
+      "rank": 1,
+      "tag": "mobilenetv2_bs128_res32",
+      "peak_device_memory_mb": 3648.0,
+      "total_host_us": 413518,
+      "total_device_us": 361398,
+      "operator_count": 21,
+      "operators": [
+        {
+          "name": "Conv2dBackward",
+          "count": 520,
+          "host_total_us": 145289,
+          "host_pct": 35.13,
+          "device_total_us": 125617,
+          "device_pct": 34.76,
+          "avg_host_us": 279,
+          "avg_device_us": 241
+        },
+        {
+          "name": "Conv2dForward",
+          "count": 520,
+          "host_total_us": 69627,
+          "host_pct": 16.84,
+          "device_total_us": 65081,
+          "device_pct": 18.01,
+          "avg_host_us": 133,
+          "avg_device_us": 125
+        },
+        {
+          "name": "BatchNorm2dForward",
+          "count": 520,
+          "host_total_us": 54369,
+          "host_pct": 13.15,
+          "device_total_us": 49854,
+          "device_pct": 13.79,
+          "avg_host_us": 104,
+          "avg_device_us": 95
+        },
+        {
+          "name": "BatchNorm2dBackward",
+          "count": 520,
+          "host_total_us": 43669,
+          "host_pct": 10.56,
+          "device_total_us": 39340,
+          "device_pct": 10.89,
+          "avg_host_us": 83,
+          "avg_device_us": 75
+        },
+        {
+          "name": "ReLU6Forward",
+          "count": 350,
+          "host_total_us": 37704,
+          "host_pct": 9.12,
+          "device_total_us": 34905,
+          "device_pct": 9.66,
+          "avg_host_us": 107,
+          "avg_device_us": 99
+        },
+        {
+          "name": "ReLU6Backward",
+          "count": 350,
+          "host_total_us": 36015,
+          "host_pct": 8.71,
+          "device_total_us": 33032,
+          "device_pct": 9.14,
+          "avg_host_us": 102,
+          "avg_device_us": 94
+        },
+        {
+          "name": "SGDAccumulateGrad",
+          "count": 1580,
+          "host_total_us": 14945,
+          "host_pct": 3.61,
+          "device_total_us": 4845,
+          "device_pct": 1.34,
+          "avg_host_us": 9,
+          "avg_device_us": 3
+        },
+        {
+          "name": "AddBackward",
+          "count": 100,
+          "host_total_us": 4093,
+          "host_pct": 0.99,
+          "device_total_us": 3329,
+          "device_pct": 0.92,
+          "avg_host_us": 40,
+          "avg_device_us": 33
+        },
+        {
+          "name": "AdaptiveAvgPool2dBackward",
+          "count": 10,
+          "host_total_us": 1519,
+          "host_pct": 0.37,
+          "device_total_us": 1435,
+          "device_pct": 0.4,
+          "avg_host_us": 151,
+          "avg_device_us": 143
+        },
+        {
+          "name": "AddForward",
+          "count": 100,
+          "host_total_us": 1701,
+          "host_pct": 0.41,
+          "device_total_us": 1050,
+          "device_pct": 0.29,
+          "avg_host_us": 17,
+          "avg_device_us": 10
+        },
+        {
+          "name": "AccumulateGrad",
+          "count": 120,
+          "host_total_us": 1974,
+          "host_pct": 0.48,
+          "device_total_us": 1010,
+          "device_pct": 0.28,
+          "avg_host_us": 16,
+          "avg_device_us": 8
+        },
+        {
+          "name": "LinearForward",
+          "count": 10,
+          "host_total_us": 753,
+          "host_pct": 0.18,
+          "device_total_us": 683,
+          "device_pct": 0.19,
+          "avg_host_us": 75,
+          "avg_device_us": 68
+        },
+        {
+          "name": "CrossEntropyForward",
+          "count": 10,
+          "host_total_us": 441,
+          "host_pct": 0.11,
+          "device_total_us": 369,
+          "device_pct": 0.1,
+          "avg_host_us": 44,
+          "avg_device_us": 36
+        },
+        {
+          "name": "LinearBackwardWeight",
+          "count": 10,
+          "host_total_us": 339,
+          "host_pct": 0.08,
+          "device_total_us": 273,
+          "device_pct": 0.08,
+          "avg_host_us": 33,
+          "avg_device_us": 27
+        },
+        {
+          "name": "LinearBackwardInput",
+          "count": 10,
+          "host_total_us": 270,
+          "host_pct": 0.07,
+          "device_total_us": 201,
+          "device_pct": 0.06,
+          "avg_host_us": 27,
+          "avg_device_us": 20
+        },
+        {
+          "name": "AdaptiveAvgPool2dForward",
+          "count": 10,
+          "host_total_us": 194,
+          "host_pct": 0.05,
+          "device_total_us": 124,
+          "device_pct": 0.03,
+          "avg_host_us": 19,
+          "avg_device_us": 12
+        },
+        {
+          "name": "CrossEntropyBackward",
+          "count": 10,
+          "host_total_us": 161,
+          "host_pct": 0.04,
+          "device_total_us": 97,
+          "device_pct": 0.03,
+          "avg_host_us": 16,
+          "avg_device_us": 9
+        },
+        {
+          "name": "LinearBackwardBias",
+          "count": 10,
+          "host_total_us": 147,
+          "host_pct": 0.04,
+          "device_total_us": 79,
+          "device_pct": 0.02,
+          "avg_host_us": 14,
+          "avg_device_us": 7
+        },
+        {
+          "name": "Fill",
+          "count": 10,
+          "host_total_us": 135,
+          "host_pct": 0.03,
+          "device_total_us": 67,
+          "device_pct": 0.02,
+          "avg_host_us": 13,
+          "avg_device_us": 6
+        },
+        {
+          "name": "NoOpForward",
+          "count": 10,
+          "host_total_us": 96,
+          "host_pct": 0.02,
+          "device_total_us": 7,
+          "device_pct": 0.0,
+          "avg_host_us": 9,
+          "avg_device_us": 0
+        },
+        {
+          "name": "NoOpBackward",
+          "count": 10,
+          "host_total_us": 77,
+          "host_pct": 0.02,
+          "device_total_us": 0,
+          "device_pct": 0.0,
+          "avg_host_us": 7,
+          "avg_device_us": 0
+        }
+      ]
+    },
+    {
+      "world_size": 2,
+      "model": "resnet18",
+      "conv_backend": "cudnn",
+      "dtype": "bfloat16",
+      "per_rank_batch_size": 128,
+      "global_batch_size": 256,
+      "resolution": 32,
+      "source_file": "2gpu_resnet18_cudnn_bfloat16_bs128.rank0",
+      "rank": 0,
+      "tag": "resnet18_bs128_res32",
+      "peak_device_memory_mb": 608.0,
+      "total_host_us": 224564,
+      "total_device_us": 156732,
+      "operator_count": 22,
+      "operators": [
+        {
+          "name": "Conv2dBackward",
+          "count": 200,
+          "host_total_us": 121137,
+          "host_pct": 53.94,
+          "device_total_us": 82918,
+          "device_pct": 52.9,
+          "avg_host_us": 605,
+          "avg_device_us": 414
+        },
+        {
+          "name": "Conv2dForward",
+          "count": 200,
+          "host_total_us": 48391,
+          "host_pct": 21.55,
+          "device_total_us": 35086,
+          "device_pct": 22.39,
+          "avg_host_us": 241,
+          "avg_device_us": 175
+        },
+        {
+          "name": "BatchNorm2dForward",
+          "count": 200,
+          "host_total_us": 10898,
+          "host_pct": 4.85,
+          "device_total_us": 9232,
+          "device_pct": 5.89,
+          "avg_host_us": 54,
+          "avg_device_us": 46
+        },
+        {
+          "name": "BatchNorm2dBackward",
+          "count": 200,
+          "host_total_us": 7307,
+          "host_pct": 3.25,
+          "device_total_us": 5689,
+          "device_pct": 3.63,
+          "avg_host_us": 36,
+          "avg_device_us": 28
+        },
+        {
+          "name": "Cast",
+          "count": 460,
+          "host_total_us": 8840,
+          "host_pct": 3.94,
+          "device_total_us": 5173,
+          "device_pct": 3.3,
+          "avg_host_us": 19,
+          "avg_device_us": 11
+        },
+        {
+          "name": "ReLUBackward",
+          "count": 170,
+          "host_total_us": 5875,
+          "host_pct": 2.62,
+          "device_total_us": 4542,
+          "device_pct": 2.9,
+          "avg_host_us": 34,
+          "avg_device_us": 26
+        },
+        {
+          "name": "ReLUForward",
+          "count": 170,
+          "host_total_us": 4838,
+          "host_pct": 2.15,
+          "device_total_us": 3631,
+          "device_pct": 2.32,
+          "avg_host_us": 28,
+          "avg_device_us": 21
+        },
+        {
+          "name": "SGDAccumulateGrad",
+          "count": 620,
+          "host_total_us": 6867,
+          "host_pct": 3.06,
+          "device_total_us": 2874,
+          "device_pct": 1.83,
+          "avg_host_us": 11,
+          "avg_device_us": 4
+        },
+        {
+          "name": "AddForward",
+          "count": 80,
+          "host_total_us": 2874,
+          "host_pct": 1.28,
+          "device_total_us": 2322,
+          "device_pct": 1.48,
+          "avg_host_us": 35,
+          "avg_device_us": 29
+        },
+        {
+          "name": "AddBackward",
+          "count": 80,
+          "host_total_us": 2641,
+          "host_pct": 1.18,
+          "device_total_us": 2053,
+          "device_pct": 1.31,
+          "avg_host_us": 33,
+          "avg_device_us": 25
+        },
+        {
+          "name": "AccumulateGrad",
+          "count": 110,
+          "host_total_us": 2620,
+          "host_pct": 1.17,
+          "device_total_us": 1689,
+          "device_pct": 1.08,
+          "avg_host_us": 23,
+          "avg_device_us": 15
+        },
+        {
+          "name": "LinearForward",
+          "count": 10,
+          "host_total_us": 505,
+          "host_pct": 0.22,
+          "device_total_us": 439,
+          "device_pct": 0.28,
+          "avg_host_us": 50,
+          "avg_device_us": 43
+        },
+        {
+          "name": "CrossEntropyForward",
+          "count": 10,
+          "host_total_us": 370,
+          "host_pct": 0.16,
+          "device_total_us": 300,
+          "device_pct": 0.19,
+          "avg_host_us": 37,
+          "avg_device_us": 30
+        },
+        {
+          "name": "LinearBackwardInput",
+          "count": 10,
+          "host_total_us": 337,
+          "host_pct": 0.15,
+          "device_total_us": 267,
+          "device_pct": 0.17,
+          "avg_host_us": 33,
+          "avg_device_us": 26
+        },
+        {
+          "name": "LinearBackwardWeight",
+          "count": 10,
+          "host_total_us": 198,
+          "host_pct": 0.09,
+          "device_total_us": 134,
+          "device_pct": 0.09,
+          "avg_host_us": 19,
+          "avg_device_us": 13
+        },
+        {
+          "name": "AdaptiveAvgPool2dBackward",
+          "count": 10,
+          "host_total_us": 167,
+          "host_pct": 0.07,
+          "device_total_us": 102,
+          "device_pct": 0.07,
+          "avg_host_us": 16,
+          "avg_device_us": 10
+        },
+        {
+          "name": "AdaptiveAvgPool2dForward",
+          "count": 10,
+          "host_total_us": 158,
+          "host_pct": 0.07,
+          "device_total_us": 88,
+          "device_pct": 0.06,
+          "avg_host_us": 15,
+          "avg_device_us": 8
+        },
+        {
+          "name": "CrossEntropyBackward",
+          "count": 10,
+          "host_total_us": 147,
+          "host_pct": 0.07,
+          "device_total_us": 80,
+          "device_pct": 0.05,
+          "avg_host_us": 14,
+          "avg_device_us": 8
+        },
+        {
+          "name": "LinearBackwardBias",
+          "count": 10,
+          "host_total_us": 132,
+          "host_pct": 0.06,
+          "device_total_us": 62,
+          "device_pct": 0.04,
+          "avg_host_us": 13,
+          "avg_device_us": 6
+        },
+        {
+          "name": "Fill",
+          "count": 10,
+          "host_total_us": 119,
+          "host_pct": 0.05,
+          "device_total_us": 48,
+          "device_pct": 0.03,
+          "avg_host_us": 11,
+          "avg_device_us": 4
+        },
+        {
+          "name": "NoOpForward",
+          "count": 10,
+          "host_total_us": 70,
+          "host_pct": 0.03,
+          "device_total_us": 3,
+          "device_pct": 0.0,
+          "avg_host_us": 7,
+          "avg_device_us": 0
+        },
+        {
+          "name": "NoOpBackward",
+          "count": 10,
+          "host_total_us": 73,
+          "host_pct": 0.03,
+          "device_total_us": 0,
+          "device_pct": 0.0,
+          "avg_host_us": 7,
+          "avg_device_us": 0
+        }
+      ]
+    },
+    {
+      "world_size": 2,
+      "model": "resnet18",
+      "conv_backend": "cudnn",
+      "dtype": "bfloat16",
+      "per_rank_batch_size": 128,
+      "global_batch_size": 256,
+      "resolution": 32,
+      "source_file": "2gpu_resnet18_cudnn_bfloat16_bs128.rank1",
+      "rank": 1,
+      "tag": "resnet18_bs128_res32",
+      "peak_device_memory_mb": 608.0,
+      "total_host_us": 220249,
+      "total_device_us": 154086,
+      "operator_count": 22,
+      "operators": [
+        {
+          "name": "Conv2dBackward",
+          "count": 200,
+          "host_total_us": 122032,
+          "host_pct": 55.41,
+          "device_total_us": 82274,
+          "device_pct": 53.39,
+          "avg_host_us": 610,
+          "avg_device_us": 411
+        },
+        {
+          "name": "Conv2dForward",
+          "count": 200,
+          "host_total_us": 42888,
+          "host_pct": 19.47,
+          "device_total_us": 32471,
+          "device_pct": 21.07,
+          "avg_host_us": 214,
+          "avg_device_us": 162
+        },
+        {
+          "name": "BatchNorm2dForward",
+          "count": 200,
+          "host_total_us": 10847,
+          "host_pct": 4.92,
+          "device_total_us": 9242,
+          "device_pct": 6.0,
+          "avg_host_us": 54,
+          "avg_device_us": 46
+        },
+        {
+          "name": "ReLUBackward",
+          "count": 170,
+          "host_total_us": 7591,
+          "host_pct": 3.45,
+          "device_total_us": 6267,
+          "device_pct": 4.07,
+          "avg_host_us": 44,
+          "avg_device_us": 36
+        },
+        {
+          "name": "BatchNorm2dBackward",
+          "count": 200,
+          "host_total_us": 7239,
+          "host_pct": 3.29,
+          "device_total_us": 5707,
+          "device_pct": 3.7,
+          "avg_host_us": 36,
+          "avg_device_us": 28
+        },
+        {
+          "name": "Cast",
+          "count": 460,
+          "host_total_us": 8427,
+          "host_pct": 3.83,
+          "device_total_us": 4883,
+          "device_pct": 3.17,
+          "avg_host_us": 18,
+          "avg_device_us": 10
+        },
+        {
+          "name": "ReLUForward",
+          "count": 170,
+          "host_total_us": 4952,
+          "host_pct": 2.25,
+          "device_total_us": 3768,
+          "device_pct": 2.45,
+          "avg_host_us": 29,
+          "avg_device_us": 22
+        },
+        {
+          "name": "SGDAccumulateGrad",
+          "count": 620,
+          "host_total_us": 6759,
+          "host_pct": 3.07,
+          "device_total_us": 2755,
+          "device_pct": 1.79,
+          "avg_host_us": 10,
+          "avg_device_us": 4
+        },
+        {
+          "name": "AddForward",
+          "count": 80,
+          "host_total_us": 2840,
+          "host_pct": 1.29,
+          "device_total_us": 2292,
+          "device_pct": 1.49,
+          "avg_host_us": 35,
+          "avg_device_us": 28
+        },
+        {
+          "name": "AccumulateGrad",
+          "count": 110,
+          "host_total_us": 2899,
+          "host_pct": 1.32,
+          "device_total_us": 1968,
+          "device_pct": 1.28,
+          "avg_host_us": 26,
+          "avg_device_us": 17
+        },
+        {
+          "name": "AddBackward",
+          "count": 80,
+          "host_total_us": 1537,
+          "host_pct": 0.7,
+          "device_total_us": 975,
+          "device_pct": 0.63,
+          "avg_host_us": 19,
+          "avg_device_us": 12
+        },
+        {
+          "name": "LinearForward",
+          "count": 10,
+          "host_total_us": 488,
+          "host_pct": 0.22,
+          "device_total_us": 423,
+          "device_pct": 0.27,
+          "avg_host_us": 48,
+          "avg_device_us": 42
+        },
+        {
+          "name": "CrossEntropyForward",
+          "count": 10,
+          "host_total_us": 354,
+          "host_pct": 0.16,
+          "device_total_us": 284,
+          "device_pct": 0.18,
+          "avg_host_us": 35,
+          "avg_device_us": 28
+        },
+        {
+          "name": "LinearBackwardInput",
+          "count": 10,
+          "host_total_us": 324,
+          "host_pct": 0.15,
+          "device_total_us": 254,
+          "device_pct": 0.16,
+          "avg_host_us": 32,
+          "avg_device_us": 25
+        },
+        {
+          "name": "LinearBackwardWeight",
+          "count": 10,
+          "host_total_us": 203,
+          "host_pct": 0.09,
+          "device_total_us": 137,
+          "device_pct": 0.09,
+          "avg_host_us": 20,
+          "avg_device_us": 13
+        },
+        {
+          "name": "AdaptiveAvgPool2dBackward",
+          "count": 10,
+          "host_total_us": 166,
+          "host_pct": 0.08,
+          "device_total_us": 96,
+          "device_pct": 0.06,
+          "avg_host_us": 16,
+          "avg_device_us": 9
+        },
+        {
+          "name": "AdaptiveAvgPool2dForward",
+          "count": 10,
+          "host_total_us": 158,
+          "host_pct": 0.07,
+          "device_total_us": 91,
+          "device_pct": 0.06,
+          "avg_host_us": 15,
+          "avg_device_us": 9
+        },
+        {
+          "name": "CrossEntropyBackward",
+          "count": 10,
+          "host_total_us": 142,
+          "host_pct": 0.06,
+          "device_total_us": 80,
+          "device_pct": 0.05,
+          "avg_host_us": 14,
+          "avg_device_us": 8
+        },
+        {
+          "name": "LinearBackwardBias",
+          "count": 10,
+          "host_total_us": 133,
+          "host_pct": 0.06,
+          "device_total_us": 65,
+          "device_pct": 0.04,
+          "avg_host_us": 13,
+          "avg_device_us": 6
+        },
+        {
+          "name": "Fill",
+          "count": 10,
+          "host_total_us": 111,
+          "host_pct": 0.05,
+          "device_total_us": 41,
+          "device_pct": 0.03,
+          "avg_host_us": 11,
+          "avg_device_us": 4
+        },
+        {
+          "name": "NoOpBackward",
+          "count": 10,
+          "host_total_us": 89,
+          "host_pct": 0.04,
+          "device_total_us": 10,
+          "device_pct": 0.01,
+          "avg_host_us": 8,
+          "avg_device_us": 1
+        },
+        {
+          "name": "NoOpForward",
+          "count": 10,
+          "host_total_us": 70,
+          "host_pct": 0.03,
+          "device_total_us": 3,
+          "device_pct": 0.0,
+          "avg_host_us": 7,
+          "avg_device_us": 0
+        }
+      ]
+    },
+    {
+      "world_size": 2,
+      "model": "resnet18",
+      "conv_backend": "cudnn",
+      "dtype": "float16",
+      "per_rank_batch_size": 128,
+      "global_batch_size": 256,
+      "resolution": 32,
+      "source_file": "2gpu_resnet18_cudnn_float16_bs128.rank0",
+      "rank": 0,
+      "tag": "resnet18_bs128_res32",
+      "peak_device_memory_mb": 2080.0,
+      "total_host_us": 241452,
+      "total_device_us": 162411,
+      "operator_count": 22,
+      "operators": [
+        {
+          "name": "Conv2dBackward",
+          "count": 200,
+          "host_total_us": 133932,
+          "host_pct": 55.47,
+          "device_total_us": 86232,
+          "device_pct": 53.09,
+          "avg_host_us": 669,
+          "avg_device_us": 431
+        },
+        {
+          "name": "Conv2dForward",
+          "count": 200,
+          "host_total_us": 47024,
+          "host_pct": 19.48,
+          "device_total_us": 35511,
+          "device_pct": 21.86,
+          "avg_host_us": 235,
+          "avg_device_us": 177
+        },
+        {
+          "name": "BatchNorm2dForward",
+          "count": 200,
+          "host_total_us": 12581,
+          "host_pct": 5.21,
+          "device_total_us": 10966,
+          "device_pct": 6.75,
+          "avg_host_us": 62,
+          "avg_device_us": 54
+        },
+        {
+          "name": "BatchNorm2dBackward",
+          "count": 200,
+          "host_total_us": 7435,
+          "host_pct": 3.08,
+          "device_total_us": 5916,
+          "device_pct": 3.64,
+          "avg_host_us": 37,
+          "avg_device_us": 29
+        },
+        {
+          "name": "Cast",
+          "count": 460,
+          "host_total_us": 8471,
+          "host_pct": 3.51,
+          "device_total_us": 5029,
+          "device_pct": 3.1,
+          "avg_host_us": 18,
+          "avg_device_us": 10
+        },
+        {
+          "name": "ReLUForward",
+          "count": 170,
+          "host_total_us": 5674,
+          "host_pct": 2.35,
+          "device_total_us": 4483,
+          "device_pct": 2.76,
+          "avg_host_us": 33,
+          "avg_device_us": 26
+        },
+        {
+          "name": "MulScalarForward",
+          "count": 620,
+          "host_total_us": 7608,
+          "host_pct": 3.15,
+          "device_total_us": 3281,
+          "device_pct": 2.02,
+          "avg_host_us": 12,
+          "avg_device_us": 5
+        },
+        {
+          "name": "ReLUBackward",
+          "count": 170,
+          "host_total_us": 4134,
+          "host_pct": 1.71,
+          "device_total_us": 2854,
+          "device_pct": 1.76,
+          "avg_host_us": 24,
+          "avg_device_us": 16
+        },
+        {
+          "name": "SGDAccumulateGrad",
+          "count": 620,
+          "host_total_us": 6587,
+          "host_pct": 2.73,
+          "device_total_us": 2773,
+          "device_pct": 1.71,
+          "avg_host_us": 10,
+          "avg_device_us": 4
+        },
+        {
+          "name": "AccumulateGrad",
+          "count": 110,
+          "host_total_us": 2470,
+          "host_pct": 1.02,
+          "device_total_us": 1616,
+          "device_pct": 1.0,
+          "avg_host_us": 22,
+          "avg_device_us": 14
+        },
+        {
+          "name": "AddForward",
+          "count": 80,
+          "host_total_us": 1752,
+          "host_pct": 0.73,
+          "device_total_us": 1212,
+          "device_pct": 0.75,
+          "avg_host_us": 21,
+          "avg_device_us": 15
+        },
+        {
+          "name": "AddBackward",
+          "count": 80,
+          "host_total_us": 1552,
+          "host_pct": 0.64,
+          "device_total_us": 985,
+          "device_pct": 0.61,
+          "avg_host_us": 19,
+          "avg_device_us": 12
+        },
+        {
+          "name": "LinearForward",
+          "count": 10,
+          "host_total_us": 531,
+          "host_pct": 0.22,
+          "device_total_us": 465,
+          "device_pct": 0.29,
+          "avg_host_us": 53,
+          "avg_device_us": 46
+        },
+        {
+          "name": "CrossEntropyForward",
+          "count": 10,
+          "host_total_us": 375,
+          "host_pct": 0.16,
+          "device_total_us": 308,
+          "device_pct": 0.19,
+          "avg_host_us": 37,
+          "avg_device_us": 30
+        },
+        {
+          "name": "LinearBackwardInput",
+          "count": 10,
+          "host_total_us": 356,
+          "host_pct": 0.15,
+          "device_total_us": 284,
+          "device_pct": 0.17,
+          "avg_host_us": 35,
+          "avg_device_us": 28
+        },
+        {
+          "name": "LinearBackwardWeight",
+          "count": 10,
+          "host_total_us": 205,
+          "host_pct": 0.08,
+          "device_total_us": 139,
+          "device_pct": 0.09,
+          "avg_host_us": 20,
+          "avg_device_us": 13
+        },
+        {
+          "name": "AdaptiveAvgPool2dBackward",
+          "count": 10,
+          "host_total_us": 169,
+          "host_pct": 0.07,
+          "device_total_us": 104,
+          "device_pct": 0.06,
+          "avg_host_us": 16,
+          "avg_device_us": 10
+        },
+        {
+          "name": "AdaptiveAvgPool2dForward",
+          "count": 10,
+          "host_total_us": 163,
+          "host_pct": 0.07,
+          "device_total_us": 94,
+          "device_pct": 0.06,
+          "avg_host_us": 16,
+          "avg_device_us": 9
+        },
+        {
+          "name": "CrossEntropyBackward",
+          "count": 10,
+          "host_total_us": 160,
+          "host_pct": 0.07,
+          "device_total_us": 90,
+          "device_pct": 0.06,
+          "avg_host_us": 16,
+          "avg_device_us": 9
+        },
+        {
+          "name": "LinearBackwardBias",
+          "count": 10,
+          "host_total_us": 133,
+          "host_pct": 0.06,
+          "device_total_us": 67,
+          "device_pct": 0.04,
+          "avg_host_us": 13,
+          "avg_device_us": 6
+        },
+        {
+          "name": "NoOpBackward",
+          "count": 10,
+          "host_total_us": 72,
+          "host_pct": 0.03,
+          "device_total_us": 1,
+          "device_pct": 0.0,
+          "avg_host_us": 7,
+          "avg_device_us": 0
+        },
+        {
+          "name": "NoOpForward",
+          "count": 10,
+          "host_total_us": 68,
+          "host_pct": 0.03,
+          "device_total_us": 1,
+          "device_pct": 0.0,
+          "avg_host_us": 6,
+          "avg_device_us": 0
+        }
+      ]
+    },
+    {
+      "world_size": 2,
+      "model": "resnet18",
+      "conv_backend": "cudnn",
+      "dtype": "float16",
+      "per_rank_batch_size": 128,
+      "global_batch_size": 256,
+      "resolution": 32,
+      "source_file": "2gpu_resnet18_cudnn_float16_bs128.rank1",
+      "rank": 1,
+      "tag": "resnet18_bs128_res32",
+      "peak_device_memory_mb": 2080.0,
+      "total_host_us": 237020,
+      "total_device_us": 159225,
+      "operator_count": 22,
+      "operators": [
+        {
+          "name": "Conv2dBackward",
+          "count": 200,
+          "host_total_us": 132534,
+          "host_pct": 55.92,
+          "device_total_us": 84422,
+          "device_pct": 53.02,
+          "avg_host_us": 662,
+          "avg_device_us": 422
+        },
+        {
+          "name": "Conv2dForward",
+          "count": 200,
+          "host_total_us": 41105,
+          "host_pct": 17.34,
+          "device_total_us": 31649,
+          "device_pct": 19.88,
+          "avg_host_us": 205,
+          "avg_device_us": 158
+        },
+        {
+          "name": "BatchNorm2dForward",
+          "count": 200,
+          "host_total_us": 14262,
+          "host_pct": 6.02,
+          "device_total_us": 12612,
+          "device_pct": 7.92,
+          "avg_host_us": 71,
+          "avg_device_us": 63
+        },
+        {
+          "name": "Cast",
+          "count": 460,
+          "host_total_us": 9391,
+          "host_pct": 3.96,
+          "device_total_us": 5923,
+          "device_pct": 3.72,
+          "avg_host_us": 20,
+          "avg_device_us": 12
+        },
+        {
+          "name": "BatchNorm2dBackward",
+          "count": 200,
+          "host_total_us": 7417,
+          "host_pct": 3.13,
+          "device_total_us": 5856,
+          "device_pct": 3.68,
+          "avg_host_us": 37,
+          "avg_device_us": 29
+        },
+        {
+          "name": "ReLUForward",
+          "count": 170,
+          "host_total_us": 5610,
+          "host_pct": 2.37,
+          "device_total_us": 4395,
+          "device_pct": 2.76,
+          "avg_host_us": 33,
+          "avg_device_us": 25
+        },
+        {
+          "name": "MulScalarForward",
+          "count": 620,
+          "host_total_us": 7791,
+          "host_pct": 3.29,
+          "device_total_us": 3369,
+          "device_pct": 2.12,
+          "avg_host_us": 12,
+          "avg_device_us": 5
+        },
+        {
+          "name": "ReLUBackward",
+          "count": 170,
+          "host_total_us": 4210,
+          "host_pct": 1.78,
+          "device_total_us": 2916,
+          "device_pct": 1.83,
+          "avg_host_us": 24,
+          "avg_device_us": 17
+        },
+        {
+          "name": "SGDAccumulateGrad",
+          "count": 620,
+          "host_total_us": 6755,
+          "host_pct": 2.85,
+          "device_total_us": 2818,
+          "device_pct": 1.77,
+          "avg_host_us": 10,
+          "avg_device_us": 4
+        },
+        {
+          "name": "AccumulateGrad",
+          "count": 110,
+          "host_total_us": 2480,
+          "host_pct": 1.05,
+          "device_total_us": 1635,
+          "device_pct": 1.03,
+          "avg_host_us": 22,
+          "avg_device_us": 14
+        },
+        {
+          "name": "AddForward",
+          "count": 80,
+          "host_total_us": 1727,
+          "host_pct": 0.73,
+          "device_total_us": 1181,
+          "device_pct": 0.74,
+          "avg_host_us": 21,
+          "avg_device_us": 14
+        },
+        {
+          "name": "AddBackward",
+          "count": 80,
+          "host_total_us": 1515,
+          "host_pct": 0.64,
+          "device_total_us": 945,
+          "device_pct": 0.59,
+          "avg_host_us": 18,
+          "avg_device_us": 11
+        },
+        {
+          "name": "LinearForward",
+          "count": 10,
+          "host_total_us": 533,
+          "host_pct": 0.22,
+          "device_total_us": 462,
+          "device_pct": 0.29,
+          "avg_host_us": 53,
+          "avg_device_us": 46
+        },
+        {
+          "name": "CrossEntropyForward",
+          "count": 10,
+          "host_total_us": 367,
+          "host_pct": 0.15,
+          "device_total_us": 297,
+          "device_pct": 0.19,
+          "avg_host_us": 36,
+          "avg_device_us": 29
+        },
+        {
+          "name": "LinearBackwardInput",
+          "count": 10,
+          "host_total_us": 337,
+          "host_pct": 0.14,
+          "device_total_us": 265,
+          "device_pct": 0.17,
+          "avg_host_us": 33,
+          "avg_device_us": 26
+        },
+        {
+          "name": "LinearBackwardWeight",
+          "count": 10,
+          "host_total_us": 198,
+          "host_pct": 0.08,
+          "device_total_us": 129,
+          "device_pct": 0.08,
+          "avg_host_us": 19,
+          "avg_device_us": 12
+        },
+        {
+          "name": "AdaptiveAvgPool2dBackward",
+          "count": 10,
+          "host_total_us": 176,
+          "host_pct": 0.07,
+          "device_total_us": 100,
+          "device_pct": 0.06,
+          "avg_host_us": 17,
+          "avg_device_us": 10
+        },
+        {
+          "name": "AdaptiveAvgPool2dForward",
+          "count": 10,
+          "host_total_us": 166,
+          "host_pct": 0.07,
+          "device_total_us": 95,
+          "device_pct": 0.06,
+          "avg_host_us": 16,
+          "avg_device_us": 9
+        },
+        {
+          "name": "CrossEntropyBackward",
+          "count": 10,
+          "host_total_us": 149,
+          "host_pct": 0.06,
+          "device_total_us": 78,
+          "device_pct": 0.05,
+          "avg_host_us": 14,
+          "avg_device_us": 7
+        },
+        {
+          "name": "LinearBackwardBias",
+          "count": 10,
+          "host_total_us": 136,
+          "host_pct": 0.06,
+          "device_total_us": 68,
+          "device_pct": 0.04,
+          "avg_host_us": 13,
+          "avg_device_us": 6
+        },
+        {
+          "name": "NoOpBackward",
+          "count": 10,
+          "host_total_us": 90,
+          "host_pct": 0.04,
+          "device_total_us": 9,
+          "device_pct": 0.01,
+          "avg_host_us": 9,
+          "avg_device_us": 0
+        },
+        {
+          "name": "NoOpForward",
+          "count": 10,
+          "host_total_us": 71,
+          "host_pct": 0.03,
+          "device_total_us": 1,
+          "device_pct": 0.0,
+          "avg_host_us": 7,
+          "avg_device_us": 0
+        }
+      ]
+    },
+    {
+      "world_size": 2,
+      "model": "resnet18",
+      "conv_backend": "cudnn",
+      "dtype": "float32",
+      "per_rank_batch_size": 128,
+      "global_batch_size": 256,
+      "resolution": 32,
+      "source_file": "2gpu_resnet18_cudnn_float32_bs128.rank0",
+      "rank": 0,
+      "tag": "resnet18_bs128_res32",
+      "peak_device_memory_mb": 2304.0,
+      "total_host_us": 438916,
+      "total_device_us": 302908,
+      "operator_count": 21,
+      "operators": [
+        {
+          "name": "Conv2dBackward",
+          "count": 200,
+          "host_total_us": 201794,
+          "host_pct": 45.98,
+          "device_total_us": 135750,
+          "device_pct": 44.82,
+          "avg_host_us": 1008,
+          "avg_device_us": 678
+        },
+        {
+          "name": "Conv2dForward",
+          "count": 200,
+          "host_total_us": 145848,
+          "host_pct": 33.23,
+          "device_total_us": 88766,
+          "device_pct": 29.3,
+          "avg_host_us": 729,
+          "avg_device_us": 443
+        },
+        {
+          "name": "BatchNorm2dForward",
+          "count": 200,
+          "host_total_us": 22267,
+          "host_pct": 5.07,
+          "device_total_us": 20432,
+          "device_pct": 6.75,
+          "avg_host_us": 111,
+          "avg_device_us": 102
+        },
+        {
+          "name": "BatchNorm2dBackward",
+          "count": 200,
+          "host_total_us": 15674,
+          "host_pct": 3.57,
+          "device_total_us": 13983,
+          "device_pct": 4.62,
+          "avg_host_us": 78,
+          "avg_device_us": 69
+        },
+        {
+          "name": "ReLUForward",
+          "count": 170,
+          "host_total_us": 14348,
+          "host_pct": 3.27,
+          "device_total_us": 13060,
+          "device_pct": 4.31,
+          "avg_host_us": 84,
+          "avg_device_us": 76
+        },
+        {
+          "name": "ReLUBackward",
+          "count": 170,
+          "host_total_us": 10728,
+          "host_pct": 2.44,
+          "device_total_us": 9390,
+          "device_pct": 3.1,
+          "avg_host_us": 63,
+          "avg_device_us": 55
+        },
+        {
+          "name": "AddBackward",
+          "count": 80,
+          "host_total_us": 8264,
+          "host_pct": 1.88,
+          "device_total_us": 7609,
+          "device_pct": 2.51,
+          "avg_host_us": 103,
+          "avg_device_us": 95
+        },
+        {
+          "name": "AddForward",
+          "count": 80,
+          "host_total_us": 7502,
+          "host_pct": 1.71,
+          "device_total_us": 6897,
+          "device_pct": 2.28,
+          "avg_host_us": 93,
+          "avg_device_us": 86
+        },
+        {
+          "name": "SGDAccumulateGrad",
+          "count": 620,
+          "host_total_us": 6732,
+          "host_pct": 1.53,
+          "device_total_us": 2834,
+          "device_pct": 0.94,
+          "avg_host_us": 10,
+          "avg_device_us": 4
+        },
+        {
+          "name": "AccumulateGrad",
+          "count": 110,
+          "host_total_us": 3310,
+          "host_pct": 0.75,
+          "device_total_us": 2473,
+          "device_pct": 0.82,
+          "avg_host_us": 30,
+          "avg_device_us": 22
+        },
+        {
+          "name": "LinearForward",
+          "count": 10,
+          "host_total_us": 584,
+          "host_pct": 0.13,
+          "device_total_us": 516,
+          "device_pct": 0.17,
+          "avg_host_us": 58,
+          "avg_device_us": 51
+        },
+        {
+          "name": "CrossEntropyForward",
+          "count": 10,
+          "host_total_us": 381,
+          "host_pct": 0.09,
+          "device_total_us": 311,
+          "device_pct": 0.1,
+          "avg_host_us": 38,
+          "avg_device_us": 31
+        },
+        {
+          "name": "LinearBackwardWeight",
+          "count": 10,
+          "host_total_us": 337,
+          "host_pct": 0.08,
+          "device_total_us": 273,
+          "device_pct": 0.09,
+          "avg_host_us": 33,
+          "avg_device_us": 27
+        },
+        {
+          "name": "LinearBackwardInput",
+          "count": 10,
+          "host_total_us": 236,
+          "host_pct": 0.05,
+          "device_total_us": 168,
+          "device_pct": 0.06,
+          "avg_host_us": 23,
+          "avg_device_us": 16
+        },
+        {
+          "name": "AdaptiveAvgPool2dBackward",
+          "count": 10,
+          "host_total_us": 180,
+          "host_pct": 0.04,
+          "device_total_us": 116,
+          "device_pct": 0.04,
+          "avg_host_us": 18,
+          "avg_device_us": 11
+        },
+        {
+          "name": "AdaptiveAvgPool2dForward",
+          "count": 10,
+          "host_total_us": 166,
+          "host_pct": 0.04,
+          "device_total_us": 99,
+          "device_pct": 0.03,
+          "avg_host_us": 16,
+          "avg_device_us": 9
+        },
+        {
+          "name": "CrossEntropyBackward",
+          "count": 10,
+          "host_total_us": 153,
+          "host_pct": 0.03,
+          "device_total_us": 87,
+          "device_pct": 0.03,
+          "avg_host_us": 15,
+          "avg_device_us": 8
+        },
+        {
+          "name": "LinearBackwardBias",
+          "count": 10,
+          "host_total_us": 139,
+          "host_pct": 0.03,
+          "device_total_us": 71,
+          "device_pct": 0.02,
+          "avg_host_us": 13,
+          "avg_device_us": 7
+        },
+        {
+          "name": "Fill",
+          "count": 10,
+          "host_total_us": 126,
+          "host_pct": 0.03,
+          "device_total_us": 62,
+          "device_pct": 0.02,
+          "avg_host_us": 12,
+          "avg_device_us": 6
+        },
+        {
+          "name": "NoOpBackward",
+          "count": 10,
+          "host_total_us": 77,
+          "host_pct": 0.02,
+          "device_total_us": 7,
+          "device_pct": 0.0,
+          "avg_host_us": 7,
+          "avg_device_us": 0
+        },
+        {
+          "name": "NoOpForward",
+          "count": 10,
+          "host_total_us": 70,
+          "host_pct": 0.02,
+          "device_total_us": 4,
+          "device_pct": 0.0,
+          "avg_host_us": 7,
+          "avg_device_us": 0
+        }
+      ]
+    },
+    {
+      "world_size": 2,
+      "model": "resnet18",
+      "conv_backend": "cudnn",
+      "dtype": "float32",
+      "per_rank_batch_size": 128,
+      "global_batch_size": 256,
+      "resolution": 32,
+      "source_file": "2gpu_resnet18_cudnn_float32_bs128.rank1",
+      "rank": 1,
+      "tag": "resnet18_bs128_res32",
+      "peak_device_memory_mb": 2304.0,
+      "total_host_us": 400982,
+      "total_device_us": 287050,
+      "operator_count": 21,
+      "operators": [
+        {
+          "name": "Conv2dBackward",
+          "count": 200,
+          "host_total_us": 206049,
+          "host_pct": 51.39,
+          "device_total_us": 137054,
+          "device_pct": 47.75,
+          "avg_host_us": 1030,
+          "avg_device_us": 685
+        },
+        {
+          "name": "Conv2dForward",
+          "count": 200,
+          "host_total_us": 104599,
+          "host_pct": 26.09,
+          "device_total_us": 72766,
+          "device_pct": 25.35,
+          "avg_host_us": 522,
+          "avg_device_us": 363
+        },
+        {
+          "name": "BatchNorm2dForward",
+          "count": 200,
+          "host_total_us": 21558,
+          "host_pct": 5.38,
+          "device_total_us": 19784,
+          "device_pct": 6.89,
+          "avg_host_us": 107,
+          "avg_device_us": 98
+        },
+        {
+          "name": "BatchNorm2dBackward",
+          "count": 200,
+          "host_total_us": 16354,
+          "host_pct": 4.08,
+          "device_total_us": 14642,
+          "device_pct": 5.1,
+          "avg_host_us": 81,
+          "avg_device_us": 73
+        },
+        {
+          "name": "ReLUForward",
+          "count": 170,
+          "host_total_us": 14107,
+          "host_pct": 3.52,
+          "device_total_us": 12787,
+          "device_pct": 4.45,
+          "avg_host_us": 82,
+          "avg_device_us": 75
+        },
+        {
+          "name": "ReLUBackward",
+          "count": 170,
+          "host_total_us": 11453,
+          "host_pct": 2.86,
+          "device_total_us": 10078,
+          "device_pct": 3.51,
+          "avg_host_us": 67,
+          "avg_device_us": 59
+        },
+        {
+          "name": "AddBackward",
+          "count": 80,
+          "host_total_us": 7612,
+          "host_pct": 1.9,
+          "device_total_us": 6932,
+          "device_pct": 2.41,
+          "avg_host_us": 95,
+          "avg_device_us": 86
+        },
+        {
+          "name": "AddForward",
+          "count": 80,
+          "host_total_us": 6811,
+          "host_pct": 1.7,
+          "device_total_us": 6197,
+          "device_pct": 2.16,
+          "avg_host_us": 85,
+          "avg_device_us": 77
+        },
+        {
+          "name": "SGDAccumulateGrad",
+          "count": 620,
+          "host_total_us": 6758,
+          "host_pct": 1.69,
+          "device_total_us": 2760,
+          "device_pct": 0.96,
+          "avg_host_us": 10,
+          "avg_device_us": 4
+        },
+        {
+          "name": "AccumulateGrad",
+          "count": 110,
+          "host_total_us": 3297,
+          "host_pct": 0.82,
+          "device_total_us": 2423,
+          "device_pct": 0.84,
+          "avg_host_us": 29,
+          "avg_device_us": 22
+        },
+        {
+          "name": "LinearForward",
+          "count": 10,
+          "host_total_us": 504,
+          "host_pct": 0.13,
+          "device_total_us": 437,
+          "device_pct": 0.15,
+          "avg_host_us": 50,
+          "avg_device_us": 43
+        },
+        {
+          "name": "CrossEntropyForward",
+          "count": 10,
+          "host_total_us": 379,
+          "host_pct": 0.09,
+          "device_total_us": 312,
+          "device_pct": 0.11,
+          "avg_host_us": 37,
+          "avg_device_us": 31
+        },
+        {
+          "name": "LinearBackwardWeight",
+          "count": 10,
+          "host_total_us": 327,
+          "host_pct": 0.08,
+          "device_total_us": 262,
+          "device_pct": 0.09,
+          "avg_host_us": 32,
+          "avg_device_us": 26
+        },
+        {
+          "name": "LinearBackwardInput",
+          "count": 10,
+          "host_total_us": 238,
+          "host_pct": 0.06,
+          "device_total_us": 168,
+          "device_pct": 0.06,
+          "avg_host_us": 23,
+          "avg_device_us": 16
+        },
+        {
+          "name": "AdaptiveAvgPool2dBackward",
+          "count": 10,
+          "host_total_us": 185,
+          "host_pct": 0.05,
+          "device_total_us": 111,
+          "device_pct": 0.04,
+          "avg_host_us": 18,
+          "avg_device_us": 11
+        },
+        {
+          "name": "AdaptiveAvgPool2dForward",
+          "count": 10,
+          "host_total_us": 165,
+          "host_pct": 0.04,
+          "device_total_us": 98,
+          "device_pct": 0.03,
+          "avg_host_us": 16,
+          "avg_device_us": 9
+        },
+        {
+          "name": "CrossEntropyBackward",
+          "count": 10,
+          "host_total_us": 150,
+          "host_pct": 0.04,
+          "device_total_us": 89,
+          "device_pct": 0.03,
+          "avg_host_us": 15,
+          "avg_device_us": 8
+        },
+        {
+          "name": "LinearBackwardBias",
+          "count": 10,
+          "host_total_us": 148,
+          "host_pct": 0.04,
+          "device_total_us": 80,
+          "device_pct": 0.03,
+          "avg_host_us": 14,
+          "avg_device_us": 8
+        },
+        {
+          "name": "Fill",
+          "count": 10,
+          "host_total_us": 123,
+          "host_pct": 0.03,
+          "device_total_us": 59,
+          "device_pct": 0.02,
+          "avg_host_us": 12,
+          "avg_device_us": 5
+        },
+        {
+          "name": "NoOpBackward",
+          "count": 10,
+          "host_total_us": 95,
+          "host_pct": 0.02,
+          "device_total_us": 10,
+          "device_pct": 0.0,
+          "avg_host_us": 9,
+          "avg_device_us": 1
+        },
+        {
+          "name": "NoOpForward",
+          "count": 10,
+          "host_total_us": 70,
+          "host_pct": 0.02,
+          "device_total_us": 1,
+          "device_pct": 0.0,
+          "avg_host_us": 7,
+          "avg_device_us": 0
+        }
+      ]
+    }
+  ],
+  "nsys_2gpu_nccl_and_kernel_summaries": [
+    {
+      "world_size": 2,
+      "model": "mobilenetv2",
+      "dtype": "bfloat16",
+      "per_rank_batch_size": 128,
+      "global_batch_size": 256,
+      "source_file": "2gpu_mobilenetv2_bfloat16_nsys.txt",
+      "nccl_allreduce_kernel": {
+        "time_pct": 27.6,
+        "total_time_ns": 224149977,
+        "instances": 104,
+        "avg_ns": 2155288.2,
+        "median_ns": 259199.0,
+        "name": "ncclDevKernel_AllReduce_Sum_f32_RING_LL(ncclDevKernelArgsStorage<(unsigned long)4096>)"
+      },
+      "nccl_broadcast_kernel": {
+        "time_pct": 0.9,
+        "total_time_ns": 7343174,
+        "instances": 54,
+        "avg_ns": 135984.7,
+        "median_ns": 58432.0,
+        "name": "ncclDevKernel_Broadcast_RING_LL(ncclDevKernelArgsStorage<(unsigned long)4096>)"
+      },
+      "top_cuda_apis": [
+        {
+          "time_pct": 37.5,
+          "total_time_ns": 520427129,
+          "num_calls": 112,
+          "avg_ns": 4646670.8,
+          "median_ns": 1287955.0,
+          "name": "cuLibraryLoadData"
+        },
+        {
+          "time_pct": 13.1,
+          "total_time_ns": 181663766,
+          "num_calls": 30048,
+          "avg_ns": 6045.8,
+          "median_ns": 3175.0,
+          "name": "cudaLaunchKernel"
+        },
+        {
+          "time_pct": 10.9,
+          "total_time_ns": 151568522,
+          "num_calls": 14326,
+          "avg_ns": 10580.0,
+          "median_ns": 4367.0,
+          "name": "cudaMemcpyAsync"
+        },
+        {
+          "time_pct": 9.6,
+          "total_time_ns": 133390502,
+          "num_calls": 564,
+          "avg_ns": 236508.0,
+          "median_ns": 120457.5,
+          "name": "cudaEventSynchronize"
+        },
+        {
+          "time_pct": 6.0,
+          "total_time_ns": 83050180,
+          "num_calls": 41590,
+          "avg_ns": 1996.9,
+          "median_ns": 961.0,
+          "name": "cudaMallocAsync_v11020"
+        },
+        {
+          "time_pct": 3.8,
+          "total_time_ns": 52700475,
+          "num_calls": 120,
+          "avg_ns": 439170.6,
+          "median_ns": 206522.0,
+          "name": "cuMemSetAccess"
+        },
+        {
+          "time_pct": 3.1,
+          "total_time_ns": 43023222,
+          "num_calls": 41590,
+          "avg_ns": 1034.5,
+          "median_ns": 921.0,
+          "name": "cudaFreeAsync_v11020"
+        },
+        {
+          "time_pct": 2.5,
+          "total_time_ns": 34055771,
+          "num_calls": 10,
+          "avg_ns": 3405577.1,
+          "median_ns": 37779.0,
+          "name": "cudaDeviceSynchronize"
+        }
+      ],
+      "top_and_nccl_gpu_kernels": [
+        {
+          "time_pct": 27.6,
+          "total_time_ns": 224149977,
+          "instances": 104,
+          "avg_ns": 2155288.2,
+          "median_ns": 259199.0,
+          "name": "ncclDevKernel_AllReduce_Sum_f32_RING_LL(ncclDevKernelArgsStorage<(unsigned long)4096>)"
+        },
+        {
+          "time_pct": 18.3,
+          "total_time_ns": 148511311,
+          "instances": 850,
+          "avg_ns": 174719.2,
+          "median_ns": 100192.0,
+          "name": "void infini_train::kernels::cuda::<unnamed>::DepthwiseConv2dBackwardWeightKernel<(int)256, __nv_bfl…"
+        },
+        {
+          "time_pct": 12.1,
+          "total_time_ns": 98061658,
+          "instances": 850,
+          "avg_ns": 115366.7,
+          "median_ns": 93680.0,
+          "name": "void infini_train::kernels::cuda::<unnamed>::DepthwiseConv2d3x3BackwardInputKernel<__nv_bfloat16>(c…"
+        },
+        {
+          "time_pct": 5.5,
+          "total_time_ns": 44765914,
+          "instances": 76,
+          "avg_ns": 589025.2,
+          "median_ns": 639601.0,
+          "name": "void wgrad_alg0_engine<__nv_bfloat16, (int)128, (int)6, (int)7, (int)3, (int)3, (int)5, (bool)0, (i…"
+        },
+        {
+          "time_pct": 4.2,
+          "total_time_ns": 34118497,
+          "instances": 1750,
+          "avg_ns": 19496.3,
+          "median_ns": 12544.0,
+          "name": "void infini_train::kernels::cuda::<unnamed>::BinaryActBackwardKernel<__nv_bfloat16, __nv_bfloat16, …"
+        },
+        {
+          "time_pct": 3.6,
+          "total_time_ns": 29047264,
+          "instances": 850,
+          "avg_ns": 34173.3,
+          "median_ns": 22352.0,
+          "name": "void infini_train::kernels::cuda::<unnamed>::DepthwiseConv2d3x3ForwardKernel<__nv_bfloat16>(const T…"
+        },
+        {
+          "time_pct": 3.1,
+          "total_time_ns": 24846927,
+          "instances": 56,
+          "avg_ns": 443695.1,
+          "median_ns": 433521.0,
+          "name": "void cudnn::cnn::wgrad_alg1_engine<__nv_bfloat16, float, (int)128, (int)6, (int)7, (int)3, (int)3, …"
+        },
+        {
+          "time_pct": 2.8,
+          "total_time_ns": 22498841,
+          "instances": 950,
+          "avg_ns": 23683.0,
+          "median_ns": 17504.0,
+          "name": "void cudnn::bn_bw_1C11_singleread_spec<__nv_bfloat162, (int)512, (int)1, (int)2, (int)14>(cudnn::bn…"
+        },
+        {
+          "time_pct": 1.4,
+          "total_time_ns": 11533882,
+          "instances": 38,
+          "avg_ns": 303523.2,
+          "median_ns": 284751.5,
+          "name": "void cudnn::cnn::dgrad2d_grouped_direct_kernel<__nv_bfloat16, int, float, float, (bool)0, (bool)1, …"
+        },
+        {
+          "time_pct": 1.4,
+          "total_time_ns": 11264762,
+          "instances": 950,
+          "avg_ns": 11857.6,
+          "median_ns": 9632.0,
+          "name": "void cudnn::bn_fw_tr_1C11_singleread_spec<__nv_bfloat162, (int)512, (int)1, (int)2, (int)20>(cudnn:…"
+        },
+        {
+          "time_pct": 0.9,
+          "total_time_ns": 7343174,
+          "instances": 54,
+          "avg_ns": 135984.7,
+          "median_ns": 58432.0,
+          "name": "ncclDevKernel_Broadcast_RING_LL(ncclDevKernelArgsStorage<(unsigned long)4096>)"
+        }
+      ]
+    },
+    {
+      "world_size": 2,
+      "model": "mobilenetv2",
+      "dtype": "float32",
+      "per_rank_batch_size": 128,
+      "global_batch_size": 256,
+      "source_file": "2gpu_mobilenetv2_float32_nsys.txt",
+      "nccl_allreduce_kernel": {
+        "time_pct": 3.9,
+        "total_time_ns": 61132041,
+        "instances": 104,
+        "avg_ns": 587808.1,
+        "median_ns": 250863.5,
+        "name": "ncclDevKernel_AllReduce_Sum_f32_RING_LL(ncclDevKernelArgsStorage<(unsigned long)4096>)"
+      },
+      "nccl_broadcast_kernel": {
+        "time_pct": 0.7,
+        "total_time_ns": 10123978,
+        "instances": 54,
+        "avg_ns": 187481.1,
+        "median_ns": 104095.5,
+        "name": "ncclDevKernel_Broadcast_RING_LL(ncclDevKernelArgsStorage<(unsigned long)4096>)"
+      },
+      "top_cuda_apis": [
+        {
+          "time_pct": 40.6,
+          "total_time_ns": 1260962941,
+          "num_calls": 531974,
+          "avg_ns": 2370.3,
+          "median_ns": 2614.0,
+          "name": "cudaLaunchKernel"
+        },
+        {
+          "time_pct": 13.1,
+          "total_time_ns": 407161651,
+          "num_calls": 80,
+          "avg_ns": 5089520.6,
+          "median_ns": 2832254.0,
+          "name": "cuLibraryLoadData"
+        },
+        {
+          "time_pct": 9.8,
+          "total_time_ns": 305763061,
+          "num_calls": 561410,
+          "avg_ns": 544.6,
+          "median_ns": 491.0,
+          "name": "cudaStreamWaitEvent"
+        },
+        {
+          "time_pct": 7.1,
+          "total_time_ns": 219555614,
+          "num_calls": 982,
+          "avg_ns": 223580.1,
+          "median_ns": 85969.5,
+          "name": "cudaEventSynchronize"
+        },
+        {
+          "time_pct": 6.6,
+          "total_time_ns": 204167191,
+          "num_calls": 366018,
+          "avg_ns": 557.8,
+          "median_ns": 430.0,
+          "name": "cudaEventRecord"
+        },
+        {
+          "time_pct": 4.4,
+          "total_time_ns": 135864764,
+          "num_calls": 32626,
+          "avg_ns": 4164.3,
+          "median_ns": 912.0,
+          "name": "cudaMallocAsync_v11020"
+        },
+        {
+          "time_pct": 4.0,
+          "total_time_ns": 125404475,
+          "num_calls": 14326,
+          "avg_ns": 8753.6,
+          "median_ns": 4697.0,
+          "name": "cudaMemcpyAsync"
+        },
+        {
+          "time_pct": 2.1,
+          "total_time_ns": 66391692,
+          "num_calls": 10,
+          "avg_ns": 6639169.2,
+          "median_ns": 58511.0,
+          "name": "cudaDeviceSynchronize"
+        }
+      ],
+      "top_and_nccl_gpu_kernels": [
+        {
+          "time_pct": 14.4,
+          "total_time_ns": 224477845,
+          "instances": 54976,
+          "avg_ns": 4083.2,
+          "median_ns": 3328.0,
+          "name": "void cudnn::engines_precompiled::genericTranspose_kernel<float, float, float, (bool)1, (cudnnKernel…"
+        },
+        {
+          "time_pct": 5.6,
+          "total_time_ns": 87139081,
+          "instances": 1848,
+          "avg_ns": 47153.2,
+          "median_ns": 41152.0,
+          "name": "void implicit_convolve_sgemm<float, float, (int)1024, (int)5, (int)5, (int)3, (int)3, (int)3, (int)…"
+        },
+        {
+          "time_pct": 4.9,
+          "total_time_ns": 76760829,
+          "instances": 2600,
+          "avg_ns": 29523.4,
+          "median_ns": 21344.0,
+          "name": "void cudnn::bn_bw_1C11_singleread<float, (int)512, (bool)1, (int)1, (int)2, (int)0>(cudnn::bn_bw_1C…"
+        },
+        {
+          "time_pct": 4.9,
+          "total_time_ns": 76180871,
+          "instances": 1066,
+          "avg_ns": 71464.2,
+          "median_ns": 52112.0,
+          "name": "void wgrad_alg0_engine<float, (int)128, (int)6, (int)7, (int)3, (int)3, (int)5, (bool)0, (int)512>(…"
+        },
+        {
+          "time_pct": 4.8,
+          "total_time_ns": 74247920,
+          "instances": 18900,
+          "avg_ns": 3928.5,
+          "median_ns": 5087.0,
+          "name": "void fft2d_r2c_32x32<float, (bool)0, (unsigned int)1, (bool)0>(float2 *, const T1 *, int, int, int,…"
+        },
+        {
+          "time_pct": 4.5,
+          "total_time_ns": 70797575,
+          "instances": 1776,
+          "avg_ns": 39863.5,
+          "median_ns": 32656.0,
+          "name": "void cudnn::detail::dgrad_engine<float, (int)512, (int)6, (int)5, (int)3, (int)3, (int)3, (bool)0>(…"
+        },
+        {
+          "time_pct": 3.9,
+          "total_time_ns": 61132041,
+          "instances": 104,
+          "avg_ns": 587808.1,
+          "median_ns": 250863.5,
+          "name": "ncclDevKernel_AllReduce_Sum_f32_RING_LL(ncclDevKernelArgsStorage<(unsigned long)4096>)"
+        },
+        {
+          "time_pct": 3.9,
+          "total_time_ns": 60175349,
+          "instances": 910,
+          "avg_ns": 66126.8,
+          "median_ns": 50560.0,
+          "name": "void cudnn::cnn::dgrad2d_grouped_direct_kernel<float, int, float, float, (bool)0, (bool)1, (int)1, …"
+        },
+        {
+          "time_pct": 3.6,
+          "total_time_ns": 55474327,
+          "instances": 884,
+          "avg_ns": 62753.8,
+          "median_ns": 52032.0,
+          "name": "void wgrad_alg0_engine<float, (int)128, (int)5, (int)5, (int)3, (int)3, (int)3, (bool)0, (int)512>(…"
+        },
+        {
+          "time_pct": 3.1,
+          "total_time_ns": 48171494,
+          "instances": 11146,
+          "avg_ns": 4321.9,
+          "median_ns": 4416.0,
+          "name": "void fft2d_c2r_32x32<float, (bool)0, (bool)0, (unsigned int)1, (bool)0, (bool)0>(T1 *, const float2…"
+        },
+        {
+          "time_pct": 0.7,
+          "total_time_ns": 10123978,
+          "instances": 54,
+          "avg_ns": 187481.1,
+          "median_ns": 104095.5,
+          "name": "ncclDevKernel_Broadcast_RING_LL(ncclDevKernelArgsStorage<(unsigned long)4096>)"
+        }
+      ]
+    },
+    {
+      "world_size": 2,
+      "model": "resnet18",
+      "dtype": "bfloat16",
+      "per_rank_batch_size": 128,
+      "global_batch_size": 256,
+      "source_file": "2gpu_resnet18_bfloat16_nsys.txt",
+      "nccl_allreduce_kernel": {
+        "time_pct": 25.8,
+        "total_time_ns": 148007934,
+        "instances": 154,
+        "avg_ns": 961090.5,
+        "median_ns": 343137.0,
+        "name": "ncclDevKernel_AllReduce_Sum_f32_RING_LL(ncclDevKernelArgsStorage<(unsigned long)4096>)"
+      },
+      "nccl_broadcast_kernel": {
+        "time_pct": 1.0,
+        "total_time_ns": 5738469,
+        "instances": 54,
+        "avg_ns": 106267.9,
+        "median_ns": 22256.0,
+        "name": "ncclDevKernel_Broadcast_RING_LL(ncclDevKernelArgsStorage<(unsigned long)4096>)"
+      },
+      "top_cuda_apis": [
+        {
+          "time_pct": 44.4,
+          "total_time_ns": 544993922,
+          "num_calls": 152,
+          "avg_ns": 3585486.3,
+          "median_ns": 303007.5,
+          "name": "cuLibraryLoadData"
+        },
+        {
+          "time_pct": 14.4,
+          "total_time_ns": 176694711,
+          "num_calls": 360,
+          "avg_ns": 490818.6,
+          "median_ns": 241231.0,
+          "name": "cudaEventSynchronize"
+        },
+        {
+          "time_pct": 12.3,
+          "total_time_ns": 151108694,
+          "num_calls": 22422,
+          "avg_ns": 6739.3,
+          "median_ns": 3255.0,
+          "name": "cudaLaunchKernel"
+        },
+        {
+          "time_pct": 5.9,
+          "total_time_ns": 72336817,
+          "num_calls": 5686,
+          "avg_ns": 12721.9,
+          "median_ns": 4948.0,
+          "name": "cudaMemcpyAsync"
+        },
+        {
+          "time_pct": 3.7,
+          "total_time_ns": 45041857,
+          "num_calls": 18960,
+          "avg_ns": 2375.6,
+          "median_ns": 821.0,
+          "name": "cudaMallocAsync_v11020"
+        },
+        {
+          "time_pct": 3.4,
+          "total_time_ns": 41933720,
+          "num_calls": 120,
+          "avg_ns": 349447.7,
+          "median_ns": 155462.5,
+          "name": "cuMemSetAccess"
+        },
+        {
+          "time_pct": 1.9,
+          "total_time_ns": 22770595,
+          "num_calls": 16,
+          "avg_ns": 1423162.2,
+          "median_ns": 1318607.0,
+          "name": "cuMemExportToShareableHandle"
+        },
+        {
+          "time_pct": 1.5,
+          "total_time_ns": 18700036,
+          "num_calls": 18960,
+          "avg_ns": 986.3,
+          "median_ns": 821.0,
+          "name": "cudaFreeAsync_v11020"
+        }
+      ],
+      "top_and_nccl_gpu_kernels": [
+        {
+          "time_pct": 25.8,
+          "total_time_ns": 148007934,
+          "instances": 154,
+          "avg_ns": 961090.5,
+          "median_ns": 343137.0,
+          "name": "ncclDevKernel_AllReduce_Sum_f32_RING_LL(ncclDevKernelArgsStorage<(unsigned long)4096>)"
+        },
+        {
+          "time_pct": 7.3,
+          "total_time_ns": 42146142,
+          "instances": 40,
+          "avg_ns": 1053653.6,
+          "median_ns": 333920.0,
+          "name": "void cudnn::cnn::wgrad2d_grouped_direct_kernel<(bool)0, (bool)1, int, __nv_bfloat16, float, float>(…"
+        },
+        {
+          "time_pct": 6.4,
+          "total_time_ns": 37032509,
+          "instances": 14,
+          "avg_ns": 2645179.2,
+          "median_ns": 2050320.0,
+          "name": "void cudnn::cnn::dgrad2d_grouped_direct_kernel<__nv_bfloat16, int, float, float, (bool)0, (bool)1, …"
+        },
+        {
+          "time_pct": 5.1,
+          "total_time_ns": 29434301,
+          "instances": 5412,
+          "avg_ns": 5438.7,
+          "median_ns": 4384.0,
+          "name": "void cudnn::engines_precompiled::nchwToNhwcKernel<__nv_bfloat16, __nv_bfloat16, float, (bool)0, (bo…"
+        },
+        {
+          "time_pct": 4.3,
+          "total_time_ns": 24861802,
+          "instances": 410,
+          "avg_ns": 60638.5,
+          "median_ns": 51712.5,
+          "name": "void cutlass__5x_cudnn::Kernel<cutlass__5x_cudnn::conv::kernel::ImplicitGemmConvolution<cutlass__5x…"
+        },
+        {
+          "time_pct": 3.6,
+          "total_time_ns": 20907001,
+          "instances": 354,
+          "avg_ns": 59059.3,
+          "median_ns": 58880.0,
+          "name": "void cutlass__5x_cudnn::Kernel<cutlass_tensorop_bf16_s16816dgrad_optimized_bf16_128x64_32x6_nhwc_un…"
+        },
+        {
+          "time_pct": 3.3,
+          "total_time_ns": 18790012,
+          "instances": 40,
+          "avg_ns": 469750.3,
+          "median_ns": 329600.0,
+          "name": "void dgrad_engine<__nv_bfloat16, (int)128, (int)6, (int)7, (int)3, (int)3, (int)5, (bool)0>(int, in…"
+        },
+        {
+          "time_pct": 3.0,
+          "total_time_ns": 17424961,
+          "instances": 24,
+          "avg_ns": 726040.0,
+          "median_ns": 576142.5,
+          "name": "void wgrad_alg0_engine<__nv_bfloat16, (int)128, (int)6, (int)7, (int)3, (int)3, (int)5, (bool)0, (i…"
+        },
+        {
+          "time_pct": 3.0,
+          "total_time_ns": 17218045,
+          "instances": 304,
+          "avg_ns": 56638.3,
+          "median_ns": 56848.0,
+          "name": "void cutlass__5x_cudnn::Kernel<cutlass_tensorop_bf16_s16816fprop_optimized_bf16_64x64_32x10_nhwc_al…"
+        },
+        {
+          "time_pct": 2.9,
+          "total_time_ns": 16652376,
+          "instances": 80,
+          "avg_ns": 208154.7,
+          "median_ns": 199984.0,
+          "name": "void implicit_convolve_sgemm<__nv_bfloat16, __nv_bfloat16, (int)128, (int)6, (int)7, (int)3, (int)3…"
+        },
+        {
+          "time_pct": 1.0,
+          "total_time_ns": 5738469,
+          "instances": 54,
+          "avg_ns": 106267.9,
+          "median_ns": 22256.0,
+          "name": "ncclDevKernel_Broadcast_RING_LL(ncclDevKernelArgsStorage<(unsigned long)4096>)"
+        }
+      ]
+    },
+    {
+      "world_size": 2,
+      "model": "resnet18",
+      "dtype": "float32",
+      "per_rank_batch_size": 128,
+      "global_batch_size": 256,
+      "source_file": "2gpu_resnet18_float32_nsys.txt",
+      "nccl_allreduce_kernel": {
+        "time_pct": 14.1,
+        "total_time_ns": 108082959,
+        "instances": 154,
+        "avg_ns": 701837.4,
+        "median_ns": 58064.0,
+        "name": "ncclDevKernel_AllReduce_Sum_f32_RING_LL(ncclDevKernelArgsStorage<(unsigned long)4096>)"
+      },
+      "nccl_broadcast_kernel": {
+        "time_pct": 0.8,
+        "total_time_ns": 6030045,
+        "instances": 54,
+        "avg_ns": 111667.5,
+        "median_ns": 28608.0,
+        "name": "ncclDevKernel_Broadcast_RING_LL(ncclDevKernelArgsStorage<(unsigned long)4096>)"
+      },
+      "top_cuda_apis": [
+        {
+          "time_pct": 28.9,
+          "total_time_ns": 353127451,
+          "num_calls": 70,
+          "avg_ns": 5044677.9,
+          "median_ns": 1677897.5,
+          "name": "cuLibraryLoadData"
+        },
+        {
+          "time_pct": 17.5,
+          "total_time_ns": 213911575,
+          "num_calls": 5686,
+          "avg_ns": 37620.7,
+          "median_ns": 4808.0,
+          "name": "cudaMemcpyAsync"
+        },
+        {
+          "time_pct": 14.6,
+          "total_time_ns": 178235389,
+          "num_calls": 326,
+          "avg_ns": 546734.3,
+          "median_ns": 293979.0,
+          "name": "cudaEventSynchronize"
+        },
+        {
+          "time_pct": 11.0,
+          "total_time_ns": 133997338,
+          "num_calls": 15035,
+          "avg_ns": 8912.4,
+          "median_ns": 3255.0,
+          "name": "cudaLaunchKernel"
+        },
+        {
+          "time_pct": 5.8,
+          "total_time_ns": 71180698,
+          "num_calls": 15179,
+          "avg_ns": 4689.4,
+          "median_ns": 821.0,
+          "name": "cudaMallocAsync_v11020"
+        },
+        {
+          "time_pct": 4.4,
+          "total_time_ns": 53748923,
+          "num_calls": 120,
+          "avg_ns": 447907.7,
+          "median_ns": 201920.0,
+          "name": "cuMemSetAccess"
+        },
+        {
+          "time_pct": 2.6,
+          "total_time_ns": 32343036,
+          "num_calls": 10,
+          "avg_ns": 3234303.6,
+          "median_ns": 58501.0,
+          "name": "cudaDeviceSynchronize"
+        },
+        {
+          "time_pct": 2.5,
+          "total_time_ns": 31113859,
+          "num_calls": 16,
+          "avg_ns": 1944616.2,
+          "median_ns": 1584912.5,
+          "name": "cuMemExportToShareableHandle"
+        }
+      ],
+      "top_and_nccl_gpu_kernels": [
+        {
+          "time_pct": 17.3,
+          "total_time_ns": 132868091,
+          "instances": 432,
+          "avg_ns": 307565.0,
+          "median_ns": 307071.0,
+          "name": "void wgrad_alg0_engine<float, (int)512, (int)6, (int)5, (int)3, (int)3, (int)3, (bool)0, (int)512>(…"
+        },
+        {
+          "time_pct": 14.1,
+          "total_time_ns": 108082959,
+          "instances": 154,
+          "avg_ns": 701837.4,
+          "median_ns": 58064.0,
+          "name": "ncclDevKernel_AllReduce_Sum_f32_RING_LL(ncclDevKernelArgsStorage<(unsigned long)4096>)"
+        },
+        {
+          "time_pct": 11.7,
+          "total_time_ns": 89474180,
+          "instances": 521,
+          "avg_ns": 171735.5,
+          "median_ns": 247488.0,
+          "name": "void implicit_convolve_sgemm<float, float, (int)1024, (int)5, (int)5, (int)3, (int)3, (int)3, (int)…"
+        },
+        {
+          "time_pct": 5.5,
+          "total_time_ns": 42254791,
+          "instances": 762,
+          "avg_ns": 55452.5,
+          "median_ns": 53920.0,
+          "name": "void cutlass::Kernel2<cutlass_80_simt_sgemm_128x32_8x5_nt_align1>(T1::Params)"
+        },
+        {
+          "time_pct": 3.9,
+          "total_time_ns": 30000202,
+          "instances": 108,
+          "avg_ns": 277779.6,
+          "median_ns": 273039.5,
+          "name": "void cudnn::detail::dgrad_alg1_engine<float, (int)512, (int)6, (int)5, (int)3, (int)3, (int)3, (boo…"
+        },
+        {
+          "time_pct": 3.8,
+          "total_time_ns": 28866404,
+          "instances": 1000,
+          "avg_ns": 28866.4,
+          "median_ns": 22544.0,
+          "name": "void cudnn::bn_bw_1C11_singleread<float, (int)512, (bool)1, (int)1, (int)2, (int)0>(cudnn::bn_bw_1C…"
+        },
+        {
+          "time_pct": 3.7,
+          "total_time_ns": 28402327,
+          "instances": 286,
+          "avg_ns": 99308.8,
+          "median_ns": 38400.0,
+          "name": "void cudnn::detail::dgrad_engine<float, (int)512, (int)6, (int)5, (int)3, (int)3, (int)3, (bool)0>(…"
+        },
+        {
+          "time_pct": 3.6,
+          "total_time_ns": 27360634,
+          "instances": 456,
+          "avg_ns": 60001.4,
+          "median_ns": 59599.5,
+          "name": "void cutlass::Kernel2<cutlass_80_simt_sgemm_128x32_8x5_nn_align1>(T1::Params)"
+        },
+        {
+          "time_pct": 3.0,
+          "total_time_ns": 23252162,
+          "instances": 278,
+          "avg_ns": 83640.9,
+          "median_ns": 52975.5,
+          "name": "void wgrad_alg0_engine<float, (int)128, (int)5, (int)5, (int)3, (int)3, (int)3, (bool)0, (int)512>(…"
+        },
+        {
+          "time_pct": 2.8,
+          "total_time_ns": 21504443,
+          "instances": 60,
+          "avg_ns": 358407.4,
+          "median_ns": 112159.5,
+          "name": "void cutlass::Kernel2<cutlass_100_simt_cgemm_64x32_16x4_nt_align1>(T1::Params)"
+        },
+        {
+          "time_pct": 0.8,
+          "total_time_ns": 6030045,
+          "instances": 54,
+          "avg_ns": 111667.5,
+          "median_ns": 28608.0,
+          "name": "ncclDevKernel_Broadcast_RING_LL(ncclDevKernelArgsStorage<(unsigned long)4096>)"
+        }
+      ]
+    }
+  ]
+}

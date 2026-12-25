@@ -1,0 +1,173 @@
+{
+  "environment": "Windows x86_64, i5-12400, MinGW GCC 15.1.0, CMake 3.31.10, OpenMP 4 threads, -O2 -DNDEBUG",
+  "ctest": {
+    "passed": 318,
+    "skipped": [
+      "CPU/TensorAcceleratorCopyTest.CopiesCPUToAccelerator",
+      "CPU/TensorAcceleratorCopyTest.CopiesAcceleratorToCPU",
+      "CPU/TensorAcceleratorCopyTest.CopiesWithinAccelerator",
+      "CPU/TensorAcceleratorCopyTest.CopiesAcrossAcceleratorDevices",
+      "CPU/AutogradElementwiseBackwardTest.SwiGLUAutocastBackward",
+      "CPU/AutogradElementwiseBackwardTest.BFloat16MulBroadcastBackwardLargeBlock",
+      "CPU/TransformerModuleTest.Embedding",
+      "CPU/TransformerModuleTest.LayerNorm",
+      "CPU/TransformerModuleTest.RMSNorm",
+      "CPU/TransformerModuleTest.GPT2MLP",
+      "CPU/TransformerModuleTest.SwiGLUMLP",
+      "CPU/TransformerModuleTest.StandardAttention",
+      "CPU/TransformerModuleTest.GPT2TransformerLayer",
+      "CPU/TransformerModuleTest.GPT2Model",
+      "CPU/TransformerModuleTest.LLaMA3Model",
+      "CPU/TransformerModuleTest.StateDict",
+      "CPU/Qwen3ArchitectureTest.AttentionRegistersQKNormParameters",
+      "CPU/Qwen3ArchitectureTest.QwenStyleModelForward"
+    ],
+    "failed": 0
+  },
+  "models": [
+    {
+      "model": "resnet18",
+      "checkpoint": {
+        "input": "synthetic",
+        "steps": [
+          2,
+          2
+        ],
+        "seed": 2026,
+        "checks": 168,
+        "max_abs": 0.0
+      },
+      "loss": [
+        [
+          2.366252899169922,
+          2.3662526607513428
+        ],
+        [
+          1.489760160446167,
+          1.4897441864013672
+        ],
+        [
+          0.9617875218391418,
+          0.9609887003898621
+        ],
+        [
+          0.3704594373703003,
+          0.36805260181427
+        ],
+        [
+          0.18977756798267365,
+          0.18833740055561066
+        ],
+        [
+          0.11092791706323624,
+          0.11149206757545471
+        ],
+        [
+          0.060673270374536514,
+          0.060910142958164215
+        ],
+        [
+          0.032076261937618256,
+          0.032058827579021454
+        ],
+        [
+          0.017753973603248596,
+          0.017736969515681267
+        ],
+        [
+          0.010818412527441978,
+          0.010838804766535759
+        ]
+      ],
+      "train_cli_resume": {
+        "device": "cpu",
+        "model": "resnet18",
+        "final_sha256": {
+          "lr_scheduler.ckpt": "67b4cf0a0439ee46c5be69e70ca6e4864ebacc797f07d57091ddff8bb176702a",
+          "metadata.json": "cfad14d4492a61760d390cddc7151cc37c2440c0efbd946d38dc038e22e03ea4",
+          "rank_000000/model.ckpt": "9a9a3e50092bc356d8d28d932225088bfffd80211350f051497528f6f1f33219",
+          "rank_000000/optimizer.ckpt": "a1c690c680cc25ff49f3b70fd94411da2b73b749e5ed3a5cc5b8341749bd3a4a",
+          "rng_state_rank_000000.ckpt": "e27c17646f6dcbe0ac33f515173c3391c447305afd45e55eead38c6dd08747fc",
+          "trainer_state.json": "31c23cc454b69db39cd3efab3f7ec9d7728a29a3256860d569baefa299a6a88e"
+        },
+        "mismatched_files": {
+          "2": [],
+          "4": []
+        }
+      },
+      "real_checkpoint": "model=resnet18 data=cifar10 steps=2+2 reload_diff=0.000000e+00 max_abs_diff=0.000000e+00 status=PASS"
+    },
+    {
+      "model": "mobilenetv2",
+      "checkpoint": {
+        "input": "synthetic",
+        "steps": [
+          2,
+          2
+        ],
+        "seed": 2026,
+        "checks": 424,
+        "max_abs": 0.0
+      },
+      "loss": [
+        [
+          2.2982025146484375,
+          2.2982020378112793
+        ],
+        [
+          2.2426764965057373,
+          2.2438392639160156
+        ],
+        [
+          2.279758930206299,
+          2.2986388206481934
+        ],
+        [
+          2.273800849914551,
+          2.2787115573883057
+        ],
+        [
+          2.2669992446899414,
+          2.2516109943389893
+        ],
+        [
+          2.1952261924743652,
+          2.2265937328338623
+        ],
+        [
+          2.1886706352233887,
+          2.1858601570129395
+        ],
+        [
+          2.1482503414154053,
+          2.135573387145996
+        ],
+        [
+          2.03678035736084,
+          2.012006998062134
+        ],
+        [
+          1.9082772731781006,
+          1.822637677192688
+        ]
+      ],
+      "train_cli_resume": {
+        "device": "cpu",
+        "model": "mobilenetv2",
+        "final_sha256": {
+          "lr_scheduler.ckpt": "67b4cf0a0439ee46c5be69e70ca6e4864ebacc797f07d57091ddff8bb176702a",
+          "metadata.json": "eff535ab2d53f3e6dcd9ad12a03f9b39f5a92e9c77ce905ae8b59d6f374cd5d9",
+          "rank_000000/model.ckpt": "d3086d93b409e82144d372ed5655928fa8d5cdee5ba107ccd216abdb2b0ff378",
+          "rank_000000/optimizer.ckpt": "e72c8d292be406b8642bebe4289c86181d5059ecfcfb63fd6911fe14c92400f8",
+          "rng_state_rank_000000.ckpt": "2cf0a7afe8323f5e6cf63b68184b4aceeb8301d329f674de7ecd011fc3cb4909",
+          "trainer_state.json": "31c23cc454b69db39cd3efab3f7ec9d7728a29a3256860d569baefa299a6a88e"
+        },
+        "mismatched_files": {
+          "2": [],
+          "4": []
+        }
+      },
+      "real_checkpoint": "model=mobilenetv2 data=cifar10 steps=2+2 reload_diff=0.000000e+00 max_abs_diff=0.000000e+00 status=PASS"
+    }
+  ]
+}
