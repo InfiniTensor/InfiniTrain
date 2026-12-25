@@ -459,4 +459,6 @@ std::shared_ptr<infini_train::HookHandle> Function::RegisterBackwardPostHook(
   return std::make_shared<FunctionHookHandleImpl<FunctionPostHook>>(
       &backward_post_hooks_, backward_post_hooks_.size() - 1);
 }
+bool Function::AllowsNonContiguousInputs() const { return false; }
+bool Function::IsLayoutOnlyView() const { return false; }
 }  // namespace infini_train::autograd

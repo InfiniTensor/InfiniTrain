@@ -1,5 +1,9 @@
 #include "infini_train/include/autograd/transform.h"
 
+#include <stddef.h>
+
+#include <ostream>
+#include <unordered_map>
 #include <utility>
 
 #include "glog/logging.h"
@@ -446,4 +450,15 @@ std::vector<std::shared_ptr<Tensor>> Expand::Backward(
   return {grad};
 }
 
+bool Transpose::AllowsNonContiguousInputs() const { return true; }
+bool Transpose::IsLayoutOnlyView() const { return true; }
+bool RepeatInterleave::AllowsNonContiguousInputs() const { return true; }
+bool Squeeze::AllowsNonContiguousInputs() const { return true; }
+bool Squeeze::IsLayoutOnlyView() const { return true; }
+bool Slice::AllowsNonContiguousInputs() const { return true; }
+bool Slice::IsLayoutOnlyView() const { return true; }
+bool Permute::AllowsNonContiguousInputs() const { return true; }
+bool Permute::IsLayoutOnlyView() const { return true; }
+bool Expand::AllowsNonContiguousInputs() const { return true; }
+bool Expand::IsLayoutOnlyView() const { return true; }
 }  // namespace infini_train::autograd

@@ -642,4 +642,31 @@ std::vector<std::shared_ptr<Tensor>> Div::Backward(
               {device, "DivBackward"}, grad_output, a, b);
   return {grad_a, grad_b};
 }
+bool Neg::AllowsNonContiguousInputs() const { return true; }
+bool Reciprocal::AllowsNonContiguousInputs() const { return true; }
+bool Sin::AllowsNonContiguousInputs() const { return true; }
+bool Cos::AllowsNonContiguousInputs() const { return true; }
+bool Tanh::AllowsNonContiguousInputs() const { return true; }
+bool Pow::AllowsNonContiguousInputs() const { return true; }
+bool Rsqrt::AllowsNonContiguousInputs() const { return true; }
+bool Exp::AllowsNonContiguousInputs() const { return true; }
+bool Log::AllowsNonContiguousInputs() const { return true; }
+bool Equals::AllowsNonContiguousInputs() const { return true; }
+bool EqualsScalar::AllowsNonContiguousInputs() const { return true; }
+bool Lt::AllowsNonContiguousInputs() const { return true; }
+bool LtScalar::AllowsNonContiguousInputs() const { return true; }
+bool Le::AllowsNonContiguousInputs() const { return true; }
+bool LeScalar::AllowsNonContiguousInputs() const { return true; }
+bool Gt::AllowsNonContiguousInputs() const { return true; }
+bool GtScalar::AllowsNonContiguousInputs() const { return true; }
+bool Ge::AllowsNonContiguousInputs() const { return true; }
+bool GeScalar::AllowsNonContiguousInputs() const { return true; }
+bool And::AllowsNonContiguousInputs() const { return true; }
+bool Or::AllowsNonContiguousInputs() const { return true; }
+bool Add::AllowsNonContiguousInputs() const { return true; }
+bool AddScalar::AllowsNonContiguousInputs() const { return true; }
+bool Sub::AllowsNonContiguousInputs() const { return true; }
+bool Mul::AllowsNonContiguousInputs() const { return true; }
+bool MulScalar::AllowsNonContiguousInputs() const { return true; }
+bool Div::AllowsNonContiguousInputs() const { return true; }
 }  // namespace infini_train::autograd

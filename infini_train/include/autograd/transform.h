@@ -51,8 +51,8 @@ class Transpose : public Function {
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
   // Transpose only swaps layout metadata and must not materialize its input.
-  bool AllowsNonContiguousInputs() const override { return true; }
-  bool IsLayoutOnlyView() const override { return true; }
+  bool AllowsNonContiguousInputs() const override;
+  bool IsLayoutOnlyView() const override;
 
  private:
   int64_t dim0_ = 0;
@@ -91,7 +91,7 @@ class RepeatInterleave : public Function {
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
   // The CPU and CUDA kernels read strided inputs through their layout metadata.
-  bool AllowsNonContiguousInputs() const override { return true; }
+  bool AllowsNonContiguousInputs() const override;
 
  private:
   int64_t repeat_ = 0;
@@ -114,8 +114,8 @@ class Squeeze : public Function {
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
   // Removing a size-1 dimension only rewrites layout metadata.
-  bool AllowsNonContiguousInputs() const override { return true; }
-  bool IsLayoutOnlyView() const override { return true; }
+  bool AllowsNonContiguousInputs() const override;
+  bool IsLayoutOnlyView() const override;
 
  private:
   const int64_t dim_ = 0;
@@ -197,8 +197,8 @@ class Slice : public Function {
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
   // Slicing only rewrites layout metadata and must not materialize its input.
-  bool AllowsNonContiguousInputs() const override { return true; }
-  bool IsLayoutOnlyView() const override { return true; }
+  bool AllowsNonContiguousInputs() const override;
+  bool IsLayoutOnlyView() const override;
 
  private:
   const std::vector<int64_t> starts_;
@@ -218,8 +218,8 @@ class Permute : public Function {
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
   // Permute only reorders layout metadata and must not materialize its input.
-  bool AllowsNonContiguousInputs() const override { return true; }
-  bool IsLayoutOnlyView() const override { return true; }
+  bool AllowsNonContiguousInputs() const override;
+  bool IsLayoutOnlyView() const override;
 
  private:
   const std::vector<int64_t> perm_;
@@ -240,8 +240,8 @@ class Expand : public Function {
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
   // Expand broadcasts through zero strides and must not materialize its input.
-  bool AllowsNonContiguousInputs() const override { return true; }
-  bool IsLayoutOnlyView() const override { return true; }
+  bool AllowsNonContiguousInputs() const override;
+  bool IsLayoutOnlyView() const override;
 
  private:
   const std::vector<int64_t> sizes_;

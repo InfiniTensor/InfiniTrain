@@ -1,7 +1,10 @@
+#include <stddef.h>
+
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <numeric>
+#include <ostream>
 #include <vector>
 
 #include "glog/logging.h"

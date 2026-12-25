@@ -1,5 +1,6 @@
 #include "infini_train/include/utils/stride_feedback.h"
 
+#include <compare>
 #include <cstdlib>
 #include <map>
 #include <mutex>

@@ -137,4 +137,5 @@ std::vector<std::shared_ptr<Tensor>> Linear::Backward(
     return {grad_input, grad_weight};
   }
 }
+bool Linear::AllowsNonContiguousInputs() const { return true; }
 }  // namespace infini_train::autograd

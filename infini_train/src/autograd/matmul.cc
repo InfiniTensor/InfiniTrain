@@ -95,4 +95,5 @@ std::vector<std::shared_ptr<Tensor>> Matmul::Backward(
 
   return {grad_input, grad_other};
 }
+bool Matmul::AllowsNonContiguousInputs() const { return true; }
 }  // namespace infini_train::autograd

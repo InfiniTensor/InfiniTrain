@@ -30,7 +30,7 @@ class NoOp : public Function {
 
   // NoOp reinterprets or gathers the layout itself, so it must receive the
   // original strided tensor.
-  bool AllowsNonContiguousInputs() const override { return true; }
+  bool AllowsNonContiguousInputs() const override;
 
  private:
   const std::vector<int64_t> output_dims_;

@@ -23,7 +23,7 @@ class Neg : public Function {
   std::vector<std::shared_ptr<Tensor>> Backward(
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
-  bool AllowsNonContiguousInputs() const override { return true; }
+  bool AllowsNonContiguousInputs() const override;
 };
 
 class Reciprocal : public Function {
@@ -40,7 +40,7 @@ class Reciprocal : public Function {
   std::vector<std::shared_ptr<Tensor>> Backward(
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
-  bool AllowsNonContiguousInputs() const override { return true; }
+  bool AllowsNonContiguousInputs() const override;
 };
 
 class Sin : public Function {
@@ -57,7 +57,7 @@ class Sin : public Function {
   std::vector<std::shared_ptr<Tensor>> Backward(
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
-  bool AllowsNonContiguousInputs() const override { return true; }
+  bool AllowsNonContiguousInputs() const override;
 };
 
 class Cos : public Function {
@@ -74,7 +74,7 @@ class Cos : public Function {
   std::vector<std::shared_ptr<Tensor>> Backward(
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
-  bool AllowsNonContiguousInputs() const override { return true; }
+  bool AllowsNonContiguousInputs() const override;
 };
 
 class Tanh : public Function {
@@ -91,7 +91,7 @@ class Tanh : public Function {
   std::vector<std::shared_ptr<Tensor>> Backward(
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
-  bool AllowsNonContiguousInputs() const override { return true; }
+  bool AllowsNonContiguousInputs() const override;
 };
 
 class Pow : public Function {
@@ -113,7 +113,7 @@ class Pow : public Function {
   const float exponent_ = 0.0f;
   const bool scalar_is_base_ = false;
 
-  bool AllowsNonContiguousInputs() const override { return true; }
+  bool AllowsNonContiguousInputs() const override;
 };
 
 class Rsqrt : public Function {
@@ -130,7 +130,7 @@ class Rsqrt : public Function {
   std::vector<std::shared_ptr<Tensor>> Backward(
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
-  bool AllowsNonContiguousInputs() const override { return true; }
+  bool AllowsNonContiguousInputs() const override;
 };
 
 class Exp : public Function {
@@ -147,7 +147,7 @@ class Exp : public Function {
   std::vector<std::shared_ptr<Tensor>> Backward(
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
-  bool AllowsNonContiguousInputs() const override { return true; }
+  bool AllowsNonContiguousInputs() const override;
 };
 
 class Log : public Function {
@@ -164,7 +164,7 @@ class Log : public Function {
   std::vector<std::shared_ptr<Tensor>> Backward(
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
-  bool AllowsNonContiguousInputs() const override { return true; }
+  bool AllowsNonContiguousInputs() const override;
 };
 
 class Equals : public Function {
@@ -178,7 +178,7 @@ class Equals : public Function {
   std::vector<std::shared_ptr<Tensor>> Backward(
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
-  bool AllowsNonContiguousInputs() const override { return true; }
+  bool AllowsNonContiguousInputs() const override;
 };
 
 class EqualsScalar : public Function {
@@ -195,7 +195,7 @@ class EqualsScalar : public Function {
  private:
   const float scalar_ = 0.0f;
 
-  bool AllowsNonContiguousInputs() const override { return true; }
+  bool AllowsNonContiguousInputs() const override;
 };
 
 class Lt : public Function {
@@ -209,7 +209,7 @@ class Lt : public Function {
   std::vector<std::shared_ptr<Tensor>> Backward(
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
-  bool AllowsNonContiguousInputs() const override { return true; }
+  bool AllowsNonContiguousInputs() const override;
 };
 
 class LtScalar : public Function {
@@ -226,7 +226,7 @@ class LtScalar : public Function {
  private:
   const float scalar_ = 0.0f;
 
-  bool AllowsNonContiguousInputs() const override { return true; }
+  bool AllowsNonContiguousInputs() const override;
 };
 
 class Le : public Function {
@@ -240,7 +240,7 @@ class Le : public Function {
   std::vector<std::shared_ptr<Tensor>> Backward(
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
-  bool AllowsNonContiguousInputs() const override { return true; }
+  bool AllowsNonContiguousInputs() const override;
 };
 
 class LeScalar : public Function {
@@ -257,7 +257,7 @@ class LeScalar : public Function {
  private:
   const float scalar_ = 0.0f;
 
-  bool AllowsNonContiguousInputs() const override { return true; }
+  bool AllowsNonContiguousInputs() const override;
 };
 
 class Gt : public Function {
@@ -271,7 +271,7 @@ class Gt : public Function {
   std::vector<std::shared_ptr<Tensor>> Backward(
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
-  bool AllowsNonContiguousInputs() const override { return true; }
+  bool AllowsNonContiguousInputs() const override;
 };
 
 class GtScalar : public Function {
@@ -288,7 +288,7 @@ class GtScalar : public Function {
  private:
   const float scalar_ = 0.0f;
 
-  bool AllowsNonContiguousInputs() const override { return true; }
+  bool AllowsNonContiguousInputs() const override;
 };
 
 class Ge : public Function {
@@ -302,7 +302,7 @@ class Ge : public Function {
   std::vector<std::shared_ptr<Tensor>> Backward(
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
-  bool AllowsNonContiguousInputs() const override { return true; }
+  bool AllowsNonContiguousInputs() const override;
 };
 
 class GeScalar : public Function {
@@ -319,7 +319,7 @@ class GeScalar : public Function {
  private:
   const float scalar_ = 0.0f;
 
-  bool AllowsNonContiguousInputs() const override { return true; }
+  bool AllowsNonContiguousInputs() const override;
 };
 
 class And : public Function {
@@ -333,7 +333,7 @@ class And : public Function {
   std::vector<std::shared_ptr<Tensor>> Backward(
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
-  bool AllowsNonContiguousInputs() const override { return true; }
+  bool AllowsNonContiguousInputs() const override;
 };
 
 class Or : public Function {
@@ -347,7 +347,7 @@ class Or : public Function {
   std::vector<std::shared_ptr<Tensor>> Backward(
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
-  bool AllowsNonContiguousInputs() const override { return true; }
+  bool AllowsNonContiguousInputs() const override;
 };
 
 class Add : public Function {
@@ -368,7 +368,7 @@ class Add : public Function {
   std::vector<int64_t> a_dims_;
   std::vector<int64_t> b_dims_;
 
-  bool AllowsNonContiguousInputs() const override { return true; }
+  bool AllowsNonContiguousInputs() const override;
 };
 
 class AddScalar : public Function {
@@ -385,7 +385,7 @@ class AddScalar : public Function {
  private:
   const float scalar_ = 0.0f;
 
-  bool AllowsNonContiguousInputs() const override { return true; }
+  bool AllowsNonContiguousInputs() const override;
 };
 
 class Sub : public Function {
@@ -406,7 +406,7 @@ class Sub : public Function {
   std::vector<int64_t> a_dims_;
   std::vector<int64_t> b_dims_;
 
-  bool AllowsNonContiguousInputs() const override { return true; }
+  bool AllowsNonContiguousInputs() const override;
 };
 
 class Mul : public Function {
@@ -423,7 +423,7 @@ class Mul : public Function {
   std::vector<std::shared_ptr<Tensor>> Backward(
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
-  bool AllowsNonContiguousInputs() const override { return true; }
+  bool AllowsNonContiguousInputs() const override;
 };
 
 class MulScalar : public Function {
@@ -440,7 +440,7 @@ class MulScalar : public Function {
  private:
   const float scalar_ = 0.0f;
 
-  bool AllowsNonContiguousInputs() const override { return true; }
+  bool AllowsNonContiguousInputs() const override;
 };
 
 class Div : public Function {
@@ -457,7 +457,7 @@ class Div : public Function {
   std::vector<std::shared_ptr<Tensor>> Backward(
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
-  bool AllowsNonContiguousInputs() const override { return true; }
+  bool AllowsNonContiguousInputs() const override;
 };
 
 }  // namespace infini_train::autograd

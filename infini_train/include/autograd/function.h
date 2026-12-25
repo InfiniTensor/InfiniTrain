@@ -110,11 +110,11 @@ class Function : public std::enable_shared_from_this<Function> {
   // Most kernels assume a dense layout, so Apply() materializes non-contiguous
   // tensors before calling Forward()/Backward(). Functions that only rearrange
   // layout metadata override this to keep their inputs untouched.
-  virtual bool AllowsNonContiguousInputs() const { return false; }
+  virtual bool AllowsNonContiguousInputs() const;
 
   // True for functions that only rewrite layout metadata and never read the
   // data, so strided inputs stay views on every backend.
-  virtual bool IsLayoutOnlyView() const { return false; }
+  virtual bool IsLayoutOnlyView() const;
 
   std::vector<std::shared_ptr<Tensor>> Apply(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors);

@@ -28,7 +28,7 @@ class Matmul : public Function {
 
   // The Matmul kernels consume strided operands directly and materialize only
   // the layouts they cannot express, so Apply() must not copy them first.
-  bool AllowsNonContiguousInputs() const override { return true; }
+  bool AllowsNonContiguousInputs() const override;
 
  private:
   int64_t out_features_ = 0;

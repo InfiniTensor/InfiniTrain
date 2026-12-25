@@ -65,4 +65,5 @@ std::vector<std::shared_ptr<Tensor>> NoOp::Backward(
       {device, "NoOpBackward"}, input_dims_, grad_output)};
 }
 
+bool NoOp::AllowsNonContiguousInputs() const { return true; }
 }  // namespace infini_train::autograd

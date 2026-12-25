@@ -50,7 +50,7 @@ class Linear : public Function {
 
   // The Linear kernels consume strided operands directly and materialize only
   // the layouts they cannot express, so Apply() must not copy them first.
-  bool AllowsNonContiguousInputs() const override { return true; }
+  bool AllowsNonContiguousInputs() const override;
 
  private:
   bool bias_ = false;
