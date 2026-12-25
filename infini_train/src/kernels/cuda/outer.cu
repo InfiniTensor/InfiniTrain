@@ -1,3 +1,4 @@
+#include <cstdint>
 #include <memory>
 #include <tuple>
 #include <vector>
@@ -17,30 +18,47 @@ namespace infini_train::kernels::cuda {
 std::shared_ptr<Tensor> OuterForward(const std::shared_ptr<Tensor> &input,
                                      const std::shared_ptr<Tensor> &other) {
   /*
-  Computes outer product: output[i, j] = input[i] * other[j]
-  Equivalent to: input: [M, 1], other: [1, N] → output: [M, N]
+  Computes outer product for 1D [M] x [N] -> [M, N] or batched
+  [B, M] x [B, N] -> [B, M, N].
   */
+  CHECK(input->IsContiguous()) << "CUDA OuterForward requires contiguous input";
+  CHECK(other->IsContiguous()) << "CUDA OuterForward requires contiguous other";
 
   const auto &in_dims = input->Dims();
   const auto &ot_dims = other->Dims();
-  // TODO(zbl): support batched outer?
-  CHECK_EQ(in_dims.size(), 1);
-  CHECK_EQ(ot_dims.size(), 1);
+  CHECK_EQ(in_dims.size(), ot_dims.size())
+      << "CUDA OuterForward: input and other must have the same rank";
+  CHECK(in_dims.size() == 1u || in_dims.size() == 2u)
+      << "CUDA OuterForward: only 1D and 2D (batched) tensors are supported";
 
-  const int64_t M = in_dims[0];
-  const int64_t N = ot_dims[0];
+  const bool batched = (in_dims.size() == 2u);
+  const int64_t B = batched ? in_dims[0] : 1;
+  if (batched) {
+    CHECK_EQ(ot_dims[0], B) << "CUDA OuterForward: batch dimensions must match";
+  }
+  const int64_t M = batched ? in_dims[1] : in_dims[0];
+  const int64_t N = batched ? ot_dims[1] : ot_dims[0];
 
-  auto dtype = input->Dtype();
-  auto output = std::make_shared<Tensor>(std::vector<int64_t>{M, N}, dtype,
-                                         input->GetDevice());
+  const auto dtype = PromoteDataTypes(input->Dtype(), other->Dtype());
+  CHECK(dtype == DataType::kFLOAT32 || dtype == DataType::kBFLOAT16)
+      << "CUDA OuterForward: unsupported dtype";
+
+  auto input_promoted = input->Dtype() == dtype
+                            ? input
+                            : std::make_shared<Tensor>(input->To(dtype));
+  auto other_promoted = other->Dtype() == dtype
+                            ? other
+                            : std::make_shared<Tensor>(other->To(dtype));
+
+  const std::vector<int64_t> out_dims =
+      batched ? std::vector<int64_t>{B, M, N} : std::vector<int64_t>{M, N};
+  auto output = std::make_shared<Tensor>(out_dims, dtype, input->GetDevice());
+  if (B == 0 || M == 0 || N == 0) {
+    return output;
+  }
 
   auto device = input->GetDevice();
-
-  // reinterpret input: [M] as column vector [M, 1]
-  // reinterpret other: [N] as row vector [1, N]
-  // output[M, N] = input[M, 1] * other.T[1, N]
-  // output.T[N, M] = other[N, 1] * input.T[1, M]
-  // This is a GEMM with k=1: C[N,M] = A[N,1] * B[1,M]
+  // Column-major cuBLAS: C[N, M] = A[N, 1] * B[1, M] for each batch item.
   Dispatcher::Instance().Call<void>({device.type(), "Gemm"}, device,
                                     GemmParams{
                                         .trans_a = GemmTranspose::kNoTranspose,
@@ -48,15 +66,18 @@ std::shared_ptr<Tensor> OuterForward(const std::shared_ptr<Tensor> &input,
                                         .m = static_cast<int>(N),
                                         .n = static_cast<int>(M),
                                         .k = 1,
-                                        .A = other->DataPtr(),
+                                        .A = other_promoted->DataPtr(),
                                         .lda = static_cast<int>(N),
-                                        .B = input->DataPtr(),
+                                        .B = input_promoted->DataPtr(),
                                         .ldb = 1,
                                         .C = output->DataPtr(),
                                         .ldc = static_cast<int>(N),
                                         .alpha = 1.0f,
                                         .beta = 0.0f,
-                                        .batch_count = 1,
+                                        .batch_count = static_cast<int>(B),
+                                        .stride_a = B > 1 ? N : 0,
+                                        .stride_b = B > 1 ? M : 0,
+                                        .stride_c = B > 1 ? M * N : 0,
                                         .input_dtype = dtype,
                                         .output_dtype = dtype,
                                     });
@@ -68,23 +89,50 @@ std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> OuterBackward(
     const std::shared_ptr<Tensor> &input, const std::shared_ptr<Tensor> &other,
     const std::shared_ptr<Tensor> &grad_output) {
   /*
-  grad_input: [M] = grad_output: [M, N] × other: [N]
-  grad_other: [N] = grad_output.T: [N, M] × input: [M]
+  For each batch element:
+    grad_input[M] = grad_output[M, N] x other[N]
+    grad_other[N] = grad_output.T[N, M] x input[M]
   */
-  const int64_t M = input->Dims()[0];
-  const int64_t N = other->Dims()[0];
-  // TODO(zbl): support batched outer?
-  CHECK_EQ(grad_output->Dims().size(), 2);
-  CHECK_EQ(grad_output->Dims()[0], M);
-  CHECK_EQ(grad_output->Dims()[1], N);
+  CHECK(input->IsContiguous())
+      << "CUDA OuterBackward requires contiguous input";
+  CHECK(other->IsContiguous())
+      << "CUDA OuterBackward requires contiguous other";
+  CHECK(grad_output->IsContiguous())
+      << "CUDA OuterBackward requires contiguous grad_output";
 
-  auto input_dtype = input->Dtype();
-  auto other_dtype = other->Dtype();
-  auto grad_output_dtype = grad_output->Dtype();
+  const auto &in_dims = input->Dims();
+  const auto &ot_dims = other->Dims();
+  const auto &go_dims = grad_output->Dims();
+  CHECK_EQ(in_dims.size(), ot_dims.size())
+      << "CUDA OuterBackward: input and other must have the same rank";
+  CHECK(in_dims.size() == 1u || in_dims.size() == 2u)
+      << "CUDA OuterBackward: only 1D and 2D (batched) tensors are supported";
 
-  // Compute dtype determined by saved tensors (forward compute dtype), not
-  // grad_output
-  DataType promoted_type = PromoteDataTypes(input_dtype, other_dtype);
+  const bool batched = (in_dims.size() == 2u);
+  const int64_t B = batched ? in_dims[0] : 1;
+  const int64_t M = batched ? in_dims[1] : in_dims[0];
+  const int64_t N = batched ? ot_dims[1] : ot_dims[0];
+  if (batched) {
+    CHECK_EQ(ot_dims[0], B)
+        << "CUDA OuterBackward: batch dimensions must match";
+    CHECK_EQ(go_dims.size(), 3u);
+    CHECK_EQ(go_dims[0], B);
+    CHECK_EQ(go_dims[1], M);
+    CHECK_EQ(go_dims[2], N);
+  } else {
+    CHECK_EQ(go_dims.size(), 2u);
+    CHECK_EQ(go_dims[0], M);
+    CHECK_EQ(go_dims[1], N);
+  }
+
+  const auto input_dtype = input->Dtype();
+  const auto other_dtype = other->Dtype();
+  const auto grad_output_dtype = grad_output->Dtype();
+  // Compute dtype determined by saved tensors (forward compute dtype).
+  const DataType promoted_type = PromoteDataTypes(input_dtype, other_dtype);
+  CHECK(promoted_type == DataType::kFLOAT32 ||
+        promoted_type == DataType::kBFLOAT16)
+      << "CUDA OuterBackward: unsupported dtype";
 
   auto input_promoted =
       input_dtype == promoted_type
@@ -100,102 +148,74 @@ std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> OuterBackward(
           : std::make_shared<Tensor>(grad_output->To(promoted_type));
 
   // For bf16 compute, output in fp32 to preserve accumulation precision.
-  auto output_dtype = (promoted_type == DataType::kBFLOAT16)
-                          ? DataType::kFLOAT32
-                          : promoted_type;
-  auto grad_input = std::make_shared<Tensor>(
-      std::vector<int64_t>{M}, output_dtype, grad_output->GetDevice());
-  auto grad_other = std::make_shared<Tensor>(
-      std::vector<int64_t>{N}, output_dtype, grad_output->GetDevice());
+  const auto output_dtype = (promoted_type == DataType::kBFLOAT16)
+                                ? DataType::kFLOAT32
+                                : promoted_type;
+  auto grad_input =
+      std::make_shared<Tensor>(in_dims, output_dtype, grad_output->GetDevice());
+  auto grad_other =
+      std::make_shared<Tensor>(ot_dims, output_dtype, grad_output->GetDevice());
+
+  if (B == 0 || M == 0 || N == 0) {
+    if (grad_input->NumElements() > 0) {
+      grad_input->Fill(0.0f);
+    }
+    if (grad_other->NumElements() > 0) {
+      grad_other->Fill(0.0f);
+    }
+    return {grad_input, grad_other};
+  }
 
   auto device = input->GetDevice();
+  // Unified strided-batched Gemm path for FP32 and BF16:
+  // grad_input.T[1, M] = other.T[1, N] * grad_output.T[N, M]
+  Dispatcher::Instance().Call<void>({device.type(), "Gemm"}, device,
+                                    GemmParams{
+                                        .trans_a = GemmTranspose::kNoTranspose,
+                                        .trans_b = GemmTranspose::kNoTranspose,
+                                        .m = 1,
+                                        .n = static_cast<int>(M),
+                                        .k = static_cast<int>(N),
+                                        .A = other_promoted->DataPtr(),
+                                        .lda = 1,
+                                        .B = grad_output_promoted->DataPtr(),
+                                        .ldb = static_cast<int>(N),
+                                        .C = grad_input->DataPtr(),
+                                        .ldc = 1,
+                                        .alpha = 1.0f,
+                                        .beta = 0.0f,
+                                        .batch_count = static_cast<int>(B),
+                                        .stride_a = B > 1 ? N : 0,
+                                        .stride_b = B > 1 ? M * N : 0,
+                                        .stride_c = B > 1 ? M : 0,
+                                        .input_dtype = promoted_type,
+                                        .output_dtype = output_dtype,
+                                    });
 
-  switch (promoted_type) {
-    case DataType::kFLOAT32: {
-      // grad_input[M] = grad_output[M, N] × other[N]
-      SgemvCuda(
-          device,
-          SgemvParams{
-              .trans = GemmTranspose::kTranspose,
-              .m = static_cast<int>(N),
-              .n = static_cast<int>(M),
-              .A = static_cast<const float *>(grad_output_promoted->DataPtr()),
-              .lda = static_cast<int>(N),
-              .x = static_cast<const float *>(other_promoted->DataPtr()),
-              .y = static_cast<float *>(grad_input->DataPtr()),
-          });
-
-      // grad_other[N] = grad_output.T[N, M] × input[M]
-      SgemvCuda(
-          device,
-          SgemvParams{
-              .trans = GemmTranspose::kNoTranspose,
-              .m = static_cast<int>(N),
-              .n = static_cast<int>(M),
-              .A = static_cast<const float *>(grad_output_promoted->DataPtr()),
-              .lda = static_cast<int>(N),
-              .x = static_cast<const float *>(input_promoted->DataPtr()),
-              .y = static_cast<float *>(grad_other->DataPtr()),
-          });
-      break;
-    }
-    case DataType::kBFLOAT16: {
-      // bf16: cublasSgemv does not support bf16; use Gemm (GEMM with k=M or
-      // k=N).
-
-      // grad_input[M] = grad_output[M, N] × other[N]
-      // grad_input.T[1, M] = other.T[1, N] × grad_output.T[N, M]
-      // C[1,M] = A[1,N] * B[N,M]
-      Dispatcher::Instance().Call<void>(
-          {device.type(), "Gemm"}, device,
-          GemmParams{
-              .trans_a = GemmTranspose::kNoTranspose,
-              .trans_b = GemmTranspose::kNoTranspose,
-              .m = 1,
-              .n = static_cast<int>(M),
-              .k = static_cast<int>(N),
-              .A = other_promoted->DataPtr(),
-              .lda = 1,
-              .B = grad_output_promoted->DataPtr(),
-              .ldb = static_cast<int>(N),
-              .C = grad_input->DataPtr(),
-              .ldc = 1,
-              .alpha = 1.0f,
-              .beta = 0.0f,
-              .batch_count = 1,
-              .input_dtype = promoted_type,
-              .output_dtype = output_dtype,
-          });
-
-      // grad_other[N] = grad_output.T[N, M] × input[M]
-      // grad_other.T[1, N] = input.T[1, M] × grad_output[M, N]
-      // C[1,N] = A[1,M] * B[M,N]  (B stored as grad_output.T[N,M], so ldb=N,
-      // trans_b=T)
-      Dispatcher::Instance().Call<void>(
-          {device.type(), "Gemm"}, device,
-          GemmParams{
-              .trans_a = GemmTranspose::kNoTranspose,
-              .trans_b = GemmTranspose::kTranspose,
-              .m = 1,
-              .n = static_cast<int>(N),
-              .k = static_cast<int>(M),
-              .A = input_promoted->DataPtr(),
-              .lda = 1,
-              .B = grad_output_promoted->DataPtr(),
-              .ldb = static_cast<int>(N),
-              .C = grad_other->DataPtr(),
-              .ldc = 1,
-              .alpha = 1.0f,
-              .beta = 0.0f,
-              .batch_count = 1,
-              .input_dtype = promoted_type,
-              .output_dtype = output_dtype,
-          });
-      break;
-    }
-    default:
-      LOG(FATAL) << "CUDA OuterBackward: unsupported dtype";
-  }
+  // grad_other.T[1, N] = input.T[1, M] * grad_output[M, N]
+  // (B stored as grad_output.T[N, M], so ldb = N, trans_b = T)
+  Dispatcher::Instance().Call<void>({device.type(), "Gemm"}, device,
+                                    GemmParams{
+                                        .trans_a = GemmTranspose::kNoTranspose,
+                                        .trans_b = GemmTranspose::kTranspose,
+                                        .m = 1,
+                                        .n = static_cast<int>(N),
+                                        .k = static_cast<int>(M),
+                                        .A = input_promoted->DataPtr(),
+                                        .lda = 1,
+                                        .B = grad_output_promoted->DataPtr(),
+                                        .ldb = static_cast<int>(N),
+                                        .C = grad_other->DataPtr(),
+                                        .ldc = 1,
+                                        .alpha = 1.0f,
+                                        .beta = 0.0f,
+                                        .batch_count = static_cast<int>(B),
+                                        .stride_a = B > 1 ? M : 0,
+                                        .stride_b = B > 1 ? M * N : 0,
+                                        .stride_c = B > 1 ? N : 0,
+                                        .input_dtype = promoted_type,
+                                        .output_dtype = output_dtype,
+                                    });
 
   return {grad_input, grad_other};
 }
