@@ -38,6 +38,7 @@ inline void SanitizeLLaMA3Config(const nn::TransformerConfig &c) {
   CHECK_EQ(c.n_embd % c.n_head, 0) << "n_embd must be divisible by n_head";
   CHECK(c.position_embedding_type == nn::PositionEmbeddingType::kRoPE)
       << "LLaMA-3 requires RoPE position embedding";
+  CHECK(!c.use_scaled_rope) << "LLaMA-3 scaled RoPE is not implemented";
   CHECK(c.activation_type == nn::MLPType::kSwiGLU)
       << "LLaMA-3 requires SwiGLU activation";
   CHECK(c.norm_type == nn::NormType::kRMSNorm) << "LLaMA-3 requires RMSNorm";
