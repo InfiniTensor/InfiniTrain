@@ -12,6 +12,7 @@
 
 #include "glog/logging.h"
 
+#include "infini_train/include/common/common.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
@@ -215,14 +216,39 @@ std::shared_ptr<Tensor> RepeatInterleaveForward(
   const auto *input_ptr = static_cast<const std::byte *>(input->DataPtr());
   auto *output_ptr = static_cast<std::byte *>(output->DataPtr());
 
-  for (int64_t o = 0; o < outer; ++o) {
-    for (int64_t i = 0; i < dim_size; ++i) {
-      for (int r = 0; r < repeat; ++r) {
-        std::memcpy(output_ptr + ((o * dim_size * repeat + i * repeat + r) *
-                                  inner * elem_size),
-                    input_ptr + ((o * dim_size + i) * inner * elem_size),
-                    elem_size * inner);
+  if (input->IsContiguous()) {
+    for (int64_t o = 0; o < outer; ++o) {
+      for (int64_t i = 0; i < dim_size; ++i) {
+        for (int64_t r = 0; r < repeat; ++r) {
+          std::memcpy(output_ptr + ((o * dim_size * repeat + i * repeat + r) *
+                                    inner * elem_size),
+                      input_ptr + ((o * dim_size + i) * inner * elem_size),
+                      elem_size * inner);
+        }
       }
+    }
+    return output;
+  }
+
+  // Strided input: read each logical element through the layout metadata.
+  const auto in_strides = input->Strides();
+  const int64_t total = output->NumElements();
+  std::vector<int64_t> coord(output_dims.size(), 0);
+  for (int64_t out_idx = 0; out_idx < total; ++out_idx) {
+    int64_t in_offset = 0;
+    for (size_t d = 0; d < output_dims.size(); ++d) {
+      const int64_t in_coord =
+          static_cast<int64_t>(d) == dim ? coord[d] / repeat : coord[d];
+      in_offset += in_coord * in_strides[d];
+    }
+    std::memcpy(output_ptr + out_idx * elem_size,
+                input_ptr + in_offset * elem_size, elem_size);
+    for (int64_t d = static_cast<int64_t>(output_dims.size()) - 1; d >= 0;
+         --d) {
+      if (++coord[d] < output_dims[d]) {
+        break;
+      }
+      coord[d] = 0;
     }
   }
 
@@ -243,7 +269,7 @@ std::shared_ptr<Tensor> RepeatInterleaveBackward(
                       std::multiplies<int64_t>());
   const int64_t dim_size = input_dims[dim];
 
-  int repeat = grad_output->Dims()[dim] / dim_size;
+  const int64_t repeat = grad_output->Dims()[dim] / dim_size;
   CHECK_EQ(grad_output->Dims()[dim], dim_size * repeat);
 
   auto grad_input = std::make_shared<Tensor>(input_dims, grad_output->Dtype(),
@@ -253,15 +279,28 @@ std::shared_ptr<Tensor> RepeatInterleaveBackward(
   const float *grad_out_ptr =
       static_cast<const float *>(grad_output->DataPtr());
   float *grad_in_ptr = static_cast<float *>(grad_input->DataPtr());
+  const bool grad_contiguous = grad_output->IsContiguous();
+  const auto grad_dims = grad_output->Dims();
+  const auto grad_strides = grad_output->Strides();
+  const auto grad_dense_strides = ComputeStrides(grad_dims);
 
   for (int64_t o = 0; o < outer; ++o) {
     for (int64_t i = 0; i < dim_size; ++i) {
       for (int64_t j = 0; j < inner; ++j) {
         float sum = 0.0f;
-        for (int r = 0; r < repeat; ++r) {
-          sum +=
-              grad_out_ptr[((o * dim_size * repeat + i * repeat + r) * inner) +
-                           j];
+        for (int64_t r = 0; r < repeat; ++r) {
+          const int64_t logical =
+              ((o * dim_size * repeat + i * repeat + r) * inner) + j;
+          int64_t grad_offset = logical;
+          if (!grad_contiguous) {
+            grad_offset = 0;
+            for (size_t d = 0; d < grad_dims.size(); ++d) {
+              const int64_t c =
+                  (logical / grad_dense_strides[d]) % grad_dims[d];
+              grad_offset += c * grad_strides[d];
+            }
+          }
+          sum += grad_out_ptr[grad_offset];
         }
         grad_in_ptr[(o * dim_size + i) * inner + j] = sum;
       }

@@ -223,5 +223,41 @@ TEST(PrivateUse1BackendTest, RegistersRuntimeMetadataAndBasicKernels) {
   EXPECT_EQ(view->DataPtr(), tensor->DataPtr());
 }
 
+TEST(PrivateUse1BackendTest, StridedViewsFallBackToHostMaterialization) {
+  InitializeFakeBackend();
+  Device device(Device::DeviceType::kPrivateUse1, 0);
+
+  std::vector<float> values{0.0F, 1.0F, 2.0F, 3.0F, 4.0F, 5.0F};
+  auto base = std::make_shared<Tensor>(
+      values.data(), std::vector<int64_t>{2, 3}, DataType::kFLOAT32, device);
+  auto view = base->Transpose(0, 1);
+  ASSERT_FALSE(view->IsContiguous());
+
+  // The fake backend has no stride-aware NoOp kernel, so Contiguous() gathers
+  // the view through the framework's host fallback.
+  auto dense = view->Contiguous();
+  EXPECT_TRUE(dense->IsContiguous());
+  EXPECT_EQ(dense->Dims(), (std::vector<int64_t>{3, 2}));
+  const auto *dense_data = static_cast<const float *>(dense->DataPtr());
+  const std::vector<float> expected{0.0F, 3.0F, 1.0F, 4.0F, 2.0F, 5.0F};
+  for (size_t i = 0; i < expected.size(); ++i) {
+    EXPECT_FLOAT_EQ(dense_data[i], expected[i]) << "index " << i;
+  }
+
+  // Fill() on a strided view only writes the elements the view covers.
+  auto matrix = std::make_shared<Tensor>(std::vector<int64_t>{3, 4},
+                                         DataType::kFLOAT32, device);
+  matrix->Fill(0.0F);
+  auto center = matrix->Narrow(1, 1, 2);
+  ASSERT_FALSE(center->IsContiguous());
+  center->Fill(7.0F);
+  const auto *matrix_data = static_cast<const float *>(matrix->DataPtr());
+  const std::vector<float> expected_matrix{0.0F, 7.0F, 7.0F, 0.0F, 0.0F, 7.0F,
+                                           7.0F, 0.0F, 0.0F, 7.0F, 7.0F, 0.0F};
+  for (size_t i = 0; i < expected_matrix.size(); ++i) {
+    EXPECT_FLOAT_EQ(matrix_data[i], expected_matrix[i]) << "index " << i;
+  }
+}
+
 }  // namespace
 }  // namespace infini_train::test

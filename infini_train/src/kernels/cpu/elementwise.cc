@@ -19,12 +19,69 @@
 namespace infini_train::kernels::cpu {
 namespace {
 
+// Enumerates the logical elements of a (possibly strided or broadcast) view in
+// row-major order while tracking the matching storage offset.
+class StridedIndexer {
+ public:
+  StridedIndexer(const std::vector<int64_t> &dims,
+                 const std::vector<int64_t> &effective_strides)
+      : dims_(dims), strides_(effective_strides), coord_(dims.size(), 0) {}
+
+  int64_t offset() const { return offset_; }
+
+  void Next() {
+    for (int64_t dim = static_cast<int64_t>(dims_.size()) - 1; dim >= 0;
+         --dim) {
+      if (++coord_[dim] < dims_[dim]) {
+        offset_ += strides_[dim];
+        return;
+      }
+      coord_[dim] = 0;
+      offset_ -= (dims_[dim] - 1) * strides_[dim];
+    }
+  }
+
+ private:
+  std::vector<int64_t> dims_;
+  std::vector<int64_t> strides_;
+  std::vector<int64_t> coord_;
+  int64_t offset_ = 0;
+};
+
+// Strides of an operand right-aligned to `out_dims`. Broadcast dimensions
+// (operand size 1 or missing) get stride 0, so they repeat the same element.
+std::vector<int64_t> BroadcastStrides(
+    const std::vector<int64_t> &out_dims,
+    const std::vector<int64_t> &operand_dims,
+    const std::vector<int64_t> &operand_strides) {
+  CHECK_LE(operand_dims.size(), out_dims.size());
+  std::vector<int64_t> effective(out_dims.size(), 0);
+  const size_t extra = out_dims.size() - operand_dims.size();
+  for (size_t i = 0; i < operand_dims.size(); ++i) {
+    if (operand_dims[i] != 1) {
+      effective[i + extra] = operand_strides[i];
+    }
+  }
+  return effective;
+}
+
 std::shared_ptr<Tensor> UnaryForward(const std::shared_ptr<Tensor> &input,
                                      std::function<float(float)> unary_fn) {
   auto output = std::make_shared<Tensor>(input->Dims(), DataType::kFLOAT32);
-  for (int64_t idx = 0; idx < output->NumElements(); ++idx) {
-    static_cast<float *>(output->DataPtr())[idx] =
-        unary_fn(static_cast<float *>(input->DataPtr())[idx]);
+  auto *out_ptr = static_cast<float *>(output->DataPtr());
+  const auto *in_ptr = static_cast<const float *>(input->DataPtr());
+  const int64_t num_elements = static_cast<int64_t>(output->NumElements());
+  if (input->IsContiguous()) {
+    for (int64_t idx = 0; idx < num_elements; ++idx) {
+      out_ptr[idx] = unary_fn(in_ptr[idx]);
+    }
+    return output;
+  }
+
+  StridedIndexer cursor(input->Dims(), input->Strides());
+  for (int64_t idx = 0; idx < num_elements; ++idx) {
+    out_ptr[idx] = unary_fn(in_ptr[cursor.offset()]);
+    cursor.Next();
   }
   return output;
 }
@@ -34,10 +91,28 @@ std::shared_ptr<Tensor> UnaryBackward(
     const std::shared_ptr<Tensor> &a, std::function<float(float)> unary_fn) {
   auto grad_input =
       std::make_shared<Tensor>(grad_output->Dims(), DataType::kFLOAT32);
-  for (int idx = 0; idx < grad_input->NumElements(); ++idx) {
-    const float x = a ? static_cast<float *>(a->DataPtr())[idx] : 0.0f;
-    const float grad = static_cast<float *>(grad_output->DataPtr())[idx];
-    static_cast<float *>(grad_input->DataPtr())[idx] = grad * unary_fn(x);
+  auto *out_ptr = static_cast<float *>(grad_input->DataPtr());
+  const auto *grad_ptr = static_cast<const float *>(grad_output->DataPtr());
+  const auto *a_ptr = a ? static_cast<const float *>(a->DataPtr()) : nullptr;
+  const int64_t num_elements = static_cast<int64_t>(grad_input->NumElements());
+  if (grad_output->IsContiguous() && (a_ptr == nullptr || a->IsContiguous())) {
+    for (int64_t idx = 0; idx < num_elements; ++idx) {
+      const float x = a_ptr ? a_ptr[idx] : 0.0f;
+      out_ptr[idx] = grad_ptr[idx] * unary_fn(x);
+    }
+    return grad_input;
+  }
+
+  const auto &out_dims = grad_output->Dims();
+  const auto zero_strides = std::vector<int64_t>(out_dims.size(), 0);
+  StridedIndexer grad_cursor(out_dims, grad_output->Strides());
+  StridedIndexer a_cursor(out_dims, a ? a->Strides() : zero_strides);
+  for (int64_t idx = 0; idx < num_elements; ++idx) {
+    const float grad = grad_ptr[grad_cursor.offset()];
+    const float x = a_ptr ? a_ptr[a_cursor.offset()] : 0.0f;
+    out_ptr[idx] = grad * unary_fn(x);
+    grad_cursor.Next();
+    a_cursor.Next();
   }
   return grad_input;
 }
@@ -51,30 +126,31 @@ std::shared_ptr<Tensor> BinaryForward(
         a->NumElements() % b->NumElements() == 0);
   auto out_dims = a->Dims();
   auto output = std::make_shared<Tensor>(out_dims, DataType::kFLOAT32);
-  int64_t num_elements = output->NumElements();
-
-  auto out_strides = ComputeStrides(out_dims);
-  auto b_strides = ComputeStrides(b->Dims());
-
-  int ndim = out_dims.size();
-  std::vector<int64_t> b_padded_dims = b->Dims();
-  b_padded_dims.insert(b_padded_dims.begin(), ndim - b_padded_dims.size(), 1);
-  b_strides.insert(b_strides.begin(), ndim - b_strides.size(), 0);
+  const int64_t num_elements = static_cast<int64_t>(output->NumElements());
 
   float *out_ptr = static_cast<float *>(output->DataPtr());
-  const float *a_ptr = static_cast<float *>(a->DataPtr());
-  const float *b_ptr = static_cast<float *>(b->DataPtr());
+  const float *a_ptr = static_cast<const float *>(a->DataPtr());
+  const float *b_ptr = static_cast<const float *>(b->DataPtr());
 
-  for (int64_t idx = 0; idx < num_elements; ++idx) {
-    int64_t tmp = idx, b_offset = 0;
-    for (int i = 0; i < ndim; ++i) {
-      int64_t index = tmp / out_strides[i];
-      tmp %= out_strides[i];
-      b_offset += (b_padded_dims[i] == 1 ? 0 : index) * b_strides[i];
+  if (a->IsContiguous() && b->IsContiguous() && a->Dims() == b->Dims()) {
+    for (int64_t idx = 0; idx < num_elements; ++idx) {
+      out_ptr[idx] = binary_fn(a_ptr[idx], b_ptr[idx]);
     }
-    out_ptr[idx] = binary_fn(a_ptr[idx], b_ptr[b_offset]);
+    return output;
   }
 
+  // Strided operands or broadcasting: read each element through the layout
+  // metadata of its operand.
+  StridedIndexer a_cursor(out_dims,
+                          BroadcastStrides(out_dims, a->Dims(), a->Strides()));
+  StridedIndexer b_cursor(out_dims,
+                          BroadcastStrides(out_dims, b->Dims(), b->Strides()));
+  for (int64_t idx = 0; idx < num_elements; ++idx) {
+    out_ptr[idx] =
+        binary_fn(a_ptr[a_cursor.offset()], b_ptr[b_cursor.offset()]);
+    a_cursor.Next();
+    b_cursor.Next();
+  }
   return output;
 }
 
@@ -93,12 +169,12 @@ std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> BinaryBackward(
   const int64_t b_num_elements = std::accumulate(
       b_dims.begin(), b_dims.end(), 1LL, std::multiplies<int64_t>());
 
-  CHECK(a_num_elements == grad_output->NumElements());
+  CHECK_EQ(static_cast<int64_t>(grad_output->NumElements()), a_num_elements);
   if (a) {
-    CHECK_EQ(a_num_elements, a->NumElements());
+    CHECK_EQ(a_num_elements, static_cast<int64_t>(a->NumElements()));
   }
   if (b) {
-    CHECK_EQ(b_num_elements, b->NumElements());
+    CHECK_EQ(b_num_elements, static_cast<int64_t>(b->NumElements()));
   }
 
   auto grad_a = std::make_shared<Tensor>(a_dims, DataType::kFLOAT32);
@@ -106,28 +182,39 @@ std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> BinaryBackward(
   grad_a->Fill(0.0);
   grad_b->Fill(0.0);
 
-  int ndim = a_dims.size();
-  auto out_strides = ComputeStrides(a_dims);
-  auto b_strides = ComputeStrides(b_dims);
-  std::vector<int64_t> b_padded_dims = b_dims;
-  b_padded_dims.insert(b_padded_dims.begin(), ndim - b_dims.size(), 1);
-  b_strides.insert(b_strides.begin(), ndim - b_strides.size(), 0);
+  auto *grad_a_ptr = static_cast<float *>(grad_a->DataPtr());
+  auto *grad_b_ptr = static_cast<float *>(grad_b->DataPtr());
+  const auto *grad_ptr = static_cast<const float *>(grad_output->DataPtr());
+  const auto *a_ptr = a ? static_cast<const float *>(a->DataPtr()) : nullptr;
+  const auto *b_ptr = b ? static_cast<const float *>(b->DataPtr()) : nullptr;
+
+  // `grad_a` and `idx` follow the dense logical order of `a_dims`. `grad_b` is
+  // dense in the logical order of `b_dims`, which may broadcast, so it is
+  // addressed through dense broadcast strides. Operand values are read through
+  // their own possibly strided layouts.
+  const auto zero_strides = std::vector<int64_t>(a_dims.size(), 0);
+  StridedIndexer grad_cursor(a_dims, grad_output->Strides());
+  StridedIndexer a_cursor(
+      a_dims,
+      a ? BroadcastStrides(a_dims, a->Dims(), a->Strides()) : zero_strides);
+  StridedIndexer b_value_cursor(
+      a_dims,
+      b ? BroadcastStrides(a_dims, b->Dims(), b->Strides()) : zero_strides);
+  StridedIndexer b_grad_cursor(
+      a_dims, BroadcastStrides(a_dims, b_dims, ComputeStrides(b_dims)));
 
   for (int64_t idx = 0; idx < a_num_elements; ++idx) {
-    int64_t tmp = idx, b_offset = 0;
-    for (size_t i = 0; i < ndim; ++i) {
-      int64_t index = tmp / out_strides[i];
-      tmp %= out_strides[i];
-      b_offset += (b_padded_dims[i] == 1 ? 0 : index) * b_strides[i];
-    }
+    const float grad = grad_ptr[grad_cursor.offset()];
+    const float x = a_ptr ? a_ptr[a_cursor.offset()] : 0.0f;
+    const float y = b_ptr ? b_ptr[b_value_cursor.offset()] : 0.0f;
 
-    const float x = a ? static_cast<const float *>(a->DataPtr())[idx] : 0.0f;
-    const float y =
-        b ? static_cast<const float *>(b->DataPtr())[b_offset] : 0.0f;
-    const float grad = static_cast<const float *>(grad_output->DataPtr())[idx];
+    grad_a_ptr[idx] = grad * fn_a(x, y);
+    grad_b_ptr[b_grad_cursor.offset()] += grad * fn_b(x, y);
 
-    static_cast<float *>(grad_a->DataPtr())[idx] = grad * fn_a(x, y);
-    static_cast<float *>(grad_b->DataPtr())[b_offset] += grad * fn_b(x, y);
+    grad_cursor.Next();
+    a_cursor.Next();
+    b_value_cursor.Next();
+    b_grad_cursor.Next();
   }
   return {grad_a, grad_b};
 }

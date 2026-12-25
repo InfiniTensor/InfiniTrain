@@ -1,5 +1,9 @@
+#include <stddef.h>
+
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <numeric>
 #include <vector>
 
 #include "Eigen/Dense"
@@ -11,6 +15,61 @@
 #include "infini_train/include/tensor.h"
 
 namespace infini_train::kernels::cpu {
+namespace {
+// A row-major matrix whose rows and columns may be separated by arbitrary
+// strides, which is what a transposed or sliced view looks like.
+using StridedMatrixMap = Eigen::Map<
+    const Eigen::Matrix<float, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>,
+    0, Eigen::Stride<Eigen::Dynamic, Eigen::Dynamic>>;
+
+// The last two dimensions can be read as one matrix when the leading
+// dimensions form a dense block, so that every row shares the same stride.
+bool IsMatrixViewable(const Tensor &tensor) {
+  const auto &dims = tensor.Dims();
+  const auto &strides = tensor.Strides();
+  if (dims.size() < 2) {
+    return false;
+  }
+
+  const size_t ndim = dims.size();
+  for (size_t i = 0; i + 2 < ndim; ++i) {
+    if (strides[i] != strides[i + 1] * dims[i + 1]) {
+      return false;
+    }
+  }
+
+  const int64_t rows = std::accumulate(dims.begin(), dims.end() - 1, 1,
+                                       std::multiplies<int64_t>{});
+  const int64_t cols = dims[ndim - 1];
+  if (rows > 1 && strides[ndim - 2] <= 0) {
+    return false;
+  }
+  if (cols > 1 && strides[ndim - 1] <= 0) {
+    return false;
+  }
+  return true;
+}
+
+std::shared_ptr<Tensor> EnsureMatrixViewable(
+    const std::shared_ptr<Tensor> &tensor) {
+  return IsMatrixViewable(*tensor) ? tensor : tensor->ContiguousCopy();
+}
+
+template <typename Fn>
+void WithMatrixView(const std::shared_ptr<Tensor> &tensor, Fn &&fn) {
+  CHECK(IsMatrixViewable(*tensor));
+  const auto &dims = tensor->Dims();
+  const auto &strides = tensor->Strides();
+  const size_t ndim = dims.size();
+  const int64_t rows = std::accumulate(dims.begin(), dims.end() - 1, 1,
+                                       std::multiplies<int64_t>{});
+  const int64_t cols = dims[ndim - 1];
+
+  fn(StridedMatrixMap(static_cast<const float *>(tensor->DataPtr()), rows, cols,
+                      Eigen::Stride<Eigen::Dynamic, Eigen::Dynamic>(
+                          strides[ndim - 2], strides[ndim - 1])));
+}
+}  // namespace
 
 std::shared_ptr<Tensor> LinearForward(const std::shared_ptr<Tensor> &input,
                                       const std::shared_ptr<Tensor> &weight,
@@ -45,15 +104,21 @@ std::shared_ptr<Tensor> LinearForward(const std::shared_ptr<Tensor> &input,
   *output_dims.rbegin() = out_features;
   auto output = std::make_shared<Tensor>(output_dims, DataType::kFLOAT32);
 
-  if (transpose) {
-    output->EigenMatrix() =
-        input->EigenMatrix() * weight->EigenMatrix().transpose();
-  } else {
-    output->EigenMatrix() = input->EigenMatrix() * weight->EigenMatrix();
-  }
+  auto viewable_input = EnsureMatrixViewable(input);
+  auto viewable_weight = EnsureMatrixViewable(weight);
+  WithMatrixView(viewable_input, [&](const auto &input_map) {
+    WithMatrixView(viewable_weight, [&](const auto &weight_map) {
+      if (transpose) {
+        output->EigenMatrix() = input_map * weight_map.transpose();
+      } else {
+        output->EigenMatrix() = input_map * weight_map;
+      }
+    });
+  });
 
   if (bias) {
-    output->EigenMatrix().rowwise() += bias->EigenVector();
+    auto dense_bias = bias->IsContiguous() ? bias : bias->ContiguousCopy();
+    output->EigenMatrix().rowwise() += dense_bias->EigenVector();
   }
 
   return output;
@@ -75,13 +140,18 @@ std::shared_ptr<Tensor> LinearBackwardInput(
   */
   CHECK_GE(input_dims.size(), 2);
   auto grad_input = std::make_shared<Tensor>(input_dims, DataType::kFLOAT32);
-  if (transpose) {
-    grad_input->EigenMatrix() =
-        grad_output->EigenMatrix() * weight->EigenMatrix();
-  } else {
-    grad_input->EigenMatrix() =
-        grad_output->EigenMatrix() * weight->EigenMatrix().transpose();
-  }
+
+  auto viewable_grad = EnsureMatrixViewable(grad_output);
+  auto viewable_weight = EnsureMatrixViewable(weight);
+  WithMatrixView(viewable_grad, [&](const auto &grad_map) {
+    WithMatrixView(viewable_weight, [&](const auto &weight_map) {
+      if (transpose) {
+        grad_input->EigenMatrix() = grad_map * weight_map;
+      } else {
+        grad_input->EigenMatrix() = grad_map * weight_map.transpose();
+      }
+    });
+  });
   return grad_input;
 }
 
@@ -102,13 +172,18 @@ std::shared_ptr<Tensor> LinearBackwardWeight(
       transpose ? std::vector<int64_t>{out_features, in_features}
                 : std::vector<int64_t>{in_features, out_features};
   auto grad_weight = std::make_shared<Tensor>(weight_dims, DataType::kFLOAT32);
-  if (transpose) {
-    grad_weight->EigenMatrix() =
-        grad_output->EigenMatrix().transpose() * input->EigenMatrix();
-  } else {
-    grad_weight->EigenMatrix() =
-        input->EigenMatrix().transpose() * grad_output->EigenMatrix();
-  }
+
+  auto viewable_input = EnsureMatrixViewable(input);
+  auto viewable_grad = EnsureMatrixViewable(grad_output);
+  WithMatrixView(viewable_input, [&](const auto &input_map) {
+    WithMatrixView(viewable_grad, [&](const auto &grad_map) {
+      if (transpose) {
+        grad_weight->EigenMatrix() = grad_map.transpose() * input_map;
+      } else {
+        grad_weight->EigenMatrix() = input_map.transpose() * grad_map;
+      }
+    });
+  });
   return grad_weight;
 }
 
@@ -119,7 +194,10 @@ std::shared_ptr<Tensor> LinearBackwardBias(
   */
   auto grad_bias = std::make_shared<Tensor>(std::vector<int64_t>{out_features},
                                             DataType::kFLOAT32);
-  grad_bias->EigenVector() = grad_output->EigenMatrix().colwise().sum();
+  auto viewable_grad = EnsureMatrixViewable(grad_output);
+  WithMatrixView(viewable_grad, [&](const auto &grad_map) {
+    grad_bias->EigenVector() = grad_map.colwise().sum();
+  });
   return grad_bias;
 }
 

@@ -550,6 +550,85 @@ __global__ void RepeatInterleaveForwardKernel(const T *input, T *output,
   output[idx] = input[(o * dim_size + di) * inner + j];
 }
 
+namespace {
+constexpr int kMaxRepeatDims = 8;
+
+// POD metadata describing how to read a strided operand in logical row-major
+// order. Passed by value so it lives in CUDA kernel parameter memory.
+struct RepeatInterleaveMeta {
+  int ndim;
+  int64_t dims[kMaxRepeatDims];
+  int64_t strides[kMaxRepeatDims];
+  int64_t out_strides[kMaxRepeatDims];
+};
+
+inline RepeatInterleaveMeta MakeRepeatInterleaveMeta(
+    const std::vector<int64_t> &logical_dims,
+    const std::vector<int64_t> &strides) {
+  const int ndim = static_cast<int>(logical_dims.size());
+  CHECK_LE(ndim, kMaxRepeatDims);
+  CHECK_EQ(logical_dims.size(), strides.size());
+  RepeatInterleaveMeta m{};
+  m.ndim = ndim;
+  const auto out_strides = ComputeStrides(logical_dims);
+  for (int i = 0; i < ndim; ++i) {
+    m.dims[i] = logical_dims[i];
+    m.strides[i] = strides[i];
+    m.out_strides[i] = out_strides[i];
+  }
+  return m;
+}
+
+template <typename T>
+__global__ void RepeatInterleaveForwardStridedKernel(const T *input, T *output,
+                                                     RepeatInterleaveMeta meta,
+                                                     int64_t dim,
+                                                     int64_t repeat,
+                                                     int64_t total) {
+  int64_t out_idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (out_idx >= total) {
+    return;
+  }
+  int64_t in_offset = 0;
+  for (int i = 0; i < meta.ndim; ++i) {
+    int64_t coord = (out_idx / meta.out_strides[i]) % meta.dims[i];
+    if (i == dim) {
+      coord /= repeat;
+    }
+    in_offset += coord * meta.strides[i];
+  }
+  output[out_idx] = input[in_offset];
+}
+
+template <typename T>
+__global__ void RepeatInterleaveBackwardStridedKernel(
+    const T *grad_output, T *grad_input, RepeatInterleaveMeta meta,
+    int64_t outer, int64_t dim_size, int64_t inner, int64_t repeat) {
+  int64_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+  int64_t total = outer * dim_size * inner;
+  if (idx >= total) {
+    return;
+  }
+  int64_t i = idx / inner;
+  int64_t j = idx % inner;
+  int64_t o = i / dim_size;
+  int64_t di = i % dim_size;
+
+  T sum = T(0);
+  for (int64_t r = 0; r < repeat; ++r) {
+    const int64_t logical =
+        ((o * dim_size * repeat + di * repeat + r) * inner) + j;
+    int64_t offset = 0;
+    for (int d = 0; d < meta.ndim; ++d) {
+      const int64_t coord = (logical / meta.out_strides[d]) % meta.dims[d];
+      offset += coord * meta.strides[d];
+    }
+    sum += grad_output[offset];
+  }
+  grad_input[idx] = sum;
+}
+}  // namespace
+
 std::shared_ptr<Tensor> RepeatInterleaveForward(
     const std::shared_ptr<Tensor> &input, int64_t repeat, int64_t dim) {
   CHECK_GT(repeat, 0);
@@ -580,14 +659,26 @@ std::shared_ptr<Tensor> RepeatInterleaveForward(
               ->GetStream(device))
           ->cuda_stream();
 
+  const bool strided = !input->IsContiguous();
+  const RepeatInterleaveMeta meta =
+      strided ? MakeRepeatInterleaveMeta(output_dims, input->Strides())
+              : RepeatInterleaveMeta{};
   core::cuda::DispatchCudaFunc<INFINI_ALL_NUMERIC_TYPES>(
       input->Dtype(),
       [=]<typename T>() {
-        RepeatInterleaveForwardKernel<<<num_blocks, threads_per_block, 0,
-                                        cuda_stream>>>(
-            static_cast<const T *>(input->DataPtr()),
-            static_cast<T *>(output->DataPtr()), outer, dim_size, inner,
-            repeat);
+        if (strided) {
+          RepeatInterleaveForwardStridedKernel<<<num_blocks, threads_per_block,
+                                                 0, cuda_stream>>>(
+              static_cast<const T *>(input->DataPtr()),
+              static_cast<T *>(output->DataPtr()), meta, dim, repeat,
+              total_elements);
+        } else {
+          RepeatInterleaveForwardKernel<<<num_blocks, threads_per_block, 0,
+                                          cuda_stream>>>(
+              static_cast<const T *>(input->DataPtr()),
+              static_cast<T *>(output->DataPtr()), outer, dim_size, inner,
+              repeat);
+        }
       },
       "CUDA RepeatInterleaveForward");
 
@@ -649,15 +740,28 @@ std::shared_ptr<Tensor> RepeatInterleaveBackward(
               ->GetStream(device))
           ->cuda_stream();
 
+  const bool strided = !grad_output->IsContiguous();
+  const RepeatInterleaveMeta meta =
+      strided ? MakeRepeatInterleaveMeta(grad_output->Dims(),
+                                         grad_output->Strides())
+              : RepeatInterleaveMeta{};
   core::cuda::DispatchCudaFunc<INFINI_ALL_NUMERIC_TYPES>(
       grad_output->Dtype(),
       [=]<typename T>() {
         grad_input->Fill(0.0);
-        RepeatInterleaveBackwardKernel<<<num_blocks, threads_per_block, 0,
-                                         cuda_stream>>>(
-            static_cast<const T *>(grad_output->DataPtr()),
-            static_cast<T *>(grad_input->DataPtr()), outer, dim_size, inner,
-            repeat);
+        if (strided) {
+          RepeatInterleaveBackwardStridedKernel<<<num_blocks, threads_per_block,
+                                                  0, cuda_stream>>>(
+              static_cast<const T *>(grad_output->DataPtr()),
+              static_cast<T *>(grad_input->DataPtr()), meta, outer, dim_size,
+              inner, repeat);
+        } else {
+          RepeatInterleaveBackwardKernel<<<num_blocks, threads_per_block, 0,
+                                           cuda_stream>>>(
+              static_cast<const T *>(grad_output->DataPtr()),
+              static_cast<T *>(grad_input->DataPtr()), outer, dim_size, inner,
+              repeat);
+        }
       },
       "CUDA RepeatInterleaveBackward");
 

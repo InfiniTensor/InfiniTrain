@@ -48,6 +48,10 @@ class Linear : public Function {
   std::vector<std::shared_ptr<Tensor>> Backward(
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
+  // The Linear kernels consume strided operands directly and materialize only
+  // the layouts they cannot express, so Apply() must not copy them first.
+  bool AllowsNonContiguousInputs() const override;
+
  private:
   bool bias_ = false;
   int64_t in_features_ = 0;

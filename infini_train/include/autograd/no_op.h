@@ -28,6 +28,10 @@ class NoOp : public Function {
   std::vector<std::shared_ptr<Tensor>> Backward(
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
+  // NoOp reinterprets or gathers the layout itself, so it must receive the
+  // original strided tensor.
+  bool AllowsNonContiguousInputs() const override;
+
  private:
   const std::vector<int64_t> output_dims_;
   std::vector<int64_t> input_dims_;

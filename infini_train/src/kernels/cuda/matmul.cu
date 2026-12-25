@@ -1,3 +1,4 @@
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <numeric>
@@ -5,13 +6,39 @@
 
 #include <cublas_v2.h>
 
+#include "glog/logging.h"
+
 #include "infini_train/include/common/cuda/common_cuda.h"
+#include "infini_train/include/common/gemm_layout.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
 
 #include "infini_train/src/kernels/cuda/common/gemm.cuh"
 
 namespace infini_train::kernels::cuda {
+namespace {
+// Views the operand as a cuBLAS matrix when its layout allows it and
+// materializes it otherwise, so the GEMM never reads a layout it cannot
+// describe.
+std::shared_ptr<Tensor> PrepareOperand(const std::shared_ptr<Tensor> &tensor,
+                                       common::ColMajorOperand *operand) {
+  *operand = common::AnalyzeBatchedOperand(*tensor);
+  if (operand->supported) {
+    return tensor;
+  }
+  auto dense = tensor->ContiguousCopy();
+  *operand = common::AnalyzeBatchedOperand(*dense);
+  CHECK(operand->supported) << "a dense operand must always be supported";
+  return dense;
+}
+
+kernels::GemmTranspose TransposeFlag(const common::ColMajorOperand &operand,
+                                     bool want_logical_transpose) {
+  return common::NeedsTranspose(operand, want_logical_transpose)
+             ? kernels::GemmTranspose::kTranspose
+             : kernels::GemmTranspose::kNoTranspose;
+}
+}  // namespace
 
 std::shared_ptr<Tensor> MatmulForward(const std::shared_ptr<Tensor> &input,
                                       const std::shared_ptr<Tensor> &other) {
@@ -42,38 +69,45 @@ std::shared_ptr<Tensor> MatmulForward(const std::shared_ptr<Tensor> &input,
   auto output =
       std::make_shared<Tensor>(output_dims, dtype, input->GetDevice());
 
+  common::ColMajorOperand input_operand;
+  common::ColMajorOperand other_operand;
+  auto input_operand_tensor = PrepareOperand(input, &input_operand);
+  auto other_operand_tensor = PrepareOperand(other, &other_operand);
+
   auto device = input->GetDevice();
 
   // cuBLAS is colmun-major
   // output = input * other --> output.T = other.T * input.T
-  // C = A * B ==> output.T[*, n, m] = other.T[*, n, k] * input.T[*, k, m]
   // C = output.T[*, n, m]
   // A = other.T[*, n, k]
   // B = input.T[*, k, m]
   // NOTE(zbl): the last cublasGemmAlgo_t param has no effect on GPU arch >=
   // sm_80(Ampere)
-  Dispatcher::Instance().Call<void>({device.type(), "Gemm"}, device,
-                                    GemmParams{
-                                        .trans_a = GemmTranspose::kNoTranspose,
-                                        .trans_b = GemmTranspose::kNoTranspose,
-                                        .m = static_cast<int>(n),
-                                        .n = static_cast<int>(m),
-                                        .k = static_cast<int>(k),
-                                        .A = other->DataPtr(),
-                                        .lda = static_cast<int>(n),
-                                        .B = input->DataPtr(),
-                                        .ldb = static_cast<int>(k),
-                                        .C = output->DataPtr(),
-                                        .ldc = static_cast<int>(n),
-                                        .alpha = 1.0f,
-                                        .beta = 0.0f,
-                                        .batch_count = static_cast<int>(bs),
-                                        .stride_a = bs > 1 ? n * k : 0,
-                                        .stride_b = bs > 1 ? k * m : 0,
-                                        .stride_c = bs > 1 ? m * n : 0,
-                                        .input_dtype = dtype,
-                                        .output_dtype = dtype,
-                                    });
+  Dispatcher::Instance().Call<void>(
+      {device.type(), "Gemm"}, device,
+      GemmParams{
+          .trans_a =
+              TransposeFlag(other_operand, /*want_logical_transpose=*/true),
+          .trans_b =
+              TransposeFlag(input_operand, /*want_logical_transpose=*/true),
+          .m = static_cast<int>(n),
+          .n = static_cast<int>(m),
+          .k = static_cast<int>(k),
+          .A = other_operand_tensor->DataPtr(),
+          .lda = other_operand.ld,
+          .B = input_operand_tensor->DataPtr(),
+          .ldb = input_operand.ld,
+          .C = output->DataPtr(),
+          .ldc = static_cast<int>(n),
+          .alpha = 1.0f,
+          .beta = 0.0f,
+          .batch_count = static_cast<int>(bs),
+          .stride_a = bs > 1 ? other_operand.batch_stride : 0,
+          .stride_b = bs > 1 ? input_operand.batch_stride : 0,
+          .stride_c = bs > 1 ? m * n : 0,
+          .input_dtype = dtype,
+          .output_dtype = dtype,
+      });
 
   return output;
 }
@@ -94,7 +128,7 @@ std::shared_ptr<Tensor> MatmulBackwardInput(
 
   const int64_t m = grad_output_dims[grad_output_dims.size() - 2];
   const int64_t k = other_dims[other_dims.size() - 2];
-  const int64_t n = other_dims[other_dims.size() - 1];
+  const int64_t n = grad_output_dims[grad_output_dims.size() - 1];
   CHECK_EQ(k, other_dims[other_dims.size() - 2]);
   CHECK_EQ(m, grad_output_dims[grad_output_dims.size() - 2]);
   CHECK_EQ(n, grad_output_dims[grad_output_dims.size() - 1]);
@@ -124,35 +158,44 @@ std::shared_ptr<Tensor> MatmulBackwardInput(
   // No Fill(0) needed: cuBLAS beta=0.0f means C is fully overwritten, never
   // read.
 
+  common::ColMajorOperand other_operand;
+  common::ColMajorOperand grad_operand;
+  auto other_operand_tensor = PrepareOperand(other, &other_operand);
+  auto grad_operand_tensor =
+      PrepareOperand(grad_output_promoted, &grad_operand);
+
   auto device = grad_output->GetDevice();
 
   // cuBLAS is colmun-major
   // grad_input = grad_output * other.T --> grad_input.T = other * grad_output.T
-  // C = A.T * B ==> grad_input.T[*, k, m] = other[*, k, n] * grad_output.T[*,
-  // n, m] C = grad_input.T[*, k, m] A = other.T[*, n, k] B = grad_output.T[*,
-  // n, m]
-  Dispatcher::Instance().Call<void>({device.type(), "Gemm"}, device,
-                                    GemmParams{
-                                        .trans_a = GemmTranspose::kTranspose,
-                                        .trans_b = GemmTranspose::kNoTranspose,
-                                        .m = static_cast<int>(k),
-                                        .n = static_cast<int>(m),
-                                        .k = static_cast<int>(n),
-                                        .A = other->DataPtr(),
-                                        .lda = static_cast<int>(n),
-                                        .B = grad_output_promoted->DataPtr(),
-                                        .ldb = static_cast<int>(n),
-                                        .C = grad_input->DataPtr(),
-                                        .ldc = static_cast<int>(k),
-                                        .alpha = 1.0f,
-                                        .beta = 0.0f,
-                                        .batch_count = static_cast<int>(bs),
-                                        .stride_a = bs > 1 ? k * n : 0,
-                                        .stride_b = bs > 1 ? n * m : 0,
-                                        .stride_c = bs > 1 ? m * k : 0,
-                                        .input_dtype = compute_dtype,
-                                        .output_dtype = output_dtype,
-                                    });
+  // C = grad_input.T[*, k, m]
+  // A = other[*, k, n]
+  // B = grad_output.T[*, n, m]
+  Dispatcher::Instance().Call<void>(
+      {device.type(), "Gemm"}, device,
+      GemmParams{
+          .trans_a =
+              TransposeFlag(other_operand, /*want_logical_transpose=*/false),
+          .trans_b =
+              TransposeFlag(grad_operand, /*want_logical_transpose=*/true),
+          .m = static_cast<int>(k),
+          .n = static_cast<int>(m),
+          .k = static_cast<int>(n),
+          .A = other_operand_tensor->DataPtr(),
+          .lda = other_operand.ld,
+          .B = grad_operand_tensor->DataPtr(),
+          .ldb = grad_operand.ld,
+          .C = grad_input->DataPtr(),
+          .ldc = static_cast<int>(k),
+          .alpha = 1.0f,
+          .beta = 0.0f,
+          .batch_count = static_cast<int>(bs),
+          .stride_a = bs > 1 ? other_operand.batch_stride : 0,
+          .stride_b = bs > 1 ? grad_operand.batch_stride : 0,
+          .stride_c = bs > 1 ? m * k : 0,
+          .input_dtype = compute_dtype,
+          .output_dtype = output_dtype,
+      });
 
   return grad_input;
 }
@@ -202,35 +245,44 @@ std::shared_ptr<Tensor> MatmulBackwardOther(
   // No Fill(0) needed: cuBLAS beta=0.0f means C is fully overwritten, never
   // read.
 
+  common::ColMajorOperand input_operand;
+  common::ColMajorOperand grad_operand;
+  auto input_operand_tensor = PrepareOperand(input1, &input_operand);
+  auto grad_operand_tensor =
+      PrepareOperand(grad_output_promoted, &grad_operand);
+
   auto device = grad_output->GetDevice();
 
   // cuBLAS is colmun-major
   // grad_other = input.T * grad_output --> grad_other.T = grad_output.T * input
-  // C = A * B.T ==> grad_other.T[*, n, k] = grad_output.T[*, n, m] * input[*,
-  // m, k] C = grad_other.T[*, n, k] A = grad_output.T[*, n, m] B = input.T[*,
-  // k, m]
-  Dispatcher::Instance().Call<void>({device.type(), "Gemm"}, device,
-                                    GemmParams{
-                                        .trans_a = GemmTranspose::kNoTranspose,
-                                        .trans_b = GemmTranspose::kTranspose,
-                                        .m = static_cast<int>(n),
-                                        .n = static_cast<int>(k),
-                                        .k = static_cast<int>(m),
-                                        .A = grad_output_promoted->DataPtr(),
-                                        .lda = static_cast<int>(n),
-                                        .B = input1->DataPtr(),
-                                        .ldb = static_cast<int>(k),
-                                        .C = grad_other->DataPtr(),
-                                        .ldc = static_cast<int>(n),
-                                        .alpha = 1.0f,
-                                        .beta = 0.0f,
-                                        .batch_count = static_cast<int>(bs),
-                                        .stride_a = bs > 1 ? n * m : 0,
-                                        .stride_b = bs > 1 ? k * m : 0,
-                                        .stride_c = bs > 1 ? n * k : 0,
-                                        .input_dtype = compute_dtype,
-                                        .output_dtype = output_dtype,
-                                    });
+  // C = grad_other.T[*, n, k]
+  // A = grad_output.T[*, n, m]
+  // B = input[*, m, k]
+  Dispatcher::Instance().Call<void>(
+      {device.type(), "Gemm"}, device,
+      GemmParams{
+          .trans_a =
+              TransposeFlag(grad_operand, /*want_logical_transpose=*/true),
+          .trans_b =
+              TransposeFlag(input_operand, /*want_logical_transpose=*/false),
+          .m = static_cast<int>(n),
+          .n = static_cast<int>(k),
+          .k = static_cast<int>(m),
+          .A = grad_operand_tensor->DataPtr(),
+          .lda = grad_operand.ld,
+          .B = input_operand_tensor->DataPtr(),
+          .ldb = input_operand.ld,
+          .C = grad_other->DataPtr(),
+          .ldc = static_cast<int>(n),
+          .alpha = 1.0f,
+          .beta = 0.0f,
+          .batch_count = static_cast<int>(bs),
+          .stride_a = bs > 1 ? grad_operand.batch_stride : 0,
+          .stride_b = bs > 1 ? input_operand.batch_stride : 0,
+          .stride_c = bs > 1 ? n * k : 0,
+          .input_dtype = compute_dtype,
+          .output_dtype = output_dtype,
+      });
 
   return grad_other;
 }
