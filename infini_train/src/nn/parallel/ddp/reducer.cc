@@ -27,6 +27,8 @@ void CopyGradToBucket(const std::shared_ptr<Tensor> &grad,
   CHECK(grad && flat);
   const size_t element_size_in_bytes = kDataTypeToSize.at(grad->Dtype());
   const size_t bytes = grad->NumElements() * element_size_in_bytes;
+  CHECK(flat->IsContiguous()) << __func__;
+  CHECK(grad->IsContiguous()) << __func__;
   char *dst = static_cast<char *>(flat->DataPtr()) +
               dst_elem_offset * element_size_in_bytes;
   const void *src = grad->DataPtr();
@@ -45,6 +47,8 @@ void CopyBucketToGrad(const std::shared_ptr<Tensor> &flat,
   CHECK(grad && flat);
   const size_t element_size_in_bytes = kDataTypeToSize.at(grad->Dtype());
   const size_t bytes = grad->NumElements() * element_size_in_bytes;
+  CHECK(flat->IsContiguous()) << __func__;
+  CHECK(grad->IsContiguous()) << __func__;
   const char *src = static_cast<const char *>(flat->DataPtr()) +
                     src_elem_offset * element_size_in_bytes;
   void *dst = grad->DataPtr();
@@ -459,10 +463,9 @@ void Reducer::FinalizeBucketDense(size_t bucket_index) {
   // NOTE(zbl): Assume mutex is on when entering this function
   auto &bucket = buckets_.at(bucket_index);
   if (gradient_scaling_factor_ != 1.f) {
-    auto kernel = Dispatcher::Instance().GetKernel(
-        {bucket.contents->GetDevice().type(), "AccumulateGrad"});
-    kernel.Call<void>(bucket.contents, gradient_scaling_factor_ - 1.f,
-                      bucket.contents);
+    Dispatcher::Instance().Call<void>(
+        {bucket.contents->GetDevice().type(), "AccumulateGrad"},
+        bucket.contents, gradient_scaling_factor_ - 1.f, bucket.contents);
   }
   if (comm_hook_) {
     std::vector<std::shared_ptr<Tensor>> bucket_view{bucket.contents};

@@ -136,9 +136,9 @@ void ParamAndGradBucket::ScaleGradients(float scaling_factor) {
   if (!grad_data_ || scaling_factor == 1.f) {
     return;
   }
-  auto kernel = Dispatcher::Instance().GetKernel(
-      {grad_data_->GetDevice().type(), "AccumulateGrad"});
-  kernel.Call<void>(grad_data_, scaling_factor - 1.f, grad_data_);
+  Dispatcher::Instance().Call<void>(
+      {grad_data_->GetDevice().type(), "AccumulateGrad"}, grad_data_,
+      scaling_factor - 1.f, grad_data_);
 }
 
 ParamAndGradBucketGroup::ParamAndGradBucketGroup(
@@ -301,9 +301,8 @@ void ParamAndGradBucketGroup::AccumulateParamGrad(
     bucket_grad_view->CopyFrom(*grad);
   } else {
     auto device = parameter->GetDevice();
-    auto kernel =
-        Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
-    kernel.Call<void>(grad, learning_rate, bucket_grad_view);
+    Dispatcher::Instance().Call<void>({device.type(), "AccumulateGrad"}, grad,
+                                      learning_rate, bucket_grad_view);
   }
 }
 
@@ -380,11 +379,10 @@ void ParamAndGradBucketGroup::StartGradSync() {
         temp_full_grad_buffer_list_[i] = full_grad_buffer;
       }
       if (bucket->gradient_scaling_factor() != 1.f) {
-        auto kernel = Dispatcher::Instance().GetKernel(
-            {full_grad_buffer->GetDevice().type(), "AccumulateGrad"});
-        kernel.Call<void>(full_grad_buffer,
-                          bucket->gradient_scaling_factor() - 1.f,
-                          full_grad_buffer);
+        Dispatcher::Instance().Call<void>(
+            {full_grad_buffer->GetDevice().type(), "AccumulateGrad"},
+            full_grad_buffer, bucket->gradient_scaling_factor() - 1.f,
+            full_grad_buffer);
       }
       CHECK(grad_shard_buffer_list_[i])
           << "ParamAndGradBucketGroup: grad shard buffer missing.";

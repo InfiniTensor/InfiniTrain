@@ -1,6 +1,7 @@
 #include "infini_train/include/nn/modules/transformer/moe/experts.h"
 
 #include <memory>
+#include <ostream>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -46,6 +47,7 @@ std::vector<std::shared_ptr<Tensor>> SequentialMLP::Forward(
   CHECK(permuted_probs->Dims() ==
         (std::vector<int64_t>{permuted_input->Dims()[0]}));
   CHECK(permuted_probs->GetDevice() == permuted_input->GetDevice());
+  CHECK(tokens_per_expert->IsContiguous()) << __func__;
   const auto *tokens_per_expert_ptr =
       static_cast<const int64_t *>(tokens_per_expert->DataPtr());
 

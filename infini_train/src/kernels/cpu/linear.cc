@@ -85,30 +85,49 @@ std::shared_ptr<Tensor> LinearBackwardInput(
   return grad_input;
 }
 
+void LinearBackwardWeightInto(const std::shared_ptr<Tensor> &input,
+                              const std::shared_ptr<Tensor> &grad_output,
+                              const std::shared_ptr<Tensor> &grad_weight,
+                              bool transpose, int64_t in_features,
+                              int64_t out_features, float beta) {
+  std::vector<int64_t> weight_dims =
+      transpose ? std::vector<int64_t>{out_features, in_features}
+                : std::vector<int64_t>{in_features, out_features};
+  CHECK(grad_weight->Dims() == weight_dims);
+  CHECK(grad_weight->Dtype() == DataType::kFLOAT32);
+  CHECK(grad_weight->IsContiguous()) << __func__;
+  if (beta == 0.0f) {
+    if (transpose) {
+      grad_weight->EigenMatrix() =
+          grad_output->EigenMatrix().transpose() * input->EigenMatrix();
+    } else {
+      grad_weight->EigenMatrix() =
+          input->EigenMatrix().transpose() * grad_output->EigenMatrix();
+    }
+  } else {
+    if (beta != 1.0f) {
+      grad_weight->EigenMatrix() *= beta;
+    }
+    if (transpose) {
+      grad_weight->EigenMatrix().noalias() +=
+          grad_output->EigenMatrix().transpose() * input->EigenMatrix();
+    } else {
+      grad_weight->EigenMatrix().noalias() +=
+          input->EigenMatrix().transpose() * grad_output->EigenMatrix();
+    }
+  }
+}
+
 std::shared_ptr<Tensor> LinearBackwardWeight(
     const std::shared_ptr<Tensor> &input,
     const std::shared_ptr<Tensor> &grad_output, bool transpose,
     int64_t in_features, int64_t out_features) {
-  /*
-  transpose:
-  grad_weight[out_features, in_features] = grad_output[*, out_features]^T *
-  input[*, in_features]
-
-  !transpose:
-  grad_weight[in_features, out_features] = input[*, in_features]^T *
-  grad_output[*, out_features]
-  */
   std::vector<int64_t> weight_dims =
       transpose ? std::vector<int64_t>{out_features, in_features}
                 : std::vector<int64_t>{in_features, out_features};
   auto grad_weight = std::make_shared<Tensor>(weight_dims, DataType::kFLOAT32);
-  if (transpose) {
-    grad_weight->EigenMatrix() =
-        grad_output->EigenMatrix().transpose() * input->EigenMatrix();
-  } else {
-    grad_weight->EigenMatrix() =
-        input->EigenMatrix().transpose() * grad_output->EigenMatrix();
-  }
+  LinearBackwardWeightInto(input, grad_output, grad_weight, transpose,
+                           in_features, out_features, /*beta=*/0.0f);
   return grad_weight;
 }
 
@@ -132,6 +151,7 @@ std::shared_ptr<Tensor> LinearBackwardBias(
 REGISTER_CPU_LINEAR_KERNEL(LinearForward)
 REGISTER_CPU_LINEAR_KERNEL(LinearBackwardInput)
 REGISTER_CPU_LINEAR_KERNEL(LinearBackwardWeight)
+REGISTER_CPU_LINEAR_KERNEL(LinearBackwardWeightInto)
 REGISTER_CPU_LINEAR_KERNEL(LinearBackwardBias)
 
 #undef REGISTER_CPU_LINEAR_KERNEL

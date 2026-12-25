@@ -9,10 +9,18 @@
 
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
+#include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
 
 namespace infini_train {
 namespace test {
+
+// A backend that registers no StridedCopyInto runs the contiguous fallback
+// instead, so tests that call that kernel directly have nothing to exercise
+// there. The MACA provider is one such backend.
+inline bool HasStridedCopyInto(const Device &device) {
+  return Dispatcher::Instance().HasKernel({device.type(), "StridedCopyInto"});
+}
 
 // Compares flattened FP32 values with EXPECT_FLOAT_EQ (up to 4 ULPs, not
 // bitwise equality). Use when the operation should preserve or
@@ -24,7 +32,9 @@ inline void ExpectTensorFloatEqual(const std::shared_ptr<Tensor> &val1,
   ASSERT_NE(val1, nullptr);
   ASSERT_EQ(val1->Dtype(), DataType::kFLOAT32);
 
-  auto val1_cpu = val1->To(Device());
+  auto val1_cpu = val1->IsContiguous()
+                      ? val1->To(Device())
+                      : val1->Detach()->Contiguous()->To(Device());
   ASSERT_EQ(val1_cpu.NumElements(), val2.size());
   const float *val1_data = static_cast<const float *>(val1_cpu.DataPtr());
   for (size_t i = 0; i < val2.size(); ++i) {
@@ -37,7 +47,9 @@ inline void ExpectTensorFloatEqual(const std::shared_ptr<Tensor> &val1,
   ASSERT_NE(val1, nullptr);
   ASSERT_EQ(val1->Dtype(), DataType::kFLOAT32);
 
-  auto val1_cpu = val1->To(Device());
+  auto val1_cpu = val1->IsContiguous()
+                      ? val1->To(Device())
+                      : val1->Detach()->Contiguous()->To(Device());
   const float *val1_data = static_cast<const float *>(val1_cpu.DataPtr());
   for (size_t i = 0; i < val1_cpu.NumElements(); ++i) {
     EXPECT_FLOAT_EQ(val1_data[i], val2) << "Mismatch at flat index " << i;
@@ -55,7 +67,9 @@ inline void ExpectTensorNear(const std::shared_ptr<Tensor> &val1,
   ASSERT_EQ(val1->Dtype(), DataType::kFLOAT32);
   ASSERT_GE(abs_error, 0.0f);
 
-  auto val1_cpu = val1->To(Device());
+  auto val1_cpu = val1->IsContiguous()
+                      ? val1->To(Device())
+                      : val1->Detach()->Contiguous()->To(Device());
   ASSERT_EQ(val1_cpu.NumElements(), val2.size());
   const float *val1_data = static_cast<const float *>(val1_cpu.DataPtr());
   for (size_t i = 0; i < val2.size(); ++i) {
@@ -70,7 +84,9 @@ inline void ExpectTensorNear(const std::shared_ptr<Tensor> &val1, float val2,
   ASSERT_EQ(val1->Dtype(), DataType::kFLOAT32);
   ASSERT_GE(abs_error, 0.0f);
 
-  auto val1_cpu = val1->To(Device());
+  auto val1_cpu = val1->IsContiguous()
+                      ? val1->To(Device())
+                      : val1->Detach()->Contiguous()->To(Device());
   const float *val1_data = static_cast<const float *>(val1_cpu.DataPtr());
   for (size_t i = 0; i < val1_cpu.NumElements(); ++i) {
     EXPECT_NEAR(val1_data[i], val2, abs_error)
@@ -100,6 +116,16 @@ inline void ExpectTensorNear(const std::shared_ptr<Tensor> &val1, float val2,
     if (IsAccelerator()) {             \
       GTEST_SKIP() << "CPU-only test"; \
     }                                  \
+  } while (0)
+
+// A death test forks, and the child cannot reinitialize an accelerator, so a
+// statement that reaches the device aborts before the check under test runs.
+// Assert the rejection on CPU and keep the rest of the case on every device.
+#define EXPECT_DEATH_ON_CPU(statement, matcher) \
+  do {                                          \
+    if (!IsAccelerator()) {                     \
+      EXPECT_DEATH(statement, matcher);         \
+    }                                           \
   } while (0)
 
 class InfiniTrainTest : public ::testing::TestWithParam<Device::DeviceType> {

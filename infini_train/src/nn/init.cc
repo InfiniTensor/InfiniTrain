@@ -72,6 +72,7 @@ std::shared_ptr<Tensor> Normal(const std::shared_ptr<Tensor> &tensor,
   core::DeviceGuard guard(device);
   auto impl = core::GetDeviceGuardImpl(device.type());
 
+  CHECK(tensor->IsContiguous()) << __func__;
   impl->MemcpyAsync(
       tensor->DataPtr(), buffer.data(), num_elements * sizeof(float),
       device.type() == Device::DeviceType::kCPU ? core::MemcpyKind::kD2D
@@ -183,6 +184,7 @@ std::shared_ptr<Tensor> Uniform(const std::shared_ptr<Tensor> &tensor, float a,
   core::DeviceGuard guard(device);
   auto impl = core::GetDeviceGuardImpl(device.type());
 
+  CHECK(tensor->IsContiguous()) << __func__;
   impl->MemcpyAsync(
       tensor->DataPtr(), buffer.data(), num_elements * sizeof(float),
       device.type() == Device::DeviceType::kCPU ? core::MemcpyKind::kD2D
@@ -204,6 +206,7 @@ std::shared_ptr<Tensor> Ones(const std::shared_ptr<Tensor> &tensor) {
 
   auto impl = core::GetDeviceGuardImpl(device.type());
 
+  CHECK(tensor->IsContiguous()) << __func__;
   impl->MemcpyAsync(
       tensor->DataPtr(), buffer.data(), num_elements * sizeof(float),
       device.type() == Device::DeviceType::kCPU ? core::MemcpyKind::kD2D
@@ -225,6 +228,7 @@ std::shared_ptr<Tensor> Zeros(const std::shared_ptr<Tensor> &tensor) {
 
   auto impl = core::GetDeviceGuardImpl(device.type());
 
+  CHECK(tensor->IsContiguous()) << __func__;
   impl->MemcpyAsync(
       tensor->DataPtr(), buffer.data(), num_elements * sizeof(float),
       device.type() == Device::DeviceType::kCPU ? core::MemcpyKind::kD2D
@@ -238,6 +242,7 @@ std::shared_ptr<Tensor> Zeros(const std::shared_ptr<Tensor> &tensor) {
   case DATA_TYPE: {                                                    \
     std::vector<TYPE> buffer(num_elements);                            \
     std::iota(buffer.begin(), buffer.end(), static_cast<TYPE>(start)); \
+    CHECK(tensor->IsContiguous()) << __func__;                         \
     impl->MemcpyAsync(tensor->DataPtr(), buffer.data(),                \
                       num_elements * sizeof(TYPE), kind, stream);      \
     break;                                                             \

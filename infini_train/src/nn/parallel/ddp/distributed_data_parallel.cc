@@ -396,9 +396,9 @@ void DistributedDataParallel::FinishGradSync() {
       const auto scaling_factor =
           GradientScalingFactorForParameter(param->is_expert_parallel());
       if (scaling_factor != 1.f) {
-        auto kernel = Dispatcher::Instance().GetKernel(
-            {grad->GetDevice().type(), "AccumulateGrad"});
-        kernel.Call<void>(grad, scaling_factor - 1.f, grad);
+        Dispatcher::Instance().Call<void>(
+            {grad->GetDevice().type(), "AccumulateGrad"}, grad,
+            scaling_factor - 1.f, grad);
       }
       if (const auto *pg =
               ProcessGroupForParameter(param->is_expert_parallel())) {

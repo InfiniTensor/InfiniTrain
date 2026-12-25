@@ -93,9 +93,12 @@ void SGD::Step() {
     }
     auto device = param->GetDevice();
     core::DeviceGuard guard(device);
-    auto kernel =
-        Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
-    kernel.Call<void>(param->grad(), -learning_rate_, param);
+    auto target = stride::Prepare(param);
+    Dispatcher::Instance().Call<void>(
+        {device.type(), "AccumulateGrad"},
+        stride::PrepareCopySource(param->grad(), target), -learning_rate_,
+        target);
+    stride::WriteBack(target, param);
   }
 }
 
@@ -119,10 +122,11 @@ Adam::Adam(const std::vector<std::shared_ptr<Tensor>> &params,
       beta2_(beta2),
       eps_(eps) {
   for (const auto &param : params_) {
-    m_.emplace_back(std::make_shared<Tensor>(param->Dims(), param->Dtype(),
-                                             param->GetDevice()));
-    v_.emplace_back(std::make_shared<Tensor>(param->Dims(), param->Dtype(),
-                                             param->GetDevice()));
+    const auto dtype = AdamMomentType(param->Dtype());
+    m_.emplace_back(
+        std::make_shared<Tensor>(param->Dims(), dtype, param->GetDevice()));
+    v_.emplace_back(
+        std::make_shared<Tensor>(param->Dims(), dtype, param->GetDevice()));
     m_.back()->Fill(0.0);
     v_.back()->Fill(0.0);
   }
@@ -136,10 +140,11 @@ Adam::Adam(const NamedParameterList &named_params, float learning_rate,
       beta2_(beta2),
       eps_(eps) {
   for (const auto &[name, param] : named_params) {
-    m_.emplace_back(std::make_shared<Tensor>(param->Dims(), param->Dtype(),
-                                             param->GetDevice()));
-    v_.emplace_back(std::make_shared<Tensor>(param->Dims(), param->Dtype(),
-                                             param->GetDevice()));
+    const auto dtype = AdamMomentType(param->Dtype());
+    m_.emplace_back(
+        std::make_shared<Tensor>(param->Dims(), dtype, param->GetDevice()));
+    v_.emplace_back(
+        std::make_shared<Tensor>(param->Dims(), dtype, param->GetDevice()));
     m_.back()->Fill(0.0);
     v_.back()->Fill(0.0);
   }
@@ -160,10 +165,29 @@ void Adam::Step() {
 
     auto device = param->GetDevice();
     core::DeviceGuard guard(device);
-    auto kernel =
-        Dispatcher::Instance().GetKernel({device.type(), "AdamAccumulateGrad"});
-    kernel.Call<void>(grad, param, m, v, learning_rate_, beta1_, beta2_, eps_,
-                      t_);
+    auto target = stride::Prepare(param);
+    if (m->Dtype() != target->Dtype() &&
+        device.type() != Device::DeviceType::kCPU &&
+        device.type() != Device::DeviceType::kCUDA) {
+      // External backends (e.g. InfiniTrain-Backends MACA) implement
+      // AdamAccumulateGrad with a single element type T for grad/param/m/v.
+      // Promote grad and param to m's dtype (FP32) on device so the backend
+      // updates FP32 moments cleanly without reinterpreting buffers, then cast
+      // the updated parameter back before WriteBack.
+      auto grad_acc = std::make_shared<Tensor>(
+          stride::PrepareCopySource(grad, target)->To(m->Dtype()));
+      auto param_acc = std::make_shared<Tensor>(target->To(m->Dtype()));
+      Dispatcher::Instance().Call<void>(
+          {device.type(), "AdamAccumulateGrad"}, grad_acc, param_acc, m, v,
+          learning_rate_, beta1_, beta2_, eps_, t_);
+      target->CopyFrom(param_acc->To(target->Dtype()));
+    } else {
+      Dispatcher::Instance().Call<void>({device.type(), "AdamAccumulateGrad"},
+                                        stride::PrepareCopySource(grad, target),
+                                        target, m, v, learning_rate_, beta1_,
+                                        beta2_, eps_, t_);
+    }
+    stride::WriteBack(target, param);
   }
 }
 
@@ -194,6 +218,7 @@ std::unordered_map<std::string, std::shared_ptr<Tensor>> Adam::StateDict()
 
   auto t_tensor = std::make_shared<Tensor>(std::vector<int64_t>{},
                                            DataType::kINT64, Device());
+  CHECK(t_tensor->IsContiguous()) << __func__;
   *static_cast<int64_t *>(t_tensor->DataPtr()) = t_;
   state.emplace(std::string(kAdamStepKey), t_tensor);
   return state;
@@ -209,14 +234,25 @@ void Adam::LoadStateDict(
     const auto v_key = std::string(kAdamSecondMomentPrefix) + suffix;
     CHECK(state_dict.contains(m_key)) << "Missing optimizer state: " << m_key;
     CHECK(state_dict.contains(v_key)) << "Missing optimizer state: " << v_key;
-    m_[i]->CopyFrom(state_dict.at(m_key));
-    v_[i]->CopyFrom(state_dict.at(v_key));
+    auto restore = [&](const std::shared_ptr<Tensor> &dest,
+                       const std::string &key) {
+      const auto &saved = state_dict.at(key);
+      if (saved->Dtype() == params_[i]->Dtype() &&
+          saved->Dtype() != dest->Dtype()) {
+        dest->CopyFrom(saved->To(dest->Dtype()));
+      } else {
+        dest->CopyFrom(saved);
+      }
+    };
+    restore(m_[i], m_key);
+    restore(v_[i], v_key);
   }
 
   const std::string step_key(kAdamStepKey);
   CHECK(state_dict.contains(step_key))
       << "Missing optimizer state: " << step_key;
   const Tensor t_cpu = state_dict.at(step_key)->To(Device());
+  CHECK(t_cpu.IsContiguous()) << __func__;
   t_ = *static_cast<const int64_t *>(t_cpu.DataPtr());
 }
 }  // namespace optimizers

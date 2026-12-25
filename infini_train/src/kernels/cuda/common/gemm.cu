@@ -42,6 +42,86 @@ cudaDataType_t ToCudaDataType(DataType dt) {
 
 }  // namespace
 
+namespace {
+struct BatchOffsets {
+  int64_t batch, head, repeat;
+  __device__ int64_t Offset(int batch_index, int head_index,
+                            int replica) const {
+    return batch_index * batch + head_index * head + replica * repeat;
+  }
+};
+
+__global__ void FillBatchPointers(GemmParams params, BatchOffsets left,
+                                  BatchOffsets right, BatchOffsets dest,
+                                  int heads, int repeats, size_t input_bytes,
+                                  size_t output_bytes, void **pointers) {
+  const int index = blockIdx.x * blockDim.x + threadIdx.x;
+  if (index >= params.batch_count) return;
+  const int group = index / repeats;
+  const int batch = group / heads, head = group % heads,
+            replica = index % repeats;
+  auto inputs = reinterpret_cast<const void **>(static_cast<void *>(pointers));
+  inputs[index] = static_cast<const char *>(params.A) +
+                  left.Offset(batch, head, replica) * input_bytes;
+  inputs[params.batch_count + index] =
+      static_cast<const char *>(params.B) +
+      right.Offset(batch, head, replica) * input_bytes;
+  pointers[2LL * params.batch_count + index] =
+      static_cast<char *>(params.C) +
+      dest.Offset(batch, head, replica) * output_bytes;
+}
+}  // namespace
+
+void BatchGemm(Device device, const MatrixOperand &left,
+               const MatrixOperand &right, GemmParams params,
+               const Tensor *output) {
+  const auto &dims = left.tensor->Dims();
+  if ((!output && dims.size() != 5) || params.batch_count <= 1)
+    return Gemm(device, params);
+  const auto axes = dims.size() - 2;
+  const auto left_step = stride::FlattenedStride(*left.tensor, axes, 0);
+  const auto right_step = stride::FlattenedStride(*right.tensor, axes, 0);
+  const auto dest_step =
+      output ? stride::FlattenedStride(*output, axes, 0) : params.stride_c;
+  if (left_step >= 0 && right_step >= 0 && dest_step >= 0) {
+    params.stride_c = dest_step;
+    params.stride_a = left_step;
+    params.stride_b = right_step;
+    return Gemm(device, params);
+  }
+  core::DeviceGuard guard(device);
+  auto handle =
+      static_cast<core::cuda::CudaBlasHandle *>(
+          core::GetDeviceGuardImpl(device.type())->GetBlasHandle(device))
+          ->cublas_handle();
+  cudaStream_t stream;
+  CUBLAS_CHECK(cublasGetStream(handle, &stream));
+  void **pointers;
+  CUDA_CHECK(cudaMallocAsync(&pointers, 3 * sizeof(void *) * params.batch_count,
+                             stream));
+  const auto &ls = left.tensor->Strides(), &rs = right.tensor->Strides();
+  const int repeats = axes == 3 ? dims[2] : 1;
+  const auto dest =
+      output ? BatchOffsets{output->Strides()[0], output->Strides()[1],
+                            axes == 3 ? output->Strides()[2] : 0}
+             : BatchOffsets{dims[1] * repeats * params.stride_c,
+                            repeats * params.stride_c, params.stride_c};
+  FillBatchPointers<<<1 + (params.batch_count - 1) / 128, 128, 0, stream>>>(
+      params, {ls[0], ls[1], ls[2]}, {rs[0], rs[1], rs[2]}, dest, dims[1],
+      repeats, kDataTypeToSize.at(params.input_dtype),
+      kDataTypeToSize.at(params.output_dtype), pointers);
+  CUDA_CHECK(cudaGetLastError());
+  auto type = ToCudaDataType(params.input_dtype);
+  CUBLAS_CHECK(cublasGemmBatchedEx(
+      handle, ToCublasOperation(params.trans_a),
+      ToCublasOperation(params.trans_b), params.m, params.n, params.k,
+      &params.alpha, pointers, type, params.lda, pointers + params.batch_count,
+      type, params.ldb, &params.beta, pointers + 2LL * params.batch_count,
+      ToCudaDataType(params.output_dtype), params.ldc, params.batch_count,
+      CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+  CUDA_CHECK(cudaFreeAsync(pointers, stream));
+}
+
 void Gemm(Device device, GemmParams p) {
   const cublasHandle_t blas_handle =
       dynamic_cast<infini_train::core::cuda::CudaBlasHandle *>(

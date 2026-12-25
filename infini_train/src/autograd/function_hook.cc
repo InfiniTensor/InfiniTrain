@@ -37,9 +37,9 @@ void AllReducePostAccumulateHook::operator()(
     return;
   }
   if (gradient_scaling_factor_ != 1.f) {
-    auto kernel = Dispatcher::Instance().GetKernel(
-        {tensor->GetDevice().type(), "AccumulateGrad"});
-    kernel.Call<void>(tensor, gradient_scaling_factor_ - 1.f, tensor);
+    Dispatcher::Instance().Call<void>(
+        {tensor->GetDevice().type(), "AccumulateGrad"}, tensor,
+        gradient_scaling_factor_ - 1.f, tensor);
   }
   infini_train::nn::parallel::comm::AllReduce(tensor, reduce_op_, pg_);
 }

@@ -1,11 +1,13 @@
 #include "infini_train/include/autograd/comm.h"
 
+#include <limits>
 #include <memory>
 #include <ostream>
 #include <vector>
 
 #include "glog/logging.h"
 
+#include "infini_train/include/autograd/grad_mode.h"
 #include "infini_train/include/nn/parallel/process_group.h"
 #include "infini_train/include/nn/parallel/reduce_op_type.h"
 #include "infini_train/include/tensor.h"
@@ -23,7 +25,11 @@ std::vector<std::shared_ptr<Tensor>> AllGather::Forward(
   const auto &input = input_tensors[0];
   auto output_shape = input->Dims();
   CHECK(!output_shape.empty());
-  output_shape[0] *= pg_->GetGroupSize();
+  const int world_size = pg_->GetGroupSize();
+  CHECK_GT(world_size, 0);
+  CHECK_LE(output_shape[0], std::numeric_limits<int64_t>::max() / world_size)
+      << "AllGather row overflow";
+  output_shape[0] *= world_size;
   auto output = std::make_shared<Tensor>(output_shape, input->Dtype(),
                                          input->GetDevice());
   pg_->AllGather(output, input, false);
@@ -99,9 +105,10 @@ Scatter::Scatter(const std::vector<Device> &target_gpus, int64_t dim,
 std::vector<std::shared_ptr<Tensor>> Scatter::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   const auto &input = input_tensors[0];
-  std::vector<std::shared_ptr<Tensor>> output_tensors;
-  output_tensors = pg_->Scatter_(input, target_gpus_, dim_);
-  return output_tensors;
+  if (GradMode::IsEnabled() && input->requires_grad()) {
+    CHECK_EQ(dim_, 0) << "Scatter backward requires dim=0";
+  }
+  return pg_->Scatter_(input, target_gpus_, dim_);
 }
 
 void Scatter::SetupContext(
@@ -112,7 +119,8 @@ void Scatter::SetupContext(
 
 std::vector<std::shared_ptr<Tensor>> Scatter::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
-  return std::make_shared<Gather>(input_device_, dim_)->Apply(grad_outputs);
+  return std::make_shared<Gather>(input_device_, dim_, pg_)
+      ->Apply(grad_outputs);
 }
 
 Gather::Gather(Device target_device, int64_t dim,
@@ -126,21 +134,24 @@ Gather::Gather(Device target_device, int64_t dim,
 
 std::vector<std::shared_ptr<Tensor>> Gather::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
+  CHECK(!input_tensors.empty());
+  bool needs_backward = false;
+  for (const auto &tensor : input_tensors) {
+    CHECK_NOTNULL(tensor);
+    CHECK(!tensor->Dims().empty()) << "Unsqueeze scalars before Gather";
+    needs_backward |= tensor->requires_grad();
+  }
+  if (GradMode::IsEnabled() && needs_backward) {
+    CHECK_GT(input_tensors.front()->Dims().front(), 0);
+    for (const auto &tensor : input_tensors) {
+      CHECK_EQ(tensor->Dims().front(), input_tensors.front()->Dims().front())
+          << "Gather backward requires equal splits";
+    }
+  }
   for (const auto &tensor : input_tensors) {
     CHECK_NE(static_cast<int>(tensor->GetDevice().type()),
              static_cast<int>(Device::DeviceType::kCPU))
         << "Gather function not implemented for CPU tensors";
-  }
-  if (dim_ == 0 && input_tensors[0]->Dims().size() == 0) {
-    // FIXME(dcj): Here it is assumed that all tensors involved in the gather
-    // operation have the same shape.
-    unsqueezed_scalar_ = true;
-    LOG(WARNING) << "Was asked to gather along dimension 0, but all "
-                    "input tensors were scalars; will instead unsqueeze "
-                    "and return a vector.";
-    // TODO(dcj): do unsqueeze here
-  } else {
-    unsqueezed_scalar_ = false;
   }
 
   return {pg_->Gather(input_tensors, target_device_, dim_)};
@@ -156,9 +167,7 @@ void Gather::SetupContext(
 
 std::vector<std::shared_ptr<Tensor>> Gather::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
-  // TODO(dcj): do squeeze here if unsqueezed_scalar_ is true
-  return std::make_shared<Scatter>(std::vector<Device>{input_gpus_}, dim_)
-      ->Apply(grad_outputs);
+  return std::make_shared<Scatter>(input_gpus_, dim_, pg_)->Apply(grad_outputs);
 }
 
 Broadcast::Broadcast(const std::vector<Device> &target_gpus,

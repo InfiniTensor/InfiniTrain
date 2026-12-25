@@ -96,7 +96,9 @@ std::shared_ptr<Tensor> Reduce(const std::shared_ptr<Tensor> &tensor) {
       ProcessGroupFactory::Instance(device.type())
           ->Get(GetTensorParallelProcessGroupName(device.Rank().GlobalRank()));
 
-  auto output = std::make_shared<Tensor>(*tensor);
+  auto output =
+      std::make_shared<Tensor>(tensor->Dims(), tensor->Dtype(), device);
+  output->CopyFrom(*tensor);
 
   tp_group->AllReduce(output, comm::ReduceOpType::kSum, false);
   return output;
@@ -379,7 +381,7 @@ class LinearWithGradAccumulationAndAsyncCommunication
       const std::vector<std::shared_ptr<Tensor>> &inputs) override {
     CHECK_EQ(inputs.size(), bias_ ? 3 : 2);
     // FIXME(zbl): Megatron-LM keeps tensor as [S, B, H] by default
-    const auto input_sequence_major = inputs[0]->Transpose(0, 1);
+    const auto input_sequence_major = inputs[0]->Transpose(0, 1)->Contiguous();
     const auto &weight = inputs[1];
     const auto bias = bias_ ? inputs[2] : nullptr;
     const auto &config = global::GetModelParallelConfig();
@@ -431,7 +433,8 @@ class LinearWithGradAccumulationAndAsyncCommunication
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override {
     CHECK_EQ(grad_outputs.size(), 1);
     // FIXME(zbl): Megatron-LM keeps tensor as [S, B, H] by default
-    auto grad_output_sequence_major = grad_outputs[0]->Transpose(0, 1);
+    auto grad_output_sequence_major =
+        grad_outputs[0]->Transpose(0, 1)->Contiguous();
     const auto saved = ctx_.GetSavedTensors();
     const auto &saved_input = saved[0];
     const auto &weight = saved[1];
@@ -466,7 +469,7 @@ class LinearWithGradAccumulationAndAsyncCommunication
 
     // FIXME(zbl): Megatron-LM keeps tensor as [S, B, H] by default
     const auto local_input_sequence_major =
-        need_weight ? saved_input->Transpose(0, 1) : nullptr;
+        need_weight ? saved_input->Transpose(0, 1)->Contiguous() : nullptr;
     // Keep the send buffer alive until the asynchronous AllGather is joined
     // onto the compute stream; Work does not retain tensor storage.
     auto input_sequence_major = local_input_sequence_major;

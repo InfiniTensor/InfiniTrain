@@ -9,6 +9,8 @@
 #include <utility>
 #include <vector>
 
+#include "infini_train/include/datatype.h"
+
 namespace infini_train {
 class Tensor;
 }
@@ -61,6 +63,12 @@ class Optimizer {
 };
 
 namespace optimizers {
+inline DataType AdamMomentType(DataType dtype) {
+  return dtype == DataType::kFLOAT16 || dtype == DataType::kBFLOAT16
+             ? DataType::kFLOAT32
+             : dtype;
+}
+
 inline constexpr std::string_view kAdamOptimizerPrefix = "adam.";
 inline constexpr std::string_view kAdamFirstMomentPrefix = "adam.m.";
 inline constexpr std::string_view kAdamSecondMomentPrefix = "adam.v.";

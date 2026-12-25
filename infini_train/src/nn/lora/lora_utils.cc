@@ -891,6 +891,7 @@ void SaveLoRAWeights(const std::shared_ptr<Module> &model,
     // Write tensor data (copy to CPU first if needed)
     int64_t num_elements = tensor->NumElements();
     Tensor cpu_tensor = tensor->To(Device(Device::DeviceType::kCPU, 0));
+    CHECK(cpu_tensor.IsContiguous()) << __func__;
     file.write(reinterpret_cast<const char *>(cpu_tensor.DataPtr()),
                num_elements * sizeof(float));
   }
@@ -947,6 +948,7 @@ void LoadLoRAWeights(std::shared_ptr<Module> model,
     // Read tensor data into a temporary CPU tensor
     auto cpu_tensor = std::make_shared<Tensor>(
         dims, DataType::kFLOAT32, Device(Device::DeviceType::kCPU, 0));
+    CHECK(cpu_tensor->IsContiguous()) << __func__;
     file.read(reinterpret_cast<char *>(cpu_tensor->DataPtr()),
               num_elements * sizeof(float));
 

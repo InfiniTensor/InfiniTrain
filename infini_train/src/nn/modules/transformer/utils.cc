@@ -1,6 +1,7 @@
 #include "infini_train/include/nn/modules/transformer/utils.h"
 
 #include <cmath>
+#include <initializer_list>
 #include <limits>
 #include <memory>
 #include <ostream>
@@ -10,11 +11,79 @@
 
 #include "glog/logging.h"
 
+#include "infini_train/include/autograd/function.h"
 #include "infini_train/include/datatype.h"
+#include "infini_train/include/dispatcher.h"
 #include "infini_train/include/nn/functional.h"
 #include "infini_train/include/nn/init.h"
 
 namespace infini_train {
+namespace {
+using TensorList = std::vector<std::shared_ptr<Tensor>>;
+
+class RotaryEmbedding : public autograd::Function {
+ public:
+  explicit RotaryEmbedding(bool interleaved)
+      : Function("RotaryEmbeddingFunction"), interleaved_(interleaved) {}
+
+  TensorList Forward(const TensorList &inputs) override {
+    return {Rotate(inputs.at(0), inputs.at(1), false)};
+  }
+  void SetupContext(const TensorList &inputs, const TensorList &) override {
+    ctx_.SaveForBackward({inputs.at(1)});
+  }
+  TensorList Backward(const TensorList &grads) override {
+    return {Rotate(grads.at(0), ctx_.GetSavedTensors().at(0), true), nullptr};
+  }
+
+ private:
+  std::shared_ptr<Tensor> Rotate(const std::shared_ptr<Tensor> &input,
+                                 const std::shared_ptr<Tensor> &freqs,
+                                 bool inverse) const {
+    return Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+        {input->GetDevice().type(), "Rotary"}, input, freqs, interleaved_,
+        inverse);
+  }
+  bool interleaved_;
+};
+class SplitQKV final : public autograd::Function {
+ public:
+  SplitQKV(int64_t heads, int64_t kv, int64_t dim)
+      : Function("SplitQKVFunction"), heads_(heads), kv_(kv), dim_(dim) {}
+  TensorList Forward(const TensorList &inputs) override {
+    const auto &input = inputs.at(0);
+    CHECK_EQ(input->Dims().at(2), (heads_ + 2 * kv_) * dim_);
+    TensorList outputs;
+    int64_t start = 0;
+    for (auto count : {heads_, kv_, kv_}) {
+      const auto end = start + count * dim_;
+      outputs.push_back(
+          input->Slice(2, start, end)
+              ->View({input->Dims()[0], input->Dims()[1], count, dim_}));
+      start = end;
+    }
+    return outputs;
+  }
+  TensorList Backward(const TensorList &grads) override {
+    return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+        {Device::DeviceType::kCUDA, "ConcatQKV"}, grads, heads_, kv_, dim_)};
+  }
+
+ private:
+  bool AcceptsMissingOutputGrads() const override { return true; }
+  int64_t heads_, kv_, dim_;
+};
+}  // namespace
+std::vector<std::shared_ptr<Tensor>> SplitAttentionQKV(
+    const std::shared_ptr<Tensor> &input, int64_t heads, int64_t groups,
+    int64_t dim) {
+  auto split = std::make_shared<SplitQKV>(heads, groups, dim);
+  if (input->GetDevice().type() == Device::DeviceType::kCUDA &&
+      (input->Dtype() == DataType::kFLOAT32 ||
+       input->Dtype() == DataType::kBFLOAT16))
+    return split->Apply({input});
+  return split->Forward({input});
+}
 std::shared_ptr<Tensor> PrecomputeFreqsCis(int64_t dim, int64_t end,
                                            float theta, bool use_scaled,
                                            Device device) {
@@ -46,6 +115,14 @@ ApplyRotaryEmbedding(const std::shared_ptr<Tensor> &xq,
                      const std::shared_ptr<Tensor> &xk,
                      const std::shared_ptr<Tensor> &freqs_cis,
                      bool rotary_interleaved) {
+  if (xq->GetDevice().type() == Device::DeviceType::kCUDA &&
+      freqs_cis->Dtype() == DataType::kFLOAT32 && !freqs_cis->requires_grad()) {
+    auto rotate = [&](const auto &input) {
+      return std::make_shared<RotaryEmbedding>(rotary_interleaved)
+          ->Apply({input, freqs_cis})[0];
+    };
+    return {rotate(xq), rotate(xk)};
+  }
   const auto &x_shape = xq->Dims();  // (B, T, H, D)
   const int64_t T = x_shape[1];
   const int64_t D = x_shape[3];

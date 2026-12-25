@@ -114,7 +114,7 @@ std::shared_ptr<Tensor> GatherAlongFirstDim(
   output_shape[0] *= cp_size;
   auto output = std::make_shared<Tensor>(output_shape, tensor->Dtype(),
                                          tensor->GetDevice());
-  cp_group->AllGather(output, tensor, false);
+  cp_group->AllGather(output, tensor->Contiguous(), false);
   return output;
 }
 
@@ -133,7 +133,8 @@ std::shared_ptr<Tensor> ReduceScatterAlongFirstDim(
   output_shape[0] /= cp_size;
   auto output = std::make_shared<Tensor>(output_shape, tensor->Dtype(),
                                          tensor->GetDevice());
-  cp_group->ReduceScatter(output, tensor, comm::ReduceOpType::kSum, false);
+  cp_group->ReduceScatter(output, tensor->Contiguous(),
+                          comm::ReduceOpType::kSum, false);
   return output;
 }
 

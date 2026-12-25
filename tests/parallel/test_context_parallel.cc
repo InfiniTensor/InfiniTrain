@@ -23,9 +23,11 @@
 #include <cuda_runtime_api.h>
 
 #include "infini_train/include/autocast.h"
+#include "infini_train/include/autograd/comm.h"
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/nn/functional.h"
 #include "infini_train/include/nn/parallel/process_group.h"
+#include "infini_train/include/nn/parallel/tensor_parallel.h"
 #include "infini_train/include/nn/parallel/utils.h"
 #endif
 
@@ -48,6 +50,127 @@ std::vector<int64_t> LocalPositions(int rank, int64_t sequence_length) {
     }
   }
   return positions;
+}
+
+TEST(TensorParallelViewTest, ReduceLogicalColumns) {
+#if defined(USE_CUDA) && defined(USE_NCCL)
+  int count = 0;
+  if (global::GetTensorParallelSize() != 2 || global::GetWorldSize() != 2 ||
+      cudaGetDeviceCount(&count) != cudaSuccess || count < 2) {
+    GTEST_SKIP() << "Requires two CUDA devices with TP=2, CP=1";
+  }
+  auto *factory =
+      parallel::ProcessGroupFactory::Instance(Device::DeviceType::kCUDA);
+  factory->GetOrCreate(parallel::GetTensorParallelProcessGroupName(0),
+                       parallel::GetTensorParallelGroupRanks(0));
+  std::vector<std::thread> workers;
+  for (int rank = 0; rank < 2; ++rank) {
+    workers.emplace_back([rank] {
+      global::thread_global_rank = rank;
+      parallel::tp_rank = rank;
+      const Device device(Device::DeviceType::kCUDA, rank);
+      core::DeviceGuard guard(device);
+      const float delta = rank == 0 ? -0.5f : 0.5f;
+      const std::vector<float> values{99, 1 + delta, 2 + delta,
+                                      99, 3 + delta, 4 + delta};
+      auto base =
+          std::make_shared<Tensor>(values.data(), std::vector<int64_t>{2, 3},
+                                   DataType::kFLOAT32, device);
+      auto view = base->AsStrided({2, 2}, {3, 1}, 1);
+      auto output = parallel::ReduceFromTPRegionFunc(view).at(0);
+      auto high_rank = base->AsStrided({1, 1, 1, 1, 1, 1, 1, 2, 2},
+                                       {6, 6, 6, 6, 6, 6, 6, 3, 1}, 1);
+      auto high_output = parallel::ReduceFromTPRegionFunc(high_rank).at(0);
+      auto dense = base->AsStrided({2}, {1}, 1);
+      auto dense_output = parallel::ReduceFromTPRegionFunc(dense).at(0);
+      auto leaf =
+          std::make_shared<Tensor>(view->Dims(), DataType::kFLOAT32, device);
+      leaf->set_requires_grad(true);
+      parallel::CopyToTPRegionFunc(leaf).at(0)->Backward(view);
+      auto check = [&](const std::shared_ptr<Tensor> &actual,
+                       const std::vector<float> &expected) {
+        ASSERT_NE(actual, nullptr);
+        ASSERT_EQ(actual->NumElements(), expected.size());
+        EXPECT_TRUE(actual->IsContiguous());
+        // Compare the pointers: Tensor's own operator!= is elementwise.
+        if (actual.get() != base.get())
+          EXPECT_FALSE(actual->SharesStorage(*base));
+        auto result = actual->To(Device());
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const auto *data = static_cast<const float *>(result.DataPtr());
+        for (size_t index = 0; index < expected.size(); ++index) {
+          EXPECT_EQ(data[index], expected[index]);
+        }
+      };
+      EXPECT_EQ(output->Dims(), view->Dims());
+      EXPECT_EQ(high_output->Dims(), high_rank->Dims());
+      EXPECT_EQ(dense_output->Dims(), dense->Dims());
+      check(output, {2, 4, 6, 8});
+      check(high_output, {2, 4, 6, 8});
+      check(dense_output, {2, 4});
+      check(leaf->grad(), {2, 4, 6, 8});
+      check(base, values);
+    });
+  }
+  for (auto &worker : workers) worker.join();
+#else
+  GTEST_SKIP() << "Requires CUDA and NCCL";
+#endif
+}
+
+TEST(TensorParallelViewTest, ExplicitGroupRoundTrip) {
+#if defined(USE_CUDA) && defined(USE_NCCL)
+  int count = 0;
+  if (global::GetWorldSize() != 2 ||
+      cudaGetDeviceCount(&count) != cudaSuccess || count < 2) {
+    GTEST_SKIP() << "Requires two CUDA devices";
+  }
+  class TrackedGroup final : public parallel::ProcessGroup {
+   public:
+    TrackedGroup()
+        : ProcessGroup(Device::DeviceType::kCUDA, "view-round-trip", {0, 1}) {}
+    std::vector<std::shared_ptr<Tensor>> Scatter_(
+        const std::shared_ptr<Tensor> &tensor, std::vector<Device> devices,
+        int64_t dim) const override {
+      ++scatters;
+      return ProcessGroup::Scatter_(tensor, devices, dim);
+    }
+    std::shared_ptr<Tensor> Gather(
+        const std::vector<std::shared_ptr<Tensor>> &parts, Device destination,
+        int64_t dim) const override {
+      ++gathers;
+      return ProcessGroup::Gather(parts, destination, dim);
+    }
+    mutable int scatters = 0;
+    mutable int gathers = 0;
+  } group;
+  const std::vector<Device> devices{Device(Device::DeviceType::kCUDA, 0),
+                                    Device(Device::DeviceType::kCUDA, 1)};
+  core::DeviceGuard guard(devices.front());
+  const std::vector<float> values{1, 2, 3, 4};
+  auto whole =
+      std::make_shared<Tensor>(values.data(), std::vector<int64_t>{2, 2},
+                               DataType::kFLOAT32, devices.front());
+  auto scatter = std::make_shared<autograd::comm::Scatter>(devices, 0, &group);
+  auto gather =
+      std::make_shared<autograd::comm::Gather>(devices.front(), 0, &group);
+  auto parts = scatter->Apply({whole});
+  auto unequal = gather->Forward({whole, parts.at(1)}).at(0);
+  EXPECT_EQ(unequal->Dims(), (std::vector<int64_t>{3, 2}));
+  whole->set_requires_grad(true);
+  parts = scatter->Apply({whole});
+  auto result = gather->Apply(parts);
+  auto gradients = gather->Backward(result);
+  auto restored = scatter->Backward(gradients).at(0)->To(Device());
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  ASSERT_EQ(restored.Dims(), whole->Dims());
+  const auto *data = static_cast<const float *>(restored.DataPtr());
+  EXPECT_EQ(std::vector<float>(data, data + 4), values);
+  EXPECT_EQ(group.scatters, 3);
+  EXPECT_EQ(group.gathers, 3);
+#else
+  GTEST_SKIP() << "Requires CUDA and NCCL";
+#endif
 }
 
 TEST(ContextParallelLayoutTest, SlicesAndGradientsFollowGlobalPositions) {

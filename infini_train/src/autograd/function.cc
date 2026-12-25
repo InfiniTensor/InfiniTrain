@@ -41,6 +41,30 @@ FunctionCtx::SavedTensorHooksGuard::~SavedTensorHooksGuard() {
 
 FunctionCtx::FunctionCtx() = default;
 
+bool Function::AcceptsMissingOutputGrads() const { return false; }
+
+std::shared_ptr<Tensor> Function::TryAcquireDirectLeafGradTarget(
+    size_t input_idx, DataType expected_dtype,
+    const std::vector<int64_t> &expected_dims, const Device &expected_device,
+    std::initializer_list<const Tensor *> forbidden_aliases,
+    bool *out_overwrite) const {
+  if (!backward_post_hooks_.empty() || input_idx >= next_functions_.size()) {
+    return nullptr;
+  }
+  auto acc = std::dynamic_pointer_cast<AccumulateGrad>(
+      next_functions_[input_idx].first);
+  if (!acc) {
+    return nullptr;
+  }
+  return acc->TryDirectGradTarget(expected_dtype, expected_dims,
+                                  expected_device, forbidden_aliases,
+                                  out_overwrite);
+}
+
+void Function::MarkInputGradDirectlyAccumulated(size_t input_idx) {
+  direct_accumulated_inputs_.push_back(input_idx);
+}
+
 std::vector<std::shared_ptr<Tensor>> FunctionCtx::GetSavedTensors() const {
   std::vector<std::shared_ptr<Tensor>> saved_tensors;
   saved_tensors.reserve(saved_tensor_entries_.size());
@@ -316,12 +340,21 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
     grad_outputs_[grad_output_idx] = std::move(grad_output);
     ++grad_outputs_reached_;
   } else {
-    auto kernel =
-        Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
-    kernel.Call<void>(grad_output, 1.0f, grad_outputs_.at(grad_output_idx));
+    auto &pending = grad_outputs_.at(grad_output_idx);
+    if (pending.use_count() != 1 || !pending->HasUniqueStorage() ||
+        !pending->IsContiguous()) {
+      auto owned =
+          std::make_shared<Tensor>(pending->Dims(), pending->Dtype(), device);
+      owned->CopyFrom(pending);
+      pending = std::move(owned);
+    }
+    Dispatcher::Instance().Call<void>({device.type(), "AccumulateGrad"},
+                                      grad_output, 1.0f,
+                                      grad_outputs_.at(grad_output_idx));
   }
   ++dependencies_reached_;
-  if (grad_outputs_reached_ == grad_outputs_.size() &&
+  if ((grad_outputs_reached_ == grad_outputs_.size() ||
+       AcceptsMissingOutputGrads()) &&
       (dependencies_reached_ == dependencies_number_ ||
        dependencies_number_ == 0)) {
     // Call backward pre-hooks
@@ -331,6 +364,7 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
       }
     }
 
+    direct_accumulated_inputs_.clear();
     std::vector<std::shared_ptr<Tensor>> grad_inputs;
     {
       autograd::NoGradGuard no_grad;
@@ -367,6 +401,16 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
     // layers. PyTorch's non-recursive engine does not have that stack
     // retention pattern, so flush AccumulateGrad edges before recursing
     // into non-leaf activation edges.
+    for (size_t idx : direct_accumulated_inputs_) {
+      CHECK_LT(idx, next_functions_.size());
+      CHECK(grad_inputs[idx] == nullptr);
+      auto acc =
+          std::dynamic_pointer_cast<AccumulateGrad>(next_functions_[idx].first);
+      CHECK(acc != nullptr);
+      acc->CompleteDirectAccumulate();
+    }
+    direct_accumulated_inputs_.clear();
+
     for (size_t idx = 0; idx < grad_inputs.size(); ++idx) {
       const auto &next_function = next_functions_[idx].first;
       if (next_function &&
