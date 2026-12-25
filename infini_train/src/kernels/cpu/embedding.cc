@@ -13,8 +13,11 @@
 
 namespace infini_train::kernels::cpu {
 std::shared_ptr<Tensor> EmbeddingForward(
-    const std::shared_ptr<Tensor> &input,
-    const std::shared_ptr<Tensor> &weight) {
+    const std::shared_ptr<Tensor> &input_raw,
+    const std::shared_ptr<Tensor> &weight_raw) {
+  // Kernel 按线性下标读写，非连续输入先物化（回退路径，Feedback 会记录）
+  const auto input = input_raw->ContiguousForOp("EmbeddingForward");
+  const auto weight = weight_raw->ContiguousForOp("EmbeddingForward");
   /*
       x: [*]
       -> Embedding (weight: [num_embeddings, embedding_dim])
@@ -41,9 +44,13 @@ std::shared_ptr<Tensor> EmbeddingForward(
 }
 
 std::shared_ptr<Tensor> EmbeddingBackward(
-    const std::shared_ptr<Tensor> &input,
+    const std::shared_ptr<Tensor> &input_raw,
     const std::vector<int64_t> &weight_dims,
-    const std::shared_ptr<Tensor> &grad_output) {
+    const std::shared_ptr<Tensor> &grad_output_raw) {
+  // Kernel 按线性下标读写，非连续输入先物化（回退路径，Feedback 会记录）
+  const auto input = input_raw->ContiguousForOp("EmbeddingBackward");
+  const auto grad_output =
+      grad_output_raw->ContiguousForOp("EmbeddingBackward");
   CHECK(input->Dtype() == DataType::kINT64);
   CHECK_EQ(weight_dims.size(), 2);
   const int embedding_dim = weight_dims[1];

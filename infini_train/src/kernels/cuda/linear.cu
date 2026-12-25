@@ -29,8 +29,8 @@ __global__ void BiasCopyKernel(T *output, const T *bias, int bs,
   output[idx] = bias[j];
 }
 
-std::shared_ptr<Tensor> LinearForward(const std::shared_ptr<Tensor> &input,
-                                      const std::shared_ptr<Tensor> &weight,
+std::shared_ptr<Tensor> LinearForward(const std::shared_ptr<Tensor> &input_raw,
+                                      const std::shared_ptr<Tensor> &weight_raw,
                                       bool transpose,
                                       const std::shared_ptr<Tensor> &bias) {
   /*
@@ -42,6 +42,10 @@ std::shared_ptr<Tensor> LinearForward(const std::shared_ptr<Tensor> &input,
       output[*, out_features] = input[*, in_features] * weight[out_features,
      in_features]^T + bias[out_features]
   */
+  // cuBLAS 以连续内存 + Leading Dimension 解释矩阵，非连续输入先物化
+  // （回退路径，Feedback 会记录原因）。
+  const auto input = input_raw->ContiguousForOp("LinearForward");
+  const auto weight = weight_raw->ContiguousForOp("LinearForward");
 
   const auto &input_dims = input->Dims();
   CHECK_GE(input_dims.size(), 2);
@@ -174,10 +178,12 @@ __global__ void ReduceRowsKernel(const TIn *__restrict__ input,
 }
 
 std::shared_ptr<Tensor> LinearBackwardInput(
-    const std::shared_ptr<Tensor> &weight,
-    const std::shared_ptr<Tensor> &grad_output, bool transpose,
+    const std::shared_ptr<Tensor> &weight_raw,
+    const std::shared_ptr<Tensor> &grad_output_raw, bool transpose,
     int64_t in_features, int64_t out_features,
     const std::vector<int64_t> &input_dims) {
+  const auto weight = weight_raw->ContiguousForOp("LinearBackwardInput");
+  auto grad_output = grad_output_raw->ContiguousForOp("LinearBackwardInput");
   CHECK_GE(input_dims.size(), 2);
   const int64_t bs = std::accumulate(input_dims.rbegin() + 1, input_dims.rend(),
                                      1, std::multiplies<int64_t>{});
@@ -258,9 +264,11 @@ std::shared_ptr<Tensor> LinearBackwardInput(
 }
 
 std::shared_ptr<Tensor> LinearBackwardWeight(
-    const std::shared_ptr<Tensor> &input,
-    const std::shared_ptr<Tensor> &grad_output, bool transpose,
+    const std::shared_ptr<Tensor> &input_raw,
+    const std::shared_ptr<Tensor> &grad_output_raw, bool transpose,
     int64_t in_features, int64_t out_features) {
+  const auto input = input_raw->ContiguousForOp("LinearBackwardWeight");
+  auto grad_output = grad_output_raw->ContiguousForOp("LinearBackwardWeight");
   const auto &grad_output_dims = grad_output->Dims();
   CHECK_GE(grad_output_dims.size(), 2);
   const int64_t bs =
@@ -329,7 +337,9 @@ std::shared_ptr<Tensor> LinearBackwardWeight(
 }
 
 std::shared_ptr<Tensor> LinearBackwardBias(
-    const std::shared_ptr<Tensor> &grad_output, int64_t out_features) {
+    const std::shared_ptr<Tensor> &grad_output_raw, int64_t out_features) {
+  const auto grad_output =
+      grad_output_raw->ContiguousForOp("LinearBackwardBias");
   const auto &dims = grad_output->Dims();
   CHECK_GE(dims.size(), 2);
   CHECK_EQ(dims.back(), out_features);

@@ -112,8 +112,10 @@ void LaunchForward(const std::shared_ptr<Tensor> &output,
           output_ptr, input_ptr, outer_size, axis_size, inner_size);
 }
 
-std::shared_ptr<Tensor> SoftmaxForward(const std::shared_ptr<Tensor> &input,
+std::shared_ptr<Tensor> SoftmaxForward(const std::shared_ptr<Tensor> &input_raw,
                                        int64_t dim) {
+  // Kernel 按线性下标读写，非连续输入先物化（回退路径，Feedback 会记录）
+  const auto input = input_raw->ContiguousForOp("SoftmaxForward");
   auto dtype = input->Dtype();
   const auto &input_dims = input->Dims();
   dim = dim < 0 ? dim + input_dims.size() : dim;
@@ -212,8 +214,11 @@ void LaunchBackward(const std::shared_ptr<Tensor> &grad_input,
 }
 
 std::shared_ptr<Tensor> SoftmaxBackward(
-    const std::shared_ptr<Tensor> &grad_output,
-    const std::shared_ptr<Tensor> &output, int64_t dim) {
+    const std::shared_ptr<Tensor> &grad_output_raw,
+    const std::shared_ptr<Tensor> &output_raw, int64_t dim) {
+  // Kernel 按线性下标读写，非连续输入先物化（回退路径，Feedback 会记录）
+  const auto grad_output = grad_output_raw->ContiguousForOp("SoftmaxBackward");
+  const auto output = output_raw->ContiguousForOp("SoftmaxBackward");
   auto grad_output_dtype = grad_output->Dtype();
   auto output_dtype = output->Dtype();
   DataType promoted_type = PromoteDataTypes(grad_output_dtype, output_dtype);

@@ -18,13 +18,62 @@
 
 namespace infini_train::kernels::cpu {
 namespace {
+// 把 dims/strides 右对齐补齐到 ndim；size==1 的维度步长记为 0（广播读同一元素）
+void PadDimsAndStrides(const std::vector<int64_t> &dims,
+                       const std::vector<int64_t> &strides, size_t ndim,
+                       std::vector<int64_t> *padded_dims,
+                       std::vector<int64_t> *padded_strides) {
+  padded_dims->assign(ndim, 1);
+  padded_strides->assign(ndim, 0);
+  const size_t offset = ndim - dims.size();
+  for (size_t i = 0; i < dims.size(); ++i) {
+    (*padded_dims)[offset + i] = dims[i];
+    (*padded_strides)[offset + i] = dims[i] == 1 ? 0 : strides[i];
+  }
+}
+
+// 多索引里程表：按行主序遍历 out_dims，同时维护各操作数的线性偏移
+class Odometer {
+ public:
+  explicit Odometer(const std::vector<int64_t> &dims)
+      : dims_(dims), index_(dims.size(), 0) {}
+
+  void Advance(const std::vector<const std::vector<int64_t> *> &strides,
+               std::vector<int64_t> *offsets) {
+    for (int d = static_cast<int>(dims_.size()) - 1; d >= 0; --d) {
+      for (size_t k = 0; k < strides.size(); ++k) {
+        (*offsets)[k] += (*strides[k])[d];
+      }
+      if (++index_[d] < dims_[d]) {
+        return;
+      }
+      index_[d] = 0;
+      for (size_t k = 0; k < strides.size(); ++k) {
+        (*offsets)[k] -= (*strides[k])[d] * dims_[d];
+      }
+    }
+  }
+
+ private:
+  const std::vector<int64_t> &dims_;
+  std::vector<int64_t> index_;
+};
 
 std::shared_ptr<Tensor> UnaryForward(const std::shared_ptr<Tensor> &input,
                                      std::function<float(float)> unary_fn) {
   auto output = std::make_shared<Tensor>(input->Dims(), DataType::kFLOAT32);
-  for (int64_t idx = 0; idx < output->NumElements(); ++idx) {
-    static_cast<float *>(output->DataPtr())[idx] =
-        unary_fn(static_cast<float *>(input->DataPtr())[idx]);
+  const auto &dims = input->Dims();
+  const auto &in_strides = input->Strides();
+  const auto &out_strides = output->Strides();
+  const float *in_ptr = static_cast<const float *>(input->DataPtr());
+  float *out_ptr = static_cast<float *>(output->DataPtr());
+
+  std::vector<int64_t> offsets = {0, 0};
+  Odometer it(dims);
+  for (int64_t idx = 0; idx < static_cast<int64_t>(output->NumElements());
+       ++idx) {
+    out_ptr[offsets[0]] = unary_fn(in_ptr[offsets[1]]);
+    it.Advance({&out_strides, &in_strides}, &offsets);
   }
   return output;
 }
@@ -34,10 +83,24 @@ std::shared_ptr<Tensor> UnaryBackward(
     const std::shared_ptr<Tensor> &a, std::function<float(float)> unary_fn) {
   auto grad_input =
       std::make_shared<Tensor>(grad_output->Dims(), DataType::kFLOAT32);
-  for (int idx = 0; idx < grad_input->NumElements(); ++idx) {
-    const float x = a ? static_cast<float *>(a->DataPtr())[idx] : 0.0f;
-    const float grad = static_cast<float *>(grad_output->DataPtr())[idx];
-    static_cast<float *>(grad_input->DataPtr())[idx] = grad * unary_fn(x);
+  const auto &dims = grad_output->Dims();
+  const auto &go_strides = grad_output->Strides();
+  const auto &gi_strides = grad_input->Strides();
+  // a 的维度可能少于 grad_output（广播），右对齐补齐后再参与遍历
+  std::vector<int64_t> a_dims, a_strides;
+  PadDimsAndStrides(a ? a->Dims() : dims, a ? a->Strides() : go_strides,
+                    dims.size(), &a_dims, &a_strides);
+  const float *go_ptr = static_cast<const float *>(grad_output->DataPtr());
+  const float *a_ptr = a ? static_cast<const float *>(a->DataPtr()) : nullptr;
+  float *gi_ptr = static_cast<float *>(grad_input->DataPtr());
+
+  std::vector<int64_t> offsets = {0, 0, 0};
+  Odometer it(dims);
+  for (int64_t idx = 0; idx < static_cast<int64_t>(grad_input->NumElements());
+       ++idx) {
+    const float x = a_ptr ? a_ptr[offsets[2]] : 0.0f;
+    gi_ptr[offsets[0]] = go_ptr[offsets[1]] * unary_fn(x);
+    it.Advance({&gi_strides, &go_strides, &a_strides}, &offsets);
   }
   return grad_input;
 }
@@ -45,34 +108,33 @@ std::shared_ptr<Tensor> UnaryBackward(
 std::shared_ptr<Tensor> BinaryForward(
     const std::shared_ptr<Tensor> &a, const std::shared_ptr<Tensor> &b,
     std::function<float(float, float)> binary_fn) {
-  // Currently a and b should have the same data type and only one-way
-  // broadcasting from b to a is assumed by default
-  CHECK(a->Dtype() == b->Dtype() && a->NumElements() >= b->NumElements() &&
+  // 支持任意 stride 与单向广播（b 广播到 a 的形状）
+  CHECK(a->Dtype() == b->Dtype());
+  CHECK(a->NumElements() >= b->NumElements() &&
         a->NumElements() % b->NumElements() == 0);
-  auto out_dims = a->Dims();
+
+  const auto out_dims = a->Dims();
   auto output = std::make_shared<Tensor>(out_dims, DataType::kFLOAT32);
-  int64_t num_elements = output->NumElements();
+  const int64_t num_elements = static_cast<int64_t>(output->NumElements());
+  if (num_elements == 0) {
+    return output;
+  }
 
-  auto out_strides = ComputeStrides(out_dims);
-  auto b_strides = ComputeStrides(b->Dims());
-
-  int ndim = out_dims.size();
-  std::vector<int64_t> b_padded_dims = b->Dims();
-  b_padded_dims.insert(b_padded_dims.begin(), ndim - b_padded_dims.size(), 1);
-  b_strides.insert(b_strides.begin(), ndim - b_strides.size(), 0);
+  const size_t ndim = out_dims.size();
+  std::vector<int64_t> a_dims, a_strides, b_dims, b_strides;
+  PadDimsAndStrides(a->Dims(), a->Strides(), ndim, &a_dims, &a_strides);
+  PadDimsAndStrides(b->Dims(), b->Strides(), ndim, &b_dims, &b_strides);
+  const auto &out_strides = output->Strides();
 
   float *out_ptr = static_cast<float *>(output->DataPtr());
-  const float *a_ptr = static_cast<float *>(a->DataPtr());
-  const float *b_ptr = static_cast<float *>(b->DataPtr());
+  const float *a_ptr = static_cast<const float *>(a->DataPtr());
+  const float *b_ptr = static_cast<const float *>(b->DataPtr());
 
+  std::vector<int64_t> offsets = {0, 0, 0};
+  Odometer it(out_dims);
   for (int64_t idx = 0; idx < num_elements; ++idx) {
-    int64_t tmp = idx, b_offset = 0;
-    for (int i = 0; i < ndim; ++i) {
-      int64_t index = tmp / out_strides[i];
-      tmp %= out_strides[i];
-      b_offset += (b_padded_dims[i] == 1 ? 0 : index) * b_strides[i];
-    }
-    out_ptr[idx] = binary_fn(a_ptr[idx], b_ptr[b_offset]);
+    out_ptr[offsets[0]] = binary_fn(a_ptr[offsets[1]], b_ptr[offsets[2]]);
+    it.Advance({&out_strides, &a_strides, &b_strides}, &offsets);
   }
 
   return output;
@@ -84,8 +146,7 @@ std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> BinaryBackward(
     const std::vector<int64_t> &a_dims, const std::vector<int64_t> &b_dims,
     std::function<float(float, float)> fn_a,
     std::function<float(float, float)> fn_b) {
-  // Currently a and b should have the same data type and only one-way
-  // broadcasting from b to a is assumed by default
+  // 支持任意 stride 与单向广播（b 广播到 a 的形状）
   CHECK(a_dims.size() >= b_dims.size());
 
   const int64_t a_num_elements = std::accumulate(
@@ -93,7 +154,7 @@ std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> BinaryBackward(
   const int64_t b_num_elements = std::accumulate(
       b_dims.begin(), b_dims.end(), 1LL, std::multiplies<int64_t>());
 
-  CHECK(a_num_elements == grad_output->NumElements());
+  CHECK(a_num_elements == static_cast<int64_t>(grad_output->NumElements()));
   if (a) {
     CHECK_EQ(a_num_elements, a->NumElements());
   }
@@ -105,29 +166,43 @@ std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> BinaryBackward(
   auto grad_b = std::make_shared<Tensor>(b_dims, DataType::kFLOAT32);
   grad_a->Fill(0.0);
   grad_b->Fill(0.0);
+  if (a_num_elements == 0) {
+    return {grad_a, grad_b};
+  }
 
-  int ndim = a_dims.size();
-  auto out_strides = ComputeStrides(a_dims);
-  auto b_strides = ComputeStrides(b_dims);
-  std::vector<int64_t> b_padded_dims = b_dims;
-  b_padded_dims.insert(b_padded_dims.begin(), ndim - b_dims.size(), 1);
-  b_strides.insert(b_strides.begin(), ndim - b_strides.size(), 0);
+  const size_t ndim = a_dims.size();
+  std::vector<int64_t> pad_a_dims, pad_a_strides, pad_b_dims, pad_b_strides;
+  PadDimsAndStrides(a ? a->Dims() : a_dims,
+                    a ? a->Strides() : ComputeStrides(a_dims), ndim,
+                    &pad_a_dims, &pad_a_strides);
+  PadDimsAndStrides(b_dims, b ? b->Strides() : ComputeStrides(b_dims), ndim,
+                    &pad_b_dims, &pad_b_strides);
+  // grad_a / grad_b 的形状分别是 a_dims / b_dims，需要右对齐补齐到 ndim，
+  // 缺失的高维步长记 0（广播维度的梯度累加到同一元素）。
+  std::vector<int64_t> pad_ga_dims, pad_ga_strides, pad_gb_dims, pad_gb_strides;
+  PadDimsAndStrides(a_dims, grad_a->Strides(), ndim, &pad_ga_dims,
+                    &pad_ga_strides);
+  PadDimsAndStrides(b_dims, grad_b->Strides(), ndim, &pad_gb_dims,
+                    &pad_gb_strides);
+  const auto &go_strides = grad_output->Strides();
 
+  const float *go_ptr = static_cast<const float *>(grad_output->DataPtr());
+  const float *a_ptr = a ? static_cast<const float *>(a->DataPtr()) : nullptr;
+  const float *b_ptr = b ? static_cast<const float *>(b->DataPtr()) : nullptr;
+  float *ga_ptr = static_cast<float *>(grad_a->DataPtr());
+  float *gb_ptr = static_cast<float *>(grad_b->DataPtr());
+
+  std::vector<int64_t> offsets = {0, 0, 0, 0, 0};
+  Odometer it(a_dims);
   for (int64_t idx = 0; idx < a_num_elements; ++idx) {
-    int64_t tmp = idx, b_offset = 0;
-    for (size_t i = 0; i < ndim; ++i) {
-      int64_t index = tmp / out_strides[i];
-      tmp %= out_strides[i];
-      b_offset += (b_padded_dims[i] == 1 ? 0 : index) * b_strides[i];
-    }
-
-    const float x = a ? static_cast<const float *>(a->DataPtr())[idx] : 0.0f;
-    const float y =
-        b ? static_cast<const float *>(b->DataPtr())[b_offset] : 0.0f;
-    const float grad = static_cast<const float *>(grad_output->DataPtr())[idx];
-
-    static_cast<float *>(grad_a->DataPtr())[idx] = grad * fn_a(x, y);
-    static_cast<float *>(grad_b->DataPtr())[b_offset] += grad * fn_b(x, y);
+    const float x = a_ptr ? a_ptr[offsets[1]] : 0.0f;
+    const float y = b_ptr ? b_ptr[offsets[2]] : 0.0f;
+    const float grad = go_ptr[offsets[0]];
+    ga_ptr[offsets[3]] = grad * fn_a(x, y);
+    gb_ptr[offsets[4]] += grad * fn_b(x, y);
+    it.Advance({&go_strides, &pad_a_strides, &pad_b_strides, &pad_ga_strides,
+                &pad_gb_strides},
+               &offsets);
   }
   return {grad_a, grad_b};
 }

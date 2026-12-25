@@ -10,14 +10,38 @@
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/feedback.h"
 #include "infini_train/include/tensor.h"
 
 namespace infini_train::kernels::cpu {
+namespace {
+std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
+           std::shared_ptr<Tensor>>
+LayerNormForwardContiguous(const std::shared_ptr<Tensor> &input,
+                           const std::shared_ptr<Tensor> &weight,
+                           const std::shared_ptr<Tensor> &bias, float eps);
+}  // namespace
+
 std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
            std::shared_ptr<Tensor>>
 LayerNormForward(const std::shared_ptr<Tensor> &input,
                  const std::shared_ptr<Tensor> &weight,
                  const std::shared_ptr<Tensor> &bias, const float eps) {
+  // Kernel 按线性下标展开 [B, T, C]，非连续输入先物化（回退路径，Feedback
+  // 记录）
+  return LayerNormForwardContiguous(input->ContiguousForOp("LayerNormForward"),
+                                    weight->ContiguousForOp("LayerNormForward"),
+                                    bias->ContiguousForOp("LayerNormForward"),
+                                    eps);
+}
+
+namespace {
+std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
+           std::shared_ptr<Tensor>>
+LayerNormForwardContiguous(const std::shared_ptr<Tensor> &input,
+                           const std::shared_ptr<Tensor> &weight,
+                           const std::shared_ptr<Tensor> &bias,
+                           const float eps) {
   /*
       x: [bs, seq_len, embed_dim]
       -> LayerNorm (w: [embed_dim], b: [embed_dim])
@@ -83,6 +107,18 @@ LayerNormForward(const std::shared_ptr<Tensor> &input,
 
   return {output, mean, rstd};
 }
+}  // namespace
+
+namespace {
+std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
+           std::shared_ptr<Tensor>>
+LayerNormBackwardContiguous(const std::shared_ptr<Tensor> &input,
+                            const std::shared_ptr<Tensor> &weight,
+                            const std::shared_ptr<Tensor> &bias,
+                            const std::shared_ptr<Tensor> &mean,
+                            const std::shared_ptr<Tensor> &rstd,
+                            const std::shared_ptr<Tensor> &grad_output);
+}  // namespace
 
 std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
            std::shared_ptr<Tensor>>
@@ -92,6 +128,25 @@ LayerNormBackward(const std::shared_ptr<Tensor> &input,
                   const std::shared_ptr<Tensor> &mean,
                   const std::shared_ptr<Tensor> &rstd,
                   const std::shared_ptr<Tensor> &grad_output) {
+  // 非连续输入/梯度先在入口物化（回退路径，Feedback 记录）
+  return LayerNormBackwardContiguous(
+      input->ContiguousForOp("LayerNormBackward"),
+      weight->ContiguousForOp("LayerNormBackward"),
+      bias->ContiguousForOp("LayerNormBackward"),
+      mean->ContiguousForOp("LayerNormBackward"),
+      rstd->ContiguousForOp("LayerNormBackward"),
+      grad_output->ContiguousForOp("LayerNormBackward"));
+}
+
+namespace {
+std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
+           std::shared_ptr<Tensor>>
+LayerNormBackwardContiguous(const std::shared_ptr<Tensor> &input,
+                            const std::shared_ptr<Tensor> &weight,
+                            const std::shared_ptr<Tensor> &bias,
+                            const std::shared_ptr<Tensor> &mean,
+                            const std::shared_ptr<Tensor> &rstd,
+                            const std::shared_ptr<Tensor> &grad_output) {
   CHECK_EQ(input->Dims().size(), 3);
   CHECK_LE(input->Dims()[2], weight->Dims()[0]);
   CHECK_LE(input->Dims()[2], bias->Dims()[0]);
@@ -168,6 +223,7 @@ LayerNormBackward(const std::shared_ptr<Tensor> &input,
   }
   return {grad_input, grad_weight, grad_bias};
 }
+}  // namespace
 }  // namespace infini_train::kernels::cpu
 
 #define REGISTER_CPU_LAYERNORM_KERNEL(kernel_name)                     \

@@ -55,6 +55,56 @@ class Transpose : public Function {
   int64_t dim1_ = 0;
 };
 
+class Permute : public Function {
+ public:
+  static constexpr char kType[] = "PermuteFunction";
+
+  explicit Permute(const std::vector<int64_t> &dims)
+      : Function(kType), perm_(dims) {}
+  std::vector<std::shared_ptr<Tensor>> Forward(
+      const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
+  void SetupContext(
+      const std::vector<std::shared_ptr<Tensor>> &input_tensors,
+      const std::vector<std::shared_ptr<Tensor>> &output_tensors) override;
+  std::vector<std::shared_ptr<Tensor>> Backward(
+      const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
+
+ private:
+  const std::vector<int64_t> perm_;
+  std::vector<int64_t> input_dims_;
+};
+
+class Expand : public Function {
+ public:
+  static constexpr char kType[] = "ExpandFunction";
+
+  explicit Expand(const std::vector<int64_t> &sizes)
+      : Function(kType), sizes_(sizes) {}
+  std::vector<std::shared_ptr<Tensor>> Forward(
+      const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
+  void SetupContext(
+      const std::vector<std::shared_ptr<Tensor>> &input_tensors,
+      const std::vector<std::shared_ptr<Tensor>> &output_tensors) override;
+  std::vector<std::shared_ptr<Tensor>> Backward(
+      const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
+
+ private:
+  const std::vector<int64_t> sizes_;
+  std::vector<int64_t> input_dims_;
+};
+
+// 把任意 stride 的张量整理为逻辑连续布局；本身连续时零拷贝返回视图。
+class ContiguousCopy : public Function {
+ public:
+  static constexpr char kType[] = "ContiguousCopyFunction";
+
+  ContiguousCopy() : Function(kType) {}
+  std::vector<std::shared_ptr<Tensor>> Forward(
+      const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
+  std::vector<std::shared_ptr<Tensor>> Backward(
+      const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
+};
+
 class Mask : public Function {
  public:
   static constexpr char kType[] = "MaskFunction";

@@ -310,7 +310,7 @@ std::shared_ptr<Tensor> SumRepeatedKVHeads(const std::shared_ptr<Tensor> &x,
   const auto &shape = x->Dims();
   const int64_t B = shape[0], H = shape[1], T = shape[2], D = shape[3];
   CHECK_EQ(H % n_rep, 0);
-  return x->View({B, H / n_rep, n_rep, T, D})->Sum(2);
+  return x->Reshape({B, H / n_rep, n_rep, T, D})->Sum(2);
 }
 
 // Autograd Function Definitions

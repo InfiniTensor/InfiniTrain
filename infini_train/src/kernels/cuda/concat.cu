@@ -105,6 +105,13 @@ std::shared_ptr<Tensor> ConcatForward(
     host_offsets[i + 1] = host_offsets[i] + Ks[i];
   }
 
+  // kernel 以连续布局读取各输入，视图输入先整理成连续副本
+  std::vector<std::shared_ptr<Tensor>> sources;
+  sources.reserve(inputs.size());
+  for (const auto &t : inputs) {
+    sources.push_back(t->IsContiguous() ? t : t->CopiedContiguous());
+  }
+
   const auto &stream = dynamic_cast<infini_train::core::cuda::CudaStream *>(
                            infini_train::core::GetDeviceGuardImpl(device.type())
                                ->GetStream(device))
@@ -117,10 +124,10 @@ std::shared_ptr<Tensor> ConcatForward(
 
   core::cuda::DispatchCudaFunc<INFINI_ALL_NUMERIC_TYPES>(
       dtype,
-      [=, &inputs, &host_offsets]<typename T>() {
+      [=, &sources, &host_offsets]<typename T>() {
         std::vector<const T *> host_input_ptrs;
-        host_input_ptrs.reserve(inputs.size());
-        for (const auto &t : inputs) {
+        host_input_ptrs.reserve(sources.size());
+        for (const auto &t : sources) {
           host_input_ptrs.push_back(static_cast<const T *>(t->DataPtr()));
         }
 
@@ -226,6 +233,12 @@ std::vector<std::shared_ptr<Tensor>> ConcatBackward(
     host_offsets[i + 1] = host_offsets[i] + Ks[i];
   }
 
+  // kernel 以连续布局读取 grad_output，视图梯度先整理成连续副本
+  std::shared_ptr<Tensor> grad_src = grad_output;
+  if (!grad_src->IsContiguous()) {
+    grad_src = grad_src->CopiedContiguous();
+  }
+
   const auto &stream = dynamic_cast<infini_train::core::cuda::CudaStream *>(
                            infini_train::core::GetDeviceGuardImpl(device.type())
                                ->GetStream(device))
@@ -261,7 +274,7 @@ std::vector<std::shared_ptr<Tensor>> ConcatBackward(
                                    cudaMemcpyHostToDevice, stream));
 
         ConcatBackwardKernel<T><<<num_blocks, threads_per_block, 0, stream>>>(
-            static_cast<const T *>(grad_output->DataPtr()), device_ptrs,
+            static_cast<const T *>(grad_src->DataPtr()), device_ptrs,
             device_offsets, N, D, num_inputs, K_total);
 
         CUDA_CHECK(cudaFreeAsync(device_ptrs, stream));

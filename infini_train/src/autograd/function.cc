@@ -313,12 +313,25 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
     grad_outputs_.resize(1, nullptr);
   }
   if (!grad_outputs_.at(grad_output_idx)) {
-    grad_outputs_[grad_output_idx] = std::move(grad_output);
+    // 视图算子可能返回非连续梯度，缓存前统一整理为连续布局，保证后续
+    // 多路梯度累加（按线性下标写入）始终正确。
+    if (grad_output->IsContiguous()) {
+      // 用 move 让本函数的入参立刻失效：否则该 shared_ptr 会一直存活到
+      // 整个子树回溯结束，把每层梯度都钉在栈帧上（实测抬高反向峰值 100MB+）。
+      grad_outputs_[grad_output_idx] = std::move(grad_output);
+    } else {
+      grad_outputs_[grad_output_idx] = grad_output->CopiedContiguous();
+    }
     ++grad_outputs_reached_;
   } else {
+    if (!grad_output->IsContiguous()) {
+      grad_output = grad_output->CopiedContiguous();
+    }
     auto kernel =
         Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
     kernel.Call<void>(grad_output, 1.0f, grad_outputs_.at(grad_output_idx));
+    // 累加用的临时连续副本只在本分支需要，及时释放其引用。
+    grad_output.reset();
   }
   ++dependencies_reached_;
   if (grad_outputs_reached_ == grad_outputs_.size() &&

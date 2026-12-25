@@ -33,6 +33,12 @@ std::vector<std::shared_ptr<Tensor>> AccumulateGrad::Backward(
   core::DeviceGuard guard(device);
 
   if (grad_output) {
+    if (!grad_output->IsContiguous()) {
+      // 视图算子会把非连续布局的梯度直接传回叶子节点，累加 kernel 以连续布局
+      // 为前提，这里统一先做一次逻辑顺序的连续化（等价 PyTorch 的
+      // grad.contiguous()）。
+      grad_output = grad_output->CopiedContiguous();
+    }
     if (grad_output->Dtype() != tensor_->Dtype()) {
       LOG(WARNING) << "AccumulateGrad: grad dtype ("
                    << kDataTypeToDesc.at(grad_output->Dtype())
@@ -69,9 +75,20 @@ std::vector<std::shared_ptr<Tensor>> AccumulateGrad::Backward(
         kernel.Call<void>(grad_output, learning_rate_, grad);
       }
     } else {
-      // FIXME(zbl): check whether need to do copying instead of slicing
-      auto new_grad =
-          std::make_shared<Tensor>(*grad_output.get(), 0, grad_output->Dims());
+      // 首次累加：梯度已经是连续且独占整块存储时直接复用它的
+      // Storage（零拷贝），
+      // 只有它本身是更大存储上的视图时才物化一份独立副本。若一律拷贝，
+      // 每个叶子在首次累加时都会多出一份与参数等大的临时缓冲，
+      // Llama-3.2-1B 反向末尾的 embedding 梯度（1 GB）会因此把峰值顶穿。
+      std::shared_ptr<Tensor> new_grad;
+      if (grad_output->IsView()) {
+        new_grad = std::make_shared<Tensor>(
+            tensor_->Dims(), grad_output->Dtype(), tensor_->GetDevice());
+        new_grad->CopyFrom(grad_output);
+      } else {
+        new_grad = std::make_shared<Tensor>(*grad_output.get(), 0,
+                                            grad_output->Dims());
+      }
       tensor_->set_grad(new_grad);
     }
     auto post_hook = tensor_->post_accumulate_grad_hook();

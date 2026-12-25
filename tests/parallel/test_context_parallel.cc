@@ -66,11 +66,14 @@ TEST(ContextParallelLayoutTest, SlicesAndGradientsFollowGlobalPositions) {
     input->set_requires_grad(true);
     auto output = parallel::SliceAlongCPRegionFunc(input, -2);
     if (cp_size == 1) {
-      EXPECT_EQ(output.get(), input.get());
+      // 单卡时切片应退化为零拷贝的同地址视图
+      EXPECT_EQ(output->DataPtr(), input->DataPtr());
     }
     auto positions = LocalPositions(rank, sequence);
     EXPECT_EQ(output->Dims(), (std::vector<int64_t>{2, 8, 3}));
-    const auto *actual = static_cast<const float *>(output->DataPtr());
+    // 切片结果是零拷贝视图，按逻辑顺序取连续副本后再逐元素校验
+    auto output_flat = output->IsContiguous() ? output : output->Contiguous();
+    const auto *actual = static_cast<const float *>(output_flat->DataPtr());
     std::vector<float> expected_grad(values.size(), 0.0f);
     std::vector<float> upstream(output->NumElements());
     for (int64_t b = 0; b < 2; ++b) {
@@ -299,16 +302,18 @@ void CheckAttentionAgainstDoubleReference(bool bf16, bool mixed_inputs = false,
                                                 std::vector<int64_t>{dim, dim},
                                                 DataType::kFLOAT32, device);
             if (!mixed_inputs) {
-              query = q_local->View({batch * heads * (sequence / cp_size), dim})
-                          ->Matmul(identity)
-                          ->View(q_local->Dims());
+              query =
+                  q_local->Reshape({batch * heads * (sequence / cp_size), dim})
+                      ->Matmul(identity)
+                      ->View(q_local->Dims());
               key =
-                  k_local->View({batch * kv_heads * (sequence / cp_size), dim})
+                  k_local
+                      ->Reshape({batch * kv_heads * (sequence / cp_size), dim})
                       ->Matmul(identity)
                       ->View(k_local->Dims());
             }
             value =
-                v_local->View({batch * kv_heads * (sequence / cp_size), dim})
+                v_local->Reshape({batch * kv_heads * (sequence / cp_size), dim})
                     ->Matmul(identity)
                     ->View(v_local->Dims());
           }
@@ -390,7 +395,8 @@ void CheckAttentionAgainstDoubleReference(bool bf16, bool mixed_inputs = false,
             autocast = std::make_unique<AutocastGuard>(
                 Device::DeviceType::kCUDA, DataType::kBFLOAT16);
             auto rounded_value =
-                v_rounded->View({batch * kv_heads * (sequence / cp_size), dim})
+                v_rounded
+                    ->Reshape({batch * kv_heads * (sequence / cp_size), dim})
                     ->Matmul(identity)
                     ->View(v_rounded->Dims());
             auto rounded_output = parallel::AttnForwardFuncWithCP(
@@ -428,9 +434,10 @@ void CheckAttentionAgainstDoubleReference(bool bf16, bool mixed_inputs = false,
             auto v_dense = make_tensor(v, kv_heads, true, false);
             autocast = std::make_unique<AutocastGuard>(
                 Device::DeviceType::kCUDA, DataType::kBFLOAT16);
-            auto dense_value = v_dense->View({batch * kv_heads * sequence, dim})
-                                   ->Matmul(identity)
-                                   ->View(v_dense->Dims());
+            auto dense_value =
+                v_dense->Reshape({batch * kv_heads * sequence, dim})
+                    ->Matmul(identity)
+                    ->View(v_dense->Dims());
             auto dense_key = k_dense->RepeatInterleave(heads / kv_heads, 1);
             dense_value = dense_value->RepeatInterleave(heads / kv_heads, 1);
             auto scores =

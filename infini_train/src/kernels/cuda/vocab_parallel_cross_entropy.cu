@@ -58,13 +58,24 @@ __global__ void VocabParallelCrossEntropyBackwardKernel(
 }
 
 std::shared_ptr<Tensor> VocabParallelCrossEntropyBackward(
-    const std::shared_ptr<Tensor> &grad_output,       // [rows]
-    const std::shared_ptr<Tensor> &softmax_local,     // [rows, V_local]
-    const std::shared_ptr<Tensor> &target_mask,       // [rows]
-    const std::shared_ptr<Tensor> &masked_target,     // [rows]，int64
-    const std::shared_ptr<Tensor> &valid_mask_local,  // [1, V_local]
+    const std::shared_ptr<Tensor> &grad_output_raw,       // [rows]
+    const std::shared_ptr<Tensor> &softmax_local_raw,     // [rows, V_local]
+    const std::shared_ptr<Tensor> &target_mask_raw,       // [rows]
+    const std::shared_ptr<Tensor> &masked_target_raw,     // [rows]，int64
+    const std::shared_ptr<Tensor> &valid_mask_local_raw,  // [1, V_local]
     const int64_t vocab_size_local, const int64_t vocab_size_original,
     float label_smoothing) {
+  // Kernel 按线性下标读写，非连续输入先物化（回退路径，Feedback 会记录）
+  const auto grad_output =
+      grad_output_raw->ContiguousForOp("VocabParallelCrossEntropyBackward");
+  const auto softmax_local =
+      softmax_local_raw->ContiguousForOp("VocabParallelCrossEntropyBackward");
+  const auto target_mask =
+      target_mask_raw->ContiguousForOp("VocabParallelCrossEntropyBackward");
+  const auto masked_target =
+      masked_target_raw->ContiguousForOp("VocabParallelCrossEntropyBackward");
+  const auto valid_mask_local = valid_mask_local_raw->ContiguousForOp(
+      "VocabParallelCrossEntropyBackward");
   const int64_t rows = softmax_local->NumElements() / vocab_size_local;
   CHECK_EQ(masked_target->NumElements(), rows);
   CHECK_EQ(target_mask->NumElements(), rows);

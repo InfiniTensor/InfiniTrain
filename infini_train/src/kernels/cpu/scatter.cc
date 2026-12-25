@@ -17,9 +17,12 @@
 namespace infini_train::kernels::cpu {
 
 std::shared_ptr<Tensor> ScatterForward(
-    const std::shared_ptr<Tensor> &values,
-    const std::shared_ptr<Tensor> &indices,
+    const std::shared_ptr<Tensor> &values_raw,
+    const std::shared_ptr<Tensor> &indices_raw,
     const std::vector<int64_t> &output_dims) {
+  // Kernel 按线性下标读写，非连续输入先物化（回退路径，Feedback 会记录）
+  const auto values = values_raw->ContiguousForOp("ScatterForward");
+  const auto indices = indices_raw->ContiguousForOp("ScatterForward");
   CHECK(indices->Dtype() == DataType::kINT64)
       << "CPU ScatterForward expects int64 indices";
   CHECK(values->Dims() == indices->Dims());
@@ -59,8 +62,11 @@ std::shared_ptr<Tensor> ScatterForward(
 }
 
 std::shared_ptr<Tensor> ScatterBackward(
-    const std::shared_ptr<Tensor> &grad_output,
-    const std::shared_ptr<Tensor> &indices) {
+    const std::shared_ptr<Tensor> &grad_output_raw,
+    const std::shared_ptr<Tensor> &indices_raw) {
+  // Kernel 按线性下标读写，非连续输入先物化（回退路径，Feedback 会记录）
+  const auto grad_output = grad_output_raw->ContiguousForOp("ScatterBackward");
+  const auto indices = indices_raw->ContiguousForOp("ScatterBackward");
   CHECK(indices->Dtype() == DataType::kINT64)
       << "CPU ScatterBackward expects int64 indices";
   CHECK_GE(grad_output->Dims().size(), 1);

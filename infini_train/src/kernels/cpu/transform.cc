@@ -17,10 +17,14 @@
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
 
+#include "infini_train/src/core/runtime/cpu/cpu_dispatch.h"
+
 namespace infini_train::kernels::cpu {
 
-std::shared_ptr<Tensor> TrilForward(const std::shared_ptr<Tensor> &input,
+std::shared_ptr<Tensor> TrilForward(const std::shared_ptr<Tensor> &input_raw,
                                     int64_t diagonal) {
+  // Kernel 按线性下标读写，非连续输入先物化（回退路径，Feedback 会记录）
+  const auto input = input_raw->ContiguousForOp("TrilForward");
   CHECK_EQ(input->Dims().size(), 2);
 
   auto output = std::make_shared<Tensor>(input->Dims(), input->Dtype(),
@@ -38,8 +42,10 @@ std::shared_ptr<Tensor> TrilForward(const std::shared_ptr<Tensor> &input,
   return output;
 }
 
-std::shared_ptr<Tensor> TrilBackward(const std::shared_ptr<Tensor> &grad_output,
-                                     int64_t diagonal) {
+std::shared_ptr<Tensor> TrilBackward(
+    const std::shared_ptr<Tensor> &grad_output_raw, int64_t diagonal) {
+  // Kernel 按线性下标读写，非连续输入先物化（回退路径，Feedback 会记录）
+  const auto grad_output = grad_output_raw->ContiguousForOp("TrilBackward");
   auto grad_input = std::make_shared<Tensor>(
       grad_output->Dims(), grad_output->Dtype(), grad_output->GetDevice());
   for (int i = 0; i < grad_output->NumElements(); ++i) {
@@ -55,8 +61,10 @@ std::shared_ptr<Tensor> TrilBackward(const std::shared_ptr<Tensor> &grad_output,
   return grad_input;
 }
 
-std::shared_ptr<Tensor> TriuForward(const std::shared_ptr<Tensor> &input,
+std::shared_ptr<Tensor> TriuForward(const std::shared_ptr<Tensor> &input_raw,
                                     int64_t diagonal) {
+  // Kernel 按线性下标读写，非连续输入先物化（回退路径，Feedback 会记录）
+  const auto input = input_raw->ContiguousForOp("TriuForward");
   CHECK_EQ(input->Dims().size(), 2);
 
   auto output = std::make_shared<Tensor>(input->Dims(), input->Dtype(),
@@ -74,8 +82,10 @@ std::shared_ptr<Tensor> TriuForward(const std::shared_ptr<Tensor> &input,
   return output;
 }
 
-std::shared_ptr<Tensor> TriuBackward(const std::shared_ptr<Tensor> &grad_output,
-                                     int64_t diagonal) {
+std::shared_ptr<Tensor> TriuBackward(
+    const std::shared_ptr<Tensor> &grad_output_raw, int64_t diagonal) {
+  // Kernel 按线性下标读写，非连续输入先物化（回退路径，Feedback 会记录）
+  const auto grad_output = grad_output_raw->ContiguousForOp("TriuBackward");
   CHECK_EQ(grad_output->Dims().size(), 2);
 
   auto grad_input = std::make_shared<Tensor>(
@@ -211,8 +221,11 @@ std::shared_ptr<Tensor> RepeatInterleaveForward(
   auto output =
       std::make_shared<Tensor>(output_dims, input->Dtype(), input->GetDevice());
 
-  const size_t elem_size = kDataTypeToSize.at(input->Dtype());
-  const auto *input_ptr = static_cast<const std::byte *>(input->DataPtr());
+  // 非连续输入先物化为连续布局：CPU 端拷贝成本低，逻辑保持简单。
+  const auto source = input->ContiguousForOp("RepeatInterleaveForward");
+
+  const size_t elem_size = kDataTypeToSize.at(source->Dtype());
+  const auto *input_ptr = static_cast<const std::byte *>(source->DataPtr());
   auto *output_ptr = static_cast<std::byte *>(output->DataPtr());
 
   for (int64_t o = 0; o < outer; ++o) {
@@ -250,23 +263,30 @@ std::shared_ptr<Tensor> RepeatInterleaveBackward(
                                              grad_output->GetDevice());
   grad_input->Fill(0.0);
 
-  const float *grad_out_ptr =
-      static_cast<const float *>(grad_output->DataPtr());
-  float *grad_in_ptr = static_cast<float *>(grad_input->DataPtr());
+  // 上游梯度同样可能是非连续视图，统一物化后再做归约。
+  const auto grad = grad_output->ContiguousForOp("RepeatInterleaveBackward");
 
-  for (int64_t o = 0; o < outer; ++o) {
-    for (int64_t i = 0; i < dim_size; ++i) {
-      for (int64_t j = 0; j < inner; ++j) {
-        float sum = 0.0f;
-        for (int r = 0; r < repeat; ++r) {
-          sum +=
-              grad_out_ptr[((o * dim_size * repeat + i * repeat + r) * inner) +
-                           j];
+  core::cpu::DispatchCpuFunc<INFINI_ALL_FLOATING_TYPES>(
+      grad->Dtype(),
+      [&]<typename T>() {
+        const T *grad_out_ptr = static_cast<const T *>(grad->DataPtr());
+        T *grad_in_ptr = static_cast<T *>(grad_input->DataPtr());
+        for (int64_t o = 0; o < outer; ++o) {
+          for (int64_t i = 0; i < dim_size; ++i) {
+            for (int64_t j = 0; j < inner; ++j) {
+              double sum = 0.0;
+              for (int r = 0; r < repeat; ++r) {
+                sum += static_cast<double>(
+                    grad_out_ptr[((o * dim_size * repeat + i * repeat + r) *
+                                  inner) +
+                                 j]);
+              }
+              grad_in_ptr[(o * dim_size + i) * inner + j] = static_cast<T>(sum);
+            }
+          }
         }
-        grad_in_ptr[(o * dim_size + i) * inner + j] = sum;
-      }
-    }
-  }
+      },
+      "CPU RepeatInterleaveBackward");
 
   return grad_input;
 }

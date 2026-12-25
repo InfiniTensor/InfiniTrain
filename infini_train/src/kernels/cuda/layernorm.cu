@@ -5,6 +5,7 @@
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/feedback.h"
 #include "infini_train/include/tensor.h"
 
 #include "infini_train/src/core/runtime/cuda/cuda_dispatch.h"
@@ -63,9 +64,14 @@ __global__ void LayerNormForwardKernel(const T *input, const T *weight,
 
 std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
            std::shared_ptr<Tensor>>
-LayerNormForward(const std::shared_ptr<Tensor> &input,
-                 const std::shared_ptr<Tensor> &weight,
-                 const std::shared_ptr<Tensor> &bias, const float eps) {
+LayerNormForward(const std::shared_ptr<Tensor> &input_raw,
+                 const std::shared_ptr<Tensor> &weight_raw,
+                 const std::shared_ptr<Tensor> &bias_raw, const float eps) {
+  // Kernel 按线性下标展开 [B, T, C]，非连续输入先物化（回退路径，Feedback
+  // 记录）
+  const auto input = input_raw->ContiguousForOp("LayerNormForward");
+  const auto weight = weight_raw->ContiguousForOp("LayerNormForward");
+  const auto bias = bias_raw->ContiguousForOp("LayerNormForward");
   CHECK_EQ(input->Dims().size(), 3);
   CHECK_LE(input->Dims()[2], weight->Dims()[0]);
   CHECK_LE(input->Dims()[2], bias->Dims()[0]);
@@ -207,12 +213,20 @@ __global__ void LayerNormParameterGradKernel(
 
 std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
            std::shared_ptr<Tensor>>
-LayerNormBackward(const std::shared_ptr<Tensor> &input,
-                  const std::shared_ptr<Tensor> &weight,
-                  const std::shared_ptr<Tensor> &bias,
-                  const std::shared_ptr<Tensor> &mean,
-                  const std::shared_ptr<Tensor> &rstd,
-                  const std::shared_ptr<Tensor> &grad_output) {
+LayerNormBackward(const std::shared_ptr<Tensor> &input_raw,
+                  const std::shared_ptr<Tensor> &weight_raw,
+                  const std::shared_ptr<Tensor> &bias_raw,
+                  const std::shared_ptr<Tensor> &mean_raw,
+                  const std::shared_ptr<Tensor> &rstd_raw,
+                  const std::shared_ptr<Tensor> &grad_output_raw) {
+  // 非连续输入/梯度先在入口物化（回退路径，Feedback 记录）
+  const auto input = input_raw->ContiguousForOp("LayerNormBackward");
+  const auto weight = weight_raw->ContiguousForOp("LayerNormBackward");
+  const auto bias = bias_raw->ContiguousForOp("LayerNormBackward");
+  const auto mean = mean_raw->ContiguousForOp("LayerNormBackward");
+  const auto rstd = rstd_raw->ContiguousForOp("LayerNormBackward");
+  const auto grad_output =
+      grad_output_raw->ContiguousForOp("LayerNormBackward");
   CHECK_EQ(input->Dims().size(), 3);
   CHECK_LE(input->Dims()[2], weight->Dims()[0]);
   CHECK_LE(input->Dims()[2], bias->Dims()[0]);

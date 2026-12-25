@@ -11,10 +11,12 @@
 #include "infini_train/include/tensor.h"
 
 namespace infini_train::kernels::cpu {
-std::shared_ptr<Tensor> SliceForward(const std::shared_ptr<Tensor> &input,
+std::shared_ptr<Tensor> SliceForward(const std::shared_ptr<Tensor> &input_raw,
                                      const std::vector<int64_t> &starts,
                                      const std::vector<int64_t> &ends,
                                      const std::vector<int64_t> &steps) {
+  // Kernel 按线性下标读写，非连续输入先物化（回退路径，Feedback 会记录）
+  const auto input = input_raw->ContiguousForOp("SliceForward");
   CHECK_EQ(starts.size(), ends.size());
   CHECK_EQ(starts.size(), steps.size());
   auto &dims = input->Dims();
@@ -74,9 +76,11 @@ std::shared_ptr<Tensor> SliceForward(const std::shared_ptr<Tensor> &input,
 }
 
 std::shared_ptr<Tensor> SliceBackward(
-    const std::shared_ptr<Tensor> &grad_output,
+    const std::shared_ptr<Tensor> &grad_output_raw,
     const std::shared_ptr<Tensor> &input, const std::vector<int64_t> &starts,
     const std::vector<int64_t> &ends, const std::vector<int64_t> &steps) {
+  // Kernel 按线性下标读写，非连续输入先物化（回退路径，Feedback 会记录）
+  const auto grad_output = grad_output_raw->ContiguousForOp("SliceBackward");
   CHECK_EQ(starts.size(), ends.size());
   CHECK_EQ(starts.size(), steps.size());
   auto &dims = input->Dims();

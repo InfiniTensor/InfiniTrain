@@ -66,6 +66,52 @@ TEST_P(AutogradElementwiseForwardTest, DivForward) {
   EXPECT_EQ(result.size(), 1);
 }
 
+TEST_P(AutogradElementwiseForwardTest, MulStridedBroadcastForward) {
+  // a 是末维 step=2 的切片视图，b 同样是 step=2 的切片视图并沿最外维广播，
+  // 复现 RoPE 中 cos/sin 与 q/k 相乘的布局（跨步 + 广播同时出现）。
+  const std::vector<int64_t> a_dims{3, 2, 16};
+  const std::vector<int64_t> b_dims{2, 16};
+  std::vector<float> a_base_values(3 * 2 * 32);
+  std::vector<float> b_base_values(2 * 32);
+  for (size_t i = 0; i < a_base_values.size(); ++i) {
+    a_base_values[i] = static_cast<float>(i + 1);
+  }
+  for (size_t i = 0; i < b_base_values.size(); ++i) {
+    b_base_values[i] = static_cast<float>(i) * 0.5f;
+  }
+
+  auto a_base = std::make_shared<Tensor>(a_base_values.data(),
+                                         std::vector<int64_t>{3, 2, 32},
+                                         DataType::kFLOAT32, GetDevice());
+  auto b_base = std::make_shared<Tensor>(b_base_values.data(),
+                                         std::vector<int64_t>{2, 32},
+                                         DataType::kFLOAT32, GetDevice());
+  auto a = std::make_shared<Tensor>(*a_base, a_dims,
+                                    std::vector<int64_t>{64, 32, 2}, 0);
+  auto b =
+      std::make_shared<Tensor>(*b_base, b_dims, std::vector<int64_t>{32, 2}, 0);
+  ASSERT_FALSE(a->IsContiguous());
+  ASSERT_FALSE(b->IsContiguous());
+
+  std::vector<float> expected(a_dims[0] * a_dims[1] * a_dims[2]);
+  for (int64_t i = 0; i < a_dims[0]; ++i) {
+    for (int64_t j = 0; j < a_dims[1]; ++j) {
+      for (int64_t k = 0; k < a_dims[2]; ++k) {
+        const float a_val = a_base_values[(i * a_dims[1] + j) * 32 + 2 * k];
+        const float b_val = b_base_values[j * 32 + 2 * k];
+        expected[(i * a_dims[1] + j) * a_dims[2] + k] = a_val * b_val;
+      }
+    }
+  }
+
+  auto mul_fn = std::make_shared<autograd::Mul>();
+  auto result = mul_fn->Apply({a, b});
+  ASSERT_EQ(result.size(), 1);
+  EXPECT_EQ(result[0]->Dims(), a_dims);
+  EXPECT_TRUE(result[0]->IsContiguous());
+  test::ExpectTensorNear(result[0], expected, 1e-5f);
+}
+
 TEST_P(AutogradElementwiseForwardTest, NegForward) {
   auto a = std::make_shared<Tensor>(std::vector<int64_t>{2, 3},
                                     DataType::kFLOAT32, GetDevice(), true);

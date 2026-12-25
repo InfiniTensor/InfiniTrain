@@ -19,6 +19,8 @@ enum class DataType : int8_t;
 namespace infini_train::kernels::cpu {
 
 std::shared_ptr<Tensor> Cast(std::shared_ptr<Tensor> input, DataType dtype) {
+  // Cast 按线性下标读写，非连续输入先物化（回退路径，Feedback 会记录）
+  input = input->ContiguousForOp("Cast");
   auto device = input->GetDevice();
   auto dst_tensor = std::make_shared<Tensor>(input->Dims(), dtype, device);
 

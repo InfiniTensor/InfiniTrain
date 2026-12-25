@@ -54,6 +54,13 @@ std::shared_ptr<Tensor> ConcatForward(
 
   auto output = std::make_shared<Tensor>(output_dims, dtype, device);
 
+  // 下面的按块 memcpy 依赖输入为连续布局，视图输入先整理成连续副本
+  std::vector<std::shared_ptr<Tensor>> sources;
+  sources.reserve(inputs.size());
+  for (const auto &t : inputs) {
+    sources.push_back(t->IsContiguous() ? t : t->CopiedContiguous());
+  }
+
   const int64_t outer_size =
       std::accumulate(output_dims.begin(), output_dims.begin() + dim, 1LL,
                       std::multiplies<int64_t>());
@@ -67,10 +74,10 @@ std::shared_ptr<Tensor> ConcatForward(
     int64_t offset_k = 0;
     auto *dst_block = dst_ptr_base + n * K_total * inner_size * elem_size;
 
-    for (size_t i = 0; i < inputs.size(); ++i) {
+    for (size_t i = 0; i < sources.size(); ++i) {
       const int64_t Ki = Ks[i];
       const auto *src_ptr =
-          static_cast<const std::byte *>(inputs[i]->DataPtr()) +
+          static_cast<const std::byte *>(sources[i]->DataPtr()) +
           n * Ki * inner_size * elem_size;
       auto *dst_ptr = dst_block + offset_k * inner_size * elem_size;
       std::memcpy(dst_ptr, src_ptr,
@@ -131,6 +138,12 @@ std::vector<std::shared_ptr<Tensor>> ConcatBackward(
   }
 
   const float *src_base = static_cast<const float *>(grad_output->DataPtr());
+  // 非连续的上游梯度先整理成连续副本，下面的按块 memcpy 依赖连续布局
+  std::shared_ptr<Tensor> grad_contiguous;
+  if (!grad_output->IsContiguous()) {
+    grad_contiguous = grad_output->CopiedContiguous();
+    src_base = static_cast<const float *>(grad_contiguous->DataPtr());
+  }
 
   for (int64_t n = 0; n < outer_size; ++n) {
     int64_t offset_k = 0;

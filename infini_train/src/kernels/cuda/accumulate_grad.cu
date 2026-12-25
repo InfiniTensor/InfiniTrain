@@ -21,8 +21,10 @@ __global__ void AccumulateGradKernel(const T *grad_ptr, float rate,
   }
 }
 
-void AccumulateGrad(const std::shared_ptr<Tensor> &gradient, float rate,
+void AccumulateGrad(const std::shared_ptr<Tensor> &gradient_raw, float rate,
                     const std::shared_ptr<Tensor> &tensor) {
+  // 梯度可能来自 view（非连续），被写入的 param.grad 恒为连续布局
+  const auto gradient = gradient_raw->ContiguousForOp("AccumulateGrad");
   size_t num_elements = gradient->NumElements();
 
   int threads_per_block = 256;
@@ -73,11 +75,13 @@ __global__ void AdamAccumulateGradKernel(const T *grad_data, T *param_data,
   }
 }
 
-void AdamAccumulateGrad(const std::shared_ptr<Tensor> &grad,
+void AdamAccumulateGrad(const std::shared_ptr<Tensor> &grad_raw,
                         const std::shared_ptr<Tensor> &param,
                         const std::shared_ptr<Tensor> &m,
                         const std::shared_ptr<Tensor> &v, float learning_rate,
                         float beta1, float beta2, float eps, int64_t t) {
+  // 梯度可能来自 view（非连续），param/m/v 恒为连续布局
+  const auto grad = grad_raw->ContiguousForOp("AdamAccumulateGrad");
   size_t num_elements = grad->NumElements();
 
   const float bias_correction_m = 1.0f - std::pow(beta1, t);
