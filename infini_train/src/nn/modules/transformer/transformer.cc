@@ -205,8 +205,22 @@ std::vector<std::shared_ptr<Tensor>> TransformerFirstStage::Forward(
         x1->Dims()[1] * nn::parallel::global::GetContextParallelSize();
     int64_t t_local = sequence_parallel_enabled ? x1->Dims()[1] / tp_world_size
                                                 : x1->Dims()[1];
-    auto pos = nn::parallel::SliceAlongCPRegionFunc(
-        nn::init::Arange(0, full_t, infini_train::DataType::kINT64, device), 0);
+    std::shared_ptr<Tensor> full_pos;
+    if (full_t <= config_.block_size) {
+      if (!cached_pos_ids_ || cached_pos_ids_->GetDevice() != device) {
+        autograd::NoGradGuard no_grad;
+        auto table = nn::init::Arange(0, config_.block_size,
+                                      infini_train::DataType::kINT64, device);
+        table->MarkReadOnly();
+        cached_pos_ids_ = std::move(table);
+      }
+      full_pos = cached_pos_ids_->AsStridedInternal(
+          {full_t}, {1}, cached_pos_ids_->StorageOffset());
+    } else {
+      full_pos =
+          nn::init::Arange(0, full_t, infini_train::DataType::kINT64, device);
+    }
+    auto pos = nn::parallel::SliceAlongCPRegionFunc(full_pos, 0);
     if (sequence_parallel_enabled) {
       pos = pos->Slice(0, tp_rank * t_local, (tp_rank + 1) * t_local);
     }

@@ -66,6 +66,10 @@ class Storage {
   Device device() const;
   const std::shared_ptr<TensorBuffer> &buffer() const;
 
+  // True when any bucket/parameter byte range has been registered on this
+  // storage, allowing non-bucket tensors to skip ByteRange() computation.
+  bool has_ranges() const;
+
   void RegisterRange(size_t byte_lo, size_t byte_hi,
                      std::shared_ptr<VersionCounter> version,
                      std::shared_ptr<AliasState> alias);

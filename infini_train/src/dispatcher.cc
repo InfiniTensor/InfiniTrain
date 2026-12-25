@@ -15,17 +15,17 @@ Dispatcher &Dispatcher::Instance() {
   return instance;
 }
 
-bool Dispatcher::HasKernel(const KeyT &key) const {
-  return key_to_kernel_map_.contains(key);
+bool Dispatcher::HasKernel(KeyView key) const {
+  return key_to_kernel_map_.find(key) != key_to_kernel_map_.end();
 }
 
-const KernelFunction &Dispatcher::GetKernel(const KeyT &key) const {
+const KernelFunction &Dispatcher::GetKernel(KeyView key) const {
   const auto it = key_to_kernel_map_.find(key);
   CHECK(it != key_to_kernel_map_.end())
       << "Kernel not found: " << key.second
       << " on device: " << static_cast<int>(key.first);
 #ifdef PROFILE_MODE
-  SetProfileContext(key.second, key.first);
+  SetProfileContext(it->first.second, it->first.first);
 #endif
   return it->second;
 }

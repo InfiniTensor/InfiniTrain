@@ -1,3 +1,5 @@
+#include <algorithm>
+#include <cstdint>
 #include <memory>
 
 #include "infini_train/include/common/cuda/common_cuda.h"
@@ -10,27 +12,41 @@
 
 namespace infini_train::kernels::cuda {
 
+__global__ void EmbeddingForwardVec4Kernel(const int64_t *__restrict__ input,
+                                           uint4 *__restrict__ output,
+                                           const uint4 *__restrict__ weight,
+                                           int64_t num_tokens, int64_t vec_dim,
+                                           int64_t vocab_size) {
+  for (int64_t token = blockIdx.x; token < num_tokens; token += gridDim.x) {
+    const int64_t ix = input[token];
+    if (ix < 0 || ix >= vocab_size) {
+      continue;
+    }
+    uint4 *dst = output + token * vec_dim;
+    const uint4 *src = weight + ix * vec_dim;
+    for (int64_t j = threadIdx.x; j < vec_dim; j += blockDim.x) {
+      dst[j] = src[j];
+    }
+  }
+}
+
 template <typename T>
-__global__ void EmbeddingForwardKernel(const int64_t *input, T *output,
-                                       const T *weight, int batch_size,
-                                       int max_seqlen, int embed_dim,
-                                       int vocab_size) {
-  int idx = (blockIdx.x * blockDim.x + threadIdx.x);
-  if (idx >= batch_size * max_seqlen * embed_dim) {
-    return;
+__global__ void EmbeddingForwardKernel(const int64_t *__restrict__ input,
+                                       T *__restrict__ output,
+                                       const T *__restrict__ weight,
+                                       int64_t num_tokens, int64_t embed_dim,
+                                       int64_t vocab_size) {
+  for (int64_t token = blockIdx.x; token < num_tokens; token += gridDim.x) {
+    const int64_t ix = input[token];
+    if (ix < 0 || ix >= vocab_size) {
+      continue;
+    }
+    T *dst = output + token * embed_dim;
+    const T *src = weight + ix * embed_dim;
+    for (int64_t j = threadIdx.x; j < embed_dim; j += blockDim.x) {
+      dst[j] = src[j];
+    }
   }
-
-  int bt = idx / embed_dim;
-  int b = bt / max_seqlen;
-  int t = bt % max_seqlen;
-  int c = idx % embed_dim;
-
-  int ix = static_cast<int>(input[b * max_seqlen + t]);
-  if (ix < 0 || ix >= vocab_size) {
-    return;
-  }
-  output[b * max_seqlen * embed_dim + t * embed_dim + c] =
-      weight[ix * embed_dim + c];
 }
 
 std::shared_ptr<Tensor> EmbeddingForward(
@@ -46,31 +62,45 @@ std::shared_ptr<Tensor> EmbeddingForward(
               ->GetStream(device))
           ->cuda_stream();
 
-  const int batch_size = input->Dims().size() == 2 ? input->Dims()[0] : 1;
-  const int max_seqlen =
-      input->Dims().size() == 2 ? input->Dims()[1] : input->Dims()[0];
-  const int vocab_size = weight->Dims()[0];
-  const int embed_dim = weight->Dims()[1];
+  const int64_t num_tokens = static_cast<int64_t>(input->NumElements());
+  const int64_t vocab_size = weight->Dims()[0];
+  const int64_t embed_dim = weight->Dims()[1];
   auto output_dims = input->Dims();
   output_dims.push_back(embed_dim);
 
   auto dtype = weight->Dtype();
   auto output =
       std::make_shared<Tensor>(output_dims, dtype, input->GetDevice());
-  int threads_per_block = 256;
-  int num_blocks =
-      (batch_size * max_seqlen * embed_dim + threads_per_block - 1) /
-      threads_per_block;
+  if (num_tokens == 0 || embed_dim == 0) {
+    return output;
+  }
+
+  constexpr int kThreads = 256;
+  const int num_blocks = static_cast<int>(std::min<int64_t>(num_tokens, 65535));
 
   core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
       dtype,
       [=]<typename T>() {
-        EmbeddingForwardKernel<<<num_blocks, threads_per_block, 0,
-                                 cuda_stream>>>(
-            static_cast<const int64_t *>(input->DataPtr()),
-            static_cast<T *>(output->DataPtr()),
-            static_cast<const T *>(weight->DataPtr()), batch_size, max_seqlen,
-            embed_dim, vocab_size);
+        const auto *in_ptr = static_cast<const int64_t *>(input->DataPtr());
+        auto *out_ptr = static_cast<T *>(output->DataPtr());
+        const auto *w_ptr = static_cast<const T *>(weight->DataPtr());
+        const bool aligned_vec4 =
+            ((static_cast<size_t>(embed_dim) * sizeof(T)) % sizeof(uint4) ==
+             0) &&
+            ((reinterpret_cast<uintptr_t>(out_ptr) & 15) == 0) &&
+            ((reinterpret_cast<uintptr_t>(w_ptr) & 15) == 0);
+        if (aligned_vec4) {
+          const int64_t vec_dim =
+              (embed_dim * static_cast<int64_t>(sizeof(T))) /
+              static_cast<int64_t>(sizeof(uint4));
+          EmbeddingForwardVec4Kernel<<<num_blocks, kThreads, 0, cuda_stream>>>(
+              in_ptr, reinterpret_cast<uint4 *>(out_ptr),
+              reinterpret_cast<const uint4 *>(w_ptr), num_tokens, vec_dim,
+              vocab_size);
+        } else {
+          EmbeddingForwardKernel<T><<<num_blocks, kThreads, 0, cuda_stream>>>(
+              in_ptr, out_ptr, w_ptr, num_tokens, embed_dim, vocab_size);
+        }
       },
       "CUDA EmbeddingForward");
 
@@ -78,23 +108,22 @@ std::shared_ptr<Tensor> EmbeddingForward(
 }
 
 template <typename T>
-__global__ void EmbeddingBackwardKernel(const int64_t *input_ptr,
-                                        const T *grad_output_ptr,
-                                        T *grad_weight_ptr, int num_tokens,
-                                        int embedding_dim, int vocab_size) {
-  int idx = blockIdx.x * blockDim.x + threadIdx.x;
-  if (idx >= num_tokens) {
-    return;
-  }
-
-  int token_id = static_cast<int>(input_ptr[idx]);
-  if (token_id < 0 || token_id >= vocab_size) {
-    return;
-  }
-
-  for (int j = 0; j < embedding_dim; ++j) {
-    atomicAdd(&grad_weight_ptr[token_id * embedding_dim + j],
-              grad_output_ptr[idx * embedding_dim + j]);
+__global__ void EmbeddingBackwardKernel(const int64_t *__restrict__ input_ptr,
+                                        const T *__restrict__ grad_output_ptr,
+                                        T *__restrict__ grad_weight_ptr,
+                                        int64_t num_tokens,
+                                        int64_t embedding_dim,
+                                        int64_t vocab_size) {
+  for (int64_t token = blockIdx.x; token < num_tokens; token += gridDim.x) {
+    const int64_t token_id = input_ptr[token];
+    if (token_id < 0 || token_id >= vocab_size) {
+      continue;
+    }
+    const T *src = grad_output_ptr + token * embedding_dim;
+    T *dst = grad_weight_ptr + token_id * embedding_dim;
+    for (int64_t j = threadIdx.x; j < embedding_dim; j += blockDim.x) {
+      atomicAdd(&dst[j], src[j]);
+    }
   }
 }
 
@@ -111,10 +140,10 @@ std::shared_ptr<Tensor> EmbeddingBackward(
               ->GetStream(device))
           ->cuda_stream();
 
-  const int vocab_size = weight_dims[0];
-  const int embedding_dim = weight_dims[1];
+  const int64_t vocab_size = weight_dims[0];
+  const int64_t embedding_dim = weight_dims[1];
   CHECK_EQ(input->Dims().size() + 1, grad_output->Dims().size());
-  for (int idx = 0; idx < input->Dims().size(); ++idx) {
+  for (size_t idx = 0; idx < input->Dims().size(); ++idx) {
     CHECK_EQ(input->Dims()[idx], grad_output->Dims()[idx]);
   }
   CHECK_EQ(*grad_output->Dims().rbegin(), embedding_dim);
@@ -122,17 +151,22 @@ std::shared_ptr<Tensor> EmbeddingBackward(
   auto dtype = grad_output->Dtype();
   auto grad_weight =
       std::make_shared<Tensor>(weight_dims, dtype, grad_output->GetDevice());
-  const int num_tokens = input->NumElements();
-  const int threads_per_block = 256;
-  const int num_blocks =
-      (num_tokens + threads_per_block - 1) / threads_per_block;
+  const int64_t num_tokens = static_cast<int64_t>(input->NumElements());
+
+  if (grad_weight->NumElements() > 0) {
+    grad_weight->Fill(0.0);
+  }
+  if (num_tokens == 0 || embedding_dim == 0) {
+    return grad_weight;
+  }
+
+  constexpr int kThreads = 256;
+  const int num_blocks = static_cast<int>(std::min<int64_t>(num_tokens, 65535));
 
   core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
       dtype,
       [=]<typename T>() {
-        grad_weight->Fill(0.0);
-        EmbeddingBackwardKernel<<<num_blocks, threads_per_block, 0,
-                                  cuda_stream>>>(
+        EmbeddingBackwardKernel<T><<<num_blocks, kThreads, 0, cuda_stream>>>(
             static_cast<const int64_t *>(input->DataPtr()),
             static_cast<const T *>(grad_output->DataPtr()),
             static_cast<T *>(grad_weight->DataPtr()), num_tokens, embedding_dim,

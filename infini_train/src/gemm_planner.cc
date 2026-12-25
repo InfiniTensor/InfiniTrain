@@ -217,7 +217,7 @@ bool ExecuteGemm(const Tensor &a, const Tensor &b, Tensor &c, float alpha,
   }
   const Device device = c.GetDevice();
   const auto &dispatcher = Dispatcher::Instance();
-  const Dispatcher::KeyT key{device.type(), "Gemm"};
+  const Dispatcher::KeyView key{device.type(), "Gemm"};
   if (!plan.zero_output_only && !plan.scale_output_only &&
       !dispatcher.HasKernel(key)) {
     if (error != nullptr) {

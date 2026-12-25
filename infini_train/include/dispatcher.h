@@ -6,6 +6,7 @@
 #include <optional>
 #include <ostream>
 #include <string>
+#include <string_view>
 #include <type_traits>  // IWYU pragma: keep
 #include <typeindex>
 #include <utility>
@@ -28,6 +29,12 @@ namespace detail {
 // builds a type-safe invocation thunk that calls the original function pointer
 // through its exact registered type (avoiding UB under [expr.call]/6 when
 // registered parameters use const& while Call() passes decayed values).
+template <typename RetT, typename... DecayedArgsT>
+const void *SignatureTag() noexcept {
+  static constexpr char kTag = 0;
+  return &kTag;
+}
+
 template <typename FnPtrT>
 struct KernelTraits;
 
@@ -49,16 +56,35 @@ struct KernelTraits<RetT (*)(ParamsT...)> {
     }
   }
 
+  static const void *Signature() noexcept {
+    return SignatureTag<RetT, std::decay_t<ParamsT>...>();
+  }
+
   static std::type_index ReturnType() { return std::type_index(typeid(RetT)); }
 
-  static std::shared_ptr<const std::vector<std::type_index>> ArgTypes() {
-    static const auto types =
-        std::make_shared<const std::vector<std::type_index>>(
-            std::vector<std::type_index>{
-                std::type_index(typeid(std::decay_t<ParamsT>))...});
-    return types;
+  static std::pair<const std::type_index *, size_t> ArgTypes() {
+    if constexpr (sizeof...(ParamsT) == 0) {
+      return {nullptr, 0};
+    } else {
+      static const std::type_index types[sizeof...(ParamsT)] = {
+          std::type_index(typeid(std::decay_t<ParamsT>))...};
+      return {types, sizeof...(ParamsT)};
+    }
   }
 };
+
+template <typename T>
+struct IsTensorArg : std::false_type {};
+template <>
+struct IsTensorArg<std::shared_ptr<Tensor>> : std::true_type {};
+template <>
+struct IsTensorArg<std::vector<std::shared_ptr<Tensor>>> : std::true_type {};
+
+template <typename T>
+struct IsTensorVectorArg : std::false_type {};
+template <>
+struct IsTensorVectorArg<std::vector<std::shared_ptr<Tensor>>>
+    : std::true_type {};
 
 }  // namespace detail
 
@@ -74,8 +100,12 @@ class KernelFunction {
                   "KernelFunction requires a function pointer");
     func_ptr_ = reinterpret_cast<void *>(static_cast<FnPtrT>(func));
     invoker_ = &detail::KernelTraits<FnPtrT>::Invoke;
+    sig_tag_ = detail::KernelTraits<FnPtrT>::Signature();
     ret_type_ = detail::KernelTraits<FnPtrT>::ReturnType();
-    arg_types_ = detail::KernelTraits<FnPtrT>::ArgTypes();
+    const auto [types_data, types_size] =
+        detail::KernelTraits<FnPtrT>::ArgTypes();
+    arg_types_data_ = types_data;
+    arg_types_size_ = types_size;
   }
 
   // TODO(dcj): support auto-deduction of return type and parameter types
@@ -91,12 +121,49 @@ class KernelFunction {
     }
     const ProfileContext saved_ctx = GetProfileContext();
 #endif
+    const Device::DeviceType dev_type =
+        key_ ? key_->first : Device::DeviceType::kCPU;
+
+    constexpr bool kHasTensorArgs =
+        (detail::IsTensorArg<std::decay_t<ArgsT>>::value || ...);
+    constexpr bool kHasTensorVectorArgs =
+        (detail::IsTensorVectorArg<std::decay_t<ArgsT>>::value || ...);
+    constexpr size_t kNumSingleTensors =
+        (0u + ... +
+         (std::is_same_v<std::decay_t<ArgsT>, std::shared_ptr<Tensor>> ? 1u
+                                                                       : 0u));
+
+    if constexpr (!kHasTensorArgs) {
+      if (!guard_profile_.sync_after_call) {
+        return InvokeDirect<RetT>(args...);
+      }
+    } else if constexpr (!std::is_void_v<RetT> && !kHasTensorVectorArgs) {
+      if (!guard_profile_.sync_after_call &&
+          !guard_profile_.is_add_sub_backward &&
+          !guard_profile_.cpu_fp32_only &&
+          !guard_profile_.check_uniform_numel) {
+        const std::shared_ptr<Tensor> *tensor_ptrs[kNumSingleTensors];
+        size_t tensor_idx = 0;
+        auto collect = [&](const auto &arg) {
+          if constexpr (std::is_same_v<std::decay_t<decltype(arg)>,
+                                       std::shared_ptr<Tensor>>) {
+            tensor_ptrs[tensor_idx++] = &arg;
+          }
+        };
+        (collect(args), ...);
+        if (kernel_guard::CheckFastContiguousTensors(
+                key_ != nullptr, dev_type, guard_profile_.check_uniform_dtype,
+                guard_profile_.reject_empty_operands, tensor_ptrs,
+                kNumSingleTensors)) {
+          return InvokeDirect<RetT>(args...);
+        }
+      }
+    }
+
     // Stage-A layout & safety guard: validates uniform dtype/device and
     // writable-argument contracts BEFORE the contiguous fast path, materializes
     // non-contiguous tensors, and scatters back writable destinations only.
     const std::string *kname = key_ ? &key_->second : nullptr;
-    const Device::DeviceType dev_type =
-        key_ ? key_->first : Device::DeviceType::kCPU;
     kernel_guard::Scope layout_guard(kname, dev_type, std::is_void_v<RetT>,
                                      guard_profile_);
     [[maybe_unused]] int arg_index = 0;
@@ -139,22 +206,49 @@ class KernelFunction {
   friend class Dispatcher;
 
   template <typename RetT, class... ArgsT>
+  RetT InvokeDirect(ArgsT &...args) const {
+#ifdef PROFILE_MODE
+    const ProfileContext ctx = GetProfileContext();
+    Profiler::Instance().StartRecord(ctx.name, ctx.device);
+#endif
+    void *arg_ptrs[sizeof...(ArgsT) > 0 ? sizeof...(ArgsT) : 1] = {
+        static_cast<void *>(&args)...};
+    if constexpr (std::is_void_v<RetT>) {
+      invoker_(func_ptr_, nullptr, arg_ptrs);
+#ifdef PROFILE_MODE
+      Profiler::Instance().EndRecord(ctx.name, ctx.device);
+#endif
+      return;
+    } else {
+      std::optional<RetT> ret;
+      invoker_(func_ptr_, &ret, arg_ptrs);
+#ifdef PROFILE_MODE
+      Profiler::Instance().EndRecord(ctx.name, ctx.device);
+#endif
+      return std::move(*ret);
+    }
+  }
+
+  template <typename RetT, class... ArgsT>
   void CheckSignature() const {
+    if (sig_tag_ == detail::SignatureTag<RetT, std::decay_t<ArgsT>...>()) {
+      return;
+    }
     const char *kname = key_ ? key_->second.c_str() : "<unnamed>";
     CHECK(ret_type_ == std::type_index(typeid(RetT)))
         << "KernelFunction return type mismatch for " << kname << ": expected "
         << ret_type_.name() << ", got " << typeid(RetT).name();
-    CHECK(arg_types_ != nullptr && arg_types_->size() == sizeof...(ArgsT))
+    CHECK(arg_types_size_ == sizeof...(ArgsT))
         << "KernelFunction arity mismatch for " << kname << ": expected "
-        << (arg_types_ ? arg_types_->size() : 0) << ", got "
-        << sizeof...(ArgsT);
+        << arg_types_size_ << ", got " << sizeof...(ArgsT);
     if constexpr (sizeof...(ArgsT) > 0) {
+      CHECK(arg_types_data_ != nullptr);
       const std::type_index actual[sizeof...(ArgsT)] = {
           std::type_index(typeid(std::decay_t<ArgsT>))...};
       for (size_t i = 0; i < sizeof...(ArgsT); ++i) {
-        CHECK((*arg_types_)[i] == actual[i])
+        CHECK(arg_types_data_[i] == actual[i])
             << "KernelFunction arg " << i << " type mismatch for " << kname
-            << ": expected " << (*arg_types_)[i].name() << ", got "
+            << ": expected " << arg_types_data_[i].name() << ", got "
             << actual[i].name();
       }
     }
@@ -162,8 +256,10 @@ class KernelFunction {
 
   void *func_ptr_ = nullptr;
   InvokerT invoker_ = nullptr;
+  const void *sig_tag_ = nullptr;
   std::type_index ret_type_{typeid(void)};
-  std::shared_ptr<const std::vector<std::type_index>> arg_types_;
+  const std::type_index *arg_types_data_ = nullptr;
+  size_t arg_types_size_ = 0;
   const std::pair<Device::DeviceType, std::string> *key_ = nullptr;
   kernel_guard::KernelProfile guard_profile_{};
 };
@@ -172,11 +268,21 @@ class Dispatcher {
  public:
   using KeyT = std::pair<Device::DeviceType, std::string>;
 
+  struct KeyView {
+    Device::DeviceType first;
+    std::string_view second;
+
+    constexpr KeyView(Device::DeviceType device,
+                      std::string_view kernel_name) noexcept
+        : first(device), second(kernel_name) {}
+    KeyView(const KeyT &key) noexcept : first(key.first), second(key.second) {}
+  };
+
   static Dispatcher &Instance();
 
-  bool HasKernel(const KeyT &key) const;
+  bool HasKernel(KeyView key) const;
 
-  const KernelFunction &GetKernel(const KeyT &key) const;
+  const KernelFunction &GetKernel(KeyView key) const;
 
   template <typename FuncT>
   void Register(const KeyT &key, FuncT &&kernel) {
@@ -194,16 +300,30 @@ class Dispatcher {
   }
 
   template <typename RetT, class... ArgsT>
-  RetT Call(const KeyT &key, ArgsT &&...args) const {
+  RetT Call(KeyView key, ArgsT &&...args) const {
     const auto &kernel = this->GetKernel(key);
-#ifdef PROFILE_MODE
-    SetProfileContext(key.second, key.first);
-#endif
     return kernel.Call<RetT>(std::forward<ArgsT>(args)...);
   }
 
  private:
-  std::map<KeyT, KernelFunction> key_to_kernel_map_;
+  struct KeyLess {
+    using is_transparent = void;
+
+    bool operator()(const KeyT &lhs, const KeyT &rhs) const noexcept {
+      return lhs.first != rhs.first ? lhs.first < rhs.first
+                                    : lhs.second < rhs.second;
+    }
+    bool operator()(const KeyT &lhs, KeyView rhs) const noexcept {
+      return lhs.first != rhs.first ? lhs.first < rhs.first
+                                    : std::string_view(lhs.second) < rhs.second;
+    }
+    bool operator()(KeyView lhs, const KeyT &rhs) const noexcept {
+      return lhs.first != rhs.first ? lhs.first < rhs.first
+                                    : lhs.second < std::string_view(rhs.second);
+    }
+  };
+
+  std::map<KeyT, KernelFunction, KeyLess> key_to_kernel_map_;
 };
 
 }  // namespace infini_train

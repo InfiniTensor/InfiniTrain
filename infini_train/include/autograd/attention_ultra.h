@@ -7,11 +7,11 @@
 #include <vector>
 
 #include "infini_train/include/autograd/function.h"
+#include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 
 namespace infini_train {
 class Tensor;
-enum class DataType : int8_t;
 }  // namespace infini_train
 
 namespace infini_train::autograd {
@@ -53,6 +53,9 @@ std::shared_ptr<Tensor> GetOrBuildCausalMask(int64_t seq_len, Device device);
 std::shared_ptr<Tensor> GetOrBuildOnesVector(int64_t n, DataType dtype,
                                              Device device);
 
+// Transposes between batch-major [B, T, C] and sequence-major [T, B, C] once
+// at TransformerChunk entry/exit so all layers keep [T, B, H, D] layout and
+// eliminate per-layer Q/K/V/O layout-reordering copies.
 class ChunkLayoutTranspose : public Function {
  public:
   static constexpr char kType[] = "ChunkLayoutTransposeFunction";
@@ -64,6 +67,9 @@ class ChunkLayoutTranspose : public Function {
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 };
 
+// Fuses packed QKV projection with split into contiguous [T, B, H, D] /
+// [T, B, KV, D] tensors so attention consumes Q/K/V directly without Slice or
+// Transpose materialization.
 class SplitQKVLinear : public Function {
  public:
   static constexpr char kType[] = "SplitQKVLinearFunction";
@@ -78,13 +84,20 @@ class SplitQKVLinear : public Function {
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
  private:
-  int64_t q_heads_, kv_heads_, head_dim_;
-  int64_t seq_len_, batch_size_, channels_;
-  DataType compute_dtype_;
+  int64_t q_heads_ = 0;
+  int64_t kv_heads_ = 0;
+  int64_t head_dim_ = 0;
+  int64_t seq_len_ = 0;
+  int64_t batch_size_ = 0;
+  int64_t channels_ = 0;
+  DataType compute_dtype_ = DataType::kFLOAT32;
   Device device_;
-  bool has_bias_;
+  bool has_bias_ = false;
 };
 
+// Applies rotary position embeddings in-place on [T, B, H, D] layouts via
+// fused CUDA kernels when registered (matching upstream non-FMA FP32 math),
+// falling back to cached batched rotation GEMMs on other backends.
 class BatchedTRoPE : public Function {
  public:
   static constexpr char kType[] = "BatchedTRoPEFunction";
@@ -108,6 +121,8 @@ class BatchedTRoPE : public Function {
   bool fast_k_ = false;
 };
 
+// Computes scaled Q @ K^T scores [R, B*G, T, T] directly over [T, B, H, D] and
+// [T, B, G, D] using large-LD strided batched GEMMs without RepeatInterleave.
 class InterleavedGqaQK : public Function {
  public:
   static constexpr char kType[] = "InterleavedGqaQKFunction";
@@ -122,11 +137,17 @@ class InterleavedGqaQK : public Function {
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
  private:
-  float scale_;
-  int64_t seq_len_, batch_size_, q_heads_, kv_heads_, head_dim_;
-  DataType compute_dtype_;
+  float scale_ = 1.0f;
+  int64_t seq_len_ = 0;
+  int64_t batch_size_ = 0;
+  int64_t q_heads_ = 0;
+  int64_t kv_heads_ = 0;
+  int64_t head_dim_ = 0;
+  DataType compute_dtype_ = DataType::kFLOAT32;
 };
 
+// Projects attention weights P [R, B*G, T, T] with V [T, B, G, D] directly
+// into contiguous [T, B, H, D] output without RepeatInterleave or Transpose.
 class InterleavedGqaPV : public Function {
  public:
   static constexpr char kType[] = "InterleavedGqaPVFunction";
@@ -141,8 +162,12 @@ class InterleavedGqaPV : public Function {
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
  private:
-  int64_t batch_size_, q_heads_, seq_len_, kv_heads_, head_dim_;
-  DataType compute_dtype_;
+  int64_t batch_size_ = 0;
+  int64_t q_heads_ = 0;
+  int64_t seq_len_ = 0;
+  int64_t kv_heads_ = 0;
+  int64_t head_dim_ = 0;
+  DataType compute_dtype_ = DataType::kFLOAT32;
 };
 
 }  // namespace infini_train::autograd

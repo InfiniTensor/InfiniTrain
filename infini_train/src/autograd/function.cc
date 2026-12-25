@@ -260,9 +260,15 @@ std::vector<std::shared_ptr<Tensor>> Function::Apply(
   }
 
   ctx_.set_forward_autocast_context(GetCurrentAutocastContext());
-  auto compute_inputs = input_tensors;
-  for (auto &t : compute_inputs) {
-    tls_autocast_context.Autocast(type_, t);
+  std::vector<std::shared_ptr<Tensor>> autocast_inputs;
+  const std::vector<std::shared_ptr<Tensor>> *compute_inputs_ptr =
+      &input_tensors;
+  if (tls_autocast_context.enabled) {
+    autocast_inputs = input_tensors;
+    for (auto &t : autocast_inputs) {
+      tls_autocast_context.Autocast(type_, t);
+    }
+    compute_inputs_ptr = &autocast_inputs;
   }
 
   std::vector<std::shared_ptr<Tensor>> output_tensors;
@@ -273,8 +279,8 @@ std::vector<std::shared_ptr<Tensor>> Function::Apply(
     // before saving this Function's tensors and propagating output metadata.
     autograd::PropagateRequiresGradGuard no_propagate(false);
     // no_grad in autograd.Function.Forward()
-    output_tensors = Forward(compute_inputs);
-    SetupContext(compute_inputs, output_tensors);
+    output_tensors = Forward(*compute_inputs_ptr);
+    SetupContext(*compute_inputs_ptr, output_tensors);
   }
 
   if (record_context) {
@@ -371,6 +377,10 @@ void Function::ExecuteBackwardGraph(std::shared_ptr<Tensor> root_grad,
   BackwardGraphTask task;
   std::unordered_set<Function *> expanded;
   std::vector<Function *> worklist;
+  task.expected_edges.reserve(256);
+  task.edges_reached.reserve(256);
+  expanded.reserve(256);
+  worklist.reserve(256);
 
   task.expected_edges[this] = 1;
   expanded.insert(this);
@@ -414,13 +424,22 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
           << "Cannot accumulate gradients from different devices";
       const bool needs_promote = slot->Dtype() != grad_output->Dtype();
       if (needs_promote) {
-        // Promote mixed-dtype multi-branch gradients to FP32 in a fresh buffer
-        // rather than accumulating across mismatched element sizes.
-        auto promoted_slot =
-            slot->Dtype() == DataType::kFLOAT32
-                ? layout::CloneContiguous(slot, /*record_feedback=*/false)
-                : Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-                      {device.type(), "Cast"}, slot, DataType::kFLOAT32);
+        // Promote mixed-dtype multi-branch gradients to FP32 rather than
+        // accumulating across mismatched element sizes. Reuse an exclusively
+        // owned dense FP32 slot in place to avoid redundant copies.
+        std::shared_ptr<Tensor> promoted_slot;
+        if (slot->Dtype() == DataType::kFLOAT32) {
+          if (!slot->IsView() && slot->IsContiguous() && !slot->IsReadOnly() &&
+              slot.use_count() == 1 && slot->GetStorage().use_count() == 1) {
+            promoted_slot = std::move(slot);
+          } else {
+            promoted_slot =
+                layout::CloneContiguous(slot, /*record_feedback=*/false);
+          }
+        } else {
+          promoted_slot = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+              {device.type(), "Cast"}, slot, DataType::kFLOAT32);
+        }
         auto promoted_in =
             grad_output->Dtype() == DataType::kFLOAT32
                 ? grad_output

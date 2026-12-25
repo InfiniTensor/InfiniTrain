@@ -69,7 +69,7 @@ Tensors BinaryBackward(const Tensors &grads, const char *kernel,
   }
   using Grads = std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>;
   const auto &dispatcher = Dispatcher::Instance();
-  const Dispatcher::KeyT key{device.type(), kernel};
+  const Dispatcher::KeyView key{device.type(), kernel};
   auto [grad_a, grad_b] =
       saved.empty() ? dispatcher.Call<Grads>(key, grad, a_dims, b_dims)
                     : dispatcher.Call<Grads>(key, grad, saved[0], saved[1]);

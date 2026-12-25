@@ -698,12 +698,13 @@ TEST_P(ChunkLayoutTest, FusedBatchedTRoPEMatchesReferenceAndChecksVersion) {
 
   // Verify freqs_cis mutation between forward and backward is rejected when
   // fused BatchedTRoPE is active.
-  if (Dispatcher::Instance().HasKernel({device.type(), "BatchedTRoPEForward"})) {
+  if (Dispatcher::Instance().HasKernel(
+          {device.type(), "BatchedTRoPEForward"})) {
     auto freqs_mut = PrecomputeFreqsCis(D, 8, 10000.f, false, device);
     auto q = Sample({T, B, H, D}, device, 23)->RequiresGrad();
     auto k = Sample({T, B, KV, D}, device, 29)->RequiresGrad();
-    auto outs = std::make_shared<autograd::BatchedTRoPE>(
-                    nullptr, nullptr, freqs_mut, true)
+    auto outs = std::make_shared<autograd::BatchedTRoPE>(nullptr, nullptr,
+                                                         freqs_mut, true)
                     ->Apply({q, k});
     {
       autograd::NoGradGuard ng;
@@ -711,6 +712,152 @@ TEST_P(ChunkLayoutTest, FusedBatchedTRoPEMatchesReferenceAndChecksVersion) {
     }
     auto dy = Sample({T, B, H, D}, device, 31);
     EXPECT_DEATH(outs[0]->Backward(dy), "modified by an inplace operation");
+  }
+}
+
+TEST_P(ChunkLayoutTest, CachedPositionIdsAndGqaBf16PrecisionParity) {
+  const Device device = GetDevice();
+
+  // 1. TransformerFirstStage cached position IDs: exact parity across varying
+  //    sequence lengths and zero extra keys in Buffers()/StateDict().
+  {
+    nn::TransformerConfig cfg;
+    cfg.block_size = 32;
+    cfg.vocab_size = 48;
+    cfg.original_vocab_size = 48;
+    cfg.n_layer = 1;
+    cfg.n_head = 4;
+    cfg.n_kv_head = 4;
+    cfg.n_embd = 32;
+    cfg.position_embedding_type = nn::PositionEmbeddingType::kLearnedAbsolute;
+
+    auto stage = std::make_shared<nn::TransformerFirstStage>(cfg);
+    stage->To(device);
+    const size_t initial_state_size = stage->StateDict().size();
+    EXPECT_TRUE(stage->Buffers().empty());
+
+    auto wte = stage->mutable_module(nn::TransformerFirstStage::kWTELayerName);
+    auto wpe = stage->mutable_module(nn::TransformerFirstStage::kWPELayerName);
+    for (int64_t seq_len : {int64_t{4}, int64_t{11}, int64_t{6}, int64_t{11}}) {
+      auto x_cpu = std::make_shared<Tensor>(Shape{2, seq_len}, DataType::kINT64,
+                                            Device());
+      auto *x_ptr = static_cast<int64_t *>(x_cpu->DataPtr());
+      for (int64_t i = 0; i < 2 * seq_len; ++i) {
+        x_ptr[i] = (i * 5 + 1) % cfg.vocab_size;
+      }
+      auto x = std::make_shared<Tensor>(x_cpu->To(device));
+
+      auto pos_cpu =
+          std::make_shared<Tensor>(Shape{seq_len}, DataType::kINT64, Device());
+      auto *p_ptr = static_cast<int64_t *>(pos_cpu->DataPtr());
+      for (int64_t t = 0; t < seq_len; ++t) {
+        p_ptr[t] = t;
+      }
+      auto pos = std::make_shared<Tensor>(pos_cpu->To(device));
+
+      auto out = (*stage)({x})[0];
+      auto ref = (*wte)({x})[0] + (*wpe)({pos})[0];
+      ExpectClose(out, ref, 1e-5f);
+      EXPECT_TRUE(stage->Buffers().empty());
+      EXPECT_EQ(stage->StateDict().size(), initial_state_size);
+
+      auto dy = Sample({2, seq_len, cfg.n_embd}, device, 41);
+      out->Backward(dy);
+      for (auto &param : stage->Parameters()) {
+        ASSERT_TRUE(param->grad() != nullptr);
+        param->ZeroGrad(true);
+      }
+    }
+  }
+
+  // 2. InterleavedGqaQK/PV 4:1 GQA reduction parity in FP32 and BF16 (guards
+  //    against mixed-precision beta=1 epilogue drift on CUDA).
+  if (Dispatcher::Instance().HasKernel({device.type(), "Gemm"})) {
+    const int64_t B = 2, T = 8, H = 8, KV = 2, D = 16;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+    std::vector<DataType> dtypes{DataType::kFLOAT32};
+    if (!device.IsCPU()) {
+      dtypes.push_back(DataType::kBFLOAT16);
+    }
+    for (DataType dt : dtypes) {
+      const float tol = dt == DataType::kBFLOAT16 ? 1e-2f : 1e-4f;
+      auto q_bt = Convert(Sample({B, T, H, D}, device, 51), dt);
+      auto k_bt = Convert(Sample({B, T, KV, D}, device, 53), dt);
+      auto v_bt = Convert(Sample({B, T, KV, D}, device, 57), dt);
+      auto dy_bt = Convert(Sample({B, T, H, D}, device, 59), dt);
+
+      // Reference path: standard RepeatInterleave + Matmul.
+      auto q_r = q_bt->Detach()->RequiresGrad();
+      auto k_r = k_bt->Detach()->RequiresGrad();
+      auto v_r = v_bt->Detach()->RequiresGrad();
+      auto q_bh = q_r->Transpose(1, 2);
+      auto k_bh = k_r->Transpose(1, 2)->RepeatInterleave(H / KV, 1);
+      auto v_bh = v_r->Transpose(1, 2)->RepeatInterleave(H / KV, 1);
+      auto att_r = nn::function::Softmax(
+          q_bh->Matmul(k_bh->Transpose(-2, -1)) * scale, -1);
+      auto y_r = att_r->Matmul(v_bh)->Transpose(1, 2)->Contiguous();
+      y_r->Backward(dy_bt);
+
+      // Ultra path: InterleavedGqaQK + InterleavedGqaPV.
+      auto q_u = q_bt->Transpose(0, 1)->Contiguous()->Detach()->RequiresGrad();
+      auto k_u = k_bt->Transpose(0, 1)->Contiguous()->Detach()->RequiresGrad();
+      auto v_u = v_bt->Transpose(0, 1)->Contiguous()->Detach()->RequiresGrad();
+      auto s_u = std::make_shared<autograd::InterleavedGqaQK>(scale)->Apply(
+          {q_u, k_u})[0];
+      auto p_u = nn::function::Softmax(s_u, -1);
+      auto y_u = std::make_shared<autograd::InterleavedGqaPV>(B, H)->Apply(
+          {p_u, v_u})[0];
+      auto dy_tb = dy_bt->Transpose(0, 1)->Contiguous();
+      y_u->Backward(dy_tb);
+
+      ExpectClose(y_u->Transpose(0, 1)->Contiguous(), y_r, tol);
+      ExpectClose(q_u->grad()->Transpose(0, 1)->Contiguous(), q_r->grad(), tol);
+      ExpectClose(k_u->grad()->Transpose(0, 1)->Contiguous(), k_r->grad(), tol);
+      ExpectClose(v_u->grad()->Transpose(0, 1)->Contiguous(), v_r->grad(), tol);
+    }
+
+    // 3. SplitQKVLinear with bias (exercises CUDA linear::BackwardBias path).
+    const int64_t C = H * D;
+    const int64_t total = (H + 2 * KV) * D;
+    for (DataType dt : dtypes) {
+      const float tol = dt == DataType::kBFLOAT16 ? 2e-2f : 1e-4f;
+      auto x = Convert(Sample({T, B, C}, device, 61), dt);
+      auto w = Convert(Sample({total, C}, device, 63), dt);
+      auto b = Convert(Sample({total}, device, 67), dt);
+      auto dq = Convert(Sample({T, B, H, D}, device, 71), dt);
+      auto dk = Convert(Sample({T, B, KV, D}, device, 73), dt);
+      auto dv = Convert(Sample({T, B, KV, D}, device, 79), dt);
+
+      auto x_r = x->Detach()->RequiresGrad();
+      auto w_r = w->Detach()->RequiresGrad();
+      auto b_r = b->Detach()->RequiresGrad();
+      auto qkv_r =
+          std::make_shared<autograd::Linear>()->Apply({x_r, w_r, b_r})[0];
+      auto q_r = qkv_r->Slice(2, 0, H * D)->View({T, B, H, D});
+      auto k_r = qkv_r->Slice(2, H * D, (H + KV) * D)->View({T, B, KV, D});
+      auto v_r = qkv_r->Slice(2, (H + KV) * D, total)->View({T, B, KV, D});
+      auto loss_r = (q_r * dq)->Sum(-1)->Sum(-1)->Sum(-1)->Sum(-1) +
+                    (k_r * dk)->Sum(-1)->Sum(-1)->Sum(-1)->Sum(-1) +
+                    (v_r * dv)->Sum(-1)->Sum(-1)->Sum(-1)->Sum(-1);
+      loss_r->Backward();
+
+      auto x_u = x->Detach()->RequiresGrad();
+      auto w_u = w->Detach()->RequiresGrad();
+      auto b_u = b->Detach()->RequiresGrad();
+      auto outs = std::make_shared<autograd::SplitQKVLinear>(H, KV, D)->Apply(
+          {x_u, w_u, b_u});
+      auto loss_u = (outs[0] * dq)->Sum(-1)->Sum(-1)->Sum(-1)->Sum(-1) +
+                    (outs[1] * dk)->Sum(-1)->Sum(-1)->Sum(-1)->Sum(-1) +
+                    (outs[2] * dv)->Sum(-1)->Sum(-1)->Sum(-1)->Sum(-1);
+      loss_u->Backward();
+
+      ExpectClose(outs[0], q_r, tol);
+      ExpectClose(outs[1], k_r, tol);
+      ExpectClose(outs[2], v_r, tol);
+      ExpectClose(x_u->grad(), x_r->grad(), tol);
+      ExpectClose(w_u->grad(), w_r->grad(), tol);
+      ExpectClose(b_u->grad(), b_r->grad(), tol);
+    }
   }
 }
 

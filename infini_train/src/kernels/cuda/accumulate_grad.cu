@@ -1,4 +1,6 @@
+#include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <memory>
 
 #include "infini_train/include/common/cuda/kernel_helper.cuh"
@@ -11,23 +13,80 @@
 
 namespace infini_train::kernels::cuda {
 
-template <typename T>
-__global__ void AccumulateGradKernel(const T *grad_ptr, float rate,
-                                     T *tensor_ptr, size_t num_elements) {
-  int idx = blockIdx.x * blockDim.x + threadIdx.x;
+__global__ void AccumulateGradFloat4Kernel(const float *__restrict__ grad_ptr,
+                                           float rate,
+                                           float *__restrict__ tensor_ptr,
+                                           size_t num_elements) {
+  const size_t num_vecs = num_elements / 4;
+  const auto *g4 = reinterpret_cast<const float4 *>(grad_ptr);
+  auto *t4 = reinterpret_cast<float4 *>(tensor_ptr);
+  const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+  for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       i < num_vecs; i += stride) {
+    const float4 g = g4[i];
+    float4 t = t4[i];
+    t.x += g.x * rate;
+    t.y += g.y * rate;
+    t.z += g.z * rate;
+    t.w += g.w * rate;
+    t4[i] = t;
+  }
+  const size_t tail_start = num_vecs * 4;
+  const size_t idx =
+      tail_start + static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx < num_elements) {
-    tensor_ptr[idx] +=
-        common::cuda::Mul(grad_ptr[idx], common::cuda::Cast<T>(rate));
+    tensor_ptr[idx] += grad_ptr[idx] * rate;
+  }
+}
+
+struct __align__(16) Bf16Vec8 { nv_bfloat16 v[8]; };
+
+__global__ void AccumulateGradBf16Vec8Kernel(
+    const nv_bfloat16 *__restrict__ grad_ptr, float rate,
+    nv_bfloat16 *__restrict__ tensor_ptr, size_t num_elements) {
+  const nv_bfloat16 rate_bf16 = common::cuda::Cast<nv_bfloat16>(rate);
+  const size_t num_vecs = num_elements / 8;
+  const auto *g8 = reinterpret_cast<const Bf16Vec8 *>(grad_ptr);
+  auto *t8 = reinterpret_cast<Bf16Vec8 *>(tensor_ptr);
+  const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+  for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       i < num_vecs; i += stride) {
+    const Bf16Vec8 g = g8[i];
+    Bf16Vec8 t = t8[i];
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      t.v[k] += common::cuda::Mul(g.v[k], rate_bf16);
+    }
+    t8[i] = t;
+  }
+  const size_t tail_start = num_vecs * 8;
+  const size_t idx =
+      tail_start + static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx < num_elements) {
+    tensor_ptr[idx] += common::cuda::Mul(grad_ptr[idx], rate_bf16);
+  }
+}
+
+template <typename T>
+__global__ void AccumulateGradKernel(const T *__restrict__ grad_ptr, float rate,
+                                     T *__restrict__ tensor_ptr,
+                                     size_t num_elements) {
+  const T rate_cast = common::cuda::Cast<T>(rate);
+  const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+  for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       idx < num_elements; idx += stride) {
+    tensor_ptr[idx] += common::cuda::Mul(grad_ptr[idx], rate_cast);
   }
 }
 
 void AccumulateGrad(const std::shared_ptr<Tensor> &gradient, float rate,
                     const std::shared_ptr<Tensor> &tensor) {
-  size_t num_elements = gradient->NumElements();
+  const size_t num_elements = gradient->NumElements();
+  if (num_elements == 0) {
+    return;
+  }
 
-  int threads_per_block = 256;
-  int num_blocks = (num_elements + threads_per_block - 1) / threads_per_block;
-
+  constexpr int kThreads = 256;
   auto device = tensor->GetDevice();
   const auto &cuda_stream =
       dynamic_cast<infini_train::core::cuda::CudaStream *>(
@@ -35,25 +94,114 @@ void AccumulateGrad(const std::shared_ptr<Tensor> &gradient, float rate,
               ->GetStream(device))
           ->cuda_stream();
 
+  const DataType dtype = gradient->Dtype();
+  if (dtype == DataType::kFLOAT32 && num_elements >= 4 &&
+      ((reinterpret_cast<uintptr_t>(gradient->DataPtr()) & 15) == 0) &&
+      ((reinterpret_cast<uintptr_t>(tensor->DataPtr()) & 15) == 0)) {
+    const size_t num_vecs = num_elements / 4;
+    const int num_blocks = static_cast<int>(
+        std::min<size_t>((num_vecs + kThreads - 1) / kThreads, 65535));
+    AccumulateGradFloat4Kernel<<<num_blocks, kThreads, 0, cuda_stream>>>(
+        static_cast<const float *>(gradient->DataPtr()), rate,
+        static_cast<float *>(tensor->DataPtr()), num_elements);
+    return;
+  }
+  if (dtype == DataType::kBFLOAT16 && num_elements >= 8 &&
+      ((reinterpret_cast<uintptr_t>(gradient->DataPtr()) & 15) == 0) &&
+      ((reinterpret_cast<uintptr_t>(tensor->DataPtr()) & 15) == 0)) {
+    const size_t num_vecs = num_elements / 8;
+    const int num_blocks = static_cast<int>(
+        std::min<size_t>((num_vecs + kThreads - 1) / kThreads, 65535));
+    AccumulateGradBf16Vec8Kernel<<<num_blocks, kThreads, 0, cuda_stream>>>(
+        static_cast<const nv_bfloat16 *>(gradient->DataPtr()), rate,
+        static_cast<nv_bfloat16 *>(tensor->DataPtr()), num_elements);
+    return;
+  }
+
+  const int num_blocks = static_cast<int>(
+      std::min<size_t>((num_elements + kThreads - 1) / kThreads, 65535));
   core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
-      gradient->Dtype(),
+      dtype,
       [=]<typename T>() {
-        AccumulateGradKernel<<<num_blocks, threads_per_block, 0, cuda_stream>>>(
+        AccumulateGradKernel<T><<<num_blocks, kThreads, 0, cuda_stream>>>(
             static_cast<const T *>(gradient->DataPtr()), rate,
             static_cast<T *>(tensor->DataPtr()), num_elements);
       },
       "CUDA AccumulateGrad");
 }
 
-template <typename T>
-__global__ void AdamAccumulateGradKernel(const T *grad_data, T *param_data,
-                                         size_t num_elements, T *m_data,
-                                         T *v_data, float learning_rate,
-                                         float beta1, float beta2, float eps,
-                                         const float bias_correction_m,
-                                         const float bias_correction_v) {
-  size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+__device__ __forceinline__ void AdamUpdateFloat(
+    float g, float &p, float &m, float &v, float learning_rate, float beta1,
+    float beta2, float one_minus_beta1, float one_minus_beta2, float eps,
+    float bias_correction_m, float bias_correction_v) {
+  m = common::cuda::Fma(beta1, m, one_minus_beta1 * g);
+  v = common::cuda::Fma(beta2, v, one_minus_beta2 * g * g);
+  const float m_hat = m / bias_correction_m;
+  const float v_hat = v / bias_correction_v;
+  p = common::cuda::Sub(
+      p, learning_rate * m_hat * __frcp_rn(__fsqrt_rn(v_hat) + eps));
+}
+
+__global__ void AdamAccumulateGradFloat4Kernel(
+    const float *__restrict__ grad_data, float *__restrict__ param_data,
+    size_t num_elements, float *__restrict__ m_data, float *__restrict__ v_data,
+    float learning_rate, float beta1, float beta2, float eps,
+    float bias_correction_m, float bias_correction_v) {
+  const float one_minus_beta1 = 1.0f - beta1;
+  const float one_minus_beta2 = 1.0f - beta2;
+  const size_t num_vecs = num_elements / 4;
+  const auto *g4 = reinterpret_cast<const float4 *>(grad_data);
+  auto *p4 = reinterpret_cast<float4 *>(param_data);
+  auto *m4 = reinterpret_cast<float4 *>(m_data);
+  auto *v4 = reinterpret_cast<float4 *>(v_data);
+  const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+  for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       i < num_vecs; i += stride) {
+    const float4 g = g4[i];
+    float4 p = p4[i];
+    float4 m = m4[i];
+    float4 v = v4[i];
+    AdamUpdateFloat(g.x, p.x, m.x, v.x, learning_rate, beta1, beta2,
+                    one_minus_beta1, one_minus_beta2, eps, bias_correction_m,
+                    bias_correction_v);
+    AdamUpdateFloat(g.y, p.y, m.y, v.y, learning_rate, beta1, beta2,
+                    one_minus_beta1, one_minus_beta2, eps, bias_correction_m,
+                    bias_correction_v);
+    AdamUpdateFloat(g.z, p.z, m.z, v.z, learning_rate, beta1, beta2,
+                    one_minus_beta1, one_minus_beta2, eps, bias_correction_m,
+                    bias_correction_v);
+    AdamUpdateFloat(g.w, p.w, m.w, v.w, learning_rate, beta1, beta2,
+                    one_minus_beta1, one_minus_beta2, eps, bias_correction_m,
+                    bias_correction_v);
+    m4[i] = m;
+    v4[i] = v;
+    p4[i] = p;
+  }
+  const size_t tail_start = num_vecs * 4;
+  const size_t idx =
+      tail_start + static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx < num_elements) {
+    float p = param_data[idx];
+    float m = m_data[idx];
+    float v = v_data[idx];
+    AdamUpdateFloat(grad_data[idx], p, m, v, learning_rate, beta1, beta2,
+                    one_minus_beta1, one_minus_beta2, eps, bias_correction_m,
+                    bias_correction_v);
+    m_data[idx] = m;
+    v_data[idx] = v;
+    param_data[idx] = p;
+  }
+}
+
+template <typename T>
+__global__ void AdamAccumulateGradKernel(
+    const T *__restrict__ grad_data, T *__restrict__ param_data,
+    size_t num_elements, T *__restrict__ m_data, T *__restrict__ v_data,
+    float learning_rate, float beta1, float beta2, float eps,
+    const float bias_correction_m, const float bias_correction_v) {
+  const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+  for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       idx < num_elements; idx += stride) {
     m_data[idx] =
         common::cuda::Fma(common::cuda::Cast<T>(beta1), m_data[idx],
                           common::cuda::Cast<T>(1 - beta1) * grad_data[idx]);
@@ -78,14 +226,15 @@ void AdamAccumulateGrad(const std::shared_ptr<Tensor> &grad,
                         const std::shared_ptr<Tensor> &m,
                         const std::shared_ptr<Tensor> &v, float learning_rate,
                         float beta1, float beta2, float eps, int64_t t) {
-  size_t num_elements = grad->NumElements();
+  const size_t num_elements = grad->NumElements();
+  if (num_elements == 0) {
+    return;
+  }
 
   const float bias_correction_m = 1.0f - std::pow(beta1, t);
   const float bias_correction_v = 1.0f - std::pow(beta2, t);
 
-  int threads_per_block = 256;
-  int num_blocks = (num_elements + threads_per_block - 1) / threads_per_block;
-
+  constexpr int kThreads = 256;
   auto device = grad->GetDevice();
   const auto &cuda_stream =
       dynamic_cast<infini_train::core::cuda::CudaStream *>(
@@ -93,11 +242,29 @@ void AdamAccumulateGrad(const std::shared_ptr<Tensor> &grad,
               ->GetStream(device))
           ->cuda_stream();
 
+  const DataType dtype = grad->Dtype();
+  if (dtype == DataType::kFLOAT32 && num_elements >= 4 &&
+      ((reinterpret_cast<uintptr_t>(grad->DataPtr()) & 15) == 0) &&
+      ((reinterpret_cast<uintptr_t>(param->DataPtr()) & 15) == 0) &&
+      ((reinterpret_cast<uintptr_t>(m->DataPtr()) & 15) == 0) &&
+      ((reinterpret_cast<uintptr_t>(v->DataPtr()) & 15) == 0)) {
+    const size_t num_vecs = num_elements / 4;
+    const int num_blocks = static_cast<int>(
+        std::min<size_t>((num_vecs + kThreads - 1) / kThreads, 65535));
+    AdamAccumulateGradFloat4Kernel<<<num_blocks, kThreads, 0, cuda_stream>>>(
+        static_cast<const float *>(grad->DataPtr()),
+        static_cast<float *>(param->DataPtr()), num_elements,
+        static_cast<float *>(m->DataPtr()), static_cast<float *>(v->DataPtr()),
+        learning_rate, beta1, beta2, eps, bias_correction_m, bias_correction_v);
+    return;
+  }
+
+  const int num_blocks = static_cast<int>(
+      std::min<size_t>((num_elements + kThreads - 1) / kThreads, 65535));
   core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
-      grad->Dtype(),
+      dtype,
       [=]<typename T>() {
-        AdamAccumulateGradKernel<<<num_blocks, threads_per_block, 0,
-                                   cuda_stream>>>(
+        AdamAccumulateGradKernel<T><<<num_blocks, kThreads, 0, cuda_stream>>>(
             static_cast<const T *>(grad->DataPtr()),
             static_cast<T *>(param->DataPtr()), num_elements,
             static_cast<T *>(m->DataPtr()), static_cast<T *>(v->DataPtr()),

@@ -300,7 +300,7 @@ void Tensor::BumpVersion() {
   if (version_) {
     version_->bump();
   }
-  if (storage_) {
+  if (storage_ && storage_->has_ranges()) {
     const auto [lo, hi] = ByteRange();
     storage_->NotifyRangeWrite(lo, hi, version_.get());
   }
@@ -316,7 +316,7 @@ bool Tensor::InAutogradGraph() const {
   if (alias_ && alias_->in_autograd_graph()) {
     return true;
   }
-  if (storage_) {
+  if (storage_ && storage_->has_ranges()) {
     const auto [lo, hi] = ByteRange();
     return storage_->HasOverlappingAutogradAlias(lo, hi);
   }

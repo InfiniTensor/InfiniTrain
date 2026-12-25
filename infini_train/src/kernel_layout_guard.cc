@@ -166,6 +166,49 @@ KernelProfile BuildKernelProfile(std::string_view kernel_name,
   return profile;
 }
 
+bool CheckFastContiguousTensors(bool has_kernel_name,
+                                Device::DeviceType expected_device_type,
+                                bool check_uniform_dtype,
+                                bool reject_empty_operands,
+                                const std::shared_ptr<Tensor> *const *tensors,
+                                size_t count) {
+  bool has_first_device = false;
+  Device first_device;
+  bool has_first_dtype = false;
+  DataType first_dtype = DataType::kFLOAT32;
+  for (size_t i = 0; i < count; ++i) {
+    const auto &tensor = *tensors[i];
+    if (!tensor) {
+      continue;
+    }
+    if (!tensor->IsContiguous()) {
+      return false;
+    }
+    const Device dev = tensor->GetDevice();
+    if (!has_first_device) {
+      if (has_kernel_name && dev.type() != expected_device_type) {
+        return false;
+      }
+      first_device = dev;
+      has_first_device = true;
+    } else if (!(first_device == dev)) {
+      return false;
+    }
+    if (reject_empty_operands && tensor->NumElements() == 0) {
+      return false;
+    }
+    if (check_uniform_dtype) {
+      if (!has_first_dtype) {
+        first_dtype = tensor->Dtype();
+        has_first_dtype = true;
+      } else if (first_dtype != tensor->Dtype()) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 Scope::Scope(const std::string *kernel_name, Device::DeviceType device_type,
              bool returns_void)
     : Scope(kernel_name, device_type, returns_void,
@@ -185,7 +228,7 @@ const char *Scope::name() const {
   return kernel_name_ ? kernel_name_->c_str() : "<unnamed>";
 }
 
-bool Scope::materialized() const { return !replaced_.Empty(); }
+bool Scope::materialized() const { return !replaced_.empty(); }
 
 bool Scope::IsWritableArg(int arg_index) const {
   if (!returns_void_) {
@@ -277,15 +320,15 @@ void Scope::Prepare(int arg_index, std::shared_ptr<Tensor> &tensor) {
           << " has internal overlap (e.g. an Expand view); materialize it "
              "explicitly before writing";
     }
-    writable_originals_.ForEach([&](const std::shared_ptr<Tensor> &other) {
+    writable_originals_.ForEach([&](const Tensor *other) {
       CHECK(!tensor->MayOverlap(*other))
           << name() << ": writable tensor arguments overlap";
     });
-    writable_originals_.PushBack(tensor);
+    writable_originals_.PushBack(tensor.get());
   }
   if (is_contiguous) {
     if (writable) {
-      written_contiguous_.PushBack(tensor);
+      written_contiguous_.PushBack(tensor.get());
     } else if (returns_void_) {
       readonly_contiguous_.PushBack({&tensor, arg_index});
     }
@@ -293,7 +336,7 @@ void Scope::Prepare(int arg_index, std::shared_ptr<Tensor> &tensor) {
   }
   auto materialized = layout::MaterializeContiguous(
       tensor, LayoutEvent::kGateMaterialize, name(), arg_index);
-  replaced_.PushBack({tensor, materialized, arg_index, writable});
+  replaced_.push_back({tensor, materialized, arg_index, writable});
   tensor = std::move(materialized);
 }
 
@@ -348,7 +391,7 @@ void Scope::FinalizeBeforeCall() {
       return;
     }
     bool staged_already = false;
-    writable_originals_.ForEach([&](const std::shared_ptr<Tensor> &dst) {
+    writable_originals_.ForEach([&](const Tensor *dst) {
       if (staged_already || !t->MayOverlap(*dst)) {
         return;
       }
@@ -357,7 +400,7 @@ void Scope::FinalizeBeforeCall() {
         return;  // exact element-for-element self-alias is safe
       }
       auto staged = layout::CloneContiguous(t, /*record_feedback=*/true);
-      replaced_.PushBack({t, staged, ro.arg_index, /*writable=*/false});
+      replaced_.push_back({t, staged, ro.arg_index, /*writable=*/false});
       t = std::move(staged);
       staged_already = true;
     });
@@ -373,16 +416,15 @@ void Scope::Finish() {
   if (!returns_void_) {
     return;
   }
-  written_contiguous_.ForEach(
-      [](const std::shared_ptr<Tensor> &dst) { dst->BumpVersion(); });
-  replaced_.ForEach([&](Replacement &r) {
+  written_contiguous_.ForEach([](Tensor *dst) { dst->BumpVersion(); });
+  for (auto &r : replaced_) {
     if (!r.writable) {
-      return;  // Never write back read-only inputs.
+      continue;  // Never write back read-only inputs.
     }
     layout::StridedCopyWithEvent(*r.original, *r.materialized,
                                  LayoutEvent::kGateWriteBack, name(),
                                  r.arg_index);
-  });
+  }
 }
 
 }  // namespace infini_train::kernel_guard

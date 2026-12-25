@@ -43,6 +43,20 @@ struct KernelProfile {
 KernelProfile BuildKernelProfile(std::string_view kernel_name,
                                  Device::DeviceType device_type);
 
+// Fast-path validation for non-void kernels with no special guard constraints
+// (no post-call sync, no Add/Sub broadcast dims, no CPU-FP32-only check, no
+// uniform-numel check). Returns true when every non-null tensor argument is
+// contiguous and satisfies all Stage-A device/dtype/non-empty checks so the
+// caller can dispatch without constructing a full Scope. Any failure or
+// non-contiguous argument returns false so Scope handles diagnostics and
+// materialization identically.
+bool CheckFastContiguousTensors(bool has_kernel_name,
+                                Device::DeviceType expected_device_type,
+                                bool check_uniform_dtype,
+                                bool reject_empty_operands,
+                                const std::shared_ptr<Tensor> *const *tensors,
+                                size_t count);
+
 // Stage-A layout & safety guard executed by KernelFunction::Call before every
 // kernel.
 //
@@ -163,9 +177,9 @@ class Scope {
   DataType first_dtype_ = DataType::kFLOAT32;
   bool has_first_numel_ = false;
   size_t first_numel_ = 0;
-  SmallList<Replacement> replaced_;
-  SmallList<std::shared_ptr<Tensor>> written_contiguous_;
-  SmallList<std::shared_ptr<Tensor>> writable_originals_;
+  std::vector<Replacement> replaced_;
+  SmallList<Tensor *> written_contiguous_;
+  SmallList<Tensor *> writable_originals_;
   SmallList<ReadOnlySlot> readonly_contiguous_;
 };
 

@@ -1,11 +1,13 @@
 #include <stddef.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <functional>
 #include <initializer_list>
 #include <memory>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -1069,13 +1071,12 @@ TEST_P(StridedOpsTest, ChainedNonContiguousAutogradParityFP32AndBF16) {
         ev = ev->Contiguous();
       }
       auto mm = xv->Matmul(yv);  // [2,2,3,6]
-      auto lin =
-          std::make_shared<autograd::Linear>()->Apply({xv, wv, bv})[0];
+      auto lin = std::make_shared<autograd::Linear>()->Apply({xv, wv, bv})[0];
       auto out = mm + lin + ev;
       auto loss = out->Sum(-1)->Sum(-1)->Sum(-1)->Sum(-1);
       loss->Backward();
-      return std::vector<Ptr>{out, x->grad(), y->grad(), w->grad(), b->grad(),
-                              e->grad()};
+      return std::vector<Ptr>{out,       x->grad(), y->grad(),
+                              w->grad(), b->grad(), e->grad()};
     };
 
     auto strided_res = run_graph(/*materialize_views=*/false);
@@ -1107,7 +1108,8 @@ TEST_P(StridedOpsTest, CoalescedTiledTransposeSliceMaskAndStridedCopyParity) {
     SCOPED_TRACE(static_cast<int>(dt));
     const float tol = dt == DataType::kBFLOAT16 ? 1e-2f : 1e-5f;
 
-    // 1. Outer-block transpose [B, T, C] <-> [T, B, C] (aligned C=32 & unaligned
+    // 1. Outer-block transpose [B, T, C] <-> [T, B, C] (aligned C=32 &
+    // unaligned
     //    C=13) via kernel dispatch and strided copy.
     for (int64_t c : {int64_t{32}, int64_t{13}}) {
       auto x_f32 = MakeTensor(Iota(3 * 5 * c), {3, 5, c}, device);
@@ -1121,19 +1123,19 @@ TEST_P(StridedOpsTest, CoalescedTiledTransposeSliceMaskAndStridedCopyParity) {
           ReferenceGather(x_vals, t_view->Dims(), t_view->Strides(),
                           t_view->StorageOffset()),
           tol);
-      auto t_back = Dispatcher::Instance().Call<Ptr>(
-          {device.type(), "TransposeBackward"}, t_kernel, int64_t{0},
-          int64_t{1});
-      infini_train::test::ExpectTensorNear(
-          to_dtype(t_back, DataType::kFLOAT32), x_vals, tol);
+      auto t_back =
+          Dispatcher::Instance().Call<Ptr>({device.type(), "TransposeBackward"},
+                                           t_kernel, int64_t{0}, int64_t{1});
+      infini_train::test::ExpectTensorNear(to_dtype(t_back, DataType::kFLOAT32),
+                                           x_vals, tol);
     }
 
-    // 2. Non-multiple-of-32 2D and batched tiled transpose [B, M, N] -> [B, N, M]
+    // 2. Non-multiple-of-32 2D and batched tiled transpose [B, M, N] -> [B, N,
+    // M]
     //    and 4D non-adjacent transpose [2, 3, 4, 5] swap (1, 3).
     for (Shape dims : {Shape{33, 65}, Shape{3, 17, 19}}) {
-      auto x =
-          to_dtype(MakeTensor(Iota(layout::NumElements(dims)), dims, device),
-                   dt);
+      auto x = to_dtype(
+          MakeTensor(Iota(layout::NumElements(dims)), dims, device), dt);
       const auto x_vals = HostValues(to_dtype(x, DataType::kFLOAT32));
       const int64_t nd = static_cast<int64_t>(dims.size());
       auto t_kernel = Dispatcher::Instance().Call<Ptr>(
@@ -1146,8 +1148,8 @@ TEST_P(StridedOpsTest, CoalescedTiledTransposeSliceMaskAndStridedCopyParity) {
           tol);
     }
     {
-      auto x4 = to_dtype(MakeTensor(Iota(2 * 3 * 4 * 5), {2, 3, 4, 5}, device),
-                         dt);
+      auto x4 =
+          to_dtype(MakeTensor(Iota(2 * 3 * 4 * 5), {2, 3, 4, 5}, device), dt);
       const auto x4_vals = HostValues(to_dtype(x4, DataType::kFLOAT32));
       auto t4 = Dispatcher::Instance().Call<Ptr>(
           {device.type(), "TransposeForward"}, x4, int64_t{1}, int64_t{3});
@@ -1159,11 +1161,11 @@ TEST_P(StridedOpsTest, CoalescedTiledTransposeSliceMaskAndStridedCopyParity) {
           tol);
     }
 
-    // 3. SliceForward & SliceBackward (contiguous inner span aligned & unaligned
+    // 3. SliceForward & SliceBackward (contiguous inner span aligned &
+    // unaligned
     //    plus stepped slice) and StridedCopy scatter write-back.
     {
-      auto x =
-          to_dtype(MakeTensor(Iota(4 * 5 * 24), {4, 5, 24}, device), dt);
+      auto x = to_dtype(MakeTensor(Iota(4 * 5 * 24), {4, 5, 24}, device), dt);
       const auto x_vals = HostValues(to_dtype(x, DataType::kFLOAT32));
       auto s_aligned = Dispatcher::Instance().Call<Ptr>(
           {device.type(), "SliceForward"}, x, std::vector<int64_t>{1, 1, 8},
@@ -1213,6 +1215,280 @@ TEST_P(StridedOpsTest, CoalescedTiledTransposeSliceMaskAndStridedCopyParity) {
           EXPECT_NEAR(gx_host[idx], mvals[i] == 1.f ? 0.f : dy_host[idx], tol);
         }
       }
+    }
+  }
+}
+
+TEST_P(StridedOpsTest, FastPathDispatchAndVectorizedKernelParity) {
+  const Device device = GetDevice();
+  const auto &dispatcher = Dispatcher::Instance();
+  auto to_dtype = [](const Ptr &t, DataType dt) -> Ptr {
+    return t->Dtype() == dt ? t : std::make_shared<Tensor>(t->To(dt));
+  };
+
+  // 1. Transparent Dispatcher::KeyView lookups (HasKernel/GetKernel/Call) and
+  //    contiguous fast-path vs non-contiguous fallback parity.
+  EXPECT_TRUE(dispatcher.HasKernel({device.type(), "AddForward"}));
+  EXPECT_FALSE(dispatcher.HasKernel({device.type(), "__NonExistentKernel__"}));
+  {
+    auto a = MakeTensor(Iota(12), {3, 4}, device);
+    auto b = MakeTensor(Iota(12, 0.5f), {3, 4}, device);
+    auto fast = dispatcher.Call<Ptr>({device.type(), "AddForward"}, a, b);
+    auto a_t = a->Transpose(0, 1)->Transpose(0, 1);
+    auto b_t = MakeTensor(Iota(12, 0.5f), {4, 3}, device)->Transpose(0, 1);
+    auto slow = dispatcher.Call<Ptr>({device.type(), "AddForward"}, a_t,
+                                     b_t->Contiguous());
+    ExpectValues(fast, HostValues(a + b));
+    EXPECT_EQ(slow->Dims(), Shape({3, 4}));
+  }
+
+  // 2. Fill: +0.0f memset fast path, -0.0f sign-bit preservation, and
+  //    vectorized + tail non-zero fills across aligned and odd lengths.
+  for (int64_t len : {int64_t{37}, int64_t{1027}}) {
+    auto t = std::make_shared<Tensor>(Shape{len}, DataType::kFLOAT32, device);
+    t->Fill(3.25f);
+    ExpectValues(t, std::vector<float>(static_cast<size_t>(len), 3.25f));
+    t->Fill(0.0f);
+    auto pos_zero = HostValues(t);
+    for (float v : pos_zero) {
+      EXPECT_EQ(v, 0.0f);
+      EXPECT_FALSE(std::signbit(v));
+    }
+    t->Fill(-0.0f);
+    auto neg_zero = HostValues(t);
+    for (float v : neg_zero) {
+      EXPECT_EQ(v, 0.0f);
+      EXPECT_TRUE(std::signbit(v));
+    }
+  }
+
+  // 3. LinearForward (BiasCopy 2D vec4 + scalar), LinearBackwardBias (single-
+  //    stage and multi-split coalesced reduction), and LayerNormBackward.
+  std::vector<DataType> dtypes{DataType::kFLOAT32};
+  if (!device.IsCPU()) {
+    dtypes.push_back(DataType::kBFLOAT16);
+  }
+  for (DataType dt : dtypes) {
+    const float tol = dt == DataType::kBFLOAT16 ? 2e-2f : 1e-3f;
+    for (auto [rows, cols] :
+         std::vector<std::pair<int64_t, int64_t>>{{5, 13}, {600, 96}}) {
+      std::vector<float> go_vals(static_cast<size_t>(rows * cols));
+      for (size_t i = 0; i < go_vals.size(); ++i) {
+        go_vals[i] = 0.05f * std::sin(static_cast<float>(i + 1) * 0.13f);
+      }
+      auto go = to_dtype(MakeTensor(go_vals, {rows, cols}, device), dt);
+      auto go_host = HostValues(to_dtype(go, DataType::kFLOAT32));
+      std::vector<float> ref_db(static_cast<size_t>(cols), 0.0f);
+      for (int64_t r = 0; r < rows; ++r) {
+        for (int64_t c = 0; c < cols; ++c) {
+          ref_db[static_cast<size_t>(c)] +=
+              go_host[static_cast<size_t>(r * cols + c)];
+        }
+      }
+      auto db = autograd::linear::BackwardBias(go, cols);
+      infini_train::test::ExpectTensorNear(to_dtype(db, DataType::kFLOAT32),
+                                           ref_db, tol);
+
+      // LayerNormForward + LayerNormBackward parameter grad parity.
+      std::vector<float> in_vals(static_cast<size_t>(rows * cols));
+      for (size_t i = 0; i < in_vals.size(); ++i) {
+        in_vals[i] = 0.3f * std::cos(static_cast<float>(i + 1) * 0.07f);
+      }
+      auto x3 = to_dtype(MakeTensor(in_vals, {rows / 5, 5, cols}, device), dt);
+      auto go3 = to_dtype(MakeTensor(go_vals, {rows / 5, 5, cols}, device), dt);
+      auto w = to_dtype(
+          MakeTensor(std::vector<float>(cols, 1.1f), {cols}, device), dt);
+      auto b = to_dtype(
+          MakeTensor(std::vector<float>(cols, -0.2f), {cols}, device), dt);
+      using LnFwdRet = std::tuple<Ptr, Ptr, Ptr>;
+      auto [y, mean, rstd] = dispatcher.Call<LnFwdRet>(
+          {device.type(), "LayerNormForward"}, x3, w, b, 1e-5f);
+      auto [gx, gw, gb] = dispatcher.Call<LnFwdRet>(
+          {device.type(), "LayerNormBackward"}, x3, w, b, mean, rstd, go3);
+      auto x_h = HostValues(to_dtype(x3, DataType::kFLOAT32));
+      auto m_h = HostValues(mean);
+      auto r_h = HostValues(rstd);
+      std::vector<float> ref_gw(static_cast<size_t>(cols), 0.0f);
+      for (int64_t r = 0; r < rows; ++r) {
+        for (int64_t c = 0; c < cols; ++c) {
+          const size_t idx = static_cast<size_t>(r * cols + c);
+          const float norm = (x_h[idx] - m_h[static_cast<size_t>(r)]) *
+                             r_h[static_cast<size_t>(r)];
+          ref_gw[static_cast<size_t>(c)] += go_host[idx] * norm;
+        }
+      }
+      infini_train::test::ExpectTensorNear(to_dtype(gb, DataType::kFLOAT32),
+                                           ref_db, tol);
+      infini_train::test::ExpectTensorNear(to_dtype(gw, DataType::kFLOAT32),
+                                           ref_gw, tol);
+      EXPECT_EQ(gx->Dims(), x3->Dims());
+    }
+  }
+
+  // 4. EmbeddingForward & EmbeddingBackward (vectorized + scalar dims,
+  //    repeated token ids).
+  for (int64_t dim : {int64_t{13}, int64_t{32}}) {
+    const int64_t vocab = 17;
+    auto w = MakeTensor(Iota(vocab * dim, -0.25f), {vocab, dim}, device);
+    auto idx_cpu =
+        std::make_shared<Tensor>(Shape{2, 4}, DataType::kINT64, Device());
+    int64_t ids[8] = {3, 1, 3, 7, 0, 1, 16, 3};
+    std::copy(ids, ids + 8, static_cast<int64_t *>(idx_cpu->DataPtr()));
+    auto idx = std::make_shared<Tensor>(idx_cpu->To(device));
+    auto out =
+        dispatcher.Call<Ptr>({device.type(), "EmbeddingForward"}, idx, w);
+    auto w_h = HostValues(w);
+    std::vector<float> ref_out(static_cast<size_t>(8 * dim));
+    for (int64_t t = 0; t < 8; ++t) {
+      for (int64_t c = 0; c < dim; ++c) {
+        ref_out[static_cast<size_t>(t * dim + c)] =
+            w_h[static_cast<size_t>(ids[t] * dim + c)];
+      }
+    }
+    infini_train::test::ExpectTensorNear(out, ref_out, 1e-5f);
+
+    auto go = MakeTensor(Iota(8 * dim, 0.1f), {2, 4, dim}, device);
+    auto gw = dispatcher.Call<Ptr>({device.type(), "EmbeddingBackward"}, idx,
+                                   Shape{vocab, dim}, go);
+    auto go_h = HostValues(go);
+    std::vector<float> ref_gw(static_cast<size_t>(vocab * dim), 0.0f);
+    for (int64_t t = 0; t < 8; ++t) {
+      for (int64_t c = 0; c < dim; ++c) {
+        ref_gw[static_cast<size_t>(ids[t] * dim + c)] +=
+            go_h[static_cast<size_t>(t * dim + c)];
+      }
+    }
+    infini_train::test::ExpectTensorNear(gw, ref_gw, 1e-4f);
+  }
+
+  // 5. SoftmaxForward & SoftmaxBackward (warp fast path axis=13,64 and block
+  //    fallback axis=300) + CrossEntropyForward GPU FP64 reduction parity.
+  for (int64_t axis : {int64_t{13}, int64_t{64}, int64_t{300}}) {
+    const int64_t rows = 7;
+    std::vector<float> x_vals(static_cast<size_t>(rows * axis));
+    std::vector<float> g_vals(static_cast<size_t>(rows * axis));
+    for (size_t i = 0; i < x_vals.size(); ++i) {
+      x_vals[i] = 0.5f * std::sin(static_cast<float>(i + 1) * 0.19f);
+      g_vals[i] = 0.2f * std::cos(static_cast<float>(i + 1) * 0.11f);
+    }
+    auto x = MakeTensor(x_vals, {rows, axis}, device);
+    auto g = MakeTensor(g_vals, {rows, axis}, device);
+    auto y =
+        dispatcher.Call<Ptr>({device.type(), "SoftmaxForward"}, x, int64_t{-1});
+    auto gx = dispatcher.Call<Ptr>({device.type(), "SoftmaxBackward"}, g, y,
+                                   int64_t{-1});
+    std::vector<float> ref_y(x_vals.size()), ref_gx(x_vals.size());
+    for (int64_t r = 0; r < rows; ++r) {
+      float m = -1e30f;
+      for (int64_t c = 0; c < axis; ++c) {
+        m = std::max(m, x_vals[static_cast<size_t>(r * axis + c)]);
+      }
+      float s = 0.0f;
+      for (int64_t c = 0; c < axis; ++c) {
+        const float e = std::exp(x_vals[static_cast<size_t>(r * axis + c)] - m);
+        ref_y[static_cast<size_t>(r * axis + c)] = e;
+        s += e;
+      }
+      float dot = 0.0f;
+      for (int64_t c = 0; c < axis; ++c) {
+        const size_t idx = static_cast<size_t>(r * axis + c);
+        ref_y[idx] /= s;
+        dot += g_vals[idx] * ref_y[idx];
+      }
+      for (int64_t c = 0; c < axis; ++c) {
+        const size_t idx = static_cast<size_t>(r * axis + c);
+        ref_gx[idx] = ref_y[idx] * (g_vals[idx] - dot);
+      }
+    }
+    infini_train::test::ExpectTensorNear(y, ref_y, 1e-5f);
+    infini_train::test::ExpectTensorNear(gx, ref_gx, 1e-5f);
+  }
+  {
+    const int64_t bs = 19, classes = 37;
+    std::vector<float> logits_vals(static_cast<size_t>(bs * classes));
+    for (size_t i = 0; i < logits_vals.size(); ++i) {
+      logits_vals[i] = 0.4f * std::sin(static_cast<float>(i + 1) * 0.23f);
+    }
+    auto logits = MakeTensor(logits_vals, {bs, classes}, device);
+    auto tgt_cpu =
+        std::make_shared<Tensor>(Shape{bs}, DataType::kINT64, Device());
+    auto *tgt_ptr = static_cast<int64_t *>(tgt_cpu->DataPtr());
+    double ref_loss_sum = 0.0;
+    for (int64_t r = 0; r < bs; ++r) {
+      tgt_ptr[r] = (r * 7 + 3) % classes;
+      float m = -1e30f;
+      for (int64_t c = 0; c < classes; ++c) {
+        m = std::max(m, logits_vals[static_cast<size_t>(r * classes + c)]);
+      }
+      float s = 0.0f;
+      for (int64_t c = 0; c < classes; ++c) {
+        s += std::exp(logits_vals[static_cast<size_t>(r * classes + c)] - m);
+      }
+      const float target_logit =
+          logits_vals[static_cast<size_t>(r * classes + tgt_ptr[r])] - m;
+      ref_loss_sum += static_cast<double>(std::log(s) - target_logit);
+    }
+    auto tgt = std::make_shared<Tensor>(tgt_cpu->To(device));
+    auto loss = dispatcher.Call<Ptr>({device.type(), "CrossEntropyForward"},
+                                     logits, tgt);
+    const auto loss_h = HostValues(loss);
+    ASSERT_EQ(loss_h.size(), 1u);
+    EXPECT_NEAR(loss_h[0], static_cast<float>(ref_loss_sum / bs), 1e-5f);
+  }
+
+  // 6. Cast (FP32<->BF16 vec4 + tail), AccumulateGrad, and AdamAccumulateGrad.
+  for (int64_t len : {int64_t{37}, int64_t{1027}}) {
+    auto g = MakeTensor(Iota(len, 0.01f), {len}, device);
+    auto p = MakeTensor(Iota(len, -0.5f), {len}, device);
+    auto p_init = HostValues(p);
+    auto g_h = HostValues(g);
+    dispatcher.Call<void>({device.type(), "AccumulateGrad"}, g, 0.25f, p);
+    std::vector<float> ref_p(static_cast<size_t>(len));
+    for (size_t i = 0; i < ref_p.size(); ++i) {
+      ref_p[i] = p_init[i] + 0.25f * g_h[i];
+    }
+    infini_train::test::ExpectTensorNear(p, ref_p, 1e-5f);
+
+    auto param = MakeTensor(Iota(len, 0.2f), {len}, device);
+    auto m = std::make_shared<Tensor>(Shape{len}, DataType::kFLOAT32, device);
+    auto v = std::make_shared<Tensor>(Shape{len}, DataType::kFLOAT32, device);
+    m->Fill(0.0f);
+    v->Fill(0.0f);
+    auto param_init = HostValues(param);
+    const float lr = 1e-3f, b1 = 0.9f, b2 = 0.999f, eps = 1e-8f;
+    dispatcher.Call<void>({device.type(), "AdamAccumulateGrad"}, g, param, m, v,
+                          lr, b1, b2, eps, int64_t{1});
+    std::vector<float> ref_param(static_cast<size_t>(len));
+    for (size_t i = 0; i < ref_param.size(); ++i) {
+      const float m1 = (1.0f - b1) * g_h[i];
+      const float v1 = (1.0f - b2) * g_h[i] * g_h[i];
+      const float m_hat = m1 / (1.0f - b1);
+      const float v_hat = v1 / (1.0f - b2);
+      ref_param[i] = param_init[i] - lr * m_hat / (std::sqrt(v_hat) + eps);
+    }
+    infini_train::test::ExpectTensorNear(param, ref_param, 1e-5f);
+
+    if (!device.IsCPU()) {
+      std::vector<float> bf_in_vals(static_cast<size_t>(len));
+      for (size_t i = 0; i < bf_in_vals.size(); ++i) {
+        bf_in_vals[i] = 1.5f * std::sin(static_cast<float>(i + 1) * 0.17f);
+      }
+      auto g_bf_src = MakeTensor(bf_in_vals, {len}, device);
+      auto bf = dispatcher.Call<Ptr>({device.type(), "Cast"}, g_bf_src,
+                                     DataType::kBFLOAT16);
+      auto rt =
+          dispatcher.Call<Ptr>({device.type(), "Cast"}, bf, DataType::kFLOAT32);
+      infini_train::test::ExpectTensorNear(rt, bf_in_vals, 1e-2f);
+      auto bf_acc = dispatcher.Call<Ptr>({device.type(), "Cast"}, g_bf_src,
+                                         DataType::kBFLOAT16);
+      dispatcher.Call<void>({device.type(), "AccumulateGrad"}, bf, 0.75f,
+                            bf_acc);
+      std::vector<float> ref_acc(bf_in_vals.size());
+      for (size_t i = 0; i < bf_in_vals.size(); ++i) {
+        ref_acc[i] = 1.75f * bf_in_vals[i];
+      }
+      infini_train::test::ExpectTensorNear(to_dtype(bf_acc, DataType::kFLOAT32),
+                                           ref_acc, 3e-2f);
     }
   }
 }

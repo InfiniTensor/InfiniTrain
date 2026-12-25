@@ -18,6 +18,8 @@ namespace infini_train::kernels::cuda {
 namespace {
 constexpr int kMaxFastSliceDims = 8;
 
+// Passed by value in kernel arguments (constant memory) for <= 8D slices to
+// avoid per-call cudaMallocAsync/H2D/cudaStreamSynchronize round-trips.
 struct SliceMeta {
   int64_t new_dims[kMaxFastSliceDims]{};
   int64_t starts[kMaxFastSliceDims]{};
@@ -27,17 +29,32 @@ struct SliceMeta {
   int num_dims = 0;
 };
 
+int ChooseSliceThreadsPerRow(int64_t work, int min_threads) {
+  int tpr = min_threads;
+  while (tpr < 256 && static_cast<int64_t>(tpr) < work) {
+    tpr <<= 1;
+  }
+  return tpr;
+}
+
 template <typename T, bool kIsBackward>
 __global__ void SliceInnerSpanKernel(const T *__restrict__ src,
                                      T *__restrict__ dst, SliceMeta meta,
-                                     int64_t outer_rows, int64_t inner) {
+                                     int64_t outer_rows, int64_t inner,
+                                     int threads_per_row) {
   const int outer_dims = meta.num_dims - 1;
   const int64_t inner_start = meta.starts[outer_dims];
   const bool vec_len_ok = (inner * static_cast<int64_t>(sizeof(T))) % 16 == 0;
   const int64_t inner_vec =
       vec_len_ok ? (inner * static_cast<int64_t>(sizeof(T))) / 16 : 0;
+  const int rows_per_block = blockDim.x / threads_per_row;
+  const int row_in_block = threadIdx.x / threads_per_row;
+  const int lane = threadIdx.x & (threads_per_row - 1);
+  const int64_t row_stride = static_cast<int64_t>(gridDim.x) * rows_per_block;
 
-  for (int64_t row = blockIdx.x; row < outer_rows; row += gridDim.x) {
+  for (int64_t row =
+           static_cast<int64_t>(blockIdx.x) * rows_per_block + row_in_block;
+       row < outer_rows; row += row_stride) {
     int64_t rem = row;
     int64_t in_base = inner_start;
     for (int d = outer_dims - 1; d >= 0; --d) {
@@ -49,20 +66,18 @@ __global__ void SliceInnerSpanKernel(const T *__restrict__ src,
     const T *s_ptr = kIsBackward ? (src + out_base) : (src + in_base);
     T *d_ptr = kIsBackward ? (dst + in_base) : (dst + out_base);
 
-    const bool aligned =
-        vec_len_ok &&
-        ((reinterpret_cast<uintptr_t>(s_ptr) |
-          reinterpret_cast<uintptr_t>(d_ptr)) %
-             16 ==
-         0);
+    const bool aligned = vec_len_ok && ((reinterpret_cast<uintptr_t>(s_ptr) |
+                                         reinterpret_cast<uintptr_t>(d_ptr)) %
+                                            16 ==
+                                        0);
     if (aligned) {
       const uint4 *s_v = reinterpret_cast<const uint4 *>(s_ptr);
       uint4 *d_v = reinterpret_cast<uint4 *>(d_ptr);
-      for (int64_t k = threadIdx.x; k < inner_vec; k += blockDim.x) {
+      for (int64_t k = lane; k < inner_vec; k += threads_per_row) {
         d_v[k] = s_v[k];
       }
     } else {
-      for (int64_t k = threadIdx.x; k < inner; k += blockDim.x) {
+      for (int64_t k = lane; k < inner; k += threads_per_row) {
         d_ptr[k] = s_ptr[k];
       }
     }
@@ -73,8 +88,8 @@ template <typename T, bool kIsBackward>
 __global__ void SliceFastKernel(const T *__restrict__ src, T *__restrict__ dst,
                                 SliceMeta meta, int64_t total_elements) {
   const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
-  for (int64_t out_idx = static_cast<int64_t>(blockIdx.x) * blockDim.x +
-                         threadIdx.x;
+  for (int64_t out_idx =
+           static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
        out_idx < total_elements; out_idx += stride) {
     int64_t in_index = 0;
     for (int i = 0; i < meta.num_dims; ++i) {
@@ -95,8 +110,8 @@ __global__ void SliceForwardDynamicKernel(
     const int64_t *steps, const int64_t *in_strides, const int64_t *out_strides,
     int num_dims, int64_t total_elements) {
   const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
-  for (int64_t out_idx = static_cast<int64_t>(blockIdx.x) * blockDim.x +
-                         threadIdx.x;
+  for (int64_t out_idx =
+           static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
        out_idx < total_elements; out_idx += stride) {
     int64_t in_index = 0;
     for (int i = 0; i < num_dims; ++i) {
@@ -113,8 +128,8 @@ __global__ void SliceBackwardDynamicKernel(
     const int64_t *starts, const int64_t *steps, const int64_t *in_strides,
     const int64_t *out_strides, int num_dims, int64_t total_elements) {
   const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
-  for (int64_t out_idx = static_cast<int64_t>(blockIdx.x) * blockDim.x +
-                         threadIdx.x;
+  for (int64_t out_idx =
+           static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
        out_idx < total_elements; out_idx += stride) {
     int64_t in_index = 0;
     for (int i = 0; i < num_dims; ++i) {
@@ -177,20 +192,26 @@ std::shared_ptr<Tensor> SliceForward(const std::shared_ptr<Tensor> &input,
       meta.in_strides[i] = src_strides[i];
       meta.out_strides[i] = dst_strides[i];
     }
-    const bool inner_span =
-        num_dims >= 1 && steps[num_dims - 1] == 1 && new_dims[num_dims - 1] >= 8;
+    const bool inner_span = num_dims >= 1 && steps[num_dims - 1] == 1 &&
+                            new_dims[num_dims - 1] >= 8;
     if (inner_span) {
       const int64_t inner = new_dims[num_dims - 1];
       const int64_t outer_rows = total_elements / inner;
-      const int blocks =
-          static_cast<int>(std::min<int64_t>(outer_rows, 65535));
       core::cuda::DispatchCudaFunc<INFINI_ALL_NUMERIC_TYPES>(
           dtype,
           [=]<typename T>() {
+            const int64_t inner_bytes = inner * static_cast<int64_t>(sizeof(T));
+            const bool vec_len_ok =
+                (inner_bytes >= 16) && (inner_bytes % 16 == 0);
+            const int64_t work = vec_len_ok ? (inner_bytes / 16) : inner;
+            const int tpr = ChooseSliceThreadsPerRow(work, vec_len_ok ? 8 : 1);
+            const int rows_per_block = kThreads / tpr;
+            const int blocks = static_cast<int>(std::min<int64_t>(
+                (outer_rows + rows_per_block - 1) / rows_per_block, 65535));
             SliceInnerSpanKernel<T, false><<<blocks, kThreads, 0, stream>>>(
                 static_cast<const T *>(input->DataPtr()),
                 static_cast<T *>(new_tensor->DataPtr()), meta, outer_rows,
-                inner);
+                inner, tpr);
           },
           "CUDA SliceForward(inner_span)");
     } else {
@@ -209,8 +230,8 @@ std::shared_ptr<Tensor> SliceForward(const std::shared_ptr<Tensor> &input,
   }
 
   int64_t *new_dims_dev = nullptr;
-  CUDA_CHECK(cudaMallocAsync(&new_dims_dev, 5 * num_dims * sizeof(int64_t),
-                             stream));
+  CUDA_CHECK(
+      cudaMallocAsync(&new_dims_dev, 5 * num_dims * sizeof(int64_t), stream));
   int64_t *starts_dev = new_dims_dev + num_dims;
   int64_t *steps_dev = starts_dev + num_dims;
   int64_t *input_strides_dev = steps_dev + num_dims;
@@ -303,20 +324,26 @@ std::shared_ptr<Tensor> SliceBackward(
       meta.in_strides[i] = src_strides[i];
       meta.out_strides[i] = dst_strides[i];
     }
-    const bool inner_span =
-        num_dims >= 1 && steps[num_dims - 1] == 1 && new_dims[num_dims - 1] >= 8;
+    const bool inner_span = num_dims >= 1 && steps[num_dims - 1] == 1 &&
+                            new_dims[num_dims - 1] >= 8;
     if (inner_span) {
       const int64_t inner = new_dims[num_dims - 1];
       const int64_t outer_rows = total_elements / inner;
-      const int blocks =
-          static_cast<int>(std::min<int64_t>(outer_rows, 65535));
       core::cuda::DispatchCudaFunc<INFINI_ALL_NUMERIC_TYPES>(
           grad_output_dtype,
           [=]<typename T>() {
+            const int64_t inner_bytes = inner * static_cast<int64_t>(sizeof(T));
+            const bool vec_len_ok =
+                (inner_bytes >= 16) && (inner_bytes % 16 == 0);
+            const int64_t work = vec_len_ok ? (inner_bytes / 16) : inner;
+            const int tpr = ChooseSliceThreadsPerRow(work, vec_len_ok ? 8 : 1);
+            const int rows_per_block = kThreads / tpr;
+            const int blocks = static_cast<int>(std::min<int64_t>(
+                (outer_rows + rows_per_block - 1) / rows_per_block, 65535));
             SliceInnerSpanKernel<T, true><<<blocks, kThreads, 0, stream>>>(
                 static_cast<const T *>(grad_output->DataPtr()),
                 static_cast<T *>(grad_input->DataPtr()), meta, outer_rows,
-                inner);
+                inner, tpr);
           },
           "CUDA SliceBackward(inner_span)");
     } else {
@@ -335,8 +362,8 @@ std::shared_ptr<Tensor> SliceBackward(
   }
 
   int64_t *new_dims_dev = nullptr;
-  CUDA_CHECK(cudaMallocAsync(&new_dims_dev, 5 * num_dims * sizeof(int64_t),
-                             stream));
+  CUDA_CHECK(
+      cudaMallocAsync(&new_dims_dev, 5 * num_dims * sizeof(int64_t), stream));
   int64_t *starts_dev = new_dims_dev + num_dims;
   int64_t *steps_dev = starts_dev + num_dims;
   int64_t *input_strides_dev = steps_dev + num_dims;

@@ -31,17 +31,35 @@ struct TransposeMeta {
   int dim1 = 0;
 };
 
+// Packed transpose kernel for non-unit inner spans (e.g. [B, T, H, D] ->
+// [B, H, T, D]): assigns a power-of-2 thread group per inner row so short rows
+// (head_dim 64 = 8..16 uint4s) share each 256-thread block with zero idle
+// warps.
+int ChooseThreadsPerRow(int64_t work, int min_threads) {
+  int tpr = min_threads;
+  while (tpr < 256 && static_cast<int64_t>(tpr) < work) {
+    tpr <<= 1;
+  }
+  return tpr;
+}
+
 template <typename T>
 __global__ void TransposeInnerBlockKernel(const T *__restrict__ input,
                                           T *__restrict__ output, int64_t outer,
                                           int64_t d0, int64_t mid, int64_t d1,
-                                          int64_t inner, bool use_vec4) {
+                                          int64_t inner, bool use_vec4,
+                                          int threads_per_row) {
   const int64_t total_rows = outer * d1 * mid * d0;
   const int64_t inner_vec =
       use_vec4 ? (inner * static_cast<int64_t>(sizeof(T))) / 16 : 0;
+  const int rows_per_block = blockDim.x / threads_per_row;
+  const int row_in_block = threadIdx.x / threads_per_row;
+  const int lane = threadIdx.x & (threads_per_row - 1);
+  const int64_t row_stride = static_cast<int64_t>(gridDim.x) * rows_per_block;
 
-  for (int64_t dst_row = blockIdx.x; dst_row < total_rows;
-       dst_row += gridDim.x) {
+  for (int64_t dst_row =
+           static_cast<int64_t>(blockIdx.x) * rows_per_block + row_in_block;
+       dst_row < total_rows; dst_row += row_stride) {
     int64_t rem = dst_row;
     const int64_t i0 = rem % d0;
     rem /= d0;
@@ -57,17 +75,19 @@ __global__ void TransposeInnerBlockKernel(const T *__restrict__ input,
     if (use_vec4) {
       const uint4 *src_v = reinterpret_cast<const uint4 *>(src_ptr);
       uint4 *dst_v = reinterpret_cast<uint4 *>(dst_ptr);
-      for (int64_t k = threadIdx.x; k < inner_vec; k += blockDim.x) {
+      for (int64_t k = lane; k < inner_vec; k += threads_per_row) {
         dst_v[k] = src_v[k];
       }
     } else {
-      for (int64_t k = threadIdx.x; k < inner; k += blockDim.x) {
+      for (int64_t k = lane; k < inner; k += threads_per_row) {
         dst_ptr[k] = src_ptr[k];
       }
     }
   }
 }
 
+// Shared-memory 32x33 bank-conflict-free 2D tiled transpose for adjacent outer
+// dimensions with unit inner stride (mid == 1, inner == 1).
 template <typename T>
 __global__ void Transpose2DTiledKernel(const T *__restrict__ input,
                                        T *__restrict__ output, int64_t batches,
@@ -114,8 +134,8 @@ __global__ void TransposeGenericKernel(const T *__restrict__ input,
                                        TransposeMeta meta,
                                        int64_t num_elements) {
   const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
-  for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x +
-                     threadIdx.x;
+  for (int64_t idx =
+           static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
        idx < num_elements; idx += stride) {
     int64_t remaining = idx;
     int64_t coords[kMaxTransposeDims];
@@ -142,8 +162,7 @@ __global__ void MaskTailVecKernel(const T *__restrict__ input,
                                   int64_t batch_size, int64_t vec_cols) {
   constexpr int kElemsPerVec = static_cast<int>(sizeof(uint4) / sizeof(T));
 
-  const int64_t x =
-      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t x = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (x >= vec_cols) {
     return;
   }
@@ -175,8 +194,7 @@ __global__ void MaskTailScalarKernel(const T *__restrict__ input,
                                      const T *__restrict__ mask,
                                      T *__restrict__ output, T value,
                                      int64_t batch_size, int64_t mask_size) {
-  const int64_t x =
-      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t x = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (x >= mask_size) {
     return;
   }
@@ -189,22 +207,26 @@ __global__ void MaskTailScalarKernel(const T *__restrict__ input,
 }
 
 template <typename T>
-__global__ void RepeatInterleaveInnerVecKernel(const T *__restrict__ input,
-                                               T *__restrict__ output,
-                                               int64_t outer, int64_t dim_size,
-                                               int64_t repeat,
-                                               int64_t inner_vec) {
+__global__ void RepeatInterleaveInnerVecKernel(
+    const T *__restrict__ input, T *__restrict__ output, int64_t outer,
+    int64_t dim_size, int64_t repeat, int64_t inner_vec, int threads_per_row) {
   const int64_t total_out_rows = outer * dim_size * repeat;
   const uint4 *src_v = reinterpret_cast<const uint4 *>(input);
   uint4 *dst_v = reinterpret_cast<uint4 *>(output);
-  for (int64_t out_row = blockIdx.x; out_row < total_out_rows;
-       out_row += gridDim.x) {
+  const int rows_per_block = blockDim.x / threads_per_row;
+  const int row_in_block = threadIdx.x / threads_per_row;
+  const int lane = threadIdx.x & (threads_per_row - 1);
+  const int64_t row_stride = static_cast<int64_t>(gridDim.x) * rows_per_block;
+
+  for (int64_t out_row =
+           static_cast<int64_t>(blockIdx.x) * rows_per_block + row_in_block;
+       out_row < total_out_rows; out_row += row_stride) {
     const int64_t o = out_row / (dim_size * repeat);
     const int64_t di = (out_row / repeat) % dim_size;
     const int64_t in_row = o * dim_size + di;
     const uint4 *src_row = src_v + in_row * inner_vec;
     uint4 *dst_row = dst_v + out_row * inner_vec;
-    for (int64_t k = threadIdx.x; k < inner_vec; k += blockDim.x) {
+    for (int64_t k = lane; k < inner_vec; k += threads_per_row) {
       dst_row[k] = src_row[k];
     }
   }
@@ -212,7 +234,8 @@ __global__ void RepeatInterleaveInnerVecKernel(const T *__restrict__ input,
 
 template <typename ElemT>
 __global__ void StridedCopyInnerRunKernel(layout::StridedCopyParams p,
-                                          int64_t outer_rows, int64_t inner) {
+                                          int64_t outer_rows, int64_t inner,
+                                          int threads_per_row) {
   auto *dst = static_cast<ElemT *>(p.dst);
   const auto *src = static_cast<const ElemT *>(p.src);
   const int outer_dims = p.ndim - 1;
@@ -220,8 +243,14 @@ __global__ void StridedCopyInnerRunKernel(layout::StridedCopyParams p,
       (inner * static_cast<int64_t>(sizeof(ElemT))) % 16 == 0;
   const int64_t inner_vec =
       vec_len_ok ? (inner * static_cast<int64_t>(sizeof(ElemT))) / 16 : 0;
+  const int rows_per_block = blockDim.x / threads_per_row;
+  const int row_in_block = threadIdx.x / threads_per_row;
+  const int lane = threadIdx.x & (threads_per_row - 1);
+  const int64_t row_stride = static_cast<int64_t>(gridDim.x) * rows_per_block;
 
-  for (int64_t row = blockIdx.x; row < outer_rows; row += gridDim.x) {
+  for (int64_t row =
+           static_cast<int64_t>(blockIdx.x) * rows_per_block + row_in_block;
+       row < outer_rows; row += row_stride) {
     int64_t rem = row;
     int64_t doff = 0;
     int64_t soff = 0;
@@ -233,20 +262,18 @@ __global__ void StridedCopyInnerRunKernel(layout::StridedCopyParams p,
     }
     ElemT *dst_row = dst + doff;
     const ElemT *src_row = src + soff;
-    const bool aligned =
-        vec_len_ok &&
-        ((reinterpret_cast<uintptr_t>(dst_row) |
-          reinterpret_cast<uintptr_t>(src_row)) %
-             16 ==
-         0);
+    const bool aligned = vec_len_ok && ((reinterpret_cast<uintptr_t>(dst_row) |
+                                         reinterpret_cast<uintptr_t>(src_row)) %
+                                            16 ==
+                                        0);
     if (aligned) {
       uint4 *dst_v = reinterpret_cast<uint4 *>(dst_row);
       const uint4 *src_v = reinterpret_cast<const uint4 *>(src_row);
-      for (int64_t k = threadIdx.x; k < inner_vec; k += blockDim.x) {
+      for (int64_t k = lane; k < inner_vec; k += threads_per_row) {
         dst_v[k] = src_v[k];
       }
     } else {
-      for (int64_t k = threadIdx.x; k < inner; k += blockDim.x) {
+      for (int64_t k = lane; k < inner; k += threads_per_row) {
         dst_row[k] = src_row[k];
       }
     }
@@ -258,8 +285,8 @@ __global__ void StridedCopyGenericKernel(layout::StridedCopyParams p) {
   auto *dst = static_cast<ElemT *>(p.dst);
   const auto *src = static_cast<const ElemT *>(p.src);
   const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
-  for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x +
-                     threadIdx.x;
+  for (int64_t idx =
+           static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
        idx < p.num_elements; idx += stride) {
     int64_t rem = idx;
     int64_t doff = 0;
@@ -280,16 +307,23 @@ void LaunchStridedCopyTyped(const layout::StridedCopyParams &p,
   if (p.num_elements == 0) {
     return;
   }
-  const bool inner_contiguous =
-      p.ndim >= 1 && p.dst_strides[p.ndim - 1] == 1 &&
-      p.src_strides[p.ndim - 1] == 1 && p.sizes[p.ndim - 1] >= 16;
+  const bool inner_contiguous = p.ndim >= 1 && p.dst_strides[p.ndim - 1] == 1 &&
+                                p.src_strides[p.ndim - 1] == 1 &&
+                                p.sizes[p.ndim - 1] >= 16;
   if (inner_contiguous) {
     const int64_t inner = p.sizes[p.ndim - 1];
     const int64_t outer_rows = p.num_elements / inner;
     constexpr int kThreads = 256;
-    const int blocks = static_cast<int>(std::min<int64_t>(outer_rows, 65535));
+    const bool vec_len_ok =
+        (inner * static_cast<int64_t>(sizeof(ElemT))) % 16 == 0;
+    const int64_t work =
+        vec_len_ok ? (inner * static_cast<int64_t>(sizeof(ElemT))) / 16 : inner;
+    const int tpr = ChooseThreadsPerRow(work, vec_len_ok ? 8 : 1);
+    const int rows_per_block = kThreads / tpr;
+    const int blocks = static_cast<int>(std::min<int64_t>(
+        (outer_rows + rows_per_block - 1) / rows_per_block, 65535));
     StridedCopyInnerRunKernel<ElemT>
-        <<<blocks, kThreads, 0, stream>>>(p, outer_rows, inner);
+        <<<blocks, kThreads, 0, stream>>>(p, outer_rows, inner, tpr);
   } else {
     constexpr int kThreads = 256;
     const int blocks = static_cast<int>(
@@ -307,8 +341,8 @@ __global__ void BatchedTRoPEForwardKernel(const T *__restrict__ input,
                                           bool interleaved) {
   const int64_t half_d = head_dim / 2;
   const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
-  for (int64_t pair_idx = static_cast<int64_t>(blockIdx.x) * blockDim.x +
-                          threadIdx.x;
+  for (int64_t pair_idx =
+           static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
        pair_idx < total_pairs; pair_idx += stride) {
     const int64_t j = pair_idx % half_d;
     const int64_t row_global = pair_idx / half_d;
@@ -321,8 +355,12 @@ __global__ void BatchedTRoPEForwardKernel(const T *__restrict__ input,
     const float s = freqs_cis[f_base + 1];
     const float xi = common::cuda::Cast<float>(input[base + i]);
     const float xl = common::cuda::Cast<float>(input[base + l]);
-    output[base + i] = common::cuda::Cast<T>(c * xi - s * xl);
-    output[base + l] = common::cuda::Cast<T>(s * xi + c * xl);
+    // Explicit non-FMA FP32 arithmetic matches upstream's separate Mul +
+    // Sub/Add rotary kernels bit-for-bit without nvcc --fmad contraction drift.
+    output[base + i] =
+        common::cuda::Cast<T>(__fsub_rn(__fmul_rn(c, xi), __fmul_rn(s, xl)));
+    output[base + l] =
+        common::cuda::Cast<T>(__fadd_rn(__fmul_rn(s, xi), __fmul_rn(c, xl)));
   }
 }
 
@@ -335,8 +373,8 @@ __global__ void BatchedTRoPEBackwardKernel(const T *__restrict__ grad_output,
                                            bool interleaved) {
   const int64_t half_d = head_dim / 2;
   const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
-  for (int64_t pair_idx = static_cast<int64_t>(blockIdx.x) * blockDim.x +
-                          threadIdx.x;
+  for (int64_t pair_idx =
+           static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
        pair_idx < total_pairs; pair_idx += stride) {
     const int64_t j = pair_idx % half_d;
     const int64_t row_global = pair_idx / half_d;
@@ -349,8 +387,8 @@ __global__ void BatchedTRoPEBackwardKernel(const T *__restrict__ grad_output,
     const float s = freqs_cis[f_base + 1];
     const float gi = common::cuda::Cast<float>(grad_output[base + i]);
     const float gl = common::cuda::Cast<float>(grad_output[base + l]);
-    grad_input[base + i] = c * gi + s * gl;
-    grad_input[base + l] = -s * gi + c * gl;
+    grad_input[base + i] = __fadd_rn(__fmul_rn(c, gi), __fmul_rn(s, gl));
+    grad_input[base + l] = __fadd_rn(__fmul_rn(-s, gi), __fmul_rn(c, gl));
   }
 }
 
@@ -570,8 +608,8 @@ std::shared_ptr<Tensor> TransposeForward(const std::shared_ptr<Tensor> &input,
   CHECK_LE(ndim, kMaxTransposeDims);
   if (ndim == 0) {
     CHECK(dim0 == 0 && dim1 == 0);
-    auto output = std::make_shared<Tensor>(in_dims, input->Dtype(),
-                                           input->GetDevice());
+    auto output =
+        std::make_shared<Tensor>(in_dims, input->Dtype(), input->GetDevice());
     auto device = input->GetDevice();
     const auto &stream =
         dynamic_cast<infini_train::core::cuda::CudaStream *>(
@@ -631,21 +669,23 @@ std::shared_ptr<Tensor> TransposeForward(const std::shared_ptr<Tensor> &input,
   if (inner > 1) {
     const int64_t total_rows = outer * d1 * mid * d0;
     constexpr int kThreads = 256;
-    const int num_blocks =
-        static_cast<int>(std::min<int64_t>(total_rows, 65535));
-    const uintptr_t ptr_bits =
-        reinterpret_cast<uintptr_t>(input->DataPtr()) |
-        reinterpret_cast<uintptr_t>(output->DataPtr());
+    const uintptr_t ptr_bits = reinterpret_cast<uintptr_t>(input->DataPtr()) |
+                               reinterpret_cast<uintptr_t>(output->DataPtr());
     core::cuda::DispatchCudaFunc<INFINI_ALL_NUMERIC_TYPES>(
         dtype,
         [=]<typename T>() {
-          const bool use_vec4 =
-              (ptr_bits % 16 == 0) &&
-              ((inner * static_cast<int64_t>(sizeof(T))) % 16 == 0);
+          const int64_t inner_bytes = inner * static_cast<int64_t>(sizeof(T));
+          const bool use_vec4 = (ptr_bits % 16 == 0) && (inner_bytes >= 16) &&
+                                (inner_bytes % 16 == 0);
+          const int64_t work = use_vec4 ? (inner_bytes / 16) : inner;
+          const int tpr = ChooseThreadsPerRow(work, use_vec4 ? 8 : 1);
+          const int rows_per_block = kThreads / tpr;
+          const int num_blocks = static_cast<int>(std::min<int64_t>(
+              (total_rows + rows_per_block - 1) / rows_per_block, 65535));
           TransposeInnerBlockKernel<T><<<num_blocks, kThreads, 0, stream>>>(
               static_cast<const T *>(input->DataPtr()),
               static_cast<T *>(output->DataPtr()), outer, d0, mid, d1, inner,
-              use_vec4);
+              use_vec4, tpr);
         },
         "CUDA TransposeForward(inner_block)");
     return output;
@@ -928,8 +968,8 @@ std::shared_ptr<Tensor> MaskForward(const std::shared_ptr<Tensor> &input,
           MaskLeadsForwardKernel<T><<<num_blocks, kThreads, 0, cuda_stream>>>(
               static_cast<const T *>(input->DataPtr()),
               static_cast<const T *>(mask_casted->DataPtr()),
-              static_cast<T *>(output->DataPtr()),
-              common::cuda::Cast<T>(value), rows, inner);
+              static_cast<T *>(output->DataPtr()), common::cuda::Cast<T>(value),
+              rows, inner);
         },
         "CUDA MaskForward(rows)");
   } else {  // kTail
@@ -1077,8 +1117,8 @@ __global__ void RepeatInterleaveForwardKernel(const T *input, T *output,
                                               int64_t inner, int64_t repeat) {
   const int64_t total = outer * dim_size * repeat * inner;
   const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
-  for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x +
-                     threadIdx.x;
+  for (int64_t idx =
+           static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
        idx < total; idx += stride) {
     const int64_t i = idx / inner;
     const int64_t j = idx % inner;
@@ -1120,9 +1160,8 @@ std::shared_ptr<Tensor> RepeatInterleaveForward(
           ->cuda_stream();
 
   constexpr int kThreads = 256;
-  const uintptr_t ptr_bits =
-      reinterpret_cast<uintptr_t>(input->DataPtr()) |
-      reinterpret_cast<uintptr_t>(output->DataPtr());
+  const uintptr_t ptr_bits = reinterpret_cast<uintptr_t>(input->DataPtr()) |
+                             reinterpret_cast<uintptr_t>(output->DataPtr());
 
   core::cuda::DispatchCudaFunc<INFINI_ALL_NUMERIC_TYPES>(
       input->Dtype(),
@@ -1131,17 +1170,19 @@ std::shared_ptr<Tensor> RepeatInterleaveForward(
         if ((ptr_bits % 16 == 0) && (inner_bytes >= 16) &&
             (inner_bytes % 16 == 0)) {
           const int64_t total_out_rows = outer * dim_size * repeat;
-          const int num_blocks =
-              static_cast<int>(std::min<int64_t>(total_out_rows, 65535));
+          const int64_t inner_vec = inner_bytes / 16;
+          const int tpr = ChooseThreadsPerRow(inner_vec, 8);
+          const int rows_per_block = kThreads / tpr;
+          const int num_blocks = static_cast<int>(std::min<int64_t>(
+              (total_out_rows + rows_per_block - 1) / rows_per_block, 65535));
           RepeatInterleaveInnerVecKernel<T>
               <<<num_blocks, kThreads, 0, cuda_stream>>>(
                   static_cast<const T *>(input->DataPtr()),
                   static_cast<T *>(output->DataPtr()), outer, dim_size, repeat,
-                  inner_bytes / 16);
+                  inner_vec, tpr);
         } else {
-          const int num_blocks = static_cast<int>(
-              std::min<int64_t>((total_elements + kThreads - 1) / kThreads,
-                                65535));
+          const int num_blocks = static_cast<int>(std::min<int64_t>(
+              (total_elements + kThreads - 1) / kThreads, 65535));
           RepeatInterleaveForwardKernel<T>
               <<<num_blocks, kThreads, 0, cuda_stream>>>(
                   static_cast<const T *>(input->DataPtr()),
@@ -1161,8 +1202,8 @@ __global__ void RepeatInterleaveBackwardKernel(const T *grad_output,
                                                int64_t repeat) {
   const int64_t total = outer * dim_size * inner;
   const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
-  for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x +
-                     threadIdx.x;
+  for (int64_t idx =
+           static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
        idx < total; idx += stride) {
     const int64_t i = idx / inner;
     const int64_t j = idx % inner;

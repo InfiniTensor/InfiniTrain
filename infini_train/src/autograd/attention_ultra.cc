@@ -10,7 +10,6 @@
 #include <mutex>
 #include <string_view>
 #include <tuple>
-#include <unordered_map>
 
 #include "glog/logging.h"
 
@@ -335,8 +334,13 @@ Tensors SplitQKVLinear::Backward(const Tensors &grad_outputs) {
   const auto db = has_bias_ && need[2] ? allocate({total}) : nullptr;
   const auto x = dw ? Dense(saved[0]) : nullptr;
   const auto weight = dx ? Dense(saved[1]) : nullptr;
-  const auto ones =
-      db ? GetOrBuildOnesVector(n, db->Dtype(), device_) : nullptr;
+  const bool use_cuda_bias_reduce =
+      db != nullptr && device_.type() == Device::DeviceType::kCUDA &&
+      (compute_dtype_ == DataType::kFLOAT32 ||
+       compute_dtype_ == DataType::kBFLOAT16);
+  const auto ones = db && !use_cuda_bias_reduce
+                        ? GetOrBuildOnesVector(n, db->Dtype(), device_)
+                        : nullptr;
   bool wrote = false;
   int64_t offset = 0;
   for (int s = 0; s < 3; ++s) {
@@ -356,10 +360,23 @@ Tensors SplitQKVLinear::Backward(const Tensors &grad_outputs) {
         wrote = true;
       }
       if (db) {
-        // Preserve the upstream FP32 gradient through the row reduction.
-        const auto grad = Cast(dense, db->Dtype());
-        Gemm(GemmTranspose::kNoTranspose, GemmTranspose::kNoTranspose, f, 1, n,
-             {grad, f}, {ones, n}, {db, f, 0, offset});
+        if (use_cuda_bias_reduce) {
+          // Use the coalesced CUDA bias reduction directly rather than
+          // allocating a ones vector and launching skinny N=1 GEMMs.
+          const auto bias_in = (dense->Dtype() == DataType::kFLOAT32 ||
+                                dense->Dtype() == DataType::kBFLOAT16)
+                                   ? dense
+                                   : Cast(dense, db->Dtype());
+          auto grad_2d = bias_in->AsStridedInternal({n, f}, {f, 1},
+                                                    bias_in->StorageOffset());
+          auto part_db = linear::BackwardBias(grad_2d, f);
+          db->AsStridedInternal({f}, {1}, offset)->CopyFrom(part_db);
+        } else {
+          // Preserve the upstream FP32 gradient through the row reduction.
+          const auto grad = Cast(dense, db->Dtype());
+          Gemm(GemmTranspose::kNoTranspose, GemmTranspose::kNoTranspose, f, 1,
+               n, {grad, f}, {ones, n}, {db, f, 0, offset});
+        }
       }
     } else {
       if (dw) {
@@ -409,7 +426,8 @@ Tensors BatchedTRoPE::Forward(const Tensors &inputs) {
   const auto device = inputs[0]->GetDevice();
   const bool can_use_fused =
       freqs_cis_ != nullptr &&
-      Dispatcher::Instance().HasKernel({device.type(), "BatchedTRoPEForward"}) &&
+      Dispatcher::Instance().HasKernel(
+          {device.type(), "BatchedTRoPEForward"}) &&
       Dispatcher::Instance().HasKernel({device.type(), "BatchedTRoPEBackward"});
   if (can_use_fused) {
     used_fused_ = true;
@@ -550,9 +568,11 @@ struct GqaLayout {
          Query(q, 0), Score(p, 0), Kv(out), batches, scale, 0.f);
     if (repetitions > 1) {
       if (device.type() == Device::DeviceType::kCUDA &&
-          dtype == DataType::kFLOAT32) {
-        // cuBLAS accumulates beta=1 directly in FP32 for FP32 outputs, avoiding
+          q->Dtype() == DataType::kFLOAT32 && dtype == DataType::kFLOAT32) {
+        // Pure-FP32 cuBLAS GEMM accumulates beta=1 directly in FP32, avoiding
         // temporary allocation and per-repetition AccumulateGrad launches.
+        // BF16 inputs keep beta=0 + FP32 AccumulateGrad below to prevent
+        // mixed-precision epilogue rounding drift across GQA repetitions.
         for (int64_t r = 1; r < repetitions; ++r) {
           Gemm(GemmTranspose::kNoTranspose, GemmTranspose::kTranspose, d, t, t,
                Query(q, r), Score(p, r), Kv(out), batches, scale, 1.f);

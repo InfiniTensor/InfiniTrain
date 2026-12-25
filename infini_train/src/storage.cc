@@ -78,6 +78,10 @@ Device Storage::device() const { return buffer_->GetDevice(); }
 
 const std::shared_ptr<TensorBuffer> &Storage::buffer() const { return buffer_; }
 
+bool Storage::has_ranges() const {
+  return has_ranges_.load(std::memory_order_acquire);
+}
+
 void Storage::RegisterRange(size_t byte_lo, size_t byte_hi,
                             std::shared_ptr<VersionCounter> version,
                             std::shared_ptr<AliasState> alias) {
