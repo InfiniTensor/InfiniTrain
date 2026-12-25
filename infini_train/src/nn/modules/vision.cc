@@ -112,7 +112,7 @@ BatchNorm2d::BatchNorm2d(int64_t num_features, float eps, float momentum,
                                       DataType::kINT64, device_);
   init::Zeros(rmean);
   init::Ones(rvar);
-  static_cast<int64_t *>(nbt->DataPtr())[0] = 0;
+  nbt->Fill(int64_t{0});
 
   RegisterBuffer(kBufferRunningMeanName, rmean);
   RegisterBuffer(kBufferRunningVarName, rvar);
@@ -122,7 +122,7 @@ BatchNorm2d::BatchNorm2d(int64_t num_features, float eps, float momentum,
 std::vector<std::shared_ptr<Tensor>> BatchNorm2d::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
-  if (training_) {
+  if (training_ && buffers_[kBufferNumBatchesTrackedName]->GetDevice().IsCPU()) {
     static_cast<int64_t *>(
         buffers_[kBufferNumBatchesTrackedName]->DataPtr())[0] += 1;
   }
