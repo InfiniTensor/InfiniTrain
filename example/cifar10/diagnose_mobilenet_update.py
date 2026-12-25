@@ -9,7 +9,6 @@ import torch
 
 from torch_baseline import model_for
 
-
 KEYS = (
     "features.0.0",
     "features.1.conv.0.0",
