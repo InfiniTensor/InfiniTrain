@@ -40,6 +40,42 @@ cudaDataType_t ToCudaDataType(DataType dt) {
   }
 }
 
+// RAII guard: holds CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION for the
+// duration of one GEMM and restores CUBLAS_DEFAULT_MATH on scope exit.
+// Math mode is persistent state on the (shared, per-device) cuBLAS handle and
+// must not be left behind:
+//   - other users of the handle (SgemvCuda, future kernels) would inherit it;
+//   - the flag value also carries the "TF32 tensor ops allowed" bit, which
+//     could let legacy FP32 routines (cublasSgemm/cublasSgemv) drift onto
+//     TF32 paths and silently lose FP32 precision.
+// Mirrors PyTorch, which resets the math mode after every GEMM call.
+class CublasMathModeGuard {
+ public:
+  CublasMathModeGuard(cublasHandle_t handle, bool enable)
+      : handle_(handle), enable_(enable) {
+    if (enable_) {
+      CUBLAS_CHECK(cublasSetMathMode(
+          handle_, CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION));
+    }
+  }
+
+  ~CublasMathModeGuard() {
+    if (enable_) {
+      // CUBLAS_DEFAULT_MATH is the correct baseline as long as handle setup
+      // does not establish its own math-mode policy; if it ever does, restore
+      // that here instead.
+      CUBLAS_CHECK(cublasSetMathMode(handle_, CUBLAS_DEFAULT_MATH));
+    }
+  }
+
+  CublasMathModeGuard(const CublasMathModeGuard &) = delete;
+  CublasMathModeGuard &operator=(const CublasMathModeGuard &) = delete;
+
+ private:
+  cublasHandle_t handle_;
+  bool enable_ = false;
+};
+
 }  // namespace
 
 void Gemm(Device device, GemmParams p) {
@@ -48,6 +84,22 @@ void Gemm(Device device, GemmParams p) {
           infini_train::core::GetDeviceGuardImpl(device.type())
               ->GetBlasHandle(device))
           ->cublas_handle();
+
+  // COMPUTE_32F alone still permits reduced-precision intermediate reductions
+  // for FP16/BF16 outputs (split-K partials accumulated in a 16-bit type).
+  // Keep partial sums in FP32 as well.
+  // PyTorch comparisons should set both:
+  //   torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = False
+  //   torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
+  // The guard restores the default math mode when Gemm() returns, so the flag
+  // never leaks to other users of this shared handle.
+  // The flag only affects 16-bit routines; pure-fp32 GEMMs skip it entirely,
+  // keeping their behavior exactly as before.
+  const bool uses_16bit_types = p.input_dtype == DataType::kBFLOAT16 ||
+                                p.input_dtype == DataType::kFLOAT16 ||
+                                p.output_dtype == DataType::kBFLOAT16 ||
+                                p.output_dtype == DataType::kFLOAT16;
+  CublasMathModeGuard math_mode_guard(blas_handle, uses_16bit_types);
 
   if (p.batch_count == 1) {
     // strides are unused in the non-batched path; assert they are left at 0
