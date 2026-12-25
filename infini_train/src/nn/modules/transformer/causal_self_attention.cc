@@ -13,6 +13,7 @@
 
 #include "glog/logging.h"
 
+#include "infini_train/include/autograd/matmul.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/layout.h"
 #include "infini_train/include/nn/functional.h"
@@ -292,9 +293,12 @@ std::vector<std::shared_ptr<infini_train::Tensor>> CausalSelfAttention::Forward(
     }
     att = nn::function::Softmax(att, -1);
     if (grouped) {
-      y = att->View({B, KV_local, n_rep_, T, T})
-              ->Matmul(v)
-              ->View({B, H_local, T, D});
+      // A grouped value product can write channels in final projection
+      // order. Keep the Contiguous boundary below for unsupported layouts.
+      auto product = std::make_shared<autograd::Matmul>(
+          autograd::Matmul::OutputLayout::kTokenMajor);
+      y = product->Apply({att->View({B, KV_local, n_rep_, T, T}), v})[0]->View(
+          {B, H_local, T, D});
     } else {
       y = att->Matmul(v);
     }

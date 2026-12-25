@@ -150,11 +150,8 @@ Shape InferSizes(Shape target, size_t count) {
 std::optional<Shape> ViewStrides(const Tensor &input, const Shape &target) {
   const auto &sizes = input.Dims();
   const auto &strides = input.Strides();
-  if (target == sizes) {
-    return strides;
-  }
-  if (input.NumElements() <= 1) {
-    return DenseStrides(target);
+  if (input.NumElements() == 0 || sizes.empty()) {
+    return target == sizes ? strides : DenseStrides(target);
   }
 
   // Walk physical runs from the innermost axis. Target axes may factor
@@ -162,7 +159,9 @@ std::optional<Shape> ViewStrides(const Tensor &input, const Shape &target) {
   Shape result(target.size());
   size_t next = target.size();
   int64_t count = 1;
-  int64_t unit = 1;
+  // A trailing singleton can have a distinct pitch. Preserve it for
+  // trailing factors of size one, even when the run has no active axis.
+  int64_t unit = strides.back();
   auto consume = [&]() {
     int64_t covered = 1;
     while (next > 0 && (covered < count || target[next - 1] == 1)) {
@@ -176,13 +175,11 @@ std::optional<Shape> ViewStrides(const Tensor &input, const Shape &target) {
     if (sizes[i] == 1) {
       continue;
     }
-    if (count != 1 && strides[i] != CheckedProduct(count, unit)) {
+    if (strides[i] != CheckedProduct(count, unit)) {
       if (!consume()) {
         return std::nullopt;
       }
       count = 1;
-    }
-    if (count == 1) {
       unit = strides[i];
     }
     count = CheckedProduct(count, sizes[i]);

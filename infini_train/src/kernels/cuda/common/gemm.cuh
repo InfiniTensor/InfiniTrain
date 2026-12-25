@@ -16,7 +16,7 @@ void Gemm(Device device, GemmParams p);
 
 // Apply physical transpose, pitch and batch indexing without repacking inputs.
 void ViewGemm(Device device, GemmParams params, const Tensor &a,
-              const Tensor &b);
+              const Tensor &b, int output_heads = 1);
 
 /**
  * Parameter bundle for a single SGEMV call (fp32 only):

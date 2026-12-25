@@ -5,12 +5,14 @@
 #include <memory>
 #include <numeric>
 #include <stdexcept>
+#include <string>
 #include <tuple>
 #include <vector>
 
 #include "gtest/gtest.h"
 
 #include "infini_train/include/autograd/linear.h"
+#include "infini_train/include/autograd/matmul.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/layout.h"
 #include "infini_train/include/nn/modules/normalization.h"
@@ -92,6 +94,38 @@ TEST_P(StridedViewTest, ViewNeverSilentlyCopies) {
   auto dense = stepped->Contiguous();
   EXPECT_FALSE(dense->SharesStorage(*input));
   ExpectTensorFloatEqual(dense, {1, 3, 5, 7, 9, 11});
+}
+
+TEST_P(StridedViewTest, ViewKeepsThePitchOfTrailingSingletons) {
+  auto x = Range({6, 6}, true);
+  auto y = x->Narrow(0, 5, 1)->Slice(1, 0, 6, 2)->Transpose(0, 1);
+  ASSERT_EQ(y->Strides(), (Shape{2, 6}));
+  auto z = y->View({3, 1, 1});
+  EXPECT_EQ(z->Strides(), (Shape{2, 6, 6}));
+  EXPECT_EQ(z->StorageOffset(), 30u);
+  EXPECT_TRUE(z->SharesStorage(*x));
+  ExpectTensorFloatEqual(z, {31, 33, 35});
+  EXPECT_EQ(y->Reshape({1, 3, 1})->Strides(), (Shape{6, 2, 6}));
+  EXPECT_EQ(y->View({3})->Strides(), (Shape{2}));
+  z->Backward(Range({3, 1, 1}));
+  std::vector<float> expected(36);
+  expected[30] = 1;
+  expected[32] = 2;
+  expected[34] = 3;
+  ExpectTensorFloatEqual(x->grad(), expected);
+}
+
+TEST_P(StridedViewTest, ViewCanonicalizesUnusedPitchAndKeepsEmptyIdentity) {
+  auto x = Range({3, 6});
+  auto y = x->Slice(1, 0, 1, 4)->Narrow(0, 1, 1);
+  ASSERT_EQ(y->Strides(), (Shape{6, 4}));
+  EXPECT_EQ(y->View({1, 1})->Strides(), (Shape{4, 4}));
+  EXPECT_EQ(y->View({1, 1, 1})->Strides(), (Shape{4, 4, 4}));
+  EXPECT_TRUE(y->View({})->Strides().empty());
+  EXPECT_EQ(y->View({})->View({1})->Strides(), (Shape{1}));
+  auto empty = x->Narrow(0, 2, 0)->Transpose(0, 1);
+  EXPECT_EQ(empty->View({6, 0})->Strides(), empty->Strides());
+  EXPECT_EQ(empty->View({2, 0, 3})->Strides(), (Shape{3, 3, 1}));
 }
 
 TEST_P(StridedViewTest, SingletonAxesAndOffsetDenseSubranges) {
@@ -213,6 +247,87 @@ TEST_P(StridedViewTest, InterleavedHeadBatchesWithExpandedKey) {
   ExpectTensorFloatEqual(key->grad(), {16, 20, 48, 52});
   ExpectTensorFloatEqual(x->grad(),
                          {1, 2, 1, 2, 1, 2, 1, 2, 3, 4, 3, 4, 3, 4, 3, 4});
+}
+
+TEST_P(StridedViewTest,
+       GroupedProjectionWritesDisjointChannelsAndBackpropagates) {
+  // Use odd dimensions, a nonzero V storage offset, gaps between KV blocks
+  // and a different upstream weight at every position.
+  using Product = autograd::Matmul;
+  constexpr int kBatch = 2, kKV = 2, kGroups = 3, kTokens = 3, kWidth = 5,
+                kInner = 4, kHeads = kKV * kGroups;
+  auto a = Range({kBatch, kKV, kGroups, kTokens, kInner}, true);
+  auto original = Range({kBatch, kInner, kKV + 2, kWidth}, true);
+  auto v = original->Narrow(2, 1, kKV)->Transpose(1, 2)->Unsqueeze(2)->Expand(
+      {kBatch, kKV, kGroups, kInner, kWidth});
+  std::vector<layout::Event> events;
+  layout::Scope scope(
+      {.feedback = [&](const auto &e) { events.push_back(e); }});
+  auto out = std::make_shared<Product>(Product::OutputLayout::kTokenMajor)
+                 ->Apply({a, v})[0];
+  ASSERT_EQ(out->Dims(), (Shape{kBatch, kKV, kGroups, kTokens, kWidth}));
+  auto by_token = out->View({kBatch, kHeads, kTokens, kWidth})->Transpose(1, 2);
+  auto dense = by_token->Contiguous()->View({kBatch, kTokens, kHeads * kWidth});
+  if (IsAccelerator()) {
+    EXPECT_TRUE(by_token->IsContiguous());
+    EXPECT_TRUE(dense->SharesStorage(*out));
+    EXPECT_FALSE(out->HasInternalOverlap());
+    bool token_major = false;
+    for (const auto &e : events) {
+      EXPECT_EQ(e.bytes_copied, 0u);
+      if (e.op == "TokenMajorMatmulForward" &&
+          e.path == layout::Path::kNative) {
+        token_major = true;
+      }
+    }
+    EXPECT_TRUE(token_major);
+  } else {
+    EXPECT_TRUE(out->IsContiguous());
+  }
+  std::vector<float> y(dense->NumElements()), da(a->NumElements()),
+      dv(original->NumElements());
+  for (int b = 0; b < kBatch; ++b) {
+    for (int t = 0; t < kTokens; ++t) {
+      for (int h = 0; h < kHeads; ++h) {
+        for (int j = 0; j < kWidth; ++j) {
+          const int dst = ((b * kTokens + t) * kHeads + h) * kWidth + j;
+          for (int k = 0; k < kInner; ++k) {
+            const int left = ((b * kHeads + h) * kTokens + t) * kInner + k;
+            const int right =
+                ((b * kInner + k) * (kKV + 2) + h / kGroups + 1) * kWidth + j;
+            y[dst] += (left + 1) * (right + 1);
+            da[left] += (dst + 1) * (right + 1);
+            dv[right] += (dst + 1) * (left + 1);
+          }
+        }
+      }
+    }
+  }
+  ExpectTensorFloatEqual(dense, y);
+  dense->Backward(Range(dense->Dims()));
+  ExpectTensorFloatEqual(a->grad(), da);
+  ExpectTensorFloatEqual(original->grad(), dv);
+}
+
+TEST_P(StridedViewTest, GroupedOutputHintKeepsOrdinaryMatmulDense) {
+  using Product = autograd::Matmul;
+  auto a = Range({1, 1, 2, 2, 2});
+  auto v = Range({1, 1, 1, 2, 2})->Expand({1, 1, 2, 2, 2});
+  auto ordinary = a->Matmul(v);
+  EXPECT_TRUE(ordinary->IsContiguous());
+  const std::vector<float> expected{7, 10, 15, 22, 23, 34, 31, 46};
+  ExpectTensorFloatEqual(ordinary, expected);
+  for (bool force_dense : {false, true}) {
+    layout::Scope scope({.force_dense = force_dense});
+    auto hinted = std::make_shared<Product>(Product::OutputLayout::kTokenMajor)
+                      ->Apply({a, v})[0];
+    EXPECT_EQ(hinted->IsContiguous(), force_dense || !IsAccelerator());
+    ExpectTensorFloatEqual(hinted, expected);
+  }
+  auto packed = std::make_shared<Product>(Product::OutputLayout::kTokenMajor)
+                    ->Apply({a, v->Contiguous()})[0];
+  EXPECT_TRUE(packed->IsContiguous());
+  ExpectTensorFloatEqual(packed, expected);
 }
 
 TEST_P(StridedViewTest, FeedbackReferenceStrictAndNestedScopes) {

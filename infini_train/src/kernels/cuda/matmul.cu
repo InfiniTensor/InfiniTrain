@@ -1,4 +1,5 @@
 #include <functional>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <vector>
@@ -7,14 +8,17 @@
 
 #include "infini_train/include/common/cuda/common_cuda.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/layout.h"
 #include "infini_train/include/tensor.h"
 
 #include "infini_train/src/kernels/cuda/common/gemm.cuh"
 
 namespace infini_train::kernels::cuda {
 
-std::shared_ptr<Tensor> MatmulForward(const std::shared_ptr<Tensor> &input,
-                                      const std::shared_ptr<Tensor> &other) {
+namespace {
+std::shared_ptr<Tensor> MatmulForwardImpl(const std::shared_ptr<Tensor> &input,
+                                          const std::shared_ptr<Tensor> &other,
+                                          bool token_major) {
   /*
    output[*, m, n] = input[*, m, k] * other[*, k, n]
    */
@@ -43,6 +47,19 @@ std::shared_ptr<Tensor> MatmulForward(const std::shared_ptr<Tensor> &input,
       std::make_shared<Tensor>(output_dims, dtype, input->GetDevice());
 
   auto device = input->GetDevice();
+
+  // Only use the existing pointer-batched path. A dense or evenly pitched
+  // product should not acquire a new address table solely to change layout.
+  int heads = 1;
+  if (token_major && output_dims.size() == 5 && m > 1 && n > 0 && k > 0 &&
+      bs > 1 && bs <= std::numeric_limits<int>::max() && other_dims[2] > 1 &&
+      other->Strides()[2] == 0) {
+    const int64_t count =
+        layout::CheckedProduct(output_dims[1], output_dims[2]);
+    if (count <= std::numeric_limits<int>::max() / n) {
+      heads = static_cast<int>(count);
+    }
+  }
 
   // cuBLAS is colmun-major
   // output = input * other --> output.T = other.T * input.T
@@ -74,9 +91,32 @@ std::shared_ptr<Tensor> MatmulForward(const std::shared_ptr<Tensor> &input,
                .input_dtype = dtype,
                .output_dtype = dtype,
            },
-           *other, *input);
+           *other, *input, heads);
 
-  return output;
+  if (heads == 1) {
+    return output;
+  }
+
+  // Physical order [batch, query, kv, group, width]. Expose the same
+  // logical order as Matmul so the generic backward rules stay valid.
+  const int64_t row = heads * n;
+  const std::vector<int64_t> strides{m * row, output_dims[2] * n, n, row, 1};
+  auto result = std::make_shared<Tensor>(*output, output_dims, strides, 0);
+  layout::Report("TokenMajorMatmulForward", *result, layout::Path::kNative,
+                 "grouped GEMM writes directly in projection order");
+  return result;
+}
+}  // namespace
+
+std::shared_ptr<Tensor> MatmulForward(const std::shared_ptr<Tensor> &input,
+                                      const std::shared_ptr<Tensor> &other) {
+  return MatmulForwardImpl(input, other, false);
+}
+
+std::shared_ptr<Tensor> TokenMajorMatmulForward(
+    const std::shared_ptr<Tensor> &input,
+    const std::shared_ptr<Tensor> &other) {
+  return MatmulForwardImpl(input, other, true);
 }
 
 std::shared_ptr<Tensor> MatmulBackwardInput(
@@ -245,6 +285,7 @@ std::shared_ptr<Tensor> MatmulBackwardOther(
                   infini_train::kernels::cuda::kernel_name)
 
 REGISTER_CUDA_MATMUL_KERNEL(MatmulForward)
+REGISTER_CUDA_MATMUL_KERNEL(TokenMajorMatmulForward)
 REGISTER_CUDA_MATMUL_KERNEL(MatmulBackwardInput)
 REGISTER_CUDA_MATMUL_KERNEL(MatmulBackwardOther)
 

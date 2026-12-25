@@ -47,6 +47,8 @@ cudaDataType_t ToCudaDataType(DataType dt) {
 // necessarily flatten to a single stride. Build only the device address table.
 struct BatchIndex {
   int rank;
+  int output_heads;
+  size_t head_bytes;
   int64_t dims[StridedIndex::kMaxRank];
   int64_t a[StridedIndex::kMaxRank];
   int64_t b[StridedIndex::kMaxRank];
@@ -70,17 +72,25 @@ __global__ void BatchPointers(void **table, BatchIndex meta,
   }
   table[i] = const_cast<unsigned char *>(a + x * in_bytes);
   table[count + i] = const_cast<unsigned char *>(b + y * in_bytes);
-  table[2 * count + i] = c + i * out_pitch;
+  // A token-major result interleaves disjoint head slices of each row.
+  // The leading dimension advances one full token, across all heads.
+  size_t out_offset = i * out_pitch;
+  if (meta.output_heads > 1) {
+    const int head = i % meta.output_heads;
+    out_offset = (i - head) * out_pitch + head * meta.head_bytes;
+  }
+  table[2 * count + i] = c + out_offset;
 }
 }  // namespace
 
-void ViewGemm(Device device, GemmParams p, const Tensor &a, const Tensor &b) {
+void ViewGemm(Device device, GemmParams p, const Tensor &a, const Tensor &b,
+              int output_heads) {
   if (!p.m || !p.n || !p.batch_count) {
     return;
   }
   // The upstream dense dispatch already has the right leading dimensions
   // and batch pitches. It does not need a stream lookup or a pointer table.
-  if (p.k && a.IsContiguous() && b.IsContiguous()) {
+  if (output_heads == 1 && p.k && a.IsContiguous() && b.IsContiguous()) {
     Dispatcher::Instance().Call<void>({device.type(), "Gemm"}, device, p);
     return;
   }
@@ -111,11 +121,18 @@ void ViewGemm(Device device, GemmParams p, const Tensor &a, const Tensor &b) {
   };
   adjust(a, p.trans_a, p.lda, p.stride_a);
   adjust(b, p.trans_b, p.ldb, p.stride_b);
-  if (p.batch_count == 1 || (p.stride_a > 0 && p.stride_b > 0)) {
+  if (output_heads == 1 &&
+      (p.batch_count == 1 || (p.stride_a > 0 && p.stride_b > 0))) {
     Dispatcher::Instance().Call<void>({device.type(), "Gemm"}, device, p);
     return;
   }
   BatchIndex index{};
+  index.output_heads = output_heads;
+  index.head_bytes = p.m * kDataTypeToSize.at(p.output_dtype);
+  if (output_heads > 1) {
+    CHECK_EQ(p.batch_count % output_heads, 0);
+    p.ldc = output_heads * p.m;
+  }
   index.rank = static_cast<int>(a.Dims().size()) - 2;
   CHECK_LE(index.rank, StridedIndex::kMaxRank);
   for (int d = 0; d < index.rank; ++d) {
