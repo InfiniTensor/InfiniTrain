@@ -97,14 +97,26 @@ std::vector<std::shared_ptr<Tensor>> Linear::Backward(
   std::shared_ptr<Tensor> grad_weight = nullptr;
   std::shared_ptr<Tensor> grad_bias = nullptr;
 
+  // Share a single upstream gradient cast across BackwardInput and
+  // BackwardWeight when both compute in the same dtype (e.g. BF16 with FP32
+  // upstream grad). Keep grad_output untouched for BackwardBias.
+  std::shared_ptr<Tensor> grad_output_for_gemm = grad_output;
+  if (need_grad_input && need_grad_weight && weight != nullptr &&
+      input != nullptr && weight->Dtype() == input->Dtype() &&
+      grad_output->Dtype() != weight->Dtype()) {
+    grad_output_for_gemm =
+        std::make_shared<Tensor>(grad_output->To(weight->Dtype()));
+  }
+
   if (need_grad_input) {
-    grad_input =
-        linear::BackwardInput(weight, grad_output, /*transpose=*/true,
-                              in_features_, out_features_, input_dims_);
+    grad_input = linear::BackwardInput(weight, grad_output_for_gemm,
+                                       /*transpose=*/true, in_features_,
+                                       out_features_, input_dims_);
   }
   if (need_grad_weight) {
-    grad_weight = linear::BackwardWeight(input, grad_output, /*transpose=*/true,
-                                         in_features_, out_features_);
+    grad_weight =
+        linear::BackwardWeight(input, grad_output_for_gemm,
+                               /*transpose=*/true, in_features_, out_features_);
   }
   if (need_grad_bias) {
     grad_bias = linear::BackwardBias(grad_output, out_features_);
