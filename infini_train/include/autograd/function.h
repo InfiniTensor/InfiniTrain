@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stddef.h>
+#include <stdint.h>
 
 #include <functional>
 #include <memory>
@@ -12,6 +13,7 @@
 #include "infini_train/include/autocast.h"
 
 namespace infini_train {
+enum class DataType : int8_t;
 class Tensor;
 class HookHandle;
 template <typename HookType>
@@ -112,6 +114,7 @@ class Function : public std::enable_shared_from_this<Function> {
   virtual void BackwardPartial(std::shared_ptr<Tensor> grad_output, int idx);
 
   void IncreaseDependenciesNumber();
+  void DecreaseDependenciesNumber();
 
   std::shared_ptr<infini_train::HookHandle> RegisterForwardPreHook(
       FunctionPreHook hook);
@@ -129,6 +132,7 @@ class Function : public std::enable_shared_from_this<Function> {
 
  private:
   std::vector<std::pair<std::shared_ptr<Function>, int>> next_functions_;
+  std::vector<std::optional<DataType>> input_dtypes_;
   int dependencies_number_ = 0;
   int dependencies_reached_ = 0;
   int grad_outputs_reached_ = 0;

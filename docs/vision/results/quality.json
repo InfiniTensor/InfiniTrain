@@ -1,0 +1,405 @@
+{
+  "environment": "Colab Ubuntu CPU, USE_CUDA=OFF, USE_NCCL=OFF, USE_OMP=OFF, BUILD_TEST=ON",
+  "clang_tidy": {
+    "version": "18.1.3",
+    "plugin": "InfiniTrainTidy.so",
+    "full_compile_commands": 223,
+    "full_result": "Unique diagnostics: 0; raw diagnostics: 0; duplicates removed: 0.",
+    "rechecked_after_full_scan_lf_sha256": {
+      "example/cifar10/main.cc": "d0561ebfacc297ad26113cf8154a0607060f9d850065cd92be9be1a978aad990",
+      "example/cifar10/dataset.cc": "fb43daaab3c45c5fbb1b967cc332e0e155b6533f955d7bf912c26353b3078c3b",
+      "infini_train/src/kernels/cpu/conv.cc": "54678c8e56b16223396aa4a3dc31ea5bf88808317e3007ded3e1150e337cb47c",
+      "tests/dataloader/test_dataloader.cc": "4ade35cfabd1ba620420fc9a465ed780297f423889bf34d0e55591ed7cc48919",
+      "tests/module/test_module_buffer_and_mode.cc": "15c2259ca7a768fb999bc60e9c6a39e647150a4dea38f5b219c563068b4efad4",
+      "tests/optimizer/test_sgd_momentum_and_cosine_lr.cc": "3a835ed71e11491ebf28b8d0c0848a329e3956b7ee38a6940a4602ad41cd24da"
+    }
+  },
+  "iwyu": {
+    "version": "0.21, clang 17.0.6",
+    "translation_units": 199,
+    "initial_status": 1,
+    "final_status": 0
+  },
+  "commands": [
+    "+ /usr/bin/run-clang-tidy-18 -p /content/work/InfiniTrain/build/lint/clang-tidy-full -config-file /content/work/InfiniTrain/.clang-tidy -j 2 -quiet -load /content/work/InfiniTrain/build/clang-tidy-plugin/InfiniTrainTidy.so",
+    "python3 scripts/iwyu.py --all --jobs 2 --build-dir build/lint-iwyu"
+  ],
+  "logs": {
+    "first.log": [
+      "TIDY_START 18:10:46",
+      "TIDY_EXIT 0 18:27:53",
+      "IWYU_START 18:27:53",
+      "IWYU_EXIT 1 18:48:56"
+    ],
+    "patch.log": [
+      "TIDY_PATCH_START 18:48:59",
+      "TIDY_PATCH_EXIT 0 18:49:22",
+      "IWYU_PATCH_EXIT 0 18:49:52"
+    ],
+    "final.log": [
+      "TIDY_PATCH_START 18:48:59",
+      "TIDY_PATCH_EXIT 0 18:49:22",
+      "IWYU_PATCH_EXIT 0 18:49:52",
+      "IWYU_ALL_START 18:50:29",
+      "IWYU_ALL_EXIT 0 19:11:33",
+      "TIDY_PATCH02_EXIT 0 19:11:45"
+    ]
+  },
+  "offline_review": {
+    "python_tests": 29,
+    "black_checked_files": 37,
+    "archive_recovery_count": 9,
+    "reproduced_matrix_audits": 9,
+    "reproduced_midterm_pdf_sha256": "0ce17286d8ebdf39fdcbca89937529eabb71893217ea1975317c0e93009d75d8"
+  },
+  "full_scan_after_resume_fix": {
+    "source_sha256_lf": {
+      "example/cifar10/main.cc": "db0ab376b64494af74683f895b1092a715eeadcae6b6efcc5d0eb40f96d1b860",
+      "infini_train/include/checkpoint/checkpoint.h": "ea8ed4d699b7129c0b5f13b6307b73726bacb4d176d2a74259f20768c776dfc6"
+    },
+    "compile_commands": 223,
+    "tidy_diagnostics": 0,
+    "iwyu_translation_units": 199,
+    "check_times_utc": [
+      "TIDY_START 19:32:58",
+      "TIDY_EXIT 0 19:50:38",
+      "IWYU_START 19:50:38",
+      "IWYU_EXIT 0 20:11:09",
+      "LINT_FINISHED"
+    ],
+    "log_sha256": {
+      "scan.log": "26c90bf5a20b30a50dc65b1b016dca7d877d1ff99b380efca8e774f04d0aa3b6",
+      "tidy.txt": "c3dfc80deec193397409387dc6f5be591d77bc7c9d5f125c622c7da149a34bf9",
+      "iwyu.txt": "c777e7df24cfa9649964761c197bdf4dff02aa4854056424589d2a89588d74c4"
+    },
+    "local_cpu_ctest": {
+      "passed": 318,
+      "skipped": 18,
+      "failed": 0
+    },
+    "python_tests": 28,
+    "scope": "CPU configuration only. CUDA compiled separately on a T4 with CUDA 13.0."
+  },
+  "full_scan_1224": {
+    "initial_scan_run_id": "20261223T200355Z_3718",
+    "verify_summary_path": "evidence/lint_verify_1224/verify_summary.json",
+    "equivalence_note": "Initial full scan flagged 4 clang-format files and 2 IWYU findings; all 5 files were fixed and re-verified cleanly with all_passed=true. 16 of 18 entries in source_sha256_lf are LF bytes; infini_train/src/kernels/cpu/linear.cc and infini_train/src/kernels/cuda/elementwise.cu record raw workspace CRLF bytes matching the packed VM tree.",
+    "clang_format": {
+      "version": "16.0.6",
+      "checked_files": 376,
+      "failed_files": 0
+    },
+    "black": {
+      "checked_files": 39,
+      "scope": "Colab CI: scripts infini_train example",
+      "local_only_checked_files": [
+        "docs/vision/render_midterm.py"
+      ],
+      "status": 0
+    },
+    "clang_tidy": {
+      "version": "18.1.3",
+      "plugin": "InfiniTrainTidy.so",
+      "compile_commands": 223,
+      "status": 0
+    },
+    "iwyu": {
+      "version": "0.21, clang 17.0.6",
+      "translation_units": 199,
+      "status": 0
+    },
+    "verified_file_sha256_from_verify_summary": {
+      "example/cifar10/main.cc": "d2395c2f5f13256baebe10b79c69e980e4d806c193310bcaa70f93c8e8b145fd",
+      "infini_train/include/autograd/conv.h": "96b1f1a98782761612f7367c73b1ca3613ca93fcd3fb4ffbc3b151f073f9323b",
+      "infini_train/include/autograd/normalization.h": "55089603eeed63dce9c4a074eff902309a6e3d7f07d1a1b0cf08244ea2ee48db",
+      "infini_train/src/autograd/conv.cc": "134c6fa114ac362f2381c5eef5a2bf50f22ee4c99fb120588f08645ff9adbff4",
+      "infini_train/src/autograd/linear.cc": "4a4f76ba1ef68aa5130d96249d2dec179c4c1a3e48137d7655c13ecfc4ff7831",
+      "infini_train/src/autograd/normalization.cc": "fc56f099cb38b2b6616e3eaef9ad0ca64260b79f082bd8cd78b6b37259c7cf8f",
+      "infini_train/src/kernels/cpu/batchnorm.cc": "0e71b96a946f3768e9904db01032b39b97f9909e6519639fc60e8048c5619077",
+      "infini_train/src/kernels/cpu/conv.cc": "f56b28b95566b96dc6ad90541b6db7ca325137c5d93204f00e74309f99edf651",
+      "infini_train/src/kernels/cpu/elementwise.cc": "0f3ad18d4760e1b06a947605db52377c06ce699c99ecdca9426d1c74fd861f18",
+      "infini_train/src/kernels/cpu/linear.cc": "3dc972d44a535023be74ba7f85a40423043aeee56b7df48f3ac3e28451999d53",
+      "infini_train/src/kernels/cuda/batchnorm.cu": "f04ccc5b8643941848dd672aa4108747c94b98c96cc4ce1e50b7cd4106b87c13",
+      "infini_train/src/kernels/cuda/common/cudnn.cuh": "f29556e36d07cbeaacb56bf2aab16fb39ddb90869ed4c457a920507d944cb29e",
+      "infini_train/src/kernels/cuda/conv.cu": "e240b07bfecdb3be569462b0fc1a4e0f754d8caac742ca4bf54aaf9f6b14deb4",
+      "infini_train/src/kernels/cuda/elementwise.cu": "ac4676b0726c1972435b187fcf3abe6ce315e3ca55a104861d19a14e8ff35846",
+      "infini_train/src/kernels/cuda/linear.cu": "5691f8000a6a54474266f7ad85c21a3f0a00f54c006df65d78b85604556c6808",
+      "scripts/vision_match_cudnn.sh": "42d8ad546d06721c756699e3325707326df0d2256b8b21462fd85d626e8de223",
+      "scripts/vision_matched_benchmark.sh": "b678d2e1739d1f6949cae846b471dbd8e690a3b2365d5e01feb7a0ba03f5baee",
+      "tests/autograd/test_autograd_vision_ops.cc": "c2db21639632ac354a7633978f69b8e95c71ae5ce674ec979c10c148fdabe37d"
+    },
+    "local_cpu_ctest": {
+      "passed": 318,
+      "skipped": 18,
+      "failed": 0,
+      "total": 336
+    },
+    "t4_cuda_ctest": {
+      "passed": 343,
+      "skipped": 19,
+      "failed": 0,
+      "total": 362,
+      "test_autograd_cuda_tc_1224": "155/155"
+    },
+    "python_tests": 29,
+    "audit_results": {
+      "groups": 10,
+      "total_records": 76680,
+      "recomputed_records": 76660,
+      "trend_flags_carried": 20
+    },
+    "audit_training": "PASS",
+    "reproduced_midterm_pdf_pages": 14,
+    "reproduced_midterm_pdf_bytes": 331620,
+    "reproduced_midterm_pdf_sha256": "0217f484170d2691b5c091815451caae8f9c02e5bfbccd7762db85d08fe3fb14"
+  },
+  "full_scan_1224_w2": {
+    "initial_scan_run_id": "20261224T085435Z_1845",
+    "verify_evidence_dir": "evidence/lint_verify_1224w2/",
+    "equivalence_note": "Initial full scan passed clang-format (376/376), black (39/39), and clang-tidy (223/223, 0 diagnostics), with 1 IWYU-17 finding: missing direct #include <ostream> in tests/autograd/test_autograd_vision_ops.cc (initial VM SHA-256: e5eb960275b150212751897c14a241bf7dc2745f8b2088650bbba64142e203ea). Commit  added that single #include line (LF SHA-256: e61dde1f22830abaaab525e4df5441012505c4a3feb4712004f31f5f8d1dd2fa). Warm-VM recheck re-verified clang-format (376/376), black (39/39), clang-tidy (8 CPU TUs, 0 emitted diagnostics -> tidy_verify.txt), and IWYU-17 (8 CPU TUs + 3 paired headers all reporting has correct #includes/fwd-decls -> iwyu_verify.txt). Note: verify_lint1224w2.py exited at its post-check lf_sha256 helper before writing verify_summary.json because untouched infini_train/src/kernels/cpu/linear.cc retained CRLF bytes in the Windows worktree (same pre-existing CRLF noted in full_scan_1224.equivalence_note).",
+    "clang_format": {
+      "version": "16.0.6",
+      "checked_files": 376,
+      "failed_files": 0
+    },
+    "black": {
+      "checked_files": 39,
+      "scope": "Colab CI: scripts infini_train example",
+      "local_only_checked_files": [
+        "docs/vision/render_midterm.py"
+      ],
+      "status": 0
+    },
+    "clang_tidy": {
+      "version": "18.1.3",
+      "plugin": "InfiniTrainTidy.so",
+      "compile_commands": 223,
+      "initial_full_scan_result": "Unique diagnostics: 0; raw diagnostics: 0; duplicates removed: 0.",
+      "rechecked_tus": 8,
+      "status": 0
+    },
+    "iwyu": {
+      "version": "0.21, clang 17.0.6",
+      "translation_units": 199,
+      "initial_passed": 198,
+      "initial_failed_file": "tests/autograd/test_autograd_vision_ops.cc",
+      "rechecked_tus": 8,
+      "rechecked_paired_headers": 3,
+      "status": 0
+    },
+    "recheck_logs": {
+      "tidy_verify": "evidence/lint_verify_1224w2/tidy_verify.txt",
+      "iwyu_verify": "evidence/lint_verify_1224w2/iwyu_verify.txt",
+      "initial_sources_sha256": "evidence/lint_20261224T085435Z_1845/sources.sha256"
+    },
+    "verified_file_sha256": {
+      "example/cifar10/main.cc": "54e2a3f5e5111f4e00e633d4d9abcac902a638c977452b0bac255827fed9cad5",
+      "example/cifar10/mobilenet_v2.cc": "f56783ef28945232fbb9367b1922c6151d16d23a51f9c5488d34efdbeee0977a",
+      "example/cifar10/mobilenet_v2.h": "00d93e26b85c8d1c3487e6fe1d089b8c46e88f9b811eb98d52a7b7ad9697c5ab",
+      "infini_train/include/autocast.h": "32fb6d6c58d109310c175e64eba3a664bad6d56cea6d1a66569d8539abb654e5",
+      "infini_train/include/autograd/conv.h": "96b1f1a98782761612f7367c73b1ca3613ca93fcd3fb4ffbc3b151f073f9323b",
+      "infini_train/include/autograd/normalization.h": "d57423f36bef77edc56fcf7b88728e429e0d092adc9c557d896092a195d41edc",
+      "infini_train/src/autograd/conv.cc": "134c6fa114ac362f2381c5eef5a2bf50f22ee4c99fb120588f08645ff9adbff4",
+      "infini_train/src/autograd/linear.cc": "4a4f76ba1ef68aa5130d96249d2dec179c4c1a3e48137d7655c13ecfc4ff7831",
+      "infini_train/src/autograd/normalization.cc": "ba385c43990289e4d37e946bbc348fbfe30f873d58f26ac5a71b50cc15269aa7",
+      "infini_train/src/kernels/cpu/batchnorm.cc": "862fd437b930dbe0c0bcaa35aabf1f7bcf1e6a54c05e6d709b5de9ba9f8ab9df",
+      "infini_train/src/kernels/cpu/conv.cc": "f56b28b95566b96dc6ad90541b6db7ca325137c5d93204f00e74309f99edf651",
+      "infini_train/src/kernels/cpu/elementwise.cc": "438c869ae4acac266d5e31acbb0c2c9fda6f7f809d8045f7a514f0494ea874f3",
+      "infini_train/src/kernels/cpu/linear.cc": "3dc972d44a535023be74ba7f85a40423043aeee56b7df48f3ac3e28451999d53",
+      "infini_train/src/kernels/cuda/batchnorm.cu": "e80714dd46201bf90058ee64d6b4ad7f587f45f8e9f2a1ea7dac2f4b6255f936",
+      "infini_train/src/kernels/cuda/common/cudnn.cuh": "f29556e36d07cbeaacb56bf2aab16fb39ddb90869ed4c457a920507d944cb29e",
+      "infini_train/src/kernels/cuda/conv.cu": "0d62f23dd3216dabb4c56710c9b2364c925c6f42fcc9f7e5e6b9bb7bbe4917fc",
+      "infini_train/src/kernels/cuda/elementwise.cu": "b9a72186321c61bf6119fc0f1b1dd80354bff51c2294d020e5e34a1f63c21b3e",
+      "infini_train/src/kernels/cuda/linear.cu": "5691f8000a6a54474266f7ad85c21a3f0a00f54c006df65d78b85604556c6808",
+      "infini_train/src/tensor.cc": "df37de98996c3a952e27ac022e13a4308002b51185a4194d33b59a25418e3da4",
+      "scripts/vision_match_cudnn.sh": "42d8ad546d06721c756699e3325707326df0d2256b8b21462fd85d626e8de223",
+      "scripts/vision_matched_benchmark.sh": "b678d2e1739d1f6949cae846b471dbd8e690a3b2365d5e01feb7a0ba03f5baee",
+      "tests/autograd/test_autograd_vision_ops.cc": "e61dde1f22830abaaab525e4df5441012505c4a3feb4712004f31f5f8d1dd2fa",
+      "tests/module/test_module_buffer_and_mode.cc": "6d0bfd23763e8ac36db4041b9446a27fb9da2fcee46231545d00d2423439f6d2"
+    },
+    "local_cpu_ctest": {
+      "passed": 321,
+      "skipped": 18,
+      "failed": 0,
+      "total": 339
+    },
+    "t4_cuda_ctest": {
+      "passed": 346,
+      "skipped": 19,
+      "failed": 0,
+      "total": 365,
+      "test_autograd_cuda": "PASSED",
+      "bare_gtest_bn_modes": "1/1 (290 ms)"
+    },
+    "local_verification_logs_dir": "experiments/out/local_verify_1224w2/",
+    "python_tests": 32,
+    "audit_results": {
+      "groups": 12,
+      "total_records": 92016,
+      "recomputed_records": 91992,
+      "trend_flags_carried": 24
+    },
+    "audit_training": "PASS",
+    "reproduced_midterm_pdf_pages": 16,
+    "reproduced_midterm_pdf_bytes": 354819,
+    "reproduced_midterm_pdf_sha256": "37b35a504aad4539345c4e73805d6034dc5c0e260492093de7e523d9d18a21d1"
+  },
+  "full_scan_1225_rtx5090": {
+    "environment": "Official MoArk RTX 5090 (sm_120, 32 GiB, gpu_num=1, Driver 610.43.02, CUDA 13.1.80, cuDNN 91700, PyTorch 2.10.0a0+b4e4ee81d3.nv25.12, Intel Xeon Platinum 8358P, Linux 5.15.0-187-generic)",
+    "commits": [
+      "",
+      ""
+    ],
+    "clang_format": {
+      "version": "16.0.6",
+      "checked_files": 376,
+      "failed_files": 0
+    },
+    "black": {
+      "checked_files": 39,
+      "scope": "CI: scripts infini_train example",
+      "local_only_checked_files": [
+        "docs/vision/render_midterm.py"
+      ],
+      "status": 0
+    },
+    "clang_tidy": {
+      "version": "18.1.3",
+      "plugin": "InfiniTrainTidy.so",
+      "compile_commands": 223,
+      "status": 0
+    },
+    "iwyu": {
+      "version": "0.21, clang 17.0.6",
+      "translation_units": 199,
+      "status": 0
+    },
+    "rtx5090_cuda_ctest": {
+      "passed": 347,
+      "skipped": 21,
+      "failed": 0,
+      "total": 368
+    },
+    "xeon_linux_cpu_ctest": {
+      "passed": 322,
+      "skipped": 20,
+      "failed": 0,
+      "total": 342
+    },
+    "use_cudnn_off_conv2d_gtest": {
+      "passed": 9,
+      "skipped": 1,
+      "failed": 0,
+      "total": 10
+    },
+    "rtx5090_python_tests": "32/32 (all tests incl. 4 PyTorch test_weights.py cases prior to adding test_ccache_variant_archive_root)",
+    "local_python_non_torch_tests_with_ccache_sm120_regression": "29/29 (33 total test cases in repository incl. 4 PyTorch test_weights.py cases; log: experiments/out/rtx5090_1225/local_py_unittest_29.log)",
+    "audit_results": {
+      "groups": 15,
+      "total_records": 115020,
+      "recomputed_records": 114990,
+      "trend_flags_carried": 30
+    },
+    "audit_training": "PASS",
+    "rtx5090_archives_sha256": {
+      "models/ccache_sm120_1225.tgz": "8c1771fdc768e0391d3ecc534849b107a6e2de43571e08d376332549ecf9a90c",
+      "train_ckpts/rn5090_fp32_007820.tgz": "90fc7094ac14588425ecfd01215870d8a8db4b41557d603132d23b34fed58627",
+      "train_ckpts/rn5090_fp16_007820.tgz": "36383705a318b52f3cb287e7b7e1ad3928df50e742e1b81a3543ce45b0ea3fae",
+      "train_ckpts/rn5090_bf16_007820.tgz": "6af05d9294ece3b136a0ae692f29b4c6ea36488ca6be0a9e42f9e19a6232997d",
+      "train_ckpts/mb5090_fp32_007820.tgz": "21cdd1fb6501407ff97b3e0f8193425131c35256f89cf2d565ce97828a127ad9",
+      "train_ckpts/mb5090_fp16_007820.tgz": "a0d547d0c8631065ea85776d8978db773d9ee24b2a023df2af2c4a8492180f04",
+      "train_ckpts/mb5090_bf16_007820.tgz": "faa22fbd946e918d23c083df80e14095ec72c78ea41d046d9c906270c0fe8962",
+      "experiments/out/rtx5090_1225/rtx5090_results_1225.tgz": "a07f5933220a8c08f09b33fa878e141aace475168d08231f39085471bdd9dfaa"
+    },
+    "reproduced_midterm_pdf_pages": 18,
+    "reproduced_midterm_pdf_bytes": 366547,
+    "reproduced_midterm_pdf_sha256": "bd9e92f00d2c0df94edbf69b810c46a2f06583bbaa26a177e0b9cb9d637dc871",
+    "scope_note": "Historical single-GPU official RTX 5090 scan (gpu_num=1; DdpVisionCUDA.TwoGpuEquivalence auto-skipped on 1 GPU). Physical 2x RTX 5090 NCCL DDP verification and scaling subsequently completed in full_scan_1225_dual_rtx5090."
+  },
+  "full_scan_1225_dual_rtx5090": {
+    "environment": "Official physical 2x RTX 5090 (sm_120, nominal 2x 32 GB = 64 GB, CUDA-visible 33,711,521,792 bytes / 31.40 GiB per GPU = 67,423,043,584 bytes / 62.79 GiB aggregate, PCIe NODE within NUMA node 1, CUDA 13.1, cuDNN 91700, NCCL 2.28.9, PyTorch 2.10.0a0+b4e4ee81d3.nv25.12)",
+    "commits": [
+      "",
+      ""
+    ],
+    "clang_format": {
+      "version": "16.0.6",
+      "checked_files": 376,
+      "failed_files": 0
+    },
+    "black": {
+      "checked_files": 39,
+      "scope": "CI: scripts infini_train example",
+      "local_only_checked_files": [
+        "docs/vision/render_midterm.py"
+      ],
+      "status": 0
+    },
+    "clang_tidy": {
+      "version": "18.1.3",
+      "plugin": "InfiniTrainTidy.so",
+      "compile_commands": 223,
+      "unique_diagnostics": 0,
+      "raw_diagnostics": 0,
+      "status": 0
+    },
+    "iwyu": {
+      "version": "0.21, clang 17.0.6",
+      "translation_units": 199,
+      "diagnostics": 0,
+      "status": 0
+    },
+    "dual_rtx5090_cuda_ctest": {
+      "passed": 348,
+      "skipped": 20,
+      "failed": 0,
+      "total": 368,
+      "note": "DdpVisionCUDA.TwoGpuEquivalence executed and passed on physical 2x RTX 5090."
+    },
+    "xeon_linux_cpu_ctest": {
+      "passed": 322,
+      "skipped": 20,
+      "failed": 0,
+      "total": 342
+    },
+    "gtest_ddp_vision_repeat3": {
+      "repetitions": 3,
+      "tests_per_repetition": 3,
+      "all_passed": true
+    },
+    "python_unittests_dual5090": {
+      "ran": 34,
+      "passed": 34,
+      "failed": 0,
+      "note": "Archived run prior to adding test_ddp2_milestone_and_restore."
+    },
+    "current_repo_python_tests_after_ddp2_regression": {
+      "total_test_methods": 35,
+      "local_non_torch_passed": "31/31",
+      "pytorch_test_weights_methods": 4,
+      "added_test": "scripts/pytorch_ref/test_restore.py::test_ddp2_milestone_and_restore"
+    },
+    "official_check_ddp": {
+      "all_passed": true,
+      "shards_union": 50000,
+      "shards_intersection": 0,
+      "resnet18_eval_max_abs": 1.0058283805847168e-07,
+      "resnet18_train_max_abs": 0.0,
+      "mobilenetv2_eval_max_abs": 9.313225746154785e-10,
+      "mobilenetv2_train_max_abs": 0.0,
+      "checkpoint_exact": true
+    },
+    "real_50k_2gpu_cold_resume_exact": true,
+    "dual5090_archives_sha256": {
+      "dual5090_results_1225.tgz": "0008c31d639fcab9df38b8c109658906a52617a5354359ad1d81c9d7ac3a907f",
+      "rn5090_ddp2_fp32_003920.tgz": "20aebefec761d62f4204a14ae9693f796d5fc066e2efac710f359cc8af6344a9",
+      "rn5090_ddp2_bf16_003920.tgz": "f61e40c9af29fe7f3580d4cb5817ffabf6f0c201660064a3bc3013caee67c741",
+      "mb5090_ddp2_fp32_003920.tgz": "d5fb840649c7dce1bbd7263e41005f64b824093b987260691083fa3a00c639dd",
+      "mb5090_ddp2_bf16_003920.tgz": "2a72db820e07fec8057e130ad6fbf2e607c2df2ad42ab22af0af9d6f38044c42"
+    },
+    "reproduced_midterm_pdf_pages": 20,
+    "reproduced_midterm_pdf_bytes": 382886,
+    "reproduced_midterm_pdf_sha256": "6d4efdae8b5b63aea3bcbe22a9c3ad5524e8ea5c64746fd6d0e5d1895c6ecb7d",
+    "scope_note": "Both single-GPU RTX 5090 and physical 2x RTX 5090 NCCL DDP verification and scaling are complete. Only personal signing of HONOR_CODE.md before pushing/opening the PR remains."
+  }
+}

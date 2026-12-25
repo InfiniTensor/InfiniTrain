@@ -62,55 +62,70 @@ std::vector<std::shared_ptr<Tensor>> Module::Parameters() const {
   return params;
 }
 
+namespace {
+// Traversal borrows the root only for the duration of this call. Both stack-
+// allocated modules and modules still under construction can enumerate state.
+using TensorMap = std::unordered_map<std::string, std::shared_ptr<Tensor>>;
+using ChildMap = std::unordered_map<std::string, std::shared_ptr<Module>>;
+using NamedTensorList =
+    std::vector<std::pair<std::string, std::shared_ptr<Tensor>>>;
+
+NamedTensorList CollectNamedTensors(const Module &root,
+                                    const std::string &prefix, bool recurse,
+                                    bool remove_duplicate,
+                                    TensorMap Module::*state,
+                                    ChildMap Module::*children) {
+  NamedTensorList result;
+  std::unordered_set<const Module *> seen_modules;
+  std::unordered_set<const Tensor *> seen_tensors;
+  auto visit = [&](auto &self, const Module &module,
+                   const std::string &path) -> void {
+    if (remove_duplicate && !seen_modules.insert(&module).second) {
+      return;
+    }
+    const std::string base = path.empty() ? path : path + ".";
+    const auto &tensors = module.*state;
+    const auto first = result.size();
+    for (const auto &[name, tensor] : tensors) {
+      if (tensor) {
+        result.emplace_back(base + name, tensor);
+      }
+    }
+    std::sort(result.begin() + first, result.end(),
+              [](const auto &a, const auto &b) { return a.first < b.first; });
+    if (remove_duplicate) {
+      auto last = std::remove_if(
+          result.begin() + first, result.end(), [&](const auto &item) {
+            return !seen_tensors.insert(item.second.get()).second;
+          });
+      result.erase(last, result.end());
+    }
+    if (recurse) {
+      const auto &child_map = module.*children;
+      std::map<std::string, std::shared_ptr<Module>> ordered(child_map.begin(),
+                                                             child_map.end());
+      for (const auto &[name, child] : ordered) {
+        if (child) {
+          self(self, *child, base + name);
+        }
+      }
+    }
+  };
+  visit(visit, root, prefix);
+  return result;
+}
+}  // namespace
+
 std::vector<std::pair<std::string, std::shared_ptr<Tensor>>>
 Module::NamedParameters(const std::string &prefix, bool recurse,
                         bool remove_duplicate) const {
-  std::vector<std::pair<std::string, std::shared_ptr<Tensor>>> named_parameters;
-  std::unordered_set<const Tensor *> visited_parameters;
-
-  std::vector<std::pair<std::string, std::shared_ptr<Module>>> named_modules;
-
-  if (recurse) {
-    named_modules = const_cast<Module *>(this)->NamedModules(
-        /*memory=*/nullptr, prefix, remove_duplicate);
-  } else {
-    named_modules.emplace_back(
-        prefix, std::const_pointer_cast<Module>(shared_from_this()));
-  }
-
-  for (const auto &[module_prefix, module] : named_modules) {
-    std::vector<std::pair<std::string, std::shared_ptr<Tensor>>>
-        local_parameters;
-    local_parameters.reserve(module->parameters_.size());
-
-    for (const auto &[name, parameter] : module->parameters_) {
-      if (parameter != nullptr) {
-        local_parameters.emplace_back(name, parameter);
-      }
-    }
-
-    std::sort(
-        local_parameters.begin(), local_parameters.end(),
-        [](const auto &lhs, const auto &rhs) { return lhs.first < rhs.first; });
-
-    for (const auto &[name, parameter] : local_parameters) {
-      if (remove_duplicate &&
-          !visited_parameters.insert(parameter.get()).second) {
-        continue;
-      }
-
-      const std::string full_name =
-          module_prefix.empty() ? name : module_prefix + "." + name;
-
-      named_parameters.emplace_back(full_name, parameter);
-    }
-  }
-
-  return named_parameters;
+  return CollectNamedTensors(*this, prefix, recurse, remove_duplicate,
+                             &Module::parameters_, &Module::modules_);
 }
 
 bool Module::has_parameter(const std::string &name) const {
-  return parameters_.find(name) != parameters_.end();
+  return parameters_.find(name) != parameters_.end() &&
+         parameters_.at(name) != nullptr;
 }
 
 std::shared_ptr<Tensor> *Module::mutable_parameter(const std::string &name) {
@@ -124,18 +139,70 @@ const std::shared_ptr<Tensor> &Module::parameter(
   return parameters_.at(name);
 }
 
+void Module::RegisterBuffer(const std::string &name,
+                            std::shared_ptr<Tensor> buffer, bool persistent) {
+  CHECK(!name.empty()) << "Buffer name must not be empty";
+  CHECK_EQ(name.find('.'), std::string::npos)
+      << "Buffer name cannot contain '.'";
+  CHECK(!parameters_.contains(name))
+      << "Cannot register buffer '" << name
+      << "': attribute already exists as a parameter";
+  buffers_[name] = std::move(buffer);
+  if (persistent) {
+    non_persistent_buffers_set_.erase(name);
+  } else {
+    non_persistent_buffers_set_.insert(name);
+  }
+}
+
+bool Module::has_buffer(const std::string &name) const {
+  return buffers_.find(name) != buffers_.end() && buffers_.at(name) != nullptr;
+}
+
+std::shared_ptr<Tensor> *Module::mutable_buffer(const std::string &name) {
+  CHECK(buffers_.find(name) != buffers_.end());
+  return &buffers_.at(name);
+}
+
+const std::shared_ptr<Tensor> &Module::buffer(const std::string &name) const {
+  CHECK(buffers_.find(name) != buffers_.end());
+  return buffers_.at(name);
+}
+
+std::vector<std::pair<std::string, std::shared_ptr<Tensor>>>
+Module::NamedBuffers(const std::string &prefix, bool recurse,
+                     bool remove_duplicate) const {
+  return CollectNamedTensors(*this, prefix, recurse, remove_duplicate,
+                             &Module::buffers_, &Module::modules_);
+}
+
 std::vector<std::shared_ptr<Tensor>> Module::Buffers() const {
+  const auto &named_buffers = NamedBuffers();
+
   std::vector<std::shared_ptr<Tensor>> buffers;
-  for (auto &[_, buffer] : buffers_) {
-    buffers.push_back(buffer);
+  buffers.reserve(named_buffers.size());
+
+  for (const auto &[_, buf] : named_buffers) {
+    buffers.emplace_back(buf);
   }
-  for (auto &[_, module] : modules_) {
-    for (auto &buffer : module->Buffers()) {
-      buffers.push_back(buffer);
-    }
-  }
+
   return buffers;
 }
+
+void Module::Train(bool mode) {
+  training_ = mode;
+  for (auto &[_, module] : modules_) {
+    if (module != nullptr) {
+      module->Train(mode);
+    }
+  }
+}
+
+void Module::Eval() { Train(false); }
+
+bool Module::IsTraining() const { return training_; }
+
+bool Module::is_training() const { return training_; }
 
 std::vector<std::shared_ptr<Module>> Module::modules() {
   std::vector<std::shared_ptr<Module>> modules;
@@ -209,14 +276,18 @@ const Module &Module::module(const std::string &name) const {
 std::unordered_map<std::string, std::shared_ptr<Tensor>> Module::StateDict()
     const {
   std::unordered_map<std::string, std::shared_ptr<Tensor>> state;
-  for (auto &[name, param] : parameters_) {
-    state.emplace(name, param);
+  for (const auto &[name, param] : parameters_) {
+    if (param != nullptr) {
+      state.emplace(name, param);
+    }
   }
-  for (auto &[name, buffer] : buffers_) {
-    state.emplace(name, buffer);
+  for (const auto &[name, buffer] : buffers_) {
+    if (buffer != nullptr && !non_persistent_buffers_set_.contains(name)) {
+      state.emplace(name, buffer);
+    }
   }
-  for (auto &[name, module] : modules_) {
-    if (name.starts_with("__pp")) {
+  for (const auto &[name, module] : modules_) {
+    if (!module || name.starts_with("__pp")) {
       continue;
     }
     for (auto &[sub_name, param] : module->StateDict()) {
@@ -242,22 +313,28 @@ ShardedStateDict Module::BuildShardedStateDict(
 ShardedStateDict Module::BuildShardedStateDict(
     const ShardedStateDictBuildContext &context) const {
   ShardedStateDict sd;
-  for (auto &[name, param] : parameters_) {
+  for (const auto &[name, param] : parameters_) {
+    if (param == nullptr) {
+      continue;
+    }
     auto key = JoinStateDictKey(context.logical_prefix, name);
     auto info = MakeShardedTensor(key, param->Dtype(), param->Dims());
     info.local_key = JoinStateDictKey(context.local_prefix, name);
     info.local_tensor = param.get();
     sd.tensors.emplace(key, std::move(info));
   }
-  for (auto &[name, buffer] : buffers_) {
+  for (const auto &[name, buffer] : buffers_) {
+    if (buffer == nullptr || non_persistent_buffers_set_.contains(name)) {
+      continue;
+    }
     auto key = JoinStateDictKey(context.logical_prefix, name);
     auto info = MakeShardedTensor(key, buffer->Dtype(), buffer->Dims());
     info.local_key = JoinStateDictKey(context.local_prefix, name);
     info.local_tensor = buffer.get();
     sd.tensors.emplace(key, std::move(info));
   }
-  for (auto &[name, module] : modules_) {
-    if (name.starts_with("__pp")) {
+  for (const auto &[name, module] : modules_) {
+    if (!module || name.starts_with("__pp")) {
       continue;
     }
     auto child_sd = module->BuildShardedStateDict(
@@ -406,24 +483,34 @@ std::vector<std::shared_ptr<Tensor>> Module::operator()(
 }
 
 void Module::To(Device device) {
-  if (device == device_) {
-    return;
-  }
-
   std::unordered_map<std::string, std::shared_ptr<Tensor>> new_parameters;
   std::unordered_map<std::string, std::shared_ptr<Tensor>> new_buffers;
   for (auto &[name, param] : parameters_) {
-    new_parameters.emplace(name, std::make_shared<Tensor>(param->To(device)));
+    if (param == nullptr) {
+      new_parameters.emplace(name, nullptr);
+    } else if (param->GetDevice() == device) {
+      new_parameters.emplace(name, param);
+    } else {
+      new_parameters.emplace(name, std::make_shared<Tensor>(param->To(device)));
+    }
   }
   for (auto &[name, buffer] : buffers_) {
-    new_buffers.emplace(name, std::make_shared<Tensor>(buffer->To(device)));
+    if (buffer == nullptr) {
+      new_buffers.emplace(name, nullptr);
+    } else if (buffer->GetDevice() == device) {
+      new_buffers.emplace(name, buffer);
+    } else {
+      new_buffers.emplace(name, std::make_shared<Tensor>(buffer->To(device)));
+    }
   }
   parameters_ = std::move(new_parameters);
   buffers_ = std::move(new_buffers);
   device_ = device;
 
   for (auto &[_, module] : modules_) {
-    module->To(device);
+    if (module != nullptr) {
+      module->To(device);
+    }
   }
 }
 
@@ -431,22 +518,38 @@ void Module::To(DataType dtype) {
   std::unordered_map<std::string, std::shared_ptr<Tensor>> new_parameters;
   std::unordered_map<std::string, std::shared_ptr<Tensor>> new_buffers;
   for (auto &[name, param] : parameters_) {
-    new_parameters.emplace(name, std::make_shared<Tensor>(param->To(dtype)));
+    if (param == nullptr) {
+      new_parameters.emplace(name, nullptr);
+    } else if (IsFloatingPointDType(param->Dtype())) {
+      new_parameters.emplace(name, std::make_shared<Tensor>(param->To(dtype)));
+    } else {
+      new_parameters.emplace(name, param);
+    }
   }
   for (auto &[name, buffer] : buffers_) {
-    new_buffers.emplace(name, std::make_shared<Tensor>(buffer->To(dtype)));
+    if (buffer == nullptr) {
+      new_buffers.emplace(name, nullptr);
+    } else if (IsFloatingPointDType(buffer->Dtype())) {
+      new_buffers.emplace(name, std::make_shared<Tensor>(buffer->To(dtype)));
+    } else {
+      new_buffers.emplace(name, buffer);
+    }
   }
   parameters_ = std::move(new_parameters);
   buffers_ = std::move(new_buffers);
 
   for (auto &[_, layer] : modules_) {
-    layer->To(dtype);
+    if (layer != nullptr) {
+      layer->To(dtype);
+    }
   }
 }
 
 void Module::Apply(std::function<void(Module *)> fn) {
   for (auto &[_, module] : modules_) {
-    module->Apply(fn);
+    if (module != nullptr) {
+      module->Apply(fn);
+    }
   }
   fn(this);
 }

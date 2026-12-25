@@ -97,7 +97,9 @@ MNISTDataset::MNISTDataset(const std::string &dataset, bool train)
       label_file_(ReadSN3PascalVincentFile(
           std::format("{}/{}-labels-idx1-ubyte", dataset,
                       train ? kTrainPrefix : kTestPrefix))),
-      image_dims_(image_file_.dims.begin() + 1, image_file_.dims.end()),
+      image_dims_(
+          {std::accumulate(image_file_.dims.begin() + 1, image_file_.dims.end(),
+                           int64_t{1}, std::multiplies<int64_t>())}),
       label_dims_(label_file_.dims.begin() + 1, label_file_.dims.end()),
       image_size_in_bytes_(kSN3TypeToSize.at(image_file_.type) *
                            std::accumulate(image_dims_.begin(),

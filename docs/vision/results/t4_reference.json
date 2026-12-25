@@ -1,0 +1,122 @@
+{
+  "resnet18/init": {
+    "sha256": "42b4dc8c8dae926add4644703342c90e613b663c546100f2f008b18d214ee0cd",
+    "tensors": 102
+  },
+  "resnet18/step1": {
+    "sha256": "bc31e2c2515591d5023a2585f39e3bbc612e5e43bac4e6e8b3c2514beea9e078",
+    "tensors": 168
+  },
+  "resnet18/steps10": {
+    "sha256": "8da426d2106f3f6a8462266191478ec32d27ded7e40b963b7db4a271b94cdb03",
+    "tensors": 198
+  },
+  "resnet18/matrix_bs1_res32_train": {
+    "sha256": "b2ba9f908ecdd08fc281c99c7269a41f3abf795532d7de35f753efe3923c6971",
+    "tensors": 168
+  },
+  "resnet18/matrix_bs1_res32_eval": {
+    "sha256": "19bc6651736a0b253fd0190697a48a19ac0bfa9996e510033c586bbfa5bd7973",
+    "tensors": 168
+  },
+  "resnet18/matrix_bs1_res64_train": {
+    "sha256": "730852b9a65bee9a3f902580e4e477f9eaa25da07e68500d65084ff79ee289aa",
+    "tensors": 168
+  },
+  "resnet18/matrix_bs1_res64_eval": {
+    "sha256": "cf6391710533be88c57ca6f76db3bea4d5c2946a84fe8c8ae464e0145aa77b94",
+    "tensors": 168
+  },
+  "resnet18/matrix_bs8_res32_train": {
+    "sha256": "cc0f08d5179a491a348035caab74f27e3319e4e29deb3b38f9713e0c907d19ff",
+    "tensors": 168
+  },
+  "resnet18/matrix_bs8_res32_eval": {
+    "sha256": "f7fe5e34c53b5cc2fc49691649f130b6ea78d1177472c94c17faa91ae29ad3f8",
+    "tensors": 168
+  },
+  "resnet18/matrix_bs8_res64_train": {
+    "sha256": "7d84e1bbf41a7c9e5f108ebf9ab9525f4c154316ae70ddda7ac209aa8533114f",
+    "tensors": 168
+  },
+  "resnet18/matrix_bs8_res64_eval": {
+    "sha256": "5d86da773fcbe28ef732fb9fd67009a5565d77bc0695f815f2339f6e855c759a",
+    "tensors": 168
+  },
+  "resnet18/matrix_bs128_res32_train": {
+    "sha256": "f7cc73dbfd264488adf68b1ed8740be3551560c857ae0c439f7df2bf35f50656",
+    "tensors": 168
+  },
+  "resnet18/matrix_bs128_res32_eval": {
+    "sha256": "f854f78ad5a932a1d96df107f90ba01c41e799216768e47297c2b3376831e40e",
+    "tensors": 168
+  },
+  "resnet18/matrix_bs128_res64_train": {
+    "sha256": "86ef15b8d741cd49ab11aade5184a72f3a91acd9cac23dbec554b2ccc6fb7a5c",
+    "tensors": 168
+  },
+  "resnet18/matrix_bs128_res64_eval": {
+    "sha256": "0bbbeb05759657a15cb4ccb655c24f7847d08d09198617d00f48b5e69d769e46",
+    "tensors": 168
+  },
+  "mobilenetv2/init": {
+    "sha256": "9436a9accefd13bf02b09eceeac4e95bc8e9ee9e1a67d3211f8c692657c8d08a",
+    "tensors": 262
+  },
+  "mobilenetv2/step1": {
+    "sha256": "6e17d6b65e152a48d4dac1c07637d66aa7d3708f0b79658fd7cef6b23f41898f",
+    "tensors": 424
+  },
+  "mobilenetv2/steps10": {
+    "sha256": "c18bb2b796697e565cbd62e73067c8700ac26ef9b98d41600ee5bc97ea0385da",
+    "tensors": 454
+  },
+  "mobilenetv2/matrix_bs1_res32_train": {
+    "sha256": "851c1d3b5a3fee7bd6e54425ef75c0c19ff19c1e41db40f63a3e63171922f80f",
+    "tensors": 424
+  },
+  "mobilenetv2/matrix_bs1_res32_eval": {
+    "sha256": "b5debd176e4abe9d83a2a1071288fb6d693b32c6e5a74f00a54249fd4cd17d01",
+    "tensors": 424
+  },
+  "mobilenetv2/matrix_bs1_res64_train": {
+    "sha256": "a290691b7eb08bc20eced0cdc7a099fca7bf404eef4a56facfac55bece428917",
+    "tensors": 424
+  },
+  "mobilenetv2/matrix_bs1_res64_eval": {
+    "sha256": "c6e6c81b25e3dfddb8dce4ed15e76442e43361f9cbe7da7eb9d71722860142fa",
+    "tensors": 424
+  },
+  "mobilenetv2/matrix_bs8_res32_train": {
+    "sha256": "38d79997653f2d396974d7b618ca2b8a645cdef8c953330a1d656963b9fbe46a",
+    "tensors": 424
+  },
+  "mobilenetv2/matrix_bs8_res32_eval": {
+    "sha256": "e21f60264627087240811e42135b407965e03dac6fdbbfae62809bd5377e4635",
+    "tensors": 424
+  },
+  "mobilenetv2/matrix_bs8_res64_train": {
+    "sha256": "bc3eff87f921d8dac4a16f0d727a40afd25180cb66c814034cf9736cf6fab427",
+    "tensors": 424
+  },
+  "mobilenetv2/matrix_bs8_res64_eval": {
+    "sha256": "99b43809cff329c31225c3ab28b8ced752069d3505da89cbc8c434994512e015",
+    "tensors": 424
+  },
+  "mobilenetv2/matrix_bs128_res32_train": {
+    "sha256": "e604651712e0cc2ba1e18c155c0848e16ca09d37feb508bd29058f5adfddef1f",
+    "tensors": 424
+  },
+  "mobilenetv2/matrix_bs128_res32_eval": {
+    "sha256": "1d58ec0a9a69fd3abc30ec983365443e6aa2f190f27ce74900f316001b3fe2f1",
+    "tensors": 424
+  },
+  "mobilenetv2/matrix_bs128_res64_train": {
+    "sha256": "b890bf857134b56c681ad3a090a8ff4c89119be46a75872102c1ff2559c226ae",
+    "tensors": 424
+  },
+  "mobilenetv2/matrix_bs128_res64_eval": {
+    "sha256": "790a553e0310c62861709c38a0d26dc223efe611d2903cd079b09b021910ba0f",
+    "tensors": 424
+  }
+}

@@ -140,7 +140,10 @@ void Profiler::Reset() {
   current_tag_ = "Untagged";
 }
 
-void Profiler::SetTag(const std::string &tag) { current_tag_ = tag; }
+void Profiler::SetTag(const std::string &tag) {
+  std::lock_guard<std::mutex> lock(mtx_);
+  current_tag_ = tag;
+}
 
 void Profiler::ReportGroupedByRank(
     std::function<std::ostream &(int64_t)> get_os, SortBy sort_by) const {

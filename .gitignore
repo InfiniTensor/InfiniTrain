@@ -1,4 +1,5 @@
 build/
+build*/
 .cache/
 .vscode/
 
@@ -8,3 +9,7 @@ build/
 
 __pycache__/
 /data/
+
+example/cifar10/weights/*
+!example/cifar10/weights/.gitkeep
+!example/cifar10/weights/README.md

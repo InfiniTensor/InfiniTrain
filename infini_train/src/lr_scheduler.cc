@@ -18,6 +18,8 @@ namespace {
 constexpr char kLastStepStateKey[] = "last_step";
 constexpr char kRecoverLRStateKey[] = "recover_lr";
 constexpr char kBaseLRStateKey[] = "base_lr";
+constexpr char kCosineTMaxStateKey[] = "t_max";
+constexpr char kCosineEtaMinStateKey[] = "eta_min";
 constexpr char kSchedulerStatePrefix[] = "scheduler_";
 constexpr char kSchedulerStateSeparator[] = ".";
 
@@ -279,6 +281,71 @@ float LinearLR::GetChainedFormLR() const {
   const float denominator = start_factor_ * static_cast<float>(total_iters_) +
                             static_cast<float>(last_step_ - 1) * numerator;
   return lr * (1.0f + numerator / denominator);
+}
+
+// --- CosineAnnealingLR ---
+
+CosineAnnealingLR::CosineAnnealingLR(std::shared_ptr<Optimizer> optimizer,
+                                     int64_t t_max, float eta_min,
+                                     int64_t last_step)
+    : LRScheduler(std::move(optimizer), last_step),
+      t_max_(t_max),
+      eta_min_(eta_min) {
+  CHECK_GT(t_max_, 0) << "CosineAnnealingLR: T_max must be > 0.";
+}
+
+int64_t CosineAnnealingLR::t_max() const { return t_max_; }
+
+float CosineAnnealingLR::eta_min() const { return eta_min_; }
+
+float CosineAnnealingLR::GetClosedFormLR() const {
+  const double pi = std::numbers::pi_v<double>;
+  const double base = static_cast<double>(base_lr_);
+  const double eta = static_cast<double>(eta_min_);
+  const double ratio =
+      static_cast<double>(last_step_) / static_cast<double>(t_max_);
+  return static_cast<float>(eta +
+                            0.5 * (base - eta) * (1.0 + std::cos(pi * ratio)));
+}
+
+float CosineAnnealingLR::GetChainedFormLR() const {
+  const double pi = std::numbers::pi_v<double>;
+  const double eta = static_cast<double>(eta_min_);
+  const double base = static_cast<double>(base_lr_);
+  const double cur_lr = static_cast<double>(optimizer_->learning_rate());
+
+  if (last_step_ == 0) {
+    return static_cast<float>(cur_lr);
+  }
+  const int64_t period = 2 * t_max_;
+  const int64_t rem = ((last_step_ - 1 - t_max_) % period + period) % period;
+  if (rem == 0) {
+    return static_cast<float>(
+        eta + 0.5 * (base - eta) *
+                  (1.0 - std::cos(pi / static_cast<double>(t_max_))));
+  }
+  const double num = 1.0 + std::cos(pi * static_cast<double>(last_step_) /
+                                    static_cast<double>(t_max_));
+  const double den = 1.0 + std::cos(pi * static_cast<double>(last_step_ - 1) /
+                                    static_cast<double>(t_max_));
+  return static_cast<float>((num / den) * (cur_lr - eta) + eta);
+}
+
+LRSchedulerStateDict CosineAnnealingLR::StateDict() const {
+  LRSchedulerStateDict state = LRScheduler::StateDict();
+  state[kCosineTMaxStateKey] = t_max_;
+  state[kCosineEtaMinStateKey] = eta_min_;
+  return state;
+}
+
+void CosineAnnealingLR::LoadStateDict(const LRSchedulerStateDict &state) {
+  if (state.contains(kCosineTMaxStateKey)) {
+    t_max_ = std::get<int64_t>(state.at(kCosineTMaxStateKey));
+  }
+  if (state.contains(kCosineEtaMinStateKey)) {
+    eta_min_ = std::get<float>(state.at(kCosineEtaMinStateKey));
+  }
+  LRScheduler::LoadStateDict(state);
 }
 
 LambdaLR::LambdaLR(std::shared_ptr<Optimizer> optimizer,

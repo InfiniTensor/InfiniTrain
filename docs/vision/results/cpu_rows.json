@@ -1,0 +1,108 @@
+{
+  "flags": {
+    "threads": 4,
+    "batch_size": 8,
+    "seed": 2026,
+    "warmup_iters": 2,
+    "bench_iters": 5
+  },
+  "median_images_per_sec": {
+    "local": {
+      "resnet18": {
+        "before": 15.74087373654893,
+        "after": 17.476750460403146
+      },
+      "mobilenetv2": {
+        "before": 30.48397114692131,
+        "after": 30.37228832413306
+      }
+    },
+    "native": {
+      "resnet18": {
+        "before": 27.375322515518388,
+        "after": 31.34157616786548
+      },
+      "mobilenetv2": {
+        "before": 35.63188697565451,
+        "after": 35.69978267757295
+      }
+    }
+  },
+  "mean_ms_per_step": {
+    "local": {
+      "resnet18": {
+        "before": [
+          523.973,
+          497.806,
+          508.231
+        ],
+        "after": [
+          457.751,
+          419.476,
+          467.424
+        ]
+      },
+      "mobilenetv2": {
+        "before": [
+          260.187,
+          262.433,
+          272.709
+        ],
+        "after": [
+          263.398,
+          260.32,
+          266.563
+        ]
+      }
+    },
+    "native": {
+      "resnet18": {
+        "before": [
+          292.234,
+          306.595,
+          290.735
+        ],
+        "after": [
+          250.008,
+          255.252,
+          259.449
+        ]
+      },
+      "mobilenetv2": {
+        "before": [
+          221.87,
+          224.518,
+          238.027
+        ],
+        "after": [
+          223.031,
+          224.821,
+          224.091
+        ]
+      }
+    }
+  },
+  "tensor_checks": [
+    {
+      "name": "generic_rn",
+      "before": "5b1922e40b931e8409e2e4b45fabc9a085e1a9e9225921488a86c4f51ece2727",
+      "after": "5b1922e40b931e8409e2e4b45fabc9a085e1a9e9225921488a86c4f51ece2727",
+      "counts": [
+        2336,
+        2336
+      ],
+      "different": 0
+    },
+    {
+      "name": "generic_mb",
+      "before": "393f3cf3e5fc602ad60887ed885777431bb93018f142a5a5ff80d1c2c2cee801",
+      "after": "393f3cf3e5fc602ad60887ed885777431bb93018f142a5a5ff80d1c2c2cee801",
+      "counts": [
+        5920,
+        5920
+      ],
+      "different": 0
+    }
+  ],
+  "raw_csv_sha256": "87734ac752804dc8b0972b2e49f15ec75febabfcd4ee361d0b731bbdfc3b71a6"
+}

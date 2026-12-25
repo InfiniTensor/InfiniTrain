@@ -112,7 +112,8 @@ void CudaGuardImpl::SetDevice(Device device) const {
 
 int CudaGuardImpl::DeviceCount() const {
   int device_count = 0;
-  CUDA_DRIVER_CHECK(cuDeviceGetCount(&device_count));
+  // Device discovery can precede the first CUDA runtime call.
+  CUDA_CHECK(cudaGetDeviceCount(&device_count));
   return device_count;
 }
 

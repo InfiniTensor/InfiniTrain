@@ -1,0 +1,1237 @@
+{
+  "provenance": {
+    "python_version": "3.12.3",
+    "torch_version": "2.10.0a0+b4e4ee81d3.nv25.12",
+    "cuda_version": "13.1",
+    "cudnn_version": 91700,
+    "nccl_version": [
+      2,
+      28,
+      9
+    ],
+    "gpu_name": "NVIDIA GeForce RTX 5090",
+    "gpu_count": 2,
+    "total_vram_bytes_per_gpu": 33711521792,
+    "total_vram_bytes_aggregate": 67423043584,
+    "compute_capability": [
+      12,
+      0
+    ],
+    "interconnect_topology": "NODE (PCIe interconnect within NUMA node 1)",
+    "cpu_count_os": 384,
+    "cudnn_workspace_bytes_default_5090": 4213940224,
+    "cudnn_workspace_mib_default_5090": 4018.73,
+    "cudnn_workspace_mib_cap": 4096,
+    "allow_tf32": false,
+    "seed": 2026,
+    "results_archive_sha256": "0008c31d639fcab9df38b8c109658906a52617a5354359ad1d81c9d7ac3a907f",
+    "verified_sources_and_binaries_sha256": {
+      "infini_train/src/kernels/cpu/slice.cc": "617beaa546cc892ecd000535c51d725410929ea82e02b43f52ce114201bb45c6",
+      "infini_train/src/profiler.cc": "339adda2061db8bf8f356626c8e6d199a1f7b6a00ea843d7d61d2d51fda7b9af",
+      "example/cifar10/main.cc": "94b06b19ddc18d4a02f03b6db795bbb5ffcb5a0ffe5dfd7e250ab73d84db6358",
+      "tests/distributed/test_ddp_vision.cc": "bbaefc13b086d85bad19ee56d67f21e342533f26c6b34a4e5b455c3f99e85a96",
+      "scripts/pytorch_ref/check_train_resume.py": "276c6889ffb3851eea9c36c7ac5d298ee9b0ab05d8de46dcb3b09cbb650fcc2f",
+      "scripts/pytorch_ref/test_ddp.py": "1cdbce8ab14c531ebc4b2a7c3a949c3b6c287107a0b90e4bc363b7b9fb1e1b17",
+      "build/cifar10": "9b4bc6e1542a0d6eaf3adb1802a708912e7ec25c36e1813c5be39bf699d18cf6",
+      "build/infini_run": "4e553476990829abc25764a50beb00dcd944759ae13fe7bc9807fb0cf9ab12d0"
+    },
+    "benchmark_warmup_iters": 5,
+    "benchmark_measure_iters": 30,
+    "benchmark_rounds": 3
+  },
+  "ci_and_test_gates": {
+    "clang_format_16": {
+      "checked_files": 376,
+      "failed_files": 0
+    },
+    "black": {
+      "checked_files": 39,
+      "failed_files": 0
+    },
+    "clang_tidy_18_with_plugin": {
+      "compile_commands": 223,
+      "unique_diagnostics": 0,
+      "raw_diagnostics": 0
+    },
+    "iwyu_0_21_clang_17": {
+      "translation_units": 199,
+      "diagnostics": 0
+    },
+    "ctest_cuda_2gpu": {
+      "total": 368,
+      "passed": 348,
+      "skipped": 20,
+      "failed": 0,
+      "note": "DdpVisionCUDA.TwoGpuEquivalence executed and passed on physical 2x RTX 5090 (vs auto-skipped on 1-GPU)."
+    },
+    "ctest_cpu_release": {
+      "total": 342,
+      "passed": 322,
+      "skipped": 20,
+      "failed": 0
+    },
+    "gtest_ddp_vision_repeat3": {
+      "repetitions": 3,
+      "tests_per_repetition": 3,
+      "all_passed": true
+    },
+    "python_unittests_dual5090": {
+      "ran": 34,
+      "passed": 34,
+      "failed": 0
+    }
+  },
+  "ddp_correctness": {
+    "official_check_ddp": {
+      "shards": {
+        "ranks": 2,
+        "per_rank": 25000,
+        "union": 50000,
+        "intersection": 0
+      },
+      "resnet18": {
+        "exit_code": 0,
+        "eval_rank0": {
+          "checks": 62,
+          "passed": 62,
+          "max_abs": 1.0058283805847168e-07
+        },
+        "eval_rank1": {
+          "checks": 62,
+          "passed": 62,
+          "max_abs": 1.0058283805847168e-07
+        },
+        "train_rank0": {
+          "checks": 63,
+          "passed": 63,
+          "max_abs": 0.0
+        },
+        "train_rank1": {
+          "checks": 63,
+          "passed": 63,
+          "max_abs": 0.0
+        },
+        "checkpoint_exact": true
+      },
+      "mobilenetv2": {
+        "exit_code": 0,
+        "eval_rank0": {
+          "checks": 158,
+          "passed": 158,
+          "max_abs": 9.313225746154785e-10
+        },
+        "eval_rank1": {
+          "checks": 158,
+          "passed": 158,
+          "max_abs": 9.313225746154785e-10
+        },
+        "train_rank0": {
+          "checks": 159,
+          "passed": 159,
+          "max_abs": 0.0
+        },
+        "train_rank1": {
+          "checks": 159,
+          "passed": 159,
+          "max_abs": 0.0
+        },
+        "checkpoint_exact": true
+      },
+      "all_passed": true
+    },
+    "single_process_multithread_2gpu": {
+      "resnet18": {
+        "mode": "single_process_multithread_nthread2",
+        "eval_max_abs": 1.005828e-07,
+        "train_max_abs": 0.0,
+        "tol_max_abs": 1e-05,
+        "status": "PASS"
+      },
+      "mobilenetv2": {
+        "mode": "single_process_multithread_nthread2",
+        "eval_max_abs": 9.313226e-10,
+        "train_max_abs": 0.0,
+        "tol_max_abs": 1e-05,
+        "status": "PASS"
+      }
+    },
+    "step_schedule_2gpu_cold_resume": {
+      "resnet18": {
+        "world_size": 2,
+        "schedule": "step",
+        "mismatched_files": {
+          "2": [],
+          "4": []
+        },
+        "mismatched_traces": {
+          "2": [],
+          "4": [],
+          "8": []
+        },
+        "final_sha256": {
+          "lr_scheduler.ckpt": "87d978e3ffefce56de4be9fa64f4912a6fdf9de9d48e6fd0a0e38b4fae136f46",
+          "metadata.json": "7a33e07880b62d49d8adad3a76e07cc26e5ff090ad523f1789283307fe273043",
+          "rank_000000/model.ckpt": "588edbd58d22fd55431cc4a4df5d7d413773cfd80de672045f9bb7edcba4e295",
+          "rank_000000/optimizer.ckpt": "8fa636d01e085d1673bea94905caa00940ca24d9c9f0d2f1a38461eadd8ad354",
+          "rng_state_rank_000000.ckpt": "e27c17646f6dcbe0ac33f515173c3391c447305afd45e55eead38c6dd08747fc",
+          "rng_state_rank_000001.ckpt": "b901d0ac548f0494a1b4c59ad29266948b6346a4abde49409fa38332088c23d8",
+          "trainer_state.json": "38a2832369e6a504ce7fc7ce677fc148962e8a9603a20adc95e5dc2c5c673537"
+        },
+        "exact": true
+      },
+      "mobilenetv2": {
+        "world_size": 2,
+        "schedule": "step",
+        "mismatched_files": {
+          "2": [],
+          "4": []
+        },
+        "mismatched_traces": {
+          "2": [],
+          "4": [],
+          "8": []
+        },
+        "final_sha256": {
+          "lr_scheduler.ckpt": "87d978e3ffefce56de4be9fa64f4912a6fdf9de9d48e6fd0a0e38b4fae136f46",
+          "metadata.json": "a7425a4e5958eecbbdf586d6488b85fcd4d99627656704373f900654809da973",
+          "rank_000000/model.ckpt": "f28d0409d897359afc03be37a47dae9c55d6566ab4605b9e02c00e02afb07a1e",
+          "rank_000000/optimizer.ckpt": "faf63bda607fa185abdc761ca25acc38efd7c4be72591f359c6b9d01736d46f3",
+          "rng_state_rank_000000.ckpt": "2cf0a7afe8323f5e6cf63b68184b4aceeb8301d329f674de7ecd011fc3cb4909",
+          "rng_state_rank_000001.ckpt": "86ef61336ab955973c397e39045381ca206511b3ba65ed2831a1b59f13b43777",
+          "trainer_state.json": "38a2832369e6a504ce7fc7ce677fc148962e8a9603a20adc95e5dc2c5c673537"
+        },
+        "exact": true
+      }
+    },
+    "golden_ddp_vs_single_gpu_and_pytorch": {
+      "all_vs_single_gpu_passed": true,
+      "models": {
+        "resnet18": {
+          "checks": 63,
+          "vs_single_gpu_passed": 63,
+          "max_abs_vs_single_gpu": 0.0,
+          "loss_abs_vs_pytorch_fp32": 0.0,
+          "vs_pytorch_rel_l2_passed": 9,
+          "max_abs_vs_pytorch_fp32": 0.0032569654285907745,
+          "max_rel_l2_vs_pytorch_fp32": 0.010733981036558404
+        },
+        "mobilenetv2": {
+          "checks": 159,
+          "vs_single_gpu_passed": 159,
+          "max_abs_vs_single_gpu": 0.0,
+          "loss_abs_vs_pytorch_fp32": 0.0,
+          "vs_pytorch_rel_l2_passed": 142,
+          "max_abs_vs_pytorch_fp32": 7.271766662597656e-06,
+          "max_rel_l2_vs_pytorch_fp32": 1.1566906638877226
+        }
+      }
+    }
+  },
+  "scaling_summary": {
+    "total_configurations": 24,
+    "configurations_ge_1_5x_weak_scaling": 23,
+    "min_weak_scaling_speedup": 1.4069,
+    "max_weak_scaling_speedup": 1.949,
+    "max_weak_scaling_efficiency_pct": 97.45,
+    "max_strong_scaling_speedup_same_global_bs": 1.7884,
+    "peak_2gpu_throughput_img_s": 43629.0
+  },
+  "scaling_3round_1gpu_vs_2gpu": {
+    "float32": {
+      "resnet18": [
+        {
+          "per_rank_batch_size": 32,
+          "global_batch_size_2gpu": 64,
+          "conv_backend": "cudnn",
+          "native_1gpu_rounds_img_s": [
+            7023.8,
+            7008.0,
+            6948.3
+          ],
+          "native_1gpu_median_img_s": 7008.0,
+          "native_1gpu_median_ms": 4.566,
+          "native_1gpu_peak_gpu_mem_mb": 1440.0,
+          "native_2gpu_rounds_img_s": [
+            9813.8,
+            9948.5,
+            9859.4
+          ],
+          "native_2gpu_median_img_s": 9859.4,
+          "native_2gpu_median_ms": 6.491,
+          "native_2gpu_peak_gpu_mem_mb": 1472.0,
+          "torch_1gpu_rounds_img_s": [
+            7121.34,
+            7092.7,
+            7109.47
+          ],
+          "torch_1gpu_median_img_s": 7109.47,
+          "torch_2gpu_rounds_img_s": [
+            11325.15,
+            11359.42,
+            11594.53
+          ],
+          "torch_2gpu_median_img_s": 11359.42,
+          "torch_2gpu_max_alloc_mb": 388.27,
+          "weak_scaling_speedup_2gpu_vs_1gpu": 1.4069,
+          "weak_scaling_efficiency_pct": 70.34,
+          "strong_scaling_1gpu_ref_batch_size": 64,
+          "strong_scaling_speedup_at_global_bs": 0.942,
+          "ratio_native_2gpu_vs_torch_2gpu": 0.8679,
+          "torch_weak_scaling_speedup_2gpu_vs_1gpu": 1.5978
+        },
+        {
+          "per_rank_batch_size": 64,
+          "global_batch_size_2gpu": 128,
+          "conv_backend": "cudnn",
+          "native_1gpu_rounds_img_s": [
+            10761.7,
+            10466.3,
+            10455.7
+          ],
+          "native_1gpu_median_img_s": 10466.3,
+          "native_1gpu_median_ms": 6.115,
+          "native_1gpu_peak_gpu_mem_mb": 1728.0,
+          "native_2gpu_rounds_img_s": [
+            16908.5,
+            16753.4,
+            16626.9
+          ],
+          "native_2gpu_median_img_s": 16753.4,
+          "native_2gpu_median_ms": 7.64,
+          "native_2gpu_peak_gpu_mem_mb": 1792.0,
+          "torch_1gpu_rounds_img_s": [
+            9968.62,
+            10143.24,
+            10149.2
+          ],
+          "torch_1gpu_median_img_s": 10143.24,
+          "torch_2gpu_rounds_img_s": [
+            14139.16,
+            14056.55,
+            14372.76
+          ],
+          "torch_2gpu_median_img_s": 14139.16,
+          "torch_2gpu_max_alloc_mb": 547.45,
+          "weak_scaling_speedup_2gpu_vs_1gpu": 1.6007,
+          "weak_scaling_efficiency_pct": 80.03,
+          "strong_scaling_1gpu_ref_batch_size": 128,
+          "strong_scaling_speedup_at_global_bs": 1.3666,
+          "ratio_native_2gpu_vs_torch_2gpu": 1.1849,
+          "torch_weak_scaling_speedup_2gpu_vs_1gpu": 1.3939
+        },
+        {
+          "per_rank_batch_size": 128,
+          "global_batch_size_2gpu": 256,
+          "conv_backend": "cudnn",
+          "native_1gpu_rounds_img_s": [
+            12330.9,
+            12259.2,
+            12258.6
+          ],
+          "native_1gpu_median_img_s": 12259.2,
+          "native_1gpu_median_ms": 10.441,
+          "native_1gpu_peak_gpu_mem_mb": 2304.0,
+          "native_2gpu_rounds_img_s": [
+            22178.2,
+            21947.7,
+            22161.6
+          ],
+          "native_2gpu_median_img_s": 22161.6,
+          "native_2gpu_median_ms": 11.552,
+          "native_2gpu_peak_gpu_mem_mb": 2368.0,
+          "torch_1gpu_rounds_img_s": [
+            11533.82,
+            11500.56,
+            11538.73
+          ],
+          "torch_1gpu_median_img_s": 11533.82,
+          "torch_2gpu_rounds_img_s": [
+            21747.39,
+            21829.91,
+            21886.88
+          ],
+          "torch_2gpu_median_img_s": 21829.91,
+          "torch_2gpu_max_alloc_mb": 836.66,
+          "weak_scaling_speedup_2gpu_vs_1gpu": 1.8078,
+          "weak_scaling_efficiency_pct": 90.39,
+          "strong_scaling_1gpu_ref_batch_size": 256,
+          "strong_scaling_speedup_at_global_bs": 1.7808,
+          "ratio_native_2gpu_vs_torch_2gpu": 1.0152,
+          "torch_weak_scaling_speedup_2gpu_vs_1gpu": 1.8927
+        },
+        {
+          "per_rank_batch_size": 256,
+          "global_batch_size_2gpu": 512,
+          "conv_backend": "cudnn",
+          "native_1gpu_rounds_img_s": [
+            12457.1,
+            12416.2,
+            12444.4
+          ],
+          "native_1gpu_median_img_s": 12444.4,
+          "native_1gpu_median_ms": 20.572,
+          "native_1gpu_peak_gpu_mem_mb": 3424.0,
+          "native_2gpu_rounds_img_s": [
+            24289.6,
+            24216.9,
+            24254.3
+          ],
+          "native_2gpu_median_img_s": 24254.3,
+          "native_2gpu_median_ms": 21.11,
+          "native_2gpu_peak_gpu_mem_mb": 3488.0,
+          "torch_1gpu_rounds_img_s": [
+            10658.78,
+            10648.75,
+            10637.04
+          ],
+          "torch_1gpu_median_img_s": 10648.75,
+          "torch_2gpu_rounds_img_s": [
+            20721.05,
+            20688.55,
+            20716.36
+          ],
+          "torch_2gpu_median_img_s": 20716.36,
+          "torch_2gpu_max_alloc_mb": 1387.0,
+          "weak_scaling_speedup_2gpu_vs_1gpu": 1.949,
+          "weak_scaling_efficiency_pct": 97.45,
+          "strong_scaling_1gpu_ref_batch_size": null,
+          "strong_scaling_speedup_at_global_bs": null,
+          "ratio_native_2gpu_vs_torch_2gpu": 1.1708,
+          "torch_weak_scaling_speedup_2gpu_vs_1gpu": 1.9454
+        }
+      ],
+      "mobilenetv2": [
+        {
+          "per_rank_batch_size": 32,
+          "global_batch_size_2gpu": 64,
+          "conv_backend": "cudnn",
+          "native_1gpu_rounds_img_s": [
+            4611.0,
+            4624.5,
+            4617.4
+          ],
+          "native_1gpu_median_img_s": 4617.4,
+          "native_1gpu_median_ms": 6.93,
+          "native_1gpu_peak_gpu_mem_mb": 1600.0,
+          "native_2gpu_rounds_img_s": [
+            7921.8,
+            7983.8,
+            7994.7
+          ],
+          "native_2gpu_median_img_s": 7983.8,
+          "native_2gpu_median_ms": 8.016,
+          "native_2gpu_peak_gpu_mem_mb": 1600.0,
+          "torch_1gpu_rounds_img_s": [
+            3865.73,
+            3840.21,
+            3851.78
+          ],
+          "torch_1gpu_median_img_s": 3851.78,
+          "torch_2gpu_rounds_img_s": [
+            5576.9,
+            5563.39,
+            5543.52
+          ],
+          "torch_2gpu_median_img_s": 5563.39,
+          "torch_2gpu_max_alloc_mb": 645.21,
+          "weak_scaling_speedup_2gpu_vs_1gpu": 1.7291,
+          "weak_scaling_efficiency_pct": 86.45,
+          "strong_scaling_1gpu_ref_batch_size": 64,
+          "strong_scaling_speedup_at_global_bs": 0.9465,
+          "ratio_native_2gpu_vs_torch_2gpu": 1.4351,
+          "torch_weak_scaling_speedup_2gpu_vs_1gpu": 1.4444
+        },
+        {
+          "per_rank_batch_size": 64,
+          "global_batch_size_2gpu": 128,
+          "conv_backend": "cudnn",
+          "native_1gpu_rounds_img_s": [
+            8435.2,
+            8433.1,
+            8463.6
+          ],
+          "native_1gpu_median_img_s": 8435.2,
+          "native_1gpu_median_ms": 7.587,
+          "native_1gpu_peak_gpu_mem_mb": 2272.0,
+          "native_2gpu_rounds_img_s": [
+            14887.4,
+            14972.2,
+            14969.6
+          ],
+          "native_2gpu_median_img_s": 14969.6,
+          "native_2gpu_median_ms": 8.551,
+          "native_2gpu_peak_gpu_mem_mb": 2272.0,
+          "torch_1gpu_rounds_img_s": [
+            7701.08,
+            7666.33,
+            7707.18
+          ],
+          "torch_1gpu_median_img_s": 7701.08,
+          "torch_2gpu_rounds_img_s": [
+            10995.07,
+            10936.28,
+            12336.8
+          ],
+          "torch_2gpu_median_img_s": 10995.07,
+          "torch_2gpu_max_alloc_mb": 1225.99,
+          "weak_scaling_speedup_2gpu_vs_1gpu": 1.7747,
+          "weak_scaling_efficiency_pct": 88.73,
+          "strong_scaling_1gpu_ref_batch_size": 128,
+          "strong_scaling_speedup_at_global_bs": 1.6178,
+          "ratio_native_2gpu_vs_torch_2gpu": 1.3615,
+          "torch_weak_scaling_speedup_2gpu_vs_1gpu": 1.4277
+        },
+        {
+          "per_rank_batch_size": 128,
+          "global_batch_size_2gpu": 256,
+          "conv_backend": "cudnn",
+          "native_1gpu_rounds_img_s": [
+            9253.1,
+            9222.5,
+            9263.6
+          ],
+          "native_1gpu_median_img_s": 9253.1,
+          "native_1gpu_median_ms": 13.833,
+          "native_1gpu_peak_gpu_mem_mb": 3648.0,
+          "native_2gpu_rounds_img_s": [
+            17175.5,
+            17145.5,
+            17187.8
+          ],
+          "native_2gpu_median_img_s": 17175.5,
+          "native_2gpu_median_ms": 14.905,
+          "native_2gpu_peak_gpu_mem_mb": 3648.0,
+          "torch_1gpu_rounds_img_s": [
+            9838.24,
+            9822.36,
+            9831.99
+          ],
+          "torch_1gpu_median_img_s": 9831.99,
+          "torch_2gpu_rounds_img_s": [
+            18280.62,
+            18324.94,
+            17793.03
+          ],
+          "torch_2gpu_median_img_s": 18280.62,
+          "torch_2gpu_max_alloc_mb": 2397.79,
+          "weak_scaling_speedup_2gpu_vs_1gpu": 1.8562,
+          "weak_scaling_efficiency_pct": 92.81,
+          "strong_scaling_1gpu_ref_batch_size": 256,
+          "strong_scaling_speedup_at_global_bs": 1.7884,
+          "ratio_native_2gpu_vs_torch_2gpu": 0.9395,
+          "torch_weak_scaling_speedup_2gpu_vs_1gpu": 1.8593
+        },
+        {
+          "per_rank_batch_size": 256,
+          "global_batch_size_2gpu": 512,
+          "conv_backend": "cudnn",
+          "native_1gpu_rounds_img_s": [
+            9603.7,
+            9577.5,
+            9610.0
+          ],
+          "native_1gpu_median_img_s": 9603.7,
+          "native_1gpu_median_ms": 26.656,
+          "native_1gpu_peak_gpu_mem_mb": 6336.0,
+          "native_2gpu_rounds_img_s": [
+            18381.8,
+            18335.1,
+            18372.0
+          ],
+          "native_2gpu_median_img_s": 18372.0,
+          "native_2gpu_median_ms": 27.869,
+          "native_2gpu_peak_gpu_mem_mb": 6368.0,
+          "torch_1gpu_rounds_img_s": [
+            9487.56,
+            9474.37,
+            9475.03
+          ],
+          "torch_1gpu_median_img_s": 9475.03,
+          "torch_2gpu_rounds_img_s": [
+            18257.95,
+            18269.21,
+            18301.61
+          ],
+          "torch_2gpu_median_img_s": 18269.21,
+          "torch_2gpu_max_alloc_mb": 4747.74,
+          "weak_scaling_speedup_2gpu_vs_1gpu": 1.913,
+          "weak_scaling_efficiency_pct": 95.65,
+          "strong_scaling_1gpu_ref_batch_size": null,
+          "strong_scaling_speedup_at_global_bs": null,
+          "ratio_native_2gpu_vs_torch_2gpu": 1.0056,
+          "torch_weak_scaling_speedup_2gpu_vs_1gpu": 1.9281
+        }
+      ]
+    },
+    "float16": {
+      "resnet18": [
+        {
+          "per_rank_batch_size": 32,
+          "global_batch_size_2gpu": 64,
+          "conv_backend": "cudnn",
+          "native_1gpu_rounds_img_s": [
+            5351.1,
+            5203.8,
+            5189.8
+          ],
+          "native_1gpu_median_img_s": 5203.8,
+          "native_1gpu_median_ms": 6.149,
+          "native_1gpu_peak_gpu_mem_mb": 1376.0,
+          "native_2gpu_rounds_img_s": [
+            9366.5,
+            9050.7,
+            9480.0
+          ],
+          "native_2gpu_median_img_s": 9366.5,
+          "native_2gpu_median_ms": 6.833,
+          "native_2gpu_peak_gpu_mem_mb": 1440.0,
+          "torch_1gpu_rounds_img_s": [
+            5956.96,
+            6046.15,
+            6033.52
+          ],
+          "torch_1gpu_median_img_s": 6033.52,
+          "torch_2gpu_rounds_img_s": [
+            9197.93,
+            9166.61,
+            9240.58
+          ],
+          "torch_2gpu_median_img_s": 9197.93,
+          "torch_2gpu_max_alloc_mb": 307.23,
+          "weak_scaling_speedup_2gpu_vs_1gpu": 1.7999,
+          "weak_scaling_efficiency_pct": 90.0,
+          "strong_scaling_1gpu_ref_batch_size": 64,
+          "strong_scaling_speedup_at_global_bs": 0.8267,
+          "ratio_native_2gpu_vs_torch_2gpu": 1.0183,
+          "torch_weak_scaling_speedup_2gpu_vs_1gpu": 1.5245
+        },
+        {
+          "per_rank_batch_size": 64,
+          "global_batch_size_2gpu": 128,
+          "conv_backend": "cudnn",
+          "native_1gpu_rounds_img_s": [
+            11395.9,
+            11330.5,
+            11322.3
+          ],
+          "native_1gpu_median_img_s": 11330.5,
+          "native_1gpu_median_ms": 5.648,
+          "native_1gpu_peak_gpu_mem_mb": 1632.0,
+          "native_2gpu_rounds_img_s": [
+            19900.3,
+            19863.4,
+            19887.1
+          ],
+          "native_2gpu_median_img_s": 19887.1,
+          "native_2gpu_median_ms": 6.436,
+          "native_2gpu_peak_gpu_mem_mb": 1664.0,
+          "torch_1gpu_rounds_img_s": [
+            11135.98,
+            11346.81,
+            11825.1
+          ],
+          "torch_1gpu_median_img_s": 11346.81,
+          "torch_2gpu_rounds_img_s": [
+            15990.99,
+            10831.42,
+            19102.83
+          ],
+          "torch_2gpu_median_img_s": 15990.99,
+          "torch_2gpu_max_alloc_mb": 379.43,
+          "weak_scaling_speedup_2gpu_vs_1gpu": 1.7552,
+          "weak_scaling_efficiency_pct": 87.76,
+          "strong_scaling_1gpu_ref_batch_size": 128,
+          "strong_scaling_speedup_at_global_bs": 0.8857,
+          "ratio_native_2gpu_vs_torch_2gpu": 1.2436,
+          "torch_weak_scaling_speedup_2gpu_vs_1gpu": 1.4093
+        },
+        {
+          "per_rank_batch_size": 128,
+          "global_batch_size_2gpu": 256,
+          "conv_backend": "cudnn",
+          "native_1gpu_rounds_img_s": [
+            22454.8,
+            22508.2,
+            22400.8
+          ],
+          "native_1gpu_median_img_s": 22454.8,
+          "native_1gpu_median_ms": 5.7,
+          "native_1gpu_peak_gpu_mem_mb": 2080.0,
+          "native_2gpu_rounds_img_s": [
+            34427.9,
+            34375.3,
+            34461.3
+          ],
+          "native_2gpu_median_img_s": 34427.9,
+          "native_2gpu_median_ms": 7.436,
+          "native_2gpu_peak_gpu_mem_mb": 2112.0,
+          "torch_1gpu_rounds_img_s": [
+            18699.7,
+            18752.9,
+            18664.47
+          ],
+          "torch_1gpu_median_img_s": 18699.7,
+          "torch_2gpu_rounds_img_s": [
+            21346.07,
+            21209.59,
+            28650.3
+          ],
+          "torch_2gpu_median_img_s": 21346.07,
+          "torch_2gpu_max_alloc_mb": 525.56,
+          "weak_scaling_speedup_2gpu_vs_1gpu": 1.5332,
+          "weak_scaling_efficiency_pct": 76.66,
+          "strong_scaling_1gpu_ref_batch_size": 256,
+          "strong_scaling_speedup_at_global_bs": 1.3584,
+          "ratio_native_2gpu_vs_torch_2gpu": 1.6128,
+          "torch_weak_scaling_speedup_2gpu_vs_1gpu": 1.1415
+        },
+        {
+          "per_rank_batch_size": 256,
+          "global_batch_size_2gpu": 512,
+          "conv_backend": "cudnn",
+          "native_1gpu_rounds_img_s": [
+            25344.4,
+            25356.6,
+            25304.2
+          ],
+          "native_1gpu_median_img_s": 25344.4,
+          "native_1gpu_median_ms": 10.101,
+          "native_1gpu_peak_gpu_mem_mb": 2944.0,
+          "native_2gpu_rounds_img_s": [
+            42398.0,
+            42391.6,
+            42354.0
+          ],
+          "native_2gpu_median_img_s": 42391.6,
+          "native_2gpu_median_ms": 12.078,
+          "native_2gpu_peak_gpu_mem_mb": 3008.0,
+          "torch_1gpu_rounds_img_s": [
+            24720.69,
+            24726.32,
+            24633.08
+          ],
+          "torch_1gpu_median_img_s": 24720.69,
+          "torch_2gpu_rounds_img_s": [
+            44689.27,
+            44443.05,
+            45217.98
+          ],
+          "torch_2gpu_median_img_s": 44689.27,
+          "torch_2gpu_max_alloc_mb": 814.15,
+          "weak_scaling_speedup_2gpu_vs_1gpu": 1.6726,
+          "weak_scaling_efficiency_pct": 83.63,
+          "strong_scaling_1gpu_ref_batch_size": null,
+          "strong_scaling_speedup_at_global_bs": null,
+          "ratio_native_2gpu_vs_torch_2gpu": 0.9486,
+          "torch_weak_scaling_speedup_2gpu_vs_1gpu": 1.8078
+        }
+      ],
+      "mobilenetv2": [
+        {
+          "per_rank_batch_size": 32,
+          "global_batch_size_2gpu": 64,
+          "conv_backend": "auto",
+          "native_1gpu_rounds_img_s": [
+            3010.5,
+            3032.0,
+            3029.8
+          ],
+          "native_1gpu_median_img_s": 3029.8,
+          "native_1gpu_median_ms": 10.562,
+          "native_1gpu_peak_gpu_mem_mb": 1312.0,
+          "native_2gpu_rounds_img_s": [
+            5424.1,
+            5444.3,
+            5348.9
+          ],
+          "native_2gpu_median_img_s": 5424.1,
+          "native_2gpu_median_ms": 11.799,
+          "native_2gpu_peak_gpu_mem_mb": 1312.0,
+          "torch_1gpu_rounds_img_s": [
+            2823.6,
+            2908.7,
+            2896.8
+          ],
+          "torch_1gpu_median_img_s": 2896.8,
+          "torch_2gpu_rounds_img_s": [
+            4457.39,
+            4472.25,
+            4927.77
+          ],
+          "torch_2gpu_median_img_s": 4472.25,
+          "torch_2gpu_max_alloc_mb": 351.14,
+          "weak_scaling_speedup_2gpu_vs_1gpu": 1.7903,
+          "weak_scaling_efficiency_pct": 89.51,
+          "strong_scaling_1gpu_ref_batch_size": 64,
+          "strong_scaling_speedup_at_global_bs": 0.9086,
+          "ratio_native_2gpu_vs_torch_2gpu": 1.2128,
+          "torch_weak_scaling_speedup_2gpu_vs_1gpu": 1.5439
+        },
+        {
+          "per_rank_batch_size": 64,
+          "global_batch_size_2gpu": 128,
+          "conv_backend": "auto",
+          "native_1gpu_rounds_img_s": [
+            5917.3,
+            5969.8,
+            5996.6
+          ],
+          "native_1gpu_median_img_s": 5969.8,
+          "native_1gpu_median_ms": 10.721,
+          "native_1gpu_peak_gpu_mem_mb": 1696.0,
+          "native_2gpu_rounds_img_s": [
+            8762.6,
+            10391.1,
+            9832.3
+          ],
+          "native_2gpu_median_img_s": 9832.3,
+          "native_2gpu_median_ms": 13.018,
+          "native_2gpu_peak_gpu_mem_mb": 1728.0,
+          "torch_1gpu_rounds_img_s": [
+            5753.25,
+            5745.8,
+            5754.17
+          ],
+          "torch_1gpu_median_img_s": 5753.25,
+          "torch_2gpu_rounds_img_s": [
+            8764.47,
+            8851.16,
+            9727.59
+          ],
+          "torch_2gpu_median_img_s": 8851.16,
+          "torch_2gpu_max_alloc_mb": 650.61,
+          "weak_scaling_speedup_2gpu_vs_1gpu": 1.647,
+          "weak_scaling_efficiency_pct": 82.35,
+          "strong_scaling_1gpu_ref_batch_size": 128,
+          "strong_scaling_speedup_at_global_bs": 0.8394,
+          "ratio_native_2gpu_vs_torch_2gpu": 1.1108,
+          "torch_weak_scaling_speedup_2gpu_vs_1gpu": 1.5385
+        },
+        {
+          "per_rank_batch_size": 128,
+          "global_batch_size_2gpu": 256,
+          "conv_backend": "auto",
+          "native_1gpu_rounds_img_s": [
+            11707.1,
+            11712.9,
+            11731.4
+          ],
+          "native_1gpu_median_img_s": 11712.9,
+          "native_1gpu_median_ms": 10.928,
+          "native_1gpu_peak_gpu_mem_mb": 2464.0,
+          "native_2gpu_rounds_img_s": [
+            19961.0,
+            20482.9,
+            20489.5
+          ],
+          "native_2gpu_median_img_s": 20482.9,
+          "native_2gpu_median_ms": 12.498,
+          "native_2gpu_peak_gpu_mem_mb": 2496.0,
+          "torch_1gpu_rounds_img_s": [
+            10763.81,
+            10682.47,
+            8963.1
+          ],
+          "torch_1gpu_median_img_s": 10682.47,
+          "torch_2gpu_rounds_img_s": [
+            17345.55,
+            17430.1,
+            18851.82
+          ],
+          "torch_2gpu_median_img_s": 17430.1,
+          "torch_2gpu_max_alloc_mb": 1232.24,
+          "weak_scaling_speedup_2gpu_vs_1gpu": 1.7487,
+          "weak_scaling_efficiency_pct": 87.44,
+          "strong_scaling_1gpu_ref_batch_size": 256,
+          "strong_scaling_speedup_at_global_bs": 1.6515,
+          "ratio_native_2gpu_vs_torch_2gpu": 1.1751,
+          "torch_weak_scaling_speedup_2gpu_vs_1gpu": 1.6317
+        },
+        {
+          "per_rank_batch_size": 256,
+          "global_batch_size_2gpu": 512,
+          "conv_backend": "auto",
+          "native_1gpu_rounds_img_s": [
+            12402.5,
+            12397.0,
+            12402.6
+          ],
+          "native_1gpu_median_img_s": 12402.5,
+          "native_1gpu_median_ms": 20.641,
+          "native_1gpu_peak_gpu_mem_mb": 4032.0,
+          "native_2gpu_rounds_img_s": [
+            23362.7,
+            23322.7,
+            23322.4
+          ],
+          "native_2gpu_median_img_s": 23322.7,
+          "native_2gpu_median_ms": 21.953,
+          "native_2gpu_peak_gpu_mem_mb": 4000.0,
+          "torch_1gpu_rounds_img_s": [
+            14178.27,
+            14144.44,
+            14244.68
+          ],
+          "torch_1gpu_median_img_s": 14178.27,
+          "torch_2gpu_rounds_img_s": [
+            27131.34,
+            27257.88,
+            24940.54
+          ],
+          "torch_2gpu_median_img_s": 27131.34,
+          "torch_2gpu_max_alloc_mb": 2404.48,
+          "weak_scaling_speedup_2gpu_vs_1gpu": 1.8805,
+          "weak_scaling_efficiency_pct": 94.02,
+          "strong_scaling_1gpu_ref_batch_size": null,
+          "strong_scaling_speedup_at_global_bs": null,
+          "ratio_native_2gpu_vs_torch_2gpu": 0.8596,
+          "torch_weak_scaling_speedup_2gpu_vs_1gpu": 1.9136
+        }
+      ]
+    },
+    "bfloat16": {
+      "resnet18": [
+        {
+          "per_rank_batch_size": 32,
+          "global_batch_size_2gpu": 64,
+          "conv_backend": "cudnn",
+          "native_1gpu_rounds_img_s": [
+            5579.2,
+            5858.8,
+            5479.5
+          ],
+          "native_1gpu_median_img_s": 5579.2,
+          "native_1gpu_median_ms": 5.736,
+          "native_1gpu_peak_gpu_mem_mb": 480.0,
+          "native_2gpu_rounds_img_s": [
+            10300.8,
+            10199.5,
+            10492.5
+          ],
+          "native_2gpu_median_img_s": 10300.8,
+          "native_2gpu_median_ms": 6.213,
+          "native_2gpu_peak_gpu_mem_mb": 288.0,
+          "torch_1gpu_rounds_img_s": [
+            5658.69,
+            5679.62,
+            5635.15
+          ],
+          "torch_1gpu_median_img_s": 5658.69,
+          "torch_2gpu_rounds_img_s": [
+            8478.96,
+            9624.38,
+            9090.88
+          ],
+          "torch_2gpu_median_img_s": 9090.88,
+          "torch_2gpu_max_alloc_mb": 310.34,
+          "weak_scaling_speedup_2gpu_vs_1gpu": 1.8463,
+          "weak_scaling_efficiency_pct": 92.31,
+          "strong_scaling_1gpu_ref_batch_size": 64,
+          "strong_scaling_speedup_at_global_bs": 0.8318,
+          "ratio_native_2gpu_vs_torch_2gpu": 1.1331,
+          "torch_weak_scaling_speedup_2gpu_vs_1gpu": 1.6065
+        },
+        {
+          "per_rank_batch_size": 64,
+          "global_batch_size_2gpu": 128,
+          "conv_backend": "cudnn",
+          "native_1gpu_rounds_img_s": [
+            12384.3,
+            12227.2,
+            12591.4
+          ],
+          "native_1gpu_median_img_s": 12384.3,
+          "native_1gpu_median_ms": 5.168,
+          "native_1gpu_peak_gpu_mem_mb": 480.0,
+          "native_2gpu_rounds_img_s": [
+            20496.6,
+            20613.9,
+            20543.7
+          ],
+          "native_2gpu_median_img_s": 20543.7,
+          "native_2gpu_median_ms": 6.231,
+          "native_2gpu_peak_gpu_mem_mb": 384.0,
+          "torch_1gpu_rounds_img_s": [
+            12951.02,
+            11315.5,
+            11190.3
+          ],
+          "torch_1gpu_median_img_s": 11315.5,
+          "torch_2gpu_rounds_img_s": [
+            16849.66,
+            17420.21,
+            17834.93
+          ],
+          "torch_2gpu_median_img_s": 17420.21,
+          "torch_2gpu_max_alloc_mb": 381.78,
+          "weak_scaling_speedup_2gpu_vs_1gpu": 1.6589,
+          "weak_scaling_efficiency_pct": 82.94,
+          "strong_scaling_1gpu_ref_batch_size": 128,
+          "strong_scaling_speedup_at_global_bs": 0.8859,
+          "ratio_native_2gpu_vs_torch_2gpu": 1.1793,
+          "torch_weak_scaling_speedup_2gpu_vs_1gpu": 1.5395
+        },
+        {
+          "per_rank_batch_size": 128,
+          "global_batch_size_2gpu": 256,
+          "conv_backend": "cudnn",
+          "native_1gpu_rounds_img_s": [
+            23190.5,
+            23085.1,
+            23307.3
+          ],
+          "native_1gpu_median_img_s": 23190.5,
+          "native_1gpu_median_ms": 5.52,
+          "native_1gpu_peak_gpu_mem_mb": 768.0,
+          "native_2gpu_rounds_img_s": [
+            35221.2,
+            35174.1,
+            35181.6
+          ],
+          "native_2gpu_median_img_s": 35181.6,
+          "native_2gpu_median_ms": 7.277,
+          "native_2gpu_peak_gpu_mem_mb": 640.0,
+          "torch_1gpu_rounds_img_s": [
+            21413.63,
+            21314.2,
+            20970.49
+          ],
+          "torch_1gpu_median_img_s": 21314.2,
+          "torch_2gpu_rounds_img_s": [
+            34523.58,
+            34950.49,
+            34306.42
+          ],
+          "torch_2gpu_median_img_s": 34523.58,
+          "torch_2gpu_max_alloc_mb": 526.78,
+          "weak_scaling_speedup_2gpu_vs_1gpu": 1.5171,
+          "weak_scaling_efficiency_pct": 75.85,
+          "strong_scaling_1gpu_ref_batch_size": 256,
+          "strong_scaling_speedup_at_global_bs": 1.3532,
+          "ratio_native_2gpu_vs_torch_2gpu": 1.0191,
+          "torch_weak_scaling_speedup_2gpu_vs_1gpu": 1.6197
+        },
+        {
+          "per_rank_batch_size": 256,
+          "global_batch_size_2gpu": 512,
+          "conv_backend": "cudnn",
+          "native_1gpu_rounds_img_s": [
+            26011.3,
+            25932.7,
+            25998.6
+          ],
+          "native_1gpu_median_img_s": 25998.6,
+          "native_1gpu_median_ms": 9.847,
+          "native_1gpu_peak_gpu_mem_mb": 1120.0,
+          "native_2gpu_rounds_img_s": [
+            43640.7,
+            43606.5,
+            43629.0
+          ],
+          "native_2gpu_median_img_s": 43629.0,
+          "native_2gpu_median_ms": 11.735,
+          "native_2gpu_peak_gpu_mem_mb": 1024.0,
+          "torch_1gpu_rounds_img_s": [
+            23175.29,
+            23203.8,
+            23188.03
+          ],
+          "torch_1gpu_median_img_s": 23188.03,
+          "torch_2gpu_rounds_img_s": [
+            43908.81,
+            43803.94,
+            43943.8
+          ],
+          "torch_2gpu_median_img_s": 43908.81,
+          "torch_2gpu_max_alloc_mb": 816.78,
+          "weak_scaling_speedup_2gpu_vs_1gpu": 1.6781,
+          "weak_scaling_efficiency_pct": 83.91,
+          "strong_scaling_1gpu_ref_batch_size": null,
+          "strong_scaling_speedup_at_global_bs": null,
+          "ratio_native_2gpu_vs_torch_2gpu": 0.9936,
+          "torch_weak_scaling_speedup_2gpu_vs_1gpu": 1.8936
+        }
+      ],
+      "mobilenetv2": [
+        {
+          "per_rank_batch_size": 32,
+          "global_batch_size_2gpu": 64,
+          "conv_backend": "auto",
+          "native_1gpu_rounds_img_s": [
+            3650.1,
+            3655.8,
+            3628.5
+          ],
+          "native_1gpu_median_img_s": 3650.1,
+          "native_1gpu_median_ms": 8.767,
+          "native_1gpu_peak_gpu_mem_mb": 416.0,
+          "native_2gpu_rounds_img_s": [
+            6443.0,
+            6446.9,
+            6414.3
+          ],
+          "native_2gpu_median_img_s": 6443.0,
+          "native_2gpu_median_ms": 9.933,
+          "native_2gpu_peak_gpu_mem_mb": 416.0,
+          "torch_1gpu_rounds_img_s": [
+            3178.67,
+            3161.8,
+            3168.04
+          ],
+          "torch_1gpu_median_img_s": 3168.04,
+          "torch_2gpu_rounds_img_s": [
+            4734.65,
+            4814.21,
+            5160.76
+          ],
+          "torch_2gpu_median_img_s": 4814.21,
+          "torch_2gpu_max_alloc_mb": 349.33,
+          "weak_scaling_speedup_2gpu_vs_1gpu": 1.7652,
+          "weak_scaling_efficiency_pct": 88.26,
+          "strong_scaling_1gpu_ref_batch_size": 64,
+          "strong_scaling_speedup_at_global_bs": 0.9196,
+          "ratio_native_2gpu_vs_torch_2gpu": 1.3383,
+          "torch_weak_scaling_speedup_2gpu_vs_1gpu": 1.5196
+        },
+        {
+          "per_rank_batch_size": 64,
+          "global_batch_size_2gpu": 128,
+          "conv_backend": "auto",
+          "native_1gpu_rounds_img_s": [
+            7006.1,
+            6995.5,
+            7046.6
+          ],
+          "native_1gpu_median_img_s": 7006.1,
+          "native_1gpu_median_ms": 9.135,
+          "native_1gpu_peak_gpu_mem_mb": 800.0,
+          "native_2gpu_rounds_img_s": [
+            12451.9,
+            12289.0,
+            12063.2
+          ],
+          "native_2gpu_median_img_s": 12289.0,
+          "native_2gpu_median_ms": 10.416,
+          "native_2gpu_peak_gpu_mem_mb": 800.0,
+          "torch_1gpu_rounds_img_s": [
+            6302.8,
+            6261.54,
+            6254.53
+          ],
+          "torch_1gpu_median_img_s": 6261.54,
+          "torch_2gpu_rounds_img_s": [
+            9321.47,
+            9532.63,
+            10487.77
+          ],
+          "torch_2gpu_median_img_s": 9532.63,
+          "torch_2gpu_max_alloc_mb": 643.03,
+          "weak_scaling_speedup_2gpu_vs_1gpu": 1.754,
+          "weak_scaling_efficiency_pct": 87.7,
+          "strong_scaling_1gpu_ref_batch_size": 128,
+          "strong_scaling_speedup_at_global_bs": 1.0189,
+          "ratio_native_2gpu_vs_torch_2gpu": 1.2892,
+          "torch_weak_scaling_speedup_2gpu_vs_1gpu": 1.5224
+        },
+        {
+          "per_rank_batch_size": 128,
+          "global_batch_size_2gpu": 256,
+          "conv_backend": "auto",
+          "native_1gpu_rounds_img_s": [
+            12050.9,
+            12073.1,
+            12060.5
+          ],
+          "native_1gpu_median_img_s": 12060.5,
+          "native_1gpu_median_ms": 10.613,
+          "native_1gpu_peak_gpu_mem_mb": 1280.0,
+          "native_2gpu_rounds_img_s": [
+            21980.4,
+            22074.7,
+            22136.4
+          ],
+          "native_2gpu_median_img_s": 22074.7,
+          "native_2gpu_median_ms": 11.597,
+          "native_2gpu_peak_gpu_mem_mb": 1280.0,
+          "torch_1gpu_rounds_img_s": [
+            12530.22,
+            12500.17,
+            12454.89
+          ],
+          "torch_1gpu_median_img_s": 12500.17,
+          "torch_2gpu_rounds_img_s": [
+            18923.33,
+            18953.99,
+            20694.61
+          ],
+          "torch_2gpu_median_img_s": 18953.99,
+          "torch_2gpu_max_alloc_mb": 1232.24,
+          "weak_scaling_speedup_2gpu_vs_1gpu": 1.8303,
+          "weak_scaling_efficiency_pct": 91.52,
+          "strong_scaling_1gpu_ref_batch_size": 256,
+          "strong_scaling_speedup_at_global_bs": 1.761,
+          "ratio_native_2gpu_vs_torch_2gpu": 1.1646,
+          "torch_weak_scaling_speedup_2gpu_vs_1gpu": 1.5163
+        },
+        {
+          "per_rank_batch_size": 256,
+          "global_batch_size_2gpu": 512,
+          "conv_backend": "auto",
+          "native_1gpu_rounds_img_s": [
+            12535.0,
+            12529.7,
+            12551.9
+          ],
+          "native_1gpu_median_img_s": 12535.0,
+          "native_1gpu_median_ms": 20.423,
+          "native_1gpu_peak_gpu_mem_mb": 2528.0,
+          "native_2gpu_rounds_img_s": [
+            24143.4,
+            24193.6,
+            24159.4
+          ],
+          "native_2gpu_median_img_s": 24159.4,
+          "native_2gpu_median_ms": 21.193,
+          "native_2gpu_peak_gpu_mem_mb": 2496.0,
+          "torch_1gpu_rounds_img_s": [
+            13432.27,
+            13458.18,
+            13434.51
+          ],
+          "torch_1gpu_median_img_s": 13434.51,
+          "torch_2gpu_rounds_img_s": [
+            25565.57,
+            25614.82,
+            25641.74
+          ],
+          "torch_2gpu_median_img_s": 25614.82,
+          "torch_2gpu_max_alloc_mb": 2407.48,
+          "weak_scaling_speedup_2gpu_vs_1gpu": 1.9274,
+          "weak_scaling_efficiency_pct": 96.37,
+          "strong_scaling_1gpu_ref_batch_size": null,
+          "strong_scaling_speedup_at_global_bs": null,
+          "ratio_native_2gpu_vs_torch_2gpu": 0.9432,
+          "torch_weak_scaling_speedup_2gpu_vs_1gpu": 1.9066
+        }
+      ]
+    }
+  },
+  "concurrent_dual_1gpu_job_packing": [
+    {
+      "batch_size": 128,
+      "gpu0_resnet18_bf16_img_s": 21471.5,
+      "gpu0_retention_vs_solo_pct": 92.59,
+      "gpu1_mobilenetv2_bf16_img_s": 12346.2,
+      "gpu1_retention_vs_solo_pct": 102.37,
+      "combined_concurrent_img_s": 33817.7
+    },
+    {
+      "batch_size": 256,
+      "gpu0_resnet18_bf16_img_s": 25535.7,
+      "gpu0_retention_vs_solo_pct": 98.22,
+      "gpu1_mobilenetv2_bf16_img_s": 12766.7,
+      "gpu1_retention_vs_solo_pct": 101.85,
+      "combined_concurrent_img_s": 38302.4
+    }
+  ]
+}

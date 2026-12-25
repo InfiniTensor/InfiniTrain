@@ -120,6 +120,27 @@ class LinearLR : public LRScheduler {
   const int64_t total_iters_ = 5;
 };
 
+class CosineAnnealingLR : public LRScheduler {
+ public:
+  CosineAnnealingLR(std::shared_ptr<Optimizer> optimizer, int64_t t_max,
+                    float eta_min = 0.0f, int64_t last_step = -1);
+  ~CosineAnnealingLR() override = default;
+
+  int64_t t_max() const;
+  float eta_min() const;
+
+  LRSchedulerStateDict StateDict() const override;
+  void LoadStateDict(const LRSchedulerStateDict &state) override;
+
+ protected:
+  float GetChainedFormLR() const override;
+  float GetClosedFormLR() const override;
+
+ private:
+  int64_t t_max_ = 1;
+  float eta_min_ = 0.0f;
+};
+
 class LambdaLR : public LRScheduler {
  public:
   using LambdaFunc = std::function<float(int64_t)>;

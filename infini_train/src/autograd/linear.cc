@@ -1,5 +1,6 @@
 #include "infini_train/include/autograd/linear.h"
 
+#include <memory>
 #include <ostream>
 
 #include "glog/logging.h"
@@ -66,9 +67,18 @@ void Linear::SetupContext(
   bool need_weight =
       ctx_.needs_input_grad().size() > 1 && ctx_.needs_input_grad()[1];
 
+  // LinearForward computes in input->Dtype(); normalize saved_weight so
+  // LinearBackwardInput uses the exact effective forward compute dtype.
+  const auto compute_dtype = input->Dtype();
+  std::shared_ptr<Tensor> saved_weight = nullptr;
+  if (need_input) {
+    saved_weight = (weight->Dtype() == compute_dtype)
+                       ? weight
+                       : std::make_shared<Tensor>(weight->To(compute_dtype));
+  }
+
   // grad_input needs weight, grad_weight needs input
-  ctx_.SaveForBackward(
-      {need_weight ? input : nullptr, need_input ? weight : nullptr});
+  ctx_.SaveForBackward({need_weight ? input : nullptr, saved_weight});
 
   bias_ = input_tensors.size() == 3;
   in_features_ = weight->Dims()[1];

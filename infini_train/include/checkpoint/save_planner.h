@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -33,6 +34,8 @@ class SavePlanner {
  public:
   static std::vector<WriteItem> Plan(const ShardedStateDict &sd, int rank);
 };
+
+bool IsOptimizerStateKey(std::string_view key);
 
 ShardedStateDict BuildOptimizerShardedStateDict(
     const ShardedStateDict &model_state,

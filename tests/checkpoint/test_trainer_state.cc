@@ -62,6 +62,7 @@ TEST_P(TrainerStateTest, TrainerStateFileCreated) {
   std::ifstream ifs(dir / checkpoint::kTrainerStateFilename);
   std::string content((std::istreambuf_iterator<char>(ifs)),
                       std::istreambuf_iterator<char>());
+  ifs.close();
   EXPECT_NE(content.find("\"global_step\""), std::string::npos);
   EXPECT_NE(content.find("\"consumed_train_samples\""), std::string::npos);
 

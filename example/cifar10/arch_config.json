@@ -1,0 +1,124 @@
+{
+  "cifar10_normalization": {
+    "mean": [
+      0.4914,
+      0.4822,
+      0.4465
+    ],
+    "std": [
+      0.2023,
+      0.1994,
+      0.201
+    ]
+  },
+  "resnet18_cifar": {
+    "input_shape": [
+      1,
+      3,
+      32,
+      32
+    ],
+    "stem": "Conv2d(3, 64, k=3, s=1, p=1, bias=False) + BN(64) + ReLU (no MaxPool)",
+    "stages": [
+      {
+        "name": "layer1",
+        "blocks": 2,
+        "channels": 64,
+        "stride": 1,
+        "out_hw": [
+          32,
+          32
+        ]
+      },
+      {
+        "name": "layer2",
+        "blocks": 2,
+        "channels": 128,
+        "stride": 2,
+        "out_hw": [
+          16,
+          16
+        ]
+      },
+      {
+        "name": "layer3",
+        "blocks": 2,
+        "channels": 256,
+        "stride": 2,
+        "out_hw": [
+          8,
+          8
+        ]
+      },
+      {
+        "name": "layer4",
+        "blocks": 2,
+        "channels": 512,
+        "stride": 2,
+        "out_hw": [
+          4,
+          4
+        ]
+      }
+    ],
+    "head": "AdaptiveAvgPool2d(1,1) -> Flatten(1) -> Linear(512, 10, bias=True)",
+    "trainable_parameters": 11173962
+  },
+  "mobilenetv2_cifar": {
+    "input_shape": [
+      1,
+      3,
+      32,
+      32
+    ],
+    "width_mult": 1.0,
+    "stem": "Conv2d(3, 32, k=3, s=1, p=1, bias=False) + BN(32) + ReLU6",
+    "inverted_residual_settings_t_c_n_s": [
+      [
+        1,
+        16,
+        1,
+        1
+      ],
+      [
+        6,
+        24,
+        2,
+        1
+      ],
+      [
+        6,
+        32,
+        3,
+        2
+      ],
+      [
+        6,
+        64,
+        4,
+        2
+      ],
+      [
+        6,
+        96,
+        3,
+        1
+      ],
+      [
+        6,
+        160,
+        3,
+        2
+      ],
+      [
+        6,
+        320,
+        1,
+        1
+      ]
+    ],
+    "last_conv": "Conv2d(320, 1280, k=1, s=1, p=0, bias=False) + BN(1280) + ReLU6",
+    "head": "AdaptiveAvgPool2d(1,1) -> Flatten(1) -> Linear(1280, 10, bias=True)",
+    "trainable_parameters": 2236682
+  }
+}

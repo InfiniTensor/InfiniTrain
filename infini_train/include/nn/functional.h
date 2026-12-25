@@ -2,6 +2,8 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
+#include <utility>
 #include <vector>
 
 namespace infini_train {
@@ -205,5 +207,52 @@ std::shared_ptr<Tensor> Stack(
 //   Concatenation of the input tensors.
 std::shared_ptr<Tensor> Concat(
     const std::vector<std::shared_ptr<Tensor>> &inputs, int64_t dim = 0);
+
+// Vision and elementwise functional APIs.
+std::shared_ptr<Tensor> Conv2d(const std::shared_ptr<Tensor> &input,
+                               const std::shared_ptr<Tensor> &weight,
+                               const std::shared_ptr<Tensor> &bias = nullptr,
+                               std::pair<int64_t, int64_t> stride = {1, 1},
+                               std::pair<int64_t, int64_t> padding = {0, 0},
+                               std::pair<int64_t, int64_t> dilation = {1, 1},
+                               int64_t groups = 1);
+
+std::shared_ptr<Tensor> BatchNorm2d(
+    const std::shared_ptr<Tensor> &input,
+    const std::shared_ptr<Tensor> &running_mean,
+    const std::shared_ptr<Tensor> &running_var,
+    const std::shared_ptr<Tensor> &weight = nullptr,
+    const std::shared_ptr<Tensor> &bias = nullptr, bool training = false,
+    float momentum = 0.1f, float eps = 1e-5f);
+
+std::shared_ptr<Tensor> ReLU(const std::shared_ptr<Tensor> &input);
+
+std::shared_ptr<Tensor> ReLU6(const std::shared_ptr<Tensor> &input);
+
+std::shared_ptr<Tensor> MaxPool2d(
+    const std::shared_ptr<Tensor> &input,
+    std::pair<int64_t, int64_t> kernel_size,
+    std::optional<std::pair<int64_t, int64_t>> stride = std::nullopt,
+    std::pair<int64_t, int64_t> padding = {0, 0},
+    std::pair<int64_t, int64_t> dilation = {1, 1}, bool ceil_mode = false);
+
+std::shared_ptr<Tensor> MaxPool2d(const std::shared_ptr<Tensor> &input,
+                                  int64_t kernel_size,
+                                  std::optional<int64_t> stride = std::nullopt,
+                                  int64_t padding = 0, int64_t dilation = 1,
+                                  bool ceil_mode = false);
+
+std::shared_ptr<Tensor> AdaptiveAvgPool2d(
+    const std::shared_ptr<Tensor> &input,
+    std::pair<int64_t, int64_t> output_size);
+
+std::shared_ptr<Tensor> AdaptiveAvgPool2d(const std::shared_ptr<Tensor> &input,
+                                          int64_t output_size);
+
+std::shared_ptr<Tensor> Flatten(const std::shared_ptr<Tensor> &input,
+                                int64_t start_dim = 1, int64_t end_dim = -1);
+
+std::shared_ptr<Tensor> Add(const std::shared_ptr<Tensor> &lhs,
+                            const std::shared_ptr<Tensor> &rhs);
 
 }  // namespace infini_train::nn::function

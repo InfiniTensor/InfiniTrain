@@ -9,20 +9,34 @@
 #include "glog/logging.h"
 
 namespace infini_train::nn {
+Sequential::Sequential() : CloneableModule(kType) {}
+
 Sequential::Sequential(std::vector<std::shared_ptr<Module>> &&layers)
     : CloneableModule(kType) {
+  layer_keys_.reserve(layers.size());
   int idx = 0;
   for (auto &layer : layers) {
-    modules_[std::to_string(idx)] = std::move(layer);
+    std::string key = std::to_string(idx);
+    layer_keys_.push_back(key);
+    modules_[key] = std::move(layer);
     ++idx;
   }
 }
 
+void Sequential::AddModule(const std::string &name,
+                           std::shared_ptr<Module> module) {
+  CHECK(!name.empty()) << "Sequential::AddModule name must not be empty";
+  if (!modules_.contains(name)) {
+    layer_keys_.push_back(name);
+  }
+  modules_[name] = std::move(module);
+}
+
 std::vector<std::shared_ptr<Tensor>> Sequential::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
-  auto &x = const_cast<std::vector<std::shared_ptr<Tensor>> &>(input_tensors);
-  for (int idx = 0; idx < modules_.size(); ++idx) {
-    x = (*modules_[std::to_string(idx)])(x);
+  std::vector<std::shared_ptr<Tensor>> x = input_tensors;
+  for (const auto &key : layer_keys_) {
+    x = (*modules_.at(key))(x);
   }
   return x;
 }
@@ -36,7 +50,7 @@ ModuleDict::ModuleDict(
 }
 
 std::vector<std::shared_ptr<Tensor>> ModuleDict::Forward(
-    const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
+    const std::vector<std::shared_ptr<Tensor>> &) {
   LOG(FATAL) << "Not implemented";
 }
 
@@ -50,7 +64,7 @@ ModuleList::ModuleList(std::vector<std::shared_ptr<Module>> &&layers)
 }
 
 std::vector<std::shared_ptr<Tensor>> ModuleList::Forward(
-    const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
+    const std::vector<std::shared_ptr<Tensor>> &) {
   LOG(FATAL) << "Not implemented";
 }
 

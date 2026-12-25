@@ -34,6 +34,10 @@ class DistributedDataParallelConfig {
   // treating missing gradients as zero.
   bool handle_unused_parameters = false;
 
+  // Whether to broadcast model buffers (e.g. BatchNorm running stats) from
+  // rank 0 across the data-parallel group at init and during train forward.
+  bool broadcast_buffers = false;
+
   // ======================================================
   // DistributedOptimizer-related args
   // Ref:

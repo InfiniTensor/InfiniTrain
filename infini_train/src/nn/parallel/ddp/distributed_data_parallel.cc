@@ -119,6 +119,30 @@ DistributedDataParallel::DistributedDataParallel(
   for (auto &buffer : module->Buffers()) {
     validate_device(buffer->GetDevice(), "buffer");
   }
+
+  // Broadcast model parameters and buffers from root rank 0 at initialization
+  // so all ranks start with identical weights and running stats.
+  if (dense_dp_pg_ != nullptr || expert_dp_pg_ != nullptr) {
+    std::map<bool, std::vector<std::shared_ptr<Tensor>>> domain_to_params;
+    for (const auto &param : trainable_params) {
+      domain_to_params[param->is_expert_parallel()].push_back(param);
+    }
+    for (const auto &[is_expert_parallel, params] : domain_to_params) {
+      const auto *pg = ProcessGroupForParameter(is_expert_parallel);
+      if (pg != nullptr && !params.empty()) {
+        pg->Broadcast(params, /*root_rank_in_group=*/0, /*async_op=*/false);
+      }
+    }
+
+    if (ddp_config.broadcast_buffers && dense_dp_pg_ != nullptr) {
+      auto buffers = module->Buffers();
+      if (!buffers.empty()) {
+        dense_dp_pg_->Broadcast(buffers, /*root_rank_in_group=*/0,
+                                /*async_op=*/false);
+      }
+    }
+  }
+
   modules_[kModuleName] = std::move(module);
 
   if (ddp_config.zero_stage >= 1) {
@@ -338,6 +362,14 @@ ShardedStateDict DistributedDataParallel::BuildShardedStateDict(
 
 std::vector<std::shared_ptr<Tensor>> DistributedDataParallel::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
+  if (ddp_config_.broadcast_buffers && dense_dp_pg_ != nullptr &&
+      modules_.at(kModuleName)->IsTraining()) {
+    auto buffers = modules_.at(kModuleName)->Buffers();
+    if (!buffers.empty()) {
+      dense_dp_pg_->Broadcast(buffers, /*root_rank_in_group=*/0,
+                              /*async_op=*/false);
+    }
+  }
   deferred_sync_pending_ = !deferred_sync_params_.empty();
   auto outputs = (*modules_[kModuleName])(input_tensors);
   for (auto &reducer : reducers_) {

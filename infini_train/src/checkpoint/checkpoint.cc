@@ -12,6 +12,8 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -40,6 +42,8 @@ constexpr uint32_t kCkptMagic = 0x54504B43;  // CKPT
 constexpr uint32_t kCkptVersion = 1;
 constexpr uint32_t kLRSchedulerMagic = 0x53524C53;  // SLRS
 constexpr uint32_t kLRSchedulerVersion = 1;
+constexpr uint32_t kRngStateMagic = 0x524E4753;  // RNSS
+constexpr uint32_t kRngStateVersion = 1;
 
 enum class LRSchedulerStateValueType : uint8_t {
   kInt64 = 1,
@@ -339,8 +343,46 @@ void Checkpoint::Load(const std::filesystem::path &checkpoint_dir,
   state.vpp_size = nn::parallel::global::GetVirtualPipelineParallelSize();
 
   if (optimizer != nullptr) {
+    auto target_optimizer_state = optimizer->StateDict();
+    if (const auto *sgd = dynamic_cast<const optimizers::SGD *>(optimizer);
+        sgd != nullptr && sgd->momentum() > 0.0f) {
+      std::unordered_set<std::string> saved_keys;
+      saved_keys.reserve(metadata.tensors.size());
+      for (const auto &entry : metadata.tensors) {
+        saved_keys.insert(entry.key);
+      }
+      std::map<const Tensor *, std::string> global_key_by_tensor;
+      for (const auto &[key, info] : model_sharded_state.tensors) {
+        if (info.local_tensor != nullptr &&
+            !global_key_by_tensor.contains(info.local_tensor)) {
+          global_key_by_tensor.emplace(info.local_tensor, key);
+        }
+      }
+      target_optimizer_state.clear();
+      for (const auto &[local_param_name, param] : sgd->NamedParameters()) {
+        if (param == nullptr) {
+          continue;
+        }
+        const auto global_it = global_key_by_tensor.find(param.get());
+        const std::string global_param_key =
+            global_it != global_key_by_tensor.end() ? global_it->second
+                                                    : local_param_name;
+        const std::string global_opt_key =
+            std::string(optimizers::kSGDMomentumBufferPrefix) +
+            global_param_key;
+        if (saved_keys.contains(global_opt_key)) {
+          const std::string local_opt_key =
+              std::string(optimizers::kSGDMomentumBufferPrefix) +
+              local_param_name;
+          target_optimizer_state.emplace(
+              local_opt_key,
+              std::make_shared<Tensor>(std::vector<int64_t>{0}, param->Dtype(),
+                                       Device()));
+        }
+      }
+    }
     auto optimizer_sharded_state = checkpoint::BuildOptimizerShardedStateDict(
-        model_sharded_state, optimizer->StateDict(),
+        model_sharded_state, target_optimizer_state,
         optimizer->NamedParameters());
     auto optimizer_plan =
         checkpoint::LoadPlanner::PlanReshard(metadata, optimizer_sharded_state);
@@ -458,6 +500,9 @@ void Checkpoint::SaveTrainerState(const std::filesystem::path &path,
   ofs << "  \"global_step\": " << state.global_step << ",\n";
   ofs << "  \"consumed_train_samples\": " << state.consumed_train_samples
       << ",\n";
+  ofs << "  \"epoch\": " << state.epoch << ",\n";
+  ofs << "  \"step_in_epoch\": " << state.step_in_epoch << ",\n";
+  ofs << "  \"base_seed\": " << state.base_seed << ",\n";
   ofs << "  \"ddp_size\": " << state.ddp_size << ",\n";
   ofs << "  \"tp_size\": " << state.tp_size << ",\n";
   ofs << "  \"sp_size\": " << state.sp_size << ",\n";
@@ -489,6 +534,10 @@ TrainerState Checkpoint::LoadTrainerState(const std::filesystem::path &path) {
   state.global_step = ExtractNumberField<int64_t>(content, "global_step", 0);
   state.consumed_train_samples =
       ExtractNumberField<int64_t>(content, "consumed_train_samples", 0);
+  state.epoch = ExtractNumberField<int64_t>(content, "epoch", 0);
+  state.step_in_epoch =
+      ExtractNumberField<int64_t>(content, "step_in_epoch", 0);
+  state.base_seed = ExtractNumberField<uint64_t>(content, "base_seed", 42);
   state.ddp_size = ExtractNumberField<int>(content, "ddp_size", 1);
   state.tp_size = ExtractNumberField<int>(content, "tp_size", 1);
   state.sp_size = ExtractNumberField<int>(content, "sp_size", 1);
@@ -508,6 +557,67 @@ void Checkpoint::SaveStateDictFile(
 std::unordered_map<std::string, std::shared_ptr<Tensor>>
 Checkpoint::LoadStateDictFile(const std::filesystem::path &path) {
   return LoadStateDict(path);
+}
+
+void Checkpoint::SaveRngState(const std::filesystem::path &checkpoint_dir,
+                              int rank, const CheckpointRngState &rng_state) {
+  std::filesystem::create_directories(checkpoint_dir);
+  const auto path =
+      checkpoint_dir / std::format("rng_state_rank_{:06d}.ckpt", rank);
+  std::ofstream ofs(path, std::ios::binary);
+  CHECK(ofs.is_open()) << "Failed to open RNG state file: " << path;
+
+  const uint32_t magic = kRngStateMagic;
+  const uint32_t version = kRngStateVersion;
+  ofs.write(reinterpret_cast<const char *>(&magic), sizeof(magic));
+  ofs.write(reinterpret_cast<const char *>(&version), sizeof(version));
+
+  WriteString(&ofs, rng_state.cpu_rng_state);
+  WriteString(&ofs, rng_state.dataloader_rng_state);
+  WriteString(&ofs, rng_state.dataset_aug_rng_state);
+
+  const uint64_t extra_size =
+      static_cast<uint64_t>(rng_state.extra_rng_bytes.size());
+  ofs.write(reinterpret_cast<const char *>(&extra_size), sizeof(extra_size));
+  if (extra_size > 0) {
+    ofs.write(reinterpret_cast<const char *>(rng_state.extra_rng_bytes.data()),
+              static_cast<std::streamsize>(extra_size));
+  }
+}
+
+bool Checkpoint::LoadRngState(const std::filesystem::path &checkpoint_dir,
+                              int rank, CheckpointRngState *rng_state) {
+  CHECK_NOTNULL(rng_state);
+  const auto path =
+      checkpoint_dir / std::format("rng_state_rank_{:06d}.ckpt", rank);
+  if (!std::filesystem::exists(path)) {
+    return false;
+  }
+  std::ifstream ifs(path, std::ios::binary);
+  if (!ifs.is_open()) {
+    return false;
+  }
+
+  uint32_t magic = 0;
+  uint32_t version = 0;
+  ifs.read(reinterpret_cast<char *>(&magic), sizeof(magic));
+  ifs.read(reinterpret_cast<char *>(&version), sizeof(version));
+  if (magic != kRngStateMagic || version != kRngStateVersion) {
+    return false;
+  }
+
+  rng_state->cpu_rng_state = ReadString(&ifs);
+  rng_state->dataloader_rng_state = ReadString(&ifs);
+  rng_state->dataset_aug_rng_state = ReadString(&ifs);
+
+  uint64_t extra_size = 0;
+  ifs.read(reinterpret_cast<char *>(&extra_size), sizeof(extra_size));
+  rng_state->extra_rng_bytes.resize(extra_size);
+  if (extra_size > 0) {
+    ifs.read(reinterpret_cast<char *>(rng_state->extra_rng_bytes.data()),
+             static_cast<std::streamsize>(extra_size));
+  }
+  return true;
 }
 
 static std::string DataTypeToString(DataType dt) {
@@ -537,7 +647,7 @@ void Checkpoint::SaveLocalShard(
     std::unordered_map<std::string, std::shared_ptr<Tensor>> filtered_sd;
     for (const auto &[key, info] : sharded_sd.tensors) {
       // Optimizer tensors are serialized separately.
-      if (key.starts_with(optimizers::kAdamOptimizerPrefix)) {
+      if (checkpoint::IsOptimizerStateKey(key)) {
         continue;
       }
       CHECK(!info.local_key.empty())
@@ -561,7 +671,7 @@ void Checkpoint::SaveLocalShard(
     std::unordered_map<std::string, std::shared_ptr<Tensor>>
         global_optimizer_state;
     for (const auto &[key, info] : sharded_sd.tensors) {
-      if (!key.starts_with(optimizers::kAdamOptimizerPrefix)) {
+      if (!checkpoint::IsOptimizerStateKey(key)) {
         continue;
       }
       CHECK(!info.local_key.empty())

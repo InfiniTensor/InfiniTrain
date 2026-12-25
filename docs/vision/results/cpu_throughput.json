@@ -1,0 +1,188 @@
+{
+  "provenance": {
+    "torch_version": "2.16.0+cpu",
+    "cuda_version": null,
+    "cudnn_version": null,
+    "gpu_name": null,
+    "gpu_count": 0,
+    "cpu_platform": "Intel64 Family 6 Model 151 Stepping 5, GenuineIntel",
+    "os": "Windows 11",
+    "cpu_num_threads": 4,
+    "allow_tf32": false,
+    "warmup_steps": 2,
+    "measure_steps": 5,
+    "statistics_method": "per-step CUDA Event / perf_counter timing -> mean, p50, p95",
+    "seed": 2026
+  },
+  "benchmarks": [
+    {
+      "model": "resnet18",
+      "device": "cpu",
+      "hw_name": "CPU(4T)",
+      "batch_size": 32,
+      "mean_ms_per_step": 446.5041,
+      "p50_ms_per_step": 442.7923,
+      "p95_ms_per_step": 459.2454,
+      "est_epoch_sec": 697.89,
+      "images_per_sec": 71.67,
+      "target_60pct_cudnn_img_s": 43.0,
+      "target_25pct_custom_img_s": 17.92,
+      "peak_cuda_mem_mb": 0.0,
+      "native": {
+        "mean_ms_per_step": 920.285,
+        "images_per_sec": 34.8,
+        "peak_gpu_mem_mb": 0.0,
+        "backend": "auto"
+      },
+      "throughput_ratio": 0.4855588112180828
+    },
+    {
+      "model": "resnet18",
+      "device": "cpu",
+      "hw_name": "CPU(4T)",
+      "batch_size": 64,
+      "mean_ms_per_step": 954.5904,
+      "p50_ms_per_step": 953.4218,
+      "p95_ms_per_step": 985.516,
+      "est_epoch_sec": 746.49,
+      "images_per_sec": 67.04,
+      "target_60pct_cudnn_img_s": 40.23,
+      "target_25pct_custom_img_s": 16.76,
+      "peak_cuda_mem_mb": 0.0,
+      "native": {
+        "mean_ms_per_step": 1779.9,
+        "images_per_sec": 36.0,
+        "peak_gpu_mem_mb": 0.0,
+        "backend": "auto"
+      },
+      "throughput_ratio": 0.5369928400954653
+    },
+    {
+      "model": "resnet18",
+      "device": "cpu",
+      "hw_name": "CPU(4T)",
+      "batch_size": 128,
+      "mean_ms_per_step": 1980.3281,
+      "p50_ms_per_step": 1883.869,
+      "p95_ms_per_step": 2160.4974,
+      "est_epoch_sec": 774.31,
+      "images_per_sec": 64.64,
+      "target_60pct_cudnn_img_s": 38.78,
+      "target_25pct_custom_img_s": 16.16,
+      "peak_cuda_mem_mb": 0.0,
+      "native": {
+        "mean_ms_per_step": 3602.64,
+        "images_per_sec": 35.5,
+        "peak_gpu_mem_mb": 0.0,
+        "backend": "auto"
+      },
+      "throughput_ratio": 0.5491955445544554
+    },
+    {
+      "model": "resnet18",
+      "device": "cpu",
+      "hw_name": "CPU(4T)",
+      "batch_size": 256,
+      "mean_ms_per_step": 3891.9164,
+      "p50_ms_per_step": 3845.0476,
+      "p95_ms_per_step": 4088.9181,
+      "est_epoch_sec": 762.82,
+      "images_per_sec": 65.78,
+      "target_60pct_cudnn_img_s": 39.47,
+      "target_25pct_custom_img_s": 16.44,
+      "peak_cuda_mem_mb": 0.0,
+      "native": {
+        "mean_ms_per_step": 7001.375,
+        "images_per_sec": 36.6,
+        "peak_gpu_mem_mb": 0.0,
+        "backend": "auto"
+      },
+      "throughput_ratio": 0.556400121617513
+    },
+    {
+      "model": "mobilenetv2",
+      "device": "cpu",
+      "hw_name": "CPU(4T)",
+      "batch_size": 32,
+      "mean_ms_per_step": 503.5366,
+      "p50_ms_per_step": 480.0959,
+      "p95_ms_per_step": 558.7346,
+      "est_epoch_sec": 787.03,
+      "images_per_sec": 63.55,
+      "target_60pct_cudnn_img_s": 38.13,
+      "target_25pct_custom_img_s": 15.89,
+      "peak_cuda_mem_mb": 0.0,
+      "native": {
+        "mean_ms_per_step": 852.378,
+        "images_per_sec": 37.5,
+        "peak_gpu_mem_mb": 0.0,
+        "backend": "auto"
+      },
+      "throughput_ratio": 0.5900865460267506
+    },
+    {
+      "model": "mobilenetv2",
+      "device": "cpu",
+      "hw_name": "CPU(4T)",
+      "batch_size": 64,
+      "mean_ms_per_step": 1103.1076,
+      "p50_ms_per_step": 1096.7671,
+      "p95_ms_per_step": 1123.3795,
+      "est_epoch_sec": 862.63,
+      "images_per_sec": 58.02,
+      "target_60pct_cudnn_img_s": 34.81,
+      "target_25pct_custom_img_s": 14.5,
+      "peak_cuda_mem_mb": 0.0,
+      "native": {
+        "mean_ms_per_step": 1704.733,
+        "images_per_sec": 37.5,
+        "peak_gpu_mem_mb": 0.0,
+        "backend": "auto"
+      },
+      "throughput_ratio": 0.6463288521199586
+    },
+    {
+      "model": "mobilenetv2",
+      "device": "cpu",
+      "hw_name": "CPU(4T)",
+      "batch_size": 128,
+      "mean_ms_per_step": 2597.9074,
+      "p50_ms_per_step": 2584.8342,
+      "p95_ms_per_step": 2708.2753,
+      "est_epoch_sec": 1015.78,
+      "images_per_sec": 49.27,
+      "target_60pct_cudnn_img_s": 29.56,
+      "target_25pct_custom_img_s": 12.32,
+      "peak_cuda_mem_mb": 0.0,
+      "native": {
+        "mean_ms_per_step": 3595.144,
+        "images_per_sec": 35.6,
+        "peak_gpu_mem_mb": 0.0,
+        "backend": "auto"
+      },
+      "throughput_ratio": 0.722549218591435
+    },
+    {
+      "model": "mobilenetv2",
+      "device": "cpu",
+      "hw_name": "CPU(4T)",
+      "batch_size": 256,
+      "mean_ms_per_step": 5529.9735,
+      "p50_ms_per_step": 5525.0701,
+      "p95_ms_per_step": 5677.7769,
+      "est_epoch_sec": 1083.87,
+      "images_per_sec": 46.29,
+      "target_60pct_cudnn_img_s": 27.78,
+      "target_25pct_custom_img_s": 11.57,
+      "peak_cuda_mem_mb": 0.0,
+      "native": {
+        "mean_ms_per_step": 7203.72,
+        "images_per_sec": 35.5,
+        "peak_gpu_mem_mb": 0.0,
+        "backend": "auto"
+      },
+      "throughput_ratio": 0.766904298984662
+    }
+  ],
+  "training": []
+}

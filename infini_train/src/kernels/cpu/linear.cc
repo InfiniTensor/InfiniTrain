@@ -11,6 +11,24 @@
 #include "infini_train/include/tensor.h"
 
 namespace infini_train::kernels::cpu {
+namespace {
+
+std::shared_ptr<Tensor> EnsureFP32(const std::shared_ptr<Tensor> &t) {
+  if (!t || t->Dtype() == DataType::kFLOAT32) {
+    return t;
+  }
+  return std::make_shared<Tensor>(t->To(DataType::kFLOAT32));
+}
+
+std::shared_ptr<Tensor> RestoreDtype(const std::shared_ptr<Tensor> &t,
+                                     DataType dtype) {
+  if (!t || t->Dtype() == dtype) {
+    return t;
+  }
+  return std::make_shared<Tensor>(t->To(dtype));
+}
+
+}  // namespace
 
 std::shared_ptr<Tensor> LinearForward(const std::shared_ptr<Tensor> &input,
                                       const std::shared_ptr<Tensor> &weight,
@@ -41,22 +59,34 @@ std::shared_ptr<Tensor> LinearForward(const std::shared_ptr<Tensor> &input,
     CHECK_EQ(bias_dims[0], out_features);
   }
 
+  const DataType orig_dtype = input->Dtype();
+  auto w_cast = (weight->Dtype() == orig_dtype)
+                    ? weight
+                    : std::make_shared<Tensor>(weight->To(orig_dtype));
+  auto b_cast = (!bias || bias->Dtype() == orig_dtype)
+                    ? bias
+                    : std::make_shared<Tensor>(bias->To(orig_dtype));
+
+  auto in_f32 = EnsureFP32(input);
+  auto w_f32 = EnsureFP32(w_cast);
+  auto b_f32 = EnsureFP32(b_cast);
+
   auto output_dims = input_dims;
   *output_dims.rbegin() = out_features;
   auto output = std::make_shared<Tensor>(output_dims, DataType::kFLOAT32);
 
   if (transpose) {
     output->EigenMatrix() =
-        input->EigenMatrix() * weight->EigenMatrix().transpose();
+        in_f32->EigenMatrix() * w_f32->EigenMatrix().transpose();
   } else {
-    output->EigenMatrix() = input->EigenMatrix() * weight->EigenMatrix();
+    output->EigenMatrix() = in_f32->EigenMatrix() * w_f32->EigenMatrix();
   }
 
-  if (bias) {
-    output->EigenMatrix().rowwise() += bias->EigenVector();
+  if (b_f32) {
+    output->EigenMatrix().rowwise() += b_f32->EigenVector();
   }
 
-  return output;
+  return RestoreDtype(output, orig_dtype);
 }
 
 std::shared_ptr<Tensor> LinearBackwardInput(
@@ -74,13 +104,14 @@ std::shared_ptr<Tensor> LinearBackwardInput(
   weight[in_features, out_features]^T
   */
   CHECK_GE(input_dims.size(), 2);
+  auto w_f32 = EnsureFP32(weight);
+  auto go_f32 = EnsureFP32(grad_output);
   auto grad_input = std::make_shared<Tensor>(input_dims, DataType::kFLOAT32);
   if (transpose) {
-    grad_input->EigenMatrix() =
-        grad_output->EigenMatrix() * weight->EigenMatrix();
+    grad_input->EigenMatrix() = go_f32->EigenMatrix() * w_f32->EigenMatrix();
   } else {
     grad_input->EigenMatrix() =
-        grad_output->EigenMatrix() * weight->EigenMatrix().transpose();
+        go_f32->EigenMatrix() * w_f32->EigenMatrix().transpose();
   }
   return grad_input;
 }
@@ -101,13 +132,15 @@ std::shared_ptr<Tensor> LinearBackwardWeight(
   std::vector<int64_t> weight_dims =
       transpose ? std::vector<int64_t>{out_features, in_features}
                 : std::vector<int64_t>{in_features, out_features};
+  auto in_f32 = EnsureFP32(input);
+  auto go_f32 = EnsureFP32(grad_output);
   auto grad_weight = std::make_shared<Tensor>(weight_dims, DataType::kFLOAT32);
   if (transpose) {
     grad_weight->EigenMatrix() =
-        grad_output->EigenMatrix().transpose() * input->EigenMatrix();
+        go_f32->EigenMatrix().transpose() * in_f32->EigenMatrix();
   } else {
     grad_weight->EigenMatrix() =
-        input->EigenMatrix().transpose() * grad_output->EigenMatrix();
+        in_f32->EigenMatrix().transpose() * go_f32->EigenMatrix();
   }
   return grad_weight;
 }
@@ -117,17 +150,49 @@ std::shared_ptr<Tensor> LinearBackwardBias(
   /*
   grad_bias[out_features] = grad_output[*, out_features].sum(axis=0)
   */
+  auto go_f32 = EnsureFP32(grad_output);
   auto grad_bias = std::make_shared<Tensor>(std::vector<int64_t>{out_features},
                                             DataType::kFLOAT32);
-  grad_bias->EigenVector() = grad_output->EigenMatrix().colwise().sum();
+  grad_bias->EigenVector() = go_f32->EigenMatrix().colwise().sum();
   return grad_bias;
 }
+
+namespace {
+
+std::shared_ptr<Tensor> LinearForwardDispatch(std::shared_ptr<Tensor> input,
+                                              std::shared_ptr<Tensor> weight,
+                                              bool transpose,
+                                              std::shared_ptr<Tensor> bias) {
+  return LinearForward(input, weight, transpose, bias);
+}
+
+std::shared_ptr<Tensor> LinearBackwardInputDispatch(
+    std::shared_ptr<Tensor> weight, std::shared_ptr<Tensor> grad_output,
+    bool transpose, int64_t in_features, int64_t out_features,
+    std::vector<int64_t> input_dims) {
+  return LinearBackwardInput(weight, grad_output, transpose, in_features,
+                             out_features, input_dims);
+}
+
+std::shared_ptr<Tensor> LinearBackwardWeightDispatch(
+    std::shared_ptr<Tensor> input, std::shared_ptr<Tensor> grad_output,
+    bool transpose, int64_t in_features, int64_t out_features) {
+  return LinearBackwardWeight(input, grad_output, transpose, in_features,
+                              out_features);
+}
+
+std::shared_ptr<Tensor> LinearBackwardBiasDispatch(
+    std::shared_ptr<Tensor> grad_output, int64_t out_features) {
+  return LinearBackwardBias(grad_output, out_features);
+}
+
+}  // namespace
 
 }  // namespace infini_train::kernels::cpu
 
 #define REGISTER_CPU_LINEAR_KERNEL(kernel_name)                        \
   REGISTER_KERNEL(infini_train::Device::DeviceType::kCPU, kernel_name, \
-                  infini_train::kernels::cpu::kernel_name)
+                  infini_train::kernels::cpu::kernel_name##Dispatch)
 
 REGISTER_CPU_LINEAR_KERNEL(LinearForward)
 REGISTER_CPU_LINEAR_KERNEL(LinearBackwardInput)
