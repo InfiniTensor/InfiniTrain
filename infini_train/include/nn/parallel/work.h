@@ -3,9 +3,15 @@
 #include <atomic>
 #include <chrono>
 #include <exception>
+#include <memory>
 #include <mutex>
+#include <vector>
 
 #include "infini_train/include/device.h"
+
+namespace infini_train {
+class Tensor;
+}  // namespace infini_train
 
 namespace infini_train::core {
 class CclComm;
@@ -32,6 +38,11 @@ class Work {
 
   core::Event *ready_event() const;
   core::Event *done_event() const;
+
+  // Defer reclamation after recording the completion event.
+  static void RetainTensorsUntilCompletion(
+      const std::shared_ptr<Work> &work,
+      std::vector<std::shared_ptr<Tensor>> tensors);
 
  private:
   bool CheckCclStatus();

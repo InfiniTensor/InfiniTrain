@@ -269,17 +269,14 @@ std::shared_ptr<Tensor> GatherSequenceMajor(
   return gathered;
 }
 
-// A contiguous sequence-major rank shard. Tensor's offset constructor shares
-// storage.
+// The rank shard keeps the sequence-major tensor's layout and storage.
 std::shared_ptr<Tensor> SequenceChunk(const std::shared_ptr<Tensor> &tensor,
                                       int rank, int tp_size) {
-  CHECK(tensor->IsContiguous());
-  CHECK_GT(tensor->Dims()[0], 0);
-  CHECK_EQ(tensor->Dims()[0] % tp_size, 0);
-  auto dims = tensor->Dims();
-  dims[0] /= tp_size;
-  return std::make_shared<Tensor>(
-      *tensor, rank * (tensor->SizeInBytes() / tp_size), dims);
+  const auto sequence_length = tensor->Dims()[0];
+  CHECK_GT(sequence_length, 0);
+  CHECK_EQ(sequence_length % tp_size, 0);
+  const auto shard_length = sequence_length / tp_size;
+  return tensor->Narrow(0, rank * shard_length, shard_length);
 }
 
 // Pipeline ring AllGather with Column forward or Row dgrad GEMMs.

@@ -21,6 +21,10 @@ class AccumulateGrad final : public Function {
       const std::vector<std::shared_ptr<Tensor>> &) override;
 
  private:
+  friend class Function;
+
+  void Accumulate(std::shared_ptr<Tensor> grad_output, bool can_transfer);
+
   std::shared_ptr<Tensor> tensor_ = nullptr;
   float learning_rate_ = 1.0f;
 };

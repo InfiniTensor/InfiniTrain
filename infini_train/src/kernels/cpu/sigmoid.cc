@@ -12,11 +12,13 @@ namespace infini_train::kernels::cpu {
 std::shared_ptr<Tensor> SigmoidForward(const std::shared_ptr<Tensor> &input) {
   auto output = std::make_shared<Tensor>(input->Dims(), DataType::kFLOAT32);
   const float *input_ptr = static_cast<const float *>(input->DataPtr());
+  const bool contiguous = input->IsContiguous();
   float *output_ptr = static_cast<float *>(output->DataPtr());
 
   const int64_t numel = input->NumElements();
   for (int64_t idx = 0; idx < numel; ++idx) {
-    output_ptr[idx] = 1.0f / (1.0f + exp(-input_ptr[idx]));
+    const auto offset = contiguous ? idx : input->LogicalOffset(idx);
+    output_ptr[idx] = 1.0f / (1.0f + exp(-input_ptr[offset]));
   }
 
   return output;
@@ -39,13 +41,9 @@ std::shared_ptr<Tensor> SigmoidBackward(
   }
   return grad_input;
 }
+
+REGISTER_KERNEL_WITH_LAYOUT(Device::DeviceType::kCPU, SigmoidForward,
+                            SigmoidForward, OperandLayout::kStridedFloat32)
+REGISTER_KERNEL(Device::DeviceType::kCPU, SigmoidBackward, SigmoidBackward)
+
 }  // namespace infini_train::kernels::cpu
-
-#define REGISTER_CPU_SIGMOID_KERNEL(kernel_name)                       \
-  REGISTER_KERNEL(infini_train::Device::DeviceType::kCPU, kernel_name, \
-                  infini_train::kernels::cpu::kernel_name)
-
-REGISTER_CPU_SIGMOID_KERNEL(SigmoidForward)
-REGISTER_CPU_SIGMOID_KERNEL(SigmoidBackward)
-
-#undef REGISTER_CPU_SIGMOID_KERNEL

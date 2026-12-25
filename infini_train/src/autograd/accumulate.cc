@@ -1,17 +1,16 @@
 #include "infini_train/include/autograd/accumulate.h"
 
 #include <ostream>
-#include <string>
-#include <unordered_map>
 
 #include "glog/logging.h"
 
 #include "infini_train/include/autograd/function_hook.h"
 #include "infini_train/include/core/runtime/device_guard.h"
-#include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
+
+#include "infini_train/src/tensor_view_options.h"
 
 namespace infini_train::autograd {
 AccumulateGrad::AccumulateGrad(std::shared_ptr<Tensor> tensor,
@@ -27,34 +26,31 @@ std::vector<std::shared_ptr<Tensor>> AccumulateGrad::Forward(
 std::vector<std::shared_ptr<Tensor>> AccumulateGrad::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
   CHECK_EQ(grad_outputs.size(), 1);
-  auto grad_output = grad_outputs[0];
+  Accumulate(grad_outputs.front(), false);
+  return {};
+}
 
+void AccumulateGrad::Accumulate(std::shared_ptr<Tensor> grad_output,
+                                bool can_transfer) {
   auto device = tensor_->GetDevice();
   core::DeviceGuard guard(device);
 
   if (grad_output) {
-    if (grad_output->Dtype() != tensor_->Dtype()) {
-      LOG(WARNING) << "AccumulateGrad: grad dtype ("
-                   << kDataTypeToDesc.at(grad_output->Dtype())
-                   << ") does not match parameter dtype ("
-                   << kDataTypeToDesc.at(tensor_->Dtype())
-                   << "). This indicates a dtype mismatch in the autograd "
-                      "graph (e.g. autocast "
-                      "running before autograd). The grad is not cast and will "
-                      "be used as-is.";
-    }
-
     const bool overwrite = tensor_->ConsumeGradOverwriteFlag();
     auto pre_hook = tensor_->pre_accumulate_grad_hook();
     if (pre_hook) {
       if (pre_hook->TryBypassAccumulate(tensor_, grad_output, overwrite,
                                         learning_rate_)) {
         tensor_->ResetAccumulator();
-        return {};
+        return;
       }
       (*pre_hook)(grad_output);
     }
 
+    const bool cast = grad_output->Dtype() != tensor_->Dtype();
+    if (cast) {
+      grad_output = std::make_shared<Tensor>(grad_output->To(tensor_->Dtype()));
+    }
     auto grad = tensor_->grad();
     if (grad) {
       if (overwrite) {
@@ -69,10 +65,20 @@ std::vector<std::shared_ptr<Tensor>> AccumulateGrad::Backward(
         kernel.Call<void>(grad_output, learning_rate_, grad);
       }
     } else {
-      // FIXME(zbl): check whether need to do copying instead of slicing
-      auto new_grad =
-          std::make_shared<Tensor>(*grad_output.get(), 0, grad_output->Dims());
-      tensor_->set_grad(new_grad);
+      const bool reuse =
+          can_transfer && !pre_hook && !tensor_->post_accumulate_grad_hook() &&
+          grad_output.use_count() == 1 && grad_output->CanReuseAsCudaGradient();
+      if (view_options::TraceFirstGrad()) {
+        const long local_refs = can_transfer || cast ? 1 : 2;
+        LOG(INFO) << (reuse ? "FirstGradReuse" : "FirstGradCopy")
+                  << " bytes=" << grad_output->SizeInBytes()
+                  << " contiguous=" << grad_output->IsContiguous()
+                  << " tensor_refs=" << grad_output.use_count()
+                  << " local_refs=" << local_refs
+                  << " storage_refs=" << grad_output->buffer_.use_count();
+      }
+      tensor_->set_grad(reuse ? grad_output->Detach()
+                              : grad_output->ContiguousCopy());
     }
     auto post_hook = tensor_->post_accumulate_grad_hook();
     if (post_hook != nullptr) {
@@ -80,6 +86,5 @@ std::vector<std::shared_ptr<Tensor>> AccumulateGrad::Backward(
     }
     tensor_->ResetAccumulator();
   }
-  return {};
 }
 }  // namespace infini_train::autograd

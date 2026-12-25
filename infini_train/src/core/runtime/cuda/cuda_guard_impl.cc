@@ -1,8 +1,15 @@
 #include "infini_train/src/core/runtime/cuda/cuda_guard_impl.h"
 
 #include <array>
+#include <charconv>
+#include <cstdlib>
+#include <format>
+#include <limits>
 #include <memory>
 #include <mutex>
+#include <string>
+#include <string_view>
+#include <system_error>
 #include <vector>
 
 #include "infini_train/include/common/cuda/common_cuda.h"
@@ -31,6 +38,57 @@ static thread_local std::array<std::shared_ptr<CudaBlasHandle>, kMaxGpus>
 
 static std::array<std::once_flag, kMaxGpus> device_stream_flags;
 
+void ConfigureMemPool(int device_index) {
+  constexpr char kThresholdEnv[] =
+      "INFINITRAIN_CUDA_MEMPOOL_RELEASE_THRESHOLD_MIB";
+  std::string name = std::format("{}_{}", kThresholdEnv, device_index);
+  const char *value = std::getenv(name.c_str());
+  if (value == nullptr) {
+    name = kThresholdEnv;
+    value = std::getenv(name.c_str());
+  }
+
+  int supported = 0;
+  CUDA_CHECK(cudaDeviceGetAttribute(&supported, cudaDevAttrMemoryPoolsSupported,
+                                    device_index));
+  if (!supported) {
+    CHECK(value == nullptr)
+        << name << " requires CUDA memory pool support on device "
+        << device_index;
+    return;
+  }
+
+  cudaMemPool_t pool;
+  CUDA_CHECK(cudaDeviceGetDefaultMemPool(&pool, device_index));
+  if (value != nullptr) {
+    const std::string_view input(value);
+    const auto *end = input.data() + input.size();
+    cuuint64_t mib = 0;
+    const auto [ptr, ec] = std::from_chars(input.data(), end, mib);
+    CHECK(ec == std::errc{} && ptr == end &&
+          mib <= std::numeric_limits<cuuint64_t>::max() / kBytesPerMB)
+        << name << "='" << input
+        << "' must be a nonnegative decimal MiB count that fits in 64-bit "
+           "bytes";
+    cuuint64_t bytes = mib * kBytesPerMB;
+    CUDA_CHECK(
+        cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &bytes));
+  }
+  cuuint64_t actual = 0;
+  CUDA_CHECK(
+      cudaMemPoolGetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &actual));
+  LOG(INFO) << std::format(
+      "CUDA mempool device={} requested_mib={} actual_bytes={}", device_index,
+      value == nullptr ? "unset" : value, actual);
+}
+
+// All framework streams, including those passed to kernels that allocate
+// directly with cudaMallocAsync, go through one of these creation paths.
+void ConfigureMemPoolOnce(int device_index) {
+  static std::array<std::once_flag, kMaxGpus> flags;
+  std::call_once(flags.at(device_index), ConfigureMemPool, device_index);
+}
+
 inline void CheckCudaDevice(Device device) {
   CHECK(device.type() == Device::DeviceType::kCUDA) << std::format(
       "CudaGuardImpl expects CUDA device, but got type={} index={}",
@@ -40,10 +98,9 @@ inline void CheckCudaDevice(Device device) {
       "CUDA device index {} out of cache range [0, {}).", idx, kMaxGpus);
 }
 
-inline cudaEvent_t GetCudaEvent(Event *event) {
+inline CudaEvent *GetCudaEvent(Event *event) {
   auto *cuda_event = dynamic_cast<CudaEvent *>(event);
-  CHECK_NOTNULL(cuda_event);
-  return cuda_event->cuda_event();
+  return CHECK_NOTNULL(cuda_event);
 }
 
 inline cudaStream_t GetCudaStream(Stream *stream) {
@@ -60,6 +117,7 @@ void CudaGuardImpl::InitSingleStream(Device device) {
   CUDA_CHECK(cudaGetDevice(&current_device));
   CUDA_CHECK(cudaSetDevice(device.index()));
 
+  ConfigureMemPoolOnce(device.index());
   cuda_streams[device.index()] = std::make_unique<CudaStream>();
   current_streams[device.index()] = cuda_streams[device.index()].get();
 
@@ -153,6 +211,7 @@ Stream *CudaGuardImpl::CreateStream(Device device) const {
   CUDA_CHECK(cudaGetDevice(&current_device));
   CUDA_CHECK(cudaSetDevice(device.index()));
 
+  ConfigureMemPoolOnce(device.index());
   Stream *stream = new CudaStream();
 
   CUDA_CHECK(cudaSetDevice(current_device));
@@ -166,6 +225,7 @@ Stream *CudaGuardImpl::CreateStreamWithPriority(Device device,
   CUDA_CHECK(cudaGetDevice(&current_device));
   CUDA_CHECK(cudaSetDevice(device.index()));
 
+  ConfigureMemPoolOnce(device.index());
   Stream *stream = new CudaStream(priority);
 
   CUDA_CHECK(cudaSetDevice(current_device));
@@ -202,21 +262,16 @@ void CudaGuardImpl::EventDestroy(Event *event) const {
 }
 
 void CudaGuardImpl::EventRecord(Event *event, Stream *stream) const {
-  auto cuda_event = GetCudaEvent(event);
-  auto cuda_stream = GetCudaStream(stream);
-  CUDA_CHECK(cudaEventRecord(cuda_event, cuda_stream));
+  GetCudaEvent(event)->Record(GetCudaStream(stream));
 }
 
 void CudaGuardImpl::StreamWaitEvent(Stream *stream, Event *event,
                                     uint32_t flags) const {
-  auto cuda_event = GetCudaEvent(event);
-  auto cuda_stream = GetCudaStream(stream);
-  CUDA_CHECK(cudaStreamWaitEvent(cuda_stream, cuda_event, flags));
+  GetCudaEvent(event)->WaitOn(GetCudaStream(stream), flags);
 }
 
 RuntimeStatus CudaGuardImpl::EventSynchronize(Event *event) const {
-  auto cuda_event = GetCudaEvent(event);
-  cudaError_t status = cudaEventSynchronize(cuda_event);
+  const auto status = GetCudaEvent(event)->Synchronize();
   if (status == cudaSuccess) {
     return RuntimeStatus::kSuccess;
   }
@@ -229,8 +284,7 @@ RuntimeStatus CudaGuardImpl::EventSynchronize(Event *event) const {
 }
 
 RuntimeStatus CudaGuardImpl::EventQuery(Event *event) const {
-  auto cuda_event = GetCudaEvent(event);
-  cudaError_t status = cudaEventQuery(cuda_event);
+  const auto status = GetCudaEvent(event)->Query();
   if (status == cudaSuccess) {
     return RuntimeStatus::kSuccess;
   }
@@ -244,8 +298,8 @@ RuntimeStatus CudaGuardImpl::EventQuery(Event *event) const {
 
 float CudaGuardImpl::EventElapsedTime(Event *start_event,
                                       Event *stop_event) const {
-  auto start_cuda_event = GetCudaEvent(start_event);
-  auto stop_cuda_event = GetCudaEvent(stop_event);
+  auto start_cuda_event = GetCudaEvent(start_event)->cuda_event();
+  auto stop_cuda_event = GetCudaEvent(stop_event)->cuda_event();
   float elapsed_ms = 0.0f;
   CUDA_CHECK(
       cudaEventElapsedTime(&elapsed_ms, start_cuda_event, stop_cuda_event));
@@ -263,8 +317,7 @@ void CudaGuardImpl::SynchronizeDevice(Device device) const {
 }
 
 void CudaGuardImpl::SynchronizeStream(Stream *stream) const {
-  auto cuda_stream = GetCudaStream(stream);
-  CUDA_CHECK(cudaStreamSynchronize(cuda_stream));
+  SynchronizeCudaStream(GetCudaStream(stream));
 }
 
 // blas

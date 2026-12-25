@@ -47,6 +47,27 @@ void ExpectExpGradient(const std::shared_ptr<Tensor> &actual,
 class AutogradElementwiseBackwardTest
     : public infini_train::test::InfiniTrainTest {};
 
+TEST(CpuElementwiseDeathTest, RejectsBf16InStridedFloatReader) {
+  auto base =
+      std::make_shared<Tensor>(std::vector<int64_t>{2, 4}, DataType::kBFLOAT16);
+  auto view = base->Narrow(1, 1, 3);
+  EXPECT_DEATH(view->Tanh(), "requires FP32 for strided CPU input");
+}
+
+TEST_P(AutogradElementwiseBackwardTest, SigmoidReadsStridedInput) {
+  const float values[] = {9, 0, 9, 1};
+  auto base = std::make_shared<Tensor>(values, std::vector<int64_t>{4},
+                                       DataType::kFLOAT32, GetDevice());
+  auto sigmoid = std::make_shared<autograd::Sigmoid>();
+  auto output = sigmoid->Apply({base->Slice(0, 1, 4, 2)})[0];
+  test::ExpectTensorNear(output, {0.5f, 0.7310586f}, 1e-6f);
+  auto grad =
+      std::make_shared<Tensor>(output->Dims(), output->Dtype(), GetDevice());
+  grad->Fill(1.0f);
+  test::ExpectTensorNear(sigmoid->Backward({grad})[0], {0.25f, 0.1966119f},
+                         1e-6f);
+}
+
 TEST_P(AutogradElementwiseBackwardTest, SwiGLUForwardBackward) {
   const std::vector<int64_t> input_dims{2, 6};
   const std::vector<float> input_values{-1.0f, 0.5f,  2.0f, -2.0f, 0.0f,  1.5f,
@@ -165,6 +186,33 @@ TEST_P(AutogradElementwiseBackwardTest, MulBackward) {
   grad->Fill(1.0f);
   auto grad_inputs = mul_fn->Backward({grad});
   EXPECT_EQ(grad_inputs.size(), 2);
+}
+
+TEST_P(AutogradElementwiseBackwardTest,
+       Float32MulBroadcastBackwardWithPaddedInput) {
+  const float values[] = {90, 1, -2, 3, 91, -4,  5,  -6,
+                          92, 7, -8, 9, 93, -10, 11, -12};
+  auto base = std::make_shared<Tensor>(values, std::vector<int64_t>{2, 2, 4},
+                                       DataType::kFLOAT32, GetDevice());
+  base->set_requires_grad(true);
+  auto left = base->Slice(-1, 1, 4, 1);
+  ASSERT_FALSE(left->IsContiguous());
+  ASSERT_EQ(left->StorageOffset(), 1);
+  ASSERT_EQ(left->Strides(), (std::vector<int64_t>{8, 4, 1}));
+
+  const float scales[] = {2, 3, -1, 0.5f};
+  auto right = std::make_shared<Tensor>(scales, std::vector<int64_t>{2, 2, 1},
+                                        DataType::kFLOAT32, GetDevice());
+  right->set_requires_grad(true);
+  const float upstream[] = {1, -2, 3, -1, 0.5f, 2, 3, 1, -0.5f, 0.25f, -2, 1};
+  auto output = left->Mul(right);
+  output->Backward(std::make_shared<Tensor>(upstream, output->Dims(),
+                                            DataType::kFLOAT32, GetDevice()));
+  test::ExpectTensorNear(
+      base->grad(),
+      {0, 2, -4, 6, 0, -3, 1.5f, 6, 0, -3, -1, 0.5f, 0, 0.125f, -1, 0.5f},
+      1e-6f);
+  test::ExpectTensorNear(right->grad(), {14, -5.5f, 8.5f, -36.5f}, 1e-6f);
 }
 
 TEST_P(AutogradElementwiseBackwardTest,
@@ -321,6 +369,31 @@ TEST_P(AutogradElementwiseBackwardTest, TanhBackward) {
   EXPECT_EQ(grad_inputs.size(), 1);
 }
 
+TEST_P(AutogradElementwiseBackwardTest, TanhWithStridedInput) {
+  const float values[] = {90, -2, 91, -1, 92, 0, 93, 1, 94, 0.5f, 95, 2};
+  auto base = std::make_shared<Tensor>(values, std::vector<int64_t>{2, 6},
+                                       DataType::kFLOAT32, GetDevice());
+  base->set_requires_grad(true);
+  auto input = base->Slice(1, 1, 6, 2);
+  ASSERT_FALSE(input->IsContiguous());
+  ASSERT_EQ(input->StorageOffset(), 1);
+  ASSERT_EQ(input->Strides(), (std::vector<int64_t>{6, 2}));
+
+  auto output = input->Tanh();
+  ASSERT_EQ(output->Dims(), input->Dims());
+  test::ExpectTensorNear(
+      output,
+      {-0.96402758f, -0.76159416f, 0, 0.76159416f, 0.46211716f, 0.96402758f},
+      1e-6f);
+  const float upstream[] = {1, -2, 3, 4, -1, 0.5f};
+  output->Backward(std::make_shared<Tensor>(upstream, output->Dims(),
+                                            DataType::kFLOAT32, GetDevice()));
+  test::ExpectTensorNear(base->grad(),
+                         {0, 0.07065082f, 0, -0.83994868f, 0, 3, 0, 1.67989737f,
+                          0, -0.78644773f, 0, 0.03532541f},
+                         1e-6f);
+}
+
 TEST_P(AutogradElementwiseBackwardTest, ExpBackward) {
   const std::vector<float> input_values = {-1.0f, -0.5f, 0.0f,
                                            0.5f,  1.0f,  2.0f};
@@ -397,6 +470,26 @@ TEST_P(AutogradElementwiseBackwardTest, PowBackward) {
   grad->Fill(1.0f);
   auto grad_inputs = pow_fn->Backward({grad});
   EXPECT_EQ(grad_inputs.size(), 1);
+}
+
+TEST_P(AutogradElementwiseBackwardTest, PowBackwardWithPaddedInput) {
+  const float values[] = {90, 1, -2, 3, 91, -4,  5,  -6,
+                          92, 7, -8, 9, 93, -10, 11, -12};
+  auto base = std::make_shared<Tensor>(values, std::vector<int64_t>{2, 2, 4},
+                                       DataType::kFLOAT32, GetDevice());
+  base->set_requires_grad(true);
+  auto input = base->Slice(-1, 1, 4, 1);
+  ASSERT_FALSE(input->IsContiguous());
+  ASSERT_EQ(input->StorageOffset(), 1);
+  ASSERT_EQ(input->Strides(), (std::vector<int64_t>{8, 4, 1}));
+
+  const float upstream[] = {1, -2, 3, -1, 0.5f, 2, 3, 1, -0.5f, 0.25f, -2, 1};
+  auto output = input->Pow(2.0f);
+  output->Backward(std::make_shared<Tensor>(upstream, output->Dims(),
+                                            DataType::kFLOAT32, GetDevice()));
+  test::ExpectTensorNear(
+      base->grad(),
+      {0, 2, 8, 18, 0, 8, 5, -24, 0, 42, -16, -9, 0, -5, -44, -24}, 1e-6f);
 }
 
 TEST_P(AutogradElementwiseBackwardTest, RsqrtBackward) {

@@ -10,6 +10,7 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <string_view>
@@ -177,7 +178,9 @@ class MD5 {
 
 std::string ComputeMD5(const void *data, size_t size) {
   MD5 md5;
-  md5.Update(data, size);
+  if (size != 0) {
+    md5.Update(data, size);
+  }
   return md5.Finalize();
 }
 
@@ -327,13 +330,19 @@ void PrecisionChecker::CheckTensors(
       continue;
     }
 
-    auto &tensor = tensors[i];
+    const auto &tensor = tensors[i];
 
-    // Copy tensor to CPU if it's on GPU
-    std::shared_ptr<Tensor> cpu_tensor =
-        std::make_shared<Tensor>(tensor->To(Device()));
-
-    const float *float_data = static_cast<const float *>(cpu_tensor->DataPtr());
+    auto cpu_tensor = tensor->GetDevice().IsCPU()
+                          ? tensor
+                          : std::make_shared<Tensor>(tensor->To(Device()));
+    if (!cpu_tensor->IsContiguous()) {
+      cpu_tensor = cpu_tensor->ContiguousCopy();
+    }
+    const auto as_float32 = [&cpu_tensor] {
+      return cpu_tensor->Dtype() == DataType::kFLOAT32
+                 ? cpu_tensor
+                 : std::make_shared<Tensor>(cpu_tensor->To(DataType::kFLOAT32));
+    };
     const size_t byte_size = cpu_tensor->SizeInBytes();
     const size_t num_elements = cpu_tensor->NumElements();
 
@@ -364,11 +373,7 @@ void PrecisionChecker::CheckTensors(
       if (global_config.md5_tolerance > 0.0) {
         // Quantize data before computing MD5
         // Convert to float32 if needed for quantization
-        std::shared_ptr<Tensor> float32_tensor = cpu_tensor;
-        if (cpu_tensor->Dtype() != DataType::kFLOAT32) {
-          float32_tensor =
-              std::make_shared<Tensor>(cpu_tensor->To(DataType::kFLOAT32));
-        }
+        const auto float32_tensor = as_float32();
         const float *data_ptr =
             static_cast<const float *>(float32_tensor->DataPtr());
         size_t num_elems = float32_tensor->NumElements();
@@ -385,6 +390,9 @@ void PrecisionChecker::CheckTensors(
                  << "md5=" << md5 << std::endl;
     } else {
       // Simple format (default)
+      const auto float32_tensor = as_float32();
+      const auto *float_data =
+          static_cast<const float *>(float32_tensor->DataPtr());
       TensorStats stats = ComputeStats(float_data, num_elements);
 
       const bool has_error = (config.check_nan && stats.nan_count > 0) ||

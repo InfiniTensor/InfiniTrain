@@ -1,17 +1,22 @@
+#include <stddef.h>
 #include <stdint.h>
 
 #include <initializer_list>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "gtest/gtest.h"
 
+#include "infini_train/include/autocast.h"
 #include "infini_train/include/autograd/linear.h"
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
+#include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
 
+#include "infini_train/src/tensor_view_options.h"
 #include "tests/common/test_utils.h"
 
 using namespace infini_train;
@@ -100,6 +105,91 @@ TEST_P(AutogradLinearBackwardTest, RawLinearSupportsBothWeightLayouts) {
   }
   test::ExpectTensorFloatEqual(autograd::linear::BackwardBias(grad, 2),
                                std::vector<float>{0, 5});
+}
+
+TEST_P(AutogradLinearBackwardTest, LinearWithPaddedInputAndTransposedWeight) {
+  const float x[] = {90, 1, 2, 3, 91, 4, 5, 6};
+  const float w[] = {1, 2, 0, 3, -1, 1};
+  const float b[] = {1, -2};
+  const float dy[] = {1, 2, -1, 3};
+  const auto device = GetDevice();
+  auto input_base = std::make_shared<Tensor>(x, std::vector<int64_t>{2, 4},
+                                             DataType::kFLOAT32, device);
+  auto weight_base = std::make_shared<Tensor>(w, std::vector<int64_t>{3, 2},
+                                              DataType::kFLOAT32, device);
+  auto bias = std::make_shared<Tensor>(b, std::vector<int64_t>{2},
+                                       DataType::kFLOAT32, device);
+  input_base->set_requires_grad(true);
+  weight_base->set_requires_grad(true);
+  bias->set_requires_grad(true);
+  auto input = input_base->Narrow(1, 1, 3);
+  auto weight = weight_base->Transpose(0, 1);
+  ASSERT_FALSE(input->IsContiguous());
+  ASSERT_EQ(input->StorageOffset(), 1);
+  ASSERT_FALSE(weight->IsContiguous());
+
+  auto output =
+      std::make_shared<autograd::Linear>()->Apply({input, weight, bias})[0];
+  ASSERT_EQ(output->Dims(), (std::vector<int64_t>{2, 2}));
+  test::ExpectTensorFloatEqual(output, {-1, 9, -1, 27});
+  output->Backward(
+      std::make_shared<Tensor>(dy, output->Dims(), DataType::kFLOAT32, device));
+
+  test::ExpectTensorFloatEqual(input_base->grad(), {0, 5, 6, 1, 0, 5, 9, 4});
+  test::ExpectTensorFloatEqual(weight_base->grad(), {-3, 14, -3, 19, -3, 24});
+  test::ExpectTensorFloatEqual(bias->grad(), {0, 5});
+}
+
+TEST_P(AutogradLinearBackwardTest, Bf16GemmsKeepFullPrecisionBiasGradient) {
+  const auto device = GetDevice();
+  if (!device.IsCUDA()) {
+    GTEST_SKIP() << "CUDA mixed-precision Linear backward";
+  }
+  const float x[] = {1, 2, 3, 4, 5, 6};
+  const float w[] = {1, 0, -1, 2, 3, 1};
+  auto input = std::make_shared<Tensor>(x, std::vector<int64_t>{2, 3},
+                                        DataType::kFLOAT32, device);
+  auto weight = std::make_shared<Tensor>(w, std::vector<int64_t>{2, 3},
+                                         DataType::kFLOAT32, device);
+  auto bias = std::make_shared<Tensor>(std::vector<int64_t>{2},
+                                       DataType::kFLOAT32, device, true);
+  input->set_requires_grad(true);
+  weight->set_requires_grad(true);
+  bias->Fill(0.0f);
+  auto fn = std::make_shared<autograd::Linear>();
+  {
+    AutocastGuard guard(device.type(), DataType::kBFLOAT16);
+    auto output = fn->Apply({input, weight, bias});
+    ASSERT_EQ(output[0]->Dtype(), DataType::kBFLOAT16);
+  }
+
+  // 1 + delta rounds to 1 in BF16. Only the FP32 bias sum retains delta.
+  constexpr float delta = 1.0f / 1024;
+  const float dy[] = {90, 1 + delta, 2, 91, -1, 3};
+  auto base = std::make_shared<Tensor>(dy, std::vector<int64_t>{2, 3},
+                                       DataType::kFLOAT32, device);
+  auto grad = base->Narrow(1, 1, 2);
+  ASSERT_FALSE(grad->IsContiguous());
+  auto cast_count = [] {
+    size_t count = 0;
+    for (const auto &entry : GetStrideFeedback()) {
+      if (entry.kernel == "Cast" && entry.operand == 0 &&
+          entry.device == Device::DeviceType::kCUDA) {
+        count += entry.count;
+      }
+    }
+    return count;
+  };
+  const auto before = cast_count();
+  auto grads = fn->Backward({grad});
+  if (before > 0) {
+    EXPECT_EQ(cast_count() - before,
+              view_options::ReuseLinearGradCast() ? 1u : 2u);
+  }
+  ASSERT_EQ(grads.size(), 3);
+  test::ExpectTensorFloatEqual(grads[0], {5, 6, 1, 5, 9, 4});
+  test::ExpectTensorFloatEqual(grads[1], {-3, -3, -3, 14, 19, 24});
+  test::ExpectTensorFloatEqual(grads[2], {delta, 5});
 }
 
 INFINI_TRAIN_REGISTER_TEST(AutogradLinearBackwardTest);

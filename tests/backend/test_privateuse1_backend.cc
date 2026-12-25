@@ -1,9 +1,17 @@
 #include <stdint.h>
 
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <compare>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
+#include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -11,12 +19,16 @@
 #include "gtest/gtest.h"
 
 #include "infini_train/include/autocast.h"
+#include "infini_train/include/core/ccl/ccl.h"
+#include "infini_train/include/core/ccl/ccl_common.h"
 #include "infini_train/include/core/privateuse1_backend.h"
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/core/runtime/runtime_common.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/nn/parallel/process_group.h"
+#include "infini_train/include/nn/parallel/work.h"
 #include "infini_train/include/scalar.h"
 #include "infini_train/include/tensor.h"
 
@@ -24,9 +36,15 @@ namespace infini_train::test {
 namespace {
 
 int g_fake_runtime_initialize_count = 0;
+std::atomic<int> g_fake_event_sync_count{0};
+thread_local int g_event_records_before_failure = -1;
 
 class FakeStream final : public core::Stream {};
-class FakeEvent final : public core::Event {};
+class FakeEvent final : public core::Event {
+ public:
+  std::shared_ptr<std::atomic<bool>> pending =
+      std::make_shared<std::atomic<bool>>(false);
+};
 
 class FakePrivateUse1GuardImpl final : public core::DeviceGuardImpl {
  public:
@@ -80,17 +98,29 @@ class FakePrivateUse1GuardImpl final : public core::DeviceGuardImpl {
 
   void EventDestroy(core::Event *event) const override { delete event; }
 
-  void EventRecord(core::Event *, core::Stream *) const override {}
+  void EventRecord(core::Event *event, core::Stream *) const override {
+    if (g_event_records_before_failure == 0) {
+      throw std::runtime_error("Fake event record failed");
+    }
+    if (g_event_records_before_failure > 0) {
+      --g_event_records_before_failure;
+    }
+    static_cast<FakeEvent *>(event)->pending->store(true);
+  }
 
   void StreamWaitEvent(core::Stream *, core::Event *, uint32_t) const override {
   }
 
-  core::RuntimeStatus EventSynchronize(core::Event *) const override {
+  core::RuntimeStatus EventSynchronize(core::Event *event) const override {
+    ++g_fake_event_sync_count;
+    static_cast<FakeEvent *>(event)->pending->store(false);
     return core::RuntimeStatus::kSuccess;
   }
 
-  core::RuntimeStatus EventQuery(core::Event *) const override {
-    return core::RuntimeStatus::kSuccess;
+  core::RuntimeStatus EventQuery(core::Event *event) const override {
+    return static_cast<FakeEvent *>(event)->pending->load()
+               ? core::RuntimeStatus::kNotReady
+               : core::RuntimeStatus::kSuccess;
   }
 
   float EventElapsedTime(core::Event *, core::Event *) const override {
@@ -181,10 +211,86 @@ void InitializeFakeBackend() {
   });
 }
 
+class FakeCclImpl final : public core::CclImpl {
+ public:
+  Device::DeviceType Type() const override {
+    return Device::DeviceType::kPrivateUse1;
+  }
+
+  void Send(const void *, size_t, DataType, int, const core::CclComm *,
+            core::Stream *) const override {}
+};
+
+class FakeProcessGroup final : public nn::parallel::ProcessGroup {
+ public:
+  FakeProcessGroup(Device device, core::CclImpl *ccl)
+      : ProcessGroup(1, "fake") {
+    backend_ = device.type();
+    runtime_impl_ = core::GetDeviceGuardImpl(backend_);
+    ccl_impl_ = ccl;
+    devices_.push_back(device);
+    comms_.push_back(std::make_unique<core::CclComm>());
+    device_comm_map_[device.index()] = comms_.back().get();
+    InitStreams();
+  }
+};
+
+TEST(CollectiveLayoutDeathTest, ChecksViewSizesBeforeCommunication) {
+  InitializeFakeBackend();
+  const Device device(Device::DeviceType::kPrivateUse1, 0);
+  FakeCclImpl ccl;
+  FakeProcessGroup group(device, &ccl);
+  const auto input = [&](int64_t rows, DataType dtype = DataType::kFLOAT32) {
+    return std::make_shared<Tensor>(std::vector<int64_t>{rows, 1}, dtype,
+                                    device);
+  };
+  // The middle slice cannot hold three elements even though the totals match.
+  EXPECT_DEATH(group.Gather({input(2), input(3), input(1)}, device, 1),
+               "destination view");
+  EXPECT_DEATH(
+      group.Gather({input(2), input(2, DataType::kBFLOAT16)}, device, 1),
+      "destination view");
+  EXPECT_DEATH(group.Scatter_(input(0), {device, device}, 0),
+               "Too few Scatter views");
+}
+
+TEST(PrivateUse1BackendDeathTest, ReportsFailureToRecordStagedCompletion) {
+  EXPECT_DEATH(
+      {
+        InitializeFakeBackend();
+        const Device device(Device::DeviceType::kPrivateUse1, 0);
+        FakeCclImpl ccl;
+        FakeProcessGroup group(device, &ccl);
+        auto base = std::make_shared<Tensor>(std::vector<int64_t>{2, 3},
+                                             DataType::kFLOAT32, device);
+        base->Fill(1.0f);
+        // The ready event succeeds. Recording completion after send fails.
+        g_event_records_before_failure = 1;
+        group.Send({base->Transpose(0, 1)}, 0, true);
+      },
+      "could not track completion of staged PrivateUse1 buffers");
+}
+
+TEST(PrivateUse1BackendDeathTest, ReportsUnfinishedStagingOnShutdown) {
+  EXPECT_DEATH(
+      {
+        InitializeFakeBackend();
+        const Device device(Device::DeviceType::kPrivateUse1, 0);
+        auto *runtime = core::GetDeviceGuardImpl(device.type());
+        auto work = std::make_shared<nn::parallel::Work>(device);
+        runtime->EventRecord(work->done_event(), runtime->GetStream(device));
+        auto buffer = std::make_shared<Tensor>(std::vector<int64_t>{4},
+                                               DataType::kFLOAT32, device);
+        nn::parallel::Work::RetainTensorsUntilCompletion(work, {buffer});
+        std::exit(EXIT_SUCCESS);
+      },
+      "Timed out draining staged collective buffers at shutdown");
+}
+
 TEST(PrivateUse1BackendTest, RegistersRuntimeMetadataAndBasicKernels) {
   InitializeFakeBackend();
 
-  EXPECT_EQ(g_fake_runtime_initialize_count, 0);
+  const auto initializations = g_fake_runtime_initialize_count;
   EXPECT_TRUE(core::HasPrivateUse1Backend());
   EXPECT_EQ(core::GetPrivateUse1BackendName(), "fake");
   EXPECT_EQ(core::GetPrivateUse1BackendDefaultAutocastDtype(),
@@ -198,6 +304,7 @@ TEST(PrivateUse1BackendTest, RegistersRuntimeMetadataAndBasicKernels) {
   EXPECT_EQ(Device::ParseType("fake"), Device::DeviceType::kPrivateUse1);
   EXPECT_EQ(Device::ParseType("privateuse1"), Device::DeviceType::kPrivateUse1);
   EXPECT_FALSE(Device::ParseType("missing").has_value());
+  EXPECT_EQ(g_fake_runtime_initialize_count, initializations);
 
   Device device(Device::DeviceType::kPrivateUse1, 0);
   EXPECT_EQ(device.ToString(), "Device(fake, 0)");
@@ -221,6 +328,39 @@ TEST(PrivateUse1BackendTest, RegistersRuntimeMetadataAndBasicKernels) {
   auto view = tensor->View({3, 2});
   EXPECT_EQ(view->Dims(), (std::vector<int64_t>{3, 2}));
   EXPECT_EQ(view->DataPtr(), tensor->DataPtr());
+}
+
+TEST(PrivateUse1BackendTest, WorkCanBeDroppedBeforeBuffersAreReclaimed) {
+  InitializeFakeBackend();
+  const Device device(Device::DeviceType::kPrivateUse1, 0);
+  auto *runtime = core::GetDeviceGuardImpl(device.type());
+  auto work = std::make_shared<nn::parallel::Work>(device);
+  runtime->EventRecord(work->done_event(), runtime->GetStream(device));
+  const auto pending = static_cast<FakeEvent *>(work->done_event())->pending;
+  auto buffer = std::make_shared<Tensor>(std::vector<int64_t>{4},
+                                         DataType::kFLOAT32, device);
+  const std::weak_ptr<Tensor> buffer_lifetime = buffer;
+  nn::parallel::Work::RetainTensorsUntilCompletion(work, {buffer});
+  buffer.reset();
+
+  const auto synchronizations = g_fake_event_sync_count.load();
+  EXPECT_TRUE(work->WaitNonBlocking());
+  EXPECT_FALSE(work->IsCompleted());
+  EXPECT_FALSE(buffer_lifetime.expired());
+  work.reset();
+  EXPECT_FALSE(buffer_lifetime.expired());
+  EXPECT_EQ(g_fake_event_sync_count.load(), synchronizations);
+
+  // Let the peer complete after the submitting thread has released Work.
+  pending->store(false);
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (!buffer_lifetime.expired() &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  EXPECT_TRUE(buffer_lifetime.expired());
+  EXPECT_EQ(g_fake_event_sync_count.load(), synchronizations);
 }
 
 }  // namespace

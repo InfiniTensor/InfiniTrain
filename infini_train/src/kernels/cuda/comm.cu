@@ -62,6 +62,7 @@ std::vector<std::shared_ptr<Tensor>> Scatter(
   // FIXME(dcj): do split without autograd
   std::vector<std::shared_ptr<Tensor>> split_tensors =
       tensor->Split(tensor->Dims()[dim] / devices.size(), dim);
+  CHECK_GE(split_tensors.size(), devices.size()) << "Too few Scatter views";
   for (auto i = 0; i < devices.size(); ++i) {
     outputs.push_back(
         std::make_shared<Tensor>(split_tensors[i]->To(devices[i])));

@@ -13,6 +13,7 @@
 
 #include "infini_train/src/core/runtime/cuda/cuda_dispatch.h"
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
+#include "infini_train/src/kernels/cuda/common/strided_index.cuh"
 
 namespace infini_train::kernels::cuda {
 template <typename T>
@@ -98,7 +99,8 @@ std::shared_ptr<Tensor> StackForward(
 
 template <typename T>
 __global__ void StackBackwardKernel(const T *grad_output, T **grad_inputs,
-                                    int64_t N, int64_t D, int64_t num_inputs) {
+                                    int64_t N, int64_t D, int64_t num_inputs,
+                                    StridedIndex grad_output_index) {
   int64_t idx = blockIdx.x * blockDim.x + threadIdx.x;
   int64_t total = N * num_inputs * D;
 
@@ -111,7 +113,7 @@ __global__ void StackBackwardKernel(const T *grad_output, T **grad_inputs,
   int64_t n = idx / (D * num_inputs);
 
   if (s < num_inputs) {
-    grad_inputs[s][n * D + d] = grad_output[idx];
+    grad_inputs[s][n * D + d] = grad_output[grad_output_index.Offset(idx)];
   }
 }
 
@@ -165,7 +167,7 @@ std::vector<std::shared_ptr<Tensor>> StackBackward(
 
         StackBackwardKernel<<<num_blocks, threads_per_block, 0, stream>>>(
             static_cast<const T *>(grad_output->DataPtr()), device_ptrs, N, D,
-            num_inputs);
+            num_inputs, MakeStridedIndex(*grad_output));
 
         cudaFreeAsync(device_ptrs, stream);
       },
@@ -174,13 +176,9 @@ std::vector<std::shared_ptr<Tensor>> StackBackward(
   return grads;
 }
 
+REGISTER_KERNEL(Device::DeviceType::kCUDA, StackForward, StackForward)
+REGISTER_KERNEL_WITH_LAYOUT(Device::DeviceType::kCUDA, StackBackward,
+                            StackBackward, OperandLayout::kContiguous,
+                            OperandLayout::kContiguous, OperandLayout::kStrided)
+
 }  // namespace infini_train::kernels::cuda
-
-#define REGISTER_CUDA_STACK_KERNEL(kernel_name)                         \
-  REGISTER_KERNEL(infini_train::Device::DeviceType::kCUDA, kernel_name, \
-                  infini_train::kernels::cuda::kernel_name)
-
-REGISTER_CUDA_STACK_KERNEL(StackForward)
-REGISTER_CUDA_STACK_KERNEL(StackBackward)
-
-#undef REGISTER_CUDA_STACK_KERNEL

@@ -795,7 +795,8 @@ void ParamAndGradBuffer::BuildBuckets(DataType param_dtype,
       // FIXME(zbl): change tensor buffer
       param->SetData(
           *param_buffer_,
-          param_start_index * kDataTypeToSize.at(param_buffer_->Dtype()), true);
+          param_start_index * kDataTypeToSize.at(param_buffer_->Dtype()),
+          /*preserve_data=*/true, /*track_parameter_version=*/true);
     }
 
     std::shared_ptr<Tensor> grad_view;
