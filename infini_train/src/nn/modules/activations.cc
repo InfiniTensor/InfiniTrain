@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <memory>
+#include <numbers>
 #include <vector>
 
 #include "infini_train/include/autograd/activations.h"
@@ -9,6 +10,16 @@
 #include "infini_train/include/tensor.h"
 
 namespace infini_train::nn {
+std::vector<std::shared_ptr<Tensor>> ReLU::Forward(
+    const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
+  return std::make_shared<autograd::ReLU>(false)->Apply(input_tensors);
+}
+
+std::vector<std::shared_ptr<Tensor>> ReLU6::Forward(
+    const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
+  return std::make_shared<autograd::ReLU>(true)->Apply(input_tensors);
+}
+
 std::vector<std::shared_ptr<Tensor>> Sigmoid::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   return std::make_shared<autograd::Sigmoid>()->Apply(input_tensors);
@@ -19,7 +30,7 @@ std::vector<std::shared_ptr<Tensor>> NewGELU::Forward(
   auto &input = x[0];
   return {
       0.5 * input *
-      (1.0 + function::Tanh(std::sqrt(2.0 / M_PI) *
+      (1.0 + function::Tanh(std::sqrt(2.0 / std::numbers::pi) *
                             (input + 0.044715 * function::Pow(input, 3.0))))};
 }
 

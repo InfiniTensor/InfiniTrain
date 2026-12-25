@@ -382,6 +382,30 @@ std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> DivBackward(
       [](float x, float y) { return -x / (y * y); });
 }
 
+std::shared_ptr<Tensor> ReLUForward(const std::shared_ptr<Tensor> &input,
+                                    bool capped) {
+  return UnaryForward(input, [capped](float value) {
+    if (value < 0.0f) {
+      return 0.0f;
+    }
+    return capped && value > 6.0f ? 6.0f : value;
+  });
+}
+
+std::shared_ptr<Tensor> ReLUBackward(const std::shared_ptr<Tensor> &output,
+                                     const std::shared_ptr<Tensor> &grad_output,
+                                     bool capped) {
+  auto grad_input = std::make_shared<Tensor>(output->Dims(), output->Dtype());
+  const auto *values = static_cast<const float *>(output->DataPtr());
+  const auto *upstream = static_cast<const float *>(grad_output->DataPtr());
+  auto *gradient = static_cast<float *>(grad_input->DataPtr());
+  for (int64_t idx = 0; idx < output->NumElements(); ++idx) {
+    const float value = values[idx];
+    gradient[idx] =
+        value <= 0.0f || (capped && value >= 6.0f) ? 0.0f : upstream[idx];
+  }
+  return grad_input;
+}
 }  // namespace infini_train::kernels::cpu
 
 #define REGISTER_CPU_ELEMENTWISE_KERNEL(kernel_name)                   \
@@ -430,5 +454,8 @@ REGISTER_CPU_ELEMENTWISE_KERNEL(MulScalarForward)
 REGISTER_CPU_ELEMENTWISE_KERNEL(MulScalarBackward)
 REGISTER_CPU_ELEMENTWISE_KERNEL(DivForward)
 REGISTER_CPU_ELEMENTWISE_KERNEL(DivBackward)
+
+REGISTER_CPU_ELEMENTWISE_KERNEL(ReLUForward)
+REGISTER_CPU_ELEMENTWISE_KERNEL(ReLUBackward)
 
 #undef REGISTER_CPU_ELEMENTWISE_KERNEL

@@ -13,6 +13,23 @@ class Tensor;
 }  // namespace infini_train
 
 namespace infini_train::nn {
+class BatchNorm2d : public CloneableModule<BatchNorm2d> {
+ public:
+  static constexpr char kType[] = "BatchNorm2d";
+  explicit BatchNorm2d(int64_t num_features, float eps = 1e-5f,
+                       float momentum = 0.1f, bool affine = true,
+                       Device device = Device());
+
+  using Module::To;
+  void To(DataType dtype) override;
+  std::vector<std::shared_ptr<Tensor>> Forward(
+      const std::vector<std::shared_ptr<Tensor>> &inputs) override;
+
+ private:
+  float eps_;
+  float momentum_;
+};
+
 class LayerNorm : public CloneableModule<LayerNorm> {
  public:
   static constexpr char kType[] = "LayerNorm";

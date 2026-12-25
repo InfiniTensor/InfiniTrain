@@ -1519,6 +1519,36 @@ std::shared_ptr<Tensor> SigmoidBackward(
                                 });
            , INFINI_ALL_FLOATING_TYPES)
 }
+std::shared_ptr<Tensor> ReLUForward(const std::shared_ptr<Tensor> &input,
+                                    bool capped) {
+  if (input->NumElements() == 0) {
+    return std::make_shared<Tensor>(input->Dims(), input->Dtype(),
+                                    input->GetDevice());
+  }
+  return UnaryForward(input, [capped] __device__(auto value) {
+    const float scalar = static_cast<float>(value);
+    if (scalar < 0.0f) {
+      return decltype(value){0};
+    }
+    return capped && scalar > 6.0f ? decltype(value){6} : value;
+  });
+}
+
+std::shared_ptr<Tensor> ReLUBackward(const std::shared_ptr<Tensor> &output,
+                                     const std::shared_ptr<Tensor> &grad_output,
+                                     bool capped) {
+  if (output->NumElements() == 0) {
+    return std::make_shared<Tensor>(output->Dims(), output->Dtype(),
+                                    output->GetDevice());
+  }
+  return BinaryForward(output, grad_output,
+                       [capped] __device__(auto value, auto gradient) {
+                         const float scalar = static_cast<float>(value);
+                         return scalar <= 0.0f || (capped && scalar >= 6.0f)
+                                    ? decltype(gradient){0}
+                                    : gradient;
+                       });
+}
 }  // namespace infini_train::kernels::cuda
 
 #define REGISTER_CUDA_ELEMENTWISE_KERNEL(kernel_name)                   \
@@ -1569,5 +1599,7 @@ REGISTER_CUDA_ELEMENTWISE_KERNEL(DivForward)
 REGISTER_CUDA_ELEMENTWISE_KERNEL(DivBackward)
 REGISTER_CUDA_ELEMENTWISE_KERNEL(SigmoidForward)
 REGISTER_CUDA_ELEMENTWISE_KERNEL(SigmoidBackward)
+REGISTER_CUDA_ELEMENTWISE_KERNEL(ReLUForward)
+REGISTER_CUDA_ELEMENTWISE_KERNEL(ReLUBackward)
 
 #undef REGISTER_CUDA_ELEMENTWISE_KERNEL

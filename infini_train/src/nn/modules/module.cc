@@ -405,6 +405,28 @@ std::vector<std::shared_ptr<Tensor>> Module::operator()(
   return output_tensors;
 }
 
+void Module::Train(bool mode) {
+  std::unordered_set<Module *> visited;
+  std::vector<Module *> pending{this};
+  while (!pending.empty()) {
+    auto *current = pending.back();
+    pending.pop_back();
+    if (!visited.insert(current).second) {
+      continue;
+    }
+    current->training_ = mode;
+    for (const auto &[name, child] : current->modules_) {
+      if (child) {
+        pending.push_back(child.get());
+      }
+    }
+  }
+}
+
+void Module::Eval() { Train(false); }
+
+bool Module::IsTraining() const { return training_; }
+
 void Module::To(Device device) {
   if (device == device_) {
     return;

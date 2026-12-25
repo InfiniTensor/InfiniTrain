@@ -64,6 +64,9 @@ TEST_P(TrainerStateTest, TrainerStateFileCreated) {
                       std::istreambuf_iterator<char>());
   EXPECT_NE(content.find("\"global_step\""), std::string::npos);
   EXPECT_NE(content.find("\"consumed_train_samples\""), std::string::npos);
+  // Close the file before removing the directory: Windows refuses to delete
+  // files that still have an open handle.
+  ifs.close();
 
   std::filesystem::remove_all(dir);
 }
