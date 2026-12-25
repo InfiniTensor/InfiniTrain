@@ -19,7 +19,8 @@ Configuration:
 EOF
 }
 
-CONFIG_FILE="test_config.json"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CONFIG_FILE="${CONFIG_FILE:-$SCRIPT_DIR/test_config.json}"
 ONLY_RUN_TAGS=""
 
 while [[ $# -gt 0 ]]; do
@@ -93,6 +94,9 @@ redact_log_paths() {
 }
 
 BUILD_DIR="$(read_var BUILD_DIR)";              : "${BUILD_DIR:=../build}"
+if [[ "$BUILD_DIR" != /* ]]; then
+    BUILD_DIR="$SCRIPT_DIR/$BUILD_DIR"
+fi
 LOG_DIR="$(read_var LOG_DIR)";                  : "${LOG_DIR:=logs}"
 PROFILE_LOG_DIR="$(read_var PROFILE_LOG_DIR)";  : "${PROFILE_LOG_DIR:=./profile_logs}"
 COMPARE_LOG_DIR="$(read_var COMPARE_LOG_DIR)";  : "${COMPARE_LOG_DIR:=}"
@@ -111,8 +115,10 @@ MAX_TEST_ATTEMPTS="${MAX_TEST_ATTEMPTS:-$(read_var MAX_TEST_ATTEMPTS)}"; : "${MA
 # export custom variables from config first. LOG_DIR/PROFILE_LOG_DIR are normalized below.
 while IFS="=" read -r k v; do
     [[ -z "$k" || "$k" == "null" ]] && continue
-    # MAX_TEST_ATTEMPTS was already resolved with environment taking precedence.
+    # These values were resolved before this loop; BUILD_DIR is normalized to an
+    # absolute path and MAX_TEST_ATTEMPTS allows an environment override.
     [[ "$k" == "MAX_TEST_ATTEMPTS" ]] && continue
+    [[ "$k" == "BUILD_DIR" ]] && continue
     export "$k"="$v"
 done < <(jq -r '.variables | to_entries[] | "\(.key)=\(.value)"' "$CONFIG_FILE")
 
