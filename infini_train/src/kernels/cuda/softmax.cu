@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 
@@ -16,6 +17,75 @@
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
 
 namespace infini_train::kernels::cuda {
+namespace {
+
+constexpr int kSoftmaxWarpSize = 32;
+constexpr int kSoftmaxWarpsPerBlock = 4;
+constexpr int kSoftmaxWarpMaxAxis = 256;
+
+__device__ __forceinline__ float WarpReduceMax(float val) {
+#pragma unroll
+  for (int offset = kSoftmaxWarpSize / 2; offset > 0; offset >>= 1) {
+    val = fmaxf(val, __shfl_xor_sync(0xffffffff, val, offset));
+  }
+  return val;
+}
+
+__device__ __forceinline__ float WarpReduceSum(float val) {
+#pragma unroll
+  for (int offset = kSoftmaxWarpSize / 2; offset > 0; offset >>= 1) {
+    val += __shfl_xor_sync(0xffffffff, val, offset);
+  }
+  return val;
+}
+
+}  // namespace
+
+// Warp-per-row fast path for contiguous last-dim softmax with axis_size <= 256
+// (e.g. attention T=64..256): keeps exponentials in registers, avoiding global
+// read-back and idle warps while preserving exact intermediate rounding.
+template <typename T>
+__global__ void SoftmaxForwardWarpKernel(T *__restrict__ output,
+                                         const T *__restrict__ input,
+                                         int64_t outer_size,
+                                         int64_t axis_size) {
+  constexpr int kMaxElemsPerLane = kSoftmaxWarpMaxAxis / kSoftmaxWarpSize;
+  const int lane = threadIdx.x & (kSoftmaxWarpSize - 1);
+  const int warp_in_block = threadIdx.x >> 5;
+  const int64_t first_row =
+      static_cast<int64_t>(blockIdx.x) * kSoftmaxWarpsPerBlock + warp_in_block;
+  const int64_t row_stride =
+      static_cast<int64_t>(gridDim.x) * kSoftmaxWarpsPerBlock;
+
+  for (int64_t row = first_row; row < outer_size; row += row_stride) {
+    const int64_t base = row * axis_size;
+    float vals[kMaxElemsPerLane];
+    float thread_max = -INFINITY;
+    int count = 0;
+    for (int64_t col = lane; col < axis_size; col += kSoftmaxWarpSize) {
+      const float v = common::cuda::Cast<float>(input[base + col]);
+      vals[count++] = v;
+      thread_max = fmaxf(thread_max, v);
+    }
+    const float row_max = WarpReduceMax(thread_max);
+
+    T exp_rounded[kMaxElemsPerLane];
+    float thread_sum = 0.0f;
+    for (int k = 0; k < count; ++k) {
+      const float e = expf(vals[k] - row_max);
+      exp_rounded[k] = common::cuda::Cast<T>(e);
+      thread_sum += e;
+    }
+    const float row_sum = WarpReduceSum(thread_sum);
+
+    int k = 0;
+    for (int64_t col = lane; col < axis_size; col += kSoftmaxWarpSize) {
+      output[base + col] = common::cuda::Cast<T>(
+          common::cuda::Cast<float>(exp_rounded[k++]) / row_sum);
+    }
+  }
+}
+
 template <size_t BLOCK_SIZE, typename T>
 __global__ void SoftmaxForwardKernel(T *output, const T *input,
                                      int64_t outer_size, int64_t axis_size,
@@ -86,12 +156,29 @@ void LaunchForward(const std::shared_ptr<Tensor> &output,
     LOG_LOC(INFO, "CUDA softmax forward: 'input_dims[dim] == 0'");
     return;
   }
-  if (outer_size == 0) {
+  if (outer_size == 0 || inner_size == 0) {
     return;
   }
 
   T *output_ptr = static_cast<T *>(output->DataPtr());
   const T *input_ptr = static_cast<const T *>(input->DataPtr());
+
+  auto device = output->GetDevice();
+  const auto &cuda_stream =
+      dynamic_cast<infini_train::core::cuda::CudaStream *>(
+          infini_train::core::GetDeviceGuardImpl(device.type())
+              ->GetStream(device))
+          ->cuda_stream();
+
+  if (inner_size == 1 && axis_size <= kSoftmaxWarpMaxAxis) {
+    const int num_blocks = static_cast<int>(std::min<int64_t>(
+        (outer_size + kSoftmaxWarpsPerBlock - 1) / kSoftmaxWarpsPerBlock,
+        65535));
+    SoftmaxForwardWarpKernel<T>
+        <<<num_blocks, kSoftmaxWarpsPerBlock * kSoftmaxWarpSize, 0,
+           cuda_stream>>>(output_ptr, input_ptr, outer_size, axis_size);
+    return;
+  }
 
   if (BLOCK_SIZE > 1024) {
     LOG_LOC(FATAL,
@@ -101,12 +188,6 @@ void LaunchForward(const std::shared_ptr<Tensor> &output,
   dim3 block_dims(BLOCK_SIZE);
   dim3 grid_dims(outer_size, inner_size);
 
-  auto device = output->GetDevice();
-  const auto &cuda_stream =
-      dynamic_cast<infini_train::core::cuda::CudaStream *>(
-          infini_train::core::GetDeviceGuardImpl(device.type())
-              ->GetStream(device))
-          ->cuda_stream();
   SoftmaxForwardKernel<BLOCK_SIZE, T>
       <<<grid_dims, block_dims, 0, cuda_stream>>>(
           output_ptr, input_ptr, outer_size, axis_size, inner_size);
@@ -129,6 +210,45 @@ std::shared_ptr<Tensor> SoftmaxForward(const std::shared_ptr<Tensor> &input,
       LOG_LOC(FATAL, "CUDA softmax forward: 'Unsupported data type'");
   }
   return output;
+}
+
+template <typename T>
+__global__ void SoftmaxBackwardWarpKernel(T *__restrict__ grad_input,
+                                          const T *__restrict__ grad_output,
+                                          const T *__restrict__ output,
+                                          int64_t outer_size,
+                                          int64_t axis_size) {
+  constexpr int kMaxElemsPerLane = kSoftmaxWarpMaxAxis / kSoftmaxWarpSize;
+  const int lane = threadIdx.x & (kSoftmaxWarpSize - 1);
+  const int warp_in_block = threadIdx.x >> 5;
+  const int64_t first_row =
+      static_cast<int64_t>(blockIdx.x) * kSoftmaxWarpsPerBlock + warp_in_block;
+  const int64_t row_stride =
+      static_cast<int64_t>(gridDim.x) * kSoftmaxWarpsPerBlock;
+
+  for (int64_t row = first_row; row < outer_size; row += row_stride) {
+    const int64_t base = row * axis_size;
+    T out_vals[kMaxElemsPerLane];
+    T go_vals[kMaxElemsPerLane];
+    float thread_sum = 0.0f;
+    int count = 0;
+    for (int64_t col = lane; col < axis_size; col += kSoftmaxWarpSize) {
+      const T o = output[base + col];
+      const T g = grad_output[base + col];
+      out_vals[count] = o;
+      go_vals[count] = g;
+      ++count;
+      thread_sum += common::cuda::Cast<float>(g * o);
+    }
+    const float row_sum = WarpReduceSum(thread_sum);
+    const T row_sum_t = common::cuda::Cast<T>(row_sum);
+
+    int k = 0;
+    for (int64_t col = lane; col < axis_size; col += kSoftmaxWarpSize) {
+      grad_input[base + col] = out_vals[k] * (go_vals[k] - row_sum_t);
+      ++k;
+    }
+  }
 }
 
 template <size_t BLOCK_SIZE, typename T>
@@ -184,13 +304,31 @@ void LaunchBackward(const std::shared_ptr<Tensor> &grad_input,
     LOG_LOC(INFO, "CUDA softmax backward: 'output_dims[dim] == 0'");
     return;
   }
-  if (outer_size == 0) {
+  if (outer_size == 0 || inner_size == 0) {
     return;
   }
 
   T *grad_input_ptr = static_cast<T *>(grad_input->DataPtr());
   const T *grad_output_ptr = static_cast<const T *>(grad_output->DataPtr());
   const T *output_ptr = static_cast<const T *>(output->DataPtr());
+
+  auto device = output->GetDevice();
+  const auto &cuda_stream =
+      dynamic_cast<infini_train::core::cuda::CudaStream *>(
+          infini_train::core::GetDeviceGuardImpl(device.type())
+              ->GetStream(device))
+          ->cuda_stream();
+
+  if (inner_size == 1 && axis_size <= kSoftmaxWarpMaxAxis) {
+    const int num_blocks = static_cast<int>(std::min<int64_t>(
+        (outer_size + kSoftmaxWarpsPerBlock - 1) / kSoftmaxWarpsPerBlock,
+        65535));
+    SoftmaxBackwardWarpKernel<T>
+        <<<num_blocks, kSoftmaxWarpsPerBlock * kSoftmaxWarpSize, 0,
+           cuda_stream>>>(grad_input_ptr, grad_output_ptr, output_ptr,
+                          outer_size, axis_size);
+    return;
+  }
 
   if (BLOCK_SIZE > 1024) {
     LOG_LOC(FATAL,
@@ -200,12 +338,6 @@ void LaunchBackward(const std::shared_ptr<Tensor> &grad_input,
   dim3 block(BLOCK_SIZE);
   dim3 grid(outer_size, inner_size);
 
-  auto device = output->GetDevice();
-  const auto &cuda_stream =
-      dynamic_cast<infini_train::core::cuda::CudaStream *>(
-          infini_train::core::GetDeviceGuardImpl(device.type())
-              ->GetStream(device))
-          ->cuda_stream();
   SoftmaxBackwardKernel<BLOCK_SIZE, T><<<grid, block, 0, cuda_stream>>>(
       grad_input_ptr, grad_output_ptr, output_ptr, outer_size, axis_size,
       inner_size);

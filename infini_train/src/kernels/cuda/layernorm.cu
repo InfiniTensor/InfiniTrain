@@ -1,3 +1,6 @@
+#include <algorithm>
+#include <cstdint>
+
 #include <cub/block/block_reduce.cuh>
 
 #include "infini_train/include/common/cuda/common_cuda.h"
@@ -171,38 +174,88 @@ __global__ void LayerNormInputGradKernel(
   }
 }
 
-template <int BLOCK_SIZE, typename T>
-__global__ void LayerNormParameterGradKernel(
+// Coalesced 2D-tiled parameter gradient reduction: 32 consecutive feature
+// columns per warp across threadIdx.x and 16 token rows across threadIdx.y.
+// Deterministic (zero atomics); supports optional split-row grid dimension
+// (blockIdx.y) to saturate SMs when embed_dim is small relative to num_tokens.
+template <typename T, typename TOut>
+__global__ void LayerNormParameterGradPartialKernel(
     const T *__restrict__ input, const T *__restrict__ grad_output,
     const float *__restrict__ mean, const float *__restrict__ rstd,
-    T *__restrict__ grad_weight, T *__restrict__ grad_bias, int64_t num_tokens,
-    int embed_dim) {
-  using BlockReduce = cub::BlockReduce<float, BLOCK_SIZE>;
-  __shared__ typename BlockReduce::TempStorage temp_storage_weight;
-  __shared__ typename BlockReduce::TempStorage temp_storage_bias;
+    TOut *__restrict__ grad_weight_out, TOut *__restrict__ grad_bias_out,
+    int64_t num_tokens, int64_t embed_dim) {
+  constexpr int kTileX = 32;
+  constexpr int kTileY = 16;
+  __shared__ float smem_w[kTileY][kTileX + 1];
+  __shared__ float smem_b[kTileY][kTileX + 1];
 
-  int feature_idx = blockIdx.x;
-  float grad_weight_sum = 0.0f;
-  float grad_bias_sum = 0.0f;
+  const int64_t col = static_cast<int64_t>(blockIdx.x) * kTileX + threadIdx.x;
+  const int64_t split_id = blockIdx.y;
+  const int64_t num_splits = gridDim.y;
+  const int64_t row_start = (num_tokens * split_id) / num_splits;
+  const int64_t row_end = (num_tokens * (split_id + 1)) / num_splits;
 
-  for (int64_t token_idx = threadIdx.x; token_idx < num_tokens;
-       token_idx += BLOCK_SIZE) {
-    int64_t offset = token_idx * embed_dim + feature_idx;
-    float grad_output_val = common::cuda::Cast<float>(grad_output[offset]);
-    float norm = (common::cuda::Cast<float>(input[offset]) - mean[token_idx]) *
-                 rstd[token_idx];
-    grad_weight_sum += grad_output_val * norm;
-    grad_bias_sum += grad_output_val;
+  float gw_sum = 0.0f;
+  float gb_sum = 0.0f;
+  if (col < embed_dim) {
+    for (int64_t token_idx = row_start + threadIdx.y; token_idx < row_end;
+         token_idx += kTileY) {
+      const int64_t offset = token_idx * embed_dim + col;
+      const float go_val = common::cuda::Cast<float>(grad_output[offset]);
+      const float norm =
+          (common::cuda::Cast<float>(input[offset]) - mean[token_idx]) *
+          rstd[token_idx];
+      gw_sum += go_val * norm;
+      gb_sum += go_val;
+    }
   }
+  smem_w[threadIdx.y][threadIdx.x] = gw_sum;
+  smem_b[threadIdx.y][threadIdx.x] = gb_sum;
+  __syncthreads();
 
-  float grad_weight_reduced =
-      BlockReduce(temp_storage_weight).Sum(grad_weight_sum);
-  float grad_bias_reduced = BlockReduce(temp_storage_bias).Sum(grad_bias_sum);
-
-  if (threadIdx.x == 0) {
-    grad_weight[feature_idx] = common::cuda::Cast<T>(grad_weight_reduced);
-    grad_bias[feature_idx] = common::cuda::Cast<T>(grad_bias_reduced);
+  if (threadIdx.y < 8) {
+    smem_w[threadIdx.y][threadIdx.x] += smem_w[threadIdx.y + 8][threadIdx.x];
+    smem_b[threadIdx.y][threadIdx.x] += smem_b[threadIdx.y + 8][threadIdx.x];
   }
+  __syncthreads();
+  if (threadIdx.y < 4) {
+    smem_w[threadIdx.y][threadIdx.x] += smem_w[threadIdx.y + 4][threadIdx.x];
+    smem_b[threadIdx.y][threadIdx.x] += smem_b[threadIdx.y + 4][threadIdx.x];
+  }
+  __syncthreads();
+  if (threadIdx.y < 2) {
+    smem_w[threadIdx.y][threadIdx.x] += smem_w[threadIdx.y + 2][threadIdx.x];
+    smem_b[threadIdx.y][threadIdx.x] += smem_b[threadIdx.y + 2][threadIdx.x];
+  }
+  __syncthreads();
+
+  if (threadIdx.y == 0 && col < embed_dim) {
+    const int64_t out_idx = split_id * embed_dim + col;
+    grad_weight_out[out_idx] = common::cuda::Cast<TOut>(smem_w[0][threadIdx.x] +
+                                                        smem_w[1][threadIdx.x]);
+    grad_bias_out[out_idx] = common::cuda::Cast<TOut>(smem_b[0][threadIdx.x] +
+                                                      smem_b[1][threadIdx.x]);
+  }
+}
+
+template <typename T>
+__global__ void LayerNormParameterGradFinalizeKernel(
+    const float *__restrict__ partial_w, const float *__restrict__ partial_b,
+    T *__restrict__ grad_weight, T *__restrict__ grad_bias, int64_t num_splits,
+    int64_t embed_dim) {
+  const int64_t col =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (col >= embed_dim) {
+    return;
+  }
+  float gw = 0.0f;
+  float gb = 0.0f;
+  for (int64_t s = 0; s < num_splits; ++s) {
+    gw += partial_w[s * embed_dim + col];
+    gb += partial_b[s * embed_dim + col];
+  }
+  grad_weight[col] = common::cuda::Cast<T>(gw);
+  grad_bias[col] = common::cuda::Cast<T>(gb);
 }
 
 std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
@@ -244,11 +297,52 @@ LayerNormBackward(const std::shared_ptr<Tensor> &input,
           infini_train::core::GetDeviceGuardImpl(device.type())
               ->GetStream(device))
           ->cuda_stream();
+  if (num_tokens == 0 || embed_dim == 0) {
+    if (grad_weight->NumElements() > 0) {
+      grad_weight->Fill(0);
+    }
+    if (grad_bias->NumElements() > 0) {
+      grad_bias->Fill(0);
+    }
+    return {grad_input, grad_weight, grad_bias};
+  }
+
+  // Only zero-initialize when weight/bias has trailing elements beyond
+  // embed_dim; otherwise the parameter grad kernel overwrites every element.
+  if (weight->Dims()[0] > embed_dim) {
+    grad_weight->Fill(0);
+  }
+  if (bias->Dims()[0] > embed_dim) {
+    grad_bias->Fill(0);
+  }
+
+  constexpr int kTileX = 32;
+  constexpr int kTileY = 16;
+  const int64_t col_blocks = (embed_dim + kTileX - 1) / kTileX;
+  int64_t split_k = 1;
+  if (col_blocks < 256 && num_tokens >= 512) {
+    const int64_t target_splits = (256 + col_blocks - 1) / col_blocks;
+    const int64_t max_row_splits = num_tokens / 256;
+    split_k =
+        std::min<int64_t>(int64_t{16}, std::min(target_splits, max_row_splits));
+    if (split_k < 1) {
+      split_k = 1;
+    }
+  }
+  const dim3 param_block_dim(kTileX, kTileY);
+  const dim3 param_grid_dim(static_cast<unsigned int>(col_blocks),
+                            static_cast<unsigned int>(split_k));
+
+  std::shared_ptr<Tensor> partials;
+  if (split_k > 1) {
+    partials =
+        std::make_shared<Tensor>(std::vector<int64_t>{2, split_k, embed_dim},
+                                 DataType::kFLOAT32, device);
+  }
+
   core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
       dtype,
       [=]<typename T>() {
-        grad_weight->Fill(0);
-        grad_bias->Fill(0);
         LayerNormInputGradKernel<BLOCK_SIZE>
             <<<num_blocks, threads_per_block, 0, cuda_stream>>>(
                 static_cast<const T *>(input->DataPtr()),
@@ -257,14 +351,33 @@ LayerNormBackward(const std::shared_ptr<Tensor> &input,
                 static_cast<const float *>(rstd->DataPtr()),
                 static_cast<const T *>(weight->DataPtr()),
                 static_cast<T *>(grad_input->DataPtr()), embed_dim);
-        LayerNormParameterGradKernel<BLOCK_SIZE>
-            <<<embed_dim, threads_per_block, 0, cuda_stream>>>(
-                static_cast<const T *>(input->DataPtr()),
-                static_cast<const T *>(grad_output->DataPtr()),
-                static_cast<const float *>(mean->DataPtr()),
-                static_cast<const float *>(rstd->DataPtr()),
-                static_cast<T *>(grad_weight->DataPtr()),
-                static_cast<T *>(grad_bias->DataPtr()), num_tokens, embed_dim);
+        if (split_k == 1) {
+          LayerNormParameterGradPartialKernel<T, T>
+              <<<param_grid_dim, param_block_dim, 0, cuda_stream>>>(
+                  static_cast<const T *>(input->DataPtr()),
+                  static_cast<const T *>(grad_output->DataPtr()),
+                  static_cast<const float *>(mean->DataPtr()),
+                  static_cast<const float *>(rstd->DataPtr()),
+                  static_cast<T *>(grad_weight->DataPtr()),
+                  static_cast<T *>(grad_bias->DataPtr()), num_tokens,
+                  embed_dim);
+        } else {
+          auto *part_w = static_cast<float *>(partials->DataPtr());
+          auto *part_b = part_w + split_k * embed_dim;
+          LayerNormParameterGradPartialKernel<T, float>
+              <<<param_grid_dim, param_block_dim, 0, cuda_stream>>>(
+                  static_cast<const T *>(input->DataPtr()),
+                  static_cast<const T *>(grad_output->DataPtr()),
+                  static_cast<const float *>(mean->DataPtr()),
+                  static_cast<const float *>(rstd->DataPtr()), part_w, part_b,
+                  num_tokens, embed_dim);
+          const int finalize_blocks =
+              static_cast<int>((embed_dim + BLOCK_SIZE - 1) / BLOCK_SIZE);
+          LayerNormParameterGradFinalizeKernel<T>
+              <<<finalize_blocks, BLOCK_SIZE, 0, cuda_stream>>>(
+                  part_w, part_b, static_cast<T *>(grad_weight->DataPtr()),
+                  static_cast<T *>(grad_bias->DataPtr()), split_k, embed_dim);
+        }
       },
       "CUDA LayerNormBackward");
 

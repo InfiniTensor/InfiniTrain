@@ -1,6 +1,7 @@
 #include <cstdint>
 #include <memory>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include "Eigen/Dense"
@@ -29,8 +30,8 @@ std::shared_ptr<Tensor> OuterForward(const std::shared_ptr<Tensor> &input,
   auto output = std::make_shared<Tensor>(out_shape, DataType::kFLOAT32);
 
   // [M, N] = [M, 1] * [1, N]
-  output->EigenMatrix() =
-      input->EigenVector().transpose() * other->EigenVector();
+  output->EigenMatrix() = std::as_const(*input).EigenVector().transpose() *
+                          std::as_const(*other).EigenVector();
 
   return output;
 }
@@ -57,10 +58,11 @@ std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> OuterBackward(
   grad_input->Fill(0.0);
   grad_other->Fill(0.0);
 
-  grad_input->EigenVector() =
-      grad_output->EigenMatrix() * other->EigenVector().transpose();
+  grad_input->EigenVector() = std::as_const(*grad_output).EigenMatrix() *
+                              std::as_const(*other).EigenVector().transpose();
   grad_other->EigenVector() =
-      grad_output->EigenMatrix().transpose() * input->EigenVector().transpose();
+      std::as_const(*grad_output).EigenMatrix().transpose() *
+      std::as_const(*input).EigenVector().transpose();
 
   return {grad_input, grad_other};
 }

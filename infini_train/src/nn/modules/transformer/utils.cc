@@ -10,6 +10,7 @@
 
 #include "glog/logging.h"
 
+#include "infini_train/include/autograd/attention_ultra.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/nn/functional.h"
 #include "infini_train/include/nn/init.h"
@@ -21,7 +22,19 @@ std::shared_ptr<Tensor> PrecomputeFreqsCis(int64_t dim, int64_t end,
   auto dtype = DataType::kFLOAT32;
   CHECK_GE(dim, 2) << "dim must be >= 2 for slicing";
 
-  auto arange = nn::init::Arange(0, dim, dtype, device)->Slice(0, 0, dim, 2);
+  std::shared_ptr<Tensor> arange;
+  if (autograd::GetChunkUltraContext().active) {
+    // Arange already stages host indices. Stage only the even indices so
+    // the scalar division never has to pack a step-two slice on first use.
+    std::vector<float> indices(dim / 2);
+    for (int64_t j = 0; j < dim / 2; ++j) {
+      indices[j] = static_cast<float>(2 * j);
+    }
+    arange = std::make_shared<Tensor>(
+        indices.data(), std::vector<int64_t>{dim / 2}, dtype, device);
+  } else {
+    arange = nn::init::Arange(0, dim, dtype, device)->Slice(0, 0, dim, 2);
+  }
   auto freqs = 1.0f / nn::function::Pow(theta, arange / float(dim));
   // TODO(zbl): use_scaled
   // if (use_scaled) {

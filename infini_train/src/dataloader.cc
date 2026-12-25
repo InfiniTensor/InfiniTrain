@@ -14,6 +14,7 @@
 #include "glog/logging.h"
 
 #include "infini_train/include/dataset.h"
+#include "infini_train/include/strided_copy.h"
 #include "infini_train/include/tensor.h"
 
 namespace infini_train {
@@ -35,18 +36,31 @@ std::shared_ptr<Tensor> Stack(
   auto stacked_tensor = std::make_shared<Tensor>(
       std::vector<int64_t>{batch_size, stacked_dim}, tensors[0]->Dtype());
   for (const auto &tensor : tensors) {
+    CHECK_NOTNULL(tensor);
     CHECK_EQ(static_cast<int>(tensors[0]->Dtype()),
              static_cast<int>(tensor->Dtype()));
     const auto &dims = tensor->Dims();
-    CHECK_EQ(stacked_dim, std::accumulate(dims.begin(), dims.end(), 1,
+    CHECK_EQ(stacked_dim, std::accumulate(dims.begin(), dims.end(), int64_t{1},
                                           std::multiplies<int64_t>()));
   }
 
   size_t offset = 0;
   for (const auto &tensor : tensors) {
-    memcpy(reinterpret_cast<uint8_t *>(stacked_tensor->DataPtr()) + offset,
-           tensor->DataPtr(), tensor->SizeInBytes());
-    offset += tensor->SizeInBytes();
+    const size_t bytes = tensor->SizeInBytes();
+    CHECK_LE(offset, stacked_tensor->SizeInBytes());
+    CHECK_LE(bytes, stacked_tensor->SizeInBytes() - offset);
+    if (bytes > 0) {
+      if (tensor->GetDevice().IsCPU() && tensor->IsContiguous()) {
+        memcpy(reinterpret_cast<uint8_t *>(stacked_tensor->DataPtr()) + offset,
+               tensor->DataPtr(), bytes);
+      } else {
+        Tensor host = layout::ContiguousHostSnapshot(*tensor);
+        CHECK_EQ(host.SizeInBytes(), bytes);
+        memcpy(reinterpret_cast<uint8_t *>(stacked_tensor->DataPtr()) + offset,
+               host.DataPtr(), bytes);
+      }
+    }
+    offset += bytes;
   }
   return stacked_tensor;
 }

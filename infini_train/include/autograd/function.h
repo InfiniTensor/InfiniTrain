@@ -2,6 +2,7 @@
 
 #include <stddef.h>
 
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -13,6 +14,7 @@
 
 namespace infini_train {
 class Tensor;
+class VersionCounter;
 class HookHandle;
 template <typename HookType>
 class HookHandleImpl;
@@ -26,6 +28,8 @@ class FunctionCtx {
       std::function<std::shared_ptr<void>(const std::shared_ptr<Tensor> &)>;
   using SavedTensorUnpackHook =
       std::function<std::shared_ptr<Tensor>(const std::shared_ptr<void> &)>;
+  using InputObserver =
+      std::function<void(const std::vector<std::shared_ptr<Tensor>> &)>;
 
   struct SavedTensorHooks {
     SavedTensorPackHook pack;
@@ -39,6 +43,18 @@ class FunctionCtx {
 
     SavedTensorHooksGuard(const SavedTensorHooksGuard &) = delete;
     SavedTensorHooksGuard &operator=(const SavedTensorHooksGuard &) = delete;
+
+   private:
+    size_t depth_ = 0;
+  };
+
+  class InputObserverGuard {
+   public:
+    explicit InputObserverGuard(InputObserver observer);
+    ~InputObserverGuard();
+
+    InputObserverGuard(const InputObserverGuard &) = delete;
+    InputObserverGuard &operator=(const InputObserverGuard &) = delete;
 
    private:
     size_t depth_ = 0;
@@ -62,6 +78,9 @@ class FunctionCtx {
     std::shared_ptr<Tensor> tensor;
     std::shared_ptr<void> hook_state;
     SavedTensorUnpackHook unpack;
+    std::shared_ptr<VersionCounter> version_counter;
+    uint64_t saved_version = 0;
+    bool check_version = false;
   };
 
   friend class Function;
@@ -109,6 +128,11 @@ class Function : public std::enable_shared_from_this<Function> {
 
   std::vector<std::shared_ptr<Tensor>> Apply(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors);
+  // Executes backward from this root node using reachability-based edge
+  // counting so multi-output view nodes (Split/Chunk/Unbind) fire correctly
+  // even when only a subset of their outputs contribute to the loss.
+  void ExecuteBackwardGraph(std::shared_ptr<Tensor> root_grad,
+                            int root_output_idx);
   virtual void BackwardPartial(std::shared_ptr<Tensor> grad_output, int idx);
 
   void IncreaseDependenciesNumber();

@@ -142,6 +142,11 @@ add_library(infini_train STATIC ${SRC})
 add_library(InfiniTrain::infini_train ALIAS infini_train)
 add_library(InfiniTrain::cpu_kernels ALIAS infini_train_cpu_kernels)
 target_compile_features(infini_train PUBLIC cxx_std_20)
+if(PROFILE_MODE)
+  # Propagate PROFILE_MODE=1 to embedding providers (e.g. InfiniTrain-Backends
+  # example targets) so Profiler::SetTag/Report are enabled in their main.cc.
+  target_compile_definitions(infini_train PUBLIC PROFILE_MODE=1)
+endif()
 target_include_directories(infini_train PUBLIC
   "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>"
 )

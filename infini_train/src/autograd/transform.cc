@@ -1,12 +1,116 @@
 #include "infini_train/include/autograd/transform.h"
 
+#include <algorithm>
+#include <cstdint>
+
 #include "glog/logging.h"
 
+#include "infini_train/include/autograd/grad_mode.h"
+#include "infini_train/include/autograd/view_ops.h"
+#include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/strided_copy.h"
 #include "infini_train/include/tensor.h"
+#include "infini_train/include/tensor_layout.h"
 
 namespace infini_train::autograd {
+namespace {
+
+bool IsLeadingMaskShape(const std::vector<int64_t> &input_dims,
+                        const std::vector<int64_t> &mask_dims) {
+  if (mask_dims.empty() || mask_dims.size() > input_dims.size()) {
+    return false;
+  }
+  for (size_t d = 0; d < mask_dims.size(); ++d) {
+    if (mask_dims[d] != input_dims[d] && mask_dims[d] != 1) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool IsExactLeadingPrefix(const std::vector<int64_t> &input_dims,
+                          const std::vector<int64_t> &mask_dims) {
+  if (mask_dims.empty() || mask_dims.size() > input_dims.size()) {
+    return false;
+  }
+  for (size_t d = 0; d < mask_dims.size(); ++d) {
+    if (mask_dims[d] != input_dims[d]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool IsExactTrailingSuffix(const std::vector<int64_t> &input_dims,
+                           const std::vector<int64_t> &mask_dims) {
+  if (mask_dims.size() > input_dims.size()) {
+    return false;
+  }
+  size_t first_non_one = 0;
+  while (first_non_one < mask_dims.size() && mask_dims[first_non_one] == 1) {
+    ++first_non_one;
+  }
+  const size_t suffix_len = mask_dims.size() - first_non_one;
+  for (size_t i = 0; i < suffix_len; ++i) {
+    if (mask_dims[first_non_one + i] !=
+        input_dims[input_dims.size() - suffix_len + i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Normalizes `mask` so unchanged flat-modulo/leading backends evaluate the
+// exact logical broadcast without % 0 or alternating-stride corruption.
+// Returns nullptr when `target` is empty (after validating shape/dtype).
+std::shared_ptr<Tensor> PrepareMaskForBackend(
+    const std::shared_ptr<Tensor> &target, const std::shared_ptr<Tensor> &mask,
+    const char *op) {
+  CHECK_NOTNULL(target);
+  CHECK_NOTNULL(mask);
+  CHECK(target->GetDevice() == mask->GetDevice())
+      << op << ": input and mask must be on the same device";
+  if (target->GetDevice().IsCPU()) {
+    CHECK(target->Dtype() == DataType::kFLOAT32 &&
+          mask->Dtype() == DataType::kFLOAT32)
+        << op << ": CPU kernel supports FLOAT32 only";
+  }
+  const auto &in_dims = target->Dims();
+  const auto &mk_dims = mask->Dims();
+  const bool is_tail = layout::IsOneWayBroadcastable(in_dims, mk_dims);
+  const bool is_lead = !is_tail && IsLeadingMaskShape(in_dims, mk_dims);
+  CHECK(is_tail || is_lead)
+      << op << ": mask shape is not broadcastable to input shape";
+  if (target->NumElements() == 0) {
+    return nullptr;
+  }
+  CHECK_GT(mask->NumElements(), 0)
+      << op << ": empty mask cannot broadcast to non-empty tensor";
+  if (is_tail) {
+    if (IsExactTrailingSuffix(in_dims, mk_dims)) {
+      return mask;
+    }
+    NoGradGuard no_grad;
+    return layout::MaterializeContiguous(mask->Expand(in_dims),
+                                         LayoutEvent::kGateMaterialize, op, 1);
+  }
+  if (!target->GetDevice().IsCPU() && IsExactLeadingPrefix(in_dims, mk_dims)) {
+    return mask;
+  }
+  NoGradGuard no_grad;
+  auto padded_dims = mk_dims;
+  auto padded_strides = mask->Strides();
+  padded_dims.resize(in_dims.size(), 1);
+  padded_strides.resize(in_dims.size(), 0);
+  auto aligned = mask->AsStridedInternal(padded_dims, padded_strides,
+                                         mask->StorageOffset());
+  return layout::MaterializeContiguous(aligned->Expand(in_dims),
+                                       LayoutEvent::kGateMaterialize, op, 1);
+}
+
+}  // namespace
 std::vector<std::shared_ptr<Tensor>> Tril::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
@@ -68,19 +172,37 @@ std::vector<std::shared_ptr<Tensor>> Mask::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
   const auto &input = input_tensors[0];
-
+  auto prepared_mask = PrepareMaskForBackend(input, mask_, "MaskForward");
+  if (!prepared_mask) {
+    return {std::make_shared<Tensor>(input->Dims(), input->Dtype(),
+                                     input->GetDevice())};
+  }
   auto device = input->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "MaskForward"}, input, mask_, value_)};
+      {device, "MaskForward"}, input, prepared_mask, value_)};
+}
+
+void Mask::SetupContext(const std::vector<std::shared_ptr<Tensor>> &,
+                        const std::vector<std::shared_ptr<Tensor>> &) {
+  ctx_.SaveForBackward({mask_});
+  mask_.reset();
 }
 
 std::vector<std::shared_ptr<Tensor>> Mask::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
   const auto &grad_output = grad_outputs[0];
 
+  const auto saved = ctx_.GetSavedTensors();
+  CHECK_EQ(saved.size(), 1);
+  auto prepared_mask =
+      PrepareMaskForBackend(grad_output, saved[0], "MaskBackward");
+  if (!prepared_mask) {
+    return {std::make_shared<Tensor>(grad_output->Dims(), grad_output->Dtype(),
+                                     grad_output->GetDevice())};
+  }
   auto device = grad_output->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "MaskBackward"}, grad_output, mask_)};
+      {device, "MaskBackward"}, grad_output, prepared_mask)};
 }
 
 std::vector<std::shared_ptr<Tensor>> RepeatInterleave::Forward(
@@ -128,10 +250,33 @@ void Split::SetupContext(
 
 std::vector<std::shared_ptr<Tensor>> Split::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
-  auto device = grad_outputs[0]->GetDevice();
+  const auto [device, dtype] = FirstGradientOptions(grad_outputs);
+  if (layout::NumElements(input_dims_) == 0) {
+    return {std::make_shared<Tensor>(input_dims_, dtype, device)};
+  }
+  auto parts = grad_outputs;
+  int64_t remaining = input_dims_.at(dim_);
+  auto dims = input_dims_;
+  for (auto &part : parts) {
+    CHECK_GT(remaining, 0);
+    dims[dim_] = std::min(split_size_, remaining);
+    remaining -= dims[dim_];
+    if (!part) {
+      part = std::make_shared<Tensor>(dims, dtype, device);
+      if (part->NumElements() != 0) {
+        part->Fill(0.0f);
+      }
+    } else {
+      CHECK(part->GetDevice() == device && part->Dims() == dims);
+      if (part->Dtype() != dtype) {
+        part = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+            {device.type(), "Cast"}, part, dtype);
+      }
+    }
+  }
+  CHECK_EQ(remaining, 0);
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device.type(), "SplitBackward"}, input_dims_, split_size_, dim_,
-      grad_outputs)};
+      {device.type(), "SplitBackward"}, input_dims_, split_size_, dim_, parts)};
 }
 
 std::vector<std::shared_ptr<Tensor>> Stack::Forward(

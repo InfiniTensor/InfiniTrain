@@ -37,6 +37,9 @@ class TransformerFirstStage : public CloneableModule<TransformerFirstStage> {
 
  private:
   TransformerConfig config_;
+  // Lazily populated read-only [0..block_size) position index table cached per
+  // device (excluded from buffers_ so state_dict keys stay unchanged).
+  mutable std::shared_ptr<infini_train::Tensor> cached_pos_ids_;
 };
 
 class TransformerChunk : public CloneableModule<TransformerChunk> {

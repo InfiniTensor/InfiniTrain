@@ -4,18 +4,24 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <limits>
 #include <map>
 #include <ostream>
 #include <string>
+#include <tuple>
+#include <typeinfo>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include "glog/logging.h"
 
+#include "infini_train/include/autocast.h"
+#include "infini_train/include/autograd/attention_ultra.h"
 #include "infini_train/include/autograd/grad_mode.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
+#include "infini_train/include/dispatcher.h"
 #include "infini_train/include/nn/functional.h"
 #include "infini_train/include/nn/init.h"
 #include "infini_train/include/nn/modules/container.h"
@@ -34,9 +40,66 @@
 #include "infini_train/include/nn/parallel/utils.h"
 #include "infini_train/include/tensor.h"
 #include "infini_train/include/utils/checkpoint.h"
+#include "infini_train/include/utils/global_module_hook_registry.h"
 
 namespace infini_train::nn {
 namespace {
+bool CanUseChunkUltra(const TransformerConfig &config,
+                      const std::shared_ptr<nn::ModuleList> &layers,
+                      const Device &device, int64_t batch_size, int64_t seq_len,
+                      DataType input_dtype) {
+  if (!autograd::IsPathAUltraEnabled() || !layers ||
+      !Dispatcher::Instance().HasKernel({device.type(), "Gemm"}) ||
+      utils::GlobalModuleHookRegistry::Instance().HasAnyHooks() ||
+      parallel::global::GetContextParallelSize() != 1 ||
+      parallel::global::GetSequenceParallelEnabled() ||
+      config.ffn_type == FFNType::kMoE || config.use_kv || config.flash ||
+      (config.position_embedding_type != PositionEmbeddingType::kRoPE &&
+       config.position_embedding_type !=
+           PositionEmbeddingType::kLearnedAbsolute)) {
+    return false;
+  }
+  const auto autocast = GetCurrentAutocastContext();
+  if (autocast.enabled && autocast.autocast_dtype != DataType::kFLOAT32 &&
+      autocast.autocast_dtype != DataType::kBFLOAT16) {
+    return false;
+  }
+  const bool uses_bf16 =
+      input_dtype == DataType::kBFLOAT16 ||
+      (autocast.enabled && autocast.autocast_dtype == DataType::kBFLOAT16);
+  // For tiny-token BF16 MHA blocks without RoPE or GQA and with biased QKV,
+  // splitting a small packed QKV GEMM into three biased GEMMs + TN scores
+  // amplifies BF16 tile rounding on small batches while offering little
+  // bandwidth savings; use the standard strided path instead.
+  if (uses_bf16 &&
+      config.position_embedding_type ==
+          PositionEmbeddingType::kLearnedAbsolute &&
+      config.n_head == config.n_kv_head && config.add_bias_linear &&
+      batch_size * seq_len <= 512) {
+    return false;
+  }
+  for (const auto &layer : *layers) {
+    if (!dynamic_cast<const TransformerLayer *>(layer.get())) {
+      return false;
+    }
+    const auto *attention = dynamic_cast<const CausalSelfAttention *>(
+        &layer->module(TransformerLayer::kAttnLayerName));
+    if (!attention) {
+      return false;
+    }
+    const auto *projection =
+        dynamic_cast<const parallel::ColumnParallelLinear *>(
+            &attention->module(CausalSelfAttention::kCAttnLayerName));
+    if (!projection ||
+        typeid(*projection) != typeid(parallel::ColumnParallelLinear) ||
+        projection->gather_output() || projection->skip_bias_add() ||
+        projection->sequence_parallel() || projection->HasHooks()) {
+      return false;
+    }
+  }
+  return true;
+}
+
 std::vector<std::shared_ptr<Tensor>> RunTransformerLayers(
     const std::shared_ptr<nn::ModuleList> &layers, size_t start, size_t end,
     const std::vector<std::shared_ptr<Tensor>> &inputs) {
@@ -53,8 +116,9 @@ std::vector<std::shared_ptr<Tensor>> CheckpointTransformerLayers(
     const std::shared_ptr<nn::ModuleList> &layers, size_t start, size_t end,
     const std::vector<std::shared_ptr<Tensor>> &inputs) {
   auto forward_fn =
-      [layers, start,
-       end](const std::vector<std::shared_ptr<Tensor>> &checkpoint_inputs) {
+      [layers, start, end, ultra_ctx = autograd::GetChunkUltraContext()](
+          const std::vector<std::shared_ptr<Tensor>> &checkpoint_inputs) {
+        autograd::ChunkUltraContextGuard guard(ultra_ctx);
         return RunTransformerLayers(layers, start, end, checkpoint_inputs);
       };
   constexpr bool kUseReentrant = false;
@@ -141,8 +205,22 @@ std::vector<std::shared_ptr<Tensor>> TransformerFirstStage::Forward(
         x1->Dims()[1] * nn::parallel::global::GetContextParallelSize();
     int64_t t_local = sequence_parallel_enabled ? x1->Dims()[1] / tp_world_size
                                                 : x1->Dims()[1];
-    auto pos = nn::parallel::SliceAlongCPRegionFunc(
-        nn::init::Arange(0, full_t, infini_train::DataType::kINT64, device), 0);
+    std::shared_ptr<Tensor> full_pos;
+    if (full_t <= config_.block_size) {
+      if (!cached_pos_ids_ || cached_pos_ids_->GetDevice() != device) {
+        autograd::NoGradGuard no_grad;
+        auto table = nn::init::Arange(0, config_.block_size,
+                                      infini_train::DataType::kINT64, device);
+        table->MarkReadOnly();
+        cached_pos_ids_ = std::move(table);
+      }
+      full_pos = cached_pos_ids_->AsStridedInternal(
+          {full_t}, {1}, cached_pos_ids_->StorageOffset());
+    } else {
+      full_pos =
+          nn::init::Arange(0, full_t, infini_train::DataType::kINT64, device);
+    }
+    auto pos = nn::parallel::SliceAlongCPRegionFunc(full_pos, 0);
     if (sequence_parallel_enabled) {
       pos = pos->Slice(0, tp_rank * t_local, (tp_rank + 1) * t_local);
     }
@@ -230,94 +308,132 @@ std::vector<std::shared_ptr<Tensor>> TransformerChunk::Forward(
   auto layers =
       std::dynamic_pointer_cast<nn::ModuleList>(modules_[kHLayerName]);
   CHECK(layers);
+  const int64_t B = x1->Dims()[0];
+  const int64_t T = x1->Dims()[1];
+  const auto device = x1->GetDevice();
+  const bool use_ultra =
+      CanUseChunkUltra(config_, layers, device, B, T, x1->Dtype()) &&
+      (x1->Dtype() == DataType::kFLOAT32 || x1->Dtype() == DataType::kBFLOAT16);
+  autograd::ChunkUltraContext ultra_ctx;
+  if (use_ultra) {
+    ultra_ctx.active = true;
+    ultra_ctx.batch_size = B;
+    ultra_ctx.seq_len = T;
+    ultra_ctx.causal_mask = autograd::GetOrBuildCausalMask(T, device);
+    if (config_.position_embedding_type ==
+        PositionEmbeddingType::kLearnedAbsolute) {
+      ultra_ctx.mask_fill_value = -std::numeric_limits<float>::infinity();
+    }
+  }
 
   // Check if we need to pass RoPE parameters (for LLaMA3 style models).
   std::vector<std::shared_ptr<Tensor>> layer_inputs = {x1};
   if (config_.position_embedding_type == PositionEmbeddingType::kRoPE) {
-    // For RoPE models, we need to prepare freqs_cis and potentially other
-    // parameters
-    const auto device = x1->GetDevice();
-
-    // Init freqs_cis on device only once
+    // Compute the frequency table once per chunk, including for short batches.
+    const int64_t head_dim = config_.n_embd / config_.n_head;
     if (buffers_[kFreqsCisName] == nullptr) {
-      int64_t head_dim = config_.n_embd / config_.n_head;
       autograd::NoGradGuard no_grad;
+      autograd::ChunkUltraContextGuard init_guard(ultra_ctx);
       buffers_[kFreqsCisName] = PrecomputeFreqsCis(
           head_dim, config_.block_size * 2, config_.rope_theta,
           config_.use_scaled_rope, device);
     }
 
-    const auto local_t =
-        x1->Dims()[1] * nn::parallel::global::GetSequenceParallelSize();
-    const auto full_t =
-        local_t * nn::parallel::global::GetContextParallelSize();
-
-    auto freqs_view = nn::parallel::SliceAlongCPRegionFunc(
-        buffers_[kFreqsCisName]->Slice(0, 0, full_t, 1), 0);
-
-    std::shared_ptr<Tensor> mask;
-    if (nn::parallel::global::GetContextParallelSize() == 1) {
-      auto ones = std::make_shared<Tensor>(
-          nn::function::Ones({local_t, local_t})->To(device));
-      mask = nn::function::Triu(ones, 1)->View({1, 1, local_t, local_t});
+    if (use_ultra) {
+      ultra_ctx.freqs_cis = buffers_[kFreqsCisName];
+      ultra_ctx.rotary_interleaved = config_.rotary_interleaved;
+      if (!Dispatcher::Instance().HasKernel(
+              {device.type(), "BatchedTRoPEForward"}) ||
+          !Dispatcher::Instance().HasKernel(
+              {device.type(), "BatchedTRoPEBackward"})) {
+        std::tie(ultra_ctx.rope_r_f32, ultra_ctx.rope_r_bf16) =
+            autograd::GetOrBuildRoPEMatrices(
+                buffers_[kFreqsCisName], T, head_dim, config_.rope_theta,
+                config_.use_scaled_rope, config_.rotary_interleaved, device);
+      }
+      layer_inputs = {x1, buffers_[kFreqsCisName], nullptr,
+                      ultra_ctx.causal_mask};
     } else {
-      mask = nn::parallel::MakeCausalMaskAlongCPRegionFunc(local_t, device);
+      const auto local_t =
+          x1->Dims()[1] * nn::parallel::global::GetSequenceParallelSize();
+      const auto full_t =
+          local_t * nn::parallel::global::GetContextParallelSize();
+
+      auto freqs_view = nn::parallel::SliceAlongCPRegionFunc(
+          buffers_[kFreqsCisName]->Slice(0, 0, full_t, 1), 0);
+
+      std::shared_ptr<Tensor> mask;
+      if (nn::parallel::global::GetContextParallelSize() == 1) {
+        auto ones = std::make_shared<Tensor>(
+            nn::function::Ones({local_t, local_t})->To(device));
+        mask = nn::function::Triu(ones, 1)->View({1, 1, local_t, local_t});
+      } else {
+        mask = nn::parallel::MakeCausalMaskAlongCPRegionFunc(local_t, device);
+      }
+
+      std::shared_ptr<Tensor> start_pos_ptr = nullptr;
+
+      layer_inputs = {x1, freqs_view, start_pos_ptr, mask};
     }
-
-    std::shared_ptr<Tensor> start_pos_ptr = nullptr;
-
-    layer_inputs = {x1, freqs_view, start_pos_ptr, mask};
   } else if (config_.position_embedding_type !=
              PositionEmbeddingType::kLearnedAbsolute) {
     LOG(FATAL) << "Unsupported position embedding type";
   }
 
-  if (!ShouldUseLayerRecompute(config_)) {
-    return RunTransformerLayers(
-        layers, 0, static_cast<size_t>(layers->end() - layers->begin()),
-        layer_inputs);
+  if (use_ultra) {
+    x1 = std::make_shared<autograd::ChunkLayoutTranspose>()->Apply({x1})[0];
+    layer_inputs[0] = x1;
   }
 
+  autograd::ChunkUltraContextGuard guard(ultra_ctx);
   const size_t num_layers =
       static_cast<size_t>(layers->end() - layers->begin());
-  const size_t recompute_num_layers = GetRecomputeNumLayers(config_);
-  switch (config_.recompute_method) {
-    case ActivationRecomputeMethod::kNone: {
-      for (size_t layer_idx = 0; layer_idx < num_layers; ++layer_idx) {
-        layer_inputs[0] = x1;
-        x1 = CheckpointTransformerLayers(layers, layer_idx, layer_idx + 1,
-                                         layer_inputs)[0];
-      }
-      break;
-    }
-    case ActivationRecomputeMethod::kUniform: {
-      size_t layer_idx = 0;
-      while (layer_idx < num_layers) {
-        auto chunk_end = std::min(layer_idx + recompute_num_layers, num_layers);
-        layer_inputs[0] = x1;
-        x1 = CheckpointTransformerLayers(layers, layer_idx, chunk_end,
-                                         layer_inputs)[0];
-        layer_idx = chunk_end;
-      }
-      break;
-    }
-    case ActivationRecomputeMethod::kBlock: {
-      const size_t checkpoint_layers =
-          std::min(recompute_num_layers, num_layers);
-      for (size_t layer_idx = 0; layer_idx < num_layers; ++layer_idx) {
-        layer_inputs[0] = x1;
-        if (layer_idx < checkpoint_layers) {
+  if (!ShouldUseLayerRecompute(config_)) {
+    x1 = RunTransformerLayers(layers, 0, num_layers, layer_inputs)[0];
+  } else {
+    const size_t recompute_num_layers = GetRecomputeNumLayers(config_);
+    switch (config_.recompute_method) {
+      case ActivationRecomputeMethod::kNone: {
+        for (size_t layer_idx = 0; layer_idx < num_layers; ++layer_idx) {
+          layer_inputs[0] = x1;
           x1 = CheckpointTransformerLayers(layers, layer_idx, layer_idx + 1,
                                            layer_inputs)[0];
-        } else {
-          x1 = RunTransformerLayers(layers, layer_idx, layer_idx + 1,
-                                    layer_inputs)[0];
         }
+        break;
       }
-      break;
+      case ActivationRecomputeMethod::kUniform: {
+        size_t layer_idx = 0;
+        while (layer_idx < num_layers) {
+          auto chunk_end =
+              std::min(layer_idx + recompute_num_layers, num_layers);
+          layer_inputs[0] = x1;
+          x1 = CheckpointTransformerLayers(layers, layer_idx, chunk_end,
+                                           layer_inputs)[0];
+          layer_idx = chunk_end;
+        }
+        break;
+      }
+      case ActivationRecomputeMethod::kBlock: {
+        const size_t checkpoint_layers =
+            std::min(recompute_num_layers, num_layers);
+        for (size_t layer_idx = 0; layer_idx < num_layers; ++layer_idx) {
+          layer_inputs[0] = x1;
+          if (layer_idx < checkpoint_layers) {
+            x1 = CheckpointTransformerLayers(layers, layer_idx, layer_idx + 1,
+                                             layer_inputs)[0];
+          } else {
+            x1 = RunTransformerLayers(layers, layer_idx, layer_idx + 1,
+                                      layer_inputs)[0];
+          }
+        }
+        break;
+      }
+      default:
+        LOG(FATAL) << "Unsupported activation recompute method.";
     }
-    default:
-      LOG(FATAL) << "Unsupported activation recompute method.";
+  }
+  if (use_ultra) {
+    x1 = std::make_shared<autograd::ChunkLayoutTranspose>()->Apply({x1})[0];
   }
 
   return {x1};
