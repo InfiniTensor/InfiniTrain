@@ -12,8 +12,11 @@ std::vector<std::shared_ptr<Tensor>> NoOp::Forward(
   const auto &input = input_tensors[0];
 
   auto dims = layout::InferShape(output_dims_, input->NumElements());
-  if (pack_ && !input->IsContiguous()) return {input->DenseCopy()};
-  return {layout::Reshape(*input, dims, allow_copy_)};
+  if (mode_ == Mode::kContiguous && !input->IsContiguous()) {
+    layout::Report("Contiguous", *input, "copy: materialize logical order");
+    return {input->DenseCopy()};
+  }
+  return {layout::Reshape(*input, dims, mode_ != Mode::kView)};
 }
 
 void NoOp::SetupContext(

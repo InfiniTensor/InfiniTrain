@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <cstdlib>
-#include <cstring>
 #include <ostream>
 #include <stdexcept>
 #include <string>
@@ -11,11 +10,7 @@
 
 #include "glog/logging.h"
 
-#include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/datatype.h"
-#include "infini_train/include/device.h"
-#include "infini_train/include/dispatcher.h"
-#include "infini_train/include/strided_kernel.h"
 
 namespace infini_train::layout {
 namespace {
@@ -28,14 +23,6 @@ int64_t Plus(int64_t a, int64_t b) {
   if (b > INT64_MAX - a)
     throw std::overflow_error("tensor layout offset overflow");
   return a + b;
-}
-size_t IndexOffset(size_t linear, const Shape &sizes, const Shape &strides) {
-  size_t offset = 0;
-  for (size_t i = sizes.size(); i-- > 0;) {
-    offset += (linear % sizes[i]) * strides[i];
-    linear /= sizes[i];
-  }
-  return offset;
 }
 bool EnvEnabled(const char *name) {
   const char *value = std::getenv(name);
@@ -107,19 +94,36 @@ Shape InferShape(Shape sizes, int64_t numel) {
     throw std::invalid_argument("reshape changes element count");
   return sizes;
 }
-void CheckBounds(const Shape &sizes, const Shape &strides, size_t byte_offset,
-                 size_t item_size, size_t storage_bytes) {
-  if (sizes.size() != strides.size() || byte_offset % item_size ||
+size_t CheckedByteOffset(size_t base_bytes, size_t offset, size_t unit_bytes) {
+  if (!unit_bytes || offset > (SIZE_MAX - base_bytes) / unit_bytes)
+    throw std::out_of_range("tensor storage offset overflow");
+  return base_bytes + offset * unit_bytes;
+}
+
+size_t CheckedByteSize(size_t elements, size_t item_size) {
+  if (!item_size || elements > SIZE_MAX / item_size)
+    throw std::overflow_error("tensor byte count overflow");
+  return elements * item_size;
+}
+
+size_t CheckBounds(const Shape &sizes, const Shape &strides, size_t byte_offset,
+                   size_t item_size, size_t storage_bytes) {
+  if (!item_size || sizes.size() != strides.size() || byte_offset % item_size ||
       byte_offset > storage_bytes)
     throw std::out_of_range("invalid storage offset or tensor rank");
   if (std::any_of(strides.begin(), strides.end(), [](auto s) { return s < 0; }))
     throw std::invalid_argument("negative strides are unsupported");
-  if (Numel(sizes) == 0) return;
+  const size_t elements = Numel(sizes);
+  if (!elements) return 0;
+  // A zero-stride view can address a single element yet be too large to
+  // represent the logical byte count returned by SizeInBytes().
+  CheckedByteSize(elements, item_size);
   int64_t last = 0;
   for (size_t i = 0; i < sizes.size(); ++i)
     last = Plus(last, Product(sizes[i] - 1, strides[i]));
   if (static_cast<size_t>(last) >= (storage_bytes - byte_offset) / item_size)
     throw std::out_of_range("tensor view exceeds storage");
+  return elements;
 }
 std::shared_ptr<Tensor> Reshape(const Tensor &input, const Shape &sizes,
                                 bool allow_copy) {
@@ -186,93 +190,24 @@ std::shared_ptr<Tensor> Slice(const Tensor &t, const Shape &starts,
     offset = Plus(offset, Product(start, strides[i]));
     strides[i] = Product(strides[i], steps[i]);
   }
-  // Empty views have no addressable element. Clamp an otherwise past-end
-  // offset.
-  if (!Numel(sizes)) offset = 0;
+  // Preserve the start of an empty slice. A stepped parent can put its
+  // logical end beyond the allocation. Keep DataPtr() at most one past it.
+  if (!Numel(sizes)) {
+    const size_t available = t.StorageSize() - t.StorageOffset();
+    return t.Alias(sizes, strides, std::min<size_t>(offset, available));
+  }
   return t.Alias(sizes, strides, offset);
 }
 
-void Copy(Tensor &dst, const Tensor &src) {
-  if (!src.NumElements()) return;
-  if (dst.SharesStorage(src)) {
-    if (dst.StorageOffset() == src.StorageOffset() &&
-        dst.Strides() == src.Strides())
-      return;
-    Copy(dst, *src.DenseCopy());
-    return;
-  }
-  for (size_t i = 0; i < dst.Dims().size(); ++i)
-    if (dst.Dims()[i] > 1 && dst.Strides()[i] == 0)
-      throw std::invalid_argument(
-          "copy into a broadcast destination is ambiguous");
-  const auto from = src.GetDevice(), to = dst.GetDevice();
-  const bool src_cpu = from.type() == Device::DeviceType::kCPU;
-  const bool dst_cpu = to.type() == Device::DeviceType::kCPU;
-  if (!src_cpu && !dst_cpu && from != to) {
-    Tensor host(src.Dims(), src.Dtype(), Device());
-    host.CopyFrom(src);
-    core::GetDeviceGuardImpl(from.type())->SynchronizeDevice(from);
-    dst.CopyFrom(host);
-    core::GetDeviceGuardImpl(to.type())->SynchronizeDevice(to);
-    return;
-  }
-  auto device = dst_cpu ? from : to;
-  core::DeviceGuard guard(device);
-  auto *impl = core::GetDeviceGuardImpl(device.type());
-  auto *stream = impl->GetStream(device);
-  auto kind = src_cpu == dst_cpu
-                  ? core::MemcpyKind::kD2D
-                  : (src_cpu ? core::MemcpyKind::kH2D : core::MemcpyKind::kD2H);
-  const size_t width = kDataTypeToSize.at(src.Dtype());
-  size_t block = 1;
-  for (size_t i = src.Dims().size(); i-- > 0;) {
-    if (src.Dims()[i] == 1) continue;
-    if (src.Strides()[i] != static_cast<int64_t>(block) ||
-        dst.Strides()[i] != static_cast<int64_t>(block))
-      break;
-    block *= src.Dims()[i];
-  }
-  if (block < src.NumElements() && !src_cpu && from == to &&
-      src.Dims().size() <= kDeviceLayoutRank &&
-      Dispatcher::Instance().HasKernel({device.type(), "CopyStrided"})) {
-    IndexMap map{};
-    map.rank = static_cast<int>(src.Dims().size());
-    map.count = src.NumElements();
-    std::copy(src.Dims().begin(), src.Dims().end(), map.size);
-    std::copy(src.Strides().begin(), src.Strides().end(), map.left);
-    std::copy(dst.Strides().begin(), dst.Strides().end(), map.right);
-    Dispatcher::Instance().Call<void>({device.type(), "CopyStrided"}, device,
-                                      map, width, src.DataPtr(), dst.DataPtr());
-    return;
-  }
-  for (size_t i = 0; i < src.NumElements(); i += block) {
-    auto *out = static_cast<char *>(dst.DataPtr()) +
-                IndexOffset(i, dst.Dims(), dst.Strides()) * width;
-    auto *in = static_cast<const char *>(src.DataPtr()) +
-               IndexOffset(i, src.Dims(), src.Strides()) * width;
-    if (src_cpu && dst_cpu)
-      std::memcpy(out, in, block * width);
-    else
-      impl->MemcpyAsync(out, in, block * width, kind, stream);
-  }
-}
-void Fill(Tensor &dst, Scalar value) {
-  Report("Fill", dst, "fill temporary and scatter unique elements");
-  auto dims = dst.Dims();
-  for (size_t i = 0; i < dims.size(); ++i)
-    if (dims[i] && dst.Strides()[i] == 0) dims[i] = 1;
-  auto unique = dst.Alias(dims, dst.Strides());
-  auto dense = std::make_shared<Tensor>(dims, dst.Dtype(), dst.GetDevice());
-  if (!dense->NumElements()) return;
-  dense->Fill(value);
-  Copy(*unique, *dense);
-}
 }  // namespace infini_train::layout
 
 namespace infini_train {
 const std::vector<int64_t> &Tensor::Strides() const { return strides_; }
 size_t Tensor::StorageOffset() const {
   return offset_ / kDataTypeToSize.at(dtype_);
+}
+size_t Tensor::StorageSize() const {
+  return buffer_->Size() / kDataTypeToSize.at(dtype_);
 }
 bool Tensor::SharesStorage(const Tensor &other) const {
   return buffer_ == other.buffer_;
@@ -281,27 +216,19 @@ std::shared_ptr<Tensor> Tensor::Alias(const std::vector<int64_t> &sizes,
                                       const std::vector<int64_t> &strides,
                                       size_t element_offset) const {
   auto width = kDataTypeToSize.at(dtype_);
-  if (element_offset > (SIZE_MAX - offset_) / width)
-    throw std::out_of_range("view offset overflow");
-  auto bytes = offset_ + element_offset * width;
-  layout::CheckBounds(sizes, strides, bytes, width, buffer_->Size());
+  const auto bytes = layout::CheckedByteOffset(offset_, element_offset, width);
+  const auto elements =
+      layout::CheckBounds(sizes, strides, bytes, width, buffer_->Size());
   auto view = std::make_shared<Tensor>();
   view->buffer_ = buffer_;
   view->offset_ = bytes;
   view->dims_ = sizes;
   view->strides_ = strides;
   view->contiguous_ = layout::IsContiguous(sizes, strides);
-  view->num_elements_ = layout::Numel(sizes);
+  view->num_elements_ = elements;
   view->dtype_ = dtype_;
   view->sequence_parallel_ = sequence_parallel_;
   view->is_expert_parallel_ = is_expert_parallel_;
   return view;
-}
-std::shared_ptr<Tensor> Tensor::DenseCopy() const {
-  auto out = std::make_shared<Tensor>(dims_, dtype_, GetDevice());
-  layout::Copy(*out, *this);
-  out->sequence_parallel_ = sequence_parallel_;
-  out->is_expert_parallel_ = is_expert_parallel_;
-  return out;
 }
 }  // namespace infini_train

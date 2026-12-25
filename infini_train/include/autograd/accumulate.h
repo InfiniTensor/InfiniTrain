@@ -14,6 +14,10 @@ class AccumulateGrad final : public Function {
  public:
   AccumulateGrad(std::shared_ptr<Tensor> tensor, float learning_rate = 1.0f);
 
+  // Check before copying the shared_ptr. A caller's seed, a sibling edge
+  // or a broadcast alias cannot serve as a writable accumulation buffer.
+  static bool CanReuseBuffer(const std::shared_ptr<Tensor> &gradient);
+
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &) override;
 

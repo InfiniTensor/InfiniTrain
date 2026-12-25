@@ -29,8 +29,12 @@ std::vector<std::shared_ptr<Tensor>> Expand::Forward(
     if (old == result[i]) {
       if (i >= leading)
         strides[i] = input->Strides()[i - leading];
-      else if (i + 1 < result.size())
+      else if (i + 1 < result.size()) {
+        // Empty views may have a large stride despite occupying no storage.
+        if (result[i + 1] && strides[i + 1] > INT64_MAX / result[i + 1])
+          throw std::invalid_argument("expand stride overflow");
         strides[i] = result[i + 1] * strides[i + 1];
+      }
     }
   }
   layout::Report("Expand", *input, "shared storage");

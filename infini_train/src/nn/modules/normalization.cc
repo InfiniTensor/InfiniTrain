@@ -58,15 +58,18 @@ class StridedRMSNorm final : public autograd::Function {
     auto dw = need[1]
                   ? std::make_shared<Tensor>(w->Dims(), DataType::kFLOAT32, dev)
                   : nullptr;
+    auto dscale =
+        need[2] ? std::make_shared<Tensor>(x->Dims(), DataType::kFLOAT32, dev)
+                : nullptr;
     Dispatcher::Instance().Call<void>(
-        {dev.type(), "RMSNormViewBackward"}, dev, x->Dims().data(),
+        {dev.type(), "RMSNormViewSplitBackward"}, dev, x->Dims().data(),
         x->Strides().data(), dy->Strides().data(), w->Strides().back(),
         static_cast<const void *>(x->DataPtr()),
         static_cast<const void *>(w->DataPtr()),
         static_cast<const void *>(mean_eps->DataPtr()),
         static_cast<const void *>(dy->DataPtr()), dx ? dx->DataPtr() : nullptr,
-        dw ? dw->DataPtr() : nullptr);
-    return {dx, dw};
+        dw ? dw->DataPtr() : nullptr, dscale ? dscale->DataPtr() : nullptr);
+    return {dx, dw, dscale};
   }
 
  private:
@@ -126,9 +129,14 @@ std::vector<std::shared_ptr<Tensor>> RMSNorm::Forward(
       w->Dtype() == DataType::kFLOAT32 &&
       input->GetDevice() == w->GetDevice() && !layout::LegacyViews() &&
       Dispatcher::Instance().HasKernel(
-          {input->GetDevice().type(), "RMSNormViewForward"})) {
+          {input->GetDevice().type(), "RMSNormViewForward"}) &&
+      Dispatcher::Instance().HasKernel(
+          {input->GetDevice().type(), "RMSNormViewSplitBackward"})) {
     layout::Report("RMSNorm", *input, "direct strided input");
-    return {std::make_shared<StridedRMSNorm>(eps_)->Apply({input, w})[0]};
+    // The direct multiplier and the mean-square each consume x. Preserve
+    // both edges so that an existing residual is accumulated in graph order.
+    return {
+        std::make_shared<StridedRMSNorm>(eps_)->Apply({input, w, input})[0]};
   }
   // broadcasted Mul([4, 64, 2048] * [4, 64, 1])
   auto norm =

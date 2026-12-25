@@ -22,9 +22,12 @@
 namespace infini_train {
 
 class Tensor;
+
+// Owns per-call dense temporaries. Only parameters declared as writable in
+// dispatcher.cc are scattered back after a successful kernel invocation.
 class KernelLayoutArguments {
  public:
-  explicit KernelLayoutArguments(std::string_view name) : name_(name) {}
+  explicit KernelLayoutArguments(std::string_view name);
   template <class T>
   void Prepare(T &, size_t) {}
   void Prepare(std::shared_ptr<Tensor> &tensor, size_t position);
@@ -33,8 +36,11 @@ class KernelLayoutArguments {
 
  private:
   std::string_view name_;
-  std::vector<std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>>
-      outputs_;
+  struct PendingWrite {
+    std::shared_ptr<Tensor> destination;
+    std::shared_ptr<Tensor> packed;
+  };
+  std::vector<PendingWrite> outputs_;
 };
 
 class KernelFunction {
@@ -68,6 +74,7 @@ class KernelFunction {
       return;
     } else {
       RetT ret = fn(std::forward<ArgsT>(args)...);
+      layout.WriteBack();
 #ifdef PROFILE_MODE
       Profiler::Instance().EndRecord(ctx.name, ctx.device);
 #endif
@@ -90,6 +97,17 @@ class Dispatcher {
 
   const KernelFunction &GetKernel(KeyT key) const;
 
+  // Optional layout-aware variants use the same signature as the provider.
+  // They may delegate unsupported inputs to GetDefaultKernel without recursion.
+  // Both registrations are independent of static initialization order.
+  const KernelFunction &GetDefaultKernel(KeyT key) const;
+  template <typename FuncT>
+  void RegisterLayoutVariant(const KeyT &key, FuncT kernel) {
+    auto [it, inserted] = layout_variants_.try_emplace(key, kernel);
+    CHECK(inserted) << "Duplicate layout variant for " << key.second;
+    it->second.SetName(it->first.second);
+  }
+
   template <typename FuncT>
   void Register(const KeyT &key, FuncT &&kernel) {
     CHECK(!key_to_kernel_map_.contains(key))
@@ -110,6 +128,7 @@ class Dispatcher {
 
  private:
   std::map<KeyT, KernelFunction> key_to_kernel_map_;
+  std::map<KeyT, KernelFunction> layout_variants_;
 };
 
 }  // namespace infini_train

@@ -1,0 +1,283 @@
+#include <algorithm>
+#include <climits>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <utility>
+#include <vector>
+
+#include <cub/device/device_radix_sort.cuh>
+
+#include "infini_train/include/core/runtime/device_guard.h"
+#include "infini_train/include/dispatcher.h"
+#include "infini_train/include/tensor.h"
+
+#include "common/common_maca.h"
+#include "common/kernel_helper.cuh"
+#include "runtime/maca_dispatch.h"
+#include "runtime/maca_runtime_common.h"
+
+namespace infini_train::kernels::ordered {
+// One block owns each sorted run. Stable sorting preserves the input order of
+// repeated tokens, so the accumulation order is independent of CTA scheduling.
+__global__ void TokenOrdinals(int *positions, int count) {
+  for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
+       i += int64_t(gridDim.x) * blockDim.x) {
+    positions[i] = static_cast<int>(i);
+  }
+}
+template <bool indexed, typename T>
+__global__ void SumTokenRows(const int64_t *keys, const int *positions,
+                             const T *dy, T *dw, int count, size_t width,
+                             int64_t vocab, int32_t *row_index) {
+  for (int64_t begin = blockIdx.x; begin < count; begin += gridDim.x) {
+    const int64_t id = keys[begin];
+    if (id < 0 || id >= vocab || (begin && keys[begin - 1] == id)) {
+      continue;
+    }
+    if constexpr (indexed) {
+      if (threadIdx.x == 0) {
+        row_index[id] = static_cast<int32_t>(begin);
+      }
+    }
+    int64_t end = begin + 1;
+    while (end < count && keys[end] == id) {
+      ++end;
+    }
+    for (size_t j = threadIdx.x; j < width; j += blockDim.x) {
+      float sum = 0.f;
+      for (int64_t i = begin; i < end; ++i) {
+        sum += common::maca::Cast<float>(dy[size_t(positions[i]) * width + j]);
+      }
+      dw[size_t(indexed ? begin : id) * width + j] = common::maca::Cast<T>(sum);
+    }
+  }
+}
+template <bool indexed = false, typename T = float>
+void StableEmbeddingGradient(const Tensor &ids, const Tensor &dy, Tensor &dw,
+                             int count, size_t width, int64_t vocab,
+                             mcStream_t stream, int32_t *row_index = nullptr) {
+  const auto device = ids.GetDevice();
+  Tensor keys({count}, DataType::kINT64, device);
+  Tensor in({count}, DataType::kINT32, device),
+      sorted({count}, DataType::kINT32, device);
+  const auto *src = static_cast<const int64_t *>(ids.DataPtr());
+  auto *dst = static_cast<int64_t *>(keys.DataPtr());
+  auto *pos = static_cast<int *>(in.DataPtr());
+  auto *order = static_cast<int *>(sorted.DataPtr());
+  TokenOrdinals<<<std::min<int64_t>((int64_t(count) + 255) / 256, 65535), 256,
+                  0, stream>>>(pos, count);
+  size_t bytes = 0;
+  MACA_CHECK(cub::DeviceRadixSort::SortPairs(nullptr, bytes, src, dst, pos,
+                                             order, count, 0, 64, stream));
+  Tensor scratch({static_cast<int64_t>(std::max<size_t>(1, bytes))},
+                 DataType::kUINT8, device);
+  MACA_CHECK(cub::DeviceRadixSort::SortPairs(scratch.DataPtr(), bytes, src, dst,
+                                             pos, order, count, 0, 64, stream));
+  SumTokenRows<indexed><<<std::min(count, 65535), 256, 0, stream>>>(
+      dst, order, static_cast<const T *>(dy.DataPtr()),
+      static_cast<T *>(dw.DataPtr()), count, width, vocab, row_index);
+  MACA_CHECK(mcGetLastError());
+}
+
+std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>
+EmbeddingIndexedRows(const std::shared_ptr<Tensor> &ids,
+                     const std::vector<int64_t> &dims,
+                     const std::shared_ptr<Tensor> &dy) {
+  CHECK(ids->Dtype() == DataType::kINT64 && dy->Dtype() == DataType::kFLOAT32);
+  CHECK(ids->GetDevice() == dy->GetDevice());
+  CHECK_EQ(dims.size(), 2);
+  auto shape = ids->Dims();
+  shape.push_back(dims[1]);
+  CHECK(shape == dy->Dims());
+  auto device = ids->GetDevice();
+  const auto count = ids->NumElements();
+  CHECK(count && count <= INT_MAX);
+  auto index = std::make_shared<Tensor>(std::vector<int64_t>{dims[0]},
+                                        DataType::kINT32, device);
+  auto values = std::make_shared<Tensor>(
+      std::vector<int64_t>{static_cast<int64_t>(count), dims[1]},
+      DataType::kFLOAT32, device);
+  auto stream = static_cast<core::maca::MacaStream *>(
+                    core::GetDeviceGuardImpl(device.type())->GetStream(device))
+                    ->maca_stream();
+  index->Fill(-1);
+  StableEmbeddingGradient<true>(*ids, *dy, *values, static_cast<int>(count),
+                                dims[1], dims[0], stream,
+                                static_cast<int32_t *>(index->DataPtr()));
+  return {index, values};
+}
+
+__global__ void ExpandIndexedRows(const int32_t *row_index, const float *values,
+                                  float *out, size_t count, size_t width,
+                                  int64_t slots) {
+  for (size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
+       i += size_t(gridDim.x) * blockDim.x) {
+    const int32_t slot = row_index[i / width];
+    out[i] = slot >= 0 && slot < slots
+                 ? values[size_t(slot) * width + i % width]
+                 : 0.f;
+  }
+}
+
+std::shared_ptr<Tensor> MaterializeIndexedRows(
+    const std::shared_ptr<Tensor> &index,
+    const std::shared_ptr<Tensor> &values) {
+  CHECK(index->Dtype() == DataType::kINT32 &&
+        values->Dtype() == DataType::kFLOAT32);
+  CHECK(index->GetDevice() == values->GetDevice());
+  CHECK_EQ(index->Dims().size(), 1);
+  CHECK_EQ(values->Dims().size(), 2);
+  const auto device = values->GetDevice();
+  const auto width = values->Dims()[1];
+  auto out =
+      std::make_shared<Tensor>(std::vector<int64_t>{index->Dims()[0], width},
+                               DataType::kFLOAT32, device);
+  auto count = out->NumElements();
+  if (!count) {
+    return out;
+  }
+  auto stream = static_cast<core::maca::MacaStream *>(
+                    core::GetDeviceGuardImpl(device.type())->GetStream(device))
+                    ->maca_stream();
+  ExpandIndexedRows<<<std::min<size_t>((count - 1) / 256 + 1, 65535), 256, 0,
+                      stream>>>(static_cast<const int32_t *>(index->DataPtr()),
+                                static_cast<const float *>(values->DataPtr()),
+                                static_cast<float *>(out->DataPtr()), count,
+                                width, values->Dims()[0]);
+  MACA_CHECK(mcGetLastError());
+  return out;
+}
+
+std::shared_ptr<Tensor> EmbeddingBackward(
+    const std::shared_ptr<Tensor> &input,
+    const std::vector<int64_t> &weight_dims,
+    const std::shared_ptr<Tensor> &grad_output) {
+  CHECK(input->Dtype() == DataType::kINT64);
+  CHECK_EQ(weight_dims.size(), 2);
+  auto device = input->GetDevice();
+  const auto &maca_stream =
+      dynamic_cast<infini_train::core::maca::MacaStream *>(
+          infini_train::core::GetDeviceGuardImpl(device.type())
+              ->GetStream(device))
+          ->maca_stream();
+
+  const int64_t vocab_size = weight_dims[0];
+  const size_t embedding_dim = static_cast<size_t>(weight_dims[1]);
+  CHECK_EQ(input->Dims().size() + 1, grad_output->Dims().size());
+  for (int idx = 0; idx < input->Dims().size(); ++idx) {
+    CHECK_EQ(input->Dims()[idx], grad_output->Dims()[idx]);
+  }
+  CHECK_EQ(*grad_output->Dims().rbegin(), embedding_dim);
+
+  auto dtype = grad_output->Dtype();
+  const auto count = input->NumElements();
+  if (!count || !embedding_dim || !vocab_size) {
+    auto empty = std::make_shared<Tensor>(weight_dims, dtype, device);
+    if (empty->NumElements()) empty->Fill(0);
+    return empty;
+  }
+  if (count > INT_MAX ||
+      (dtype != DataType::kFLOAT32 && dtype != DataType::kBFLOAT16)) {
+    return Dispatcher::Instance()
+        .GetDefaultKernel({device.type(), "EmbeddingBackward"})
+        .Call<std::shared_ptr<Tensor>>(input, weight_dims, grad_output);
+  }
+  auto grad_weight =
+      std::make_shared<Tensor>(weight_dims, dtype, grad_output->GetDevice());
+  const size_t num_tokens = input->NumElements();
+  grad_weight->Fill(0);
+  if (dtype == DataType::kBFLOAT16) {
+    StableEmbeddingGradient<false, __maca_bfloat16>(
+        *input, *grad_output, *grad_weight, static_cast<int>(num_tokens),
+        embedding_dim, vocab_size, maca_stream);
+  } else {
+    StableEmbeddingGradient(*input, *grad_output, *grad_weight,
+                            static_cast<int>(num_tokens), embedding_dim,
+                            vocab_size, maca_stream);
+  }
+  return grad_weight;
+}
+
+template <typename T>
+__global__ void IndexedAdamKernel(const T *grad_data, T *param_data,
+                                  size_t num_elements, T *m_data, T *v_data,
+                                  float learning_rate, float beta1, float beta2,
+                                  float eps, const float bias_correction_m,
+                                  const float bias_correction_v,
+                                  const int32_t *row_index, size_t width,
+                                  int64_t slots) {
+  size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx < num_elements) {
+    const auto slot = row_index[idx / width];
+    const T g = slot >= 0 && slot < slots
+                    ? grad_data[size_t(slot) * width + idx % width]
+                    : T(0);
+    m_data[idx] = common::maca::Fma(common::maca::Cast<T>(beta1), m_data[idx],
+                                    common::maca::Cast<T>(1 - beta1) * g);
+    v_data[idx] = common::maca::Fma(common::maca::Cast<T>(beta2), v_data[idx],
+                                    common::maca::Cast<T>(1 - beta2) * g * g);
+
+    const float m_hat =
+        common::maca::Cast<float>(m_data[idx]) / bias_correction_m;
+    const float v_hat =
+        common::maca::Cast<float>(v_data[idx]) / bias_correction_v;
+
+    param_data[idx] = common::maca::Sub(
+        param_data[idx],
+        common::maca::Cast<T>(learning_rate * m_hat *
+                              __frcp_rn(__fsqrt_rn(v_hat) + eps)));
+  }
+}
+void AdamAccumulateIndexedRows(const std::shared_ptr<Tensor> &index,
+                               const std::shared_ptr<Tensor> &values,
+                               const std::shared_ptr<Tensor> &param,
+                               const std::shared_ptr<Tensor> &m,
+                               const std::shared_ptr<Tensor> &v,
+                               float learning_rate, float beta1, float beta2,
+                               float eps, int64_t t) {
+  CHECK(index->Dtype() == DataType::kINT32 &&
+        values->Dtype() == DataType::kFLOAT32 &&
+        param->Dtype() == DataType::kFLOAT32);
+  CHECK(m->Dtype() == param->Dtype() && v->Dtype() == param->Dtype());
+  CHECK(index->Dims().size() == 1 && values->Dims().size() == 2 &&
+        param->Dims().size() == 2);
+  CHECK(m->Dims() == param->Dims() && v->Dims() == param->Dims());
+  CHECK(index->Dims()[0] == param->Dims()[0] &&
+        values->Dims()[1] == param->Dims()[1]);
+  const auto device = param->GetDevice();
+  CHECK(index->GetDevice() == device && values->GetDevice() == device &&
+        m->GetDevice() == device && v->GetDevice() == device);
+  const size_t count = param->NumElements();
+  if (!count) {
+    return;
+  }
+  const float cm = 1.0f - std::pow(beta1, t), cv = 1.0f - std::pow(beta2, t);
+  auto stream = static_cast<core::maca::MacaStream *>(
+                    core::GetDeviceGuardImpl(device.type())->GetStream(device))
+                    ->maca_stream();
+  IndexedAdamKernel<float><<<(count - 1) / 256 + 1, 256, 0, stream>>>(
+      static_cast<const float *>(values->DataPtr()),
+      static_cast<float *>(param->DataPtr()), count,
+      static_cast<float *>(m->DataPtr()), static_cast<float *>(v->DataPtr()),
+      learning_rate, beta1, beta2, eps, cm, cv,
+      static_cast<const int32_t *>(index->DataPtr()), param->Dims()[1],
+      values->Dims()[0]);
+  MACA_CHECK(mcGetLastError());
+}
+REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, EmbeddingIndexedRows,
+                EmbeddingIndexedRows)
+REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, MaterializeIndexedRows,
+                MaterializeIndexedRows)
+REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, AdamAccumulateIndexedRows,
+                AdamAccumulateIndexedRows)
+namespace {
+[[maybe_unused]] const bool kEmbeddingRegistered = [] {
+  Dispatcher::Instance().RegisterLayoutVariant(
+      {Device::DeviceType::kPrivateUse1, "EmbeddingBackward"},
+      EmbeddingBackward);
+  return true;
+}();
+}  // namespace
+}  // namespace infini_train::kernels::ordered

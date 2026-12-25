@@ -45,6 +45,47 @@ size_t BatchOffset(const Tensor &t, size_t batch) {
   }
   return offset;
 }
+
+// One strided call processes 'count' matrices. 'output_step' counts matrices,
+// while the two input strides are measured in elements.
+struct BatchGroup {
+  int64_t count = 1;
+  int64_t output_step = 1;
+  int64_t left_stride = 0;
+  int64_t right_stride = 0;
+};
+
+bool ExtendsBatch(int64_t stride, int64_t count, int64_t step) {
+  // Compare stride == count * step without overflowing the product.
+  return stride % count == 0 && stride / count == step;
+}
+
+BatchGroup SelectBatchGroup(const Tensor &left, const Tensor &right) {
+  const auto &sizes = left.Dims();
+  const auto &lhs = left.Strides();
+  const auto &rhs = right.Strides();
+  BatchGroup best;
+  int64_t inner = 1;
+  // Consider each possible innermost batch axis. Interleaved heads can
+  // batch over the outer sequences even if consecutive heads have gaps.
+  for (int last = static_cast<int>(sizes.size()) - 3; last >= 0; --last) {
+    if (sizes[last] == 1) continue;
+    int64_t count = 1;
+    for (int first = last; first >= 0; --first) {
+      if (sizes[first] == 1) continue;
+      if (sizes[first] > INT_MAX / count ||
+          !ExtendsBatch(lhs[first], count, lhs[last]) ||
+          !ExtendsBatch(rhs[first], count, rhs[last])) {
+        break;
+      }
+      count *= sizes[first];
+      if (count > best.count) best = {count, inner, lhs[last], rhs[last]};
+    }
+    inner *= sizes[last];
+  }
+  return best;
+}
+
 std::shared_ptr<Tensor> StridedGemm(const std::shared_ptr<Tensor> &a,
                                     const std::shared_ptr<Tensor> &b,
                                     bool backward = false) {
@@ -85,36 +126,13 @@ std::shared_ptr<Tensor> StridedGemm(const std::shared_ptr<Tensor> &a,
                           : a->Dtype();
   auto out = std::make_shared<Tensor>(dims, output_dtype, device);
   const int64_t batch = a->NumElements() / m / k;
-  int64_t group = 1, group_step = 1, jump_a = 0, jump_b = 0;
-  int64_t inner = 1;
-  // Try every contiguous run of logical batch axes. For interleaved heads
-  // the cheapest legal call sequence can batch sequences instead of heads.
-  for (int last = static_cast<int>(rank) - 3; last >= 0; --last) {
-    if (x[last] == 1) continue;
-    int64_t count = 1;
-    const auto sa = a->Strides()[last];
-    const auto sb = b->Strides()[last];
-    for (int first = last; first >= 0; --first) {
-      if (x[first] == 1) continue;
-      if (x[first] > INT_MAX / count || a->Strides()[first] / count != sa ||
-          a->Strides()[first] % count || b->Strides()[first] / count != sb ||
-          b->Strides()[first] % count)
-        break;
-      count *= x[first];
-      if (count > group) {
-        group = count;
-        group_step = inner;
-        jump_a = sa;
-        jump_b = sb;
-      }
-    }
-    inner *= x[last];
-  }
+  const auto group = SelectBatchGroup(*a, *b);
+  const auto step = group.output_step;
+  const bool batched = group.count > 1;
   auto width = kDataTypeToSize.at(a->Dtype());
   layout::Report("Matmul", !a->IsContiguous() ? *a : *b, "direct strided GEMM");
-  for (int64_t call = 0; call < batch / group; ++call) {
-    const int64_t start =
-        (call / group_step) * group_step * group + call % group_step;
+  for (int64_t call = 0; call < batch / group.count; ++call) {
+    const int64_t start = (call / step) * step * group.count + call % step;
     GemmParams params{.trans_a = lb->trans,
                       .trans_b = la->trans,
                       .m = static_cast<int>(n),
@@ -129,10 +147,10 @@ std::shared_ptr<Tensor> StridedGemm(const std::shared_ptr<Tensor> &a,
                       .C = static_cast<char *>(out->DataPtr()) +
                            start * m * n * kDataTypeToSize.at(output_dtype),
                       .ldc = static_cast<int>(n),
-                      .batch_count = static_cast<int>(group),
-                      .stride_a = group > 1 ? jump_b : 0,
-                      .stride_b = group > 1 ? jump_a : 0,
-                      .stride_c = group > 1 ? group_step * m * n : 0,
+                      .batch_count = static_cast<int>(group.count),
+                      .stride_a = batched ? group.right_stride : 0,
+                      .stride_b = batched ? group.left_stride : 0,
+                      .stride_c = batched ? step * m * n : 0,
                       .input_dtype = a->Dtype(),
                       .output_dtype = output_dtype};
     Dispatcher::Instance().Call<void>({device.type(), "Gemm"}, device, params);

@@ -139,12 +139,13 @@ std::shared_ptr<Tensor> CrossEntropyForward(
       "CUDA CrossEntropyForward");
 }
 
-template <size_t BLOCK_SIZE, typename TargetType, typename InputType>
+template <size_t BLOCK_SIZE, typename TargetType, typename InputType,
+          typename GradType = InputType>
 __global__ void CrossEntropyBackwardKernel(
     const InputType *__restrict__ input_ptr,
-    InputType *__restrict__ input_grad_ptr,
+    GradType *__restrict__ input_grad_ptr,
     const TargetType *__restrict__ target_ptr,
-    const InputType *__restrict__ output_grad_ptr, int bs, int num_classes) {
+    const GradType *__restrict__ output_grad_ptr, int bs, int num_classes) {
   __shared__ struct {
     float max_logit;
     float sum_exp;
@@ -202,7 +203,7 @@ __global__ void CrossEntropyBackwardKernel(
     const int global_idx = idx_base + i;
     const float exp_val = expf(
         common::cuda::Cast<float>(input_ptr[global_idx]) - shared.max_logit);
-    input_grad_ptr[global_idx] = common::cuda::Cast<InputType>(
+    input_grad_ptr[global_idx] = common::cuda::Cast<GradType>(
         (exp_val * scale - (i == target)) * inv_bs *
         common::cuda::Cast<float>(output_grad_ptr[0]));
   }
@@ -256,6 +257,36 @@ std::shared_ptr<Tensor> CrossEntropyBackward(
 
   return {grad_input};
 }
+// Load the compact snapshot directly. The reduction and both gradients
+// remain FP32, as in the ordinary autocast path.
+std::shared_ptr<Tensor> CrossEntropyBackwardBF16ToFP32(
+    const std::shared_ptr<Tensor> &input, const std::shared_ptr<Tensor> &target,
+    const std::shared_ptr<Tensor> &dy) {
+  CHECK(input->Dtype() == DataType::kBFLOAT16 &&
+        dy->Dtype() == DataType::kFLOAT32);
+  CHECK_EQ(dy->NumElements(), 1);
+  const auto dev = input->GetDevice();
+  const auto x = input->Contiguous(), labels = target->Contiguous();
+  const auto classes = x->Dims().back();
+  const int count = labels->NumElements();
+  auto dx = std::make_shared<Tensor>(x->Dims(), DataType::kFLOAT32, dev);
+  auto stream = dynamic_cast<core::cuda::CudaStream *>(
+                    core::GetDeviceGuardImpl(dev.type())->GetStream(dev))
+                    ->cuda_stream();
+  core::cuda::DispatchCudaFunc<DataType::kUINT8, DataType::kINT64>(
+      labels->Dtype(),
+      [=]<typename Label>() {
+        CrossEntropyBackwardKernel<256, Label, nv_bfloat16, float>
+            <<<count, 256, 0, stream>>>(
+                static_cast<const nv_bfloat16 *>(x->DataPtr()),
+                static_cast<float *>(dx->DataPtr()),
+                static_cast<const Label *>(labels->DataPtr()),
+                static_cast<const float *>(dy->DataPtr()), count, classes);
+      },
+      "CUDA CrossEntropyBackwardBF16ToFP32");
+  CUDA_CHECK(cudaGetLastError());
+  return dx;
+}
 }  // namespace infini_train::kernels::cuda
 
 #define REGISTER_CUDA_CROSS_ENTROPY_KERNEL(kernel_name)                 \
@@ -264,5 +295,7 @@ std::shared_ptr<Tensor> CrossEntropyBackward(
 
 REGISTER_CUDA_CROSS_ENTROPY_KERNEL(CrossEntropyForward)
 REGISTER_CUDA_CROSS_ENTROPY_KERNEL(CrossEntropyBackward)
+
+REGISTER_CUDA_CROSS_ENTROPY_KERNEL(CrossEntropyBackwardBF16ToFP32)
 
 #undef REGISTER_CUDA_CROSS_ENTROPY_KERNEL

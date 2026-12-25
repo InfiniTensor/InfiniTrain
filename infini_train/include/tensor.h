@@ -76,8 +76,9 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   Tensor(const std::vector<int64_t> &dims, DataType dtype)
       : Tensor(dims, dtype, Device()) {}
 
+  // These two low-level APIs take a byte offset relative to tensor.DataPtr().
+  // StorageOffset() and Alias() use elements instead.
   Tensor(const Tensor &tensor, size_t offset, const std::vector<int64_t> &dims);
-
   void SetData(const Tensor &tensor, size_t offset, bool preserve_data = false);
 
   Tensor(const float *data, const std::vector<int64_t> &dims, DataType dtype,
@@ -94,9 +95,17 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
 
   const std::vector<int64_t> &Dims() const;
   const std::vector<int64_t> &Strides() const;
+  // Both the offset and total storage capacity are measured in elements.
   size_t StorageOffset() const;
+  size_t StorageSize() const;
   bool SharesStorage(const Tensor &other) const;
-  // Metadata-only primitives used inside autograd Functions.
+
+  // Return immutable row data for readers that can consume it without
+  // allocating a dense gradient. An empty pair requests the dense path.
+  std::pair<std::shared_ptr<const Tensor>, std::shared_ptr<const Tensor>>
+  IndexedRowsForRead() const;
+  // Internal, untracked storage operations. Alias shares storage, DenseCopy
+  // allocates a new buffer. Use View/Reshape/Contiguous to record gradients.
   std::shared_ptr<Tensor> Alias(const std::vector<int64_t> &sizes,
                                 const std::vector<int64_t> &strides,
                                 size_t element_offset = 0) const;
@@ -267,6 +276,7 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
 
  private:
   friend class autograd::Embedding;
+  friend class autograd::AccumulateGrad;
   friend class optimizers::Adam;
   // The dense gradient is materialized on first ordinary pointer access.
   static std::shared_ptr<Tensor> FromIndexedRows(

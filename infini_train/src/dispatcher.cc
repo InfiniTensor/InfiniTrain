@@ -3,37 +3,59 @@
 #include <algorithm>
 
 #include "infini_train/include/tensor.h"
+#include "infini_train/include/tensor_layout.h"
 
 #ifdef PROFILE_MODE
 #include "infini_train/include/profiler.h"
 #endif
 
-#include "infini_train/include/tensor_layout.h"
-
 namespace infini_train {
+namespace {
+enum class LayoutAccess { kDirect, kReadOnly, kReadWrite };
+
+// Positions refer to the registered provider signature. Unlisted tensor
+// arguments are read-only and require a contiguous buffer.
+LayoutAccess ArgumentAccess(std::string_view name, size_t position) {
+  if (name == "LayerNormStridedForward" && position == 0)
+    return LayoutAccess::kDirect;
+  if (name == "AccumulateGrad" && position == 2)  // gradient, rate, target
+    return LayoutAccess::kReadWrite;
+  if (name == "AdamAccumulateGrad" && position >= 1 && position <= 3)
+    return LayoutAccess::kReadWrite;  // parameter, first and second moments
+  if (name == "Fill" && position == 0) return LayoutAccess::kReadWrite;
+  return LayoutAccess::kReadOnly;
+}
+}  // namespace
+
 void KernelFunction::SetName(std::string_view name) { name_ = name; }
 
-void KernelLayoutArguments::Prepare(std::shared_ptr<Tensor> &t, size_t pos) {
-  if (!t || t->IsContiguous() ||
-      (name_ == "LayerNormStridedForward" && pos == 0))
-    return;
-  layout::Report(name_, *t, "materialize: kernel requires contiguous input");
-  auto packed = t->DenseCopy();
-  if ((name_ == "AccumulateGrad" && pos == 2) ||
-      (name_ == "AdamAccumulateGrad" && pos >= 1 && pos <= 3) ||
-      (name_ == "Fill" && pos == 0)) {
-    outputs_.emplace_back(t, packed);
+KernelLayoutArguments::KernelLayoutArguments(std::string_view name)
+    : name_(name) {}
+
+void KernelLayoutArguments::Prepare(std::shared_ptr<Tensor> &tensor,
+                                    size_t position) {
+  if (!tensor || tensor->IsContiguous()) return;
+  const auto access = ArgumentAccess(name_, position);
+  if (access == LayoutAccess::kDirect) return;
+
+  layout::Report(name_, *tensor,
+                 "materialize: kernel requires contiguous input");
+  auto packed = tensor->DenseCopy();
+  if (access == LayoutAccess::kReadWrite) {
+    outputs_.push_back({tensor, packed});
   }
-  t = std::move(packed);
+  tensor = std::move(packed);
 }
-void KernelLayoutArguments::Prepare(std::vector<std::shared_ptr<Tensor>> &ts,
-                                    size_t pos) {
-  for (auto &t : ts) Prepare(t, pos);
+
+void KernelLayoutArguments::Prepare(
+    std::vector<std::shared_ptr<Tensor>> &tensors, size_t position) {
+  for (auto &tensor : tensors) Prepare(tensor, position);
 }
+
 void KernelLayoutArguments::WriteBack() {
-  for (const auto &[dst, packed] : outputs_) {
-    layout::Report(name_, *dst, "write back materialized output");
-    dst->CopyFrom(*packed);
+  for (const auto &[destination, packed] : outputs_) {
+    layout::Report(name_, *destination, "write back materialized output");
+    destination->CopyFrom(*packed);
   }
 }
 
@@ -47,6 +69,13 @@ bool Dispatcher::HasKernel(const KeyT &key) const {
 }
 
 const KernelFunction &Dispatcher::GetKernel(KeyT key) const {
+  const auto &provider = GetDefaultKernel(key);
+  if (layout_variants_.empty()) return provider;
+  auto variant = layout_variants_.find(key);
+  return variant == layout_variants_.end() ? provider : variant->second;
+}
+
+const KernelFunction &Dispatcher::GetDefaultKernel(KeyT key) const {
   CHECK(key_to_kernel_map_.contains(key))
       << "Kernel not found: " << key.second
       << " on device: " << static_cast<int>(key.first);

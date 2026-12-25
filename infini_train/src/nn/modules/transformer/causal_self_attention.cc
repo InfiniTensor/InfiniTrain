@@ -48,6 +48,8 @@ CausalSelfAttention::CausalSelfAttention(const TransformerConfig &config)
         ->set_sequence_parallel(false);
   }
 
+  // Keep the projected K/V heads compact. The rotary layout uses the actual
+  // head counts for both FP32 and BF16 and can fall back to separate views.
   int64_t qkv_dim = (config.n_head + 2 * n_kv_head_) * head_dim_;
   // qkv: ColumnParallel (do not gather output)
   modules_[kCAttnLayerName] = std::make_shared<
@@ -223,8 +225,6 @@ std::vector<std::shared_ptr<infini_train::Tensor>> CausalSelfAttention::Forward(
       return (*modules_[kCProjLayerName])({context});
     }
   }
-  // -> Split into q, k, v
-  // q: (B, T, H_local, D)
   auto prepared =
       !use_context_parallel && !config_.qk_layernorm &&
               config_.position_embedding_type == PositionEmbeddingType::kRoPE

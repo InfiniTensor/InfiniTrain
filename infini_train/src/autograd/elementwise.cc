@@ -537,10 +537,19 @@ std::vector<std::shared_ptr<Tensor>> Add::Backward(
   const auto &grad_output = grad_outputs[0];
 
   auto device = grad_output->GetDevice().type();
+  // A backend may accumulate the bias in a wider type without changing
+  // the stored gradients or the generic broadcast reduction contract.
+  const bool wide_bias =
+      b_dims_.size() == 1 && a_dims_.size() >= 2 &&
+      a_dims_.back() == b_dims_.front() && a_dims_ == grad_output->Dims() &&
+      grad_output->Dtype() == DataType::kFLOAT32 &&
+      grad_output->IsContiguous() && grad_output->NumElements() != 0 &&
+      Dispatcher::Instance().HasKernel({device, "AddBiasBackwardWide"});
   auto [grad_a, grad_b] =
       Dispatcher::Instance()
           .Call<std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>>(
-              {device, "AddBackward"}, grad_output, a_dims_, b_dims_);
+              {device, wide_bias ? "AddBiasBackwardWide" : "AddBackward"},
+              grad_output, a_dims_, b_dims_);
   return {grad_a, grad_b};
 }
 

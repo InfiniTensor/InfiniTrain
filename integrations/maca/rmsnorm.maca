@@ -2,6 +2,7 @@
 #include <cstdint>
 
 #include <cub/block/block_reduce.cuh>
+#include <cub/warp/warp_reduce.cuh>
 
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/device.h"
@@ -59,46 +60,70 @@ __global__ void RmsForward(Layout m, int64_t ws, float eps, const float* x,
 __global__ void RmsBackward(Layout m, Layout gm, int64_t ws, const float* x,
                             const float* w, const float* mean_eps,
                             const float* dy, float* dx, float* dw,
-                            float exponent) {
-  __shared__ Reduce::TempStorage scratch;
-  __shared__ float correction;
+                            float* dscale) {
+  // Match the logical groups of the unfused FP32 broadcast backward.
+  // Each group owns 32 adjacent products. Merge leaders in address order
+  // instead of using unordered atomics. Padding supplies zero for the tail.
+  constexpr int kLanes = 32;
+  constexpr int kGroups = kThreads / kLanes;
+  using GroupSum = cub::WarpReduce<float, kLanes>;
+  __shared__ GroupSum::TempStorage groups[kGroups];
+  __shared__ float partial[kGroups];
+  __shared__ double correction;
   const int64_t rows = m.batch * m.time;
   const int64_t row_tasks = dx ? rows : 0;
-  const int64_t tasks = row_tasks + (dw ? m.width : 0);
+  const int64_t tasks =
+      row_tasks + (dw ? (m.width + kThreads - 1) / kThreads : 0);
   for (int64_t task = blockIdx.x; task < tasks; task += gridDim.x) {
-    float sum = 0.f;
+    double sum = 0.;
     if (task < row_tasks) {
       const auto row = task;
       const float shifted = mean_eps[row];
       const float scale = rsqrtf(shifted);
-      for (int64_t col = threadIdx.x; col < m.width; col += blockDim.x) {
-        const float u = __fmul_rn(dy[gm.Offset(row, col)], w[col * ws]);
-        sum += __fmul_rn(u, x[m.Offset(row, col)]);
+      const int group = threadIdx.x / kLanes;
+      double total = 0.;
+      for (int64_t base = 0; base < m.width; base += blockDim.x) {
+        const int64_t col = base + threadIdx.x;
+        float term = 0.f;
+        if (col < m.width) {
+          const float u = __fmul_rn(dy[gm.Offset(row, col)], w[col * ws]);
+          term = __fmul_rn(u, x[m.Offset(row, col)]);
+        }
+        const float value = GroupSum(groups[group]).Sum(term);
+        if (threadIdx.x % kLanes == 0) partial[group] = value;
+        __syncthreads();
+        if (threadIdx.x == 0) {
+          for (int j = 0; j < kGroups; ++j) total += partial[j];
+        }
+        __syncthreads();
       }
-      float total = Reduce(scratch).Sum(sum);
       if (threadIdx.x == 0) {
-        const float derivative =
-            __fmul_rn(-0.5f, __fmul_rn(1.f / shifted, scale));
-        correction = __fmul_rn(total, derivative) / static_cast<float>(m.width);
+        // d(x / rms) has a direct term and a rank-one correction.
+        // Cancel 2 and -1/2 before rounding. Keep the coefficient wide
+        // until the multiplication by each element of x.
+        correction =
+            -(total * static_cast<double>(scale)) /
+            (static_cast<double>(shifted) * static_cast<double>(m.width));
       }
       __syncthreads();
       for (int64_t col = threadIdx.x; col < m.width; col += blockDim.x) {
         const float u = __fmul_rn(dy[gm.Offset(row, col)], w[col * ws]);
         const float z = x[m.Offset(row, col)];
-        const float dpow =
-            __fmul_rn(exponent, common::maca::Pow(z, exponent - 1.f));
-        dx[row * m.width + col] =
-            __fmul_rn(u, scale) + __fmul_rn(correction, dpow);
+        dx[row * m.width + col] = __fmul_rn(u, scale);
+        dscale[row * m.width + col] = static_cast<float>(correction * z);
       }
     } else {
-      const auto col = task - row_tasks;
-      for (int64_t row = threadIdx.x; row < rows; row += blockDim.x) {
-        const float normalized =
-            __fmul_rn(x[m.Offset(row, col)], rsqrtf(mean_eps[row]));
-        sum += __fmul_rn(normalized, dy[gm.Offset(row, col)]);
+      // Reduce across rows in logical order with adjacent lanes owning
+      // adjacent columns. This also coalesces the weight reads.
+      const auto col = (task - row_tasks) * blockDim.x + threadIdx.x;
+      if (col < m.width) {
+        for (int64_t row = 0; row < rows; ++row) {
+          const float normalized =
+              __fmul_rn(x[m.Offset(row, col)], rsqrtf(mean_eps[row]));
+          sum += __fmul_rn(normalized, dy[gm.Offset(row, col)]);
+        }
+        dw[col] = static_cast<float>(sum);
       }
-      float total = Reduce(scratch).Sum(sum);
-      if (threadIdx.x == 0) dw[col] = total;
     }
     __syncthreads();
   }
@@ -113,24 +138,26 @@ void RMSNormViewForward(Device device, const int64_t* dims, const int64_t* xs,
       static_cast<float*>(y), static_cast<float*>(mean_eps), 2.f);
   MACA_CHECK(mcGetLastError());
 }
-void RMSNormViewBackward(Device device, const int64_t* dims, const int64_t* xs,
-                         const int64_t* gs, int64_t ws, const void* x,
-                         const void* w, const void* mean_eps, const void* dy,
-                         void* dx, void* dw) {
+void RMSNormViewSplitBackward(Device device, const int64_t* dims,
+                              const int64_t* xs, const int64_t* gs, int64_t ws,
+                              const void* x, const void* w,
+                              const void* mean_eps, const void* dy, void* dx,
+                              void* dw, void* dscale) {
   auto m = MakeLayout(dims, xs);
-  const auto tasks = (dx ? m.batch * m.time : 0) + (dw ? m.width : 0);
+  const auto tasks = (dx ? m.batch * m.time : 0) +
+                     (dw ? (m.width + kThreads - 1) / kThreads : 0);
   if (!tasks) return;
   const auto grid = static_cast<int>(std::min<int64_t>(tasks, 65535));
   RmsBackward<<<grid, kThreads, 0, NormStream(device)>>>(
       m, MakeLayout(dims, gs), ws, static_cast<const float*>(x),
       static_cast<const float*>(w), static_cast<const float*>(mean_eps),
       static_cast<const float*>(dy), static_cast<float*>(dx),
-      static_cast<float*>(dw), 2.f);
+      static_cast<float*>(dw), static_cast<float*>(dscale));
   MACA_CHECK(mcGetLastError());
 }
 }  // namespace
 REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, RMSNormViewForward,
                 RMSNormViewForward)
-REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, RMSNormViewBackward,
-                RMSNormViewBackward)
+REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, RMSNormViewSplitBackward,
+                RMSNormViewSplitBackward)
 }  // namespace infini_train::nn

@@ -342,13 +342,19 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
   if (grad_outputs_.empty()) {
     grad_outputs_.resize(1, nullptr);
   }
-  if (!grad_outputs_.at(grad_output_idx)) {
-    grad_outputs_[grad_output_idx] = std::move(grad_output);
+  auto &accumulated = grad_outputs_.at(grad_output_idx);
+  if (!accumulated) {
+    accumulated = std::move(grad_output);
     ++grad_outputs_reached_;
   } else {
+    // A view can forward its seed unchanged. Only detach the storage when
+    // a second contribution actually needs to write to it.
+    if (!AccumulateGrad::CanReuseBuffer(accumulated)) {
+      accumulated = accumulated->DenseCopy();
+    }
     auto kernel =
         Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
-    kernel.Call<void>(grad_output, 1.0f, grad_outputs_.at(grad_output_idx));
+    kernel.Call<void>(grad_output, 1.0f, accumulated);
     // The merged buffer now owns the result. Drop this contribution before
     // recursing through upstream nodes on the same stream.
     grad_output.reset();

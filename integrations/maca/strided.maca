@@ -122,11 +122,43 @@ void HeadBatchGemm(Device device, kernels::GemmParams p, int64_t heads,
       MCBLAS_GEMM_DEFAULT));
 }
 
+// Ordinary slices and transposes have disjoint destination elements. For
+// arbitrary internal aliases, prove that strides span disjoint intervals.
+// Otherwise preserve the generic iterator's last-write order on one lane.
+bool DisjointDestination(const IndexMap &map) {
+  int axes[kDeviceLayoutRank];
+  int n = 0;
+  for (int d = 0; d < map.rank; ++d) {
+    if (map.size[d] <= 1) continue;
+    int i = n++;
+    while (i && map.right[axes[i - 1]] > map.right[d]) {
+      axes[i] = axes[i - 1];
+      --i;
+    }
+    axes[i] = d;
+  }
+  uint64_t last = 0;
+  for (int i = 0; i < n; ++i) {
+    const int d = axes[i];
+    if (map.right[d] <= 0 || static_cast<uint64_t>(map.right[d]) <= last)
+      return false;
+    const uint64_t stride = map.right[d];
+    if (static_cast<uint64_t>(map.size[d] - 1) > (UINT64_MAX - last) / stride)
+      return false;
+    last += (map.size[d] - 1) * stride;
+  }
+  return true;
+}
+
 void CopyStrided(Device device, IndexMap map, size_t width, const void *src,
                  void *dst) {
+  if (map.count == 0) return;
   const auto stream = StreamFor(device);
+  const bool parallel = DisjointDestination(map);
+  const int blocks = parallel ? Blocks(map.count) : 1;
+  const int threads = parallel ? 256 : 1;
   auto launch = [&]<class T>() {
-    LayoutCopyKernel<<<Blocks(map.count), 256, 0, stream>>>(
+    LayoutCopyKernel<<<blocks, threads, 0, stream>>>(
         map, static_cast<const T *>(src), static_cast<T *>(dst));
   };
   switch (width) {

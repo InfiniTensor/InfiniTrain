@@ -384,7 +384,10 @@ Checkpoint::SavedTensorLocations Checkpoint::SaveStateDict(
       ofs.write(reinterpret_cast<const char *>(&dim), sizeof(dim));
     }
 
-    Tensor cpu_tensor = tensor->To(Device());
+    // Only the value is part of this record. Tensor::To also transfers
+    // attached gradients, which can force unrelated indexed rows to
+    // materialize on the accelerator during checkpointing.
+    Tensor cpu_tensor = tensor->Detach()->To(Device());
     uint64_t bytes = static_cast<uint64_t>(cpu_tensor.SizeInBytes());
     ofs.write(reinterpret_cast<const char *>(&bytes), sizeof(bytes));
     const auto data_offset = ofs.tellp();

@@ -16,6 +16,11 @@ AccumulateGrad::AccumulateGrad(std::shared_ptr<Tensor> tensor,
                                float learning_rate)
     : tensor_(tensor), learning_rate_(learning_rate) {}
 
+bool AccumulateGrad::CanReuseBuffer(const std::shared_ptr<Tensor> &gradient) {
+  return gradient.use_count() == 1 && gradient->buffer_.use_count() == 1 &&
+         gradient->IsContiguous();
+}
+
 std::vector<std::shared_ptr<Tensor>> AccumulateGrad::Forward(
     const std::vector<std::shared_ptr<Tensor>> &) {
   LOG(FATAL) << "AccumulateGrad::Forward shall not be called directly!";
@@ -25,37 +30,37 @@ std::vector<std::shared_ptr<Tensor>> AccumulateGrad::Forward(
 std::vector<std::shared_ptr<Tensor>> AccumulateGrad::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
   CHECK_EQ(grad_outputs.size(), 1);
-  auto grad_output = grad_outputs[0];
+  const auto &incoming = grad_outputs[0];
 
   auto device = tensor_->GetDevice();
   core::DeviceGuard guard(device);
 
-  if (grad_output) {
+  if (incoming) {
     const bool overwrite = tensor_->ConsumeGradOverwriteFlag();
     auto pre_hook = tensor_->pre_accumulate_grad_hook();
     if (pre_hook) {
-      if (pre_hook->TryBypassAccumulate(tensor_, grad_output, overwrite,
+      if (pre_hook->TryBypassAccumulate(tensor_, incoming, overwrite,
                                         learning_rate_)) {
         tensor_->ResetAccumulator();
         return {};
       }
-      (*pre_hook)(grad_output);
+      (*pre_hook)(incoming);
     }
 
     // Mixed-precision kernels can propagate FP32 gradients all the way to
     // a lower-precision leaf. Its persistent gradient has the leaf dtype.
-    if (grad_output->Dtype() == DataType::kFLOAT32 &&
+    std::shared_ptr<Tensor> converted;
+    if (incoming->Dtype() == DataType::kFLOAT32 &&
         (tensor_->Dtype() == DataType::kBFLOAT16 ||
          tensor_->Dtype() == DataType::kFLOAT16)) {
-      grad_output = std::make_shared<Tensor>(grad_output->To(tensor_->Dtype()));
+      converted = std::make_shared<Tensor>(incoming->To(tensor_->Dtype()));
     }
+    const auto &grad_output = converted ? converted : incoming;
     auto grad = tensor_->grad();
     if (grad) {
       if (overwrite) {
-        // If the tensor is marked to overrite its current grad on next grad
-        // update See notes in
-        // `infini_train::nn::parallel::Reducer::PrepareForBackward()`
-        // NOTE(zbl): must copy, cannot change grad buffer address
+        // Reducer::PrepareForBackward keeps an address into a shared bucket.
+        // Overwrite its contents without replacing the allocation.
         grad->CopyFrom(grad_output);
       } else {
         auto kernel =
@@ -63,10 +68,11 @@ std::vector<std::shared_ptr<Tensor>> AccumulateGrad::Backward(
         kernel.Call<void>(grad_output, learning_rate_, grad);
       }
     } else {
-      // FIXME(zbl): check whether need to do copying instead of slicing
-      auto new_grad =
-          std::make_shared<Tensor>(*grad_output.get(), 0, grad_output->Dims());
-      tensor_->set_grad(new_grad);
+      // ZeroGrad(false) and later backward calls mutate the leaf gradient.
+      // An exclusive dense contribution can keep its allocation, including
+      // lazily materialized indexed rows.
+      tensor_->set_grad(CanReuseBuffer(grad_output) ? grad_output->Detach()
+                                                    : grad_output->DenseCopy());
     }
     auto post_hook = tensor_->post_accumulate_grad_hook();
     if (post_hook != nullptr) {

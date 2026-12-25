@@ -1,0 +1,127 @@
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <limits>
+#include <memory>
+#include <numeric>
+#include <vector>
+
+#include <cub/block/block_reduce.cuh>
+
+#include "infini_train/include/core/runtime/device_guard.h"
+#include "infini_train/include/dispatcher.h"
+#include "infini_train/include/tensor.h"
+
+#include "common/common_maca.h"
+#include "common/cub_compat.cuh"
+#include "common/kernel_helper.cuh"
+#include "runtime/maca_dispatch.h"
+#include "runtime/maca_runtime_common.h"
+#include <mcr/mc_runtime.h>
+
+namespace infini_train::kernels::ordered {
+namespace {
+constexpr float kNegativeInfinity = -std::numeric_limits<float>::infinity();
+}
+template <size_t BLOCK_SIZE, typename TargetType, typename InputType,
+          typename GradType = InputType>
+__global__ void MixedLossGradientKernel(
+    const InputType *__restrict__ input_ptr,
+    GradType *__restrict__ input_grad_ptr,
+    const TargetType *__restrict__ target_ptr,
+    const GradType *__restrict__ output_grad_ptr, int bs, int num_classes) {
+  __shared__ struct {
+    float max_logit;
+    float sum_exp;
+    int target_class;
+    typename cub::BlockReduce<float, BLOCK_SIZE>::TempStorage reduce;
+  } shared;
+
+  const int tid = threadIdx.x;
+  const int idx = blockIdx.x;
+
+  if (idx >= bs) {
+    return;
+  }
+
+  const size_t idx_base = idx * num_classes;
+
+  if (tid == 0) {
+    shared.target_class = static_cast<int>(target_ptr[idx]);
+  }
+  __syncthreads();
+
+  // calculate the max
+  float thread_max = kNegativeInfinity;
+  for (int i = tid; i < num_classes; i += BLOCK_SIZE) {
+    thread_max =
+        fmaxf(thread_max, common::maca::Cast<float>(input_ptr[idx_base + i]));
+  }
+  const float block_max = cub::BlockReduce<float, BLOCK_SIZE>(shared.reduce)
+                              .Reduce(thread_max, maca::CubMaxOp());
+  if (tid == 0) {
+    shared.max_logit = block_max;
+  }
+  __syncthreads();
+
+  // calculate the sum
+  float thread_sum = 0.0f;
+  for (int i = tid; i < num_classes; i += BLOCK_SIZE) {
+    thread_sum += expf(common::maca::Cast<float>(input_ptr[idx_base + i]) -
+                       shared.max_logit);
+  }
+
+  const float block_sum =
+      cub::BlockReduce<float, BLOCK_SIZE>(shared.reduce).Sum(thread_sum);
+  if (tid == 0) {
+    shared.sum_exp = block_sum;
+  }
+  __syncthreads();
+
+  // calculate the gradient
+  const float inv_bs = 1.0f / bs;
+  const float scale = 1.0f / shared.sum_exp;
+  const int target = shared.target_class;
+
+  for (int i = tid; i < num_classes; i += BLOCK_SIZE) {
+    const int global_idx = idx_base + i;
+    const float exp_val = expf(
+        common::maca::Cast<float>(input_ptr[global_idx]) - shared.max_logit);
+    input_grad_ptr[global_idx] = common::maca::Cast<GradType>(
+        (exp_val * scale - (i == target)) * inv_bs *
+        common::maca::Cast<float>(output_grad_ptr[0]));
+  }
+}
+std::shared_ptr<Tensor> CrossEntropyBackwardBF16ToFP32(
+    const std::shared_ptr<Tensor> &input, const std::shared_ptr<Tensor> &target,
+    const std::shared_ptr<Tensor> &grad_output) {
+  CHECK(input->Dtype() == DataType::kBFLOAT16 &&
+        grad_output->Dtype() == DataType::kFLOAT32);
+  CHECK(grad_output->Dims().empty());
+  const auto device = input->GetDevice();
+  const auto stream =
+      dynamic_cast<core::maca::MacaStream *>(
+          core::GetDeviceGuardImpl(device.type())->GetStream(device))
+          ->maca_stream();
+  auto dx = std::make_shared<Tensor>(input->Dims(), DataType::kFLOAT32, device);
+  const int cols = input->Dims().back();
+  const int rows = input->NumElements() / cols;
+  core::maca::DispatchMacaFunc<
+      DataTypeList<DataType::kUINT8, DataType::kINT64>>(
+      {target->Dtype()},
+      [=]<typename Ttarget>() {
+        MixedLossGradientKernel<256, Ttarget, __maca_bfloat16, float>
+            <<<rows, 256, 0, stream>>>(
+                static_cast<const __maca_bfloat16 *>(input->DataPtr()),
+                static_cast<float *>(dx->DataPtr()),
+                static_cast<const Ttarget *>(target->DataPtr()),
+                static_cast<const float *>(grad_output->DataPtr()), rows, cols);
+        MACA_CHECK(mcGetLastError());
+      },
+      "MACA CrossEntropyBackwardBF16ToFP32");
+  return dx;
+}
+REGISTER_KERNEL(Device::DeviceType::kPrivateUse1,
+                CrossEntropyBackwardBF16ToFP32, CrossEntropyBackwardBF16ToFP32)
+}  // namespace infini_train::kernels::ordered
