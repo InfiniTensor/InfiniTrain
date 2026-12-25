@@ -34,10 +34,9 @@ __device__ __forceinline__ int adap_end(int i, int in_size, int out_size) {
 // ---------------------------------------------------------------------------
 // Forward
 // ---------------------------------------------------------------------------
-__global__ void AdaptiveAvgPool2dForwardKernel(
-    const float *input, float *output,
-    int N, int C, int H, int W,
-    int out_size) {
+__global__ void AdaptiveAvgPool2dForwardKernel(const float *input,
+                                               float *output, int N, int C,
+                                               int H, int W, int out_size) {
   int idx = blockIdx.x * blockDim.x + threadIdx.x;
   int total = N * C * out_size * out_size;
   if (idx >= total) return;
@@ -65,15 +64,14 @@ __global__ void AdaptiveAvgPool2dForwardKernel(
 }
 
 std::shared_ptr<Tensor> AdaptiveAvgPool2dForward(
-    const std::shared_ptr<Tensor> &input,
-    int64_t output_size) {
+    const std::shared_ptr<Tensor> &input, int64_t output_size) {
   const auto &dims = input->Dims();
   int N = dims[0], C = dims[1], H = dims[2], W = dims[3];
   int os = output_size;
   auto device = input->GetDevice();
 
-  auto output = std::make_shared<Tensor>(
-      std::vector<int64_t>{N, C, os, os}, DataType::kFLOAT32, device);
+  auto output = std::make_shared<Tensor>(std::vector<int64_t>{N, C, os, os},
+                                         DataType::kFLOAT32, device);
 
   int total = N * C * os * os;
   int threads = 256;
@@ -82,20 +80,19 @@ std::shared_ptr<Tensor> AdaptiveAvgPool2dForward(
 
   AdaptiveAvgPool2dForwardKernel<<<blocks, threads, 0, stream>>>(
       static_cast<const float *>(input->DataPtr()),
-      static_cast<float *>(output->DataPtr()),
-      N, C, H, W, os);
+      static_cast<float *>(output->DataPtr()), N, C, H, W, os);
   CUDA_CHECK(cudaGetLastError());
   return output;
 }
 
 // ---------------------------------------------------------------------------
 // Backward: each input element accumulates from output windows that include it
-// grad_input[h,w] += grad_output[oh,ow] / (kh * kw) for each window containing (h,w)
+// grad_input[h,w] += grad_output[oh,ow] / (kh * kw) for each window containing
+// (h,w)
 // ---------------------------------------------------------------------------
-__global__ void AdaptiveAvgPool2dBackwardKernel(
-    const float *grad_output, float *grad_input,
-    int N, int C, int H, int W,
-    int out_size) {
+__global__ void AdaptiveAvgPool2dBackwardKernel(const float *grad_output,
+                                                float *grad_input, int N, int C,
+                                                int H, int W, int out_size) {
   int idx = blockIdx.x * blockDim.x + threadIdx.x;
   int total = N * C * H * W;
   if (idx >= total) return;
@@ -125,13 +122,14 @@ __global__ void AdaptiveAvgPool2dBackwardKernel(
 
 std::shared_ptr<Tensor> AdaptiveAvgPool2dBackward(
     const std::shared_ptr<Tensor> &grad_output,
-    const std::vector<int64_t> &input_dims,
-    int64_t output_size) {
-  int N = input_dims[0], C = input_dims[1], H = input_dims[2], W = input_dims[3];
+    const std::vector<int64_t> &input_dims, int64_t output_size) {
+  int N = input_dims[0], C = input_dims[1], H = input_dims[2],
+      W = input_dims[3];
   int os = output_size;
   auto device = grad_output->GetDevice();
 
-  auto grad_input = std::make_shared<Tensor>(input_dims, DataType::kFLOAT32, device);
+  auto grad_input =
+      std::make_shared<Tensor>(input_dims, DataType::kFLOAT32, device);
 
   int total = N * C * H * W;
   int threads = 256;
@@ -140,15 +138,14 @@ std::shared_ptr<Tensor> AdaptiveAvgPool2dBackward(
 
   AdaptiveAvgPool2dBackwardKernel<<<blocks, threads, 0, stream>>>(
       static_cast<const float *>(grad_output->DataPtr()),
-      static_cast<float *>(grad_input->DataPtr()),
-      N, C, H, W, os);
+      static_cast<float *>(grad_input->DataPtr()), N, C, H, W, os);
   CUDA_CHECK(cudaGetLastError());
   return grad_input;
 }
 
 }  // namespace infini_train::kernels::cuda
 
-#define REGISTER_CUDA_ADAPAVGPOOL_KERNEL(kernel_name)                  \
+#define REGISTER_CUDA_ADAPAVGPOOL_KERNEL(kernel_name)                   \
   REGISTER_KERNEL(infini_train::Device::DeviceType::kCUDA, kernel_name, \
                   infini_train::kernels::cuda::kernel_name)
 

@@ -1,10 +1,8 @@
 #pragma once
 
-#include <cstdint>
 #include <memory>
 #include <vector>
 
-#include "infini_train/include/device.h"
 #include "infini_train/include/nn/modules/module.h"
 
 namespace infini_train {

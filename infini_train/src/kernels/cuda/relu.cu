@@ -17,16 +17,15 @@ namespace infini_train::kernels::cuda {
 // ReLU
 // ---------------------------------------------------------------------------
 __global__ void ReluForwardKernel(const float *input, float *output,
-                                   int64_t n) {
+                                  int64_t n) {
   int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (idx < n) {
     output[idx] = input[idx] > 0.0f ? input[idx] : 0.0f;
   }
 }
 
-__global__ void ReluBackwardKernel(const float *grad_output,
-                                    const float *input, float *grad_input,
-                                    int64_t n) {
+__global__ void ReluBackwardKernel(const float *grad_output, const float *input,
+                                   float *grad_input, int64_t n) {
   int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (idx < n) {
     grad_input[idx] = input[idx] > 0.0f ? grad_output[idx] : 0.0f;
@@ -34,8 +33,8 @@ __global__ void ReluBackwardKernel(const float *grad_output,
 }
 
 std::shared_ptr<Tensor> ReluForward(const std::shared_ptr<Tensor> &input) {
-  auto output =
-      std::make_shared<Tensor>(input->Dims(), DataType::kFLOAT32, input->GetDevice());
+  auto output = std::make_shared<Tensor>(input->Dims(), DataType::kFLOAT32,
+                                         input->GetDevice());
   int64_t n = input->NumElements();
   int threads = 256;
   int blocks = (n + threads - 1) / threads;
@@ -51,11 +50,10 @@ std::shared_ptr<Tensor> ReluForward(const std::shared_ptr<Tensor> &input) {
   return output;
 }
 
-std::shared_ptr<Tensor> ReluBackward(
-    const std::shared_ptr<Tensor> &grad_output,
-    const std::shared_ptr<Tensor> &input) {
-  auto grad_input =
-      std::make_shared<Tensor>(input->Dims(), DataType::kFLOAT32, input->GetDevice());
+std::shared_ptr<Tensor> ReluBackward(const std::shared_ptr<Tensor> &grad_output,
+                                     const std::shared_ptr<Tensor> &input) {
+  auto grad_input = std::make_shared<Tensor>(input->Dims(), DataType::kFLOAT32,
+                                             input->GetDevice());
   int64_t n = input->NumElements();
   int threads = 256;
   int blocks = (n + threads - 1) / threads;
@@ -76,7 +74,7 @@ std::shared_ptr<Tensor> ReluBackward(
 // ReLU6
 // ---------------------------------------------------------------------------
 __global__ void Relu6ForwardKernel(const float *input, float *output,
-                                    int64_t n) {
+                                   int64_t n) {
   int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (idx < n) {
     float v = input[idx];
@@ -87,8 +85,8 @@ __global__ void Relu6ForwardKernel(const float *input, float *output,
 }
 
 __global__ void Relu6BackwardKernel(const float *grad_output,
-                                     const float *input, float *grad_input,
-                                     int64_t n) {
+                                    const float *input, float *grad_input,
+                                    int64_t n) {
   int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (idx < n) {
     float x = input[idx];
@@ -98,8 +96,8 @@ __global__ void Relu6BackwardKernel(const float *grad_output,
 }
 
 std::shared_ptr<Tensor> Relu6Forward(const std::shared_ptr<Tensor> &input) {
-  auto output =
-      std::make_shared<Tensor>(input->Dims(), DataType::kFLOAT32, input->GetDevice());
+  auto output = std::make_shared<Tensor>(input->Dims(), DataType::kFLOAT32,
+                                         input->GetDevice());
   int64_t n = input->NumElements();
   int threads = 256;
   int blocks = (n + threads - 1) / threads;
@@ -118,8 +116,8 @@ std::shared_ptr<Tensor> Relu6Forward(const std::shared_ptr<Tensor> &input) {
 std::shared_ptr<Tensor> Relu6Backward(
     const std::shared_ptr<Tensor> &grad_output,
     const std::shared_ptr<Tensor> &input) {
-  auto grad_input =
-      std::make_shared<Tensor>(input->Dims(), DataType::kFLOAT32, input->GetDevice());
+  auto grad_input = std::make_shared<Tensor>(input->Dims(), DataType::kFLOAT32,
+                                             input->GetDevice());
   int64_t n = input->NumElements();
   int threads = 256;
   int blocks = (n + threads - 1) / threads;

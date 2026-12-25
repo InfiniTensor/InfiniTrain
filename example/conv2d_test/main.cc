@@ -9,14 +9,17 @@
 // Cases are hardcoded here to match pytorch_ref/dump_conv_ref.py CASES.
 #include <stdint.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include "gflags/gflags.h"
+#include "glog/flags.h"
 #include "glog/logging.h"
 
 #include "infini_train/include/autograd/conv2d.h"
@@ -38,12 +41,12 @@ struct CaseConfig {
 
 // Must match pytorch_ref/dump_conv_ref.py CASES exactly.
 const std::vector<CaseConfig> kCases = {
-    {"std_3x3_s1_p1",  3, 4, 3, 1, 1, 1, 1, 2, 8, 8},
-    {"std_3x3_s2_p1",  3, 4, 3, 2, 1, 1, 1, 2, 9, 9},
-    {"pointwise_1x1",  8, 16, 1, 1, 0, 1, 1, 2, 8, 8},
-    {"depthwise_3x3",  4, 4, 3, 1, 1, 4, 1, 2, 8, 8},
-    {"nobias_3x3",     3, 5, 3, 1, 1, 1, 0, 3, 7, 7},
-    {"groups2_3x3",    4, 8, 3, 1, 1, 2, 1, 2, 8, 8},
+    {"std_3x3_s1_p1", 3, 4, 3, 1, 1, 1, 1, 2, 8, 8},
+    {"std_3x3_s2_p1", 3, 4, 3, 2, 1, 1, 1, 2, 9, 9},
+    {"pointwise_1x1", 8, 16, 1, 1, 0, 1, 1, 2, 8, 8},
+    {"depthwise_3x3", 4, 4, 3, 1, 1, 4, 1, 2, 8, 8},
+    {"nobias_3x3", 3, 5, 3, 1, 1, 1, 0, 3, 7, 7},
+    {"groups2_3x3", 4, 8, 3, 1, 1, 2, 1, 2, 8, 8},
 };
 
 struct Summary {
@@ -53,17 +56,25 @@ struct Summary {
 
   void BeginCase() { case_start_failures = failed_checks; }
   void EndCase() {
-    if (failed_checks == case_start_failures) { ++passed_cases; }
-    else { ++failed_cases; }
+    if (failed_checks == case_start_failures) {
+      ++passed_cases;
+    } else {
+      ++failed_cases;
+    }
   }
   void Record(bool ok) {
-    if (ok) { ++passed_checks; }
-    else { ++failed_checks; }
+    if (ok) {
+      ++passed_checks;
+    } else {
+      ++failed_checks;
+    }
   }
   void Print(int cases_run) const {
     std::printf("\n=== %d cases run ===\n", cases_run);
-    std::printf("=== SUMMARY: %d passed, %d failed (checks: %d passed, %d failed) ===\n",
-                passed_cases, failed_cases, passed_checks, failed_checks);
+    std::printf(
+        "=== SUMMARY: %d passed, %d failed (checks: %d passed, %d failed) "
+        "===\n",
+        passed_cases, failed_cases, passed_checks, failed_checks);
   }
   int ExitCode() const { return failed_checks == 0 ? 0 : 1; }
 };
@@ -87,7 +98,8 @@ bool CudaUnavailable() {
   // Entering a CUDA DeviceGuard goes through cudaSetDevice (runtime API) and
   // performs that initialization implicitly.
   core::DeviceGuard guard(Device(Device::DeviceType::kCUDA, 0));
-  return core::GetDeviceGuardImpl(Device::DeviceType::kCUDA)->DeviceCount() <= 0;
+  return core::GetDeviceGuardImpl(Device::DeviceType::kCUDA)->DeviceCount() <=
+         0;
 }
 
 std::vector<float> LoadBin(const std::string &path) {
@@ -104,12 +116,14 @@ std::vector<float> LoadBin(const std::string &path) {
 std::shared_ptr<Tensor> MakeTensor(const std::vector<int64_t> &dims,
                                    const std::vector<float> &data,
                                    bool requires_grad, Device device) {
-  auto t = std::make_shared<Tensor>(data.data(), dims, DataType::kFLOAT32,
-                                    device);
+  auto t =
+      std::make_shared<Tensor>(data.data(), dims, DataType::kFLOAT32, device);
   // H2D is async; the host-side `data` may be a temporary, so wait for the
   // copy before it can go out of scope (CPU impl is a no-op).
   core::GetDeviceGuardImpl(device.type())->SynchronizeDevice(device);
-  if (requires_grad) { t = t->RequiresGrad(); }
+  if (requires_grad) {
+    t = t->RequiresGrad();
+  }
   return t;
 }
 
@@ -129,7 +143,9 @@ bool Compare(const std::string &tag, const float *a, const float *b, size_t n,
   for (size_t i = 0; i < n; ++i) {
     double d = static_cast<double>(a[i]) - static_cast<double>(b[i]);
     double ad = std::fabs(d);
-    if (ad > max_abs) { max_abs = ad; }
+    if (ad > max_abs) {
+      max_abs = ad;
+    }
     sum_sq += d * d;
     ref_sq += static_cast<double>(b[i]) * static_cast<double>(b[i]);
   }
@@ -147,8 +163,7 @@ int main(int argc, char **argv) {
   gflags::ParseCommandLineFlags(&argc, &argv, true);
   FLAGS_logtostderr = true;
   google::InitGoogleLogging(argv[0]);
-  CHECK_GE(argc, 2) << "usage: " << argv[0]
-                    << " <ref_dir> [--device cpu|cuda]";
+  CHECK_GE(argc, 2) << "usage: " << argv[0] << " <ref_dir> [--device cpu|cuda]";
   std::string ref_dir = argv[1];
   Device device = ParseDevice(FLAGS_device);
   std::printf("DEVICE=%s\n", device.IsCUDA() ? "cuda" : "cpu");
@@ -162,18 +177,19 @@ int main(int argc, char **argv) {
   int total = 0;
   for (const auto &c : kCases) {
     summary.BeginCase();
-    std::printf("\n=== case: %s (in=%lld out=%lld k=%lld s=%lld p=%lld g=%lld bias=%lld) ===\n",
-                c.name, (long long)c.in_ch, (long long)c.out_ch, (long long)c.k,
-                (long long)c.s, (long long)c.p, (long long)c.groups,
-                (long long)c.bias);
+    std::printf(
+        "\n=== case: %s (in=%lld out=%lld k=%lld s=%lld p=%lld g=%lld "
+        "bias=%lld) ===\n",
+        c.name, (long long)c.in_ch, (long long)c.out_ch, (long long)c.k,
+        (long long)c.s, (long long)c.p, (long long)c.groups, (long long)c.bias);
     std::string d = ref_dir + "/" + c.name;
 
     int64_t Hout = (c.H + 2 * c.p - c.k) / c.s + 1;
     int64_t Wout = (c.W + 2 * c.p - c.k) / c.s + 1;
     int64_t in_per_g = c.in_ch / c.groups;
 
-    auto input = MakeTensor({c.N, c.in_ch, c.H, c.W},
-                            LoadBin(d + "/input.bin"), true, device);
+    auto input = MakeTensor({c.N, c.in_ch, c.H, c.W}, LoadBin(d + "/input.bin"),
+                            true, device);
     auto weight = MakeTensor({c.out_ch, in_per_g, c.k, c.k},
                              LoadBin(d + "/weight.bin"), true, device);
     std::shared_ptr<Tensor> bias = nullptr;
@@ -183,9 +199,11 @@ int main(int argc, char **argv) {
 
     // forward via autograd Function (sets stride/padding/groups)
     std::vector<std::shared_ptr<Tensor>> inputs = {input, weight};
-    if (bias) { inputs.push_back(bias); }
-    auto out_tensors = std::make_shared<autograd::Conv2d>(c.s, c.p, c.groups)
-                           ->Apply(inputs);
+    if (bias) {
+      inputs.push_back(bias);
+    }
+    auto out_tensors =
+        std::make_shared<autograd::Conv2d>(c.s, c.p, c.groups)->Apply(inputs);
     auto output = out_tensors[0];
 
     // compare forward output
@@ -197,8 +215,8 @@ int main(int argc, char **argv) {
 
     // backward: loss = output.sum() => grad_output = ones
     std::vector<float> ones(out_n, 1.0f);
-    auto grad_out = MakeTensor({c.N, c.out_ch, Hout, Wout}, ones, false,
-                               device);
+    auto grad_out =
+        MakeTensor({c.N, c.out_ch, Hout, Wout}, ones, false, device);
     output->Backward(grad_out);
 
     // compare grads
@@ -207,19 +225,17 @@ int main(int argc, char **argv) {
     auto gi = input->grad();
     auto gw = weight->grad();
     if (gi) {
-      summary.Record(Compare("grad_input",
-                             static_cast<float *>(ToHost(gi)->DataPtr()),
-                             LoadBin(d + "/grad_input.bin").data(), in_n,
-                             1e-4f, 1e-4f));
+      summary.Record(
+          Compare("grad_input", static_cast<float *>(ToHost(gi)->DataPtr()),
+                  LoadBin(d + "/grad_input.bin").data(), in_n, 1e-4f, 1e-4f));
     } else {
       std::printf("  grad_input: MISSING\n");
       summary.Record(false);
     }
     if (gw) {
-      summary.Record(Compare("grad_weight",
-                             static_cast<float *>(ToHost(gw)->DataPtr()),
-                             LoadBin(d + "/grad_weight.bin").data(), w_n,
-                             1e-4f, 1e-4f));
+      summary.Record(
+          Compare("grad_weight", static_cast<float *>(ToHost(gw)->DataPtr()),
+                  LoadBin(d + "/grad_weight.bin").data(), w_n, 1e-4f, 1e-4f));
     } else {
       std::printf("  grad_weight: MISSING\n");
       summary.Record(false);
@@ -227,10 +243,9 @@ int main(int argc, char **argv) {
     if (c.bias) {
       auto gb = bias->grad();
       if (gb) {
-        summary.Record(Compare("grad_bias",
-                               static_cast<float *>(ToHost(gb)->DataPtr()),
-                               LoadBin(d + "/grad_bias.bin").data(),
-                               c.out_ch, 1e-4f, 1e-4f));
+        summary.Record(Compare(
+            "grad_bias", static_cast<float *>(ToHost(gb)->DataPtr()),
+            LoadBin(d + "/grad_bias.bin").data(), c.out_ch, 1e-4f, 1e-4f));
       } else {
         std::printf("  grad_bias: MISSING\n");
         summary.Record(false);

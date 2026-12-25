@@ -88,10 +88,10 @@ SGD::SGD(const std::vector<std::shared_ptr<Tensor>> &params,
       nesterov_(nesterov) {
   // Always create momentum buffers (needed for GPU SGDStep kernel)
   for (const auto &param : params_) {
-      momentum_buf_.emplace_back(std::make_shared<Tensor>(
-          param->Dims(), param->Dtype(), param->GetDevice()));
-      momentum_buf_.back()->Fill(0.0f);
-    }
+    momentum_buf_.emplace_back(std::make_shared<Tensor>(
+        param->Dims(), param->Dtype(), param->GetDevice()));
+    momentum_buf_.back()->Fill(0.0f);
+  }
 }
 
 SGD::SGD(const NamedParameterList &named_params, float learning_rate,
@@ -102,10 +102,10 @@ SGD::SGD(const NamedParameterList &named_params, float learning_rate,
       dampening_(dampening),
       nesterov_(nesterov) {
   for (const auto &param : params_) {
-      momentum_buf_.emplace_back(std::make_shared<Tensor>(
-          param->Dims(), param->Dtype(), param->GetDevice()));
-      momentum_buf_.back()->Fill(0.0f);
-    }
+    momentum_buf_.emplace_back(std::make_shared<Tensor>(
+        param->Dims(), param->Dtype(), param->GetDevice()));
+    momentum_buf_.back()->Fill(0.0f);
+  }
 }
 
 void SGD::Step() {
@@ -114,7 +114,7 @@ void SGD::Step() {
     if (!param->grad()) {
       LOG(INFO) << "Skipping param with null grad: "
                 << (parameter_names_.empty() ? std::to_string(i)
-                                              : parameter_names_[i]);
+                                             : parameter_names_[i]);
       continue;
     }
     auto device = param->GetDevice();
@@ -137,15 +137,16 @@ void SGD::Step() {
       if (param->Dtype() != DataType::kFLOAT32) {
         LOG(FATAL) << "SGD with momentum/weight_decay only supports float32";
       }
-      auto kernel = Dispatcher::Instance().GetKernel({device.type(), "SGDStep"});
+      auto kernel =
+          Dispatcher::Instance().GetKernel({device.type(), "SGDStep"});
       kernel.Call<void>(param, grad, momentum_buf_[i], learning_rate_,
                         momentum_, weight_decay_, dampening_,
                         nesterov_ ? 1.0f : 0.0f);
       continue;
     }
 
-    if (param->Dtype() != DataType::kFLOAT32) LOG(FATAL)
-        << "SGD with momentum/weight_decay only supports float32";
+    if (param->Dtype() != DataType::kFLOAT32)
+      LOG(FATAL) << "SGD with momentum/weight_decay only supports float32";
 
     size_t n = param->NumElements();
     const float *gdata = static_cast<const float *>(grad->DataPtr());

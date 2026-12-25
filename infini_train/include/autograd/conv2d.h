@@ -23,21 +23,18 @@ namespace infini_train::autograd {
 namespace conv2d {
 std::shared_ptr<Tensor> Forward(const std::shared_ptr<Tensor> &input,
                                 const std::shared_ptr<Tensor> &weight,
-                                int64_t stride, int64_t padding,
-                                int64_t groups,
+                                int64_t stride, int64_t padding, int64_t groups,
                                 const std::shared_ptr<Tensor> &bias = nullptr);
 
 std::shared_ptr<Tensor> BackwardInput(
     const std::shared_ptr<Tensor> &weight,
-    const std::shared_ptr<Tensor> &grad_output, int64_t stride,
-    int64_t padding, int64_t groups,
-    const std::vector<int64_t> &input_dims);
+    const std::shared_ptr<Tensor> &grad_output, int64_t stride, int64_t padding,
+    int64_t groups, const std::vector<int64_t> &input_dims);
 
 std::shared_ptr<Tensor> BackwardWeight(
     const std::shared_ptr<Tensor> &input,
-    const std::shared_ptr<Tensor> &grad_output, int64_t stride,
-    int64_t padding, int64_t groups,
-    const std::vector<int64_t> &weight_dims);
+    const std::shared_ptr<Tensor> &grad_output, int64_t stride, int64_t padding,
+    int64_t groups, const std::vector<int64_t> &weight_dims);
 
 std::shared_ptr<Tensor> BackwardBias(const std::shared_ptr<Tensor> &grad_output,
                                      int64_t out_channels);

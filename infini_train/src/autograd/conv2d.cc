@@ -12,8 +12,7 @@ namespace infini_train::autograd {
 namespace conv2d {
 std::shared_ptr<Tensor> Forward(const std::shared_ptr<Tensor> &input,
                                 const std::shared_ptr<Tensor> &weight,
-                                int64_t stride, int64_t padding,
-                                int64_t groups,
+                                int64_t stride, int64_t padding, int64_t groups,
                                 const std::shared_ptr<Tensor> &bias) {
   return Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
       {input->GetDevice().type(), "Conv2dForward"}, input, weight, stride,
@@ -22,9 +21,8 @@ std::shared_ptr<Tensor> Forward(const std::shared_ptr<Tensor> &input,
 
 std::shared_ptr<Tensor> BackwardInput(
     const std::shared_ptr<Tensor> &weight,
-    const std::shared_ptr<Tensor> &grad_output, int64_t stride,
-    int64_t padding, int64_t groups,
-    const std::vector<int64_t> &input_dims) {
+    const std::shared_ptr<Tensor> &grad_output, int64_t stride, int64_t padding,
+    int64_t groups, const std::vector<int64_t> &input_dims) {
   return Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
       {grad_output->GetDevice().type(), "Conv2dBackwardInput"}, weight,
       grad_output, stride, padding, groups, input_dims);
@@ -32,16 +30,15 @@ std::shared_ptr<Tensor> BackwardInput(
 
 std::shared_ptr<Tensor> BackwardWeight(
     const std::shared_ptr<Tensor> &input,
-    const std::shared_ptr<Tensor> &grad_output, int64_t stride,
-    int64_t padding, int64_t groups,
-    const std::vector<int64_t> &weight_dims) {
+    const std::shared_ptr<Tensor> &grad_output, int64_t stride, int64_t padding,
+    int64_t groups, const std::vector<int64_t> &weight_dims) {
   return Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
       {grad_output->GetDevice().type(), "Conv2dBackwardWeight"}, input,
       grad_output, stride, padding, groups, weight_dims);
 }
 
-std::shared_ptr<Tensor> BackwardBias(
-    const std::shared_ptr<Tensor> &grad_output, int64_t out_channels) {
+std::shared_ptr<Tensor> BackwardBias(const std::shared_ptr<Tensor> &grad_output,
+                                     int64_t out_channels) {
   return Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
       {grad_output->GetDevice().type(), "Conv2dBackwardBias"}, grad_output,
       out_channels);

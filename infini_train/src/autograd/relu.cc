@@ -1,5 +1,7 @@
 #include "infini_train/include/autograd/relu.h"
 
+#include <ostream>
+
 #include "glog/logging.h"
 
 #include "infini_train/include/device.h"

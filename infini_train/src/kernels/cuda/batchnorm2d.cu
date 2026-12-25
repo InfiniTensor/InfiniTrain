@@ -26,11 +26,12 @@ static cudaStream_t GetStream(const Device &device) {
 // ---------------------------------------------------------------------------
 // Forward (training): one block per channel
 // ---------------------------------------------------------------------------
-__global__ void BNForwardTrainKernel(
-    const float *input, const float *weight, const float *bias,
-    float *output, float *mean_out, float *rstd_out,
-    float *running_mean, float *running_var,
-    int N, int C, int H, int W, float eps, float momentum) {
+__global__ void BNForwardTrainKernel(const float *input, const float *weight,
+                                     const float *bias, float *output,
+                                     float *mean_out, float *rstd_out,
+                                     float *running_mean, float *running_var,
+                                     int N, int C, int H, int W, float eps,
+                                     float momentum) {
   int c = blockIdx.x;
   if (c >= C) return;
   int spatial = N * H * W;
@@ -49,7 +50,10 @@ __global__ void BNForwardTrainKernel(
     __syncthreads();
   }
   __shared__ float mean_val;
-  if (threadIdx.x == 0) { mean_val = ssum[0] / spatial; mean_out[c] = mean_val; }
+  if (threadIdx.x == 0) {
+    mean_val = ssum[0] / spatial;
+    mean_out[c] = mean_val;
+  }
   __syncthreads();
 
   // var
@@ -88,10 +92,11 @@ __global__ void BNForwardTrainKernel(
 // ---------------------------------------------------------------------------
 // Forward (eval)
 // ---------------------------------------------------------------------------
-__global__ void BNForwardEvalKernel(
-    const float *input, const float *weight, const float *bias,
-    const float *running_mean, const float *running_var,
-    float *output, int N, int C, int H, int W, float eps) {
+__global__ void BNForwardEvalKernel(const float *input, const float *weight,
+                                    const float *bias,
+                                    const float *running_mean,
+                                    const float *running_var, float *output,
+                                    int N, int C, int H, int W, float eps) {
   int idx = blockIdx.x * blockDim.x + threadIdx.x;
   int total = N * C * H * W;
   if (idx >= total) return;
@@ -101,18 +106,19 @@ __global__ void BNForwardEvalKernel(
 }
 
 std::vector<std::shared_ptr<Tensor>> BatchNorm2dForward(
-    const std::shared_ptr<Tensor> &input,
-    const std::shared_ptr<Tensor> &weight,
+    const std::shared_ptr<Tensor> &input, const std::shared_ptr<Tensor> &weight,
     const std::shared_ptr<Tensor> &bias,
     const std::shared_ptr<Tensor> &running_mean,
-    const std::shared_ptr<Tensor> &running_var,
-    float eps, float momentum, bool training) {
+    const std::shared_ptr<Tensor> &running_var, float eps, float momentum,
+    bool training) {
   const auto &dims = input->Dims();
   int N = dims[0], C = dims[1], H = dims[2], W = dims[3];
   auto device = input->GetDevice();
   auto output = std::make_shared<Tensor>(dims, DataType::kFLOAT32, device);
-  auto mean = std::make_shared<Tensor>(std::vector<int64_t>{C}, DataType::kFLOAT32, device);
-  auto rstd = std::make_shared<Tensor>(std::vector<int64_t>{C}, DataType::kFLOAT32, device);
+  auto mean = std::make_shared<Tensor>(std::vector<int64_t>{C},
+                                       DataType::kFLOAT32, device);
+  auto rstd = std::make_shared<Tensor>(std::vector<int64_t>{C},
+                                       DataType::kFLOAT32, device);
   auto stream = GetStream(device);
   int threads = 256;
 
@@ -125,8 +131,8 @@ std::vector<std::shared_ptr<Tensor>> BatchNorm2dForward(
         static_cast<float *>(mean->DataPtr()),
         static_cast<float *>(rstd->DataPtr()),
         static_cast<float *>(running_mean->DataPtr()),
-        static_cast<float *>(running_var->DataPtr()),
-        N, C, H, W, eps, momentum);
+        static_cast<float *>(running_var->DataPtr()), N, C, H, W, eps,
+        momentum);
   } else {
     int total = N * C * H * W;
     int blocks = (total + threads - 1) / threads;
@@ -136,8 +142,7 @@ std::vector<std::shared_ptr<Tensor>> BatchNorm2dForward(
         static_cast<const float *>(bias->DataPtr()),
         static_cast<const float *>(running_mean->DataPtr()),
         static_cast<const float *>(running_var->DataPtr()),
-        static_cast<float *>(output->DataPtr()),
-        N, C, H, W, eps);
+        static_cast<float *>(output->DataPtr()), N, C, H, W, eps);
   }
   CUDA_CHECK(cudaGetLastError());
   return {output, mean, rstd};
@@ -145,12 +150,14 @@ std::vector<std::shared_ptr<Tensor>> BatchNorm2dForward(
 
 // ---------------------------------------------------------------------------
 // BackwardInput: one block per channel
-// grad_input = w * rstd/N * (N*grad_out - sum(grad_out) - x_hat * sum(grad_out * x_hat))
+// grad_input = w * rstd/N * (N*grad_out - sum(grad_out) - x_hat * sum(grad_out
+// * x_hat))
 // ---------------------------------------------------------------------------
-__global__ void BNBackwardInputKernel(
-    const float *grad_output, const float *input, const float *weight,
-    const float *mean, const float *rstd, float *grad_input,
-    int N, int C, int H, int W, float eps, bool training) {
+__global__ void BNBackwardInputKernel(const float *grad_output,
+                                      const float *input, const float *weight,
+                                      const float *mean, const float *rstd,
+                                      float *grad_input, int N, int C, int H,
+                                      int W, float eps, bool training) {
   int c = blockIdx.x;
   if (c >= C) return;
   int spatial = N * H * W;
@@ -204,7 +211,9 @@ __global__ void BNBackwardInputKernel(
     float go = grad_output[idx];
     if (training) {
       float x_hat = (input[idx] - m) * r;
-      grad_input[idx] = w * r * inv_N * (spatial * go - grad_bias_val - x_hat * grad_weight_val);
+      grad_input[idx] =
+          w * r * inv_N *
+          (spatial * go - grad_bias_val - x_hat * grad_weight_val);
     } else {
       grad_input[idx] = w * r * go;
     }
@@ -213,11 +222,9 @@ __global__ void BNBackwardInputKernel(
 
 std::shared_ptr<Tensor> BatchNorm2dBackwardInput(
     const std::shared_ptr<Tensor> &grad_output,
-    const std::shared_ptr<Tensor> &weight,
-    const std::shared_ptr<Tensor> &input,
+    const std::shared_ptr<Tensor> &weight, const std::shared_ptr<Tensor> &input,
     const std::shared_ptr<Tensor> &mean,
-    const std::shared_ptr<Tensor> &rstd_or_var,
-    float eps, bool training) {
+    const std::shared_ptr<Tensor> &rstd_or_var, float eps, bool training) {
   const auto &dims = input->Dims();
   int N = dims[0], C = dims[1], H = dims[2], W = dims[3];
   auto device = input->GetDevice();
@@ -230,8 +237,7 @@ std::shared_ptr<Tensor> BatchNorm2dBackwardInput(
       static_cast<const float *>(weight->DataPtr()),
       static_cast<const float *>(mean->DataPtr()),
       static_cast<const float *>(rstd_or_var->DataPtr()),
-      static_cast<float *>(grad_input->DataPtr()),
-      N, C, H, W, eps, training);
+      static_cast<float *>(grad_input->DataPtr()), N, C, H, W, eps, training);
   CUDA_CHECK(cudaGetLastError());
   return grad_input;
 }
@@ -239,10 +245,11 @@ std::shared_ptr<Tensor> BatchNorm2dBackwardInput(
 // ---------------------------------------------------------------------------
 // BackwardWeight: grad_weight[c] = sum(grad_output * x_hat)
 // ---------------------------------------------------------------------------
-__global__ void BNBackwardWeightKernel(
-    const float *grad_output, const float *input,
-    const float *mean, const float *rstd, float *grad_weight,
-    int N, int C, int H, int W, float eps, bool training) {
+__global__ void BNBackwardWeightKernel(const float *grad_output,
+                                       const float *input, const float *mean,
+                                       const float *rstd, float *grad_weight,
+                                       int N, int C, int H, int W, float eps,
+                                       bool training) {
   int c = blockIdx.x;
   if (c >= C) return;
   int spatial = N * H * W;
@@ -267,15 +274,13 @@ __global__ void BNBackwardWeightKernel(
 
 std::shared_ptr<Tensor> BatchNorm2dBackwardWeight(
     const std::shared_ptr<Tensor> &grad_output,
-    const std::shared_ptr<Tensor> &input,
-    const std::shared_ptr<Tensor> &mean,
-    const std::shared_ptr<Tensor> &rstd_or_var,
-    float eps, bool training) {
+    const std::shared_ptr<Tensor> &input, const std::shared_ptr<Tensor> &mean,
+    const std::shared_ptr<Tensor> &rstd_or_var, float eps, bool training) {
   const auto &dims = input->Dims();
   int N = dims[0], C = dims[1], H = dims[2], W = dims[3];
   auto device = input->GetDevice();
-  auto grad_weight = std::make_shared<Tensor>(
-      std::vector<int64_t>{C}, DataType::kFLOAT32, device);
+  auto grad_weight = std::make_shared<Tensor>(std::vector<int64_t>{C},
+                                              DataType::kFLOAT32, device);
   auto stream = GetStream(device);
   int threads = 256;
   BNBackwardWeightKernel<<<C, threads, 0, stream>>>(
@@ -283,8 +288,7 @@ std::shared_ptr<Tensor> BatchNorm2dBackwardWeight(
       static_cast<const float *>(input->DataPtr()),
       static_cast<const float *>(mean->DataPtr()),
       static_cast<const float *>(rstd_or_var->DataPtr()),
-      static_cast<float *>(grad_weight->DataPtr()),
-      N, C, H, W, eps, training);
+      static_cast<float *>(grad_weight->DataPtr()), N, C, H, W, eps, training);
   CUDA_CHECK(cudaGetLastError());
   return grad_weight;
 }
@@ -292,9 +296,8 @@ std::shared_ptr<Tensor> BatchNorm2dBackwardWeight(
 // ---------------------------------------------------------------------------
 // BackwardBias: grad_bias[c] = sum(grad_output)
 // ---------------------------------------------------------------------------
-__global__ void BNBackwardBiasKernel(
-    const float *grad_output, float *grad_bias,
-    int N, int C, int H, int W) {
+__global__ void BNBackwardBiasKernel(const float *grad_output, float *grad_bias,
+                                     int N, int C, int H, int W) {
   int c = blockIdx.x;
   if (c >= C) return;
   int spatial = N * H * W;
@@ -318,14 +321,13 @@ std::shared_ptr<Tensor> BatchNorm2dBackwardBias(
   const auto &dims = grad_output->Dims();
   int N = dims[0], C = dims[1], H = dims[2], W = dims[3];
   auto device = grad_output->GetDevice();
-  auto grad_bias = std::make_shared<Tensor>(
-      std::vector<int64_t>{C}, DataType::kFLOAT32, device);
+  auto grad_bias = std::make_shared<Tensor>(std::vector<int64_t>{C},
+                                            DataType::kFLOAT32, device);
   auto stream = GetStream(device);
   int threads = 256;
   BNBackwardBiasKernel<<<C, threads, 0, stream>>>(
       static_cast<const float *>(grad_output->DataPtr()),
-      static_cast<float *>(grad_bias->DataPtr()),
-      N, C, H, W);
+      static_cast<float *>(grad_bias->DataPtr()), N, C, H, W);
   CUDA_CHECK(cudaGetLastError());
   return grad_bias;
 }

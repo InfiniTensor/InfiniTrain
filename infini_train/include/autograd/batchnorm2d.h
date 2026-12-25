@@ -1,6 +1,5 @@
 #pragma once
 
-#include <cstdint>
 #include <memory>
 #include <vector>
 
@@ -29,30 +28,25 @@ namespace batchnorm2d {
 // Returns {output, mean, rstd} (training) or {output, nullptr, nullptr} (eval).
 // In training mode, running_mean/running_var are updated in-place.
 std::vector<std::shared_ptr<Tensor>> Forward(
-    const std::shared_ptr<Tensor> &input,
-    const std::shared_ptr<Tensor> &weight,
+    const std::shared_ptr<Tensor> &input, const std::shared_ptr<Tensor> &weight,
     const std::shared_ptr<Tensor> &bias,
     const std::shared_ptr<Tensor> &running_mean,
-    const std::shared_ptr<Tensor> &running_var,
-    float eps, float momentum, bool training);
+    const std::shared_ptr<Tensor> &running_var, float eps, float momentum,
+    bool training);
 
 // Backward for input.  mean is batch-mean (training) or running_mean (eval).
 // rstd_or_var is rstd (training) or running_var (eval).
 std::shared_ptr<Tensor> BackwardInput(
     const std::shared_ptr<Tensor> &grad_output,
-    const std::shared_ptr<Tensor> &weight,
-    const std::shared_ptr<Tensor> &input,
+    const std::shared_ptr<Tensor> &weight, const std::shared_ptr<Tensor> &input,
     const std::shared_ptr<Tensor> &mean,
-    const std::shared_ptr<Tensor> &rstd_or_var,
-    float eps, bool training);
+    const std::shared_ptr<Tensor> &rstd_or_var, float eps, bool training);
 
 // Backward for weight (gamma).  Same tensor convention as BackwardInput.
 std::shared_ptr<Tensor> BackwardWeight(
     const std::shared_ptr<Tensor> &grad_output,
-    const std::shared_ptr<Tensor> &input,
-    const std::shared_ptr<Tensor> &mean,
-    const std::shared_ptr<Tensor> &rstd_or_var,
-    float eps, bool training);
+    const std::shared_ptr<Tensor> &input, const std::shared_ptr<Tensor> &mean,
+    const std::shared_ptr<Tensor> &rstd_or_var, float eps, bool training);
 
 // Backward for bias (beta).  Sum grad_output over (N, H, W) per channel.
 std::shared_ptr<Tensor> BackwardBias(
@@ -71,8 +65,7 @@ class BatchNorm2d : public Function {
 
   BatchNorm2d() : Function(kType) {}
   BatchNorm2d(float eps, float momentum, bool training)
-      : Function(kType), eps_(eps), momentum_(momentum),
-        training_(training) {}
+      : Function(kType), eps_(eps), momentum_(momentum), training_(training) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;

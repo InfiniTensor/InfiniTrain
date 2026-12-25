@@ -1,5 +1,7 @@
 #include "infini_train/include/autograd/adaptiveavgpool2d.h"
 
+#include <ostream>
+
 #include "glog/logging.h"
 
 #include "infini_train/include/device.h"
@@ -15,9 +17,9 @@ std::shared_ptr<Tensor> Forward(const std::shared_ptr<Tensor> &input,
       output_size);
 }
 
-std::shared_ptr<Tensor> Backward(
-    const std::shared_ptr<Tensor> &grad_output,
-    const std::vector<int64_t> &input_dims, int64_t output_size) {
+std::shared_ptr<Tensor> Backward(const std::shared_ptr<Tensor> &grad_output,
+                                 const std::vector<int64_t> &input_dims,
+                                 int64_t output_size) {
   return Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
       {grad_output->GetDevice().type(), "AdaptiveAvgPool2dBackward"},
       grad_output, input_dims, output_size);

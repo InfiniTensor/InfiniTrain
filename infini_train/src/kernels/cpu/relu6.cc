@@ -9,9 +9,6 @@
 
 #include <cstdint>
 #include <memory>
-#include <vector>
-
-#include "glog/logging.h"
 
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
@@ -60,7 +57,7 @@ std::shared_ptr<Tensor> Relu6Backward(
 
 }  // namespace infini_train::kernels::cpu
 
-#define REGISTER_CPU_RELU6_KERNEL(kernel_name)                          \
+#define REGISTER_CPU_RELU6_KERNEL(kernel_name)                         \
   REGISTER_KERNEL(infini_train::Device::DeviceType::kCPU, kernel_name, \
                   infini_train::kernels::cpu::kernel_name)
 

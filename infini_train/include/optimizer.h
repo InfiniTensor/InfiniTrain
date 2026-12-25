@@ -78,11 +78,11 @@ inline bool IsOptimizerStateKey(std::string_view key) {
 class SGD : public Optimizer {
  public:
   SGD(const std::vector<std::shared_ptr<Tensor>> &params, float learning_rate,
-      float momentum = 0.0f, float weight_decay = 0.0f,
-      float dampening = 0.0f, bool nesterov = false);
+      float momentum = 0.0f, float weight_decay = 0.0f, float dampening = 0.0f,
+      bool nesterov = false);
   SGD(const NamedParameterList &named_params, float learning_rate,
-      float momentum = 0.0f, float weight_decay = 0.0f,
-      float dampening = 0.0f, bool nesterov = false);
+      float momentum = 0.0f, float weight_decay = 0.0f, float dampening = 0.0f,
+      bool nesterov = false);
 
   void Step() override;
 

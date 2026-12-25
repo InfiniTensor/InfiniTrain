@@ -9,9 +9,6 @@
 
 #include <cstdint>
 #include <memory>
-#include <vector>
-
-#include "glog/logging.h"
 
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
@@ -32,9 +29,8 @@ std::shared_ptr<Tensor> ReluForward(const std::shared_ptr<Tensor> &input) {
   return output;
 }
 
-std::shared_ptr<Tensor> ReluBackward(
-    const std::shared_ptr<Tensor> &grad_output,
-    const std::shared_ptr<Tensor> &input) {
+std::shared_ptr<Tensor> ReluBackward(const std::shared_ptr<Tensor> &grad_output,
+                                     const std::shared_ptr<Tensor> &input) {
   const auto &dims = input->Dims();
   auto grad_input = std::make_shared<Tensor>(dims, DataType::kFLOAT32);
   const float *go_data = static_cast<const float *>(grad_output->DataPtr());
@@ -49,7 +45,7 @@ std::shared_ptr<Tensor> ReluBackward(
 
 }  // namespace infini_train::kernels::cpu
 
-#define REGISTER_CPU_RELU_KERNEL(kernel_name)                           \
+#define REGISTER_CPU_RELU_KERNEL(kernel_name)                          \
   REGISTER_KERNEL(infini_train::Device::DeviceType::kCPU, kernel_name, \
                   infini_train::kernels::cpu::kernel_name)
 

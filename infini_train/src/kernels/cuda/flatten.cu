@@ -35,18 +35,18 @@ std::shared_ptr<Tensor> FlattenBackward(
   // Reshape grad_output back to original input shape.
   // Need to copy data because we create a new tensor.
   auto result = std::make_shared<Tensor>(input_dims, grad_output->Dtype(),
-                                          grad_output->GetDevice());
+                                         grad_output->GetDevice());
   int64_t n = grad_output->NumElements();
   auto stream = GetStream(grad_output->GetDevice());
   CUDA_CHECK(cudaMemcpyAsync(result->DataPtr(), grad_output->DataPtr(),
-                              n * sizeof(float), cudaMemcpyDeviceToDevice,
-                              stream));
+                             n * sizeof(float), cudaMemcpyDeviceToDevice,
+                             stream));
   return result;
 }
 
 }  // namespace infini_train::kernels::cuda
 
-#define REGISTER_CUDA_FLATTEN_KERNEL(kernel_name)                      \
+#define REGISTER_CUDA_FLATTEN_KERNEL(kernel_name)                       \
   REGISTER_KERNEL(infini_train::Device::DeviceType::kCUDA, kernel_name, \
                   infini_train::kernels::cuda::kernel_name)
 

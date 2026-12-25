@@ -6,16 +6,18 @@
 // bias:   (C_out,) or nullptr
 // output: (N, C_out, H_out, W_out), H_out=(H+2p-kH)/s+1, W_out=(W+2p-kW)/s+1
 //
-// Forward  per group g:  col_g (M,K) @ w_g^T (K,Cout_pg)  -> out_col (M,Cout_pg)
-// BackwardInput  per g:  grad_out_g (M,Cout_pg) @ w_g (Cout_pg,K) -> col_grad (M,K) -> col2im
-// BackwardWeight per g:  grad_out_g^T (Cout_pg,M) @ col_g (M,K) -> grad_w_g (Cout_pg,K)
-// BackwardBias:          grad_output summed over (N,H_out,W_out) -> (C_out,)
+// Forward  per group g:  col_g (M,K) @ w_g^T (K,Cout_pg)  -> out_col
+// (M,Cout_pg) BackwardInput  per g:  grad_out_g (M,Cout_pg) @ w_g (Cout_pg,K)
+// -> col_grad (M,K) -> col2im BackwardWeight per g:  grad_out_g^T (Cout_pg,M) @
+// col_g (M,K) -> grad_w_g (Cout_pg,K) BackwardBias:          grad_output summed
+// over (N,H_out,W_out) -> (C_out,)
 //
 // Eigen GEMM is reused the same way as kernels/cpu/linear.cc.
 
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <ostream>
 #include <vector>
 
 #include "Eigen/Dense"
@@ -41,8 +43,8 @@ std::shared_ptr<Tensor> Im2ColGroup(const float *input, int64_t N, int64_t C,
                                     int64_t Hout, int64_t Wout) {
   const int64_t M = N * Hout * Wout;
   const int64_t K = Cin_pg * kH * kW;
-  auto col = std::make_shared<Tensor>(std::vector<int64_t>{M, K},
-                                      DataType::kFLOAT32);
+  auto col =
+      std::make_shared<Tensor>(std::vector<int64_t>{M, K}, DataType::kFLOAT32);
   col->Fill(0.0f);
   float *col_data = static_cast<float *>(col->DataPtr());
   for (int64_t n = 0; n < N; ++n) {
@@ -55,10 +57,14 @@ std::shared_ptr<Tensor> Im2ColGroup(const float *input, int64_t N, int64_t C,
               input + ((n * C + c) * H) * W;  // base of input[n,c,*,*]
           for (int64_t kh = 0; kh < kH; ++kh) {
             const int64_t ih = oh * stride - padding + kh;
-            if (ih < 0 || ih >= H) { continue; }
+            if (ih < 0 || ih >= H) {
+              continue;
+            }
             for (int64_t kw = 0; kw < kW; ++kw) {
               const int64_t iw = ow * stride - padding + kw;
-              if (iw < 0 || iw >= W) { continue; }
+              if (iw < 0 || iw >= W) {
+                continue;
+              }
               const int64_t kidx = (cic * kH + kh) * kW + kw;
               col_data[m * K + kidx] = in_ch[ih * W + iw];
             }
@@ -85,10 +91,14 @@ void Col2ImGroupAdd(const float *col_grad, float *grad_input, int64_t N,
           float *gi_ch = grad_input + ((n * C + c) * H) * W;
           for (int64_t kh = 0; kh < kH; ++kh) {
             const int64_t ih = oh * stride - padding + kh;
-            if (ih < 0 || ih >= H) { continue; }
+            if (ih < 0 || ih >= H) {
+              continue;
+            }
             for (int64_t kw = 0; kw < kW; ++kw) {
               const int64_t iw = ow * stride - padding + kw;
-              if (iw < 0 || iw >= W) { continue; }
+              if (iw < 0 || iw >= W) {
+                continue;
+              }
               const int64_t kidx = (cic * kH + kh) * kW + kw;
               gi_ch[ih * W + iw] += col_grad[m * K + kidx];
             }
@@ -140,14 +150,15 @@ std::shared_ptr<Tensor> Conv2dForward(const std::shared_ptr<Tensor> &input,
     auto col = Im2ColGroup(in_data, N, C, H, W, g, Cin_pg, kH, kW, stride,
                            padding, Hout, Wout);
     // weight group g: (Cout_pg, K), contiguous slice in flat weight memory
-    auto w_g = std::make_shared<Tensor>(
-        std::vector<int64_t>{Cout_pg, K}, DataType::kFLOAT32);
+    auto w_g = std::make_shared<Tensor>(std::vector<int64_t>{Cout_pg, K},
+                                        DataType::kFLOAT32);
     std::memcpy(w_g->DataPtr(), w_data + g * Cout_pg * K,
                 sizeof(float) * Cout_pg * K);
     // GEMM: out_col (M, Cout_pg) = col (M,K) * w_g^T (K, Cout_pg)
-    auto out_col = std::make_shared<Tensor>(
-        std::vector<int64_t>{M, Cout_pg}, DataType::kFLOAT32);
-    out_col->EigenMatrix() = col->EigenMatrix() * w_g->EigenMatrix().transpose();
+    auto out_col = std::make_shared<Tensor>(std::vector<int64_t>{M, Cout_pg},
+                                            DataType::kFLOAT32);
+    out_col->EigenMatrix() =
+        col->EigenMatrix() * w_g->EigenMatrix().transpose();
     const float *oc_data = static_cast<const float *>(out_col->DataPtr());
     // scatter into output[n, g*Cout_pg+oc, oh, ow]
     for (int64_t n = 0; n < N; ++n) {
@@ -170,7 +181,9 @@ std::shared_ptr<Tensor> Conv2dForward(const std::shared_ptr<Tensor> &input,
       for (int64_t oc = 0; oc < Cout; ++oc) {
         const float b = b_data[oc];
         float *o_ch = out_data + ((n * Cout + oc) * Hout) * Wout;
-        for (int64_t i = 0; i < Hout * Wout; ++i) { o_ch[i] += b; }
+        for (int64_t i = 0; i < Hout * Wout; ++i) {
+          o_ch[i] += b;
+        }
       }
     }
   }
@@ -179,8 +192,8 @@ std::shared_ptr<Tensor> Conv2dForward(const std::shared_ptr<Tensor> &input,
 
 std::shared_ptr<Tensor> Conv2dBackwardInput(
     const std::shared_ptr<Tensor> &weight,
-    const std::shared_ptr<Tensor> &grad_output, int64_t stride,
-    int64_t padding, int64_t groups, const std::vector<int64_t> &input_dims) {
+    const std::shared_ptr<Tensor> &grad_output, int64_t stride, int64_t padding,
+    int64_t groups, const std::vector<int64_t> &input_dims) {
   CHECK_EQ(input_dims.size(), 4);
   const int64_t N = input_dims[0], C = input_dims[1], H = input_dims[2],
                 W = input_dims[3];
@@ -201,8 +214,8 @@ std::shared_ptr<Tensor> Conv2dBackwardInput(
 
   for (int64_t g = 0; g < groups; ++g) {
     // gather grad_output group g into out_col (M, Cout_pg)
-    auto out_col = std::make_shared<Tensor>(
-        std::vector<int64_t>{M, Cout_pg}, DataType::kFLOAT32);
+    auto out_col = std::make_shared<Tensor>(std::vector<int64_t>{M, Cout_pg},
+                                            DataType::kFLOAT32);
     float *oc_data = static_cast<float *>(out_col->DataPtr());
     for (int64_t n = 0; n < N; ++n) {
       for (int64_t oh = 0; oh < Hout; ++oh) {
@@ -217,13 +230,13 @@ std::shared_ptr<Tensor> Conv2dBackwardInput(
       }
     }
     // weight group g: (Cout_pg, K)
-    auto w_g = std::make_shared<Tensor>(
-        std::vector<int64_t>{Cout_pg, K}, DataType::kFLOAT32);
+    auto w_g = std::make_shared<Tensor>(std::vector<int64_t>{Cout_pg, K},
+                                        DataType::kFLOAT32);
     std::memcpy(w_g->DataPtr(), w_data + g * Cout_pg * K,
                 sizeof(float) * Cout_pg * K);
     // col_grad (M, K) = out_col (M, Cout_pg) * w_g (Cout_pg, K)
-    auto col_grad = std::make_shared<Tensor>(
-        std::vector<int64_t>{M, K}, DataType::kFLOAT32);
+    auto col_grad = std::make_shared<Tensor>(std::vector<int64_t>{M, K},
+                                             DataType::kFLOAT32);
     col_grad->EigenMatrix() = out_col->EigenMatrix() * w_g->EigenMatrix();
     // col2im scatter-add into grad_input
     Col2ImGroupAdd(static_cast<const float *>(col_grad->DataPtr()), gi_data, N,
@@ -234,11 +247,11 @@ std::shared_ptr<Tensor> Conv2dBackwardInput(
 
 std::shared_ptr<Tensor> Conv2dBackwardWeight(
     const std::shared_ptr<Tensor> &input,
-    const std::shared_ptr<Tensor> &grad_output, int64_t stride,
-    int64_t padding, int64_t groups, const std::vector<int64_t> &weight_dims) {
+    const std::shared_ptr<Tensor> &grad_output, int64_t stride, int64_t padding,
+    int64_t groups, const std::vector<int64_t> &weight_dims) {
   CHECK_EQ(weight_dims.size(), 4);
-  const int64_t Cout = weight_dims[0], Cin_g = weight_dims[1], kH = weight_dims[2],
-                kW = weight_dims[3];
+  const int64_t Cout = weight_dims[0], Cin_g = weight_dims[1],
+                kH = weight_dims[2], kW = weight_dims[3];
   const auto &idims = input->Dims();
   CHECK_EQ(idims.size(), 4);
   const int64_t N = idims[0], C = idims[1], H = idims[2], W = idims[3];
@@ -260,8 +273,8 @@ std::shared_ptr<Tensor> Conv2dBackwardWeight(
     auto col = Im2ColGroup(in_data, N, C, H, W, g, Cin_pg, kH, kW, stride,
                            padding, Hout, Wout);
     // gather grad_output group g -> out_col (M, Cout_pg)
-    auto out_col = std::make_shared<Tensor>(
-        std::vector<int64_t>{M, Cout_pg}, DataType::kFLOAT32);
+    auto out_col = std::make_shared<Tensor>(std::vector<int64_t>{M, Cout_pg},
+                                            DataType::kFLOAT32);
     float *oc_data = static_cast<float *>(out_col->DataPtr());
     for (int64_t n = 0; n < N; ++n) {
       for (int64_t oh = 0; oh < Hout; ++oh) {
@@ -276,8 +289,8 @@ std::shared_ptr<Tensor> Conv2dBackwardWeight(
       }
     }
     // grad_w_g (Cout_pg, K) = out_col^T (Cout_pg, M) * col (M, K)
-    auto gw_g = std::make_shared<Tensor>(
-        std::vector<int64_t>{Cout_pg, K}, DataType::kFLOAT32);
+    auto gw_g = std::make_shared<Tensor>(std::vector<int64_t>{Cout_pg, K},
+                                         DataType::kFLOAT32);
     gw_g->EigenMatrix() =
         out_col->EigenMatrix().transpose() * col->EigenMatrix();
     std::memcpy(gw_data + g * Cout_pg * K, gw_g->DataPtr(),
@@ -292,16 +305,17 @@ std::shared_ptr<Tensor> Conv2dBackwardBias(
   CHECK_EQ(gdims.size(), 4);
   CHECK_EQ(gdims[1], out_channels);
   const int64_t N = gdims[0], Hout = gdims[2], Wout = gdims[3];
-  auto grad_bias =
-      std::make_shared<Tensor>(std::vector<int64_t>{out_channels},
-                               DataType::kFLOAT32);
+  auto grad_bias = std::make_shared<Tensor>(std::vector<int64_t>{out_channels},
+                                            DataType::kFLOAT32);
   grad_bias->Fill(0.0f);
   float *gb_data = static_cast<float *>(grad_bias->DataPtr());
   const float *go_data = static_cast<const float *>(grad_output->DataPtr());
   for (int64_t n = 0; n < N; ++n) {
     for (int64_t oc = 0; oc < out_channels; ++oc) {
       const float *go_ch = go_data + ((n * out_channels + oc) * Hout) * Wout;
-      for (int64_t i = 0; i < Hout * Wout; ++i) { gb_data[oc] += go_ch[i]; }
+      for (int64_t i = 0; i < Hout * Wout; ++i) {
+        gb_data[oc] += go_ch[i];
+      }
     }
   }
   return grad_bias;

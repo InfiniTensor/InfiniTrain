@@ -3,8 +3,9 @@
 #include <memory>
 #include <vector>
 
+#include "glog/logging.h"
+
 #include "infini_train/include/autograd/maxpool2d.h"
-#include "infini_train/include/tensor.h"
 
 namespace infini_train::nn {
 MaxPool2d::MaxPool2d(std::vector<int64_t> kernel_size, int64_t stride,

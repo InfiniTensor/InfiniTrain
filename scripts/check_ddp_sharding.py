@@ -11,6 +11,7 @@ Pure standard-library model of the C++ loop (no CUDA, no build needed):
 idx is a permutation of [0, N) shared by every rank, so checking that the
 positions p % N cover [0, N) is equivalent to checking full sample coverage.
 """
+
 from __future__ import annotations
 
 import argparse

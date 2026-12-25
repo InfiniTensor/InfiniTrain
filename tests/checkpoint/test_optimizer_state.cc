@@ -4,6 +4,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "gtest/gtest.h"
@@ -27,8 +28,7 @@ std::shared_ptr<Tensor> MakeParam(const std::vector<int64_t> &dims,
   return param;
 }
 
-void SetGrad(const std::shared_ptr<Tensor> &param, Device device,
-             float value) {
+void SetGrad(const std::shared_ptr<Tensor> &param, Device device, float value) {
   auto grad = std::make_shared<Tensor>(param->Dims(), param->Dtype(), device);
   grad->Fill(value);
   param->set_grad(grad);

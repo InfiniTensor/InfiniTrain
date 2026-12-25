@@ -9,6 +9,7 @@ Reports epoch-time speedup (acceptance: >= 1.5), loss drift and accuracy
 drop. Use the rank-0 log for the DDP side (both ranks print the same epoch
 metrics thanks to the kAvg allreduce in train.cc).
 """
+
 from __future__ import annotations
 
 import argparse

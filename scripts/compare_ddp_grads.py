@@ -7,6 +7,7 @@ Dump format (see DumpGrads in example/cifar10/train.cc), repeated per param:
 After DDP's kAvg allreduce both ranks must hold identical gradients; this
 script reports the max absolute/relative error and enforces <= 1e-5.
 """
+
 from __future__ import annotations
 
 import argparse

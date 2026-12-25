@@ -4,9 +4,11 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <map>
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "gtest/gtest.h"
@@ -18,6 +20,7 @@
 #include "infini_train/include/device.h"
 #include "infini_train/include/nn/modules/linear.h"
 #include "infini_train/include/optimizer.h"
+#include "infini_train/include/shard_spec.h"
 #include "infini_train/include/tensor.h"
 
 #include "tests/common/test_utils.h"
@@ -30,8 +33,8 @@ namespace {
 void SetAllGrads(const std::shared_ptr<nn::Linear> &model, Device device,
                  float value) {
   for (const auto &[name, parameter] : model->NamedParameters()) {
-    auto grad = std::make_shared<Tensor>(parameter->Dims(), parameter->Dtype(),
-                                         device);
+    auto grad =
+        std::make_shared<Tensor>(parameter->Dims(), parameter->Dtype(), device);
     grad->Fill(value);
     parameter->set_grad(grad);
   }
@@ -82,8 +85,8 @@ TEST_P(SGDCheckpointTest, SaveAndLoadViaCheckpoint) {
   const auto device = GetDevice();
 
   auto model1 = std::make_shared<nn::Linear>(2, 3, true, device);
-  auto sgd1 = std::make_shared<optimizers::SGD>(model1->NamedParameters(),
-                                                0.01f, 0.9f);
+  auto sgd1 =
+      std::make_shared<optimizers::SGD>(model1->NamedParameters(), 0.01f, 0.9f);
   for (int step = 0; step < 3; ++step) {
     SetAllGrads(model1, device, 0.1f + 0.1f * step);
     sgd1->Step();
@@ -99,8 +102,8 @@ TEST_P(SGDCheckpointTest, SaveAndLoadViaCheckpoint) {
   for (const auto &[key, tensor] : model2->StateDict()) {
     tensor->Fill(0.0f);
   }
-  auto sgd2 = std::make_shared<optimizers::SGD>(model2->NamedParameters(),
-                                                0.01f, 0.9f);
+  auto sgd2 =
+      std::make_shared<optimizers::SGD>(model2->NamedParameters(), 0.01f, 0.9f);
   TrainerState loaded;
   Checkpoint::Load(dir, *model2, sgd2.get(), loaded, nullptr);
 
@@ -127,16 +130,15 @@ TEST_P(SGDCheckpointTest, OptimizerCheckpointFileContainsSGDKeys) {
   const auto device = GetDevice();
 
   auto model = std::make_shared<nn::Linear>(2, 3, true, device);
-  auto sgd = std::make_shared<optimizers::SGD>(model->NamedParameters(), 0.01f,
-                                               0.9f);
+  auto sgd =
+      std::make_shared<optimizers::SGD>(model->NamedParameters(), 0.01f, 0.9f);
   SetAllGrads(model, device, 0.25f);
   sgd->Step();
 
   TrainerState saved{.global_step = 1};
   Checkpoint::Save(dir, *model, sgd.get(), saved, nullptr);
 
-  const auto metadata_text =
-      ReadFile(dir / checkpoint::kMetadataFilename);
+  const auto metadata_text = ReadFile(dir / checkpoint::kMetadataFilename);
   EXPECT_NE(metadata_text.find("sgd.momentum.weight"), std::string::npos);
   EXPECT_NE(metadata_text.find("sgd.momentum.bias"), std::string::npos);
   EXPECT_EQ(metadata_text.find("adam."), std::string::npos);
@@ -174,11 +176,10 @@ TEST(SGDPrefixShardingTest, SGDAndAdamPrefixesCoexist) {
   EXPECT_FALSE(optimizers::IsOptimizerStateKey("conv1.weight"));
 
   ShardedStateDict sd;
-  sd.tensors["weight"] = MakeShardedTensor("weight", DataType::kFLOAT32,
-                                           std::vector<int64_t>{3});
-  sd.tensors["sgd.momentum.weight"] =
-      MakeShardedTensor("sgd.momentum.weight", DataType::kFLOAT32,
-                        std::vector<int64_t>{3});
+  sd.tensors["weight"] =
+      MakeShardedTensor("weight", DataType::kFLOAT32, std::vector<int64_t>{3});
+  sd.tensors["sgd.momentum.weight"] = MakeShardedTensor(
+      "sgd.momentum.weight", DataType::kFLOAT32, std::vector<int64_t>{3});
   sd.tensors["adam.m.weight"] = MakeShardedTensor(
       "adam.m.weight", DataType::kFLOAT32, std::vector<int64_t>{3});
   const auto items = checkpoint::SavePlanner::Plan(sd, 0);

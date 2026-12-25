@@ -1,15 +1,19 @@
 // MobileNetV2 test: verify forward pass and parameter count.
+#include "example/cifar10/mobilenetv2.h"
+
+#include <stdint.h>
+#include <stdlib.h>
+
 #include <iostream>
 #include <memory>
 #include <vector>
 
+#include "glog/flags.h"
 #include "glog/logging.h"
 
+#include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
-#include "infini_train/include/nn/modules/module.h"
 #include "infini_train/include/tensor.h"
-
-#include "example/cifar10/mobilenetv2.h"
 
 using namespace infini_train;
 namespace nn = infini_train::nn;
@@ -29,11 +33,12 @@ int main() {
   for (const auto &p : params) {
     total_params += p->NumElements();
   }
-  LOG(INFO) << "MobileNetV2 parameters: " << total_params << " (expect ~2236232)";
+  LOG(INFO) << "MobileNetV2 parameters: " << total_params
+            << " (expect ~2236232)";
 
   // Forward pass test: batch=4, CIFAR-10 shape
-  auto input = std::make_shared<Tensor>(
-      std::vector<int64_t>{4, 3, 32, 32}, DataType::kFLOAT32, device);
+  auto input = std::make_shared<Tensor>(std::vector<int64_t>{4, 3, 32, 32},
+                                        DataType::kFLOAT32, device);
   // Random init
   float *data = static_cast<float *>(input->DataPtr());
   for (int64_t i = 0; i < input->NumElements(); ++i) {
@@ -46,8 +51,8 @@ int main() {
             << out[0]->Dims()[1] << "] (expect [4, 10])";
 
   // Backward pass test
-  auto grad = std::make_shared<Tensor>(
-      std::vector<int64_t>{4, 10}, DataType::kFLOAT32, device);
+  auto grad = std::make_shared<Tensor>(std::vector<int64_t>{4, 10},
+                                       DataType::kFLOAT32, device);
   float *gdata = static_cast<float *>(grad->DataPtr());
   for (int64_t i = 0; i < grad->NumElements(); ++i) {
     gdata[i] = 0.01f;
@@ -59,7 +64,8 @@ int main() {
   for (const auto &p : params) {
     if (p->grad()) grad_count++;
   }
-  LOG(INFO) << "Parameters with gradients: " << grad_count << "/" << params.size();
+  LOG(INFO) << "Parameters with gradients: " << grad_count << "/"
+            << params.size();
 
   LOG(INFO) << "MobileNetV2 test PASSED!";
   return 0;

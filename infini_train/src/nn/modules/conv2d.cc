@@ -6,6 +6,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include "glog/logging.h"
+
 #include "infini_train/include/autograd/conv2d.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
@@ -16,8 +18,11 @@ namespace infini_train::nn {
 Conv2d::Conv2d(int64_t in_channels, int64_t out_channels,
                std::vector<int64_t> kernel_size, int64_t stride,
                int64_t padding, int64_t groups, bool bias, Device device)
-    : CloneableModule(kType), bias_(bias), stride_(stride),
-      padding_(padding), groups_(groups) {
+    : CloneableModule(kType),
+      bias_(bias),
+      stride_(stride),
+      padding_(padding),
+      groups_(groups) {
   device_ = device;
   CHECK_GT(groups, 0);
   CHECK_EQ(in_channels % groups, 0);
@@ -25,7 +30,9 @@ Conv2d::Conv2d(int64_t in_channels, int64_t out_channels,
   const int64_t in_per_group = in_channels / groups;
   // weight layout: (out, in/groups, kH, kW) — same as torch.nn.Conv2d
   std::vector<int64_t> w_dims{out_channels, in_per_group};
-  for (auto k : kernel_size) { w_dims.push_back(k); }
+  for (auto k : kernel_size) {
+    w_dims.push_back(k);
+  }
   parameters_[kParamWeightName] =
       std::make_shared<Tensor>(w_dims, DataType::kFLOAT32, device_)
           ->RequiresGrad();
@@ -40,12 +47,14 @@ Conv2d::Conv2d(int64_t in_channels, int64_t out_channels,
 
 std::vector<std::shared_ptr<Tensor>> Conv2d::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
-  return std::make_shared<autograd::Conv2d>(stride_, padding_, groups_)->Apply(
-      bias_ ? std::vector<std::shared_ptr<Tensor>>{input_tensors[0],
-                                                   parameters_[kParamWeightName],
-                                                   parameters_[kParamBiasName]}
-            : std::vector<std::shared_ptr<Tensor>>{
-                  input_tensors[0], parameters_[kParamWeightName]});
+  return std::make_shared<autograd::Conv2d>(stride_, padding_, groups_)
+      ->Apply(bias_
+                  ? std::vector<
+                        std::shared_ptr<Tensor>>{input_tensors[0],
+                                                 parameters_[kParamWeightName],
+                                                 parameters_[kParamBiasName]}
+                  : std::vector<std::shared_ptr<Tensor>>{
+                        input_tensors[0], parameters_[kParamWeightName]});
 }
 
 bool Conv2d::has_bias() const { return bias_; }

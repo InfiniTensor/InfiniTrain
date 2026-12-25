@@ -13,7 +13,8 @@
 //   end_h   = ceil((i + 1) * H / output_size)
 //   window_h = end_h - start_h  (analogous for W)
 //   Forward:  out(n,c,oh,ow) = mean over [start_h,end_h) x [start_w,end_w)
-//   Backward: grad_input(n,c,ih,iw) += grad_output(n,c,oh,ow) / (window_h*window_w)
+//   Backward: grad_input(n,c,ih,iw) += grad_output(n,c,oh,ow) /
+//   (window_h*window_w)
 //             for each (oh,ow) window that contains (ih,iw).
 
 #include <cstdint>
@@ -94,8 +95,7 @@ std::shared_ptr<Tensor> AdaptiveAvgPool2dBackward(
   for (int64_t n = 0; n < N; ++n) {
     for (int64_t c = 0; c < C; ++c) {
       float *gi_ch = gi_data + ((n * C + c) * H) * W;
-      const float *go_ch =
-          go_data + ((n * C + c) * output_size) * output_size;
+      const float *go_ch = go_data + ((n * C + c) * output_size) * output_size;
       for (int64_t oh = 0; oh < output_size; ++oh) {
         const int64_t hs = AdaptiveStart(oh, H, output_size);
         const int64_t he = AdaptiveEnd(oh, H, output_size);
@@ -120,7 +120,7 @@ std::shared_ptr<Tensor> AdaptiveAvgPool2dBackward(
 
 }  // namespace infini_train::kernels::cpu
 
-#define REGISTER_CPU_ADAPTIVE_AVG_POOL2D_KERNEL(kernel_name)            \
+#define REGISTER_CPU_ADAPTIVE_AVG_POOL2D_KERNEL(kernel_name)           \
   REGISTER_KERNEL(infini_train::Device::DeviceType::kCPU, kernel_name, \
                   infini_train::kernels::cpu::kernel_name)
 

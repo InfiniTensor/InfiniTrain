@@ -7,16 +7,18 @@
 #include <cstdio>
 #include <fstream>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include "gflags/gflags.h"
+#include "glog/flags.h"
 #include "glog/logging.h"
 
+#include "infini_train/include/autograd/adaptiveavgpool2d.h"
+#include "infini_train/include/autograd/maxpool2d.h"
 #include "infini_train/include/autograd/relu.h"
 #include "infini_train/include/autograd/relu6.h"
-#include "infini_train/include/autograd/maxpool2d.h"
-#include "infini_train/include/autograd/adaptiveavgpool2d.h"
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
@@ -35,17 +37,25 @@ struct Summary {
 
   void BeginCase() { case_start_failures = failed_checks; }
   void EndCase() {
-    if (failed_checks == case_start_failures) { ++passed_cases; }
-    else { ++failed_cases; }
+    if (failed_checks == case_start_failures) {
+      ++passed_cases;
+    } else {
+      ++failed_cases;
+    }
   }
   void Record(bool ok) {
-    if (ok) { ++passed_checks; }
-    else { ++failed_checks; }
+    if (ok) {
+      ++passed_checks;
+    } else {
+      ++failed_checks;
+    }
   }
   void Print(int cases_run) const {
     std::printf("\n=== %d cases run ===\n", cases_run);
-    std::printf("=== SUMMARY: %d passed, %d failed (checks: %d passed, %d failed) ===\n",
-                passed_cases, failed_cases, passed_checks, failed_checks);
+    std::printf(
+        "=== SUMMARY: %d passed, %d failed (checks: %d passed, %d failed) "
+        "===\n",
+        passed_cases, failed_cases, passed_checks, failed_checks);
   }
   int ExitCode() const { return failed_checks == 0 ? 0 : 1; }
 };
@@ -69,7 +79,8 @@ bool CudaUnavailable() {
   // Entering a CUDA DeviceGuard goes through cudaSetDevice (runtime API) and
   // performs that initialization implicitly.
   core::DeviceGuard guard(Device(Device::DeviceType::kCUDA, 0));
-  return core::GetDeviceGuardImpl(Device::DeviceType::kCUDA)->DeviceCount() <= 0;
+  return core::GetDeviceGuardImpl(Device::DeviceType::kCUDA)->DeviceCount() <=
+         0;
 }
 
 std::vector<float> LoadBin(const std::string &path) {
@@ -86,12 +97,14 @@ std::vector<float> LoadBin(const std::string &path) {
 std::shared_ptr<Tensor> MakeTensor(const std::vector<int64_t> &dims,
                                    const std::vector<float> &data,
                                    bool requires_grad, Device device) {
-  auto t = std::make_shared<Tensor>(data.data(), dims, DataType::kFLOAT32,
-                                    device);
+  auto t =
+      std::make_shared<Tensor>(data.data(), dims, DataType::kFLOAT32, device);
   // H2D is async; the host-side `data` may be a temporary, so wait for the
   // copy before it can go out of scope (CPU impl is a no-op).
   core::GetDeviceGuardImpl(device.type())->SynchronizeDevice(device);
-  if (requires_grad) { t = t->RequiresGrad(); }
+  if (requires_grad) {
+    t = t->RequiresGrad();
+  }
   return t;
 }
 
@@ -151,10 +164,11 @@ int main(int argc, char **argv) {
     std::vector<float> ones(out->NumElements(), 1.0f);
     out->Backward(MakeTensor(out->Dims(), ones, false, device));
     auto gi = x->grad();
-    if (gi) summary.Record(Compare(
-        "grad_input", static_cast<float *>(ToHost(gi)->DataPtr()),
-        LoadBin(ref + "/relu_basic/grad_input.bin").data(),
-        x->NumElements()));
+    if (gi)
+      summary.Record(Compare("grad_input",
+                             static_cast<float *>(ToHost(gi)->DataPtr()),
+                             LoadBin(ref + "/relu_basic/grad_input.bin").data(),
+                             x->NumElements()));
     summary.EndCase();
     cases++;
   }
@@ -173,10 +187,11 @@ int main(int argc, char **argv) {
     std::vector<float> ones(out->NumElements(), 1.0f);
     out->Backward(MakeTensor(out->Dims(), ones, false, device));
     auto gi = x->grad();
-    if (gi) summary.Record(Compare(
-        "grad_input", static_cast<float *>(ToHost(gi)->DataPtr()),
-        LoadBin(ref + "/relu6_basic/grad_input.bin").data(),
-        x->NumElements()));
+    if (gi)
+      summary.Record(
+          Compare("grad_input", static_cast<float *>(ToHost(gi)->DataPtr()),
+                  LoadBin(ref + "/relu6_basic/grad_input.bin").data(),
+                  x->NumElements()));
     summary.EndCase();
     cases++;
   }
@@ -188,9 +203,10 @@ int main(int argc, char **argv) {
     auto x = MakeTensor({2, 4, 9, 9},
                         LoadBin(ref + "/maxpool2d_3x3_s2_p1/input.bin"), true,
                         device);
-    auto out = std::make_shared<autograd::MaxPool2d>(/*kH=*/3, /*kW=*/3,
-                                                      /*stride=*/2, /*padding=*/1)
-                   ->Apply({x})[0];
+    auto out =
+        std::make_shared<autograd::MaxPool2d>(/*kH=*/3, /*kW=*/3,
+                                              /*stride=*/2, /*padding=*/1)
+            ->Apply({x})[0];
     auto ref_out = LoadBin(ref + "/maxpool2d_3x3_s2_p1/output.bin");
     summary.Record(Compare("forward",
                            static_cast<float *>(ToHost(out)->DataPtr()),
@@ -198,10 +214,11 @@ int main(int argc, char **argv) {
     std::vector<float> ones(out->NumElements(), 1.0f);
     out->Backward(MakeTensor(out->Dims(), ones, false, device));
     auto gi = x->grad();
-    if (gi) summary.Record(Compare(
-        "grad_input", static_cast<float *>(ToHost(gi)->DataPtr()),
-        LoadBin(ref + "/maxpool2d_3x3_s2_p1/grad_input.bin").data(),
-        x->NumElements()));
+    if (gi)
+      summary.Record(
+          Compare("grad_input", static_cast<float *>(ToHost(gi)->DataPtr()),
+                  LoadBin(ref + "/maxpool2d_3x3_s2_p1/grad_input.bin").data(),
+                  x->NumElements()));
     summary.EndCase();
     cases++;
   }
@@ -213,8 +230,8 @@ int main(int argc, char **argv) {
     auto x = MakeTensor({2, 4, 8, 8},
                         LoadBin(ref + "/adaptiveavgpool2d_out1/input.bin"),
                         true, device);
-    auto out =
-        std::make_shared<autograd::AdaptiveAvgPool2d>(/*output_size=*/1)->Apply({x})[0];
+    auto out = std::make_shared<autograd::AdaptiveAvgPool2d>(/*output_size=*/1)
+                   ->Apply({x})[0];
     auto ref_out = LoadBin(ref + "/adaptiveavgpool2d_out1/output.bin");
     summary.Record(Compare("forward",
                            static_cast<float *>(ToHost(out)->DataPtr()),
@@ -222,10 +239,11 @@ int main(int argc, char **argv) {
     std::vector<float> ones(out->NumElements(), 1.0f);
     out->Backward(MakeTensor(out->Dims(), ones, false, device));
     auto gi = x->grad();
-    if (gi) summary.Record(Compare(
-        "grad_input", static_cast<float *>(ToHost(gi)->DataPtr()),
-        LoadBin(ref + "/adaptiveavgpool2d_out1/grad_input.bin").data(),
-        x->NumElements()));
+    if (gi)
+      summary.Record(Compare(
+          "grad_input", static_cast<float *>(ToHost(gi)->DataPtr()),
+          LoadBin(ref + "/adaptiveavgpool2d_out1/grad_input.bin").data(),
+          x->NumElements()));
     summary.EndCase();
     cases++;
   }

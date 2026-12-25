@@ -1,12 +1,12 @@
 #include "infini_train/include/rng.h"
 
-#include <locale>
-#include <ostream>
 #include <sstream>
 #include <string>
 #include <string_view>
 
 #include "glog/logging.h"
+
+#include <locale>
 
 namespace infini_train::rng {
 

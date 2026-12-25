@@ -28,15 +28,14 @@ inline std::shared_ptr<infini_train::LRScheduler> MakeCosineLRScheduler(
   const int64_t total_steps = epochs * steps_per_epoch;
   return infini_train::LRScheduler::Create<
       infini_train::lr_schedulers::LambdaLR>(
-      optimizer,
-      infini_train::lr_schedulers::LambdaLR::LambdaFunc{
-          [total_steps](int64_t step) {
-            const double progress =
-                static_cast<double>(step) / static_cast<double>(total_steps);
-            const double clamped = std::min(progress, 1.0);
-            return static_cast<float>(
-                0.5 * (1.0 + std::cos(std::numbers::pi * clamped)));
-          }});
+      optimizer, infini_train::lr_schedulers::LambdaLR::LambdaFunc{
+                     [total_steps](int64_t step) {
+                       const double progress = static_cast<double>(step) /
+                                               static_cast<double>(total_steps);
+                       const double clamped = std::min(progress, 1.0);
+                       return static_cast<float>(
+                           0.5 * (1.0 + std::cos(std::numbers::pi * clamped)));
+                     }});
 }
 
 }  // namespace cifar10

@@ -1,11 +1,17 @@
 #include "example/cifar10/mobilenetv2.h"
 
+#include <stddef.h>
+#include <stdint.h>
+
 #include <memory>
+#include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include "glog/logging.h"
 
+#include "infini_train/include/nn/modules/adaptiveavgpool2d.h"
 #include "infini_train/include/nn/modules/add.h"
 #include "infini_train/include/nn/modules/batchnorm2d.h"
 #include "infini_train/include/nn/modules/container.h"
@@ -14,7 +20,6 @@
 #include "infini_train/include/nn/modules/linear.h"
 #include "infini_train/include/nn/modules/module.h"
 #include "infini_train/include/nn/modules/relu6.h"
-#include "infini_train/include/nn/modules/adaptiveavgpool2d.h"
 
 namespace nn = infini_train::nn;
 using TensorPtr = std::shared_ptr<infini_train::Tensor>;
@@ -48,7 +53,8 @@ class ConvBNReLU : public nn::Module {
 // ---------------------------------------------------------------------------
 class InvertedResidual : public nn::Module {
  public:
-  InvertedResidual(int64_t inp, int64_t oup, int64_t stride, int64_t expand_ratio) {
+  InvertedResidual(int64_t inp, int64_t oup, int64_t stride,
+                   int64_t expand_ratio) {
     stride_ = stride;
     use_res_connect_ = (stride == 1 && inp == oup);
     int64_t hidden_dim = inp * expand_ratio;
@@ -59,11 +65,13 @@ class InvertedResidual : public nn::Module {
           inp, hidden_dim, /*kernel_size=*/1, /*stride=*/1, /*groups=*/1);
     }
     // Depthwise: 3x3, groups=hidden_dim
-    modules_["depthwise"] = std::make_shared<ConvBNReLU>(
-        hidden_dim, hidden_dim, /*kernel_size=*/3, stride, /*groups=*/hidden_dim);
+    modules_["depthwise"] =
+        std::make_shared<ConvBNReLU>(hidden_dim, hidden_dim, /*kernel_size=*/3,
+                                     stride, /*groups=*/hidden_dim);
     // Project: 1x1 pointwise, no activation
     modules_["project_conv"] = std::make_shared<nn::Conv2d>(
-        hidden_dim, oup, std::vector<int64_t>{1, 1}, /*stride=*/1, /*padding=*/0,
+        hidden_dim, oup, std::vector<int64_t>{1, 1}, /*stride=*/1,
+        /*padding=*/0,
         /*groups=*/1, /*bias=*/false);
     modules_["project_bn"] = std::make_shared<nn::BatchNorm2d>(oup);
     modules_["add"] = std::make_shared<nn::Add>();
@@ -99,7 +107,8 @@ static std::shared_ptr<nn::Module> MakeInvertedResidualStage(
   std::vector<std::shared_ptr<nn::Module>> blocks;
   for (int64_t i = 0; i < num_blocks; ++i) {
     int64_t s = (i == 0) ? stride : 1;
-    blocks.push_back(std::make_shared<InvertedResidual>(inp, oup, s, expand_ratio));
+    blocks.push_back(
+        std::make_shared<InvertedResidual>(inp, oup, s, expand_ratio));
     inp = oup;  // subsequent blocks have inp == oup
   }
   return std::make_shared<nn::Sequential>(std::move(blocks));
@@ -119,15 +128,12 @@ MobileNetV2::MobileNetV2() {
 
   // InvertedResidual stages
   // Config table: (t, c, n, s)
-  struct StageCfg { int64_t t, c, n, s; };
+  struct StageCfg {
+    int64_t t, c, n, s;
+  };
   std::vector<StageCfg> cfg = {
-    {1,  16, 1, 1},
-    {6,  24, 2, 2},
-    {6,  32, 3, 2},
-    {6,  64, 4, 2},
-    {6,  96, 3, 1},
-    {6, 160, 3, 2},
-    {6, 320, 1, 1},
+      {1, 16, 1, 1}, {6, 24, 2, 2},  {6, 32, 3, 2},  {6, 64, 4, 2},
+      {6, 96, 3, 1}, {6, 160, 3, 2}, {6, 320, 1, 1},
   };
 
   std::string stage_name;
@@ -139,8 +145,9 @@ MobileNetV2::MobileNetV2() {
   }
 
   // Tail: Conv(input_channel, 1280, 1) + BN + ReLU6
-  modules_["tail"] = std::make_shared<ConvBNReLU>(
-      input_channel, last_channel, /*kernel_size=*/1, /*stride=*/1, /*groups=*/1);
+  modules_["tail"] = std::make_shared<ConvBNReLU>(input_channel, last_channel,
+                                                  /*kernel_size=*/1,
+                                                  /*stride=*/1, /*groups=*/1);
 
   // Classifier head
   modules_["avgpool"] = std::make_shared<nn::AdaptiveAvgPool2d>(1);
@@ -155,8 +162,8 @@ std::vector<TensorPtr> MobileNetV2::Forward(const std::vector<TensorPtr> &x) {
     out = (*modules_["stage" + std::to_string(i)])(out);
   }
   out = (*modules_["tail"])(out);
-  out = (*modules_["avgpool"])(out);   // (N,1280,1,1)
-  out = (*modules_["flatten"])(out);   // (N,1280)
-  out = (*modules_["fc"])(out);        // (N,10)
+  out = (*modules_["avgpool"])(out);  // (N,1280,1,1)
+  out = (*modules_["flatten"])(out);  // (N,1280)
+  out = (*modules_["fc"])(out);       // (N,10)
   return out;
 }

@@ -1,13 +1,13 @@
 #include "example/cifar10/rng_state.h"
 
+#include <stddef.h>
+
 #include <algorithm>
 #include <cstdint>
 #include <filesystem>
 #include <format>
 #include <fstream>
 #include <iterator>
-#include <locale>
-#include <ostream>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -15,6 +15,8 @@
 #include "glog/logging.h"
 
 #include "infini_train/include/checkpoint/constants.h"
+
+#include <locale>
 
 namespace cifar10 {
 namespace {
@@ -24,7 +26,7 @@ constexpr char kRNGStateKey[] = "mt19937_state";
 constexpr char kShuffleIndicesFilename[] = "idx.bin";
 
 std::string ExtractQuotedValue(const std::string &content,
-                              const std::string &key) {
+                               const std::string &key) {
   const auto key_pos = content.find("\"" + key + "\"");
   if (key_pos == std::string::npos) {
     return "";

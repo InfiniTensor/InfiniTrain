@@ -20,8 +20,7 @@ class AdaptiveAvgPool2d : public CloneableModule<AdaptiveAvgPool2d> {
  public:
   static constexpr char kType[] = "AdaptiveAvgPool2d";
 
-  explicit AdaptiveAvgPool2d(int64_t output_size,
-                             Device device = Device());
+  explicit AdaptiveAvgPool2d(int64_t output_size, Device device = Device());
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
 

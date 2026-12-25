@@ -20,13 +20,10 @@
 
 namespace infini_train::kernels::cuda {
 
-__global__ void SGDStepKernel(
-    float *param,
-    const float *grad,
-    float *momentum_buf,
-    int64_t n,
-    float lr, float momentum, float weight_decay,
-    float dampening, float nesterov_f) {
+__global__ void SGDStepKernel(float *param, const float *grad,
+                              float *momentum_buf, int64_t n, float lr,
+                              float momentum, float weight_decay,
+                              float dampening, float nesterov_f) {
   int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (idx >= n) return;
 
@@ -48,9 +45,9 @@ __global__ void SGDStepKernel(
 
 void SGDStep(const std::shared_ptr<Tensor> &param,
              const std::shared_ptr<Tensor> &grad,
-             const std::shared_ptr<Tensor> &momentum_buf,
-             float lr, float momentum, float weight_decay,
-             float dampening, float nesterov_f) {
+             const std::shared_ptr<Tensor> &momentum_buf, float lr,
+             float momentum, float weight_decay, float dampening,
+             float nesterov_f) {
   int64_t n = param->NumElements();
   int threads = 256;
   int blocks = (n + threads - 1) / threads;
@@ -60,20 +57,19 @@ void SGDStep(const std::shared_ptr<Tensor> &param,
           core::GetDeviceGuardImpl(device.type())->GetStream(device))
           ->cuda_stream();
 
-  float *buf_ptr = momentum_buf
-                       ? static_cast<float *>(momentum_buf->DataPtr())
-                       : nullptr;
+  float *buf_ptr =
+      momentum_buf ? static_cast<float *>(momentum_buf->DataPtr()) : nullptr;
 
   SGDStepKernel<<<blocks, threads, 0, cuda_stream>>>(
       static_cast<float *>(param->DataPtr()),
-      static_cast<const float *>(grad->DataPtr()),
-      buf_ptr, n, lr, momentum, weight_decay, dampening, nesterov_f);
+      static_cast<const float *>(grad->DataPtr()), buf_ptr, n, lr, momentum,
+      weight_decay, dampening, nesterov_f);
   CUDA_CHECK(cudaGetLastError());
 }
 
 }  // namespace infini_train::kernels::cuda
 
-#define REGISTER_CUDA_SGD_KERNEL(kernel_name)                          \
+#define REGISTER_CUDA_SGD_KERNEL(kernel_name)                           \
   REGISTER_KERNEL(infini_train::Device::DeviceType::kCUDA, kernel_name, \
                   infini_train::kernels::cuda::kernel_name)
 

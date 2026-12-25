@@ -4,7 +4,6 @@
 #include <vector>
 
 #include "infini_train/include/autograd/adaptiveavgpool2d.h"
-#include "infini_train/include/tensor.h"
 
 namespace infini_train::nn {
 AdaptiveAvgPool2d::AdaptiveAvgPool2d(int64_t output_size, Device device)

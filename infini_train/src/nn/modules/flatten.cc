@@ -1,7 +1,8 @@
 #include "infini_train/include/nn/modules/flatten.h"
 
+#include "glog/logging.h"
+
 #include "infini_train/include/autograd/flatten.h"
-#include "infini_train/include/tensor.h"
 
 namespace infini_train::nn {
 

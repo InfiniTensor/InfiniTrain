@@ -1,9 +1,8 @@
-#include <stddef.h>
 #include <stdint.h>
 
-#include <locale>
+#include <initializer_list>
 #include <memory>
-#include <ostream>
+#include <random>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -18,6 +17,8 @@
 
 #include "tests/common/test_utils.h"
 
+#include <locale>
+
 using namespace infini_train;
 
 namespace {
@@ -26,8 +27,8 @@ namespace {
 // backward, so recomputation must replay the exact same RNG state.
 std::vector<std::shared_ptr<Tensor>> RandomScaleForward(
     const std::vector<std::shared_ptr<Tensor>> &inputs) {
-  auto noise = std::make_shared<Tensor>(inputs[0]->Dims(), DataType::kFLOAT32,
-                                        Device());
+  auto noise =
+      std::make_shared<Tensor>(inputs[0]->Dims(), DataType::kFLOAT32, Device());
   noise->Uniform(0.5f, 1.5f);
   return {inputs[0] * noise};
 }
@@ -91,9 +92,8 @@ TEST_P(RNGStateCheckpointTest, PreserveRNGStateReplaysRandomForward) {
   for (bool reentrant : {false, true}) {
     SCOPED_TRACE(::testing::Message() << "reentrant=" << reentrant);
     const auto state = rng::GetGlobalRNGState();
-    auto expected_noise =
-        std::make_shared<Tensor>(std::vector<int64_t>{8}, DataType::kFLOAT32,
-                                 Device());
+    auto expected_noise = std::make_shared<Tensor>(
+        std::vector<int64_t>{8}, DataType::kFLOAT32, Device());
     expected_noise->Uniform(0.5f, 1.5f);
     const auto expected = ToFloatVector(expected_noise);
     rng::SetGlobalRNGState(state);
@@ -105,9 +105,9 @@ TEST_P(RNGStateCheckpointTest, PreserveRNGStateReplaysRandomForward) {
                                          DataType::kFLOAT32, GetDevice());
     ones->Fill(1.0f);
 
-    auto outputs = utils::checkpoint::Checkpoint(
-        RandomScaleForward, {input}, reentrant,
-        /*preserve_rng_state=*/true);
+    auto outputs =
+        utils::checkpoint::Checkpoint(RandomScaleForward, {input}, reentrant,
+                                      /*preserve_rng_state=*/true);
     ASSERT_EQ(outputs.size(), 1u);
     // The entry-level guard restores the surrounding RNG stream.
     EXPECT_EQ(rng::GetGlobalRNGState(), state);

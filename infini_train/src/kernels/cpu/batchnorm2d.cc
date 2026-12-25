@@ -60,12 +60,11 @@ namespace infini_train::kernels::cpu {
 // Forward
 // ---------------------------------------------------------------------------
 std::vector<std::shared_ptr<Tensor>> BatchNorm2dForward(
-    const std::shared_ptr<Tensor> &input,
-    const std::shared_ptr<Tensor> &weight,
+    const std::shared_ptr<Tensor> &input, const std::shared_ptr<Tensor> &weight,
     const std::shared_ptr<Tensor> &bias,
     const std::shared_ptr<Tensor> &running_mean,
-    const std::shared_ptr<Tensor> &running_var,
-    float eps, float momentum, bool training) {
+    const std::shared_ptr<Tensor> &running_var, float eps, float momentum,
+    bool training) {
   const auto &idims = input->Dims();
   CHECK_EQ(idims.size(), 4);
   const int64_t N = idims[0], C = idims[1], H = idims[2], W = idims[3];
@@ -94,10 +93,10 @@ std::vector<std::shared_ptr<Tensor>> BatchNorm2dForward(
   std::shared_ptr<Tensor> rstd_tensor;
 
   if (training) {
-    mean_tensor = std::make_shared<Tensor>(
-        std::vector<int64_t>{C}, DataType::kFLOAT32);
-    rstd_tensor = std::make_shared<Tensor>(
-        std::vector<int64_t>{C}, DataType::kFLOAT32);
+    mean_tensor =
+        std::make_shared<Tensor>(std::vector<int64_t>{C}, DataType::kFLOAT32);
+    rstd_tensor =
+        std::make_shared<Tensor>(std::vector<int64_t>{C}, DataType::kFLOAT32);
     float *mean_data = static_cast<float *>(mean_tensor->DataPtr());
     float *rstd_data = static_cast<float *>(rstd_tensor->DataPtr());
 
@@ -106,7 +105,9 @@ std::vector<std::shared_ptr<Tensor>> BatchNorm2dForward(
       double sum = 0.0;
       for (int64_t n = 0; n < N; ++n) {
         const float *x_ch = in_data + ((n * C + c) * H) * W;
-        for (int64_t i = 0; i < H * W; ++i) { sum += x_ch[i]; }
+        for (int64_t i = 0; i < H * W; ++i) {
+          sum += x_ch[i];
+        }
       }
       float mean = static_cast<float>(sum / M);
       mean_data[c] = mean;
@@ -139,9 +140,9 @@ std::vector<std::shared_ptr<Tensor>> BatchNorm2dForward(
       // --- update running stats (side effect, no autograd) ---
       // running_var update uses unbiased variance (Bessel correction):
       //   unbiased_var = var * M / (M - 1)
-      float unbiased_var = (M > 1) ? var * static_cast<float>(M) /
-                                         static_cast<float>(M - 1)
-                                   : var;
+      float unbiased_var =
+          (M > 1) ? var * static_cast<float>(M) / static_cast<float>(M - 1)
+                  : var;
       rm_data[c] = (1.0f - momentum) * rm_data[c] + momentum * mean;
       rv_data[c] = (1.0f - momentum) * rv_data[c] + momentum * unbiased_var;
     }
@@ -175,11 +176,9 @@ std::vector<std::shared_ptr<Tensor>> BatchNorm2dForward(
 // ---------------------------------------------------------------------------
 std::shared_ptr<Tensor> BatchNorm2dBackwardInput(
     const std::shared_ptr<Tensor> &grad_output,
-    const std::shared_ptr<Tensor> &weight,
-    const std::shared_ptr<Tensor> &input,
+    const std::shared_ptr<Tensor> &weight, const std::shared_ptr<Tensor> &input,
     const std::shared_ptr<Tensor> &mean,
-    const std::shared_ptr<Tensor> &rstd_or_var,
-    float eps, bool training) {
+    const std::shared_ptr<Tensor> &rstd_or_var, float eps, bool training) {
   const auto &idims = input->Dims();
   CHECK_EQ(idims.size(), 4);
   const int64_t N = idims[0], C = idims[1], H = idims[2], W = idims[3];
@@ -223,7 +222,8 @@ std::shared_ptr<Tensor> BatchNorm2dBackwardInput(
       float s_dxhat = static_cast<float>(sum_dxhat);
       float s_dxhat_xhat = static_cast<float>(sum_dxhat_xhat);
 
-      // Pass 2: dx = (rstd / M) * (M * dx_hat - sum_dxhat - x_hat * sum_dxhat_xhat)
+      // Pass 2: dx = (rstd / M) * (M * dx_hat - sum_dxhat - x_hat *
+      // sum_dxhat_xhat)
       float scale = rstd_c * inv_M;
       for (int64_t n = 0; n < N; ++n) {
         const int64_t base = ((n * C + c) * H) * W;
@@ -233,8 +233,8 @@ std::shared_ptr<Tensor> BatchNorm2dBackwardInput(
         for (int64_t i = 0; i < H * W; ++i) {
           float dx_hat = go_ch[i] * gamma;
           float x_hat = (x_ch[i] - mean_c) * rstd_c;
-          gi_ch[i] = scale * (static_cast<float>(M) * dx_hat - s_dxhat
-                              - x_hat * s_dxhat_xhat);
+          gi_ch[i] = scale * (static_cast<float>(M) * dx_hat - s_dxhat -
+                              x_hat * s_dxhat_xhat);
         }
       }
     }
@@ -265,16 +265,14 @@ std::shared_ptr<Tensor> BatchNorm2dBackwardInput(
 // ---------------------------------------------------------------------------
 std::shared_ptr<Tensor> BatchNorm2dBackwardWeight(
     const std::shared_ptr<Tensor> &grad_output,
-    const std::shared_ptr<Tensor> &input,
-    const std::shared_ptr<Tensor> &mean,
-    const std::shared_ptr<Tensor> &rstd_or_var,
-    float eps, bool training) {
+    const std::shared_ptr<Tensor> &input, const std::shared_ptr<Tensor> &mean,
+    const std::shared_ptr<Tensor> &rstd_or_var, float eps, bool training) {
   const auto &idims = input->Dims();
   CHECK_EQ(idims.size(), 4);
   const int64_t N = idims[0], C = idims[1], H = idims[2], W = idims[3];
 
-  auto grad_weight = std::make_shared<Tensor>(
-      std::vector<int64_t>{C}, DataType::kFLOAT32);
+  auto grad_weight =
+      std::make_shared<Tensor>(std::vector<int64_t>{C}, DataType::kFLOAT32);
   grad_weight->Fill(0.0f);
 
   const float *go_data = static_cast<const float *>(grad_output->DataPtr());
@@ -317,8 +315,8 @@ std::shared_ptr<Tensor> BatchNorm2dBackwardBias(
   CHECK_EQ(gdims.size(), 4);
   const int64_t N = gdims[0], C = gdims[1], H = gdims[2], W = gdims[3];
 
-  auto grad_bias = std::make_shared<Tensor>(
-      std::vector<int64_t>{C}, DataType::kFLOAT32);
+  auto grad_bias =
+      std::make_shared<Tensor>(std::vector<int64_t>{C}, DataType::kFLOAT32);
   grad_bias->Fill(0.0f);
 
   const float *go_data = static_cast<const float *>(grad_output->DataPtr());
@@ -328,7 +326,9 @@ std::shared_ptr<Tensor> BatchNorm2dBackwardBias(
     double sum = 0.0;
     for (int64_t n = 0; n < N; ++n) {
       const float *go_ch = go_data + ((n * C + c) * H) * W;
-      for (int64_t i = 0; i < H * W; ++i) { sum += go_ch[i]; }
+      for (int64_t i = 0; i < H * W; ++i) {
+        sum += go_ch[i];
+      }
     }
     gb_data[c] = static_cast<float>(sum);
   }
@@ -341,8 +341,8 @@ std::shared_ptr<Tensor> BatchNorm2dBackwardBias(
 // ---------------------------------------------------------------------------
 // Register CPU kernels with the Dispatcher.
 // ---------------------------------------------------------------------------
-#define REGISTER_CPU_BATCHNORM2D_KERNEL(kernel_name)                     \
-  REGISTER_KERNEL(infini_train::Device::DeviceType::kCPU, kernel_name,   \
+#define REGISTER_CPU_BATCHNORM2D_KERNEL(kernel_name)                   \
+  REGISTER_KERNEL(infini_train::Device::DeviceType::kCPU, kernel_name, \
                   infini_train::kernels::cpu::kernel_name)
 
 REGISTER_CPU_BATCHNORM2D_KERNEL(BatchNorm2dForward)

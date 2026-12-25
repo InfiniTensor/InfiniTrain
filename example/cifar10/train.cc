@@ -1,28 +1,30 @@
 // CIFAR-10 training with ResNet-18 on InfiniTrain.
-// Usage: ./cifar10_train --data_dir /data/cifar10_data --epochs 20 --bs 128 --lr 0.1 --device cpu
+// Usage: ./cifar10_train --data_dir /data/cifar10_data --epochs 20 --bs 128
+// --lr 0.1 --device cpu
 // DDP: ./build/infini_run --nnodes=1 --nproc_per_node=2 \
 //   ./build/cifar10_train --device cuda --bs 128 \
 //   --data_dir /data/cifar10_data
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
-#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <memory>
 #include <numeric>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "gflags/gflags.h"
+#include "glog/flags.h"
 #include "glog/logging.h"
 
 #include "infini_train/include/autograd/grad_mode.h"
 #include "infini_train/include/checkpoint/checkpoint.h"
 #include "infini_train/include/checkpoint/checkpoint_manager.h"
-#include "infini_train/include/checkpoint/constants.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/lr_scheduler.h"
@@ -65,7 +67,7 @@ namespace nn = infini_train::nn;
 
 // CIFAR-10 normalization (standard constants)
 static const float kMean[3] = {0.4914f, 0.4822f, 0.4465f};
-static const float kStd[3]  = {0.2470f, 0.2435f, 0.2616f};
+static const float kStd[3] = {0.2470f, 0.2435f, 0.2616f};
 
 // ---------------------------------------------------------------------------
 // CIFAR-10 dataset: loads raw .bin into memory
@@ -95,15 +97,16 @@ struct CIFAR10Dataset {
     labels.resize(lsz / sizeof(int64_t));
     fl.read(reinterpret_cast<char *>(labels.data()), lsz);
     CHECK_EQ(labels.size(), N);
-    LOG(INFO) << "loaded " << (train ? "train" : "test") << ": " << N << " samples";
+    LOG(INFO) << "loaded " << (train ? "train" : "test") << ": " << N
+              << " samples";
   }
 
   // Build a batch tensor with augmentation (train) or plain normalize (eval)
-  std::shared_ptr<Tensor> get_batch(const std::vector<int> &indices, bool augment,
-                                     std::mt19937 &rng) {
+  std::shared_ptr<Tensor> get_batch(const std::vector<int> &indices,
+                                    bool augment, std::mt19937 &rng) {
     const int B = indices.size();
-    auto tensor = std::make_shared<Tensor>(
-        std::vector<int64_t>{B, C, H, W}, DataType::kFLOAT32, Device());
+    auto tensor = std::make_shared<Tensor>(std::vector<int64_t>{B, C, H, W},
+                                           DataType::kFLOAT32, Device());
     float *data = static_cast<float *>(tensor->DataPtr());
     std::uniform_real_distribution<float> flip(0.0f, 1.0f);
     for (int b = 0; b < B; ++b) {
@@ -111,18 +114,23 @@ struct CIFAR10Dataset {
       const float *src = &images[idx * C * H * W];
       // random crop with padding 4
       int ph = 0, pw = 0;
-      if (augment) { ph = 4; pw = 4; }
+      if (augment) {
+        ph = 4;
+        pw = 4;
+      }
       // padded buffer (H+2*ph, W+2*pw), init with reflection or zero
       int Hp = H + 2 * ph, Wp = W + 2 * pw;
       std::vector<float> pad(C * Hp * Wp, 0.0f);
       for (int c = 0; c < C; ++c)
         for (int h = 0; h < H; ++h)
-          std::memcpy(&pad[(c*Hp + h+ph)*Wp + pw], &src[(c*H+h)*W], W*sizeof(float));
+          std::memcpy(&pad[(c * Hp + h + ph) * Wp + pw], &src[(c * H + h) * W],
+                      W * sizeof(float));
       // random crop offset
       int oh = 0, ow = 0;
       if (augment) {
-        std::uniform_int_distribution<int> d(0, 2*ph);
-        oh = d(rng); ow = d(rng);
+        std::uniform_int_distribution<int> d(0, 2 * ph);
+        oh = d(rng);
+        ow = d(rng);
       }
       // random horizontal flip
       bool do_flip = augment && (flip(rng) < 0.5f);
@@ -130,11 +138,11 @@ struct CIFAR10Dataset {
         for (int h = 0; h < H; ++h) {
           for (int w = 0; w < W; ++w) {
             int sh = h + oh, sw = w + ow;
-            float v = pad[(c*Hp + sh)*Wp + sw];
-            if (do_flip) v = pad[(c*Hp + sh)*Wp + (Wp - 1 - sw)];
+            float v = pad[(c * Hp + sh) * Wp + sw];
+            if (do_flip) v = pad[(c * Hp + sh) * Wp + (Wp - 1 - sw)];
             // normalize
             v = (v / 255.0f - kMean[c]) / kStd[c];
-            data[((b*C + c)*H + h)*W + w] = v;
+            data[((b * C + c) * H + h) * W + w] = v;
           }
         }
       }
@@ -144,8 +152,8 @@ struct CIFAR10Dataset {
 
   std::shared_ptr<Tensor> get_labels(const std::vector<int> &indices) {
     const int B = indices.size();
-    auto tensor = std::make_shared<Tensor>(
-        std::vector<int64_t>{B}, DataType::kINT64, Device());
+    auto tensor = std::make_shared<Tensor>(std::vector<int64_t>{B},
+                                           DataType::kINT64, Device());
     int64_t *data = static_cast<int64_t *>(tensor->DataPtr());
     for (int b = 0; b < B; ++b) data[b] = labels[indices[b]];
     return tensor;
@@ -201,11 +209,11 @@ int main(int argc, char **argv) {
   CHECK_GT(FLAGS_bs, 0);
   const int global_bs = FLAGS_bs * ddp_size;
 
-  Device device = FLAGS_device == "cpu"
-                      ? Device()
-                      : Device(Device::DeviceType::kCUDA,
-                               nn::parallel::global::GetDeviceIndex(
-                                   rank.thread_rank()));
+  Device device =
+      FLAGS_device == "cpu"
+          ? Device()
+          : Device(Device::DeviceType::kCUDA,
+                   nn::parallel::global::GetDeviceIndex(rank.thread_rank()));
   CHECK(!rank.IsParallel() || !device.IsCPU())
       << "DDP requires --device cuda when WORLD_SIZE > 1";
   Device cpu_device = Device();
@@ -235,8 +243,8 @@ int main(int argc, char **argv) {
   if (rank.IsParallel()) {
     nn::parallel::DistributedDataParallelConfig ddp_config;
     ddp_config.zero_stage = 0;
-    ddp = std::make_shared<nn::parallel::DistributedDataParallel>(
-        model, rank, ddp_config);
+    ddp = std::make_shared<nn::parallel::DistributedDataParallel>(model, rank,
+                                                                  ddp_config);
     // No parameter broadcast needed: nn::init uses deterministic per-thread
     // generators seeded from rng::kGlobalRNGSeed (init.cc:51), so both ranks
     // build identical parameters/buffers; DDP's reducer averages gradients
@@ -253,7 +261,9 @@ int main(int argc, char **argv) {
     eval_model = ddp->module();
   }
   auto optimizer = std::make_shared<optimizers::SGD>(
-      model->NamedParameters(), FLAGS_lr, 0.9f, 5e-4f);  // momentum=0.9, weight_decay=5e-4; named -> null-grad log shows param names
+      model->NamedParameters(), FLAGS_lr, 0.9f,
+      5e-4f);  // momentum=0.9, weight_decay=5e-4; named -> null-grad log shows
+               // param names
 
   const int steps_per_epoch = (train_set.N + global_bs - 1) / global_bs;
   CHECK_GT(steps_per_epoch, 0);
@@ -270,8 +280,8 @@ int main(int argc, char **argv) {
       rank.IsParallel() ? static_cast<double>(steps_per_epoch) * FLAGS_bs
                         : static_cast<double>(train_set.N);
 
-  auto scheduler = cifar10::MakeCosineLRScheduler(optimizer, FLAGS_epochs,
-                                                   steps_per_epoch);
+  auto scheduler =
+      cifar10::MakeCosineLRScheduler(optimizer, FLAGS_epochs, steps_per_epoch);
 
   std::mt19937 rng(42);
 
@@ -279,15 +289,15 @@ int main(int argc, char **argv) {
   // scheduler to exist before resume (checkpoint.cc:322-356).
   TrainerState state;
   nn::TransformerConfig placeholder_config;  // unused: validation is skipped
-  const auto resume = ResumeFromCheckpoint(
-      {.resume_root = FLAGS_resume,
-       .rank = rank,
-       .model = ckpt_model,
-       .optimizer = optimizer,
-       .model_config = placeholder_config,
-       .state = state,
-       .lr_scheduler = scheduler,
-       .skip_model_config_validation = true});
+  const auto resume =
+      ResumeFromCheckpoint({.resume_root = FLAGS_resume,
+                            .rank = rank,
+                            .model = ckpt_model,
+                            .optimizer = optimizer,
+                            .model_config = placeholder_config,
+                            .state = state,
+                            .lr_scheduler = scheduler,
+                            .skip_model_config_validation = true});
   int64_t global_step = resume.global_step;
   size_t consumed_train_samples = resume.consumed_train_samples;
   const size_t batches_to_skip =
@@ -314,7 +324,8 @@ int main(int argc, char **argv) {
         << ": idx.bin missing or invalid; cannot restore the sample order";
     CHECK_EQ(idx.size(), static_cast<size_t>(train_set.N))
         << "Restored shuffle indices size does not match the training set "
-           "size: " << resume_dir;
+           "size: "
+        << resume_dir;
     CHECK_EQ(static_cast<int64_t>(start_epoch) * steps_per_epoch + start_step,
              global_step)
         << "Checkpoint epoch/global_step/consumed_train_samples disagree";
@@ -376,8 +387,7 @@ int main(int argc, char **argv) {
       // exactly FLAGS_bs samples (CE mean equivalence between ranks).
       const int rank_offset =
           rank.IsParallel() ? rank.GlobalRank() * FLAGS_bs : 0;
-      const int64_t base =
-          static_cast<int64_t>(step) * global_bs + rank_offset;
+      const int64_t base = static_cast<int64_t>(step) * global_bs + rank_offset;
       int bs = FLAGS_bs;
       if (!rank.IsParallel()) {
         bs = std::min(FLAGS_bs, train_set.N - step * FLAGS_bs);
@@ -415,11 +425,13 @@ int main(int argc, char **argv) {
         const auto named_params = optimizer->NamedParameters();
         int params_with_grad = 0;
         for (const auto &named_param : named_params) {
-          if (named_param.second->grad()) { ++params_with_grad; }
+          if (named_param.second->grad()) {
+            ++params_with_grad;
+          }
         }
         LOG(INFO) << "[grad-check] epoch " << epoch
-                  << " step 0: params with grad=" << params_with_grad
-                  << "/" << named_params.size();
+                  << " step 0: params with grad=" << params_with_grad << "/"
+                  << named_params.size();
       }
 
       optimizer->Step();
@@ -441,7 +453,7 @@ int main(int argc, char **argv) {
       for (int b = 0; b < bs; ++b) {
         int pred = 0;
         for (int c = 1; c < 10; ++c)
-          if (logits[b*10 + c] > logits[b*10 + pred]) pred = c;
+          if (logits[b * 10 + c] > logits[b * 10 + pred]) pred = c;
         if (pred == train_set.labels[batch_idx[b]]) correct++;
       }
 
@@ -450,9 +462,9 @@ int main(int argc, char **argv) {
       float lr = optimizer->learning_rate();
 
       if (step % 50 == 0) {
-        LOG(INFO) << "epoch " << epoch << "/" << FLAGS_epochs
-                  << " step " << step << "/" << steps_per_epoch
-                  << " loss=" << loss_val << " lr=" << lr;
+        LOG(INFO) << "epoch " << epoch << "/" << FLAGS_epochs << " step "
+                  << step << "/" << steps_per_epoch << " loss=" << loss_val
+                  << " lr=" << lr;
       }
 
       if (FLAGS_save_interval_steps > 0 &&
@@ -473,8 +485,8 @@ int main(int argc, char **argv) {
                           static_cast<float>(epoch_acc)};
       auto metrics_tensor = std::make_shared<Tensor>(
           metrics, std::vector<int64_t>{2}, DataType::kFLOAT32, device);
-      nn::parallel::comm::AllReduce(
-          metrics_tensor, nn::parallel::comm::ReduceOpType::kAvg);
+      nn::parallel::comm::AllReduce(metrics_tensor,
+                                    nn::parallel::comm::ReduceOpType::kAvg);
       auto metrics_cpu = metrics_tensor->To(cpu_device);
       const auto *values = static_cast<const float *>(metrics_cpu.DataPtr());
       epoch_loss = values[0];
@@ -482,12 +494,13 @@ int main(int argc, char **argv) {
     }
 
     LOG(INFO) << "=== epoch " << epoch << " done ==="
-              << " train_loss=" << epoch_loss
-              << " train_acc=" << epoch_acc << "%"
+              << " train_loss=" << epoch_loss << " train_acc=" << epoch_acc
+              << "%"
               << " time=" << sec << "s";
 
     // Evaluation
-    if ((epoch + 1) % FLAGS_eval_every_epoch == 0 || epoch == FLAGS_epochs - 1) {
+    if ((epoch + 1) % FLAGS_eval_every_epoch == 0 ||
+        epoch == FLAGS_epochs - 1) {
       // Evaluation must not build an autograd graph. With grad enabled,
       // Function::Apply wires every leaf parameter to its AccumulateGrad node
       // and increments its dependency counter (function.cc:271-275). Those
@@ -495,11 +508,13 @@ int main(int argc, char **argv) {
       // accumulator also survives via the strong-ref cycle
       // Tensor::grad_accumulator_ <-> AccumulateGrad::tensor_. On the next
       // epoch BackwardPartial never reaches its firing condition, so
-      // AccumulateGrad::Backward never sets param->grad() -> null grads forever.
+      // AccumulateGrad::Backward never sets param->grad() -> null grads
+      // forever.
       autograd::NoGradGuard no_grad;
       eval_model->Eval();
       int test_correct = 0;
-      for (int step = 0; step < (test_set.N + FLAGS_bs - 1) / FLAGS_bs; ++step) {
+      for (int step = 0; step < (test_set.N + FLAGS_bs - 1) / FLAGS_bs;
+           ++step) {
         int bs = std::min(FLAGS_bs, test_set.N - step * FLAGS_bs);
         std::vector<int> batch_idx(bs);
         std::iota(batch_idx.begin(), batch_idx.end(), step * FLAGS_bs);
@@ -511,7 +526,7 @@ int main(int argc, char **argv) {
         for (int b = 0; b < bs; ++b) {
           int pred = 0;
           for (int c = 1; c < 10; ++c)
-            if (logits[b*10 + c] > logits[b*10 + pred]) pred = c;
+            if (logits[b * 10 + c] > logits[b * 10 + pred]) pred = c;
           if (pred == test_set.labels[step * FLAGS_bs + b]) test_correct++;
         }
       }

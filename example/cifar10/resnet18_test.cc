@@ -1,16 +1,22 @@
-// Quick ResNet-18 forward smoke test: verify output shape (N,10) and param count.
+// Quick ResNet-18 forward smoke test: verify output shape (N,10) and param
+// count.
+#include "example/cifar10/resnet18.h"
+
+#include <stdint.h>
+#include <stdlib.h>
+
 #include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <memory>
 #include <vector>
 
+#include "glog/flags.h"
 #include "glog/logging.h"
 
+#include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/tensor.h"
-
-#include "example/cifar10/resnet18.h"
 
 using namespace infini_train;
 
@@ -46,7 +52,8 @@ int main(int argc, char **argv) {
   const auto &odims = out[0]->Dims();
   std::printf("Forward output shape: [");
   for (size_t i = 0; i < odims.size(); ++i) {
-    std::printf("%lld%s", (long long)odims[i], i + 1 < odims.size() ? ", " : "");
+    std::printf("%lld%s", (long long)odims[i],
+                i + 1 < odims.size() ? ", " : "");
   }
   std::printf("]\n");
   std::printf("Forward time: %.1f ms\n", ms);
@@ -59,8 +66,8 @@ int main(int argc, char **argv) {
 
   // backward smoke test
   std::vector<float> grad_data(out[0]->NumElements(), 1.0f);
-  out[0]->Backward(std::make_shared<Tensor>(out[0]->Dims(), DataType::kFLOAT32,
-                                            Device()));
+  out[0]->Backward(
+      std::make_shared<Tensor>(out[0]->Dims(), DataType::kFLOAT32, Device()));
   std::printf("Backward completed OK\n");
   return 0;
 }

@@ -25,11 +25,10 @@ static cudaStream_t GetStream(const Device &device) {
 // ---------------------------------------------------------------------------
 // Forward: each thread computes one output element
 // ---------------------------------------------------------------------------
-__global__ void MaxPool2dForwardKernel(
-    const float *input, float *output,
-    int N, int C, int H, int W,
-    int H_out, int W_out,
-    int kH, int kW, int stride, int padding) {
+__global__ void MaxPool2dForwardKernel(const float *input, float *output, int N,
+                                       int C, int H, int W, int H_out,
+                                       int W_out, int kH, int kW, int stride,
+                                       int padding) {
   int idx = blockIdx.x * blockDim.x + threadIdx.x;
   int total = N * C * H_out * W_out;
   if (idx >= total) return;
@@ -53,9 +52,9 @@ __global__ void MaxPool2dForwardKernel(
   output[((n * C + c) * H_out + h_out) * W_out + w_out] = max_val;
 }
 
-std::shared_ptr<Tensor> MaxPool2dForward(
-    const std::shared_ptr<Tensor> &input,
-    int64_t kH, int64_t kW, int64_t stride, int64_t padding) {
+std::shared_ptr<Tensor> MaxPool2dForward(const std::shared_ptr<Tensor> &input,
+                                         int64_t kH, int64_t kW, int64_t stride,
+                                         int64_t padding) {
   const auto &dims = input->Dims();
   int N = dims[0], C = dims[1], H = dims[2], W = dims[3];
   int H_out = (H + 2 * padding - kH) / stride + 1;
@@ -72,8 +71,8 @@ std::shared_ptr<Tensor> MaxPool2dForward(
 
   MaxPool2dForwardKernel<<<blocks, threads, 0, stream>>>(
       static_cast<const float *>(input->DataPtr()),
-      static_cast<float *>(output->DataPtr()),
-      N, C, H, W, H_out, W_out, kH, kW, stride, padding);
+      static_cast<float *>(output->DataPtr()), N, C, H, W, H_out, W_out, kH, kW,
+      stride, padding);
   CUDA_CHECK(cudaGetLastError());
   return output;
 }
@@ -82,11 +81,11 @@ std::shared_ptr<Tensor> MaxPool2dForward(
 // Backward: each thread computes one input element's gradient
 // grad_input = sum of grad_output where this input was the max
 // ---------------------------------------------------------------------------
-__global__ void MaxPool2dBackwardKernel(
-    const float *input, const float *grad_output, float *grad_input,
-    int N, int C, int H, int W,
-    int H_out, int W_out,
-    int kH, int kW, int stride, int padding) {
+__global__ void MaxPool2dBackwardKernel(const float *input,
+                                        const float *grad_output,
+                                        float *grad_input, int N, int C, int H,
+                                        int W, int H_out, int W_out, int kH,
+                                        int kW, int stride, int padding) {
   int idx = blockIdx.x * blockDim.x + threadIdx.x;
   int total = N * C * H * W;
   if (idx >= total) return;
@@ -136,8 +135,8 @@ __global__ void MaxPool2dBackwardKernel(
 
 std::shared_ptr<Tensor> MaxPool2dBackward(
     const std::shared_ptr<Tensor> &input,
-    const std::shared_ptr<Tensor> &grad_output,
-    int64_t kH, int64_t kW, int64_t stride, int64_t padding) {
+    const std::shared_ptr<Tensor> &grad_output, int64_t kH, int64_t kW,
+    int64_t stride, int64_t padding) {
   const auto &dims = input->Dims();
   int N = dims[0], C = dims[1], H = dims[2], W = dims[3];
   const auto &odims = grad_output->Dims();
@@ -152,21 +151,21 @@ std::shared_ptr<Tensor> MaxPool2dBackward(
   auto stream = GetStream(device);
 
   // Zero the grad_input first
-  CUDA_CHECK(cudaMemsetAsync(grad_input->DataPtr(), 0,
-                              total * sizeof(float), stream));
+  CUDA_CHECK(
+      cudaMemsetAsync(grad_input->DataPtr(), 0, total * sizeof(float), stream));
 
   MaxPool2dBackwardKernel<<<blocks, threads, 0, stream>>>(
       static_cast<const float *>(input->DataPtr()),
       static_cast<const float *>(grad_output->DataPtr()),
-      static_cast<float *>(grad_input->DataPtr()),
-      N, C, H, W, H_out, W_out, kH, kW, stride, padding);
+      static_cast<float *>(grad_input->DataPtr()), N, C, H, W, H_out, W_out, kH,
+      kW, stride, padding);
   CUDA_CHECK(cudaGetLastError());
   return grad_input;
 }
 
 }  // namespace infini_train::kernels::cuda
 
-#define REGISTER_CUDA_MAXPOOL_KERNEL(kernel_name)                      \
+#define REGISTER_CUDA_MAXPOOL_KERNEL(kernel_name)                       \
   REGISTER_KERNEL(infini_train::Device::DeviceType::kCUDA, kernel_name, \
                   infini_train::kernels::cuda::kernel_name)
 

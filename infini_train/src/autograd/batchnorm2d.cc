@@ -12,12 +12,11 @@ namespace infini_train::autograd {
 namespace batchnorm2d {
 
 std::vector<std::shared_ptr<Tensor>> Forward(
-    const std::shared_ptr<Tensor> &input,
-    const std::shared_ptr<Tensor> &weight,
+    const std::shared_ptr<Tensor> &input, const std::shared_ptr<Tensor> &weight,
     const std::shared_ptr<Tensor> &bias,
     const std::shared_ptr<Tensor> &running_mean,
-    const std::shared_ptr<Tensor> &running_var,
-    float eps, float momentum, bool training) {
+    const std::shared_ptr<Tensor> &running_var, float eps, float momentum,
+    bool training) {
   return Dispatcher::Instance().Call<std::vector<std::shared_ptr<Tensor>>>(
       {input->GetDevice().type(), "BatchNorm2dForward"}, input, weight, bias,
       running_mean, running_var, eps, momentum, training);
@@ -25,11 +24,9 @@ std::vector<std::shared_ptr<Tensor>> Forward(
 
 std::shared_ptr<Tensor> BackwardInput(
     const std::shared_ptr<Tensor> &grad_output,
-    const std::shared_ptr<Tensor> &weight,
-    const std::shared_ptr<Tensor> &input,
+    const std::shared_ptr<Tensor> &weight, const std::shared_ptr<Tensor> &input,
     const std::shared_ptr<Tensor> &mean,
-    const std::shared_ptr<Tensor> &rstd_or_var,
-    float eps, bool training) {
+    const std::shared_ptr<Tensor> &rstd_or_var, float eps, bool training) {
   return Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
       {grad_output->GetDevice().type(), "BatchNorm2dBackwardInput"},
       grad_output, weight, input, mean, rstd_or_var, eps, training);
@@ -37,10 +34,8 @@ std::shared_ptr<Tensor> BackwardInput(
 
 std::shared_ptr<Tensor> BackwardWeight(
     const std::shared_ptr<Tensor> &grad_output,
-    const std::shared_ptr<Tensor> &input,
-    const std::shared_ptr<Tensor> &mean,
-    const std::shared_ptr<Tensor> &rstd_or_var,
-    float eps, bool training) {
+    const std::shared_ptr<Tensor> &input, const std::shared_ptr<Tensor> &mean,
+    const std::shared_ptr<Tensor> &rstd_or_var, float eps, bool training) {
   return Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
       {grad_output->GetDevice().type(), "BatchNorm2dBackwardWeight"},
       grad_output, input, mean, rstd_or_var, eps, training);
@@ -80,8 +75,7 @@ std::vector<std::shared_ptr<Tensor>> BatchNorm2d::Forward(
   const auto &running_var = input_tensors[4];
 
   auto outputs = batchnorm2d::Forward(input, weight, bias, running_mean,
-                                      running_var, eps_, momentum_,
-                                      training_);
+                                      running_var, eps_, momentum_, training_);
   // Mark mean / rstd as non-differentiable so the autograd engine does
   // not wait for their gradients before releasing Backward().  The CUDA
   // kernel also returns these slots in eval mode (unwritten), while the CPU
@@ -114,15 +108,16 @@ void BatchNorm2d::SetupContext(
   //   [0] input   (needed by grad_input and grad_weight)
   //   [1] weight  (needed by grad_input)
   //   [2] mean    (training: output_tensors[1]; eval: running_mean from input)
-  //   [3] rstd_or_var (training: output_tensors[2]; eval: running_var from input)
+  //   [3] rstd_or_var (training: output_tensors[2]; eval: running_var from
+  //   input)
   std::shared_ptr<Tensor> mean;
   std::shared_ptr<Tensor> rstd_or_var;
   if (training_) {
     mean = output_tensors.size() > 1 ? output_tensors[1] : nullptr;
     rstd_or_var = output_tensors.size() > 2 ? output_tensors[2] : nullptr;
   } else {
-    mean = input_tensors[3];        // running_mean
-    rstd_or_var = input_tensors[4]; // running_var
+    mean = input_tensors[3];         // running_mean
+    rstd_or_var = input_tensors[4];  // running_var
   }
 
   ctx_.SaveForBackward({

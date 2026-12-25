@@ -29,9 +29,9 @@ namespace adaptive_avg_pool2d {
 std::shared_ptr<Tensor> Forward(const std::shared_ptr<Tensor> &input,
                                 int64_t output_size);
 
-std::shared_ptr<Tensor> Backward(
-    const std::shared_ptr<Tensor> &grad_output,
-    const std::vector<int64_t> &input_dims, int64_t output_size);
+std::shared_ptr<Tensor> Backward(const std::shared_ptr<Tensor> &grad_output,
+                                 const std::vector<int64_t> &input_dims,
+                                 int64_t output_size);
 }  // namespace adaptive_avg_pool2d
 
 class AdaptiveAvgPool2d : public Function {

@@ -6,6 +6,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "gtest/gtest.h"
@@ -38,8 +39,8 @@ constexpr int64_t kBatch = 4;
 class BNContainer final : public nn::Module {
  public:
   explicit BNContainer(Device device) {
-    modules_["bn1"] = std::make_shared<nn::BatchNorm2d>(kChannels, 1e-5f, 0.1f,
-                                                        device);
+    modules_["bn1"] =
+        std::make_shared<nn::BatchNorm2d>(kChannels, 1e-5f, 0.1f, device);
   }
 
   std::vector<std::shared_ptr<Tensor>> Forward(
@@ -113,8 +114,8 @@ TEST_P(BNBufferCheckpointTest, StateDictContainsRunningStats) {
   EXPECT_TRUE(state.contains("bn1.weight"));
   EXPECT_TRUE(state.contains("bn1.bias"));
 
-  auto sgd = std::make_shared<optimizers::SGD>(model->NamedParameters(), 0.01f,
-                                               0.9f);
+  auto sgd =
+      std::make_shared<optimizers::SGD>(model->NamedParameters(), 0.01f, 0.9f);
   const auto optimizer_state = sgd->StateDict();
   EXPECT_FALSE(optimizer_state.contains("bn1.running_mean"));
   EXPECT_FALSE(optimizer_state.contains("bn1.running_var"));
@@ -149,8 +150,8 @@ TEST_P(BNBufferCheckpointTest, UpdatedRunningStatsRoundTripElementwise) {
   }
   EXPECT_TRUE(running_mean_changed);
 
-  auto sgd = std::make_shared<optimizers::SGD>(model->NamedParameters(), 0.01f,
-                                               0.9f);
+  auto sgd =
+      std::make_shared<optimizers::SGD>(model->NamedParameters(), 0.01f, 0.9f);
   TrainerState saved{.global_step = 4, .epoch = 1};
   Checkpoint::Save(dir, *model, sgd.get(), saved, nullptr);
 
@@ -178,8 +179,8 @@ TEST_P(BNBufferCheckpointTest, OptimizerMomentumAndBufferSavedTogether) {
   model->Train();
   auto input = MakeInput(device);
   RunForward(model, input, 2);
-  auto sgd = std::make_shared<optimizers::SGD>(model->NamedParameters(), 0.01f,
-                                               0.9f);
+  auto sgd =
+      std::make_shared<optimizers::SGD>(model->NamedParameters(), 0.01f, 0.9f);
   TrainerState saved{.global_step = 2};
   Checkpoint::Save(dir, *model, sgd.get(), saved, nullptr);
 
@@ -196,9 +197,9 @@ TEST_P(BNBufferCheckpointTest, OptimizerMomentumAndBufferSavedTogether) {
                     std::string(checkpoint::kOptimizerCheckpointFilename));
       EXPECT_FALSE(entry.key.find("running_") != std::string::npos);
     } else {
-      EXPECT_EQ(entry.file,
-                "rank_000000/" +
-                    std::string(checkpoint::kModelCheckpointFilename));
+      EXPECT_EQ(
+          entry.file,
+          "rank_000000/" + std::string(checkpoint::kModelCheckpointFilename));
       if (entry.key.find("running_") != std::string::npos) {
         ++running_stat_entries;
       }

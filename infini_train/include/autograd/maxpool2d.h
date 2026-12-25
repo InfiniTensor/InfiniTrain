@@ -20,15 +20,15 @@ namespace infini_train::autograd {
 // dilation is fixed to 1 (per the competition MVP scope).
 namespace maxpool2d {
 std::shared_ptr<Tensor> Forward(const std::shared_ptr<Tensor> &input,
-                                int64_t kH, int64_t kW,
-                                int64_t stride, int64_t padding);
+                                int64_t kH, int64_t kW, int64_t stride,
+                                int64_t padding);
 
 // Backward recomputes argmax from the saved input, then scatters grad_output
 // to the max position of each pooling window. All non-max positions get 0.
-std::shared_ptr<Tensor> Backward(
-    const std::shared_ptr<Tensor> &input,
-    const std::shared_ptr<Tensor> &grad_output,
-    int64_t kH, int64_t kW, int64_t stride, int64_t padding);
+std::shared_ptr<Tensor> Backward(const std::shared_ptr<Tensor> &input,
+                                 const std::shared_ptr<Tensor> &grad_output,
+                                 int64_t kH, int64_t kW, int64_t stride,
+                                 int64_t padding);
 }  // namespace maxpool2d
 
 class MaxPool2d : public Function {
@@ -37,8 +37,7 @@ class MaxPool2d : public Function {
 
   MaxPool2d() : Function(kType) {}
   MaxPool2d(int64_t kH, int64_t kW, int64_t stride, int64_t padding)
-      : Function(kType), kH_(kH), kW_(kW), stride_(stride),
-        padding_(padding) {}
+      : Function(kType), kH_(kH), kW_(kW), stride_(stride), padding_(padding) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;

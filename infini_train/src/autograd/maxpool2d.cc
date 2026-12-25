@@ -1,5 +1,7 @@
 #include "infini_train/include/autograd/maxpool2d.h"
 
+#include <ostream>
+
 #include "glog/logging.h"
 
 #include "infini_train/include/device.h"
@@ -9,17 +11,17 @@
 namespace infini_train::autograd {
 namespace maxpool2d {
 std::shared_ptr<Tensor> Forward(const std::shared_ptr<Tensor> &input,
-                                int64_t kH, int64_t kW,
-                                int64_t stride, int64_t padding) {
+                                int64_t kH, int64_t kW, int64_t stride,
+                                int64_t padding) {
   return Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
       {input->GetDevice().type(), "MaxPool2dForward"}, input, kH, kW, stride,
       padding);
 }
 
-std::shared_ptr<Tensor> Backward(
-    const std::shared_ptr<Tensor> &input,
-    const std::shared_ptr<Tensor> &grad_output,
-    int64_t kH, int64_t kW, int64_t stride, int64_t padding) {
+std::shared_ptr<Tensor> Backward(const std::shared_ptr<Tensor> &input,
+                                 const std::shared_ptr<Tensor> &grad_output,
+                                 int64_t kH, int64_t kW, int64_t stride,
+                                 int64_t padding) {
   return Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
       {grad_output->GetDevice().type(), "MaxPool2dBackward"}, input,
       grad_output, kH, kW, stride, padding);

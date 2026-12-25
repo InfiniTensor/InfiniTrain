@@ -2,7 +2,8 @@
 //
 // Layout: NCHW, FP32. dilation fixed to 1 (MVP scope).
 // input:  (N, C, H, W)
-// output: (N, C, H_out, W_out), H_out=(H+2p-kH)/stride+1, W_out=(W+2p-kW)/stride+1
+// output: (N, C, H_out, W_out), H_out=(H+2p-kH)/stride+1,
+// W_out=(W+2p-kW)/stride+1
 //
 // Forward:  for each (n,c,oh,ow), iterate window (kh,kw), take max.
 //           Only in-bounds positions contribute; out-of-bounds are ignored
@@ -30,8 +31,8 @@
 namespace infini_train::kernels::cpu {
 
 std::shared_ptr<Tensor> MaxPool2dForward(const std::shared_ptr<Tensor> &input,
-                                         int64_t kH, int64_t kW,
-                                         int64_t stride, int64_t padding) {
+                                         int64_t kH, int64_t kW, int64_t stride,
+                                         int64_t padding) {
   const auto &dims = input->Dims();
   CHECK_EQ(dims.size(), 4);
   const int64_t N = dims[0], C = dims[1], H = dims[2], W = dims[3];
@@ -44,8 +45,8 @@ std::shared_ptr<Tensor> MaxPool2dForward(const std::shared_ptr<Tensor> &input,
   CHECK_GT(Hout, 0);
   CHECK_GT(Wout, 0);
 
-  auto output = std::make_shared<Tensor>(
-      std::vector<int64_t>{N, C, Hout, Wout}, DataType::kFLOAT32);
+  auto output = std::make_shared<Tensor>(std::vector<int64_t>{N, C, Hout, Wout},
+                                         DataType::kFLOAT32);
   output->Fill(0.0f);
   float *out_data = static_cast<float *>(output->DataPtr());
   const float *in_data = static_cast<const float *>(input->DataPtr());
@@ -54,19 +55,24 @@ std::shared_ptr<Tensor> MaxPool2dForward(const std::shared_ptr<Tensor> &input,
     for (int64_t c = 0; c < C; ++c) {
       const float *in_ch =
           in_data + ((n * C + c) * H) * W;  // base of input[n,c,*,*]
-      float *out_ch =
-          out_data + ((n * C + c) * Hout) * Wout;
+      float *out_ch = out_data + ((n * C + c) * Hout) * Wout;
       for (int64_t oh = 0; oh < Hout; ++oh) {
         for (int64_t ow = 0; ow < Wout; ++ow) {
           float max_val = -1e30f;  // effectively -inf for valid FP32 inputs
           for (int64_t kh = 0; kh < kH; ++kh) {
             const int64_t ih = oh * stride - padding + kh;
-            if (ih < 0 || ih >= H) { continue; }
+            if (ih < 0 || ih >= H) {
+              continue;
+            }
             for (int64_t kw = 0; kw < kW; ++kw) {
               const int64_t iw = ow * stride - padding + kw;
-              if (iw < 0 || iw >= W) { continue; }
+              if (iw < 0 || iw >= W) {
+                continue;
+              }
               float val = in_ch[ih * W + iw];
-              if (val > max_val) { max_val = val; }
+              if (val > max_val) {
+                max_val = val;
+              }
             }
           }
           out_ch[oh * Wout + ow] = max_val;
@@ -79,8 +85,8 @@ std::shared_ptr<Tensor> MaxPool2dForward(const std::shared_ptr<Tensor> &input,
 
 std::shared_ptr<Tensor> MaxPool2dBackward(
     const std::shared_ptr<Tensor> &input,
-    const std::shared_ptr<Tensor> &grad_output,
-    int64_t kH, int64_t kW, int64_t stride, int64_t padding) {
+    const std::shared_ptr<Tensor> &grad_output, int64_t kH, int64_t kW,
+    int64_t stride, int64_t padding) {
   const auto &idims = input->Dims();
   CHECK_EQ(idims.size(), 4);
   const int64_t N = idims[0], C = idims[1], H = idims[2], W = idims[3];
@@ -107,10 +113,14 @@ std::shared_ptr<Tensor> MaxPool2dBackward(
           int64_t max_ih = -1, max_iw = -1;
           for (int64_t kh = 0; kh < kH; ++kh) {
             const int64_t ih = oh * stride - padding + kh;
-            if (ih < 0 || ih >= H) { continue; }
+            if (ih < 0 || ih >= H) {
+              continue;
+            }
             for (int64_t kw = 0; kw < kW; ++kw) {
               const int64_t iw = ow * stride - padding + kw;
-              if (iw < 0 || iw >= W) { continue; }
+              if (iw < 0 || iw >= W) {
+                continue;
+              }
               float val = in_ch[ih * W + iw];
               if (val > max_val) {
                 max_val = val;

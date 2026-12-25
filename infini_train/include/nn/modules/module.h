@@ -145,11 +145,11 @@ class Module : public std::enable_shared_from_this<Module> {
   std::shared_ptr<infini_train::HookHandle> RegisterBackwardPostHook(
       ModulePostHook hook);
 
+  // --- train/eval mode ---
+  virtual void Train(bool mode = true);
+  virtual void Eval();
+  bool IsTraining() const;
 
- // --- train/eval mode ---
- virtual void Train(bool mode = true);
- virtual void Eval();
- bool IsTraining() const { return training_; }
  protected:
   Device device_;
   const std::string type_ = kUndefinedType;

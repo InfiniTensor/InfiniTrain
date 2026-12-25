@@ -3,13 +3,13 @@
 
 #include <cmath>
 #include <filesystem>
-#include <locale>
 #include <memory>
 #include <numbers>
-#include <ostream>
 #include <random>
 #include <sstream>
 #include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "gtest/gtest.h"
@@ -17,7 +17,6 @@
 #include "infini_train/include/checkpoint/checkpoint.h"
 #include "infini_train/include/checkpoint/checkpoint_manager.h"
 #include "infini_train/include/core/runtime/device_guard.h"
-#include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/lr_scheduler.h"
 #include "infini_train/include/nn/modules/linear.h"
@@ -25,6 +24,8 @@
 #include "infini_train/include/tensor.h"
 
 #include "tests/common/test_utils.h"
+
+#include <locale>
 
 using namespace infini_train;
 namespace nn = infini_train::nn;
