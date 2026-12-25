@@ -98,4 +98,43 @@ TEST_P(AutogradNormalizationForwardTest, LayerNormThreeDim) {
   EXPECT_EQ(result[0]->Dims(), (std::vector<int64_t>{2, 1, 4}));
 }
 
+TEST_P(AutogradNormalizationForwardTest, LayerNormArbitraryLeadingDims) {
+  std::vector<float> vals{-1.5f, -0.5f, 0.5f, 1.5f, -3.0f, -1.0f, 1.0f, 3.0f};
+  std::vector<float> w_vals{1.0f, 0.5f, -1.0f, 2.0f};
+  std::vector<float> b_vals{0.5f, -0.5f, 1.0f, -1.0f};
+  auto weight = std::make_shared<Tensor>(w_vals.data(), std::vector<int64_t>{4},
+                                         DataType::kFLOAT32, GetDevice());
+  auto bias = std::make_shared<Tensor>(b_vals.data(), std::vector<int64_t>{4},
+                                       DataType::kFLOAT32, GetDevice());
+  auto ref_in =
+      std::make_shared<Tensor>(vals.data(), std::vector<int64_t>{1, 2, 4},
+                               DataType::kFLOAT32, GetDevice());
+  auto ref = std::make_shared<autograd::LayerNorm>(1e-5f)->Apply(
+      {ref_in, weight, bias});
+  auto ref_cpu = ref[0]->To(Device());
+  const auto *ref_p = static_cast<const float *>(ref_cpu.DataPtr());
+  std::vector<float> ref_vec(ref_p, ref_p + ref_cpu.NumElements());
+
+  for (const std::vector<int64_t> &shape :
+       {std::vector<int64_t>{2, 4}, std::vector<int64_t>{1, 1, 2, 4}}) {
+    auto x = std::make_shared<Tensor>(vals.data(), shape, DataType::kFLOAT32,
+                                      GetDevice());
+    auto res =
+        std::make_shared<autograd::LayerNorm>(1e-5f)->Apply({x, weight, bias});
+    std::vector<int64_t> lead(shape.begin(), shape.end() - 1);
+    EXPECT_EQ(res[0]->Dims(), shape);
+    EXPECT_EQ(res[1]->Dims(), lead);
+    EXPECT_EQ(res[2]->Dims(), lead);
+    test::ExpectTensorNear(res[0], ref_vec, 1e-5f);
+  }
+
+  auto empty = std::make_shared<Tensor>(std::vector<int64_t>{0, 3, 4},
+                                        DataType::kFLOAT32, GetDevice());
+  auto empty_res = std::make_shared<autograd::LayerNorm>(1e-5f)->Apply(
+      {empty, weight, bias});
+  EXPECT_EQ(empty_res[0]->Dims(), (std::vector<int64_t>{0, 3, 4}));
+  EXPECT_EQ(empty_res[1]->Dims(), (std::vector<int64_t>{0, 3}));
+  EXPECT_EQ(empty_res[2]->Dims(), (std::vector<int64_t>{0, 3}));
+}
+
 INFINI_TRAIN_REGISTER_TEST(AutogradNormalizationForwardTest);
