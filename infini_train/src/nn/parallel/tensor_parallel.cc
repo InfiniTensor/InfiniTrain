@@ -197,24 +197,32 @@ class ReduceFromTPRegion : public autograd::Function {
   };
 };
 
+// Sequence-parallel collectives and rank chunks use packed [S, B, H].
+// Restore packed [B, S, H] on the return path for dense consumers as well.
+std::shared_ptr<Tensor> TransposeBatchSequence(
+    const std::shared_ptr<Tensor> &tensor) {
+  return tensor->Transpose(0, 1)->Contiguous();
+}
+
 class ReduceScatterToSPRegion : public autograd::Function {
  public:
   static constexpr char kType[] = "ReduceScatterToSPRegionFunction";
 
-  explicit ReduceScatterToSPRegion() : autograd::Function(kType) {}
+  explicit ReduceScatterToSPRegion()
+      : autograd::Function(kType, StrideSupport::kSharedBackward) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override {
     // FIXME(zbl): Megatron-LM keeps tensor as [S, B, H] by default
-    return {ReduceScatterAlongFirstDim(input_tensors[0]->Transpose(0, 1))
-                ->Transpose(0, 1)};
+    return {TransposeBatchSequence(
+        ReduceScatterAlongFirstDim(TransposeBatchSequence(input_tensors[0])))};
   };
 
   std::vector<std::shared_ptr<Tensor>> Backward(
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override {
     // FIXME(zbl): Megatron-LM keeps tensor as [S, B, H] by default
-    return {
-        GatherAlongFirstDim(grad_outputs[0]->Transpose(0, 1))->Transpose(0, 1)};
+    return {TransposeBatchSequence(
+        GatherAlongFirstDim(TransposeBatchSequence(grad_outputs[0])))};
   };
 };
 
@@ -222,20 +230,21 @@ class GatherFromSPRegion : public autograd::Function {
  public:
   static constexpr char kType[] = "GatherFromSPRegionFunction";
 
-  explicit GatherFromSPRegion() : autograd::Function(kType) {}
+  explicit GatherFromSPRegion()
+      : autograd::Function(kType, StrideSupport::kSharedBackward) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override {
     // FIXME(zbl): Megatron-LM keeps tensor as [S, B, H] by default
-    return {GatherAlongFirstDim(input_tensors[0]->Transpose(0, 1))
-                ->Transpose(0, 1)};
+    return {TransposeBatchSequence(
+        GatherAlongFirstDim(TransposeBatchSequence(input_tensors[0])))};
   };
 
   std::vector<std::shared_ptr<Tensor>> Backward(
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override {
     // FIXME(zbl): Megatron-LM keeps tensor as [S, B, H] by default
-    return {ReduceScatterAlongFirstDim(grad_outputs[0]->Transpose(0, 1))
-                ->Transpose(0, 1)};
+    return {TransposeBatchSequence(
+        ReduceScatterAlongFirstDim(TransposeBatchSequence(grad_outputs[0])))};
   };
 };
 
@@ -367,7 +376,8 @@ class LinearWithGradAccumulationAndAsyncCommunication
                                                   bool column_parallel,
                                                   bool disable_pipeline,
                                                   const ProcessGroup *tp_group)
-      : autograd::Function(kType),
+      : autograd::Function(kType, StrideSupport::kSharedBackward,
+                           AutocastGrad::kFloat32),
         bias_(bias),
         column_parallel_(column_parallel),
         disable_pipeline_(disable_pipeline),
@@ -381,7 +391,7 @@ class LinearWithGradAccumulationAndAsyncCommunication
       const std::vector<std::shared_ptr<Tensor>> &inputs) override {
     CHECK_EQ(inputs.size(), bias_ ? 3 : 2);
     // FIXME(zbl): Megatron-LM keeps tensor as [S, B, H] by default
-    const auto input_sequence_major = inputs[0]->Transpose(0, 1);
+    const auto input_sequence_major = TransposeBatchSequence(inputs[0]);
     const auto &weight = inputs[1];
     const auto bias = bias_ ? inputs[2] : nullptr;
     const auto &config = global::GetModelParallelConfig();
@@ -409,7 +419,7 @@ class LinearWithGradAccumulationAndAsyncCommunication
       output = ReduceScatterAlongFirstDim(gemm(input_sequence_major));
     }
     // FIXME(zbl): Megatron-LM keeps tensor as [S, B, H] by default
-    return {output->Transpose(0, 1)};
+    return {TransposeBatchSequence(output)};
   }
 
   void SetupContext(const std::vector<std::shared_ptr<Tensor>> &inputs,
@@ -433,7 +443,7 @@ class LinearWithGradAccumulationAndAsyncCommunication
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override {
     CHECK_EQ(grad_outputs.size(), 1);
     // FIXME(zbl): Megatron-LM keeps tensor as [S, B, H] by default
-    auto grad_output_sequence_major = grad_outputs[0]->Transpose(0, 1);
+    auto grad_output_sequence_major = TransposeBatchSequence(grad_outputs[0]);
     const auto saved = ctx_.GetSavedTensors();
     const auto &saved_input = saved[0];
     const auto &weight = saved[1];
@@ -468,7 +478,7 @@ class LinearWithGradAccumulationAndAsyncCommunication
 
     // FIXME(zbl): Megatron-LM keeps tensor as [S, B, H] by default
     const auto local_input_sequence_major =
-        need_weight ? saved_input->Transpose(0, 1) : nullptr;
+        need_weight ? TransposeBatchSequence(saved_input) : nullptr;
     // Keep the send buffer alive until the asynchronous AllGather is joined
     // onto the compute stream; Work does not retain tensor storage.
     auto input_sequence_major = local_input_sequence_major;
@@ -524,7 +534,7 @@ class LinearWithGradAccumulationAndAsyncCommunication
     }
     if (grad_input) {
       // FIXME(zbl): Megatron-LM keeps tensor as [S, B, H] by default
-      grad_input = grad_input->Transpose(0, 1);
+      grad_input = TransposeBatchSequence(grad_input);
     }
     return bias_
                ? std::vector<std::shared_ptr<Tensor>>{grad_input, grad_weight,
