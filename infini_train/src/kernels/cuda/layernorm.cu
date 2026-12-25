@@ -1,3 +1,9 @@
+#include <cstdint>
+#include <functional>
+#include <limits>
+#include <numeric>
+#include <vector>
+
 #include <cub/block/block_reduce.cuh>
 
 #include "infini_train/include/common/cuda/common_cuda.h"
@@ -66,28 +72,33 @@ std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
 LayerNormForward(const std::shared_ptr<Tensor> &input,
                  const std::shared_ptr<Tensor> &weight,
                  const std::shared_ptr<Tensor> &bias, const float eps) {
-  CHECK_EQ(input->Dims().size(), 3);
-  CHECK_LE(input->Dims()[2], weight->Dims()[0]);
-  CHECK_LE(input->Dims()[2], bias->Dims()[0]);
-
-  const int batch_size = input->Dims()[0];
-  const int max_seqlen = input->Dims()[1];
-  const int embed_dim = input->Dims()[2];
+  const auto &dims = input->Dims();
+  CHECK_GE(dims.size(), 2u);
+  const int64_t embed_dim_64 = dims.back();
+  CHECK_LE(embed_dim_64, weight->Dims()[0]);
+  CHECK_LE(embed_dim_64, bias->Dims()[0]);
+  CHECK_LE(embed_dim_64, std::numeric_limits<int>::max());
+  const int embed_dim = static_cast<int>(embed_dim_64);
+  std::vector<int64_t> leading_dims(dims.begin(), dims.end() - 1);
+  const int64_t num_tokens =
+      std::accumulate(leading_dims.begin(), leading_dims.end(), int64_t{1},
+                      std::multiplies<int64_t>{});
+  CHECK_LE(num_tokens, std::numeric_limits<int>::max());
 
   auto dtype = input->Dtype();
 
-  auto output =
-      std::make_shared<Tensor>(input->Dims(), dtype, input->GetDevice());
-  auto mean =
-      std::make_shared<Tensor>(std::vector<int64_t>{batch_size, max_seqlen},
-                               DataType::kFLOAT32, input->GetDevice());
-  auto rstd =
-      std::make_shared<Tensor>(std::vector<int64_t>{batch_size, max_seqlen},
-                               DataType::kFLOAT32, input->GetDevice());
+  auto output = std::make_shared<Tensor>(dims, dtype, input->GetDevice());
+  auto mean = std::make_shared<Tensor>(leading_dims, DataType::kFLOAT32,
+                                       input->GetDevice());
+  auto rstd = std::make_shared<Tensor>(leading_dims, DataType::kFLOAT32,
+                                       input->GetDevice());
+  if (num_tokens == 0 || embed_dim == 0) {
+    return {output, mean, rstd};
+  }
 
   constexpr int BLOCK_SIZE = 256;
   int threads_per_block = BLOCK_SIZE;
-  int num_blocks = batch_size * max_seqlen;
+  int num_blocks = static_cast<int>(num_tokens);
 
   auto device = input->GetDevice();
   const auto &cuda_stream =
@@ -213,14 +224,20 @@ LayerNormBackward(const std::shared_ptr<Tensor> &input,
                   const std::shared_ptr<Tensor> &mean,
                   const std::shared_ptr<Tensor> &rstd,
                   const std::shared_ptr<Tensor> &grad_output) {
-  CHECK_EQ(input->Dims().size(), 3);
-  CHECK_LE(input->Dims()[2], weight->Dims()[0]);
-  CHECK_LE(input->Dims()[2], bias->Dims()[0]);
-
-  const int batch_size = input->Dims()[0];
-  const int max_seqlen = input->Dims()[1];
-  const int embed_dim = input->Dims()[2];
-  const int64_t num_tokens = static_cast<int64_t>(batch_size) * max_seqlen;
+  const auto &dims = input->Dims();
+  CHECK_GE(dims.size(), 2u);
+  const int64_t embed_dim_64 = dims.back();
+  CHECK_LE(embed_dim_64, weight->Dims()[0]);
+  CHECK_LE(embed_dim_64, bias->Dims()[0]);
+  CHECK_LE(embed_dim_64, std::numeric_limits<int>::max());
+  const int embed_dim = static_cast<int>(embed_dim_64);
+  std::vector<int64_t> leading_dims(dims.begin(), dims.end() - 1);
+  CHECK(mean->Dims() == leading_dims);
+  CHECK(rstd->Dims() == leading_dims);
+  const int64_t num_tokens =
+      std::accumulate(leading_dims.begin(), leading_dims.end(), int64_t{1},
+                      std::multiplies<int64_t>{});
+  CHECK_LE(num_tokens, std::numeric_limits<int>::max());
 
   auto dtype = input->Dtype();
   CHECK(dtype == weight->Dtype() && dtype == bias->Dtype() &&
@@ -228,15 +245,21 @@ LayerNormBackward(const std::shared_ptr<Tensor> &input,
         rstd->Dtype() == DataType::kFLOAT32);
 
   auto grad_input =
-      std::make_shared<Tensor>(input->Dims(), dtype, grad_output->GetDevice());
+      std::make_shared<Tensor>(dims, dtype, grad_output->GetDevice());
   auto grad_weight =
       std::make_shared<Tensor>(weight->Dims(), dtype, grad_output->GetDevice());
   auto grad_bias =
       std::make_shared<Tensor>(bias->Dims(), dtype, grad_output->GetDevice());
 
+  if (num_tokens == 0 || embed_dim == 0) {
+    grad_weight->Fill(0);
+    grad_bias->Fill(0);
+    return {grad_input, grad_weight, grad_bias};
+  }
+
   constexpr int BLOCK_SIZE = 256;
   int threads_per_block = BLOCK_SIZE;
-  int num_blocks = batch_size * max_seqlen;
+  int num_blocks = static_cast<int>(num_tokens);
 
   auto device = input->GetDevice();
   const auto &cuda_stream =

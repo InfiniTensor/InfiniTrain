@@ -72,4 +72,50 @@ TEST_P(AutogradNormalizationBackwardTest, LayerNormBackwardZeroBias) {
   EXPECT_EQ(grad_inputs.size(), 3);
 }
 
+TEST_P(AutogradNormalizationBackwardTest, LayerNormBackward2DAnd4D) {
+  std::vector<float> input_values{-1.5f, -0.5f, 0.5f, 1.5f,
+                                  -3.0f, -1.0f, 1.0f, 3.0f};
+  std::vector<float> weight_values{1.0f, 0.5f, -1.0f, 2.0f};
+  std::vector<float> bias_values{0.5f, -0.5f, 1.0f, -1.0f};
+  std::vector<float> grad_values{1.0f, 2.0f,  3.0f, 4.0f,
+                                 0.5f, -1.0f, 2.0f, -0.5f};
+  auto weight =
+      std::make_shared<Tensor>(weight_values.data(), std::vector<int64_t>{4},
+                               DataType::kFLOAT32, GetDevice());
+  auto bias =
+      std::make_shared<Tensor>(bias_values.data(), std::vector<int64_t>{4},
+                               DataType::kFLOAT32, GetDevice());
+  for (const std::vector<int64_t> &shape :
+       {std::vector<int64_t>{2, 4}, std::vector<int64_t>{1, 1, 2, 4}}) {
+    auto input = std::make_shared<Tensor>(input_values.data(), shape,
+                                          DataType::kFLOAT32, GetDevice());
+    auto ln = std::make_shared<autograd::LayerNorm>(1e-5f);
+    ln->Apply({input, weight, bias});
+    auto grad = std::make_shared<Tensor>(grad_values.data(), shape,
+                                         DataType::kFLOAT32, GetDevice());
+    auto gi = ln->Backward({grad});
+    ASSERT_EQ(gi.size(), 3u);
+    EXPECT_EQ(gi[0]->Dims(), shape);
+    test::ExpectTensorNear(
+        gi[0],
+        {1.60994446f, 0.08943637f, -5.00876665f, 3.30938578f, 0.15652537f,
+         -0.02236041f, -0.42485276f, 0.29068780f},
+        1e-5f);
+    test::ExpectTensorNear(
+        gi[1], {-2.01245522f, -0.44721049f, 2.23606181f, 4.69572210f}, 1e-5f);
+    test::ExpectTensorNear(gi[2], {1.5f, 1.0f, 5.0f, 3.5f}, 1e-5f);
+  }
+
+  auto empty_in = std::make_shared<Tensor>(std::vector<int64_t>{0, 2, 4},
+                                           DataType::kFLOAT32, GetDevice());
+  auto empty_ln = std::make_shared<autograd::LayerNorm>(1e-5f);
+  empty_ln->Apply({empty_in, weight, bias});
+  auto empty_go = std::make_shared<Tensor>(std::vector<int64_t>{0, 2, 4},
+                                           DataType::kFLOAT32, GetDevice());
+  auto empty_gi = empty_ln->Backward({empty_go});
+  EXPECT_EQ(empty_gi[0]->Dims(), (std::vector<int64_t>{0, 2, 4}));
+  test::ExpectTensorFloatEqual(empty_gi[1], 0.0f);
+  test::ExpectTensorFloatEqual(empty_gi[2], 0.0f);
+}
+
 INFINI_TRAIN_REGISTER_TEST(AutogradNormalizationBackwardTest);
