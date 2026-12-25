@@ -1,0 +1,30 @@
+{
+  "basic": [
+    "1",
+    "1_bfloat16",
+    "2",
+    "2_bfloat16"
+  ],
+  "recompute": [
+    "2_recompute_uniform2",
+    "2_recompute_block2_bfloat16"
+  ],
+  "lora": [
+    "1_lora",
+    "1_lora_bfloat16",
+    "2_lora",
+    "2_lora_bfloat16"
+  ],
+  "checkpoint": [
+    "ckpt_no_resume",
+    "ckpt_resume",
+    "ckpt_bfloat16",
+    "ckpt_bfloat16_resume"
+  ],
+  "moe": [
+    "1",
+    "1_bfloat16",
+    "2",
+    "2_bfloat16"
+  ]
+}

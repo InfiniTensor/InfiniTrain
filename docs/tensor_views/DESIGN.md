@@ -20,6 +20,12 @@ A view owns its layout and shares a `TensorBuffer` with its parent. The buffer o
 
 The first contribution to a leaf can alias the caller's backward input. [Gradient accumulation](../../infini_train/src/autograd/accumulate.cc) reuses a contiguous contribution only when both its tensor and storage are exclusively owned. Otherwise it makes a dense copy. A branch merge applies the same ownership check before adding a second contribution. This protects the caller from subsequent accumulation and `ZeroGrad(false)`.
 
+## Preserving the order of gradient reductions
+
+For grouped attention, the query keeps distinct key/value group, head and time axes. Keys and values share storage along a zero-stride head axis. Backward forms each head's contribution before summing over shared heads. A dense FP32 gradient on CUDA with at most 32 entries on a broadcast axis can use the ordered repeat-interleave backward kernel. Other layouts use the ordinary sum path.
+
+Dense row-broadcast gradients have a separate CUDA reduction. A non-finite partial sum or cancellation to zero can lose a finite contribution. The kernel revisits these columns with compensated double accumulation. This safeguard covers the tested cancellation and overflow cases. It does not guarantee correct rounding for every FP32 input.
+
 ## Dispatch and backend boundaries
 
 - Floating-point elementwise operations, casts and normalization select a strided implementation when the device, dtype and layout permit. Linear and batched matmul can use transpose flags, leading dimensions and batch strides. MACA retains packed BF16 GEMM where its numerical behavior depends on the route.

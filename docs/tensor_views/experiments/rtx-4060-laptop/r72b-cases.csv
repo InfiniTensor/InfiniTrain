@@ -1,0 +1,15 @@
+build,case,result,loss_pass,paired_steps,first_miss,max_abs_error,base_ms,new_ms,time_saved_pct,tps_change_pct,base_used_MB,new_used_MB,base_reserved_MB,new_reserved_MB
+release,gpt2/checkpoint/ckpt_bfloat16,pass,50,50,,0.000000,59.6488,53.9120,9.62,26.94,1397,1326,1568,1408
+release,gpt2/checkpoint/ckpt_bfloat16_resume,pass,20,20,,0.000000,52.9355,41.7840,21.07,29.77,1397,1326,1568,1408
+release,gpt2/checkpoint/ckpt_no_resume,pass,50,50,,0.000002,81.3306,67.5259,16.97,17.85,1422,1292,1472,1376
+release,gpt2/checkpoint/ckpt_resume,pass,20,20,,0.000001,71.9060,61.9475,13.85,15.83,1422,1292,1472,1376
+release,gpt2/basic/1,pass,10,10,,0.000001,70.3011,62.9100,10.51,11.24,1422,1292,1472,1376
+release,gpt2/basic/1_bfloat16,loss,7,10,7,0.022001,49.3622,39.9944,18.98,23.42,1397,1326,1568,1408
+release,gpt2/basic/2,both_oom,,0,,,,,,,,,,
+release,gpt2/basic/2_bfloat16,both_oom,,0,,,,,,,,,,
+release,gpt2/lora/1_lora,pass,10,10,,0.000000,53.4133,44.7389,16.24,19.51,1024,1005,1056,1056
+release,gpt2/lora/1_lora_bfloat16,pass,10,10,,0.000000,43.8389,33.0422,24.63,32.68,1218,1185,1248,1248
+release,gpt2/lora/2_lora,both_oom,,0,,,,,,,,,,
+release,gpt2/lora/2_lora_bfloat16,both_oom,,0,,,,,,,,,,
+release,gpt2/recompute/2_recompute_uniform2,pass,10,10,,0.000001,1436.9822,1332.3322,7.28,7.85,4664,2753,4800,3456
+release,gpt2/recompute/2_recompute_block2_bfloat16,both_oom,,0,,,,,,,,,,
