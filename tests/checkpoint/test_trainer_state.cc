@@ -5,6 +5,7 @@
 #include <iterator>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "gtest/gtest.h"
@@ -29,6 +30,8 @@ TEST_P(TrainerStateTest, DefaultValues) {
   TrainerState state;
   EXPECT_EQ(state.global_step, 0);
   EXPECT_EQ(state.consumed_train_samples, 0);
+  EXPECT_EQ(state.sample_cursor, -1);
+  EXPECT_TRUE(state.rng_state.empty());
   EXPECT_EQ(state.n_layer, 0);
   EXPECT_EQ(state.n_head, 0);
   EXPECT_EQ(state.n_kv_head, 0);
@@ -86,6 +89,9 @@ TEST_P(TrainerStateTest, RoundTrip) {
       .sp_size = 1,
       .pp_size = 2,
       .vpp_size = 2,
+      .epoch = 4,
+      .sample_cursor = 32,
+      .rng_state = std::string("a\0b", 3),
   };
 
   auto model1 = std::make_shared<nn::Linear>(1, 3, true, GetDevice());
@@ -93,19 +99,32 @@ TEST_P(TrainerStateTest, RoundTrip) {
                                      DataType::kFLOAT32, GetDevice());
   p1->Fill(0.5f);
   *model1->mutable_parameter("weight") = p1;
-  auto opt1 = std::make_shared<optimizers::SGD>(model1->Parameters(), 0.01);
-
-  Checkpoint::Save(dir, *model1, nullptr, saved, nullptr);
+  optimizers::SGD sgd1(model1->NamedParameters(), 0.25f, 0.5f, 0.1f);
+  auto grad =
+      std::make_shared<Tensor>(p1->Dims(), DataType::kFLOAT32, GetDevice());
+  grad->Fill(1.0f);
+  p1->set_grad(grad);
+  sgd1.Step();
+  Checkpoint::Save(dir, *model1, &sgd1, saved, nullptr);
 
   auto model2 = std::make_shared<nn::Linear>(1, 3, true, GetDevice());
   auto p2 = std::make_shared<Tensor>(std::vector<int64_t>{3},
                                      DataType::kFLOAT32, GetDevice());
   p2->Fill(0.0f);
   *model2->mutable_parameter("weight") = p2;
-  auto opt2 = std::make_shared<optimizers::SGD>(model2->Parameters(), 0.01);
-
   TrainerState loaded;
-  Checkpoint::Load(dir, *model2, nullptr, loaded, nullptr);
+  optimizers::SGD sgd2(model2->NamedParameters(), 0.25f, 0.5f, 0.1f);
+  Checkpoint::Load(dir, *model2, &sgd2, loaded, nullptr);
+  EXPECT_EQ(loaded.epoch, saved.epoch);
+  EXPECT_EQ(loaded.sample_cursor, saved.sample_cursor);
+  EXPECT_EQ(loaded.rng_state, saved.rng_state);
+  test::ExpectTensorNear(sgd2.StateDict().at("sgd.momentum.weight"), 1.05f,
+                         1e-6f);
+  p2->set_grad(grad);
+  sgd1.Step();
+  sgd2.Step();
+  test::ExpectTensorNear(p1, -0.1496875f, 1e-6f);
+  test::ExpectTensorNear(p2, -0.1496875f, 1e-6f);
 
   EXPECT_EQ(loaded.global_step, 99);
   EXPECT_EQ(loaded.consumed_train_samples, 5000);

@@ -1,6 +1,8 @@
 #include <stdint.h>
 
 #include <memory>
+#include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "gtest/gtest.h"
@@ -66,6 +68,41 @@ TEST_P(OptimizerStepTest, SGDMultiParams) {
   auto optimizer = std::make_shared<optimizers::SGD>(params, 0.01);
   EXPECT_NE(optimizer, nullptr);
   optimizer->ZeroGrad();
+}
+
+TEST_P(OptimizerStepTest, SGDMomentumDecayAndMissingGradient) {
+  const std::vector<int64_t> dims{1};
+  auto param = std::make_shared<Tensor>(dims, DataType::kFLOAT32, GetDevice());
+  auto other = std::make_shared<Tensor>(dims, DataType::kFLOAT32, GetDevice());
+  auto grad = std::make_shared<Tensor>(dims, DataType::kFLOAT32, GetDevice());
+  param->Fill(2.0f);
+  other->Fill(4.0f);
+  grad->Fill(3.0f);
+  param->set_grad(grad);
+  optimizers::SGD sgd(NamedParameterList{{"p", param}, {"q", other}}, 0.25f,
+                      0.5f, 0.1f);
+  sgd.Step();
+  test::ExpectTensorNear(param, 1.2f, 1e-6f);
+  test::ExpectTensorNear(sgd.StateDict().at("sgd.momentum.p"), 3.2f, 1e-6f);
+  sgd.Step();
+  test::ExpectTensorNear(param, 0.02f, 1e-6f);
+  test::ExpectTensorNear(sgd.StateDict().at("sgd.momentum.p"), 4.72f, 1e-6f);
+  test::ExpectTensorNear(sgd.StateDict().at("sgd.momentum.q"), 0.0f, 0.0f);
+  test::ExpectTensorNear(other, 4.0f, 0.0f);
+  test::ExpectTensorNear(grad, 3.0f, 0.0f);
+}
+
+TEST_P(OptimizerStepTest, SGDWeightDecayWithoutMomentum) {
+  const std::vector<int64_t> dims{1};
+  auto param = std::make_shared<Tensor>(dims, DataType::kFLOAT32, GetDevice());
+  auto grad = std::make_shared<Tensor>(dims, DataType::kFLOAT32, GetDevice());
+  param->Fill(2.0f);
+  grad->Fill(3.0f);
+  param->set_grad(grad);
+  optimizers::SGD sgd(NamedParameterList{{"p", param}}, 0.25f, 0.0f, 0.1f);
+  sgd.Step();
+  test::ExpectTensorNear(param, 1.2f, 1e-6f);
+  EXPECT_TRUE(sgd.StateDict().empty());
 }
 
 INFINI_TRAIN_REGISTER_TEST(OptimizerStepTest);

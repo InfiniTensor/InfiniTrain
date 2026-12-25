@@ -47,26 +47,19 @@ std::shared_ptr<Tensor> CrossEntropyForward(
           max_logit);
     }
     // TODO(dcj): support multi datatypes later
+    int64_t target_class = 0;
     if (target->Dtype() == DataType::kUINT8) {
-      static_cast<float *>(output->DataPtr())[0] -=
-          log(exp(static_cast<const float *>(
-                      input->DataPtr())[i * num_classes +
-                                        static_cast<const uint8_t *>(
-                                            target->DataPtr())[i]] -
-                  max_logit) /
-              sum_exp);
+      target_class = static_cast<const uint8_t *>(target->DataPtr())[i];
     } else if (target->Dtype() == DataType::kINT64) {
-      static_cast<float *>(output->DataPtr())[0] -=
-          log(exp(static_cast<const float *>(
-                      input->DataPtr())[i * num_classes +
-                                        static_cast<const int64_t *>(
-                                            target->DataPtr())[i]] -
-                  max_logit) /
-              sum_exp);
+      target_class = static_cast<const int64_t *>(target->DataPtr())[i];
     } else {
       LOG(FATAL) << "Unsupported target data type: "
                  << static_cast<int>(target->Dtype());
     }
+    const float target_logit = static_cast<const float *>(
+        input->DataPtr())[i * num_classes + target_class];
+    static_cast<float *>(output->DataPtr())[0] +=
+        (max_logit - target_logit) + std::log(sum_exp);
   }
   static_cast<float *>(output->DataPtr())[0] /= bs;
   return {output};

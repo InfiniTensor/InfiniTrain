@@ -126,6 +126,10 @@ class Module : public std::enable_shared_from_this<Module> {
 
   virtual void To(DataType dtype);
 
+  void Train(bool mode = true);
+  void Eval();
+  bool IsTraining() const;
+
   void Apply(std::function<void(Module *)> fn);
 
   virtual std::shared_ptr<Module> ReplicateForDataParallel(
@@ -158,6 +162,7 @@ class Module : public std::enable_shared_from_this<Module> {
   std::vector<ModulePostHook> backward_post_hooks_;
 
  private:
+  bool training_ = true;
   friend std::vector<std::shared_ptr<Module>> parallel::function::Replicate(
       const std::shared_ptr<Module> &network,
       const std::vector<Device> &devices);
