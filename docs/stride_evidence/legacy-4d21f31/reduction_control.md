@@ -6,7 +6,7 @@
 
 1. 在基线 `4503ea0` 与参赛版本 `4d21f31` 的两个独立副本中打开 `infini_train/src/kernels/cuda/elementwise.cu`。在二元 `LaunchBackward(FuncA fun_a, FuncB fun_b, ...)` 的模板声明之前插入下面两个内核。它们对一个输出行或通道使用一个 256 线程的固定归约树。
 2. 在这个 `LaunchBackward` 中，`const size_t num_elements = grad_output->NumElements();` 之后、原连续快路径之前插入第二段。其他分支保持不变。只固定行或通道时，只插入相应内核及其分派。
-3. 按[构建与测量手册](../../tools/stride_eval/README.md)将两个诊断副本分别编译到独立目录，使用相同 `stride_train` 探针和 `review16` 环境。用 `--ablate --rounds 3 --warmup 5 --steps 15` 产生 20 次更新，另用 `--steps 55` 产生 60 次更新。对照 `diagnostic_loss.csv` 与 `diagnostics.json` 中的 `rows`、`columns`、`rowcol` 及 `extended`。本地实验重编该编译单元后替换了各自静态库副本中的同名对象，未覆盖正常的可执行文件。
+3. 按[构建与测量手册](../../../tools/stride_eval/README.md)将两个诊断副本分别编译到独立目录，使用相同 `stride_train` 探针和 `review16` 环境。用 `--ablate --rounds 3 --warmup 5 --steps 15` 产生 20 次更新，另用 `--steps 55` 产生 60 次更新。对照 `diagnostic_loss.csv` 与 `diagnostics.json` 中的 `rows`、`columns`、`rowcol` 及 `extended`。本地实验重编该编译单元后替换了各自静态库副本中的同名对象，未覆盖正常的可执行文件。
 4. 这个干预同时改变了并行归约方法和浮点运算顺序。观察到相同日志值不能证明所有中间梯度逐位一致，也不能抵消默认版本的超限记录。
 
 ## 控制内核

@@ -1,17 +1,530 @@
-event,operation,bytes,reason,offset,shape,strides
-layout,Contiguous,2621440,explicit dense layout,offset=0,shape=80x64x8x32x,strides=16384x32x2048x1x
-layout,Contiguous,2621440,explicit dense layout,offset=0,shape=80x64x8x32x,strides=16384x32x2048x1x
-layout,Contiguous,2621440,explicit dense layout,offset=0,shape=80x64x8x32x,strides=16384x32x2048x1x
-layout,Contiguous,2621440,explicit dense layout,offset=0,shape=80x64x8x32x,strides=16384x32x2048x1x
-layout,Contiguous,2621440,explicit dense layout,offset=0,shape=80x64x8x32x,strides=16384x32x2048x1x
-layout,Contiguous,2621440,explicit dense layout,offset=0,shape=80x64x8x32x,strides=16384x32x2048x1x
-layout,Contiguous,2621440,explicit dense layout,offset=0,shape=80x64x8x32x,strides=16384x32x2048x1x
-layout,Contiguous,2621440,explicit dense layout,offset=0,shape=80x64x8x32x,strides=16384x32x2048x1x
-layout,Contiguous,2621440,explicit dense layout,offset=0,shape=80x64x8x32x,strides=16384x32x2048x1x
-layout,Contiguous,2621440,explicit dense layout,offset=0,shape=80x64x8x32x,strides=16384x32x2048x1x
-layout,Contiguous,2621440,explicit dense layout,offset=0,shape=80x64x8x32x,strides=16384x32x2048x1x
-layout,Contiguous,2621440,explicit dense layout,offset=0,shape=80x64x8x32x,strides=16384x32x2048x1x
-layout,Contiguous,2621440,explicit dense layout,offset=0,shape=80x64x8x32x,strides=16384x32x2048x1x
-layout,Contiguous,2621440,explicit dense layout,offset=0,shape=80x64x8x32x,strides=16384x32x2048x1x
-layout,Contiguous,2621440,explicit dense layout,offset=0,shape=80x64x8x32x,strides=16384x32x2048x1x
-layout,Contiguous,2621440,explicit dense layout,offset=0,shape=80x64x8x32x,strides=16384x32x2048x1x
+mode,operation,bytes,reason,offset,sizes,strides
+reference,RepeatInterleaveFunction,1310720,kernel requires contiguous input,0,80x2x1x64x32,4096x32x4096x64x1
+reference,RepeatInterleaveFunction,655360,kernel requires contiguous input,320,80x2x1x64x32,24576x32x24576x384x1
+reference,Contiguous,2621440,explicit dense layout,0,80x64x8x32,16384x32x2048x1
+reference,RepeatInterleaveFunction,1310720,kernel requires contiguous input,0,80x2x1x64x32,4096x32x4096x64x1
+reference,RepeatInterleaveFunction,655360,kernel requires contiguous input,320,80x2x1x64x32,24576x32x24576x384x1
+reference,Contiguous,2621440,explicit dense layout,0,80x64x8x32,16384x32x2048x1
+reference,RepeatInterleaveFunction,1310720,kernel requires contiguous input,0,80x2x1x64x32,4096x32x4096x64x1
+reference,RepeatInterleaveFunction,655360,kernel requires contiguous input,320,80x2x1x64x32,24576x32x24576x384x1
+reference,Contiguous,2621440,explicit dense layout,0,80x64x8x32,16384x32x2048x1
+reference,RepeatInterleaveFunction,1310720,kernel requires contiguous input,0,80x2x1x64x32,4096x32x4096x64x1
+reference,RepeatInterleaveFunction,655360,kernel requires contiguous input,320,80x2x1x64x32,24576x32x24576x384x1
+reference,Contiguous,2621440,explicit dense layout,0,80x64x8x32,16384x32x2048x1
+reference,RepeatInterleaveFunction,1310720,kernel requires contiguous input,0,80x2x1x64x32,4096x32x4096x64x1
+reference,RepeatInterleaveFunction,655360,kernel requires contiguous input,320,80x2x1x64x32,24576x32x24576x384x1
+reference,Contiguous,2621440,explicit dense layout,0,80x64x8x32,16384x32x2048x1
+reference,RepeatInterleaveFunction,1310720,kernel requires contiguous input,0,80x2x1x64x32,4096x32x4096x64x1
+reference,RepeatInterleaveFunction,655360,kernel requires contiguous input,320,80x2x1x64x32,24576x32x24576x384x1
+reference,Contiguous,2621440,explicit dense layout,0,80x64x8x32,16384x32x2048x1
+reference,RepeatInterleaveFunction,1310720,kernel requires contiguous input,0,80x2x1x64x32,4096x32x4096x64x1
+reference,RepeatInterleaveFunction,655360,kernel requires contiguous input,320,80x2x1x64x32,24576x32x24576x384x1
+reference,Contiguous,2621440,explicit dense layout,0,80x64x8x32,16384x32x2048x1
+reference,RepeatInterleaveFunction,1310720,kernel requires contiguous input,0,80x2x1x64x32,4096x32x4096x64x1
+reference,RepeatInterleaveFunction,655360,kernel requires contiguous input,320,80x2x1x64x32,24576x32x24576x384x1
+reference,Contiguous,2621440,explicit dense layout,0,80x64x8x32,16384x32x2048x1
+reference,RepeatInterleaveFunction,1310720,kernel requires contiguous input,0,80x2x1x64x32,4096x32x4096x64x1
+reference,RepeatInterleaveFunction,655360,kernel requires contiguous input,320,80x2x1x64x32,24576x32x24576x384x1
+reference,Contiguous,2621440,explicit dense layout,0,80x64x8x32,16384x32x2048x1
+reference,RepeatInterleaveFunction,1310720,kernel requires contiguous input,0,80x2x1x64x32,4096x32x4096x64x1
+reference,RepeatInterleaveFunction,655360,kernel requires contiguous input,320,80x2x1x64x32,24576x32x24576x384x1
+reference,Contiguous,2621440,explicit dense layout,0,80x64x8x32,16384x32x2048x1
+reference,RepeatInterleaveFunction,1310720,kernel requires contiguous input,0,80x2x1x64x32,4096x32x4096x64x1
+reference,RepeatInterleaveFunction,655360,kernel requires contiguous input,320,80x2x1x64x32,24576x32x24576x384x1
+reference,Contiguous,2621440,explicit dense layout,0,80x64x8x32,16384x32x2048x1
+reference,RepeatInterleaveFunction,1310720,kernel requires contiguous input,0,80x2x1x64x32,4096x32x4096x64x1
+reference,RepeatInterleaveFunction,655360,kernel requires contiguous input,320,80x2x1x64x32,24576x32x24576x384x1
+reference,Contiguous,2621440,explicit dense layout,0,80x64x8x32,16384x32x2048x1
+reference,RepeatInterleaveFunction,1310720,kernel requires contiguous input,0,80x2x1x64x32,4096x32x4096x64x1
+reference,RepeatInterleaveFunction,655360,kernel requires contiguous input,320,80x2x1x64x32,24576x32x24576x384x1
+reference,Contiguous,2621440,explicit dense layout,0,80x64x8x32,16384x32x2048x1
+reference,RepeatInterleaveFunction,1310720,kernel requires contiguous input,0,80x2x1x64x32,4096x32x4096x64x1
+reference,RepeatInterleaveFunction,655360,kernel requires contiguous input,320,80x2x1x64x32,24576x32x24576x384x1
+reference,Contiguous,2621440,explicit dense layout,0,80x64x8x32,16384x32x2048x1
+reference,RepeatInterleaveFunction,1310720,kernel requires contiguous input,0,80x2x1x64x32,4096x32x4096x64x1
+reference,RepeatInterleaveFunction,655360,kernel requires contiguous input,320,80x2x1x64x32,24576x32x24576x384x1
+reference,Contiguous,2621440,explicit dense layout,0,80x64x8x32,16384x32x2048x1
+reference,RepeatInterleaveFunction,1310720,kernel requires contiguous input,0,80x2x1x64x32,4096x32x4096x64x1
+reference,RepeatInterleaveFunction,655360,kernel requires contiguous input,320,80x2x1x64x32,24576x32x24576x384x1
+reference,Contiguous,2621440,explicit dense layout,0,80x64x8x32,16384x32x2048x1
+reference,StackFunction,5242880,backward kernel requires a dense gradient,0,80x64x8x16x2,16384x32x2048x2x1
+reference,RepeatInterleaveFunction,5242880,backward kernel requires a dense gradient,0,80x2x4x64x32,16384x8192x2048x1x64
+reference,StackFunction,1310720,backward kernel requires a dense gradient,0,80x64x2x16x2,4096x32x2048x2x1
+reference,Reshape,1310720,target crosses a stride boundary,0,80x64x2x32,4096x32x2048x1
+reference,StackFunction,5242880,backward kernel requires a dense gradient,0,80x64x8x16x2,16384x32x2048x2x1
+reference,RepeatInterleaveFunction,5242880,backward kernel requires a dense gradient,0,80x2x4x64x32,16384x8192x2048x1x64
+reference,StackFunction,1310720,backward kernel requires a dense gradient,0,80x64x2x16x2,4096x32x2048x2x1
+reference,Reshape,1310720,target crosses a stride boundary,0,80x64x2x32,4096x32x2048x1
+reference,StackFunction,5242880,backward kernel requires a dense gradient,0,80x64x8x16x2,16384x32x2048x2x1
+reference,RepeatInterleaveFunction,5242880,backward kernel requires a dense gradient,0,80x2x4x64x32,16384x8192x2048x1x64
+reference,StackFunction,1310720,backward kernel requires a dense gradient,0,80x64x2x16x2,4096x32x2048x2x1
+reference,Reshape,1310720,target crosses a stride boundary,0,80x64x2x32,4096x32x2048x1
+reference,StackFunction,5242880,backward kernel requires a dense gradient,0,80x64x8x16x2,16384x32x2048x2x1
+reference,RepeatInterleaveFunction,5242880,backward kernel requires a dense gradient,0,80x2x4x64x32,16384x8192x2048x1x64
+reference,StackFunction,1310720,backward kernel requires a dense gradient,0,80x64x2x16x2,4096x32x2048x2x1
+reference,Reshape,1310720,target crosses a stride boundary,0,80x64x2x32,4096x32x2048x1
+reference,StackFunction,5242880,backward kernel requires a dense gradient,0,80x64x8x16x2,16384x32x2048x2x1
+reference,RepeatInterleaveFunction,5242880,backward kernel requires a dense gradient,0,80x2x4x64x32,16384x8192x2048x1x64
+reference,StackFunction,1310720,backward kernel requires a dense gradient,0,80x64x2x16x2,4096x32x2048x2x1
+reference,Reshape,1310720,target crosses a stride boundary,0,80x64x2x32,4096x32x2048x1
+reference,StackFunction,5242880,backward kernel requires a dense gradient,0,80x64x8x16x2,16384x32x2048x2x1
+reference,RepeatInterleaveFunction,5242880,backward kernel requires a dense gradient,0,80x2x4x64x32,16384x8192x2048x1x64
+reference,StackFunction,1310720,backward kernel requires a dense gradient,0,80x64x2x16x2,4096x32x2048x2x1
+reference,Reshape,1310720,target crosses a stride boundary,0,80x64x2x32,4096x32x2048x1
+reference,StackFunction,5242880,backward kernel requires a dense gradient,0,80x64x8x16x2,16384x32x2048x2x1
+reference,RepeatInterleaveFunction,5242880,backward kernel requires a dense gradient,0,80x2x4x64x32,16384x8192x2048x1x64
+reference,StackFunction,1310720,backward kernel requires a dense gradient,0,80x64x2x16x2,4096x32x2048x2x1
+reference,Reshape,1310720,target crosses a stride boundary,0,80x64x2x32,4096x32x2048x1
+reference,StackFunction,5242880,backward kernel requires a dense gradient,0,80x64x8x16x2,16384x32x2048x2x1
+reference,RepeatInterleaveFunction,5242880,backward kernel requires a dense gradient,0,80x2x4x64x32,16384x8192x2048x1x64
+reference,StackFunction,1310720,backward kernel requires a dense gradient,0,80x64x2x16x2,4096x32x2048x2x1
+reference,Reshape,1310720,target crosses a stride boundary,0,80x64x2x32,4096x32x2048x1
+reference,StackFunction,5242880,backward kernel requires a dense gradient,0,80x64x8x16x2,16384x32x2048x2x1
+reference,RepeatInterleaveFunction,5242880,backward kernel requires a dense gradient,0,80x2x4x64x32,16384x8192x2048x1x64
+reference,StackFunction,1310720,backward kernel requires a dense gradient,0,80x64x2x16x2,4096x32x2048x2x1
+reference,Reshape,1310720,target crosses a stride boundary,0,80x64x2x32,4096x32x2048x1
+reference,StackFunction,5242880,backward kernel requires a dense gradient,0,80x64x8x16x2,16384x32x2048x2x1
+reference,RepeatInterleaveFunction,5242880,backward kernel requires a dense gradient,0,80x2x4x64x32,16384x8192x2048x1x64
+reference,StackFunction,1310720,backward kernel requires a dense gradient,0,80x64x2x16x2,4096x32x2048x2x1
+reference,Reshape,1310720,target crosses a stride boundary,0,80x64x2x32,4096x32x2048x1
+reference,StackFunction,5242880,backward kernel requires a dense gradient,0,80x64x8x16x2,16384x32x2048x2x1
+reference,RepeatInterleaveFunction,5242880,backward kernel requires a dense gradient,0,80x2x4x64x32,16384x8192x2048x1x64
+reference,StackFunction,1310720,backward kernel requires a dense gradient,0,80x64x2x16x2,4096x32x2048x2x1
+reference,Reshape,1310720,target crosses a stride boundary,0,80x64x2x32,4096x32x2048x1
+reference,StackFunction,5242880,backward kernel requires a dense gradient,0,80x64x8x16x2,16384x32x2048x2x1
+reference,RepeatInterleaveFunction,5242880,backward kernel requires a dense gradient,0,80x2x4x64x32,16384x8192x2048x1x64
+reference,StackFunction,1310720,backward kernel requires a dense gradient,0,80x64x2x16x2,4096x32x2048x2x1
+reference,Reshape,1310720,target crosses a stride boundary,0,80x64x2x32,4096x32x2048x1
+reference,StackFunction,5242880,backward kernel requires a dense gradient,0,80x64x8x16x2,16384x32x2048x2x1
+reference,RepeatInterleaveFunction,5242880,backward kernel requires a dense gradient,0,80x2x4x64x32,16384x8192x2048x1x64
+reference,StackFunction,1310720,backward kernel requires a dense gradient,0,80x64x2x16x2,4096x32x2048x2x1
+reference,Reshape,1310720,target crosses a stride boundary,0,80x64x2x32,4096x32x2048x1
+reference,StackFunction,5242880,backward kernel requires a dense gradient,0,80x64x8x16x2,16384x32x2048x2x1
+reference,RepeatInterleaveFunction,5242880,backward kernel requires a dense gradient,0,80x2x4x64x32,16384x8192x2048x1x64
+reference,StackFunction,1310720,backward kernel requires a dense gradient,0,80x64x2x16x2,4096x32x2048x2x1
+reference,Reshape,1310720,target crosses a stride boundary,0,80x64x2x32,4096x32x2048x1
+reference,StackFunction,5242880,backward kernel requires a dense gradient,0,80x64x8x16x2,16384x32x2048x2x1
+reference,RepeatInterleaveFunction,5242880,backward kernel requires a dense gradient,0,80x2x4x64x32,16384x8192x2048x1x64
+reference,StackFunction,1310720,backward kernel requires a dense gradient,0,80x64x2x16x2,4096x32x2048x2x1
+reference,Reshape,1310720,target crosses a stride boundary,0,80x64x2x32,4096x32x2048x1
+reference,StackFunction,5242880,backward kernel requires a dense gradient,0,80x64x8x16x2,16384x32x2048x2x1
+reference,RepeatInterleaveFunction,5242880,backward kernel requires a dense gradient,0,80x2x4x64x32,16384x8192x2048x1x64
+reference,StackFunction,1310720,backward kernel requires a dense gradient,0,80x64x2x16x2,4096x32x2048x2x1
+reference,Reshape,1310720,target crosses a stride boundary,0,80x64x2x32,4096x32x2048x1
+dense,MulScalarFunction,64,forced dense reference,0,16,2
+dense,MulFunction,1310720,forced dense reference,1,80x64x8x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,1,1x64x1x16,2048x32x32x2
+dense,MulFunction,1310720,forced dense reference,0,80x64x8x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,0,1x64x1x16,2048x32x32x2
+dense,MulFunction,1310720,forced dense reference,1,80x64x8x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,0,1x64x1x16,2048x32x32x2
+dense,MulFunction,1310720,forced dense reference,0,80x64x8x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,1,1x64x1x16,2048x32x32x2
+dense,MulFunction,327680,forced dense reference,257,80x64x2x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,1,1x64x1x16,2048x32x32x2
+dense,MulFunction,327680,forced dense reference,256,80x64x2x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,0,1x64x1x16,2048x32x32x2
+dense,MulFunction,327680,forced dense reference,257,80x64x2x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,0,1x64x1x16,2048x32x32x2
+dense,MulFunction,327680,forced dense reference,256,80x64x2x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,1,1x64x1x16,2048x32x32x2
+dense,RepeatInterleaveFunction,1310720,forced dense reference,0,80x2x1x64x32,4096x32x4096x64x1
+dense,RepeatInterleaveFunction,655360,forced dense reference,320,80x2x1x64x32,24576x32x24576x384x1
+dense,Cast,5242880,forced dense reference,0,80x8x64x32,16384x32x256x1
+dense,Cast,5242880,forced dense reference,0,80x8x32x64,16384x2048x1x32
+dense,Contiguous,2621440,explicit dense layout,0,80x64x8x32,16384x32x2048x1
+dense,MulFunction,1310720,forced dense reference,1,80x64x8x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,1,1x64x1x16,2048x32x32x2
+dense,MulFunction,1310720,forced dense reference,0,80x64x8x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,0,1x64x1x16,2048x32x32x2
+dense,MulFunction,1310720,forced dense reference,1,80x64x8x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,0,1x64x1x16,2048x32x32x2
+dense,MulFunction,1310720,forced dense reference,0,80x64x8x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,1,1x64x1x16,2048x32x32x2
+dense,MulFunction,327680,forced dense reference,257,80x64x2x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,1,1x64x1x16,2048x32x32x2
+dense,MulFunction,327680,forced dense reference,256,80x64x2x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,0,1x64x1x16,2048x32x32x2
+dense,MulFunction,327680,forced dense reference,257,80x64x2x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,0,1x64x1x16,2048x32x32x2
+dense,MulFunction,327680,forced dense reference,256,80x64x2x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,1,1x64x1x16,2048x32x32x2
+dense,RepeatInterleaveFunction,1310720,forced dense reference,0,80x2x1x64x32,4096x32x4096x64x1
+dense,RepeatInterleaveFunction,655360,forced dense reference,320,80x2x1x64x32,24576x32x24576x384x1
+dense,Cast,5242880,forced dense reference,0,80x8x64x32,16384x32x256x1
+dense,Cast,5242880,forced dense reference,0,80x8x32x64,16384x2048x1x32
+dense,Contiguous,2621440,explicit dense layout,0,80x64x8x32,16384x32x2048x1
+dense,MulFunction,1310720,forced dense reference,1,80x64x8x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,1,1x64x1x16,2048x32x32x2
+dense,MulFunction,1310720,forced dense reference,0,80x64x8x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,0,1x64x1x16,2048x32x32x2
+dense,MulFunction,1310720,forced dense reference,1,80x64x8x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,0,1x64x1x16,2048x32x32x2
+dense,MulFunction,1310720,forced dense reference,0,80x64x8x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,1,1x64x1x16,2048x32x32x2
+dense,MulFunction,327680,forced dense reference,257,80x64x2x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,1,1x64x1x16,2048x32x32x2
+dense,MulFunction,327680,forced dense reference,256,80x64x2x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,0,1x64x1x16,2048x32x32x2
+dense,MulFunction,327680,forced dense reference,257,80x64x2x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,0,1x64x1x16,2048x32x32x2
+dense,MulFunction,327680,forced dense reference,256,80x64x2x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,1,1x64x1x16,2048x32x32x2
+dense,RepeatInterleaveFunction,1310720,forced dense reference,0,80x2x1x64x32,4096x32x4096x64x1
+dense,RepeatInterleaveFunction,655360,forced dense reference,320,80x2x1x64x32,24576x32x24576x384x1
+dense,Cast,5242880,forced dense reference,0,80x8x64x32,16384x32x256x1
+dense,Cast,5242880,forced dense reference,0,80x8x32x64,16384x2048x1x32
+dense,Contiguous,2621440,explicit dense layout,0,80x64x8x32,16384x32x2048x1
+dense,MulFunction,1310720,forced dense reference,1,80x64x8x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,1,1x64x1x16,2048x32x32x2
+dense,MulFunction,1310720,forced dense reference,0,80x64x8x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,0,1x64x1x16,2048x32x32x2
+dense,MulFunction,1310720,forced dense reference,1,80x64x8x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,0,1x64x1x16,2048x32x32x2
+dense,MulFunction,1310720,forced dense reference,0,80x64x8x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,1,1x64x1x16,2048x32x32x2
+dense,MulFunction,327680,forced dense reference,257,80x64x2x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,1,1x64x1x16,2048x32x32x2
+dense,MulFunction,327680,forced dense reference,256,80x64x2x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,0,1x64x1x16,2048x32x32x2
+dense,MulFunction,327680,forced dense reference,257,80x64x2x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,0,1x64x1x16,2048x32x32x2
+dense,MulFunction,327680,forced dense reference,256,80x64x2x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,1,1x64x1x16,2048x32x32x2
+dense,RepeatInterleaveFunction,1310720,forced dense reference,0,80x2x1x64x32,4096x32x4096x64x1
+dense,RepeatInterleaveFunction,655360,forced dense reference,320,80x2x1x64x32,24576x32x24576x384x1
+dense,Cast,5242880,forced dense reference,0,80x8x64x32,16384x32x256x1
+dense,Cast,5242880,forced dense reference,0,80x8x32x64,16384x2048x1x32
+dense,Contiguous,2621440,explicit dense layout,0,80x64x8x32,16384x32x2048x1
+dense,MulFunction,1310720,forced dense reference,1,80x64x8x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,1,1x64x1x16,2048x32x32x2
+dense,MulFunction,1310720,forced dense reference,0,80x64x8x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,0,1x64x1x16,2048x32x32x2
+dense,MulFunction,1310720,forced dense reference,1,80x64x8x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,0,1x64x1x16,2048x32x32x2
+dense,MulFunction,1310720,forced dense reference,0,80x64x8x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,1,1x64x1x16,2048x32x32x2
+dense,MulFunction,327680,forced dense reference,257,80x64x2x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,1,1x64x1x16,2048x32x32x2
+dense,MulFunction,327680,forced dense reference,256,80x64x2x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,0,1x64x1x16,2048x32x32x2
+dense,MulFunction,327680,forced dense reference,257,80x64x2x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,0,1x64x1x16,2048x32x32x2
+dense,MulFunction,327680,forced dense reference,256,80x64x2x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,1,1x64x1x16,2048x32x32x2
+dense,RepeatInterleaveFunction,1310720,forced dense reference,0,80x2x1x64x32,4096x32x4096x64x1
+dense,RepeatInterleaveFunction,655360,forced dense reference,320,80x2x1x64x32,24576x32x24576x384x1
+dense,Cast,5242880,forced dense reference,0,80x8x64x32,16384x32x256x1
+dense,Cast,5242880,forced dense reference,0,80x8x32x64,16384x2048x1x32
+dense,Contiguous,2621440,explicit dense layout,0,80x64x8x32,16384x32x2048x1
+dense,MulFunction,1310720,forced dense reference,1,80x64x8x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,1,1x64x1x16,2048x32x32x2
+dense,MulFunction,1310720,forced dense reference,0,80x64x8x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,0,1x64x1x16,2048x32x32x2
+dense,MulFunction,1310720,forced dense reference,1,80x64x8x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,0,1x64x1x16,2048x32x32x2
+dense,MulFunction,1310720,forced dense reference,0,80x64x8x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,1,1x64x1x16,2048x32x32x2
+dense,MulFunction,327680,forced dense reference,257,80x64x2x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,1,1x64x1x16,2048x32x32x2
+dense,MulFunction,327680,forced dense reference,256,80x64x2x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,0,1x64x1x16,2048x32x32x2
+dense,MulFunction,327680,forced dense reference,257,80x64x2x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,0,1x64x1x16,2048x32x32x2
+dense,MulFunction,327680,forced dense reference,256,80x64x2x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,1,1x64x1x16,2048x32x32x2
+dense,RepeatInterleaveFunction,1310720,forced dense reference,0,80x2x1x64x32,4096x32x4096x64x1
+dense,RepeatInterleaveFunction,655360,forced dense reference,320,80x2x1x64x32,24576x32x24576x384x1
+dense,Cast,5242880,forced dense reference,0,80x8x64x32,16384x32x256x1
+dense,Cast,5242880,forced dense reference,0,80x8x32x64,16384x2048x1x32
+dense,Contiguous,2621440,explicit dense layout,0,80x64x8x32,16384x32x2048x1
+dense,MulFunction,1310720,forced dense reference,1,80x64x8x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,1,1x64x1x16,2048x32x32x2
+dense,MulFunction,1310720,forced dense reference,0,80x64x8x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,0,1x64x1x16,2048x32x32x2
+dense,MulFunction,1310720,forced dense reference,1,80x64x8x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,0,1x64x1x16,2048x32x32x2
+dense,MulFunction,1310720,forced dense reference,0,80x64x8x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,1,1x64x1x16,2048x32x32x2
+dense,MulFunction,327680,forced dense reference,257,80x64x2x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,1,1x64x1x16,2048x32x32x2
+dense,MulFunction,327680,forced dense reference,256,80x64x2x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,0,1x64x1x16,2048x32x32x2
+dense,MulFunction,327680,forced dense reference,257,80x64x2x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,0,1x64x1x16,2048x32x32x2
+dense,MulFunction,327680,forced dense reference,256,80x64x2x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,1,1x64x1x16,2048x32x32x2
+dense,RepeatInterleaveFunction,1310720,forced dense reference,0,80x2x1x64x32,4096x32x4096x64x1
+dense,RepeatInterleaveFunction,655360,forced dense reference,320,80x2x1x64x32,24576x32x24576x384x1
+dense,Cast,5242880,forced dense reference,0,80x8x64x32,16384x32x256x1
+dense,Cast,5242880,forced dense reference,0,80x8x32x64,16384x2048x1x32
+dense,Contiguous,2621440,explicit dense layout,0,80x64x8x32,16384x32x2048x1
+dense,MulFunction,1310720,forced dense reference,1,80x64x8x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,1,1x64x1x16,2048x32x32x2
+dense,MulFunction,1310720,forced dense reference,0,80x64x8x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,0,1x64x1x16,2048x32x32x2
+dense,MulFunction,1310720,forced dense reference,1,80x64x8x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,0,1x64x1x16,2048x32x32x2
+dense,MulFunction,1310720,forced dense reference,0,80x64x8x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,1,1x64x1x16,2048x32x32x2
+dense,MulFunction,327680,forced dense reference,257,80x64x2x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,1,1x64x1x16,2048x32x32x2
+dense,MulFunction,327680,forced dense reference,256,80x64x2x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,0,1x64x1x16,2048x32x32x2
+dense,MulFunction,327680,forced dense reference,257,80x64x2x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,0,1x64x1x16,2048x32x32x2
+dense,MulFunction,327680,forced dense reference,256,80x64x2x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,1,1x64x1x16,2048x32x32x2
+dense,RepeatInterleaveFunction,1310720,forced dense reference,0,80x2x1x64x32,4096x32x4096x64x1
+dense,RepeatInterleaveFunction,655360,forced dense reference,320,80x2x1x64x32,24576x32x24576x384x1
+dense,Cast,5242880,forced dense reference,0,80x8x64x32,16384x32x256x1
+dense,Cast,5242880,forced dense reference,0,80x8x32x64,16384x2048x1x32
+dense,Contiguous,2621440,explicit dense layout,0,80x64x8x32,16384x32x2048x1
+dense,MulFunction,1310720,forced dense reference,1,80x64x8x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,1,1x64x1x16,2048x32x32x2
+dense,MulFunction,1310720,forced dense reference,0,80x64x8x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,0,1x64x1x16,2048x32x32x2
+dense,MulFunction,1310720,forced dense reference,1,80x64x8x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,0,1x64x1x16,2048x32x32x2
+dense,MulFunction,1310720,forced dense reference,0,80x64x8x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,1,1x64x1x16,2048x32x32x2
+dense,MulFunction,327680,forced dense reference,257,80x64x2x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,1,1x64x1x16,2048x32x32x2
+dense,MulFunction,327680,forced dense reference,256,80x64x2x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,0,1x64x1x16,2048x32x32x2
+dense,MulFunction,327680,forced dense reference,257,80x64x2x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,0,1x64x1x16,2048x32x32x2
+dense,MulFunction,327680,forced dense reference,256,80x64x2x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,1,1x64x1x16,2048x32x32x2
+dense,RepeatInterleaveFunction,1310720,forced dense reference,0,80x2x1x64x32,4096x32x4096x64x1
+dense,RepeatInterleaveFunction,655360,forced dense reference,320,80x2x1x64x32,24576x32x24576x384x1
+dense,Cast,5242880,forced dense reference,0,80x8x64x32,16384x32x256x1
+dense,Cast,5242880,forced dense reference,0,80x8x32x64,16384x2048x1x32
+dense,Contiguous,2621440,explicit dense layout,0,80x64x8x32,16384x32x2048x1
+dense,MulFunction,1310720,forced dense reference,1,80x64x8x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,1,1x64x1x16,2048x32x32x2
+dense,MulFunction,1310720,forced dense reference,0,80x64x8x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,0,1x64x1x16,2048x32x32x2
+dense,MulFunction,1310720,forced dense reference,1,80x64x8x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,0,1x64x1x16,2048x32x32x2
+dense,MulFunction,1310720,forced dense reference,0,80x64x8x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,1,1x64x1x16,2048x32x32x2
+dense,MulFunction,327680,forced dense reference,257,80x64x2x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,1,1x64x1x16,2048x32x32x2
+dense,MulFunction,327680,forced dense reference,256,80x64x2x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,0,1x64x1x16,2048x32x32x2
+dense,MulFunction,327680,forced dense reference,257,80x64x2x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,0,1x64x1x16,2048x32x32x2
+dense,MulFunction,327680,forced dense reference,256,80x64x2x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,1,1x64x1x16,2048x32x32x2
+dense,RepeatInterleaveFunction,1310720,forced dense reference,0,80x2x1x64x32,4096x32x4096x64x1
+dense,RepeatInterleaveFunction,655360,forced dense reference,320,80x2x1x64x32,24576x32x24576x384x1
+dense,Cast,5242880,forced dense reference,0,80x8x64x32,16384x32x256x1
+dense,Cast,5242880,forced dense reference,0,80x8x32x64,16384x2048x1x32
+dense,Contiguous,2621440,explicit dense layout,0,80x64x8x32,16384x32x2048x1
+dense,MulFunction,1310720,forced dense reference,1,80x64x8x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,1,1x64x1x16,2048x32x32x2
+dense,MulFunction,1310720,forced dense reference,0,80x64x8x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,0,1x64x1x16,2048x32x32x2
+dense,MulFunction,1310720,forced dense reference,1,80x64x8x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,0,1x64x1x16,2048x32x32x2
+dense,MulFunction,1310720,forced dense reference,0,80x64x8x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,1,1x64x1x16,2048x32x32x2
+dense,MulFunction,327680,forced dense reference,257,80x64x2x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,1,1x64x1x16,2048x32x32x2
+dense,MulFunction,327680,forced dense reference,256,80x64x2x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,0,1x64x1x16,2048x32x32x2
+dense,MulFunction,327680,forced dense reference,257,80x64x2x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,0,1x64x1x16,2048x32x32x2
+dense,MulFunction,327680,forced dense reference,256,80x64x2x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,1,1x64x1x16,2048x32x32x2
+dense,RepeatInterleaveFunction,1310720,forced dense reference,0,80x2x1x64x32,4096x32x4096x64x1
+dense,RepeatInterleaveFunction,655360,forced dense reference,320,80x2x1x64x32,24576x32x24576x384x1
+dense,Cast,5242880,forced dense reference,0,80x8x64x32,16384x32x256x1
+dense,Cast,5242880,forced dense reference,0,80x8x32x64,16384x2048x1x32
+dense,Contiguous,2621440,explicit dense layout,0,80x64x8x32,16384x32x2048x1
+dense,MulFunction,1310720,forced dense reference,1,80x64x8x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,1,1x64x1x16,2048x32x32x2
+dense,MulFunction,1310720,forced dense reference,0,80x64x8x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,0,1x64x1x16,2048x32x32x2
+dense,MulFunction,1310720,forced dense reference,1,80x64x8x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,0,1x64x1x16,2048x32x32x2
+dense,MulFunction,1310720,forced dense reference,0,80x64x8x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,1,1x64x1x16,2048x32x32x2
+dense,MulFunction,327680,forced dense reference,257,80x64x2x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,1,1x64x1x16,2048x32x32x2
+dense,MulFunction,327680,forced dense reference,256,80x64x2x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,0,1x64x1x16,2048x32x32x2
+dense,MulFunction,327680,forced dense reference,257,80x64x2x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,0,1x64x1x16,2048x32x32x2
+dense,MulFunction,327680,forced dense reference,256,80x64x2x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,1,1x64x1x16,2048x32x32x2
+dense,RepeatInterleaveFunction,1310720,forced dense reference,0,80x2x1x64x32,4096x32x4096x64x1
+dense,RepeatInterleaveFunction,655360,forced dense reference,320,80x2x1x64x32,24576x32x24576x384x1
+dense,Cast,5242880,forced dense reference,0,80x8x64x32,16384x32x256x1
+dense,Cast,5242880,forced dense reference,0,80x8x32x64,16384x2048x1x32
+dense,Contiguous,2621440,explicit dense layout,0,80x64x8x32,16384x32x2048x1
+dense,MulFunction,1310720,forced dense reference,1,80x64x8x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,1,1x64x1x16,2048x32x32x2
+dense,MulFunction,1310720,forced dense reference,0,80x64x8x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,0,1x64x1x16,2048x32x32x2
+dense,MulFunction,1310720,forced dense reference,1,80x64x8x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,0,1x64x1x16,2048x32x32x2
+dense,MulFunction,1310720,forced dense reference,0,80x64x8x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,1,1x64x1x16,2048x32x32x2
+dense,MulFunction,327680,forced dense reference,257,80x64x2x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,1,1x64x1x16,2048x32x32x2
+dense,MulFunction,327680,forced dense reference,256,80x64x2x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,0,1x64x1x16,2048x32x32x2
+dense,MulFunction,327680,forced dense reference,257,80x64x2x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,0,1x64x1x16,2048x32x32x2
+dense,MulFunction,327680,forced dense reference,256,80x64x2x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,1,1x64x1x16,2048x32x32x2
+dense,RepeatInterleaveFunction,1310720,forced dense reference,0,80x2x1x64x32,4096x32x4096x64x1
+dense,RepeatInterleaveFunction,655360,forced dense reference,320,80x2x1x64x32,24576x32x24576x384x1
+dense,Cast,5242880,forced dense reference,0,80x8x64x32,16384x32x256x1
+dense,Cast,5242880,forced dense reference,0,80x8x32x64,16384x2048x1x32
+dense,Contiguous,2621440,explicit dense layout,0,80x64x8x32,16384x32x2048x1
+dense,MulFunction,1310720,forced dense reference,1,80x64x8x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,1,1x64x1x16,2048x32x32x2
+dense,MulFunction,1310720,forced dense reference,0,80x64x8x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,0,1x64x1x16,2048x32x32x2
+dense,MulFunction,1310720,forced dense reference,1,80x64x8x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,0,1x64x1x16,2048x32x32x2
+dense,MulFunction,1310720,forced dense reference,0,80x64x8x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,1,1x64x1x16,2048x32x32x2
+dense,MulFunction,327680,forced dense reference,257,80x64x2x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,1,1x64x1x16,2048x32x32x2
+dense,MulFunction,327680,forced dense reference,256,80x64x2x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,0,1x64x1x16,2048x32x32x2
+dense,MulFunction,327680,forced dense reference,257,80x64x2x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,0,1x64x1x16,2048x32x32x2
+dense,MulFunction,327680,forced dense reference,256,80x64x2x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,1,1x64x1x16,2048x32x32x2
+dense,RepeatInterleaveFunction,1310720,forced dense reference,0,80x2x1x64x32,4096x32x4096x64x1
+dense,RepeatInterleaveFunction,655360,forced dense reference,320,80x2x1x64x32,24576x32x24576x384x1
+dense,Cast,5242880,forced dense reference,0,80x8x64x32,16384x32x256x1
+dense,Cast,5242880,forced dense reference,0,80x8x32x64,16384x2048x1x32
+dense,Contiguous,2621440,explicit dense layout,0,80x64x8x32,16384x32x2048x1
+dense,MulFunction,1310720,forced dense reference,1,80x64x8x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,1,1x64x1x16,2048x32x32x2
+dense,MulFunction,1310720,forced dense reference,0,80x64x8x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,0,1x64x1x16,2048x32x32x2
+dense,MulFunction,1310720,forced dense reference,1,80x64x8x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,0,1x64x1x16,2048x32x32x2
+dense,MulFunction,1310720,forced dense reference,0,80x64x8x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,1,1x64x1x16,2048x32x32x2
+dense,MulFunction,327680,forced dense reference,257,80x64x2x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,1,1x64x1x16,2048x32x32x2
+dense,MulFunction,327680,forced dense reference,256,80x64x2x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,0,1x64x1x16,2048x32x32x2
+dense,MulFunction,327680,forced dense reference,257,80x64x2x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,0,1x64x1x16,2048x32x32x2
+dense,MulFunction,327680,forced dense reference,256,80x64x2x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,1,1x64x1x16,2048x32x32x2
+dense,RepeatInterleaveFunction,1310720,forced dense reference,0,80x2x1x64x32,4096x32x4096x64x1
+dense,RepeatInterleaveFunction,655360,forced dense reference,320,80x2x1x64x32,24576x32x24576x384x1
+dense,Cast,5242880,forced dense reference,0,80x8x64x32,16384x32x256x1
+dense,Cast,5242880,forced dense reference,0,80x8x32x64,16384x2048x1x32
+dense,Contiguous,2621440,explicit dense layout,0,80x64x8x32,16384x32x2048x1
+dense,MulFunction,1310720,forced dense reference,1,80x64x8x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,1,1x64x1x16,2048x32x32x2
+dense,MulFunction,1310720,forced dense reference,0,80x64x8x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,0,1x64x1x16,2048x32x32x2
+dense,MulFunction,1310720,forced dense reference,1,80x64x8x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,0,1x64x1x16,2048x32x32x2
+dense,MulFunction,1310720,forced dense reference,0,80x64x8x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,1,1x64x1x16,2048x32x32x2
+dense,MulFunction,327680,forced dense reference,257,80x64x2x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,1,1x64x1x16,2048x32x32x2
+dense,MulFunction,327680,forced dense reference,256,80x64x2x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,0,1x64x1x16,2048x32x32x2
+dense,MulFunction,327680,forced dense reference,257,80x64x2x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,0,1x64x1x16,2048x32x32x2
+dense,MulFunction,327680,forced dense reference,256,80x64x2x16,24576x384x32x2
+dense,MulFunction,4096,forced dense reference,1,1x64x1x16,2048x32x32x2
+dense,RepeatInterleaveFunction,1310720,forced dense reference,0,80x2x1x64x32,4096x32x4096x64x1
+dense,RepeatInterleaveFunction,655360,forced dense reference,320,80x2x1x64x32,24576x32x24576x384x1
+dense,Cast,5242880,forced dense reference,0,80x8x64x32,16384x32x256x1
+dense,Cast,5242880,forced dense reference,0,80x8x32x64,16384x2048x1x32
+dense,Contiguous,2621440,explicit dense layout,0,80x64x8x32,16384x32x2048x1
+dense,MatmulFunction,5242880,forced dense reference,0,80x8x64x32,16384x32x256x1
+dense,StackFunction,5242880,forced dense reference,0,80x64x8x16x2,16384x32x2048x2x1
+dense,RepeatInterleaveFunction,5242880,forced dense reference,0,80x2x4x64x32,16384x8192x2048x1x64
+dense,StackFunction,1310720,forced dense reference,0,80x64x2x16x2,4096x32x2048x2x1
+dense,Reshape,1310720,target crosses a stride boundary,0,80x64x2x32,4096x32x2048x1
+dense,MatmulFunction,5242880,forced dense reference,0,80x8x64x32,16384x32x256x1
+dense,StackFunction,5242880,forced dense reference,0,80x64x8x16x2,16384x32x2048x2x1
+dense,RepeatInterleaveFunction,5242880,forced dense reference,0,80x2x4x64x32,16384x8192x2048x1x64
+dense,StackFunction,1310720,forced dense reference,0,80x64x2x16x2,4096x32x2048x2x1
+dense,Reshape,1310720,target crosses a stride boundary,0,80x64x2x32,4096x32x2048x1
+dense,MatmulFunction,5242880,forced dense reference,0,80x8x64x32,16384x32x256x1
+dense,StackFunction,5242880,forced dense reference,0,80x64x8x16x2,16384x32x2048x2x1
+dense,RepeatInterleaveFunction,5242880,forced dense reference,0,80x2x4x64x32,16384x8192x2048x1x64
+dense,StackFunction,1310720,forced dense reference,0,80x64x2x16x2,4096x32x2048x2x1
+dense,Reshape,1310720,target crosses a stride boundary,0,80x64x2x32,4096x32x2048x1
+dense,MatmulFunction,5242880,forced dense reference,0,80x8x64x32,16384x32x256x1
+dense,StackFunction,5242880,forced dense reference,0,80x64x8x16x2,16384x32x2048x2x1
+dense,RepeatInterleaveFunction,5242880,forced dense reference,0,80x2x4x64x32,16384x8192x2048x1x64
+dense,StackFunction,1310720,forced dense reference,0,80x64x2x16x2,4096x32x2048x2x1
+dense,Reshape,1310720,target crosses a stride boundary,0,80x64x2x32,4096x32x2048x1
+dense,MatmulFunction,5242880,forced dense reference,0,80x8x64x32,16384x32x256x1
+dense,StackFunction,5242880,forced dense reference,0,80x64x8x16x2,16384x32x2048x2x1
+dense,RepeatInterleaveFunction,5242880,forced dense reference,0,80x2x4x64x32,16384x8192x2048x1x64
+dense,StackFunction,1310720,forced dense reference,0,80x64x2x16x2,4096x32x2048x2x1
+dense,Reshape,1310720,target crosses a stride boundary,0,80x64x2x32,4096x32x2048x1
+dense,MatmulFunction,5242880,forced dense reference,0,80x8x64x32,16384x32x256x1
+dense,StackFunction,5242880,forced dense reference,0,80x64x8x16x2,16384x32x2048x2x1
+dense,RepeatInterleaveFunction,5242880,forced dense reference,0,80x2x4x64x32,16384x8192x2048x1x64
+dense,StackFunction,1310720,forced dense reference,0,80x64x2x16x2,4096x32x2048x2x1
+dense,Reshape,1310720,target crosses a stride boundary,0,80x64x2x32,4096x32x2048x1
+dense,MatmulFunction,5242880,forced dense reference,0,80x8x64x32,16384x32x256x1
+dense,StackFunction,5242880,forced dense reference,0,80x64x8x16x2,16384x32x2048x2x1
+dense,RepeatInterleaveFunction,5242880,forced dense reference,0,80x2x4x64x32,16384x8192x2048x1x64
+dense,StackFunction,1310720,forced dense reference,0,80x64x2x16x2,4096x32x2048x2x1
+dense,Reshape,1310720,target crosses a stride boundary,0,80x64x2x32,4096x32x2048x1
+dense,MatmulFunction,5242880,forced dense reference,0,80x8x64x32,16384x32x256x1
+dense,StackFunction,5242880,forced dense reference,0,80x64x8x16x2,16384x32x2048x2x1
+dense,RepeatInterleaveFunction,5242880,forced dense reference,0,80x2x4x64x32,16384x8192x2048x1x64
+dense,StackFunction,1310720,forced dense reference,0,80x64x2x16x2,4096x32x2048x2x1
+dense,Reshape,1310720,target crosses a stride boundary,0,80x64x2x32,4096x32x2048x1
+dense,MatmulFunction,5242880,forced dense reference,0,80x8x64x32,16384x32x256x1
+dense,StackFunction,5242880,forced dense reference,0,80x64x8x16x2,16384x32x2048x2x1
+dense,RepeatInterleaveFunction,5242880,forced dense reference,0,80x2x4x64x32,16384x8192x2048x1x64
+dense,StackFunction,1310720,forced dense reference,0,80x64x2x16x2,4096x32x2048x2x1
+dense,Reshape,1310720,target crosses a stride boundary,0,80x64x2x32,4096x32x2048x1
+dense,MatmulFunction,5242880,forced dense reference,0,80x8x64x32,16384x32x256x1
+dense,StackFunction,5242880,forced dense reference,0,80x64x8x16x2,16384x32x2048x2x1
+dense,RepeatInterleaveFunction,5242880,forced dense reference,0,80x2x4x64x32,16384x8192x2048x1x64
+dense,StackFunction,1310720,forced dense reference,0,80x64x2x16x2,4096x32x2048x2x1
+dense,Reshape,1310720,target crosses a stride boundary,0,80x64x2x32,4096x32x2048x1
+dense,MatmulFunction,5242880,forced dense reference,0,80x8x64x32,16384x32x256x1
+dense,StackFunction,5242880,forced dense reference,0,80x64x8x16x2,16384x32x2048x2x1
+dense,RepeatInterleaveFunction,5242880,forced dense reference,0,80x2x4x64x32,16384x8192x2048x1x64
+dense,StackFunction,1310720,forced dense reference,0,80x64x2x16x2,4096x32x2048x2x1
+dense,Reshape,1310720,target crosses a stride boundary,0,80x64x2x32,4096x32x2048x1
+dense,MatmulFunction,5242880,forced dense reference,0,80x8x64x32,16384x32x256x1
+dense,StackFunction,5242880,forced dense reference,0,80x64x8x16x2,16384x32x2048x2x1
+dense,RepeatInterleaveFunction,5242880,forced dense reference,0,80x2x4x64x32,16384x8192x2048x1x64
+dense,StackFunction,1310720,forced dense reference,0,80x64x2x16x2,4096x32x2048x2x1
+dense,Reshape,1310720,target crosses a stride boundary,0,80x64x2x32,4096x32x2048x1
+dense,MatmulFunction,5242880,forced dense reference,0,80x8x64x32,16384x32x256x1
+dense,StackFunction,5242880,forced dense reference,0,80x64x8x16x2,16384x32x2048x2x1
+dense,RepeatInterleaveFunction,5242880,forced dense reference,0,80x2x4x64x32,16384x8192x2048x1x64
+dense,StackFunction,1310720,forced dense reference,0,80x64x2x16x2,4096x32x2048x2x1
+dense,Reshape,1310720,target crosses a stride boundary,0,80x64x2x32,4096x32x2048x1
+dense,MatmulFunction,5242880,forced dense reference,0,80x8x64x32,16384x32x256x1
+dense,StackFunction,5242880,forced dense reference,0,80x64x8x16x2,16384x32x2048x2x1
+dense,RepeatInterleaveFunction,5242880,forced dense reference,0,80x2x4x64x32,16384x8192x2048x1x64
+dense,StackFunction,1310720,forced dense reference,0,80x64x2x16x2,4096x32x2048x2x1
+dense,Reshape,1310720,target crosses a stride boundary,0,80x64x2x32,4096x32x2048x1
+dense,MatmulFunction,5242880,forced dense reference,0,80x8x64x32,16384x32x256x1
+dense,StackFunction,5242880,forced dense reference,0,80x64x8x16x2,16384x32x2048x2x1
+dense,RepeatInterleaveFunction,5242880,forced dense reference,0,80x2x4x64x32,16384x8192x2048x1x64
+dense,StackFunction,1310720,forced dense reference,0,80x64x2x16x2,4096x32x2048x2x1
+dense,Reshape,1310720,target crosses a stride boundary,0,80x64x2x32,4096x32x2048x1
+dense,MatmulFunction,5242880,forced dense reference,0,80x8x64x32,16384x32x256x1
+dense,StackFunction,5242880,forced dense reference,0,80x64x8x16x2,16384x32x2048x2x1
+dense,RepeatInterleaveFunction,5242880,forced dense reference,0,80x2x4x64x32,16384x8192x2048x1x64
+dense,StackFunction,1310720,forced dense reference,0,80x64x2x16x2,4096x32x2048x2x1
+dense,Reshape,1310720,target crosses a stride boundary,0,80x64x2x32,4096x32x2048x1

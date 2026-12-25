@@ -1,0 +1,34 @@
+{
+  "native": {
+    "events": 0,
+    "bytes": 0,
+    "operations": {},
+    "loss": 6.992805481
+  },
+  "reference": {
+    "events": 112,
+    "bytes": 283115520,
+    "operations": {
+      "RepeatInterleaveFunction": 48,
+      "Contiguous": 16,
+      "StackFunction": 32,
+      "Reshape": 16
+    },
+    "loss": 6.992805481
+  },
+  "dense": {
+    "events": 417,
+    "bytes": 640155712,
+    "operations": {
+      "MulScalarFunction": 1,
+      "MulFunction": 256,
+      "RepeatInterleaveFunction": 48,
+      "Cast": 32,
+      "Contiguous": 16,
+      "MatmulFunction": 16,
+      "StackFunction": 32,
+      "Reshape": 16
+    },
+    "loss": 6.992805481
+  }
+}

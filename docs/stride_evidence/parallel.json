@@ -1,0 +1,154 @@
+{
+  "before": {
+    "commit": "e0e410ac67dc68f4a4d86f12dc7517e78c2574aa",
+    "report": {
+      "aborted": 28,
+      "complete": 32,
+      "exceeded": 34676,
+      "max_abs": 8.5,
+      "modes": {
+        "a2a": [
+          8,
+          8
+        ],
+        "ag": [
+          0,
+          4
+        ],
+        "attn": [
+          0,
+          8
+        ],
+        "bulk": [
+          0,
+          4
+        ],
+        "disable": [
+          0,
+          4
+        ],
+        "exchange": [
+          8,
+          8
+        ],
+        "gather": [
+          0,
+          8
+        ],
+        "hier": [
+          4,
+          4
+        ],
+        "overlap": [
+          0,
+          4
+        ],
+        "plain": [
+          0,
+          4
+        ],
+        "ring": [
+          8,
+          8
+        ],
+        "rs": [
+          0,
+          4
+        ],
+        "split": [
+          0,
+          4
+        ],
+        "tp": [
+          4,
+          4
+        ]
+      },
+      "scalars": 99912,
+      "tensors": 532,
+      "total": 76
+    },
+    "metadata": {
+      "binary_sha256": "e006b0ce8bc02f63691a0d132b89c108147eaff2db75a0c5c7c4f578fc4c0872",
+      "source_sha256": "9c49e36c2cd5bd9c685d27aaf90be528b84fe64cd17de6ca48f56837b34439ba",
+      "torch": "2.16.0+cpu",
+      "fp32_atol": 1e-05
+    }
+  },
+  "candidate": {
+    "commit": "5a20d31be0cfba1d4b74f85924eab3d3dc6333fd",
+    "report": {
+      "aborted": 0,
+      "complete": 76,
+      "exceeded": 0,
+      "max_abs": 7.152557373046875e-07,
+      "modes": {
+        "a2a": [
+          8,
+          8
+        ],
+        "ag": [
+          4,
+          4
+        ],
+        "attn": [
+          8,
+          8
+        ],
+        "bulk": [
+          4,
+          4
+        ],
+        "disable": [
+          4,
+          4
+        ],
+        "exchange": [
+          8,
+          8
+        ],
+        "gather": [
+          8,
+          8
+        ],
+        "hier": [
+          4,
+          4
+        ],
+        "overlap": [
+          4,
+          4
+        ],
+        "plain": [
+          4,
+          4
+        ],
+        "ring": [
+          8,
+          8
+        ],
+        "rs": [
+          4,
+          4
+        ],
+        "split": [
+          4,
+          4
+        ],
+        "tp": [
+          4,
+          4
+        ]
+      },
+      "scalars": 125952,
+      "tensors": 1120,
+      "total": 76
+    },
+    "metadata": {
+      "binary_sha256": "e46921b8cef5e666fd50b4181790a60b72cdbc1e34f6d07a33d5f9a59d187677",
+      "source_sha256": "9c49e36c2cd5bd9c685d27aaf90be528b84fe64cd17de6ca48f56837b34439ba",
+      "torch": "2.16.0+cpu",
+      "fp32_atol": 1e-05
+    }
+  }
+}

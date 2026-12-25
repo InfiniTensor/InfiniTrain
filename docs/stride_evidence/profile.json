@@ -7,10 +7,10 @@
         "file": "review-base.sqlite",
         "summary": {
           "move_calls": 545,
-          "move_us": 14828.5648,
+          "move_us": 14601.3614,
           "address_tables": 0,
           "kernel_calls": 3492,
-          "kernel_us": 113005.929,
+          "kernel_us": 96003.04,
           "mean_d2d_calls": 0,
           "movement_reduction_pct": 0.0
         },
@@ -72,10 +72,10 @@
         "file": "review-reference.sqlite",
         "summary": {
           "move_calls": 352,
-          "move_us": 5823.0298,
+          "move_us": 5295.886,
           "address_tables": 0,
           "kernel_calls": 3139,
-          "kernel_us": 96911.9586,
+          "kernel_us": 82004.9428,
           "mean_d2d_calls": 0,
           "movement_reduction_pct": 35.412844036697244
         },
@@ -136,13 +136,13 @@
       {
         "file": "review-optimized.sqlite",
         "summary": {
-          "move_calls": 32,
-          "move_us": 1145.5804,
+          "move_calls": 16,
+          "move_us": 599.3782,
           "address_tables": 32,
-          "kernel_calls": 1779,
-          "kernel_us": 93010.5236,
+          "kernel_calls": 1763,
+          "kernel_us": 67624.153,
           "mean_d2d_calls": 0,
-          "movement_reduction_pct": 94.12844036697248
+          "movement_reduction_pct": 97.06422018348624
         },
         "intervals": 5,
         "transfers": [
@@ -208,10 +208,10 @@
         "file": "wide-base.sqlite",
         "summary": {
           "move_calls": 35,
-          "move_us": 11876.9676,
+          "move_us": 8660.5568,
           "address_tables": 0,
           "kernel_calls": 250,
-          "kernel_us": 168943.2146,
+          "kernel_us": 117018.7472,
           "mean_d2d_calls": 0,
           "movement_reduction_pct": 0.0
         },
@@ -273,10 +273,10 @@
         "file": "wide-reference.sqlite",
         "summary": {
           "move_calls": 22,
-          "move_us": 6274.3386,
+          "move_us": 4060.1730000000002,
           "address_tables": 0,
           "kernel_calls": 227,
-          "kernel_us": 155191.7848,
+          "kernel_us": 107708.4284,
           "mean_d2d_calls": 0,
           "movement_reduction_pct": 37.142857142857146
         },
@@ -337,13 +337,13 @@
       {
         "file": "wide-optimized.sqlite",
         "summary": {
-          "move_calls": 2,
-          "move_us": 1784.1008,
+          "move_calls": 1,
+          "move_us": 468.2468,
           "address_tables": 2,
-          "kernel_calls": 142,
-          "kernel_us": 134731.84040000002,
+          "kernel_calls": 141,
+          "kernel_us": 94660.21860000001,
           "mean_d2d_calls": 0,
-          "movement_reduction_pct": 94.28571428571428
+          "movement_reduction_pct": 97.14285714285714
         },
         "intervals": 5,
         "transfers": [
@@ -409,10 +409,10 @@
         "file": "views-basegpu.sqlite",
         "summary": {
           "move_calls": 2048,
-          "move_us": 25129.383,
+          "move_us": 22781.746,
           "address_tables": 0,
           "kernel_calls": 3072,
-          "kernel_us": 26835.007,
+          "kernel_us": 24483.419,
           "mean_d2d_calls": 0,
           "dense_control_kernels": 1024,
           "movement_reduction_pct": 0.0
@@ -436,7 +436,7 @@
           "kernel_calls": 0,
           "kernel_us": 0,
           "mean_d2d_calls": 0,
-          "dense_control_kernels": 1024,
+          "dense_control_kernels": 1023,
           "movement_reduction_pct": 100.0
         },
         "intervals": 1,

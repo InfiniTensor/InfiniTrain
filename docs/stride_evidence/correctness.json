@@ -1,13 +1,65 @@
 {
   "cpu": {
     "ctest": {
-      "tests": 339,
-      "failures": 0,
+      "tests": 356,
       "skipped": 18,
+      "failures": 0,
       "disabled": 0
     },
-    "views": 29,
-    "normal": {
+    "additional_entries_with_skipped_subtests": [],
+    "views": [
+      "CPU/StridedViewTest.SlicePermuteAndDetachPreserveStorage/0",
+      "CPU/StridedViewTest.ViewNeverSilentlyCopies/0",
+      "CPU/StridedViewTest.ViewKeepsThePitchOfTrailingSingletons/0",
+      "CPU/StridedViewTest.ViewCanonicalizesUnusedPitchAndKeepsEmptyIdentity/0",
+      "CPU/StridedViewTest.SingletonAxesAndOffsetDenseSubranges/0",
+      "CPU/StridedViewTest.WriteThroughGapsAndOverlappingSource/0",
+      "CPU/StridedViewTest.BroadcastOverlapAndGradientReduction/0",
+      "CPU/StridedViewTest.BackpropThroughCopyAndSteppedSlice/0",
+      "CPU/StridedViewTest.ChunkRemainderAndUnusedOutputs/0",
+      "CPU/StridedViewTest.SplitBranchesAccumulateOnce/0",
+      "CPU/StridedViewTest.NonContiguousUnaryBinaryAndCast/0",
+      "CPU/StridedViewTest.BothOperandsBroadcastFromViews/0",
+      "CPU/StridedViewTest.PitchedMatmulTransposeAndBackward/0",
+      "CPU/StridedViewTest.InterleavedHeadBatchesWithExpandedKey/0",
+      "CPU/StridedViewTest.GroupedProjectionWritesDisjointChannelsAndBackpropagates/0",
+      "CPU/StridedViewTest.GroupedOutputHintKeepsOrdinaryMatmulDense/0",
+      "CPU/StridedViewTest.FeedbackReferenceStrictAndNestedScopes/0",
+      "CPU/StridedViewTest.LinearThroughViewAndOptimizer/0",
+      "CPU/StridedViewTest.NormalizationOnPitchedRows/0",
+      "CPU/StridedViewTest.ReductionsOnNonTrailingAxisRespectPitch/0",
+      "CPU/StridedViewTest.ModifiedSavedAliasFailsBeforeUsingStaleValues/0",
+      "CPU/StridedViewTest.OptimizerUpdatesOnlyDetachedPitchedLeaf/0",
+      "CPU/StridedViewTest.EmptyScalarAndInvalidLayouts/0",
+      "CPU/StridedViewTest.EqualShapeGradientsWithTwoStridedReads/0",
+      "CPU/StridedViewTest.UnequalSplitJoinsStridedAndMissingGradients/0",
+      "CPU/StridedViewTest.RotaryForwardAndInverseReadStridedPairs/0",
+      "CPU/StridedViewTest.TransposedGradientAtMatmulBoundary/0",
+      "CPU/StridedViewTest.ShortMiddleAxisHasIndependentColumns/0",
+      "CPU/StridedViewTest.ShortAxisReadsPitchedZeroStrideAndTail/0",
+      "CPU/StridedViewTest.ZeroFeaturesRetainBiasAndPropagateEmptyGradients/0",
+      "CPU/StridedViewTest.StackOwnedValuesRetainStorageAndVersionOnFill/0",
+      "CPU/StridedViewTest.VersionGuardRejectsSavedAliasAfterOptimizerUpdate/0",
+      "CPU/StridedViewTest.SingletonStrideIsNotAlwaysAReshapeStride/0",
+      "CPU/StridedViewTest.AccumulateIntoGradientViewKeepsPadding/0",
+      "CPU/StridedViewTest.AccumulationRejectsAliasedExpandedDestination/0"
+    ],
+    "communication": {
+      "CollectiveLayout": [
+        "CollectiveLayout.GatherTransposedCPInputAndReduceSecondShard",
+        "CollectiveLayout.StridedOutputsKeepUntouchedElementsAndUpdateVersions",
+        "CollectiveLayout.SplitAndGatherUseLogicalInnerAxis",
+        "CollectiveLayout.RankMajorScatterAndPointToPointRespectHoles",
+        "CollectiveLayout.DenseOffsetAvoidsStagingAndRejectsOverlappingOutput",
+        "CollectiveLayout.BroadcastSourceAndStrictPolicy",
+        "CollectiveLayout.StrictFailureDoesNotInvalidateEarlierDenseOutputs",
+        "CollectiveLayout.EmptyInnerAxisSplitsAndGathersWithoutTransfer",
+        "CollectiveLayout.ScatterRootDoesNotOverwritePendingSource",
+        "CollectiveLayout.InPlaceAllToAllPreservesOtherHalf",
+        "CollectiveLayout.DdpPreservesGradLayoutWhenCopyingToAndFromBuckets"
+      ]
+    },
+    "native": {
       "torch": "2.16.0+cpu",
       "reference": "cpu",
       "dense_policy": false,
@@ -44,17 +96,134 @@
       "elements": 25377,
       "max_abs": 3.5762786865234375e-07,
       "max_rel": 1.1594673196668737e-05
-    }
+    },
+    "chains": [
+      {
+        "seed": 20261225,
+        "device": "cpu",
+        "cases": 4096,
+        "torch": "2.16.0+cpu",
+        "probe_sha256": "5baf0a30f88dfb1ceac7382ef06bd61e2ed4736e9e95e9232ef25adf2ca966e3",
+        "case_sha256": "af63203365856286b09788f6efb39f54899e88ed39ec2e02289b7d7127df5fa1",
+        "observation_sha256": "8b164978c4ae2610242073e7ae6164b3beea73daf139503c33d85533d235737d",
+        "statistics": {
+          "match": 4096,
+          "checked_forward_elements": 102008,
+          "checked_gradient_elements": 211681,
+          "empty_outputs": 373,
+          "noncontiguous_inputs": 3161,
+          "broadcast": 2799,
+          "nonzero_offsets": 2580,
+          "reshape_copy": 1221,
+          "view_rejected": 1221
+        },
+        "differences": {}
+      },
+      {
+        "seed": 331009,
+        "device": "cpu",
+        "cases": 16384,
+        "torch": "2.16.0+cpu",
+        "probe_sha256": "5baf0a30f88dfb1ceac7382ef06bd61e2ed4736e9e95e9232ef25adf2ca966e3",
+        "case_sha256": "30e6d57733f9d10dd69685bfc74560b54ea971da489c1ac72fa77458ff19ba11",
+        "observation_sha256": "616a4d59d861806f9e9b128b2403202aebe1673e43bfa90b014bba6f2af61d0a",
+        "statistics": {
+          "match": 16384,
+          "checked_forward_elements": 371886,
+          "checked_gradient_elements": 841171,
+          "empty_outputs": 1490,
+          "noncontiguous_inputs": 12552,
+          "broadcast": 11131,
+          "nonzero_offsets": 10400,
+          "reshape_copy": 4857,
+          "view_rejected": 4857
+        },
+        "differences": {}
+      }
+    ]
   },
   "cuda": {
     "ctest": {
-      "tests": 349,
-      "failures": 0,
+      "tests": 382,
       "skipped": 18,
+      "failures": 0,
       "disabled": 0
     },
-    "views": 29,
-    "normal": {
+    "additional_entries_with_skipped_subtests": [
+      "test_stream_guard_cuda",
+      "ContextParallelCUDA.contiguous.all_gather",
+      "ContextParallelCUDA.contiguous.p2p",
+      "ContextParallelCUDA.contiguous.a2a",
+      "ContextParallelCUDA.contiguous.a2a+p2p",
+      "ContextParallelCUDA.zigzag.all_gather",
+      "ContextParallelCUDA.zigzag.p2p",
+      "ContextParallelCUDA.zigzag.a2a",
+      "ContextParallelCUDA.zigzag.a2a+p2p",
+      "ContextParallelCUDA.zigzag.p2p_cp2",
+      "ContextParallelCUDA.zigzag.hierarchy24",
+      "ContextParallelCUDA.zigzag.hierarchy42",
+      "ContextParallelCUDA.zigzag.tp2_p2p",
+      "ContextParallelCUDA.zigzag.tp2_hierarchy22",
+      "ContextParallelCUDA.zigzag.hierarchy14",
+      "ContextParallelCUDA.zigzag.hierarchy41"
+    ],
+    "views": [
+      "CUDA/StridedViewTest.SlicePermuteAndDetachPreserveStorage/0",
+      "CUDA/StridedViewTest.ViewNeverSilentlyCopies/0",
+      "CUDA/StridedViewTest.ViewKeepsThePitchOfTrailingSingletons/0",
+      "CUDA/StridedViewTest.ViewCanonicalizesUnusedPitchAndKeepsEmptyIdentity/0",
+      "CUDA/StridedViewTest.SingletonAxesAndOffsetDenseSubranges/0",
+      "CUDA/StridedViewTest.WriteThroughGapsAndOverlappingSource/0",
+      "CUDA/StridedViewTest.BroadcastOverlapAndGradientReduction/0",
+      "CUDA/StridedViewTest.BackpropThroughCopyAndSteppedSlice/0",
+      "CUDA/StridedViewTest.ChunkRemainderAndUnusedOutputs/0",
+      "CUDA/StridedViewTest.SplitBranchesAccumulateOnce/0",
+      "CUDA/StridedViewTest.NonContiguousUnaryBinaryAndCast/0",
+      "CUDA/StridedViewTest.BothOperandsBroadcastFromViews/0",
+      "CUDA/StridedViewTest.PitchedMatmulTransposeAndBackward/0",
+      "CUDA/StridedViewTest.InterleavedHeadBatchesWithExpandedKey/0",
+      "CUDA/StridedViewTest.GroupedProjectionWritesDisjointChannelsAndBackpropagates/0",
+      "CUDA/StridedViewTest.GroupedOutputHintKeepsOrdinaryMatmulDense/0",
+      "CUDA/StridedViewTest.FeedbackReferenceStrictAndNestedScopes/0",
+      "CUDA/StridedViewTest.LinearThroughViewAndOptimizer/0",
+      "CUDA/StridedViewTest.NormalizationOnPitchedRows/0",
+      "CUDA/StridedViewTest.ReductionsOnNonTrailingAxisRespectPitch/0",
+      "CUDA/StridedViewTest.ModifiedSavedAliasFailsBeforeUsingStaleValues/0",
+      "CUDA/StridedViewTest.OptimizerUpdatesOnlyDetachedPitchedLeaf/0",
+      "CUDA/StridedViewTest.EmptyScalarAndInvalidLayouts/0",
+      "CUDA/StridedViewTest.EqualShapeGradientsWithTwoStridedReads/0",
+      "CUDA/StridedViewTest.UnequalSplitJoinsStridedAndMissingGradients/0",
+      "CUDA/StridedViewTest.RotaryForwardAndInverseReadStridedPairs/0",
+      "CUDA/StridedViewTest.TransposedGradientAtMatmulBoundary/0",
+      "CUDA/StridedViewTest.ShortMiddleAxisHasIndependentColumns/0",
+      "CUDA/StridedViewTest.ShortAxisReadsPitchedZeroStrideAndTail/0",
+      "CUDA/StridedViewTest.ZeroFeaturesRetainBiasAndPropagateEmptyGradients/0",
+      "CUDA/StridedViewTest.StackOwnedValuesRetainStorageAndVersionOnFill/0",
+      "CUDA/StridedViewTest.VersionGuardRejectsSavedAliasAfterOptimizerUpdate/0",
+      "CUDA/StridedViewTest.SingletonStrideIsNotAlwaysAReshapeStride/0",
+      "CUDA/StridedViewTest.AccumulateIntoGradientViewKeepsPadding/0",
+      "CUDA/StridedViewTest.AccumulationRejectsAliasedExpandedDestination/0"
+    ],
+    "communication": {
+      "CollectiveGPU": [
+        "CollectiveGPU.SingleRankStagesInputsAndOutputsBeforeCompletion",
+        "CollectiveGPU.MultiplePendingTransfersSurviveTemporaryReuse"
+      ],
+      "CollectiveLayout": [
+        "CollectiveLayout.GatherTransposedCPInputAndReduceSecondShard",
+        "CollectiveLayout.StridedOutputsKeepUntouchedElementsAndUpdateVersions",
+        "CollectiveLayout.SplitAndGatherUseLogicalInnerAxis",
+        "CollectiveLayout.RankMajorScatterAndPointToPointRespectHoles",
+        "CollectiveLayout.DenseOffsetAvoidsStagingAndRejectsOverlappingOutput",
+        "CollectiveLayout.BroadcastSourceAndStrictPolicy",
+        "CollectiveLayout.StrictFailureDoesNotInvalidateEarlierDenseOutputs",
+        "CollectiveLayout.EmptyInnerAxisSplitsAndGathersWithoutTransfer",
+        "CollectiveLayout.ScatterRootDoesNotOverwritePendingSource",
+        "CollectiveLayout.InPlaceAllToAllPreservesOtherHalf",
+        "CollectiveLayout.DdpPreservesGradLayoutWhenCopyingToAndFromBuckets"
+      ]
+    },
+    "native": {
       "torch": "2.16.0+cpu",
       "reference": "cpu",
       "dense_policy": false,
@@ -91,6 +260,50 @@
       "elements": 25377,
       "max_abs": 4.76837158203125e-07,
       "max_rel": 9.066018719749991e-06
-    }
+    },
+    "chains": [
+      {
+        "seed": 20261225,
+        "device": "cuda",
+        "cases": 4096,
+        "torch": "2.16.0+cpu",
+        "probe_sha256": "5baf0a30f88dfb1ceac7382ef06bd61e2ed4736e9e95e9232ef25adf2ca966e3",
+        "case_sha256": "af63203365856286b09788f6efb39f54899e88ed39ec2e02289b7d7127df5fa1",
+        "observation_sha256": "8b164978c4ae2610242073e7ae6164b3beea73daf139503c33d85533d235737d",
+        "statistics": {
+          "match": 4096,
+          "checked_forward_elements": 102008,
+          "checked_gradient_elements": 211681,
+          "empty_outputs": 373,
+          "noncontiguous_inputs": 3161,
+          "broadcast": 2799,
+          "nonzero_offsets": 2580,
+          "reshape_copy": 1221,
+          "view_rejected": 1221
+        },
+        "differences": {}
+      },
+      {
+        "seed": 331009,
+        "device": "cuda",
+        "cases": 16384,
+        "torch": "2.16.0+cpu",
+        "probe_sha256": "5baf0a30f88dfb1ceac7382ef06bd61e2ed4736e9e95e9232ef25adf2ca966e3",
+        "case_sha256": "30e6d57733f9d10dd69685bfc74560b54ea971da489c1ac72fa77458ff19ba11",
+        "observation_sha256": "616a4d59d861806f9e9b128b2403202aebe1673e43bfa90b014bba6f2af61d0a",
+        "statistics": {
+          "match": 16384,
+          "checked_forward_elements": 371886,
+          "checked_gradient_elements": 841171,
+          "empty_outputs": 1490,
+          "noncontiguous_inputs": 12552,
+          "broadcast": 11131,
+          "nonzero_offsets": 10400,
+          "reshape_copy": 4857,
+          "view_rejected": 4857
+        },
+        "differences": {}
+      }
+    ]
   }
 }
