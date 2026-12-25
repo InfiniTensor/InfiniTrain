@@ -631,6 +631,88 @@ TEST_P(AutogradForwardTest, OuterForward) {
   EXPECT_EQ(result[0]->Dims(), (std::vector<int64_t>{3, 4}));
 }
 
+TEST_P(AutogradForwardTest, OuterForwardAndBackward1DAndBatched) {
+  std::vector<float> a1_v{1.0f, 2.0f};
+  std::vector<float> b1_v{3.0f, 4.0f, 5.0f};
+  std::vector<float> g1_v{1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f};
+  auto a1 = std::make_shared<Tensor>(a1_v.data(), std::vector<int64_t>{2},
+                                     DataType::kFLOAT32, GetDevice());
+  auto b1 = std::make_shared<Tensor>(b1_v.data(), std::vector<int64_t>{3},
+                                     DataType::kFLOAT32, GetDevice());
+  auto op1 = std::make_shared<autograd::Outer>();
+  auto y1 = op1->Apply({a1, b1});
+  EXPECT_EQ(y1[0]->Dims(), (std::vector<int64_t>{2, 3}));
+  test::ExpectTensorNear(y1[0], {3.0f, 4.0f, 5.0f, 6.0f, 8.0f, 10.0f}, 1e-5f);
+  auto g1 = std::make_shared<Tensor>(g1_v.data(), std::vector<int64_t>{2, 3},
+                                     DataType::kFLOAT32, GetDevice());
+  auto gi1 = op1->Backward({g1});
+  test::ExpectTensorNear(gi1[0], {26.0f, 62.0f}, 1e-5f);
+  test::ExpectTensorNear(gi1[1], {9.0f, 12.0f, 15.0f}, 1e-5f);
+
+  // Batched B=2, M=2, N=3 (non-square).
+  std::vector<float> ab_v{1.0f, 2.0f, -1.0f, 0.5f};
+  std::vector<float> bb_v{3.0f, 4.0f, 5.0f, 2.0f, -2.0f, 1.0f};
+  std::vector<float> gb_v{1.0f, 2.0f, 3.0f,  4.0f, 5.0f, 6.0f,
+                          2.0f, 1.0f, -1.0f, 0.0f, 3.0f, 2.0f};
+  auto ab = std::make_shared<Tensor>(ab_v.data(), std::vector<int64_t>{2, 2},
+                                     DataType::kFLOAT32, GetDevice());
+  auto bb = std::make_shared<Tensor>(bb_v.data(), std::vector<int64_t>{2, 3},
+                                     DataType::kFLOAT32, GetDevice());
+  auto opb = std::make_shared<autograd::Outer>();
+  auto yb = opb->Apply({ab, bb});
+  EXPECT_EQ(yb[0]->Dims(), (std::vector<int64_t>{2, 2, 3}));
+  test::ExpectTensorNear(yb[0],
+                         {3.0f, 4.0f, 5.0f, 6.0f, 8.0f, 10.0f, -2.0f, 2.0f,
+                          -1.0f, 1.0f, -1.0f, 0.5f},
+                         1e-5f);
+  auto gb = std::make_shared<Tensor>(gb_v.data(), std::vector<int64_t>{2, 2, 3},
+                                     DataType::kFLOAT32, GetDevice());
+  auto gib = opb->Backward({gb});
+  EXPECT_EQ(gib[0]->Dims(), (std::vector<int64_t>{2, 2}));
+  EXPECT_EQ(gib[1]->Dims(), (std::vector<int64_t>{2, 3}));
+  test::ExpectTensorNear(gib[0], {26.0f, 62.0f, 1.0f, -4.0f}, 1e-5f);
+  test::ExpectTensorNear(gib[1], {9.0f, 12.0f, 15.0f, -2.0f, 0.5f, 2.0f},
+                         1e-5f);
+
+  // Empty batch B=0.
+  auto ae = std::make_shared<Tensor>(std::vector<int64_t>{0, 2},
+                                     DataType::kFLOAT32, GetDevice());
+  auto be = std::make_shared<Tensor>(std::vector<int64_t>{0, 3},
+                                     DataType::kFLOAT32, GetDevice());
+  auto ye = std::make_shared<autograd::Outer>()->Apply({ae, be});
+  EXPECT_EQ(ye[0]->Dims(), (std::vector<int64_t>{0, 2, 3}));
+}
+
+TEST_P(AutogradForwardTest, BatchedOuterBFloat16Cuda) {
+  SKIP_CPU();
+  std::vector<float> a_v{1.0f, 2.0f, -1.0f, 0.5f};
+  std::vector<float> b_v{3.0f, 4.0f, 5.0f, 2.0f, -2.0f, 1.0f};
+  std::vector<float> g_v{1.0f, 2.0f, 3.0f,  4.0f, 5.0f, 6.0f,
+                         2.0f, 1.0f, -1.0f, 0.0f, 3.0f, 2.0f};
+  auto a = std::make_shared<Tensor>(
+      std::make_shared<Tensor>(a_v.data(), std::vector<int64_t>{2, 2},
+                               DataType::kFLOAT32, GetDevice())
+          ->To(DataType::kBFLOAT16));
+  auto b = std::make_shared<Tensor>(
+      std::make_shared<Tensor>(b_v.data(), std::vector<int64_t>{2, 3},
+                               DataType::kFLOAT32, GetDevice())
+          ->To(DataType::kBFLOAT16));
+  auto op = std::make_shared<autograd::Outer>();
+  auto y = op->Apply({a, b});
+  auto y_f32 = std::make_shared<Tensor>(y[0]->To(DataType::kFLOAT32));
+  test::ExpectTensorNear(y_f32,
+                         {3.0f, 4.0f, 5.0f, 6.0f, 8.0f, 10.0f, -2.0f, 2.0f,
+                          -1.0f, 1.0f, -1.0f, 0.5f},
+                         1e-2f);
+  auto g = std::make_shared<Tensor>(g_v.data(), std::vector<int64_t>{2, 2, 3},
+                                    DataType::kFLOAT32, GetDevice());
+  auto gi = op->Backward({g});
+  EXPECT_EQ(gi[0]->Dtype(), DataType::kFLOAT32);
+  EXPECT_EQ(gi[1]->Dtype(), DataType::kFLOAT32);
+  test::ExpectTensorNear(gi[0], {26.0f, 62.0f, 1.0f, -4.0f}, 2e-2f);
+  test::ExpectTensorNear(gi[1], {9.0f, 12.0f, 15.0f, -2.0f, 0.5f, 2.0f}, 2e-2f);
+}
+
 TEST_P(AutogradForwardTest, AddScalarForward) {
   auto a = std::make_shared<Tensor>(std::vector<int64_t>{2, 3},
                                     DataType::kFLOAT32, GetDevice(), true);
