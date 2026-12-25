@@ -1,6 +1,8 @@
 cmake_minimum_required(VERSION 3.28)
 
 option(USE_CUDA "Support NVIDIA CUDA" OFF)
+option(USE_CUDNN "Use cuDNN for vision operators on CUDA" ON)
+option(USE_CUDNN_REQUIRED "Fail CMake configuration if USE_CUDNN=ON and cuDNN is missing" OFF)
 option(PROFILE_MODE "ENABLE PROFILE MODE" OFF)
 option(USE_OMP "Use OpenMP as backend for Eigen" ON)
 option(USE_NCCL "Build project for distributed running on CUDA using NCCL" ON)
@@ -104,6 +106,13 @@ endif()
 
 if(USE_CUDA)
   add_compile_definitions(USE_CUDA=1)
+  if(DEFINED CMAKE_CUDA_ARCHITECTURES AND NOT CMAKE_CUDA_ARCHITECTURES STREQUAL "")
+    set(_INFINI_USER_CUDA_ARCHS ON)
+  elseif(DEFINED ENV{CUDAARCHS} AND NOT "$ENV{CUDAARCHS}" STREQUAL "")
+    set(_INFINI_USER_CUDA_ARCHS ON)
+  else()
+    set(_INFINI_USER_CUDA_ARCHS OFF)
+  endif()
   enable_language(CUDA)
   find_package(CUDAToolkit REQUIRED)
   include_directories(${CUDAToolkit_INCLUDE_DIRS})
@@ -115,7 +124,17 @@ if(USE_CUDA)
   file(GLOB_RECURSE CUDA_KERNELS ${PROJECT_SOURCE_DIR}/infini_train/src/*.cu)
 
   add_library(infini_train_cuda_kernels STATIC ${CUDA_KERNELS})
-  set_target_properties(infini_train_cuda_kernels PROPERTIES CUDA_ARCHITECTURES "75;80;90")
+  if(NOT _INFINI_USER_CUDA_ARCHS)
+    if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL "12.8")
+      set(_default_cuda_archs "75;80;89;90;120")
+    else()
+      set(_default_cuda_archs "75;80;89;90")
+    endif()
+    set(CMAKE_CUDA_ARCHITECTURES "${_default_cuda_archs}" CACHE STRING "CUDA architectures" FORCE)
+    set_target_properties(infini_train_cuda_kernels PROPERTIES CUDA_ARCHITECTURES "${_default_cuda_archs}")
+  else()
+    set_target_properties(infini_train_cuda_kernels PROPERTIES CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
+  endif()
 
   target_link_libraries(infini_train_cuda_kernels
     PUBLIC
@@ -125,9 +144,26 @@ if(USE_CUDA)
       CUDA::cuda_driver
   )
 
+  list(APPEND CMAKE_MODULE_PATH ${PROJECT_SOURCE_DIR}/cmake)
+
+  if(USE_CUDNN)
+    if(USE_CUDNN_REQUIRED)
+      find_package(CUDNN REQUIRED)
+    else()
+      find_package(CUDNN QUIET)
+    endif()
+    if(CUDNN_FOUND)
+      message(STATUS "Add USE_CUDNN, found cuDNN ${CUDNN_VERSION}: ${CUDNN_LIBRARIES}")
+      add_compile_definitions(USE_CUDNN=1)
+      target_link_libraries(infini_train_cuda_kernels PUBLIC CUDNN::cudnn)
+    else()
+      message(WARNING "USE_CUDNN=ON requested, but cuDNN was not found; falling back to USE_CUDNN=OFF (custom CUDA vision kernels remain active).")
+      set(USE_CUDNN OFF CACHE BOOL "Use cuDNN for vision operators on CUDA" FORCE)
+    endif()
+  endif()
+
   if(USE_NCCL)
     message(STATUS "Add USE_NCCL, use NCCL with CUDA")
-    list(APPEND CMAKE_MODULE_PATH ${PROJECT_SOURCE_DIR}/cmake)
     find_package(NCCL REQUIRED)
     add_compile_definitions(USE_NCCL=1)
     target_link_libraries(infini_train_cuda_kernels PUBLIC nccl)
@@ -164,6 +200,10 @@ if(USE_CUDA)
       CUDA::cublas
       CUDA::cuda_driver
   )
+
+  if(USE_CUDNN AND CUDNN_FOUND)
+    target_link_libraries(infini_train PUBLIC CUDNN::cudnn)
+  endif()
 
   if(USE_NCCL)
     # If your core library code also directly references NCCL symbols (not only kernels),
@@ -239,6 +279,15 @@ add_executable(mnist
   example/mnist/net.cc
 )
 link_infini_train_exe(mnist)
+
+add_executable(cifar10
+  example/cifar10/main.cc
+  example/cifar10/dataset.cc
+  example/cifar10/resnet.cc
+  example/cifar10/mobilenet_v2.cc
+  example/cifar10/itbin_io.cc
+)
+link_infini_train_exe(cifar10)
 
 add_executable(gpt2
   example/gpt2/main.cc

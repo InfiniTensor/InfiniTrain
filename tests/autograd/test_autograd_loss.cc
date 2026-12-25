@@ -1,6 +1,7 @@
 #include <stdint.h>
 
 #include <cmath>
+#include <initializer_list>
 #include <memory>
 #include <vector>
 
@@ -54,6 +55,21 @@ TEST_P(AutogradLossTest, CrossEntropyForwardAndBackwardValues) {
     }
   }
   test::ExpectTensorNear(grad_inputs[0], expected_grad, 1e-5f);
+}
+
+TEST_P(AutogradLossTest, CrossEntropyLargeLogitGap) {
+  std::vector<float> values{-1000.0f, 1000.0f, 1000.0f, -1000.0f};
+  auto logits =
+      std::make_shared<Tensor>(values.data(), std::vector<int64_t>{2, 2},
+                               DataType::kFLOAT32, GetDevice());
+  for (const auto dtype : {DataType::kINT64, DataType::kUINT8}) {
+    auto target =
+        std::make_shared<Tensor>(std::vector<int64_t>{2}, dtype, GetDevice());
+    target->Fill(0);
+    auto op = std::make_shared<autograd::CrossEntropy>();
+    auto output = op->Apply({logits, target});
+    test::ExpectTensorNear(output[0], 1000.0f, 1e-5f);
+  }
 }
 
 INFINI_TRAIN_REGISTER_TEST(AutogradLossTest);

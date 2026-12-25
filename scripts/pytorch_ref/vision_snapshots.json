@@ -1,0 +1,187 @@
+{
+  "ccache": {
+    "archive": "models/ccache_sm75_1224w2.tgz",
+    "sha256": "0d4bf5023313586e43b80d9bff75bdb76599b31c36ec4486a64f78d807239155",
+    "target": "ccache",
+    "fallback": {
+      "archive": "models/ccache_sm75_1224e.tgz",
+      "sha256": "048db0bfe17603d785455f32bc5f3ddc0ec8b2cce4287b429e0ce4b967c7daf8",
+      "target": "ccache",
+      "fallback": {
+        "archive": "models/ccache_sm75_1220d.tgz",
+        "sha256": "6d9c6e4c8b77b418a7d951495948b06b945ece39df1a1bf91953312fc8c92704",
+        "target": "ccache",
+        "fallback": {
+          "archive": "models/ccache_sm75_1220c.tgz",
+          "sha256": "0819145b00f526e4a8ae82e7a17f4886a7274c09a3c7d4a714fd76087aad6e9b",
+          "target": "ccache",
+          "fallback": {
+            "archive": "models/ccache_sm75_1220b.tgz",
+            "sha256": "fe7110c601f6cc7acf8e51f9a303eb9162f9f1cf11f25a8d095a9f4382afa61c",
+            "target": "ccache"
+          }
+        }
+      }
+    }
+  },
+  "ccache_sm120": {
+    "archive": "models/ccache_sm120_1225.tgz",
+    "sha256": "8c1771fdc768e0391d3ecc534849b107a6e2de43571e08d376332549ecf9a90c",
+    "archive_root": "ccache",
+    "target": "ccache_sm120"
+  },
+  "rn_001955": {
+    "archive": "train_ckpts/rn_001955.tgz",
+    "sha256": "1545f34a9c3da4c3cd4fc60fade2b3974cfc0cba40ed9e4331a777d3d4a304cd",
+    "target": "train_ckpts/resnet18-run1/step_001955",
+    "completed_epochs": 5
+  },
+  "rn_003910": {
+    "archive": "train_ckpts/rn_003910.tgz",
+    "sha256": "da66e61e44939471eb83cdd975e0611a450128c738676d97b83f442ae0bba9b5",
+    "target": "train_ckpts/resnet18-run1/step_003910",
+    "completed_epochs": 10
+  },
+  "rn_005865": {
+    "archive": "train_ckpts/rn_005865.tgz",
+    "sha256": "e09984d1cf0b432068aad84dc23f95f1e9fd60f271340e40f88b708efa1c18b1",
+    "target": "train_ckpts/resnet18-run1/step_005865",
+    "completed_epochs": 15
+  },
+  "rn_007820": {
+    "archive": "train_ckpts/rn_007820.tgz",
+    "sha256": "a9afcf97b25c0377afffca1f6e46bdcb22df53325816acd9889fc7e4fc56e242",
+    "target": "train_ckpts/resnet18-run1/step_007820",
+    "completed_epochs": 20
+  },
+  "mb_001955": {
+    "archive": "train_ckpts/mb_001955.tgz",
+    "sha256": "5f0340e57a194a8dfd6e569274cd29b45f92170995baeb2db59d91a856aae6ca",
+    "target": "train_ckpts/mobilenetv2-run1/step_001955",
+    "completed_epochs": 5
+  },
+  "mb_003910": {
+    "archive": "train_ckpts/mb_003910.tgz",
+    "sha256": "47bac242a6fbb0e9722eba1e87dc04982684e4cce115755c4bffc7dfe5cf6149",
+    "target": "train_ckpts/mobilenetv2-run1/step_003910",
+    "completed_epochs": 10
+  },
+  "mb_005865": {
+    "archive": "train_ckpts/mb_005865.tgz",
+    "sha256": "9e224d9e812e11e00fd03f33d478d0c79b057618254292ac237cd7a42497bab2",
+    "target": "train_ckpts/mobilenetv2-run1/step_005865",
+    "completed_epochs": 15
+  },
+  "mb_007820": {
+    "archive": "train_ckpts/mb_007820.tgz",
+    "sha256": "630d3ee472ec89036bd5258d0becb873c08fcb05d7ef796831716423b3337021",
+    "target": "train_ckpts/mobilenetv2-run1/step_007820",
+    "completed_epochs": 20
+  },
+  "cpu_rn_000391": {
+    "archive": "train_ckpts/cpu_rn_000391.tgz",
+    "sha256": "95b8eeb41941f04b0ce939445c010838d01f05730f2db9680cc089992ae66423",
+    "target": "train_ckpts/resnet18-cpu-run1/step_000391",
+    "completed_epochs": 1
+  },
+  "rn_fp16_007820": {
+    "archive": "train_ckpts/rn_fp16_007820.tgz",
+    "sha256": "5abee58df3714b3078df2e7ac13560cfc9f0bf8c88f584d6cb42145621c5f3c7",
+    "target": "train_ckpts/resnet18-fp16-run1/step_007820",
+    "completed_epochs": 20
+  },
+  "mb_fp16_007820": {
+    "archive": "train_ckpts/mb_fp16_007820.tgz",
+    "sha256": "82d557d0a133a4289b29e8ec230407006860d5c1f5cbc68f9d2824bbdbc59874",
+    "target": "train_ckpts/mobilenetv2-fp16-run1/step_007820",
+    "completed_epochs": 20
+  },
+  "rn_fp16_w2_007820": {
+    "archive": "train_ckpts/rn_fp16_w2.tgz",
+    "sha256": "8d0c44cab628ce8e18274aaa19da1c0f65e1f5a87df02415b8977b0ec8345e72",
+    "archive_root": "step_007820",
+    "target": "train_ckpts/resnet18-fp16-w2/step_007820",
+    "completed_epochs": 20
+  },
+  "mb_fp16_w2_007820": {
+    "archive": "train_ckpts/mb_fp16_w2.tgz",
+    "sha256": "b10faec7104f2670c7794d7c46cbf7032d466cfede0c348ae3edc4fc6f38735e",
+    "archive_root": "step_007820",
+    "target": "train_ckpts/mobilenetv2-fp16-w2/step_007820",
+    "completed_epochs": 20
+  },
+  "rn5090_fp32_007820": {
+    "archive": "train_ckpts/rn5090_fp32_007820.tgz",
+    "sha256": "90fc7094ac14588425ecfd01215870d8a8db4b41557d603132d23b34fed58627",
+    "archive_root": "step_007820",
+    "target": "train_ckpts/resnet18-5090-fp32/step_007820",
+    "completed_epochs": 20
+  },
+  "rn5090_fp16_007820": {
+    "archive": "train_ckpts/rn5090_fp16_007820.tgz",
+    "sha256": "36383705a318b52f3cb287e7b7e1ad3928df50e742e1b81a3543ce45b0ea3fae",
+    "archive_root": "step_007820",
+    "target": "train_ckpts/resnet18-5090-fp16/step_007820",
+    "completed_epochs": 20
+  },
+  "rn5090_bf16_007820": {
+    "archive": "train_ckpts/rn5090_bf16_007820.tgz",
+    "sha256": "6af05d9294ece3b136a0ae692f29b4c6ea36488ca6be0a9e42f9e19a6232997d",
+    "archive_root": "step_007820",
+    "target": "train_ckpts/resnet18-5090-bf16/step_007820",
+    "completed_epochs": 20
+  },
+  "mb5090_fp32_007820": {
+    "archive": "train_ckpts/mb5090_fp32_007820.tgz",
+    "sha256": "21cdd1fb6501407ff97b3e0f8193425131c35256f89cf2d565ce97828a127ad9",
+    "archive_root": "step_007820",
+    "target": "train_ckpts/mobilenetv2-5090-fp32/step_007820",
+    "completed_epochs": 20
+  },
+  "mb5090_fp16_007820": {
+    "archive": "train_ckpts/mb5090_fp16_007820.tgz",
+    "sha256": "a0d547d0c8631065ea85776d8978db773d9ee24b2a023df2af2c4a8492180f04",
+    "archive_root": "step_007820",
+    "target": "train_ckpts/mobilenetv2-5090-fp16/step_007820",
+    "completed_epochs": 20
+  },
+  "mb5090_bf16_007820": {
+    "archive": "train_ckpts/mb5090_bf16_007820.tgz",
+    "sha256": "faa22fbd946e918d23c083df80e14095ec72c78ea41d046d9c906270c0fe8962",
+    "archive_root": "step_007820",
+    "target": "train_ckpts/mobilenetv2-5090-bf16/step_007820",
+    "completed_epochs": 20
+  },
+  "rn5090_ddp2_fp32_003920": {
+    "archive": "train_ckpts/rn5090_ddp2_fp32_003920.tgz",
+    "sha256": "20aebefec761d62f4204a14ae9693f796d5fc066e2efac710f359cc8af6344a9",
+    "archive_root": "step_003920",
+    "target": "train_ckpts/resnet18-5090-ddp2-fp32/step_003920",
+    "completed_epochs": 20,
+    "ddp_size": 2
+  },
+  "rn5090_ddp2_bf16_003920": {
+    "archive": "train_ckpts/rn5090_ddp2_bf16_003920.tgz",
+    "sha256": "f61e40c9af29fe7f3580d4cb5817ffabf6f0c201660064a3bc3013caee67c741",
+    "archive_root": "step_003920",
+    "target": "train_ckpts/resnet18-5090-ddp2-bf16/step_003920",
+    "completed_epochs": 20,
+    "ddp_size": 2
+  },
+  "mb5090_ddp2_fp32_003920": {
+    "archive": "train_ckpts/mb5090_ddp2_fp32_003920.tgz",
+    "sha256": "d5fb840649c7dce1bbd7263e41005f64b824093b987260691083fa3a00c639dd",
+    "archive_root": "step_003920",
+    "target": "train_ckpts/mobilenetv2-5090-ddp2-fp32/step_003920",
+    "completed_epochs": 20,
+    "ddp_size": 2
+  },
+  "mb5090_ddp2_bf16_003920": {
+    "archive": "train_ckpts/mb5090_ddp2_bf16_003920.tgz",
+    "sha256": "2a72db820e07fec8057e130ad6fbf2e607c2df2ad42ab22af0af9d6f38044c42",
+    "archive_root": "step_003920",
+    "target": "train_ckpts/mobilenetv2-5090-ddp2-bf16/step_003920",
+    "completed_epochs": 20,
+    "ddp_size": 2
+  }
+}

@@ -440,6 +440,7 @@ TEST_P(CheckpointSerializationTest, GlobalMetadataRoundTrip) {
   const std::string metadata_json(
       (std::istreambuf_iterator<char>(metadata_file)),
       std::istreambuf_iterator<char>());
+  metadata_file.close();
   EXPECT_EQ(metadata_json.find("\"iteration\""), std::string::npos);
   EXPECT_EQ(metadata_json.find("\"parallel_config\""), std::string::npos);
   EXPECT_EQ(metadata_json.find("\"model_config\""), std::string::npos);

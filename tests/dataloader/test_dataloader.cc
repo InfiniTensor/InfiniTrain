@@ -101,6 +101,32 @@ TEST(DataLoaderTest, DistributedDataLoaderPartitionsEachStepByRank) {
   EXPECT_EQ(r2, rank2.end());
 }
 
+TEST(DataLoaderTest, UnevenGlobalTailIsDroppedBeforeCountingResumeSteps) {
+  // With three ranks, 16 samples leave four after two complete global
+  // batches. Rounding down to five samples per rank would add a phantom step.
+  for (size_t rank = 0; rank < 3; ++rank) {
+    DistributedDataLoader loader(std::make_shared<IndexDataset>(16), 2, rank, 3,
+                                 true, 2026, false);
+    loader.SetEpoch(1);
+    EXPECT_EQ(loader.NumBatches(), 2u);
+    EXPECT_EQ(loader.GetSampleIndices().size(), 4u);
+    loader.SetStartBatchIndex(2);
+    EXPECT_EQ(loader.begin(), loader.end());
+  }
+}
+
+TEST(DataLoaderTest, DivisibleGlobalTailIsAvailableAfterResume) {
+  DistributedDataLoader loader(std::make_shared<IndexDataset>(15), 2, 2, 3,
+                               false, 2026, false);
+  EXPECT_EQ(loader.NumBatches(), 3u);
+  loader.SetStartBatchIndex(2);
+  auto iter = loader.begin();
+  ASSERT_NE(iter, loader.end());
+  EXPECT_EQ(TensorValues((*iter).first), (std::vector<int64_t>{14}));
+  ++iter;
+  EXPECT_EQ(iter, loader.end());
+}
+
 TEST(DataLoaderTest, DistributedDataLoaderCanRestartAtGlobalBatchBoundary) {
   DistributedDataLoader loader(std::make_shared<IndexDataset>(13), 2, 2, 3);
   auto iter = loader.begin();
