@@ -1,0 +1,38 @@
+InfiniTrain  /  5a20d31  /  cpu   |   captured log excerpts
+
+Tensor tests    |    final 11 lines
+[ RUN      ] CPU/StridedViewTest.SingletonStrideIsNotAlwaysAReshapeStride/0
+[       OK ] CPU/StridedViewTest.SingletonStrideIsNotAlwaysAReshapeStride/0 (0 ms)
+[ RUN      ] CPU/StridedViewTest.AccumulateIntoGradientViewKeepsPadding/0
+[       OK ] CPU/StridedViewTest.AccumulateIntoGradientViewKeepsPadding/0 (0 ms)
+[ RUN      ] CPU/StridedViewTest.AccumulationRejectsAliasedExpandedDestination/0
+[       OK ] CPU/StridedViewTest.AccumulationRejectsAliasedExpandedDestination/0 (0 ms)
+[----------] 35 tests from CPU/StridedViewTest (1 ms total)
+
+[----------] Global test environment tear-down
+[==========] 35 tests from 1 test suite ran. (1 ms total)
+[  PASSED  ] 35 tests.
+
+CTest   |   JUnit summary (registered tests include skipped entries)
+{'tests': 356, 'failures': 0, 'skipped': 18, 'disabled': 0}
+Additional test entries with internal skips: 0
+
+CollectiveLayout   |   dedicated communication checks
+[==========] 11 tests from 1 test suite ran. (0 ms total)
+[  PASSED  ] 11 tests.
+
+PyTorch comparison    |    cpu    |    native
+torch=2.16.0+cpu   reference=cpu   device=cpu   dense_policy=False
+seeds=[20261225, 17, 113, 997]   atol=2e-05   rtol=2e-05
+records=576   passed=576   elements=25377
+max_abs=3.5762786865234375e-07   max_rel=1.1594673196668737e-05
+
+PyTorch comparison    |    cpu    |    dense
+torch=2.16.0+cpu   reference=cpu   device=cpu   dense_policy=True
+seeds=[20261225, 17, 113, 997]   atol=2e-05   rtol=2e-05
+records=576   passed=576   elements=25377
+max_abs=3.5762786865234375e-07   max_rel=1.1594673196668737e-05
+
+Random view chains    |    seed, cases, matches
+20261225	4096	4096
+331009	16384	16384

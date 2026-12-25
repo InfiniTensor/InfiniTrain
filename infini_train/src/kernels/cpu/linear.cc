@@ -1,5 +1,6 @@
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "Eigen/Dense"
@@ -8,9 +9,25 @@
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/layout.h"
 #include "infini_train/include/tensor.h"
 
 namespace infini_train::kernels::cpu {
+namespace {
+using Matrix =
+    Eigen::Matrix<float, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
+using Pitch = Eigen::Stride<Eigen::Dynamic, Eigen::Dynamic>;
+Eigen::Map<const Matrix, 0, Pitch> ReadMatrix(
+    const std::shared_ptr<Tensor> &tensor) {
+  const auto cols = tensor->Dims().back();
+  const auto rows = cols ? tensor->NumElements() / cols : 0;
+  const auto info = layout::LinearMatrix(*tensor).value();
+  const Pitch stride =
+      info.transposed ? Pitch(1, info.leading_dim) : Pitch(info.leading_dim, 1);
+  return Eigen::Map<const Matrix, 0, Pitch>(
+      static_cast<const float *>(tensor->DataPtr()), rows, cols, stride);
+}
+}  // namespace
 
 std::shared_ptr<Tensor> LinearForward(const std::shared_ptr<Tensor> &input,
                                       const std::shared_ptr<Tensor> &weight,
@@ -45,11 +62,16 @@ std::shared_ptr<Tensor> LinearForward(const std::shared_ptr<Tensor> &input,
   *output_dims.rbegin() = out_features;
   auto output = std::make_shared<Tensor>(output_dims, DataType::kFLOAT32);
 
-  if (transpose) {
-    output->EigenMatrix() =
-        input->EigenMatrix() * weight->EigenMatrix().transpose();
+  if (!output->NumElements()) {
+    return output;
+  }
+  if (!in_features) {
+    // The empty contraction contributes zero, but a bias still broadcasts.
+    output->Fill(0.0f);
+  } else if (transpose) {
+    output->EigenMatrix() = ReadMatrix(input) * ReadMatrix(weight).transpose();
   } else {
-    output->EigenMatrix() = input->EigenMatrix() * weight->EigenMatrix();
+    output->EigenMatrix() = ReadMatrix(input) * ReadMatrix(weight);
   }
 
   if (bias) {
@@ -75,12 +97,16 @@ std::shared_ptr<Tensor> LinearBackwardInput(
   */
   CHECK_GE(input_dims.size(), 2);
   auto grad_input = std::make_shared<Tensor>(input_dims, DataType::kFLOAT32);
-  if (transpose) {
-    grad_input->EigenMatrix() =
-        grad_output->EigenMatrix() * weight->EigenMatrix();
+  if (!grad_input->NumElements()) {
+    return grad_input;
+  }
+  if (!out_features) {
+    grad_input->Fill(0.0f);
+  } else if (transpose) {
+    grad_input->EigenMatrix() = grad_output->EigenMatrix() * ReadMatrix(weight);
   } else {
     grad_input->EigenMatrix() =
-        grad_output->EigenMatrix() * weight->EigenMatrix().transpose();
+        grad_output->EigenMatrix() * ReadMatrix(weight).transpose();
   }
   return grad_input;
 }
@@ -102,12 +128,17 @@ std::shared_ptr<Tensor> LinearBackwardWeight(
       transpose ? std::vector<int64_t>{out_features, in_features}
                 : std::vector<int64_t>{in_features, out_features};
   auto grad_weight = std::make_shared<Tensor>(weight_dims, DataType::kFLOAT32);
-  if (transpose) {
+  if (!grad_weight->NumElements()) {
+    return grad_weight;
+  }
+  if (!input->NumElements()) {
+    grad_weight->Fill(0.0f);
+  } else if (transpose) {
     grad_weight->EigenMatrix() =
-        grad_output->EigenMatrix().transpose() * input->EigenMatrix();
+        grad_output->EigenMatrix().transpose() * ReadMatrix(input);
   } else {
     grad_weight->EigenMatrix() =
-        input->EigenMatrix().transpose() * grad_output->EigenMatrix();
+        ReadMatrix(input).transpose() * grad_output->EigenMatrix();
   }
   return grad_weight;
 }
@@ -119,6 +150,10 @@ std::shared_ptr<Tensor> LinearBackwardBias(
   */
   auto grad_bias = std::make_shared<Tensor>(std::vector<int64_t>{out_features},
                                             DataType::kFLOAT32);
+  if (!grad_output->NumElements()) {
+    grad_bias->Fill(0.0f);
+    return grad_bias;
+  }
   grad_bias->EigenVector() = grad_output->EigenMatrix().colwise().sum();
   return grad_bias;
 }

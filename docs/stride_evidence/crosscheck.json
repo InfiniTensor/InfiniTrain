@@ -1,0 +1,576 @@
+{
+  "review-base.sqlite": {
+    "measured_step": [
+      {
+        "kernel": {
+          "contained": 3492,
+          "launched": 3492,
+          "overlap": 3492,
+          "differences": []
+        },
+        "memcpy": {
+          "contained": 1512,
+          "launched": 1512,
+          "overlap": 1512,
+          "differences": []
+        },
+        "memset": null
+      },
+      {
+        "kernel": {
+          "contained": 3492,
+          "launched": 3492,
+          "overlap": 3492,
+          "differences": []
+        },
+        "memcpy": {
+          "contained": 1512,
+          "launched": 1512,
+          "overlap": 1512,
+          "differences": []
+        },
+        "memset": null
+      },
+      {
+        "kernel": {
+          "contained": 3492,
+          "launched": 3492,
+          "overlap": 3492,
+          "differences": []
+        },
+        "memcpy": {
+          "contained": 1512,
+          "launched": 1512,
+          "overlap": 1512,
+          "differences": []
+        },
+        "memset": null
+      },
+      {
+        "kernel": {
+          "contained": 3492,
+          "launched": 3492,
+          "overlap": 3492,
+          "differences": []
+        },
+        "memcpy": {
+          "contained": 1512,
+          "launched": 1512,
+          "overlap": 1512,
+          "differences": []
+        },
+        "memset": null
+      },
+      {
+        "kernel": {
+          "contained": 3492,
+          "launched": 3492,
+          "overlap": 3492,
+          "differences": []
+        },
+        "memcpy": {
+          "contained": 1512,
+          "launched": 1512,
+          "overlap": 1512,
+          "differences": []
+        },
+        "memset": null
+      }
+    ]
+  },
+  "review-optimized.sqlite": {
+    "measured_step": [
+      {
+        "kernel": {
+          "contained": 1763,
+          "launched": 1763,
+          "overlap": 1763,
+          "differences": []
+        },
+        "memcpy": {
+          "contained": 3,
+          "launched": 3,
+          "overlap": 3,
+          "differences": []
+        },
+        "memset": null
+      },
+      {
+        "kernel": {
+          "contained": 1763,
+          "launched": 1763,
+          "overlap": 1763,
+          "differences": []
+        },
+        "memcpy": {
+          "contained": 3,
+          "launched": 3,
+          "overlap": 3,
+          "differences": []
+        },
+        "memset": null
+      },
+      {
+        "kernel": {
+          "contained": 1763,
+          "launched": 1763,
+          "overlap": 1763,
+          "differences": []
+        },
+        "memcpy": {
+          "contained": 3,
+          "launched": 3,
+          "overlap": 3,
+          "differences": []
+        },
+        "memset": null
+      },
+      {
+        "kernel": {
+          "contained": 1763,
+          "launched": 1763,
+          "overlap": 1763,
+          "differences": []
+        },
+        "memcpy": {
+          "contained": 3,
+          "launched": 3,
+          "overlap": 3,
+          "differences": []
+        },
+        "memset": null
+      },
+      {
+        "kernel": {
+          "contained": 1763,
+          "launched": 1763,
+          "overlap": 1763,
+          "differences": []
+        },
+        "memcpy": {
+          "contained": 3,
+          "launched": 3,
+          "overlap": 3,
+          "differences": []
+        },
+        "memset": null
+      }
+    ]
+  },
+  "review-reference.sqlite": {
+    "measured_step": [
+      {
+        "kernel": {
+          "contained": 3139,
+          "launched": 3139,
+          "overlap": 3139,
+          "differences": []
+        },
+        "memcpy": {
+          "contained": 67,
+          "launched": 67,
+          "overlap": 67,
+          "differences": []
+        },
+        "memset": null
+      },
+      {
+        "kernel": {
+          "contained": 3139,
+          "launched": 3139,
+          "overlap": 3139,
+          "differences": []
+        },
+        "memcpy": {
+          "contained": 67,
+          "launched": 67,
+          "overlap": 67,
+          "differences": []
+        },
+        "memset": null
+      },
+      {
+        "kernel": {
+          "contained": 3139,
+          "launched": 3139,
+          "overlap": 3139,
+          "differences": []
+        },
+        "memcpy": {
+          "contained": 67,
+          "launched": 67,
+          "overlap": 67,
+          "differences": []
+        },
+        "memset": null
+      },
+      {
+        "kernel": {
+          "contained": 3139,
+          "launched": 3139,
+          "overlap": 3139,
+          "differences": []
+        },
+        "memcpy": {
+          "contained": 67,
+          "launched": 67,
+          "overlap": 67,
+          "differences": []
+        },
+        "memset": null
+      },
+      {
+        "kernel": {
+          "contained": 3139,
+          "launched": 3139,
+          "overlap": 3139,
+          "differences": []
+        },
+        "memcpy": {
+          "contained": 67,
+          "launched": 67,
+          "overlap": 67,
+          "differences": []
+        },
+        "memset": null
+      }
+    ]
+  },
+  "views-basegpu.sqlite": {
+    "views": [
+      {
+        "kernel": {
+          "contained": 3072,
+          "launched": 3072,
+          "overlap": 3072,
+          "differences": []
+        },
+        "memcpy": {
+          "contained": 6144,
+          "launched": 6144,
+          "overlap": 6144,
+          "differences": []
+        },
+        "memset": {
+          "contained": 0,
+          "launched": 0,
+          "overlap": 0,
+          "differences": []
+        }
+      }
+    ],
+    "dense/neg": [
+      {
+        "kernel": {
+          "contained": 1024,
+          "launched": 1024,
+          "overlap": 1024,
+          "differences": []
+        },
+        "memcpy": {
+          "contained": 0,
+          "launched": 0,
+          "overlap": 0,
+          "differences": []
+        },
+        "memset": {
+          "contained": 0,
+          "launched": 0,
+          "overlap": 0,
+          "differences": []
+        }
+      }
+    ]
+  },
+  "views-fastgpu.sqlite": {
+    "views": [
+      {
+        "kernel": {
+          "contained": 0,
+          "launched": 0,
+          "overlap": 0,
+          "differences": []
+        },
+        "memcpy": {
+          "contained": 0,
+          "launched": 0,
+          "overlap": 0,
+          "differences": []
+        },
+        "memset": {
+          "contained": 0,
+          "launched": 0,
+          "overlap": 0,
+          "differences": []
+        }
+      }
+    ],
+    "dense/neg": [
+      {
+        "kernel": {
+          "contained": 1023,
+          "launched": 1024,
+          "overlap": 1024,
+          "differences": [
+            {
+              "correlation_id": 19786,
+              "gpu_start_rel_ns": 13602702,
+              "gpu_end_minus_range_end_ns": 3692,
+              "contained": false,
+              "launched": true
+            }
+          ]
+        },
+        "memcpy": {
+          "contained": 0,
+          "launched": 0,
+          "overlap": 0,
+          "differences": []
+        },
+        "memset": {
+          "contained": 0,
+          "launched": 0,
+          "overlap": 0,
+          "differences": []
+        }
+      }
+    ]
+  },
+  "wide-base.sqlite": {
+    "measured_step": [
+      {
+        "kernel": {
+          "contained": 250,
+          "launched": 250,
+          "overlap": 250,
+          "differences": []
+        },
+        "memcpy": {
+          "contained": 102,
+          "launched": 102,
+          "overlap": 102,
+          "differences": []
+        },
+        "memset": null
+      },
+      {
+        "kernel": {
+          "contained": 250,
+          "launched": 250,
+          "overlap": 250,
+          "differences": []
+        },
+        "memcpy": {
+          "contained": 102,
+          "launched": 102,
+          "overlap": 102,
+          "differences": []
+        },
+        "memset": null
+      },
+      {
+        "kernel": {
+          "contained": 250,
+          "launched": 250,
+          "overlap": 250,
+          "differences": []
+        },
+        "memcpy": {
+          "contained": 102,
+          "launched": 102,
+          "overlap": 102,
+          "differences": []
+        },
+        "memset": null
+      },
+      {
+        "kernel": {
+          "contained": 250,
+          "launched": 250,
+          "overlap": 250,
+          "differences": []
+        },
+        "memcpy": {
+          "contained": 102,
+          "launched": 102,
+          "overlap": 102,
+          "differences": []
+        },
+        "memset": null
+      },
+      {
+        "kernel": {
+          "contained": 250,
+          "launched": 250,
+          "overlap": 250,
+          "differences": []
+        },
+        "memcpy": {
+          "contained": 102,
+          "launched": 102,
+          "overlap": 102,
+          "differences": []
+        },
+        "memset": null
+      }
+    ]
+  },
+  "wide-optimized.sqlite": {
+    "measured_step": [
+      {
+        "kernel": {
+          "contained": 141,
+          "launched": 141,
+          "overlap": 141,
+          "differences": []
+        },
+        "memcpy": {
+          "contained": 3,
+          "launched": 3,
+          "overlap": 3,
+          "differences": []
+        },
+        "memset": null
+      },
+      {
+        "kernel": {
+          "contained": 141,
+          "launched": 141,
+          "overlap": 141,
+          "differences": []
+        },
+        "memcpy": {
+          "contained": 3,
+          "launched": 3,
+          "overlap": 3,
+          "differences": []
+        },
+        "memset": null
+      },
+      {
+        "kernel": {
+          "contained": 141,
+          "launched": 141,
+          "overlap": 141,
+          "differences": []
+        },
+        "memcpy": {
+          "contained": 3,
+          "launched": 3,
+          "overlap": 3,
+          "differences": []
+        },
+        "memset": null
+      },
+      {
+        "kernel": {
+          "contained": 141,
+          "launched": 141,
+          "overlap": 141,
+          "differences": []
+        },
+        "memcpy": {
+          "contained": 3,
+          "launched": 3,
+          "overlap": 3,
+          "differences": []
+        },
+        "memset": null
+      },
+      {
+        "kernel": {
+          "contained": 141,
+          "launched": 141,
+          "overlap": 141,
+          "differences": []
+        },
+        "memcpy": {
+          "contained": 3,
+          "launched": 3,
+          "overlap": 3,
+          "differences": []
+        },
+        "memset": null
+      }
+    ]
+  },
+  "wide-reference.sqlite": {
+    "measured_step": [
+      {
+        "kernel": {
+          "contained": 227,
+          "launched": 227,
+          "overlap": 227,
+          "differences": []
+        },
+        "memcpy": {
+          "contained": 7,
+          "launched": 7,
+          "overlap": 7,
+          "differences": []
+        },
+        "memset": null
+      },
+      {
+        "kernel": {
+          "contained": 227,
+          "launched": 227,
+          "overlap": 227,
+          "differences": []
+        },
+        "memcpy": {
+          "contained": 7,
+          "launched": 7,
+          "overlap": 7,
+          "differences": []
+        },
+        "memset": null
+      },
+      {
+        "kernel": {
+          "contained": 227,
+          "launched": 227,
+          "overlap": 227,
+          "differences": []
+        },
+        "memcpy": {
+          "contained": 7,
+          "launched": 7,
+          "overlap": 7,
+          "differences": []
+        },
+        "memset": null
+      },
+      {
+        "kernel": {
+          "contained": 227,
+          "launched": 227,
+          "overlap": 227,
+          "differences": []
+        },
+        "memcpy": {
+          "contained": 7,
+          "launched": 7,
+          "overlap": 7,
+          "differences": []
+        },
+        "memset": null
+      },
+      {
+        "kernel": {
+          "contained": 227,
+          "launched": 227,
+          "overlap": 227,
+          "differences": []
+        },
+        "memcpy": {
+          "contained": 7,
+          "launched": 7,
+          "overlap": 7,
+          "differences": []
+        },
+        "memset": null
+      }
+    ]
+  }
+}

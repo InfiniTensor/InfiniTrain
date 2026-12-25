@@ -3,6 +3,7 @@
 #include <stddef.h>
 
 #include <ostream>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -13,6 +14,7 @@
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/layout.h"
 #include "infini_train/include/tensor.h"
 
 namespace infini_train {
@@ -95,7 +97,19 @@ void SGD::Step() {
     core::DeviceGuard guard(device);
     auto kernel =
         Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
-    kernel.Call<void>(param->grad(), -learning_rate_, param);
+    if (param->HasInternalOverlap()) {
+      throw std::invalid_argument("SGD cannot update an overlapping parameter");
+    }
+    auto dst =
+        layout::Prepare("SGD", param, false, "dense optimizer destination");
+    auto grad = layout::Prepare("SGD", param->grad(), false,
+                                "dense optimizer gradient");
+    kernel.Call<void>(grad, -learning_rate_, dst);
+    if (dst.get() != param.get()) {
+      param->CopyFrom(dst);
+    } else {
+      param->MarkModified();
+    }
   }
 }
 
@@ -162,8 +176,21 @@ void Adam::Step() {
     core::DeviceGuard guard(device);
     auto kernel =
         Dispatcher::Instance().GetKernel({device.type(), "AdamAccumulateGrad"});
-    kernel.Call<void>(grad, param, m, v, learning_rate_, beta1_, beta2_, eps_,
-                      t_);
+    if (param->HasInternalOverlap()) {
+      throw std::invalid_argument(
+          "Adam cannot update an overlapping parameter");
+    }
+    auto dst =
+        layout::Prepare("Adam", param, false, "dense optimizer destination");
+    auto dense_grad =
+        layout::Prepare("Adam", grad, false, "dense optimizer gradient");
+    kernel.Call<void>(dense_grad, dst, m, v, learning_rate_, beta1_, beta2_,
+                      eps_, t_);
+    if (dst.get() != param.get()) {
+      param->CopyFrom(dst);
+    } else {
+      param->MarkModified();
+    }
   }
 }
 

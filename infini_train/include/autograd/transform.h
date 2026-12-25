@@ -44,7 +44,7 @@ class Transpose : public Function {
   static constexpr char kType[] = "TransposeFunction";
 
   Transpose(int64_t dim0, int64_t dim1)
-      : Function(kType), dim0_(dim0), dim1_(dim1) {}
+      : Function(kType, InputLayout::kView), dim0_(dim0), dim1_(dim1) {}
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
   std::vector<std::shared_ptr<Tensor>> Backward(
@@ -53,6 +53,57 @@ class Transpose : public Function {
  private:
   int64_t dim0_ = 0;
   int64_t dim1_ = 0;
+};
+
+class Permute : public Function {
+ public:
+  static constexpr char kType[] = "PermuteFunction";
+  explicit Permute(const std::vector<int64_t> &order)
+      : Function(kType, InputLayout::kView), order_(order) {}
+  std::vector<std::shared_ptr<Tensor>> Forward(
+      const std::vector<std::shared_ptr<Tensor>> &inputs) override;
+  std::vector<std::shared_ptr<Tensor>> Backward(
+      const std::vector<std::shared_ptr<Tensor>> &grads) override;
+
+ private:
+  std::vector<int64_t> order_;
+  std::vector<int64_t> inverse_;
+};
+
+// Inserting a singleton preserves all existing strides, including an empty
+// axis or the arbitrary stride of another singleton. View inference cannot
+// recover that information from the target shape alone.
+class SingletonDim final : public Function {
+ public:
+  SingletonDim(int64_t dim, bool insert)
+      : Function(insert ? "UnsqueezeFunction" : "SqueezeFunction",
+                 InputLayout::kView),
+        dim_(dim),
+        insert_(insert) {}
+  std::vector<std::shared_ptr<Tensor>> Forward(
+      const std::vector<std::shared_ptr<Tensor>> &inputs) override;
+  std::vector<std::shared_ptr<Tensor>> Backward(
+      const std::vector<std::shared_ptr<Tensor>> &grads) override;
+
+ private:
+  int64_t dim_;
+  bool insert_;
+  std::vector<int64_t> input_dims_;
+};
+
+class Expand : public Function {
+ public:
+  static constexpr char kType[] = "ExpandFunction";
+  explicit Expand(const std::vector<int64_t> &sizes)
+      : Function(kType, InputLayout::kView), sizes_(sizes) {}
+  std::vector<std::shared_ptr<Tensor>> Forward(
+      const std::vector<std::shared_ptr<Tensor>> &inputs) override;
+  std::vector<std::shared_ptr<Tensor>> Backward(
+      const std::vector<std::shared_ptr<Tensor>> &grads) override;
+
+ private:
+  std::vector<int64_t> sizes_;
+  std::vector<int64_t> input_dims_;
 };
 
 class Mask : public Function {
@@ -96,8 +147,13 @@ class Split : public Function {
  public:
   static constexpr char kType[] = "SplitFunction";
 
+  Split(const std::vector<int64_t> &sections, int dim)
+      : Function(kType, InputLayout::kView), dim_(dim), sections_(sections) {}
+
   Split(int64_t split_size, int dim = 0)
-      : Function(kType), split_size_(split_size), dim_(dim) {}
+      : Function(kType, InputLayout::kView),
+        split_size_(split_size),
+        dim_(dim) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
@@ -110,6 +166,7 @@ class Split : public Function {
  private:
   const int64_t split_size_ = 0;
   const int dim_ = 0;
+  std::vector<int64_t> sections_;
   std::vector<int64_t> input_dims_;
 };
 
@@ -157,7 +214,10 @@ class Slice : public Function {
 
   Slice(const std::vector<int64_t> &starts, const std::vector<int64_t> &ends,
         const std::vector<int64_t> &steps)
-      : Function(kType), starts_(starts), ends_(ends), steps_(steps) {}
+      : Function(kType, InputLayout::kView),
+        starts_(starts),
+        ends_(ends),
+        steps_(steps) {}
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
   void SetupContext(
@@ -167,6 +227,7 @@ class Slice : public Function {
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
  private:
+  std::vector<int64_t> input_dims_;
   const std::vector<int64_t> starts_;
   const std::vector<int64_t> ends_;
   const std::vector<int64_t> steps_;

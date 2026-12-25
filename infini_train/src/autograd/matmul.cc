@@ -16,6 +16,11 @@ std::vector<std::shared_ptr<Tensor>> Matmul::Forward(
   const auto &input2 = input_tensors[1];
 
   auto device = input1->GetDevice().type();
+  if (layout_ == OutputLayout::kTokenMajor &&
+      Dispatcher::Instance().HasKernel({device, "TokenMajorMatmulForward"})) {
+    return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+        {device, "TokenMajorMatmulForward"}, input1, input2)};
+  }
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
       {device, "MatmulForward"}, input1, input2)};
 }
