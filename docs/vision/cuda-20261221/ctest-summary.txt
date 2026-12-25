@@ -1,0 +1,31 @@
+Date: 2026-12-21
+Device: NVIDIA RTX 5090, 32 GiB
+Driver: 610.43.02
+CUDA Toolkit: 12.8.61
+cuDNN: 9.7
+CMake: 3.31.4
+GCC: 13.3.0
+CMAKE_CUDA_ARCHITECTURES: 120 (sm_120)
+USE_CUDA: ON
+USE_VISION_CUDNN: ON
+USE_NCCL: OFF
+BUILD_TEST: ON
+
+CTest registered: 336
+Passed: 316
+Skipped: 20
+Failed: 0
+CUDA tests executed: 10
+CUDA tests passed: 10
+
+CUDA tests:
+test_module_cuda
+test_tensor_cuda
+test_optimizer_cuda
+test_autograd_cuda
+test_lora_cuda
+test_hook_cuda
+test_dtype_cuda
+test_transformer_cuda
+test_checkpoint_cuda
+test_stream_guard_cuda

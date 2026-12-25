@@ -1,6 +1,9 @@
 cmake_minimum_required(VERSION 3.28)
 
 option(USE_CUDA "Support NVIDIA CUDA" OFF)
+option(USE_VISION_CPU_REFERENCE "Enable FP32 CPU alignment with oneDNN, MKL and SLEEF (AVX2)" OFF)
+option(USE_VISION_ONEDNN "Build optional FP32 CPU vision operators with oneDNN" OFF)
+option(USE_VISION_CUDNN "Build optional FP32 vision kernels with cuDNN frontend" OFF)
 option(PROFILE_MODE "ENABLE PROFILE MODE" OFF)
 option(USE_OMP "Use OpenMP as backend for Eigen" ON)
 option(USE_NCCL "Build project for distributed running on CUDA using NCCL" ON)
@@ -93,6 +96,24 @@ file(GLOB_RECURSE CPU_KERNELS ${PROJECT_SOURCE_DIR}/infini_train/src/kernels/cpu
 add_library(infini_train_cpu_kernels STATIC ${CPU_KERNELS})
 target_link_libraries(infini_train_cpu_kernels PUBLIC glog Eigen3::Eigen)
 
+if(USE_VISION_CPU_REFERENCE)
+  set(USE_VISION_ONEDNN ON)
+  find_package(sleef CONFIG REQUIRED)
+  find_path(MKL_INCLUDE_DIR mkl_cblas.h REQUIRED)
+  find_library(MKL_RT_LIBRARY mkl_rt REQUIRED)
+  target_compile_definitions(infini_train_cpu_kernels PRIVATE USE_VISION_CPU_REFERENCE)
+  target_include_directories(infini_train_cpu_kernels SYSTEM PRIVATE ${MKL_INCLUDE_DIR})
+  target_link_libraries(infini_train_cpu_kernels PUBLIC sleef::sleef ${MKL_RT_LIBRARY})
+  target_sources(infini_train_cpu_kernels PRIVATE infini_train/src/kernels/cpu/vision_fp32.cpp)
+  set_source_files_properties(infini_train/src/kernels/cpu/vision_fp32.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-ffp-contract=off")
+endif()
+if(USE_VISION_ONEDNN)
+  find_package(dnnl 3 CONFIG REQUIRED)
+  target_sources(infini_train_cpu_kernels PRIVATE infini_train/src/kernels/cpu/vision_onednn.cpp)
+  target_compile_definitions(infini_train_cpu_kernels PRIVATE USE_VISION_ONEDNN)
+  target_link_libraries(infini_train_cpu_kernels PUBLIC DNNL::dnnl)
+endif()
+
 if(USE_OMP)
   add_compile_definitions(USE_OMP=1)
   target_link_libraries(infini_train_cpu_kernels PUBLIC OpenMP::OpenMP_CXX)
@@ -104,6 +125,9 @@ endif()
 
 if(USE_CUDA)
   add_compile_definitions(USE_CUDA=1)
+  if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES AND "$ENV{CUDAARCHS}" STREQUAL "")
+    set(CMAKE_CUDA_ARCHITECTURES "75;80;90")
+  endif()
   enable_language(CUDA)
   find_package(CUDAToolkit REQUIRED)
   include_directories(${CUDAToolkit_INCLUDE_DIRS})
@@ -115,7 +139,15 @@ if(USE_CUDA)
   file(GLOB_RECURSE CUDA_KERNELS ${PROJECT_SOURCE_DIR}/infini_train/src/*.cu)
 
   add_library(infini_train_cuda_kernels STATIC ${CUDA_KERNELS})
-  set_target_properties(infini_train_cuda_kernels PROPERTIES CUDA_ARCHITECTURES "75;80;90")
+  if(USE_VISION_CUDNN)
+    find_path(CUDNN_FRONTEND_INCLUDE_DIR cudnn_frontend.h REQUIRED)
+    find_path(CUDNN_INCLUDE_DIR cudnn.h REQUIRED)
+    find_library(CUDNN_LIBRARY cudnn REQUIRED)
+    target_sources(infini_train_cuda_kernels PRIVATE infini_train/src/kernels/cuda/vision_cudnn.cpp)
+    target_include_directories(infini_train_cuda_kernels SYSTEM PRIVATE ${CUDNN_FRONTEND_INCLUDE_DIR} ${CUDNN_INCLUDE_DIR})
+    target_compile_definitions(infini_train_cuda_kernels PRIVATE USE_VISION_CUDNN)
+    target_link_libraries(infini_train_cuda_kernels PUBLIC ${CUDNN_LIBRARY})
+  endif()
 
   target_link_libraries(infini_train_cuda_kernels
     PUBLIC
@@ -139,6 +171,9 @@ endif()
 # ------------------------------------------------------------------------------
 
 add_library(infini_train STATIC ${SRC})
+if(USE_VISION_CPU_REFERENCE)
+  target_compile_definitions(infini_train PRIVATE USE_VISION_CPU_REFERENCE)
+endif()
 add_library(InfiniTrain::infini_train ALIAS infini_train)
 add_library(InfiniTrain::cpu_kernels ALIAS infini_train_cpu_kernels)
 target_compile_features(infini_train PUBLIC cxx_std_20)
@@ -239,6 +274,15 @@ add_executable(mnist
   example/mnist/net.cc
 )
 link_infini_train_exe(mnist)
+
+add_executable(cifar_resnet18 example/cifar10/resnet_main.cc example/cifar10/resnet18.cc
+  example/cifar10/basic_block.cc example/cifar10/cifar_dataset.cc)
+link_infini_train_exe(cifar_resnet18)
+
+add_executable(cifar_mobilenet_v2 example/cifar10/resnet_main.cc example/cifar10/mobilenet_v2.cc
+  example/cifar10/cifar_dataset.cc)
+target_compile_definitions(cifar_mobilenet_v2 PRIVATE CIFAR_MOBILENET_V2)
+link_infini_train_exe(cifar_mobilenet_v2)
 
 add_executable(gpt2
   example/gpt2/main.cc
