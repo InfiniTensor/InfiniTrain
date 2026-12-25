@@ -13,6 +13,7 @@
 #include "infini_train/include/checkpoint/checkpoint_manager.h"
 #include "infini_train/include/checkpoint/constants.h"
 #include "infini_train/include/datatype.h"
+#include "infini_train/include/device.h"
 #include "infini_train/include/nn/modules/linear.h"
 #include "infini_train/include/nn/parallel/global.h"
 #include "infini_train/include/optimizer.h"
@@ -24,6 +25,40 @@ using namespace infini_train;
 namespace nn = infini_train::nn;
 
 class TrainerStateTest : public test::InfiniTrainTest {};
+
+TEST_P(TrainerStateTest, SgdFirstGradientAfterResumeIgnoresDampening) {
+  const auto dir = std::filesystem::temp_directory_path() /
+                   ("sgd_late_gradient_" + GetDevice().ToString());
+  std::filesystem::remove_all(dir);
+  auto model = std::make_shared<nn::Linear>(1, 1, true, GetDevice());
+  auto weight = model->parameter("weight");
+  auto bias = model->parameter("bias");
+  weight->Fill(1.0f);
+  bias->Fill(1.0f);
+  auto grad =
+      std::make_shared<Tensor>(weight->Dims(), DataType::kFLOAT32, GetDevice());
+  grad->Fill(2.0f);
+  weight->set_grad(grad);
+  optimizers::SGD opt(model->NamedParameters(), 0.1f, 0.9f, 0.5f);
+  opt.Step();
+  TrainerState state;
+  Checkpoint::Save(dir, *model, &opt, state, nullptr);
+
+  auto restored = std::make_shared<nn::Linear>(1, 1, true, GetDevice());
+  optimizers::SGD resumed(restored->NamedParameters(), 0.1f, 0.9f, 0.5f);
+  Checkpoint::Load(dir, *restored, &resumed, state, nullptr);
+  auto bias_grad =
+      std::make_shared<Tensor>(bias->Dims(), DataType::kFLOAT32, GetDevice());
+  bias_grad->Fill(2.0f);
+  restored->parameter("weight")->set_grad(grad);
+  restored->parameter("bias")->set_grad(bias_grad);
+  resumed.Step();
+  const auto w = restored->parameter("weight")->To(Device());
+  const auto b = restored->parameter("bias")->To(Device());
+  EXPECT_NEAR(*static_cast<const float *>(w.DataPtr()), 0.52f, 1e-6f);
+  EXPECT_NEAR(*static_cast<const float *>(b.DataPtr()), 0.8f, 1e-6f);
+  std::filesystem::remove_all(dir);
+}
 
 TEST_P(TrainerStateTest, DefaultValues) {
   TrainerState state;
