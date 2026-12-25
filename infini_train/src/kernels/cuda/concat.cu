@@ -304,9 +304,8 @@ std::vector<std::shared_ptr<Tensor>> ConcatBackward(
               grad_output->Dims(), grad_output->Strides());
           ConcatBackwardStridedKernel<T>
               <<<num_blocks, threads_per_block, 0, stream>>>(
-                  static_cast<const T *>(grad_output->DataPtr()),
-                  device_ptrs, device_offsets, meta, N, D, num_inputs,
-                  K_total);
+                  static_cast<const T *>(grad_output->DataPtr()), device_ptrs,
+                  device_offsets, meta, N, D, num_inputs, K_total);
         } else {
           ConcatBackwardKernel<T><<<num_blocks, threads_per_block, 0, stream>>>(
               static_cast<const T *>(grad_output->DataPtr()), device_ptrs,

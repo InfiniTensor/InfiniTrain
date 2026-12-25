@@ -1111,11 +1111,9 @@ TEST_P(ViewStrideTransposeTest, NonContiguousStackConcatAndSliceInline) {
     y_ref->Backward(go_strided->Contiguous());
     autograd::NoGradGuard no_grad;
     ExpectTensorsClose(std::make_shared<Tensor>(a->grad()->To(f32)),
-                       std::make_shared<Tensor>(a_ref->grad()->To(f32)),
-                       1e-2f);
+                       std::make_shared<Tensor>(a_ref->grad()->To(f32)), 1e-2f);
     ExpectTensorsClose(std::make_shared<Tensor>(b->grad()->To(f32)),
-                       std::make_shared<Tensor>(b_ref->grad()->To(f32)),
-                       1e-2f);
+                       std::make_shared<Tensor>(b_ref->grad()->To(f32)), 1e-2f);
     if (!infini_train::utils::StridedForceFallback()) {
       EXPECT_EQ(fb.TotalFallbacks(), 0);
     }
@@ -1144,8 +1142,8 @@ TEST_P(ViewStrideTransposeTest, NonContiguousStackConcatAndSliceInline) {
     auto x = make_f32(a_vals, {B, T, H, D});
     auto s_empty = x->Slice(-1, 2, 2, 1);
     EXPECT_EQ(s_empty->NumElements(), 0u);
-    auto go_empty = std::make_shared<Tensor>(
-        std::vector<int64_t>{B, T, H, 0}, f32, dev);
+    auto go_empty =
+        std::make_shared<Tensor>(std::vector<int64_t>{B, T, H, 0}, f32, dev);
     s_empty->Backward(go_empty);
     test::ExpectTensorFloatEqual(x->grad(), 0.0f);
   }

@@ -119,10 +119,11 @@ __global__ void StackBackwardKernel(const T *grad_output, T **grad_inputs,
 }
 
 template <typename T>
-__global__ void StackBackwardStridedKernel(
-    const T *grad_output, T **grad_inputs,
-    common_strided::CudaStridedMeta meta, int64_t N, int64_t D,
-    int64_t num_inputs) {
+__global__ void StackBackwardStridedKernel(const T *grad_output,
+                                           T **grad_inputs,
+                                           common_strided::CudaStridedMeta meta,
+                                           int64_t N, int64_t D,
+                                           int64_t num_inputs) {
   int64_t idx = blockIdx.x * blockDim.x + threadIdx.x;
   int64_t total = N * num_inputs * D;
   if (idx >= total) {

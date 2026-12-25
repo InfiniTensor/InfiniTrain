@@ -611,8 +611,8 @@ std::shared_ptr<Tensor> MatmulForwardBTHD(
 
   auto dtype = input->Dtype();
   auto device = input->GetDevice();
-  auto output = std::make_shared<Tensor>(std::vector<int64_t>{B, T, H, D},
-                                         dtype, device);
+  auto output =
+      std::make_shared<Tensor>(std::vector<int64_t>{B, T, H, D}, dtype, device);
   const int64_t bs = B * H;
   // cuBLAS col-major: out^T[D, T] = other^T[D, K] * input^T[K, T], ldc = H * D
   auto view_a = PrepareBlasMatrix(other, bs, /*want_transpose_of_X=*/true);
@@ -637,29 +637,28 @@ std::shared_ptr<Tensor> MatmulForwardBTHD(
                               ? OuterBatchElemOffset(vb_dims, vb_str, b)
                               : b * H * stride_b;
     const int64_t off_c = b * T * H * D;
-    Dispatcher::Instance().Call<void>(
-        {device.type(), "Gemm"}, device,
-        GemmParams{
-            .trans_a = view_a.trans,
-            .trans_b = view_b.trans,
-            .m = static_cast<int>(D),
-            .n = static_cast<int>(T),
-            .k = static_cast<int>(K),
-            .A = base_a + off_a * elem_sz,
-            .lda = view_a.ld,
-            .B = base_b + off_b * elem_sz,
-            .ldb = view_b.ld,
-            .C = base_c + off_c * elem_sz,
-            .ldc = static_cast<int>(H * D),
-            .alpha = 1.0f,
-            .beta = 0.0f,
-            .batch_count = static_cast<int>(H),
-            .stride_a = H > 1 ? stride_a : 0,
-            .stride_b = H > 1 ? stride_b : 0,
-            .stride_c = H > 1 ? D : 0,
-            .input_dtype = dtype,
-            .output_dtype = dtype,
-        });
+    Dispatcher::Instance().Call<void>({device.type(), "Gemm"}, device,
+                                      GemmParams{
+                                          .trans_a = view_a.trans,
+                                          .trans_b = view_b.trans,
+                                          .m = static_cast<int>(D),
+                                          .n = static_cast<int>(T),
+                                          .k = static_cast<int>(K),
+                                          .A = base_a + off_a * elem_sz,
+                                          .lda = view_a.ld,
+                                          .B = base_b + off_b * elem_sz,
+                                          .ldb = view_b.ld,
+                                          .C = base_c + off_c * elem_sz,
+                                          .ldc = static_cast<int>(H * D),
+                                          .alpha = 1.0f,
+                                          .beta = 0.0f,
+                                          .batch_count = static_cast<int>(H),
+                                          .stride_a = H > 1 ? stride_a : 0,
+                                          .stride_b = H > 1 ? stride_b : 0,
+                                          .stride_c = H > 1 ? D : 0,
+                                          .input_dtype = dtype,
+                                          .output_dtype = dtype,
+                                      });
   }
   return output;
 }

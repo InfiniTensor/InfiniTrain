@@ -14,6 +14,7 @@
 #include "glog/logging.h"
 
 #include "infini_train/include/autograd/function.h"
+#include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/nn/functional.h"
 #include "infini_train/include/nn/lora/lora_parallel_linear.h"
@@ -39,9 +40,8 @@ class MatmulBTHD final : public autograd::Function {
     return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
         {dev, "MatmulForwardBTHD"}, inputs[0], inputs[1])};
   }
-  void SetupContext(
-      const std::vector<std::shared_ptr<Tensor>> &inputs,
-      const std::vector<std::shared_ptr<Tensor>> &) override {
+  void SetupContext(const std::vector<std::shared_ptr<Tensor>> &inputs,
+                    const std::vector<std::shared_ptr<Tensor>> &) override {
     bool n0 = !ctx_.needs_input_grad().empty() && ctx_.needs_input_grad()[0];
     bool n1 = ctx_.needs_input_grad().size() > 1 && ctx_.needs_input_grad()[1];
     ctx_.SaveForBackward({n1 ? inputs[0] : nullptr, n0 ? inputs[1] : nullptr});
