@@ -689,7 +689,8 @@ __global__ void RepeatInterleaveBackwardKernel(const T *grad_output,
 template <typename T>
 __global__ void RepeatInterleaveBackwardStridedKernel(
     const T *grad_output, T *grad_input, common_strided::CudaStridedMeta meta,
-    int64_t outer, int64_t dim_size, int64_t inner, int64_t repeat) {
+    int64_t outer, int64_t dim_size, int64_t inner, int64_t repeat,
+    int64_t dim) {
   int64_t idx = blockIdx.x * blockDim.x + threadIdx.x;
   int64_t total = outer * dim_size * inner;
   if (idx >= total) {
@@ -703,10 +704,15 @@ __global__ void RepeatInterleaveBackwardStridedKernel(
   int64_t di = i % dim_size;
 
   T sum = T(0);
-  for (int64_t r = 0; r < repeat; ++r) {
-    int64_t out_idx = ((o * dim_size * repeat + di * repeat + r) * inner) + j;
-    int64_t grad_off = common_strided::CalcStridedIndex(out_idx, meta);
-    sum += grad_output[grad_off];
+  if (repeat > 0) {
+    const int64_t base_idx =
+        ((o * dim_size * repeat + di * repeat) * inner) + j;
+    int64_t grad_off = common_strided::CalcStridedIndex(base_idx, meta);
+    const int64_t dim_stride = meta.in_strides[dim];
+    for (int64_t r = 0; r < repeat; ++r) {
+      sum += grad_output[grad_off];
+      grad_off += dim_stride;
+    }
   }
   grad_input[idx] = sum;
 }
@@ -767,7 +773,7 @@ std::shared_ptr<Tensor> RepeatInterleaveBackward(
                                                   0, cuda_stream>>>(
               static_cast<const T *>(grad_output->DataPtr()),
               static_cast<T *>(grad_input->DataPtr()), meta, outer, dim_size,
-              inner, repeat);
+              inner, repeat, dim);
         },
         "CUDA RepeatInterleaveBackwardStrided");
   } else {

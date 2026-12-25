@@ -10,9 +10,12 @@
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
+#include "infini_train/include/utils/strided_feedback.h"
 
 #include "infini_train/src/core/runtime/cuda/cuda_dispatch.h"
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
+#include "infini_train/src/kernels/common/strided_helper.h"
+#include "infini_train/src/kernels/cuda/common/strided_meta.cuh"
 
 namespace infini_train::kernels::cuda {
 __device__ __forceinline__ int64_t UpperBoundI64(const int64_t *offsets,
@@ -174,9 +177,45 @@ __global__ void ConcatBackwardKernel(const T *grad_output, T **grad_inputs,
   gi[n * (Ki * D) + k_local * D + d] = grad_output[idx];
 }
 
+template <typename T>
+__global__ void ConcatBackwardStridedKernel(
+    const T *grad_output, T **grad_inputs, const int64_t *offsets,
+    common_strided::CudaStridedMeta meta, int64_t N, int64_t D,
+    int64_t num_inputs, int64_t K_total) {
+  int64_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+  int64_t total = N * K_total * D;
+  if (idx >= total) {
+    return;
+  }
+  int64_t d = idx % D;
+  int64_t k = (idx / D) % K_total;
+  int64_t n = idx / (D * K_total);
+  int64_t s = UpperBoundI64(offsets, num_inputs + 1, k);
+  int64_t k_local = k - offsets[s];
+  int64_t Ki = offsets[s + 1] - offsets[s];
+  const int64_t go_off = common_strided::CalcStridedIndex(idx, meta);
+  T *gi = grad_inputs[s];
+  gi[n * (Ki * D) + k_local * D + d] = grad_output[go_off];
+}
+
 std::vector<std::shared_ptr<Tensor>> ConcatBackward(
-    const std::shared_ptr<Tensor> &grad_output,
+    const std::shared_ptr<Tensor> &grad_output_in,
     const std::vector<std::vector<int64_t>> &input_dims_list, int64_t dim) {
+  std::shared_ptr<Tensor> grad_output = grad_output_in;
+  const bool is_strided = !grad_output_in->IsContiguous();
+  const bool can_strided =
+      is_strided && !utils::StridedForceFallback() &&
+      grad_output_in->Dims().size() <= common_strided::kMaxStridedDims;
+  if (is_strided && !can_strided) {
+    grad_output = strided::EnsureContiguousWithFeedback(
+        grad_output_in, "CudaConcatBackward",
+        utils::StridedForceFallback() ? "force_contiguous_fallback"
+                                      : "rank_exceeds_limit");
+  } else if (is_strided) {
+    utils::StridedFeedback::Instance().RecordHit("CudaConcatBackward",
+                                                 grad_output_in->Dims(),
+                                                 grad_output_in->Strides());
+  }
   CHECK(!input_dims_list.empty());
 
   auto dtype = grad_output->Dtype();
@@ -260,9 +299,19 @@ std::vector<std::shared_ptr<Tensor>> ConcatBackward(
                                    sizeof(int64_t) * (num_inputs + 1),
                                    cudaMemcpyHostToDevice, stream));
 
-        ConcatBackwardKernel<T><<<num_blocks, threads_per_block, 0, stream>>>(
-            static_cast<const T *>(grad_output->DataPtr()), device_ptrs,
-            device_offsets, N, D, num_inputs, K_total);
+        if (can_strided) {
+          const auto meta = common_strided::MakeCudaStridedMeta(
+              grad_output->Dims(), grad_output->Strides());
+          ConcatBackwardStridedKernel<T>
+              <<<num_blocks, threads_per_block, 0, stream>>>(
+                  static_cast<const T *>(grad_output->DataPtr()),
+                  device_ptrs, device_offsets, meta, N, D, num_inputs,
+                  K_total);
+        } else {
+          ConcatBackwardKernel<T><<<num_blocks, threads_per_block, 0, stream>>>(
+              static_cast<const T *>(grad_output->DataPtr()), device_ptrs,
+              device_offsets, N, D, num_inputs, K_total);
+        }
 
         CUDA_CHECK(cudaFreeAsync(device_ptrs, stream));
         CUDA_CHECK(cudaFreeAsync(device_offsets, stream));

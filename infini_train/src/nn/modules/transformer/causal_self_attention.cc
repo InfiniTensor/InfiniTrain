@@ -13,6 +13,8 @@
 
 #include "glog/logging.h"
 
+#include "infini_train/include/autograd/function.h"
+#include "infini_train/include/dispatcher.h"
 #include "infini_train/include/nn/functional.h"
 #include "infini_train/include/nn/lora/lora_parallel_linear.h"
 #include "infini_train/include/nn/modules/normalization.h"
@@ -23,8 +25,52 @@
 #include "infini_train/include/nn/parallel/model_parallel_config.h"
 #include "infini_train/include/nn/parallel/tensor_parallel.h"
 #include "infini_train/include/tensor.h"
+#include "infini_train/include/utils/strided_feedback.h"
 
 namespace infini_train::nn {
+namespace {
+class MatmulBTHD final : public autograd::Function {
+ public:
+  static constexpr char kType[] = "MatmulBTHDFunction";
+  MatmulBTHD() : autograd::Function(kType) {}
+  std::vector<std::shared_ptr<Tensor>> Forward(
+      const std::vector<std::shared_ptr<Tensor>> &inputs) override {
+    auto dev = inputs[0]->GetDevice().type();
+    return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+        {dev, "MatmulForwardBTHD"}, inputs[0], inputs[1])};
+  }
+  void SetupContext(
+      const std::vector<std::shared_ptr<Tensor>> &inputs,
+      const std::vector<std::shared_ptr<Tensor>> &) override {
+    bool n0 = !ctx_.needs_input_grad().empty() && ctx_.needs_input_grad()[0];
+    bool n1 = ctx_.needs_input_grad().size() > 1 && ctx_.needs_input_grad()[1];
+    ctx_.SaveForBackward({n1 ? inputs[0] : nullptr, n0 ? inputs[1] : nullptr});
+    d0_ = inputs[0]->Dims();
+    d1_ = inputs[1]->Dims();
+  }
+  std::vector<std::shared_ptr<Tensor>> Backward(
+      const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override {
+    auto saved = ctx_.GetSavedTensors();
+    auto go_bhtd = grad_outputs[0]->Transpose(1, 2);
+    auto dev = go_bhtd->GetDevice().type();
+    bool n0 = !ctx_.needs_input_grad().empty() && ctx_.needs_input_grad()[0];
+    bool n1 = ctx_.needs_input_grad().size() > 1 && ctx_.needs_input_grad()[1];
+    std::shared_ptr<Tensor> g0 = nullptr, g1 = nullptr;
+    if (n0) {
+      g0 = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+          {dev, "MatmulBackwardInput"}, saved[1], go_bhtd, d0_);
+    }
+    if (n1) {
+      g1 = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+          {dev, "MatmulBackwardOther"}, saved[0], go_bhtd, d1_);
+    }
+    return {g0, g1};
+  }
+
+ private:
+  std::vector<int64_t> d0_, d1_;
+};
+}  // namespace
 
 CausalSelfAttention::CausalSelfAttention(const TransformerConfig &config)
     : CloneableModule(kType), config_(config) {
@@ -244,12 +290,24 @@ std::vector<std::shared_ptr<infini_train::Tensor>> CausalSelfAttention::Forward(
   // (B, T, H_local, D) -> (B, H_local, T, D)
   q = q->Transpose(1, 2);
   k = k->Transpose(1, 2);
-  v = v->Transpose(1, 2);
 
   if (!use_context_parallel) {
     // align n_head in GQA
     k = RepeatKVHeads(k, n_rep_);
-    v = RepeatKVHeads(v, n_rep_);
+    if (n_rep_ > 1 && v->GetDevice().IsCUDA() &&
+        !utils::StridedForceFallback()) {
+      // Repeat V in [B, T, KV, D] before Transpose(1, 2) so backward produces
+      // contiguous [B, T, KV, D], eliminating the final V-branch copy at
+      // no_op.cu:279 (80 -> 0 in Llama-3.2-1B BF16 5 steps).
+      v = v->View({B, T, KV_local, 1, D})
+              ->RepeatInterleave(n_rep_, 3)
+              ->View({B, T, H_local, D})
+              ->Transpose(1, 2);
+    } else {
+      v = RepeatKVHeads(v->Transpose(1, 2), n_rep_);
+    }
+  } else {
+    v = v->Transpose(1, 2);
   }
 
   // TODO(zbl): support flash attention later
@@ -257,7 +315,10 @@ std::vector<std::shared_ptr<infini_train::Tensor>> CausalSelfAttention::Forward(
 
   std::shared_ptr<Tensor> y;
   if (use_context_parallel) {
-    y = parallel::AttnForwardFuncWithCP(q, k, v, mask);
+    y = parallel::AttnForwardFuncWithCP(q, k, v, mask)
+            ->Transpose(1, 2)
+            ->Contiguous()
+            ->View({B, T, C_local});
   } else {
     // Keep the non-CP path equivalent to the original attention
     // implementation; the shared helper is only for CP backends.
@@ -272,11 +333,13 @@ std::vector<std::shared_ptr<infini_train::Tensor>> CausalSelfAttention::Forward(
                             -std::numeric_limits<float>::infinity());
     }
     att = nn::function::Softmax(att, -1);
-    y = att->Matmul(v);
+    if (att->GetDevice().IsCUDA() && !utils::StridedForceFallback()) {
+      y = std::make_shared<MatmulBTHD>()->Apply({att, v})[0]->View(
+          {B, T, C_local});
+    } else {
+      y = att->Matmul(v)->Transpose(1, 2)->Contiguous()->View({B, T, C_local});
+    }
   }
-  // (B, H_local, T, D) -> Transpose(1, 2) -> (B, T, H_local, D) -> (B, T,
-  // C_local)
-  y = y->Transpose(1, 2)->Contiguous()->View({B, T, C_local});
   // output projection
   // (B, T, C_local) -> RowParallelLinear(C, C) -> (B, T, C)
   y = (*modules_[kCProjLayerName])({y})[0];

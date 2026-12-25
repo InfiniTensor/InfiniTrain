@@ -65,13 +65,11 @@ std::shared_ptr<Tensor> SliceForward(const std::shared_ptr<Tensor> &input,
 }
 
 template <typename T>
-__global__ void SliceBackwardKernel(const T *grad_output, T *grad_input,
-                                    const int64_t *new_dims,
-                                    const int64_t *starts, const int64_t *steps,
-                                    const int64_t *in_strides,
-                                    const int64_t *out_contig_strides,
-                                    const int64_t *grad_strides, int num_dims,
-                                    int64_t total_elements) {
+__device__ __forceinline__ void ScatterSliceGradient(
+    const T *grad_output, T *grad_input, const int64_t *starts,
+    const int64_t *steps, const int64_t *in_strides,
+    const int64_t *out_contig_strides, const int64_t *grad_strides,
+    int num_dims, int64_t total_elements) {
   int64_t out_idx = blockIdx.x * blockDim.x + threadIdx.x;
   if (out_idx >= total_elements) {
     return;
@@ -87,6 +85,38 @@ __global__ void SliceBackwardKernel(const T *grad_output, T *grad_input,
     grad_offset += idx * grad_strides[i];
   }
   grad_input[in_index] = grad_output[grad_offset];
+}
+
+template <typename T>
+__global__ void SliceBackwardKernel(const T *grad_output, T *grad_input,
+                                    const int64_t *new_dims,
+                                    const int64_t *starts, const int64_t *steps,
+                                    const int64_t *in_strides,
+                                    const int64_t *out_contig_strides,
+                                    const int64_t *grad_strides, int num_dims,
+                                    int64_t total_elements) {
+  ScatterSliceGradient(grad_output, grad_input, starts, steps, in_strides,
+                       out_contig_strides, grad_strides, num_dims,
+                       total_elements);
+}
+
+// QKV and rotary slices need at most four axes. Pass only the address
+// calculation fields; do not allocate or upload a separate device buffer.
+struct SliceIndexArgs {
+  int64_t starts[4];
+  int64_t steps[4];
+  int64_t input[4];
+  int64_t logical[4];
+  int64_t gradient[4];
+};
+
+template <typename T>
+__global__ void SliceBackwardInlineKernel(const T *grad_output, T *grad_input,
+                                          SliceIndexArgs args, int num_dims,
+                                          int64_t total_elements) {
+  ScatterSliceGradient(grad_output, grad_input, args.starts, args.steps,
+                       args.input, args.logical, args.gradient, num_dims,
+                       total_elements);
 }
 
 std::shared_ptr<Tensor> SliceBackward(
@@ -146,6 +176,34 @@ std::shared_ptr<Tensor> SliceBackward(
                            infini_train::core::GetDeviceGuardImpl(device.type())
                                ->GetStream(device))
                            ->cuda_stream();
+  int threads_per_block = 256;
+  int num_blocks = (total_elements + threads_per_block - 1) / threads_per_block;
+
+  if (num_dims == 3 || num_dims == 4) {
+    if (total_elements == 0) {
+      return grad_input;
+    }
+    SliceIndexArgs args{};
+    for (int i = 0; i < num_dims; ++i) {
+      args.starts[i] = starts[i];
+      args.steps[i] = steps[i];
+      args.input[i] = src_strides[i];
+      args.logical[i] = dst_contig_strides[i];
+      args.gradient[i] = grad_strides[i];
+    }
+    core::cuda::DispatchCudaFunc<INFINI_ALL_NUMERIC_TYPES>(
+        grad_output_dtype,
+        [=]<typename T>() {
+          SliceBackwardInlineKernel<<<num_blocks, threads_per_block, 0,
+                                      stream>>>(
+              static_cast<const T *>(grad_out_c->DataPtr()),
+              static_cast<T *>(grad_input->DataPtr()), args, num_dims,
+              total_elements);
+        },
+        "CUDA SliceBackward");
+    return grad_input;
+  }
+
   cudaMallocAsync(&new_dims_dev,
                   (ends.size() + starts.size() + steps.size() + dims.size() +
                    2 * new_dims.size()) *
@@ -172,9 +230,6 @@ std::shared_ptr<Tensor> SliceBackward(
   cudaMemcpyAsync(grad_strides_dev, grad_strides.data(),
                   new_dims.size() * sizeof(int64_t), cudaMemcpyHostToDevice,
                   stream);
-
-  int threads_per_block = 256;
-  int num_blocks = (total_elements + threads_per_block - 1) / threads_per_block;
 
   core::cuda::DispatchCudaFunc<INFINI_ALL_NUMERIC_TYPES>(
       grad_output_dtype,

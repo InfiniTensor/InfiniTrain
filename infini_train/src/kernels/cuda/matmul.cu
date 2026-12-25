@@ -591,6 +591,79 @@ std::shared_ptr<Tensor> MatmulBackwardOther(
   return grad_other;
 }
 
+// Fused BHND attention output written directly into contiguous [B, T, H, D].
+// Eliminates the trailing Transpose(1, 2)->Contiguous() copy in attention.
+std::shared_ptr<Tensor> MatmulForwardBTHD(
+    const std::shared_ptr<Tensor> &input,
+    const std::shared_ptr<Tensor> &other) {
+  const auto &a_dims = input->Dims();
+  const auto &b_dims = other->Dims();
+  CHECK_EQ(a_dims.size(), 4u);
+  CHECK_EQ(b_dims.size(), 4u);
+  const int64_t B = a_dims[0];
+  const int64_t H = a_dims[1];
+  const int64_t T = a_dims[2];
+  const int64_t K = a_dims[3];
+  const int64_t D = b_dims[3];
+  CHECK_EQ(b_dims[0], B);
+  CHECK_EQ(b_dims[1], H);
+  CHECK_EQ(b_dims[2], K);
+
+  auto dtype = input->Dtype();
+  auto device = input->GetDevice();
+  auto output = std::make_shared<Tensor>(std::vector<int64_t>{B, T, H, D},
+                                         dtype, device);
+  const int64_t bs = B * H;
+  // cuBLAS col-major: out^T[D, T] = other^T[D, K] * input^T[K, T], ldc = H * D
+  auto view_a = PrepareBlasMatrix(other, bs, /*want_transpose_of_X=*/true);
+  auto view_b = PrepareBlasMatrix(input, bs, /*want_transpose_of_X=*/true);
+  const int64_t elem_sz = static_cast<int64_t>(kDataTypeToSize.at(dtype));
+  const auto *base_a = static_cast<const uint8_t *>(view_a.ptr);
+  const auto *base_b = static_cast<const uint8_t *>(view_b.ptr);
+  auto *base_c = static_cast<uint8_t *>(output->DataPtr());
+  const auto &va_dims = view_a.owner->Dims();
+  const auto &va_str = view_a.owner->Strides();
+  const auto &vb_dims = view_b.owner->Dims();
+  const auto &vb_str = view_b.owner->Strides();
+  const int64_t stride_a =
+      view_a.uses_outer_loop ? view_a.inner_batch_stride : view_a.batch_stride;
+  const int64_t stride_b =
+      view_b.uses_outer_loop ? view_b.inner_batch_stride : view_b.batch_stride;
+  for (int64_t b = 0; b < B; ++b) {
+    const int64_t off_a = view_a.uses_outer_loop
+                              ? OuterBatchElemOffset(va_dims, va_str, b)
+                              : b * H * stride_a;
+    const int64_t off_b = view_b.uses_outer_loop
+                              ? OuterBatchElemOffset(vb_dims, vb_str, b)
+                              : b * H * stride_b;
+    const int64_t off_c = b * T * H * D;
+    Dispatcher::Instance().Call<void>(
+        {device.type(), "Gemm"}, device,
+        GemmParams{
+            .trans_a = view_a.trans,
+            .trans_b = view_b.trans,
+            .m = static_cast<int>(D),
+            .n = static_cast<int>(T),
+            .k = static_cast<int>(K),
+            .A = base_a + off_a * elem_sz,
+            .lda = view_a.ld,
+            .B = base_b + off_b * elem_sz,
+            .ldb = view_b.ld,
+            .C = base_c + off_c * elem_sz,
+            .ldc = static_cast<int>(H * D),
+            .alpha = 1.0f,
+            .beta = 0.0f,
+            .batch_count = static_cast<int>(H),
+            .stride_a = H > 1 ? stride_a : 0,
+            .stride_b = H > 1 ? stride_b : 0,
+            .stride_c = H > 1 ? D : 0,
+            .input_dtype = dtype,
+            .output_dtype = dtype,
+        });
+  }
+  return output;
+}
+
 }  // namespace infini_train::kernels::cuda
 
 #define REGISTER_CUDA_MATMUL_KERNEL(kernel_name)                        \
@@ -598,6 +671,7 @@ std::shared_ptr<Tensor> MatmulBackwardOther(
                   infini_train::kernels::cuda::kernel_name)
 
 REGISTER_CUDA_MATMUL_KERNEL(MatmulForward)
+REGISTER_CUDA_MATMUL_KERNEL(MatmulForwardBTHD)
 REGISTER_CUDA_MATMUL_KERNEL(MatmulBackwardInput)
 REGISTER_CUDA_MATMUL_KERNEL(MatmulBackwardOther)
 

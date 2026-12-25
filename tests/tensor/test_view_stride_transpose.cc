@@ -1010,4 +1010,145 @@ TEST_P(ViewStrideTransposeTest, BroadcastStridedRoPEAndBackwardGradZeroCopy) {
   }
 }
 
+TEST_P(ViewStrideTransposeTest, NonContiguousStackConcatAndSliceInline) {
+  auto dev = GetDevice();
+  if (!dev.IsCUDA()) {
+    GTEST_SKIP() << "CPU Stack/ConcatBackward assumes contiguous grad_output.";
+  }
+  const auto f32 = DataType::kFLOAT32;
+  const auto bf16 = DataType::kBFLOAT16;
+  const int64_t B = 2, T = 4, H = 3, D = 4;
+
+  auto make_f32 = [&](const std::vector<float> &vals,
+                      const std::vector<int64_t> &dims) {
+    auto t = std::make_shared<Tensor>(vals.data(), dims, f32, dev);
+    t->set_requires_grad(true);
+    return t;
+  };
+
+  std::vector<float> a_vals(B * T * H * D), b_vals(B * T * H * D);
+  std::vector<float> go_s(B * H * T * D * 2), go_c(B * H * T * D * 2);
+  std::iota(a_vals.begin(), a_vals.end(), 1.0f);
+  for (size_t i = 0; i < b_vals.size(); ++i) {
+    b_vals[i] = -0.5f * static_cast<float>(i + 1);
+  }
+  for (size_t i = 0; i < go_s.size(); ++i) {
+    go_s[i] = static_cast<float>((static_cast<int>(i % 19) - 9)) * 0.25f;
+    go_c[i] = static_cast<float>((static_cast<int>(i % 13) - 6)) * 0.5f;
+  }
+
+  auto &fb = infini_train::utils::StridedFeedback::Instance();
+
+  // 1. Non-contiguous StackBackward (FP32) via Transpose(1, 2) view.
+  {
+    fb.ResetForTest();
+    auto a = make_f32(a_vals, {B, T, H, D});
+    auto b = make_f32(b_vals, {B, T, H, D});
+    auto a_ref = make_f32(a_vals, {B, T, H, D});
+    auto b_ref = make_f32(b_vals, {B, T, H, D});
+
+    auto y = nn::function::Stack({a, b}, -1);
+    auto y_ref = nn::function::Stack({a_ref, b_ref}, -1);
+    auto go_base = std::make_shared<Tensor>(
+        go_s.data(), std::vector<int64_t>{B, H, T, D, 2}, f32, dev);
+    auto go_strided = go_base->Transpose(1, 2);
+    ASSERT_FALSE(go_strided->IsContiguous());
+
+    y->Backward(go_strided);
+    y_ref->Backward(go_strided->Contiguous());
+    ExpectTensorsClose(a->grad(), a_ref->grad(), 1e-5f);
+    ExpectTensorsClose(b->grad(), b_ref->grad(), 1e-5f);
+    if (!infini_train::utils::StridedForceFallback()) {
+      EXPECT_EQ(fb.TotalFallbacks(), 0);
+    }
+  }
+
+  // 2. Non-contiguous ConcatBackward (FP32 & BF16) via Transpose(1, 2) view.
+  {
+    fb.ResetForTest();
+    auto a = make_f32(a_vals, {B, T, H, D});
+    auto b = make_f32(b_vals, {B, T, H, D});
+    auto a_ref = make_f32(a_vals, {B, T, H, D});
+    auto b_ref = make_f32(b_vals, {B, T, H, D});
+
+    auto y = nn::function::Concat({a, b}, -1);
+    auto y_ref = nn::function::Concat({a_ref, b_ref}, -1);
+    auto go_base = std::make_shared<Tensor>(
+        go_c.data(), std::vector<int64_t>{B, H, T, 2 * D}, f32, dev);
+    auto go_strided = go_base->Transpose(1, 2);
+    ASSERT_FALSE(go_strided->IsContiguous());
+
+    y->Backward(go_strided);
+    y_ref->Backward(go_strided->Contiguous());
+    ExpectTensorsClose(a->grad(), a_ref->grad(), 1e-5f);
+    ExpectTensorsClose(b->grad(), b_ref->grad(), 1e-5f);
+    if (!infini_train::utils::StridedForceFallback()) {
+      EXPECT_EQ(fb.TotalFallbacks(), 0);
+    }
+  }
+  {
+    fb.ResetForTest();
+    auto mk_bf16 = [&](const std::vector<float> &vals,
+                       const std::vector<int64_t> &dims) {
+      auto base = std::make_shared<Tensor>(vals.data(), dims, f32, dev);
+      auto t = std::make_shared<Tensor>(base->To(bf16));
+      t->set_requires_grad(true);
+      return t;
+    };
+    auto a = mk_bf16(a_vals, {B, T, H, D});
+    auto b = mk_bf16(b_vals, {B, T, H, D});
+    auto a_ref = mk_bf16(a_vals, {B, T, H, D});
+    auto b_ref = mk_bf16(b_vals, {B, T, H, D});
+
+    auto y = nn::function::Stack({a, b}, -1);
+    auto y_ref = nn::function::Stack({a_ref, b_ref}, -1);
+    auto go_f32 = std::make_shared<Tensor>(
+        go_s.data(), std::vector<int64_t>{B, H, T, D, 2}, f32, dev);
+    auto go_bf16 = std::make_shared<Tensor>(go_f32->To(bf16));
+    auto go_strided = go_bf16->Transpose(1, 2);
+
+    y->Backward(go_strided);
+    y_ref->Backward(go_strided->Contiguous());
+    autograd::NoGradGuard no_grad;
+    ExpectTensorsClose(std::make_shared<Tensor>(a->grad()->To(f32)),
+                       std::make_shared<Tensor>(a_ref->grad()->To(f32)),
+                       1e-2f);
+    ExpectTensorsClose(std::make_shared<Tensor>(b->grad()->To(f32)),
+                       std::make_shared<Tensor>(b_ref->grad()->To(f32)),
+                       1e-2f);
+    if (!infini_train::utils::StridedForceFallback()) {
+      EXPECT_EQ(fb.TotalFallbacks(), 0);
+    }
+  }
+
+  // 3. Rank-4 SliceBackward inline metadata (strided grad + step=2 + empty).
+  {
+    fb.ResetForTest();
+    auto x = make_f32(a_vals, {B, T, H, D});
+    auto x_ref = make_f32(a_vals, {B, T, H, D});
+    auto s = x->Slice(-1, 0, D, 2);
+    auto s_ref = x_ref->Slice(-1, 0, D, 2);
+    std::vector<float> gs(B * H * T * (D / 2));
+    std::iota(gs.begin(), gs.end(), 1.0f);
+    auto go_base = std::make_shared<Tensor>(
+        gs.data(), std::vector<int64_t>{B, H, T, D / 2}, f32, dev);
+    auto go_strided = go_base->Transpose(1, 2);
+    s->Backward(go_strided);
+    s_ref->Backward(go_strided->Contiguous());
+    ExpectTensorsClose(x->grad(), x_ref->grad(), 1e-5f);
+    if (!infini_train::utils::StridedForceFallback()) {
+      EXPECT_EQ(fb.TotalFallbacks(), 0);
+    }
+  }
+  {
+    auto x = make_f32(a_vals, {B, T, H, D});
+    auto s_empty = x->Slice(-1, 2, 2, 1);
+    EXPECT_EQ(s_empty->NumElements(), 0u);
+    auto go_empty = std::make_shared<Tensor>(
+        std::vector<int64_t>{B, T, H, 0}, f32, dev);
+    s_empty->Backward(go_empty);
+    test::ExpectTensorFloatEqual(x->grad(), 0.0f);
+  }
+}
+
 INFINI_TRAIN_REGISTER_TEST(ViewStrideTransposeTest);
