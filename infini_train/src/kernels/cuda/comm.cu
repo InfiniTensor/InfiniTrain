@@ -1,12 +1,14 @@
+#include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <unordered_map>
 #include <vector>
 
 #include "glog/logging.h"
 
+#include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
-#include "infini_train/include/nn/functional.h"
 #include "infini_train/include/tensor.h"
 
 namespace infini_train::kernels::cuda::comm {
@@ -72,21 +74,30 @@ std::vector<std::shared_ptr<Tensor>> Scatter(
 std::shared_ptr<Tensor> Gather(
     const std::vector<std::shared_ptr<Tensor>> &tensors, Device destination,
     int64_t dim) {
-  std::vector<std::shared_ptr<Tensor>> outputs;
-  for (const auto &tensor : tensors) {
-    outputs.push_back(std::make_shared<Tensor>(tensor->To(destination)));
+  CHECK(!tensors.empty());
+  const auto &shape = tensors.front()->Dims();
+  CHECK(!shape.empty());
+  if (dim < 0) dim += static_cast<int64_t>(shape.size()) + 1;
+  CHECK_GE(dim, 0);
+  CHECK_LE(dim, shape.size());
+
+  // Keep the stacked layout, but copy directly into each destination view.
+  // A same-device source can itself be strided (for example after Scatter).
+  auto dims = shape;
+  dims.insert(dims.begin() + dim, tensors.size());
+  Tensor stacked(dims, tensors.front()->Dtype(), destination);
+  auto strides = stacked.Strides();
+  const size_t step = strides[dim] * kDataTypeToSize.at(stacked.Dtype());
+  strides.erase(strides.begin() + dim);
+  for (size_t i = 0; i < tensors.size(); ++i) {
+    Tensor part(stacked, i * step, shape, strides);
+    part.CopyFrom(*tensors[i]);
   }
-  auto kernel = Dispatcher::Instance().GetKernel(
-      {tensors[0]->GetDevice().type(), "StackForward"});
-  auto gathered_tensor = kernel.Call<std::shared_ptr<Tensor>>(outputs, dim);
-  auto old_dims = gathered_tensor->Dims();
-  std::vector<int64_t> new_dims{old_dims[0] * old_dims[1]};
-  for (int i = 2; i < old_dims.size(); ++i) {
-    new_dims.push_back(old_dims[i]);
-  }
-  auto view_kernel =
-      Dispatcher::Instance().GetKernel({destination.type(), "NoOpForward"});
-  return view_kernel.Call<std::shared_ptr<Tensor>>(gathered_tensor, new_dims);
+
+  // Collapse the leading pair without another kernel or autograd node.
+  dims[1] *= dims[0];
+  dims.erase(dims.begin());
+  return std::make_shared<Tensor>(stacked, 0, dims);
 }
 }  // namespace infini_train::kernels::cuda::comm
 

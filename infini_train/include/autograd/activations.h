@@ -29,7 +29,8 @@ class SwiGLU : public Function {
  public:
   static constexpr char kType[] = "SwiGLUFunction";
 
-  SwiGLU() : Function(kType) {}
+  explicit SwiGLU(bool use_projection_grad = false)
+      : Function(kType), use_projection_grad_(use_projection_grad) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
@@ -38,5 +39,8 @@ class SwiGLU : public Function {
       const std::vector<std::shared_ptr<Tensor>> &output_tensors) override;
   std::vector<std::shared_ptr<Tensor>> Backward(
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
+
+ private:
+  bool use_projection_grad_;
 };
 }  // namespace infini_train::autograd

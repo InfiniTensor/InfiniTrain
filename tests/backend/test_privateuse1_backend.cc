@@ -1,6 +1,7 @@
 #include <stdint.h>
 
 #include <cstring>
+#include <initializer_list>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -152,24 +153,10 @@ std::shared_ptr<Tensor> FakeCast(std::shared_ptr<Tensor> input,
   return output;
 }
 
-std::shared_ptr<Tensor> FakeNoOpForward(const std::shared_ptr<Tensor> &input,
-                                        const std::vector<int64_t> &dims) {
-  return std::make_shared<Tensor>(*input, 0, dims);
-}
-
-std::shared_ptr<Tensor> FakeNoOpBackward(
-    const std::vector<int64_t> &dims,
-    const std::shared_ptr<Tensor> &grad_output) {
-  return std::make_shared<Tensor>(*grad_output, 0, dims);
-}
-
 INFINI_TRAIN_REGISTER_DEVICE_GUARD_IMPL(Device::DeviceType::kPrivateUse1,
                                         FakePrivateUse1GuardImpl)
 REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, Cast, FakeCast)
 REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, Fill, FakeFill)
-REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, NoOpForward, FakeNoOpForward)
-REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, NoOpBackward,
-                FakeNoOpBackward)
 
 void InitializeFakeBackend() {
   static std::once_flag once;
@@ -221,6 +208,23 @@ TEST(PrivateUse1BackendTest, RegistersRuntimeMetadataAndBasicKernels) {
   auto view = tensor->View({3, 2});
   EXPECT_EQ(view->Dims(), (std::vector<int64_t>{3, 2}));
   EXPECT_EQ(view->DataPtr(), tensor->DataPtr());
+
+  // The fake runtime uses host memory, so inspect the physical copy order.
+  static_cast<float *>(tensor->DataPtr())[1] = 7.0F;
+  tensor->MarkModified();
+  auto transposed = tensor->Transpose(0, 1);
+  EXPECT_TRUE(transposed->SharesStorageWith(*tensor));
+  auto flat = transposed->Reshape({6});
+  EXPECT_FALSE(flat->SharesStorageWith(*tensor));
+  EXPECT_EQ(flat->GetDevice(), device);
+  EXPECT_TRUE(flat->IsContiguous());
+  auto dense = transposed->Contiguous();
+  EXPECT_TRUE(dense->IsContiguous());
+  for (const auto &copy : {flat, dense}) {
+    const auto *values = static_cast<const float *>(copy->DataPtr());
+    EXPECT_FLOAT_EQ(values[1], 3.0F);
+    EXPECT_FLOAT_EQ(values[2], 7.0F);
+  }
 }
 
 }  // namespace

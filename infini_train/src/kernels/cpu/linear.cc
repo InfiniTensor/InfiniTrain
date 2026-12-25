@@ -10,12 +10,18 @@
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
 
+#include "infini_train/src/kernels/cpu/floating.h"
+
 namespace infini_train::kernels::cpu {
 
 std::shared_ptr<Tensor> LinearForward(const std::shared_ptr<Tensor> &input,
                                       const std::shared_ptr<Tensor> &weight,
                                       bool transpose,
                                       const std::shared_ptr<Tensor> &bias) {
+  if (IsLowPrecision(input) || IsLowPrecision(weight))
+    return Convert(LinearForward(Convert(input), Convert(weight), transpose,
+                                 Convert(bias)),
+                   input->Dtype());
   /*
   transpose:  output = input * weight^T + bias
   output[*, out_features] = input[*, in_features] * weight[out_features,
@@ -64,6 +70,9 @@ std::shared_ptr<Tensor> LinearBackwardInput(
     const std::shared_ptr<Tensor> &grad_output, bool transpose,
     int64_t in_features, int64_t out_features,
     const std::vector<int64_t> &input_dims) {
+  if (IsLowPrecision(weight) || IsLowPrecision(grad_output))
+    return LinearBackwardInput(Convert(weight), Convert(grad_output), transpose,
+                               in_features, out_features, input_dims);
   /*
   transpose: grad_input = grad_output * weight
   grad_input[*, in_features] = grad_output[*, out_features] *
@@ -89,6 +98,9 @@ std::shared_ptr<Tensor> LinearBackwardWeight(
     const std::shared_ptr<Tensor> &input,
     const std::shared_ptr<Tensor> &grad_output, bool transpose,
     int64_t in_features, int64_t out_features) {
+  if (IsLowPrecision(input) || IsLowPrecision(grad_output))
+    return LinearBackwardWeight(Convert(input), Convert(grad_output), transpose,
+                                in_features, out_features);
   /*
   transpose:
   grad_weight[out_features, in_features] = grad_output[*, out_features]^T *
@@ -114,6 +126,8 @@ std::shared_ptr<Tensor> LinearBackwardWeight(
 
 std::shared_ptr<Tensor> LinearBackwardBias(
     const std::shared_ptr<Tensor> &grad_output, int64_t out_features) {
+  if (IsLowPrecision(grad_output))
+    return LinearBackwardBias(Convert(grad_output), out_features);
   /*
   grad_bias[out_features] = grad_output[*, out_features].sum(axis=0)
   */

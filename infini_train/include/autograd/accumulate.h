@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <vector>
 
@@ -13,6 +14,11 @@ namespace infini_train::autograd {
 class AccumulateGrad final : public Function {
  public:
   AccumulateGrad(std::shared_ptr<Tensor> tensor, float learning_rate = 1.0f);
+
+  // A single producer may finish gradient accumulation in its own kernel.
+  // On success it must add into this buffer and return no edge for the leaf.
+  std::shared_ptr<Tensor> TryAcquireGradBuffer(
+      const Tensor &source, const std::vector<int64_t> &shape);
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &) override;

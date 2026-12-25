@@ -2,11 +2,22 @@
 
 #include <ostream>
 
+#include "infini_train/include/datatype.h"
+#ifdef USE_CUDA
+#include <cstdlib>
+
+#include <nvtx3/nvToolsExt.h>
+#endif
+#include <unordered_map>
+#include <utility>
+
 #include "glog/logging.h"
+#include "glog/vlog_is_on.h"
 
 #include "infini_train/include/autocast.h"
 #include "infini_train/include/autograd/accumulate.h"
 #include "infini_train/include/autograd/grad_mode.h"
+#include "infini_train/include/autograd/transform.h"
 #include "infini_train/include/common/hook.h"  // IWYU pragma: keep
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/device.h"
@@ -14,10 +25,151 @@
 #include "infini_train/include/tensor.h"
 #include "infini_train/include/utils/precision_check_config.h"
 #include "infini_train/include/utils/precision_checker.h"
+#include "infini_train/include/utils/string_utils.h"
 
 namespace infini_train::autograd {
+namespace {
+struct WeightEntry {
+  std::shared_ptr<std::atomic<uint64_t>> counter;
+  std::shared_ptr<Tensor> converted;
+  uint64_t version;
+  uint64_t converted_version;
+};
+thread_local std::optional<std::unordered_map<const Tensor *, WeightEntry>>
+    weight_cache;
+
+bool UseCachedWeight(std::shared_ptr<Tensor> &t) {
+  if (!t || !tls_autocast_context.enabled ||
+      tls_autocast_context.autocast_dtype != DataType::kBFLOAT16 ||
+      !t->GetDevice().IsCUDA() || t->Dtype() != DataType::kFLOAT32 ||
+      !t->requires_grad() || !t->is_leaf() || t->Dims().size() != 2 ||
+      !t->IsContiguous() || !t->OwnsStorage() || t->StorageOffset() != 0)
+    return false;
+  auto &entry = (*weight_cache)[t.get()];
+  const auto version = t->MutationCounter()->load(std::memory_order_relaxed);
+  if (!entry.converted || entry.counter != t->MutationCounter() ||
+      entry.version != version ||
+      entry.converted->MutationCounter()->load(std::memory_order_relaxed) !=
+          entry.converted_version ||
+      entry.converted->Dims() != t->Dims() ||
+      entry.converted->GetDevice() != t->GetDevice()) {
+    auto cast = std::make_shared<Tensor>(t->ToData(DataType::kBFLOAT16));
+    entry = {t->MutationCounter(), cast, version,
+             cast->MutationCounter()->load(std::memory_order_relaxed)};
+  }
+  t = entry.converted;
+  return true;
+}
+}  // namespace
+
+LinearWeightCacheGuard::LinearWeightCacheGuard(bool enable) : enabled_(enable) {
+  if (enabled_) {
+    CHECK(!weight_cache.has_value());
+    weight_cache.emplace();
+  }
+}
+
+std::shared_ptr<Tensor> LinearWeightCacheGuard::PrepareAdamCast(
+    const Tensor &weight) {
+  if (!weight_cache) return nullptr;
+  auto it = weight_cache->find(&weight);
+  if (it == weight_cache->end()) return nullptr;
+  auto &entry = it->second;
+  auto &cast = entry.converted;
+  // A saved tensor, view or observer of the previous forward must not see
+  // a later update. Leave its version intact and recast on the next use.
+  if (entry.counter != weight.MutationCounter() || cast.use_count() != 1 ||
+      !cast->OwnsStorage() || cast->MutationCounter().use_count() != 1 ||
+      cast->Dims() != weight.Dims() ||
+      cast->GetDevice() != weight.GetDevice() ||
+      weight.Dtype() != DataType::kFLOAT32 || !weight.IsContiguous())
+    return nullptr;
+  cast->MarkModified();
+  entry.converted_version =
+      cast->MutationCounter()->load(std::memory_order_relaxed);
+  entry.version = entry.counter->load(std::memory_order_relaxed);
+  return cast;
+}
+
+LinearWeightCacheGuard::~LinearWeightCacheGuard() {
+  if (enabled_) weight_cache.reset();
+}
 
 namespace {
+thread_local std::string_view active_layout_region;
+}  // namespace
+LayoutRegion::LayoutRegion(std::string_view name)
+    : previous_(active_layout_region) {
+  Set(name);
+}
+LayoutRegion::~LayoutRegion() { Set(previous_); }
+void LayoutRegion::Set(std::string_view name) {
+  static const bool enabled = VLOG_IS_ON(2)
+#ifdef USE_CUDA
+                              ||
+                              std::getenv("INFINITRAIN_TRACE_LAYOUT") != nullptr
+#endif
+      ;
+  if (enabled) active_layout_region = name;
+}
+std::string_view LayoutRegion::Current() { return active_layout_region; }
+
+namespace {
+// Report logical payload separately from CopyFrom traffic. A reshape can
+// share storage in one direction and materialize in the other.
+void LogLayoutPayload(std::string_view type, std::string_view region,
+                      const std::vector<std::shared_ptr<Tensor>> &inputs,
+                      const std::vector<std::shared_ptr<Tensor>> &outputs,
+                      bool backward) {
+  if (type != View::kType && type != Reshape::kType &&
+      type != Contiguous::kType && type != Transpose::kType &&
+      type != Permute::kType && type != Slice::kType && type != Expand::kType &&
+      type != Split::kType && type != RepeatInterleave::kType &&
+      type != Stack::kType)
+    return;
+
+  // Split may have unused outputs with no incoming gradient.
+  size_t bytes = 0;
+  bool shared = false;
+  for (const auto &output : outputs) {
+    if (!output) continue;
+    bytes += output->SizeInBytes();
+    shared |= output->SharesStorageWith(*inputs.at(0));
+  }
+  VLOG(2) << "layout_payload stage=" << (region.empty() ? "unscoped" : region)
+          << " op=" << type
+          << " direction=" << (backward ? "backward" : "forward")
+          << " bytes=" << bytes
+          << " storage=" << (shared ? "shared" : "separate");
+}
+
+// Optional CPU launch ranges let Nsight attribute a layout copy to the
+// producing Function, including nested no-grad/autocast calls.
+class LayoutRange {
+ public:
+  LayoutRange(const std::string &name, bool backward) {
+#ifdef USE_CUDA
+    static const bool enabled =
+        std::getenv("INFINITRAIN_TRACE_LAYOUT") != nullptr;
+    if (enabled)
+      nvtxRangePushA((std::string(LayoutRegion::Current()) + "|" + name +
+                      (backward ? "/backward" : "/forward"))
+                         .c_str());
+    active_ = enabled;
+#endif
+  }
+  ~LayoutRange() {
+#ifdef USE_CUDA
+    if (active_) nvtxRangePop();
+#endif
+  }
+
+ private:
+#ifdef USE_CUDA
+  bool active_ = false;
+#endif
+};
+
 thread_local std::vector<FunctionCtx::SavedTensorHooks> tls_saved_tensor_hooks;
 
 }  // namespace
@@ -45,6 +197,11 @@ std::vector<std::shared_ptr<Tensor>> FunctionCtx::GetSavedTensors() const {
   std::vector<std::shared_ptr<Tensor>> saved_tensors;
   saved_tensors.reserve(saved_tensor_entries_.size());
   for (const auto &entry : saved_tensor_entries_) {
+    if (entry.mutation_counter) {
+      CHECK_EQ(entry.mutation_counter->load(std::memory_order_relaxed),
+               entry.saved_version)
+          << "Tensor saved for backward was modified in place";
+    }
     if (entry.tensor) {
       saved_tensors.push_back(entry.tensor);
     } else if (entry.unpack) {
@@ -58,6 +215,18 @@ std::vector<std::shared_ptr<Tensor>> FunctionCtx::GetSavedTensors() const {
 
 const std::vector<bool> &FunctionCtx::needs_input_grad() const {
   return needs_input_grad_;
+}
+
+bool FunctionCtx::OwnsSavedTensor(size_t index) const {
+  const auto &entry = saved_tensor_entries_.at(index);
+  // Exclude saved-tensor hooks, views, external owners and any other
+  // outstanding saved versions (including aliases held by checkpointing).
+  return entry.tensor && entry.tensor.use_count() == 1 &&
+         entry.tensor->OwnsStorage() && entry.mutation_counter.use_count() == 2;
+}
+
+void FunctionCtx::ReleaseSavedTensor(size_t index) {
+  saved_tensor_entries_.at(index).tensor.reset();
 }
 
 void FunctionCtx::SaveForBackward(
@@ -101,6 +270,9 @@ void FunctionCtx::SaveVariables(
       continue;
     }
 
+    entry.mutation_counter = tensor->MutationCounter();
+    entry.saved_version =
+        entry.mutation_counter->load(std::memory_order_relaxed);
     bool is_output = false;
     for (const auto &output : outputs) {
       if (tensor.get() == output.get()) {
@@ -148,8 +320,29 @@ Function::Function(const std::string &type) : ctx_(), type_(type) {}
 
 Function::~Function() = default;
 
+bool Function::SupportsStridedInput(const Tensor &) const { return false; }
+
+bool Function::SupportsStridedArgument(size_t, const Tensor &input) const {
+  return SupportsStridedInput(input);
+}
+
+bool Function::AllowsUnusedOutputs() const { return false; }
+
+bool Function::SupportsStridedGradOutput(const Tensor &) const { return false; }
+
 void Function::SetupContext(const std::vector<std::shared_ptr<Tensor>> &,
                             const std::vector<std::shared_ptr<Tensor>> &) {}
+
+std::shared_ptr<Function> Function::InputFunction(size_t index) const {
+  return index < next_functions_.size() ? next_functions_[index].first
+                                        : nullptr;
+}
+
+bool Function::HasBackwardHooks() const {
+  return !backward_pre_hooks_.empty() || !backward_post_hooks_.empty();
+}
+
+bool Function::HasSingleConsumer() const { return dependencies_number_ == 1; }
 
 const std::string &Function::type() const { return type_; }
 
@@ -159,6 +352,8 @@ std::vector<std::shared_ptr<Tensor>> Function::Apply(
   auto device = input_tensors[0]->GetDevice();
   core::DeviceGuard guard(device);
 
+  layout_region_ = LayoutRegion::Current();
+  LayoutRange layout_range(type_, false);
   // Register precision check hooks if enabled (before forward)
   if (!precision_check_registered_) {
     auto precision_level =
@@ -202,8 +397,34 @@ std::vector<std::shared_ptr<Tensor>> Function::Apply(
   // FunctionCtx if needed.
   ctx_.set_forward_autocast_context(GetCurrentAutocastContext());
   auto compute_inputs = input_tensors;
-  for (auto &t : compute_inputs) {
+  for (size_t index = 0; index < compute_inputs.size(); ++index) {
+    auto &t = compute_inputs[index];
+    if (weight_cache && index == 1 && type_ == "LinearFunction" &&
+        tls_saved_tensor_hooks.empty() && UseCachedWeight(t))
+      continue;
     tls_autocast_context.Autocast(type_, t);
+    if (!t || t->IsContiguous()) continue;
+    if (SupportsStridedArgument(index, *t)) {
+      VLOG(2) << type_ << " direction=forward path=strided argument=" << index
+              << " device=" << t->GetDevice().ToString()
+              << " dtype=" << kDataTypeToDesc.at(t->Dtype())
+              << " shape=" << utils::DimsToString(t->Dims())
+              << " strides=" << utils::DimsToString(t->Strides())
+              << " offset=" << t->StorageOffset() << " pack_bytes=0";
+    } else {
+      VLOG(1) << type_ << ": materializing unsupported input layout"
+              << " argument=" << index << " offset=" << t->StorageOffset()
+              << " dtype=" << kDataTypeToDesc.at(t->Dtype())
+              << " device=" << t->GetDevice().ToString()
+              << " shape=" << utils::DimsToString(t->Dims())
+              << " strides=" << utils::DimsToString(t->Strides())
+              << " bytes=" << t->SizeInBytes();
+      auto dense =
+          std::make_shared<Tensor>(t->Dims(), t->Dtype(), t->GetDevice());
+      dense->CopyFrom(*t);
+      dense->set_requires_grad(t->requires_grad());
+      t = std::move(dense);
+    }
   }
 
   std::vector<std::shared_ptr<Tensor>> output_tensors;
@@ -215,6 +436,10 @@ std::vector<std::shared_ptr<Tensor>> Function::Apply(
     autograd::PropagateRequiresGradGuard no_propagate(false);
     // no_grad in autograd.Function.Forward()
     output_tensors = Forward(compute_inputs);
+    if (VLOG_IS_ON(2)) {
+      LogLayoutPayload(type_, layout_region_, compute_inputs, output_tensors,
+                       false);
+    }
     SetupContext(compute_inputs, output_tensors);
   }
 
@@ -302,10 +527,90 @@ std::vector<std::shared_ptr<Tensor>> Function::Apply(
   return output_tensors;
 }
 
+namespace {
+using BackwardEdges = std::unordered_map<const Function *, int>;
+thread_local const BackwardEdges *active_backward_edges = nullptr;
+
+class ScopedBackwardEdges {
+ public:
+  explicit ScopedBackwardEdges(const BackwardEdges *edges)
+      : previous_(std::exchange(active_backward_edges, edges)) {}
+  ~ScopedBackwardEdges() { active_backward_edges = previous_; }
+
+ private:
+  const BackwardEdges *previous_;
+};
+}  // namespace
+
+bool Function::IsExecutingBackward() const {
+  return active_backward_edges && active_backward_edges->contains(this);
+}
+
+// Only the last incoming edge may absorb a private accumulated gradient.
+// Return it as the producer's normal result. BackwardPartial will put it
+// back in the same slot and account for this edge exactly once.
+std::shared_ptr<Tensor> Function::TakePendingAddGradient(const Tensor &like) {
+  if (!IsExecutingBackward() || HasBackwardHooks() || next_functions_.empty())
+    return nullptr;
+  auto &[node, idx] = next_functions_[0];
+  if (!node || idx != 0 || node->type() != "AddFunction" ||
+      node->HasBackwardHooks() || !node->IsExecutingBackward() ||
+      node->grad_outputs_.size() != 1 || node->grad_outputs_reached_ != 1 ||
+      active_backward_edges->at(node.get()) != node->dependencies_reached_ + 1)
+    return nullptr;
+  auto &g = node->grad_outputs_[0];
+  if (!g || g.use_count() != 1 || !g->OwnsStorage() ||
+      g->MutationCounter().use_count() != 1 || !g->IsContiguous() ||
+      g->requires_grad() || g->GetDevice() != like.GetDevice() ||
+      g->Dtype() != like.Dtype() || g->Dims() != like.Dims())
+    return nullptr;
+  --node->grad_outputs_reached_;
+  g->MarkModified();
+  return std::move(g);
+}
+
+void Function::BackwardFromRoot(const std::shared_ptr<Tensor> &gradient,
+                                int output) {
+  // Count edges reachable from this loss. An unused split branch may still
+  // have forward consumers that never receive a gradient.
+  BackwardEdges edges{{this, 1}};
+  std::vector<const Function *> nodes{this};
+  for (size_t i = 0; i < nodes.size(); ++i) {
+    for (const auto &[parent, parent_output] : nodes[i]->next_functions_) {
+      if (!parent) continue;
+      auto [entry, inserted] = edges.try_emplace(parent.get(), 0);
+      ++entry->second;
+      if (inserted) nodes.push_back(parent.get());
+    }
+  }
+  ScopedBackwardEdges scope(&edges);
+  BackwardPartial(gradient, output);
+}
+
 void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
                                int grad_output_idx) {
   auto device = grad_output->GetDevice();
   core::DeviceGuard guard(device);
+
+  LayoutRegion restore_region(layout_region_);
+  LayoutRange layout_range(type_, true);
+  if (!grad_output->IsContiguous() && SupportsStridedGradOutput(*grad_output)) {
+    VLOG(2) << type_
+            << " direction=backward path=strided output=" << grad_output_idx
+            << " device=" << device.ToString()
+            << " dtype=" << kDataTypeToDesc.at(grad_output->Dtype())
+            << " shape=" << utils::DimsToString(grad_output->Dims())
+            << " strides=" << utils::DimsToString(grad_output->Strides())
+            << " offset=" << grad_output->StorageOffset() << " pack_bytes=0";
+  } else if (!grad_output->IsContiguous()) {
+    NoGradGuard no_grad;
+    VLOG(1) << type_ << ": materializing backward input " << grad_output_idx
+            << " shape=" << utils::DimsToString(grad_output->Dims())
+            << " strides=" << utils::DimsToString(grad_output->Strides())
+            << " offset=" << grad_output->StorageOffset()
+            << " bytes=" << grad_output->SizeInBytes();
+    grad_output = grad_output->Contiguous();
+  }
 
   // NOTE(dcj): The accumulate autograd function has no grad_outputs.
   // Temporarily resize the vector to hold one nullptr as a buffer.
@@ -316,14 +621,38 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
     grad_outputs_[grad_output_idx] = std::move(grad_output);
     ++grad_outputs_reached_;
   } else {
+    NoGradGuard no_grad;
+    if (!grad_output->IsContiguous()) grad_output = grad_output->Contiguous();
+    auto &buffer = grad_outputs_.at(grad_output_idx);
+    if (buffer->Dtype() != grad_output->Dtype()) {
+      const auto dtype =
+          PromoteDataTypes(buffer->Dtype(), grad_output->Dtype());
+      if (buffer->Dtype() != dtype)
+        buffer = std::make_shared<Tensor>(buffer->ToData(dtype));
+      if (grad_output->Dtype() != dtype)
+        grad_output = std::make_shared<Tensor>(grad_output->ToData(dtype));
+    }
+    if (!buffer->IsContiguous() || !buffer->OwnsStorage() ||
+        buffer.use_count() != 1) {
+      auto writable =
+          std::make_shared<Tensor>(buffer->Dims(), buffer->Dtype(), device);
+      writable->CopyFrom(buffer);
+      buffer = std::move(writable);
+    }
+    buffer->MarkModified();
     auto kernel =
         Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
     kernel.Call<void>(grad_output, 1.0f, grad_outputs_.at(grad_output_idx));
+    // The queued add is the last read on the current stream. Do not
+    // pin its source for the entire recursive descent through the graph.
+    grad_output.reset();
   }
   ++dependencies_reached_;
-  if (grad_outputs_reached_ == grad_outputs_.size() &&
-      (dependencies_reached_ == dependencies_number_ ||
-       dependencies_number_ == 0)) {
+  const int expected = active_backward_edges ? active_backward_edges->at(this)
+                                             : dependencies_number_;
+  const bool all_outputs_ready = grad_outputs_reached_ == grad_outputs_.size();
+  if ((all_outputs_ready || AllowsUnusedOutputs()) &&
+      (dependencies_reached_ == expected || expected == 0)) {
     // Call backward pre-hooks
     for (const auto &hook : backward_pre_hooks_) {
       if (hook) {
@@ -336,6 +665,10 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
       autograd::NoGradGuard no_grad;
       // no_grad in autograd.Function.Backward()
       grad_inputs = Backward(grad_outputs_);
+      if (VLOG_IS_ON(2)) {
+        LogLayoutPayload(type_, layout_region_, grad_inputs, grad_outputs_,
+                         true);
+      }
     }
 
     // Call backward post-hooks

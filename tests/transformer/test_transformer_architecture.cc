@@ -1,9 +1,12 @@
 #include <stdint.h>
 
+#include <cmath>
+#include <cstring>
 #include <map>
 #include <memory>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -11,8 +14,10 @@
 
 #include "gtest/gtest.h"
 
+#include "infini_train/include/autocast.h"
 #include "infini_train/include/autograd/topk.h"
 #include "infini_train/include/datatype.h"
+#include "infini_train/include/device.h"
 #include "infini_train/include/nn/modules/module.h"
 #include "infini_train/include/nn/modules/normalization.h"
 #include "infini_train/include/nn/modules/sparse.h"
@@ -59,6 +64,40 @@ TEST(TransformerConfigTest, MLPUsesConfiguredFFNHiddenSize) {
             (std::vector<int64_t>{config.n_embd, 96}));
 }
 
+TEST_P(TransformerModuleTest, InterleavedRotaryMatchesCompositeOnStridedInput) {
+  if (!GetDevice().IsCUDA()) GTEST_SKIP();
+  std::vector<float> values(2 * 3 * 4 * 10);
+  for (size_t i = 0; i < values.size(); ++i) values[i] = std::sin(float(i));
+  auto data =
+      std::make_shared<Tensor>(values.data(), std::vector<int64_t>{2, 3, 4, 10},
+                               DataType::kFLOAT32, GetDevice());
+  auto freq = PrecomputeFreqsCis(8, 3, 1000, false, GetDevice());
+  // A differentiable frequency table selects the composite implementation.
+  auto reference_freq = freq->Detach()->RequiresGrad();
+  auto x = std::make_shared<Tensor>(data->ToData(DataType::kBFLOAT16))
+               ->Narrow(-1, 1, 8)
+               ->Detach()
+               ->RequiresGrad();
+  auto ref_x = x->Detach()->RequiresGrad();
+  auto output = std::get<0>(ApplyRotaryEmbedding(x, x, freq, true));
+  auto reference =
+      std::get<0>(ApplyRotaryEmbedding(ref_x, ref_x, reference_freq, true));
+  auto compare = [](const std::shared_ptr<Tensor> &a,
+                    const std::shared_ptr<Tensor> &b) {
+    auto left = a->Contiguous()->To(Device());
+    auto right = b->Contiguous()->To(Device());
+    ASSERT_EQ(left.Dims(), right.Dims());
+    ASSERT_EQ(left.Dtype(), right.Dtype());
+    EXPECT_EQ(std::memcmp(left.DataPtr(), right.DataPtr(), left.SizeInBytes()),
+              0);
+  };
+  compare(output, reference);
+  auto dy = data->Narrow(-1, 0, 8);
+  output->Backward(dy);
+  reference->Backward(dy);
+  compare(x->grad(), ref_x->grad());
+}
+
 TEST_P(TransformerModuleTest, Embedding) {
   SKIP_CPU();
   auto embedding = std::make_shared<nn::Embedding>(1000, 128, GetDevice());
@@ -97,6 +136,38 @@ TEST_P(TransformerModuleTest, RMSNorm) {
                                         DataType::kFLOAT32, GetDevice());
   auto output = (*rmsnorm)({input});
   EXPECT_EQ(output[0]->Dims(), input->Dims());
+}
+
+TEST_P(TransformerModuleTest, DenseRMSMatchesCompositeUnderAutocast) {
+  if (!GetDevice().IsCUDA()) GTEST_SKIP();
+  constexpr int width = 513;
+  std::vector<float> values(3 * width);
+  for (size_t i = 0; i < values.size(); ++i)
+    values[i] = std::sin(static_cast<float>(i));
+  auto x =
+      std::make_shared<Tensor>(values.data(), std::vector<int64_t>{3, width},
+                               DataType::kFLOAT32, GetDevice())
+          ->RequiresGrad();
+  auto ref_input = x->Detach()->RequiresGrad();
+  auto rms = std::make_shared<nn::RMSNorm>(width, 1e-5f, GetDevice());
+  auto reference = (*rms)({ref_input})[0];
+  std::shared_ptr<Tensor> fused;
+  {
+    AutocastGuard guard(GetDevice().type(), DataType::kBFLOAT16);
+    fused = (*rms)({x})[0];
+  }
+  auto before = reference->To(Device());
+  auto after = fused->To(Device());
+  EXPECT_EQ(
+      std::memcmp(before.DataPtr(), after.DataPtr(), before.SizeInBytes()), 0);
+  auto dy = x->Detach()->Cos();
+  reference->Backward(dy);
+  fused->Backward(dy);
+  auto expected = ref_input->grad()->To(Device());
+  auto actual = x->grad()->To(Device());
+  for (size_t i = 0; i < values.size(); ++i)
+    EXPECT_NEAR(static_cast<const float *>(expected.DataPtr())[i],
+                static_cast<const float *>(actual.DataPtr())[i], 1e-5f);
 }
 
 TEST_P(TransformerModuleTest, GPT2MLP) {

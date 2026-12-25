@@ -1,15 +1,24 @@
 #include "infini_train/include/autograd/elementwise.h"
 
+#include <stddef.h>
+
 #include <ostream>
 #include <utility>
 
 #include "glog/logging.h"
 
+#include "infini_train/include/autograd/linear.h"
+#include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
 
 namespace infini_train::autograd {
+
+bool StridedElementwise::SupportsStridedInput(const Tensor &input) const {
+  return (input.GetDevice().IsCUDA() && input.Dims().size() <= 8) ||
+         (input.GetDevice().IsCPU() && input.Dtype() == DataType::kFLOAT32);
+}
 std::vector<std::shared_ptr<Tensor>> Neg::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
@@ -469,6 +478,10 @@ std::vector<std::shared_ptr<Tensor>> And::Backward(
   return {};
 }
 
+bool Add::SupportsStridedGradOutput(const Tensor &input) const {
+  return a_dims_ == b_dims_ && SupportsStridedInput(input);
+}
+
 std::vector<std::shared_ptr<Tensor>> Add::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 2);
@@ -491,6 +504,23 @@ std::vector<std::shared_ptr<Tensor>> Add::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
   CHECK_EQ(grad_outputs.size(), 1);
   const auto &grad_output = grad_outputs[0];
+
+  if (a_dims_ == b_dims_) {
+    if (!grad_output->IsContiguous())
+      return {grad_output->Detach(), grad_output->Detach()};
+    // A residual add and its bias-free projection both consume dY read-only.
+    // The engine copies shared buffers before accumulating a second edge.
+    if (grad_output->GetDevice().IsCUDA() && !HasBackwardHooks()) {
+      for (size_t i = 0; i < 2; ++i) {
+        auto projection = std::dynamic_pointer_cast<Linear>(InputFunction(i));
+        auto residual = std::dynamic_pointer_cast<Add>(InputFunction(1 - i));
+        if (projection && projection->CanUseBf16GradOutput() && residual &&
+            !residual->HasBackwardHooks()) {
+          return {grad_output->Detach(), grad_output->Detach()};
+        }
+      }
+    }
+  }
 
   auto device = grad_output->GetDevice().type();
   auto [grad_a, grad_b] =
@@ -520,6 +550,10 @@ std::vector<std::shared_ptr<Tensor>> AddScalar::Backward(
       {device, "AddScalarBackward"}, grad_output)};
 }
 
+bool Sub::SupportsStridedGradOutput(const Tensor &input) const {
+  return a_dims_ == b_dims_ && SupportsStridedInput(input);
+}
+
 std::vector<std::shared_ptr<Tensor>> Sub::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 2);
@@ -543,12 +577,20 @@ std::vector<std::shared_ptr<Tensor>> Sub::Backward(
   CHECK_EQ(grad_outputs.size(), 1);
   const auto &grad_output = grad_outputs[0];
 
+  if (!grad_output->IsContiguous() && a_dims_ == b_dims_) {
+    return {grad_output->Detach(), grad_output->Neg()};
+  }
+
   auto device = grad_output->GetDevice().type();
   auto [grad_a, grad_b] =
       Dispatcher::Instance()
           .Call<std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>>(
               {device, "SubBackward"}, grad_output, a_dims_, b_dims_);
   return {grad_a, grad_b};
+}
+
+bool Mul::SupportsStridedGradOutput(const Tensor &input) const {
+  return SupportsStridedInput(input);
 }
 
 std::vector<std::shared_ptr<Tensor>> Mul::Forward(
@@ -580,6 +622,21 @@ std::vector<std::shared_ptr<Tensor>> Mul::Backward(
   const auto &grad_output = grad_outputs[0];
 
   auto device = grad_output->GetDevice().type();
+  if (grad_output->GetDevice().IsCUDA() &&
+      (!a->IsContiguous() || !b->IsContiguous() ||
+       !grad_output->IsContiguous()) &&
+      ctx_.needs_input_grad().size() == 2) {
+    using Result = std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>;
+    auto [grad_a, grad_b] =
+        Dispatcher::Instance()
+            .GetKernel({device, "MulBackwardStrided"})
+            .Call<Result, const std::shared_ptr<Tensor> &,
+                  const std::shared_ptr<Tensor> &,
+                  const std::shared_ptr<Tensor> &, bool, bool>(
+                grad_output, a, b, ctx_.needs_input_grad()[0],
+                ctx_.needs_input_grad()[1]);
+    return {grad_a, grad_b};
+  }
   auto [grad_a, grad_b] =
       Dispatcher::Instance()
           .Call<std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>>(

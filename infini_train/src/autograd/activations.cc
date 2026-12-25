@@ -4,6 +4,8 @@
 
 #include "glog/logging.h"
 
+#include "infini_train/include/autograd/linear.h"
+#include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
@@ -60,6 +62,8 @@ void SwiGLU::SetupContext(
 
 std::vector<std::shared_ptr<Tensor>> SwiGLU::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
+  const bool exclusive = use_projection_grad_ && IsExecutingBackward() &&
+                         !HasBackwardHooks() && ctx_.OwnsSavedTensor(0);
   auto saved_tensors = ctx_.GetSavedTensors();
   CHECK_EQ(saved_tensors.size(), 1);
   CHECK_EQ(grad_outputs.size(), 1);
@@ -67,6 +71,17 @@ std::vector<std::shared_ptr<Tensor>> SwiGLU::Backward(
   const auto &grad_output = grad_outputs[0];
 
   auto device = input->GetDevice().type();
+  if (use_projection_grad_ && input->GetDevice().IsCUDA() &&
+      input->Dtype() == DataType::kBFLOAT16 &&
+      grad_output->Dtype() == DataType::kFLOAT32 && !HasBackwardHooks()) {
+    const auto projection = std::dynamic_pointer_cast<Linear>(input->grad_fn());
+    if (projection && projection->CanUseBf16GradOutput()) {
+      return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+          {device, exclusive ? "SwiGLUBackwardExclusiveProjection"
+                             : "SwiGLUBackwardProjection"},
+          input, grad_output)};
+    }
+  }
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
       {device, "SwiGLUBackward"}, input, grad_output)};
 }

@@ -4,9 +4,13 @@
 
 #include "glog/logging.h"
 
+#include "infini_train/include/autograd/accumulate.h"
+#include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
+
+#include "infini_train/src/kernels/common/gemm.h"
 
 namespace infini_train::autograd {
 namespace linear {
@@ -46,6 +50,19 @@ std::shared_ptr<Tensor> BackwardBias(const std::shared_ptr<Tensor> &grad_output,
 }
 }  // namespace linear
 
+bool Linear::CanUseBf16GradOutput() const {
+  return !bias_ && HasSingleConsumer() && !HasBackwardHooks();
+}
+
+bool Linear::SupportsStridedArgument(size_t index, const Tensor &input) const {
+  if (index > 1 || !input.GetDevice().IsCUDA()) return false;
+  return kernels::GetLinearLayout(input).leading_dim > 0;
+}
+
+bool Linear::SupportsStridedGradOutput(const Tensor &grad) const {
+  return SupportsStridedArgument(0, grad);
+}
+
 std::vector<std::shared_ptr<Tensor>> Linear::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_GE(input_tensors.size(), 2);
@@ -78,6 +95,8 @@ void Linear::SetupContext(
 
 std::vector<std::shared_ptr<Tensor>> Linear::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
+  const bool release_weight =
+      IsExecutingBackward() && !HasBackwardHooks() && ctx_.OwnsSavedTensor(1);
   auto saved_tensors = ctx_.GetSavedTensors();
   CHECK_EQ(saved_tensors.size(), 2);
   const auto &input = saved_tensors[0];
@@ -97,14 +116,44 @@ std::vector<std::shared_ptr<Tensor>> Linear::Backward(
   std::shared_ptr<Tensor> grad_weight = nullptr;
   std::shared_ptr<Tensor> grad_bias = nullptr;
 
+  auto gemm_grad = grad_output;
+  if (need_grad_input && need_grad_weight &&
+      grad_output->GetDevice().IsCUDA() && input->Dtype() == weight->Dtype() &&
+      grad_output->Dtype() != weight->Dtype()) {
+    // dX and dW consume the same compute-dtype buffer. db still reduces the
+    // original gradient.
+    gemm_grad = std::make_shared<Tensor>(grad_output->ToData(weight->Dtype()));
+  }
   if (need_grad_input) {
     grad_input =
-        linear::BackwardInput(weight, grad_output, /*transpose=*/true,
+        linear::BackwardInput(weight, gemm_grad, /*transpose=*/true,
                               in_features_, out_features_, input_dims_);
   }
+  // After dX has been queued on this stream, dW no longer needs the
+  // private autocast copy. Leave shared parameters and saved hooks alone.
+  if (release_weight && weight->GetDevice().IsCUDA()) {
+    ctx_.ReleaseSavedTensor(1);
+    saved_tensors[1].reset();
+  }
   if (need_grad_weight) {
-    grad_weight = linear::BackwardWeight(input, grad_output, /*transpose=*/true,
-                                         in_features_, out_features_);
+    std::shared_ptr<Tensor> buffer;
+    if (!bias_ && !HasBackwardHooks() && input->GetDevice().IsCUDA() &&
+        input->Dtype() == DataType::kBFLOAT16 &&
+        gemm_grad->Dtype() == input->Dtype() && input->IsContiguous() &&
+        gemm_grad->IsContiguous()) {
+      auto leaf = std::dynamic_pointer_cast<AccumulateGrad>(InputFunction(1));
+      if (leaf)
+        buffer =
+            leaf->TryAcquireGradBuffer(*input, {out_features_, in_features_});
+    }
+    if (buffer) {
+      Dispatcher::Instance().Call<void>(
+          {input->GetDevice().type(), "LinearAccumulateWeight"}, input,
+          gemm_grad, buffer);
+    } else {
+      grad_weight = linear::BackwardWeight(input, gemm_grad, /*transpose=*/true,
+                                           in_features_, out_features_);
+    }
   }
   if (need_grad_bias) {
     grad_bias = linear::BackwardBias(grad_output, out_features_);

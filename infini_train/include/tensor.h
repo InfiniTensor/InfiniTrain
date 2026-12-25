@@ -2,6 +2,8 @@
 
 #include <stddef.h>
 
+#include <array>
+#include <atomic>
 #include <cstdint>
 #include <iostream>
 #include <memory>
@@ -38,6 +40,20 @@ struct PrintOptions {
 };
 }  // namespace
 
+// Scoped cache of two large allocation sizes in a fixed-shape,
+// single-stream loop. Only idle raw blocks are reused. A live tensor or
+// any of its aliases may outlast the scope.
+class BufferReuseGuard {
+ public:
+  BufferReuseGuard(bool enable, Device device, size_t large, size_t small);
+  ~BufferReuseGuard();
+  BufferReuseGuard(const BufferReuseGuard &) = delete;
+  BufferReuseGuard &operator=(const BufferReuseGuard &) = delete;
+
+ private:
+  bool active_;
+};
+
 class TensorBuffer {
  public:
   TensorBuffer(Device device, size_t size);
@@ -66,6 +82,10 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
 
   Tensor(const Tensor &tensor, size_t offset, const std::vector<int64_t> &dims);
 
+  // Offset is relative to tensor.DataPtr() in bytes; strides are in elements.
+  Tensor(const Tensor &tensor, size_t offset, const std::vector<int64_t> &dims,
+         const std::vector<int64_t> &strides);
+
   void SetData(const Tensor &tensor, size_t offset, bool preserve_data = false);
 
   Tensor(const float *data, const std::vector<int64_t> &dims, DataType dtype,
@@ -82,6 +102,14 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
 
   const std::vector<int64_t> &Dims() const;
   size_t NumElements() const;
+  const std::vector<int64_t> &Strides() const;
+  size_t StorageOffset() const;
+  const std::shared_ptr<std::atomic<uint64_t>> &MutationCounter() const;
+  void MarkModified();
+  bool OwnsStorage() const;
+  bool IsNonOverlapping() const;
+  bool IsNonOverlappingAndDense() const;
+  bool SharesStorageWith(const Tensor &other) const;
   DataType Dtype() const;
 
   void set_sequence_parallel(bool enabled);
@@ -100,6 +128,10 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   // TODO(dcj): return shared_ptr<Tensor> instead of Tensor later
   Tensor To(Device device);
   Tensor To(DataType dtype);
+  // Physical conversions for module migration and the autocast dispatcher.
+  // These retain parameter metadata without recording a differentiable edge.
+  Tensor ToData(DataType dtype, bool copy_grad = false);
+  Tensor ToData(Device device, bool copy_grad = false);
 
   void CopyFrom(const Tensor &src);
   void CopyFrom(const std::shared_ptr<Tensor> &src);
@@ -140,9 +172,21 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   std::shared_ptr<Tensor> Max(int64_t dim, bool keep_dim = false);
 
   std::vector<std::shared_ptr<Tensor>> Split(int split_size, int dim = 0);
+  std::vector<std::shared_ptr<Tensor>> Split(const std::vector<int64_t> &sizes,
+                                             int dim = 0);
+  std::vector<std::shared_ptr<Tensor>> Chunk(int chunks, int dim = 0);
   std::shared_ptr<Tensor> Gather(int dim, const std::shared_ptr<Tensor> &index);
 
+  std::shared_ptr<Tensor> Narrow(int64_t dim, int64_t start, int64_t length);
+
   std::shared_ptr<Tensor> Transpose(int dim0, int dim1);
+  std::shared_ptr<Tensor> Permute(const std::vector<int64_t> &order);
+  std::shared_ptr<Tensor> Expand(const std::vector<int64_t> &shape);
+  std::shared_ptr<Tensor> Reshape(const std::vector<int64_t> &shape);
+  std::vector<std::shared_ptr<Tensor>> SplitPackedQKV(
+      const std::array<int64_t, 3> &widths);
+  std::shared_ptr<Tensor> SliceView(int64_t dim, int64_t start, int64_t end,
+                                    int64_t step = 1);
   std::shared_ptr<Tensor> Slice(const std::vector<int64_t> &starts,
                                 const std::vector<int64_t> &ends,
                                 const std::vector<int64_t> &steps);
@@ -153,11 +197,8 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
 
   std::shared_ptr<Tensor> View(const std::vector<int64_t> &dims);
   std::shared_ptr<Tensor> Contiguous();
-  // FIXME: Currently returns true unconditionally. Requires stride tracking in
-  // the Tensor class before this can be implemented correctly. The guard in
-  // elementwise.cu ensures non-contiguous tensors fall back to the broadcast
-  // path until this is resolved.
   bool IsContiguous() const;
+  int64_t MatrixRowStride() const;
   std::shared_ptr<Tensor> Flatten(int64_t start = 0, int64_t end = -1);
   std::shared_ptr<Tensor> Squeeze(int64_t dim);
   std::shared_ptr<Tensor> Unsqueeze(int64_t dim);
@@ -167,7 +208,10 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
       float from = 0.0f, float to = 1.0f,
       std::optional<std::mt19937> generator = std::nullopt);
 
-  std::shared_ptr<Tensor> Matmul(const std::shared_ptr<Tensor> &other);
+  // transpose_other swaps the last two axes of the right operand.
+  std::shared_ptr<Tensor> Matmul(const std::shared_ptr<Tensor> &other,
+                                 bool transpose_other = false,
+                                 bool interleave_heads = false);
   std::shared_ptr<Tensor> Outer(const std::shared_ptr<Tensor> &other);
   std::shared_ptr<Tensor> MaskedFill(const std::shared_ptr<Tensor> &mask,
                                      float value);
@@ -244,8 +288,12 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
 
  private:
   std::shared_ptr<TensorBuffer> buffer_;
+  std::shared_ptr<std::atomic<uint64_t>> mutation_counter_ =
+      std::make_shared<std::atomic<uint64_t>>(0);
   size_t offset_ = 0;
   std::vector<int64_t> dims_;
+  std::vector<int64_t> strides_;
+  bool is_contiguous_ = true;
   size_t num_elements_ = 0;
   DataType dtype_;
 
@@ -299,14 +347,9 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   bool is_leaf_ = true;
   std::shared_ptr<autograd::Function> grad_fn_ = nullptr;
   int output_idx_ = 0;
-  // FIXME(dcj): This should be a weak_ptr. The autograd graph should hold
-  // a strong reference to the accumulator to manage its lifetime.
-  std::shared_ptr<autograd::AccumulateGrad> grad_accumulator_ = nullptr;
-  std::shared_ptr<autograd::PreAccumulateGradHook> pre_accumulate_grad_hook_ =
-      nullptr;
-  std::shared_ptr<autograd::PostAccumulateGradHook> post_accumulate_grad_hook_ =
-      nullptr;
-
+  struct LeafState;
+  LeafState &MutableLeafState();
+  std::shared_ptr<LeafState> leaf_;
   bool grad_overwrite_once_ = false;
 };
 

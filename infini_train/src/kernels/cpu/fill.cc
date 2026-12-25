@@ -1,6 +1,9 @@
+#include <stddef.h>
+
 #include <algorithm>
 #include <memory>
 
+#include "infini_train/include/common/common.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/dtype_dispatch.h"
@@ -16,7 +19,13 @@ void Fill(std::shared_ptr<Tensor> tensor, Scalar scalar) {
       [=]<typename T>() {
         auto data = reinterpret_cast<T *>(tensor->DataPtr());
         const T casted_value = scalar.to<T>();
-        std::fill(data, data + tensor->NumElements(), casted_value);
+        if (tensor->IsContiguous()) {
+          std::fill(data, data + tensor->NumElements(), casted_value);
+        } else {
+          for (size_t i = 0; i < tensor->NumElements(); ++i)
+            data[StridedOffset(i, tensor->Dims(), tensor->Strides())] =
+                casted_value;
+        }
       },
       "CPU Fill");
 }

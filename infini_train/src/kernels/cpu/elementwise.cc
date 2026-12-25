@@ -4,27 +4,49 @@
 #include <cmath>
 #include <functional>
 #include <memory>
-#include <numeric>
+#include <type_traits>  // IWYU pragma: keep (std::is_same_v)
 #include <utility>
 #include <vector>
 
 #include "glog/logging.h"
 
+#include "infini_train/include/common/broadcast.h"
 #include "infini_train/include/common/common.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
 
+#include "infini_train/src/kernels/cpu/floating.h"
+
 namespace infini_train::kernels::cpu {
 namespace {
 
+size_t LogicalOffset(const Tensor &tensor, size_t index) {
+  return tensor.IsContiguous()
+             ? index
+             : StridedOffset(index, tensor.Dims(), tensor.Strides());
+}
+
+std::vector<int64_t> BroadcastStrides(const Tensor &tensor, size_t rank) {
+  std::vector<int64_t> result(rank, 0);
+  const auto &dims = tensor.Dims();
+  for (size_t i = 0; i < dims.size(); ++i) {
+    if (dims[i] != 1) result[rank - dims.size() + i] = tensor.Strides()[i];
+  }
+  return result;
+}
+
 std::shared_ptr<Tensor> UnaryForward(const std::shared_ptr<Tensor> &input,
                                      std::function<float(float)> unary_fn) {
+  if (IsLowPrecision(input))
+    return Convert(UnaryForward(Convert(input), unary_fn), input->Dtype());
+  if (input->Dtype() != DataType::kFLOAT32)
+    return UnaryForward(Convert(input), unary_fn);
   auto output = std::make_shared<Tensor>(input->Dims(), DataType::kFLOAT32);
   for (int64_t idx = 0; idx < output->NumElements(); ++idx) {
-    static_cast<float *>(output->DataPtr())[idx] =
-        unary_fn(static_cast<float *>(input->DataPtr())[idx]);
+    static_cast<float *>(output->DataPtr())[idx] = unary_fn(
+        static_cast<float *>(input->DataPtr())[LogicalOffset(*input, idx)]);
   }
   return output;
 }
@@ -32,49 +54,50 @@ std::shared_ptr<Tensor> UnaryForward(const std::shared_ptr<Tensor> &input,
 std::shared_ptr<Tensor> UnaryBackward(
     const std::shared_ptr<Tensor> &grad_output,
     const std::shared_ptr<Tensor> &a, std::function<float(float)> unary_fn) {
+  if (IsLowPrecision(grad_output) || IsLowPrecision(a)) {
+    return Convert(UnaryBackward(Convert(grad_output), Convert(a), unary_fn),
+                   a ? a->Dtype() : grad_output->Dtype());
+  }
   auto grad_input =
       std::make_shared<Tensor>(grad_output->Dims(), DataType::kFLOAT32);
   for (int idx = 0; idx < grad_input->NumElements(); ++idx) {
-    const float x = a ? static_cast<float *>(a->DataPtr())[idx] : 0.0f;
-    const float grad = static_cast<float *>(grad_output->DataPtr())[idx];
+    const float x =
+        a ? static_cast<float *>(a->DataPtr())[LogicalOffset(*a, idx)] : 0.0f;
+    const float grad = static_cast<float *>(
+        grad_output->DataPtr())[LogicalOffset(*grad_output, idx)];
     static_cast<float *>(grad_input->DataPtr())[idx] = grad * unary_fn(x);
   }
   return grad_input;
 }
 
-std::shared_ptr<Tensor> BinaryForward(
-    const std::shared_ptr<Tensor> &a, const std::shared_ptr<Tensor> &b,
-    std::function<float(float, float)> binary_fn) {
-  // Currently a and b should have the same data type and only one-way
-  // broadcasting from b to a is assumed by default
-  CHECK(a->Dtype() == b->Dtype() && a->NumElements() >= b->NumElements() &&
-        a->NumElements() % b->NumElements() == 0);
-  auto out_dims = a->Dims();
-  auto output = std::make_shared<Tensor>(out_dims, DataType::kFLOAT32);
-  int64_t num_elements = output->NumElements();
-
-  auto out_strides = ComputeStrides(out_dims);
-  auto b_strides = ComputeStrides(b->Dims());
-
-  int ndim = out_dims.size();
-  std::vector<int64_t> b_padded_dims = b->Dims();
-  b_padded_dims.insert(b_padded_dims.begin(), ndim - b_padded_dims.size(), 1);
-  b_strides.insert(b_strides.begin(), ndim - b_strides.size(), 0);
-
-  float *out_ptr = static_cast<float *>(output->DataPtr());
-  const float *a_ptr = static_cast<float *>(a->DataPtr());
-  const float *b_ptr = static_cast<float *>(b->DataPtr());
-
-  for (int64_t idx = 0; idx < num_elements; ++idx) {
-    int64_t tmp = idx, b_offset = 0;
-    for (int i = 0; i < ndim; ++i) {
-      int64_t index = tmp / out_strides[i];
-      tmp %= out_strides[i];
-      b_offset += (b_padded_dims[i] == 1 ? 0 : index) * b_strides[i];
-    }
-    out_ptr[idx] = binary_fn(a_ptr[idx], b_ptr[b_offset]);
+template <typename T = float, typename BinaryOp>
+std::shared_ptr<Tensor> BinaryForward(const std::shared_ptr<Tensor> &a,
+                                      const std::shared_ptr<Tensor> &b,
+                                      BinaryOp binary_fn) {
+  if (IsLowPrecision(a) || IsLowPrecision(b)) {
+    auto result = BinaryForward<float>(Convert(a), Convert(b), binary_fn);
+    return Convert(result, PromoteDataTypes(a->Dtype(), b->Dtype()));
   }
-
+  CHECK(b->Dtype() == a->Dtype());
+  if constexpr (std::is_same_v<T, float>) {
+    if (a->Dtype() != DataType::kFLOAT32) {
+      auto left = std::make_shared<Tensor>(a->To(DataType::kFLOAT32));
+      auto right = std::make_shared<Tensor>(b->To(DataType::kFLOAT32));
+      return BinaryForward<T>(left, right, binary_fn);
+    }
+  }
+  auto shape = BroadcastShape(a->Dims(), b->Dims());
+  auto output = std::make_shared<Tensor>(shape, DataType::kFLOAT32);
+  const auto as = BroadcastStrides(*a, shape.size());
+  const auto bs = BroadcastStrides(*b, shape.size());
+  const auto *left = static_cast<const T *>(a->DataPtr());
+  const auto *right = static_cast<const T *>(b->DataPtr());
+  auto *out = static_cast<float *>(output->DataPtr());
+  const bool linear_a = a->IsContiguous() && a->Dims() == shape;
+  const bool linear_b = b->IsContiguous() && b->Dims() == shape;
+  for (size_t i = 0; i < output->NumElements(); ++i)
+    out[i] = binary_fn(left[linear_a ? i : StridedOffset(i, shape, as)],
+                       right[linear_b ? i : StridedOffset(i, shape, bs)]);
   return output;
 }
 
@@ -84,50 +107,35 @@ std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> BinaryBackward(
     const std::vector<int64_t> &a_dims, const std::vector<int64_t> &b_dims,
     std::function<float(float, float)> fn_a,
     std::function<float(float, float)> fn_b) {
-  // Currently a and b should have the same data type and only one-way
-  // broadcasting from b to a is assumed by default
-  CHECK(a_dims.size() >= b_dims.size());
-
-  const int64_t a_num_elements = std::accumulate(
-      a_dims.begin(), a_dims.end(), 1LL, std::multiplies<int64_t>());
-  const int64_t b_num_elements = std::accumulate(
-      b_dims.begin(), b_dims.end(), 1LL, std::multiplies<int64_t>());
-
-  CHECK(a_num_elements == grad_output->NumElements());
-  if (a) {
-    CHECK_EQ(a_num_elements, a->NumElements());
+  if (IsLowPrecision(a) || IsLowPrecision(b) || IsLowPrecision(grad_output)) {
+    auto [ga, gb] = BinaryBackward(Convert(grad_output), Convert(a), Convert(b),
+                                   a_dims, b_dims, fn_a, fn_b);
+    return {Convert(ga, a ? a->Dtype() : grad_output->Dtype()),
+            Convert(gb, b ? b->Dtype() : grad_output->Dtype())};
   }
-  if (b) {
-    CHECK_EQ(b_num_elements, b->NumElements());
-  }
-
+  const auto &shape = grad_output->Dims();
+  CHECK(shape == BroadcastShape(a_dims, b_dims));
   auto grad_a = std::make_shared<Tensor>(a_dims, DataType::kFLOAT32);
   auto grad_b = std::make_shared<Tensor>(b_dims, DataType::kFLOAT32);
-  grad_a->Fill(0.0);
-  grad_b->Fill(0.0);
-
-  int ndim = a_dims.size();
-  auto out_strides = ComputeStrides(a_dims);
-  auto b_strides = ComputeStrides(b_dims);
-  std::vector<int64_t> b_padded_dims = b_dims;
-  b_padded_dims.insert(b_padded_dims.begin(), ndim - b_dims.size(), 1);
-  b_strides.insert(b_strides.begin(), ndim - b_strides.size(), 0);
-
-  for (int64_t idx = 0; idx < a_num_elements; ++idx) {
-    int64_t tmp = idx, b_offset = 0;
-    for (size_t i = 0; i < ndim; ++i) {
-      int64_t index = tmp / out_strides[i];
-      tmp %= out_strides[i];
-      b_offset += (b_padded_dims[i] == 1 ? 0 : index) * b_strides[i];
-    }
-
-    const float x = a ? static_cast<const float *>(a->DataPtr())[idx] : 0.0f;
-    const float y =
-        b ? static_cast<const float *>(b->DataPtr())[b_offset] : 0.0f;
-    const float grad = static_cast<const float *>(grad_output->DataPtr())[idx];
-
-    static_cast<float *>(grad_a->DataPtr())[idx] = grad * fn_a(x, y);
-    static_cast<float *>(grad_b->DataPtr())[b_offset] += grad * fn_b(x, y);
+  grad_a->Fill(0.f);
+  grad_b->Fill(0.f);
+  const auto ga = BroadcastStrides(*grad_a, shape.size());
+  const auto gb = BroadcastStrides(*grad_b, shape.size());
+  const auto as = a ? BroadcastStrides(*a, shape.size()) : ga;
+  const auto bs = b ? BroadcastStrides(*b, shape.size()) : gb;
+  for (size_t i = 0; i < grad_output->NumElements(); ++i) {
+    const float x = a ? static_cast<const float *>(
+                            a->DataPtr())[StridedOffset(i, shape, as)]
+                      : 0.f;
+    const float y = b ? static_cast<const float *>(
+                            b->DataPtr())[StridedOffset(i, shape, bs)]
+                      : 0.f;
+    const float grad = static_cast<const float *>(
+        grad_output->DataPtr())[LogicalOffset(*grad_output, i)];
+    static_cast<float *>(grad_a->DataPtr())[StridedOffset(i, shape, ga)] +=
+        grad * fn_a(x, y);
+    static_cast<float *>(grad_b->DataPtr())[StridedOffset(i, shape, gb)] +=
+        grad * fn_b(x, y);
   }
   return {grad_a, grad_b};
 }
@@ -236,8 +244,10 @@ std::shared_ptr<Tensor> LogBackward(const std::shared_ptr<Tensor> &grad_output,
 
 std::shared_ptr<Tensor> EqualsForward(const std::shared_ptr<Tensor> &a,
                                       const std::shared_ptr<Tensor> &b) {
-  return BinaryForward(a, b,
-                       [](float x, float y) { return (x == y) ? 1.0f : 0.0f; });
+  auto equal = [](auto x, auto y) { return x == y ? 1.f : 0.f; };
+  if (a->Dtype() == DataType::kINT64)
+    return BinaryForward<int64_t>(a, b, equal);
+  return BinaryForward(a, b, equal);
 }
 
 std::shared_ptr<Tensor> EqualsScalarForward(const std::shared_ptr<Tensor> &a,

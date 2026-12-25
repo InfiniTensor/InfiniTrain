@@ -12,12 +12,19 @@
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
 
+#include "infini_train/src/kernels/cpu/floating.h"
+
 namespace infini_train::kernels::cpu {
 std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
            std::shared_ptr<Tensor>>
 LayerNormForward(const std::shared_ptr<Tensor> &input,
                  const std::shared_ptr<Tensor> &weight,
                  const std::shared_ptr<Tensor> &bias, const float eps) {
+  if (IsLowPrecision(input) || IsLowPrecision(weight) || IsLowPrecision(bias)) {
+    auto [y, mean, rstd] =
+        LayerNormForward(Convert(input), Convert(weight), Convert(bias), eps);
+    return {Convert(y, input->Dtype()), mean, rstd};
+  }
   /*
       x: [bs, seq_len, embed_dim]
       -> LayerNorm (w: [embed_dim], b: [embed_dim])
@@ -92,6 +99,14 @@ LayerNormBackward(const std::shared_ptr<Tensor> &input,
                   const std::shared_ptr<Tensor> &mean,
                   const std::shared_ptr<Tensor> &rstd,
                   const std::shared_ptr<Tensor> &grad_output) {
+  if (IsLowPrecision(input) || IsLowPrecision(weight) || IsLowPrecision(bias) ||
+      IsLowPrecision(grad_output)) {
+    auto [gx, gw, gb] =
+        LayerNormBackward(Convert(input), Convert(weight), Convert(bias), mean,
+                          rstd, Convert(grad_output));
+    return {Convert(gx, input->Dtype()), Convert(gw, weight->Dtype()),
+            Convert(gb, bias->Dtype())};
+  }
   CHECK_EQ(input->Dims().size(), 3);
   CHECK_LE(input->Dims()[2], weight->Dims()[0]);
   CHECK_LE(input->Dims()[2], bias->Dims()[0]);

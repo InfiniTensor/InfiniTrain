@@ -30,10 +30,14 @@ class NewGELU : public CloneableModule<NewGELU> {
 class SwiGLU : public CloneableModule<SwiGLU> {
  public:
   static constexpr char kType[] = "SwiGLU";
-  SwiGLU() : CloneableModule(kType) {}
+  explicit SwiGLU(bool use_projection_grad = false)
+      : CloneableModule(kType), use_projection_grad_(use_projection_grad) {}
 
   // The last input dimension is packed as [gate, up], matching Megatron-LM.
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &x) override;
+
+ private:
+  bool use_projection_grad_;
 };
 }  // namespace infini_train::nn

@@ -12,10 +12,17 @@
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
 
+#include "infini_train/src/kernels/cpu/floating.h"
+
 namespace infini_train::kernels::cpu {
 
 std::shared_ptr<Tensor> MatmulForward(const std::shared_ptr<Tensor> &input,
                                       const std::shared_ptr<Tensor> &other) {
+  if (IsLowPrecision(input) || IsLowPrecision(other)) {
+    CHECK(input->Dtype() == other->Dtype());
+    return Convert(MatmulForward(Convert(input), Convert(other)),
+                   input->Dtype());
+  }
   /*
   output[*, m, n] = input[*, m, k] * other[*, k, n]
   */
@@ -63,6 +70,9 @@ std::shared_ptr<Tensor> MatmulBackwardInput(
     const std::shared_ptr<Tensor> &other,
     const std::shared_ptr<Tensor> &grad_output,
     const std::vector<int64_t> &input_dims) {
+  if (IsLowPrecision(other) || IsLowPrecision(grad_output))
+    return MatmulBackwardInput(Convert(other), Convert(grad_output),
+                               input_dims);
   /*
   grad_input[*, m, k] = grad_output[*, m, n] * other[*, k, n]^T
   */
@@ -107,6 +117,9 @@ std::shared_ptr<Tensor> MatmulBackwardOther(
     const std::shared_ptr<Tensor> &input1,
     const std::shared_ptr<Tensor> &grad_output,
     const std::vector<int64_t> &other_dims) {
+  if (IsLowPrecision(input1) || IsLowPrecision(grad_output))
+    return MatmulBackwardOther(Convert(input1), Convert(grad_output),
+                               other_dims);
   /*
   grad_other[*, k, n] = input[*, m, k]^T * grad_output[*, m, n]
   */

@@ -33,6 +33,8 @@
 #endif
 
 #include "infini_train/include/autocast.h"
+#include "infini_train/include/autograd/function.h"
+#include "infini_train/include/autograd/loss.h"
 #include "infini_train/include/checkpoint/checkpoint.h"
 #include "infini_train/include/checkpoint/checkpoint_manager.h"
 #include "infini_train/include/core/runtime/device_guard.h"
@@ -104,6 +106,11 @@ DEFINE_int64(lr_decay_iters, 0,
 DEFINE_uint32(val_loss_every, 0, "every how many steps to evaluate val loss?");
 DEFINE_uint32(sample_every, 0, "how often to sample from the model?");
 // debugging
+DEFINE_bool(cache_linear_weights, true,
+            "Reuse BF16 linear weights in single-device training and refresh "
+            "them during Adam");
+DEFINE_bool(bf16_projection_loss, true,
+            "Fuse the single-GPU BF16 projection loss and gradient cast");
 DEFINE_bool(overfit_single_batch, true, "overfit just one batch of data");
 // memory management
 DEFINE_string(device, "cuda",
@@ -599,6 +606,23 @@ void Train(const nn::parallel::Rank &rank) {
     });
   };
 
+  autograd::LinearWeightCacheGuard cache(
+      FLAGS_cache_linear_weights && pp_world_size == 1 && device.IsCUDA() &&
+      dtype == DataType::kBFLOAT16 && tp_world_size == 1 &&
+      dp_cp_world_size == 1 && !lora_enabled && !FLAGS_activation_recompute &&
+      FLAGS_precision_check.empty());
+  // The projection gradient and the logits overlap. Embedding dW
+  // can reuse the logits block only after its last alias is gone.
+  const size_t vocab = model_config.vocab_size;
+  infini_train::BufferReuseGuard reuse(
+      vocab * model_config.n_embd * sizeof(float) >= (512ull << 20) &&
+          grad_accum_steps == 1 && FLAGS_cache_linear_weights &&
+          pp_world_size == 1 && dtype == DataType::kBFLOAT16 &&
+          tp_world_size == 1 && dp_cp_world_size == 1 && !lora_enabled &&
+          !FLAGS_activation_recompute && FLAGS_precision_check.empty() &&
+          !std::getenv("INFINITRAIN_DISABLE_SLOTS"),
+      device, vocab * tokens_per_fwdbwd * 2,
+      vocab * model_config.n_embd * sizeof(float));
   for (int step = start_step; step < FLAGS_num_iteration + 1; ++step) {
     // Reset precision check counters at start of each iteration for file
     // overwrite
@@ -666,8 +690,21 @@ void Train(const nn::parallel::Rank &rank) {
         auto logits = (*model)({x, y})[0];
         LOG(INFO) << "Rank " << rank.GlobalRank()
                   << ": finish model forward, start loss forward";
-        auto loss = (*loss_fn)({logits, y})[0];
+        const bool use_projection_loss =
+            FLAGS_bf16_projection_loss && device.IsCUDA() &&
+            dtype == DataType::kBFLOAT16 &&
+            logits->Dtype() == DataType::kBFLOAT16 && tp_world_size == 1 &&
+            dp_cp_world_size == 1 && !lora_enabled &&
+            FLAGS_precision_check.empty();
+        auto loss =
+            use_projection_loss
+                ? std::make_shared<autograd::BFloat16ProjectionLoss>()->Apply(
+                      {logits, y})[0]
+                : (*loss_fn)({logits, y})[0];
         // FIXME(jym): verify gradient accumulation precision
+        // The loss context owns logits until its backward kernel has run.
+        // Drop our reference before allocating the projection gradients.
+        logits.reset();
         loss = loss / grad_accum_steps;
 
         // disable autocast for the current step (backward is not under

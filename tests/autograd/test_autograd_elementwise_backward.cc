@@ -13,6 +13,7 @@
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
+#include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
 
 #include "tests/common/test_utils.h"
@@ -115,6 +116,79 @@ TEST_P(AutogradElementwiseBackwardTest, SwiGLUAutocastBackward) {
     expected_grad[2 + col] = grad * gate * sigmoid;
   }
   test::ExpectTensorNear(grad_inputs[0], expected_grad, 2e-3f);
+}
+
+TEST_P(AutogradElementwiseBackwardTest, SwiGLUProjectionRoundsAfterFp32) {
+  SKIP_CPU();
+  const std::vector<int64_t> input_dims{2, 6};
+  const std::vector<float> values{-1.0f, 0.31f, 2.0f, -2.0f, 0.0f,  1.5f,
+                                  0.25f, -3.0f, 1.0f, 0.5f,  -1.0f, 2.0f};
+  const std::vector<float> grads{0.19f, -0.53f, 2.0f, -1.5f, 0.25f, 0.77f};
+  auto input = std::make_shared<Tensor>(
+      Tensor(values.data(), input_dims, DataType::kFLOAT32, GetDevice())
+          .To(DataType::kBFLOAT16));
+  auto dy = std::make_shared<Tensor>(grads.data(), std::vector<int64_t>{2, 3},
+                                     DataType::kFLOAT32, GetDevice());
+  auto fn = std::make_shared<autograd::SwiGLU>();
+  fn->Apply({input});
+  auto expected = fn->Backward({dy})[0]->To(DataType::kBFLOAT16).To(Device());
+  auto actual = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+      {GetDevice().type(), "SwiGLUBackwardProjection"}, input, dy);
+  EXPECT_EQ(actual->Dtype(), DataType::kBFLOAT16);
+  EXPECT_EQ(actual->Dims(), input_dims);
+  auto expected_fp32 = expected.To(DataType::kFLOAT32);
+  const auto *data = static_cast<const float *>(expected_fp32.DataPtr());
+  test::ExpectTensorNear(
+      std::make_shared<Tensor>(actual->To(DataType::kFLOAT32)),
+      std::vector<float>(data, data + values.size()), 0.0f);
+}
+
+TEST_P(AutogradElementwiseBackwardTest, LastDimMulBackwardWithRowPadding) {
+  SKIP_CPU();
+  constexpr int64_t rows = 69;
+  constexpr int64_t width = 35;
+  constexpr int64_t stride = 41;
+  for (auto dtype : {DataType::kFLOAT32, DataType::kBFLOAT16}) {
+    std::vector<float> values(rows * stride, -7.0f);
+    std::vector<float> upstream(rows * stride, 13.0f);
+    std::vector<float> weights(width);
+    std::vector<float> expected_dx(rows * width);
+    std::vector<float> expected_dw(width);
+    for (int64_t col = 0; col < width; ++col) {
+      weights[col] = (col % 5 - 2) * 0.25f;
+      for (int64_t row = 0; row < rows; ++row) {
+        const float x = (row % 5 - 2) * 0.125f;
+        const float dy = (col % 7 - 3) * 0.25f;
+        values[row * stride + col + 2] = x;
+        upstream[row * stride + col + 1] = dy;
+        expected_dx[row * width + col] = dy * weights[col];
+        expected_dw[col] += x * dy;
+      }
+    }
+    const auto make = [&](const std::vector<float> &data,
+                          const std::vector<int64_t> &dims) {
+      return std::make_shared<Tensor>(
+          Tensor(data.data(), dims, DataType::kFLOAT32, GetDevice()).To(dtype));
+    };
+    auto a = make(values, {rows, stride});
+    auto dy = make(upstream, {rows, stride});
+    auto b = make(weights, {width});
+    auto x = a->Narrow(1, 2, width)->RequiresGrad();
+    b->RequiresGrad();
+    auto fn = std::make_shared<autograd::Mul>();
+    fn->Apply({x, b});
+    auto grads = fn->Backward({dy->Narrow(1, 1, width)});
+    EXPECT_EQ(grads[0]->Dims(), x->Dims());
+    EXPECT_EQ(grads[1]->Dims(), b->Dims());
+    EXPECT_EQ(grads[0]->Dtype(), dtype);
+    EXPECT_EQ(grads[1]->Dtype(), dtype);
+    test::ExpectTensorNear(
+        std::make_shared<Tensor>(grads[0]->To(DataType::kFLOAT32)), expected_dx,
+        0.0f);
+    test::ExpectTensorNear(
+        std::make_shared<Tensor>(grads[1]->To(DataType::kFLOAT32)), expected_dw,
+        0.0f);
+  }
 }
 
 TEST_P(AutogradElementwiseBackwardTest, AddBackward) {

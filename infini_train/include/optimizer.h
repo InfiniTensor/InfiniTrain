@@ -101,6 +101,9 @@ class Adam : public Optimizer {
                                            float eps = 1e-8);
 
  private:
+  // Copies of Adam share moment tensors and must share invalidation too.
+  struct MomentFlags;
+  std::shared_ptr<MomentFlags> moment_flags_;
   int64_t t_;
   const float beta1_;
   const float beta2_;
