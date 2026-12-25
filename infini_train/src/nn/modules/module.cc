@@ -124,6 +124,40 @@ const std::shared_ptr<Tensor> &Module::parameter(
   return parameters_.at(name);
 }
 
+void Module::RegisterBuffer(const std::string &name,
+                            const std::shared_ptr<Tensor> &buffer) {
+  CHECK(!name.empty());
+  CHECK(!has_parameter(name)) << "Buffer name collides with parameter: " << name;
+  buffers_[name] = buffer;
+}
+
+bool Module::has_buffer(const std::string &name) const {
+  return buffers_.find(name) != buffers_.end();
+}
+
+std::shared_ptr<Tensor> *Module::mutable_buffer(const std::string &name) {
+  CHECK(buffers_.find(name) != buffers_.end());
+  return &buffers_.at(name);
+}
+
+const std::shared_ptr<Tensor> &Module::buffer(const std::string &name) const {
+  CHECK(buffers_.find(name) != buffers_.end());
+  return buffers_.at(name);
+}
+
+void Module::Train(bool mode) {
+  training_ = mode;
+  for (auto &[_, module] : modules_) {
+    if (module) {
+      module->Train(mode);
+    }
+  }
+}
+
+void Module::Eval() { Train(false); }
+
+bool Module::is_training() const { return training_; }
+
 std::vector<std::shared_ptr<Tensor>> Module::Buffers() const {
   std::vector<std::shared_ptr<Tensor>> buffers;
   for (auto &[_, buffer] : buffers_) {
