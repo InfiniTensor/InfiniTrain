@@ -402,3 +402,4 @@ MoE models additionally support EP; supported combinations depend on the model a
   supporting reentrant and non-reentrant (default) modes and `none`, `uniform`,
   and `block` Transformer recomputation strategies.
   ([#154](https://github.com/InfiniTensor/InfiniTrain/pull/154))
+test
