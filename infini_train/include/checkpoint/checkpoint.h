@@ -37,6 +37,11 @@ struct TrainerState {
   int cp_size = 1;
   int pp_size = 1;
   int vpp_size = 1;
+  // Set sample_cursor on every rank to activate exact data replay at the
+  // next batch. rng_state may contain arbitrary serialized generator bytes.
+  int64_t epoch = 0;
+  int64_t sample_cursor = -1;
+  std::string rng_state;
 };
 
 class Checkpoint {
@@ -112,7 +117,8 @@ class Checkpoint {
 
   static void SaveTrainerState(const std::filesystem::path &path,
                                const TrainerState &state);
-  static TrainerState LoadTrainerState(const std::filesystem::path &path);
+  static TrainerState LoadTrainerState(const std::filesystem::path &path,
+                                       int *data_world_size);
 };
 
 }  // namespace infini_train

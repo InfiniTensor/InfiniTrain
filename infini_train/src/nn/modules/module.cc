@@ -406,24 +406,22 @@ std::vector<std::shared_ptr<Tensor>> Module::operator()(
 }
 
 void Module::To(Device device) {
-  if (device == device_) {
-    return;
-  }
-
-  std::unordered_map<std::string, std::shared_ptr<Tensor>> new_parameters;
-  std::unordered_map<std::string, std::shared_ptr<Tensor>> new_buffers;
   for (auto &[name, param] : parameters_) {
-    new_parameters.emplace(name, std::make_shared<Tensor>(param->To(device)));
+    if (param->GetDevice() != device) {
+      param = std::make_shared<Tensor>(param->To(device));
+    }
   }
   for (auto &[name, buffer] : buffers_) {
-    new_buffers.emplace(name, std::make_shared<Tensor>(buffer->To(device)));
+    if (buffer->GetDevice() != device) {
+      buffer = std::make_shared<Tensor>(buffer->To(device));
+    }
   }
-  parameters_ = std::move(new_parameters);
-  buffers_ = std::move(new_buffers);
   device_ = device;
 
   for (auto &[_, module] : modules_) {
-    module->To(device);
+    if (module) {
+      module->To(device);
+    }
   }
 }
 
@@ -434,15 +432,32 @@ void Module::To(DataType dtype) {
     new_parameters.emplace(name, std::make_shared<Tensor>(param->To(dtype)));
   }
   for (auto &[name, buffer] : buffers_) {
-    new_buffers.emplace(name, std::make_shared<Tensor>(buffer->To(dtype)));
+    new_buffers.emplace(name, IsFloatingPointDType(buffer->Dtype())
+                                  ? std::make_shared<Tensor>(buffer->To(dtype))
+                                  : buffer);
   }
   parameters_ = std::move(new_parameters);
   buffers_ = std::move(new_buffers);
 
   for (auto &[_, layer] : modules_) {
-    layer->To(dtype);
+    if (layer) {
+      layer->To(dtype);
+    }
   }
 }
+
+void Module::Train(bool mode) {
+  training_ = mode;
+  for (const auto &[_, child] : modules_) {
+    if (child) {
+      child->Train(mode);
+    }
+  }
+}
+
+void Module::Eval() { Train(false); }
+
+bool Module::IsTraining() const { return training_; }
 
 void Module::Apply(std::function<void(Module *)> fn) {
   for (auto &[_, module] : modules_) {

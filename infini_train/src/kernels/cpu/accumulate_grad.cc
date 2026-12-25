@@ -3,7 +3,11 @@
 #include <cmath>
 #include <cstddef>
 #include <memory>
+#include <ostream>
 
+#include "glog/logging.h"
+
+#include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
@@ -14,6 +18,27 @@ void AccumulateGrad(const std::shared_ptr<Tensor> &gradient, float rate,
   for (int64_t idx = 0; idx < gradient->NumElements(); ++idx) {
     static_cast<float *>(tensor->DataPtr())[idx] +=
         rate * static_cast<const float *>(gradient->DataPtr())[idx];
+  }
+}
+
+void SGDUpdate(const std::shared_ptr<Tensor> &grad,
+               const std::shared_ptr<Tensor> &param,
+               const std::shared_ptr<Tensor> &velocity, float lr,
+               float momentum, float weight_decay) {
+  CHECK(param->Dtype() == DataType::kFLOAT32)
+      << "CPU SGD with momentum or weight decay requires FP32 parameters";
+  const auto *grad_data = static_cast<const float *>(grad->DataPtr());
+  auto *values = static_cast<float *>(param->DataPtr());
+  auto *speeds = velocity ? static_cast<float *>(velocity->DataPtr()) : nullptr;
+  const auto count = grad->NumElements();
+#pragma omp parallel for if (count >= 32768)
+  for (int64_t i = 0; i < count; ++i) {
+    float update = grad_data[i] + weight_decay * values[i];
+    if (speeds) {
+      update += momentum * speeds[i];
+      speeds[i] = update;
+    }
+    values[i] -= lr * update;
   }
 }
 
@@ -50,6 +75,7 @@ void AdamAccumulateGrad(const std::shared_ptr<Tensor> &grad,
                   infini_train::kernels::cpu::kernel_name)
 
 REGISTER_CPU_ACCUMULATE_GRAD_KERNEL(AccumulateGrad)
+REGISTER_CPU_ACCUMULATE_GRAD_KERNEL(SGDUpdate)
 REGISTER_CPU_ACCUMULATE_GRAD_KERNEL(AdamAccumulateGrad)
 
 #undef REGISTER_CPU_ACCUMULATE_GRAD_KERNEL

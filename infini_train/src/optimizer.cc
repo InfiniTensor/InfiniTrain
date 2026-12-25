@@ -79,35 +79,107 @@ void Optimizer::set_initial_learning_rate(float lr) {
 namespace optimizers {
 
 SGD::SGD(const std::vector<std::shared_ptr<Tensor>> &params,
-         float learning_rate)
-    : Optimizer(params, learning_rate) {}
+         float learning_rate, float momentum, float weight_decay)
+    : Optimizer(params, learning_rate),
+      momentum_(momentum),
+      weight_decay_(weight_decay) {
+  InitializeMomentum();
+}
 
-SGD::SGD(const NamedParameterList &named_params, float learning_rate)
-    : Optimizer(named_params, learning_rate) {}
+SGD::SGD(const NamedParameterList &named_params, float learning_rate,
+         float momentum, float weight_decay)
+    : Optimizer(named_params, learning_rate),
+      momentum_(momentum),
+      weight_decay_(weight_decay) {
+  InitializeMomentum();
+}
+
+void SGD::InitializeMomentum() {
+  CHECK_GE(momentum_, 0.0f);
+  CHECK_GE(weight_decay_, 0.0f);
+  if (momentum_ == 0.0f) {
+    return;
+  }
+  // With zero dampening, a zero velocity also gives the correct first update.
+  // Eager allocation lets a new optimizer describe its load plan before Step.
+  for (const auto &param : params_) {
+    auto velocity = std::make_shared<Tensor>(param->Dims(), param->Dtype(),
+                                             param->GetDevice());
+    velocity->Fill(0.0f);
+    velocities_.push_back(std::move(velocity));
+  }
+}
 
 void SGD::Step() {
-  for (auto param : params_) {
+  for (size_t i = 0; i < params_.size(); ++i) {
+    const auto &param = params_[i];
     if (!param->grad()) {
       LOG(INFO) << "Skipping param with null grad.";
       continue;
     }
     auto device = param->GetDevice();
     core::DeviceGuard guard(device);
+    if (momentum_ != 0.0f || weight_decay_ != 0.0f) {
+      CHECK(param->grad()->Dims() == param->Dims());
+      CHECK(param->grad()->Dtype() == param->Dtype());
+      CHECK(param->grad()->GetDevice() == device);
+      auto kernel =
+          Dispatcher::Instance().GetKernel({device.type(), "SGDUpdate"});
+      const std::shared_ptr<Tensor> velocity =
+          velocities_.empty() ? nullptr : velocities_[i];
+      kernel.Call<void>(param->grad(), param, velocity, learning_rate_,
+                        momentum_, weight_decay_);
+      continue;
+    }
     auto kernel =
         Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
     kernel.Call<void>(param->grad(), -learning_rate_, param);
   }
 }
 
-OptimizerCreator SGD::Create(float learning_rate) {
-  return [learning_rate](const std::vector<std::shared_ptr<Tensor>> &params) {
-    return std::make_shared<SGD>(params, learning_rate);
+std::unordered_map<std::string, std::shared_ptr<Tensor>> SGD::StateDict()
+    const {
+  std::unordered_map<std::string, std::shared_ptr<Tensor>> state;
+  for (size_t i = 0; i < velocities_.size(); ++i) {
+    const auto name =
+        parameter_names_.empty() ? std::to_string(i) : parameter_names_[i];
+    CHECK(state.emplace(std::string(kSGDMomentumPrefix) + name, velocities_[i])
+              .second)
+        << "Duplicate SGD parameter: " << name;
+  }
+  return state;
+}
+
+void SGD::LoadStateDict(
+    const std::unordered_map<std::string, std::shared_ptr<Tensor>>
+        &state_dict) {
+  const auto expected = StateDict();
+  CHECK_EQ(expected.size(), state_dict.size())
+      << "Incompatible SGD momentum configuration";
+  for (const auto &[key, destination] : expected) {
+    CHECK(state_dict.contains(key)) << "Missing optimizer state: " << key;
+    const auto &source = state_dict.at(key);
+    CHECK(source && source->Dims() == destination->Dims() &&
+          source->Dtype() == destination->Dtype())
+        << "Invalid SGD velocity: " << key;
+  }
+  for (const auto &[key, destination] : expected) {
+    destination->CopyFrom(state_dict.at(key));
+  }
+}
+
+OptimizerCreator SGD::Create(float learning_rate, float momentum,
+                             float weight_decay) {
+  return [=](const std::vector<std::shared_ptr<Tensor>> &params) {
+    return std::make_shared<SGD>(params, learning_rate, momentum, weight_decay);
   };
 }
 
-OptimizerCreatorNamed SGD::CreateNamed(float learning_rate) {
-  return [learning_rate](const NamedParameterList &named_params) {
-    return std::make_shared<SGD>(named_params, learning_rate);
+OptimizerCreatorNamed SGD::CreateNamed(float learning_rate, float momentum,
+                                       float weight_decay) {
+  return [=](const NamedParameterList &named_params) {
+    return std::make_shared<SGD>(named_params, learning_rate, momentum,
+                                 weight_decay);
   };
 }
 

@@ -15,6 +15,8 @@ https://github.com/InfiniTensor/InfiniTrain/blob/master/LICENSE
 
 A from-scratch C++ training framework for large-scale models with multi-dimensional distributed parallelism.
 
+Train and validate ResNet-18 and MobileNetV2 on CIFAR-10 with the [native vision example](example/cifar10/README.md) or its [Chinese guide](example/cifar10/README.zh-CN.md).
+
 ## 🚀 Quick Start
 
 ### System Requirements
@@ -27,7 +29,7 @@ A from-scratch C++ training framework for large-scale models with multi-dimensio
 
 - **CUDA / NCCL**: Latest stable versions
 - **gcc / g++**: Version **13+**
-- **CMake**: Version **3.13+**
+- **CMake**: Version **3.28+**
 
 ### Installation
 

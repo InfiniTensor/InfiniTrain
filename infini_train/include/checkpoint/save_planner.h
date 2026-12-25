@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -15,6 +16,8 @@ class Tensor;
 }
 
 namespace infini_train::checkpoint {
+
+bool IsOptimizerStateKey(std::string_view key);
 
 // Physical write description for one local tensor shard.
 struct WriteItem {

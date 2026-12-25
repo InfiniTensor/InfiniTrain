@@ -40,6 +40,7 @@ constexpr uint32_t kCkptMagic = 0x54504B43;  // CKPT
 constexpr uint32_t kCkptVersion = 1;
 constexpr uint32_t kLRSchedulerMagic = 0x53524C53;  // SLRS
 constexpr uint32_t kLRSchedulerVersion = 1;
+constexpr uint32_t kDataStateVersion = 1;
 
 enum class LRSchedulerStateValueType : uint8_t {
   kInt64 = 1,
@@ -231,6 +232,53 @@ MapCheckpointStateToLocal(
   return local_state;
 }
 
+std::filesystem::path RankDataPath(const std::filesystem::path &dir, int rank) {
+  return dir / std::format("data_rank_{:06d}.ckpt", rank);
+}
+
+void SaveRankData(const std::filesystem::path &path,
+                  const TrainerState &state) {
+  CHECK_GE(state.epoch, 0);
+  CHECK_GE(state.sample_cursor, 0);
+  std::ofstream out(path, std::ios::binary);
+  const uint64_t rng_size = state.rng_state.size();
+  out.write(reinterpret_cast<const char *>(&kDataStateVersion),
+            sizeof(kDataStateVersion));
+  out.write(reinterpret_cast<const char *>(&state.global_step),
+            sizeof(state.global_step));
+  out.write(reinterpret_cast<const char *>(&state.epoch), sizeof(state.epoch));
+  out.write(reinterpret_cast<const char *>(&state.sample_cursor),
+            sizeof(state.sample_cursor));
+  out.write(reinterpret_cast<const char *>(&rng_size), sizeof(rng_size));
+  out.write(state.rng_state.data(), static_cast<std::streamsize>(rng_size));
+  out.close();
+  CHECK(out.good()) << "Failed to write rank data state: " << path;
+}
+
+void LoadRankData(const std::filesystem::path &path, TrainerState *state) {
+  std::ifstream in(path, std::ios::binary);
+  CHECK(in.is_open()) << "Missing rank data state: " << path;
+  uint32_t version = 0;
+  int64_t step = 0;
+  uint64_t rng_size = 0;
+  in.read(reinterpret_cast<char *>(&version), sizeof(version));
+  in.read(reinterpret_cast<char *>(&step), sizeof(step));
+  in.read(reinterpret_cast<char *>(&state->epoch), sizeof(state->epoch));
+  in.read(reinterpret_cast<char *>(&state->sample_cursor),
+          sizeof(state->sample_cursor));
+  in.read(reinterpret_cast<char *>(&rng_size), sizeof(rng_size));
+  CHECK(in.good() && version == kDataStateVersion &&
+        step == state->global_step && state->epoch >= 0 &&
+        state->sample_cursor >= 0)
+      << "Invalid rank data state: " << path;
+  CHECK_EQ(rng_size,
+           std::filesystem::file_size(path) - static_cast<uint64_t>(in.tellg()))
+      << "Invalid rank RNG state length: " << path;
+  state->rng_state.resize(rng_size);
+  in.read(state->rng_state.data(), static_cast<std::streamsize>(rng_size));
+  CHECK(in.good()) << "Failed to read rank RNG state: " << path;
+}
+
 void SynchronizeCheckpointRanks(const nn::Module &model) {
   if (nn::parallel::global::GetWorldSize() == 1) {
     return;
@@ -257,8 +305,16 @@ void Checkpoint::Save(const std::filesystem::path &checkpoint_dir,
   const auto staging_root = checkpoint_dir / ".metadata_tmp";
   if (global_rank == 0) {
     std::filesystem::remove_all(staging_root);
+    std::filesystem::create_directories(staging_root);
   }
   SynchronizeCheckpointRanks(model);
+
+  if (state.sample_cursor >= 0) {
+    SaveRankData(RankDataPath(staging_root, global_rank), state);
+  } else {
+    CHECK(state.epoch == 0 && state.rng_state.empty())
+        << "Set the next sample cursor on every rank to save data replay state";
+  }
 
   int dp_rank = 0, tp_rank = 0, cp_rank = 0, pp_rank = 0;
   nn::parallel::global::GetCoordOf(global_rank, dp_rank, tp_rank, cp_rank,
@@ -289,6 +345,15 @@ void Checkpoint::Save(const std::filesystem::path &checkpoint_dir,
 
   SynchronizeCheckpointRanks(model);
   if (global_rank == 0) {
+    for (int rank = 0; rank < nn::parallel::global::GetWorldSize(); ++rank) {
+      const auto staged_data = RankDataPath(staging_root, rank);
+      CHECK_EQ(std::filesystem::exists(staged_data), state.sample_cursor >= 0)
+          << "Every rank must agree on saving data replay state";
+      if (state.sample_cursor >= 0) {
+        std::filesystem::rename(staged_data,
+                                RankDataPath(checkpoint_dir, rank));
+      }
+    }
     SaveTrainerState(checkpoint_dir / checkpoint::kTrainerStateFilename, state);
     if (lr_scheduler != nullptr) {
       SaveLRSchedulerState(checkpoint_dir / checkpoint::kLRSchedulerFilename,
@@ -319,7 +384,16 @@ void Checkpoint::Load(const std::filesystem::path &checkpoint_dir,
   // the current metadata version.
   CHECK_EQ(metadata.version, checkpoint::kDistributedCheckpointVersion)
       << "Unsupported distributed checkpoint version: " << metadata.version;
-  state = LoadTrainerState(checkpoint_dir / checkpoint::kTrainerStateFilename);
+  int data_world_size = 0;
+  state = LoadTrainerState(checkpoint_dir / checkpoint::kTrainerStateFilename,
+                           &data_world_size);
+  if (data_world_size > 0) {
+    CHECK_EQ(data_world_size, nn::parallel::global::GetWorldSize())
+        << "Cannot replay rank-local data with a different world size";
+    LoadRankData(
+        RankDataPath(checkpoint_dir, nn::parallel::global::thread_global_rank),
+        &state);
+  }
 
   auto model_sharded_state = model.BuildShardedStateDict();
   checkpoint::IndexedRegionLoadStrategy strategy;
@@ -449,6 +523,10 @@ void Checkpoint::SaveTrainerState(const std::filesystem::path &path,
   std::ofstream ofs(path);
   CHECK(ofs.is_open()) << "Failed to open trainer state file: " << path;
   ofs << "{\n";
+  if (state.sample_cursor >= 0) {
+    ofs << "  \"data_world_size\": " << nn::parallel::global::GetWorldSize()
+        << ",\n";
+  }
   ofs << "  \"n_layer\": " << state.n_layer << ",\n";
   ofs << "  \"n_head\": " << state.n_head << ",\n";
   ofs << "  \"n_kv_head\": " << state.n_kv_head << ",\n";
@@ -469,13 +547,15 @@ void Checkpoint::SaveTrainerState(const std::filesystem::path &path,
 
 // TODO(jym): Add TrainerState JSON version compatibility, referencing PyTorch's
 // checkpoint versioning.
-TrainerState Checkpoint::LoadTrainerState(const std::filesystem::path &path) {
+TrainerState Checkpoint::LoadTrainerState(const std::filesystem::path &path,
+                                          int *data_world_size) {
   std::ifstream ifs(path);
   CHECK(ifs.is_open()) << "Failed to open trainer state file: " << path;
   const std::string content((std::istreambuf_iterator<char>(ifs)),
                             std::istreambuf_iterator<char>());
 
   TrainerState state;
+  *data_world_size = ExtractNumberField<int>(content, "data_world_size", 0);
   state.n_layer = ExtractNumberField<int64_t>(content, "n_layer", 0);
   state.n_head = ExtractNumberField<int64_t>(content, "n_head", 0);
   state.n_kv_head = ExtractNumberField<int64_t>(content, "n_kv_head", 0);
@@ -537,7 +617,7 @@ void Checkpoint::SaveLocalShard(
     std::unordered_map<std::string, std::shared_ptr<Tensor>> filtered_sd;
     for (const auto &[key, info] : sharded_sd.tensors) {
       // Optimizer tensors are serialized separately.
-      if (key.starts_with(optimizers::kAdamOptimizerPrefix)) {
+      if (checkpoint::IsOptimizerStateKey(key)) {
         continue;
       }
       CHECK(!info.local_key.empty())
@@ -561,7 +641,7 @@ void Checkpoint::SaveLocalShard(
     std::unordered_map<std::string, std::shared_ptr<Tensor>>
         global_optimizer_state;
     for (const auto &[key, info] : sharded_sd.tensors) {
-      if (!key.starts_with(optimizers::kAdamOptimizerPrefix)) {
+      if (!checkpoint::IsOptimizerStateKey(key)) {
         continue;
       }
       CHECK(!info.local_key.empty())

@@ -1,5 +1,6 @@
 #include <cmath>
 #include <memory>
+#include <type_traits>
 
 #include "infini_train/include/common/cuda/kernel_helper.cuh"
 #include "infini_train/include/core/runtime/device_guard.h"
@@ -43,6 +44,50 @@ void AccumulateGrad(const std::shared_ptr<Tensor> &gradient, float rate,
             static_cast<T *>(tensor->DataPtr()), num_elements);
       },
       "CUDA AccumulateGrad");
+}
+
+template <typename T>
+__global__ void SGDUpdateKernel(const T *grad, T *param, T *velocity,
+                                size_t count, float lr, float momentum,
+                                float weight_decay) {
+  using Acc = std::conditional_t<std::is_same_v<T, double>, double, float>;
+  const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < count) {
+    const Acc value = common::cuda::Cast<Acc>(param[i]);
+    Acc update = common::cuda::Cast<Acc>(grad[i]) + weight_decay * value;
+    if (velocity) {
+      update += momentum * common::cuda::Cast<Acc>(velocity[i]);
+      velocity[i] = common::cuda::Cast<T>(update);
+    }
+    param[i] = common::cuda::Cast<T>(value - lr * update);
+  }
+}
+
+void SGDUpdate(const std::shared_ptr<Tensor> &grad,
+               const std::shared_ptr<Tensor> &param,
+               const std::shared_ptr<Tensor> &velocity, float lr,
+               float momentum, float weight_decay) {
+  const size_t count = grad->NumElements();
+  if (count == 0) {
+    return;
+  }
+  const auto device = param->GetDevice();
+  const auto stream =
+      static_cast<core::cuda::CudaStream *>(
+          core::GetDeviceGuardImpl(device.type())->GetStream(device))
+          ->cuda_stream();
+  constexpr int kThreads = 256;
+  core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
+      param->Dtype(),
+      [=]<typename T>() {
+        SGDUpdateKernel<<<(count + kThreads - 1) / kThreads, kThreads, 0,
+                          stream>>>(
+            static_cast<const T *>(grad->DataPtr()),
+            static_cast<T *>(param->DataPtr()),
+            velocity ? static_cast<T *>(velocity->DataPtr()) : nullptr, count,
+            lr, momentum, weight_decay);
+      },
+      "CUDA SGDUpdate");
 }
 
 template <typename T>
@@ -113,6 +158,7 @@ void AdamAccumulateGrad(const std::shared_ptr<Tensor> &grad,
                   infini_train::kernels::cuda::kernel_name)
 
 REGISTER_CUDA_ACCUMULATE_GRAD_KERNEL(AccumulateGrad)
+REGISTER_CUDA_ACCUMULATE_GRAD_KERNEL(SGDUpdate)
 REGISTER_CUDA_ACCUMULATE_GRAD_KERNEL(AdamAccumulateGrad)
 
 #undef REGISTER_CUDA_ACCUMULATE_GRAD_KERNEL

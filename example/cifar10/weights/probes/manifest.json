@@ -1,0 +1,29 @@
+{
+  "torch": "2.12.1+cpu",
+  "seed": 2917,
+  "steps": 3,
+  "nchw": [
+    4,
+    3,
+    7,
+    6
+  ],
+  "files": {
+    "projection/batch0.bin": "593121a6a9e106770473d3c5fda76e460a12e721d0fd86191731c566dc6b4fc8",
+    "projection/batch1.bin": "e13f45816cf9345793a0f8e0cbe6912ab15185fccca201c7d684b6d48851fb36",
+    "projection/batch2.bin": "bf27ac3803c7fbc239c9954f41bc6eb09056027dff850e9cdf03ee46d52f38e6",
+    "projection/eval.bin": "7e16a88793be7af629e939613f86580db567fee5ba3b91863b59614e61e2db3d",
+    "projection/expected0.bin": "57c20b06dac4ef076e900954cfb5c5b29ce0c3f2253decd225ef59503c23893f",
+    "projection/expected1.bin": "0dc35525ed2fdd35cbca2cc0814b72e3849c9a005a9750b2b220b845b506c6f6",
+    "projection/expected2.bin": "6826caef28c718cf2914047e661bf75d94f9aebc86b7828c0c078c2dacf28b2f",
+    "projection/initial.bin": "c121d93c07a223118e74596e5473d180ff10dec43b7977e892a4f64fae79270d",
+    "depthwise/batch0.bin": "2633e3505e4cf57519a89f9b507f3ef6abadcc9b4be0b5112d43c040fca9bfc2",
+    "depthwise/batch1.bin": "730240bf6ba206f27e001f715afb31367a3286d6b78904e9fa1120b63a9d414f",
+    "depthwise/batch2.bin": "be3f3605be0e710e6b46c8b1dfcefae933a82a6096b1af083740710a3d84e8fc",
+    "depthwise/eval.bin": "677b8e2bef25802ccdc8c9d8f5aa8b1b62e306d107bc89bbda82d1ad6e221677",
+    "depthwise/expected0.bin": "88307ca0b4b04ac9724c61024f28e9681e8793f853690ec9a90f2bccf20fb119",
+    "depthwise/expected1.bin": "2df43c19c3d39a8d23c2cac8f8b000d99afda6bd8ab1c26506632fab6339fa3d",
+    "depthwise/expected2.bin": "35d47c1a17d7b259053264f102b4fd13bb1e2208db2cce011a8b4ae47827659a",
+    "depthwise/initial.bin": "4d05abd410f38a94e35036ee24544169032d0e2c55a22ccd68af42ae396be367"
+  }
+}
