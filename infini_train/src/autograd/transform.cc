@@ -6,6 +6,7 @@
 
 #include "glog/logging.h"
 
+#include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
@@ -50,9 +51,25 @@ std::vector<std::shared_ptr<Tensor>> Expand::Backward(
     return {zeros};
   }
   const size_t leading = g->Dims().size() - original_.size();
-  for (size_t i = g->Dims().size(); i-- > 0;)
-    if ((i < leading || original_[i - leading] == 1) && g->Dims()[i] != 1)
+  for (size_t i = g->Dims().size(); i-- > 0;) {
+    if (g->Dims()[i] == 1 || (i >= leading && original_[i - leading] != 1))
+      continue;
+    // Expanding a singleton and repeating it have the same gradient.
+    // One work item per result preserves the order of short broadcasts.
+    const auto device = g->GetDevice().type();
+    if (g->Dtype() == DataType::kFLOAT32 && g->IsContiguous() &&
+        g->Dims()[i] <= 32 && device == Device::DeviceType::kCUDA &&
+        Dispatcher::Instance().HasKernel(
+            {device, "RepeatInterleaveBackward"})) {
+      auto shape = g->Dims();
+      shape[i] = 1;
+      g = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+          {device, "RepeatInterleaveBackward"}, g, shape,
+          static_cast<int64_t>(i));
+    } else {
       g = g->Sum(i, true);
+    }
+  }
   return {g->Reshape(original_)};
 }
 

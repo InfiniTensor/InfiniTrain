@@ -1392,6 +1392,23 @@ std::shared_ptr<Tensor> AddForward(const std::shared_ptr<Tensor> &a,
            , INFINI_ALL_FLOATING_TYPES)
 }
 
+// An intermediate FP32 overflow can disappear in the mathematical sum.
+// Revisit only nonfinite or cancelled columns. Compensate finite terms so
+// an input much smaller than the double accumulator is not lost again.
+__device__ __noinline__ float RecoverColumn(const float *dy, size_t rows,
+                                            size_t cols, size_t col) {
+  double sum = 0.0, correction = 0.0;
+  for (size_t row = 0; row < rows; ++row) {
+    const double x = dy[row * cols + col];
+    const double next = sum + x;
+    if (isfinite(next)) {
+      correction += fabs(sum) >= fabs(x) ? (sum - next) + x : (x - next) + sum;
+    }
+    sum = next;
+  }
+  return static_cast<float>(sum + correction);
+}
+
 // A leading broadcast over a dense suffix is a column reduction. Assign each
 // column to one thread, retaining input order and writing both gradients once.
 template <bool Symmetric>
@@ -1404,6 +1421,7 @@ __global__ void AddRowsBackward(const float *__restrict__ dy,
   for (size_t col = size_t(blockIdx.x) * blockDim.x + threadIdx.x; col < cols;
        col += size_t(gridDim.x) * blockDim.x) {
     float sum = 0.0f;
+    bool active = false;
     size_t row = 0;
 #pragma unroll 1
     for (; row + kBatch <= rows; row += kBatch) {
@@ -1414,6 +1432,7 @@ __global__ void AddRowsBackward(const float *__restrict__ dy,
 #pragma unroll
       for (int j = 0; j < kBatch; ++j) {
         dx[base + j * cols] = data[j];
+        active |= data[j] != 0.0f;
         sum += data[j];
       }
     }
@@ -1422,8 +1441,10 @@ __global__ void AddRowsBackward(const float *__restrict__ dy,
       const size_t i = row * cols + col;
       const float g = dy[i];
       dx[i] = g;
+      active |= g != 0.0f;
       sum += g;
     }
+    bool recover = !isfinite(sum);
     if constexpr (Symmetric) {
       // Symmetrize the order-dependent FP32 reduction of a dense bias.
       // The midpoint is unchanged by reversing the rows. Widen before
@@ -1433,11 +1454,14 @@ __global__ void AddRowsBackward(const float *__restrict__ dy,
       for (size_t r = rows; r != 0; --r) {
         reverse = __fadd_rn(reverse, dy[(r - 1) * cols + col]);
       }
-      if (isfinite(sum) && isfinite(reverse)) {
+      recover |= !isfinite(reverse);
+      if (!recover) {
         sum = static_cast<float>((double(sum) + double(reverse)) * 0.5);
       }
     }
-    db[col] = sum;
+    db[col] = recover || (active && sum == 0.0f)
+                  ? RecoverColumn(dy, rows, cols, col)
+                  : sum;
   }
 }
 
@@ -1455,22 +1479,30 @@ __global__ void AddRowsTiledBackward(const float *dy, float *dx, float *db,
        tile += gridDim.x * size_t(kTileCols)) {
     const size_t col = tile + x;
     float sum = 0.0f;
+    bool active = false;
     if (col < cols) {
 #pragma unroll 8
       for (size_t row = y; row < rows; row += kRowWorkers) {
         const size_t i = row * cols + col;
         const float g = dy[i];
         dx[i] = g;
+        active |= g != 0.0f;
         sum += g;
       }
     }
     partial[y][x] = sum;
+    const bool nonzero_tile = __syncthreads_or(active);
 #pragma unroll
     for (int step = kRowWorkers / 2; step; step /= 2) {
-      __syncthreads();
+      if (step != kRowWorkers / 2) __syncthreads();
       if (y < step) partial[y][x] += partial[y + step][x];
     }
-    if (!y && col < cols) db[col] = partial[0][x];
+    if (!y && col < cols) {
+      const float value = partial[0][x];
+      db[col] = !isfinite(value) || (nonzero_tile && value == 0.0f)
+                    ? RecoverColumn(dy, rows, cols, col)
+                    : value;
+    }
     __syncthreads();
   }
 }

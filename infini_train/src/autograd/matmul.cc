@@ -214,7 +214,7 @@ std::vector<std::shared_ptr<Tensor>> Matmul::Backward(
   auto operand = input1 ? input1 : input2;
   if (operand && operand->Dtype() == DataType::kBFLOAT16 &&
       grad_output->Dtype() == DataType::kFLOAT32 &&
-      !grad_output->IsContiguous() &&
+      (!grad_output->IsContiguous() || (input2 && !input2->IsContiguous())) &&
       Dispatcher::Instance().HasKernel({device, "CastStrided"})) {
     grad_output = std::make_shared<Tensor>(grad_output->To(operand->Dtype()));
   }

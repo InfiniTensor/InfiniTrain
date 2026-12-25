@@ -235,9 +235,15 @@ std::vector<std::shared_ptr<infini_train::Tensor>> CausalSelfAttention::Forward(
   const bool grouped = !prepared.empty();
   std::shared_ptr<Tensor> q, k, v;
   if (grouped) {
-    q = prepared[0];
-    k = prepared[1];
-    v = prepared[2];
+    // Keep the head axis distinct from time. This preserves the per-head
+    // dot products in backward before Expand sums the shared KV gradients.
+    q = prepared[0]->View({B, KV_local, n_rep_, T, D});
+    k = prepared[1]
+            ->View({B, KV_local, 1, D, T})
+            ->Expand({B, KV_local, n_rep_, D, T});
+    v = prepared[2]
+            ->View({B, KV_local, 1, T, D})
+            ->Expand({B, KV_local, n_rep_, T, D});
   } else {
     q = qkv->Slice(2, 0, q_size_local)->View({B, T, H_local, D});
     // k: (B, T, KV_local, D)
@@ -299,7 +305,7 @@ std::vector<std::shared_ptr<infini_train::Tensor>> CausalSelfAttention::Forward(
                             -std::numeric_limits<float>::infinity());
     }
     att = nn::function::Softmax(att, -1);
-    if (grouped) att = att->View({B, KV_local, n_rep_ * T, T});
+    if (grouped) att = att->View({B, KV_local, n_rep_, T, T});
     y = att->Matmul(v);
     if (grouped) y = y->View({B, H_local, T, D});
   }
