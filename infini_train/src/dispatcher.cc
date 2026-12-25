@@ -181,8 +181,38 @@ void WriteBack(const TensorPtr &value, const TensorPtr &destination) {
     destination->CopyFrom(value);
     return;
   }
+  const auto device = destination->GetDevice();
+  if (!Dispatcher::Instance().HasStridedCopy(device.type())) {
+    // Copy() above falls back to the host when the backend registers no
+    // strided kernel; without the same for the write direction the GetKernel
+    // below aborts. Pull the destination's storage span over, scatter into it
+    // with the CPU kernel, then push the span back. Both reads happen before
+    // the write, so a value aliasing the destination is still safe.
+    StrideFeedback::Instance().RecordFallback(
+        "HostStridedCopyInto", "missing device kernel", destination->Dims(),
+        destination->Strides());
+    if (!destination->NumElements()) return;
+    int64_t span = 1;
+    for (size_t axis = 0; axis < destination->Dims().size(); ++axis)
+      span += (destination->Dims()[axis] - 1) * destination->Strides()[axis];
+    core::DeviceGuard guard(device);
+    auto *impl = core::GetDeviceGuardImpl(device.type());
+    auto storage =
+        destination->AsStrided({span}, {1}, destination->StorageOffset());
+    auto host = std::make_shared<Tensor>(storage->To(Device()));
+    auto source =
+        std::make_shared<Tensor>(value->Detach()->Contiguous()->To(Device()));
+    impl->SynchronizeStream(impl->GetStream(device));
+    Dispatcher::Instance()
+        .GetKernel({Device::DeviceType::kCPU, "StridedCopyInto"})
+        .Call<void>(source, host->AsStrided(destination->Dims(),
+                                            destination->Strides(), 0));
+    storage->CopyFrom(*host);
+    impl->SynchronizeStream(impl->GetStream(device));
+    return;
+  }
   Dispatcher::Instance()
-      .GetKernel({destination->GetDevice().type(), "StridedCopyInto"})
+      .GetKernel({device.type(), "StridedCopyInto"})
       .Call<void>(value, destination);
 }
 

@@ -57,6 +57,10 @@ Values Sample(int64_t size, std::mt19937& rng) {
   return values;
 }
 
+bool HasStridedCopyInto(Device device) {
+  return Dispatcher::Instance().HasKernel({device.type(), "StridedCopyInto"});
+}
+
 TEST_P(RandomStrideTest, ViewChain) {
   std::mt19937 rng(3401);
   for (int trial = 0; trial < Iterations(); ++trial) {
@@ -182,8 +186,6 @@ TEST_P(RandomStrideTest, NegativeStepRejected) {
 }
 
 TEST_P(RandomStrideTest, NonContiguousGradDestination) {
-  if (!HasStridedCopyInto(GetDevice()))
-    GTEST_SKIP() << "Backend registers no StridedCopyInto";
   auto leaf = Make(GetDevice(), {2}, {1, 2});
   leaf->set_requires_grad(true);
   auto bucket = Make(GetDevice(), {5}, {-1, 0, -1, 0, -1});

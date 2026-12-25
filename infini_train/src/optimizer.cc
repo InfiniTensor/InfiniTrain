@@ -166,10 +166,27 @@ void Adam::Step() {
     auto device = param->GetDevice();
     core::DeviceGuard guard(device);
     auto target = stride::Prepare(param);
-    Dispatcher::Instance().Call<void>({device.type(), "AdamAccumulateGrad"},
-                                      stride::PrepareCopySource(grad, target),
-                                      target, m, v, learning_rate_, beta1_,
-                                      beta2_, eps_, t_);
+    if (m->Dtype() != target->Dtype() &&
+        device.type() != Device::DeviceType::kCPU &&
+        device.type() != Device::DeviceType::kCUDA) {
+      // External backends (e.g. InfiniTrain-Backends MACA) implement
+      // AdamAccumulateGrad with a single element type T for grad/param/m/v.
+      // Promote grad and param to m's dtype (FP32) on device so the backend
+      // updates FP32 moments cleanly without reinterpreting buffers, then cast
+      // the updated parameter back before WriteBack.
+      auto grad_acc = std::make_shared<Tensor>(
+          stride::PrepareCopySource(grad, target)->To(m->Dtype()));
+      auto param_acc = std::make_shared<Tensor>(target->To(m->Dtype()));
+      Dispatcher::Instance().Call<void>(
+          {device.type(), "AdamAccumulateGrad"}, grad_acc, param_acc, m, v,
+          learning_rate_, beta1_, beta2_, eps_, t_);
+      target->CopyFrom(param_acc->To(target->Dtype()));
+    } else {
+      Dispatcher::Instance().Call<void>({device.type(), "AdamAccumulateGrad"},
+                                        stride::PrepareCopySource(grad, target),
+                                        target, m, v, learning_rate_, beta1_,
+                                        beta2_, eps_, t_);
+    }
     stride::WriteBack(target, param);
   }
 }
