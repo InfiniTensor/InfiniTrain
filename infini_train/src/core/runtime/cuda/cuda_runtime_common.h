@@ -1,11 +1,14 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
 
 #include "infini_train/include/core/runtime/runtime_common.h"
+
+#include <cublasLt.h>
 
 namespace infini_train::core {
 class Stream;
@@ -56,9 +59,18 @@ class CudaBlasHandle : public BlasHandle {
   ~CudaBlasHandle() override;
 
   cublasHandle_t cublas_handle() const;
+  cublasLtHandle_t cublaslt_handle() const;
+  cudaStream_t cuda_stream() const;
+  void set_cuda_stream(cudaStream_t stream);
+  void *workspace() const;
+  size_t workspace_size() const;
 
  private:
   cublasHandle_t cublas_handle_;
+  cublasLtHandle_t cublaslt_handle_ = nullptr;
+  cudaStream_t cuda_stream_ = nullptr;
+  void *workspace_ = nullptr;
+  size_t workspace_size_ = 0;
 };
 
 }  // namespace infini_train::core::cuda

@@ -13,6 +13,7 @@ AutocastGuard::AutocastGuard(Device::DeviceType device_type,
   tls_autocast_context.enabled = true;
   tls_autocast_context.device_type = device_type;
   tls_autocast_context.autocast_dtype = autocast_dtype;
+  tls_autocast_context.shadow_cast_map = nullptr;
 }
 
 AutocastGuard::~AutocastGuard() { tls_autocast_context = saved_context_; }

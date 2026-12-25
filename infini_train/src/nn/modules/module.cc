@@ -434,7 +434,11 @@ void Module::To(DataType dtype) {
     new_parameters.emplace(name, std::make_shared<Tensor>(param->To(dtype)));
   }
   for (auto &[name, buffer] : buffers_) {
-    new_buffers.emplace(name, std::make_shared<Tensor>(buffer->To(dtype)));
+    if (IsFloatingPointDType(buffer->Dtype())) {
+      new_buffers.emplace(name, std::make_shared<Tensor>(buffer->To(dtype)));
+    } else {
+      new_buffers.emplace(name, buffer);
+    }
   }
   parameters_ = std::move(new_parameters);
   buffers_ = std::move(new_buffers);
@@ -443,6 +447,19 @@ void Module::To(DataType dtype) {
     layer->To(dtype);
   }
 }
+
+void Module::Train(bool mode) {
+  training_ = mode;
+  for (auto &[_, module] : modules_) {
+    if (module) {
+      module->Train(mode);
+    }
+  }
+}
+
+void Module::Eval() { Train(false); }
+
+bool Module::is_training() const { return training_; }
 
 void Module::Apply(std::function<void(Module *)> fn) {
   for (auto &[_, module] : modules_) {
