@@ -1,0 +1,2 @@
+T2-2-1
+InfiniTrain View / Stride / Transpose 功能开发
