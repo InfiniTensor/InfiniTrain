@@ -4,6 +4,7 @@
 
 #include "glog/logging.h"
 
+#include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
@@ -36,6 +37,16 @@ std::shared_ptr<Tensor> BackwardWeight(
   return Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
       {grad_output->GetDevice().type(), "LinearBackwardWeight"}, input,
       grad_output, transpose, in_features, out_features);
+}
+
+void BackwardWeightInto(const std::shared_ptr<Tensor> &input,
+                        const std::shared_ptr<Tensor> &grad_output,
+                        const std::shared_ptr<Tensor> &grad_weight,
+                        bool transpose, int64_t in_features,
+                        int64_t out_features, float beta) {
+  Dispatcher::Instance().Call<void>(
+      {grad_output->GetDevice().type(), "LinearBackwardWeightInto"}, input,
+      grad_output, grad_weight, transpose, in_features, out_features, beta);
 }
 
 std::shared_ptr<Tensor> BackwardBias(const std::shared_ptr<Tensor> &grad_output,
@@ -110,8 +121,31 @@ std::vector<std::shared_ptr<Tensor>> Linear::Backward(
                               in_features_, out_features_, input_dims_);
   }
   if (need_grad_weight) {
-    grad_weight = linear::BackwardWeight(input, gemm_grad, /*transpose=*/true,
-                                         in_features_, out_features_);
+    const auto device = gemm_grad->GetDevice();
+    const auto compute_dtype = input->Dtype();
+    const auto output_dtype =
+        device.type() == Device::DeviceType::kCPU
+            ? DataType::kFLOAT32
+            : ((compute_dtype == DataType::kBFLOAT16) ? DataType::kFLOAT32
+                                                      : compute_dtype);
+    const std::vector<int64_t> weight_dims = {out_features_, in_features_};
+    bool overwrite = false;
+    std::shared_ptr<Tensor> direct_target;
+    if (Dispatcher::Instance().HasKernel(
+            {device.type(), "LinearBackwardWeightInto"})) {
+      direct_target = TryAcquireDirectLeafGradTarget(
+          /*input_idx=*/1, output_dtype, weight_dims, device,
+          {input.get(), gemm_grad.get()}, &overwrite);
+    }
+    if (direct_target) {
+      linear::BackwardWeightInto(input, gemm_grad, direct_target,
+                                 /*transpose=*/true, in_features_,
+                                 out_features_, overwrite ? 0.0f : 1.0f);
+      MarkInputGradDirectlyAccumulated(/*input_idx=*/1);
+    } else {
+      grad_weight = linear::BackwardWeight(input, gemm_grad, /*transpose=*/true,
+                                           in_features_, out_features_);
+    }
   }
   if (need_grad_bias) {
     grad_bias = linear::BackwardBias(grad_output, out_features_);

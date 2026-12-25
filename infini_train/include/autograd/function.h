@@ -1,8 +1,10 @@
 #pragma once
 
 #include <stddef.h>
+#include <stdint.h>
 
 #include <functional>
+#include <initializer_list>
 #include <memory>
 #include <optional>
 #include <string>
@@ -10,6 +12,8 @@
 #include <vector>
 
 #include "infini_train/include/autocast.h"
+#include "infini_train/include/datatype.h"
+#include "infini_train/include/device.h"
 
 namespace infini_train {
 class Tensor;
@@ -126,10 +130,18 @@ class Function : public std::enable_shared_from_this<Function> {
 
  protected:
   virtual bool AcceptsMissingOutputGrads() const;
+  std::shared_ptr<Tensor> TryAcquireDirectLeafGradTarget(
+      size_t input_idx, DataType expected_dtype,
+      const std::vector<int64_t> &expected_dims, const Device &expected_device,
+      std::initializer_list<const Tensor *> forbidden_aliases,
+      bool *out_overwrite) const;
+  void MarkInputGradDirectlyAccumulated(size_t input_idx);
   FunctionCtx ctx_;
 
  private:
+  friend class AccumulateGrad;
   std::vector<std::pair<std::shared_ptr<Function>, int>> next_functions_;
+  std::vector<size_t> direct_accumulated_inputs_;
   int dependencies_number_ = 0;
   int dependencies_reached_ = 0;
   int grad_outputs_reached_ = 0;

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <initializer_list>
 #include <memory>
 #include <string>
@@ -15,8 +16,11 @@
 
 #include "infini_train/include/autocast.h"
 #include "infini_train/include/autograd/accumulate.h"
+#include "infini_train/include/autograd/function_hook.h"
+#include "infini_train/include/autograd/linear.h"
 #include "infini_train/include/autograd/loss.h"
 #include "infini_train/include/autograd/reduction.h"
+#include "infini_train/include/autograd/sparse.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
@@ -41,6 +45,10 @@ Ptr Parameter(Device device) {
                                         DataType::kFLOAT32, device);
   value->set_requires_grad(true);
   return value;
+}
+
+bool HasStridedCopyInto(Device device) {
+  return Dispatcher::Instance().HasKernel({device.type(), "StridedCopyInto"});
 }
 
 void Check(const Ptr& tensor, const std::vector<float>& reference) {
@@ -673,6 +681,135 @@ TEST_P(AutogradViewTest, SumProductOverflow) {
                                        seed, dims, int64_t{1}, false),
       "reduction product overflow");
 }
+struct CountingPostHook final : autograd::PostAccumulateGradHook {
+  explicit CountingPostHook(int* count) : count_(count) {}
+  void operator()(const Ptr&) override { ++(*count_); }
+  int* count_;
+};
+
+TEST_P(AutogradViewTest, DirectWeightGradAccumulationLinear) {
+  auto device = GetDevice();
+  auto weight =
+      Samples(device, {1, 2, 3, 4, 5, 6})->View({2, 3})->RequiresGrad();
+  int post_hook_calls = 0;
+  weight->RegisterPostAccumulateGradHook(
+      std::make_shared<CountingPostHook>(&post_hook_calls));
+
+  auto x1 = Samples(device, {1, 0, 2, 3, 1, 0})->View({2, 3});
+  auto x2 = Samples(device, {0, 2, 1, 1, 3, 2})->View({2, 3});
+  auto g1 = Samples(device, {1, 2, 3, 4})->View({2, 2});
+  auto g2 = Samples(device, {2, 1, 0, 3})->View({2, 2});
+
+  auto run_linear = [&](const Ptr& x, const Ptr& go) {
+    auto out = std::make_shared<autograd::Linear>()->Apply({x, weight}).at(0);
+    out->Backward(go);
+  };
+
+  run_linear(x1, g1);
+  ASSERT_NE(weight->grad(), nullptr);
+  const void* grad_ptr = weight->grad()->DataPtr();
+  EXPECT_EQ(post_hook_calls, 1);
+  // dW1 = g1^T * x1 = [[1,3],[2,4]] * [[1,0,2],[3,1,0]] = [[10,3,2],[14,4,4]]
+  Check(weight->grad(), {10, 3, 2, 14, 4, 4});
+
+  run_linear(x2, g2);
+  EXPECT_EQ(weight->grad()->DataPtr(), grad_ptr);
+  EXPECT_EQ(post_hook_calls, 2);
+  // dW2 = g2^T * x2 = [[2,0],[1,3]] * [[0,2,1],[1,3,2]] = [[0,4,2],[3,11,7]]
+  Check(weight->grad(), {10, 7, 4, 17, 15, 11});
+
+  weight->MarkGradOverwriteOnNextAccum();
+  run_linear(x2, g2);
+  EXPECT_EQ(weight->grad()->DataPtr(), grad_ptr);
+  EXPECT_EQ(post_hook_calls, 3);
+  Check(weight->grad(), {0, 4, 2, 3, 11, 7});
+
+  if (device.IsCUDA()) {
+    auto w_bf =
+        Samples(device, {1, 2, 3, 4, 5, 6})->View({2, 3})->RequiresGrad();
+    auto g1_bf = std::make_shared<Tensor>(g1->To(DataType::kBFLOAT16));
+    auto g2_bf = std::make_shared<Tensor>(g2->To(DataType::kBFLOAT16));
+    Ptr out1, out2;
+    {
+      AutocastGuard guard(device.type(), DataType::kBFLOAT16);
+      out1 = std::make_shared<autograd::Linear>()->Apply({x1, w_bf}).at(0);
+    }
+    out1->Backward(g1_bf);
+    ASSERT_NE(w_bf->grad(), nullptr);
+    const void* bf_ptr = w_bf->grad()->DataPtr();
+    {
+      AutocastGuard guard(device.type(), DataType::kBFLOAT16);
+      out2 = std::make_shared<autograd::Linear>()->Apply({x2, w_bf}).at(0);
+    }
+    out2->Backward(g2_bf);
+    EXPECT_EQ(w_bf->grad()->DataPtr(), bf_ptr);
+    Check(w_bf->grad(), {10, 7, 4, 17, 15, 11});
+  }
+}
+
+TEST_P(AutogradViewTest, DirectWeightGradAccumulationEmbeddingAndTied) {
+  auto device = GetDevice();
+  auto weight =
+      Samples(device, {1, 2, 3, 4, 5, 6})->View({3, 2})->RequiresGrad();
+  int post_hook_calls = 0;
+  weight->RegisterPostAccumulateGradHook(
+      std::make_shared<CountingPostHook>(&post_hook_calls));
+
+  auto make_ids = [&](std::initializer_list<int64_t> vals) {
+    Tensor host({static_cast<int64_t>(vals.size())}, DataType::kINT64);
+    std::memcpy(host.DataPtr(), vals.begin(), vals.size() * sizeof(int64_t));
+    return std::make_shared<Tensor>(host.To(device));
+  };
+  auto ids1 = make_ids({0, 2});
+  auto ids2 = make_ids({2, 1});
+  auto g1 = Samples(device, {1, 2, 3, 4})->View({2, 2});
+  auto g2 = Samples(device, {5, 6, 7, 8})->View({2, 2});
+
+  std::make_shared<autograd::Embedding>()
+      ->Apply({ids1, weight})
+      .at(0)
+      ->Backward(g1);
+  ASSERT_NE(weight->grad(), nullptr);
+  const void* grad_ptr = weight->grad()->DataPtr();
+  EXPECT_EQ(post_hook_calls, 1);
+  Check(weight->grad(), {1, 2, 0, 0, 3, 4});
+
+  std::make_shared<autograd::Embedding>()
+      ->Apply({ids2, weight})
+      .at(0)
+      ->Backward(g2);
+  EXPECT_EQ(weight->grad()->DataPtr(), grad_ptr);
+  EXPECT_EQ(post_hook_calls, 2);
+  Check(weight->grad(), {1, 2, 7, 8, 8, 10});
+
+  weight->MarkGradOverwriteOnNextAccum();
+  std::make_shared<autograd::Embedding>()
+      ->Apply({ids2, weight})
+      .at(0)
+      ->Backward(g2);
+  EXPECT_EQ(weight->grad()->DataPtr(), grad_ptr);
+  EXPECT_EQ(post_hook_calls, 3);
+  Check(weight->grad(), {0, 0, 7, 8, 5, 6});
+
+  // Tied embedding + linear sharing a single leaf weight across two microsteps.
+  auto tied = Samples(device, {1, 2, 3, 4, 5, 6})->View({3, 2})->RequiresGrad();
+  auto run_tied = [&](const Ptr& ids, const Ptr& go) {
+    auto emb =
+        std::make_shared<autograd::Embedding>()->Apply({ids, tied}).at(0);
+    auto logits =
+        std::make_shared<autograd::Linear>()->Apply({emb, tied}).at(0);
+    logits->Backward(go);
+  };
+  auto go_tied = Samples(device, {1, 0, 0, 0, 1, 0})->View({2, 3});
+  run_tied(ids1, go_tied);
+  ASSERT_NE(tied->grad(), nullptr);
+  const void* tied_ptr = tied->grad()->DataPtr();
+  Check(tied->grad(), {2, 4, 5, 6, 3, 4});
+  run_tied(ids1, go_tied);
+  EXPECT_EQ(tied->grad()->DataPtr(), tied_ptr);
+  Check(tied->grad(), {4, 8, 10, 12, 6, 8});
+}
+
 INFINI_TRAIN_REGISTER_TEST(AutogradViewTest);
 }  // namespace
 }  // namespace infini_train::test

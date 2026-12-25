@@ -63,6 +63,8 @@ StrideFeedback &StrideFeedback::Instance() {
       feedback.RegisterWrites({device, "StridedCopyInto"}, {1});
       feedback.RegisterWrites({device, "AccumulateGrad"}, {2});
       feedback.RegisterWrites({device, "AdamAccumulateGrad"}, {1, 2, 3});
+      feedback.RegisterWrites({device, "LinearBackwardWeightInto"}, {2});
+      feedback.RegisterWrites({device, "EmbeddingBackwardInto"}, {2});
     }
     return true;
   }();

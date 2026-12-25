@@ -98,11 +98,12 @@ __global__ void EmbeddingBackwardKernel(const int64_t *input_ptr,
   }
 }
 
-std::shared_ptr<Tensor> EmbeddingBackward(
-    const std::shared_ptr<Tensor> &input,
-    const std::vector<int64_t> &weight_dims,
-    const std::shared_ptr<Tensor> &grad_output) {
+void EmbeddingBackwardInto(const std::shared_ptr<Tensor> &input,
+                           const std::shared_ptr<Tensor> &grad_output,
+                           const std::shared_ptr<Tensor> &grad_weight,
+                           bool overwrite) {
   CHECK(input->Dtype() == DataType::kINT64);
+  const auto &weight_dims = grad_weight->Dims();
   CHECK_EQ(weight_dims.size(), 2);
   auto device = input->GetDevice();
   const auto &cuda_stream =
@@ -118,10 +119,11 @@ std::shared_ptr<Tensor> EmbeddingBackward(
     CHECK_EQ(input->Dims()[idx], grad_output->Dims()[idx]);
   }
   CHECK_EQ(*grad_output->Dims().rbegin(), embedding_dim);
+  CHECK(grad_weight->Dtype() == grad_output->Dtype());
+  CHECK(grad_weight->GetDevice() == grad_output->GetDevice());
+  CHECK(grad_weight->IsContiguous()) << __func__;
 
   auto dtype = grad_output->Dtype();
-  auto grad_weight =
-      std::make_shared<Tensor>(weight_dims, dtype, grad_output->GetDevice());
   const int num_tokens = input->NumElements();
   const int threads_per_block = 256;
   const int num_blocks =
@@ -130,7 +132,9 @@ std::shared_ptr<Tensor> EmbeddingBackward(
   core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
       dtype,
       [=]<typename T>() {
-        grad_weight->Fill(0.0);
+        if (overwrite) {
+          grad_weight->Fill(0.0);
+        }
         EmbeddingBackwardKernel<<<num_blocks, threads_per_block, 0,
                                   cuda_stream>>>(
             static_cast<const int64_t *>(input->DataPtr()),
@@ -138,8 +142,16 @@ std::shared_ptr<Tensor> EmbeddingBackward(
             static_cast<T *>(grad_weight->DataPtr()), num_tokens, embedding_dim,
             vocab_size);
       },
-      "CUDA EmbeddingBackward");
+      "CUDA EmbeddingBackwardInto");
+}
 
+std::shared_ptr<Tensor> EmbeddingBackward(
+    const std::shared_ptr<Tensor> &input,
+    const std::vector<int64_t> &weight_dims,
+    const std::shared_ptr<Tensor> &grad_output) {
+  auto grad_weight = std::make_shared<Tensor>(weight_dims, grad_output->Dtype(),
+                                              grad_output->GetDevice());
+  EmbeddingBackwardInto(input, grad_output, grad_weight, /*overwrite=*/true);
   return grad_weight;
 }
 }  // namespace infini_train::kernels::cuda
@@ -150,5 +162,6 @@ std::shared_ptr<Tensor> EmbeddingBackward(
 
 REGISTER_CUDA_EMBEDDING_KERNEL(EmbeddingForward)
 REGISTER_CUDA_EMBEDDING_KERNEL(EmbeddingBackward)
+REGISTER_CUDA_EMBEDDING_KERNEL(EmbeddingBackwardInto)
 
 #undef REGISTER_CUDA_EMBEDDING_KERNEL

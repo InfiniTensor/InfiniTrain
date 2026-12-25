@@ -40,11 +40,12 @@ std::shared_ptr<Tensor> EmbeddingForward(
   return output;
 }
 
-std::shared_ptr<Tensor> EmbeddingBackward(
-    const std::shared_ptr<Tensor> &input,
-    const std::vector<int64_t> &weight_dims,
-    const std::shared_ptr<Tensor> &grad_output) {
+void EmbeddingBackwardInto(const std::shared_ptr<Tensor> &input,
+                           const std::shared_ptr<Tensor> &grad_output,
+                           const std::shared_ptr<Tensor> &grad_weight,
+                           bool overwrite) {
   CHECK(input->Dtype() == DataType::kINT64);
+  const auto &weight_dims = grad_weight->Dims();
   CHECK_EQ(weight_dims.size(), 2);
   const int embedding_dim = weight_dims[1];
   CHECK_EQ(input->Dims().size() + 1, grad_output->Dims().size());
@@ -52,9 +53,12 @@ std::shared_ptr<Tensor> EmbeddingBackward(
     CHECK_EQ(input->Dims()[idx], grad_output->Dims()[idx]);
   }
   CHECK_EQ(*grad_output->Dims().rbegin(), embedding_dim);
+  CHECK(grad_weight->Dtype() == DataType::kFLOAT32);
+  CHECK(grad_weight->IsContiguous()) << __func__;
 
-  auto grad_weight = std::make_shared<Tensor>(weight_dims, DataType::kFLOAT32);
-  grad_weight->Fill(0.0);
+  if (overwrite) {
+    grad_weight->Fill(0.0);
+  }
 
   for (int i = 0; i < input->NumElements(); ++i) {
     int idx =
@@ -65,6 +69,14 @@ std::shared_ptr<Tensor> EmbeddingBackward(
               grad_output->DataPtr())[i * embedding_dim + j];
     }
   }
+}
+
+std::shared_ptr<Tensor> EmbeddingBackward(
+    const std::shared_ptr<Tensor> &input,
+    const std::vector<int64_t> &weight_dims,
+    const std::shared_ptr<Tensor> &grad_output) {
+  auto grad_weight = std::make_shared<Tensor>(weight_dims, DataType::kFLOAT32);
+  EmbeddingBackwardInto(input, grad_output, grad_weight, /*overwrite=*/true);
   return grad_weight;
 }
 
@@ -76,5 +88,6 @@ std::shared_ptr<Tensor> EmbeddingBackward(
 
 REGISTER_CPU_EMBEDDING_KERNEL(EmbeddingForward)
 REGISTER_CPU_EMBEDDING_KERNEL(EmbeddingBackward)
+REGISTER_CPU_EMBEDDING_KERNEL(EmbeddingBackwardInto)
 
 #undef REGISTER_CPU_EMBEDDING_KERNEL

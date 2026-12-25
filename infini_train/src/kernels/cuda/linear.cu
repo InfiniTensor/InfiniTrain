@@ -268,10 +268,11 @@ std::shared_ptr<Tensor> LinearBackwardInput(
   return grad_input;
 }
 
-std::shared_ptr<Tensor> LinearBackwardWeight(
-    const std::shared_ptr<Tensor> &input,
-    const std::shared_ptr<Tensor> &grad_output, bool transpose,
-    int64_t in_features, int64_t out_features) {
+void LinearBackwardWeightInto(const std::shared_ptr<Tensor> &input,
+                              const std::shared_ptr<Tensor> &grad_output,
+                              const std::shared_ptr<Tensor> &grad_weight,
+                              bool transpose, int64_t in_features,
+                              int64_t out_features, float beta) {
   const auto &grad_output_dims = grad_output->Dims();
   CHECK_GE(grad_output_dims.size(), 2);
   const int64_t bs =
@@ -285,17 +286,16 @@ std::shared_ptr<Tensor> LinearBackwardWeight(
           ? grad_output
           : std::make_shared<Tensor>(grad_output->To(compute_dtype));
 
-  // FIXME(cx): output dtype promotion is a temporary hack; revisit when
-  // autograd/autocast is fixed.
   auto output_dtype = (compute_dtype == DataType::kBFLOAT16)
                           ? DataType::kFLOAT32
                           : compute_dtype;
   const std::vector<int64_t> weight_dims =
       transpose ? std::vector<int64_t>{out_features, in_features}
                 : std::vector<int64_t>{in_features, out_features};
-  // No Fill(0) needed: cuBLAS beta=0.0f fully overwrites output.
-  auto grad_weight = std::make_shared<Tensor>(weight_dims, output_dtype,
-                                              grad_output->GetDevice());
+  CHECK(grad_weight->Dims() == weight_dims);
+  CHECK(grad_weight->Dtype() == output_dtype);
+  CHECK(grad_weight->GetDevice() == grad_output->GetDevice());
+  CHECK(grad_weight->IsContiguous()) << __func__;
 
   // - if transpose:
   // d_weight = d_output.T * input --> d_weight.T = input.T * d_output
@@ -311,7 +311,6 @@ std::shared_ptr<Tensor> LinearBackwardWeight(
   auto input_matrix = Matrix(__func__, input, true);
   auto grad_output_promoted_matrix =
       Matrix(__func__, grad_output_promoted, true);
-  CHECK(grad_weight->IsContiguous()) << __func__;
   const auto &left = transpose ? input_matrix : grad_output_promoted_matrix;
   const auto &right = transpose ? grad_output_promoted_matrix : input_matrix;
 
@@ -330,12 +329,31 @@ std::shared_ptr<Tensor> LinearBackwardWeight(
           .C = grad_weight->DataPtr(),
           .ldc = static_cast<int>(transpose ? in_features : out_features),
           .alpha = 1.0f,
-          .beta = 0.0f,
+          .beta = beta,
           .batch_count = 1,
           .input_dtype = compute_dtype,
           .output_dtype = output_dtype,
       });
+}
 
+std::shared_ptr<Tensor> LinearBackwardWeight(
+    const std::shared_ptr<Tensor> &input,
+    const std::shared_ptr<Tensor> &grad_output, bool transpose,
+    int64_t in_features, int64_t out_features) {
+  auto compute_dtype = input->Dtype();
+  // FIXME(cx): output dtype promotion is a temporary hack; revisit when
+  // autograd/autocast is fixed.
+  auto output_dtype = (compute_dtype == DataType::kBFLOAT16)
+                          ? DataType::kFLOAT32
+                          : compute_dtype;
+  const std::vector<int64_t> weight_dims =
+      transpose ? std::vector<int64_t>{out_features, in_features}
+                : std::vector<int64_t>{in_features, out_features};
+  // No Fill(0) needed: cuBLAS beta=0.0f fully overwrites output.
+  auto grad_weight = std::make_shared<Tensor>(weight_dims, output_dtype,
+                                              grad_output->GetDevice());
+  LinearBackwardWeightInto(input, grad_output, grad_weight, transpose,
+                           in_features, out_features, /*beta=*/0.0f);
   return grad_weight;
 }
 
@@ -403,6 +421,7 @@ std::shared_ptr<Tensor> LinearBackwardBias(
 REGISTER_CUDA_LINEAR_KERNEL(LinearForward)
 REGISTER_CUDA_LINEAR_KERNEL(LinearBackwardInput)
 REGISTER_CUDA_LINEAR_KERNEL(LinearBackwardWeight)
+REGISTER_CUDA_LINEAR_KERNEL(LinearBackwardWeightInto)
 REGISTER_CUDA_LINEAR_KERNEL(LinearBackwardBias)
 
 #undef REGISTER_CUDA_LINEAR_KERNEL
