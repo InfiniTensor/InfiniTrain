@@ -1,6 +1,7 @@
 #include "infini_train/include/autograd/function.h"
 
 #include <ostream>
+#include <unordered_set>
 
 #include "glog/logging.h"
 
@@ -11,6 +12,7 @@
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/layout.h"
 #include "infini_train/include/tensor.h"
 #include "infini_train/include/utils/precision_check_config.h"
 #include "infini_train/include/utils/precision_checker.h"
@@ -46,6 +48,8 @@ std::vector<std::shared_ptr<Tensor>> FunctionCtx::GetSavedTensors() const {
   saved_tensors.reserve(saved_tensor_entries_.size());
   for (const auto &entry : saved_tensor_entries_) {
     if (entry.tensor) {
+      CHECK_EQ(entry.version, entry.tensor->StorageVersion())
+          << "Saved tensor modified in-place through an alias";
       saved_tensors.push_back(entry.tensor);
     } else if (entry.unpack) {
       saved_tensors.push_back(entry.unpack(entry.hook_state));
@@ -110,6 +114,7 @@ void FunctionCtx::SaveVariables(
     }
     auto tensor_to_save = is_output ? tensor->Detach() : tensor;
     if (tls_saved_tensor_hooks.empty()) {
+      entry.version = tensor_to_save->StorageVersion();
       entry.tensor = std::move(tensor_to_save);
     } else {
       const auto &hooks = tls_saved_tensor_hooks.back();
@@ -214,6 +219,11 @@ std::vector<std::shared_ptr<Tensor>> Function::Apply(
     // before saving this Function's tensors and propagating output metadata.
     autograd::PropagateRequiresGradGuard no_propagate(false);
     // no_grad in autograd.Function.Forward()
+    // Preserve edges to original tensors. Dense-only kernels receive the
+    // same packed values in both Forward and SetupContext.
+    for (size_t i = 0; i < compute_inputs.size(); ++i) {
+      compute_inputs[i] = TensorLayout::Prepare(compute_inputs[i], type_, i);
+    }
     output_tensors = Forward(compute_inputs);
     SetupContext(compute_inputs, output_tensors);
   }
@@ -302,6 +312,27 @@ std::vector<std::shared_ptr<Tensor>> Function::Apply(
   return output_tensors;
 }
 
+// Count only edges reachable from this loss. Creating an unused view
+// (including an inspection copy) must not stall an unrelated backward pass.
+void Function::PrepareBackward() {
+  std::unordered_set<Function *> seen{this};
+  std::vector<Function *> pending{this};
+  dependencies_number_ = 0;
+  while (!pending.empty()) {
+    auto *node = pending.back();
+    pending.pop_back();
+    for (const auto &edge : node->next_functions_) {
+      auto *child = edge.first.get();
+      if (!child) continue;
+      if (seen.insert(child).second) {
+        child->dependencies_number_ = 0;
+        pending.push_back(child);
+      }
+      child->IncreaseDependenciesNumber();
+    }
+  }
+}
+
 void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
                                int grad_output_idx) {
   auto device = grad_output->GetDevice();
@@ -312,16 +343,39 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
   if (grad_outputs_.empty()) {
     grad_outputs_.resize(1, nullptr);
   }
+  const bool rotary = type_ == "PackedRotaryFunction";
+  const bool accepts_strides =
+      (rotary && !grad_outputs_.at(grad_output_idx)) ||
+      (dependencies_number_ <= 1 &&
+       (type_ == "TransposeFunction" || type_ == "PermuteFunction" ||
+        type_ == "SplitFunction" || type_ == "SliceFunction" ||
+        type_ == "LayoutCopyFunction" || type_ == "NoOpFunction" ||
+        (type_ == "MatmulFunction" &&
+         device.type() == Device::DeviceType::kCUDA)));
+  if (!accepts_strides && !grad_output->IsContiguous()) {
+    StrideFeedback::Record(type_, *grad_output, true,
+                           "dense gradient boundary");
+    grad_output = TensorLayout::Materialize(*grad_output);
+  }
   if (!grad_outputs_.at(grad_output_idx)) {
+    // A view backward may return an alias of another branch's gradient.
+    if (!rotary && dependencies_number_ > 1 && grad_output.use_count() > 1)
+      grad_output = TensorLayout::Materialize(*grad_output);
     grad_outputs_[grad_output_idx] = std::move(grad_output);
     ++grad_outputs_reached_;
   } else {
+    // A multi-output node need not copy disjoint gradients. Only the
+    // second contribution to the same output needs a writable buffer.
+    auto &stored = grad_outputs_.at(grad_output_idx);
+    if (rotary) stored = TensorLayout::Materialize(*stored);
     auto kernel =
         Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
     kernel.Call<void>(grad_output, 1.0f, grad_outputs_.at(grad_output_idx));
   }
   ++dependencies_reached_;
-  if (grad_outputs_reached_ == grad_outputs_.size() &&
+  // Unused split or rotary heads contribute zero when all live edges arrived.
+  if ((grad_outputs_reached_ == grad_outputs_.size() ||
+       type_ == "SplitFunction" || type_ == "PackedRotaryFunction") &&
       (dependencies_reached_ == dependencies_number_ ||
        dependencies_number_ == 0)) {
     // Call backward pre-hooks

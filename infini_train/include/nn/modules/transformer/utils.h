@@ -3,11 +3,17 @@
 #include <cstdint>
 #include <memory>
 #include <tuple>
+#include <vector>
 
 #include "infini_train/include/device.h"
 #include "infini_train/include/tensor.h"
 
 namespace infini_train {
+// Returns {Q, K, V} in BHTD layout or an empty vector for the generic path.
+std::vector<std::shared_ptr<Tensor>> TryPackedRotary(
+    const std::shared_ptr<Tensor> &packed, const std::shared_ptr<Tensor> &freqs,
+    int64_t heads, int64_t groups);
+
 // RoPE helper method
 std::shared_ptr<Tensor> PrecomputeFreqsCis(int64_t dim, int64_t end,
                                            float theta = 10000.0f,

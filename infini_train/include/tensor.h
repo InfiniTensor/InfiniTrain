@@ -48,11 +48,20 @@ class TensorBuffer {
 
   Device GetDevice() const;
   size_t Size() const;
+  size_t version() const;
+  void BumpVersion();
 
  private:
   Device device_;
   size_t size_ = 0;
+  size_t version_ = 0;
   void *data_ = nullptr;
+};
+
+struct MatrixLayout {
+  bool transposed;
+  int leading_dim;
+  int64_t batch_stride;
 };
 
 class Tensor : public std::enable_shared_from_this<Tensor> {
@@ -81,6 +90,13 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   size_t SizeInBytes() const;
 
   const std::vector<int64_t> &Dims() const;
+  // Strides and StorageOffset are in elements. The legacy raw buffer
+  // constructor and SetData take byte offsets for packed DDP buffers.
+  const std::vector<int64_t> &Strides() const;
+  size_t StorageOffset() const;
+  size_t StorageVersion() const;
+  bool SharesStorage(const Tensor &other) const;
+  std::optional<MatrixLayout> GemmLayout() const;
   size_t NumElements() const;
   DataType Dtype() const;
 
@@ -151,12 +167,13 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
 
   std::shared_ptr<Tensor> RepeatInterleave(int64_t repeat, int64_t dim);
 
+  std::shared_ptr<Tensor> Narrow(int64_t dim, int64_t start, int64_t length);
+  std::shared_ptr<Tensor> Permute(const std::vector<int64_t> &order);
+  std::shared_ptr<Tensor> Expand(const std::vector<int64_t> &dims);
+  std::vector<std::shared_ptr<Tensor>> Chunk(int chunks, int dim = 0);
+  std::shared_ptr<Tensor> Reshape(const std::vector<int64_t> &dims);
   std::shared_ptr<Tensor> View(const std::vector<int64_t> &dims);
   std::shared_ptr<Tensor> Contiguous();
-  // FIXME: Currently returns true unconditionally. Requires stride tracking in
-  // the Tensor class before this can be implemented correctly. The guard in
-  // elementwise.cu ensures non-contiguous tensors fall back to the broadcast
-  // path until this is resolved.
   bool IsContiguous() const;
   std::shared_ptr<Tensor> Flatten(int64_t start = 0, int64_t end = -1);
   std::shared_ptr<Tensor> Squeeze(int64_t dim);
@@ -243,7 +260,9 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
                               std::optional<bool> sci_mode = std::nullopt);
 
  private:
+  friend class TensorLayout;
   std::shared_ptr<TensorBuffer> buffer_;
+  std::vector<int64_t> strides_;
   size_t offset_ = 0;
   std::vector<int64_t> dims_;
   size_t num_elements_ = 0;

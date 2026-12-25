@@ -1,6 +1,7 @@
 #include "infini_train/include/nn/modules/transformer/utils.h"
 
 #include <cmath>
+#include <cstdlib>
 #include <limits>
 #include <memory>
 #include <ostream>
@@ -10,11 +11,77 @@
 
 #include "glog/logging.h"
 
+#include "infini_train/include/autograd/function.h"
 #include "infini_train/include/datatype.h"
+#include "infini_train/include/dispatcher.h"
+#include "infini_train/include/layout.h"
 #include "infini_train/include/nn/functional.h"
 #include "infini_train/include/nn/init.h"
 
 namespace infini_train {
+namespace {
+using Tensors = std::vector<std::shared_ptr<Tensor>>;
+class PackedRotary final : public autograd::Function {
+ public:
+  PackedRotary(int64_t heads, int64_t groups)
+      : Function("PackedRotaryFunction"), heads_(heads), groups_(groups) {}
+
+  Tensors Forward(const Tensors &inputs) override {
+    dims_ = inputs[0]->Dims();
+    ctx_.SaveForBackward({inputs[1]});
+    return Dispatcher::Instance().Call<Tensors>(
+        {inputs[0]->GetDevice().type(), "PackedRotaryForward"}, inputs[0],
+        inputs[1], heads_, groups_);
+  }
+  Tensors Backward(const Tensors &outputs) override {
+    auto freqs = ctx_.GetSavedTensors().at(0);
+    auto grads = outputs;
+    for (auto &grad : grads) {
+      if (!grad) continue;
+      CHECK(grad->GetDevice() == freqs->GetDevice());
+      CHECK(grad->Dims() ==
+            std::vector<int64_t>({dims_[0], heads_, dims_[1],
+                                  dims_[2] / (heads_ + 2 * groups_)}));
+      if (grad->Dtype() != DataType::kFLOAT32)
+        grad = std::make_shared<Tensor>(grad->To(DataType::kFLOAT32));
+    }
+    return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+                {freqs->GetDevice().type(), "PackedRotaryBackward"}, grads,
+                freqs, dims_, heads_, groups_),
+            nullptr};
+  }
+
+ private:
+  int64_t heads_, groups_;
+  std::vector<int64_t> dims_;
+};
+}  // namespace
+
+std::vector<std::shared_ptr<Tensor>> TryPackedRotary(
+    const std::shared_ptr<Tensor> &packed, const std::shared_ptr<Tensor> &freqs,
+    int64_t heads, int64_t groups) {
+  if (!packed || !freqs ||
+      packed->GetDevice().type() != Device::DeviceType::kCUDA ||
+      packed->GetDevice() != freqs->GetDevice() || freqs->requires_grad() ||
+      freqs->Dtype() != DataType::kFLOAT32 ||
+      (packed->Dtype() != DataType::kFLOAT32 &&
+       packed->Dtype() != DataType::kBFLOAT16) ||
+      !packed->IsContiguous() || !freqs->IsContiguous() ||
+      StrideFeedback::DenseRequired() ||
+      std::getenv("INFINITRAIN_DISABLE_PACKED_ROTARY"))
+    return {};
+  const auto &d = packed->Dims();
+  if (d.size() != 3 || !packed->NumElements() || groups <= 0 || heads <= 0 ||
+      heads % groups || heads > d[2] || groups > (d[2] - heads) / 2 ||
+      d[2] % (heads + 2 * groups))
+    return {};
+  const int64_t width = d[2] / (heads + 2 * groups);
+  if (width % 2 || freqs->NumElements() != d[1] * width) return {};
+  StrideFeedback::Record("PackedRotary", *packed, false,
+                         "rotate and group heads");
+  return std::make_shared<PackedRotary>(heads, groups)->Apply({packed, freqs});
+}
+
 std::shared_ptr<Tensor> PrecomputeFreqsCis(int64_t dim, int64_t end,
                                            float theta, bool use_scaled,
                                            Device device) {

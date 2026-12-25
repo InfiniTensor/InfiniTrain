@@ -118,7 +118,11 @@ __device__ __forceinline__ T Cos(const T &x) {
 template <typename T>
 __device__ __forceinline__ T Tanh(const T &x) {
   if constexpr (std::is_same_v<T, nv_bfloat16> || std::is_same_v<T, half>) {
+#if CUDART_VERSION >= 12080
     return htanh(x);
+#else
+    return static_cast<T>(tanhf(static_cast<float>(x)));
+#endif
   } else if constexpr (std::is_same_v<T, float>) {
     return tanhf(x);
   } else {

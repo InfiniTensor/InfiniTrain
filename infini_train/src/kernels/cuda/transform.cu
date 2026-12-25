@@ -12,6 +12,7 @@
 
 #include "infini_train/src/core/runtime/cuda/cuda_dispatch.h"
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
+#include "infini_train/src/kernels/cuda/common/strides.cuh"
 
 namespace infini_train::kernels::cuda {
 
@@ -534,7 +535,8 @@ std::shared_ptr<Tensor> MaskBackward(const std::shared_ptr<Tensor> &grad_output,
 template <typename T>
 __global__ void RepeatInterleaveForwardKernel(const T *input, T *output,
                                               int64_t outer, int64_t dim_size,
-                                              int64_t inner, int64_t repeat) {
+                                              int64_t inner, int64_t repeat,
+                                              IndexPlan plan) {
   int64_t idx = blockIdx.x * blockDim.x + threadIdx.x;
   int64_t total = outer * dim_size * repeat * inner;
   if (idx >= total) {
@@ -547,7 +549,7 @@ __global__ void RepeatInterleaveForwardKernel(const T *input, T *output,
   int64_t o = i / (dim_size * repeat);
   int64_t di = (i / repeat) % dim_size;
 
-  output[idx] = input[(o * dim_size + di) * inner + j];
+  output[idx] = input[PhysicalIndex((o * dim_size + di) * inner + j, plan)];
 }
 
 std::shared_ptr<Tensor> RepeatInterleaveForward(
@@ -586,8 +588,8 @@ std::shared_ptr<Tensor> RepeatInterleaveForward(
         RepeatInterleaveForwardKernel<<<num_blocks, threads_per_block, 0,
                                         cuda_stream>>>(
             static_cast<const T *>(input->DataPtr()),
-            static_cast<T *>(output->DataPtr()), outer, dim_size, inner,
-            repeat);
+            static_cast<T *>(output->DataPtr()), outer, dim_size, inner, repeat,
+            MakeIndexPlan(*input));
       },
       "CUDA RepeatInterleaveForward");
 

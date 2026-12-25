@@ -97,21 +97,23 @@ std::shared_ptr<Tensor> LinearForward(const std::shared_ptr<Tensor> &input,
   // When bs==1 and fp32, use cublasSgemv (more efficient than GEMM for
   // matrix-vector). cublasSgemv does not support bf16, so bf16 falls through to
   // Gemm.
-  if (bs == 1 && dtype == DataType::kFLOAT32) {
-    SgemvCuda(
-        device,
-        SgemvParams{
-            .trans = transpose ? GemmTranspose::kTranspose
-                               : GemmTranspose::kNoTranspose,
-            .m = static_cast<int>(transpose ? in_features : out_features),
-            .n = static_cast<int>(transpose ? out_features : in_features),
-            .A = static_cast<const float *>(weight->DataPtr()),
-            .lda = static_cast<int>(transpose ? in_features : out_features),
-            .x = static_cast<const float *>(input->DataPtr()),
-            .y = static_cast<float *>(output->DataPtr()),
-            .alpha = 1.0f,
-            .beta = beta,
-        });
+  const auto weight_layout = weight->GemmLayout().value();
+  const auto input_layout = input->GemmLayout().value();
+  if (weight->IsContiguous() && input->IsContiguous() && bs == 1 &&
+      dtype == DataType::kFLOAT32) {
+    SgemvCuda(device,
+              SgemvParams{
+                  .trans = transpose ? GemmTranspose::kTranspose
+                                     : GemmTranspose::kNoTranspose,
+                  .m = static_cast<int>(transpose ? in_features : out_features),
+                  .n = static_cast<int>(transpose ? out_features : in_features),
+                  .A = static_cast<const float *>(weight->DataPtr()),
+                  .lda = weight_layout.leading_dim,
+                  .x = static_cast<const float *>(input->DataPtr()),
+                  .y = static_cast<float *>(output->DataPtr()),
+                  .alpha = 1.0f,
+                  .beta = beta,
+              });
   } else {
     // cuBLAS is colmun-major
     // - if a is transposed:
@@ -129,16 +131,18 @@ std::shared_ptr<Tensor> LinearForward(const std::shared_ptr<Tensor> &input,
     Dispatcher::Instance().Call<void>(
         {device.type(), "Gemm"}, device,
         GemmParams{
-            .trans_a = transpose ? GemmTranspose::kTranspose
-                                 : GemmTranspose::kNoTranspose,
-            .trans_b = GemmTranspose::kNoTranspose,
+            .trans_a = (transpose != weight_layout.transposed)
+                           ? GemmTranspose::kTranspose
+                           : GemmTranspose::kNoTranspose,
+            .trans_b = input_layout.transposed ? GemmTranspose::kTranspose
+                                               : GemmTranspose::kNoTranspose,
             .m = static_cast<int>(out_features),
             .n = static_cast<int>(bs),
             .k = static_cast<int>(in_features),
             .A = weight->DataPtr(),
-            .lda = static_cast<int>(transpose ? in_features : out_features),
+            .lda = weight_layout.leading_dim,
             .B = input->DataPtr(),
-            .ldb = static_cast<int>(in_features),
+            .ldb = input_layout.leading_dim,
             .C = output->DataPtr(),
             .ldc = static_cast<int>(out_features),
             .alpha = 1.0f,
@@ -202,7 +206,9 @@ std::shared_ptr<Tensor> LinearBackwardInput(
   // When bs==1 and fp32, use cublasSgemv (more efficient than GEMM for
   // matrix-vector). cublasSgemv does not support bf16, so bf16 falls through to
   // Gemm.
-  if (bs == 1 && compute_dtype == DataType::kFLOAT32) {
+  const auto weight_layout = weight->GemmLayout().value();
+  if (weight->IsContiguous() && bs == 1 &&
+      compute_dtype == DataType::kFLOAT32) {
     SgemvCuda(
         grad_output->GetDevice(),
         SgemvParams{
@@ -211,7 +217,7 @@ std::shared_ptr<Tensor> LinearBackwardInput(
             .m = static_cast<int>(transpose ? in_features : out_features),
             .n = static_cast<int>(transpose ? out_features : in_features),
             .A = static_cast<const float *>(weight->DataPtr()),
-            .lda = static_cast<int>(transpose ? in_features : out_features),
+            .lda = weight_layout.leading_dim,
             .x = static_cast<const float *>(grad_output_promoted->DataPtr()),
             .y = static_cast<float *>(grad_input->DataPtr()),
             .alpha = 1.0f,
@@ -234,14 +240,15 @@ std::shared_ptr<Tensor> LinearBackwardInput(
     Dispatcher::Instance().Call<void>(
         {grad_output->GetDevice().type(), "Gemm"}, grad_output->GetDevice(),
         GemmParams{
-            .trans_a = transpose ? GemmTranspose::kNoTranspose
-                                 : GemmTranspose::kTranspose,
+            .trans_a = (transpose != weight_layout.transposed)
+                           ? GemmTranspose::kNoTranspose
+                           : GemmTranspose::kTranspose,
             .trans_b = GemmTranspose::kNoTranspose,
             .m = static_cast<int>(in_features),
             .n = static_cast<int>(bs),
             .k = static_cast<int>(out_features),
             .A = weight->DataPtr(),
-            .lda = static_cast<int>(transpose ? in_features : out_features),
+            .lda = weight_layout.leading_dim,
             .B = grad_output_promoted->DataPtr(),
             .ldb = static_cast<int>(out_features),
             .C = grad_input->DataPtr(),
@@ -301,14 +308,21 @@ std::shared_ptr<Tensor> LinearBackwardWeight(
       transpose ? input->DataPtr() : grad_output_promoted->DataPtr();
   const void *b =
       transpose ? grad_output_promoted->DataPtr() : input->DataPtr();
-  const int lda = static_cast<int>(transpose ? in_features : out_features);
-  const int ldb = static_cast<int>(transpose ? out_features : in_features);
+  const auto layout = input->GemmLayout().value();
+  const int lda =
+      transpose ? layout.leading_dim : static_cast<int>(out_features);
+  const int ldb =
+      transpose ? static_cast<int>(out_features) : layout.leading_dim;
 
   Dispatcher::Instance().Call<void>(
       {grad_output->GetDevice().type(), "Gemm"}, grad_output->GetDevice(),
       GemmParams{
-          .trans_a = GemmTranspose::kNoTranspose,
-          .trans_b = GemmTranspose::kTranspose,
+          .trans_a = transpose && layout.transposed
+                         ? GemmTranspose::kTranspose
+                         : GemmTranspose::kNoTranspose,
+          .trans_b = !transpose && layout.transposed
+                         ? GemmTranspose::kNoTranspose
+                         : GemmTranspose::kTranspose,
           .m = static_cast<int>(transpose ? in_features : out_features),
           .n = static_cast<int>(transpose ? out_features : in_features),
           .k = static_cast<int>(bs),

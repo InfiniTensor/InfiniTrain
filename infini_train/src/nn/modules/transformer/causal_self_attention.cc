@@ -207,51 +207,63 @@ std::vector<std::shared_ptr<infini_train::Tensor>> CausalSelfAttention::Forward(
   if (use_context_parallel && !mask) {
     mask = parallel::MakeCausalMaskAlongCPRegionFunc(T, x[0]->GetDevice());
   }
-  // NOTE(zbl): torch script uses torch.split({...}, dim) to split tensors into
-  // sub-tensors in different sizes
-  //            use Slice() to work around here
-  const int64_t q_size_local = H_local * D;
-  const int64_t kv_size_local = KV_local * D;
-  // -> Split into q, k, v
-  // q: (B, T, H_local, D)
-  auto q = qkv->Slice(2, 0, q_size_local)->View({B, T, H_local, D});
-  // k: (B, T, KV_local, D)
-  auto k = qkv->Slice(2, q_size_local, q_size_local + kv_size_local)
-               ->View({B, T, KV_local, D});
-  // v: (B, T, KV_local, D)
-  auto v = qkv->Slice(2, q_size_local + kv_size_local,
-                      q_size_local + 2 * kv_size_local)
-               ->View({B, T, KV_local, D});
-  if (config_.qk_layernorm) {
-    auto q_shape = q->Dims();
-    q = (*modules_[kQNormLayerName])({q->View({B * T * H_local, D})})[0]->View(
-        q_shape);
-
-    auto k_shape = k->Dims();
-    k = (*modules_[kKNormLayerName])({k->View({B * T * KV_local, D})})[0]->View(
-        k_shape);
+  std::shared_ptr<Tensor> q, k, v;
+  if (!use_context_parallel && !config_.qk_layernorm &&
+      config_.position_embedding_type == PositionEmbeddingType::kRoPE &&
+      config_.rotary_interleaved) {
+    auto fused = TryPackedRotary(qkv, freqs_cis, H_local, KV_local);
+    if (!fused.empty()) {
+      q = fused[0];
+      k = fused[1];
+      v = fused[2];
+    }
   }
+  if (!q) {
+    // NOTE(zbl): torch script uses torch.split({...}, dim) to split tensors
+    // into sub-tensors in different sizes
+    //            use Slice() to work around here
+    const int64_t q_size_local = H_local * D;
+    const int64_t kv_size_local = KV_local * D;
+    // -> Split into q, k, v
+    // q: (B, T, H_local, D)
+    q = qkv->Slice(2, 0, q_size_local)->View({B, T, H_local, D});
+    // k: (B, T, KV_local, D)
+    k = qkv->Slice(2, q_size_local, q_size_local + kv_size_local)
+            ->View({B, T, KV_local, D});
+    // v: (B, T, KV_local, D)
+    v = qkv->Slice(2, q_size_local + kv_size_local,
+                   q_size_local + 2 * kv_size_local)
+            ->View({B, T, KV_local, D});
+    if (config_.qk_layernorm) {
+      auto q_shape = q->Dims();
+      q = (*modules_[kQNormLayerName])({q->Reshape({B * T * H_local, D})})[0]
+              ->View(q_shape);
 
-  if (config_.position_embedding_type == PositionEmbeddingType::kRoPE) {
-    // q: (B, T, H_local, D), k: (B, T, KV_local, D)
-    std::tie(q, k) =
-        ApplyRotaryEmbedding(q, k, freqs_cis, config_.rotary_interleaved);
+      auto k_shape = k->Dims();
+      k = (*modules_[kKNormLayerName])({k->Reshape({B * T * KV_local, D})})[0]
+              ->View(k_shape);
+    }
+
+    if (config_.position_embedding_type == PositionEmbeddingType::kRoPE) {
+      // q: (B, T, H_local, D), k: (B, T, KV_local, D)
+      std::tie(q, k) =
+          ApplyRotaryEmbedding(q, k, freqs_cis, config_.rotary_interleaved);
+    }
+
+    // TODO(zbl): use kv cache during inference
+    // if (use_kv_) { ... }
+
+    // (B, T, H_local, D) -> (B, H_local, T, D)
+    q = q->Transpose(1, 2);
+    k = k->Transpose(1, 2);
+    v = v->Transpose(1, 2);
+
+    if (!use_context_parallel) {
+      // align n_head in GQA
+      k = RepeatKVHeads(k, n_rep_);
+      v = RepeatKVHeads(v, n_rep_);
+    }
   }
-
-  // TODO(zbl): use kv cache during inference
-  // if (use_kv_) { ... }
-
-  // (B, T, H_local, D) -> (B, H_local, T, D)
-  q = q->Transpose(1, 2);
-  k = k->Transpose(1, 2);
-  v = v->Transpose(1, 2);
-
-  if (!use_context_parallel) {
-    // align n_head in GQA
-    k = RepeatKVHeads(k, n_rep_);
-    v = RepeatKVHeads(v, n_rep_);
-  }
-
   // TODO(zbl): support flash attention later
   // if (flash_) { ... }
 

@@ -60,6 +60,7 @@ class FunctionCtx {
  private:
   struct SavedTensorEntry {
     std::shared_ptr<Tensor> tensor;
+    size_t version = 0;
     std::shared_ptr<void> hook_state;
     SavedTensorUnpackHook unpack;
   };
@@ -111,6 +112,7 @@ class Function : public std::enable_shared_from_this<Function> {
       const std::vector<std::shared_ptr<Tensor>> &input_tensors);
   virtual void BackwardPartial(std::shared_ptr<Tensor> grad_output, int idx);
 
+  void PrepareBackward();
   void IncreaseDependenciesNumber();
 
   std::shared_ptr<infini_train::HookHandle> RegisterForwardPreHook(

@@ -11,6 +11,45 @@ class Tensor;
 }
 
 namespace infini_train::autograd {
+class Permute : public Function {
+ public:
+  static constexpr char kType[] = "PermuteFunction";
+  explicit Permute(const std::vector<int64_t> &order)
+      : Function(kType), order_(order) {}
+  std::vector<std::shared_ptr<Tensor>> Forward(
+      const std::vector<std::shared_ptr<Tensor>> &inputs) override;
+  std::vector<std::shared_ptr<Tensor>> Backward(
+      const std::vector<std::shared_ptr<Tensor>> &grads) override;
+
+ private:
+  std::vector<int64_t> order_;
+};
+
+class Expand : public Function {
+ public:
+  static constexpr char kType[] = "ExpandFunction";
+  explicit Expand(const std::vector<int64_t> &dims)
+      : Function(kType), dims_(dims) {}
+  std::vector<std::shared_ptr<Tensor>> Forward(
+      const std::vector<std::shared_ptr<Tensor>> &inputs) override;
+  std::vector<std::shared_ptr<Tensor>> Backward(
+      const std::vector<std::shared_ptr<Tensor>> &grads) override;
+
+ private:
+  std::vector<int64_t> dims_;
+  std::vector<int64_t> input_dims_;
+};
+
+class LayoutCopy : public Function {
+ public:
+  static constexpr char kType[] = "LayoutCopyFunction";
+  LayoutCopy() : Function(kType) {}
+  std::vector<std::shared_ptr<Tensor>> Forward(
+      const std::vector<std::shared_ptr<Tensor>> &inputs) override;
+  std::vector<std::shared_ptr<Tensor>> Backward(
+      const std::vector<std::shared_ptr<Tensor>> &grads) override;
+};
+
 class Tril : public Function {
  public:
   static constexpr char kType[] = "TrilFunction";
@@ -167,6 +206,7 @@ class Slice : public Function {
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
  private:
+  std::vector<int64_t> input_dims_;
   const std::vector<int64_t> starts_;
   const std::vector<int64_t> ends_;
   const std::vector<int64_t> steps_;
