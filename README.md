@@ -111,6 +111,9 @@ from third-party libraries.
 
 ### Shared tensor views
 
+See the [Tensor View and Stride technical report (中文)](docs/tensor_view/README.md)
+for layout examples, CPU and CUDA results, known limitations and reproduction steps.
+
 Slice and transpose share storage by default. To use copying transforms, set
 `infini_train::LayoutGuard guard({.shared_views = false});` before constructing
 the graph. The guard restores the previous policy on scope exit. The policy is
