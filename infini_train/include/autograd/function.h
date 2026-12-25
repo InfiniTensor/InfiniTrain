@@ -161,13 +161,15 @@ class Function : public std::enable_shared_from_this<Function> {
     std::shared_ptr<Function> function;
     int output_idx;
     DataType dtype;
-    bool pack_promoted_gradient = false;
+    bool promoted = false;
   };
   std::vector<InputEdge> next_functions_;
   int dependencies_number_ = 0;
   int dependencies_reached_ = 0;
   int grad_outputs_reached_ = 0;
   std::vector<std::shared_ptr<Tensor>> grad_outputs_;
+  // Copy mode keeps wide partial sums until the consuming kernel runs.
+  std::vector<int> bf16_output_slots_;
   const std::string type_ = kUndefinedType;
   std::vector<FunctionPreHook> forward_pre_hooks_;
   std::vector<FunctionPostHook> forward_post_hooks_;

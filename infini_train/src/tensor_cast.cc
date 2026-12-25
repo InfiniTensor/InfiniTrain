@@ -76,9 +76,10 @@ class CastFunction final : public autograd::Function {
     // An autocast producer can accumulate FP32 contributions even though
     // its activation was BF16. Avoid narrowing and immediately widening
     // this branch before it meets the others. Leaves retain their dtype.
-    const auto dtype =
-        layout_options_.shared_views ? InputGradientDtype(0) : from_;
-    if (dtype != from_ && dtype == grad_outputs.front()->Dtype())
+    const auto dtype = InputGradientDtype(0);
+    // Copy mode may accumulate in place on the first contribution.
+    if (layout_options_.shared_views && dtype != from_ &&
+        dtype == grad_outputs.front()->Dtype())
       return {grad_outputs.front()};
     return {CastValue(*grad_outputs.front(), dtype, true)};
   }

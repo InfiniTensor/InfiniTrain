@@ -435,6 +435,7 @@ std::vector<std::shared_ptr<Tensor>> Function::Apply(
   if (grad_enabled) {
     grad_outputs_reached_ = 0;
     grad_outputs_.resize(output_tensors.size(), nullptr);
+    bf16_output_slots_.clear();
     for (bool differentiable : differentiable_outputs) {
       if (!differentiable) {
         ++grad_outputs_reached_;
@@ -461,8 +462,7 @@ std::vector<std::shared_ptr<Tensor>> Function::Apply(
           // without an intermediate round trip through BF16.
           const auto &producer = input_tensor->grad_fn();
           auto dtype = input_tensor->Dtype();
-          if (layout_options_.shared_views && producer &&
-              producer->autocast_grad_ == AutocastGrad::kFloat32 &&
+          if (producer && producer->autocast_grad_ == AutocastGrad::kFloat32 &&
               dtype == DataType::kBFLOAT16 &&
               input_tensor->GetDevice().IsCUDA()) {
             const auto &amp = producer->ctx_.forward_autocast_context_;
@@ -471,10 +471,8 @@ std::vector<std::shared_ptr<Tensor>> Function::Apply(
                 amp->autocast_dtype == dtype)
               dtype = DataType::kFLOAT32;
           }
-          const bool pack = dtype != input_tensor->Dtype() &&
-                            producer->strides_ == StrideSupport::kDenseOnly;
-          next_functions_.push_back(
-              {producer, input_tensor->output_idx(), dtype, pack});
+          next_functions_.push_back({producer, input_tensor->output_idx(),
+                                     dtype, dtype != input_tensor->Dtype()});
         }
       }
     }
@@ -490,6 +488,11 @@ std::vector<std::shared_ptr<Tensor>> Function::Apply(
     }
     const bool differentiable_output = differentiable_outputs[output_idx];
     const bool attach_grad_fn = grad_enabled && differentiable_output;
+    if (attach_grad_fn && !layout_options_.shared_views &&
+        autocast_grad_ == AutocastGrad::kOutput &&
+        output_tensor->Dtype() == DataType::kBFLOAT16 &&
+        output_tensor->GetDevice().IsCUDA())
+      bf16_output_slots_.push_back(output_idx);
     output_tensor->set_requires_grad(differentiable_output);
     output_tensor->set_grad_fn(attach_grad_fn ? shared_from_this() : nullptr);
     output_tensor->set_is_leaf(!attach_grad_fn);
@@ -821,6 +824,19 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
     ++grad_outputs_reached_;
   } else if (layout_options_.shared_views || !device.IsPrivateUse1()) {
     auto &target = grad_outputs_.at(grad_output_idx);
+    // Copy-mode branches can still meet at a leaf or outside autocast.
+    // Keep FP32 contributions intact regardless of arrival order.
+    if (!layout_options_.shared_views && device.IsCUDA() &&
+        grad_output->Dtype() != target->Dtype() &&
+        target->GetDevice() == device &&
+        grad_output->Dims() == target->Dims()) {
+      const auto incoming = grad_output->Dtype();
+      const auto pending = target->Dtype();
+      if (incoming == DataType::kBFLOAT16 && pending == DataType::kFLOAT32)
+        grad_output = std::make_shared<Tensor>(grad_output->To(pending));
+      else if (pending == DataType::kBFLOAT16 && incoming == DataType::kFLOAT32)
+        target = std::make_shared<Tensor>(target->To(incoming));
+    }
     if (grad_output->NumElements() && grad_output->SharesStorageWith(*target)) {
       grad_output = grad_output->CopyLogical(true);
     }
@@ -1056,6 +1072,13 @@ bool Function::TryMergeSlices() {
 
 void Function::ExecuteBackward() {
   if (TryMergeSlices()) return;
+  // Kernels such as Max interpret saved BF16 buffers in the seed dtype.
+  // Restore their contract after summing, before hooks observe the seed.
+  for (int slot : bf16_output_slots_) {
+    auto &grad = grad_outputs_.at(slot);
+    if (grad && grad->Dtype() == DataType::kFLOAT32)
+      grad = std::make_shared<Tensor>(grad->To(DataType::kBFLOAT16));
+  }
   // Call backward pre-hooks
   for (const auto &hook : backward_pre_hooks_) {
     if (hook) {
@@ -1084,22 +1107,22 @@ void Function::ExecuteBackward() {
   dependencies_number_ = 0;
 
   CHECK_EQ(grad_inputs.size(), next_functions_.size());
-  // Autocast changes compute inputs and BF16 products yield FP32 gradients.
-  // Restore the original floating edge type before publishing any branch:
-  // inverse views and sibling contributions meet before AccumulateGrad.
-  if (layout_options_.shared_views) {
-    for (size_t i = 0; i < grad_inputs.size(); ++i) {
-      const auto &edge = next_functions_[i];
-      auto &grad = grad_inputs[i];
-      if (edge.function && grad && grad->Dtype() != edge.dtype &&
-          IsFloatingPointDType(grad->Dtype()) &&
-          IsFloatingPointDType(edge.dtype))
-        grad = std::make_shared<Tensor>(grad->To(edge.dtype));
-      // FP32 accumulation can elide the cast that used to materialize a
-      // strided seed. Keep dense-only producers' layout contract intact.
-      if (edge.pack_promoted_gradient && grad && !grad->IsContiguous())
-        grad = grad->CopyLogical(true);
-    }
+  // Both layout modes must agree on promoted AMP edges before siblings
+  // accumulate. Copying transforms otherwise retain the compute dtype.
+  for (size_t i = 0; i < grad_inputs.size(); ++i) {
+    const auto &edge = next_functions_[i];
+    auto &grad = grad_inputs[i];
+    if (!edge.function || !grad ||
+        (!layout_options_.shared_views && !edge.promoted))
+      continue;
+    if (grad->Dtype() != edge.dtype && IsFloatingPointDType(grad->Dtype()) &&
+        IsFloatingPointDType(edge.dtype))
+      grad = std::make_shared<Tensor>(grad->To(edge.dtype));
+    // Promotion can elide the cast that used to pack a strided seed.
+    if (edge.promoted && !grad->IsContiguous() &&
+        (!layout_options_.shared_views ||
+         edge.function->strides_ == StrideSupport::kDenseOnly))
+      grad = grad->CopyLogical(true);
   }
   auto propagate_grad_input = [&](size_t idx) {
     auto grad_input = std::move(grad_inputs[idx]);

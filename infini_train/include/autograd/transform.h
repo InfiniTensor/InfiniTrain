@@ -102,7 +102,7 @@ class RepeatInterleave : public Function {
   static constexpr char kType[] = "RepeatInterleaveFunction";
 
   RepeatInterleave(int64_t repeat, int64_t dim)
-      : Function(kType, StrideSupport::kSharedBackward),
+      : Function(kType, StrideSupport::kSharedBackward, AutocastGrad::kFloat32),
         repeat_(repeat),
         dim_(dim) {}
 

@@ -20,6 +20,7 @@
 #include "infini_train/include/nn/functional.h"
 #include "infini_train/include/nn/modules/activations.h"
 #include "infini_train/include/nn/modules/module.h"
+#include "infini_train/include/nn/modules/transformer/utils.h"
 #include "infini_train/include/nn/parallel/tensor_parallel.h"
 #include "infini_train/include/optimizer.h"
 #include "infini_train/include/tensor.h"
@@ -186,20 +187,172 @@ TEST_P(ViewTrainingTest, AutocastTransformerGradientsAccumulateBeforeRounding) {
   }
 }
 
+TEST_P(ViewTrainingTest, AutocastMixedSliceGradients) {
+  SKIP_CPU();
+  for (bool shared : {true, false}) {
+    SCOPED_TRACE(shared);
+    LayoutGuard guard({.shared_views = shared});
+    for (bool overlap : {false, true}) {
+      SCOPED_TRACE(overlap);
+      for (bool reverse : {false, true}) {
+        SCOPED_TRACE(reverse);
+        auto x = Make({1, 2, 3, 4}, {1, 1, 4})
+                     ->Cast(DataType::kBFLOAT16)
+                     ->RequiresGrad();
+        auto y = Make({1, 1, 1, 1}, {1, 1, 4})
+                     ->Cast(DataType::kBFLOAT16)
+                     ->RequiresGrad();
+        Ptr loss;
+        {
+          AutocastGuard amp(GetDevice().type(), DataType::kBFLOAT16);
+          auto packed = x->Add(y);
+          auto left = packed->Slice(2, 0, 2);
+          auto right =
+              overlap ? packed->Slice(2, 0, 2) : packed->Slice(2, 2, 4);
+          EXPECT_EQ(left->SharesStorageWith(*packed), shared);
+          // A cast on just one branch must not narrow its gradient before
+          // the two slices meet. BF16 would round 257 to 256.
+          auto a =
+              left->Cast(DataType::kFLOAT32)->Mul(Make({257, 3}, {1, 1, 2}));
+          auto b = right->Mul(Make({-256, 5}, {1, 1, 2}));
+          loss = reverse ? b->Add(a) : a->Add(b);
+        }
+        loss->Backward(Make({1, 1}, {1, 1, 2}));
+        for (const auto &leaf : {x, y}) {
+          ASSERT_TRUE(leaf->grad());
+          EXPECT_EQ(leaf->grad()->Dtype(), DataType::kBFLOAT16);
+          ExpectDense(leaf->grad()->Cast(DataType::kFLOAT32),
+                      overlap ? std::vector<float>{1, 8, 0, 0}
+                              : std::vector<float>{256, 3, -256, 5});
+        }
+      }
+    }
+  }
+}
+
+TEST_P(ViewTrainingTest, AutocastBranchMeetsUnpromotedGradient) {
+  SKIP_CPU();
+  for (bool shared : {false, true}) {
+    LayoutGuard guard({.shared_views = shared});
+    for (bool direct : {false, true}) {
+      for (bool reverse : {false, true}) {
+        auto leaf = Make({1}, {1})->Cast(DataType::kBFLOAT16)->RequiresGrad();
+        auto x = direct ? leaf : leaf->Add(leaf->Detach());
+        Ptr y;
+        {
+          AutocastGuard amp(GetDevice().type(), DataType::kBFLOAT16);
+          y = x->Add(x->Detach());
+        }
+        // Both consumers run after autocast ends. Only y opted into FP32.
+        auto a = y->Cast(DataType::kFLOAT32);
+        auto b = x->Cast(DataType::kFLOAT32);
+        auto output = reverse ? b->Add(a) : a->Add(b);
+        output->Backward(Make({1}, {1}));
+        ASSERT_TRUE(leaf->grad());
+        EXPECT_EQ(leaf->grad()->Dtype(), DataType::kBFLOAT16);
+        ExpectDense(leaf->grad()->Cast(DataType::kFLOAT32), {2});
+      }
+    }
+  }
+}
+
+TEST_P(ViewTrainingTest, AutocastRepeatedHeadsAccumulateBeforeRounding) {
+  SKIP_CPU();
+  for (bool shared : {false, true}) {
+    SCOPED_TRACE(shared);
+    LayoutGuard guard({.shared_views = shared});
+    auto x = Make({1}, {1, 1, 1, 1})->Cast(DataType::kBFLOAT16)->RequiresGrad();
+    Ptr output;
+    {
+      AutocastGuard amp(GetDevice().type(), DataType::kBFLOAT16);
+      output = RepeatKVHeads(x, 4)->Cast(DataType::kFLOAT32);
+    }
+    // GQA must reduce the repeated heads in FP32 before writing the BF16 leaf.
+    output->Backward(Make({257, -256, 0, 0}, {1, 4, 1, 1}));
+    ASSERT_TRUE(x->grad());
+    EXPECT_EQ(x->grad()->Dtype(), DataType::kBFLOAT16);
+    ExpectDense(x->grad()->Cast(DataType::kFLOAT32), {1});
+  }
+}
+
+TEST_P(ViewTrainingTest, AutocastRespectsReductionGradientDtype) {
+  SKIP_CPU();
+  for (bool shared : {false, true}) {
+    SCOPED_TRACE(shared);
+    LayoutGuard guard({.shared_views = shared});
+    for (bool maximum : {false, true}) {
+      SCOPED_TRACE(maximum);
+      auto x =
+          Make({1, 3, 4, 2}, {2, 2})->Cast(DataType::kBFLOAT16)->RequiresGrad();
+      auto y = maximum ? x->Max(1) : x->Min(1);
+      // The reduction indexes saved BF16 values using its gradient dtype.
+      auto hook = y->grad_fn()->RegisterBackwardPreHook(
+          [](autograd::Function *, const std::vector<Ptr> &grads) {
+            if (grads.at(0)->Dtype() != DataType::kBFLOAT16)
+              throw std::runtime_error("unexpected reduction gradient dtype");
+          });
+      Ptr output;
+      {
+        AutocastGuard amp(GetDevice().type(), DataType::kBFLOAT16);
+        output = y->Add(y->Detach())->Cast(DataType::kFLOAT32);
+      }
+      ASSERT_NO_THROW(output->Backward(Make({1, 1}, output->Dims())));
+      ASSERT_TRUE(x->grad());
+      ExpectDense(x->grad()->Cast(DataType::kFLOAT32),
+                  maximum ? std::vector<float>{0, 1, 1, 0}
+                          : std::vector<float>{1, 0, 0, 1});
+    }
+  }
+}
+
+TEST_P(ViewTrainingTest, AutocastCopyModeRoundsAfterAccumulation) {
+  SKIP_CPU();
+  LayoutGuard guard({.shared_views = false});
+  for (bool amp : {false, true}) {
+    SCOPED_TRACE(amp);
+    for (bool multiply : {false, true}) {
+      SCOPED_TRACE(multiply);
+      auto x = Make({1}, {1})->Cast(DataType::kBFLOAT16)->RequiresGrad();
+      Ptr y;
+      {
+        AutocastGuard policy(
+            AutocastContext{.enabled = amp,
+                            .device_type = GetDevice().type(),
+                            .autocast_dtype = DataType::kBFLOAT16});
+        y = multiply ? x->Mul(x->Detach()) : x->Add(x->Detach());
+      }
+      // Mul expects BF16, Add can accept FP32. In either case, rounding
+      // both branches individually would turn 257 - 256 into zero.
+      auto a = y->Mul(Make({257}, {1}));
+      auto b = y->Mul(Make({-256}, {1}));
+      a->Add(b)->Backward(Make({1}, {1}));
+      ASSERT_TRUE(x->grad());
+      EXPECT_EQ(x->grad()->Dtype(), DataType::kBFLOAT16);
+      ExpectDense(x->grad()->Cast(DataType::kFLOAT32), {1});
+    }
+  }
+}
+
 TEST_P(ViewTrainingTest, AutocastCastPacksStridedGradientForSwiGLU) {
   SKIP_CPU();
   LayoutGuard guard({true, false, nullptr, true});
-  auto x =
-      Make({0, 0, 2, 2}, {1, 4})->Cast(DataType::kBFLOAT16)->RequiresGrad();
-  Ptr y;
-  {
-    AutocastGuard autocast(GetDevice().type(), DataType::kBFLOAT16);
-    y = nn::SwiGLU().Forward({x}).front()->Cast(DataType::kFLOAT32);
-  }
-  auto seed = Make({9, 1, 9, 2}, {1, 4})->Slice(1, 1, 4, 2);
+  auto source = Make({9, 1, 9, 2}, {1, 4});
+  auto seed = source->Slice(1, 1, 4, 2);
   ASSERT_FALSE(seed->IsContiguous());
-  y->Backward(seed);
-  ExpectDense(x->grad()->Cast(DataType::kFLOAT32), {1, 2, 0, 0});
+  for (bool shared : {true, false}) {
+    SCOPED_TRACE(shared);
+    LayoutGuard policy({.shared_views = shared});
+    auto x =
+        Make({0, 0, 2, 2}, {1, 4})->Cast(DataType::kBFLOAT16)->RequiresGrad();
+    Ptr y;
+    {
+      AutocastGuard autocast(GetDevice().type(), DataType::kBFLOAT16);
+      y = nn::SwiGLU().Forward({x}).front()->Cast(DataType::kFLOAT32);
+    }
+    y->Backward(seed);
+    ExpectDense(x->grad()->Cast(DataType::kFLOAT32), {1, 2, 0, 0});
+    ExpectDense(source, {9, 1, 9, 2});
+  }
 }
 
 TEST_P(ViewTrainingTest, AutocastInverseViewPacksGradientForSwiGLU) {
