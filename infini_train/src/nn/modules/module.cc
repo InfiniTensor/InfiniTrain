@@ -483,4 +483,18 @@ std::shared_ptr<infini_train::HookHandle> Module::RegisterBackwardPostHook(
   return std::make_shared<ModuleHookHandleImpl<ModulePostHook>>(
       &backward_post_hooks_, backward_post_hooks_.size() - 1);
 }
+
+// --- train/eval mode ---
+void Module::Train(bool mode) {
+  training_ = mode;
+  for (auto &[name, child] : modules_) {
+    if (child) {
+      child->Train(mode);
+    }
+  }
+}
+
+void Module::Eval() { Train(false); }
+
+bool Module::IsTraining() const { return training_; }
 }  // namespace infini_train::nn

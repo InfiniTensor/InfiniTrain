@@ -65,16 +65,43 @@ inline constexpr std::string_view kAdamOptimizerPrefix = "adam.";
 inline constexpr std::string_view kAdamFirstMomentPrefix = "adam.m.";
 inline constexpr std::string_view kAdamSecondMomentPrefix = "adam.v.";
 inline constexpr std::string_view kAdamStepKey = "adam.t";
+inline constexpr std::string_view kSGDOptimizerPrefix = "sgd.";
+inline constexpr std::string_view kSGDMomentumPrefix = "sgd.momentum.";
+
+// Optimizer state keys use a per-optimizer prefix. Distributed checkpointing
+// relies on this to split model shards from optimizer shards.
+inline bool IsOptimizerStateKey(std::string_view key) {
+  return key.starts_with(kAdamOptimizerPrefix) ||
+         key.starts_with(kSGDOptimizerPrefix);
+}
 
 class SGD : public Optimizer {
  public:
-  SGD(const std::vector<std::shared_ptr<Tensor>> &params, float learning_rate);
-  SGD(const NamedParameterList &named_params, float learning_rate);
+  SGD(const std::vector<std::shared_ptr<Tensor>> &params, float learning_rate,
+      float momentum = 0.0f, float weight_decay = 0.0f, float dampening = 0.0f,
+      bool nesterov = false);
+  SGD(const NamedParameterList &named_params, float learning_rate,
+      float momentum = 0.0f, float weight_decay = 0.0f, float dampening = 0.0f,
+      bool nesterov = false);
 
   void Step() override;
 
+  std::unordered_map<std::string, std::shared_ptr<Tensor>> StateDict()
+      const override;
+
+  void LoadStateDict(
+      const std::unordered_map<std::string, std::shared_ptr<Tensor>>
+          &state_dict) override;
+
   static OptimizerCreator Create(float learning_rate);
   static OptimizerCreatorNamed CreateNamed(float learning_rate);
+
+ private:
+  float momentum_ = 0.0f;
+  float weight_decay_ = 0.0f;
+  float dampening_ = 0.0f;
+  bool nesterov_ = false;
+  std::vector<std::shared_ptr<Tensor>> momentum_buf_;
 };
 
 class Adam : public Optimizer {

@@ -6,7 +6,9 @@
 #include <algorithm>
 #include <atomic>
 #include <exception>
+#include <optional>
 #include <ostream>
+#include <string>
 #include <unordered_map>
 #include <utility>
 
@@ -17,6 +19,7 @@
 #include "infini_train/include/autograd/grad_mode.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
+#include "infini_train/include/rng.h"
 #include "infini_train/include/tensor.h"
 
 namespace infini_train::utils::checkpoint {
@@ -28,7 +31,8 @@ int64_t NextCheckpointGid() { return g_checkpoint_gid.fetch_add(1) + 1; }
 
 class CheckpointFunction : public autograd::Function {
  public:
-  explicit CheckpointFunction(CheckpointForwardFn forward_fn);
+  explicit CheckpointFunction(CheckpointForwardFn forward_fn,
+                              bool preserve_rng_state);
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
@@ -42,6 +46,7 @@ class CheckpointFunction : public autograd::Function {
   CheckpointForwardFn forward_fn_;
   std::vector<std::shared_ptr<Tensor>> saved_inputs_;
   std::vector<bool> saved_inputs_requires_grad_;
+  std::optional<std::string> rng_state_;
 };
 
 struct SavedTensorMeta {
@@ -75,6 +80,7 @@ struct CheckpointFrame {
   std::unordered_map<int64_t, bool> recomputed;
   std::vector<std::weak_ptr<SavedTensorHolder>> weak_holders;
   int64_t current_gid = -1;
+  std::optional<std::string> rng_state;
 
   struct StopRecomputeError : public std::exception {};
 
@@ -192,6 +198,14 @@ struct CheckpointFrame {
     autograd::FunctionCtx::SavedTensorHooksGuard guard(
         std::move(recompute_hooks));
 
+    // Replay the CPU global mt19937 stream captured at the original forward.
+    // The guard restores the caller's state after recomputation.
+    std::optional<rng::RNGStateGuard> rng_guard;
+    if (rng_state) {
+      rng_guard.emplace();
+      rng::SetGlobalRNGState(*rng_state);
+    }
+
     try {
       forward_fn(detached_inputs);
     } catch (const StopRecomputeError &) {
@@ -211,8 +225,13 @@ struct CheckpointFrame {
   }
 };
 
-CheckpointFunction::CheckpointFunction(CheckpointForwardFn forward_fn)
-    : autograd::Function(kCheckpointType), forward_fn_(std::move(forward_fn)) {}
+CheckpointFunction::CheckpointFunction(CheckpointForwardFn forward_fn,
+                                       bool preserve_rng_state)
+    : autograd::Function(kCheckpointType), forward_fn_(std::move(forward_fn)) {
+  if (preserve_rng_state) {
+    rng_state_ = rng::GetGlobalRNGState();
+  }
+}
 
 std::vector<std::shared_ptr<Tensor>> CheckpointFunction::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
@@ -230,8 +249,8 @@ std::vector<std::shared_ptr<Tensor>> CheckpointFunction::Forward(
     saved_inputs_.push_back(input->Detach());
   }
 
-  // TODO(zbl): RNG state is not captured yet. Dropout or random ops are not
-  // supported.
+  // The constructor captured the CPU global RNG state at checkpoint entry;
+  // Backward replays it before recomputing the forward.
   return forward_fn_(input_tensors);
 }
 
@@ -243,9 +262,6 @@ void CheckpointFunction::SetupContext(
 
 std::vector<std::shared_ptr<Tensor>> CheckpointFunction::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
-  // TODO(zbl): RNG state is not captured yet. Dropout or random ops are not
-  // supported.
-
   CHECK(!saved_inputs_.empty());
   CHECK_EQ(grad_outputs.size(), 1)
       << "Checkpoint currently supports single-output forward only.";
@@ -265,6 +281,12 @@ std::vector<std::shared_ptr<Tensor>> CheckpointFunction::Backward(
     detached->set_is_leaf(true);
     detached->set_grad_fn(nullptr);
     detached_inputs.push_back(detached);
+  }
+
+  std::optional<rng::RNGStateGuard> rng_guard;
+  if (rng_state_) {
+    rng_guard.emplace();
+    rng::SetGlobalRNGState(*rng_state_);
   }
 
   auto outputs = forward_fn_(detached_inputs);
@@ -297,10 +319,13 @@ std::vector<std::shared_ptr<Tensor>> Checkpoint(
     const CheckpointForwardFn &forward_fn,
     const std::vector<std::shared_ptr<Tensor>> &inputs, bool use_reentrant,
     bool preserve_rng_state, bool determinism_check, bool early_stop) {
+  // Only the CPU global mt19937 state is captured. The guard restores it after
+  // the original forward so the surrounding training stream is unaffected.
+  std::optional<rng::RNGStateGuard> rng_guard;
+  std::optional<std::string> rng_state;
   if (preserve_rng_state) {
-    // TODO(zbl): Preserve and restore RNG state for CPU/CUDA.
-    LOG(FATAL) << "Checkpoint RNG state preservation is not implemented. Pass "
-                  "preserve_rng_state=false.";
+    rng_state = rng::GetGlobalRNGState();
+    rng_guard.emplace();
   }
   if (!autograd::GradMode::IsEnabled()) {
     return forward_fn(inputs);
@@ -314,7 +339,8 @@ std::vector<std::shared_ptr<Tensor>> Checkpoint(
     if (!any_requires_grad) {
       return forward_fn(inputs);
     }
-    auto func = std::make_shared<CheckpointFunction>(forward_fn);
+    auto func =
+        std::make_shared<CheckpointFunction>(forward_fn, preserve_rng_state);
     return func->Apply(inputs);
   }
 
@@ -334,6 +360,7 @@ std::vector<std::shared_ptr<Tensor>> Checkpoint(
     }
   }
   frame->autocast_context = GetCurrentAutocastContext();
+  frame->rng_state = rng_state;
 
   autograd::FunctionCtx::SavedTensorHooks placeholder_hooks;
   placeholder_hooks.pack =

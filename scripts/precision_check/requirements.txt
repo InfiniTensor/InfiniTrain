@@ -1,0 +1,5 @@
+# 数值对齐脚手架依赖。CPU 即可运行：不依赖 CUDA、cuDNN、GPU 版 torch。
+# 安装（在有网络的机器、建议虚拟环境内）：
+#   python -m pip install -r scripts/precision_check/requirements.txt
+torch>=2.0
+numpy>=1.24

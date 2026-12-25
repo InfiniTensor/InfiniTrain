@@ -4,6 +4,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "gtest/gtest.h"
@@ -16,6 +17,41 @@
 #include "tests/common/test_utils.h"
 
 using namespace infini_train;
+
+namespace {
+
+std::shared_ptr<Tensor> MakeParam(const std::vector<int64_t> &dims,
+                                  Device device, float value) {
+  auto param = std::make_shared<Tensor>(dims, DataType::kFLOAT32, device);
+  param->set_requires_grad(true);
+  param->Fill(value);
+  return param;
+}
+
+void SetGrad(const std::shared_ptr<Tensor> &param, Device device, float value) {
+  auto grad = std::make_shared<Tensor>(param->Dims(), param->Dtype(), device);
+  grad->Fill(value);
+  param->set_grad(grad);
+}
+
+void ExpectSameTensor(const std::shared_ptr<Tensor> &lhs,
+                      const std::shared_ptr<Tensor> &rhs,
+                      const std::string &key) {
+  ASSERT_NE(lhs, nullptr) << key;
+  ASSERT_NE(rhs, nullptr) << key;
+  const auto lhs_cpu = lhs->To(Device());
+  const auto rhs_cpu = rhs->To(Device());
+  ASSERT_EQ(lhs_cpu.Dims(), rhs_cpu.Dims()) << key;
+  ASSERT_EQ(lhs_cpu.Dtype(), DataType::kFLOAT32) << key;
+  const auto *lhs_data = static_cast<const float *>(lhs_cpu.DataPtr());
+  const auto *rhs_data = static_cast<const float *>(rhs_cpu.DataPtr());
+  for (size_t i = 0; i < lhs_cpu.NumElements(); ++i) {
+    EXPECT_FLOAT_EQ(lhs_data[i], rhs_data[i])
+        << "Mismatch for " << key << " at index " << i;
+  }
+}
+
+}  // namespace
 
 class OptimizerStateTest : public test::InfiniTrainTest {};
 
@@ -114,14 +150,74 @@ TEST_P(OptimizerStateTest, AdamStateDictUsesStableParameterNames) {
   EXPECT_EQ(restored->StateDict().size(), state.size());
 }
 
-// ---------- SGD ----------
-TEST_P(OptimizerStateTest, SGDStateDictEmpty) {
-  auto param = std::make_shared<Tensor>(std::vector<int64_t>{2, 2},
-                                        DataType::kFLOAT32, GetDevice());
-  param->set_requires_grad(true);
+// ---------- SGD momentum state ----------
+TEST_P(OptimizerStateTest, SGDMomentumStateDictKeys) {
+  auto first = MakeParam({2, 2}, GetDevice(), 1.0f);
+  auto second = MakeParam({3}, GetDevice(), 0.5f);
+  const NamedParameterList named_parameters{{"transformer.h.0.weight", first},
+                                            {"transformer.h.0.bias", second}};
+  auto sgd = std::make_shared<optimizers::SGD>(named_parameters, 0.01f, 0.9f);
+
+  const auto state = sgd->StateDict();
+  EXPECT_EQ(state.size(), 2u);
+  EXPECT_TRUE(state.contains("sgd.momentum.transformer.h.0.weight"));
+  EXPECT_TRUE(state.contains("sgd.momentum.transformer.h.0.bias"));
+  EXPECT_FALSE(state.contains("adam.t"));
+  EXPECT_FALSE(state.contains("adam.m.transformer.h.0.weight"));
+}
+
+TEST_P(OptimizerStateTest, SGDMomentumStateDictEmptyWithoutParameters) {
   auto sgd = std::make_shared<optimizers::SGD>(
-      std::vector<std::shared_ptr<Tensor>>{{param}}, 0.01);
+      std::vector<std::shared_ptr<Tensor>>{}, 0.01f, 0.9f);
   EXPECT_TRUE(sgd->StateDict().empty());
+}
+
+TEST_P(OptimizerStateTest, SGDMomentumStateDictRoundTrip) {
+  const auto device = GetDevice();
+  auto p1 = MakeParam({2, 2}, device, 1.0f);
+  auto p2 = MakeParam({2, 2}, device, 1.0f);
+  auto p_ref = MakeParam({2, 2}, device, 1.0f);
+  auto s1 = std::make_shared<optimizers::SGD>(
+      std::vector<std::shared_ptr<Tensor>>{p1}, 0.01f, 0.9f);
+  auto s2 = std::make_shared<optimizers::SGD>(
+      std::vector<std::shared_ptr<Tensor>>{p2}, 0.01f, 0.9f);
+  auto s_ref = std::make_shared<optimizers::SGD>(
+      std::vector<std::shared_ptr<Tensor>>{p_ref}, 0.01f, 0.9f);
+
+  for (int step = 0; step < 3; ++step) {
+    SetGrad(p1, device, 0.3f + 0.1f * step);
+    SetGrad(p_ref, device, 0.3f + 0.1f * step);
+    s1->Step();
+    s_ref->Step();
+  }
+  const auto saved = s1->StateDict();
+  ASSERT_EQ(saved.size(), 1u);
+  ASSERT_TRUE(saved.contains("sgd.momentum.0"));
+
+  s2->LoadStateDict(saved);
+  // Checkpoint::Load restores model parameters separately; LoadStateDict only
+  // restores the optimizer's own buffers, so mirror that here.
+  p2->CopyFrom(*p1);
+  SetGrad(p1, device, 0.6f);
+  SetGrad(p2, device, 0.6f);
+  SetGrad(p_ref, device, 0.6f);
+  s1->Step();
+  s2->Step();
+  s_ref->Step();
+
+  const auto uninterrupted = s_ref->StateDict();
+  for (const auto &[key, tensor] : uninterrupted) {
+    ASSERT_TRUE(s2->StateDict().contains(key)) << key;
+    ExpectSameTensor(s2->StateDict().at(key), tensor, key);
+  }
+  ExpectSameTensor(p2, p_ref, "parameter after resumed step");
+}
+
+TEST_P(OptimizerStateTest, SGDMomentumLoadMissingKeyRejects) {
+  auto param = MakeParam({2, 2}, GetDevice(), 1.0f);
+  auto sgd = std::make_shared<optimizers::SGD>(
+      std::vector<std::shared_ptr<Tensor>>{param}, 0.01f, 0.9f);
+  EXPECT_DEATH(sgd->LoadStateDict({}), "Missing optimizer state");
 }
 
 INFINI_TRAIN_REGISTER_TEST(OptimizerStateTest);
