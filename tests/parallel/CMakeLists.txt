@@ -55,3 +55,16 @@ if(USE_CUDA AND USE_NCCL)
   add_cp_attention_test(zigzag.hierarchy14 4 1 a2a+p2p "1,4" zigzag)
   add_cp_attention_test(zigzag.hierarchy41 4 1 a2a+p2p "4,1" zigzag)
 endif()
+
+infini_train_add_test(test_collective_layout
+  SOURCES test_collective_layout.cc
+  TEST_FILTER "CollectiveLayout.*"
+  LABELS cpu
+  TEST_TIMEOUT 30
+)
+if(USE_CUDA AND USE_NCCL)
+  add_test(NAME CollectiveLayoutCUDA.SingleRank
+    COMMAND test_collective_layout --gtest_filter=CollectiveGPU.*)
+  set_tests_properties(CollectiveLayoutCUDA.SingleRank PROPERTIES
+    LABELS "cuda;accelerator;hardware" RUN_SERIAL TRUE TIMEOUT 90)
+endif()

@@ -503,6 +503,29 @@ TEST_P(StridedViewTest, SingletonStrideIsNotAlwaysAReshapeStride) {
                                      1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0});
 }
 
+TEST_P(StridedViewTest, AccumulateIntoGradientViewKeepsPadding) {
+  auto input = Range({2, 3}, true);
+  auto backing = Range({2, 5});
+  auto slice = backing->Narrow(1, 1, 3);
+  input->set_grad(slice);
+  auto version = backing->StorageVersion();
+  input->Mul(2.0f)->Backward(Range({2, 3}));
+  EXPECT_EQ(input->grad().get(), slice.get());
+  EXPECT_GT(backing->StorageVersion(), version);
+  ExpectTensorFloatEqual(backing, {1, 4, 7, 10, 5, 6, 15, 18, 21, 10});
+  input->Mul(-1.0f)->Backward(Range({2, 3}));
+  ExpectTensorFloatEqual(backing, {1, 3, 5, 7, 5, 6, 11, 13, 15, 10});
+}
+
+TEST_P(StridedViewTest, AccumulationRejectsAliasedExpandedDestination) {
+  auto input = Range({2, 3}, true);
+  auto backing = Range({1, 3});
+  input->set_grad(backing->Expand({2, 3}));
+  EXPECT_THROW(input->Mul(2.0f)->Backward(Range({2, 3})),
+               std::invalid_argument);
+  ExpectTensorFloatEqual(backing, {1, 2, 3});
+}
+
 INFINI_TRAIN_REGISTER_TEST(StridedViewTest);
 }  // namespace
 }  // namespace infini_train::test

@@ -1,6 +1,7 @@
 #include "infini_train/include/autograd/accumulate.h"
 
 #include <ostream>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 
@@ -65,9 +66,24 @@ std::vector<std::shared_ptr<Tensor>> AccumulateGrad::Backward(
         // NOTE(zbl): must copy, cannot change grad buffer address
         grad->CopyFrom(grad_output);
       } else {
+        if (grad->HasInternalOverlap()) {
+          throw std::invalid_argument("Overlapping gradient destination");
+        }
+        auto dst = layout::Prepare("AccumulateGrad", grad, false,
+                                   "accumulator requires dense output");
+        auto src = layout::Prepare("AccumulateGrad", grad_output, false,
+                                   "accumulator requires dense input");
+        if (dst->SharesStorage(*src)) {
+          src = layout::Materialize(*src);
+        }
         auto kernel =
             Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
-        kernel.Call<void>(grad_output, learning_rate_, grad);
+        kernel.Call<void>(src, learning_rate_, dst);
+        if (dst.get() == grad.get()) {
+          grad->MarkModified();
+        } else {
+          grad->CopyFrom(dst);
+        }
       }
     } else {
       // Never let subsequent accumulation mutate a caller-owned seed or alias.
