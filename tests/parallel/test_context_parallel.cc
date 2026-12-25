@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <initializer_list>
 #include <limits>
 #include <thread>
 
@@ -25,8 +26,15 @@
 #include "infini_train/include/autocast.h"
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/nn/functional.h"
+#include "infini_train/include/nn/parallel/model_parallel_config.h"
 #include "infini_train/include/nn/parallel/process_group.h"
+#include "infini_train/include/nn/parallel/tensor_parallel.h"
 #include "infini_train/include/nn/parallel/utils.h"
+
+#include "infini_train/src/core/runtime/cuda/cuda_guard_impl.h"
+#include "tests/common/test_utils.h"
+
+#include <driver_types.h>
 #endif
 
 namespace infini_train::test {
@@ -135,6 +143,125 @@ TEST(ContextParallelLayoutTest, CausalMaskUsesGlobalPositions) {
 }
 
 #if defined(USE_CUDA) && defined(USE_NCCL)
+void CheckSequenceShards(const Device &device, int rank) {
+  const int world = global::GetTensorParallelSize();
+  // Neither the batch nor sequence axis can be elided by a transpose.
+  const std::vector<int64_t> shape{2, 6, 3};
+  std::vector<float> input(36), seed(36), full(36), dx(36), local(18);
+  for (int i = 0; i < 36; ++i) {
+    input[i] = rank * 100 + i;
+    seed[i] = rank * 10 - i;
+    full[i] = 100 + 2 * i;
+    dx[i] = 10 - 2 * i;
+    if ((i / 9) % world == rank) local[(i / 18) * 9 + i % 9] = full[i];
+  }
+  for (bool transposed_seed : {false, true}) {
+    auto x = std::make_shared<Tensor>(input.data(), shape, DataType::kFLOAT32,
+                                      device);
+    x->set_requires_grad(true);
+    auto shard = parallel::ReduceScatterToSPRegionFunc(x).at(0);
+    auto restored = parallel::GatherFromSPRegionFunc(shard).at(0);
+    auto dy = std::make_shared<Tensor>(seed.data(), shape, DataType::kFLOAT32,
+                                       device);
+    if (transposed_seed) {
+      dy = dy->Transpose(0, 1)->Contiguous()->Transpose(0, 1);
+      EXPECT_FALSE(dy->IsContiguous());
+    }
+    restored->Backward(dy);
+    EXPECT_TRUE(shard->IsContiguous());
+    EXPECT_TRUE(restored->IsContiguous());
+    EXPECT_EQ(shard->Dims(), (std::vector<int64_t>{2, 3, 3}));
+    EXPECT_EQ(restored->Dims(), shape);
+    test::ExpectTensorFloatEqual(shard, local);
+    test::ExpectTensorFloatEqual(restored, full);
+    auto grad = x->grad();
+    if (grad) {
+      EXPECT_TRUE(grad->IsContiguous());
+      EXPECT_EQ(grad->Dims(), shape);
+    }
+    test::ExpectTensorFloatEqual(grad, dx);
+  }
+}
+
+void CheckSequenceLinearGradients(const Device &device) {
+  for (bool branches : {false, true}) {
+    auto linear = std::make_shared<parallel::ColumnParallelLinear>(
+        8, 16, /*bias=*/true, /*gather_output=*/false,
+        /*input_is_parallel=*/false, /*skip_bias_add=*/false,
+        /*sequence_parallel=*/true);
+    linear->To(device);
+    auto ones = std::make_shared<Tensor>(std::vector<int64_t>{2, 3, 8},
+                                         DataType::kFLOAT32, device);
+    ones->Fill(1.f);
+    std::shared_ptr<Tensor> output;
+    {
+      AutocastGuard autocast(Device::DeviceType::kCUDA, DataType::kBFLOAT16);
+      output = linear->Forward({ones}).at(0);
+    }
+    EXPECT_EQ(output->Dtype(), DataType::kBFLOAT16);
+    auto factor = [&](float v) {
+      auto t =
+          std::make_shared<Tensor>(output->Dims(), DataType::kFLOAT32, device);
+      t->Fill(v);
+      return t;
+    };
+    // BF16 would round 257 to 256 before the bias reduction or the
+    // two branches meet. Each rank sees 2 batches of 6 tokens.
+    auto loss = output->Mul(factor(257.f));
+    if (branches) loss = loss->Add(output->Mul(factor(-256.f)));
+    loss->Backward(factor(1.f));
+    const auto params = linear->Parameters();
+    EXPECT_EQ(params.size(), 2);
+    int checked = 0;
+    for (const auto &param : params) {
+      // The weight GEMM may round its operands. Check the bias reduction
+      // for the single branch and both parameters after accumulation.
+      if (!branches && param->Dims().size() != 1) continue;
+      auto grad = param->grad();
+      if (grad) EXPECT_EQ(grad->Dims(), param->Dims());
+      test::ExpectTensorFloatEqual(
+          grad, std::vector<float>(param->NumElements(),
+                                   branches ? 12.f : 12.f * 257.f));
+      ++checked;
+    }
+    EXPECT_EQ(checked, branches ? 2 : 1);
+  }
+}
+
+TEST(SequenceParallelTest, BatchOrderAndAutocastGradients) {
+  constexpr int world = 2;
+  ASSERT_EQ(global::GetWorldSize(), world);
+  ASSERT_EQ(global::GetTensorParallelSize(), world);
+  int devices = 0;
+  if (cudaGetDeviceCount(&devices) != cudaSuccess || devices < world) {
+    GTEST_SKIP() << "Requires two CUDA GPUs";
+  }
+  auto *factory =
+      parallel::ProcessGroupFactory::Instance(Device::DeviceType::kCUDA);
+  const auto *tp_group =
+      factory->GetOrCreate(parallel::GetTensorParallelProcessGroupName(0),
+                           parallel::GetTensorParallelGroupRanks(0));
+  std::vector<std::thread> workers;
+  for (int rank = 0; rank < world; ++rank) {
+    workers.emplace_back([rank] {
+      global::thread_global_rank = rank;
+      parallel::tp_rank = rank;
+      const Device device(Device::DeviceType::kCUDA, rank);
+      core::DeviceGuard guard(device);
+      CheckSequenceShards(device, rank);
+      CheckSequenceLinearGradients(device);
+    });
+  }
+  for (auto &worker : workers) worker.join();
+
+  // This test runs in its own process. The factory owns non-const groups
+  // but returns const pointers. Close both before CUDA shuts down.
+  for (const auto *group : {tp_group, factory->GetDefaultProcessGroup()}) {
+    const_cast<parallel::ProcessGroup *>(group)->Close();
+  }
+  core::cuda::CudaGuardImpl::ReleaseUnusedBlasHandles();
+}
+
 struct AttentionReference {
   std::vector<double> output;
   std::vector<double> dq;
@@ -197,7 +324,8 @@ AttentionReference DenseReference(const std::vector<float> &q,
 }
 
 void CheckAttentionAgainstDoubleReference(bool bf16, bool mixed_inputs = false,
-                                          bool single_key = false) {
+                                          bool single_key = false,
+                                          bool transposed = false) {
   const int world = global::GetWorldSize();
   const int cp_size = global::GetContextParallelSize();
   int gpu_count = 0;
@@ -312,6 +440,17 @@ void CheckAttentionAgainstDoubleReference(bool bf16, bool mixed_inputs = false,
                     ->Matmul(identity)
                     ->View(v_local->Dims());
           }
+          // Model the transposed projections and output gradient used by
+          // causal self-attention without changing the reference values.
+          auto as_transposed = [](const std::shared_ptr<Tensor> &t) {
+            return t->Transpose(1, 2)->Contiguous()->Transpose(1, 2);
+          };
+          if (transposed) {
+            query = as_transposed(query);
+            key = as_transposed(key);
+            value = as_transposed(value);
+            EXPECT_FALSE(query->IsContiguous());
+          }
           auto output = parallel::AttnForwardFuncWithCP(
               query, key, value,
               parallel::SliceAlongCPRegionFunc(full_mask, 2));
@@ -321,7 +460,14 @@ void CheckAttentionAgainstDoubleReference(bool bf16, bool mixed_inputs = false,
           auto zero = std::make_shared<Tensor>(std::vector<int64_t>{1},
                                                DataType::kFLOAT32, device);
           zero->Fill(0.0f);
-          (output + zero)->Backward(make_tensor(dout, heads, false, true));
+          auto upstream = make_tensor(dout, heads, false, true);
+          if (transposed) {
+            auto seed = as_transposed(upstream);
+            EXPECT_FALSE(seed->IsContiguous());
+            output->Backward(seed);
+          } else {
+            (output + zero)->Backward(upstream);
+          }
           const auto positions = LocalPositions(parallel::cp_rank, sequence);
           auto compare = [&](const char *name,
                              const std::shared_ptr<Tensor> &actual,
@@ -474,6 +620,10 @@ TEST(ContextParallelAttentionTest, ForwardBackwardMatchesDoubleReference) {
 TEST(ContextParallelAttentionTest,
      Bfloat16ForwardBackwardMatchesDoubleReference) {
   CheckAttentionAgainstDoubleReference(true);
+}
+
+TEST(ContextParallelAttentionTest, TransposedInputsAndSeedMatchReference) {
+  CheckAttentionAgainstDoubleReference(false, false, false, true);
 }
 
 TEST(ContextParallelAttentionTest, MixedPrecisionMatchesSingleDeviceAttention) {

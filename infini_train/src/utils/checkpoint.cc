@@ -40,8 +40,6 @@ class CheckpointFunction : public autograd::Function {
 
  private:
   CheckpointForwardFn forward_fn_;
-  std::vector<std::shared_ptr<Tensor>> saved_inputs_;
-  std::vector<bool> saved_inputs_requires_grad_;
 };
 
 struct SavedTensorMeta {
@@ -136,13 +134,9 @@ struct CheckpointFrame {
     }
 
     AutocastGuard autocast_guard(autocast_context);
-    // Unlike PyTorch's engine, this autograd implementation mutates
-    // dependency counters eagerly while building a graph. The recompute
-    // graph is not traversed by non-reentrant checkpoint here, so building
-    // it would pollute parameter/input dependency counts and break
-    // accumulation. Recompute under no-grad, while Function::Apply still
-    // propagates requires_grad metadata and populates needs_input_grad_ so
-    // SetupContext saves the same tensors as the original forward.
+    // Non-reentrant checkpoint only needs the saved tensors. Recompute
+    // without wiring a second graph, but propagate requires_grad metadata
+    // so SetupContext saves the same tensors as the original forward.
     autograd::NoGradGuard no_grad;
     autograd::PropagateRequiresGradGuard propagate_requires_grad;
 
@@ -216,29 +210,17 @@ CheckpointFunction::CheckpointFunction(CheckpointForwardFn forward_fn)
 
 std::vector<std::shared_ptr<Tensor>> CheckpointFunction::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
-  saved_inputs_.clear();
-  saved_inputs_requires_grad_.clear();
-  saved_inputs_.reserve(input_tensors.size());
-  saved_inputs_requires_grad_.reserve(input_tensors.size());
-  for (const auto &input : input_tensors) {
-    if (!input) {
-      saved_inputs_requires_grad_.push_back(false);
-      saved_inputs_.push_back(nullptr);
-      continue;
-    }
-    saved_inputs_requires_grad_.push_back(input->requires_grad());
-    saved_inputs_.push_back(input->Detach());
-  }
-
   // TODO(zbl): RNG state is not captured yet. Dropout or random ops are not
   // supported.
   return forward_fn_(input_tensors);
 }
 
 void CheckpointFunction::SetupContext(
-    const std::vector<std::shared_ptr<Tensor>> &,
+    const std::vector<std::shared_ptr<Tensor>> &input_tensors,
     const std::vector<std::shared_ptr<Tensor>> &) {
-  // Intentionally empty: checkpoint avoids saving intermediate tensors.
+  // Only inputs are needed for recomputation. Track their bindings and
+  // versions just like any other value read during backward.
+  ctx_.SaveForBackward(input_tensors);
 }
 
 std::vector<std::shared_ptr<Tensor>> CheckpointFunction::Backward(
@@ -246,7 +228,8 @@ std::vector<std::shared_ptr<Tensor>> CheckpointFunction::Backward(
   // TODO(zbl): RNG state is not captured yet. Dropout or random ops are not
   // supported.
 
-  CHECK(!saved_inputs_.empty());
+  const auto saved_inputs = ctx_.GetSavedTensors();
+  CHECK(!saved_inputs.empty());
   CHECK_EQ(grad_outputs.size(), 1)
       << "Checkpoint currently supports single-output forward only.";
 
@@ -254,14 +237,14 @@ std::vector<std::shared_ptr<Tensor>> CheckpointFunction::Backward(
   autograd::EnableGradGuard enable_grad;
 
   std::vector<std::shared_ptr<Tensor>> detached_inputs;
-  detached_inputs.reserve(saved_inputs_.size());
-  for (size_t i = 0; i < saved_inputs_.size(); ++i) {
-    if (!saved_inputs_[i]) {
+  detached_inputs.reserve(saved_inputs.size());
+  for (size_t i = 0; i < saved_inputs.size(); ++i) {
+    if (!saved_inputs[i]) {
       detached_inputs.push_back(nullptr);
       continue;
     }
-    auto detached = saved_inputs_[i]->Detach();
-    detached->set_requires_grad(saved_inputs_requires_grad_[i]);
+    auto detached = saved_inputs[i]->Detach();
+    detached->set_requires_grad(ctx_.needs_input_grad()[i]);
     detached->set_is_leaf(true);
     detached->set_grad_fn(nullptr);
     detached_inputs.push_back(detached);
@@ -273,7 +256,7 @@ std::vector<std::shared_ptr<Tensor>> CheckpointFunction::Backward(
       << "Checkpoint currently supports single-output forward only.";
 
   if (grad_outputs[0]) {
-    outputs[0]->Backward(grad_outputs[0]);
+    BackwardRecomputed(outputs[0], grad_outputs[0], detached_inputs);
   }
 
   std::vector<std::shared_ptr<Tensor>> grad_inputs;
@@ -286,8 +269,6 @@ std::vector<std::shared_ptr<Tensor>> CheckpointFunction::Backward(
     }
   }
 
-  saved_inputs_.clear();
-  saved_inputs_requires_grad_.clear();
   return grad_inputs;
 }
 

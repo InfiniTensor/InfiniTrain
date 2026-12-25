@@ -7,6 +7,7 @@
 
 #include "infini_train/src/core/runtime/cuda/cuda_dispatch.h"
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
+#include "infini_train/src/kernels/output.h"
 
 namespace infini_train::kernels::cuda {
 
@@ -94,12 +95,19 @@ std::vector<std::shared_ptr<Tensor>> TopKForward(
 
   core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
       input->Dtype(),
-      [=]<typename T>() {
-        TopKForwardKernel<T><<<blocks, threads, 0, stream>>>(
-            static_cast<const T *>(input->DataPtr()),
-            static_cast<T *>(top_values->DataPtr()),
-            static_cast<int64_t *>(top_indices->DataPtr()), rows, dim_size,
-            inner_size, topk, largest);
+      [&]<typename T>() {
+        const auto input_read = ReadDense(input.get());
+        WriteOutput(*top_values, [&](void *values_ptr) {
+          WriteOutput(*top_indices, [&](void *indices_ptr) {
+            if (blocks > 0) {
+              TopKForwardKernel<T><<<blocks, threads, 0, stream>>>(
+                  static_cast<const T *>(input_read.data),
+                  static_cast<T *>(values_ptr),
+                  static_cast<int64_t *>(indices_ptr), rows, dim_size,
+                  inner_size, topk, largest);
+            }
+          });
+        });
       },
       "CUDA TopKForward");
 
@@ -162,19 +170,25 @@ std::shared_ptr<Tensor> TopKBackward(const std::shared_ptr<Tensor> &grad_values,
                            infini_train::core::GetDeviceGuardImpl(device.type())
                                ->GetStream(device))
                            ->cuda_stream();
-  CUDA_CHECK(cudaMemsetAsync(grad_input->DataPtr(), 0,
-                             grad_input->SizeInBytes(), stream));
-
   const int threads = 256;
   const int blocks = static_cast<int>((rows + threads - 1) / threads);
   core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
       grad_values->Dtype(),
-      [=]<typename T>() {
-        TopKBackwardKernel<T><<<blocks, threads, 0, stream>>>(
-            static_cast<const T *>(grad_values->DataPtr()),
-            static_cast<const int64_t *>(indices->DataPtr()),
-            static_cast<T *>(grad_input->DataPtr()), rows, dim_size, inner_size,
-            topk);
+      [&]<typename T>() {
+        const auto grad_values_read = ReadDense(grad_values.get());
+        const auto indices_read = ReadDense(indices.get());
+        WriteOutput(*grad_input, [&](void *ptr) {
+          if (grad_input->SizeInBytes() > 0) {
+            CUDA_CHECK(
+                cudaMemsetAsync(ptr, 0, grad_input->SizeInBytes(), stream));
+          }
+          if (blocks > 0) {
+            TopKBackwardKernel<T><<<blocks, threads, 0, stream>>>(
+                static_cast<const T *>(grad_values_read.data),
+                static_cast<const int64_t *>(indices_read.data),
+                static_cast<T *>(ptr), rows, dim_size, inner_size, topk);
+          }
+        });
       },
       "CUDA TopKBackward");
 

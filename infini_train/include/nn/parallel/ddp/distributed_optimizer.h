@@ -48,8 +48,8 @@ class DistributedOptimizer final : public infini_train::Optimizer {
   void StartParamSync(bool force_sync = false);
   void FinishParamSync(bool skip_next_bucket_dispatch = false);
 
-  virtual void set_learning_rate(float lr) override;
-  virtual float learning_rate() const override;
+  virtual void set_learning_rate(double lr) override;
+  virtual double learning_rate() const override;
 
  private:
   using AddShardParam = std::function<void(const std::shared_ptr<Tensor> &,

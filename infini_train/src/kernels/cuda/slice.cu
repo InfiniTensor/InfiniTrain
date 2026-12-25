@@ -10,6 +10,8 @@
 
 #include "infini_train/src/core/runtime/cuda/cuda_dispatch.h"
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
+#include "infini_train/src/kernels/cuda/dense_pointers.cuh"
+#include "infini_train/src/kernels/output.h"
 
 namespace infini_train::kernels::cuda {
 
@@ -72,9 +74,9 @@ std::shared_ptr<Tensor> SliceForward(const std::shared_ptr<Tensor> &input,
   }
 
   int64_t total_elements = stride;
-
-  int64_t *new_dims_dev, *starts_dev, *steps_dev, *input_strides_dev,
-      *output_strides_dev;
+  if (total_elements == 0) {
+    return new_tensor;
+  }
 
   auto device = input->GetDevice();
   const auto &stream = dynamic_cast<infini_train::core::cuda::CudaStream *>(
@@ -82,44 +84,47 @@ std::shared_ptr<Tensor> SliceForward(const std::shared_ptr<Tensor> &input,
                                ->GetStream(device))
                            ->cuda_stream();
 
-  cudaMallocAsync(&new_dims_dev,
-                  (ends.size() + starts.size() + steps.size() + dims.size() +
-                   new_dims.size()) *
-                      sizeof(int64_t),
-                  stream);
-  starts_dev = new_dims_dev + ends.size();
-  steps_dev = starts_dev + starts.size();
-  input_strides_dev = steps_dev + steps.size();
-  output_strides_dev = input_strides_dev + dims.size();
+  AsyncDeviceBuffer<int64_t> dev_buf(ends.size() + starts.size() +
+                                         steps.size() + dims.size() +
+                                         new_dims.size(),
+                                     stream);
+  int64_t *new_dims_dev = dev_buf.data;
+  int64_t *starts_dev = new_dims_dev + ends.size();
+  int64_t *steps_dev = starts_dev + starts.size();
+  int64_t *input_strides_dev = steps_dev + steps.size();
+  int64_t *output_strides_dev = input_strides_dev + dims.size();
 
-  cudaMemcpyAsync(new_dims_dev, new_dims.data(), ends.size() * sizeof(int64_t),
-                  cudaMemcpyHostToDevice, stream);
-  cudaMemcpyAsync(starts_dev, starts.data(), starts.size() * sizeof(int64_t),
-                  cudaMemcpyHostToDevice, stream);
-  cudaMemcpyAsync(steps_dev, steps.data(), steps.size() * sizeof(int64_t),
-                  cudaMemcpyHostToDevice, stream);
-  cudaMemcpyAsync(input_strides_dev, src_strides.data(),
-                  dims.size() * sizeof(int64_t), cudaMemcpyHostToDevice,
-                  stream);
-  cudaMemcpyAsync(output_strides_dev, dst_strides.data(),
-                  new_dims.size() * sizeof(int64_t), cudaMemcpyHostToDevice,
-                  stream);
+  CUDA_CHECK(cudaMemcpyAsync(new_dims_dev, new_dims.data(),
+                             ends.size() * sizeof(int64_t),
+                             cudaMemcpyHostToDevice, stream));
+  CUDA_CHECK(cudaMemcpyAsync(starts_dev, starts.data(),
+                             starts.size() * sizeof(int64_t),
+                             cudaMemcpyHostToDevice, stream));
+  CUDA_CHECK(cudaMemcpyAsync(steps_dev, steps.data(),
+                             steps.size() * sizeof(int64_t),
+                             cudaMemcpyHostToDevice, stream));
+  CUDA_CHECK(cudaMemcpyAsync(input_strides_dev, src_strides.data(),
+                             dims.size() * sizeof(int64_t),
+                             cudaMemcpyHostToDevice, stream));
+  CUDA_CHECK(cudaMemcpyAsync(output_strides_dev, dst_strides.data(),
+                             new_dims.size() * sizeof(int64_t),
+                             cudaMemcpyHostToDevice, stream));
 
   int threads_per_block = 256;
   int num_blocks = (total_elements + threads_per_block - 1) / threads_per_block;
 
   core::cuda::DispatchCudaFunc<INFINI_ALL_NUMERIC_TYPES>(
       dtype,
-      [=]<typename T>() {
-        SliceForwardKernel<<<num_blocks, threads_per_block, 0, stream>>>(
-            static_cast<const T *>(input->DataPtr()),
-            static_cast<T *>(new_tensor->DataPtr()), new_dims_dev, starts_dev,
-            steps_dev, input_strides_dev, output_strides_dev, num_dims,
-            total_elements);
+      [&]<typename T>() {
+        const auto input_read = ReadDense(input.get());
+        WriteOutput(*new_tensor, [&](void *ptr) {
+          SliceForwardKernel<<<num_blocks, threads_per_block, 0, stream>>>(
+              static_cast<const T *>(input_read.data), static_cast<T *>(ptr),
+              new_dims_dev, starts_dev, steps_dev, input_strides_dev,
+              output_strides_dev, num_dims, total_elements);
+        });
       },
       "CUDA SliceForward");
-
-  cudaFreeAsync(new_dims_dev, stream);
 
   return new_tensor;
 }
@@ -181,54 +186,56 @@ std::shared_ptr<Tensor> SliceBackward(
   }
 
   int64_t total_elements = stride;
-
-  int dims_size = dims.size();
-  int64_t *new_dims_dev, *starts_dev, *steps_dev, *input_strides_dev,
-      *output_strides_dev;
+  if (total_elements == 0) {
+    return grad_input;
+  }
 
   auto device = input->GetDevice();
   const auto &stream = dynamic_cast<infini_train::core::cuda::CudaStream *>(
                            infini_train::core::GetDeviceGuardImpl(device.type())
                                ->GetStream(device))
                            ->cuda_stream();
-  cudaMallocAsync(&new_dims_dev,
-                  (ends.size() + starts.size() + steps.size() + dims.size() +
-                   new_dims.size()) *
-                      sizeof(int64_t),
-                  stream);
-  starts_dev = new_dims_dev + ends.size();
-  steps_dev = starts_dev + starts.size();
-  input_strides_dev = steps_dev + steps.size();
-  output_strides_dev = input_strides_dev + dims.size();
+  AsyncDeviceBuffer<int64_t> dev_buf(ends.size() + starts.size() +
+                                         steps.size() + dims.size() +
+                                         new_dims.size(),
+                                     stream);
+  int64_t *new_dims_dev = dev_buf.data;
+  int64_t *starts_dev = new_dims_dev + ends.size();
+  int64_t *steps_dev = starts_dev + starts.size();
+  int64_t *input_strides_dev = steps_dev + steps.size();
+  int64_t *output_strides_dev = input_strides_dev + dims.size();
 
-  cudaMemcpyAsync(new_dims_dev, new_dims.data(), ends.size() * sizeof(int64_t),
-                  cudaMemcpyHostToDevice, stream);
-  cudaMemcpyAsync(starts_dev, starts.data(), starts.size() * sizeof(int64_t),
-                  cudaMemcpyHostToDevice, stream);
-  cudaMemcpyAsync(steps_dev, steps.data(), steps.size() * sizeof(int64_t),
-                  cudaMemcpyHostToDevice, stream);
-  cudaMemcpyAsync(input_strides_dev, src_strides.data(),
-                  dims.size() * sizeof(int64_t), cudaMemcpyHostToDevice,
-                  stream);
-  cudaMemcpyAsync(output_strides_dev, dst_strides.data(),
-                  new_dims.size() * sizeof(int64_t), cudaMemcpyHostToDevice,
-                  stream);
+  CUDA_CHECK(cudaMemcpyAsync(new_dims_dev, new_dims.data(),
+                             ends.size() * sizeof(int64_t),
+                             cudaMemcpyHostToDevice, stream));
+  CUDA_CHECK(cudaMemcpyAsync(starts_dev, starts.data(),
+                             starts.size() * sizeof(int64_t),
+                             cudaMemcpyHostToDevice, stream));
+  CUDA_CHECK(cudaMemcpyAsync(steps_dev, steps.data(),
+                             steps.size() * sizeof(int64_t),
+                             cudaMemcpyHostToDevice, stream));
+  CUDA_CHECK(cudaMemcpyAsync(input_strides_dev, src_strides.data(),
+                             dims.size() * sizeof(int64_t),
+                             cudaMemcpyHostToDevice, stream));
+  CUDA_CHECK(cudaMemcpyAsync(output_strides_dev, dst_strides.data(),
+                             new_dims.size() * sizeof(int64_t),
+                             cudaMemcpyHostToDevice, stream));
 
   int threads_per_block = 256;
   int num_blocks = (total_elements + threads_per_block - 1) / threads_per_block;
 
   core::cuda::DispatchCudaFunc<INFINI_ALL_NUMERIC_TYPES>(
       grad_output_dtype,
-      [=]<typename T>() {
-        SliceBackwardKernel<<<num_blocks, threads_per_block, 0, stream>>>(
-            static_cast<const T *>(grad_output->DataPtr()),
-            static_cast<T *>(grad_input->DataPtr()), new_dims_dev, starts_dev,
-            steps_dev, input_strides_dev, output_strides_dev, num_dims,
-            total_elements);
+      [&]<typename T>() {
+        const auto grad_output_read = ReadDense(grad_output.get());
+        WriteOutput(*grad_input, [&](void *ptr) {
+          SliceBackwardKernel<<<num_blocks, threads_per_block, 0, stream>>>(
+              static_cast<const T *>(grad_output_read.data),
+              static_cast<T *>(ptr), new_dims_dev, starts_dev, steps_dev,
+              input_strides_dev, output_strides_dev, num_dims, total_elements);
+        });
       },
       "CUDA SliceBackward");
-
-  cudaFreeAsync(new_dims_dev, stream);
 
   return grad_input;
 }

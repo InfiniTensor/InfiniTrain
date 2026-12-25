@@ -2,9 +2,9 @@
 
 #include <stddef.h>
 
+#include <array>
 #include <cstdint>
 #include <memory>
-#include <unordered_map>
 #include <utility>
 
 #include "infini_train/include/common/common.h"
@@ -226,7 +226,8 @@ class DeviceGuardImplRegistry {
   DeviceGuardImplRegistry(const DeviceGuardImplRegistry &) = delete;
   DeviceGuardImplRegistry &operator=(const DeviceGuardImplRegistry &) = delete;
 
-  std::unordered_map<Device::DeviceType, std::unique_ptr<DeviceGuardImpl>>
+  std::array<std::unique_ptr<DeviceGuardImpl>,
+             static_cast<size_t>(Device::DeviceType::kCount)>
       impls_;
 };
 

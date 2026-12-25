@@ -333,7 +333,8 @@ void PrecisionChecker::CheckTensors(
     std::shared_ptr<Tensor> cpu_tensor =
         std::make_shared<Tensor>(tensor->To(Device()));
 
-    const float *float_data = static_cast<const float *>(cpu_tensor->DataPtr());
+    const float *float_data =
+        static_cast<const float *>(std::as_const(*cpu_tensor).DataPtr());
     const size_t byte_size = cpu_tensor->SizeInBytes();
     const size_t num_elements = cpu_tensor->NumElements();
 
@@ -369,15 +370,15 @@ void PrecisionChecker::CheckTensors(
           float32_tensor =
               std::make_shared<Tensor>(cpu_tensor->To(DataType::kFLOAT32));
         }
-        const float *data_ptr =
-            static_cast<const float *>(float32_tensor->DataPtr());
+        const float *data_ptr = static_cast<const float *>(
+            std::as_const(*float32_tensor).DataPtr());
         size_t num_elems = float32_tensor->NumElements();
         auto quantized =
             QuantizeData(data_ptr, num_elems, global_config.md5_tolerance);
         md5 = ComputeMD5(quantized.data(), quantized.size() * sizeof(float));
       } else {
         // Original precision MD5
-        md5 = ComputeMD5(cpu_tensor->DataPtr(), byte_size);
+        md5 = ComputeMD5(std::as_const(*cpu_tensor).DataPtr(), byte_size);
       }
       log_stream << context_key << " " << log_name << " tensor[" << i << "]: "
                  << "dtype=" << DataTypeToString(cpu_tensor->Dtype()) << " "

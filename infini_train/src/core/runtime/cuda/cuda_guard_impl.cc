@@ -1,15 +1,28 @@
 #include "infini_train/src/core/runtime/cuda/cuda_guard_impl.h"
 
+#include <algorithm>
 #include <array>
+#include <format>
 #include <memory>
 #include <mutex>
+#include <ostream>
+#include <string>
 #include <vector>
+
+#include <cublas_v2.h>
+#include <cuda.h>
+#include <cuda_runtime_api.h>
+
+#include "glog/logging.h"
 
 #include "infini_train/include/common/cuda/common_cuda.h"
 #include "infini_train/include/core/runtime/runtime_common.h"
 #include "infini_train/include/device.h"
 
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
+
+#include <cublas_api.h>
+#include <driver_types.h>
 
 namespace infini_train::core::cuda {
 namespace {
@@ -96,6 +109,29 @@ void CudaGuardImpl::InitSingleHandle(Device device) {
   CUDA_CHECK(cudaSetDevice(current_device));
 }
 
+// Release explicitly while CUDA is alive. Static destruction can run too
+// late. A handle reserved by another thread must stay in the pool.
+void CudaGuardImpl::ReleaseUnusedBlasHandles() {
+  for (int idx = 0; idx < kMaxGpus; ++idx) {
+    std::vector<std::shared_ptr<CudaBlasHandle>> unused;
+    {
+      std::lock_guard<std::mutex> lock(cuda_blas_handle_pool.mutex);
+      cuda_blas_handles[idx].reset();
+      std::erase_if(cuda_blas_handle_pool.handles[idx],
+                    [&](const auto &handle) {
+                      if (handle.use_count() != 1) return false;
+                      unused.push_back(handle);
+                      return true;
+                    });
+    }
+    if (unused.empty()) continue;
+    // cublasDestroy can synchronize. Don't hold the pool lock here.
+    DeviceGuard guard(Device(Device::DeviceType::kCUDA, idx));
+    for (const auto &handle : unused)
+      CUBLAS_CHECK(cublasDestroy(handle->cublas_handle()));
+  }
+}
+
 CudaGuardImpl::CudaGuardImpl() {}
 
 // device
@@ -120,8 +156,16 @@ Device::DeviceType CudaGuardImpl::Type() const {
   return Device::DeviceType::kCUDA;
 }
 
+bool IsDefaultStream(Device device, const Stream *stream) {
+  return stream == cuda_streams.at(device.index()).get();
+}
+
 // stream
 Stream *CudaGuardImpl::GetStream(Device device) const {
+  // A populated TLS slot was initialized by GetStream or ExchangeStream.
+  if (device.IsCUDA() && static_cast<size_t>(device.index()) < kMaxGpus) {
+    if (auto *stream = current_streams[device.index()]) return stream;
+  }
   CheckCudaDevice(device);
   // FIXME(dcj): call_once is process-scoped and assumes single initialization.
   // This can be problematic if the CUDA backend is initialized multiple
@@ -265,6 +309,80 @@ void CudaGuardImpl::SynchronizeDevice(Device device) const {
 void CudaGuardImpl::SynchronizeStream(Stream *stream) const {
   auto cuda_stream = GetCudaStream(stream);
   CUDA_CHECK(cudaStreamSynchronize(cuda_stream));
+}
+
+namespace {
+struct HostCopyState {
+  std::mutex mutex;
+  size_t active = 0;
+  cudaMemPool_t pool = nullptr;
+  cuuint64_t threshold = 0;
+};
+
+// A zero release threshold can return the entire free working set at a
+// host transfer. Keep at most the existing reserve and cap its idle
+// portion at half the remaining device headroom. Never preallocate.
+cuuint64_t HostCopyThreshold(int index, cudaMemPool_t pool) {
+  cudaMemPool_t current;
+  CUDA_CHECK(cudaDeviceGetMemPool(&current, index));
+  if (current != pool) return 0;
+  cuuint64_t previous;
+  CUDA_CHECK(cudaMemPoolGetAttribute(pool, cudaMemPoolAttrReleaseThreshold,
+                                     &previous));
+  if (previous) return 0;
+
+  cuuint64_t reserved, used;
+  size_t available, total;
+  // cudaMemGetInfo queries the calling thread's current device.
+  int current_device;
+  CUDA_CHECK(cudaGetDevice(&current_device));
+  CHECK_EQ(current_device, index);
+  CUDA_CHECK(cudaMemGetInfo(&available, &total));
+  CUDA_CHECK(cudaMemPoolGetAttribute(pool, cudaMemPoolAttrReservedMemCurrent,
+                                     &reserved));
+  CUDA_CHECK(
+      cudaMemPoolGetAttribute(pool, cudaMemPoolAttrUsedMemCurrent, &used));
+  if (reserved <= used || available < 2) return 0;
+  return std::min(reserved, used + available / 2);
+}
+}  // namespace
+
+void SynchronizeHostCopy(Device device, Stream *stream) {
+  CheckCudaDevice(device);
+  auto cuda_stream = GetCudaStream(stream);
+  const auto index = device.index();
+  static std::array<HostCopyState, kMaxGpus> states;
+  auto &state = states.at(index);
+  {
+    std::lock_guard lock(state.mutex);
+    if (state.active++ == 0) {
+      CUDA_CHECK(cudaDeviceGetDefaultMemPool(&state.pool, index));
+      state.threshold = HostCopyThreshold(index, state.pool);
+      if (state.threshold)
+        CUDA_CHECK(cudaMemPoolSetAttribute(
+            state.pool, cudaMemPoolAttrReleaseThreshold, &state.threshold));
+    }
+  }
+
+  // Never hold the lock while waiting for a stream that may depend on a
+  // concurrent copy. The last copy restores the policy for the whole group.
+  const auto sync_err = cudaStreamSynchronize(cuda_stream);
+  auto restore_err = cudaSuccess;
+  {
+    std::lock_guard lock(state.mutex);
+    if (--state.active == 0 && state.threshold) {
+      cuuint64_t current;
+      restore_err = cudaMemPoolGetAttribute(
+          state.pool, cudaMemPoolAttrReleaseThreshold, &current);
+      if (restore_err == cudaSuccess && current == state.threshold) {
+        cuuint64_t zero = 0;
+        restore_err = cudaMemPoolSetAttribute(
+            state.pool, cudaMemPoolAttrReleaseThreshold, &zero);
+      }
+    }
+  }
+  CUDA_CHECK(sync_err);
+  CUDA_CHECK(restore_err);
 }
 
 // blas

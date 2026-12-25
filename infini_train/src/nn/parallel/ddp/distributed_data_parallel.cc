@@ -16,7 +16,6 @@
 #include "infini_train/include/autograd/function_hook.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
-#include "infini_train/include/dispatcher.h"
 #include "infini_train/include/nn/modules/module.h"
 #include "infini_train/include/nn/parallel/comm.h"
 #include "infini_train/include/nn/parallel/ddp/param_and_grad_buffer.h"
@@ -27,6 +26,8 @@
 #include "infini_train/include/nn/parallel/reduce_op_type.h"
 #include "infini_train/include/nn/parallel/utils.h"
 #include "infini_train/include/tensor.h"
+
+#include "infini_train/src/layout_dispatch.h"
 
 namespace infini_train::nn::parallel {
 DistributedDataParallel::DistributedDataParallel(
@@ -396,9 +397,7 @@ void DistributedDataParallel::FinishGradSync() {
       const auto scaling_factor =
           GradientScalingFactorForParameter(param->is_expert_parallel());
       if (scaling_factor != 1.f) {
-        auto kernel = Dispatcher::Instance().GetKernel(
-            {grad->GetDevice().type(), "AccumulateGrad"});
-        kernel.Call<void>(grad, scaling_factor - 1.f, grad);
+        ScaleGradient(grad, scaling_factor);
       }
       if (const auto *pg =
               ProcessGroupForParameter(param->is_expert_parallel())) {

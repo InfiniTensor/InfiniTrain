@@ -12,6 +12,7 @@
 #include "infini_train/include/autograd/function.h"
 #include "infini_train/include/autograd/grad_mode.h"
 #include "infini_train/include/datatype.h"
+#include "infini_train/include/layout_dispatch.h"
 #include "infini_train/include/tensor.h"
 #include "infini_train/include/utils/checkpoint.h"
 
@@ -80,7 +81,12 @@ class SaveScalarAndNull : public autograd::Function {
 };
 }  // namespace
 
-class ActivationCheckpointTest : public test::InfiniTrainTest {};
+// Non-reentrant checkpointing uses saved-tensor hooks, which require
+// the copying policy for the lifetime of the graph.
+class ActivationCheckpointTest : public test::InfiniTrainTest {
+ private:
+  LayoutGuard legacy_{{.shared_views = false}};
+};
 
 TEST_P(ActivationCheckpointTest,
        NestedFunctionsPreserveSavedTensorsAndGradients) {

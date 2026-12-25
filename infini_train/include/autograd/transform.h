@@ -2,13 +2,16 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "infini_train/include/autograd/function.h"
+#include "infini_train/include/device.h"
 
 namespace infini_train {
+enum class DataType : int8_t;
 class Tensor;
-}
+}  // namespace infini_train
 
 namespace infini_train::autograd {
 class Tril : public Function {
@@ -44,7 +47,9 @@ class Transpose : public Function {
   static constexpr char kType[] = "TransposeFunction";
 
   Transpose(int64_t dim0, int64_t dim1)
-      : Function(kType), dim0_(dim0), dim1_(dim1) {}
+      : Function(kType, StrideSupport::kSharedViews, AutocastGrad::kFloat32),
+        dim0_(dim0),
+        dim1_(dim1) {}
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
   std::vector<std::shared_ptr<Tensor>> Backward(
@@ -55,14 +60,35 @@ class Transpose : public Function {
   int64_t dim1_ = 0;
 };
 
+class Permute : public Function {
+ public:
+  static constexpr char kType[] = "PermuteFunction";
+
+  explicit Permute(const std::vector<int64_t> &dims)
+      : Function(kType, StrideSupport::kSharedViews, AutocastGrad::kFloat32),
+        dims_(dims) {}
+  std::vector<std::shared_ptr<Tensor>> Forward(
+      const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
+  std::vector<std::shared_ptr<Tensor>> Backward(
+      const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
+
+ private:
+  const std::vector<int64_t> dims_;
+};
+
 class Mask : public Function {
  public:
   static constexpr char kType[] = "MaskFunction";
 
   Mask(std::shared_ptr<Tensor> mask, float value)
-      : Function(kType), mask_(mask), value_(value) {}
+      : Function(kType, StrideSupport::kDenseOnly, AutocastGrad::kFloat32),
+        mask_(mask),
+        value_(value) {}
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
+  void SetupContext(
+      const std::vector<std::shared_ptr<Tensor>> &input_tensors,
+      const std::vector<std::shared_ptr<Tensor>> &output_tensors) override;
   std::vector<std::shared_ptr<Tensor>> Backward(
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
@@ -76,7 +102,9 @@ class RepeatInterleave : public Function {
   static constexpr char kType[] = "RepeatInterleaveFunction";
 
   RepeatInterleave(int64_t repeat, int64_t dim)
-      : Function(kType), repeat_(repeat), dim_(dim) {}
+      : Function(kType, StrideSupport::kSharedBackward, AutocastGrad::kFloat32),
+        repeat_(repeat),
+        dim_(dim) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &inputs) override;
@@ -96,8 +124,14 @@ class Split : public Function {
  public:
   static constexpr char kType[] = "SplitFunction";
 
-  Split(int64_t split_size, int dim = 0)
-      : Function(kType), split_size_(split_size), dim_(dim) {}
+  Split(int64_t split_size, int64_t dim = 0)
+      : Function(kType, StrideSupport::kSharedViews),
+        split_size_(split_size),
+        dim_(dim) {}
+  Split(const std::vector<int64_t> &lengths, int64_t dim = 0)
+      : Function(kType, StrideSupport::kSharedViews),
+        dim_(dim),
+        lengths_(lengths) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
@@ -108,8 +142,12 @@ class Split : public Function {
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
  private:
-  const int64_t split_size_ = 0;
-  const int dim_ = 0;
+  const std::optional<int64_t> split_size_;
+  const int64_t dim_;
+  std::vector<int64_t> lengths_;
+  int axis_ = 0;
+  DataType dtype_{};
+  Device device_;
   std::vector<int64_t> input_dims_;
 };
 
@@ -117,7 +155,8 @@ class Stack : public Function {
  public:
   static constexpr char kType[] = "StackFunction";
 
-  Stack(int64_t dim) : Function(kType), dim_(dim) {}
+  Stack(int64_t dim)
+      : Function(kType, StrideSupport::kSharedBackward), dim_(dim) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
@@ -136,7 +175,8 @@ class Concat : public Function {
  public:
   static constexpr char kType[] = "ConcatFunction";
 
-  Concat(int64_t dim) : Function(kType), dim_(dim) {}
+  Concat(int64_t dim)
+      : Function(kType, StrideSupport::kSharedBackward), dim_(dim) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
@@ -157,7 +197,10 @@ class Slice : public Function {
 
   Slice(const std::vector<int64_t> &starts, const std::vector<int64_t> &ends,
         const std::vector<int64_t> &steps)
-      : Function(kType), starts_(starts), ends_(ends), steps_(steps) {}
+      : Function(kType, StrideSupport::kSharedViews, AutocastGrad::kFloat32),
+        starts_(starts),
+        ends_(ends),
+        steps_(steps) {}
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
   void SetupContext(
@@ -167,6 +210,8 @@ class Slice : public Function {
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
  private:
+  friend class Function;
+  std::vector<int64_t> input_dims_;
   const std::vector<int64_t> starts_;
   const std::vector<int64_t> ends_;
   const std::vector<int64_t> steps_;

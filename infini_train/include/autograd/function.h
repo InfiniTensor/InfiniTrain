@@ -1,17 +1,19 @@
 #pragma once
 
 #include <stddef.h>
+#include <stdint.h>
 
 #include <functional>
 #include <memory>
 #include <optional>
 #include <string>
-#include <utility>
 #include <vector>
 
 #include "infini_train/include/autocast.h"
+#include "infini_train/include/layout_dispatch.h"
 
 namespace infini_train {
+enum class DataType : int8_t;
 class Tensor;
 class HookHandle;
 template <typename HookType>
@@ -59,9 +61,12 @@ class FunctionCtx {
 
  private:
   struct SavedTensorEntry {
+    // Keeps this Tensor's storage binding fixed until release or graph drop.
+    std::shared_ptr<void> binding;
     std::shared_ptr<Tensor> tensor;
     std::shared_ptr<void> hook_state;
     SavedTensorUnpackHook unpack;
+    std::optional<uint64_t> version;
   };
 
   friend class Function;
@@ -70,6 +75,7 @@ class FunctionCtx {
   void set_forward_autocast_context(const AutocastContext &context);
 
   void SaveVariables(const std::vector<std::shared_ptr<Tensor>> &outputs);
+  void CheckSavedVersions() const;
   void ReleaseVariables();
 
   bool IsNonDifferentiable(const std::shared_ptr<Tensor> &output) const;
@@ -95,7 +101,17 @@ class Function : public std::enable_shared_from_this<Function> {
   static constexpr char kUndefinedType[] = "Undefined";
 
   Function();
-  explicit Function(const std::string &type);
+  enum class StrideSupport {
+    kDenseOnly,
+    kSharedViews,
+    kSharedBackward,
+    kAlways
+  };
+  // Opt in only when Backward accepts FP32 gradients for BF16 outputs.
+  enum class AutocastGrad { kOutput, kFloat32 };
+  explicit Function(const std::string &type,
+                    StrideSupport strides = StrideSupport::kDenseOnly,
+                    AutocastGrad autocast_grad = AutocastGrad::kOutput);
 
   virtual ~Function();
 
@@ -111,7 +127,7 @@ class Function : public std::enable_shared_from_this<Function> {
       const std::vector<std::shared_ptr<Tensor>> &input_tensors);
   virtual void BackwardPartial(std::shared_ptr<Tensor> grad_output, int idx);
 
-  void IncreaseDependenciesNumber();
+  void RunBackward(const std::shared_ptr<Tensor> &seed, int output_idx);
 
   std::shared_ptr<infini_train::HookHandle> RegisterForwardPreHook(
       FunctionPreHook hook);
@@ -125,19 +141,47 @@ class Function : public std::enable_shared_from_this<Function> {
   const std::string &type() const;
 
  protected:
+  // During Backward, use the same accumulation type as sibling edges.
+  DataType InputGradientDtype(size_t index) const;
+
+  bool CanSkipInputGradient(
+      size_t index, const std::vector<std::shared_ptr<Tensor>> &outputs) const;
+
+  // Recomputed input gradients are needed immediately by Checkpoint.
+  // Captured parameter gradients belong to the surrounding traversal.
+  void BackwardRecomputed(const std::shared_ptr<Tensor> &output,
+                          const std::shared_ptr<Tensor> &seed,
+                          const std::vector<std::shared_ptr<Tensor>> &inputs);
   FunctionCtx ctx_;
+  LayoutOptions layout_options_ = CurrentLayoutOptions();
 
  private:
-  std::vector<std::pair<std::shared_ptr<Function>, int>> next_functions_;
+  struct BackwardFrame;
+  struct InputEdge {
+    std::shared_ptr<Function> function;
+    int output_idx;
+    DataType dtype;
+    bool promoted = false;
+  };
+  std::vector<InputEdge> next_functions_;
   int dependencies_number_ = 0;
   int dependencies_reached_ = 0;
   int grad_outputs_reached_ = 0;
   std::vector<std::shared_ptr<Tensor>> grad_outputs_;
+  // Copy mode keeps wide partial sums until the consuming kernel runs.
+  std::vector<int> bf16_output_slots_;
   const std::string type_ = kUndefinedType;
   std::vector<FunctionPreHook> forward_pre_hooks_;
   std::vector<FunctionPostHook> forward_post_hooks_;
   std::vector<FunctionPreHook> backward_pre_hooks_;
   std::vector<FunctionPostHook> backward_post_hooks_;
+  void ExecuteBackward();
+  bool TryMergeSlices();
+  void SkipBackward();
+  void PropagateNullEdge();
+  void CheckLayout(const Tensor &input, bool backward) const;
+  StrideSupport strides_ = StrideSupport::kDenseOnly;
+  AutocastGrad autocast_grad_ = AutocastGrad::kOutput;
   bool precision_check_registered_ = false;
 };
 }  // namespace infini_train::autograd

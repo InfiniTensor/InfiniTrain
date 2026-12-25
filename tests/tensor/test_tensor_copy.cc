@@ -7,6 +7,7 @@
 #include "gtest/gtest.h"
 
 #include "infini_train/include/datatype.h"
+#include "infini_train/include/device.h"
 #include "infini_train/include/tensor.h"
 
 #include "tests/common/test_utils.h"
@@ -14,6 +15,19 @@
 using namespace infini_train;
 
 class TensorCopyTest : public infini_train::test::InfiniTrainTest {};
+
+TEST_P(TensorCopyTest, HostCopiesFinishBeforeSourceReuse) {
+  std::vector<float> values{2, 3, 5, 7};
+  auto tensor = std::make_shared<Tensor>(std::vector<int64_t>{4},
+                                         DataType::kFLOAT32, GetDevice());
+  tensor->CopyFromHost(values.data(), values.size() * sizeof(float));
+  values.assign(4, 0.f);
+  const auto host = tensor->To(Device());
+  if (!GetDevice().IsCPU()) tensor->Fill(-1.f);
+  const auto *data = static_cast<const float *>(host.DataPtr());
+  EXPECT_EQ(std::vector<float>(data, data + 4),
+            (std::vector<float>{2, 3, 5, 7}));
+}
 
 TEST_P(TensorCopyTest, CopiesBetweenSameShape) {
   auto source = std::make_shared<Tensor>(std::vector<int64_t>{4, 5, 6},

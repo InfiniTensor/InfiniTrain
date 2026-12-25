@@ -1,10 +1,13 @@
 #include "infini_train/include/nn/modules/normalization.h"
 
+#include <initializer_list>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
+#include "infini_train/include/autocast.h"
 #include "infini_train/include/autograd/normalization.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
@@ -47,6 +50,7 @@ void LayerNorm::ResetParameters() {
 
 RMSNorm::RMSNorm(int64_t dim, float eps, Device device)
     : CloneableModule(kType), eps_(eps) {
+  device_ = device;
   parameters_[kParamWeightName] =
       std::make_shared<Tensor>(std::vector<int64_t>{dim}, DataType::kFLOAT32,
                                device)
@@ -59,10 +63,27 @@ RMSNorm::RMSNorm(int64_t dim, float eps, Device device)
 
 std::vector<std::shared_ptr<Tensor>> RMSNorm::Forward(
     const std::vector<std::shared_ptr<Tensor>> &x) {
-  // broadcasted Mul([4, 64, 2048] * [4, 64, 1])
-  auto norm =
-      x[0] *
-      function::Rsqrt(function::Mean(function::Pow(x[0], 2), -1, true) + eps_);
-  return {norm * parameters_[kParamWeightName]};
+  const auto &input = x.at(0);
+  const auto &weight = parameters_.at(kParamWeightName);
+  if (input->Dims().empty() || !input->Dims().back() ||
+      weight->Dims().size() != 1 || weight->Dims()[0] != input->Dims().back() ||
+      input->GetDevice() != weight->GetDevice())
+    throw std::invalid_argument("RMSNorm expects one weight per feature");
+  for (auto dtype : {input->Dtype(), weight->Dtype()}) {
+    if (dtype != DataType::kFLOAT32 && dtype != DataType::kBFLOAT16 &&
+        dtype != DataType::kFLOAT16)
+      throw std::invalid_argument("unsupported RMSNorm dtype");
+  }
+
+  // Cast before squaring and share the FP32 edge between both branches.
+  // Their gradients must meet before rounding back to the input dtype.
+  const auto value = input->Cast(DataType::kFLOAT32);
+  const auto ms = function::Mean(function::Pow(value, 2), -1, true);
+  const auto norm = value * function::Rsqrt(ms + eps_);
+  const auto output = norm * weight->Cast(DataType::kFLOAT32);
+  const auto dtype = GetCurrentAutocastContext().enabled
+                         ? DataType::kFLOAT32
+                         : PromoteDataTypes(input->Dtype(), weight->Dtype());
+  return {output->Cast(dtype)};
 }
 }  // namespace infini_train::nn

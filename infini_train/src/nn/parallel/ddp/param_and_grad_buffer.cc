@@ -5,12 +5,11 @@
 #include <functional>
 #include <iostream>
 #include <numeric>
+#include <stdexcept>
 
 #include "glog/logging.h"
 
-#include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
-#include "infini_train/include/dispatcher.h"
 #include "infini_train/include/nn/parallel/ddp/distributed_data_parallel_config.h"
 #include "infini_train/include/nn/parallel/process_group.h"
 #include "infini_train/include/nn/parallel/rank.h"
@@ -18,18 +17,27 @@
 #include "infini_train/include/nn/parallel/work.h"
 #include "infini_train/include/tensor.h"
 
+#include "infini_train/src/layout_dispatch.h"
+
 namespace infini_train::nn::parallel {
 
 namespace {
 constexpr size_t kParamStartAlignElements = 64;
 constexpr size_t kBucketEndAlignElements = 128;
 
+size_t AddElements(size_t start, size_t count) {
+  if (start > INT64_MAX || count > INT64_MAX - start) {
+    throw std::overflow_error("bucket element count overflow");
+  }
+  return start + count;
+}
+
 inline size_t PadTo(size_t value, size_t alignment) {
   if (alignment == 0) {
     return value;
   }
   size_t remainder = value % alignment;
-  return remainder == 0 ? value : value + (alignment - remainder);
+  return remainder == 0 ? value : AddElements(value, alignment - remainder);
 }
 
 std::shared_ptr<Tensor> AllocateFlatBuffer(size_t num_elements,
@@ -43,7 +51,7 @@ std::shared_ptr<Tensor> GetBufferView(const std::shared_ptr<Tensor> buffer,
                                       size_t start_in_elements,
                                       const std::vector<int64_t> &dims) {
   return std::make_shared<Tensor>(
-      *buffer, start_in_elements * kDataTypeToSize.at(buffer->Dtype()), dims);
+      *buffer, buffer->RelativeByteOffset(start_in_elements), dims);
 };
 
 std::vector<std::shared_ptr<Tensor>> ShardBuffer(
@@ -136,9 +144,7 @@ void ParamAndGradBucket::ScaleGradients(float scaling_factor) {
   if (!grad_data_ || scaling_factor == 1.f) {
     return;
   }
-  auto kernel = Dispatcher::Instance().GetKernel(
-      {grad_data_->GetDevice().type(), "AccumulateGrad"});
-  kernel.Call<void>(grad_data_, scaling_factor - 1.f, grad_data_);
+  ScaleGradient(grad_data_, scaling_factor);
 }
 
 ParamAndGradBucketGroup::ParamAndGradBucketGroup(
@@ -291,19 +297,14 @@ void ParamAndGradBucketGroup::AccumulateParamGrad(
     temp_full_grad_buffer_list_[bucket_idx]->Fill(0.0f);
   }
 
-  const size_t offset_bytes =
-      param_start_in_bucket * kDataTypeToSize.at(bucket->grad_dtype());
   auto bucket_grad_view =
-      std::make_shared<Tensor>(*temp_full_grad_buffer_list_[bucket_idx],
-                               offset_bytes, parameter->Dims());
+      GetBufferView(temp_full_grad_buffer_list_[bucket_idx],
+                    param_start_in_bucket, parameter->Dims());
 
   if (overwrite) {
     bucket_grad_view->CopyFrom(*grad);
   } else {
-    auto device = parameter->GetDevice();
-    auto kernel =
-        Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
-    kernel.Call<void>(grad, learning_rate, bucket_grad_view);
+    AccumulateGradient(grad, learning_rate, bucket_grad_view);
   }
 }
 
@@ -380,11 +381,7 @@ void ParamAndGradBucketGroup::StartGradSync() {
         temp_full_grad_buffer_list_[i] = full_grad_buffer;
       }
       if (bucket->gradient_scaling_factor() != 1.f) {
-        auto kernel = Dispatcher::Instance().GetKernel(
-            {full_grad_buffer->GetDevice().type(), "AccumulateGrad"});
-        kernel.Call<void>(full_grad_buffer,
-                          bucket->gradient_scaling_factor() - 1.f,
-                          full_grad_buffer);
+        ScaleGradient(full_grad_buffer, bucket->gradient_scaling_factor());
       }
       CHECK(grad_shard_buffer_list_[i])
           << "ParamAndGradBucketGroup: grad shard buffer missing.";
@@ -676,7 +673,7 @@ void ParamAndGradBuffer::BuildBuckets(DataType param_dtype,
     // TODO(zbl): check whether there are params that need its own bucket
     // if (DoesParamRequiresNewBucket(param)) { ... }
 
-    param_end_index = param_start_index + param->NumElements();
+    param_end_index = AddElements(param_start_index, param->NumElements());
     param_index_map_[param.get()] = {param_start_index, param_end_index,
                                      bucket_id};
     bucket_params.push_back(param);
@@ -793,9 +790,9 @@ void ParamAndGradBuffer::BuildBuckets(DataType param_dtype,
     // Remap param/grad pointers
     if (param_buffer_) {
       // FIXME(zbl): change tensor buffer
-      param->SetData(
-          *param_buffer_,
-          param_start_index * kDataTypeToSize.at(param_buffer_->Dtype()), true);
+      param->SetData(*param_buffer_,
+                     param_buffer_->RelativeByteOffset(param_start_index),
+                     true);
     }
 
     std::shared_ptr<Tensor> grad_view;

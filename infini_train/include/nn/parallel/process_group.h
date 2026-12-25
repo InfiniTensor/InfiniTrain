@@ -53,6 +53,10 @@ class ProcessGroup {
 
   virtual ~ProcessGroup();
 
+  // Release communicators while the device runtime is still available.
+  // All ranks must finish their outstanding work before closing the group.
+  void Close();
+
   virtual int GetGroupRank(int global_rank) const;
   virtual int GetGroupSize() const;
 
@@ -135,6 +139,7 @@ class ProcessGroup {
   void InitMultiProcess(const std::vector<int> &ranks);
 
   void InitStreams();
+  void CheckOpen() const;
 
   std::vector<Device> devices_;
 

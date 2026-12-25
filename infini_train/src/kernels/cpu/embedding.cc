@@ -11,6 +11,8 @@
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
 
+#include "infini_train/src/kernels/output.h"
+
 namespace infini_train::kernels::cpu {
 std::shared_ptr<Tensor> EmbeddingForward(
     const std::shared_ptr<Tensor> &input,
@@ -28,15 +30,19 @@ std::shared_ptr<Tensor> EmbeddingForward(
   output_dims.push_back(embedding_dim);
   auto output = std::make_shared<Tensor>(output_dims, DataType::kFLOAT32);
 
-  for (int i = 0; i < input->NumElements(); ++i) {
-    int idx =
-        static_cast<int>(static_cast<const int64_t *>(input->DataPtr())[i]);
-    for (int j = 0; j < embedding_dim; ++j) {
-      static_cast<float *>(output->DataPtr())[i * embedding_dim + j] =
-          static_cast<float *>(weight->DataPtr())[idx * embedding_dim + j];
+  const auto input_read = ReadDense(input.get());
+  const auto weight_read = ReadDense(weight.get(), DataType::kFLOAT32);
+  WriteOutput(*output, [&](void *ptr) {
+    for (int i = 0; i < input->NumElements(); ++i) {
+      int idx =
+          static_cast<int>(static_cast<const int64_t *>(input_read.data)[i]);
+      for (int j = 0; j < embedding_dim; ++j) {
+        static_cast<float *>(ptr)[i * embedding_dim + j] =
+            static_cast<const float *>(
+                weight_read.data)[idx * embedding_dim + j];
+      }
     }
-  }
-
+  });
   return output;
 }
 
@@ -56,15 +62,20 @@ std::shared_ptr<Tensor> EmbeddingBackward(
   auto grad_weight = std::make_shared<Tensor>(weight_dims, DataType::kFLOAT32);
   grad_weight->Fill(0.0);
 
-  for (int i = 0; i < input->NumElements(); ++i) {
-    int idx =
-        static_cast<int>(static_cast<const int64_t *>(input->DataPtr())[i]);
-    for (int j = 0; j < embedding_dim; ++j) {
-      static_cast<float *>(grad_weight->DataPtr())[idx * embedding_dim + j] +=
-          static_cast<const float *>(
-              grad_output->DataPtr())[i * embedding_dim + j];
+  const auto input_read = ReadDense(input.get());
+  const auto grad_output_read =
+      ReadDense(grad_output.get(), DataType::kFLOAT32);
+  WriteOutput(*grad_weight, [&](void *ptr) {
+    for (int i = 0; i < input->NumElements(); ++i) {
+      int idx =
+          static_cast<int>(static_cast<const int64_t *>(input_read.data)[i]);
+      for (int j = 0; j < embedding_dim; ++j) {
+        static_cast<float *>(ptr)[idx * embedding_dim + j] +=
+            static_cast<const float *>(
+                grad_output_read.data)[i * embedding_dim + j];
+      }
     }
-  }
+  });
   return grad_weight;
 }
 

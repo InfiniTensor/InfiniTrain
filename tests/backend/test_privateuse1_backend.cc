@@ -14,9 +14,11 @@
 #include "infini_train/include/core/privateuse1_backend.h"
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/core/runtime/runtime_common.h"
+#include "infini_train/include/core/runtime/stream_guard.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/layout_dispatch.h"
 #include "infini_train/include/scalar.h"
 #include "infini_train/include/tensor.h"
 
@@ -25,8 +27,25 @@ namespace {
 
 int g_fake_runtime_initialize_count = 0;
 
+// Stamp events with the last command submitted on the fake stream.
+struct FakeTrace {
+  int submitted = 0;
+  core::Stream *recorded_on = nullptr;
+  core::Stream *waited_on = nullptr;
+  int recorded = 0;
+  int waited = 0;
+  int synchronized = 0;
+  int allocations = 0;
+  int frees = 0;
+  int waited_before_free = 0;
+  uintptr_t freed_address = 0;
+} g_trace;
+
 class FakeStream final : public core::Stream {};
-class FakeEvent final : public core::Event {};
+class FakeEvent final : public core::Event {
+ public:
+  int command = 0;
+};
 
 class FakePrivateUse1GuardImpl final : public core::DeviceGuardImpl {
  public:
@@ -50,7 +69,13 @@ class FakePrivateUse1GuardImpl final : public core::DeviceGuardImpl {
 
   core::Stream *GetStream(Device device) const override {
     CHECK(device.type() == Type());
-    return const_cast<FakeStream *>(&default_stream_);
+    return active_stream_;
+  }
+
+  core::Stream *ExchangeStream(Device device,
+                               core::Stream *stream) const override {
+    CHECK(device.type() == Type());
+    return std::exchange(active_stream_, stream);
   }
 
   core::Stream *CreateStream(Device device) const override {
@@ -80,12 +105,21 @@ class FakePrivateUse1GuardImpl final : public core::DeviceGuardImpl {
 
   void EventDestroy(core::Event *event) const override { delete event; }
 
-  void EventRecord(core::Event *, core::Stream *) const override {}
-
-  void StreamWaitEvent(core::Stream *, core::Event *, uint32_t) const override {
+  void EventRecord(core::Event *event, core::Stream *stream) const override {
+    g_trace.recorded_on = stream;
+    g_trace.recorded = g_trace.submitted;
+    static_cast<FakeEvent *>(event)->command = g_trace.submitted;
   }
 
-  core::RuntimeStatus EventSynchronize(core::Event *) const override {
+  void StreamWaitEvent(core::Stream *stream, core::Event *event,
+                       uint32_t) const override {
+    g_trace.waited_on = stream;
+    g_trace.waited = static_cast<FakeEvent *>(event)->command;
+  }
+
+  core::RuntimeStatus EventSynchronize(core::Event *event) const override {
+    g_trace.waited = static_cast<FakeEvent *>(event)->command;
+    g_trace.synchronized = g_trace.waited;
     return core::RuntimeStatus::kSuccess;
   }
 
@@ -99,9 +133,13 @@ class FakePrivateUse1GuardImpl final : public core::DeviceGuardImpl {
 
   void SynchronizeDevice(Device) const override {}
 
-  void SynchronizeStream(core::Stream *) const override {}
+  void SynchronizeStream(core::Stream *) const override {
+    g_trace.synchronized = g_trace.submitted;
+  }
 
   void Malloc(void **dev_ptr, size_t size) override {
+    ++g_trace.allocations;
+    ++g_trace.submitted;
     *dev_ptr = ::operator new(size == 0 ? 1 : size);
   }
 
@@ -111,7 +149,12 @@ class FakePrivateUse1GuardImpl final : public core::DeviceGuardImpl {
 
   void Free(void *dev_ptr) override { ::operator delete(dev_ptr); }
 
-  void FreeAsync(void *dev_ptr, core::Stream *) override { Free(dev_ptr); }
+  void FreeAsync(void *dev_ptr, core::Stream *) override {
+    ++g_trace.frees;
+    g_trace.freed_address = reinterpret_cast<uintptr_t>(dev_ptr);
+    g_trace.waited_before_free = std::exchange(g_trace.waited, 0);
+    Free(dev_ptr);
+  }
 
   void Memcpy(void *dst, const void *src, size_t count,
               core::MemcpyKind) override {
@@ -120,6 +163,7 @@ class FakePrivateUse1GuardImpl final : public core::DeviceGuardImpl {
 
   void MemcpyAsync(void *dst, const void *src, size_t count,
                    core::MemcpyKind kind, core::Stream *) override {
+    ++g_trace.submitted;
     Memcpy(dst, src, count, kind);
   }
 
@@ -133,9 +177,11 @@ class FakePrivateUse1GuardImpl final : public core::DeviceGuardImpl {
   inline static thread_local int8_t current_device_ = 0;
   std::once_flag initialize_once_;
   FakeStream default_stream_;
+  mutable core::Stream *active_stream_ = &default_stream_;
 };
 
 void FakeFill(std::shared_ptr<Tensor> tensor, Scalar value) {
+  ++g_trace.submitted;
   CHECK(tensor->Dtype() == DataType::kFLOAT32);
   auto *data = static_cast<float *>(tensor->DataPtr());
   for (size_t i = 0; i < tensor->NumElements(); ++i) {
@@ -181,6 +227,64 @@ void InitializeFakeBackend() {
   });
 }
 
+void CheckStorageLifetime(Device device) {
+  g_trace = {};
+  {
+    Tensor empty({0}, DataType::kFLOAT32, device);
+    EXPECT_EQ(g_trace.allocations, 0);
+  }
+  const float values[] = {2.0F, 3.0F};
+  auto src = std::make_shared<Tensor>(values, std::vector<int64_t>{2},
+                                      DataType::kFLOAT32, device);
+  EXPECT_EQ(g_trace.synchronized, g_trace.submitted);
+  const auto host = src->To(Device());
+  EXPECT_EQ(g_trace.synchronized, g_trace.submitted);
+  EXPECT_FLOAT_EQ(static_cast<const float *>(host.DataPtr())[1], 3.0F);
+
+  auto dst = std::make_shared<Tensor>(std::vector<int64_t>{3},
+                                      DataType::kFLOAT32, device);
+  EXPECT_EQ(g_trace.allocations, 2);
+  EXPECT_EQ(g_trace.recorded, g_trace.submitted);
+  const auto synchronized = g_trace.synchronized;
+  dst->Fill(Scalar(1.0F));
+  EXPECT_EQ(g_trace.recorded, g_trace.submitted);
+  EXPECT_GT(g_trace.submitted, synchronized);
+  EXPECT_EQ(g_trace.synchronized, synchronized);
+  auto log = std::make_shared<Feedback>(1);
+  {
+    LayoutGuard details({true, false, log});
+    dst->Fill(Scalar(1.0F));
+  }
+  ASSERT_EQ(log->records.size(), 1);
+  EXPECT_EQ(log->records.front().status, LayoutStatus::kSubmitted);
+  EXPECT_EQ(g_trace.synchronized, synchronized);
+  EXPECT_EQ(g_trace.allocations, 2);
+  const auto base = reinterpret_cast<uintptr_t>(std::as_const(*dst).DataPtr());
+  auto alias =
+      std::make_shared<Tensor>(*dst, sizeof(float), std::vector<int64_t>{2});
+  dst.reset();
+  EXPECT_EQ(g_trace.frees, 0);
+  auto *original = g_trace.recorded_on;
+  {
+    FakeStream other;
+    core::StreamGuard guard(device, &other);
+    alias->CopyFrom(src);
+    EXPECT_EQ(g_trace.waited_on, &other);
+    EXPECT_EQ(g_trace.recorded_on, &other);
+    EXPECT_EQ(g_trace.recorded, g_trace.submitted);
+  }
+  // Both the read and the write must complete before their storage is freed.
+  g_trace.waited = 0;
+  alias.reset();
+  EXPECT_EQ(g_trace.waited_on, original);
+  EXPECT_EQ(g_trace.waited_before_free, g_trace.submitted);
+  EXPECT_EQ(g_trace.freed_address, base);
+  EXPECT_EQ(g_trace.frees, 1);
+  src.reset();
+  EXPECT_EQ(g_trace.waited_before_free, g_trace.submitted);
+  EXPECT_EQ(g_trace.frees, 2);
+}
+
 TEST(PrivateUse1BackendTest, RegistersRuntimeMetadataAndBasicKernels) {
   InitializeFakeBackend();
 
@@ -204,6 +308,8 @@ TEST(PrivateUse1BackendTest, RegistersRuntimeMetadataAndBasicKernels) {
   EXPECT_TRUE(core::DeviceGuardImplRegistry::Instance().Has(device.type()));
   EXPECT_EQ(core::GetDeviceGuardImpl(device.type())->Type(), device.type());
   EXPECT_EQ(g_fake_runtime_initialize_count, 1);
+
+  CheckStorageLifetime(device);
 
   {
     AutocastGuard guard(device.type());

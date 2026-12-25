@@ -13,6 +13,7 @@
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
+#include "infini_train/include/layout_dispatch.h"
 #include "infini_train/include/tensor.h"
 
 #include "tests/common/test_utils.h"
@@ -118,6 +119,7 @@ TEST_P(AutogradElementwiseBackwardTest, SwiGLUAutocastBackward) {
 }
 
 TEST_P(AutogradElementwiseBackwardTest, AddBackward) {
+  LayoutGuard legacy({.shared_views = false});
   auto a = std::make_shared<Tensor>(std::vector<int64_t>{2, 3},
                                     DataType::kFLOAT32, GetDevice(), true);
   a->Fill(1.0f);

@@ -1,3 +1,5 @@
+#include <type_traits>
+
 #include <cub/cub.cuh>
 
 #include "infini_train/include/common/cuda/common_cuda.h"
@@ -5,10 +7,12 @@
 #include "infini_train/include/common/cuda/kernel_helper.cuh"
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/layout_dispatch.h"
 #include "infini_train/include/tensor.h"
 
 #include "infini_train/src/core/runtime/cuda/cuda_dispatch.h"
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
+#include "infini_train/src/kernels/output.h"
 
 namespace infini_train::kernels::cuda {
 namespace {
@@ -56,11 +60,12 @@ struct IdentityFinalize {
 };
 
 // Generic reduction kernel
-template <typename T, typename ReduceFunc, typename FinalizeOp, int BLOCK_SIZE>
+template <typename T, typename Acc, typename ReduceFunc, typename FinalizeOp,
+          int BLOCK_SIZE>
 __global__ void GenericReduceKernel(const T *input, T *output, int64_t N,
                                     int64_t H, int64_t W,
                                     FinalizeOp finalize_op) {
-  using BlockReduce = cub::BlockReduce<T, BLOCK_SIZE>;
+  using BlockReduce = cub::BlockReduce<Acc, BLOCK_SIZE>;
   __shared__ typename BlockReduce::TempStorage temp_storage;
 
   int idx = blockIdx.x;
@@ -71,16 +76,18 @@ __global__ void GenericReduceKernel(const T *input, T *output, int64_t N,
   int n = idx / W;
   int w = idx % W;
 
-  T acc = CubOp<T, ReduceFunc>::Init();
+  Acc acc = CubOp<Acc, ReduceFunc>::Init();
   for (int64_t h = threadIdx.x; h < H; h += blockDim.x) {
     int input_idx = (n * H + h) * W + w;
-    acc = CubOp<T, ReduceFunc>::Reduce(acc, input[input_idx]);
+    acc = CubOp<Acc, ReduceFunc>::Reduce(
+        acc, common::cuda::Cast<Acc>(input[input_idx]));
   }
 
-  T reduced = BlockReduce(temp_storage).Reduce(acc, CubOp<T, ReduceFunc>::Op());
+  Acc reduced =
+      BlockReduce(temp_storage).Reduce(acc, CubOp<Acc, ReduceFunc>::Op());
 
   if (threadIdx.x == 0) {
-    output[idx] = finalize_op(reduced, H);
+    output[idx] = common::cuda::Cast<T>(finalize_op(reduced, H));
   }
 }
 
@@ -89,8 +96,9 @@ template <typename T>
 __global__ void GenericReduceBackwardKernel(T *grad_input, const T *grad_output,
                                             const T *input, const T *reduced,
                                             int64_t N, int64_t H, int64_t W,
-                                            bool is_mean, bool is_masked) {
-  int idx = blockIdx.x * blockDim.x + threadIdx.x;
+                                            bool is_mean, bool is_masked,
+                                            bool shared) {
+  int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx >= N * H * W) {
     return;
   }
@@ -108,22 +116,25 @@ __global__ void GenericReduceBackwardKernel(T *grad_input, const T *grad_output,
   } else {
     grad_input[idx] = grad_output[reduced_idx];
     if (is_mean) {
-      T H_casted;
-      // TODO(lzm): directly use Cast<T> when (half and nv_bfloat16) <->
-      // (integral types) is supported
-      if constexpr (std::is_same_v<T, half> || std::is_same_v<T, nv_bfloat16>) {
-        H_casted = common::cuda::Cast<T>(static_cast<float>(H));
+      if constexpr (sizeof(T) < sizeof(float)) {
+        if (shared) {
+          grad_input[idx] = common::cuda::Cast<T>(
+              common::cuda::Cast<float>(grad_output[reduced_idx]) /
+              static_cast<float>(H));
+        } else {
+          grad_input[idx] /= common::cuda::Cast<T>(static_cast<float>(H));
+        }
       } else {
-        H_casted = common::cuda::Cast<T>(H);
+        grad_input[idx] /= static_cast<T>(H);
       }
-      grad_input[idx] /= H_casted;
     }
   }
 }
 }  // namespace
 
 // Common forward implementation for reduce ops
-template <typename ReduceFunc, template <typename> class FinalizeOp>
+template <typename ReduceFunc, template <typename> class FinalizeOp,
+          bool Widen = false>
 std::shared_ptr<Tensor> ReduceOpForward(const std::shared_ptr<Tensor> &input,
                                         const int64_t dim,
                                         const bool keep_dim) {
@@ -164,10 +175,26 @@ std::shared_ptr<Tensor> ReduceOpForward(const std::shared_ptr<Tensor> &input,
   core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
       dtype,
       [=]<typename T>() {
-        GenericReduceKernel<T, ReduceFunc, FinalizeOp<T>, BLOCK_SIZE>
-            <<<num_blocks, threads_per_block, 0, cuda_stream>>>(
-                static_cast<const T *>(input->DataPtr()),
-                static_cast<T *>(output->DataPtr()), N, H, W, FinalizeOp<T>{});
+        const auto input_read = ReadDense(input.get());
+        WriteOutput(*output, [&](void *ptr) {
+          auto launch = [&]<typename Acc>() {
+            GenericReduceKernel<T, Acc, ReduceFunc, FinalizeOp<Acc>, BLOCK_SIZE>
+                <<<num_blocks, threads_per_block, 0, cuda_stream>>>(
+                    static_cast<const T *>(input_read.data),
+                    static_cast<T *>(ptr), N, H, W, FinalizeOp<Acc>{});
+          };
+          if constexpr (sizeof(T) < sizeof(float) &&
+                        std::is_same_v<ReduceFunc, CubSumOp>) {
+            if (CurrentLayoutOptions().shared_views) {
+              launch.template operator()<float>();
+              return;
+            }
+          }
+          if constexpr (Widen && std::is_same_v<T, float>)
+            launch.template operator()<double>();
+          else
+            launch.template operator()<T>();
+        });
       },
       "CUDA ReductionForward");
   return output;
@@ -210,13 +237,18 @@ std::shared_ptr<Tensor> ReduceOpBackward(
       [=]<typename T>() {
         // The backward kernel assigns every grad_input element on all reduction
         // branches; no Fill is needed.
-        GenericReduceBackwardKernel<<<num_blocks, threads_per_block, 0,
-                                      cuda_stream>>>(
-            static_cast<T *>(grad_input->DataPtr()),
-            static_cast<const T *>(grad_output->DataPtr()),
-            input ? static_cast<const T *>(input->DataPtr()) : nullptr,
-            reduced ? static_cast<const T *>(reduced->DataPtr()) : nullptr, N,
-            H, W, is_mean, is_masked);
+        const auto grad_output_read = ReadDense(grad_output.get());
+        const auto input_read = ReadDense(input.get());
+        const auto reduced_read = ReadDense(reduced.get());
+        WriteOutput(*grad_input, [&](void *ptr) {
+          GenericReduceBackwardKernel<<<num_blocks, threads_per_block, 0,
+                                        cuda_stream>>>(
+              static_cast<T *>(ptr),
+              static_cast<const T *>(grad_output_read.data),
+              static_cast<const T *>(input_read.data),
+              static_cast<const T *>(reduced_read.data), N, H, W, is_mean,
+              is_masked, CurrentLayoutOptions().shared_views);
+        });
       },
       "CUDA ReductionBackward");
   return grad_input;
@@ -230,6 +262,13 @@ std::shared_ptr<Tensor> MeanForward(const std::shared_ptr<Tensor> &input,
 std::shared_ptr<Tensor> SumForward(const std::shared_ptr<Tensor> &input,
                                    const int64_t dim, const bool keep_dim) {
   return ReduceOpForward<CubSumOp, IdentityFinalize>(input, dim, keep_dim);
+}
+
+std::shared_ptr<Tensor> ExpandSumForward(const std::shared_ptr<Tensor> &input,
+                                         const int64_t dim,
+                                         const bool keep_dim) {
+  return ReduceOpForward<CubSumOp, IdentityFinalize, true>(input, dim,
+                                                           keep_dim);
 }
 
 std::shared_ptr<Tensor> MaxForward(const std::shared_ptr<Tensor> &input,
@@ -280,6 +319,7 @@ std::shared_ptr<Tensor> MinBackward(const std::shared_ptr<Tensor> &grad_output,
 
 REGISTER_CUDA_REDUCTION_KERNEL(MeanForward)
 REGISTER_CUDA_REDUCTION_KERNEL(SumForward)
+REGISTER_CUDA_REDUCTION_KERNEL(ExpandSumForward)
 REGISTER_CUDA_REDUCTION_KERNEL(MaxForward)
 REGISTER_CUDA_REDUCTION_KERNEL(MinForward)
 REGISTER_CUDA_REDUCTION_KERNEL(MeanBackward)

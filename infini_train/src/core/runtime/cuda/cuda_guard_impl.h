@@ -1,20 +1,31 @@
 #pragma once
 
+#include <stddef.h>
+#include <stdint.h>
+
+#include <utility>
+
 #include "infini_train/include/core/runtime/device_guard.h"
+#include "infini_train/include/core/runtime/runtime_common.h"
 #include "infini_train/include/device.h"
 
-namespace infini_train::core {
-class Stream;
-class BlasHandle;
-}  // namespace infini_train::core
-
 namespace infini_train::core::cuda {
+
+// Compare a stream returned by GetStream after device initialization.
+bool IsDefaultStream(Device device, const Stream *stream);
+
+// The caller holds the device guard for the transfer.
+void SynchronizeHostCopy(Device device, Stream *stream);
 
 class CudaGuardImpl final : public DeviceGuardImpl {
  public:
   static void InitSingleStream(Device device);
 
   static void InitSingleHandle(Device device);
+
+  // Release the caller's reservations and drain idle handles before CUDA
+  // teardown. The caller must have finished using its borrowed handles.
+  static void ReleaseUnusedBlasHandles();
 
   CudaGuardImpl();
 

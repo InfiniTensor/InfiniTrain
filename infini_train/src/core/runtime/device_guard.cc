@@ -129,7 +129,7 @@ std::pair<size_t, size_t> DeviceGuardImpl::GetMemPoolPeakMB(
 DeviceGuard::DeviceGuard(Device device)
     : impl_(GetDeviceGuardImpl(device.type())) {
   original_device_ = impl_->GetDevice();
-  impl_->SetDevice(device);
+  if (original_device_ != device) impl_->SetDevice(device);
   current_device_ = device;
 }
 
@@ -145,7 +145,11 @@ Device DeviceGuard::current_device() const { return current_device_; }
 
 Device DeviceGuard::original_device() const { return original_device_; }
 
-DeviceGuard::~DeviceGuard() { impl_->SetDevice(original_device_); }
+DeviceGuard::~DeviceGuard() {
+  // The backend device may also have changed outside SetDevice().
+  if (impl_->GetDevice() != original_device_)
+    impl_->SetDevice(original_device_);
+}
 
 // DeviceGuardImplRegistry
 DeviceGuardImplRegistry &DeviceGuardImplRegistry::Instance() {
@@ -161,25 +165,27 @@ void DeviceGuardImplRegistry::Register(Device::DeviceType type,
         static_cast<int>(impl->Type()), static_cast<int>(type));
   }
 
-  if (impls_.contains(type)) {
+  auto &slot = impls_.at(static_cast<size_t>(type));
+  if (slot) {
     LOG(FATAL) << std::format("DeviceGuardImpl for type {} already registered",
                               static_cast<int>(type));
   }
 
-  impls_[type] = std::move(impl);
+  slot = std::move(impl);
 }
 
 bool DeviceGuardImplRegistry::Has(Device::DeviceType type) const {
-  return impls_.contains(type);
+  const auto index = static_cast<size_t>(type);
+  return index < impls_.size() && impls_[index];
 }
 
 DeviceGuardImpl *DeviceGuardImplRegistry::Get(Device::DeviceType type) const {
-  auto it = impls_.find(type);
-  if (it == impls_.end()) {
+  const auto index = static_cast<size_t>(type);
+  if (index >= impls_.size() || !impls_[index]) {
     LOG(FATAL) << "No DeviceGuardImpl registered for type "
                << static_cast<int>(type);
   }
-  return it->second.get();
+  return impls_[index].get();
 }
 
 DeviceGuardImpl *GetDeviceGuardImpl(Device::DeviceType type) {

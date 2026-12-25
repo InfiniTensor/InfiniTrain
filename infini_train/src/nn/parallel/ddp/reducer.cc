@@ -10,14 +10,14 @@
 #include "glog/logging.h"
 
 #include "infini_train/include/autograd/function_hook.h"
-#include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
-#include "infini_train/include/dispatcher.h"
 #include "infini_train/include/nn/parallel/process_group.h"
 #include "infini_train/include/nn/parallel/reduce_op_type.h"
 #include "infini_train/include/nn/parallel/work.h"
 #include "infini_train/include/tensor.h"
+
+#include "infini_train/src/layout_dispatch.h"
 
 namespace infini_train::nn::parallel {
 namespace {
@@ -25,36 +25,16 @@ void CopyGradToBucket(const std::shared_ptr<Tensor> &grad,
                       const std::shared_ptr<Tensor> &flat,
                       size_t dst_elem_offset) {
   CHECK(grad && flat);
-  const size_t element_size_in_bytes = kDataTypeToSize.at(grad->Dtype());
-  const size_t bytes = grad->NumElements() * element_size_in_bytes;
-  char *dst = static_cast<char *>(flat->DataPtr()) +
-              dst_elem_offset * element_size_in_bytes;
-  const void *src = grad->DataPtr();
-
-  auto dev = grad->GetDevice();
-
-  core::DeviceGuard guard(dev);
-  auto impl = core::GetDeviceGuardImpl(dev.type());
-  impl->MemcpyAsync(dst, src, bytes, core::MemcpyKind::kD2D,
-                    impl->GetStream(dev));
+  Tensor(*flat, flat->RelativeByteOffset(dst_elem_offset), grad->Dims())
+      .CopyFrom(*grad);
 }
 
 void CopyBucketToGrad(const std::shared_ptr<Tensor> &flat,
                       const std::shared_ptr<Tensor> &grad,
                       size_t src_elem_offset) {
   CHECK(grad && flat);
-  const size_t element_size_in_bytes = kDataTypeToSize.at(grad->Dtype());
-  const size_t bytes = grad->NumElements() * element_size_in_bytes;
-  const char *src = static_cast<const char *>(flat->DataPtr()) +
-                    src_elem_offset * element_size_in_bytes;
-  void *dst = grad->DataPtr();
-
-  auto dev = grad->GetDevice();
-
-  core::DeviceGuard guard(dev);
-  auto impl = core::GetDeviceGuardImpl(dev.type());
-  impl->MemcpyAsync(dst, src, bytes, core::MemcpyKind::kD2D,
-                    impl->GetStream(dev));
+  grad->CopyFrom(
+      Tensor(*flat, flat->RelativeByteOffset(src_elem_offset), grad->Dims()));
 }
 
 std::shared_ptr<Tensor> MakeGradView(const std::shared_ptr<Tensor> &contents,
@@ -62,7 +42,7 @@ std::shared_ptr<Tensor> MakeGradView(const std::shared_ptr<Tensor> &contents,
                                      const std::vector<int64_t> &dims) {
   // Return a view of contents (same chunk of memory)
   auto view = std::make_shared<Tensor>(
-      *contents, offset_elems * kDataTypeToSize.at(contents->Dtype()), dims);
+      *contents, contents->RelativeByteOffset(offset_elems), dims);
   return view;
 }
 }  // namespace
@@ -459,10 +439,7 @@ void Reducer::FinalizeBucketDense(size_t bucket_index) {
   // NOTE(zbl): Assume mutex is on when entering this function
   auto &bucket = buckets_.at(bucket_index);
   if (gradient_scaling_factor_ != 1.f) {
-    auto kernel = Dispatcher::Instance().GetKernel(
-        {bucket.contents->GetDevice().type(), "AccumulateGrad"});
-    kernel.Call<void>(bucket.contents, gradient_scaling_factor_ - 1.f,
-                      bucket.contents);
+    ScaleGradient(bucket.contents, gradient_scaling_factor_);
   }
   if (comm_hook_) {
     std::vector<std::shared_ptr<Tensor>> bucket_view{bucket.contents};

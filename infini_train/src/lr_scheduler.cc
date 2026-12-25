@@ -169,7 +169,7 @@ void LRScheduler::ResetStep(int64_t step) { last_step_ = step; }
 LRSchedulerStateDict LRScheduler::StateDict() const {
   return {
       {kLastStepStateKey, last_step_},
-      {kRecoverLRStateKey, optimizer_->learning_rate()},
+      {kRecoverLRStateKey, learning_rate()},
       {kBaseLRStateKey, base_lr_},
   };
 }
@@ -360,7 +360,7 @@ void SequentialLR::Step() {
 LRSchedulerStateDict SequentialLR::StateDict() const {
   LRSchedulerStateDict state;
   state[kLastStepStateKey] = last_step_;
-  state[kRecoverLRStateKey] = optimizer_->learning_rate();
+  state[kRecoverLRStateKey] = learning_rate();
   state[kBaseLRStateKey] = base_lr_;
   for (size_t i = 0; i < schedulers_.size(); ++i) {
     auto sub_state = schedulers_[i]->StateDict();

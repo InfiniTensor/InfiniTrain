@@ -13,12 +13,14 @@
 
 #include "infini_train/src/core/runtime/cuda/cuda_dispatch.h"
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
+#include "infini_train/src/kernels/cuda/dense_pointers.cuh"
+#include "infini_train/src/kernels/output.h"
 
 namespace infini_train::kernels::cuda {
 template <typename T>
 __global__ void StackForwardKernel(const T **inputs, T *output, int64_t N,
                                    int64_t D, int64_t num_inputs) {
-  int64_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+  int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   int64_t total = N * num_inputs * D;
 
   if (idx >= total) {
@@ -56,9 +58,9 @@ std::shared_ptr<Tensor> StackForward(
       std::make_shared<Tensor>(out_dims, dtype, inputs[0]->GetDevice());
 
   const int64_t N = std::accumulate(base_dims.begin(), base_dims.begin() + dim,
-                                    1, std::multiplies<int64_t>());
-  const int64_t D = std::accumulate(base_dims.begin() + dim, base_dims.end(), 1,
-                                    std::multiplies<int64_t>());
+                                    1LL, std::multiplies<int64_t>());
+  const int64_t D = std::accumulate(base_dims.begin() + dim, base_dims.end(),
+                                    1LL, std::multiplies<int64_t>());
   const int64_t num_inputs = inputs.size();
 
   auto device = output->GetDevice();
@@ -68,28 +70,24 @@ std::shared_ptr<Tensor> StackForward(
                            ->cuda_stream();
 
   int64_t total = N * num_inputs * D;
+  if (!total) return output;
   int threads_per_block = 256;
   int num_blocks = (total + threads_per_block - 1) / threads_per_block;
 
   core::cuda::DispatchCudaFunc<INFINI_ALL_NUMERIC_TYPES>(
       dtype,
-      [=]<typename T>() {
-        std::vector<const T *> host_input_ptrs;
-        for (const auto &t : inputs) {
-          host_input_ptrs.push_back(static_cast<const T *>(t->DataPtr()));
-        }
+      [&]<typename T>() {
+        auto read = ReadInputs<T>(inputs);
+        AsyncDeviceBuffer<const T *> device_input_ptrs(
+            static_cast<size_t>(num_inputs), stream);
+        CUDA_CHECK(cudaMemcpyAsync(device_input_ptrs.data, read.pointers.data(),
+                                   sizeof(T *) * num_inputs,
+                                   cudaMemcpyHostToDevice, stream));
 
-        const T **device_input_ptrs;
-        cudaMallocAsync(&device_input_ptrs, sizeof(T *) * num_inputs, stream);
-        cudaMemcpyAsync(device_input_ptrs, host_input_ptrs.data(),
-                        sizeof(T *) * num_inputs, cudaMemcpyHostToDevice,
-                        stream);
-
-        StackForwardKernel<<<num_blocks, threads_per_block, 0, stream>>>(
-            device_input_ptrs, static_cast<T *>(output->DataPtr()), N, D,
-            num_inputs);
-
-        cudaFreeAsync(device_input_ptrs, stream);
+        WriteOutput(*output, [&](void *ptr) {
+          StackForwardKernel<<<num_blocks, threads_per_block, 0, stream>>>(
+              device_input_ptrs.data, static_cast<T *>(ptr), N, D, num_inputs);
+        });
       },
       "CUDA StackForward");
 
@@ -99,7 +97,7 @@ std::shared_ptr<Tensor> StackForward(
 template <typename T>
 __global__ void StackBackwardKernel(const T *grad_output, T **grad_inputs,
                                     int64_t N, int64_t D, int64_t num_inputs) {
-  int64_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+  int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   int64_t total = N * num_inputs * D;
 
   if (idx >= total) {
@@ -135,9 +133,9 @@ std::vector<std::shared_ptr<Tensor>> StackBackward(
     grads.push_back(t);
   }
 
-  int64_t N = std::accumulate(input_dims.begin(), input_dims.begin() + dim, 1,
+  int64_t N = std::accumulate(input_dims.begin(), input_dims.begin() + dim, 1LL,
                               std::multiplies<int64_t>());
-  int64_t D = std::accumulate(input_dims.begin() + dim, input_dims.end(), 1,
+  int64_t D = std::accumulate(input_dims.begin() + dim, input_dims.end(), 1LL,
                               std::multiplies<int64_t>());
 
   auto device = grad_output->GetDevice();
@@ -147,27 +145,24 @@ std::vector<std::shared_ptr<Tensor>> StackBackward(
                            ->cuda_stream();
 
   int64_t total = N * num_inputs * D;
+  if (!total) return grads;
   int threads_per_block = 256;
   int num_blocks = (total + threads_per_block - 1) / threads_per_block;
 
   core::cuda::DispatchCudaFunc<INFINI_ALL_NUMERIC_TYPES>(
       dtype,
-      [=]<typename T>() {
-        std::vector<T *> host_ptrs;
-        for (auto &t : grads) {
-          host_ptrs.push_back(static_cast<T *>(t->DataPtr()));
-        }
-
-        T **device_ptrs;
-        cudaMallocAsync(&device_ptrs, sizeof(T *) * num_inputs, stream);
-        cudaMemcpyAsync(device_ptrs, host_ptrs.data(), sizeof(T *) * num_inputs,
-                        cudaMemcpyHostToDevice, stream);
+      [&]<typename T>() {
+        const auto read = ReadDense(grad_output.get());
+        auto write = WriteOutputs<T>(grads);
+        AsyncDeviceBuffer<T *> device_ptrs(static_cast<size_t>(num_inputs),
+                                           stream);
+        CUDA_CHECK(cudaMemcpyAsync(device_ptrs.data, write.pointers.data(),
+                                   sizeof(T *) * num_inputs,
+                                   cudaMemcpyHostToDevice, stream));
 
         StackBackwardKernel<<<num_blocks, threads_per_block, 0, stream>>>(
-            static_cast<const T *>(grad_output->DataPtr()), device_ptrs, N, D,
+            static_cast<const T *>(read.data), device_ptrs.data, N, D,
             num_inputs);
-
-        cudaFreeAsync(device_ptrs, stream);
       },
       "CUDA StackBackward");
 
