@@ -60,7 +60,8 @@ std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> MaxPool2dForward(
     int64_t *idx_p = idx_ptr + plane * out_hw;
     for (int64_t oh = 0; oh < out_h; ++oh) {
       const int64_t h_start = std::max<int64_t>(0, oh * stride_h - pad_h);
-      const int64_t h_end = std::min<int64_t>(shape.h, oh * stride_h - pad_h + kernel_h);
+      const int64_t h_end =
+          std::min<int64_t>(shape.h, oh * stride_h - pad_h + kernel_h);
       for (int64_t ow = 0; ow < out_w; ++ow) {
         const int64_t w_start = std::max<int64_t>(0, ow * stride_w - pad_w);
         const int64_t w_end =

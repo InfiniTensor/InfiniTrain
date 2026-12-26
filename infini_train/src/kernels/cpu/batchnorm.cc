@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <memory>
+#include <ostream>
 #include <tuple>
 #include <vector>
 
@@ -158,7 +159,8 @@ BatchNorm2dBackward(const std::shared_ptr<Tensor> &grad_output,
       const float *x_nc = x + (ni * c + ch) * hw;
       for (int64_t s = 0; s < hw; ++s) {
         const double dy_v = static_cast<double>(dy_nc[s]);
-        const double xhat = (static_cast<double>(x_nc[s]) - mean_val) * invstd_val;
+        const double xhat =
+            (static_cast<double>(x_nc[s]) - mean_val) * invstd_val;
         sum_dy += dy_v;
         sum_dy_xhat += dy_v * xhat;
       }
@@ -181,9 +183,9 @@ BatchNorm2dBackward(const std::shared_ptr<Tensor> &grad_output,
         for (int64_t s = 0; s < hw; ++s) {
           const double xhat =
               (static_cast<double>(x_nc[s]) - mean_val) * invstd_val;
-          dx_nc[s] = static_cast<float>(
-              scale * (static_cast<double>(dy_nc[s]) - sum_dy * inv_m -
-                       xhat * sum_dy_xhat * inv_m));
+          dx_nc[s] = static_cast<float>(scale * (static_cast<double>(dy_nc[s]) -
+                                                 sum_dy * inv_m -
+                                                 xhat * sum_dy_xhat * inv_m));
         }
       }
     } else {

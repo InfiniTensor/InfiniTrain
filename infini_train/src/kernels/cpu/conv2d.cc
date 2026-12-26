@@ -102,10 +102,8 @@ std::shared_ptr<Tensor> Conv2dForward(const std::shared_ptr<Tensor> &input,
   const int64_t k_w = w_dims[3];
   const int64_t c_out_g = c_out / groups;
 
-  const int64_t h_out =
-      nn::ComputeConv2dOutputSize(h_in, k_h, stride_h, pad_h);
-  const int64_t w_out =
-      nn::ComputeConv2dOutputSize(w_in, k_w, stride_w, pad_w);
+  const int64_t h_out = nn::ComputeConv2dOutputSize(h_in, k_h, stride_h, pad_h);
+  const int64_t w_out = nn::ComputeConv2dOutputSize(w_in, k_w, stride_w, pad_w);
   const int64_t out_hw = h_out * w_out;
   const int64_t in_hw = h_in * w_in;
   const int64_t k_dim = c_in_g * k_h * k_w;
@@ -151,9 +149,8 @@ std::shared_ptr<Tensor> Conv2dForward(const std::shared_ptr<Tensor> &input,
     return output;
   }
 
-  const bool is_1x1_direct =
-      (k_h == 1 && k_w == 1 && stride_h == 1 && stride_w == 1 && pad_h == 0 &&
-       pad_w == 0);
+  const bool is_1x1_direct = (k_h == 1 && k_w == 1 && stride_h == 1 &&
+                              stride_w == 1 && pad_h == 0 && pad_w == 0);
 
 #pragma omp parallel for
   for (int64_t ni = 0; ni < n; ++ni) {
@@ -247,9 +244,8 @@ std::shared_ptr<Tensor> Conv2dBackwardInput(
     return grad_input;
   }
 
-  const bool is_1x1_direct =
-      (k_h == 1 && k_w == 1 && stride_h == 1 && stride_w == 1 && pad_h == 0 &&
-       pad_w == 0);
+  const bool is_1x1_direct = (k_h == 1 && k_w == 1 && stride_h == 1 &&
+                              stride_w == 1 && pad_h == 0 && pad_w == 0);
 
 #pragma omp parallel for
   for (int64_t ni = 0; ni < n; ++ni) {
@@ -340,9 +336,8 @@ std::shared_ptr<Tensor> Conv2dBackwardWeight(
     return grad_weight;
   }
 
-  const bool is_1x1_direct =
-      (k_h == 1 && k_w == 1 && stride_h == 1 && stride_w == 1 && pad_h == 0 &&
-       pad_w == 0);
+  const bool is_1x1_direct = (k_h == 1 && k_w == 1 && stride_h == 1 &&
+                              stride_w == 1 && pad_h == 0 && pad_w == 0);
 
   std::vector<float> col_buf;
   if (!is_1x1_direct) {
