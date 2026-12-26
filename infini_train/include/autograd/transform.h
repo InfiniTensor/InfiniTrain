@@ -12,6 +12,13 @@ class Tensor;
 }
 
 namespace infini_train::autograd {
+bool CanExpandTo(const std::vector<int64_t> &shape,
+                 const std::vector<int64_t> &target);
+
+// Adjoint of expanding an operand, including leading axes and empty views.
+std::shared_ptr<Tensor> SumToShape(std::shared_ptr<Tensor> gradient,
+                                   const std::vector<int64_t> &shape);
+
 class Expand : public Function {
  public:
   explicit Expand(std::vector<int64_t> sizes)

@@ -2,6 +2,7 @@
 
 #include <stddef.h>
 
+#include <algorithm>
 #include <stdexcept>
 
 #include "glog/logging.h"
@@ -13,6 +14,14 @@
 #include "infini_train/include/tensor_layout.h"
 
 namespace infini_train::autograd {
+bool CanExpandTo(const std::vector<int64_t> &shape,
+                 const std::vector<int64_t> &target) {
+  return shape.size() <= target.size() &&
+         std::equal(
+             shape.rbegin(), shape.rend(), target.rbegin(),
+             [](int64_t from, int64_t to) { return from == 1 || from == to; });
+}
+
 std::vector<std::shared_ptr<Tensor>> Expand::Forward(
     const std::vector<std::shared_ptr<Tensor>> &inputs) {
   const auto &input = inputs.at(0);
@@ -44,16 +53,21 @@ std::vector<std::shared_ptr<Tensor>> Expand::Forward(
 }
 std::vector<std::shared_ptr<Tensor>> Expand::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grads) {
-  auto g = grads.at(0);
+  return {SumToShape(grads.at(0), original_)};
+}
+
+std::shared_ptr<Tensor> SumToShape(std::shared_ptr<Tensor> g,
+                                   const std::vector<int64_t> &target) {
+  if (!CanExpandTo(target, g->Dims()))
+    throw std::invalid_argument("incompatible broadcast gradient shape");
+  const size_t leading = g->Dims().size() - target.size();
   if (!g->NumElements()) {
-    auto zeros =
-        std::make_shared<Tensor>(original_, g->Dtype(), g->GetDevice());
+    auto zeros = std::make_shared<Tensor>(target, g->Dtype(), g->GetDevice());
     if (zeros->NumElements()) zeros->Fill(0.f);
-    return {zeros};
+    return zeros;
   }
-  const size_t leading = g->Dims().size() - original_.size();
   for (size_t i = g->Dims().size(); i-- > 0;) {
-    if (g->Dims()[i] == 1 || (i >= leading && original_[i - leading] != 1))
+    if (g->Dims()[i] == 1 || (i >= leading && target[i - leading] != 1))
       continue;
     // Expanding a singleton and repeating it have the same gradient.
     // One work item per result preserves the order of short broadcasts.
@@ -76,7 +90,7 @@ std::vector<std::shared_ptr<Tensor>> Expand::Backward(
       g = g->Sum(i, true);
     }
   }
-  return {g->Reshape(original_)};
+  return g->Reshape(target);
 }
 
 std::vector<std::shared_ptr<Tensor>> Tril::Forward(

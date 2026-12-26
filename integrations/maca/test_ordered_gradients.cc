@@ -309,6 +309,31 @@ TEST_P(OrderedGradientTest, TokenCollisionsAndMissingRows) {
     }
   }
 }
+TEST_P(OrderedGradientTest, BiasGradientIgnoresLeadingOnesAndOperandOrder) {
+  const auto device = GetDevice();
+  const auto dtype = DataType::kFLOAT32;
+  float raw[]{0x1p100f, 1.f, -0x1p100f, -0x1p25f, -1.f, 0x1p25f};
+  auto dy = std::make_shared<Tensor>(raw, Shape{2, 1, 3}, dtype, device)
+                ->Transpose(0, 2);
+  ASSERT_FALSE(dy->IsContiguous());
+  for (const Shape &s : {Shape{2}, Shape{1, 2}, Shape{1, 1, 2}}) {
+    for (bool reverse : {false, true}) {
+      auto x =
+          std::make_shared<Tensor>(dy->Dims(), dtype, device)->RequiresGrad();
+      auto bias = std::make_shared<Tensor>(s, dtype, device)->RequiresGrad();
+      x->Fill(0.f);
+      bias->Fill(0.f);
+      auto y = reverse ? bias->Add(x) : x->Add(bias);
+      y->Backward(dy);
+      ASSERT_NE(bias->grad(), nullptr);
+      EXPECT_EQ(bias->grad()->Dims(), s);
+      test::ExpectTensorFloatEqual(bias->grad(), {1.f, -1.f});
+      test::ExpectTensorFloatEqual(
+          x->grad(), {raw[0], raw[3], raw[1], raw[4], raw[2], raw[5]});
+    }
+  }
+}
+
 TEST_P(OrderedGradientTest, BroadcastGradientMatchesSerialSum) {
   auto device = GetDevice();
   Shape shape{5, 11, 7};
