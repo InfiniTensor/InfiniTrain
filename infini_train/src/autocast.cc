@@ -38,7 +38,6 @@ struct AutocastWeightEntry {
   std::weak_ptr<TensorBuffer> owner;
   uint64_t version = 0;
   std::vector<int64_t> dims;
-  std::vector<int64_t> strides;
   std::shared_ptr<Tensor> cached;
 };
 
@@ -82,24 +81,25 @@ std::shared_ptr<Tensor> AutocastCastTensor(
     }
   }
 
+  const uintptr_t data_addr = reinterpret_cast<uintptr_t>(src->DataPtr());
+  const uintptr_t buf_addr = reinterpret_cast<uintptr_t>(buf->DataPtr());
+  const size_t byte_offset =
+      (data_addr >= buf_addr) ? static_cast<size_t>(data_addr - buf_addr) : 0;
   const AutocastWeightKey key{buf.get(),
                               static_cast<int>(src->GetDevice().index()),
-                              static_cast<int>(target_dtype),
-                              src->ByteOffset()};
+                              static_cast<int>(target_dtype), byte_offset};
   const uint64_t ver = buf->Version();
   auto it = cache.find(key);
   if (it != cache.end()) {
     auto alive = it->second.owner.lock();
     if (alive && alive.get() == buf.get() && it->second.version == ver &&
-        it->second.dims == src->Dims() &&
-        it->second.strides == src->Strides() && it->second.cached) {
+        it->second.dims == src->Dims() && it->second.cached) {
       return it->second.cached;
     }
   }
 
   auto casted = std::make_shared<Tensor>(src->To(target_dtype));
-  cache[key] = AutocastWeightEntry{weak_buf, ver, src->Dims(), src->Strides(),
-                                   casted};
+  cache[key] = AutocastWeightEntry{weak_buf, ver, src->Dims(), casted};
   return casted;
 }
 
