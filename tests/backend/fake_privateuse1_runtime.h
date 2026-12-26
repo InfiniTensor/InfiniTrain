@@ -21,7 +21,12 @@ class FakeStream final : public core::Stream {
   size_t last_copy = 0;
   size_t largest_copy = 0;
   size_t last_sync = 0;
+  size_t d2h_copies = 0;
+  size_t h2d_copies = 0;
+  size_t d2d_copies = 0;
   std::vector<std::function<void()>>* downloads = nullptr;
+
+  void ResetCopyCounters();
 };
 
 class DeferredDownloads {

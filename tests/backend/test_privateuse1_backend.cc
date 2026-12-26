@@ -16,6 +16,7 @@
 #include <utility>
 #include <vector>
 
+#include "Eigen/Dense"
 #include "glog/logging.h"
 #include "gtest/gtest.h"
 
@@ -32,7 +33,11 @@
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/nn/modules/module.h"
 #include "infini_train/include/nn/modules/normalization.h"
+#include "infini_train/include/nn/modules/transformer/transformer.h"
+#include "infini_train/include/nn/modules/transformer/transformer_config.h"
+#include "infini_train/include/nn/modules/transformer/utils.h"
 #include "infini_train/include/nn/parallel/ddp/distributed_data_parallel_config.h"
 #include "infini_train/include/nn/parallel/ddp/param_and_grad_buffer.h"
 #include "infini_train/include/nn/parallel/process_group.h"
@@ -1626,6 +1631,2150 @@ TEST_F(PrivateUse1BackendTest, CrossDeviceCopySynchronizesStagingInOrder) {
   EXPECT_LT(dst->last_copy, dst->last_sync);
   EXPECT_EQ(std::memcmp(target.DataPtr(), values, sizeof(values)), 0);
 }
+
+// ============================================================================
+// Official Unmodified MACA (kPrivateUse1) Contract Zero-Copy Closed-Loop Suite
+// ============================================================================
+#ifndef USE_CUDA
+// Mirrors unmodified InfiniTrain-Backends@4ef053d:
+// - All kernels registered via legacy REGISTER_KERNEL (no capabilities).
+// - NO StridedCopy, NO ExpandBackward, NO GroupedGemm.
+// - All elementwise / transform / reduction kernels assert IsContiguous().
+// - Binary ops enforce one-way broadcasting from b -> a (out_dims ==
+// a->Dims()).
+// - TransposeForward enforces ndim <= 8.
+// - Gemm enforces FP32/BF16 only and stride_{a,b,c} == 0 when batch_count == 1.
+
+struct OfficialMacaCounters {
+  size_t gemm_calls = 0;
+  size_t slice_fw_calls = 0;
+  size_t slice_bw_calls = 0;
+  size_t stepped_rope_bw_calls = 0;
+  size_t transpose_fw_calls = 0;
+  size_t concat_fw_calls = 0;
+  size_t repeat_interleave_calls = 0;
+  size_t sum_fw_calls = 0;
+  size_t dense_linear_calls = 0;
+  size_t dense_matmul_calls = 0;
+
+  void Reset() { *this = OfficialMacaCounters{}; }
+};
+
+OfficialMacaCounters g_maca_counters;
+
+double ReadNumericElem(const void* ptr, DataType dtype, size_t idx) {
+  switch (dtype) {
+    case DataType::kFLOAT32:
+      return static_cast<const float*>(ptr)[idx];
+    case DataType::kFLOAT64:
+      return static_cast<const double*>(ptr)[idx];
+    case DataType::kBFLOAT16:
+      return static_cast<float>(static_cast<const Eigen::bfloat16*>(ptr)[idx]);
+    case DataType::kFLOAT16:
+      return static_cast<float>(static_cast<const Eigen::half*>(ptr)[idx]);
+    case DataType::kINT64:
+      return static_cast<double>(static_cast<const int64_t*>(ptr)[idx]);
+    case DataType::kINT32:
+      return static_cast<double>(static_cast<const int32_t*>(ptr)[idx]);
+    case DataType::kBOOL:
+      return static_cast<const bool*>(ptr)[idx] ? 1.0 : 0.0;
+    default:
+      LOG(FATAL) << "Unsupported mock dtype " << static_cast<int>(dtype);
+      return 0.0;
+  }
+}
+
+void WriteNumericElem(void* ptr, DataType dtype, size_t idx, double val) {
+  switch (dtype) {
+    case DataType::kFLOAT32:
+      static_cast<float*>(ptr)[idx] = static_cast<float>(val);
+      return;
+    case DataType::kFLOAT64:
+      static_cast<double*>(ptr)[idx] = val;
+      return;
+    case DataType::kBFLOAT16:
+      static_cast<Eigen::bfloat16*>(ptr)[idx] =
+          Eigen::bfloat16(static_cast<float>(val));
+      return;
+    case DataType::kFLOAT16:
+      static_cast<Eigen::half*>(ptr)[idx] =
+          Eigen::half(static_cast<float>(val));
+      return;
+    case DataType::kINT64:
+      static_cast<int64_t*>(ptr)[idx] = static_cast<int64_t>(val);
+      return;
+    case DataType::kINT32:
+      static_cast<int32_t*>(ptr)[idx] = static_cast<int32_t>(val);
+      return;
+    case DataType::kBOOL:
+      static_cast<bool*>(ptr)[idx] = (val != 0.0);
+      return;
+    default:
+      LOG(FATAL) << "Unsupported mock dtype " << static_cast<int>(dtype);
+  }
+}
+
+const Dispatcher* g_cpu_reference_registry = nullptr;
+
+TensorPtr CloneRawDeviceToCpu(const TensorPtr& dev_tensor) {
+  if (!dev_tensor) return nullptr;
+  EXPECT_TRUE(dev_tensor->IsContiguous());
+  auto cpu_tensor = std::make_shared<Tensor>(dev_tensor->Dims(),
+                                             dev_tensor->Dtype(), Device());
+  if (dev_tensor->SizeInBytes() > 0) {
+    std::memcpy(cpu_tensor->DataPtr(), dev_tensor->DataPtr(),
+                dev_tensor->SizeInBytes());
+  }
+  return cpu_tensor;
+}
+
+TensorPtr CloneRawCpuToDevice(const TensorPtr& cpu_tensor, Device device) {
+  if (!cpu_tensor) return nullptr;
+  CHECK(cpu_tensor->IsContiguous());
+  auto dev_tensor =
+      std::make_shared<Tensor>(cpu_tensor->Dims(), cpu_tensor->Dtype(), device);
+  if (cpu_tensor->SizeInBytes() > 0) {
+    std::memcpy(dev_tensor->DataPtr(), cpu_tensor->DataPtr(),
+                cpu_tensor->SizeInBytes());
+  }
+  return dev_tensor;
+}
+
+TensorPtr CloneRawDeviceToCpuFp32IfBf16(const TensorPtr& dev_tensor,
+                                        DataType* orig_dtype = nullptr) {
+  if (!dev_tensor) return nullptr;
+  if (orig_dtype) *orig_dtype = dev_tensor->Dtype();
+  if (dev_tensor->Dtype() != DataType::kBFLOAT16 &&
+      dev_tensor->Dtype() != DataType::kFLOAT16) {
+    return CloneRawDeviceToCpu(dev_tensor);
+  }
+  EXPECT_TRUE(dev_tensor->IsContiguous());
+  auto cpu_tensor = std::make_shared<Tensor>(dev_tensor->Dims(),
+                                             DataType::kFLOAT32, Device());
+  auto* dst = static_cast<float*>(cpu_tensor->DataPtr());
+  for (size_t i = 0; i < dev_tensor->NumElements(); ++i) {
+    dst[i] = static_cast<float>(
+        ReadNumericElem(dev_tensor->DataPtr(), dev_tensor->Dtype(), i));
+  }
+  return cpu_tensor;
+}
+
+TensorPtr CloneRawCpuToDeviceCast(const TensorPtr& cpu_tensor, Device device,
+                                  DataType target_dtype) {
+  if (!cpu_tensor) return nullptr;
+  if (cpu_tensor->Dtype() == target_dtype) {
+    return CloneRawCpuToDevice(cpu_tensor, device);
+  }
+  CHECK(cpu_tensor->IsContiguous());
+  auto dev_tensor =
+      std::make_shared<Tensor>(cpu_tensor->Dims(), target_dtype, device);
+  for (size_t i = 0; i < cpu_tensor->NumElements(); ++i) {
+    WriteNumericElem(
+        dev_tensor->DataPtr(), target_dtype, i,
+        ReadNumericElem(cpu_tensor->DataPtr(), cpu_tensor->Dtype(), i));
+  }
+  return dev_tensor;
+}
+
+void MockMacaGemm(Device device, kernels::GemmParams p) {
+  ++g_maca_counters.gemm_calls;
+  EXPECT_TRUE(device.IsPrivateUse1());
+  ASSERT_GE(p.m, 0);
+  ASSERT_GE(p.n, 0);
+  ASSERT_GE(p.k, 0);
+  ASSERT_GE(p.batch_count, 0);
+  ASSERT_TRUE(p.input_dtype == DataType::kFLOAT32 ||
+              p.input_dtype == DataType::kBFLOAT16);
+  ASSERT_TRUE(p.output_dtype == DataType::kFLOAT32 ||
+              p.output_dtype == DataType::kBFLOAT16);
+  if (p.batch_count == 1) {
+    ASSERT_EQ(p.stride_a, 0LL);
+    ASSERT_EQ(p.stride_b, 0LL);
+    ASSERT_EQ(p.stride_c, 0LL);
+  }
+  if (p.m == 0 || p.n == 0 || p.batch_count == 0) return;
+  ASSERT_NE(p.C, nullptr);
+  if (p.k > 0) {
+    ASSERT_NE(p.A, nullptr);
+    ASSERT_NE(p.B, nullptr);
+  }
+
+  const bool trans_a = (p.trans_a == kernels::GemmTranspose::kTranspose);
+  const bool trans_b = (p.trans_b == kernels::GemmTranspose::kTranspose);
+  ASSERT_GE(p.lda, std::max(1, trans_a ? p.k : p.m));
+  ASSERT_GE(p.ldb, std::max(1, trans_b ? p.n : p.k));
+  ASSERT_GE(p.ldc, std::max(1, p.m));
+
+  for (int b = 0; b < p.batch_count; ++b) {
+    const int64_t a_base = static_cast<int64_t>(b) * p.stride_a;
+    const int64_t b_base = static_cast<int64_t>(b) * p.stride_b;
+    const int64_t c_base = static_cast<int64_t>(b) * p.stride_c;
+    for (int col = 0; col < p.n; ++col) {
+      for (int row = 0; row < p.m; ++row) {
+        float acc = 0.0f;
+        for (int kk = 0; kk < p.k; ++kk) {
+          const int64_t a_idx =
+              a_base + (trans_a ? (static_cast<int64_t>(row) * p.lda + kk)
+                                : (static_cast<int64_t>(kk) * p.lda + row));
+          const int64_t b_idx =
+              b_base + (trans_b ? (static_cast<int64_t>(kk) * p.ldb + col)
+                                : (static_cast<int64_t>(col) * p.ldb + kk));
+          const float av =
+              static_cast<float>(ReadNumericElem(p.A, p.input_dtype, a_idx));
+          const float bv =
+              static_cast<float>(ReadNumericElem(p.B, p.input_dtype, b_idx));
+          acc += av * bv;
+        }
+        const int64_t c_idx = c_base + static_cast<int64_t>(col) * p.ldc + row;
+        float out_val = p.alpha * acc;
+        if (p.beta != 0.0f) {
+          const float cv =
+              static_cast<float>(ReadNumericElem(p.C, p.output_dtype, c_idx));
+          out_val += p.beta * cv;
+        }
+        WriteNumericElem(p.C, p.output_dtype, c_idx, out_val);
+      }
+    }
+  }
+}
+
+void InstallOfficialMacaContractBackend(const Dispatcher& cpu_ref,
+                                        bool register_cpu_fill = true) {
+  g_cpu_reference_registry = &cpu_ref;
+  g_maca_counters.Reset();
+
+  auto& registry = Dispatcher::Instance();
+  registry = Dispatcher{};
+  if (register_cpu_fill) {
+    registry.Register(
+        {Device::DeviceType::kCPU, "Fill"},
+        +[](TensorPtr t, Scalar v) {
+          g_cpu_reference_registry
+              ->GetKernel({Device::DeviceType::kCPU, "Fill"})
+              .Call<void>(t, v);
+        },
+        MakeKernelCapabilities(true, false, MutatedArgs<0>()));
+  }
+  constexpr auto dev = Device::DeviceType::kPrivateUse1;
+
+  // All registrations below intentionally omit KernelCapabilities to match
+  // official `REGISTER_KERNEL(kPrivateUse1, ...)` in InfiniTrain-Backends.
+  registry.Register({dev, "Gemm"}, &MockMacaGemm);
+
+  registry.Register(
+      {dev, "Fill"}, +[](TensorPtr tensor, Scalar value) {
+        ASSERT_NE(tensor, nullptr);
+        ASSERT_TRUE(tensor->IsContiguous());
+        const double v = (tensor->Dtype() == DataType::kINT64 ||
+                          tensor->Dtype() == DataType::kINT32 ||
+                          tensor->Dtype() == DataType::kBOOL)
+                             ? static_cast<double>(value.to<int64_t>())
+                             : value.to<double>();
+        for (size_t i = 0; i < tensor->NumElements(); ++i) {
+          WriteNumericElem(tensor->DataPtr(), tensor->Dtype(), i, v);
+        }
+      });
+
+  registry.Register(
+      {dev, "Cast"}, +[](TensorPtr input, DataType dtype) -> TensorPtr {
+        CHECK(input != nullptr);
+        EXPECT_TRUE(input->IsContiguous());
+        auto out =
+            std::make_shared<Tensor>(input->Dims(), dtype, input->GetDevice());
+        for (size_t i = 0; i < input->NumElements(); ++i) {
+          WriteNumericElem(
+              out->DataPtr(), dtype, i,
+              ReadNumericElem(input->DataPtr(), input->Dtype(), i));
+        }
+        return out;
+      });
+
+  registry.Register(
+      {dev, "SliceForward"},
+      +[](const TensorPtr& input, const std::vector<int64_t>& starts,
+          const std::vector<int64_t>& ends,
+          const std::vector<int64_t>& steps) -> TensorPtr {
+        ++g_maca_counters.slice_fw_calls;
+        CHECK(input != nullptr);
+        EXPECT_TRUE(input->IsContiguous());
+        EXPECT_NE(input->Dtype(), DataType::kBOOL);
+        for (int64_t s : steps) EXPECT_GT(s, 0);
+        auto cpu_in = CloneRawDeviceToCpu(input);
+        auto cpu_out =
+            g_cpu_reference_registry
+                ->GetKernel({Device::DeviceType::kCPU, "SliceForward"})
+                .Call<TensorPtr>(cpu_in, starts, ends, steps);
+        return CloneRawCpuToDevice(cpu_out, input->GetDevice());
+      });
+
+  registry.Register(
+      {dev, "SliceBackward"},
+      +[](const TensorPtr& grad_output, const TensorPtr& input_shape_only,
+          const std::vector<int64_t>& starts, const std::vector<int64_t>& ends,
+          const std::vector<int64_t>& steps) -> TensorPtr {
+        ++g_maca_counters.slice_bw_calls;
+        CHECK(grad_output != nullptr);
+        CHECK(input_shape_only != nullptr);
+        if (steps.size() == 4 && steps.back() == 2 &&
+            input_shape_only->Dims().back() == 4) {
+          ++g_maca_counters.stepped_rope_bw_calls;
+        }
+        EXPECT_TRUE(grad_output->IsContiguous());
+        EXPECT_TRUE(input_shape_only->IsContiguous());
+        EXPECT_NE(grad_output->Dtype(), DataType::kBOOL);
+        for (int64_t s : steps) EXPECT_GT(s, 0);
+        // Official slice.maca only reads input->Dims(), never input->DataPtr().
+        auto dummy_cpu = std::make_shared<Tensor>(
+            input_shape_only->Dims(), grad_output->Dtype(), Device());
+        auto cpu_grad = CloneRawDeviceToCpu(grad_output);
+        auto cpu_out =
+            g_cpu_reference_registry
+                ->GetKernel({Device::DeviceType::kCPU, "SliceBackward"})
+                .Call<TensorPtr>(cpu_grad, dummy_cpu, starts, ends, steps);
+        return CloneRawCpuToDevice(cpu_out, grad_output->GetDevice());
+      });
+
+  registry.Register(
+      {dev, "TransposeForward"},
+      +[](const TensorPtr& input, int64_t dim0, int64_t dim1) -> TensorPtr {
+        ++g_maca_counters.transpose_fw_calls;
+        CHECK(input != nullptr);
+        EXPECT_TRUE(input->IsContiguous());
+        EXPECT_NE(input->Dtype(), DataType::kBOOL);
+        EXPECT_LE(input->Dims().size(), 8u);
+        auto cpu_in = CloneRawDeviceToCpu(input);
+        auto cpu_out =
+            g_cpu_reference_registry
+                ->GetKernel({Device::DeviceType::kCPU, "TransposeForward"})
+                .Call<TensorPtr>(cpu_in, dim0, dim1);
+        return CloneRawCpuToDevice(cpu_out, input->GetDevice());
+      });
+
+  registry.Register(
+      {dev, "TransposeBackward"},
+      +[](const TensorPtr& grad, int64_t dim0, int64_t dim1) -> TensorPtr {
+        CHECK(grad != nullptr);
+        EXPECT_TRUE(grad->IsContiguous());
+        EXPECT_LE(grad->Dims().size(), 8u);
+        auto cpu_in = CloneRawDeviceToCpu(grad);
+        auto cpu_out =
+            g_cpu_reference_registry
+                ->GetKernel({Device::DeviceType::kCPU, "TransposeBackward"})
+                .Call<TensorPtr>(cpu_in, dim0, dim1);
+        return CloneRawCpuToDevice(cpu_out, grad->GetDevice());
+      });
+
+  registry.Register(
+      {dev, "ConcatForward"},
+      +[](const std::vector<TensorPtr>& inputs, int64_t dim) -> TensorPtr {
+        ++g_maca_counters.concat_fw_calls;
+        CHECK(!inputs.empty());
+        std::vector<TensorPtr> cpu_ins;
+        cpu_ins.reserve(inputs.size());
+        for (const auto& t : inputs) {
+          CHECK(t != nullptr);
+          EXPECT_TRUE(t->IsContiguous());
+          EXPECT_NE(t->Dtype(), DataType::kBOOL);
+          cpu_ins.push_back(CloneRawDeviceToCpu(t));
+        }
+        auto cpu_out =
+            g_cpu_reference_registry
+                ->GetKernel({Device::DeviceType::kCPU, "ConcatForward"})
+                .Call<TensorPtr>(cpu_ins, dim);
+        return CloneRawCpuToDevice(cpu_out, inputs[0]->GetDevice());
+      });
+
+  registry.Register(
+      {dev, "ConcatBackward"},
+      +[](const TensorPtr& grad,
+          const std::vector<std::vector<int64_t>>& dims_list,
+          int64_t dim) -> std::vector<TensorPtr> {
+        EXPECT_TRUE(grad->IsContiguous());
+        auto cpu_g = CloneRawDeviceToCpu(grad);
+        auto cpu_outs =
+            g_cpu_reference_registry
+                ->GetKernel({Device::DeviceType::kCPU, "ConcatBackward"})
+                .Call<std::vector<TensorPtr>>(cpu_g, dims_list, dim);
+        std::vector<TensorPtr> outs;
+        for (const auto& o : cpu_outs) {
+          outs.push_back(CloneRawCpuToDevice(o, grad->GetDevice()));
+        }
+        return outs;
+      });
+
+  registry.Register(
+      {dev, "StackForward"},
+      +[](const std::vector<TensorPtr>& inputs, int64_t dim) -> TensorPtr {
+        CHECK(!inputs.empty());
+        std::vector<TensorPtr> cpu_ins;
+        for (const auto& t : inputs) {
+          EXPECT_TRUE(t->IsContiguous());
+          cpu_ins.push_back(CloneRawDeviceToCpu(t));
+        }
+        auto cpu_out =
+            g_cpu_reference_registry
+                ->GetKernel({Device::DeviceType::kCPU, "StackForward"})
+                .Call<TensorPtr>(cpu_ins, dim);
+        return CloneRawCpuToDevice(cpu_out, inputs[0]->GetDevice());
+      });
+
+  registry.Register(
+      {dev, "StackBackward"},
+      +[](const std::vector<int64_t>& input_dims, int64_t dim,
+          const TensorPtr& grad) -> std::vector<TensorPtr> {
+        EXPECT_TRUE(grad->IsContiguous());
+        auto cpu_g = CloneRawDeviceToCpu(grad);
+        auto cpu_outs =
+            g_cpu_reference_registry
+                ->GetKernel({Device::DeviceType::kCPU, "StackBackward"})
+                .Call<std::vector<TensorPtr>>(input_dims, dim, cpu_g);
+        std::vector<TensorPtr> outs;
+        for (const auto& o : cpu_outs) {
+          outs.push_back(CloneRawCpuToDevice(o, grad->GetDevice()));
+        }
+        return outs;
+      });
+
+  registry.Register(
+      {dev, "SplitForward"},
+      +[](const TensorPtr& input, int64_t split_size,
+          int dim) -> std::vector<TensorPtr> {
+        EXPECT_TRUE(input->IsContiguous());
+        auto cpu_in = CloneRawDeviceToCpu(input);
+        auto cpu_outs =
+            g_cpu_reference_registry
+                ->GetKernel({Device::DeviceType::kCPU, "SplitForward"})
+                .Call<std::vector<TensorPtr>>(cpu_in, split_size, dim);
+        std::vector<TensorPtr> outs;
+        for (const auto& o : cpu_outs) {
+          outs.push_back(CloneRawCpuToDevice(o, input->GetDevice()));
+        }
+        return outs;
+      });
+
+  registry.Register(
+      {dev, "SplitBackward"},
+      +[](const std::vector<int64_t>& input_dims, int64_t split_size, int dim,
+          const std::vector<TensorPtr>& grads) -> TensorPtr {
+        std::vector<TensorPtr> cpu_grads;
+        Device device(Device::DeviceType::kPrivateUse1, 0);
+        for (const auto& g : grads) {
+          if (g) {
+            EXPECT_TRUE(g->IsContiguous());
+            device = g->GetDevice();
+            cpu_grads.push_back(CloneRawDeviceToCpu(g));
+          } else {
+            cpu_grads.push_back(nullptr);
+          }
+        }
+        auto cpu_out =
+            g_cpu_reference_registry
+                ->GetKernel({Device::DeviceType::kCPU, "SplitBackward"})
+                .Call<TensorPtr>(input_dims, split_size, dim, cpu_grads);
+        return CloneRawCpuToDevice(cpu_out, device);
+      });
+
+  registry.Register(
+      {dev, "RepeatInterleaveForward"},
+      +[](const TensorPtr& input, int64_t repeat, int64_t dim) -> TensorPtr {
+        ++g_maca_counters.repeat_interleave_calls;
+        CHECK(input != nullptr);
+        EXPECT_TRUE(input->IsContiguous());
+        EXPECT_NE(input->Dtype(), DataType::kBOOL);
+        auto cpu_in = CloneRawDeviceToCpu(input);
+        auto cpu_out = g_cpu_reference_registry
+                           ->GetKernel({Device::DeviceType::kCPU,
+                                        "RepeatInterleaveForward"})
+                           .Call<TensorPtr>(cpu_in, repeat, dim);
+        return CloneRawCpuToDevice(cpu_out, input->GetDevice());
+      });
+
+  registry.Register(
+      {dev, "RepeatInterleaveBackward"},
+      +[](const TensorPtr& grad, const std::vector<int64_t>& input_dims,
+          int64_t dim) -> TensorPtr {
+        EXPECT_TRUE(grad->IsContiguous());
+        auto cpu_g = CloneRawDeviceToCpu(grad);
+        auto cpu_out = g_cpu_reference_registry
+                           ->GetKernel({Device::DeviceType::kCPU,
+                                        "RepeatInterleaveBackward"})
+                           .Call<TensorPtr>(cpu_g, input_dims, dim);
+        return CloneRawCpuToDevice(cpu_out, grad->GetDevice());
+      });
+
+  registry.Register(
+      {dev, "SumForward"},
+      +[](const TensorPtr& input, int64_t dim, bool keep_dim) -> TensorPtr {
+        ++g_maca_counters.sum_fw_calls;
+        CHECK(input != nullptr);
+        EXPECT_TRUE(input->IsContiguous());
+        EXPECT_TRUE(IsFloatingPointDType(input->Dtype()));
+        auto cpu_in = CloneRawDeviceToCpuFp32IfBf16(input);
+        auto cpu_out = g_cpu_reference_registry
+                           ->GetKernel({Device::DeviceType::kCPU, "SumForward"})
+                           .Call<TensorPtr>(cpu_in, dim, keep_dim);
+        return CloneRawCpuToDeviceCast(cpu_out, input->GetDevice(),
+                                       input->Dtype());
+      });
+
+  registry.Register(
+      {dev, "MeanForward"},
+      +[](const TensorPtr& input, int64_t dim, bool keep_dim) -> TensorPtr {
+        EXPECT_TRUE(input->IsContiguous());
+        auto cpu_in = CloneRawDeviceToCpuFp32IfBf16(input);
+        auto cpu_out =
+            g_cpu_reference_registry
+                ->GetKernel({Device::DeviceType::kCPU, "MeanForward"})
+                .Call<TensorPtr>(cpu_in, dim, keep_dim);
+        return CloneRawCpuToDeviceCast(cpu_out, input->GetDevice(),
+                                       input->Dtype());
+      });
+
+  registry.Register(
+      {dev, "SumBackward"},
+      +[](const TensorPtr& grad, const std::vector<int64_t>& dims, int64_t dim,
+          bool keep_dim) -> TensorPtr {
+        EXPECT_TRUE(grad->IsContiguous());
+        auto cpu_g = CloneRawDeviceToCpuFp32IfBf16(grad);
+        auto cpu_out =
+            g_cpu_reference_registry
+                ->GetKernel({Device::DeviceType::kCPU, "SumBackward"})
+                .Call<TensorPtr>(cpu_g, dims, dim, keep_dim);
+        return CloneRawCpuToDeviceCast(cpu_out, grad->GetDevice(),
+                                       grad->Dtype());
+      });
+
+  registry.Register(
+      {dev, "MeanBackward"},
+      +[](const TensorPtr& grad, const std::vector<int64_t>& dims, int64_t dim,
+          bool keep_dim) -> TensorPtr {
+        EXPECT_TRUE(grad->IsContiguous());
+        auto cpu_g = CloneRawDeviceToCpuFp32IfBf16(grad);
+        auto cpu_out =
+            g_cpu_reference_registry
+                ->GetKernel({Device::DeviceType::kCPU, "MeanBackward"})
+                .Call<TensorPtr>(cpu_g, dims, dim, keep_dim);
+        return CloneRawCpuToDeviceCast(cpu_out, grad->GetDevice(),
+                                       grad->Dtype());
+      });
+
+#define REGISTER_MOCK_BINARY_OP(OP_NAME)                                  \
+  registry.Register(                                                      \
+      {dev, #OP_NAME},                                                    \
+      +[](const TensorPtr& a, const TensorPtr& b) -> TensorPtr {          \
+        CHECK(a != nullptr);                                              \
+        CHECK(b != nullptr);                                              \
+        EXPECT_TRUE(a->IsContiguous());                                   \
+        EXPECT_TRUE(b->IsContiguous());                                   \
+        if (b->NumElements() > 0) {                                       \
+          EXPECT_GE(a->NumElements(), b->NumElements());                  \
+          EXPECT_EQ(a->NumElements() % b->NumElements(), 0u);             \
+        }                                                                 \
+        const DataType out_dt = PromoteDataTypes(a->Dtype(), b->Dtype()); \
+        auto ca = CloneRawDeviceToCpuFp32IfBf16(a);                       \
+        auto cb = CloneRawDeviceToCpuFp32IfBf16(b);                       \
+        auto co = g_cpu_reference_registry                                \
+                      ->GetKernel({Device::DeviceType::kCPU, #OP_NAME})   \
+                      .Call<TensorPtr>(ca, cb);                           \
+        EXPECT_EQ(co->Dims(), a->Dims());                                 \
+        return CloneRawCpuToDeviceCast(co, a->GetDevice(), out_dt);       \
+      })
+
+  REGISTER_MOCK_BINARY_OP(AddForward);
+  REGISTER_MOCK_BINARY_OP(SubForward);
+  REGISTER_MOCK_BINARY_OP(MulForward);
+  REGISTER_MOCK_BINARY_OP(DivForward);
+#undef REGISTER_MOCK_BINARY_OP
+
+  for (const auto& [op_name, fn] : std::initializer_list<std::pair<
+           const char*, std::pair<TensorPtr, TensorPtr> (*)(
+                            const TensorPtr&, const std::vector<int64_t>&,
+                            const std::vector<int64_t>&)>>{
+           {"AddBackward",
+            +[](const TensorPtr& g, const std::vector<int64_t>& ad,
+                const std::vector<int64_t>& bd) {
+              EXPECT_TRUE(g->IsContiguous());
+              auto cg = CloneRawDeviceToCpuFp32IfBf16(g);
+              auto [ga, gb] =
+                  g_cpu_reference_registry
+                      ->GetKernel({Device::DeviceType::kCPU, "AddBackward"})
+                      .Call<std::pair<TensorPtr, TensorPtr>>(cg, ad, bd);
+              return std::make_pair(
+                  CloneRawCpuToDeviceCast(ga, g->GetDevice(), g->Dtype()),
+                  CloneRawCpuToDeviceCast(gb, g->GetDevice(), g->Dtype()));
+            }},
+           {"SubBackward",
+            +[](const TensorPtr& g, const std::vector<int64_t>& ad,
+                const std::vector<int64_t>& bd) {
+              EXPECT_TRUE(g->IsContiguous());
+              auto cg = CloneRawDeviceToCpuFp32IfBf16(g);
+              auto [ga, gb] =
+                  g_cpu_reference_registry
+                      ->GetKernel({Device::DeviceType::kCPU, "SubBackward"})
+                      .Call<std::pair<TensorPtr, TensorPtr>>(cg, ad, bd);
+              return std::make_pair(
+                  CloneRawCpuToDeviceCast(ga, g->GetDevice(), g->Dtype()),
+                  CloneRawCpuToDeviceCast(gb, g->GetDevice(), g->Dtype()));
+            }}}) {
+    registry.Register({dev, op_name}, fn);
+  }
+
+  registry.Register(
+      {dev, "MulBackward"},
+      +[](const TensorPtr& g, const TensorPtr& a, const TensorPtr& b) {
+        EXPECT_TRUE(g->IsContiguous());
+        if (a) EXPECT_TRUE(a->IsContiguous());
+        if (b) EXPECT_TRUE(b->IsContiguous());
+        DataType dt = g->Dtype();
+        if (a) dt = PromoteDataTypes(dt, a->Dtype());
+        if (b) dt = PromoteDataTypes(dt, b->Dtype());
+        auto [ga, gb] =
+            g_cpu_reference_registry
+                ->GetKernel({Device::DeviceType::kCPU, "MulBackward"})
+                .Call<std::pair<TensorPtr, TensorPtr>>(
+                    CloneRawDeviceToCpuFp32IfBf16(g),
+                    CloneRawDeviceToCpuFp32IfBf16(a),
+                    CloneRawDeviceToCpuFp32IfBf16(b));
+        return std::make_pair(CloneRawCpuToDeviceCast(ga, g->GetDevice(), dt),
+                              CloneRawCpuToDeviceCast(gb, g->GetDevice(), dt));
+      });
+
+#define REGISTER_MOCK_UNARY_OP(OP_NAME)                                   \
+  registry.Register(                                                      \
+      {dev, #OP_NAME}, +[](const TensorPtr& x) {                          \
+        EXPECT_TRUE(x->IsContiguous());                                   \
+        auto co = g_cpu_reference_registry                                \
+                      ->GetKernel({Device::DeviceType::kCPU, #OP_NAME})   \
+                      .Call<TensorPtr>(CloneRawDeviceToCpuFp32IfBf16(x)); \
+        return CloneRawCpuToDeviceCast(co, x->GetDevice(), x->Dtype());   \
+      })
+
+  REGISTER_MOCK_UNARY_OP(NegForward);
+  REGISTER_MOCK_UNARY_OP(NegBackward);
+  REGISTER_MOCK_UNARY_OP(ReciprocalForward);
+  REGISTER_MOCK_UNARY_OP(SinForward);
+  REGISTER_MOCK_UNARY_OP(CosForward);
+  REGISTER_MOCK_UNARY_OP(TanhForward);
+  REGISTER_MOCK_UNARY_OP(ExpForward);
+  REGISTER_MOCK_UNARY_OP(LogForward);
+  REGISTER_MOCK_UNARY_OP(RsqrtForward);
+  REGISTER_MOCK_UNARY_OP(SigmoidForward);
+  REGISTER_MOCK_UNARY_OP(SwiGLUForward);
+  REGISTER_MOCK_UNARY_OP(AddScalarBackward);
+#undef REGISTER_MOCK_UNARY_OP
+
+  registry.Register(
+      {dev, "ReciprocalBackward"},
+      +[](const TensorPtr& g, const TensorPtr& x) -> TensorPtr {
+        EXPECT_TRUE(g->IsContiguous());
+        EXPECT_TRUE(x->IsContiguous());
+        const DataType dt = PromoteDataTypes(g->Dtype(), x->Dtype());
+        auto co =
+            g_cpu_reference_registry
+                ->GetKernel({Device::DeviceType::kCPU, "ReciprocalBackward"})
+                .Call<TensorPtr>(CloneRawDeviceToCpuFp32IfBf16(g),
+                                 CloneRawDeviceToCpuFp32IfBf16(x));
+        return CloneRawCpuToDeviceCast(co, g->GetDevice(), dt);
+      });
+
+  registry.Register(
+      {dev, "RsqrtBackward"}, +[](const TensorPtr& g, const TensorPtr& y) {
+        EXPECT_TRUE(g->IsContiguous());
+        EXPECT_TRUE(y->IsContiguous());
+        const DataType dt = PromoteDataTypes(g->Dtype(), y->Dtype());
+        auto co = g_cpu_reference_registry
+                      ->GetKernel({Device::DeviceType::kCPU, "RsqrtBackward"})
+                      .Call<TensorPtr>(CloneRawDeviceToCpuFp32IfBf16(g),
+                                       CloneRawDeviceToCpuFp32IfBf16(y));
+        return CloneRawCpuToDeviceCast(co, g->GetDevice(), dt);
+      });
+
+  registry.Register(
+      {dev, "SwiGLUBackward"}, +[](const TensorPtr& g, const TensorPtr& x) {
+        EXPECT_TRUE(g->IsContiguous());
+        EXPECT_TRUE(x->IsContiguous());
+        const DataType dt = PromoteDataTypes(g->Dtype(), x->Dtype());
+        auto co = g_cpu_reference_registry
+                      ->GetKernel({Device::DeviceType::kCPU, "SwiGLUBackward"})
+                      .Call<TensorPtr>(CloneRawDeviceToCpuFp32IfBf16(g),
+                                       CloneRawDeviceToCpuFp32IfBf16(x));
+        return CloneRawCpuToDeviceCast(co, g->GetDevice(), dt);
+      });
+
+  registry.Register(
+      {dev, "SigmoidBackward"}, +[](const TensorPtr& g, const TensorPtr& y) {
+        EXPECT_TRUE(g->IsContiguous());
+        EXPECT_TRUE(y->IsContiguous());
+        const DataType dt = PromoteDataTypes(g->Dtype(), y->Dtype());
+        auto co = g_cpu_reference_registry
+                      ->GetKernel({Device::DeviceType::kCPU, "SigmoidBackward"})
+                      .Call<TensorPtr>(CloneRawDeviceToCpuFp32IfBf16(g),
+                                       CloneRawDeviceToCpuFp32IfBf16(y));
+        return CloneRawCpuToDeviceCast(co, g->GetDevice(), dt);
+      });
+
+  for (const auto& [op_name, fn] : std::initializer_list<
+           std::pair<const char*, TensorPtr (*)(const TensorPtr&, float)>>{
+           {"AddScalarForward",
+            +[](const TensorPtr& x, float s) {
+              EXPECT_TRUE(x->IsContiguous());
+              auto co =
+                  g_cpu_reference_registry
+                      ->GetKernel(
+                          {Device::DeviceType::kCPU, "AddScalarForward"})
+                      .Call<TensorPtr>(CloneRawDeviceToCpuFp32IfBf16(x), s);
+              return CloneRawCpuToDeviceCast(co, x->GetDevice(), x->Dtype());
+            }},
+           {"MulScalarForward",
+            +[](const TensorPtr& x, float s) {
+              EXPECT_TRUE(x->IsContiguous());
+              auto co =
+                  g_cpu_reference_registry
+                      ->GetKernel(
+                          {Device::DeviceType::kCPU, "MulScalarForward"})
+                      .Call<TensorPtr>(CloneRawDeviceToCpuFp32IfBf16(x), s);
+              return CloneRawCpuToDeviceCast(co, x->GetDevice(), x->Dtype());
+            }},
+           {"MulScalarBackward", +[](const TensorPtr& g, float s) {
+              EXPECT_TRUE(g->IsContiguous());
+              auto co =
+                  g_cpu_reference_registry
+                      ->GetKernel(
+                          {Device::DeviceType::kCPU, "MulScalarBackward"})
+                      .Call<TensorPtr>(CloneRawDeviceToCpuFp32IfBf16(g), s);
+              return CloneRawCpuToDeviceCast(co, g->GetDevice(), g->Dtype());
+            }}}) {
+    registry.Register({dev, op_name}, fn);
+  }
+
+  registry.Register(
+      {dev, "PowForward"},
+      +[](const TensorPtr& x, float exp, bool scalar_is_base) {
+        EXPECT_TRUE(x->IsContiguous());
+        auto co = g_cpu_reference_registry
+                      ->GetKernel({Device::DeviceType::kCPU, "PowForward"})
+                      .Call<TensorPtr>(CloneRawDeviceToCpuFp32IfBf16(x), exp,
+                                       scalar_is_base);
+        return CloneRawCpuToDeviceCast(co, x->GetDevice(), x->Dtype());
+      });
+
+  registry.Register(
+      {dev, "PowBackward"}, +[](const TensorPtr& g, const TensorPtr& x,
+                                float exp, bool scalar_is_base) {
+        EXPECT_TRUE(g->IsContiguous());
+        EXPECT_TRUE(x->IsContiguous());
+        const DataType dt = PromoteDataTypes(g->Dtype(), x->Dtype());
+        auto co = g_cpu_reference_registry
+                      ->GetKernel({Device::DeviceType::kCPU, "PowBackward"})
+                      .Call<TensorPtr>(CloneRawDeviceToCpuFp32IfBf16(g),
+                                       CloneRawDeviceToCpuFp32IfBf16(x), exp,
+                                       scalar_is_base);
+        return CloneRawCpuToDeviceCast(co, g->GetDevice(), dt);
+      });
+
+  registry.Register(
+      {dev, "OuterForward"}, +[](const TensorPtr& a, const TensorPtr& b) {
+        EXPECT_TRUE(a->IsContiguous());
+        EXPECT_TRUE(b->IsContiguous());
+        auto co = g_cpu_reference_registry
+                      ->GetKernel({Device::DeviceType::kCPU, "OuterForward"})
+                      .Call<TensorPtr>(CloneRawDeviceToCpuFp32IfBf16(a),
+                                       CloneRawDeviceToCpuFp32IfBf16(b));
+        return CloneRawCpuToDeviceCast(co, a->GetDevice(), a->Dtype());
+      });
+
+  registry.Register(
+      {dev, "TriuForward"}, +[](const TensorPtr& x, int64_t diag) {
+        EXPECT_TRUE(x->IsContiguous());
+        auto co = g_cpu_reference_registry
+                      ->GetKernel({Device::DeviceType::kCPU, "TriuForward"})
+                      .Call<TensorPtr>(CloneRawDeviceToCpuFp32IfBf16(x), diag);
+        return CloneRawCpuToDeviceCast(co, x->GetDevice(), x->Dtype());
+      });
+
+  registry.Register(
+      {dev, "MaskForward"},
+      +[](const TensorPtr& x, const TensorPtr& mask, float val) {
+        EXPECT_TRUE(x->IsContiguous());
+        EXPECT_TRUE(mask->IsContiguous());
+        auto co =
+            g_cpu_reference_registry
+                ->GetKernel({Device::DeviceType::kCPU, "MaskForward"})
+                .Call<TensorPtr>(CloneRawDeviceToCpuFp32IfBf16(x),
+                                 CloneRawDeviceToCpuFp32IfBf16(mask), val);
+        return CloneRawCpuToDeviceCast(co, x->GetDevice(), x->Dtype());
+      });
+
+  registry.Register(
+      {dev, "MaskBackward"}, +[](const TensorPtr& g, const TensorPtr& mask) {
+        EXPECT_TRUE(g->IsContiguous());
+        EXPECT_TRUE(mask->IsContiguous());
+        auto co = g_cpu_reference_registry
+                      ->GetKernel({Device::DeviceType::kCPU, "MaskBackward"})
+                      .Call<TensorPtr>(CloneRawDeviceToCpuFp32IfBf16(g),
+                                       CloneRawDeviceToCpuFp32IfBf16(mask));
+        return CloneRawCpuToDeviceCast(co, g->GetDevice(), g->Dtype());
+      });
+
+  registry.Register(
+      {dev, "SoftmaxForward"}, +[](const TensorPtr& x, int64_t dim) {
+        EXPECT_TRUE(x->IsContiguous());
+        auto co = g_cpu_reference_registry
+                      ->GetKernel({Device::DeviceType::kCPU, "SoftmaxForward"})
+                      .Call<TensorPtr>(CloneRawDeviceToCpuFp32IfBf16(x), dim);
+        return CloneRawCpuToDeviceCast(co, x->GetDevice(), x->Dtype());
+      });
+
+  registry.Register(
+      {dev, "SoftmaxBackward"},
+      +[](const TensorPtr& g, const TensorPtr& out, int64_t dim) {
+        EXPECT_TRUE(g->IsContiguous());
+        EXPECT_TRUE(out->IsContiguous());
+        const DataType dt = PromoteDataTypes(g->Dtype(), out->Dtype());
+        auto co = g_cpu_reference_registry
+                      ->GetKernel({Device::DeviceType::kCPU, "SoftmaxBackward"})
+                      .Call<TensorPtr>(CloneRawDeviceToCpuFp32IfBf16(g),
+                                       CloneRawDeviceToCpuFp32IfBf16(out), dim);
+        return CloneRawCpuToDeviceCast(co, g->GetDevice(), dt);
+      });
+
+  registry.Register(
+      {dev, "EmbeddingForward"},
+      +[](const TensorPtr& input, const TensorPtr& weight) {
+        EXPECT_TRUE(input->IsContiguous());
+        EXPECT_TRUE(weight->IsContiguous());
+        auto co =
+            g_cpu_reference_registry
+                ->GetKernel({Device::DeviceType::kCPU, "EmbeddingForward"})
+                .Call<TensorPtr>(CloneRawDeviceToCpu(input),
+                                 CloneRawDeviceToCpu(weight));
+        return CloneRawCpuToDevice(co, weight->GetDevice());
+      });
+
+  registry.Register(
+      {dev, "EmbeddingBackward"},
+      +[](const TensorPtr& input, const std::vector<int64_t>& weight_dims,
+          const TensorPtr& grad) {
+        EXPECT_TRUE(input->IsContiguous());
+        EXPECT_TRUE(grad->IsContiguous());
+        auto co =
+            g_cpu_reference_registry
+                ->GetKernel({Device::DeviceType::kCPU, "EmbeddingBackward"})
+                .Call<TensorPtr>(CloneRawDeviceToCpu(input), weight_dims,
+                                 CloneRawDeviceToCpu(grad));
+        return CloneRawCpuToDevice(co, grad->GetDevice());
+      });
+
+  registry.Register({dev, "NoOpForward"}, FakeNoOpForward);
+  registry.Register({dev, "NoOpBackward"}, FakeNoOpBackward);
+
+  // Dense-only legacy Linear/Matmul registrations (mirroring linear.maca).
+  // Under normal FP32/BF16 zero-copy execution, our framework strided_blas
+  // intercepts before these dense-only kernels are ever invoked!
+  registry.Register(
+      {dev, "LinearForward"},
+      +[](const TensorPtr& input, const TensorPtr& weight, bool transpose,
+          const TensorPtr& bias) -> TensorPtr {
+        ++g_maca_counters.dense_linear_calls;
+        EXPECT_TRUE(input->IsContiguous());
+        EXPECT_TRUE(weight->IsContiguous());
+        if (bias) EXPECT_TRUE(bias->IsContiguous());
+        auto co = g_cpu_reference_registry
+                      ->GetKernel({Device::DeviceType::kCPU, "LinearForward"})
+                      .Call<TensorPtr>(CloneRawDeviceToCpuFp32IfBf16(input),
+                                       CloneRawDeviceToCpuFp32IfBf16(weight),
+                                       transpose,
+                                       CloneRawDeviceToCpuFp32IfBf16(bias));
+        return CloneRawCpuToDeviceCast(co, input->GetDevice(), input->Dtype());
+      });
+
+  registry.Register(
+      {dev, "LinearBackwardInput"},
+      +[](const TensorPtr& weight, const TensorPtr& grad, bool transpose,
+          int64_t in_f, int64_t out_f, const std::vector<int64_t>& in_dims) {
+        ++g_maca_counters.dense_linear_calls;
+        EXPECT_TRUE(weight->IsContiguous());
+        EXPECT_TRUE(grad->IsContiguous());
+        auto co =
+            g_cpu_reference_registry
+                ->GetKernel({Device::DeviceType::kCPU, "LinearBackwardInput"})
+                .Call<TensorPtr>(CloneRawDeviceToCpuFp32IfBf16(weight),
+                                 CloneRawDeviceToCpuFp32IfBf16(grad), transpose,
+                                 in_f, out_f, in_dims);
+        return CloneRawCpuToDevice(co, grad->GetDevice());
+      });
+
+  registry.Register(
+      {dev, "LinearBackwardWeight"},
+      +[](const TensorPtr& input, const TensorPtr& grad, bool transpose,
+          int64_t in_f, int64_t out_f) {
+        ++g_maca_counters.dense_linear_calls;
+        EXPECT_TRUE(input->IsContiguous());
+        EXPECT_TRUE(grad->IsContiguous());
+        auto co =
+            g_cpu_reference_registry
+                ->GetKernel({Device::DeviceType::kCPU, "LinearBackwardWeight"})
+                .Call<TensorPtr>(CloneRawDeviceToCpuFp32IfBf16(input),
+                                 CloneRawDeviceToCpuFp32IfBf16(grad), transpose,
+                                 in_f, out_f);
+        return CloneRawCpuToDevice(co, grad->GetDevice());
+      });
+
+  registry.Register(
+      {dev, "LinearBackwardBias"},
+      +[](const TensorPtr& grad, int64_t out_f) -> TensorPtr {
+        EXPECT_TRUE(grad->IsContiguous());
+        const DataType out_dt = (grad->Dtype() == DataType::kBFLOAT16)
+                                    ? DataType::kFLOAT32
+                                    : grad->Dtype();
+        auto out = std::make_shared<Tensor>(std::vector<int64_t>{out_f}, out_dt,
+                                            grad->GetDevice());
+        if (out_f == 0) return out;
+        const size_t rows = grad->NumElements() / static_cast<size_t>(out_f);
+        for (int64_t c = 0; c < out_f; ++c) {
+          double acc = 0.0;
+          for (size_t r = 0; r < rows; ++r) {
+            acc += ReadNumericElem(
+                grad->DataPtr(), grad->Dtype(),
+                r * static_cast<size_t>(out_f) + static_cast<size_t>(c));
+          }
+          WriteNumericElem(out->DataPtr(), out_dt, static_cast<size_t>(c), acc);
+        }
+        return out;
+      });
+
+  registry.Register(
+      {dev, "MatmulForward"}, +[](const TensorPtr& a, const TensorPtr& b) {
+        ++g_maca_counters.dense_matmul_calls;
+        EXPECT_TRUE(a->IsContiguous());
+        EXPECT_TRUE(b->IsContiguous());
+        auto co = g_cpu_reference_registry
+                      ->GetKernel({Device::DeviceType::kCPU, "MatmulForward"})
+                      .Call<TensorPtr>(CloneRawDeviceToCpuFp32IfBf16(a),
+                                       CloneRawDeviceToCpuFp32IfBf16(b));
+        return CloneRawCpuToDeviceCast(co, a->GetDevice(), a->Dtype());
+      });
+
+  registry.Register(
+      {dev, "MatmulBackwardInput"}, +[](const TensorPtr& b, const TensorPtr& g,
+                                        const std::vector<int64_t>& a_dims) {
+        ++g_maca_counters.dense_matmul_calls;
+        EXPECT_TRUE(b->IsContiguous());
+        EXPECT_TRUE(g->IsContiguous());
+        auto co =
+            g_cpu_reference_registry
+                ->GetKernel({Device::DeviceType::kCPU, "MatmulBackwardInput"})
+                .Call<TensorPtr>(CloneRawDeviceToCpuFp32IfBf16(b),
+                                 CloneRawDeviceToCpuFp32IfBf16(g), a_dims);
+        return CloneRawCpuToDevice(co, g->GetDevice());
+      });
+
+  registry.Register(
+      {dev, "MatmulBackwardOther"}, +[](const TensorPtr& a, const TensorPtr& g,
+                                        const std::vector<int64_t>& b_dims) {
+        ++g_maca_counters.dense_matmul_calls;
+        EXPECT_TRUE(a->IsContiguous());
+        EXPECT_TRUE(g->IsContiguous());
+        auto co =
+            g_cpu_reference_registry
+                ->GetKernel({Device::DeviceType::kCPU, "MatmulBackwardOther"})
+                .Call<TensorPtr>(CloneRawDeviceToCpuFp32IfBf16(a),
+                                 CloneRawDeviceToCpuFp32IfBf16(g), b_dims);
+        return CloneRawCpuToDevice(co, g->GetDevice());
+      });
+
+  registry.Register(
+      {dev, "AccumulateGrad"},
+      +[](const TensorPtr& grad, float rate, const TensorPtr& target) {
+        ASSERT_TRUE(grad->IsContiguous());
+        ASSERT_TRUE(target->IsContiguous());
+        for (size_t i = 0; i < target->NumElements(); ++i) {
+          const double cur =
+              ReadNumericElem(target->DataPtr(), target->Dtype(), i);
+          const double g = ReadNumericElem(grad->DataPtr(), grad->Dtype(), i);
+          WriteNumericElem(target->DataPtr(), target->Dtype(), i,
+                           cur + static_cast<double>(rate) * g);
+        }
+      });
+
+  registry.Register(
+      {dev, "AdamAccumulateGrad"},
+      +[](const TensorPtr& grad, const TensorPtr& param, const TensorPtr& m,
+          const TensorPtr& v, float lr, float b1, float b2, float eps,
+          int64_t t) {
+        ASSERT_TRUE(grad->IsContiguous());
+        ASSERT_TRUE(param->IsContiguous());
+        ASSERT_TRUE(m->IsContiguous());
+        ASSERT_TRUE(v->IsContiguous());
+        auto cg = CloneRawDeviceToCpu(grad);
+        auto cp = CloneRawDeviceToCpu(param);
+        auto cm = CloneRawDeviceToCpu(m);
+        auto cv = CloneRawDeviceToCpu(v);
+        g_cpu_reference_registry
+            ->GetKernel({Device::DeviceType::kCPU, "AdamAccumulateGrad"})
+            .Call<void>(cg, cp, cm, cv, lr, b1, b2, eps, t);
+        std::memcpy(param->DataPtr(), cp->DataPtr(), param->SizeInBytes());
+        std::memcpy(m->DataPtr(), cm->DataPtr(), m->SizeInBytes());
+        std::memcpy(v->DataPtr(), cv->DataPtr(), v->SizeInBytes());
+      });
+}
+
+TEST_F(PrivateUse1BackendTest,
+       OfficialMacaLegacyDispatcherMutabilityAndRegistryReset) {
+  const Dispatcher cpu_ref = Dispatcher::Instance();
+  InstallOfficialMacaContractBackend(cpu_ref, /*register_cpu_fill=*/false);
+  const Device device(Device::DeviceType::kPrivateUse1, 0);
+  auto& registry = Dispatcher::Instance();
+
+  ASSERT_FALSE(registry.HasKernel({device.type(), "StridedCopy"}));
+  ASSERT_FALSE(registry.HasKernel({device.type(), "ExpandBackward"}));
+  ASSERT_FALSE(registry.HasKernel({device.type(), "GroupedGemm"}));
+  ASSERT_FALSE(registry.HasKernel({Device::DeviceType::kCPU, "AddForward"}));
+
+  for (DataType dt : {DataType::kFLOAT32, DataType::kBFLOAT16, DataType::kINT64,
+                      DataType::kBOOL}) {
+    EXPECT_TRUE(registry.SupportsForwardLayoutViews(device.type(), dt));
+    EXPECT_TRUE(registry.SupportsLayoutViews(device.type(), dt));
+  }
+
+  // Public capabilities of legacy registrations remain unmodified (kUnknown).
+  EXPECT_EQ(registry.GetKernel({device.type(), "AccumulateGrad"})
+                .Capabilities()
+                .ArgumentMutability(2),
+            ArgMutability::kUnknown);
+
+  auto* stream = static_cast<FakeStream*>(
+      core::GetDeviceGuardImpl(device.type())->GetStream(device));
+  const float vals[] = {1, 2, 3, 4, 5, 6};
+  auto base = std::make_shared<Tensor>(vals, std::vector<int64_t>{2, 3},
+                                       DataType::kFLOAT32, device);
+  stream->ResetCopyCounters();
+
+  auto view = base->Transpose(0, 1);
+  ASSERT_FALSE(view->IsContiguous());
+  ASSERT_EQ(view->Storage(), base->Storage());
+
+  // Known legacy read-only op auto-packs on device even with CPU wiped.
+  auto sum = view + view;
+  EXPECT_EQ(stream->d2h_copies, 0u);
+  EXPECT_EQ(stream->h2d_copies, 0u);
+  ExpectTensorNear(CloneRawDeviceToCpu(sum), {2, 8, 4, 10, 6, 12}, 0.f);
+
+  // Known legacy writable ops reject strided mutation targets.
+  EXPECT_THROW(view->Fill(5.0f), std::runtime_error);
+  auto dense_grad =
+      std::make_shared<Tensor>(view->Dims(), DataType::kFLOAT32, device);
+  dense_grad->Fill(1.0f);
+  EXPECT_THROW(registry.Call<void>({device.type(), "AccumulateGrad"},
+                                   dense_grad, 1.0f, view),
+               std::runtime_error);
+
+  // Unknown third-party legacy op still rejects strided inputs.
+  registry.Register(
+      {device.type(), "CustomVendorLegacyOp"},
+      +[](const TensorPtr& x) { return x; });
+  EXPECT_THROW(
+      registry.Call<TensorPtr>({device.type(), "CustomVendorLegacyOp"}, view),
+      std::runtime_error);
+}
+
+TEST_F(PrivateUse1BackendTest,
+       OfficialMacaDeviceMaterializationQkvLastColumnBroadcastAndOverlap) {
+  const Dispatcher cpu_ref = Dispatcher::Instance();
+  // Precompute CPU reference results while cpu_ref is active.
+  std::vector<float> qkv_host(8 * 64 * 96);
+  for (size_t i = 0; i < qkv_host.size(); ++i) {
+    qkv_host[i] = static_cast<float>(static_cast<int>(i % 97) - 48) * 0.125f;
+  }
+  auto qkv_cpu = std::make_shared<Tensor>(
+      qkv_host.data(), std::vector<int64_t>{8, 64, 96}, DataType::kFLOAT32);
+  std::vector<TensorPtr> qkv_expected(3);
+  for (int idx = 0; idx < 3; ++idx) {
+    qkv_expected[idx] =
+        qkv_cpu->Slice(2, idx * 32, (idx + 1) * 32)->Contiguous();
+  }
+  auto tr_expected =
+      qkv_cpu->View({4, 32, 16, 24})->Transpose(1, 2)->Contiguous();
+  std::vector<float> b_host(300 * 4);
+  for (size_t i = 0; i < b_host.size(); ++i) b_host[i] = static_cast<float>(i);
+  auto b_cpu = std::make_shared<Tensor>(
+      b_host.data(), std::vector<int64_t>{300, 1, 4}, DataType::kFLOAT32);
+  auto exp_expected = b_cpu->Expand({300, 3, 4})->Contiguous();
+
+  InstallOfficialMacaContractBackend(cpu_ref);
+  const Device device(Device::DeviceType::kPrivateUse1, 0);
+  auto* stream = static_cast<FakeStream*>(
+      core::GetDeviceGuardImpl(device.type())->GetStream(device));
+
+  auto qkv_dev = CloneRawCpuToDevice(qkv_cpu, device);
+  stream->ResetCopyCounters();
+  g_maca_counters.Reset();
+
+  auto parts_dev = qkv_dev->Split({32, 32, 32}, 2);
+  ASSERT_EQ(parts_dev.size(), 3u);
+  for (int idx = 0; idx < 3; ++idx) {
+    ASSERT_FALSE(parts_dev[idx]->IsContiguous());
+    auto packed = parts_dev[idx]->Contiguous();
+    ASSERT_TRUE(packed->IsContiguous());
+    EXPECT_EQ(std::memcmp(packed->DataPtr(), qkv_expected[idx]->DataPtr(),
+                          qkv_expected[idx]->SizeInBytes()),
+              0);
+  }
+  EXPECT_GE(g_maca_counters.slice_fw_calls, 3u);
+  EXPECT_EQ(stream->d2h_copies, 0u);
+  EXPECT_EQ(stream->h2d_copies, 0u);
+
+  // 2. Large 4D Transpose [4, 32, 16, 24] -> [4, 16, 32, 24] (2048 outer
+  // blocks).
+  auto t4_dev = qkv_dev->View({4, 32, 16, 24});
+  g_maca_counters.Reset();
+  auto tr_packed = t4_dev->Transpose(1, 2)->Contiguous();
+  EXPECT_EQ(g_maca_counters.transpose_fw_calls, 1u);
+  EXPECT_EQ(std::memcmp(tr_packed->DataPtr(), tr_expected->DataPtr(),
+                        tr_expected->SizeInBytes()),
+            0);
+
+  // 3. Broadcast Expand [300, 1, 4] -> [300, 3, 4] (900 outer segments > 256)
+  // uses RepeatInterleaveForward, while [1, 300, 4] -> [3, 300, 4] coalesces
+  // into 3 async D2D block copies without launching any kernel.
+  auto b_dev = CloneRawCpuToDevice(b_cpu, device);
+  g_maca_counters.Reset();
+  auto exp_packed = b_dev->Expand({300, 3, 4})->Contiguous();
+  EXPECT_EQ(g_maca_counters.repeat_interleave_calls, 1u);
+  EXPECT_EQ(std::memcmp(exp_packed->DataPtr(), exp_expected->DataPtr(),
+                        exp_expected->SizeInBytes()),
+            0);
+  auto b_lead = b_dev->View({1, 300, 4})->Expand({3, 300, 4})->Contiguous();
+  EXPECT_EQ(g_maca_counters.repeat_interleave_calls, 1u);
+  EXPECT_EQ(b_lead->NumElements(), 3600u);
+
+  // 4. BOOL strided transpose copies via byte-level D2D without calling
+  // numeric-only SliceForward/TransposeForward.
+  auto bool_dev = std::make_shared<Tensor>(std::vector<int64_t>{3, 4},
+                                           DataType::kBOOL, device);
+  auto* bool_ptr = static_cast<bool*>(bool_dev->DataPtr());
+  for (int i = 0; i < 12; ++i) bool_ptr[i] = (i % 3 == 0);
+  auto bool_tr = bool_dev->Transpose(0, 1)->Contiguous();
+  for (int r = 0; r < 4; ++r) {
+    for (int c = 0; c < 3; ++c) {
+      EXPECT_EQ(static_cast<const bool*>(bool_tr->DataPtr())[r * 3 + c],
+                ((c * 4 + r) % 3 == 0));
+    }
+  }
+
+  // 5. Overlapping storage CopyFrom stages safely on device with 0 host copies.
+  auto sq_dev = std::make_shared<Tensor>(std::vector<int64_t>{4, 4},
+                                         DataType::kFLOAT32, device);
+  for (int i = 0; i < 16; ++i) {
+    static_cast<float*>(sq_dev->DataPtr())[i] = static_cast<float>(i + 1);
+  }
+  sq_dev->CopyFrom(*sq_dev->Transpose(0, 1));
+  for (int r = 0; r < 4; ++r) {
+    for (int c = 0; c < 4; ++c) {
+      EXPECT_EQ(static_cast<const float*>(sq_dev->DataPtr())[r * 4 + c],
+                static_cast<float>(c * 4 + r + 1));
+    }
+  }
+  EXPECT_EQ(stream->d2h_copies, 0u);
+  EXPECT_EQ(stream->h2d_copies, 0u);
+}
+
+TEST_F(PrivateUse1BackendTest,
+       OfficialMacaViewAndSplitBackwardCoverExpandSliceAndPartialShards) {
+  const Dispatcher cpu_ref = Dispatcher::Instance();
+  InstallOfficialMacaContractBackend(cpu_ref);
+  const Device device(Device::DeviceType::kPrivateUse1, 0);
+  auto* stream = static_cast<FakeStream*>(
+      core::GetDeviceGuardImpl(device.type())->GetStream(device));
+  stream->ResetCopyCounters();
+
+  // 1. BF16 leading-axis Expand backward accumulates in FP32 (high-repeat test:
+  // 512 repeats of 2^-8 added to 1.0 would vanish in BF16 accumulation, but
+  // equals 3.0 under FP32 accumulation!).
+  {
+    auto x = std::make_shared<Tensor>(std::vector<int64_t>{2, 1},
+                                      DataType::kBFLOAT16, device, true);
+    x->Fill(1.0f);
+    auto y = x->Expand({513, 2, 4});
+    auto grad =
+        std::make_shared<Tensor>(y->Dims(), DataType::kBFLOAT16, device);
+    auto* gp = static_cast<Eigen::bfloat16*>(grad->DataPtr());
+    for (size_t i = 0; i < grad->NumElements(); ++i) {
+      const size_t outer = i / 8;
+      gp[i] = Eigen::bfloat16(outer == 0 ? 1.0f : (1.0f / 256.0f));
+    }
+    y->Backward(grad);
+    ASSERT_NE(x->grad(), nullptr);
+    ASSERT_EQ(x->grad()->Dtype(), DataType::kBFLOAT16);
+    // Each of the 2 rows sums 4 columns * (1.0 + 512 * (1/256)) = 4 * 3.0
+    // = 12.0!
+    const auto* gx_bf16 =
+        static_cast<const Eigen::bfloat16*>(x->grad()->DataPtr());
+    EXPECT_FLOAT_EQ(static_cast<float>(gx_bf16[0]), 12.0f);
+    EXPECT_FLOAT_EQ(static_cast<float>(gx_bf16[1]), 12.0f);
+  }
+
+  // 2. Zero-sized expanded output [1, 4] -> [0, 4] produces zero gradient [1,
+  // 4].
+  {
+    auto x = std::make_shared<Tensor>(std::vector<int64_t>{1, 4},
+                                      DataType::kFLOAT32, device, true);
+    x->Fill(3.0f);
+    auto y = x->Expand({0, 4});
+    auto grad = std::make_shared<Tensor>(y->Dims(), DataType::kFLOAT32, device);
+    y->Backward(grad);
+    ASSERT_NE(x->grad(), nullptr);
+    ExpectTensorNear(CloneRawDeviceToCpu(x->grad()), {0.f, 0.f, 0.f, 0.f}, 0.f);
+  }
+
+  // 3. Multi-axis stepped Slice (> 64 outer segments) uses SliceBackward
+  // kernel.
+  {
+    auto x = std::make_shared<Tensor>(std::vector<int64_t>{80, 6},
+                                      DataType::kFLOAT32, device, true);
+    x->Fill(0.0f);
+    auto sliced =
+        x->Slice({0, 1}, {80, 6}, {1, 2});  // [80, 3], 80 segments > 64
+    auto grad =
+        std::make_shared<Tensor>(sliced->Dims(), DataType::kFLOAT32, device);
+    grad->Fill(2.5f);
+    g_maca_counters.Reset();
+    sliced->Backward(grad);
+    EXPECT_EQ(g_maca_counters.slice_bw_calls, 1u);
+    ASSERT_NE(x->grad(), nullptr);
+    const auto* gx = static_cast<const float*>(x->grad()->DataPtr());
+    for (int r = 0; r < 80; ++r) {
+      EXPECT_EQ(gx[r * 6 + 0], 0.0f);
+      EXPECT_EQ(gx[r * 6 + 1], 2.5f);
+      EXPECT_EQ(gx[r * 6 + 2], 0.0f);
+      EXPECT_EQ(gx[r * 6 + 3], 2.5f);
+      EXPECT_EQ(gx[r * 6 + 4], 0.0f);
+      EXPECT_EQ(gx[r * 6 + 5], 2.5f);
+    }
+  }
+
+  // 4. 4-way Split (> 3 shards) with one unused shard and strided upstream grad
+  // uses dense ConcatForward with zero-filled missing shard.
+  {
+    auto x = std::make_shared<Tensor>(std::vector<int64_t>{3, 8},
+                                      DataType::kFLOAT32, device, true);
+    x->Fill(1.0f);
+    auto shards = x->Split({2, 2, 2, 2}, 1);
+    ASSERT_EQ(shards.size(), 4u);
+    // Use shards 0, 2, 3 (leave shard 1 unused -> null gradient) and pass
+    // non-contiguous transposed gradients!
+    auto out = shards[0]->Transpose(0, 1) + shards[2]->Transpose(0, 1) * 2.0f +
+               shards[3]->Transpose(0, 1) * 3.0f;
+    auto seed =
+        std::make_shared<Tensor>(out->Dims(), DataType::kFLOAT32, device);
+    seed->Fill(1.0f);
+    g_maca_counters.Reset();
+    out->Backward(seed);
+    EXPECT_GE(g_maca_counters.concat_fw_calls, 1u);
+    ASSERT_NE(x->grad(), nullptr);
+    for (int r = 0; r < 3; ++r) {
+      const float expected_row[] = {1, 1, 0, 0, 2, 2, 3, 3};
+      for (int c = 0; c < 8; ++c) {
+        EXPECT_EQ(static_cast<const float*>(x->grad()->DataPtr())[r * 8 + c],
+                  expected_row[c]);
+      }
+    }
+  }
+
+  EXPECT_EQ(stream->d2h_copies, 0u);
+  EXPECT_EQ(stream->h2d_copies, 0u);
+}
+
+TEST_F(PrivateUse1BackendTest,
+       OfficialMacaStridedLinearBf16SingleRoundingAndFp16Guard) {
+  const Dispatcher cpu_ref = Dispatcher::Instance();
+  InstallOfficialMacaContractBackend(cpu_ref);
+  const Device device(Device::DeviceType::kPrivateUse1, 0);
+  auto* stream = static_cast<FakeStream*>(
+      core::GetDeviceGuardImpl(device.type())->GetStream(device));
+  stream->ResetCopyCounters();
+  g_maca_counters.Reset();
+
+  // 1. BF16 single-rounding bias counterexample:
+  // (1 + 2^-7)^2 - (1 + 2^-6) = 2^-14 != 0 in single-rounded FP32->BF16 GEMM,
+  // whereas rounding (1 + 2^-7)^2 to BF16 first yields 1 + 2^-6 and 0 after
+  // add!
+  {
+    const float x_val = 1.0f + (1.0f / 128.0f);
+    const float b_val = -(1.0f + (1.0f / 64.0f));
+    auto x_base = std::make_shared<Tensor>(std::vector<int64_t>{3, 2, 2},
+                                           DataType::kBFLOAT16, device);
+    x_base->Fill(0.0f);
+    // Put x_val in column 0, 0.0f in column 1 so dot product equals x_val^2!
+    for (int i = 0; i < 6; ++i) {
+      static_cast<Eigen::bfloat16*>(x_base->DataPtr())[i * 2] =
+          Eigen::bfloat16(x_val);
+    }
+    auto x_strided =
+        x_base->Transpose(0, 1)->RequiresGrad();  // [2, 3, 2] strided
+    ASSERT_FALSE(x_strided->IsContiguous());
+    auto w = std::make_shared<Tensor>(std::vector<int64_t>{1, 2},
+                                      DataType::kBFLOAT16, device, true);
+    static_cast<Eigen::bfloat16*>(w->DataPtr())[0] = Eigen::bfloat16(x_val);
+    static_cast<Eigen::bfloat16*>(w->DataPtr())[1] = Eigen::bfloat16(0.0f);
+    auto bias = std::make_shared<Tensor>(std::vector<int64_t>{1},
+                                         DataType::kBFLOAT16, device, true);
+    bias->Fill(b_val);
+
+    auto y = autograd::linear::Forward(x_strided, w, true, bias);
+    EXPECT_EQ(g_maca_counters.dense_linear_calls, 0u);
+    EXPECT_GT(g_maca_counters.gemm_calls, 0u);
+    ASSERT_EQ(y->Dtype(), DataType::kBFLOAT16);
+    const float expected = 1.0f / 16384.0f;
+    const auto* yp = static_cast<const Eigen::bfloat16*>(y->DataPtr());
+    for (size_t i = 0; i < y->NumElements(); ++i) {
+      EXPECT_FLOAT_EQ(static_cast<float>(yp[i]), expected);
+    }
+
+    // Backward produces FP32 grad_input, grad_weight, grad_bias on BF16 GEMM.
+    auto dy_base = std::make_shared<Tensor>(std::vector<int64_t>{3, 2, 2},
+                                            DataType::kBFLOAT16, device);
+    dy_base->Fill(2.0f);
+    auto dy_strided =
+        dy_base->Transpose(0, 1)->Slice(2, 0, 1);  // [2, 3, 1] strided
+    ASSERT_FALSE(dy_strided->IsContiguous());
+    auto dx = autograd::linear::BackwardInput(w, dy_strided, true, 2, 1,
+                                              x_strided->Dims());
+    auto dw =
+        autograd::linear::BackwardWeight(x_strided, dy_strided, true, 2, 1);
+    auto db = autograd::linear::BackwardBias(dy_strided, 1);
+    EXPECT_EQ(dx->Dtype(), DataType::kFLOAT32);
+    EXPECT_EQ(dw->Dtype(), DataType::kFLOAT32);
+    EXPECT_EQ(db->Dtype(), DataType::kFLOAT32);
+    EXPECT_EQ(g_maca_counters.dense_linear_calls, 0u);
+    ExpectTensorNear(CloneRawDeviceToCpu(db), 12.0f, 0.f);
+  }
+
+  // 2. FP16 must NOT enter BF16/FP32-only MACA Gemm!
+  {
+    auto x16 = std::make_shared<Tensor>(std::vector<int64_t>{2, 2},
+                                        DataType::kFLOAT16, device);
+    x16->Fill(1.0f);
+    auto w16 = std::make_shared<Tensor>(std::vector<int64_t>{2, 2},
+                                        DataType::kFLOAT16, device);
+    w16->Fill(1.0f);
+    const size_t gemm_before = g_maca_counters.gemm_calls;
+    auto y16 = autograd::linear::Forward(x16, w16, true, nullptr);
+    EXPECT_EQ(g_maca_counters.gemm_calls, gemm_before);
+    EXPECT_EQ(g_maca_counters.dense_linear_calls, 1u);
+    EXPECT_EQ(y16->Dtype(), DataType::kFLOAT16);
+  }
+
+  EXPECT_EQ(stream->d2h_copies, 0u);
+  EXPECT_EQ(stream->h2d_copies, 0u);
+}
+
+TEST_F(PrivateUse1BackendTest,
+       OfficialMacaZeroCopyGqa4d5dHighLaunchesAndFeedbackParity) {
+  const Dispatcher cpu_ref = Dispatcher::Instance();
+  InstallOfficialMacaContractBackend(cpu_ref);
+  const Device device(Device::DeviceType::kPrivateUse1, 0);
+  auto* stream = static_cast<FakeStream*>(
+      core::GetDeviceGuardImpl(device.type())->GetStream(device));
+
+  // 1. 5D GQA with 32 launches (B=4, KV=8, n_rep=2, T=4, D=4 -> 32 > 16 CUDA
+  // pointer-kernel threshold) runs 100% zero-copy via host-loop Gemm!
+  {
+    const int64_t B = 4, H = 16, KV = 8, T = 4, D = 4, W = (H + 2 * KV) * D;
+    std::vector<float> host(B * T * W);
+    for (size_t i = 0; i < host.size(); ++i) {
+      host[i] = static_cast<float>(static_cast<int>(i % 29) - 14) * 0.05f;
+    }
+    auto qkv_cpu =
+        std::make_shared<Tensor>(host.data(), std::vector<int64_t>{B, T, W},
+                                 DataType::kFLOAT32, Device());
+    qkv_cpu->RequiresGrad();
+    auto qkv_dev = CloneRawCpuToDevice(qkv_cpu->Detach(), device);
+    qkv_dev->RequiresGrad();
+
+    const auto run_gqa = [](const TensorPtr& qkv, int64_t B, int64_t H,
+                            int64_t KV, int64_t T, int64_t D) {
+      const int64_t rep = H / KV;
+      auto parts = qkv->Split({H * D, KV * D, KV * D}, 2);
+      auto q = parts[0]->View({B, T, H, D})->Transpose(1, 2);
+      auto k = parts[1]->View({B, T, KV, D})->Transpose(1, 2);
+      auto v = parts[2]->View({B, T, KV, D})->Transpose(1, 2);
+      EXPECT_TRUE(nn::UseFiveDimensionalGQA(*q));
+      auto q5 = q->View({B, KV, rep, T, D});
+      auto kt5 = k->Transpose(-2, -1)->Unsqueeze(2)->Expand({B, KV, rep, D, T});
+      auto v5 = v->Unsqueeze(2)->Expand({B, KV, rep, T, D});
+      auto scores = q5->Matmul(kt5) * 0.5f;
+      return scores->Matmul(v5)->View({B, H, T, D})->Transpose(1, 2);
+    };
+
+    stream->ResetCopyCounters();
+    g_maca_counters.Reset();
+    auto out_dev = run_gqa(qkv_dev, B, H, KV, T, D);
+    // ZERO SliceForward and ZERO TransposeForward during forward 5D GQA!
+    EXPECT_EQ(g_maca_counters.slice_fw_calls, 0u);
+    EXPECT_EQ(g_maca_counters.transpose_fw_calls, 0u);
+    EXPECT_EQ(g_maca_counters.dense_matmul_calls, 0u);
+
+    auto seed_dev =
+        std::make_shared<Tensor>(out_dev->Dims(), DataType::kFLOAT32, device);
+    seed_dev->Fill(0.25f);
+    out_dev->Backward(seed_dev);
+    EXPECT_EQ(stream->d2h_copies, 0u);
+    EXPECT_EQ(stream->h2d_copies, 0u);
+    auto grad_dev_cpu = CloneRawDeviceToCpu(qkv_dev->grad());
+    auto out_dev_cpu = CloneRawDeviceToCpu(out_dev->Contiguous());
+
+    // Compare against CPU reference.
+    Dispatcher::Instance() = cpu_ref;
+    auto out_cpu = run_gqa(qkv_cpu, B, H, KV, T, D);
+    auto seed_cpu =
+        std::make_shared<Tensor>(out_cpu->Dims(), DataType::kFLOAT32, Device());
+    seed_cpu->Fill(0.25f);
+    out_cpu->Backward(seed_cpu);
+
+    auto out_cpu_dense = out_cpu->Contiguous();
+    const auto* p_out_dev = static_cast<const float*>(out_dev_cpu->DataPtr());
+    const auto* p_out_cpu = static_cast<const float*>(out_cpu_dense->DataPtr());
+    for (size_t i = 0; i < out_dev_cpu->NumElements(); ++i) {
+      EXPECT_NEAR(p_out_dev[i], p_out_cpu[i], 1e-4f);
+    }
+    const auto* p_grad_dev = static_cast<const float*>(grad_dev_cpu->DataPtr());
+    const auto* p_grad_cpu =
+        static_cast<const float*>(qkv_cpu->grad()->DataPtr());
+    for (size_t i = 0; i < grad_dev_cpu->NumElements(); ++i) {
+      EXPECT_NEAR(p_grad_dev[i], p_grad_cpu[i], 1e-4f);
+    }
+
+    InstallOfficialMacaContractBackend(cpu_ref);
+  }
+
+  // 2. Dual non-affine operand StrideFeedback upgrade: when BOTH operands have
+  // stride > 1 along both matrix axes, both direct events upgrade to
+  // non_affine_matrix in a single sequence!
+  {
+    auto raw_a = std::make_shared<Tensor>(std::vector<int64_t>{4, 6},
+                                          DataType::kFLOAT32, device);
+    raw_a->Fill(1.0f);
+    auto raw_b = std::make_shared<Tensor>(std::vector<int64_t>{6, 4},
+                                          DataType::kFLOAT32, device);
+    raw_b->Fill(2.0f);
+    auto non_affine_a =
+        raw_a->Slice({0, 0}, {4, 6}, {2, 2});  // [2, 3], strides [12, 2]
+    auto non_affine_b =
+        raw_b->Slice({0, 0}, {6, 4}, {2, 2});  // [3, 2], strides [8, 2]
+    StrideFeedback::Reset();
+    StrideFeedback::SetMode(StrideFeedback::Mode::kFull);
+    auto prod = non_affine_a->Matmul(non_affine_b);
+    ExpectTensorNear(CloneRawDeviceToCpu(prod), {6.f, 6.f, 6.f, 6.f}, 0.f);
+    const auto events = StrideFeedback::Events();
+    int upgraded_args = 0;
+    int lingering_direct = 0;
+    for (const auto& ev : events) {
+      if (ev.op == "MatmulForward") {
+        if (ev.reason == "non_affine_matrix") ++upgraded_args;
+        if (ev.reason == "direct") ++lingering_direct;
+      }
+    }
+    EXPECT_EQ(upgraded_args, 2);
+    EXPECT_EQ(lingering_direct, 0);
+    StrideFeedback::Enable(false);
+  }
+}
+
+TEST_F(PrivateUse1BackendTest,
+       OfficialMacaCopyChecksBackendResultsAndStaleViews) {
+  const Dispatcher cpu_ref = Dispatcher::Instance();
+  InstallOfficialMacaContractBackend(cpu_ref);
+  const Device device(Device::DeviceType::kPrivateUse1, 0);
+  auto x = std::make_shared<Tensor>(std::vector<int64_t>{300, 4},
+                                    DataType::kFLOAT32, device);
+  x->Fill(3.f);
+  auto slice = x->Narrow(1, 0, 2);
+  auto expanded = x->Narrow(1, 1, 1)->Expand({300, 3});
+  auto odd = std::make_shared<Tensor>(std::vector<int64_t>{300, 5},
+                                      DataType::kFLOAT32, device);
+  auto permuted = odd->Slice(1, 0, 5, 2)->Transpose(0, 1);
+  auto& registry = Dispatcher::Instance();
+  registry = Dispatcher{};
+  const auto dev = device.type();
+  registry.Register(
+      {dev, "SliceForward"},
+      +[](const TensorPtr& t, const std::vector<int64_t>&,
+          const std::vector<int64_t>&, const std::vector<int64_t>&) {
+        const auto n = t->Dims().back() == 5 ? 900 : 1;
+        return std::make_shared<Tensor>(std::vector<int64_t>{n}, t->Dtype(),
+                                        t->GetDevice());
+      });
+  registry.Register({dev, "Fill"}, FakeFill);
+  registry.Register({dev, "RepeatInterleaveForward"},
+                    MacaStub<TensorPtr, const TensorPtr&, int64_t, int64_t>);
+  registry.Register(
+      {dev, "TransposeForward"},
+      +[](const TensorPtr&, int64_t, int64_t) -> TensorPtr {
+        ADD_FAILURE() << "Invalid slice reached transpose";
+        return nullptr;
+      });
+  registry.Register({dev, "Gemm"}, &MockMacaGemm);
+  // Old strided views must still copy when new strided aliases are disabled.
+  ASSERT_FALSE(registry.SupportsLayoutViews(dev));
+  ExpectTensorNear(CloneRawDeviceToCpu(expanded->Contiguous()), 3.f, 0.f);
+
+  using Dims = const std::vector<int64_t>&;
+  registry.Register({dev, "SliceBackward"},
+                    MacaStub<TensorPtr, const TensorPtr&, const TensorPtr&,
+                             Dims, Dims, Dims>);
+  registry.Register(
+      {dev, "ConcatForward"},
+      MacaStub<TensorPtr, const std::vector<TensorPtr>&, int64_t>);
+  registry.Register({dev, "SumForward"},
+                    MacaStub<TensorPtr, const TensorPtr&, int64_t, bool>);
+  ASSERT_TRUE(registry.SupportsLayoutViews(dev));
+  // A short result must never become the source of a destination-sized copy.
+  EXPECT_THROW(slice->Contiguous(), std::runtime_error);
+  EXPECT_THROW(expanded->Contiguous(), std::runtime_error);
+  EXPECT_THROW(permuted->Contiguous(), std::runtime_error);
+  auto w = std::make_shared<Tensor>(std::vector<int64_t>{2, 4},
+                                    DataType::kFLOAT32, device);
+  auto bias = std::make_shared<Tensor>(std::vector<int64_t>{2},
+                                       DataType::kFLOAT32, device);
+  EXPECT_THROW(autograd::linear::Forward(x, w, true, bias), std::runtime_error);
+  InstallOfficialMacaContractBackend(cpu_ref);
+  ExpectTensorNear(CloneRawDeviceToCpu(slice->Contiguous()), 3.f, 0.f);
+  EXPECT_EQ(g_maca_counters.slice_fw_calls, 1u);
+}
+
+TEST_F(PrivateUse1BackendTest, OfficialMacaSteppedBaseAndMultiAxisBroadcast) {
+  const Dispatcher cpu_ref = Dispatcher::Instance();
+  InstallOfficialMacaContractBackend(cpu_ref);
+  const Device device(Device::DeviceType::kPrivateUse1, 0);
+  auto* stream = static_cast<FakeStream*>(
+      core::GetDeviceGuardImpl(device.type())->GetStream(device));
+  auto x = std::make_shared<Tensor>(std::vector<int64_t>{1, 300, 2},
+                                    DataType::kFLOAT32, device);
+  for (int i = 0; i < 600; ++i) static_cast<float*>(x->DataPtr())[i] = i;
+  stream->ResetCopyCounters();
+  auto base = x->Narrow(2, 1, 1);
+  auto expanded = base->Expand({2, 300, 4})->Contiguous();
+  ASSERT_EQ(expanded->Dims(), (std::vector<int64_t>{2, 300, 4}));
+  EXPECT_EQ(g_maca_counters.repeat_interleave_calls, 2u);
+  EXPECT_EQ(g_maca_counters.slice_fw_calls, 1u);
+  for (size_t i = 0; i < expanded->NumElements(); ++i) {
+    ASSERT_EQ(static_cast<float*>(expanded->DataPtr())[i],
+              2 * (i / 4 % 300) + 1);
+  }
+  auto merged = x->View({20, 30})->Slice(1, 0, 30, 2)->Contiguous();
+  for (int i = 0; i < 300; ++i) {
+    ASSERT_EQ(static_cast<float*>(merged->DataPtr())[i], 2 * i);
+  }
+  EXPECT_EQ(stream->h2d_copies, 0u);
+  EXPECT_EQ(stream->d2h_copies, 0u);
+}
+
+TEST_F(PrivateUse1BackendTest, OfficialMacaQkvGradAndForkedPermutedTail) {
+  const Dispatcher cpu_ref = Dispatcher::Instance();
+  InstallOfficialMacaContractBackend(cpu_ref);
+  const Device device(Device::DeviceType::kPrivateUse1, 0);
+  for (bool forked : {false, true}) {
+    SCOPED_TRACE(forked);
+    auto qkv = std::make_shared<Tensor>(std::vector<int64_t>{3, 100, 12},
+                                        DataType::kFLOAT32, device, true);
+    if (forked) TensorAccess::ForkVersionDomain(*qkv);
+    for (int i = 0; i < 3600; ++i) static_cast<float*>(qkv->DataPtr())[i] = i;
+    auto parts = qkv->Split({6, 3, 3}, 2);
+    ASSERT_EQ(parts.size(), 3u);
+    int first = 0;
+    for (const auto& part : parts) {
+      EXPECT_EQ(TensorAccess::VersionCounter(*part),
+                TensorAccess::VersionCounter(*qkv));
+      auto dense = part->Contiguous();
+      ASSERT_TRUE(dense->requires_grad());
+      ASSERT_EQ(dense->SizeInBytes(), part->SizeInBytes());
+      const int width = part->Dims().back();
+      // Singleton and merged axes, with the longest stride out of order.
+      auto permuted = part->Permute({2, 0, 1})->Unsqueeze(1)->Contiguous();
+      ASSERT_EQ(permuted->Dims(), (std::vector<int64_t>{width, 1, 3, 100}));
+      ASSERT_EQ(permuted->SizeInBytes(), dense->SizeInBytes());
+      for (int row = 0; row < 300; ++row) {
+        for (int c = 0; c < width; ++c) {
+          const float expected = row * 12 + first + c;
+          ASSERT_EQ(static_cast<float*>(dense->DataPtr())[row * width + c],
+                    expected);
+          ASSERT_EQ(static_cast<float*>(permuted->DataPtr())[c * 300 + row],
+                    expected);
+        }
+      }
+      first += width;
+    }
+    auto seed =
+        std::make_shared<Tensor>(parts[1]->Dims(), DataType::kFLOAT32, device);
+    seed->Fill(1.f);
+    parts[1]->Contiguous()->Backward(seed);
+    ASSERT_NE(qkv->grad(), nullptr);
+    for (int i = 0; i < 3600; ++i) {
+      ASSERT_EQ(static_cast<float*>(qkv->grad()->DataPtr())[i],
+                i % 12 >= 6 && i % 12 < 9 ? 1.f : 0.f);
+    }
+  }
+}
+
+TEST_F(PrivateUse1BackendTest,
+       OfficialMacaScalarExpandAndChainedSliceBackward) {
+  const Dispatcher cpu_ref = Dispatcher::Instance();
+  InstallOfficialMacaContractBackend(cpu_ref);
+  const Device device(Device::DeviceType::kPrivateUse1, 0);
+  StrideFeedback::SetMode(StrideFeedback::Mode::kFull);
+  auto scalar = std::make_shared<Tensor>(std::vector<int64_t>{},
+                                         DataType::kFLOAT32, device, true);
+  scalar->Fill(2.f);
+  auto seed = std::make_shared<Tensor>(std::vector<int64_t>{5, 4},
+                                       DataType::kFLOAT32, device);
+  seed->Fill(3.f);
+  scalar->Expand({4, 5})->Backward(seed->Transpose(0, 1));
+  ASSERT_NE(scalar->grad(), nullptr);
+  EXPECT_TRUE(scalar->grad()->Dims().empty());
+  EXPECT_FLOAT_EQ(*static_cast<float*>(scalar->grad()->DataPtr()), 60.f);
+  EXPECT_EQ(g_maca_counters.sum_fw_calls, 2u);
+
+  auto x = std::make_shared<Tensor>(std::vector<int64_t>{8, 1, 100},
+                                    DataType::kFLOAT32, device, true);
+  auto y = x->Permute({2, 1, 0})->Narrow(0, 3, 90)->Slice(2, 1, 8, 2);
+  auto dy = std::make_shared<Tensor>(std::vector<int64_t>{4, 1, 90},
+                                     DataType::kFLOAT32, device);
+  for (int i = 0; i < 360; ++i) static_cast<float*>(dy->DataPtr())[i] = i + 1;
+  y->Backward(dy->Permute({2, 1, 0}));
+  EXPECT_EQ(g_maca_counters.slice_bw_calls, 1u);
+  ASSERT_NE(x->grad(), nullptr);
+  auto dx = x->grad()->Contiguous();
+  for (int c = 0; c < 8; ++c) {
+    for (int r = 0; r < 100; ++r) {
+      const float expected =
+          c % 2 && r >= 3 && r < 93 ? (c / 2) * 90 + r - 2 : 0;
+      ASSERT_EQ(static_cast<float*>(dx->DataPtr())[100 * c + r], expected);
+    }
+  }
+}
+
+TEST_F(PrivateUse1BackendTest, OfficialMacaMixedSplitAndLargeStridedReduction) {
+  const Dispatcher cpu_ref = Dispatcher::Instance();
+  InstallOfficialMacaContractBackend(cpu_ref);
+  const Device device(Device::DeviceType::kPrivateUse1, 0);
+  auto x = std::make_shared<Tensor>(std::vector<int64_t>{20, 40},
+                                    DataType::kFLOAT32, device, true);
+  auto parts = x->Split({20, 20}, 1);
+  auto a = std::make_shared<Tensor>(std::vector<int64_t>{20, 20},
+                                    DataType::kBFLOAT16, device);
+  auto b = std::make_shared<Tensor>(a->Dims(), DataType::kFLOAT32, device);
+  a->Fill(1.f);
+  b->Fill(3.f);
+  auto* stream = static_cast<FakeStream*>(
+      core::GetDeviceGuardImpl(device.type())->GetStream(device));
+  stream->ResetCopyCounters();
+  auto grad = parts[0]->grad_fn()->Backward({a->Transpose(0, 1), b}).at(0);
+  ASSERT_EQ(grad->Dtype(), DataType::kFLOAT32);
+  ASSERT_EQ(grad->Dims(), x->Dims());
+  for (size_t i = 0; i < grad->NumElements(); ++i) {
+    ASSERT_EQ(static_cast<float*>(grad->DataPtr())[i], i % 40 < 20 ? 1.f : 3.f);
+  }
+  auto row = std::make_shared<Tensor>(std::vector<int64_t>{1, 20},
+                                      DataType::kFLOAT32, device, true);
+  row->Expand(b->Dims())->Backward(b->Transpose(0, 1));
+  ExpectTensorNear(CloneRawDeviceToCpu(row->grad()), 60.f, 0.f);
+  auto db = autograd::linear::BackwardBias(b->Transpose(0, 1), 20);
+  ExpectTensorNear(CloneRawDeviceToCpu(db), 60.f, 0.f);
+  EXPECT_EQ(g_maca_counters.transpose_fw_calls, 3u);
+  EXPECT_LT(stream->d2d_copies, 10u);
+  EXPECT_EQ(stream->h2d_copies, 0u);
+  EXPECT_EQ(stream->d2h_copies, 0u);
+}
+
+TEST_F(PrivateUse1BackendTest, OfficialMacaLargeRotaryReusesDenseCoefficients) {
+  const Dispatcher cpu_ref = Dispatcher::Instance();
+  InstallOfficialMacaContractBackend(cpu_ref);
+  const Device device(Device::DeviceType::kPrivateUse1, 0);
+  // More than 256 values per coefficient and per activation lane force
+  // physical SliceForward calls when a legacy multiply needs dense inputs.
+  auto table = std::make_shared<Tensor>(std::vector<int64_t>{64, 8, 2},
+                                        DataType::kFLOAT32, device);
+  for (size_t i = 0; i < table->NumElements(); ++i)
+    static_cast<float*>(table->DataPtr())[i] = i % 2;
+  auto qkv = std::make_shared<Tensor>(std::vector<int64_t>{1, 64, 4, 16},
+                                      DataType::kFLOAT32, device, true);
+  for (size_t i = 0; i < qkv->NumElements(); ++i)
+    static_cast<float*>(qkv->DataPtr())[i] = i + 1;
+  auto parts = qkv->Split({2, 1, 1}, 2);
+  StrideFeedback::SetMode(StrideFeedback::Mode::kFull);
+  const auto [q, k] = ApplyRotaryEmbedding(parts[0], parts[1], table, true);
+  EXPECT_GT(g_maca_counters.slice_fw_calls, 0u);
+  int coefficient_reads = 0;
+  for (const auto& event : StrideFeedback::Events()) {
+    if (event.backend == device && event.op == "MulForward" &&
+        event.arg_index == 1) {
+      ++coefficient_reads;
+      EXPECT_EQ(event.materialized_bytes, 0u);
+    }
+  }
+  EXPECT_EQ(coefficient_reads, 8);
+  for (const auto& t : {q, k}) {
+    const int width = t.get() == q.get() ? 32 : 16;
+    for (size_t i = 0; i < t->NumElements(); i += 2) {
+      const int first =
+          64 * (i / width) + i % width + (t.get() == q.get() ? 1 : 33);
+      ASSERT_EQ(static_cast<float*>(t->DataPtr())[i], -first - 1);
+      ASSERT_EQ(static_cast<float*>(t->DataPtr())[i + 1], first);
+    }
+  }
+  auto dy = std::make_shared<Tensor>(q->Dims(), DataType::kFLOAT32, device);
+  dy->Fill(1.f);
+  q->Backward(dy);
+  ASSERT_NE(qkv->grad(), nullptr);
+  for (size_t i = 0; i < qkv->NumElements(); ++i) {
+    const float expected = i % 64 >= 32 ? 0.f : (i % 2 ? -1.f : 1.f);
+    ASSERT_EQ(static_cast<float*>(qkv->grad()->DataPtr())[i], expected);
+  }
+}
+
+TEST_F(PrivateUse1BackendTest, OfficialMacaGroupedLaunchLimitPacksOnce) {
+  const Dispatcher cpu_ref = Dispatcher::Instance();
+  InstallOfficialMacaContractBackend(cpu_ref);
+  const Device device(Device::DeviceType::kPrivateUse1, 0);
+  for (int groups : {256, 257}) {
+    SCOPED_TRACE(groups);
+    auto a = std::make_shared<Tensor>(std::vector<int64_t>{groups, 2, 1, 1},
+                                      DataType::kFLOAT32, device);
+    a->Fill(2.f);
+    auto b = std::make_shared<Tensor>(std::vector<int64_t>{groups, 1, 1, 1},
+                                      DataType::kFLOAT32, device);
+    for (int i = 0; i < groups; ++i)
+      static_cast<float*>(b->DataPtr())[i] = i + 1;
+    g_maca_counters.Reset();
+    StrideFeedback::Reset();
+    StrideFeedback::SetMode(StrideFeedback::Mode::kFull);
+    auto out = a->Matmul(b->Expand(a->Dims()));
+    EXPECT_EQ(g_maca_counters.gemm_calls, groups == 256 ? 256u : 1u);
+    size_t bytes = 0;
+    for (const auto& event : StrideFeedback::Events())
+      bytes += event.materialized_bytes;
+    EXPECT_EQ(bytes, groups == 256 ? 0u : a->SizeInBytes());
+    for (int i = 0; i < groups * 2; ++i)
+      ASSERT_EQ(static_cast<float*>(out->DataPtr())[i], 2 * (1 + i / 2));
+  }
+}
+
+TEST_F(PrivateUse1BackendTest, OfficialMacaRectangularGroupedBackward) {
+  const Dispatcher cpu_ref = Dispatcher::Instance();
+  InstallOfficialMacaContractBackend(cpu_ref);
+  const Device device(Device::DeviceType::kPrivateUse1, 0);
+  // [2,3,2,4] @ [2,3,4,1]. The packed operand advances by eight
+  // elements per batch, while the other occupies only four.
+  auto raw = std::make_shared<Tensor>(std::vector<int64_t>{2, 3, 2, 8},
+                                      DataType::kFLOAT32, device, true);
+  auto base = std::make_shared<Tensor>(std::vector<int64_t>{2, 1, 4, 1},
+                                       DataType::kFLOAT32, device, true);
+  for (size_t i = 0; i < raw->NumElements(); ++i)
+    static_cast<float*>(raw->DataPtr())[i] = i / 16 + 1;
+  for (size_t i = 0; i < base->NumElements(); ++i)
+    static_cast<float*>(base->DataPtr())[i] = i / 4 + 1;
+  auto a = raw->Slice(-1, 0, 8, 2);
+  auto b = base->Expand({2, 3, 4, 1});
+  auto y = a->Matmul(b);
+  ASSERT_EQ(y->Dims(), (std::vector<int64_t>{2, 3, 2, 1}));
+  for (int i = 0; i < 12; ++i)
+    ASSERT_EQ(static_cast<float*>(y->DataPtr())[i],
+              4 * (1 + i / 2) * (1 + i / 6));
+  auto dy = std::make_shared<Tensor>(y->Dims(), DataType::kFLOAT32, device);
+  dy->Fill(1.f);
+  y->Backward(dy);
+  ASSERT_NE(base->grad(), nullptr);
+  ExpectTensorNear(CloneRawDeviceToCpu(base->grad()),
+                   {12, 12, 12, 12, 30, 30, 30, 30}, 0.f);
+}
+
+TEST_F(PrivateUse1BackendTest, OfficialMacaBatchPlansAndPackAccounting) {
+  const Dispatcher cpu_ref = Dispatcher::Instance();
+  InstallOfficialMacaContractBackend(cpu_ref);
+  const Device device(Device::DeviceType::kPrivateUse1, 0);
+  for (int rank : {3, 4, 5, 6}) {
+    SCOPED_TRACE(rank);
+    std::vector<int64_t> dims(rank, 2);
+    auto raw_dims = dims;
+    raw_dims.back() = 4;
+    auto a =
+        std::make_shared<Tensor>(raw_dims, DataType::kFLOAT32, device, true);
+    a->Fill(1.f);
+    auto b_dims = dims;
+    b_dims[rank - 3] = 1;
+    auto b = std::make_shared<Tensor>(b_dims, DataType::kFLOAT32, device, true);
+    for (size_t i = 0; i < b->NumElements(); ++i) {
+      static_cast<float*>(b->DataPtr())[i] = i / 4 + 1;
+    }
+    auto strided = a->Slice(-1, 0, 4, 2);
+    auto broadcast = b->Expand(dims);
+    StrideFeedback::Reset();
+    StrideFeedback::SetMode(StrideFeedback::Mode::kFull);
+    auto out = strided->Matmul(broadcast);
+    size_t bytes = 0;
+    for (const auto& event : StrideFeedback::Events())
+      bytes += event.materialized_bytes;
+    EXPECT_EQ(bytes, strided->SizeInBytes() * (rank > 5 ? 2 : 1));
+    auto dy = std::make_shared<Tensor>(raw_dims, DataType::kFLOAT32, device);
+    dy->Fill(1.f);
+    out->Backward(dy->Slice(-1, 0, 4, 2));
+    ASSERT_NE(a->grad(), nullptr);
+    ASSERT_NE(b->grad(), nullptr);
+    for (size_t i = 0; i < out->NumElements(); ++i) {
+      const float expected = 2 * (i / 8 + 1);
+      ASSERT_EQ(static_cast<float*>(out->DataPtr())[i], expected);
+      ASSERT_EQ(static_cast<float*>(a->grad()->DataPtr())[2 * i], expected);
+      ASSERT_EQ(static_cast<float*>(a->grad()->DataPtr())[2 * i + 1], 0.f);
+    }
+    ExpectTensorNear(CloneRawDeviceToCpu(b->grad()), 4.f, 0.f);
+    auto reverse = broadcast->Matmul(strided);
+    EXPECT_EQ(
+        std::memcmp(reverse->DataPtr(), out->DataPtr(), out->SizeInBytes()), 0);
+  }
+}
+
+TEST_F(PrivateUse1BackendTest, OfficialMacaLinearMixedGradAndTransposeModes) {
+  const Dispatcher cpu_ref = Dispatcher::Instance();
+  InstallOfficialMacaContractBackend(cpu_ref);
+  const Device device(Device::DeviceType::kPrivateUse1, 0);
+  auto x = std::make_shared<Tensor>(std::vector<int64_t>{2, 2},
+                                    DataType::kBFLOAT16, device);
+  auto w = std::make_shared<Tensor>(std::vector<int64_t>{3, 2},
+                                    DataType::kBFLOAT16, device);
+  auto bias = std::make_shared<Tensor>(std::vector<int64_t>{3},
+                                       DataType::kBFLOAT16, device);
+  bias->Fill(1.f);
+  for (size_t i = 0; i < 6; ++i) {
+    if (i < 4) WriteNumericElem(x->DataPtr(), x->Dtype(), i, i + 1);
+    WriteNumericElem(w->DataPtr(), w->Dtype(), i, i + 1);
+  }
+  for (bool transpose : {false, true}) {
+    auto weight = transpose ? w : w->Transpose(0, 1)->Contiguous();
+    auto y =
+        autograd::linear::Forward(x->Transpose(0, 1), weight, transpose, bias);
+    ExpectTensorNear(CloneRawDeviceToCpuFp32IfBf16(y), {8, 16, 24, 11, 23, 35},
+                     0.f);
+    for (auto dtype : {DataType::kFLOAT32, DataType::kFLOAT16}) {
+      auto raw =
+          std::make_shared<Tensor>(std::vector<int64_t>{3, 2}, dtype, device);
+      for (size_t i = 0; i < 6; ++i)
+        WriteNumericElem(raw->DataPtr(), dtype, i, i + 1);
+      auto dy = raw->Transpose(0, 1);
+      StrideFeedback::Reset();
+      StrideFeedback::SetMode(StrideFeedback::Mode::kFull);
+      auto dx = autograd::linear::BackwardInput(weight, dy, transpose, 2, 3,
+                                                x->Dims());
+      auto dw = autograd::linear::BackwardWeight(x->Transpose(0, 1), dy,
+                                                 transpose, 2, 3);
+      int casts = 0;
+      int gemm_args = 0;
+      size_t bytes = 0;
+      for (const auto& event : StrideFeedback::Events()) {
+        if (event.op == "Cast") ++casts;
+        if (event.op == "LinearBackwardInput" ||
+            event.op == "LinearBackwardWeight") {
+          EXPECT_EQ(event.reason, "direct");
+          ++gemm_args;
+        }
+        bytes += event.materialized_bytes;
+      }
+      EXPECT_EQ(gemm_args, 4);
+      EXPECT_EQ(casts, 2);
+      EXPECT_EQ(bytes, 2 * dy->SizeInBytes());
+      ExpectTensorNear(CloneRawDeviceToCpu(dx), {35, 44, 44, 56}, 0.f);
+      ExpectTensorNear(CloneRawDeviceToCpu(dw),
+                       transpose ? std::vector<float>{5, 11, 11, 25, 17, 39}
+                                 : std::vector<float>{5, 11, 17, 11, 25, 39},
+                       0.f);
+    }
+  }
+}
+
+TEST_F(PrivateUse1BackendTest, OfficialMacaLinearZeroExtents) {
+  const Dispatcher cpu_ref = Dispatcher::Instance();
+  InstallOfficialMacaContractBackend(cpu_ref);
+  const Device device(Device::DeviceType::kPrivateUse1, 0);
+  const auto make = [&](std::vector<int64_t> dims) {
+    auto t = std::make_shared<Tensor>(dims, DataType::kFLOAT32, device);
+    if (t->NumElements()) t->Fill(2.f);
+    return t;
+  };
+  for (bool transpose : {false, true}) {
+    for (const auto& [batch, in, out] :
+         {std::tuple{0, 2, 3}, std::tuple{2, 0, 3}, std::tuple{2, 3, 0}}) {
+      auto input = make({batch, in});
+      auto weight = transpose ? make({out, in}) : make({in, out});
+      auto dy = make({batch, out});
+      auto y = autograd::linear::Forward(input, weight, transpose, make({out}));
+      auto y0 = autograd::linear::Forward(input, weight, transpose, nullptr);
+      auto dx = autograd::linear::BackwardInput(weight, dy, transpose, in, out,
+                                                input->Dims());
+      auto dw = autograd::linear::BackwardWeight(input, dy, transpose, in, out);
+      auto db = autograd::linear::BackwardBias(dy, out);
+      EXPECT_EQ(y->Dims(), dy->Dims());
+      EXPECT_EQ(y0->Dims(), dy->Dims());
+      EXPECT_EQ(dx->Dims(), input->Dims());
+      EXPECT_EQ(dw->Dims(), weight->Dims());
+      EXPECT_EQ(db->Dims(), (std::vector<int64_t>{out}));
+      if (y->NumElements()) {
+        ExpectTensorNear(CloneRawDeviceToCpu(y), 2.f, 0.f);
+        ExpectTensorNear(CloneRawDeviceToCpu(y0), 0.f, 0.f);
+      }
+      if (dx->NumElements())
+        ExpectTensorNear(CloneRawDeviceToCpu(dx), 0.f, 0.f);
+      if (dw->NumElements())
+        ExpectTensorNear(CloneRawDeviceToCpu(dw), 0.f, 0.f);
+      if (out) ExpectTensorNear(CloneRawDeviceToCpu(db), 2.f * batch, 0.f);
+    }
+  }
+  EXPECT_EQ(g_maca_counters.gemm_calls, 0u);
+}
+
+TEST_F(PrivateUse1BackendTest, OfficialMacaLinearChecksRowsBeforeAllocation) {
+  const Dispatcher cpu_ref = Dispatcher::Instance();
+  InstallOfficialMacaContractBackend(cpu_ref);
+  const Device device(Device::DeviceType::kPrivateUse1, 0);
+  const int64_t rows = int64_t{1} << 31;
+  auto x = std::make_shared<Tensor>(std::vector<int64_t>{1, 1},
+                                    DataType::kFLOAT32, device);
+  auto w = std::make_shared<Tensor>(std::vector<int64_t>{0, 1},
+                                    DataType::kFLOAT32, device);
+  auto dy = std::make_shared<Tensor>(std::vector<int64_t>{rows, 0},
+                                     DataType::kFLOAT32, device);
+  EXPECT_THROW(
+      autograd::linear::Forward(x->Expand({rows, 1}), w, true, nullptr),
+      std::overflow_error);
+  EXPECT_THROW(
+      autograd::linear::BackwardInput(w->Transpose(0, 1), x->Expand({rows, 1}),
+                                      true, 0, 1, dy->Dims()),
+      std::overflow_error);
+  EXPECT_THROW(
+      autograd::linear::BackwardWeight(x->Expand({rows, 1}), dy, true, 1, 0),
+      std::overflow_error);
+  EXPECT_EQ(g_maca_counters.gemm_calls, 0u);
+}
+
+TEST_F(PrivateUse1BackendTest,
+       OfficialMacaUnknownMutationCannotInheritCpuContract) {
+  const Dispatcher cpu_ref = Dispatcher::Instance();
+  InstallOfficialMacaContractBackend(cpu_ref);
+  const Device device(Device::DeviceType::kPrivateUse1, 0);
+  auto& registry = Dispatcher::Instance();
+  registry.Register(
+      {Device::DeviceType::kCPU, "VendorOp"}, +[](const TensorPtr&) {},
+      MakeKernelCapabilities(true, false));
+  registry.Register(
+      {device.type(), "VendorOp"},
+      +[](const TensorPtr& target) { target->Fill(7.f); });
+  auto x = std::make_shared<Tensor>(std::vector<int64_t>{2, 3},
+                                    DataType::kFLOAT32, device);
+  x->Fill(1.f);
+  EXPECT_THROW(
+      registry.Call<void>({device.type(), "VendorOp"}, x->Transpose(0, 1)),
+      std::runtime_error);
+  ExpectTensorNear(CloneRawDeviceToCpu(x), 1.f, 0.f);
+}
+
+TEST_F(PrivateUse1BackendTest,
+       OfficialMacaEndToEndLlamaTransformerStepZeroHostCopyAnd90PctReduction) {
+  const Dispatcher cpu_ref = Dispatcher::Instance();
+  nn::TransformerConfig cfg;
+  cfg.block_size = 16;
+  cfg.vocab_size = 32;
+  cfg.original_vocab_size = 32;
+  cfg.n_layer = 2;
+  cfg.n_head = 4;
+  cfg.n_kv_head = 2;
+  cfg.n_embd = 16;
+  cfg.ffn_hidden_size = 32;
+  cfg.tie_weights = false;
+  cfg.position_embedding_type = nn::PositionEmbeddingType::kRoPE;
+  cfg.rotary_interleaved = true;
+  cfg.norm_type = nn::NormType::kRMSNorm;
+  cfg.activation_type = nn::MLPType::kSwiGLU;
+  cfg.add_bias_linear = false;
+  cfg.add_bias_lm_head = false;
+
+  // Build reference model on CPU first and clone exact initial weights.
+  auto cpu_model = std::make_shared<nn::TransformerModel>(cfg);
+  const int64_t tokens_arr[] = {1, 5, 3,  7,  2,  9,  4,  6,
+                                8, 0, 11, 13, 10, 12, 14, 15};
+  auto cpu_tokens =
+      std::make_shared<Tensor>(std::vector<int64_t>{2, 8}, DataType::kINT64);
+  std::memcpy(cpu_tokens->DataPtr(), tokens_arr, sizeof(tokens_arr));
+
+  auto cpu_params = cpu_model->Parameters();
+  optimizers::Adam cpu_opt(cpu_params, 1e-2f);
+  cpu_opt.ZeroGrad();
+  auto cpu_logits = (*cpu_model)({cpu_tokens})[0];
+  auto cpu_loss = cpu_logits->Mean(-1)->Mean(-1)->Mean(-1);
+  cpu_loss->Backward();
+  cpu_opt.Step();
+  const float expected_loss = static_cast<const float*>(cpu_loss->DataPtr())[0];
+
+  // Run the same step and initialization under each layout and dtype.
+  const auto run_maca_step =
+      [&](bool legacy_views, DataType autocast_dtype,
+          size_t& out_layout_kernels, float& out_loss,
+          std::shared_ptr<nn::TransformerModel>& model_out) {
+        // Recreate the deterministic CPU weights before moving to the mock
+        // device.
+        Dispatcher::Instance() = cpu_ref;
+        auto m = std::make_shared<nn::TransformerModel>(cfg);
+        const auto named = m->NamedParameters();
+        int p_idx = 0;
+        for (const auto& [name, p] : named) {
+          (void)name;
+          auto* fp = static_cast<float*>(p->DataPtr());
+          for (size_t i = 0; i < p->NumElements(); ++i) {
+            fp[i] = static_cast<float>(
+                        static_cast<int>((i * 17 + p_idx * 31) % 41) - 20) *
+                    0.02f;
+          }
+          ++p_idx;
+        }
+
+        InstallOfficialMacaContractBackend(cpu_ref);
+        const Device device(Device::DeviceType::kPrivateUse1, 0);
+        m->To(device);
+        auto dev_tokens = CloneRawCpuToDevice(cpu_tokens, device);
+
+        auto params = m->Parameters();
+        optimizers::Adam opt(params, 1e-2f);
+        opt.ZeroGrad();
+
+        auto* stream = static_cast<FakeStream*>(
+            core::GetDeviceGuardImpl(device.type())->GetStream(device));
+        stream->ResetCopyCounters();
+        g_maca_counters.Reset();
+        StrideFeedback::SetLegacyViews(legacy_views);
+
+        TensorPtr loss;
+        {
+          AutocastGuard ac(device.type(), autocast_dtype);
+          if (autocast_dtype == DataType::kFLOAT32) ac.Disable();
+          auto logits = (*m)({dev_tokens})[0];
+          loss = logits->Mean(-1)->Mean(-1)->Mean(-1);
+        }
+        loss->Backward();
+        opt.Step();
+
+        StrideFeedback::SetLegacyViews(false);
+        EXPECT_EQ(stream->d2h_copies, 0u);
+        EXPECT_LE(stream->h2d_copies, 4u);
+        if (!legacy_views) {
+          EXPECT_EQ(g_maca_counters.dense_linear_calls, 0u);
+          EXPECT_EQ(g_maca_counters.dense_matmul_calls, 0u);
+        }
+
+        out_layout_kernels = g_maca_counters.slice_fw_calls +
+                             g_maca_counters.slice_bw_calls +
+                             g_maca_counters.transpose_fw_calls +
+                             g_maca_counters.repeat_interleave_calls;
+        const std::string mode =
+            std::string(legacy_views ? "legacy_" : "views_") +
+            (autocast_dtype == DataType::kFLOAT32 ? "fp32" : "bf16");
+        RecordProperty(mode + "_rope_bw",
+                       g_maca_counters.stepped_rope_bw_calls);
+        if (!legacy_views) {
+          EXPECT_EQ(g_maca_counters.transpose_fw_calls, 0u);
+          EXPECT_EQ(g_maca_counters.repeat_interleave_calls, 0u);
+          EXPECT_EQ(g_maca_counters.slice_bw_calls,
+                    g_maca_counters.stepped_rope_bw_calls);
+        }
+        RecordProperty(mode + "_slice_fw", g_maca_counters.slice_fw_calls);
+        RecordProperty(mode + "_slice_bw", g_maca_counters.slice_bw_calls);
+        RecordProperty(mode + "_transpose_fw",
+                       g_maca_counters.transpose_fw_calls);
+        RecordProperty(mode + "_repeat_fw",
+                       g_maca_counters.repeat_interleave_calls);
+        RecordProperty(mode + "_d2d", stream->d2d_copies);
+        RecordProperty(mode + "_h2d", stream->h2d_copies);
+        RecordProperty(mode + "_d2h", stream->d2h_copies);
+        out_loss = static_cast<float>(
+            ReadNumericElem(loss->DataPtr(), loss->Dtype(), 0));
+        model_out = m;
+      };
+  (void)expected_loss;
+
+  // Run deterministic CPU baseline with the exact same deterministic weights.
+  Dispatcher::Instance() = cpu_ref;
+  auto det_cpu_model = std::make_shared<nn::TransformerModel>(cfg);
+  {
+    int p_idx = 0;
+    for (const auto& [name, p] : det_cpu_model->NamedParameters()) {
+      (void)name;
+      auto* fp = static_cast<float*>(p->DataPtr());
+      for (size_t i = 0; i < p->NumElements(); ++i) {
+        fp[i] = static_cast<float>(
+                    static_cast<int>((i * 17 + p_idx * 31) % 41) - 20) *
+                0.02f;
+      }
+      ++p_idx;
+    }
+  }
+  optimizers::Adam det_cpu_opt(det_cpu_model->Parameters(), 1e-2f);
+  det_cpu_opt.ZeroGrad();
+  auto det_cpu_loss =
+      (*det_cpu_model)({cpu_tokens})[0]->Mean(-1)->Mean(-1)->Mean(-1);
+  det_cpu_loss->Backward();
+  det_cpu_opt.Step();
+  const float ref_fp32_loss =
+      static_cast<const float*>(det_cpu_loss->DataPtr())[0];
+
+  size_t legacy_bf16_kernels = 0;
+  float legacy_bf16_loss = 0.f;
+  std::shared_ptr<nn::TransformerModel> maca_legacy_bf16_model;
+  size_t legacy_layout_kernels = 0;
+  size_t zerocopy_fp32_kernels = 0;
+  size_t zerocopy_bf16_kernels = 0;
+  float legacy_loss = 0.0f;
+  float zerocopy_fp32_loss = 0.0f;
+  float zerocopy_bf16_loss = 0.0f;
+  std::shared_ptr<nn::TransformerModel> maca_fp32_model;
+  std::shared_ptr<nn::TransformerModel> maca_legacy_model;
+  std::shared_ptr<nn::TransformerModel> maca_bf16_model;
+
+  run_maca_step(true, DataType::kFLOAT32, legacy_layout_kernels, legacy_loss,
+                maca_legacy_model);
+  run_maca_step(true, DataType::kBFLOAT16, legacy_bf16_kernels,
+                legacy_bf16_loss, maca_legacy_bf16_model);
+  run_maca_step(false, DataType::kFLOAT32, zerocopy_fp32_kernels,
+                zerocopy_fp32_loss, maca_fp32_model);
+  run_maca_step(false, DataType::kBFLOAT16, zerocopy_bf16_kernels,
+                zerocopy_bf16_loss, maca_bf16_model);
+
+  EXPECT_NEAR(legacy_loss, ref_fp32_loss, 1e-5f);
+  EXPECT_NEAR(zerocopy_fp32_loss, ref_fp32_loss, 1e-5f);
+  EXPECT_NEAR(zerocopy_bf16_loss, ref_fp32_loss, 5e-2f);
+
+  // Verify updated weights after Adam::Step() match CPU reference closely!
+  const auto cpu_named = det_cpu_model->NamedParameters();
+  const auto maca_named = maca_fp32_model->NamedParameters();
+  ASSERT_EQ(cpu_named.size(), maca_named.size());
+  for (size_t idx = 0; idx < cpu_named.size(); ++idx) {
+    ASSERT_EQ(cpu_named[idx].first, maca_named[idx].first);
+    const auto p_cpu = cpu_named[idx].second;
+    const auto p_dev = CloneRawDeviceToCpu(maca_named[idx].second);
+    const auto* fc = static_cast<const float*>(p_cpu->DataPtr());
+    const auto* fd = static_cast<const float*>(p_dev->DataPtr());
+    for (size_t i = 0; i < p_cpu->NumElements(); ++i) {
+      EXPECT_NEAR(fd[i], fc[i], 1e-4f) << "param=" << cpu_named[idx].first;
+    }
+  }
+
+  // Compare the same dtype and the same four dispatch counters. Small lane
+  // packs also issue D2D copies, recorded separately from these kernel calls.
+  EXPECT_NEAR(legacy_bf16_loss, ref_fp32_loss, 5e-2f);
+  EXPECT_GT(legacy_bf16_kernels, 0u);
+  EXPECT_LE(10 * zerocopy_fp32_kernels, legacy_layout_kernels);
+  EXPECT_LE(10 * zerocopy_bf16_kernels, legacy_bf16_kernels);
+  EXPECT_LT(zerocopy_fp32_kernels, legacy_layout_kernels);
+  EXPECT_LT(zerocopy_bf16_kernels, legacy_layout_kernels);
+}
+
+#endif  // USE_CUDA
 
 }  // namespace
 }  // namespace infini_train::test

@@ -298,7 +298,17 @@ std::vector<std::shared_ptr<Tensor>> TransformerChunk::Forward(
         dispatcher.HasKernel({device.type(), "ConcatForward"}) &&
         dispatcher.HasKernel({device.type(), "MulScalarForward"}) &&
         dispatcher.HasKernel({device.type(), "MulForward"}) &&
-        dispatcher.HasKernel({device.type(), "AddForward"})) {
+        dispatcher.HasKernel({device.type(), "AddForward"})
+#ifndef USE_CUDA
+        && (!device.IsPrivateUse1() ||
+            (dispatcher.GetKernel({device.type(), "MulForward"})
+                 .Capabilities()
+                 .SupportsStridedArgument(0) &&
+             dispatcher.GetKernel({device.type(), "AddForward"})
+                 .Capabilities()
+                 .SupportsStridedArgument(0)))
+#endif
+    ) {
       if (!rotary_source_ || rotary_rows_->Dims()[1] < full_t ||
           rotary_source_->Storage() != freqs->Storage() ||
           rotary_version_ != freqs->Version() ||

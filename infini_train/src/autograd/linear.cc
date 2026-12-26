@@ -15,6 +15,7 @@
 #include "infini_train/include/tensor.h"
 
 #include "infini_train/src/kernels/common/linear_validation.h"
+#include "infini_train/src/kernels/common/strided_blas.h"
 
 namespace infini_train::autograd {
 namespace linear {
@@ -42,6 +43,12 @@ std::shared_ptr<Tensor> Forward(const std::shared_ptr<Tensor>& input,
                                 bool transpose,
                                 const std::shared_ptr<Tensor>& bias) {
   if (!input) throw std::invalid_argument("Missing linear input");
+#ifndef USE_CUDA
+  if (kernels::common::ShouldUsePrivateUse1LinearGemm(
+          input->GetDevice(), input->Dtype(), "LinearForward", 0)) {
+    return kernels::common::LinearForward(input, weight, transpose, bias);
+  }
+#endif
   return Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
       {input->GetDevice().type(), "LinearForward"}, input, weight, transpose,
       bias);
@@ -73,6 +80,15 @@ std::shared_ptr<Tensor> BackwardInput(
     const std::shared_ptr<Tensor>& grad_output, bool transpose,
     int64_t in_features, int64_t out_features,
     const std::vector<int64_t>& input_dims) {
+#ifndef USE_CUDA
+  if (grad_output && weight &&
+      kernels::common::ShouldUsePrivateUse1LinearGemm(
+          grad_output->GetDevice(), weight->Dtype(), "LinearBackwardInput",
+          1)) {
+    return kernels::common::LinearBackwardInput(
+        weight, grad_output, transpose, in_features, out_features, input_dims);
+  }
+#endif
   return Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
       {grad_output->GetDevice().type(), "LinearBackwardInput"}, weight,
       grad_output, transpose, in_features, out_features, input_dims);
@@ -110,6 +126,15 @@ std::shared_ptr<Tensor> BackwardWeight(
     const std::shared_ptr<Tensor>& input,
     const std::shared_ptr<Tensor>& grad_output, bool transpose,
     int64_t in_features, int64_t out_features) {
+#ifndef USE_CUDA
+  if (grad_output && input &&
+      kernels::common::ShouldUsePrivateUse1LinearGemm(
+          grad_output->GetDevice(), input->Dtype(), "LinearBackwardWeight",
+          0)) {
+    return kernels::common::LinearBackwardWeight(input, grad_output, transpose,
+                                                 in_features, out_features);
+  }
+#endif
   return Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
       {grad_output->GetDevice().type(), "LinearBackwardWeight"}, input,
       grad_output, transpose, in_features, out_features);
@@ -117,6 +142,17 @@ std::shared_ptr<Tensor> BackwardWeight(
 
 std::shared_ptr<Tensor> BackwardBias(const std::shared_ptr<Tensor>& grad_output,
                                      int64_t out_features) {
+#ifndef USE_CUDA
+  if (grad_output &&
+      kernels::common::ShouldUsePrivateUse1LinearGemm(
+          grad_output->GetDevice(), grad_output->Dtype(), "LinearBackwardBias",
+          0) &&
+      (!grad_output->NumElements() || !grad_output->IsContiguous() ||
+       !Dispatcher::Instance().HasKernel(
+           {grad_output->GetDevice().type(), "LinearBackwardBias"}))) {
+    return kernels::common::LinearBackwardBias(grad_output, out_features);
+  }
+#endif
   return Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
       {grad_output->GetDevice().type(), "LinearBackwardBias"}, grad_output,
       out_features);

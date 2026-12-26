@@ -36,6 +36,7 @@
 #include "infini_train/include/tensor.h"
 
 #include "infini_train/src/autograd/gradient_accumulation.h"
+#include "infini_train/src/kernels/common/strided_blas.h"
 #include "infini_train/src/tensor_access.h"
 #include "infini_train/src/view_geometry.h"
 
@@ -357,10 +358,16 @@ struct RingAttentionBlock {
       return gradient->View({d[0], d[1] / repeats, repeats, d[2], d[3]})
           ->Sum(2);
     }
+    const std::vector<int64_t> target{d[0], d[1], 1, d[3], d[4]};
+#ifndef USE_CUDA
+    if (gradient->GetDevice().IsPrivateUse1()) {
+      return kernels::common::ReduceExpandedGradient(gradient, target)
+          ->View({d[0], d[1], d[3], d[4]});
+    }
+#endif
     return Dispatcher::Instance()
         .Call<std::shared_ptr<Tensor>>(
-            {gradient->GetDevice().type(), "ExpandBackward"}, gradient,
-            std::vector<int64_t>{d[0], d[1], 1, d[3], d[4]})
+            {gradient->GetDevice().type(), "ExpandBackward"}, gradient, target)
         ->View({d[0], d[1], d[3], d[4]});
   }
 
@@ -968,16 +975,42 @@ class AttnWithCPAndKVP2P : public autograd::Function {
           probs = std::make_shared<Tensor>(probs->To(scores->Dtype()));
         }
         auto &dispatcher = Dispatcher::Instance();
+        const auto call_matmul_bw_input =
+            [&](const std::shared_ptr<Tensor> &rhs,
+                const std::shared_ptr<Tensor> &grad,
+                const std::vector<int64_t> &target_dims) {
+#ifndef USE_CUDA
+              if (rhs && grad &&
+                  kernels::common::ShouldUsePrivateUse1MatmulGemm(
+                      grad->GetDevice(), rhs->Dtype(), "MatmulBackwardInput")) {
+                return kernels::common::MatmulBackwardInput(rhs, grad,
+                                                            target_dims);
+              }
+#endif
+              return dispatcher.Call<std::shared_ptr<Tensor>>(
+                  {device, "MatmulBackwardInput"}, rhs, grad, target_dims);
+            };
+        const auto call_matmul_bw_other =
+            [&](const std::shared_ptr<Tensor> &lhs,
+                const std::shared_ptr<Tensor> &grad,
+                const std::vector<int64_t> &target_dims) {
+#ifndef USE_CUDA
+              if (lhs && grad &&
+                  kernels::common::ShouldUsePrivateUse1MatmulGemm(
+                      grad->GetDevice(), lhs->Dtype(), "MatmulBackwardOther")) {
+                return kernels::common::MatmulBackwardOther(lhs, grad,
+                                                            target_dims);
+              }
+#endif
+              return dispatcher.Call<std::shared_ptr<Tensor>>(
+                  {device, "MatmulBackwardOther"}, lhs, grad, target_dims);
+            };
         auto gemm_probs = block.GroupHeads(probs);
         auto gemm_grad_out = block.GroupHeads(grad_output_chunk);
-        local_grad_v =
-            block.ReduceKVGrad(dispatcher.Call<std::shared_ptr<Tensor>>(
-                {device, "MatmulBackwardOther"}, gemm_probs, gemm_grad_out,
-                block.v->Dims()));
-        auto grad_probs =
-            block.MergeHeads(dispatcher.Call<std::shared_ptr<Tensor>>(
-                {device, "MatmulBackwardInput"}, block.v, gemm_grad_out,
-                gemm_probs->Dims()));
+        local_grad_v = block.ReduceKVGrad(
+            call_matmul_bw_other(gemm_probs, gemm_grad_out, block.v->Dims()));
+        auto grad_probs = block.MergeHeads(
+            call_matmul_bw_input(block.v, gemm_grad_out, gemm_probs->Dims()));
         auto grad_scores = (probs * (grad_probs - row_delta)) * scale;
         if (query->Dtype() == k_chunk->Dtype() &&
             grad_scores->Dtype() != query->Dtype()) {
@@ -985,10 +1018,8 @@ class AttnWithCPAndKVP2P : public autograd::Function {
               std::make_shared<Tensor>(grad_scores->To(query->Dtype()));
         }
         auto gemm_grad_scores = block.GroupHeads(grad_scores);
-        auto grad_q_chunk =
-            block.MergeHeads(dispatcher.Call<std::shared_ptr<Tensor>>(
-                {device, "MatmulBackwardInput"}, block.k_t, gemm_grad_scores,
-                block.q->Dims()));
+        auto grad_q_chunk = block.MergeHeads(
+            call_matmul_bw_input(block.k_t, gemm_grad_scores, block.q->Dims()));
         auto &grad_q = stream_grad_q[step % 2];
         if (!grad_q && query_start == 0) {
           grad_q = grad_q_chunk;
@@ -996,9 +1027,8 @@ class AttnWithCPAndKVP2P : public autograd::Function {
           if (!grad_q) grad_q = NewZeroTensorLike(q, grad_q_chunk->Dtype());
           AccumulateSequenceGrad(grad_q_chunk, query_start, grad_q);
         }
-        auto grad_k_t = dispatcher.Call<std::shared_ptr<Tensor>>(
-            {device, "MatmulBackwardOther"}, block.q, gemm_grad_scores,
-            block.k_t->Dims());
+        auto grad_k_t =
+            call_matmul_bw_other(block.q, gemm_grad_scores, block.k_t->Dims());
         // ExpandBackward reads dense GEMM rows before the transpose; the
         // repeated-head fallback reduces the original (T_k, D) layout.
         local_grad_k = five ? block.ReduceKVGrad(grad_k_t)->Transpose(-2, -1)

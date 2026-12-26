@@ -13,6 +13,7 @@
 #include "glog/logging.h"
 
 #include "infini_train/include/autograd/function.h"
+#include "infini_train/include/autograd/grad_mode.h"
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
@@ -21,6 +22,7 @@
 #include "infini_train/include/stride_feedback.h"
 #include "infini_train/include/tensor.h"
 
+#include "infini_train/src/kernels/common/strided_blas.h"
 #include "infini_train/src/stride_feedback_internal.h"
 #include "infini_train/src/tensor_access.h"
 #include "infini_train/src/view_geometry.h"
@@ -118,6 +120,11 @@ std::vector<std::shared_ptr<Tensor>> LayoutView::Backward(
   for (size_t axis = 0; axis < dims_.size(); ++axis) {
     if (parent_logical_strides_[axis] == 0 && dims_[axis] > 1 &&
         g->NumElements()) {
+#ifndef USE_CUDA
+      if (g->GetDevice().IsPrivateUse1()) {
+        return {kernels::common::ReduceExpandedGradient(g, input_dims_)};
+      }
+#endif
       return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
           {g->GetDevice().type(), "ExpandBackward"}, g, input_dims_)};
     }
@@ -155,6 +162,81 @@ std::vector<std::shared_ptr<Tensor>> LayoutView::Backward(
     }
     if (permutation) return {TensorAccess::Alias(*g, input_dims_, inverse)};
   }
+#ifndef USE_CUDA
+  if (g->GetDevice().IsPrivateUse1() && g->NumElements() &&
+      g->Dtype() != DataType::kBOOL && dims_.size() == input_dims_.size() &&
+      g->Dims() == dims_) {
+    const auto &dispatcher = Dispatcher::Instance();
+    const Dispatcher::LookupKey copy_key{g->GetDevice().type(), "StridedCopy"};
+    const Dispatcher::LookupKey slice_bw_key{g->GetDevice().type(),
+                                             "SliceBackward"};
+    if (!dispatcher.HasKernel(copy_key) && dispatcher.HasKernel(slice_bw_key) &&
+        dispatcher.GetKernel(slice_bw_key)
+            .Capabilities()
+            .SupportsDtype(g->Dtype())) {
+      size_t block_elems = 1;
+      for (size_t i = dims_.size(); i-- > 0;) {
+        if (dims_[i] == 1) continue;
+        if (parent_logical_strides_[i] != static_cast<int64_t>(block_elems) ||
+            g->Strides()[i] != static_cast<int64_t>(block_elems)) {
+          break;
+        }
+        block_elems *= static_cast<size_t>(dims_[i]);
+      }
+      const size_t parent_numel = layout::Numel(input_dims_);
+      if (g->NumElements() / block_elems > 64 &&
+          parent_logical_offset_.value < parent_numel) {
+        const auto contiguous_strides = layout::ContiguousStrides(input_dims_);
+        std::vector<int64_t> starts(dims_.size(), 0);
+        std::vector<int64_t> ends(dims_.size(), 0);
+        std::vector<int64_t> steps(dims_.size(), 1);
+        size_t rem = parent_logical_offset_.value;
+        bool valid_slice = true;
+        for (size_t i = 0; i < dims_.size(); ++i) {
+          if (input_dims_[i] <= 0 || dims_[i] <= 0 ||
+              contiguous_strides[i] <= 0) {
+            valid_slice = false;
+            break;
+          }
+          const size_t c_stride = static_cast<size_t>(contiguous_strides[i]);
+          starts[i] = static_cast<int64_t>(rem / c_stride);
+          rem %= c_stride;
+          if (starts[i] >= input_dims_[i]) {
+            valid_slice = false;
+            break;
+          }
+          if (dims_[i] == 1) {
+            steps[i] = 1;
+            ends[i] = starts[i] + 1;
+          } else {
+            if (parent_logical_strides_[i] <= 0 ||
+                parent_logical_strides_[i] % contiguous_strides[i] != 0) {
+              valid_slice = false;
+              break;
+            }
+            steps[i] = parent_logical_strides_[i] / contiguous_strides[i];
+            int64_t span = 0;
+            if (steps[i] <= 0 ||
+                __builtin_mul_overflow(dims_[i] - 1, steps[i], &span) ||
+                span >= input_dims_[i] - starts[i]) {
+              valid_slice = false;
+              break;
+            }
+            ends[i] = starts[i] + span + 1;
+          }
+        }
+        if (valid_slice && rem == 0) {
+          autograd::NoGradGuard no_grad;
+          auto g_dense = g->IsContiguous() ? g : g->Contiguous();
+          auto shape_carrier =
+              std::make_shared<Tensor>(input_dims_, g->Dtype(), g->GetDevice());
+          return {dispatcher.Call<std::shared_ptr<Tensor>>(
+              slice_bw_key, g_dense, shape_carrier, starts, ends, steps)};
+        }
+      }
+    }
+  }
+#endif
   auto out = std::make_shared<Tensor>(input_dims_, g->Dtype(), g->GetDevice());
   if (out->NumElements() != g->NumElements() && !ZeroIfNoStridedFill(*out)) {
     out->Fill(0.0f);
@@ -263,6 +345,50 @@ std::vector<std::shared_ptr<Tensor>> LayoutSplit::Backward(
       return {kernel.Call<std::shared_ptr<Tensor>>(grads, dim_)};
     }
   }
+#ifndef USE_CUDA
+  if (device.IsPrivateUse1() && dtype != DataType::kBOOL &&
+      !Dispatcher::Instance().HasKernel({device.type(), "StridedCopy"}) &&
+      Dispatcher::Instance().HasKernel(concat) &&
+      Dispatcher::Instance().GetKernel(concat).Capabilities().SupportsDtype(
+          dtype)) {
+    const bool can_zero_missing =
+        std::all_of(grads.begin(), grads.end(),
+                    [](const auto &g) { return g != nullptr; }) ||
+        (Dispatcher::Instance().HasKernel({device.type(), "Fill"}) &&
+         Dispatcher::Instance()
+             .GetKernel({device.type(), "Fill"})
+             .Capabilities()
+             .SupportsDtype(dtype));
+    if (can_zero_missing) {
+      autograd::NoGradGuard no_grad;
+      std::vector<std::shared_ptr<Tensor>> shards;
+      shards.reserve(sizes_.size());
+      for (size_t i = 0; i < sizes_.size(); ++i) {
+        if (sizes_[i] == 0) continue;
+        if (grads[i]) {
+          auto shard = grads[i];
+          if (!shard->IsContiguous()) shard = shard->Contiguous();
+          if (shard->Dtype() != dtype) {
+            shard = std::make_shared<Tensor>(shard->To(dtype));
+          }
+          shards.push_back(std::move(shard));
+        } else {
+          auto region_dims = input_dims_;
+          region_dims[dim_] = sizes_[i];
+          auto zero_shard =
+              std::make_shared<Tensor>(region_dims, dtype, device);
+          zero_shard->Fill(0.0f);
+          shards.push_back(std::move(zero_shard));
+        }
+      }
+      if (shards.size() == 1) return {shards[0]};
+      if (!shards.empty()) {
+        return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+            concat, shards, dim_)};
+      }
+    }
+  }
+#endif
   auto out = std::make_shared<Tensor>(input_dims_, dtype, device);
   bool zeroed = false;
   for (size_t i = 0; i < sizes_.size(); ++i) {

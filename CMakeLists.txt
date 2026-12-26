@@ -206,14 +206,20 @@ function(link_infini_train_exe target_name)
   endif()
 
   get_property(_framework_archives GLOBAL PROPERTY INFINI_TRAIN_EXECUTABLE_ARCHIVES)
-  target_link_libraries(${target_name} ${_link_scope}
-    "-Wl,--start-group"
-    "-Wl,--whole-archive"
-    ${_framework_archives}
-    ${LINK_EXTRA_ARCHIVES}
-    "-Wl,--no-whole-archive"
-    "-Wl,--end-group"
-  )
+  if(APPLE)
+    target_link_libraries(${target_name} ${_link_scope}
+      "$<LINK_LIBRARY:WHOLE_ARCHIVE,${_framework_archives};${LINK_EXTRA_ARCHIVES}>"
+    )
+  else()
+    target_link_libraries(${target_name} ${_link_scope}
+      "-Wl,--start-group"
+      "-Wl,--whole-archive"
+      ${_framework_archives}
+      ${LINK_EXTRA_ARCHIVES}
+      "-Wl,--no-whole-archive"
+      "-Wl,--end-group"
+    )
+  endif()
 endfunction()
 
 # Libraries and providers link InfiniTrain::infini_train for the core API. Final

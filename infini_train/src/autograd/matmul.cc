@@ -9,6 +9,8 @@
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
 
+#include "infini_train/src/kernels/common/strided_blas.h"
+
 namespace infini_train::autograd {
 std::vector<std::shared_ptr<Tensor>> Matmul::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
@@ -16,6 +18,13 @@ std::vector<std::shared_ptr<Tensor>> Matmul::Forward(
   const auto &input1 = input_tensors[0];
   const auto &input2 = input_tensors[1];
 
+#ifndef USE_CUDA
+  if (input1 && input2 && input1->Dtype() == input2->Dtype() &&
+      kernels::common::ShouldUsePrivateUse1MatmulGemm(
+          input1->GetDevice(), input1->Dtype(), "MatmulForward")) {
+    return {kernels::common::MatmulForward(input1, input2)};
+  }
+#endif
   auto device = input1->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
       {device, "MatmulForward"}, input1, input2)};
@@ -74,14 +83,32 @@ std::vector<std::shared_ptr<Tensor>> Matmul::Backward(
     gemm_grad = std::make_shared<Tensor>(grad_output->To(input1_dtype));
   }
   if (need_grad_input1) {
-    grad_input = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-        {device, "MatmulBackwardInput"}, input2, gemm_grad, input1_dims_);
+#ifndef USE_CUDA
+    if (kernels::common::ShouldUsePrivateUse1MatmulGemm(
+            gemm_grad->GetDevice(), input2->Dtype(), "MatmulBackwardInput")) {
+      grad_input =
+          kernels::common::MatmulBackwardInput(input2, gemm_grad, input1_dims_);
+    } else
+#endif
+    {
+      grad_input = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+          {device, "MatmulBackwardInput"}, input2, gemm_grad, input1_dims_);
+    }
   }
   if (need_grad_input2) {
     ReleaseBackwardInputs(grad_outputs);
     saved_tensors[1].reset();
-    grad_other = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-        {device, "MatmulBackwardOther"}, input1, gemm_grad, input2_dims_);
+#ifndef USE_CUDA
+    if (kernels::common::ShouldUsePrivateUse1MatmulGemm(
+            gemm_grad->GetDevice(), input1->Dtype(), "MatmulBackwardOther")) {
+      grad_other =
+          kernels::common::MatmulBackwardOther(input1, gemm_grad, input2_dims_);
+    } else
+#endif
+    {
+      grad_other = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+          {device, "MatmulBackwardOther"}, input1, gemm_grad, input2_dims_);
+    }
   }
 
   // An autocast GEMM can carry FP32 accumulation back to its FP32 inputs.

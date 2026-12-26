@@ -5,8 +5,12 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
+
+#include "glog/logging.h"
 
 #include "infini_train/include/autograd/grad_mode.h"
 #include "infini_train/include/core/runtime/device_guard.h"
@@ -18,8 +22,10 @@
 #include "infini_train/include/scalar.h"
 #include "infini_train/include/tensor.h"
 
+#include "infini_train/src/composite_copy_internal.h"
 #include "infini_train/src/tensor_access.h"
 #include "infini_train/src/tensor_internal.h"
+#include "infini_train/src/view_geometry.h"
 
 namespace infini_train {
 namespace detail {
@@ -113,6 +119,292 @@ void CopyStridedViaHost(Tensor& dst, const Tensor& src, Device device) {
   copy(out.data(), in.data());
   detail::CopyFromHost(impl, device, dst.DataPtr(), out.data(), out.size());
 }
+
+#ifndef USE_CUDA
+bool TryMaterializeViaSliceTranspose(Tensor& dst, const Tensor& src,
+                                     Device device) {
+  if (!dst.IsContiguous() || src.IsContiguous() ||
+      dst.Dtype() == DataType::kBOOL || detail::InCompositeCopy()) {
+    return false;
+  }
+  const auto dtype = dst.Dtype();
+  const auto& dispatcher = Dispatcher::Instance();
+  const auto has_kernel = [&](std::string_view name) {
+    const Dispatcher::LookupKey key{device.type(), name};
+    return dispatcher.HasKernel(key) &&
+           dispatcher.GetKernel(key).Capabilities().SupportsDtype(dtype);
+  };
+  // Existing views can outlive a change of backend registration. In that
+  // case Alias may reject the strided base or tail, so use block copies.
+  if (!dispatcher.SupportsLayoutViews(device.type(), dtype) ||
+      !has_kernel("SliceForward") || !has_kernel("TransposeForward")) {
+    return false;
+  }
+
+  const auto check_dense = [&](const std::shared_ptr<Tensor>& t, size_t bytes) {
+    if (!t || t->GetDevice() != device || t->Dtype() != dtype ||
+        !t->IsContiguous() || t->SizeInBytes() != bytes) {
+      throw std::runtime_error("Invalid dense result from composite copy");
+    }
+  };
+  const auto& dims = src.Dims();
+  const auto& src_strides = src.Strides();
+  bool has_broadcast = false;
+  for (size_t d = 0; d < dims.size(); ++d) {
+    if (dims[d] > 1 && src_strides[d] == 0) {
+      has_broadcast = true;
+      break;
+    }
+  }
+  if (has_broadcast) {
+    if (!has_kernel("RepeatInterleaveForward")) return false;
+    auto base_dims = dims;
+    for (size_t d = 0; d < dims.size(); ++d) {
+      if (dims[d] > 1 && src_strides[d] == 0) base_dims[d] = 1;
+    }
+    auto base_view = TensorAccess::Alias(src, base_dims, src_strides);
+    std::shared_ptr<Tensor> current;
+    {
+      autograd::NoGradGuard no_grad;
+      if (base_view->IsContiguous()) {
+        current = base_view;
+      } else {
+        current = std::make_shared<Tensor>(base_dims, dtype, device);
+        current->CopyFrom(*base_view);
+      }
+      detail::ScopedCompositeCopyGuard copy_guard;
+      for (size_t d = 0; d < dims.size(); ++d) {
+        if (dims[d] > 1 && src_strides[d] == 0) {
+          current = dispatcher.Call<std::shared_ptr<Tensor>>(
+              {device.type(), "RepeatInterleaveForward"}, current, dims[d],
+              static_cast<int64_t>(d));
+          base_dims[d] = dims[d];
+          if (!current || current->Dims() != base_dims ||
+              current->GetDevice() != device || current->Dtype() != dtype ||
+              !current->IsContiguous()) {
+            throw std::runtime_error("Invalid RepeatInterleaveForward result");
+          }
+        }
+      }
+    }
+    check_dense(current, dst.SizeInBytes());
+    detail::CopyContiguousSameDevice(dst, *current);
+    return true;
+  }
+
+  std::vector<int64_t> ext;
+  std::vector<int64_t> str;
+  ext.reserve(dims.size());
+  str.reserve(dims.size());
+  for (size_t d = 0; d < dims.size(); ++d) {
+    if (dims[d] <= 1) continue;
+    if (src_strides[d] <= 0) return false;
+    if (!ext.empty()) {
+      int64_t merged_stride = 0;
+      if (!__builtin_mul_overflow(dims[d], src_strides[d], &merged_stride) &&
+          str.back() == merged_stride) {
+        int64_t merged_ext = 0;
+        if (!__builtin_mul_overflow(ext.back(), dims[d], &merged_ext)) {
+          ext.back() = merged_ext;
+          str.back() = src_strides[d];
+          continue;
+        }
+      }
+    }
+    ext.push_back(dims[d]);
+    str.push_back(src_strides[d]);
+  }
+  const size_t r = ext.size();
+  if (r == 0 || r > 8) return false;
+
+  std::vector<size_t> perm(r);
+  for (size_t i = 0; i < r; ++i) perm[i] = i;
+  std::sort(perm.begin(), perm.end(),
+            [&](size_t a, size_t b) { return str[a] > str[b]; });
+  bool needs_transpose = false;
+  for (size_t i = 0; i < r; ++i) {
+    if (i + 1 < r && str[perm[i]] <= str[perm[i + 1]]) return false;
+    if (perm[i] != i) needs_transpose = true;
+  }
+
+  std::vector<int64_t> ext_p(r), str_p(r), window_dims(r), window_strides(r);
+  std::vector<int64_t> starts(r, 0), ends(r), steps(r);
+  for (size_t i = 0; i < r; ++i) {
+    ext_p[i] = ext[perm[i]];
+    str_p[i] = str[perm[i]];
+  }
+  window_strides[r - 1] = 1;
+  steps[r - 1] = str_p[r - 1];
+  int64_t span_last = 0;
+  if (__builtin_mul_overflow(ext_p[r - 1] - 1, steps[r - 1], &span_last)) {
+    return false;
+  }
+  if (__builtin_add_overflow(span_last, 1, &ends[r - 1])) return false;
+  for (size_t i = r - 1; i-- > 0;) {
+    if (str_p[i] % window_strides[i + 1] != 0) return false;
+    window_dims[i + 1] = str_p[i] / window_strides[i + 1];
+    if (window_dims[i + 1] < ends[i + 1]) return false;
+    window_strides[i] = str_p[i];
+    steps[i] = 1;
+    ends[i] = ext_p[i];
+  }
+  // With one remaining axis, the outer axis is also the stepped axis.
+  window_dims[0] = ends[0];
+
+  int64_t window_numel_i64 = 0;
+  if (__builtin_mul_overflow(window_dims[0], window_strides[0],
+                             &window_numel_i64) ||
+      window_numel_i64 <= 0) {
+    return false;
+  }
+  const size_t item_size = kDataTypeToSize.at(dtype);
+  const size_t window_numel = static_cast<size_t>(window_numel_i64);
+  size_t window_bytes = 0;
+  if (__builtin_mul_overflow(window_numel, item_size, &window_bytes)) {
+    return false;
+  }
+  constexpr size_t kMinSparseByteFloor = 4 * 1024 * 1024;
+  const size_t dst_bytes_total = dst.SizeInBytes();
+  if (dst_bytes_total <= std::numeric_limits<size_t>::max() / 8 &&
+      window_bytes >
+          std::max<size_t>(8 * dst_bytes_total, kMinSparseByteFloor)) {
+    return false;
+  }
+  // A forked alias may only address its own span, even when the underlying
+  // allocation contains more rows or sibling projections.
+  const size_t capacity_elems = src.ElementOffset(src.NumElements() - 1) + 1;
+
+  autograd::NoGradGuard no_grad;
+  detail::ScopedCompositeCopyGuard copy_guard;
+  std::shared_ptr<Tensor> current;
+  if (window_numel <= capacity_elems) {
+    auto window = TensorAccess::Alias(src, window_dims, window_strides);
+    bool needs_slice = false;
+    for (size_t i = 0; i < r; ++i) {
+      if (ends[i] != window_dims[i] || steps[i] != 1) {
+        needs_slice = true;
+        break;
+      }
+    }
+    current = needs_slice ? dispatcher.Call<std::shared_ptr<Tensor>>(
+                                {device.type(), "SliceForward"}, window, starts,
+                                ends, steps)
+                          : window;
+  } else if (ext_p[0] > 1) {
+    const size_t head_window_numel = window_numel - window_strides[0];
+    if (head_window_numel > capacity_elems) return false;
+    auto head_window_dims = window_dims;
+    head_window_dims[0] = ext_p[0] - 1;
+    auto head_ends = ends;
+    head_ends[0] = ext_p[0] - 1;
+    auto head_window =
+        TensorAccess::Alias(src, head_window_dims, window_strides);
+    bool head_needs_slice = false;
+    for (size_t i = 0; i < r; ++i) {
+      if (head_ends[i] != head_window_dims[i] || steps[i] != 1) {
+        head_needs_slice = true;
+        break;
+      }
+    }
+    auto head = head_needs_slice ? dispatcher.Call<std::shared_ptr<Tensor>>(
+                                       {device.type(), "SliceForward"},
+                                       head_window, starts, head_ends, steps)
+                                 : head_window;
+    auto tail_dims = ext_p;
+    tail_dims[0] = 1;
+    const RelativeElementOffset tail_offset{head_window_numel};
+    auto tail_view = TensorAccess::Alias(src, tail_dims, str_p, tail_offset);
+    Tensor tail_dense(tail_dims, dtype, device);
+    tail_dense.CopyFrom(*tail_view);
+
+    auto* impl = core::GetDeviceGuardImpl(device.type());
+    auto* stream = impl->GetStream(device);
+    const size_t head_bytes = dst_bytes_total - tail_dense.SizeInBytes();
+    check_dense(head, head_bytes);
+    if (!needs_transpose) {
+      auto* out_ptr = static_cast<uint8_t*>(dst.DataPtr());
+      impl->MemcpyAsync(out_ptr, head->DataPtr(), head_bytes,
+                        core::MemcpyKind::kD2D, stream);
+      impl->MemcpyAsync(out_ptr + head_bytes, tail_dense.DataPtr(),
+                        tail_dense.SizeInBytes(), core::MemcpyKind::kD2D,
+                        stream);
+      return true;
+    }
+    current = std::make_shared<Tensor>(ext_p, dtype, device);
+    auto* cur_ptr = static_cast<uint8_t*>(current->DataPtr());
+    impl->MemcpyAsync(cur_ptr, head->DataPtr(), head_bytes,
+                      core::MemcpyKind::kD2D, stream);
+    impl->MemcpyAsync(cur_ptr + head_bytes, tail_dense.DataPtr(),
+                      tail_dense.SizeInBytes(), core::MemcpyKind::kD2D, stream);
+  } else {
+    return false;
+  }
+
+  // A same-sized but incorrectly shaped result must not be passed to the
+  // next transpose with axis indices calculated for a different rank.
+  const auto check_current = [&] {
+    check_dense(current, dst_bytes_total);
+    if (current->Dims() != ext_p) {
+      throw std::runtime_error("Invalid shape from composite copy");
+    }
+  };
+  check_current();
+  auto cur_order = perm;
+  for (size_t target = 0; target < r; ++target) {
+    if (cur_order[target] == target) continue;
+    size_t pos = target + 1;
+    while (pos < r && cur_order[pos] != target) ++pos;
+    CHECK_LT(pos, r);
+    current = dispatcher.Call<std::shared_ptr<Tensor>>(
+        {device.type(), "TransposeForward"}, current,
+        static_cast<int64_t>(target), static_cast<int64_t>(pos));
+    std::swap(cur_order[target], cur_order[pos]);
+    std::swap(ext_p[target], ext_p[pos]);
+    check_current();
+  }
+  detail::CopyContiguousSameDevice(dst, *current);
+  return true;
+}
+
+void CopyStridedOnDevice(Tensor& dst, const Tensor& src, Device device) {
+  if (device.IsCPU()) {
+    CopyStridedViaHost(dst, src, device);
+    return;
+  }
+  const size_t n = dst.NumElements();
+  const size_t item_size = kDataTypeToSize.at(dst.Dtype());
+  const auto& dims = dst.Dims();
+  const auto& src_strides = src.Strides();
+  const auto& dst_strides = dst.Strides();
+
+  size_t block_elems = 1;
+  for (size_t i = dims.size(); i-- > 0;) {
+    if (dims[i] == 1) continue;
+    if (src_strides[i] != static_cast<int64_t>(block_elems) ||
+        dst_strides[i] != static_cast<int64_t>(block_elems)) {
+      break;
+    }
+    block_elems *= static_cast<size_t>(dims[i]);
+  }
+  const size_t outer_segments = n / block_elems;
+  constexpr size_t kSmallSegmentLimit = 256;
+  if (outer_segments > kSmallSegmentLimit &&
+      TryMaterializeViaSliceTranspose(dst, src, device)) {
+    return;
+  }
+
+  auto* impl = core::GetDeviceGuardImpl(device.type());
+  auto* stream = impl->GetStream(device);
+  auto* out = static_cast<uint8_t*>(dst.DataPtr());
+  const auto* in = static_cast<const uint8_t*>(src.DataPtr());
+  const size_t block_bytes = block_elems * item_size;
+  for (size_t i = 0; i < n; i += block_elems) {
+    impl->MemcpyAsync(out + dst.ElementOffset(i) * item_size,
+                      in + src.ElementOffset(i) * item_size, block_bytes,
+                      core::MemcpyKind::kD2D, stream);
+  }
+}
+#endif
 
 }  // namespace
 
@@ -232,7 +524,11 @@ void Tensor::CopyFrom(const Tensor& src) {
            src.IsContiguous() || !LayoutConfig::Forced())) {
         kernel->Call<void>(Detach(), src.Detach());
       } else {
+#ifndef USE_CUDA
+        CopyStridedOnDevice(*this, src, dev);
+#else
         CopyStridedViaHost(*this, src, dev);
+#endif
       }
       BumpVersion();
     } else if (!src.IsContiguous()) {

@@ -15,6 +15,12 @@ namespace infini_train::test {
 
 int g_fake_runtime_initialize_count = 0;
 
+void FakeStream::ResetCopyCounters() {
+  d2h_copies = 0;
+  h2d_copies = 0;
+  d2d_copies = 0;
+}
+
 DeferredDownloads::DeferredDownloads(FakeStream* stream) : stream_(stream) {
   stream_->downloads = &pending;
 }
@@ -169,6 +175,13 @@ void FakePrivateUse1GuardImpl::MemcpyAsync(void* dst, const void* src,
   fake->last_copy = ++sequence_;
   if (count > fake->largest_copy) {
     fake->largest_copy = count;
+  }
+  if (kind == core::MemcpyKind::kD2H) {
+    ++fake->d2h_copies;
+  } else if (kind == core::MemcpyKind::kH2D) {
+    ++fake->h2d_copies;
+  } else if (kind == core::MemcpyKind::kD2D) {
+    ++fake->d2d_copies;
   }
   if (fake->downloads && kind == core::MemcpyKind::kD2H) {
     fake->downloads->emplace_back([=] { std::memcpy(dst, src, count); });

@@ -23,6 +23,7 @@
 #include "infini_train/include/nn/init.h"
 #include "infini_train/include/tensor.h"
 
+#include "infini_train/src/kernels/common/strided_blas.h"
 #include "infini_train/src/layout_internal.h"
 
 namespace infini_train {
@@ -109,10 +110,27 @@ std::shared_ptr<Tensor> nn::RotaryCoefficientRows(
 }
 
 bool nn::UseFiveDimensionalGQA(const Tensor &q) {
-  return (q.GetDevice().IsCPU() ||
-          Dispatcher::Instance().HasKernel(
-              {q.GetDevice().type(), "GroupedGemm"})) &&
-         !LayoutConfig::Forced() && detail::UseLayoutViews(q);
+  bool backend_supports_grouped =
+      q.GetDevice().IsCPU() ||
+      Dispatcher::Instance().HasKernel({q.GetDevice().type(), "GroupedGemm"});
+#ifndef USE_CUDA
+  if (!backend_supports_grouped && q.GetDevice().IsPrivateUse1()) {
+    DataType effective_dtype = q.Dtype();
+    const auto ac = GetCurrentAutocastContext();
+    if (ac.enabled &&
+        (effective_dtype == DataType::kFLOAT32 ||
+         effective_dtype == DataType::kFLOAT16 ||
+         effective_dtype == DataType::kBFLOAT16) &&
+        Dispatcher::Instance().SupportsLayoutViews(q.GetDevice().type(),
+                                                   ac.autocast_dtype)) {
+      effective_dtype = ac.autocast_dtype;
+    }
+    backend_supports_grouped = kernels::common::CanUsePrivateUse1StridedGemm(
+        q.GetDevice(), effective_dtype);
+  }
+#endif
+  return backend_supports_grouped && !LayoutConfig::Forced() &&
+         detail::UseLayoutViews(q);
 }
 
 std::shared_ptr<Tensor> nn::AutocastGQAOperand(
@@ -185,6 +203,20 @@ ApplyRotaryEmbedding(const std::shared_ptr<Tensor> &xq,
 
   auto cos = cos_sin->Slice(-1, 0, 1, 1)->Squeeze(-1);  // (1, T, 1, D/2)
   auto sin = cos_sin->Slice(-1, 1, 2, 1)->Squeeze(-1);  // (1, T, 1, D/2)
+
+#ifndef USE_CUDA
+  // Q and K each multiply by both coefficients twice. Pack each constant
+  // once for a dense-only multiplier and reuse it in backward as well.
+  if (freqs_cis->GetDevice().IsPrivateUse1() && !freqs_cis->requires_grad() &&
+      !cos->IsContiguous() &&
+      !Dispatcher::Instance()
+           .GetKernel({freqs_cis->GetDevice().type(), "MulForward"})
+           .Capabilities()
+           .SupportsStridedArgument(1)) {
+    cos = cos->Contiguous();
+    sin = sin->Contiguous();
+  }
+#endif
 
   auto slice_pair = [rotary_interleaved](const std::shared_ptr<Tensor> &x) {
     const auto dim = x->Dims().back();
