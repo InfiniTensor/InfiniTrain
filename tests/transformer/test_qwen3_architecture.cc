@@ -61,7 +61,7 @@ TEST_P(Qwen3ArchitectureTest, QwenStyleModelForward) {
   model->To(GetDevice());
   auto input = std::make_shared<Tensor>(std::vector<int64_t>{2, 4},
                                         DataType::kINT64, GetDevice());
-  input->Fill(1);
+  input->Fill(0);
 
   auto output = (*model)({input});
   ASSERT_EQ(output.size(), 1);
