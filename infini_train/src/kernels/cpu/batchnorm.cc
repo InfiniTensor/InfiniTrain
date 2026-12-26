@@ -202,6 +202,84 @@ BatchNorm2dBackward(const std::shared_ptr<Tensor> &grad_output,
   return {grad_input, grad_weight, grad_bias};
 }
 
+std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
+           std::shared_ptr<Tensor>>
+BatchNorm2dActForward(const std::shared_ptr<Tensor> &input,
+                      const std::shared_ptr<Tensor> &weight,
+                      const std::shared_ptr<Tensor> &bias,
+                      const std::shared_ptr<Tensor> &running_mean,
+                      const std::shared_ptr<Tensor> &running_var, bool training,
+                      float momentum, float eps, int act_type) {
+  auto [output, save_mean, save_invstd] = BatchNorm2dForward(
+      input, weight, bias, running_mean, running_var, training, momentum, eps);
+  if (act_type == 1 || act_type == 2) {
+    float *y = static_cast<float *>(output->DataPtr());
+    const int64_t numel = static_cast<int64_t>(output->NumElements());
+#pragma omp parallel for
+    for (int64_t i = 0; i < numel; ++i) {
+      float v = y[i];
+      if (act_type == 1) {
+        y[i] = v > 0.0f ? v : 0.0f;
+      } else {
+        y[i] = v < 0.0f ? 0.0f : (v > 6.0f ? 6.0f : v);
+      }
+    }
+  }
+  return {output, save_mean, save_invstd};
+}
+
+std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
+           std::shared_ptr<Tensor>>
+BatchNorm2dActBackward(const std::shared_ptr<Tensor> &grad_output,
+                       const std::shared_ptr<Tensor> &input,
+                       const std::shared_ptr<Tensor> &weight,
+                       const std::shared_ptr<Tensor> &bias,
+                       const std::shared_ptr<Tensor> &save_mean,
+                       const std::shared_ptr<Tensor> &save_invstd,
+                       bool training, int act_type) {
+  if (act_type == 0) {
+    return BatchNorm2dBackward(grad_output, input, weight, save_mean,
+                               save_invstd, training);
+  }
+  CHECK_EQ(static_cast<int>(input->Dtype()),
+           static_cast<int>(DataType::kFLOAT32));
+  const auto shape = nn::ValidateNCHW(input, "CPU BatchNorm2dActBackward");
+  const int64_t n = shape.n;
+  const int64_t c = shape.c;
+  const int64_t hw = shape.h * shape.w;
+
+  auto masked_dy =
+      std::make_shared<Tensor>(grad_output->Dims(), DataType::kFLOAT32);
+  const float *dy = static_cast<const float *>(grad_output->DataPtr());
+  const float *x = static_cast<const float *>(input->DataPtr());
+  const float *gamma =
+      weight ? static_cast<const float *>(weight->DataPtr()) : nullptr;
+  const float *beta =
+      bias ? static_cast<const float *>(bias->DataPtr()) : nullptr;
+  const float *mean_ptr = static_cast<const float *>(save_mean->DataPtr());
+  const float *invstd_ptr = static_cast<const float *>(save_invstd->DataPtr());
+  float *mdy = static_cast<float *>(masked_dy->DataPtr());
+
+#pragma omp parallel for
+  for (int64_t ch = 0; ch < c; ++ch) {
+    const float mean_val = mean_ptr[ch];
+    const float invstd_val = invstd_ptr[ch];
+    const float g = gamma != nullptr ? gamma[ch] : 1.0f;
+    const float b = beta != nullptr ? beta[ch] : 0.0f;
+    for (int64_t ni = 0; ni < n; ++ni) {
+      const int64_t base = (ni * c + ch) * hw;
+      for (int64_t s = 0; s < hw; ++s) {
+        const float bn_v = (x[base + s] - mean_val) * invstd_val * g + b;
+        const bool keep =
+            (act_type == 1) ? (bn_v > 0.0f) : (bn_v > 0.0f && bn_v < 6.0f);
+        mdy[base + s] = keep ? dy[base + s] : 0.0f;
+      }
+    }
+  }
+  return BatchNorm2dBackward(masked_dy, input, weight, save_mean, save_invstd,
+                             training);
+}
+
 }  // namespace infini_train::kernels::cpu
 
 #define REGISTER_CPU_BATCHNORM_KERNEL(kernel_name)                     \
@@ -210,5 +288,7 @@ BatchNorm2dBackward(const std::shared_ptr<Tensor> &grad_output,
 
 REGISTER_CPU_BATCHNORM_KERNEL(BatchNorm2dForward)
 REGISTER_CPU_BATCHNORM_KERNEL(BatchNorm2dBackward)
+REGISTER_CPU_BATCHNORM_KERNEL(BatchNorm2dActForward)
+REGISTER_CPU_BATCHNORM_KERNEL(BatchNorm2dActBackward)
 
 #undef REGISTER_CPU_BATCHNORM_KERNEL
