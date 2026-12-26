@@ -16,7 +16,9 @@
 
 #include "glog/logging.h"
 
+#include "infini_train/include/autograd/activations.h"
 #include "infini_train/include/autograd/function.h"
+#include "infini_train/include/autograd/normalization.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/nn/init.h"
 #include "infini_train/include/nn/modules/activations.h"
@@ -26,6 +28,8 @@
 #include "infini_train/include/nn/modules/normalization.h"
 #include "infini_train/include/nn/modules/pooling.h"
 #include "infini_train/include/tensor.h"
+#include "infini_train/include/utils/global_module_hook_registry.h"
+#include "infini_train/include/utils/precision_check_config.h"
 
 namespace infini_train::vision {
 
@@ -114,9 +118,25 @@ std::vector<std::shared_ptr<Tensor>> BasicBlock::Forward(
   auto x = input_tensors[0];
   auto identity = x;
 
+  const bool allow_fusion =
+      !utils::GlobalModuleHookRegistry::Instance().HasModuleBackwardHooks() &&
+      utils::PrecisionCheckEnv::Instance().GetConfig().level ==
+          utils::PrecisionCheckLevel::kOff;
+
   auto out = (*modules_["conv1"])({x});
-  out = (*modules_["bn1"])(out);
-  out = (*modules_["relu"])(out);
+  auto &bn1_mod = modules_["bn1"];
+  auto &relu_mod = modules_["relu"];
+  if (allow_fusion && !bn1_mod->HasLocalHooks() && !relu_mod->HasLocalHooks()) {
+    if (auto *bn1 = dynamic_cast<nn::BatchNorm2d *>(bn1_mod.get())) {
+      out = bn1->ForwardWithAct(out, autograd::BatchNormAct::kReLU);
+    } else {
+      out = (*bn1_mod)(out);
+      out = (*relu_mod)(out);
+    }
+  } else {
+    out = (*bn1_mod)(out);
+    out = (*relu_mod)(out);
+  }
   out = (*modules_["conv2"])(out);
   out = (*modules_["bn2"])(out);
 
@@ -124,8 +144,13 @@ std::vector<std::shared_ptr<Tensor>> BasicBlock::Forward(
     identity = (*modules_["downsample"])({x})[0];
   }
 
+  if (allow_fusion && !relu_mod->HasLocalHooks() &&
+      out[0]->Dims() == identity->Dims() &&
+      out[0]->Dtype() == identity->Dtype()) {
+    return std::make_shared<autograd::AddReLU>()->Apply({out[0], identity});
+  }
   auto sum = out[0] + identity;
-  return (*modules_["relu"])({sum});
+  return (*relu_mod)({sum});
 }
 
 CifarResNet18::CifarResNet18(int64_t num_classes, float bn_eps,
@@ -188,8 +213,23 @@ std::vector<std::shared_ptr<Tensor>> CifarResNet18::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1U);
   auto x = (*modules_["conv1"])(input_tensors);
-  x = (*modules_["bn1"])(x);
-  x = (*modules_["relu"])(x);
+  const bool allow_fusion =
+      !utils::GlobalModuleHookRegistry::Instance().HasModuleBackwardHooks() &&
+      utils::PrecisionCheckEnv::Instance().GetConfig().level ==
+          utils::PrecisionCheckLevel::kOff;
+  auto &bn1_mod = modules_["bn1"];
+  auto &relu_mod = modules_["relu"];
+  if (allow_fusion && !bn1_mod->HasLocalHooks() && !relu_mod->HasLocalHooks()) {
+    if (auto *bn1 = dynamic_cast<nn::BatchNorm2d *>(bn1_mod.get())) {
+      x = bn1->ForwardWithAct(x, autograd::BatchNormAct::kReLU);
+    } else {
+      x = (*bn1_mod)(x);
+      x = (*relu_mod)(x);
+    }
+  } else {
+    x = (*bn1_mod)(x);
+    x = (*relu_mod)(x);
+  }
   x = (*modules_["layer1"])(x);
   x = (*modules_["layer2"])(x);
   x = (*modules_["layer3"])(x);
