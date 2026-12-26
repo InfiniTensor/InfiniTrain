@@ -325,6 +325,7 @@ class Add : public Function {
  private:
   std::vector<int64_t> a_dims_;
   std::vector<int64_t> b_dims_;
+  bool can_alias_grad_ = false;
 };
 
 class AddScalar : public Function {

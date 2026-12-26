@@ -52,6 +52,7 @@ class Conv2d : public Function {
   std::vector<int64_t> weight_dims_;
   DataType weight_dtype_ = DataType::kFLOAT32;
   DataType bias_dtype_ = DataType::kFLOAT32;
+  std::shared_ptr<Tensor> saved_weight_cast_;
 };
 
 }  // namespace infini_train::autograd

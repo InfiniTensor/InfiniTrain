@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <vector>
 
@@ -10,6 +11,12 @@ class Tensor;
 }
 
 namespace infini_train::autograd {
+enum class BatchNormAct : int8_t {
+  kNone = 0,
+  kReLU = 1,
+  kReLU6 = 2,
+};
+
 class LayerNorm : public Function {
  public:
   static constexpr char kType[] = "LayerNormFunction";
@@ -34,7 +41,8 @@ class BatchNorm2d : public Function {
 
   BatchNorm2d(std::shared_ptr<Tensor> running_mean,
               std::shared_ptr<Tensor> running_var, bool training,
-              float momentum, float eps);
+              float momentum, float eps,
+              BatchNormAct act = BatchNormAct::kNone);
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
@@ -51,5 +59,6 @@ class BatchNorm2d : public Function {
   bool affine_ = true;
   float momentum_ = 0.1f;
   float eps_ = 1e-5f;
+  BatchNormAct act_ = BatchNormAct::kNone;
 };
 }  // namespace infini_train::autograd

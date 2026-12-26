@@ -69,4 +69,22 @@ class ReLU6 : public Function {
   std::vector<std::shared_ptr<Tensor>> Backward(
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 };
+
+class AddReLU : public Function {
+ public:
+  static constexpr char kType[] = "AddReLUFunction";
+
+  AddReLU() : Function(kType) {}
+
+  std::vector<std::shared_ptr<Tensor>> Forward(
+      const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
+  void SetupContext(
+      const std::vector<std::shared_ptr<Tensor>> &input_tensors,
+      const std::vector<std::shared_ptr<Tensor>> &output_tensors) override;
+  std::vector<std::shared_ptr<Tensor>> Backward(
+      const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
+
+ private:
+  bool can_alias_grad_ = false;
+};
 }  // namespace infini_train::autograd
