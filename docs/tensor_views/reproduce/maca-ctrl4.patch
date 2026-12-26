@@ -1,0 +1,43 @@
+diff --git a/integrations/maca/bias.maca b/integrations/maca/bias.maca
+index 5c85fadfe7b4ce90bdd5e7e6a1f82f9ba0c81524..7cc09e85ace85715c05f0d0c67b2cd2e6909a2ab 100644
+--- a/integrations/maca/bias.maca
++++ b/integrations/maca/bias.maca
+@@ -48,13 +48,34 @@ __global__ void SumAddColumns(const float *dy, float *da, float *db,
+         sum += g;
+       }
+     } else {
+-      // Independent dense control. Sum each short vector bias in source
+-      // order with an FP64 residual, without a parallel tree or atomics.
++      // One thread owns one column. Use three fixed traversals within
++      // consecutive strips so that all lanes still read adjacent columns.
++      // The median rejects an outlying sweep without relying on atomic order.
++      constexpr size_t kStrip = 16;
++      const size_t full = rows - rows % kStrip;
++      float alternate = 0.f, rotated = 0.f;
++      double energy = 0.0;
+       for (size_t r = 0; r < rows; ++r) {
+         const size_t i = r * columns + col;
+-        da[i] = dy[i];
++        const float g = dy[i];
++        da[i] = g;
++        energy += double(g) * g;
++        const size_t rev = (r < full && (r & kStrip)) ? r ^ (kStrip - 1) : r;
++        const size_t swap = r < full ? r ^ (kStrip / 2) : r;
++        sum = __fadd_rn(sum, g);
++        alternate = __fadd_rn(alternate, dy[rev * columns + col]);
++        rotated = __fadd_rn(rotated, dy[swap * columns + col]);
++      }
++      const float low = fminf(sum, alternate), high = fmaxf(sum, alternate);
++      const double spread = double(fmaxf(high, rotated)) - fminf(low, rotated);
++      sum = fmaxf(low, fminf(high, rotated));
++      // Use a scale-relative guard. Revisit only columns whose three sums
++      // disagree appreciably or cancel to the scale of FP32 rounding.
++      const double scale = 0x1p-24 * sqrt(energy);
++      if (!isfinite(sum) || spread > 8 * scale ||
++          (energy > 0.0 && fabsf(sum) <= rows * scale)) {
++        sum = CompensatedBias(dy, rows, columns, col);
+       }
+-      sum = CompensatedBias(dy, rows, columns, col);
+     }
+     db[col] = sum;
+   }

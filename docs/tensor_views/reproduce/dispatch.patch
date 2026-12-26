@@ -1,0 +1,48 @@
+diff --git a/infini_train/include/dispatcher.h b/infini_train/include/dispatcher.h
+index ffcdfa24e8513c514dedf86c30bb141d73b0060d..8c16c5114fb04c691260708ece841b4853ad5278 100644
+--- a/infini_train/include/dispatcher.h
++++ b/infini_train/include/dispatcher.h
+@@ -90,6 +90,17 @@ class Dispatcher {
+
+   const KernelFunction &GetKernel(KeyT key) const;
+
++  // Optional layout-aware variants use the same signature as the provider.
++  // They may delegate unsupported inputs to GetDefaultKernel without recursion.
++  // Both registrations are independent of static initialization order.
++  const KernelFunction &GetDefaultKernel(KeyT key) const;
++  template <typename FuncT>
++  void RegisterLayoutVariant(const KeyT &key, FuncT kernel) {
++    auto [it, inserted] = layout_variants_.try_emplace(key, kernel);
++    CHECK(inserted) << "Duplicate layout variant for " << key.second;
++    it->second.SetName(it->first.second);
++  }
++
+   template <typename FuncT>
+   void Register(const KeyT &key, FuncT &&kernel) {
+     CHECK(!key_to_kernel_map_.contains(key))
+@@ -110,6 +121,7 @@ class Dispatcher {
+
+  private:
+   std::map<KeyT, KernelFunction> key_to_kernel_map_;
++  std::map<KeyT, KernelFunction> layout_variants_;
+ };
+
+ }  // namespace infini_train
+diff --git a/infini_train/src/dispatcher.cc b/infini_train/src/dispatcher.cc
+index 8a81a2459f2a6390dc59e2e1e1dbf9c9725ea67c..f7824f2d7e92e2aea7099f7da012fa7aff38cdb1 100644
+--- a/infini_train/src/dispatcher.cc
++++ b/infini_train/src/dispatcher.cc
+@@ -47,6 +47,13 @@ bool Dispatcher::HasKernel(const KeyT &key) const {
+ }
+
+ const KernelFunction &Dispatcher::GetKernel(KeyT key) const {
++  const auto &provider = GetDefaultKernel(key);
++  if (layout_variants_.empty()) return provider;
++  auto variant = layout_variants_.find(key);
++  return variant == layout_variants_.end() ? provider : variant->second;
++}
++
++const KernelFunction &Dispatcher::GetDefaultKernel(KeyT key) const {
+   CHECK(key_to_kernel_map_.contains(key))
+       << "Kernel not found: " << key.second
+       << " on device: " << static_cast<int>(key.first);

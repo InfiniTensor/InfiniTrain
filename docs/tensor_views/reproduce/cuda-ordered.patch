@@ -1,0 +1,345 @@
+diff --git a/infini_train/src/kernels/cuda/elementwise.cu b/infini_train/src/kernels/cuda/elementwise.cu
+index 6b27f12d98107b4cba66eaa561eef59b829237e8..91013b1b775fe588c04c5e7b7a210e2087fb1c25 100644
+--- a/infini_train/src/kernels/cuda/elementwise.cu
++++ b/infini_train/src/kernels/cuda/elementwise.cu
+@@ -1391,11 +1391,176 @@ std::shared_ptr<Tensor> AddForward(const std::shared_ptr<Tensor> &a,
+            , INFINI_ALL_FLOATING_TYPES)
+ }
+
++// An intermediate FP32 overflow can disappear in the mathematical sum.
++// Revisit only nonfinite or cancelled columns. Compensate finite terms so
++// an input much smaller than the double accumulator is not lost again.
++__device__ __noinline__ float RecoverColumn(const float *dy, size_t rows,
++                                            size_t cols, size_t col) {
++  double sum = 0.0, correction = 0.0;
++  for (size_t row = 0; row < rows; ++row) {
++    const double x = dy[row * cols + col];
++    const double next = sum + x;
++    if (isfinite(next)) {
++      correction += fabs(sum) >= fabs(x) ? (sum - next) + x : (x - next) + sum;
++    }
++    sum = next;
++  }
++  return static_cast<float>(sum + correction);
++}
++
++// A leading broadcast over a dense suffix is a column reduction. Assign each
++// column to one thread, retaining input order and writing both gradients once.
++template <bool Symmetric>
++__global__ void AddRowsBackward(const float *__restrict__ dy,
++                                float *__restrict__ dx, float *__restrict__ db,
++                                size_t rows, size_t cols) {
++  // The two gradients are fresh allocations. Prefetch independent rows
++  // before consuming them in the original, strictly sequential FP32 order.
++  constexpr size_t kBatch = 32;
++  for (size_t col = size_t(blockIdx.x) * blockDim.x + threadIdx.x; col < cols;
++       col += size_t(gridDim.x) * blockDim.x) {
++    float sum = 0.0f;
++    bool active = false;
++    size_t row = 0;
++#pragma unroll 1
++    for (; row + kBatch <= rows; row += kBatch) {
++      float data[kBatch];
++      const size_t base = row * cols + col;
++#pragma unroll
++      for (int j = 0; j < kBatch; ++j) data[j] = dy[base + j * cols];
++#pragma unroll
++      for (int j = 0; j < kBatch; ++j) {
++        dx[base + j * cols] = data[j];
++        active |= data[j] != 0.0f;
++        sum += data[j];
++      }
++    }
++#pragma unroll 4
++    for (; row < rows; ++row) {
++      const size_t i = row * cols + col;
++      const float g = dy[i];
++      dx[i] = g;
++      active |= g != 0.0f;
++      sum += g;
++    }
++    bool recover = !isfinite(sum);
++    if constexpr (Symmetric) {
++      // Symmetrize the order-dependent FP32 reduction of a dense bias.
++      // The midpoint is unchanged by reversing the rows. Widen before
++      // adding to avoid overflowing when both finite sums are large.
++      float reverse = 0.0f;
++#pragma unroll 8
++      for (size_t r = rows; r != 0; --r) {
++        reverse = __fadd_rn(reverse, dy[(r - 1) * cols + col]);
++      }
++      recover |= !isfinite(reverse);
++      if (!recover) {
++        sum = static_cast<float>((double(sum) + double(reverse)) * 0.5);
++      }
++    }
++    db[col] = recover || (active && sum == 0.0f)
++                  ? RecoverColumn(dy, rows, cols, col)
++                  : sum;
++  }
++}
++
++// Use disjoint column tiles with a fixed reduction tree for long rows.
++// Eight adjacent floats fill one 32-byte sector. All lanes, including the
++// tail of the last tile, participate in the barriers.
++constexpr int kTileCols = 8;
++constexpr int kRowWorkers = 32;
++__global__ void AddRowsTiledBackward(const float *dy, float *dx, float *db,
++                                     size_t rows, size_t cols) {
++  __shared__ float partial[kRowWorkers][kTileCols];
++  const int x = threadIdx.x;
++  const int y = threadIdx.y;
++  for (size_t tile = blockIdx.x * size_t(kTileCols); tile < cols;
++       tile += gridDim.x * size_t(kTileCols)) {
++    const size_t col = tile + x;
++    float sum = 0.0f;
++    bool active = false;
++    if (col < cols) {
++#pragma unroll 8
++      for (size_t row = y; row < rows; row += kRowWorkers) {
++        const size_t i = row * cols + col;
++        const float g = dy[i];
++        dx[i] = g;
++        active |= g != 0.0f;
++        sum += g;
++      }
++    }
++    partial[y][x] = sum;
++    const bool nonzero_tile = __syncthreads_or(active);
++#pragma unroll
++    for (int step = kRowWorkers / 2; step; step /= 2) {
++      if (step != kRowWorkers / 2) __syncthreads();
++      if (y < step) partial[y][x] += partial[y + step][x];
++    }
++    if (!y && col < cols) {
++      const float value = partial[0][x];
++      db[col] = !isfinite(value) || (nonzero_tile && value == 0.0f)
++                    ? RecoverColumn(dy, rows, cols, col)
++                    : value;
++    }
++    __syncthreads();
++  }
++}
++
++// A bias [C], [1,C] or [1,1,C] has the same dense suffix. Reject
++// interior broadcast axes because they cannot be reduced as whole rows.
++static bool IsRowBroadcast(const std::vector<int64_t> &shape,
++                           const std::vector<int64_t> &bias) {
++  if (bias.empty() || bias.size() > shape.size() || bias == shape) return false;
++  const auto first =
++      std::find_if(bias.begin(), bias.end(), [](int64_t d) { return d != 1; });
++  return std::equal(first, bias.end(), shape.end() - (bias.end() - first));
++}
++
++template <bool Symmetric>
++static std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>
++AddBackwardImpl(const std::shared_ptr<Tensor> &grad_output,
++                const std::vector<int64_t> &a_dims,
++                const std::vector<int64_t> &b_dims) {
++  if (grad_output->Dtype() == DataType::kFLOAT32 &&
++      grad_output->IsContiguous() && grad_output->NumElements() &&
++      a_dims == grad_output->Dims() && IsRowBroadcast(a_dims, b_dims)) {
++    const auto device = grad_output->GetDevice();
++    auto dx = std::make_shared<Tensor>(a_dims, DataType::kFLOAT32, device);
++    auto db = std::make_shared<Tensor>(b_dims, DataType::kFLOAT32, device);
++    auto *stream = core::GetDeviceGuardImpl(device.type())->GetStream(device);
++    const auto cu_stream =
++        dynamic_cast<core::cuda::CudaStream *>(stream)->cuda_stream();
++    const auto cols = db->NumElements();
++    const auto rows = grad_output->NumElements() / cols;
++    const auto *dy_ptr = static_cast<const float *>(grad_output->DataPtr());
++    auto *dx_ptr = static_cast<float *>(dx->DataPtr());
++    auto *db_ptr = static_cast<float *>(db->DataPtr());
++    // For short reductions a single owner avoids the shared-memory tree.
++    if (rows <= kTileCols * kRowWorkers) {
++      const int blocks = std::min<size_t>((cols + 31) / 32, 65535);
++      AddRowsBackward<Symmetric>
++          <<<blocks, 32, 0, cu_stream>>>(dy_ptr, dx_ptr, db_ptr, rows, cols);
++    } else {
++      const int blocks =
++          std::min<size_t>((cols + kTileCols - 1) / kTileCols, 65535);
++      AddRowsTiledBackward<<<blocks, dim3(kTileCols, kRowWorkers), 0,
++                             cu_stream>>>(dy_ptr, dx_ptr, db_ptr, rows, cols);
++    }
++    CUDA_CHECK(cudaGetLastError());
++    return {dx, db};
++  }
++  auto fn = [] __device__(auto x, auto y) { return decltype(x){1}; };
++  return BinaryBackward(grad_output, nullptr, nullptr, a_dims, b_dims, fn, fn);
++}
++
+ std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> AddBackward(
+     const std::shared_ptr<Tensor> &grad_output,
+     const std::vector<int64_t> &a_dims, const std::vector<int64_t> &b_dims) {
+-  auto fn = [] __device__(auto x, auto y) { return decltype(x){1}; };
+-  return BinaryBackward(grad_output, nullptr, nullptr, a_dims, b_dims, fn, fn);
++  if (b_dims.size() == 1 && a_dims.size() >= 2 &&
++      a_dims.back() == b_dims.front()) {
++    return AddBackwardImpl<true>(grad_output, a_dims, b_dims);
++  }
++  return AddBackwardImpl<false>(grad_output, a_dims, b_dims);
+ }
+
+ std::shared_ptr<Tensor> AddScalarForward(const std::shared_ptr<Tensor> &a,
+@@ -1443,9 +1608,74 @@ std::shared_ptr<Tensor> MulForward(const std::shared_ptr<Tensor> &a,
+            , INFINI_ALL_FLOATING_TYPES)
+ }
+
++// Assign the complete reduction for a scale factor to one block. A scale
++// can be shared across rows (channel weights) or across columns (row norms).
++template <bool ByRow, int Factors, int Workers>
++__global__ void MulScaleGrad(const float *dy, const float *x, const float *w,
++                             float *dx, float *dw, size_t factors,
++                             size_t span) {
++  __shared__ float partial[Workers][Factors];
++  const int f = threadIdx.x, lane = threadIdx.y;
++  for (size_t tile = size_t(blockIdx.x) * Factors; tile < factors;
++       tile += size_t(gridDim.x) * Factors) {
++    const size_t owner = tile + f;
++    float sum = 0.0f;
++    if (owner < factors) {
++      const float scale = w[owner];
++      for (size_t j = lane; j < span; j += Workers) {
++        const size_t i = ByRow ? owner * span + j : j * factors + owner;
++        const float g = dy[i];
++        dx[i] = g * scale;
++        sum += __fmul_rn(g, x[i]);
++      }
++    }
++    partial[lane][f] = sum;
++#pragma unroll
++    for (int stride = Workers / 2; stride > 0; stride /= 2) {
++      __syncthreads();
++      if (lane < stride) partial[lane][f] += partial[lane + stride][f];
++    }
++    if (lane == 0 && owner < factors) dw[owner] = partial[0][f];
++    __syncthreads();
++  }
++}
++
+ std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> MulBackward(
+     const std::shared_ptr<Tensor> &grad_output,
+     const std::shared_ptr<Tensor> &a, const std::shared_ptr<Tensor> &b) {
++  const auto &shape = a->Dims(), &scale = b->Dims();
++  const bool by_row = !shape.empty() && shape.size() == scale.size() &&
++                      shape.back() > 1 && scale.back() == 1 &&
++                      std::equal(shape.begin(), shape.end() - 1, scale.begin());
++  if (grad_output->Dtype() == DataType::kFLOAT32 &&
++      a->Dtype() == DataType::kFLOAT32 && b->Dtype() == DataType::kFLOAT32 &&
++      grad_output->NumElements() && grad_output->Dims() == shape &&
++      grad_output->IsContiguous() && a->IsContiguous() && b->IsContiguous() &&
++      (by_row || IsRowBroadcast(shape, scale))) {
++    const auto device = grad_output->GetDevice();
++    auto dx = std::make_shared<Tensor>(shape, DataType::kFLOAT32, device);
++    auto dw = std::make_shared<Tensor>(scale, DataType::kFLOAT32, device);
++    auto *stream = core::GetDeviceGuardImpl(device.type())->GetStream(device);
++    const auto cu =
++        dynamic_cast<core::cuda::CudaStream *>(stream)->cuda_stream();
++    const size_t count = b->NumElements(), span = a->NumElements() / count;
++    const auto *dy = static_cast<const float *>(grad_output->DataPtr());
++    const auto *x = static_cast<const float *>(a->DataPtr());
++    const auto *w = static_cast<const float *>(b->DataPtr());
++    auto *gx = static_cast<float *>(dx->DataPtr());
++    auto *gw = static_cast<float *>(dw->DataPtr());
++    if (by_row) {
++      const int blocks = std::min<size_t>(count, 65535);
++      MulScaleGrad<true, 1, 256>
++          <<<blocks, dim3(1, 256), 0, cu>>>(dy, x, w, gx, gw, count, span);
++    } else {
++      const int blocks = std::min<size_t>((count + 7) / 8, 65535);
++      MulScaleGrad<false, 8, 32>
++          <<<blocks, dim3(8, 32), 0, cu>>>(dy, x, w, gx, gw, count, span);
++    }
++    CUDA_CHECK(cudaGetLastError());
++    return {dx, dw};
++  }
+   DISPATCH_WITH_DEFAULT(
+       grad_output->Dtype(), return BinaryBackward(
+                                 grad_output, a, b, a->Dims(), b->Dims(),
+diff --git a/infini_train/src/kernels/cuda/embedding.cu b/infini_train/src/kernels/cuda/embedding.cu
+index 7758db3c874280ee87bbf364101de1968d284e56..fed730330ee37963fb0078b6852a68717d529266 100644
+--- a/infini_train/src/kernels/cuda/embedding.cu
++++ b/infini_train/src/kernels/cuda/embedding.cu
+@@ -1,5 +1,8 @@
++#include <cstdint>
+ #include <memory>
+
++#include <cub/block/block_scan.cuh>
++
+ #include "infini_train/include/common/cuda/common_cuda.h"
+ #include "infini_train/include/core/runtime/device_guard.h"
+ #include "infini_train/include/dispatcher.h"
+@@ -98,6 +101,53 @@ __global__ void EmbeddingBackwardKernel(const int64_t *input_ptr,
+   }
+ }
+
++// Groups of 32 candidate positions produce one ballot each. Compact their
++// set bits in input order so even a highly repeated token has an ordered
++// sum with independent loads. Only the first occurrence writes the row.
++// With an index, store the row at the owner's token position instead.
++constexpr int kSparseTokens = 8192;
++__global__ void EmbeddingSparseBackward(const int64_t *ids, const float *dy,
++                                        float *dw, int tokens, int64_t width,
++                                        int64_t vocab, int32_t *index) {
++  const int pos = blockIdx.x;
++  const int64_t row = ids[pos];
++  if (row < 0 || row >= vocab) return;
++  using Scan = cub::BlockScan<int, 256>;
++  __shared__ Scan::TempStorage storage;
++  __shared__ unsigned matches[kSparseTokens / 32];
++  __shared__ unsigned short offsets[kSparseTokens];
++  bool earlier = false;
++  const int tid = threadIdx.x;
++  for (int start = 0; start < tokens; start += blockDim.x) {
++    const int i = start + tid;
++    const bool hit = i < tokens && ids[i] == row;
++    earlier |= hit && i < pos;
++    const unsigned mask = __ballot_sync(0xffffffffu, hit);
++    if (tid % 32 == 0) matches[i / 32] = mask;
++  }
++  if (__syncthreads_or(earlier)) return;
++  unsigned bits = tid * 32 < tokens ? matches[tid] : 0;
++  int cursor, count;
++  Scan(storage).ExclusiveSum(__popc(bits), cursor, count);
++  while (bits) {
++    offsets[cursor++] = tid * 32 + __ffs(bits) - 1;
++    bits &= bits - 1;
++  }
++  __syncthreads();
++  if (index && tid == 0) index[row] = pos;
++  auto *dst = dw + (index ? pos : row) * width;
++  for (int64_t col = tid; col < width; col += blockDim.x) {
++    float sum = 0.0f;
++    int i = 0;
++    for (; i + 7 < count; i += 8) {
++#pragma unroll
++      for (int k = 0; k < 8; ++k) sum += dy[offsets[i + k] * width + col];
++    }
++    for (; i < count; ++i) sum += dy[offsets[i] * width + col];
++    dst[col] = sum;
++  }
++}
++
+ std::shared_ptr<Tensor> EmbeddingBackward(
+     const std::shared_ptr<Tensor> &input,
+     const std::vector<int64_t> &weight_dims,
+@@ -123,6 +173,19 @@ std::shared_ptr<Tensor> EmbeddingBackward(
+   auto grad_weight =
+       std::make_shared<Tensor>(weight_dims, dtype, grad_output->GetDevice());
+   const int num_tokens = input->NumElements();
++  if (dtype == DataType::kFLOAT32 && input->IsContiguous() &&
++      grad_output->IsContiguous() && input->NumElements() > 0 &&
++      input->NumElements() <= kSparseTokens && vocab_size > 0 &&
++      embedding_dim > 0) {
++    auto *dw = static_cast<float *>(grad_weight->DataPtr());
++    CUDA_CHECK(cudaMemsetAsync(dw, 0, grad_weight->SizeInBytes(), cuda_stream));
++    EmbeddingSparseBackward<<<num_tokens, 256, 0, cuda_stream>>>(
++        static_cast<const int64_t *>(input->DataPtr()),
++        static_cast<const float *>(grad_output->DataPtr()), dw, num_tokens,
++        embedding_dim, vocab_size, nullptr);
++    CUDA_CHECK(cudaGetLastError());
++    return grad_weight;
++  }
+   const int threads_per_block = 256;
+   const int num_blocks =
+       (num_tokens + threads_per_block - 1) / threads_per_block;

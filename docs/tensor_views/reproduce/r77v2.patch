@@ -1,0 +1,139 @@
+diff --git a/infini_train/include/tensor.h b/infini_train/include/tensor.h
+index 6df2ea9bc14670060cd3cb317139f9f38798fe3f..1a93d68315a425c055cbc3d3a186c14e29658d77 100644
+--- a/infini_train/include/tensor.h
++++ b/infini_train/include/tensor.h
+@@ -94,8 +94,15 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
+
+   const std::vector<int64_t> &Dims() const;
+   const std::vector<int64_t> &Strides() const;
++  // Both the offset and total storage capacity are measured in elements.
+   size_t StorageOffset() const;
++  size_t StorageSize() const;
+   bool SharesStorage(const Tensor &other) const;
++
++  // Return immutable row data for readers that can consume it without
++  // allocating a dense gradient. An empty pair requests the dense path.
++  std::pair<std::shared_ptr<const Tensor>, std::shared_ptr<const Tensor>>
++  IndexedRowsForRead() const;
+   // Metadata-only primitives used inside autograd Functions.
+   std::shared_ptr<Tensor> Alias(const std::vector<int64_t> &sizes,
+                                 const std::vector<int64_t> &strides,
+diff --git a/infini_train/src/tensor.cc b/infini_train/src/tensor.cc
+index b58a1d812dc0c53ba4404258352c2324eeb71d58..08597bcd73ed17970e7626062477fc3328e27ee4 100644
+--- a/infini_train/src/tensor.cc
++++ b/infini_train/src/tensor.cc
+@@ -127,6 +127,11 @@ std::shared_ptr<Tensor> Tensor::FromIndexedRows(
+   return result;
+ }
+
++std::pair<std::shared_ptr<const Tensor>, std::shared_ptr<const Tensor>>
++Tensor::IndexedRowsForRead() const {
++  return TryGetIndexedRows();
++}
++
+ IndexedRows Tensor::TryGetIndexedRows() const {
+   if (offset_ || !IsContiguous() || dims_.size() != 2) return {};
+   auto *storage = dynamic_cast<IndexedRowBuffer *>(buffer_.get());
+diff --git a/infini_train/src/tensor_layout.cc b/infini_train/src/tensor_layout.cc
+index b227596c958f60984a60a8ae5c710faecbea7144..3c4cb562d8850b6a4e7eecb29a1bd5ffce4c4500 100644
+--- a/infini_train/src/tensor_layout.cc
++++ b/infini_train/src/tensor_layout.cc
+@@ -186,9 +186,12 @@ std::shared_ptr<Tensor> Slice(const Tensor &t, const Shape &starts,
+     offset = Plus(offset, Product(start, strides[i]));
+     strides[i] = Product(strides[i], steps[i]);
+   }
+-  // Empty views have no addressable element. Clamp an otherwise past-end
+-  // offset.
+-  if (!Numel(sizes)) offset = 0;
++  // Preserve the start of an empty slice. A stepped parent can put its
++  // logical end beyond the allocation. Keep DataPtr() at most one past it.
++  if (!Numel(sizes)) {
++    const size_t available = t.StorageSize() - t.StorageOffset();
++    return t.Alias(sizes, strides, std::min<size_t>(offset, available));
++  }
+   return t.Alias(sizes, strides, offset);
+ }
+
+@@ -274,6 +277,9 @@ const std::vector<int64_t> &Tensor::Strides() const { return strides_; }
+ size_t Tensor::StorageOffset() const {
+   return offset_ / kDataTypeToSize.at(dtype_);
+ }
++size_t Tensor::StorageSize() const {
++  return buffer_->Size() / kDataTypeToSize.at(dtype_);
++}
+ bool Tensor::SharesStorage(const Tensor &other) const {
+   return buffer_ == other.buffer_;
+ }
+diff --git a/tests/tensor/test_tensor.cc b/tests/tensor/test_tensor.cc
+index eb10cf8f1ef2de56a1679ae1e6917651e707240c..db37cf7a0380b013bd1c78e66a5d292b54ccdc79 100644
+--- a/tests/tensor/test_tensor.cc
++++ b/tests/tensor/test_tensor.cc
+@@ -26,6 +26,17 @@ using namespace infini_train;
+
+ class TensorOpTest : public infini_train::test::InfiniTrainTest {};
+
++TEST_P(TensorOpTest, ReductionKeepsTrailingColumnsIndependent) {
++  const float data[]{2, 1, -5, 3, -2, 4, 0, 8, 6, -4, 7, 5};
++  auto x = std::make_shared<Tensor>(data, std::vector<int64_t>{2, 2, 3},
++                                    DataType::kFLOAT32, GetDevice());
++  test::ExpectTensorFloatEqual(x->Sum(1), {5, -1, -1, -4, 15, 11});
++  test::ExpectTensorFloatEqual(x->Mean(-2, true),
++                               {2.5f, -0.5f, -0.5f, -2, 7.5f, 5.5f});
++  test::ExpectTensorFloatEqual(x->Min(1), {2, -2, -5, -4, 7, 5});
++  test::ExpectTensorFloatEqual(x->Max(-2), {3, 1, 4, 0, 8, 6});
++}
++
+ TEST_P(TensorOpTest, MatmulAllocatesOutputs) {
+   auto a = std::make_shared<Tensor>(std::vector<int64_t>{2, 3},
+                                     DataType::kFLOAT32, GetDevice());
+@@ -86,6 +97,27 @@ TEST_P(TensorOpTest, StridedViewSharesStorageAndPreservesLogicalOrder) {
+   EXPECT_THROW(x->Slice(1, 0, 3, 0), std::invalid_argument);
+ }
+
++TEST_P(TensorOpTest, EmptySlicesPreserveRepresentableStorageOffsets) {
++  const float data[]{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
++  auto x = std::make_shared<Tensor>(data, std::vector<int64_t>{3, 4},
++                                    DataType::kFLOAT32, GetDevice());
++  auto middle = x->Transpose(0, 1)->Narrow(1, 2, 0);
++  EXPECT_TRUE(middle->SharesStorage(*x));
++  EXPECT_TRUE(middle->IsContiguous());
++  EXPECT_EQ(middle->StorageOffset(), 8);
++  EXPECT_EQ(middle->Strides(), (std::vector<int64_t>{1, 4}));
++  EXPECT_EQ(middle->NumElements(), 0);
++  auto odd = x->Slice(1, 1, 4, 2);
++  EXPECT_EQ(odd->StorageSize(), 12);
++  EXPECT_EQ(odd->Narrow(0, 1, 0)->StorageOffset(), 5);
++  EXPECT_EQ(odd->Narrow(1, 1, 0)->StorageOffset(), 3);
++  EXPECT_EQ(x->Narrow(0, 3, 0)->StorageOffset(), 12);
++  EXPECT_EQ(odd->Narrow(0, 3, 0)->StorageOffset(), 12);
++  EXPECT_THROW(odd->Alias({0}, {1}, 12), std::out_of_range);
++  EXPECT_THROW(odd->Alias({1}, {1}, 11), std::out_of_range);
++  test::ExpectTensorFloatEqual(x, {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11});
++}
++
+ TEST_P(TensorOpTest, CopyOverlappingSlicesAndKeepParentStorageAlive) {
+   const float raw[]{0, 1, 2, 3, 4, 5};
+   auto base = std::make_shared<Tensor>(raw, std::vector<int64_t>{6},
+@@ -111,6 +143,22 @@ TEST_P(TensorOpTest, CopyOverlappingSlicesAndKeepParentStorageAlive) {
+   test::ExpectTensorFloatEqual(child->Contiguous(), {1, 3, 5});
+ }
+
++TEST_P(TensorOpTest, ExpandReducesSeparateLeadingAndTrailingAxes) {
++  const float data[]{1, 2};
++  const float grad[]{2, 1, -5, 3, -2, 4, 0, 8, 6, -4, 7, 5};
++  auto x = std::make_shared<Tensor>(data, std::vector<int64_t>{1, 2, 1},
++                                    DataType::kFLOAT32, GetDevice());
++  x->RequiresGrad();
++  auto y = x->Expand({2, 2, 3});
++  EXPECT_TRUE(y->SharesStorage(*x));
++  EXPECT_EQ(y->Strides(), (std::vector<int64_t>{0, 1, 0}));
++  y->Backward(std::make_shared<Tensor>(grad, y->Dims(), DataType::kFLOAT32,
++                                       GetDevice()));
++  ASSERT_NE(x->grad(), nullptr);
++  EXPECT_EQ(x->grad()->Dims(), x->Dims());
++  test::ExpectTensorFloatEqual(x->grad(), {12, 13});
++}
++
+ TEST_P(TensorOpTest, BroadcastViewAccumulatesGradientsAndUpdatesParameter) {
+   float values[]{2, 7, 3, 11};
+   auto param = std::make_shared<Tensor>(values, std::vector<int64_t>{2, 2},
