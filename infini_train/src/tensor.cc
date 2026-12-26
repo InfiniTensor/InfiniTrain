@@ -75,6 +75,13 @@ class IndexedRowBuffer final : public TensorBuffer {
   mutable IndexedRows rows_;
   mutable std::shared_ptr<Tensor> dense_;
 };
+
+// To() also returns tensors by value. Value-only kernels need a shared
+// handle to the same storage, but do not require an autograd owner.
+std::shared_ptr<Tensor> ValueHandle(Tensor &tensor) {
+  if (auto owner = tensor.weak_from_this().lock()) return owner;
+  return tensor.Detach();
+}
 }  // namespace
 
 TensorBuffer::TensorBuffer(Device device, size_t size, std::nullptr_t)
@@ -237,7 +244,7 @@ void Tensor::Fill(Scalar value) {
     return;
   }
   auto kernel = Dispatcher::Instance().GetKernel({device.type(), "Fill"});
-  kernel.Call<void>(shared_from_this(), value);
+  kernel.Call<void>(ValueHandle(*this), value);
 }
 
 Eigen::Map<
@@ -333,7 +340,7 @@ Tensor Tensor::CastValues(DataType dtype) {
     layout::Report("Cast", *this, "direct strided input");
   } else {
     new_tensor = *Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-        {device.type(), "Cast"}, shared_from_this(), dtype);
+        {device.type(), "Cast"}, ValueHandle(*this), dtype);
   }
 
   new_tensor.requires_grad_ = requires_grad_;

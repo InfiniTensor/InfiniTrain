@@ -18,6 +18,8 @@ enum class LayoutAccess { kDirect, kReadOnly, kReadWrite };
 LayoutAccess ArgumentAccess(std::string_view name, size_t position) {
   if (name == "LayerNormStridedForward" && position == 0)
     return LayoutAccess::kDirect;
+  if (name == "LayerNormStridedBackward" && (position == 0 || position == 5))
+    return LayoutAccess::kDirect;
   if (name == "AccumulateGrad" && position == 2)  // gradient, rate, target
     return LayoutAccess::kReadWrite;
   if (name == "AdamAccumulateGrad" && position >= 1 && position <= 3)

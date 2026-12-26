@@ -3,6 +3,8 @@
 
 #include <initializer_list>
 #include <memory>
+#include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "gtest/gtest.h"
@@ -11,7 +13,10 @@
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/nn/modules/module.h"
+#include "infini_train/include/nn/modules/transformer/causal_self_attention.h"
 #include "infini_train/include/nn/modules/transformer/rotary_layout.h"
+#include "infini_train/include/nn/modules/transformer/transformer_config.h"
 #include "infini_train/include/tensor.h"
 
 #include "tests/common/test_utils.h"
@@ -102,6 +107,70 @@ TEST_P(RotaryLayoutTest, StridedForwardAndThreeOutputBackward) {
             input_grad);
       }
     }
+  }
+}
+
+// Q and K are zero. Each row attends uniformly to its pair of adjacent
+// tokens. V selects the first two heads, and each is shared by two queries.
+// The closed-form gradient checks both the token axis and the repeated heads.
+TEST_P(RotaryLayoutTest, GroupedAttentionAccumulatesSharedValueGradients) {
+  const auto device = GetDevice();
+  if (!Dispatcher::Instance().HasKernel({device.type(), "RotaryHeadForward"}))
+    GTEST_SKIP();
+  using Shape = std::vector<int64_t>;
+  constexpr int64_t b = 2, t = 4, h = 4, kv = 2, d = 8, c = h * d;
+  nn::TransformerConfig config;
+  config.n_embd = c;
+  config.n_head = h;
+  config.n_kv_head = kv;
+  config.add_bias_linear = false;
+  config.position_embedding_type = nn::PositionEmbeddingType::kRoPE;
+  auto tensor = [&](const std::vector<float>& data, const Shape& shape) {
+    return std::make_shared<Tensor>(data.data(), shape, DataType::kFLOAT32,
+                                    device);
+  };
+  std::vector<float> qkv((c + 2 * kv * d) * c), proj(c * c);
+  for (int64_t i = 0; i < kv * d; ++i) qkv[(c + kv * d + i) * c + i] = 1;
+  for (int64_t i = 0; i < c; ++i) proj[i * c + i] = 1;
+  std::vector<float> freq(t * d), mask(t * t);
+  for (int64_t i = 0; i < t * d; i += 2) freq[i] = 1;
+  for (int64_t i = 0; i < t * t; ++i)
+    mask[i] = (i / t) / 2 == (i % t) / 2 ? 1.f : 0.f;
+  auto f = tensor(freq, {t, d / 2, 2});
+  auto blocked = tensor(mask, {1, 1, t, t}) == 0.f;
+  const Shape shape{b, t, c};
+  std::vector<float> raw(b * t * c), dy(raw.size()), expected(raw.size()),
+      dx(raw.size());
+  for (int64_t i = 0; i < b * t * c; ++i) {
+    raw[i] = (i * 3) % 17 - 8;
+    dy[i] = (i * 7) % 13 - 6;
+  }
+  for (int64_t i = 0; i < b * t * c; ++i) {
+    const auto feature = (i % c) / d / (h / kv) * d + i % d;
+    const auto row = i / c;
+    for (auto token : {row, row ^ 1}) {
+      const auto j = token * c + feature;
+      expected[i] += raw[j] * .5f;
+      dx[j] += dy[i] * .5f;
+    }
+  }
+  for (auto type : {DataType::kFLOAT32, DataType::kBFLOAT16}) {
+    auto attention = std::make_shared<nn::CausalSelfAttention>(config);
+    attention->To(device);
+    auto state = attention->StateDict();
+    state.at("c_attn.weight")->CopyFrom(tensor(qkv, {c + 2 * kv * d, c}));
+    state.at("c_proj.weight")->CopyFrom(tensor(proj, {c, c}));
+    auto input = tensor(raw, shape)->RequiresGrad();
+    AutocastGuard amp(device.type(), type);
+    if (type == DataType::kFLOAT32) amp.Disable();
+    auto output = (*attention)({input, f, nullptr, blocked}).at(0);
+    ASSERT_EQ(output->Dims(), shape);
+    test::ExpectTensorFloatEqual(
+        std::make_shared<Tensor>(output->To(DataType::kFLOAT32)), expected);
+    output->Backward(std::make_shared<Tensor>(tensor(dy, shape)->To(type)));
+    ASSERT_NE(input->grad(), nullptr);
+    test::ExpectTensorFloatEqual(
+        std::make_shared<Tensor>(input->grad()->To(DataType::kFLOAT32)), dx);
   }
 }
 

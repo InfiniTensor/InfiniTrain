@@ -13,6 +13,7 @@
 
 #include "glog/logging.h"
 
+#include "infini_train/include/device.h"
 #include "infini_train/include/nn/functional.h"
 #include "infini_train/include/nn/lora/lora_parallel_linear.h"
 #include "infini_train/include/nn/modules/normalization.h"
@@ -234,7 +235,14 @@ std::vector<std::shared_ptr<infini_train::Tensor>> CausalSelfAttention::Forward(
           : std::vector<std::shared_ptr<Tensor>>{};
   const bool grouped = !prepared.empty();
   std::shared_ptr<Tensor> q, k, v;
-  if (grouped) {
+  if (grouped && qkv->GetDevice().type() == Device::DeviceType::kPrivateUse1) {
+    // The MACA projection already groups queries in [B, KV, repeats*T, D].
+    // A single dense product per KV head avoids packing broadcast BF16
+    // operands and reducing separate per-head gradient buffers.
+    q = prepared[0];
+    k = prepared[1];
+    v = prepared[2];
+  } else if (grouped) {
     // Keep the head axis distinct from time. This preserves the per-head
     // dot products in backward before Expand sums the shared KV gradients.
     q = prepared[0]->View({B, KV_local, n_rep_, T, D});
@@ -305,7 +313,12 @@ std::vector<std::shared_ptr<infini_train::Tensor>> CausalSelfAttention::Forward(
                             -std::numeric_limits<float>::infinity());
     }
     att = nn::function::Softmax(att, -1);
-    if (grouped) att = att->View({B, KV_local, n_rep_, T, T});
+    if (grouped) {
+      // Softmax sees individual heads. Restore the query's batch axes for V.
+      auto score_shape = q->Dims();
+      score_shape.back() = T;
+      att = att->View(score_shape);
+    }
     y = att->Matmul(v);
     if (grouped) y = y->View({B, H_local, T, D});
   }

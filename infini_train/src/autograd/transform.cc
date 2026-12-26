@@ -19,6 +19,7 @@ std::vector<std::shared_ptr<Tensor>> Expand::Forward(
   original_ = input->Dims();
   if (sizes_.size() < original_.size())
     throw std::invalid_argument("expand cannot remove axes");
+  // Newly prepended axes have no source size for a -1 request.
   const size_t leading = sizes_.size() - original_.size();
   auto result = sizes_;
   std::vector<int64_t> strides(result.size(), 0);
@@ -57,8 +58,13 @@ std::vector<std::shared_ptr<Tensor>> Expand::Backward(
     // Expanding a singleton and repeating it have the same gradient.
     // One work item per result preserves the order of short broadcasts.
     const auto device = g->GetDevice().type();
+    // The MACA repeat kernel computes the products of adjacent dimensions
+    // with a 32-bit accumulator. Larger tensors keep the general sum path.
+    const bool ordered = device == Device::DeviceType::kCUDA ||
+                         (device == Device::DeviceType::kPrivateUse1 &&
+                          g->NumElements() <= INT32_MAX);
     if (g->Dtype() == DataType::kFLOAT32 && g->IsContiguous() &&
-        g->Dims()[i] <= 32 && device == Device::DeviceType::kCUDA &&
+        g->Dims()[i] <= 32 && ordered &&
         Dispatcher::Instance().HasKernel(
             {device, "RepeatInterleaveBackward"})) {
       auto shape = g->Dims();

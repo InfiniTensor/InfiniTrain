@@ -75,7 +75,9 @@ TEST_P(ViewGradientTest, KeepsHeadSumsSeparateBeforeReducingSharedKeys) {
 }
 
 TEST_P(ViewGradientTest, ShortExpandMatchesOrderedRepeatBackward) {
-  if (GetDevice().type() != Device::DeviceType::kCUDA) GTEST_SKIP();
+  if (GetDevice().type() != Device::DeviceType::kCUDA &&
+      GetDevice().type() != Device::DeviceType::kPrivateUse1)
+    GTEST_SKIP();
   const float values[] = {0x1p25f, -0x1p25f, 1.f, 1.f};
   const std::vector<int64_t> shape{1, 4, 1};
   auto x = std::make_shared<Tensor>(std::vector<int64_t>{1, 1, 1},
@@ -88,7 +90,9 @@ TEST_P(ViewGradientTest, ShortExpandMatchesOrderedRepeatBackward) {
 }
 
 TEST_P(ViewGradientTest, BiasReductionRecoversFiniteResultAfterOverflow) {
-  if (GetDevice().type() != Device::DeviceType::kCUDA) GTEST_SKIP();
+  if (GetDevice().type() != Device::DeviceType::kCUDA &&
+      GetDevice().type() != Device::DeviceType::kPrivateUse1)
+    GTEST_SKIP();
   constexpr float large = std::numeric_limits<float>::max();
   for (int64_t rows : {3, 257}) {
     const std::vector<int64_t> shape{rows, 2};

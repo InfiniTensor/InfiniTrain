@@ -16,6 +16,22 @@ namespace infini_train::test {
 namespace {
 class TensorViewTest : public InfiniTrainTest {};
 
+TEST_P(TensorViewTest, ValueTensorsCanBeFilledAndCastWithoutAnOwningPointer) {
+  auto base = std::make_shared<Tensor>(std::vector<int64_t>{4},
+                                       DataType::kFLOAT32, GetDevice());
+  base->Fill(-1.f);
+  auto value = base->Narrow(0, 1, 2)->To(GetDevice());
+  ASSERT_TRUE(value.SharesStorage(*base));
+  ASSERT_EQ(value.StorageOffset(), 1);
+  value.Fill(2.5f);
+  auto rounded = value.To(DataType::kBFLOAT16);
+  EXPECT_FALSE(rounded.SharesStorage(*base));
+  value.Fill(0.f);
+  ExpectTensorFloatEqual(base, {-1, 0, 0, -1});
+  auto restored = std::make_shared<Tensor>(rounded.To(DataType::kFLOAT32));
+  ExpectTensorFloatEqual(restored, {2.5f, 2.5f});
+}
+
 TEST_P(TensorViewTest, StridedViewSharesStorageAndPreservesLogicalOrder) {
   float data[]{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
   auto x = std::make_shared<Tensor>(data, std::vector<int64_t>{3, 4},
