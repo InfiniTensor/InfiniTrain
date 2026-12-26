@@ -1,13 +1,15 @@
+#include <stddef.h>
+
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
-#include <numeric>
+#include <utility>
 #include <vector>
 
 #include "gtest/gtest.h"
 
-#include "infini_train/include/autograd/conv.h"
 #include "infini_train/include/checkpoint/checkpoint.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
@@ -15,7 +17,7 @@
 #include "infini_train/include/nn/functional.h"
 #include "infini_train/include/nn/modules/activations.h"
 #include "infini_train/include/nn/modules/conv.h"
-#include "infini_train/include/nn/modules/loss.h"
+#include "infini_train/include/nn/modules/module.h"
 #include "infini_train/include/nn/modules/normalization.h"
 #include "infini_train/include/nn/modules/pooling.h"
 #include "infini_train/include/optimizer.h"
@@ -29,8 +31,8 @@ namespace {
 std::shared_ptr<Tensor> MakeTensor(const std::vector<float> &values,
                                    const std::vector<int64_t> &dims,
                                    Device device, bool requires_grad = false) {
-  auto t = std::make_shared<Tensor>(values.data(), dims, DataType::kFLOAT32,
-                                    device);
+  auto t =
+      std::make_shared<Tensor>(values.data(), dims, DataType::kFLOAT32, device);
   if (requires_grad) {
     t->RequiresGrad();
   }
@@ -56,7 +58,8 @@ TEST_P(VisionOpsTest, ReLUAndReLU6ForwardBackward) {
   test::ExpectTensorFloatEqual(y1, {0.0f, 0.0f, 0.5f, 3.0f, 6.0f, 8.5f});
   auto dy = MakeTensor({1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f}, {2, 3}, dev);
   y1->Backward(dy);
-  test::ExpectTensorFloatEqual(x1->grad(), {0.0f, 0.0f, 3.0f, 4.0f, 5.0f, 6.0f});
+  test::ExpectTensorFloatEqual(x1->grad(),
+                               {0.0f, 0.0f, 3.0f, 4.0f, 5.0f, 6.0f});
 
   // ReLU6
   auto x2 = MakeTensor(x_vals, {2, 3}, dev, true);
@@ -64,16 +67,15 @@ TEST_P(VisionOpsTest, ReLUAndReLU6ForwardBackward) {
   auto y2 = relu6({x2})[0];
   test::ExpectTensorFloatEqual(y2, {0.0f, 0.0f, 0.5f, 3.0f, 6.0f, 6.0f});
   y2->Backward(dy);
-  test::ExpectTensorFloatEqual(x2->grad(), {0.0f, 0.0f, 3.0f, 4.0f, 0.0f, 0.0f});
+  test::ExpectTensorFloatEqual(x2->grad(),
+                               {0.0f, 0.0f, 3.0f, 4.0f, 0.0f, 0.0f});
 }
 
 TEST_P(VisionOpsTest, MaxPool2dForwardBackwardOverlapping) {
   const Device dev = GetDevice();
   // [1, 1, 3, 3] with k=2, s=1, p=0 -> [1, 1, 2, 2]
   const std::vector<float> x_vals = {
-      1.0f, 5.0f, 2.0f,
-      3.0f, 9.0f, 4.0f,
-      6.0f, 7.0f, 8.0f,
+      1.0f, 5.0f, 2.0f, 3.0f, 9.0f, 4.0f, 6.0f, 7.0f, 8.0f,
   };
   auto x = MakeTensor(x_vals, {1, 1, 3, 3}, dev, true);
   nn::MaxPool2d pool(/*kernel_size=*/2, /*stride=*/1, /*padding=*/0);
@@ -92,8 +94,7 @@ TEST_P(VisionOpsTest, MaxPool2dForwardBackwardOverlapping) {
 TEST_P(VisionOpsTest, AdaptiveAvgPool2dGAPAndGeneral) {
   const Device dev = GetDevice();
   const std::vector<float> x_vals = {
-      1.0f, 2.0f, 3.0f, 4.0f,
-      5.0f, 6.0f, 7.0f, 8.0f,
+      1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f,
   };
   auto x = MakeTensor(x_vals, {1, 2, 2, 2}, dev, true);
   nn::AdaptiveAvgPool2d gap(1);
@@ -116,11 +117,12 @@ TEST_P(VisionOpsTest, BatchNorm2dTrainEvalAndBufferIsolation) {
   EXPECT_EQ(bn->Buffers().size(), 2U);
   EXPECT_TRUE(bn->is_training());
 
-  // [2, 2, 1, 2]: channel 0 = {1, 3, 5, 7} (mean=4, biased_var=5, unbiased=20/3)
-  //               channel 1 = {2, 2, 6, 6} (mean=4, biased_var=4, unbiased=16/3)
+  // [2, 2, 1, 2]: channel 0 = {1, 3, 5, 7} (mean=4, biased_var=5,
+  // unbiased=20/3)
+  //               channel 1 = {2, 2, 6, 6} (mean=4, biased_var=4,
+  //               unbiased=16/3)
   const std::vector<float> x_vals = {
-      1.0f, 3.0f, 2.0f, 2.0f,
-      5.0f, 7.0f, 6.0f, 6.0f,
+      1.0f, 3.0f, 2.0f, 2.0f, 5.0f, 7.0f, 6.0f, 6.0f,
   };
   auto x = MakeTensor(x_vals, {2, 2, 1, 2}, dev, true);
   auto y_train = (*bn)({x})[0];
@@ -132,7 +134,8 @@ TEST_P(VisionOpsTest, BatchNorm2dTrainEvalAndBufferIsolation) {
   EXPECT_NEAR(r_var[0], 0.9f * 1.0f + 0.1f * (20.0f / 3.0f), 1e-4f);
   EXPECT_NEAR(r_var[1], 0.9f * 1.0f + 0.1f * (16.0f / 3.0f), 1e-4f);
 
-  // Backward + SGD step should update weight/bias without altering running stats
+  // Backward + SGD step should update weight/bias without altering running
+  // stats
   auto loss = y_train->Sum(0)->Sum(0)->Sum(0)->Sum(0);
   loss->Backward();
   optimizers::SGD opt(bn->NamedParameters(), 0.1f);
@@ -212,8 +215,8 @@ TEST_P(VisionOpsTest, Conv2dFiniteDiffStandard1x1AndDepthwise) {
       auto xm = x_vals;
       xp[i] += kEps;
       xm[i] -= kEps;
-      const float num_grad = (eval_loss(xp, w_vals) - eval_loss(xm, w_vals)) /
-                             (2.0f * kEps);
+      const float num_grad =
+          (eval_loss(xp, w_vals) - eval_loss(xm, w_vals)) / (2.0f * kEps);
       EXPECT_NEAR(gx[i], num_grad, 2e-2f) << "x grad mismatch at i=" << i;
     }
     for (int64_t i = 0; i < std::min<int64_t>(w_sz, 16); ++i) {
@@ -221,8 +224,8 @@ TEST_P(VisionOpsTest, Conv2dFiniteDiffStandard1x1AndDepthwise) {
       auto wm = w_vals;
       wp[i] += kEps;
       wm[i] -= kEps;
-      const float num_grad = (eval_loss(x_vals, wp) - eval_loss(x_vals, wm)) /
-                             (2.0f * kEps);
+      const float num_grad =
+          (eval_loss(x_vals, wp) - eval_loss(x_vals, wm)) / (2.0f * kEps);
       EXPECT_NEAR(gw[i], num_grad, 2e-2f) << "w grad mismatch at i=" << i;
     }
   }
@@ -233,8 +236,8 @@ TEST_P(VisionOpsTest, SgdMomentumWeightDecayAndCheckpointRoundTrip) {
   auto conv = std::make_shared<nn::Conv2d>(3, 4, 3, 1, 1, 1, 1, true, dev);
   auto bn = std::make_shared<nn::BatchNorm2d>(4, 1e-5f, 0.1f, true, dev);
 
-  auto x = MakeTensor(std::vector<float>(2 * 3 * 4 * 4, 0.25f), {2, 3, 4, 4},
-                      dev);
+  auto x =
+      MakeTensor(std::vector<float>(2 * 3 * 4 * 4, 0.25f), {2, 3, 4, 4}, dev);
   optimizers::SGD opt(conv->NamedParameters(), /*lr=*/0.1f, /*momentum=*/0.9f,
                       /*weight_decay=*/5e-4f);
   TrainingLRSchedulerConfig lr_cfg{

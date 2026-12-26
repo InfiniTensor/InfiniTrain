@@ -1,7 +1,10 @@
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <random>
-#include <unordered_set>
+#include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "gtest/gtest.h"
@@ -28,16 +31,18 @@ class TinyResNetBlock : public nn::CloneableModule<TinyResNetBlock> {
   static constexpr char kType[] = "TinyResNetBlock";
   TinyResNetBlock(int64_t in_c, int64_t out_c, int64_t stride, Device dev)
       : CloneableModule(kType) {
-    modules_["conv1"] =
-        std::make_shared<nn::Conv2d>(in_c, out_c, 3, stride, 1, 1, 1, false, dev);
-    modules_["bn1"] = std::make_shared<nn::BatchNorm2d>(out_c, 1e-5f, 0.1f, true, dev);
+    modules_["conv1"] = std::make_shared<nn::Conv2d>(in_c, out_c, 3, stride, 1,
+                                                     1, 1, false, dev);
+    modules_["bn1"] =
+        std::make_shared<nn::BatchNorm2d>(out_c, 1e-5f, 0.1f, true, dev);
     modules_["relu"] = std::make_shared<nn::ReLU>();
     modules_["conv2"] =
         std::make_shared<nn::Conv2d>(out_c, out_c, 3, 1, 1, 1, 1, false, dev);
-    modules_["bn2"] = std::make_shared<nn::BatchNorm2d>(out_c, 1e-5f, 0.1f, true, dev);
+    modules_["bn2"] =
+        std::make_shared<nn::BatchNorm2d>(out_c, 1e-5f, 0.1f, true, dev);
     if (stride != 1 || in_c != out_c) {
-      modules_["proj"] =
-          std::make_shared<nn::Conv2d>(in_c, out_c, 1, stride, 0, 1, 1, false, dev);
+      modules_["proj"] = std::make_shared<nn::Conv2d>(in_c, out_c, 1, stride, 0,
+                                                      1, 1, false, dev);
       modules_["proj_bn"] =
           std::make_shared<nn::BatchNorm2d>(out_c, 1e-5f, 0.1f, true, dev);
     }
@@ -50,7 +55,8 @@ class TinyResNetBlock : public nn::CloneableModule<TinyResNetBlock> {
       const std::vector<std::shared_ptr<Tensor>> &inputs) override {
     auto x = inputs[0];
     auto id = x;
-    auto out = (*modules_["relu"])((*modules_["bn1"])((*modules_["conv1"])({x})));
+    auto out =
+        (*modules_["relu"])((*modules_["bn1"])((*modules_["conv1"])({x})));
     out = (*modules_["bn2"])((*modules_["conv2"])(out));
     if (modules_.contains("proj")) {
       id = (*modules_["proj_bn"])((*modules_["proj"])({x}))[0];
