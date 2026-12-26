@@ -14,6 +14,18 @@
 namespace infini_train {
 namespace test {
 
+inline float LogicalFloatAt(const Tensor &cpu, size_t index) {
+  const auto *data = static_cast<const float *>(cpu.DataPtr());
+  if (cpu.IsContiguous()) return data[index];
+  size_t offset = 0;
+  for (size_t axis = cpu.Dims().size(); axis-- > 0;) {
+    const auto size = cpu.Dims()[axis];
+    offset += (index % size) * cpu.Strides()[axis];
+    index /= size;
+  }
+  return data[offset];
+}
+
 // Compares flattened FP32 values with EXPECT_FLOAT_EQ (up to 4 ULPs, not
 // bitwise equality). Use when the operation should preserve or
 // deterministically reproduce FP32 values, such as fill/copy and data movement
@@ -26,9 +38,9 @@ inline void ExpectTensorFloatEqual(const std::shared_ptr<Tensor> &val1,
 
   auto val1_cpu = val1->To(Device());
   ASSERT_EQ(val1_cpu.NumElements(), val2.size());
-  const float *val1_data = static_cast<const float *>(val1_cpu.DataPtr());
   for (size_t i = 0; i < val2.size(); ++i) {
-    EXPECT_FLOAT_EQ(val1_data[i], val2[i]) << "Mismatch at flat index " << i;
+    EXPECT_FLOAT_EQ(LogicalFloatAt(val1_cpu, i), val2[i])
+        << "Mismatch at flat index " << i;
   }
 }
 
@@ -38,9 +50,9 @@ inline void ExpectTensorFloatEqual(const std::shared_ptr<Tensor> &val1,
   ASSERT_EQ(val1->Dtype(), DataType::kFLOAT32);
 
   auto val1_cpu = val1->To(Device());
-  const float *val1_data = static_cast<const float *>(val1_cpu.DataPtr());
   for (size_t i = 0; i < val1_cpu.NumElements(); ++i) {
-    EXPECT_FLOAT_EQ(val1_data[i], val2) << "Mismatch at flat index " << i;
+    EXPECT_FLOAT_EQ(LogicalFloatAt(val1_cpu, i), val2)
+        << "Mismatch at flat index " << i;
   }
 }
 
@@ -57,9 +69,8 @@ inline void ExpectTensorNear(const std::shared_ptr<Tensor> &val1,
 
   auto val1_cpu = val1->To(Device());
   ASSERT_EQ(val1_cpu.NumElements(), val2.size());
-  const float *val1_data = static_cast<const float *>(val1_cpu.DataPtr());
   for (size_t i = 0; i < val2.size(); ++i) {
-    EXPECT_NEAR(val1_data[i], val2[i], abs_error)
+    EXPECT_NEAR(LogicalFloatAt(val1_cpu, i), val2[i], abs_error)
         << "Mismatch at flat index " << i;
   }
 }
@@ -71,9 +82,8 @@ inline void ExpectTensorNear(const std::shared_ptr<Tensor> &val1, float val2,
   ASSERT_GE(abs_error, 0.0f);
 
   auto val1_cpu = val1->To(Device());
-  const float *val1_data = static_cast<const float *>(val1_cpu.DataPtr());
   for (size_t i = 0; i < val1_cpu.NumElements(); ++i) {
-    EXPECT_NEAR(val1_data[i], val2, abs_error)
+    EXPECT_NEAR(LogicalFloatAt(val1_cpu, i), val2, abs_error)
         << "Mismatch at flat index " << i;
   }
 }

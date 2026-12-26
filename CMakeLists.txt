@@ -300,3 +300,7 @@ target_include_directories(test_dtype_dispatch_compile_fail PRIVATE
 )
 
 link_infini_train_exe(test_dtype_dispatch_compile_fail)
+
+if(INFINITRAIN_BACKEND STREQUAL "maca" AND NOT PROJECT_IS_TOP_LEVEL)
+  include(integrations/maca/provider.cmake)
+endif()

@@ -45,6 +45,7 @@ class FunctionCtx {
   };
 
   FunctionCtx();
+  static bool HasSavedTensorHooks();
 
   void SaveForBackward(const std::vector<std::shared_ptr<Tensor>> &tensors);
 
@@ -112,6 +113,7 @@ class Function : public std::enable_shared_from_this<Function> {
   virtual void BackwardPartial(std::shared_ptr<Tensor> grad_output, int idx);
 
   void IncreaseDependenciesNumber();
+  void PrepareSingleRootBackward();
 
   std::shared_ptr<infini_train::HookHandle> RegisterForwardPreHook(
       FunctionPreHook hook);

@@ -161,7 +161,7 @@ struct AutocastContext {
           if (is_floating_point(current_dtype)) {
             DataType target_dtype = get_target_dtype();
             if (current_dtype != target_dtype) {
-              arg = std::make_shared<Tensor>(arg->To(target_dtype));
+              arg = std::make_shared<Tensor>(arg->CastValues(target_dtype));
             }
           }
         }
@@ -170,7 +170,7 @@ struct AutocastContext {
         if (is_floating_point(current_dtype)) {
           DataType target_dtype = get_target_dtype();
           if (current_dtype != target_dtype) {
-            arg = arg.To(target_dtype);
+            arg = arg.CastValues(target_dtype);
           }
         }
       }

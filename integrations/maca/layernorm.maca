@@ -1,0 +1,417 @@
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <memory>
+#include <tuple>
+#include <type_traits>
+#include <vector>
+
+#include <cub/block/block_reduce.cuh>
+
+#include "infini_train/include/core/runtime/device_guard.h"
+#include "infini_train/include/device.h"
+#include "infini_train/include/dispatcher.h"
+#include "infini_train/include/tensor.h"
+
+#include "common/common_maca.h"
+#include "common/kernel_helper.cuh"
+#include "runtime/maca_dispatch.h"
+#include "runtime/maca_runtime_common.h"
+
+namespace infini_train::layout::maca {
+namespace {
+using Ptr = std::shared_ptr<Tensor>;
+using Gradients = std::tuple<Ptr, Ptr, Ptr>;
+using common::maca::Cast;
+constexpr int kThreads = 256;
+
+// Once the mean dominates the spread, rounding it to the public FP32
+// statistics can destroy several significant bits of the normalized input.
+// Apply the same condition in both passes, including epsilon in the scale.
+__device__ bool NeedsMeanCorrection(float mean, float rstd) {
+  return fabsf(mean) * rstd >= 4.f;
+}
+
+// Recenter ill-conditioned rows before accumulating their moments. Subtracting
+// one element is cheap, also for a strided row. In double precision the
+// squared differences of finite float inputs cannot overflow.
+template <int BlockSize, typename T>
+__device__ void CenteredMoments(const T *row, int64_t stride, int width,
+                                float eps, float &mean, float &rstd,
+                                float &correction) {
+  using Reduce = cub::BlockReduce<double, BlockSize>;
+  __shared__ typename Reduce::TempStorage scratch;
+  const double anchor = common::maca::Cast<float>(row[0]);
+  double sum = 0., squares = 0.;
+  for (int i = threadIdx.x; i < width; i += BlockSize) {
+    const double delta = common::maca::Cast<float>(row[i * stride]) - anchor;
+    sum += delta;
+    squares += delta * delta;
+  }
+  const double total = Reduce(scratch).Sum(sum);
+  __syncthreads();
+  const double total_squares = Reduce(scratch).Sum(squares);
+  if (threadIdx.x == 0) {
+    const double shift = total / width;
+    const double variance = total_squares / width - shift * shift;
+    mean = static_cast<float>(anchor + shift);
+    rstd = static_cast<float>(1. / sqrt((variance < 0. ? 0. : variance) + eps));
+    if (NeedsMeanCorrection(mean, rstd)) {
+      correction = static_cast<float>(shift - (double(mean) - anchor));
+    }
+  }
+}
+
+template <int BLOCK_SIZE, typename T>
+__global__ void LayerNormStridedForwardKernel(const T *input, const T *weight,
+                                              const T *bias, float *mean_out,
+                                              float *rstd_out, T *output,
+                                              float eps, int embed_dim,
+                                              int seq_len, int64_t bs,
+                                              int64_t ts, int64_t fs) {
+  using BlockReduce = cub::BlockReduce<float, BLOCK_SIZE>;
+  __shared__ typename BlockReduce::TempStorage temp_storage_mean;
+  __shared__ typename BlockReduce::TempStorage temp_storage_rstd;
+  __shared__ float shared_mean;
+  __shared__ float shared_rstd;
+  __shared__ float correction;
+  __shared__ bool recenter;
+
+  const int64_t token_idx = blockIdx.x;
+  const int64_t row_offset =
+      (token_idx / seq_len) * bs + (token_idx % seq_len) * ts;
+  const T *x = input + row_offset;
+  T *y = output + token_idx * embed_dim;
+
+  float sum = 0.0f;
+  float sqsum = 0.0f;
+
+  for (int i = threadIdx.x; i < embed_dim; i += BLOCK_SIZE) {
+    float val = common::maca::Cast<float>(x[i * fs]);
+    sum += val;
+    sqsum += val * val;
+  }
+
+  float total_sum = BlockReduce(temp_storage_mean).Sum(sum);
+  float total_sqsum = BlockReduce(temp_storage_rstd).Sum(sqsum);
+
+  if (threadIdx.x == 0) {
+    const float mean = total_sum / embed_dim;
+    correction = 0.f;
+    const float moment = total_sqsum / embed_dim;
+    const float var = moment - mean * mean;
+    // Recompute when cancellation costs at least four bits, or the
+    // uncentered sum of squares overflowed. This decision is block-wide.
+    recenter = !isfinite(var) || var < moment / 16.f;
+    if (!recenter) {
+      shared_mean = mean;
+      shared_rstd = rsqrtf(var + eps);
+    }
+  }
+  __syncthreads();
+  if (recenter) {
+    CenteredMoments<BLOCK_SIZE>(x, fs, embed_dim, eps, shared_mean, shared_rstd,
+                                correction);
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) {
+    if (mean_out) mean_out[token_idx] = shared_mean;
+    if (rstd_out) rstd_out[token_idx] = shared_rstd;
+  }
+
+  for (int i = threadIdx.x; i < embed_dim; i += BLOCK_SIZE) {
+    float norm =
+        ((Cast<float>(x[i * fs]) - shared_mean) - correction) * shared_rstd;
+    y[i] = common::maca::Cast<T>(norm * common::maca::Cast<float>(weight[i]) +
+                                 common::maca::Cast<float>(bias[i]));
+  }
+}
+
+std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
+           std::shared_ptr<Tensor>>
+LayerNormStridedForward(const std::shared_ptr<Tensor> &input,
+                        const std::shared_ptr<Tensor> &weight,
+                        const std::shared_ptr<Tensor> &bias, const float eps) {
+  CHECK_EQ(input->Dims().size(), 3);
+  CHECK_GE(weight->NumElements(), input->Dims()[2]);
+  CHECK_GE(bias->NumElements(), input->Dims()[2]);
+  CHECK(input->Dtype() == weight->Dtype() && input->Dtype() == bias->Dtype());
+  for (auto extent : input->Dims()) {
+    CHECK_LE(extent, std::numeric_limits<int>::max());
+  }
+  CHECK_LE(input->Dims()[0] * input->Dims()[1],
+           std::numeric_limits<int>::max());
+
+  const int batch_size = input->Dims()[0];
+  const int max_seqlen = input->Dims()[1];
+  const int embed_dim = input->Dims()[2];
+
+  auto dtype = input->Dtype();
+
+  auto output =
+      std::make_shared<Tensor>(input->Dims(), dtype, input->GetDevice());
+  auto mean =
+      std::make_shared<Tensor>(std::vector<int64_t>{batch_size, max_seqlen},
+                               DataType::kFLOAT32, input->GetDevice());
+  auto rstd =
+      std::make_shared<Tensor>(std::vector<int64_t>{batch_size, max_seqlen},
+                               DataType::kFLOAT32, input->GetDevice());
+
+  int num_blocks = batch_size * max_seqlen;
+
+  auto device = input->GetDevice();
+  const auto &maca_stream =
+      dynamic_cast<infini_train::core::maca::MacaStream *>(
+          infini_train::core::GetDeviceGuardImpl(device.type())
+              ->GetStream(device))
+          ->maca_stream();
+
+  const auto &strides = input->Strides();
+  if (!num_blocks) return {output, mean, rstd};
+  if (!embed_dim) {
+    // Match native_layer_norm's empty-width statistics.
+    mean->Fill(0.f);
+    rstd->Fill(std::numeric_limits<float>::quiet_NaN());
+    return {output, mean, rstd};
+  }
+  core::maca::DispatchMacaFunc<INFINI_ALL_FLOATING_TYPES>(
+      dtype,
+      [=]<typename T>() {
+        // Each token block writes its mean and rstd exactly once; no Fill is
+        // needed.
+        LayerNormStridedForwardKernel<kThreads>
+            <<<num_blocks, kThreads, 0, maca_stream>>>(
+                static_cast<const T *>(input->DataPtr()),
+                static_cast<const T *>(weight->DataPtr()),
+                static_cast<const T *>(bias->DataPtr()),
+                static_cast<float *>(mean->DataPtr()),
+                static_cast<float *>(rstd->DataPtr()),
+                static_cast<T *>(output->DataPtr()), eps, embed_dim, max_seqlen,
+                strides[0], strides[1], strides[2]);
+      },
+      "MACA LayerNormForward");
+  MACA_CHECK(mcGetLastError());
+
+  return {output, mean, rstd};
+}
+
+// Only the data and upstream gradient may arrive as views. A dense feature
+// vector uses a single multiply instead of decomposing each token index.
+template <class T>
+struct Rows {
+  const T *data;
+  int64_t batch_stride, time_stride, feature_stride;
+  int length;
+
+  explicit Rows(const Tensor &tensor)
+      : data(static_cast<const T *>(tensor.DataPtr())),
+        batch_stride(tensor.Strides()[0]),
+        time_stride(tensor.Strides()[1]),
+        feature_stride(tensor.Strides()[2]),
+        length(tensor.IsContiguous() ? 0 : tensor.Dims()[1]) {
+    // Singleton dimensions may have arbitrary strides in a dense view.
+    if (!length) time_stride = tensor.Dims()[2];
+  }
+
+  __device__ float Load(int64_t row, int feature) const {
+    const auto start =
+        length ? (row / length) * batch_stride + (row % length) * time_stride
+               : row * time_stride;
+    return Cast<float>(data[start + feature * feature_stride]);
+  }
+};
+
+// The public mean and rstd remain FP32. Reconstruct only the lost fraction
+// from the original input, without retaining a second activation tensor.
+template <class T>
+__device__ float MeanCorrection(Rows<T> x, int row, int width, float mean) {
+  using Reduce = cub::BlockReduce<double, kThreads>;
+  __shared__ typename Reduce::TempStorage temp;
+  double sum = 0.;
+  for (int i = threadIdx.x; i < width; i += kThreads)
+    sum += double(x.Load(row, i)) - mean;
+  return static_cast<float>(Reduce(temp).Sum(sum) / width);
+}
+
+template <class T>
+__global__ void InputGradient(Rows<T> x, Rows<T> dy, const T *weight,
+                              const float *means, const float *scales,
+                              int width, T *dx, float *corrections) {
+  using Reduce = cub::BlockReduce<float, kThreads>;
+  __shared__ typename Reduce::TempStorage tmp_grad, tmp_product;
+  __shared__ float correction, avg_grad, avg_product;
+  const int row = blockIdx.x;
+  const float mean = means[row], scale = scales[row];
+  float remainder = 0.f;
+  if (NeedsMeanCorrection(mean, scale))
+    remainder = MeanCorrection(x, row, width, mean);
+  if (!threadIdx.x) corrections[row] = correction = remainder;
+  __syncthreads();
+
+  float grad = 0.f, product = 0.f;
+  for (int i = threadIdx.x; i < width; i += kThreads) {
+    // The dense MACA reduction reuses a rounded product, then fuses its
+    // dot with z. Specify both roundings so a layout change cannot alter
+    // contraction during lowering.
+    const float dz = __fmul_rn(Cast<float>(weight[i]), dy.Load(row, i));
+    const float z = ((x.Load(row, i) - mean) - correction) * scale;
+    grad = __fadd_rn(grad, dz);
+    product = __fmaf_rn(dz, z, product);
+  }
+  grad = Reduce(tmp_grad).Sum(grad);
+  product = Reduce(tmp_product).Sum(product);
+  if (!threadIdx.x) {
+    avg_grad = grad / width;
+    avg_product = product / width;
+  }
+  __syncthreads();
+  for (int i = threadIdx.x; i < width; i += kThreads) {
+    // Here multiplication and centering are a single operation.
+    const float centered =
+        __fmaf_rn(Cast<float>(weight[i]), dy.Load(row, i), -avg_grad);
+    const float z = ((x.Load(row, i) - mean) - correction) * scale;
+    dx[int64_t(row) * width + i] =
+        Cast<T>(__fmaf_rn(-z, avg_product, centered) * scale);
+  }
+}
+
+template <class T>
+__global__ void AffineGradients(Rows<T> x, Rows<T> dy, const float *means,
+                                const float *scales, const float *corrections,
+                                int64_t rows, T *dw, T *db) {
+  using Reduce = cub::BlockReduce<float, kThreads>;
+  __shared__ typename Reduce::TempStorage tmp_w, tmp_b;
+  const int col = blockIdx.x;
+  float w = 0.f, b = 0.f;
+  for (int64_t r = threadIdx.x; r < rows; r += kThreads) {
+    const float g = dy.Load(r, col);
+    const float z = ((x.Load(r, col) - means[r]) - corrections[r]) * scales[r];
+    w += g * z;
+    b += g;
+  }
+  w = Reduce(tmp_w).Sum(w);
+  b = Reduce(tmp_b).Sum(b);
+  if (!threadIdx.x) {
+    dw[col] = Cast<T>(w);
+    db[col] = Cast<T>(b);
+  }
+}
+
+// Assign adjacent features to each block on dense FP32 inputs. Every
+// feature still uses the original row order, products and reduction tree.
+template <int Width>
+__global__ void DenseAffine(const float *x, const float *dy, const float *means,
+                            const float *scales, const float *corrections,
+                            int64_t rows, int width, float *dw, float *db) {
+  using Reduce = cub::BlockReduce<float, kThreads>;
+  __shared__ typename Reduce::TempStorage tmp_w[Width], tmp_b[Width];
+  const int col = blockIdx.x * Width;
+  float w[Width] = {}, b[Width] = {};
+  for (int64_t r = threadIdx.x; r < rows; r += kThreads) {
+    const int64_t start = r * width + col;
+    float values[Width], grads[Width];
+    __builtin_memcpy(values, x + start, sizeof(values));
+    __builtin_memcpy(grads, dy + start, sizeof(grads));
+#pragma unroll
+    for (int j = 0; j < Width; ++j) {
+      const float z = ((values[j] - means[r]) - corrections[r]) * scales[r];
+      w[j] = __fmaf_rn(grads[j], z, w[j]);
+      b[j] += grads[j];
+    }
+  }
+#pragma unroll
+  for (int j = 0; j < Width; ++j) {
+    const float gw = Reduce(tmp_w[j]).Sum(w[j]);
+    const float gb = Reduce(tmp_b[j]).Sum(b[j]);
+    if (!threadIdx.x) {
+      dw[col + j] = gw;
+      db[col + j] = gb;
+    }
+  }
+}
+
+Gradients LayerNormStridedBackward(const Ptr &input, const Ptr &weight,
+                                   const Ptr &bias, const Ptr &mean,
+                                   const Ptr &rstd, const Ptr &grad_output) {
+  CHECK_EQ(input->Dims().size(), 3);
+  CHECK(input->Dims() == grad_output->Dims());
+  const auto dtype = input->Dtype();
+  CHECK(dtype == weight->Dtype() && dtype == bias->Dtype() &&
+        dtype == grad_output->Dtype());
+  CHECK(mean->Dtype() == DataType::kFLOAT32 &&
+        rstd->Dtype() == DataType::kFLOAT32);
+  CHECK_LE(input->Dims()[0], std::numeric_limits<int>::max());
+  CHECK_LE(input->Dims()[1], std::numeric_limits<int>::max());
+  const int64_t rows = input->Dims()[0] * input->Dims()[1];
+  const int64_t width = input->Dims()[2];
+  CHECK_LE(rows, std::numeric_limits<int>::max());
+  CHECK_LE(width, std::numeric_limits<int>::max());
+  CHECK_EQ(mean->NumElements(), rows);
+  CHECK_EQ(rstd->NumElements(), rows);
+  CHECK_GE(weight->NumElements(), width);
+  CHECK_GE(bias->NumElements(), width);
+  const auto device = input->GetDevice();
+  auto dx = std::make_shared<Tensor>(input->Dims(), dtype, device);
+  auto dw = std::make_shared<Tensor>(weight->Dims(), dtype, device);
+  auto db = std::make_shared<Tensor>(bias->Dims(), dtype, device);
+  if (!rows || !width || weight->NumElements() > width) dw->Fill(0.f);
+  if (!rows || !width || bias->NumElements() > width) db->Fill(0.f);
+  if (!rows || !width) return {dx, dw, db};
+
+  Tensor residual({rows}, DataType::kFLOAT32, device);
+  auto *corrections = static_cast<float *>(residual.DataPtr());
+  const auto *means = static_cast<const float *>(mean->DataPtr());
+  const auto *scales = static_cast<const float *>(rstd->DataPtr());
+  const auto stream =
+      dynamic_cast<core::maca::MacaStream *>(
+          core::GetDeviceGuardImpl(device.type())->GetStream(device))
+          ->maca_stream();
+  core::maca::DispatchMacaFunc<INFINI_ALL_FLOATING_TYPES>(
+      dtype,
+      [=]<typename T>() {
+        const Rows<T> x(*input), dy(*grad_output);
+        InputGradient<<<rows, kThreads, 0, stream>>>(
+            x, dy, static_cast<const T *>(weight->DataPtr()), means, scales,
+            width, static_cast<T *>(dx->DataPtr()), corrections);
+        MACA_CHECK(mcGetLastError());
+        if constexpr (std::is_same_v<T, float>) {
+          // A short feature axis needs the extra blocks of the scalar
+          // path. Byte copies also handle an unaligned view of dense data.
+          constexpr int kPack = 4;
+          if (!x.length && !dy.length && rows >= kThreads / 2 &&
+              width >= 2 * kThreads && width % kPack == 0) {
+            DenseAffine<kPack><<<width / kPack, kThreads, 0, stream>>>(
+                x.data, dy.data, means, scales, corrections, rows, width,
+                static_cast<float *>(dw->DataPtr()),
+                static_cast<float *>(db->DataPtr()));
+            return;
+          }
+        }
+        AffineGradients<<<width, kThreads, 0, stream>>>(
+            x, dy, means, scales, corrections, rows,
+            static_cast<T *>(dw->DataPtr()), static_cast<T *>(db->DataPtr()));
+      },
+      "MACA LayerNormBackward");
+  MACA_CHECK(mcGetLastError());
+  return {dx, dw, db};
+}
+}  // namespace
+
+REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, LayerNormStridedForward,
+                LayerNormStridedForward)
+REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, LayerNormStridedBackward,
+                LayerNormStridedBackward)
+
+// Dense and strided tensors must agree even when the raw second moment
+// loses the variance. Both calls use the same strides and saved statistics.
+[[maybe_unused]] const bool kDenseLayerNormRegistered = [] {
+  Dispatcher::Instance().RegisterLayoutVariant(
+      {Device::DeviceType::kPrivateUse1, "LayerNormForward"},
+      LayerNormStridedForward);
+  Dispatcher::Instance().RegisterLayoutVariant(
+      {Device::DeviceType::kPrivateUse1, "LayerNormBackward"},
+      LayerNormStridedBackward);
+  return true;
+}();
+}  // namespace infini_train::layout::maca

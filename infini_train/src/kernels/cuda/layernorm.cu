@@ -1,6 +1,9 @@
+#include <algorithm>
+
 #include <cub/block/block_reduce.cuh>
 
 #include "infini_train/include/common/cuda/common_cuda.h"
+#include "infini_train/include/common/cuda/cub_compat.cuh"
 #include "infini_train/include/common/cuda/kernel_helper.cuh"
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/device.h"
@@ -270,6 +273,145 @@ LayerNormBackward(const std::shared_ptr<Tensor> &input,
 
   return {grad_input, grad_weight, grad_bias};
 }
+namespace {
+// Element strides are relative to the logical first element (DataPtr
+// already includes the storage offset). Outputs are always dense.
+struct RmsView {
+  const float *data;
+  int64_t batch, time, channel;
+  __host__ RmsView(const void *p, const int64_t *s)
+      : data(static_cast<const float *>(p)),
+        batch(s[0]),
+        time(s[1]),
+        channel(s[2]) {}
+  __device__ const float *Row(int64_t r, int64_t length) const {
+    return data + (r / length) * batch + (r % length) * time;
+  }
+};
+constexpr int kRmsBlock = 256;
+__global__ void RmsViewKernel(RmsView x, const float *w, int64_t ws,
+                              int64_t rows, int64_t length, int64_t width,
+                              float eps, float *y, float *means,
+                              float exponent) {
+  using Reduce = cub::BlockReduce<float, kRmsBlock>;
+  __shared__ Reduce::TempStorage tmp;
+  __shared__ float inv;
+  for (int64_t r = blockIdx.x; r < rows; r += gridDim.x) {
+    auto *row = x.Row(r, length);
+    float acc = 0.f;
+    for (int64_t j = threadIdx.x; j < width; j += kRmsBlock) {
+      const float a = row[j * x.channel];
+      // Match the runtime exponent in the unfused Pow kernel.
+      acc += powf(a, exponent);
+    }
+    const float sum = Reduce(tmp).Reduce(acc, CubSumOp());
+    if (!threadIdx.x) {
+      const float m = __fdiv_rn(sum, static_cast<float>(width)) + eps;
+      means[r] = m;
+      inv = rsqrtf(m);
+    }
+    __syncthreads();
+    for (int64_t j = threadIdx.x; j < width; j += kRmsBlock)
+      y[r * width + j] = (row[j * x.channel] * inv) * w[j * ws];
+    __syncthreads();
+  }
+}
+
+// Keep both input edges separate. Match the 256-way row reduction used
+// by MulScaleGrad and preserve the rounding points in Rsqrt and Mean.
+__global__ void RmsInputGrad(RmsView x, RmsView dy, const float *w, int64_t ws,
+                             const float *means, int64_t rows, int64_t length,
+                             int64_t width, float *dx, float *dscale,
+                             float exponent) {
+  __shared__ float partial[kRmsBlock];
+  const int t = threadIdx.x;
+  for (int64_t r = blockIdx.x; r < rows; r += gridDim.x) {
+    const auto *row = x.Row(r, length);
+    const auto *grad = dy.Row(r, length);
+    const float m = means[r], inv = rsqrtf(m);
+    float sum = 0.0f;
+    for (int64_t j = t; j < width; j += kRmsBlock) {
+      const float g = grad[j * dy.channel] * w[j * ws];
+      if (dx) dx[r * width + j] = g * inv;
+      if (dscale) sum += __fmul_rn(g, row[j * x.channel]);
+    }
+    if (!dscale) continue;
+    partial[t] = sum;
+    for (int stride = kRmsBlock / 2; stride; stride /= 2) {
+      __syncthreads();
+      if (t < stride) partial[t] += partial[t + stride];
+    }
+    __syncthreads();
+    const float dm =
+        partial[0] * (-0.5f * ((1.0f / m) * inv)) / static_cast<float>(width);
+    for (int64_t j = t; j < width; j += kRmsBlock)
+      dscale[r * width + j] =
+          dm * (exponent * powf(row[j * x.channel], exponent - 1.0f));
+    __syncthreads();
+  }
+}
+__global__ void RmsWeightGrad(RmsView x, RmsView dy, const float *means,
+                              int64_t rows, int64_t length, int64_t width,
+                              float *dw) {
+  __shared__ float partial[32][8];
+  const int lane = threadIdx.y, col = threadIdx.x;
+  for (int64_t tile = blockIdx.x * 8; tile < width; tile += gridDim.x * 8) {
+    const int64_t j = tile + col;
+    float sum = 0.f;
+    if (j < width) {
+      for (int64_t r = lane; r < rows; r += 32) {
+        const float norm = x.Row(r, length)[j * x.channel] * rsqrtf(means[r]);
+        sum += __fmul_rn(norm, dy.Row(r, length)[j * dy.channel]);
+      }
+    }
+    partial[lane][col] = sum;
+    for (int stride = 16; stride; stride /= 2) {
+      __syncthreads();
+      if (lane < stride) partial[lane][col] += partial[lane + stride][col];
+    }
+    if (lane == 0 && j < width) dw[j] = partial[0][col];
+    __syncthreads();
+  }
+}
+}  // namespace
+
+void RMSNormViewForward(Device dev, const int64_t *dims, const int64_t *strides,
+                        int64_t ws, float eps, const void *x, const void *w,
+                        void *y, void *mean) {
+  const auto rows = dims[0] * dims[1];
+  auto stream = dynamic_cast<core::cuda::CudaStream *>(
+                    core::GetDeviceGuardImpl(dev.type())->GetStream(dev))
+                    ->cuda_stream();
+  RmsViewKernel<<<std::min<int64_t>(rows, 65535), kRmsBlock, 0, stream>>>(
+      RmsView(x, strides), static_cast<const float *>(w), ws, rows, dims[1],
+      dims[2], eps, static_cast<float *>(y), static_cast<float *>(mean), 2.0f);
+  CUDA_CHECK(cudaGetLastError());
+}
+void RMSNormViewSplitBackward(Device dev, const int64_t *dims,
+                              const int64_t *xs, const int64_t *gs, int64_t ws,
+                              const void *x, const void *w, const void *mean,
+                              const void *dy, void *dx, void *dw,
+                              void *dscale) {
+  const auto rows = dims[0] * dims[1];
+  auto stream = dynamic_cast<core::cuda::CudaStream *>(
+                    core::GetDeviceGuardImpl(dev.type())->GetStream(dev))
+                    ->cuda_stream();
+  if (dx || dscale) {
+    RmsInputGrad<<<std::min<int64_t>(rows, 65535), kRmsBlock, 0, stream>>>(
+        RmsView(x, xs), RmsView(dy, gs), static_cast<const float *>(w), ws,
+        static_cast<const float *>(mean), rows, dims[1], dims[2],
+        static_cast<float *>(dx), static_cast<float *>(dscale), 2.0f);
+    CUDA_CHECK(cudaGetLastError());
+  }
+  if (dw) {
+    RmsWeightGrad<<<std::min<int64_t>((dims[2] + 7) / 8, 65535), dim3(8, 32), 0,
+                    stream>>>(RmsView(x, xs), RmsView(dy, gs),
+                              static_cast<const float *>(mean), rows, dims[1],
+                              dims[2], static_cast<float *>(dw));
+    CUDA_CHECK(cudaGetLastError());
+  }
+}
+
 }  // namespace infini_train::kernels::cuda
 
 #define REGISTER_CUDA_LAYERNORM_KERNEL(kernel_name)                     \
@@ -278,5 +420,8 @@ LayerNormBackward(const std::shared_ptr<Tensor> &input,
 
 REGISTER_CUDA_LAYERNORM_KERNEL(LayerNormForward)
 REGISTER_CUDA_LAYERNORM_KERNEL(LayerNormBackward)
+
+REGISTER_CUDA_LAYERNORM_KERNEL(RMSNormViewForward)
+REGISTER_CUDA_LAYERNORM_KERNEL(RMSNormViewSplitBackward)
 
 #undef REGISTER_CUDA_LAYERNORM_KERNEL

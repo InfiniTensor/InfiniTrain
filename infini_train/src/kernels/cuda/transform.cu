@@ -599,7 +599,7 @@ __global__ void RepeatInterleaveBackwardKernel(const T *grad_output,
                                                T *grad_input, int64_t outer,
                                                int64_t dim_size, int64_t inner,
                                                int64_t repeat) {
-  int64_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+  int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
   int64_t total = outer * dim_size * inner;
   if (idx >= total) {
     return;
@@ -633,6 +633,10 @@ std::shared_ptr<Tensor> RepeatInterleaveBackward(
                       std::multiplies<int64_t>());
   const int64_t dim_size = input_dims[dim];
 
+  if (!outer || !inner || !dim_size) {
+    return std::make_shared<Tensor>(input_dims, grad_output->Dtype(),
+                                    grad_output->GetDevice());
+  }
   int64_t repeat = grad_output->Dims()[dim] / dim_size;
   CHECK_EQ(grad_output->Dims()[dim], dim_size * repeat);
 
@@ -652,7 +656,7 @@ std::shared_ptr<Tensor> RepeatInterleaveBackward(
   core::cuda::DispatchCudaFunc<INFINI_ALL_NUMERIC_TYPES>(
       grad_output->Dtype(),
       [=]<typename T>() {
-        grad_input->Fill(0.0);
+        // Every output is assigned once, including empty repeat groups.
         RepeatInterleaveBackwardKernel<<<num_blocks, threads_per_block, 0,
                                          cuda_stream>>>(
             static_cast<const T *>(grad_output->DataPtr()),

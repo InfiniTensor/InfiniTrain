@@ -13,9 +13,12 @@
 
 #include "glog/logging.h"
 
+#include "infini_train/include/device.h"
 #include "infini_train/include/nn/functional.h"
 #include "infini_train/include/nn/lora/lora_parallel_linear.h"
 #include "infini_train/include/nn/modules/normalization.h"
+#include "infini_train/include/nn/modules/transformer/attention_layout.h"
+#include "infini_train/include/nn/modules/transformer/rotary_layout.h"
 #include "infini_train/include/nn/modules/transformer/transformer_config.h"
 #include "infini_train/include/nn/modules/transformer/utils.h"
 #include "infini_train/include/nn/parallel/context_parallel.h"
@@ -46,6 +49,8 @@ CausalSelfAttention::CausalSelfAttention(const TransformerConfig &config)
         ->set_sequence_parallel(false);
   }
 
+  // Keep the projected K/V heads compact. The rotary layout uses the actual
+  // head counts for both FP32 and BF16 and can fall back to separate views.
   int64_t qkv_dim = (config.n_head + 2 * n_kv_head_) * head_dim_;
   // qkv: ColumnParallel (do not gather output)
   modules_[kCAttnLayerName] = std::make_shared<
@@ -212,44 +217,79 @@ std::vector<std::shared_ptr<infini_train::Tensor>> CausalSelfAttention::Forward(
   //            use Slice() to work around here
   const int64_t q_size_local = H_local * D;
   const int64_t kv_size_local = KV_local * D;
-  // -> Split into q, k, v
-  // q: (B, T, H_local, D)
-  auto q = qkv->Slice(2, 0, q_size_local)->View({B, T, H_local, D});
-  // k: (B, T, KV_local, D)
-  auto k = qkv->Slice(2, q_size_local, q_size_local + kv_size_local)
-               ->View({B, T, KV_local, D});
-  // v: (B, T, KV_local, D)
-  auto v = qkv->Slice(2, q_size_local + kv_size_local,
-                      q_size_local + 2 * kv_size_local)
-               ->View({B, T, KV_local, D});
-  if (config_.qk_layernorm) {
-    auto q_shape = q->Dims();
-    q = (*modules_[kQNormLayerName])({q->View({B * T * H_local, D})})[0]->View(
-        q_shape);
-
-    auto k_shape = k->Dims();
-    k = (*modules_[kKNormLayerName])({k->View({B * T * KV_local, D})})[0]->View(
-        k_shape);
+  if (!use_context_parallel && !mask && !config_.qk_layernorm &&
+      config_.position_embedding_type ==
+          PositionEmbeddingType::kLearnedAbsolute &&
+      H_local == KV_local) {
+    if (auto context =
+            TryPackedSelfAttention(qkv, buffers_[kParamBiasName], H_local)) {
+      return (*modules_[kCProjLayerName])({context});
+    }
   }
+  auto prepared =
+      !use_context_parallel && !config_.qk_layernorm &&
+              config_.position_embedding_type == PositionEmbeddingType::kRoPE
+          ? TryRotaryHeadLayout(
+                qkv, freqs_cis,
+                {B, T, H_local, KV_local, D, config_.rotary_interleaved})
+          : std::vector<std::shared_ptr<Tensor>>{};
+  const bool grouped = !prepared.empty();
+  std::shared_ptr<Tensor> q, k, v;
+  if (grouped && qkv->GetDevice().type() == Device::DeviceType::kPrivateUse1) {
+    // The MACA projection already groups queries in [B, KV, repeats*T, D].
+    // A single dense product per KV head avoids packing broadcast BF16
+    // operands and reducing separate per-head gradient buffers.
+    q = prepared[0];
+    k = prepared[1];
+    v = prepared[2];
+  } else if (grouped) {
+    // Keep the head axis distinct from time. This preserves the per-head
+    // dot products in backward before Expand sums the shared KV gradients.
+    q = prepared[0]->View({B, KV_local, n_rep_, T, D});
+    k = prepared[1]
+            ->View({B, KV_local, 1, D, T})
+            ->Expand({B, KV_local, n_rep_, D, T});
+    v = prepared[2]
+            ->View({B, KV_local, 1, T, D})
+            ->Expand({B, KV_local, n_rep_, T, D});
+  } else {
+    q = qkv->Slice(2, 0, q_size_local)->View({B, T, H_local, D});
+    // k: (B, T, KV_local, D)
+    k = qkv->Slice(2, q_size_local, q_size_local + kv_size_local)
+            ->View({B, T, KV_local, D});
+    // v: (B, T, KV_local, D)
+    v = qkv->Slice(2, q_size_local + kv_size_local,
+                   q_size_local + 2 * kv_size_local)
+            ->View({B, T, KV_local, D});
+    if (config_.qk_layernorm) {
+      auto q_shape = q->Dims();
+      q = (*modules_[kQNormLayerName])({q->Reshape({B * T * H_local, D})})[0]
+              ->View(q_shape);
 
-  if (config_.position_embedding_type == PositionEmbeddingType::kRoPE) {
-    // q: (B, T, H_local, D), k: (B, T, KV_local, D)
-    std::tie(q, k) =
-        ApplyRotaryEmbedding(q, k, freqs_cis, config_.rotary_interleaved);
-  }
+      auto k_shape = k->Dims();
+      k = (*modules_[kKNormLayerName])({k->Reshape({B * T * KV_local, D})})[0]
+              ->View(k_shape);
+    }
 
-  // TODO(zbl): use kv cache during inference
-  // if (use_kv_) { ... }
+    if (config_.position_embedding_type == PositionEmbeddingType::kRoPE) {
+      // q: (B, T, H_local, D), k: (B, T, KV_local, D)
+      std::tie(q, k) =
+          ApplyRotaryEmbedding(q, k, freqs_cis, config_.rotary_interleaved);
+    }
 
-  // (B, T, H_local, D) -> (B, H_local, T, D)
-  q = q->Transpose(1, 2);
-  k = k->Transpose(1, 2);
-  v = v->Transpose(1, 2);
+    // TODO(zbl): use kv cache during inference
+    // if (use_kv_) { ... }
 
-  if (!use_context_parallel) {
-    // align n_head in GQA
-    k = RepeatKVHeads(k, n_rep_);
-    v = RepeatKVHeads(v, n_rep_);
+    // (B, T, H_local, D) -> (B, H_local, T, D)
+    q = q->Transpose(1, 2);
+    k = k->Transpose(1, 2);
+    v = v->Transpose(1, 2);
+
+    if (!use_context_parallel) {
+      // align n_head in GQA
+      k = RepeatKVHeads(k, n_rep_);
+      v = RepeatKVHeads(v, n_rep_);
+    }
   }
 
   // TODO(zbl): support flash attention later
@@ -261,8 +301,9 @@ std::vector<std::shared_ptr<infini_train::Tensor>> CausalSelfAttention::Forward(
   } else {
     // Keep the non-CP path equivalent to the original attention
     // implementation; the shared helper is only for CP backends.
-    auto att = q->Matmul(k->Transpose(-2, -1)) *
+    auto att = q->Matmul(grouped ? k : k->Transpose(-2, -1)) *
                (1.0f / std::sqrt(static_cast<float>(D)));
+    if (grouped) att = att->View({B, H_local, T, T});
     if (mask) {
       att = att->MaskedFill(mask, std::numeric_limits<float>::lowest());
     } else {
@@ -272,7 +313,14 @@ std::vector<std::shared_ptr<infini_train::Tensor>> CausalSelfAttention::Forward(
                             -std::numeric_limits<float>::infinity());
     }
     att = nn::function::Softmax(att, -1);
+    if (grouped) {
+      // Softmax sees individual heads. Restore the query's batch axes for V.
+      auto score_shape = q->Dims();
+      score_shape.back() = T;
+      att = att->View(score_shape);
+    }
     y = att->Matmul(v);
+    if (grouped) y = y->View({B, H_local, T, D});
   }
   // (B, H_local, T, D) -> Transpose(1, 2) -> (B, T, H_local, D) -> (B, T,
   // C_local)

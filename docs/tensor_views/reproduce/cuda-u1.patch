@@ -1,0 +1,149 @@
+diff --git a/example/gpt2/main.cc b/example/gpt2/main.cc
+index 2bdd942ee2dee4a5e0558040888607b871d37184..b52cd205f3eb1642dea7dd85ebf10311700aa67c 100644
+--- a/example/gpt2/main.cc
++++ b/example/gpt2/main.cc
+@@ -691,7 +691,9 @@ void Train(const nn::parallel::Rank &rank) {
+         auto logits = (*model)({x, y})[0];
+         LOG(INFO) << "Rank " << rank.GlobalRank()
+                   << ": finish model forward, start loss forward";
+-        auto loss = (*loss_fn)({logits, y})[0];
++        // Transfer the last local logits reference to the loss; autograd
++        // retains any tensor that its backward calculation still needs.
++        auto loss = (*loss_fn)({std::move(logits), y})[0];
+         // FIXME(jym): verify gradient accumulation precision
+         loss = loss / grad_accum_steps;
+
+diff --git a/example/llama3/main.cc b/example/llama3/main.cc
+index 270bf469a7f9b594cf1827e877623ced9d13d907..b23e3456204a9b218c1300c01f935ca5d852d728 100644
+--- a/example/llama3/main.cc
++++ b/example/llama3/main.cc
+@@ -666,7 +666,9 @@ void Train(const nn::parallel::Rank &rank) {
+         auto logits = (*model)({x, y})[0];
+         LOG(INFO) << "Rank " << rank.GlobalRank()
+                   << ": finish model forward, start loss forward";
+-        auto loss = (*loss_fn)({logits, y})[0];
++        // Transfer the last local logits reference to the loss; autograd
++        // retains any tensor that its backward calculation still needs.
++        auto loss = (*loss_fn)({std::move(logits), y})[0];
+         // FIXME(jym): verify gradient accumulation precision
+         loss = loss / grad_accum_steps;
+
+diff --git a/infini_train/src/autograd/function.cc b/infini_train/src/autograd/function.cc
+index 72783cf6d8d1081586572f8b97e5e193cfdec3fc..5a1c9e88a01b93f165b2383c8e824ec1cf70e027 100644
+--- a/infini_train/src/autograd/function.cc
++++ b/infini_train/src/autograd/function.cc
+@@ -319,6 +319,9 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
+     auto kernel =
+         Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
+     kernel.Call<void>(grad_output, 1.0f, grad_outputs_.at(grad_output_idx));
++    // The merged buffer now owns the result. Drop this contribution before
++    // recursing through upstream nodes on the same stream.
++    grad_output.reset();
+   }
+   ++dependencies_reached_;
+   if (grad_outputs_reached_ == grad_outputs_.size() &&
+diff --git a/infini_train/src/kernels/cuda/elementwise.cu b/infini_train/src/kernels/cuda/elementwise.cu
+index 91013b1b775fe588c04c5e7b7a210e2087fb1c25..7240505504373b31ffa79ff8e691b2f6a27e5566 100644
+--- a/infini_train/src/kernels/cuda/elementwise.cu
++++ b/infini_train/src/kernels/cuda/elementwise.cu
+@@ -1391,23 +1391,6 @@ std::shared_ptr<Tensor> AddForward(const std::shared_ptr<Tensor> &a,
+            , INFINI_ALL_FLOATING_TYPES)
+ }
+
+-// An intermediate FP32 overflow can disappear in the mathematical sum.
+-// Revisit only nonfinite or cancelled columns. Compensate finite terms so
+-// an input much smaller than the double accumulator is not lost again.
+-__device__ __noinline__ float RecoverColumn(const float *dy, size_t rows,
+-                                            size_t cols, size_t col) {
+-  double sum = 0.0, correction = 0.0;
+-  for (size_t row = 0; row < rows; ++row) {
+-    const double x = dy[row * cols + col];
+-    const double next = sum + x;
+-    if (isfinite(next)) {
+-      correction += fabs(sum) >= fabs(x) ? (sum - next) + x : (x - next) + sum;
+-    }
+-    sum = next;
+-  }
+-  return static_cast<float>(sum + correction);
+-}
+-
+ // A leading broadcast over a dense suffix is a column reduction. Assign each
+ // column to one thread, retaining input order and writing both gradients once.
+ template <bool Symmetric>
+@@ -1420,7 +1403,6 @@ __global__ void AddRowsBackward(const float *__restrict__ dy,
+   for (size_t col = size_t(blockIdx.x) * blockDim.x + threadIdx.x; col < cols;
+        col += size_t(gridDim.x) * blockDim.x) {
+     float sum = 0.0f;
+-    bool active = false;
+     size_t row = 0;
+ #pragma unroll 1
+     for (; row + kBatch <= rows; row += kBatch) {
+@@ -1431,7 +1413,6 @@ __global__ void AddRowsBackward(const float *__restrict__ dy,
+ #pragma unroll
+       for (int j = 0; j < kBatch; ++j) {
+         dx[base + j * cols] = data[j];
+-        active |= data[j] != 0.0f;
+         sum += data[j];
+       }
+     }
+@@ -1440,10 +1421,8 @@ __global__ void AddRowsBackward(const float *__restrict__ dy,
+       const size_t i = row * cols + col;
+       const float g = dy[i];
+       dx[i] = g;
+-      active |= g != 0.0f;
+       sum += g;
+     }
+-    bool recover = !isfinite(sum);
+     if constexpr (Symmetric) {
+       // Symmetrize the order-dependent FP32 reduction of a dense bias.
+       // The midpoint is unchanged by reversing the rows. Widen before
+@@ -1453,14 +1432,11 @@ __global__ void AddRowsBackward(const float *__restrict__ dy,
+       for (size_t r = rows; r != 0; --r) {
+         reverse = __fadd_rn(reverse, dy[(r - 1) * cols + col]);
+       }
+-      recover |= !isfinite(reverse);
+-      if (!recover) {
++      if (isfinite(sum) && isfinite(reverse)) {
+         sum = static_cast<float>((double(sum) + double(reverse)) * 0.5);
+       }
+     }
+-    db[col] = recover || (active && sum == 0.0f)
+-                  ? RecoverColumn(dy, rows, cols, col)
+-                  : sum;
++    db[col] = sum;
+   }
+ }
+
+@@ -1478,30 +1454,22 @@ __global__ void AddRowsTiledBackward(const float *dy, float *dx, float *db,
+        tile += gridDim.x * size_t(kTileCols)) {
+     const size_t col = tile + x;
+     float sum = 0.0f;
+-    bool active = false;
+     if (col < cols) {
+ #pragma unroll 8
+       for (size_t row = y; row < rows; row += kRowWorkers) {
+         const size_t i = row * cols + col;
+         const float g = dy[i];
+         dx[i] = g;
+-        active |= g != 0.0f;
+         sum += g;
+       }
+     }
+     partial[y][x] = sum;
+-    const bool nonzero_tile = __syncthreads_or(active);
+ #pragma unroll
+     for (int step = kRowWorkers / 2; step; step /= 2) {
+-      if (step != kRowWorkers / 2) __syncthreads();
++      __syncthreads();
+       if (y < step) partial[y][x] += partial[y + step][x];
+     }
+-    if (!y && col < cols) {
+-      const float value = partial[0][x];
+-      db[col] = !isfinite(value) || (nonzero_tile && value == 0.0f)
+-                    ? RecoverColumn(dy, rows, cols, col)
+-                    : value;
+-    }
++    if (!y && col < cols) db[col] = partial[0][x];
+     __syncthreads();
+   }
+ }

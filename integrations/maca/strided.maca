@@ -1,0 +1,417 @@
+#include <algorithm>
+#include <cstdint>
+
+#include "infini_train/include/core/runtime/device_guard.h"
+#include "infini_train/include/dispatcher.h"
+#include "infini_train/include/strided_kernel.h"
+#include "infini_train/include/tensor.h"
+
+#include "infini_train/src/kernels/common/gemm.h"
+
+#include "common/common_maca.h"
+#include "common/kernel_helper.cuh"
+#include "runtime/maca_dispatch.h"
+#include "runtime/maca_runtime_common.h"
+
+namespace infini_train::layout {
+namespace {
+mcStream_t StreamFor(Device device) {
+  auto *stream = core::GetDeviceGuardImpl(device.type())->GetStream(device);
+  return dynamic_cast<core::maca::MacaStream *>(stream)->maca_stream();
+}
+template <class Index>
+__device__ void DecodeOffsets(Index i, const IndexMap &map, int64_t &a,
+                              int64_t &b) {
+  a = b = 0;
+  for (int d = map.rank - 1; d > 0; --d) {
+    const auto extent = static_cast<Index>(map.size[d]);
+    auto pos = i % extent;
+    i /= extent;
+    a += pos * map.left[d];
+    b += pos * map.right[d];
+  }
+  if (map.rank) {
+    a += i * map.left[0];
+    b += i * map.right[0];
+  }
+}
+__device__ void Offsets(int64_t i, const IndexMap &map, int64_t &a,
+                        int64_t &b) {
+  if (map.count <= UINT32_MAX)
+    DecodeOffsets(static_cast<uint32_t>(i), map, a, b);
+  else
+    DecodeOffsets(i, map, a, b);
+}
+template <class T>
+__global__ void LayoutCopyKernel(IndexMap map, const T *src, T *dst) {
+  for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+       i < map.count; i += int64_t(gridDim.x) * blockDim.x) {
+    int64_t from, to;
+    Offsets(i, map, from, to);
+    dst[to] = src[from];
+  }
+}
+int Blocks(int64_t n) {
+  return static_cast<int>(std::min<int64_t>(1 + (n - 1) / 256, 65535));
+}
+__global__ void AttentionMaskEqualsZeroKernel(int64_t t, int64_t row_stride,
+                                              int64_t col_stride,
+                                              const float *src, float *dst) {
+  for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < t * t;
+       i += int64_t(gridDim.x) * blockDim.x) {
+    dst[i] =
+        src[(i / t) * row_stride + (i % t) * col_stride] == 0.f ? 1.f : 0.f;
+  }
+}
+void AttentionMaskEqualsZero(Device device, int64_t t, int64_t row_stride,
+                             int64_t col_stride, const float *src, float *dst) {
+  AttentionMaskEqualsZeroKernel<<<Blocks(t * t), 256, 0, StreamFor(device)>>>(
+      t, row_stride, col_stride, src, dst);
+  MACA_CHECK(mcGetLastError());
+}
+
+// The default BF16 matrix instructions can leave a residue after exact
+// cancellation. For small products, accumulate in FP32 with a fixed tree.
+// One block shares the entire contraction dimension of an 8 x 8 output tile.
+constexpr int kDotTile = 8;
+constexpr int kDotLanes = 8;
+constexpr int kDotThreads = kDotTile * kDotTile * kDotLanes;
+
+// Traverse the contiguous dimension of each operand first. Pad each row
+// by one lane group so adjacent rows do not start at the same bank.
+template <int Depth>
+__device__ void LoadDotPanel(float (&panel)[kDotTile][Depth + kDotLanes],
+                             const __maca_bfloat16 *src, int start, int limit,
+                             int k, int ld, bool contiguous_k) {
+#pragma unroll
+  for (int i = threadIdx.x; i < kDotTile * Depth; i += kDotThreads) {
+    const int slot = contiguous_k ? i / Depth : i % kDotTile;
+    const int z = contiguous_k ? i % Depth : i / kDotTile;
+    const int row = start + slot;
+    float value = 0.f;
+    if (row < limit && z < k) {
+      const int offset = contiguous_k ? row * ld + z : z * ld + row;
+      value = common::maca::Cast<float>(src[offset]);
+    }
+    panel[slot][z] = value;
+  }
+}
+
+template <class Out, int Depth>
+__global__ void SmallDot(kernels::GemmParams p) {
+  using common::maca::Cast;
+  using kernels::GemmTranspose;
+  __shared__ float left[kDotTile][Depth + kDotLanes];
+  __shared__ float right[kDotTile][Depth + kDotLanes];
+  const int row = blockIdx.x * kDotTile, col = blockIdx.y * kDotTile;
+  const auto *a =
+      static_cast<const __maca_bfloat16 *>(p.A) + blockIdx.z * p.stride_a;
+  const auto *b =
+      static_cast<const __maca_bfloat16 *>(p.B) + blockIdx.z * p.stride_b;
+  LoadDotPanel<Depth>(left, a, row, p.m, p.k, p.lda,
+                      p.trans_a == GemmTranspose::kTranspose);
+  LoadDotPanel<Depth>(right, b, col, p.n, p.k, p.ldb,
+                      p.trans_b == GemmTranspose::kNoTranspose);
+  __syncthreads();
+
+  const int lane = threadIdx.x % kDotLanes;
+  const int i = threadIdx.x / kDotLanes % kDotTile;
+  const int j = threadIdx.x / (kDotLanes * kDotTile);
+  float sum = 0.f;
+#pragma unroll
+  for (int k = 0; k < Depth; k += kDotLanes)
+    sum = __fmaf_rn(left[i][k + lane], right[j][k + lane], sum);
+#pragma unroll
+  for (int d = kDotLanes / 2; d > 0; d /= 2)
+    sum += __shfl_down_sync(~0ULL, sum, d, kDotLanes);
+  if (!lane && row + i < p.m && col + j < p.n) {
+    auto *dst = static_cast<Out *>(p.C) + blockIdx.z * p.stride_c +
+                int64_t(col + j) * p.ldc + row + i;
+    float result = p.alpha * sum;
+    if (p.beta != 0.f) result = __fmaf_rn(p.beta, Cast<float>(*dst), result);
+    *dst = Cast<Out>(result);
+  }
+}
+
+template <class Out>
+void LaunchSmallDot(kernels::GemmParams p, mcStream_t stream) {
+  const dim3 grid((p.m + kDotTile - 1) / kDotTile,
+                  (p.n + kDotTile - 1) / kDotTile, p.batch_count);
+  if (p.k <= 64)
+    SmallDot<Out, 64><<<grid, kDotThreads, 0, stream>>>(p);
+  else if (p.k <= 128)
+    SmallDot<Out, 128><<<grid, kDotThreads, 0, stream>>>(p);
+  else
+    SmallDot<Out, 256><<<grid, kDotThreads, 0, stream>>>(p);
+}
+
+enum class DotMode { kDefault, kStrict, kCooperative };
+
+DotMode SmallDotMode(const kernels::GemmParams &p) {
+  if (p.input_dtype != DataType::kBFLOAT16 ||
+      (p.output_dtype != DataType::kBFLOAT16 &&
+       p.output_dtype != DataType::kFLOAT32) ||
+      p.batch_count <= 0 || p.m <= 0 || p.n <= 0 || p.k <= 0 ||
+      p.alpha == 0.f || p.k > 256)
+    return DotMode::kDefault;
+
+  // Bound the area before the product so even INT_MAX dimensions cannot
+  // overflow the workload estimate. Keep large batches on the native path.
+  const int64_t area = int64_t(p.m) * p.n;
+  if (area > 256 * 256) return DotMode::kDefault;
+  const int64_t work = area * p.k * p.batch_count;
+  constexpr int64_t kMillion = 1LL << 20;
+  // A padded column must fit in a signed 32-bit offset. Keep unusual
+  // pitches, oversized grids and very short products on the library path.
+  const int a_cols =
+      p.trans_a == kernels::GemmTranspose::kTranspose ? p.m : p.k;
+  const int b_cols =
+      p.trans_b == kernels::GemmTranspose::kTranspose ? p.k : p.n;
+  const bool panel = p.k > 32 && work <= (p.k <= 128 ? 4 : 2) * kMillion &&
+                     p.batch_count <= 65535 && p.lda > 0 && p.ldb > 0 &&
+                     p.lda <= INT32_MAX / a_cols && p.ldb <= INT32_MAX / b_cols;
+  if (panel) return DotMode::kCooperative;
+  if (p.k <= 64 && work <= 8 * kMillion) return DotMode::kStrict;
+  return work <= 4 * kMillion && p.k <= 128 ? DotMode::kStrict
+                                            : DotMode::kDefault;
+}
+
+mcblasOperation_t BlasTranspose(kernels::GemmTranspose flag) {
+  return flag == kernels::GemmTranspose::kTranspose ? MCBLAS_OP_T : MCBLAS_OP_N;
+}
+
+mcblasHandle_t BlasHandle(Device device) {
+  auto *impl = core::GetDeviceGuardImpl(device.type());
+  return dynamic_cast<core::maca::MacaBlasHandle *>(impl->GetBlasHandle(device))
+      ->mcblas_handle();
+}
+
+bool Unsupported(mcblasStatus_t status) {
+  return status == MCBLAS_STATUS_NOT_SUPPORTED ||
+         status == MCBLAS_STATUS_ARCH_MISMATCH;
+}
+
+void SmallGemm(Device device, kernels::GemmParams p) {
+  const auto mode = SmallDotMode(p);
+  if (mode == DotMode::kCooperative) {
+    const auto stream = StreamFor(device);
+    if (p.output_dtype == DataType::kBFLOAT16)
+      LaunchSmallDot<__maca_bfloat16>(p, stream);
+    else
+      LaunchSmallDot<float>(p, stream);
+    MACA_CHECK(mcGetLastError());
+    return;
+  }
+  if (mode == DotMode::kStrict) {
+    const auto h = BlasHandle(device);
+    const auto ta = BlasTranspose(p.trans_a);
+    const auto tb = BlasTranspose(p.trans_b);
+    const auto out =
+        p.output_dtype == DataType::kBFLOAT16 ? MACA_R_16BF : MACA_R_32F;
+    const auto status =
+        p.batch_count == 1
+            ? mcblasGemmEx(h, ta, tb, p.m, p.n, p.k, &p.alpha, p.A, MACA_R_16BF,
+                           p.lda, p.B, MACA_R_16BF, p.ldb, &p.beta, p.C, out,
+                           p.ldc, MCBLAS_COMPUTE_32F_PEDANTIC,
+                           MCBLAS_GEMM_DEFAULT)
+            : mcblasGemmStridedBatchedEx(
+                  h, ta, tb, p.m, p.n, p.k, &p.alpha, p.A, MACA_R_16BF, p.lda,
+                  p.stride_a, p.B, MACA_R_16BF, p.ldb, p.stride_b, &p.beta, p.C,
+                  out, p.ldc, p.stride_c, p.batch_count,
+                  MCBLAS_COMPUTE_32F_PEDANTIC, MCBLAS_GEMM_DEFAULT);
+    if (!Unsupported(status)) {
+      MCBLAS_CHECK(status);
+      return;
+    }
+  }
+  Dispatcher::Instance()
+      .GetDefaultKernel({device.type(), "Gemm"})
+      .Call<void>(device, p);
+}
+
+[[maybe_unused]] const bool kSmallGemmRegistered = [] {
+  Dispatcher::Instance().RegisterLayoutVariant(
+      {Device::DeviceType::kPrivateUse1, "Gemm"}, SmallGemm);
+  return true;
+}();
+
+struct BatchAddresses {
+  int64_t batch_stride[3], head_stride[3];
+  uintptr_t start[3];
+};
+__global__ void MatrixBatchPointers(BatchAddresses bases, int64_t heads,
+                                    int count, uintptr_t *pointers) {
+  for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
+       i += int64_t(gridDim.x) * blockDim.x) {
+    for (int j = 0; j < 3; ++j)
+      pointers[int64_t(j) * count + i] = bases.start[j] +
+                                         (i / heads) * bases.batch_stride[j] +
+                                         (i % heads) * bases.head_stride[j];
+  }
+}
+void HeadBatchGemm(Device device, kernels::GemmParams p, int64_t heads,
+                   const int64_t *batch_strides, const int64_t *head_strides) {
+  const auto in = kDataTypeToSize.at(p.input_dtype),
+             out = kDataTypeToSize.at(p.output_dtype);
+  BatchAddresses bases{
+      {batch_strides[0] * int64_t(in), batch_strides[1] * int64_t(in),
+       batch_strides[2] * int64_t(out)},
+      {head_strides[0] * int64_t(in), head_strides[1] * int64_t(in),
+       head_strides[2] * int64_t(out)},
+      {reinterpret_cast<uintptr_t>(p.A), reinterpret_cast<uintptr_t>(p.B),
+       reinterpret_cast<uintptr_t>(p.C)}};
+  Tensor table({3LL * p.batch_count}, DataType::kUINT64, device);
+  auto *ptr = static_cast<uintptr_t *>(table.DataPtr());
+  const auto blas = BlasHandle(device);
+  MatrixBatchPointers<<<std::min<int64_t>((int64_t(p.batch_count) + 255) / 256,
+                                          65535),
+                        256, 0, StreamFor(device)>>>(bases, heads,
+                                                     p.batch_count, ptr);
+  auto dt = [](auto d) {
+    return d == DataType::kBFLOAT16 ? MACA_R_16BF : MACA_R_32F;
+  };
+  auto multiply = [&](mcblasComputeType_t compute) {
+    return mcblasGemmBatchedEx(
+        blas, BlasTranspose(p.trans_a), BlasTranspose(p.trans_b), p.m, p.n, p.k,
+        &p.alpha, reinterpret_cast<const void *const *>(ptr), dt(p.input_dtype),
+        p.lda, reinterpret_cast<const void *const *>(ptr + p.batch_count),
+        dt(p.input_dtype), p.ldb, &p.beta,
+        reinterpret_cast<void *const *>(ptr + 2LL * p.batch_count),
+        dt(p.output_dtype), p.ldc, p.batch_count, compute, MCBLAS_GEMM_DEFAULT);
+  };
+  // A pointer array can have nonuniform head strides. Use the strict
+  // batched library call for both small modes in this representation.
+  const bool strict = SmallDotMode(p) != DotMode::kDefault;
+  auto status =
+      multiply(strict ? MCBLAS_COMPUTE_32F_PEDANTIC : MCBLAS_COMPUTE_32F);
+  if (strict && Unsupported(status)) status = multiply(MCBLAS_COMPUTE_32F);
+  MCBLAS_CHECK(status);
+}
+
+// Ordinary slices and transposes have disjoint destination elements. For
+// arbitrary internal aliases, prove that strides span disjoint intervals.
+// Otherwise preserve the generic iterator's last-write order on one lane.
+bool DisjointDestination(const IndexMap &map) {
+  int axes[kDeviceLayoutRank];
+  int n = 0;
+  for (int d = 0; d < map.rank; ++d) {
+    if (map.size[d] <= 1) continue;
+    int i = n++;
+    while (i && map.right[axes[i - 1]] > map.right[d]) {
+      axes[i] = axes[i - 1];
+      --i;
+    }
+    axes[i] = d;
+  }
+  uint64_t last = 0;
+  for (int i = 0; i < n; ++i) {
+    const int d = axes[i];
+    if (map.right[d] <= 0 || static_cast<uint64_t>(map.right[d]) <= last)
+      return false;
+    const uint64_t stride = map.right[d];
+    if (static_cast<uint64_t>(map.size[d] - 1) > (UINT64_MAX - last) / stride)
+      return false;
+    last += (map.size[d] - 1) * stride;
+  }
+  return true;
+}
+
+void CopyStrided(Device device, IndexMap map, size_t width, const void *src,
+                 void *dst) {
+  if (map.count == 0) return;
+  const auto stream = StreamFor(device);
+  const bool parallel = DisjointDestination(map);
+  const int blocks = parallel ? Blocks(map.count) : 1;
+  const int threads = parallel ? 256 : 1;
+  auto launch = [&]<class T>() {
+    LayoutCopyKernel<<<blocks, threads, 0, stream>>>(
+        map, static_cast<const T *>(src), static_cast<T *>(dst));
+  };
+  switch (width) {
+    case 1:
+      launch.template operator()<uint8_t>();
+      break;
+    case 2:
+      launch.template operator()<uint16_t>();
+      break;
+    case 4:
+      launch.template operator()<uint32_t>();
+      break;
+    case 8:
+      launch.template operator()<uint64_t>();
+      break;
+    default:
+      LOG(FATAL) << "unsupported element width " << width;
+  }
+  MACA_CHECK(mcGetLastError());
+}
+template <class T>
+__global__ void LayoutPointwiseKernel(IndexMap map, Pointwise op, const T *a,
+                                      const T *b, T *dst) {
+  namespace math = infini_train::common::maca;
+  for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+       i < map.count; i += int64_t(gridDim.x) * blockDim.x) {
+    int64_t x, y;
+    Offsets(i, map, x, y);
+    switch (op) {
+      case Pointwise::kAdd:
+        dst[i] = math::Add(a[x], b[y]);
+        break;
+      case Pointwise::kSub:
+        dst[i] = math::Sub(a[x], b[y]);
+        break;
+      case Pointwise::kMul:
+        dst[i] = math::Mul(a[x], b[y]);
+        break;
+      case Pointwise::kDiv:
+        dst[i] = math::Div(a[x], b[y]);
+        break;
+      case Pointwise::kNeg:
+        dst[i] = math::Neg(a[x]);
+        break;
+    }
+  }
+}
+void PointwiseStrided(Device device, DataType dtype, IndexMap map, Pointwise op,
+                      const void *a, const void *b, void *dst) {
+  const auto stream = StreamFor(device);
+  core::maca::DispatchMacaFunc<INFINI_ALL_FLOATING_TYPES>(
+      dtype,
+      [=]<class T>() {
+        LayoutPointwiseKernel<<<Blocks(map.count), 256, 0, stream>>>(
+            map, op, static_cast<const T *>(a), static_cast<const T *>(b),
+            static_cast<T *>(dst));
+      },
+      "strided pointwise");
+  MACA_CHECK(mcGetLastError());
+}
+template <class Dst, class Src>
+__global__ void LayoutCastKernel(IndexMap map, const Src *src, Dst *dst) {
+  for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+       i < map.count; i += int64_t(gridDim.x) * blockDim.x) {
+    int64_t from, unused;
+    Offsets(i, map, from, unused);
+    dst[i] = common::maca::Cast<Dst>(src[from]);
+  }
+}
+void CastStrided(Device device, DataType in, DataType out, IndexMap map,
+                 const void *src, void *dst) {
+  const auto stream = StreamFor(device);
+  using Types = DataTypeList<DataType::kFLOAT32, DataType::kBFLOAT16>;
+  core::maca::DispatchMacaFunc<Types, Types>(
+      {out, in},
+      [=]<class D, class S>() {
+        LayoutCastKernel<<<Blocks(map.count), 256, 0, stream>>>(
+            map, static_cast<const S *>(src), static_cast<D *>(dst));
+      },
+      "strided cast");
+}
+}  // namespace
+REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, AttentionMaskEqualsZero,
+                AttentionMaskEqualsZero)
+REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, HeadBatchGemm, HeadBatchGemm)
+REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, CastStrided, CastStrided)
+REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, CopyStrided, CopyStrided)
+REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, PointwiseStrided,
+                PointwiseStrided)
+}  // namespace infini_train::layout

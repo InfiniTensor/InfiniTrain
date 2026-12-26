@@ -7,6 +7,7 @@
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
+#include "infini_train/include/tensor_layout.h"
 
 namespace infini_train::autograd {
 
@@ -18,11 +19,17 @@ std::vector<std::shared_ptr<Tensor>> LayerNorm::Forward(
   const auto &bias = input_tensors[2];
 
   auto device = input->GetDevice().type();
+  const bool strided =
+      !input->IsContiguous() &&
+      Dispatcher::Instance().HasKernel({device, "LayerNormStridedForward"});
+  if (strided) layout::Report("LayerNorm", *input, "direct strided input");
   auto [output, mean, rstd] =
       Dispatcher::Instance()
           .Call<std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
                            std::shared_ptr<Tensor>>>(
-              {device, "LayerNormForward"}, input, weight, bias, eps_);
+              {device,
+               strided ? "LayerNormStridedForward" : "LayerNormForward"},
+              input, weight, bias, eps_);
   return {output, mean, rstd};
 }
 
@@ -51,13 +58,33 @@ std::vector<std::shared_ptr<Tensor>> LayerNorm::Backward(
   CHECK_GE(grad_outputs.size(), 1);
   const auto &grad_output = grad_outputs[0];
 
+  // An empty batch contributes zero to every affine parameter. Avoid a
+  // zero-block launch, including when the normalized dimension itself is empty.
+  if (!input->NumElements()) {
+    auto zeros = [](const std::shared_ptr<Tensor> &t) {
+      auto result =
+          std::make_shared<Tensor>(t->Dims(), t->Dtype(), t->GetDevice());
+      result->Fill(0.f);
+      return result;
+    };
+    return {zeros(input), zeros(weight), zeros(bias)};
+  }
   auto device = input->GetDevice().type();
+  const bool strided =
+      (!input->IsContiguous() || !grad_output->IsContiguous()) &&
+      Dispatcher::Instance().HasKernel({device, "LayerNormStridedBackward"});
+  if (strided) {
+    layout::Report("LayerNormBackward",
+                   input->IsContiguous() ? *grad_output : *input,
+                   "direct strided input or upstream gradient");
+  }
   auto [grad_input, grad_weight, grad_bias] =
       Dispatcher::Instance()
           .Call<std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
                            std::shared_ptr<Tensor>>>(
-              {device, "LayerNormBackward"}, input, weight, bias, mean, rstd,
-              grad_output);
+              {device,
+               strided ? "LayerNormStridedBackward" : "LayerNormBackward"},
+              input, weight, bias, mean, rstd, grad_output);
   return {grad_input, grad_weight, grad_bias};
 }
 }  // namespace infini_train::autograd

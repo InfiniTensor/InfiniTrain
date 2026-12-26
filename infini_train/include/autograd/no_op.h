@@ -17,8 +17,11 @@ class NoOp : public Function {
  public:
   static constexpr char kType[] = "NoOpFunction";
 
-  explicit NoOp(const std::vector<int64_t> &output_dims)
-      : Function(kType), output_dims_(output_dims) {}
+  enum class Mode { kView, kReshape, kContiguous };
+
+  explicit NoOp(const std::vector<int64_t> &output_dims,
+                Mode mode = Mode::kView)
+      : Function(kType), output_dims_(output_dims), mode_(mode) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
@@ -31,6 +34,7 @@ class NoOp : public Function {
  private:
   const std::vector<int64_t> output_dims_;
   std::vector<int64_t> input_dims_;
+  const Mode mode_;
 };
 
 }  // namespace infini_train::autograd

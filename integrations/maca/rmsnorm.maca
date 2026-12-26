@@ -1,0 +1,259 @@
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+
+#include <cub/block/block_reduce.cuh>
+
+#include "infini_train/include/core/runtime/device_guard.h"
+#include "infini_train/include/device.h"
+#include "infini_train/include/dispatcher.h"
+
+#include "common/common_maca.h"
+#include "common/cub_compat.cuh"
+#include "common/kernel_helper.cuh"
+#include "runtime/maca_runtime_common.h"
+
+namespace infini_train::nn {
+namespace {
+constexpr int kThreads = 256;
+struct Layout {
+  int64_t batch, time, width, bs, ts, fs;
+  __device__ int64_t Offset(int64_t row, int64_t col) const {
+    return row / time * bs + row % time * ts + col * fs;
+  }
+};
+Layout MakeLayout(const int64_t* dims, const int64_t* strides) {
+  return {dims[0], dims[1], dims[2], strides[0], strides[1], strides[2]};
+}
+mcStream_t NormStream(Device device) {
+  return static_cast<core::maca::MacaStream*>(
+             core::GetDeviceGuardImpl(device.type())->GetStream(device))
+      ->maca_stream();
+}
+using Reduce = cub::BlockReduce<float, kThreads>;
+__global__ void RmsForward(Layout m, int64_t ws, float eps, const float* x,
+                           const float* w, float* y, float* mean_eps,
+                           float exponent) {
+  __shared__ Reduce::TempStorage scratch;
+  __shared__ float scale;
+  for (int64_t row = blockIdx.x; row < m.batch * m.time; row += gridDim.x) {
+    float sum = 0;
+    for (int64_t col = threadIdx.x; col < m.width; col += blockDim.x) {
+      float z = x[m.Offset(row, col)];
+      sum += common::maca::Pow(z, exponent);
+    }
+    float total = Reduce(scratch).Reduce(sum, kernels::maca::CubSumOp());
+    if (threadIdx.x == 0) {
+      const float shifted = total / static_cast<float>(m.width) + eps;
+      mean_eps[row] = shifted;
+      scale = rsqrtf(shifted);
+    }
+    __syncthreads();
+    for (int64_t col = threadIdx.x; col < m.width; col += blockDim.x)
+      y[row * m.width + col] =
+          __fmul_rn(x[m.Offset(row, col)], scale) * w[col * ws];
+    __syncthreads();
+  }
+}
+// A single thread per feature leaves too few independent workers for
+// long sequences. Split rows across the block and keep adjacent features
+// together so that contiguous tensors still have coalesced accesses.
+constexpr int kFeatures = 8;
+constexpr int kRowLanes = kThreads / kFeatures;
+
+__device__ float WeightTerm(Layout m, Layout gm, const float* x,
+                            const float* mean_eps, const float* dy, int64_t row,
+                            int64_t col) {
+  const float normalized =
+      __fmul_rn(x[m.Offset(row, col)], rsqrtf(mean_eps[row]));
+  return __fmul_rn(normalized, dy[gm.Offset(row, col)]);
+}
+
+__device__ void ReduceWeights(Layout m, Layout gm, const float* x,
+                              const float* mean_eps, const float* dy,
+                              int64_t first, float* dw) {
+  __shared__ double sums[kThreads], magnitudes[kThreads];
+  __shared__ float minimum[kThreads];
+  const int t = threadIdx.x;
+  const int64_t col = first + t % kFeatures;
+  const int64_t rows = m.batch * m.time;
+  double sum = 0., norm = 0.;
+  float least = INFINITY;
+  if (col < m.width) {
+    for (int64_t r = t / kFeatures; r < rows; r += kRowLanes) {
+      const float value = WeightTerm(m, gm, x, mean_eps, dy, r, col);
+      sum += value;
+      norm += fabsf(value);
+      if (value != 0.f) least = fminf(least, fabsf(value));
+    }
+  }
+  sums[t] = sum;
+  magnitudes[t] = norm;
+  minimum[t] = least;
+#pragma unroll
+  for (int stride = kThreads / 2; stride >= kFeatures; stride /= 2) {
+    __syncthreads();
+    if (t < stride) {
+      sums[t] += sums[t + stride];
+      magnitudes[t] += magnitudes[t + stride];
+      minimum[t] = fminf(minimum[t], minimum[t + stride]);
+    }
+  }
+  // A column straddling a rounding boundary needs the serial order.
+  // Fetch its products cooperatively, then sum the staged rows in order.
+  // The decision is block-wide so tails take every barrier as well.
+  __shared__ bool replay[kFeatures];
+  double total = 0.;
+  bool uncertain = false;
+  if (t < kFeatures) {
+    if (col < m.width) {
+      total = sums[t];
+      // This bound covers the roundoff of both orders. A nonzero FP32
+      // term is a multiple of a power of two >= min(abs(x)) * 2^-24.
+      // If the absolute sum is < 2^28 such minima, every FP64 sum is exact.
+      const double error = magnitudes[t] * (rows * 0x1p-50);
+      const bool exact = magnitudes[t] <= double(minimum[t]) * 0x1p28;
+      uncertain =
+          !isfinite(total) || (!exact && static_cast<float>(total - error) !=
+                                             static_cast<float>(total + error));
+    }
+    replay[t] = uncertain;
+  }
+  if (__syncthreads_or(uncertain)) {
+    constexpr int kChunk = 4 * kRowLanes;
+    __shared__ float terms[kChunk][kFeatures];
+    const int feature = t % kFeatures;
+    if (uncertain) total = 0.;
+    for (int64_t start = 0; start < rows; start += kChunk) {
+      if (replay[feature]) {
+#pragma unroll
+        for (int r = t / kFeatures; r < kChunk; r += kRowLanes) {
+          if (start + r < rows)
+            terms[r][feature] =
+                WeightTerm(m, gm, x, mean_eps, dy, start + r, col);
+        }
+      }
+      __syncthreads();
+      if (uncertain) {
+        for (int r = 0; r < kChunk && start + r < rows; ++r)
+          total += terms[r][feature];
+      }
+      __syncthreads();
+    }
+  }
+  if (t < kFeatures && col < m.width) dw[col] = static_cast<float>(total);
+}
+
+// Rare rows can overflow a partial sum or cancel to less than one FP32
+// rounding unit of a single product. Revisit only those rows, in input order.
+__device__ __noinline__ double RecoverRowProduct(Layout m, Layout gm,
+                                                 int64_t row, int64_t ws,
+                                                 const float* x, const float* w,
+                                                 const float* dy) {
+  double sum = 0., residual = 0.;
+  for (int64_t col = 0; col < m.width; ++col) {
+    const double term = static_cast<double>(dy[gm.Offset(row, col)]) *
+                        w[col * ws] * x[m.Offset(row, col)];
+    const double next = sum + term;
+    if (isfinite(next)) {
+      residual +=
+          fabs(sum) >= fabs(term) ? (sum - next) + term : (term - next) + sum;
+    }
+    sum = next;
+  }
+  return sum + residual;
+}
+
+// Each row owns its input gradient. Each weight element has a separate
+// reduction owner, so neither half needs atomics or an intermediate tensor.
+__global__ void RmsBackward(Layout m, Layout gm, int64_t ws, const float* x,
+                            const float* w, const float* mean_eps,
+                            const float* dy, float* dx, float* dw,
+                            float* dscale) {
+  __shared__ Reduce::TempStorage scratch;
+  __shared__ float row_sum;
+  __shared__ double correction;
+  const int64_t rows = m.batch * m.time;
+  const int64_t row_tasks = dx ? rows : 0;
+  const int64_t tasks =
+      row_tasks + (dw ? (m.width + kFeatures - 1) / kFeatures : 0);
+  for (int64_t task = blockIdx.x; task < tasks; task += gridDim.x) {
+    if (task < row_tasks) {
+      const auto row = task;
+      const float shifted = mean_eps[row];
+      const float scale = rsqrtf(shifted);
+      // Match the FP32 products and reduction tree of MulBroadcastGradient.
+      float sum = 0.f, peak = 0.f;
+      for (int64_t col = threadIdx.x; col < m.width; col += blockDim.x) {
+        const float u = __fmul_rn(dy[gm.Offset(row, col)], w[col * ws]);
+        const float term = __fmul_rn(u, x[m.Offset(row, col)]);
+        sum += term;
+        peak = fmaxf(peak, fabsf(term));
+      }
+      const float reduced = Reduce(scratch).Sum(sum);
+      if (!threadIdx.x) row_sum = reduced;
+      __syncthreads();
+      const bool recover =
+          __syncthreads_or(!isfinite(row_sum) ||
+                           (peak > 0.f && fabsf(row_sum) <= peak * 0x1p-23f));
+      if (threadIdx.x == 0) {
+        const double total =
+            recover ? RecoverRowProduct(m, gm, row, ws, x, w, dy) : row_sum;
+        // d(x / rms) has a direct term and a rank-one correction.
+        // Cancel 2 and -1/2 before rounding. Keep the coefficient wide
+        // until the multiplication by each element of x.
+        correction =
+            -(total * static_cast<double>(scale)) /
+            (static_cast<double>(shifted) * static_cast<double>(m.width));
+      }
+      __syncthreads();
+      for (int64_t col = threadIdx.x; col < m.width; col += blockDim.x) {
+        const float g = dy[gm.Offset(row, col)];
+        const float weight = w[col * ws];
+        const float u = __fmul_rn(g, weight);
+        const float z = x[m.Offset(row, col)];
+        dx[row * m.width + col] =
+            isfinite(u)
+                ? __fmul_rn(u, scale)
+                : static_cast<float>(static_cast<double>(g) * weight * scale);
+        dscale[row * m.width + col] = static_cast<float>(correction * z);
+      }
+    } else {
+      ReduceWeights(m, gm, x, mean_eps, dy, (task - row_tasks) * kFeatures, dw);
+    }
+    __syncthreads();
+  }
+}
+void RMSNormViewForward(Device device, const int64_t* dims, const int64_t* xs,
+                        int64_t ws, float eps, const void* x, const void* w,
+                        void* y, void* mean_eps) {
+  auto m = MakeLayout(dims, xs);
+  auto grid = static_cast<int>(std::min<int64_t>(m.batch * m.time, 65535));
+  RmsForward<<<grid, kThreads, 0, NormStream(device)>>>(
+      m, ws, eps, static_cast<const float*>(x), static_cast<const float*>(w),
+      static_cast<float*>(y), static_cast<float*>(mean_eps), 2.f);
+  MACA_CHECK(mcGetLastError());
+}
+void RMSNormViewSplitBackward(Device device, const int64_t* dims,
+                              const int64_t* xs, const int64_t* gs, int64_t ws,
+                              const void* x, const void* w,
+                              const void* mean_eps, const void* dy, void* dx,
+                              void* dw, void* dscale) {
+  auto m = MakeLayout(dims, xs);
+  const auto tasks = (dx ? m.batch * m.time : 0) +
+                     (dw ? (m.width + kFeatures - 1) / kFeatures : 0);
+  if (!tasks) return;
+  const auto grid = static_cast<int>(std::min<int64_t>(tasks, 65535));
+  RmsBackward<<<grid, kThreads, 0, NormStream(device)>>>(
+      m, MakeLayout(dims, gs), ws, static_cast<const float*>(x),
+      static_cast<const float*>(w), static_cast<const float*>(mean_eps),
+      static_cast<const float*>(dy), static_cast<float*>(dx),
+      static_cast<float*>(dw), static_cast<float*>(dscale));
+  MACA_CHECK(mcGetLastError());
+}
+}  // namespace
+REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, RMSNormViewForward,
+                RMSNormViewForward)
+REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, RMSNormViewSplitBackward,
+                RMSNormViewSplitBackward)
+}  // namespace infini_train::nn

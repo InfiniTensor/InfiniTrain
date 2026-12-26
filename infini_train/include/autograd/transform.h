@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <utility>
 #include <vector>
 
 #include "infini_train/include/autograd/function.h"
@@ -11,6 +12,26 @@ class Tensor;
 }
 
 namespace infini_train::autograd {
+bool CanExpandTo(const std::vector<int64_t> &shape,
+                 const std::vector<int64_t> &target);
+
+// Adjoint of expanding an operand, including leading axes and empty views.
+std::shared_ptr<Tensor> SumToShape(std::shared_ptr<Tensor> gradient,
+                                   const std::vector<int64_t> &shape);
+
+class Expand : public Function {
+ public:
+  explicit Expand(std::vector<int64_t> sizes)
+      : Function("ExpandFunction"), sizes_(std::move(sizes)) {}
+  std::vector<std::shared_ptr<Tensor>> Forward(
+      const std::vector<std::shared_ptr<Tensor>> &inputs) override;
+  std::vector<std::shared_ptr<Tensor>> Backward(
+      const std::vector<std::shared_ptr<Tensor>> &grads) override;
+
+ private:
+  std::vector<int64_t> sizes_, original_;
+};
+
 class Tril : public Function {
  public:
   static constexpr char kType[] = "TrilFunction";
@@ -167,6 +188,7 @@ class Slice : public Function {
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
  private:
+  std::vector<int64_t> input_dims_;
   const std::vector<int64_t> starts_;
   const std::vector<int64_t> ends_;
   const std::vector<int64_t> steps_;

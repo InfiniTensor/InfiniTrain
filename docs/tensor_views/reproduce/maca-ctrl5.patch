@@ -1,0 +1,459 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 88911e84a64150abb72d6100b493582b498948a2..448432e629debbde3ff03590274d3bae29bc2dc8 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -300,3 +300,16 @@ target_include_directories(test_dtype_dispatch_compile_fail PRIVATE
+ )
+
+ link_infini_train_exe(test_dtype_dispatch_compile_fail)
++
++# Diagnostic control only. Enable reproducible gradients of FP32
++# broadcasts and dense embedding updates, without View/Stride dispatch.
++function(infini_train_attach_reduction_control)
++  if(TARGET infini_train_backend_maca)
++    set(source "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/integrations/maca/bias.maca"
++               "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/integrations/maca/embedding.maca")
++    target_sources(infini_train_backend_maca PRIVATE ${source})
++    set_source_files_properties(${source} TARGET_DIRECTORY infini_train_backend_maca
++      PROPERTIES LANGUAGE CXX COMPILE_OPTIONS "-x;maca")
++  endif()
++endfunction()
++cmake_language(DEFER DIRECTORY "${CMAKE_SOURCE_DIR}" CALL infini_train_attach_reduction_control)
+diff --git a/infini_train/src/autograd/elementwise.cc b/infini_train/src/autograd/elementwise.cc
+index 018687e5f1685d0fd176de78781e019e3c2ef0a1..aec7d7a4368f3c009b938e77fde955ab1fe9a012 100644
+--- a/infini_train/src/autograd/elementwise.cc
++++ b/infini_train/src/autograd/elementwise.cc
+@@ -1,5 +1,6 @@
+ #include "infini_train/include/autograd/elementwise.h"
+
++#include <algorithm>
+ #include <ostream>
+ #include <utility>
+
+@@ -493,10 +494,20 @@ std::vector<std::shared_ptr<Tensor>> Add::Backward(
+   const auto &grad_output = grad_outputs[0];
+
+   auto device = grad_output->GetDevice().type();
++  // A dense trailing operand is reused for each leading index. This also
++  // covers matrices, whereas a vector bias is only one special case.
++  const bool ordered_add =
++      !b_dims_.empty() && b_dims_.size() < a_dims_.size() &&
++      std::equal(b_dims_.rbegin(), b_dims_.rend(), a_dims_.rbegin()) &&
++      a_dims_ == grad_output->Dims() &&
++      grad_output->Dtype() == DataType::kFLOAT32 &&
++      grad_output->IsContiguous() && grad_output->NumElements() != 0 &&
++      Dispatcher::Instance().HasKernel({device, "OrderedAddBackward"});
+   auto [grad_a, grad_b] =
+       Dispatcher::Instance()
+           .Call<std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>>(
+-              {device, "AddBackward"}, grad_output, a_dims_, b_dims_);
++              {device, ordered_add ? "OrderedAddBackward" : "AddBackward"},
++              grad_output, a_dims_, b_dims_);
+   return {grad_a, grad_b};
+ }
+
+@@ -583,7 +594,11 @@ std::vector<std::shared_ptr<Tensor>> Mul::Backward(
+   auto [grad_a, grad_b] =
+       Dispatcher::Instance()
+           .Call<std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>>(
+-              {device, "MulBackward"}, grad_output, a, b);
++              {device,
++               Dispatcher::Instance().HasKernel({device, "OrderedMulBackward"})
++                   ? "OrderedMulBackward"
++                   : "MulBackward"},
++              grad_output, a, b);
+   return {grad_a, grad_b};
+ }
+
+diff --git a/infini_train/src/autograd/sparse.cc b/infini_train/src/autograd/sparse.cc
+index da9f314fdbe6953afefbaa662e97e39139c77761..b657a394ab9343c2905e75bd774c422dbb69d95f 100644
+--- a/infini_train/src/autograd/sparse.cc
++++ b/infini_train/src/autograd/sparse.cc
+@@ -35,6 +35,12 @@ std::vector<std::shared_ptr<Tensor>> Embedding::Backward(
+   const auto &grad_output = grad_outputs[0];
+
+   auto device = input->GetDevice().type();
++  // This diagnostic keeps the dense representation of the original kernel.
++  if (Dispatcher::Instance().HasKernel({device, "OrderedEmbeddingBackward"})) {
++    auto dw = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
++        {device, "OrderedEmbeddingBackward"}, input, weight_dims_, grad_output);
++    return {nullptr, dw};
++  }
+   auto grad_weight = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+       {device, "EmbeddingBackward"}, input, weight_dims_, grad_output);
+   return {nullptr, grad_weight};
+diff --git a/integrations/maca/bias.maca b/integrations/maca/bias.maca
+new file mode 100644
+index 0000000000000000000000000000000000000000..5c85fadfe7b4ce90bdd5e7e6a1f82f9ba0c81524
+--- /dev/null
++++ b/integrations/maca/bias.maca
+@@ -0,0 +1,234 @@
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++#include <functional>
++#include <memory>
++#include <numeric>
++#include <type_traits>
++#include <utility>
++#include <vector>
++
++#include <cub/block/block_reduce.cuh>
++
++#include "infini_train/include/core/runtime/device_guard.h"
++#include "infini_train/include/dispatcher.h"
++#include "infini_train/include/tensor.h"
++
++#include "common/common_maca.h"
++#include "runtime/maca_runtime_common.h"
++
++namespace infini_train::kernels::ordered {
++namespace {
++// Recover finite residuals lost to cancellation or FP32 overflow.
++__device__ __noinline__ float CompensatedBias(const float *dy, size_t rows,
++                                              size_t cols, size_t col) {
++  double sum = 0.0, correction = 0.0;
++  for (size_t row = 0; row < rows; ++row) {
++    const double x = dy[row * cols + col];
++    const double next = sum + x;
++    if (isfinite(next)) {
++      correction += fabs(sum) >= fabs(x) ? (sum - next) + x : (x - next) + sum;
++    }
++    sum = next;
++  }
++  return static_cast<float>(sum + correction);
++}
++
++template <bool VectorBias>
++__global__ void SumAddColumns(const float *dy, float *da, float *db,
++                              size_t rows, size_t columns) {
++  for (size_t col = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
++       col < columns; col += size_t(blockDim.x) * gridDim.x) {
++    float sum = 0.0f;
++    if constexpr (!VectorBias) {
++      for (size_t r = 0; r < rows; ++r) {
++        const size_t i = r * columns + col;
++        const float g = dy[i];
++        da[i] = g;
++        sum += g;
++      }
++    } else {
++      // Independent dense control. Sum each short vector bias in source
++      // order with an FP64 residual, without a parallel tree or atomics.
++      for (size_t r = 0; r < rows; ++r) {
++        const size_t i = r * columns + col;
++        da[i] = dy[i];
++      }
++      sum = CompensatedBias(dy, rows, columns, col);
++    }
++    db[col] = sum;
++  }
++}
++
++// Use disjoint column tiles with a fixed reduction tree for long rows.
++// Eight adjacent floats fill one 32-byte sector. All lanes, including the
++// tail of the last tile, participate in the barriers.
++constexpr int kTileCols = 8;
++constexpr int kRowWorkers = 32;
++template <bool VectorBias>
++__global__ void SumAddColumnsTiled(const float *dy, float *dx, float *db,
++                                   size_t rows, size_t cols) {
++  // Retain the ordinary AddBackward reduction order and precision. A long
++  // vector bias uses a wider tree and a bound for the cancellation check.
++  using Acc = std::conditional_t<VectorBias, double, float>;
++  __shared__ Acc partial[kRowWorkers][kTileCols];
++  __shared__ double magnitude[kRowWorkers][kTileCols];
++  const int x = threadIdx.x;
++  const int y = threadIdx.y;
++  for (size_t tile = blockIdx.x * size_t(kTileCols); tile < cols;
++       tile += gridDim.x * size_t(kTileCols)) {
++    const size_t col = tile + x;
++    Acc sum = 0;
++    double l1 = 0;
++    if (col < cols) {
++      for (size_t row = y; row < rows; row += kRowWorkers) {
++        const size_t i = row * cols + col;
++        const float g = dy[i];
++        dx[i] = g;
++        sum += g;
++        if constexpr (VectorBias) l1 += fabsf(g);
++      }
++    }
++    partial[y][x] = sum;
++    if constexpr (VectorBias) magnitude[y][x] = l1;
++#pragma unroll
++    for (int step = kRowWorkers / 2; step; step /= 2) {
++      __syncthreads();
++      if (y < step) {
++        partial[y][x] += partial[y + step][x];
++        if constexpr (VectorBias) magnitude[y][x] += magnitude[y + step][x];
++      }
++    }
++    if (!y && col < cols) {
++      auto total = partial[0][x];
++      if constexpr (VectorBias) {
++        const double norm = magnitude[0][x];
++        if (norm > 0.0 && fabs(total) <= norm * (rows * 0x1p-53)) {
++          total = CompensatedBias(dy, rows, cols, col);
++        }
++      }
++      db[col] = static_cast<float>(total);
++    }
++    __syncthreads();
++  }
++}
++
++using Ptr = std::shared_ptr<Tensor>;
++using Shape = std::vector<int64_t>;
++template <bool VectorBias>
++std::pair<Ptr, Ptr> ReduceAdd(const Ptr &dy, const Shape &lhs,
++                              const Shape &bias) {
++  const auto device = dy->GetDevice();
++  const size_t columns = std::accumulate(bias.begin(), bias.end(), size_t{1},
++                                         std::multiplies<size_t>());
++  const auto count = dy->NumElements();
++  auto dx = std::make_shared<Tensor>(lhs, DataType::kFLOAT32, device);
++  auto db = std::make_shared<Tensor>(bias, DataType::kFLOAT32, device);
++  auto stream = dynamic_cast<core::maca::MacaStream *>(
++                    core::GetDeviceGuardImpl(device.type())->GetStream(device))
++                    ->maca_stream();
++  const auto blocks = std::min<size_t>((columns + 255) / 256, 65535);
++  const size_t rows = count / columns;
++  const auto *src = static_cast<const float *>(dy->DataPtr());
++  auto *left = static_cast<float *>(dx->DataPtr());
++  auto *right = static_cast<float *>(db->DataPtr());
++  if (rows > kTileCols * kRowWorkers) {
++    const size_t tiles =
++        std::min<size_t>((columns + kTileCols - 1) / kTileCols, 65535);
++    SumAddColumnsTiled<VectorBias>
++        <<<tiles, dim3(kTileCols, kRowWorkers), 0, stream>>>(src, left, right,
++                                                             rows, columns);
++  } else {
++    SumAddColumns<VectorBias>
++        <<<blocks, 256, 0, stream>>>(src, left, right, rows, columns);
++  }
++  MACA_CHECK(mcGetLastError());
++  return {dx, db};
++}
++
++std::pair<Ptr, Ptr> OrderedAddBackward(const Ptr &dy, const Shape &lhs,
++                                       const Shape &rhs) {
++  return rhs.size() == 1 ? ReduceAdd<true>(dy, lhs, rhs)
++                         : ReduceAdd<false>(dy, lhs, rhs);
++}
++// The RHS is constant along either rows or columns of the flattened LHS.
++// Each block owns one RHS gradient and all LHS elements that feed it.
++template <bool by_row>
++__global__ void MulBroadcastGradient(const float *a, const float *b,
++                                     const float *dy, float *da, float *db,
++                                     size_t groups, size_t length) {
++  using Reduce = cub::BlockReduce<float, 256>;
++  __shared__ typename Reduce::TempStorage scratch;
++  for (size_t group = blockIdx.x; group < groups; group += gridDim.x) {
++    float sum = 0.f;
++    for (size_t j = threadIdx.x; j < length; j += blockDim.x) {
++      const size_t i = by_row ? group * length + j : j * groups + group;
++      da[i] = __fmul_rn(dy[i], b[group]);
++      sum += __fmul_rn(dy[i], a[i]);
++    }
++    const float total = Reduce(scratch).Sum(sum);
++    if (threadIdx.x == 0) {
++      db[group] = total;
++    }
++    __syncthreads();
++  }
++}
++
++std::pair<Ptr, Ptr> OrderedMulBackward(
++    const std::shared_ptr<Tensor> &grad_output,
++    const std::shared_ptr<Tensor> &a, const std::shared_ptr<Tensor> &b) {
++  const auto &shape = a->Dims();
++  const auto &rhs = b->Dims();
++  if (a->Dtype() == DataType::kFLOAT32 && b->Dtype() == DataType::kFLOAT32 &&
++      grad_output->Dtype() == DataType::kFLOAT32 &&
++      shape == grad_output->Dims() && rhs.size() <= shape.size() &&
++      a->IsContiguous() && b->IsContiguous() && grad_output->IsContiguous() &&
++      b->NumElements() && a->NumElements() > b->NumElements()) {
++    auto first =
++        std::find_if(rhs.begin(), rhs.end(), [](int64_t n) { return n != 1; });
++    const bool columns =
++        std::equal(first, rhs.end(), shape.end() - (rhs.end() - first));
++    auto end = std::find_if(rhs.rbegin(), rhs.rend(), [](int64_t n) {
++                 return n != 1;
++               }).base();
++    const auto aligned = shape.end() - rhs.size();
++    const bool rows =
++        std::all_of(shape.begin(), aligned, [](int64_t n) { return n == 1; }) &&
++        std::equal(rhs.begin(), end, aligned);
++    if (columns || rows) {
++      const auto device = a->GetDevice();
++      auto da = std::make_shared<Tensor>(shape, DataType::kFLOAT32, device);
++      auto db = std::make_shared<Tensor>(rhs, DataType::kFLOAT32, device);
++      auto stream =
++          static_cast<core::maca::MacaStream *>(
++              core::GetDeviceGuardImpl(device.type())->GetStream(device))
++              ->maca_stream();
++      const size_t groups = b->NumElements(),
++                   length = a->NumElements() / groups;
++      auto x = static_cast<const float *>(a->DataPtr()),
++           y = static_cast<const float *>(b->DataPtr());
++      auto grad = static_cast<const float *>(grad_output->DataPtr());
++      auto left = static_cast<float *>(da->DataPtr()),
++           right = static_cast<float *>(db->DataPtr());
++      const auto blocks = std::min<size_t>(groups, 65535);
++      if (columns) {
++        MulBroadcastGradient<false><<<blocks, 256, 0, stream>>>(
++            x, y, grad, left, right, groups, length);
++      } else {
++        MulBroadcastGradient<true><<<blocks, 256, 0, stream>>>(
++            x, y, grad, left, right, groups, length);
++      }
++      MACA_CHECK(mcGetLastError());
++      return {da, db};
++    }
++  }
++  return Dispatcher::Instance()
++      .GetKernel({grad_output->GetDevice().type(), "MulBackward"})
++      .Call<std::pair<Ptr, Ptr>>(grad_output, a, b);
++}
++REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, OrderedAddBackward,
++                OrderedAddBackward)
++REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, OrderedMulBackward,
++                OrderedMulBackward)
++}  // namespace
++}  // namespace infini_train::kernels::ordered
+diff --git a/integrations/maca/embedding.maca b/integrations/maca/embedding.maca
+new file mode 100644
+index 0000000000000000000000000000000000000000..678b8e437b1dca14af4aad459b6741e139b23c96
+--- /dev/null
++++ b/integrations/maca/embedding.maca
+@@ -0,0 +1,129 @@
++#include <algorithm>
++#include <climits>
++#include <cstddef>
++#include <cstdint>
++#include <memory>
++#include <vector>
++
++#include <cub/device/device_radix_sort.cuh>
++
++#include "infini_train/include/core/runtime/device_guard.h"
++#include "infini_train/include/dispatcher.h"
++#include "infini_train/include/tensor.h"
++
++#include "common/common_maca.h"
++#include "common/kernel_helper.cuh"
++#include "runtime/maca_dispatch.h"
++#include "runtime/maca_runtime_common.h"
++
++namespace infini_train::kernels::ordered {
++// One block owns each sorted run. Stable sorting preserves the input order of
++// repeated tokens, so the accumulation order is independent of CTA scheduling.
++__global__ void TokenOrdinals(int *positions, int count) {
++  for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
++       i += int64_t(gridDim.x) * blockDim.x) {
++    positions[i] = static_cast<int>(i);
++  }
++}
++template <typename T>
++__global__ void SumTokenRows(const int64_t *keys, const int *positions,
++                             const T *dy, T *dw, int count, size_t width,
++                             int64_t vocab) {
++  for (int64_t begin = blockIdx.x; begin < count; begin += gridDim.x) {
++    const int64_t id = keys[begin];
++    if (id < 0 || id >= vocab || (begin && keys[begin - 1] == id)) {
++      continue;
++    }
++    int64_t end = begin + 1;
++    while (end < count && keys[end] == id) {
++      ++end;
++    }
++    for (size_t j = threadIdx.x; j < width; j += blockDim.x) {
++      float sum = 0.f;
++      for (int64_t i = begin; i < end; ++i) {
++        sum += common::maca::Cast<float>(dy[size_t(positions[i]) * width + j]);
++      }
++      dw[size_t(id) * width + j] = common::maca::Cast<T>(sum);
++    }
++  }
++}
++template <typename T = float>
++void StableEmbeddingGradient(const Tensor &ids, const Tensor &dy, Tensor &dw,
++                             int count, size_t width, int64_t vocab,
++                             mcStream_t stream) {
++  const auto device = ids.GetDevice();
++  Tensor keys({count}, DataType::kINT64, device);
++  Tensor in({count}, DataType::kINT32, device),
++      sorted({count}, DataType::kINT32, device);
++  const auto *src = static_cast<const int64_t *>(ids.DataPtr());
++  auto *dst = static_cast<int64_t *>(keys.DataPtr());
++  auto *pos = static_cast<int *>(in.DataPtr());
++  auto *order = static_cast<int *>(sorted.DataPtr());
++  TokenOrdinals<<<std::min<int64_t>((int64_t(count) + 255) / 256, 65535), 256,
++                  0, stream>>>(pos, count);
++  size_t bytes = 0;
++  MACA_CHECK(cub::DeviceRadixSort::SortPairs(nullptr, bytes, src, dst, pos,
++                                             order, count, 0, 64, stream));
++  Tensor scratch({static_cast<int64_t>(std::max<size_t>(1, bytes))},
++                 DataType::kUINT8, device);
++  MACA_CHECK(cub::DeviceRadixSort::SortPairs(scratch.DataPtr(), bytes, src, dst,
++                                             pos, order, count, 0, 64, stream));
++  SumTokenRows<T><<<std::min(count, 65535), 256, 0, stream>>>(
++      dst, order, static_cast<const T *>(dy.DataPtr()),
++      static_cast<T *>(dw.DataPtr()), count, width, vocab);
++  MACA_CHECK(mcGetLastError());
++}
++
++std::shared_ptr<Tensor> OrderedEmbeddingBackward(
++    std::shared_ptr<Tensor> input, std::vector<int64_t> weight_dims,
++    std::shared_ptr<Tensor> grad_output) {
++  CHECK(input->Dtype() == DataType::kINT64);
++  CHECK_EQ(weight_dims.size(), 2);
++  auto device = input->GetDevice();
++  CHECK(device == grad_output->GetDevice());
++  const auto &maca_stream =
++      dynamic_cast<infini_train::core::maca::MacaStream *>(
++          infini_train::core::GetDeviceGuardImpl(device.type())
++              ->GetStream(device))
++          ->maca_stream();
++
++  const int64_t vocab_size = weight_dims[0];
++  const size_t embedding_dim = static_cast<size_t>(weight_dims[1]);
++  CHECK_EQ(input->Dims().size() + 1, grad_output->Dims().size());
++  for (int idx = 0; idx < input->Dims().size(); ++idx) {
++    CHECK_EQ(input->Dims()[idx], grad_output->Dims()[idx]);
++  }
++  CHECK_EQ(*grad_output->Dims().rbegin(), embedding_dim);
++
++  auto dtype = grad_output->Dtype();
++  const auto count = input->NumElements();
++  if (!count || !embedding_dim || !vocab_size) {
++    auto empty = std::make_shared<Tensor>(weight_dims, dtype, device);
++    if (empty->NumElements()) empty->Fill(0);
++    return empty;
++  }
++  if (count > INT_MAX ||
++      (dtype != DataType::kFLOAT32 && dtype != DataType::kBFLOAT16)) {
++    return Dispatcher::Instance()
++        .GetKernel({device.type(), "EmbeddingBackward"})
++        .Call<std::shared_ptr<Tensor>>(input, weight_dims, grad_output);
++  }
++  auto grad_weight =
++      std::make_shared<Tensor>(weight_dims, dtype, grad_output->GetDevice());
++  const size_t num_tokens = input->NumElements();
++  grad_weight->Fill(0);
++  if (dtype == DataType::kBFLOAT16) {
++    StableEmbeddingGradient<__maca_bfloat16>(
++        *input, *grad_output, *grad_weight, static_cast<int>(num_tokens),
++        embedding_dim, vocab_size, maca_stream);
++  } else {
++    StableEmbeddingGradient(*input, *grad_output, *grad_weight,
++                            static_cast<int>(num_tokens), embedding_dim,
++                            vocab_size, maca_stream);
++  }
++  return grad_weight;
++}
++
++REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, OrderedEmbeddingBackward,
++                OrderedEmbeddingBackward)
++}  // namespace infini_train::kernels::ordered

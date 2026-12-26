@@ -691,7 +691,9 @@ void Train(const nn::parallel::Rank &rank) {
         auto logits = (*model)({x, y})[0];
         LOG(INFO) << "Rank " << rank.GlobalRank()
                   << ": finish model forward, start loss forward";
-        auto loss = (*loss_fn)({logits, y})[0];
+        // Transfer the last local logits reference to the loss; autograd
+        // retains any tensor that its backward calculation still needs.
+        auto loss = (*loss_fn)({std::move(logits), y})[0];
         // FIXME(jym): verify gradient accumulation precision
         loss = loss / grad_accum_steps;
 

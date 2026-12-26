@@ -1,0 +1,7 @@
+model,case,window,primary_base,primary_test,primary_reduction_pct,all_layout_base,all_layout_test
+gpt2,1,1-8,204.0,12.0,94.11765,204.0,12.0
+gpt2,1_bfloat16,1-8,204.0,12.0,94.11765,204.0,12.0
+gpt2,2,1-8,204.0,12.0,94.11765,204.0,12.0
+gpt2,2_bfloat16,1-8,204.0,12.0,94.11765,204.0,12.0
+llama3,1,1-8,417.125,32.125,92.29847,513.25,32.25
+llama3,1_bfloat16,1-8,417.125,32.125,92.29847,513.25,32.25

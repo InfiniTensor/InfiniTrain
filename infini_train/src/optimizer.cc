@@ -14,6 +14,7 @@
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
+#include "infini_train/include/tensor_layout.h"
 
 namespace infini_train {
 Optimizer::Optimizer(const std::vector<std::shared_ptr<Tensor>> &params,
@@ -77,6 +78,15 @@ void Optimizer::set_initial_learning_rate(float lr) {
 }
 
 namespace optimizers {
+namespace {
+// Validate the whole step before a kernel changes an earlier parameter,
+// an Adam moment or the step counter.
+void CheckUpdateTargets(const std::vector<std::shared_ptr<Tensor>> &params) {
+  for (const auto &param : params) {
+    if (!param->IsContiguous() && param->grad()) layout::CheckWritable(*param);
+  }
+}
+}  // namespace
 
 SGD::SGD(const std::vector<std::shared_ptr<Tensor>> &params,
          float learning_rate)
@@ -86,6 +96,7 @@ SGD::SGD(const NamedParameterList &named_params, float learning_rate)
     : Optimizer(named_params, learning_rate) {}
 
 void SGD::Step() {
+  CheckUpdateTargets(params_);
   for (auto param : params_) {
     if (!param->grad()) {
       LOG(INFO) << "Skipping param with null grad.";
@@ -146,6 +157,7 @@ Adam::Adam(const NamedParameterList &named_params, float learning_rate,
 }
 
 void Adam::Step() {
+  CheckUpdateTargets(params_);
   ++t_;
 
   for (size_t i = 0; i < params_.size(); ++i) {
@@ -160,6 +172,16 @@ void Adam::Step() {
 
     auto device = param->GetDevice();
     core::DeviceGuard guard(device);
+    auto rows = grad->TryGetIndexedRows();
+    if (rows.first && param->IsContiguous() && m->IsContiguous() &&
+        v->IsContiguous() &&
+        Dispatcher::Instance().HasKernel(
+            {device.type(), "AdamAccumulateIndexedRows"})) {
+      Dispatcher::Instance().Call<void>(
+          {device.type(), "AdamAccumulateIndexedRows"}, rows.first, rows.second,
+          param, m, v, learning_rate_, beta1_, beta2_, eps_, t_);
+      continue;
+    }
     auto kernel =
         Dispatcher::Instance().GetKernel({device.type(), "AdamAccumulateGrad"});
     kernel.Call<void>(grad, param, m, v, learning_rate_, beta1_, beta2_, eps_,

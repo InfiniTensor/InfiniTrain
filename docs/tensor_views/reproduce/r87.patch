@@ -1,0 +1,176 @@
+diff --git a/integrations/maca/broadcast.maca b/integrations/maca/broadcast.maca
+index 90ff703852ee325cc09e697bce7d2a52bdaacf4f..364cb5761443d9f0ba210a4818275a25132d9e59 100644
+--- a/integrations/maca/broadcast.maca
++++ b/integrations/maca/broadcast.maca
+@@ -176,15 +176,6 @@ __device__ __noinline__ float CompensatedBias(const float *dy, size_t rows,
+   return static_cast<float>(sum + correction);
+ }
+
+-// Bound accumulation error against one FP32 spacing, scaled to the result.
+-// For depth*u < 1/2 the usual gamma(depth) is at most 2*depth*u. The
+-// same factor also leaves room for rounding the norm in these short trees.
+-__device__ bool NeedsWideCorrection(double sum, double norm, size_t depth) {
+-  const double scale = fmax(1.0, fabs(sum));
+-  const double roundoff = static_cast<double>(depth) * 0x1p-53;
+-  return roundoff >= 0.25 || 2.0 * roundoff * norm > 0x1p-23 * scale;
+-}
+-
+ template <bool VectorBias>
+ __global__ void SumAddColumns(const float *dy, float *da, float *db,
+                               size_t rows, size_t columns) {
+@@ -199,72 +190,33 @@ __global__ void SumAddColumns(const float *dy, float *da, float *db,
+         sum += g;
+       }
+     } else {
+-      // Keep the three deterministic orders, but reuse a single coalesced
+-      // load for each element. Each thread owns one column.
++      // One thread owns one column. Use three fixed traversals within
++      // consecutive strips so that all lanes still read adjacent columns.
++      // The median rejects an outlying sweep without relying on atomic order.
+       constexpr size_t kStrip = 16;
+       const size_t full = rows - rows % kStrip;
+       float alternate = 0.f, rotated = 0.f;
+-      double energy = 0.0, wide = 0.0;
+-      // Read the next full strip before reducing the current one. Skipping
+-      // the last prefetch keeps tails inside the input allocation.
+-      float next[kStrip];
+-      if (full) {
+-#pragma unroll
+-        for (size_t j = 0; j < kStrip; ++j) next[j] = dy[j * columns + col];
+-      }
+-      for (size_t base = 0; base < full; base += kStrip) {
+-        float strip[kStrip];
+-#pragma unroll
+-        for (size_t j = 0; j < kStrip; ++j) strip[j] = next[j];
+-        if (base + kStrip < full) {
+-#pragma unroll
+-          for (size_t j = 0; j < kStrip; ++j)
+-            next[j] = dy[(base + kStrip + j) * columns + col];
+-        }
+-#pragma unroll
+-        for (size_t j = 0; j < kStrip; ++j)
+-          da[(base + j) * columns + col] = strip[j];
+-#pragma unroll
+-        for (size_t j = 0; j < kStrip; ++j) {
+-          const float g = strip[j];
+-          energy += double(g) * g;
+-          wide += g;
+-          sum = __fadd_rn(sum, g);
+-          alternate =
+-              __fadd_rn(alternate, (base & kStrip) ? strip[kStrip - 1 - j] : g);
+-          rotated = __fadd_rn(rotated, strip[j ^ (kStrip / 2)]);
+-        }
+-      }
+-      // The incomplete final strip has no permuted partner.
+-      for (size_t r = full; r < rows; ++r) {
++      double energy = 0.0;
++      for (size_t r = 0; r < rows; ++r) {
+         const size_t i = r * columns + col;
+         const float g = dy[i];
+         da[i] = g;
+         energy += double(g) * g;
+-        wide += g;
++        const size_t rev = (r < full && (r & kStrip)) ? r ^ (kStrip - 1) : r;
++        const size_t swap = r < full ? r ^ (kStrip / 2) : r;
+         sum = __fadd_rn(sum, g);
+-        alternate = __fadd_rn(alternate, g);
+-        rotated = __fadd_rn(rotated, g);
++        alternate = __fadd_rn(alternate, dy[rev * columns + col]);
++        rotated = __fadd_rn(rotated, dy[swap * columns + col]);
+       }
+       const float low = fminf(sum, alternate), high = fmaxf(sum, alternate);
+       const double spread = double(fmaxf(high, rotated)) - fminf(low, rotated);
+       sum = fmaxf(low, fminf(high, rotated));
+-      // All three orders can lose the same small term. Check the median
+-      // against a wider sum, using Cauchy-Schwarz to bound the 1-norm.
++      // Use a scale-relative guard. Revisit only columns whose three sums
++      // disagree appreciably or cancel to the scale of FP32 rounding.
+       const double scale = 0x1p-24 * sqrt(energy);
+-      if (!isfinite(sum) || !isfinite(wide) || spread > 8 * scale ||
+-          (energy > 0.0 && fabsf(sum) <= rows * scale) ||
+-          fabs(double(sum) - wide) > 0x1p-23 * fmax(1.0, fabs(wide)) ||
+-          NeedsWideCorrection(wide, sqrt(rows * energy), rows)) {
+-        // Reuse the wide result only if both edges of a conservative
+-        // accumulation bound round to the same finite, nonzero float.
+-        constexpr size_t kMaxCheckedRows = 256;
+-        const double error = (8.0 * rows * 0x1p-53) * sqrt(rows * energy);
+-        const float lo = static_cast<float>(wide - error);
+-        const float hi = static_cast<float>(wide + error);
+-        sum = (rows <= kMaxCheckedRows && isfinite(lo) && lo != 0 && lo == hi)
+-                  ? lo
+-                  : CompensatedBias(dy, rows, columns, col);
++      if (!isfinite(sum) || spread > 8 * scale ||
++          (energy > 0.0 && fabsf(sum) <= rows * scale)) {
++        sum = CompensatedBias(dy, rows, columns, col);
+       }
+     }
+     db[col] = sum;
+@@ -314,8 +266,7 @@ __global__ void SumAddColumnsTiled(const float *dy, float *dx, float *db,
+       auto total = partial[0][x];
+       if constexpr (VectorBias) {
+         const double norm = magnitude[0][x];
+-        if ((norm > 0.0 && fabs(total) <= norm * (rows * 0x1p-53)) ||
+-            NeedsWideCorrection(total, norm, rows)) {
++        if (norm > 0.0 && fabs(total) <= norm * (rows * 0x1p-53)) {
+           total = CompensatedBias(dy, rows, cols, col);
+         }
+       }
+@@ -346,11 +297,7 @@ std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> AddBackward(
+             dynamic_cast<core::maca::MacaStream *>(
+                 core::GetDeviceGuardImpl(device.type())->GetStream(device))
+                 ->maca_stream();
+-        // A short dense bias reduces one column per thread. Smaller
+-        // blocks distribute the independent columns over more processors.
+-        constexpr size_t kThreads = VectorBias ? 64 : 256;
+-        const auto blocks =
+-            std::min<size_t>((columns + kThreads - 1) / kThreads, 65535);
++        const auto blocks = std::min<size_t>((columns + 255) / 256, 65535);
+         const size_t rows = grad_output->NumElements() / columns;
+         auto *dy = static_cast<const float *>(grad_output->DataPtr());
+         auto *dx = static_cast<float *>(da->DataPtr());
+@@ -367,7 +314,7 @@ std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> AddBackward(
+                   dy, dx, dbias, rows, columns);
+         } else {
+           SumAddColumns<VectorBias>
+-              <<<blocks, kThreads, 0, stream>>>(dy, dx, dbias, rows, columns);
++              <<<blocks, 256, 0, stream>>>(dy, dx, dbias, rows, columns);
+         }
+         MACA_CHECK(mcGetLastError());
+         return {da, db};
+diff --git a/integrations/maca/test_ordered_gradients.cc b/integrations/maca/test_ordered_gradients.cc
+index 72aab994c44d154fc3450a5ece1eb68b5bae368d..947475e705756031a65006b6bc0e348acc68e713 100644
+--- a/integrations/maca/test_ordered_gradients.cc
++++ b/integrations/maca/test_ordered_gradients.cc
+@@ -381,32 +381,6 @@ TEST_P(OrderedGradientTest, DenseBiasPreservesSmallResiduals) {
+   }
+ }
+
+-TEST_P(OrderedGradientTest, BiasRecoversTermsLostInAllFloatOrders) {
+-  // All FP32 sweeps can agree on a nonzero result after dropping the
+-  // second term. The exact sum still fits in FP32.
+-  const auto device = GetDevice();
+-  constexpr int width = 17;
+-  for (int rows : {4, 15, 16, 17, 31, 32, 65, 255, 256, 257, 513}) {
+-    const Shape shape{1, rows, width}, bias{width};
+-    std::vector<float> dy(rows * width), expected(width);
+-    for (int col = 0; col < width; ++col) {
+-      const float large = std::ldexp(1.f, 18 + col);
+-      const float residual = std::ldexp(large, -25) * (col % 2 ? -1.f : 1.f);
+-      dy[col] = large;
+-      dy[width + col] = residual;
+-      dy[2 * width + col] = -large;
+-      dy[3 * width + col] = std::ldexp(large, -14);
+-      expected[col] = dy[3 * width + col] + residual;
+-    }
+-    auto grad =
+-        std::make_shared<Tensor>(dy.data(), shape, DataType::kFLOAT32, device);
+-    auto [left, right] = Dispatcher::Instance().Call<std::pair<Ptr, Ptr>>(
+-        {device.type(), "AddBiasBackwardWide"}, grad, shape, bias);
+-    test::ExpectTensorFloatEqual(left, dy);
+-    test::ExpectTensorFloatEqual(right, expected);
+-  }
+-}
+-
+ TEST_P(OrderedGradientTest, BiasGradientPropagatesNonFiniteValues) {
+   const auto device = GetDevice();
+   const auto inf = std::numeric_limits<float>::infinity();

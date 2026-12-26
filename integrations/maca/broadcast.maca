@@ -1,0 +1,483 @@
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <numeric>
+#include <tuple>
+#include <type_traits>
+#include <utility>
+#include <vector>
+
+#include <cub/block/block_reduce.cuh>
+
+#include "infini_train/include/core/runtime/device_guard.h"
+#include "infini_train/include/dispatcher.h"
+#include "infini_train/include/tensor.h"
+
+#include "common/common_maca.h"
+#include "common/kernel_helper.cuh"
+#include "runtime/maca_dispatch.h"
+#include "runtime/maca_runtime_common.h"
+
+namespace infini_train::kernels::ordered {
+namespace {
+using namespace infini_train::common::maca;
+constexpr int kMaxBroadcastDims = 8;
+
+// POD metadata for broadcast kernels. Passed by value into __global__ kernels
+// so the data lives in CUDA kernel parameter memory (constant cache) instead of
+// being uploaded via a per-call mcMallocAsync + mcMemcpyAsync into global
+// memory.
+struct BroadcastMeta {
+  int ndim;
+  int64_t a_strides[kMaxBroadcastDims];
+  int64_t b_strides[kMaxBroadcastDims];
+  int64_t out_strides[kMaxBroadcastDims];
+  int64_t a_shape[kMaxBroadcastDims];
+  int64_t b_shape[kMaxBroadcastDims];
+};
+
+// Build a BroadcastMeta on the host from input/output dim vectors. Right-aligns
+// a_dims/b_dims to out_dims's rank (the broadcasting convention) and computes
+// contiguous strides for each.
+inline BroadcastMeta MakeBroadcastMeta(const std::vector<int64_t> &a_dims,
+                                       const std::vector<int64_t> &b_dims,
+                                       const std::vector<int64_t> &out_dims) {
+  BroadcastMeta m{};
+  const int ndim = static_cast<int>(out_dims.size());
+  CHECK_LE(ndim, kMaxBroadcastDims)
+      << "Broadcast ndim exceeds kMaxBroadcastDims (" << kMaxBroadcastDims
+      << ")";
+  m.ndim = ndim;
+
+  std::vector<int64_t> a_shape(ndim, 1), b_shape(ndim, 1);
+  std::copy_backward(a_dims.begin(), a_dims.end(), a_shape.end());
+  std::copy_backward(b_dims.begin(), b_dims.end(), b_shape.end());
+
+  auto a_str = ComputeStrides(a_shape);
+  auto b_str = ComputeStrides(b_shape);
+  auto out_str = ComputeStrides(out_dims);
+
+  for (int i = 0; i < ndim; ++i) {
+    m.a_strides[i] = a_str[i];
+    m.b_strides[i] = b_str[i];
+    m.out_strides[i] = out_str[i];
+    m.a_shape[i] = a_shape[i];
+    m.b_shape[i] = b_shape[i];
+  }
+  return m;
+}
+template <typename T, typename FuncA, typename FuncB>
+__global__ void OrderedBroadcastBackward(T *da, T *db, FuncA fn_a, FuncB fn_b,
+                                         BroadcastMeta meta, size_t groups,
+                                         size_t length, const T *dy, const T *a,
+                                         const T *b) {
+  using Reduce = cub::BlockReduce<float, 256>;
+  __shared__ typename Reduce::TempStorage storage;
+  for (size_t group = blockIdx.x; group < groups; group += gridDim.x) {
+    size_t base = 0;
+    for (int axis = 0; axis < meta.ndim; ++axis) {
+      if (meta.b_shape[axis] != 1) {
+        base += group / meta.b_strides[axis] % meta.b_shape[axis] *
+                meta.out_strides[axis];
+      }
+    }
+    const T right = b ? b[group] : T(0);
+    float sum = 0.0f;
+    for (size_t j = threadIdx.x; j < length; j += blockDim.x) {
+      size_t index = base;
+      size_t row = j;
+      for (int axis = meta.ndim - 1; axis >= 0; --axis) {
+        if (meta.b_shape[axis] == 1 && meta.a_shape[axis] != 1) {
+          index += row % meta.a_shape[axis] * meta.out_strides[axis];
+          row /= meta.a_shape[axis];
+        }
+      }
+      const T left = a ? a[index] : T(0);
+      da[index] = Mul<T>(dy[index], fn_a(left, right));
+      // Preserve the original product dtype; round the sum only at its final
+      // store.
+      sum += Cast<float>(Mul<T>(dy[index], fn_b(left, right)));
+    }
+    const float total = Reduce(storage).Sum(sum);
+    if (threadIdx.x == 0) {
+      db[group] = Cast<T>(total);
+    }
+    __syncthreads();
+  }
+}
+using Ptr = std::shared_ptr<Tensor>;
+using Shape = std::vector<int64_t>;
+using Gradients = std::pair<Ptr, Ptr>;
+
+// Handle a broadcast of the right operand only. The original provider owns
+// other shapes, type promotion and pointwise fast paths.
+template <typename FuncA, typename FuncB>
+Gradients BinaryBackward(const char *op, const Ptr &dy, const Ptr &a,
+                         const Ptr &b, const Shape &lhs, const Shape &rhs,
+                         FuncA left, FuncB right) {
+  const auto device = dy->GetDevice();
+  const auto dtype = dy->Dtype();
+  auto fallback = [&]() {
+    const auto &kernel =
+        Dispatcher::Instance().GetDefaultKernel({device.type(), op});
+    return a ? kernel.Call<Gradients>(dy, a, b)
+             : kernel.Call<Gradients>(dy, lhs, rhs);
+  };
+  if (lhs != dy->Dims() || rhs.size() > lhs.size() ||
+      lhs.size() > kMaxBroadcastDims || !dy->IsContiguous() ||
+      !dy->NumElements() ||
+      (dtype != DataType::kFLOAT32 && dtype != DataType::kBFLOAT16) ||
+      (a && (!a->IsContiguous() || !b->IsContiguous() || a->Dtype() != dtype ||
+             b->Dtype() != dtype)))
+    return fallback();
+  size_t groups = 1;
+  for (size_t i = 0; i < rhs.size(); ++i) {
+    if (rhs[i] != 1 && rhs[i] != lhs[lhs.size() - rhs.size() + i])
+      return fallback();
+    groups *= rhs[i];
+  }
+  if (groups == dy->NumElements()) return fallback();
+  auto stream = static_cast<core::maca::MacaStream *>(
+                    core::GetDeviceGuardImpl(device.type())->GetStream(device))
+                    ->maca_stream();
+  auto da = std::make_shared<Tensor>(lhs, dtype, device);
+  auto db = std::make_shared<Tensor>(rhs, dtype, device);
+  const auto meta = MakeBroadcastMeta(lhs, rhs, lhs);
+  auto launch = [&]<class T>() {
+    OrderedBroadcastBackward<<<std::min<size_t>(groups, 65535), 256, 0,
+                               stream>>>(
+        static_cast<T *>(da->DataPtr()), static_cast<T *>(db->DataPtr()), left,
+        right, meta, groups, dy->NumElements() / groups,
+        static_cast<const T *>(dy->DataPtr()),
+        a ? static_cast<const T *>(a->DataPtr()) : nullptr,
+        b ? static_cast<const T *>(b->DataPtr()) : nullptr);
+  };
+  if (dtype == DataType::kFLOAT32)
+    launch.template operator()<float>();
+  else
+    launch.template operator()<__maca_bfloat16>();
+  MACA_CHECK(mcGetLastError());
+  return {da, db};
+}
+// All finite binary32 values are integers in units of 2^-149. A float
+// occupies at most 277 bits in those units. Even 2^64 terms fit in eleven
+// signed base-2^32 limbs. Use the slow path only for ambiguous columns.
+struct ExactColumn {
+  static constexpr int kLimbs = 11;
+  int64_t digit[kLimbs]{};
+
+  __device__ void Normalize() {
+#pragma unroll
+    for (int i = 0; i + 1 < kLimbs; ++i) {
+      digit[i + 1] += digit[i] >> 32;
+      digit[i] &= 0xffffffffLL;
+    }
+  }
+
+  __device__ void AddFinite(uint32_t bits) {
+    const uint32_t exponent = (bits >> 23) & 255;
+    const uint32_t shift = exponent ? exponent - 1 : 0;
+    const uint64_t mantissa = (bits & 0x7fffff) | (exponent ? 0x800000 : 0);
+    const uint64_t value = mantissa << (shift % 32);
+    const int64_t sign = bits >> 31 ? -1 : 1;
+    digit[shift / 32] += sign * static_cast<uint32_t>(value);
+    digit[shift / 32 + 1] += sign * static_cast<int64_t>(value >> 32);
+  }
+
+  __device__ float Round() {
+    Normalize();
+    const uint32_t sign = digit[kLimbs - 1] < 0 ? 0x80000000U : 0;
+    if (sign) {
+#pragma unroll
+      for (int i = 0; i < kLimbs; ++i) digit[i] = -digit[i];
+      Normalize();
+    }
+    int top = kLimbs - 1;
+    while (top && !digit[top]) --top;
+    // All subnormals and the first normal exponent are stored verbatim.
+    if (top == 0 && digit[0] < (1 << 24))
+      return __builtin_bit_cast(float, sign | static_cast<uint32_t>(digit[0]));
+
+    const uint64_t leading =
+        (uint64_t(digit[top]) << 32) | (top ? digit[top - 1] : 0);
+    const int bit = 63 - __builtin_clzll(leading);
+    const int exponent = (top - 1) * 32 + bit - 23;
+    if (exponent >= 254) return __builtin_bit_cast(float, sign | 0x7f800000U);
+
+    // The high two limbs contain all retained bits and the rounding bit.
+    // Any nonzero lower limb breaks an exact half-way tie.
+    const int shift = bit - 23;
+    const uint64_t half = uint64_t{1} << (shift - 1);
+    const uint64_t tail = leading & (2 * half - 1);
+    bool sticky = false;
+    for (int i = 0; i + 1 < top; ++i) sticky |= digit[i] != 0;
+    uint32_t bits = (uint32_t(exponent) << 23) + (leading >> shift);
+    if (tail > half || (tail == half && (sticky || (bits & 1)))) ++bits;
+    return __builtin_bit_cast(float, sign | bits);
+  }
+};
+
+__device__ __noinline__ float ExactBias(const float *dy, size_t rows,
+                                        size_t cols, size_t col) {
+  ExactColumn accumulator;
+  float special = 0.0f;
+  for (size_t row = 0; row < rows; ++row) {
+    const float x = dy[row * cols + col];
+    const auto bits = __builtin_bit_cast(uint32_t, x);
+    if ((bits & 0x7f800000U) == 0x7f800000U) {
+      special += x;
+    } else {
+      accumulator.AddFinite(bits);
+    }
+    // Each addition contributes less than 2^33 to any one limb.
+    if ((row + 1) % (size_t{1} << 29) == 0) accumulator.Normalize();
+  }
+  return special == 0.0f ? accumulator.Round() : special;
+}
+
+// Generic short suffixes keep source order.
+__global__ void SumAddColumns(const float *dy, float *da, float *db,
+                              size_t rows, size_t columns) {
+  for (size_t col = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+       col < columns; col += size_t(blockDim.x) * gridDim.x) {
+    float sum = 0.0f;
+    for (size_t r = 0; r < rows; ++r) {
+      const size_t i = r * columns + col;
+      const float g = dy[i];
+      da[i] = g;
+      sum += g;
+    }
+    db[col] = sum;
+  }
+}
+
+// Use disjoint column tiles with a fixed reduction tree for vector biases.
+// Eight adjacent floats fill one 32-byte sector. All lanes, including the
+// tail of the last tile, participate in the barriers.
+constexpr int kTileCols = 8;
+constexpr int kRowWorkers = 32;
+template <bool VectorBias>
+__global__ void SumAddColumnsTiled(const float *dy, float *dx, float *db,
+                                   size_t rows, size_t cols) {
+  // Retain the ordinary AddBackward reduction order and precision. A
+  // vector bias uses a wider tree and a bound for the cancellation check.
+  using Acc = std::conditional_t<VectorBias, double, float>;
+  __shared__ Acc partial[kRowWorkers][kTileCols];
+  __shared__ float smallest[kRowWorkers][kTileCols];
+  __shared__ double magnitude[kRowWorkers][kTileCols];
+  const int x = threadIdx.x;
+  const int y = threadIdx.y;
+  for (size_t tile = blockIdx.x * size_t(kTileCols); tile < cols;
+       tile += gridDim.x * size_t(kTileCols)) {
+    const size_t col = tile + x;
+    Acc sum = 0;
+    double l1 = 0;
+    float minimum = 0x1.fffffep127f;
+    if (col < cols) {
+      for (size_t row = y; row < rows; row += kRowWorkers) {
+        const size_t i = row * cols + col;
+        const float g = dy[i];
+        dx[i] = g;
+        sum += g;
+        if constexpr (VectorBias) {
+          l1 += fabsf(g);
+          if (g != 0.0f) minimum = fminf(minimum, fabsf(g));
+        }
+      }
+    }
+    partial[y][x] = sum;
+    if constexpr (VectorBias) magnitude[y][x] = l1;
+    if constexpr (VectorBias) smallest[y][x] = minimum;
+#pragma unroll
+    for (int step = kRowWorkers / 2; step; step /= 2) {
+      __syncthreads();
+      if (y < step) {
+        partial[y][x] += partial[y + step][x];
+        if constexpr (VectorBias) magnitude[y][x] += magnitude[y + step][x];
+        if constexpr (VectorBias)
+          smallest[y][x] = fminf(smallest[y][x], smallest[y + step][x]);
+      }
+    }
+    if (!y && col < cols) {
+      auto total = partial[0][x];
+      if constexpr (VectorBias) {
+        const double norm = magnitude[0][x];
+        // Include errors in the norm itself. Both interval endpoints
+        // must round to the same finite binary32 number unless the
+        // partial sums are known to have been exact.
+        const double factor = 8.0 * rows * 0x1p-53;
+        const double error = factor * norm;
+        const float lo = static_cast<float>(total - error);
+        const float hi = static_cast<float>(total + error);
+        // Each float is a multiple of the spacing at the smallest
+        // nonzero magnitude m. If sum(abs(x)) < 2^29 m, every partial
+        // sum needs at most 53 significant bits, even at a midpoint.
+        const bool exact = norm + error < 0x1p29 * smallest[0][x];
+        if (!(factor < 0.25 && isfinite(lo) && isfinite(hi) &&
+              (lo == hi || exact))) {
+          total = ExactBias(dy, rows, cols, col);
+        }
+      }
+      db[col] = static_cast<float>(total);
+    }
+    __syncthreads();
+  }
+}
+
+template <bool VectorBias>
+std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> AddBackward(
+    const std::shared_ptr<Tensor> &grad_output,
+    const std::vector<int64_t> &a_dims, const std::vector<int64_t> &b_dims) {
+  if (grad_output->Dtype() == DataType::kFLOAT32 &&
+      grad_output->IsContiguous() && a_dims == grad_output->Dims() &&
+      a_dims != b_dims && b_dims.size() <= a_dims.size()) {
+    auto first = std::find_if(b_dims.begin(), b_dims.end(),
+                              [](int64_t n) { return n != 1; });
+    if (std::equal(first, b_dims.end(),
+                   a_dims.end() - (b_dims.end() - first))) {
+      const size_t columns = std::accumulate(first, b_dims.end(), size_t{1},
+                                             std::multiplies<size_t>());
+      if (columns && grad_output->NumElements()) {
+        auto device = grad_output->GetDevice();
+        auto da = std::make_shared<Tensor>(a_dims, DataType::kFLOAT32, device);
+        auto db = std::make_shared<Tensor>(b_dims, DataType::kFLOAT32, device);
+        auto stream =
+            dynamic_cast<core::maca::MacaStream *>(
+                core::GetDeviceGuardImpl(device.type())->GetStream(device))
+                ->maca_stream();
+        const size_t rows = grad_output->NumElements() / columns;
+        auto *dy = static_cast<const float *>(grad_output->DataPtr());
+        auto *dx = static_cast<float *>(da->DataPtr());
+        auto *dbias = static_cast<float *>(db->DataPtr());
+        if (VectorBias ||
+            (rows > kTileCols * kRowWorkers && !b_dims.empty() &&
+             std::equal(b_dims.rbegin(), b_dims.rend(), a_dims.rbegin()))) {
+          // Only a dense trailing shape preserves every feature axis.
+          // Keep scalar and expanded singleton reductions in their original
+          // serial order.
+          const size_t tiles =
+              std::min<size_t>((columns + kTileCols - 1) / kTileCols, 65535);
+          SumAddColumnsTiled<VectorBias>
+              <<<tiles, dim3(kTileCols, kRowWorkers), 0, stream>>>(
+                  dy, dx, dbias, rows, columns);
+        } else {
+          constexpr size_t kThreads = 256;
+          const auto blocks =
+              std::min<size_t>((columns + kThreads - 1) / kThreads, 65535);
+          SumAddColumns<<<blocks, kThreads, 0, stream>>>(dy, dx, dbias, rows,
+                                                         columns);
+        }
+        MACA_CHECK(mcGetLastError());
+        return {da, db};
+      }
+    }
+  }
+  auto fn = [] __device__(auto x, auto y) { return decltype(x){1}; };
+  return BinaryBackward("AddBackward", grad_output, nullptr, nullptr, a_dims,
+                        b_dims, fn, fn);
+}
+std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> SubBackward(
+    const std::shared_ptr<Tensor> &grad_output,
+    const std::vector<int64_t> &a_dims, const std::vector<int64_t> &b_dims) {
+  auto fn_a = [] __device__(auto x, auto y) { return decltype(x){1}; };
+  auto fn_b = [] __device__(auto x, auto y) { return decltype(x){-1}; };
+  return BinaryBackward("SubBackward", grad_output, nullptr, nullptr, a_dims,
+                        b_dims, fn_a, fn_b);
+}
+// The RHS is constant along either rows or columns of the flattened LHS.
+// Each block owns one RHS gradient and all LHS elements that feed it.
+template <bool by_row>
+__global__ void MulBroadcastGradient(const float *a, const float *b,
+                                     const float *dy, float *da, float *db,
+                                     size_t groups, size_t length) {
+  using Reduce = cub::BlockReduce<float, 256>;
+  __shared__ typename Reduce::TempStorage scratch;
+  for (size_t group = blockIdx.x; group < groups; group += gridDim.x) {
+    float sum = 0.f;
+    for (size_t j = threadIdx.x; j < length; j += blockDim.x) {
+      const size_t i = by_row ? group * length + j : j * groups + group;
+      da[i] = __fmul_rn(dy[i], b[group]);
+      sum += __fmul_rn(dy[i], a[i]);
+    }
+    const float total = Reduce(scratch).Sum(sum);
+    if (threadIdx.x == 0) {
+      db[group] = total;
+    }
+    __syncthreads();
+  }
+}
+
+std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> MulBackward(
+    const std::shared_ptr<Tensor> &grad_output,
+    const std::shared_ptr<Tensor> &a, const std::shared_ptr<Tensor> &b) {
+  const auto &shape = a->Dims();
+  const auto &rhs = b->Dims();
+  if (a->Dtype() == DataType::kFLOAT32 && b->Dtype() == DataType::kFLOAT32 &&
+      grad_output->Dtype() == DataType::kFLOAT32 &&
+      shape == grad_output->Dims() && rhs.size() <= shape.size() &&
+      a->IsContiguous() && b->IsContiguous() && grad_output->IsContiguous() &&
+      b->NumElements() && a->NumElements() > b->NumElements()) {
+    auto first =
+        std::find_if(rhs.begin(), rhs.end(), [](int64_t n) { return n != 1; });
+    const bool columns =
+        std::equal(first, rhs.end(), shape.end() - (rhs.end() - first));
+    auto end = std::find_if(rhs.rbegin(), rhs.rend(), [](int64_t n) {
+                 return n != 1;
+               }).base();
+    const auto aligned = shape.end() - rhs.size();
+    const bool rows =
+        std::all_of(shape.begin(), aligned, [](int64_t n) { return n == 1; }) &&
+        std::equal(rhs.begin(), end, aligned);
+    if (columns || rows) {
+      const auto device = a->GetDevice();
+      auto da = std::make_shared<Tensor>(shape, DataType::kFLOAT32, device);
+      auto db = std::make_shared<Tensor>(rhs, DataType::kFLOAT32, device);
+      auto stream =
+          static_cast<core::maca::MacaStream *>(
+              core::GetDeviceGuardImpl(device.type())->GetStream(device))
+              ->maca_stream();
+      const size_t groups = b->NumElements(),
+                   length = a->NumElements() / groups;
+      auto x = static_cast<const float *>(a->DataPtr()),
+           y = static_cast<const float *>(b->DataPtr());
+      auto grad = static_cast<const float *>(grad_output->DataPtr());
+      auto left = static_cast<float *>(da->DataPtr()),
+           right = static_cast<float *>(db->DataPtr());
+      const auto blocks = std::min<size_t>(groups, 65535);
+      if (columns) {
+        MulBroadcastGradient<false><<<blocks, 256, 0, stream>>>(
+            x, y, grad, left, right, groups, length);
+      } else {
+        MulBroadcastGradient<true><<<blocks, 256, 0, stream>>>(
+            x, y, grad, left, right, groups, length);
+      }
+      MACA_CHECK(mcGetLastError());
+      return {da, db};
+    }
+  }
+  return BinaryBackward(
+      "MulBackward", grad_output, a, b, a->Dims(), b->Dims(),
+      [] __device__(auto, auto y) { return y; },
+      [] __device__(auto x, auto) { return x; });
+}
+Gradients DivBackward(const Ptr &dy, const Ptr &a, const Ptr &b) {
+  return BinaryBackward(
+      "DivBackward", dy, a, b, a->Dims(), b->Dims(),
+      [] __device__(auto, auto y) { return Reciprocal(y); },
+      [] __device__(auto x, auto y) { return Div(Neg(x), Mul(y, y)); });
+}
+[[maybe_unused]] const bool kBroadcastRegistered = [] {
+  auto &dispatcher = Dispatcher::Instance();
+  constexpr auto device = Device::DeviceType::kPrivateUse1;
+  dispatcher.RegisterLayoutVariant({device, "AddBackward"}, AddBackward<false>);
+  dispatcher.RegisterLayoutVariant({device, "SubBackward"}, SubBackward);
+  dispatcher.RegisterLayoutVariant({device, "MulBackward"}, MulBackward);
+  dispatcher.RegisterLayoutVariant({device, "DivBackward"}, DivBackward);
+  return true;
+}();
+REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, AddBiasBackwardWide,
+                AddBackward<true>)
+}  // namespace
+}  // namespace infini_train::kernels::ordered

@@ -18,6 +18,17 @@ using namespace infini_train;
 
 class TensorOpTest : public infini_train::test::InfiniTrainTest {};
 
+TEST_P(TensorOpTest, ReductionKeepsTrailingColumnsIndependent) {
+  const float data[]{2, 1, -5, 3, -2, 4, 0, 8, 6, -4, 7, 5};
+  auto x = std::make_shared<Tensor>(data, std::vector<int64_t>{2, 2, 3},
+                                    DataType::kFLOAT32, GetDevice());
+  test::ExpectTensorFloatEqual(x->Sum(1), {5, -1, -1, -4, 15, 11});
+  test::ExpectTensorFloatEqual(x->Mean(-2, true),
+                               {2.5f, -0.5f, -0.5f, -2, 7.5f, 5.5f});
+  test::ExpectTensorFloatEqual(x->Min(1), {2, -2, -5, -4, 7, 5});
+  test::ExpectTensorFloatEqual(x->Max(-2), {3, 1, 4, 0, 8, 6});
+}
+
 TEST_P(TensorOpTest, MatmulAllocatesOutputs) {
   auto a = std::make_shared<Tensor>(std::vector<int64_t>{2, 3},
                                     DataType::kFLOAT32, GetDevice());
