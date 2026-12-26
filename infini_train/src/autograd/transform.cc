@@ -1,5 +1,11 @@
 #include "infini_train/include/autograd/transform.h"
 
+#include <stddef.h>
+
+#include <algorithm>
+#include <ostream>
+#include <utility>
+
 #include "glog/logging.h"
 
 #include "infini_train/include/device.h"
@@ -192,7 +198,7 @@ std::vector<std::shared_ptr<Tensor>> ContiguousCopy::Forward(
     return {input->AsStrided(input->Dims(), input->Strides(),
                              input->StorageOffset())};
   }
-  return {input->CopiedContiguous()};
+  return {input->CopiedContiguous("ContiguousForward", "explicit contiguous")};
 }
 
 std::vector<std::shared_ptr<Tensor>> ContiguousCopy::Backward(
@@ -254,19 +260,27 @@ std::vector<std::shared_ptr<Tensor>> Split::Forward(
   const int64_t ndim = static_cast<int64_t>(dims.size());
   const int64_t axis = NormalizeDim(dim_, ndim);
   CHECK(axis >= 0 && axis < ndim) << "Split: dim out of range";
-  CHECK_GT(split_size_, 0) << "Split: split_size must be positive";
-
-  // 零拷贝切分：沿 axis 依次建立子视图
-  std::vector<std::shared_ptr<Tensor>> outputs;
-  std::vector<int64_t> new_dims(dims);
-  std::vector<int64_t> new_strides(input->Strides());
-  int64_t offset = input->StorageOffset();
-  for (int64_t start = 0; start < dims[axis]; start += split_size_) {
-    const int64_t length = std::min<int64_t>(split_size_, dims[axis] - start);
-    new_dims[axis] = length;
-    outputs.push_back(input->AsStrided(new_dims, new_strides,
-                                       offset + start * new_strides[axis]));
+  if (sizes_.empty()) {
+    CHECK_GT(split_size_, 0) << "Split: split_size must be positive";
+    for (int64_t left = dims[axis]; left > 0; left -= split_size_) {
+      sizes_.push_back(std::min(left, split_size_));
+    }
   }
+
+  std::vector<std::shared_ptr<Tensor>> outputs;
+  outputs.reserve(sizes_.size());
+  std::vector<int64_t> new_dims(dims);
+  const auto &strides = input->Strides();
+  int64_t start = 0;
+  for (int64_t length : sizes_) {
+    CHECK_GT(length, 0) << "Split: sizes must be positive";
+    CHECK_LE(length, dims[axis] - start) << "Split: sizes exceed dimension";
+    new_dims[axis] = length;
+    outputs.push_back(input->AsStrided(
+        new_dims, strides, input->StorageOffset() + start * strides[axis]));
+    start += length;
+  }
+  CHECK_EQ(start, dims[axis]) << "Split: sizes must cover dimension";
   return outputs;
 }
 
@@ -279,14 +293,32 @@ void Split::SetupContext(
 
 std::vector<std::shared_ptr<Tensor>> Split::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
-  auto device = grad_outputs[0]->GetDevice();
-  std::vector<std::shared_ptr<Tensor>> grads;
-  grads.reserve(grad_outputs.size());
-  for (const auto &grad : grad_outputs) {
-    grads.push_back(grad->IsContiguous() ? grad : grad->Contiguous());
+  CHECK_EQ(grad_outputs.size(), sizes_.size());
+  const auto first = std::find_if(grad_outputs.begin(), grad_outputs.end(),
+                                  [](const auto &g) { return bool(g); });
+  CHECK(first != grad_outputs.end()) << "Split: missing all gradients";
+  const auto device = (*first)->GetDevice();
+  const auto dtype = (*first)->Dtype();
+  const int64_t axis = NormalizeDim(dim_, input_dims_.size());
+  auto grads = grad_outputs;
+  auto shape = input_dims_;
+  for (size_t i = 0; i < grads.size(); ++i) {
+    shape[axis] = sizes_[i];
+    if (!grads[i]) {
+      grads[i] = std::make_shared<Tensor>(shape, dtype, device);
+      grads[i]->Fill(0.0);
+    } else {
+      CHECK(grads[i]->Dims() == shape) << "Split: wrong gradient shape";
+      CHECK(grads[i]->GetDevice() == device && grads[i]->Dtype() == dtype);
+    }
   }
+  if (grads.size() == 1) {
+    return {grads[0]};
+  }
+  // The disjoint pieces cover the parent exactly once. Concatenation needs
+  // neither a full-sized zero buffer per piece nor a subsequent reduction.
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device.type(), "SplitBackward"}, input_dims_, split_size_, dim_, grads)};
+      {device.type(), "ConcatForward"}, grads, axis)};
 }
 
 std::vector<std::shared_ptr<Tensor>> Stack::Forward(
@@ -357,8 +389,9 @@ std::vector<std::shared_ptr<Tensor>> Slice::Forward(
   int64_t offset = input->StorageOffset();
   for (size_t i = 0; i < dims.size(); ++i) {
     CHECK_GT(steps_[i], 0) << "Slice: step must be positive";
-    const int64_t start = std::max<int64_t>(0, starts_[i]);
-    const int64_t end = std::min<int64_t>(dims[i], ends_[i]);
+    // Keep the clipped range for the backward scatter as well.
+    const int64_t start = starts_[i] = std::max<int64_t>(0, starts_[i]);
+    const int64_t end = ends_[i] = std::min<int64_t>(dims[i], ends_[i]);
     CHECK_LE(start, end) << "Slice: start > end on dim " << i;
     new_dims[i] = (end - start + steps_[i] - 1) / steps_[i];
     new_strides[i] = in_strides[i] * steps_[i];
@@ -380,10 +413,15 @@ std::vector<std::shared_ptr<Tensor>> Slice::Backward(
   auto saved_tensors = ctx_.GetSavedTensors();
   CHECK_EQ(saved_tensors.size(), 1);
   const auto &input = saved_tensors[0];
-  // 反向 kernel 按连续布局写回，因此先确保梯度连续
-  const auto &grad_output = grad_outputs[0]->IsContiguous()
-                                ? grad_outputs[0]
-                                : grad_outputs[0]->Contiguous();
+  const auto &grad_output = grad_outputs[0];
+  if (grad_output->NumElements() == 0) {
+    auto grad = std::make_shared<Tensor>(input->Dims(), grad_output->Dtype(),
+                                         grad_output->GetDevice());
+    if (grad->NumElements() > 0) {
+      grad->Fill(0.0);
+    }
+    return {grad};
+  }
 
   auto device = input->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(

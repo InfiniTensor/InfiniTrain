@@ -1,5 +1,6 @@
 #include <stdint.h>
 
+#include <initializer_list>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -94,6 +95,35 @@ TEST_P(Qwen3ArchitectureTest, RotaryEmbeddingSupportsInterleavedAndHalfSplit) {
       half_split_q, {1.0f, 2.0f, 3.0f, 4.0f, -7.0f, -8.0f, 5.0f, 6.0f});
   test::ExpectTensorFloatEqual(
       half_split_k, {9.0f, 10.0f, 11.0f, 12.0f, -15.0f, -16.0f, 13.0f, 14.0f});
+}
+
+TEST_P(Qwen3ArchitectureTest, RotaryBackwardWithTransposedGradient) {
+  const float freqs_data[] = {1, 0, 1, 0, 0, 1, 0, 1};
+  const float seed[] = {1, 5, 2, 6, 3, 7, 4, 8};
+  auto freqs =
+      std::make_shared<Tensor>(freqs_data, std::vector<int64_t>{2, 2, 2},
+                               DataType::kFLOAT32, GetDevice());
+  auto grad = std::make_shared<Tensor>(seed, std::vector<int64_t>{1, 4, 1, 2},
+                                       DataType::kFLOAT32, GetDevice())
+                  ->Transpose(1, 3);
+  for (bool interleaved : {true, false}) {
+    auto packed = std::make_shared<Tensor>(
+        std::vector<int64_t>{1, 2, 12}, DataType::kFLOAT32, GetDevice(), true);
+    packed->Fill(1.0f);
+    auto parts = packed->SplitWithSizes({4, 4, 4}, -1);
+    auto [q, k] =
+        ApplyRotaryEmbedding(parts[0]->View({1, 2, 1, 4}),
+                             parts[1]->View({1, 2, 1, 4}), freqs, interleaved);
+    (q + k)->Backward(grad);
+    const std::vector<float> rotated = interleaved
+                                           ? std::vector<float>{6, -5, 8, -7}
+                                           : std::vector<float>{7, 8, -5, -6};
+    std::vector<float> expected{1, 2, 3, 4, 1, 2, 3, 4, 0, 0, 0, 0};
+    expected.insert(expected.end(), rotated.begin(), rotated.end());
+    expected.insert(expected.end(), rotated.begin(), rotated.end());
+    expected.resize(24, 0);
+    test::ExpectTensorFloatEqual(packed->grad(), expected);
+  }
 }
 
 INFINI_TRAIN_REGISTER_TEST(Qwen3ArchitectureTest);

@@ -94,8 +94,13 @@ class Function : public std::enable_shared_from_this<Function> {
 
   static constexpr char kUndefinedType[] = "Undefined";
 
+  // Backward implementations opt in to reading arbitrary layouts. Optional
+  // slots are null when an output is not reachable from the loss.
+  enum class GradPolicy { kContiguous, kStrided, kStridedOptional };
+
   Function();
-  explicit Function(const std::string &type);
+  explicit Function(const std::string &type,
+                    GradPolicy policy = GradPolicy::kContiguous);
 
   virtual ~Function();
 
@@ -111,7 +116,7 @@ class Function : public std::enable_shared_from_this<Function> {
       const std::vector<std::shared_ptr<Tensor>> &input_tensors);
   virtual void BackwardPartial(std::shared_ptr<Tensor> grad_output, int idx);
 
-  void IncreaseDependenciesNumber();
+  void PrepareBackward();
 
   std::shared_ptr<infini_train::HookHandle> RegisterForwardPreHook(
       FunctionPreHook hook);
@@ -134,6 +139,7 @@ class Function : public std::enable_shared_from_this<Function> {
   int grad_outputs_reached_ = 0;
   std::vector<std::shared_ptr<Tensor>> grad_outputs_;
   const std::string type_ = kUndefinedType;
+  const GradPolicy grad_policy_ = GradPolicy::kContiguous;
   std::vector<FunctionPreHook> forward_pre_hooks_;
   std::vector<FunctionPostHook> forward_post_hooks_;
   std::vector<FunctionPreHook> backward_pre_hooks_;

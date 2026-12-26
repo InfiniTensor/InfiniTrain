@@ -5,8 +5,6 @@
 #include <sstream>
 #include <utility>
 
-#include "glog/logging.h"
-
 #include "infini_train/include/device.h"
 #include "infini_train/include/tensor.h"
 
@@ -56,6 +54,10 @@ StrideFeedback &StrideFeedback::Instance() {
   return *instance;
 }
 
+bool StrideFeedback::enabled() const {
+  return enabled_.load(std::memory_order_relaxed);
+}
+
 void StrideFeedback::SetEnabled(bool enabled) {
   enabled_.store(enabled, std::memory_order_relaxed);
 }
@@ -89,6 +91,21 @@ void StrideFeedback::Record(const std::string &op, StrideSupport support,
   }
 }
 
+void StrideFeedback::RecordCopy(const char *op, const Tensor &source,
+                                const char *reason) {
+  if (!enabled()) {
+    return;
+  }
+  auto layout = DescribeLayout(source);
+  std::lock_guard<std::mutex> lock(mutex_);
+  auto &record = records_[op];
+  record.op = op;
+  ++record.copies;
+  record.copy_bytes += source.SizeInBytes();
+  record.last_reason = reason;
+  record.last_layout = std::move(layout);
+}
+
 std::vector<OpStrideRecord> StrideFeedback::Snapshot() const {
   std::lock_guard<std::mutex> lock(mutex_);
   std::vector<OpStrideRecord> snapshot;
@@ -111,20 +128,25 @@ std::string StrideFeedback::Report() const {
   uint64_t total_calls = 0;
   uint64_t total_fallback = 0;
   uint64_t total_violation = 0;
+  uint64_t total_copies = 0;
+  uint64_t total_bytes = 0;
   for (const auto &record : snapshot) {
     total_calls += record.calls;
     total_fallback += record.fallback;
     total_violation += record.violation;
+    total_copies += record.copies;
+    total_bytes += record.copy_bytes;
   }
 
   os << "[StrideFeedback] ops=" << snapshot.size() << " calls=" << total_calls
      << " native=" << (total_calls - total_fallback - total_violation)
      << " fallback=" << total_fallback << " violation=" << total_violation
-     << "\n";
+     << " copies=" << total_copies << " copy_bytes=" << total_bytes << "\n";
   for (const auto &record : snapshot) {
     os << "  - " << record.op << ": calls=" << record.calls
        << " native=" << record.native << " fallback=" << record.fallback
-       << " violation=" << record.violation;
+       << " violation=" << record.violation << " copies=" << record.copies
+       << " copy_bytes=" << record.copy_bytes;
     if (!record.last_reason.empty()) {
       os << " | reason: " << record.last_reason;
     }

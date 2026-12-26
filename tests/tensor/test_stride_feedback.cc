@@ -1,14 +1,22 @@
+#include <stddef.h>
+#include <stdint.h>
+
 #include <algorithm>
 #include <cmath>
+#include <functional>
+#include <initializer_list>
 #include <memory>
 #include <numeric>
+#include <string>
 #include <vector>
 
 #include "gtest/gtest.h"
 
 #include "infini_train/include/autograd/activations.h"
 #include "infini_train/include/autograd/linear.h"
+#include "infini_train/include/autograd/matmul.h"
 #include "infini_train/include/autograd/normalization.h"
+#include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/feedback.h"
 #include "infini_train/include/nn/functional.h"
@@ -334,6 +342,21 @@ TEST_P(StrideCoreOpTest, CastAcceptsNonContiguousInput) {
   EXPECT_EQ(Flatten(cast_view), Flatten(cast_reference));
 }
 
+TEST_P(StrideCoreOpTest, FillCoversLargeContiguousTensors) {
+  SKIP_CPU();
+  // Seed the tail separately so a partial fill cannot pass on fresh memory.
+  // Large embedding gradients span more than one capped CUDA grid.
+  constexpr int64_t kElements = 2 * 65535 * 256 + 3;
+  auto base = std::make_shared<Tensor>(std::vector<int64_t>{kElements},
+                                       DataType::kFLOAT32, GetDevice());
+  auto tail = base->Slice(0, kElements - 3, kElements);
+  tail->Fill(7.0f);
+  base->Fill(0.0f);
+  test::ExpectTensorFloatEqual(tail, {0, 0, 0});
+  base->Fill(-2.0f);
+  test::ExpectTensorFloatEqual(tail, {-2, -2, -2});
+}
+
 TEST_P(StrideCoreOpTest, FillWritesThroughStrides) {
   auto device = GetDevice();
   auto base = MakeArange({4, 4}, device);
@@ -375,6 +398,75 @@ TEST_P(StrideCoreOpTest, RepeatInterleaveAcceptsNonContiguousInput) {
   auto got = view->RepeatInterleave(2, 0);
   auto expected = reference->RepeatInterleave(2, 0);
   EXPECT_EQ(Flatten(got), Flatten(expected));
+}
+
+TEST_P(StrideCoreOpTest, BFloat16MatmulBackwardKeepsOuterBatchesSeparate) {
+  SKIP_CPU();
+  // [B, T, H, D] -> [B, H, T, D] forces a separate GEMM per outer batch.
+  // Inputs are BF16, but both gradients are FP32.
+  auto interleaved = [&](int64_t width) {
+    return std::make_shared<Tensor>(MakeArange({2, 2, 2, width}, GetDevice())
+                                        ->To(DataType::kBFLOAT16))
+        ->Transpose(1, 2)
+        ->RequiresGrad();
+  };
+  auto a = interleaved(2);
+  auto b = interleaved(3);
+  auto matmul = std::make_shared<autograd::Matmul>();
+  auto output = matmul->Apply({a, b}).front();
+  auto seed =
+      std::make_shared<Tensor>(output->Dims(), DataType::kFLOAT32, GetDevice());
+  seed->Fill(1.0f);
+  auto grads = matmul->Backward({seed});
+  ASSERT_EQ(grads.size(), 2u);
+  ASSERT_EQ(grads[0]->Dtype(), DataType::kFLOAT32);
+  ASSERT_EQ(grads[1]->Dtype(), DataType::kFLOAT32);
+  test::ExpectTensorFloatEqual(
+      grads[0], {3, 21, 3, 21, 12, 30, 12, 30, 39, 57, 39, 57, 48, 66, 48, 66});
+  test::ExpectTensorFloatEqual(
+      grads[1], {4,  4,  4,  6,  6,  6,  8,  8,  8,  10, 10, 10,
+                 20, 20, 20, 22, 22, 22, 24, 24, 24, 26, 26, 26});
+}
+
+TEST_P(StrideCoreOpTest, MatmulBatchesSamplesAcrossInterleavedHeads) {
+  SKIP_CPU();
+  // Five samples, two heads: cuBLAS iterates over samples within each call.
+  // Use distinct Q/K offsets, a non-square operand and a different seed for
+  // every output so swapping the batch axes cannot pass accidentally.
+  for (auto dtype : {DataType::kFLOAT32, DataType::kBFLOAT16}) {
+    auto packed = MakeArange({5, 3, 12}, GetDevice());
+    if (dtype == DataType::kBFLOAT16) {
+      packed = std::make_shared<Tensor>(packed->To(dtype));
+    }
+    auto head = [&](int64_t offset) {
+      return packed->Slice(2, offset, offset + 4)
+          ->View({5, 3, 2, 2})
+          ->Transpose(1, 2);
+    };
+    auto q = head(4)->RequiresGrad();
+    auto kt = head(8)->Transpose(2, 3)->RequiresGrad();
+    auto op = std::make_shared<autograd::Matmul>();
+    auto ref = std::make_shared<autograd::Matmul>();
+    auto y = op->Apply({q, kt}).front();
+    auto expected = ref->Apply({q->Contiguous()->RequiresGrad(),
+                                kt->Contiguous()->RequiresGrad()})
+                        .front();
+    auto to_float = [](const std::shared_ptr<Tensor> &t) {
+      return t->Dtype() == DataType::kFLOAT32
+                 ? t
+                 : std::make_shared<Tensor>(t->To(DataType::kFLOAT32));
+    };
+    EXPECT_EQ(Flatten(to_float(y)), Flatten(to_float(expected)));
+    auto seed = MakeArange({5, 2, 3, 3}, GetDevice());
+    auto grads = op->Backward({seed});
+    auto reference = ref->Backward({seed});
+    ASSERT_EQ(grads.size(), 2u);
+    ASSERT_EQ(reference.size(), 2u);
+    for (size_t i = 0; i < grads.size(); ++i) {
+      ASSERT_EQ(grads[i]->Dtype(), DataType::kFLOAT32);
+      EXPECT_EQ(Flatten(grads[i]), Flatten(reference[i]));
+    }
+  }
 }
 
 TEST_P(StrideCoreOpTest, BatchedMatmulAcceptsTransposedInput) {
@@ -456,6 +548,163 @@ TEST_P(StrideCoreOpTest, SwiGLUAcceptsNonContiguousInput) {
   for (size_t i = 0; i < got_values.size(); ++i) {
     EXPECT_NEAR(got_values[i], expected_values[i], 1e-6);
   }
+}
+
+TEST_P(StrideCoreOpTest, StackBackwardReadsOffsetAndPairStride) {
+  auto left = MakeArange({2, 3}, GetDevice())->RequiresGrad();
+  auto right = MakeArange({2, 3}, GetDevice())->RequiresGrad();
+  auto seed =
+      MakeArange({2, 3, 4}, GetDevice())->Narrow(2, 1, 2)->Transpose(1, 2);
+  ASSERT_FALSE(seed->IsContiguous());
+  nn::function::Stack({left, right}, 1)->Backward(seed);
+  test::ExpectTensorFloatEqual(left->grad(), {1, 5, 9, 13, 17, 21});
+  test::ExpectTensorFloatEqual(right->grad(), {2, 6, 10, 14, 18, 22});
+}
+
+TEST_P(StrideCoreOpTest, RepeatInterleaveReducesTransposedGradient) {
+  auto input = MakeArange({2, 3}, GetDevice())->RequiresGrad();
+  auto seed = MakeArange({3, 6}, GetDevice())->Transpose(0, 1);
+  ASSERT_FALSE(seed->IsContiguous());
+  input->RepeatInterleave(3, 0)->Backward(seed);
+  test::ExpectTensorFloatEqual(input->grad(), {3, 21, 39, 12, 30, 48});
+}
+
+TEST_P(StrideCoreOpTest, PartialSplitIgnoresUnreachableConsumers) {
+  auto input = MakeArange({2, 5}, GetDevice())->RequiresGrad();
+  auto parts = input->Chunk(3, -1);
+  ASSERT_EQ(parts.size(), 3u);
+  auto unused = parts[0] * 2.0f;
+  auto loss = parts[1] + parts[1];
+  auto seed = MakeArange({2, 2}, GetDevice())->Transpose(0, 1);
+  loss->Backward(seed);
+  test::ExpectTensorFloatEqual(input->grad(), {0, 0, 0, 4, 0, 0, 0, 2, 6, 0});
+  test::ExpectTensorFloatEqual(seed, {0, 2, 1, 3});
+  EXPECT_TRUE(unused->requires_grad());
+}
+
+TEST_P(StrideCoreOpTest, ConcatPacksStridedHeadsWithoutCopies) {
+  SKIP_CPU();
+  // Unequal Q/K/V widths, a nonzero storage offset, transposed K and
+  // broadcast V. The output must own its storage and preserve head order.
+  for (auto dtype : {DataType::kFLOAT32, DataType::kBFLOAT16}) {
+    auto make = [&](const std::vector<int64_t> &dims) {
+      auto t = MakeArange(dims, GetDevice());
+      return dtype == DataType::kFLOAT32
+                 ? t
+                 : std::make_shared<Tensor>(t->To(dtype));
+    };
+    auto a = make({2, 3, 4, 5})->Narrow(1, 1, 2)->Transpose(1, 2);
+    auto b = make({2, 1, 5, 4})->Permute({0, 3, 1, 2});
+    auto c = make({1, 4, 1, 5})->Expand({2, 4, 1, 5});
+    auto &stats = feedback::StrideFeedback::Instance();
+    const bool enabled = stats.enabled();
+    stats.SetEnabled(true);
+    stats.Reset();
+    auto packed = nn::function::Concat({a, b, c}, -2);
+    const auto records = stats.Snapshot();
+    stats.Reset();
+    stats.SetEnabled(enabled);
+    EXPECT_TRUE(packed->IsContiguous());
+    EXPECT_NE(packed->DataPtr(), a->DataPtr());
+    EXPECT_EQ(packed->Dims(), (std::vector<int64_t>{2, 4, 4, 5}));
+    std::vector<float> expected;
+    for (int batch = 0; batch < 2; ++batch) {
+      for (int time = 0; time < 4; ++time) {
+        for (int head = 1; head <= 2; ++head) {
+          for (int d = 0; d < 5; ++d) {
+            expected.push_back(((batch * 3 + head) * 4 + time) * 5 + d);
+          }
+        }
+        for (int d = 0; d < 5; ++d) {
+          expected.push_back((batch * 5 + d) * 4 + time);
+        }
+        for (int d = 0; d < 5; ++d) {
+          expected.push_back(time * 5 + d);
+        }
+      }
+    }
+    auto actual =
+        dtype == DataType::kFLOAT32
+            ? packed
+            : std::make_shared<Tensor>(packed->To(DataType::kFLOAT32));
+    EXPECT_EQ(Flatten(actual), expected);
+    auto it = std::find_if(records.begin(), records.end(), [](const auto &r) {
+      return r.op == "ConcatForward";
+    });
+    ASSERT_NE(it, records.end());
+    EXPECT_EQ(it->native, 3u);
+    EXPECT_EQ(it->copies, 0u);
+  }
+}
+
+TEST_P(StrideCoreOpTest, UnequalSplitSharesPaddedRowsAndMergesGradients) {
+  auto base = MakeArange({2, 8}, GetDevice())->RequiresGrad();
+  auto packed = base->Narrow(-1, 1, 6);
+  auto parts = packed->SplitWithSizes({4, 1, 1}, -1);
+  ASSERT_EQ(parts.size(), 3u);
+  EXPECT_EQ(parts[0]->DataPtr(), packed->DataPtr());
+  EXPECT_EQ(parts[1]->StorageOffset(), 5);
+  EXPECT_EQ(parts[2]->Strides(), (std::vector<int64_t>{8, 1}));
+  test::ExpectTensorFloatEqual(parts[1], {5, 13});
+  auto out = parts[0] + parts[1]->Expand({2, 4}) + parts[2]->Expand({2, 4});
+  out->Backward(MakeArange({2, 4}, GetDevice()));
+  test::ExpectTensorFloatEqual(
+      base->grad(), {0, 0, 1, 2, 3, 6, 6, 0, 0, 4, 5, 6, 7, 22, 22, 0});
+}
+
+TEST_P(StrideCoreOpTest, SplitTailAsBackwardRoot) {
+  auto input = MakeArange({2, 5}, GetDevice())->RequiresGrad();
+  auto parts = input->Split(2, -1);
+  parts.back()->Backward(MakeArange({2, 1}, GetDevice()));
+  test::ExpectTensorFloatEqual(input->grad(), {0, 0, 0, 0, 0, 0, 0, 0, 0, 1});
+}
+
+TEST_P(StrideCoreOpTest, SliceBackwardUsesClippedRange) {
+  auto input = MakeArange({2, 5}, GetDevice())->RequiresGrad();
+  auto out = input->Slice(1, -9, 12, 2);
+  test::ExpectTensorFloatEqual(out, {0, 2, 4, 5, 7, 9});
+  out->Backward(MakeArange({3, 2}, GetDevice())->Transpose(0, 1));
+  test::ExpectTensorFloatEqual(input->grad(), {0, 0, 2, 0, 4, 1, 0, 3, 0, 5});
+}
+
+TEST_P(StrideCoreOpTest, LeafGradientDoesNotAliasCallerStorage) {
+  auto input = MakeArange({2, 3}, GetDevice())->RequiresGrad();
+  auto seed = MakeArange({2, 3}, GetDevice());
+  input->View({2, 3})->Backward(seed);
+  ASSERT_NE(input->grad(), nullptr);
+  input->grad()->Fill(9.0f);
+  test::ExpectTensorFloatEqual(seed, {0, 1, 2, 3, 4, 5});
+}
+
+TEST_P(StrideCoreOpTest, StridedExpandAndExplicitCopiesAreAccountedSeparately) {
+  auto input = MakeArange({1, 3}, GetDevice())->RequiresGrad();
+  auto seed = MakeArange({3, 2}, GetDevice())->Transpose(0, 1);
+  auto &stats = feedback::StrideFeedback::Instance();
+  const bool old = stats.enabled();
+  stats.SetEnabled(true);
+  stats.Reset();
+  input->Expand({2, 3})->Backward(seed);
+  for (const auto &record : stats.Snapshot()) {
+    EXPECT_EQ(record.copies, 0u) << stats.Report();
+  }
+  auto dense = seed->Contiguous();
+  dense->Contiguous();
+  seed->ContiguousForOp("TestBackward");
+  const auto snapshot = stats.Snapshot();
+  stats.Reset();
+  stats.SetEnabled(old);
+  int checked = 0;
+  for (const auto &record : snapshot) {
+    if (record.op == "ContiguousForward" || record.op == "TestBackward") {
+      ++checked;
+      EXPECT_EQ(record.copies, 1u);
+      EXPECT_EQ(record.copy_bytes, 6 * sizeof(float));
+      EXPECT_EQ(record.fallback, record.op == "TestBackward" ? 1u : 0u);
+      EXPECT_FALSE(record.last_reason.empty());
+    }
+  }
+  EXPECT_EQ(checked, 2);
+  test::ExpectTensorFloatEqual(input->grad(), {1, 5, 9});
 }
 
 TEST_P(StrideCoreOpTest, ExpandBackwardAccumulatesBroadcastGradients) {

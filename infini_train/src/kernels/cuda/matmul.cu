@@ -1,5 +1,6 @@
 #include <cstdlib>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <vector>
@@ -44,6 +45,37 @@ GemmParams ShiftGemmPointers(const GemmParams &p, int64_t a_shift,
   shifted.B = static_cast<const uint8_t *>(p.B) + b_shift;
   shifted.C = static_cast<uint8_t *>(p.C) + c_shift;
   return shifted;
+}
+
+// Both batch ranges have constant strides. Batch the larger one in cuBLAS
+// and iterate over the smaller one, preserving C[outer, inner, :, :].
+void RunBatchedGemm(Device device, GemmParams p, const GemmMatrixView &a,
+                    const GemmMatrixView &b) {
+  const bool batch_outer = a.outer_count > a.inner_count &&
+                           a.outer_count <= std::numeric_limits<int>::max();
+  const int64_t matrix = static_cast<int64_t>(p.ldc) * p.n;
+  const int64_t outer_c = a.inner_count * matrix;
+  p.batch_count = static_cast<int>(batch_outer ? a.outer_count : a.inner_count);
+  if (p.batch_count > 1) {
+    p.stride_a = batch_outer ? a.outer_stride : a.batch_stride;
+    p.stride_b = batch_outer ? b.outer_stride : b.batch_stride;
+    p.stride_c = batch_outer ? outer_c : matrix;
+  }
+
+  const int64_t calls = batch_outer ? a.inner_count : a.outer_count;
+  const int64_t input_bytes = kDataTypeToSize.at(p.input_dtype);
+  const int64_t output_bytes = kDataTypeToSize.at(p.output_dtype);
+  const int64_t step_a =
+      (batch_outer ? a.batch_stride : a.outer_stride) * input_bytes;
+  const int64_t step_b =
+      (batch_outer ? b.batch_stride : b.outer_stride) * input_bytes;
+  // A BF16 backward GEMM writes FP32 gradients.
+  const int64_t step_c = (batch_outer ? matrix : outer_c) * output_bytes;
+  for (int64_t i = 0; i < calls; ++i) {
+    Dispatcher::Instance().Call<void>(
+        {device.type(), "Gemm"}, device,
+        ShiftGemmPointers(p, i * step_a, i * step_b, i * step_c));
+  }
 }
 
 // 只要 PlanGemmBatchSplit + TryGetGemmMatrixView 能映射成 ld/OP_T/batch
@@ -123,9 +155,6 @@ std::shared_ptr<Tensor> MatmulForward(
       std::make_shared<Tensor>(output_dims, dtype, input->GetDevice());
 
   auto device = input->GetDevice();
-  const int64_t itemsize = input->ItemSize();
-  // 外层 batch 循环时，输出按 inner_count * m * n 个元素前进。
-  const int64_t output_batch = input_view->inner_count * m * n;
 
   // cuBLAS is colmun-major
   // output = input * other --> output.T = other.T * input.T
@@ -149,20 +178,10 @@ std::shared_ptr<Tensor> MatmulForward(
       .ldc = static_cast<int>(n),
       .alpha = 1.0f,
       .beta = 0.0f,
-      .batch_count = static_cast<int>(input_view->inner_count),
-      .stride_a = input_view->inner_count > 1 ? other_view->batch_stride : 0,
-      .stride_b = input_view->inner_count > 1 ? input_view->batch_stride : 0,
-      .stride_c = input_view->inner_count > 1 ? m * n : 0,
       .input_dtype = dtype,
       .output_dtype = dtype,
   };
-  for (int64_t o = 0; o < other_view->outer_count; ++o) {
-    Dispatcher::Instance().Call<void>(
-        {device.type(), "Gemm"}, device,
-        ShiftGemmPointers(params, o * other_view->outer_stride * itemsize,
-                          o * input_view->outer_stride * itemsize,
-                          o * output_batch * itemsize));
-  }
+  RunBatchedGemm(device, params, *other_view, *input_view);
 
   return output;
 }
@@ -242,8 +261,6 @@ std::shared_ptr<Tensor> MatmulBackwardInput(
   // read.
 
   auto device = grad_output->GetDevice();
-  const int64_t itemsize = grad_output->ItemSize();
-  const int64_t output_batch = other_view->inner_count * m * k;
 
   // cuBLAS is colmun-major
   // grad_input = grad_output * other.T --> grad_input.T = other * grad_output.T
@@ -264,21 +281,10 @@ std::shared_ptr<Tensor> MatmulBackwardInput(
       .ldc = static_cast<int>(k),
       .alpha = 1.0f,
       .beta = 0.0f,
-      .batch_count = static_cast<int>(other_view->inner_count),
-      .stride_a = other_view->inner_count > 1 ? other_view->batch_stride : 0,
-      .stride_b =
-          other_view->inner_count > 1 ? grad_output_view->batch_stride : 0,
-      .stride_c = other_view->inner_count > 1 ? m * k : 0,
       .input_dtype = compute_dtype,
       .output_dtype = output_dtype,
   };
-  for (int64_t o = 0; o < other_view->outer_count; ++o) {
-    Dispatcher::Instance().Call<void>(
-        {device.type(), "Gemm"}, device,
-        ShiftGemmPointers(params, o * other_view->outer_stride * itemsize,
-                          o * grad_output_view->outer_stride * itemsize,
-                          o * output_batch * itemsize));
-  }
+  RunBatchedGemm(device, params, *other_view, *grad_output_view);
 
   return grad_input;
 }
@@ -358,8 +364,6 @@ std::shared_ptr<Tensor> MatmulBackwardOther(
   // read.
 
   auto device = grad_output->GetDevice();
-  const int64_t itemsize = grad_output->ItemSize();
-  const int64_t output_batch = grad_output_view->inner_count * n * k;
 
   // cuBLAS is colmun-major
   // grad_other = input.T * grad_output --> grad_other.T = grad_output.T * input
@@ -380,23 +384,10 @@ std::shared_ptr<Tensor> MatmulBackwardOther(
       .ldc = static_cast<int>(n),
       .alpha = 1.0f,
       .beta = 0.0f,
-      .batch_count = static_cast<int>(grad_output_view->inner_count),
-      .stride_a = grad_output_view->inner_count > 1
-                      ? grad_output_view->batch_stride
-                      : 0,
-      .stride_b =
-          grad_output_view->inner_count > 1 ? input_view->batch_stride : 0,
-      .stride_c = grad_output_view->inner_count > 1 ? n * k : 0,
       .input_dtype = compute_dtype,
       .output_dtype = output_dtype,
   };
-  for (int64_t o = 0; o < grad_output_view->outer_count; ++o) {
-    Dispatcher::Instance().Call<void>(
-        {device.type(), "Gemm"}, device,
-        ShiftGemmPointers(params, o * grad_output_view->outer_stride * itemsize,
-                          o * input_view->outer_stride * itemsize,
-                          o * output_batch * itemsize));
-  }
+  RunBatchedGemm(device, params, *grad_output_view, *input_view);
 
   return grad_other;
 }

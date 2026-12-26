@@ -691,7 +691,6 @@ std::shared_ptr<Tensor> RepeatInterleaveBackward(
   core::cuda::DispatchCudaFunc<INFINI_ALL_NUMERIC_TYPES>(
       grad_output->Dtype(),
       [=]<typename T>() {
-        grad_input->Fill(0.0);
         T *grad_in_ptr = static_cast<T *>(grad_input->DataPtr());
         const T *grad_out_ptr = static_cast<const T *>(grad_output->DataPtr());
         if (strided) {

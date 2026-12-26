@@ -29,6 +29,8 @@ struct OpStrideRecord {
   uint64_t native = 0;
   uint64_t fallback = 0;
   uint64_t violation = 0;
+  uint64_t copies = 0;
+  uint64_t copy_bytes = 0;
   std::string last_reason;
   std::string last_layout;
 };
@@ -46,12 +48,16 @@ class StrideFeedback {
   static StrideFeedback &Instance();
 
   // 是否记录（默认 false，可用环境变量 INFINI_TRAIN_FEEDBACK 打开）。
-  bool enabled() const { return enabled_.load(std::memory_order_relaxed); }
+  bool enabled() const;
   void SetEnabled(bool enabled);
 
   void Record(const std::string &op, StrideSupport support,
               const std::string &reason = std::string(),
               const std::string &layout = std::string());
+
+  // Physical copies are independent of layout negotiation: a fallback may
+  // already have a record and explicit contiguous() is not a fallback.
+  void RecordCopy(const char *op, const Tensor &source, const char *reason);
 
   // 按算子名排序后返回快照，便于测试与报告导出。
   std::vector<OpStrideRecord> Snapshot() const;

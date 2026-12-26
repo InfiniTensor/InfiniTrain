@@ -1,3 +1,5 @@
+#include <stdint.h>
+
 #include <memory>
 #include <vector>
 
@@ -9,6 +11,10 @@
 #include "infini_train/include/tensor.h"
 
 #include "tests/common/test_utils.h"
+
+namespace infini_train {
+class Device;
+}
 
 using namespace infini_train;
 

@@ -1,11 +1,12 @@
 #include "infini_train/include/autograd/no_op.h"
 
+#include <stddef.h>
+
+#include <ostream>
 #include <string>
 
 #include "glog/logging.h"
 
-#include "infini_train/include/device.h"
-#include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
 
 namespace infini_train::autograd {
@@ -56,7 +57,8 @@ std::vector<std::shared_ptr<Tensor>> NoOp::Backward(
   // 副本，保证反向不会因为梯度的物理布局而失败（PyTorch 的 view 反向同理）。
   auto grad_input = grad_output->ViewLayout(input_dims_);
   if (grad_input == nullptr) {
-    grad_input = grad_output->Contiguous()->ViewLayout(input_dims_);
+    grad_input =
+        grad_output->ContiguousForOp("ViewBackward")->ViewLayout(input_dims_);
   }
   CHECK(grad_input != nullptr) << "NoOp/View: cannot restore gradient shape";
   return {grad_input};

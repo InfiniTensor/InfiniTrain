@@ -12,6 +12,7 @@
 #include <numeric>
 #include <sstream>
 #include <unordered_map>
+#include <utility>
 
 #include "Eigen/Dense"
 #include "glog/logging.h"
@@ -574,10 +575,13 @@ std::shared_ptr<Tensor> Tensor::Max(int64_t dim, bool keep_dim) {
 }
 
 std::vector<std::shared_ptr<Tensor>> Tensor::Split(int split_size, int dim) {
-  if (dim < 0) {
-    dim += dims_.size();
-  }
   return std::make_shared<autograd::Split>(split_size, dim)
+      ->Apply({shared_from_this()});
+}
+
+std::vector<std::shared_ptr<Tensor>> Tensor::SplitWithSizes(
+    const std::vector<int64_t> &sizes, int dim) {
+  return std::make_shared<autograd::Split>(sizes, dim)
       ->Apply({shared_from_this()});
 }
 
@@ -705,21 +709,24 @@ std::shared_ptr<Tensor> Tensor::Contiguous() {
       {shared_from_this()})[0];
 }
 
-std::shared_ptr<Tensor> Tensor::CopiedContiguous() const {
-  auto self = std::const_pointer_cast<Tensor>(shared_from_this());
+std::shared_ptr<Tensor> Tensor::CopiedContiguous(const char *op_name,
+                                                 const char *reason) const {
+  auto out = std::make_shared<Tensor>(dims_, dtype_, GetDevice());
+  if (NumElements() == 0) {
+    return out;
+  }
   if (IsContiguous()) {
-    auto out = std::make_shared<Tensor>(dims_, dtype_, GetDevice());
     const Device device = GetDevice();
     core::DeviceGuard guard(device);
     auto *impl = core::GetDeviceGuardImpl(device.type());
     impl->MemcpyAsync(out->DataPtr(), DataPtr(), SizeInBytes(),
                       core::MemcpyKind::kD2D, impl->GetStream(device));
-    return out;
+  } else {
+    auto kernel =
+        Dispatcher::Instance().GetKernel({GetDevice().type(), "StridedCopy"});
+    kernel.Call<void>(Detach(), out);
   }
-  auto out = std::make_shared<Tensor>(dims_, dtype_, GetDevice());
-  auto kernel =
-      Dispatcher::Instance().GetKernel({GetDevice().type(), "StridedCopy"});
-  kernel.Call<void>(self, out);
+  feedback::StrideFeedback::Instance().RecordCopy(op_name, *this, reason);
   return out;
 }
 
@@ -735,7 +742,7 @@ std::shared_ptr<Tensor> Tensor::ContiguousForOp(const char *op_name) const {
                     "kernel reads contiguous storage only",
                     feedback::DescribeLayout(*this));
   }
-  return CopiedContiguous();
+  return CopiedContiguous(op_name, "kernel reads contiguous storage only");
 }
 
 std::shared_ptr<Tensor> Tensor::AsStrided(const std::vector<int64_t> &dims,
@@ -783,6 +790,8 @@ std::vector<std::shared_ptr<Tensor>> Tensor::Chunk(int64_t chunks,
   const int64_t split_size = (dims_[dim] + chunks - 1) / chunks;
   return Split(split_size, static_cast<int>(dim));
 }
+
+bool Tensor::HasUniqueStorage() const { return buffer_.use_count() == 1; }
 
 bool Tensor::IsView() const {
   return storage_offset_ != 0 || !IsContiguous() ||
@@ -975,7 +984,8 @@ void Tensor::Backward(std::shared_ptr<Tensor> gradient, bool retain_graph,
         CHECK_EQ(dims_[idx], gradient->Dims()[idx]);
       }
     }
-    grad_fn_->BackwardPartial(gradient, output_idx_);
+    grad_fn_->PrepareBackward();
+    grad_fn_->BackwardPartial(std::move(gradient), output_idx_);
   }
 }
 

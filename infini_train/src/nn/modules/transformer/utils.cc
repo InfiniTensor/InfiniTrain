@@ -56,16 +56,25 @@ ApplyRotaryEmbedding(const std::shared_ptr<Tensor> &xq,
   auto cos = cos_sin->Slice(-1, 0, 1, 1)->Squeeze(-1);  // (1, T, 1, D/2)
   auto sin = cos_sin->Slice(-1, 1, 2, 1)->Squeeze(-1);  // (1, T, 1, D/2)
 
-  auto slice_pair = [rotary_interleaved](const std::shared_ptr<Tensor> &x) {
+  auto split_pair = [rotary_interleaved](const std::shared_ptr<Tensor> &x) {
     const auto dim = x->Dims().back();
+    CHECK_GT(dim, 0);
+    CHECK_EQ(dim % 2, 0);
     if (rotary_interleaved) {
-      return std::make_pair(x->Slice(-1, 0, dim, 2), x->Slice(-1, 1, dim, 2));
+      // Expose the even/odd pair as a dimension. Both halves are views and
+      // share one backward node, including on a padded QKV row.
+      auto shape = x->Dims();
+      shape.back() = dim / 2;
+      shape.push_back(2);
+      auto parts = x->View(shape)->Split(1, -1);
+      return std::make_pair(parts[0]->Squeeze(-1), parts[1]->Squeeze(-1));
     }
-    return std::make_pair(x->Slice(-1, 0, dim / 2), x->Slice(-1, dim / 2, dim));
+    auto parts = x->Split(dim / 2, -1);
+    return std::make_pair(parts[0], parts[1]);
   };
 
   auto rotate = [&](const std::shared_ptr<Tensor> &x) {
-    auto [left, right] = slice_pair(x);
+    auto [left, right] = split_pair(x);
     auto rotated_left = left * cos - right * sin;
     auto rotated_right = left * sin + right * cos;
     if (rotary_interleaved) {
