@@ -10,6 +10,15 @@ class HookHandle {
   virtual void Remove() = 0;
 };
 
+// Removing a hook leaves an empty slot so that other handles stay valid.
+template <typename HookType>
+bool HasActiveHooks(const std::vector<HookType> &hooks) {
+  for (const auto &hook : hooks) {
+    if (hook) return true;
+  }
+  return false;
+}
+
 template <typename HookType>
 class HookHandleImpl : public HookHandle {
  public:

@@ -49,6 +49,7 @@ class GlobalModuleHookRegistry {
       nn::Module *module,
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs,
       const std::vector<std::shared_ptr<Tensor>> &grad_inputs);
+  bool HasModuleHooks() const;
   bool HasModuleBackwardHooks() const;
 
  private:

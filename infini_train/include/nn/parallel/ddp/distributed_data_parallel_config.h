@@ -76,5 +76,9 @@ class DistributedDataParallelConfig {
 
   // Whether to pad bucket sizes to improve NCCL bus bandwidth utilization.
   bool pad_buckets_for_high_nccl_busbw = false;
+
+  // Opt in to the same 64-element gradient-view alignment at ZeRO-0.
+  // Useful when vectorized kernels write directly into the gradient bucket.
+  bool align_grad_views = false;
 };
 }  // namespace infini_train::nn::parallel

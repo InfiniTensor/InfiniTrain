@@ -1,11 +1,14 @@
+#include <stddef.h>
 #include <stdint.h>
 
+#include <initializer_list>
 #include <memory>
 #include <vector>
 
 #include "gtest/gtest.h"
 
 #include "infini_train/include/datatype.h"
+#include "infini_train/include/device.h"
 #include "infini_train/include/optimizer.h"
 #include "infini_train/include/tensor.h"
 
@@ -66,6 +69,85 @@ TEST_P(OptimizerStepTest, SGDMultiParams) {
   auto optimizer = std::make_shared<optimizers::SGD>(params, 0.01);
   EXPECT_NE(optimizer, nullptr);
   optimizer->ZeroGrad();
+}
+
+TEST_P(OptimizerStepTest, ScaledMomentumWithChangingGradients) {
+  // Cross the CUDA descriptor batch boundary and include vector tails.
+  auto device = GetDevice();
+  std::vector<std::shared_ptr<Tensor>> params;
+  for (int i = 0; i < 111; ++i) {
+    auto p = std::make_shared<Tensor>(std::vector<int64_t>{i % 2 ? 7 : 1027},
+                                      DataType::kFLOAT32, device, true);
+    p->Fill(2.f);
+    params.push_back(p);
+  }
+  optimizers::SGD opt(params, 0.25f, 0.5f, 0.125f);
+  auto lr = std::make_shared<Tensor>(std::vector<int64_t>{1},
+                                     DataType::kFLOAT32, device);
+  const float scale = device.IsCUDA() ? 128.f : 1.f;
+  float weight = 2.f, velocity = 0.f;
+  for (int step = 0; step < 2; ++step) {
+    float rate = step ? 0.125f : 0.25f;
+    float grad = step ? -0.25f : 1.f;
+    for (const auto &p : params) {
+      auto g = std::make_shared<Tensor>(p->Dims(), DataType::kFLOAT32, device);
+      g->Fill(grad * scale);
+      p->set_grad(g);
+    }
+    if (device.IsCUDA()) {
+      lr->Fill(rate);
+      opt.StepWithDeviceLR(lr, 1.f / scale);
+    } else {
+      opt.set_learning_rate(rate);
+      opt.Step();
+    }
+    velocity = 0.5f * velocity + grad + 0.125f * weight;
+    weight -= rate * velocity;
+    for (const auto &p : params) {
+      test::ExpectTensorFloatEqual(p, weight);
+      test::ExpectTensorFloatEqual(p->grad(), grad * scale);
+    }
+    opt.ZeroGrad(true);
+    for (const auto &p : params) EXPECT_EQ(p->grad(), nullptr);
+  }
+}
+
+TEST_P(OptimizerStepTest, DeviceSubsetsUpdateOnlyReadyGradients) {
+  auto device = GetDevice();
+  if (!device.IsCUDA()) GTEST_SKIP() << "requires device learning rate";
+  auto make = [&](int64_t size, float value) {
+    auto t = std::make_shared<Tensor>(std::vector<int64_t>{size},
+                                      DataType::kFLOAT32, device);
+    t->Fill(value);
+    return t;
+  };
+  // More than one descriptor batch, an unaligned tail and many chunks
+  // per block in the bounded grid. The middle parameter is ready last.
+  std::vector<std::shared_ptr<Tensor>> params;
+  std::vector<size_t> early;
+  for (size_t i = 0; i < 108; ++i) {
+    params.push_back(make(i == 0 ? 131075 : 7, 2.f));
+    if (i != 1) early.push_back(i);
+  }
+  optimizers::SGD opt(params, .25f, .5f, .125f);
+  auto lr = make(1, .25f), status = make(1, 3.f);
+  float weight = 2.f, velocity = 0.f;
+  for (float grad : {1.f, -.25f}) {
+    for (size_t i : early)
+      params[i]->set_grad(make(params[i]->Dims()[0], grad * 128.f));
+    opt.StepSubsetWithDeviceLR(early, lr, 1.f / 128, status, true);
+    test::ExpectTensorFloatEqual(params[1], weight);
+    params[1]->set_grad(make(7, grad * 128.f));
+    opt.StepSubsetWithDeviceLR({1}, lr, 1.f / 128, status);
+    velocity = .5f * velocity + grad + .125f * weight;
+    weight -= .25f * velocity;
+    for (const auto &p : params) {
+      test::ExpectTensorFloatEqual(p, weight);
+      test::ExpectTensorFloatEqual(p->grad(), grad * 128.f);
+    }
+    test::ExpectTensorFloatEqual(status, 3.f);
+    opt.ZeroGrad(true);
+  }
 }
 
 INFINI_TRAIN_REGISTER_TEST(OptimizerStepTest);

@@ -1,0 +1,98 @@
+[
+  {
+    "previous": "dwpre5",
+    "current": "ord7b",
+    "model": "mobilenetv2",
+    "precision": "fp32",
+    "log_events": {
+      "step": 7820,
+      "epoch": 20,
+      "eval": 20
+    },
+    "events_identical": true,
+    "training_digest": "2bf49a95b5e32689c55d8a6a0ac10a3be220af85867afa021d875428437b32ba",
+    "state_identical": true,
+    "state_count": 477,
+    "different": []
+  },
+  {
+    "previous": "pr7a",
+    "current": "ord7b",
+    "model": "resnet18",
+    "precision": "fp32",
+    "log_events": {
+      "step": 7820,
+      "epoch": 20,
+      "eval": 20
+    },
+    "events_identical": true,
+    "training_digest": "08a817d498232a8c5a9136983aeb72808b41572af569cc343c69af98193f867f",
+    "state_identical": true,
+    "state_count": 189,
+    "different": []
+  },
+  {
+    "previous": "str1",
+    "current": "ord7b",
+    "model": "mobilenetv2",
+    "precision": "bf16",
+    "log_events": {
+      "step": 7820,
+      "epoch": 20,
+      "eval": 20
+    },
+    "events_identical": true,
+    "training_digest": "7a9933bf4d87f3bb85a0ad83be44b83362b46265c0b0f48967fee91db82fb912",
+    "state_identical": true,
+    "state_count": 478,
+    "different": []
+  },
+  {
+    "previous": "str1",
+    "current": "ord7b",
+    "model": "mobilenetv2",
+    "precision": "fp16",
+    "log_events": {
+      "step": 7820,
+      "epoch": 20,
+      "eval": 20
+    },
+    "events_identical": true,
+    "training_digest": "04a1f38a7ee8d43e4544cf0f02490a0f804899070ca1a97bd341959099a56862",
+    "state_identical": true,
+    "state_count": 478,
+    "different": []
+  },
+  {
+    "previous": "wg2c",
+    "current": "ord7b",
+    "model": "resnet18",
+    "precision": "bf16",
+    "log_events": {
+      "step": 7820,
+      "epoch": 20,
+      "eval": 20
+    },
+    "events_identical": true,
+    "training_digest": "dbd7fc5ec82ab246b6d1556eee59a780cb03d72fb2da6979d995631c50467693",
+    "state_identical": true,
+    "state_count": 190,
+    "different": []
+  },
+  {
+    "previous": "wg2c",
+    "current": "ord7b",
+    "model": "resnet18",
+    "precision": "fp16",
+    "log_events": {
+      "step": 7820,
+      "epoch": 20,
+      "eval": 20
+    },
+    "events_identical": true,
+    "training_digest": "b9ad86985e329e4a0c430fa14d2b5541035a9a453cd9854e09eae14a076a00dd",
+    "state_identical": true,
+    "state_count": 190,
+    "different": []
+  }
+]

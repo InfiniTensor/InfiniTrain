@@ -310,12 +310,33 @@ std::shared_ptr<Tensor> AndForward(const std::shared_ptr<Tensor> &a,
 
 std::shared_ptr<Tensor> AddForward(const std::shared_ptr<Tensor> &a,
                                    const std::shared_ptr<Tensor> &b) {
+  // The residual branches have identical layouts. Skip the broadcast
+  // index calculation and virtual dispatch for each feature value.
+  if (a->Dims() == b->Dims() && a->Dtype() == DataType::kFLOAT32 &&
+      b->Dtype() == DataType::kFLOAT32) {
+    auto y = std::make_shared<Tensor>(a->Dims(), DataType::kFLOAT32);
+    const auto *x = static_cast<const float *>(a->DataPtr());
+    const auto *z = static_cast<const float *>(b->DataPtr());
+    auto *out = static_cast<float *>(y->DataPtr());
+    const size_t count = y->NumElements();
+    for (size_t i = 0; i < count; ++i) out[i] = x[i] + z[i];
+    return y;
+  }
   return BinaryForward(a, b, [](float x, float y) { return x + y; });
 }
 
 std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> AddBackward(
     const std::shared_ptr<Tensor> &grad_output,
     const std::vector<int64_t> &a_dims, const std::vector<int64_t> &b_dims) {
+  if (a_dims == b_dims && a_dims == grad_output->Dims() &&
+      grad_output->Dtype() == DataType::kFLOAT32) {
+    // Both branches can accumulate another gradient in place later.
+    auto da = std::make_shared<Tensor>(a_dims, DataType::kFLOAT32);
+    auto db = std::make_shared<Tensor>(b_dims, DataType::kFLOAT32);
+    da->CopyFrom(grad_output);
+    db->CopyFrom(grad_output);
+    return {da, db};
+  }
   return BinaryBackward(
       grad_output, nullptr, nullptr, a_dims, b_dims,
       [](float, float) { return 1.0f; }, [](float, float) { return 1.0f; });

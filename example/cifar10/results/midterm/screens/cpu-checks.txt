@@ -1,0 +1,19 @@
+InfiniTrain   /   T2-2-2   /   CIFAR-10          2026-12-22 15:15 UTC
+Sources  sha256   8c2b3771f7ceba815339b742c9b5c679
+cifar10  sha256   2153235183a594af741f0c19f2924ee5
+Apple M5 Pro arm64 macOS 26.6.2
+------------------------------------------------------------------------
+PyTorch 2.15.0  | FP32 | threads 1 | cpu
+100% tests passed, 0 tests failed out of 334
+Total Test time (real) =   2.79 sec
+CTest skipped 24
+Alignment comparisons 10964 | outside tolerance 0
+DDP    same inputs | tensors 62 | max abs 0.0
+DDP    weighted [3, 2] | max abs 2.98023224e-08
+Ranks  [25000, 25000] | union 50000 | intersection 0
+Tail   [40, 40] | identical rank gradients True
+Checkpoint / exact state, losses and indices
+  resnet18      world=1    True   True   True
+  resnet18      world=2    True   True   True
+  mobilenetv2   world=1    True   True   True
+  mobilenetv2   world=2    True   True   True
