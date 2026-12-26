@@ -112,6 +112,56 @@ void SGD::InitMomentumBuffers() {
 }
 
 void SGD::Step() {
+  if (params_.empty()) {
+    return;
+  }
+  const auto first_dev = params_[0]->GetDevice();
+  if (params_.size() > 1 &&
+      Dispatcher::Instance().HasKernel(
+          {first_dev.type(), "SgdAccumulateGradMultiTensor"})) {
+    bool can_fuse = true;
+    std::vector<std::shared_ptr<Tensor>> grads;
+    std::vector<std::shared_ptr<Tensor>> active_params;
+    std::vector<std::shared_ptr<Tensor>> active_bufs;
+    grads.reserve(params_.size());
+    active_params.reserve(params_.size());
+    if (momentum_ != 0.0f) {
+      active_bufs.reserve(params_.size());
+    }
+    for (size_t i = 0; i < params_.size(); ++i) {
+      auto &param = params_[i];
+      if (!param->grad()) {
+        LOG(INFO) << "Skipping param with null grad.";
+        continue;
+      }
+      if (param->GetDevice() != first_dev ||
+          param->Dtype() != DataType::kFLOAT32 ||
+          param->grad()->Dtype() != DataType::kFLOAT32) {
+        can_fuse = false;
+        break;
+      }
+      grads.push_back(param->grad());
+      active_params.push_back(param);
+      if (momentum_ != 0.0f) {
+        active_bufs.push_back(momentum_buffers_[i]);
+      }
+    }
+    if (can_fuse && !active_params.empty()) {
+      core::DeviceGuard guard(first_dev);
+      auto kernel = Dispatcher::Instance().GetKernel(
+          {first_dev.type(), "SgdAccumulateGradMultiTensor"});
+      const auto &c_grads = grads;
+      const auto &c_params = active_params;
+      const auto &c_bufs = active_bufs;
+      kernel.Call<void, const std::vector<std::shared_ptr<Tensor>> &,
+                  const std::vector<std::shared_ptr<Tensor>> &,
+                  const std::vector<std::shared_ptr<Tensor>> &, float, float,
+                  float>(c_grads, c_params, c_bufs, learning_rate_, momentum_,
+                         weight_decay_);
+      return;
+    }
+  }
+
   for (size_t i = 0; i < params_.size(); ++i) {
     auto &param = params_[i];
     if (!param->grad()) {
