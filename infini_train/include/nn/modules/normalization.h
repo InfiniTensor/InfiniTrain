@@ -8,6 +8,10 @@
 #include "infini_train/include/device.h"
 #include "infini_train/include/nn/modules/module.h"
 
+namespace infini_train::autograd {
+enum class BatchNormAct : int8_t;
+}  // namespace infini_train::autograd
+
 namespace infini_train {
 class Tensor;
 }  // namespace infini_train
@@ -57,6 +61,9 @@ class BatchNorm2d : public CloneableModule<BatchNorm2d> {
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
+  std::vector<std::shared_ptr<Tensor>> ForwardWithAct(
+      const std::vector<std::shared_ptr<Tensor>> &input_tensors,
+      autograd::BatchNormAct act);
 
   int64_t num_features() const;
   float eps() const;
