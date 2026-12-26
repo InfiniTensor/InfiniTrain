@@ -1,4 +1,7 @@
+#include <algorithm>
 #include <cstddef>
+#include <cstdint>
+#include <numeric>
 
 #include <cub/warp/warp_reduce.cuh>
 
@@ -2018,9 +2021,73 @@ std::shared_ptr<Tensor> AddForward(const std::shared_ptr<Tensor> &a,
            , INFINI_ALL_FLOATING_TYPES)
 }
 
+// A contiguous right-aligned suffix is a matrix of repeated rows. One
+// block owns each tile of columns, so grad_b never needs an atomic add.
+template <typename T>
+__global__ void AddBackwardSuffixKernel(const T *grad, T *grad_a, T *grad_b,
+                                        int64_t rows, int64_t width) {
+  __shared__ float sums[8][32];
+  const int x = threadIdx.x;
+  const int y = threadIdx.y;
+  const int64_t col = static_cast<int64_t>(blockIdx.x) * blockDim.x + x;
+  float sum = 0.0f;
+  if (col < width) {
+    for (int64_t r = y; r < rows; r += blockDim.y) {
+      const int64_t i = r * width + col;
+      const T value = grad[i];
+      grad_a[i] = value;
+      sum += common::cuda::Cast<float>(value);
+    }
+  }
+  sums[y][x] = sum;
+  __syncthreads();
+  if (y == 0 && col < width) {
+    for (int i = 1; i < blockDim.y; ++i) {
+      sum += sums[i][x];
+    }
+    grad_b[col] = common::cuda::Cast<T>(sum);
+  }
+}
+
 std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> AddBackward(
     const std::shared_ptr<Tensor> &grad_output,
     const std::vector<int64_t> &a_dims, const std::vector<int64_t> &b_dims) {
+  const auto dtype = grad_output->Dtype();
+  if (!b_dims.empty() && b_dims.size() < a_dims.size() &&
+      std::equal(b_dims.rbegin(), b_dims.rend(), a_dims.rbegin()) &&
+      grad_output->Dims() == a_dims && grad_output->IsContiguous() &&
+      grad_output->NumElements() > 0 &&
+      (dtype == DataType::kFLOAT32 || dtype == DataType::kBFLOAT16)) {
+    const int64_t width = std::accumulate(
+        b_dims.begin(), b_dims.end(), int64_t{1}, std::multiplies<int64_t>());
+    const int64_t rows = grad_output->NumElements() / width;
+    // Keep narrow or very tall reductions on the general parallel path.
+    if (width >= 32 && width <= INT32_MAX && rows > 1 && rows <= 8192) {
+      const auto device = grad_output->GetDevice();
+      auto grad_a = std::make_shared<Tensor>(a_dims, dtype, device);
+      auto grad_b = std::make_shared<Tensor>(b_dims, dtype, device);
+      const auto stream =
+          dynamic_cast<core::cuda::CudaStream *>(
+              core::GetDeviceGuardImpl(device.type())->GetStream(device))
+              ->cuda_stream();
+      auto launch = [&]<typename T>() {
+        AddBackwardSuffixKernel<<<CEIL_DIV(width, 32), dim3(32, 8), 0,
+                                  stream>>>(
+            static_cast<const T *>(grad_output->DataPtr()),
+            static_cast<T *>(grad_a->DataPtr()),
+            static_cast<T *>(grad_b->DataPtr()), rows, width);
+      };
+      if (dtype == DataType::kFLOAT32) {
+        launch.template operator()<float>();
+      } else {
+        launch.template operator()<nv_bfloat16>();
+      }
+      CUDA_CHECK(cudaGetLastError());
+      RecordNativeStride("ElementwiseBinaryBackward", *grad_output,
+                         "suffix add reduction");
+      return {grad_a, grad_b};
+    }
+  }
   auto fn = [] __device__(auto x, auto y) { return decltype(x){1}; };
   return BinaryBackward(grad_output, nullptr, nullptr, a_dims, b_dims, fn, fn);
 }

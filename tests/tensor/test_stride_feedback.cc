@@ -13,9 +13,11 @@
 #include "gtest/gtest.h"
 
 #include "infini_train/include/autograd/activations.h"
+#include "infini_train/include/autograd/elementwise.h"
 #include "infini_train/include/autograd/linear.h"
 #include "infini_train/include/autograd/matmul.h"
 #include "infini_train/include/autograd/normalization.h"
+#include "infini_train/include/autograd/sparse.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/feedback.h"
@@ -580,6 +582,78 @@ TEST_P(StrideCoreOpTest, PartialSplitIgnoresUnreachableConsumers) {
   test::ExpectTensorFloatEqual(input->grad(), {0, 0, 0, 4, 0, 0, 0, 2, 6, 0});
   test::ExpectTensorFloatEqual(seed, {0, 2, 1, 3});
   EXPECT_TRUE(unused->requires_grad());
+}
+
+TEST_P(StrideCoreOpTest, AddBackwardReducesWholeSuffixWithOffset) {
+  SKIP_CPU();
+  // Exercise [B,T,C]+[C] and [B,T,C]+[T,C], including a partial warp.
+  const std::vector<int64_t> shape{3, 5, 37};
+  for (auto dtype : {DataType::kFLOAT32, DataType::kBFLOAT16}) {
+    for (const auto &suffix :
+         {std::vector<int64_t>{37}, std::vector<int64_t>{5, 37}}) {
+      auto a = std::make_shared<Tensor>(shape, dtype, GetDevice(), true);
+      auto b = std::make_shared<Tensor>(suffix, dtype, GetDevice(), true);
+      a->Fill(0.0f);
+      b->Fill(0.0f);
+      std::vector<float> values(4 * 5 * 37);
+      for (size_t i = 0; i < values.size(); ++i) {
+        values[i] = static_cast<int>(i % 11) - 5;
+      }
+      auto padded = std::make_shared<Tensor>(values.data(),
+                                             std::vector<int64_t>{4, 5, 37},
+                                             DataType::kFLOAT32, GetDevice());
+      auto grad = std::make_shared<Tensor>(padded->To(dtype))->Narrow(0, 1, 3);
+      auto add = std::make_shared<autograd::Add>();
+      add->Apply({a, b});
+      const auto grads = add->Backward({grad});
+      ASSERT_EQ(grads.size(), 2u);
+      EXPECT_NE(grads[0]->DataPtr(), grad->DataPtr());
+      EXPECT_EQ(grads[1]->Dims(), suffix);
+      std::vector<float> expected_a(values.begin() + 5 * 37, values.end());
+      std::vector<float> expected_b(b->NumElements());
+      for (size_t i = 0; i < expected_a.size(); ++i) {
+        expected_b[i % expected_b.size()] += expected_a[i];
+      }
+      EXPECT_EQ(
+          Flatten(std::make_shared<Tensor>(grads[0]->To(DataType::kFLOAT32))),
+          expected_a);
+      EXPECT_EQ(
+          Flatten(std::make_shared<Tensor>(grads[1]->To(DataType::kFLOAT32))),
+          expected_b);
+    }
+  }
+}
+
+TEST_P(StrideCoreOpTest, EmbeddingBackwardAccumulatesRepeatedTokenRows) {
+  SKIP_CPU();
+  // First and last token repeat across warps; width exceeds one block.
+  constexpr int width = 259;
+  for (int count : {7, 256, 257}) {
+    std::vector<int64_t> ids(count);
+    std::vector<float> expected(6 * width);
+    std::vector<float> values(count * width);
+    for (int r = 0; r < count; ++r) {
+      ids[r] = r == count - 1 ? 0 : r % 5;
+      for (int c = 0; c < width; ++c) {
+        const float v = (r + c) % 7 - 3;
+        values[r * width + c] = v;
+        expected[ids[r] * width + c] += v;
+      }
+    }
+    Tensor host_ids({1, count}, DataType::kINT64);
+    std::copy(ids.begin(), ids.end(),
+              static_cast<int64_t *>(host_ids.DataPtr()));
+    auto indices = std::make_shared<Tensor>(host_ids.To(GetDevice()));
+    auto weight = MakeArange({6, width}, GetDevice())->RequiresGrad();
+    auto grad = std::make_shared<Tensor>(values.data(),
+                                         std::vector<int64_t>{1, count, width},
+                                         DataType::kFLOAT32, GetDevice());
+    auto embedding = std::make_shared<autograd::Embedding>();
+    embedding->Apply({indices, weight});
+    const auto grads = embedding->Backward({grad});
+    ASSERT_EQ(grads.size(), 2u);
+    EXPECT_EQ(Flatten(grads[1]), expected);
+  }
 }
 
 TEST_P(StrideCoreOpTest, ConcatPacksStridedHeadsWithoutCopies) {
