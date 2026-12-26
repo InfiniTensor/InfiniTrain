@@ -1,6 +1,5 @@
 #include "infini_train/include/autograd/pooling.h"
 
-#include <ostream>
 #include <utility>
 
 #include "glog/logging.h"

@@ -73,15 +73,18 @@ std::vector<std::shared_ptr<Tensor>> Conv2d::Forward(
   CHECK(input_tensors.size() == 2U || input_tensors.size() == 3U);
   auto input = nn::EnsureContiguous(input_tensors[0]);
   auto weight = nn::EnsureContiguous(input_tensors[1]);
-  std::shared_ptr<Tensor> bias =
-      input_tensors.size() == 3U ? nn::EnsureContiguous(input_tensors[2])
-                                 : nullptr;
+  std::shared_ptr<Tensor> bias = input_tensors.size() == 3U
+                                     ? nn::EnsureContiguous(input_tensors[2])
+                                     : nullptr;
 
   const auto in_shape = nn::ValidateNCHW(input, "Conv2d");
   const auto &w_dims = weight->Dims();
-  CHECK_EQ(w_dims.size(), 4U) << "Conv2d weight must be 4D [C_out, C_in/g, kH, kW]";
-  CHECK_EQ(in_shape.c % groups_, 0) << "Conv2d in_channels must be divisible by groups";
-  CHECK_EQ(w_dims[0] % groups_, 0) << "Conv2d out_channels must be divisible by groups";
+  CHECK_EQ(w_dims.size(), 4U)
+      << "Conv2d weight must be 4D [C_out, C_in/g, kH, kW]";
+  CHECK_EQ(in_shape.c % groups_, 0)
+      << "Conv2d in_channels must be divisible by groups";
+  CHECK_EQ(w_dims[0] % groups_, 0)
+      << "Conv2d out_channels must be divisible by groups";
   CHECK_EQ(w_dims[1], in_shape.c / groups_)
       << "Conv2d weight dim[1] mismatch with in_channels / groups";
   if (bias != nullptr) {
@@ -129,9 +132,9 @@ std::vector<std::shared_ptr<Tensor>> Conv2d::Backward(
       !ctx_.needs_input_grad().empty() && ctx_.needs_input_grad()[0];
   const bool need_grad_weight =
       ctx_.needs_input_grad().size() > 1U && ctx_.needs_input_grad()[1];
-  const bool need_grad_bias =
-      has_bias_ && ctx_.needs_input_grad().size() > 2U &&
-      ctx_.needs_input_grad()[2];
+  const bool need_grad_bias = has_bias_ &&
+                              ctx_.needs_input_grad().size() > 2U &&
+                              ctx_.needs_input_grad()[2];
 
   std::shared_ptr<Tensor> grad_input = nullptr;
   std::shared_ptr<Tensor> grad_weight = nullptr;
