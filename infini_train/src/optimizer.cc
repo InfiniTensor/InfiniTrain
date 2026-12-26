@@ -4,11 +4,12 @@
 
 #include <algorithm>
 #include <functional>
-#include <iterator>
 #include <memory>
+#include <numeric>
 #include <ostream>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "glog/logging.h"
@@ -84,21 +85,82 @@ void Optimizer::set_initial_learning_rate(float lr) {
 namespace optimizers {
 namespace {
 
+// The smallest active stride describes a run, even for transposed slices.
+// All other axes move the run by a multiple of the outer period.
+struct StorageRuns {
+  size_t start;
+  size_t step = 0;
+  size_t last = 0;
+  size_t period = 0;
+};
+
+StorageRuns DescribeRuns(const Tensor &tensor) {
+  StorageRuns runs{tensor.StorageOffset()};
+  for (size_t axis = 0; axis < tensor.Dims().size(); ++axis) {
+    const auto size = tensor.Dims()[axis];
+    const auto stride = static_cast<size_t>(tensor.Strides()[axis]);
+    if (size <= 1 || stride == 0) {
+      continue;
+    }
+    if (!runs.step || stride < runs.step) {
+      runs.period = std::gcd(runs.period, runs.step);
+      runs.step = stride;
+      runs.last = (size - 1) * stride;
+    } else {
+      runs.period = std::gcd(runs.period, stride);
+    }
+  }
+  return runs;
+}
+
+bool DisjointRuns(const Tensor &a, const Tensor &b) {
+  if (a.Dtype() != b.Dtype()) {
+    return false;
+  }
+  auto left = DescribeRuns(a);
+  auto right = DescribeRuns(b);
+  if (left.start > right.start) {
+    std::swap(left, right);
+  }
+  const auto period = std::gcd(left.period, right.period);
+  const auto gap = right.start - left.start;
+  if (!period) {
+    const auto step = std::gcd(left.step, right.step);
+    return step && gap % step != 0;
+  }
+
+  // Project both runs into a common row starting at a. If either wraps,
+  // leave the conflict unresolved. Otherwise disjoint spans or different
+  // column residues prove safety, including odd-width rows.
+  const auto start = gap % period;
+  const auto step_a = left.step % period;
+  const auto step_b = right.step % period;
+  const auto last_a = step_a ? left.last : 0;
+  const auto last_b = step_b ? right.last : 0;
+  if (last_a >= period || last_b >= period - start) {
+    return false;
+  }
+  const auto step = std::gcd(step_a, step_b);
+  return last_a < start || (step && start % step != 0);
+}
+
 void CheckParameterWrites(const std::vector<std::shared_ptr<Tensor>> &params) {
   struct WriteRange {
-    const TensorBuffer *storage;
+    const Tensor *tensor;
     size_t begin;
     size_t end;
+    size_t max_end;
   };
   const auto range_of = [](const Tensor &tensor) {
     const auto begin =
         tensor.StorageOffset() * kDataTypeToSize.at(tensor.Dtype());
-    return WriteRange{tensor.StorageIdentity(), begin,
-                      begin + tensor.StorageSpanBytes()};
+    const auto end = begin + tensor.StorageSpanBytes();
+    return WriteRange{&tensor, begin, end, end};
   };
   const auto starts_before = [](const WriteRange &a, const WriteRange &b) {
-    if (a.storage != b.storage) {
-      return std::less<const TensorBuffer *>{}(a.storage, b.storage);
+    if (!a.tensor->SharesStorage(*b.tensor)) {
+      return std::less<const TensorBuffer *>{}(a.tensor->StorageIdentity(),
+                                               b.tensor->StorageIdentity());
     }
     return a.begin < b.begin;
   };
@@ -115,14 +177,29 @@ void CheckParameterWrites(const std::vector<std::shared_ptr<Tensor>> &params) {
   }
 
   std::sort(ranges.begin(), ranges.end(), starts_before);
+  // Adjacent columns can have intersecting spans. Keep a prefix maximum
+  // per storage so that neither a write nor a gradient misses an earlier row.
+  const auto conflicts = [&](const WriteRange &access, size_t limit) {
+    while (limit > 0) {
+      const auto &write = ranges[--limit];
+      if (!access.tensor->SharesStorage(*write.tensor) ||
+          write.max_end <= access.begin) {
+        break;
+      }
+      if (write.end > access.begin &&
+          !DisjointRuns(*write.tensor, *access.tensor)) {
+        return true;
+      }
+    }
+    return false;
+  };
   for (size_t i = 1; i < ranges.size(); ++i) {
+    auto &current = ranges[i];
     const auto &previous = ranges[i - 1];
-    const auto &current = ranges[i];
-    if (previous.storage == current.storage) {
-      CHECK_LE(previous.end, current.begin)
-          << "Optimizer parameters may overlap in shared storage. "
-          << "Byte ranges [" << previous.begin << ", " << previous.end
-          << ") and [" << current.begin << ", " << current.end << ")";
+    if (previous.tensor->SharesStorage(*current.tensor)) {
+      CHECK(!conflicts(current, i))
+          << "Optimizer parameters may overlap in shared storage";
+      current.max_end = std::max(previous.max_end, current.end);
     }
   }
 
@@ -138,17 +215,25 @@ void CheckParameterWrites(const std::vector<std::shared_ptr<Tensor>> &params) {
       continue;
     }
     const auto read = range_of(*grad);
-    const WriteRange read_end{read.storage, read.end, read.end};
-    // Writes on this storage are disjoint. Only the last write starting
-    // before the end of the gradient can establish an overlap.
+    const WriteRange read_end{read.tensor, read.end, read.end, read.end};
     const auto next =
         std::lower_bound(ranges.begin(), ranges.end(), read_end, starts_before);
-    if (next != ranges.begin()) {
-      const auto &last = *std::prev(next);
-      CHECK(last.storage != read.storage || last.end <= read.begin)
-          << "Optimizer gradient may overlap a parameter write";
-    }
+    CHECK(!conflicts(read, next - ranges.begin()))
+        << "Optimizer gradient may overlap a parameter write";
   }
+}
+
+std::shared_ptr<Tensor> UpdateTarget(const KernelFunction &kernel, size_t index,
+                                     const std::shared_ptr<Tensor> &param,
+                                     const char *name) {
+  if (param->IsContiguous() || (!ForceContiguousInputs() &&
+                                kernel.SupportsStridedWrite(index, *param))) {
+    return param;
+  }
+  RecordStrideFeedback(
+      name, index, *param, StridePath::kMaterialized,
+      "optimizer updates a contiguous copy and writes it back");
+  return param->ContiguousCopy();
 }
 
 }  // namespace
@@ -170,9 +255,9 @@ void SGD::Step() {
     }
     auto device = param->GetDevice();
     core::DeviceGuard guard(device);
-    auto kernel =
+    const auto &kernel =
         Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
-    auto update = param->IsContiguous() ? param : param->ContiguousCopy();
+    auto update = UpdateTarget(kernel, 2, param, "AccumulateGrad");
     kernel.Call<void>(param->grad(), -learning_rate_, update);
     if (update.get() != param.get()) {
       param->CopyFrom(*update);
@@ -243,9 +328,9 @@ void Adam::Step() {
 
     auto device = param->GetDevice();
     core::DeviceGuard guard(device);
-    auto kernel =
+    const auto &kernel =
         Dispatcher::Instance().GetKernel({device.type(), "AdamAccumulateGrad"});
-    auto update = param->IsContiguous() ? param : param->ContiguousCopy();
+    auto update = UpdateTarget(kernel, 1, param, "AdamAccumulateGrad");
     kernel.Call<void>(grad, update, m, v, learning_rate_, beta1_, beta2_, eps_,
                       t_);
     if (update.get() != param.get()) {

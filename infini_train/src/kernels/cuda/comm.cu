@@ -44,7 +44,7 @@ std::vector<std::shared_ptr<Tensor>> ReduceAddCoalesced(
   // other kernel calls
   //            between GetKernel and kernel.Call, otherwise ProfileContext
   //            would be tainted
-  auto kernel =
+  const auto &kernel =
       Dispatcher::Instance().GetKernel({destination.type(), "AccumulateGrad"});
   for (int i = 0; i < grads.size(); ++i) {
     for (int j = 0; j < grads[i].size(); ++j) {

@@ -179,6 +179,6 @@ std::vector<std::shared_ptr<Tensor>> StackBackward(
 REGISTER_KERNEL(Device::DeviceType::kCUDA, StackForward, StackForward)
 REGISTER_KERNEL_WITH_LAYOUT(Device::DeviceType::kCUDA, StackBackward,
                             StackBackward, OperandLayout::kContiguous,
-                            OperandLayout::kContiguous, OperandLayout::kStrided)
+                            OperandLayout::kContiguous, OperandLayout::kIndexed)
 
 }  // namespace infini_train::kernels::cuda

@@ -14,6 +14,7 @@
 #include "infini_train/include/tensor.h"
 
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
+#include "infini_train/src/kernels/common/strided_layout.h"
 #include "infini_train/src/kernels/cuda/common/gemm_layout.cuh"
 #include "infini_train/src/kernels/cuda/common/strided_index.cuh"
 #include "infini_train/src/tensor_view_options.h"
@@ -35,12 +36,6 @@ struct __align__(sizeof(T) * N) aligned_vector {
 // float → 4, bf16/half → 8, double → 2.
 template <typename T>
 constexpr int kVecSize = 16 / sizeof(T);
-
-// Maximum number of dimensions supported by the broadcast metadata.
-// Real-world tensors in this codebase top out at 4-5 dims, so 8 leaves
-// comfortable headroom while keeping the struct under the 4 KB CUDA kernel
-// parameter limit.
-constexpr int kMaxBroadcastDims = 8;
 
 // POD metadata for broadcast kernels. Passed by value into __global__ kernels
 // so the data lives in CUDA kernel parameter memory (constant cache) instead of
@@ -1683,52 +1678,52 @@ constexpr auto kPointwiseInput = OperandLayout::kStrided;
   REGISTER_KERNEL_WITH_LAYOUT(Device::DeviceType::kCUDA, name, name, \
                               __VA_ARGS__)
 
-REGISTER_CUDA_ELEMENTWISE_KERNEL(NegForward, kPointwiseInput)
+REGISTER_CUDA_ELEMENTWISE_KERNEL(NegForward, OperandLayout::kIndexed)
 REGISTER_CUDA_ELEMENTWISE_KERNEL(NegBackward)
-REGISTER_CUDA_ELEMENTWISE_KERNEL(ReciprocalForward, kPointwiseInput)
+REGISTER_CUDA_ELEMENTWISE_KERNEL(ReciprocalForward, OperandLayout::kIndexed)
 REGISTER_CUDA_ELEMENTWISE_KERNEL(ReciprocalBackward)
-REGISTER_CUDA_ELEMENTWISE_KERNEL(SinForward, kPointwiseInput)
+REGISTER_CUDA_ELEMENTWISE_KERNEL(SinForward, OperandLayout::kIndexed)
 REGISTER_CUDA_ELEMENTWISE_KERNEL(SinBackward)
-REGISTER_CUDA_ELEMENTWISE_KERNEL(CosForward, kPointwiseInput)
+REGISTER_CUDA_ELEMENTWISE_KERNEL(CosForward, OperandLayout::kIndexed)
 REGISTER_CUDA_ELEMENTWISE_KERNEL(CosBackward)
-REGISTER_CUDA_ELEMENTWISE_KERNEL(TanhForward, kPointwiseInput)
+REGISTER_CUDA_ELEMENTWISE_KERNEL(TanhForward, OperandLayout::kIndexed)
 REGISTER_CUDA_ELEMENTWISE_KERNEL(TanhBackward)
-REGISTER_CUDA_ELEMENTWISE_KERNEL(PowForward, kPointwiseInput)
+REGISTER_CUDA_ELEMENTWISE_KERNEL(PowForward, OperandLayout::kIndexed)
 REGISTER_CUDA_ELEMENTWISE_KERNEL(PowBackward, OperandLayout::kContiguous,
-                                 kPointwiseInput)
-REGISTER_CUDA_ELEMENTWISE_KERNEL(RsqrtForward, kPointwiseInput)
+                                 OperandLayout::kIndexed)
+REGISTER_CUDA_ELEMENTWISE_KERNEL(RsqrtForward, OperandLayout::kIndexed)
 REGISTER_CUDA_ELEMENTWISE_KERNEL(RsqrtBackward)
-REGISTER_CUDA_ELEMENTWISE_KERNEL(ExpForward, kPointwiseInput)
+REGISTER_CUDA_ELEMENTWISE_KERNEL(ExpForward, OperandLayout::kIndexed)
 REGISTER_CUDA_ELEMENTWISE_KERNEL(ExpBackward)
-REGISTER_CUDA_ELEMENTWISE_KERNEL(LogForward, kPointwiseInput)
+REGISTER_CUDA_ELEMENTWISE_KERNEL(LogForward, OperandLayout::kIndexed)
 REGISTER_CUDA_ELEMENTWISE_KERNEL(LogBackward)
 REGISTER_CUDA_ELEMENTWISE_KERNEL(EqualsForward, kPointwiseInput,
                                  kPointwiseInput)
-REGISTER_CUDA_ELEMENTWISE_KERNEL(EqualsScalarForward, kPointwiseInput)
+REGISTER_CUDA_ELEMENTWISE_KERNEL(EqualsScalarForward, OperandLayout::kIndexed)
 REGISTER_CUDA_ELEMENTWISE_KERNEL(LtForward, kPointwiseInput, kPointwiseInput)
-REGISTER_CUDA_ELEMENTWISE_KERNEL(LtScalarForward, kPointwiseInput)
+REGISTER_CUDA_ELEMENTWISE_KERNEL(LtScalarForward, OperandLayout::kIndexed)
 REGISTER_CUDA_ELEMENTWISE_KERNEL(LeForward, kPointwiseInput, kPointwiseInput)
-REGISTER_CUDA_ELEMENTWISE_KERNEL(LeScalarForward, kPointwiseInput)
+REGISTER_CUDA_ELEMENTWISE_KERNEL(LeScalarForward, OperandLayout::kIndexed)
 REGISTER_CUDA_ELEMENTWISE_KERNEL(GtForward, kPointwiseInput, kPointwiseInput)
-REGISTER_CUDA_ELEMENTWISE_KERNEL(GtScalarForward, kPointwiseInput)
+REGISTER_CUDA_ELEMENTWISE_KERNEL(GtScalarForward, OperandLayout::kIndexed)
 REGISTER_CUDA_ELEMENTWISE_KERNEL(GeForward, kPointwiseInput, kPointwiseInput)
-REGISTER_CUDA_ELEMENTWISE_KERNEL(GeScalarForward, kPointwiseInput)
+REGISTER_CUDA_ELEMENTWISE_KERNEL(GeScalarForward, OperandLayout::kIndexed)
 REGISTER_CUDA_ELEMENTWISE_KERNEL(OrForward, kPointwiseInput, kPointwiseInput)
 REGISTER_CUDA_ELEMENTWISE_KERNEL(AndForward, kPointwiseInput, kPointwiseInput)
 REGISTER_CUDA_ELEMENTWISE_KERNEL(AddForward, kPointwiseInput, kPointwiseInput)
 REGISTER_CUDA_ELEMENTWISE_KERNEL(AddBackward)
-REGISTER_CUDA_ELEMENTWISE_KERNEL(AddScalarForward, kPointwiseInput)
+REGISTER_CUDA_ELEMENTWISE_KERNEL(AddScalarForward, OperandLayout::kIndexed)
 REGISTER_CUDA_ELEMENTWISE_KERNEL(AddScalarBackward)
 REGISTER_CUDA_ELEMENTWISE_KERNEL(SubForward, kPointwiseInput, kPointwiseInput)
 REGISTER_CUDA_ELEMENTWISE_KERNEL(SubBackward)
 REGISTER_CUDA_ELEMENTWISE_KERNEL(MulForward, kPointwiseInput, kPointwiseInput)
 REGISTER_CUDA_ELEMENTWISE_KERNEL(MulBackward, OperandLayout::kContiguous,
                                  OperandLayout::kTypePromotion)
-REGISTER_CUDA_ELEMENTWISE_KERNEL(MulScalarForward, kPointwiseInput)
+REGISTER_CUDA_ELEMENTWISE_KERNEL(MulScalarForward, OperandLayout::kIndexed)
 REGISTER_CUDA_ELEMENTWISE_KERNEL(MulScalarBackward)
 REGISTER_CUDA_ELEMENTWISE_KERNEL(DivForward, kPointwiseInput, kPointwiseInput)
 REGISTER_CUDA_ELEMENTWISE_KERNEL(DivBackward)
-REGISTER_CUDA_ELEMENTWISE_KERNEL(SigmoidForward, kPointwiseInput)
+REGISTER_CUDA_ELEMENTWISE_KERNEL(SigmoidForward, OperandLayout::kIndexed)
 REGISTER_CUDA_ELEMENTWISE_KERNEL(SigmoidBackward)
 
 #undef REGISTER_CUDA_ELEMENTWISE_KERNEL

@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -15,7 +16,63 @@
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
 
+#include "infini_train/src/kernels/common/strided_layout.h"
+
 namespace infini_train {
+namespace {
+
+// Preserve logical iteration order, including when just one operand is
+// broadcast. A common dense suffix can be copied in a single transaction.
+size_t CommonRunLength(const Tensor &dst, const Tensor &src) {
+  size_t run = 1;
+  for (size_t axis = dst.Dims().size(); axis-- > 0;) {
+    if (dst.Dims()[axis] == 1) {
+      continue;
+    }
+    if (dst.Strides()[axis] != run || src.Strides()[axis] != run) {
+      break;
+    }
+    run *= dst.Dims()[axis];
+  }
+  return run;
+}
+
+void CopyStrided(const KernelFunction &kernel, Tensor &dst, const Tensor &src) {
+  constexpr auto rank = kernels::kMaxStridedRank;
+  const auto &dims = dst.Dims();
+  if (dims.size() <= rank ||
+      (dst.GetDevice().IsCUDA() && kernels::FitsStridedIndex(dst) &&
+       kernels::FitsStridedIndex(src))) {
+    kernel.Call<void, Tensor &, const Tensor &>(dst, src);
+    return;
+  }
+
+  // Bound each launch by the kernel's index capacity. Calculate the two
+  // offsets separately since the leading dimensions can have different strides.
+  RecordStrideFeedback("CopyFrom", 0, src, StridePath::kDirect,
+                       "rank exceeds index capacity, copying by subview");
+  std::vector<int64_t> shape, dst_strides, src_strides;
+  // Ignore singletons so trailing size-one axes never force scalar launches.
+  for (size_t axis = dims.size(); axis-- > 0 && shape.size() < rank;) {
+    if (dims[axis] > 1) {
+      shape.push_back(dims[axis]);
+      dst_strides.push_back(dst.Strides()[axis]);
+      src_strides.push_back(src.Strides()[axis]);
+    }
+  }
+  std::reverse(shape.begin(), shape.end());
+  std::reverse(dst_strides.begin(), dst_strides.end());
+  std::reverse(src_strides.begin(), src_strides.end());
+  const auto width = kDataTypeToSize.at(dst.Dtype());
+  for (size_t i = 0; i < dst.NumElements();) {
+    Tensor output(dst, dst.LogicalOffset(i) * width, shape, dst_strides);
+    Tensor input(src, src.LogicalOffset(i) * width, shape, src_strides);
+    kernel.Call<void, Tensor &, const Tensor &>(output, input);
+    i += output.NumElements();
+  }
+}
+
+}  // namespace
 
 Tensor Tensor::To(Device device) {
   const auto buffer_device = buffer_->GetDevice();
@@ -61,7 +118,8 @@ Tensor Tensor::To(DataType dtype) {
   auto device = GetDevice();
   core::DeviceGuard guard(device);
 
-  auto kernel = Dispatcher::Instance().GetKernel({device.type(), "Cast"});
+  const auto &kernel =
+      Dispatcher::Instance().GetKernel({device.type(), "Cast"});
   auto new_tensor =
       *kernel.Call<std::shared_ptr<Tensor>>(shared_from_this(), dtype);
 
@@ -137,21 +195,23 @@ void Tensor::CopyFrom(const Tensor &src) {
     }
     impl->MemcpyAsync(DataPtr(), src.DataPtr(), SizeInBytes(), kind, stream);
   } else if (const auto key = Dispatcher::KeyT{dst_dev.type(), "StridedCopy"};
-             dims_.size() <= 16 && Dispatcher::Instance().HasKernel(key)) {
-    Dispatcher::Instance().GetKernel(key).Call<void, Tensor &, const Tensor &>(
-        *this, src);
+             Dispatcher::Instance().HasKernel(key)) {
+    CopyStrided(Dispatcher::Instance().GetKernel(key), *this, src);
   } else {
     const auto element_size = kDataTypeToSize.at(dtype_);
     auto *dst_data = static_cast<uint8_t *>(DataPtr());
     const auto *src_data = static_cast<const uint8_t *>(src.DataPtr());
-    for (size_t index = 0; index < NumElements(); ++index) {
+    const auto run = CommonRunLength(*this, src);
+    RecordStrideFeedback("CopyFrom", 0, src, StridePath::kDirect,
+                         "no StridedCopy kernel, copying common dense runs");
+    for (size_t index = 0; index < NumElements(); index += run) {
       auto *dst_element = dst_data + LogicalOffset(index) * element_size;
       const auto *src_element =
           src_data + src.LogicalOffset(index) * element_size;
       if (dst_cpu) {
-        std::memcpy(dst_element, src_element, element_size);
+        std::memcpy(dst_element, src_element, run * element_size);
       } else {
-        impl->MemcpyAsync(dst_element, src_element, element_size,
+        impl->MemcpyAsync(dst_element, src_element, run * element_size,
                           core::MemcpyKind::kD2D, stream);
       }
     }

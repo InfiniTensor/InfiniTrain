@@ -3,8 +3,10 @@
 #include <memory>
 
 #include "infini_train/include/core/runtime/device_guard.h"
+#include "infini_train/include/core/runtime/tensor_access.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/dtype_dispatch.h"
 #include "infini_train/include/tensor.h"
 
 #include "infini_train/src/core/runtime/cuda/cuda_dispatch.h"
@@ -39,7 +41,7 @@ void Fill(std::shared_ptr<Tensor> tensor, Scalar scalar) {
               ->GetStream(device))
           ->cuda_stream();
 
-  core::cuda::DispatchCudaFunc<INFINI_ALL_NUMERIC_TYPES>(
+  core::cuda::DispatchCudaFunc<INFINI_ALL_NUMERIC_TYPES, INFINI_LOGICAL_TYPES>(
       tensor->Dtype(),
       [=]<typename T>() {
         const T casted_value = scalar.to<T>();
@@ -49,7 +51,8 @@ void Fill(std::shared_ptr<Tensor> tensor, Scalar scalar) {
       "CUDA Fill");
 }
 
-REGISTER_KERNEL_WITH_LAYOUT(Device::DeviceType::kCUDA, Fill, Fill,
-                            OperandLayout::kStrided)
+REGISTER_KERNEL_WITH_ACCESS(Device::DeviceType::kCUDA, Fill, Fill,
+                            {core::TensorAccessMode::kWrite},
+                            OperandLayout::kIndexed)
 
 }  // namespace infini_train::kernels::cuda

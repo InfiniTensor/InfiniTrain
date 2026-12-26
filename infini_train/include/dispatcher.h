@@ -58,6 +58,8 @@ enum class OperandLayout {
   kStridedFloat32,
   kGemm,
   kTypePromotion,
+  // Kernel maps flat indices through coalesced size/stride metadata.
+  kIndexed,
 };
 
 class KernelFunction {
@@ -78,6 +80,8 @@ class KernelFunction {
     return CallImpl<RetT, ArgsT...>(std::index_sequence_for<ArgsT...>{},
                                     args...);
   }
+
+  bool SupportsStridedWrite(size_t index, const Tensor &tensor) const;
 
  private:
   using TensorPtr = std::shared_ptr<Tensor>;
@@ -232,14 +236,18 @@ class Dispatcher {
 
 }  // namespace infini_train
 
-#define REGISTER_KERNEL_WITH_LAYOUT(device, kernel_name, kernel_func, ...) \
-  [[maybe_unused]] static const bool CAT(                                  \
-      infini_train_kernel_,                                                \
-      CAT(kernel_name, CAT(_registered_, __COUNTER__))) = []() {           \
-    infini_train::Dispatcher::Instance().RegisterWithLayout<__VA_ARGS__>(  \
-        {device, #kernel_name}, kernel_func);                              \
-    return true;                                                           \
+#define REGISTER_KERNEL_WITH_ACCESS(device, kernel_name, kernel_func, access, \
+                                    ...)                                      \
+  [[maybe_unused]] static const bool CAT(                                     \
+      infini_train_kernel_,                                                   \
+      CAT(kernel_name, CAT(_registered_, __COUNTER__))) = []() {              \
+    infini_train::Dispatcher::Instance().RegisterWithLayout<__VA_ARGS__>(     \
+        {device, #kernel_name}, kernel_func, access);                         \
+    return true;                                                              \
   }();
+
+#define REGISTER_KERNEL_WITH_LAYOUT(device, kernel_name, kernel_func, ...) \
+  REGISTER_KERNEL_WITH_ACCESS(device, kernel_name, kernel_func, {}, __VA_ARGS__)
 
 #define REGISTER_KERNEL(device, kernel_name, kernel_func) \
   REGISTER_KERNEL_WITH_LAYOUT(device, kernel_name, kernel_func)

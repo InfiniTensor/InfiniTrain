@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <memory>
+#include <vector>
 
+#include "infini_train/include/core/runtime/tensor_access.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/dtype_dispatch.h"
@@ -13,7 +15,7 @@
 
 namespace infini_train::kernels::cpu {
 void Fill(std::shared_ptr<Tensor> tensor, Scalar scalar) {
-  core::cpu::DispatchCpuFunc<INFINI_ALL_NUMERIC_TYPES>(
+  core::cpu::DispatchCpuFunc<INFINI_ALL_NUMERIC_TYPES, INFINI_LOGICAL_TYPES>(
       tensor->Dtype(),
       [=]<typename T>() {
         auto data = reinterpret_cast<T *>(tensor->DataPtr());
@@ -29,7 +31,8 @@ void Fill(std::shared_ptr<Tensor> tensor, Scalar scalar) {
       "CPU Fill");
 }
 
-REGISTER_KERNEL_WITH_LAYOUT(Device::DeviceType::kCPU, Fill, Fill,
-                            OperandLayout::kStrided)
+REGISTER_KERNEL_WITH_ACCESS(Device::DeviceType::kCPU, Fill, Fill,
+                            {core::TensorAccessMode::kWrite},
+                            OperandLayout::kIndexed)
 
 }  // namespace infini_train::kernels::cpu

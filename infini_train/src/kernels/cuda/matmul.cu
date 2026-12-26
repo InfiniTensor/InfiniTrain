@@ -18,7 +18,8 @@ std::shared_ptr<Tensor> MatmulImpl(const std::shared_ptr<Tensor> &lhs,
                                    const std::shared_ptr<Tensor> &rhs,
                                    bool transpose_lhs, bool transpose_rhs,
                                    DataType output_dtype,
-                                   const std::string &kernel) {
+                                   const std::string &kernel,
+                                   bool swapped_operands = false) {
   const auto &a = lhs->Dims();
   const auto &b = rhs->Dims();
   const auto rank = a.size();
@@ -47,10 +48,11 @@ std::shared_ptr<Tensor> MatmulImpl(const std::shared_ptr<Tensor> &lhs,
   }
   const auto batches = std::accumulate(a.begin(), a.end() - 2, int64_t{1},
                                        std::multiplies<int64_t>{});
-  const auto left =
-      PrepareGemmOperand(lhs, a[rank - 2], a.back(), batches, false, kernel, 0);
+  const auto left = PrepareGemmOperand(lhs, a[rank - 2], a.back(), batches,
+                                       false, kernel, swapped_operands ? 1 : 0);
   const auto right =
-      PrepareGemmOperand(rhs, b[rank - 2], b.back(), batches, false, kernel, 1);
+      PrepareGemmOperand(rhs, b[rank - 2], b.back(), batches, false, kernel,
+                         swapped_operands ? 0 : 1);
   Dispatcher::Instance().Call<void>(
       {device.type(), "Gemm"}, device,
       GemmParams{
@@ -101,7 +103,7 @@ std::shared_ptr<Tensor> MatmulBackwardInput(
                       ? grad_output
                       : std::make_shared<Tensor>(grad_output->To(dtype));
   auto result = MatmulImpl(gradient, other, false, true, GradientDtype(dtype),
-                           "MatmulBackwardInput");
+                           "MatmulBackwardInput", /*swapped_operands=*/true);
   CHECK(result->Dims() == input_dims);
   return result;
 }

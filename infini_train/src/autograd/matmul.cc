@@ -4,9 +4,12 @@
 
 #include "glog/logging.h"
 
+#include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
+
+#include "infini_train/src/tensor_view_options.h"
 
 namespace infini_train::autograd {
 std::vector<std::shared_ptr<Tensor>> Matmul::Forward(
@@ -28,7 +31,7 @@ void Matmul::SetupContext(
   const auto &output = output_tensors[0];
 
   // grad_input1 = grad_output @ input2^T, so input2 is needed
-  // grad_input2 = grad_output^T @ input1, so input1 is needed
+  // grad_input2 = input1^T @ grad_output, so input1 is needed
   bool need_grad_input1 =
       ctx_.needs_input_grad().size() > 0 && ctx_.needs_input_grad()[0];
   bool need_grad_input2 =
@@ -48,7 +51,7 @@ std::vector<std::shared_ptr<Tensor>> Matmul::Backward(
   const auto &input1 = saved_tensors[0];
   const auto &input2 = saved_tensors[1];
   CHECK_EQ(grad_outputs.size(), 1);
-  const auto &grad_output = grad_outputs[0];
+  auto grad_output = grad_outputs[0];
 
   CHECK(!ctx_.needs_input_grad().empty())
       << "needs_input_grad not populated in Matmul::Backward";
@@ -61,6 +64,18 @@ std::vector<std::shared_ptr<Tensor>> Matmul::Backward(
 
   std::shared_ptr<Tensor> grad_input = nullptr;
   std::shared_ptr<Tensor> grad_other = nullptr;
+
+  // Both GEMMs already round dY to BF16 independently. Share just that
+  // conversion within this backward call, leaving FP32 accumulation intact.
+  if (need_grad_input1 && need_grad_input2 &&
+      device == Device::DeviceType::kCUDA &&
+      view_options::ReuseMatmulGradCast() &&
+      grad_output->Dtype() == DataType::kFLOAT32 && input1 && input2 &&
+      input1->Dtype() == DataType::kBFLOAT16 &&
+      input2->Dtype() == DataType::kBFLOAT16) {
+    grad_output =
+        std::make_shared<Tensor>(grad_output->To(DataType::kBFLOAT16));
+  }
 
   if (need_grad_input1) {
     CHECK(input2 != nullptr) << "input2 not saved but need_grad_input1 is true";

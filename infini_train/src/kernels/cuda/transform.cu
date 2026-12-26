@@ -13,6 +13,7 @@
 #include "infini_train/src/core/runtime/cuda/cuda_dispatch.h"
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
 #include "infini_train/src/kernels/cuda/common/strided_index.cuh"
+#include "infini_train/src/tensor_view_options.h"
 
 namespace infini_train::kernels::cuda {
 
@@ -532,6 +533,56 @@ std::shared_ptr<Tensor> MaskBackward(const std::shared_ptr<Tensor> &grad_output,
   return grad_input;
 }
 
+namespace {
+
+// RepeatKVHeads presents [batch, head, repeat, token, channel]. A block
+// owns one row of the unexpanded tensor. Adjacent lanes handle channels.
+bool CanRepeatRows(const Tensor &source, const std::vector<int64_t> &dims,
+                   int64_t dim) {
+  return view_options::RepeatRows() && dim == 2 && dims.size() == 5 &&
+         dims[2] == 1 && dims[0] <= 65535 && dims[1] <= 65535 &&
+         dims[3] <= 2147483647 && dims[4] >= 32 && dims[4] <= 256 &&
+         dims[4] % 32 == 0 && source.Strides().back() == 1;
+}
+
+template <bool Backward, typename T>
+__global__ void RepeatRowsKernel(const T *src, T *dst, int64_t repeat,
+                                 int64_t batch_stride, int64_t head_stride,
+                                 int64_t repeat_stride, int64_t token_stride) {
+  const int64_t head =
+      static_cast<int64_t>(blockIdx.z) * gridDim.y + blockIdx.y;
+  const int64_t row =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t head_size = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  const int64_t offset = blockIdx.z * batch_stride + blockIdx.y * head_stride +
+                         blockIdx.x * token_stride + threadIdx.x;
+  if constexpr (Backward) {
+    T sum = T(0);
+    for (int64_t r = 0; r < repeat; ++r) {
+      sum += src[offset + r * repeat_stride];
+    }
+    dst[head * head_size + row] = sum;
+  } else {
+    const T value = src[offset];
+    for (int64_t r = 0; r < repeat; ++r) {
+      dst[(head * repeat + r) * head_size + row] = value;
+    }
+  }
+}
+
+template <bool Backward, typename T>
+void LaunchRepeatRows(const Tensor &src, Tensor &dst, int64_t repeat,
+                      cudaStream_t stream) {
+  const auto &dims = src.Dims();
+  const auto &strides = src.Strides();
+  const dim3 grid(dims[3], dims[1], dims[0]);
+  RepeatRowsKernel<Backward><<<grid, dims[4], 0, stream>>>(
+      static_cast<const T *>(src.DataPtr()), static_cast<T *>(dst.DataPtr()),
+      repeat, strides[0], strides[1], strides[2], strides[3]);
+}
+
+}  // namespace
+
 template <typename T>
 __global__ void RepeatInterleaveForwardKernel(const T *input, T *output,
                                               int64_t total, int64_t inner,
@@ -577,6 +628,10 @@ std::shared_ptr<Tensor> RepeatInterleaveForward(
   core::cuda::DispatchCudaFunc<INFINI_ALL_NUMERIC_TYPES>(
       input->Dtype(),
       [=]<typename T>() {
+        if (CanRepeatRows(*input, input_dims, dim)) {
+          LaunchRepeatRows<false, T>(*input, *output, repeat, cuda_stream);
+          return;
+        }
         RepeatInterleaveForwardKernel<<<num_blocks, threads_per_block, 0,
                                         cuda_stream>>>(
             static_cast<const T *>(input->DataPtr()),
@@ -639,7 +694,12 @@ std::shared_ptr<Tensor> RepeatInterleaveBackward(
   core::cuda::DispatchCudaFunc<INFINI_ALL_NUMERIC_TYPES>(
       grad_output->Dtype(),
       [=]<typename T>() {
-        grad_input->Fill(0.0);
+        // Both paths assign every input gradient exactly once.
+        if (CanRepeatRows(*grad_output, input_dims, dim)) {
+          LaunchRepeatRows<true, T>(*grad_output, *grad_input, repeat,
+                                    cuda_stream);
+          return;
+        }
         RepeatInterleaveBackwardKernel<<<num_blocks, threads_per_block, 0,
                                          cuda_stream>>>(
             static_cast<const T *>(grad_output->DataPtr()),
@@ -661,8 +721,8 @@ REGISTER_KERNEL(Device::DeviceType::kCUDA, TransposeBackward, TransposeBackward)
 REGISTER_KERNEL(Device::DeviceType::kCUDA, MaskForward, MaskForward)
 REGISTER_KERNEL(Device::DeviceType::kCUDA, MaskBackward, MaskBackward)
 REGISTER_KERNEL_WITH_LAYOUT(Device::DeviceType::kCUDA, RepeatInterleaveForward,
-                            RepeatInterleaveForward, OperandLayout::kStrided)
+                            RepeatInterleaveForward, OperandLayout::kIndexed)
 REGISTER_KERNEL_WITH_LAYOUT(Device::DeviceType::kCUDA, RepeatInterleaveBackward,
-                            RepeatInterleaveBackward, OperandLayout::kStrided)
+                            RepeatInterleaveBackward, OperandLayout::kIndexed)
 
 }  // namespace infini_train::kernels::cuda

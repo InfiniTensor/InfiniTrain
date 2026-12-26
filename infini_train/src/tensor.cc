@@ -313,11 +313,7 @@ void Tensor::Fill(Scalar value) {
     auto target = std::make_shared<Tensor>(*this, 0, dims, strides_);
     CHECK(target->IsNonOverlapping())
         << "Fill destination has possible overlap";
-    if (!ForceContiguousInputs() &&
-        (device.type() == Device::DeviceType::kCPU ||
-         (device.type() == Device::DeviceType::kCUDA && dims.size() <= 8))) {
-      RecordStrideFeedback("Fill", 0, *this, StridePath::kDirect,
-                           "kernel writes the strided destination");
+    if (!ForceContiguousInputs() && kernel.SupportsStridedWrite(0, *target)) {
       kernel.Call<void>(target, value);
       return;
     }

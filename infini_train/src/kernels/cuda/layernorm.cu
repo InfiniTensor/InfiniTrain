@@ -292,12 +292,12 @@ LayerNormBackward(const std::shared_ptr<Tensor> &input,
 }
 
 REGISTER_KERNEL_WITH_LAYOUT(Device::DeviceType::kCUDA, LayerNormForward,
-                            LayerNormForward, OperandLayout::kStrided)
+                            LayerNormForward, OperandLayout::kIndexed)
 REGISTER_KERNEL_WITH_LAYOUT(Device::DeviceType::kCUDA, LayerNormBackward,
-                            LayerNormBackward, OperandLayout::kStrided,
+                            LayerNormBackward, OperandLayout::kIndexed,
                             OperandLayout::kContiguous,
                             OperandLayout::kContiguous,
                             OperandLayout::kContiguous,
-                            OperandLayout::kContiguous, OperandLayout::kStrided)
+                            OperandLayout::kContiguous, OperandLayout::kIndexed)
 
 }  // namespace infini_train::kernels::cuda

@@ -153,14 +153,25 @@ std::shared_ptr<Tensor> MeanBackward(const std::shared_ptr<Tensor> &grad_output,
 
 std::shared_ptr<Tensor> SumForward(const std::shared_ptr<Tensor> &input,
                                    const int64_t dim, const bool keep_dim) {
-  return ReduceOpForward(input, dim, keep_dim,
-                         [](const float *data, int64_t len) {
-                           float sum = 0.0f;
-                           for (int64_t i = 0; i < len; ++i) {
-                             sum += data[i];
-                           }
-                           return sum;
-                         });
+  // Expand backward can reduce a leading or middle axis. The segment
+  // starts at one column, and consecutive summands are a row apart.
+  const auto values =
+      input->Dtype() == DataType::kFLOAT32
+          ? input
+          : std::make_shared<Tensor>(input->To(DataType::kFLOAT32));
+  const auto rank = static_cast<int64_t>(values->Dims().size());
+  const int64_t axis = dim < 0 ? dim + rank : dim;
+  CHECK_GE(axis, 0);
+  CHECK_LT(axis, rank);
+  return ReduceOpForward(
+      values, axis, keep_dim,
+      [stride = values->Strides()[axis]](const float *data, int64_t len) {
+        float sum = 0.0f;
+        for (int64_t i = 0; i < len; ++i) {
+          sum += data[i * stride];
+        }
+        return sum;
+      });
 }
 
 std::shared_ptr<Tensor> SumBackward(const std::shared_ptr<Tensor> &grad_output,

@@ -10,6 +10,7 @@
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/tensor.h"
 
+#include "infini_train/src/kernels/common/strided_layout.h"
 #include "infini_train/src/tensor_view_options.h"
 
 #ifdef PROFILE_MODE
@@ -44,6 +45,7 @@ std::string LayoutString(const std::vector<int64_t> &values) {
 
 core::TensorAccessMode DefaultOperandAccess(std::string_view name,
                                             size_t index) {
+  // Compatibility for backends using the original registration macro.
   using core::TensorAccessMode;
   if (name == "Fill" && index == 0) {
     return TensorAccessMode::kWrite;
@@ -53,6 +55,18 @@ core::TensorAccessMode DefaultOperandAccess(std::string_view name,
     return TensorAccessMode::kReadWrite;
   }
   return TensorAccessMode::kRead;
+}
+
+bool SupportsLayout(Device::DeviceType device, OperandLayout layout,
+                    const Tensor &tensor) {
+  if (device != Device::DeviceType::kCUDA) {
+    return true;
+  }
+  if (layout == OperandLayout::kIndexed) {
+    return kernels::FitsStridedIndex(tensor);
+  }
+  // Uncoalesced broadcast metadata has a separate limit.
+  return tensor.Dims().size() <= kernels::kMaxBroadcastDims;
 }
 
 }  // namespace
@@ -111,10 +125,29 @@ core::TensorAccessMode KernelFunction::OperandAccess(size_t index) const {
                                   : DefaultOperandAccess(name_, index);
 }
 
+bool KernelFunction::SupportsStridedWrite(size_t index,
+                                          const Tensor &tensor) const {
+  if (index >= layouts_.size() ||
+      OperandAccess(index) == core::TensorAccessMode::kRead) {
+    return false;
+  }
+  const auto layout = layouts_[index];
+  return (layout == OperandLayout::kStrided ||
+          layout == OperandLayout::kIndexed) &&
+         SupportsLayout(device_, layout, tensor);
+}
+
 KernelFunction::TensorPtr KernelFunction::PrepareTensor(
     const TensorPtr &tensor, size_t index, bool returns_value) const {
   if (!tensor || name_ == "Broadcast") {
     return tensor;
+  }
+  const auto layout =
+      index < layouts_.size() ? layouts_[index] : OperandLayout::kContiguous;
+  // A contiguous slice may still refer to a non-FP32 storage region.
+  if (layout == OperandLayout::kStridedFloat32) {
+    CHECK(tensor->Dtype() == DataType::kFLOAT32)
+        << name_ << " requires FP32 for CPU input";
   }
   if (tensor->IsContiguous()) {
     if (view_options::StrideFeedback()) {
@@ -124,43 +157,41 @@ KernelFunction::TensorPtr KernelFunction::PrepareTensor(
     return tensor;
   }
   const bool force = ForceContiguousInputs();
-  const auto layout =
-      index < layouts_.size() ? layouts_[index] : OperandLayout::kContiguous;
-  // The CUDA pointwise kernels use fixed-size indexing metadata.
-  const bool rank_supported =
-      device_ != Device::DeviceType::kCUDA || tensor->Dims().size() <= 8;
   if (OperandAccess(index) != core::TensorAccessMode::kRead) {
-    if (layout == OperandLayout::kStrided && rank_supported) {
+    if (SupportsStridedWrite(index, *tensor)) {
+      CHECK(tensor->IsNonOverlapping())
+          << name_ << " cannot write an internally overlapping layout";
+      RecordStrideFeedback(name_, index, *tensor, StridePath::kDirect,
+                           "kernel writes the strided destination");
       return tensor;
     }
     RecordStrideFeedback(name_, index, *tensor, StridePath::kRejected,
                          "destination cannot be replaced by a temporary");
     LOG(FATAL) << name_ << " requires a supported destination layout";
   }
-  const bool reads_tensor =
-      returns_value || (index == 0 && (name_ == "AccumulateGrad" ||
-                                       name_ == "AdamAccumulateGrad"));
+  const bool reads_tensor = returns_value || index < accesses_.size() ||
+                            (index == 0 && (name_ == "AccumulateGrad" ||
+                                            name_ == "AdamAccumulateGrad"));
   if (!reads_tensor) {
     return tensor;
   }
-  if (layout == OperandLayout::kStridedFloat32) {
-    CHECK(tensor->Dtype() == DataType::kFLOAT32)
-        << name_ << " requires FP32 for strided CPU input";
-  }
+  const bool rank_supported = SupportsLayout(device_, layout, *tensor);
   if (!force && (layout == OperandLayout::kGemm ||
                  (layout == OperandLayout::kTypePromotion && rank_supported))) {
     return tensor;
   }
   if (!force && rank_supported &&
-      (layout == OperandLayout::kStrided ||
+      (layout == OperandLayout::kStrided || layout == OperandLayout::kIndexed ||
        layout == OperandLayout::kStridedFloat32)) {
     RecordStrideFeedback(name_, index, *tensor, StridePath::kDirect,
                          "kernel accepts strides");
     return tensor;
   }
-  RecordStrideFeedback(
-      name_, index, *tensor, StridePath::kMaterialized,
-      force ? "forced contiguous" : "kernel requires contiguous input");
+  RecordStrideFeedback(name_, index, *tensor, StridePath::kMaterialized,
+                       force ? "forced contiguous"
+                       : !rank_supported
+                           ? "rank exceeds kernel indexing capacity"
+                           : "kernel requires contiguous input");
   return tensor->ContiguousCopy();
 }
 

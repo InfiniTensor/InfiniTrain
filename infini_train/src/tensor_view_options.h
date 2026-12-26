@@ -9,9 +9,9 @@ namespace infini_train::view_options {
 // path. Device-specific memory pool settings belong to the CUDA runtime.
 // An unset optimization allows the fast path. Explicit overrides retain
 // the original 1-only convention. Each caller still checks eligibility.
-inline bool OptimizationEnabled(const char *name) {
+inline bool OptimizationEnabled(const char *name, bool default_enabled = true) {
   const auto *value = std::getenv(name);
-  return !value || std::string_view(value) == "1";
+  return value ? std::string_view(value) == "1" : default_enabled;
 }
 
 inline bool ReuseFirstGrad() {
@@ -51,6 +51,19 @@ inline bool FuseRoPE() {
 inline bool FuseQkvSplit() {
   static const bool enabled =
       OptimizationEnabled("INFINITRAIN_FUSED_QKV_SPLIT");
+  return enabled;
+}
+
+// Experimental paths remain opt-in until validated on the target GPU.
+inline bool ReuseMatmulGradCast() {
+  static const bool enabled =
+      OptimizationEnabled("INFINITRAIN_REUSE_MATMUL_GRAD_CAST", false);
+  return enabled;
+}
+
+inline bool RepeatRows() {
+  static const bool enabled =
+      OptimizationEnabled("INFINITRAIN_REPEAT_ROWS", false);
   return enabled;
 }
 

@@ -13,6 +13,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -33,6 +34,7 @@
 #include "infini_train/include/tensor.h"
 #include "infini_train/include/utils/precision_check_config.h"
 
+#include "infini_train/src/kernels/common/strided_layout.h"
 #include "infini_train/src/tensor_view_options.h"
 #include "tests/common/test_utils.h"
 
@@ -63,6 +65,63 @@ std::vector<float> ReadValues(const Tensor &src) {
   host.CopyFrom(src);
   const auto *data = static_cast<const float *>(host.DataPtr());
   return {data, data + host.NumElements()};
+}
+
+TEST_P(TensorViewTest, PackedIndexPreservesPaddedAndBroadcastOffsets) {
+  auto storage = std::make_shared<Tensor>(std::vector<int64_t>{2, 3, 5},
+                                          DataType::kFLOAT32, GetDevice());
+  storage->Fill(0.f);
+  std::vector<int64_t> shape(18, 1);
+  shape.insert(shape.end(), {2, 3, 2});
+  auto view = storage->Slice(2, 1, 5, 2)->View(shape);
+  shape[0] = 2;
+  shape[1] = 3;
+  auto broadcast = view->Expand(shape);
+  kernels::StridedLayout layout;
+  ASSERT_TRUE(kernels::PackStrides(*broadcast, layout));
+  ASSERT_EQ(layout.rank, 3);
+  EXPECT_EQ(layout.strides[0], 0);
+  EXPECT_EQ(layout.strides[1], 5);
+  EXPECT_EQ(layout.strides[2], 2);
+  for (size_t i = 0; i < broadcast->NumElements(); ++i) {
+    EXPECT_EQ(broadcast->LogicalOffset(i), i / 2 % 6 * 5 + i % 2 * 2);
+  }
+  view->Fill(1.f);
+  test::ExpectTensorFloatEqual(broadcast->ContiguousCopy(), 1.f);
+  const auto base = ReadValues(*storage);
+  for (size_t i = 0; i < base.size(); ++i) {
+    EXPECT_EQ(base[i], i % 5 % 2);
+  }
+  std::vector<float> values(storage->NumElements());
+  std::iota(values.begin(), values.end(), 0.f);
+  storage->CopyFrom(
+      Tensor(values.data(), storage->Dims(), DataType::kFLOAT32, GetDevice()));
+  const auto actual = ReadValues(*broadcast->ContiguousCopy());
+  for (size_t i = 0; i < actual.size(); ++i) {
+    ASSERT_EQ(actual[i], values[1 + i / 2 % 6 * 5 + i % 2 * 2]);
+  }
+}
+
+TEST_P(TensorViewTest, StridedCopyHandlesRankBeyondPackedIndexCapacity) {
+  constexpr int64_t rank = kernels::kMaxStridedRank + 1;
+  std::vector<int64_t> shape(rank, 2);
+  std::vector<int64_t> axes(rank);
+  std::iota(axes.rbegin(), axes.rend(), 0);
+  std::vector<float> values(1U << rank);
+  std::iota(values.begin(), values.end(), 0.f);
+  auto storage = std::make_shared<Tensor>(values.data(), shape,
+                                          DataType::kFLOAT32, GetDevice());
+  auto reversed = storage->Permute(axes);
+  ASSERT_FALSE(kernels::FitsStridedIndex(*reversed));
+  auto copy = reversed->ContiguousCopy();
+  const auto packed = ReadValues(*copy);
+  ASSERT_EQ(packed.size(), values.size());
+  for (size_t i = 0; i < packed.size(); ++i) {
+    ASSERT_EQ(packed[i], values[reversed->LogicalOffset(i)]);
+  }
+  storage->Fill(-1.f);
+  reversed->CopyFrom(*copy);
+  EXPECT_EQ(ReadValues(*storage), values);
 }
 
 TEST_P(TensorViewTest, SlicedLayoutSurvivesTheBaseAndSupportsCopies) {
@@ -140,6 +199,37 @@ TEST_P(TensorViewTest, ExpandedGradientAndOptimizerUpdateReachTheBase) {
                             0.5f);
   optimizer.Step();
   EXPECT_EQ(ReadValues(*view), (std::vector<float>{1, 1, 1, 1, 1, 1}));
+}
+
+TEST_P(TensorViewTest, ExpandBackwardReducesNonUniformGradientsAlongEachAxis) {
+  using Shape = std::vector<int64_t>;
+  const auto check = [&](const Shape &shape, const std::shared_ptr<Tensor> &dy,
+                         std::vector<float> expected) {
+    auto x =
+        std::make_shared<Tensor>(shape, DataType::kFLOAT32, GetDevice(), true);
+    x->Fill(0.0f);
+    x->Expand(dy->Dims())->Backward(dy);
+    ASSERT_NE(x->grad(), nullptr);
+    EXPECT_EQ(x->grad()->Dims(), shape);
+    EXPECT_EQ(ReadValues(*x->grad()), expected);
+    optimizers::SGD(std::vector<std::shared_ptr<Tensor>>{x}, 1.0f).Step();
+    for (float &value : expected) {
+      value = -value;
+    }
+    EXPECT_EQ(ReadValues(*x), expected);
+  };
+  const float values[] = {1, 2, 3, 4, 5, 6};
+  auto dy = std::make_shared<Tensor>(values, Shape{2, 3}, DataType::kFLOAT32,
+                                     GetDevice());
+  check({1, 3}, dy, {5, 7, 9});
+  check({3}, dy, {5, 7, 9});
+  check({1, 1}, dy, {21});
+  check({2, 1}, dy, {6, 15});
+  check({1, 2}, dy->Transpose(0, 1), {6, 15});
+  const float padded[] = {0, 1, 2, 0, 3, 4, 0, 5, 6, 0, 7, 8};
+  auto rows = std::make_shared<Tensor>(padded, Shape{2, 2, 3},
+                                       DataType::kFLOAT32, GetDevice());
+  check({2, 1, 2}, rows->Narrow(2, 1, 2), {4, 6, 12, 14});
 }
 
 TEST_P(TensorViewTest, FirstGradientAccumulatesFromAnIndependentTemporary) {
@@ -474,6 +564,91 @@ TEST_P(TensorViewTest, OptimizerAcceptsDisjointParametersInSharedStorage) {
   test::ExpectTensorFloatEqual(base, 3.0f);
 }
 
+TEST_P(TensorViewTest, OptimizersUpdateDisjointColumnsAndInterleavedSlices) {
+  for (bool interleaved : {false, true}) {
+    auto base = std::make_shared<Tensor>(std::vector<int64_t>{2, 4},
+                                         DataType::kFLOAT32, GetDevice());
+    base->Fill(4.0f);
+    auto first = (interleaved ? base->Slice(1, 0, 4, 2) : base->Narrow(1, 0, 2))
+                     ->Detach();
+    auto second =
+        (interleaved ? base->Slice(1, 1, 4, 2) : base->Narrow(1, 2, 2))
+            ->Detach();
+    const std::vector<std::shared_ptr<Tensor>> params{first, second};
+    for (const auto &p : params) {
+      auto grad = std::make_shared<Tensor>(p->Dims(), p->Dtype(), GetDevice());
+      grad->Fill(p.get() == first.get() ? 2.0f : -2.0f);
+      p->set_grad(grad);
+    }
+    const auto version = base->Version()->load();
+    optimizers::SGD(params, 0.5f).Step();
+    EXPECT_EQ(base->Version()->load(), version + 2);
+    test::ExpectTensorFloatEqual(first->Contiguous(), 3.0f);
+    test::ExpectTensorFloatEqual(second->Contiguous(), 5.0f);
+    optimizers::Adam adam(params, 0.5f);
+    adam.Step();
+    adam.Step();
+    EXPECT_EQ(base->Version()->load(), version + 6);
+    test::ExpectTensorNear(first->Contiguous(), {2, 2, 2, 2}, 1e-5f);
+    test::ExpectTensorNear(second->Contiguous(), {6, 6, 6, 6}, 1e-5f);
+    const auto state = adam.StateDict();
+    test::ExpectTensorNear(state.at("adam.m.0"), {0.38f, 0.38f, 0.38f, 0.38f},
+                           1e-6f);
+    test::ExpectTensorNear(state.at("adam.m.1"),
+                           {-0.38f, -0.38f, -0.38f, -0.38f}, 1e-6f);
+    const std::vector<float> second_moment(4, 0.007996f);
+    test::ExpectTensorNear(state.at("adam.v.0"), second_moment, 1e-6f);
+    test::ExpectTensorNear(state.at("adam.v.1"), second_moment, 1e-6f);
+  }
+}
+
+TEST_P(TensorViewTest, OptimizerSeparatesOddWidthInterleavedColumns) {
+  auto base = std::make_shared<Tensor>(std::vector<int64_t>{2, 5},
+                                       DataType::kFLOAT32, GetDevice());
+  base->Fill(0.f);
+  auto even = base->Slice(1, 0, 5, 2)->Transpose(0, 1)->Detach();
+  auto odd = base->Slice(1, 1, 5, 2)->Detach();
+  const float dy[] = {1, 2, 3, 4, 5, 6};
+  even->set_grad(
+      std::make_shared<Tensor>(dy, even->Dims(), even->Dtype(), GetDevice()));
+  odd->set_grad(
+      std::make_shared<Tensor>(dy, odd->Dims(), odd->Dtype(), GetDevice()));
+  const std::vector<std::shared_ptr<Tensor>> params{odd, even};
+  optimizers::SGD(params, 1.f).Step();
+  test::ExpectTensorFloatEqual(base, {-1, -1, -3, -2, -5, -2, -3, -4, -4, -6});
+}
+
+TEST(TensorViewOptimizerDeathTest, RejectsIntersectingSteppedColumns) {
+  auto base =
+      std::make_shared<Tensor>(std::vector<int64_t>{2, 5}, DataType::kFLOAT32);
+  auto first = base->Slice(1, 0, 4, 2)->Detach();
+  auto second = base->Slice(1, 2, 5, 2)->Detach();
+  auto grad = std::make_shared<Tensor>(first->Dims(), first->Dtype());
+  first->set_grad(grad);
+  second->set_grad(grad);
+  const std::vector<std::shared_ptr<Tensor>> params{first, second};
+  EXPECT_DEATH(optimizers::SGD(params, 1.f).Step(),
+               "Optimizer parameters may overlap");
+}
+
+TEST(TensorViewOptimizerDeathTest, RejectsGradientAliasingEarlierColumnWrite) {
+  auto base =
+      std::make_shared<Tensor>(std::vector<int64_t>{2, 4}, DataType::kFLOAT32);
+  auto left = base->Narrow(1, 0, 2)->Detach();
+  auto right = base->Narrow(1, 2, 2)->Detach();
+  auto other =
+      std::make_shared<Tensor>(std::vector<int64_t>{2}, DataType::kFLOAT32);
+  auto grad = std::make_shared<Tensor>(left->Dims(), left->Dtype());
+  left->set_grad(grad);
+  right->set_grad(grad);
+  other->set_grad(base->Narrow(0, 1, 1)->Narrow(1, 0, 2)->View({2}));
+  const std::vector<std::shared_ptr<Tensor>> params{left, right, other};
+  EXPECT_DEATH(optimizers::SGD(params, 1.0f).Step(),
+               "Optimizer gradient may overlap a parameter write");
+  EXPECT_DEATH(optimizers::Adam(params).Step(),
+               "Optimizer gradient may overlap a parameter write");
+}
+
 TEST_P(TensorViewTest, OptimizerAcceptsExactAliasAndDisjointGradient) {
   auto base = std::make_shared<Tensor>(std::vector<int64_t>{6},
                                        DataType::kFLOAT32, GetDevice());
@@ -609,6 +784,36 @@ TEST_P(TensorViewTest, StackBackwardReadsNoncontiguousGradient) {
                  entry.path == expected_path;
         }));
   }
+}
+
+TEST_P(TensorViewTest, RepeatInterleaveReadsTransposedHeadsAndPaddedGradients) {
+  if (!GetDevice().IsCUDA()) {
+    GTEST_SKIP() << "CUDA-only test";
+  }
+  using Shape = std::vector<int64_t>;
+  std::vector<float> values(2 * 3 * 2 * 64);
+  std::iota(values.begin(), values.end(), 0.f);
+  auto base = std::make_shared<Tensor>(values.data(), Shape{2, 3, 2, 64},
+                                       DataType::kFLOAT32, GetDevice());
+  auto x = base->Transpose(1, 2)->View({2, 2, 1, 3, 64})->Detach();
+  x->set_requires_grad(true);
+  auto y = x->RepeatInterleave(4, 2);
+  std::vector<float> padded(2 * 2 * 4 * 3 * 65);
+  std::iota(padded.begin(), padded.end(), 0.f);
+  auto dy = std::make_shared<Tensor>(padded.data(), Shape{2, 2, 4, 3, 65},
+                                     DataType::kFLOAT32, GetDevice())
+                ->Narrow(4, 1, 64);
+  std::vector<float> expected(y->NumElements());
+  std::vector<float> gradient(x->NumElements(), 0.f);
+  for (size_t i = 0; i < expected.size(); ++i) {
+    const auto j = i / (4 * 192) * 192 + i % 192;
+    expected[i] = values[x->LogicalOffset(j)];
+    gradient[j] += padded[i / 64 * 65 + 1 + i % 64];
+  }
+  EXPECT_EQ(ReadValues(*y), expected);
+  y->Backward(dy);
+  ASSERT_NE(x->grad(), nullptr);
+  EXPECT_EQ(ReadValues(*x->grad()), gradient);
 }
 
 TEST_P(TensorViewTest, RepeatInterleaveForwardReadsNoncontiguousView) {

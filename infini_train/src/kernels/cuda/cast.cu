@@ -1,6 +1,5 @@
 #include <algorithm>
 #include <cstdint>
-#include <limits>
 #include <memory>
 
 #include "infini_train/include/common/common.h"
@@ -17,31 +16,6 @@
 #include "infini_train/src/tensor_view_options.h"
 
 namespace infini_train::kernels::cuda {
-
-namespace {
-void CoalesceCastDims(StridedIndex &layout) {
-  size_t rank = 0;
-  for (size_t axis = 0; axis < layout.rank; ++axis) {
-    const auto size = layout.sizes[axis];
-    const auto stride = layout.strides[axis];
-    if (size == 1) {
-      continue;
-    }
-    // Flatten adjacent axes when traversing the inner axis also reaches
-    // the next outer element with the same stride.
-    if (rank > 0 && stride <= std::numeric_limits<int64_t>::max() / size &&
-        layout.strides[rank - 1] == size * stride) {
-      layout.sizes[rank - 1] *= size;
-      layout.strides[rank - 1] = stride;
-    } else {
-      layout.sizes[rank] = size;
-      layout.strides[rank] = stride;
-      ++rank;
-    }
-  }
-  layout.rank = rank;
-}
-}  // namespace
 
 template <typename Tdst, typename Tsrc>
 __global__ void CastKernel(Tdst *dst, const Tsrc *src, size_t count,
@@ -71,12 +45,11 @@ std::shared_ptr<Tensor> Cast(std::shared_ptr<Tensor> input, DataType dtype) {
   constexpr size_t threads = 256;
   const auto blocks = std::min((num_elements - 1) / threads + 1, size_t{65535});
   const auto src_dtype = input->Dtype();
-  auto layout = MakeStridedIndex(*input);
-  if (layout.rank > 1 && view_options::CoalesceCastDims() &&
+  const bool coalesce =
+      view_options::CoalesceCastDims() &&
       ((src_dtype == DataType::kBFLOAT16 && dtype == DataType::kFLOAT32) ||
-       (src_dtype == DataType::kFLOAT32 && dtype == DataType::kBFLOAT16))) {
-    CoalesceCastDims(layout);
-  }
+       (src_dtype == DataType::kFLOAT32 && dtype == DataType::kBFLOAT16));
+  const auto layout = MakeStridedIndex(*input, coalesce);
 
   core::cuda::DispatchCudaFunc<
       DataTypeList<INFINI_ALL_NUMERIC_TYPES, INFINI_LOGICAL_TYPES>,
@@ -95,6 +68,6 @@ std::shared_ptr<Tensor> Cast(std::shared_ptr<Tensor> input, DataType dtype) {
 }
 
 REGISTER_KERNEL_WITH_LAYOUT(Device::DeviceType::kCUDA, Cast, Cast,
-                            OperandLayout::kStrided)
+                            OperandLayout::kIndexed)
 
 }  // namespace infini_train::kernels::cuda

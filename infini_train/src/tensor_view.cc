@@ -207,6 +207,18 @@ Tensors ViewFunction::Backward(const Tensors &grad_outputs) {
   return {inverse_(grad_outputs)};
 }
 
+std::shared_ptr<Tensor> ApplyView(const std::shared_ptr<Tensor> &input,
+                                  Shape shape, Shape strides) {
+  std::vector<Layout> layouts;
+  layouts.push_back({std::move(shape), std::move(strides)});
+  return std::make_shared<ViewFunction>(
+             "ViewFunction", std::move(layouts),
+             [input_dims = input->Dims()](const Tensors &gradients) {
+               return gradients.front()->Reshape(input_dims);
+             })
+      ->Apply({input})[0];
+}
+
 std::shared_ptr<Tensor> Materialize(const std::shared_ptr<Tensor> &input,
                                     const char *operation) {
   RecordStrideFeedback(operation, 0, *input, StridePath::kMaterialized,
@@ -258,18 +270,14 @@ std::shared_ptr<Tensor> Tensor::View(const Shape &dims) {
                  << " with strides " << FormatShape(Strides()) << " as "
                  << FormatShape(resolved)
                  << ". Use Reshape to allow a contiguous copy.";
-  return std::make_shared<ViewFunction>(
-             "ViewFunction", std::vector<Layout>{{resolved, *strides}},
-             [input_dims = Dims()](const Tensors &gradients) {
-               return gradients.front()->Reshape(input_dims);
-             })
-      ->Apply({shared_from_this()})[0];
+  return ApplyView(shared_from_this(), std::move(resolved),
+                   std::move(*strides));
 }
 
 std::shared_ptr<Tensor> Tensor::Reshape(const Shape &dims) {
   auto shape = ResolveShape(dims, NumElements());
-  if (ViewStrides(*this, shape)) {
-    return View(shape);
+  if (auto strides = ViewStrides(*this, shape)) {
+    return ApplyView(shared_from_this(), std::move(shape), std::move(*strides));
   }
   return Materialize(shared_from_this(), "Reshape")->View(shape);
 }

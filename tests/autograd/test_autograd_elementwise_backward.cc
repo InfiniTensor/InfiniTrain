@@ -51,7 +51,25 @@ TEST(CpuElementwiseDeathTest, RejectsBf16InStridedFloatReader) {
   auto base =
       std::make_shared<Tensor>(std::vector<int64_t>{2, 4}, DataType::kBFLOAT16);
   auto view = base->Narrow(1, 1, 3);
-  EXPECT_DEATH(view->Tanh(), "requires FP32 for strided CPU input");
+  EXPECT_DEATH(view->Tanh(), "requires FP32 for CPU input");
+}
+
+TEST(CpuElementwiseDeathTest, ChecksDtypeForContiguousSlicesWithOffsets) {
+  auto base =
+      std::make_shared<Tensor>(std::vector<int64_t>{8}, DataType::kBFLOAT16);
+  for (int64_t start : {2, 6}) {
+    auto view = base->Narrow(0, start, 2);
+    ASSERT_TRUE(view->IsContiguous());
+    EXPECT_DEATH(view->Tanh(), "requires FP32");
+  }
+  // Independent FP32 references from torch.arange(8).float().tanh().
+  const float values[] = {0, 1, 2, 3, 4, 5, 6, 7};
+  auto floats = std::make_shared<Tensor>(values, std::vector<int64_t>{8},
+                                         DataType::kFLOAT32);
+  test::ExpectTensorNear(floats->Narrow(0, 2, 2)->Tanh(),
+                         {0.96402758f, 0.99505478f}, 1e-6f);
+  test::ExpectTensorNear(floats->Narrow(0, 6, 2)->Tanh(),
+                         {0.99998772f, 0.99999833f}, 1e-6f);
 }
 
 TEST_P(AutogradElementwiseBackwardTest, SigmoidReadsStridedInput) {
