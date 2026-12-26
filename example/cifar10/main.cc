@@ -1,3 +1,4 @@
+#include <stddef.h>
 #include <stdint.h>
 
 #include <algorithm>
@@ -8,7 +9,7 @@
 #include <fstream>
 #include <memory>
 #include <numeric>
-#include <ostream>
+#include <optional>
 #include <random>
 #include <string>
 #include <thread>
@@ -54,14 +55,16 @@ DEFINE_string(model, "resnet18", "Model architecture: resnet18|mobilenetv2");
 DEFINE_double(width_mult, 1.0, "Width multiplier for MobileNetV2");
 DEFINE_string(device, "cuda", "Device type: cpu|cuda");
 DEFINE_string(dtype, "float32", "Training precision: float32|bfloat16|float16");
-DEFINE_string(conv_backend, "auto", "CUDA Conv2d backend: auto|cudnn|im2col|naive");
+DEFINE_string(conv_backend, "auto",
+              "CUDA Conv2d backend: auto|cudnn|im2col|naive");
 DEFINE_int32(batch_size, 128, "Per-rank batch size");
 DEFINE_int32(epochs, 20, "Number of training epochs");
 DEFINE_double(lr, 0.1, "Initial learning rate");
 DEFINE_double(min_lr, 0.0, "Minimum learning rate for cosine schedule");
 DEFINE_double(momentum, 0.9, "SGD momentum");
 DEFINE_double(weight_decay, 5e-4, "SGD weight decay");
-DEFINE_string(lr_decay_style, "cosine", "LR decay style: cosine|constant|linear|none");
+DEFINE_string(lr_decay_style, "cosine",
+              "LR decay style: cosine|constant|linear|none");
 DEFINE_bool(augment, true, "Enable CIFAR-10 RandomCrop(pad=4) + HFlip");
 DEFINE_uint32(seed, 42, "Random seed for initialization and data shuffling");
 DEFINE_int32(log_interval, 50, "Log training stats every N steps");
@@ -69,21 +72,28 @@ DEFINE_int32(log_interval, 50, "Log training stats every N steps");
 // Checkpoint & resume
 DEFINE_string(save, "", "Directory to save checkpoints");
 DEFINE_string(load, "", "Checkpoint directory to resume from");
-DEFINE_int32(save_every_epoch, 0, "Save checkpoint every N epochs (0=last only)");
-DEFINE_int32(stop_after_epoch, 0, "Optional early stop after N epochs (for resume test)");
+DEFINE_int32(save_every_epoch, 0,
+             "Save checkpoint every N epochs (0=last only)");
+DEFINE_int32(stop_after_epoch, 0,
+             "Optional early stop after N epochs (for resume test)");
 
 // Parallel / DDP
-DEFINE_int32(nthread_per_process, 1, "Threads per process (>1 enables multi-thread DDP)");
-DEFINE_string(log_shard_dir, "", "If set, write per-rank epoch 0 sample indices here");
+DEFINE_int32(nthread_per_process, 1,
+             "Threads per process (>1 enables multi-thread DDP)");
+DEFINE_string(log_shard_dir, "",
+              "If set, write per-rank epoch 0 sample indices here");
 DEFINE_bool(verify_ddp_grad_sync, false,
             "Run 1-step identical-input DDP gradient sync verification");
 
 // Alignment & benchmark helpers
-DEFINE_string(align_ref_dir, "", "Directory containing PyTorch init_weights.bin & inputs.bin");
-DEFINE_string(align_out_dir, "", "Directory to write InfiniTrain alignment dumps");
+DEFINE_string(align_ref_dir, "",
+              "Directory containing PyTorch init_weights.bin & inputs.bin");
+DEFINE_string(align_out_dir, "",
+              "Directory to write InfiniTrain alignment dumps");
 DEFINE_int32(align_steps, 5, "Number of alignment steps to run");
 DEFINE_bool(eval_mode, false, "Run alignment in eval() mode");
-DEFINE_bool(benchmark_only, false, "Run synthetic throughput/memory benchmark only");
+DEFINE_bool(benchmark_only, false,
+            "Run synthetic throughput/memory benchmark only");
 DEFINE_int32(warmup_steps, 10, "Warmup steps for benchmark mode");
 DEFINE_int32(bench_steps, 50, "Timed steps for benchmark mode");
 
@@ -176,9 +186,8 @@ void RunAlignmentMode(const Device &device) {
     step_losses.push_back(loss_val);
 
     if (step == 0) {
-      auto loss_1d = std::make_shared<Tensor>(&loss_val,
-                                              std::vector<int64_t>{1},
-                                              DataType::kFLOAT32, Device());
+      auto loss_1d = std::make_shared<Tensor>(
+          &loss_val, std::vector<int64_t>{1}, DataType::kFLOAT32, Device());
       Checkpoint::SaveStateDictFile(
           std::filesystem::path(FLAGS_align_out_dir) / "it_step0_forward.bin",
           {{"logits", outputs[0]}, {"loss", loss_1d}});
@@ -232,7 +241,8 @@ void RunBenchmarkMode(const nn::parallel::Rank &rank, const Device &device,
     if (ddp_pg != nullptr) {
       auto params = base_model->Parameters();
       if (!params.empty()) {
-        if (auto w = ddp_pg->Broadcast(params, /*root_rank_in_group=*/0, false)) {
+        if (auto w =
+                ddp_pg->Broadcast(params, /*root_rank_in_group=*/0, false)) {
           w->Synchronize();
         }
       }
@@ -295,8 +305,8 @@ void RunBenchmarkMode(const nn::parallel::Rank &rank, const Device &device,
     auto barrier = std::make_shared<Tensor>(std::vector<int64_t>{1},
                                             DataType::kFLOAT32, device);
     barrier->Fill(1.0f);
-    nn::parallel::comm::AllReduce(barrier, nn::parallel::comm::ReduceOpType::kSum,
-                                  ddp_pg, true)
+    nn::parallel::comm::AllReduce(
+        barrier, nn::parallel::comm::ReduceOpType::kSum, ddp_pg, true)
         ->Synchronize();
   }
 
@@ -309,8 +319,7 @@ void RunBenchmarkMode(const nn::parallel::Rank &rank, const Device &device,
   }
   const auto t1 = std::chrono::high_resolution_clock::now();
 
-  const double elapsed_s =
-      std::chrono::duration<double>(t1 - t0).count();
+  const double elapsed_s = std::chrono::duration<double>(t1 - t0).count();
   const double step_ms = (elapsed_s / FLAGS_bench_steps) * 1e3;
   const double global_bs =
       static_cast<double>(FLAGS_batch_size) * ddp_world_size;
@@ -391,8 +400,8 @@ void RunDdpGradSyncVerify(const nn::parallel::Rank &rank, const Device &device,
     p->ZeroGrad();
   }
 
-  auto x_cpu = std::make_shared<Tensor>(
-      std::vector<int64_t>{8, 3, 32, 32}, DataType::kFLOAT32, Device());
+  auto x_cpu = std::make_shared<Tensor>(std::vector<int64_t>{8, 3, 32, 32},
+                                        DataType::kFLOAT32, Device());
   x_cpu->Uniform(-1.0f, 1.0f, std::mt19937(12345));
   auto y_cpu = std::make_shared<Tensor>(std::vector<int64_t>{8},
                                         DataType::kINT64, Device());
@@ -465,9 +474,9 @@ std::pair<float, float> EvaluateModel(
   int64_t correct = 0;
   int64_t count = 0;
 
-  for (size_t start = 0; start < total; start += static_cast<size_t>(batch_size)) {
-    const size_t end =
-        std::min(start + static_cast<size_t>(batch_size), total);
+  for (size_t start = 0; start < total;
+       start += static_cast<size_t>(batch_size)) {
+    const size_t end = std::min(start + static_cast<size_t>(batch_size), total);
     std::vector<size_t> batch_idx(all_indices.begin() + start,
                                   all_indices.begin() + end);
     auto [img_cpu, lbl_cpu] = test_dataset.LoadBatch(batch_idx, nullptr);
@@ -483,8 +492,8 @@ std::pair<float, float> EvaluateModel(
     }
     auto loss = loss_fn->Forward({logits, lbl_dev})[0];
     const int64_t bs = static_cast<int64_t>(batch_idx.size());
-    loss_sum += static_cast<double>(ReadScalarFloat(loss)) *
-                static_cast<double>(bs);
+    loss_sum +=
+        static_cast<double>(ReadScalarFloat(loss)) * static_cast<double>(bs);
 
     Tensor logits_cpu = logits->To(Device());
     const float *logit_ptr = static_cast<const float *>(logits_cpu.DataPtr());
@@ -518,7 +527,8 @@ void TrainWorker(const nn::parallel::Rank &rank) {
         << "DDP requires CUDA accelerator backend";
     device = Device(device_type,
                     nn::parallel::global::GetDeviceIndex(rank.thread_rank()));
-    auto *pg_factory = nn::parallel::ProcessGroupFactory::Instance(device.type());
+    auto *pg_factory =
+        nn::parallel::ProcessGroupFactory::Instance(device.type());
     if (ddp_world_size > 1) {
       ddp_pg = pg_factory->GetOrCreate(
           nn::parallel::GetDataParallelProcessGroupName(rank.GlobalRank()),
@@ -542,7 +552,8 @@ void TrainWorker(const nn::parallel::Rank &rank) {
     return;
   }
 
-  CHECK(!FLAGS_dataset.empty()) << "--dataset is required for CIFAR-10 training";
+  CHECK(!FLAGS_dataset.empty())
+      << "--dataset is required for CIFAR-10 training";
   vision::Cifar10Dataset train_dataset(FLAGS_dataset, /*train=*/true,
                                        FLAGS_augment);
   vision::Cifar10Dataset test_dataset(FLAGS_dataset, /*train=*/false,
@@ -559,7 +570,8 @@ void TrainWorker(const nn::parallel::Rank &rank) {
     if (ddp_pg != nullptr) {
       auto params = base_model->Parameters();
       if (!params.empty()) {
-        if (auto w = ddp_pg->Broadcast(params, /*root_rank_in_group=*/0, false)) {
+        if (auto w =
+                ddp_pg->Broadcast(params, /*root_rank_in_group=*/0, false)) {
           w->Synchronize();
         }
       }
@@ -628,15 +640,14 @@ void TrainWorker(const nn::parallel::Rank &rank) {
 
   for (int epoch = start_epoch; epoch < FLAGS_epochs; ++epoch) {
     model->train();
-    auto shard_indices = vision::BuildEpochShardIndices(
-        train_dataset.Size(), /*shuffle=*/true, ddp_rank, ddp_world_size,
-        &shuffle_rng);
+    auto shard_indices =
+        vision::BuildEpochShardIndices(train_dataset.Size(), /*shuffle=*/true,
+                                       ddp_rank, ddp_world_size, &shuffle_rng);
 
     if (epoch == start_epoch && !FLAGS_log_shard_dir.empty()) {
       std::filesystem::create_directories(FLAGS_log_shard_dir);
-      const auto log_path =
-          std::filesystem::path(FLAGS_log_shard_dir) /
-          std::format("shard_rank_{}.txt", ddp_rank);
+      const auto log_path = std::filesystem::path(FLAGS_log_shard_dir) /
+                            std::format("shard_rank_{}.txt", ddp_rank);
       std::ofstream ofs(log_path);
       for (size_t idx : shard_indices) {
         ofs << idx << "\n";
@@ -649,9 +660,8 @@ void TrainWorker(const nn::parallel::Rank &rank) {
 
     for (size_t pos = 0; pos < shard_indices.size();
          pos += static_cast<size_t>(FLAGS_batch_size)) {
-      const size_t end =
-          std::min(pos + static_cast<size_t>(FLAGS_batch_size),
-                   shard_indices.size());
+      const size_t end = std::min(pos + static_cast<size_t>(FLAGS_batch_size),
+                                  shard_indices.size());
       std::vector<size_t> batch_idx(shard_indices.begin() + pos,
                                     shard_indices.begin() + end);
 
@@ -700,9 +710,11 @@ void TrainWorker(const nn::parallel::Rank &rank) {
         }
         const auto step_t1 = std::chrono::high_resolution_clock::now();
         const double step_ms =
-            std::chrono::duration<double, std::milli>(step_t1 - step_t0).count();
+            std::chrono::duration<double, std::milli>(step_t1 - step_t0)
+                .count();
         LOG(INFO) << std::format(
-            "epoch {:2d}/{} | step {:5d} ({}/{}) | lr {:.5f} | train_loss {:.4f} "
+            "epoch {:2d}/{} | step {:5d} ({}/{}) | lr {:.5f} | train_loss "
+            "{:.4f} "
             "| step_ms {:.2f}",
             epoch + 1, FLAGS_epochs, global_step, epoch_batches,
             steps_per_epoch, optimizer->learning_rate(), step_loss, step_ms);

@@ -1,12 +1,16 @@
 #include "example/cifar10/net.h"
 
+#include <stddef.h>
+
 #include <algorithm>
 #include <array>
-#include <cmath>
+#include <functional>
 #include <memory>
+#include <optional>
 #include <ostream>
 #include <random>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -28,9 +32,8 @@ namespace infini_train::vision {
 namespace {
 int64_t MakeDivisible(float v, int64_t divisor = 8) {
   int64_t new_v = std::max<int64_t>(
-      divisor,
-      static_cast<int64_t>(v + static_cast<float>(divisor) / 2.0f) / divisor *
-          divisor);
+      divisor, static_cast<int64_t>(v + static_cast<float>(divisor) / 2.0f) /
+                   divisor * divisor);
   if (static_cast<float>(new_v) < 0.9f * v) {
     new_v += divisor;
   }
@@ -132,8 +135,7 @@ CifarResNet18::CifarResNet18(int64_t num_classes, float bn_eps,
   modules_["conv1"] = std::make_shared<nn::Conv2d>(
       /*in_channels=*/3, /*out_channels=*/64, /*kernel_size=*/3, /*stride=*/1,
       /*padding=*/1, /*dilation=*/1, /*groups=*/1, /*bias=*/false);
-  modules_["bn1"] =
-      std::make_shared<nn::BatchNorm2d>(64, bn_eps, bn_momentum);
+  modules_["bn1"] = std::make_shared<nn::BatchNorm2d>(64, bn_eps, bn_momentum);
   modules_["relu"] = std::make_shared<nn::ReLU>();
 
   modules_["layer1"] = MakeLayer(in_channels, 64, 2, 1, bn_eps, bn_momentum);
@@ -142,7 +144,8 @@ CifarResNet18::CifarResNet18(int64_t num_classes, float bn_eps,
   modules_["layer4"] = MakeLayer(in_channels, 512, 2, 2, bn_eps, bn_momentum);
   modules_["avgpool"] = std::make_shared<nn::AdaptiveAvgPool2d>(1);
   modules_["flatten"] = std::make_shared<nn::Flatten>(1, -1);
-  modules_["fc"] = std::make_shared<nn::Linear>(512, num_classes, /*bias=*/true);
+  modules_["fc"] =
+      std::make_shared<nn::Linear>(512, num_classes, /*bias=*/true);
 
   InitWeights(init_seed);
 }
@@ -173,7 +176,8 @@ void CifarResNet18::InitWeights(uint32_t seed) {
       gen.discard(1);
     } else if (m->type() == nn::BatchNorm2d::kType) {
       if (m->has_parameter(nn::BatchNorm2d::kParamWeightName)) {
-        nn::init::Ones(*m->mutable_parameter(nn::BatchNorm2d::kParamWeightName));
+        nn::init::Ones(
+            *m->mutable_parameter(nn::BatchNorm2d::kParamWeightName));
         nn::init::Zeros(*m->mutable_parameter(nn::BatchNorm2d::kParamBiasName));
       }
     }
@@ -322,7 +326,8 @@ void CifarMobileNetV2::InitWeights(uint32_t seed) {
       gen.discard(1);
     } else if (m->type() == nn::BatchNorm2d::kType) {
       if (m->has_parameter(nn::BatchNorm2d::kParamWeightName)) {
-        nn::init::Ones(*m->mutable_parameter(nn::BatchNorm2d::kParamWeightName));
+        nn::init::Ones(
+            *m->mutable_parameter(nn::BatchNorm2d::kParamWeightName));
         nn::init::Zeros(*m->mutable_parameter(nn::BatchNorm2d::kParamBiasName));
       }
     } else if (m->type() == nn::Linear::kType) {

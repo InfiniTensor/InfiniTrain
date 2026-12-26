@@ -5,7 +5,6 @@
 #include <filesystem>
 #include <fstream>
 #include <numeric>
-#include <ostream>
 #include <sstream>
 
 #include "glog/logging.h"
@@ -40,8 +39,8 @@ Cifar10Dataset::Cifar10Dataset(const std::string &dataset_dir, bool train,
   const auto resolved = ResolveCifarDir(dataset_dir);
   if (train_) {
     for (int i = 1; i <= 5; ++i) {
-      LoadBinFile((resolved / ("data_batch_" + std::to_string(i) + ".bin"))
-                      .string());
+      LoadBinFile(
+          (resolved / ("data_batch_" + std::to_string(i) + ".bin")).string());
     }
   } else {
     LoadBinFile((resolved / "test_batch.bin").string());
@@ -71,9 +70,9 @@ void Cifar10Dataset::LoadBinFile(const std::string &path) {
   for (size_t i = 0; i < num_records; ++i) {
     const uint8_t *rec = raw.data() + i * static_cast<size_t>(kRecordBytes);
     labels_[prev_n + i] = rec[0];
-    std::copy_n(rec + 1, static_cast<size_t>(kImageBytes),
-                images_.data() +
-                    (prev_n + i) * static_cast<size_t>(kImageBytes));
+    std::copy_n(
+        rec + 1, static_cast<size_t>(kImageBytes),
+        images_.data() + (prev_n + i) * static_cast<size_t>(kImageBytes));
   }
 }
 
@@ -82,9 +81,9 @@ size_t Cifar10Dataset::Size() const { return labels_.size(); }
 std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>
 Cifar10Dataset::operator[](size_t idx) const {
   CHECK_LT(idx, labels_.size());
-  auto img = std::make_shared<Tensor>(
-      std::vector<int64_t>{kChannels, kHeight, kWidth}, DataType::kFLOAT32,
-      Device());
+  auto img =
+      std::make_shared<Tensor>(std::vector<int64_t>{kChannels, kHeight, kWidth},
+                               DataType::kFLOAT32, Device());
   auto lbl = std::make_shared<Tensor>(std::vector<int64_t>{}, DataType::kINT64,
                                       Device());
   float *dst = static_cast<float *>(img->DataPtr());
