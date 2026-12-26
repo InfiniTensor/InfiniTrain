@@ -58,6 +58,14 @@ Device TensorBuffer::GetDevice() const { return device_; }
 
 size_t TensorBuffer::Size() const { return size_; }
 
+uint64_t TensorBuffer::Version() const noexcept {
+  return version_.load(std::memory_order_relaxed);
+}
+
+void TensorBuffer::BumpVersion() noexcept {
+  version_.fetch_add(1, std::memory_order_relaxed);
+}
+
 // Tensor implementation
 Tensor::Tensor(const std::vector<int64_t> &dims, DataType dtype, Device device,
                bool requires_grad)
@@ -133,6 +141,20 @@ size_t Tensor::SizeInBytes() const {
   return kDataTypeToSize.at(dtype_) * num_elements_;
 }
 
+uint64_t Tensor::Version() const noexcept {
+  return buffer_ ? buffer_->Version() : 0;
+}
+
+void Tensor::BumpVersion() noexcept {
+  if (buffer_) {
+    buffer_->BumpVersion();
+  }
+}
+
+std::weak_ptr<TensorBuffer> Tensor::BufferWeak() const noexcept {
+  return buffer_;
+}
+
 const std::vector<int64_t> &Tensor::Dims() const { return dims_; }
 
 size_t Tensor::NumElements() const { return num_elements_; }
@@ -154,6 +176,7 @@ void Tensor::Fill(Scalar value) {
   core::DeviceGuard guard(device);
   auto kernel = Dispatcher::Instance().GetKernel({device.type(), "Fill"});
   kernel.Call<void>(shared_from_this(), value);
+  BumpVersion();
 }
 
 Eigen::Map<
@@ -299,6 +322,7 @@ void Tensor::CopyFrom(const Tensor &src) {
     impl->MemcpyAsync(DataPtr(), cpu_tensor.DataPtr(), nbytes,
                       core::MemcpyKind::kH2D, impl->GetStream(dst_dev));
   }
+  BumpVersion();
 }
 
 void Tensor::CopyFrom(const std::shared_ptr<Tensor> &src) { CopyFrom(*src); }

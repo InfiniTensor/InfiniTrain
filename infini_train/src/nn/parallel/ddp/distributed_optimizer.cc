@@ -225,6 +225,11 @@ void DistributedOptimizer::Step() {
   StartParamSync(/*force_sync=*/false);
   // TODO(zbl): Delay sync call until param is actually used in next step
   FinishParamSync(/*skip_next_bucket_dispatch=*/true);
+  for (auto &param : params_) {
+    if (param) {
+      param->BumpVersion();
+    }
+  }
 }
 
 std::unordered_map<std::string, std::shared_ptr<Tensor>>
