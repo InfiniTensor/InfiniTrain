@@ -2,6 +2,8 @@
 
 #include <stddef.h>
 
+#include <atomic>
+
 #include <cstdint>
 #include <iostream>
 #include <memory>
@@ -48,11 +50,14 @@ class TensorBuffer {
 
   Device GetDevice() const;
   size_t Size() const;
+  uint64_t Version() const noexcept;
+  void BumpVersion() noexcept;
 
  private:
   Device device_;
   size_t size_ = 0;
   void *data_ = nullptr;
+  std::atomic<uint64_t> version_{0};
 };
 
 class Tensor : public std::enable_shared_from_this<Tensor> {
@@ -79,6 +84,9 @@ class Tensor : public std::enable_shared_from_this<Tensor> {
   const void *DataPtr() const;
 
   size_t SizeInBytes() const;
+  uint64_t Version() const noexcept;
+  void BumpVersion() noexcept;
+  std::weak_ptr<TensorBuffer> BufferWeak() const noexcept;
 
   const std::vector<int64_t> &Dims() const;
   size_t NumElements() const;
