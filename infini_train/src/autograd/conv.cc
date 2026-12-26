@@ -92,9 +92,18 @@ std::vector<std::shared_ptr<Tensor>> Conv2d::Forward(
     CHECK_EQ(bias->Dims()[0], w_dims[0]);
   }
 
+  auto weight_compute = weight;
+  saved_weight_cast_.reset();
+  if (weight->Dtype() != input->Dtype()) {
+    weight_compute = std::make_shared<Tensor>(weight->To(input->Dtype()));
+    if (!ctx_.needs_input_grad().empty() && ctx_.needs_input_grad()[0]) {
+      saved_weight_cast_ = weight_compute;
+    }
+  }
+
   auto device = input->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "Conv2dForward"}, input, weight, bias, stride_.first,
+      {device, "Conv2dForward"}, input, weight_compute, bias, stride_.first,
       stride_.second, padding_.first, padding_.second, groups_)};
 }
 
@@ -108,8 +117,10 @@ void Conv2d::SetupContext(
   const bool need_weight =
       ctx_.needs_input_grad().size() > 1U && ctx_.needs_input_grad()[1];
 
-  ctx_.SaveForBackward(
-      {need_weight ? input : nullptr, need_input ? weight : nullptr});
+  auto weight_for_bwd =
+      need_input ? (saved_weight_cast_ ? saved_weight_cast_ : weight) : nullptr;
+  saved_weight_cast_.reset();
+  ctx_.SaveForBackward({need_weight ? input : nullptr, weight_for_bwd});
   has_bias_ = (input_tensors.size() == 3U);
   input_dims_ = input->Dims();
   weight_dims_ = weight->Dims();

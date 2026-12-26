@@ -65,13 +65,14 @@ std::vector<std::shared_ptr<Tensor>> LayerNorm::Backward(
 
 BatchNorm2d::BatchNorm2d(std::shared_ptr<Tensor> running_mean,
                          std::shared_ptr<Tensor> running_var, bool training,
-                         float momentum, float eps)
+                         float momentum, float eps, BatchNormAct act)
     : Function(kType),
       running_mean_(std::move(running_mean)),
       running_var_(std::move(running_var)),
       training_(training),
       momentum_(momentum),
-      eps_(eps) {}
+      eps_(eps),
+      act_(act) {}
 
 std::vector<std::shared_ptr<Tensor>> BatchNorm2d::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
@@ -82,6 +83,16 @@ std::vector<std::shared_ptr<Tensor>> BatchNorm2d::Forward(
   const auto &bias = input_tensors.size() == 3U ? input_tensors[2] : nullptr;
 
   auto device = input->GetDevice().type();
+  if (act_ != BatchNormAct::kNone) {
+    auto [output, save_mean, save_invstd] =
+        Dispatcher::Instance()
+            .Call<std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
+                             std::shared_ptr<Tensor>>>(
+                {device, "BatchNorm2dActForward"}, input, weight, bias,
+                running_mean_, running_var_, training_, momentum_, eps_,
+                static_cast<int>(act_));
+    return {output, save_mean, save_invstd};
+  }
   auto [output, save_mean, save_invstd] =
       Dispatcher::Instance()
           .Call<std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
@@ -98,22 +109,49 @@ void BatchNorm2d::SetupContext(
   affine_ = (input_tensors.size() == 3U);
   auto input = nn::EnsureContiguous(input_tensors[0]);
   const auto &weight = affine_ ? input_tensors[1] : nullptr;
+  const auto &bias = affine_ ? input_tensors[2] : nullptr;
   const auto &save_mean = output_tensors[1];
   const auto &save_invstd = output_tensors[2];
   ctx_.MarkNonDifferentiable({save_mean, save_invstd});
-  ctx_.SaveForBackward({input, weight, save_mean, save_invstd});
+  if (act_ != BatchNormAct::kNone) {
+    ctx_.SaveForBackward({input, weight, bias, save_mean, save_invstd});
+  } else {
+    ctx_.SaveForBackward({input, weight, save_mean, save_invstd});
+  }
 }
 
 std::vector<std::shared_ptr<Tensor>> BatchNorm2d::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
   auto saved = ctx_.GetSavedTensors();
-  CHECK_EQ(saved.size(), 4U);
   CHECK_GE(grad_outputs.size(), 1U);
+  auto grad_output = nn::EnsureContiguous(grad_outputs[0]);
+
+  if (act_ != BatchNormAct::kNone) {
+    CHECK_EQ(saved.size(), 5U);
+    const auto &input = saved[0];
+    const auto &weight = saved[1];
+    const auto &bias = saved[2];
+    const auto &save_mean = saved[3];
+    const auto &save_invstd = saved[4];
+    auto device = input->GetDevice().type();
+    auto [grad_input, grad_weight, grad_bias] =
+        Dispatcher::Instance()
+            .Call<std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>,
+                             std::shared_ptr<Tensor>>>(
+                {device, "BatchNorm2dActBackward"}, grad_output, input, weight,
+                bias, save_mean, save_invstd, training_,
+                static_cast<int>(act_));
+    if (affine_) {
+      return {grad_input, grad_weight, grad_bias};
+    }
+    return {grad_input};
+  }
+
+  CHECK_EQ(saved.size(), 4U);
   const auto &input = saved[0];
   const auto &weight = saved[1];
   const auto &save_mean = saved[2];
   const auto &save_invstd = saved[3];
-  auto grad_output = nn::EnsureContiguous(grad_outputs[0]);
 
   auto device = input->GetDevice().type();
   auto [grad_input, grad_weight, grad_bias] =
