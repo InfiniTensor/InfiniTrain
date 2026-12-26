@@ -4,12 +4,15 @@
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
+#include <initializer_list>
 #include <memory>
 #include <utility>
 #include <vector>
 
 #include "gtest/gtest.h"
 
+#include "infini_train/include/autograd/activations.h"
+#include "infini_train/include/autograd/normalization.h"
 #include "infini_train/include/checkpoint/checkpoint.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
@@ -281,6 +284,87 @@ TEST_P(VisionOpsTest, SgdMomentumWeightDecayAndCheckpointRoundTrip) {
   test::ExpectTensorFloatEqual(conv2->parameter("weight"),
                                ReadFloatVec(conv->parameter("weight")));
   std::filesystem::remove_all(tmp_dir);
+}
+
+TEST_P(VisionOpsTest, FusedBatchNormActAndAddReLUParity) {
+  const Device dev = GetDevice();
+  const int64_t n = 4, c = 3, h = 4, w = 4;
+  std::vector<float> x_vals(static_cast<size_t>(n * c * h * w));
+  std::vector<float> dy_vals(x_vals.size());
+  for (size_t i = 0; i < x_vals.size(); ++i) {
+    x_vals[i] =
+        std::sin(static_cast<float>(i) * 0.37f) * 4.0f + 2.5f;  // spans <0, >6
+    dy_vals[i] = std::cos(static_cast<float>(i) * 0.21f);
+  }
+  auto dy = MakeTensor(dy_vals, {n, c, h, w}, dev);
+
+  for (const auto act :
+       {autograd::BatchNormAct::kReLU, autograd::BatchNormAct::kReLU6}) {
+    auto bn_ref = std::make_shared<nn::BatchNorm2d>(c, 1e-5f, 0.1f, true, dev);
+    auto bn_fused =
+        std::make_shared<nn::BatchNorm2d>(c, 1e-5f, 0.1f, true, dev);
+    auto w_init = MakeTensor({1.3f, 0.7f, 2.1f}, {c}, dev);
+    auto b_init = MakeTensor({-0.5f, 3.0f, 5.5f}, {c}, dev);
+    bn_ref->mutable_parameter("weight")->get()->CopyFrom(w_init);
+    bn_ref->mutable_parameter("bias")->get()->CopyFrom(b_init);
+    bn_fused->mutable_parameter("weight")->get()->CopyFrom(w_init);
+    bn_fused->mutable_parameter("bias")->get()->CopyFrom(b_init);
+
+    auto x_ref = MakeTensor(x_vals, {n, c, h, w}, dev, true);
+    auto x_fused = MakeTensor(x_vals, {n, c, h, w}, dev, true);
+
+    auto bn_out = (*bn_ref)({x_ref});
+    std::shared_ptr<Tensor> y_ref;
+    if (act == autograd::BatchNormAct::kReLU) {
+      nn::ReLU relu;
+      y_ref = relu(bn_out)[0];
+    } else {
+      nn::ReLU6 relu6;
+      y_ref = relu6(bn_out)[0];
+    }
+    auto y_fused = bn_fused->ForwardWithAct({x_fused}, act)[0];
+    test::ExpectTensorNear(y_fused, ReadFloatVec(y_ref), 1e-4f);
+
+    y_ref->Backward(dy);
+    y_fused->Backward(dy);
+    test::ExpectTensorNear(x_fused->grad(), ReadFloatVec(x_ref->grad()), 1e-4f);
+    test::ExpectTensorNear(bn_fused->parameter("weight")->grad(),
+                           ReadFloatVec(bn_ref->parameter("weight")->grad()),
+                           1e-4f);
+    test::ExpectTensorNear(bn_fused->parameter("bias")->grad(),
+                           ReadFloatVec(bn_ref->parameter("bias")->grad()),
+                           1e-4f);
+    test::ExpectTensorNear(bn_fused->buffer("running_mean"),
+                           ReadFloatVec(bn_ref->buffer("running_mean")), 1e-5f);
+    test::ExpectTensorNear(bn_fused->buffer("running_var"),
+                           ReadFloatVec(bn_ref->buffer("running_var")), 1e-5f);
+  }
+
+  // Fused AddReLU + zero-copy Add::Backward diamond reuse (x + x)
+  auto a_ref = MakeTensor(x_vals, {n, c, h, w}, dev, true);
+  auto b_ref = MakeTensor(dy_vals, {n, c, h, w}, dev, true);
+  auto a_fused = MakeTensor(x_vals, {n, c, h, w}, dev, true);
+  auto b_fused = MakeTensor(dy_vals, {n, c, h, w}, dev, true);
+  nn::ReLU relu;
+  auto y_add_ref = relu({a_ref + b_ref})[0];
+  auto y_add_fused =
+      std::make_shared<autograd::AddReLU>()->Apply({a_fused, b_fused})[0];
+  test::ExpectTensorNear(y_add_fused, ReadFloatVec(y_add_ref), 1e-5f);
+  y_add_ref->Backward(dy);
+  y_add_fused->Backward(dy);
+  test::ExpectTensorNear(a_fused->grad(), ReadFloatVec(a_ref->grad()), 1e-5f);
+  test::ExpectTensorNear(b_fused->grad(), ReadFloatVec(b_ref->grad()), 1e-5f);
+
+  // Non-leaf diamond reuse: z = relu(a); out = z + z (exercises CoW guard)
+  auto leaf = MakeTensor(x_vals, {n, c, h, w}, dev, true);
+  auto z = relu({leaf})[0];
+  auto dbl = z + z;
+  dbl->Backward(dy);
+  auto leaf_ref = MakeTensor(x_vals, {n, c, h, w}, dev, true);
+  auto z_ref = relu({leaf_ref})[0];
+  auto dbl_ref = z_ref * 2.0f;
+  dbl_ref->Backward(dy);
+  test::ExpectTensorNear(leaf->grad(), ReadFloatVec(leaf_ref->grad()), 1e-5f);
 }
 
 INFINI_TRAIN_REGISTER_TEST(VisionOpsTest);
