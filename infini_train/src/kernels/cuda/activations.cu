@@ -168,6 +168,41 @@ __global__ void ReLUBackwardKernel(const T *__restrict__ x,
     constexpr int kVec = ActVecTraits<T>::kVec;
     const int64_t vec_count = numel / kVec;
     if (gid < vec_count) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+      if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+        const uint4 x_raw = reinterpret_cast<const uint4 *>(x)[gid];
+        uint4 dy_raw = reinterpret_cast<const uint4 *>(dy)[gid];
+        const auto *xh = reinterpret_cast<const __nv_bfloat162 *>(&x_raw);
+        auto *dy_u32 = reinterpret_cast<uint32_t *>(&dy_raw);
+        const __nv_bfloat162 zero2 = __float2bfloat162_rn(0.0f);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          dy_u32[i] &= __hgt2_mask(xh[i], zero2);
+        }
+        reinterpret_cast<uint4 *>(dx)[gid] = dy_raw;
+      } else if constexpr (std::is_same_v<T, __half>) {
+        const uint4 x_raw = reinterpret_cast<const uint4 *>(x)[gid];
+        uint4 dy_raw = reinterpret_cast<const uint4 *>(dy)[gid];
+        const auto *xh = reinterpret_cast<const __half2 *>(&x_raw);
+        auto *dy_u32 = reinterpret_cast<uint32_t *>(&dy_raw);
+        const __half2 zero2 = __float2half2_rn(0.0f);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          dy_u32[i] &= __hgt2_mask(xh[i], zero2);
+        }
+        reinterpret_cast<uint4 *>(dx)[gid] = dy_raw;
+      } else {
+        float x_vals[kVec];
+        float dy_vals[kVec];
+        ActVecTraits<T>::Load(x + gid * kVec, x_vals);
+        ActVecTraits<T>::Load(dy + gid * kVec, dy_vals);
+#pragma unroll
+        for (int i = 0; i < kVec; ++i) {
+          dy_vals[i] = x_vals[i] > 0.0f ? dy_vals[i] : 0.0f;
+        }
+        ActVecTraits<T>::Store(dx + gid * kVec, dy_vals);
+      }
+#else
       float x_vals[kVec];
       float dy_vals[kVec];
       ActVecTraits<T>::Load(x + gid * kVec, x_vals);
@@ -177,6 +212,7 @@ __global__ void ReLUBackwardKernel(const T *__restrict__ x,
         dy_vals[i] = x_vals[i] > 0.0f ? dy_vals[i] : 0.0f;
       }
       ActVecTraits<T>::Store(dx + gid * kVec, dy_vals);
+#endif
     }
     const int64_t tail = numel - vec_count * kVec;
     if (gid < tail) {
@@ -269,6 +305,44 @@ __global__ void ReLU6BackwardKernel(const T *__restrict__ x,
     constexpr int kVec = ActVecTraits<T>::kVec;
     const int64_t vec_count = numel / kVec;
     if (gid < vec_count) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+      if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+        const uint4 x_raw = reinterpret_cast<const uint4 *>(x)[gid];
+        uint4 dy_raw = reinterpret_cast<const uint4 *>(dy)[gid];
+        const auto *xh = reinterpret_cast<const __nv_bfloat162 *>(&x_raw);
+        auto *dy_u32 = reinterpret_cast<uint32_t *>(&dy_raw);
+        const __nv_bfloat162 zero2 = __float2bfloat162_rn(0.0f);
+        const __nv_bfloat162 six2 = __float2bfloat162_rn(6.0f);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          dy_u32[i] &= (__hgt2_mask(xh[i], zero2) & __hlt2_mask(xh[i], six2));
+        }
+        reinterpret_cast<uint4 *>(dx)[gid] = dy_raw;
+      } else if constexpr (std::is_same_v<T, __half>) {
+        const uint4 x_raw = reinterpret_cast<const uint4 *>(x)[gid];
+        uint4 dy_raw = reinterpret_cast<const uint4 *>(dy)[gid];
+        const auto *xh = reinterpret_cast<const __half2 *>(&x_raw);
+        auto *dy_u32 = reinterpret_cast<uint32_t *>(&dy_raw);
+        const __half2 zero2 = __float2half2_rn(0.0f);
+        const __half2 six2 = __float2half2_rn(6.0f);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          dy_u32[i] &= (__hgt2_mask(xh[i], zero2) & __hlt2_mask(xh[i], six2));
+        }
+        reinterpret_cast<uint4 *>(dx)[gid] = dy_raw;
+      } else {
+        float x_vals[kVec];
+        float dy_vals[kVec];
+        ActVecTraits<T>::Load(x + gid * kVec, x_vals);
+        ActVecTraits<T>::Load(dy + gid * kVec, dy_vals);
+#pragma unroll
+        for (int i = 0; i < kVec; ++i) {
+          const float v = x_vals[i];
+          dy_vals[i] = (v > 0.0f && v < 6.0f) ? dy_vals[i] : 0.0f;
+        }
+        ActVecTraits<T>::Store(dx + gid * kVec, dy_vals);
+      }
+#else
       float x_vals[kVec];
       float dy_vals[kVec];
       ActVecTraits<T>::Load(x + gid * kVec, x_vals);
@@ -279,6 +353,7 @@ __global__ void ReLU6BackwardKernel(const T *__restrict__ x,
         dy_vals[i] = (v > 0.0f && v < 6.0f) ? dy_vals[i] : 0.0f;
       }
       ActVecTraits<T>::Store(dx + gid * kVec, dy_vals);
+#endif
     }
     const int64_t tail = numel - vec_count * kVec;
     if (gid < tail) {
@@ -291,6 +366,84 @@ __global__ void ReLU6BackwardKernel(const T *__restrict__ x,
     if (gid < numel) {
       const float v = common::cuda::Cast<float>(x[gid]);
       dx[gid] = (v > 0.0f && v < 6.0f) ? dy[gid] : common::cuda::Cast<T>(0.0f);
+    }
+  }
+}
+
+template <typename T, bool kVectorized>
+__global__ void AddReLUForwardKernel(const T *__restrict__ a,
+                                     const T *__restrict__ b, T *__restrict__ y,
+                                     int64_t numel) {
+  const int64_t gid =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if constexpr (kVectorized && ActVecTraits<T>::kVec > 1) {
+    constexpr int kVec = ActVecTraits<T>::kVec;
+    const int64_t vec_count = numel / kVec;
+    if (gid < vec_count) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+      if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+        const uint4 a_raw = reinterpret_cast<const uint4 *>(a)[gid];
+        const uint4 b_raw = reinterpret_cast<const uint4 *>(b)[gid];
+        uint4 y_raw;
+        const auto *ah = reinterpret_cast<const __nv_bfloat162 *>(&a_raw);
+        const auto *bh = reinterpret_cast<const __nv_bfloat162 *>(&b_raw);
+        auto *yh = reinterpret_cast<__nv_bfloat162 *>(&y_raw);
+        const __nv_bfloat162 zero2 = __float2bfloat162_rn(0.0f);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          yh[i] = __hmax2(__hadd2(ah[i], bh[i]), zero2);
+        }
+        reinterpret_cast<uint4 *>(y)[gid] = y_raw;
+      } else if constexpr (std::is_same_v<T, __half>) {
+        const uint4 a_raw = reinterpret_cast<const uint4 *>(a)[gid];
+        const uint4 b_raw = reinterpret_cast<const uint4 *>(b)[gid];
+        uint4 y_raw;
+        const auto *ah = reinterpret_cast<const __half2 *>(&a_raw);
+        const auto *bh = reinterpret_cast<const __half2 *>(&b_raw);
+        auto *yh = reinterpret_cast<__half2 *>(&y_raw);
+        const __half2 zero2 = __float2half2_rn(0.0f);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          yh[i] = __hmax2(__hadd2(ah[i], bh[i]), zero2);
+        }
+        reinterpret_cast<uint4 *>(y)[gid] = y_raw;
+      } else {
+        float a_vals[kVec];
+        float b_vals[kVec];
+        ActVecTraits<T>::Load(a + gid * kVec, a_vals);
+        ActVecTraits<T>::Load(b + gid * kVec, b_vals);
+#pragma unroll
+        for (int i = 0; i < kVec; ++i) {
+          const float s = a_vals[i] + b_vals[i];
+          a_vals[i] = s > 0.0f ? s : 0.0f;
+        }
+        ActVecTraits<T>::Store(y + gid * kVec, a_vals);
+      }
+#else
+      float a_vals[kVec];
+      float b_vals[kVec];
+      ActVecTraits<T>::Load(a + gid * kVec, a_vals);
+      ActVecTraits<T>::Load(b + gid * kVec, b_vals);
+#pragma unroll
+      for (int i = 0; i < kVec; ++i) {
+        const float s = a_vals[i] + b_vals[i];
+        a_vals[i] = s > 0.0f ? s : 0.0f;
+      }
+      ActVecTraits<T>::Store(y + gid * kVec, a_vals);
+#endif
+    }
+    const int64_t tail = numel - vec_count * kVec;
+    if (gid < tail) {
+      const int64_t sidx = vec_count * kVec + gid;
+      const float s = common::cuda::Cast<float>(a[sidx]) +
+                      common::cuda::Cast<float>(b[sidx]);
+      y[sidx] = common::cuda::Cast<T>(s > 0.0f ? s : 0.0f);
+    }
+  } else {
+    if (gid < numel) {
+      const float s =
+          common::cuda::Cast<float>(a[gid]) + common::cuda::Cast<float>(b[gid]);
+      y[gid] = common::cuda::Cast<T>(s > 0.0f ? s : 0.0f);
     }
   }
 }
@@ -459,6 +612,46 @@ std::shared_ptr<Tensor> ReLU6Backward(
   return grad_input;
 }
 
+std::shared_ptr<Tensor> AddReLUForward(const std::shared_ptr<Tensor> &a,
+                                       const std::shared_ptr<Tensor> &b) {
+  auto device = a->GetDevice();
+  auto output = std::make_shared<Tensor>(a->Dims(), a->Dtype(), device);
+  const int64_t numel = static_cast<int64_t>(a->NumElements());
+  if (numel == 0) {
+    return output;
+  }
+  const cudaStream_t stream = GetCurrentCudaStream(device);
+  const auto a_addr = reinterpret_cast<uintptr_t>(a->DataPtr());
+  const auto b_addr = reinterpret_cast<uintptr_t>(b->DataPtr());
+  const auto y_addr = reinterpret_cast<uintptr_t>(output->DataPtr());
+
+  core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
+      a->Dtype(),
+      [=]<typename T>() {
+        constexpr int kVec = ActVecTraits<T>::kVec;
+        const bool can_vec = (kVec > 1) && ((a_addr & 15U) == 0U) &&
+                             ((b_addr & 15U) == 0U) && ((y_addr & 15U) == 0U);
+        if (can_vec) {
+          const int64_t vec_count = numel / kVec;
+          const int num_blocks = std::max<int>(
+              1, static_cast<int>((vec_count + kBlockSize - 1) / kBlockSize));
+          AddReLUForwardKernel<T, true><<<num_blocks, kBlockSize, 0, stream>>>(
+              static_cast<const T *>(a->DataPtr()),
+              static_cast<const T *>(b->DataPtr()),
+              static_cast<T *>(output->DataPtr()), numel);
+        } else {
+          const int num_blocks =
+              static_cast<int>((numel + kBlockSize - 1) / kBlockSize);
+          AddReLUForwardKernel<T, false><<<num_blocks, kBlockSize, 0, stream>>>(
+              static_cast<const T *>(a->DataPtr()),
+              static_cast<const T *>(b->DataPtr()),
+              static_cast<T *>(output->DataPtr()), numel);
+        }
+      },
+      "CUDA AddReLUForward");
+  return output;
+}
+
 }  // namespace infini_train::kernels::cuda
 
 #define REGISTER_CUDA_ACTIVATION_KERNEL(kernel_name)                    \
@@ -469,5 +662,6 @@ REGISTER_CUDA_ACTIVATION_KERNEL(ReLUForward)
 REGISTER_CUDA_ACTIVATION_KERNEL(ReLUBackward)
 REGISTER_CUDA_ACTIVATION_KERNEL(ReLU6Forward)
 REGISTER_CUDA_ACTIVATION_KERNEL(ReLU6Backward)
+REGISTER_CUDA_ACTIVATION_KERNEL(AddReLUForward)
 
 #undef REGISTER_CUDA_ACTIVATION_KERNEL

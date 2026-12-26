@@ -1,6 +1,9 @@
 #include <cstddef>
+#include <cstdint>
 
 #include <cub/warp/warp_reduce.cuh>
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
 
 #include "infini_train/include/common/common.h"
 #include "infini_train/include/common/cuda/common_cuda.h"
@@ -1435,9 +1438,122 @@ std::shared_ptr<Tensor> AndForward(const std::shared_ptr<Tensor> &a,
            , INFINI_ALL_NUMERIC_TYPES)
 }
 
+// Native Ampere+ SIMD AddForward for BF16/FP16 (4x __hadd2 per 128-bit load).
+__global__ void AddForwardBF16SimdKernel(__nv_bfloat16 *__restrict__ output,
+                                         const __nv_bfloat16 *__restrict__ a,
+                                         const __nv_bfloat16 *__restrict__ b,
+                                         size_t num_elements) {
+  const size_t num_vecs = num_elements >> 3;
+  const size_t grid_stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+  for (size_t vid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       vid < num_vecs; vid += grid_stride) {
+    const uint4 a_raw = reinterpret_cast<const uint4 *>(a)[vid];
+    const uint4 b_raw = reinterpret_cast<const uint4 *>(b)[vid];
+    uint4 out_raw;
+    const auto *ah = reinterpret_cast<const __nv_bfloat162 *>(&a_raw);
+    const auto *bh = reinterpret_cast<const __nv_bfloat162 *>(&b_raw);
+    auto *oh = reinterpret_cast<__nv_bfloat162 *>(&out_raw);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      oh[i] = __hadd2(ah[i], bh[i]);
+    }
+#else
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const float2 af = __bfloat1622float2(ah[i]);
+      const float2 bf = __bfloat1622float2(bh[i]);
+      oh[i] = __floats2bfloat162_rn(af.x + bf.x, af.y + bf.y);
+    }
+#endif
+    reinterpret_cast<uint4 *>(output)[vid] = out_raw;
+  }
+  const size_t tail_start = num_vecs << 3;
+  for (size_t idx = tail_start + static_cast<size_t>(blockIdx.x) * blockDim.x +
+                    threadIdx.x;
+       idx < num_elements; idx += grid_stride) {
+    output[idx] = Add(a[idx], b[idx]);
+  }
+}
+
+__global__ void AddForwardFP16SimdKernel(__half *__restrict__ output,
+                                         const __half *__restrict__ a,
+                                         const __half *__restrict__ b,
+                                         size_t num_elements) {
+  const size_t num_vecs = num_elements >> 3;
+  const size_t grid_stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+  for (size_t vid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       vid < num_vecs; vid += grid_stride) {
+    const uint4 a_raw = reinterpret_cast<const uint4 *>(a)[vid];
+    const uint4 b_raw = reinterpret_cast<const uint4 *>(b)[vid];
+    uint4 out_raw;
+    const auto *ah = reinterpret_cast<const __half2 *>(&a_raw);
+    const auto *bh = reinterpret_cast<const __half2 *>(&b_raw);
+    auto *oh = reinterpret_cast<__half2 *>(&out_raw);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      oh[i] = __hadd2(ah[i], bh[i]);
+    }
+#else
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const float2 af = __half22float2(ah[i]);
+      const float2 bf = __half22float2(bh[i]);
+      oh[i] = __floats2half2_rn(af.x + bf.x, af.y + bf.y);
+    }
+#endif
+    reinterpret_cast<uint4 *>(output)[vid] = out_raw;
+  }
+  const size_t tail_start = num_vecs << 3;
+  for (size_t idx = tail_start + static_cast<size_t>(blockIdx.x) * blockDim.x +
+                    threadIdx.x;
+       idx < num_elements; idx += grid_stride) {
+    output[idx] = Add(a[idx], b[idx]);
+  }
+}
+
 std::shared_ptr<Tensor> AddForward(const std::shared_ptr<Tensor> &a,
                                    const std::shared_ptr<Tensor> &b) {
-  DISPATCH(a->Dtype(),
+  const auto dtype = a->Dtype();
+  if ((dtype == DataType::kBFLOAT16 || dtype == DataType::kFLOAT16) &&
+      ShapesEqual(a->Dims(), b->Dims()) && a->IsContiguous() &&
+      b->IsContiguous()) {
+    const size_t numel = a->NumElements();
+    auto output = std::make_shared<Tensor>(a->Dims(), dtype, a->GetDevice());
+    if (numel == 0) {
+      return output;
+    }
+    const bool aligned =
+        ((reinterpret_cast<uintptr_t>(output->DataPtr()) & 15U) == 0U) &&
+        ((reinterpret_cast<uintptr_t>(a->DataPtr()) & 15U) == 0U) &&
+        ((reinterpret_cast<uintptr_t>(b->DataPtr()) & 15U) == 0U);
+    if (aligned && numel >= 8U) {
+      const auto device = output->GetDevice();
+      const auto &cuda_stream =
+          dynamic_cast<infini_train::core::cuda::CudaStream *>(
+              infini_train::core::GetDeviceGuardImpl(device.type())
+                  ->GetStream(device))
+              ->cuda_stream();
+      const size_t num_vecs = numel >> 3;
+      const dim3 block_dims(std::min<size_t>(256U, num_vecs));
+      const dim3 grid_dims(
+          std::min<size_t>(CEIL_DIV(num_vecs, block_dims.x), 65535U));
+      if (dtype == DataType::kBFLOAT16) {
+        AddForwardBF16SimdKernel<<<grid_dims, block_dims, 0, cuda_stream>>>(
+            static_cast<__nv_bfloat16 *>(output->DataPtr()),
+            static_cast<const __nv_bfloat16 *>(a->DataPtr()),
+            static_cast<const __nv_bfloat16 *>(b->DataPtr()), numel);
+      } else {
+        AddForwardFP16SimdKernel<<<grid_dims, block_dims, 0, cuda_stream>>>(
+            static_cast<__half *>(output->DataPtr()),
+            static_cast<const __half *>(a->DataPtr()),
+            static_cast<const __half *>(b->DataPtr()), numel);
+      }
+      return output;
+    }
+  }
+  DISPATCH(dtype,
            return BinaryForward(
                a, b, [] __device__(auto x, auto y) { return Add(x, y); });
            , INFINI_ALL_FLOATING_TYPES)

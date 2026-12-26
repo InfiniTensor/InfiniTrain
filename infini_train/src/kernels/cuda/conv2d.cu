@@ -827,6 +827,228 @@ __global__ void Depthwise3x3SmallKernel(
   y[idx] = common::cuda::Cast<T>(acc);
 }
 
+// Coalesced 2D reduction across batch dimension for zero-copy strided-batched
+// 1x1 Conv2dBackwardWeight: partial [n, w_elems] FP32 -> dw [w_elems] T.
+// Grid: ceil(w_elems / 32), Block: (32, 8).
+template <typename T>
+__global__ void ReduceBatchedWeightGradKernel(const float *__restrict__ partial,
+                                              T *__restrict__ dw, int64_t n,
+                                              int64_t w_elems) {
+  __shared__ float s_buf[8][32];
+  const int64_t col = static_cast<int64_t>(blockIdx.x) * 32 + threadIdx.x;
+  float acc = 0.0f;
+  if (col < w_elems) {
+    for (int64_t b = threadIdx.y; b < n; b += 8) {
+      acc += partial[b * w_elems + col];
+    }
+  }
+  s_buf[threadIdx.y][threadIdx.x] = acc;
+  __syncthreads();
+  if (threadIdx.y == 0 && col < w_elems) {
+    float sum = s_buf[0][threadIdx.x] + s_buf[1][threadIdx.x] +
+                s_buf[2][threadIdx.x] + s_buf[3][threadIdx.x] +
+                s_buf[4][threadIdx.x] + s_buf[5][threadIdx.x] +
+                s_buf[6][threadIdx.x] + s_buf[7][threadIdx.x];
+    dw[col] = common::cuda::Cast<T>(sum);
+  }
+}
+
+// SMEM-cached 3x3 depthwise stride=2, pad=1 backward input kernel for
+// 16 < max(h_in, w_in) <= 32 (e.g., 32x32 -> 16x16). Loads dy once into
+// 0-padded shared memory sdy[18*18] and w[0..8] into registers (zero global
+// re-reads of dy, zero bounds checks in the 4 parity branches).
+template <typename T>
+__global__ void Depthwise3x3BwdInputStride2Plane32Kernel(
+    const T *__restrict__ dy, const T *__restrict__ w, T *__restrict__ dx,
+    int64_t c, int64_t h_in, int64_t w_in, int64_t h_out, int64_t w_out,
+    ConvFastDivMod w_in_dm, ConvFastDivMod w_out_dm, ConvFastDivMod c_dm) {
+  __shared__ float sdy[18 * 18];
+
+  const int64_t plane = blockIdx.x;
+  int64_t ch = 0;
+  if (plane < (1LL << 31)) {
+    uint32_t dummy_n = 0;
+    uint32_t r_ch = 0;
+    c_dm.DivMod(static_cast<uint32_t>(plane), dummy_n, r_ch);
+    ch = r_ch;
+  } else {
+    ch = plane % c;
+  }
+
+  const int ph = static_cast<int>(h_out) + 2;
+  const int pw = static_cast<int>(w_out) + 2;
+  const int out_hw = static_cast<int>(h_out * w_out);
+  const int in_hw = static_cast<int>(h_in * w_in);
+  const int tid = threadIdx.x;
+
+  if (tid < pw) {
+    sdy[tid] = 0.0f;
+    sdy[(ph - 1) * pw + tid] = 0.0f;
+  }
+  if (tid < ph) {
+    sdy[tid * pw] = 0.0f;
+    sdy[tid * pw + (pw - 1)] = 0.0f;
+  }
+
+  const T *dy_p = dy + plane * out_hw;
+  for (int pos = tid; pos < out_hw; pos += kBlockSize) {
+    uint32_t oh_u = 0;
+    uint32_t ow_u = 0;
+    w_out_dm.DivMod(static_cast<uint32_t>(pos), oh_u, ow_u);
+    sdy[(static_cast<int>(oh_u) + 1) * pw + (static_cast<int>(ow_u) + 1)] =
+        common::cuda::Cast<float>(dy_p[pos]);
+  }
+  __syncthreads();
+
+  const T *w_c = w + ch * 9;
+  const float w0 = common::cuda::Cast<float>(w_c[0]);
+  const float w1 = common::cuda::Cast<float>(w_c[1]);
+  const float w2 = common::cuda::Cast<float>(w_c[2]);
+  const float w3 = common::cuda::Cast<float>(w_c[3]);
+  const float w4 = common::cuda::Cast<float>(w_c[4]);
+  const float w5 = common::cuda::Cast<float>(w_c[5]);
+  const float w6 = common::cuda::Cast<float>(w_c[6]);
+  const float w7 = common::cuda::Cast<float>(w_c[7]);
+  const float w8 = common::cuda::Cast<float>(w_c[8]);
+
+  T *dx_p = dx + plane * in_hw;
+  for (int pos = tid; pos < in_hw; pos += kBlockSize) {
+    uint32_t ih_u = 0;
+    uint32_t iw_u = 0;
+    w_in_dm.DivMod(static_cast<uint32_t>(pos), ih_u, iw_u);
+    const int ih = static_cast<int>(ih_u);
+    const int iw = static_cast<int>(iw_u);
+    float acc = 0.0f;
+    if ((ih & 1) == 0) {
+      const int r = (ih >> 1) + 1;
+      if ((iw & 1) == 0) {
+        const int col = (iw >> 1) + 1;
+        acc = sdy[r * pw + col] * w4;
+      } else {
+        const int c2 = ((iw - 1) >> 1) + 1;
+        const int c0 = ((iw + 1) >> 1) + 1;
+        acc = fmaf(sdy[r * pw + c2], w5, sdy[r * pw + c0] * w3);
+      }
+    } else {
+      const int r2 = ((ih - 1) >> 1) + 1;
+      const int r0 = ((ih + 1) >> 1) + 1;
+      if ((iw & 1) == 0) {
+        const int col = (iw >> 1) + 1;
+        acc = fmaf(sdy[r2 * pw + col], w7, sdy[r0 * pw + col] * w1);
+      } else {
+        const int c2 = ((iw - 1) >> 1) + 1;
+        const int c0 = ((iw + 1) >> 1) + 1;
+        acc = sdy[r2 * pw + c2] * w8;
+        acc = fmaf(sdy[r2 * pw + c0], w6, acc);
+        acc = fmaf(sdy[r0 * pw + c2], w2, acc);
+        acc = fmaf(sdy[r0 * pw + c0], w0, acc);
+      }
+    }
+    dx_p[pos] = common::cuda::Cast<T>(acc);
+  }
+}
+
+// Warp-per-plane SMEM-cached 3x3 depthwise stride=2, pad=1 backward input
+// kernel for small input planes (h_in <= 16 && w_in <= 16, h_out,w_out <= 8).
+template <typename T>
+__global__ void Depthwise3x3BwdInputStride2WarpSmallKernel(
+    const T *__restrict__ dy, const T *__restrict__ w, T *__restrict__ dx,
+    int64_t total_planes, int64_t c, int64_t h_in, int64_t w_in, int64_t h_out,
+    int64_t w_out, ConvFastDivMod w_in_dm, ConvFastDivMod w_out_dm,
+    ConvFastDivMod c_dm) {
+  constexpr int kNumWarps = kBlockSize / 32;
+  __shared__ float sdy_all[kNumWarps][100];
+
+  const int warp_id = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int64_t plane = static_cast<int64_t>(blockIdx.x) * kNumWarps + warp_id;
+  if (plane >= total_planes) {
+    return;
+  }
+
+  int64_t ch = 0;
+  if (plane < (1LL << 31)) {
+    uint32_t dummy_n = 0;
+    uint32_t r_ch = 0;
+    c_dm.DivMod(static_cast<uint32_t>(plane), dummy_n, r_ch);
+    ch = r_ch;
+  } else {
+    ch = plane % c;
+  }
+
+  float *sdy = sdy_all[warp_id];
+  const int ph = static_cast<int>(h_out) + 2;
+  const int pw = static_cast<int>(w_out) + 2;
+  const int out_hw = static_cast<int>(h_out * w_out);
+  const int in_hw = static_cast<int>(h_in * w_in);
+
+  if (lane < pw) {
+    sdy[lane] = 0.0f;
+    sdy[(ph - 1) * pw + lane] = 0.0f;
+  }
+  if (lane < ph) {
+    sdy[lane * pw] = 0.0f;
+    sdy[lane * pw + (pw - 1)] = 0.0f;
+  }
+
+  const T *dy_p = dy + plane * out_hw;
+  for (int pos = lane; pos < out_hw; pos += 32) {
+    uint32_t oh_u = 0;
+    uint32_t ow_u = 0;
+    w_out_dm.DivMod(static_cast<uint32_t>(pos), oh_u, ow_u);
+    sdy[(static_cast<int>(oh_u) + 1) * pw + (static_cast<int>(ow_u) + 1)] =
+        common::cuda::Cast<float>(dy_p[pos]);
+  }
+  __syncwarp();
+
+  const T *w_c = w + ch * 9;
+  const float w0 = common::cuda::Cast<float>(w_c[0]);
+  const float w1 = common::cuda::Cast<float>(w_c[1]);
+  const float w2 = common::cuda::Cast<float>(w_c[2]);
+  const float w3 = common::cuda::Cast<float>(w_c[3]);
+  const float w4 = common::cuda::Cast<float>(w_c[4]);
+  const float w5 = common::cuda::Cast<float>(w_c[5]);
+  const float w6 = common::cuda::Cast<float>(w_c[6]);
+  const float w7 = common::cuda::Cast<float>(w_c[7]);
+  const float w8 = common::cuda::Cast<float>(w_c[8]);
+
+  T *dx_p = dx + plane * in_hw;
+  for (int pos = lane; pos < in_hw; pos += 32) {
+    uint32_t ih_u = 0;
+    uint32_t iw_u = 0;
+    w_in_dm.DivMod(static_cast<uint32_t>(pos), ih_u, iw_u);
+    const int ih = static_cast<int>(ih_u);
+    const int iw = static_cast<int>(iw_u);
+    float acc = 0.0f;
+    if ((ih & 1) == 0) {
+      const int r = (ih >> 1) + 1;
+      if ((iw & 1) == 0) {
+        const int col = (iw >> 1) + 1;
+        acc = sdy[r * pw + col] * w4;
+      } else {
+        const int c2 = ((iw - 1) >> 1) + 1;
+        const int c0 = ((iw + 1) >> 1) + 1;
+        acc = fmaf(sdy[r * pw + c2], w5, sdy[r * pw + c0] * w3);
+      }
+    } else {
+      const int r2 = ((ih - 1) >> 1) + 1;
+      const int r0 = ((ih + 1) >> 1) + 1;
+      if ((iw & 1) == 0) {
+        const int col = (iw >> 1) + 1;
+        acc = fmaf(sdy[r2 * pw + col], w7, sdy[r0 * pw + col] * w1);
+      } else {
+        const int c2 = ((iw - 1) >> 1) + 1;
+        const int c0 = ((iw + 1) >> 1) + 1;
+        acc = sdy[r2 * pw + c2] * w8;
+        acc = fmaf(sdy[r2 * pw + c0], w6, acc);
+        acc = fmaf(sdy[r0 * pw + c2], w2, acc);
+        acc = fmaf(sdy[r0 * pw + c0], w0, acc);
+      }
+    }
+    dx_p[pos] = common::cuda::Cast<T>(acc);
+  }
+}
+
 // Parity-unrolled 3x3 depthwise stride=2, pad=1 backward input kernel.
 // Each input pixel touches at most 1, 2, or 4 output pixels (zero modulo ops).
 template <typename T>
@@ -2248,21 +2470,44 @@ std::shared_ptr<Tensor> Conv2dBackwardInput(
                       h_out, w_out, h_in, w_in, w_dm, h_dm, c_dm);
             }
           } else {
-            const int64_t total = n * c_in * in_hw;
-            const int blocks =
-                static_cast<int>((total + kBlockSize - 1) / kBlockSize);
-            const auto w_dm = ConvFastDivMod::Create(
+            const auto w_in_dm = ConvFastDivMod::Create(
                 static_cast<uint32_t>(std::max<int64_t>(1, w_in)));
-            const auto h_dm = ConvFastDivMod::Create(
-                static_cast<uint32_t>(std::max<int64_t>(1, h_in)));
+            const auto w_out_dm = ConvFastDivMod::Create(
+                static_cast<uint32_t>(std::max<int64_t>(1, w_out)));
             const auto c_dm = ConvFastDivMod::Create(
                 static_cast<uint32_t>(std::max<int64_t>(1, c_in)));
-            Depthwise3x3BwdInputStride2Kernel<T>
-                <<<blocks, kBlockSize, 0, stream>>>(
-                    static_cast<const T *>(grad_output->DataPtr()),
-                    static_cast<const T *>(w_match->DataPtr()),
-                    static_cast<T *>(grad_input->DataPtr()), total, c_in, h_in,
-                    w_in, h_out, w_out, w_dm, h_dm, c_dm);
+            if (h_in <= 16 && w_in <= 16 && h_out <= 8 && w_out <= 8 &&
+                h_in > 0 && w_in > 0 && h_out > 0 && w_out > 0) {
+              const int64_t total_planes = n * c_in;
+              const int blocks = static_cast<int>((total_planes + 7) / 8);
+              Depthwise3x3BwdInputStride2WarpSmallKernel<T>
+                  <<<blocks, kBlockSize, 0, stream>>>(
+                      static_cast<const T *>(grad_output->DataPtr()),
+                      static_cast<const T *>(w_match->DataPtr()),
+                      static_cast<T *>(grad_input->DataPtr()), total_planes,
+                      c_in, h_in, w_in, h_out, w_out, w_in_dm, w_out_dm, c_dm);
+            } else if (h_in <= 32 && w_in <= 32 && h_out <= 16 && w_out <= 16 &&
+                       h_in > 0 && w_in > 0 && h_out > 0 && w_out > 0) {
+              Depthwise3x3BwdInputStride2Plane32Kernel<T>
+                  <<<static_cast<unsigned int>(n * c_in), kBlockSize, 0,
+                     stream>>>(static_cast<const T *>(grad_output->DataPtr()),
+                               static_cast<const T *>(w_match->DataPtr()),
+                               static_cast<T *>(grad_input->DataPtr()), c_in,
+                               h_in, w_in, h_out, w_out, w_in_dm, w_out_dm,
+                               c_dm);
+            } else {
+              const int64_t total = n * c_in * in_hw;
+              const int blocks =
+                  static_cast<int>((total + kBlockSize - 1) / kBlockSize);
+              const auto h_dm = ConvFastDivMod::Create(
+                  static_cast<uint32_t>(std::max<int64_t>(1, h_in)));
+              Depthwise3x3BwdInputStride2Kernel<T>
+                  <<<blocks, kBlockSize, 0, stream>>>(
+                      static_cast<const T *>(grad_output->DataPtr()),
+                      static_cast<const T *>(w_match->DataPtr()),
+                      static_cast<T *>(grad_input->DataPtr()), total, c_in,
+                      h_in, w_in, h_out, w_out, w_in_dm, h_dm, c_dm);
+            }
           }
         },
         "CUDA Depthwise3x3BackwardInput");
@@ -2711,6 +2956,60 @@ std::shared_ptr<Tensor> Conv2dBackwardWeight(
         static_cast<size_t>(n * c_in_g * in_hw) * elem_bytes;
     const size_t dy_pack_bytes =
         static_cast<size_t>(n * c_out_g * out_hw) * elem_bytes;
+    const int64_t w_elems = c_out_g * c_in_g;
+    const size_t partial_bytes =
+        static_cast<size_t>(n) * static_cast<size_t>(w_elems) * sizeof(float);
+    const size_t pack_traffic = (x_pack_bytes + dy_pack_bytes) * 2;
+    const bool use_strided_bwd_w =
+        (n > 1) && (out_hw >= 64) &&
+        (dtype == DataType::kFLOAT32 || dtype == DataType::kBFLOAT16 ||
+         dtype == DataType::kFLOAT16) &&
+        (partial_bytes <= kMaxCudnnWorkspaceBytes) &&
+        (partial_bytes * 2 < pack_traffic);
+    if (use_strided_bwd_w) {
+      float *partials =
+          static_cast<float *>(GetScratchWorkspace(device, partial_bytes));
+      const int red_blocks = static_cast<int>((w_elems + 31) / 32);
+      const dim3 red_block(32, 8);
+      for (int64_t g = 0; g < groups; ++g) {
+        const void *x_g = x_bytes + (g * c_in_g * in_hw) * elem_bytes;
+        const void *dy_g = dy_bytes + (g * c_out_g * out_hw) * elem_bytes;
+        void *dw_g = dw_bytes + (g * w_elems) * elem_bytes;
+        Dispatcher::Instance().Call<void>(
+            {device.type(), "Gemm"}, device,
+            GemmParams{
+                .trans_a = GemmTranspose::kTranspose,
+                .trans_b = GemmTranspose::kNoTranspose,
+                .m = static_cast<int>(c_in_g),
+                .n = static_cast<int>(c_out_g),
+                .k = static_cast<int>(out_hw),
+                .A = x_g,
+                .lda = static_cast<int>(in_hw),
+                .B = dy_g,
+                .ldb = static_cast<int>(out_hw),
+                .C = partials,
+                .ldc = static_cast<int>(c_in_g),
+                .alpha = 1.0f,
+                .beta = 0.0f,
+                .batch_count = static_cast<int>(n),
+                .stride_a = c_in * in_hw,
+                .stride_b = c_out * out_hw,
+                .stride_c = w_elems,
+                .input_dtype = dtype,
+                .output_dtype = DataType::kFLOAT32,
+            });
+        core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
+            dtype,
+            [=]<typename T>() {
+              ReduceBatchedWeightGradKernel<T>
+                  <<<red_blocks, red_block, 0, stream>>>(
+                      partials, static_cast<T *>(dw_g), n, w_elems);
+            },
+            "CUDA Conv2dBackwardWeight 1x1 Reduce");
+      }
+      return grad_weight;
+    }
+
     void *x_pack = GetScratchWorkspace(device, x_pack_bytes);
     void *dy_pack = GetAuxWorkspace(device, dy_pack_bytes);
     for (int64_t g = 0; g < groups; ++g) {
