@@ -861,74 +861,78 @@ __global__ void FusedMomentumSgdKernel(
 #else
     const SgdBatch batch,
 #endif
-    int num_tensors, const float *__restrict__ lr_dev, float lr_scalar,
-    float momentum, float decay, float grad_scale, float *status) {
+    int num_tensors, int chunks, const float *__restrict__ lr_dev,
+    float lr_scalar, float momentum, float decay, float grad_scale,
+    float *status) {
   const auto *descs = batch.descs;
   const auto *offsets = batch.offsets;
-  const int bid = blockIdx.x;
-  int lo = 0, hi = num_tensors - 1;
-  while (lo < hi) {
-    int mid = (lo + hi + 1) >> 1;
-    if (offsets[mid] <= bid) {
-      lo = mid;
-    } else {
-      hi = mid - 1;
-    }
-  }
-  const SgdTensorDesc desc = descs[lo];
-  const int local_bid = bid - offsets[lo];
-  const float neg_lr = -(lr_dev ? *lr_dev : lr_scalar);
-  const int64_t n = desc.numel;
-  float *p = desc.param;
-  const float *g = desc.grad;
-  float *v = desc.velocity;
-
-  const bool aligned = ((reinterpret_cast<uintptr_t>(p) & 15) == 0) &&
-                       ((reinterpret_cast<uintptr_t>(g) & 15) == 0) &&
-                       (!v || (reinterpret_cast<uintptr_t>(v) & 15) == 0);
-  if (aligned) {
-    const int64_t n4 = n >> 2;
-    const int64_t vid = int64_t(local_bid) * blockDim.x + threadIdx.x;
-    if (vid < n4) {
-      float4 pv = reinterpret_cast<float4 *>(p)[vid];
-      const float4 gv = reinterpret_cast<const float4 *>(g)[vid];
-      if (v) {
-        float4 vv = reinterpret_cast<float4 *>(v)[vid];
-        SgdStepOne(pv.x, __fmul_rn(gv.x, grad_scale), &vv.x, neg_lr, momentum,
-                   decay, status);
-        SgdStepOne(pv.y, __fmul_rn(gv.y, grad_scale), &vv.y, neg_lr, momentum,
-                   decay, status);
-        SgdStepOne(pv.z, __fmul_rn(gv.z, grad_scale), &vv.z, neg_lr, momentum,
-                   decay, status);
-        SgdStepOne(pv.w, __fmul_rn(gv.w, grad_scale), &vv.w, neg_lr, momentum,
-                   decay, status);
-        reinterpret_cast<float4 *>(v)[vid] = vv;
+  // The ordinary path assigns one block to each chunk. A smaller grid
+  // can share the device with concurrent gradient kernels.
+  for (int64_t bid = blockIdx.x; bid < chunks; bid += gridDim.x) {
+    int lo = 0, hi = num_tensors - 1;
+    while (lo < hi) {
+      int mid = (lo + hi + 1) >> 1;
+      if (offsets[mid] <= bid) {
+        lo = mid;
       } else {
-        SgdStepOne(pv.x, __fmul_rn(gv.x, grad_scale), nullptr, neg_lr, momentum,
-                   decay, status);
-        SgdStepOne(pv.y, __fmul_rn(gv.y, grad_scale), nullptr, neg_lr, momentum,
-                   decay, status);
-        SgdStepOne(pv.z, __fmul_rn(gv.z, grad_scale), nullptr, neg_lr, momentum,
-                   decay, status);
-        SgdStepOne(pv.w, __fmul_rn(gv.w, grad_scale), nullptr, neg_lr, momentum,
-                   decay, status);
+        hi = mid - 1;
       }
-      reinterpret_cast<float4 *>(p)[vid] = pv;
     }
-    const int64_t tail = n4 << 2;
-    if (local_bid == 0 && threadIdx.x < n - tail) {
-      const int64_t idx = tail + threadIdx.x;
-      SgdStepOne(p[idx], __fmul_rn(g[idx], grad_scale), v ? &v[idx] : nullptr,
-                 neg_lr, momentum, decay, status);
-    }
-  } else {
-    const int64_t base = int64_t(local_bid) * kSgdVecChunk + threadIdx.x;
-#pragma unroll
-    for (int k = 0; k < 4; ++k) {
-      const int64_t idx = base + int64_t(k) * blockDim.x;
-      if (idx < n) {
+    const SgdTensorDesc desc = descs[lo];
+    const int64_t local_bid = bid - offsets[lo];
+    const float neg_lr = -(lr_dev ? *lr_dev : lr_scalar);
+    const int64_t n = desc.numel;
+    float *p = desc.param;
+    const float *g = desc.grad;
+    float *v = desc.velocity;
+
+    const bool aligned = ((reinterpret_cast<uintptr_t>(p) & 15) == 0) &&
+                         ((reinterpret_cast<uintptr_t>(g) & 15) == 0) &&
+                         (!v || (reinterpret_cast<uintptr_t>(v) & 15) == 0);
+    if (aligned) {
+      const int64_t n4 = n >> 2;
+      const int64_t vid = int64_t(local_bid) * blockDim.x + threadIdx.x;
+      if (vid < n4) {
+        float4 pv = reinterpret_cast<float4 *>(p)[vid];
+        const float4 gv = reinterpret_cast<const float4 *>(g)[vid];
+        if (v) {
+          float4 vv = reinterpret_cast<float4 *>(v)[vid];
+          SgdStepOne(pv.x, __fmul_rn(gv.x, grad_scale), &vv.x, neg_lr, momentum,
+                     decay, status);
+          SgdStepOne(pv.y, __fmul_rn(gv.y, grad_scale), &vv.y, neg_lr, momentum,
+                     decay, status);
+          SgdStepOne(pv.z, __fmul_rn(gv.z, grad_scale), &vv.z, neg_lr, momentum,
+                     decay, status);
+          SgdStepOne(pv.w, __fmul_rn(gv.w, grad_scale), &vv.w, neg_lr, momentum,
+                     decay, status);
+          reinterpret_cast<float4 *>(v)[vid] = vv;
+        } else {
+          SgdStepOne(pv.x, __fmul_rn(gv.x, grad_scale), nullptr, neg_lr,
+                     momentum, decay, status);
+          SgdStepOne(pv.y, __fmul_rn(gv.y, grad_scale), nullptr, neg_lr,
+                     momentum, decay, status);
+          SgdStepOne(pv.z, __fmul_rn(gv.z, grad_scale), nullptr, neg_lr,
+                     momentum, decay, status);
+          SgdStepOne(pv.w, __fmul_rn(gv.w, grad_scale), nullptr, neg_lr,
+                     momentum, decay, status);
+        }
+        reinterpret_cast<float4 *>(p)[vid] = pv;
+      }
+      const int64_t tail = n4 << 2;
+      if (local_bid == 0 && threadIdx.x < n - tail) {
+        const int64_t idx = tail + threadIdx.x;
         SgdStepOne(p[idx], __fmul_rn(g[idx], grad_scale), v ? &v[idx] : nullptr,
                    neg_lr, momentum, decay, status);
+      }
+    } else {
+      const int64_t base = int64_t(local_bid) * kSgdVecChunk + threadIdx.x;
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        const int64_t idx = base + int64_t(k) * blockDim.x;
+        if (idx < n) {
+          SgdStepOne(p[idx], __fmul_rn(g[idx], grad_scale),
+                     v ? &v[idx] : nullptr, neg_lr, momentum, decay, status);
+        }
       }
     }
   }
@@ -936,8 +940,16 @@ __global__ void FusedMomentumSgdKernel(
 
 void SGDFusedUpdate(std::vector<T> params, std::vector<T> grads,
                     std::vector<T> vels, T lr_dev, float lr_scalar,
-                    float momentum, float decay, float grad_scale, T status) {
+                    float momentum, float decay, float grad_scale, T status,
+                    bool overlap) {
   const int n = static_cast<int>(params.size());
+  int block_limit = 0;
+  if (overlap && n > 0) {
+    int sms = 0;
+    CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount,
+                                      params[0]->GetDevice().index()));
+    block_limit = std::max(1, sms / 4);
+  }
   for (int start = 0; start < n; start += kSgdBatch) {
     SgdBatch batch{};
     int total_blocks = 0;
@@ -951,10 +963,11 @@ void SGDFusedUpdate(std::vector<T> params, std::vector<T> grads,
       total_blocks += std::max(
           1, static_cast<int>((numel + kSgdVecChunk - 1) / kSgdVecChunk));
     }
-    FusedMomentumSgdKernel<<<total_blocks, kThreads, 0,
-                             Stream(params[start])>>>(
-        batch, size, lr_dev ? F(lr_dev) : nullptr, lr_scalar, momentum, decay,
-        grad_scale, status ? F(status) : nullptr);
+    const int blocks =
+        block_limit ? std::min(total_blocks, block_limit) : total_blocks;
+    FusedMomentumSgdKernel<<<blocks, kThreads, 0, Stream(params[start])>>>(
+        batch, size, total_blocks, lr_dev ? F(lr_dev) : nullptr, lr_scalar,
+        momentum, decay, grad_scale, status ? F(status) : nullptr);
     CUDA_CHECK(cudaGetLastError());
   }
 }

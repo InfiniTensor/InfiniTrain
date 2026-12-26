@@ -1,5 +1,7 @@
 #pragma once
 
+#include <stddef.h>
+
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -85,6 +87,16 @@ class SGD : public Optimizer {
                         float grad_scale = 1.f,
                         const std::shared_ptr<Tensor> &status = nullptr);
 
+  // Update exactly the indicated CUDA parameters in NamedParameters()
+  // order. Indices must be strictly increasing. The caller must partition
+  // the step into disjoint subsets and retain gradients until all updates join.
+  // With overlap, bound the update grid to leave room for concurrent work.
+  void StepSubsetWithDeviceLR(const std::vector<size_t> &indices,
+                              const std::shared_ptr<Tensor> &lr_device,
+                              float grad_scale,
+                              const std::shared_ptr<Tensor> &status,
+                              bool overlap = false);
+
   std::unordered_map<std::string, std::shared_ptr<Tensor>> StateDict()
       const override;
   void LoadStateDict(
@@ -101,7 +113,9 @@ class SGD : public Optimizer {
   void InitMomentum();
   void StepImpl(const std::shared_ptr<Tensor> &lr_device,
                 float grad_scale = 1.f,
-                const std::shared_ptr<Tensor> &status = nullptr);
+                const std::shared_ptr<Tensor> &status = nullptr,
+                const std::vector<size_t> *indices = nullptr,
+                bool overlap = false);
   float momentum_, weight_decay_;
   std::vector<std::shared_ptr<Tensor>> velocity_;
 };

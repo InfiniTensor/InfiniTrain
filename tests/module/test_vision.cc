@@ -325,12 +325,13 @@ TEST_P(VisionFusionTest, ConvolutionAndGradientLayouts) {
 
 // A single active channel in x and dY at each site gives an exact reference
 // for both matrix products and for dW, including transposed projections.
-void CheckPointwise(Device device, DataType dtype, int ci, int co) {
+void CheckPointwise(Device device, DataType dtype, int ci, int co,
+                    int cuda_batch = 16) {
   SCOPED_TRACE(::testing::Message()
                << ci << " -> " << co << ", dtype " << static_cast<int>(dtype));
   const bool low = dtype != DataType::kFLOAT32;
-  // 512 tiles of 32 sites leave unequal split sizes in the CUDA dW reduction.
-  const int n = device.IsCUDA() ? 16 : 2, side = device.IsCUDA() ? 32 : 8;
+  const int n = device.IsCUDA() ? cuda_batch : 2;
+  const int side = device.IsCUDA() ? 32 : 8;
   const int area = side * side;
   auto index = [&](int pixel, int channel, int channels) {
     return low ? pixel * channels + channel
@@ -390,6 +391,16 @@ TEST_P(VisionFusionTest, PointwiseExpansionAndProjection) {
       CheckPointwise(device, dtype, k, k * 6);
       CheckPointwise(device, dtype, k * 6, k);
     }
+    if (dtype == DataType::kFLOAT32) return;
+    // Narrow and tiled MMA in each orientation. The last three cases
+    // cover both reduction grids and unequal split lengths for dW.
+    CheckPointwise(device, dtype, 32, 144, 2);
+    CheckPointwise(device, dtype, 144, 32, 2);
+    CheckPointwise(device, dtype, 32, 192, 2);
+    CheckPointwise(device, dtype, 64, 384, 2);
+    CheckPointwise(device, dtype, 192, 32, 8);
+    CheckPointwise(device, dtype, 384, 64, 8);
+    CheckPointwise(device, dtype, 384, 96, 8);
   };
   check(DataType::kFLOAT32);
   if (device.IsCUDA() &&
@@ -595,6 +606,38 @@ TEST_P(VisionFusionTest, ResidualGradientAccumulatesOnce) {
         for (size_t j = 0; j < a.NumElements(); ++j)
           ASSERT_EQ(lhs[j], rhs[j]) << "flat index " << j;
       }
+    }
+  }
+}
+
+TEST_P(VisionFusionTest, PointwiseGradientReadsResidualExactlyOnce) {
+  auto device = GetDevice();
+  auto &dispatcher = Dispatcher::Instance();
+  if (!device.IsCUDA() ||
+      !dispatcher.HasKernel({device.type(), "Conv2dBackwardAdd"}))
+    GTEST_SKIP() << "requires mixed precision convolution gradients";
+  for (auto dtype : {DataType::kBFLOAT16, DataType::kFLOAT16}) {
+    auto make = [&](int n, int c, int side, float value) {
+      auto t = std::make_shared<Tensor>(std::vector<int64_t>{n, c, side, side},
+                                        dtype, device);
+      t->Fill(value);
+      t->set_nhwc(true);
+      return t;
+    };
+    auto x = make(8, 24, 16, .5f);
+    auto w = make(144, 24, 1, .125f);
+    auto dy = make(8, 144, 16, .25f);
+    auto prior = make(8, 24, 16, -2.f);
+    // A repeat with the same residual covers both tuning and cache hits.
+    for (int i = 0; i < 2; ++i) {
+      auto result = dispatcher.Call<std::vector<T>>(
+          {device.type(), "Conv2dBackwardAdd"}, x, w, dy, 1, 0, true, prior);
+      if (result.empty()) GTEST_SKIP() << "requires supported MMA kernels";
+      ASSERT_EQ(result.size(), 3u);
+      ASSERT_TRUE(result[0]->is_nhwc());
+      test::ExpectTensorFloatEqual(PhysicalFloat(result[0]), 2.5f);
+      test::ExpectTensorFloatEqual(PhysicalFloat(prior), -2.f);
+      test::ExpectTensorFloatEqual(result[1], 256.f);
     }
   }
 }

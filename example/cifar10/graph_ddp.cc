@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <map>
 #include <string>
@@ -20,10 +21,12 @@
 #include "infini_train/include/nn/modules/module.h"
 #include "infini_train/include/nn/parallel/ddp/distributed_data_parallel_config.h"
 #include "infini_train/include/nn/parallel/ddp/param_and_grad_buffer.h"
+#include "infini_train/include/optimizer.h"
 #include "infini_train/include/tensor.h"
 
 #include "example/cifar10/local_group.h"
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
+#include "infini_train/src/kernels/cuda/vision/graph_branch.h"
 
 namespace cifar10 {
 namespace {
@@ -192,6 +195,100 @@ struct GraphDDP::Impl {
   size_t next = 0;
   int local = 0, total = 0;
 };
+
+struct GraphDDP::CaptureStreams {
+  CaptureStreams(Device device, cudaStream_t compute)
+      : convolution(device, compute), sgd(device, compute) {}
+  kernels::cuda::GraphBranch convolution, sgd;
+};
+
+namespace {
+struct UpdateHook final : autograd::PostAccumulateGradHook {
+  explicit UpdateHook(std::function<void()> update)
+      : update(std::move(update)) {}
+  void operator()(const T &) override {
+    CHECK(!called);
+    called = true;
+    update();
+  }
+  std::function<void()> update;
+  bool called = false;
+};
+
+struct UpdateHooks {
+  std::vector<T> weights;
+  ~UpdateHooks() {
+    for (const auto &w : weights) w->RegisterPostAccumulateGradHook(nullptr);
+  }
+};
+}  // namespace
+
+void GraphDDP::BackwardAndStep(const T &loss, const T &upstream,
+                               int local_count, int total_count,
+                               optimizers::SGD &optimizer, const T &lr,
+                               float grad_scale, const T &status,
+                               bool mixed_precision) {
+  const auto device = lr->GetDevice();
+  auto compute = static_cast<core::cuda::CudaStream *>(
+                     core::GetDeviceGuardImpl(device.type())->GetStream(device))
+                     ->cuda_stream();
+  cudaStreamCaptureStatus capture;
+  CUDA_CHECK(cudaStreamIsCapturing(compute, &capture));
+  if (impl_ || !mixed_precision || capture != cudaStreamCaptureStatusActive) {
+    Backward(loss, upstream, local_count, total_count);
+    optimizer.StepWithDeviceLR(lr, grad_scale, status);
+    if (!impl_) optimizer.ZeroGrad(true);
+    return;
+  }
+
+  if (!streams_) streams_ = std::make_unique<CaptureStreams>(device, compute);
+  CHECK(streams_->convolution.Matches(device, compute));
+  // The two CIFAR models have untied convolution weights. Backward reads
+  // their saved low-precision copies, never the FP32 master being updated.
+  // Group medium filters to amortize each fork. Keep small tensors on the
+  // main stream and leave existing hooks and prior gradients alone.
+  constexpr size_t kLarge = 128 * 1024;
+  constexpr size_t kGroup = 2 * 1024 * 1024;
+  const auto parameters = optimizer.NamedParameters();
+  size_t ready = 0, elements = 0;
+  std::vector<size_t> remaining, batch;
+  UpdateHooks hooks;
+  for (size_t i = 0; i < parameters.size(); ++i) {
+    const auto &w = parameters[i].second;
+    if (w->Dims().size() != 4 || w->NumElements() < kLarge ||
+        !w->requires_grad() || w->grad() || w->grad_fn() ||
+        w->pre_accumulate_grad_hook() || w->post_accumulate_grad_hook()) {
+      remaining.push_back(i);
+      continue;
+    }
+    auto hook = std::make_shared<UpdateHook>([&, i] {
+      batch.push_back(i);
+      ++ready;
+      elements += parameters[i].second->NumElements();
+      if (elements < kGroup && ready != hooks.weights.size()) return;
+      std::sort(batch.begin(), batch.end());
+      streams_->sgd.Enqueue([&](cudaStream_t) {
+        optimizer.StepSubsetWithDeviceLR(batch, lr, grad_scale, status, true);
+      });
+      elements = 0;
+      batch.clear();
+    });
+    hooks.weights.push_back(w);
+    w->RegisterPostAccumulateGradHook(std::move(hook));
+  }
+  {
+    kernels::cuda::ConvGradScope scope(streams_->convolution);
+    Backward(loss, upstream, local_count, total_count);
+  }
+  CHECK_EQ(ready, hooks.weights.size());
+  if (!ready) {
+    optimizer.StepWithDeviceLR(lr, grad_scale, status);
+  } else {
+    optimizer.StepSubsetWithDeviceLR(remaining, lr, grad_scale, status);
+    streams_->sgd.Join();
+  }
+  optimizer.ZeroGrad(true);
+}
 
 GraphDDP::GraphDDP(const Model &model, LocalGroup &group, size_t bucket_bytes) {
   if (group.World() > 1) {

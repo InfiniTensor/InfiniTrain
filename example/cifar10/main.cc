@@ -545,6 +545,7 @@ struct PinnedHostBuf {
   V *ptr = nullptr;
   PinnedHostBuf() = default;
   explicit PinnedHostBuf(size_t count) {
+    if (count == 0) return;
     CUDA_CHECK(
         cudaMallocHost(reinterpret_cast<void **>(&ptr), count * sizeof(V)));
   }
@@ -567,40 +568,6 @@ struct CudaEventRAII {
   CudaEventRAII &operator=(const CudaEventRAII &) = delete;
 };
 
-// The same graph input is live through backward, so a copy stream
-// prefetches into one private device buffer. Order reuse after the D2D
-// read, and keep the next host transfer off the compute stream.
-class ImageUpload {
- public:
-  ImageUpload(Device device, int capacity, cudaStream_t compute)
-      : staging_(Shape{capacity, 3, 32, 32}, DataType::kFLOAT32, device),
-        compute_(compute) {
-    CUDA_CHECK(cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking));
-    CUDA_CHECK(cudaEventRecord(consumed_.ev, compute_));
-  }
-  ~ImageUpload() { cudaStreamDestroy(copy_); }
-  ImageUpload(const ImageUpload &) = delete;
-  ImageUpload &operator=(const ImageUpload &) = delete;
-
-  void Copy(const T &dst, const float *src) {
-    const size_t bytes = dst->SizeInBytes();
-    CHECK_LE(bytes, staging_.SizeInBytes());
-    CUDA_CHECK(cudaStreamWaitEvent(copy_, consumed_.ev, 0));
-    CUDA_CHECK(cudaMemcpyAsync(staging_.DataPtr(), src, bytes,
-                               cudaMemcpyHostToDevice, copy_));
-    CUDA_CHECK(cudaEventRecord(ready_.ev, copy_));
-    CUDA_CHECK(cudaStreamWaitEvent(compute_, ready_.ev, 0));
-    CUDA_CHECK(cudaMemcpyAsync(dst->DataPtr(), staging_.DataPtr(), bytes,
-                               cudaMemcpyDeviceToDevice, compute_));
-    CUDA_CHECK(cudaEventRecord(consumed_.ev, compute_));
-  }
-
- private:
-  Tensor staging_;
-  cudaStream_t compute_ = nullptr, copy_ = nullptr;
-  CudaEventRAII consumed_, ready_;
-};
-
 // CUDA graphs use separate storage. The graph and default pool peaks need
 // not coincide, so report the two measurements separately.
 double GraphPeakMiB(Device device, cudaGraphMemAttributeType attribute) {
@@ -612,6 +579,8 @@ double GraphPeakMiB(Device device, cudaGraphMemAttributeType attribute) {
 struct CapturedGraphStep {
   T dev_x;
   T dev_y;
+  T dev_loss;
+  T logits;
   cudaGraph_t graph = nullptr;
   cudaGraphExec_t exec = nullptr;
   CapturedGraphStep() = default;
@@ -624,6 +593,8 @@ struct CapturedGraphStep {
   CapturedGraphStep(CapturedGraphStep &&o) noexcept
       : dev_x(std::move(o.dev_x)),
         dev_y(std::move(o.dev_y)),
+        dev_loss(std::move(o.dev_loss)),
+        logits(std::move(o.logits)),
         graph(o.graph),
         exec(o.exec) {
     o.graph = nullptr;
@@ -631,87 +602,143 @@ struct CapturedGraphStep {
   }
 };
 
-// This cache belongs to one training run. The optimizer and BatchNorm
-// update their storage in place, so replays observe each epoch's new state.
-struct EvalGraph {
-  CapturedGraphStep step;
-  T logits, loss;
+// A slot owns its pinned buffers, a nonblocking stream and both edges
+// of the graph dependency. Separate captured addresses let H2D for i+1 and
+// D2H for i-1 run alongside replay i. Only the compute stream mutates the
+// model. Wait before inspecting a result or recycling either end of a slot.
+class GraphSlot {
+ public:
+  GraphSlot(int capacity, cudaStream_t compute, bool evaluation = false)
+      : pixels(size_t(capacity) * 3 * 32 * 32),
+        labels(capacity),
+        logits(evaluation ? size_t(capacity) * 10 : 0),
+        compute_(compute) {
+    CUDA_CHECK(cudaStreamCreateWithFlags(&transfer_, cudaStreamNonBlocking));
+    // Device buffers may have been allocated asynchronously on compute.
+    CUDA_CHECK(cudaEventRecord(completed_.ev, compute_));
+    CUDA_CHECK(cudaStreamWaitEvent(transfer_, completed_.ev, 0));
+  }
+  ~GraphSlot() {
+    // On an exception the other slot may still have a copy in flight.
+    cudaStreamSynchronize(transfer_);
+    cudaStreamDestroy(transfer_);
+  }
+  GraphSlot(const GraphSlot &) = delete;
+  GraphSlot &operator=(const GraphSlot &) = delete;
+
+  void WaitForUpload() const { CUDA_CHECK(cudaEventSynchronize(uploaded_.ev)); }
+  void Upload(const CapturedGraphStep &step) {
+    CUDA_CHECK(cudaMemcpyAsync(step.dev_x->DataPtr(), pixels.ptr,
+                               step.dev_x->SizeInBytes(),
+                               cudaMemcpyHostToDevice, transfer_));
+    CUDA_CHECK(cudaMemcpyAsync(step.dev_y->DataPtr(), labels.ptr,
+                               step.dev_y->SizeInBytes(),
+                               cudaMemcpyHostToDevice, transfer_));
+    CUDA_CHECK(cudaEventRecord(uploaded_.ev, transfer_));
+    CUDA_CHECK(cudaStreamWaitEvent(compute_, uploaded_.ev, 0));
+  }
+  void Record() { CUDA_CHECK(cudaEventRecord(completed_.ev, compute_)); }
+  void Download(const CapturedGraphStep &step) {
+    if (step.logits) {
+      CUDA_CHECK(cudaStreamWaitEvent(transfer_, completed_.ev, 0));
+      CUDA_CHECK(cudaMemcpyAsync(logits.ptr, step.logits->DataPtr(),
+                                 step.logits->SizeInBytes(),
+                                 cudaMemcpyDeviceToHost, transfer_));
+    } else {
+      // During steady-state training the next replay is already queued.
+      // Retire only this slot before issuing its asynchronous loss read
+      // and input upload, so both copies run under that newer replay.
+      CUDA_CHECK(cudaEventSynchronize(completed_.ev));
+    }
+    CUDA_CHECK(cudaMemcpyAsync(loss_.ptr, step.dev_loss->DataPtr(),
+                               sizeof(float), cudaMemcpyDeviceToHost,
+                               transfer_));
+    CUDA_CHECK(cudaEventRecord(ready_.ev, transfer_));
+  }
+  float Wait() const {
+    CUDA_CHECK(cudaEventSynchronize(ready_.ev));
+    return *loss_.ptr;
+  }
+  PinnedHostBuf<float> pixels;
+  PinnedHostBuf<int64_t> labels;
+  PinnedHostBuf<float> logits;
+
+ private:
+  PinnedHostBuf<float> loss_{1};
+  CudaEventRAII uploaded_, completed_, ready_;
+  cudaStream_t compute_, transfer_ = nullptr;
 };
 
-// Evaluation always reads the current FP32 master weights and running
-// statistics. Capture the full-batch shape only. The eager path handles the
-// tail, and metrics are accumulated on the host in dataset order.
+// The optimizer and BatchNorm update their storage in place, so both
+// captured evaluations read the current epoch's master weights and buffers.
+struct EvalGraph {
+  CapturedGraphStep steps[2];
+};
+
 int EvaluateFullBatches(const Model &model, const CifarDataset &test,
                         Device device, Evaluation &result, EvalGraph *cache) {
   const int batch = FLAGS_batch, batches = test.Size() / batch;
-  struct Slot {
-    PinnedHostBuf<float> pixels, logits, loss;
-    PinnedHostBuf<int64_t> labels;
-    CudaEventRAII ready;
-    explicit Slot(int n)
-        : pixels(size_t(n) * 3 * 32 * 32), logits(n * 10), loss(1), labels(n) {}
-  };
-  Slot slots[2] = {Slot(batch), Slot(batch)};
   cudaStream_t stream = GetDeviceCudaStream(device);
-  ImageUpload upload(device, batch, stream);
   EvalGraph once;
-  auto &[step, logits, loss] = cache ? *cache : once;
-  if (!step.dev_x) {
-    step.dev_x = std::make_shared<Tensor>(Shape{batch, 3, 32, 32},
-                                          DataType::kFLOAT32, device);
-    step.dev_y =
-        std::make_shared<Tensor>(Shape{batch}, DataType::kINT64, device);
-    logits =
-        std::make_shared<Tensor>(Shape{batch, 10}, DataType::kFLOAT32, device);
-    loss = std::make_shared<Tensor>(Shape{}, DataType::kFLOAT32, device);
+  auto &steps = (cache ? *cache : once).steps;
+  if (!steps[0].dev_x) {
+    for (auto &step : steps) {
+      step.dev_x = std::make_shared<Tensor>(Shape{batch, 3, 32, 32},
+                                            DataType::kFLOAT32, device);
+      step.dev_y =
+          std::make_shared<Tensor>(Shape{batch}, DataType::kINT64, device);
+      step.logits = std::make_shared<Tensor>(Shape{batch, 10},
+                                             DataType::kFLOAT32, device);
+      step.dev_loss =
+          std::make_shared<Tensor>(Shape{}, DataType::kFLOAT32, device);
+    }
   }
+  GraphSlot slots[] = {GraphSlot(batch, stream, true),
+                       GraphSlot(batch, stream, true)};
   nn::CrossEntropyLoss ce;
-  auto predict = [&]() {
+  auto predict = [&](CapturedGraphStep &step) {
     auto y = (*model)({step.dev_x})[0];
-    logits->CopyFrom(y);
-    loss->CopyFrom(ce.Forward({y, step.dev_y})[0]);
+    step.logits->CopyFrom(y);
+    step.dev_loss->CopyFrom(ce.Forward({y, step.dev_y})[0]);
   };
   std::vector<int> ids(batch);
   for (int i = 0; i < batches + 2; ++i) {
-    auto &s = slots[i % 2];
+    auto &slot = slots[i % 2];
+    auto &step = steps[i % 2];
     if (i >= 2) {
-      CUDA_CHECK(cudaEventSynchronize(s.ready.ev));
-      result.Add(*s.loss.ptr, s.logits.ptr, s.labels.ptr, batch);
+      const float loss = slot.Wait();
+      result.Add(loss, slot.logits.ptr, slot.labels.ptr, batch);
     }
     if (i >= batches) continue;
     std::iota(ids.begin(), ids.end(), i * batch);
-    test.GetBatchInto(ids, false, 0, 0, s.pixels.ptr, s.labels.ptr);
-    upload.Copy(step.dev_x, s.pixels.ptr);
-    CUDA_CHECK(cudaMemcpyAsync(step.dev_y->DataPtr(), s.labels.ptr,
-                               batch * sizeof(int64_t), cudaMemcpyHostToDevice,
-                               stream));
+    test.GetBatchInto(ids, false, 0, 0, slot.pixels.ptr, slot.labels.ptr);
+    slot.Upload(step);
     if (!step.exec) {
-      // Run the first batch eagerly to initialize plans before capture.
-      predict();
+      // The first eager prediction counts once and initializes plans.
+      predict(step);
       CUDA_CHECK(cudaStreamSynchronize(stream));
-      CUDA_CHECK(
-          cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-      predict();
-      CUDA_CHECK(cudaStreamEndCapture(stream, &step.graph));
-      CUDA_CHECK(
-          cudaGraphInstantiate(&step.exec, step.graph, nullptr, nullptr, 0));
+      for (auto &graph : steps) {
+        CUDA_CHECK(
+            cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+        predict(graph);
+        CUDA_CHECK(cudaStreamEndCapture(stream, &graph.graph));
+        CUDA_CHECK(cudaGraphInstantiate(&graph.exec, graph.graph, nullptr,
+                                        nullptr, 0));
+        CUDA_CHECK(cudaGraphUpload(graph.exec, stream));
+      }
     } else {
       CUDA_CHECK(cudaGraphLaunch(step.exec, stream));
     }
-    CUDA_CHECK(cudaMemcpyAsync(s.logits.ptr, logits->DataPtr(),
-                               batch * 10 * sizeof(float),
-                               cudaMemcpyDeviceToHost, stream));
-    CUDA_CHECK(cudaMemcpyAsync(s.loss.ptr, loss->DataPtr(), sizeof(float),
-                               cudaMemcpyDeviceToHost, stream));
-    CUDA_CHECK(cudaEventRecord(s.ready.ev, stream));
+    slot.Record();
+    slot.Download(step);
   }
   return batches * batch;
 }
 
 CapturedGraphStep CaptureStep(const Model &model,
                               const std::shared_ptr<optimizers::SGD> &opt,
-                              GraphDDP &ddp, const T &dev_lr, const T &dev_loss,
-                              int local_bs, int total_bs, int side,
+                              GraphDDP &ddp, const T &dev_lr, int local_bs,
+                              int total_bs, int side,
                               const CifarDataset *sample_source,
                               const StepPrecision &precision, LocalGroup &group,
                               cudaStream_t stream) {
@@ -736,6 +763,8 @@ CapturedGraphStep CaptureStep(const Model &model,
   group.PrepareReduceOp(local_bs, total_bs);
 
   CapturedGraphStep cs;
+  cs.dev_loss = std::make_shared<Tensor>(Shape{}, DataType::kFLOAT32, device);
+  const auto &dev_loss = cs.dev_loss;
   cs.dev_x = std::make_shared<Tensor>(Shape{local_bs, 3, side, side},
                                       DataType::kFLOAT32, device);
   cs.dev_y =
@@ -758,9 +787,9 @@ CapturedGraphStep CaptureStep(const Model &model,
     ddp.Broadcast();
     auto loss = precision.Forward(model, ce, cs.dev_x, cs.dev_y).second;
     dev_loss->CopyFrom(loss);
-    ddp.Backward(loss, precision.upstream, local_bs, total_bs);
-    opt->StepWithDeviceLR(dev_lr, 1.0f / precision.scale, dev_loss);
-    if (group.World() == 1) opt->ZeroGrad(true);
+    ddp.BackwardAndStep(loss, precision.upstream, local_bs, total_bs, *opt,
+                        dev_lr, 1.f / precision.scale, dev_loss,
+                        UseAmp(device));
   };
   // 1) Eager warmup step initializes cuDNN v9 plans, cuBLAS, NCCL, fused SGD
   //    metadata, and CUDA stream memory pool outside capture.
@@ -779,6 +808,7 @@ CapturedGraphStep CaptureStep(const Model &model,
   run_step();
   CUDA_CHECK(cudaStreamEndCapture(stream, &cs.graph));
   CUDA_CHECK(cudaGraphInstantiate(&cs.exec, cs.graph, nullptr, nullptr, 0));
+  CUDA_CHECK(cudaGraphUpload(cs.exec, stream));
   if (group.World() > 1) group.Sum(0);
   return cs;
 }
@@ -802,40 +832,30 @@ void TrainWithCudaGraph(const Model &model, LocalGroup &group) {
   auto dev_loss = std::make_shared<Tensor>(Shape{}, DataType::kFLOAT32, device);
   dev_loss->Fill(0.f);
 
-  // Pre-capture once per unique (local_bs, total_bs) where every rank has >=1
-  // sample (covers full batch 128 -> 64/rank and tail batch 80 -> 40/rank).
+  // Each input address is part of the captured graph. Full batches
+  // alternate between two graphs on one compute stream. A unique tail
+  // needs only one graph, and tails smaller than the world run eagerly.
   const StepPrecision precision(device);
-  std::map<std::pair<int, int>, CapturedGraphStep> graphs;
+  std::map<int, std::vector<CapturedGraphStep>> graphs;
   EvalGraph eval_graph;
   auto local_for = [&](int total) {
     return (total - group.Rank() + group.World() - 1) / group.World();
   };
-  auto maybe_precapture = [&](int total) {
-    if (total < group.World()) return;
-    int local = local_for(total);
-    auto key = std::make_pair(local, total);
-    if (!graphs.contains(key)) {
-      graphs.emplace(
-          key, CaptureStep(model, opt, ddp, dev_lr, dev_loss, local, total, 32,
-                           &train, precision, group, stream));
-    }
-  };
   const int full_total = std::min<int>(FLAGS_batch, train.Size());
   const int tail_total = static_cast<int>(train.Size() % FLAGS_batch);
-  maybe_precapture(full_total);
-  if (tail_total > 0 && tail_total != full_total) maybe_precapture(tail_total);
+  auto precapture = [&](int total, int copies) {
+    if (total < group.World()) return;
+    auto &steps = graphs[total];
+    for (int i = 0; i < copies; ++i)
+      steps.push_back(CaptureStep(model, opt, ddp, dev_lr, local_for(total),
+                                  total, 32, &train, precision, group, stream));
+  };
+  precapture(full_total, train.Size() / full_total >= 2 ? 2 : 1);
+  if (tail_total && tail_total != full_total) precapture(tail_total, 1);
 
   const int max_local = std::max(1, local_for(full_total));
-  PinnedHostBuf<float> host_x[2] = {
-      PinnedHostBuf<float>(size_t(max_local) * 3 * 32 * 32),
-      PinnedHostBuf<float>(size_t(max_local) * 3 * 32 * 32)};
-  PinnedHostBuf<int64_t> host_y[2] = {PinnedHostBuf<int64_t>(max_local),
-                                      PinnedHostBuf<int64_t>(max_local)};
-  ImageUpload upload(device, max_local, stream);
-  PinnedHostBuf<float> host_loss[2] = {PinnedHostBuf<float>(1),
-                                       PinnedHostBuf<float>(1)};
-  CudaEventRAII ev_loss[2];
-
+  GraphSlot slots[] = {GraphSlot(max_local, stream),
+                       GraphSlot(max_local, stream)};
   nn::CrossEntropyLoss ce;
   auto index_file = IndexFile(group.Rank(), t.step);
 
@@ -846,26 +866,21 @@ void TrainWithCudaGraph(const Model &model, LocalGroup &group) {
     const float epoch_lr = opt->learning_rate();
     dev_lr->Fill(epoch_lr);
 
+    struct Pending {
+      const CapturedGraphStep *step;
+      int local;
+      int total;
+      int64_t number;
+    };
+    std::optional<Pending> pending[2];
     int cur_slot = 0;
-    int cur_end = std::min<int>(t.next + FLAGS_batch, train.Size());
-    int cur_total = cur_end - t.next;
-    auto cur_ids = Shard(order, t.next, cur_end, group.Rank(), group.World());
-    if (!cur_ids.empty()) {
-      train.GetBatchInto(cur_ids, FLAGS_augment, FLAGS_seed, t.epoch,
-                         host_x[cur_slot].ptr, host_y[cur_slot].ptr);
-    }
+    auto emit_step = [&](float mean_loss, int local_n, int total_n,
+                         int64_t step_num) {
+      INFINI_TRACE_RANGE("phase/ReportStep");
+      const int epoch_num = t.epoch + 1;
 
-    bool has_pending = false;
-    int pending_slot = 0;
-    int pending_local = 0;
-    int pending_total = 0;
-    int64_t pending_step_num = 0;
-    int pending_epoch_num = 0;
-    float pending_lr = 0.f;
-
-    auto emit_step = [&](int slot, int epoch_num, int64_t step_num, int local_n,
-                         int total_n, float lr_val) {
-      double local_loss = static_cast<double>(*host_loss[slot].ptr) * local_n;
+      const float lr_val = epoch_lr;
+      double local_loss = static_cast<double>(mean_loss) * local_n;
       double sum_loss = CheckedLoss(group, local_loss, step_num);
       auto now = Clock::now();
       double elapsed =
@@ -882,9 +897,28 @@ void TrainWithCudaGraph(const Model &model, LocalGroup &group) {
       }
     };
 
+    // Before submitting step i, collect i-2 while i-1 runs. Keep the
+    // result copy ahead of the next upload so CPU logging need only wait
+    // for the scalar. At a boundary retire the older slot first.
+    auto recycle = [&](int index, const CapturedGraphStep *next) {
+      auto &slot = slots[index];
+      auto &old = pending[index];
+      if (old) slot.Download(*old->step);
+      if (next) slot.Upload(*next);
+      if (old) {
+        emit_step(slot.Wait(), old->local, old->total, old->number);
+        old.reset();
+      }
+    };
+    auto drain = [&]() {
+      recycle(cur_slot, nullptr);
+      recycle(1 - cur_slot, nullptr);
+    };
+
     while (t.next < static_cast<int>(train.Size())) {
-      const int end = cur_end;
-      const int total_n = cur_total;
+      const int end = std::min<int>(t.next + FLAGS_batch, train.Size());
+      const int total_n = end - t.next;
+      auto cur_ids = Shard(order, t.next, end, group.Rank(), group.World());
       const int local_n = static_cast<int>(cur_ids.size());
       const int64_t this_step = t.step + 1;
       const bool last = (end == static_cast<int>(train.Size()));
@@ -893,103 +927,42 @@ void TrainWithCudaGraph(const Model &model, LocalGroup &group) {
           (!FLAGS_checkpoint.empty() &&
            (last || stop ||
             (FLAGS_save_every && this_step % FLAGS_save_every == 0)));
-      const auto key = std::make_pair(local_n, total_n);
-      const bool use_graph = graphs.contains(key);
-      const int next_total =
-          last ? 0 : std::min<int>(end + FLAGS_batch, train.Size()) - end;
-      const bool next_is_graph =
-          !last &&
-          graphs.contains(std::make_pair(local_for(next_total), next_total));
-      const bool need_flush =
-          last || stop || need_ckpt || !use_graph || !next_is_graph;
-
-      LogIndices(index_file, t.epoch, t.step, cur_ids);
-
-      if (use_graph) {
-        auto &cs = graphs.at(key);
+      if (auto it = graphs.find(total_n); it != graphs.end()) {
+        INFINI_TRACE_RANGE(("step/" + std::to_string(this_step) + "/rank/" +
+                            std::to_string(group.Rank()))
+                               .c_str());
+        auto &slot = slots[cur_slot];
+        auto &cs = it->second[it->second.size() == 1 ? 0 : cur_slot];
+        // Pinned inputs can be refilled as soon as their upload completes,
+        // even while the old graph is still reading its device inputs.
+        if (pending[cur_slot]) slot.WaitForUpload();
         {
-          INFINI_TRACE_RANGE(("step/" + std::to_string(this_step) + "/rank/" +
-                              std::to_string(group.Rank()))
-                                 .c_str());
-
-          // Step start: ONLY D2H (previous loss) and H2D (input/labels/lr)
-          // outside the captured CUDA Graph.
-          {
-            INFINI_TRACE_RANGE("phase/Input");
-            if (has_pending) {
-              CUDA_CHECK(cudaMemcpyAsync(host_loss[pending_slot].ptr,
-                                         dev_loss->DataPtr(), sizeof(float),
-                                         cudaMemcpyDeviceToHost, stream));
-              CUDA_CHECK(cudaEventRecord(ev_loss[pending_slot].ev, stream));
-            }
-            upload.Copy(cs.dev_x, host_x[cur_slot].ptr);
-            CUDA_CHECK(cudaMemcpyAsync(cs.dev_y->DataPtr(),
-                                       host_y[cur_slot].ptr,
-                                       size_t(local_n) * sizeof(int64_t),
-                                       cudaMemcpyHostToDevice, stream));
-          }
-
-          // The graph joins any bucketed reductions before fused SGD.
-          {
-            INFINI_TRACE_RANGE("phase/GraphReplay");
-            CUDA_CHECK(cudaGraphLaunch(cs.exec, stream));
-          }
-
-          // Overlapped CPU work while GPU executes the captured CUDA Graph.
-          {
-            INFINI_TRACE_RANGE("phase/CPU_Overlap");
-            if (has_pending) {
-              CUDA_CHECK(cudaEventSynchronize(ev_loss[pending_slot].ev));
-              emit_step(pending_slot, pending_epoch_num, pending_step_num,
-                        pending_local, pending_total, pending_lr);
-              has_pending = false;
-            }
-
-            t.next = end;
-            ++t.step;
-
-            if (!need_flush) {
-              has_pending = true;
-              pending_slot = cur_slot;
-              pending_local = local_n;
-              pending_total = total_n;
-              pending_step_num = this_step;
-              pending_epoch_num = t.epoch + 1;
-              pending_lr = epoch_lr;
-
-              const int next_slot = 1 - cur_slot;
-              cur_end = std::min<int>(t.next + FLAGS_batch, train.Size());
-              cur_total = cur_end - t.next;
-              cur_ids =
-                  Shard(order, t.next, cur_end, group.Rank(), group.World());
-              if (!cur_ids.empty()) {
-                train.GetBatchInto(cur_ids, FLAGS_augment, FLAGS_seed, t.epoch,
-                                   host_x[next_slot].ptr,
-                                   host_y[next_slot].ptr);
-              }
-              cur_slot = next_slot;
-            } else {
-              CUDA_CHECK(cudaMemcpyAsync(host_loss[cur_slot].ptr,
-                                         dev_loss->DataPtr(), sizeof(float),
-                                         cudaMemcpyDeviceToHost, stream));
-              CUDA_CHECK(cudaStreamSynchronize(stream));
-              emit_step(cur_slot, t.epoch + 1, this_step, local_n, total_n,
-                        epoch_lr);
-            }
-          }
+          INFINI_TRACE_RANGE("phase/PrepareBatch");
+          train.GetBatchInto(cur_ids, FLAGS_augment, FLAGS_seed, t.epoch,
+                             slot.pixels.ptr, slot.labels.ptr);
+        }
+        {
+          INFINI_TRACE_RANGE("phase/Input");
+          recycle(cur_slot, &cs);
+        }
+        {
+          INFINI_TRACE_RANGE("phase/GraphReplay");
+          CUDA_CHECK(cudaGraphLaunch(cs.exec, stream));
+          slot.Record();
+        }
+        {
+          INFINI_TRACE_RANGE("phase/CPU_Overlap");
+          LogIndices(index_file, t.epoch, t.step, cur_ids);
+          t.next = end;
+          ++t.step;
+          pending[cur_slot] = Pending{&cs, local_n, total_n, t.step};
+          cur_slot = 1 - cur_slot;
+          if (last || stop || need_ckpt) drain();
         }
       } else {
-        // Rare uneven corner batch where total < world (e.g. 1-sample tail on
-        // 2 ranks): flush any pending graph step and run eagerly.
-        if (has_pending) {
-          CUDA_CHECK(cudaMemcpyAsync(host_loss[pending_slot].ptr,
-                                     dev_loss->DataPtr(), sizeof(float),
-                                     cudaMemcpyDeviceToHost, stream));
-          CUDA_CHECK(cudaStreamSynchronize(stream));
-          emit_step(pending_slot, pending_epoch_num, pending_step_num,
-                    pending_local, pending_total, pending_lr);
-          has_pending = false;
-        }
+        // A rank with no examples must still join every collective.
+        drain();
+        LogIndices(index_file, t.epoch, t.step, cur_ids);
         ddp.Broadcast();
         dev_loss->Fill(0.f);
         T loss;
@@ -1005,11 +978,9 @@ void TrainWithCudaGraph(const Model &model, LocalGroup &group) {
         ddp.Backward(loss, precision.upstream, local_n, total_n);
         dev_lr->Fill(opt->learning_rate());
         opt->StepWithDeviceLR(dev_lr, 1.f / precision.scale, dev_loss);
-        *host_loss[cur_slot].ptr = ScalarValue(dev_loss);
         t.next = end;
         ++t.step;
-        emit_step(cur_slot, t.epoch + 1, this_step, local_n, total_n,
-                  opt->learning_rate());
+        emit_step(ScalarValue(dev_loss), local_n, total_n, t.step);
       }
 
       if (last) {
@@ -1038,17 +1009,7 @@ void TrainWithCudaGraph(const Model &model, LocalGroup &group) {
       if (need_ckpt) Save(model, *opt, *sched, t, train.Size(), group);
       if (stop) return;
       if (last) break;
-      if (need_flush) {
-        cur_slot = 0;
-        cur_end = std::min<int>(t.next + FLAGS_batch, train.Size());
-        cur_total = cur_end - t.next;
-        cur_ids = Shard(order, t.next, cur_end, group.Rank(), group.World());
-        if (!cur_ids.empty()) {
-          train.GetBatchInto(cur_ids, FLAGS_augment, FLAGS_seed, t.epoch,
-                             host_x[cur_slot].ptr, host_y[cur_slot].ptr);
-        }
-        prev_done_time = Clock::now();
-      }
+      if (need_ckpt) prev_done_time = Clock::now();
     }
   }
 }
@@ -1241,9 +1202,9 @@ void ProbeOrBenchmark(const Model &model, LocalGroup &group) {
       ddp.Broadcast();
       auto loss = precision.Forward(model, ce, x, y).second;
       dev_loss->CopyFrom(loss);
-      ddp.Backward(loss, precision.upstream, FLAGS_batch, global_batch);
-      opt->StepWithDeviceLR(dev_lr, 1.0f / precision.scale, dev_loss);
-      if (group.World() == 1) opt->ZeroGrad(true);
+      ddp.BackwardAndStep(loss, precision.upstream, FLAGS_batch, global_batch,
+                          *opt, dev_lr, 1.f / precision.scale, dev_loss,
+                          UseAmp(device));
     };
     for (int i = 0; i < eager_warm; ++i) {
       run_bench_step();

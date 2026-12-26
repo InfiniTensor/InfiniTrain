@@ -115,8 +115,9 @@ __global__ void BnChannelStats(const T16 *__restrict__ x,
 __device__ __forceinline__ float2 SumChannelParts(const float2 *parts, int lane,
                                                   int splits) {
   float2 total = {};
+  constexpr int kUnrolled = 128;
 #pragma unroll
-  for (int sp = lane; sp < kMaxBnSplits; sp += 32) {
+  for (int sp = lane; sp < kUnrolled; sp += 32) {
     if (sp < splits) {
       float2 v = parts[sp];
       total.x += v.x;
@@ -125,7 +126,7 @@ __device__ __forceinline__ float2 SumChannelParts(const float2 *parts, int lane,
   }
   // A fused depthwise pass emits one partial per eight columns. With
   // images of width 32 and a batch of 256 this can reach 1024 parts.
-  for (int sp = lane + kMaxBnSplits; sp < splits; sp += 32) {
+  for (int sp = lane + kUnrolled; sp < splits; sp += 32) {
     float2 v = parts[sp];
     total.x += v.x;
     total.y += v.y;
@@ -148,7 +149,7 @@ __global__ void BnFwdNhwcFinalizeWarpKernel(
     float *__restrict__ rv, float *__restrict__ out_mean,
     float *__restrict__ out_inv, float *__restrict__ scale_eff,
     float *__restrict__ bias_eff, int64_t *__restrict__ counter, int C, int M,
-    int split_m, float eps, float momentum) {
+    int split_m, float inv_m, float eps, float momentum) {
   const int lane = threadIdx.x & 31;
   const int warp = threadIdx.x >> 5;
   const int c = blockIdx.x * kChannelsPerBlock + warp;
@@ -161,7 +162,6 @@ __global__ void BnFwdNhwcFinalizeWarpKernel(
   const float s = sums.x, q = sums.y;
   __syncwarp();
   if (lane == 0) {
-    const float inv_m = 1.f / static_cast<float>(M);
     const float mf = s * inv_m;
     const float m2 = fmaxf(0.f, fmaf(-s, mf, q));
     const float var = m2 * inv_m;
@@ -256,8 +256,8 @@ __global__ void BnBwdNhwcFinalizeWarpKernel(
     const float2 *__restrict__ parts, const float *__restrict__ gamma,
     const float *__restrict__ mean, const float *__restrict__ inv,
     float *__restrict__ dw, float *__restrict__ db, float *__restrict__ k1_out,
-    float *__restrict__ k2_out, float *__restrict__ k3_out, int C, int M,
-    int split_m, bool train) {
+    float *__restrict__ k2_out, float *__restrict__ k3_out, int C, int split_m,
+    float inv_m, bool train) {
   const int lane = threadIdx.x & 31;
   const int warp = threadIdx.x >> 5;
   const int c = blockIdx.x * kChannelsPerBlock + warp;
@@ -272,7 +272,6 @@ __global__ void BnBwdNhwcFinalizeWarpKernel(
     const float k1 = weight * invf;
     k1_out[c] = k1;
     if (train) {
-      const float inv_m = 1.f / static_cast<float>(M);
       const float k2 = -k1 * (dwf * invf * inv_m);
       const float k3 = -k1 * (sg * inv_m) - k2 * mu;
       k2_out[c] = k2;
@@ -321,12 +320,21 @@ __device__ __forceinline__ uint4 ApplyNhwcGrad(uint4 xv, uint4 gv,
 }
 
 template <typename T16, bool MaskAct>
-__global__ void BnBwdNhwcApplyVec8Kernel(
-    const T16 *__restrict__ x, const uint8_t *__restrict__ mask, const T16 *dy,
-    const float *__restrict__ k1, const float *__restrict__ k2,
-    const float *__restrict__ k3, T16 *dx, int M, int C8, T16 *dskip) {
+__global__ void __launch_bounds__(256, 5)
+    BnBwdNhwcApplyVec8Kernel(const T16 *__restrict__ x,
+                             const uint8_t *__restrict__ mask, const T16 *dy,
+                             const float *__restrict__ k1,
+                             const float *__restrict__ k2,
+                             const float *__restrict__ k3, T16 *dx, int M,
+                             int C8, T16 *dskip, FilterReduction filter) {
+  if (static_cast<int>(blockIdx.x) < filter.blocks) {
+    filter.Store(blockIdx.x);
+    return;
+  }
+  const int bid = blockIdx.x - filter.blocks;
+
   const int64_t total = int64_t(M) * C8;
-  const int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t idx = int64_t(bid) * blockDim.x + threadIdx.x;
   if (idx >= total) return;
   const int c8 = static_cast<int>(idx % C8);
   const int c0 = c8 << 3;
@@ -460,7 +468,8 @@ void LaunchNhwcMoments(const T &x, const T &scale, const T &bias, const T &rm,
   BnFwdNhwcFinalizeWarpKernel<<<DivUp(C, kChannelsPerBlock),
                                 32 * kChannelsPerBlock, 0, st>>>(
       partial.data, F(scale), F(bias), F(rm), F(rv), F(mean), F(inv), scale_eff,
-      bias_eff, ctr_ptr, C, M, split_m, static_cast<float>(eps), momentum);
+      bias_eff, ctr_ptr, C, M, split_m, 1.f / static_cast<float>(M),
+      static_cast<float>(eps), momentum);
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -608,15 +617,16 @@ void NhwcBnGradStats(const T &x, const T &scale, const T &mean, const T &inv,
   }
   BnBwdNhwcFinalizeWarpKernel<<<DivUp(C, kChannelsPerBlock),
                                 32 * kChannelsPerBlock, 0, st>>>(
-      partial.data, F(scale), F(mean), F(inv), F(dw), F(db), k1, k2, k3, C, M,
-      split_m, train);
+      partial.data, F(scale), F(mean), F(inv), F(dw), F(db), k1, k2, k3, C,
+      split_m, 1.f / static_cast<float>(M), train);
   CUDA_CHECK(cudaGetLastError());
 }
 
 template <typename T16, bool MaskAct, bool PreMasked = false>
 Ts BatchNorm2dBackwardNhwcLow16(T x, T scale, T mean, T inv, T y_act, T dy,
                                 bool train, bool residual = false,
-                                ChannelSums partial = {}, bool relu6 = false) {
+                                ChannelSums partial = {}, bool relu6 = false,
+                                FilterReduction filter = {}) {
   const auto &s = x->Dims();
   const int N = static_cast<int>(s[0]), C = static_cast<int>(s[1]),
             H = static_cast<int>(s[2]), W = static_cast<int>(s[3]);
@@ -649,12 +659,12 @@ Ts BatchNorm2dBackwardNhwcLow16(T x, T scale, T mean, T inv, T y_act, T dy,
                                            db, k1, M, C, train, st, partial,
                                            relu6);
   BnBwdNhwcApplyVec8Kernel<T16, MaskAct>
-      <<<DivUp(int64_t(M) * C8, kThreads), kThreads, 0, st>>>(
+      <<<DivUp(int64_t(M) * C8, kThreads) + filter.blocks, kThreads, 0, st>>>(
           static_cast<const T16 *>(x->DataPtr()),
           MaskAct ? static_cast<const uint8_t *>(y_act->DataPtr()) : nullptr,
           static_cast<const T16 *>(dy->DataPtr()), k1, k2, k3,
           static_cast<T16 *>(dx->DataPtr()), M, C8,
-          dskip ? static_cast<T16 *>(dskip->DataPtr()) : nullptr);
+          dskip ? static_cast<T16 *>(dskip->DataPtr()) : nullptr, filter);
   CUDA_CHECK(cudaGetLastError());
   if (dskip) return {dx, dw, db, dskip};
   return {dx, dw, db};
@@ -1120,6 +1130,7 @@ __device__ __forceinline__ void BnChannelBackward(
       return ((lane >> shift) * pitch + channel) * spatial +
              (lane & (spatial - 1)) + j * 512 * pitch;
     } else {
+      static_assert(Spatial >= 32 && Spatial % 32 == 0);
       constexpr int strips = Spatial / 32;
       int batch = lane / 32 + j / strips * 16;
       return (batch * pitch + channel) * Spatial + (j % strips) * 32 +

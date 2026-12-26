@@ -140,8 +140,22 @@ void SGD::StepWithDeviceLR(const std::shared_ptr<Tensor> &lr_device,
   StepImpl(lr_device, grad_scale, status);
 }
 
+void SGD::StepSubsetWithDeviceLR(const std::vector<size_t> &indices,
+                                 const std::shared_ptr<Tensor> &lr_device,
+                                 float grad_scale,
+                                 const std::shared_ptr<Tensor> &status,
+                                 bool overlap) {
+  if (indices.empty()) return;
+  CHECK(lr_device && lr_device->GetDevice().IsCUDA());
+  CHECK_LT(indices.back(), params_.size());
+  for (size_t n = 1; n < indices.size(); ++n)
+    CHECK_LT(indices[n - 1], indices[n]);
+  StepImpl(lr_device, grad_scale, status, &indices, overlap);
+}
+
 void SGD::StepImpl(const std::shared_ptr<Tensor> &lr_device, float grad_scale,
-                   const std::shared_ptr<Tensor> &status) {
+                   const std::shared_ptr<Tensor> &status,
+                   const std::vector<size_t> *indices, bool overlap) {
   if (params_.empty()) return;
   auto first_device = params_[0]->GetDevice();
   auto valid_scalar = [&](const auto &t) {
@@ -156,12 +170,15 @@ void SGD::StepImpl(const std::shared_ptr<Tensor> &lr_device, float grad_scale,
     bool can_fuse = true;
     std::vector<std::shared_ptr<Tensor>> active_params, active_grads,
         active_vels;
-    active_params.reserve(params_.size());
-    active_grads.reserve(params_.size());
-    active_vels.reserve(params_.size());
-    for (size_t i = 0; i < params_.size(); ++i) {
+    const size_t count = indices ? indices->size() : params_.size();
+    active_params.reserve(count);
+    active_grads.reserve(count);
+    active_vels.reserve(count);
+    for (size_t pos = 0; pos < count; ++pos) {
+      const size_t i = indices ? (*indices)[pos] : pos;
       const auto &param = params_[i];
       if (!param->grad()) {
+        CHECK(!indices) << "Gradient is not ready for SGD";
         LOG(INFO) << "Skipping param with null grad.";
         continue;
       }
@@ -182,7 +199,8 @@ void SGD::StepImpl(const std::shared_ptr<Tensor> &lr_device, float grad_scale,
       Dispatcher::Instance().Call<void>(
           {first_device.type(), "SGDFusedUpdate"}, std::move(active_params),
           std::move(active_grads), std::move(active_vels), lr_device,
-          learning_rate_, momentum_, weight_decay_, grad_scale, status);
+          learning_rate_, momentum_, weight_decay_, grad_scale, status,
+          overlap);
       return;
     }
   }

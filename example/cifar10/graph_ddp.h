@@ -4,6 +4,9 @@
 
 namespace infini_train {
 class Tensor;
+namespace optimizers {
+class SGD;
+}
 namespace nn {
 class Module;
 }
@@ -27,7 +30,20 @@ class GraphDDP {
                 const std::shared_ptr<infini_train::Tensor> &upstream,
                 int local_count, int total_count);
 
+  // In single-rank AMP graphs, large CIFAR convolution weights can be
+  // updated as soon as their gradients arrive. DDP always reduces first.
+  void BackwardAndStep(const std::shared_ptr<infini_train::Tensor> &loss,
+                       const std::shared_ptr<infini_train::Tensor> &upstream,
+                       int local_count, int total_count,
+                       infini_train::optimizers::SGD &optimizer,
+                       const std::shared_ptr<infini_train::Tensor> &lr,
+                       float grad_scale,
+                       const std::shared_ptr<infini_train::Tensor> &status,
+                       bool mixed_precision);
+
  private:
+  struct CaptureStreams;
+  std::unique_ptr<CaptureStreams> streams_;
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };

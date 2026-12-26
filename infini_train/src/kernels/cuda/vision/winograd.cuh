@@ -24,8 +24,9 @@ namespace infini_train::kernels::cuda {
 namespace {
 
 // cuBLASLt's first heuristic can be far from optimal for narrow channels
-// or long K. Tune during eager warmup, with beta=0 so each trial overwrites
-// the entire destination. Never profile or synchronize inside graph capture.
+// or long K. Each eager tuning trial overwrites the entire destination.
+// With beta=1 the residual is a separate, read-only input, so repetitions
+// cannot accumulate into a previous trial. Never tune inside capture.
 struct AmpProduct {
   cublasLtMatmulDesc_t op{};
   cublasLtMatrixLayout_t lhs{}, rhs{}, out{};
@@ -42,7 +43,7 @@ struct AmpProduct {
     if (op) cublasLtMatmulDescDestroy(op);
   }
 };
-using AmpKey = std::array<int, 8>;
+using AmpKey = std::array<int, 9>;
 struct AmpProducts {
   cublasLtHandle_t handle{};
   std::map<AmpKey, AmpProduct> cache;
@@ -58,15 +59,25 @@ struct AmpProducts {
 void MultiplyAmp(const T &x, cudaStream_t st, cublasOperation_t ta,
                  cublasOperation_t tb, int m, int n, int k, const void *a,
                  const void *b, void *c, cudaDataType_t dtype,
-                 cudaDataType_t output, int batches = 1) {
+                 cudaDataType_t output, int batches = 1,
+                 const void *residual = nullptr) {
   thread_local std::map<int, AmpProducts> devices;
   auto &ctx = devices[x->GetDevice().index()];
   int lda = ta == CUBLAS_OP_N ? m : k, ldb = tb == CUBLAS_OP_N ? k : n;
+  if (residual) {
+    CHECK(batches == 1 && c != residual &&
+          (output == CUDA_R_16F || output == CUDA_R_16BF));
+  }
+  const auto *beta = residual ? &kOne : &kZero;
   auto fallback = [&]() {
+    // Classic cuBLAS reads C from the destination itself.
+    if (residual)
+      CUDA_CHECK(cudaMemcpyAsync(c, residual, size_t(m) * n * sizeof(uint16_t),
+                                 cudaMemcpyDeviceToDevice, st));
     CUBLAS_CHECK(cublasGemmStridedBatchedEx(
         GetBlas(x), ta, tb, m, n, k, &kOne, a, dtype, lda, int64_t(m) * k, b,
-        dtype, ldb, int64_t(k) * n, &kZero, c, output, m, int64_t(m) * n,
-        batches, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+        dtype, ldb, int64_t(k) * n, beta, c, output, m, int64_t(m) * n, batches,
+        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
   };
   if ((reinterpret_cast<uintptr_t>(a) | reinterpret_cast<uintptr_t>(b) |
        reinterpret_cast<uintptr_t>(c)) &
@@ -75,13 +86,13 @@ void MultiplyAmp(const T &x, cudaStream_t st, cublasOperation_t ta,
     fallback();
     return;
   }
-  AmpKey key = {m, n, k, ta, tb, dtype, output, batches};
+  AmpKey key = {m, n, k, ta, tb, dtype, output, batches, residual != nullptr};
   auto it = ctx.cache.find(key);
   auto execute = [&](const AmpProduct &plan, const cublasLtMatmulAlgo_t &algo,
                      void *ws, size_t bytes) {
     return cublasLtMatmul(ctx.handle, plan.op, &kOne, a, plan.lhs, b, plan.rhs,
-                          &kZero, c, plan.out, c, plan.out, &algo, ws, bytes,
-                          st);
+                          beta, residual ? residual : c, plan.out, c, plan.out,
+                          &algo, ws, bytes, st);
   };
   if (it == ctx.cache.end()) {
     cudaStreamCaptureStatus capture;
@@ -126,8 +137,8 @@ void MultiplyAmp(const T &x, cudaStream_t st, cublasOperation_t ta,
                                              count, results, &got);
     CUBLAS_CHECK(cublasLtMatmulPreferenceDestroy(pref));
     if (rc == CUBLAS_STATUS_SUCCESS && got > 0) {
-      auto &pick = VisionTuning(
-          x->GetDevice().index())[{0, m, n, k, ta, tb, dtype, output, batches}];
+      auto &pick = VisionTuning(x->GetDevice().index())[{
+          0, m, n, k, ta, tb, dtype, output, batches, residual != nullptr}];
       if (pick.rank >= 0 && pick.rank < got) {
         const auto &candidate = results[pick.rank];
         if (candidate.state == CUBLAS_STATUS_SUCCESS &&
@@ -535,33 +546,33 @@ __global__ void WgradTiles(const float *__restrict__ input,
   const float *p = input + plane * (Side * Side);
   if constexpr (Delta) {
     TransformPatch<Side>(p + yy * Side + xx, tiles + tile, step);
-    return;
-  }
-  float data[extent][6];
+  } else {
+    float data[extent][6];
 #pragma unroll
-  for (int j = 0; j < extent; ++j) {
-    int r = yy + j - 1;
-    float x[6] = {};
-    if (static_cast<unsigned>(r) < Side) {
-      const float *row = p + r * Side + xx;
-      float4 v = *reinterpret_cast<const float4 *>(row);
-      x[0] = xx ? row[-1] : 0.f;
-      x[1] = v.x;
-      x[2] = v.y;
-      x[3] = v.z;
-      x[4] = v.w;
-      x[5] = xx + 4 < Side ? row[4] : 0.f;
+    for (int j = 0; j < extent; ++j) {
+      int r = yy + j - 1;
+      float x[6] = {};
+      if (static_cast<unsigned>(r) < Side) {
+        const float *row = p + r * Side + xx;
+        float4 v = *reinterpret_cast<const float4 *>(row);
+        x[0] = xx ? row[-1] : 0.f;
+        x[1] = v.x;
+        x[2] = v.y;
+        x[3] = v.z;
+        x[4] = v.w;
+        x[5] = xx + 4 < Side ? row[4] : 0.f;
+      }
+      Transform6<false>(x, data[j]);
     }
-    Transform6<false>(x, data[j]);
-  }
 #pragma unroll
-  for (int j = 0; j < 6; ++j) {
-    float x[extent], y[6];
+    for (int j = 0; j < 6; ++j) {
+      float x[extent], y[6];
 #pragma unroll
-    for (int r = 0; r < extent; ++r) x[r] = data[r][j];
-    Transform6<false>(x, y);
+      for (int r = 0; r < extent; ++r) x[r] = data[r][j];
+      Transform6<false>(x, y);
 #pragma unroll
-    for (int r = 0; r < 6; ++r) tiles[(r * 6 + j) * step + tile] = y[r];
+      for (int r = 0; r < 6; ++r) tiles[(r * 6 + j) * step + tile] = y[r];
+    }
   }
 }
 // Scale G by three on each axis so that all filter coefficients are

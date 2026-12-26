@@ -22,6 +22,10 @@ from train_precision import (
 
 
 def run_case(args, root, model, amp):
+    # Reuse both captured input slots within one epoch before the tail.
+    # Keep the original distributed test shape for the two-rank audit.
+    batches = [128] * (4 if args.world == 1 else 2) + [80]
+
     def train(
         name,
         resume=None,
@@ -31,6 +35,8 @@ def run_case(args, root, model, amp):
         loss_scale=None,
         reject=None,
         serialized=False,
+        graph=True,
+        save_every=0,
     ):
         cmd = [
             str(args.binary),
@@ -40,8 +46,10 @@ def run_case(args, root, model, amp):
             f"--model={model}",
             f"--world={args.world}",
             f"--amp={amp}",
+            f"--cuda_graph={int(graph)}",
             "--batch=128",
-            "--train_limit=336",
+            f"--train_limit={sum(batches)}",
+            f"--save_every={save_every}",
             "--test_limit=641",
             "--epochs=2",
             "--seed=42",
@@ -94,8 +102,11 @@ def run_case(args, root, model, amp):
     check(full == part + end, f"{model}/{amp} event mismatch")
     check(fi == pi + ei and fi, "sample sequence mismatch")
     steps = [r for r in start + full if r["event"] == "step"]
-    check([r["samples"] for r in steps] == [128, 128, 80] * 2, "missing batches")
-    check([r["step"] for r in steps] == list(range(1, 7)), "unexpected step")
+    check([r["samples"] for r in steps] == batches * 2, "missing batches")
+    check(
+        [r["step"] for r in steps] == list(range(1, 2 * len(batches) + 1)),
+        "unexpected step",
+    )
     check(sum(r["event"] == "eval" for r in full) == 2, "missing evaluation")
     lhs, rhs = state_dict.read(root / "full"), state_dict.read(root / "end")
     check_state(lhs, rhs, f"{model}/{amp}")
@@ -111,7 +122,20 @@ def run_case(args, root, model, amp):
         exact_events=True,
         events=start + full,
     )
-    if args.world == 2:
+    if args.world == 1:
+        # The serial eager step has no speculative replay, asynchronous
+        # input slots or early SGD. Compare from the same saved algorithms.
+        for mode, flags in (
+            ("eager", {"graph": False}),
+            ("flushed", {"save_every": 1}),
+        ):
+            events, order, _ = train(mode, "start", **flags)
+            check(events == full and order == fi, f"{model}/{amp} {mode} diverged")
+            check_state(
+                state_dict.read(root / "full"), state_dict.read(root / mode), mode
+            )
+            result[f"exact_{mode}_pipeline"] = True
+    else:
         baseline, shards, _ = train("serial", "start", serialized=True)
         check(baseline == full and shards == fi, f"{model}/{amp} overlap diverged")
         check_state(

@@ -108,6 +108,18 @@ class InvertedResidual final : public CloneableModule<InvertedResidual> {
     body.insert(body.end(), {dw_c_, dw_bn_, dw_act_, proj_c_, proj_bn_});
     modules_["body"] = Seq(std::move(body));
   }
+  // The expansion-free first block has no residual. Consume the stem
+  // normalization in its depthwise convolution when no hook needs the
+  // intermediate activation or the boundary of the block.
+  bool CanUseStem() const {
+    return !has_expand_ && !residual_ && !HasHooks() && !dw_c_->HasHooks() &&
+           !modules_.at("body")->HasHooks() && CanFusePair(dw_bn_, dw_act_);
+  }
+  std::shared_ptr<Tensor> WithStem(const std::shared_ptr<Tensor> &input,
+                                   const std::shared_ptr<BatchNorm2d> &bn) {
+    auto h = dw_c_->ForwardAfterBatchNormReLU6(input, bn, dw_bn_);
+    return (*proj_bn_)((*proj_c_)({h}))[0];
+  }
   Ts Forward(const Ts &x) override {
     std::shared_ptr<Tensor> y;
     const bool fuse_ok = !modules_.at("body")->HasHooks() &&
@@ -174,6 +186,7 @@ class Classifier final : public CloneableModule<Classifier> {
         for (int i = 0; i < repeats; ++i) {
           auto blk = std::make_shared<InvertedResidual>(in, c, expansion,
                                                         i == 0 ? stride : 1);
+          if (blocks_.empty() && expansion == 1) first_ = blk;
           layers.push_back(blk);
           blocks_.push_back(blk);
           in = c;
@@ -196,8 +209,11 @@ class Classifier final : public CloneableModule<Classifier> {
     std::shared_ptr<Tensor> features;
     if (fuse_ok) {
       auto h = (*stem_c_)(x)[0];
-      h = FusedBatchNorm2dReLU(h, stem_bn_, stem_cap_);
-      for (const auto &blk : blocks_) h = (*blk)({h})[0];
+      const bool fused = first_ && h->is_nhwc() && first_->CanUseStem();
+      h = fused ? first_->WithStem(h, stem_bn_)
+                : FusedBatchNorm2dReLU(h, stem_bn_, stem_cap_);
+      for (size_t i = fused ? 1 : 0; i < blocks_.size(); ++i)
+        h = (*blocks_[i])({h})[0];
       if (head_c_) {
         h = (*head_c_)({h})[0];
         h = FusedBatchNorm2dReLU(h, head_bn_, true);
@@ -214,6 +230,7 @@ class Classifier final : public CloneableModule<Classifier> {
   std::shared_ptr<Conv2d> stem_c_, head_c_;
   std::shared_ptr<BatchNorm2d> stem_bn_, head_bn_;
   std::shared_ptr<ReLU> stem_act_, head_act_;
+  std::shared_ptr<InvertedResidual> first_;
   bool stem_cap_ = false;
   std::vector<std::shared_ptr<Module>> blocks_;
 };

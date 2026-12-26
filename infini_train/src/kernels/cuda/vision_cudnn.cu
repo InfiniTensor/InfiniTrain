@@ -26,6 +26,7 @@
 #include "infini_train/src/kernels/cuda/vision/common.cuh"
 #include "infini_train/src/kernels/cuda/vision/depthwise.cuh"
 #include "infini_train/src/kernels/cuda/vision/direct_conv.cuh"
+#include "infini_train/src/kernels/cuda/vision/graph_branch.h"
 #include "infini_train/src/kernels/cuda/vision/mma_conv.cuh"
 #include "infini_train/src/kernels/cuda/vision/tuning.cuh"
 #include "infini_train/src/kernels/cuda/vision/winograd.cuh"
@@ -1739,6 +1740,23 @@ T NhwcConvGradient(const T &x, T dy, cudaStream_t st) {
   return out;
 }
 
+// The two gradients consume the same immutable saved inputs. The join
+// must precede any use of dW or release of the saved tensors.
+template <class Filter, class Input>
+void ConvGradients(const T &x, cudaStream_t stream, bool parallel,
+                   const Filter &weight_gradient, const Input &input_gradient) {
+  auto *branch =
+      parallel ? ConvGradScope::Get(x->GetDevice(), stream) : nullptr;
+  if (!branch) {
+    input_gradient(stream);
+    weight_gradient(stream);
+    return;
+  }
+  branch->Enqueue(weight_gradient);
+  input_gradient(stream);
+  branch->Join();
+}
+
 // Only cache an operand when the corresponding dW path consumes that
 // transform. A stride-one convolution with one-pixel padding preserves shape.
 Ts Conv2dForwardSaveInput(T x, T w, int stride, int pad, int groups) {
@@ -1793,7 +1811,12 @@ template <class Fn>
 void DispatchChannelDepthwise(int n, int side, Fn run) {
   DispatchSmallBn(n * side * side, [&](auto steps) {
     constexpr int count = decltype(steps)::value;
-    if (side == 4) {
+    // UseBnMoments caps n at 256. A 4x4 plane cannot have more than
+    // eight elements per lane or supply a complete 32-element strip.
+    if constexpr (count > 8) {
+      CHECK_EQ(side, 8);
+      run.template operator()<8, count>();
+    } else if (side == 4) {
       run.template operator()<4, count>();
     } else {
       run.template operator()<8, count>();
@@ -1827,6 +1850,31 @@ int DepthwiseNormCount(T x, T w, int stride, int groups) {
   return (s[2] == 32 || (s[2] == 16 && s[0] > 64)) ? 2 : 1;
 }
 
+// DepthwiseNormCount admits these complete strips. Both directions
+// specialize on the output width so that address arithmetic is static.
+template <class Launch>
+void DispatchDepthwiseStrip(int width, int stride, const Launch &launch) {
+  if (stride == 2) {
+    if (width == 16)
+      launch.template operator()<16, 2>();
+    else if (width == 8)
+      launch.template operator()<8, 2>();
+    else {
+      CHECK_EQ(width, 4);
+      launch.template operator()<4, 2>();
+    }
+  } else if (width == 32)
+    launch.template operator()<32, 1>();
+  else if (width == 16)
+    launch.template operator()<16, 1>();
+  else if (width == 8)
+    launch.template operator()<8, 1>();
+  else {
+    CHECK_EQ(width, 4);
+    launch.template operator()<4, 1>();
+  }
+}
+
 Ts BnDepthwiseNhwc(T x, T w, T scale, T bias, T rm, T rv, T counter, int stride,
                    double eps, float momentum, const Ts &post, double post_eps,
                    float post_momentum) {
@@ -1856,16 +1904,12 @@ Ts BnDepthwiseNhwc(T x, T w, T scale, T bias, T rm, T rv, T counter, int stride,
     };
     auto *partial = static_cast<float2 *>(buf.get());
     if (splits) {
-      auto fuse = [&]<int S>() {
-        DepthwiseNhwcMoments<V, S>
+      DispatchDepthwiseStrip(width, stride, [&]<int Width, int S>() {
+        DepthwiseNhwcMoments<V, S, Width * S>
             <<<dim3(DivUp(c, 32), splits), dim3(16, 8), 0, st>>>(
                 src, static_cast<const V *>(w->DataPtr()),
-                static_cast<V *>(y->DataPtr()), F(affine), partial, c, side);
-      };
-      if (stride == 1)
-        fuse.template operator()<1>();
-      else
-        fuse.template operator()<2>();
+                static_cast<V *>(y->DataPtr()), F(affine), partial, c);
+      });
     } else if (stride == 1)
       run.template operator()<1>();
     else
@@ -1964,7 +2008,7 @@ Ts BnDepthwiseBackward(T x, T w, T scale, T affine, T mean, T inv, T dy,
         NhwcBnGradStats<V, true>(post[0], post[1], post[2], post[3], post[4],
                                  dy, dscale, dbias, coeff.fget(),
                                  n * width * width, c, true, st, {}, true);
-        auto fused = [&]<int Side, int S>() {
+        DispatchDepthwiseStrip(width, stride, [&]<int Side, int S>() {
           DepthwiseNhwcBnGrad<V, Side, S>
               <<<dim3(DivUp(c, 32), split), dim3(16, 8), 0, st>>>(
                   src, static_cast<const V *>(w->DataPtr()),
@@ -1973,31 +2017,21 @@ Ts BnDepthwiseBackward(T x, T w, T scale, T affine, T mean, T inv, T dy,
                   static_cast<const V *>(dy->DataPtr()),
                   static_cast<V *>(dpre->DataPtr()), part.fget(), c, F(affine),
                   coeff.fget(), F(mean), stats);
-        };
-        if (stride == 2) {
-          if (width == 16)
-            fused.template operator()<16, 2>();
-          else if (width == 8)
-            fused.template operator()<8, 2>();
-          else
-            fused.template operator()<4, 2>();
-        } else if (side == 32)
-          fused.template operator()<32, 1>();
-        else if (side == 16)
-          fused.template operator()<16, 1>();
-        else if (side == 8)
-          fused.template operator()<8, 1>();
-        else
-          fused.template operator()<4, 1>();
+        });
       } else if (stride == 1)
         run.template operator()<1>();
       else
         run.template operator()<2>();
       CUDA_CHECK(cudaGetLastError());
-      ReduceSplits(part.fget(), F(dw), c * 9, split, st);
+      FilterReduction filter;
+      if (int columns = FilterReduction::Columns(c * 9, split)) {
+        filter = {part.fget(), F(dw), c * 9, split, DivUp(c * 9, columns)};
+      } else {
+        ReduceSplits(part.fget(), F(dw), c * 9, split, st);
+      }
       auto grads = BatchNorm2dBackwardNhwcLow16<V, false, true>(
-          x, scale, mean, inv, nullptr, dpre, true, false,
-          {stats, stats_count});
+          x, scale, mean, inv, nullptr, dpre, true, false, {stats, stats_count},
+          false, filter);
       if (dscale) return Ts{grads[0], dw, grads[1], grads[2], dscale, dbias};
       return Ts{grads[0], dw, grads[1], grads[2]};
     };
@@ -2154,6 +2188,10 @@ Ts Conv2dBackwardImpl(T x, T w, T dy, int s, int p, int g, bool nx, bool nw,
           (!(x->is_nhwc() && s == 2 && p == 0 && kh == 1 && kw == 1 &&
              Ci % 8 == 0 && H == 2 * Oh && W == 2 * Ow &&
              x->NumElements() <= INT32_MAX) &&
+           !(x->is_nhwc() && dy->is_nhwc() && s == 1 && kh == 1 && kw == 1 &&
+             g == 1 && p == 0 && Ci >= 24 && Ci % 8 == 0 &&
+             Co == int64_t(Ci) * 6 && int64_t(N) * S_out >= 2048 &&
+             SupportsMma(x)) &&
            !(UseMmaConv(x, w, s, p, g) && dy->is_nhwc() &&
              !(reinterpret_cast<uintptr_t>(dy->DataPtr()) & 15))))
         return {};
@@ -2249,66 +2287,79 @@ Ts Conv2dBackwardImpl(T x, T w, T dy, int s, int p, int g, bool nx, bool nw,
       T dy_nhwc = NhwcConvGradient(x, dy, st);
       T dx, dw;
       const int M = N * S_out;
-      if (nx) {
-        dx = prior ? prior
+      auto weight_gradient = [&](cudaStream_t st) {
+        if (nw) {
+          dw = Make(w, flt);
+          const void *x_ptr = x->DataPtr();
+          Scratch x_sub(x, (s == 2) ? size_t(M) * Ci * 2 : 0);
+          if (s == 2) {
+            const int C8 = Ci >> 3;
+            if (is_bf16) {
+              SubsampleNhwcS2Vec8Kernel<__nv_bfloat16>
+                  <<<DivUp(int64_t(M) * C8, kThreads), kThreads, 0, st>>>(
+                      static_cast<const __nv_bfloat16 *>(x->DataPtr()),
+                      static_cast<__nv_bfloat16 *>(x_sub.get()), N, C8, H, W,
+                      Oh, Ow);
+            } else {
+              SubsampleNhwcS2Vec8Kernel<__half>
+                  <<<DivUp(int64_t(M) * C8, kThreads), kThreads, 0, st>>>(
+                      static_cast<const __half *>(x->DataPtr()),
+                      static_cast<__half *>(x_sub.get()), N, C8, H, W, Oh, Ow);
+            }
+            CUDA_CHECK(cudaGetLastError());
+            x_ptr = x_sub.get();
+          }
+          // The weight gradient is already in the expected FP32 layout.
+          if (!TryMmaPointGrad(x_ptr, dy_nhwc, dw, M, Ci, Co, st))
+            MultiplyAmp(x, st, CUBLAS_OP_N, CUBLAS_OP_T, Ci, Co, M, x_ptr,
+                        dy_nhwc->DataPtr(), F(dw), c_dt, CUDA_R_32F);
+        }
+      };
+      auto input_gradient = [&](cudaStream_t st) {
+        if (nx) {
+          // For a stride-one expansion Lt can add the pending residual in
+          // FP32 before converting dX once. Keep C and D distinct during
+          // tuning.
+          dx = (s == 2 && prior)
+                   ? prior
                    : std::make_shared<Tensor>(img, x->Dtype(), x->GetDevice());
-        dx->set_nhwc(true);
-        if (s == 1) {
-          if (!TryMmaPointwise<true>(dy_nhwc, w, dx, M, Co, Ci, st))
+          dx->set_nhwc(true);
+          if (s == 1) {
+            if (prior || !TryMmaPointwise<true>(dy_nhwc, w, dx, M, Co, Ci, st))
+              MultiplyAmp(x, st, CUBLAS_OP_N, CUBLAS_OP_N, Ci, M, Co,
+                          w->DataPtr(), dy_nhwc->DataPtr(), dx->DataPtr(), c_dt,
+                          c_dt, 1, prior ? prior->DataPtr() : nullptr);
+          } else {
+            Scratch sdx(x, size_t(M) * Ci * 2);
             MultiplyAmp(x, st, CUBLAS_OP_N, CUBLAS_OP_N, Ci, M, Co,
-                        w->DataPtr(), dy_nhwc->DataPtr(), dx->DataPtr(), c_dt,
+                        w->DataPtr(), dy_nhwc->DataPtr(), sdx.get(), c_dt,
                         c_dt);
-        } else {
-          Scratch sdx(x, size_t(M) * Ci * 2);
-          MultiplyAmp(x, st, CUBLAS_OP_N, CUBLAS_OP_N, Ci, M, Co, w->DataPtr(),
-                      dy_nhwc->DataPtr(), sdx.get(), c_dt, c_dt);
-          const int C8 = Ci >> 3;
-          if (prior) {
-            if (is_bf16)
-              AddProjection<__nv_bfloat16>(sdx.get(), dx, M, Ci, Ow, st);
-            else
-              AddProjection<__half>(sdx.get(), dx, M, Ci, Ow, st);
-          } else if (is_bf16) {
-            ScatterNhwcS2Vec8Kernel<__nv_bfloat16>
-                <<<DivUp(int64_t(N) * H * W * C8, kThreads), kThreads, 0, st>>>(
-                    static_cast<const __nv_bfloat16 *>(sdx.get()),
-                    static_cast<__nv_bfloat16 *>(dx->DataPtr()), N, C8, H, W,
-                    Oh, Ow);
-          } else {
-            ScatterNhwcS2Vec8Kernel<__half>
-                <<<DivUp(int64_t(N) * H * W * C8, kThreads), kThreads, 0, st>>>(
-                    static_cast<const __half *>(sdx.get()),
-                    static_cast<__half *>(dx->DataPtr()), N, C8, H, W, Oh, Ow);
+            const int C8 = Ci >> 3;
+            if (prior) {
+              if (is_bf16)
+                AddProjection<__nv_bfloat16>(sdx.get(), dx, M, Ci, Ow, st);
+              else
+                AddProjection<__half>(sdx.get(), dx, M, Ci, Ow, st);
+            } else if (is_bf16) {
+              ScatterNhwcS2Vec8Kernel<__nv_bfloat16>
+                  <<<DivUp(int64_t(N) * H * W * C8, kThreads), kThreads, 0,
+                     st>>>(static_cast<const __nv_bfloat16 *>(sdx.get()),
+                           static_cast<__nv_bfloat16 *>(dx->DataPtr()), N, C8,
+                           H, W, Oh, Ow);
+            } else {
+              ScatterNhwcS2Vec8Kernel<__half>
+                  <<<DivUp(int64_t(N) * H * W * C8, kThreads), kThreads, 0,
+                     st>>>(static_cast<const __half *>(sdx.get()),
+                           static_cast<__half *>(dx->DataPtr()), N, C8, H, W,
+                           Oh, Ow);
+            }
+            CUDA_CHECK(cudaGetLastError());
           }
-          CUDA_CHECK(cudaGetLastError());
         }
-      }
-      if (nw) {
-        dw = Make(w, flt);
-        const void *x_ptr = x->DataPtr();
-        Scratch x_sub(x, (s == 2) ? size_t(M) * Ci * 2 : 0);
-        if (s == 2) {
-          const int C8 = Ci >> 3;
-          if (is_bf16) {
-            SubsampleNhwcS2Vec8Kernel<__nv_bfloat16>
-                <<<DivUp(int64_t(M) * C8, kThreads), kThreads, 0, st>>>(
-                    static_cast<const __nv_bfloat16 *>(x->DataPtr()),
-                    static_cast<__nv_bfloat16 *>(x_sub.get()), N, C8, H, W, Oh,
-                    Ow);
-          } else {
-            SubsampleNhwcS2Vec8Kernel<__half>
-                <<<DivUp(int64_t(M) * C8, kThreads), kThreads, 0, st>>>(
-                    static_cast<const __half *>(x->DataPtr()),
-                    static_cast<__half *>(x_sub.get()), N, C8, H, W, Oh, Ow);
-          }
-          CUDA_CHECK(cudaGetLastError());
-          x_ptr = x_sub.get();
-        }
-        // The weight gradient is already in the expected FP32 layout.
-        if (!TryMmaPointGrad(x_ptr, dy_nhwc, dw, M, Ci, Co, st))
-          MultiplyAmp(x, st, CUBLAS_OP_N, CUBLAS_OP_T, Ci, Co, M, x_ptr,
-                      dy_nhwc->DataPtr(), F(dw), c_dt, CUDA_R_32F);
-      }
+      };
+      // Tiny expansion products compete for the same execution resources.
+      bool parallel = nx && nw && s == 1 && (Ci > Co || M > 2048 || Ci > 192);
+      ConvGradients(x, st, parallel, weight_gradient, input_gradient);
       return {dx, dw, compute_nhwc_db(dy_nhwc)};
     }
 
@@ -2419,20 +2470,26 @@ Ts Conv2dBackwardImpl(T x, T w, T dy, int s, int p, int g, bool nx, bool nw,
       T dx, dw;
       if (UseMmaConv(x, w, s, p, g) &&
           !(reinterpret_cast<uintptr_t>(dy_nhwc->DataPtr()) & 15)) {
-        if (nx) {
-          dx = prior
-                   ? prior
-                   : std::make_shared<Tensor>(img, x->Dtype(), x->GetDevice());
-          dx->set_nhwc(true);
-          if (prior)
-            LaunchMmaConv<true, true>(dy_nhwc, w, dx, N, st);
-          else
-            LaunchMmaConv<true>(dy_nhwc, w, dx, N, st);
-        }
-        if (nw) {
-          dw = Make(w, flt);
-          LaunchMmaFilterGrad(x, dy_nhwc, dw, N, st);
-        }
+        ConvGradients(
+            x, st, nx && nw,
+            [&](cudaStream_t st) {
+              if (nw) {
+                dw = Make(w, flt);
+                LaunchMmaFilterGrad(x, dy_nhwc, dw, N, st);
+              }
+            },
+            [&](cudaStream_t st) {
+              if (nx) {
+                dx = prior ? prior
+                           : std::make_shared<Tensor>(img, x->Dtype(),
+                                                      x->GetDevice());
+                dx->set_nhwc(true);
+                if (prior)
+                  LaunchMmaConv<true, true>(dy_nhwc, w, dx, N, st);
+                else
+                  LaunchMmaConv<true>(dy_nhwc, w, dx, N, st);
+              }
+            });
         return {dx, dw, compute_nhwc_db(dy_nhwc)};
       }
       const bool need_w_trans = nx && !w->is_nhwc() && (kh * kw > 1);

@@ -178,7 +178,8 @@ __device__ __forceinline__ void DepthwiseNhwcColumn(
       for (int k = 0; k < 3; ++k) {
         int col = ox * S + k - 1;
         if (static_cast<unsigned>(y) < static_cast<unsigned>(H) &&
-            static_cast<unsigned>(col) < static_cast<unsigned>(W)) {
+            ((Staged && W > 8) ||
+             static_cast<unsigned>(col) < static_cast<unsigned>(W))) {
           auto value =
               Staged ? reinterpret_cast<const Pair *>(
                            cache)[(y * 10 + threadIdx.y + k) * 16 + threadIdx.x]
@@ -228,17 +229,17 @@ __device__ __forceinline__ void DepthwiseNhwcColumn(
   }
 }
 
-template <typename T16, int S>
+template <typename T16, int S, int Side>
 __global__ void DepthwiseNhwcMoments(const T16 *src, const T16 *w, T16 *dst,
-                                     const float *affine, float2 *parts, int C,
-                                     int H) {
+                                     const float *affine, float2 *parts,
+                                     int C) {
   int pair = blockIdx.x * 16 + threadIdx.x, col = blockIdx.y * 8 + threadIdx.y;
   float2 unused[9];
   float4 a = {};
   if (pair < C / 2)
-    DepthwiseNhwcColumn<T16, S, false, false, int, true, false, true>(
-        src, w, nullptr, dst, col, pair, C / 2, H, H, H / S, H / S, nullptr,
-        unused, affine, nullptr, nullptr, &a);
+    DepthwiseNhwcColumn<T16, S, false, false, int, true, false, true, 4>(
+        src, w, nullptr, dst, col, pair, C / 2, Side, Side, Side / S, Side / S,
+        nullptr, unused, affine, nullptr, nullptr, &a);
   StoreColumnSums(a, parts, pair, C);
 }
 
@@ -293,19 +294,32 @@ __global__ void DepthwiseNhwcBnGrad(
   __shared__ Memory shared;
   const int tid = threadIdx.y * 16 + threadIdx.x;
   const int ch = blockIdx.x * 32 + (tid % 4) * 8;
-  for (int i = tid; i < Side * 10 * 4; i += 128) {
-    int y = i / 40, x0 = (i / 4) % 10 - 1;
-    // At 4x4, an eight-column strip contains two separate images.
-    int pixel = static_cast<int>(blockIdx.y) * 8 + x0;
-    bool valid = Side > 8 ? (unsigned(int(blockIdx.y * 8) % Side + x0) < Side)
-                          : unsigned(x0) < 8;
-    if (valid && ch < C) {
-      int n = pixel / Side, col = pixel % Side;
-      int idx = (((n * Side + y) * Side + col) * C + ch) / 8;
-      shared.data[i] = ApplyNhwcGrad<T16, true>(
-          reinterpret_cast<const uint4 *>(post)[idx],
-          reinterpret_cast<const uint4 *>(dy)[idx], mask[idx], coeff, coeff + C,
-          coeff + 2 * C, ch);
+  // Issue contiguous 128-bit loads for the eight central columns.
+  // Wide strips also stage the halo, explicitly zeroing image borders.
+  // Small images keep the boundary test in the column reader.
+  if (ch < C) {
+    auto stage = [&](int y, int x0, bool valid) {
+      int offset = (y * 10 + x0 + 1) * 4 + (tid % 4);
+      int pixel = static_cast<int>(blockIdx.y) * 8 + x0;
+      if (valid) {
+        int idx =
+            (((pixel / Side * Side + y) * Side + pixel % Side) * C + ch) / 8;
+        shared.data[offset] = ApplyNhwcGrad<T16, true>(
+            reinterpret_cast<const uint4 *>(post)[idx],
+            reinterpret_cast<const uint4 *>(dy)[idx], mask[idx], coeff,
+            coeff + C, coeff + 2 * C, ch);
+      } else
+        shared.data[offset] = {};
+    };
+#pragma unroll
+    for (int y = tid / 32; y < Side; y += 4) stage(y, (tid / 4) % 8, true);
+    if constexpr (Side > 8) {
+      int x0 = (tid / 4) % 2 ? 8 : -1;
+#pragma unroll
+      for (int y = tid / 8; y < Side; y += 16)
+        stage(y, x0,
+              static_cast<unsigned>(static_cast<int>(blockIdx.y * 8) % Side +
+                                    x0) < Side);
     }
   }
   __syncthreads();

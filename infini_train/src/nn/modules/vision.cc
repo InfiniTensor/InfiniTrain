@@ -262,9 +262,30 @@ class BNFunction final : public autograd::Function {
       if (input->Dtype() != DataType::kFLOAT32)
         input = std::make_shared<Tensor>(input->To(DataType::kFLOAT32));
     }
-    auto result = Dispatcher::Instance().Call<Ts>(
-        {input->GetDevice().type(), "BatchNorm2dForward"}, input, v[1], v[2],
-        v[3], v[4], training_, eps_, momentum_);
+    auto &dispatcher = Dispatcher::Instance();
+    const auto device = input->GetDevice();
+    const auto &counter = v[5];
+    // The NHWC CUDA kernel can update the counter in its statistics
+    // pass. No residual or activation is requested for a plain BN.
+    Ts result;
+    if (training_ && device.IsCUDA() && input->is_nhwc() &&
+        dispatcher.HasKernel({device.type(), "FusedBnAddForward"})) {
+      result = dispatcher.Call<Ts>(
+          {device.type(), "FusedBnAddForward"}, input, v[1], v[2], v[3], v[4],
+          counter, true, eps_, momentum_,
+          std::numeric_limits<float>::infinity(), T{}, false);
+    } else {
+      if (training_) {
+        if (device.IsCPU())
+          ++*static_cast<int64_t *>(counter->DataPtr());
+        else
+          dispatcher.Call<void>({device.type(), "IncrementBatchCounter"},
+                                counter);
+      }
+      result = dispatcher.Call<Ts>({device.type(), "BatchNorm2dForward"}, input,
+                                   v[1], v[2], v[3], v[4], training_, eps_,
+                                   momentum_);
+    }
     ctx_.SaveForBackward({input, v[1], result[1], result[2]});
     return {MatchFormat(result[0], v[0])};
   }
@@ -273,7 +294,7 @@ class BNFunction final : public autograd::Function {
     auto grads = Dispatcher::Instance().Call<Ts>(
         {g[0]->GetDevice().type(), "BatchNorm2dBackward"}, v[0], v[1], v[2],
         v[3], MatchFormat(g[0], v[0]), training_, eps_);
-    grads.resize(5);
+    grads.resize(6);
     return grads;
   }
 
@@ -575,17 +596,10 @@ T BatchNorm2d::NumBatchesTracked() const {
 }
 Ts BatchNorm2d::Forward(const Ts &v) {
   ValidateBatchNorm(v.at(0), *this, v.at(0)->Dims());
-  if (training_) {
-    auto &counter = buffers_.at("num_batches_tracked");
-    if (counter->GetDevice().IsCPU())
-      ++*static_cast<int64_t *>(counter->DataPtr());
-    else
-      Dispatcher::Instance().Call<void>(
-          {counter->GetDevice().type(), "IncrementBatchCounter"}, counter);
-  }
   return std::make_shared<BNFunction>(training_, eps_, momentum_)
       ->Apply({v.at(0), parameters_.at("weight"), parameters_.at("bias"),
-               buffers_.at("running_mean"), buffers_.at("running_var")});
+               buffers_.at("running_mean"), buffers_.at("running_var"),
+               buffers_.at("num_batches_tracked")});
 }
 ReLU::ReLU(bool capped_at_six)
     : CloneableModule(capped_at_six ? "ReLU6" : "ReLU"),

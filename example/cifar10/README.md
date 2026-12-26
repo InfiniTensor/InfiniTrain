@@ -2,7 +2,8 @@
 
 本目录实现了基于 InfiniTrain 原生 C++20/CUDA 的 **CIFAR-10 ResNet-18** 与 **MobileNetV2 (`width_mult=1.0`, CIFAR Stage 2 `s=1`)** 全链路训练，支持 CPU、RTX 5090 (`sm_120`) 单卡与双卡 DDP、严格 FP32 对齐、全图 CUDA Graph、CPU-GPU 重叠以及 NHWC BF16/FP16 混合精度训练。
 
-- [中期技术说明](MIDTERM.md) 汇总当前版本的结果与限制，包含[完整技术报告](results/midterm/technical.pdf)、[中期报告](results/midterm/interim.pdf)与[测试证据](results/midterm/README.md)。
+- [V8 单卡实验](RTX5090_V8.md) 记录两种模型三种精度的同卡对照、完整训练与 CUDA Graph 时间线，区分常驻输入和包含数据准备的训练吞吐。
+- [中期技术说明](MIDTERM.md) 汇总中期提交时的结果与限制，包含[完整技术报告](results/midterm/technical.pdf)、[中期报告](results/midterm/interim.pdf)与[测试证据](results/midterm/README.md)。
 - [V7 单卡实验](RTX5090_V7.md) 保留 2026 年 12 月 18 日的三种精度成绩、配对对照及复现步骤。
 - [报告索引](TECHNICAL_REPORT.md) 说明本轮材料中单卡基线、同机双卡测量与原始证据的对应关系。
 
@@ -15,7 +16,7 @@
   - `state_dict.py`、`torch_reference.py`、`export_fixture.py`：PyTorch 参照模型与二进制权重导入/导出
   - `verify_cpu.py`：严格 FP32 数值对齐、1/2 卡断点续训与分布式分片/梯度验收
   - `benchmark_cpu.py`：12 组 1-GPU / 2-GPU 吞吐与显存对标 PyTorch / PyTorch DDP
-  - `run_pipeline.py`、`plot_training.py`、`capture_timeline.sh`、`nd_timeline.py`
+  - `run_pipeline.py`、`plot_training.py`、`capture_timeline.sh`、`nd_timeline.py`、`replay_overlap.py`
   - `render_gpu_report.py` 仅供持有 V6 历史数据的读者归档使用，依赖旧的 `--results` 目录，生成的是当时的报告。当前报告直接见[报告索引](TECHNICAL_REPORT.md)。
 - **紧凑对齐权重 (`weights/`)**：`batch.bin`、`resnet18.bin`、`mobilenetv2.bin` 与逐层 shape 清单 `manifest.json`（InfiniTrain 二进制格式）
 
@@ -137,5 +138,7 @@ mkdir -p "$out"
 
 - 默认配方：3×32×32 输入、全局 batch 128、20 epoch、严格 FP32、随机裁剪（padding=4）+ 随机水平翻转 + 通道归一化（`--noaugment` 关闭增强）、SGD（`lr=0.1, momentum=0.9, weight_decay=5e-4`）配按 epoch 余弦退火。
 - Checkpoint 单文件原子保存模型参数、全部 BN buffers、按名索引的 SGD 动量、调度器进度、epoch/step 与本轮累计指标；用 `--stop_after=N` 和 `--resume=<ckpt>` 验证跨轮续训。逐字节重放仅适用于已实测的相同软硬件与算法配置。AMP 同时保存每张卡的算法选择。双卡共用 rank 0 的模型、BN 和优化器状态，各自读取匹配的调优记录。失效的记录在续训时允许重新选择，显式导入时会被拒绝。遇到非有限损失或 SGD 更新时，两进程均以失败状态退出。原子替换前还会检查所有浮点状态。
+
+单卡运行 `gpu.sh verify-resume --world 1 --output build/resume1.json`，从同一检查点对比流水线、逐步执行和每步保存三条路径。每轮含四个满批和一个尾批，核对样本顺序、训练事件和全部状态张量。Graph 训练允许下一步提前入队，保存、评估及正常退出前会按序检查所有已提交步骤。
 
 双卡 CUDA Graph 使用 4 MiB 目标桶和独立归约流，`--ddp_bucket_mib=0` 可在原生 `train` 或 `--mode=benchmark` 上关闭重叠。`gpu.sh verify-resume --world 2 --output build/resume2.json` 使用 336 条训练样本跨两轮对照两种归约方式，检查双卡索引、训练事件和检查点内容，并注入第二张卡的调优字段形状与类型错误。

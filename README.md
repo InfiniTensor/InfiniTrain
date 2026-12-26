@@ -148,7 +148,7 @@ The generated files can be passed directly to the corresponding executables:
 
 ##### CIFAR-10 (CPU and CUDA)
 
-Build, train, evaluate, resume and compare CIFAR ResNet-18 and MobileNetV2 with the [CPU and CUDA guide](example/cifar10/README.md). The [midterm technical notes](example/cifar10/MIDTERM.md) describe the two-rank checks, current implementation and limitations. The [V7 measurements](example/cifar10/RTX5090_V7.md) preserve the original single-GPU reference.
+Build, train, evaluate, resume and compare CIFAR ResNet-18 and MobileNetV2 with the [CPU and CUDA guide](example/cifar10/README.md). The [V8 single-GPU experiments](example/cifar10/RTX5090_V8.md) cover training throughput, numerical checks and CUDA Graph replay timing on an RTX 5090. The [midterm technical notes](example/cifar10/MIDTERM.md) describe the two-rank checks and limitations of the midterm version. The [V7 measurements](example/cifar10/RTX5090_V7.md) preserve the original single-GPU reference.
 
 ##### MNIST
 

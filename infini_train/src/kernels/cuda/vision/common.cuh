@@ -137,11 +137,12 @@ __global__ void ReduceSplitsKernel(const float *__restrict__ partial,
 }
 
 template <int Columns, int Rows, int FilterChannels = 0, int Plane = 9>
-__global__ void ReduceGradGrid(const float *__restrict__ partial,
-                               float *__restrict__ out, int size, int splits) {
+__device__ __forceinline__ void ReduceGradBlock(
+    const float *__restrict__ partial, float *__restrict__ out, int size,
+    int splits, int block) {
   int tid = threadIdx.x;
   int c = tid % Columns, r = tid / Columns;
-  int i = blockIdx.x * Columns + c;
+  int i = block * Columns + c;
   float sum = 0.f;
   if (i < size) {
 #pragma unroll 4
@@ -168,14 +169,43 @@ __global__ void ReduceGradGrid(const float *__restrict__ partial,
   }
 }
 
+template <int Columns, int Rows, int FilterChannels = 0, int Plane = 9>
+__global__ void ReduceGradGrid(const float *__restrict__ partial,
+                               float *__restrict__ out, int size, int splits) {
+  ReduceGradBlock<Columns, Rows, FilterChannels, Plane>(partial, out, size,
+                                                        splits, blockIdx.x);
+}
+
+// On a joint depthwise backward the filter and input derivatives are
+// independent. Put small filter reductions in extra blocks of the BN
+// apply grid, using the same partitions as the standalone launch.
+struct FilterReduction {
+  const float *partial = nullptr;
+  float *result = nullptr;
+  int size = 0, count = 0, blocks = 0;
+
+  __host__ __device__ static int Columns(int size, int count) {
+    if (count >= 128 && size < 3072) return 8;
+    if (count >= 24 && size <= 32768) return 16;
+    return 0;
+  }
+  __device__ void Store(int block) const {
+    if (Columns(size, count) == 8)
+      ReduceGradBlock<8, 32>(partial, result, size, count, block);
+    else
+      ReduceGradBlock<16, 16>(partial, result, size, count, block);
+  }
+};
+
 // Small filters launch too few blocks if one thread walks all partials.
 // Use parallel rows to hide memory latency on long split reductions.
 void ReduceSplits(const float *values, float *result, int size, int count,
                   cudaStream_t stream) {
-  if (count >= 128 && size < 3072) {
+  const int columns = FilterReduction::Columns(size, count);
+  if (columns == 8) {
     ReduceGradGrid<8, 32>
         <<<DivUp(size, 8), 256, 0, stream>>>(values, result, size, count);
-  } else if (count >= 24 && size <= 32768) {
+  } else if (columns == 16) {
     ReduceGradGrid<16, 16>
         <<<DivUp(size, 16), 256, 0, stream>>>(values, result, size, count);
   } else {
