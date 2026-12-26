@@ -1,6 +1,7 @@
 #include "infini_train/include/dispatcher.h"
 
 #include <algorithm>
+#include <utility>
 
 #include "infini_train/include/tensor.h"
 #include "infini_train/include/tensor_layout.h"
@@ -71,20 +72,22 @@ bool Dispatcher::HasKernel(const KeyT &key) const {
 }
 
 const KernelFunction &Dispatcher::GetKernel(KeyT key) const {
-  const auto &provider = GetDefaultKernel(key);
-  if (layout_variants_.empty()) return provider;
-  auto variant = layout_variants_.find(key);
+  // Resolve the optional variant before moving the key to the provider.
+  // A variant still requires a registered default for fallback and profiling.
+  const auto variant = layout_variants_.find(key);
+  const auto &provider = GetDefaultKernel(std::move(key));
   return variant == layout_variants_.end() ? provider : variant->second;
 }
 
 const KernelFunction &Dispatcher::GetDefaultKernel(KeyT key) const {
-  CHECK(key_to_kernel_map_.contains(key))
+  const auto entry = key_to_kernel_map_.find(key);
+  CHECK(entry != key_to_kernel_map_.end())
       << "Kernel not found: " << key.second
       << " on device: " << static_cast<int>(key.first);
 #ifdef PROFILE_MODE
   SetProfileContext(key.second, key.first);
 #endif
-  return key_to_kernel_map_.at(key);
+  return entry->second;
 }
 
 }  // namespace infini_train

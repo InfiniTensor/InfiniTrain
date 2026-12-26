@@ -407,6 +407,35 @@ TEST_P(OrderedGradientTest, BiasRecoversTermsLostInAllFloatOrders) {
   }
 }
 
+TEST_P(OrderedGradientTest, BiasRoundsOnceAcrossMultipleScales) {
+  const auto device = GetDevice();
+  constexpr float large = 0x1p120f, middle = 0x1p60f;
+  constexpr float tiny = 0x1p-149f;
+  constexpr float next = 0x1.000002p0f;
+  constexpr int width = 7;
+  const float values[][width] = {
+      {large, -large, 1.f, 1.f, 1.f, large, large},
+      {middle, -middle, 0x1p-24f, 0x1p-24f, 0x1.8p-23f, tiny, middle},
+      {1.f, -1.f, 0.f, tiny, -tiny, -large, -middle},
+      {-large, large, 0.f, 0.f, 0.f, 0.f, -large},
+      {-middle, middle, 0.f, 0.f, 0.f, 0.f, 0.f},
+  };
+  const float expected[width] = {1.f, -1.f, 1.f, next, next, tiny, 0.f};
+  for (int rows : {5, 32, 257, 2049}) {
+    const Shape shape{1, rows, width}, bias{width};
+    std::vector<float> dy(rows * width);
+    std::memcpy(dy.data(), values, sizeof(values));
+    auto grad =
+        std::make_shared<Tensor>(dy.data(), shape, DataType::kFLOAT32, device);
+    auto [left, right] = Dispatcher::Instance().Call<std::pair<Ptr, Ptr>>(
+        {device.type(), "AddBiasBackwardWide"}, grad, shape, bias);
+    test::ExpectTensorFloatEqual(left, dy);
+    auto host = right->To(Device());
+    ASSERT_EQ(host.NumElements(), width);
+    EXPECT_EQ(std::memcmp(host.DataPtr(), expected, sizeof(expected)), 0);
+  }
+}
+
 TEST_P(OrderedGradientTest, BiasGradientPropagatesNonFiniteValues) {
   const auto device = GetDevice();
   const auto inf = std::numeric_limits<float>::infinity();

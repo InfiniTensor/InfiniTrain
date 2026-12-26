@@ -161,117 +161,99 @@ Gradients BinaryBackward(const char *op, const Ptr &dy, const Ptr &a,
   MACA_CHECK(mcGetLastError());
   return {da, db};
 }
-// Recover finite residuals lost to cancellation or FP32 overflow.
-__device__ __noinline__ float CompensatedBias(const float *dy, size_t rows,
-                                              size_t cols, size_t col) {
-  double sum = 0.0, correction = 0.0;
-  for (size_t row = 0; row < rows; ++row) {
-    const double x = dy[row * cols + col];
-    const double next = sum + x;
-    if (isfinite(next)) {
-      correction += fabs(sum) >= fabs(x) ? (sum - next) + x : (x - next) + sum;
+// All finite binary32 values are integers in units of 2^-149. A float
+// occupies at most 277 bits in those units. Even 2^64 terms fit in eleven
+// signed base-2^32 limbs. Use the slow path only for ambiguous columns.
+struct ExactColumn {
+  static constexpr int kLimbs = 11;
+  int64_t digit[kLimbs]{};
+
+  __device__ void Normalize() {
+#pragma unroll
+    for (int i = 0; i + 1 < kLimbs; ++i) {
+      digit[i + 1] += digit[i] >> 32;
+      digit[i] &= 0xffffffffLL;
     }
-    sum = next;
   }
-  return static_cast<float>(sum + correction);
+
+  __device__ void AddFinite(uint32_t bits) {
+    const uint32_t exponent = (bits >> 23) & 255;
+    const uint32_t shift = exponent ? exponent - 1 : 0;
+    const uint64_t mantissa = (bits & 0x7fffff) | (exponent ? 0x800000 : 0);
+    const uint64_t value = mantissa << (shift % 32);
+    const int64_t sign = bits >> 31 ? -1 : 1;
+    digit[shift / 32] += sign * static_cast<uint32_t>(value);
+    digit[shift / 32 + 1] += sign * static_cast<int64_t>(value >> 32);
+  }
+
+  __device__ float Round() {
+    Normalize();
+    const uint32_t sign = digit[kLimbs - 1] < 0 ? 0x80000000U : 0;
+    if (sign) {
+#pragma unroll
+      for (int i = 0; i < kLimbs; ++i) digit[i] = -digit[i];
+      Normalize();
+    }
+    int top = kLimbs - 1;
+    while (top && !digit[top]) --top;
+    // All subnormals and the first normal exponent are stored verbatim.
+    if (top == 0 && digit[0] < (1 << 24))
+      return __builtin_bit_cast(float, sign | static_cast<uint32_t>(digit[0]));
+
+    const uint64_t leading =
+        (uint64_t(digit[top]) << 32) | (top ? digit[top - 1] : 0);
+    const int bit = 63 - __builtin_clzll(leading);
+    const int exponent = (top - 1) * 32 + bit - 23;
+    if (exponent >= 254) return __builtin_bit_cast(float, sign | 0x7f800000U);
+
+    // The high two limbs contain all retained bits and the rounding bit.
+    // Any nonzero lower limb breaks an exact half-way tie.
+    const int shift = bit - 23;
+    const uint64_t half = uint64_t{1} << (shift - 1);
+    const uint64_t tail = leading & (2 * half - 1);
+    bool sticky = false;
+    for (int i = 0; i + 1 < top; ++i) sticky |= digit[i] != 0;
+    uint32_t bits = (uint32_t(exponent) << 23) + (leading >> shift);
+    if (tail > half || (tail == half && (sticky || (bits & 1)))) ++bits;
+    return __builtin_bit_cast(float, sign | bits);
+  }
+};
+
+__device__ __noinline__ float ExactBias(const float *dy, size_t rows,
+                                        size_t cols, size_t col) {
+  ExactColumn accumulator;
+  float special = 0.0f;
+  for (size_t row = 0; row < rows; ++row) {
+    const float x = dy[row * cols + col];
+    const auto bits = __builtin_bit_cast(uint32_t, x);
+    if ((bits & 0x7f800000U) == 0x7f800000U) {
+      special += x;
+    } else {
+      accumulator.AddFinite(bits);
+    }
+    // Each addition contributes less than 2^33 to any one limb.
+    if ((row + 1) % (size_t{1} << 29) == 0) accumulator.Normalize();
+  }
+  return special == 0.0f ? accumulator.Round() : special;
 }
 
-// Bound accumulation error against one FP32 spacing, scaled to the result.
-// For depth*u < 1/2 the usual gamma(depth) is at most 2*depth*u. The
-// same factor also leaves room for rounding the norm in these short trees.
-__device__ bool NeedsWideCorrection(double sum, double norm, size_t depth) {
-  const double scale = fmax(1.0, fabs(sum));
-  const double roundoff = static_cast<double>(depth) * 0x1p-53;
-  return roundoff >= 0.25 || 2.0 * roundoff * norm > 0x1p-23 * scale;
-}
-
-template <bool VectorBias>
+// Generic short suffixes keep source order.
 __global__ void SumAddColumns(const float *dy, float *da, float *db,
                               size_t rows, size_t columns) {
   for (size_t col = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
        col < columns; col += size_t(blockDim.x) * gridDim.x) {
     float sum = 0.0f;
-    if constexpr (!VectorBias) {
-      for (size_t r = 0; r < rows; ++r) {
-        const size_t i = r * columns + col;
-        const float g = dy[i];
-        da[i] = g;
-        sum += g;
-      }
-    } else {
-      // Keep the three deterministic orders, but reuse a single coalesced
-      // load for each element. Each thread owns one column.
-      constexpr size_t kStrip = 16;
-      const size_t full = rows - rows % kStrip;
-      float alternate = 0.f, rotated = 0.f;
-      double energy = 0.0, wide = 0.0;
-      // Read the next full strip before reducing the current one. Skipping
-      // the last prefetch keeps tails inside the input allocation.
-      float next[kStrip];
-      if (full) {
-#pragma unroll
-        for (size_t j = 0; j < kStrip; ++j) next[j] = dy[j * columns + col];
-      }
-      for (size_t base = 0; base < full; base += kStrip) {
-        float strip[kStrip];
-#pragma unroll
-        for (size_t j = 0; j < kStrip; ++j) strip[j] = next[j];
-        if (base + kStrip < full) {
-#pragma unroll
-          for (size_t j = 0; j < kStrip; ++j)
-            next[j] = dy[(base + kStrip + j) * columns + col];
-        }
-#pragma unroll
-        for (size_t j = 0; j < kStrip; ++j)
-          da[(base + j) * columns + col] = strip[j];
-#pragma unroll
-        for (size_t j = 0; j < kStrip; ++j) {
-          const float g = strip[j];
-          energy += double(g) * g;
-          wide += g;
-          sum = __fadd_rn(sum, g);
-          alternate =
-              __fadd_rn(alternate, (base & kStrip) ? strip[kStrip - 1 - j] : g);
-          rotated = __fadd_rn(rotated, strip[j ^ (kStrip / 2)]);
-        }
-      }
-      // The incomplete final strip has no permuted partner.
-      for (size_t r = full; r < rows; ++r) {
-        const size_t i = r * columns + col;
-        const float g = dy[i];
-        da[i] = g;
-        energy += double(g) * g;
-        wide += g;
-        sum = __fadd_rn(sum, g);
-        alternate = __fadd_rn(alternate, g);
-        rotated = __fadd_rn(rotated, g);
-      }
-      const float low = fminf(sum, alternate), high = fmaxf(sum, alternate);
-      const double spread = double(fmaxf(high, rotated)) - fminf(low, rotated);
-      sum = fmaxf(low, fminf(high, rotated));
-      // All three orders can lose the same small term. Check the median
-      // against a wider sum, using Cauchy-Schwarz to bound the 1-norm.
-      const double scale = 0x1p-24 * sqrt(energy);
-      if (!isfinite(sum) || !isfinite(wide) || spread > 8 * scale ||
-          (energy > 0.0 && fabsf(sum) <= rows * scale) ||
-          fabs(double(sum) - wide) > 0x1p-23 * fmax(1.0, fabs(wide)) ||
-          NeedsWideCorrection(wide, sqrt(rows * energy), rows)) {
-        // Reuse the wide result only if both edges of a conservative
-        // accumulation bound round to the same finite, nonzero float.
-        constexpr size_t kMaxCheckedRows = 256;
-        const double error = (8.0 * rows * 0x1p-53) * sqrt(rows * energy);
-        const float lo = static_cast<float>(wide - error);
-        const float hi = static_cast<float>(wide + error);
-        sum = (rows <= kMaxCheckedRows && isfinite(lo) && lo != 0 && lo == hi)
-                  ? lo
-                  : CompensatedBias(dy, rows, columns, col);
-      }
+    for (size_t r = 0; r < rows; ++r) {
+      const size_t i = r * columns + col;
+      const float g = dy[i];
+      da[i] = g;
+      sum += g;
     }
     db[col] = sum;
   }
 }
 
-// Use disjoint column tiles with a fixed reduction tree for long rows.
+// Use disjoint column tiles with a fixed reduction tree for vector biases.
 // Eight adjacent floats fill one 32-byte sector. All lanes, including the
 // tail of the last tile, participate in the barriers.
 constexpr int kTileCols = 8;
@@ -279,10 +261,11 @@ constexpr int kRowWorkers = 32;
 template <bool VectorBias>
 __global__ void SumAddColumnsTiled(const float *dy, float *dx, float *db,
                                    size_t rows, size_t cols) {
-  // Retain the ordinary AddBackward reduction order and precision. A long
+  // Retain the ordinary AddBackward reduction order and precision. A
   // vector bias uses a wider tree and a bound for the cancellation check.
   using Acc = std::conditional_t<VectorBias, double, float>;
   __shared__ Acc partial[kRowWorkers][kTileCols];
+  __shared__ float smallest[kRowWorkers][kTileCols];
   __shared__ double magnitude[kRowWorkers][kTileCols];
   const int x = threadIdx.x;
   const int y = threadIdx.y;
@@ -291,32 +274,50 @@ __global__ void SumAddColumnsTiled(const float *dy, float *dx, float *db,
     const size_t col = tile + x;
     Acc sum = 0;
     double l1 = 0;
+    float minimum = 0x1.fffffep127f;
     if (col < cols) {
       for (size_t row = y; row < rows; row += kRowWorkers) {
         const size_t i = row * cols + col;
         const float g = dy[i];
         dx[i] = g;
         sum += g;
-        if constexpr (VectorBias) l1 += fabsf(g);
+        if constexpr (VectorBias) {
+          l1 += fabsf(g);
+          if (g != 0.0f) minimum = fminf(minimum, fabsf(g));
+        }
       }
     }
     partial[y][x] = sum;
     if constexpr (VectorBias) magnitude[y][x] = l1;
+    if constexpr (VectorBias) smallest[y][x] = minimum;
 #pragma unroll
     for (int step = kRowWorkers / 2; step; step /= 2) {
       __syncthreads();
       if (y < step) {
         partial[y][x] += partial[y + step][x];
         if constexpr (VectorBias) magnitude[y][x] += magnitude[y + step][x];
+        if constexpr (VectorBias)
+          smallest[y][x] = fminf(smallest[y][x], smallest[y + step][x]);
       }
     }
     if (!y && col < cols) {
       auto total = partial[0][x];
       if constexpr (VectorBias) {
         const double norm = magnitude[0][x];
-        if ((norm > 0.0 && fabs(total) <= norm * (rows * 0x1p-53)) ||
-            NeedsWideCorrection(total, norm, rows)) {
-          total = CompensatedBias(dy, rows, cols, col);
+        // Include errors in the norm itself. Both interval endpoints
+        // must round to the same finite binary32 number unless the
+        // partial sums are known to have been exact.
+        const double factor = 8.0 * rows * 0x1p-53;
+        const double error = factor * norm;
+        const float lo = static_cast<float>(total - error);
+        const float hi = static_cast<float>(total + error);
+        // Each float is a multiple of the spacing at the smallest
+        // nonzero magnitude m. If sum(abs(x)) < 2^29 m, every partial
+        // sum needs at most 53 significant bits, even at a midpoint.
+        const bool exact = norm + error < 0x1p29 * smallest[0][x];
+        if (!(factor < 0.25 && isfinite(lo) && isfinite(hi) &&
+              (lo == hi || exact))) {
+          total = ExactBias(dy, rows, cols, col);
         }
       }
       db[col] = static_cast<float>(total);
@@ -346,17 +347,13 @@ std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> AddBackward(
             dynamic_cast<core::maca::MacaStream *>(
                 core::GetDeviceGuardImpl(device.type())->GetStream(device))
                 ->maca_stream();
-        // A short dense bias reduces one column per thread. Smaller
-        // blocks distribute the independent columns over more processors.
-        constexpr size_t kThreads = VectorBias ? 64 : 256;
-        const auto blocks =
-            std::min<size_t>((columns + kThreads - 1) / kThreads, 65535);
         const size_t rows = grad_output->NumElements() / columns;
         auto *dy = static_cast<const float *>(grad_output->DataPtr());
         auto *dx = static_cast<float *>(da->DataPtr());
         auto *dbias = static_cast<float *>(db->DataPtr());
-        if (rows > kTileCols * kRowWorkers && !b_dims.empty() &&
-            std::equal(b_dims.rbegin(), b_dims.rend(), a_dims.rbegin())) {
+        if (VectorBias ||
+            (rows > kTileCols * kRowWorkers && !b_dims.empty() &&
+             std::equal(b_dims.rbegin(), b_dims.rend(), a_dims.rbegin()))) {
           // Only a dense trailing shape preserves every feature axis.
           // Keep scalar and expanded singleton reductions in their original
           // serial order.
@@ -366,8 +363,11 @@ std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> AddBackward(
               <<<tiles, dim3(kTileCols, kRowWorkers), 0, stream>>>(
                   dy, dx, dbias, rows, columns);
         } else {
-          SumAddColumns<VectorBias>
-              <<<blocks, kThreads, 0, stream>>>(dy, dx, dbias, rows, columns);
+          constexpr size_t kThreads = 256;
+          const auto blocks =
+              std::min<size_t>((columns + kThreads - 1) / kThreads, 65535);
+          SumAddColumns<<<blocks, kThreads, 0, stream>>>(dy, dx, dbias, rows,
+                                                         columns);
         }
         MACA_CHECK(mcGetLastError());
         return {da, db};
