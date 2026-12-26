@@ -22,9 +22,17 @@ The first contribution to a leaf can alias the caller's backward input. [Gradien
 
 ## Preserving the order of gradient reductions
 
-For grouped attention, the query keeps distinct key/value group, head and time axes. Keys and values share storage along a zero-stride head axis. Backward forms each head's contribution before summing over shared heads. A dense FP32 gradient on CUDA with at most 32 entries on a broadcast axis can use the ordered repeat-interleave backward kernel. Other layouts use the ordinary sum path.
+For grouped attention, the query keeps distinct key/value group, head and time axes. Keys and values share storage along a zero-stride head axis. Backward forms each head's contribution before summing over shared heads. For a contiguous FP32 gradient with at most 32 entries on a broadcast axis, CUDA and MACA can use the ordered repeat-interleave backward kernel when it is registered. MACA additionally requires the element count to fit in a signed 32-bit index. Other layouts use the ordinary sum path.
 
 Dense row-broadcast gradients have a separate CUDA reduction. A non-finite partial sum or cancellation to zero can lose a finite contribution. The kernel revisits these columns with compensated double accumulation. This safeguard covers the tested cancellation and overflow cases. It does not guarantee correct rounding for every FP32 input.
+
+## Binary broadcasting and gradient shapes
+
+[BinaryForward](../../infini_train/src/autograd/elementwise.cc) validates both operands before dispatch. A provider receives the output shape on the left. Addition may swap the inputs and restore gradient order afterward. For noncommutative operations, the framework expands the left operand when necessary. When the output rank exceeds the provider metadata limit of eight axes, the adapter supplies equal shapes. An empty output contributes zeros in both original input shapes.
+
+[SumToShape](../../infini_train/src/autograd/transform.cc) reduces the axes introduced by the framework. The provider remains responsible for its own right-hand broadcast. For a dense suffix bias, a leading singleton or transposed upstream gradient should not silently change the precision of the reduction. The [MACA implementation](../../integrations/maca/broadcast.maca) uses an error bound for short FP32 bias sums. For ambiguous finite columns it accumulates integer units of the least binary32 subnormal before rounding.
+
+[Regression tests](../../tests/tensor/test_strided_ops.cc) cover reversed operands, two-sided broadcasting, empty axes and incompatible dimensions. [C550 results](experiments/metax-c550/README.md) separate device-level checks from each training snapshot.
 
 ## Dispatch and backend boundaries
 

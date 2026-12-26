@@ -4,15 +4,9 @@
 
 队名 hah　队员 冯柄志　·　[返回单卡实验总览](README.md)
 
-中期报告附录 D 共 11 张图。9 张取自归档训练日志，2 张取自重连 C500 后的 SSH 终端。当前 PR 的实现对应 **R79**。历史版本和后续 R87 补测分别列出，各版本独立统计。
+中期报告附录 D 共 11 张图。9 张取自归档训练日志，2 张取自重连 C500 后的 SSH 终端。图中版本为各次实测记录。R93 专项另见 [C550 验证数据](metax-c550/README.md)，旧截图不作为 R93 的训练结果。
 
 训练截图展示单个配置的末几步。除 RTX 5090 使用 GPT-2 外，均为 Llama-3.2-1B BF16 基础组（B80、T64）。图中耗时是单步值，报告中的平均步时取第 2 至 10 步。
-
-## RTX PRO 6000 Blackwell · R79
-
-本次提交在这张卡上通过 [29/32 项，492/520 步 Loss 达标](rtx-pro-6000-blackwell/README.md)。下图展示 Llama 的输出，3 项超差均发生在 GPT-2 BF16。
-
-![RTX PRO 6000 Blackwell，R79，Llama BF16 训练第 7 至 10 步](rtx-pro-6000-blackwell/screenshots/Blackwell-R79.png)
 
 ## 沐曦 C500 · R72-B 训练与 R87 专项
 
@@ -29,6 +23,12 @@
 与未修改上游相比，40 项中 36 项更快，4 项略慢。按每侧首调后的 6 批均值计算，无一项同时增加超过 10% 和 5 微秒。
 
 ![沐曦 C500，R87，SSH 复核 40 项独立计时及 4 项变慢的明细](metax-c500/screenshots/C500-SSH-Timing.png)
+
+## RTX PRO 6000 Blackwell · R79
+
+R79 对修复版上游通过 32/32 项。对未修改上游通过 [29/32 项，492/520 步 Loss 达标](rtx-pro-6000-blackwell/README.md)。下图展示 Llama 的输出，3 项超差均发生在 GPT-2 BF16。
+
+![RTX PRO 6000 Blackwell，R79，Llama BF16 训练第 7 至 10 步](rtx-pro-6000-blackwell/screenshots/Blackwell-R79.png)
 
 ## 沐曦 C550 · R72-B 与 R87
 

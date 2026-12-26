@@ -1,14 +1,31 @@
-# 沐曦 C500 · MACA
+# 沐曦 C500 · 原始上游对照
 
-**R72-B 通过 32/32 项，520/520 步 Loss 达标。** GPT-2、Llama、Mixtral 分别完成 14、14、4 项。候选从第 30 步恢复，对应的 80 个 Loss 打印值均与连续训练相同。所有配置的平均步时、已用及预留显存峰值均下降。
+**R72-B 对未修改的 bf8d208 通过 32/32 项，520/520 步 Loss 达标。** GPT-2、Llama、Mixtral 分别通过 14、14、4 项。候选从第 30 步恢复，80 个对应的 Loss 打印值全部与自身连续训练相同。32 项平均步时、已用及预留显存峰值均下降。
 
-单卡 64 GiB，MACA 3.9.0.31，KMD 3.9.35，mxcc 568b911cc9，OMP 4。两侧使用 [InfiniTrain-Backends 4ef053d](https://github.com/InfiniTensor/InfiniTrain-Backends/commit/4ef053dcca757df2d114081357a6b3a839032aa4)，只切换主仓。实验保留同卡首次原版日志。
+[还原 R72-B 源码](../../reproduce/README.md) · [逐项指标](r72b-cases.csv) · [逐步 Loss](r72b-steps.csv) · [运行日志索引](r72b-logs.csv) · [mcTracer](r72b-mctracer.csv) · [截图](../SCREENSHOTS.md)
 
-| B80 BF16 | 平均步时 | 显式搬运内核 / 步 | 调用降幅 |
-| --- | ---: | ---: | ---: |
-| Llama | 888.11 → 677.71 ms | 417 → 32 | 92.33% |
-| GPT-2 | 259.98 → 242.30 ms | 204 → 14 | 93.14% |
+## 同卡训练
 
-mcTracer 单独统计第 2、3 步的切片前后向、转置、布局复制和索引行展开。Llama 的 32 次为布局复制，GPT-2 的 14 次包括 2 次索引行展开。以上结论只适用于 R72-B。早期使用配套后端改动的实验保留在[历史提交](https://github.com/bzf0654-coder/InfiniTrain/tree/69e78b720da8422582ed5264c535814b0bba223a/docs/tensor_views)。
+单卡 64 GiB，MACA 3.9.0.31，KMD 3.9.35，mxcc 568b911cc9，OMP 4。两侧使用 [InfiniTrain-Backends 4ef053d](https://github.com/InfiniTensor/InfiniTrain-Backends/commit/4ef053dcca757df2d114081357a6b3a839032aa4)，仅切换主仓。每项保留首次原版日志。
 
-[逐项表](r72b-cases.csv) · [日志索引](r72b-logs.csv) · [mcTracer](r72b-mctracer.csv) · [设备总览](../README.md)
+| B80、T64、BF16 | 平均步时 | 步时降幅 | 已用峰值 | 搬运内核 / 步 | 调用降幅 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Llama-3.2-1B | 888.11 → 677.71 ms | **23.69%** | 35,793 → 31,250 MB | 417 → 32 | **92.33%** |
+| GPT-2 | 259.98 → 242.30 ms | 6.80% | 7,523 → 6,523 MB | 204 → 14 | 93.14% |
+
+mcTracer 独立统计第 2、3 步切片前后向、转置、布局复制和索引行展开。Llama 剩余的 32 次为布局复制，GPT-2 的 14 次中含 2 次索引行展开。
+
+## 核心算子独立补测
+
+| 项目 | [R87](r87-core.csv) | [R72-B](r72b-core.csv) |
+| --- | ---: | ---: |
+| 与 PyTorch CPU 自动微分对照 | [109/109](r87-pytorch.csv) | Cast 异常中止 |
+| 与同卡未改上游输出相同 | 40/40 | 40/40 |
+| 符合同卡 PyTorch 容差 | 40/40 | 40/40 |
+| 后续 6 批平均耗时下降 | 36/40 | 22/40 |
+| 同时慢于 10% 和 5 μs 的项目 | 0 | 5 |
+| 额外 CPU 高精度参考 | 37/40 | 37/40 |
+
+两轮均保留首调和后续批次。3 项 CPU 差异均发生在 BF16 Linear 的两个前向和一个权重梯度，同卡原版也存在。R72-B 的按值返回对象在 Cast 链上触发 `std::bad_weak_ptr`，R87 用 `ValueHandle` 处理其所有权。R87 只做专项，未在 C500 上重跑整套训练。不能将这一列与 R72-B 的 32/32 合并为同版结果。
+
+[返回实验总览](../README.md)

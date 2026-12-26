@@ -1,5 +1,7 @@
 # InfiniTrain
 
+> **2026 秋季启元人工智能大赛 · 训练系统赛道 T2-2-1**　[原中期 PR #282](https://github.com/InfiniTensor/InfiniTrain/pull/282) 是唯一评审入口。[规范分支](https://github.com/bzf0654-coder/InfiniTrain/tree/2026-fall-bzf0654-coder-T2-2-1) 与原分支 `tensor-views-maca` 指向同一提交，保留原 PR 和评审记录。参见 [hah 队技术报告与实验结果](docs/tensor_views/README.md)。
+
 [![CI](https://github.com/InfiniTensor/InfiniTrain/actions/workflows/format-check.yaml/badge.svg)](
 https://github.com/InfiniTensor/InfiniTrain/actions
 )
