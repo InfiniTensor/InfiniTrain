@@ -1,6 +1,7 @@
 cmake_minimum_required(VERSION 3.28)
 
 option(USE_CUDA "Support NVIDIA CUDA" OFF)
+option(USE_CUDNN "Use cuDNN for CUDA vision kernels when available" ON)
 option(PROFILE_MODE "ENABLE PROFILE MODE" OFF)
 option(USE_OMP "Use OpenMP as backend for Eigen" ON)
 option(USE_NCCL "Build project for distributed running on CUDA using NCCL" ON)
@@ -115,7 +116,16 @@ if(USE_CUDA)
   file(GLOB_RECURSE CUDA_KERNELS ${PROJECT_SOURCE_DIR}/infini_train/src/*.cu)
 
   add_library(infini_train_cuda_kernels STATIC ${CUDA_KERNELS})
-  set_target_properties(infini_train_cuda_kernels PROPERTIES CUDA_ARCHITECTURES "75;80;90")
+  if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES OR CMAKE_CUDA_ARCHITECTURES STREQUAL "")
+    if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL "12.8")
+      set(_infini_cuda_archs "75;80;90;120")
+    else()
+      set(_infini_cuda_archs "75;80;90")
+    endif()
+    set_target_properties(infini_train_cuda_kernels PROPERTIES CUDA_ARCHITECTURES "${_infini_cuda_archs}")
+  else()
+    set_target_properties(infini_train_cuda_kernels PROPERTIES CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}")
+  endif()
 
   target_link_libraries(infini_train_cuda_kernels
     PUBLIC
@@ -124,6 +134,23 @@ if(USE_CUDA)
       CUDA::cublas
       CUDA::cuda_driver
   )
+
+  if(USE_CUDNN)
+    find_path(CUDNN_INCLUDE_DIR cudnn.h
+      HINTS ${CUDAToolkit_INCLUDE_DIRS} /usr/include /usr/local/cuda/include
+    )
+    find_library(CUDNN_LIBRARY cudnn
+      HINTS ${CUDAToolkit_LIBRARY_DIR} /usr/lib/x86_64-linux-gnu /usr/local/cuda/lib64
+    )
+    if(CUDNN_INCLUDE_DIR AND CUDNN_LIBRARY)
+      message(STATUS "Found cuDNN: ${CUDNN_LIBRARY} (include: ${CUDNN_INCLUDE_DIR})")
+      add_compile_definitions(USE_CUDNN=1)
+      target_include_directories(infini_train_cuda_kernels PUBLIC ${CUDNN_INCLUDE_DIR})
+      target_link_libraries(infini_train_cuda_kernels PUBLIC ${CUDNN_LIBRARY})
+    else()
+      message(STATUS "cuDNN not found; CUDA Conv2d will use custom im2col/GEMM + depthwise kernels")
+    endif()
+  endif()
 
   if(USE_NCCL)
     message(STATUS "Add USE_NCCL, use NCCL with CUDA")
@@ -239,6 +266,13 @@ add_executable(mnist
   example/mnist/net.cc
 )
 link_infini_train_exe(mnist)
+
+add_executable(cifar10
+  example/cifar10/main.cc
+  example/cifar10/dataset.cc
+  example/cifar10/net.cc
+)
+link_infini_train_exe(cifar10)
 
 add_executable(gpt2
   example/gpt2/main.cc
