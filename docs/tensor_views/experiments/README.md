@@ -4,6 +4,8 @@
 
 **队名** hah　**队员** 冯柄志
 
+[查看分设备实验截图（11 张）](SCREENSHOTS.md) · 含训练日志、C500 正确性与计时复核，以及单独标注的 R87 补测。
+
 当前提交对应 [R79 的 Blackwell 实验](rtx-pro-6000-blackwell/README.md)。以下各行分别在同一台设备上与未改动的 [InfiniTrain bf8d208](https://github.com/InfiniTensor/InfiniTrain/commit/bf8d20836ba800084e78caface3022bcb282f964) 配对。历史行用于说明迁移过程，不能跨卡相加或拼成一次验收。
 
 | 单卡与报告 | 版本 | 配置通过 / 尝试 | Loss 合格 / 可配对步数 | Llama B80 BF16 步时降幅 |
