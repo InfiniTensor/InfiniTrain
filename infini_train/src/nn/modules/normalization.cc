@@ -96,10 +96,16 @@ BatchNorm2d::BatchNorm2d(int64_t num_features, float eps, float momentum,
 
 std::vector<std::shared_ptr<Tensor>> BatchNorm2d::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
+  return ForwardWithAct(input_tensors, autograd::BatchNormAct::kNone);
+}
+
+std::vector<std::shared_ptr<Tensor>> BatchNorm2d::ForwardWithAct(
+    const std::vector<std::shared_ptr<Tensor>> &input_tensors,
+    autograd::BatchNormAct act) {
   CHECK_EQ(input_tensors.size(), 1U);
   auto fn = std::make_shared<autograd::BatchNorm2d>(
       buffers_[kBufferRunningMeanName], buffers_[kBufferRunningVarName],
-      is_training(), momentum_, eps_);
+      is_training(), momentum_, eps_, act);
   auto outputs =
       affine_ ? fn->Apply({input_tensors[0], parameters_[kParamWeightName],
                            parameters_[kParamBiasName]})

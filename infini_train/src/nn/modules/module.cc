@@ -470,6 +470,11 @@ std::vector<std::shared_ptr<Tensor>> Module::operator()(
   return output_tensors;
 }
 
+bool Module::HasLocalHooks() const {
+  return !forward_pre_hooks_.empty() || !forward_post_hooks_.empty() ||
+         !backward_pre_hooks_.empty() || !backward_post_hooks_.empty();
+}
+
 void Module::To(Device device) {
   if (device == device_) {
     return;
