@@ -3,6 +3,8 @@
 #include <cmath>
 #include <memory>
 #include <ostream>
+#include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "glog/logging.h"
@@ -67,10 +69,9 @@ std::vector<std::shared_ptr<Tensor>> Conv2d::Forward(
   CHECK_EQ(input_tensors.size(), 1U);
   auto fn =
       std::make_shared<autograd::Conv2d>(stride_, padding_, dilation_, groups_);
-  return bias_
-             ? fn->Apply({input_tensors[0], parameters_[kParamWeightName],
-                          parameters_[kParamBiasName]})
-             : fn->Apply({input_tensors[0], parameters_[kParamWeightName]});
+  return bias_ ? fn->Apply({input_tensors[0], parameters_[kParamWeightName],
+                            parameters_[kParamBiasName]})
+               : fn->Apply({input_tensors[0], parameters_[kParamWeightName]});
 }
 
 int64_t Conv2d::in_channels() const { return in_channels_; }
@@ -92,8 +93,8 @@ void Conv2d::ResetParameters() {
   if (bias_) {
     const auto [fan_in, _] =
         init::CalculateFanInAndFanOut(parameters_[kParamWeightName]);
-    const float bound = fan_in > 0 ? 1.0f / std::sqrt(static_cast<float>(fan_in))
-                                   : 0.0f;
+    const float bound =
+        fan_in > 0 ? 1.0f / std::sqrt(static_cast<float>(fan_in)) : 0.0f;
     init::Uniform(parameters_[kParamBiasName], -bound, bound);
   }
 }

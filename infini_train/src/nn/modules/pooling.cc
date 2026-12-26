@@ -11,11 +11,10 @@
 namespace infini_train::nn {
 
 MaxPool2d::MaxPool2d(int64_t kernel_size, int64_t stride, int64_t padding)
-    : MaxPool2d(
-          {kernel_size, kernel_size},
-          {stride > 0 ? stride : kernel_size,
-           stride > 0 ? stride : kernel_size},
-          {padding, padding}) {}
+    : MaxPool2d({kernel_size, kernel_size},
+                {stride > 0 ? stride : kernel_size,
+                 stride > 0 ? stride : kernel_size},
+                {padding, padding}) {}
 
 MaxPool2d::MaxPool2d(std::pair<int64_t, int64_t> kernel_size,
                      std::pair<int64_t, int64_t> stride,
