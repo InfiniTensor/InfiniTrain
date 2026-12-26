@@ -21,11 +21,21 @@ std::shared_ptr<Tensor> Forward(const std::shared_ptr<Tensor> &input,
                                 const std::shared_ptr<Tensor> &weight,
                                 bool transpose,
                                 const std::shared_ptr<Tensor> &bias = nullptr);
+void ForwardInto(const std::shared_ptr<Tensor> &output,
+                 const std::shared_ptr<Tensor> &input,
+                 const std::shared_ptr<Tensor> &weight, bool transpose,
+                 const std::shared_ptr<Tensor> &bias = nullptr);
 std::shared_ptr<Tensor> BackwardInput(
     const std::shared_ptr<Tensor> &weight,
     const std::shared_ptr<Tensor> &grad_output, bool transpose,
     int64_t in_features, int64_t out_features,
     const std::vector<int64_t> &input_dims);
+void BackwardInputInto(const std::shared_ptr<Tensor> &grad_input,
+                       const std::shared_ptr<Tensor> &weight,
+                       const std::shared_ptr<Tensor> &grad_output,
+                       bool transpose, int64_t in_features,
+                       int64_t out_features,
+                       const std::vector<int64_t> &input_dims);
 std::shared_ptr<Tensor> BackwardWeight(
     const std::shared_ptr<Tensor> &input,
     const std::shared_ptr<Tensor> &grad_output, bool transpose,

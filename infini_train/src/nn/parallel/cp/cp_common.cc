@@ -1,12 +1,15 @@
 #include "infini_train/src/nn/parallel/cp/cp_common.h"
 
-#include <stddef.h>
-
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <memory>
 #include <ostream>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -31,6 +34,11 @@
 #include "infini_train/include/nn/parallel/utils.h"
 #include "infini_train/include/nn/parallel/work.h"
 #include "infini_train/include/tensor.h"
+
+#include "infini_train/src/autograd/gradient_accumulation.h"
+#include "infini_train/src/kernels/common/strided_blas.h"
+#include "infini_train/src/tensor_access.h"
+#include "infini_train/src/view_geometry.h"
 
 namespace infini_train::nn::parallel::detail {
 
@@ -221,12 +229,17 @@ std::shared_ptr<Tensor> AllToAllHeadToSeq(const std::shared_ptr<Tensor> &input,
 }
 
 // Attention Helper Functions
-std::shared_ptr<Tensor> NewZeroTensorLike(
-    const std::shared_ptr<Tensor> &tensor) {
-  auto output = std::make_shared<Tensor>(tensor->Dims(), tensor->Dtype(),
-                                         tensor->GetDevice());
+std::shared_ptr<Tensor> NewZeroTensorLike(const std::shared_ptr<Tensor> &tensor,
+                                          DataType dtype) {
+  auto output =
+      std::make_shared<Tensor>(tensor->Dims(), dtype, tensor->GetDevice());
   output->Fill(0.0f);
   return output;
+}
+
+std::shared_ptr<Tensor> NewZeroTensorLike(
+    const std::shared_ptr<Tensor> &tensor) {
+  return NewZeroTensorLike(tensor, tensor->Dtype());
 }
 
 core::Stream *GetCPComputeStream(Device device) {
@@ -301,17 +314,103 @@ std::vector<std::shared_ptr<Work>> P2PCommunicate(
   return works;
 }
 
-std::shared_ptr<Tensor> SumRepeatedKVHeads(const std::shared_ptr<Tensor> &x,
-                                           int64_t n_rep) {
-  if (n_rep == 1) {
-    return x;
+namespace {
+
+// Keep the same GEMM operands for forward and backward recomputation. The
+// softmax still sees one 4D row per query head in either layout.
+struct RingAttentionBlock {
+  RingAttentionBlock(const std::shared_ptr<Tensor> &query,
+                     const std::shared_ptr<Tensor> &k_chunk,
+                     const std::shared_ptr<Tensor> &v_chunk, int64_t n_rep,
+                     bool use_five_dims)
+      : repeats(n_rep), five(use_five_dims) {
+    q = GroupHeads(query);
+    if (five) {
+      auto expand = [n_rep](const std::shared_ptr<Tensor> &x) {
+        const auto &d = x->Dims();
+        return x->Unsqueeze(2)->Expand({d[0], d[1], n_rep, d[2], d[3]});
+      };
+      k_t = expand(nn::AutocastGQAOperand(k_chunk)->Transpose(-2, -1));
+      v = expand(nn::AutocastGQAOperand(v_chunk));
+    } else {
+      k_t = RepeatKVHeads(k_chunk, n_rep)->Transpose(-2, -1);
+      v = RepeatKVHeads(v_chunk, n_rep);
+    }
   }
 
-  const auto &shape = x->Dims();
-  const int64_t B = shape[0], H = shape[1], T = shape[2], D = shape[3];
-  CHECK_EQ(H % n_rep, 0);
-  return x->View({B, H / n_rep, n_rep, T, D})->Sum(2);
+  std::shared_ptr<Tensor> GroupHeads(const std::shared_ptr<Tensor> &x) const {
+    if (!five) return x;
+    const auto &d = x->Dims();
+    return x->View({d[0], d[1] / repeats, repeats, d[2], d[3]});
+  }
+
+  std::shared_ptr<Tensor> MergeHeads(const std::shared_ptr<Tensor> &x) const {
+    if (!five) return x;
+    const auto &d = x->Dims();
+    return x->View({d[0], d[1] * repeats, d[3], d[4]});
+  }
+
+  std::shared_ptr<Tensor> ReduceKVGrad(
+      const std::shared_ptr<Tensor> &gradient) const {
+    if (repeats == 1) return gradient;
+    const auto &d = gradient->Dims();
+    if (!five) {
+      return gradient->View({d[0], d[1] / repeats, repeats, d[2], d[3]})
+          ->Sum(2);
+    }
+    const std::vector<int64_t> target{d[0], d[1], 1, d[3], d[4]};
+#ifndef USE_CUDA
+    if (gradient->GetDevice().IsPrivateUse1()) {
+      return kernels::common::ReduceExpandedGradient(gradient, target)
+          ->View({d[0], d[1], d[3], d[4]});
+    }
+#endif
+    return Dispatcher::Instance()
+        .Call<std::shared_ptr<Tensor>>(
+            {gradient->GetDevice().type(), "ExpandBackward"}, gradient, target)
+        ->View({d[0], d[1], d[3], d[4]});
+  }
+
+  const int64_t repeats;
+  const bool five;
+  std::shared_ptr<Tensor> q, k_t, v;
+};
+
+void AccumulateSequenceGrad(const std::shared_ptr<Tensor> &grad, int64_t start,
+                            std::shared_ptr<Tensor> &target) {
+  auto &dispatcher = Dispatcher::Instance();
+  const Dispatcher::LookupKey key{target->GetDevice().type(), "AccumulateGrad"};
+  const bool partial = grad->Dims()[2] != target->Dims()[2];
+  if (dispatcher.HasKernel(key)) {
+    const auto &kernel = dispatcher.GetKernel(key);
+    if (!partial) {
+      autograd::AccumulateInto(kernel, grad, 1.0f, target);
+      return;
+    }
+    if (kernel.Capabilities().SupportsStridedArgument(2) &&
+        kernel.Capabilities().MutatesArgument(2) &&
+        dispatcher.SupportsLayoutViews(key.first, target->Dtype())) {
+      // Legacy Slice materializes. Keep the write on the original storage
+      // even when running the 4D reference path.
+      const RelativeElementOffset offset{static_cast<size_t>(start) *
+                                         target->Strides()[2]};
+      auto destination =
+          TensorAccess::Alias(*target, grad->Dims(), target->Strides(), offset);
+      autograd::AccumulateInto(kernel, grad, 1.0f, destination);
+      return;
+    }
+  }
+  // Backends without strided gradient writes keep the dense zigzag update.
+  auto contribution = grad;
+  if (partial) {
+    auto zeros = NewZeroTensorLike(grad);
+    contribution = start ? nn::function::Concat({zeros, grad}, 2)
+                         : nn::function::Concat({grad, zeros}, 2);
+  }
+  target = target + contribution;
 }
+
+}  // namespace
 
 // Autograd Function Definitions
 class GatherFromCPRegion : public autograd::Function {
@@ -440,6 +539,7 @@ class AttnWithCPAndKVP2P : public autograd::Function {
     CHECK_EQ(k_local->Dims()[1], v_local->Dims()[1]);
     CHECK_EQ(q->Dims()[1] % k_local->Dims()[1], 0);
     const int64_t n_rep = q->Dims()[1] / k_local->Dims()[1];
+    const bool five = n_rep > 1 && nn::UseFiveDimensionalGQA(*q);
     const float scale = static_cast<float>(
         1.0 / std::sqrt(static_cast<double>(q->Dims().back())));
 
@@ -450,6 +550,11 @@ class AttnWithCPAndKVP2P : public autograd::Function {
     // are contiguous for P2P.
     auto current_k = k_local->Contiguous();
     auto current_v = v_local->Contiguous();
+    const auto &needs_grad = ctx_.needs_input_grad();
+    if (std::find(needs_grad.begin(), needs_grad.end(), true) !=
+        needs_grad.end()) {
+      saved_kv_ = {current_k, current_v};
+    }
     auto *runtime_impl = core::GetDeviceGuardImpl(q->GetDevice().type());
     auto *main_compute_stream = runtime_impl->GetStream(q->GetDevice());
     auto *cp_compute_stream = GetCPComputeStream(q->GetDevice());
@@ -540,16 +645,12 @@ class AttnWithCPAndKVP2P : public autograd::Function {
       } else {
         // Active T_q/T_k can be local_t/2 for a zigzag block.
         auto query = query_start == 0 ? q : q->Slice(2, query_start, local_t);
-        auto k_for_attn = RepeatKVHeads(kv_length == local_t
-                                            ? current_k
-                                            : current_k->Slice(2, 0, kv_length),
-                                        n_rep);
-        auto v_for_attn = RepeatKVHeads(kv_length == local_t
-                                            ? current_v
-                                            : current_v->Slice(2, 0, kv_length),
-                                        n_rep);
-        // scores: (B, H_q, T_q, T_k)
-        auto scores = query->Matmul(k_for_attn->Transpose(-2, -1)) * scale;
+        auto k_chunk = kv_length == local_t ? current_k
+                                            : current_k->Slice(2, 0, kv_length);
+        auto v_chunk = kv_length == local_t ? current_v
+                                            : current_v->Slice(2, 0, kv_length);
+        const RingAttentionBlock block(query, k_chunk, v_chunk, n_rep, five);
+        auto scores = block.MergeHeads(block.q->Matmul(block.k_t)) * scale;
         // invalid_mask: (1, 1, T_q, T_k), assume true values are invalid
         // attention locations
         auto invalid_mask = SliceCPRank(mask, -1, owner, cp_size);
@@ -582,7 +683,7 @@ class AttnWithCPAndKVP2P : public autograd::Function {
           probs = std::make_shared<Tensor>(probs->To(compute_dtype));
         }
         // chunk_out: (B, H_q, T_q, D)
-        chunk_out = probs->Matmul(v_for_attn);
+        chunk_out = block.MergeHeads(block.GroupHeads(probs)->Matmul(block.v));
       }
 
       if (query_start > 0) {
@@ -649,8 +750,20 @@ class AttnWithCPAndKVP2P : public autograd::Function {
     const auto &softmax_max = output_tensors[1];
     const auto &softmax_sum = output_tensors[2];
     ctx_.MarkNonDifferentiable({softmax_max, softmax_sum});
-    ctx_.SaveForBackward({input_tensors[0], input_tensors[1], input_tensors[2],
+    if (!saved_kv_[0]) return;
+
+    // A compact P2P copy has its own version counter. Watch the source's
+    // version domain without retaining the packed QKV.
+    for (size_t i = 0; i < saved_kv_.size(); ++i) {
+      const auto &source = input_tensors[i + 1];
+      if (source.get() != saved_kv_[i].get()) {
+        source_versions_[i] = {TensorAccess::VersionCounter(*source),
+                               source->Version()};
+      }
+    }
+    ctx_.SaveForBackward({input_tensors[0], saved_kv_[0], saved_kv_[1],
                           input_tensors[3], output, softmax_max, softmax_sum});
+    saved_kv_ = {};
   }
 
   std::vector<std::shared_ptr<Tensor>> Backward(
@@ -664,6 +777,13 @@ class AttnWithCPAndKVP2P : public autograd::Function {
     // - D: head dimension.
 
     CHECK_GE(grad_outputs.size(), 1);
+    for (const auto &source : source_versions_) {
+      if (source.counter && source.counter->load() != source.version) {
+        throw std::runtime_error(
+            "Tensor saved for backward was modified in-place");
+      }
+    }
+    source_versions_ = {};
     auto saved_tensors = ctx_.GetSavedTensors();
     CHECK_EQ(saved_tensors.size(), 7);
 
@@ -726,21 +846,19 @@ class AttnWithCPAndKVP2P : public autograd::Function {
     CHECK_EQ(k_local->Dims()[1], v_local->Dims()[1]);
     CHECK_EQ(q->Dims()[1] % k_local->Dims()[1], 0);
     const int64_t n_rep = q->Dims()[1] / k_local->Dims()[1];
+    const bool five = n_rep > 1 && nn::UseFiveDimensionalGQA(*q);
     const float scale = static_cast<float>(
         1.0 / std::sqrt(static_cast<double>(q->Dims().back())));
 
-    // Keep the same contiguous P2P contract as forward; saved K/V may be
-    // transposed views. current_k: (B, H_kv, T_l, D) current_v: (B, H_kv, T_l,
-    // D)
+    // Saved K/V are already compact. Hooks can supply a different layout.
     auto current_k = k_local->Contiguous();
     auto current_v = v_local->Contiguous();
     // current_grad_k: (B, H_kv, T_l, D)
     // current_grad_v: (B, H_kv, T_l, D)
-    auto current_grad_k = NewZeroTensorLike(k_local);
-    auto current_grad_v = NewZeroTensorLike(v_local);
-
-    // grad_q: (B, H_q, T_l, D)
-    auto grad_q = NewZeroTensorLike(q);
+    const auto grad_acc_dtype =
+        q->Dtype() == DataType::kBFLOAT16 ? DataType::kFLOAT32 : q->Dtype();
+    auto current_grad_k = NewZeroTensorLike(k_local, grad_acc_dtype);
+    auto current_grad_v = NewZeroTensorLike(v_local, grad_acc_dtype);
     // softmax_delta: (B, H_q, T_l, 1)
     // MatmulBackward rounds dO to the PV compute dtype. Use that same dO for
     // delta, but accumulate in FP32; otherwise even a single visible key can
@@ -768,8 +886,8 @@ class AttnWithCPAndKVP2P : public autograd::Function {
     std::vector<std::shared_ptr<Work>> kv_p2p_works;
     std::shared_ptr<Tensor> next_k;
     std::shared_ptr<Tensor> next_v;
-    std::vector<std::shared_ptr<Tensor>> grad_q_chunks;
-    grad_q_chunks.reserve(cp_size);
+    // Alternating streams can compute dQ concurrently until the final join.
+    std::array<std::shared_ptr<Tensor>, 2> stream_grad_q;
     std::array<std::shared_ptr<Tensor>, 4> kv_compute_inputs;
 
     for (int step = 0; step < cp_size; ++step) {
@@ -808,8 +926,7 @@ class AttnWithCPAndKVP2P : public autograd::Function {
                                       batch_p2p_comm);
       }
 
-      // local_grad_k: (B, H_kv, T_l, D)
-      // local_grad_v: (B, H_kv, T_l, D)
+      // Owner-local gradients cover only the active KV tokens in this block.
       std::shared_ptr<Tensor> local_grad_k;
       std::shared_ptr<Tensor> local_grad_v;
 
@@ -818,16 +935,12 @@ class AttnWithCPAndKVP2P : public autograd::Function {
         // Recompute attention scores
         // Active T_q/T_k can be local_t/2 for a zigzag block.
         auto query = query_start == 0 ? q : q->Slice(2, query_start, local_t);
-        auto k_for_attn = RepeatKVHeads(kv_length == local_t
-                                            ? current_k
-                                            : current_k->Slice(2, 0, kv_length),
-                                        n_rep);
-        auto v_for_attn = RepeatKVHeads(kv_length == local_t
-                                            ? current_v
-                                            : current_v->Slice(2, 0, kv_length),
-                                        n_rep);
-        // scores: (B, H_q, T_q, T_k)
-        auto scores = query->Matmul(k_for_attn->Transpose(-2, -1)) * scale;
+        auto k_chunk = kv_length == local_t ? current_k
+                                            : current_k->Slice(2, 0, kv_length);
+        auto v_chunk = kv_length == local_t ? current_v
+                                            : current_v->Slice(2, 0, kv_length);
+        const RingAttentionBlock block(query, k_chunk, v_chunk, n_rep, five);
+        auto scores = block.MergeHeads(block.q->Matmul(block.k_t)) * scale;
         // invalid_mask: (1, 1, T_q, T_k), assume true values are invalid
         // attention locations
         auto invalid_mask = SliceCPRank(mask, -1, owner, cp_size);
@@ -861,51 +974,65 @@ class AttnWithCPAndKVP2P : public autograd::Function {
           //            backward kernels.
           probs = std::make_shared<Tensor>(probs->To(scores->Dtype()));
         }
-        // NOTE(zbl): MatmulBackwardXXX will perform a upcast to FP32. So use
-        //            the same MatmulBackward kernels as the standard autograd
-        //            path instead of calling Tensor::Matmul() to ensure this
-        //            custom backward follows same dtype and accumulation policy
-        //            as default MHA method.
-        // grad_v_repeated: (B, H_q, T_k, D)
-        auto grad_v_repeated =
-            Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-                {device, "MatmulBackwardOther"}, probs, grad_output_chunk,
-                v_for_attn->Dims());
-        // grad_probs: (B, H_q, T_q, T_k)
-        auto grad_probs = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-            {device, "MatmulBackwardInput"}, v_for_attn, grad_output_chunk,
-            probs->Dims());
-        // grad_scores: (B, H_q, T_q, T_k)
-        auto grad_scores = probs * (grad_probs - row_delta);
-        // grad_scores_scaled: (B, H_q, T_q, T_k)
-        auto grad_scores_scaled = grad_scores * scale;
-        // grad_q_chunk: (B, H_q, T_q, D), then pad to the local Q layout.
-        auto grad_q_chunk =
-            Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-                {device, "MatmulBackwardInput"}, k_for_attn->Transpose(-2, -1),
-                grad_scores_scaled, query->Dims());
-        if (query_start > 0) {
-          grad_q_chunk = nn::function::Concat(
-              {NewZeroTensorLike(grad_q_chunk), grad_q_chunk}, 2);
+        auto &dispatcher = Dispatcher::Instance();
+        const auto call_matmul_bw_input =
+            [&](const std::shared_ptr<Tensor> &rhs,
+                const std::shared_ptr<Tensor> &grad,
+                const std::vector<int64_t> &target_dims) {
+#ifndef USE_CUDA
+              if (rhs && grad &&
+                  kernels::common::ShouldUsePrivateUse1MatmulGemm(
+                      grad->GetDevice(), rhs->Dtype(), "MatmulBackwardInput")) {
+                return kernels::common::MatmulBackwardInput(rhs, grad,
+                                                            target_dims);
+              }
+#endif
+              return dispatcher.Call<std::shared_ptr<Tensor>>(
+                  {device, "MatmulBackwardInput"}, rhs, grad, target_dims);
+            };
+        const auto call_matmul_bw_other =
+            [&](const std::shared_ptr<Tensor> &lhs,
+                const std::shared_ptr<Tensor> &grad,
+                const std::vector<int64_t> &target_dims) {
+#ifndef USE_CUDA
+              if (lhs && grad &&
+                  kernels::common::ShouldUsePrivateUse1MatmulGemm(
+                      grad->GetDevice(), lhs->Dtype(), "MatmulBackwardOther")) {
+                return kernels::common::MatmulBackwardOther(lhs, grad,
+                                                            target_dims);
+              }
+#endif
+              return dispatcher.Call<std::shared_ptr<Tensor>>(
+                  {device, "MatmulBackwardOther"}, lhs, grad, target_dims);
+            };
+        auto gemm_probs = block.GroupHeads(probs);
+        auto gemm_grad_out = block.GroupHeads(grad_output_chunk);
+        local_grad_v = block.ReduceKVGrad(
+            call_matmul_bw_other(gemm_probs, gemm_grad_out, block.v->Dims()));
+        auto grad_probs = block.MergeHeads(
+            call_matmul_bw_input(block.v, gemm_grad_out, gemm_probs->Dims()));
+        auto grad_scores = (probs * (grad_probs - row_delta)) * scale;
+        if (query->Dtype() == k_chunk->Dtype() &&
+            grad_scores->Dtype() != query->Dtype()) {
+          grad_scores =
+              std::make_shared<Tensor>(grad_scores->To(query->Dtype()));
         }
-        grad_q_chunks.push_back(grad_q_chunk);
-        // grad_k_transposed: (B, H_q, D, T_k)
-        auto grad_k_transposed =
-            Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-                {device, "MatmulBackwardOther"}, query, grad_scores_scaled,
-                k_for_attn->Transpose(-2, -1)->Dims());
-        // grad_k_repeated: (B, H_q, T_k, D)
-        auto grad_k_repeated = grad_k_transposed->Transpose(-2, -1);
-
-        // Sum repeated GQA heads, then restore the owner's full KV layout.
-        local_grad_k = SumRepeatedKVHeads(grad_k_repeated, n_rep);
-        local_grad_v = SumRepeatedKVHeads(grad_v_repeated, n_rep);
-        if (kv_length < local_t) {
-          local_grad_k = nn::function::Concat(
-              {local_grad_k, NewZeroTensorLike(local_grad_k)}, 2);
-          local_grad_v = nn::function::Concat(
-              {local_grad_v, NewZeroTensorLike(local_grad_v)}, 2);
+        auto gemm_grad_scores = block.GroupHeads(grad_scores);
+        auto grad_q_chunk = block.MergeHeads(
+            call_matmul_bw_input(block.k_t, gemm_grad_scores, block.q->Dims()));
+        auto &grad_q = stream_grad_q[step % 2];
+        if (!grad_q && query_start == 0) {
+          grad_q = grad_q_chunk;
+        } else {
+          if (!grad_q) grad_q = NewZeroTensorLike(q, grad_q_chunk->Dtype());
+          AccumulateSequenceGrad(grad_q_chunk, query_start, grad_q);
         }
+        auto grad_k_t =
+            call_matmul_bw_other(block.q, gemm_grad_scores, block.k_t->Dims());
+        // ExpandBackward reads dense GEMM rows before the transpose; the
+        // repeated-head fallback reduces the original (T_k, D) layout.
+        local_grad_k = five ? block.ReduceKVGrad(grad_k_t)->Transpose(-2, -1)
+                            : block.ReduceKVGrad(grad_k_t->Transpose(-2, -1));
       }
 
       std::shared_ptr<Tensor> next_grad_k;
@@ -921,16 +1048,18 @@ class AttnWithCPAndKVP2P : public autograd::Function {
       pending_grad_send_tensors.clear();
 
       if (local_grad_k) {
-        current_grad_k = current_grad_k + local_grad_k;
-        current_grad_v = current_grad_v + local_grad_v;
+        AccumulateSequenceGrad(local_grad_k, 0, current_grad_k);
+        AccumulateSequenceGrad(local_grad_v, 0, current_grad_v);
       }
 
       // NOTE(zbl): For compute-comm overlap purposes, after dK/dV is
       //            accumulated, launch the pass of dK/dV.
       // next_grad_k: (B, H_kv, T_l, D), same dtype as current_grad_k.
-      next_grad_k = NewZeroTensorLike(current_grad_k);
+      next_grad_k = std::make_shared<Tensor>(k_local->Dims(), grad_acc_dtype,
+                                             k_local->GetDevice());
       // next_grad_v: (B, H_kv, T_l, D), same dtype as current_grad_v.
-      next_grad_v = NewZeroTensorLike(current_grad_v);
+      next_grad_v = std::make_shared<Tensor>(v_local->Dims(), grad_acc_dtype,
+                                             v_local->GetDevice());
       pending_grad_send_tensors = {current_grad_k, current_grad_v};
       pending_grad_p2p_works = P2PCommunicate(
           rank, pending_grad_send_tensors, send_to, {next_grad_k, next_grad_v},
@@ -956,8 +1085,12 @@ class AttnWithCPAndKVP2P : public autograd::Function {
     pending_grad_p2p_works.clear();
     pending_grad_send_tensors.clear();
 
-    for (const auto &grad_q_chunk : grad_q_chunks) {
-      grad_q = grad_q + grad_q_chunk;
+    auto grad_q = stream_grad_q[0];
+    if (!grad_q) {
+      grad_q = stream_grad_q[1] ? stream_grad_q[1]
+                                : NewZeroTensorLike(q, grad_acc_dtype);
+    } else if (stream_grad_q[1]) {
+      AccumulateSequenceGrad(stream_grad_q[1], 0, grad_q);
     }
 
     // Input is {q, k, v, mask}
@@ -965,7 +1098,14 @@ class AttnWithCPAndKVP2P : public autograd::Function {
   }
 
  private:
+  struct SourceVersion {
+    std::shared_ptr<const std::atomic<uint64_t>> counter;
+    uint64_t version = 0;
+  };
+
   const ProcessGroup *cp_group_;
+  std::array<std::shared_ptr<Tensor>, 2> saved_kv_;
+  std::array<SourceVersion, 2> source_versions_;
 };
 
 std::shared_ptr<Tensor> AllToAllSeqToHeadCPRegionFunc(

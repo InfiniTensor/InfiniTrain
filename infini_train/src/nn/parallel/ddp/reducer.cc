@@ -10,7 +10,6 @@
 #include "glog/logging.h"
 
 #include "infini_train/include/autograd/function_hook.h"
-#include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
@@ -21,42 +20,6 @@
 
 namespace infini_train::nn::parallel {
 namespace {
-void CopyGradToBucket(const std::shared_ptr<Tensor> &grad,
-                      const std::shared_ptr<Tensor> &flat,
-                      size_t dst_elem_offset) {
-  CHECK(grad && flat);
-  const size_t element_size_in_bytes = kDataTypeToSize.at(grad->Dtype());
-  const size_t bytes = grad->NumElements() * element_size_in_bytes;
-  char *dst = static_cast<char *>(flat->DataPtr()) +
-              dst_elem_offset * element_size_in_bytes;
-  const void *src = grad->DataPtr();
-
-  auto dev = grad->GetDevice();
-
-  core::DeviceGuard guard(dev);
-  auto impl = core::GetDeviceGuardImpl(dev.type());
-  impl->MemcpyAsync(dst, src, bytes, core::MemcpyKind::kD2D,
-                    impl->GetStream(dev));
-}
-
-void CopyBucketToGrad(const std::shared_ptr<Tensor> &flat,
-                      const std::shared_ptr<Tensor> &grad,
-                      size_t src_elem_offset) {
-  CHECK(grad && flat);
-  const size_t element_size_in_bytes = kDataTypeToSize.at(grad->Dtype());
-  const size_t bytes = grad->NumElements() * element_size_in_bytes;
-  const char *src = static_cast<const char *>(flat->DataPtr()) +
-                    src_elem_offset * element_size_in_bytes;
-  void *dst = grad->DataPtr();
-
-  auto dev = grad->GetDevice();
-
-  core::DeviceGuard guard(dev);
-  auto impl = core::GetDeviceGuardImpl(dev.type());
-  impl->MemcpyAsync(dst, src, bytes, core::MemcpyKind::kD2D,
-                    impl->GetStream(dev));
-}
-
 std::shared_ptr<Tensor> MakeGradView(const std::shared_ptr<Tensor> &contents,
                                      size_t offset_elems,
                                      const std::vector<int64_t> &dims) {
@@ -65,6 +28,18 @@ std::shared_ptr<Tensor> MakeGradView(const std::shared_ptr<Tensor> &contents,
       *contents, offset_elems * kDataTypeToSize.at(contents->Dtype()), dims);
   return view;
 }
+void CopyGradToBucket(const std::shared_ptr<Tensor> &grad,
+                      const std::shared_ptr<Tensor> &flat,
+                      size_t dst_elem_offset) {
+  MakeGradView(flat, dst_elem_offset, grad->Dims())->CopyFrom(*grad);
+}
+
+void CopyBucketToGrad(const std::shared_ptr<Tensor> &flat,
+                      const std::shared_ptr<Tensor> &grad,
+                      size_t src_elem_offset) {
+  grad->CopyFrom(MakeGradView(flat, src_elem_offset, grad->Dims()));
+}
+
 }  // namespace
 
 const std::vector<std::shared_ptr<Tensor>> &GradBucket::tensors() const {

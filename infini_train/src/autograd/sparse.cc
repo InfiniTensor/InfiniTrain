@@ -1,10 +1,16 @@
 #include "infini_train/include/autograd/sparse.h"
 
+#include <limits>
+
 #include "glog/logging.h"
 
+#include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/layout_config.h"
 #include "infini_train/include/tensor.h"
+
+#include "infini_train/src/tensor_access.h"
 
 namespace infini_train::autograd {
 std::vector<std::shared_ptr<Tensor>> Embedding::Forward(
@@ -35,8 +41,36 @@ std::vector<std::shared_ptr<Tensor>> Embedding::Backward(
   const auto &grad_output = grad_outputs[0];
 
   auto device = input->GetDevice().type();
-  auto grad_weight = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "EmbeddingBackward"}, input, weight_dims_, grad_output);
-  return {nullptr, grad_weight};
+  const auto &dispatcher = Dispatcher::Instance();
+  auto target = LayoutConfig::EmbeddingAccumulate()
+                    ? TryGetInPlaceLeafGradTarget(grad_outputs, 1)
+                    : LeafGradTarget{};
+  const auto &grad_weight = target.grad;
+  const Dispatcher::LookupKey key{device, "EmbeddingBackwardAccumulate"};
+  if (grad_weight && grad_weight->Dims() == weight_dims_ &&
+      input->Dtype() == DataType::kINT64 &&
+      grad_output->Dtype() == grad_weight->Dtype() &&
+      IsFloatingPointDType(grad_output->Dtype()) &&
+      input->GetDevice() == grad_weight->GetDevice() &&
+      grad_output->GetDevice() == grad_weight->GetDevice() &&
+      input->NumElements() <= std::numeric_limits<int>::max() &&
+      !grad_output->HasInternalOverlap() &&
+      !TensorAccess::StorageRangesOverlap(*input, *grad_weight) &&
+      !TensorAccess::StorageRangesOverlap(*grad_output, *grad_weight) &&
+      dispatcher.HasKernel(key)) {
+    const auto &kernel = dispatcher.GetKernel(key);
+    const auto &caps = kernel.Capabilities();
+    if (caps.MutatesArgument(2) && caps.SupportsDtype(input->Dtype()) &&
+        caps.SupportsDtype(grad_output->Dtype()) &&
+        caps.SupportsDtype(grad_weight->Dtype())) {
+      std::vector<std::shared_ptr<Tensor>> result(2);
+      kernel.Call<void>(input, grad_output, grad_weight);
+      result[1] = target.Commit();
+      return result;
+    }
+  }
+  return {nullptr,
+          dispatcher.Call<std::shared_ptr<Tensor>>(
+              {device, "EmbeddingBackward"}, input, weight_dims_, grad_output)};
 }
 }  // namespace infini_train::autograd

@@ -1,6 +1,9 @@
 #include "infini_train/include/nn/parallel/tensor_parallel.h"
 
+#include <algorithm>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <map>
 #include <memory>
@@ -18,6 +21,7 @@
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/layout.h"
 #include "infini_train/include/nn/init.h"
 #include "infini_train/include/nn/modules/module.h"
 #include "infini_train/include/nn/parallel/global.h"
@@ -27,7 +31,14 @@
 #include "infini_train/include/nn/parallel/reduce_op_type.h"
 #include "infini_train/include/nn/parallel/utils.h"
 #include "infini_train/include/nn/parallel/work.h"
+#include "infini_train/include/shard_spec.h"
+#include "infini_train/include/stride_feedback.h"
 #include "infini_train/include/tensor.h"
+
+#include "infini_train/src/kernels/common/linear_validation.h"
+#include "infini_train/src/stride_feedback_internal.h"
+#include "infini_train/src/tensor_access.h"
+#include "infini_train/src/view_geometry.h"
 
 namespace infini_train::nn::parallel {
 
@@ -37,7 +48,7 @@ namespace infini_train::nn::parallel {
 thread_local int tp_rank = 0;
 
 std::shared_ptr<Tensor> GatherTensorParallelShard(
-    const std::shared_ptr<Tensor> &tensor, int64_t dim) {
+    const std::shared_ptr<Tensor>& tensor, int64_t dim) {
   const int tp_size = global::GetTensorParallelSize();
   CHECK_GT(tp_size, 0) << "Tensor Parallel group not initialized";
   if (tp_size == 1) {
@@ -45,26 +56,51 @@ std::shared_ptr<Tensor> GatherTensorParallelShard(
   }
 
   auto device = tensor->GetDevice();
-  auto *tp_group =
+  auto* tp_group =
       ProcessGroupFactory::Instance(device.type())
           ->Get(GetTensorParallelProcessGroupName(device.Rank().GlobalRank()));
   return AllGatherAlongDim(tensor, dim, tp_group);
 }
 
+std::shared_ptr<Tensor> SequenceChunk(const std::shared_ptr<Tensor>& tensor,
+                                      int rank, int tp_size) {
+  CHECK_GT(tp_size, 0);
+  CHECK_GE(rank, 0);
+  CHECK_LT(rank, tp_size);
+  auto dims = tensor->Dims();
+  CHECK(!dims.empty());
+  CHECK_GE(dims[0], 0);
+  CHECK_EQ(dims[0] % tp_size, 0);
+  dims[0] /= tp_size;
+  if (!tensor->NumElements())
+    return TensorAccess::Alias(*tensor, dims, layout::ContiguousStrides(dims));
+  if (tensor->IsContiguous()) {
+    // AllGather and GEMM write into these slots, including in legacy mode.
+    return std::make_shared<Tensor>(
+        *tensor, rank * (tensor->SizeInBytes() / tp_size), dims);
+  }
+  // ReduceScatter reads shards of a sequence-major transpose. Its first
+  // dimension need not span consecutive rows in the underlying storage.
+  const auto& strides = tensor->Strides();
+  const size_t start = rank * dims[0];
+  return TensorAccess::Alias(*tensor, dims, strides,
+                             RelativeElementOffset{start * strides[0]});
+}
+
 namespace {
 // Comm Kernel Call Functions
 std::shared_ptr<Tensor> GatherAlongFirstDim(
-    const std::shared_ptr<Tensor> &tensor) {
+    const std::shared_ptr<Tensor>& tensor) {
   return GatherTensorParallelShard(tensor, 0);
 }
 
 std::shared_ptr<Tensor> GatherAlongLastDim(
-    const std::shared_ptr<Tensor> &tensor) {
+    const std::shared_ptr<Tensor>& tensor) {
   return GatherTensorParallelShard(tensor, -1);
 }
 
 std::shared_ptr<Tensor> SplitAlongLastDim(
-    const std::shared_ptr<Tensor> &tensor) {
+    const std::shared_ptr<Tensor>& tensor) {
   int world_size = global::GetTensorParallelSize();
   CHECK_GT(world_size, 0) << "Tensor Parallel group not initialized";
   if (world_size == 1) {
@@ -83,7 +119,7 @@ std::shared_ptr<Tensor> SplitAlongLastDim(
   return shards[rank]->Contiguous();
 }
 
-std::shared_ptr<Tensor> Reduce(const std::shared_ptr<Tensor> &tensor) {
+std::shared_ptr<Tensor> Reduce(std::shared_ptr<Tensor> tensor) {
   int world_size = global::GetTensorParallelSize();
   CHECK_GT(world_size, 0) << "Tensor Parallel group not initialized";
   if (world_size == 1) {
@@ -96,14 +132,24 @@ std::shared_ptr<Tensor> Reduce(const std::shared_ptr<Tensor> &tensor) {
       ProcessGroupFactory::Instance(device.type())
           ->Get(GetTensorParallelProcessGroupName(device.Rank().GlobalRank()));
 
-  auto output = std::make_shared<Tensor>(*tensor);
-
+  if (tensor.use_count() == 1 && tensor->IsContiguous() &&
+      !tensor->requires_grad() && TensorAccess::HasUniqueStorage(*tensor)) {
+    tp_group->AllReduce(tensor, comm::ReduceOpType::kSum, false);
+    return tensor;
+  }
+  auto output =
+      std::make_shared<Tensor>(tensor->Dims(), tensor->Dtype(), device);
+  output->CopyFrom(*tensor);
+  if (!tensor->IsContiguous())
+    infini_train::detail::RecordStrideEvent("TPReduce", *tensor,
+                                            StrideFallbackReason::kCommBoundary,
+                                            tensor->SizeInBytes());
   tp_group->AllReduce(output, comm::ReduceOpType::kSum, false);
   return output;
 }
 
 std::shared_ptr<Tensor> ReduceScatterAlongFirstDim(
-    const std::shared_ptr<Tensor> &tensor) {
+    const std::shared_ptr<Tensor>& tensor) {
   int world_size = global::GetTensorParallelSize();
   CHECK_GT(world_size, 0) << "Tensor Parallel group not initialized";
   if (world_size == 1) {
@@ -127,15 +173,17 @@ class CopyToTPRegion : public autograd::Function {
   explicit CopyToTPRegion() : autograd::Function(kType) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
-      const std::vector<std::shared_ptr<Tensor>> &input_tensors) override {
+      const std::vector<std::shared_ptr<Tensor>>& input_tensors) override {
     // Each rank should get the same `input`
     // No need to perform Broadcast-like copy
-    return {std::make_shared<Tensor>(*input_tensors[0])};
+    return {input_tensors[0]->Detach()};
   };
 
   std::vector<std::shared_ptr<Tensor>> Backward(
-      const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override {
-    return {Reduce(grad_outputs[0])};
+      const std::vector<std::shared_ptr<Tensor>>& grad_outputs) override {
+    auto grad = grad_outputs[0];
+    ReleaseBackwardInputs(grad_outputs);
+    return {Reduce(std::move(grad))};
   };
 };
 
@@ -146,12 +194,12 @@ class GatherFromTPRegion : public autograd::Function {
   explicit GatherFromTPRegion() : autograd::Function(kType) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
-      const std::vector<std::shared_ptr<Tensor>> &input_tensors) override {
+      const std::vector<std::shared_ptr<Tensor>>& input_tensors) override {
     return {GatherAlongLastDim(input_tensors[0])};
   };
 
   std::vector<std::shared_ptr<Tensor>> Backward(
-      const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override {
+      const std::vector<std::shared_ptr<Tensor>>& grad_outputs) override {
     // Each rank should get the same `full_grad_output`
     // Perform local split to get corresponding shard
     return {SplitAlongLastDim(grad_outputs[0])};
@@ -165,14 +213,14 @@ class ScatterToTPRegion : public autograd::Function {
   explicit ScatterToTPRegion() : autograd::Function(kType) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
-      const std::vector<std::shared_ptr<Tensor>> &input_tensors) override {
+      const std::vector<std::shared_ptr<Tensor>>& input_tensors) override {
     // Each rank should get the same `input`
     // Perform local split to get corresponding shard
     return {SplitAlongLastDim(input_tensors[0])};
   };
 
   std::vector<std::shared_ptr<Tensor>> Backward(
-      const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override {
+      const std::vector<std::shared_ptr<Tensor>>& grad_outputs) override {
     return {GatherAlongLastDim(grad_outputs[0])};
   };
 };
@@ -184,14 +232,14 @@ class ReduceFromTPRegion : public autograd::Function {
   explicit ReduceFromTPRegion() : autograd::Function(kType) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
-      const std::vector<std::shared_ptr<Tensor>> &input_tensors) override {
+      const std::vector<std::shared_ptr<Tensor>>& input_tensors) override {
     // Perform AllReduceSum to get full output
     return {Reduce(input_tensors[0])};
   };
 
   std::vector<std::shared_ptr<Tensor>> Backward(
-      const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override {
-    return {std::make_shared<Tensor>(*grad_outputs[0])};
+      const std::vector<std::shared_ptr<Tensor>>& grad_outputs) override {
+    return {grad_outputs[0]->Detach()};
   };
 };
 
@@ -202,14 +250,14 @@ class ReduceScatterToSPRegion : public autograd::Function {
   explicit ReduceScatterToSPRegion() : autograd::Function(kType) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
-      const std::vector<std::shared_ptr<Tensor>> &input_tensors) override {
+      const std::vector<std::shared_ptr<Tensor>>& input_tensors) override {
     // FIXME(zbl): Megatron-LM keeps tensor as [S, B, H] by default
     return {ReduceScatterAlongFirstDim(input_tensors[0]->Transpose(0, 1))
                 ->Transpose(0, 1)};
   };
 
   std::vector<std::shared_ptr<Tensor>> Backward(
-      const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override {
+      const std::vector<std::shared_ptr<Tensor>>& grad_outputs) override {
     // FIXME(zbl): Megatron-LM keeps tensor as [S, B, H] by default
     return {
         GatherAlongFirstDim(grad_outputs[0]->Transpose(0, 1))->Transpose(0, 1)};
@@ -223,14 +271,14 @@ class GatherFromSPRegion : public autograd::Function {
   explicit GatherFromSPRegion() : autograd::Function(kType) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
-      const std::vector<std::shared_ptr<Tensor>> &input_tensors) override {
+      const std::vector<std::shared_ptr<Tensor>>& input_tensors) override {
     // FIXME(zbl): Megatron-LM keeps tensor as [S, B, H] by default
     return {GatherAlongFirstDim(input_tensors[0]->Transpose(0, 1))
                 ->Transpose(0, 1)};
   };
 
   std::vector<std::shared_ptr<Tensor>> Backward(
-      const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override {
+      const std::vector<std::shared_ptr<Tensor>>& grad_outputs) override {
     // FIXME(zbl): Megatron-LM keeps tensor as [S, B, H] by default
     return {ReduceScatterAlongFirstDim(grad_outputs[0]->Transpose(0, 1))
                 ->Transpose(0, 1)};
@@ -247,14 +295,14 @@ void LinearResetParameters(std::shared_ptr<Tensor> weight,
   }
 }
 
-const ProcessGroup *GetTPGroup(const Device &device) {
+const ProcessGroup* GetTPGroup(const Device& device) {
   return ProcessGroupFactory::Instance(device.type())
       ->Get(GetTensorParallelProcessGroupName(device.Rank().GlobalRank()));
 }
 
 std::shared_ptr<Tensor> GatherSequenceMajor(
-    const std::shared_ptr<Tensor> &local_sequence_major,
-    const ProcessGroup *tp_group, std::shared_ptr<Work> *work = nullptr) {
+    const std::shared_ptr<Tensor>& local_sequence_major,
+    const ProcessGroup* tp_group, std::shared_ptr<Work>* work = nullptr) {
   const int tp_size = global::GetTensorParallelSize();
   auto gathered_dims = local_sequence_major->Dims();
   gathered_dims[0] *= tp_size;
@@ -269,26 +317,14 @@ std::shared_ptr<Tensor> GatherSequenceMajor(
   return gathered;
 }
 
-// A contiguous sequence-major rank shard. Tensor's offset constructor shares
-// storage.
-std::shared_ptr<Tensor> SequenceChunk(const std::shared_ptr<Tensor> &tensor,
-                                      int rank, int tp_size) {
-  CHECK(tensor->IsContiguous());
-  CHECK_GT(tensor->Dims()[0], 0);
-  CHECK_EQ(tensor->Dims()[0] % tp_size, 0);
-  auto dims = tensor->Dims();
-  dims[0] /= tp_size;
-  return std::make_shared<Tensor>(
-      *tensor, rank * (tensor->SizeInBytes() / tp_size), dims);
-}
-
 // Pipeline ring AllGather with Column forward or Row dgrad GEMMs.
 // Row wgrad also consumes the completed gathered tensor.
 template <typename Gemm>
-std::shared_ptr<Tensor> AllGatherWhileGemm(const std::shared_ptr<Tensor> &local,
-                                           const ProcessGroup *group,
-                                           std::shared_ptr<Tensor> &gathered,
-                                           Gemm gemm) {
+std::shared_ptr<Tensor> AllGatherWhileGemm(const std::shared_ptr<Tensor>& local,
+                                           const ProcessGroup* group,
+                                           std::shared_ptr<Tensor>& gathered,
+                                           int64_t out_features,
+                                           DataType output_dtype, Gemm gemm) {
   const int size = global::GetTensorParallelSize();
   const int rank = group->GetGroupRank(local->GetDevice().Rank().GlobalRank());
   auto dims = local->Dims();
@@ -296,7 +332,9 @@ std::shared_ptr<Tensor> AllGatherWhileGemm(const std::shared_ptr<Tensor> &local,
   gathered = std::make_shared<Tensor>(dims, local->Dtype(), local->GetDevice());
   // Keep shards in rank order even though the ring visits them cyclically.
   SequenceChunk(gathered, rank, size)->CopyFrom(local);
-  std::shared_ptr<Tensor> output;
+  dims.back() = out_features;
+  auto output =
+      std::make_shared<Tensor>(dims, output_dtype, local->GetDevice());
   for (int step = 0; step < size; ++step) {
     const int shard = (rank + size - step) % size;
     auto input_chunk = SequenceChunk(gathered, shard, size);
@@ -312,14 +350,7 @@ std::shared_ptr<Tensor> AllGatherWhileGemm(const std::shared_ptr<Tensor> &local,
             (rank + size - 1) % size}},
           true);
     }
-    auto chunk = gemm(input_chunk);
-    if (!output) {
-      auto output_dims = chunk->Dims();
-      output_dims[0] *= size;
-      output = std::make_shared<Tensor>(output_dims, chunk->Dtype(),
-                                        chunk->GetDevice());
-    }
-    SequenceChunk(output, shard, size)->CopyFrom(chunk);
+    gemm(SequenceChunk(output, shard, size), input_chunk);
     if (work) {
       // Queue the compute-stream wait after the current GEMM, just before
       // the next iteration consumes the received shard; the CPU does not wait.
@@ -333,15 +364,15 @@ std::shared_ptr<Tensor> AllGatherWhileGemm(const std::shared_ptr<Tensor> &local,
 // Together, these reductions produce the same partitioned result as RS.
 template <typename Gemm>
 std::shared_ptr<Tensor> GemmWhileReduceScatter(
-    const std::shared_ptr<Tensor> &input, const ProcessGroup *group,
-    std::vector<std::shared_ptr<Tensor>> &partials, std::shared_ptr<Work> &work,
+    const std::shared_ptr<Tensor>& input, const ProcessGroup* group,
+    std::vector<std::shared_ptr<Tensor>>& partials, std::shared_ptr<Work>& work,
     Gemm gemm) {
   const int size = global::GetTensorParallelSize();
   const int rank = group->GetGroupRank(input->GetDevice().Rank().GlobalRank());
   for (int shard = 0; shard < size; ++shard) {
     auto partial = gemm(SequenceChunk(input, shard, size));
-    // Work does not own tensor storage. Retain every partial until the caller
-    // has queued the final communication wait on the compute stream.
+    // Only the last Work is returned. Keep all partials through the final
+    // wait so earlier reductions can overlap subsequent GEMMs.
     partials.push_back(partial);
     // Reduce waits for this GEMM's output on the communication stream. Do not
     // wait here: the next shard's GEMM can overlap the current reduction.
@@ -364,7 +395,7 @@ class LinearWithGradAccumulationAndAsyncCommunication
   LinearWithGradAccumulationAndAsyncCommunication(bool bias,
                                                   bool column_parallel,
                                                   bool disable_pipeline,
-                                                  const ProcessGroup *tp_group)
+                                                  const ProcessGroup* tp_group)
       : autograd::Function(kType),
         bias_(bias),
         column_parallel_(column_parallel),
@@ -376,14 +407,14 @@ class LinearWithGradAccumulationAndAsyncCommunication
   }
 
   std::vector<std::shared_ptr<Tensor>> Forward(
-      const std::vector<std::shared_ptr<Tensor>> &inputs) override {
+      const std::vector<std::shared_ptr<Tensor>>& inputs) override {
     CHECK_EQ(inputs.size(), bias_ ? 3 : 2);
     // FIXME(zbl): Megatron-LM keeps tensor as [S, B, H] by default
     const auto input_sequence_major = inputs[0]->Transpose(0, 1);
-    const auto &weight = inputs[1];
+    const auto& weight = inputs[1];
     const auto bias = bias_ ? inputs[2] : nullptr;
-    const auto &config = global::GetModelParallelConfig();
-    auto gemm = [&](const std::shared_ptr<Tensor> &input) {
+    const auto& config = global::GetModelParallelConfig();
+    auto gemm = [&](const std::shared_ptr<Tensor>& input) {
       return autograd::linear::Forward(input, weight, /*transpose=*/true, bias);
     };
     std::shared_ptr<Tensor> output;
@@ -391,8 +422,12 @@ class LinearWithGradAccumulationAndAsyncCommunication
       std::shared_ptr<Tensor> gathered;
       if (config.tp_comm_overlap && config.tp_comm_overlap_ag &&
           !disable_pipeline_) {
-        output =
-            AllGatherWhileGemm(input_sequence_major, tp_group_, gathered, gemm);
+        output = AllGatherWhileGemm(
+            input_sequence_major, tp_group_, gathered, weight->Dims()[0],
+            input_sequence_major->Dtype(),
+            [&](const auto& dst, const auto& src) {
+              autograd::linear::ForwardInto(dst, src, weight, true, bias);
+            });
       } else {
         gathered = GatherSequenceMajor(input_sequence_major, tp_group_);
         output = gemm(gathered);
@@ -410,9 +445,9 @@ class LinearWithGradAccumulationAndAsyncCommunication
     return {output->Transpose(0, 1)};
   }
 
-  void SetupContext(const std::vector<std::shared_ptr<Tensor>> &inputs,
-                    const std::vector<std::shared_ptr<Tensor>> &) override {
-    const auto &needs_input_grad = ctx_.needs_input_grad();
+  void SetupContext(const std::vector<std::shared_ptr<Tensor>>& inputs,
+                    const std::vector<std::shared_ptr<Tensor>>&) override {
+    const auto& needs_input_grad = ctx_.needs_input_grad();
     if (needs_input_grad.empty()) {
       return;
     }
@@ -428,19 +463,19 @@ class LinearWithGradAccumulationAndAsyncCommunication
   }
 
   std::vector<std::shared_ptr<Tensor>> Backward(
-      const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override {
+      const std::vector<std::shared_ptr<Tensor>>& grad_outputs) override {
     CHECK_EQ(grad_outputs.size(), 1);
     // FIXME(zbl): Megatron-LM keeps tensor as [S, B, H] by default
     auto grad_output_sequence_major = grad_outputs[0]->Transpose(0, 1);
     const auto saved = ctx_.GetSavedTensors();
-    const auto &saved_input = saved[0];
-    const auto &weight = saved[1];
+    const auto& saved_input = saved[0];
+    const auto& weight = saved[1];
     const bool need_input = ctx_.needs_input_grad()[0];
     const bool need_weight = ctx_.needs_input_grad()[1];
     const bool need_bias = bias_ && ctx_.needs_input_grad()[2];
-    const auto &config = global::GetModelParallelConfig();
+    const auto& config = global::GetModelParallelConfig();
 
-    auto dgrad = [&](const std::shared_ptr<Tensor> &grad_output) {
+    auto dgrad = [&](const std::shared_ptr<Tensor>& grad_output) {
       auto dims = grad_output->Dims();
       dims.back() = in_features_;
       return autograd::linear::BackwardInput(weight, grad_output,
@@ -452,8 +487,14 @@ class LinearWithGradAccumulationAndAsyncCommunication
     if (!column_parallel_) {
       if (need_input && config.tp_comm_overlap && config.tp_comm_overlap_ag) {
         std::shared_ptr<Tensor> gathered;
-        grad_input = AllGatherWhileGemm(grad_output_sequence_major, tp_group_,
-                                        gathered, dgrad);
+        grad_input = AllGatherWhileGemm(
+            grad_output_sequence_major, tp_group_, gathered, in_features_,
+            infini_train::detail::LinearInputGradDtype(weight),
+            [&](const auto& dst, const auto& src) {
+              autograd::linear::BackwardInputInto(dst, weight, src, true,
+                                                  in_features_, out_features_,
+                                                  dst->Dims());
+            });
         grad_output_sequence_major = gathered;
       } else if (need_input || need_weight) {
         grad_output_sequence_major =
@@ -464,24 +505,41 @@ class LinearWithGradAccumulationAndAsyncCommunication
       }
     }
 
-    // FIXME(zbl): Megatron-LM keeps tensor as [S, B, H] by default
-    const auto local_input_sequence_major =
-        need_weight ? saved_input->Transpose(0, 1) : nullptr;
-    // Keep the send buffer alive until the asynchronous AllGather is joined
-    // onto the compute stream; Work does not retain tensor storage.
-    auto input_sequence_major = local_input_sequence_major;
+    // Both wgrad operands must enumerate tokens in the same order. Using
+    // batch-major lets the cast (or the smaller dY pack) absorb the transpose.
+    // Keep the sequence-major reduction order for pure FP32.
+    const bool batch_major_wgrad =
+        !column_parallel_ && need_weight && saved_input &&
+        saved_input->IsContiguous() &&
+        (grad_output_sequence_major->Dtype() != saved_input->Dtype() ||
+         (saved_input->Dtype() != DataType::kFLOAT32 &&
+          out_features_ < in_features_));
+    // Retain the original rank's input until the asynchronous gather is joined.
+    const auto local_input = need_weight && !batch_major_wgrad
+                                 ? saved_input->Transpose(0, 1)
+                                 : saved_input;
+    auto wgrad_input = local_input;
     std::shared_ptr<Work> input_gather_work;
     if (need_weight && column_parallel_) {
-      input_sequence_major = GatherSequenceMajor(
-          local_input_sequence_major, tp_group_,
+      wgrad_input = GatherSequenceMajor(
+          local_input, tp_group_,
           config.tp_comm_overlap && config.tp_comm_bulk_dgrad
               ? &input_gather_work
               : nullptr);
     }
 
+    auto grad_output_compute = grad_output_sequence_major;
+    if (column_parallel_ && need_input && need_weight && saved_input &&
+        weight && saved_input->Dtype() == weight->Dtype() &&
+        grad_output_sequence_major->Dtype() != weight->Dtype()) {
+      grad_output_compute = std::make_shared<Tensor>(
+          grad_output_sequence_major->To(weight->Dtype()));
+    }
+
     std::shared_ptr<Tensor> grad_input_full;
-    std::shared_ptr<Work> reduce_scatter_work;
+    // On unwinding, destroy the outstanding Work before its partials.
     std::vector<std::shared_ptr<Tensor>> partials;
+    std::shared_ptr<Work> reduce_scatter_work;
     if (need_input && column_parallel_) {
       const bool bulk_rs = config.tp_comm_overlap &&
                            config.tp_comm_bulk_wgrad &&
@@ -489,14 +547,14 @@ class LinearWithGradAccumulationAndAsyncCommunication
       if (config.tp_comm_overlap && config.tp_comm_overlap_rs_dgrad &&
           !disable_pipeline_) {
         grad_input =
-            GemmWhileReduceScatter(grad_output_sequence_major, tp_group_,
-                                   partials, reduce_scatter_work, dgrad);
+            GemmWhileReduceScatter(grad_output_compute, tp_group_, partials,
+                                   reduce_scatter_work, dgrad);
         if (!bulk_rs) {
           reduce_scatter_work->WaitNonBlocking();
           reduce_scatter_work.reset();
         }
       } else {
-        grad_input_full = dgrad(grad_output_sequence_major);
+        grad_input_full = dgrad(grad_output_compute);
         grad_input = std::make_shared<Tensor>(input_sequence_major_dims_,
                                               grad_input_full->Dtype(),
                                               grad_input_full->GetDevice());
@@ -509,11 +567,15 @@ class LinearWithGradAccumulationAndAsyncCommunication
       input_gather_work->WaitNonBlocking();
     }
 
-    auto grad_weight =
-        need_weight ? autograd::linear::BackwardWeight(
-                          input_sequence_major, grad_output_sequence_major,
-                          /*transpose=*/true, in_features_, out_features_)
-                    : nullptr;
+    std::shared_ptr<Tensor> grad_weight;
+    if (need_weight) {
+      if (batch_major_wgrad)
+        grad_output_compute = grad_output_sequence_major->Transpose(0, 1);
+      grad_weight = autograd::linear::BackwardWeight(
+          wgrad_input, grad_output_compute, /*transpose=*/true, in_features_,
+          out_features_);
+    }
+    grad_output_compute.reset();
     auto grad_bias = need_bias ? autograd::linear::BackwardBias(
                                      grad_output_sequence_major, out_features_)
                                : nullptr;
@@ -534,7 +596,7 @@ class LinearWithGradAccumulationAndAsyncCommunication
   bool bias_ = false;
   bool column_parallel_;
   bool disable_pipeline_;
-  const ProcessGroup *tp_group_ = nullptr;
+  const ProcessGroup* tp_group_ = nullptr;
   int64_t in_features_ = 0;
   int64_t out_features_ = 0;
   std::vector<int64_t> input_sequence_major_dims_;
@@ -544,32 +606,32 @@ class LinearWithGradAccumulationAndAsyncCommunication
 
 // TP/SP Communication Helper Functions (defined in utils.h)
 std::vector<std::shared_ptr<Tensor>> CopyToTPRegionFunc(
-    const std::shared_ptr<Tensor> &input) {
+    const std::shared_ptr<Tensor>& input) {
   return std::make_shared<CopyToTPRegion>()->Apply({input});
 }
 
 std::vector<std::shared_ptr<Tensor>> ScatterToTPRegionFunc(
-    const std::shared_ptr<Tensor> &input) {
+    const std::shared_ptr<Tensor>& input) {
   return std::make_shared<ScatterToTPRegion>()->Apply({input});
 }
 
 std::vector<std::shared_ptr<Tensor>> ReduceFromTPRegionFunc(
-    const std::shared_ptr<Tensor> &input) {
+    const std::shared_ptr<Tensor>& input) {
   return std::make_shared<ReduceFromTPRegion>()->Apply({input});
 }
 
 std::vector<std::shared_ptr<Tensor>> GatherFromTPRegionFunc(
-    const std::shared_ptr<Tensor> &input) {
+    const std::shared_ptr<Tensor>& input) {
   return std::make_shared<GatherFromTPRegion>()->Apply({input});
 }
 
 std::vector<std::shared_ptr<Tensor>> ReduceScatterToSPRegionFunc(
-    const std::shared_ptr<Tensor> &input) {
+    const std::shared_ptr<Tensor>& input) {
   return std::make_shared<ReduceScatterToSPRegion>()->Apply({input});
 }
 
 std::vector<std::shared_ptr<Tensor>> GatherFromSPRegionFunc(
-    const std::shared_ptr<Tensor> &input) {
+    const std::shared_ptr<Tensor>& input) {
   return std::make_shared<GatherFromSPRegion>()->Apply({input});
 }
 
@@ -610,7 +672,7 @@ ColumnParallelLinear::ColumnParallelLinear(
 }
 
 std::vector<std::shared_ptr<Tensor>> ColumnParallelLinear::Forward(
-    const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
+    const std::vector<std::shared_ptr<Tensor>>& input_tensors) {
   CHECK_EQ(input_tensors.size(), 1)
       << "ColumnParallelLinear takes exactly one input";
 
@@ -627,7 +689,7 @@ std::vector<std::shared_ptr<Tensor>> ColumnParallelLinear::Forward(
   }
   std::shared_ptr<Tensor> sharded_output;
   if (sequence_parallel_ && global::GetTensorParallelSize() > 1) {
-    const auto *tp_group = GetTPGroup(input->GetDevice());
+    const auto* tp_group = GetTPGroup(input->GetDevice());
     sharded_output =
         std::make_shared<LinearWithGradAccumulationAndAsyncCommunication>(
             bias != nullptr, /*column_parallel=*/true,
@@ -662,11 +724,11 @@ bool ColumnParallelLinear::sequence_parallel() const {
 }
 
 ShardedStateDict ColumnParallelLinear::BuildShardedStateDict(
-    const ShardedStateDictBuildContext &context) const {
+    const ShardedStateDictBuildContext& context) const {
   ShardedStateDict sd;
   int tp_size = global::GetTensorParallelSize();
 
-  auto &weight = parameter(kParamWeightName);
+  auto& weight = parameter(kParamWeightName);
   ShardedTensor w;
   w.key = context.logical_prefix.empty()
               ? kParamWeightName
@@ -684,7 +746,7 @@ ShardedStateDict ColumnParallelLinear::BuildShardedStateDict(
 
   // Bias is also split along dim=0
   if (bias_) {
-    auto &bias = parameter(kParamBiasName);
+    auto& bias = parameter(kParamBiasName);
     ShardedTensor b;
     b.key = context.logical_prefix.empty()
                 ? kParamBiasName
@@ -751,7 +813,7 @@ RowParallelLinear::RowParallelLinear(int64_t in_features, int64_t out_features,
 }
 
 std::vector<std::shared_ptr<Tensor>> RowParallelLinear::Forward(
-    const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
+    const std::vector<std::shared_ptr<Tensor>>& input_tensors) {
   CHECK_EQ(input_tensors.size(), 1)
       << "RowParallelLinear takes exactly one input";
 
@@ -794,11 +856,11 @@ bool RowParallelLinear::skip_bias_add() const { return skip_bias_add_; }
 bool RowParallelLinear::sequence_parallel() const { return sequence_parallel_; }
 
 ShardedStateDict RowParallelLinear::BuildShardedStateDict(
-    const ShardedStateDictBuildContext &context) const {
+    const ShardedStateDictBuildContext& context) const {
   ShardedStateDict sd;
   int tp_size = global::GetTensorParallelSize();
 
-  auto &weight = parameter(kParamWeightName);
+  auto& weight = parameter(kParamWeightName);
   ShardedTensor w;
   w.key = context.logical_prefix.empty()
               ? kParamWeightName
@@ -816,7 +878,7 @@ ShardedStateDict RowParallelLinear::BuildShardedStateDict(
 
   // Bias is NOT sharded in RowParallelLinear
   if (bias_) {
-    auto &bias = parameter(kParamBiasName);
+    auto& bias = parameter(kParamBiasName);
     const auto key = context.logical_prefix.empty()
                          ? kParamBiasName
                          : context.logical_prefix + "." + kParamBiasName;
@@ -862,7 +924,7 @@ VocabParallelEmbedding::VocabParallelEmbedding(int64_t num_embeddings,
 }
 
 std::vector<std::shared_ptr<Tensor>> VocabParallelEmbedding::Forward(
-    const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
+    const std::vector<std::shared_ptr<Tensor>>& input_tensors) {
   CHECK_EQ(input_tensors.size(), 1)
       << "VocabParallelEmbedding takes exactly one input (token ids)";
   auto tokens = input_tensors[0];
@@ -901,11 +963,11 @@ std::vector<std::shared_ptr<Tensor>> VocabParallelEmbedding::Forward(
 }
 
 ShardedStateDict VocabParallelEmbedding::BuildShardedStateDict(
-    const ShardedStateDictBuildContext &context) const {
+    const ShardedStateDictBuildContext& context) const {
   ShardedStateDict sd;
   int tp_size = global::GetTensorParallelSize();
 
-  auto &weight = parameter(kParamWeightName);
+  auto& weight = parameter(kParamWeightName);
   ShardedTensor w;
   w.key = context.logical_prefix.empty()
               ? kParamWeightName
@@ -926,13 +988,11 @@ ShardedStateDict VocabParallelEmbedding::BuildShardedStateDict(
 }
 
 std::vector<std::shared_ptr<Tensor>> VocabParallelCrossEntropy::Forward(
-    const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
+    const std::vector<std::shared_ptr<Tensor>>& input_tensors) {
   CHECK_EQ(input_tensors.size(), 2) << kType << " expects {logits, target}";
-  // NOTE(zbl): CrossEntropy originally requires FP32 in autocast context. Here
-  // we explicitly upcast logits to FP32
-  //            at the beginning of the forward pass, in alignment with
-  //            Megatron-LM's behavior. Ref:
-  //            https://github.com/NVIDIA/Megatron-LM/blob/e07c4a4450b6faa187a1ef4ec082a35ad7d2f085/megatron/core/tensor_parallel/cross_entropy.py#L28
+  // NOTE(zbl): CrossEntropy requires FP32 under autocast. Upcast logits here
+  // as in Megatron-LM at e07c4a4450b6, in
+  // megatron/core/tensor_parallel/cross_entropy.py, line 28.
   auto logits =
       std::make_shared<Tensor>(input_tensors[0]->To(DataType::kFLOAT32));
   auto target = input_tensors[1];
@@ -944,7 +1004,7 @@ std::vector<std::shared_ptr<Tensor>> VocabParallelCrossEntropy::Forward(
   CHECK_LT(label_smoothing_, 1.0f);
 
   int tp_size = global::GetTensorParallelSize();
-  const ProcessGroup *tp_group = nullptr;
+  const ProcessGroup* tp_group = nullptr;
   int rank = 0;
   if (tp_size > 1) {
     tp_group = ProcessGroupFactory::Instance(device.type())
@@ -963,32 +1023,42 @@ std::vector<std::shared_ptr<Tensor>> VocabParallelCrossEntropy::Forward(
   // rows = product of all dims except last
   rows_ = logits->NumElements() / vocab_size_local_;
 
-  // 0. Mask out the padded part to -inf
-  int64_t vocab_start = static_cast<int64_t>(rank) * vocab_size_local_;
-  int64_t vocab_end = vocab_start + vocab_size_local_;
+  const int64_t vocab_start = static_cast<int64_t>(rank) * vocab_size_local_;
+  const int64_t vocab_end = vocab_start + vocab_size_local_;
+  const bool has_padding = vocab_end > vocab_size_original_;
+  std::shared_ptr<Tensor> valid_mask_local = nullptr;
+  std::shared_ptr<Tensor> logits_masked;
+  if (has_padding) {
+    auto col_ids =
+        nn::init::Arange(0, vocab_size_local_, DataType::kINT64, device);
+    auto global_ids =
+        tp_size > 1 ? col_ids->Add(static_cast<float>(vocab_start)) : col_ids;
+    valid_mask_local =
+        std::make_shared<Tensor>(
+            (global_ids < static_cast<float>(vocab_size_original_))
+                ->To(logits->Dtype()))
+            ->View({1, vocab_size_local_});
+    logits_masked = logits->MaskedFill(1 - valid_mask_local,
+                                       -std::numeric_limits<float>::infinity());
+    logits.reset();
+  } else {
+    logits_masked = std::move(logits);
+    // External backward kernels may unconditionally read the local mask.
+    if (!device.IsCUDA()) {
+      valid_mask_local =
+          std::make_shared<Tensor>(std::vector<int64_t>{1, vocab_size_local_},
+                                   logits_masked->Dtype(), device);
+      valid_mask_local->Fill(1.0f);
+    }
+  }
 
-  auto col_ids =
-      nn::init::Arange(0, vocab_size_local_, DataType::kINT64, device);
-  auto global_ids =
-      (tp_size > 1) ? col_ids->Add(static_cast<float>(vocab_start)) : col_ids;
-  auto valid_mask_local =
-      std::make_shared<Tensor>(
-          (global_ids < static_cast<float>(vocab_size_original_))
-              ->To(logits->Dtype()))
-          ->View({1, vocab_size_local_});
-
-  auto logits_masked = logits->MaskedFill(
-      1 - valid_mask_local, -std::numeric_limits<float>::infinity());
-
-  // 1. Calculate global max value
-  auto local_max = logits_masked->Max(-1);
-  auto global_max = local_max;
+  auto global_max = logits_masked->Max(-1);
   if (tp_size > 1) {
     tp_group->AllReduce(global_max, comm::ReduceOpType::kMax, false);
   }
   auto shifted = logits_masked->Sub(global_max->Unsqueeze(-1));
+  logits_masked.reset();
 
-  // 2. Prepare vocab range and mask
   std::shared_ptr<Tensor> target_mask;
   std::shared_ptr<Tensor> masked_target;
   if (tp_size > 1) {
@@ -1003,51 +1073,55 @@ std::vector<std::shared_ptr<Tensor>> VocabParallelCrossEntropy::Forward(
     masked_target = target;
   }
 
-  // 3, Calculate exp(shifted) and global sum_exp
-  auto exp_local = shifted->Exp();
-  auto sum_exp_local = exp_local->Sum(-1);
-  auto sum_exp =
-      (tp_size > 1) ? ReduceFromTPRegionFunc(sum_exp_local)[0] : sum_exp_local;
-
-  // 4. Perform Softmax (local shards but normalize globally).
-  auto softmax_local = exp_local->Div(sum_exp->Unsqueeze(-1));
-
-  // 5. Perform allreduce to get global predicted_logit
-  auto pred_local =
+  auto predicted =
       shifted->Gather(-1, masked_target->Unsqueeze(-1))->Squeeze(-1);
   if (tp_size > 1) {
-    pred_local = pred_local->MaskedFill(
-        std::make_shared<Tensor>(target_mask->To(pred_local->Dtype())), 0.0f);
+    predicted = predicted->MaskedFill(
+        std::make_shared<Tensor>(target_mask->To(predicted->Dtype())), 0.0f);
+    tp_group->AllReduce(predicted, comm::ReduceOpType::kSum, false);
   }
-  auto predicted =
-      (tp_size > 1) ? ReduceFromTPRegionFunc(pred_local)[0] : pred_local;
 
-  // 6. loss = log(sum_exp) - predicted_logit
+  std::shared_ptr<Tensor> sum_shifted_valid;
+  if (label_smoothing_ > 0.0f) {
+    auto shifted2d = shifted->View({rows_, vocab_size_local_});
+    if (!has_padding) {
+      sum_shifted_valid = shifted2d->Sum(-1);
+    } else {
+      // Exclude padded -inf logits before summing the smoothing term.
+      const int64_t valid_cols = std::clamp<int64_t>(
+          vocab_size_original_ - vocab_start, 0, vocab_size_local_);
+      if (valid_cols > 0) {
+        sum_shifted_valid = shifted2d->Narrow(1, 0, valid_cols)->Sum(-1);
+      } else {
+        sum_shifted_valid = std::make_shared<Tensor>(
+            std::vector<int64_t>{rows_}, shifted->Dtype(), device);
+        sum_shifted_valid->Fill(0.0f);
+      }
+    }
+    if (tp_size > 1) {
+      tp_group->AllReduce(sum_shifted_valid, comm::ReduceOpType::kSum, false);
+    }
+  }
+
+  auto exp_local = shifted->Exp();
+  shifted.reset();
+  auto sum_exp = exp_local->Sum(-1);
+  if (tp_size > 1) {
+    tp_group->AllReduce(sum_exp, comm::ReduceOpType::kSum, false);
+  }
+  auto softmax_local = exp_local->Div(sum_exp->Unsqueeze(-1));
+  exp_local.reset();
+
   auto log_sum_exp = sum_exp->Log();
   auto loss = log_sum_exp->Sub(predicted);
-
-  // 7. Apply label smoothing according to Megatron-LM.
-  // TODO(zbl): adjust smoothing coef according to vocab_size_original
   if (label_smoothing_ > 0.0f) {
-    // mean_logp over *valid tokens only*:
-    // mean_logp = (sum_i_in_valid shifted_i) / vocab_size_original_ -
-    // log_sum_exp
-    auto shifted2d = shifted->View({rows_, vocab_size_local_});
-    auto sum_shifted_valid_local = (shifted2d->Mul(valid_mask_local))->Sum(-1);
-
-    auto sum_shifted_valid =
-        (tp_size > 1) ? ReduceFromTPRegionFunc(sum_shifted_valid_local)[0]
-                      : sum_shifted_valid_local;
-
-    auto mean_logp =
-        sum_shifted_valid->Mul(1.f / static_cast<float>(vocab_size_original_))
-            ->Sub(log_sum_exp);
-
-    float smoothing = label_smoothing_;
-    loss = loss->Mul(1.0f - smoothing)->Sub(mean_logp->Mul(smoothing));
+    auto mean_logp = sum_shifted_valid->View(log_sum_exp->Dims())
+                         ->Mul(1.f / static_cast<float>(vocab_size_original_))
+                         ->Sub(log_sum_exp);
+    loss = loss->Mul(1.0f - label_smoothing_)
+               ->Sub(mean_logp->Mul(label_smoothing_));
   }
 
-  // 8. Save for backward
   ctx_.SaveForBackward(
       {softmax_local, target_mask, masked_target, valid_mask_local});
 
@@ -1055,7 +1129,7 @@ std::vector<std::shared_ptr<Tensor>> VocabParallelCrossEntropy::Forward(
 }
 
 std::vector<std::shared_ptr<Tensor>> VocabParallelCrossEntropy::Backward(
-    const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
+    const std::vector<std::shared_ptr<Tensor>>& grad_outputs) {
   CHECK_EQ(grad_outputs.size(), 1);
 
   auto grad_output = grad_outputs[0];
@@ -1075,7 +1149,7 @@ std::vector<std::shared_ptr<Tensor>> VocabParallelCrossEntropy::Backward(
 }
 
 std::vector<std::shared_ptr<Tensor>> VocabParallelCrossEntropyLoss::Forward(
-    const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
+    const std::vector<std::shared_ptr<Tensor>>& input_tensors) {
   CHECK_EQ(input_tensors.size(), 2);
   auto logits = input_tensors[0];
   auto target = input_tensors[1];

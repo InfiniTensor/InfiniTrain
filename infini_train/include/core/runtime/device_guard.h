@@ -1,7 +1,6 @@
 #pragma once
 
-#include <stddef.h>
-
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <unordered_map>
@@ -156,6 +155,13 @@ class DeviceGuardImpl {
   virtual void ResetMemPoolHighWatermarks(Device device) const;
 
   virtual std::pair<size_t, size_t> GetMemPoolPeakMB(Device device) const;
+
+  // True if MemcpyAsync(kH2D) consumes this source before returning.
+  // Backends that may read it later require a stream synchronization.
+  virtual bool StagesHostCopy(const void *src) const;
+
+  // FreeAsync on the current stream respects dependencies queued on it.
+  virtual bool SupportsStreamOrderedMemory() const;
 };
 
 //

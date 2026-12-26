@@ -9,6 +9,14 @@
 
 #include "glog/logging.h"
 
+#if defined(__CUDACC__) && defined(__CUDACC_VER_MAJOR__) &&                   \
+    __CUDACC_VER_MAJOR__ >= 12 && !defined(__HPCC__) && !defined(__MACA__) && \
+    !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
+#define INFINITRAIN_GRID_CONSTANT __grid_constant__
+#else
+#define INFINITRAIN_GRID_CONSTANT
+#endif
+
 namespace infini_train::common::cuda {
 
 inline size_t ChooseBlockSize(size_t num_elements) {

@@ -1,17 +1,16 @@
-#include <stdint.h>
-
 #include <algorithm>
+#include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <limits>
 #include <memory>
 #include <numeric>
 #include <vector>
 
-#include "glog/logging.h"
-
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/layout.h"
 #include "infini_train/include/tensor.h"
 
 namespace infini_train::kernels::cpu {
@@ -20,9 +19,13 @@ std::shared_ptr<Tensor> ReduceOpForward(
     const bool keep_dim,
     const std::function<float(const float *, int64_t)> &reduce_fn) {
   const auto &input_dims = input->Dims();
-  int64_t actual_dim = dim < 0 ? dim + input_dims.size() : dim;
-  CHECK_GE(actual_dim, 0);
-  CHECK_LT(actual_dim, input_dims.size());
+  const auto actual_dim =
+      layout::NormalizeDim(dim, std::max<size_t>(1, input_dims.size()));
+  if (input_dims.empty()) {
+    auto output = std::make_shared<Tensor>(input_dims, DataType::kFLOAT32);
+    output->CopyFrom(*input);
+    return output;
+  }
 
   std::vector<int64_t> output_dims = input_dims;
   if (keep_dim) {
@@ -32,21 +35,30 @@ std::shared_ptr<Tensor> ReduceOpForward(
   }
 
   auto output = std::make_shared<Tensor>(output_dims, DataType::kFLOAT32);
+  if (!output->NumElements()) return output;
 
   int64_t N =
-      std::accumulate(input_dims.begin(), input_dims.begin() + actual_dim, 1,
-                      std::multiplies<int64_t>());
+      std::accumulate(input_dims.begin(), input_dims.begin() + actual_dim,
+                      int64_t{1}, std::multiplies<int64_t>());
   int64_t H = input_dims[actual_dim];
-  int64_t W = std::accumulate(input_dims.begin() + actual_dim + 1,
-                              input_dims.end(), 1, std::multiplies<int64_t>());
+  int64_t W =
+      std::accumulate(input_dims.begin() + actual_dim + 1, input_dims.end(),
+                      int64_t{1}, std::multiplies<int64_t>());
 
   const float *input_ptr = static_cast<const float *>(input->DataPtr());
   float *output_ptr = static_cast<float *>(output->DataPtr());
 
+  std::vector<float> segment_buffer(H);
   for (int64_t n = 0; n < N; ++n) {
     for (int64_t w = 0; w < W; ++w) {
-      const float *segment = &input_ptr[(n * H) * W + w];
-      output_ptr[n * W + w] = reduce_fn(segment, H);
+      if (H && input->IsContiguous() && W == 1) {
+        output_ptr[n * W + w] = reduce_fn(input_ptr + n * H, H);
+      } else {
+        for (int64_t h = 0; h < H; ++h)
+          segment_buffer[h] =
+              input_ptr[input->ElementOffset((n * H + h) * W + w)];
+        output_ptr[n * W + w] = reduce_fn(segment_buffer.data(), H);
+      }
     }
   }
 
@@ -58,21 +70,23 @@ std::shared_ptr<Tensor> ReduceOpBackwardMask(
     const std::shared_ptr<Tensor> &grad_output,
     const std::shared_ptr<Tensor> &reduced,
     const std::vector<int64_t> &input_dims, const int64_t dim,
-    const bool keep_dim, const std::function<bool(float, float)> &mask_fn) {
-  std::vector<int64_t> grad_output_dims = grad_output->Dims();
-  int64_t actual_dim = dim < 0 ? dim + input_dims.size() : dim;
-  if (!keep_dim) {
-    grad_output_dims.insert(grad_output_dims.begin() + actual_dim, 1);
-  }
-
+    const bool keep_dim) {
+  const auto actual_dim =
+      layout::NormalizeDim(dim, std::max<size_t>(1, input_dims.size()));
   auto grad_input = std::make_shared<Tensor>(input_dims, DataType::kFLOAT32);
+  if (input_dims.empty()) {
+    grad_input->CopyFrom(*grad_output);
+    return grad_input;
+  }
+  if (!grad_input->NumElements()) return grad_input;
 
   int64_t N =
-      std::accumulate(input_dims.begin(), input_dims.begin() + actual_dim, 1,
-                      std::multiplies<int64_t>());
+      std::accumulate(input_dims.begin(), input_dims.begin() + actual_dim,
+                      int64_t{1}, std::multiplies<int64_t>());
   int64_t H = input_dims[actual_dim];
-  int64_t W = std::accumulate(input_dims.begin() + actual_dim + 1,
-                              input_dims.end(), 1, std::multiplies<int64_t>());
+  int64_t W =
+      std::accumulate(input_dims.begin() + actual_dim + 1, input_dims.end(),
+                      int64_t{1}, std::multiplies<int64_t>());
 
   const float *input_ptr = static_cast<const float *>(input->DataPtr());
   const float *grad_output_ptr =
@@ -83,13 +97,15 @@ std::shared_ptr<Tensor> ReduceOpBackwardMask(
   for (int64_t n = 0; n < N; ++n) {
     for (int64_t w = 0; w < W; ++w) {
       int64_t reduced_idx = n * W + w;
-      float target = reduced_ptr[reduced_idx];
+      float target = reduced_ptr[reduced->ElementOffset(reduced_idx)];
 
       for (int64_t h = 0; h < H; ++h) {
         int64_t input_idx = (n * H + h) * W + w;
-        float value = input_ptr[input_idx];
+        float value = input_ptr[input->ElementOffset(input_idx)];
         grad_input_ptr[input_idx] =
-            (value == target) ? grad_output_ptr[reduced_idx] : 0.0f;
+            (value == target)
+                ? grad_output_ptr[grad_output->ElementOffset(reduced_idx)]
+                : 0.0f;
       }
     }
   }
@@ -101,18 +117,22 @@ std::shared_ptr<Tensor> ReduceOpBackward(
     const std::shared_ptr<Tensor> &grad_output,
     const std::vector<int64_t> &input_dims, const int64_t dim,
     const bool keep_dim, const std::function<float(float, int64_t)> &scale_fn) {
-  int64_t actual_dim = dim < 0 ? dim + input_dims.size() : dim;
-  CHECK_GE(actual_dim, 0);
-  CHECK_LT(actual_dim, input_dims.size());
-
+  const auto actual_dim =
+      layout::NormalizeDim(dim, std::max<size_t>(1, input_dims.size()));
   auto grad_input = std::make_shared<Tensor>(input_dims, DataType::kFLOAT32);
+  if (input_dims.empty()) {
+    grad_input->CopyFrom(*grad_output);
+    return grad_input;
+  }
+  if (!grad_input->NumElements()) return grad_input;
 
   int64_t N =
-      std::accumulate(input_dims.begin(), input_dims.begin() + actual_dim, 1,
-                      std::multiplies<int64_t>());
+      std::accumulate(input_dims.begin(), input_dims.begin() + actual_dim,
+                      int64_t{1}, std::multiplies<int64_t>());
   int64_t H = input_dims[actual_dim];
-  int64_t W = std::accumulate(input_dims.begin() + actual_dim + 1,
-                              input_dims.end(), 1, std::multiplies<int64_t>());
+  int64_t W =
+      std::accumulate(input_dims.begin() + actual_dim + 1, input_dims.end(),
+                      int64_t{1}, std::multiplies<int64_t>());
 
   const float *grad_output_ptr =
       static_cast<const float *>(grad_output->DataPtr());
@@ -123,7 +143,8 @@ std::shared_ptr<Tensor> ReduceOpBackward(
       for (int64_t w = 0; w < W; ++w) {
         int64_t output_idx = n * W + w;
         int64_t input_idx = (n * H + h) * W + w;
-        grad_input_ptr[input_idx] = scale_fn(grad_output_ptr[output_idx], H);
+        grad_input_ptr[input_idx] = scale_fn(
+            grad_output_ptr[grad_output->ElementOffset(output_idx)], H);
       }
     }
   }
@@ -186,9 +207,8 @@ std::shared_ptr<Tensor> MaxBackward(const std::shared_ptr<Tensor> &grad_output,
                                     const std::shared_ptr<Tensor> &input,
                                     const std::shared_ptr<Tensor> &reduced,
                                     const int64_t dim, bool keep_dim) {
-  return ReduceOpBackwardMask(
-      input, grad_output, reduced, input->Dims(), dim, keep_dim,
-      [](float val, float current) { return val > current; });
+  return ReduceOpBackwardMask(input, grad_output, reduced, input->Dims(), dim,
+                              keep_dim);
 }
 
 std::shared_ptr<Tensor> MinForward(const std::shared_ptr<Tensor> &input,
@@ -207,16 +227,16 @@ std::shared_ptr<Tensor> MinBackward(const std::shared_ptr<Tensor> &grad_output,
                                     const std::shared_ptr<Tensor> &input,
                                     const std::shared_ptr<Tensor> &reduced,
                                     const int64_t dim, bool keep_dim) {
-  return ReduceOpBackwardMask(
-      input, grad_output, reduced, input->Dims(), dim, keep_dim,
-      [](float val, float current) { return val < current; });
+  return ReduceOpBackwardMask(input, grad_output, reduced, input->Dims(), dim,
+                              keep_dim);
 }
 
 }  // namespace infini_train::kernels::cpu
 
-#define REGISTER_CPU_REDUCTION_KERNEL(kernel_name)                     \
-  REGISTER_KERNEL(infini_train::Device::DeviceType::kCPU, kernel_name, \
-                  infini_train::kernels::cpu::kernel_name)
+#define REGISTER_CPU_REDUCTION_KERNEL(kernel_name)         \
+  REGISTER_KERNEL_WITH_CAPABILITIES(                       \
+      infini_train::Device::DeviceType::kCPU, kernel_name, \
+      infini_train::kernels::cpu::kernel_name, true, true)
 
 REGISTER_CPU_REDUCTION_KERNEL(MeanForward)
 REGISTER_CPU_REDUCTION_KERNEL(MeanBackward)

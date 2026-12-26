@@ -5,9 +5,21 @@
 #include <tuple>
 
 #include "infini_train/include/device.h"
-#include "infini_train/include/tensor.h"
 
 namespace infini_train {
+
+class Tensor;
+
+namespace nn {
+
+std::shared_ptr<Tensor> RotaryCoefficientRows(
+    const std::shared_ptr<Tensor> &freqs);
+bool UseFiveDimensionalGQA(const Tensor &q);
+// Cast before expanding KV heads so matmul retains the broadcast strides.
+std::shared_ptr<Tensor> AutocastGQAOperand(const std::shared_ptr<Tensor> &x);
+
+}  // namespace nn
+
 // RoPE helper method
 std::shared_ptr<Tensor> PrecomputeFreqsCis(int64_t dim, int64_t end,
                                            float theta = 10000.0f,

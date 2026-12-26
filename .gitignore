@@ -7,4 +7,5 @@ build/
 *.records.log.rank*
 
 __pycache__/
+*.py[cod]
 /data/

@@ -1,5 +1,4 @@
-#include <stddef.h>
-
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <type_traits>
@@ -41,11 +40,32 @@ class IndexDataset : public Dataset {
   size_t size_ = 0;
 };
 
+class StridedDataset final : public Dataset {
+ public:
+  size_t Size() const override { return 2; }
+  std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> operator[](
+      size_t idx) const override {
+    const auto n = static_cast<int64_t>(4 * idx);
+    auto base =
+        std::make_shared<Tensor>(std::vector<int64_t>{4}, DataType::kINT64);
+    auto *data = static_cast<int64_t *>(base->DataPtr());
+    for (int64_t i = 0; i < 4; ++i) data[i] = n + i;
+    return {base->Slice(0, 0, 4, 2), base->Slice(0, 1, 4, 2)};
+  }
+};
+
 std::vector<int64_t> TensorValues(const std::shared_ptr<Tensor> &tensor) {
   const auto *data = static_cast<const int64_t *>(tensor->DataPtr());
   return std::vector<int64_t>(data, data + tensor->NumElements());
 }
 }  // namespace
+
+TEST(DataLoaderTest, StacksStridedSamplesInLogicalOrder) {
+  DataLoader loader(std::make_shared<StridedDataset>(), 2);
+  const auto [data, labels] = *loader.begin();
+  EXPECT_EQ(TensorValues(data), (std::vector<int64_t>{0, 2, 4, 6}));
+  EXPECT_EQ(TensorValues(labels), (std::vector<int64_t>{1, 3, 5, 7}));
+}
 
 TEST(DataLoaderTest, RejectsInvalidConstructorArguments) {
   EXPECT_DEATH({ DataLoader loader(nullptr, 2); }, "dataset must not be null");

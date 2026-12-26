@@ -1,21 +1,29 @@
-#include <stddef.h>
-#include <stdint.h>
-
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <initializer_list>
 #include <memory>
+#include <stdexcept>
 #include <vector>
 
 #include "gtest/gtest.h"
 
 #include "infini_train/include/autograd/activations.h"
 #include "infini_train/include/autograd/elementwise.h"
+#include "infini_train/include/autograd/function.h"
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
+#include "infini_train/include/layout_config.h"
 #include "infini_train/include/tensor.h"
 
+#include "infini_train/src/tensor_access.h"
+#include "tests/common/layout_test_support.h"
 #include "tests/common/test_utils.h"
+
+namespace infini_train {
+class HookHandle;
+}
 
 using namespace infini_train;
 
@@ -87,8 +95,80 @@ TEST_P(AutogradElementwiseBackwardTest, SwiGLUForwardBackward) {
   test::ExpectTensorNear(grad_inputs[0], expected_grad, 1e-5f);
 }
 
+TEST_P(AutogradElementwiseBackwardTest, SwiGLURejectsInvalidShapes) {
+  auto fn = std::make_shared<autograd::SwiGLU>();
+  auto make = [&](std::vector<int64_t> dims) {
+    auto tensor =
+        std::make_shared<Tensor>(dims, DataType::kFLOAT32, GetDevice());
+    tensor->Fill(1.f);
+    return tensor;
+  };
+  EXPECT_THROW(fn->Forward({make({})}), std::invalid_argument);
+  EXPECT_THROW(fn->Forward({make({2, 3})}), std::invalid_argument);
+  fn->Apply({make({2, 6})});
+  EXPECT_THROW(fn->Backward({make({3, 2})}), std::invalid_argument);
+}
+
+TEST_P(AutogradElementwiseBackwardTest, SwiGLUReusesOnlyPrivateSavedInputs) {
+  const auto device = GetDevice();
+  SKIP_CPU();
+  REQUIRE_LAYOUT_SUPPORT({"Fill", "AddScalarForward", "AddScalarBackward",
+                          "SwiGLUForward", "SwiGLUBackward",
+                          test::Writes("SwiGLUBackwardInPlace", 0)});
+  enum class Owner { kPrivate, kCaller, kAlias, kPostHook, kForced };
+  for (auto owner : {Owner::kPrivate, Owner::kCaller, Owner::kAlias,
+                     Owner::kPostHook, Owner::kForced}) {
+    SCOPED_TRACE(static_cast<int>(owner));
+    LayoutConfigGuard guard(owner == Owner::kForced, false);
+    auto x = std::make_shared<Tensor>(std::vector<int64_t>{2, 8},
+                                      DataType::kFLOAT32, device);
+    x->Fill(0.5f);
+    x->RequiresGrad();
+    auto packed = x->Add(0.5f);
+    auto storage = TensorAccess::WeakStorage(*packed);
+    const auto version = packed->Version();
+    bool observed = false;
+    auto observe = packed->grad_fn()->RegisterBackwardPreHook(
+        [&](autograd::Function *, const auto &grads) {
+          observed = true;
+          EXPECT_EQ(grads.at(0)->Storage() == storage.lock().get(),
+                    owner == Owner::kPrivate);
+        });
+    auto fn = std::make_shared<autograd::SwiGLU>();
+    auto output = fn->Apply({packed})[0];
+    std::shared_ptr<HookHandle> post;
+    if (owner == Owner::kPostHook)
+      post = fn->RegisterBackwardPostHook(
+          [&](autograd::Function *, const auto &, const auto &grads) {
+            ASSERT_EQ(grads.size(), 1u);
+            ASSERT_NE(storage.lock(), nullptr);
+            EXPECT_EQ(storage.lock()->Version(), version);
+          });
+    std::shared_ptr<Tensor> retained;
+    if (owner == Owner::kCaller) retained = packed;
+    if (owner == Owner::kAlias) retained = packed->Detach();
+    packed.reset();
+    auto upstream =
+        std::make_shared<Tensor>(output->Dims(), output->Dtype(), device);
+    upstream->Fill(1);
+    output->Backward(upstream);
+    EXPECT_TRUE(observed);
+    if (retained) {
+      EXPECT_EQ(retained->Version(), version);
+      test::ExpectTensorNear(retained, 1.f, 0.f);
+    }
+    const float s = 1.f / (1.f + std::exp(-1.f));
+    std::vector<float> expected(16, s);
+    for (int i = 0; i < 16; ++i)
+      if (i % 8 < 4) expected[i] *= 2.f - s;
+    test::ExpectTensorNear(x->grad(), expected, 1e-6f);
+  }
+}
+
 TEST_P(AutogradElementwiseBackwardTest, SwiGLUAutocastBackward) {
   SKIP_CPU();
+  REQUIRE_LAYOUT_SUPPORT({"Cast", "SwiGLUForward", "SwiGLUBackward"},
+                         DataType::kBFLOAT16);
   const std::vector<int64_t> input_dims{1, 4};
   const std::vector<float> input_values{0.5f, -1.0f, 1.0f, -0.5f};
   const std::vector<float> grad_values{2.0f, -0.25f};
@@ -236,6 +316,8 @@ TEST_P(AutogradElementwiseBackwardTest,
 TEST_P(AutogradElementwiseBackwardTest,
        BFloat16MulBroadcastBackwardLargeBlock) {
   SKIP_CPU();
+  REQUIRE_LAYOUT_SUPPORT({"Fill", "MulForward", "MulBackward"},
+                         DataType::kBFLOAT16);
   auto a = std::make_shared<Tensor>(std::vector<int64_t>{512, 8192},
                                     DataType::kBFLOAT16, GetDevice(), true);
   a->Fill(2.0f);

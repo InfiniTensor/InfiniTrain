@@ -1,249 +1,140 @@
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <vector>
+
+#include <cuda_runtime.h>
+
 #include "glog/logging.h"
 
-#include "infini_train/include/common/common.h"
 #include "infini_train/include/common/cuda/common_cuda.h"
 #include "infini_train/include/core/runtime/device_guard.h"
+#include "infini_train/include/datatype.h"
+#include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/dtype_dispatch.h"
+#include "infini_train/include/layout.h"
 #include "infini_train/include/tensor.h"
 
 #include "infini_train/src/core/runtime/cuda/cuda_dispatch.h"
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
+#include "infini_train/src/kernels/cuda/common/layout_cuda.cuh"
 
 namespace infini_train::kernels::cuda {
-template <typename T>
-__global__ void GatherForwardKernel(
-    const T *__restrict__ input, const int64_t *__restrict__ norm_index,
-    T *__restrict__ output, const int64_t *__restrict__ out_dims,
-    const int64_t *__restrict__ in_strides,
-    const int64_t *__restrict__ out_strides, int num_dims, int gather_dim,
-    int64_t dim_size_gather, int64_t total_elements) {
-  int64_t out_idx = blockIdx.x * blockDim.x + threadIdx.x;
-  if (out_idx >= total_elements) {
-    return;
-  }
+namespace {
 
-  // Normalize like PyTorch: allow negative, clamp to [0, dim_size_gather-1]
-  int64_t gather_j = norm_index[out_idx];
-  gather_j = (gather_j < 0) ? (gather_j + dim_size_gather) : gather_j;
-  if (gather_j < 0) {
-    gather_j = 0;
+template <typename T, bool backward, bool strided, typename Layout>
+__global__ void GatherKernel(const T *src, const int64_t *index, T *out,
+                             const INFINITRAIN_GRID_CONSTANT Layout layout,
+                             int64_t extent, int64_t gather_stride,
+                             int64_t total) {
+  for (int64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < total;
+       i += gridDim.x * blockDim.x) {
+    int64_t base, idx = i, grad = i;
+    if constexpr (strided) {
+      if constexpr (backward) {
+        CudaOffsets3(i, layout.ndim, layout.out_strides, layout.a_strides,
+                     layout.b_strides, layout.c_strides, base, idx, grad);
+      } else {
+        CudaOffsets2(i, layout.ndim, layout.out_strides, layout.a_strides,
+                     layout.b_strides, base, idx);
+      }
+    } else {
+      base = CudaOffset(i, layout.ndim, layout.out_strides, layout.in_strides);
+    }
+    auto j = index[idx];
+    if (j < 0) j += extent;
+    if (j < 0) j = 0;
+    if (j >= extent) j = extent - 1;
+    const auto pos = base + j * gather_stride;
+    if constexpr (backward)
+      atomicAdd(out + pos, src[grad]);
+    else
+      out[i] = src[pos];
   }
-  if (gather_j >= dim_size_gather) {
-    gather_j = dim_size_gather - 1;
-  }
-
-  int64_t in_linear = 0, tmp = out_idx;
-#pragma unroll
-  for (int d = 0; d < num_dims; ++d) {
-    int64_t coord = tmp / out_strides[d];
-    tmp -= coord * out_strides[d];
-    in_linear += ((d == gather_dim) ? gather_j : coord) * in_strides[d];
-  }
-  output[out_idx] = input[in_linear];
 }
+
+template <bool backward>
+std::shared_ptr<Tensor> Gather(const Tensor &src, const Tensor &index,
+                               int64_t dim,
+                               const std::vector<int64_t> &in_dims) {
+  const auto &idx_dims = index.Dims();
+  CHECK_EQ(in_dims.size(), idx_dims.size());
+  CHECK(src.GetDevice() == index.GetDevice());
+  CHECK(index.Dtype() == DataType::kINT64);
+  dim = layout::NormalizeDim(dim, in_dims.size());
+  for (size_t d = 0; d < in_dims.size(); ++d) {
+    if (d != static_cast<size_t>(dim)) CHECK_LE(idx_dims[d], in_dims[d]);
+  }
+  if constexpr (backward) CHECK(src.Dims() == idx_dims);
+  const auto device = src.GetDevice();
+  auto result = std::make_shared<Tensor>(backward ? in_dims : idx_dims,
+                                         src.Dtype(), device);
+  if (!result->NumElements()) return result;
+  if constexpr (backward) result->Fill(0.f);
+  const int64_t total = index.NumElements();
+  if (!total) return result;
+  const auto extent = in_dims[dim];
+  CHECK_GT(extent, 0);
+
+  // The indirect coordinate is added after decoding all other coordinates.
+  auto base_strides = backward ? result->Strides() : src.Strides();
+  const auto gather_stride = base_strides[dim];
+  base_strides[dim] = 0;
+  const auto stream =
+      static_cast<core::cuda::CudaStream *>(
+          core::GetDeviceGuardImpl(device.type())->GetStream(device))
+          ->cuda_stream();
+  constexpr int kThreads = 256;
+  const int blocks = std::min<int64_t>(1 + (total - 1) / kThreads, 65535);
+  core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
+      src.Dtype(),
+      [&]<typename T>() {
+        auto launch = [&]<bool strided, typename Layout>(const Layout &layout) {
+          GatherKernel<T, backward, strided><<<blocks, kThreads, 0, stream>>>(
+              static_cast<const T *>(src.DataPtr()),
+              static_cast<const int64_t *>(index.DataPtr()),
+              static_cast<T *>(result->DataPtr()), layout, extent,
+              gather_stride, total);
+          CUDA_CHECK(cudaGetLastError());
+        };
+        if (src.IsContiguous() && index.IsContiguous()) {
+          launch.template operator()<false>(
+              MakeCudaUnaryLayout(idx_dims, base_strides));
+        } else if constexpr (backward) {
+          launch.template operator()<true>(MakeCudaTernaryLayout(
+              idx_dims, base_strides, index.Strides(), src.Strides()));
+        } else {
+          launch.template operator()<true>(
+              MakeCudaBinaryLayout(idx_dims, base_strides, index.Strides()));
+        }
+      },
+      "CUDA Gather");
+  return result;
+}
+
+}  // namespace
 
 std::shared_ptr<Tensor> GatherForward(const std::shared_ptr<Tensor> &input,
                                       const std::shared_ptr<Tensor> &index,
                                       int64_t dim) {
-  const auto &in_dims = input->Dims();
-  const auto &idx_dims = index->Dims();
-  CHECK_EQ(in_dims.size(), idx_dims.size());
-  CHECK(input->GetDevice().type() == index->GetDevice().type());
-  CHECK(input->GetDevice().index() == index->GetDevice().index());
-
-  const int64_t num_dims = in_dims.size();
-  if (dim < 0) {
-    dim += num_dims;
-  }
-  CHECK_GE(dim, 0);
-  CHECK_LT(dim, num_dims);
-
-  // NOTE(zbl): Assume index to be int64 Tensors
-  CHECK(index->Dtype() == DataType::kINT64);
-
-  for (int d = 0; d < num_dims; ++d) {
-    if (d == dim) {
-      continue;
-    }
-    // Align with PyTorch semantics: index.size(d) <= input.size(d) for d != dim
-    CHECK_LE(idx_dims[d], in_dims[d])
-        << "index.size(" << d << ") must be <= input.size(" << d
-        << ") on non-gather dims";
-  }
-
-  const auto device = input->GetDevice();
-  const auto &stream = dynamic_cast<infini_train::core::cuda::CudaStream *>(
-                           infini_train::core::GetDeviceGuardImpl(device.type())
-                               ->GetStream(device))
-                           ->cuda_stream();
-
-  auto dtype = input->Dtype();
-  auto out = std::make_shared<Tensor>(idx_dims, dtype, device);
-
-  auto in_strides = ComputeStrides(in_dims);
-  auto out_strides = ComputeStrides(idx_dims);
-  const int64_t total_elements = index->NumElements();
-
-  const int64_t gather_dim_size = in_dims[dim];
-
-  int64_t *dev_buf = nullptr;
-  CUDA_CHECK(
-      cudaMallocAsync(&dev_buf, (3 * num_dims) * sizeof(int64_t), stream));
-  int64_t *out_dims_dev = dev_buf + 0 * num_dims;
-  int64_t *in_strides_dev = dev_buf + 1 * num_dims;
-  int64_t *out_strides_dev = dev_buf + 2 * num_dims;
-
-  CUDA_CHECK(cudaMemcpyAsync(out_dims_dev, idx_dims.data(),
-                             num_dims * sizeof(int64_t), cudaMemcpyHostToDevice,
-                             stream));
-  CUDA_CHECK(cudaMemcpyAsync(in_strides_dev, in_strides.data(),
-                             num_dims * sizeof(int64_t), cudaMemcpyHostToDevice,
-                             stream));
-  CUDA_CHECK(cudaMemcpyAsync(out_strides_dev, out_strides.data(),
-                             num_dims * sizeof(int64_t), cudaMemcpyHostToDevice,
-                             stream));
-
-  const int threads = 256;
-  const int blocks = (total_elements + threads - 1) / threads;
-
-  core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
-      dtype,
-      [=]<typename T>() {
-        GatherForwardKernel<T><<<blocks, threads, 0, stream>>>(
-            static_cast<const T *>(input->DataPtr()),
-            static_cast<const int64_t *>(index->DataPtr()),
-            static_cast<T *>(out->DataPtr()), out_dims_dev, in_strides_dev,
-            out_strides_dev, (int)num_dims, (int)dim, gather_dim_size,
-            total_elements);
-      },
-      "CUDA GatherForward");
-
-  CUDA_CHECK(cudaFreeAsync(dev_buf, stream));
-  return out;
-}
-
-template <typename T>
-__global__ void GatherBackwardKernel(
-    const T *__restrict__ grad_output, const int64_t *__restrict__ index,
-    T *__restrict__ grad_input, const int64_t *__restrict__ out_dims,
-    const int64_t *__restrict__ in_strides,
-    const int64_t *__restrict__ out_strides, int num_dims, int gather_dim,
-    int64_t dim_size_gather, int64_t total_elements) {
-  int64_t out_idx = blockIdx.x * blockDim.x + threadIdx.x;
-  if (out_idx >= total_elements) {
-    return;
-  }
-
-  int64_t gather_j = index[out_idx];
-  gather_j = (gather_j < 0) ? (gather_j + dim_size_gather) : gather_j;
-  if (gather_j < 0) {
-    gather_j = 0;
-  }
-  if (gather_j >= dim_size_gather) {
-    gather_j = dim_size_gather - 1;
-  }
-
-  int64_t in_linear = 0;
-  int64_t tmp = out_idx;
-#pragma unroll
-  for (int d = 0; d < num_dims; ++d) {
-    int64_t coord = tmp / out_strides[d];
-    tmp -= coord * out_strides[d];
-    if (d == gather_dim) {
-      in_linear += gather_j * in_strides[d];
-    } else {
-      in_linear += coord * in_strides[d];
-    }
-  }
-  atomicAdd(&grad_input[in_linear], grad_output[out_idx]);
+  return Gather<false>(*input, *index, dim, input->Dims());
 }
 
 std::shared_ptr<Tensor> GatherBackward(
     const std::shared_ptr<Tensor> &grad_output,
     const std::shared_ptr<Tensor> &index, int64_t dim,
     const std::vector<int64_t> &input_dims) {
-  const auto &in_dims = input_dims;
-  const auto &idx_dims = index->Dims();
-  CHECK_EQ(in_dims.size(), idx_dims.size());
-  const int64_t num_dims = in_dims.size();
-  if (dim < 0) {
-    dim += num_dims;
-  }
-  CHECK_GE(dim, 0);
-  CHECK_LT(dim, num_dims);
-
-  // NOTE(zbl): Assume index to be int64 Tensors
-  CHECK(index->Dtype() == DataType::kINT64);
-
-  for (int d = 0; d < num_dims; ++d) {
-    if (d == dim) {
-      continue;
-    }
-    CHECK_EQ(in_dims[d], idx_dims[d]);
-  }
-
-  auto dtype = grad_output->Dtype();
-  auto grad_input =
-      std::make_shared<Tensor>(in_dims, dtype, grad_output->GetDevice());
-  grad_input->Fill(0.0);
-
-  auto in_strides = ComputeStrides(in_dims);
-  auto out_strides = ComputeStrides(idx_dims);
-  const int64_t total_elements = std::accumulate(
-      idx_dims.begin(), idx_dims.end(), (int64_t)1, std::multiplies<int64_t>{});
-  const int64_t gather_dim_size = in_dims[dim];
-
-  int64_t *dev_buf = nullptr;
-  const size_t n_out = idx_dims.size();
-  const size_t n_in_strides = in_dims.size();
-  const size_t n_out_strides = idx_dims.size();
-  const size_t total_i64 = n_out + n_in_strides + n_out_strides;
-
-  auto device = grad_output->GetDevice();
-  const auto &stream = dynamic_cast<infini_train::core::cuda::CudaStream *>(
-                           infini_train::core::GetDeviceGuardImpl(device.type())
-                               ->GetStream(device))
-                           ->cuda_stream();
-
-  CUDA_CHECK(cudaMallocAsync(&dev_buf, total_i64 * sizeof(int64_t), stream));
-  int64_t *out_dims_dev = dev_buf;
-  int64_t *in_strides_dev = out_dims_dev + n_out;
-  int64_t *out_strides_dev = in_strides_dev + n_in_strides;
-
-  CUDA_CHECK(cudaMemcpyAsync(out_dims_dev, idx_dims.data(),
-                             n_out * sizeof(int64_t), cudaMemcpyHostToDevice,
-                             stream));
-  CUDA_CHECK(cudaMemcpyAsync(in_strides_dev, in_strides.data(),
-                             n_in_strides * sizeof(int64_t),
-                             cudaMemcpyHostToDevice, stream));
-  CUDA_CHECK(cudaMemcpyAsync(out_strides_dev, out_strides.data(),
-                             n_out_strides * sizeof(int64_t),
-                             cudaMemcpyHostToDevice, stream));
-
-  const int threads = 256;
-  const int blocks = (int)((total_elements + threads - 1) / threads);
-
-  core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
-      dtype,
-      [=]<typename T>() {
-        GatherBackwardKernel<T><<<blocks, threads, 0, stream>>>(
-            static_cast<const T *>(grad_output->DataPtr()),
-            static_cast<const int64_t *>(index->DataPtr()),
-            static_cast<T *>(grad_input->DataPtr()), out_dims_dev,
-            in_strides_dev, out_strides_dev, (int)num_dims, (int)dim,
-            gather_dim_size, total_elements);
-      },
-      "CUDA GatherBackward");
-
-  CUDA_CHECK(cudaFreeAsync(dev_buf, stream));
-  return grad_input;
+  return Gather<true>(*grad_output, *index, dim, input_dims);
 }
 
 }  // namespace infini_train::kernels::cuda
 
-#define REGISTER_CUDA_GATHER_KERNEL(kernel_name)                        \
-  REGISTER_KERNEL(infini_train::Device::DeviceType::kCUDA, kernel_name, \
-                  infini_train::kernels::cuda::kernel_name)
+#define REGISTER_CUDA_GATHER_KERNEL(kernel_name)            \
+  REGISTER_KERNEL_WITH_CAPABILITIES(                        \
+      infini_train::Device::DeviceType::kCUDA, kernel_name, \
+      infini_train::kernels::cuda::kernel_name, true, false)
 
 REGISTER_CUDA_GATHER_KERNEL(GatherForward)
 REGISTER_CUDA_GATHER_KERNEL(GatherBackward)

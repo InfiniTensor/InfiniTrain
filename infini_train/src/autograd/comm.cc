@@ -1,16 +1,63 @@
 #include "infini_train/include/autograd/comm.h"
 
+#include <cstddef>
+#include <limits>
 #include <memory>
 #include <ostream>
+#include <stdexcept>
 #include <vector>
 
 #include "glog/logging.h"
 
+#include "infini_train/include/datatype.h"
+#include "infini_train/include/layout.h"
 #include "infini_train/include/nn/parallel/process_group.h"
 #include "infini_train/include/nn/parallel/reduce_op_type.h"
 #include "infini_train/include/tensor.h"
 
 namespace infini_train::autograd::comm {
+namespace {
+
+std::vector<OutputMetadata> OutputMetadataFor(
+    const std::vector<std::shared_ptr<Tensor>> &outputs) {
+  std::vector<OutputMetadata> metadata;
+  metadata.reserve(outputs.size());
+  for (const auto &output : outputs) {
+    metadata.push_back({output->Dims(), output->Dtype(), output->GetDevice()});
+  }
+  return metadata;
+}
+
+std::vector<std::shared_ptr<Tensor>> CompleteGradients(
+    std::vector<std::shared_ptr<Tensor>> grads,
+    const std::vector<OutputMetadata> &metadata, size_t inputs_per_rank) {
+  CHECK_EQ(grads.size(), metadata.size());
+  for (size_t i = 0; i < grads.size(); ++i) {
+    const auto &[dims, dtype, device] = metadata[i];
+    if (!grads[i]) {
+      grads[i] = std::make_shared<Tensor>(dims, dtype, device);
+      grads[i]->Fill(0.0f);
+    } else {
+      CHECK(grads[i]->Dims() == dims && grads[i]->GetDevice() == device);
+    }
+  }
+  // Each collective needs one dtype per input across all participating ranks.
+  // Preserve wider upstream gradients from mixed-precision GEMMs.
+  CHECK_GT(inputs_per_rank, 0);
+  CHECK_EQ(grads.size() % inputs_per_rank, 0);
+  for (size_t j = 0; j < inputs_per_rank && j < grads.size(); ++j) {
+    auto dtype = grads[j]->Dtype();
+    for (size_t i = j + inputs_per_rank; i < grads.size(); i += inputs_per_rank)
+      dtype = PromoteDataTypes(dtype, grads[i]->Dtype());
+    for (size_t i = j; i < grads.size(); i += inputs_per_rank) {
+      if (grads[i]->Dtype() != dtype)
+        grads[i] = std::make_shared<Tensor>(grads[i]->To(dtype));
+    }
+  }
+  return grads;
+}
+
+}  // namespace
 
 AllGather::AllGather(const nn::parallel::ProcessGroup *pg)
     : autograd::Function(kType), pg_(pg) {
@@ -23,6 +70,10 @@ std::vector<std::shared_ptr<Tensor>> AllGather::Forward(
   const auto &input = input_tensors[0];
   auto output_shape = input->Dims();
   CHECK(!output_shape.empty());
+  if (output_shape[0] >
+      std::numeric_limits<int64_t>::max() / pg_->GetGroupSize()) {
+    throw std::overflow_error("AllGather dimension exceeds int64");
+  }
   output_shape[0] *= pg_->GetGroupSize();
   auto output = std::make_shared<Tensor>(output_shape, input->Dtype(),
                                          input->GetDevice());
@@ -108,11 +159,13 @@ void Scatter::SetupContext(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors,
     const std::vector<std::shared_ptr<Tensor>> &output_tensors) {
   input_device_ = input_tensors[0]->GetDevice();
+  output_metadata_ = OutputMetadataFor(output_tensors);
 }
 
 std::vector<std::shared_ptr<Tensor>> Scatter::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
-  return std::make_shared<Gather>(input_device_, dim_)->Apply(grad_outputs);
+  return std::make_shared<Gather>(input_device_, dim_, pg_)
+      ->Apply(CompleteGradients(grad_outputs, output_metadata_, 1));
 }
 
 Gather::Gather(Device target_device, int64_t dim,
@@ -149,16 +202,26 @@ std::vector<std::shared_ptr<Tensor>> Gather::Forward(
 void Gather::SetupContext(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors,
     const std::vector<std::shared_ptr<Tensor>> &output_tensors) {
+  input_gpus_.clear();
+  input_sizes_.clear();
+  const auto dim = layout::NormalizeDim(dim_, output_tensors[0]->Dims().size());
   for (const auto &tensor : input_tensors) {
     input_gpus_.push_back(tensor->GetDevice());
+    input_sizes_.push_back(unsqueezed_scalar_ ? 1 : tensor->Dims()[dim]);
   }
 }
 
 std::vector<std::shared_ptr<Tensor>> Gather::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
   // TODO(dcj): do squeeze here if unsqueezed_scalar_ is true
-  return std::make_shared<Scatter>(std::vector<Device>{input_gpus_}, dim_)
-      ->Apply(grad_outputs);
+  CHECK_EQ(grad_outputs.size(), 1);
+  // The gradient belongs to the Gather destination, which need not have
+  // contributed an input shard.
+  if (!grad_outputs[0] || grad_outputs[0]->GetDevice() != target_device_) {
+    throw std::invalid_argument("Gather gradient must be on the destination");
+  }
+  return pg_->ScatterWithSizes(grad_outputs[0], input_gpus_, dim_,
+                               input_sizes_);
 }
 
 Broadcast::Broadcast(const std::vector<Device> &target_gpus,
@@ -193,12 +256,13 @@ void Broadcast::SetupContext(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors,
     const std::vector<std::shared_ptr<Tensor>> &output_tensors) {
   num_inputs_ = input_tensors.size();
+  output_metadata_ = OutputMetadataFor(output_tensors);
 }
 
 std::vector<std::shared_ptr<Tensor>> Broadcast::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
-  return std::make_shared<ReduceAddCoalesced>(input_device_, num_inputs_)
-      ->Apply(grad_outputs);
+  return std::make_shared<ReduceAddCoalesced>(input_device_, num_inputs_, pg_)
+      ->Apply(CompleteGradients(grad_outputs, output_metadata_, num_inputs_));
 }
 
 ReduceAddCoalesced::ReduceAddCoalesced(
@@ -237,6 +301,6 @@ void ReduceAddCoalesced::SetupContext(
 
 std::vector<std::shared_ptr<Tensor>> ReduceAddCoalesced::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
-  return std::make_shared<Broadcast>(target_gpus_)->Apply(grad_outputs);
+  return std::make_shared<Broadcast>(target_gpus_, pg_)->Apply(grad_outputs);
 }
 }  // namespace infini_train::autograd::comm

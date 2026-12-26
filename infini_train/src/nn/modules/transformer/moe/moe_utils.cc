@@ -1,6 +1,7 @@
 #include "infini_train/include/nn/modules/transformer/moe/moe_utils.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <ostream>
 
 #include "glog/logging.h"
@@ -8,11 +9,14 @@
 #include "infini_train/include/autograd/scatter.h"
 #include "infini_train/include/autograd/scatter_add.h"
 #include "infini_train/include/autograd/topk.h"
+#include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/nn/functional.h"
 #include "infini_train/include/tensor.h"
+
+#include "infini_train/src/layout_internal.h"
 
 namespace infini_train::nn::moe {
 
@@ -80,13 +84,16 @@ PermutationMetadata BuildPermutationMetadata(
 
   const int64_t num_tokens = routing_map->Dims()[0];
   const int64_t num_experts = routing_map->Dims()[1];
-  CHECK_GT(num_tokens, 0);
   CHECK_GT(num_experts, 0);
 
-  Tensor routing_map_cpu_storage = routing_map->To(Device());
-  auto routing_map_cpu = std::make_shared<Tensor>(routing_map_cpu_storage);
+  auto routing_map_cpu = routing_map->Contiguous()->To(Device());
+  const auto device = routing_map->GetDevice();
+  if (!device.IsCPU() && routing_map_cpu.NumElements()) {
+    auto *runtime = core::GetDeviceGuardImpl(device.type());
+    runtime->SynchronizeStream(runtime->GetStream(device));
+  }
   const auto *routing_map_ptr =
-      static_cast<const bool *>(routing_map_cpu->DataPtr());
+      static_cast<const bool *>(routing_map_cpu.DataPtr());
 
   std::vector<int64_t> sorted_indices_host;
   std::vector<int64_t> selected_probs_indices_host;
@@ -114,23 +121,17 @@ PermutationMetadata BuildPermutationMetadata(
       std::vector<int64_t>{num_dispatched_tokens}, DataType::kINT64, Device());
   auto selected_probs_indices_cpu = std::make_shared<Tensor>(
       std::vector<int64_t>{num_dispatched_tokens}, DataType::kINT64, Device());
-  auto expanded_sorted_indices_cpu =
-      std::make_shared<Tensor>(std::vector<int64_t>{num_dispatched_tokens, 1},
-                               DataType::kINT64, Device());
   auto tokens_per_expert_cpu = std::make_shared<Tensor>(
       std::vector<int64_t>{num_experts}, DataType::kINT64, Device());
   auto *sorted_indices_ptr =
       static_cast<int64_t *>(sorted_indices_cpu->DataPtr());
   auto *selected_probs_indices_ptr =
       static_cast<int64_t *>(selected_probs_indices_cpu->DataPtr());
-  auto *expanded_sorted_indices_ptr =
-      static_cast<int64_t *>(expanded_sorted_indices_cpu->DataPtr());
   auto *tokens_per_expert_ptr =
       static_cast<int64_t *>(tokens_per_expert_cpu->DataPtr());
   for (int64_t idx = 0; idx < num_dispatched_tokens; ++idx) {
     sorted_indices_ptr[idx] = sorted_indices_host[idx];
     selected_probs_indices_ptr[idx] = selected_probs_indices_host[idx];
-    expanded_sorted_indices_ptr[idx] = sorted_indices_host[idx];
   }
   std::copy(tokens_per_expert.begin(), tokens_per_expert.end(),
             tokens_per_expert_ptr);
@@ -142,9 +143,26 @@ PermutationMetadata BuildPermutationMetadata(
     return std::make_shared<Tensor>(cpu_tensor->To(routing_map->GetDevice()));
   };
 
-  return {to_device(sorted_indices_cpu), to_device(expanded_sorted_indices_cpu),
+  auto sorted_indices = to_device(sorted_indices_cpu);
+  auto expanded_sorted_indices = sorted_indices->Unsqueeze(1);
+  return {sorted_indices, expanded_sorted_indices,
           to_device(selected_probs_indices_cpu), tokens_per_expert_cpu};
 }
+
+namespace {
+
+std::shared_ptr<Tensor> ExpandTokenIndices(const PermutationMetadata &metadata,
+                                           int64_t rows, int64_t width) {
+  const auto &indices = metadata.expanded_sorted_indices;
+  CHECK_EQ(indices->Dims()[0], rows);
+  if (width == 1) return indices;
+  if (rows == 0) return indices->View({0, width});
+  if (detail::UseLayoutViews(*indices)) return indices->Expand({rows, width});
+  if (width == 0) return indices->Narrow(1, 0, 0);
+  return indices->RepeatInterleave(width, 1);
+}
+
+}  // namespace
 
 PermutationResult Permute(const std::shared_ptr<Tensor> &tokens,
                           const std::shared_ptr<Tensor> &probs,
@@ -166,14 +184,12 @@ PermutationResult Permute(const std::shared_ptr<Tensor> &tokens,
     permuted_probs = std::make_shared<Tensor>(
         std::vector<int64_t>{0}, probs->Dtype(), probs->GetDevice());
   } else {
-    auto expanded_sorted_indices = metadata.expanded_sorted_indices;
-    if (hidden_size != 1) {
-      expanded_sorted_indices =
-          metadata.expanded_sorted_indices->RepeatInterleave(hidden_size, 1);
-    }
+    auto expanded_sorted_indices =
+        ExpandTokenIndices(metadata, num_dispatched_tokens, hidden_size);
     permuted_input = tokens->Gather(0, expanded_sorted_indices);
-    permuted_probs = probs->View({static_cast<int64_t>(probs->NumElements())})
-                         ->Gather(0, metadata.selected_probs_indices);
+    permuted_probs =
+        probs->Reshape({static_cast<int64_t>(probs->NumElements())})
+            ->Gather(0, metadata.selected_probs_indices);
   }
 
   return {permuted_input, permuted_probs, metadata};
@@ -185,12 +201,8 @@ std::shared_ptr<Tensor> Unpermute(
     const std::vector<int64_t> &restore_shape) {
   CHECK_EQ(permuted_tokens->Dims().size(), 2);
   CHECK_EQ(restore_shape.size(), 2);
-  auto scatter_indices = metadata.expanded_sorted_indices;
-  const int64_t hidden_size = restore_shape[1];
-  if (hidden_size != 1) {
-    scatter_indices =
-        metadata.expanded_sorted_indices->RepeatInterleave(hidden_size, 1);
-  }
+  auto scatter_indices = ExpandTokenIndices(
+      metadata, permuted_tokens->Dims()[0], restore_shape[1]);
   return std::make_shared<autograd::ScatterAdd>(0, restore_shape)
       ->Apply({permuted_tokens, scatter_indices})[0];
 }

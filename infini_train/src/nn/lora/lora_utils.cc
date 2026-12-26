@@ -1,8 +1,7 @@
 #include "infini_train/include/nn/lora/lora_utils.h"
 
-#include <stddef.h>
-
 #include <algorithm>
+#include <cstddef>
 #include <fstream>
 #include <functional>
 #include <iostream>
@@ -890,8 +889,11 @@ void SaveLoRAWeights(const std::shared_ptr<Module> &model,
 
     // Write tensor data (copy to CPU first if needed)
     int64_t num_elements = tensor->NumElements();
-    Tensor cpu_tensor = tensor->To(Device(Device::DeviceType::kCPU, 0));
-    file.write(reinterpret_cast<const char *>(cpu_tensor.DataPtr()),
+    // The v1 file format stores every payload as dense float32.
+    auto host = std::make_shared<Tensor>(tensor->To(Device()));
+    auto cpu_tensor =
+        std::make_shared<Tensor>(host->To(DataType::kFLOAT32))->Contiguous();
+    file.write(reinterpret_cast<const char *>(cpu_tensor->DataPtr()),
                num_elements * sizeof(float));
   }
 

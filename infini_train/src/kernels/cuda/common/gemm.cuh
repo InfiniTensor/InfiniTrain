@@ -1,5 +1,9 @@
 #pragma once
 
+#include <cstdint>
+
+#include "infini_train/include/device.h"
+
 #include "infini_train/src/kernels/common/gemm.h"
 
 namespace infini_train::kernels::cuda {
@@ -10,6 +14,20 @@ namespace infini_train::kernels::cuda {
  * Arguments are passed by value to match Dispatcher function erasure reliably.
  */
 void Gemm(Device device, GemmParams p);
+
+// Outer coordinates for a non-affine batch. The innermost stride lives in p.
+struct GroupedBatch {
+  int64_t middle_count, inner_count;
+  int64_t a_outer, b_outer, a_middle, b_middle;
+};
+
+// Small matrices rarely amortize a sequence of host-side cuBLAS calls.
+constexpr bool UseGroupedGemmHostLoop(const GemmParams &p, int64_t launches,
+                                      int64_t batch_per_launch) {
+  const double group_flops =
+      static_cast<double>(p.m) * p.n * p.k * batch_per_launch;
+  return launches <= 4 || (launches <= 16 && group_flops >= (1LL << 22));
+}
 
 /**
  * Parameter bundle for a single SGEMV call (fp32 only):
@@ -22,7 +40,7 @@ struct SgemvParams {
   GemmTranspose trans = GemmTranspose::kNoTranspose;
   int m = 0;
   int n = 0;
-  const float *A = nullptr;
+  const float *a = nullptr;
   int lda = 0;
   const float *x = nullptr;
   int incx = 1;

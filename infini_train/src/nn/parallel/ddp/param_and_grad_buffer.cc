@@ -18,6 +18,9 @@
 #include "infini_train/include/nn/parallel/work.h"
 #include "infini_train/include/tensor.h"
 
+#include "infini_train/src/autograd/gradient_accumulation.h"
+#include "infini_train/src/tensor_access.h"
+
 namespace infini_train::nn::parallel {
 
 namespace {
@@ -300,10 +303,9 @@ void ParamAndGradBucketGroup::AccumulateParamGrad(
   if (overwrite) {
     bucket_grad_view->CopyFrom(*grad);
   } else {
-    auto device = parameter->GetDevice();
-    auto kernel =
-        Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
-    kernel.Call<void>(grad, learning_rate, bucket_grad_view);
+    const auto &kernel = Dispatcher::Instance().GetKernel(
+        {parameter->GetDevice().type(), "AccumulateGrad"});
+    autograd::AccumulateInto(kernel, grad, learning_rate, bucket_grad_view);
   }
 }
 
@@ -752,6 +754,7 @@ void ParamAndGradBuffer::BuildBuckets(DataType param_dtype,
       bucket_param_view = GetBufferView(
           param_buffer_, start_index,
           std::vector<int64_t>{static_cast<int64_t>(end_index - start_index)});
+      TensorAccess::ForkVersionDomain(*bucket_param_view);
     }
     std::shared_ptr<Tensor> bucket_grad_view;
     if (grad_buffer_) {
@@ -766,8 +769,13 @@ void ParamAndGradBuffer::BuildBuckets(DataType param_dtype,
     std::vector<size_t> param_offsets;
     param_offsets.reserve(bucket_params.size());
     for (const auto &param : bucket_params) {
-      param_offsets.push_back(std::get<0>(param_index_map_.at(param.get())) -
-                              start_index);
+      const size_t offset =
+          std::get<0>(param_index_map_.at(param.get())) - start_index;
+      param_offsets.push_back(offset);
+      if (bucket_param_view) {
+        param->SetData(*bucket_param_view,
+                       offset * kDataTypeToSize.at(param_dtype), true);
+      }
     }
     auto bucket = std::make_shared<ParamAndGradBucket>(
         bucket_params, bucket_param_view, param_dtype, bucket_grad_view,
@@ -789,14 +797,6 @@ void ParamAndGradBuffer::BuildBuckets(DataType param_dtype,
     const auto &param = *it;
     std::tie(param_start_index, param_end_index, bucket_id) =
         param_index_map_.at(param.get());
-
-    // Remap param/grad pointers
-    if (param_buffer_) {
-      // FIXME(zbl): change tensor buffer
-      param->SetData(
-          *param_buffer_,
-          param_start_index * kDataTypeToSize.at(param_buffer_->Dtype()), true);
-    }
 
     std::shared_ptr<Tensor> grad_view;
     if (grad_buffer_) {

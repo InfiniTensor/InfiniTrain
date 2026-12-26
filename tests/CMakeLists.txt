@@ -65,4 +65,8 @@ if(USE_CUDA)
     LABELS cuda
     ACCELERATOR
   )
+  # CUDA module fixtures also initialize their parameters on the host.
+  set_property(TEST test_transformer_cuda APPEND PROPERTY ENVIRONMENT "OMP_NUM_THREADS=1")
 endif()
+
+add_subdirectory(benchmarks)

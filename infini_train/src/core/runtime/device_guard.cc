@@ -113,6 +113,10 @@ void DeviceGuardImpl::MemcpyAsync(void *dst, const void *src, size_t count,
   LOG(FATAL) << "DeviceGuardImpl::MemcpyAsync is not implemented";
 }
 
+bool DeviceGuardImpl::StagesHostCopy(const void *) const { return false; }
+
+bool DeviceGuardImpl::SupportsStreamOrderedMemory() const { return false; }
+
 void DeviceGuardImpl::ResetMemPoolHighWatermarks(Device device) const {
   LOG(FATAL)
       << "DeviceGuardImpl::ResetMemPoolHighWatermarks is not implemented.";

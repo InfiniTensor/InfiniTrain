@@ -1,5 +1,8 @@
 #pragma once
 
+#include <type_traits>
+#include <utility>
+
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
@@ -31,22 +34,34 @@ __host__ __device__ DST Cast(SRC &&x) {
 
   // nv_bfloat16 conversions
   if constexpr (std::is_same_v<SRC_base, nv_bfloat16>) {
-    if constexpr (std::is_same_v<DST_base, float>) {
+    if constexpr (std::is_same_v<DST_base, nv_bfloat16>) {
+      return x;
+    } else if constexpr (std::is_same_v<DST_base, float>) {
       return __bfloat162float(x);
     } else if constexpr (std::is_same_v<DST_base, double>) {
       return static_cast<double>(__bfloat162float(x));
     } else if constexpr (std::is_same_v<DST_base, half>) {
-      return __half(x);
+      return __float2half(__bfloat162float(x));
+    } else if constexpr (std::is_same_v<DST_base, bool>) {
+      return __bfloat162float(x) != 0.0f;
+    } else if constexpr (std::is_integral_v<DST_base>) {
+      return static_cast<DST_base>(__bfloat162float(x));
     }
   }
   // half conversions
   else if constexpr (std::is_same_v<SRC_base, half>) {
-    if constexpr (std::is_same_v<DST_base, float>) {
+    if constexpr (std::is_same_v<DST_base, half>) {
+      return x;
+    } else if constexpr (std::is_same_v<DST_base, float>) {
       return __half2float(x);
     } else if constexpr (std::is_same_v<DST_base, double>) {
       return static_cast<double>(__half2float(x));
     } else if constexpr (std::is_same_v<DST_base, nv_bfloat16>) {
-      return __nv_bfloat16(x);
+      return __float2bfloat16(__half2float(x));
+    } else if constexpr (std::is_same_v<DST_base, bool>) {
+      return __half2float(x) != 0.0f;
+    } else if constexpr (std::is_integral_v<DST_base>) {
+      return static_cast<DST_base>(__half2float(x));
     }
   }
   // float conversions to reduced precision

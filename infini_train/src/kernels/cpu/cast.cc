@@ -1,6 +1,5 @@
-#include <stddef.h>
-#include <stdint.h>
-
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <vector>
 
@@ -11,6 +10,7 @@
 #include "infini_train/include/tensor.h"
 
 #include "infini_train/src/core/runtime/cpu/cpu_dispatch.h"
+#include "infini_train/src/kernels/cpu/layout_traversal.h"
 
 namespace infini_train {
 enum class DataType : int8_t;
@@ -29,9 +29,16 @@ std::shared_ptr<Tensor> Cast(std::shared_ptr<Tensor> input, DataType dtype) {
       [=]<typename Tdst, typename Tsrc>() {
         auto dst = static_cast<Tdst *>(dst_tensor->DataPtr());
         auto src = static_cast<const Tsrc *>(input->DataPtr());
+        if (input->IsContiguous()) {
+          const auto count = dst_tensor->NumElements();
 #pragma omp parallel for simd
-        for (size_t i = 0; i < dst_tensor->NumElements(); ++i) {
-          dst[i] = common::cpu::Cast<Tdst>(src[i]);
+          for (size_t i = 0; i < count; ++i)
+            dst[i] = common::cpu::Cast<Tdst>(src[i]);
+        } else {
+          layout::ForEachOffset(input->Dims(), input->Strides(),
+                                [&](size_t i, size_t offset) {
+                                  dst[i] = common::cpu::Cast<Tdst>(src[offset]);
+                                });
         }
       },
       "CPU Cast");
@@ -40,9 +47,10 @@ std::shared_ptr<Tensor> Cast(std::shared_ptr<Tensor> input, DataType dtype) {
 }
 }  // namespace infini_train::kernels::cpu
 
-#define REGISTER_CPU_CAST_KERNEL(kernel_name)                          \
-  REGISTER_KERNEL(infini_train::Device::DeviceType::kCPU, kernel_name, \
-                  infini_train::kernels::cpu::kernel_name)
+#define REGISTER_CPU_CAST_KERNEL(kernel_name)              \
+  REGISTER_KERNEL_WITH_CAPABILITIES(                       \
+      infini_train::Device::DeviceType::kCPU, kernel_name, \
+      infini_train::kernels::cpu::kernel_name, true, false)
 
 REGISTER_CPU_CAST_KERNEL(Cast)
 

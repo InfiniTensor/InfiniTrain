@@ -1,5 +1,7 @@
 #include <cmath>
+#include <csignal>
 #include <cstdint>
+#include <cstdlib>
 #include <initializer_list>
 #include <memory>
 #include <string>
@@ -331,27 +333,34 @@ TEST_P(LRSchedulerTest, TrainingSchedulerFactoryReturnsNullForNoneStyle) {
   EXPECT_EQ(sched, nullptr);
 }
 
+// Expected fatal checks run in child processes. Exit before the platform
+// crash collector starts, and verify the specific diagnostic in the parent.
+void ExitOnExpectedAbort(int) { std::_Exit(1); }
+
 TEST_P(LRSchedulerTest, RejectsInvalidSchedulerConfigurations) {
-  EXPECT_DEATH(
+  EXPECT_EXIT(
       {
+        std::signal(SIGABRT, ExitOnExpectedAbort);
         auto opt = MakeDummyOptimizer(0.1f);
         auto sched =
             LRScheduler::Create<StepLR>(opt, /*step_size=*/0, /*gamma=*/0.1f);
         (void)sched;
       },
-      "");
+      ::testing::ExitedWithCode(1), "step_size must be");
 
-  EXPECT_DEATH(
+  EXPECT_EXIT(
       {
+        std::signal(SIGABRT, ExitOnExpectedAbort);
         auto opt = MakeDummyOptimizer(0.1f);
         auto sched = LRScheduler::Create<LambdaLR>(
             opt, /*lr_lambda=*/LambdaLR::LambdaFunc{});
         (void)sched;
       },
-      "");
+      ::testing::ExitedWithCode(1), "lr_lambda must not be null");
 
-  EXPECT_DEATH(
+  EXPECT_EXIT(
       {
+        std::signal(SIGABRT, ExitOnExpectedAbort);
         auto opt1 = MakeDummyOptimizer(0.1f);
         auto opt2 = MakeDummyOptimizer(0.1f);
         auto linear = LRScheduler::Create<LinearLR>(opt1, /*start_factor=*/0.5f,
@@ -365,10 +374,11 @@ TEST_P(LRSchedulerTest, RejectsInvalidSchedulerConfigurations) {
             /*milestones=*/std::vector<int64_t>{1});
         (void)sched;
       },
-      "");
+      ::testing::ExitedWithCode(1), "must share the same optimizer");
 
-  EXPECT_DEATH(
+  EXPECT_EXIT(
       {
+        std::signal(SIGABRT, ExitOnExpectedAbort);
         auto opt = MakeDummyOptimizer(0.1f);
         auto step_lr =
             LRScheduler::Create<StepLR>(opt, /*step_size=*/2, /*gamma=*/0.5f);
@@ -379,7 +389,7 @@ TEST_P(LRSchedulerTest, RejectsInvalidSchedulerConfigurations) {
                     step_lr});
         sched->Step(0);
       },
-      "");
+      ::testing::ExitedWithCode(1), "does not support closed-form LR");
 }
 
 INFINI_TRAIN_REGISTER_TEST(LRSchedulerTest);

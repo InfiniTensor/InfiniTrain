@@ -331,9 +331,9 @@ void PrecisionChecker::CheckTensors(
 
     // Copy tensor to CPU if it's on GPU
     std::shared_ptr<Tensor> cpu_tensor =
-        std::make_shared<Tensor>(tensor->To(Device()));
+        std::make_shared<Tensor>(tensor->Dims(), tensor->Dtype(), Device());
+    cpu_tensor->CopyFrom(*tensor);
 
-    const float *float_data = static_cast<const float *>(cpu_tensor->DataPtr());
     const size_t byte_size = cpu_tensor->SizeInBytes();
     const size_t num_elements = cpu_tensor->NumElements();
 
@@ -385,6 +385,8 @@ void PrecisionChecker::CheckTensors(
                  << "md5=" << md5 << std::endl;
     } else {
       // Simple format (default)
+      auto values = cpu_tensor->To(DataType::kFLOAT32);
+      const auto *float_data = static_cast<const float *>(values.DataPtr());
       TensorStats stats = ComputeStats(float_data, num_elements);
 
       const bool has_error = (config.check_nan && stats.nan_count > 0) ||

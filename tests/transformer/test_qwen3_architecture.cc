@@ -1,5 +1,4 @@
-#include <stdint.h>
-
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -58,6 +57,7 @@ TEST_P(Qwen3ArchitectureTest, QwenStyleModelForward) {
   config.n_embd = 32;
 
   auto model = std::make_shared<nn::TransformerModel>(config);
+  for (const auto &parameter : model->Parameters()) parameter->Fill(0.125f);
   model->To(GetDevice());
   auto input = std::make_shared<Tensor>(std::vector<int64_t>{2, 4},
                                         DataType::kINT64, GetDevice());

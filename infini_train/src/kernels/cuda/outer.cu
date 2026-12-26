@@ -1,3 +1,4 @@
+#include <cstdint>
 #include <memory>
 #include <tuple>
 #include <vector>
@@ -7,9 +8,12 @@
 #include "glog/logging.h"
 
 #include "infini_train/include/common/cuda/common_cuda.h"
+#include "infini_train/include/datatype.h"
+#include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
 
+#include "infini_train/src/kernels/common/gemm.h"
 #include "infini_train/src/kernels/cuda/common/gemm.cuh"
 
 namespace infini_train::kernels::cuda {
@@ -119,7 +123,7 @@ std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> OuterBackward(
               .trans = GemmTranspose::kTranspose,
               .m = static_cast<int>(N),
               .n = static_cast<int>(M),
-              .A = static_cast<const float *>(grad_output_promoted->DataPtr()),
+              .a = static_cast<const float *>(grad_output_promoted->DataPtr()),
               .lda = static_cast<int>(N),
               .x = static_cast<const float *>(other_promoted->DataPtr()),
               .y = static_cast<float *>(grad_input->DataPtr()),
@@ -132,7 +136,7 @@ std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> OuterBackward(
               .trans = GemmTranspose::kNoTranspose,
               .m = static_cast<int>(N),
               .n = static_cast<int>(M),
-              .A = static_cast<const float *>(grad_output_promoted->DataPtr()),
+              .a = static_cast<const float *>(grad_output_promoted->DataPtr()),
               .lda = static_cast<int>(N),
               .x = static_cast<const float *>(input_promoted->DataPtr()),
               .y = static_cast<float *>(grad_other->DataPtr()),
@@ -202,9 +206,10 @@ std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> OuterBackward(
 
 }  // namespace infini_train::kernels::cuda
 
-#define REGISTER_CUDA_OUTER_KERNEL(kernel_name)                         \
-  REGISTER_KERNEL(infini_train::Device::DeviceType::kCUDA, kernel_name, \
-                  infini_train::kernels::cuda::kernel_name)
+#define REGISTER_CUDA_OUTER_KERNEL(kernel_name)             \
+  REGISTER_KERNEL_WITH_CAPABILITIES(                        \
+      infini_train::Device::DeviceType::kCUDA, kernel_name, \
+      infini_train::kernels::cuda::kernel_name, false, false)
 
 REGISTER_CUDA_OUTER_KERNEL(OuterForward)
 REGISTER_CUDA_OUTER_KERNEL(OuterBackward)

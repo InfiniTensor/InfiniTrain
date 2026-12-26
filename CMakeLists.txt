@@ -130,7 +130,7 @@ if(USE_CUDA)
     list(APPEND CMAKE_MODULE_PATH ${PROJECT_SOURCE_DIR}/cmake)
     find_package(NCCL REQUIRED)
     add_compile_definitions(USE_NCCL=1)
-    target_link_libraries(infini_train_cuda_kernels PUBLIC nccl)
+    target_link_libraries(infini_train_cuda_kernels PUBLIC NCCL::NCCL)
   endif()
 endif()
 
@@ -166,9 +166,7 @@ if(USE_CUDA)
   )
 
   if(USE_NCCL)
-    # If your core library code also directly references NCCL symbols (not only kernels),
-    # keep this. Otherwise it's harmless.
-    target_link_libraries(infini_train PUBLIC nccl)
+    target_link_libraries(infini_train PUBLIC NCCL::NCCL)
   endif()
 endif()
 
@@ -208,14 +206,20 @@ function(link_infini_train_exe target_name)
   endif()
 
   get_property(_framework_archives GLOBAL PROPERTY INFINI_TRAIN_EXECUTABLE_ARCHIVES)
-  target_link_libraries(${target_name} ${_link_scope}
-    "-Wl,--start-group"
-    "-Wl,--whole-archive"
-    ${_framework_archives}
-    ${LINK_EXTRA_ARCHIVES}
-    "-Wl,--no-whole-archive"
-    "-Wl,--end-group"
-  )
+  if(APPLE)
+    target_link_libraries(${target_name} ${_link_scope}
+      "$<LINK_LIBRARY:WHOLE_ARCHIVE,${_framework_archives};${LINK_EXTRA_ARCHIVES}>"
+    )
+  else()
+    target_link_libraries(${target_name} ${_link_scope}
+      "-Wl,--start-group"
+      "-Wl,--whole-archive"
+      ${_framework_archives}
+      ${LINK_EXTRA_ARCHIVES}
+      "-Wl,--no-whole-archive"
+      "-Wl,--end-group"
+    )
+  endif()
 endfunction()
 
 # Libraries and providers link InfiniTrain::infini_train for the core API. Final

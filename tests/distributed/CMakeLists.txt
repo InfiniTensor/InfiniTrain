@@ -21,5 +21,6 @@ add_test(
 set_tests_properties(RankTest.MultiNodeSingleProcessIsParallel
   PROPERTIES
     LABELS cpu
+    ENVIRONMENT "OMP_NUM_THREADS=1"
     TIMEOUT 10
 )
