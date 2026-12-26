@@ -37,14 +37,11 @@ __device__ __forceinline__ int64_t AdaptiveEnd(int64_t out_idx,
 }
 
 template <typename T>
-__global__ void MaxPool2dForwardKernel(const T *__restrict__ x,
-                                       T *__restrict__ y,
-                                       int64_t *__restrict__ indices,
-                                       int64_t nc, int64_t in_h, int64_t in_w,
-                                       int64_t out_h, int64_t out_w,
-                                       int64_t kernel_h, int64_t kernel_w,
-                                       int64_t stride_h, int64_t stride_w,
-                                       int64_t pad_h, int64_t pad_w) {
+__global__ void MaxPool2dForwardKernel(
+    const T *__restrict__ x, T *__restrict__ y, int64_t *__restrict__ indices,
+    int64_t nc, int64_t in_h, int64_t in_w, int64_t out_h, int64_t out_w,
+    int64_t kernel_h, int64_t kernel_w, int64_t stride_h, int64_t stride_w,
+    int64_t pad_h, int64_t pad_w) {
   const int64_t total = nc * out_h * out_w;
   const int64_t idx =
       static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -126,6 +123,34 @@ __global__ void GlobalAvgPool2dForwardKernel(const T *__restrict__ x,
   }
 }
 
+// Fast sub-warp / warp GlobalAvgPool2d for small spatial sizes (in_hw <= 64).
+// Eliminates idle threads and cub::BlockReduce shared-memory overhead
+// (e.g., MobileNetV2 4x4=16: 16 planes/CTA with 4-step warp shuffle).
+template <int kGroupSize, typename T>
+__global__ void GlobalAvgPool2dGroupForwardKernel(const T *__restrict__ x,
+                                                  T *__restrict__ y, int64_t nc,
+                                                  int64_t in_hw) {
+  constexpr int kGroupsPerBlock = kBlockSize / kGroupSize;
+  const int group_in_block = threadIdx.x / kGroupSize;
+  const int lane = threadIdx.x & (kGroupSize - 1);
+  const int64_t plane =
+      static_cast<int64_t>(blockIdx.x) * kGroupsPerBlock + group_in_block;
+  float sum = 0.0f;
+  if (plane < nc) {
+    const T *x_p = x + plane * in_hw;
+    for (int64_t i = lane; i < in_hw; i += kGroupSize) {
+      sum += common::cuda::Cast<float>(x_p[i]);
+    }
+  }
+#pragma unroll
+  for (int offset = kGroupSize / 2; offset > 0; offset >>= 1) {
+    sum += __shfl_down_sync(0xffffffffU, sum, offset, kGroupSize);
+  }
+  if (plane < nc && lane == 0) {
+    y[plane] = common::cuda::Cast<T>(sum / static_cast<float>(in_hw));
+  }
+}
+
 template <typename T>
 __global__ void GlobalAvgPool2dBackwardKernel(const T *__restrict__ dy,
                                               T *__restrict__ dx, int64_t nc,
@@ -139,6 +164,27 @@ __global__ void GlobalAvgPool2dBackwardKernel(const T *__restrict__ dy,
   const int64_t plane = idx / in_hw;
   const float scale = 1.0f / static_cast<float>(in_hw);
   dx[idx] = common::cuda::Cast<T>(common::cuda::Cast<float>(dy[plane]) * scale);
+}
+
+// Warp-grouped GlobalAvgPool2d backward (zero integer division).
+template <int kGroupSize, typename T>
+__global__ void GlobalAvgPool2dGroupBackwardKernel(const T *__restrict__ dy,
+                                                   T *__restrict__ dx,
+                                                   int64_t nc, int64_t in_hw) {
+  constexpr int kGroupsPerBlock = kBlockSize / kGroupSize;
+  const int group_in_block = threadIdx.x / kGroupSize;
+  const int lane = threadIdx.x & (kGroupSize - 1);
+  const int64_t plane =
+      static_cast<int64_t>(blockIdx.x) * kGroupsPerBlock + group_in_block;
+  if (plane >= nc) {
+    return;
+  }
+  const T val = common::cuda::Cast<T>(common::cuda::Cast<float>(dy[plane]) /
+                                      static_cast<float>(in_hw));
+  T *dx_p = dx + plane * in_hw;
+  for (int64_t i = lane; i < in_hw; i += kGroupSize) {
+    dx_p[i] = val;
+  }
 }
 
 template <typename T>
@@ -230,7 +276,8 @@ std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> MaxPool2dForward(
 
   const int64_t nc = shape.n * shape.c;
   const int64_t total = nc * out_h * out_w;
-  const int num_blocks = static_cast<int>((total + kBlockSize - 1) / kBlockSize);
+  const int num_blocks =
+      static_cast<int>((total + kBlockSize - 1) / kBlockSize);
   const cudaStream_t stream = GetCurrentCudaStream(device);
 
   core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
@@ -307,20 +354,42 @@ std::shared_ptr<Tensor> AdaptiveAvgPool2dForward(
   const cudaStream_t stream = GetCurrentCudaStream(device);
 
   if (out_h == 1 && out_w == 1) {
+    const int64_t in_hw = shape.h * shape.w;
     core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
         input->Dtype(),
         [=]<typename T>() {
-          GlobalAvgPool2dForwardKernel<kBlockSize, T>
-              <<<static_cast<int>(nc), kBlockSize, 0, stream>>>(
-                  static_cast<const T *>(input->DataPtr()),
-                  static_cast<T *>(output->DataPtr()), shape.h * shape.w);
+          if (in_hw <= 16) {
+            constexpr int kGroup = 16;
+            const int groups_per_block = kBlockSize / kGroup;
+            const int blocks = static_cast<int>((nc + groups_per_block - 1) /
+                                                groups_per_block);
+            GlobalAvgPool2dGroupForwardKernel<kGroup, T>
+                <<<blocks, kBlockSize, 0, stream>>>(
+                    static_cast<const T *>(input->DataPtr()),
+                    static_cast<T *>(output->DataPtr()), nc, in_hw);
+          } else if (in_hw <= 64) {
+            constexpr int kGroup = 32;
+            const int groups_per_block = kBlockSize / kGroup;
+            const int blocks = static_cast<int>((nc + groups_per_block - 1) /
+                                                groups_per_block);
+            GlobalAvgPool2dGroupForwardKernel<kGroup, T>
+                <<<blocks, kBlockSize, 0, stream>>>(
+                    static_cast<const T *>(input->DataPtr()),
+                    static_cast<T *>(output->DataPtr()), nc, in_hw);
+          } else {
+            GlobalAvgPool2dForwardKernel<kBlockSize, T>
+                <<<static_cast<int>(nc), kBlockSize, 0, stream>>>(
+                    static_cast<const T *>(input->DataPtr()),
+                    static_cast<T *>(output->DataPtr()), in_hw);
+          }
         },
         "CUDA GlobalAvgPool2dForward");
     return output;
   }
 
   const int64_t total = nc * out_h * out_w;
-  const int num_blocks = static_cast<int>((total + kBlockSize - 1) / kBlockSize);
+  const int num_blocks =
+      static_cast<int>((total + kBlockSize - 1) / kBlockSize);
   core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
       input->Dtype(),
       [=]<typename T>() {
@@ -350,16 +419,37 @@ std::shared_ptr<Tensor> AdaptiveAvgPool2dBackward(
 
   if (out_h == 1 && out_w == 1) {
     auto grad_input = std::make_shared<Tensor>(input_dims, dtype, device);
-    const int64_t total_in = nc * in_h * in_w;
-    const int num_blocks =
-        static_cast<int>((total_in + kBlockSize - 1) / kBlockSize);
+    const int64_t in_hw = in_h * in_w;
+    const int64_t total_in = nc * in_hw;
     core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
         dtype,
         [=]<typename T>() {
-          GlobalAvgPool2dBackwardKernel<T>
-              <<<num_blocks, kBlockSize, 0, stream>>>(
-                  static_cast<const T *>(grad_output->DataPtr()),
-                  static_cast<T *>(grad_input->DataPtr()), nc, in_h * in_w);
+          if (in_hw <= 16) {
+            constexpr int kGroup = 16;
+            const int groups_per_block = kBlockSize / kGroup;
+            const int blocks = static_cast<int>((nc + groups_per_block - 1) /
+                                                groups_per_block);
+            GlobalAvgPool2dGroupBackwardKernel<kGroup, T>
+                <<<blocks, kBlockSize, 0, stream>>>(
+                    static_cast<const T *>(grad_output->DataPtr()),
+                    static_cast<T *>(grad_input->DataPtr()), nc, in_hw);
+          } else if (in_hw <= 64) {
+            constexpr int kGroup = 32;
+            const int groups_per_block = kBlockSize / kGroup;
+            const int blocks = static_cast<int>((nc + groups_per_block - 1) /
+                                                groups_per_block);
+            GlobalAvgPool2dGroupBackwardKernel<kGroup, T>
+                <<<blocks, kBlockSize, 0, stream>>>(
+                    static_cast<const T *>(grad_output->DataPtr()),
+                    static_cast<T *>(grad_input->DataPtr()), nc, in_hw);
+          } else {
+            const int num_blocks =
+                static_cast<int>((total_in + kBlockSize - 1) / kBlockSize);
+            GlobalAvgPool2dBackwardKernel<T>
+                <<<num_blocks, kBlockSize, 0, stream>>>(
+                    static_cast<const T *>(grad_output->DataPtr()),
+                    static_cast<T *>(grad_input->DataPtr()), nc, in_hw);
+          }
         },
         "CUDA GlobalAvgPool2dBackward");
     return grad_input;
