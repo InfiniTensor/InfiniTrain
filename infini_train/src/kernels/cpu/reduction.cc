@@ -1,12 +1,10 @@
 #include <stdint.h>
 
 #include <algorithm>
-#include <array>
 #include <functional>
 #include <limits>
 #include <memory>
 #include <numeric>
-#include <tuple>
 #include <vector>
 
 #include "glog/logging.h"
@@ -184,8 +182,15 @@ int64_t CeilLog2(int64_t size) {
   return 64 - __builtin_clzll(value);
 }
 
+template <typename T, int nrows>
+struct PartialRow {
+  T data[nrows] = {};
+  T &operator[](int64_t idx) { return data[idx]; }
+  const T &operator[](int64_t idx) const { return data[idx]; }
+};
+
 template <typename T, int nrows, typename LoadPolicy>
-std::array<T, nrows> MultiRowSum(const char *in_data, int64_t row_stride,
+PartialRow<T, nrows> MultiRowSum(const char *in_data, int64_t row_stride,
                                  int64_t col_stride, int64_t size,
                                  const LoadPolicy &load) {
   constexpr int64_t num_levels = 4;
@@ -193,7 +198,7 @@ std::array<T, nrows> MultiRowSum(const char *in_data, int64_t row_stride,
   const int64_t level_step = int64_t{1} << level_power;
   const int64_t level_mask = level_step - 1;
 
-  std::array<std::array<T, nrows>, num_levels> acc{};
+  PartialRow<T, nrows> acc[num_levels] = {};
   int64_t i = 0;
   for (; i + level_step <= size;) {
     for (int64_t j = 0; j < level_step; ++j, ++i) {
@@ -277,6 +282,8 @@ std::shared_ptr<Tensor> MeanForward(const std::shared_ptr<Tensor> &input,
                                     const int64_t dim, const bool keep_dim) {
   const auto &input_dims = input->Dims();
   int64_t actual_dim = dim < 0 ? dim + input_dims.size() : dim;
+  CHECK_GE(actual_dim, 0);
+  CHECK_LT(actual_dim, static_cast<int64_t>(input_dims.size()));
   if (actual_dim == static_cast<int64_t>(input_dims.size()) - 1) {
     std::vector<int64_t> output_dims = input_dims;
     if (keep_dim) {
@@ -286,8 +293,8 @@ std::shared_ptr<Tensor> MeanForward(const std::shared_ptr<Tensor> &input,
     }
     auto output = std::make_shared<Tensor>(output_dims, DataType::kFLOAT32);
     int64_t outer =
-        std::accumulate(input_dims.begin(), input_dims.begin() + actual_dim, 1,
-                        std::multiplies<int64_t>());
+        std::accumulate(input_dims.begin(), input_dims.begin() + actual_dim,
+                        int64_t{1}, std::multiplies<int64_t>());
     const int64_t len = input_dims[actual_dim];
     const float *input_ptr = static_cast<const float *>(input->DataPtr());
     float *output_ptr = static_cast<float *>(output->DataPtr());

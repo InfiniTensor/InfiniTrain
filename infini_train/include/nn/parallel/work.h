@@ -34,13 +34,16 @@ class Work {
   core::Event *ready_event() const;
   core::Event *done_event() const;
 
-  // Optional hook invoked once before any wait API touches done_event(). Host
-  // staged collectives use it to wait until the background worker has enqueued
-  // the final copy and recorded done_event().
-  void SetPrepareWaitCallback(std::function<void()> callback);
+  // Optional hooks invoked before wait APIs touch done_event(). Host-staged
+  // collectives use prepare_wait to block until the background worker has
+  // enqueued the final copy and recorded done_event(), and is_prepared so
+  // IsCompleted() stays non-blocking.
+  void SetPrepareWaitCallback(std::function<void()> callback,
+                              std::function<bool()> is_prepared = nullptr);
 
  private:
   void PrepareWait() const;
+  bool IsPrepared() const;
 
   bool CheckCclStatus();
   void SetException(std::exception_ptr e);
@@ -56,6 +59,7 @@ class Work {
   std::atomic<bool> completed_{false};
   std::atomic<bool> success_{false};
   mutable std::function<void()> prepare_wait_callback_;
+  mutable std::function<bool()> is_prepared_callback_;
 };
 
 }  // namespace infini_train::nn::parallel

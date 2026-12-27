@@ -54,11 +54,11 @@ namespace batchnorm {
   } while (0)
 
 cudnnHandle_t &GetCudnnHandle(int device_index) {
-  constexpr int kMaxDevices = 8;
-  static std::array<cudnnHandle_t, kMaxDevices> handles{};
+  static std::mutex map_mutex;
+  static std::unordered_map<int, cudnnHandle_t> handles;
   CHECK_GE(device_index, 0);
-  CHECK_LT(device_index, kMaxDevices);
-  auto &handle = handles.at(device_index);
+  std::lock_guard<std::mutex> lock(map_mutex);
+  auto &handle = handles[device_index];
   if (handle == nullptr) {
     CUDNN_CHECK(cudnnCreate(&handle));
   }
@@ -66,11 +66,15 @@ cudnnHandle_t &GetCudnnHandle(int device_index) {
 }
 
 std::mutex &CudnnHandleMutex(int device_index) {
-  constexpr int kMaxDevices = 8;
-  static std::array<std::mutex, kMaxDevices> mutexes;
+  static std::mutex map_mutex;
+  static std::unordered_map<int, std::unique_ptr<std::mutex>> mutexes;
   CHECK_GE(device_index, 0);
-  CHECK_LT(device_index, kMaxDevices);
-  return mutexes.at(device_index);
+  std::lock_guard<std::mutex> lock(map_mutex);
+  auto &entry = mutexes[device_index];
+  if (!entry) {
+    entry = std::make_unique<std::mutex>();
+  }
+  return *entry;
 }
 #endif
 constexpr int kWarpSize = 32;
@@ -134,7 +138,8 @@ __device__ __forceinline__ void welford_add(float &avg, float &var_n, int &n,
 // 2D block layout (32 spatial lanes x 8 batch warps) avoids 64-bit division
 // in the inner loop, matching the reference implementation's batch/feature
 // loops. The split axis partitions the batch dimension.
-__global__ void BnNchwCollectStats(const float *__restrict__ input,
+template <typename T>
+__global__ void BnNchwCollectStats(const T *__restrict__ input,
                                    float *__restrict__ partial, int64_t n_total,
                                    int64_t c_total, int64_t hw, int64_t splits,
                                    float eps) {
@@ -150,9 +155,9 @@ __global__ void BnNchwCollectStats(const float *__restrict__ input,
   int n = 0;
   for (int64_t batch = split * blockDim.y + warp; batch < n_total;
        batch += splits * blockDim.y) {
-    const float *x_c = input + batch * c_total * hw + c * hw;
+    const T *x_c = input + batch * c_total * hw + c * hw;
     for (int64_t s = lane; s < hw; s += blockDim.x) {
-      const float v = x_c[s];
+      const float v = common::cuda::Cast<float>(x_c[s]);
       local_sum += v;
       local_sqsum += v * v;
       ++n;
@@ -715,11 +720,16 @@ BatchNormForward(const std::shared_ptr<Tensor> &input,
     auto partial = std::make_shared<Tensor>(
         std::vector<int64_t>{shape.c * plan.splits * 3}, DataType::kFLOAT32,
         device);
-    BnNchwCollectStats<<<dim3(shape.c, plan.splits), dim3(kWarpSize, 8), 0,
-                         stream>>>(static_cast<const float *>(input->DataPtr()),
-                                   static_cast<float *>(partial->DataPtr()),
-                                   shape.n, shape.c, shape.hw, plan.splits,
-                                   eps_f);
+    core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
+        dtype,
+        [=]<typename T>() {
+          BnNchwCollectStats<T>
+              <<<dim3(shape.c, plan.splits), dim3(kWarpSize, 8), 0, stream>>>(
+                  static_cast<const T *>(input->DataPtr()),
+                  static_cast<float *>(partial->DataPtr()), shape.n, shape.c,
+                  shape.hw, plan.splits, eps_f);
+        },
+        "CUDA BatchNormNchwCollectStats");
     BnFoldStats<<<ceil_div(shape.c, kBlockSize), kBlockSize, 0, stream>>>(
         static_cast<const float *>(partial->DataPtr()),
         static_cast<float *>(running_mean->DataPtr()),

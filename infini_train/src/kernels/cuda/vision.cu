@@ -243,8 +243,9 @@ __global__ void MaxPool2x2Stride2Forward(const float2 *__restrict__ input,
   indices[i] = index;
 }
 
-__global__ void MaxPool2dForwardKernel(const float *__restrict__ input,
-                                       float *__restrict__ output,
+template <typename T>
+__global__ void MaxPool2dForwardKernel(const T *__restrict__ input,
+                                       T *__restrict__ output,
                                        int64_t *__restrict__ indices, int64_t n,
                                        int64_t c, int64_t h, int64_t w,
                                        int64_t oh, int64_t ow, int64_t k,
@@ -259,7 +260,7 @@ __global__ void MaxPool2dForwardKernel(const float *__restrict__ input,
   const int64_t ow_idx = pos % ow;
   const int64_t channel = (pos / spatial) % c;
   const int64_t batch = pos / (spatial * c);
-  const float *plane = input + (batch * c + channel) * h * w;
+  const T *plane = input + (batch * c + channel) * h * w;
 
   float best = -std::numeric_limits<float>::infinity();
   int64_t best_idx = -1;
@@ -273,18 +274,19 @@ __global__ void MaxPool2dForwardKernel(const float *__restrict__ input,
       if (iw < 0 || iw >= w) {
         continue;
       }
-      const float value = plane[ih * w + iw];
+      const float value = common::cuda::Cast<float>(plane[ih * w + iw]);
       if (best_idx < 0 || value > best) {
         best = value;
         best_idx = (batch * c + channel) * h * w + ih * w + iw;
       }
     }
   }
-  output[pos] = best;
+  output[pos] = common::cuda::Cast<T>(best);
   indices[pos] = best_idx;
 }
 
-__global__ void MaxPool2dBackwardKernel(const float *__restrict__ grad_output,
+template <typename T>
+__global__ void MaxPool2dBackwardKernel(const T *__restrict__ grad_output,
                                         const int64_t *__restrict__ indices,
                                         float *__restrict__ grad_input,
                                         int64_t numel) {
@@ -292,7 +294,11 @@ __global__ void MaxPool2dBackwardKernel(const float *__restrict__ grad_output,
   if (idx >= numel) {
     return;
   }
-  atomicAdd(grad_input + indices[idx], grad_output[idx]);
+  const int64_t target = indices[idx];
+  if (target < 0) {
+    return;
+  }
+  atomicAdd(grad_input + target, common::cuda::Cast<float>(grad_output[idx]));
 }
 }  // namespace
 
@@ -325,14 +331,15 @@ std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> MaxPool2dForward(
   const int64_t ow = (w + 2 * padding - kernel) / stride + 1;
   CHECK_GT(oh, 0);
   CHECK_GT(ow, 0);
+  const auto dtype = input->Dtype();
   const std::vector<int64_t> out_dims = {n, c, oh, ow};
-  auto output = std::make_shared<Tensor>(out_dims, DataType::kFLOAT32,
-                                         input->GetDevice());
+  auto output = std::make_shared<Tensor>(out_dims, dtype, input->GetDevice());
   auto indices =
       std::make_shared<Tensor>(out_dims, DataType::kINT64, input->GetDevice());
   const int64_t total = n * c * oh * ow;
   const auto stream = CurrentStream(input->GetDevice());
-  if (kernel == 2 && stride == 2 && padding == 0 && h % 2 == 0 && w % 2 == 0 &&
+  if (dtype == DataType::kFLOAT32 && kernel == 2 && stride == 2 &&
+      padding == 0 && h % 2 == 0 && w % 2 == 0 &&
       input->NumElements() <= std::numeric_limits<int>::max() &&
       reinterpret_cast<uintptr_t>(input->DataPtr()) % alignof(float2) == 0) {
     MaxPool2x2Stride2Forward<<<(total + 255) / 256, 256, 0, stream>>>(
@@ -341,11 +348,16 @@ std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> MaxPool2dForward(
         static_cast<int64_t *>(indices->DataPtr()), static_cast<int>(w),
         static_cast<int>(total));
   } else {
-    MaxPool2dForwardKernel<<<(total + 255) / 256, 256, 0, stream>>>(
-        static_cast<const float *>(input->DataPtr()),
-        static_cast<float *>(output->DataPtr()),
-        static_cast<int64_t *>(indices->DataPtr()), n, c, h, w, oh, ow, kernel,
-        stride, padding);
+    core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
+        dtype,
+        [=]<typename T>() {
+          MaxPool2dForwardKernel<T><<<(total + 255) / 256, 256, 0, stream>>>(
+              static_cast<const T *>(input->DataPtr()),
+              static_cast<T *>(output->DataPtr()),
+              static_cast<int64_t *>(indices->DataPtr()), n, c, h, w, oh, ow,
+              kernel, stride, padding);
+        },
+        "CUDA MaxPool2dForward");
   }
   return {output, indices};
 }
@@ -354,16 +366,25 @@ std::shared_ptr<Tensor> MaxPool2dBackward(
     const std::shared_ptr<Tensor> &grad_output,
     const std::shared_ptr<Tensor> &indices,
     const std::vector<int64_t> &input_dims, int64_t kernel) {
-  auto grad_input = std::make_shared<Tensor>(input_dims, DataType::kFLOAT32,
-                                             grad_output->GetDevice());
-  grad_input->Fill(0.0f);
+  const auto dtype = grad_output->Dtype();
+  auto grad_input_fp32 = std::make_shared<Tensor>(
+      input_dims, DataType::kFLOAT32, grad_output->GetDevice());
+  grad_input_fp32->Fill(0.0f);
   const int64_t numel = grad_output->NumElements();
-  MaxPool2dBackwardKernel<<<(numel + 255) / 256, 256, 0,
-                            CurrentStream(grad_output->GetDevice())>>>(
-      static_cast<const float *>(grad_output->DataPtr()),
-      static_cast<const int64_t *>(indices->DataPtr()),
-      static_cast<float *>(grad_input->DataPtr()), numel);
-  return grad_input;
+  const auto stream = CurrentStream(grad_output->GetDevice());
+  core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
+      dtype,
+      [=]<typename T>() {
+        MaxPool2dBackwardKernel<T><<<(numel + 255) / 256, 256, 0, stream>>>(
+            static_cast<const T *>(grad_output->DataPtr()),
+            static_cast<const int64_t *>(indices->DataPtr()),
+            static_cast<float *>(grad_input_fp32->DataPtr()), numel);
+      },
+      "CUDA MaxPool2dBackward");
+  if (dtype == DataType::kFLOAT32) {
+    return grad_input_fp32;
+  }
+  return std::make_shared<Tensor>(grad_input_fp32->To(dtype));
 }
 }  // namespace infini_train::kernels::cuda
 

@@ -90,23 +90,21 @@ struct LtPlan {
 void GemmAndBiasLt(const Device &device, GemmTranspose trans_a, int m, int n,
                    int k, const void *A, int lda, const void *B, int ldb,
                    const void *bias, void *C, int ldc, cudaStream_t stream) {
-  constexpr int kMaxDevices = 8;
-  static std::array<cublasLtHandle_t, kMaxDevices> handles{};
-  static std::array<void *, kMaxDevices> workspaces{};
+  static std::unordered_map<int, cublasLtHandle_t> handles;
   static std::mutex mutex;
   CHECK_GE(device.index(), 0);
-  CHECK_LT(device.index(), kMaxDevices);
+  cublasLtHandle_t lt = nullptr;
   {
     std::lock_guard<std::mutex> lock(mutex);
-    if (handles.at(device.index()) == nullptr) {
-      CUBLAS_CHECK(cublasLtCreate(&handles.at(device.index())));
-      constexpr size_t kWorkspaceBytes = 1ull * 1024 * 1024;
-      CUDA_CHECK(cudaMalloc(&workspaces.at(device.index()), kWorkspaceBytes));
+    auto &handle = handles[device.index()];
+    if (handle == nullptr) {
+      CUBLAS_CHECK(cublasLtCreate(&handle));
     }
+    lt = handle;
   }
-  cublasLtHandle_t lt = handles.at(device.index());
-  void *workspace = workspaces.at(device.index());
   constexpr size_t kWorkspaceBytes = 1ull * 1024 * 1024;
+  void *workspace = nullptr;
+  CUDA_CHECK(cudaMallocAsync(&workspace, kWorkspaceBytes, stream));
 
   const cublasOperation_t op_a =
       trans_a == GemmTranspose::kTranspose ? CUBLAS_OP_T : CUBLAS_OP_N;
@@ -159,6 +157,7 @@ void GemmAndBiasLt(const Device &device, GemmTranspose trans_a, int m, int n,
                               plan->layout_b, &beta, C, plan->layout_c, C,
                               plan->layout_c, &plan->result.algo, workspace,
                               kWorkspaceBytes, stream));
+  CUDA_CHECK(cudaFreeAsync(workspace, stream));
 }
 }  // namespace
 
@@ -540,14 +539,22 @@ std::shared_ptr<Tensor> LinearBackwardBias(
   // TODO(dcj): use thrust::fill or reduce kernel do this
   constexpr int BLOCK_SIZE = 256;
   switch (compute_dtype) {
-    DISPATCH_CASE(WRAP({
-                    ReduceRowsPyTorchKernel<<<(out_features + 127) / 128, 128,
-                                              0, cuda_stream>>>(
-                        static_cast<const float *>(grad_output->DataPtr()),
-                        static_cast<float *>(grad_bias->DataPtr()), bs,
-                        out_features);
-                  }),
-                  DataType::kFLOAT32)
+    DISPATCH_CASE(
+        WRAP({
+          if (bs <= 1024) {
+            ReduceRowsPyTorchKernel<<<(out_features + 127) / 128, 128, 0,
+                                      cuda_stream>>>(
+                static_cast<const float *>(grad_output->DataPtr()),
+                static_cast<float *>(grad_bias->DataPtr()), bs, out_features);
+          } else {
+            ReduceRowsKernel<BLOCK_SIZE>
+                <<<out_features, BLOCK_SIZE, 0, cuda_stream>>>(
+                    static_cast<const float *>(grad_output->DataPtr()),
+                    static_cast<float *>(grad_bias->DataPtr()), bs,
+                    out_features);
+          }
+        }),
+        DataType::kFLOAT32)
     DISPATCH_CASE(
         WRAP({
           ReduceRowsKernel<BLOCK_SIZE>

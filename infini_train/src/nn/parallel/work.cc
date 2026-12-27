@@ -51,13 +51,37 @@ void Work::PrepareWait() const {
     }
     callback = std::move(prepare_wait_callback_);
     prepare_wait_callback_ = nullptr;
+    is_prepared_callback_ = nullptr;
   }
   callback();
 }
 
-void Work::SetPrepareWaitCallback(std::function<void()> callback) {
+bool Work::IsPrepared() const {
+  std::function<bool()> check;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!prepare_wait_callback_) {
+      return true;
+    }
+    check = is_prepared_callback_;
+  }
+  if (!check) {
+    return false;
+  }
+  if (!check()) {
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(mutex_);
+  prepare_wait_callback_ = nullptr;
+  is_prepared_callback_ = nullptr;
+  return true;
+}
+
+void Work::SetPrepareWaitCallback(std::function<void()> callback,
+                                  std::function<bool()> is_prepared) {
   std::lock_guard<std::mutex> lock(mutex_);
   prepare_wait_callback_ = std::move(callback);
+  is_prepared_callback_ = std::move(is_prepared);
 }
 
 bool Work::WaitBlocking(std::chrono::milliseconds timeout) {
@@ -124,7 +148,9 @@ bool Work::IsCompleted() const {
   if (completed_.load(std::memory_order_acquire)) {
     return true;
   }
-  PrepareWait();
+  if (!IsPrepared()) {
+    return false;
+  }
   core::DeviceGuard guard(device_);
   auto *impl = core::GetDeviceGuardImpl(device_.type());
   const auto query = impl->EventQuery(done_event_);

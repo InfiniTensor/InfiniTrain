@@ -384,10 +384,26 @@ void DistributedDataParallel::BroadcastBuffers() {
   if (!ddp_config_.broadcast_buffers || dense_dp_pg_ == nullptr) {
     return;
   }
-  // Module buffers (BatchNorm running statistics) are fixed after DDP wraps
-  // the module, so cache their flattened layout instead of walking the module
-  // tree on every forward.
-  if (!broadcast_pack_.flat) {
+  // Module buffers (BatchNorm running statistics) are normally fixed after DDP
+  // wraps the module, so cache their flattened layout and rebuild only if any
+  // buffer storage pointer changes.
+  bool rebuild_pack = !broadcast_pack_.flat;
+  if (!rebuild_pack) {
+    const auto current_buffers = modules_.at(kModuleName)->Buffers();
+    if (current_buffers.size() != broadcast_pack_.buffers.size()) {
+      rebuild_pack = true;
+    } else {
+      for (size_t i = 0; i < current_buffers.size(); ++i) {
+        if (current_buffers[i].get() != broadcast_pack_.buffers[i].get() ||
+            current_buffers[i]->DataPtr() !=
+                broadcast_pack_.buffers[i]->DataPtr()) {
+          rebuild_pack = true;
+          break;
+        }
+      }
+    }
+  }
+  if (rebuild_pack) {
     const auto buffers = modules_.at(kModuleName)->Buffers();
     if (buffers.empty()) {
       return;
@@ -400,9 +416,13 @@ void DistributedDataParallel::BroadcastBuffers() {
     for (const auto &buffer : buffers) {
       CHECK_NOTNULL(buffer);
       CHECK_EQ(device, buffer->GetDevice());
+      // Pad each buffer offset to 4 bytes so BufferCopyKernel's uint32_t word
+      // copies are always properly aligned even for sub-word buffer dtypes.
+      total_bytes = (total_bytes + 3) & ~size_t{3};
       broadcast_pack_.offsets.push_back(static_cast<int64_t>(total_bytes));
       total_bytes += buffer->SizeInBytes();
     }
+    total_bytes = (total_bytes + 3) & ~size_t{3};
     broadcast_pack_.num_buffers =
         static_cast<int64_t>(broadcast_pack_.buffers.size());
     broadcast_pack_.total_bytes = total_bytes;

@@ -165,7 +165,7 @@ __global__ void MeanRowsPyTorchOrderKernel(const float *__restrict__ input,
   float sum = acc[0];
   for (int k = 1; k < 4; ++k) sum += acc[k];
   for (int offset = lanes >> 1; offset > 0; offset >>= 1) {
-    sum += __shfl_down_sync(0xffffffffu, sum, offset);
+    sum += __shfl_down_sync(0xffffffffu, sum, offset, lanes);
   }
   if (valid && lane == 0) {
     output[n] = sum * factor;
@@ -262,9 +262,8 @@ std::shared_ptr<Tensor> ReduceOpForward(const std::shared_ptr<Tensor> &input,
                                    : kMaxThreads;
             const int h_pow2 =
                 h_i < kMaxThreads ? MeanLastPow2(h_i) : kMaxThreads;
-            int bw = std::min(h_pow2, 32);
-            int bh = std::min(n_pow2, kMaxThreads / bw);
-            bw = std::min(h_pow2, kMaxThreads / bh);
+            const int bw = std::min(h_pow2, 32);
+            const int bh = std::min(n_pow2, kMaxThreads / bw);
             const int64_t grid = (N + bh - 1) / bh;
             const float factor =
                 static_cast<float>(N) / static_cast<float>(N * H);

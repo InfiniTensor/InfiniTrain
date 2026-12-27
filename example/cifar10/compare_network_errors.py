@@ -1,7 +1,7 @@
 """Compare InfiniTrain vs PyTorch full-network alignment exports.
 
 Usage: python3 compare_network_errors.py \
-  --torch torch_network_ref.npz --infini /tmp/opencode/infini_network_ref
+  --torch torch_network_ref.npz --infini build/align_networks/infini
 """
 
 import argparse
@@ -25,7 +25,7 @@ def stats(a, b):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--torch", default="torch_network_ref.npz")
-    parser.add_argument("--infini", default="/tmp/opencode/infini_network_ref")
+    parser.add_argument("--infini", default="build/align_networks/infini")
     parser.add_argument("--report", default="")
     args = parser.parse_args()
 

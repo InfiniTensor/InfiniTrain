@@ -4,7 +4,7 @@ Model definitions mirror example/cifar10/models.cc (CIFAR ResNet-18 and
 MobileNetV2, width_mult=1.0) so the comparison is apples-to-apples.
 
 Usage:
-  python3 bench_torch_train.py --model resnet18 --data /root/work/cifar/cifar10_train.bin \
+  python3 bench_torch_train.py --model resnet18 --data data/cifar10_train.bin \
       --bs 128 --steps 50 --workers 8
   python3 bench_torch_train.py --model resnet18 --synthetic --bs 128 --steps 50
   python3 bench_torch_train.py --model resnet18 --data cifar10_train.bin \

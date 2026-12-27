@@ -184,21 +184,21 @@ __global__ void LayerNormParameterGradKernel(
   constexpr int kFeaturesPerBlock = 32;
   const int feature_idx = blockIdx.x * kFeaturesPerBlock + threadIdx.x;
   const int warp = threadIdx.y;
-  if (feature_idx >= embed_dim) {
-    return;
-  }
+  const bool valid = feature_idx < embed_dim;
 
   float grad_weight_sum = 0.0f;
   float grad_bias_sum = 0.0f;
-  for (int64_t token_idx = warp; token_idx < num_tokens; token_idx += WARPS) {
-    const int64_t offset = token_idx * embed_dim + feature_idx;
-    const float grad_output_val =
-        common::cuda::Cast<float>(grad_output[offset]);
-    const float norm =
-        (common::cuda::Cast<float>(input[offset]) - mean[token_idx]) *
-        rstd[token_idx];
-    grad_weight_sum += grad_output_val * norm;
-    grad_bias_sum += grad_output_val;
+  if (valid) {
+    for (int64_t token_idx = warp; token_idx < num_tokens; token_idx += WARPS) {
+      const int64_t offset = token_idx * embed_dim + feature_idx;
+      const float grad_output_val =
+          common::cuda::Cast<float>(grad_output[offset]);
+      const float norm =
+          (common::cuda::Cast<float>(input[offset]) - mean[token_idx]) *
+          rstd[token_idx];
+      grad_weight_sum += grad_output_val * norm;
+      grad_bias_sum += grad_output_val;
+    }
   }
 
   __shared__ float sh_weight[WARPS][kFeaturesPerBlock];
@@ -207,7 +207,7 @@ __global__ void LayerNormParameterGradKernel(
   sh_bias[warp][threadIdx.x] = grad_bias_sum;
   __syncthreads();
 
-  if (warp == 0) {
+  if (warp == 0 && valid) {
     float w = 0.0f;
     float b = 0.0f;
 #pragma unroll

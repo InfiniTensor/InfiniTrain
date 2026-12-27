@@ -20,75 +20,30 @@
 #include "glog/logging.h"
 
 #include "infini_train/include/common/cuda/common_cuda.h"
+#include "infini_train/include/common/cuda/kernel_helper.cuh"
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
 
+#include "infini_train/src/core/runtime/cuda/cuda_dispatch.h"
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
 #include "infini_train/src/kernels/cuda/common/gemm.cuh"
 
+#ifdef USE_CUDNN
 #include <cudnn.h>
 #include <cudnn_frontend.h>
 
 namespace fe = cudnn_frontend;
+#endif
 
 namespace infini_train::kernels::cuda {
 namespace {
-#define CUDNN_CHECK(call)                                                    \
-  do {                                                                       \
-    cudnnStatus_t status_ = (call);                                          \
-    CHECK_EQ(status_, CUDNN_STATUS_SUCCESS) << cudnnGetErrorString(status_); \
-  } while (0)
-
 cudaStream_t CurrentStream(const Device &device) {
   auto *stream = dynamic_cast<core::cuda::CudaStream *>(
       core::GetDeviceGuardImpl(device.type())->GetStream(device));
   CHECK_NE(stream, nullptr);
   return stream->cuda_stream();
-}
-
-cudnnHandle_t &GetCudnnHandle(int device_index) {
-  constexpr int kMaxDevices = 8;
-  static std::array<cudnnHandle_t, kMaxDevices> handles{};
-  CHECK_GE(device_index, 0);
-  CHECK_LT(device_index, kMaxDevices);
-  auto &handle = handles.at(device_index);
-  if (handle == nullptr) {
-    CUDNN_CHECK(cudnnCreate(&handle));
-  }
-  return handle;
-}
-
-std::mutex &HandleMutex(int device_index) {
-  constexpr int kMaxDevices = 8;
-  static std::array<std::mutex, kMaxDevices> mutexes;
-  CHECK_GE(device_index, 0);
-  CHECK_LT(device_index, kMaxDevices);
-  return mutexes.at(device_index);
-}
-
-// cuDNN may request workspace. Keep a small size-keyed cache of device buffers
-// so repeated training steps do not call cudaMalloc on every iteration.
-void *GetWorkspace(int device_index, size_t bytes) {
-  if (bytes == 0) {
-    return nullptr;
-  }
-  constexpr int kMaxDevices = 8;
-  CHECK_GE(device_index, 0);
-  CHECK_LT(device_index, kMaxDevices);
-  static std::mutex mutex;
-  static std::array<std::unordered_map<size_t, void *>, kMaxDevices> cache;
-  std::lock_guard<std::mutex> lock(mutex);
-  auto &device_cache = cache.at(device_index);
-  auto it = device_cache.find(bytes);
-  if (it != device_cache.end()) {
-    return it->second;
-  }
-  void *ptr = nullptr;
-  CUDA_CHECK(cudaMalloc(&ptr, bytes));
-  device_cache[bytes] = ptr;
-  return ptr;
 }
 
 struct ConvGeom {
@@ -123,6 +78,37 @@ ConvGeom MakeGeom(const std::vector<int64_t> &input_dims,
   CHECK_GT(g.oh, 0);
   CHECK_GT(g.ow, 0);
   return g;
+}
+
+#ifdef USE_CUDNN
+#define CUDNN_CHECK(call)                                                    \
+  do {                                                                       \
+    cudnnStatus_t status_ = (call);                                          \
+    CHECK_EQ(status_, CUDNN_STATUS_SUCCESS) << cudnnGetErrorString(status_); \
+  } while (0)
+
+cudnnHandle_t &GetCudnnHandle(int device_index) {
+  static std::mutex map_mutex;
+  static std::unordered_map<int, cudnnHandle_t> handles;
+  CHECK_GE(device_index, 0);
+  std::lock_guard<std::mutex> lock(map_mutex);
+  auto &handle = handles[device_index];
+  if (handle == nullptr) {
+    CUDNN_CHECK(cudnnCreate(&handle));
+  }
+  return handle;
+}
+
+std::mutex &HandleMutex(int device_index) {
+  static std::mutex map_mutex;
+  static std::unordered_map<int, std::unique_ptr<std::mutex>> mutexes;
+  CHECK_GE(device_index, 0);
+  std::lock_guard<std::mutex> lock(map_mutex);
+  auto &entry = mutexes[device_index];
+  if (!entry) {
+    entry = std::make_unique<std::mutex>();
+  }
+  return *entry;
 }
 
 enum class ConvKind { kForward, kBackwardData, kBackwardFilter };
@@ -365,9 +351,12 @@ ConvPlan GetPlan(ConvKind kind, const ConvGeom &g, int device_index,
 }
 
 void ExecutePlan(const ConvPlan &plan, const std::vector<void *> &data_ptrs,
-                 const std::vector<int64_t> &uids, int device_index,
+                 const std::vector<int64_t> &uids, int /*device_index*/,
                  cudnnHandle_t handle, cudaStream_t stream) {
-  void *workspace = GetWorkspace(device_index, plan.workspace_size);
+  void *workspace = nullptr;
+  if (plan.workspace_size > 0) {
+    CUDA_CHECK(cudaMallocAsync(&workspace, plan.workspace_size, stream));
+  }
   auto pack = fe::VariantPackBuilder()
                   .setWorkspacePointer(workspace)
                   .setDataPointers(static_cast<int64_t>(data_ptrs.size()),
@@ -376,6 +365,9 @@ void ExecutePlan(const ConvPlan &plan, const std::vector<void *> &data_ptrs,
                   .build();
   CUDNN_CHECK(cudnnBackendExecute(handle, plan.plan->get_raw_desc(),
                                   pack.get_raw_desc()));
+  if (workspace != nullptr) {
+    CUDA_CHECK(cudaFreeAsync(workspace, stream));
+  }
 }
 
 std::shared_ptr<Tensor> CudnnConv(ConvKind kind, const ConvGeom &g,
@@ -399,6 +391,287 @@ std::shared_ptr<Tensor> CudnnConv(ConvKind kind, const ConvGeom &g,
   ExecutePlan(plan, ptrs, uids, device.index(), handle, stream);
   return nullptr;
 }
+#else
+// Zero-cuDNN fallback kernels for dense (groups == 1) Conv2d:
+// im2col + cuBLAS GEMM, with a zero-copy path for 1x1 stride-1 padding-0.
+template <typename T>
+__global__ void Im2ColBatchedKernel(const T *__restrict__ input,
+                                    T *__restrict__ col, int64_t n, int64_t c,
+                                    int64_t h, int64_t w, int64_t r, int64_t s,
+                                    int64_t oh, int64_t ow, int64_t stride,
+                                    int64_t padding, int64_t dilation) {
+  const int64_t c_col = c * r * s;
+  const int64_t spatial = oh * ow;
+  const int64_t total = n * c_col * spatial;
+  const int64_t idx =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total) {
+    return;
+  }
+  const int64_t sp = idx % spatial;
+  const int64_t rem = idx / spatial;
+  const int64_t col_ch = rem % c_col;
+  const int64_t batch = rem / c_col;
+
+  const int64_t ks = col_ch % s;
+  const int64_t kr = (col_ch / s) % r;
+  const int64_t ch = col_ch / (r * s);
+
+  const int64_t oh_idx = sp / ow;
+  const int64_t ow_idx = sp % ow;
+  const int64_t ih = oh_idx * stride - padding + kr * dilation;
+  const int64_t iw = ow_idx * stride - padding + ks * dilation;
+  if (ih >= 0 && ih < h && iw >= 0 && iw < w) {
+    col[idx] = input[((batch * c + ch) * h + ih) * w + iw];
+  } else {
+    col[idx] = common::cuda::Cast<T>(0.0f);
+  }
+}
+
+// Packs [N, C, M] -> [C, N * M] so weight gradients run as one single GEMM.
+template <typename T>
+__global__ void TransposeNcmToCnmKernel(const T *__restrict__ src,
+                                        T *__restrict__ dst, int64_t n,
+                                        int64_t c, int64_t m) {
+  const int64_t total = n * c * m;
+  const int64_t idx =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total) {
+    return;
+  }
+  const int64_t mi = idx % m;
+  const int64_t rem = idx / m;
+  const int64_t ci = rem % c;
+  const int64_t ni = rem / c;
+  dst[(ci * n + ni) * m + mi] = src[idx];
+}
+
+// Deterministic atomic-free Col2Im: one thread per input element (n, c, h, w).
+template <typename T>
+__global__ void Col2ImBatchedKernel(const T *__restrict__ col,
+                                    T *__restrict__ grad_input, int64_t n,
+                                    int64_t c, int64_t h, int64_t w, int64_t r,
+                                    int64_t s, int64_t oh, int64_t ow,
+                                    int64_t stride, int64_t padding,
+                                    int64_t dilation) {
+  const int64_t total = n * c * h * w;
+  const int64_t idx =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total) {
+    return;
+  }
+  const int64_t iw = idx % w;
+  const int64_t rem1 = idx / w;
+  const int64_t ih = rem1 % h;
+  const int64_t rem2 = rem1 / h;
+  const int64_t ch = rem2 % c;
+  const int64_t batch = rem2 / c;
+
+  const int64_t c_col = c * r * s;
+  const int64_t spatial = oh * ow;
+  const T *col_batch = col + batch * c_col * spatial;
+  float sum = 0.0f;
+  for (int64_t kr = 0; kr < r; ++kr) {
+    const int64_t hn = ih + padding - kr * dilation;
+    if (hn < 0 || hn % stride != 0) {
+      continue;
+    }
+    const int64_t oh_idx = hn / stride;
+    if (oh_idx >= oh) {
+      continue;
+    }
+    for (int64_t ks = 0; ks < s; ++ks) {
+      const int64_t wn = iw + padding - ks * dilation;
+      if (wn < 0 || wn % stride != 0) {
+        continue;
+      }
+      const int64_t ow_idx = wn / stride;
+      if (ow_idx >= ow) {
+        continue;
+      }
+      const int64_t col_ch = (ch * r + kr) * s + ks;
+      sum += common::cuda::Cast<float>(
+          col_batch[col_ch * spatial + oh_idx * ow + ow_idx]);
+    }
+  }
+  grad_input[idx] = common::cuda::Cast<T>(sum);
+}
+
+void GemmConvForward(const std::shared_ptr<Tensor> &input,
+                     const std::shared_ptr<Tensor> &weight,
+                     const std::shared_ptr<Tensor> &output, const ConvGeom &g,
+                     cudaStream_t stream) {
+  const auto device = input->GetDevice();
+  const auto dtype = input->Dtype();
+  const int64_t c_col = g.c * g.r * g.s;
+  const int64_t spatial = g.oh * g.ow;
+  const bool is_1x1_unit =
+      g.r == 1 && g.s == 1 && g.stride == 1 && g.padding == 0;
+  std::shared_ptr<Tensor> col = input;
+  if (!is_1x1_unit) {
+    col = std::make_shared<Tensor>(std::vector<int64_t>{g.n, c_col, spatial},
+                                   dtype, device);
+    const int64_t total = g.n * c_col * spatial;
+    core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
+        dtype,
+        [=]<typename T>() {
+          Im2ColBatchedKernel<T><<<(total + 255) / 256, 256, 0, stream>>>(
+              static_cast<const T *>(input->DataPtr()),
+              static_cast<T *>(col->DataPtr()), g.n, g.c, g.h, g.w, g.r, g.s,
+              g.oh, g.ow, g.stride, g.padding, g.dilation);
+        },
+        "CUDA Im2ColBatched");
+  }
+  GemmParams p;
+  p.trans_a = GemmTranspose::kNoTranspose;
+  p.trans_b = GemmTranspose::kNoTranspose;
+  p.m = static_cast<int>(spatial);
+  p.n = static_cast<int>(g.k);
+  p.k = static_cast<int>(c_col);
+  p.A = col->DataPtr();
+  p.lda = static_cast<int>(spatial);
+  p.B = weight->DataPtr();
+  p.ldb = static_cast<int>(c_col);
+  p.C = output->DataPtr();
+  p.ldc = static_cast<int>(spatial);
+  p.alpha = 1.0f;
+  p.beta = 0.0f;
+  p.batch_count = static_cast<int>(g.n);
+  if (g.n > 1) {
+    p.stride_a = static_cast<long long>(c_col) * spatial;
+    p.stride_b = 0;
+    p.stride_c = static_cast<long long>(g.k) * spatial;
+  }
+  p.input_dtype = dtype;
+  p.output_dtype = dtype;
+  Gemm(device, p);
+}
+
+void GemmConvBackwardInput(const std::shared_ptr<Tensor> &weight,
+                           const std::shared_ptr<Tensor> &grad_output,
+                           const std::shared_ptr<Tensor> &grad_input,
+                           const ConvGeom &g, cudaStream_t stream) {
+  const auto device = grad_output->GetDevice();
+  const auto dtype = grad_output->Dtype();
+  const int64_t c_col = g.c * g.r * g.s;
+  const int64_t spatial = g.oh * g.ow;
+  const bool is_1x1_unit =
+      g.r == 1 && g.s == 1 && g.stride == 1 && g.padding == 0;
+  std::shared_ptr<Tensor> col_grad =
+      is_1x1_unit
+          ? grad_input
+          : std::make_shared<Tensor>(std::vector<int64_t>{g.n, c_col, spatial},
+                                     dtype, device);
+  GemmParams p;
+  p.trans_a = GemmTranspose::kNoTranspose;
+  p.trans_b = GemmTranspose::kTranspose;
+  p.m = static_cast<int>(spatial);
+  p.n = static_cast<int>(c_col);
+  p.k = static_cast<int>(g.k);
+  p.A = grad_output->DataPtr();
+  p.lda = static_cast<int>(spatial);
+  p.B = weight->DataPtr();
+  p.ldb = static_cast<int>(c_col);
+  p.C = col_grad->DataPtr();
+  p.ldc = static_cast<int>(spatial);
+  p.alpha = 1.0f;
+  p.beta = 0.0f;
+  p.batch_count = static_cast<int>(g.n);
+  if (g.n > 1) {
+    p.stride_a = static_cast<long long>(g.k) * spatial;
+    p.stride_b = 0;
+    p.stride_c = static_cast<long long>(c_col) * spatial;
+  }
+  p.input_dtype = dtype;
+  p.output_dtype = dtype;
+  Gemm(device, p);
+
+  if (!is_1x1_unit) {
+    const int64_t total = g.n * g.c * g.h * g.w;
+    core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
+        dtype,
+        [=]<typename T>() {
+          Col2ImBatchedKernel<T><<<(total + 255) / 256, 256, 0, stream>>>(
+              static_cast<const T *>(col_grad->DataPtr()),
+              static_cast<T *>(grad_input->DataPtr()), g.n, g.c, g.h, g.w, g.r,
+              g.s, g.oh, g.ow, g.stride, g.padding, g.dilation);
+        },
+        "CUDA Col2ImBatched");
+  }
+}
+
+void GemmConvBackwardWeight(const std::shared_ptr<Tensor> &input,
+                            const std::shared_ptr<Tensor> &grad_output,
+                            const std::shared_ptr<Tensor> &grad_weight,
+                            const ConvGeom &g, cudaStream_t stream) {
+  const auto device = input->GetDevice();
+  const auto dtype = input->Dtype();
+  const int64_t c_col = g.c * g.r * g.s;
+  const int64_t spatial = g.oh * g.ow;
+  const int64_t nm = g.n * spatial;
+  const bool is_1x1_unit =
+      g.r == 1 && g.s == 1 && g.stride == 1 && g.padding == 0;
+
+  std::shared_ptr<Tensor> col = input;
+  if (!is_1x1_unit) {
+    col = std::make_shared<Tensor>(std::vector<int64_t>{g.n, c_col, spatial},
+                                   dtype, device);
+    const int64_t total = g.n * c_col * spatial;
+    core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
+        dtype,
+        [=]<typename T>() {
+          Im2ColBatchedKernel<T><<<(total + 255) / 256, 256, 0, stream>>>(
+              static_cast<const T *>(input->DataPtr()),
+              static_cast<T *>(col->DataPtr()), g.n, g.c, g.h, g.w, g.r, g.s,
+              g.oh, g.ow, g.stride, g.padding, g.dilation);
+        },
+        "CUDA Im2ColBatched");
+  }
+
+  std::shared_ptr<Tensor> col_cnm = col;
+  std::shared_ptr<Tensor> dy_knm = grad_output;
+  if (g.n > 1) {
+    col_cnm = std::make_shared<Tensor>(std::vector<int64_t>{c_col, nm}, dtype,
+                                       device);
+    dy_knm =
+        std::make_shared<Tensor>(std::vector<int64_t>{g.k, nm}, dtype, device);
+    const int64_t col_total = g.n * c_col * spatial;
+    const int64_t dy_total = g.n * g.k * spatial;
+    core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
+        dtype,
+        [=]<typename T>() {
+          TransposeNcmToCnmKernel<T>
+              <<<(col_total + 255) / 256, 256, 0, stream>>>(
+                  static_cast<const T *>(col->DataPtr()),
+                  static_cast<T *>(col_cnm->DataPtr()), g.n, c_col, spatial);
+          TransposeNcmToCnmKernel<T>
+              <<<(dy_total + 255) / 256, 256, 0, stream>>>(
+                  static_cast<const T *>(grad_output->DataPtr()),
+                  static_cast<T *>(dy_knm->DataPtr()), g.n, g.k, spatial);
+        },
+        "CUDA TransposeNcmToCnm");
+  }
+
+  GemmParams p;
+  p.trans_a = GemmTranspose::kTranspose;
+  p.trans_b = GemmTranspose::kNoTranspose;
+  p.m = static_cast<int>(c_col);
+  p.n = static_cast<int>(g.k);
+  p.k = static_cast<int>(nm);
+  p.A = col_cnm->DataPtr();
+  p.lda = static_cast<int>(nm);
+  p.B = dy_knm->DataPtr();
+  p.ldb = static_cast<int>(nm);
+  p.C = grad_weight->DataPtr();
+  p.ldc = static_cast<int>(c_col);
+  p.alpha = 1.0f;
+  p.beta = 0.0f;
+  p.batch_count = 1;
+  p.input_dtype = dtype;
+  p.output_dtype = dtype;
+  Gemm(device, p);
+}
+#endif
 
 // ------------------------- bias kernels -------------------------
 
@@ -959,11 +1232,15 @@ std::shared_ptr<Tensor> Conv2dForward(const std::shared_ptr<Tensor> &input,
   if (groups == 1) {
     output = std::make_shared<Tensor>(
         std::vector<int64_t>{g.n, g.k, g.oh, g.ow}, dtype, input->GetDevice());
+#ifdef USE_CUDNN
     // Route every dense forward convolution through cuDNN so the execution
     // plan and rounding match the PyTorch CUDA reference, including 1x1
     // pointwise convolutions.
     CudnnConv(ConvKind::kForward, g, input->GetDevice(), input->DataPtr(),
               weight->DataPtr(), output->DataPtr(), dtype);
+#else
+    GemmConvForward(input, weight, output, g, stream);
+#endif
   } else if (groups == g.c && weight->Dims()[1] == 1) {
     output = DepthwiseForward(input, weight, bias, g, stream);
   } else {
@@ -998,9 +1275,13 @@ std::shared_ptr<Tensor> Conv2dBackwardInput(
   if (groups == 1) {
     auto grad_input =
         std::make_shared<Tensor>(input_dims, dtype, grad_output->GetDevice());
+#ifdef USE_CUDNN
     CudnnConv(ConvKind::kBackwardData, g, grad_output->GetDevice(),
               grad_output->DataPtr(), weight->DataPtr(), grad_input->DataPtr(),
               dtype);
+#else
+    GemmConvBackwardInput(weight, grad_output, grad_input, g, stream);
+#endif
     return grad_input;
   }
   CHECK_EQ(groups, g.c) << "CUDA Conv2d supports only groups=1 or depthwise";
@@ -1029,9 +1310,13 @@ std::shared_ptr<Tensor> Conv2dBackwardWeight(
   if (groups == 1) {
     auto grad_weight = std::make_shared<Tensor>(
         std::vector<int64_t>{g.k, g.c, g.r, g.s}, dtype, input->GetDevice());
+#ifdef USE_CUDNN
     CudnnConv(ConvKind::kBackwardFilter, g, input->GetDevice(),
               input->DataPtr(), grad_output->DataPtr(), grad_weight->DataPtr(),
               dtype);
+#else
+    GemmConvBackwardWeight(input, grad_output, grad_weight, g, stream);
+#endif
     return grad_weight;
   }
   CHECK_EQ(groups, g.c) << "CUDA Conv2d supports only groups=1 or depthwise";

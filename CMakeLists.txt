@@ -159,6 +159,7 @@ if(USE_CUDA)
       glog
       CUDA::cudart
       CUDA::cublas
+      CUDA::cublasLt
       CUDA::cuda_driver
   )
   if(USE_CUDNN)
@@ -203,6 +204,7 @@ if(USE_CUDA)
     PUBLIC
       CUDA::cudart
       CUDA::cublas
+      CUDA::cublasLt
       CUDA::cuda_driver
   )
   if(USE_CUDNN)

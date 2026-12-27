@@ -31,7 +31,7 @@
 
 using namespace infini_train;
 
-DEFINE_string(output_dir, "/tmp/opencode/align_matrix/infini",
+DEFINE_string(output_dir, "build/align_matrix/infini",
               "directory for exported tensors and metadata");
 DEFINE_string(device, "cuda", "cpu or cuda");
 DEFINE_string(model, "resnet18", "resnet18 or mobilenetv2");

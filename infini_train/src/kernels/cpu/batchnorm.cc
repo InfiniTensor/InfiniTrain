@@ -181,7 +181,9 @@ BatchNormForward(const std::shared_ptr<Tensor> &input,
 
       rm[c] = momentum_f * mean_c + (1.0f - momentum_f) * rm[c];
       const double unbiased_var =
-          static_cast<double>(var_sum_f / static_cast<float>(shape.S - 1));
+          shape.S > 1
+              ? static_cast<double>(var_sum_f / static_cast<float>(shape.S - 1))
+              : 0.0;
       rv[c] =
           static_cast<float>(static_cast<double>(momentum_f) * unbiased_var +
                              static_cast<double>((1.0f - momentum_f) * rv[c]));

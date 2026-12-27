@@ -30,7 +30,7 @@
 
 using namespace infini_train;
 
-DEFINE_string(output_dir, "/tmp/opencode/align_ops/infini", "export directory");
+DEFINE_string(output_dir, "build/align_ops/infini", "export directory");
 DEFINE_string(device, "cpu", "cpu or cuda");
 DEFINE_string(op, "conv", "conv|bn|relu|relu6|maxpool|gap|linear|ce|flatten");
 DEFINE_int32(n, 2, "batch size");

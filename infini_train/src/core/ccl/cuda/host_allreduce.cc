@@ -52,6 +52,7 @@ struct alignas(128) SharedHeader {
   std::atomic<uint32_t> magic;
   std::atomic<uint32_t> init_status[2];
   std::atomic<uint64_t> d2h_ready[2][kFlagSlots];
+  std::atomic<uint64_t> consumed_seq[2];
 };
 
 static_assert(std::atomic<uint64_t>::is_always_lock_free);
@@ -177,6 +178,8 @@ void ReduceRange(const float *a, const float *b, float *out, size_t begin,
 struct TaskState {
   void MarkPrepared() { prepared.store(true, std::memory_order_release); }
 
+  bool IsPrepared() const { return prepared.load(std::memory_order_acquire); }
+
   void WaitPrepared() {
     while (!prepared.load(std::memory_order_acquire)) {
       CpuRelax();
@@ -229,7 +232,7 @@ struct HostAllReduce::Impl {
   std::mutex queue_mutex;
   std::condition_variable queue_cv;
   std::deque<Task> queue;
-  bool stop = false;
+  std::atomic<bool> stop{false};
 
   std::array<Task, kReadyRingSize> ready_ring;
   std::mutex ready_mutex;
@@ -238,9 +241,11 @@ struct HostAllReduce::Impl {
   uint64_t ready_tail = 0;
   bool summer_stop = false;
   uint64_t ready_produced = 0;
+  std::atomic<uint64_t> d2h_retired_seq{0};
 
   uint64_t next_sequence = 1;
   size_t next_offset = 0;
+  uint64_t wrap_barrier_seq = 0;
 
   explicit Impl(HostAllReduce::Impl &&) = delete;
 
@@ -270,7 +275,7 @@ HostAllReduce::~HostAllReduce() {
   }
   {
     std::lock_guard<std::mutex> lock(impl_->queue_mutex);
-    impl_->stop = true;
+    impl_->stop.store(true, std::memory_order_release);
   }
   impl_->queue_cv.notify_all();
   if (impl_->worker.joinable()) {
@@ -327,7 +332,7 @@ bool HostAllReduce::Initialize() {
   const auto deadline =
       std::chrono::steady_clock::now() + std::chrono::seconds(5);
   if (s.group_rank == 0) {
-    s.fd = open(s.shm_path.c_str(), O_CREAT | O_RDWR | O_TRUNC, 0666);
+    s.fd = open(s.shm_path.c_str(), O_CREAT | O_RDWR | O_TRUNC, 0600);
     if (s.fd < 0) {
       LOG(WARNING) << "HostAllReduce: failed to create " << s.shm_path;
       return false;
@@ -441,14 +446,20 @@ void HostAllReduce::Impl::WorkerLoop() {
     Task task;
     {
       std::unique_lock<std::mutex> lock(queue_mutex);
-      queue_cv.wait(lock, [&] { return stop || !queue.empty(); });
-      if (stop && queue.empty()) {
+      queue_cv.wait(lock, [&] {
+        return stop.load(std::memory_order_acquire) || !queue.empty();
+      });
+      if (stop.load(std::memory_order_acquire) && queue.empty()) {
         return;
       }
       task = queue.front();
       queue.pop_front();
     }
     ProcessTask(task);
+    if (stop.load(std::memory_order_acquire)) {
+      task.state->MarkPrepared();
+      return;
+    }
     {
       std::unique_lock<std::mutex> lock(ready_mutex);
       ready_cv.wait(lock, [&] {
@@ -496,12 +507,16 @@ void HostAllReduce::Impl::ProcessTask(const Task &task) {
   // ready; wait only for that copy so later buckets' copies are already in
   // flight instead of waiting behind this task's reduction and H2D.
   CUDA_CHECK(cudaEventSynchronize(task.d2h_event));
+  d2h_retired_seq.store(task.sequence, std::memory_order_release);
   header->d2h_ready[group_rank][slot].store(task.sequence,
                                             std::memory_order_release);
 
   const int peer = 1 - group_rank;
   while (header->d2h_ready[peer][slot].load(std::memory_order_acquire) <
          task.sequence) {
+    if (stop.load(std::memory_order_acquire)) {
+      return;
+    }
     CpuRelax();
   }
 }
@@ -522,6 +537,11 @@ void HostAllReduce::Impl::ProcessReadyTask(Task &task) {
   CUDA_CHECK(cudaMemcpyAsync(task.device_ptr, local_out, bytes,
                              cudaMemcpyHostToDevice, h2d_stream));
   CUDA_CHECK(cudaEventRecord(GetCudaEvent(task.done_event), h2d_stream));
+  // Signal that this rank has finished reading both InputArenas and queued H2D
+  // for task.sequence. Before reusing arena offsets across a wrap-around, the
+  // producer waits for both ranks' consumed_seq and h2d_stream to pass.
+  header->consumed_seq[group_rank].store(task.sequence,
+                                         std::memory_order_release);
 }
 
 std::shared_ptr<nn::parallel::Work> HostAllReduce::AllReduce(
@@ -551,11 +571,36 @@ std::shared_ptr<nn::parallel::Work> HostAllReduce::AllReduce(
   {
     std::lock_guard<std::mutex> lock(s.queue_mutex);
     if (s.next_offset + aligned_bytes > kArenaBytes) {
+      // Wait until both ranks have finished reading the previous arena cycle
+      // and local H2D copies from output_arena have drained before wrapping.
+      const uint64_t wait_seq = s.next_sequence - 1;
+      while (s.header->consumed_seq[0].load(std::memory_order_acquire) <
+                 wait_seq ||
+             s.header->consumed_seq[1].load(std::memory_order_acquire) <
+                 wait_seq) {
+        if (s.stop.load(std::memory_order_acquire)) {
+          break;
+        }
+        CpuRelax();
+      }
+      CUDA_CHECK(cudaStreamSynchronize(s.h2d_stream));
       s.next_offset = 0;
+      s.wrap_barrier_seq = wait_seq;
     }
     task.offset = s.next_offset;
     s.next_offset += aligned_bytes;
     task.sequence = s.next_sequence++;
+    // Ensure the reusable d2h_done_events ring slot is no longer awaited by
+    // WorkerLoop before recording a new event into it.
+    if (task.sequence > s.d2h_done_events.size()) {
+      const uint64_t min_retired = task.sequence - s.d2h_done_events.size();
+      while (s.d2h_retired_seq.load(std::memory_order_acquire) < min_retired) {
+        if (s.stop.load(std::memory_order_acquire)) {
+          break;
+        }
+        CpuRelax();
+      }
+    }
     const size_t event_idx =
         static_cast<size_t>(task.sequence - 1) % s.d2h_done_events.size();
     task.d2h_event = s.d2h_done_events[event_idx];
@@ -574,7 +619,8 @@ std::shared_ptr<nn::parallel::Work> HostAllReduce::AllReduce(
   }
   s.queue_cv.notify_one();
 
-  work->SetPrepareWaitCallback([state] { state->WaitPrepared(); });
+  work->SetPrepareWaitCallback([state] { state->WaitPrepared(); },
+                               [state] { return state->IsPrepared(); });
   if (async_op) {
     return work;
   }

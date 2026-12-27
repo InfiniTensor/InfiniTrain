@@ -43,8 +43,8 @@
 
 ## 参考资源 3：TensorPlay p10（CUDA 算法结构参考）
 
-1. **名称**：TensorPlay p10 CUDA 算子实现（本地对照仓库 `TensorPlay/tensorplay-main`）
-2. **链接**：本地对照仓库 `/home/bluemoon/projects/TensorPlay/tensorplay-main`（`origin` 为 `bluemoon-o2/TensorPlay`，非公开仓库；未作为构建依赖引入）
+1. **名称**：TensorPlay p10 CUDA 算子实现（自研历史仓库 `bluemoon-o2/TensorPlay`）
+2. **链接**：`bluemoon-o2/TensorPlay`（非公开自研仓库；未作为构建依赖引入）
 3. **参考的具体内容**：
    - `p10/src/backend/cuda/cudnn/ConvV8Kernels.cu`：cuDNN v8 backend graph API 的 forward / dgrad / wgrad 构图、变体 pack 组织与按几何 shape 缓存 plan 的算法结构（对应 `infini_train/src/kernels/cuda/conv.cu` 文件头与第 223 行附近注释）；
    - `p10/src/backend/cuda/DepthwiseConv2dKernels.cu`：depthwise 卷积每线程处理相邻输出列、filter taps 驻留寄存器、模板化 tap 数与 stride 的向量化结构（对应 `conv.cu` 第 421 行附近注释）；
@@ -53,10 +53,10 @@
 4. **本人对参考内容的修改与优化说明**：
    - 将上述算法结构改写为 InfiniTrain 的 `autograd::Function` + `Dispatcher` + CPU/CUDA kernel 分层，统一连续 NCHW FP32（以及训练入口覆盖的 CUDA FP16/BF16）输入与 InfiniTrain `Tensor` 接口，不依赖 TensorPlay 运行时或数据结构；
    - cuDNN 普通卷积新增按 `(N,C,H,W,K,stride,pad,groups,dtype)` 的 plan/workspace 缓存与独立 depthwise 路径（cuDNN graph frontend 无 groups 属性）；depthwise 增加小 spatial stride-2 前向特化，并将权重梯度改为按 PyTorch block reduction 顺序的 warp-per-batch 归约以实现 CUDA 逐元素对齐；
-   - BatchNorm CUDA 的 NCHW FP32 training 前反向直接调用 cuDNN `BatchNormalizationForwardTrainingEx`/`BackwardEx` 以匹配 PyTorch CUDA；其余 dtype/layout 与 eval 按 shape/layout 特化：NCHW 小 `S=N*H*W` 走每通道单 warp 路径（无 block merge），大 `S` 走分块 Welford + split-K，另提供 channels-last 路径；配合 `tensor.cc` 的 CUDA 块缓存避免每步 `cudaMallocAsync` 开销；
+   - BatchNorm CUDA 的 NCHW FP32 training 前反向直接调用 cuDNN `BatchNormalizationForwardTrainingEx`/`BackwardEx` 以匹配 PyTorch CUDA；其余 dtype/layout 与 eval 按 shape/layout 特化：NCHW 小 `S=N*H*W` 走每通道单 warp 路径（无 block merge），大 `S` 走分块 Welford + split-K，另提供 channels-last 路径；配合 `cuda_guard_impl.cc` 配置原生 stream-ordered 内存池释放阈值（`cudaMemPoolAttrReleaseThreshold = UINT64_MAX`）避免每步重复向系统申请/释放显存；
    - 补充 CPU 路径、PyTorch 数值对齐、单元测试、AMP 兼容与性能对比；无法独立重建的优化前后历史数据已在 `docs/cv_performance.md` 中注明局限。
-5. **开源协议**：Apache-2.0（`tensorplay-main/LICENSE`）。
-6. **其他说明**：`docs/cv_competition_plan.md` 中“照搬 TensorPlay ... Welford 统计”的表述即指上述 CUDA BN 算法结构的移植与改写；未引入 TensorPlay 仓库代码到构建依赖。
+5. **开源协议**：Apache-2.0（`TensorPlay/LICENSE`）。
+6. **其他说明**：未引入 TensorPlay 仓库代码到构建依赖。
 
 ## 参考资源 4：基础库与构建依赖（Eigen、oneDNN、cuDNN、cuBLAS/CUB/NCCL）
 
@@ -75,7 +75,7 @@
    - cuDNN 的图构建、变体 pack、plan 缓存、workspace 生命周期与错误处理为本实现独立编写（算法结构见参考资源 3）；
    - oneDNN 仅在可用时启用，缺失时回退 Eigen。
 5. **开源协议**：Eigen MPL-2.0；oneDNN Apache-2.0；cuDNN 按 NVIDIA 软件许可协议使用；cudnn-frontend MIT；CUB/NCCL 按其随附许可使用；均未再分发。
-6. **其他说明**：比赛环境无 cuDNN 时可通过 `USE_CUDNN=OFF` 构建；自写 kernel 覆盖 depthwise 卷积、BatchNorm、池化与激活等路径。
+6. **其他说明**：比赛环境无 cuDNN 时可通过 `USE_CUDNN=OFF` 构建，此时普通卷积自动切换至零 cuDNN 的 `im2col + cuBLAS GEMM`（含 1×1 零拷贝路径）回退实现，depthwise 卷积、BatchNorm、池化与激活均走自写 CUDA kernel。
 
 ## 参考资源 5：CIFAR-10 数据集与经典论文
 

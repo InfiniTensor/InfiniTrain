@@ -26,7 +26,7 @@
 
 using namespace infini_train;
 
-DEFINE_string(output_dir, "/tmp/opencode/infini_network_ref",
+DEFINE_string(output_dir, "build/align_networks/infini",
               "directory for exported logits/gradients");
 DEFINE_string(device, "cuda", "cpu or cuda");
 DEFINE_string(resnet18_weights, "", "optional shared ResNet18 state-dict .bin");

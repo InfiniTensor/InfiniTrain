@@ -105,6 +105,16 @@ float HorizontalReduce16(const std::array<float, 16> &lanes, bool single_row) {
   return (groups[0] + groups[1]) + (groups[2] + groups[3]);
 }
 
+// Only use the scalar MKL-reduction-order path for small vision classifier
+// shapes. Larger GEMMs (e.g. Transformer projections and LM heads) stay on
+// multi-threaded vectorized Eigen GEMM to avoid severe CPU throughput
+// regressions.
+bool UseMklOrderSmallLinear(int64_t rows, int64_t in_features,
+                            int64_t out_features) {
+  return rows <= 256 && out_features <= 256 && in_features <= 2048 &&
+         rows * in_features * out_features <= 4LL * 1024 * 1024;
+}
+
 }  // namespace
 
 std::shared_ptr<Tensor> LinearForward(const std::shared_ptr<Tensor> &input,
@@ -141,7 +151,9 @@ std::shared_ptr<Tensor> LinearForward(const std::shared_ptr<Tensor> &input,
   auto output = std::make_shared<Tensor>(output_dims, DataType::kFLOAT32);
 
   if (transpose && input->Dtype() == DataType::kFLOAT32 &&
-      weight->Dtype() == DataType::kFLOAT32) {
+      weight->Dtype() == DataType::kFLOAT32 &&
+      UseMklOrderSmallLinear(input->NumElements() / in_features, in_features,
+                             out_features)) {
     const int64_t rows = input->NumElements() / in_features;
     const float *input_ptr = static_cast<const float *>(input->DataPtr());
     const float *weight_ptr = static_cast<const float *>(weight->DataPtr());
@@ -199,7 +211,9 @@ std::shared_ptr<Tensor> LinearBackwardInput(
   CHECK_GE(input_dims.size(), 2);
   auto grad_input = std::make_shared<Tensor>(input_dims, DataType::kFLOAT32);
   if (transpose && weight->Dtype() == DataType::kFLOAT32 &&
-      grad_output->Dtype() == DataType::kFLOAT32) {
+      grad_output->Dtype() == DataType::kFLOAT32 &&
+      UseMklOrderSmallLinear(grad_input->NumElements() / in_features,
+                             in_features, out_features)) {
     const int64_t rows = grad_input->NumElements() / in_features;
     const float *grad_ptr = static_cast<const float *>(grad_output->DataPtr());
     const float *weight_ptr = static_cast<const float *>(weight->DataPtr());
@@ -265,7 +279,9 @@ std::shared_ptr<Tensor> LinearBackwardWeight(
                 : std::vector<int64_t>{in_features, out_features};
   auto grad_weight = std::make_shared<Tensor>(weight_dims, DataType::kFLOAT32);
   if (transpose && input->Dtype() == DataType::kFLOAT32 &&
-      grad_output->Dtype() == DataType::kFLOAT32) {
+      grad_output->Dtype() == DataType::kFLOAT32 &&
+      UseMklOrderSmallLinear(input->NumElements() / in_features, in_features,
+                             out_features)) {
     const int64_t rows = input->NumElements() / in_features;
     const float *input_ptr = static_cast<const float *>(input->DataPtr());
     const float *grad_ptr = static_cast<const float *>(grad_output->DataPtr());

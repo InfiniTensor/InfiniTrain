@@ -112,6 +112,8 @@ DataLoaderIterator::operator*() const {
     auto *image_dst = static_cast<uint8_t *>(images->DataPtr());
     auto *label_dst = static_cast<uint8_t *>(labels->DataPtr());
     const int64_t n = static_cast<int64_t>(count);
+    std::memcpy(image_dst, probe_image->DataPtr(), image_bytes);
+    std::memcpy(label_dst, probe_label->DataPtr(), label_bytes);
 #ifdef USE_OMP
     // Cap the team size: a batch is small, and waking one worker per core on a
     // many-core host costs far more than the work itself.
@@ -119,7 +121,7 @@ DataLoaderIterator::operator*() const {
         static_cast<int>(std::min<int64_t>(8, std::max<int64_t>(1, n / 16)));
 #pragma omp parallel for schedule(static) num_threads(workers)
 #endif
-    for (int64_t i = 0; i < n; ++i) {
+    for (int64_t i = 1; i < n; ++i) {
       auto [data, label] = (*dataset_)[start_idx + i];
       std::memcpy(image_dst + static_cast<size_t>(i) * image_bytes,
                   data->DataPtr(), image_bytes);

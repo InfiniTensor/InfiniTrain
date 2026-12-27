@@ -48,16 +48,33 @@ std::mutex g_process_group_factory_mutex;
 std::unique_ptr<ProcessGroupFactory> g_process_group_factory_instance = nullptr;
 
 #if defined(USE_CUDA) && defined(USE_NCCL)
-// HostAllReduce helps on systems where NCCL's SHM transport serializes copies
-// against compute, but its host-staged round trip includes per-bucket worker
-// handoffs and a host wait at finalize. On Blackwell (sm_120+) the NCCL SHM
-// collective is faster for both models tested, so select the generic NCCL path
-// there and keep HostAllReduce for earlier architectures.
+// HostAllReduce helps only on two-GPU single-node systems that lack GPU
+// peer-to-peer access, where NCCL's SHM transport serializes copies against
+// compute. On Blackwell (sm_120+) or any host with P2P/NVLink between GPU 0
+// and GPU 1, stay on NCCL.
 bool UseHostStagedAllReduce(const Device &device) {
   constexpr int kMaxCachedDevices = 16;
   static std::array<std::atomic<int>, kMaxCachedDevices> major_cache{};
+  static std::atomic<int> p2p_cache{-1};  // -1: unknown, 0: no P2P, 1: has P2P
   const int index = device.index();
   if (index < 0 || index >= kMaxCachedDevices) {
+    return false;
+  }
+  int has_p2p = p2p_cache.load(std::memory_order_acquire);
+  if (has_p2p < 0) {
+    int device_count = 0;
+    int can01 = 0;
+    int can10 = 0;
+    if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count < 2 ||
+        cudaDeviceCanAccessPeer(&can01, 0, 1) != cudaSuccess ||
+        cudaDeviceCanAccessPeer(&can10, 1, 0) != cudaSuccess) {
+      has_p2p = 1;  // Conservatively fall back to NCCL if query fails.
+    } else {
+      has_p2p = (can01 && can10) ? 1 : 0;
+    }
+    p2p_cache.store(has_p2p, std::memory_order_release);
+  }
+  if (has_p2p != 0) {
     return false;
   }
   int major = major_cache[index].load(std::memory_order_acquire);
