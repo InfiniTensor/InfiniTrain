@@ -133,6 +133,7 @@ class Function : public std::enable_shared_from_this<Function> {
   int dependencies_reached_ = 0;
   int grad_outputs_reached_ = 0;
   std::vector<std::shared_ptr<Tensor>> grad_outputs_;
+  std::vector<bool> grad_outputs_owned_;
   const std::string type_ = kUndefinedType;
   std::vector<FunctionPreHook> forward_pre_hooks_;
   std::vector<FunctionPostHook> forward_post_hooks_;
