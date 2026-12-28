@@ -1,5 +1,6 @@
 #include "infini_train/include/checkpoint/checkpoint.h"
 
+#include <algorithm>
 #include <cctype>
 #include <charconv>
 #include <cstring>
@@ -342,6 +343,17 @@ void Checkpoint::Load(const std::filesystem::path &checkpoint_dir,
     auto optimizer_sharded_state = checkpoint::BuildOptimizerShardedStateDict(
         model_sharded_state, optimizer->StateDict(),
         optimizer->NamedParameters());
+    // Legacy SGD checkpoints predate per-parameter first-gradient flags.
+    // If any flag was saved, require the complete set as usual.
+    if (std::none_of(metadata.tensors.begin(), metadata.tensors.end(),
+                     [](const auto &entry) {
+                       return entry.key.starts_with(
+                           optimizers::kSgdInitializedPrefix);
+                     })) {
+      std::erase_if(optimizer_sharded_state.tensors, [](const auto &entry) {
+        return entry.first.starts_with(optimizers::kSgdInitializedPrefix);
+      });
+    }
     auto optimizer_plan =
         checkpoint::LoadPlanner::PlanReshard(metadata, optimizer_sharded_state);
     auto optimizer_result = strategy.Execute(checkpoint_dir, optimizer_plan);
@@ -537,7 +549,7 @@ void Checkpoint::SaveLocalShard(
     std::unordered_map<std::string, std::shared_ptr<Tensor>> filtered_sd;
     for (const auto &[key, info] : sharded_sd.tensors) {
       // Optimizer tensors are serialized separately.
-      if (key.starts_with(optimizers::kAdamOptimizerPrefix)) {
+      if (optimizers::IsOptimizerStateKey(key)) {
         continue;
       }
       CHECK(!info.local_key.empty())
@@ -561,7 +573,7 @@ void Checkpoint::SaveLocalShard(
     std::unordered_map<std::string, std::shared_ptr<Tensor>>
         global_optimizer_state;
     for (const auto &[key, info] : sharded_sd.tensors) {
-      if (!key.starts_with(optimizers::kAdamOptimizerPrefix)) {
+      if (!optimizers::IsOptimizerStateKey(key)) {
         continue;
       }
       CHECK(!info.local_key.empty())

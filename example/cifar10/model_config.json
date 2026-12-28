@@ -1,0 +1,37 @@
+{
+  "num_classes": 10,
+  "resnet18": {
+    "stem_in_channels": 3,
+    "stem_out_channels": 64,
+    "stem_kernel_size": 3,
+    "stem_stride": 1,
+    "stem_padding": 1,
+    "zero_init_residual": true,
+    "stages": [
+      {"out_channels": 64, "blocks": 2, "stride": 1},
+      {"out_channels": 128, "blocks": 2, "stride": 2},
+      {"out_channels": 256, "blocks": 2, "stride": 2},
+      {"out_channels": 512, "blocks": 2, "stride": 2}
+    ]
+  },
+  "mobilenetv2": {
+    "width_mult": 1.0,
+    "stem_in_channels": 3,
+    "stem_out_channels": 32,
+    "stem_stride": 2,
+    "last_channel": 1280,
+    "relu6_bn_scale": 0.25,
+    "relu6_bn_bias": 0.5,
+    "residual_bn_scale": 0.01,
+    "head_bn_bias": 0.25,
+    "inverted_residual_setting": [
+      [1, 16, 1, 1],
+      [6, 24, 2, 2],
+      [6, 32, 3, 2],
+      [6, 64, 4, 2],
+      [6, 96, 3, 1],
+      [6, 160, 3, 2],
+      [6, 320, 1, 1]
+    ]
+  }
+}

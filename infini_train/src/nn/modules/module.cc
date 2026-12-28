@@ -126,8 +126,8 @@ const std::shared_ptr<Tensor> &Module::parameter(
 
 std::vector<std::shared_ptr<Tensor>> Module::Buffers() const {
   std::vector<std::shared_ptr<Tensor>> buffers;
-  for (auto &[_, buffer] : buffers_) {
-    buffers.push_back(buffer);
+  for (const auto &[name, _] : buffers_) {
+    buffers.push_back(buffer(name));
   }
   for (auto &[_, module] : modules_) {
     for (auto &buffer : module->Buffers()) {
@@ -136,6 +136,36 @@ std::vector<std::shared_ptr<Tensor>> Module::Buffers() const {
   }
   return buffers;
 }
+
+void Module::RegisterBuffer(const std::string &name,
+                            const std::shared_ptr<Tensor> &buffer) {
+  CHECK(buffer != nullptr) << "Cannot register a null buffer: " << name;
+  CHECK(!parameters_.contains(name))
+      << "Buffer name '" << name << "' collides with an existing parameter";
+  buffers_[name] = buffer;
+}
+
+bool Module::has_buffer(const std::string &name) const {
+  return buffers_.find(name) != buffers_.end();
+}
+
+const std::shared_ptr<Tensor> &Module::buffer(const std::string &name) const {
+  const auto it = buffers_.find(name);
+  CHECK(it != buffers_.end()) << "Buffer not found: " << name;
+  return it->second;
+}
+
+void Module::train(bool mode) {
+  // Set children first, then self: same order as PyTorch's Module.train().
+  for (auto &[_, module] : modules_) {
+    module->train(mode);
+  }
+  training_ = mode;
+}
+
+void Module::eval() { train(false); }
+
+bool Module::is_training() const { return training_; }
 
 std::vector<std::shared_ptr<Module>> Module::modules() {
   std::vector<std::shared_ptr<Module>> modules;
@@ -212,8 +242,8 @@ std::unordered_map<std::string, std::shared_ptr<Tensor>> Module::StateDict()
   for (auto &[name, param] : parameters_) {
     state.emplace(name, param);
   }
-  for (auto &[name, buffer] : buffers_) {
-    state.emplace(name, buffer);
+  for (const auto &[name, _] : buffers_) {
+    state.emplace(name, buffer(name));
   }
   for (auto &[name, module] : modules_) {
     if (name.starts_with("__pp")) {
@@ -434,7 +464,13 @@ void Module::To(DataType dtype) {
     new_parameters.emplace(name, std::make_shared<Tensor>(param->To(dtype)));
   }
   for (auto &[name, buffer] : buffers_) {
-    new_buffers.emplace(name, std::make_shared<Tensor>(buffer->To(dtype)));
+    // Integer counters and masks keep their storage type across precision
+    // changes.
+    if (IsFloatingPointDType(buffer->Dtype())) {
+      new_buffers.emplace(name, std::make_shared<Tensor>(buffer->To(dtype)));
+    } else {
+      new_buffers.emplace(name, buffer);
+    }
   }
   parameters_ = std::move(new_parameters);
   buffers_ = std::move(new_buffers);
