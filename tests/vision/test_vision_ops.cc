@@ -156,6 +156,50 @@ TEST_P(VisionOpsTest, BatchNorm2dTrainEvalAndBufferIsolation) {
   EXPECT_NEAR(ReadFloatVec(bn->buffer("running_var"))[0], r_var[0], 1e-6f);
 }
 
+TEST_P(VisionOpsTest, BatchNorm2dChannelMismatchRejectedBeforeKernel) {
+  const Device dev = GetDevice();
+  // [2, 3, 2, 2] input passed to 2-channel BatchNorm2d (normal + fused +
+  // non-affine) must fail validation before any kernel is invoked.
+  auto bad_x =
+      MakeTensor(std::vector<float>(2 * 3 * 2 * 2, 0.5f), {2, 3, 2, 2}, dev);
+  auto bn_affine = std::make_shared<nn::BatchNorm2d>(2, 1e-5f, 0.1f, true, dev);
+  auto bn_no_affine =
+      std::make_shared<nn::BatchNorm2d>(2, 1e-5f, 0.1f, false, dev);
+
+  EXPECT_DEATH((void)(*bn_affine)({bad_x}), "length mismatch");
+  EXPECT_DEATH(
+      (void)bn_affine->ForwardWithAct({bad_x}, autograd::BatchNormAct::kReLU),
+      "length mismatch");
+  EXPECT_DEATH(
+      (void)bn_affine->ForwardWithAct({bad_x}, autograd::BatchNormAct::kReLU6),
+      "length mismatch");
+
+  EXPECT_DEATH((void)(*bn_no_affine)({bad_x}), "length mismatch");
+  EXPECT_DEATH((void)bn_no_affine->ForwardWithAct(
+                   {bad_x}, autograd::BatchNormAct::kReLU),
+               "length mismatch");
+  EXPECT_DEATH((void)bn_no_affine->ForwardWithAct(
+                   {bad_x}, autograd::BatchNormAct::kReLU6),
+               "length mismatch");
+
+  // Direct autograd::BatchNorm2d with matching 3-channel running stats but
+  // mismatched 2-channel weight or bias must also be rejected.
+  auto rm3 = MakeTensor({0.0f, 0.0f, 0.0f}, {3}, dev);
+  auto rv3 = MakeTensor({1.0f, 1.0f, 1.0f}, {3}, dev);
+  auto w3 = MakeTensor({1.0f, 1.0f, 1.0f}, {3}, dev);
+  auto b3 = MakeTensor({0.0f, 0.0f, 0.0f}, {3}, dev);
+  auto bad_w = MakeTensor({1.0f, 1.0f}, {2}, dev);
+  auto bad_b = MakeTensor({0.0f, 0.0f}, {2}, dev);
+  auto fn_plain =
+      std::make_shared<autograd::BatchNorm2d>(rm3, rv3, true, 0.1f, 1e-5f);
+  auto fn_fused = std::make_shared<autograd::BatchNorm2d>(
+      rm3, rv3, true, 0.1f, 1e-5f, autograd::BatchNormAct::kReLU);
+  EXPECT_DEATH((void)fn_plain->Apply({bad_x, bad_w, b3}),
+               "weight length mismatch");
+  EXPECT_DEATH((void)fn_fused->Apply({bad_x, w3, bad_b}),
+               "bias length mismatch");
+}
+
 TEST_P(VisionOpsTest, Conv2dFiniteDiffStandard1x1AndDepthwise) {
   const Device dev = GetDevice();
   struct Case {
