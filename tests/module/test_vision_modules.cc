@@ -115,8 +115,291 @@ TEST_P(VisionModulesTest, SGDMomentumWeightDecayAndStateDict) {
   test::ExpectTensorNear(w, std::vector<float>{9.133f}, 1e-4f);
 
   auto opt_state = opt.StateDict();
-  EXPECT_TRUE(opt_state.contains("sgd.initialized"));
+  EXPECT_TRUE(opt_state.contains("sgd.initialized.0"));
   EXPECT_TRUE(opt_state.contains("sgd.momentum.0"));
+}
+
+TEST_P(VisionModulesTest, SGDNamedStateDictReorderedPartialGrad) {
+  auto make_param = [&](float init_val) {
+    auto t = std::make_shared<Tensor>(std::vector<int64_t>{1},
+                                      DataType::kFLOAT32, GetDevice(), true);
+    t->Fill(init_val);
+    return t;
+  };
+  auto ones = std::make_shared<Tensor>(std::vector<int64_t>{1},
+                                       DataType::kFLOAT32, GetDevice());
+  ones->Fill(1.0f);
+
+  // Continuous reference ordered as (A, B).
+  auto a_ref = make_param(10.0f);
+  auto b_ref = make_param(5.0f);
+  optimizers::SGD opt_ref(NamedParameterList{{"A", a_ref}, {"B", b_ref}}, 0.1f,
+                          0.9f, 0.0f, false);
+
+  // Save/restore path initially ordered as (A, B).
+  auto a1 = make_param(10.0f);
+  auto b1 = make_param(5.0f);
+  optimizers::SGD opt1(NamedParameterList{{"A", a1}, {"B", b1}}, 0.1f, 0.9f,
+                       0.0f, false);
+
+  // Step 1: only A receives gradient 2.0; B has no gradient.
+  opt_ref.ZeroGrad(true);
+  opt1.ZeroGrad(true);
+  std::make_shared<autograd::MulScalar>(2.0f)->Apply({a_ref})[0]->Backward(
+      ones);
+  std::make_shared<autograd::MulScalar>(2.0f)->Apply({a1})[0]->Backward(ones);
+  opt_ref.Step();
+  opt1.Step();
+
+  const auto saved = opt1.StateDict();
+  ASSERT_TRUE(saved.contains("sgd.momentum.A"));
+  ASSERT_TRUE(saved.contains("sgd.momentum.B"));
+  ASSERT_TRUE(saved.contains("sgd.initialized.A"));
+  ASSERT_TRUE(saved.contains("sgd.initialized.B"));
+  EXPECT_EQ(*static_cast<const uint8_t *>(
+                saved.at("sgd.initialized.A")->To(Device()).DataPtr()),
+            1u);
+  EXPECT_EQ(*static_cast<const uint8_t *>(
+                saved.at("sgd.initialized.B")->To(Device()).DataPtr()),
+            0u);
+
+  // Restore into a named SGD with reversed parameter order (B, A).
+  auto a2 = make_param(10.0f);
+  auto b2 = make_param(5.0f);
+  a2->CopyFrom(a1);
+  b2->CopyFrom(b1);
+  optimizers::SGD opt2(NamedParameterList{{"B", b2}, {"A", a2}}, 0.1f, 0.9f,
+                       0.0f, false);
+  opt2.LoadStateDict(saved);
+
+  // Step 2: give A gradient 1.0 (B still null). With momentum=0.9, update
+  // direction must be 0.9*2 + 1 = 2.8 (w_A = 9.8 - 0.28 = 9.52), not 1.0.
+  opt_ref.ZeroGrad(true);
+  opt2.ZeroGrad(true);
+  std::make_shared<autograd::MulScalar>(1.0f)->Apply({a_ref})[0]->Backward(
+      ones);
+  std::make_shared<autograd::MulScalar>(1.0f)->Apply({a2})[0]->Backward(ones);
+  opt_ref.Step();
+  opt2.Step();
+
+  test::ExpectTensorNear(a_ref, std::vector<float>{9.52f}, 1e-5f);
+  test::ExpectTensorNear(a2, std::vector<float>{9.52f}, 1e-5f);
+  test::ExpectTensorNear(b2, std::vector<float>{5.0f}, 1e-5f);
+
+  const auto sd_ref_step2 = opt_ref.StateDict();
+  const auto sd_res_step2 = opt2.StateDict();
+  test::ExpectTensorNear(sd_res_step2.at("sgd.momentum.A"),
+                         std::vector<float>{2.8f}, 1e-5f);
+  test::ExpectTensorNear(sd_ref_step2.at("sgd.momentum.A"),
+                         std::vector<float>{2.8f}, 1e-5f);
+  EXPECT_EQ(*static_cast<const uint8_t *>(
+                sd_res_step2.at("sgd.initialized.A")->To(Device()).DataPtr()),
+            1u);
+  EXPECT_EQ(*static_cast<const uint8_t *>(
+                sd_res_step2.at("sgd.initialized.B")->To(Device()).DataPtr()),
+            0u);
+
+  // Step 3: give both A (grad 0.5) and B (first-ever grad 3.0) gradients and
+  // verify both weights and momentum buffers match continuous training.
+  opt_ref.ZeroGrad(true);
+  opt2.ZeroGrad(true);
+  std::make_shared<autograd::MulScalar>(0.5f)->Apply({a_ref})[0]->Backward(
+      ones);
+  std::make_shared<autograd::MulScalar>(3.0f)->Apply({b_ref})[0]->Backward(
+      ones);
+  std::make_shared<autograd::MulScalar>(0.5f)->Apply({a2})[0]->Backward(ones);
+  std::make_shared<autograd::MulScalar>(3.0f)->Apply({b2})[0]->Backward(ones);
+  opt_ref.Step();
+  opt2.Step();
+
+  const auto sd_ref_step3 = opt_ref.StateDict();
+  const auto sd_res_step3 = opt2.StateDict();
+  auto a_ref_cpu = a_ref->To(Device());
+  auto b_ref_cpu = b_ref->To(Device());
+  auto ma_ref_cpu = sd_ref_step3.at("sgd.momentum.A")->To(Device());
+  auto mb_ref_cpu = sd_ref_step3.at("sgd.momentum.B")->To(Device());
+  core::GetDeviceGuardImpl(GetDevice().type())->SynchronizeDevice(GetDevice());
+  test::ExpectTensorNear(
+      a2, std::vector<float>{*static_cast<const float *>(a_ref_cpu.DataPtr())},
+      1e-5f);
+  test::ExpectTensorNear(
+      b2, std::vector<float>{*static_cast<const float *>(b_ref_cpu.DataPtr())},
+      1e-5f);
+  test::ExpectTensorNear(
+      sd_res_step3.at("sgd.momentum.A"),
+      std::vector<float>{*static_cast<const float *>(ma_ref_cpu.DataPtr())},
+      1e-5f);
+  test::ExpectTensorNear(
+      sd_res_step3.at("sgd.momentum.B"),
+      std::vector<float>{*static_cast<const float *>(mb_ref_cpu.DataPtr())},
+      1e-5f);
+}
+
+TEST_P(VisionModulesTest, SGDStateDictMismatchAndInvalidDeviceLRRejected) {
+  ONLY_CPU();
+
+  auto a = std::make_shared<Tensor>(std::vector<int64_t>{1}, DataType::kFLOAT32,
+                                    Device(), true);
+  auto b = std::make_shared<Tensor>(std::vector<int64_t>{1}, DataType::kFLOAT32,
+                                    Device(), true);
+  a->Fill(1.0f);
+  b->Fill(2.0f);
+  optimizers::SGD opt_ab(NamedParameterList{{"A", a}, {"B", b}}, 0.1f, 0.9f,
+                         0.0f, false);
+  const auto saved = opt_ab.StateDict();
+
+  // Mismatched parameter name fails explicitly.
+  EXPECT_DEATH(
+      {
+        optimizers::SGD opt_ac(NamedParameterList{{"A", a}, {"C", b}}, 0.1f,
+                               0.9f, 0.0f, false);
+        opt_ac.LoadStateDict(saved);
+      },
+      "Missing optimizer state");
+
+  // Extra unexpected entries in state_dict fail explicitly.
+  EXPECT_DEATH(
+      {
+        optimizers::SGD opt_a(NamedParameterList{{"A", a}}, 0.1f, 0.9f, 0.0f,
+                              false);
+        opt_a.LoadStateDict(saved);
+      },
+      "Unexpected SGD optimizer state entries");
+
+  // Unsupported device learning rate combinations are rejected before capture.
+  EXPECT_DEATH(
+      {
+        auto lr_bf16 = std::make_shared<Tensor>(std::vector<int64_t>{1},
+                                                DataType::kBFLOAT16, Device());
+        opt_ab.SetDeviceLearningRate(lr_bf16);
+      },
+      "kFLOAT32");
+  EXPECT_DEATH(
+      {
+        auto lr_vec = std::make_shared<Tensor>(std::vector<int64_t>{2},
+                                               DataType::kFLOAT32, Device());
+        opt_ab.SetDeviceLearningRate(lr_vec);
+      },
+      "1-element scalar");
+  EXPECT_DEATH(
+      {
+        auto lr_cpu = std::make_shared<Tensor>(std::vector<int64_t>{1},
+                                               DataType::kFLOAT32, Device());
+        opt_ab.SetDeviceLearningRate(lr_cpu);
+      },
+      "CUDA tensor");
+}
+
+TEST_P(VisionModulesTest, SGDDeviceLearningRateSmallParamCountsGraphReplay) {
+  SKIP_CPU();
+  auto *impl = core::GetDeviceGuardImpl(GetDevice().type());
+  if (!impl->SupportsGraphCapture()) {
+    GTEST_SKIP() << "backend does not support graph capture";
+  }
+
+  for (int num_params = 1; num_params <= 4; ++num_params) {
+    for (int mode = 0; mode < 2; ++mode) {
+      const bool with_momentum = (mode == 1);
+      const float momentum = with_momentum ? 0.9f : 0.0f;
+      const float weight_decay = with_momentum ? 5e-4f : 0.0f;
+
+      std::vector<std::shared_ptr<Tensor>> p_graph;
+      std::vector<std::shared_ptr<Tensor>> p_ref;
+      std::vector<std::shared_ptr<Tensor>> ones;
+      std::vector<float> scales;
+      p_graph.reserve(num_params);
+      p_ref.reserve(num_params);
+      ones.reserve(num_params);
+      scales.reserve(num_params);
+      for (int i = 0; i < num_params; ++i) {
+        const int64_t len = (i == 0) ? 1 : (4 * i + 1);
+        auto pg = std::make_shared<Tensor>(
+            std::vector<int64_t>{len}, DataType::kFLOAT32, GetDevice(), true);
+        auto pr = std::make_shared<Tensor>(
+            std::vector<int64_t>{len}, DataType::kFLOAT32, GetDevice(), true);
+        auto o = std::make_shared<Tensor>(std::vector<int64_t>{len},
+                                          DataType::kFLOAT32, GetDevice());
+        pg->Fill(10.0f + static_cast<float>(i));
+        pr->Fill(10.0f + static_cast<float>(i));
+        o->Fill(1.0f);
+        p_graph.push_back(pg);
+        p_ref.push_back(pr);
+        ones.push_back(o);
+        scales.push_back(1.0f + 0.5f * static_cast<float>(i));
+      }
+
+      optimizers::SGD opt_graph(p_graph, 0.1f, momentum, weight_decay, false);
+      optimizers::SGD opt_ref(p_ref, 0.1f, momentum, weight_decay, false);
+
+      auto run_eager_step = [&](optimizers::SGD &opt,
+                                const std::vector<std::shared_ptr<Tensor>> &ps,
+                                float lr) {
+        opt.set_learning_rate(lr);
+        opt.ZeroGrad(true);
+        for (int i = 0; i < num_params; ++i) {
+          auto loss = std::make_shared<autograd::MulScalar>(scales[i])->Apply(
+              {ps[i]})[0];
+          loss->Backward(ones[i]);
+        }
+        opt.Step();
+        opt.ZeroGrad(true);
+      };
+
+      if (with_momentum) {
+        run_eager_step(opt_graph, p_graph, 0.1f);
+        run_eager_step(opt_ref, p_ref, 0.1f);
+      } else {
+        // Warm up caching allocator pool before CUDA Graph capture.
+        opt_graph.ZeroGrad(true);
+        for (int i = 0; i < num_params; ++i) {
+          auto loss = std::make_shared<autograd::MulScalar>(scales[i])->Apply(
+              {p_graph[i]})[0];
+          loss->Backward(ones[i]);
+        }
+        opt_graph.ZeroGrad(true);
+      }
+
+      auto lr_dev = std::make_shared<Tensor>(std::vector<int64_t>{1},
+                                             DataType::kFLOAT32, GetDevice());
+      lr_dev->Fill(0.1f);
+
+      auto *stream = impl->GetStream(GetDevice());
+      impl->SynchronizeStream(stream);
+      opt_graph.SetDeviceLearningRate(lr_dev);
+      impl->GraphBeginCapture(stream);
+      {
+        opt_graph.ZeroGrad(true);
+        for (int i = 0; i < num_params; ++i) {
+          auto loss = std::make_shared<autograd::MulScalar>(scales[i])->Apply(
+              {p_graph[i]})[0];
+          loss->Backward(ones[i]);
+        }
+        opt_graph.Step();
+        opt_graph.ZeroGrad(true);
+      }
+      void *graph_exec = impl->GraphEndCaptureAndInstantiate(stream);
+      opt_graph.SetDeviceLearningRate(nullptr);
+      ASSERT_NE(graph_exec, nullptr);
+
+      const std::vector<float> replay_lrs = {0.0f, 0.1f, 0.25f, 0.0f};
+      for (const float lr : replay_lrs) {
+        lr_dev->Fill(lr);
+        impl->GraphLaunch(graph_exec, stream);
+        run_eager_step(opt_ref, p_ref, lr);
+        impl->SynchronizeStream(stream);
+        for (int i = 0; i < num_params; ++i) {
+          const int64_t len = (i == 0) ? 1 : (4 * i + 1);
+          auto ref_cpu = p_ref[i]->To(Device());
+          const float *ref_ptr = static_cast<const float *>(ref_cpu.DataPtr());
+          std::vector<float> expected(ref_ptr, ref_ptr + len);
+          test::ExpectTensorNear(p_graph[i], expected, 1e-5f);
+        }
+      }
+
+      impl->SynchronizeStream(stream);
+      impl->GraphDestroy(graph_exec);
+    }
+  }
 }
 
 TEST_P(VisionModulesTest, MiniConvResidualPipelineForwardBackwardStep) {

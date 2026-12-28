@@ -2,7 +2,6 @@
 
 #include <stddef.h>
 
-#include <algorithm>
 #include <ostream>
 #include <string>
 #include <unordered_map>
@@ -149,6 +148,24 @@ void SGD::InitMomentumBuffers() {
 }
 
 void SGD::SetDeviceLearningRate(const std::shared_ptr<Tensor> &lr_dev) {
+  if (lr_dev) {
+    CHECK(lr_dev->Dtype() == DataType::kFLOAT32)
+        << "SGD::SetDeviceLearningRate requires a kFLOAT32 tensor";
+    CHECK_EQ(lr_dev->NumElements(), 1)
+        << "SGD::SetDeviceLearningRate requires a 1-element scalar tensor";
+    CHECK(lr_dev->GetDevice().IsCUDA())
+        << "SGD::SetDeviceLearningRate requires a CUDA tensor";
+    for (const auto &param : params_) {
+      if (!param) {
+        continue;
+      }
+      CHECK(param->GetDevice() == lr_dev->GetDevice())
+          << "SGD::SetDeviceLearningRate requires all parameters on the same "
+             "CUDA device as lr_dev";
+      CHECK(param->Dtype() == DataType::kFLOAT32)
+          << "SGD::SetDeviceLearningRate requires kFLOAT32 parameters";
+    }
+  }
   device_lr_ = lr_dev;
 }
 
@@ -190,6 +207,76 @@ SGD::bf16_shadow_map() const {
 
 void SGD::Step() {
   const bool use_shadows = !bf16_shadows_.empty();
+  if (device_lr_) {
+    const Device lr_dev_device = device_lr_->GetDevice();
+    CHECK(device_lr_->Dtype() == DataType::kFLOAT32)
+        << "SGD device learning rate requires a kFLOAT32 tensor";
+    CHECK_EQ(device_lr_->NumElements(), 1)
+        << "SGD device learning rate requires a 1-element scalar tensor";
+    CHECK(lr_dev_device.IsCUDA())
+        << "SGD device learning rate requires a CUDA tensor";
+
+    struct BatchGroup {
+      std::vector<std::shared_ptr<Tensor>> grads;
+      std::vector<std::shared_ptr<Tensor>> params;
+      std::vector<std::shared_ptr<Tensor>> bufs;
+      std::vector<std::shared_ptr<Tensor>> shadows;
+    };
+    BatchGroup uninit_group;
+    BatchGroup init_group;
+
+    for (size_t i = 0; i < params_.size(); ++i) {
+      auto &param = params_[i];
+      if (!param || !param->grad()) {
+        continue;
+      }
+      CHECK(param->GetDevice() == lr_dev_device)
+          << "SGD with device learning rate requires all active parameters on "
+             "the same CUDA device as device_lr";
+      CHECK(param->grad()->GetDevice() == lr_dev_device)
+          << "SGD with device learning rate requires all active gradients on "
+             "the same CUDA device as device_lr";
+      CHECK(param->Dtype() == DataType::kFLOAT32)
+          << "SGD with device learning rate requires kFLOAT32 parameters";
+      CHECK(param->grad()->Dtype() == DataType::kFLOAT32)
+          << "SGD with device learning rate requires kFLOAT32 gradients";
+
+      const bool cur_has_buf =
+          (momentum_ != 0.0f) && (momentum_initialized_[i] != 0);
+      auto &group = cur_has_buf ? init_group : uninit_group;
+      group.grads.push_back(param->grad());
+      group.params.push_back(param);
+      if (momentum_ != 0.0f) {
+        group.bufs.push_back(momentum_buffers_[i]);
+      }
+      if (use_shadows) {
+        group.shadows.push_back(bf16_shadows_[i]);
+      }
+    }
+
+    core::DeviceGuard guard(lr_dev_device);
+    auto launch_group = [&](const BatchGroup &group, bool has_buf) {
+      if (group.params.empty()) {
+        return;
+      }
+      Dispatcher::Instance().Call<void>(
+          {lr_dev_device.type(), "MultiTensorSGDStep"}, group.grads,
+          group.params, group.bufs, group.shadows, learning_rate_, device_lr_,
+          momentum_, weight_decay_, nesterov_, has_buf);
+    };
+    launch_group(uninit_group, false);
+    launch_group(init_group, true);
+
+    if (momentum_ != 0.0f) {
+      for (size_t i = 0; i < params_.size(); ++i) {
+        if (params_[i] && params_[i]->grad()) {
+          momentum_initialized_[i] = 1;
+        }
+      }
+    }
+    return;
+  }
+
   if (params_.size() >= 4) {
     std::vector<std::shared_ptr<Tensor>> grads;
     std::vector<std::shared_ptr<Tensor>> active_params;
@@ -236,15 +323,11 @@ void SGD::Step() {
     }
     if (can_batch && active_params.size() >= 4) {
       core::DeviceGuard guard(first_dev);
-      std::shared_ptr<Tensor> lr_dev =
-          (device_lr_ && device_lr_->GetDevice() == first_dev &&
-           device_lr_->Dtype() == DataType::kFLOAT32)
-              ? device_lr_
-              : nullptr;
+      const std::shared_ptr<Tensor> no_device_lr = nullptr;
       Dispatcher::Instance().Call<void>(
           {first_dev.type(), "MultiTensorSGDStep"}, grads, active_params, bufs,
-          active_shadows, learning_rate_, lr_dev, momentum_, weight_decay_,
-          nesterov_, has_buf_ref);
+          active_shadows, learning_rate_, no_device_lr, momentum_,
+          weight_decay_, nesterov_, has_buf_ref);
       if (momentum_ != 0.0f) {
         for (size_t i = 0; i < params_.size(); ++i) {
           if (params_[i]->grad()) {
@@ -293,20 +376,20 @@ std::unordered_map<std::string, std::shared_ptr<Tensor>> SGD::StateDict()
     return {};
   }
   std::unordered_map<std::string, std::shared_ptr<Tensor>> state;
+  state.reserve(momentum_buffers_.size() * 2);
   for (size_t i = 0; i < momentum_buffers_.size(); ++i) {
     const auto suffix =
         parameter_names_.empty() ? std::to_string(i) : parameter_names_[i];
-    state.emplace(std::string(kSgdMomentumPrefix) + suffix,
-                  momentum_buffers_[i]);
+    const auto mom_key = std::string(kSgdMomentumPrefix) + suffix;
+    const auto init_key = std::string(kSgdInitializedPrefix) + suffix;
+    auto init_tensor = std::make_shared<Tensor>(std::vector<int64_t>{},
+                                                DataType::kUINT8, Device());
+    *static_cast<uint8_t *>(init_tensor->DataPtr()) = momentum_initialized_[i];
+    CHECK(state.emplace(mom_key, momentum_buffers_[i]).second)
+        << "Duplicate SGD optimizer parameter name: " << suffix;
+    CHECK(state.emplace(init_key, init_tensor).second)
+        << "Duplicate SGD optimizer parameter name: " << suffix;
   }
-  auto init_tensor = std::make_shared<Tensor>(
-      std::vector<int64_t>{static_cast<int64_t>(momentum_initialized_.size())},
-      DataType::kUINT8, Device());
-  if (!momentum_initialized_.empty()) {
-    std::copy(momentum_initialized_.begin(), momentum_initialized_.end(),
-              static_cast<uint8_t *>(init_tensor->DataPtr()));
-  }
-  state.emplace(std::string(kSgdInitializedKey), init_tensor);
   return state;
 }
 
@@ -316,21 +399,46 @@ void SGD::LoadStateDict(
   if (momentum_ == 0.0f) {
     return;
   }
+  std::unordered_map<std::string, size_t> seen_suffixes;
+  seen_suffixes.reserve(momentum_buffers_.size());
+  std::vector<std::shared_ptr<Tensor>> loaded_buffers;
+  loaded_buffers.reserve(momentum_buffers_.size());
+  std::vector<uint8_t> loaded_init(momentum_initialized_.size(), 0);
+
   for (size_t i = 0; i < momentum_buffers_.size(); ++i) {
     const auto suffix =
         parameter_names_.empty() ? std::to_string(i) : parameter_names_[i];
-    const auto key = std::string(kSgdMomentumPrefix) + suffix;
-    CHECK(state_dict.contains(key)) << "Missing optimizer state: " << key;
-    momentum_buffers_[i]->CopyFrom(state_dict.at(key));
+    CHECK(seen_suffixes.emplace(suffix, i).second)
+        << "Duplicate SGD optimizer parameter name: " << suffix;
+    const auto mom_key = std::string(kSgdMomentumPrefix) + suffix;
+    const auto init_key = std::string(kSgdInitializedPrefix) + suffix;
+    CHECK(state_dict.contains(mom_key))
+        << "Missing optimizer state: " << mom_key;
+    CHECK(state_dict.contains(init_key))
+        << "Missing optimizer state: " << init_key;
+    CHECK(state_dict.at(mom_key) != nullptr)
+        << "Null optimizer state: " << mom_key;
+    CHECK(state_dict.at(init_key) != nullptr)
+        << "Null optimizer state: " << init_key;
+    const Tensor init_cpu = state_dict.at(init_key)->To(Device());
+    CHECK(init_cpu.Dtype() == DataType::kUINT8)
+        << "Expected kUINT8 optimizer state: " << init_key;
+    CHECK_EQ(init_cpu.NumElements(), 1)
+        << "Expected scalar optimizer state: " << init_key;
+    const uint8_t init_flag = *static_cast<const uint8_t *>(init_cpu.DataPtr());
+    CHECK(init_flag == 0 || init_flag == 1)
+        << "Invalid initialized flag in optimizer state: " << init_key;
+    loaded_buffers.push_back(state_dict.at(mom_key));
+    loaded_init[i] = init_flag;
   }
-  const std::string init_key(kSgdInitializedKey);
-  CHECK(state_dict.contains(init_key))
-      << "Missing optimizer state: " << init_key;
-  const Tensor init_cpu = state_dict.at(init_key)->To(Device());
-  CHECK_EQ(init_cpu.NumElements(), momentum_initialized_.size());
-  const auto *ptr = static_cast<const uint8_t *>(init_cpu.DataPtr());
-  std::copy(ptr, ptr + momentum_initialized_.size(),
-            momentum_initialized_.begin());
+  CHECK_EQ(state_dict.size(), momentum_buffers_.size() * 2)
+      << "Unexpected SGD optimizer state entries: expected "
+      << momentum_buffers_.size() * 2 << ", got " << state_dict.size();
+
+  for (size_t i = 0; i < momentum_buffers_.size(); ++i) {
+    momentum_buffers_[i]->CopyFrom(loaded_buffers[i]);
+    momentum_initialized_[i] = loaded_init[i];
+  }
   SyncBF16ShadowWeights();
 }
 
