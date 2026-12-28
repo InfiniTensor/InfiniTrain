@@ -156,6 +156,9 @@ if(USE_CUDA)
       CUDA::cublas
       CUDA::cuda_driver
   )
+  if(USE_VISION_CUDNN)
+    target_link_libraries(infini_train_cuda_kernels PUBLIC CUDA::nvrtc)
+  endif()
 
   if(USE_NCCL)
     message(STATUS "Add USE_NCCL, use NCCL with CUDA")
