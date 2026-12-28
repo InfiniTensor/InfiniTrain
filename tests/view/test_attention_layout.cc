@@ -599,6 +599,64 @@ TEST_P(ChunkLayoutTest, ProjectionHooksRunWithUltraEnabled) {
   EXPECT_EQ(calls, 1);
 }
 
+TEST_P(ChunkLayoutTest, LocalHooksPreserveBatchMajorInputsAndOutputs) {
+  ViewModeGuard strided(ViewMode::kStrided);
+  const auto config = Llama();
+  const auto device = GetDevice();
+  auto chunk = std::make_shared<nn::TransformerChunk>(config, 0, 1);
+  chunk->To(device);
+  int seed = 0;
+  for (const auto &p : chunk->Parameters()) {
+    p->CopyFrom(Sample(p->Dims(), device, ++seed, 0.08f, 0.1f));
+  }
+  auto x = Sample({2, 5, config.n_embd}, device, 29)->RequiresGrad();
+  auto layer = chunk->mutable_module(nn::TransformerChunk::kHLayerName)
+                   ->mutable_module("0");
+  auto norm = layer->mutable_module(nn::TransformerLayer::kLn1LayerName);
+  auto run = [&](const char *flag) {
+    ScopedEnv setting("INFINITRAIN_PATH_A_ULTRA", flag);
+    return (*chunk)({x})[0];
+  };
+  for (const auto &target : {layer, norm}) {
+    SCOPED_TRACE(target->type());
+    Tensors inputs;
+    Tensors outputs;
+    auto pre =
+        target->RegisterForwardPreHook([&](nn::Module *, const Tensors &args) {
+          EXPECT_FALSE(autograd::GetChunkUltraContext().active);
+          inputs.push_back(args.at(0));
+        });
+    auto post = target->RegisterForwardPostHook(
+        [&](nn::Module *, const Tensors &, const Tensors &results) {
+          EXPECT_FALSE(autograd::GetChunkUltraContext().active);
+          outputs.push_back(results.at(0));
+        });
+    ASSERT_TRUE(layer->HasHooksInSubtree());
+    auto reference = run("0");
+    ExpectClose(run("1"), reference, 1e-5f);
+    ASSERT_EQ(inputs.size(), 2U);
+    ASSERT_EQ(outputs.size(), 2U);
+    for (const auto &input : inputs) {
+      ExpectClose(input, x, 0.f);
+    }
+    EXPECT_EQ(outputs[0]->Dims(), x->Dims());
+    ExpectClose(outputs[1], outputs[0], 1e-5f);
+    post->Remove();
+    ASSERT_TRUE(layer->HasHooksInSubtree());
+    ExpectClose(run("1"), reference, 1e-5f);
+    ASSERT_EQ(inputs.size(), 3U);
+    ExpectClose(inputs.back(), x, 0.f);
+    pre->Remove();
+    EXPECT_FALSE(layer->HasHooksInSubtree());
+    auto restored = run("1");
+    EXPECT_EQ(
+        restored->grad_fn()->type() == autograd::ChunkLayoutTranspose::kType,
+        Dispatcher::Instance().HasKernel({device.type(), "Gemm"}));
+    EXPECT_EQ(inputs.size(), 3U);
+    EXPECT_EQ(outputs.size(), 2U);
+  }
+}
+
 TEST_P(ChunkLayoutTest, RoPECacheTracksStorageOffsetAndVersion) {
   ViewModeGuard strided(ViewMode::kStrided);
   const auto device = GetDevice();

@@ -98,7 +98,10 @@ bool CanUseChunkUltra(const TransformerConfig &config,
     return false;
   }
   for (const auto &layer : *layers) {
-    if (!dynamic_cast<const TransformerLayer *>(layer.get())) {
+    // The entire layer runs sequence-major inside the chunk. Even a hook on
+    // a nested normalization or MLP must observe the public batch-major layout.
+    if (!dynamic_cast<const TransformerLayer *>(layer.get()) ||
+        layer->HasHooksInSubtree()) {
       return false;
     }
     const auto *attention = dynamic_cast<const CausalSelfAttention *>(
@@ -111,7 +114,7 @@ bool CanUseChunkUltra(const TransformerConfig &config,
             &attention->module(CausalSelfAttention::kCAttnLayerName));
     if (!projection || !SupportsChunkProjection(*projection) ||
         projection->gather_output() || projection->skip_bias_add() ||
-        projection->sequence_parallel() || projection->HasHooks()) {
+        projection->sequence_parallel()) {
       return false;
     }
   }

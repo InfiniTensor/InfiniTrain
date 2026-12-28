@@ -60,6 +60,18 @@ bool Module::HasHooks() const {
          any_active(backward_pre_hooks_) || any_active(backward_post_hooks_);
 }
 
+bool Module::HasHooksInSubtree() const {
+  if (HasHooks()) {
+    return true;
+  }
+  for (const auto &[_, child] : modules_) {
+    if (child && child->HasHooksInSubtree()) {
+      return true;
+    }
+  }
+  return false;
+}
+
 std::vector<std::shared_ptr<Tensor>> Module::Parameters() const {
   const auto &named_parameters = NamedParameters();
 
