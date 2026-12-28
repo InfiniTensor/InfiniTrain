@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <random>
 #include <string>
@@ -48,14 +49,25 @@ class Cifar10Dataset : public Dataset {
   std::vector<uint8_t> labels_;  // flat [N]
 };
 
-// Generates disjoint, full-coverage per-rank sample index shards for an epoch.
-// Union over rank in [0, world_size) equals {0, ..., total_samples - 1} with
-// zero pairwise overlap.
+// Generates equal-length, full-coverage per-rank sample index shards for an
+// epoch (matching PyTorch DistributedSampler with drop_last=false).
+// Every rank receives exactly ceil(total_samples / ddp_world_size) indices so
+// all ranks execute identical step counts, LR scheduler steps, and collective
+// sequences. When total_samples is divisible by ddp_world_size, shards are
+// strictly disjoint; otherwise at most (ddp_world_size - 1) wrap-around
+// padding samples are appended.
 std::vector<size_t> BuildEpochShardIndices(size_t total_samples, bool shuffle,
                                            int ddp_rank, int ddp_world_size,
                                            std::mt19937 *rng);
 
 std::string SerializeRngState(const std::mt19937 &rng);
 void DeserializeRngState(const std::string &state, std::mt19937 *rng);
+
+std::filesystem::path RankAugRngStatePath(
+    const std::filesystem::path &checkpoint_dir, int ddp_rank);
+void SaveRankAugRngState(const std::filesystem::path &checkpoint_dir,
+                         int ddp_rank, const std::mt19937 &aug_rng);
+bool LoadRankAugRngState(const std::filesystem::path &checkpoint_dir,
+                         int ddp_rank, std::mt19937 *aug_rng);
 
 }  // namespace infini_train::vision

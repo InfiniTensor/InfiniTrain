@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <array>
 #include <filesystem>
+#include <format>
 #include <fstream>
+#include <iterator>
 #include <numeric>
 #include <sstream>
 
@@ -161,9 +163,14 @@ Cifar10Dataset::LoadBatch(const std::vector<size_t> &indices,
 std::vector<size_t> BuildEpochShardIndices(size_t total_samples, bool shuffle,
                                            int ddp_rank, int ddp_world_size,
                                            std::mt19937 *rng) {
+  CHECK_GT(total_samples, 0U);
   CHECK_GT(ddp_world_size, 0);
   CHECK_GE(ddp_rank, 0);
   CHECK_LT(ddp_rank, ddp_world_size);
+
+  const size_t world = static_cast<size_t>(ddp_world_size);
+  const size_t per_rank_samples = (total_samples + world - 1U) / world;
+  const size_t padded_total = per_rank_samples * world;
 
   std::vector<size_t> all_indices(total_samples);
   std::iota(all_indices.begin(), all_indices.end(), 0U);
@@ -171,15 +178,20 @@ std::vector<size_t> BuildEpochShardIndices(size_t total_samples, bool shuffle,
     std::shuffle(all_indices.begin(), all_indices.end(), *rng);
   }
 
-  // Contiguous / strided disjoint partition covering all [0, total_samples)
-  // without overlap: rank r receives indices {i | i % world_size == r}.
+  // Pad to an exact multiple of ddp_world_size (PyTorch DistributedSampler
+  // semantics with drop_last=false) so every rank executes the exact same
+  // number of training steps and collective operations.
+  all_indices.reserve(padded_total);
+  for (size_t i = total_samples; i < padded_total; ++i) {
+    all_indices.push_back(all_indices[i % total_samples]);
+  }
+
   std::vector<size_t> shard;
-  shard.reserve((total_samples + static_cast<size_t>(ddp_world_size) - 1) /
-                static_cast<size_t>(ddp_world_size));
-  for (size_t i = static_cast<size_t>(ddp_rank); i < total_samples;
-       i += static_cast<size_t>(ddp_world_size)) {
+  shard.reserve(per_rank_samples);
+  for (size_t i = static_cast<size_t>(ddp_rank); i < padded_total; i += world) {
     shard.push_back(all_indices[i]);
   }
+  CHECK_EQ(shard.size(), per_rank_samples);
   return shard;
 }
 
@@ -197,6 +209,38 @@ void DeserializeRngState(const std::string &state, std::mt19937 *rng) {
   std::istringstream iss(state);
   iss >> *rng;
   CHECK(!iss.fail()) << "Failed to deserialize std::mt19937 RNG state";
+}
+
+std::filesystem::path RankAugRngStatePath(
+    const std::filesystem::path &checkpoint_dir, int ddp_rank) {
+  return checkpoint_dir / std::format("aug_rng_rank_{:06d}.txt", ddp_rank);
+}
+
+void SaveRankAugRngState(const std::filesystem::path &checkpoint_dir,
+                         int ddp_rank, const std::mt19937 &aug_rng) {
+  std::filesystem::create_directories(checkpoint_dir);
+  const auto path = RankAugRngStatePath(checkpoint_dir, ddp_rank);
+  std::ofstream ofs(path);
+  CHECK(ofs.is_open()) << "Failed to open per-rank aug RNG file for writing: "
+                       << path;
+  ofs << SerializeRngState(aug_rng);
+  CHECK(ofs.good()) << "Failed to write per-rank aug RNG state to " << path;
+}
+
+bool LoadRankAugRngState(const std::filesystem::path &checkpoint_dir,
+                         int ddp_rank, std::mt19937 *aug_rng) {
+  CHECK(aug_rng != nullptr);
+  const auto path = RankAugRngStatePath(checkpoint_dir, ddp_rank);
+  if (!std::filesystem::exists(path)) {
+    return false;
+  }
+  std::ifstream ifs(path);
+  CHECK(ifs.is_open()) << "Failed to open per-rank aug RNG file for reading: "
+                       << path;
+  const std::string state((std::istreambuf_iterator<char>(ifs)),
+                          std::istreambuf_iterator<char>());
+  DeserializeRngState(state, aug_rng);
+  return true;
 }
 
 }  // namespace infini_train::vision

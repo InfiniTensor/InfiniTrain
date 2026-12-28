@@ -74,7 +74,7 @@ into a directory containing:
 
 ## 5. 2-GPU DDP Training & Verification
 ```bash
-# Verify identical-input gradient synchronization (error <= 1e-5)
+# Verify distinct-input gradient synchronization (synced error <= 1e-5, unsynced bypass > 1e-3)
 ./build-cuda/infini_run --nproc_per_node=2 ./build-cuda/cifar10 \
   --model=resnet18 --device=cuda --verify_ddp_grad_sync
 

@@ -83,7 +83,7 @@ DEFINE_int32(nthread_per_process, 1,
 DEFINE_string(log_shard_dir, "",
               "If set, write per-rank epoch 0 sample indices here");
 DEFINE_bool(verify_ddp_grad_sync, false,
-            "Run 1-step identical-input DDP gradient sync verification");
+            "Run 1-step distinct-input DDP gradient sync verification");
 
 // Alignment & benchmark helpers
 DEFINE_string(align_ref_dir, "",
@@ -116,21 +116,27 @@ DataType ParseVisionDtype(const std::string &dtype_str) {
   return DataType::kFLOAT32;
 }
 
-std::string CombineRngStates(const std::mt19937 &shuffle_rng,
-                             const std::mt19937 &aug_rng) {
-  return vision::SerializeRngState(shuffle_rng) + "|" +
-         vision::SerializeRngState(aug_rng);
-}
-
-void SplitRngStates(const std::string &combined, std::mt19937 *shuffle_rng,
-                    std::mt19937 *aug_rng) {
-  const auto sep = combined.find('|');
-  if (sep == std::string::npos) {
-    vision::DeserializeRngState(combined, shuffle_rng);
-    return;
+void RestoreCheckpointRngStates(const std::string &checkpoint_dir,
+                                const std::string &trainer_rng_state,
+                                int ddp_rank, int ddp_world_size,
+                                std::mt19937 *shuffle_rng,
+                                std::mt19937 *aug_rng) {
+  const auto sep = trainer_rng_state.find('|');
+  if (!trainer_rng_state.empty()) {
+    const std::string shuffle_state = (sep == std::string::npos)
+                                          ? trainer_rng_state
+                                          : trainer_rng_state.substr(0, sep);
+    vision::DeserializeRngState(shuffle_state, shuffle_rng);
   }
-  vision::DeserializeRngState(combined.substr(0, sep), shuffle_rng);
-  vision::DeserializeRngState(combined.substr(sep + 1), aug_rng);
+  if (!vision::LoadRankAugRngState(checkpoint_dir, ddp_rank, aug_rng)) {
+    if (ddp_world_size == 1 && sep != std::string::npos) {
+      vision::DeserializeRngState(trainer_rng_state.substr(sep + 1), aug_rng);
+    } else {
+      LOG(WARNING) << "Per-rank augmentation RNG state not found for ddp_rank="
+                   << ddp_rank << " in " << checkpoint_dir
+                   << "; keeping deterministic rank-seeded aug_rng.";
+    }
+  }
 }
 
 float ReadScalarFloat(const std::shared_ptr<Tensor> &t) {
@@ -350,6 +356,7 @@ void RunDdpGradSyncVerify(const nn::parallel::Rank &rank, const Device &device,
   CHECK_GT(ddp_world_size, 1)
       << "--verify_ddp_grad_sync requires multi-GPU DDP (world_size > 1)";
   CHECK(dp_pg != nullptr);
+  const int ddp_rank = dp_pg->GetGroupRank(rank.GlobalRank());
 
   // 1. Build DDP model and broadcast rank-0 initial weights & buffers in
   //    deterministic name order so all ranks start bit-identical.
@@ -380,81 +387,137 @@ void RunDdpGradSyncVerify(const nn::parallel::Rank &rank, const Device &device,
   auto ddp_model = std::make_shared<nn::parallel::DistributedDataParallel>(
       ddp_inner, rank, nn::parallel::DistributedDataParallelConfig{});
 
-  // 2. Single-rank reference model with bit-identical initial weights.
+  // 2. Standalone unwrapped reference model with bit-identical initial weights
+  //    and buffers to compute the exact independent multi-rank mean gradient
+  //    without using collective communication.
   auto ref_model = vision::BuildCifarModel(
       FLAGS_model, 10, static_cast<float>(FLAGS_width_mult), FLAGS_seed);
   ref_model->To(device);
   ref_model->train();
+  std::vector<std::shared_ptr<Tensor>> init_bufs_cpu;
   {
     auto rp = ref_model->NamedParameters();
     auto dp = ddp_inner->NamedParameters();
     CHECK_EQ(rp.size(), dp.size());
     for (size_t i = 0; i < rp.size(); ++i) {
+      CHECK_EQ(rp[i].first, dp[i].first);
       rp[i].second->CopyFrom(*dp[i].second);
     }
-  }
-  for (auto &p : ref_model->Parameters()) {
-    p->ZeroGrad();
-  }
-  for (auto &p : ddp_inner->Parameters()) {
-    p->ZeroGrad();
+    auto rb = ref_model->NamedBuffers();
+    auto db = ddp_inner->NamedBuffers();
+    CHECK_EQ(rb.size(), db.size());
+    init_bufs_cpu.reserve(db.size());
+    for (size_t i = 0; i < rb.size(); ++i) {
+      CHECK_EQ(rb[i].first, db[i].first);
+      rb[i].second->CopyFrom(*db[i].second);
+      init_bufs_cpu.push_back(
+          std::make_shared<Tensor>(db[i].second->To(Device())));
+    }
   }
 
-  auto x_cpu = std::make_shared<Tensor>(std::vector<int64_t>{8, 3, 32, 32},
-                                        DataType::kFLOAT32, Device());
-  x_cpu->Uniform(-1.0f, 1.0f, std::mt19937(12345));
-  auto y_cpu = std::make_shared<Tensor>(std::vector<int64_t>{8},
-                                        DataType::kINT64, Device());
-  auto *yp = static_cast<int64_t *>(y_cpu->DataPtr());
-  for (int i = 0; i < 8; ++i) {
-    yp[i] = i % 10;
-  }
-  auto x_dev = std::make_shared<Tensor>(x_cpu->To(device));
-  auto y_dev = std::make_shared<Tensor>(y_cpu->To(device));
-  if (auto w = dp_pg->Broadcast({x_dev}, /*root_rank_in_group=*/0, false)) {
-    w->Synchronize();
-  }
+  auto make_verify_batch = [&](int sample_rank) {
+    auto x_cpu = std::make_shared<Tensor>(std::vector<int64_t>{8, 3, 32, 32},
+                                          DataType::kFLOAT32, Device());
+    x_cpu->Uniform(
+        -1.0f, 1.0f,
+        std::mt19937(12345U + 997U * static_cast<uint32_t>(sample_rank)));
+    auto y_cpu = std::make_shared<Tensor>(std::vector<int64_t>{8},
+                                          DataType::kINT64, Device());
+    auto *yp = static_cast<int64_t *>(y_cpu->DataPtr());
+    for (int i = 0; i < 8; ++i) {
+      yp[i] = (i + sample_rank * 3) % 10;
+    }
+    return std::make_pair(std::make_shared<Tensor>(x_cpu->To(device)),
+                          std::make_shared<Tensor>(y_cpu->To(device)));
+  };
 
   auto loss_fn = std::make_shared<nn::CrossEntropyLoss>();
   loss_fn->To(device);
 
-  auto ref_loss = loss_fn->Forward({(*ref_model)({x_dev})[0], y_dev})[0];
-  ref_loss->Backward();
+  auto ref_params = ref_model->NamedParameters();
+  auto ref_bufs = ref_model->NamedBuffers();
+  std::vector<std::vector<double>> mean_ref_grads(ref_params.size());
+  std::vector<std::vector<float>> local_unsynced_grads(ref_params.size());
+  for (size_t i = 0; i < ref_params.size(); ++i) {
+    mean_ref_grads[i].assign(ref_params[i].second->NumElements(), 0.0);
+  }
 
-  auto ddp_loss = loss_fn->Forward({(*ddp_model)({x_dev})[0], y_dev})[0];
+  const double inv_world = 1.0 / static_cast<double>(ddp_world_size);
+  for (int r = 0; r < ddp_world_size; ++r) {
+    for (size_t i = 0; i < ref_bufs.size(); ++i) {
+      ref_bufs[i].second->CopyFrom(init_bufs_cpu[i]->To(device));
+    }
+    for (auto &p : ref_model->Parameters()) {
+      p->ZeroGrad();
+    }
+    auto [x_r, y_r] = make_verify_batch(r);
+    auto ref_loss = loss_fn->Forward({(*ref_model)({x_r})[0], y_r})[0];
+    ref_loss->Backward();
+    for (size_t i = 0; i < ref_params.size(); ++i) {
+      Tensor g_cpu = ref_params[i].second->grad()->To(Device());
+      const float *g_ptr = static_cast<const float *>(g_cpu.DataPtr());
+      const size_t numel = g_cpu.NumElements();
+      for (size_t k = 0; k < numel; ++k) {
+        mean_ref_grads[i][k] += static_cast<double>(g_ptr[k]) * inv_world;
+      }
+      if (r == ddp_rank) {
+        local_unsynced_grads[i].assign(g_ptr, g_ptr + numel);
+      }
+    }
+  }
+
+  // 3. Run actual DDP forward + backward + grad sync on this rank's distinct
+  //    batch.
+  for (auto &p : ddp_inner->Parameters()) {
+    p->ZeroGrad();
+  }
+  auto [x_local, y_local] = make_verify_batch(ddp_rank);
+  auto ddp_loss = loss_fn->Forward({(*ddp_model)({x_local})[0], y_local})[0];
   ddp_loss->Backward();
   ddp_model->FinishGradSync();
 
-  auto ref_params = ref_model->NamedParameters();
   auto ddp_params = ddp_inner->NamedParameters();
   CHECK_EQ(ref_params.size(), ddp_params.size());
 
+  constexpr float kGradSyncMaxErrThresh = 1e-5f;
   float max_abs_err = 0.0f;
+  float unsynced_max_err = 0.0f;
   std::string worst_name;
   float worst_ref = 0.0f;
   float worst_ddp = 0.0f;
   for (size_t i = 0; i < ref_params.size(); ++i) {
     CHECK_EQ(ref_params[i].first, ddp_params[i].first);
-    Tensor g_ref = ref_params[i].second->grad()->To(Device());
     Tensor g_ddp = ddp_params[i].second->grad()->To(Device());
-    const float *a = static_cast<const float *>(g_ref.DataPtr());
     const float *b = static_cast<const float *>(g_ddp.DataPtr());
-    for (size_t k = 0; k < g_ref.NumElements(); ++k) {
-      const float diff = std::fabs(a[k] - b[k]);
+    const size_t numel = g_ddp.NumElements();
+    CHECK_EQ(numel, mean_ref_grads[i].size());
+    for (size_t k = 0; k < numel; ++k) {
+      const float ref_v = static_cast<float>(mean_ref_grads[i][k]);
+      const float diff = std::fabs(ref_v - b[k]);
       if (diff > max_abs_err) {
         max_abs_err = diff;
         worst_name = ref_params[i].first;
-        worst_ref = a[k];
+        worst_ref = ref_v;
         worst_ddp = b[k];
+      }
+      const float unsynced_diff = std::fabs(ref_v - local_unsynced_grads[i][k]);
+      if (unsynced_diff > unsynced_max_err) {
+        unsynced_max_err = unsynced_diff;
       }
     }
   }
   LOG(ERROR) << std::format(
-      "[DDP_GRAD_SYNC] rank={}/{} model={} max_abs_grad_err={:.3e} "
-      "(worst={} ref={:.6f} ddp={:.6f}, thresh<=1e-5)",
-      rank.GlobalRank(), ddp_world_size, FLAGS_model, max_abs_err, worst_name,
-      worst_ref, worst_ddp);
-  CHECK_LE(max_abs_err, 1e-5f)
+      "[DDP_GRAD_SYNC] rank={}/{} model={} synced_max_err={:.3e} "
+      "(worst={} ref={:.6f} ddp={:.6f}, thresh<={:.1e}) | "
+      "unsynced_bypass_max_err={:.3e} (must fail thresh)",
+      ddp_rank, ddp_world_size, FLAGS_model, max_abs_err, worst_name, worst_ref,
+      worst_ddp, kGradSyncMaxErrThresh, unsynced_max_err);
+  // Negative check: distinct rank inputs must cause bypassing grad sync to
+  // fail the synchronization threshold.
+  CHECK_GT(unsynced_max_err, 1e-3f)
+      << "Negative check failed: distinct-input local gradients did not "
+         "diverge from multi-rank mean (unsynced bypass would go undetected)!";
+  CHECK_LE(max_abs_err, kGradSyncMaxErrThresh)
       << "DDP gradient sync error exceeded 1e-5 threshold!";
 }
 
@@ -594,6 +657,7 @@ void TrainWorker(const nn::parallel::Rank &rank) {
       static_cast<float>(FLAGS_momentum),
       static_cast<float>(FLAGS_weight_decay));
 
+  CHECK_GT(FLAGS_batch_size, 0) << "--batch_size must be positive";
   const size_t per_rank_samples =
       (train_dataset.Size() + static_cast<size_t>(ddp_world_size) - 1) /
       static_cast<size_t>(ddp_world_size);
@@ -626,9 +690,8 @@ void TrainWorker(const nn::parallel::Rank &rank) {
     start_epoch = static_cast<int>(loaded_state.epoch);
     global_step = loaded_state.global_step;
     consumed_samples = loaded_state.consumed_train_samples;
-    if (!loaded_state.rng_state.empty()) {
-      SplitRngStates(loaded_state.rng_state, &shuffle_rng, &aug_rng);
-    }
+    RestoreCheckpointRngStates(FLAGS_load, loaded_state.rng_state, ddp_rank,
+                               ddp_world_size, &shuffle_rng, &aug_rng);
     if (rank.IsMainRank()) {
       LOG(ERROR) << std::format(
           "Resumed checkpoint from {} at epoch={}, global_step={}, lr={:.6f}",
@@ -643,6 +706,7 @@ void TrainWorker(const nn::parallel::Rank &rank) {
     auto shard_indices =
         vision::BuildEpochShardIndices(train_dataset.Size(), /*shuffle=*/true,
                                        ddp_rank, ddp_world_size, &shuffle_rng);
+    CHECK_EQ(shard_indices.size(), per_rank_samples);
 
     if (epoch == start_epoch && !FLAGS_log_shard_dir.empty()) {
       std::filesystem::create_directories(FLAGS_log_shard_dir);
@@ -721,6 +785,7 @@ void TrainWorker(const nn::parallel::Rank &rank) {
       }
     }
 
+    CHECK_EQ(epoch_batches, steps_per_epoch);
     if (!device.IsCPU()) {
       impl->SynchronizeDevice(device);
     }
@@ -728,8 +793,9 @@ void TrainWorker(const nn::parallel::Rank &rank) {
     const double epoch_ms =
         std::chrono::duration<double, std::milli>(epoch_end - epoch_start)
             .count();
-    const double throughput =
-        static_cast<double>(train_dataset.Size()) / (epoch_ms / 1e3);
+    const double epoch_samples = static_cast<double>(
+        per_rank_samples * static_cast<size_t>(ddp_world_size));
+    const double throughput = epoch_samples / (epoch_ms / 1e3);
     const double avg_step_ms = epoch_ms / std::max<int64_t>(1, epoch_batches);
 
     if (ddp_pg != nullptr) {
@@ -776,10 +842,19 @@ void TrainWorker(const nn::parallel::Rank &rank) {
         state.epoch = epoch + 1;
         state.global_step = global_step;
         state.consumed_train_samples = consumed_samples;
-        state.rng_state = CombineRngStates(shuffle_rng, aug_rng);
+        state.rng_state = vision::SerializeRngState(shuffle_rng);
         state.ddp_size = ddp_world_size;
         Checkpoint::Save(ckpt_dir, *model, optimizer.get(), state,
                          scheduler.get());
+        vision::SaveRankAugRngState(ckpt_dir, ddp_rank, aug_rng);
+        if (ddp_pg != nullptr) {
+          auto barrier = std::make_shared<Tensor>(std::vector<int64_t>{1},
+                                                  DataType::kFLOAT32, device);
+          barrier->Fill(1.0f);
+          nn::parallel::comm::AllReduce(
+              barrier, nn::parallel::comm::ReduceOpType::kSum, ddp_pg, true)
+              ->Synchronize();
+        }
         if (rank.IsMainRank()) {
           LOG(ERROR) << "Saved checkpoint to " << ckpt_dir;
         }
