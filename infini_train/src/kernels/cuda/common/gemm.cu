@@ -20,6 +20,7 @@
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/stride_feedback.h"
 
 #include "infini_train/src/core/runtime/cuda/cuda_dispatch.h"
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
@@ -358,8 +359,9 @@ bool TryOptimizedGemm(const Device &device, cublasHandle_t blas_handle,
                       cublasOperation_t trans_a, cublasOperation_t trans_b,
                       cudaDataType_t type_a, cudaDataType_t type_b,
                       cudaDataType_t type_c, const GemmParams &p) {
-  if (p.batch_count != 1 || p.beta != 0.0f || p.m <= 0 || p.n <= 0 ||
-      p.k <= 0 || p.C == p.A || p.C == p.B) {
+  if (StrideFeedback::Instance().PureViewOnly() || p.batch_count != 1 ||
+      p.beta != 0.0f || p.m <= 0 || p.n <= 0 || p.k <= 0 || p.C == p.A ||
+      p.C == p.B) {
     return false;
   }
   const int64_t max_mn = std::max<int64_t>(p.m, p.n);
@@ -368,11 +370,14 @@ bool TryOptimizedGemm(const Device &device, cublasHandle_t blas_handle,
   const bool allow_split_mn = (p.m >= kSplitMNMinDim) ||
                               (p.n >= kSplitMNMinDim) ||
                               (p.k >= kSplitMNMinKTrigger);
+  // Keep FP32 K-reduction order identical to baseline cuBLAS/mcBLAS to avoid
+  // Split-K accumulation drift on compare_loss.py (<= 1e-5).
+  const bool is_fp32 = (p.input_dtype == DataType::kFLOAT32);
   const bool allow_split_k_large =
-      (p.k >= kSplitKLargeMinK) &&
+      !is_fp32 && (p.k >= kSplitKLargeMinK) &&
       (static_cast<int64_t>(p.k) >= kSplitKLargeMinKRatio * max_mn);
   const bool allow_split_k_small =
-      !allow_split_k_large && (p.k >= kSplitKSmallMinK) &&
+      !is_fp32 && !allow_split_k_large && (p.k >= kSplitKSmallMinK) &&
       (out_elems <= kSplitKSmallMaxOutElems) &&
       (static_cast<int64_t>(p.k) * 2 >= 3 * max_mn);
   if (!allow_split_mn && !allow_split_k_large && !allow_split_k_small) {

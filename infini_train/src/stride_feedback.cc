@@ -56,6 +56,8 @@ StrideFeedback::StrideFeedback() {
                      std::memory_order_relaxed);
   force_contiguous_fallback_.store(ParseEnvBool("INFINITRAIN_FORCE_CONTIGUOUS"),
                                    std::memory_order_relaxed);
+  pure_view_only_.store(ParseEnvBool("INFINITRAIN_PURE_VIEW_ONLY"),
+                        std::memory_order_relaxed);
   print_on_exit_ = env_enabled;
 }
 
@@ -101,6 +103,14 @@ bool StrideFeedback::ForceContiguousFallback() const {
 
 void StrideFeedback::SetForceContiguousFallback(bool force) {
   force_contiguous_fallback_.store(force, std::memory_order_relaxed);
+}
+
+bool StrideFeedback::PureViewOnly() const {
+  return pure_view_only_.load(std::memory_order_relaxed);
+}
+
+void StrideFeedback::SetPureViewOnly(bool pure_view_only) {
+  pure_view_only_.store(pure_view_only, std::memory_order_relaxed);
 }
 
 void StrideFeedback::RecordZeroCopyHit(const std::string &op_name) {

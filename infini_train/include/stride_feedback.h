@@ -58,6 +58,9 @@ class StrideFeedback {
   bool ForceContiguousFallback() const;
   void SetForceContiguousFallback(bool force);
 
+  bool PureViewOnly() const;
+  void SetPureViewOnly(bool pure_view_only);
+
   void RecordZeroCopyHit(const std::string &op_name);
   void RecordFallback(const std::string &op_name, FallbackReason reason,
                       const std::vector<int64_t> &dims,
@@ -81,6 +84,7 @@ class StrideFeedback {
   std::atomic<bool> enabled_{false};
   std::atomic<bool> verbose_log_{false};
   std::atomic<bool> force_contiguous_fallback_{false};
+  std::atomic<bool> pure_view_only_{false};
 
   mutable std::mutex mutex_;
   std::unordered_map<std::string, OpFeedbackStats> stats_;

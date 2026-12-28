@@ -560,7 +560,8 @@ void Adam::Step() {
     const bool has_conflict = HasWriteConflict(batch_spans_);
     if (!has_conflict) {
       bool launched_shadow = false;
-      if (dev_type == Device::DeviceType::kCUDA &&
+      const bool pure_view_only = StrideFeedback::Instance().PureViewOnly();
+      if (!pure_view_only && dev_type == Device::DeviceType::kCUDA &&
           batch_dtype == DataType::kFLOAT32 &&
           HasCachedMultiShadow(dispatcher, kcache, dev_type,
                                "MultiTensorAdamAccumulateGradWithShadow")) {
@@ -588,11 +589,13 @@ void Adam::Step() {
         }
       }
       if (!launched_shadow) {
-        if (batch_params_.size() == 1) {
-          GetCachedSingle(dispatcher, kcache, dev_type, "AdamAccumulateGrad")
-              ->Call<void>(batch_grads_[0], batch_params_[0], batch_ms_[0],
-                           batch_vs_[0], learning_rate_, beta1_, beta2_, eps_,
-                           t_);
+        if (batch_params_.size() == 1 || pure_view_only) {
+          for (size_t i = 0; i < batch_params_.size(); ++i) {
+            GetCachedSingle(dispatcher, kcache, dev_type, "AdamAccumulateGrad")
+                ->Call<void>(batch_grads_[i], batch_params_[i], batch_ms_[i],
+                             batch_vs_[i], learning_rate_, beta1_, beta2_, eps_,
+                             t_);
+          }
         } else {
           const auto *grads_ptr = &batch_grads_;
           const auto *params_ptr = &batch_params_;

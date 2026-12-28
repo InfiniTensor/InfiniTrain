@@ -37,6 +37,7 @@
 #include "infini_train/include/nn/parallel/rank.h"
 #include "infini_train/include/nn/parallel/tensor_parallel.h"
 #include "infini_train/include/nn/parallel/utils.h"
+#include "infini_train/include/stride_feedback.h"
 #include "infini_train/include/tensor.h"
 #include "infini_train/include/utils/checkpoint.h"
 #include "infini_train/include/utils/precision_check_config.h"
@@ -155,8 +156,9 @@ std::vector<std::shared_ptr<Tensor>> RunTransformerLayers(
     const std::vector<std::shared_ptr<Tensor>> &inputs,
     bool return_pending = false) {
   const bool precision_off =
+      !StrideFeedback::Instance().PureViewOnly() &&
       utils::PrecisionCheckEnv::Instance().GetConfig().level ==
-      utils::PrecisionCheckLevel::kOff;
+          utils::PrecisionCheckLevel::kOff;
   const bool allow_pending_chain = precision_off && layers &&
                                    !layers->HasHooks() &&
                                    inputs[0]->GetDevice().IsCUDA();
@@ -333,8 +335,9 @@ std::vector<std::shared_ptr<Tensor>> TransformerLayer::ForwardWithResidual(
     const std::vector<std::shared_ptr<Tensor>> &x,
     const std::shared_ptr<Tensor> &pending_residual, bool return_pending) {
   const bool precision_off =
+      !StrideFeedback::Instance().PureViewOnly() &&
       utils::PrecisionCheckEnv::Instance().GetConfig().level ==
-      utils::PrecisionCheckLevel::kOff;
+          utils::PrecisionCheckLevel::kOff;
   const auto ac_narrow =
       precision_off ? GetAutocastNarrowDtype() : std::optional<DataType>{};
 

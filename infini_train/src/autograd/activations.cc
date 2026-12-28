@@ -8,6 +8,7 @@
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/stride_feedback.h"
 #include "infini_train/include/tensor.h"
 
 namespace infini_train::autograd {
@@ -68,7 +69,8 @@ void SwiGLU::SetupContext(
 
 std::optional<DataType> SwiGLU::RequiredGradOutputDtype(int output_idx,
                                                         int depth) const {
-  if (output_idx != 0 || !grad_output_cast_dtype_.has_value()) {
+  if (output_idx != 0 || !grad_output_cast_dtype_.has_value() ||
+      StrideFeedback::Instance().PureViewOnly()) {
     return std::nullopt;
   }
   const auto consumer = ConsumerGradInputDtype(0, depth + 1);
@@ -89,7 +91,7 @@ std::vector<std::shared_ptr<Tensor>> SwiGLU::BackwardImpl(
 
   const auto device = input->GetDevice().type();
   auto &disp = Dispatcher::Instance();
-  if (out_dtype.has_value() &&
+  if (!StrideFeedback::Instance().PureViewOnly() && out_dtype.has_value() &&
       (*out_dtype == DataType::kBFLOAT16 || *out_dtype == DataType::kFLOAT16) &&
       PromoteDataTypes(input->Dtype(), grad_output->Dtype()) ==
           DataType::kFLOAT32 &&
@@ -147,7 +149,8 @@ void NewGELU::SetupContext(
 
 std::optional<DataType> NewGELU::RequiredGradOutputDtype(int output_idx,
                                                          int depth) const {
-  if (output_idx != 0 || !grad_output_cast_dtype_.has_value()) {
+  if (output_idx != 0 || !grad_output_cast_dtype_.has_value() ||
+      StrideFeedback::Instance().PureViewOnly()) {
     return std::nullopt;
   }
   const auto consumer = ConsumerGradInputDtype(0, depth + 1);

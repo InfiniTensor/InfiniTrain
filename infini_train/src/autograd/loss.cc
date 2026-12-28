@@ -8,6 +8,7 @@
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/stride_feedback.h"
 #include "infini_train/include/tensor.h"
 
 namespace infini_train::autograd {
@@ -21,8 +22,12 @@ std::vector<std::shared_ptr<Tensor>> CrossEntropy::Forward(
 
   const auto device = input->GetDevice().type();
   auto &disp = Dispatcher::Instance();
+  // Keep FP32 CrossEntropy on the exact forward/backward reduction path to
+  // avoid 1-ULP exp(x - lse) vs exp(x - max) / sum_exp drift under Adam.
+  const bool allow_fused_ce = !StrideFeedback::Instance().PureViewOnly() &&
+                              input->Dtype() != DataType::kFLOAT32;
   const bool has_bwd_lse =
-      disp.HasKernel({device, "CrossEntropyBackwardWithLSE"});
+      allow_fused_ce && disp.HasKernel({device, "CrossEntropyBackwardWithLSE"});
   const bool promote_fp32 = GetCurrentAutocastContext().enabled &&
                             (input->Dtype() == DataType::kBFLOAT16 ||
                              input->Dtype() == DataType::kFLOAT16);
@@ -36,7 +41,8 @@ std::vector<std::shared_ptr<Tensor>> CrossEntropy::Forward(
       logsumexp_ = std::move(lse);
       return {std::move(loss)};
     }
-    if (disp.HasKernel({device, "CrossEntropyForwardFP32Out"})) {
+    if (allow_fused_ce &&
+        disp.HasKernel({device, "CrossEntropyForwardFP32Out"})) {
       return {disp.Call<std::shared_ptr<Tensor>>(
           {device, "CrossEntropyForwardFP32Out"}, input, target)};
     }
