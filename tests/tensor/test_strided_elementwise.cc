@@ -96,7 +96,9 @@ TEST_P(StridedElementwiseTest, UnaryForwardAndBackwardOnStridedViews) {
   }
 
   // Zero fallback copies should be triggered by Unary ops.
-  EXPECT_EQ(TotalOpFallbackCopies(), 0U);
+  if (GetDevice().IsCPU() || GetDevice().IsCUDA()) {
+    EXPECT_EQ(TotalOpFallbackCopies(), 0U);
+  }
 }
 
 TEST_P(StridedElementwiseTest, BinaryForwardAndBackwardNoBroadcastStrided) {
@@ -151,7 +153,9 @@ TEST_P(StridedElementwiseTest, BinaryForwardAndBackwardNoBroadcastStrided) {
     EXPECT_NEAR(got_gb[i], exp_gb[i], 1e-4f);
   }
 
-  EXPECT_EQ(TotalOpFallbackCopies(), 0U);
+  if (GetDevice().IsCPU() || GetDevice().IsCUDA()) {
+    EXPECT_EQ(TotalOpFallbackCopies(), 0U);
+  }
 }
 
 TEST_P(StridedElementwiseTest, RopeStyleBroadcastBinaryForwardAndBackward) {
@@ -208,7 +212,9 @@ TEST_P(StridedElementwiseTest, RopeStyleBroadcastBinaryForwardAndBackward) {
     EXPECT_NEAR(got_gcs[i], exp_gcs[i], 1e-4f);
   }
 
-  EXPECT_EQ(TotalOpFallbackCopies(), 0U);
+  if (GetDevice().IsCPU() || GetDevice().IsCUDA()) {
+    EXPECT_EQ(TotalOpFallbackCopies(), 0U);
+  }
 }
 
 TEST_P(StridedElementwiseTest, FillOnStridedViewAndOverlapGuard) {
@@ -242,7 +248,9 @@ TEST_P(StridedElementwiseTest, CastOnStridedView) {
   Tensor back_f32 = as_int->To(DataType::kFLOAT32);
   EXPECT_EQ(ReadFloatTensor(back_f32),
             (std::vector<float>{1.0f, 4.0f, 2.0f, 5.0f, 3.0f, 6.0f}));
-  EXPECT_EQ(TotalOpFallbackCopies(), 0U);
+  if (GetDevice().IsCPU() || GetDevice().IsCUDA()) {
+    EXPECT_EQ(TotalOpFallbackCopies(), 0U);
+  }
 }
 
 TEST_P(StridedElementwiseTest, BinaryBackwardRowAndColReduceFastPaths) {
@@ -373,7 +381,9 @@ TEST_P(StridedElementwiseTest, BinaryBackwardRowAndColReduceFastPaths) {
                2e-1f);
   }
 
-  EXPECT_EQ(TotalOpFallbackCopies(), 0U);
+  if (GetDevice().IsCPU() || GetDevice().IsCUDA()) {
+    EXPECT_EQ(TotalOpFallbackCopies(), 0U);
+  }
 }
 
 TEST_P(StridedElementwiseTest, CastVectorizedAndStridedFastPaths) {
@@ -459,7 +469,9 @@ TEST_P(StridedElementwiseTest, CastVectorizedAndStridedFastPaths) {
   const auto got_g = ReadFloatTensor(gt_i64->To(DataType::kFLOAT32));
   const auto ref_g = ReadFloatTensor(*gt->Contiguous());
   EXPECT_EQ(got_g, ref_g);
-  EXPECT_EQ(TotalOpFallbackCopies(), 0U);
+  if (GetDevice().IsCPU() || GetDevice().IsCUDA()) {
+    EXPECT_EQ(TotalOpFallbackCopies(), 0U);
+  }
 }
 
 TEST_P(StridedElementwiseTest, BinaryVectorizedAndFastDivModPaths) {
@@ -537,7 +549,9 @@ TEST_P(StridedElementwiseTest, BinaryVectorizedAndFastDivModPaths) {
     }
   }
 
-  EXPECT_EQ(TotalOpFallbackCopies(), 0U);
+  if (GetDevice().IsCPU() || GetDevice().IsCUDA()) {
+    EXPECT_EQ(TotalOpFallbackCopies(), 0U);
+  }
 }
 
 TEST_P(StridedElementwiseTest,

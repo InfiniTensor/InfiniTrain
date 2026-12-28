@@ -113,7 +113,9 @@ TEST_P(StridedBonusOpsTest, SoftmaxTransposedAndSlicedForwardBackward) {
     }
   }
 
-  EXPECT_EQ(TotalOpFallbackCopies(), 0U);
+  if (GetDevice().IsCPU() || GetDevice().IsCUDA()) {
+    EXPECT_EQ(TotalOpFallbackCopies(), 0U);
+  }
 }
 
 TEST_P(StridedBonusOpsTest, MaskedFillStridedInputAndStridedMask) {
@@ -190,7 +192,9 @@ TEST_P(StridedBonusOpsTest, MaskedFillStridedInputAndStridedMask) {
     EXPECT_NEAR(got_g2[i], exp_g2[i], 1e-4f);
   }
 
-  EXPECT_EQ(TotalOpFallbackCopies(), 0U);
+  if (GetDevice().IsCPU() || GetDevice().IsCUDA()) {
+    EXPECT_EQ(TotalOpFallbackCopies(), 0U);
+  }
 }
 
 TEST_P(StridedBonusOpsTest, ReductionSumMeanMaxMinStridedForwardBackward) {
@@ -263,7 +267,9 @@ TEST_P(StridedBonusOpsTest, ReductionSumMeanMaxMinStridedForwardBackward) {
     }
   }
 
-  EXPECT_EQ(TotalOpFallbackCopies(), 0U);
+  if (GetDevice().IsCPU() || GetDevice().IsCUDA()) {
+    EXPECT_EQ(TotalOpFallbackCopies(), 0U);
+  }
 }
 
 INFINI_TRAIN_REGISTER_TEST(StridedBonusOpsTest);

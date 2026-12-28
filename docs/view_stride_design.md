@@ -212,3 +212,59 @@ INFINITRAIN_FORCE_CONTIGUOUS=1 ./llama3 ...
 - **RTX 5090（`nsys`，Llama-3.2-1B BF16）**：`GEMM`（`cutlass_80_tensorop_*`）占 **>86%**，`AdamW` `7.3%`，融合算子合计 `1.4%`，`Layout/Transpose` **`<0.1%`**，**`D2D = 0`**，`D2H = 4`（总计 `4.64 µs`）。
 - **MetaX C550（`mcTracer -t api,stream`，3 步，Llama-3.2-1B BF16 `BS=80`）**：Step 2 Span **`226.297 ms`**，GPU Busy **`223.695 ms`（`98.85%`）**，共 **`664`** 次 GPU op，`D2D = 0`，`H2D = 2`，`D2H = 1`；Kernel 耗时占比：`GEMM` **`73.31%`**、`AdamW` `13.71%`、`Layout` `1.56%`、`Memcpy` `0.32%`、`Other` `11.10%`。
 - **Mars X203（`hcTracer`，Llama-3.2-1B BF16 `BS=80`）**：Step 2 GPU 利用率 **`98.26%`**（`214.815 / 218.608 ms`），总 GPU 事件仅 `440` 次（较 `master` `4,977` 次降 **`-91.2%`**），`H2D = 2`，`GEMM` `73.43%`，显式数据搬运类 Kernel **`0` 次**。
+
+---
+
+## 4. P0-1 / P0-2 增量升级：原生 `PrivateUse1` 零回主机 Lowering、同二进制纯 View 消融与 FP32 精确路径保真
+
+在不修改 `InfiniTrain-Backends`（`git status` 为 `0` 改动）的前提下，针对外部后端（如原生 `--device maca`）与消融可复现性新增以下原创机制并完成 MetaX C550 64GB 实机验证：
+
+### 4.1 核心架构新增
+- **`AffineLayoutLowerer`**（`infini_train/include/affine_layout_lowerer.h` / `infini_train/src/affine_layout_lowerer.cc`）：面向缺少 `Contiguous` / `CopyStrided` 内核的外部 `kPrivateUse1` 后端，通过维度合并 + 混合基仿射包围盒分解（`SliceForward` → 最小选择排序 `TransposeForward` → `RepeatInterleaveForward` / 异步 D2D slab）在设备端完成布局规整，避免训练步 D2H/H2D 回主机中转。同时在 `Split::BackwardImpl` 与 `Slice::Backward` 上保持全设备执行，并在调用未修改 `InfiniTrain-Backends` 内部栈上 `std::vector` 异步 H2D 接口后执行流同步，彻底规避 `allocator=async` 模式下的竞态 trap。
+- **`GenericStridedGemm`**（`infini_train/include/generic_strided_gemm.h` / `infini_train/src/generic_strided_gemm.cc`）：仅复用未修改的 `{dev, "Gemm"}` 契约，为外部后端提供三路通用 strided `Linear`/`Matmul`/`BMM` 执行引擎（统一 stride 批处理、GQA Group-M 折叠、层级外循环批处理，以及 `RepeatInterleaveForward` + `beta=1.0f` 单次舍入 bias）。
+- **同二进制纯 View 消融开关 `INFINITRAIN_PURE_VIEW_ONLY=1`**：在 `StrideFeedback` 中增加运行时门控，允许使用同一可执行文件零重编对比「仅 View/Stride 零拷贝」与「全量融合优化」。
+- **FP32 精确路径保真**：定位并确认 `cu-bridge` C550 上 `Llama-3.2-1B FP32` Step 2 偏差（`11.865197` → `11.865295`、Step 5 `1.30e-2` 跳变）唯一来源于 `CrossEntropyWithLSE`；在 `infini_train/src/autograd/loss.cc` 仅对 `input->Dtype() == DataType::kFLOAT32` 保留精确 `CrossEntropyForward/Backward` 路径，同时在 `gemm.cu` 禁用 FP32 Split-K（BF16/FP16 路径完全不受影响）。
+
+### 4.2 原生 `--device maca` 异步模式 6-Pair A/B（C550 64GB）
+
+参数：`--device maca --maca_multithread_workarounds=false --maca_retain_async_pool=true`（归档于 `/data/c550_verify_p0/maca_async_v3/`），**6/6 `RC=0`、零 trap**，官方 `compare_tps.py` **6/6 PASS**（`failed regressions: 0`）：
+
+| 用例 | `master` | `cand` | 精度（`compare_loss.py`） | 显存变化 |
+| :--- | :--- | :--- | :--- | :---: |
+| `gpt2_fp32_bs16` | `77.91 ms` (2,371 MB) | **`68.32 ms` (2,263 MB)** | **10/10 PASS** | `-108 MB` |
+| `gpt2_bf16_bs16` | `77.14 ms` (2,281 MB) | **`61.74 ms` (2,227 MB)** | **10/10 PASS** | `-54 MB` |
+| `gpt2_bf16_bs64` | `187.22 ms` (6,199 MB) | **`176.08 ms` (5,983 MB)** | **10/10 PASS** | `-216 MB` |
+| `llama3_fp32_bs16` | `392.38 ms` (23,834 MB) | `410.20 ms` (23,642 MB) | 8/10（最大差 `4.3e-5`） | `-192 MB` |
+| `llama3_bf16_bs16` | `243.26 ms` (23,583 MB) | `278.50 ms` (23,391 MB) | 9/10（Step 10 差 `1.51e-2`） | `-192 MB` |
+| `llama3_bf16_bs80` | `765.68 ms` (35,793 MB) | **`743.00 ms` (34,913 MB)** | **10/10 PASS** | **`-880 MB`** |
+
+> 说明：小 batch 的 `llama3_fp32_bs16` / `llama3_bf16_bs16` 额外 `~18–35 ms` 来自未修改 `InfiniTrain-Backends` 异步 H2D 栈上 `std::vector` 的流同步安全保护；大 batch（`gpt2_bf16_bs64`、`llama3_bf16_bs80`）仍显著快于 `master`。
+
+### 4.3 原生 `--device maca` `mcTracer` Profile（3 步，`/data/c550_verify_p0/diag/`）
+
+| 模型配置 | 指标 | `master` | `cand` | 变化 |
+| :--- | :--- | :---: | :---: | :---: |
+| `GPT2 BF16 BS=64` | 总 GPU kernel | `4,740` | **`3,912`** | **`-17.5%`** |
+| `GPT2 BF16 BS=64` | 搬运类 kernel | `618` | **`294`** | **`-52.4%`**（耗时 **`-24.6%`**） |
+| `GPT2 BF16 BS=64` | `SliceForward<bf16>` / `SliceBackward<float>` | `108 / 108` | **`0 / 0`** | **`-100%`** |
+| `GPT2 BF16 BS=64` | `TransposeForward<bf16>` | `180` | **`36`** | **`-80.0%`** |
+| `GPT2 BF16 BS=64` | `mcMemcpyAsync` API 调用 | `1,799` | **`647`** | **`-64.0%`** |
+| `LLAMA3 BF16 BS=80` | 总 GPU kernel | `9,719` | **`8,516`** | **`-12.4%`** |
+| `LLAMA3 BF16 BS=80` | 搬运类 kernel 耗时占比 | `19.57%` | **`18.63%`** | 总耗时 **`-12.8%`** |
+| `LLAMA3 BF16 BS=80` | `SliceBackward<float>` / `StackBackward<float>` | `336 / 96` | **`0 / 0`** | **`-100%`** |
+| `LLAMA3 BF16 BS=80` | `SliceForward<bf16>` | `336` | **`240`** | **`-28.6%`** |
+
+### 4.4 `cu-bridge` 最终对比与同二进制消融（`/data/c550_verify_p0/cubridge_final/`）
+
+- **`gpt2 FP32 BS=16`**：`compare_loss.py` **10/10 PASS**，吞吐 `13,388.78 → 27,988.00 tok/s`（**`+109.0%`**）。
+- **`gpt2 BF16 BS=64`**：`compare_loss.py` **10/10 PASS**，吞吐 `21,685.89 → 137,409.44 tok/s`（**`+533.6%`**）。
+- **`llama3 FP32 BS=16`**：彻底消除 `1.30e-2` 跳变，恢复至 **6/10 匹配（Steps 1–5 & 9 一致，最大差 `1.34e-4 / 0.0011%`）**，吞吐 `2,605.22 → 3,918.56 tok/s`（**`+50.4%`**）。
+- **同二进制消融（`Llama-3.2-1B BF16 BS=80, Seq=64`，同一可执行文件零重编）**：
+  - `INFINITRAIN_PURE_VIEW_ONLY=1`：**`273.0–274.0 ms` / `18,683–18,757 tok/s`**（`33,113 MB` used，`fallback_copies=0`）
+  - Default Full：**`224.0–224.8 ms` / `22,779–22,854 tok/s`**（`30,377 MB` used，`fallback_copies=0`）
+
+### 4.5 新增单测与门禁
+- **`PrivateUse1StridedTest`**（`tests/backend/test_privateuse1_strided.cc`）：**5/5 PASS**（校验 `AffineLayoutLowerer`、`GenericStridedGemm`、`Slice`/`Split` 反向及 `PureViewOnly` 开关零回主机契约）。
+- **原生 MACA 回归**：`ctest -L maca` 默认与 `INFINITRAIN_STRIDE_FEEDBACK=1` 双模式均 **9/9 PASS**。
+- **`cu-bridge` 回归**：`PrivateUse1StridedTest|Strided|View|Tensor` **88/88 PASS**，`PrivateUse1StridedTest|CrossEntropy|Strided` **33/33 PASS**。
+- **代码门禁**：`clang-format-16` 0 报错、`clang-tidy-18`（含 `InfiniTrainTidy.so`）17 个 P0 TU 0 代码 diagnostic、`iwyu_tool` 核心文件 0 报错。

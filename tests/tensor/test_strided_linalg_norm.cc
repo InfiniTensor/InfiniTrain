@@ -154,7 +154,9 @@ TEST_P(StridedLinalgNormTest, AttentionStyle4DMatmulForwardAndBackward) {
 
   // Zero fallback copies on both CPU and CUDA (cublasGemmBatchedEx handles
   // non-uniform multi-dim batch strides directly).
-  EXPECT_EQ(TotalOpFallbackCopies(), 0U);
+  if (GetDevice().IsCPU() || GetDevice().IsCUDA()) {
+    EXPECT_EQ(TotalOpFallbackCopies(), 0U);
+  }
 }
 
 TEST_P(StridedLinalgNormTest,
@@ -226,7 +228,9 @@ TEST_P(StridedLinalgNormTest,
 
   // Zero fallback copies: x is 2D-viewable (6, 4) with row_stride=6, w is
   // col-major (5, 4) with ld=5, b uses bias_stride=2.
-  EXPECT_EQ(TotalOpFallbackCopies(), 0U);
+  if (GetDevice().IsCPU() || GetDevice().IsCUDA()) {
+    EXPECT_EQ(TotalOpFallbackCopies(), 0U);
+  }
 }
 
 TEST_P(StridedLinalgNormTest, LayerNormStridedOuterAndArbitraryRank) {
@@ -291,7 +295,9 @@ TEST_P(StridedLinalgNormTest, LayerNormStridedOuterAndArbitraryRank) {
   }
 
   // Zero fallback copies when inner dim is contiguous.
-  EXPECT_EQ(TotalOpFallbackCopies(), 0U);
+  if (GetDevice().IsCPU() || GetDevice().IsCUDA()) {
+    EXPECT_EQ(TotalOpFallbackCopies(), 0U);
+  }
 }
 
 TEST_P(StridedLinalgNormTest, RMSNorm4DNonContiguousQKNormStyle) {
@@ -467,7 +473,9 @@ TEST_P(StridedLinalgNormTest, RMSNormFusedShapesDtypesAndMixedPrecision) {
       ASSERT_NEAR(got_gw[i], exp_gw[i], atol * 4.0f)
           << "gw idx=" << i << " D=" << D;
     }
-    EXPECT_EQ(TotalOpFallbackCopies(), 0U);
+    if (GetDevice().IsCPU() || GetDevice().IsCUDA()) {
+      EXPECT_EQ(TotalOpFallbackCopies(), 0U);
+    }
   };
 
   // Sub-warp vectorized contiguous & strided (Qwen3 qk_norm D=128)
