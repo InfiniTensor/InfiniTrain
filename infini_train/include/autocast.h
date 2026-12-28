@@ -21,6 +21,14 @@
 namespace infini_train {
 class Tensor;
 
+// Casts a floating-point tensor for Matmul autocast, preserving a dense
+// BLAS-compatible layout (e.g., broadcast KV or transposed K^T) by casting its
+// contiguous underlying storage once instead of expanding or transposing.
+Tensor CastTensorForMatmulAutocast(Tensor &tensor, DataType target_dtype);
+Tensor CastTensorForLowerPrecisionAutocast(Tensor &tensor,
+                                           DataType target_dtype,
+                                           bool preserve_matmul_layout);
+
 namespace {
 inline std::string_view GetBaseOpName(std::string_view op) {
   constexpr std::string_view function_suffix = "Function";
@@ -91,7 +99,9 @@ inline const std::unordered_map<std::string_view, CastPolicy> kOpCastPolicyMap =
         {"Rsqrt", CastPolicy::kFP32},
         {"Prod", CastPolicy::kFP32},
         {"Pow", CastPolicy::kFP32},
-        {"CrossEntropy", CastPolicy::kFP32},
+        // CrossEntropy applies its FP32 autocast policy in autograd/loss.cc so
+        // backends providing CrossEntropyForwardFP32Out can accumulate in FP32
+        // without materializing a full FP32 copy of logits.
         {"VocabParallelCrossEntropy", CastPolicy::kFP32},
         {"LayerNorm", CastPolicy::kFP32},
 };
@@ -128,12 +138,14 @@ struct AutocastContext {
       return;
     }
 
-    auto map_it = kOpCastPolicyMap.find(GetBaseOpName(op_name));
+    const std::string_view base_op = GetBaseOpName(op_name);
+    auto map_it = kOpCastPolicyMap.find(base_op);
     if (map_it == kOpCastPolicyMap.end()) {
       return;
     }
 
     CastPolicy policy = map_it->second;
+    const bool preserve_matmul_layout = (base_op == "Matmul");
 
     auto is_floating_point = [](DataType dtype) -> bool {
       return dtype == DataType::kFLOAT32 || dtype == DataType::kFLOAT16 ||
@@ -153,6 +165,7 @@ struct AutocastContext {
       }
     };
 
+    const bool is_lower_precision = (policy == CastPolicy::kLowerPrecision);
     auto cast_arg = [&](auto &arg) {
       using T = std::decay_t<decltype(arg)>;
       if constexpr (std::is_same_v<T, std::shared_ptr<Tensor>>) {
@@ -161,7 +174,11 @@ struct AutocastContext {
           if (is_floating_point(current_dtype)) {
             DataType target_dtype = get_target_dtype();
             if (current_dtype != target_dtype) {
-              arg = std::make_shared<Tensor>(arg->To(target_dtype));
+              arg = std::make_shared<Tensor>(
+                  is_lower_precision
+                      ? CastTensorForLowerPrecisionAutocast(
+                            *arg, target_dtype, preserve_matmul_layout)
+                      : arg->To(target_dtype));
             }
           }
         }
@@ -170,7 +187,10 @@ struct AutocastContext {
         if (is_floating_point(current_dtype)) {
           DataType target_dtype = get_target_dtype();
           if (current_dtype != target_dtype) {
-            arg = arg.To(target_dtype);
+            arg = is_lower_precision
+                      ? CastTensorForLowerPrecisionAutocast(
+                            arg, target_dtype, preserve_matmul_layout)
+                      : arg.To(target_dtype);
           }
         }
       }

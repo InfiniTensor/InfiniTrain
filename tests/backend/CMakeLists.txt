@@ -8,6 +8,11 @@ infini_train_add_test(test_privateuse1_backend_validation
   LABELS cpu
 )
 
+infini_train_add_test(test_privateuse1_strided
+  SOURCES test_privateuse1_strided.cc
+  LABELS cpu
+)
+
 if(USE_CUDA)
   infini_train_add_test(test_stream_guard_cuda
     SOURCES test_stream_guard.cc

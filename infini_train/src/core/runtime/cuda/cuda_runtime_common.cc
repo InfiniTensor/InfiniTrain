@@ -35,9 +35,13 @@ CudaEvent::~CudaEvent() {
 
 cudaEvent_t CudaEvent::cuda_event() const { return event_; }
 
-CudaStream::CudaStream() { CUDA_CHECK(cudaStreamCreate(&stream_)); }
+CudaStream::CudaStream() {
+  CUDA_CHECK(cudaGetDevice(&device_index_));
+  CUDA_CHECK(cudaStreamCreate(&stream_));
+}
 
 CudaStream::CudaStream(int priority) {
+  CUDA_CHECK(cudaGetDevice(&device_index_));
   CUDA_CHECK(
       cudaStreamCreateWithPriority(&stream_, cudaStreamNonBlocking, priority));
 }
@@ -47,6 +51,8 @@ CudaStream::~CudaStream() {
 }
 
 cudaStream_t CudaStream::cuda_stream() const { return stream_; }
+
+int CudaStream::device_index() const { return device_index_; }
 
 CudaBlasHandle::CudaBlasHandle(Stream *stream) {
   CUBLAS_CHECK(cublasCreate(&cublas_handle_));

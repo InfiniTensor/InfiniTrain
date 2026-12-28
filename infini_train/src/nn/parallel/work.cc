@@ -1,5 +1,6 @@
 #include "infini_train/include/nn/parallel/work.h"
 
+#include <algorithm>
 #include <compare>
 #include <ostream>
 #include <ratio>
@@ -15,6 +16,7 @@
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/core/runtime/runtime_common.h"
 #include "infini_train/include/device.h"
+#include "infini_train/include/tensor.h"
 
 namespace infini_train::nn::parallel {
 namespace {
@@ -34,6 +36,15 @@ Work::Work(Device device, core::CclComm *comm) : device_(device), comm_(comm) {
 
 Work::~Work() {
   auto *impl = core::GetDeviceGuardImpl(device_.type());
+  if (done_event_ && !completed_.load(std::memory_order_acquire)) {
+    std::lock_guard<std::mutex> g(mutex_);
+    if (!keep_alive_buffers_.empty()) {
+      core::DeviceGuard guard(device_);
+      auto *stream = impl->GetStream(device_);
+      impl->StreamWaitEvent(stream, done_event_, 0);
+    }
+  }
+  ReleaseKeepAlive();
   if (ready_event_) {
     impl->EventDestroy(ready_event_);
   }
@@ -99,6 +110,26 @@ void Work::Synchronize() const {
       << core::RuntimeStatusToString(status);
 }
 
+void Work::KeepAlive(std::shared_ptr<TensorBuffer> buffer) {
+  if (!buffer) {
+    return;
+  }
+  std::lock_guard<std::mutex> g(mutex_);
+  keep_alive_buffers_.push_back(std::move(buffer));
+}
+
+void Work::KeepAlive(const std::shared_ptr<Tensor> &tensor) {
+  if (!tensor) {
+    return;
+  }
+  KeepAlive(tensor->GetStorage());
+}
+
+void Work::ReleaseKeepAlive() {
+  std::lock_guard<std::mutex> g(mutex_);
+  keep_alive_buffers_.clear();
+}
+
 bool Work::IsCompleted() const {
   if (completed_.load(std::memory_order_acquire)) {
     return true;
@@ -146,6 +177,7 @@ bool Work::CheckCclStatus() {
   }
   success_.store(true, std::memory_order_release);
   completed_.store(true, std::memory_order_release);
+  ReleaseKeepAlive();
   return true;
 }
 

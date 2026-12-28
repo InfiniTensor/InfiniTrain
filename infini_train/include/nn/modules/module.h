@@ -144,6 +144,7 @@ class Module : public std::enable_shared_from_this<Module> {
       ModulePreHook hook);
   std::shared_ptr<infini_train::HookHandle> RegisterBackwardPostHook(
       ModulePostHook hook);
+  bool HasHooks() const;
 
  protected:
   Device device_;
