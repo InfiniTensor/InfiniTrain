@@ -142,11 +142,22 @@ __device__ __forceinline__ void AdamUpdateFloat(
       p, learning_rate * m_hat * __frcp_rn(__fsqrt_rn(v_hat) + eps));
 }
 
+__device__ __forceinline__ bool AdamAllPositiveZero(float4 a) {
+  return (__float_as_uint(a.x) | __float_as_uint(a.y) | __float_as_uint(a.z) |
+          __float_as_uint(a.w)) == 0u;
+}
+
+__device__ __forceinline__ bool AdamNormal(float x) {
+  // An arithmetic comparison may itself flush subnormals to zero.
+  const unsigned exponent = (__float_as_uint(x) >> 23) & 0xffu;
+  return exponent != 0 && exponent != 0xffu;
+}
+
 __global__ void AdamAccumulateGradFloat4Kernel(
     const float *__restrict__ grad_data, float *__restrict__ param_data,
     size_t num_elements, float *__restrict__ m_data, float *__restrict__ v_data,
     float learning_rate, float beta1, float beta2, float eps,
-    float bias_correction_m, float bias_correction_v) {
+    float bias_correction_m, float bias_correction_v, bool can_skip_idle) {
   const float one_minus_beta1 = 1.0f - beta1;
   const float one_minus_beta2 = 1.0f - beta2;
   const size_t num_vecs = num_elements / 4;
@@ -161,6 +172,14 @@ __global__ void AdamAccumulateGradFloat4Kernel(
     float4 p = p4[i];
     float4 m = m4[i];
     float4 v = v4[i];
+    // For positive normal factors, all-+0 gradients and moments give
+    // m'=v'=+0 and p'=p-0. Keep the regular update for zero, subnormal
+    // and exceptional parameters so signed zeros and FTZ remain exact.
+    if (can_skip_idle && AdamAllPositiveZero(g) && AdamAllPositiveZero(m) &&
+        AdamAllPositiveZero(v) && AdamNormal(p.x) && AdamNormal(p.y) &&
+        AdamNormal(p.z) && AdamNormal(p.w)) {
+      continue;
+    }
     AdamUpdateFloat(g.x, p.x, m.x, v.x, learning_rate, beta1, beta2,
                     one_minus_beta1, one_minus_beta2, eps, bias_correction_m,
                     bias_correction_v);
@@ -251,11 +270,20 @@ void AdamAccumulateGrad(const std::shared_ptr<Tensor> &grad,
     const size_t num_vecs = num_elements / 4;
     const int num_blocks = static_cast<int>(
         std::min<size_t>((num_vecs + kThreads - 1) / kThreads, 65535));
+    const auto positive_normal = [](float x) {
+      return x > 0.f && std::isnormal(x);
+    };
+    const bool can_skip_idle =
+        positive_normal(learning_rate) && positive_normal(beta1) &&
+        beta1 < 1.f && positive_normal(beta2) && beta2 < 1.f &&
+        positive_normal(eps) && positive_normal(bias_correction_m) &&
+        positive_normal(bias_correction_v);
     AdamAccumulateGradFloat4Kernel<<<num_blocks, kThreads, 0, cuda_stream>>>(
         static_cast<const float *>(grad->DataPtr()),
         static_cast<float *>(param->DataPtr()), num_elements,
         static_cast<float *>(m->DataPtr()), static_cast<float *>(v->DataPtr()),
-        learning_rate, beta1, beta2, eps, bias_correction_m, bias_correction_v);
+        learning_rate, beta1, beta2, eps, bias_correction_m, bias_correction_v,
+        can_skip_idle);
     return;
   }
 

@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstddef>
 #include <memory>
+#include <ostream>
 
 #include "glog/logging.h"
 

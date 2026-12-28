@@ -32,8 +32,10 @@ __device__ __forceinline__ float WarpReduceMax(float val) {
 }
 
 __device__ __forceinline__ float WarpReduceSum(float val) {
+  // Match the 256-thread block kernel: add adjacent lanes first, then
+  // combine consecutive 32-column groups in increasing column order.
 #pragma unroll
-  for (int offset = kSoftmaxWarpSize / 2; offset > 0; offset >>= 1) {
+  for (int offset = 1; offset < kSoftmaxWarpSize; offset <<= 1) {
     val += __shfl_xor_sync(0xffffffff, val, offset);
   }
   return val;
@@ -61,27 +63,34 @@ __global__ void SoftmaxForwardWarpKernel(T *__restrict__ output,
     const int64_t base = row * axis_size;
     float vals[kMaxElemsPerLane];
     float thread_max = -INFINITY;
-    int count = 0;
-    for (int64_t col = lane; col < axis_size; col += kSoftmaxWarpSize) {
-      const float v = common::cuda::Cast<float>(input[base + col]);
-      vals[count++] = v;
-      thread_max = fmaxf(thread_max, v);
+#pragma unroll
+    for (int k = 0; k < kMaxElemsPerLane; ++k) {
+      const int col = lane + k * kSoftmaxWarpSize;
+      vals[k] = col < axis_size ? common::cuda::Cast<float>(input[base + col])
+                                : -INFINITY;
+      thread_max = fmaxf(thread_max, vals[k]);
     }
     const float row_max = WarpReduceMax(thread_max);
 
     T exp_rounded[kMaxElemsPerLane];
-    float thread_sum = 0.0f;
-    for (int k = 0; k < count; ++k) {
-      const float e = expf(vals[k] - row_max);
-      exp_rounded[k] = common::cuda::Cast<T>(e);
-      thread_sum += e;
+    float row_sum = 0.0f;
+#pragma unroll
+    for (int k = 0; k < kMaxElemsPerLane; ++k) {
+      // All 32 lanes participate in the reduction, including a partial tail.
+      if (k * kSoftmaxWarpSize < axis_size) {
+        const float e = expf(vals[k] - row_max);
+        exp_rounded[k] = common::cuda::Cast<T>(e);
+        row_sum += WarpReduceSum(e);
+      }
     }
-    const float row_sum = WarpReduceSum(thread_sum);
 
-    int k = 0;
-    for (int64_t col = lane; col < axis_size; col += kSoftmaxWarpSize) {
-      output[base + col] = common::cuda::Cast<T>(
-          common::cuda::Cast<float>(exp_rounded[k++]) / row_sum);
+#pragma unroll
+    for (int k = 0; k < kMaxElemsPerLane; ++k) {
+      const int col = lane + k * kSoftmaxWarpSize;
+      if (col < axis_size) {
+        output[base + col] = common::cuda::Cast<T>(
+            common::cuda::Cast<float>(exp_rounded[k]) / row_sum);
+      }
     }
   }
 }
@@ -230,23 +239,28 @@ __global__ void SoftmaxBackwardWarpKernel(T *__restrict__ grad_input,
     const int64_t base = row * axis_size;
     T out_vals[kMaxElemsPerLane];
     T go_vals[kMaxElemsPerLane];
-    float thread_sum = 0.0f;
-    int count = 0;
-    for (int64_t col = lane; col < axis_size; col += kSoftmaxWarpSize) {
-      const T o = output[base + col];
-      const T g = grad_output[base + col];
-      out_vals[count] = o;
-      go_vals[count] = g;
-      ++count;
-      thread_sum += common::cuda::Cast<float>(g * o);
+    float row_sum = 0.0f;
+#pragma unroll
+    for (int k = 0; k < kMaxElemsPerLane; ++k) {
+      if (k * kSoftmaxWarpSize < axis_size) {
+        const int col = lane + k * kSoftmaxWarpSize;
+        float product = 0.0f;
+        if (col < axis_size) {
+          out_vals[k] = output[base + col];
+          go_vals[k] = grad_output[base + col];
+          product = common::cuda::Cast<float>(go_vals[k] * out_vals[k]);
+        }
+        row_sum += WarpReduceSum(product);
+      }
     }
-    const float row_sum = WarpReduceSum(thread_sum);
     const T row_sum_t = common::cuda::Cast<T>(row_sum);
 
-    int k = 0;
-    for (int64_t col = lane; col < axis_size; col += kSoftmaxWarpSize) {
-      grad_input[base + col] = out_vals[k] * (go_vals[k] - row_sum_t);
-      ++k;
+#pragma unroll
+    for (int k = 0; k < kMaxElemsPerLane; ++k) {
+      const int col = lane + k * kSoftmaxWarpSize;
+      if (col < axis_size) {
+        grad_input[base + col] = out_vals[k] * (go_vals[k] - row_sum_t);
+      }
     }
   }
 }

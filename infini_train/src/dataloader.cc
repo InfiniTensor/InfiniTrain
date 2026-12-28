@@ -14,6 +14,7 @@
 #include "glog/logging.h"
 
 #include "infini_train/include/dataset.h"
+#include "infini_train/include/device.h"
 #include "infini_train/include/strided_copy.h"
 #include "infini_train/include/tensor.h"
 

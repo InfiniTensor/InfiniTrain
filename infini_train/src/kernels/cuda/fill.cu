@@ -13,6 +13,7 @@
 
 #include "infini_train/src/core/runtime/cuda/cuda_dispatch.h"
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
+#include "infini_train/src/kernels/cuda/strided_layout.cuh"
 
 namespace infini_train::kernels::cuda {
 
@@ -36,11 +37,12 @@ __global__ void FillVec16Kernel(T *__restrict__ data, uint4 packed, T value,
 }
 
 template <typename T>
-__global__ void FillKernel(T *__restrict__ data, T value, size_t size) {
+__global__ void FillKernel(T *__restrict__ data, T value, size_t size,
+                           StridedLayout view) {
   const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
   for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
        idx < size; idx += stride) {
-    data[idx] = value;
+    data[view.Offset(idx)] = value;
   }
 }
 
@@ -68,7 +70,8 @@ void Fill(std::shared_ptr<Tensor> tensor, Scalar scalar) {
         const bool all_zero_bits =
             std::all_of(value_bytes.begin(), value_bytes.end(),
                         [](unsigned char b) { return b == 0; });
-        if (all_zero_bits) {
+        const bool dense = tensor->IsContiguous();
+        if (dense && all_zero_bits) {
           CUDA_CHECK(cudaMemsetAsync(tensor->DataPtr(), 0,
                                      num_elements * sizeof(T), cuda_stream));
           return;
@@ -77,7 +80,7 @@ void Fill(std::shared_ptr<Tensor> tensor, Scalar scalar) {
         auto *ptr = static_cast<T *>(tensor->DataPtr());
         if constexpr (sizeof(uint4) % sizeof(T) == 0) {
           constexpr size_t kElemsPerVec = sizeof(uint4) / sizeof(T);
-          if (num_elements >= kElemsPerVec &&
+          if (dense && num_elements >= kElemsPerVec &&
               ((reinterpret_cast<uintptr_t>(ptr) & 15) == 0)) {
             std::array<unsigned char, sizeof(uint4)> packed_bytes{};
             for (size_t k = 0; k < kElemsPerVec; ++k) {
@@ -98,7 +101,7 @@ void Fill(std::shared_ptr<Tensor> tensor, Scalar scalar) {
         const int num_blocks = static_cast<int>(
             std::min<size_t>((num_elements + kThreads - 1) / kThreads, 65535));
         FillKernel<T><<<num_blocks, kThreads, 0, cuda_stream>>>(
-            ptr, casted_value, num_elements);
+            ptr, casted_value, num_elements, DescribeLayout(tensor));
       },
       "CUDA Fill");
 }

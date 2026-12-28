@@ -59,10 +59,16 @@ RMSNorm::RMSNorm(int64_t dim, float eps, Device device)
 
 std::vector<std::shared_ptr<Tensor>> RMSNorm::Forward(
     const std::vector<std::shared_ptr<Tensor>> &x) {
+  const auto &weight = parameters_.at(kParamWeightName);
+  if (autograd::StridedRMSNorm::Supports(*x[0], *weight)) {
+    auto outputs =
+        std::make_shared<autograd::StridedRMSNorm>(eps_)->Apply({x[0], weight});
+    return {outputs[0]};
+  }
   // broadcasted Mul([4, 64, 2048] * [4, 64, 1])
   auto norm =
       x[0] *
       function::Rsqrt(function::Mean(function::Pow(x[0], 2), -1, true) + eps_);
-  return {norm * parameters_[kParamWeightName]};
+  return {norm * weight};
 }
 }  // namespace infini_train::nn

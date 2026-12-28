@@ -11,6 +11,7 @@
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/layout_feedback.h"
+#include "infini_train/include/strided_copy.h"
 #include "infini_train/include/tensor.h"
 #include "infini_train/include/view_mode.h"
 
@@ -145,6 +146,44 @@ TEST_P(TensorViewsTest, SqueezeAndUnsqueezeAreViews) {
   EXPECT_EQ(u->Dims(), (Shape{3, 1, 2}));
   EXPECT_TRUE(u->SharesStorage(*x));
   ExpectValues(u, {0, 3, 1, 4, 2, 5});
+}
+
+TEST_P(TensorViewsTest, BroadcastRunsUseOneDispatchForADenseBase) {
+  const auto data = Iota(12);
+  auto x = MakeTensor(data, {4, 3}, GetDevice());
+  auto rows = x->Narrow(0, 1, 2);
+  const bool previous = layout::ForceKernelDecomposition();
+  if (GetDevice().IsCPU()) layout::SetForceKernelDecomposition(true);
+  for (const auto &view :
+       {rows->Expand({8, 2, 3}), rows->View({2, 1, 1, 3})->Expand({2, 4, 5, 3}),
+        rows->Unsqueeze(2)->Expand({2, 3, 7}),
+        rows->Narrow(0, 0, 1)->Narrow(1, 1, 1)->Expand({4, 7})}) {
+    LayoutFeedback::Instance().Reset();
+    auto copy = layout::CloneContiguous(view);
+    EXPECT_TRUE(copy->IsContiguous());
+    EXPECT_FALSE(copy->SharesStorage(*x));
+    EXPECT_EQ(copy->Dims(), view->Dims());
+    EXPECT_EQ(
+        LayoutFeedback::Instance().Dispatches(LayoutEvent::kContiguousCopy), 1);
+    EXPECT_EQ(LayoutFeedback::Instance().Count(LayoutEvent::kSpanCopyFallback),
+              0);
+    ExpectValues(copy, ReferenceGather(data, view->Dims(), view->Strides(),
+                                       view->StorageOffset()));
+  }
+  for (const auto &view : {rows->Unsqueeze(2)->Expand({3, 2, 3, 2}),
+                           rows->Narrow(1, 1, 2)->Expand({6, 2, 2}),
+                           rows->Transpose(0, 1)->Expand({7, 3, 2})}) {
+    LayoutFeedback::Instance().Reset();
+    auto copy = layout::CloneContiguous(view);
+    if (GetDevice().IsCPU()) {
+      EXPECT_EQ(
+          LayoutFeedback::Instance().Dispatches(LayoutEvent::kContiguousCopy),
+          0);
+    }
+    ExpectValues(copy, ReferenceGather(data, view->Dims(), view->Strides(),
+                                       view->StorageOffset()));
+  }
+  layout::SetForceKernelDecomposition(previous);
 }
 
 TEST_P(TensorViewsTest, ExpandUsesZeroStrides) {

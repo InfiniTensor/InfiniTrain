@@ -5,6 +5,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -15,11 +16,14 @@
 #include "infini_train/include/autograd/function.h"
 #include "infini_train/include/autograd/grad_mode.h"
 #include "infini_train/include/autograd/linear.h"
+#include "infini_train/include/common/hook.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/layout_feedback.h"
 #include "infini_train/include/nn/functional.h"
+#include "infini_train/include/nn/lora/lora_config.h"
+#include "infini_train/include/nn/lora/lora_utils.h"
 #include "infini_train/include/nn/modules/module.h"
 #include "infini_train/include/nn/modules/transformer/causal_self_attention.h"
 #include "infini_train/include/nn/modules/transformer/transformer.h"
@@ -283,6 +287,52 @@ TEST_P(AttentionLayoutTest, SplitQKVLinearReducesBiasBeforeBf16Rounding) {
   test::ExpectValues(grads[2], {1, 1, 0, 0, 1, 1});
 }
 
+TEST_P(AttentionLayoutTest, BiasReductionWritesOnlyItsDestinationView) {
+  const auto device = GetDevice();
+  if (device.type() != Device::DeviceType::kCUDA) {
+    GTEST_SKIP() << "Direct bias reduction requires CUDA";
+  }
+  auto &dispatcher = Dispatcher::Instance();
+  ASSERT_TRUE(dispatcher.HasKernel({device.type(), "LinearBackwardBiasOut"}));
+  constexpr int64_t c = 37;
+  for (int64_t rows : {0, 3, 1025}) {
+    SCOPED_TRACE(rows);
+    auto data = test::Iota(rows * c);
+    for (auto &v : data) {
+      v = std::sin(.037f * v);
+    }
+    auto dy = test::MakeTensor(data, {rows, c}, device);
+    for (auto dtype : {DataType::kFLOAT32, DataType::kBFLOAT16}) {
+      auto input = Convert(dy, dtype);
+      auto expected =
+          test::HostValues(autograd::linear::BackwardBias(input, c));
+      const auto input_version = input->Version();
+      for (int64_t stride : {1, 2}) {
+        auto values = std::vector<float>(stride * c + 2, -7.f);
+        auto base = test::MakeTensor(values, {stride * c + 2}, device);
+        auto dst = base->Slice(0, 1, 1 + stride * c, stride);
+        const auto version = base->Version();
+        dispatcher.Call<void>({device.type(), "LinearBackwardBiasOut"}, input,
+                              dst);
+        EXPECT_EQ(input->Version(), input_version);
+        EXPECT_EQ(base->Version(), version + 1);
+        for (int64_t j = 0; j < c; ++j) {
+          values[1 + j * stride] = expected[j];
+        }
+        EXPECT_EQ(test::HostValues(base), values);
+      }
+    }
+  }
+
+  // A direct caller can provide overlapping read and write views. The
+  // writable contract must stage the original gradient before reduction.
+  auto base = test::MakeTensor(test::Iota(9), {9}, device);
+  auto src = base->View({3, 3});
+  auto dst = base->Narrow(0, 2, 3);
+  dispatcher.Call<void>({device.type(), "LinearBackwardBiasOut"}, src, dst);
+  test::ExpectValues(base, {0, 1, 9, 12, 15, 5, 6, 7, 8});
+}
+
 TEST_P(AttentionLayoutTest, FastRoPEUsesAdjointOfRoundedCoefficients) {
   const auto device = GetDevice();
   auto freqs = test::MakeTensor({0.6f, 0.8f}, {1, 1, 2}, device);
@@ -385,6 +435,73 @@ TEST_P(AttentionLayoutTest, StridedMatmulZeroCopyViaGemm) {
 INFINI_TRAIN_REGISTER_TEST(AttentionLayoutTest);
 
 class ChunkLayoutTest : public test::InfiniTrainTest {};
+
+TEST_P(ChunkLayoutTest, PackedLoRAKeepsBothGradientsAndProjectionHooks) {
+  ScopedEnv enabled("INFINITRAIN_PATH_A_ULTRA", "1");
+  ViewModeGuard strided(ViewMode::kStrided);
+  const auto device = GetDevice();
+  auto config = Llama();
+  config.n_layer = 1;
+  auto chunk = std::make_shared<nn::TransformerChunk>(config, 0, 1);
+  chunk->To(device);
+  int seed = 0;
+  for (const auto &[name, p] : chunk->NamedParameters()) {
+    const bool norm = p->Dims().size() == 1 && name.ends_with("weight");
+    p->CopyFrom(Sample(p->Dims(), device, ++seed, 0.08f, norm ? 1.f : 0.f));
+  }
+  const nn::lora::LoRAConfig adapter{4, 6.f, 0.f, {"c_attn"}};
+  auto model = nn::lora::GetLoRAModel(chunk, adapter);
+  auto params = nn::lora::GetLoRAParameters(model);
+  ASSERT_EQ(params.size(), 2U);
+  for (auto &p : params) {
+    p->CopyFrom(Sample(p->Dims(), device, ++seed, 0.16f));
+  }
+  auto x = Sample({2, 5, config.n_embd}, device, 11)->RequiresGrad();
+  auto gradient = Sample(x->Dims(), device, 12, 0.1f);
+  auto run = [&](const char *option, bool packed) {
+    ScopedEnv setting("INFINITRAIN_PACKED_LORA", option);
+    auto result = (*model)({x})[0];
+    EXPECT_EQ(
+        result->grad_fn()->type() == autograd::ChunkLayoutTranspose::kType,
+        packed);
+    result->Backward(gradient);
+    return result;
+  };
+  const auto baseline = run("0", false);
+  params.push_back(x);
+  Tensors gradients;
+  for (auto &p : params) {
+    ASSERT_TRUE(p->grad());
+    gradients.push_back(p->grad());
+    float magnitude = 0;
+    for (float value : test::HostValues(p->grad())) {
+      magnitude += std::abs(value);
+    }
+    EXPECT_GT(magnitude, 0.f);
+    p->ZeroGrad();
+  }
+  const bool gemm = Dispatcher::Instance().HasKernel({device.type(), "Gemm"});
+  const auto output = run("1", gemm);
+  ExpectClose(output, baseline, 1e-4f);
+  for (size_t i = 0; i < params.size(); ++i) {
+    ExpectClose(params[i]->grad(), gradients[i], 1e-4f);
+    params[i]->ZeroGrad();
+  }
+  auto projection =
+      chunk->mutable_module(nn::TransformerChunk::kHLayerName)
+          ->mutable_module("0")
+          ->mutable_module(nn::TransformerLayer::kAttnLayerName)
+          ->mutable_module(nn::CausalSelfAttention::kCAttnLayerName);
+  int calls = 0;
+  auto hook = projection->RegisterForwardPreHook(
+      [&](nn::Module *, const Tensors &inputs) {
+        ++calls;
+        EXPECT_FALSE(autograd::GetChunkUltraContext().active);
+        EXPECT_EQ(inputs[0]->Dims(), x->Dims());
+      });
+  ExpectClose(run("1", false), baseline, 1e-4f);
+  EXPECT_EQ(calls, 1);
+}
 
 TEST_P(ChunkLayoutTest, RestoresContextAndMaterializesTranspose) {
   ViewModeGuard strided(ViewMode::kStrided);
@@ -738,6 +855,13 @@ TEST_P(ChunkLayoutTest, CachedPositionIdsAndGqaBf16PrecisionParity) {
 
     auto wte = stage->mutable_module(nn::TransformerFirstStage::kWTELayerName);
     auto wpe = stage->mutable_module(nn::TransformerFirstStage::kWPELayerName);
+    // VocabParallelEmbedding allocates its table without loading weights.
+    // Different finite patterns keep token and position errors observable.
+    for (const auto &table : {wte, wpe}) {
+      auto weight = table->parameter("weight");
+      ASSERT_TRUE(weight);
+      weight->CopyFrom(Sample(weight->Dims(), device, table == wte ? 43 : 47));
+    }
     for (int64_t seq_len : {int64_t{4}, int64_t{11}, int64_t{6}, int64_t{11}}) {
       auto x_cpu = std::make_shared<Tensor>(Shape{2, seq_len}, DataType::kINT64,
                                             Device());

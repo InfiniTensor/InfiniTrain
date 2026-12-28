@@ -1,11 +1,14 @@
 #include "infini_train/include/autograd/matmul.h"
 
 #include <algorithm>
+#include <optional>
 #include <ostream>
+#include <utility>
 
 #include "glog/logging.h"
 
 #include "infini_train/include/autograd/grad_mode.h"
+#include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
@@ -13,7 +16,10 @@
 #include "infini_train/include/layout_feedback.h"
 #include "infini_train/include/strided_copy.h"
 #include "infini_train/include/tensor.h"
+#include "infini_train/include/tensor_layout.h"
 #include "infini_train/include/view_mode.h"
+
+#include "infini_train/src/kernels/common/gemm.h"
 
 namespace infini_train::autograd {
 namespace {
@@ -40,15 +46,91 @@ std::shared_ptr<Tensor> Zeros(const std::vector<int64_t> &shape, DataType dtype,
   return result;
 }
 
+// [batch, heads, rows, cols] may have a constant stride within one
+// batch but a different distance between batches. This occurs when heads
+// are interleaved with tokens. Reuse the regular planner for the first
+// batch and let CUDA enumerate the outer offsets on the device.
+bool TryNestedBatch(const Tensor &a, const Tensor &b, Tensor &c) {
+  const auto &x = a.Dims();
+  const auto &y = b.Dims();
+  const auto &z = c.Dims();
+  const auto device = c.GetDevice();
+  if (!device.IsCUDA() || x.size() != 4 || y.size() != 4 || z.size() != 4 ||
+      x[0] < 2 || x[1] < 2 || x[0] != y[0] || x[0] != z[0] || x[1] != y[1] ||
+      x[1] != z[1] || !layout::IsNonOverlappingAndDense(z, c.Strides())) {
+    return false;
+  }
+  // Keep the dense-cache fallback for small jobs, broadcast reads and
+  // unaligned matrices. Each pointer list is bounded to 65535 entries.
+  const auto count = layout::CheckedMul(x[0], x[1]);
+  if (!count || *count < 32 || *count > 65535 ||
+      std::min({x[2], x[3], y[3]}) < 64 || ((x[2] | x[3] | y[3]) & 7) != 0) {
+    return false;
+  }
+  const auto &dispatch = Dispatcher::Instance();
+  const Dispatcher::KeyView key{device.type(), "NestedBatchGemm"};
+  if (!dispatch.HasKernel(key)) {
+    return false;
+  }
+  auto aligned = [](const Tensor &t) {
+    const auto &s = t.Strides();
+    return s[0] > 0 && s[1] > 0 && ((s[0] | s[1]) & 7) == 0 &&
+           (reinterpret_cast<uintptr_t>(t.DataPtr()) & 15) == 0;
+  };
+  if (!aligned(a) || !aligned(b) || !aligned(c)) {
+    return false;
+  }
+  auto first = [](const Tensor &t) {
+    auto dims = t.Dims();
+    dims[0] = 1;
+    return t.AsStridedInternal(dims, t.Strides(), t.StorageOffset());
+  };
+  // The complete output is non-overlapping and freshly allocated even
+  // for interleaved heads. Check all three outer strides independently.
+  const auto plan = layout::PlanGemm(*first(a), *first(b), *first(c), 1.f, 0.f);
+  if (!plan.ok || plan.is_noop || plan.zero_output_only ||
+      plan.scale_output_only || plan.params.batch_count != x[1] ||
+      ((plan.params.lda | plan.params.ldb) & 7) != 0) {
+    return false;
+  }
+  c.CheckWritable("NestedBatchGemm");
+  core::DeviceGuard guard(device);
+  // PlanGemm computes C^T = B^T A^T. Keep the outer strides in that order.
+  if (!dispatch.Call<bool>(key, device, plan.params, static_cast<int>(*count),
+                           b.Strides()[0], a.Strides()[0], c.Strides()[0])) {
+    return false;
+  }
+  c.BumpVersion();
+  return true;
+}
+
 std::shared_ptr<Tensor> TryGemm(const Tensor &a, const Tensor &b,
                                 const std::vector<int64_t> &shape,
-                                DataType dtype) {
+                                DataType dtype, bool interleave = false) {
   auto result = std::make_shared<Tensor>(shape, dtype, a.GetDevice());
-  return layout::ExecuteGemm(a, b, *result, 1.f, 0.f) ? result : nullptr;
+  if (interleave && a.GetDevice().IsCUDA() && shape.size() == 4) {
+    // [batch, heads, rows, cols] with physical order [batch, rows, heads,
+    // cols]. The next transpose then exposes a contiguous, flattenable view.
+    auto physical = shape;
+    std::swap(physical[1], physical[2]);
+    auto strides = layout::ContiguousStrides(physical);
+    std::swap(strides[1], strides[2]);
+    auto view = result->AsStridedInternal(shape, strides, 0);
+    if (TryNestedBatch(a, b, *view)) {
+      return view;
+    }
+  }
+  if (layout::ExecuteGemm(a, b, *result, 1.f, 0.f) ||
+      TryNestedBatch(a, b, *result)) {
+    return result;
+  }
+  return nullptr;
 }
 }  // namespace
 
 Matmul::Matmul() : Function(kType) {}
+
+Matmul::Matmul(HeadLayout layout) : Function(kType), head_layout_(layout) {}
 
 std::vector<std::shared_ptr<Tensor>> Matmul::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
@@ -69,13 +151,17 @@ std::vector<std::shared_ptr<Tensor>> Matmul::Forward(
   }
 
   auto device = input1->GetDevice().type();
+  const bool interleave = head_layout_ == HeadLayout::kValues &&
+                          input1->GetDevice().IsCUDA() &&
+                          input1->Dims().size() == 4;
   if (IsStridedViewMode() &&
-      (!input1->IsContiguous() || !input2->IsContiguous()) &&
+      (interleave || !input1->IsContiguous() || !input2->IsContiguous()) &&
       Compatible(*input1, *input2) &&
       Dispatcher::Instance().HasKernel({device, "Gemm"})) {
     auto shape = input1->Dims();
     shape.back() = input2->Dims().back();
-    if (auto out = TryGemm(*input1, *input2, shape, input1->Dtype())) {
+    if (auto out =
+            TryGemm(*input1, *input2, shape, input1->Dtype(), interleave)) {
       return {out};
     }
   }
@@ -157,10 +243,16 @@ std::vector<std::shared_ptr<Tensor>> Matmul::Backward(
   const auto &op1 = cached1 ? cached1 : input1;
   const auto &op2 = cached2 ? cached2 : input2;
 
-  const bool try_input = need_grad_input1 && gemm_compatible_ &&
-                         (!op2->IsContiguous() || !grad_output->IsContiguous());
-  const bool try_other = need_grad_input2 && gemm_compatible_ &&
-                         (!op1->IsContiguous() || !grad_output->IsContiguous());
+  const bool heads =
+      grad_output->GetDevice().IsCUDA() && input1_dims_.size() == 4;
+  const bool dq = heads && head_layout_ == HeadLayout::kScores;
+  const bool dv = heads && head_layout_ == HeadLayout::kValues;
+  const bool try_input =
+      need_grad_input1 && gemm_compatible_ &&
+      (dq || !op2->IsContiguous() || !grad_output->IsContiguous());
+  const bool try_other =
+      need_grad_input2 && gemm_compatible_ &&
+      (dv || !op1->IsContiguous() || !grad_output->IsContiguous());
   if ((try_input || try_other) && IsStridedViewMode() &&
       Dispatcher::Instance().HasKernel({device, "Gemm"})) {
     NoGradGuard guard;
@@ -174,11 +266,11 @@ std::vector<std::shared_ptr<Tensor>> Matmul::Backward(
         dtype == DataType::kBFLOAT16 ? DataType::kFLOAT32 : dtype;
     if (try_input) {
       grad_input =
-          TryGemm(*grad, *op2->Transpose(-2, -1), input1_dims_, out_dtype);
+          TryGemm(*grad, *op2->Transpose(-2, -1), input1_dims_, out_dtype, dq);
     }
     if (try_other) {
       grad_other =
-          TryGemm(*op1->Transpose(-2, -1), *grad, input2_dims_, out_dtype);
+          TryGemm(*op1->Transpose(-2, -1), *grad, input2_dims_, out_dtype, dv);
     }
   }
 

@@ -1,25 +1,35 @@
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <initializer_list>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
 
 #include "gtest/gtest.h"
 
+#include "infini_train/include/autocast.h"
+#include "infini_train/include/autograd/activations.h"
 #include "infini_train/include/autograd/comm.h"
+#include "infini_train/include/autograd/elementwise.h"
 #include "infini_train/include/autograd/function.h"
 #include "infini_train/include/autograd/function_hook.h"
 #include "infini_train/include/autograd/grad_mode.h"
+#include "infini_train/include/autograd/linear.h"
+#include "infini_train/include/autograd/loss.h"
+#include "infini_train/include/autograd/sparse.h"
 #include "infini_train/include/autograd/transform.h"
 #include "infini_train/include/core/ccl/ccl.h"
+#include "infini_train/include/core/privateuse1_backend.h"
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/layout_feedback.h"
+#include "infini_train/include/nn/modules/loss.h"
 #include "infini_train/include/nn/parallel/ddp/distributed_data_parallel_config.h"
 #include "infini_train/include/nn/parallel/ddp/reducer.h"
 #include "infini_train/include/nn/parallel/global.h"
@@ -55,6 +65,296 @@ class ViewBackwardTest : public infini_train::test::InfiniTrainTest {
   void SetUp() override { LayoutFeedback::Instance().Reset(); }
   ViewModeGuard mode_{ViewMode::kStrided};
 };
+
+TEST_P(ViewBackwardTest, LinearBiasKeepsFullPrecisionBeforeGradientCast) {
+  const auto device = GetDevice();
+  const bool low_precision = device.IsPrivateUse1();
+  auto make_leaf = [&](const std::vector<float> &values, const Shape &shape) {
+    auto t = MakeTensor(values, shape, device);
+    if (low_precision) {
+      t = std::make_shared<Tensor>(t->To(DataType::kBFLOAT16));
+    }
+    return t->RequiresGrad();
+  };
+  auto x = make_leaf({1, 0, 0, 1}, {2, 2});
+  auto w = make_leaf({1, 0, 0, 1}, {2, 2});
+  auto b = make_leaf({0, 0}, {2});
+  auto linear = std::make_shared<autograd::Linear>();
+  auto y = linear->Apply({x, w, b})[0];
+  ASSERT_TRUE(y->requires_grad());
+  // 1 + 2^-10 rounds to 1 in BF16. Bias still receives the original dY.
+  constexpr float kEps = 1.f / 1024.f;
+  auto dy = MakeTensor({1.f + kEps, 2, -1, 3}, {2, 2}, device);
+  auto grads = linear->Backward({dy});
+  ASSERT_EQ(grads.size(), 3);
+  const float dx = low_precision ? 1.f : 1.f + kEps;
+  ExpectValues(grads[0], {dx, 2, -1, 3});
+  ExpectValues(grads[1], {dx, -1, 2, 3});
+  ExpectValues(grads[2], {kEps, 5});
+  ExpectValues(dy, {1.f + kEps, 2, -1, 3});
+}
+
+namespace {
+bool ReplayEnabled(Device device, int bit) {
+  const char *value = std::getenv("INFINITRAIN_MACA_SAVED_REPLAY");
+  return device.IsPrivateUse1() &&
+         core::GetPrivateUse1BackendName() == "maca" && value &&
+         value[0] >= '1' && value[0] <= '7' && !value[1] &&
+         ((value[0] - '0') & bit);
+}
+}  // namespace
+
+TEST_P(ViewBackwardTest, SavedReplayWeightPreservesGradient) {
+  const auto device = GetDevice();
+  const bool bf16 =
+      device.IsPrivateUse1() && core::GetPrivateUse1BackendName() == "maca";
+  const float offset = bf16 ? 1.f / 1024.f : 0.f;
+  auto x = Leaf({1, 2, 3, 4}, {2, 2}, device);
+  auto w = Leaf({1 + offset, -1, 2, 0}, {2, 2}, device);
+  AutocastGuard autocast(device.type(),
+                         bf16 ? DataType::kBFLOAT16 : DataType::kFLOAT32);
+  auto y = std::make_shared<autograd::Linear>()->Apply({x, w})[0];
+  autocast.Disable();
+  auto dy = MakeTensor({1, 2, -1, 3}, {2, 2}, device);
+  if (bf16) {
+    dy = std::make_shared<Tensor>(dy->To(DataType::kBFLOAT16));
+  }
+  y->Backward(dy);
+  ASSERT_TRUE(x->grad());
+  ASSERT_TRUE(w->grad());
+  ExpectValues(x->grad(), {5, -1, 5, 1});
+  ExpectValues(w->grad(), {-2, -2, 11, 16});
+  ExpectValues(w, {1 + offset, -1, 2, 0});
+}
+
+TEST_P(ViewBackwardTest, SavedReplaySwiGLUReleasesActivation) {
+  const auto device = GetDevice();
+  auto x = Leaf({0, 0, 2, 4, 0, 0, -2, 6}, {2, 4}, device);
+  auto w = Leaf({1, 0, 0, 1}, {2, 2}, device);
+  auto gate = std::make_shared<autograd::SwiGLU>()->Apply({x})[0];
+  std::weak_ptr<Tensor> previous = gate;
+  auto y = std::make_shared<autograd::Linear>()->Apply({gate, w})[0];
+  gate.reset();
+  EXPECT_EQ(previous.expired(), ReplayEnabled(device, 2));
+  y->Backward(MakeTensor({1, 1, 1, 1}, {2, 2}, device));
+  ASSERT_TRUE(x->grad());
+  ASSERT_TRUE(w->grad());
+  ExpectValues(x->grad(), {1, 2, 0, 0, -1, 3, 0, 0});
+  ExpectValues(w->grad(), {0, 0, 0, 0});
+}
+
+TEST_P(ViewBackwardTest, SavedReplayBroadcastProductUsesOriginalScales) {
+  const auto device = GetDevice();
+  auto x = Leaf({1, 2, 3, 4}, {2, 2}, device);
+  auto scale = Leaf({2, 3}, {2, 1}, device);
+  auto w = Leaf({1, 4}, {1, 2}, device);
+  auto normalized = std::make_shared<autograd::Mul>()->Apply({x, scale})[0];
+  std::weak_ptr<Tensor> previous = normalized;
+  auto y = std::make_shared<autograd::Mul>()->Apply({normalized, w})[0];
+  normalized.reset();
+  EXPECT_EQ(previous.expired(), ReplayEnabled(device, 4));
+  ExpectValues(y, {2, 16, 9, 48});
+  y->Backward(MakeTensor({1, 1, 1, 1}, {2, 2}, device));
+  ASSERT_TRUE(x->grad());
+  ASSERT_TRUE(w->grad());
+  ASSERT_TRUE(scale->grad());
+  ExpectValues(x->grad(), {2, 8, 3, 12});
+  ExpectValues(scale->grad(), {9, 19});
+  ExpectValues(w->grad(), {11, 16});
+}
+
+TEST_P(ViewBackwardTest, SavedReplayRespectsCustomHooks) {
+  const auto device = GetDevice();
+  auto x = Leaf({1, 2, 3, 4}, {2, 2}, device);
+  auto scale = Leaf({2, 3}, {2, 1}, device);
+  auto w = Leaf({1, 4}, {1, 2}, device);
+  auto normalized = std::make_shared<autograd::Mul>()->Apply({x, scale})[0];
+  int packed = 0, unpacked = 0;
+  std::shared_ptr<Tensor> y;
+  {
+    autograd::FunctionCtx::SavedTensorHooksGuard guard(
+        {[&](const std::shared_ptr<Tensor> &t) -> std::shared_ptr<void> {
+           ++packed;
+           return t;
+         },
+         [&](const std::shared_ptr<void> &p) {
+           ++unpacked;
+           return std::static_pointer_cast<Tensor>(p);
+         }});
+    y = std::make_shared<autograd::Mul>()->Apply({normalized, w})[0];
+  }
+  EXPECT_EQ(packed, 2);
+  y->Backward(MakeTensor({1, 1, 1, 1}, {2, 2}, device));
+  EXPECT_EQ(unpacked, 2);
+  ASSERT_TRUE(w->grad());
+  ExpectValues(w->grad(), {11, 16});
+}
+
+TEST_P(ViewBackwardTest, PackedPathPreservesAttentionRowsAndGradients) {
+  const auto device = GetDevice();
+  auto run = [&](int mode) {
+    auto x = Leaf(Iota(144, -64.0f), {2, 3, 24}, device);
+    std::vector<std::shared_ptr<Tensor>> parts;
+    if (mode == 0) {
+      for (int i = 0; i < 3; ++i) {
+        parts.push_back(x->Slice(2, 8 * i, 8 * i + 8)->View({2, 3, 2, 4}));
+      }
+    } else {
+      auto pack = x->View({6, 3, 8})->Transpose(0, 1)->Contiguous()->View(
+          {3, 2, 3, 2, 4});
+      if (mode == 2) pack = pack->Transpose(2, 3)->Contiguous();
+      parts = pack->Unbind(0);
+    }
+    if (mode != 2) {
+      for (auto &p : parts) p = p->Transpose(1, 2);
+    }
+    auto z = parts[0]->Add(parts[1]->Mul(2.0f))->Add(parts[2]->Mul(3.0f));
+    auto dy = MakeTensor(Iota(48, -4.0f), {2, 2, 3, 4}, device);
+    z->Backward(dy);
+    EXPECT_TRUE(x->grad());
+    return std::pair{test::HostValues(z), test::HostValues(x->grad())};
+  };
+  const auto expected = run(0);
+  EXPECT_EQ(run(1), expected);
+  EXPECT_EQ(run(2), expected);
+}
+
+TEST_P(ViewBackwardTest, PackedPathReducesDuplicateTokensWithoutMixingRows) {
+  const auto device = GetDevice();
+  auto ids = std::make_shared<Tensor>(
+      MakeTensor({2, 0, 2, 1, 2, 4, 0, 4, 1}, {3, 3}, device)
+          ->To(DataType::kINT64));
+  auto weight = Leaf(Iota(12), {6, 2}, device);
+  auto grad = MakeTensor(Iota(18, 1.0f), {3, 3, 2}, device);
+  auto y = std::make_shared<autograd::Embedding>()->Apply({ids, weight})[0];
+  y->Backward(grad);
+  ASSERT_TRUE(weight->grad());
+  ExpectValues(weight->grad(), {16, 18, 24, 26, 15, 18, 0, 0, 26, 28, 0, 0});
+  ExpectValues(grad, Iota(18, 1.0f));
+}
+
+TEST_P(ViewBackwardTest, PackedPathKeepsSuffixBroadcastShapeAndIdentity) {
+  const auto device = GetDevice();
+  for (const auto &shape : std::vector<Shape>{{2, 2}, {1, 2, 2}, {2}}) {
+    auto x = Leaf(Iota(12), {3, 2, 2}, device);
+    auto b = Leaf(Iota(shape.size() == 1 ? 2 : 4), shape, device);
+    auto dy = MakeTensor(Iota(12, 1.0f), {3, 2, 2}, device);
+    x->Add(b)->Backward(dy);
+    ASSERT_TRUE(x->grad());
+    ASSERT_TRUE(b->grad());
+    EXPECT_EQ(b->grad()->Dims(), shape);
+    ExpectValues(x->grad(), Iota(12, 1.0f));
+    ExpectValues(dy, Iota(12, 1.0f));
+    if (shape.size() == 1)
+      ExpectValues(b->grad(), {36, 42});
+    else
+      ExpectValues(b->grad(), {15, 18, 21, 24});
+  }
+}
+
+TEST_P(ViewBackwardTest,
+       SavedReplayMacaCrossEntropyPreservesObservedGradients) {
+  const auto device = GetDevice();
+  if (!device.IsPrivateUse1() || core::GetPrivateUse1BackendName() != "maca") {
+    GTEST_SKIP() << "Requires MACA BF16 autocast";
+  }
+  const auto *flag = std::getenv("INFINITRAIN_MACA_COMPACT_CE");
+  const bool active = flag && std::string(flag) == "1";
+  const auto labels = std::make_shared<Tensor>(
+      MakeTensor({0, 2}, {2}, device)->To(DataType::kINT64));
+  enum class Variant { kPlain, kBias, kInspect, kShared, kFractional };
+  auto run = [&](Variant mode, bool use_module) {
+    auto x = Leaf({1, 2, -1, 0, 3, 1}, {2, 3}, device);
+    auto w = Leaf({1, 0, -1, 0, 1, 0, -1, 0, 1}, {3, 3}, device);
+    auto b = Leaf({0.125f, -0.25f, 0.0625f}, {3}, device);
+    std::vector<std::shared_ptr<Tensor>> args{x, w};
+    if (mode == Variant::kBias) args.push_back(b);
+    AutocastGuard guard(device.type(), DataType::kBFLOAT16);
+    auto linear = std::make_shared<autograd::Linear>();
+    auto logits = linear->Apply(args)[0];
+    EXPECT_EQ(autograd::CompactCrossEntropy::Supports(*logits, *labels),
+              active);
+    bool hooked = false;
+    if (mode == Variant::kInspect) {
+      linear->RegisterBackwardPreHook([&](auto *, const auto &grads) {
+        hooked = true;
+        EXPECT_EQ(grads.at(0)->Dtype(), DataType::kFLOAT32);
+      });
+    }
+    auto compute = [&]() {
+      if (use_module) {
+        return std::make_shared<nn::CrossEntropyLoss>()->Forward(
+            {logits, labels})[0];
+      }
+      return std::make_shared<autograd::CrossEntropy>()->Apply(
+          {logits, labels})[0];
+    };
+    auto loss = compute();
+    if (mode == Variant::kShared) loss = loss + compute();
+    guard.Disable();
+    const float scale = mode == Variant::kFractional ? 0.33333334f : 1.f;
+    loss->Backward(MakeTensor({scale}, {}, device));
+    EXPECT_EQ(hooked, mode == Variant::kInspect);
+    std::vector<std::vector<float>> result{test::HostValues(loss)};
+    for (const auto &input : args) {
+      if (!input->grad()) {
+        ADD_FAILURE() << "Missing parameter or input gradient";
+        return std::vector<std::vector<float>>{};
+      }
+      result.push_back(test::HostValues(input->grad()));
+    }
+    return result;
+  };
+  for (auto kind : {Variant::kPlain, Variant::kBias, Variant::kInspect,
+                    Variant::kShared, Variant::kFractional}) {
+    SCOPED_TRACE(static_cast<int>(kind));
+    const auto expected = run(kind, false);
+    const auto actual = run(kind, true);
+    ASSERT_EQ(actual.size(), expected.size());
+    ASSERT_FALSE(actual.empty());
+    ASSERT_EQ(actual[0].size(), 1);
+    EXPECT_NEAR(expected[0][0], actual[0][0], 1e-6f);
+    for (size_t j = 1; j < expected.size(); ++j)
+      EXPECT_EQ(expected[j], actual[j]);
+  }
+}
+
+TEST_P(ViewBackwardTest, SavedReplayLossOddRowsAndOffsets) {
+  const auto device = GetDevice();
+  if (!device.IsPrivateUse1() || core::GetPrivateUse1BackendName() != "maca") {
+    GTEST_SKIP() << "Requires MACA BF16 autocast";
+  }
+  auto targets = std::make_shared<Tensor>(
+      MakeTensor({0, 2, 1, 0}, {4}, device)->To(DataType::kINT64));
+  const auto labels = targets->AsStridedInternal({3}, {1}, 1);
+  auto run = [&](bool module) {
+    auto full = std::make_shared<Tensor>(
+        MakeTensor({4, -2, 3, -1, 2, 0, 3, -1, 2, 0, 1, 2}, {4, 3}, device)
+            ->To(DataType::kBFLOAT16));
+    auto logits = full->AsStridedInternal({3, 3}, {3, 1}, 3);
+    logits->RequiresGrad();
+    AutocastGuard guard(device.type(), DataType::kBFLOAT16);
+    auto loss = module ? std::make_shared<nn::CrossEntropyLoss>()->Forward(
+                             {logits, labels})[0]
+                       : std::make_shared<autograd::CrossEntropy>()->Apply(
+                             {logits, labels})[0];
+    guard.Disable();
+    loss->Backward(MakeTensor({1}, {}, device));
+    EXPECT_TRUE(logits->grad());
+    return std::pair{test::HostValues(loss),
+                     logits->grad()
+                         ? test::HostValues(std::make_shared<Tensor>(
+                               logits->grad()->To(DataType::kFLOAT32)))
+                         : std::vector<float>{}};
+  };
+  const auto expected = run(false);
+  const auto actual = run(true);
+  ASSERT_EQ(expected.first.size(), 1);
+  ASSERT_EQ(actual.first.size(), 1);
+  EXPECT_NEAR(expected.first[0], actual.first[0], 1e-6f);
+  ASSERT_EQ(expected.second.size(), 9);
+  EXPECT_EQ(expected.second, actual.second);
+}
 
 TEST_P(ViewBackwardTest, TransposeBackwardIsTransposedGradient) {
   auto x = Leaf(Iota(6), {2, 3}, GetDevice());

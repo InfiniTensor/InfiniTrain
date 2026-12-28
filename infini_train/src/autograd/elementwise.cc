@@ -1,15 +1,22 @@
 #include "infini_train/include/autograd/elementwise.h"
 
+#include <algorithm>
+#include <cstdlib>
 #include <ostream>
+#include <string>
+#include <string_view>
 #include <utility>
 
 #include "glog/logging.h"
 
+#include "infini_train/include/autograd/linear.h"
+#include "infini_train/include/core/privateuse1_backend.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
 #include "infini_train/include/tensor_layout.h"
+#include "infini_train/include/view_mode.h"
 
 namespace infini_train::autograd {
 namespace {
@@ -74,6 +81,35 @@ Tensors BinaryBackward(const Tensors &grads, const char *kernel,
       saved.empty() ? dispatcher.Call<Grads>(key, grad, a_dims, b_dims)
                     : dispatcher.Call<Grads>(key, grad, saved[0], saved[1]);
   return {grad_a, grad_b};
+}
+
+// A suffix bias has one output per column. Reduce an entire column in one
+// native block rather than accumulating rows into a shared destination.
+Tensors StableMacaAdd(const std::shared_ptr<Tensor> &g,
+                      const std::vector<int64_t> &a,
+                      const std::vector<int64_t> &b) {
+  static const bool enabled = [] {
+    const auto *flag = std::getenv("INFINITRAIN_MACA_STABLE_ADD");
+    return flag && std::string_view(flag) == "1";
+  }();
+  if (!enabled || !g || !g->GetDevice().IsPrivateUse1() ||
+      g->Dtype() != DataType::kFLOAT32 || !IsStridedViewMode() || a == b ||
+      g->Dims() != a || b.size() > a.size() || !g->IsContiguous() ||
+      !g->NumElements() || core::GetPrivateUse1BackendName() != "maca")
+    return {};
+  const auto first =
+      std::find_if(b.begin(), b.end(), [](int64_t n) { return n != 1; });
+  const auto n = b.end() - first;
+  if (!std::equal(first, b.end(), a.end() - n)) return {};
+  int64_t cols = 1;
+  for (auto i = first; i != b.end(); ++i) cols *= *i;
+  if (cols <= 0 || g->NumElements() <= static_cast<size_t>(cols)) return {};
+  const int64_t rows = static_cast<int64_t>(g->NumElements()) / cols;
+  auto flat = g->AsStridedInternal({rows, cols}, {cols, 1}, g->StorageOffset());
+  auto bias = linear::BackwardBias(flat, cols);
+  auto identity = std::make_shared<Tensor>(a, g->Dtype(), g->GetDevice());
+  identity->CopyFrom(*g);
+  return {identity, bias->View(b)};
 }
 }  // namespace
 
@@ -508,6 +544,35 @@ void Add::SetupContext(
 
 std::vector<std::shared_ptr<Tensor>> Add::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
+  if (grad_outputs.size() == 1) {
+    auto stable = StableMacaAdd(grad_outputs[0], a_dims_, b_dims_);
+    if (!stable.empty()) return stable;
+  }
+  // An exclusively owned dY is the identity gradient of the first
+  // operand. Preserve ordinary copies for views, hooks and fan-in.
+  if (grad_outputs.size() == 1) {
+    const auto &g = grad_outputs[0];
+    if (g && g->Dims() == a_dims_ && g->Dtype() == DataType::kFLOAT32 &&
+        g->GetDevice().type() == Device::DeviceType::kCUDA &&
+        g->NumElements() && g.use_count() == 1 &&
+        g->GetStorage().use_count() == 1 && g->IsContiguous() && !g->IsView() &&
+        !g->IsReadOnly()) {
+      if (a_dims_ == b_dims_ &&
+          Linear::CanFuseBfloat16Cast(ExclusiveGradientDestination(1))) {
+        return {g,
+                Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+                    {g->GetDevice().type(), "Cast"}, g, DataType::kBFLOAT16)};
+      }
+      // Long trailing bias sums use the same FP32 reduction as Linear.
+      // Keep the short, row-ordered reduction in AddBackward.
+      if (a_dims_.size() >= 2 && b_dims_.size() == 1 &&
+          b_dims_[0] == a_dims_.back() && b_dims_[0] > 0 &&
+          g->NumElements() / b_dims_[0] > 256 &&
+          Linear::CanFuseBfloat16Cast(ExclusiveGradientDestination(0))) {
+        return {g, linear::BackwardBias(g, b_dims_[0])};
+      }
+    }
+  }
   return BinaryBackward(grad_outputs, "AddBackward", a_dims_, b_dims_);
 }
 

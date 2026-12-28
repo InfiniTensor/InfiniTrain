@@ -1,11 +1,14 @@
 #include "infini_train/include/strided_copy.h"
 
+#include <algorithm>
 #include <atomic>
+#include <climits>
 #include <cstdint>
 #include <cstring>
 #include <memory>
 #include <optional>
 #include <ostream>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -19,6 +22,7 @@
 #include "infini_train/include/layout_feedback.h"
 #include "infini_train/include/tensor.h"
 #include "infini_train/include/tensor_layout.h"
+#include "infini_train/include/view_mode.h"
 
 namespace infini_train::layout {
 namespace {
@@ -194,7 +198,42 @@ int64_t StorageNumel(const Tensor &t) {
                               kDataTypeToSize.at(t.Dtype()));
 }
 
-// Rebuilds a non-contiguous tensor with SliceForward + TransposeForward.
+// A broadcast of one dense block can be copied with one existing kernel.
+// Adjacent expanded axes collapse to a single repeat count. Other views keep
+// the span-copy fallback, including separated zero strides and gapped bases.
+std::shared_ptr<Tensor> CopyDenseBroadcast(const Tensor &src) {
+  const auto device = src.GetDevice();
+  // MACA's repeat kernel dispatches numeric types and uses 32-bit block
+  // indexing. CPU reaches this decomposition only through the test hook.
+  if ((!device.IsPrivateUse1() && !device.IsCPU()) ||
+      src.Dtype() == DataType::kBOOL || src.NumElements() > INT_MAX ||
+      !Dispatcher::Instance().HasKernel(
+          {device.type(), "RepeatInterleaveForward"})) {
+    return nullptr;
+  }
+  auto c = CoalesceDims(src.Dims(), {src.Strides()});
+  const auto &strides = c.strides.front();
+  const auto zero = std::find(strides.begin(), strides.end(), 0);
+  if (zero == strides.end()) {
+    return nullptr;
+  }
+  const int64_t axis = zero - strides.begin();
+  const auto repeat = c.sizes[axis];
+  c.sizes[axis] = 1;
+  if (!IsContiguous(c.sizes, strides)) {
+    return nullptr;
+  }
+  core::DeviceGuard guard(device);
+  auto base = src.AsStridedInternal(c.sizes, ContiguousStrides(c.sizes),
+                                    src.StorageOffset());
+  auto out = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+      {device.type(), "RepeatInterleaveForward"}, base, repeat, axis);
+  CHECK(out->IsContiguous() && out->NumElements() == src.NumElements());
+  return out->AsStridedInternal(src.Dims(), ContiguousStrides(src.Dims()),
+                                out->StorageOffset());
+}
+
+// Rebuilds a non-contiguous tensor with registered transform kernels.
 // Returns nullptr when the layout cannot be decomposed or exceeds backend rank
 // limits (MACA transform.maca enforces rank <= 8).
 std::shared_ptr<Tensor> DecomposeWithKernels(const Tensor &src,
@@ -202,7 +241,11 @@ std::shared_ptr<Tensor> DecomposeWithKernels(const Tensor &src,
   const auto plan = PlanSlicePermute(src.Dims(), src.Strides(),
                                      src.StorageOffset(), StorageNumel(src));
   if (!plan) {
-    return nullptr;
+    auto out = CopyDenseBroadcast(src);
+    if (out) {
+      ++*dispatches;
+    }
+    return out;
   }
   const auto swaps = PermutationToTransposes(plan->perm);
   if (!swaps.empty() && plan->base_sizes.size() > kMaxBackendTransposeRank) {
@@ -356,6 +399,36 @@ int64_t StridedCopyWithEvent(Tensor &dst, const Tensor &src, LayoutEvent event,
     auto staged = MaterializeFresh(src, LayoutEvent::kOverlapStaged, "CopyFrom",
                                    -1, /*record_feedback=*/true);
     return StridedCopyWithEvent(dst, *staged, event, kernel, arg_index);
+  }
+
+  // No overlap remains. A dense permutation with identical strides on
+  // both sides is one physical copy. Otherwise use the existing CPU walker
+  // or a single native device kernel. Never substitute a loop of device
+  // memcpy calls for the backend's normal decomposition fallback.
+  const auto device = dst.GetDevice();
+  if (!src.IsContiguous() && device == src.GetDevice() && IsStridedViewMode() &&
+      !ForceKernelDecomposition()) {
+    int64_t direct = -1;
+    if (dst.Strides() == src.Strides() &&
+        IsNonOverlappingAndDense(dst.Dims(), dst.Strides())) {
+      CopyContiguousBytes(dst.DataPtr(), device, src.DataPtr(), device,
+                          dst.SizeInBytes());
+      direct = device.IsCPU() ? 0 : 1;
+    } else if (device.IsCPU()) {
+      direct = CopyRuns(dst, src);
+    } else if (TryDeviceStridedCopy(dst, src)) {
+      direct = 1;
+    }
+    if (direct >= 0) {
+      if (dst.IsContiguous()) {
+        RecordEvent(LayoutEvent::kContiguousCopy, kernel, arg_index, src,
+                    direct);
+      } else {
+        RecordEvent(event, kernel, arg_index, dst, direct);
+      }
+      dst.BumpVersion();
+      return direct;
+    }
   }
 
   // Bring the source into a contiguous buffer on its own device.

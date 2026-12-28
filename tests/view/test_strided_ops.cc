@@ -1,10 +1,10 @@
-#include <stddef.h>
-
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <initializer_list>
+#include <limits>
 #include <memory>
 #include <string>
 #include <tuple>
@@ -13,13 +13,24 @@
 
 #include "gtest/gtest.h"
 
+#include "infini_train/include/autocast.h"
+#include "infini_train/include/autograd/activations.h"
+#include "infini_train/include/autograd/function.h"
 #include "infini_train/include/autograd/grad_mode.h"
 #include "infini_train/include/autograd/linear.h"
+#include "infini_train/include/autograd/loss.h"
+#include "infini_train/include/autograd/matmul.h"
+#include "infini_train/include/autograd/normalization.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/gemm_planner.h"
+#include "infini_train/include/kernel_layout_guard.h"
 #include "infini_train/include/layout_feedback.h"
+#include "infini_train/include/nn/modules/activations.h"
+#include "infini_train/include/nn/modules/loss.h"
+#include "infini_train/include/nn/modules/module.h"
+#include "infini_train/include/nn/modules/normalization.h"
 #include "infini_train/include/strided_copy.h"
 #include "infini_train/include/tensor.h"
 #include "infini_train/include/tensor_layout.h"
@@ -115,6 +126,94 @@ class StridedOpsTest : public infini_train::test::InfiniTrainTest {
   void SetUp() override { LayoutFeedback::Instance().Reset(); }
   ViewModeGuard mode_{ViewMode::kStrided};
 };
+
+TEST(LayoutGuardTest, ReadPolicyDependsOnBackendAndKernel) {
+  using Policy = kernel_guard::StridedReadPolicy;
+  using DeviceType = Device::DeviceType;
+  for (auto backend :
+       {DeviceType::kCPU, DeviceType::kPrivateUse1, DeviceType::kCUDA}) {
+    const bool cuda = backend == DeviceType::kCUDA;
+    for (const auto *kernel :
+         {"SumBackward", "MinForward", "NegForward", "MulScalarBackward",
+          "EqualsScalarForward", "LayerNormForward", "Cast"}) {
+      SCOPED_TRACE(kernel);
+      EXPECT_EQ(kernel_guard::BuildKernelProfile(kernel, backend).strided_read,
+                cuda ? Policy::kCudaDescriptor : Policy::kMaterialize);
+    }
+    EXPECT_EQ(
+        kernel_guard::BuildKernelProfile("StridedRMSNormBackward", backend)
+            .strided_read,
+        cuda ? Policy::kNative : Policy::kMaterialize);
+    for (const auto *kernel :
+         {"Fill", "EqualsScalarBackward", "Sum", "", "UnknownForward"}) {
+      SCOPED_TRACE(kernel);
+      EXPECT_EQ(kernel_guard::BuildKernelProfile(kernel, backend).strided_read,
+                Policy::kMaterialize);
+    }
+  }
+}
+
+#if GTEST_HAS_STREAM_REDIRECTION
+TEST(LayoutGuardTest, FeedbackEscapesNamesAndKeepsCountersSeparate) {
+  auto &feedback = LayoutFeedback::Instance();
+  const bool previous = feedback.streaming();
+  feedback.Reset();
+  LayoutEventRecord event;
+  event.kernel = "example\"\\\t\n";
+  event.sizes = {3, 4};
+  event.strides = {1, 3};
+  event.bytes = 48;
+  event.dispatches = 1;
+  const LayoutDecisionRecord decision{
+      event.kernel, 0,     event.sizes, event.strides, 0, 0, 0,
+      false,        false, "test\n"};
+  ::testing::internal::CaptureStderr();
+  feedback.SetStreaming(false);
+  LayoutFeedback::TraceDecision(decision);
+  feedback.Record(event);
+  feedback.SetStreaming(true);
+  LayoutFeedback::TraceDecision(decision);
+  feedback.Record(event);
+  feedback.SetStreaming(previous);
+  const auto text = ::testing::internal::GetCapturedStderr();
+  EXPECT_EQ(std::count(text.begin(), text.end(), '\n'), 2);
+  const std::string escaped = "\"kernel\":\"example\\\"\\\\\\u0009\\u000a\"";
+  const auto first = text.find(escaped);
+  EXPECT_NE(first, std::string::npos);
+  EXPECT_NE(text.rfind(escaped), first);
+  EXPECT_NE(text.find("\"reason\":\"test\\u000a\""), std::string::npos);
+  EXPECT_EQ(feedback.TotalCount(), 2);
+  EXPECT_EQ(feedback.Bytes(event.event), 96);
+  EXPECT_EQ(feedback.Dispatches(event.event), 2);
+  feedback.Reset();
+}
+
+TEST_P(StridedOpsTest, LayoutDecisionsAreSeparateFromCopyEvents) {
+  const auto device = GetDevice();
+  auto source =
+      MakeTensor({1.f, 2.f, 3.f, 4.f}, {2, 2}, device)->Transpose(0, 1);
+  ASSERT_FALSE(source->IsContiguous());
+  auto &feedback = LayoutFeedback::Instance();
+  const bool previous = feedback.streaming();
+  feedback.Reset();
+  ::testing::internal::CaptureStderr();
+  feedback.SetStreaming(true);
+  auto output = source->Neg();
+  feedback.SetStreaming(previous);
+  const auto text = ::testing::internal::GetCapturedStderr();
+  EXPECT_NE(text.find("[LayoutDecision] {\"kernel\":\"NegForward\""),
+            std::string::npos);
+  EXPECT_NE(text.find("\"strides\":[1,2]"), std::string::npos);
+  EXPECT_NE(text.find(device.IsCUDA() ? "\"direct\":true" : "\"direct\":false"),
+            std::string::npos);
+  EXPECT_NE(text.find(device.IsCUDA() ? "cuda_strided_read"
+                                      : "backend_requires_contiguous"),
+            std::string::npos);
+  EXPECT_EQ(feedback.Count(LayoutEvent::kGateMaterialize),
+            device.IsCUDA() ? 0 : 1);
+  ExpectValues(output, {-1.f, -3.f, -2.f, -4.f});
+}
+#endif
 
 TEST_P(StridedOpsTest, MaterializationMatchesReferenceForLayoutZoo) {
   // On accelerators this exercises the SliceForward/TransposeForward
@@ -751,8 +850,10 @@ Ptr ReduceGrad(const std::string &op, const Ptr &dy, const Ptr &x, const Ptr &y,
 }
 }  // namespace
 
-TEST_P(StridedOpsTest, CpuReductionsAcrossAxesAndScalars) {
-  ONLY_CPU();
+TEST_P(StridedOpsTest, ReductionsAcrossAxesAndScalars) {
+  if (GetDevice().type() == Device::DeviceType::kPrivateUse1) {
+    GTEST_SKIP() << "CPU and CUDA reductions";
+  }
   auto x = MakeTensor(Iota(8, 1.f), {2, 2, 2}, GetDevice());
   auto scalar = MakeTensor({3}, {}, GetDevice());
   auto tied = MakeTensor({3, 3}, {2}, GetDevice());
@@ -796,8 +897,10 @@ TEST_P(StridedOpsTest, CpuReductionsAcrossAxesAndScalars) {
   }
 }
 
-TEST_P(StridedOpsTest, CpuReductionsHandleEmptyDimensions) {
-  ONLY_CPU();
+TEST_P(StridedOpsTest, ReductionsHandleEmptyDimensions) {
+  if (GetDevice().type() == Device::DeviceType::kPrivateUse1) {
+    GTEST_SKIP() << "CPU and CUDA reductions";
+  }
   auto x = MakeTensor({}, {2, 0, 3}, GetDevice());
   auto dy = MakeTensor(Iota(6), {2, 3}, GetDevice());
   for (const std::string op : {"Sum", "Mean", "Max", "Min"}) {
@@ -820,6 +923,118 @@ TEST_P(StridedOpsTest, CpuReductionsHandleEmptyDimensions) {
       EXPECT_DEATH(Reduce(op, x, 1), "reduction over empty dimension");
     }
   }
+}
+
+TEST_P(StridedOpsTest, CudaReductionReadsAllViewsAndExpandAdjoints) {
+  const auto device = GetDevice();
+  if (!device.IsCUDA()) {
+    GTEST_SKIP() << "CUDA reduction layouts";
+  }
+  auto &feedback = LayoutFeedback::Instance();
+  auto interleaved = [&](const Ptr &value) {
+    auto shape = value->Dims();
+    shape.push_back(2);
+    auto data = HostValues(value);
+    std::vector<float> buffer(data.size() * 2, -31.f);
+    for (size_t i = 0; i < data.size(); i++) {
+      buffer[2 * i + 1] = data[i];
+    }
+    return MakeTensor(buffer, shape, device)->Narrow(-1, 1, 1)->Squeeze(-1);
+  };
+  auto base = MakeTensor(Iota(7 * 5 * 13, -101.f), {7, 5, 13}, device);
+  auto view = base->Slice(2, 1, 13, 2)->Transpose(0, 1);
+  for (const auto &x : {view, view->Narrow(1, 1, 1)->Expand(view->Dims())}) {
+    auto dense = layout::CloneContiguous(x);
+    for (const std::string op : {"Sum", "Mean", "Max", "Min"}) {
+      SCOPED_TRACE(op);
+      for (int64_t axis : {0, 1, -1}) {
+        SCOPED_TRACE(axis);
+        const bool keep = axis == 1;
+        auto ref = Reduce(op, dense, axis, keep);
+        auto dy =
+            MakeTensor(Iota(ref->NumElements(), -3.f), ref->Dims(), device);
+        auto expected = ReduceGrad(op, dy, dense, ref, axis, keep);
+        auto grad = interleaved(dy);
+        auto mask = interleaved(ref);
+        feedback.Reset();
+        auto y = Reduce(op, x, axis, keep);
+        auto dx = ReduceGrad(op, grad, x, mask, axis, keep);
+        EXPECT_EQ(feedback.Count(LayoutEvent::kGateMaterialize), 0);
+        EXPECT_EQ(HostValues(y), HostValues(ref));
+        EXPECT_EQ(HostValues(dx), HostValues(expected));
+      }
+    }
+  }
+  auto leaf = MakeTensor({1.f, 2.f, 3.f}, {1, 3, 1}, device)->RequiresGrad();
+  auto expanded = leaf->Expand({2, 3, 4});
+  auto dy = MakeTensor(Iota(24), {4, 3, 2}, device)->Transpose(0, 2);
+  feedback.Reset();
+  expanded->Backward(dy);
+  EXPECT_EQ(feedback.Count(LayoutEvent::kGateMaterialize), 0);
+  ExpectValues(leaf->grad(), {76.f, 92.f, 108.f});
+  auto high = view->View({1, 1, 1, 1, 1, 1, 5, 7, 6});
+  feedback.Reset();
+  auto y = Reduce("Sum", high, -1);
+  EXPECT_EQ(feedback.Count(LayoutEvent::kGateMaterialize), 1);
+  EXPECT_EQ(HostValues(y), HostValues(Reduce("Sum", view, -1)));
+  ViewModeGuard legacy(ViewMode::kLegacy);
+  feedback.Reset();
+  auto fallback = Reduce("Mean", view, 1);
+  EXPECT_EQ(feedback.Count(LayoutEvent::kGateMaterialize), 1);
+  EXPECT_EQ(fallback->Dims(), Shape({5, 6}));
+}
+
+TEST_P(StridedOpsTest, CudaColumnReductionsRespectLogicalAdditionOrder) {
+  const auto device = GetDevice();
+  if (!device.IsCUDA()) {
+    GTEST_SKIP() << "CUDA reduction order";
+  }
+
+  for (int64_t rows : {1, 2, 7, 8, 9, 31, 32, 33, 79, 80, 255, 256, 257, 513}) {
+    const int64_t kWidth = rows > 256 ? 2053 : 137;
+    SCOPED_TRACE(rows);
+    std::vector<float> data(rows * kWidth);
+    std::vector<float> sums(kWidth);
+    for (int64_t col = 0; col < kWidth; col++) {
+      std::vector<float> lanes(256);
+      for (int64_t row = 0; row < rows; row++) {
+        float value = static_cast<float>((col + 17 * row) % 13 - 6);
+        if (row % 4 == 0) {
+          value *= 1.e8f;
+        }
+        data[col * rows + row] = value;
+        lanes[row % 256] += value;
+      }
+      for (int base = 0; base < 256; base += 32) {
+        for (int gap = 1; gap < 32; gap *= 2) {
+          for (int j = 0; j < 32; j += gap * 2) {
+            lanes[base + j] += lanes[base + j + gap];
+          }
+        }
+        sums[col] += lanes[base];
+      }
+    }
+    auto view = MakeTensor(data, {kWidth, rows}, device)->Transpose(0, 1);
+    EXPECT_EQ(HostValues(Reduce("Sum", view, 0)), sums);
+    auto dense = layout::CloneContiguous(view);
+    EXPECT_EQ(HostValues(Reduce("Sum", dense, 0)), sums);
+    EXPECT_EQ(HostValues(Reduce("Mean", view, 0)),
+              HostValues(Reduce("Mean", dense, 0)));
+  }
+}
+
+TEST_P(StridedOpsTest, CudaRMSNormEmptyBatchHasZeroParameterGradient) {
+  auto device = GetDevice();
+  if (!device.IsCUDA()) {
+    GTEST_SKIP() << "CUDA empty RMSNorm";
+  }
+  auto x = MakeTensor({}, {2, 0, 3}, device)->RequiresGrad();
+  auto norm = std::make_shared<nn::RMSNorm>(3, 1.e-5f, device);
+  auto y = (*norm)({x})[0];
+  ExpectZeros(y, x->Dims());
+  y->Backward(MakeTensor({}, x->Dims(), device));
+  ExpectZeros(x->grad(), x->Dims());
+  ExpectZeros(norm->parameter(nn::RMSNorm::kParamWeightName)->grad(), {3});
 }
 
 TEST_P(StridedOpsTest, CpuReductionsRejectBf16AndInvalidAxes) {
@@ -944,6 +1159,315 @@ TEST_P(StridedOpsTest, SplitAndUnbindBackwardHandleEmptyAndMixedDtypes) {
     ExpectValues(std::make_shared<Tensor>(dx_bf16->To(DataType::kFLOAT32)),
                  {1, 2, 3, 4});
   }
+}
+
+TEST_P(StridedOpsTest, CudaNestedBatchMatmulMatchesDenseGradients) {
+  const auto device = GetDevice();
+  if (!device.IsCUDA()) {
+    GTEST_SKIP();
+  }
+  ViewModeGuard guard(ViewMode::kStrided);
+  auto &fb = LayoutFeedback::Instance();
+  for (const auto dtype : {DataType::kFLOAT32, DataType::kBFLOAT16}) {
+    SCOPED_TRACE(static_cast<int>(dtype));
+    auto make = [&](const Shape &dims) {
+      // Binary fractions keep each product and sum exactly representable.
+      std::vector<float> values(layout::NumElements(dims));
+      for (size_t i = 0; i < values.size(); ++i) {
+        values[i] = (static_cast<int>((i * 17 + i / 103) % 31) - 15) / 32.f;
+      }
+      auto x = MakeTensor(values, dims, device);
+      return dtype == x->Dtype() ? x : std::make_shared<Tensor>(x->To(dtype));
+    };
+    auto to_host = [](const Ptr &x) {
+      return HostValues(
+          x->Dtype() == DataType::kFLOAT32
+              ? x
+              : std::make_shared<Tensor>(x->To(DataType::kFLOAT32)));
+    };
+    auto qkv = make({4, 64, 3 * 12 * 64});
+    auto head = [&](int start) {
+      return qkv->Narrow(2, start, 768)->View({4, 64, 12, 64})->Transpose(1, 2);
+    };
+    auto check = [&](const Ptr &lhs, const Ptr &rhs, const Ptr &grad, bool da,
+                     bool db) {
+      auto a = lhs->Detach(), b = rhs->Detach();
+      auto ar = a->Contiguous()->Detach(), br = b->Contiguous()->Detach();
+      if (da) {
+        a->RequiresGrad();
+        ar->RequiresGrad();
+      }
+      if (db) {
+        b->RequiresGrad();
+        br->RequiresGrad();
+      }
+      auto ref = std::make_shared<autograd::Matmul>();
+      const auto yr = ref->Apply({ar, br})[0];
+      const auto dr = ref->Backward({grad->Contiguous()});
+      auto fn = std::make_shared<autograd::Matmul>();
+      fb.Reset();
+      const auto y = fn->Apply({a, b})[0];
+      EXPECT_EQ(fb.Count(LayoutEvent::kGateMaterialize), 0);
+      EXPECT_EQ(y->Version(), 1U);
+      const auto actual = fn->Backward({grad});
+      EXPECT_EQ(fb.Count(LayoutEvent::kGateMaterialize), 0);
+      EXPECT_EQ(y->Dims(), yr->Dims());
+      EXPECT_EQ(y->Dtype(), dtype);
+      EXPECT_EQ(to_host(y), to_host(yr));
+      ASSERT_EQ(actual.size(), 2U);
+      for (size_t i = 0; i < 2; ++i) {
+        ASSERT_EQ(actual[i] != nullptr, i == 0 ? da : db);
+        if (actual[i]) {
+          ASSERT_TRUE(dr[i]);
+          EXPECT_EQ(actual[i]->Dtype(), DataType::kFLOAT32);
+          EXPECT_EQ(actual[i]->Dims(), dr[i]->Dims());
+          EXPECT_EQ(HostValues(actual[i]), HostValues(dr[i]));
+        }
+      }
+    };
+    // QK^T starts in two distinct segments of a single packed allocation.
+    const auto q = head(768), kt = head(1536)->Transpose(-2, -1);
+    auto dy = make({4, 12, 64, 64});
+    check(q, kt, dy, true, true);
+    check(q, kt, dy, true, false);
+    check(q, kt, dy, false, true);
+    // The P @ V path has one regular operand and a strided upstream gradient.
+    check(make({4, 12, 80, 64}), head(0),
+          make({4, 80, 12, 64})->Transpose(1, 2), true, true);
+  }
+}
+
+TEST_P(StridedOpsTest, CudaInterleavedHeadsMatchDenseProductAndGradients) {
+  const auto device = GetDevice();
+  if (!device.IsCUDA()) {
+    GTEST_SKIP();
+  }
+  ViewModeGuard guard(ViewMode::kStrided);
+  using Order = autograd::Matmul::HeadLayout;
+  // Different batch, head, sequence and depth sizes catch row/outer
+  // offset swaps. Also exercise the one-batch and unaligned fallbacks.
+  for (const auto dtype : {DataType::kFLOAT32, DataType::kBFLOAT16}) {
+    auto sample = [&](const Shape &dims, int seed) {
+      std::vector<float> data(layout::NumElements(dims));
+      for (size_t i = 0; i < data.size(); ++i) {
+        data[i] = (static_cast<int>((i * 17 + i / 179 + seed) % 19) - 9) / 32.f;
+      }
+      auto t = MakeTensor(data, dims, device);
+      return dtype == t->Dtype() ? t : std::make_shared<Tensor>(t->To(dtype));
+    };
+    auto host = [](const Ptr &x) {
+      auto c = x->Contiguous();
+      return HostValues(
+          c->Dtype() == DataType::kFLOAT32
+              ? c
+              : std::make_shared<Tensor>(c->To(DataType::kFLOAT32)));
+    };
+    auto check = [&](Order order, const Ptr &x, const Ptr &y, const Ptr &dy,
+                     bool expected) {
+      const auto xv = x->Version(), yv = y->Version();
+      auto before = std::make_shared<autograd::Matmul>();
+      auto after = std::make_shared<autograd::Matmul>(order);
+      auto baseline =
+          before->Apply({x->Contiguous()->Detach()->RequiresGrad(),
+                         y->Contiguous()->Detach()->RequiresGrad()})[0];
+      auto candidate = after->Apply(
+          {x->Detach()->RequiresGrad(), y->Detach()->RequiresGrad()})[0];
+      ASSERT_EQ(candidate->Dims(), baseline->Dims());
+      EXPECT_EQ(host(candidate), host(baseline));
+      EXPECT_EQ(candidate->Transpose(1, 2)->IsContiguous(),
+                expected && order == Order::kValues);
+      auto ref = before->Backward({dy->Contiguous()});
+      auto grads = after->Backward({dy});
+      ASSERT_EQ(grads.size(), 2U);
+      for (size_t i = 0; i < 2; ++i) {
+        ASSERT_TRUE(grads[i] && ref[i]);
+        EXPECT_EQ(grads[i]->Dims(), ref[i]->Dims());
+        EXPECT_EQ(grads[i]->Dtype(), DataType::kFLOAT32);
+        EXPECT_EQ(HostValues(grads[i]), HostValues(ref[i]));
+        EXPECT_EQ(grads[i]->Transpose(1, 2)->IsContiguous(),
+                  expected && (i == 0 ? order == Order::kScores
+                                      : order == Order::kValues));
+        EXPECT_FALSE(grads[i]->MayOverlap(*x));
+        EXPECT_FALSE(grads[i]->MayOverlap(*y));
+      }
+      EXPECT_EQ(x->Version(), xv);
+      EXPECT_EQ(y->Version(), yv);
+    };
+    for (auto [b, d] : {std::pair{4, 64}, std::pair{1, 64}, std::pair{4, 67}}) {
+      auto q = sample({b, 80, 8, d}, 2)->Transpose(1, 2);
+      auto k = sample({b, 72, 8, d}, 7)->Transpose(1, 2);
+      auto att = sample({b, 8, 80, 72}, 4);
+      const bool supported = b > 1 && d % 8 == 0;
+      check(Order::kScores, q, k->Transpose(-2, -1), att, supported);
+      check(Order::kValues, att, k, q, supported);
+    }
+  }
+}
+
+TEST_P(StridedOpsTest, CudaNestedBatchMatmulRejectsBroadcastAndMisalignment) {
+  const auto device = GetDevice();
+  if (!device.IsCUDA()) {
+    GTEST_SKIP();
+  }
+  ViewModeGuard guard(ViewMode::kStrided);
+  auto x =
+      MakeTensor(std::vector<float>(4 * 64 * 776, 0.25f), {4, 64, 776}, device);
+  auto y = MakeTensor(std::vector<float>(4 * 12 * 64 * 64, 0.5f),
+                      {4, 12, 64, 64}, device);
+  auto unaligned = x->Narrow(2, 1, 768)->View({4, 64, 12, 64})->Transpose(1, 2);
+  auto broadcast = y->Narrow(0, 0, 1)->Expand({4, 12, 64, 64});
+  auto &fb = LayoutFeedback::Instance();
+  for (const auto &view : {unaligned, broadcast}) {
+    auto ref = view->Contiguous()->Matmul(y);
+    fb.Reset();
+    auto result = view->Matmul(y);
+    EXPECT_EQ(fb.Count(LayoutEvent::kGateMaterialize), 1);
+    EXPECT_EQ(HostValues(result), HostValues(ref));
+  }
+}
+
+TEST_P(StridedOpsTest, CudaSliceBackwardReadsPhysicalGradientStrides) {
+  const auto device = GetDevice();
+  if (!device.IsCUDA()) {
+    GTEST_SKIP();
+  }
+  ViewModeGuard guard(ViewMode::kStrided);
+  auto &fb = LayoutFeedback::Instance();
+  auto carrier =
+      MakeTensor(Iota(5 * 7 * 35), {7, 5, 35}, device)->Transpose(0, 1);
+  auto check = [&](const Ptr &grad, int64_t step) {
+    // Both the shape carrier and the gradient can be non-dense. The
+    // result is always fresh and dense in the parent's logical order.
+    const Shape starts{1, 0, 2}, ends{5, 6, 2 + step * 16}, steps{2, 2, step};
+    const auto dy = HostValues(grad);
+    std::vector<float> expected(5 * 7 * 35, 0.f);
+    for (int i = 0; i < 2; ++i) {
+      for (int j = 0; j < 3; ++j) {
+        for (int k = 0; k < 16; ++k) {
+          expected[((1 + 2 * i) * 7 + 2 * j) * 35 + 2 + step * k] =
+              dy[(i * 3 + j) * 16 + k];
+        }
+      }
+    }
+    fb.Reset();
+    auto result = Dispatcher::Instance().Call<Ptr>(
+        {device.type(), "SliceBackward"}, grad, carrier, starts, ends, steps);
+    EXPECT_EQ(fb.Count(LayoutEvent::kGateMaterialize), 0);
+    EXPECT_TRUE(result->IsContiguous());
+    EXPECT_EQ(result->Dims(), carrier->Dims());
+    EXPECT_EQ(HostValues(result), expected);
+  };
+  const auto transposed = MakeTensor(Iota(3 * 2 * 20), {3, 2, 20}, device)
+                              ->Narrow(2, 1, 16)
+                              ->Transpose(0, 1);
+  check(transposed, 1);
+  check(transposed, 2);
+  check(MakeTensor(Iota(2 * 16 * 3), {2, 16, 3}, device)->Transpose(1, 2), 1);
+  check(MakeTensor(Iota(3 * 16), {1, 3, 16}, device)->Expand({2, 3, 16}), 1);
+  check(MakeTensor({-3.f}, {1, 1, 1}, device)->Expand({2, 3, 16}), 2);
+}
+
+TEST_P(StridedOpsTest, CudaStackBackwardReadsViewsIntoIndependentOutputs) {
+  const auto device = GetDevice();
+  if (!device.IsCUDA()) {
+    GTEST_SKIP();
+  }
+  ViewModeGuard guard(ViewMode::kStrided);
+  auto &fb = LayoutFeedback::Instance();
+  for (int parts : {2, 8, 9, 17}) {
+    SCOPED_TRACE(parts);
+    auto x = MakeTensor(Iota(parts * 4 * 8), {parts, 4, 8}, device)
+                 ->Narrow(2, 1, 6)
+                 ->Transpose(0, 1);
+    fb.Reset();
+    auto grads = Dispatcher::Instance().Call<std::vector<Ptr>>(
+        {device.type(), "StackBackward"}, Shape{4, 6}, int64_t{-2}, x);
+    EXPECT_EQ(fb.Count(LayoutEvent::kGateMaterialize), 0);
+    ASSERT_EQ(grads.size(), static_cast<size_t>(parts));
+    for (int i = 0; i < parts; ++i) {
+      EXPECT_EQ(grads[i]->Dims(), (Shape{4, 6}));
+      EXPECT_TRUE(grads[i]->IsContiguous());
+      EXPECT_FALSE(grads[i]->SharesStorage(*x));
+      if (i) {
+        EXPECT_FALSE(grads[i]->SharesStorage(*grads[0]));
+      }
+      EXPECT_EQ(
+          HostValues(grads[i]),
+          ReferenceGather(Iota(parts * 4 * 8), {4, 6}, {8, 1}, i * 32 + 1));
+    }
+  }
+  auto expand = MakeTensor(Iota(9), {3, 3, 1}, device)->Expand({3, 3, 2});
+  fb.Reset();
+  auto grads = Dispatcher::Instance().Call<std::vector<Ptr>>(
+      {device.type(), "StackBackward"}, Shape{3, 3}, int64_t{2}, expand);
+  EXPECT_EQ(fb.Count(LayoutEvent::kGateMaterialize), 0);
+  ASSERT_EQ(grads.size(), 2U);
+  EXPECT_EQ(HostValues(grads[0]), Iota(9));
+  EXPECT_EQ(HostValues(grads[1]), Iota(9));
+}
+
+TEST_P(StridedOpsTest, CudaRepeatInterleavePreservesLayoutAndReductionOrder) {
+  const auto device = GetDevice();
+  if (!device.IsCUDA()) {
+    GTEST_SKIP();
+  }
+  ViewModeGuard guard(ViewMode::kStrided);
+  auto &fb = LayoutFeedback::Instance();
+  const auto &dispatch = Dispatcher::Instance();
+  for (auto dt : {DataType::kFLOAT32, DataType::kBFLOAT16}) {
+    SCOPED_TRACE(static_cast<int>(dt));
+    auto make = [&](const Shape &shape) {
+      auto values = Iota(layout::NumElements(shape));
+      for (auto &v : values) {
+        v = static_cast<float>(static_cast<int>(v) % 17 - 8) / 4.f;
+      }
+      auto t = MakeTensor(values, shape, device);
+      return dt == t->Dtype() ? t : std::make_shared<Tensor>(t->To(dt));
+    };
+    auto host = [](const Ptr &t) {
+      return HostValues(
+          t->Dtype() == DataType::kFLOAT32
+              ? t
+              : std::make_shared<Tensor>(t->To(DataType::kFLOAT32)));
+    };
+    auto check = [&](const Ptr &x, int64_t dim, int64_t repeat) {
+      const auto dense = x->Contiguous();
+      const auto ref = dense->RepeatInterleave(repeat, dim);
+      auto shape = ref->Dims();
+      auto padded = shape;
+      padded.back() *= 2;
+      auto dy = make(padded)->Slice(-1, 0, padded.back(), 2);
+      const auto dx =
+          dispatch.Call<Ptr>({device.type(), "RepeatInterleaveBackward"},
+                             dy->Contiguous(), x->Dims(), dim);
+      fb.Reset();
+      auto y = x->RepeatInterleave(repeat, dim);
+      auto actual_dx = dispatch.Call<Ptr>(
+          {device.type(), "RepeatInterleaveBackward"}, dy, x->Dims(), dim);
+      EXPECT_EQ(fb.Count(LayoutEvent::kGateMaterialize), 0);
+      EXPECT_EQ(y->Dims(), shape);
+      EXPECT_EQ(actual_dx->Dims(), x->Dims());
+      EXPECT_EQ(host(y), host(ref));
+      EXPECT_EQ(host(actual_dx), host(dx));
+    };
+    check(make({4, 7, 3, 16})->Transpose(1, 2), 1, 4);
+    check(make({4, 7, 3, 17})->Narrow(3, 1, 16)->Transpose(1, 2), 1, 3);
+    check(make({4, 7, 3, 17})->Narrow(3, 0, 16)->Transpose(1, 2), 1, 2);
+    check(make({2, 3, 5})->Transpose(1, 2), 2, 5);
+    check(make({2, 1, 8})->Expand({2, 4, 8}), 0, 3);
+  }
+  auto empty =
+      std::make_shared<Tensor>(Shape{3, 0, 7}, DataType::kFLOAT32, device);
+  auto dx = dispatch.Call<Ptr>({device.type(), "RepeatInterleaveBackward"},
+                               empty, empty->Dims(), int64_t{1});
+  EXPECT_EQ(dx->Dims(), empty->Dims());
+  auto high = MakeTensor(Iota(6), {1, 1, 1, 1, 1, 1, 1, 2, 3}, device)
+                  ->Transpose(-1, -2);
+  fb.Reset();
+  auto actual = high->RepeatInterleave(2, 8);
+  EXPECT_EQ(fb.Count(LayoutEvent::kGateMaterialize), 1);
+  EXPECT_EQ(HostValues(actual),
+            HostValues(high->Contiguous()->RepeatInterleave(2, 8)));
 }
 
 TEST_P(StridedOpsTest, IrregularBatchMatmulMaterializesOnceAndChecksVersion) {
@@ -1219,6 +1743,74 @@ TEST_P(StridedOpsTest, CoalescedTiledTransposeSliceMaskAndStridedCopyParity) {
   }
 }
 
+TEST_P(StridedOpsTest, BroadcastBackwardAssignsAllLeftElements) {
+  const auto device = GetDevice();
+  if (device.type() != Device::DeviceType::kCUDA) {
+    GTEST_SKIP() << "CUDA broadcast reduction paths";
+  }
+  auto check = [&](const Shape &a, const Shape &b) {
+    auto values = Iota(layout::NumElements(a));
+    const auto stride_a = layout::ContiguousStrides(a);
+    const auto stride_b = layout::ContiguousStrides(b);
+    std::vector<float> reduced(layout::NumElements(b), 0.f);
+    auto rhs = Iota(layout::NumElements(b));
+    for (size_t i = 0; i < rhs.size(); ++i) {
+      rhs[i] = static_cast<float>(i % 9) - 4.f;
+    }
+    std::vector<float> expected(values.size());
+    for (size_t i = 0; i < values.size(); ++i) {
+      values[i] = i % 2 ? -1.f : 1.f;
+      size_t j = 0;
+      for (size_t d = 0; d < b.size(); ++d) {
+        const auto axis = d + a.size() - b.size();
+        if (b[d] != 1) {
+          j += (i / stride_a[axis] % a[axis]) * stride_b[d];
+        }
+      }
+      expected[i] = values[i] - rhs[j];
+      reduced[j] -= values[i];
+    }
+    auto fp = MakeTensor(values, a, device);
+    auto b_fp = MakeTensor(rhs, b, device);
+    EXPECT_EQ(HostValues(fp->Sub(b_fp)), expected);
+    auto bf = std::make_shared<Tensor>(fp->To(DataType::kBFLOAT16));
+    for (const auto &dy : {fp, bf}) {
+      const auto [da, db] = Dispatcher::Instance().Call<std::pair<Ptr, Ptr>>(
+          {device.type(), "SubBackward"}, dy, a, b);
+      EXPECT_EQ(da->Dims(), a);
+      EXPECT_EQ(db->Dims(), b);
+      EXPECT_EQ(da->Dtype(), dy->Dtype());
+      EXPECT_EQ(db->Dtype(), dy->Dtype());
+      EXPECT_EQ(
+          HostValues(std::make_shared<Tensor>(da->To(DataType::kFLOAT32))),
+          values);
+      EXPECT_EQ(
+          HostValues(std::make_shared<Tensor>(db->To(DataType::kFLOAT32))),
+          reduced);
+    }
+  };
+  // Padded equal shapes, histogram, scalar, varying tail, and block reduction.
+  check({1, 3, 7, 9}, {3, 7, 9});
+  check({3, 5, 7, 9}, {1, 5, 1, 9});
+  check({2, 3, 17}, {});
+  check({2, 3, 17, 97}, {3, 17, 97});
+  check({3, 5, 7, 9}, {1, 5, 1, 1});
+  check({2, 1, 3, 1, 2, 1, 5, 7}, {1, 1, 3, 1, 1, 1, 1, 7});
+  // Alternating broadcast runs above rank eight and singleton padding.
+  check({2, 2, 2, 2, 2, 2, 2, 2, 2, 2}, {1, 2, 1, 2, 1, 2, 1, 2, 1, 2});
+  check({2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2}, {2, 1, 2, 1, 2, 1, 2, 1, 2, 1});
+  Shape padded(128, 1);
+  padded[2] = 3;
+  padded[127] = 5;
+  check(padded, {5});
+  check(Shape(128, 1), {});
+  // These use 128-thread blocks and straddle the distinct-row boundary.
+  for (int64_t width : {127, 128, 129}) {
+    check({34, 3, width}, {34, 1, width});
+  }
+  check({2, 34, 3, 128}, {1, 34, 1, 128});
+}
+
 TEST_P(StridedOpsTest, FastPathDispatchAndVectorizedKernelParity) {
   const Device device = GetDevice();
   const auto &dispatcher = Dispatcher::Instance();
@@ -1262,8 +1854,8 @@ TEST_P(StridedOpsTest, FastPathDispatchAndVectorizedKernelParity) {
     }
   }
 
-  // 3. LinearForward (BiasCopy 2D vec4 + scalar), LinearBackwardBias (single-
-  //    stage and multi-split coalesced reduction), and LayerNormBackward.
+  // 3. LinearForward (BiasCopy 2D vec4 + scalar), LinearBackwardBias,
+  //    and LayerNormBackward for both short and long row reductions.
   std::vector<DataType> dtypes{DataType::kFLOAT32};
   if (!device.IsCPU()) {
     dtypes.push_back(DataType::kBFLOAT16);
@@ -1491,6 +2083,1216 @@ TEST_P(StridedOpsTest, FastPathDispatchAndVectorizedKernelParity) {
                                            ref_acc, 3e-2f);
     }
   }
+}
+
+TEST_P(StridedOpsTest, MixedAddRowsPreservesPromotionAndOffsets) {
+  const auto device = GetDevice();
+  if (device.type() != Device::DeviceType::kCUDA) {
+    GTEST_SKIP() << "Mixed row addition requires CUDA";
+  }
+  auto check = [&](const Shape &a, const Shape &b) {
+    auto values = Iota(layout::NumElements(a) + 1);
+    for (float &v : values) {
+      v = std::sin(.23f * v);
+    }
+    const auto base = MakeTensor(values, {layout::NumElements(a) + 1}, device);
+    const auto x = std::make_shared<Tensor>(base->To(DataType::kBFLOAT16))
+                       ->Narrow(0, 1, layout::NumElements(a))
+                       ->View(a);
+    auto offsets = Iota(layout::NumElements(b) + 1);
+    for (float &v : offsets) {
+      v = std::cos(.41f * v);
+    }
+    const auto bias = MakeTensor(offsets, {layout::NumElements(b) + 1}, device)
+                          ->Narrow(0, 1, layout::NumElements(b))
+                          ->View(b);
+    const auto ref =
+        std::make_shared<Tensor>(x->To(DataType::kFLOAT32))->Add(bias);
+    const auto actual = x->Add(bias);
+    EXPECT_EQ(actual->Dims(), a);
+    EXPECT_EQ(actual->Dtype(), DataType::kFLOAT32);
+    EXPECT_FALSE(actual->SharesStorage(*x));
+    EXPECT_FALSE(actual->SharesStorage(*bias));
+    EXPECT_EQ(HostValues(actual), HostValues(ref));
+  };
+  check({4, 64, 768}, {768});
+  check({2, 3, 257}, {1, 3, 257});
+  check({2, 3, 57}, {2, 1, 57});
+  check({7, 31}, {31});
+}
+
+TEST_P(StridedOpsTest, CudaUnaryReadsStridedInputAndCotangentDirectly) {
+  const auto device = GetDevice();
+  if (device.type() != Device::DeviceType::kCUDA) {
+    GTEST_SKIP() << "Direct strided unary kernels require CUDA";
+  }
+  auto vals = Iota(120);
+  for (auto &v : vals) {
+    v = .25f + std::abs(std::sin(v * .13f));
+  }
+  auto x = MakeTensor(vals, {4, 5, 6}, device);
+  auto &feedback = LayoutFeedback::Instance();
+  const auto &dispatcher = Dispatcher::Instance();
+  for (const auto &view : LayoutZoo()) {
+    SCOPED_TRACE(view.name);
+    auto src = view.make(x);
+    auto dy = src->Slice(-1, 0, 1)->Expand(src->Dims());
+    auto ref_input = layout::CloneContiguous(src);
+    auto ref_grad = layout::CloneContiguous(dy);
+    auto expected = dispatcher.Call<Ptr>({device.type(), "SinBackward"},
+                                         ref_grad, ref_input);
+    feedback.Reset();
+    auto y = src->Neg();
+    auto dx = dispatcher.Call<Ptr>({device.type(), "SinBackward"}, dy, src);
+    EXPECT_EQ(feedback.Count(LayoutEvent::kGateMaterialize), 0);
+    EXPECT_EQ(HostValues(y), HostValues(ref_input->Neg()));
+    EXPECT_EQ(HostValues(dx), HostValues(expected));
+  }
+  auto source = x->Transpose(0, 1);
+  auto dy = x->Narrow(0, 1, 1)->Expand(x->Dims())->Transpose(0, 1);
+  feedback.Reset();
+  auto dx = dispatcher.Call<Ptr>({device.type(), "NegBackward"}, dy);
+  EXPECT_EQ(feedback.Count(LayoutEvent::kGateMaterialize), 0);
+  EXPECT_EQ(HostValues(dx), HostValues(layout::CloneContiguous(dy)->Neg()));
+  ViewModeGuard legacy(ViewMode::kLegacy);
+  feedback.Reset();
+  auto y = source->Neg();
+  EXPECT_EQ(feedback.Count(LayoutEvent::kGateMaterialize), 1);
+  EXPECT_EQ(HostValues(y), HostValues(layout::CloneContiguous(source)->Neg()));
+}
+
+TEST_P(StridedOpsTest, CudaScalarReadsStridedArgumentsWithoutCopies) {
+  const auto device = GetDevice();
+  if (!device.IsCUDA()) {
+    GTEST_SKIP();
+  }
+  ViewModeGuard guard(ViewMode::kStrided);
+  const auto &dispatcher = Dispatcher::Instance();
+  auto &fb = LayoutFeedback::Instance();
+  for (auto dtype : {DataType::kFLOAT32, DataType::kBFLOAT16}) {
+    auto base = MakeTensor(Iota(7 * 19, -60.f), {7, 19}, device);
+    if (dtype != base->Dtype()) {
+      base = std::make_shared<Tensor>(base->To(dtype));
+    }
+    auto host = [](const Ptr &x) {
+      return HostValues(
+          x->Dtype() == DataType::kFLOAT32
+              ? x
+              : std::make_shared<Tensor>(x->To(DataType::kFLOAT32)));
+    };
+    for (auto view : {base->Transpose(0, 1), base->Slice(1, 1, 18, 3),
+                      base->Narrow(0, 2, 1)->Expand({7, 19})}) {
+      auto dense = view->Contiguous();
+      const auto version = base->Version();
+      for (const auto *name :
+           {"EqualsScalarForward", "LtScalarForward", "LeScalarForward",
+            "GtScalarForward", "GeScalarForward", "AddScalarForward",
+            "AddScalarBackward", "MulScalarForward", "MulScalarBackward"}) {
+        SCOPED_TRACE(name);
+        const auto ref =
+            dispatcher.Call<Ptr>({device.type(), name}, dense, 1.5f);
+        fb.Reset();
+        const auto result =
+            dispatcher.Call<Ptr>({device.type(), name}, view, 1.5f);
+        EXPECT_EQ(fb.Count(LayoutEvent::kGateMaterialize), 0);
+        EXPECT_EQ(result->Dims(), view->Dims());
+        EXPECT_EQ(result->Dtype(), ref->Dtype());
+        EXPECT_EQ(host(result), host(ref));
+        EXPECT_EQ(base->Version(), version);
+      }
+    }
+  }
+}
+
+TEST_P(StridedOpsTest, CudaValueHeadsRepeatBeforeTransposeHasSameAdjoint) {
+  const auto device = GetDevice();
+  if (!device.IsCUDA()) {
+    GTEST_SKIP();
+  }
+  ViewModeGuard guard(ViewMode::kStrided);
+  constexpr int64_t b = 3, t = 7, kv = 5, d = 8, r = 4;
+  auto input = MakeTensor(Iota(b * t * kv * d * 3), {b, t, 3 * kv * d}, device);
+  auto v = input->Narrow(2, kv * d, kv * d)->View({b, t, kv, d});
+  auto x = v->Detach()->RequiresGrad();
+  auto y = v->Contiguous()->Detach()->RequiresGrad();
+  auto reference = y->Transpose(1, 2)
+                       ->View({b, kv, 1, t, d})
+                       ->RepeatInterleave(r, 2)
+                       ->View({b, kv * r, t, d});
+  auto result = x->RepeatInterleave(r, 2)->Transpose(1, 2);
+  EXPECT_EQ(HostValues(result), HostValues(reference));
+  auto dy =
+      MakeTensor(Iota(b * t * kv * r * d, -3.f), {b, t, kv * r, d}, device)
+          ->Transpose(1, 2);
+  reference->Backward(dy->Contiguous());
+  result->Backward(dy);
+  ASSERT_TRUE(x->grad() && y->grad());
+  EXPECT_EQ(HostValues(x->grad()), HostValues(y->grad()));
+}
+
+TEST_P(StridedOpsTest, CudaBinaryReadsViewsWithoutStagingGradients) {
+  const auto device = GetDevice();
+  if (device.type() != Device::DeviceType::kCUDA) {
+    GTEST_SKIP() << "Direct strided binary reads require CUDA";
+  }
+  using Pair = std::pair<Ptr, Ptr>;
+  const auto &dispatch = Dispatcher::Instance();
+  auto &feedback = LayoutFeedback::Instance();
+  auto host = [](const Ptr &t) {
+    return HostValues(std::make_shared<Tensor>(t->To(DataType::kFLOAT32)));
+  };
+  auto compare = [&](const Ptr &a, const Ptr &b, const Ptr &dy) {
+    ASSERT_FALSE(a->IsContiguous());
+    ASSERT_FALSE(b->IsContiguous());
+    const auto x = layout::CloneContiguous(a);
+    const auto y = layout::CloneContiguous(b);
+    const auto g = layout::CloneContiguous(dy);
+    for (const std::string op : {"Add", "Sub", "Mul", "Div"}) {
+      SCOPED_TRACE(op);
+      const auto fwd = op + "Forward";
+      const auto bwd = op + "Backward";
+      auto backward = [&](const Ptr &grad, const Ptr &left, const Ptr &right) {
+        if (op == "Add" || op == "Sub") {
+          return dispatch.Call<Pair>({device.type(), bwd}, grad, left->Dims(),
+                                     right->Dims());
+        }
+        return dispatch.Call<Pair>({device.type(), bwd}, grad, left, right);
+      };
+      const auto expected = dispatch.Call<Ptr>({device.type(), fwd}, x, y);
+      const auto [gx, gy] = backward(g, x, y);
+      feedback.Reset();
+      const auto out = dispatch.Call<Ptr>({device.type(), fwd}, a, b);
+      const auto [da, db] = backward(dy, a, b);
+      EXPECT_EQ(feedback.Count(LayoutEvent::kGateMaterialize), 0);
+      EXPECT_EQ(out->Dims(), a->Dims());
+      EXPECT_EQ(da->Dims(), a->Dims());
+      EXPECT_EQ(db->Dims(), b->Dims());
+      EXPECT_EQ(out->Dtype(), expected->Dtype());
+      EXPECT_EQ(da->Dtype(), gx->Dtype());
+      EXPECT_EQ(db->Dtype(), gy->Dtype());
+      EXPECT_EQ(host(out), host(expected));
+      EXPECT_EQ(host(da), host(gx));
+      EXPECT_EQ(host(db), host(gy));
+    }
+  };
+  // Small exact binary values isolate indexing from atomic reduction order.
+  auto make = [&](const Shape &shape, DataType dtype, bool positive) {
+    auto values = Iota(layout::NumElements(shape));
+    for (size_t i = 0; i < values.size(); ++i) {
+      values[i] = i % 5 < 2 ? 1.f : (positive ? 2.f : -1.f);
+    }
+    auto p = MakeTensor(values, shape, device);
+    return dtype == DataType::kFLOAT32 ? p
+                                       : std::make_shared<Tensor>(p->To(dtype));
+  };
+  for (auto dtype : {DataType::kFLOAT32, DataType::kBFLOAT16}) {
+    auto a = make({3, 4, 15}, dtype, false)->Slice(2, 1, 15, 2);
+    auto dy = make({4, 3, 7}, dtype, false)->Transpose(0, 1);
+    auto b = make({3, 1, 15}, dtype, true)->Slice(2, 1, 15, 2);
+    auto expanded = b->Expand(a->Dims());
+    compare(a, expanded, dy);
+    // A dense upstream gradient does not imply dense saved operands.
+    compare(a, expanded, layout::CloneContiguous(dy));
+    compare(a, b, dy);
+    compare(a, b->Narrow(2, 2, 1), dy);
+    // More than 4096 logical B elements with a wide, physically gapped row.
+    auto wide = make({34, 3, 259}, dtype, false)->Slice(2, 1, 259, 2);
+    auto row = make({34, 1, 259}, dtype, true)->Slice(2, 1, 259, 2);
+    compare(wide, row, make({3, 34, 129}, dtype, false)->Transpose(0, 1));
+    if (dtype == DataType::kBFLOAT16) {
+      auto fp = make({4, 3, 7}, DataType::kFLOAT32, false)->Transpose(0, 1);
+      compare(a, b, fp);
+      compare(fp, b, dy);
+    }
+  }
+  auto v = make({4, 7}, DataType::kFLOAT32, true)->Transpose(0, 1);
+  auto high = v->View({1, 1, 1, 1, 1, 1, 1, 7, 4});
+  const auto ref = layout::CloneContiguous(v);
+  const auto values = host(ref->Mul(ref));
+  feedback.Reset();
+  auto out = high->Mul(high);
+  EXPECT_EQ(feedback.Count(LayoutEvent::kGateMaterialize), 2);
+  EXPECT_EQ(host(out), values);
+  ViewModeGuard legacy(ViewMode::kLegacy);
+  feedback.Reset();
+  auto fallback = v->Mul(v);
+  EXPECT_EQ(feedback.Count(LayoutEvent::kGateMaterialize), 2);
+  EXPECT_EQ(host(fallback), values);
+}
+
+TEST_P(StridedOpsTest, CudaCastReadsViewsAndReportsHighRankFallback) {
+  const auto device = GetDevice();
+  if (device.type() != Device::DeviceType::kCUDA) {
+    GTEST_SKIP() << "Direct strided Cast requires CUDA";
+  }
+  auto values = Iota(120, -60.f);
+  for (auto &v : values) {
+    v *= .137f;
+  }
+  auto fp = MakeTensor(values, {4, 5, 6}, device);
+  auto bf = std::make_shared<Tensor>(fp->To(DataType::kBFLOAT16));
+  auto compare = [](const Ptr &x, DataType dtype, bool fallback) {
+    const auto contiguous = layout::CloneContiguous(x);
+    const auto ref = std::make_shared<Tensor>(contiguous->To(dtype));
+    auto &feedback = LayoutFeedback::Instance();
+    feedback.Reset();
+    const auto y = std::make_shared<Tensor>(x->To(dtype));
+    EXPECT_EQ(feedback.Count(LayoutEvent::kGateMaterialize), fallback ? 1 : 0);
+    EXPECT_EQ(y->Dims(), x->Dims());
+    EXPECT_EQ(y->Dtype(), dtype);
+    EXPECT_TRUE(y->IsContiguous());
+    EXPECT_FALSE(y->SharesStorage(*x));
+    auto host = [](const Ptr &t) {
+      return HostValues(std::make_shared<Tensor>(t->To(DataType::kFLOAT32)));
+    };
+    EXPECT_EQ(host(y), host(ref));
+  };
+  for (const auto &view : LayoutZoo()) {
+    SCOPED_TRACE(view.name);
+    compare(view.make(fp), DataType::kBFLOAT16, false);
+    compare(view.make(bf), DataType::kFLOAT32, false);
+    compare(view.make(fp), DataType::kINT64, false);
+  }
+  auto rank8 = fp->View({1, 1, 1, 1, 1, 4, 5, 6})->Transpose(5, 7);
+  compare(rank8, DataType::kBFLOAT16, false);
+  compare(rank8->Unsqueeze(0), DataType::kBFLOAT16, true);
+  ViewModeGuard legacy(ViewMode::kLegacy);
+  compare(rank8, DataType::kBFLOAT16, true);
+}
+
+TEST_P(StridedOpsTest, AdamIdleVectorsMatchUnalignedUpdates) {
+  const auto device = GetDevice();
+  if (!device.IsCUDA()) {
+    GTEST_SKIP() << "CUDA Adam vector path";
+  }
+  constexpr int64_t n = 25;
+  std::vector<float> p(n, 1.f), g(n), state(n);
+  // Entirely idle, signed zeros, subnormal parameters, live momentum,
+  // new gradients, a mixed vector and the scalar tail.
+  p[1] = -1.f;
+  p[4] = -0.f;
+  p[5] = 0.f;
+  p[6] = std::numeric_limits<float>::denorm_min();
+  p[7] = -p[6];
+  g[8] = state[9] = -0.f;
+  for (int i = 12; i < 16; ++i) {
+    state[i] = 1.f;
+  }
+  for (int i : {16, 17, 18, 19, 21, 24}) {
+    g[i] = 1.f;
+  }
+  auto run = [&](int64_t offset, float lr, float eps, int64_t step) {
+    auto make = [&](const std::vector<float> &values) {
+      std::vector<float> storage(offset, 0.f);
+      storage.insert(storage.end(), values.begin(), values.end());
+      return MakeTensor(storage, {n + offset}, device)->Narrow(0, offset, n);
+    };
+    auto param = make(p), grad = make(g), m = make(state), v = make(state);
+    const auto version = param->Version();
+    Dispatcher::Instance().Call<void>({device.type(), "AdamAccumulateGrad"},
+                                      grad, param, m, v, lr, .5f, .5f, eps,
+                                      step);
+    EXPECT_EQ(param->Version(), version + 1);
+    auto result = HostValues(param);
+    for (const auto &tensor : {m, v}) {
+      auto values = HostValues(tensor);
+      result.insert(result.end(), values.begin(), values.end());
+    }
+    return result;
+  };
+  auto check = [&](float lr, float eps, int64_t step) {
+    const auto aligned = run(0, lr, eps, step);
+    const auto scalar = run(1, lr, eps, step);
+    EXPECT_EQ(std::memcmp(aligned.data(), scalar.data(),
+                          scalar.size() * sizeof(float)),
+              0);
+  };
+  check(.5f, 1.f, 1);
+  check(.5f, 0.f, 1);
+  check(.5f, 1.f, 0);
+  check(std::numeric_limits<float>::max(), std::numeric_limits<float>::min(),
+        1);
+}
+
+TEST_P(StridedOpsTest, MixedResidualPreservesValuesOwnershipAndHooks) {
+  const auto device = GetDevice();
+  if (device.type() != Device::DeviceType::kCUDA) {
+    GTEST_SKIP() << "Mixed residual path requires CUDA";
+  }
+  auto data = Iota(16 * 32 + 1);
+  for (float &v : data) {
+    v = std::sin(.23f * v);
+  }
+  auto base = MakeTensor(data, {513}, device);
+  auto a = base->Narrow(0, 1, 511);
+  auto b = std::make_shared<Tensor>(base->To(DataType::kBFLOAT16))
+               ->Narrow(0, 1, 511);
+  auto ref = a->Add(std::make_shared<Tensor>(b->To(DataType::kFLOAT32)));
+  EXPECT_EQ(HostValues(a->Add(b)), HostValues(ref));
+  EXPECT_EQ(HostValues(b->Add(a)), HostValues(ref));
+
+  enum class Mode { kNormal, kObserveAdd, kInstallHookFromFirstBranch };
+  auto run = [&](Mode mode) {
+    auto x = base->Narrow(0, 0, 512)->View({16, 32})->Detach()->RequiresGrad();
+    auto w = MakeTensor(Iota(32 * 32, -3.f), {32, 32}, device)->RequiresGrad();
+    AutocastGuard ac(device.type(), DataType::kBFLOAT16);
+    auto projection = std::make_shared<autograd::Linear>()->Apply({x, w})[0];
+    const bool install = mode == Mode::kInstallHookFromFirstBranch;
+    auto first = install ? x->Mul(1.f) : x;
+    auto y = first->Add(projection);
+    ac.Disable();
+    bool observed = false;
+    if (mode == Mode::kObserveAdd) {
+      y->grad_fn()->RegisterBackwardPostHook(
+          [&](auto *, const auto &grads, const auto &) {
+            observed = true;
+            EXPECT_EQ(grads[0]->Dtype(), DataType::kFLOAT32);
+            EXPECT_EQ(grads[1]->Dtype(), DataType::kFLOAT32);
+            EXPECT_FALSE(grads[0]->SharesStorage(*grads[1]));
+          });
+    } else if (install) {
+      first->grad_fn()->RegisterBackwardPreHook([&](auto *, const auto &) {
+        projection->grad_fn()->RegisterBackwardPreHook(
+            [&](auto *, const auto &grads) {
+              observed = true;
+              EXPECT_EQ(grads[0]->Dtype(), DataType::kFLOAT32);
+            });
+      });
+    }
+    auto dy = MakeTensor(Iota(512, -1.f), {16, 32}, device);
+    y->Mul(.37f)->Backward(dy);
+    EXPECT_EQ(observed, mode != Mode::kNormal);
+    EXPECT_EQ(HostValues(dy), Iota(512, -1.f));
+    return std::make_pair(HostValues(x->grad()), HostValues(w->grad()));
+  };
+  const auto expected = run(Mode::kObserveAdd);
+  EXPECT_EQ(run(Mode::kNormal), expected);
+  EXPECT_EQ(run(Mode::kInstallHookFromFirstBranch), expected);
+}
+
+TEST_P(StridedOpsTest, NewGELUMatchesComposedBackwardAndPreservesHooks) {
+  const auto device = GetDevice();
+  if (device.type() != Device::DeviceType::kCUDA) {
+    GTEST_SKIP() << "NewGELU fusion requires CUDA";
+  }
+  auto &dispatcher = Dispatcher::Instance();
+  ASSERT_TRUE(dispatcher.HasKernel({device.type(), "NewGELUForward"}));
+  ASSERT_TRUE(dispatcher.HasKernel({device.type(), "NewGELUBackward"}));
+  auto empty = MakeTensor({}, {0, 3}, device);
+  ExpectZeros(dispatcher.Call<Ptr>({device.type(), "NewGELUForward"}, empty),
+              {0, 3});
+  ExpectZeros(
+      dispatcher.Call<Ptr>({device.type(), "NewGELUBackward"}, empty, empty),
+      {0, 3});
+
+  for (auto dtype : {DataType::kFLOAT32, DataType::kBFLOAT16}) {
+    SCOPED_TRACE(static_cast<int>(dtype));
+    auto values = Iota(3 * 1025 + 1);
+    for (auto &v : values) {
+      v = 6.f * std::sin(v * .03125f);
+    }
+    const auto input =
+        std::make_shared<Tensor>(MakeTensor(values, {3076}, device)->To(dtype))
+            ->Narrow(0, 1, 3075)
+            ->View({3, 1025});
+    const auto dy =
+        MakeTensor(Iota(3075, -1537.f), {1025, 3}, device)->Transpose(0, 1);
+    if (dtype == DataType::kBFLOAT16) {
+      EXPECT_FALSE(autograd::FusedNewGELU::Supports(*input));
+    }
+    EXPECT_FALSE(autograd::FusedNewGELU::Supports(*input->Transpose(0, 1)));
+
+    auto run = [&](bool hook, const Ptr &grad) {
+      auto x = input->Detach()->RequiresGrad();
+      auto m = std::make_shared<nn::NewGELU>();
+      bool seen = false;
+      if (hook) {
+        m->RegisterBackwardPostHook(
+            [&](auto *, const auto &grads, const auto &) {
+              seen = true;
+              EXPECT_EQ(grads.size(), 2);
+            });
+      }
+      AutocastGuard ac(device.type(), DataType::kBFLOAT16);
+      if (dtype == DataType::kFLOAT32) {
+        ac.Disable();
+      }
+      auto y = (*m)({x})[0];
+      EXPECT_EQ(y->Dtype(), DataType::kFLOAT32);
+      if (autograd::FusedNewGELU::Supports(*x)) {
+        EXPECT_EQ(dynamic_cast<autograd::FusedNewGELU *>(y->grad_fn().get()) !=
+                      nullptr,
+                  !hook);
+      }
+      ac.Disable();
+      if (grad->Dtype() == y->Dtype()) {
+        y->Backward(grad);
+      } else {
+        // Simulate a low-precision downstream node. Tensor::Backward
+        // requires matching dtypes only at the public graph root.
+        y->grad_fn()->ExecuteBackwardGraph(grad, y->output_idx());
+      }
+      EXPECT_EQ(seen, hook);
+      auto dx = std::make_shared<Tensor>(x->grad()->To(DataType::kFLOAT32));
+      return std::make_pair(HostValues(y), HostValues(dx));
+    };
+    auto low = std::make_shared<Tensor>(dy->To(DataType::kBFLOAT16));
+    for (const auto &grad : {dy, low}) {
+      EXPECT_EQ(run(false, grad), run(true, grad));
+    }
+  }
+}
+
+TEST_P(StridedOpsTest, ParameterGradientsPreserveWarpAndRowOrder) {
+  const auto device = GetDevice();
+  if (device.type() != Device::DeviceType::kCUDA) {
+    GTEST_SKIP();
+  }
+  constexpr int64_t width = 26;
+  auto w = MakeTensor(std::vector<float>(width, 1.f), {width}, device);
+  auto b = MakeTensor(std::vector<float>(width, 0.f), {width}, device);
+  using Triple = std::tuple<Ptr, Ptr, Ptr>;
+  auto &dispatch = Dispatcher::Instance();
+  for (const int64_t rows : {31, 255, 256, 257, 1025}) {
+    SCOPED_TRACE(rows);
+    auto values = Iota(rows * width);
+    auto grad = values;
+    std::vector<float> db(width), dw(width);
+    for (int64_t col = 0; col < width; col++) {
+      float lanes[256]{};
+      const float sign = col % 2 ? 1.f : -1.f;
+      for (int64_t row = 0; row < rows; row++) {
+        const auto i = row * width + col;
+        values[i] = sign;
+        grad[i] = std::sin(.053f * i) * .017f;
+        lanes[row % 256] += grad[i];
+      }
+      for (int base = 0; base < 256; base += 32) {
+        for (int stride = 1; stride < 32; stride *= 2) {
+          for (int i = base; i < base + 32; i += 2 * stride) {
+            lanes[i] += lanes[i + stride];
+          }
+        }
+        db[col] += lanes[base];
+      }
+      dw[col] = sign * db[col];
+    }
+    const Shape shape{1, rows, width};
+    auto x = MakeTensor(values, shape, device);
+    auto dy = MakeTensor(grad, shape, device);
+    EXPECT_EQ(HostValues(autograd::linear::BackwardBias(dy, width)), db);
+    // Alternating -1 and +1 give exactly zero mean and unit variance.
+    auto [y, m, s] = dispatch.Call<Triple>({device.type(), "LayerNormForward"},
+                                           x, w, b, 0.f);
+    auto [dx, gw, gb] = dispatch.Call<Triple>(
+        {device.type(), "LayerNormBackward"}, x, w, b, m, s, dy);
+    EXPECT_EQ(HostValues(gb), db);
+    EXPECT_EQ(HostValues(gw), dw);
+  }
+}
+
+TEST_P(StridedOpsTest, LayerNormReadsIndependentLayoutsWithoutPacking) {
+  const auto device = GetDevice();
+  if (device.type() != Device::DeviceType::kCUDA) {
+    GTEST_SKIP();
+  }
+  using Triple = std::tuple<Ptr, Ptr, Ptr>;
+  auto &dispatch = Dispatcher::Instance();
+  constexpr int64_t c = 67;
+  for (const auto t : {3, 5, 33}) {
+    // The longer input requires multiple passes over the token rows.
+    constexpr int64_t n = 17;
+    auto raw = Iota(n * t * (2 * c + 1));
+    for (auto &v : raw) {
+      v = std::sin(v * .07f);
+    }
+    auto x = MakeTensor(raw, {t, n, 2 * c + 1}, device)
+                 ->Slice(2, 1, 2 * c + 1, 2)
+                 ->Transpose(0, 1);
+    auto dy =
+        MakeTensor(Iota(n * t * c, -.3f), {n, c, t}, device)->Transpose(1, 2);
+    auto w = MakeTensor(Iota(2 * (c + 1)), {2 * (c + 1)}, device)
+                 ->Slice(0, 1, 2 * (c + 1), 2);
+    auto b =
+        MakeTensor(Iota(2 * c, -1.f), {2 * c}, device)->Slice(0, 0, 2 * c, 2);
+    if (t == 5) {
+      // The generic reader also accepts a column parameter and flattened dY.
+      w = w->Unsqueeze(1);
+      dy = MakeTensor(Iota(n * t * c, -.3f), {c, n * t}, device)
+               ->Transpose(0, 1);
+    }
+    auto plain = layout::CloneContiguous(x);
+    auto weights = layout::CloneContiguous(w);
+    auto bias = layout::CloneContiguous(b);
+    auto [y0, m0, s0] = dispatch.Call<Triple>(
+        {device.type(), "LayerNormForward"}, plain, weights, bias, 1.e-5f);
+    auto [dx0, dw0, db0] = dispatch.Call<Triple>(
+        {device.type(), "LayerNormBackward"}, plain, weights, bias, m0, s0,
+        layout::CloneContiguous(dy));
+    auto m = layout::CloneContiguous(m0->Transpose(0, 1))->Transpose(0, 1);
+    auto s = layout::CloneContiguous(s0->Transpose(0, 1))->Transpose(0, 1);
+    for (const auto &view : {x, dy, w, b, m, s}) {
+      ASSERT_FALSE(view->IsContiguous());
+    }
+    LayoutFeedback::Instance().Reset();
+    auto [y, mean, rstd] = dispatch.Call<Triple>(
+        {device.type(), "LayerNormForward"}, x, w, b, 1.e-5f);
+    auto [dx, dw, db] = dispatch.Call<Triple>(
+        {device.type(), "LayerNormBackward"}, x, w, b, m, s, dy);
+    EXPECT_EQ(LayoutFeedback::Instance().Count(LayoutEvent::kGateMaterialize),
+              0);
+    EXPECT_EQ(HostValues(y), HostValues(y0));
+    EXPECT_EQ(HostValues(mean), HostValues(m0));
+    EXPECT_EQ(HostValues(rstd), HostValues(s0));
+    EXPECT_EQ(HostValues(dx), HostValues(dx0));
+    EXPECT_EQ(HostValues(dw), HostValues(dw0));
+    EXPECT_EQ(HostValues(db), HostValues(db0));
+    EXPECT_EQ(HostValues(dw).back(), 0.f);
+  }
+}
+
+TEST_P(StridedOpsTest, LayerNormEmptyRowsAndZeroFeatures) {
+  const auto device = GetDevice();
+  if (device.type() != Device::DeviceType::kCUDA) {
+    GTEST_SKIP();
+  }
+  using Triple = std::tuple<Ptr, Ptr, Ptr>;
+  auto &dispatch = Dispatcher::Instance();
+  auto w = MakeTensor(Iota(5), {5}, device);
+  auto b = MakeTensor(Iota(5), {5}, device);
+  for (const auto &shape : {Shape{0, 3, 5}, Shape{2, 0, 5}, Shape{2, 3, 0}}) {
+    auto x = MakeTensor({}, shape, device);
+    auto [y, m, s] = dispatch.Call<Triple>({device.type(), "LayerNormForward"},
+                                           x, w, b, 1.e-5f);
+    ExpectZeros(y, shape);
+    for (const auto &stats : {m, s}) {
+      ASSERT_EQ(stats->Dims(), (Shape{shape[0], shape[1]}));
+      if (stats->NumElements()) {
+        for (float value : HostValues(stats)) {
+          EXPECT_TRUE(std::isnan(value));
+        }
+      }
+    }
+    auto [dx, dw, db] = dispatch.Call<Triple>(
+        {device.type(), "LayerNormBackward"}, x, w, b, m, s, y);
+    ExpectZeros(dx, shape);
+    ExpectZeros(dw, {5});
+    ExpectZeros(db, {5});
+  }
+}
+
+TEST_P(StridedOpsTest, RMSNormStridedRowsAndUpstreamGradientMatchAdjoint) {
+  const auto device = GetDevice();
+  constexpr float eps = 1.e-5f;
+  if (device.type() == Device::DeviceType::kCUDA) {
+    ASSERT_TRUE(Dispatcher::Instance().HasKernel(
+        {device.type(), "StridedRMSNormForward"}));
+    ASSERT_TRUE(Dispatcher::Instance().HasKernel(
+        {device.type(), "StridedRMSNormBackward"}));
+  }
+  // Odd feature widths, an interleaved slice with nonzero offset, a
+  // leading permutation, multi-split dWeight, and a full hidden row.
+  for (const Shape &shape :
+       {Shape{3, 5, 7}, Shape{17, 9, 65}, Shape{1, 1, 2048}}) {
+    const auto b = shape[0], t = shape[1], c = shape[2];
+    SCOPED_TRACE(c);
+    auto raw = Iota(b * t * (2 * c + 1));
+    auto upstream = Iota(b * t * c);
+    auto weights = Iota(c);
+    for (auto &v : raw) {
+      v = std::sin(v * .213f);
+    }
+    for (auto &v : upstream) {
+      v = std::cos(v * .081f);
+    }
+    for (auto &v : weights) {
+      v = .6f + std::sin(v * .72f);
+    }
+    auto norm = std::make_shared<nn::RMSNorm>(c, eps, device);
+    const auto weight = norm->parameter(nn::RMSNorm::kParamWeightName);
+    {
+      autograd::NoGradGuard guard;
+      weight->CopyFrom(MakeTensor(weights, {c}, device));
+    }
+    auto x = MakeTensor(raw, {b, t, 2 * c + 1}, device)
+                 ->Slice(2, 1, 2 * c + 1, 2)
+                 ->Transpose(0, 1)
+                 ->Detach()
+                 ->RequiresGrad();
+    auto dy = MakeTensor(upstream, shape, device)->Transpose(0, 1);
+    ASSERT_FALSE(x->IsContiguous());
+    const bool direct = autograd::StridedRMSNorm::Supports(*x, *weight);
+    LayoutFeedback::Instance().Reset();
+    auto y = (*norm)({x})[0];
+    ASSERT_EQ(y->Dims(), x->Dims());
+    y->Backward(dy);
+    if (direct) {
+      EXPECT_EQ(LayoutFeedback::Instance().Count(LayoutEvent::kGateMaterialize),
+                0);
+    }
+    std::vector<float> ref_y(b * t * c), ref_dx(b * t * c), ref_dw(c);
+    for (int64_t r = 0; r < b * t; ++r) {
+      const int64_t src = (r % b) * t + r / b;
+      auto value = [&](int64_t j) {
+        return static_cast<double>(raw[src * (2 * c + 1) + 2 * j + 1]);
+      };
+      double squares = 0., dot = 0.;
+      for (int64_t j = 0; j < c; ++j) {
+        squares += value(j) * value(j);
+        dot += value(j) * upstream[src * c + j] * weights[j];
+      }
+      const double inv = 1. / std::sqrt(squares / c + eps);
+      for (int64_t j = 0; j < c; ++j) {
+        const double g = upstream[src * c + j];
+        ref_y[r * c + j] = value(j) * inv * weights[j];
+        ref_dx[r * c + j] =
+            inv * (g * weights[j] - value(j) * inv * inv * dot / c);
+        ref_dw[j] += g * value(j) * inv;
+      }
+    }
+    ASSERT_TRUE(x->grad() && weight->grad());
+    test::ExpectTensorNear(y, ref_y, 3.e-5f);
+    test::ExpectTensorNear(x->grad(), ref_dx, 3.e-5f);
+    test::ExpectTensorNear(weight->grad(), ref_dw, 1.e-4f);
+  }
+}
+
+TEST_P(StridedOpsTest, RMSNormCachedAndPackedMatchStridedReductionOrder) {
+  const auto device = GetDevice();
+  if (device.type() != Device::DeviceType::kCUDA) {
+    GTEST_SKIP() << "RMSNorm row caching requires CUDA";
+  }
+  constexpr int64_t rows = 129;
+  for (int64_t c : {7, 127, 128, 260, 2048, 2049, 2052}) {
+    SCOPED_TRACE(c);
+    auto data = Iota(rows * c);
+    auto upstream = data;
+    for (auto &v : data) {
+      v = std::sin(v * .037f);
+    }
+    for (auto &v : upstream) {
+      v = std::cos(v * .079f);
+    }
+    auto weight = MakeTensor(Iota(c, -9.f), {c}, device);
+    auto x = MakeTensor(data, {c, rows}, device)->Transpose(0, 1);
+    auto dy = MakeTensor(upstream, {c, rows}, device)->Transpose(0, 1);
+    auto run = [&](const Ptr &input, const Ptr &grad) {
+      auto fn = std::make_shared<autograd::StridedRMSNorm>(1.e-5f);
+      auto y = fn->Apply({input, weight});
+      auto dx = fn->Backward({grad});
+      return std::make_tuple(HostValues(y[0]), HostValues(y[1]),
+                             HostValues(dx[0]), HostValues(dx[1]));
+    };
+    const auto expected = run(x, dy);
+    auto dense = layout::CloneContiguous(x);
+    auto grad = layout::CloneContiguous(dy);
+    EXPECT_EQ(run(dense, grad), expected);
+    auto shifted = HostValues(dense);
+    shifted.insert(shifted.begin(), 0.f);
+    auto view = MakeTensor(shifted, {rows * c + 1}, device)
+                    ->Narrow(0, 1, rows * c)
+                    ->View({rows, c});
+    EXPECT_EQ(run(view, grad), expected);
+  }
+}
+
+TEST_P(StridedOpsTest, RMSNormBroadcastAndSteppedWeightsNeedNoPack) {
+  const auto device = GetDevice();
+  if (device.type() != Device::DeviceType::kCUDA) {
+    GTEST_SKIP() << "Native strided RMSNorm is available on CUDA";
+  }
+  auto base = MakeTensor({1.f, -1.f, 1.f}, {1, 3}, device)->RequiresGrad();
+  auto x = base->Expand({257, 3});
+  auto weight = MakeTensor({0.f, 2.f, 0.f, 3.f, 0.f, 4.f}, {6}, device)
+                    ->Slice(0, 1, 6, 2)
+                    ->Detach()
+                    ->RequiresGrad();
+  auto dy = MakeTensor({1.f, 1.f, 1.f}, {1, 3}, device)->Expand({257, 3});
+  auto outputs =
+      std::make_shared<autograd::StridedRMSNorm>(0.f)->Apply({x, weight});
+  EXPECT_FALSE(outputs[1]->requires_grad());
+  EXPECT_EQ(LayoutFeedback::Instance().Count(LayoutEvent::kGateMaterialize), 0);
+  outputs[0]->Backward(dy);
+  // dX for each row is (2, 3, 4) - (1, -1, 1) * (2-3+4)/3.
+  ExpectValues(base->grad(), {257.f, 1028.f, 771.f});
+  ExpectValues(weight->grad(), {257.f, -257.f, 257.f});
+}
+
+TEST_P(StridedOpsTest, CompactLossMatchesReferenceOnStridedAndWideRows) {
+  const auto device = GetDevice();
+  if (device.type() != Device::DeviceType::kCUDA) {
+    GTEST_SKIP() << "Compact loss requires a CUDA provider";
+  }
+  ASSERT_TRUE(Dispatcher::Instance().HasKernel(
+      {device.type(), "CompactCrossEntropyForward"}));
+  ASSERT_TRUE(Dispatcher::Instance().HasKernel(
+      {device.type(), "CompactCrossEntropyBackward"}));
+  for (int64_t width : {7, 192, 4097, 128256}) {
+    SCOPED_TRACE(width);
+    auto values = Iota(6 * width);
+    for (auto &v : values) {
+      v = std::sin(.043f * v) * 9.f;
+    }
+    auto input = MakeTensor(values, {2, 3, width}, device);
+    auto labels =
+        MakeTensor({0.f, 1.f, 2.f, 3.f, 4.f, static_cast<float>(width - 1)},
+                   {2, 3}, device);
+    auto targets = std::make_shared<Tensor>(
+        labels->To(width < 256 ? DataType::kUINT8 : DataType::kINT64));
+    auto dy = MakeTensor({0.73f}, {}, device);
+    for (auto dtype : {DataType::kFLOAT32, DataType::kBFLOAT16}) {
+      auto x = std::make_shared<Tensor>(input->To(dtype))->Transpose(0, 1);
+      auto target = targets->Transpose(0, 1);
+      if (dtype == DataType::kBFLOAT16) {
+        EXPECT_FALSE(autograd::CompactCrossEntropy::Supports(*x, *target));
+      }
+      AutocastGuard autocast(device.type(), dtype);
+      auto ref = std::make_shared<autograd::CrossEntropy>();
+      auto compact = std::make_shared<autograd::CompactCrossEntropy>();
+      auto losses = compact->Apply({x, target});
+      auto expected = ref->Apply({x, target});
+      autocast.Disable();
+      ASSERT_EQ(losses.size(), 2);
+      EXPECT_EQ(losses[0]->Dtype(), DataType::kFLOAT32);
+      EXPECT_FALSE(losses[1]->requires_grad());
+      EXPECT_EQ(losses[1]->NumElements(), 12);
+      ExpectValues(losses[0], HostValues(expected[0]));
+      const auto actual_grad = compact->Backward({dy})[0];
+      EXPECT_EQ(actual_grad->Dtype(), DataType::kFLOAT32);
+      test::ExpectTensorNear(actual_grad, HostValues(ref->Backward({dy})[0]),
+                             1.e-7f);
+      if (width == 7) {
+        auto lo = std::make_shared<Tensor>(dy->To(DataType::kBFLOAT16));
+        auto dx = compact->Backward({lo})[0];
+        ASSERT_EQ(dx->Dtype(), DataType::kBFLOAT16);
+        EXPECT_EQ(
+            HostValues(std::make_shared<Tensor>(dx->To(DataType::kFLOAT32))),
+            HostValues(std::make_shared<Tensor>(
+                ref->Backward({lo})[0]->To(DataType::kFLOAT32))));
+      }
+    }
+  }
+}
+
+TEST_P(StridedOpsTest, CompactLossRejectsInvalidShapesAndBoundsInvalidLabels) {
+  const auto device = GetDevice();
+  if (device.type() != Device::DeviceType::kCUDA) {
+    GTEST_SKIP() << "Compact loss requires a CUDA provider";
+  }
+  auto logits = MakeTensor({0.f, 2.f, -1.f, 7.f}, {2, 2}, device);
+  auto labels = std::make_shared<Tensor>(
+      MakeTensor({-1.f, 2.f}, {2}, device)->To(DataType::kINT64));
+  EXPECT_FALSE(autograd::CompactCrossEntropy::Supports(
+      *logits, *labels->Narrow(0, 0, 1)));
+  auto ce = std::make_shared<autograd::CompactCrossEntropy>();
+  auto output = ce->Apply({logits, labels});
+  EXPECT_TRUE(std::isnan(HostValues(output[0]).at(0)));
+  const auto dx = ce->Backward({MakeTensor({1.f}, {}, device)})[0];
+  for (float x : HostValues(dx)) {
+    EXPECT_TRUE(std::isnan(x));
+  }
+}
+
+TEST_P(StridedOpsTest, CompactLossPreservesLinearGradientsAndHookPrecision) {
+  const auto device = GetDevice();
+  if (device.type() != Device::DeviceType::kCUDA) {
+    GTEST_SKIP() << "Fused autocast requires a CUDA provider";
+  }
+  constexpr int64_t rows = 16, width = 128, hidden = 32;
+  auto values = [](int64_t n) {
+    auto v = Iota(n);
+    for (auto &x : v) {
+      x = std::sin(.133f * x) * .57f;
+    }
+    return v;
+  };
+  auto target = std::make_shared<Tensor>(
+      MakeTensor(Iota(rows), {rows}, device)->To(DataType::kINT64));
+  auto other = std::make_shared<Tensor>(
+      MakeTensor(Iota(rows, 51.f), {rows}, device)->To(DataType::kINT64));
+
+  enum class Case { kPlain, kBias, kHook, kTwoConsumers };
+  auto run = [&](Case mode, bool compact) {
+    auto x = MakeTensor(values(rows * hidden), {rows, hidden}, device)
+                 ->RequiresGrad();
+    auto w = MakeTensor(values(width * hidden), {width, hidden}, device)
+                 ->RequiresGrad();
+    std::vector<Ptr> inputs{x, w};
+    if (mode == Case::kBias) {
+      inputs.push_back(
+          MakeTensor(values(width), {width}, device)->RequiresGrad());
+    }
+    AutocastGuard ac(device.type(), DataType::kBFLOAT16);
+    auto projection = std::make_shared<autograd::Linear>();
+    auto logits = projection->Apply(inputs)[0];
+    bool observed = false;
+    if (mode == Case::kHook) {
+      projection->RegisterBackwardPreHook([&](auto *, const auto &grads) {
+        observed = true;
+        EXPECT_EQ(grads[0]->Dtype(), DataType::kFLOAT32);
+      });
+    }
+    auto ce = [&](const Ptr &labels) {
+      if (compact) {
+        return std::make_shared<nn::CrossEntropyLoss>()->Forward(
+            {logits, labels})[0];
+      }
+      return std::make_shared<autograd::CrossEntropy>()->Apply(
+          {logits, labels})[0];
+    };
+    auto loss = ce(target);
+    if (mode == Case::kTwoConsumers) {
+      loss = loss->Add(ce(other)->Mul(.37f));
+    }
+    ac.Disable();
+    loss->Backward();
+    EXPECT_EQ(observed, mode == Case::kHook);
+    std::vector<std::vector<float>> result{HostValues(loss)};
+    for (const auto &v : inputs) {
+      result.push_back(HostValues(v->grad()));
+    }
+    return result;
+  };
+  for (auto mode :
+       {Case::kPlain, Case::kBias, Case::kHook, Case::kTwoConsumers}) {
+    SCOPED_TRACE(static_cast<int>(mode));
+    const auto expected = run(mode, false);
+    const auto actual = run(mode, true);
+    EXPECT_EQ(actual, expected);
+  }
+}
+
+TEST_P(StridedOpsTest, SwiGLUAlignedAndOffsetViewsAgree) {
+  const auto device = GetDevice();
+  if (!device.IsCUDA()) {
+    GTEST_SKIP() << "CUDA channel packing";
+  }
+  const auto &dispatcher = Dispatcher::Instance();
+  auto make = [&](const Shape &shape, DataType type, bool offset) {
+    const auto n = layout::NumElements(shape);
+    auto values = Iota(n + (offset ? 1 : 0));
+    for (int64_t i = 0; i < n; ++i) {
+      values[i + (offset ? 1 : 0)] = 2.f * std::sin(.17f * i);
+    }
+    auto base =
+        MakeTensor(values, {static_cast<int64_t>(values.size())}, device);
+    auto converted = std::make_shared<Tensor>(base->To(type));
+    return converted->Narrow(0, offset ? 1 : 0, n)->View(shape);
+  };
+  auto floats = [&](const Ptr &x) {
+    return HostValues(std::make_shared<Tensor>(x->To(DataType::kFLOAT32)));
+  };
+  for (int64_t width : {128, 260, 264}) {
+    const Shape packed{17, 2 * width}, shape{17, width};
+    auto x = make(packed, DataType::kBFLOAT16, false);
+    auto shifted = make(packed, DataType::kBFLOAT16, true);
+    auto dy = make(shape, DataType::kFLOAT32, false);
+    auto shifted_dy = make(shape, DataType::kFLOAT32, true);
+    auto forward = [&](const Ptr &v) {
+      return floats(dispatcher.Call<Ptr>({device.type(), "SwiGLUForward"}, v));
+    };
+    auto backward = [&](const Ptr &v, const Ptr &grad) {
+      return floats(dispatcher.Call<Ptr>(
+          {device.type(), "SwiGLUBackwardToBfloat16"}, v, grad));
+    };
+    EXPECT_EQ(forward(x), forward(shifted));
+    EXPECT_EQ(backward(x, dy), backward(shifted, dy));
+    EXPECT_EQ(backward(x, dy), backward(x, shifted_dy));
+  }
+}
+
+TEST_P(StridedOpsTest, SwiGLUStoreCastEqualsExplicitFp32DerivativeAndCast) {
+  const auto device = GetDevice();
+  if (device.type() != Device::DeviceType::kCUDA) {
+    GTEST_SKIP() << "Store-time conversion requires CUDA";
+  }
+  const auto &dispatcher = Dispatcher::Instance();
+  ASSERT_TRUE(
+      dispatcher.HasKernel({device.type(), "SwiGLUBackwardToBfloat16"}));
+  auto empty =
+      std::make_shared<Tensor>(Shape{0, 8}, DataType::kBFLOAT16, device);
+  auto empty_grad =
+      std::make_shared<Tensor>(Shape{0, 4}, DataType::kFLOAT32, device);
+  ExpectZeros(dispatcher.Call<Ptr>({device.type(), "SwiGLUForward"}, empty),
+              {0, 4});
+  ExpectZeros(dispatcher.Call<Ptr>({device.type(), "SwiGLUBackwardToBfloat16"},
+                                   empty, empty_grad),
+              {0, 8});
+  for (int64_t h : {1, 37, 128, 8192}) {
+    SCOPED_TRACE(h);
+    auto values = Iota(6 * h);
+    for (auto &x : values) {
+      x = 4.f * std::sin(.19f * x);
+    }
+    auto input = MakeTensor(values, {3, 2 * h}, device);
+    auto y = dispatcher.Call<Ptr>({device.type(), "SwiGLUForward"}, input);
+    std::vector<float> ref(3 * h);
+    for (int64_t row = 0; row < 3; ++row) {
+      for (int64_t col = 0; col < h; ++col) {
+        const float gate = values[2 * row * h + col];
+        const float up = values[(2 * row + 1) * h + col];
+        ref[row * h + col] = up * (gate / (1.f + std::exp(-gate)));
+      }
+    }
+    test::ExpectTensorNear(y, ref, 1.e-5f);
+    auto x = std::make_shared<Tensor>(input->To(DataType::kBFLOAT16));
+    values.resize(3 * h);
+    auto dy = MakeTensor(values, {3, h}, device);
+    auto expected =
+        dispatcher.Call<Ptr>({device.type(), "SwiGLUBackward"}, x, dy);
+    ASSERT_EQ(expected->Dtype(), DataType::kFLOAT32);
+    auto rounded = std::make_shared<Tensor>(expected->To(DataType::kBFLOAT16));
+    auto actual = dispatcher.Call<Ptr>(
+        {device.type(), "SwiGLUBackwardToBfloat16"}, x, dy);
+    ASSERT_EQ(actual->Dtype(), DataType::kBFLOAT16);
+    EXPECT_EQ(
+        HostValues(std::make_shared<Tensor>(actual->To(DataType::kFLOAT32))),
+        HostValues(std::make_shared<Tensor>(rounded->To(DataType::kFLOAT32))));
+  }
+}
+
+TEST_P(StridedOpsTest, ShortSoftmaxMatchesBlockReductionOrder) {
+  const auto device = GetDevice();
+  if (device.type() != Device::DeviceType::kCUDA) {
+    GTEST_SKIP() << "Short-row kernels require CUDA";
+  }
+  const auto &dispatcher = Dispatcher::Instance();
+  constexpr int64_t kRows = 13;
+  constexpr int64_t kAxis = 1;
+  for (int64_t width : {1, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 191, 192,
+                        193, 255, 256, 257}) {
+    SCOPED_TRACE(width);
+    std::vector<float> logits(kRows * width), grad(kRows * width);
+    for (int64_t i = 0; i < kRows * width; ++i) {
+      logits[i] =
+          (i % width != 0 && i % 7 == 0) ? -INFINITY : 5.f * std::sin(.37f * i);
+      grad[i] = 2.f * std::cos(.23f * i);
+    }
+    // Interleaving two identical copies forces the reference block kernel.
+    // Both paths see identical values on the same device, including masks.
+    auto make = [&](const std::vector<float> &v, int64_t inner, DataType type) {
+      std::vector<float> values;
+      values.reserve(v.size() * inner);
+      for (float x : v) {
+        values.insert(values.end(), inner, x);
+      }
+      auto t = MakeTensor(values, {kRows, width, inner}, device);
+      return std::make_shared<Tensor>(t->To(type));
+    };
+    auto compare = [](const Ptr &test, const Ptr &ref) {
+      ASSERT_EQ(test->Dtype(), ref->Dtype());
+      const auto a =
+          HostValues(std::make_shared<Tensor>(test->To(DataType::kFLOAT32)));
+      const auto b =
+          HostValues(std::make_shared<Tensor>(ref->To(DataType::kFLOAT32)));
+      ASSERT_EQ(2 * a.size(), b.size());
+      for (size_t i = 0; i < b.size(); ++i) {
+        ASSERT_EQ(std::memcmp(&a[i / 2], &b[i], sizeof(float)), 0)
+            << "index " << i / 2 << ": " << a[i / 2] << " vs " << b[i];
+      }
+    };
+    for (auto type : {DataType::kFLOAT32, DataType::kBFLOAT16}) {
+      SCOPED_TRACE(static_cast<int>(type));
+      auto forward = [&](int64_t inner) {
+        return dispatcher.Call<Ptr>({device.type(), "SoftmaxForward"},
+                                    make(logits, inner, type), kAxis);
+      };
+      auto y = forward(1);
+      auto ref = forward(2);
+      compare(y, ref);
+      for (auto dy_type : {DataType::kFLOAT32, DataType::kBFLOAT16}) {
+        SCOPED_TRACE(static_cast<int>(dy_type));
+        auto backward = [&](const Ptr &output, int64_t inner) {
+          return dispatcher.Call<Ptr>({device.type(), "SoftmaxBackward"},
+                                      make(grad, inner, dy_type), output,
+                                      kAxis);
+        };
+        compare(backward(y, 1), backward(ref, 2));
+      }
+    }
+  }
+}
+
+TEST_P(StridedOpsTest, LongProjectionBiasPreservesFp32GradientAndHooks) {
+  const auto device = GetDevice();
+  if (device.type() != Device::DeviceType::kCUDA) {
+    GTEST_SKIP() << "Mixed projection bias requires CUDA";
+  }
+  auto run = [&](bool observe) {
+    constexpr int64_t kRows = 513;
+    constexpr int64_t kWidth = 67;
+    auto x =
+        MakeTensor(Iota(kRows * 8, -1.f), {kRows, 8}, device)->RequiresGrad();
+    auto w = MakeTensor(Iota(kWidth * 8), {kWidth, 8}, device)->RequiresGrad();
+    auto bias = MakeTensor(Iota(kWidth), {kWidth}, device)->RequiresGrad();
+    AutocastGuard ac(device.type(), DataType::kBFLOAT16);
+    auto projection = std::make_shared<autograd::Linear>()->Apply({x, w})[0];
+    auto y = projection->Add(bias);
+    ac.Disable();
+    bool observed = false;
+    if (observe) {
+      y->grad_fn()->RegisterBackwardPostHook(
+          [&](auto *, const auto &inputs, const auto &outputs) {
+            observed = true;
+            EXPECT_EQ(inputs[0]->Dtype(), DataType::kFLOAT32);
+            EXPECT_EQ(inputs[1]->Dtype(), DataType::kFLOAT32);
+            EXPECT_FALSE(inputs[0]->SharesStorage(*outputs[0]));
+            EXPECT_FALSE(inputs[0]->SharesStorage(*inputs[1]));
+          });
+    }
+    auto data = Iota(kRows * kWidth);
+    for (size_t i = 0; i < data.size(); ++i) {
+      data[i] = static_cast<float>(i % 11) - 5.f;
+    }
+    auto dy = MakeTensor(data, {kRows, kWidth}, device);
+    const auto expected =
+        HostValues(autograd::linear::BackwardBias(dy, kWidth));
+    y->Mul(1.f)->Backward(dy);
+    EXPECT_EQ(observed, observe);
+    EXPECT_EQ(HostValues(bias->grad()), expected);
+    EXPECT_EQ(HostValues(dy), data);
+    return std::make_pair(HostValues(x->grad()), HostValues(w->grad()));
+  };
+  EXPECT_EQ(run(false), run(true));
+}
+
+TEST_P(StridedOpsTest, AddBackwardRowsMatchesOrderedReduction) {
+  const auto device = GetDevice();
+  if (device.type() != Device::DeviceType::kCUDA) {
+    GTEST_SKIP() << "CUDA leading broadcast reduction";
+  }
+  using Pair = std::pair<Ptr, Ptr>;
+  auto check = [&](const Shape &a, const Shape &b, int64_t rows) {
+    const int64_t width = layout::NumElements(b);
+    std::vector<float> values(rows * width);
+    std::vector<float> expected(width, 0.f);
+    for (int64_t i = 0; i < rows * width; ++i) {
+      values[i] = std::sin(.37f * i) * ((i / width) % 2 ? 1.f : 30.f);
+      expected[i % width] += values[i];
+    }
+    auto dy = MakeTensor(values, a, device);
+    const auto [da, db] = Dispatcher::Instance().Call<Pair>(
+        {device.type(), "AddBackward"}, dy, a, b);
+    ASSERT_EQ(da->Dims(), a);
+    ASSERT_EQ(db->Dims(), b);
+    EXPECT_FALSE(da->SharesStorage(*dy));
+    EXPECT_FALSE(db->SharesStorage(*dy));
+    EXPECT_EQ(HostValues(da), values);
+    EXPECT_EQ(HostValues(db), expected);
+  };
+  check({4, 65, 37}, {65, 37}, 4);
+  check({4, 64, 768}, {768}, 256);
+  check({7, 255, 257}, {255, 257}, 7);
+  check({3, 5, 2049}, {1, 1, 2049}, 15);
+  check({80, 32, 128}, {1, 32, 128}, 80);
+
+  // A non-leading broadcast needs a different index map.
+  Shape a{2, 3, 1031}, b{2, 1, 1031};
+  auto dy = MakeTensor(Iota(6 * 1031), a, device);
+  auto out = Dispatcher::Instance().Call<Pair>({device.type(), "AddBackward"},
+                                               dy, a, b);
+  std::vector<float> expected(2 * 1031);
+  for (int i = 0; i < 2 * 1031; ++i) {
+    expected[i] = 3 * ((i / 1031) * 3 * 1031 + 1031 + i % 1031);
+  }
+  EXPECT_EQ(HostValues(out.second), expected);
+}
+
+TEST_P(StridedOpsTest, EmbeddingRowsPreserveInputOrderForRepeatedIds) {
+  const auto device = GetDevice();
+  if (device.type() != Device::DeviceType::kCUDA) {
+    GTEST_SKIP() << "CUDA embedding reduction";
+  }
+  constexpr int64_t kVocab = 37;
+  for (int64_t n :
+       {1, 31, 32, 33, 255, 256, 511, 512, 513, 1024, 4097, 8191, 8192, 8193}) {
+    const int64_t width = n == 1024 ? 2048 : 269;
+    SCOPED_TRACE(n);
+    std::vector<float> ids(n);
+    std::vector<float> grad(n * width);
+    std::vector<float> expected(kVocab * width, 0.f);
+    for (int64_t i = 0; i < n; ++i) {
+      int64_t id = i % 3 == 0 ? 0 : (17 * i) % (kVocab - 1);
+      if (i % 137 == 19) {
+        id = -1;
+      } else if (i % 197 == 11) {
+        id = kVocab;
+      }
+      ids[i] = static_cast<float>(id);
+      for (int64_t j = 0; j < width; ++j) {
+        // The over-limit atomic fallback uses exactly representable sums.
+        const float v = n > 8192 ? static_cast<float>((i + j) % 13)
+                                 : std::sin(.29f * i + .17f * j);
+        grad[i * width + j] = v;
+        if (id >= 0 && id < kVocab) {
+          expected[id * width + j] += v;
+        }
+      }
+    }
+    const auto x = std::make_shared<Tensor>(
+        MakeTensor(ids, {1, n}, device)->To(DataType::kINT64));
+    const auto dy = MakeTensor(grad, {1, n, width}, device);
+    const Shape dims{kVocab, width};
+    for (int repeat = 0; repeat < 2; ++repeat) {
+      auto dw = Dispatcher::Instance().Call<Ptr>(
+          {device.type(), "EmbeddingBackward"}, x, dims, dy);
+      EXPECT_EQ(HostValues(dw), expected);
+    }
+    // Reuse an offset destination. Check that zeroing leaves padding intact.
+    auto owner = std::make_shared<Tensor>(Shape{kVocab + 2, width},
+                                          DataType::kFLOAT32, device);
+    owner->Fill(4.f);
+    auto dest = owner->Narrow(0, 1, kVocab);
+    const auto version = owner->Version();
+    Dispatcher::Instance().Call<void>({device.type(), "EmbeddingBackwardOut"},
+                                      x, dy, dest);
+    EXPECT_EQ(HostValues(dest), expected);
+    EXPECT_EQ(HostValues(owner->Narrow(0, 0, 1)),
+              std::vector<float>(width, 4.f));
+    EXPECT_EQ(HostValues(owner->Narrow(0, kVocab + 1, 1)),
+              std::vector<float>(width, 4.f));
+    EXPECT_EQ(owner->Version(), version + 1);
+  }
+}
+
+TEST_P(StridedOpsTest, EmbeddingBackwardOutStagesAliasedReadBeforeZeroing) {
+  const auto device = GetDevice();
+  if (!device.IsCUDA()) {
+    GTEST_SKIP() << "CUDA embedding output";
+  }
+  auto ids = std::make_shared<Tensor>(
+      MakeTensor({2.f, 0.f, 2.f}, {3}, device)->To(DataType::kINT64));
+  auto dy = MakeTensor({1.f, 2.f, 3.f, 4.f, 5.f, 6.f}, {3, 2}, device);
+  const auto version = dy->Version();
+  Dispatcher::Instance().Call<void>({device.type(), "EmbeddingBackwardOut"},
+                                    ids, dy, dy);
+  EXPECT_EQ(HostValues(dy), std::vector<float>({3.f, 4.f, 0.f, 0.f, 6.f, 8.f}));
+  EXPECT_EQ(dy->Version(), version + 1);
+}
+
+TEST_P(StridedOpsTest, EmbeddingBackwardOutWritesOnlyStridedAlias) {
+  const auto device = GetDevice();
+  if (!device.IsCUDA()) {
+    GTEST_SKIP() << "CUDA embedding output";
+  }
+  auto ids = std::make_shared<Tensor>(
+      MakeTensor({2.f, 0.f, 2.f}, {3}, device)->To(DataType::kINT64));
+  auto owner = MakeTensor(
+      {-1.f, 1.f, -2.f, 2.f, -3.f, 3.f, -4.f, 4.f, -5.f, 5.f, -6.f, 6.f},
+      {3, 4}, device);
+  auto alias = owner->Slice(1, 1, 4, 2);
+  ASSERT_FALSE(alias->IsContiguous());
+  const auto version = owner->Version();
+  auto &feedback = LayoutFeedback::Instance();
+  feedback.Reset();
+  Dispatcher::Instance().Call<void>({device.type(), "EmbeddingBackwardOut"},
+                                    ids, alias, alias);
+  EXPECT_EQ(feedback.Count(LayoutEvent::kGateMaterialize), 2);
+  EXPECT_EQ(feedback.Count(LayoutEvent::kGateWriteBack), 1);
+  EXPECT_EQ(owner->Version(), version + 1);
+  EXPECT_EQ(HostValues(owner),
+            std::vector<float>({-1.f, 3.f, -2.f, 4.f, -3.f, 0.f, -4.f, 0.f,
+                                -5.f, 6.f, -6.f, 8.f}));
 }
 
 INFINI_TRAIN_REGISTER_TEST(StridedOpsTest);

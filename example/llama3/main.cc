@@ -25,6 +25,7 @@
 #include "infini_train/include/nn/modules/transformer/transformer_config.h"
 #include "infini_train/include/nn/parallel/ddp/distributed_data_parallel_config.h"
 #include "infini_train/include/tensor.h"
+#include "infini_train/include/view_mode.h"
 
 // Out-of-tree builds inject the selected provider's declaration without adding
 // a vendor dependency to the upstream example.
@@ -599,6 +600,10 @@ void Train(const nn::parallel::Rank &rank) {
     });
   };
 
+  // Local gradients have no consumers after the update. Release them in the
+  // same timed step, before checkpoint I/O. DDP keeps its bucket lifecycle.
+  const bool clear_after_step = !rank.IsParallel() && device.IsCUDA() &&
+                                infini_train::IsStridedViewMode();
   for (int step = start_step; step < FLAGS_num_iteration + 1; ++step) {
     // Reset precision check counters at start of each iteration for file
     // overwrite
@@ -641,7 +646,9 @@ void Train(const nn::parallel::Rank &rank) {
     float lossf = 0.0f;
     if (pp_world_size == 1) {
       // model->Train();
-      optimizer->ZeroGrad();
+      if (!clear_after_step || step == start_step) {
+        optimizer->ZeroGrad();
+      }
 
       // if we are trying to overfit a single batch, we reset the loader here
       if (FLAGS_overfit_single_batch) {
@@ -667,6 +674,8 @@ void Train(const nn::parallel::Rank &rank) {
         LOG(INFO) << "Rank " << rank.GlobalRank()
                   << ": finish model forward, start loss forward";
         auto loss = (*loss_fn)({logits, y})[0];
+        // Autograd keeps any logits required by the loss backward.
+        logits.reset();
         // FIXME(jym): verify gradient accumulation precision
         loss = loss / grad_accum_steps;
 
@@ -691,6 +700,9 @@ void Train(const nn::parallel::Rank &rank) {
 
       nn::parallel::FinalizeModelGrads({model});
       optimizer->Step();
+      if (clear_after_step) {
+        optimizer->ZeroGrad();
+      }
       if (scheduler) {
         scheduler->Step();
       }

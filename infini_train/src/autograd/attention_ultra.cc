@@ -10,6 +10,7 @@
 #include <mutex>
 #include <string_view>
 #include <tuple>
+#include <unordered_map>
 
 #include "glog/logging.h"
 
@@ -369,8 +370,16 @@ Tensors SplitQKVLinear::Backward(const Tensors &grad_outputs) {
                                    : Cast(dense, db->Dtype());
           auto grad_2d = bias_in->AsStridedInternal({n, f}, {f, 1},
                                                     bias_in->StorageOffset());
-          auto part_db = linear::BackwardBias(grad_2d, f);
-          db->AsStridedInternal({f}, {1}, offset)->CopyFrom(part_db);
+          // The three disjoint parts of the fresh gradient are contiguous.
+          // Reduce into each view in place, including its storage offset.
+          auto part = db->AsStridedInternal({f}, {1}, offset);
+          auto &dispatcher = Dispatcher::Instance();
+          if (dispatcher.HasKernel({device_.type(), "LinearBackwardBiasOut"})) {
+            dispatcher.Call<void>({device_.type(), "LinearBackwardBiasOut"},
+                                  grad_2d, part);
+          } else {
+            part->CopyFrom(linear::BackwardBias(grad_2d, f));
+          }
         } else {
           // Preserve the upstream FP32 gradient through the row reduction.
           const auto grad = Cast(dense, db->Dtype());

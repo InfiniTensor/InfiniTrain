@@ -1,5 +1,6 @@
 #pragma once
 
+#include <compare>
 #include <cstddef>
 #include <map>
 #include <memory>
@@ -9,6 +10,7 @@
 #include <string_view>
 #include <type_traits>  // IWYU pragma: keep
 #include <typeindex>
+#include <typeinfo>
 #include <utility>
 #include <vector>
 
@@ -22,6 +24,8 @@
 #endif
 
 namespace infini_train {
+
+class Tensor;
 
 namespace detail {
 
@@ -309,17 +313,11 @@ class Dispatcher {
   struct KeyLess {
     using is_transparent = void;
 
-    bool operator()(const KeyT &lhs, const KeyT &rhs) const noexcept {
+    // Both registered keys and lookup keys project to the same non-owning
+    // representation. Keep their order identical without allocating strings.
+    constexpr bool operator()(KeyView lhs, KeyView rhs) const noexcept {
       return lhs.first != rhs.first ? lhs.first < rhs.first
                                     : lhs.second < rhs.second;
-    }
-    bool operator()(const KeyT &lhs, KeyView rhs) const noexcept {
-      return lhs.first != rhs.first ? lhs.first < rhs.first
-                                    : std::string_view(lhs.second) < rhs.second;
-    }
-    bool operator()(KeyView lhs, const KeyT &rhs) const noexcept {
-      return lhs.first != rhs.first ? lhs.first < rhs.first
-                                    : lhs.second < std::string_view(rhs.second);
     }
   };
 

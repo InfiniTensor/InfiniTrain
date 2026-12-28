@@ -16,7 +16,12 @@ class Matmul : public Function {
  public:
   static constexpr char kType[] = "MatmulFunction";
 
+  // Optional storage order for attention. Logical dimensions and gradients
+  // are identical to ordinary Matmul on every backend.
+  enum class HeadLayout { kDefault, kScores, kValues };
+
   Matmul();
+  explicit Matmul(HeadLayout layout);
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
@@ -27,6 +32,7 @@ class Matmul : public Function {
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
  private:
+  HeadLayout head_layout_ = HeadLayout::kDefault;
   bool gemm_compatible_ = false;
   std::vector<int64_t> input1_dims_;
   std::vector<int64_t> input2_dims_;

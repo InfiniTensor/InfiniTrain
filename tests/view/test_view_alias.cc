@@ -1,3 +1,5 @@
+#include <stddef.h>
+
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
@@ -9,6 +11,7 @@
 #include <utility>
 #include <vector>
 
+#include "Eigen/Dense"
 #include "gtest/gtest.h"
 
 #include "infini_train/include/autograd/grad_mode.h"
@@ -26,7 +29,6 @@
 #include "infini_train/include/tensor.h"
 #include "infini_train/include/utils/checkpoint.h"
 #include "infini_train/include/utils/precision_check_config.h"
-#include "infini_train/include/utils/precision_checker.h"
 #include "infini_train/include/view_mode.h"
 
 #include "tests/common/test_utils.h"
@@ -62,6 +64,99 @@ TEST_P(ViewAliasTest, FillThroughStridedViewWritesBase) {
     expected[r * 4 + 2] = 7.0f;
   }
   ExpectValues(x, expected);
+}
+
+TEST_P(ViewAliasTest, CudaFillWritesOnlyTheSelectedStridedElements) {
+  const auto device = GetDevice();
+  if (device.type() != Device::DeviceType::kCUDA) {
+    GTEST_SKIP() << "Direct strided Fill requires CUDA";
+  }
+  auto &feedback = LayoutFeedback::Instance();
+  auto x = MakeTensor(std::vector<float>(3 * 5 * 7, -5.f), {3, 5, 7}, device);
+  auto v = x->Slice(2, 1, 7, 2)->Transpose(0, 1);
+  ASSERT_FALSE(v->IsContiguous());
+  const auto version = x->Version();
+  feedback.Reset();
+  v->Fill(3.5f);
+  EXPECT_EQ(x->Version(), version + 1);
+  EXPECT_EQ(feedback.TotalCount(), 0);
+  std::vector<float> expected(3 * 5 * 7, -5.f);
+  for (size_t i = 0; i < expected.size(); ++i) {
+    if (i % 7 % 2) {
+      expected[i] = 3.5f;
+    }
+  }
+  ExpectValues(x, expected);
+  feedback.Reset();
+  v->Fill(0.f);
+  EXPECT_EQ(x->Version(), version + 2);
+  EXPECT_EQ(feedback.TotalCount(), 0);
+  for (float &value : expected) {
+    if (value == 3.5f) {
+      value = 0.f;
+    }
+  }
+  ExpectValues(x, expected);
+  ViewModeGuard legacy(ViewMode::kLegacy);
+  feedback.Reset();
+  v->Fill(2.f);
+  EXPECT_EQ(x->Version(), version + 3);
+  EXPECT_EQ(feedback.Count(LayoutEvent::kViewWrite), 1);
+}
+
+TEST_P(ViewAliasTest, FillDensePermutationUsesItsPhysicalSpanOnly) {
+  auto x = MakeTensor(std::vector<float>(24, -5.f), {4, 2, 3}, GetDevice());
+  auto v = x->Narrow(0, 1, 2)->Permute({2, 0, 1});
+  ASSERT_FALSE(v->IsContiguous());
+  ASSERT_EQ(v->StorageOffset(), 6);
+  const auto version = x->Version();
+  v->Fill(7.f);
+  EXPECT_EQ(x->Version(), version + 1);
+  EXPECT_EQ(LayoutFeedback::Instance().TotalCount(), 0);
+  std::vector<float> expected(24, -5.f);
+  for (int i = 6; i < 18; ++i) {
+    expected[i] = 7.f;
+  }
+  ExpectValues(x, expected);
+}
+
+TEST_P(ViewAliasTest, CopyDisjointViewsWithoutContiguousStaging) {
+  const auto device = GetDevice();
+  auto a = MakeTensor(Iota(12, 1.f), {4, 3}, device);
+  auto src = a->Narrow(0, 1, 2)->Transpose(0, 1);
+  auto b = MakeTensor(std::vector<float>(12, -1.f), {4, 3}, device);
+  auto same = b->Narrow(0, 1, 2)->Transpose(0, 1);
+  auto &fb = LayoutFeedback::Instance();
+  auto version = b->Version();
+  same->CopyFrom(src);
+  EXPECT_EQ(b->Version(), version + 1);
+  EXPECT_EQ(fb.Count(LayoutEvent::kContiguousCopy), 0);
+  EXPECT_EQ(fb.Count(LayoutEvent::kViewWrite), 1);
+  ExpectValues(b, {-1, -1, -1, 4, 5, 6, 7, 8, 9, -1, -1, -1});
+
+  auto dst = b->View({3, 4})->Slice(1, 1, 4, 2);
+  for (bool broadcast : {false, true}) {
+    auto from = broadcast ? src->Narrow(0, 0, 1)->Expand({3, 2}) : src;
+    b->Fill(0.f);
+    version = b->Version();
+    fb.Reset();
+    dst->CopyFrom(from);
+    EXPECT_EQ(b->Version(), version + 1);
+    if (device.IsCPU() || device.type() == Device::DeviceType::kCUDA) {
+      EXPECT_EQ(fb.Count(LayoutEvent::kContiguousCopy), 0);
+      EXPECT_EQ(fb.Count(LayoutEvent::kViewWrite), 1);
+      EXPECT_EQ(fb.Dispatches(LayoutEvent::kViewWrite), device.IsCPU() ? 0 : 1);
+    }
+    if (broadcast) {
+      ExpectValues(b, {0, 4, 0, 7, 0, 4, 0, 7, 0, 4, 0, 7});
+    } else {
+      ExpectValues(b, {0, 4, 0, 7, 0, 5, 0, 8, 0, 6, 0, 9});
+    }
+  }
+  auto dense = MakeTensor(std::vector<float>(6, 0.f), {3, 2}, device);
+  dense->CopyFrom(src);
+  ExpectValues(dense, {4, 7, 5, 8, 6, 9});
+  ExpectValues(a, Iota(12, 1.f));
 }
 
 TEST_P(ViewAliasTest, CopyFromIntoStridedView) {
@@ -604,6 +699,16 @@ TEST_P(ViewAliasTest, UnknownVoidKernelWithTensorArgumentFailsClosed) {
   registered_scope.Prepare(0, y);
   EXPECT_TRUE(registered_scope.materialized());
   registered_scope.Finish();
+
+  // A custom registration preserves the built-in read/write contract.
+  auto grad = MakeTensor(Iota(4), {4}, GetDevice());
+  auto dst = MakeTensor(Iota(4), {4}, GetDevice());
+  const auto before = dst->Version();
+  const auto grad_before = grad->Version();
+  Dispatcher::Instance().Call<void>({GetDevice().type(), "AccumulateGrad"},
+                                    grad, 1.f, dst);
+  EXPECT_EQ(dst->Version(), before + 1);
+  EXPECT_EQ(grad->Version(), grad_before);
 }
 
 TEST_P(ViewAliasTest, EigenMatrixAndVectorGuardReadOnlyActiveGraphAndVersion) {

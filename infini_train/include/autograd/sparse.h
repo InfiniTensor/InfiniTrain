@@ -28,5 +28,7 @@ class Embedding : public Function {
 
  private:
   std::vector<int64_t> weight_dims_;
+  // Private to a single invocation, never attached to a parameter in Forward.
+  std::shared_ptr<Tensor> grad_workspace_;
 };
 }  // namespace infini_train::autograd

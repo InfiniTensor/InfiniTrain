@@ -21,9 +21,36 @@
 #include "infini_train/include/strided_copy.h"
 #include "infini_train/include/tensor.h"
 #include "infini_train/include/tensor_layout.h"
+#include "infini_train/include/view_mode.h"
 
 namespace infini_train::kernel_guard {
 namespace {
+
+// These kernels address each input, saved tensor and upstream gradient
+// independently. Scalar operands use the same unary CUDA layout descriptors.
+bool SupportsCudaStridedRead(std::string_view kernel) {
+  if (kernel == "Cast" || kernel == "SliceBackward" ||
+      kernel == "StackBackward" || kernel == "RepeatInterleaveForward" ||
+      kernel == "RepeatInterleaveBackward" || kernel == "EqualsScalarForward" ||
+      kernel == "LtScalarForward" || kernel == "LeScalarForward" ||
+      kernel == "GtScalarForward" || kernel == "GeScalarForward") {
+    return true;
+  }
+  if (kernel.ends_with("Forward")) {
+    kernel.remove_suffix(7);
+  } else if (kernel.ends_with("Backward")) {
+    kernel.remove_suffix(8);
+  } else {
+    return false;
+  }
+  return kernel == "Neg" || kernel == "Sin" || kernel == "Cos" ||
+         kernel == "Tanh" || kernel == "Sigmoid" || kernel == "Exp" ||
+         kernel == "Log" || kernel == "Pow" || kernel == "Rsqrt" ||
+         kernel == "Reciprocal" || kernel == "Add" || kernel == "Sub" ||
+         kernel == "Mul" || kernel == "Div" || kernel == "LayerNorm" ||
+         kernel == "AddScalar" || kernel == "MulScalar" || kernel == "Mean" ||
+         kernel == "Sum" || kernel == "Max" || kernel == "Min";
+}
 
 // Kernels whose unmodified backend implementations dispatch on a single input
 // dtype and read/write all remaining tensor arguments with that element size.
@@ -82,7 +109,10 @@ std::optional<uint64_t> BuiltinVoidKernelWritableMask(std::string_view kernel) {
   if (kernel == "Fill") {
     return uint64_t{1} << 0;
   }
-  if (kernel == "AccumulateGrad") {
+  if (kernel == "LinearBackwardBiasOut") {
+    return uint64_t{1} << 1;
+  }
+  if (kernel == "AccumulateGrad" || kernel == "EmbeddingBackwardOut") {
     return uint64_t{1} << 2;
   }
   if (kernel == "AdamAccumulateGrad") {
@@ -106,12 +136,7 @@ struct VoidKernelContractRegistry {
   std::mutex mutex;
   std::unordered_map<std::string, uint64_t, TransparentStringHash,
                      std::equal_to<>>
-      writable_masks{
-          {"Fill", uint64_t{1} << 0},
-          {"AccumulateGrad", uint64_t{1} << 2},
-          {"AdamAccumulateGrad",
-           (uint64_t{1} << 1) | (uint64_t{1} << 2) | (uint64_t{1} << 3)},
-      };
+      writable_masks;
 };
 
 VoidKernelContractRegistry &GetVoidKernelContractRegistry() {
@@ -124,7 +149,7 @@ std::optional<uint64_t> LookupVoidKernelWritableMask(std::string_view kernel) {
   std::lock_guard<std::mutex> lock(reg.mutex);
   auto it = reg.writable_masks.find(kernel);
   if (it == reg.writable_masks.end()) {
-    return std::nullopt;
+    return BuiltinVoidKernelWritableMask(kernel);
   }
   return it->second;
 }
@@ -137,7 +162,11 @@ void RegisterVoidKernelWritableArgs(std::string_view kernel_name,
   auto &reg = GetVoidKernelContractRegistry();
   std::lock_guard<std::mutex> lock(reg.mutex);
   reg.writable_masks[std::string(kernel_name)] = writable_arg_mask;
-  reg.has_dynamic_override.store(true, std::memory_order_release);
+  // A new backend kernel needs its registered mask. It cannot
+  // invalidate the precomputed masks of unrelated built-ins.
+  if (BuiltinVoidKernelWritableMask(kernel_name).has_value()) {
+    reg.has_dynamic_override.store(true, std::memory_order_release);
+  }
 }
 
 KernelProfile BuildKernelProfile(std::string_view kernel_name,
@@ -158,6 +187,14 @@ KernelProfile BuildKernelProfile(std::string_view kernel_name,
       kernel_name == "AccumulateGrad" || kernel_name == "AdamAccumulateGrad";
   profile.is_add_sub_backward =
       kernel_name == "AddBackward" || kernel_name == "SubBackward";
+  if (device_type == Device::DeviceType::kCUDA) {
+    if (kernel_name == "StridedRMSNormForward" ||
+        kernel_name == "StridedRMSNormBackward") {
+      profile.strided_read = StridedReadPolicy::kNative;
+    } else if (SupportsCudaStridedRead(kernel_name)) {
+      profile.strided_read = StridedReadPolicy::kCudaDescriptor;
+    }
+  }
   if (auto mask = BuiltinVoidKernelWritableMask(kernel_name);
       mask.has_value()) {
     profile.has_builtin_writable_mask = true;
@@ -326,12 +363,68 @@ void Scope::Prepare(int arg_index, std::shared_ptr<Tensor> &tensor) {
     });
     writable_originals_.PushBack(tensor.get());
   }
-  if (is_contiguous) {
+  const bool direct_cuda =
+      !is_contiguous && device_type_ == Device::DeviceType::kCUDA &&
+      kernel_name_ && IsStridedViewMode() &&
+      tensor->Dims().size() <= layout::kMaxFastStridedCopyRank;
+  // Fill is a single-destination overwrite. Its argument already passed
+  // the alias and overlap checks above. Finish bumps the shared version.
+  const bool direct_fill =
+      direct_cuda && writable && arg_index == 0 && *kernel_name_ == "Fill";
+  // Read-only, layout-aware kernels consume the validated view directly.
+  // A void signature must always go through the writable/alias contract.
+  const bool native = profile_.strided_read == StridedReadPolicy::kNative;
+  const bool direct_read =
+      !is_contiguous && !returns_void_ &&
+      (native || (direct_cuda &&
+                  profile_.strided_read == StridedReadPolicy::kCudaDescriptor));
+  if (!is_contiguous && LayoutDecisionStreaming()) {
+    const auto reason = [&]() -> std::string_view {
+      if (direct_fill) {
+        return "cuda_strided_fill";
+      }
+      if (direct_read) {
+        return native ? "kernel_profile" : "cuda_strided_read";
+      }
+      if (!kernel_name_) {
+        return "unnamed_kernel";
+      }
+      if (device_type_ != Device::DeviceType::kCUDA) {
+        return "backend_requires_contiguous";
+      }
+      if (tensor->Dims().size() > layout::kMaxFastStridedCopyRank) {
+        return "rank_limit";
+      }
+      if (!direct_cuda) {
+        return "legacy_mode";
+      }
+      if (returns_void_) {
+        return writable ? "strided_write_not_supported" : "void_kernel_input";
+      }
+      return "kernel_requires_contiguous";
+    };
+    LayoutFeedback::TraceDecision({
+        .kernel = name(),
+        .arg_index = arg_index,
+        .sizes = tensor->Dims(),
+        .strides = tensor->Strides(),
+        .storage_offset = tensor->StorageOffset(),
+        .device_type = static_cast<int>(device_type_),
+        .dtype = static_cast<int>(tensor->Dtype()),
+        .writable = writable,
+        .direct = direct_fill || direct_read,
+        .reason = reason(),
+    });
+  }
+  if (is_contiguous || direct_fill) {
     if (writable) {
-      written_contiguous_.PushBack(tensor.get());
+      written_direct_.PushBack(tensor.get());
     } else if (returns_void_) {
       readonly_contiguous_.PushBack({&tensor, arg_index});
     }
+    return;
+  }
+  if (direct_read) {
     return;
   }
   auto materialized = layout::MaterializeContiguous(
@@ -395,7 +488,10 @@ void Scope::FinalizeBeforeCall() {
       if (staged_already || !t->MayOverlap(*dst)) {
         return;
       }
-      if (t->StorageOffset() == dst->StorageOffset() &&
+      // A scatter clears its output first, so even a full alias must be
+      // staged. In-place elementwise kernels can read their own output.
+      if (*kernel_name_ != "EmbeddingBackwardOut" &&
+          t->StorageOffset() == dst->StorageOffset() &&
           t->Strides() == dst->Strides() && t->Dims() == dst->Dims()) {
         return;  // exact element-for-element self-alias is safe
       }
@@ -416,7 +512,7 @@ void Scope::Finish() {
   if (!returns_void_) {
     return;
   }
-  written_contiguous_.ForEach([](Tensor *dst) { dst->BumpVersion(); });
+  written_direct_.ForEach([](Tensor *dst) { dst->BumpVersion(); });
   for (auto &r : replaced_) {
     if (!r.writable) {
       continue;  // Never write back read-only inputs.

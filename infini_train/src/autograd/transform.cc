@@ -1,7 +1,10 @@
 #include "infini_train/include/autograd/transform.h"
 
+#include <stddef.h>
+
 #include <algorithm>
 #include <cstdint>
+#include <ostream>
 
 #include "glog/logging.h"
 
@@ -10,6 +13,7 @@
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/layout_feedback.h"
 #include "infini_train/include/strided_copy.h"
 #include "infini_train/include/tensor.h"
 #include "infini_train/include/tensor_layout.h"

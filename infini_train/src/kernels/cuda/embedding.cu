@@ -6,6 +6,7 @@
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
+#include "infini_train/include/view_mode.h"
 
 #include "infini_train/src/core/runtime/cuda/cuda_dispatch.h"
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
@@ -107,6 +108,75 @@ std::shared_ptr<Tensor> EmbeddingForward(
   return output;
 }
 
+namespace {
+// Limit each block to 16 KiB of dynamic scratch and bound the index scan.
+// Larger inputs retain the linear scatter path.
+constexpr int kMaxOrderedTokens = 8192;
+constexpr int kEmbeddingWarps = 8;
+
+// Each warp builds a stable match list for a disjoint contiguous token range.
+// Matching blocks own disjoint columns, each summed in token order.
+__global__ void EmbeddingBackwardRowsKernel(const int64_t *__restrict__ ids,
+                                            const float *__restrict__ dy,
+                                            float *__restrict__ dw, int tokens,
+                                            int64_t width, int64_t vocab) {
+  const int token = blockIdx.x;
+  const int64_t id = ids[token];
+  if (id < 0 || id >= vocab) {
+    return;
+  }
+  const int range_size =
+      32 * ((tokens + kEmbeddingWarps * 32 - 1) / (kEmbeddingWarps * 32));
+  extern __shared__ unsigned short rows[];
+  __shared__ int counts[kEmbeddingWarps];
+  __shared__ int local_rank;
+  const int warp = threadIdx.x / 32, lane = threadIdx.x & 31;
+  const int start = warp * range_size, stop = min(start + range_size, tokens);
+  int count = 0;
+  for (int base = start; base < stop; base += 32) {
+    const int row = base + lane;
+    const unsigned mask =
+        __ballot_sync(0xffffffffu, row < stop && ids[row] == id);
+    if (mask & (1u << lane)) {
+      const int pos = count + __popc(mask & ((1u << lane) - 1));
+      rows[start + pos] = row;
+      if (row == token) {
+        local_rank = pos;
+      }
+    }
+    count += __popc(mask);
+  }
+  if (!lane) {
+    counts[warp] = count;
+  }
+  __syncthreads();
+  // Combine the rank within this warp with all earlier counts. For m
+  // matches, rank r owns column tiles r, r + m, ... in that output row.
+  int rank = local_rank, total = 0;
+#pragma unroll
+  for (int i = 0; i < kEmbeddingWarps; ++i) {
+    rank += i < token / range_size ? counts[i] : 0;
+    total += counts[i];
+  }
+  const int span = total > 4 ? 64 : blockDim.x;
+  if (threadIdx.x >= span) {
+    return;
+  }
+  for (int64_t col = rank * span + threadIdx.x; col < width;
+       col += total * span) {
+    float sum = 0.f;
+    for (int i = 0; i < kEmbeddingWarps; ++i) {
+      const int start = i * range_size, stop = start + counts[i];
+#pragma unroll 16
+      for (int j = start; j < stop; ++j) {
+        sum += dy[rows[j] * width + col];
+      }
+    }
+    dw[id * width + col] = sum;
+  }
+}
+}  // namespace
+
 template <typename T>
 __global__ void EmbeddingBackwardKernel(const int64_t *__restrict__ input_ptr,
                                         const T *__restrict__ grad_output_ptr,
@@ -127,12 +197,14 @@ __global__ void EmbeddingBackwardKernel(const int64_t *__restrict__ input_ptr,
   }
 }
 
-std::shared_ptr<Tensor> EmbeddingBackward(
-    const std::shared_ptr<Tensor> &input,
-    const std::vector<int64_t> &weight_dims,
-    const std::shared_ptr<Tensor> &grad_output) {
+void EmbeddingBackwardOut(const std::shared_ptr<Tensor> &input,
+                          const std::shared_ptr<Tensor> &grad_output,
+                          const std::shared_ptr<Tensor> &grad_weight) {
+  const auto &weight_dims = grad_weight->Dims();
   CHECK(input->Dtype() == DataType::kINT64);
   CHECK_EQ(weight_dims.size(), 2);
+  CHECK(grad_weight->Dtype() == grad_output->Dtype());
+  CHECK(grad_weight->GetDevice() == grad_output->GetDevice());
   auto device = input->GetDevice();
   const auto &cuda_stream =
       dynamic_cast<infini_train::core::cuda::CudaStream *>(
@@ -149,19 +221,31 @@ std::shared_ptr<Tensor> EmbeddingBackward(
   CHECK_EQ(*grad_output->Dims().rbegin(), embedding_dim);
 
   auto dtype = grad_output->Dtype();
-  auto grad_weight =
-      std::make_shared<Tensor>(weight_dims, dtype, grad_output->GetDevice());
   const int64_t num_tokens = static_cast<int64_t>(input->NumElements());
 
   if (grad_weight->NumElements() > 0) {
-    grad_weight->Fill(0.0);
+    CUDA_CHECK(cudaMemsetAsync(grad_weight->DataPtr(), 0,
+                               grad_weight->SizeInBytes(), cuda_stream));
   }
-  if (num_tokens == 0 || embedding_dim == 0) {
-    return grad_weight;
+  if (num_tokens == 0 || embedding_dim == 0 || vocab_size == 0) {
+    return;
   }
 
-  constexpr int kThreads = 256;
+  constexpr int kThreads = kEmbeddingWarps * 32;
   const int num_blocks = static_cast<int>(std::min<int64_t>(num_tokens, 65535));
+
+  if (IsStridedViewMode() && num_tokens <= kMaxOrderedTokens &&
+      dtype == DataType::kFLOAT32) {
+    const auto slots = ((num_tokens + kThreads - 1) / kThreads) * kThreads;
+    EmbeddingBackwardRowsKernel<<<
+        num_blocks, kThreads, slots * sizeof(unsigned short), cuda_stream>>>(
+        static_cast<const int64_t *>(input->DataPtr()),
+        static_cast<const float *>(grad_output->DataPtr()),
+        static_cast<float *>(grad_weight->DataPtr()),
+        static_cast<int>(num_tokens), embedding_dim, vocab_size);
+    CUDA_CHECK(cudaGetLastError());
+    return;
+  }
 
   core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
       dtype,
@@ -173,7 +257,16 @@ std::shared_ptr<Tensor> EmbeddingBackward(
             vocab_size);
       },
       "CUDA EmbeddingBackward");
+}
 
+std::shared_ptr<Tensor> EmbeddingBackward(
+    const std::shared_ptr<Tensor> &input,
+    const std::vector<int64_t> &weight_dims,
+    const std::shared_ptr<Tensor> &grad_output) {
+  CHECK_EQ(weight_dims.size(), 2);
+  auto grad_weight = std::make_shared<Tensor>(weight_dims, grad_output->Dtype(),
+                                              grad_output->GetDevice());
+  EmbeddingBackwardOut(input, grad_output, grad_weight);
   return grad_weight;
 }
 }  // namespace infini_train::kernels::cuda
@@ -184,5 +277,6 @@ std::shared_ptr<Tensor> EmbeddingBackward(
 
 REGISTER_CUDA_EMBEDDING_KERNEL(EmbeddingForward)
 REGISTER_CUDA_EMBEDDING_KERNEL(EmbeddingBackward)
+REGISTER_CUDA_EMBEDDING_KERNEL(EmbeddingBackwardOut)
 
 #undef REGISTER_CUDA_EMBEDDING_KERNEL

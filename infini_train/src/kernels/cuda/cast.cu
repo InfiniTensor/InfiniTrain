@@ -12,6 +12,7 @@
 
 #include "infini_train/src/core/runtime/cuda/cuda_dispatch.h"
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
+#include "infini_train/src/kernels/cuda/strided_layout.cuh"
 
 namespace infini_train::kernels::cuda {
 
@@ -69,11 +70,11 @@ __global__ void CastBf16ToFloatVec4Kernel(float *__restrict__ dst,
 
 template <typename Tdst, typename Tsrc>
 __global__ void CastKernel(Tdst *__restrict__ dst, const Tsrc *__restrict__ src,
-                           size_t num_elements) {
+                           size_t num_elements, StridedLayout source) {
   const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
   for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
        idx < num_elements; idx += stride) {
-    dst[idx] = common::cuda::Cast<Tdst>(src[idx]);
+    dst[idx] = common::cuda::Cast<Tdst>(src[source.Offset(idx)]);
   }
 }
 
@@ -94,8 +95,9 @@ std::shared_ptr<Tensor> Cast(std::shared_ptr<Tensor> input, DataType dtype) {
 
   constexpr int kThreads = 256;
   const DataType src_dtype = input->Dtype();
-  if (dtype == DataType::kBFLOAT16 && src_dtype == DataType::kFLOAT32 &&
-      num_elements >= 4 &&
+  const bool dense = input->IsContiguous();
+  if (dense && dtype == DataType::kBFLOAT16 &&
+      src_dtype == DataType::kFLOAT32 && num_elements >= 4 &&
       ((reinterpret_cast<uintptr_t>(input->DataPtr()) & 15) == 0) &&
       ((reinterpret_cast<uintptr_t>(dst_tensor->DataPtr()) & 7) == 0)) {
     const size_t num_vecs = num_elements / 4;
@@ -106,8 +108,8 @@ std::shared_ptr<Tensor> Cast(std::shared_ptr<Tensor> input, DataType dtype) {
         static_cast<const float *>(input->DataPtr()), num_elements);
     return dst_tensor;
   }
-  if (dtype == DataType::kFLOAT32 && src_dtype == DataType::kBFLOAT16 &&
-      num_elements >= 4 &&
+  if (dense && dtype == DataType::kFLOAT32 &&
+      src_dtype == DataType::kBFLOAT16 && num_elements >= 4 &&
       ((reinterpret_cast<uintptr_t>(input->DataPtr()) & 7) == 0) &&
       ((reinterpret_cast<uintptr_t>(dst_tensor->DataPtr()) & 15) == 0)) {
     const size_t num_vecs = num_elements / 4;
@@ -119,6 +121,7 @@ std::shared_ptr<Tensor> Cast(std::shared_ptr<Tensor> input, DataType dtype) {
     return dst_tensor;
   }
 
+  const auto source = DescribeLayout(input);
   const int num_blocks = static_cast<int>(
       std::min<size_t>((num_elements + kThreads - 1) / kThreads, 65535));
   core::cuda::DispatchCudaFunc<
@@ -128,8 +131,8 @@ std::shared_ptr<Tensor> Cast(std::shared_ptr<Tensor> input, DataType dtype) {
       [=]<typename Tdst, typename Tsrc>() {
         auto *dst = static_cast<Tdst *>(dst_tensor->DataPtr());
         const auto *src = static_cast<const Tsrc *>(input->DataPtr());
-        CastKernel<Tdst, Tsrc>
-            <<<num_blocks, kThreads, 0, cuda_stream>>>(dst, src, num_elements);
+        CastKernel<Tdst, Tsrc><<<num_blocks, kThreads, 0, cuda_stream>>>(
+            dst, src, num_elements, source);
       },
       "CUDA Cast");
 

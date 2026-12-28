@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstdlib>
+#include <ostream>
 #include <string_view>
 
 #include "glog/logging.h"

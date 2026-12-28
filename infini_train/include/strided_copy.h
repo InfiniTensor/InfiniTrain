@@ -32,11 +32,12 @@ struct StridedCopyParams {
 //  * CPU tensors are copied with a coalesced strided loop.
 //  * Accelerator tensors (rank <= 8) are rebuilt from a contiguous base block
 //    with the SliceForward / TransposeForward kernels that every backend
-//    already registers (see PlanSlicePermute). This keeps InfiniTrain-Backends
-//    unmodified. Layouts that cannot be decomposed (e.g. broadcast strides,
-//    rank > 8, or reconstructed base exceeding storage capacity) fall back to
-//    one device memcpy per contiguous run and are reported once as
-//    LayoutEvent::kSpanCopyFallback.
+//    already registers (see PlanSlicePermute). PrivateUse1 can also repeat a
+//    dense block across one coalesced broadcast axis with
+//    RepeatInterleaveForward. Layouts that cannot be decomposed (e.g. separate
+//    broadcast axes, rank > 8, or reconstructed base exceeding storage
+//    capacity) fall back to one device memcpy per contiguous run and are
+//    reported once as LayoutEvent::kSpanCopyFallback.
 
 // Returns `src` itself when it is already contiguous; otherwise returns a new
 // contiguous tensor (fresh storage) holding the same values. Never records

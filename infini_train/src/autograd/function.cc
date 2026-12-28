@@ -1,30 +1,93 @@
 #include "infini_train/include/autograd/function.h"
 
 #include <algorithm>
+#include <cstdint>
+#include <cstdlib>
 #include <ostream>
+#include <typeinfo>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 #include "glog/logging.h"
 
 #include "infini_train/include/autocast.h"
 #include "infini_train/include/autograd/accumulate.h"
+#include "infini_train/include/autograd/activations.h"
+#include "infini_train/include/autograd/attention_ultra.h"
+#include "infini_train/include/autograd/elementwise.h"
 #include "infini_train/include/autograd/grad_mode.h"
+#include "infini_train/include/autograd/linear.h"
 #include "infini_train/include/common/hook.h"  // IWYU pragma: keep
+#include "infini_train/include/core/privateuse1_backend.h"
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/storage.h"
 #include "infini_train/include/strided_copy.h"
 #include "infini_train/include/tensor.h"
 #include "infini_train/include/utils/precision_check_config.h"
 #include "infini_train/include/utils/precision_checker.h"
+#include "infini_train/include/view_mode.h"
 
 namespace infini_train::autograd {
 
 namespace {
 thread_local std::vector<FunctionCtx::SavedTensorHooks> tls_saved_tensor_hooks;
 thread_local std::vector<FunctionCtx::InputObserver> tls_input_observers;
+
+// Each bit enables a single exact, one-operation reconstruction during
+// backward. 1 = autocast leaf weights, 2 = SwiGLU result, 4 = broadcast
+// product.
+int MacaReplayMask() {
+  static const int mask = [] {
+    const char *flag = std::getenv("INFINITRAIN_MACA_SAVED_REPLAY");
+    return flag && flag[0] >= '1' && flag[0] <= '7' && !flag[1] ? flag[0] - '0'
+                                                                : 0;
+  }();
+  return mask;
+}
+
+// Keep the original FP32 leaf, which is already owned by the optimizer.
+// Repeat the same BF16 conversion just before the gradient GEMM.
+FunctionCtx::SavedTensorUnpackHook ReplayWeight(
+    const std::shared_ptr<Tensor> &weight,
+    const std::shared_ptr<Tensor> &cast) {
+  if (!weight || weight->GetDevice() != cast->GetDevice() ||
+      !weight->is_leaf() || !weight->requires_grad() || weight->IsView() ||
+      !weight->IsContiguous() || weight->Dims().size() != 2 ||
+      weight->Dtype() != DataType::kFLOAT32 ||
+      cast->Dtype() != DataType::kBFLOAT16) {
+    return {};
+  }
+  return [weight, counter = weight->VersionCounterPtr(),
+          stamp = weight->Version()](const std::shared_ptr<void> &) {
+    CHECK(weight->VersionCounterPtr() == counter && weight->Version() == stamp)
+        << "autocast leaf modified by an inplace operation";
+    NoGradGuard guard;
+    // Recreate the saved operand only. Tensor::To would also copy any
+    // gradient the leaf accumulated via an independent branch.
+    const auto device = weight->GetDevice();
+    core::DeviceGuard device_guard(device);
+    return Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+        {device.type(), "Cast"}, weight, DataType::kBFLOAT16);
+  };
+}
+
+// Copy only the producer's context, never the output. The counter survives
+// independently of its buffer and also detects writes through detached aliases.
+FunctionCtx::SavedTensorUnpackHook ReplayActivation(
+    const FunctionCtx &source, bool gate,
+    const std::shared_ptr<VersionCounter> &counter, uint64_t stamp) {
+  return [source, gate, counter, stamp](const std::shared_ptr<void> &) {
+    CHECK(counter && counter->value() == stamp)
+        << "saved activation modified by an inplace operation";
+    NoGradGuard guard;
+    const auto args = source.GetSavedTensors();
+    return gate ? SwiGLU().Forward(args)[0] : Mul().Forward(args)[0];
+  };
+}
 
 struct BackwardGraphTask {
   std::unordered_map<Function *, int> expected_edges;
@@ -285,6 +348,57 @@ std::vector<std::shared_ptr<Tensor>> Function::Apply(
 
   if (record_context) {
     ctx_.SaveVariables(output_tensors);
+    // Checkpoint hooks own their own packing policy. Only ordinary, unobserved
+    // MACA projections and products may replace a saved value by a recipe.
+    if (device.IsPrivateUse1() && MacaReplayMask() && grad_enabled &&
+        tls_saved_tensor_hooks.empty() && tls_input_observers.empty() &&
+        IsStridedViewMode() && core::GetPrivateUse1BackendName() == "maca" &&
+        forward_pre_hooks_.empty() && forward_post_hooks_.empty() &&
+        backward_pre_hooks_.empty() && backward_post_hooks_.empty()) {
+      auto &saved = ctx_.saved_tensor_entries_;
+      const auto &ac = ctx_.forward_autocast_context();
+      const bool linear = typeid(*this) == typeid(Linear);
+      const bool projection = linear || typeid(*this) == typeid(SplitQKVLinear);
+      const bool product = typeid(*this) == typeid(Mul);
+      if ((MacaReplayMask() & 1) && projection && saved.size() == 2 &&
+          saved[1].tensor && autocast_inputs.size() >= 2 && ac.enabled &&
+          ac.device_type == device.type() &&
+          ac.autocast_dtype == DataType::kBFLOAT16 &&
+          saved[1].tensor == autocast_inputs[1]) {
+        auto replay = ReplayWeight(input_tensors[1], saved[1].tensor);
+        if (replay) {
+          saved[1].unpack = std::move(replay);
+          saved[1].tensor.reset();
+        }
+      }
+      const bool sw = linear && (MacaReplayMask() & 2);
+      if ((sw || (product && (MacaReplayMask() & 4))) && saved.size() == 2 &&
+          saved[0].tensor && saved[0].tensor == input_tensors[0]) {
+        auto &entry = saved[0];
+        const auto &x = entry.tensor;
+        const auto producer = x->grad_fn();
+        const auto *fn = producer.get();
+        if (fn && x->Version() == 0 && x->IsContiguous() && !x->IsView() &&
+            fn->forward_pre_hooks_.empty() && fn->forward_post_hooks_.empty() &&
+            fn->backward_pre_hooks_.empty() &&
+            fn->backward_post_hooks_.empty()) {
+          const auto &prior = fn->ctx_.saved_tensor_entries_;
+          // Only one operation may be replayed. A materialized input to this
+          // recipe must already be saved by its own ordinary backward.
+          const bool gate = sw && typeid(*fn) == typeid(SwiGLU) &&
+                            prior.size() == 1 && prior[0].tensor;
+          const bool scale =
+              product && typeid(*fn) == typeid(Mul) && prior.size() == 2 &&
+              prior[0].tensor && prior[1].tensor &&
+              prior[1].tensor->NumElements() < prior[0].tensor->NumElements();
+          if (gate || scale) {
+            entry.unpack = ReplayActivation(
+                fn->ctx_, gate, entry.version_counter, entry.saved_version);
+            entry.tensor.reset();
+          }
+        }
+      }
+    }
   } else {
     ctx_.ReleaseVariables();
   }
@@ -403,6 +517,33 @@ void Function::ExecuteBackwardGraph(std::shared_ptr<Tensor> root_grad,
 
   ActiveGraphTaskGuard guard(&task);
   BackwardPartial(std::move(root_grad), root_output_idx);
+}
+
+const Function *Function::ExclusiveGradientDestination(
+    size_t input_index) const {
+  if (!tls_active_graph_task || input_index >= next_functions_.size() ||
+      !backward_pre_hooks_.empty() || !backward_post_hooks_.empty()) {
+    return nullptr;
+  }
+  const auto &[next, output_index] = next_functions_[input_index];
+  if (!next || output_index != 0 || !next->backward_pre_hooks_.empty() ||
+      !next->backward_post_hooks_.empty()) {
+    return nullptr;
+  }
+  const auto &edges = tls_active_graph_task->expected_edges;
+  // A preceding branch that runs first could install a new hook on
+  // this destination. Only fuse if each such edge must still wait for
+  // at least one additional gradient before invoking any hooks.
+  for (size_t i = 0; i < input_index; ++i) {
+    auto *prior = next_functions_[i].first.get();
+    const auto first = edges.find(prior);
+    if (prior && (first == edges.end() || first->second <= 1 ||
+                  tls_active_graph_task->edges_reached.contains(prior))) {
+      return nullptr;
+    }
+  }
+  const auto it = edges.find(next.get());
+  return it != edges.end() && it->second == 1 ? next.get() : nullptr;
 }
 
 void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,

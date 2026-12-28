@@ -381,12 +381,24 @@ void Tensor::Fill(Scalar value) {
   auto device = GetDevice();
   core::DeviceGuard guard(device);
   if (!is_contiguous_) {
-    // Fill a dense temporary with the registered kernel, then scatter it
-    // through the view so only the viewed elements change.
-    auto dense = std::make_shared<Tensor>(dims_, dtype_, device);
-    dense->Fill(value);
-    layout::StridedCopy(*this, *dense);
-    return;
+    // A permutation of one dense span touches every element exactly once.
+    // The scalar is invariant under reordering. Preserve the storage offset
+    // and the shared version counter when dispatching the physical fill.
+    if (IsStridedViewMode() &&
+        layout::IsNonOverlappingAndDense(dims_, strides_)) {
+      auto span = AsStridedInternal({static_cast<int64_t>(num_elements_)}, {1},
+                                    StorageOffset());
+      span->Fill(value);
+      return;
+    }
+    // A validated CUDA Fill can write the selected elements in place.
+    if (!IsStridedViewMode() || device.type() != Device::DeviceType::kCUDA ||
+        dims_.size() > layout::kMaxFastStridedCopyRank) {
+      auto dense = std::make_shared<Tensor>(dims_, dtype_, device);
+      dense->Fill(value);
+      layout::StridedCopy(*this, *dense);
+      return;
+    }
   }
   auto kernel = Dispatcher::Instance().GetKernel({device.type(), "Fill"});
   kernel.Call<void>(shared_from_this(), value);

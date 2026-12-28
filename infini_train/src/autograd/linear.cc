@@ -1,14 +1,20 @@
 #include "infini_train/include/autograd/linear.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <functional>
 #include <numeric>
 #include <optional>
 #include <ostream>
+#include <string>
+#include <string_view>
+#include <typeinfo>
 
 #include "glog/logging.h"
 
+#include "infini_train/include/autocast.h"
 #include "infini_train/include/autograd/grad_mode.h"
+#include "infini_train/include/core/privateuse1_backend.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
@@ -17,8 +23,32 @@
 #include "infini_train/include/tensor_layout.h"
 #include "infini_train/include/view_mode.h"
 
+#include "infini_train/src/autograd/cuda_options.h"
+
 namespace infini_train::autograd {
 namespace {
+
+bool ReuseGradientCast() {
+  static const bool enabled = ReadCudaOption("INFINITRAIN_CUDA_REUSE_CAST");
+  return enabled && IsStridedViewMode();
+}
+
+bool ShareDenseGradient(Device device) {
+  if (device.IsCUDA()) {
+    return ReuseGradientCast();
+  }
+  if (!device.IsPrivateUse1() || !IsStridedViewMode()) {
+    return false;
+  }
+  // The MACA provider casts FP32 dOutput to the operand type independently
+  // inside both dense backward kernels. Other providers may keep FP32.
+  static const bool enabled = [] {
+    const char *flag = std::getenv("INFINITRAIN_MACA_REUSE_CAST");
+    return flag && std::string_view(flag) == "1" &&
+           core::GetPrivateUse1BackendName() == "maca";
+  }();
+  return enabled;
+}
 
 bool IsGemmDtype(DataType dtype) {
   return dtype == DataType::kFLOAT32 || dtype == DataType::kBFLOAT16;
@@ -195,6 +225,23 @@ void Linear::SetupContext(
   input_dims_ = input->Dims();
 }
 
+bool Linear::CanFuseBfloat16Cast(const Function *destination) {
+  if (!destination || typeid(*destination) != typeid(Linear)) {
+    return false;
+  }
+  const auto *projection = static_cast<const Linear *>(destination);
+  const auto &ac = projection->ctx_.forward_autocast_context();
+  // Both dInput and dWeight cast dOutput to the GEMM input dtype. A bias
+  // gradient instead needs the original FP32 dOutput for its reduction.
+  return !projection->bias_ && ac.enabled &&
+         ((ac.device_type == Device::DeviceType::kCUDA &&
+           ReuseGradientCast()) ||
+          (ac.device_type == Device::DeviceType::kPrivateUse1 &&
+           IsStridedViewMode() &&
+           core::GetPrivateUse1BackendName() == "maca")) &&
+         ac.autocast_dtype == DataType::kBFLOAT16;
+}
+
 std::vector<std::shared_ptr<Tensor>> Linear::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
   auto saved_tensors = ctx_.GetSavedTensors();
@@ -292,15 +339,26 @@ std::vector<std::shared_ptr<Tensor>> Linear::Backward(
     }
   }
 
+  // The dense dInput and dWeight paths both convert dOutput to the
+  // operand dtype. Share that conversion, leaving the FP32 dBias input
+  // untouched. Release the temporary before any reduction workspace.
+  auto gemm_grad = grad_output;
+  if (need_grad_input && need_grad_weight && !grad_input && !grad_weight &&
+      compute_dtype == DataType::kBFLOAT16 &&
+      grad_output->Dtype() == DataType::kFLOAT32 &&
+      ShareDenseGradient(device)) {
+    gemm_grad = cast_grad(compute_dtype);
+  }
   if (need_grad_input && !grad_input) {
     grad_input =
-        linear::BackwardInput(weight, grad_output, /*transpose=*/true,
+        linear::BackwardInput(weight, gemm_grad, /*transpose=*/true,
                               in_features_, out_features_, input_dims_);
   }
   if (need_grad_weight && !grad_weight) {
-    grad_weight = linear::BackwardWeight(input, grad_output, /*transpose=*/true,
+    grad_weight = linear::BackwardWeight(input, gemm_grad, /*transpose=*/true,
                                          in_features_, out_features_);
   }
+  gemm_grad.reset();
   if (need_grad_bias) {
     grad_bias = linear::BackwardBias(grad_output, out_features_);
   }

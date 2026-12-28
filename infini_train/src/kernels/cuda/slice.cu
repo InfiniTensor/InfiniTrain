@@ -8,6 +8,7 @@
 #include "infini_train/include/common/cuda/common_cuda.h"
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/strided_copy.h"
 #include "infini_train/include/tensor.h"
 
 #include "infini_train/src/core/runtime/cuda/cuda_dispatch.h"
@@ -17,6 +18,7 @@ namespace infini_train::kernels::cuda {
 
 namespace {
 constexpr int kMaxFastSliceDims = 8;
+static_assert(kMaxFastSliceDims >= layout::kMaxFastStridedCopyRank);
 
 // Passed by value in kernel arguments (constant memory) for <= 8D slices to
 // avoid per-call cudaMallocAsync/H2D/cudaStreamSynchronize round-trips.
@@ -57,12 +59,15 @@ __global__ void SliceInnerSpanKernel(const T *__restrict__ src,
        row < outer_rows; row += row_stride) {
     int64_t rem = row;
     int64_t in_base = inner_start;
+    int64_t out_base = kIsBackward ? 0 : row * inner;
     for (int d = outer_dims - 1; d >= 0; --d) {
       const int64_t c = rem % meta.new_dims[d];
       rem /= meta.new_dims[d];
       in_base += (meta.starts[d] + c * meta.steps[d]) * meta.in_strides[d];
+      if constexpr (kIsBackward) {
+        out_base += c * meta.out_strides[d];
+      }
     }
-    const int64_t out_base = row * inner;
     const T *s_ptr = kIsBackward ? (src + out_base) : (src + in_base);
     T *d_ptr = kIsBackward ? (dst + in_base) : (dst + out_base);
 
@@ -92,12 +97,20 @@ __global__ void SliceFastKernel(const T *__restrict__ src, T *__restrict__ dst,
            static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
        out_idx < total_elements; out_idx += stride) {
     int64_t in_index = 0;
-    for (int i = 0; i < meta.num_dims; ++i) {
-      const int64_t idx = (out_idx / meta.out_strides[i]) % meta.new_dims[i];
+    int64_t source = 0;
+    int64_t rem = out_idx;
+    for (int i = meta.num_dims - 1; i >= 0; --i) {
+      const int64_t idx = i ? rem % meta.new_dims[i] : rem;
+      if (i) {
+        rem /= meta.new_dims[i];
+      }
       in_index += (meta.starts[i] + idx * meta.steps[i]) * meta.in_strides[i];
+      if constexpr (kIsBackward) {
+        source += idx * meta.out_strides[i];
+      }
     }
-    if (kIsBackward) {
-      dst[in_index] = src[out_idx];
+    if constexpr (kIsBackward) {
+      dst[in_index] = src[source];
     } else {
       dst[out_idx] = src[in_index];
     }
@@ -286,8 +299,12 @@ std::shared_ptr<Tensor> SliceBackward(
   for (size_t i = 0; i < starts.size(); ++i) {
     CHECK_LE(starts[i], ends[i]);
     CHECK_LT(0, steps[i]);
-    new_dims.push_back((ends[i] - starts[i] + steps[i] - 1) / steps[i]);
+    CHECK_GE(starts[i], 0);
+    CHECK_LE(ends[i], dims[i]);
+    const int64_t n = ends[i] - starts[i];
+    new_dims.push_back(n == 0 ? 0 : 1 + (n - 1) / steps[i]);
   }
+  CHECK(grad_output->Dims() == new_dims);
 
   auto grad_output_dtype = grad_output->Dtype();
   auto grad_input = std::make_shared<Tensor>(input->Dims(), grad_output_dtype,
@@ -322,10 +339,13 @@ std::shared_ptr<Tensor> SliceBackward(
       meta.starts[i] = starts[i];
       meta.steps[i] = steps[i];
       meta.in_strides[i] = src_strides[i];
-      meta.out_strides[i] = dst_strides[i];
+      // DataPtr already includes the gradient's storage offset. Source
+      // strides may be padded, transposed or zero along a broadcast axis.
+      meta.out_strides[i] = grad_output->Strides()[i];
     }
-    const bool inner_span = num_dims >= 1 && steps[num_dims - 1] == 1 &&
-                            new_dims[num_dims - 1] >= 8;
+    const bool inner_span = num_dims >= 1 && steps.back() == 1 &&
+                            grad_output->Strides().back() == 1 &&
+                            new_dims.back() >= 8;
     if (inner_span) {
       const int64_t inner = new_dims[num_dims - 1];
       const int64_t outer_rows = total_elements / inner;

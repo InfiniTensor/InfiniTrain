@@ -21,10 +21,6 @@
 #include "infini_train/include/storage.h"
 #include "infini_train/include/tensor.h"
 
-namespace infini_train {
-class VersionCounter;
-}
-
 namespace infini_train::utils::checkpoint {
 namespace {
 constexpr char kCheckpointType[] = "Checkpoint";

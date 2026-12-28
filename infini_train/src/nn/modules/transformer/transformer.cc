@@ -3,11 +3,12 @@
 #include <stdint.h>
 
 #include <algorithm>
-#include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <map>
 #include <ostream>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <typeinfo>
 #include <unordered_map>
@@ -24,6 +25,7 @@
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/nn/functional.h"
 #include "infini_train/include/nn/init.h"
+#include "infini_train/include/nn/lora/lora_parallel_linear.h"
 #include "infini_train/include/nn/modules/container.h"
 #include "infini_train/include/nn/modules/module.h"
 #include "infini_train/include/nn/modules/normalization.h"
@@ -44,6 +46,23 @@
 
 namespace infini_train::nn {
 namespace {
+bool SupportsChunkProjection(const parallel::ColumnParallelLinear &projection) {
+  if (typeid(projection) == typeid(parallel::ColumnParallelLinear)) {
+    return true;
+  }
+  // Keep the original dispatch for user-defined projections, merged adapters
+  // and unverified distributed configurations. A LoRA module must execute
+  // its own Forward, including the replicated A and the local B projections.
+  if (typeid(projection) != typeid(lora::LoRAColumnParallelLinear) ||
+      parallel::global::GetTensorParallelSize() != 1) {
+    return false;
+  }
+  const char *flag = std::getenv("INFINITRAIN_PACKED_LORA");
+  return flag && std::string_view(flag) == "1" &&
+         !static_cast<const lora::LoRAColumnParallelLinear &>(projection)
+              .IsMerged();
+}
+
 bool CanUseChunkUltra(const TransformerConfig &config,
                       const std::shared_ptr<nn::ModuleList> &layers,
                       const Device &device, int64_t batch_size, int64_t seq_len,
@@ -90,8 +109,7 @@ bool CanUseChunkUltra(const TransformerConfig &config,
     const auto *projection =
         dynamic_cast<const parallel::ColumnParallelLinear *>(
             &attention->module(CausalSelfAttention::kCAttnLayerName));
-    if (!projection ||
-        typeid(*projection) != typeid(parallel::ColumnParallelLinear) ||
+    if (!projection || !SupportsChunkProjection(*projection) ||
         projection->gather_output() || projection->skip_bias_add() ||
         projection->sequence_parallel() || projection->HasHooks()) {
       return false;

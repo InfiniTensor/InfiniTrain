@@ -135,18 +135,7 @@ class Module : public std::enable_shared_from_this<Module> {
       std::unordered_set<Module *> *memory = nullptr,
       const std::string &prefix = "", bool remove_duplicate = true);
 
-  bool HasHooks() const {
-    auto any_active = [](const auto &hooks) {
-      for (const auto &hook : hooks) {
-        if (hook) {
-          return true;
-        }
-      }
-      return false;
-    };
-    return any_active(forward_pre_hooks_) || any_active(forward_post_hooks_) ||
-           any_active(backward_pre_hooks_) || any_active(backward_post_hooks_);
-  }
+  bool HasHooks() const;
 
   // Hook registration methods
   std::shared_ptr<infini_train::HookHandle> RegisterForwardPreHook(

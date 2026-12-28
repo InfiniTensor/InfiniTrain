@@ -17,8 +17,8 @@
 #include <utility>
 
 #include "infini_train/include/autograd/function.h"
+#include "infini_train/include/common/hook.h"
 #include "infini_train/include/datatype.h"
-#include "infini_train/include/device.h"
 #include "infini_train/include/nn/modules/module.h"
 #include "infini_train/include/nn/parallel/global.h"
 #include "infini_train/include/strided_copy.h"

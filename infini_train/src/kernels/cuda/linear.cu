@@ -16,6 +16,7 @@
 #include "infini_train/src/core/runtime/cuda/cuda_dispatch.h"
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
 #include "infini_train/src/kernels/cuda/common/gemm.cuh"
+#include "infini_train/src/kernels/cuda/parameter_grad.cuh"
 
 namespace infini_train::kernels::cuda {
 
@@ -193,51 +194,16 @@ std::shared_ptr<Tensor> LinearForward(const std::shared_ptr<Tensor> &input,
   return output;
 }
 
-// Coalesced 2D-tiled row reduction: 32 consecutive columns per warp across
-// threadIdx.x and 16 rows across threadIdx.y. Deterministic (zero atomics) and
-// supports an optional split-row grid dimension (blockIdx.y) to saturate SMs
-// when num_cols is small relative to num_rows.
-template <typename TIn, typename TOut>
-__global__ void ReduceRowsPartialKernel(const TIn *__restrict__ input,
-                                        TOut *__restrict__ output,
-                                        int64_t num_rows, int64_t num_cols) {
-  constexpr int kTileX = 32;
-  constexpr int kTileY = 16;
-  __shared__ float smem[kTileY][kTileX + 1];
-
-  const int64_t col = static_cast<int64_t>(blockIdx.x) * kTileX + threadIdx.x;
-  const int64_t split_id = blockIdx.y;
-  const int64_t num_splits = gridDim.y;
-  const int64_t row_start = (num_rows * split_id) / num_splits;
-  const int64_t row_end = (num_rows * (split_id + 1)) / num_splits;
-
-  float sum = 0.0f;
-  if (col < num_cols) {
-    for (int64_t row = row_start + threadIdx.y; row < row_end; row += kTileY) {
-      sum += common::cuda::Cast<float>(input[row * num_cols + col]);
-    }
+namespace {
+template <typename T>
+struct LinearParamReader {
+  static constexpr bool kWeight = false;
+  const T *dy;
+  __device__ float Gradient(int64_t row, int64_t col, int64_t width) const {
+    return common::cuda::Cast<float>(dy[row * width + col]);
   }
-  smem[threadIdx.y][threadIdx.x] = sum;
-  __syncthreads();
-
-  if (threadIdx.y < 8) {
-    smem[threadIdx.y][threadIdx.x] += smem[threadIdx.y + 8][threadIdx.x];
-  }
-  __syncthreads();
-  if (threadIdx.y < 4) {
-    smem[threadIdx.y][threadIdx.x] += smem[threadIdx.y + 4][threadIdx.x];
-  }
-  __syncthreads();
-  if (threadIdx.y < 2) {
-    smem[threadIdx.y][threadIdx.x] += smem[threadIdx.y + 2][threadIdx.x];
-  }
-  __syncthreads();
-
-  if (threadIdx.y == 0 && col < num_cols) {
-    output[split_id * num_cols + col] =
-        common::cuda::Cast<TOut>(smem[0][threadIdx.x] + smem[1][threadIdx.x]);
-  }
-}
+};
+}  // namespace
 
 std::shared_ptr<Tensor> LinearBackwardInput(
     const std::shared_ptr<Tensor> &weight,
@@ -394,8 +360,10 @@ std::shared_ptr<Tensor> LinearBackwardWeight(
   return grad_weight;
 }
 
-std::shared_ptr<Tensor> LinearBackwardBias(
-    const std::shared_ptr<Tensor> &grad_output, int64_t out_features) {
+namespace {
+std::shared_ptr<Tensor> LinearBackwardBiasImpl(
+    const std::shared_ptr<Tensor> &grad_output, int64_t out_features,
+    const std::shared_ptr<Tensor> &destination) {
   const auto &dims = grad_output->Dims();
   CHECK_GE(dims.size(), 2);
   CHECK_EQ(dims.back(), out_features);
@@ -408,9 +376,15 @@ std::shared_ptr<Tensor> LinearBackwardBias(
   auto output_dtype = (compute_dtype == DataType::kBFLOAT16)
                           ? DataType::kFLOAT32
                           : compute_dtype;
-  auto grad_bias =
-      std::make_shared<Tensor>(std::vector<int64_t>{out_features}, output_dtype,
-                               grad_output->GetDevice());
+  auto grad_bias = destination;
+  if (grad_bias) {
+    CHECK(grad_bias->Dtype() == output_dtype);
+    CHECK(grad_bias->IsContiguous());
+  } else {
+    grad_bias =
+        std::make_shared<Tensor>(std::vector<int64_t>{out_features},
+                                 output_dtype, grad_output->GetDevice());
+  }
 
   auto device = grad_output->GetDevice();
   const auto cuda_stream =
@@ -423,34 +397,14 @@ std::shared_ptr<Tensor> LinearBackwardBias(
     return grad_bias;
   }
   if (bs == 0) {
-    grad_bias->Fill(0.0f);
-    return grad_bias;
-  }
-
-  // d_bias = \sum_{i=0}^{bs-1} d_output[i]
-  constexpr int kTileX = 32;
-  constexpr int kTileY = 16;
-  const int64_t col_blocks = (out_features + kTileX - 1) / kTileX;
-  int64_t split_k = 1;
-  if (col_blocks < 256 && bs >= 512) {
-    const int64_t target_splits = (256 + col_blocks - 1) / col_blocks;
-    const int64_t max_row_splits = bs / 256;
-    split_k =
-        std::min<int64_t>(int64_t{16}, std::min(target_splits, max_row_splits));
-    if (split_k < 1) {
-      split_k = 1;
+    if (destination) {
+      // The dispatcher's writable argument guard owns version accounting.
+      CUDA_CHECK(cudaMemsetAsync(grad_bias->DataPtr(), 0,
+                                 grad_bias->SizeInBytes(), cuda_stream));
+    } else {
+      grad_bias->Fill(0.0f);
     }
-  }
-  const dim3 block_dim(kTileX, kTileY);
-  const dim3 grid_stage1(static_cast<unsigned int>(col_blocks),
-                         static_cast<unsigned int>(split_k));
-  const dim3 grid_stage2(static_cast<unsigned int>(col_blocks), 1);
-
-  std::shared_ptr<Tensor> partials;
-  if (split_k > 1) {
-    partials =
-        std::make_shared<Tensor>(std::vector<int64_t>{split_k, out_features},
-                                 DataType::kFLOAT32, device);
+    return grad_bias;
   }
 
   core::cuda::DispatchCudaFunc<DataType::kFLOAT32, DataType::kBFLOAT16>(
@@ -458,23 +412,30 @@ std::shared_ptr<Tensor> LinearBackwardBias(
       [=]<typename TIn>() {
         const auto *in_ptr = static_cast<const TIn *>(grad_output->DataPtr());
         auto *out_ptr = static_cast<float *>(grad_bias->DataPtr());
-        if (split_k == 1) {
-          ReduceRowsPartialKernel<TIn, float>
-              <<<grid_stage1, block_dim, 0, cuda_stream>>>(in_ptr, out_ptr, bs,
-                                                           out_features);
-        } else {
-          auto *part_ptr = static_cast<float *>(partials->DataPtr());
-          ReduceRowsPartialKernel<TIn, float>
-              <<<grid_stage1, block_dim, 0, cuda_stream>>>(in_ptr, part_ptr, bs,
-                                                           out_features);
-          ReduceRowsPartialKernel<float, float>
-              <<<grid_stage2, block_dim, 0, cuda_stream>>>(
-                  part_ptr, out_ptr, split_k, out_features);
-        }
+        ParameterGradKernel<float>
+            <<<ParameterBlocks(out_features), kParamThreads, 0, cuda_stream>>>(
+                LinearParamReader<TIn>{in_ptr}, nullptr, out_ptr, bs,
+                out_features);
       },
       "CUDA LinearBackwardBias");
 
   return grad_bias;
+}
+}  // namespace
+
+std::shared_ptr<Tensor> LinearBackwardBias(
+    const std::shared_ptr<Tensor> &grad_output, int64_t out_features) {
+  return LinearBackwardBiasImpl(grad_output, out_features, nullptr);
+}
+
+void LinearBackwardBiasOut(const std::shared_ptr<Tensor> &grad_output,
+                           const std::shared_ptr<Tensor> &grad_bias) {
+  CHECK(grad_output && grad_bias);
+  CHECK(grad_output->GetDevice() == grad_bias->GetDevice());
+  CHECK(grad_output->IsContiguous());
+  CHECK_EQ(grad_bias->Dims().size(), 1);
+  CHECK(grad_bias->Dtype() == DataType::kFLOAT32);
+  LinearBackwardBiasImpl(grad_output, grad_bias->Dims()[0], grad_bias);
 }
 }  // namespace infini_train::kernels::cuda
 
@@ -486,5 +447,6 @@ REGISTER_CUDA_LINEAR_KERNEL(LinearForward)
 REGISTER_CUDA_LINEAR_KERNEL(LinearBackwardInput)
 REGISTER_CUDA_LINEAR_KERNEL(LinearBackwardWeight)
 REGISTER_CUDA_LINEAR_KERNEL(LinearBackwardBias)
+REGISTER_CUDA_LINEAR_KERNEL(LinearBackwardBiasOut)
 
 #undef REGISTER_CUDA_LINEAR_KERNEL

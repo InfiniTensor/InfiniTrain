@@ -12,9 +12,11 @@
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/strided_copy.h"
 #include "infini_train/include/tensor.h"
+#include "infini_train/include/tensor_layout.h"
 
 #include "infini_train/src/core/runtime/cuda/cuda_dispatch.h"
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
+#include "infini_train/src/kernels/cuda/strided_layout.cuh"
 
 namespace infini_train::kernels::cuda {
 
@@ -209,7 +211,8 @@ __global__ void MaskTailScalarKernel(const T *__restrict__ input,
 template <typename T>
 __global__ void RepeatInterleaveInnerVecKernel(
     const T *__restrict__ input, T *__restrict__ output, int64_t outer,
-    int64_t dim_size, int64_t repeat, int64_t inner_vec, int threads_per_row) {
+    int64_t dim_size, int64_t repeat, int64_t inner_vec, int threads_per_row,
+    StridedLayout source) {
   const int64_t total_out_rows = outer * dim_size * repeat;
   const uint4 *src_v = reinterpret_cast<const uint4 *>(input);
   uint4 *dst_v = reinterpret_cast<uint4 *>(output);
@@ -221,13 +224,10 @@ __global__ void RepeatInterleaveInnerVecKernel(
   for (int64_t out_row =
            static_cast<int64_t>(blockIdx.x) * rows_per_block + row_in_block;
        out_row < total_out_rows; out_row += row_stride) {
-    const int64_t o = out_row / (dim_size * repeat);
-    const int64_t di = (out_row / repeat) % dim_size;
-    const int64_t in_row = o * dim_size + di;
-    const uint4 *src_row = src_v + in_row * inner_vec;
+    const int64_t in_row = out_row / repeat;
     uint4 *dst_row = dst_v + out_row * inner_vec;
     for (int64_t k = lane; k < inner_vec; k += threads_per_row) {
-      dst_row[k] = src_row[k];
+      dst_row[k] = src_v[source.Offset(in_row * inner_vec + k)];
     }
   }
 }
@@ -1114,7 +1114,8 @@ std::shared_ptr<Tensor> MaskBackward(const std::shared_ptr<Tensor> &grad_output,
 template <typename T>
 __global__ void RepeatInterleaveForwardKernel(const T *input, T *output,
                                               int64_t outer, int64_t dim_size,
-                                              int64_t inner, int64_t repeat) {
+                                              int64_t inner, int64_t repeat,
+                                              StridedLayout source) {
   const int64_t total = outer * dim_size * repeat * inner;
   const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
   for (int64_t idx =
@@ -1122,10 +1123,28 @@ __global__ void RepeatInterleaveForwardKernel(const T *input, T *output,
        idx < total; idx += stride) {
     const int64_t i = idx / inner;
     const int64_t j = idx % inner;
-    const int64_t o = i / (dim_size * repeat);
-    const int64_t di = (i / repeat) % dim_size;
-    output[idx] = input[(o * dim_size + di) * inner + j];
+    output[idx] = input[source.Offset((i / repeat) * inner + j)];
   }
+}
+
+// Convert element offsets to uint4 offsets only if no vector crosses a
+// discontinuity. The base pointer and logical row size are checked separately.
+static bool VectorizeRepeatLayout(StridedLayout &source, int64_t pack) {
+  if (source.rank == 0) {
+    return true;
+  }
+  const int last = source.rank - 1;
+  if (source.strides[last] != 1 || source.sizes[last] % pack != 0) {
+    return false;
+  }
+  for (int i = 0; i < last; ++i) {
+    if (source.strides[i] % pack != 0) {
+      return false;
+    }
+    source.strides[i] /= pack;
+  }
+  source.sizes[last] /= pack;
+  return true;
 }
 
 std::shared_ptr<Tensor> RepeatInterleaveForward(
@@ -1136,19 +1155,21 @@ std::shared_ptr<Tensor> RepeatInterleaveForward(
 
   const auto &input_dims = input->Dims();
   const int64_t outer =
-      std::accumulate(input_dims.begin(), input_dims.begin() + dim, 1,
+      std::accumulate(input_dims.begin(), input_dims.begin() + dim, int64_t{1},
                       std::multiplies<int64_t>());
   const int64_t inner =
-      std::accumulate(input_dims.begin() + dim + 1, input_dims.end(), 1,
-                      std::multiplies<int64_t>());
+      std::accumulate(input_dims.begin() + dim + 1, input_dims.end(),
+                      int64_t{1}, std::multiplies<int64_t>());
   const int64_t dim_size = input_dims[dim];
 
   std::vector<int64_t> output_dims = input_dims;
-  output_dims[dim] = dim_size * repeat;
+  const auto expanded = layout::CheckedMul(dim_size, repeat);
+  CHECK(expanded.has_value());
+  output_dims[dim] = *expanded;
   auto output =
       std::make_shared<Tensor>(output_dims, input->Dtype(), input->GetDevice());
 
-  const int64_t total_elements = outer * dim_size * repeat * inner;
+  const int64_t total_elements = output->NumElements();
   if (total_elements == 0) {
     return output;
   }
@@ -1163,12 +1184,15 @@ std::shared_ptr<Tensor> RepeatInterleaveForward(
   const uintptr_t ptr_bits = reinterpret_cast<uintptr_t>(input->DataPtr()) |
                              reinterpret_cast<uintptr_t>(output->DataPtr());
 
+  const auto source = DescribeLayout(input);
   core::cuda::DispatchCudaFunc<INFINI_ALL_NUMERIC_TYPES>(
       input->Dtype(),
       [=]<typename T>() {
         const int64_t inner_bytes = inner * static_cast<int64_t>(sizeof(T));
+        auto vectors = source;
         if ((ptr_bits % 16 == 0) && (inner_bytes >= 16) &&
-            (inner_bytes % 16 == 0)) {
+            (inner_bytes % 16 == 0) &&
+            VectorizeRepeatLayout(vectors, sizeof(uint4) / sizeof(T))) {
           const int64_t total_out_rows = outer * dim_size * repeat;
           const int64_t inner_vec = inner_bytes / 16;
           const int tpr = ChooseThreadsPerRow(inner_vec, 8);
@@ -1179,7 +1203,7 @@ std::shared_ptr<Tensor> RepeatInterleaveForward(
               <<<num_blocks, kThreads, 0, cuda_stream>>>(
                   static_cast<const T *>(input->DataPtr()),
                   static_cast<T *>(output->DataPtr()), outer, dim_size, repeat,
-                  inner_vec, tpr);
+                  inner_vec, tpr, vectors);
         } else {
           const int num_blocks = static_cast<int>(std::min<int64_t>(
               (total_elements + kThreads - 1) / kThreads, 65535));
@@ -1187,10 +1211,11 @@ std::shared_ptr<Tensor> RepeatInterleaveForward(
               <<<num_blocks, kThreads, 0, cuda_stream>>>(
                   static_cast<const T *>(input->DataPtr()),
                   static_cast<T *>(output->DataPtr()), outer, dim_size, inner,
-                  repeat);
+                  repeat, source);
         }
       },
       "CUDA RepeatInterleaveForward");
+  CUDA_CHECK(cudaGetLastError());
 
   return output;
 }
@@ -1199,7 +1224,8 @@ template <typename T>
 __global__ void RepeatInterleaveBackwardKernel(const T *grad_output,
                                                T *grad_input, int64_t outer,
                                                int64_t dim_size, int64_t inner,
-                                               int64_t repeat) {
+                                               int64_t repeat,
+                                               StridedLayout source) {
   const int64_t total = outer * dim_size * inner;
   const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
   for (int64_t idx =
@@ -1214,7 +1240,7 @@ __global__ void RepeatInterleaveBackwardKernel(const T *grad_output,
     for (int64_t r = 0; r < repeat; ++r) {
       const int64_t out_idx =
           ((o * dim_size * repeat + di * repeat + r) * inner) + j;
-      sum += grad_output[out_idx];
+      sum += grad_output[source.Offset(out_idx)];
     }
     grad_input[idx] = sum;
   }
@@ -1226,24 +1252,33 @@ std::shared_ptr<Tensor> RepeatInterleaveBackward(
   CHECK_GE(dim, 0);
   CHECK_LT(dim, input_dims.size());
 
-  const int64_t outer =
-      std::accumulate(input_dims.begin(), input_dims.begin() + dim, 1,
-                      std::multiplies<int64_t>());
-  const int64_t inner =
-      std::accumulate(input_dims.begin() + dim + 1, input_dims.end(), 1,
-                      std::multiplies<int64_t>());
-  const int64_t dim_size = input_dims[dim];
-
-  int64_t repeat = grad_output->Dims()[dim] / dim_size;
-  CHECK_EQ(grad_output->Dims()[dim], dim_size * repeat);
-
+  const auto &shape = grad_output->Dims();
+  CHECK_EQ(shape.size(), input_dims.size());
+  for (size_t i = 0; i < shape.size(); ++i) {
+    if (static_cast<int64_t>(i) != dim) {
+      CHECK_EQ(shape[i], input_dims[i]);
+    }
+  }
   auto grad_input = std::make_shared<Tensor>(input_dims, grad_output->Dtype(),
                                              grad_output->GetDevice());
-
-  const int64_t total_elements = outer * dim_size * inner;
+  const int64_t total_elements = grad_input->NumElements();
   if (total_elements == 0) {
+    CHECK_EQ(grad_output->NumElements(), 0U);
     return grad_input;
   }
+  const int64_t outer =
+      std::accumulate(input_dims.begin(), input_dims.begin() + dim, int64_t{1},
+                      std::multiplies<int64_t>());
+  const int64_t inner =
+      std::accumulate(input_dims.begin() + dim + 1, input_dims.end(),
+                      int64_t{1}, std::multiplies<int64_t>());
+  const int64_t dim_size = input_dims[dim];
+
+  const int64_t repeat = grad_output->Dims()[dim] / dim_size;
+  CHECK_GT(repeat, 0);
+  CHECK_EQ(grad_output->Dims()[dim], dim_size * repeat);
+
+  const auto source = DescribeLayout(grad_output);
   constexpr int kThreads = 256;
   const int num_blocks = static_cast<int>(
       std::min<int64_t>((total_elements + kThreads - 1) / kThreads, 65535));
@@ -1261,9 +1296,10 @@ std::shared_ptr<Tensor> RepeatInterleaveBackward(
             <<<num_blocks, kThreads, 0, cuda_stream>>>(
                 static_cast<const T *>(grad_output->DataPtr()),
                 static_cast<T *>(grad_input->DataPtr()), outer, dim_size, inner,
-                repeat);
+                repeat, source);
       },
       "CUDA RepeatInterleaveBackward");
+  CUDA_CHECK(cudaGetLastError());
 
   return grad_input;
 }

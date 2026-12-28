@@ -1,9 +1,11 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <ostream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace infini_train {
@@ -47,6 +49,21 @@ struct LayoutEventRecord {
   int64_t dispatches = 0;
 };
 
+// A non-contiguous argument at the layout gate. References are borrowed
+// only for synchronous printing. This is a decision, never a copy event.
+struct LayoutDecisionRecord {
+  std::string_view kernel;
+  int arg_index;
+  const std::vector<int64_t> &sizes;
+  const std::vector<int64_t> &strides;
+  int64_t storage_offset;
+  int device_type;
+  int dtype;
+  bool writable;
+  bool direct;
+  std::string_view reason;
+};
+
 class LayoutFeedback {
  public:
   static LayoutFeedback &Instance();
@@ -69,13 +86,22 @@ class LayoutFeedback {
   void SetStreaming(bool enabled);
   bool streaming() const;
 
+  // Optional [LayoutDecision] lines do not affect movement counters.
+  static void TraceDecision(const LayoutDecisionRecord &record);
+
  private:
   LayoutFeedback();
 
   std::array<int64_t, static_cast<int>(LayoutEvent::kNumEvents)> counts_{};
   std::array<int64_t, static_cast<int>(LayoutEvent::kNumEvents)> bytes_{};
   std::array<int64_t, static_cast<int>(LayoutEvent::kNumEvents)> dispatches_{};
-  bool streaming_ = false;
+  friend bool LayoutDecisionStreaming();
+  inline static std::atomic<bool> streaming_{false};
 };
+
+// Skip all formatting, record construction and locking unless enabled.
+inline bool LayoutDecisionStreaming() {
+  return LayoutFeedback::streaming_.load(std::memory_order_relaxed);
+}
 
 }  // namespace infini_train

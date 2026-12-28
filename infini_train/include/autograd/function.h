@@ -149,6 +149,10 @@ class Function : public std::enable_shared_from_this<Function> {
   const std::string &type() const;
 
  protected:
+  // Returns a destination only for a single, unobserved gradient edge to
+  // output zero. Dtype-changing fusions must also check the consumer contract.
+  const Function *ExclusiveGradientDestination(size_t input_index) const;
+
   FunctionCtx ctx_;
 
  private:

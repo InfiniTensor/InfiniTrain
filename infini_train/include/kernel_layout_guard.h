@@ -21,11 +21,19 @@ namespace infini_train::kernel_guard {
 // Registers the bitmask of writable tensor argument indices for a void kernel
 // (bit `i` set => tensor argument `i` is mutated by the kernel and must pass
 // CheckWritable / overlap validation and write-back when materialized).
-// Built-in contracts are pre-registered for Fill, AccumulateGrad, and
-// AdamAccumulateGrad; any other void kernel taking tensor arguments must
-// register its contract before dispatch so unknown mutations fail closed.
+// BuiltinVoidKernelWritableMask defines the framework contracts. Other
+// void kernels taking tensor arguments must register their writable mask
+// before dispatch so unknown mutations fail closed.
 void RegisterVoidKernelWritableArgs(std::string_view kernel_name,
                                     uint64_t writable_arg_mask);
+
+// Native readers implement their own layout checks. Descriptor readers
+// also require strided view mode and a supported rank at the call site.
+enum class StridedReadPolicy : uint8_t {
+  kMaterialize,
+  kCudaDescriptor,
+  kNative,
+};
 
 // Precomputed per-kernel guard flags built once at Dispatcher::Register() time
 // so hot-path dispatches avoid repeated string comparisons and registry locks.
@@ -36,6 +44,7 @@ struct KernelProfile {
   bool sync_after_call = false;
   bool check_uniform_numel = false;
   bool is_add_sub_backward = false;
+  StridedReadPolicy strided_read = StridedReadPolicy::kMaterialize;
   bool has_builtin_writable_mask = false;
   uint64_t builtin_writable_mask = 0;
 };
@@ -72,7 +81,8 @@ bool CheckFastContiguousTensors(bool has_kernel_name,
 //      are validated with CheckWritable() and !HasInternalOverlap() BEFORE
 //      dispatch, must be pairwise disjoint, and read-only arguments are never
 //      written back;
-//   3. materializes every non-contiguous std::shared_ptr<Tensor> argument
+//   3. except for layout-aware reads and single-destination CUDA Fill,
+//      materializes every non-contiguous std::shared_ptr<Tensor> argument
 //      (also inside std::vector<std::shared_ptr<Tensor>>) before the call, and
 //      stages read-only contiguous aliases that overlap a writable destination
 //      at a different layout/offset;
@@ -178,7 +188,7 @@ class Scope {
   bool has_first_numel_ = false;
   size_t first_numel_ = 0;
   std::vector<Replacement> replaced_;
-  SmallList<Tensor *> written_contiguous_;
+  SmallList<Tensor *> written_direct_;
   SmallList<Tensor *> writable_originals_;
   SmallList<ReadOnlySlot> readonly_contiguous_;
 };
