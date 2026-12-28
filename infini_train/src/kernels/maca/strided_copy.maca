@@ -1,5 +1,3 @@
-#include "infini_train/include/strided_copy.h"
-
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -12,6 +10,7 @@
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/strided_copy.h"
 
 #include "runtime/maca_runtime_common.h"
 #include <mcr/mc_runtime.h>
