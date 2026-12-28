@@ -156,6 +156,20 @@ class DeviceGuardImpl {
   virtual void ResetMemPoolHighWatermarks(Device device) const;
 
   virtual std::pair<size_t, size_t> GetMemPoolPeakMB(Device device) const;
+
+  // ----------------------------------------------------------------------
+  // Graph capture & replay (optional backend capability)
+  // ----------------------------------------------------------------------
+
+  virtual bool SupportsGraphCapture() const;
+
+  virtual void GraphBeginCapture(Stream *stream) const;
+
+  virtual void *GraphEndCaptureAndInstantiate(Stream *stream) const;
+
+  virtual void GraphLaunch(void *graph_exec, Stream *stream) const;
+
+  virtual void GraphDestroy(void *graph_exec) const;
 };
 
 //
@@ -231,6 +245,13 @@ class DeviceGuardImplRegistry {
 };
 
 DeviceGuardImpl *GetDeviceGuardImpl(Device::DeviceType type);
+
+// Thread-local generation counter incremented whenever a kernel workspace
+// cache reallocates a persistent device buffer. CUDA Graph runners monitor
+// this value to safely invalidate and recapture graphs if a tail batch or
+// eval pass ever grows a workspace buffer.
+void NotifyWorkspaceReallocated();
+uint64_t GetWorkspaceGeneration();
 
 }  // namespace infini_train::core
 

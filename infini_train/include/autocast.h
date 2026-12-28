@@ -51,7 +51,8 @@ enum class CastPolicy : uint8_t {
 // Cast-policy maps and their associated operations. The op names should match
 // the ones defined in the op registry.
 inline constexpr std::array kLowerPrecisionOps = {
-    "Matmul", "Linear", "LinearWithGradAccumulationAndAsyncCommunication"};
+    "Matmul", "Linear", "LinearWithGradAccumulationAndAsyncCommunication",
+    "Conv2d"};
 inline constexpr std::array kFP32Ops = {
     "Sin",        "Cos",          "Tan",
     "Asin",       "Acos",         "Atan",
@@ -71,6 +72,7 @@ inline const std::unordered_map<std::string_view, CastPolicy> kOpCastPolicyMap =
         {"Linear", CastPolicy::kLowerPrecision},
         {"LinearWithGradAccumulationAndAsyncCommunication",
          CastPolicy::kLowerPrecision},
+        {"Conv2d", CastPolicy::kLowerPrecision},
         {"Sin", CastPolicy::kFP32},
         {"Cos", CastPolicy::kFP32},
         {"Tan", CastPolicy::kFP32},
@@ -118,6 +120,9 @@ struct AutocastContext {
       Device::DeviceType::kCPU;  // Target device type (CPU/GPU)
   DataType autocast_dtype =
       DataType::kBFLOAT16;  // The data type used for autocasting
+  // Optional optimizer-maintained FP32->BF16 shadow weights map (non-owning).
+  const std::unordered_map<const Tensor *, std::shared_ptr<Tensor>>
+      *shadow_cast_map = nullptr;
 
   // Cast a parameter pack of tensors (or shared_ptr<Tensor>) according to the
   // cast policy associated with `op_name`. Called from
@@ -161,6 +166,16 @@ struct AutocastContext {
           if (is_floating_point(current_dtype)) {
             DataType target_dtype = get_target_dtype();
             if (current_dtype != target_dtype) {
+              if (shadow_cast_map != nullptr &&
+                  target_dtype == DataType::kBFLOAT16) {
+                auto it = shadow_cast_map->find(arg.get());
+                if (it != shadow_cast_map->end() && it->second &&
+                    it->second->Dtype() == target_dtype &&
+                    it->second->GetDevice() == arg->GetDevice()) {
+                  arg = it->second;
+                  return;
+                }
+              }
               arg = std::make_shared<Tensor>(arg->To(target_dtype));
             }
           }

@@ -106,6 +106,10 @@ class Function : public std::enable_shared_from_this<Function> {
       const std::vector<std::shared_ptr<Tensor>> &output_tensors);
   virtual std::vector<std::shared_ptr<Tensor>> Backward(
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) = 0;
+  virtual bool SupportsInPlaceGradInputAccum() const;
+  virtual std::vector<std::shared_ptr<Tensor>> BackwardWithAccum(
+      const std::vector<std::shared_ptr<Tensor>> &grad_outputs,
+      const std::shared_ptr<Tensor> &accum_grad_input0);
 
   std::vector<std::shared_ptr<Tensor>> Apply(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors);

@@ -1,5 +1,7 @@
 #include "infini_train/include/autograd/function.h"
 
+#include <cstdlib>
+#include <cstring>
 #include <ostream>
 
 #include "glog/logging.h"
@@ -150,6 +152,14 @@ Function::~Function() = default;
 
 void Function::SetupContext(const std::vector<std::shared_ptr<Tensor>> &,
                             const std::vector<std::shared_ptr<Tensor>> &) {}
+
+bool Function::SupportsInPlaceGradInputAccum() const { return false; }
+
+std::vector<std::shared_ptr<Tensor>> Function::BackwardWithAccum(
+    const std::vector<std::shared_ptr<Tensor>> &grad_outputs,
+    const std::shared_ptr<Tensor> &) {
+  return Backward(grad_outputs);
+}
 
 const std::string &Function::type() const { return type_; }
 
@@ -316,9 +326,23 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
     grad_outputs_[grad_output_idx] = std::move(grad_output);
     ++grad_outputs_reached_;
   } else {
-    auto kernel =
-        Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
-    kernel.Call<void>(grad_output, 1.0f, grad_outputs_.at(grad_output_idx));
+    auto &acc_grad = grad_outputs_.at(grad_output_idx);
+    if (grad_output.get() == acc_grad.get()) {
+      // Already accumulated in-place by producer BackwardWithAccum.
+    } else {
+      if (grad_output->Dtype() != acc_grad->Dtype()) {
+        grad_output =
+            std::make_shared<Tensor>(grad_output->To(acc_grad->Dtype()));
+      }
+      if (acc_grad.use_count() > 1) {
+        acc_grad = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+            {device.type(), "AddForward"}, acc_grad, grad_output);
+      } else {
+        auto kernel =
+            Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
+        kernel.Call<void>(grad_output, 1.0f, acc_grad);
+      }
+    }
   }
   ++dependencies_reached_;
   if (grad_outputs_reached_ == grad_outputs_.size() &&
@@ -331,12 +355,37 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
       }
     }
 
+    static const bool enable_fused_accum = []() {
+      const char *env = std::getenv("INFINITRAIN_FUSED_GRAD_ACCUM");
+      return env == nullptr ||
+             (std::strcmp(env, "0") != 0 && std::strcmp(env, "false") != 0);
+    }();
+    std::shared_ptr<Tensor> accum_target = nullptr;
+    if (enable_fused_accum && backward_post_hooks_.empty() &&
+        SupportsInPlaceGradInputAccum() && !next_functions_.empty()) {
+      const auto &[nf, nf_out_idx] = next_functions_[0];
+      if (nf && !std::dynamic_pointer_cast<AccumulateGrad>(nf) &&
+          nf_out_idx >= 0 &&
+          static_cast<size_t>(nf_out_idx) < nf->grad_outputs_.size()) {
+        const auto &pending = nf->grad_outputs_[nf_out_idx];
+        if (pending && pending.use_count() == 1 &&
+            pending->GetDevice() == device) {
+          accum_target = pending;
+        }
+      }
+    }
+
     std::vector<std::shared_ptr<Tensor>> grad_inputs;
     {
       autograd::NoGradGuard no_grad;
       // no_grad in autograd.Function.Backward()
-      grad_inputs = Backward(grad_outputs_);
+      if (accum_target) {
+        grad_inputs = BackwardWithAccum(grad_outputs_, accum_target);
+      } else {
+        grad_inputs = Backward(grad_outputs_);
+      }
     }
+    accum_target.reset();
 
     // Call backward post-hooks
     for (const auto &hook : backward_post_hooks_) {
@@ -374,9 +423,22 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
         propagate_grad_input(idx);
       }
     }
+    // First deposit non-recursing non-leaf edges (targets still waiting on
+    // other branches) so residual skip gradients prime `grad_outputs_` before
+    // the main branch recurses and can fuse in-place accumulation.
     for (size_t idx = 0; idx < grad_inputs.size(); ++idx) {
       const auto &next_function = next_functions_[idx].first;
       if (next_function &&
+          !std::dynamic_pointer_cast<AccumulateGrad>(next_function) &&
+          next_function->dependencies_number_ > 1 &&
+          next_function->dependencies_reached_ + 1 <
+              next_function->dependencies_number_) {
+        propagate_grad_input(idx);
+      }
+    }
+    for (size_t idx = 0; idx < grad_inputs.size(); ++idx) {
+      const auto &next_function = next_functions_[idx].first;
+      if (next_function && grad_inputs[idx] &&
           !std::dynamic_pointer_cast<AccumulateGrad>(next_function)) {
         propagate_grad_input(idx);
       }

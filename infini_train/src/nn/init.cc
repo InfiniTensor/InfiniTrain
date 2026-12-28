@@ -50,33 +50,40 @@ std::shared_ptr<Tensor> Normal(const std::shared_ptr<Tensor> &tensor,
   const int64_t num_elements = tensor->NumElements();
   std::vector<float> buffer(num_elements);
 
+  if (generator.has_value()) {
+    std::normal_distribution<float> dis(mean, std);
+    std::generate(buffer.begin(), buffer.end(),
+                  [&]() { return dis(generator.value()); });
+  } else {
 #ifdef USE_OMP
 #pragma omp parallel
-  {
-    std::mt19937 local_gen(kRandomSeed + omp_get_thread_num());
-    std::normal_distribution<float> local_dis(mean, std);
+    {
+      std::mt19937 local_gen(kRandomSeed + omp_get_thread_num());
+      std::normal_distribution<float> local_dis(mean, std);
 #pragma omp for
-    for (int i = 0; i < buffer.size(); ++i) {
-      buffer[i] =
-          generator ? local_dis(generator.value()) : local_dis(local_gen);
+      for (int i = 0; i < buffer.size(); ++i) {
+        buffer[i] = local_dis(local_gen);
+      }
     }
-  }
 #else
-  std::normal_distribution<float> dis(mean, std);
-  std::generate(buffer.begin(), buffer.end(), [&]() {
-    return generator ? dis(generator.value()) : dis(gen);
-  });
+    std::normal_distribution<float> dis(mean, std);
+    std::generate(buffer.begin(), buffer.end(), [&]() { return dis(gen); });
 #endif
+  }
 
   auto device = tensor->GetDevice();
   core::DeviceGuard guard(device);
   auto impl = core::GetDeviceGuardImpl(device.type());
+  auto *stream = impl->GetStream(device);
 
   impl->MemcpyAsync(
       tensor->DataPtr(), buffer.data(), num_elements * sizeof(float),
       device.type() == Device::DeviceType::kCPU ? core::MemcpyKind::kD2D
                                                 : core::MemcpyKind::kH2D,
-      impl->GetStream(device));
+      stream);
+  if (!device.IsCPU()) {
+    impl->SynchronizeStream(stream);
+  }
   return tensor;
 }
 
@@ -154,40 +161,63 @@ std::shared_ptr<Tensor> KaimingUniform(const std::shared_ptr<Tensor> &tensor,
   return tensor->Uniform(-bound, bound, generator);
 }
 
+std::shared_ptr<Tensor> KaimingNormal(const std::shared_ptr<Tensor> &tensor,
+                                      float a, KaimingMode mode,
+                                      NonLinearityType nonlinearity,
+                                      std::optional<std::mt19937> generator) {
+  for (const auto dim : tensor->Dims()) {
+    if (dim == 0) {
+      LOG(WARNING) << "Initializing zero-element tensors is a no-op";
+      return tensor;
+    }
+  }
+  const auto fan = CalculateCorrectFan(tensor, mode);
+  const auto gain = CalculateGain(nonlinearity, a);
+  const float std = gain / sqrt(fan);
+  return Normal(tensor, 0.0f, std, generator);
+}
+
 std::shared_ptr<Tensor> Uniform(const std::shared_ptr<Tensor> &tensor, float a,
                                 float b,
                                 std::optional<std::mt19937> generator) {
   const int64_t num_elements = tensor->NumElements();
   std::vector<float> buffer(num_elements);
 
+  if (generator.has_value()) {
+    std::uniform_real_distribution<float> dis(a, b);
+    std::generate(buffer.begin(), buffer.end(),
+                  [&]() { return dis(generator.value()); });
+  } else {
 #ifdef USE_OMP
 #pragma omp parallel
-  {
-    std::mt19937 local_gen(kRandomSeed + omp_get_thread_num());
-    std::uniform_real_distribution<float> local_dis(a, b);
+    {
+      std::mt19937 local_gen(kRandomSeed + omp_get_thread_num());
+      std::uniform_real_distribution<float> local_dis(a, b);
 #pragma omp for
-    for (int i = 0; i < buffer.size(); ++i) {
-      buffer[i] =
-          generator ? local_dis(generator.value()) : local_dis(local_gen);
+      for (int i = 0; i < buffer.size(); ++i) {
+        buffer[i] = local_dis(local_gen);
+      }
     }
-  }
 #else
-  std::uniform_real_distribution<float> dis(a, b);
-  std::generate(buffer.begin(), buffer.end(), [&]() {
-    return generator ? dis(generator.value()) : dis(gen);
-  });
+    std::uniform_real_distribution<float> dis(a, b);
+    std::generate(buffer.begin(), buffer.end(), [&]() { return dis(gen); });
 #endif
+  }
 
   auto device = tensor->GetDevice();
 
   core::DeviceGuard guard(device);
   auto impl = core::GetDeviceGuardImpl(device.type());
+  auto *stream = impl->GetStream(device);
 
   impl->MemcpyAsync(
       tensor->DataPtr(), buffer.data(), num_elements * sizeof(float),
       device.type() == Device::DeviceType::kCPU ? core::MemcpyKind::kD2D
                                                 : core::MemcpyKind::kH2D,
-      impl->GetStream(device));
+      stream);
+  if (!device.IsCPU()) {
+    impl->SynchronizeStream(stream);
+  }
 
   return tensor;
 }

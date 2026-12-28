@@ -1,0 +1,2 @@
+# Placeholder for temporary PyTorch <-> InfiniTrain alignment weight files (.bin/.safetensors).
+# Do not commit large binary weights to Git.

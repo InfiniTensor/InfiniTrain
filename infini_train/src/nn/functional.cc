@@ -2,10 +2,15 @@
 
 #include <cstdint>
 #include <memory>
+#include <utility>
 #include <vector>
 
 #include "infini_train/include/autograd/activations.h"
+#include "infini_train/include/autograd/conv.h"
+#include "infini_train/include/autograd/dropout.h"
 #include "infini_train/include/autograd/elementwise.h"
+#include "infini_train/include/autograd/normalization.h"
+#include "infini_train/include/autograd/pooling.h"
 #include "infini_train/include/autograd/reduction.h"
 #include "infini_train/include/autograd/softmax.h"
 #include "infini_train/include/autograd/transform.h"
@@ -102,5 +107,82 @@ std::shared_ptr<Tensor> Softmax(const std::shared_ptr<Tensor> &input,
 
 std::shared_ptr<Tensor> Sigmoid(const std::shared_ptr<Tensor> &input) {
   return std::make_shared<autograd::Sigmoid>()->Apply({input})[0];
+}
+
+std::shared_ptr<Tensor> ReLU(const std::shared_ptr<Tensor> &input) {
+  return std::make_shared<autograd::ReLU>()->Apply({input})[0];
+}
+
+std::shared_ptr<Tensor> ReLU6(const std::shared_ptr<Tensor> &input) {
+  return std::make_shared<autograd::ReLU6>()->Apply({input})[0];
+}
+
+std::shared_ptr<Tensor> Conv2d(const std::shared_ptr<Tensor> &input,
+                               const std::shared_ptr<Tensor> &weight,
+                               const std::shared_ptr<Tensor> &bias,
+                               std::pair<int64_t, int64_t> stride,
+                               std::pair<int64_t, int64_t> padding,
+                               std::pair<int64_t, int64_t> dilation,
+                               int64_t groups) {
+  auto fn =
+      std::make_shared<autograd::Conv2d>(stride, padding, dilation, groups);
+  if (bias) {
+    return fn->Apply({input, weight, bias})[0];
+  }
+  return fn->Apply({input, weight})[0];
+}
+
+std::shared_ptr<Tensor> BatchNorm2d(const std::shared_ptr<Tensor> &input,
+                                    const std::shared_ptr<Tensor> &weight,
+                                    const std::shared_ptr<Tensor> &bias,
+                                    const std::shared_ptr<Tensor> &running_mean,
+                                    const std::shared_ptr<Tensor> &running_var,
+                                    bool training, float momentum, float eps) {
+  auto fn = std::make_shared<autograd::BatchNorm2d>(training, momentum, eps,
+                                                    running_mean, running_var);
+  if (weight && bias) {
+    return fn->Apply({input, weight, bias})[0];
+  }
+  return fn->Apply({input})[0];
+}
+
+std::shared_ptr<Tensor> MaxPool2d(const std::shared_ptr<Tensor> &input,
+                                  std::pair<int64_t, int64_t> kernel_size,
+                                  std::pair<int64_t, int64_t> stride,
+                                  std::pair<int64_t, int64_t> padding,
+                                  std::pair<int64_t, int64_t> dilation,
+                                  bool ceil_mode) {
+  const auto actual_stride =
+      (stride.first < 0 || stride.second < 0) ? kernel_size : stride;
+  return std::make_shared<autograd::MaxPool2d>(kernel_size, actual_stride,
+                                               padding, dilation, ceil_mode)
+      ->Apply({input})[0];
+}
+
+std::shared_ptr<Tensor> AvgPool2d(const std::shared_ptr<Tensor> &input,
+                                  std::pair<int64_t, int64_t> kernel_size,
+                                  std::pair<int64_t, int64_t> stride,
+                                  std::pair<int64_t, int64_t> padding,
+                                  bool ceil_mode, bool count_include_pad) {
+  const auto actual_stride =
+      (stride.first < 0 || stride.second < 0) ? kernel_size : stride;
+  return std::make_shared<autograd::AvgPool2d>(
+             kernel_size, actual_stride, padding, ceil_mode, count_include_pad)
+      ->Apply({input})[0];
+}
+
+std::shared_ptr<Tensor> AdaptiveAvgPool2d(
+    const std::shared_ptr<Tensor> &input,
+    std::pair<int64_t, int64_t> output_size) {
+  return std::make_shared<autograd::AdaptiveAvgPool2d>(output_size)
+      ->Apply({input})[0];
+}
+
+std::shared_ptr<Tensor> Dropout(const std::shared_ptr<Tensor> &input, float p,
+                                bool training) {
+  if (!training || p == 0.0f) {
+    return input;
+  }
+  return std::make_shared<autograd::Dropout>(p)->Apply({input})[0];
 }
 }  // namespace infini_train::nn::function

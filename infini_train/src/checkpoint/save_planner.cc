@@ -42,10 +42,16 @@ ShardedStateDict BuildOptimizerShardedStateDict(
     }
 
     std::string_view state_prefix;
+    bool is_unsharded_param_meta = false;
     if (local_key.starts_with(optimizers::kAdamFirstMomentPrefix)) {
       state_prefix = optimizers::kAdamFirstMomentPrefix;
     } else if (local_key.starts_with(optimizers::kAdamSecondMomentPrefix)) {
       state_prefix = optimizers::kAdamSecondMomentPrefix;
+    } else if (local_key.starts_with(optimizers::kSgdMomentumPrefix)) {
+      state_prefix = optimizers::kSgdMomentumPrefix;
+    } else if (local_key.starts_with(optimizers::kSgdInitializedPrefix)) {
+      state_prefix = optimizers::kSgdInitializedPrefix;
+      is_unsharded_param_meta = true;
     } else {
       CHECK(false) << "Unsupported optimizer state key: " << local_key;
     }
@@ -68,11 +74,20 @@ ShardedStateDict BuildOptimizerShardedStateDict(
     }
     const auto global_key = std::string(state_prefix) + global_parameter_key;
 
-    auto info = model_state.tensors.at(global_parameter_key);
-    info.key = global_key;
-    info.local_key = local_key;
-    info.local_tensor = nullptr;
-    info.dtype = tensor->Dtype();
+    auto info = [&]() {
+      if (is_unsharded_param_meta) {
+        auto meta =
+            MakeShardedTensor(global_key, tensor->Dtype(), tensor->Dims());
+        meta.local_key = local_key;
+        return meta;
+      }
+      auto sharded = model_state.tensors.at(global_parameter_key);
+      sharded.key = global_key;
+      sharded.local_key = local_key;
+      sharded.local_tensor = nullptr;
+      sharded.dtype = tensor->Dtype();
+      return sharded;
+    }();
     CHECK(result.tensors.emplace(global_key, std::move(info)).second)
         << "Duplicate global optimizer state key: " << global_key;
   }
@@ -82,7 +97,8 @@ ShardedStateDict BuildOptimizerShardedStateDict(
 std::vector<WriteItem> SavePlanner::Plan(const ShardedStateDict &sd, int rank) {
   std::vector<WriteItem> items;
   for (auto &[key, info] : sd.tensors) {
-    bool is_optimizer = key.starts_with(optimizers::kAdamOptimizerPrefix);
+    bool is_optimizer = key.starts_with(optimizers::kAdamOptimizerPrefix) ||
+                        key.starts_with(optimizers::kSgdOptimizerPrefix);
     WriteItem item;
     item.key = key;
     item.filename =

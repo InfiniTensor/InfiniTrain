@@ -125,6 +125,26 @@ std::pair<size_t, size_t> DeviceGuardImpl::GetMemPoolPeakMB(
   return {0, 0};  // unreachable
 }
 
+bool DeviceGuardImpl::SupportsGraphCapture() const { return false; }
+
+void DeviceGuardImpl::GraphBeginCapture(Stream *) const {
+  LOG(FATAL) << "DeviceGuardImpl::GraphBeginCapture is not implemented.";
+}
+
+void *DeviceGuardImpl::GraphEndCaptureAndInstantiate(Stream *) const {
+  LOG(FATAL)
+      << "DeviceGuardImpl::GraphEndCaptureAndInstantiate is not implemented.";
+  return nullptr;  // unreachable
+}
+
+void DeviceGuardImpl::GraphLaunch(void *, Stream *) const {
+  LOG(FATAL) << "DeviceGuardImpl::GraphLaunch is not implemented.";
+}
+
+void DeviceGuardImpl::GraphDestroy(void *) const {
+  LOG(FATAL) << "DeviceGuardImpl::GraphDestroy is not implemented.";
+}
+
 // DeviceGuard
 DeviceGuard::DeviceGuard(Device device)
     : impl_(GetDeviceGuardImpl(device.type())) {
@@ -187,5 +207,13 @@ DeviceGuardImpl *GetDeviceGuardImpl(Device::DeviceType type) {
   impl->Initialize();
   return impl;
 }
+
+namespace {
+thread_local uint64_t g_workspace_generation = 0;
+}  // namespace
+
+void NotifyWorkspaceReallocated() { ++g_workspace_generation; }
+
+uint64_t GetWorkspaceGeneration() { return g_workspace_generation; }
 
 }  // namespace infini_train::core

@@ -16,13 +16,14 @@ bool Dispatcher::HasKernel(const KeyT &key) const {
 }
 
 const KernelFunction &Dispatcher::GetKernel(KeyT key) const {
-  CHECK(key_to_kernel_map_.contains(key))
+  auto it = key_to_kernel_map_.find(key);
+  CHECK(it != key_to_kernel_map_.end())
       << "Kernel not found: " << key.second
       << " on device: " << static_cast<int>(key.first);
 #ifdef PROFILE_MODE
   SetProfileContext(key.second, key.first);
 #endif
-  return key_to_kernel_map_.at(key);
+  return it->second;
 }
 
 }  // namespace infini_train

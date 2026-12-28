@@ -87,6 +87,17 @@ class CudaGuardImpl final : public DeviceGuardImpl {
   void ResetMemPoolHighWatermarks(Device device) const override;
 
   std::pair<size_t, size_t> GetMemPoolPeakMB(Device device) const override;
+
+  // graph capture & replay
+  bool SupportsGraphCapture() const override;
+
+  void GraphBeginCapture(Stream *stream) const override;
+
+  void *GraphEndCaptureAndInstantiate(Stream *stream) const override;
+
+  void GraphLaunch(void *graph_exec, Stream *stream) const override;
+
+  void GraphDestroy(void *graph_exec) const override;
 };
 
 }  // namespace infini_train::core::cuda
