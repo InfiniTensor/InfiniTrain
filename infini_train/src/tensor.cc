@@ -860,18 +860,6 @@ std::shared_ptr<Tensor> Tensor::Outer(const std::shared_ptr<Tensor> &other) {
 // distribution
 std::shared_ptr<Tensor> Tensor::Uniform(float from, float to,
                                         std::optional<std::mt19937> generator) {
-  if (!IsContiguous()) {
-    if (HasInternalOverlap()) {
-      throw std::invalid_argument(
-          "Uniform cannot write to overlapping storage");
-    }
-    layout::Report("Uniform", *this, layout::Path::kFallback,
-                   "initializer requires dense storage");
-    auto dense = std::make_shared<Tensor>(dims_, dtype_, GetDevice());
-    CopyFrom(nn::init::Uniform(dense, from, to, generator));
-    return shared_from_this();
-  }
-  MarkModified();
   return nn::init::Uniform(shared_from_this(), from, to, generator);
 }
 

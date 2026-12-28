@@ -1,9 +1,12 @@
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <initializer_list>
 #include <limits>
 #include <memory>
 #include <numeric>
+#include <optional>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -13,8 +16,13 @@
 
 #include "infini_train/include/autograd/linear.h"
 #include "infini_train/include/autograd/matmul.h"
+#include "infini_train/include/core/runtime/device_guard.h"
+#include "infini_train/include/core/runtime/runtime_common.h"
+#include "infini_train/include/core/runtime/stream_guard.h"
 #include "infini_train/include/datatype.h"
+#include "infini_train/include/device.h"
 #include "infini_train/include/layout.h"
+#include "infini_train/include/nn/init.h"
 #include "infini_train/include/nn/modules/normalization.h"
 #include "infini_train/include/nn/modules/transformer/utils.h"
 #include "infini_train/include/optimizer.h"
@@ -150,6 +158,137 @@ TEST_P(StridedViewTest, WriteThroughGapsAndOverlappingSource) {
   auto line = Range({6});
   line->Narrow(0, 1, 5)->CopyFrom(line->Narrow(0, 0, 5));
   ExpectTensorFloatEqual(line, {1, 1, 2, 3, 4, 5});
+}
+
+TEST_P(StridedViewTest, InitConstantsRespectStorageLayout) {
+  auto single = Make({1}, {7.0f});
+  auto broadcast = single->Expand({4});
+  ASSERT_TRUE(broadcast->HasInternalOverlap());
+  EXPECT_EQ(nn::init::Zeros(broadcast).get(), broadcast.get());
+  ExpectTensorFloatEqual(single, 0.0f);
+  EXPECT_EQ(nn::init::Ones(broadcast).get(), broadcast.get());
+  ExpectTensorFloatEqual(single, 1.0f);
+
+  auto base = Range({2, 5});
+  auto view = base->Slice(1, 1, 5, 2)->Transpose(0, 1);
+  auto version = base->StorageVersion();
+  EXPECT_EQ(nn::init::Zeros(view).get(), view.get());
+  EXPECT_GT(base->StorageVersion(), version);
+  ExpectTensorFloatEqual(base, {1, 0, 3, 0, 5, 6, 0, 8, 0, 10});
+
+  auto expanded = view->Unsqueeze(0)->Expand({3, 2, 2});
+  ASSERT_TRUE(expanded->HasInternalOverlap());
+  version = base->StorageVersion();
+  EXPECT_EQ(nn::init::Ones(expanded).get(), expanded.get());
+  EXPECT_GT(base->StorageVersion(), version);
+  ExpectTensorFloatEqual(base, {1, 1, 3, 1, 5, 6, 1, 8, 1, 10});
+}
+
+TEST_P(StridedViewTest, InitRandomRespectsLogicalOrder) {
+  auto base = Range({2, 5});
+  auto view = base->Slice(1, 1, 5, 2)->Transpose(0, 1);
+  ASSERT_FALSE(view->IsContiguous());
+  ASSERT_FALSE(view->HasInternalOverlap());
+  const auto version = base->StorageVersion();
+  const std::mt19937 seed(123);
+  auto expected_engine = seed;
+  std::normal_distribution<float> normal(0.0f, 1.0f);
+  const float n0 = normal(expected_engine), n1 = normal(expected_engine);
+  const float n2 = normal(expected_engine), n3 = normal(expected_engine);
+  EXPECT_EQ(nn::init::Normal(view, 0.0f, 1.0f, seed).get(), view.get());
+  EXPECT_GT(base->StorageVersion(), version);
+  ExpectTensorFloatEqual(base, {1, n0, 3, n2, 5, 6, n1, 8, n3, 10});
+
+  auto contiguous = base->Narrow(0, 1, 1);
+  ASSERT_TRUE(contiguous->IsContiguous());
+  std::uniform_real_distribution<float> uniform(-2.0f, 3.0f);
+  std::vector<float> expected{1, n0, 3, n2, 5};
+  expected_engine = seed;
+  for (int i = 0; i < 5; ++i) {
+    expected.push_back(uniform(expected_engine));
+  }
+  EXPECT_EQ(nn::init::Uniform(contiguous, -2.0f, 3.0f, seed).get(),
+            contiguous.get());
+  ExpectTensorFloatEqual(base, expected);
+}
+
+TEST_P(StridedViewTest, InitRandomHonorsStrictFallback) {
+  auto base = Range({2, 3});
+  auto view = base->Transpose(0, 1);
+  const auto version = base->StorageVersion();
+  std::vector<layout::Event> events;
+  {
+    layout::Scope strict(
+        {.feedback = [&](const auto &event) { events.push_back(event); },
+         .reject_fallback = true});
+    EXPECT_THROW(view->Uniform(0.0f, 1.0f), std::runtime_error);
+    EXPECT_THROW(nn::init::Normal(view), std::runtime_error);
+  }
+  ASSERT_EQ(events.size(), 2u);
+  EXPECT_EQ(events[0].op, "Uniform");
+  EXPECT_EQ(events[1].op, "Normal");
+  for (const auto &event : events) {
+    EXPECT_EQ(event.path, layout::Path::kFallback);
+    EXPECT_EQ(event.strides, view->Strides());
+  }
+  EXPECT_EQ(base->StorageVersion(), version);
+  ExpectTensorFloatEqual(base, {1, 2, 3, 4, 5, 6});
+}
+
+TEST_P(StridedViewTest, InitUniformWritesOnceOnCurrentStream) {
+  const auto device = GetDevice();
+  auto *impl = core::GetDeviceGuardImpl(device.type());
+  std::unique_ptr<core::Stream> stream;
+  std::optional<core::StreamGuard> guard;
+  if (device.IsCUDA()) {
+    stream.reset(impl->CreateStream(device));
+    ASSERT_NE(stream, nullptr);
+    guard.emplace(device, stream.get());
+  }
+
+  auto base = std::make_shared<Tensor>(Shape{2, 5}, DataType::kFLOAT32, device);
+  base->Fill(-7.0f);
+  auto view = base->Slice(1, 1, 5, 2)->Transpose(0, 1);
+  const auto version = base->StorageVersion();
+  std::mt19937 seed(123);
+  EXPECT_EQ(view->Uniform(-2.0f, 3.0f, seed).get(), view.get());
+  EXPECT_EQ(base->StorageVersion(), version + 1);
+  auto host = base->To(Device());
+  if (stream) {
+    impl->SynchronizeStream(stream.get());
+  }
+  std::uniform_real_distribution<float> uniform(-2.0f, 3.0f);
+  const float n0 = uniform(seed), n1 = uniform(seed);
+  const float n2 = uniform(seed), n3 = uniform(seed);
+  const std::vector<float> expected{-7, n0, -7, n2, -7, -7, n1, -7, n3, -7};
+  ASSERT_EQ(host.NumElements(), expected.size());
+  const auto *actual = static_cast<const float *>(host.DataPtr());
+  for (std::size_t i = 0; i < expected.size(); ++i) {
+    EXPECT_FLOAT_EQ(actual[i], expected[i]) << "index " << i;
+  }
+}
+
+TEST_P(StridedViewTest, InitRandomRejectsInvalidWrites) {
+  auto backing = Range({1, 3});
+  auto expanded = backing->Expand({2, 3});
+  const auto version = backing->StorageVersion();
+  EXPECT_THROW(nn::init::Normal(expanded), std::invalid_argument);
+  EXPECT_THROW(nn::init::Uniform(expanded), std::invalid_argument);
+  EXPECT_EQ(backing->StorageVersion(), version);
+  ExpectTensorFloatEqual(backing, {1, 2, 3});
+
+  auto bf16 =
+      std::make_shared<Tensor>(Shape{2, 3}, DataType::kBFLOAT16, GetDevice());
+  const auto bf16_version = bf16->StorageVersion();
+  EXPECT_THROW(nn::init::Normal(bf16), std::invalid_argument);
+  EXPECT_THROW(nn::init::Uniform(bf16), std::invalid_argument);
+  EXPECT_THROW(bf16->Uniform(0.0f, 1.0f), std::invalid_argument);
+  EXPECT_EQ(bf16->StorageVersion(), bf16_version);
+
+  auto empty = backing->Narrow(0, 0, 0);
+  EXPECT_EQ(nn::init::Normal(empty).get(), empty.get());
+  EXPECT_EQ(nn::init::Uniform(empty).get(), empty.get());
+  EXPECT_EQ(backing->StorageVersion(), version);
 }
 
 TEST_P(StridedViewTest, BroadcastOverlapAndGradientReduction) {
