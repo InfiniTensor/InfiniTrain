@@ -12,7 +12,9 @@
 #include "infini_train/include/dispatcher.h"
 
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
+#include "infini_train/src/kernels/common/gemm.h"
 #include "infini_train/src/kernels/conv2d_direct.h"
+#include "infini_train/src/kernels/cuda/common/gemm.cuh"
 #include "infini_train/src/kernels/cuda/deterministic.h"
 
 namespace infini_train::kernels::cuda {
@@ -100,6 +102,81 @@ bool LaunchInputGrad3x3(Shape s, int64_t count, const float *dy,
   return true;
 }
 
+__global__ void ReduceWeightPartialsKernel(int count, int batch,
+                                           const float *partials, float *dw) {
+  const int weight = blockIdx.x * blockDim.x + threadIdx.x;
+  if (weight >= count) return;
+  float sum = 0.0f;
+  for (int image = 0; image < batch; ++image) {
+    sum += partials[image * count + weight];
+  }
+  dw[weight] = sum;
+}
+
+__global__ void GatherLayer2ProjectionInput(const float *x, float *compact) {
+  const int index = blockIdx.x * blockDim.x + threadIdx.x;
+  const int plane = index / 256;
+  const int row = index / 16 % 16;
+  const int col = index % 16;
+  compact[index] = x[plane * 1024 + (2 * row) * 32 + 2 * col];
+}
+
+bool TryLayer2ProjectionWeightGradGemm(Shape s, const float *x, const float *dy,
+                                       float *dw, Device device,
+                                       cudaStream_t stream) {
+  static const bool enabled = [] {
+    const char *value =
+        std::getenv("INFINITRAIN_CONV2D_LAYER2_PROJECTION_WEIGHT_GEMM");
+    return value && std::string_view(value) == "1";
+  }();
+  constexpr int kBatch = 128, kChannels = 64, kOutputs = 128, kSpatial = 256;
+  if (!enabled || s.n != kBatch || s.c != kChannels || s.o != kOutputs ||
+      s.h != 32 || s.w != 32 || s.oh != 16 || s.ow != 16 || s.k != 1 ||
+      s.stride != 2 || s.pad != 0 || s.groups != 1) {
+    return false;
+  }
+
+  constexpr int kCompactCount = kBatch * kChannels * kSpatial;
+  constexpr int kWeights = kChannels * kOutputs, kThreads = 256;
+  float *compact = nullptr;
+  float *partials = nullptr;
+  CHECK_EQ(cudaMallocAsync(&compact, kCompactCount * sizeof(float), stream),
+           cudaSuccess);
+  CHECK_EQ(cudaMallocAsync(&partials, kBatch * kWeights * sizeof(float),
+                           stream),
+           cudaSuccess);
+  GatherLayer2ProjectionInput<<<kCompactCount / kThreads, kThreads, 0,
+                                stream>>>(x, compact);
+  CHECK_EQ(cudaGetLastError(), cudaSuccess);
+
+  GemmParams gemm;
+  gemm.trans_a = GemmTranspose::kTranspose;
+  gemm.trans_b = GemmTranspose::kNoTranspose;
+  gemm.m = kChannels;
+  gemm.n = kOutputs;
+  gemm.k = kSpatial;
+  gemm.lda = kSpatial;
+  gemm.ldb = kSpatial;
+  gemm.ldc = kChannels;
+  gemm.A = compact;
+  gemm.B = dy;
+  gemm.C = partials;
+  gemm.batch_count = kBatch;
+  gemm.stride_a = kChannels * kSpatial;
+  gemm.stride_b = kOutputs * kSpatial;
+  gemm.stride_c = kWeights;
+  gemm.input_dtype = DataType::kFLOAT32;
+  gemm.output_dtype = DataType::kFLOAT32;
+  Gemm(device, gemm);
+
+  ReduceWeightPartialsKernel<<<kWeights / kThreads, kThreads, 0, stream>>>(
+      kWeights, kBatch, partials, dw);
+  CHECK_EQ(cudaGetLastError(), cudaSuccess);
+  CHECK_EQ(cudaFreeAsync(partials, stream), cudaSuccess);
+  CHECK_EQ(cudaFreeAsync(compact, stream), cudaSuccess);
+  return true;
+}
+
 // One output per thread. Visit contributing output locations in row-major
 // order by walking the filter backwards, with a single rounding per product.
 __global__ void DepthwiseInput(Shape s, int64_t count, const float *dy,
@@ -163,8 +240,13 @@ void Direct(Shape s, int64_t count, const float *a, const float *b,
   }
 #endif
   bool launched = false;
+  if constexpr (D == Direction::kWeight) {
+    launched = TryLayer2ProjectionWeightGradGemm(s, a, b, output, device,
+                                                 cuda_stream);
+  }
   if constexpr (D == Direction::kInput) {
-    launched = LaunchInputGrad3x3(s, count, a, b, output, cuda_stream);
+    if (!launched)
+      launched = LaunchInputGrad3x3(s, count, a, b, output, cuda_stream);
   }
   if (!launched) {
     DirectKernel<D><<<(count + 255) / 256, 256, 0, cuda_stream>>>(
