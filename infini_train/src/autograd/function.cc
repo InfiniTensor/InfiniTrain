@@ -1,16 +1,20 @@
 #include "infini_train/include/autograd/function.h"
 
 #include <ostream>
+#include <stdexcept>
+#include <unordered_set>
 
 #include "glog/logging.h"
 
 #include "infini_train/include/autocast.h"
 #include "infini_train/include/autograd/accumulate.h"
 #include "infini_train/include/autograd/grad_mode.h"
+#include "infini_train/include/autograd/transform.h"
 #include "infini_train/include/common/hook.h"  // IWYU pragma: keep
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/layout.h"
 #include "infini_train/include/tensor.h"
 #include "infini_train/include/utils/precision_check_config.h"
 #include "infini_train/include/utils/precision_checker.h"
@@ -46,6 +50,11 @@ std::vector<std::shared_ptr<Tensor>> FunctionCtx::GetSavedTensors() const {
   saved_tensors.reserve(saved_tensor_entries_.size());
   for (const auto &entry : saved_tensor_entries_) {
     if (entry.tensor) {
+      if (entry.tensor->StorageVersion() != entry.version ||
+          entry.tensor->DataPtr() != entry.origin) {
+        throw std::runtime_error(
+            "A tensor saved for backward was modified through a storage alias");
+      }
       saved_tensors.push_back(entry.tensor);
     } else if (entry.unpack) {
       saved_tensors.push_back(entry.unpack(entry.hook_state));
@@ -110,6 +119,8 @@ void FunctionCtx::SaveVariables(
     }
     auto tensor_to_save = is_output ? tensor->Detach() : tensor;
     if (tls_saved_tensor_hooks.empty()) {
+      entry.version = tensor_to_save->StorageVersion();
+      entry.origin = tensor_to_save->DataPtr();
       entry.tensor = std::move(tensor_to_save);
     } else {
       const auto &hooks = tls_saved_tensor_hooks.back();
@@ -144,7 +155,8 @@ bool FunctionCtx::IsNonDifferentiable(
 
 Function::Function() : ctx_(), type_(kUndefinedType) {}
 
-Function::Function(const std::string &type) : ctx_(), type_(type) {}
+Function::Function(const std::string &type, InputLayout layout)
+    : ctx_(), type_(type), input_layout_(layout) {}
 
 Function::~Function() = default;
 
@@ -213,6 +225,44 @@ std::vector<std::shared_ptr<Tensor>> Function::Apply(
     // including during checkpoint recomputation. Restore the caller mode
     // before saving this Function's tensors and propagating output metadata.
     autograd::PropagateRequiresGradGuard no_propagate(false);
+    // Preserve the original graph edges, only prepare the compute arguments.
+    if (input_layout_ != InputLayout::kView) {
+      for (size_t i = 0; i < compute_inputs.size(); ++i) {
+        auto &input = compute_inputs[i];
+        if (!input || input->IsContiguous()) {
+          continue;
+        }
+        const auto backend = input->GetDevice().type();
+        bool native = input_layout_ != InputLayout::kDense &&
+                      backend == Device::DeviceType::kCPU;
+        const char *reason = "kernel requires contiguous input";
+        const bool standard = backend == Device::DeviceType::kCPU ||
+                              backend == Device::DeviceType::kCUDA;
+        if (input_layout_ == InputLayout::kLayerNorm) {
+          native = standard && i == 0 && input->Dims().size() <= 32;
+          reason =
+              "LayerNorm needs dense affine parameters or a supported input "
+              "rank";
+        } else if (input_layout_ == InputLayout::kLinear) {
+          native =
+              standard && i < 2 && layout::LinearMatrix(*input).has_value();
+          reason = "Linear needs a collapsible feature matrix and a dense bias";
+        } else if (backend == Device::DeviceType::kCUDA) {
+          if (input_layout_ == InputLayout::kMatmul) {
+            native = layout::DescribeMatrix(*input).has_value() &&
+                     input->Dims().size() <= 32;
+            reason = "cuBLAS needs a row- or column-major matrix";
+          } else if (input_layout_ == InputLayout::kStridedBoth) {
+            native = input->Dims().size() <= 32;
+            reason = "CUDA strided indexing rank exceeds 32";
+          } else if (input_layout_ == InputLayout::kStrided) {
+            native = input->Dims().size() <= 8;
+            reason = "CUDA broadcast rank exceeds eight";
+          }
+        }
+        input = layout::Prepare(type_.c_str(), input, native, reason);
+      }
+    }
     // no_grad in autograd.Function.Forward()
     output_tensors = Forward(compute_inputs);
     SetupContext(compute_inputs, output_tensors);
@@ -271,13 +321,9 @@ std::vector<std::shared_ptr<Tensor>> Function::Apply(
         if (input_tensor->requires_grad() && input_tensor->is_leaf()) {
           next_functions_.emplace_back(input_tensor->grad_accumulator(),
                                        input_tensor->output_idx());
-          input_tensor->grad_accumulator()->IncreaseDependenciesNumber();
         } else {
           next_functions_.emplace_back(input_tensor->grad_fn(),
                                        input_tensor->output_idx());
-          if (input_tensor->grad_fn()) {
-            input_tensor->grad_fn()->IncreaseDependenciesNumber();
-          }
         }
       }
     }
@@ -302,6 +348,27 @@ std::vector<std::shared_ptr<Tensor>> Function::Apply(
   return output_tensors;
 }
 
+void Function::PrepareBackward() {
+  std::unordered_set<Function *> seen{this};
+  std::vector<Function *> stack{this};
+  dependencies_number_ = 1;
+  while (!stack.empty()) {
+    auto *current = stack.back();
+    stack.pop_back();
+    for (const auto &edge : current->next_functions_) {
+      auto *next = edge.first.get();
+      if (!next) {
+        continue;
+      }
+      if (seen.insert(next).second) {
+        next->dependencies_number_ = 0;
+        stack.push_back(next);
+      }
+      ++next->dependencies_number_;
+    }
+  }
+}
+
 void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
                                int grad_output_idx) {
   auto device = grad_output->GetDevice();
@@ -312,16 +379,41 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
   if (grad_outputs_.empty()) {
     grad_outputs_.resize(1, nullptr);
   }
-  if (!grad_outputs_.at(grad_output_idx)) {
-    grad_outputs_[grad_output_idx] = std::move(grad_output);
+  if (input_layout_ != InputLayout::kView) {
+    const bool matrix = input_layout_ == InputLayout::kMatmul &&
+                        !grad_output->IsContiguous() &&
+                        (device.type() == Device::DeviceType::kCPU ||
+                         (device.type() == Device::DeviceType::kCUDA &&
+                          grad_output->Dims().size() <= 32 &&
+                          layout::DescribeMatrix(*grad_output).has_value()));
+    const bool strided = input_layout_ == InputLayout::kStridedBoth &&
+                         (device.type() == Device::DeviceType::kCPU ||
+                          (device.type() == Device::DeviceType::kCUDA &&
+                           grad_output->Dims().size() <= 32));
+    grad_output = layout::Prepare(type_.c_str(), grad_output, matrix || strided,
+                                  "backward kernel requires a dense gradient");
+  }
+  auto &slot = grad_outputs_.at(grad_output_idx);
+  if (!slot) {
+    // A Split can have many input edges, but each output may have exactly
+    // one contributor. Preserve its strides until an actual addition occurs.
+    slot = std::move(grad_output);
     ++grad_outputs_reached_;
   } else {
+    if (slot.use_count() > 1 || slot->HasSharedStorage() ||
+        !slot->IsContiguous()) {
+      slot = layout::Materialize(*slot);
+    }
     auto kernel =
         Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
-    kernel.Call<void>(grad_output, 1.0f, grad_outputs_.at(grad_output_idx));
+    auto dense = layout::Prepare("AccumulateGrad", grad_output, false,
+                                 "dense gradient accumulation");
+    kernel.Call<void>(dense, 1.0f, slot);
   }
   ++dependencies_reached_;
-  if (grad_outputs_reached_ == grad_outputs_.size() &&
+  // Split knows the shapes of unused outputs and scatters zero for them.
+  if ((grad_outputs_reached_ == grad_outputs_.size() ||
+       type_ == Split::kType) &&
       (dependencies_reached_ == dependencies_number_ ||
        dependencies_number_ == 0)) {
     // Call backward pre-hooks
@@ -384,8 +476,6 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
     next_functions_.clear();
   }
 }
-
-void Function::IncreaseDependenciesNumber() { ++dependencies_number_; }
 
 std::shared_ptr<infini_train::HookHandle> Function::RegisterForwardPreHook(
     FunctionPreHook hook) {

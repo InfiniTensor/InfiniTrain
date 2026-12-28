@@ -1,3 +1,5 @@
+#include <stddef.h>
+
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -13,6 +15,25 @@
 #include "infini_train/include/tensor.h"
 
 namespace infini_train::kernels::cpu {
+namespace {
+struct Matrix {
+  const float *data;
+  int64_t row;
+  int64_t col;
+};
+Matrix Batch(const Tensor &tensor, int64_t batch) {
+  const auto &dims = tensor.Dims();
+  const auto &strides = tensor.Strides();
+  int64_t base = 0;
+  for (size_t i = dims.size() - 2; i-- > 0 && batch;) {
+    base += (batch % dims[i]) * strides[i];
+    batch /= dims[i];
+  }
+  const auto *data = static_cast<const float *>(tensor.DataPtr());
+  return {data && base ? data + base : data, strides[dims.size() - 2],
+          strides.back()};
+}
+}  // namespace
 
 std::shared_ptr<Tensor> MatmulForward(const std::shared_ptr<Tensor> &input,
                                       const std::shared_ptr<Tensor> &other) {
@@ -33,7 +54,7 @@ std::shared_ptr<Tensor> MatmulForward(const std::shared_ptr<Tensor> &input,
   const int64_t n = other_dims[other_dims.size() - 1];
 
   const int64_t bs = std::accumulate(input_dims.rbegin() + 2, input_dims.rend(),
-                                     1, std::multiplies<int64_t>{});
+                                     int64_t{1}, std::multiplies<int64_t>{});
   for (int64_t i = 0; i < static_cast<int64_t>(input_dims.size()) - 2; ++i) {
     CHECK_EQ(input_dims[i], other_dims[i]) << "Batch dims must match";
   }
@@ -43,14 +64,14 @@ std::shared_ptr<Tensor> MatmulForward(const std::shared_ptr<Tensor> &input,
   auto output = std::make_shared<Tensor>(output_dims, DataType::kFLOAT32);
 
   for (int64_t b = 0; b < bs; ++b) {
+    const auto a = Batch(*input, b);
+    const auto rhs = Batch(*other, b);
     for (int64_t i = 0; i < m; ++i) {
       for (int64_t j = 0; j < n; ++j) {
         float acc = 0.0f;
         for (int64_t p = 0; p < k; ++p) {
-          acc += static_cast<const float *>(
-                     input->DataPtr())[b * m * k + i * k + p] *
-                 static_cast<const float *>(
-                     other->DataPtr())[b * k * n + p * n + j];
+          acc += a.data[i * a.row + p * a.col] *
+                 rhs.data[p * rhs.row + j * rhs.col];
         }
         static_cast<float *>(output->DataPtr())[b * m * n + i * n + j] = acc;
       }
@@ -77,8 +98,8 @@ std::shared_ptr<Tensor> MatmulBackwardInput(
   const int64_t n = grad_output_dims[grad_output_dims.size() - 1];
 
   const int64_t bs =
-      std::accumulate(grad_output_dims.rbegin() + 2, grad_output_dims.rend(), 1,
-                      std::multiplies<int64_t>{});
+      std::accumulate(grad_output_dims.rbegin() + 2, grad_output_dims.rend(),
+                      int64_t{1}, std::multiplies<int64_t>{});
   for (int64_t i = 0; i < static_cast<int64_t>(grad_output_dims.size()) - 2;
        ++i) {
     CHECK_EQ(grad_output_dims[i], other_dims[i]) << "Batch dims must match";
@@ -88,14 +109,15 @@ std::shared_ptr<Tensor> MatmulBackwardInput(
   grad_input->Fill(0.0f);
 
   for (int64_t b = 0; b < bs; ++b) {
+    const auto dy = Batch(*grad_output, b);
+    const auto rhs = Batch(*other, b);
     for (int64_t i = 0; i < m; ++i) {
       for (int64_t j = 0; j < n; ++j) {
-        const float grad =
-            static_cast<float *>(grad_output->DataPtr())[b * m * n + i * n + j];
+        const float grad = dy.data[i * dy.row + j * dy.col];
         for (int64_t p = 0; p < k; ++p) {
-          const auto other_idx = b * k * n + p * n + j;
+          const auto other_idx = p * rhs.row + j * rhs.col;
           static_cast<float *>(grad_input->DataPtr())[b * m * k + i * k + p] +=
-              grad * static_cast<const float *>(other->DataPtr())[other_idx];
+              grad * rhs.data[other_idx];
         }
       }
     }
@@ -123,7 +145,7 @@ std::shared_ptr<Tensor> MatmulBackwardOther(
   CHECK_EQ(k, other_dims[other_dims.size() - 2]);
 
   const int64_t bs = std::accumulate(input_dims.rbegin() + 2, input_dims.rend(),
-                                     1, std::multiplies<int64_t>{});
+                                     int64_t{1}, std::multiplies<int64_t>{});
   for (int64_t i = 0; i < static_cast<int64_t>(input_dims.size()) - 2; ++i) {
     CHECK_EQ(input_dims[i], grad_output_dims[i]) << "Batch dims must match";
     CHECK_EQ(input_dims[i], other_dims[i]) << "Batch dims must match";
@@ -133,14 +155,15 @@ std::shared_ptr<Tensor> MatmulBackwardOther(
   grad_other->Fill(0.0f);
 
   for (int64_t b = 0; b < bs; ++b) {
+    const auto dy = Batch(*grad_output, b);
+    const auto a = Batch(*input1, b);
     for (int64_t i = 0; i < m; ++i) {
       for (int64_t j = 0; j < n; ++j) {
-        const float grad =
-            static_cast<float *>(grad_output->DataPtr())[b * m * n + i * n + j];
+        const float grad = dy.data[i * dy.row + j * dy.col];
         for (int64_t p = 0; p < k; ++p) {
-          const auto input_idx = b * m * k + i * k + p;
+          const auto input_idx = i * a.row + p * a.col;
           static_cast<float *>(grad_other->DataPtr())[b * k * n + p * n + j] +=
-              grad * static_cast<const float *>(input1->DataPtr())[input_idx];
+              grad * a.data[input_idx];
         }
       }
     }

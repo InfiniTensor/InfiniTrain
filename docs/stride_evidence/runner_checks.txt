@@ -1,0 +1,14 @@
+Original comparison summaries. Synthetic inputs only.
+Base and entry run IDs: 20261225_130849 / 20261225_131845
+all          loss  30/30    train files 28    exit=0
+all          tps   28/30    train files 28    exit=1
+basic        loss   8/8     train files 8     exit=0
+basic        tps    8/8     train files 8     exit=0
+checkpoint   loss   8/8     train files 8     exit=0
+checkpoint   tps    8/8     train files 8     exit=0
+lora         loss   8/8     train files 8     exit=0
+lora         tps    8/8     train files 8     exit=0
+recompute    loss   4/4     train files 4     exit=0
+recompute    tps    4/4     train files 4     exit=0
+Recursive totals include build and summary logs. Per-group counts use model logs only.
+Input hashes, per-case statistics, profile pairs and log digests are recorded in runner.json.

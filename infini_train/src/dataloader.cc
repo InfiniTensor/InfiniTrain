@@ -5,8 +5,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstring>
-#include <functional>
-#include <numeric>
+#include <memory>
 #include <ostream>
 #include <utility>
 #include <vector>
@@ -14,6 +13,7 @@
 #include "glog/logging.h"
 
 #include "infini_train/include/dataset.h"
+#include "infini_train/include/device.h"
 #include "infini_train/include/tensor.h"
 
 namespace infini_train {
@@ -28,25 +28,35 @@ std::shared_ptr<Tensor> Stack(
     const std::vector<std::shared_ptr<Tensor>> &tensors) {
   CHECK(!tensors.empty())
       << "Cannot stack an empty batch. Check DataLoader iterator end handling.";
-  const int batch_size = tensors.size();
-  const auto &dims = tensors[0]->Dims();
-  const int stacked_dim =
-      std::accumulate(dims.begin(), dims.end(), 1, std::multiplies<int64_t>());
-  auto stacked_tensor = std::make_shared<Tensor>(
-      std::vector<int64_t>{batch_size, stacked_dim}, tensors[0]->Dtype());
+  const auto &first = *tensors.front();
+  const size_t elements = first.NumElements();
   for (const auto &tensor : tensors) {
-    CHECK_EQ(static_cast<int>(tensors[0]->Dtype()),
+    CHECK(tensor->GetDevice().IsCPU()) << "DataLoader requires CPU samples";
+    CHECK_EQ(static_cast<int>(first.Dtype()),
              static_cast<int>(tensor->Dtype()));
-    const auto &dims = tensor->Dims();
-    CHECK_EQ(stacked_dim, std::accumulate(dims.begin(), dims.end(), 1,
-                                          std::multiplies<int64_t>()));
+    CHECK_EQ(elements, tensor->NumElements());
   }
 
+  const std::vector<int64_t> batch_shape{static_cast<int64_t>(tensors.size()),
+                                         static_cast<int64_t>(elements)};
+  auto stacked_tensor = std::make_shared<Tensor>(batch_shape, first.Dtype());
+  const size_t sample_bytes = first.SizeInBytes();
+  if (sample_bytes == 0) {
+    return stacked_tensor;
+  }
+
+  auto *const bytes = static_cast<uint8_t *>(stacked_tensor->DataPtr());
   size_t offset = 0;
   for (const auto &tensor : tensors) {
-    memcpy(reinterpret_cast<uint8_t *>(stacked_tensor->DataPtr()) + offset,
-           tensor->DataPtr(), tensor->SizeInBytes());
-    offset += tensor->SizeInBytes();
+    if (tensor->IsContiguous()) {
+      std::memcpy(bytes + offset, tensor->DataPtr(), sample_bytes);
+    } else {
+      // Present the output row in the sample's original shape so CopyFrom
+      // writes the logical elements directly into the flat batch.
+      Tensor row(*stacked_tensor, offset, tensor->Dims());
+      row.CopyFrom(*tensor);
+    }
+    offset += sample_bytes;
   }
   return stacked_tensor;
 }

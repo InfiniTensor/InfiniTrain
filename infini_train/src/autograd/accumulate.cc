@@ -1,6 +1,7 @@
 #include "infini_train/include/autograd/accumulate.h"
 
 #include <ostream>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 
@@ -11,6 +12,7 @@
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/layout.h"
 #include "infini_train/include/tensor.h"
 
 namespace infini_train::autograd {
@@ -64,14 +66,31 @@ std::vector<std::shared_ptr<Tensor>> AccumulateGrad::Backward(
         // NOTE(zbl): must copy, cannot change grad buffer address
         grad->CopyFrom(grad_output);
       } else {
+        if (grad->HasInternalOverlap()) {
+          throw std::invalid_argument("Overlapping gradient destination");
+        }
+        auto dst = layout::Prepare("AccumulateGrad", grad, false,
+                                   "accumulator requires dense output");
+        auto src = layout::Prepare("AccumulateGrad", grad_output, false,
+                                   "accumulator requires dense input");
+        if (dst->SharesStorage(*src)) {
+          src = layout::Materialize(*src);
+        }
         auto kernel =
             Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
-        kernel.Call<void>(grad_output, learning_rate_, grad);
+        kernel.Call<void>(src, learning_rate_, dst);
+        if (dst.get() == grad.get()) {
+          grad->MarkModified();
+        } else {
+          grad->CopyFrom(dst);
+        }
       }
     } else {
-      // FIXME(zbl): check whether need to do copying instead of slicing
+      // Never let subsequent accumulation mutate a caller-owned seed or alias.
       auto new_grad =
-          std::make_shared<Tensor>(*grad_output.get(), 0, grad_output->Dims());
+          grad_output->HasSharedStorage() || grad_output.use_count() > 2
+              ? layout::Materialize(*grad_output)
+              : grad_output->Detach();
       tensor_->set_grad(new_grad);
     }
     auto post_hook = tensor_->post_accumulate_grad_hook();

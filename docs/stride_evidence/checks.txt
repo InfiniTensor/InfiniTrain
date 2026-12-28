@@ -1,0 +1,74 @@
+Measured framework 5a20d31 and upstream 4503ea0, plus standalone validation tools.
+CPU-only static analysis includes the independent train, operators, oracle, multi and view_chain probes.
+The CUDA .cu files are built and tested separately. CPU static checks do not cover them.
+
+--- versions.txt ---
+clang-format version 16.0.6 (https://github.com/ssciwr/clang-format-wheel 6ec821d5d3ffdd226d5475a0b5e1da6317e4d9a1)
+python -m black, 26.12.0 (compiled: yes)
+Python (CPython) 3.14.4
+Ubuntu LLVM version 18.1.8
+  Optimized build.
+include-what-you-use 0.21 based on Ubuntu clang version 17.0.6 (23ubuntu7)
+
+--- status.txt ---
+format 0
+black 0
+tidy 0
+iwyu 0
+
+--- extra-status.txt ---
+unit-analysis 0
+verify-evidence 0
+black-final 0
+format-new 0
+format-final 0
+
+--- tidy.log ---
+Full scan database: 211 compile commands in <checks>/lint-tidy/clang-tidy-full
++ /usr/bin/run-clang-tidy-18 -p <checks>/lint-tidy/clang-tidy-full -config-file <checks>/repo/.clang-tidy -j 1 -quiet -load <home>/qiyuan2026/clang-tidy-plugin/InfiniTrainTidy.so
+Unique diagnostics: 0; raw diagnostics: 0; duplicates removed: 0.
+Raw log: <checks>/lint-tidy/clang-tidy-report/clang-tidy-raw.txt
+Deduplicated report: <checks>/lint-tidy/clang-tidy-report/clang-tidy-unique.txt
+
+--- iwyu.log ---
++ /usr/bin/iwyu_tool -j 1 -p <checks>/lint-iwyu <187 translation units> -- -Xiwyu --cxx17ns -Xiwyu --mapping_file=<checks>/repo/scripts/iwyu.imp -Xiwyu --error=1
+
+--- black-final.log ---
+All done! ✨ 🍰 ✨
+24 files would be left unchanged.
+
+--- unit-analysis.log ---
+test_distinguish_move_table_and_transfer (test_analysis.Trace.test_distinguish_move_table_and_transfer) ... ok
+test_incomplete_or_overlapping_intervals (test_analysis.Trace.test_incomplete_or_overlapping_intervals) ... ok
+test_missing_or_misplaced_positive_control (test_analysis.Trace.test_missing_or_misplaced_positive_control) ... ok
+test_reject_corrupt_steps (test_analysis.Trials.test_reject_corrupt_steps) ... ok
+test_reject_different_reference_binary (test_analysis.Trials.test_reject_different_reference_binary) ... ok
+test_reject_invalid_limits (test_analysis.Trials.test_reject_invalid_limits) ... ok
+test_reject_unfinished_or_duplicated_runs (test_analysis.Trials.test_reject_unfinished_or_duplicated_runs) ... ok
+test_warmup_counts_for_loss_only (test_analysis.Trials.test_warmup_counts_for_loss_only) ... ok
+test_detect_launch_without_containment (test_trace_crosscheck.Correlation.test_detect_launch_without_containment) ... ok
+test_duplicate_runtime_correlation (test_trace_crosscheck.Correlation.test_duplicate_runtime_correlation) ... ok
+test_launch_straddling_range_end_is_explicit (test_trace_crosscheck.Correlation.test_launch_straddling_range_end_is_explicit) ... ok
+test_missing_interval (test_trace_crosscheck.Correlation.test_missing_interval) ... ok
+test_missing_table_is_not_an_empty_result (test_trace_crosscheck.Correlation.test_missing_table_is_not_an_empty_result) ... ok
+test_multiprocess_not_supported (test_trace_crosscheck.Correlation.test_multiprocess_not_supported) ... ok
+test_comparison_from_different_run (test_verify_evidence.Evidence.test_comparison_from_different_run) ... ok
+test_different_feedback_input (test_verify_evidence.Evidence.test_different_feedback_input) ... ok
+test_nonfinite_warmup_time (test_verify_evidence.Evidence.test_nonfinite_warmup_time) ... ok
+test_profile_cannot_replace_training (test_verify_evidence.Evidence.test_profile_cannot_replace_training) ... ok
+test_recursive_result_is_not_group_result (test_verify_evidence.Evidence.test_recursive_result_is_not_group_result) ... ok
+test_reject_shared_profile_files (test_verify_evidence.Evidence.test_reject_shared_profile_files) ... ok
+test_reserved_peak_warnings_are_not_optional (test_verify_evidence.Evidence.test_reserved_peak_warnings_are_not_optional) ... ok
+
+----------------------------------------------------------------------
+Ran 21 tests in 0.050s
+
+OK
+
+--- SHA-256 of local binaries ---
+a0c67abb5a7cb3b0cc6b4bcccbb1f4b300898356651bca3607c106fe96a3854a  baseline/gpu/stride_train
+1ff6c98487e716a016ea82b29d4a755b7993f017ac979033046f41cf555bce91  gpu/stride_train
+63d1659feb29294fea86e1008974ba9b6fbbd833a019bb78449e331967a4fc5c  baseline/gpu/stride_ops
+246fa6bb1d20250b079ea20ecb28c232678cc428b4434b22911f19fe8d31029e  gpu/stride_ops
+aa78445e58f9f89366d84c74bd65536b24b7324f729b1e715bf3b5211ebaa519  cpu/stride_oracle
+4458eb0a56ad044f40d244a0d99466a7f123f2c19166c133a683f2dc0c10067d  gpu/stride_oracle

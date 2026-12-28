@@ -1,0 +1,38 @@
+InfiniTrain  /  5a20d31  /  cuda   |   captured log excerpts
+
+Tensor tests    |    final 11 lines
+[ RUN      ] CUDA/StridedViewTest.SingletonStrideIsNotAlwaysAReshapeStride/0
+[       OK ] CUDA/StridedViewTest.SingletonStrideIsNotAlwaysAReshapeStride/0 (0 ms)
+[ RUN      ] CUDA/StridedViewTest.AccumulateIntoGradientViewKeepsPadding/0
+[       OK ] CUDA/StridedViewTest.AccumulateIntoGradientViewKeepsPadding/0 (0 ms)
+[ RUN      ] CUDA/StridedViewTest.AccumulationRejectsAliasedExpandedDestination/0
+[       OK ] CUDA/StridedViewTest.AccumulationRejectsAliasedExpandedDestination/0 (0 ms)
+[----------] 35 tests from CUDA/StridedViewTest (485 ms total)
+
+[----------] Global test environment tear-down
+[==========] 35 tests from 1 test suite ran. (485 ms total)
+[  PASSED  ] 35 tests.
+
+CTest   |   JUnit summary (registered tests include skipped entries)
+{'tests': 382, 'failures': 0, 'skipped': 18, 'disabled': 0}
+Additional test entries with internal skips: 16
+
+CollectiveGPU   |   dedicated communication checks
+[==========] 2 tests from 1 test suite ran. (1037 ms total)
+[  PASSED  ] 2 tests.
+
+PyTorch comparison    |    cuda    |    native
+torch=2.16.0+cpu   reference=cpu   device=cuda   dense_policy=False
+seeds=[20261225, 17, 113, 997]   atol=2e-05   rtol=2e-05
+records=576   passed=576   elements=25377
+max_abs=4.76837158203125e-07   max_rel=9.066018719749991e-06
+
+PyTorch comparison    |    cuda    |    dense
+torch=2.16.0+cpu   reference=cpu   device=cuda   dense_policy=True
+seeds=[20261225, 17, 113, 997]   atol=2e-05   rtol=2e-05
+records=576   passed=576   elements=25377
+max_abs=4.76837158203125e-07   max_rel=9.066018719749991e-06
+
+Random view chains    |    seed, cases, matches
+20261225	4096	4096
+331009	16384	16384

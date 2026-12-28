@@ -400,11 +400,13 @@ class LinearWithGradAccumulationAndAsyncCommunication
     } else if (config.tp_comm_overlap && config.tp_comm_overlap_rs) {
       std::vector<std::shared_ptr<Tensor>> partials;
       std::shared_ptr<Work> work;
-      output = GemmWhileReduceScatter(input_sequence_major, tp_group_, partials,
-                                      work, gemm);
+      // The ring splits sequence-major storage by byte offset.
+      output = GemmWhileReduceScatter(input_sequence_major->Contiguous(),
+                                      tp_group_, partials, work, gemm);
       work->WaitNonBlocking();
     } else {
-      output = ReduceScatterAlongFirstDim(gemm(input_sequence_major));
+      output =
+          ReduceScatterAlongFirstDim(gemm(input_sequence_major->Contiguous()));
     }
     // FIXME(zbl): Megatron-LM keeps tensor as [S, B, H] by default
     return {output->Transpose(0, 1)};
@@ -432,6 +434,11 @@ class LinearWithGradAccumulationAndAsyncCommunication
     CHECK_EQ(grad_outputs.size(), 1);
     // FIXME(zbl): Megatron-LM keeps tensor as [S, B, H] by default
     auto grad_output_sequence_major = grad_outputs[0]->Transpose(0, 1);
+    // Column dgrad partitions by byte offset; bias and weight kernels fold
+    // the two leading dimensions. A row gather already produces this layout.
+    if (column_parallel_) {
+      grad_output_sequence_major = grad_output_sequence_major->Contiguous();
+    }
     const auto saved = ctx_.GetSavedTensors();
     const auto &saved_input = saved[0];
     const auto &weight = saved[1];
@@ -477,6 +484,10 @@ class LinearWithGradAccumulationAndAsyncCommunication
           config.tp_comm_overlap && config.tp_comm_bulk_dgrad
               ? &input_gather_work
               : nullptr);
+    }
+
+    if (need_weight && !column_parallel_) {
+      input_sequence_major = input_sequence_major->Contiguous();
     }
 
     std::shared_ptr<Tensor> grad_input_full;

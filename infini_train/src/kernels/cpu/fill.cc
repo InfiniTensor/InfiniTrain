@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cstddef>
 #include <memory>
 
 #include "infini_train/include/device.h"
@@ -16,7 +17,13 @@ void Fill(std::shared_ptr<Tensor> tensor, Scalar scalar) {
       [=]<typename T>() {
         auto data = reinterpret_cast<T *>(tensor->DataPtr());
         const T casted_value = scalar.to<T>();
-        std::fill(data, data + tensor->NumElements(), casted_value);
+        if (tensor->IsContiguous()) {
+          std::fill(data, data + tensor->NumElements(), casted_value);
+        } else {
+          for (size_t i = 0; i < tensor->NumElements(); ++i) {
+            data[tensor->LogicalOffset(i)] = casted_value;
+          }
+        }
       },
       "CPU Fill");
 }

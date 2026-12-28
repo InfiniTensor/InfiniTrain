@@ -10,11 +10,69 @@
 
 #include "glog/logging.h"
 
+#include "infini_train/include/autograd/function.h"
 #include "infini_train/include/datatype.h"
+#include "infini_train/include/device.h"
+#include "infini_train/include/dispatcher.h"
+#include "infini_train/include/layout.h"
 #include "infini_train/include/nn/functional.h"
 #include "infini_train/include/nn/init.h"
 
 namespace infini_train {
+namespace {
+using TensorPtr = std::shared_ptr<Tensor>;
+
+// Constant frequencies need no gradient. For a pair [x,y], the transpose
+// of the rotation matrix is the same formula with the sine sign reversed.
+class Rotary final : public autograd::Function {
+ public:
+  explicit Rotary(bool interleaved)
+      : Function("RotaryFunction", InputLayout::kStridedBoth),
+        interleaved_(interleaved) {}
+
+  std::vector<TensorPtr> Forward(
+      const std::vector<TensorPtr> &inputs) override {
+    ctx_.SaveForBackward({inputs.at(1)});
+    return {Rotate(inputs.at(0), inputs.at(1), false)};
+  }
+
+  std::vector<TensorPtr> Backward(
+      const std::vector<TensorPtr> &grads) override {
+    return {Rotate(grads.at(0), ctx_.GetSavedTensors().at(0), true), nullptr};
+  }
+
+ private:
+  TensorPtr Rotate(const TensorPtr &input, const TensorPtr &freqs,
+                   bool inverse) const {
+    auto output = std::make_shared<Tensor>(input->Dims(), DataType::kFLOAT32,
+                                           input->GetDevice());
+    if (output->NumElements()) {
+      Dispatcher::Instance().Call<void>(
+          {input->GetDevice().type(), "RotatePairs"}, input.get(), freqs.get(),
+          output.get(), interleaved_, inverse);
+    }
+    return output;
+  }
+  const bool interleaved_;
+};
+
+bool CanRotate(const TensorPtr &x, const TensorPtr &freqs) {
+  if (layout::UseReferenceAttention() || freqs->requires_grad() ||
+      freqs->Dtype() != DataType::kFLOAT32 || !freqs->IsContiguous() ||
+      x->GetDevice() != freqs->GetDevice() || x->Dims().size() != 4 ||
+      x->Dims()[3] % 2 ||
+      layout::CheckedProduct(x->Dims()[1], x->Dims()[3]) !=
+          freqs->NumElements()) {
+    return false;
+  }
+  const auto device = x->GetDevice().type();
+  return (x->Dtype() == DataType::kFLOAT32 ||
+          (device == Device::DeviceType::kCUDA &&
+           x->Dtype() == DataType::kBFLOAT16)) &&
+         Dispatcher::Instance().HasKernel({device, "RotatePairs"});
+}
+}  // namespace
+
 std::shared_ptr<Tensor> PrecomputeFreqsCis(int64_t dim, int64_t end,
                                            float theta, bool use_scaled,
                                            Device device) {
@@ -46,12 +104,22 @@ ApplyRotaryEmbedding(const std::shared_ptr<Tensor> &xq,
                      const std::shared_ptr<Tensor> &xk,
                      const std::shared_ptr<Tensor> &freqs_cis,
                      bool rotary_interleaved) {
+  if (CanRotate(xq, freqs_cis) && CanRotate(xk, freqs_cis) &&
+      xq->Dims()[1] == xk->Dims()[1] && xq->Dims()[3] == xk->Dims()[3]) {
+    auto rotate = [&](const TensorPtr &x) {
+      return std::make_shared<Rotary>(rotary_interleaved)
+          ->Apply({x, freqs_cis})[0];
+    };
+    return {rotate(xq), rotate(xk)};
+  }
+  // Keep the differentiable composition for learnable frequencies, other
+  // dtypes, backends without the kernel, and explicit reference runs.
   const auto &x_shape = xq->Dims();  // (B, T, H, D)
   const int64_t T = x_shape[1];
   const int64_t D = x_shape[3];
 
   std::vector<int64_t> target_shape = {1, T, 1, D / 2, 2};
-  auto cos_sin = freqs_cis->View(target_shape);  // -> (1, T, 1, D/2, 2)
+  auto cos_sin = freqs_cis->Reshape(target_shape);  // -> (1, T, 1, D/2, 2)
 
   auto cos = cos_sin->Slice(-1, 0, 1, 1)->Squeeze(-1);  // (1, T, 1, D/2)
   auto sin = cos_sin->Slice(-1, 1, 2, 1)->Squeeze(-1);  // (1, T, 1, D/2)
