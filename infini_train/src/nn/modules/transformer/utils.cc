@@ -112,6 +112,12 @@ ApplyRotaryEmbedding(const std::shared_ptr<Tensor> &xq,
 
   auto cos = cos_sin->Slice(-1, 0, 1, 1)->Squeeze(-1);  // (1, T, 1, D/2)
   auto sin = cos_sin->Slice(-1, 1, 2, 1)->Squeeze(-1);  // (1, T, 1, D/2)
+  const bool external_backend =
+      !xq->GetDevice().IsCPU() && !xq->GetDevice().IsCUDA();
+  if (external_backend) {
+    cos = cos->Contiguous();
+    sin = sin->Contiguous();
+  }
 
   auto slice_pair = [rotary_interleaved](const std::shared_ptr<Tensor> &x) {
     const auto &dims = x->Dims();
@@ -129,6 +135,10 @@ ApplyRotaryEmbedding(const std::shared_ptr<Tensor> &xq,
 
   auto rotate_composite = [&](const std::shared_ptr<Tensor> &x) {
     auto [left, right] = slice_pair(x);
+    if (external_backend) {
+      left = left->Contiguous();
+      right = right->Contiguous();
+    }
     auto rotated_left = left * cos - right * sin;
     auto rotated_right = left * sin + right * cos;
     if (rotary_interleaved) {

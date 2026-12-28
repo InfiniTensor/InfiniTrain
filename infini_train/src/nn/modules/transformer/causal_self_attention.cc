@@ -32,6 +32,7 @@
 #include "infini_train/include/nn/parallel/global.h"
 #include "infini_train/include/nn/parallel/model_parallel_config.h"
 #include "infini_train/include/nn/parallel/tensor_parallel.h"
+#include "infini_train/include/stride_feedback.h"
 #include "infini_train/include/stride_utils.h"
 #include "infini_train/include/tensor.h"
 #include "infini_train/include/utils/precision_check_config.h"
@@ -220,8 +221,9 @@ std::vector<std::shared_ptr<infini_train::Tensor>> CausalSelfAttention::Forward(
     mask = parallel::MakeCausalMaskAlongCPRegionFunc(T, x[0]->GetDevice());
   }
   const bool precision_off =
+      !StrideFeedback::Instance().PureViewOnly() &&
       utils::PrecisionCheckEnv::Instance().GetConfig().level ==
-      utils::PrecisionCheckLevel::kOff;
+          utils::PrecisionCheckLevel::kOff;
   const bool no_hooks = !HasHooks();
   const float scale = 1.0f / std::sqrt(static_cast<float>(D));
   auto is_aligned_16 = [](const std::shared_ptr<Tensor> &t) {
@@ -453,7 +455,15 @@ std::vector<std::shared_ptr<infini_train::Tensor>> CausalSelfAttention::Forward(
     } else {
       std::shared_ptr<Tensor> att;
       std::shared_ptr<Tensor> v_for_attn;
-      if (n_rep_ > 1) {
+      const bool use_external_repeat_kv =
+          n_rep_ > 1 && !q->GetDevice().IsCPU() && !q->GetDevice().IsCUDA();
+      if (use_external_repeat_kv) {
+        // Avoid 5D Expand + CubSumOp backward on external backends whose
+        // Reduction kernels require contiguous input and alter FP32 sum order.
+        auto k_rep = RepeatKVHeads(k, n_rep_);
+        v_for_attn = RepeatKVHeads(v, n_rep_);
+        att = q->Matmul(k_rep->Transpose(-2, -1));
+      } else if (n_rep_ > 1) {
         // Zero-copy GQA: expand KV heads via stride-0 broadcast instead of
         // materializing RepeatInterleave + Contiguous copies.
         auto q_gqa = q->View({B, KV_local, n_rep_, T, D});
@@ -537,7 +547,7 @@ std::vector<std::shared_ptr<infini_train::Tensor>> CausalSelfAttention::Forward(
           att = nn::function::Softmax(att, -1);
         }
       }
-      if (n_rep_ > 1) {
+      if (n_rep_ > 1 && !use_external_repeat_kv) {
         y = att->View({B, KV_local, n_rep_, T, T})
                 ->Matmul(v_for_attn)
                 ->View({B, H_local, T, D});

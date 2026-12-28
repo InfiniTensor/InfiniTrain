@@ -11,6 +11,7 @@
 
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/generic_strided_gemm.h"
 #include "infini_train/include/stride_feedback.h"
 #include "infini_train/include/stride_utils.h"
 #include "infini_train/include/tensor.h"
@@ -58,6 +59,16 @@ bool IsRowStackableBatchDim(const std::shared_ptr<Tensor> &tensor,
 std::vector<std::shared_ptr<Tensor>> Matmul::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 2);
+  const auto dev_type = input_tensors[0]->GetDevice().type();
+  if ((!input_tensors[0]->IsContiguous() ||
+       !input_tensors[1]->IsContiguous()) &&
+      dev_type != Device::DeviceType::kCPU &&
+      dev_type != Device::DeviceType::kCUDA) {
+    if (auto out = TryGenericStridedMatmulForward(input_tensors[0],
+                                                  input_tensors[1])) {
+      return {out};
+    }
+  }
   auto input1 = GuardExternalBackend(input_tensors[0], "MatmulForward");
   auto input2 = GuardExternalBackend(input_tensors[1], "MatmulForward");
 
@@ -118,7 +129,7 @@ void Matmul::SetupContext(
 
 std::optional<DataType> Matmul::RequiredGradOutputDtype(int output_idx,
                                                         int /*depth*/) const {
-  if (output_idx != 0) {
+  if (output_idx != 0 || StrideFeedback::Instance().PureViewOnly()) {
     return std::nullopt;
   }
   return grad_output_cast_dtype_;
@@ -152,6 +163,7 @@ std::vector<std::shared_ptr<Tensor>> Matmul::BackwardImpl(
       ctx_.needs_input_grad().size() > 1 && ctx_.needs_input_grad()[1];
 
   auto device = grad_output->GetDevice().type();
+  const bool pure_view_only = StrideFeedback::Instance().PureViewOnly();
 
   std::optional<std::vector<int64_t>> target_other_dims;
   const bool allow_reduced_other = input1 != nullptr && input2 != nullptr &&
@@ -159,8 +171,9 @@ std::vector<std::shared_ptr<Tensor>> Matmul::BackwardImpl(
                                     input1->Dtype() == DataType::kFLOAT16) &&
                                    (input2->Dtype() == DataType::kBFLOAT16 ||
                                     input2->Dtype() == DataType::kFLOAT16);
-  if (use_engine_hints && need_grad_input2 && allow_reduced_other &&
-      device == Device::DeviceType::kCUDA && input2_dims_.size() >= 3 &&
+  if (!pure_view_only && use_engine_hints && need_grad_input2 &&
+      allow_reduced_other && device == Device::DeviceType::kCUDA &&
+      input2_dims_.size() >= 3 &&
       Dispatcher::Instance().HasKernel(
           {device, "MatmulBackwardOtherReduced"})) {
     if (auto reduced = ConsumerGradInputReducedDims(1);
@@ -224,62 +237,80 @@ std::vector<std::shared_ptr<Tensor>> Matmul::BackwardImpl(
 
   if (need_grad_input1) {
     CHECK(input2 != nullptr) << "input2 not saved but need_grad_input1 is true";
-    auto safe_input2 = GuardExternalBackend(input2, "MatmulBackwardInput");
-    auto safe_grad_output =
-        GuardExternalBackend(grad_output_gemm, "MatmulBackwardInput");
-    auto &disp = Dispatcher::Instance();
-    if (use_engine_hints && device == Device::DeviceType::kCUDA &&
-        safe_input2->Dtype() == DataType::kBFLOAT16) {
-      const auto consumer_dtype = ConsumerGradInputDtype(0);
-      if (consumer_dtype.has_value() &&
-          *consumer_dtype == DataType::kBFLOAT16 &&
-          disp.HasKernel({device, "MatmulBackwardInputWithDtype"})) {
-        const DataType out_dtype = *consumer_dtype;
-        grad_input = disp.Call<std::shared_ptr<Tensor>>(
-            {device, "MatmulBackwardInputWithDtype"}, safe_input2,
-            safe_grad_output, input1_dims_, out_dtype);
-      }
+    if ((!input2->IsContiguous() || !grad_output_gemm->IsContiguous()) &&
+        device != Device::DeviceType::kCPU &&
+        device != Device::DeviceType::kCUDA) {
+      grad_input = TryGenericStridedMatmulBackwardInput(
+          input2, grad_output_gemm, input1_dims_);
     }
     if (!grad_input) {
-      grad_input = disp.Call<std::shared_ptr<Tensor>>(
-          {device, "MatmulBackwardInput"}, safe_input2, safe_grad_output,
-          input1_dims_);
+      auto safe_input2 = GuardExternalBackend(input2, "MatmulBackwardInput");
+      auto safe_grad_output =
+          GuardExternalBackend(grad_output_gemm, "MatmulBackwardInput");
+      auto &disp = Dispatcher::Instance();
+      if (!pure_view_only && use_engine_hints &&
+          device == Device::DeviceType::kCUDA &&
+          safe_input2->Dtype() == DataType::kBFLOAT16) {
+        const auto consumer_dtype = ConsumerGradInputDtype(0);
+        if (consumer_dtype.has_value() &&
+            *consumer_dtype == DataType::kBFLOAT16 &&
+            disp.HasKernel({device, "MatmulBackwardInputWithDtype"})) {
+          const DataType out_dtype = *consumer_dtype;
+          grad_input = disp.Call<std::shared_ptr<Tensor>>(
+              {device, "MatmulBackwardInputWithDtype"}, safe_input2,
+              safe_grad_output, input1_dims_, out_dtype);
+        }
+      }
+      if (!grad_input) {
+        grad_input = disp.Call<std::shared_ptr<Tensor>>(
+            {device, "MatmulBackwardInput"}, safe_input2, safe_grad_output,
+            input1_dims_);
+      }
     }
   }
   if (need_grad_input2) {
     CHECK(input1 != nullptr) << "input1 not saved but need_grad_input2 is true";
-    auto safe_input1 = GuardExternalBackend(input1, "MatmulBackwardOther");
-    auto safe_grad_output =
-        GuardExternalBackend(grad_output_gemm, "MatmulBackwardOther");
-    auto &disp = Dispatcher::Instance();
-    if (use_engine_hints && device == Device::DeviceType::kCUDA &&
-        safe_input1->Dtype() == DataType::kBFLOAT16) {
-      const auto consumer_dtype = ConsumerGradInputDtype(1);
-      if (consumer_dtype.has_value() &&
-          *consumer_dtype == DataType::kBFLOAT16) {
-        const DataType out_dtype = *consumer_dtype;
-        if (target_other_dims.has_value() &&
-            disp.HasKernel({device, "MatmulBackwardOtherReducedWithDtype"})) {
-          grad_other = disp.Call<std::shared_ptr<Tensor>>(
-              {device, "MatmulBackwardOtherReducedWithDtype"}, safe_input1,
-              safe_grad_output, *target_other_dims, out_dtype);
-        } else if (!target_other_dims.has_value() &&
-                   disp.HasKernel({device, "MatmulBackwardOtherWithDtype"})) {
-          grad_other = disp.Call<std::shared_ptr<Tensor>>(
-              {device, "MatmulBackwardOtherWithDtype"}, safe_input1,
-              safe_grad_output, input2_dims_, out_dtype);
-        }
-      }
+    if ((!input1->IsContiguous() || !grad_output_gemm->IsContiguous()) &&
+        device != Device::DeviceType::kCPU &&
+        device != Device::DeviceType::kCUDA) {
+      grad_other = TryGenericStridedMatmulBackwardOther(
+          input1, grad_output_gemm, input2_dims_);
     }
     if (!grad_other) {
-      if (target_other_dims.has_value()) {
-        grad_other = disp.Call<std::shared_ptr<Tensor>>(
-            {device, "MatmulBackwardOtherReduced"}, safe_input1,
-            safe_grad_output, *target_other_dims);
-      } else {
-        grad_other = disp.Call<std::shared_ptr<Tensor>>(
-            {device, "MatmulBackwardOther"}, safe_input1, safe_grad_output,
-            input2_dims_);
+      auto safe_input1 = GuardExternalBackend(input1, "MatmulBackwardOther");
+      auto safe_grad_output =
+          GuardExternalBackend(grad_output_gemm, "MatmulBackwardOther");
+      auto &disp = Dispatcher::Instance();
+      if (!pure_view_only && use_engine_hints &&
+          device == Device::DeviceType::kCUDA &&
+          safe_input1->Dtype() == DataType::kBFLOAT16) {
+        const auto consumer_dtype = ConsumerGradInputDtype(1);
+        if (consumer_dtype.has_value() &&
+            *consumer_dtype == DataType::kBFLOAT16) {
+          const DataType out_dtype = *consumer_dtype;
+          if (target_other_dims.has_value() &&
+              disp.HasKernel({device, "MatmulBackwardOtherReducedWithDtype"})) {
+            grad_other = disp.Call<std::shared_ptr<Tensor>>(
+                {device, "MatmulBackwardOtherReducedWithDtype"}, safe_input1,
+                safe_grad_output, *target_other_dims, out_dtype);
+          } else if (!target_other_dims.has_value() &&
+                     disp.HasKernel({device, "MatmulBackwardOtherWithDtype"})) {
+            grad_other = disp.Call<std::shared_ptr<Tensor>>(
+                {device, "MatmulBackwardOtherWithDtype"}, safe_input1,
+                safe_grad_output, input2_dims_, out_dtype);
+          }
+        }
+      }
+      if (!grad_other) {
+        if (target_other_dims.has_value()) {
+          grad_other = disp.Call<std::shared_ptr<Tensor>>(
+              {device, "MatmulBackwardOtherReduced"}, safe_input1,
+              safe_grad_output, *target_other_dims);
+        } else {
+          grad_other = disp.Call<std::shared_ptr<Tensor>>(
+              {device, "MatmulBackwardOther"}, safe_input1, safe_grad_output,
+              input2_dims_);
+        }
       }
     }
   }

@@ -513,10 +513,68 @@ std::vector<std::shared_ptr<Tensor>> Split::BackwardImpl(
   const auto device = first_valid->GetDevice();
   DataType dtype = first_valid->Dtype();
 
-  if (all_valid_contig && (device.type() == Device::DeviceType::kCPU ||
-                           device.type() == Device::DeviceType::kCUDA)) {
-    return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-        {device.type(), "ConcatForward"}, grad_outputs, dim)};
+  if (all_valid_contig &&
+      Dispatcher::Instance().HasKernel({device.type(), "ConcatForward"})) {
+    auto out = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+        {device.type(), "ConcatForward"}, grad_outputs, dim);
+    if (device.type() != Device::DeviceType::kCPU &&
+        device.type() != Device::DeviceType::kCUDA) {
+      core::DeviceGuard guard(device);
+      auto *impl = core::GetDeviceGuardImpl(device.type());
+      impl->SynchronizeStream(impl->GetStream(device));
+    }
+    return {std::move(out)};
+  }
+
+  // On external backends lacking CopyStrided (e.g. unmodified PrivateUse1
+  // MACA), materialize each chunk on-device and run a single ConcatForward to
+  // avoid host round-trips during QKV split backward.
+  if (device.type() != Device::DeviceType::kCPU &&
+      device.type() != Device::DeviceType::kCUDA &&
+      !Dispatcher::Instance().HasKernel({device.type(), "CopyStrided"}) &&
+      Dispatcher::Instance().HasKernel({device.type(), "ConcatForward"})) {
+    std::vector<std::shared_ptr<Tensor>> concat_inputs;
+    concat_inputs.reserve(grad_outputs.size());
+    int64_t ext_start = 0;
+    for (size_t i = 0; i < grad_outputs.size(); ++i) {
+      const int64_t len =
+          !split_sizes_.empty()
+              ? split_sizes_[i]
+              : std::min(split_size_, input_dims_[dim] - ext_start);
+      ext_start += len;
+      if (len == 0) {
+        continue;
+      }
+      auto chunk_dims = input_dims_;
+      chunk_dims[dim] = len;
+      const auto &g = grad_outputs[i];
+      if (g) {
+        std::shared_ptr<Tensor> chunk = g;
+        if (allow_reshaped && chunk->Dims() != chunk_dims) {
+          chunk = chunk->Reshape(chunk_dims);
+        }
+        chunk = chunk->Contiguous();
+        if (chunk->Dtype() != dtype) {
+          chunk = std::make_shared<Tensor>(chunk->To(dtype));
+        }
+        concat_inputs.push_back(std::move(chunk));
+      } else {
+        auto zeros = std::make_shared<Tensor>(chunk_dims, dtype, device);
+        zeros->Fill(0.0f);
+        concat_inputs.push_back(std::move(zeros));
+      }
+    }
+    if (concat_inputs.size() == 1) {
+      return {std::move(concat_inputs[0])};
+    }
+    auto out = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+        {device.type(), "ConcatForward"}, concat_inputs, dim);
+    // Synchronize so host-stack metadata arrays inside unmodified external
+    // backend ConcatForward finish their H2D copy before returning.
+    core::DeviceGuard guard(device);
+    auto *impl = core::GetDeviceGuardImpl(device.type());
+    impl->SynchronizeStream(impl->GetStream(device));
+    return {std::move(out)};
   }
 
   if (target_dtype.has_value() && (*target_dtype == DataType::kBFLOAT16 ||
@@ -972,11 +1030,30 @@ std::vector<std::shared_ptr<Tensor>> Slice::Backward(
 
   auto grad_input = std::make_shared<Tensor>(input_dims_, grad_output->Dtype(),
                                              grad_output->GetDevice());
-  grad_input->Fill(0.0f);
 
   if (grad_output->NumElements() == 0) {
+    grad_input->Fill(0.0f);
     return {grad_input};
   }
+
+  const auto dev_type = grad_output->GetDevice().type();
+  if (dev_type != Device::DeviceType::kCPU &&
+      dev_type != Device::DeviceType::kCUDA &&
+      !Dispatcher::Instance().HasKernel({dev_type, "CopyStrided"}) &&
+      Dispatcher::Instance().HasKernel({dev_type, "SliceBackward"})) {
+    // Reuse grad_input as the shape carrier because backend SliceBackward only
+    // inspects input->Dims() and allocates/zero-fills its own output.
+    auto contig_grad = grad_output->Contiguous();
+    auto out = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+        {dev_type, "SliceBackward"}, contig_grad, grad_input, starts_, ends_,
+        steps_);
+    core::DeviceGuard guard(grad_output->GetDevice());
+    auto *impl = core::GetDeviceGuardImpl(dev_type);
+    impl->SynchronizeStream(impl->GetStream(grad_output->GetDevice()));
+    return {std::move(out)};
+  }
+
+  grad_input->Fill(0.0f);
 
   const auto &grad_in_strides = grad_input->Strides();
   std::vector<int64_t> slice_strides(ndim);

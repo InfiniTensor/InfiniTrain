@@ -20,6 +20,7 @@
 #include "Eigen/Dense"
 #include "glog/logging.h"
 
+#include "infini_train/include/affine_layout_lowerer.h"
 #include "infini_train/include/autograd/accumulate.h"
 #include "infini_train/include/autograd/elementwise.h"
 #include "infini_train/include/autograd/function.h"
@@ -123,6 +124,9 @@ std::shared_ptr<Tensor> MaterializeContiguousOnDevice(const Tensor &src) {
     core::DeviceGuard guard(src_dev);
     return Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
         {src_dev.type(), "Contiguous"}, MakeLayoutAlias(src));
+  }
+  if (auto lowered = LowerToContiguousOnDevice(src)) {
+    return lowered;
   }
   auto cpu_contig = MaterializeContiguousOnCpu(src);
   auto dst = std::make_shared<Tensor>(src.Dims(), src.Dtype(), src_dev);
@@ -616,6 +620,9 @@ void Tensor::CopyFrom(const Tensor &src) {
       Dispatcher::Instance().Call<void>({dst_dev.type(), "CopyStrided"},
                                         MakeLayoutAlias(*this),
                                         MakeLayoutAlias(src));
+      return;
+    }
+    if (LowerCopyStridedOnDevice(*this, src)) {
       return;
     }
     // Fallback for backends without CopyStrided: stage via CPU.

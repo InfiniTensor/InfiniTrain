@@ -9,6 +9,7 @@
 
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/generic_strided_gemm.h"
 #include "infini_train/include/stride_feedback.h"
 #include "infini_train/include/tensor.h"
 
@@ -38,6 +39,17 @@ std::shared_ptr<Tensor> Forward(const std::shared_ptr<Tensor> &input,
                                 const std::shared_ptr<Tensor> &weight,
                                 bool transpose,
                                 const std::shared_ptr<Tensor> &bias) {
+  const auto dev_type = input->GetDevice().type();
+  const bool any_non_contig = !input->IsContiguous() ||
+                              !weight->IsContiguous() ||
+                              (bias && !bias->IsContiguous());
+  if (any_non_contig && dev_type != Device::DeviceType::kCPU &&
+      dev_type != Device::DeviceType::kCUDA) {
+    if (auto out =
+            TryGenericStridedLinearForward(input, weight, transpose, bias)) {
+      return out;
+    }
+  }
   auto safe_input = GuardExternalBackend(input, "LinearForward");
   auto safe_weight = GuardExternalBackend(weight, "LinearForward");
   auto safe_bias = GuardExternalBackend(bias, "LinearForward");
@@ -51,6 +63,16 @@ std::shared_ptr<Tensor> BackwardInput(
     const std::shared_ptr<Tensor> &grad_output, bool transpose,
     int64_t in_features, int64_t out_features,
     const std::vector<int64_t> &input_dims) {
+  const auto dev_type = grad_output->GetDevice().type();
+  if ((!weight->IsContiguous() || !grad_output->IsContiguous()) &&
+      dev_type != Device::DeviceType::kCPU &&
+      dev_type != Device::DeviceType::kCUDA) {
+    if (auto out = TryGenericStridedLinearBackwardInput(
+            weight, grad_output, transpose, in_features, out_features,
+            input_dims)) {
+      return out;
+    }
+  }
   auto safe_weight = GuardExternalBackend(weight, "LinearBackwardInput");
   auto safe_grad_output =
       GuardExternalBackend(grad_output, "LinearBackwardInput");
@@ -64,6 +86,15 @@ std::shared_ptr<Tensor> BackwardWeight(
     const std::shared_ptr<Tensor> &input,
     const std::shared_ptr<Tensor> &grad_output, bool transpose,
     int64_t in_features, int64_t out_features) {
+  const auto dev_type = grad_output->GetDevice().type();
+  if ((!input->IsContiguous() || !grad_output->IsContiguous()) &&
+      dev_type != Device::DeviceType::kCPU &&
+      dev_type != Device::DeviceType::kCUDA) {
+    if (auto out = TryGenericStridedLinearBackwardWeight(
+            input, grad_output, transpose, in_features, out_features)) {
+      return out;
+    }
+  }
   auto safe_input = GuardExternalBackend(input, "LinearBackwardWeight");
   auto safe_grad_output =
       GuardExternalBackend(grad_output, "LinearBackwardWeight");
@@ -150,7 +181,7 @@ void Linear::SetupContext(
 
 std::optional<DataType> Linear::RequiredGradOutputDtype(int output_idx,
                                                         int /*depth*/) const {
-  if (output_idx != 0) {
+  if (output_idx != 0 || StrideFeedback::Instance().PureViewOnly()) {
     return std::nullopt;
   }
   return grad_output_cast_dtype_;
@@ -185,14 +216,15 @@ std::vector<std::shared_ptr<Tensor>> Linear::BackwardImpl(
       bias_ && ctx_.needs_input_grad().size() > 2 && ctx_.needs_input_grad()[2];
 
   const auto device = grad_output->GetDevice().type();
+  const bool pure_view_only = StrideFeedback::Instance().PureViewOnly();
   std::shared_ptr<Tensor> grad_output_gemm = grad_output;
   std::shared_ptr<Tensor> grad_input = nullptr;
   std::shared_ptr<Tensor> grad_weight = nullptr;
   std::shared_ptr<Tensor> grad_bias = nullptr;
 
   std::optional<DataType> target_cast_dtype;
-  if (device == Device::DeviceType::kCUDA && need_grad_bias &&
-      (need_grad_input || need_grad_weight) &&
+  if (!pure_view_only && device == Device::DeviceType::kCUDA &&
+      need_grad_bias && (need_grad_input || need_grad_weight) &&
       grad_output->Dtype() == DataType::kFLOAT32) {
     bool compatible = true;
     auto consider = [&](const std::shared_ptr<Tensor> &t) {
@@ -242,7 +274,8 @@ std::vector<std::shared_ptr<Tensor>> Linear::BackwardImpl(
   }
 
   if (need_grad_input) {
-    if (use_engine_hints && device == Device::DeviceType::kCUDA && weight &&
+    if (!pure_view_only && use_engine_hints &&
+        device == Device::DeviceType::kCUDA && weight &&
         weight->Dtype() == DataType::kBFLOAT16) {
       const auto consumer_dtype = ConsumerGradInputDtype(0);
       if (consumer_dtype.has_value() &&
