@@ -19,6 +19,7 @@
 #include "infini_train/include/nn/modules/linear.h"
 #include "infini_train/include/nn/modules/normalization.h"
 #include "infini_train/include/nn/modules/pooling.h"
+#include "infini_train/include/nn/modules/sync_batchnorm.h"
 #include "infini_train/include/tensor.h"
 
 namespace infini_train::example::cifar10 {
@@ -45,13 +46,11 @@ BasicBlock::BasicBlock(int64_t in_channels, int64_t out_channels,
   device_ = device;
   modules_["conv1"] = std::make_shared<nn::Conv2d>(
       in_channels, out_channels, 3, stride, 1, 1, 1, /*bias=*/false, device);
-  modules_["bn1"] =
-      std::make_shared<nn::BatchNorm2d>(out_channels, 1e-5f, 0.1f, device);
+  modules_["bn1"] = nn::MakeBatchNorm2d(out_channels, 1e-5f, 0.1f, device);
   modules_["relu1"] = std::make_shared<nn::ReLU>();
   modules_["conv2"] = std::make_shared<nn::Conv2d>(
       out_channels, out_channels, 3, 1, 1, 1, 1, /*bias=*/false, device);
-  modules_["bn2"] =
-      std::make_shared<nn::BatchNorm2d>(out_channels, 1e-5f, 0.1f, device);
+  modules_["bn2"] = nn::MakeBatchNorm2d(out_channels, 1e-5f, 0.1f, device);
   modules_["relu2"] = std::make_shared<nn::ReLU>();
 
   if (stride != 1 || in_channels != out_channels) {
@@ -59,8 +58,7 @@ BasicBlock::BasicBlock(int64_t in_channels, int64_t out_channels,
     std::vector<std::shared_ptr<nn::Module>> ds_layers;
     ds_layers.push_back(std::make_shared<nn::Conv2d>(
         in_channels, out_channels, 1, stride, 0, 1, 1, /*bias=*/false, device));
-    ds_layers.push_back(
-        std::make_shared<nn::BatchNorm2d>(out_channels, 1e-5f, 0.1f, device));
+    ds_layers.push_back(nn::MakeBatchNorm2d(out_channels, 1e-5f, 0.1f, device));
     modules_["downsample"] =
         std::make_shared<nn::Sequential>(std::move(ds_layers));
   }
@@ -90,7 +88,7 @@ ResNet18::ResNet18(int64_t num_classes, Device device)
   // CIFAR-10 ResNet-18 stem: 3x3 stride 1, no initial maxpool
   modules_["conv1"] = std::make_shared<nn::Conv2d>(3, 64, 3, 1, 1, 1, 1,
                                                    /*bias=*/false, device);
-  modules_["bn1"] = std::make_shared<nn::BatchNorm2d>(64, 1e-5f, 0.1f, device);
+  modules_["bn1"] = nn::MakeBatchNorm2d(64, 1e-5f, 0.1f, device);
   modules_["relu"] = std::make_shared<nn::ReLU>();
 
   modules_["layer1"] = MakeLayer(64, 64, 2, 1, device);
@@ -125,7 +123,8 @@ void ResNet18::InitWeights() {
       nn::init::KaimingNormal(
           *m->mutable_parameter(nn::Conv2d::kParamWeightName), 0.0f,
           nn::init::KaimingMode::kFanOut, nn::init::NonLinearityType::kReLU);
-    } else if (m->type() == nn::BatchNorm2d::kType) {
+    } else if (m->type() == nn::BatchNorm2d::kType ||
+               m->type() == nn::SyncBatchNorm2d::kType) {
       nn::init::Ones(*m->mutable_parameter(nn::BatchNorm2d::kParamWeightName));
       nn::init::Zeros(*m->mutable_parameter(nn::BatchNorm2d::kParamBiasName));
     }
@@ -155,8 +154,7 @@ ConvBNReLU6::ConvBNReLU6(int64_t in_channels, int64_t out_channels,
   modules_["0"] = std::make_shared<nn::Conv2d>(in_channels, out_channels,
                                                kernel_size, stride, padding, 1,
                                                groups, /*bias=*/false, device);
-  modules_["1"] =
-      std::make_shared<nn::BatchNorm2d>(out_channels, 1e-5f, 0.1f, device);
+  modules_["1"] = nn::MakeBatchNorm2d(out_channels, 1e-5f, 0.1f, device);
   modules_["2"] = std::make_shared<nn::ReLU6>();
 }
 
@@ -186,8 +184,7 @@ InvertedResidual::InvertedResidual(int64_t in_channels, int64_t out_channels,
   // 1x1 pointwise linear projection (no ReLU6)
   layers.push_back(std::make_shared<nn::Conv2d>(
       hidden_dim, out_channels, 1, 1, 0, 1, 1, /*bias=*/false, device));
-  layers.push_back(
-      std::make_shared<nn::BatchNorm2d>(out_channels, 1e-5f, 0.1f, device));
+  layers.push_back(nn::MakeBatchNorm2d(out_channels, 1e-5f, 0.1f, device));
   modules_["conv"] = std::make_shared<nn::Sequential>(std::move(layers));
 }
 
@@ -257,7 +254,8 @@ void MobileNetV2::InitWeights() {
       nn::init::KaimingNormal(
           *m->mutable_parameter(nn::Conv2d::kParamWeightName), 0.0f,
           nn::init::KaimingMode::kFanOut, nn::init::NonLinearityType::kReLU);
-    } else if (m->type() == nn::BatchNorm2d::kType) {
+    } else if (m->type() == nn::BatchNorm2d::kType ||
+               m->type() == nn::SyncBatchNorm2d::kType) {
       nn::init::Ones(*m->mutable_parameter(nn::BatchNorm2d::kParamWeightName));
       nn::init::Zeros(*m->mutable_parameter(nn::BatchNorm2d::kParamBiasName));
     } else if (m->type() == nn::Linear::kType) {

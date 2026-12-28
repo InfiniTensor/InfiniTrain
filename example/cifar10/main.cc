@@ -27,6 +27,7 @@
 #include "infini_train/include/lr_scheduler.h"
 #include "infini_train/include/nn/modules/loss.h"
 #include "infini_train/include/nn/modules/module.h"
+#include "infini_train/include/nn/modules/sync_batchnorm.h"
 #include "infini_train/include/nn/parallel/comm.h"
 #include "infini_train/include/nn/parallel/ddp/distributed_data_parallel.h"
 #include "infini_train/include/nn/parallel/ddp/distributed_data_parallel_config.h"
@@ -59,6 +60,9 @@ DEFINE_string(device, "cuda", "Device type: cpu | cuda");
 DEFINE_int32(nthread_per_process, 1,
              "Number of threads/GPUs per process (DDP)");
 DEFINE_bool(gradient_bucketing, true, "Enable DDP gradient bucketing");
+DEFINE_bool(sync_bn, false,
+            "Use SyncBatchNorm2d (statistics reduced across the data-parallel "
+            "group) instead of BatchNorm2d");
 DEFINE_string(save_ckpt, "", "Path to save training checkpoint (.bin)");
 DEFINE_string(load_ckpt, "", "Path to load training checkpoint (.bin)");
 DEFINE_int32(save_every, 0, "Save checkpoint every N epochs (0 = last only)");
@@ -88,23 +92,6 @@ using namespace infini_train;
 
 namespace {
 
-// Serialize an mt19937 engine to raw bytes via its stream operators so a
-// resumed run continues the exact same augmentation sequence.
-std::vector<uint8_t> SerializeRng(const std::mt19937 &rng) {
-  std::ostringstream oss;
-  oss << rng;
-  const std::string s = oss.str();
-  return std::vector<uint8_t>(s.begin(), s.end());
-}
-
-void RestoreRng(std::mt19937 &rng, const std::vector<uint8_t> &bytes) {
-  if (bytes.empty()) {
-    return;
-  }
-  std::istringstream iss(std::string(bytes.begin(), bytes.end()));
-  iss >> rng;
-}
-
 DataType ParseAmpDtype(const std::string &name) {
   if (name == "bfloat16") {
     return DataType::kBFLOAT16;
@@ -119,6 +106,10 @@ DataType ParseAmpDtype(const std::string &name) {
 
 std::shared_ptr<nn::Module> CreateModel(const std::string &model_name,
                                         float width_mult, Device device) {
+  // The example models build their BN layers through nn::MakeBatchNorm2d, so
+  // the --sync_bn flag selects the cross-rank statistics variant for all of
+  // them (training, benchmark and alignment modes all come through here).
+  nn::SetSyncBatchNormEnabled(FLAGS_sync_bn);
   if (model_name == "resnet18") {
     return std::make_shared<example::cifar10::ResNet18>(10, device);
   }
@@ -544,11 +535,14 @@ void TrainWorker(const nn::parallel::Rank &rank) {
           shard_indices[3], shard_indices[4], shard_indices.back());
     }
 
+    // Augmentation RNG is re-seeded from (seed, epoch, rank) at the start of
+    // every epoch.  A checkpoint saved at the end of epoch e only resumes at
+    // the start of epoch e+1, so there is no mid-epoch RNG state to restore:
+    // re-deriving the seed here reproduces the uninterrupted trajectory
+    // exactly (restoring a snapshot would overwrite the fresh seed with the
+    // previous epoch's end state).
     std::mt19937 aug_rng(static_cast<uint32_t>(FLAGS_seed * 10007 +
                                                epoch * 997 + ddp_rank * 131));
-    if (resumed_meta.has_rng_state && epoch == start_epoch) {
-      RestoreRng(aug_rng, resumed_meta.aug_rng_state);
-    }
 
     double epoch_loss = 0.0;
     int64_t epoch_steps = 0;
@@ -630,8 +624,7 @@ void TrainWorker(const nn::parallel::Rank &rank) {
             .sched_last_step = scheduler->last_step(),
             .sched_recover_lr = scheduler->learning_rate(),
             .sched_base_lr = scheduler->base_lr(),
-            .has_rng_state = true,
-            .aug_rng_state = SerializeRng(aug_rng)};
+            .has_rng_state = false};
         example::cifar10::SaveTrainingCheckpoint(FLAGS_save_ckpt, *raw_model,
                                                  *optimizer, scheduler.get(),
                                                  ckpt_meta);
