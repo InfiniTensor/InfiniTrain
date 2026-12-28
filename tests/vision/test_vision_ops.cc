@@ -1036,4 +1036,117 @@ TEST_P(VisionOpsTest, AutocastBf16AndFp16ConvBnReluDepthwiseMatchesFp32) {
   }
 }
 
+TEST_P(VisionOpsTest, GradScalerUnscalesCpuLowPrecisionGrads) {
+  if (GetDevice().type() != Device::DeviceType::kCPU) {
+    GTEST_SKIP() << "CPU low-precision unscale check runs on CPU";
+  }
+  const std::vector<float> scaled_vals = {16.0f, -32.0f, 8.0f, 4.0f,
+                                          2.0f,  -4.0f,  0.0f, 64.0f};
+  const std::vector<float> expected = {1.0f,   -2.0f,  0.5f, 0.25f,
+                                       0.125f, -0.25f, 0.0f, 4.0f};
+  for (DataType dt :
+       {DataType::kFLOAT32, DataType::kBFLOAT16, DataType::kFLOAT16}) {
+    GradScaler scaler(/*enabled=*/true, /*init_scale=*/16.0f);
+    auto p = std::make_shared<Tensor>(std::vector<int64_t>{8}, dt, Device());
+    auto g_fp32 = std::make_shared<Tensor>(std::vector<int64_t>{8},
+                                           DataType::kFLOAT32, Device());
+    std::memcpy(g_fp32->DataPtr(), scaled_vals.data(),
+                scaled_vals.size() * sizeof(float));
+    auto g = dt == DataType::kFLOAT32
+                 ? g_fp32
+                 : std::make_shared<Tensor>(g_fp32->To(dt));
+    p->set_grad(g);
+
+    EXPECT_FALSE(scaler.UnscaleAndCheckInf({p}));
+    auto unscaled_fp32 =
+        dt == DataType::kFLOAT32
+            ? p->grad()
+            : std::make_shared<Tensor>(p->grad()->To(DataType::kFLOAT32));
+    ExpectClose(unscaled_fp32, expected, 1e-3, "cpu unscaled grad");
+
+    auto bad_fp32 = std::make_shared<Tensor>(std::vector<int64_t>{8},
+                                             DataType::kFLOAT32, Device());
+    std::vector<float> bad_vals = scaled_vals;
+    bad_vals[7] = std::numeric_limits<float>::infinity();
+    std::memcpy(bad_fp32->DataPtr(), bad_vals.data(),
+                bad_vals.size() * sizeof(float));
+    p->set_grad(dt == DataType::kFLOAT32
+                    ? bad_fp32
+                    : std::make_shared<Tensor>(bad_fp32->To(dt)));
+    EXPECT_TRUE(scaler.UnscaleAndCheckInf({p}));
+  }
+}
+
+TEST_P(VisionOpsTest, GradScalerHandlesMixedDeviceParams) {
+  const auto device = GetDevice();
+  if (device.type() != Device::DeviceType::kCUDA) {
+    GTEST_SKIP() << "Mixed-device GradScaler regression requires CUDA";
+  }
+  const std::vector<float> ok_vals = {16.0f, -32.0f, 8.0f, 4.0f};
+  const std::vector<float> bad_vals = {
+      16.0f, std::numeric_limits<float>::infinity(), 8.0f, 4.0f};
+  const std::vector<float> expected = {1.0f, -2.0f, 0.5f, 0.25f};
+
+  auto make_param = [](Device dev, const std::vector<float> &vals) {
+    auto p = std::make_shared<Tensor>(std::vector<int64_t>{4},
+                                      DataType::kFLOAT32, dev);
+    auto g_host = std::make_shared<Tensor>(std::vector<int64_t>{4},
+                                           DataType::kFLOAT32, Device());
+    std::memcpy(g_host->DataPtr(), vals.data(), vals.size() * sizeof(float));
+    p->set_grad(dev.type() == Device::DeviceType::kCPU
+                    ? g_host
+                    : std::make_shared<Tensor>(g_host->To(dev)));
+    return p;
+  };
+
+  GradScaler scaler(/*enabled=*/true, /*init_scale=*/16.0f);
+  // Finite gradients in both orders.
+  {
+    auto p_cpu = make_param(Device(), ok_vals);
+    auto p_cuda = make_param(device, ok_vals);
+    EXPECT_FALSE(scaler.UnscaleAndCheckInf({p_cpu, p_cuda}));
+    ExpectClose(p_cpu->grad(), expected, 1e-6, "mixed cpu+cuda cpu grad");
+    ExpectClose(p_cuda->grad(), expected, 1e-6, "mixed cpu+cuda cuda grad");
+  }
+  {
+    auto p_cpu = make_param(Device(), ok_vals);
+    auto p_cuda = make_param(device, ok_vals);
+    EXPECT_FALSE(scaler.UnscaleAndCheckInf({p_cuda, p_cpu}));
+    ExpectClose(p_cpu->grad(), expected, 1e-6, "mixed cuda+cpu cpu grad");
+    ExpectClose(p_cuda->grad(), expected, 1e-6, "mixed cuda+cpu cuda grad");
+  }
+  // Overflow placed on the second device in both orders.
+  {
+    auto p_cpu = make_param(Device(), ok_vals);
+    auto p_cuda = make_param(device, bad_vals);
+    EXPECT_TRUE(scaler.UnscaleAndCheckInf({p_cpu, p_cuda}));
+    ExpectClose(p_cpu->grad(), expected, 1e-6, "mixed inf cpu+cuda cpu grad");
+  }
+  {
+    auto p_cuda = make_param(device, ok_vals);
+    auto p_cpu = make_param(Device(), bad_vals);
+    EXPECT_TRUE(scaler.UnscaleAndCheckInf({p_cuda, p_cpu}));
+    ExpectClose(p_cuda->grad(), expected, 1e-6, "mixed inf cuda+cpu cuda grad");
+  }
+}
+
+TEST_P(VisionOpsTest, GradScalerScaleGrowthOverflowStaysFiniteAndRecovers) {
+  if (GetDevice().type() != Device::DeviceType::kCPU) {
+    GTEST_SKIP() << "Scalar scale growth check runs on CPU";
+  }
+  const float near_max = std::ldexp(1.0f, 127);
+  GradScaler scaler(/*enabled=*/true, /*init_scale=*/near_max,
+                    /*growth_factor=*/2.0f, /*backoff_factor=*/0.5f,
+                    /*growth_interval=*/1);
+  scaler.Update(false);
+  EXPECT_TRUE(std::isfinite(scaler.scale()));
+  EXPECT_FLOAT_EQ(scaler.scale(), near_max);
+  EXPECT_EQ(scaler.growth_tracker(), 0);
+
+  scaler.Update(true);
+  EXPECT_TRUE(std::isfinite(scaler.scale()));
+  EXPECT_FLOAT_EQ(scaler.scale(), std::ldexp(1.0f, 126));
+  EXPECT_EQ(scaler.skipped_steps(), 1);
+}
+
 INFINI_TRAIN_REGISTER_TEST(VisionOpsTest);
