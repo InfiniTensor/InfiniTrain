@@ -65,6 +65,7 @@ inline constexpr std::string_view kAdamOptimizerPrefix = "adam.";
 inline constexpr std::string_view kAdamFirstMomentPrefix = "adam.m.";
 inline constexpr std::string_view kAdamSecondMomentPrefix = "adam.v.";
 inline constexpr std::string_view kAdamStepKey = "adam.t";
+inline constexpr std::string_view kSGDMomentumPrefix = "sgd.m.";
 
 class SGD : public Optimizer {
  public:
