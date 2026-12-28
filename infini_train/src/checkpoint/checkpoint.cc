@@ -31,6 +31,7 @@
 #include "infini_train/include/nn/parallel/reduce_op_type.h"
 #include "infini_train/include/nn/parallel/work.h"
 #include "infini_train/include/optimizer.h"
+#include "infini_train/include/strided_copy.h"
 #include "infini_train/include/tensor.h"
 
 namespace infini_train {
@@ -384,7 +385,9 @@ Checkpoint::SavedTensorLocations Checkpoint::SaveStateDict(
       ofs.write(reinterpret_cast<const char *>(&dim), sizeof(dim));
     }
 
-    Tensor cpu_tensor = tensor->To(Device());
+    CHECK_NOTNULL(tensor);
+    Tensor cpu_tensor = layout::ContiguousHostSnapshot(*tensor);
+    CHECK(cpu_tensor.IsContiguous());
     uint64_t bytes = static_cast<uint64_t>(cpu_tensor.SizeInBytes());
     ofs.write(reinterpret_cast<const char *>(&bytes), sizeof(bytes));
     const auto data_offset = ofs.tellp();
@@ -394,8 +397,10 @@ Checkpoint::SavedTensorLocations Checkpoint::SaveStateDict(
         name, SavedTensorLocation{.data_offset = static_cast<uint64_t>(
                                       static_cast<std::streamoff>(data_offset)),
                                   .byte_size = bytes});
-    ofs.write(reinterpret_cast<const char *>(cpu_tensor.DataPtr()),
-              static_cast<std::streamsize>(bytes));
+    if (bytes > 0) {
+      ofs.write(reinterpret_cast<const char *>(cpu_tensor.DataPtr()),
+                static_cast<std::streamsize>(bytes));
+    }
   }
   return locations;
 }

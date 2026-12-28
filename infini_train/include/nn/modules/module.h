@@ -135,6 +135,11 @@ class Module : public std::enable_shared_from_this<Module> {
       std::unordered_set<Module *> *memory = nullptr,
       const std::string &prefix = "", bool remove_duplicate = true);
 
+  bool HasHooks() const;
+  // Includes this module and all registered descendants, ignoring removed
+  // hooks.
+  bool HasHooksInSubtree() const;
+
   // Hook registration methods
   std::shared_ptr<infini_train::HookHandle> RegisterForwardPreHook(
       ModulePreHook hook);

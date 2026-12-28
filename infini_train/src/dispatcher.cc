@@ -6,23 +6,28 @@
 
 namespace infini_train {
 
+const std::string *KernelFunction::name() const {
+  return key_ ? &key_->second : nullptr;
+}
+
 Dispatcher &Dispatcher::Instance() {
   static Dispatcher instance;
   return instance;
 }
 
-bool Dispatcher::HasKernel(const KeyT &key) const {
-  return key_to_kernel_map_.contains(key);
+bool Dispatcher::HasKernel(KeyView key) const {
+  return key_to_kernel_map_.find(key) != key_to_kernel_map_.end();
 }
 
-const KernelFunction &Dispatcher::GetKernel(KeyT key) const {
-  CHECK(key_to_kernel_map_.contains(key))
+const KernelFunction &Dispatcher::GetKernel(KeyView key) const {
+  const auto it = key_to_kernel_map_.find(key);
+  CHECK(it != key_to_kernel_map_.end())
       << "Kernel not found: " << key.second
       << " on device: " << static_cast<int>(key.first);
 #ifdef PROFILE_MODE
-  SetProfileContext(key.second, key.first);
+  SetProfileContext(it->first.second, it->first.first);
 #endif
-  return key_to_kernel_map_.at(key);
+  return it->second;
 }
 
 }  // namespace infini_train

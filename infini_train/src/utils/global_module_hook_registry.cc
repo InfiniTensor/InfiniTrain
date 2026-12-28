@@ -82,7 +82,32 @@ void GlobalModuleHookRegistry::CallModuleFullBackwardHooks(
 
 bool GlobalModuleHookRegistry::HasModuleBackwardHooks() const {
   std::lock_guard<std::mutex> lock(mutex_);
-  return !module_full_backward_hooks_.empty();
+  for (const auto &hook : module_full_backward_hooks_) {
+    if (hook) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool GlobalModuleHookRegistry::HasAnyHooks() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  for (const auto &hook : module_forward_pre_hooks_) {
+    if (hook) {
+      return true;
+    }
+  }
+  for (const auto &hook : module_forward_hooks_) {
+    if (hook) {
+      return true;
+    }
+  }
+  for (const auto &hook : module_full_backward_hooks_) {
+    if (hook) {
+      return true;
+    }
+  }
+  return false;
 }
 
 }  // namespace infini_train::utils

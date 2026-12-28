@@ -10,6 +10,23 @@ class Tensor;
 }
 
 namespace infini_train::autograd {
+// Keeps logits in their storage dtype and computes loss and normalization
+// statistics in FP32. Public CrossEntropy below retains the reference path.
+class CompactCrossEntropy : public Function {
+ public:
+  static constexpr char kType[] = "CompactCrossEntropyFunction";
+  CompactCrossEntropy();
+  static bool Supports(const Tensor &logits, const Tensor &target);
+
+  std::vector<std::shared_ptr<Tensor>> Forward(
+      const std::vector<std::shared_ptr<Tensor>> &inputs) override;
+  void SetupContext(
+      const std::vector<std::shared_ptr<Tensor>> &inputs,
+      const std::vector<std::shared_ptr<Tensor>> &outputs) override;
+  std::vector<std::shared_ptr<Tensor>> Backward(
+      const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
+};
+
 class CrossEntropy : public Function {
  public:
   static constexpr char kType[] = "CrossEntropyFunction";

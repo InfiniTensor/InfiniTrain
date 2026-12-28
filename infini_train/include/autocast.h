@@ -51,7 +51,12 @@ enum class CastPolicy : uint8_t {
 // Cast-policy maps and their associated operations. The op names should match
 // the ones defined in the op registry.
 inline constexpr std::array kLowerPrecisionOps = {
-    "Matmul", "Linear", "LinearWithGradAccumulationAndAsyncCommunication"};
+    "Matmul",
+    "Linear",
+    "LinearWithGradAccumulationAndAsyncCommunication",
+    "SplitQKVLinear",
+    "InterleavedGqaQK",
+    "InterleavedGqaPV"};
 inline constexpr std::array kFP32Ops = {
     "Sin",        "Cos",          "Tan",
     "Asin",       "Acos",         "Atan",
@@ -62,39 +67,16 @@ inline constexpr std::array kFP32Ops = {
     "Pow",        "CrossEntropy", "VocabParallelCrossEntropy",
     "LayerNorm"};
 
-// Mapping from operation names to their cast policies. This is the primary
-// construct that is used in autocasting. The op names should match the ones
-// defined in the op registry.
-inline const std::unordered_map<std::string_view, CastPolicy> kOpCastPolicyMap =
-    {
-        {"Matmul", CastPolicy::kLowerPrecision},
-        {"Linear", CastPolicy::kLowerPrecision},
-        {"LinearWithGradAccumulationAndAsyncCommunication",
-         CastPolicy::kLowerPrecision},
-        {"Sin", CastPolicy::kFP32},
-        {"Cos", CastPolicy::kFP32},
-        {"Tan", CastPolicy::kFP32},
-        {"Asin", CastPolicy::kFP32},
-        {"Acos", CastPolicy::kFP32},
-        {"Atan", CastPolicy::kFP32},
-        {"Sinh", CastPolicy::kFP32},
-        {"Cosh", CastPolicy::kFP32},
-        {"Tanh", CastPolicy::kFP32},
-        {"Asinh", CastPolicy::kFP32},
-        {"Acosh", CastPolicy::kFP32},
-        {"Atanh", CastPolicy::kFP32},
-        {"Tanh", CastPolicy::kFP32},
-        {"Exp", CastPolicy::kFP32},
-        {"Log", CastPolicy::kFP32},
-        {"Sqrt", CastPolicy::kFP32},
-        {"Reciprocal", CastPolicy::kFP32},
-        {"Rsqrt", CastPolicy::kFP32},
-        {"Prod", CastPolicy::kFP32},
-        {"Pow", CastPolicy::kFP32},
-        {"CrossEntropy", CastPolicy::kFP32},
-        {"VocabParallelCrossEntropy", CastPolicy::kFP32},
-        {"LayerNorm", CastPolicy::kFP32},
-};
+inline const auto kOpCastPolicyMap = [] {
+  std::unordered_map<std::string_view, CastPolicy> policies;
+  for (auto op : kLowerPrecisionOps) {
+    policies.emplace(op, CastPolicy::kLowerPrecision);
+  }
+  for (auto op : kFP32Ops) {
+    policies.emplace(op, CastPolicy::kFP32);
+  }
+  return policies;
+}();
 
 inline DataType GetDefaultAutocastDtype(Device::DeviceType device_type) {
   if (device_type == Device::DeviceType::kPrivateUse1) {
@@ -194,8 +176,7 @@ class AutocastGuard {
 
   AutocastGuard(Device::DeviceType device_type, DataType autocast_dtype);
 
-  explicit AutocastGuard(Device::DeviceType device_type)
-      : AutocastGuard(device_type, GetDefaultAutocastDtype(device_type)) {}
+  explicit AutocastGuard(Device::DeviceType device_type);
 
   // Disable autocast (restore previous state)
   ~AutocastGuard();

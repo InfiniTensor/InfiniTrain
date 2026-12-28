@@ -1,0 +1,149 @@
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <unordered_map>
+
+#include "glog/logging.h"
+
+#include "infini_train/include/core/runtime/device_guard.h"
+#include "infini_train/include/datatype.h"
+#include "infini_train/include/device.h"
+#include "infini_train/include/dispatcher.h"
+#include "infini_train/include/strided_copy.h"
+
+#include "runtime/maca_runtime_common.h"
+#include <mcr/mc_runtime.h>
+
+namespace infini_train::kernels::maca {
+namespace {
+using layout::StridedCopyParams;
+
+// The framework has already checked writable layouts, resolved aliasing and
+// advanced both pointers by the storage offset. Work in exact units of Word.
+// Rank 0 means that the number of coalesced axes is supplied at run time.
+template <typename Word, typename Index, int Rank>
+__global__ void CopyStridedWords(StridedCopyParams p) {
+  const auto *src = static_cast<const Word *>(p.src);
+  auto *dst = static_cast<Word *>(p.dst);
+  const auto n = static_cast<Index>(p.num_elements);
+  const Index step = Index{blockDim.x} * gridDim.x;
+  Index i = Index{blockIdx.x} * blockDim.x + threadIdx.x;
+  while (i < n) {
+    Index in = 0;
+    Index out = 0;
+    Index outer = i;
+    for (int d = (Rank == 0 ? p.ndim : Rank) - 1; d > 0; --d) {
+      const auto width = static_cast<Index>(p.sizes[d]);
+      const auto row = outer / width;
+      const auto col = outer - row * width;
+      in += col * static_cast<Index>(p.src_strides[d]);
+      out += col * static_cast<Index>(p.dst_strides[d]);
+      outer = row;
+    }
+    in += outer * static_cast<Index>(p.src_strides[0]);
+    out += outer * static_cast<Index>(p.dst_strides[0]);
+    dst[out] = src[in];
+    if (n - i <= step) break;
+    i += step;
+  }
+}
+
+// Prove the full relative span fits, including sparse views with small numel.
+// Use division so even a large valid 64-bit view cannot overflow this check.
+bool SmallIndices(const StridedCopyParams &p) {
+  constexpr int64_t limit = std::numeric_limits<uint32_t>::max();
+  if (p.num_elements > limit) return false;
+  int64_t in = limit;
+  int64_t out = limit;
+  for (int d = 0; d < p.ndim; ++d) {
+    const auto a = p.src_strides[d];
+    const auto b = p.dst_strides[d];
+    const auto last = p.sizes[d] - 1;
+    if (a < 0 || b < 0 || a > limit || b > limit ||
+        (last > 0 && (a > in / last || b > out / last)))
+      return false;
+    in -= last * a;
+    out -= last * b;
+  }
+  return true;
+}
+
+// Reinterpret a whole aligned inner run as 16-byte words only when *every*
+// start address is aligned. Otherwise retain the original element width.
+bool PackRuns(StridedCopyParams &p, size_t bytes) {
+  const int last = p.ndim - 1;
+  const int64_t pack = 16 / bytes;
+  const auto addresses =
+      reinterpret_cast<uintptr_t>(p.src) | reinterpret_cast<uintptr_t>(p.dst);
+  if (last < 0 || p.src_strides[last] != 1 || p.dst_strides[last] != 1 ||
+      p.sizes[last] % pack != 0 || addresses % 16 != 0)
+    return false;
+  for (int d = 0; d < last; ++d) {
+    if (p.src_strides[d] % pack || p.dst_strides[d] % pack) return false;
+  }
+  for (int d = 0; d < last; ++d) {
+    p.src_strides[d] /= pack;
+    p.dst_strides[d] /= pack;
+  }
+  p.sizes[last] /= pack;
+  p.num_elements /= pack;
+  return true;
+}
+
+void CopyWords(Device device, StridedCopyParams p) {
+  CHECK(device.IsPrivateUse1());
+  CHECK_GE(p.ndim, 0);
+  CHECK_LE(p.ndim, layout::kMaxFastStridedCopyRank);
+  CHECK_GE(p.num_elements, 0);
+  if (!p.num_elements) return;
+  CHECK(p.src && p.dst);
+  int64_t count = p.num_elements;
+  for (int d = 0; d < p.ndim; ++d) {
+    CHECK_GT(p.sizes[d], 0);
+    CHECK_EQ(count % p.sizes[d], 0);
+    count /= p.sizes[d];
+  }
+  CHECK_EQ(count, 1);
+  core::DeviceGuard guard(device);
+  auto *current = dynamic_cast<core::maca::MacaStream *>(
+      core::GetDeviceGuardImpl(device.type())->GetStream(device));
+  CHECK(current);
+  const auto bytes = kDataTypeToSize.at(p.dtype);
+  const bool packed = PackRuns(p, bytes);
+  const bool small = SmallIndices(p);
+  constexpr unsigned lanes = 256;
+  const unsigned blocks =
+      std::min<int64_t>(1 + (p.num_elements - 1) / lanes, 65535);
+  auto launch = [&]<typename T>() {
+    const auto stream = current->maca_stream();
+    if (!small) {
+      CopyStridedWords<T, int64_t, 0><<<blocks, lanes, 0, stream>>>(p);
+    } else if (p.ndim == 2) {
+      CopyStridedWords<T, uint32_t, 2><<<blocks, lanes, 0, stream>>>(p);
+    } else if (p.ndim == 3) {
+      CopyStridedWords<T, uint32_t, 3><<<blocks, lanes, 0, stream>>>(p);
+    } else if (p.ndim == 4) {
+      CopyStridedWords<T, uint32_t, 4><<<blocks, lanes, 0, stream>>>(p);
+    } else {
+      CopyStridedWords<T, uint32_t, 0><<<blocks, lanes, 0, stream>>>(p);
+    }
+  };
+  if (packed)
+    launch.template operator()<uint4>();
+  else if (bytes == 8)
+    launch.template operator()<uint64_t>();
+  else if (bytes == 4)
+    launch.template operator()<uint32_t>();
+  else if (bytes == 2)
+    launch.template operator()<uint16_t>();
+  else {
+    CHECK_EQ(bytes, 1U);
+    launch.template operator()<uint8_t>();
+  }
+  CHECK_EQ(mcGetLastError(), mcSuccess);
+}
+}  // namespace
+
+REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, MacaStridedCopy, CopyWords)
+}  // namespace infini_train::kernels::maca

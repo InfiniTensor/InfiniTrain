@@ -3,14 +3,20 @@
 #include <atomic>
 #include <chrono>
 #include <exception>
+#include <memory>
 #include <mutex>
+#include <vector>
 
 #include "infini_train/include/device.h"
 
-namespace infini_train::core {
+namespace infini_train {
+class Tensor;
+
+namespace core {
 class CclComm;
 class Event;
-}  // namespace infini_train::core
+}  // namespace core
+}  // namespace infini_train
 
 namespace infini_train::nn::parallel {
 
@@ -18,6 +24,8 @@ class Work {
  public:
   explicit Work(Device device, core::CclComm *comm = nullptr);
   ~Work();
+
+  void RetainTensor(std::shared_ptr<Tensor> tensor);
 
   bool WaitBlocking(
       std::chrono::milliseconds timeout = std::chrono::milliseconds::zero());
@@ -42,6 +50,7 @@ class Work {
   core::Event *ready_event_ = nullptr;
   core::Event *done_event_ = nullptr;
   core::CclComm *comm_ = nullptr;
+  std::vector<std::shared_ptr<Tensor>> retained_tensors_;
 
   mutable std::mutex mutex_;
   std::exception_ptr exception_;

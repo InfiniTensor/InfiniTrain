@@ -9,6 +9,7 @@
 
 #include "glog/logging.h"
 
+#include "infini_train/include/autograd/grad_mode.h"
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
@@ -86,6 +87,7 @@ SGD::SGD(const NamedParameterList &named_params, float learning_rate)
     : Optimizer(named_params, learning_rate) {}
 
 void SGD::Step() {
+  autograd::NoGradGuard no_grad;
   for (auto param : params_) {
     if (!param->grad()) {
       LOG(INFO) << "Skipping param with null grad.";
@@ -146,6 +148,7 @@ Adam::Adam(const NamedParameterList &named_params, float learning_rate,
 }
 
 void Adam::Step() {
+  autograd::NoGradGuard no_grad;
   ++t_;
 
   for (size_t i = 0; i < params_.size(); ++i) {

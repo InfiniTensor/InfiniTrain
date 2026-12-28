@@ -1,0 +1,96 @@
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <memory>
+
+#include <cub/warp/warp_reduce.cuh>
+
+#include "glog/logging.h"
+
+#include "infini_train/include/core/runtime/device_guard.h"
+#include "infini_train/include/datatype.h"
+#include "infini_train/include/device.h"
+#include "infini_train/include/dispatcher.h"
+#include "infini_train/include/tensor.h"
+
+#include "runtime/maca_runtime_common.h"
+#include <common/maca_bfloat16.h>
+#include <mcr/mc_runtime.h>
+
+namespace infini_train::kernels::maca {
+namespace {
+using Ptr = std::shared_ptr<Tensor>;
+using BF = __maca_bfloat16;
+constexpr int kLanes = 64;
+constexpr int kRows = 4;
+
+__device__ inline float Read(float v) { return v; }
+__device__ inline float Read(BF v) { return __bfloat162float(v); }
+
+template <class T>
+__device__ inline T Store(float v) {
+  return v;
+}
+template <>
+__device__ inline BF Store<BF>(float v) {
+  return __float2bfloat16(v);
+}
+
+// A complete input row resides in one wavefront. Match the provider's
+// intra-wavefront FP32 reduction and preserve its explicit numerator rounding.
+template <class T>
+__global__ void ShortRows(const T *source, T *probs, int rows, int width) {
+  using Reduction = cub::WarpReduce<float, kLanes>;
+  __shared__ typename Reduction::TempStorage storage[kRows];
+  const int wave = threadIdx.x / kLanes;
+  const int row = blockIdx.x * kRows + wave;
+  if (row >= rows) return;
+  const int lane = threadIdx.x % kLanes;
+  const bool valid = lane < width;
+  const int i = row * width + lane;
+  const float x = valid ? Read(source[i]) : 0.f;
+  const float maximum =
+      Reduction(storage[wave])
+          .Reduce(valid ? fmaxf(-INFINITY, x) : -INFINITY, cub::Max());
+  const float shift = __shfl_sync(~0ULL, maximum, 0, kLanes);
+  const float ex = valid ? expf(x - shift) : 0.f;
+  const float total = Reduction(storage[wave]).Sum(ex);
+  const float scale = __shfl_sync(~0ULL, total, 0, kLanes);
+  if (valid) probs[i] = Store<T>(Read(Store<T>(ex)) / scale);
+}
+
+Ptr RowProbabilities(const Ptr &input) {
+  const auto device = input->GetDevice();
+  CHECK(device.IsPrivateUse1() && input->IsContiguous());
+  CHECK(input->Dtype() == DataType::kFLOAT32 ||
+        input->Dtype() == DataType::kBFLOAT16);
+  CHECK(!input->Dims().empty() && input->NumElements() != 0);
+  CHECK_LE(input->NumElements(),
+           static_cast<size_t>(std::numeric_limits<int>::max() - kLanes));
+  CHECK_GE(input->Dims().back(), 1);
+  CHECK_LE(input->Dims().back(), kLanes);
+  core::DeviceGuard guard(device);
+  auto out = std::make_shared<Tensor>(input->Dims(), input->Dtype(), device);
+  auto *stream = dynamic_cast<core::maca::MacaStream *>(
+      core::GetDeviceGuardImpl(device.type())->GetStream(device));
+  CHECK(stream);
+  const int width = static_cast<int>(input->Dims().back());
+  const int rows = static_cast<int>(input->NumElements()) / width;
+  const int blocks = (rows + kRows - 1) / kRows;
+  auto launch = [&]<typename T>() {
+    ShortRows<T><<<blocks, kRows * kLanes, 0, stream->maca_stream()>>>(
+        static_cast<const T *>(input->DataPtr()),
+        static_cast<T *>(out->DataPtr()), rows, width);
+  };
+  if (input->Dtype() == DataType::kFLOAT32)
+    launch.template operator()<float>();
+  else
+    launch.template operator()<BF>();
+  CHECK_EQ(mcGetLastError(), mcSuccess);
+  return out;
+}
+}  // namespace
+
+REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, MacaRowSoftmaxForward,
+                RowProbabilities)
+}  // namespace infini_train::kernels::maca

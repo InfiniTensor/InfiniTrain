@@ -50,6 +50,7 @@ class GlobalModuleHookRegistry {
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs,
       const std::vector<std::shared_ptr<Tensor>> &grad_inputs);
   bool HasModuleBackwardHooks() const;
+  bool HasAnyHooks() const;
 
  private:
   GlobalModuleHookRegistry() = default;

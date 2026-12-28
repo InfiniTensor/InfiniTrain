@@ -20,6 +20,9 @@ add_subdirectory(dataloader)
 # Tensor tests
 add_subdirectory(tensor)
 
+# View / stride / layout tests
+add_subdirectory(view)
+
 # Optimizer tests
 add_subdirectory(optimizer)
 

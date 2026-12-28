@@ -1,0 +1,103 @@
+#include <cmath>
+#include <cstdint>
+#include <memory>
+
+#include "glog/logging.h"
+
+#include "infini_train/include/core/runtime/device_guard.h"
+#include "infini_train/include/datatype.h"
+#include "infini_train/include/device.h"
+#include "infini_train/include/dispatcher.h"
+#include "infini_train/include/tensor.h"
+
+#include "runtime/maca_runtime_common.h"
+#include <common/maca_bfloat16.h>
+#include <mcr/mc_runtime.h>
+
+namespace infini_train::kernels::maca {
+namespace {
+using Ptr = std::shared_ptr<Tensor>;
+using BFloat = __maca_bfloat16;
+__device__ inline float Up(float f) { return f; }
+__device__ inline float Up(BFloat f) { return __bfloat162float(f); }
+template <class T>
+__device__ inline T Down(float f) {
+  return f;
+}
+template <>
+__device__ inline BFloat Down<BFloat>(float f) {
+  return __float2bfloat16(f);
+}
+
+// The first grid dimension traverses all channel pairs at one time step.
+// Each thread keeps both outputs and both FP32 coefficients in registers.
+template <class X, class Y, bool Inverse, bool Interleaved>
+__global__ void RotatePairs(const X *src, const float *cs, Y *dst, int pairs,
+                            int half_width) {
+  const int p = blockIdx.x * blockDim.x + threadIdx.x;
+  if (p >= pairs) return;
+  const int t = blockIdx.y;
+  const int k = p % half_width;
+  const int table = 2 * (t * half_width + k);
+  const int index = 2 * (t * pairs + p) - (Interleaved ? 0 : k);
+  const int index2 = index + (Interleaved ? 1 : half_width);
+  const float cosine = cs[table];
+  const float sine = Inverse ? -cs[table + 1] : cs[table + 1];
+  const float a = Up(src[index]), b = Up(src[index2]);
+  dst[index] = Down<Y>(fmaf(-sine, b, cosine * a));
+  dst[index2] = Down<Y>(fmaf(cosine, b, sine * a));
+}
+
+template <bool Inverse>
+Ptr ApplyPairRotation(const Ptr &x, const Ptr &freqs, bool interleaved) {
+  const auto &shape = x->Dims();
+  CHECK_EQ(shape.size(), 4);
+  CHECK_EQ(freqs->Dims().size(), 3);
+  CHECK(freqs->Dtype() == DataType::kFLOAT32 && freqs->IsContiguous());
+  CHECK(x->Dtype() == DataType::kFLOAT32 || x->Dtype() == DataType::kBFLOAT16);
+  CHECK(x->IsContiguous() && x->NumElements() > 0 &&
+        x->NumElements() <= INT32_MAX);
+  CHECK(shape[0] <= 65535 && shape[3] % 2 == 0 &&
+        freqs->Dims()[0] >= shape[0] && freqs->Dims()[1] == shape[3] / 2 &&
+        freqs->Dims()[2] == 2);
+  const auto device = x->GetDevice();
+  CHECK(device.IsPrivateUse1() && device == freqs->GetDevice());
+  core::DeviceGuard guard(device);
+  const auto dtype = Inverse ? DataType::kFLOAT32 : x->Dtype();
+  auto y = std::make_shared<Tensor>(shape, dtype, device);
+  auto *stream = dynamic_cast<core::maca::MacaStream *>(
+      core::GetDeviceGuardImpl(device.type())->GetStream(device));
+  CHECK(stream);
+  constexpr int block = 256;
+  const int pairs = static_cast<int>(x->NumElements() / shape[0] / 2);
+  const int h = static_cast<int>(shape[3] / 2);
+  const dim3 grid((pairs + block - 1) / block, shape[0]);
+  auto launch = [&]<class X, class Y, bool Interleaved>() {
+    RotatePairs<X, Y, Inverse, Interleaved>
+        <<<grid, block, 0, stream->maca_stream()>>>(
+            static_cast<const X *>(x->DataPtr()),
+            static_cast<const float *>(freqs->DataPtr()),
+            static_cast<Y *>(y->DataPtr()), pairs, h);
+  };
+  auto choose = [&]<class X, class Y>() {
+    if (interleaved)
+      launch.template operator()<X, Y, true>();
+    else
+      launch.template operator()<X, Y, false>();
+  };
+  if (x->Dtype() == DataType::kFLOAT32)
+    choose.template operator()<float, float>();
+  else if constexpr (Inverse)
+    choose.template operator()<BFloat, float>();
+  else
+    choose.template operator()<BFloat, BFloat>();
+  CHECK_EQ(mcGetLastError(), mcSuccess);
+  return y;
+}
+}  // namespace
+
+REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, MacaPairRoPEForward,
+                ApplyPairRotation<false>)
+REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, MacaPairRoPEBackward,
+                ApplyPairRotation<true>)
+}  // namespace infini_train::kernels::maca

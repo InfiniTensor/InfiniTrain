@@ -15,6 +15,7 @@ using ContextParallelCommType =
     ::infini_train::nn::parallel::ContextParallelCommType;
 
 extern thread_local int thread_global_rank;
+int GetThreadGlobalRank();
 
 // TP and DP are view-local axes. In the expert rank generator they represent
 // expert tensor parallelism (ETP) and expert data parallelism (EDP), matching

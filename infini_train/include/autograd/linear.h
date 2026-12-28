@@ -40,6 +40,8 @@ class Linear : public Function {
 
   Linear() : Function(kType) {}
 
+  static bool CanFuseBfloat16Cast(const Function *destination);
+
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
   void SetupContext(

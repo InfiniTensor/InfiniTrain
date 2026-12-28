@@ -87,6 +87,10 @@ PermutationMetadata BuildPermutationMetadata(
   auto routing_map_cpu = std::make_shared<Tensor>(routing_map_cpu_storage);
   const auto *routing_map_ptr =
       static_cast<const bool *>(routing_map_cpu->DataPtr());
+  // A device-to-host copy is dense, but a host view can still have an
+  // expert-parallel slice's parent pitch. The probability indices below
+  // always address the flattened logical view.
+  const auto &strides = routing_map_cpu->Strides();
 
   std::vector<int64_t> sorted_indices_host;
   std::vector<int64_t> selected_probs_indices_host;
@@ -98,7 +102,7 @@ PermutationMetadata BuildPermutationMetadata(
   for (int64_t expert_idx = 0; expert_idx < num_experts; ++expert_idx) {
     int64_t tokens_for_expert = 0;
     for (int64_t token_idx = 0; token_idx < num_tokens; ++token_idx) {
-      if (routing_map_ptr[token_idx * num_experts + expert_idx]) {
+      if (routing_map_ptr[token_idx * strides[0] + expert_idx * strides[1]]) {
         sorted_indices_host.push_back(token_idx);
         selected_probs_indices_host.push_back(token_idx * num_experts +
                                               expert_idx);
@@ -172,8 +176,9 @@ PermutationResult Permute(const std::shared_ptr<Tensor> &tokens,
           metadata.expanded_sorted_indices->RepeatInterleave(hidden_size, 1);
     }
     permuted_input = tokens->Gather(0, expanded_sorted_indices);
-    permuted_probs = probs->View({static_cast<int64_t>(probs->NumElements())})
-                         ->Gather(0, metadata.selected_probs_indices);
+    permuted_probs =
+        probs->Reshape({static_cast<int64_t>(probs->NumElements())})
+            ->Gather(0, metadata.selected_probs_indices);
   }
 
   return {permuted_input, permuted_probs, metadata};

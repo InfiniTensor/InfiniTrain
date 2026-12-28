@@ -1,5 +1,6 @@
 #include "infini_train/include/nn/parallel/work.h"
 
+#include <algorithm>
 #include <compare>
 #include <ostream>
 #include <ratio>
@@ -33,6 +34,11 @@ Work::Work(Device device, core::CclComm *comm) : device_(device), comm_(comm) {
 }
 
 Work::~Work() {
+  // An async handle can be dropped without an explicit wait. Order the
+  // compute-stream frees of staging buffers after the last CCL access.
+  if (!retained_tensors_.empty()) {
+    WaitNonBlocking();
+  }
   auto *impl = core::GetDeviceGuardImpl(device_.type());
   if (ready_event_) {
     impl->EventDestroy(ready_event_);
@@ -40,6 +46,10 @@ Work::~Work() {
   if (done_event_) {
     impl->EventDestroy(done_event_);
   }
+}
+
+void Work::RetainTensor(std::shared_ptr<Tensor> tensor) {
+  retained_tensors_.push_back(std::move(tensor));
 }
 
 bool Work::WaitBlocking(std::chrono::milliseconds timeout) {

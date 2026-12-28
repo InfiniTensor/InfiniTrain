@@ -1,18 +1,30 @@
 #include "infini_train/include/nn/modules/transformer/utils.h"
 
 #include <cmath>
+#include <cstdlib>
 #include <limits>
 #include <memory>
 #include <ostream>
+#include <string>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <vector>
 
 #include "glog/logging.h"
 
+#include "infini_train/include/autograd/attention_ultra.h"
+#include "infini_train/include/autograd/function.h"
+#include "infini_train/include/core/privateuse1_backend.h"
 #include "infini_train/include/datatype.h"
+#include "infini_train/include/dispatcher.h"
 #include "infini_train/include/nn/functional.h"
 #include "infini_train/include/nn/init.h"
+#include "infini_train/include/utils/global_module_hook_registry.h"
+#include "infini_train/include/utils/precision_check_config.h"
+#include "infini_train/include/view_mode.h"
+
+#include "infini_train/src/autograd/tensor_observers.h"
 
 namespace infini_train {
 std::shared_ptr<Tensor> PrecomputeFreqsCis(int64_t dim, int64_t end,
@@ -21,7 +33,19 @@ std::shared_ptr<Tensor> PrecomputeFreqsCis(int64_t dim, int64_t end,
   auto dtype = DataType::kFLOAT32;
   CHECK_GE(dim, 2) << "dim must be >= 2 for slicing";
 
-  auto arange = nn::init::Arange(0, dim, dtype, device)->Slice(0, 0, dim, 2);
+  std::shared_ptr<Tensor> arange;
+  if (autograd::GetChunkUltraContext().active) {
+    // Arange already stages host indices. Stage only the even indices so
+    // the scalar division never has to pack a step-two slice on first use.
+    std::vector<float> indices(dim / 2);
+    for (int64_t j = 0; j < dim / 2; ++j) {
+      indices[j] = static_cast<float>(2 * j);
+    }
+    arange = std::make_shared<Tensor>(
+        indices.data(), std::vector<int64_t>{dim / 2}, dtype, device);
+  } else {
+    arange = nn::init::Arange(0, dim, dtype, device)->Slice(0, 0, dim, 2);
+  }
   auto freqs = 1.0f / nn::function::Pow(theta, arange / float(dim));
   // TODO(zbl): use_scaled
   // if (use_scaled) {
@@ -41,11 +65,88 @@ std::shared_ptr<Tensor> PrecomputeFreqsCis(int64_t dim, int64_t end,
   return freqs_cis;
 }
 
+namespace {
+using RotaryTensor = std::shared_ptr<Tensor>;
+using RotaryTensors = std::vector<RotaryTensor>;
+
+bool CanRotateRows(const Tensor &q, const Tensor &k, const Tensor &table) {
+  static const bool enabled = [] {
+    const char *flag = std::getenv("INFINITRAIN_MACA_PLAIN_ROPE");
+    return flag && std::string_view(flag) == "1";
+  }();
+  if (!enabled || !q.GetDevice().IsPrivateUse1() || !IsStridedViewMode() ||
+      q.GetDevice() != k.GetDevice() || q.GetDevice() != table.GetDevice() ||
+      table.requires_grad() || table.grad_fn() || !table.IsContiguous() ||
+      table.Dtype() != DataType::kFLOAT32 ||
+      core::GetPrivateUse1BackendName() != "maca" ||
+      autograd::HasTensorObservers() ||
+      utils::GlobalModuleHookRegistry::Instance().HasAnyHooks() ||
+      utils::PrecisionCheckEnv::Instance().GetConfig().level !=
+          utils::PrecisionCheckLevel::kOff)
+    return false;
+  auto valid = [](const Tensor &x) {
+    return (x.Dtype() == DataType::kFLOAT32 ||
+            x.Dtype() == DataType::kBFLOAT16) &&
+           x.Dims().size() == 4 && x.Dims()[3] % 2 == 0 &&
+           x.NumElements() > 0 &&
+           x.NumElements() <= std::numeric_limits<int>::max() &&
+           !x.pre_accumulate_grad_hook() && !x.post_accumulate_grad_hook();
+  };
+  if (!valid(q) || !valid(k) || q.Dims()[0] != k.Dims()[0] ||
+      q.Dims()[1] != k.Dims()[1] || q.Dims()[3] != k.Dims()[3] ||
+      table.NumElements() != static_cast<size_t>(q.Dims()[1] * q.Dims()[3]))
+    return false;
+  const auto kind = q.GetDevice().type();
+  auto &dispatch = Dispatcher::Instance();
+  return dispatch.HasKernel({kind, "MacaPlainRotaryForward"}) &&
+         dispatch.HasKernel({kind, "MacaPlainRotaryBackward"});
+}
+
+class RotaryRows final : public autograd::Function {
+ public:
+  explicit RotaryRows(bool interleaved)
+      : Function("MacaPlainRotary"), interleaved_(interleaved) {}
+  RotaryTensors Forward(const RotaryTensors &args) override {
+    return {Dispatcher::Instance().Call<RotaryTensor>(
+        {args[0]->GetDevice().type(), "MacaPlainRotaryForward"}, args[0],
+        args[1], interleaved_)};
+  }
+  void SetupContext(const RotaryTensors &args, const RotaryTensors &) override {
+    // Preserve version checks on both operands, including detached aliases.
+    ctx_.SaveForBackward(args);
+  }
+  RotaryTensors Backward(const RotaryTensors &grads) override {
+    const auto saved = ctx_.GetSavedTensors();
+    CHECK_EQ(grads.size(), 1);
+    CHECK(grads[0] && grads[0]->Dims() == saved[0]->Dims());
+    const auto &dy = grads[0];
+    const auto g =
+        dy->Dtype() == DataType::kFLOAT32 || dy->Dtype() == DataType::kBFLOAT16
+            ? dy
+            : std::make_shared<Tensor>(dy->To(DataType::kFLOAT32));
+    return {Dispatcher::Instance().Call<RotaryTensor>(
+                {g->GetDevice().type(), "MacaPlainRotaryBackward"}, g, saved[1],
+                interleaved_),
+            nullptr};
+  }
+
+ private:
+  const bool interleaved_;
+};
+}  // namespace
+
 std::tuple<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>
 ApplyRotaryEmbedding(const std::shared_ptr<Tensor> &xq,
                      const std::shared_ptr<Tensor> &xk,
                      const std::shared_ptr<Tensor> &freqs_cis,
                      bool rotary_interleaved) {
+  if (CanRotateRows(*xq, *xk, *freqs_cis)) {
+    auto rotate_one = [&](const RotaryTensor &input) {
+      return std::make_shared<RotaryRows>(rotary_interleaved)
+          ->Apply({input, freqs_cis})[0];
+    };
+    return {rotate_one(xq), rotate_one(xk)};
+  }
   const auto &x_shape = xq->Dims();  // (B, T, H, D)
   const int64_t T = x_shape[1];
   const int64_t D = x_shape[3];

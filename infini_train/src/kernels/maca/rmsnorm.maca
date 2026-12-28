@@ -1,0 +1,272 @@
+#include <algorithm>
+#include <cstdint>
+#include <memory>
+#include <utility>
+#include <vector>
+
+#include <cub/block/block_reduce.cuh>
+
+#include "glog/logging.h"
+
+#include "infini_train/include/autograd/normalization.h"
+#include "infini_train/include/core/runtime/device_guard.h"
+#include "infini_train/include/datatype.h"
+#include "infini_train/include/device.h"
+#include "infini_train/include/dispatcher.h"
+#include "infini_train/include/tensor.h"
+
+#include "runtime/maca_runtime_common.h"
+#include <mcr/mc_runtime.h>
+
+namespace infini_train::kernels::maca {
+namespace {
+using Ptr = std::shared_ptr<Tensor>;
+using Pair = std::pair<Ptr, Ptr>;
+constexpr int kBlock = 256;
+constexpr int kRank = autograd::StridedRMSNorm::kMaxRank;
+
+// The caller passes DataPtr(), which is already adjusted by the view offset.
+// A zero stride, including the innermost one, is a read-only broadcast.
+struct Rows {
+  int rank;
+  int64_t sizes[kRank - 1];
+  int64_t strides[kRank - 1];
+  int64_t step;
+
+  __device__ int64_t Start(int64_t row, int64_t width) const {
+    if (!rank) return row * width;
+    int64_t result = 0;
+    for (int d = rank - 1; d >= 0; --d) {
+      result += row % sizes[d] * strides[d];
+      row /= sizes[d];
+    }
+    return result;
+  }
+};
+
+Rows Layout(const Tensor &t) {
+  CHECK(t.Dtype() == DataType::kFLOAT32);
+  CHECK_GT(t.NumElements(), 0);
+  CHECK(!t.Dims().empty() && t.Dims().size() <= kRank);
+  Rows rows{};
+  rows.step = t.Strides().back();
+  if (!t.IsContiguous()) {
+    rows.rank = static_cast<int>(t.Dims().size()) - 1;
+    for (int d = 0; d < rows.rank; ++d) {
+      rows.sizes[d] = t.Dims()[d];
+      rows.strides[d] = t.Strides()[d];
+    }
+  }
+  return rows;
+}
+
+mcStream_t StreamFor(Device device) {
+  auto *base = core::GetDeviceGuardImpl(device.type())->GetStream(device);
+  const auto *stream = dynamic_cast<core::maca::MacaStream *>(base);
+  CHECK(stream);
+  return stream->maca_stream();
+}
+
+void Validate(const Tensor &x, const Tensor &w) {
+  CHECK(x.GetDevice() == w.GetDevice());
+  CHECK(w.Dtype() == DataType::kFLOAT32);
+  CHECK_EQ(w.Dims().size(), 1);
+  CHECK_EQ(w.Dims()[0], x.Dims().back());
+}
+
+// One native block per row, as in the provider's Mean. Preserve an FP32
+// rounding point between squaring and summing. Cache small rows locally and
+// read wider views in two passes. No expanded operand is ever written to.
+template <bool Backward, int Cached>
+__global__ void Normalize(const float *x, const float *w, const float *dy,
+                          const float *saved, float *out, float *stats,
+                          Rows input, Rows upstream, int64_t weight_step,
+                          int64_t count, int64_t width, float eps) {
+  using Reduce = cub::BlockReduce<float, kBlock>;
+  __shared__ typename Reduce::TempStorage storage;
+  __shared__ float factor;
+  for (int64_t row = blockIdx.x; row < count; row += gridDim.x) {
+    const auto base = input.Start(row, width);
+    const auto grad_base = Backward ? upstream.Start(row, width) : 0;
+    float values[Cached ? Cached : 1];
+    float scales[Cached ? Cached : 1];
+    float sum = 0.f;
+    if constexpr (Cached) {
+#pragma unroll
+      for (int i = 0; i < Cached; ++i) {
+        const int64_t col = threadIdx.x + i * kBlock;
+        if (col < width) {
+          const float v = x[base + col * input.step];
+          const float weight = w[col * weight_step];
+          const float scale =
+              Backward ? dy[grad_base + col * upstream.step] * weight : weight;
+          values[i] = v;
+          scales[i] = scale;
+          sum += (Backward ? scale : v) * v;
+        }
+      }
+    } else {
+      for (int64_t col = threadIdx.x; col < width; col += kBlock) {
+        const float v = x[base + col * input.step];
+        const float left = Backward ? dy[grad_base + col * upstream.step] *
+                                          w[col * weight_step]
+                                    : v;
+        sum += left * v;
+      }
+    }
+    const float total = Reduce(storage).Sum(sum);
+    const float stat = Backward ? saved[row] : 0.f;
+    const float inverse = Backward ? rsqrtf(stat) : 0.f;
+    if (!threadIdx.x) {
+      if constexpr (Backward) {
+        // Derivative through Rsqrt -> AddScalar -> Mean -> Pow(2).
+        factor = (total * (-0.5f * ((1.f / stat) * inverse))) /
+                 static_cast<float>(width);
+      } else {
+        stats[row] = total / static_cast<float>(width) + eps;
+        factor = rsqrtf(stats[row]);
+      }
+    }
+    __syncthreads();
+    if constexpr (Cached) {
+#pragma unroll
+      for (int i = 0; i < Cached; ++i) {
+        const int64_t col = threadIdx.x + i * kBlock;
+        if (col < width) {
+          const float v = values[i], g = scales[i];
+          out[row * width + col] =
+              Backward ? g * inverse + factor * (2.f * v) : (v * factor) * g;
+        }
+      }
+    } else {
+      for (int64_t col = threadIdx.x; col < width; col += kBlock) {
+        const float v = x[base + col * input.step];
+        const float weight = w[col * weight_step];
+        const float g =
+            Backward ? dy[grad_base + col * upstream.step] * weight : weight;
+        out[row * width + col] =
+            Backward ? g * inverse + factor * (2.f * v) : (v * factor) * g;
+      }
+    }
+    __syncthreads();
+  }
+}
+
+// Disjoint tiles in the row direction. A single lane owns each partial
+// channel, so weight reduction is deterministic even for overlapping reads.
+__global__ void ChannelPartials(const float *x, const float *dy,
+                                const float *stats, float *partial, Rows input,
+                                Rows upstream, int64_t count, int64_t width) {
+  const int64_t begin = count * blockIdx.y / gridDim.y;
+  const int64_t end = count * (blockIdx.y + 1) / gridDim.y;
+  for (int64_t col = blockIdx.x * blockDim.x + threadIdx.x; col < width;
+       col += int64_t{gridDim.x} * blockDim.x) {
+    float sum = 0.f;
+    // Use the same instruction sequence for contiguous and strided inputs.
+    // Start() already takes a fast path when the outer dimensions are dense.
+#pragma unroll 1
+    for (int64_t row = begin; row < end; ++row) {
+      const auto a = input.Start(row, width) + col * input.step;
+      const auto b = upstream.Start(row, width) + col * upstream.step;
+      sum += (x[a] * rsqrtf(stats[row])) * dy[b];
+    }
+    partial[blockIdx.y * width + col] = sum;
+  }
+}
+
+__global__ void ChannelTotal(const float *partial, float *dw, int64_t groups,
+                             int64_t width) {
+  for (int64_t col = blockIdx.x * blockDim.x + threadIdx.x; col < width;
+       col += int64_t{gridDim.x} * blockDim.x) {
+    float total = 0.f;
+    for (int64_t i = 0; i < groups; ++i) total += partial[i * width + col];
+    dw[col] = total;
+  }
+}
+
+int Blocks(int64_t n) { return static_cast<int>(std::min<int64_t>(65535, n)); }
+
+const float *Read(const Ptr &p) {
+  return static_cast<const float *>(p->DataPtr());
+}
+float *Write(const Ptr &p) { return static_cast<float *>(p->DataPtr()); }
+
+template <bool Backward>
+void ApplyRows(const Ptr &x, const Ptr &w, const Ptr &dy, const Ptr &stats,
+               const Ptr &out, Rows input, Rows upstream, float eps,
+               mcStream_t stream) {
+  const auto width = x->Dims().back();
+  const auto count = static_cast<int64_t>(stats->NumElements());
+  const auto *g = Backward ? Read(dy) : nullptr;
+  const auto *saved = Backward ? Read(stats) : nullptr;
+  auto *dest = Backward ? nullptr : Write(stats);
+  constexpr int cache = 8;
+  if (width <= cache * kBlock) {
+    Normalize<Backward, cache><<<Blocks(count), kBlock, 0, stream>>>(
+        Read(x), Read(w), g, saved, Write(out), dest, input, upstream,
+        w->Strides()[0], count, width, eps);
+  } else {
+    Normalize<Backward, 0><<<Blocks(count), kBlock, 0, stream>>>(
+        Read(x), Read(w), g, saved, Write(out), dest, input, upstream,
+        w->Strides()[0], count, width, eps);
+  }
+  CHECK_EQ(mcGetLastError(), mcSuccess);
+}
+
+}  // namespace
+
+Pair MacaStridedRMSNormForward(const Ptr &x, const Ptr &w, float eps) {
+  const auto layout = Layout(*x);
+  Validate(*x, *w);
+  const int64_t count = x->NumElements() / x->Dims().back();
+  const auto device = x->GetDevice();
+  auto y = std::make_shared<Tensor>(x->Dims(), x->Dtype(), device);
+  auto stats = std::make_shared<Tensor>(std::vector<int64_t>{count},
+                                        DataType::kFLOAT32, device);
+  ApplyRows<false>(x, w, nullptr, stats, y, layout, {}, eps, StreamFor(device));
+  return {y, stats};
+}
+
+Pair MacaStridedRMSNormBackward(const Ptr &x, const Ptr &w, const Ptr &stats,
+                                const Ptr &dy) {
+  const auto input = Layout(*x);
+  const auto upstream = Layout(*dy);
+  Validate(*x, *w);
+  const auto device = x->GetDevice();
+  CHECK(dy->GetDevice() == device && stats->GetDevice() == device);
+  CHECK(x->Dims() == dy->Dims());
+  CHECK(stats->Dtype() == DataType::kFLOAT32 && stats->IsContiguous());
+  const int64_t width = x->Dims().back();
+  const int64_t count = x->NumElements() / width;
+  CHECK_EQ(stats->NumElements(), count);
+  auto dx = std::make_shared<Tensor>(x->Dims(), x->Dtype(), device);
+  auto dw = std::make_shared<Tensor>(w->Dims(), w->Dtype(), device);
+  const auto stream = StreamFor(device);
+  ApplyRows<true>(x, w, dy, stats, dx, input, upstream, 0.f, stream);
+  const int64_t groups = std::min<int64_t>(128, 1 + (count - 1) / 64);
+  auto partial = groups == 1 ? dw
+                             : std::make_shared<Tensor>(
+                                   std::vector<int64_t>{groups, width},
+                                   DataType::kFLOAT32, device);
+  constexpr int lanes = 128;
+  const dim3 grid(Blocks(1 + (width - 1) / lanes),
+                  static_cast<unsigned>(groups));
+  ChannelPartials<<<grid, lanes, 0, stream>>>(Read(x), Read(dy), Read(stats),
+                                              Write(partial), input, upstream,
+                                              count, width);
+  CHECK_EQ(mcGetLastError(), mcSuccess);
+  if (groups > 1) {
+    ChannelTotal<<<grid.x, lanes, 0, stream>>>(Read(partial), Write(dw), groups,
+                                               width);
+    CHECK_EQ(mcGetLastError(), mcSuccess);
+  }
+  return {dx, dw};
+}
+}  // namespace infini_train::kernels::maca
+
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1,
+                MacaStridedRMSNormForward,
+                infini_train::kernels::maca::MacaStridedRMSNormForward)
+REGISTER_KERNEL(infini_train::Device::DeviceType::kPrivateUse1,
+                MacaStridedRMSNormBackward,
+                infini_train::kernels::maca::MacaStridedRMSNormBackward)

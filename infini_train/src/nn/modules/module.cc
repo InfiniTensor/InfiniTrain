@@ -49,6 +49,29 @@ std::unique_ptr<NoSyncGuard> Module::no_sync() { return nullptr; }
 
 const std::string &Module::type() const { return type_; }
 
+bool Module::HasHooks() const {
+  // Removing a hook leaves an empty slot so earlier handles stay valid.
+  const auto any_active = [](const auto &hooks) {
+    return std::any_of(hooks.begin(), hooks.end(), [](const auto &hook) {
+      return static_cast<bool>(hook);
+    });
+  };
+  return any_active(forward_pre_hooks_) || any_active(forward_post_hooks_) ||
+         any_active(backward_pre_hooks_) || any_active(backward_post_hooks_);
+}
+
+bool Module::HasHooksInSubtree() const {
+  if (HasHooks()) {
+    return true;
+  }
+  for (const auto &[_, child] : modules_) {
+    if (child && child->HasHooksInSubtree()) {
+      return true;
+    }
+  }
+  return false;
+}
+
 std::vector<std::shared_ptr<Tensor>> Module::Parameters() const {
   const auto &named_parameters = NamedParameters();
 

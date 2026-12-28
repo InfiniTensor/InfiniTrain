@@ -1,14 +1,27 @@
+#include <algorithm>
+#include <cstdint>
+#include <limits>
+#include <memory>
+#include <type_traits>
+#include <vector>
+
 #include <cub/cub.cuh>
+
+#include "glog/logging.h"
 
 #include "infini_train/include/common/cuda/common_cuda.h"
 #include "infini_train/include/common/cuda/cub_compat.cuh"
 #include "infini_train/include/common/cuda/kernel_helper.cuh"
 #include "infini_train/include/core/runtime/device_guard.h"
+#include "infini_train/include/datatype.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
+#include "infini_train/include/tensor_layout.h"
 
 #include "infini_train/src/core/runtime/cuda/cuda_dispatch.h"
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
+#include "infini_train/src/kernels/common/reduction_shape.h"
+#include "infini_train/src/kernels/cuda/strided_layout.cuh"
 
 namespace infini_train::kernels::cuda {
 namespace {
@@ -55,170 +68,230 @@ struct IdentityFinalize {
   __device__ __forceinline__ T operator()(T val, int64_t) const { return val; }
 };
 
-// Generic reduction kernel
-template <typename T, typename ReduceFunc, typename FinalizeOp, int BLOCK_SIZE>
-__global__ void GenericReduceKernel(const T *input, T *output, int64_t N,
-                                    int64_t H, int64_t W,
-                                    FinalizeOp finalize_op) {
-  using BlockReduce = cub::BlockReduce<T, BLOCK_SIZE>;
-  __shared__ typename BlockReduce::TempStorage temp_storage;
-
-  int idx = blockIdx.x;
-  if (idx >= N * W) {
-    return;
+__device__ int64_t SegmentStart(int64_t index, int64_t H, int64_t W) {
+  if (W == 1) {
+    return index * H;
   }
+  return index < W ? index : index + (index / W) * (H - 1) * W;
+}
 
-  int n = idx / W;
-  int w = idx % W;
-
-  T acc = CubOp<T, ReduceFunc>::Init();
-  for (int64_t h = threadIdx.x; h < H; h += blockDim.x) {
-    int input_idx = (n * H + h) * W + w;
-    acc = CubOp<T, ReduceFunc>::Reduce(acc, input[input_idx]);
-  }
-
-  T reduced = BlockReduce(temp_storage).Reduce(acc, CubOp<T, ReduceFunc>::Op());
-
-  if (threadIdx.x == 0) {
-    output[idx] = finalize_op(reduced, H);
+// Each warp handles eight adjacent outputs. Reproduce the original
+// 256-lane CUB sum. Each logical lane visits h, h+256, ... before
+// adjacent pairs are folded and warp totals are added in order.
+constexpr int kCols = 8;
+template <typename FinalizeOp>
+__global__ void ColumnSumKernel(const float *input, float *output,
+                                int64_t count, int64_t H, int64_t W,
+                                FinalizeOp finalize, StridedLayout source,
+                                int64_t step) {
+  const int lane = threadIdx.x % 32;
+  const int row = (lane / kCols) * 8;
+  const int64_t stride =
+      static_cast<int64_t>(gridDim.x) * blockDim.x / 32 * kCols;
+  const int64_t first =
+      (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) / 32 *
+      kCols;
+  for (int64_t tile = first; tile < count; tile += stride) {
+    const int64_t index = tile + lane % kCols;
+    const bool valid = index < count;
+    const int64_t base = valid ? source.Offset(SegmentStart(index, H, W)) : 0;
+    float sum = 0.f;
+    for (int start = 0; start < 256 && start < H; start += 32) {
+      float values[8]{};
+      if (valid) {
+#pragma unroll 1
+        for (int64_t group = start + row; group < H; group += 256) {
+#pragma unroll
+          for (int i = 0; i < 8; i++) {
+            const int64_t h = group + i;
+            if (h < H) {
+              values[i] += input[base + h * step];
+            }
+          }
+        }
+      }
+#pragma unroll
+      for (int gap = 1; gap < 8; gap *= 2) {
+#pragma unroll
+        for (int j = 0; j < 8; j += 2 * gap) {
+          values[j] += values[j + gap];
+        }
+      }
+      float part = values[0];
+      part += __shfl_down_sync(0xffffffffu, part, 8);
+      part += __shfl_down_sync(0xffffffffu, part, 16);
+      sum += part;
+    }
+    if (lane < kCols && valid) {
+      output[index] = finalize(sum, H);
+    }
   }
 }
 
-// Unified backward kernel for Mean, Sum, Max, and Min
-template <typename T>
-__global__ void GenericReduceBackwardKernel(T *grad_input, const T *grad_output,
-                                            const T *input, const T *reduced,
-                                            int64_t N, int64_t H, int64_t W,
-                                            bool is_mean, bool is_masked) {
-  int idx = blockIdx.x * blockDim.x + threadIdx.x;
-  if (idx >= N * H * W) {
-    return;
-  }
-
-  int n = idx / (H * W);
-  int hw = idx % (H * W);
-  int w = hw % W;
-
-  int reduced_idx = n * W + w;
-
-  if (is_masked) {
-    T selected = reduced[reduced_idx];
-    T value = input[idx];
-    grad_input[idx] = (value == selected) ? grad_output[reduced_idx] : T(0);
-  } else {
-    grad_input[idx] = grad_output[reduced_idx];
-    if (is_mean) {
-      T H_casted;
-      // TODO(lzm): directly use Cast<T> when (half and nv_bfloat16) <->
-      // (integral types) is supported
-      if constexpr (std::is_same_v<T, half> || std::is_same_v<T, nv_bfloat16>) {
-        H_casted = common::cuda::Cast<T>(static_cast<float>(H));
-      } else {
-        H_casted = common::cuda::Cast<T>(H);
-      }
-      grad_input[idx] /= H_casted;
+// Each block visits the same 256 logical reduction lanes for every layout.
+// Decode the base once. The reduced dimension then has a constant stride.
+template <typename T, typename ReduceFunc, typename FinalizeOp, int BLOCK_SIZE>
+__global__ void GenericReduceKernel(const T *input, T *output, int64_t count,
+                                    int64_t H, int64_t W,
+                                    FinalizeOp finalize_op,
+                                    StridedLayout source, int64_t step) {
+  using BlockReduce = cub::BlockReduce<T, BLOCK_SIZE>;
+  __shared__ typename BlockReduce::TempStorage temp_storage;
+  for (int64_t idx = blockIdx.x; idx < count; idx += gridDim.x) {
+    const int64_t logical = SegmentStart(idx, H, W);
+    const int64_t base = source.Offset(logical);
+    T acc = CubOp<T, ReduceFunc>::Init();
+    for (int64_t h = threadIdx.x; h < H; h += blockDim.x) {
+      acc = CubOp<T, ReduceFunc>::Reduce(acc, input[base + h * step]);
     }
+    T reduced =
+        BlockReduce(temp_storage).Reduce(acc, CubOp<T, ReduceFunc>::Op());
+    if (!threadIdx.x) {
+      output[idx] = finalize_op(reduced, H);
+    }
+    if (idx + gridDim.x < count) {
+      __syncthreads();
+    }
+  }
+}
+
+// A view passed as an adjoint need not share the saved input's layout.
+template <typename T>
+__global__ void GenericReduceBackwardKernel(
+    T *grad_input, const T *grad_output, const T *input, const T *reduced,
+    int64_t count, int64_t H, int64_t W, bool is_mean, StridedLayout gradient,
+    StridedLayout source, StridedLayout result) {
+  const int64_t stride = static_cast<int64_t>(blockDim.x) * gridDim.x;
+  for (int64_t idx =
+           static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       idx < count; idx += stride) {
+    const int64_t k =
+        W == 1 ? idx / H
+               : (idx < (H * W) ? idx % W : (idx / (H * W)) * W + idx % W);
+    T value = grad_output[gradient.Offset(k)];
+    if (input) {
+      value =
+          input[source.Offset(idx)] == reduced[result.Offset(k)] ? value : T(0);
+    } else if (is_mean) {
+      if constexpr (std::is_same_v<T, half> || std::is_same_v<T, nv_bfloat16>) {
+        value /= common::cuda::Cast<T>(static_cast<float>(H));
+      } else {
+        value /= common::cuda::Cast<T>(H);
+      }
+    }
+    grad_input[idx] = value;
   }
 }
 }  // namespace
 
-// Common forward implementation for reduce ops
 template <typename ReduceFunc, template <typename> class FinalizeOp>
 std::shared_ptr<Tensor> ReduceOpForward(const std::shared_ptr<Tensor> &input,
                                         const int64_t dim,
                                         const bool keep_dim) {
-  const auto &input_dims = input->Dims();
-  int64_t actual_dim = dim < 0 ? dim + input_dims.size() : dim;
-  CHECK_GE(actual_dim, 0);
-  CHECK_LT(actual_dim, input_dims.size());
-
-  std::vector<int64_t> output_dims = input_dims;
-  if (keep_dim) {
-    output_dims[actual_dim] = 1;
-  } else {
-    output_dims.erase(output_dims.begin() + actual_dim);
+  const auto &dims = input->Dims();
+  const auto shape = GetReductionShape(dims, dim, keep_dim);
+  const int64_t N = shape.outer, H = shape.length, W = shape.inner;
+  if constexpr (!std::is_same_v<ReduceFunc, CubSumOp>) {
+    CHECK(N == 0 || W == 0 || H > 0)
+        << "Max/Min reduction over empty dimension is undefined";
   }
-
   auto dtype = input->Dtype();
+  CHECK(IsFloatingPointDType(dtype));
   auto output =
-      std::make_shared<Tensor>(output_dims, dtype, input->GetDevice());
-
-  int64_t N =
-      std::accumulate(input_dims.begin(), input_dims.begin() + actual_dim, 1,
-                      std::multiplies<int64_t>());
-  int64_t H = input_dims[actual_dim];
-  int64_t W = std::accumulate(input_dims.begin() + actual_dim + 1,
-                              input_dims.end(), 1, std::multiplies<int64_t>());
-
-  constexpr int BLOCK_SIZE = 256;
-  int threads_per_block = BLOCK_SIZE;
-  int num_blocks = N * W;
-
+      std::make_shared<Tensor>(shape.output_dims, dtype, input->GetDevice());
+  if (N == 0 || W == 0) {
+    return output;
+  }
+  if (H == 0) {
+    constexpr bool mean =
+        std::is_same_v<FinalizeOp<float>, MeanFinalize<float>>;
+    output->Fill(mean ? std::numeric_limits<float>::quiet_NaN() : 0.f);
+    return output;
+  }
+  const int64_t step =
+      dims.empty() ? 1 : input->Strides()[layout::WrapDim(dim, dims.size())];
+  constexpr int kThreads = 256;
+  const int blocks = static_cast<int>(std::min<int64_t>(N * W, 65535));
   auto device = input->GetDevice();
   const auto &cuda_stream =
       dynamic_cast<infini_train::core::cuda::CudaStream *>(
           infini_train::core::GetDeviceGuardImpl(device.type())
               ->GetStream(device))
           ->cuda_stream();
-
   core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
       dtype,
       [=]<typename T>() {
-        GenericReduceKernel<T, ReduceFunc, FinalizeOp<T>, BLOCK_SIZE>
-            <<<num_blocks, threads_per_block, 0, cuda_stream>>>(
-                static_cast<const T *>(input->DataPtr()),
-                static_cast<T *>(output->DataPtr()), N, H, W, FinalizeOp<T>{});
+        const auto *x = static_cast<const T *>(input->DataPtr());
+        auto *y = static_cast<T *>(output->DataPtr());
+        const auto source = DescribeLayout(input);
+        if constexpr (std::is_same_v<T, float> &&
+                      std::is_same_v<ReduceFunc, CubSumOp>) {
+          // Keep long, contiguous reductions on one CTA per segment.
+          if ((H <= 256 && N * W >= 128) || (step >= 8 && N * W >= 2048)) {
+            constexpr int kOutputs = kThreads / 32 * kCols;
+            const int grid = static_cast<int>(
+                std::min<int64_t>(1 + (N * W - 1) / kOutputs, 65535));
+            ColumnSumKernel<<<grid, kThreads, 0, cuda_stream>>>(
+                x, y, N * W, H, W, FinalizeOp<T>{}, source, step);
+            return;
+          }
+        }
+        GenericReduceKernel<T, ReduceFunc, FinalizeOp<T>, kThreads>
+            <<<blocks, kThreads, 0, cuda_stream>>>(
+                x, y, N * W, H, W, FinalizeOp<T>{}, source, step);
       },
       "CUDA ReductionForward");
+  CUDA_CHECK(cudaGetLastError());
   return output;
 }
 
-// Common backward implementation for reduce ops
 std::shared_ptr<Tensor> ReduceOpBackward(
     const std::shared_ptr<Tensor> &grad_output,
     const std::shared_ptr<Tensor> &input,
     const std::shared_ptr<Tensor> &reduced,
     const std::vector<int64_t> &input_dims, const int64_t dim, bool keep_dim,
     bool is_mean, bool is_masked) {
-  int64_t actual_dim = dim < 0 ? dim + input_dims.size() : dim;
-  CHECK_GE(actual_dim, 0);
-  CHECK_LT(actual_dim, input_dims.size());
-
-  auto dtype = grad_output->Dtype();
+  const auto shape = GetReductionShape(input_dims, dim, keep_dim);
+  const int64_t N = shape.outer, H = shape.length, W = shape.inner;
+  CHECK(grad_output->Dims() == shape.output_dims)
+      << "reduction gradient shape mismatch";
+  CHECK(!is_masked ||
+        (input && reduced && reduced->Dims() == shape.output_dims))
+      << "reduction mask shape mismatch";
+  const auto dtype = grad_output->Dtype();
+  if (is_masked) {
+    CHECK(input->Dtype() == dtype && reduced->Dtype() == dtype);
+    CHECK(input->GetDevice() == grad_output->GetDevice() &&
+          reduced->GetDevice() == grad_output->GetDevice());
+  }
+  CHECK(IsFloatingPointDType(dtype));
   auto grad_input =
       std::make_shared<Tensor>(input_dims, dtype, grad_output->GetDevice());
-
-  int64_t N =
-      std::accumulate(input_dims.begin(), input_dims.begin() + actual_dim, 1,
-                      std::multiplies<int64_t>());
-  int64_t H = input_dims[actual_dim];
-  int64_t W = std::accumulate(input_dims.begin() + actual_dim + 1,
-                              input_dims.end(), 1, std::multiplies<int64_t>());
-
-  int threads_per_block = 256;
-  int num_blocks = (N * H * W + threads_per_block - 1) / threads_per_block;
-
+  if (N == 0 || H == 0 || W == 0) {
+    return grad_input;
+  }
+  constexpr int kThreads = 256;
+  const int blocks = static_cast<int>(
+      std::min<int64_t>(1 + (N * H * W - 1) / kThreads, 65535));
   auto device = grad_output->GetDevice();
   const auto &cuda_stream =
       dynamic_cast<infini_train::core::cuda::CudaStream *>(
           infini_train::core::GetDeviceGuardImpl(device.type())
               ->GetStream(device))
           ->cuda_stream();
-
   core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
       dtype,
       [=]<typename T>() {
-        // The backward kernel assigns every grad_input element on all reduction
-        // branches; no Fill is needed.
-        GenericReduceBackwardKernel<<<num_blocks, threads_per_block, 0,
-                                      cuda_stream>>>(
+        GenericReduceBackwardKernel<<<blocks, kThreads, 0, cuda_stream>>>(
             static_cast<T *>(grad_input->DataPtr()),
             static_cast<const T *>(grad_output->DataPtr()),
             input ? static_cast<const T *>(input->DataPtr()) : nullptr,
-            reduced ? static_cast<const T *>(reduced->DataPtr()) : nullptr, N,
-            H, W, is_mean, is_masked);
+            reduced ? static_cast<const T *>(reduced->DataPtr()) : nullptr,
+            N * H * W, H, W, is_mean, DescribeLayout(grad_output),
+            DescribeLayout(input), DescribeLayout(reduced));
       },
       "CUDA ReductionBackward");
+  CUDA_CHECK(cudaGetLastError());
   return grad_input;
 }
 

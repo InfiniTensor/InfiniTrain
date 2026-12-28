@@ -1,5 +1,6 @@
 #include <cstdint>
 #include <memory>
+#include <utility>
 #include <vector>
 
 #include "Eigen/Dense"
@@ -46,14 +47,15 @@ std::shared_ptr<Tensor> LinearForward(const std::shared_ptr<Tensor> &input,
   auto output = std::make_shared<Tensor>(output_dims, DataType::kFLOAT32);
 
   if (transpose) {
-    output->EigenMatrix() =
-        input->EigenMatrix() * weight->EigenMatrix().transpose();
+    output->EigenMatrix() = std::as_const(*input).EigenMatrix() *
+                            std::as_const(*weight).EigenMatrix().transpose();
   } else {
-    output->EigenMatrix() = input->EigenMatrix() * weight->EigenMatrix();
+    output->EigenMatrix() = std::as_const(*input).EigenMatrix() *
+                            std::as_const(*weight).EigenMatrix();
   }
 
   if (bias) {
-    output->EigenMatrix().rowwise() += bias->EigenVector();
+    output->EigenMatrix().rowwise() += std::as_const(*bias).EigenVector();
   }
 
   return output;
@@ -76,11 +78,12 @@ std::shared_ptr<Tensor> LinearBackwardInput(
   CHECK_GE(input_dims.size(), 2);
   auto grad_input = std::make_shared<Tensor>(input_dims, DataType::kFLOAT32);
   if (transpose) {
-    grad_input->EigenMatrix() =
-        grad_output->EigenMatrix() * weight->EigenMatrix();
+    grad_input->EigenMatrix() = std::as_const(*grad_output).EigenMatrix() *
+                                std::as_const(*weight).EigenMatrix();
   } else {
     grad_input->EigenMatrix() =
-        grad_output->EigenMatrix() * weight->EigenMatrix().transpose();
+        std::as_const(*grad_output).EigenMatrix() *
+        std::as_const(*weight).EigenMatrix().transpose();
   }
   return grad_input;
 }
@@ -104,10 +107,12 @@ std::shared_ptr<Tensor> LinearBackwardWeight(
   auto grad_weight = std::make_shared<Tensor>(weight_dims, DataType::kFLOAT32);
   if (transpose) {
     grad_weight->EigenMatrix() =
-        grad_output->EigenMatrix().transpose() * input->EigenMatrix();
+        std::as_const(*grad_output).EigenMatrix().transpose() *
+        std::as_const(*input).EigenMatrix();
   } else {
     grad_weight->EigenMatrix() =
-        input->EigenMatrix().transpose() * grad_output->EigenMatrix();
+        std::as_const(*input).EigenMatrix().transpose() *
+        std::as_const(*grad_output).EigenMatrix();
   }
   return grad_weight;
 }
@@ -119,7 +124,8 @@ std::shared_ptr<Tensor> LinearBackwardBias(
   */
   auto grad_bias = std::make_shared<Tensor>(std::vector<int64_t>{out_features},
                                             DataType::kFLOAT32);
-  grad_bias->EigenVector() = grad_output->EigenMatrix().colwise().sum();
+  grad_bias->EigenVector() =
+      std::as_const(*grad_output).EigenMatrix().colwise().sum();
   return grad_bias;
 }
 
