@@ -1,12 +1,15 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <initializer_list>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -16,11 +19,13 @@
 #include "infini_train/include/autocast.h"
 #include "infini_train/include/autograd/activations.h"
 #include "infini_train/include/autograd/function.h"
+#include "infini_train/include/autograd/function_hook.h"
 #include "infini_train/include/autograd/grad_mode.h"
 #include "infini_train/include/autograd/linear.h"
 #include "infini_train/include/autograd/loss.h"
 #include "infini_train/include/autograd/matmul.h"
 #include "infini_train/include/autograd/normalization.h"
+#include "infini_train/include/common/hook.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
@@ -31,9 +36,14 @@
 #include "infini_train/include/nn/modules/loss.h"
 #include "infini_train/include/nn/modules/module.h"
 #include "infini_train/include/nn/modules/normalization.h"
+#include "infini_train/include/nn/modules/transformer/moe/experts.h"
+#include "infini_train/include/nn/modules/transformer/moe/moe_utils.h"
+#include "infini_train/include/nn/modules/transformer/transformer_config.h"
+#include "infini_train/include/nn/modules/transformer/utils.h"
 #include "infini_train/include/strided_copy.h"
 #include "infini_train/include/tensor.h"
 #include "infini_train/include/tensor_layout.h"
+#include "infini_train/include/utils/global_module_hook_registry.h"
 #include "infini_train/include/view_mode.h"
 
 #include "infini_train/src/kernels/common/gemm.h"
@@ -127,6 +137,103 @@ class StridedOpsTest : public infini_train::test::InfiniTrainTest {
   ViewModeGuard mode_{ViewMode::kStrided};
 };
 
+TEST_P(StridedOpsTest, UnevenExpertSplitMatchesIndependentSlices) {
+  const auto device = GetDevice();
+  nn::TransformerConfig cfg;
+  cfg.n_embd = 8;
+  cfg.ffn_type = nn::FFNType::kMoE;
+  cfg.activation_type = nn::MLPType::kSwiGLU;
+  cfg.add_bias_linear = false;
+  cfg.moe_config.emplace();
+  cfg.moe_config->num_experts = 3;
+  cfg.moe_config->moe_ffn_hidden_size = 16;
+  auto experts = std::make_shared<nn::moe::SequentialMLP>(3, cfg);
+  experts->To(device);
+  const auto parameters = experts->Parameters();
+  ASSERT_EQ(parameters.size(), 6u);
+  for (size_t i = 0; i < parameters.size(); ++i) {
+    parameters[i]->Fill(static_cast<float>(i + 1) / 128.f);
+  }
+
+  const auto host =
+      std::make_shared<Tensor>(Shape{6}, DataType::kINT64, Device());
+  constexpr int64_t rows[] = {9, 2, 9, 0, 9, 3};
+  std::copy_n(rows, 6, static_cast<int64_t *>(host->DataPtr()));
+  auto counts = host->Slice(0, 1, 6, 2);
+  auto dense = counts->Contiguous();
+  ASSERT_FALSE(counts->IsContiguous());
+  std::vector<std::vector<float>> expected;
+  for (const auto mode : {ViewMode::kLegacy, ViewMode::kStrided}) {
+    const ViewModeGuard guard(mode);
+    for (const auto &p : parameters) p->ZeroGrad();
+    auto x = MakeTensor(Iota(40, -10.f), {5, 8}, device)->RequiresGrad();
+    auto probs =
+        MakeTensor({1.f, -0.5f, 0.f, 0.25f, 2.f}, {5}, device)->RequiresGrad();
+    auto y =
+        (*experts)({x, mode == ViewMode::kLegacy ? dense : counts, probs})[0];
+    y->Backward(MakeTensor(Iota(40, -19.f), {5, 8}, device));
+    ASSERT_TRUE(x->grad());
+    ASSERT_TRUE(probs->grad());
+    std::vector<Ptr> actual = {y, x->grad(), probs->grad()};
+    for (const auto &p : parameters) {
+      if (p->grad()) actual.push_back(p->grad());
+    }
+    ASSERT_EQ(actual.size(), 7u);
+    if (mode == ViewMode::kLegacy) {
+      for (const auto &t : actual) expected.push_back(HostValues(t));
+    } else {
+      for (size_t i = 0; i < actual.size(); ++i) {
+        SCOPED_TRACE(i);
+        ExpectValues(actual[i], expected[i]);
+      }
+    }
+  }
+}
+
+TEST_P(StridedOpsTest,
+       ExpertParallelPermutationPreservesSlicedRoutesAndGradients) {
+  const auto device = GetDevice();
+  constexpr bool routed[] = {true, false, true, true, false, true,
+                             true, false, true, true, false, true};
+  auto host = std::make_shared<Tensor>(Shape{3, 4}, DataType::kBOOL, Device());
+  std::copy_n(routed, 12, static_cast<bool *>(host->DataPtr()));
+  auto map = std::make_shared<Tensor>(host->To(device));
+  const auto weights = Iota(12, 1.f);
+  const auto input = Iota(6, 11.f);
+  for (int64_t begin : {0, 2}) {
+    SCOPED_TRACE(begin);
+    const auto tokens = MakeTensor(input, {3, 2}, device)->RequiresGrad();
+    const auto probs = MakeTensor(weights, {3, 4}, device)->RequiresGrad();
+    const auto local_probs = probs->Slice(1, begin, begin + 2);
+    const auto local_map = map->Slice(1, begin, begin + 2);
+    ASSERT_FALSE(local_probs->IsContiguous());
+    ASSERT_FALSE(local_map->IsContiguous());
+    const auto result = nn::moe::Permute(tokens, local_probs, local_map);
+    std::vector<float> y, p, dx(6, 0.f), dp(12, 0.f);
+    for (int64_t expert = begin; expert < begin + 2; ++expert) {
+      for (int64_t row = 0; row < 3; ++row) {
+        const auto idx = row * 4 + expert;
+        if (!routed[idx]) continue;
+        p.push_back(weights[idx]);
+        dp[idx] = static_cast<float>(p.size());
+        for (int64_t col = 0; col < 2; ++col) {
+          const auto token_idx = 2 * row + col;
+          y.push_back(input[token_idx]);
+          dx[token_idx] += static_cast<float>(y.size());
+        }
+      }
+    }
+    ASSERT_EQ(p.size(), 4);
+    ExpectValues(result.permuted_probs, p);
+    ExpectValues(result.permuted_input, y);
+    result.permuted_probs->Backward(MakeTensor(Iota(4, 1.f), {4}, device));
+    result.permuted_input->Backward(MakeTensor(Iota(8, 1.f), {4, 2}, device));
+    ASSERT_TRUE(probs->grad() && tokens->grad());
+    ExpectValues(probs->grad(), dp);
+    ExpectValues(tokens->grad(), dx);
+  }
+}
+
 TEST(LayoutGuardTest, ReadPolicyDependsOnBackendAndKernel) {
   using Policy = kernel_guard::StridedReadPolicy;
   using DeviceType = Device::DeviceType;
@@ -144,6 +251,12 @@ TEST(LayoutGuardTest, ReadPolicyDependsOnBackendAndKernel) {
         kernel_guard::BuildKernelProfile("StridedRMSNormBackward", backend)
             .strided_read,
         cuda ? Policy::kNative : Policy::kMaterialize);
+    for (const auto *kernel :
+         {"MacaStridedRMSNormForward", "MacaStridedRMSNormBackward"}) {
+      EXPECT_EQ(kernel_guard::BuildKernelProfile(kernel, backend).strided_read,
+                backend == DeviceType::kPrivateUse1 ? Policy::kNative
+                                                    : Policy::kMaterialize);
+    }
     for (const auto *kernel :
          {"Fill", "EqualsScalarBackward", "Sum", "", "UnknownForward"}) {
       SCOPED_TRACE(kernel);
@@ -216,9 +329,125 @@ TEST_P(StridedOpsTest, LayoutDecisionsAreSeparateFromCopyEvents) {
 #endif
 
 TEST_P(StridedOpsTest, MaterializationMatchesReferenceForLayoutZoo) {
-  // On accelerators this exercises the SliceForward/TransposeForward
-  // decomposition through the backend's unmodified kernels.
+  // Exercises native copies or the provider's slice/transpose fallback.
   CheckZoo(GetDevice());
+}
+
+TEST_P(StridedOpsTest, MacaStridedCopyPreservesBitsAndPadding) {
+  const auto device = GetDevice();
+  if (!device.IsPrivateUse1() ||
+      !Dispatcher::Instance().HasKernel({device.type(), "MacaStridedCopy"})) {
+    GTEST_SKIP() << "Optional MACA copy kernel is unavailable";
+  }
+  constexpr int64_t count = 2048;
+  for (const auto dtype :
+       {DataType::kBOOL, DataType::kUINT8, DataType::kINT8, DataType::kINT16,
+        DataType::kUINT16, DataType::kFLOAT16, DataType::kBFLOAT16,
+        DataType::kINT32, DataType::kUINT32, DataType::kFLOAT32,
+        DataType::kINT64, DataType::kUINT64, DataType::kFLOAT64}) {
+    SCOPED_TRACE(static_cast<int>(dtype));
+    Tensor source({count}, dtype, Device());
+    Tensor target({count}, dtype, Device());
+    auto *src = static_cast<uint8_t *>(source.DataPtr());
+    const auto width = source.SizeInBytes() / count;
+    const bool is_bool = dtype == DataType::kBOOL;
+    for (size_t i = 0; i < source.SizeInBytes(); ++i) {
+      src[i] =
+          static_cast<uint8_t>(is_bool ? i % 3 == 1 : (i * 71 + i / 11) & 255);
+    }
+    auto x = source.To(device);
+    auto test = [&](int64_t n, int64_t start, int64_t row, int64_t col) {
+      SCOPED_TRACE(n);
+      std::memset(target.DataPtr(), is_bool ? 1 : 0xba, target.SizeInBytes());
+      auto y = target.To(device);
+      // Two separate broadcasts, offset addresses and a transposed scatter.
+      const Shape shape{2, 3, 2, n};
+      auto a = x.AsStridedInternal(shape, {0, row, 0, col}, start);
+      auto b = y.AsStridedInternal(shape, {128, 384, 64, 1}, start);
+      const auto v = y.Version();
+      const auto calls = layout::StridedCopy(*b, *a);
+      const char *flag = std::getenv("INFINITRAIN_MACA_STRIDED_COPY");
+      if (flag && std::string_view(flag) == "1") EXPECT_EQ(calls, 1);
+      EXPECT_EQ(y.Version(), v + 1);
+      auto *dst = static_cast<uint8_t *>(target.DataPtr());
+      for (int i = 0; i < 2; ++i) {
+        for (int j = 0; j < 3; ++j) {
+          for (int k = 0; k < 2; ++k) {
+            for (int64_t m = 0; m < n; ++m) {
+              std::memcpy(
+                  dst + (start + 128 * i + 384 * j + 64 * k + m) * width,
+                  src + (start + j * row + m * col) * width, width);
+            }
+          }
+        }
+      }
+      const auto result = layout::ContiguousHostSnapshot(y);
+      EXPECT_EQ(std::memcmp(result.DataPtr(), dst, target.SizeInBytes()), 0);
+    };
+    test(32, 16, 64, 1);
+    test(32, 1, 64, 1);
+    test(32, 16, 65, 1);
+    test(37, 3, 127, 3);
+    const auto original = layout::ContiguousHostSnapshot(x);
+    EXPECT_EQ(std::memcmp(original.DataPtr(), src, source.SizeInBytes()), 0);
+  }
+}
+
+TEST_P(StridedOpsTest, MacaStridedCopyDirectScalarAndWideLayout) {
+  const auto device = GetDevice();
+  auto &d = Dispatcher::Instance();
+  if (!device.IsPrivateUse1() ||
+      !d.HasKernel({device.type(), "MacaStridedCopy"})) {
+    GTEST_SKIP() << "Optional MACA copy kernel is unavailable";
+  }
+  auto x = MakeTensor(Iota(12, 1.f), {12}, device);
+  auto y = MakeTensor(std::vector<float>(12, -1.f), {12}, device);
+  layout::StridedCopyParams p;
+  p.dst = y->DataPtr();
+  p.src = x->DataPtr();
+  p.dtype = DataType::kFLOAT32;
+  auto copy = [&] {
+    d.Call<void>({device.type(), "MacaStridedCopy"}, device, p);
+  };
+  copy();
+  ExpectValues(y, std::vector<float>(12, -1.f));
+  p.num_elements = 1;
+  copy();
+  ExpectValues(y, {1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1});
+  // Large singleton strides are valid. They force the 64-bit kernel without
+  // a multi-gigabyte allocation, even when the same test runs in small CI.
+  p.ndim = 3;
+  p.num_elements = 6;
+  p.sizes[0] = 2;
+  p.sizes[1] = 1;
+  p.sizes[2] = 3;
+  p.src_strides[0] = 7;
+  p.dst_strides[0] = 1;
+  p.src_strides[1] = p.dst_strides[1] = (int64_t{1} << 34) + 1;
+  p.src_strides[2] = 2;
+  p.dst_strides[2] = 4;
+  copy();
+  ExpectValues(y, {1, 8, -1, -1, 3, 10, -1, -1, 5, 12, -1, -1});
+}
+
+TEST_P(StridedOpsTest, OverlappingOffsetTransposeStagesBeforeScatter) {
+  const auto data = Iota(64);
+  auto x = MakeTensor(data, {8, 8}, GetDevice());
+  auto a = x->AsStridedInternal({5, 4}, {1, 8}, 1);
+  auto b = x->AsStridedInternal({5, 4}, {8, 1}, 10);
+  const auto v = x->Version();
+  auto expected = data;
+  for (int i = 0; i < 5; ++i) {
+    for (int j = 0; j < 4; ++j) {
+      expected[10 + 8 * i + j] = data[1 + i + 8 * j];
+    }
+  }
+  layout::StridedCopy(*b, *a);
+  EXPECT_EQ(x->Version(), v + 1);
+  EXPECT_EQ(LayoutFeedback::Instance().Count(LayoutEvent::kOverlapStaged), 1);
+  EXPECT_EQ(layout::StridedCopy(*b, *b), 0);
+  EXPECT_EQ(x->Version(), v + 1);
+  ExpectValues(x, expected);
 }
 
 TEST_P(StridedOpsTest, KernelDecompositionAlgorithmOnCpu) {
@@ -2543,6 +2772,355 @@ TEST_P(StridedOpsTest, NewGELUMatchesComposedBackwardAndPreservesHooks) {
   }
 }
 
+TEST_P(StridedOpsTest, MacaPlainRotaryMatchesObservedStridedGraph) {
+  const auto device = GetDevice();
+  auto &dispatch = Dispatcher::Instance();
+  if (!device.IsPrivateUse1() ||
+      !dispatch.HasKernel({device.type(), "MacaPlainRotaryForward"}))
+    GTEST_SKIP();
+  ASSERT_TRUE(dispatch.HasKernel({device.type(), "MacaPlainRotaryBackward"}));
+  const auto *flag = std::getenv("INFINITRAIN_MACA_PLAIN_ROPE");
+  const bool enabled = flag && std::string_view(flag) == "1";
+  constexpr int64_t b = 2, t = 3;
+  for (const int64_t d : {10, 128}) {
+    const int64_t pitch = 6 * d;
+    auto weights = Iota(t * d + 2);
+    for (auto &v : weights) v = std::cos(.1837f * v);
+    auto table = MakeTensor(weights, {t * d + 2}, device)
+                     ->Narrow(0, 1, t * d)
+                     ->View({t, d / 2, 2});
+    auto values = Iota(b * t * pitch);
+    for (auto &v : values) v = std::sin(.729f * v) * 1.945f;
+    auto raw = MakeTensor(values, {b, t, pitch}, device);
+    for (auto dtype : {DataType::kFLOAT32, DataType::kBFLOAT16}) {
+      auto data = std::make_shared<Tensor>(raw->To(dtype));
+      for (bool zipped : {false, true}) {
+        for (bool key : {false, true}) {
+          const int64_t h = key ? 1 : 4;
+          auto grad = Iota(b * t * h * d);
+          for (auto &x : grad) x = std::sin(.9831f * x) * 2.39f;
+          auto dy =
+              key ? MakeTensor(grad, {t, b, h, d}, device)->Transpose(0, 1)
+                  : MakeTensor(grad, {b, h, t, d}, device)->Transpose(1, 2);
+          const auto before = HostValues(dy);
+          ASSERT_FALSE(dy->IsContiguous());
+          auto run = [&](bool observe) {
+            auto leaf = data->Detach()->RequiresGrad();
+            auto q = leaf->Narrow(-1, 0, 4 * d)->View({b, t, 4, d});
+            auto k = leaf->Narrow(-1, 4 * d, d)->View({b, t, 1, d});
+            const auto &input = key ? k : q;
+            EXPECT_FALSE(input->IsContiguous());
+            Ptr dx;
+            input->grad_fn()->RegisterBackwardPreHook(
+                [&](auto *, const auto &incoming) { dx = incoming[0]; });
+            AutocastGuard ac(device.type(), DataType::kBFLOAT16);
+            if (dtype == DataType::kFLOAT32) ac.Disable();
+            std::optional<autograd::FunctionCtx::InputObserverGuard> guard;
+            int seen = 0;
+            if (observe) guard.emplace([&](const auto &) { ++seen; });
+            auto [outq, outk] = ApplyRotaryEmbedding(q, k, table, zipped);
+            const auto &output = key ? outk : outq;
+            EXPECT_EQ(output->Dtype(), DataType::kFLOAT32);
+            if (observe) {
+              EXPECT_GT(seen, 8);
+              EXPECT_NE(output->grad_fn()->type(), "MacaPlainRotary");
+            }
+            EXPECT_EQ(output->grad_fn()->type() == "MacaPlainRotary",
+                      enabled && !observe);
+            guard.reset();
+            ac.Disable();
+            output->Backward(dy);
+            EXPECT_TRUE(dx);
+            EXPECT_EQ(dx->Dtype(), DataType::kFLOAT32);
+            return std::make_pair(HostValues(output), HostValues(dx));
+          };
+          const auto expected = run(true);
+          const auto actual = run(false);
+          EXPECT_EQ(actual, expected);
+          auto x = data->Narrow(-1, key ? 4 * d : 0, h * d)->View({b, t, h, d});
+          auto y = dispatch.Call<Ptr>({device.type(), "MacaPlainRotaryForward"},
+                                      x, table, zipped);
+          auto dx = dispatch.Call<Ptr>(
+              {device.type(), "MacaPlainRotaryBackward"}, dy, table, zipped);
+          EXPECT_EQ(HostValues(y), expected.first);
+          EXPECT_EQ(HostValues(dx), expected.second);
+          EXPECT_EQ(HostValues(dy), before);
+        }
+      }
+    }
+  }
+}
+
+TEST_P(StridedOpsTest, MacaPlainRotaryPreservesLearnableTableAndSavedHooks) {
+  const auto device = GetDevice();
+  if (!device.IsPrivateUse1() || !Dispatcher::Instance().HasKernel(
+                                     {device.type(), "MacaPlainRotaryForward"}))
+    GTEST_SKIP();
+  auto q = MakeTensor({2, 3, 5, 7}, {1, 1, 1, 4}, device)->RequiresGrad();
+  auto table =
+      MakeTensor({.5f, 1.f, .5f, -1.f}, {1, 2, 2}, device)->RequiresGrad();
+  auto y = std::get<0>(ApplyRotaryEmbedding(q, q, table, true));
+  EXPECT_NE(y->grad_fn()->type(), "MacaPlainRotary");
+  y->Backward(MakeTensor({1, 1, 1, 1}, {1, 1, 1, 4}, device));
+  ASSERT_TRUE(table->grad());
+  EXPECT_EQ(HostValues(table->grad()), (std::vector<float>{5, -1, 12, -2}));
+  int count = 0;
+  autograd::FunctionCtx::SavedTensorHooksGuard guard(
+      {[&](const Ptr &x) -> std::shared_ptr<void> {
+         ++count;
+         return x;
+       },
+       [](const std::shared_ptr<void> &x) {
+         return std::static_pointer_cast<Tensor>(x);
+       }});
+  auto out = ApplyRotaryEmbedding(q, q, table->Detach(), true);
+  EXPECT_NE(std::get<0>(out)->grad_fn()->type(), "MacaPlainRotary");
+  EXPECT_GT(count, 4);
+}
+
+TEST_P(StridedOpsTest, MacaPlainRotarySharedViewAccumulatesAtBothLevels) {
+  const auto device = GetDevice();
+  if (!device.IsPrivateUse1() || !Dispatcher::Instance().HasKernel(
+                                     {device.type(), "MacaPlainRotaryForward"}))
+    GTEST_SKIP();
+  const char *flag = std::getenv("INFINITRAIN_MACA_PLAIN_ROPE");
+  const bool enabled = flag && std::string_view(flag) == "1";
+  auto table = MakeTensor({.5f, 1.f, .5f, -1.f, 1.f, -.25f, .5f, .5f},
+                          {2, 2, 2}, device);
+  auto dy = MakeTensor({3, 5, -2, 1, 4, -5, -1, 3}, {1, 2, 1, 4}, device);
+  auto raw = MakeTensor(Iota(12, -5), {1, 2, 6}, device);
+  for (auto dtype : {DataType::kFLOAT32, DataType::kBFLOAT16}) {
+    for (bool interleaved : {false, true}) {
+      auto probe = [&](bool observe) {
+        auto leaf =
+            std::make_shared<Tensor>(raw->To(dtype))->Detach()->RequiresGrad();
+        auto inner = leaf->Narrow(-1, 1, 4);
+        auto shared = inner->View({1, 2, 1, 4});
+        int inner_calls = 0, shared_calls = 0;
+        Ptr inner_dx, shared_dx;
+        inner->grad_fn()->RegisterBackwardPreHook([&](auto *, const auto &g) {
+          ++inner_calls;
+          inner_dx = g[0];
+        });
+        shared->grad_fn()->RegisterBackwardPreHook([&](auto *, const auto &g) {
+          ++shared_calls;
+          shared_dx = g[0];
+        });
+        std::optional<autograd::FunctionCtx::InputObserverGuard> guard;
+        if (observe) guard.emplace([](const auto &) {});
+        auto [q, k] = ApplyRotaryEmbedding(shared, shared, table, interleaved);
+        guard.reset();
+        EXPECT_EQ(q->grad_fn()->type() == "MacaPlainRotary",
+                  enabled && !observe);
+        EXPECT_EQ(k->grad_fn()->type() == "MacaPlainRotary",
+                  enabled && !observe);
+        auto output = (q + k) + shared;
+        output->Backward(dy);
+        EXPECT_EQ(inner_calls, 1);
+        EXPECT_EQ(shared_calls, 1);
+        EXPECT_TRUE(leaf->grad());
+        auto read = [](const Ptr &x) {
+          return HostValues(
+              std::make_shared<Tensor>(x->To(DataType::kFLOAT32)));
+        };
+        return std::make_tuple(read(output), read(shared_dx), read(inner_dx),
+                               read(leaf->grad()));
+      };
+      const auto expected = probe(true);
+      EXPECT_EQ(probe(false), expected);
+    }
+  }
+}
+
+TEST_P(StridedOpsTest, MacaPlainRotaryRestoresModuleAndLeafHooks) {
+  const auto device = GetDevice();
+  if (!device.IsPrivateUse1() || !Dispatcher::Instance().HasKernel(
+                                     {device.type(), "MacaPlainRotaryForward"}))
+    GTEST_SKIP();
+  const auto *flag = std::getenv("INFINITRAIN_MACA_PLAIN_ROPE");
+  const bool enabled = flag && std::string_view(flag) == "1";
+  auto table = MakeTensor({.5f, 1.f, .5f, -1.f}, {1, 2, 2}, device);
+  auto x = MakeTensor({2, 3, 5, 7}, {1, 1, 1, 4}, device)->RequiresGrad();
+  auto k = x->Detach()->RequiresGrad();
+  auto ordinary = [&]() {
+    auto [a, b] = ApplyRotaryEmbedding(x, k, table, true);
+    EXPECT_NE(a->grad_fn()->type(), "MacaPlainRotary");
+    EXPECT_NE(b->grad_fn()->type(), "MacaPlainRotary");
+    return a;
+  };
+  auto &registry = utils::GlobalModuleHookRegistry::Instance();
+  auto handle = registry.RegisterModuleFullBackwardHook(
+      [](auto *, const auto &, const auto &) {});
+  ordinary();
+  handle->Remove();
+  auto [y, z] = ApplyRotaryEmbedding(x, k, table, true);
+  EXPECT_EQ(y->grad_fn()->type() == "MacaPlainRotary", enabled);
+  EXPECT_EQ(z->grad_fn()->type() == "MacaPlainRotary", enabled);
+  struct Before final : autograd::PreAccumulateGradHook {
+    int calls = 0;
+    void operator()(const Ptr &g) override {
+      ++calls;
+      ExpectValues(g, {1.5f, -.5f, -.5f, 1.5f});
+    }
+  };
+  struct After final : autograd::PostAccumulateGradHook {
+    int calls = 0;
+    void operator()(const Ptr &leaf) override {
+      ++calls;
+      ExpectValues(leaf, {1.5f, -.5f, -.5f, 1.5f});
+    }
+  };
+  auto pre = std::make_shared<Before>();
+  auto post = std::make_shared<After>();
+  x->RegisterPreAccumulateGradHook(pre);
+  ordinary();
+  x->RegisterPostAccumulateGradHook(post);
+  auto out = ordinary();
+  out->Backward(MakeTensor({1, 1, 1, 1}, {1, 1, 1, 4}, device));
+  EXPECT_EQ(pre->calls, 1);
+  EXPECT_EQ(post->calls, 1);
+}
+
+TEST_P(StridedOpsTest, MacaNewGELURespectsTensorObservers) {
+  const auto device = GetDevice();
+  if (!device.IsPrivateUse1() ||
+      !Dispatcher::Instance().HasKernel({device.type(), "NewGELUForward"})) {
+    GTEST_SKIP() << "Optional MACA GELU kernel is unavailable";
+  }
+  auto gelu = std::make_shared<nn::NewGELU>();
+  auto x = MakeTensor({-2.f, 0.f, 1.f, 3.f}, {2, 2}, device)->RequiresGrad();
+  const bool before = autograd::FusedNewGELU::Supports(*x);
+  int observed = 0;
+  {
+    autograd::FunctionCtx::InputObserverGuard guard(
+        [&](const auto &) { ++observed; });
+    EXPECT_FALSE(autograd::FusedNewGELU::Supports(*x));
+    auto y = (*gelu)({x})[0];
+    EXPECT_EQ(dynamic_cast<autograd::FusedNewGELU *>(y->grad_fn().get()),
+              nullptr);
+  }
+  EXPECT_GT(observed, 1);
+  EXPECT_EQ(autograd::FusedNewGELU::Supports(*x), before);
+  int packed = 0;
+  {
+    autograd::FunctionCtx::SavedTensorHooksGuard guard(
+        {[&](const Ptr &value) -> std::shared_ptr<void> {
+           ++packed;
+           return value;
+         },
+         [](const std::shared_ptr<void> &value) {
+           return std::static_pointer_cast<Tensor>(value);
+         }});
+    EXPECT_FALSE(autograd::FusedNewGELU::Supports(*x));
+    auto y = (*gelu)({x})[0];
+    EXPECT_EQ(dynamic_cast<autograd::FusedNewGELU *>(y->grad_fn().get()),
+              nullptr);
+  }
+  EXPECT_GT(packed, 1);
+  EXPECT_EQ(autograd::FusedNewGELU::Supports(*x), before);
+}
+
+TEST_P(StridedOpsTest, MacaNewGELURoundsAsOrdinaryAutocastGraph) {
+  const auto device = GetDevice();
+  auto &d = Dispatcher::Instance();
+  if (!device.IsPrivateUse1() ||
+      !d.HasKernel({device.type(), "NewGELUForward"}))
+    GTEST_SKIP();
+  ASSERT_TRUE(d.HasKernel({device.type(), "NewGELUBackward"}));
+  auto empty = MakeTensor({}, {0, 3}, device);
+  ExpectZeros(d.Call<Ptr>({device.type(), "NewGELUForward"}, empty), {0, 3});
+  ExpectZeros(d.Call<Ptr>({device.type(), "NewGELUBackward"}, empty, empty),
+              {0, 3});
+  constexpr int64_t width = 1025;
+  auto samples = Iota(3 * width + 1);
+  for (auto &x : samples) x = 7.15f * std::sin(x * .0361f);
+  const auto grad =
+      MakeTensor(Iota(3 * width, -1450.f), {width, 3}, device)->Transpose(0, 1);
+  for (auto dtype : {DataType::kFLOAT32, DataType::kBFLOAT16}) {
+    auto raw = MakeTensor(samples, {3 * width + 1}, device);
+    auto source = std::make_shared<Tensor>(raw->To(dtype))
+                      ->Narrow(0, 1, 3 * width)
+                      ->View({3, width});
+    if (dtype == DataType::kBFLOAT16)
+      EXPECT_FALSE(autograd::FusedNewGELU::Supports(*source));
+    auto evaluate = [&](bool hooked, const Ptr &dy) {
+      auto input = source->Detach()->RequiresGrad();
+      auto gelu = std::make_shared<nn::NewGELU>();
+      bool observed = false;
+      if (hooked)
+        gelu->RegisterBackwardPostHook(
+            [&](auto *, const auto &args, const auto &) {
+              EXPECT_EQ(args.size(), 2);
+              observed = true;
+            });
+      AutocastGuard ac(device.type(), DataType::kBFLOAT16);
+      if (dtype == DataType::kFLOAT32) ac.Disable();
+      EXPECT_FALSE(autograd::FusedNewGELU::Supports(*input->Transpose(0, 1)));
+      const auto y = (*gelu)({input})[0];
+      const bool used =
+          dynamic_cast<autograd::FusedNewGELU *>(y->grad_fn().get()) != nullptr;
+      EXPECT_EQ(used, !hooked && autograd::FusedNewGELU::Supports(*input));
+      EXPECT_EQ(y->Dtype(), DataType::kFLOAT32);
+      ac.Disable();
+      y->grad_fn()->ExecuteBackwardGraph(dy, y->output_idx());
+      EXPECT_EQ(hooked, observed);
+      auto dx = std::make_shared<Tensor>(input->grad()->To(DataType::kFLOAT32));
+      return std::make_pair(HostValues(y), HostValues(dx));
+    };
+    const auto low = std::make_shared<Tensor>(grad->To(DataType::kBFLOAT16));
+    for (const auto &dy : {grad, low})
+      EXPECT_EQ(evaluate(false, dy), evaluate(true, dy));
+  }
+}
+
+TEST_P(StridedOpsTest, MacaPackedSwiGLUPreservesGradientAndRoundedCast) {
+  const auto device = GetDevice();
+  auto &d = Dispatcher::Instance();
+  if (!device.IsPrivateUse1() ||
+      !d.HasKernel({device.type(), "MacaPackedSwiGLUForward"}))
+    GTEST_SKIP();
+  ASSERT_TRUE(d.HasKernel({device.type(), "MacaPackedSwiGLUBackward"}));
+  for (const int64_t width : {1, 257, 8192}) {
+    constexpr int64_t rows = 11;
+    const int64_t count = rows * width;
+    auto features = Iota(2 * count + 1);
+    auto upstream = Iota(count);
+    for (auto &x : features) x = std::sin(.943f * x) * 8.181f;
+    for (auto &x : upstream) x = std::cos(x * .734f) * 3.127f;
+    auto raw = MakeTensor(features, {2 * count + 1}, device);
+    auto storage = std::make_shared<Tensor>(raw->To(DataType::kBFLOAT16));
+    for (const int64_t offset : {0, 1}) {
+      auto input =
+          storage->Narrow(0, offset, 2 * count)->View({rows, 2 * width});
+      auto dy = MakeTensor(upstream, {rows, width}, device);
+      auto values = [](const Ptr &t) {
+        return HostValues(std::make_shared<Tensor>(t->To(DataType::kFLOAT32)));
+      };
+      auto y = d.Call<Ptr>({device.type(), "SwiGLUForward"}, input);
+      auto actual =
+          d.Call<Ptr>({device.type(), "MacaPackedSwiGLUForward"}, input);
+      EXPECT_EQ(actual->Dims(), y->Dims());
+      EXPECT_EQ(actual->Dtype(), y->Dtype());
+      EXPECT_EQ(values(actual), values(y));
+      auto full = d.Call<Ptr>({device.type(), "SwiGLUBackward"}, input, dy);
+      auto compact =
+          d.Call<Ptr>({device.type(), "MacaPackedSwiGLUBackward"}, input, dy);
+      EXPECT_EQ(compact->Dtype(), DataType::kBFLOAT16);
+      EXPECT_EQ(compact->Dims(), input->Dims());
+      auto rounded = std::make_shared<Tensor>(full->To(DataType::kBFLOAT16));
+      EXPECT_EQ(values(compact), values(rounded));
+      auto fn = std::make_shared<autograd::SwiGLU>();
+      auto x = input->Detach()->RequiresGrad();
+      auto outputs = fn->Apply({x});
+      auto grad = fn->Backward({dy});
+      EXPECT_EQ(grad[0]->Dtype(), DataType::kFLOAT32);
+      EXPECT_EQ(values(grad[0]), values(full));
+      EXPECT_EQ(values(outputs[0]), values(y));
+      EXPECT_EQ(HostValues(dy), upstream);
+    }
+  }
+}
+
 TEST_P(StridedOpsTest, ParameterGradientsPreserveWarpAndRowOrder) {
   const auto device = GetDevice();
   if (device.type() != Device::DeviceType::kCUDA) {
@@ -2759,8 +3337,11 @@ TEST_P(StridedOpsTest, RMSNormStridedRowsAndUpstreamGradientMatchAdjoint) {
 
 TEST_P(StridedOpsTest, RMSNormCachedAndPackedMatchStridedReductionOrder) {
   const auto device = GetDevice();
-  if (device.type() != Device::DeviceType::kCUDA) {
-    GTEST_SKIP() << "RMSNorm row caching requires CUDA";
+  if (!device.IsCUDA() &&
+      !(device.IsPrivateUse1() &&
+        Dispatcher::Instance().HasKernel(
+            {device.type(), "MacaStridedRMSNormForward"}))) {
+    GTEST_SKIP() << "No native strided RMSNorm";
   }
   constexpr int64_t rows = 129;
   for (int64_t c : {7, 127, 128, 260, 2048, 2049, 2052}) {
@@ -2798,8 +3379,11 @@ TEST_P(StridedOpsTest, RMSNormCachedAndPackedMatchStridedReductionOrder) {
 
 TEST_P(StridedOpsTest, RMSNormBroadcastAndSteppedWeightsNeedNoPack) {
   const auto device = GetDevice();
-  if (device.type() != Device::DeviceType::kCUDA) {
-    GTEST_SKIP() << "Native strided RMSNorm is available on CUDA";
+  if (!device.IsCUDA() &&
+      !(device.IsPrivateUse1() &&
+        Dispatcher::Instance().HasKernel(
+            {device.type(), "MacaStridedRMSNormForward"}))) {
+    GTEST_SKIP() << "No native strided RMSNorm";
   }
   auto base = MakeTensor({1.f, -1.f, 1.f}, {1, 3}, device)->RequiresGrad();
   auto x = base->Expand({257, 3});
@@ -3293,6 +3877,141 @@ TEST_P(StridedOpsTest, EmbeddingBackwardOutWritesOnlyStridedAlias) {
   EXPECT_EQ(HostValues(owner),
             std::vector<float>({-1.f, 3.f, -2.f, 4.f, -3.f, 0.f, -4.f, 0.f,
                                 -5.f, 6.f, -6.f, 8.f}));
+}
+
+TEST_P(StridedOpsTest, MacaSortedEmbeddingPreservesOccurrenceOrder) {
+  const auto device = GetDevice();
+  auto &dispatch = Dispatcher::Instance();
+  if (!device.IsPrivateUse1() ||
+      !dispatch.HasKernel({device.type(), "MacaSortedEmbeddingBackward"})) {
+    GTEST_SKIP() << "MACA sorted embedding is unavailable";
+  }
+  constexpr int64_t vocab = 29;
+  constexpr int64_t width = 37;
+  for (int64_t n : {1, 63, 257, 4097, 5120}) {
+    SCOPED_TRACE(n);
+    std::vector<float> ids(n);
+    std::vector<float> padded(n * (width + 2), -8.f);
+    std::vector<float> expected(vocab * width, 0.f);
+    for (int64_t row = 0; row < n; ++row) {
+      int64_t token = row % 3 == 0 ? 0 : row % (vocab - 1);
+      if (row % 71 == 2) token = -1;
+      if (row % 97 == 3) token = vocab;
+      ids[row] = static_cast<float>(token);
+      for (int64_t col = 0; col < width; ++col) {
+        const float g = std::sin(0.57f * row + 0.37f * col);
+        padded[row * (width + 2) + col + 1] = g;
+        if (0 <= token && token < vocab) expected[token * width + col] += g;
+      }
+    }
+    const auto input = std::make_shared<Tensor>(
+        MakeTensor(ids, {1, n}, device)->To(DataType::kINT64));
+    auto storage = MakeTensor(padded, {1, n, width + 2}, device);
+    auto dy = storage->Narrow(2, 1, width);
+    for (int i = 0; i < 2; ++i) {
+      auto dw =
+          dispatch.Call<Ptr>({device.type(), "MacaSortedEmbeddingBackward"},
+                             input, Shape{vocab, width}, dy);
+      EXPECT_EQ(dw->Dims(), (Shape{vocab, width}));
+      EXPECT_EQ(HostValues(dw), expected);
+    }
+    EXPECT_EQ(HostValues(storage), padded);
+  }
+}
+
+TEST_P(StridedOpsTest, MacaRowSoftmaxMatchesProviderNumeratorRounding) {
+  const auto device = GetDevice();
+  auto &dispatch = Dispatcher::Instance();
+  if (!device.IsPrivateUse1() ||
+      !dispatch.HasKernel({device.type(), "MacaRowSoftmaxForward"})) {
+    GTEST_SKIP() << "MACA row softmax is unavailable";
+  }
+  constexpr int64_t rows = 7;
+  for (int64_t width : {1, 7, 31, 32, 33, 63, 64}) {
+    SCOPED_TRACE(width);
+    std::vector<float> values(rows * width);
+    for (int64_t i = 0; i < rows * width; ++i) {
+      const auto row = i / width;
+      values[i] = (row % 3 == 0 && i % width > row)
+                      ? -1e30f
+                      : (row == 1 ? 48.f : 2.5f) * std::sin(0.243f * i);
+    }
+    auto x = MakeTensor(values, {rows, width}, device);
+    for (auto type : {DataType::kFLOAT32, DataType::kBFLOAT16}) {
+      SCOPED_TRACE(static_cast<int>(type));
+      if (type == DataType::kBFLOAT16)
+        x = std::make_shared<Tensor>(x->To(type));
+      auto ref =
+          dispatch.Call<Ptr>({device.type(), "SoftmaxForward"}, x, int64_t{-1});
+      auto y = dispatch.Call<Ptr>({device.type(), "MacaRowSoftmaxForward"}, x);
+      ASSERT_EQ(y->Dtype(), type);
+      EXPECT_EQ(y->Dims(), x->Dims());
+      if (type == DataType::kBFLOAT16) {
+        y = std::make_shared<Tensor>(y->To(DataType::kFLOAT32));
+        ref = std::make_shared<Tensor>(ref->To(DataType::kFLOAT32));
+      }
+      EXPECT_EQ(HostValues(y), HostValues(ref));
+    }
+  }
+}
+
+TEST_P(StridedOpsTest, MacaPairRoPEUsesTransposeInBackward) {
+  const auto device = GetDevice();
+  auto &dispatch = Dispatcher::Instance();
+  if (!device.IsPrivateUse1() ||
+      !dispatch.HasKernel({device.type(), "MacaPairRoPEForward"}) ||
+      !dispatch.HasKernel({device.type(), "MacaPairRoPEBackward"})) {
+    GTEST_SKIP() << "MACA rotary embedding is unavailable";
+  }
+  constexpr int64_t time = 3, batch = 2, heads = 3, width = 10;
+  const Shape shape{time, batch, heads, width};
+  std::vector<float> table((time + 1) * width);
+  for (size_t p = 0; p < table.size() / 2; ++p) {
+    table[2 * p] = std::cos(.351f * p);
+    table[2 * p + 1] = std::sin(.351f * p);
+  }
+  auto freqs = MakeTensor(table, {time + 1, width / 2, 2}, device);
+  auto input = Iota(time * batch * heads * width, -96.f);
+  auto x = MakeTensor(input, shape, device);
+  auto bf = std::make_shared<Tensor>(x->To(DataType::kBFLOAT16));
+  for (bool interleaved : {false, true}) {
+    SCOPED_TRACE(interleaved);
+    for (bool inverse : {false, true}) {
+      SCOPED_TRACE(inverse);
+      std::vector<float> expected(input.size());
+      for (int64_t row = 0; row < time * batch * heads; ++row) {
+        const int64_t offset = row / (batch * heads) * width;
+        for (int64_t j = 0; j < width / 2; ++j) {
+          const auto a = row * width + (interleaved ? 2 * j : j);
+          const auto b = a + (interleaved ? 1 : width / 2);
+          const float c = table[offset + 2 * j];
+          const float s = table[offset + 2 * j + 1] * (inverse ? -1.f : 1.f);
+          expected[a] = std::fma(-s, input[b], c * input[a]);
+          expected[b] = std::fma(c, input[b], s * input[a]);
+        }
+      }
+      const char *op = inverse ? "MacaPairRoPEBackward" : "MacaPairRoPEForward";
+      for (const auto &source : {x, bf}) {
+        auto out =
+            dispatch.Call<Ptr>({device.type(), op}, source, freqs, interleaved);
+        const auto type = inverse ? DataType::kFLOAT32 : source->Dtype();
+        ASSERT_EQ(out->Dtype(), type);
+        EXPECT_EQ(out->Dims(), shape);
+        if (type == DataType::kBFLOAT16) {
+          auto ref = std::make_shared<Tensor>(
+              MakeTensor(expected, shape, device)->To(type));
+          EXPECT_EQ(
+              HostValues(std::make_shared<Tensor>(out->To(DataType::kFLOAT32))),
+              HostValues(
+                  std::make_shared<Tensor>(ref->To(DataType::kFLOAT32))));
+        } else {
+          EXPECT_EQ(HostValues(out), expected);
+        }
+      }
+    }
+  }
+  EXPECT_EQ(HostValues(freqs), table);
+  EXPECT_EQ(HostValues(x), input);
 }
 
 INFINI_TRAIN_REGISTER_TEST(StridedOpsTest);

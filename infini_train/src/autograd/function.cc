@@ -31,6 +31,8 @@
 #include "infini_train/include/utils/precision_checker.h"
 #include "infini_train/include/view_mode.h"
 
+#include "infini_train/src/autograd/tensor_observers.h"
+
 namespace infini_train::autograd {
 
 namespace {
@@ -140,6 +142,10 @@ FunctionCtx::InputObserverGuard::~InputObserverGuard() {
   CHECK_EQ(tls_input_observers.size(), depth_)
       << "InputObserverGuard destroyed out of order";
   tls_input_observers.pop_back();
+}
+
+bool HasTensorObservers() {
+  return !tls_saved_tensor_hooks.empty() || !tls_input_observers.empty();
 }
 
 FunctionCtx::FunctionCtx() = default;

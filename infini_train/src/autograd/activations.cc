@@ -1,18 +1,24 @@
 #include "infini_train/include/autograd/activations.h"
 
+#include <cstdlib>
 #include <ostream>
+#include <string>
+#include <string_view>
 
 #include "glog/logging.h"
 
 #include "infini_train/include/autocast.h"
 #include "infini_train/include/autograd/linear.h"
+#include "infini_train/include/core/privateuse1_backend.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
+#include "infini_train/include/utils/precision_check_config.h"
 #include "infini_train/include/view_mode.h"
 
 #include "infini_train/src/autograd/cuda_options.h"
+#include "infini_train/src/autograd/tensor_observers.h"
 
 namespace infini_train::autograd {
 std::vector<std::shared_ptr<Tensor>> Sigmoid::Forward(
@@ -48,8 +54,19 @@ std::vector<std::shared_ptr<Tensor>> Sigmoid::Backward(
 bool FusedNewGELU::Supports(const Tensor &input) {
   static const bool enabled = ReadCudaOption("INFINITRAIN_CUDA_FUSED_GELU");
   const auto device = input.GetDevice().type();
-  if (!enabled || !IsStridedViewMode() || device != Device::DeviceType::kCUDA ||
-      !input.IsContiguous()) {
+  static const bool fused_maca = [] {
+    const auto *flag = std::getenv("INFINITRAIN_MACA_FUSED_GELU");
+    return flag && std::string_view(flag) == "1";
+  }();
+  const bool supported =
+      (device == Device::DeviceType::kCUDA && enabled) ||
+      (input.GetDevice().IsPrivateUse1() && fused_maca &&
+       core::GetPrivateUse1BackendName() == "maca" && !HasTensorObservers() &&
+       !input.pre_accumulate_grad_hook() &&
+       !input.post_accumulate_grad_hook() &&
+       utils::PrecisionCheckEnv::Instance().GetConfig().level ==
+           utils::PrecisionCheckLevel::kOff);
+  if (!supported || !IsStridedViewMode() || !input.IsContiguous()) {
     return false;
   }
 
@@ -98,6 +115,23 @@ std::vector<std::shared_ptr<Tensor>> FusedNewGELU::Backward(
       {x->GetDevice().type(), "NewGELUBackward"}, x, grad)};
 }
 
+namespace {
+bool PackedSwiGLU(const Tensor &x) {
+  static const bool active = [] {
+    const auto *value = std::getenv("INFINITRAIN_MACA_PACKED_SWIGLU");
+    return value && std::string_view(value) == "1";
+  }();
+  if (!active || !x.GetDevice().IsPrivateUse1() || !IsStridedViewMode() ||
+      !x.IsContiguous() || x.Dtype() != DataType::kBFLOAT16 ||
+      x.Dims().empty() || x.Dims().back() <= 0 || x.Dims().back() % 2 ||
+      !x.NumElements() || core::GetPrivateUse1BackendName() != "maca")
+    return false;
+  const auto kind = x.GetDevice().type();
+  return Dispatcher::Instance().HasKernel({kind, "MacaPackedSwiGLUForward"}) &&
+         Dispatcher::Instance().HasKernel({kind, "MacaPackedSwiGLUBackward"});
+}
+}  // namespace
+
 std::vector<std::shared_ptr<Tensor>> SwiGLU::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
@@ -107,6 +141,9 @@ std::vector<std::shared_ptr<Tensor>> SwiGLU::Forward(
       << "SwiGLU expects an even last dimension";
 
   auto device = input->GetDevice().type();
+  if (PackedSwiGLU(*input))
+    return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+        {device, "MacaPackedSwiGLUForward"}, input)};
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
       {device, "SwiGLUForward"}, input)};
 }
@@ -126,6 +163,14 @@ std::vector<std::shared_ptr<Tensor>> SwiGLU::Backward(
   const auto &grad_output = grad_outputs[0];
 
   auto device = input->GetDevice().type();
+  // Only a unique bias-free BF16 linear consumer may receive the rounded
+  // gradient. Other consumers, branches and hooks still observe FP32.
+  if (PackedSwiGLU(*input) && grad_output->Dtype() == DataType::kFLOAT32 &&
+      grad_output->GetDevice() == input->GetDevice() &&
+      grad_output->IsContiguous() &&
+      Linear::CanFuseBfloat16Cast(ExclusiveGradientDestination(0)))
+    return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+        {device, "MacaPackedSwiGLUBackward"}, input, grad_output)};
   if (device == Device::DeviceType::kCUDA &&
       input->Dtype() == DataType::kBFLOAT16 &&
       grad_output->Dtype() == DataType::kFLOAT32 &&

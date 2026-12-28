@@ -187,6 +187,13 @@ KernelProfile BuildKernelProfile(std::string_view kernel_name,
       kernel_name == "AccumulateGrad" || kernel_name == "AdamAccumulateGrad";
   profile.is_add_sub_backward =
       kernel_name == "AddBackward" || kernel_name == "SubBackward";
+  if (device_type == Device::DeviceType::kPrivateUse1 &&
+      (kernel_name == "MacaStridedRMSNormForward" ||
+       kernel_name == "MacaPlainRotaryForward" ||
+       kernel_name == "MacaPlainRotaryBackward" ||
+       kernel_name == "MacaStridedRMSNormBackward")) {
+    profile.strided_read = StridedReadPolicy::kNative;
+  }
   if (device_type == Device::DeviceType::kCUDA) {
     if (kernel_name == "StridedRMSNormForward" ||
         kernel_name == "StridedRMSNormBackward") {

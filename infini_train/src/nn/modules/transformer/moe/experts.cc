@@ -14,7 +14,9 @@
 #include "infini_train/include/nn/modules/transformer/mlp.h"
 #include "infini_train/include/nn/modules/transformer/moe/moe_utils.h"
 #include "infini_train/include/nn/modules/transformer/transformer_config.h"
+#include "infini_train/include/nn/parallel/global.h"
 #include "infini_train/include/tensor.h"
+#include "infini_train/include/view_mode.h"
 
 namespace infini_train::nn::moe {
 
@@ -49,19 +51,46 @@ std::vector<std::shared_ptr<Tensor>> SequentialMLP::Forward(
   const auto *tokens_per_expert_ptr =
       static_cast<const int64_t *>(tokens_per_expert->DataPtr());
 
+  // Expert rows are a partition. Preserve that structure for backward so the
+  // gradients can be concatenated once instead of scattering each expert into
+  // a separate full-size tensor. Counts can themselves be a strided CPU view.
+  std::vector<int64_t> sizes;
+  sizes.reserve(num_local_experts_);
+  int64_t remaining = permuted_input->Dims()[0];
+  for (int64_t i = 0; i < num_local_experts_; ++i) {
+    const int64_t count =
+        tokens_per_expert_ptr[i * tokens_per_expert->Strides()[0]];
+    CHECK_GE(count, 0);
+    CHECK_LE(count, remaining);
+    remaining -= count;
+    sizes.push_back(count);
+  }
+  CHECK_EQ(remaining, 0);
+  // Keep the independent gradient paths for sharded experts. Joining their
+  // gradients changes the scheduling of inter-rank communication.
+  const bool split =
+      IsStridedViewMode() && parallel::global::GetExpertParallelSize() == 1;
+  std::vector<std::shared_ptr<Tensor>> inputs, probs;
+  if (split && permuted_input->Dims()[0] > 0) {
+    inputs = permuted_input->SplitWithSizes(sizes, 0);
+    probs = permuted_probs->SplitWithSizes(sizes, 0);
+  }
   std::vector<std::shared_ptr<Tensor>> expert_outputs;
+  expert_outputs.reserve(num_local_experts_);
   int64_t start = 0;
   for (int64_t expert_idx = 0; expert_idx < num_local_experts_; ++expert_idx) {
-    const int64_t num_tokens_for_expert = tokens_per_expert_ptr[expert_idx];
+    const int64_t num_tokens_for_expert = sizes[expert_idx];
     const int64_t end = start + num_tokens_for_expert;
     if (num_tokens_for_expert == 0) {
       start = end;
       continue;
     }
 
-    auto expert_input = permuted_input->Slice(0, start, end);
+    auto expert_input =
+        split ? inputs[expert_idx] : permuted_input->Slice(0, start, end);
     auto expert_probs =
-        permuted_probs->Slice(0, start, end)->View({num_tokens_for_expert, 1});
+        (split ? probs[expert_idx] : permuted_probs->Slice(0, start, end))
+            ->View({num_tokens_for_expert, 1});
     auto expert_name =
         std::string(kExpertNamePrefix) + std::to_string(expert_idx);
     auto expert_output = (*modules_.at(expert_name))({expert_input})[0];

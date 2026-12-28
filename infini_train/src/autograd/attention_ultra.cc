@@ -420,6 +420,18 @@ Ptr ApplyRotation(const Ptr &input, const Ptr &rotation, bool transpose) {
        {input, d, rows * d}, {out, d, rows * d}, t);
   return out;
 }
+
+bool MacaPairRoPEEnabled(Device device) {
+  static const bool requested = [] {
+    const auto *v = std::getenv("INFINITRAIN_MACA_DIRECT_ROPE");
+    return v && std::string_view(v) == "1";
+  }();
+  if (!requested || !device.IsPrivateUse1() || !IsRoPEPrecisionFirstEnabled())
+    return false;
+  auto &d = Dispatcher::Instance();
+  return d.HasKernel({device.type(), "MacaPairRoPEForward"}) &&
+         d.HasKernel({device.type(), "MacaPairRoPEBackward"});
+}
 }  // namespace
 
 BatchedTRoPE::BatchedTRoPE(Ptr r_f32, Ptr r_bf16, Ptr freqs_cis,
@@ -438,14 +450,29 @@ Tensors BatchedTRoPE::Forward(const Tensors &inputs) {
       Dispatcher::Instance().HasKernel(
           {device.type(), "BatchedTRoPEForward"}) &&
       Dispatcher::Instance().HasKernel({device.type(), "BatchedTRoPEBackward"});
-  if (can_use_fused) {
+  const bool pair_rope =
+      !can_use_fused && freqs_cis_ && MacaPairRoPEEnabled(device) &&
+      freqs_cis_->Dims().size() == 3 && freqs_cis_->IsContiguous() &&
+      freqs_cis_->Dtype() == DataType::kFLOAT32 &&
+      freqs_cis_->GetDevice() == device && freqs_cis_->Dims()[2] == 2 &&
+      std::all_of(inputs.begin(), inputs.end(), [&](const auto &x) {
+        const auto &shape = x->Dims();
+        return shape.size() == 4 && x->GetDevice() == device &&
+               (x->Dtype() == DataType::kFLOAT32 ||
+                x->Dtype() == DataType::kBFLOAT16) &&
+               x->NumElements() > 0 && x->NumElements() <= INT_MAX &&
+               shape[0] <= 65535 && freqs_cis_->Dims()[0] >= shape[0] &&
+               shape[3] % 2 == 0 && freqs_cis_->Dims()[1] == shape[3] / 2;
+      });
+  if (can_use_fused || pair_rope) {
+    const char *op = pair_rope ? "MacaPairRoPEForward" : "BatchedTRoPEForward";
     used_fused_ = true;
     auto q = Dense(inputs[0]);
     auto k = Dense(inputs[1]);
-    auto q_out = Dispatcher::Instance().Call<Ptr>(
-        {device.type(), "BatchedTRoPEForward"}, q, freqs_cis_, interleaved_);
-    auto k_out = Dispatcher::Instance().Call<Ptr>(
-        {device.type(), "BatchedTRoPEForward"}, k, freqs_cis_, interleaved_);
+    auto q_out = Dispatcher::Instance().Call<Ptr>({device.type(), op}, q,
+                                                  freqs_cis_, interleaved_);
+    auto k_out = Dispatcher::Instance().Call<Ptr>({device.type(), op}, k,
+                                                  freqs_cis_, interleaved_);
     return {q_out, k_out};
   }
   used_fused_ = false;
@@ -491,9 +518,14 @@ Tensors BatchedTRoPE::Backward(const Tensors &grad_outputs) {
         return nullptr;
       }
       auto g = Dense(grad);
-      return Dispatcher::Instance().Call<Ptr>(
-          {g->GetDevice().type(), "BatchedTRoPEBackward"}, g, freqs,
-          interleaved_);
+      auto &dispatch = Dispatcher::Instance();
+      const auto device = g->GetDevice().type();
+      const bool standard =
+          dispatch.HasKernel({device, "BatchedTRoPEBackward"}) &&
+          dispatch.HasKernel({device, "BatchedTRoPEForward"});
+      const char *op =
+          standard ? "BatchedTRoPEBackward" : "MacaPairRoPEBackward";
+      return dispatch.Call<Ptr>({device, op}, g, freqs, interleaved_);
     };
     return {inverse(grad_outputs[0]), inverse(grad_outputs[1])};
   }

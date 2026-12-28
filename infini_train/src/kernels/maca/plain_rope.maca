@@ -1,0 +1,120 @@
+#include <algorithm>
+#include <cstdint>
+#include <limits>
+#include <memory>
+
+#include "glog/logging.h"
+
+#include "infini_train/include/core/runtime/device_guard.h"
+#include "infini_train/include/datatype.h"
+#include "infini_train/include/device.h"
+#include "infini_train/include/dispatcher.h"
+#include "infini_train/include/tensor.h"
+
+#include "runtime/maca_runtime_common.h"
+#include <common/maca_bfloat16.h>
+#include <mcr/mc_runtime.h>
+
+namespace infini_train::kernels::maca {
+namespace {
+using Ptr = std::shared_ptr<Tensor>;
+using BFloat = __maca_bfloat16;
+
+struct RotaryLayout {
+  int64_t batch;
+  int64_t time;
+  int64_t head;
+  int64_t channel;
+};
+
+__device__ inline float Widen(float x) { return x; }
+__device__ inline float Widen(BFloat x) { return __bfloat162float(x); }
+
+// A logical row is one batch/time pair. Independently address the parent
+// pitch and channel stride, including offsets already folded into DataPtr().
+// Mixed BF16/FP32 Mul promotes *before* multiplication. Keep the two products
+// rounded separately, just as in the ordinary Mul then Add/Sub graph.
+template <class T, bool Backward, bool Interleaved>
+__global__ void RotaryRows(const T *src, const float *table, float *out,
+                           RotaryLayout stride, int steps, int pairs,
+                           int half_width) {
+  const int row = blockIdx.x;
+  const int t = row % steps;
+  const int b = row / steps;
+  const int first = blockIdx.y * blockDim.x + threadIdx.x;
+  for (int p = first; p < pairs; p += gridDim.y * blockDim.x) {
+    const int h = p / half_width;
+    const int j = p % half_width;
+    const int left = Interleaved ? 2 * j : j;
+    const int gap = Interleaved ? 1 : half_width;
+    const int64_t base = b * stride.batch + t * stride.time + h * stride.head;
+    const float a = Widen(src[base + left * stride.channel]);
+    const float z = Widen(src[base + (left + gap) * stride.channel]);
+    const int theta = 2 * (t * half_width + j);
+    const float c = table[theta], s = table[theta + 1];
+    const int target = 2 * (row * pairs + h * half_width) + left;
+    if constexpr (Backward) {
+      out[target] = __fadd_rn(__fmul_rn(a, c), __fmul_rn(z, s));
+      out[target + gap] = __fadd_rn(__fmul_rn(-a, s), __fmul_rn(z, c));
+    } else {
+      out[target] = __fadd_rn(__fmul_rn(a, c), -__fmul_rn(z, s));
+      out[target + gap] = __fadd_rn(__fmul_rn(a, s), __fmul_rn(z, c));
+    }
+  }
+}
+template <bool Backward>
+Ptr Rotate(const Ptr &x, const Ptr &coeff, bool interleaved) {
+  const auto device = x->GetDevice();
+  CHECK(device.IsPrivateUse1() && coeff->GetDevice() == device);
+  CHECK(x->Dtype() == DataType::kFLOAT32 || x->Dtype() == DataType::kBFLOAT16);
+  CHECK(coeff->Dtype() == DataType::kFLOAT32 && coeff->IsContiguous());
+  const auto &dims = x->Dims();
+  CHECK_EQ(dims.size(), 4);
+  CHECK(x->NumElements() > 0 &&
+        x->NumElements() <= std::numeric_limits<int>::max());
+  CHECK_EQ(dims[3] % 2, 0);
+  CHECK_EQ(coeff->NumElements(), dims[1] * dims[3]);
+  const auto &s = x->Strides();
+  const RotaryLayout stride{s[0], s[1], s[2], s[3]};
+  core::DeviceGuard guard(device);
+  auto *current = dynamic_cast<core::maca::MacaStream *>(
+      core::GetDeviceGuardImpl(device.type())->GetStream(device));
+  CHECK(current);
+  auto out = std::make_shared<Tensor>(dims, DataType::kFLOAT32, device);
+  const int pairs = static_cast<int>(dims[2] * dims[3] / 2);
+  constexpr int lanes = 128;
+  const dim3 blocks(dims[0] * dims[1],
+                    std::min(65535, (pairs + lanes - 1) / lanes));
+  const auto *table = static_cast<const float *>(coeff->DataPtr());
+  auto *dest = static_cast<float *>(out->DataPtr());
+  auto launch = [&]<class T>(const T *data) {
+    if (interleaved) {
+      RotaryRows<T, Backward, true>
+          <<<blocks, lanes, 0, current->maca_stream()>>>(
+              data, table, dest, stride, dims[1], pairs, dims[3] / 2);
+    } else {
+      RotaryRows<T, Backward, false>
+          <<<blocks, lanes, 0, current->maca_stream()>>>(
+              data, table, dest, stride, dims[1], pairs, dims[3] / 2);
+    }
+  };
+  if (x->Dtype() == DataType::kBFLOAT16)
+    launch(static_cast<const BFloat *>(x->DataPtr()));
+  else
+    launch(static_cast<const float *>(x->DataPtr()));
+  CHECK_EQ(mcGetLastError(), mcSuccess);
+  return out;
+}
+
+Ptr ForwardRows(const Ptr &x, const Ptr &coeff, bool interleaved) {
+  return Rotate<false>(x, coeff, interleaved);
+}
+Ptr BackwardRows(const Ptr &dy, const Ptr &coeff, bool interleaved) {
+  return Rotate<true>(dy, coeff, interleaved);
+}
+}  // namespace
+REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, MacaPlainRotaryForward,
+                ForwardRows)
+REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, MacaPlainRotaryBackward,
+                BackwardRows)
+}  // namespace infini_train::kernels::maca

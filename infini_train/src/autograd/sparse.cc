@@ -153,6 +153,27 @@ std::vector<std::shared_ptr<Tensor>> Embedding::Backward(
     return {nullptr, std::move(grad_workspace_)};
   }
   grad_workspace_.reset();
+  static const bool sorted = [] {
+    const auto *flag = std::getenv("INFINITRAIN_MACA_SORTED_EMBED");
+    return flag && std::string_view(flag) == "1";
+  }();
+  if (sorted && IsStridedViewMode() && input->GetDevice().IsPrivateUse1() &&
+      grad_output && input->GetDevice() == grad_output->GetDevice() &&
+      input->Dtype() == DataType::kINT64 &&
+      grad_output->Dtype() == DataType::kFLOAT32 && weight_dims_.size() == 2 &&
+      weight_dims_[0] > 0 && weight_dims_[1] > 0 && input->NumElements() > 1 &&
+      input->NumElements() <= 65535 &&
+      grad_output->Dims().size() == input->Dims().size() + 1 &&
+      grad_output->Dims().back() == weight_dims_[1] &&
+      std::equal(input->Dims().begin(), input->Dims().end(),
+                 grad_output->Dims().begin()) &&
+      core::GetPrivateUse1BackendName() == "maca" &&
+      Dispatcher::Instance().HasKernel(
+          {device, "MacaSortedEmbeddingBackward"})) {
+    return {nullptr, Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+                         {device, "MacaSortedEmbeddingBackward"}, input,
+                         weight_dims_, grad_output)};
+  }
   if (auto stable = StableMacaEmbedding(input, weight_dims_, grad_output))
     return {nullptr, stable};
   auto grad_weight = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(

@@ -4,16 +4,20 @@
 #include <atomic>
 #include <climits>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <optional>
 #include <ostream>
+#include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include "glog/logging.h"
 
+#include "infini_train/include/core/privateuse1_backend.h"
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/core/runtime/runtime_common.h"
 #include "infini_train/include/datatype.h"
@@ -128,13 +132,29 @@ int64_t ForEachRun(const std::vector<int64_t> &sizes,
   return runs;
 }
 
-// Attempts a single-launch device StridedCopy kernel when registered by the
-// backend (e.g. CUDA). Backends that do not register StridedCopy (such as
-// unmodified InfiniTrain-Backends MACA) return false and keep PlanSlicePermute.
+// A provider's own StridedCopy remains available without any extra flags.
+// Only opt in to the supplemental MACA kernel in strided view mode.
+const char *CopyKernel(Device device) {
+  const auto &dispatcher = Dispatcher::Instance();
+  if (device.IsPrivateUse1() && IsStridedViewMode()) {
+    static const bool enabled = [] {
+      const char *flag = std::getenv("INFINITRAIN_MACA_STRIDED_COPY");
+      return flag && std::string_view(flag) == "1";
+    }();
+    if (enabled && core::GetPrivateUse1BackendName() == "maca" &&
+        dispatcher.HasKernel({device.type(), "MacaStridedCopy"})) {
+      return "MacaStridedCopy";
+    }
+  }
+  return dispatcher.HasKernel({device.type(), "StridedCopy"}) ? "StridedCopy"
+                                                              : nullptr;
+}
+
+// Unknown layouts and backends keep the original kernel decomposition.
 bool TryDeviceStridedCopy(Tensor &dst, const Tensor &src) {
   const Device device = dst.GetDevice();
-  if (device.type() == Device::DeviceType::kCPU ||
-      !Dispatcher::Instance().HasKernel({device.type(), "StridedCopy"})) {
+  const char *kernel = device.IsCPU() ? nullptr : CopyKernel(device);
+  if (!kernel) {
     return false;
   }
   const CoalescedLayout c =
@@ -158,8 +178,7 @@ bool TryDeviceStridedCopy(Tensor &dst, const Tensor &src) {
     params.src_strides[i] = c.strides[1][i];
   }
   core::DeviceGuard guard(device);
-  Dispatcher::Instance().Call<void>({device.type(), "StridedCopy"}, device,
-                                    params);
+  Dispatcher::Instance().Call<void>({device.type(), kernel}, device, params);
   return true;
 }
 
@@ -238,6 +257,12 @@ std::shared_ptr<Tensor> CopyDenseBroadcast(const Tensor &src) {
 // limits (MACA transform.maca enforces rank <= 8).
 std::shared_ptr<Tensor> DecomposeWithKernels(const Tensor &src,
                                              int64_t *dispatches) {
+  // The private provider's slice and transpose kernels only dispatch
+  // numeric types. Let MaterializeFresh use byte-exact spans for bool views,
+  // including a routing map narrowed to the local expert group.
+  if (src.GetDevice().IsPrivateUse1() && src.Dtype() == DataType::kBOOL) {
+    return nullptr;
+  }
   const auto plan = PlanSlicePermute(src.Dims(), src.Strides(),
                                      src.StorageOffset(), StorageNumel(src));
   if (!plan) {
@@ -285,8 +310,7 @@ std::shared_ptr<Tensor> MaterializeFresh(const Tensor &src, LayoutEvent event,
   int64_t dispatches = 0;
   const bool force_decomp = g_force_kernel_decomposition.load();
   if (!src.IsContiguous() && src.NumElements() > 0 && !force_decomp &&
-      device.type() != Device::DeviceType::kCPU &&
-      Dispatcher::Instance().HasKernel({device.type(), "StridedCopy"})) {
+      device.type() != Device::DeviceType::kCPU && CopyKernel(device)) {
     auto out = std::make_shared<Tensor>(src.Dims(), src.Dtype(), device);
     if (TryDeviceStridedCopy(*out, src)) {
       if (record_feedback) {

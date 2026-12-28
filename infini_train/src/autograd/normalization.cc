@@ -1,5 +1,7 @@
 #include "infini_train/include/autograd/normalization.h"
 
+#include <cstdlib>
+#include <string_view>
 #include <tuple>
 #include <utility>
 
@@ -14,29 +16,52 @@
 #include "infini_train/src/autograd/cuda_options.h"
 
 namespace infini_train::autograd {
+namespace {
+bool UseMacaNorm() {
+  static const bool enabled = [] {
+    const char *value = std::getenv("INFINITRAIN_MACA_RMSNORM");
+    return value && std::string_view(value) == "1";
+  }();
+  return enabled;
+}
+
+const char *RmsForwardName(Device device) {
+  return device.IsPrivateUse1() ? "MacaStridedRMSNormForward"
+                                : "StridedRMSNormForward";
+}
+
+const char *RmsBackwardName(Device device) {
+  return device.IsPrivateUse1() ? "MacaStridedRMSNormBackward"
+                                : "StridedRMSNormBackward";
+}
+}  // namespace
 
 StridedRMSNorm::StridedRMSNorm(float eps) : Function(kType), eps_(eps) {}
 
 bool StridedRMSNorm::Supports(const Tensor &input, const Tensor &weight) {
   static const bool enabled = ReadCudaOption("INFINITRAIN_CUDA_RMSNORM");
-  const auto device = input.GetDevice().type();
+  const auto device = input.GetDevice();
   const auto &shape = input.Dims();
-  return enabled && device == Device::DeviceType::kCUDA &&
-         IsStridedViewMode() && input.Dtype() == DataType::kFLOAT32 &&
+  return ((device.IsCUDA() && enabled) ||
+          (device.IsPrivateUse1() && UseMacaNorm())) &&
+         device == weight.GetDevice() && IsStridedViewMode() &&
+         input.Dtype() == DataType::kFLOAT32 &&
          weight.Dtype() == DataType::kFLOAT32 && input.NumElements() != 0 &&
          !shape.empty() && shape.size() <= kMaxRank &&
          weight.Dims().size() == 1 && weight.Dims()[0] == shape.back() &&
-         Dispatcher::Instance().HasKernel({device, "StridedRMSNormForward"}) &&
-         Dispatcher::Instance().HasKernel({device, "StridedRMSNormBackward"});
+         Dispatcher::Instance().HasKernel(
+             {device.type(), RmsForwardName(device)}) &&
+         Dispatcher::Instance().HasKernel(
+             {device.type(), RmsBackwardName(device)});
 }
 
 std::vector<std::shared_ptr<Tensor>> StridedRMSNorm::Forward(
     const std::vector<std::shared_ptr<Tensor>> &inputs) {
   CHECK_EQ(inputs.size(), 2);
   using Pair = std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>;
-  const auto device = inputs[0]->GetDevice().type();
+  const auto device = inputs[0]->GetDevice();
   const auto [output, mean_eps] = Dispatcher::Instance().Call<Pair>(
-      {device, "StridedRMSNormForward"}, inputs[0], inputs[1], eps_);
+      {device.type(), RmsForwardName(device)}, inputs[0], inputs[1], eps_);
   return {output, mean_eps};
 }
 
@@ -51,7 +76,7 @@ std::vector<std::shared_ptr<Tensor>> StridedRMSNorm::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
   const auto saved = ctx_.GetSavedTensors();
   CHECK_EQ(saved.size(), 3);
-  const auto device = saved[0]->GetDevice().type();
+  const auto device = saved[0]->GetDevice();
   auto dy = grad_outputs.at(0);
   CHECK(dy);
   if (dy->Dtype() != DataType::kFLOAT32) {
@@ -59,7 +84,8 @@ std::vector<std::shared_ptr<Tensor>> StridedRMSNorm::Backward(
   }
   using Pair = std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>;
   const auto [dx, dw] = Dispatcher::Instance().Call<Pair>(
-      {device, "StridedRMSNormBackward"}, saved[0], saved[1], saved[2], dy);
+      {device.type(), RmsBackwardName(device)}, saved[0], saved[1], saved[2],
+      dy);
   return {dx, dw};
 }
 

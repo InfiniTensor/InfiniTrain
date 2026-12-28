@@ -1,0 +1,99 @@
+#include <algorithm>
+#include <cstdint>
+#include <limits>
+#include <memory>
+#include <vector>
+
+#include <cub/device/device_radix_sort.cuh>
+
+#include "glog/logging.h"
+
+#include "infini_train/include/core/runtime/device_guard.h"
+#include "infini_train/include/datatype.h"
+#include "infini_train/include/device.h"
+#include "infini_train/include/dispatcher.h"
+#include "infini_train/include/tensor.h"
+
+#include "runtime/maca_runtime_common.h"
+#include <mcr/mc_runtime.h>
+
+namespace infini_train::kernels::maca {
+namespace {
+using Ptr = std::shared_ptr<Tensor>;
+
+__global__ void InitialPositions(int *positions, int count) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < count) positions[i] = i;
+}
+
+// The stable sort retains input order within each token. Each active block
+// owns one output row, and each column has exactly one FP32 accumulator.
+__global__ void AccumulateTokens(const int64_t *ids, const int *index,
+                                 const float *grad, float *out, int count,
+                                 int64_t vocab, int64_t width) {
+  const int begin = blockIdx.x;
+  const int64_t token = ids[begin];
+  if (token < 0 || token >= vocab || (begin && ids[begin - 1] == token)) return;
+  int end = begin + 1;
+  while (end < count && ids[end] == token) ++end;
+  for (int64_t c = threadIdx.x; c < width; c += blockDim.x) {
+    float total = 0.f;
+    for (int p = begin; p < end; ++p) total += grad[index[p] * width + c];
+    out[token * width + c] = total;
+  }
+}
+
+Ptr SortedEmbeddingBackward(const Ptr &ids, const std::vector<int64_t> &shape,
+                            const Ptr &grad) {
+  const auto device = ids->GetDevice();
+  CHECK(device.IsPrivateUse1() && grad->GetDevice() == device);
+  CHECK(ids->Dtype() == DataType::kINT64 &&
+        grad->Dtype() == DataType::kFLOAT32);
+  CHECK(ids->IsContiguous() && grad->IsContiguous());
+  CHECK_EQ(shape.size(), 2);
+  CHECK_GT(shape[0], 0);
+  CHECK_GT(shape[1], 0);
+  CHECK_LE(shape[0], std::numeric_limits<int64_t>::max() / shape[1] / 4);
+  CHECK_EQ(grad->Dims().size(), ids->Dims().size() + 1);
+  CHECK_EQ(grad->Dims().back(), shape[1]);
+  CHECK(
+      std::equal(ids->Dims().begin(), ids->Dims().end(), grad->Dims().begin()));
+  CHECK(ids->NumElements() > 0 && ids->NumElements() <= 65535);
+  core::DeviceGuard guard(device);
+  auto *current = dynamic_cast<core::maca::MacaStream *>(
+      core::GetDeviceGuardImpl(device.type())->GetStream(device));
+  CHECK(current);
+  const auto stream = current->maca_stream();
+  const int n = static_cast<int>(ids->NumElements());
+  auto result = std::make_shared<Tensor>(shape, DataType::kFLOAT32, device);
+  result->Fill(0);
+  Tensor tokens({n}, DataType::kINT64, device);
+  Tensor positions({n}, DataType::kINT32, device);
+  Tensor sorted({n}, DataType::kINT32, device);
+  auto *keys = static_cast<int64_t *>(tokens.DataPtr());
+  auto *order = static_cast<int *>(positions.DataPtr());
+  auto *indices = static_cast<int *>(sorted.DataPtr());
+  constexpr int lanes = 256;
+  InitialPositions<<<(n + lanes - 1) / lanes, lanes, 0, stream>>>(order, n);
+  CHECK_EQ(mcGetLastError(), mcSuccess);
+  size_t bytes = 0;
+  auto sort = [&](void *tmp) {
+    return cub::DeviceRadixSort::SortPairs(
+        tmp, bytes, static_cast<const int64_t *>(ids->DataPtr()), keys,
+        static_cast<const int *>(order), indices, n, 0, 64, stream);
+  };
+  CHECK_EQ(sort(nullptr), mcSuccess);
+  CHECK_LE(bytes, static_cast<size_t>(std::numeric_limits<int64_t>::max()));
+  Tensor temp({static_cast<int64_t>(std::max<size_t>(1, bytes))},
+              DataType::kUINT8, device);
+  CHECK_EQ(sort(temp.DataPtr()), mcSuccess);
+  AccumulateTokens<<<n, lanes, 0, stream>>>(
+      keys, indices, static_cast<const float *>(grad->DataPtr()),
+      static_cast<float *>(result->DataPtr()), n, shape[0], shape[1]);
+  CHECK_EQ(mcGetLastError(), mcSuccess);
+  return result;
+}
+}  // namespace
+REGISTER_KERNEL(Device::DeviceType::kPrivateUse1, MacaSortedEmbeddingBackward,
+                SortedEmbeddingBackward)
+}  // namespace infini_train::kernels::maca
