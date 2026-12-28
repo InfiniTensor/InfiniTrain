@@ -5,6 +5,8 @@
 `GemmPlanner`（零拷贝 strided `Linear` / `Matmul` / `BMM`）、分布式通信边界连续性守卫以及 **Path A-Ultra**
 端到端 Transformer 无搬运注意力架构的设计、PyTorch 行为对照与显式验证边界。
 
+[复测记录与开关](view_stride_validation.md)列出了当前钩子回归、早期硬件结果、未通过的配置和可复现范围。
+
 ## 1. 整体架构一图
 
 ```
@@ -113,7 +115,7 @@
 3. **Qwen3 `qk_layernorm` 完整保留**：若 `config_.qk_layernorm` 为真，在 `SplitQKVLinear` 之后、`BatchedTRoPE` 之前执行 `kQNormLayerName` / `kKNormLayerName`；在非 Path A-Ultra 回退路径下使用 `Reshape` 处理打包 QKV 切片的非连续视图。
 4. **`BatchedTRoPE`（默认 Precision-First FP32 精确伴随）**：预构建精确 `seq_len` 的块正交旋转矩阵 `R_f32[T, D, D]`（`T = D = 64` 时约 1.5 MiB，容量 8 的有界 FIFO 设备缓存，缓存键绑定 `freqs_cis` 存储身份、偏移与版本号，发布前同步流并调用 `MarkReadOnly()` 防止外部修改或重绑污染缓存，返回零拷贝只读 `Detach()` 视图）。`BatchedTRoPE::SetupContext` 将实际使用的旋转矩阵经 `SaveForBackward` 纳入版本校验，即使调用方传入自定义可变旋转矩阵，前反向间原地修改或 `SetData` 重绑亦会被拒绝；默认 FP32 路径保证精确伴随 `dQ = dY R^T`，实验性 `INFINITRAIN_ROPE_FP32=0` 路径反向同样使用与前向一致的 BF16 量化矩阵升精度伴随。
 5. **`InterleavedGqaQK` & `InterleavedGqaPV`**：利用大 LD（`ld = B·H·D` / `B·G·D`）与组步长（`stride = R·D` / `D`）直接在 `[T, B, H, D]` / `[T, B, G, D]` 布局上执行 GQA 注意力，多重复组反向（`R > 1`）各重复份以 `beta = 0` 计算后通过 FP32 `AccumulateGrad` 精确规约（消除大 LD 混合精度 `beta = 1` 尾声舍入漂移），无需 `Transpose(1, 2)` 与 `RepeatKVHeads`，打分张量 `[R, B·G, T, T]` 天然连续直通 `MaskForward` 与 `SoftmaxForward`。
-6. **自动安全回退与成本模型门控**：`c_attn` 注册了局部前/反向 Hook、`GlobalModuleHookRegistry` 存在活跃全局 Hook（含 `PrecisionChecker`）、LoRA 包装投影、Context Parallel（CP > 1）、Sequence Parallel、MoE FFN、KV Cache、无 `Gemm` 内核的设备，以及小批量带偏置非 RoPE/非 GQA 的 BF16 MHA（`B·T ≤ 512`）自动走标准步长路径（配合 `Matmul` 单次物化缓存消除反向重复拷贝，保持小批量 BF16 精确数值对齐）。
+6. **钩子与回退**　切换为序列优先布局前，逐层调用 `HasHooksInSubtree()`。层本身或其任意已注册子模块有活跃的前向或反向钩子时，整段保留批次优先布局。钩子移除后留下的空槽不影响下次判断。全局钩子、上下文并行、序列并行、MoE、KV 缓存、Flash Attention 和缺少 `Gemm` 的设备同样回退。LoRA 默认使用原实现，只有显式开启 `INFINITRAIN_PACKED_LORA=1`、单路 TP 且投影尚未合并时才允许进入候选路径。小批量 BF16 的特殊条件见 `CanUseChunkUltra`。
 
 ## 6. Stage-A 内核布局守卫、物化引擎与 `LayoutFeedback`
 
