@@ -153,7 +153,12 @@ std::shared_ptr<Tensor> MeanBackward(const std::shared_ptr<Tensor> &grad_output,
 
 std::shared_ptr<Tensor> SumForward(const std::shared_ptr<Tensor> &input,
                                    const int64_t dim, const bool keep_dim) {
-  return ReduceOpForward(input, dim, keep_dim,
+  // ReduceOpForward reads float storage even when autocast is disabled.
+  const auto values =
+      input->Dtype() == DataType::kFLOAT32
+          ? input
+          : std::make_shared<Tensor>(input->To(DataType::kFLOAT32));
+  return ReduceOpForward(values, dim, keep_dim,
                          [](const float *data, int64_t len, int64_t stride) {
                            float sum = 0.0f;
                            for (int64_t i = 0; i < len; ++i) {

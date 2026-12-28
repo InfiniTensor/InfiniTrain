@@ -107,8 +107,9 @@ std::shared_ptr<Tensor> TransposeForward(const std::shared_ptr<Tensor> &input,
   auto output =
       std::make_shared<Tensor>(out_dims, input->Dtype(), input->GetDevice());
 
-  const float *in_ptr = static_cast<const float *>(input->DataPtr());
-  float *out_ptr = static_cast<float *>(output->DataPtr());
+  const size_t item_size = kDataTypeToSize.at(input->Dtype());
+  const auto *in_ptr = static_cast<const uint8_t *>(input->DataPtr());
+  auto *out_ptr = static_cast<uint8_t *>(output->DataPtr());
 
   // compute strides of in_dims and out_dims
   std::vector<int64_t> in_strides(in_dims.size(), 1);
@@ -136,7 +137,8 @@ std::shared_ptr<Tensor> TransposeForward(const std::shared_ptr<Tensor> &input,
       out_idx += in_index[i] * out_strides[i];
     }
 
-    out_ptr[out_idx] = in_ptr[idx];
+    std::memcpy(out_ptr + out_idx * item_size, in_ptr + idx * item_size,
+                item_size);
   }
 
   return output;

@@ -9,6 +9,7 @@
 
 #include "glog/logging.h"
 
+#include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
@@ -193,8 +194,13 @@ std::vector<std::shared_ptr<Tensor>> Expand::Backward(
     }
     return {result};
   }
+  const auto dtype = grad->Dtype();
   for (const auto dim : reduce_dims_) {
     grad = grad->Sum(dim, /*keep_dim=*/true);
+  }
+  // CPU Sum accumulates in FP32. Round only after reducing every axis.
+  if (grad->Dtype() != dtype) {
+    grad = std::make_shared<Tensor>(grad->To(dtype));
   }
   return {grad->View(input_dims_)};
 }
@@ -326,15 +332,23 @@ std::vector<std::shared_ptr<Tensor>> Split::Backward(
                    [](const auto &grad) { return grad != nullptr; });
   CHECK(first != grad_outputs.end());
   const auto device = (*first)->GetDevice();
+  // All blocks must have the same element width before concatenation.
+  auto dtype = (*first)->Dtype();
+  for (const auto &grad : grad_outputs) {
+    if (grad && grad->Dtype() != dtype) {
+      dtype = PromoteDataTypes(dtype, grad->Dtype());
+    }
+  }
   auto gradients = grad_outputs;
   for (size_t index = 0; index < gradients.size(); ++index) {
     if (!gradients[index]) {
       auto shape = input_dims_;
       const int64_t start = static_cast<int64_t>(index) * split_size_;
       shape[dim_] = std::min(split_size_, input_dims_[dim_] - start);
-      gradients[index] =
-          std::make_shared<Tensor>(shape, (*first)->Dtype(), device);
+      gradients[index] = std::make_shared<Tensor>(shape, dtype, device);
       gradients[index]->Fill(0.0f);
+    } else if (gradients[index]->Dtype() != dtype) {
+      gradients[index] = std::make_shared<Tensor>(gradients[index]->To(dtype));
     }
   }
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(

@@ -13,6 +13,7 @@
 
 #include "gtest/gtest.h"
 
+#include "infini_train/include/autocast.h"
 #include "infini_train/include/autograd/linear.h"
 #include "infini_train/include/autograd/normalization.h"
 #include "infini_train/include/datatype.h"
@@ -131,6 +132,34 @@ TEST_P(TensorOpTest, StridedSliceSharesStorageAndFillUsesStrides) {
   test::ExpectTensorFloatEqual(input, {1, 0, 0, 4, 5, 0, 0, 8});
 }
 
+TEST_P(TensorOpTest, SliceBackwardAccumulatesOverlappingBF16Gradients) {
+  AutocastGuard guard(AutocastContext{});
+  const auto input = std::make_shared<Tensor>(
+      std::vector<int64_t>{2, 5}, DataType::kBFLOAT16, GetDevice(), true);
+  constexpr float values[] = {1, -2, 3, 8};
+  const auto seed = std::make_shared<Tensor>(values, std::vector<int64_t>{2, 2},
+                                             DataType::kFLOAT32, GetDevice());
+  const auto gradient = std::make_shared<Tensor>(seed->To(DataType::kBFLOAT16));
+
+  const auto first = input->Slice(1, 0, 4, 2);
+  ASSERT_FALSE(first->IsContiguous());
+  first->Backward(gradient);
+  ASSERT_NE(input->grad(), nullptr);
+  ASSERT_EQ(input->grad()->Dtype(), DataType::kBFLOAT16);
+  test::ExpectTensorFloatEqual(
+      std::make_shared<Tensor>(input->grad()->To(DataType::kFLOAT32)),
+      {1, 0, -2, 0, 0, 3, 0, 8, 0, 0});
+
+  const auto second = input->Slice(1, 2, 5, 2);
+  ASSERT_FALSE(second->IsContiguous());
+  second->Backward(gradient);
+  ASSERT_NE(input->grad(), nullptr);
+  ASSERT_EQ(input->grad()->Dtype(), DataType::kBFLOAT16);
+  test::ExpectTensorFloatEqual(
+      std::make_shared<Tensor>(input->grad()->To(DataType::kFLOAT32)),
+      {1, 0, -1, 0, -2, 3, 0, 11, 0, 8});
+}
+
 TEST_P(TensorOpTest, ContiguousBackwardRestoresTransposeGradientOrder) {
   const auto input = std::make_shared<Tensor>(std::vector<int64_t>{2, 3},
                                               DataType::kFLOAT32, GetDevice(),
@@ -212,6 +241,25 @@ TEST_P(TensorOpTest, ExpandSharesStorageAndReducesGradients) {
   gradient->Fill(2.0f);
   expanded->Backward(gradient);
   test::ExpectTensorFloatEqual(input->grad(), {16, 16, 16});
+}
+
+TEST_P(TensorOpTest, ExpandBackwardReducesBF16Gradients) {
+  AutocastGuard guard(AutocastContext{});
+  const auto input = std::make_shared<Tensor>(
+      std::vector<int64_t>{1, 2}, DataType::kBFLOAT16, GetDevice(), true);
+  const auto expanded = input->Expand({2, 2});
+  ASSERT_EQ(expanded->Dtype(), DataType::kBFLOAT16);
+
+  constexpr float values[] = {1, -2, 3, 8};
+  const auto seed = std::make_shared<Tensor>(values, expanded->Dims(),
+                                             DataType::kFLOAT32, GetDevice());
+  expanded->Backward(std::make_shared<Tensor>(seed->To(DataType::kBFLOAT16)));
+
+  ASSERT_NE(input->grad(), nullptr);
+  EXPECT_EQ(input->grad()->Dims(), input->Dims());
+  ASSERT_EQ(input->grad()->Dtype(), DataType::kBFLOAT16);
+  test::ExpectTensorFloatEqual(
+      std::make_shared<Tensor>(input->grad()->To(DataType::kFLOAT32)), {4, 6});
 }
 
 TEST_P(TensorOpTest, PermuteAndChunkPreserveStorage) {
@@ -538,6 +586,24 @@ TEST_P(TensorOpTest, StrideFeedbackTracksDirectAndFallbackModes) {
   fallback_t->Backward(grad);
   test::ExpectTensorFloatEqual(fallback_input->grad(), {1, 3, 5, 2, 4, 6});
 
+  // The legacy CPU path copies storage, including two-byte BF16 elements.
+  if (GetDevice().type() == Device::DeviceType::kCPU) {
+    AutocastGuard no_autocast(AutocastContext{});
+    const auto bf16 = std::make_shared<Tensor>(input->To(DataType::kBFLOAT16));
+    bf16->set_requires_grad(true);
+    const auto column = bf16->Transpose(0, 1)->Slice(1, 0, 1);
+    const auto parts = column->Split(2, 0);
+    ASSERT_EQ(parts.size(), 2);
+    ASSERT_EQ(parts[0]->Dtype(), DataType::kBFLOAT16);
+    test::ExpectTensorFloatEqual(
+        std::make_shared<Tensor>(parts[0]->To(DataType::kFLOAT32)), {1, 2});
+    parts[1]->Backward(parts[1]->Detach());
+    ASSERT_NE(bf16->grad(), nullptr);
+    test::ExpectTensorFloatEqual(
+        std::make_shared<Tensor>(bf16->grad()->To(DataType::kFLOAT32)),
+        {0, 0, 3, 0, 0, 0});
+  }
+
   const auto fallback_records = feedback.SnapshotRecords();
   const bool found_legacy = std::any_of(
       fallback_records.begin(), fallback_records.end(), [](const auto &rec) {
@@ -692,14 +758,39 @@ TEST_P(TensorOpTest, SplitSharesStorageAndBackpropagatesWithUnusedBranch) {
   test::ExpectTensorFloatEqual(splits[1]->Contiguous(), {3, 4, 8, 9});
   test::ExpectTensorFloatEqual(splits[2]->Contiguous(), {5, 10});
 
-  // Backpropagate only through splits[0] (referenced twice) and splits[2];
-  // splits[1] is unused and must receive zero gradients.
+  // Only splits[0] contributes, twice. Both unused parts receive zeros.
   const auto y0 = splits[0]->Add(splits[0]);
   const auto g0 =
       std::make_shared<Tensor>(y0->Dims(), DataType::kFLOAT32, GetDevice());
   g0->Fill(1.0f);
   y0->Backward(g0);
   test::ExpectTensorFloatEqual(input->grad(), {2, 2, 0, 0, 0, 2, 2, 0, 0, 0});
+}
+
+TEST_P(TensorOpTest, SplitBackwardRestoresBF16Gradients) {
+  AutocastGuard guard(AutocastContext{});
+  const auto check = [&](size_t index, const std::vector<float> &values,
+                         const std::vector<float> &expected) {
+    const auto input = std::make_shared<Tensor>(
+        std::vector<int64_t>{2, 5}, DataType::kBFLOAT16, GetDevice(), true);
+    const auto parts = input->Split(2, 1);
+    ASSERT_EQ(parts.size(), 3);
+    ASSERT_EQ(parts[index]->Dtype(), DataType::kBFLOAT16);
+    ASSERT_EQ(parts[index]->NumElements(), values.size());
+    const auto seed = std::make_shared<Tensor>(
+        values.data(), parts[index]->Dims(), DataType::kFLOAT32, GetDevice());
+    parts[index]->Backward(
+        std::make_shared<Tensor>(seed->To(DataType::kBFLOAT16)));
+
+    ASSERT_NE(input->grad(), nullptr);
+    EXPECT_EQ(input->grad()->Dims(), input->Dims());
+    ASSERT_EQ(input->grad()->Dtype(), DataType::kBFLOAT16);
+    test::ExpectTensorFloatEqual(
+        std::make_shared<Tensor>(input->grad()->To(DataType::kFLOAT32)),
+        expected);
+  };
+  check(0, {1, -2, 3, 8}, {1, -2, 0, 0, 0, 3, 8, 0, 0, 0});
+  check(2, {5, -6}, {0, 0, 0, 0, 5, 0, 0, 0, 0, -6});
 }
 
 TEST_P(TensorOpTest, ViewAndExpandRejectIncompatibleShapes) {

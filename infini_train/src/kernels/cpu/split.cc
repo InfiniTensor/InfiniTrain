@@ -1,3 +1,4 @@
+#include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -6,6 +7,7 @@
 #include <memory>
 #include <numeric>
 #include <ostream>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -17,6 +19,29 @@
 #include "infini_train/include/tensor.h"
 
 namespace infini_train::kernels::cpu {
+namespace {
+// Copy a block of a contiguous tensor along dim. Offsets are in bytes.
+void CopySplitBlock(const Tensor &src, Tensor &dst, int dim, int64_t src_start,
+                    int64_t dst_start, int64_t length) {
+  CHECK(src.Dtype() == dst.Dtype());
+  if (src.NumElements() == 0 || dst.NumElements() == 0) {
+    return;
+  }
+  const auto &dims = src.Dims();
+  const size_t outer = std::accumulate(dims.begin(), dims.begin() + dim,
+                                       size_t{1}, std::multiplies<size_t>());
+  const size_t row_bytes = std::accumulate(dims.begin() + dim + 1, dims.end(),
+                                           kDataTypeToSize.at(src.Dtype()),
+                                           std::multiplies<size_t>());
+  const auto *from = static_cast<const uint8_t *>(src.DataPtr());
+  auto *to = static_cast<uint8_t *>(dst.DataPtr());
+  for (size_t n = 0; n < outer; ++n) {
+    memcpy(to + (n * dst.Dims()[dim] + dst_start) * row_bytes,
+           from + (n * dims[dim] + src_start) * row_bytes, length * row_bytes);
+  }
+}
+}  // namespace
+
 std::vector<std::shared_ptr<Tensor>> SplitForward(
     const std::shared_ptr<Tensor> &input, int64_t split_size, int dim) {
   CHECK_GT(split_size, 0);
@@ -28,24 +53,9 @@ std::vector<std::shared_ptr<Tensor>> SplitForward(
   for (int64_t start = 0; start < input_dims[dim]; start += split_size) {
     auto output_dims = input_dims;
     output_dims[dim] = std::min(split_size, input_dims[dim] - start);
-    auto output = std::make_shared<Tensor>(output_dims, DataType::kFLOAT32);
-    // TODO(dcj): Support shared buffer when stride is enabled later.
-    const int64_t N =
-        std::accumulate(input_dims.begin(), input_dims.begin() + dim, 1,
-                        std::multiplies<int64_t>());
-    const int64_t W =
-        std::accumulate(input_dims.begin() + dim + 1, input_dims.end(), 1,
-                        std::multiplies<int64_t>());
-    for (int64_t n = 0; n < N; ++n) {
-      // out[0:N, :, 0:W] = in[0:N, start:end, 0:W]
-      const int64_t H_in = input_dims[dim];
-      const int64_t H_out = output_dims[dim];
-      const int64_t end = std::min(start + split_size, input_dims[dim]);
-      memcpy(static_cast<float *>(output->DataPtr()) + n * H_out * W,
-             static_cast<const float *>(input->DataPtr()) + n * H_in * W +
-                 start * W,
-             (end - start) * W * sizeof(float));
-    }
+    auto output = std::make_shared<Tensor>(output_dims, input->Dtype(),
+                                           input->GetDevice());
+    CopySplitBlock(*input, *output, dim, start, 0, output_dims[dim]);
     outputs.push_back(std::move(output));
   }
   return outputs;
@@ -60,33 +70,17 @@ std::shared_ptr<Tensor> SplitBackward(
   CHECK_EQ(grad_outputs.size(),
            (input_dims[dim] + split_size - 1) / split_size);
 
-  auto grad_input = std::make_shared<Tensor>(input_dims, DataType::kFLOAT32);
-  grad_input->Fill(0.0);
+  CHECK(!grad_outputs.empty());
+  const auto &first = grad_outputs.front();
+  auto grad_input =
+      std::make_shared<Tensor>(input_dims, first->Dtype(), first->GetDevice());
   for (int64_t start = 0, idx = 0; start < input_dims[dim];
        start += split_size, ++idx) {
     auto output_dims = input_dims;
     output_dims[dim] = std::min(split_size, input_dims[dim] - start);
     const auto &grad_output = grad_outputs[idx];
-    for (int dim_idx = 0; dim_idx < grad_input->Dims().size(); ++dim_idx) {
-      CHECK_EQ(output_dims[dim_idx], grad_output->Dims()[dim_idx]);
-    }
-    // TODO(dcj): Support shared buffer when stride is enabled later.
-    const int64_t N =
-        std::accumulate(input_dims.begin(), input_dims.begin() + dim, 1,
-                        std::multiplies<int64_t>());
-    const int64_t W =
-        std::accumulate(input_dims.begin() + dim + 1, input_dims.end(), 1,
-                        std::multiplies<int64_t>());
-    for (int64_t n = 0; n < N; ++n) {
-      // grad_input[0:N, start:end, 0:W] = grad_output[0:N, :, 0:W]
-      const int64_t H_in = input_dims[dim];
-      const int64_t H_out = output_dims[dim];
-      const int64_t end = std::min(start + split_size, input_dims[dim]);
-      memcpy(static_cast<float *>(grad_input->DataPtr()) + n * H_in * W +
-                 start * W,
-             static_cast<const float *>(grad_output->DataPtr()) + n * H_out * W,
-             (end - start) * W * sizeof(float));
-    }
+    CHECK(output_dims == grad_output->Dims());
+    CopySplitBlock(*grad_output, *grad_input, dim, 0, start, output_dims[dim]);
   }
   return grad_input;
 }
