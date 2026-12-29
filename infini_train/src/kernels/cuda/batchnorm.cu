@@ -724,13 +724,14 @@ __device__ __forceinline__ void BwdInputVecPairStream(
 // shifted-sum stats + running stat update, and streams normalized+activated
 // output back from SMEM (cuts launches 2-3x -> 1 and global reads 2x -> 1).
 template <typename T, typename TParam, int kActKind>
-__global__ void BatchNorm2dForwardSinglePassSmemKernel(
-    const T *__restrict__ x, const TParam *__restrict__ gamma,
-    const TParam *__restrict__ beta, float *__restrict__ save_mean,
-    float *__restrict__ save_invstd, float *__restrict__ running_mean,
-    float *__restrict__ running_var, T *__restrict__ y, int64_t n, int64_t c,
-    int64_t hw, FastDivMod vec_hw_dm, uint32_t total_vecs, float momentum,
-    float eps) {
+__global__ void __launch_bounds__(kBlockSize)
+    BatchNorm2dForwardSinglePassSmemKernel(
+        const T *__restrict__ x, const TParam *__restrict__ gamma,
+        const TParam *__restrict__ beta, float *__restrict__ save_mean,
+        float *__restrict__ save_invstd, float *__restrict__ running_mean,
+        float *__restrict__ running_var, T *__restrict__ y, int64_t n,
+        int64_t c, int64_t hw, FastDivMod vec_hw_dm, uint32_t total_vecs,
+        float momentum, float eps) {
   static_assert(VecTraits<T>::kVec > 1,
                 "Single-pass SMEM BN requires vectorized type");
   constexpr int kVec = VecTraits<T>::kVec;
@@ -738,25 +739,48 @@ __global__ void BatchNorm2dForwardSinglePassSmemKernel(
   __shared__ float s_scale_bias[2];
 
   const int64_t ch = blockIdx.x;
+  const int64_t vec_hw = hw / kVec;
   const float ref = common::cuda::Cast<float>(x[ch * hw]);
   float local_sum = 0.0f;
   float local_sum_sq = 0.0f;
 
-  for (uint32_t idx = threadIdx.x; idx < total_vecs; idx += kBlockSize) {
-    uint32_t ni = 0;
-    uint32_t v = 0;
-    vec_hw_dm.DivMod(idx, ni, v);
-    const int64_t off = (static_cast<int64_t>(ni) * c + ch) * hw +
-                        static_cast<int64_t>(v) * kVec;
-    const uint4 raw = *reinterpret_cast<const uint4 *>(x + off);
-    s_x_raw[idx] = raw;
-    float vals[kVec];
-    VecTraits<T>::Load(reinterpret_cast<const T *>(&raw), vals);
+  if (vec_hw >= kWarpSize) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & (kWarpSize - 1);
+    for (int64_t ni = warp_id; ni < n; ni += kNumWarps) {
+      const int64_t row_off = (ni * c + ch) * hw;
+      const uint32_t smem_row = static_cast<uint32_t>(ni * vec_hw);
+      for (int64_t v = lane; v < vec_hw; v += kWarpSize) {
+        const uint4 raw =
+            *reinterpret_cast<const uint4 *>(x + row_off + v * kVec);
+        s_x_raw[smem_row + static_cast<uint32_t>(v)] = raw;
+        float vals[kVec];
+        VecTraits<T>::Load(reinterpret_cast<const T *>(&raw), vals);
 #pragma unroll
-    for (int i = 0; i < kVec; ++i) {
-      const float d = vals[i] - ref;
-      local_sum += d;
-      local_sum_sq = fmaf(d, d, local_sum_sq);
+        for (int i = 0; i < kVec; ++i) {
+          const float d = vals[i] - ref;
+          local_sum += d;
+          local_sum_sq = fmaf(d, d, local_sum_sq);
+        }
+      }
+    }
+  } else {
+    for (uint32_t idx = threadIdx.x; idx < total_vecs; idx += kBlockSize) {
+      uint32_t ni = 0;
+      uint32_t v = 0;
+      vec_hw_dm.DivMod(idx, ni, v);
+      const int64_t off = (static_cast<int64_t>(ni) * c + ch) * hw +
+                          static_cast<int64_t>(v) * kVec;
+      const uint4 raw = *reinterpret_cast<const uint4 *>(x + off);
+      s_x_raw[idx] = raw;
+      float vals[kVec];
+      VecTraits<T>::Load(reinterpret_cast<const T *>(&raw), vals);
+#pragma unroll
+      for (int i = 0; i < kVec; ++i) {
+        const float d = vals[i] - ref;
+        local_sum += d;
+        local_sum_sq = fmaf(d, d, local_sum_sq);
+      }
     }
   }
 
@@ -782,15 +806,30 @@ __global__ void BatchNorm2dForwardSinglePassSmemKernel(
   const float scale = s_scale_bias[0];
   const float bias_eff = s_scale_bias[1];
 
-  for (uint32_t idx = threadIdx.x; idx < total_vecs; idx += kBlockSize) {
-    uint32_t ni = 0;
-    uint32_t v = 0;
-    vec_hw_dm.DivMod(idx, ni, v);
-    const int64_t off = (static_cast<int64_t>(ni) * c + ch) * hw +
-                        static_cast<int64_t>(v) * kVec;
-    const uint4 raw = s_x_raw[idx];
-    ApplyVecPairStream<T, kActKind>(reinterpret_cast<const T *>(&raw), y + off,
-                                    scale, bias_eff);
+  if (vec_hw >= kWarpSize) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & (kWarpSize - 1);
+    for (int64_t ni = warp_id; ni < n; ni += kNumWarps) {
+      const int64_t row_off = (ni * c + ch) * hw;
+      const uint32_t smem_row = static_cast<uint32_t>(ni * vec_hw);
+      for (int64_t v = lane; v < vec_hw; v += kWarpSize) {
+        const uint4 raw = s_x_raw[smem_row + static_cast<uint32_t>(v)];
+        ApplyVecPairStream<T, kActKind>(reinterpret_cast<const T *>(&raw),
+                                        y + row_off + v * kVec, scale,
+                                        bias_eff);
+      }
+    }
+  } else {
+    for (uint32_t idx = threadIdx.x; idx < total_vecs; idx += kBlockSize) {
+      uint32_t ni = 0;
+      uint32_t v = 0;
+      vec_hw_dm.DivMod(idx, ni, v);
+      const int64_t off = (static_cast<int64_t>(ni) * c + ch) * hw +
+                          static_cast<int64_t>(v) * kVec;
+      const uint4 raw = s_x_raw[idx];
+      ApplyVecPairStream<T, kActKind>(reinterpret_cast<const T *>(&raw),
+                                      y + off, scale, bias_eff);
+    }
   }
 }
 
@@ -799,24 +838,97 @@ __global__ void BatchNorm2dForwardSinglePassSmemKernel(
 // Pass 1 loads (x, dy) ONCE from global memory, applies activation mask
 // in-place to `dy` before caching in `s_dy_raw`, and reduces sum_dy /
 // sum_dy_xhat. Pass 2 computes `dx` directly from SMEM with zero re-masking!
-template <typename T, typename TParam, int kActKind>
-__global__ void BatchNorm2dBackwardSinglePassSmemKernel(
-    const T *__restrict__ dy, const T *__restrict__ x,
-    const TParam *__restrict__ gamma, const TParam *__restrict__ beta,
-    const float *__restrict__ save_mean, const float *__restrict__ save_invstd,
-    float *__restrict__ sum_dy_out, float *__restrict__ sum_dy_xhat_out,
-    T *__restrict__ dx, int64_t n, int64_t c, int64_t hw, FastDivMod vec_hw_dm,
-    uint32_t total_vecs, bool training) {
+template <typename T, int kActKind>
+__device__ __forceinline__ void BwdSmemMaskAndAccum(
+    const uint4 &x_raw, uint4 &dy_raw, float mean_val, float scale,
+    float fwd_bias_eff, float &local_dy, float &local_dy_xmu) {
+  if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+    const auto *xh = reinterpret_cast<const __nv_bfloat162 *>(&x_raw);
+    const auto *dyh = reinterpret_cast<const __nv_bfloat162 *>(&dy_raw);
+    auto *dy_u32 = reinterpret_cast<uint32_t *>(&dy_raw);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const float2 xf = __bfloat1622float2(xh[i]);
+      const float2 dyf = __bfloat1622float2(dyh[i]);
+      if constexpr (kActKind != 0) {
+        const bool k0 = MaskBnActKeep<T, kActKind>(xf.x, scale, fwd_bias_eff);
+        const bool k1 = MaskBnActKeep<T, kActKind>(xf.y, scale, fwd_bias_eff);
+        dy_u32[i] &= (k0 ? 0x0000FFFFU : 0U) | (k1 ? 0xFFFF0000U : 0U);
+        const float m0 = k0 ? dyf.x : 0.0f;
+        const float m1 = k1 ? dyf.y : 0.0f;
+        local_dy += m0 + m1;
+        local_dy_xmu = fmaf(m0, xf.x - mean_val, local_dy_xmu);
+        local_dy_xmu = fmaf(m1, xf.y - mean_val, local_dy_xmu);
+      } else {
+        local_dy += dyf.x + dyf.y;
+        local_dy_xmu = fmaf(dyf.x, xf.x - mean_val, local_dy_xmu);
+        local_dy_xmu = fmaf(dyf.y, xf.y - mean_val, local_dy_xmu);
+      }
+    }
+  } else if constexpr (std::is_same_v<T, __half>) {
+    const auto *xh = reinterpret_cast<const __half2 *>(&x_raw);
+    const auto *dyh = reinterpret_cast<const __half2 *>(&dy_raw);
+    auto *dy_u32 = reinterpret_cast<uint32_t *>(&dy_raw);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const float2 xf = __half22float2(xh[i]);
+      const float2 dyf = __half22float2(dyh[i]);
+      if constexpr (kActKind != 0) {
+        const bool k0 = MaskBnActKeep<T, kActKind>(xf.x, scale, fwd_bias_eff);
+        const bool k1 = MaskBnActKeep<T, kActKind>(xf.y, scale, fwd_bias_eff);
+        dy_u32[i] &= (k0 ? 0x0000FFFFU : 0U) | (k1 ? 0xFFFF0000U : 0U);
+        const float m0 = k0 ? dyf.x : 0.0f;
+        const float m1 = k1 ? dyf.y : 0.0f;
+        local_dy += m0 + m1;
+        local_dy_xmu = fmaf(m0, xf.x - mean_val, local_dy_xmu);
+        local_dy_xmu = fmaf(m1, xf.y - mean_val, local_dy_xmu);
+      } else {
+        local_dy += dyf.x + dyf.y;
+        local_dy_xmu = fmaf(dyf.x, xf.x - mean_val, local_dy_xmu);
+        local_dy_xmu = fmaf(dyf.y, xf.y - mean_val, local_dy_xmu);
+      }
+    }
+  } else {
+    constexpr int kVec = VecTraits<T>::kVec;
+    float xf[kVec];
+    float dyf[kVec];
+    VecTraits<T>::Load(reinterpret_cast<const T *>(&x_raw), xf);
+    VecTraits<T>::Load(reinterpret_cast<const T *>(&dy_raw), dyf);
+#pragma unroll
+    for (int i = 0; i < kVec; ++i) {
+      const float m =
+          MaskBnActGrad<T, kActKind>(dyf[i], xf[i], scale, fwd_bias_eff);
+      dyf[i] = m;
+      local_dy += m;
+      local_dy_xmu = fmaf(m, xf[i] - mean_val, local_dy_xmu);
+    }
+    if constexpr (kActKind != 0) {
+      VecTraits<T>::Store(reinterpret_cast<T *>(&dy_raw), dyf);
+    }
+  }
+}
+
+template <typename T, typename TParam, int kActKind, bool kCacheX = true>
+__global__ void __launch_bounds__(kBlockSize)
+    BatchNorm2dBackwardSinglePassSmemKernel(
+        const T *__restrict__ dy, const T *__restrict__ x,
+        const TParam *__restrict__ gamma, const TParam *__restrict__ beta,
+        const float *__restrict__ save_mean,
+        const float *__restrict__ save_invstd, float *__restrict__ sum_dy_out,
+        float *__restrict__ sum_dy_xhat_out, T *__restrict__ dx, int64_t n,
+        int64_t c, int64_t hw, FastDivMod vec_hw_dm, uint32_t total_vecs,
+        bool training) {
   static_assert(VecTraits<T>::kVec > 1,
                 "Single-pass SMEM BN backward requires vectorized type");
   constexpr int kVec = VecTraits<T>::kVec;
   extern __shared__ uint4 s_buf[];
   __shared__ float s_ab[2];
 
+  uint4 *s_dy_raw = kCacheX ? (s_buf + total_vecs) : s_buf;
   uint4 *s_x_raw = s_buf;
-  uint4 *s_dy_raw = s_buf + total_vecs;
 
   const int64_t ch = blockIdx.x;
+  const int64_t vec_hw = hw / kVec;
   const float mean_val = save_mean[ch];
   const float invstd_val = save_invstd[ch];
   const float g =
@@ -832,80 +944,41 @@ __global__ void BatchNorm2dBackwardSinglePassSmemKernel(
   float local_dy = 0.0f;
   float local_dy_xmu = 0.0f;
 
-  for (uint32_t idx = threadIdx.x; idx < total_vecs; idx += kBlockSize) {
-    uint32_t ni = 0;
-    uint32_t v = 0;
-    vec_hw_dm.DivMod(idx, ni, v);
-    const int64_t off = (static_cast<int64_t>(ni) * c + ch) * hw +
-                        static_cast<int64_t>(v) * kVec;
-    const uint4 x_raw = *reinterpret_cast<const uint4 *>(x + off);
-    uint4 dy_raw = *reinterpret_cast<const uint4 *>(dy + off);
-    s_x_raw[idx] = x_raw;
-
-    if constexpr (std::is_same_v<T, __nv_bfloat16>) {
-      const auto *xh = reinterpret_cast<const __nv_bfloat162 *>(&x_raw);
-      const auto *dyh = reinterpret_cast<const __nv_bfloat162 *>(&dy_raw);
-      auto *dy_u32 = reinterpret_cast<uint32_t *>(&dy_raw);
-#pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        const float2 xf = __bfloat1622float2(xh[i]);
-        const float2 dyf = __bfloat1622float2(dyh[i]);
-        if constexpr (kActKind != 0) {
-          const bool k0 = MaskBnActKeep<T, kActKind>(xf.x, scale, fwd_bias_eff);
-          const bool k1 = MaskBnActKeep<T, kActKind>(xf.y, scale, fwd_bias_eff);
-          dy_u32[i] &= (k0 ? 0x0000FFFFU : 0U) | (k1 ? 0xFFFF0000U : 0U);
-          const float m0 = k0 ? dyf.x : 0.0f;
-          const float m1 = k1 ? dyf.y : 0.0f;
-          local_dy += m0 + m1;
-          local_dy_xmu = fmaf(m0, xf.x - mean_val, local_dy_xmu);
-          local_dy_xmu = fmaf(m1, xf.y - mean_val, local_dy_xmu);
-        } else {
-          local_dy += dyf.x + dyf.y;
-          local_dy_xmu = fmaf(dyf.x, xf.x - mean_val, local_dy_xmu);
-          local_dy_xmu = fmaf(dyf.y, xf.y - mean_val, local_dy_xmu);
+  if (vec_hw >= kWarpSize) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & (kWarpSize - 1);
+    for (int64_t ni = warp_id; ni < n; ni += kNumWarps) {
+      const int64_t row_off = (ni * c + ch) * hw;
+      const uint32_t smem_row = static_cast<uint32_t>(ni * vec_hw);
+      for (int64_t v = lane; v < vec_hw; v += kWarpSize) {
+        const int64_t off = row_off + v * kVec;
+        const uint32_t idx = smem_row + static_cast<uint32_t>(v);
+        const uint4 x_raw = *reinterpret_cast<const uint4 *>(x + off);
+        uint4 dy_raw = *reinterpret_cast<const uint4 *>(dy + off);
+        if constexpr (kCacheX) {
+          s_x_raw[idx] = x_raw;
         }
-      }
-    } else if constexpr (std::is_same_v<T, __half>) {
-      const auto *xh = reinterpret_cast<const __half2 *>(&x_raw);
-      const auto *dyh = reinterpret_cast<const __half2 *>(&dy_raw);
-      auto *dy_u32 = reinterpret_cast<uint32_t *>(&dy_raw);
-#pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        const float2 xf = __half22float2(xh[i]);
-        const float2 dyf = __half22float2(dyh[i]);
-        if constexpr (kActKind != 0) {
-          const bool k0 = MaskBnActKeep<T, kActKind>(xf.x, scale, fwd_bias_eff);
-          const bool k1 = MaskBnActKeep<T, kActKind>(xf.y, scale, fwd_bias_eff);
-          dy_u32[i] &= (k0 ? 0x0000FFFFU : 0U) | (k1 ? 0xFFFF0000U : 0U);
-          const float m0 = k0 ? dyf.x : 0.0f;
-          const float m1 = k1 ? dyf.y : 0.0f;
-          local_dy += m0 + m1;
-          local_dy_xmu = fmaf(m0, xf.x - mean_val, local_dy_xmu);
-          local_dy_xmu = fmaf(m1, xf.y - mean_val, local_dy_xmu);
-        } else {
-          local_dy += dyf.x + dyf.y;
-          local_dy_xmu = fmaf(dyf.x, xf.x - mean_val, local_dy_xmu);
-          local_dy_xmu = fmaf(dyf.y, xf.y - mean_val, local_dy_xmu);
-        }
-      }
-    } else {
-      float xf[kVec];
-      float dyf[kVec];
-      VecTraits<T>::Load(reinterpret_cast<const T *>(&x_raw), xf);
-      VecTraits<T>::Load(reinterpret_cast<const T *>(&dy_raw), dyf);
-#pragma unroll
-      for (int i = 0; i < kVec; ++i) {
-        const float m =
-            MaskBnActGrad<T, kActKind>(dyf[i], xf[i], scale, fwd_bias_eff);
-        dyf[i] = m;
-        local_dy += m;
-        local_dy_xmu = fmaf(m, xf[i] - mean_val, local_dy_xmu);
-      }
-      if constexpr (kActKind != 0) {
-        VecTraits<T>::Store(reinterpret_cast<T *>(&dy_raw), dyf);
+        BwdSmemMaskAndAccum<T, kActKind>(x_raw, dy_raw, mean_val, scale,
+                                         fwd_bias_eff, local_dy, local_dy_xmu);
+        s_dy_raw[idx] = dy_raw;
       }
     }
-    s_dy_raw[idx] = dy_raw;
+  } else {
+    for (uint32_t idx = threadIdx.x; idx < total_vecs; idx += kBlockSize) {
+      uint32_t ni = 0;
+      uint32_t v = 0;
+      vec_hw_dm.DivMod(idx, ni, v);
+      const int64_t off = (static_cast<int64_t>(ni) * c + ch) * hw +
+                          static_cast<int64_t>(v) * kVec;
+      const uint4 x_raw = *reinterpret_cast<const uint4 *>(x + off);
+      uint4 dy_raw = *reinterpret_cast<const uint4 *>(dy + off);
+      if constexpr (kCacheX) {
+        s_x_raw[idx] = x_raw;
+      }
+      BwdSmemMaskAndAccum<T, kActKind>(x_raw, dy_raw, mean_val, scale,
+                                       fwd_bias_eff, local_dy, local_dy_xmu);
+      s_dy_raw[idx] = dy_raw;
+    }
   }
 
   const float2 total = BlockSumFloat2(make_float2(local_dy, local_dy_xmu));
@@ -925,31 +998,65 @@ __global__ void BatchNorm2dBackwardSinglePassSmemKernel(
   const float a_coeff = s_ab[0];
   const float b_coeff = s_ab[1];
 
-  for (uint32_t idx = threadIdx.x; idx < total_vecs; idx += kBlockSize) {
-    uint32_t ni = 0;
-    uint32_t v = 0;
-    vec_hw_dm.DivMod(idx, ni, v);
-    const int64_t off = (static_cast<int64_t>(ni) * c + ch) * hw +
-                        static_cast<int64_t>(v) * kVec;
-    const uint4 dy_raw = s_dy_raw[idx];
-    const uint4 x_raw = training ? s_x_raw[idx] : make_uint4(0, 0, 0, 0);
-    // `s_dy_raw` is already activation-masked in Pass 1 -> pass kActKind = 0.
-    BwdInputVecPairStream<T, 0>(reinterpret_cast<const T *>(&dy_raw),
-                                reinterpret_cast<const T *>(&x_raw), dx + off,
-                                scale, a_coeff, b_coeff, 0.0f, training);
+  if (vec_hw >= kWarpSize) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & (kWarpSize - 1);
+    for (int64_t ni = warp_id; ni < n; ni += kNumWarps) {
+      const int64_t row_off = (ni * c + ch) * hw;
+      const uint32_t smem_row = static_cast<uint32_t>(ni * vec_hw);
+      for (int64_t v = lane; v < vec_hw; v += kWarpSize) {
+        const int64_t off = row_off + v * kVec;
+        const uint32_t idx = smem_row + static_cast<uint32_t>(v);
+        const uint4 dy_raw = s_dy_raw[idx];
+        if constexpr (kCacheX) {
+          const uint4 x_raw = training ? s_x_raw[idx] : make_uint4(0, 0, 0, 0);
+          BwdInputVecPairStream<T, 0>(reinterpret_cast<const T *>(&dy_raw),
+                                      reinterpret_cast<const T *>(&x_raw),
+                                      dx + off, scale, a_coeff, b_coeff, 0.0f,
+                                      training);
+        } else {
+          BwdInputVecPairStream<T, 0>(reinterpret_cast<const T *>(&dy_raw),
+                                      x + off, dx + off, scale, a_coeff,
+                                      b_coeff, 0.0f, training);
+        }
+      }
+    }
+  } else {
+    for (uint32_t idx = threadIdx.x; idx < total_vecs; idx += kBlockSize) {
+      uint32_t ni = 0;
+      uint32_t v = 0;
+      vec_hw_dm.DivMod(idx, ni, v);
+      const int64_t off = (static_cast<int64_t>(ni) * c + ch) * hw +
+                          static_cast<int64_t>(v) * kVec;
+      const uint4 dy_raw = s_dy_raw[idx];
+      if constexpr (kCacheX) {
+        const uint4 x_raw = training ? s_x_raw[idx] : make_uint4(0, 0, 0, 0);
+        // `s_dy_raw` is already activation-masked in Pass 1 -> pass kActKind =
+        // 0.
+        BwdInputVecPairStream<T, 0>(reinterpret_cast<const T *>(&dy_raw),
+                                    reinterpret_cast<const T *>(&x_raw),
+                                    dx + off, scale, a_coeff, b_coeff, 0.0f,
+                                    training);
+      } else {
+        BwdInputVecPairStream<T, 0>(reinterpret_cast<const T *>(&dy_raw),
+                                    x + off, dx + off, scale, a_coeff, b_coeff,
+                                    0.0f, training);
+      }
+    }
   }
 }
 
 // Zero-div warp-per-row vectorized Apply kernel for vec_hw >= 32 and n >= 8.
 // Grid: (ceil(n / kNumWarps), c), Block: kBlockSize (256).
 template <typename T, typename TParam, int kActKind>
-__global__ void BatchNorm2dApplyWarpKernel(const T *__restrict__ x,
-                                           const TParam *__restrict__ gamma,
-                                           const TParam *__restrict__ beta,
-                                           const float *__restrict__ mean,
-                                           const float *__restrict__ invstd,
-                                           T *__restrict__ y, int64_t n,
-                                           int64_t c, int64_t hw) {
+__global__ void __launch_bounds__(kBlockSize)
+    BatchNorm2dApplyWarpKernel(const T *__restrict__ x,
+                               const TParam *__restrict__ gamma,
+                               const TParam *__restrict__ beta,
+                               const float *__restrict__ mean,
+                               const float *__restrict__ invstd,
+                               T *__restrict__ y, int64_t n, int64_t c,
+                               int64_t hw) {
   constexpr int kVec = VecTraits<T>::kVec;
   const int64_t ch = blockIdx.y;
   const int warp_id = threadIdx.x >> 5;
@@ -1074,13 +1181,14 @@ __global__ void BatchNorm2dApplyFlatKernel(const T *__restrict__ x,
 // Multi-CTA vectorized backward reduction: computes sum(dy) and sum(dy * (x -
 // mean)), optionally fusing ReLU/ReLU6 gradient mask in registers.
 template <typename T, typename TParam, bool kVectorized, int kActKind>
-__global__ void BatchNorm2dBackwardReduceStage1Kernel(
-    const T *__restrict__ dy, const T *__restrict__ x,
-    const TParam *__restrict__ gamma, const TParam *__restrict__ beta,
-    const float *__restrict__ mean, const float *__restrict__ invstd,
-    float *__restrict__ partial, float *__restrict__ sum_dy_out,
-    float *__restrict__ sum_dy_xhat_out, int64_t n, int64_t c, int64_t hw,
-    FastDivMod vec_hw_dm) {
+__global__ void __launch_bounds__(kBlockSize)
+    BatchNorm2dBackwardReduceStage1Kernel(
+        const T *__restrict__ dy, const T *__restrict__ x,
+        const TParam *__restrict__ gamma, const TParam *__restrict__ beta,
+        const float *__restrict__ mean, const float *__restrict__ invstd,
+        float *__restrict__ partial, float *__restrict__ sum_dy_out,
+        float *__restrict__ sum_dy_xhat_out, int64_t n, int64_t c, int64_t hw,
+        FastDivMod vec_hw_dm) {
   const int64_t ch = blockIdx.x;
   const int bx = blockIdx.y;
   const int n_blocks = gridDim.y;
@@ -1235,12 +1343,13 @@ __global__ void BatchNorm2dBackwardReduceStage2Kernel(
 // Zero-div warp-per-row vectorized BackwardInput kernel for vec_hw >= 32, n
 // >= 8.
 template <typename T, typename TParam, int kActKind>
-__global__ void BatchNorm2dBackwardInputWarpKernel(
-    const T *__restrict__ dy, const T *__restrict__ x,
-    const TParam *__restrict__ gamma, const TParam *__restrict__ beta,
-    const float *__restrict__ mean, const float *__restrict__ invstd,
-    const float *__restrict__ sum_dy, const float *__restrict__ sum_dy_xhat,
-    T *__restrict__ dx, int64_t n, int64_t c, int64_t hw, bool training) {
+__global__ void __launch_bounds__(kBlockSize)
+    BatchNorm2dBackwardInputWarpKernel(
+        const T *__restrict__ dy, const T *__restrict__ x,
+        const TParam *__restrict__ gamma, const TParam *__restrict__ beta,
+        const float *__restrict__ mean, const float *__restrict__ invstd,
+        const float *__restrict__ sum_dy, const float *__restrict__ sum_dy_xhat,
+        T *__restrict__ dx, int64_t n, int64_t c, int64_t hw, bool training) {
   constexpr int kVec = VecTraits<T>::kVec;
   const int64_t ch = blockIdx.y;
   const int warp_id = threadIdx.x >> 5;
@@ -1438,7 +1547,8 @@ int ChooseNumNBlocks(int64_t n, int64_t c, int64_t hw) {
   if (m < 4096) {
     return 1;
   }
-  const int64_t target = (512 + c - 1) / c;
+  const int64_t cta_goal = (m >= 65536) ? 1024 : 512;
+  const int64_t target = (cta_goal + c - 1) / c;
   const int64_t max_by_work = m / 2048;
   const int64_t limit = std::min<int64_t>({n, 32LL, max_by_work});
   if (limit <= 1 || target <= 1) {
@@ -1449,6 +1559,52 @@ int ChooseNumNBlocks(int64_t n, int64_t c, int64_t hw) {
     nb *= 2;
   }
   return nb;
+}
+
+size_t GetMaxOptinSmemBytes(int device_id) {
+  static size_t cached[16] = {};
+  if (device_id >= 0 && device_id < 16 && cached[device_id] != 0) {
+    return cached[device_id];
+  }
+  int max_optin = 49152;
+  if (cudaDeviceGetAttribute(&max_optin,
+                             cudaDevAttrMaxSharedMemoryPerBlockOptin,
+                             device_id) != cudaSuccess ||
+      max_optin < 49152) {
+    max_optin = 49152;
+  }
+  const size_t safe_bytes = static_cast<size_t>(std::max(0, max_optin - 1024));
+  if (device_id >= 0 && device_id < 16) {
+    cached[device_id] = safe_bytes;
+  }
+  return safe_bytes;
+}
+
+void EnsureDynamicSmemAttr(const void *fn, size_t smem_bytes) {
+  if (smem_bytes <= 49152U) {
+    return;
+  }
+  struct Entry {
+    const void *fn;
+    size_t bytes;
+  };
+  thread_local Entry cache[64] = {};
+  thread_local int count = 0;
+  for (int i = 0; i < count; ++i) {
+    if (cache[i].fn == fn) {
+      if (smem_bytes > cache[i].bytes) {
+        cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                             static_cast<int>(smem_bytes));
+        cache[i].bytes = smem_bytes;
+      }
+      return;
+    }
+  }
+  cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                       static_cast<int>(smem_bytes));
+  if (count < 64) {
+    cache[count++] = {fn, smem_bytes};
+  }
 }
 
 cudaStream_t GetCurrentCudaStream(const Device &device) {
@@ -1507,8 +1663,12 @@ BatchNorm2dForwardImpl(const std::shared_ptr<Tensor> &input,
     if ((hw % k_vec) == 0) {
       const int64_t vec_hw = hw / k_vec;
       const int64_t total_vecs = n * vec_hw;
-      if (total_vecs > 0 && total_vecs <= 2048) {
-        const size_t smem_bytes = static_cast<size_t>(total_vecs) * 16U;
+      const size_t smem_bytes = static_cast<size_t>(total_vecs) * 16U;
+      const size_t max_smem = GetMaxOptinSmemBytes(device.index());
+      // Keep <= 32 KB SMEM on <= 100 KB/SM GPUs (e.g. L4 sm_89) to preserve
+      // >= 3 CTAs/SM occupancy; allow 64 KB on >= 128 KB/SM GPUs (A100/H100).
+      const size_t smem_cap = (max_smem >= 131072U) ? 65536U : 32768U;
+      if (total_vecs > 0 && total_vecs <= 4096 && smem_bytes <= smem_cap) {
         const auto vec_hw_dm =
             FastDivMod::Create(static_cast<uint32_t>(vec_hw));
         auto launch_single_fwd = [&]<int kActKind>() {
@@ -1519,6 +1679,11 @@ BatchNorm2dForwardImpl(const std::shared_ptr<Tensor> &input,
                   core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
                       param_dtype,
                       [=]<typename TParam>() {
+                        EnsureDynamicSmemAttr(
+                            reinterpret_cast<const void *>(
+                                BatchNorm2dForwardSinglePassSmemKernel<
+                                    T, TParam, kActKind>),
+                            smem_bytes);
                         BatchNorm2dForwardSinglePassSmemKernel<T, TParam,
                                                                kActKind>
                             <<<static_cast<unsigned int>(c), kBlockSize,
@@ -1805,11 +1970,20 @@ BatchNorm2dBackwardImpl(const std::shared_ptr<Tensor> &grad_output,
     if ((hw % k_vec) == 0) {
       const int64_t vec_hw = hw / k_vec;
       const int64_t total_vecs = n * vec_hw;
-      if (total_vecs > 0 && total_vecs <= 1024) {
-        const size_t smem_bytes = static_cast<size_t>(total_vecs) * 32U;
+      const size_t max_smem = GetMaxOptinSmemBytes(device.index());
+      const size_t full_smem_bytes = static_cast<size_t>(total_vecs) * 32U;
+      const size_t half_smem_bytes = static_cast<size_t>(total_vecs) * 16U;
+      const size_t smem_cap = (max_smem >= 131072U) ? 65536U : 32768U;
+      const bool can_full =
+          (total_vecs > 0 && total_vecs <= 2048 && full_smem_bytes <= smem_cap);
+      const bool can_half =
+          (!can_full && max_smem >= 131072U && total_vecs > 0 &&
+           total_vecs <= 4096 && half_smem_bytes <= smem_cap);
+      if (can_full || can_half) {
+        const size_t smem_bytes = can_full ? full_smem_bytes : half_smem_bytes;
         const auto vec_hw_dm =
             FastDivMod::Create(static_cast<uint32_t>(vec_hw));
-        auto launch_single_bwd = [&]<int kActKind>() {
+        auto launch_single_bwd = [&]<int kActKind, bool kCacheX>() {
           core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
               dtype,
               [=]<typename T>() {
@@ -1817,10 +1991,15 @@ BatchNorm2dBackwardImpl(const std::shared_ptr<Tensor> &grad_output,
                   core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
                       param_dtype,
                       [=]<typename TParam>() {
+                        EnsureDynamicSmemAttr(
+                            reinterpret_cast<const void *>(
+                                BatchNorm2dBackwardSinglePassSmemKernel<
+                                    T, TParam, kActKind, kCacheX>),
+                            smem_bytes);
                         BatchNorm2dBackwardSinglePassSmemKernel<
-                            T, TParam,
-                            kActKind><<<static_cast<unsigned int>(c),
-                                        kBlockSize, smem_bytes, stream>>>(
+                            T, TParam, kActKind,
+                            kCacheX><<<static_cast<unsigned int>(c), kBlockSize,
+                                       smem_bytes, stream>>>(
                             static_cast<const T *>(dy_match->DataPtr()),
                             static_cast<const T *>(input->DataPtr()),
                             weight
@@ -1841,12 +2020,22 @@ BatchNorm2dBackwardImpl(const std::shared_ptr<Tensor> &grad_output,
               },
               "CUDA BatchNorm2dBackwardSinglePass");
         };
-        if (act_type == 1) {
-          launch_single_bwd.template operator()<1>();
-        } else if (act_type == 2) {
-          launch_single_bwd.template operator()<2>();
+        if (can_full) {
+          if (act_type == 1) {
+            launch_single_bwd.template operator()<1, true>();
+          } else if (act_type == 2) {
+            launch_single_bwd.template operator()<2, true>();
+          } else {
+            launch_single_bwd.template operator()<0, true>();
+          }
         } else {
-          launch_single_bwd.template operator()<0>();
+          if (act_type == 1) {
+            launch_single_bwd.template operator()<1, false>();
+          } else if (act_type == 2) {
+            launch_single_bwd.template operator()<2, false>();
+          } else {
+            launch_single_bwd.template operator()<0, false>();
+          }
         }
         used_single_pass_bwd = true;
       }
