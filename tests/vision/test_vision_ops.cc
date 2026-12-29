@@ -157,6 +157,10 @@ TEST_P(VisionOpsTest, BatchNorm2dTrainEvalAndBufferIsolation) {
 }
 
 TEST_P(VisionOpsTest, BatchNorm2dChannelMismatchRejectedBeforeKernel) {
+  // Death tests use fork(), which is incompatible with an initialized CUDA
+  // runtime context; autograd::BatchNorm2d::Forward validates channel/stats
+  // lengths before device kernel dispatch on all backends.
+  ONLY_CPU();
   const Device dev = GetDevice();
   // [2, 3, 2, 2] input passed to 2-channel BatchNorm2d (normal + fused +
   // non-affine) must fail validation before any kernel is invoked.
