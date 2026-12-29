@@ -9,6 +9,7 @@
 
 #include "gtest/gtest.h"
 
+#include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/optimizer.h"
@@ -76,8 +77,11 @@ TEST_P(OptimizerStepTest, AdamBatchMatchesIndividualSteps) {
   }
   auto compare = [](const auto &actual, const auto &expected) {
     ASSERT_EQ(actual->Dims(), expected->Dims());
+    ASSERT_EQ(actual->Dtype(), expected->Dtype());
     const auto a = actual->To(Device());
     const auto b = expected->To(Device());
+    const auto device = actual->GetDevice();
+    core::GetDeviceGuardImpl(device.type())->SynchronizeDevice(device);
     EXPECT_EQ(std::memcmp(a.DataPtr(), b.DataPtr(), a.SizeInBytes()), 0);
   };
   const auto state = batch.StateDict();
@@ -109,6 +113,7 @@ TEST_P(OptimizerStepTest, AdamReadsOverlappingGradientInParameterOrder) {
                         0.5f);
   adam.Step();
   const auto host = second->To(Device());
+  core::GetDeviceGuardImpl(GetDevice().type())->SynchronizeDevice(GetDevice());
   const auto *values = static_cast<const float *>(host.DataPtr());
   for (int i = 0; i < 256; ++i) {
     EXPECT_GT(values[i], 0.f);

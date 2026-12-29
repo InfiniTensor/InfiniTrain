@@ -200,4 +200,65 @@ TEST_P(AutogradLossTest, LinearGradientReusePreservesAliasesAndGradients) {
   }
 }
 
+TEST_P(AutogradLossTest, LinearBiasAndBranchesKeepFullPrecisionGradients) {
+  if (!GetDevice().IsCUDA()) {
+    GTEST_SKIP() << "Checks CUDA mixed-precision gradient consumers";
+  }
+  const auto device = GetDevice();
+  auto make = [&](const std::vector<int64_t> &dims, float value) {
+    auto t = std::make_shared<Tensor>(dims, DataType::kFLOAT32, device, true);
+    t->Fill(value);
+    return t;
+  };
+  auto target = std::make_shared<Tensor>(std::vector<int64_t>{3},
+                                         DataType::kINT64, device);
+  auto other =
+      std::make_shared<Tensor>(target->Dims(), DataType::kINT64, device);
+  target->Fill(2);
+  other->Fill(7);
+  for (bool bias : {true, false}) {
+    std::vector<std::shared_ptr<Tensor>> reference;
+    for (bool keep_logits : {true, false}) {
+      std::vector<std::shared_ptr<Tensor>> params{make({3, 8}, 0.25f),
+                                                  make({13, 8}, 0.125f)};
+      if (bias) {
+        params.push_back(make({13}, 0.0f));
+      }
+      std::shared_ptr<Tensor> logits, loss;
+      {
+        AutocastGuard guard(device.type(), DataType::kBFLOAT16);
+        logits = std::make_shared<autograd::Linear>()->Apply(params)[0];
+        auto ce = [&](const auto &labels) {
+          return std::make_shared<autograd::CrossEntropy>()->Apply(
+              {logits, labels})[0];
+        };
+        loss = ce(target);
+        if (!bias) {
+          // Contributions must accumulate before rounding for the GEMMs.
+          loss = loss + ce(other) * 0.37f;
+        }
+      }
+      // Keeping the logits forces the out-of-place reference path.
+      if (!keep_logits) {
+        logits.reset();
+      }
+      loss->Backward();
+      for (size_t i = 0; i < params.size(); ++i) {
+        const auto grad = params[i]->grad();
+        ASSERT_NE(grad, nullptr);
+        if (keep_logits) {
+          reference.push_back(grad);
+          continue;
+        }
+        ASSERT_EQ(grad->Dtype(), reference[i]->Dtype());
+        ASSERT_EQ(grad->Dims(), reference[i]->Dims());
+        auto a = grad->To(Device());
+        auto b = reference[i]->To(Device());
+        core::GetDeviceGuardImpl(device.type())->SynchronizeDevice(device);
+        EXPECT_EQ(std::memcmp(a.DataPtr(), b.DataPtr(), a.SizeInBytes()), 0);
+      }
+    }
+  }
+}
+
 INFINI_TRAIN_REGISTER_TEST(AutogradLossTest);
