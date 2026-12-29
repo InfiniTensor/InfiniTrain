@@ -119,7 +119,6 @@ class Gather : public autograd::Function {
   Device target_device_;
   std::vector<Device> input_gpus_;
   int64_t dim_ = 0;
-  bool unsqueezed_scalar_ = false;
 };
 
 class Broadcast : public autograd::Function {

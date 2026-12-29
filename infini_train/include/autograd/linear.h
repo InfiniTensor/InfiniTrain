@@ -30,6 +30,11 @@ std::shared_ptr<Tensor> BackwardWeight(
     const std::shared_ptr<Tensor> &input,
     const std::shared_ptr<Tensor> &grad_output, bool transpose,
     int64_t in_features, int64_t out_features);
+void BackwardWeightInto(const std::shared_ptr<Tensor> &input,
+                        const std::shared_ptr<Tensor> &grad_output,
+                        const std::shared_ptr<Tensor> &grad_weight,
+                        bool transpose, int64_t in_features,
+                        int64_t out_features, float beta);
 std::shared_ptr<Tensor> BackwardBias(const std::shared_ptr<Tensor> &grad_output,
                                      int64_t out_features);
 }  // namespace linear

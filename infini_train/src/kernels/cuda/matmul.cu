@@ -1,6 +1,4 @@
-#include <functional>
 #include <memory>
-#include <numeric>
 #include <vector>
 
 #include <cublas_v2.h>
@@ -10,37 +8,46 @@
 #include "infini_train/include/tensor.h"
 
 #include "infini_train/src/kernels/cuda/common/gemm.cuh"
+#include "infini_train/src/kernels/cuda/common/launch.h"
 
 namespace infini_train::kernels::cuda {
 
-std::shared_ptr<Tensor> MatmulForward(const std::shared_ptr<Tensor> &input,
-                                      const std::shared_ptr<Tensor> &other) {
+namespace {
+std::shared_ptr<Tensor> TimeMajor(const std::shared_ptr<Tensor> &buffer) {
+  const auto &dims = buffer->Dims();
+  CHECK(dims.size() == 4 || dims.size() == 5);
+  auto strides = buffer->Strides();
+  const auto time = dims.size() - 2;
+  int64_t step = dims.back();
+  for (size_t axis = time; axis-- > 1;) {
+    strides[axis] = step;
+    step *= dims[axis];
+  }
+  strides[time] = step;
+  return buffer->AsStrided(dims, strides, 0);
+}
+}  // namespace
+
+template <bool time_major>
+std::shared_ptr<Tensor> MatmulForwardImpl(
+    const std::shared_ptr<Tensor> &input,
+    const std::shared_ptr<Tensor> &other) {
   /*
    output[*, m, n] = input[*, m, k] * other[*, k, n]
    */
+  const auto [m, k, n, bs] =
+      CheckedMatmulShape(*input, *other, MatmulOp::kForward, {}, time_major);
   const auto &input_dims = input->Dims();
-  const auto &other_dims = other->Dims();
-
-  CHECK_GE(input_dims.size(), 2);
-  CHECK_GE(other_dims.size(), 2);
-  CHECK_EQ(input_dims.size(), other_dims.size());
-
-  const int64_t m = input_dims[input_dims.size() - 2];
-  const int64_t k = input_dims[input_dims.size() - 1];
-  CHECK_EQ(k, other_dims[other_dims.size() - 2]);
-  const int64_t n = other_dims[other_dims.size() - 1];
-
-  const int64_t bs = std::accumulate(input_dims.rbegin() + 2, input_dims.rend(),
-                                     1, std::multiplies<int64_t>{});
-  for (int64_t i = 0; i < static_cast<int64_t>(input_dims.size()) - 2; ++i) {
-    CHECK_EQ(input_dims[i], other_dims[i]) << "Batch dims must match";
-  }
-
+  CHECK(input->GetDevice().IsCUDA());
   auto dtype = input->Dtype();
   std::vector<int64_t> output_dims = input_dims;
   output_dims[output_dims.size() - 1] = n;
   auto output =
       std::make_shared<Tensor>(output_dims, dtype, input->GetDevice());
+
+  if (!bs && output->NumElements()) output->Fill(0.0f);
+  if constexpr (time_major) output = TimeMajor(output);
+  if (!bs) return output;
 
   auto device = input->GetDevice();
 
@@ -52,30 +59,44 @@ std::shared_ptr<Tensor> MatmulForward(const std::shared_ptr<Tensor> &input,
   // B = input.T[*, k, m]
   // NOTE(zbl): the last cublasGemmAlgo_t param has no effect on GPU arch >=
   // sm_80(Ampere)
-  Dispatcher::Instance().Call<void>({device.type(), "Gemm"}, device,
-                                    GemmParams{
-                                        .trans_a = GemmTranspose::kNoTranspose,
-                                        .trans_b = GemmTranspose::kNoTranspose,
-                                        .m = static_cast<int>(n),
-                                        .n = static_cast<int>(m),
-                                        .k = static_cast<int>(k),
-                                        .A = other->DataPtr(),
-                                        .lda = static_cast<int>(n),
-                                        .B = input->DataPtr(),
-                                        .ldb = static_cast<int>(k),
-                                        .C = output->DataPtr(),
-                                        .ldc = static_cast<int>(n),
-                                        .alpha = 1.0f,
-                                        .beta = 0.0f,
-                                        .batch_count = static_cast<int>(bs),
-                                        .stride_a = bs > 1 ? n * k : 0,
-                                        .stride_b = bs > 1 ? k * m : 0,
-                                        .stride_c = bs > 1 ? m * n : 0,
-                                        .input_dtype = dtype,
-                                        .output_dtype = dtype,
-                                    });
+  const char *name = time_major ? "AttentionMatmulForward" : "MatmulForward";
+  auto operand_a = Matrix(name, other, false, input_dims.size() == 5);
+  auto operand_b = Matrix(name, input, false, input_dims.size() == 5);
+  BatchGemm(
+      device, operand_a, operand_b,
+      GemmParams{
+          .trans_a = operand_a.Op(false),
+          .trans_b = operand_b.Op(false),
+          .m = static_cast<int>(n),
+          .n = static_cast<int>(m),
+          .k = static_cast<int>(k),
+          .A = operand_a.tensor->DataPtr(),
+          .lda = operand_a.ld,
+          .B = operand_b.tensor->DataPtr(),
+          .ldb = operand_b.ld,
+          .C = output->DataPtr(),
+          .ldc = CheckedGemmInt(output->Strides()[output_dims.size() - 2]),
+          .alpha = 1.0f,
+          .beta = 0.0f,
+          .batch_count = bs,
+          .stride_a = bs > 1 ? operand_a.batch_stride : 0,
+          .stride_b = bs > 1 ? operand_b.batch_stride : 0,
+          .stride_c = bs > 1 ? m * n : 0,
+          .input_dtype = dtype,
+          .output_dtype = dtype,
+      },
+      time_major ? output.get() : nullptr);
 
   return output;
+}
+
+auto MatmulForward(const std::shared_ptr<Tensor> &input,
+                   const std::shared_ptr<Tensor> &other) {
+  return MatmulForwardImpl<false>(input, other);
+}
+auto AttentionMatmulForward(const std::shared_ptr<Tensor> &input,
+                            const std::shared_ptr<Tensor> &other) {
+  return MatmulForwardImpl<true>(input, other);
 }
 
 std::shared_ptr<Tensor> MatmulBackwardInput(
@@ -86,34 +107,11 @@ std::shared_ptr<Tensor> MatmulBackwardInput(
      grad_input[*, m, k] = grad_output[*, m, n] * other[*, k, n]^T
   */
 
+  const auto [m, k, n, bs] = CheckedMatmulShape(
+      *other, *grad_output, MatmulOp::kBackwardInput, input_dims);
+  CHECK(other->GetDevice().IsCUDA());
   const auto &other_dims = other->Dims();
-  const auto &grad_output_dims = grad_output->Dims();
-
-  CHECK_GE(other_dims.size(), 2);
-  CHECK_EQ(other_dims.size(), grad_output_dims.size());
-
-  const int64_t m = grad_output_dims[grad_output_dims.size() - 2];
-  const int64_t k = other_dims[other_dims.size() - 2];
-  const int64_t n = other_dims[other_dims.size() - 1];
-  CHECK_EQ(k, other_dims[other_dims.size() - 2]);
-  CHECK_EQ(m, grad_output_dims[grad_output_dims.size() - 2]);
-  CHECK_EQ(n, grad_output_dims[grad_output_dims.size() - 1]);
-
-  const int64_t bs =
-      std::accumulate(grad_output_dims.rbegin() + 2, grad_output_dims.rend(), 1,
-                      std::multiplies<int64_t>{});
-  for (int64_t i = 0; i < static_cast<int64_t>(grad_output_dims.size()) - 2;
-       ++i) {
-    CHECK_EQ(grad_output_dims[i], other_dims[i]) << "Batch dims must match";
-  }
-
   auto compute_dtype = other->Dtype();
-  auto grad_output_dtype = grad_output->Dtype();
-  auto grad_output_promoted =
-      grad_output_dtype == compute_dtype
-          ? grad_output
-          : std::make_shared<Tensor>(grad_output->To(compute_dtype));
-
   // For bf16 compute, output in fp32 to preserve accumulation precision.
   auto output_dtype = (compute_dtype == DataType::kBFLOAT16)
                           ? DataType::kFLOAT32
@@ -121,8 +119,13 @@ std::shared_ptr<Tensor> MatmulBackwardInput(
   auto grad_input = std::make_shared<Tensor>(input_dims, output_dtype,
                                              grad_output->GetDevice());
 
-  // No Fill(0) needed: cuBLAS beta=0.0f means C is fully overwritten, never
-  // read.
+  if (!bs && grad_input->NumElements()) grad_input->Fill(0.0f);
+  if (!bs) return grad_input;
+  auto grad_output_dtype = grad_output->Dtype();
+  auto grad_output_promoted =
+      grad_output_dtype == compute_dtype
+          ? grad_output
+          : std::make_shared<Tensor>(grad_output->To(compute_dtype));
 
   auto device = grad_output->GetDevice();
 
@@ -131,33 +134,38 @@ std::shared_ptr<Tensor> MatmulBackwardInput(
   // C = A.T * B ==> grad_input.T[*, k, m] = other[*, k, n] * grad_output.T[*,
   // n, m] C = grad_input.T[*, k, m] A = other.T[*, n, k] B = grad_output.T[*,
   // n, m]
-  Dispatcher::Instance().Call<void>({device.type(), "Gemm"}, device,
-                                    GemmParams{
-                                        .trans_a = GemmTranspose::kTranspose,
-                                        .trans_b = GemmTranspose::kNoTranspose,
-                                        .m = static_cast<int>(k),
-                                        .n = static_cast<int>(m),
-                                        .k = static_cast<int>(n),
-                                        .A = other->DataPtr(),
-                                        .lda = static_cast<int>(n),
-                                        .B = grad_output_promoted->DataPtr(),
-                                        .ldb = static_cast<int>(n),
-                                        .C = grad_input->DataPtr(),
-                                        .ldc = static_cast<int>(k),
-                                        .alpha = 1.0f,
-                                        .beta = 0.0f,
-                                        .batch_count = static_cast<int>(bs),
-                                        .stride_a = bs > 1 ? k * n : 0,
-                                        .stride_b = bs > 1 ? n * m : 0,
-                                        .stride_c = bs > 1 ? m * k : 0,
-                                        .input_dtype = compute_dtype,
-                                        .output_dtype = output_dtype,
-                                    });
+  auto operand_a = Matrix(__func__, other, false, other_dims.size() == 5);
+  auto operand_b =
+      Matrix(__func__, grad_output_promoted, false, other_dims.size() == 5);
+  CHECK(grad_input->IsContiguous()) << __func__;
+  BatchGemm(device, operand_a, operand_b,
+            GemmParams{
+                .trans_a = operand_a.Op(true),
+                .trans_b = operand_b.Op(false),
+                .m = static_cast<int>(k),
+                .n = static_cast<int>(m),
+                .k = static_cast<int>(n),
+                .A = operand_a.tensor->DataPtr(),
+                .lda = operand_a.ld,
+                .B = operand_b.tensor->DataPtr(),
+                .ldb = operand_b.ld,
+                .C = grad_input->DataPtr(),
+                .ldc = static_cast<int>(k),
+                .alpha = 1.0f,
+                .beta = 0.0f,
+                .batch_count = bs,
+                .stride_a = bs > 1 ? operand_a.batch_stride : 0,
+                .stride_b = bs > 1 ? operand_b.batch_stride : 0,
+                .stride_c = bs > 1 ? m * k : 0,
+                .input_dtype = compute_dtype,
+                .output_dtype = output_dtype,
+            });
 
   return grad_input;
 }
 
-std::shared_ptr<Tensor> MatmulBackwardOther(
+template <bool time_major>
+std::shared_ptr<Tensor> MatmulBackwardOtherImpl(
     const std::shared_ptr<Tensor> &input1,
     const std::shared_ptr<Tensor> &grad_output,
     const std::vector<int64_t> &other_dims) {
@@ -165,33 +173,10 @@ std::shared_ptr<Tensor> MatmulBackwardOther(
      grad_other[*, k, n] = input[*, m, k]^T * grad_output[*, m, n]
   */
 
-  const auto &input_dims = input1->Dims();
-  const auto &grad_output_dims = grad_output->Dims();
-  CHECK_GE(input_dims.size(), 2);
-  CHECK_EQ(input_dims.size(), grad_output_dims.size());
-
-  const int64_t m = input_dims[input_dims.size() - 2];
-  const int64_t k = input_dims[input_dims.size() - 1];
-  const int64_t n = grad_output_dims[grad_output_dims.size() - 1];
-  CHECK_EQ(m, grad_output_dims[grad_output_dims.size() - 2]);
-  CHECK_EQ(n, grad_output_dims[grad_output_dims.size() - 1]);
-  CHECK_EQ(input_dims[input_dims.size() - 1],
-           other_dims[other_dims.size() - 2]);
-
-  const int64_t bs = std::accumulate(input_dims.rbegin() + 2, input_dims.rend(),
-                                     1, std::multiplies<int64_t>{});
-  for (int64_t i = 0; i < static_cast<int64_t>(input_dims.size()) - 2; ++i) {
-    CHECK_EQ(input_dims[i], grad_output_dims[i]) << "Batch dims must match";
-    CHECK_EQ(input_dims[i], other_dims[i]) << "Batch dims must match";
-  }
-
+  const auto [m, k, n, bs] = CheckedMatmulShape(
+      *input1, *grad_output, MatmulOp::kBackwardOther, other_dims, time_major);
+  CHECK(input1->GetDevice().IsCUDA());
   auto compute_dtype = input1->Dtype();
-  auto grad_output_dtype = grad_output->Dtype();
-  auto grad_output_promoted =
-      grad_output_dtype == compute_dtype
-          ? grad_output
-          : std::make_shared<Tensor>(grad_output->To(compute_dtype));
-
   // For bf16 compute, output in fp32 to preserve accumulation precision.
   auto output_dtype = (compute_dtype == DataType::kBFLOAT16)
                           ? DataType::kFLOAT32
@@ -199,8 +184,14 @@ std::shared_ptr<Tensor> MatmulBackwardOther(
   auto grad_other = std::make_shared<Tensor>(other_dims, output_dtype,
                                              grad_output->GetDevice());
 
-  // No Fill(0) needed: cuBLAS beta=0.0f means C is fully overwritten, never
-  // read.
+  if (!bs && grad_other->NumElements()) grad_other->Fill(0.0f);
+  if constexpr (time_major) grad_other = TimeMajor(grad_other);
+  if (!bs) return grad_other;
+  auto grad_output_dtype = grad_output->Dtype();
+  auto grad_output_promoted =
+      grad_output_dtype == compute_dtype
+          ? grad_output
+          : std::make_shared<Tensor>(grad_output->To(compute_dtype));
 
   auto device = grad_output->GetDevice();
 
@@ -209,40 +200,61 @@ std::shared_ptr<Tensor> MatmulBackwardOther(
   // C = A * B.T ==> grad_other.T[*, n, k] = grad_output.T[*, n, m] * input[*,
   // m, k] C = grad_other.T[*, n, k] A = grad_output.T[*, n, m] B = input.T[*,
   // k, m]
-  Dispatcher::Instance().Call<void>({device.type(), "Gemm"}, device,
-                                    GemmParams{
-                                        .trans_a = GemmTranspose::kNoTranspose,
-                                        .trans_b = GemmTranspose::kTranspose,
-                                        .m = static_cast<int>(n),
-                                        .n = static_cast<int>(k),
-                                        .k = static_cast<int>(m),
-                                        .A = grad_output_promoted->DataPtr(),
-                                        .lda = static_cast<int>(n),
-                                        .B = input1->DataPtr(),
-                                        .ldb = static_cast<int>(k),
-                                        .C = grad_other->DataPtr(),
-                                        .ldc = static_cast<int>(n),
-                                        .alpha = 1.0f,
-                                        .beta = 0.0f,
-                                        .batch_count = static_cast<int>(bs),
-                                        .stride_a = bs > 1 ? n * m : 0,
-                                        .stride_b = bs > 1 ? k * m : 0,
-                                        .stride_c = bs > 1 ? n * k : 0,
-                                        .input_dtype = compute_dtype,
-                                        .output_dtype = output_dtype,
-                                    });
+  const char *name =
+      time_major ? "AttentionMatmulBackwardOther" : "MatmulBackwardOther";
+  auto operand_a =
+      Matrix(name, grad_output_promoted, false, other_dims.size() == 5);
+  auto operand_b = Matrix(name, input1, false, other_dims.size() == 5);
+  BatchGemm(
+      device, operand_a, operand_b,
+      GemmParams{
+          .trans_a = operand_a.Op(false),
+          .trans_b = operand_b.Op(true),
+          .m = static_cast<int>(n),
+          .n = static_cast<int>(k),
+          .k = static_cast<int>(m),
+          .A = operand_a.tensor->DataPtr(),
+          .lda = operand_a.ld,
+          .B = operand_b.tensor->DataPtr(),
+          .ldb = operand_b.ld,
+          .C = grad_other->DataPtr(),
+          .ldc = CheckedGemmInt(grad_other->Strides()[other_dims.size() - 2]),
+          .alpha = 1.0f,
+          .beta = 0.0f,
+          .batch_count = bs,
+          .stride_a = bs > 1 ? operand_a.batch_stride : 0,
+          .stride_b = bs > 1 ? operand_b.batch_stride : 0,
+          .stride_c = bs > 1 ? n * k : 0,
+          .input_dtype = compute_dtype,
+          .output_dtype = output_dtype,
+      },
+      time_major ? grad_other.get() : nullptr);
 
   return grad_other;
 }
 
+auto MatmulBackwardOther(const std::shared_ptr<Tensor> &lhs,
+                         const std::shared_ptr<Tensor> &grad,
+                         const std::vector<int64_t> &shape) {
+  return MatmulBackwardOtherImpl<false>(lhs, grad, shape);
+}
+auto AttentionMatmulBackwardOther(const std::shared_ptr<Tensor> &lhs,
+                                  const std::shared_ptr<Tensor> &grad,
+                                  const std::vector<int64_t> &shape) {
+  return MatmulBackwardOtherImpl<true>(lhs, grad, shape);
+}
+
 }  // namespace infini_train::kernels::cuda
 
-#define REGISTER_CUDA_MATMUL_KERNEL(kernel_name)                        \
-  REGISTER_KERNEL(infini_train::Device::DeviceType::kCUDA, kernel_name, \
+#define REGISTER_CUDA_MATMUL_KERNEL(kernel_name)                              \
+  REGISTER_STRIDE_AWARE(infini_train::Device::DeviceType::kCUDA, kernel_name) \
+  REGISTER_KERNEL(infini_train::Device::DeviceType::kCUDA, kernel_name,       \
                   infini_train::kernels::cuda::kernel_name)
 
 REGISTER_CUDA_MATMUL_KERNEL(MatmulForward)
 REGISTER_CUDA_MATMUL_KERNEL(MatmulBackwardInput)
 REGISTER_CUDA_MATMUL_KERNEL(MatmulBackwardOther)
+REGISTER_CUDA_MATMUL_KERNEL(AttentionMatmulForward)
+REGISTER_CUDA_MATMUL_KERNEL(AttentionMatmulBackwardOther)
 
 #undef REGISTER_CUDA_MATMUL_KERNEL

@@ -52,12 +52,27 @@ void Sum::SetupContext(
     const std::vector<std::shared_ptr<Tensor>> &output_tensors) {
   const auto &input = input_tensors[0];
   input_dims_ = input->Dims();
+  broadcast_grad_ =
+      !input->IsContiguous() && input->UseViewPath() && input_dims_.size() <= 8;
 }
 
 std::vector<std::shared_ptr<Tensor>> Sum::Backward(
     const std::vector<std::shared_ptr<Tensor>> &grad_outputs) {
   CHECK_EQ(grad_outputs.size(), 1);
   const auto &grad_output = grad_outputs[0];
+
+  if (broadcast_grad_) {
+    const auto axis =
+        dim_ < 0 ? dim_ + static_cast<int64_t>(input_dims_.size()) : dim_;
+    auto strides = grad_output->Strides();
+    if (keep_dim_) {
+      strides.at(axis) = 0;
+    } else {
+      strides.insert(strides.begin() + axis, 0);
+    }
+    return {grad_output->AsStrided(input_dims_, strides,
+                                   grad_output->StorageOffset())};
+  }
 
   auto device = grad_output->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(

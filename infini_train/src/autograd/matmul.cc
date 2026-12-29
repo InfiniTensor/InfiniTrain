@@ -17,7 +17,8 @@ std::vector<std::shared_ptr<Tensor>> Matmul::Forward(
 
   auto device = input1->GetDevice().type();
   return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "MatmulForward"}, input1, input2)};
+      {device, time_major_ ? "AttentionMatmulForward" : "MatmulForward"},
+      input1, input2)};
 }
 
 void Matmul::SetupContext(
@@ -70,7 +71,9 @@ std::vector<std::shared_ptr<Tensor>> Matmul::Backward(
   if (need_grad_input2) {
     CHECK(input1 != nullptr) << "input1 not saved but need_grad_input2 is true";
     grad_other = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-        {device, "MatmulBackwardOther"}, input1, grad_output, input2_dims_);
+        {device,
+         time_major_ ? "AttentionMatmulBackwardOther" : "MatmulBackwardOther"},
+        input1, grad_output, input2_dims_);
   }
 
   return {grad_input, grad_other};

@@ -44,6 +44,8 @@ std::shared_ptr<Tensor> Stack(
 
   size_t offset = 0;
   for (const auto &tensor : tensors) {
+    CHECK(stacked_tensor->IsContiguous()) << __func__;
+    CHECK(tensor->IsContiguous()) << __func__;
     memcpy(reinterpret_cast<uint8_t *>(stacked_tensor->DataPtr()) + offset,
            tensor->DataPtr(), tensor->SizeInBytes());
     offset += tensor->SizeInBytes();

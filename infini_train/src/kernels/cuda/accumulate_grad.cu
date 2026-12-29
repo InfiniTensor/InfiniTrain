@@ -1,9 +1,13 @@
 #include <cmath>
 #include <memory>
+#include <type_traits>
+
+#include "glog/logging.h"
 
 #include "infini_train/include/common/cuda/kernel_helper.cuh"
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/optimizer.h"
 #include "infini_train/include/tensor.h"
 
 #include "infini_train/src/core/runtime/cuda/cuda_dispatch.h"
@@ -45,31 +49,29 @@ void AccumulateGrad(const std::shared_ptr<Tensor> &gradient, float rate,
       "CUDA AccumulateGrad");
 }
 
-template <typename T>
+template <typename T, typename Acc>
 __global__ void AdamAccumulateGradKernel(const T *grad_data, T *param_data,
-                                         size_t num_elements, T *m_data,
-                                         T *v_data, float learning_rate,
+                                         size_t num_elements, Acc *m_data,
+                                         Acc *v_data, float learning_rate,
                                          float beta1, float beta2, float eps,
                                          const float bias_correction_m,
                                          const float bias_correction_v) {
   size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
   if (idx < num_elements) {
-    m_data[idx] =
-        common::cuda::Fma(common::cuda::Cast<T>(beta1), m_data[idx],
-                          common::cuda::Cast<T>(1 - beta1) * grad_data[idx]);
-    v_data[idx] = common::cuda::Fma(
-        common::cuda::Cast<T>(beta2), v_data[idx],
-        common::cuda::Cast<T>(1 - beta2) * grad_data[idx] * grad_data[idx]);
+    const Acc gradient = common::cuda::Cast<Acc>(grad_data[idx]);
+    m_data[idx] = common::cuda::Fma(static_cast<Acc>(beta1), m_data[idx],
+                                    (1 - beta1) * gradient);
+    v_data[idx] = common::cuda::Fma(static_cast<Acc>(beta2), v_data[idx],
+                                    (1 - beta2) * gradient * gradient);
 
     const float m_hat =
         common::cuda::Cast<float>(m_data[idx]) / bias_correction_m;
     const float v_hat =
         common::cuda::Cast<float>(v_data[idx]) / bias_correction_v;
 
-    param_data[idx] = common::cuda::Sub(
-        param_data[idx],
-        common::cuda::Cast<T>(learning_rate * m_hat *
-                              __frcp_rn(__fsqrt_rn(v_hat) + eps)));
+    param_data[idx] = common::cuda::Cast<T>(
+        common::cuda::Cast<Acc>(param_data[idx]) -
+        learning_rate * m_hat * __frcp_rn(__fsqrt_rn(v_hat) + eps));
   }
 }
 
@@ -78,6 +80,9 @@ void AdamAccumulateGrad(const std::shared_ptr<Tensor> &grad,
                         const std::shared_ptr<Tensor> &m,
                         const std::shared_ptr<Tensor> &v, float learning_rate,
                         float beta1, float beta2, float eps, int64_t t) {
+  CHECK(grad->Dtype() == param->Dtype() &&
+        m->Dtype() == optimizers::AdamMomentType(param->Dtype()) &&
+        v->Dtype() == m->Dtype());
   size_t num_elements = grad->NumElements();
 
   const float bias_correction_m = 1.0f - std::pow(beta1, t);
@@ -96,11 +101,12 @@ void AdamAccumulateGrad(const std::shared_ptr<Tensor> &grad,
   core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
       grad->Dtype(),
       [=]<typename T>() {
+        using Acc = std::conditional_t<sizeof(T) < sizeof(float), float, T>;
         AdamAccumulateGradKernel<<<num_blocks, threads_per_block, 0,
                                    cuda_stream>>>(
             static_cast<const T *>(grad->DataPtr()),
             static_cast<T *>(param->DataPtr()), num_elements,
-            static_cast<T *>(m->DataPtr()), static_cast<T *>(v->DataPtr()),
+            static_cast<Acc *>(m->DataPtr()), static_cast<Acc *>(v->DataPtr()),
             learning_rate, beta1, beta2, eps, bias_correction_m,
             bias_correction_v);
       },

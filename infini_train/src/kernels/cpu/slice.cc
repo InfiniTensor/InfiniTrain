@@ -1,11 +1,14 @@
 #include <stdint.h>
 
+#include <cstring>
 #include <functional>
 #include <memory>
+#include <unordered_map>
 #include <vector>
 
 #include "glog/logging.h"
 
+#include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
@@ -23,8 +26,9 @@ std::shared_ptr<Tensor> SliceForward(const std::shared_ptr<Tensor> &input,
   std::vector<int64_t> new_dims;
   for (int i = 0; i < starts.size(); ++i) {
     CHECK_LE(starts[i], ends[i]);
-    CHECK_LE(0, steps[i]);
-    new_dims.push_back((ends[i] - starts[i] + steps[i] - 1) / steps[i]);
+    CHECK_GT(steps[i], 0);
+    const auto length = ends[i] - starts[i];
+    new_dims.push_back(length ? 1 + (length - 1) / steps[i] : 0);
   }
 
   auto new_tensor =
@@ -55,16 +59,18 @@ std::shared_ptr<Tensor> SliceForward(const std::shared_ptr<Tensor> &input,
         src_offset += src_index[i] * src_strides[i];
         dst_offset += dst_index[i] * dst_strides[i];
       }
-      static_cast<float *>(new_tensor->DataPtr())[dst_offset] =
-          static_cast<const float *>(input->DataPtr())[src_offset];
+      const auto width = kDataTypeToSize.at(input->Dtype());
+      std::memcpy(
+          static_cast<char *>(new_tensor->DataPtr()) + dst_offset * width,
+          static_cast<const char *>(input->DataPtr()) + src_offset * width,
+          width);
       return;
     }
 
     // fill in the src_index and dst_index
-    int64_t out_i = 0;
-    for (int64_t i = starts[d]; i < ends[d]; i += steps[d]) {
-      src_index[d] = i;
-      dst_index[d] = out_i++;
+    for (int64_t index = 0; index < new_dims[d]; ++index) {
+      src_index[d] = starts[d] + index * steps[d];
+      dst_index[d] = index;
       recurse(d + 1);
     }
   };
@@ -85,8 +91,9 @@ std::shared_ptr<Tensor> SliceBackward(
   std::vector<int64_t> new_dims;
   for (int i = 0; i < starts.size(); ++i) {
     CHECK_LE(starts[i], ends[i]);
-    CHECK_LE(0, steps[i]);
-    new_dims.push_back((ends[i] - starts[i] + steps[i] - 1) / steps[i]);
+    CHECK_GT(steps[i], 0);
+    const auto length = ends[i] - starts[i];
+    new_dims.push_back(length ? 1 + (length - 1) / steps[i] : 0);
   }
 
   auto new_tensor = std::make_shared<Tensor>(input->Dims(), input->Dtype(),
@@ -118,16 +125,19 @@ std::shared_ptr<Tensor> SliceBackward(
         src_offset += src_index[i] * src_strides[i];
         dst_offset += dst_index[i] * dst_strides[i];
       }
-      static_cast<float *>(new_tensor->DataPtr())[src_offset] =
-          static_cast<const float *>(grad_output->DataPtr())[dst_offset];
+      const auto width = kDataTypeToSize.at(input->Dtype());
+      std::memcpy(
+          static_cast<char *>(new_tensor->DataPtr()) + src_offset * width,
+          static_cast<const char *>(grad_output->DataPtr()) +
+              dst_offset * width,
+          width);
       return;
     }
 
     // fill in the src_index and dst_index
-    int64_t out_i = 0;
-    for (int64_t i = starts[d]; i < ends[d]; i += steps[d]) {
-      src_index[d] = i;
-      dst_index[d] = out_i++;
+    for (int64_t index = 0; index < new_dims[d]; ++index) {
+      src_index[d] = starts[d] + index * steps[d];
+      dst_index[d] = index;
       recurse(d + 1);
     }
   };

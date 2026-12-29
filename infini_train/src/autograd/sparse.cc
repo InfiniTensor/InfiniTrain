@@ -2,6 +2,7 @@
 
 #include "glog/logging.h"
 
+#include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
@@ -34,9 +35,27 @@ std::vector<std::shared_ptr<Tensor>> Embedding::Backward(
   const auto &input = saved_tensors[0];
   const auto &grad_output = grad_outputs[0];
 
-  auto device = input->GetDevice().type();
+  const auto device = grad_output->GetDevice();
+  const auto expected_dtype = device.type() == Device::DeviceType::kCPU
+                                  ? DataType::kFLOAT32
+                                  : grad_output->Dtype();
+  bool overwrite = false;
+  std::shared_ptr<Tensor> direct_target;
+  if (Dispatcher::Instance().HasKernel(
+          {device.type(), "EmbeddingBackwardInto"})) {
+    direct_target = TryAcquireDirectLeafGradTarget(
+        /*input_idx=*/1, expected_dtype, weight_dims_, device,
+        {input.get(), grad_output.get()}, &overwrite);
+  }
+  if (direct_target) {
+    Dispatcher::Instance().Call<void>({device.type(), "EmbeddingBackwardInto"},
+                                      input, grad_output, direct_target,
+                                      overwrite);
+    MarkInputGradDirectlyAccumulated(/*input_idx=*/1);
+    return {nullptr, nullptr};
+  }
   auto grad_weight = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
-      {device, "EmbeddingBackward"}, input, weight_dims_, grad_output);
+      {device.type(), "EmbeddingBackward"}, input, weight_dims_, grad_output);
   return {nullptr, grad_weight};
 }
 }  // namespace infini_train::autograd

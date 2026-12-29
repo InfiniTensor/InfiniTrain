@@ -115,6 +115,13 @@ if(USE_CUDA)
   file(GLOB_RECURSE CUDA_KERNELS ${PROJECT_SOURCE_DIR}/infini_train/src/*.cu)
 
   add_library(infini_train_cuda_kernels STATIC ${CUDA_KERNELS})
+  option(INFINI_TRAIN_EXPERIMENTAL_SMALL_DENSE_CAST "Use the small dense BF16 cast kernel" OFF)
+  if(INFINI_TRAIN_EXPERIMENTAL_SMALL_DENSE_CAST)
+    add_compile_definitions(INFINI_TRAIN_EXPERIMENTAL_SMALL_DENSE_CAST=1)
+  endif()
+  if(BUILD_TEST)
+    target_compile_definitions(infini_train_cuda_kernels PRIVATE INFINI_TRAIN_TEST_CUDA_LAUNCH=1)
+  endif()
   set_target_properties(infini_train_cuda_kernels PROPERTIES CUDA_ARCHITECTURES "75;80;90")
 
   target_link_libraries(infini_train_cuda_kernels
@@ -278,6 +285,10 @@ endif()
 
 # Tools
 if(PROJECT_IS_TOP_LEVEL)
+if(NOT USE_CUDA)
+  add_executable(gpt2_cpu_parity EXCLUDE_FROM_ALL tools/gpt2_cpu_parity.cc)
+  link_infini_train_exe(gpt2_cpu_parity)
+endif()
 add_subdirectory(tools/infini_run)
 set_target_properties(infini_run PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
 endif()

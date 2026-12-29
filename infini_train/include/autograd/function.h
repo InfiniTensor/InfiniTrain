@@ -1,8 +1,10 @@
 #pragma once
 
 #include <stddef.h>
+#include <stdint.h>
 
 #include <functional>
+#include <initializer_list>
 #include <memory>
 #include <optional>
 #include <string>
@@ -12,7 +14,10 @@
 #include "infini_train/include/autocast.h"
 
 namespace infini_train {
+class Device;
 class Tensor;
+class TensorBuffer;
+enum class DataType : int8_t;
 class HookHandle;
 template <typename HookType>
 class HookHandleImpl;
@@ -45,6 +50,7 @@ class FunctionCtx {
   };
 
   FunctionCtx();
+  ~FunctionCtx();
 
   void SaveForBackward(const std::vector<std::shared_ptr<Tensor>> &tensors);
 
@@ -60,6 +66,9 @@ class FunctionCtx {
  private:
   struct SavedTensorEntry {
     std::shared_ptr<Tensor> tensor;
+    std::weak_ptr<TensorBuffer> saved_buffer;
+    uint64_t saved_version = 0;
+    bool has_saved_storage = false;
     std::shared_ptr<void> hook_state;
     SavedTensorUnpackHook unpack;
   };
@@ -125,10 +134,19 @@ class Function : public std::enable_shared_from_this<Function> {
   const std::string &type() const;
 
  protected:
+  virtual bool AcceptsMissingOutputGrads() const;
+  std::shared_ptr<Tensor> TryAcquireDirectLeafGradTarget(
+      size_t input_idx, DataType expected_dtype,
+      const std::vector<int64_t> &expected_dims, const Device &expected_device,
+      std::initializer_list<const Tensor *> forbidden_aliases,
+      bool *out_overwrite) const;
+  void MarkInputGradDirectlyAccumulated(size_t input_idx);
   FunctionCtx ctx_;
 
  private:
+  friend class AccumulateGrad;
   std::vector<std::pair<std::shared_ptr<Function>, int>> next_functions_;
+  std::vector<size_t> direct_accumulated_inputs_;
   int dependencies_number_ = 0;
   int dependencies_reached_ = 0;
   int grad_outputs_reached_ = 0;

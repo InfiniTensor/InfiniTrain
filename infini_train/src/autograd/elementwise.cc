@@ -270,6 +270,12 @@ std::vector<std::shared_ptr<Tensor>> Log::Backward(
       {device, "LogBackward"}, grad_output, input)};
 }
 
+void MaskFunction::SetupContext(
+    const std::vector<std::shared_ptr<Tensor>> &,
+    const std::vector<std::shared_ptr<Tensor>> &output_tensors) {
+  ctx_.MarkNonDifferentiable(output_tensors);
+}
+
 std::vector<std::shared_ptr<Tensor>> Equals::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 2);

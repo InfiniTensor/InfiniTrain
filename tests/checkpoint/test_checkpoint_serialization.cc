@@ -5,10 +5,12 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <initializer_list>
 #include <iterator>
 #include <map>
 #include <memory>
 #include <optional>
+#include <random>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -239,6 +241,37 @@ TEST_P(CheckpointSerializationTest, SaveAndLoadModelFP32) {
   test::ExpectTensorNear(model2->parameter("weight"), 0.42f, 1e-6f);
 
   std::filesystem::remove_all(dir);
+}
+
+TEST(CheckpointViewTest, SavesLogicalColumnsAndBroadcastRows) {
+  std::random_device random;
+  std::filesystem::path dir;
+  do {
+    dir = std::filesystem::temp_directory_path() /
+          ("test_ckpt_view_" + std::to_string(random()));
+  } while (!std::filesystem::create_directory(dir));
+  const auto path = dir / "state.bin";
+  auto matrix = std::make_shared<Tensor>(std::vector<int64_t>{2, 4},
+                                         DataType::kFLOAT32, Device());
+  auto *values = static_cast<float *>(matrix->DataPtr());
+  for (int index = 0; index < 8; ++index) values[index] = index;
+  auto columns = matrix->AsStrided({2, 2}, {4, 1}, 1);
+  auto rows = matrix->AsStrided({2, 2}, {0, 1}, 5);
+  ASSERT_FALSE(columns->IsContiguous());
+  Checkpoint::SaveStateDictFile(path, {{"columns", columns}, {"rows", rows}});
+  auto loaded = Checkpoint::LoadStateDictFile(path);
+  std::filesystem::remove(path);
+  std::filesystem::remove(dir);
+  for (const auto &key : {"columns", "rows"}) {
+    const auto &tensor = loaded.at(key);
+    ASSERT_EQ(tensor->Dims(), columns->Dims());
+    ASSERT_TRUE(tensor->IsContiguous());
+    const auto *data = static_cast<const float *>(tensor->DataPtr());
+    EXPECT_EQ(data[0], std::string(key) == "columns" ? 1 : 5);
+    EXPECT_EQ(data[1], std::string(key) == "columns" ? 2 : 6);
+    EXPECT_EQ(data[2], 5);
+    EXPECT_EQ(data[3], 6);
+  }
 }
 
 TEST_P(CheckpointSerializationTest, DirectMetadataOffsetSupportsColumnSlices) {

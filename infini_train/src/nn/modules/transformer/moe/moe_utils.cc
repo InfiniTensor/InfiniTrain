@@ -83,8 +83,10 @@ PermutationMetadata BuildPermutationMetadata(
   CHECK_GT(num_tokens, 0);
   CHECK_GT(num_experts, 0);
 
-  Tensor routing_map_cpu_storage = routing_map->To(Device());
+  Tensor routing_map_cpu_storage =
+      routing_map->Detach()->Contiguous()->To(Device());
   auto routing_map_cpu = std::make_shared<Tensor>(routing_map_cpu_storage);
+  CHECK(routing_map_cpu->IsContiguous()) << __func__;
   const auto *routing_map_ptr =
       static_cast<const bool *>(routing_map_cpu->DataPtr());
 
@@ -119,6 +121,10 @@ PermutationMetadata BuildPermutationMetadata(
                                DataType::kINT64, Device());
   auto tokens_per_expert_cpu = std::make_shared<Tensor>(
       std::vector<int64_t>{num_experts}, DataType::kINT64, Device());
+  CHECK(sorted_indices_cpu->IsContiguous()) << __func__;
+  CHECK(selected_probs_indices_cpu->IsContiguous()) << __func__;
+  CHECK(expanded_sorted_indices_cpu->IsContiguous()) << __func__;
+  CHECK(tokens_per_expert_cpu->IsContiguous()) << __func__;
   auto *sorted_indices_ptr =
       static_cast<int64_t *>(sorted_indices_cpu->DataPtr());
   auto *selected_probs_indices_ptr =
@@ -172,8 +178,9 @@ PermutationResult Permute(const std::shared_ptr<Tensor> &tokens,
           metadata.expanded_sorted_indices->RepeatInterleave(hidden_size, 1);
     }
     permuted_input = tokens->Gather(0, expanded_sorted_indices);
-    permuted_probs = probs->View({static_cast<int64_t>(probs->NumElements())})
-                         ->Gather(0, metadata.selected_probs_indices);
+    permuted_probs =
+        probs->Reshape({static_cast<int64_t>(probs->NumElements())})
+            ->Gather(0, metadata.selected_probs_indices);
   }
 
   return {permuted_input, permuted_probs, metadata};

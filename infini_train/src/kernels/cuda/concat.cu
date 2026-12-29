@@ -13,6 +13,7 @@
 
 #include "infini_train/src/core/runtime/cuda/cuda_dispatch.h"
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
+#include "infini_train/src/kernels/cuda/common/stride.cuh"
 
 namespace infini_train::kernels::cuda {
 __device__ __forceinline__ int64_t UpperBoundI64(const int64_t *offsets,
@@ -271,6 +272,80 @@ std::vector<std::shared_ptr<Tensor>> ConcatBackward(
 
   return grads;
 }
+namespace {
+struct QKVInputs {
+  const void *data[3];
+  StrideLayout layout[3];
+  bool bf16[3];
+};
+template <typename Output>
+__global__ void ConcatQKVKernel(QKVInputs inputs, Output *output, size_t total,
+                                int64_t query, int64_t kv) {
+  const size_t index =
+      static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (index >= total) return;
+  const auto width = query + 2 * kv;
+  const auto col = index % width;
+  const int part = col < query ? 0 : col < query + kv ? 1 : 2;
+  float value = 0;
+  if (inputs.data[part]) {
+    const auto local = index / width * (part ? kv : query) + col -
+                       (part ? query + (part - 1) * kv : 0);
+    const auto offset = inputs.layout[part].Offset(local);
+    value = inputs.bf16[part]
+                ? static_cast<float>(static_cast<const nv_bfloat16 *>(
+                      inputs.data[part])[offset])
+                : static_cast<const float *>(inputs.data[part])[offset];
+  }
+  output[index] = static_cast<Output>(value);
+}
+}  // namespace
+
+std::shared_ptr<Tensor> ConcatQKV(
+    const std::vector<std::shared_ptr<Tensor>> &parts, int64_t heads,
+    int64_t groups, int64_t dim) {
+  CHECK_EQ(parts.size(), 3);
+  const auto first =
+      std::find_if(parts.begin(), parts.end(),
+                   [](const auto &part) { return part != nullptr; });
+  CHECK(first != parts.end());
+  const auto device = (*first)->GetDevice();
+  auto shape = (*first)->Dims();
+  CHECK_EQ(shape.size(), 4);
+  auto dtype = (*first)->Dtype();
+  QKVInputs inputs{};
+  for (int index = 0; index < 3; ++index) {
+    const auto &part = parts[index];
+    if (!part) continue;
+    CHECK(part->GetDevice() == device);
+    CHECK(part->Dims() == std::vector<int64_t>({shape[0], shape[1],
+                                                index ? groups : heads, dim}));
+    CHECK(part->Dtype() == DataType::kFLOAT32 ||
+          part->Dtype() == DataType::kBFLOAT16);
+    inputs.bf16[index] = part->Dtype() == DataType::kBFLOAT16;
+    dtype = PromoteDataTypes(dtype, part->Dtype());
+    inputs.data[index] = part->DataPtr();
+    inputs.layout[index] = LayoutOf(part);
+  }
+  shape.resize(3);
+  shape.back() = (heads + 2 * groups) * dim;
+  auto output = std::make_shared<Tensor>(shape, dtype, device);
+  const auto total = output->NumElements();
+  if (!total) return output;
+  auto stream = static_cast<core::cuda::CudaStream *>(
+                    core::GetDeviceGuardImpl(device.type())->GetStream(device))
+                    ->cuda_stream();
+  core::cuda::DispatchCudaFunc<DataType::kFLOAT32, DataType::kBFLOAT16>(
+      dtype,
+      [&]<typename Output>() {
+        ConcatQKVKernel<<<(total + 255) / 256, 256, 0, stream>>>(
+            inputs, static_cast<Output *>(output->DataPtr()), total,
+            heads * dim, groups * dim);
+      },
+      "CUDA ConcatQKV");
+  CUDA_CHECK(cudaGetLastError());
+  return output;
+}
 }  // namespace infini_train::kernels::cuda
 
 #define REGISTER_CUDA_CONCAT_KERNEL(kernel_name)                        \
@@ -278,6 +353,8 @@ std::vector<std::shared_ptr<Tensor>> ConcatBackward(
                   infini_train::kernels::cuda::kernel_name)
 
 REGISTER_CUDA_CONCAT_KERNEL(ConcatForward)
+REGISTER_CUDA_CONCAT_KERNEL(ConcatQKV)
+REGISTER_STRIDE_AWARE(infini_train::Device::DeviceType::kCUDA, ConcatQKV)
 REGISTER_CUDA_CONCAT_KERNEL(ConcatBackward)
 
 #undef REGISTER_CUDA_CONCAT_KERNEL

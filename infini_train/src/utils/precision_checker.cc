@@ -16,6 +16,8 @@
 #include <unordered_map>
 #include <utility>
 
+#include "glog/logging.h"
+
 #include "infini_train/include/autograd/function.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
@@ -333,6 +335,7 @@ void PrecisionChecker::CheckTensors(
     std::shared_ptr<Tensor> cpu_tensor =
         std::make_shared<Tensor>(tensor->To(Device()));
 
+    CHECK(cpu_tensor->IsContiguous()) << __func__;
     const float *float_data = static_cast<const float *>(cpu_tensor->DataPtr());
     const size_t byte_size = cpu_tensor->SizeInBytes();
     const size_t num_elements = cpu_tensor->NumElements();
@@ -369,6 +372,7 @@ void PrecisionChecker::CheckTensors(
           float32_tensor =
               std::make_shared<Tensor>(cpu_tensor->To(DataType::kFLOAT32));
         }
+        CHECK(float32_tensor->IsContiguous()) << __func__;
         const float *data_ptr =
             static_cast<const float *>(float32_tensor->DataPtr());
         size_t num_elems = float32_tensor->NumElements();
@@ -377,6 +381,7 @@ void PrecisionChecker::CheckTensors(
         md5 = ComputeMD5(quantized.data(), quantized.size() * sizeof(float));
       } else {
         // Original precision MD5
+        CHECK(cpu_tensor->IsContiguous()) << __func__;
         md5 = ComputeMD5(cpu_tensor->DataPtr(), byte_size);
       }
       log_stream << context_key << " " << log_name << " tensor[" << i << "]: "

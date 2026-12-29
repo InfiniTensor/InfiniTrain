@@ -194,7 +194,7 @@ std::shared_ptr<Tensor> AllGatherAlongDim(const std::shared_ptr<Tensor> &tensor,
   CHECK_GE(dim, 0);
   CHECK_LT(dim, static_cast<int64_t>(tensor->Dims().size()));
 
-  auto gathered = function::AllGather(tensor, pg);
+  auto gathered = function::AllGather(tensor->Contiguous(), pg);
   if (dim == 0) {
     return gathered;
   }
@@ -206,7 +206,7 @@ std::shared_ptr<Tensor> AllGatherAlongDim(const std::shared_ptr<Tensor> &tensor,
 std::shared_ptr<Tensor> ReduceScatterAlongFirstDim(
     const std::shared_ptr<Tensor> &tensor, comm::ReduceOpType reduce_op,
     const ProcessGroup *pg) {
-  return function::ReduceScatter(tensor, reduce_op, pg);
+  return function::ReduceScatter(tensor->Contiguous(), reduce_op, pg);
 }
 
 // Call once after all microbatch backwards, before gradient clipping and

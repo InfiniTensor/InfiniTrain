@@ -17,6 +17,12 @@ infini_train_add_test(test_context_parallel
   TEST_TIMEOUT 30
 )
 
+add_test(NAME TensorParallelView.ReduceLogicalColumns
+  COMMAND test_context_parallel --context-parallel=1 --tensor-parallel=2
+    --gtest_filter=TensorParallelViewTest.*)
+set_tests_properties(TensorParallelView.ReduceLogicalColumns PROPERTIES
+  RUN_SERIAL TRUE TIMEOUT 60 SKIP_REGULAR_EXPRESSION "\\[  SKIPPED \\]")
+
 add_test(NAME ContextParallelLayout.Contiguous
   COMMAND test_context_parallel --attention-cp-layout=contiguous
     --gtest_filter=ContextParallelLayoutTest.*)
@@ -27,6 +33,8 @@ set_tests_properties(ContextParallelLayout.Contiguous ContextParallelLayout.Sing
   PROPERTIES LABELS cpu TIMEOUT 30)
 
 if(USE_CUDA AND USE_NCCL)
+  set_tests_properties(TensorParallelView.ReduceLogicalColumns PROPERTIES
+    LABELS "cuda;accelerator;hardware")
   function(add_cp_attention_test name cp_size tp_size mode hierarchy layout)
     add_test(NAME ContextParallelCUDA.${name}
       COMMAND test_context_parallel --gtest_filter=ContextParallelAttentionTest.*

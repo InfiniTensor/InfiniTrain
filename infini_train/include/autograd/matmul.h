@@ -16,7 +16,8 @@ class Matmul : public Function {
  public:
   static constexpr char kType[] = "MatmulFunction";
 
-  Matmul() : Function(kType) {}
+  explicit Matmul(bool time_major = false)
+      : Function(kType), time_major_(time_major) {}
 
   std::vector<std::shared_ptr<Tensor>> Forward(
       const std::vector<std::shared_ptr<Tensor>> &input_tensors) override;
@@ -27,6 +28,7 @@ class Matmul : public Function {
       const std::vector<std::shared_ptr<Tensor>> &grad_outputs) override;
 
  private:
+  bool time_major_;
   int64_t out_features_ = 0;
   std::vector<int64_t> input1_dims_;
   std::vector<int64_t> input2_dims_;

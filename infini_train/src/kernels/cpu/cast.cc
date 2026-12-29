@@ -27,8 +27,10 @@ std::shared_ptr<Tensor> Cast(std::shared_ptr<Tensor> input, DataType dtype) {
       DataTypeList<INFINI_ALL_NUMERIC_TYPES, INFINI_LOGICAL_TYPES>>(
       {dtype, input->Dtype()},
       [=]<typename Tdst, typename Tsrc>() {
-        auto dst = static_cast<Tdst *>(dst_tensor->DataPtr());
-        auto src = static_cast<const Tsrc *>(input->DataPtr());
+        auto dst = static_cast<Tdst *>(const_cast<void *>(
+            static_cast<const Tensor &>(*dst_tensor).DataPtr()));
+        auto src = static_cast<const Tsrc *>(
+            static_cast<const Tensor &>(*input).DataPtr());
 #pragma omp parallel for simd
         for (size_t i = 0; i < dst_tensor->NumElements(); ++i) {
           dst[i] = common::cpu::Cast<Tdst>(src[i]);

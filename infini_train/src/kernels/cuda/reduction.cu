@@ -1,3 +1,5 @@
+#include <type_traits>
+
 #include <cub/cub.cuh>
 
 #include "infini_train/include/common/cuda/common_cuda.h"
@@ -9,6 +11,8 @@
 
 #include "infini_train/src/core/runtime/cuda/cuda_dispatch.h"
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
+#include "infini_train/src/kernels/cuda/common/stride.cuh"
+#include "infini_train/src/kernels/reduction_shape.h"
 
 namespace infini_train::kernels::cuda {
 namespace {
@@ -59,29 +63,52 @@ struct IdentityFinalize {
 template <typename T, typename ReduceFunc, typename FinalizeOp, int BLOCK_SIZE>
 __global__ void GenericReduceKernel(const T *input, T *output, int64_t N,
                                     int64_t H, int64_t W,
-                                    FinalizeOp finalize_op) {
-  using BlockReduce = cub::BlockReduce<T, BLOCK_SIZE>;
+                                    FinalizeOp finalize_op,
+                                    StrideLayout layout) {
+  using Acc =
+      std::conditional_t<std::is_same_v<ReduceFunc, CubSumOp> &&
+                             std::is_same_v<FinalizeOp, IdentityFinalize<T>> &&
+                             sizeof(T) < sizeof(float),
+                         float, T>;
+  using BlockReduce = cub::BlockReduce<Acc, BLOCK_SIZE>;
   __shared__ typename BlockReduce::TempStorage temp_storage;
 
-  int idx = blockIdx.x;
+  const int64_t idx = blockIdx.x;
   if (idx >= N * W) {
     return;
   }
 
-  int n = idx / W;
-  int w = idx % W;
+  const int64_t batch = idx / W;
+  const int64_t column = idx % W;
 
-  T acc = CubOp<T, ReduceFunc>::Init();
+  Acc acc = CubOp<Acc, ReduceFunc>::Init();
   for (int64_t h = threadIdx.x; h < H; h += blockDim.x) {
-    int input_idx = (n * H + h) * W + w;
-    acc = CubOp<T, ReduceFunc>::Reduce(acc, input[input_idx]);
+    int64_t input_idx = (batch * H + h) * W + column;
+    acc = CubOp<Acc, ReduceFunc>::Reduce(
+        acc, common::cuda::Cast<Acc>(input[layout.Offset(input_idx)]));
   }
 
-  T reduced = BlockReduce(temp_storage).Reduce(acc, CubOp<T, ReduceFunc>::Op());
+  Acc reduced =
+      BlockReduce(temp_storage).Reduce(acc, CubOp<Acc, ReduceFunc>::Op());
 
   if (threadIdx.x == 0) {
-    output[idx] = finalize_op(reduced, H);
+    output[idx] = finalize_op(common::cuda::Cast<T>(reduced), H);
   }
+}
+
+template <typename T>
+__global__ void ShortSumKernel(const T *input, T *output, int64_t count,
+                               int64_t width, int64_t inner,
+                               StrideLayout layout) {
+  const int64_t index = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (index >= count) return;
+  const int64_t start = index / inner * width * inner + index % inner;
+  using Acc = std::conditional_t<sizeof(T) < sizeof(float), float, T>;
+  Acc sum = Acc(0);
+  for (int64_t repeat = 0; repeat < width; ++repeat)
+    sum +=
+        common::cuda::Cast<Acc>(input[layout.Offset(start + repeat * inner)]);
+  output[index] = common::cuda::Cast<T>(sum);
 }
 
 // Unified backward kernel for Mean, Sum, Max, and Min
@@ -90,16 +117,14 @@ __global__ void GenericReduceBackwardKernel(T *grad_input, const T *grad_output,
                                             const T *input, const T *reduced,
                                             int64_t N, int64_t H, int64_t W,
                                             bool is_mean, bool is_masked) {
-  int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  const int64_t idx = ReductionIndex(blockIdx.x, blockDim.x, threadIdx.x);
   if (idx >= N * H * W) {
     return;
   }
 
-  int n = idx / (H * W);
-  int hw = idx % (H * W);
-  int w = hw % W;
-
-  int reduced_idx = n * W + w;
+  const int64_t batch = idx / (H * W);
+  const int64_t column = idx % W;
+  const int64_t reduced_idx = batch * W + column;
 
   if (is_masked) {
     T selected = reduced[reduced_idx];
@@ -139,20 +164,19 @@ std::shared_ptr<Tensor> ReduceOpForward(const std::shared_ptr<Tensor> &input,
     output_dims.erase(output_dims.begin() + actual_dim);
   }
 
+  const auto shape = ReductionExtents(input_dims, actual_dim);
+  const int64_t count = shape.outer * shape.inner;
   auto dtype = input->Dtype();
+  constexpr int BLOCK_SIZE = 256;
+  const bool short_sum =
+      std::is_same_v<ReduceFunc, CubSumOp> &&
+      std::is_same_v<FinalizeOp<float>, IdentityFinalize<float>> &&
+      shape.width > 0 && shape.width <= 16;
+  const int num_blocks =
+      count ? ReductionBlocks(count, short_sum ? BLOCK_SIZE : 1) : 0;
   auto output =
       std::make_shared<Tensor>(output_dims, dtype, input->GetDevice());
-
-  int64_t N =
-      std::accumulate(input_dims.begin(), input_dims.begin() + actual_dim, 1,
-                      std::multiplies<int64_t>());
-  int64_t H = input_dims[actual_dim];
-  int64_t W = std::accumulate(input_dims.begin() + actual_dim + 1,
-                              input_dims.end(), 1, std::multiplies<int64_t>());
-
-  constexpr int BLOCK_SIZE = 256;
-  int threads_per_block = BLOCK_SIZE;
-  int num_blocks = N * W;
+  if (!count) return output;
 
   auto device = input->GetDevice();
   const auto &cuda_stream =
@@ -164,10 +188,18 @@ std::shared_ptr<Tensor> ReduceOpForward(const std::shared_ptr<Tensor> &input,
   core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
       dtype,
       [=]<typename T>() {
+        if (short_sum) {
+          ShortSumKernel<<<num_blocks, BLOCK_SIZE, 0, cuda_stream>>>(
+              static_cast<const T *>(input->DataPtr()),
+              static_cast<T *>(output->DataPtr()), count, shape.width,
+              shape.inner, LayoutOf(input));
+          return;
+        }
         GenericReduceKernel<T, ReduceFunc, FinalizeOp<T>, BLOCK_SIZE>
-            <<<num_blocks, threads_per_block, 0, cuda_stream>>>(
+            <<<num_blocks, BLOCK_SIZE, 0, cuda_stream>>>(
                 static_cast<const T *>(input->DataPtr()),
-                static_cast<T *>(output->DataPtr()), N, H, W, FinalizeOp<T>{});
+                static_cast<T *>(output->DataPtr()), shape.outer, shape.width,
+                shape.inner, FinalizeOp<T>{}, LayoutOf(input));
       },
       "CUDA ReductionForward");
   return output;
@@ -184,19 +216,15 @@ std::shared_ptr<Tensor> ReduceOpBackward(
   CHECK_GE(actual_dim, 0);
   CHECK_LT(actual_dim, input_dims.size());
 
+  const auto shape = ReductionExtents(input_dims, actual_dim);
+  const int64_t count = shape.outer * shape.inner * shape.width;
+  constexpr int threads_per_block = 256;
+  const int num_blocks = count ? ReductionBlocks(count, threads_per_block) : 0;
   auto dtype = grad_output->Dtype();
   auto grad_input =
       std::make_shared<Tensor>(input_dims, dtype, grad_output->GetDevice());
 
-  int64_t N =
-      std::accumulate(input_dims.begin(), input_dims.begin() + actual_dim, 1,
-                      std::multiplies<int64_t>());
-  int64_t H = input_dims[actual_dim];
-  int64_t W = std::accumulate(input_dims.begin() + actual_dim + 1,
-                              input_dims.end(), 1, std::multiplies<int64_t>());
-
-  int threads_per_block = 256;
-  int num_blocks = (N * H * W + threads_per_block - 1) / threads_per_block;
+  if (!count) return grad_input;
 
   auto device = grad_output->GetDevice();
   const auto &cuda_stream =
@@ -215,8 +243,8 @@ std::shared_ptr<Tensor> ReduceOpBackward(
             static_cast<T *>(grad_input->DataPtr()),
             static_cast<const T *>(grad_output->DataPtr()),
             input ? static_cast<const T *>(input->DataPtr()) : nullptr,
-            reduced ? static_cast<const T *>(reduced->DataPtr()) : nullptr, N,
-            H, W, is_mean, is_masked);
+            reduced ? static_cast<const T *>(reduced->DataPtr()) : nullptr,
+            shape.outer, shape.width, shape.inner, is_mean, is_masked);
       },
       "CUDA ReductionBackward");
   return grad_input;
@@ -280,6 +308,7 @@ std::shared_ptr<Tensor> MinBackward(const std::shared_ptr<Tensor> &grad_output,
 
 REGISTER_CUDA_REDUCTION_KERNEL(MeanForward)
 REGISTER_CUDA_REDUCTION_KERNEL(SumForward)
+REGISTER_STRIDE_AWARE(infini_train::Device::DeviceType::kCUDA, SumForward)
 REGISTER_CUDA_REDUCTION_KERNEL(MaxForward)
 REGISTER_CUDA_REDUCTION_KERNEL(MinForward)
 REGISTER_CUDA_REDUCTION_KERNEL(MeanBackward)

@@ -9,6 +9,7 @@
 
 #include "infini_train/src/core/runtime/cuda/cuda_dispatch.h"
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
+#include "infini_train/src/kernels/cuda/common/stride.cuh"
 
 namespace infini_train::kernels::cuda {
 
@@ -16,7 +17,9 @@ template <int BLOCK_SIZE, typename T>
 __global__ void LayerNormForwardKernel(const T *input, const T *weight,
                                        const T *bias, float *mean_out,
                                        float *rstd_out, T *output, float eps,
-                                       int embed_dim) {
+                                       int embed_dim, int64_t row_stride,
+                                       int64_t weight_stride,
+                                       int64_t bias_stride) {
   using BlockReduce = cub::BlockReduce<float, BLOCK_SIZE>;
   __shared__ typename BlockReduce::TempStorage temp_storage_mean;
   __shared__ typename BlockReduce::TempStorage temp_storage_rstd;
@@ -24,7 +27,7 @@ __global__ void LayerNormForwardKernel(const T *input, const T *weight,
   __shared__ float shared_rstd;
 
   const int token_idx = blockIdx.x;
-  const T *x = input + token_idx * embed_dim;
+  const T *x = input + token_idx * row_stride;
   T *y = output + token_idx * embed_dim;
 
   float sum = 0.0f;
@@ -56,8 +59,9 @@ __global__ void LayerNormForwardKernel(const T *input, const T *weight,
 
   for (int i = threadIdx.x; i < embed_dim; i += BLOCK_SIZE) {
     float norm = (common::cuda::Cast<float>(x[i]) - shared_mean) * shared_rstd;
-    y[i] = common::cuda::Cast<T>(norm * common::cuda::Cast<float>(weight[i]) +
-                                 common::cuda::Cast<float>(bias[i]));
+    y[i] = common::cuda::Cast<T>(
+        norm * common::cuda::Cast<float>(weight[i * weight_stride]) +
+        common::cuda::Cast<float>(bias[i * bias_stride]));
   }
 }
 
@@ -74,6 +78,8 @@ LayerNormForward(const std::shared_ptr<Tensor> &input,
   const int max_seqlen = input->Dims()[1];
   const int embed_dim = input->Dims()[2];
 
+  int64_t row_stride;
+  auto rows = stride::PrepareNormRows("LayerNormForward", input, row_stride);
   auto dtype = input->Dtype();
 
   auto output =
@@ -103,12 +109,13 @@ LayerNormForward(const std::shared_ptr<Tensor> &input,
         // needed.
         LayerNormForwardKernel<BLOCK_SIZE>
             <<<num_blocks, threads_per_block, 0, cuda_stream>>>(
-                static_cast<const T *>(input->DataPtr()),
+                static_cast<const T *>(rows->DataPtr()),
                 static_cast<const T *>(weight->DataPtr()),
                 static_cast<const T *>(bias->DataPtr()),
                 static_cast<float *>(mean->DataPtr()),
                 static_cast<float *>(rstd->DataPtr()),
-                static_cast<T *>(output->DataPtr()), eps, embed_dim);
+                static_cast<T *>(output->DataPtr()), eps, embed_dim, row_stride,
+                weight->Strides().back(), bias->Strides().back());
       },
       "CUDA LayerNormForward");
 
@@ -119,7 +126,9 @@ template <int BLOCK_SIZE, typename T>
 __global__ void LayerNormInputGradKernel(
     const T *__restrict__ input, const T *__restrict__ grad_output,
     const float *__restrict__ mean, const float *__restrict__ rstd,
-    const T *__restrict__ weight, T *__restrict__ grad_input, int embed_dim) {
+    const T *__restrict__ weight, T *__restrict__ grad_input, int embed_dim,
+    int64_t row_stride, int64_t grad_stride, int64_t weight_stride,
+    StrideLayout mean_layout, StrideLayout rstd_layout) {
   using BlockReduce = cub::BlockReduce<float, BLOCK_SIZE>;
   __shared__ typename BlockReduce::TempStorage temp_storage_mean;
   __shared__ typename BlockReduce::TempStorage temp_storage_norm;
@@ -129,18 +138,18 @@ __global__ void LayerNormInputGradKernel(
   int tid = threadIdx.x;
   int token_idx = blockIdx.x;
 
-  const T *input_ptr = input + token_idx * embed_dim;
-  const T *grad_output_ptr = grad_output + token_idx * embed_dim;
+  const T *input_ptr = input + token_idx * row_stride;
+  const T *grad_output_ptr = grad_output + token_idx * grad_stride;
   T *grad_input_ptr = grad_input + token_idx * embed_dim;
 
-  float mean_val = mean[token_idx];
-  float rstd_val = rstd[token_idx];
+  float mean_val = mean[mean_layout.Offset(token_idx)];
+  float rstd_val = rstd[rstd_layout.Offset(token_idx)];
 
   float dnorm_mean = 0.f;
   float dnorm_norm_mean = 0.f;
 
   for (int i = tid; i < embed_dim; i += BLOCK_SIZE) {
-    float dnorm = common::cuda::Cast<float>(weight[i]) *
+    float dnorm = common::cuda::Cast<float>(weight[i * weight_stride]) *
                   common::cuda::Cast<float>(grad_output_ptr[i]);
     float norm =
         (common::cuda::Cast<float>(input_ptr[i]) - mean_val) * rstd_val;
@@ -165,8 +174,9 @@ __global__ void LayerNormInputGradKernel(
     float grad_output_val = common::cuda::Cast<float>(grad_output_ptr[i]);
 
     grad_input_ptr[i] = common::cuda::Cast<T>(
-        (common::cuda::Cast<float>(weight[i]) * grad_output_val - shared_mean -
-         norm * shared_norm) *
+        (common::cuda::Cast<float>(weight[i * weight_stride]) *
+             grad_output_val -
+         shared_mean - norm * shared_norm) *
         rstd_val);
   }
 }
@@ -176,7 +186,8 @@ __global__ void LayerNormParameterGradKernel(
     const T *__restrict__ input, const T *__restrict__ grad_output,
     const float *__restrict__ mean, const float *__restrict__ rstd,
     T *__restrict__ grad_weight, T *__restrict__ grad_bias, int64_t num_tokens,
-    int embed_dim) {
+    int64_t row_stride, int64_t grad_stride, StrideLayout mean_layout,
+    StrideLayout rstd_layout) {
   using BlockReduce = cub::BlockReduce<float, BLOCK_SIZE>;
   __shared__ typename BlockReduce::TempStorage temp_storage_weight;
   __shared__ typename BlockReduce::TempStorage temp_storage_bias;
@@ -187,10 +198,12 @@ __global__ void LayerNormParameterGradKernel(
 
   for (int64_t token_idx = threadIdx.x; token_idx < num_tokens;
        token_idx += BLOCK_SIZE) {
-    int64_t offset = token_idx * embed_dim + feature_idx;
-    float grad_output_val = common::cuda::Cast<float>(grad_output[offset]);
-    float norm = (common::cuda::Cast<float>(input[offset]) - mean[token_idx]) *
-                 rstd[token_idx];
+    int64_t offset = token_idx * row_stride + feature_idx;
+    float grad_output_val = common::cuda::Cast<float>(
+        grad_output[token_idx * grad_stride + feature_idx]);
+    float norm = (common::cuda::Cast<float>(input[offset]) -
+                  mean[mean_layout.Offset(token_idx)]) *
+                 rstd[rstd_layout.Offset(token_idx)];
     grad_weight_sum += grad_output_val * norm;
     grad_bias_sum += grad_output_val;
   }
@@ -222,6 +235,10 @@ LayerNormBackward(const std::shared_ptr<Tensor> &input,
   const int embed_dim = input->Dims()[2];
   const int64_t num_tokens = static_cast<int64_t>(batch_size) * max_seqlen;
 
+  int64_t row_stride, grad_stride;
+  auto rows = stride::PrepareNormRows("LayerNormBackward", input, row_stride);
+  auto grads =
+      stride::PrepareNormRows("LayerNormBackward", grad_output, grad_stride);
   auto dtype = input->Dtype();
   CHECK(dtype == weight->Dtype() && dtype == bias->Dtype() &&
         dtype == grad_output->Dtype() && mean->Dtype() == DataType::kFLOAT32 &&
@@ -251,20 +268,23 @@ LayerNormBackward(const std::shared_ptr<Tensor> &input,
         grad_bias->Fill(0);
         LayerNormInputGradKernel<BLOCK_SIZE>
             <<<num_blocks, threads_per_block, 0, cuda_stream>>>(
-                static_cast<const T *>(input->DataPtr()),
-                static_cast<const T *>(grad_output->DataPtr()),
+                static_cast<const T *>(rows->DataPtr()),
+                static_cast<const T *>(grads->DataPtr()),
                 static_cast<const float *>(mean->DataPtr()),
                 static_cast<const float *>(rstd->DataPtr()),
                 static_cast<const T *>(weight->DataPtr()),
-                static_cast<T *>(grad_input->DataPtr()), embed_dim);
+                static_cast<T *>(grad_input->DataPtr()), embed_dim, row_stride,
+                grad_stride, weight->Strides().back(), LayoutOf(mean),
+                LayoutOf(rstd));
         LayerNormParameterGradKernel<BLOCK_SIZE>
             <<<embed_dim, threads_per_block, 0, cuda_stream>>>(
-                static_cast<const T *>(input->DataPtr()),
-                static_cast<const T *>(grad_output->DataPtr()),
+                static_cast<const T *>(rows->DataPtr()),
+                static_cast<const T *>(grads->DataPtr()),
                 static_cast<const float *>(mean->DataPtr()),
                 static_cast<const float *>(rstd->DataPtr()),
                 static_cast<T *>(grad_weight->DataPtr()),
-                static_cast<T *>(grad_bias->DataPtr()), num_tokens, embed_dim);
+                static_cast<T *>(grad_bias->DataPtr()), num_tokens, row_stride,
+                grad_stride, LayoutOf(mean), LayoutOf(rstd));
       },
       "CUDA LayerNormBackward");
 
@@ -272,8 +292,9 @@ LayerNormBackward(const std::shared_ptr<Tensor> &input,
 }
 }  // namespace infini_train::kernels::cuda
 
-#define REGISTER_CUDA_LAYERNORM_KERNEL(kernel_name)                     \
-  REGISTER_KERNEL(infini_train::Device::DeviceType::kCUDA, kernel_name, \
+#define REGISTER_CUDA_LAYERNORM_KERNEL(kernel_name)                           \
+  REGISTER_STRIDE_AWARE(infini_train::Device::DeviceType::kCUDA, kernel_name) \
+  REGISTER_KERNEL(infini_train::Device::DeviceType::kCUDA, kernel_name,       \
                   infini_train::kernels::cuda::kernel_name)
 
 REGISTER_CUDA_LAYERNORM_KERNEL(LayerNormForward)
