@@ -1,5 +1,7 @@
 #include "infini_train/include/autograd/elementwise.h"
 
+#include <stddef.h>
+
 #include <ostream>
 #include <utility>
 
@@ -9,7 +11,49 @@
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
 
+#include "infini_train/src/kernels/common/elementwise.h"
+
 namespace infini_train::autograd {
+namespace {
+const std::vector<int64_t> &OperandDims(const std::vector<int64_t> &dims) {
+  return dims;
+}
+
+const std::vector<int64_t> &OperandDims(const std::shared_ptr<Tensor> &tensor) {
+  return tensor->Dims();
+}
+
+// Add/Sub save shapes, while Mul/Div also need the operand values.
+template <typename Operand>
+std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> CallBinaryBackward(
+    const char *name, const std::shared_ptr<Tensor> &grad_output,
+    const Operand &a, const Operand &b) {
+  using Grads = std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>;
+  const auto device = grad_output->GetDevice();
+  auto &dispatcher = Dispatcher::Instance();
+  // Preserve the existing CPU and external backend kernel signatures.
+  if (!device.IsCUDA()) {
+    return dispatcher.Call<Grads>({device.type(), name}, grad_output, a, b);
+  }
+  const auto &out = grad_output->Dims();
+  auto expanded = [&](const std::vector<int64_t> &dims) {
+    CHECK_LE(dims.size(), out.size());
+    const size_t padding = out.size() - dims.size();
+    bool reduce = false;
+    for (size_t i = 0; i < out.size(); ++i) {
+      const auto dim = i < padding ? 1 : dims[i - padding];
+      CHECK(dim == out[i] || dim == 1) << "Invalid broadcast dimension " << i;
+      reduce |= dim != out[i];
+    }
+    return reduce;
+  };
+  const kernels::BinaryBroadcast broadcast{expanded(OperandDims(a)),
+                                           expanded(OperandDims(b))};
+  return dispatcher.Call<Grads>({device.type(), name}, grad_output, a, b,
+                                broadcast);
+}
+}  // namespace
+
 std::vector<std::shared_ptr<Tensor>> Neg::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   CHECK_EQ(input_tensors.size(), 1);
@@ -492,11 +536,8 @@ std::vector<std::shared_ptr<Tensor>> Add::Backward(
   CHECK_EQ(grad_outputs.size(), 1);
   const auto &grad_output = grad_outputs[0];
 
-  auto device = grad_output->GetDevice().type();
   auto [grad_a, grad_b] =
-      Dispatcher::Instance()
-          .Call<std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>>(
-              {device, "AddBackward"}, grad_output, a_dims_, b_dims_);
+      CallBinaryBackward("AddBackward", grad_output, a_dims_, b_dims_);
   return {grad_a, grad_b};
 }
 
@@ -543,11 +584,8 @@ std::vector<std::shared_ptr<Tensor>> Sub::Backward(
   CHECK_EQ(grad_outputs.size(), 1);
   const auto &grad_output = grad_outputs[0];
 
-  auto device = grad_output->GetDevice().type();
   auto [grad_a, grad_b] =
-      Dispatcher::Instance()
-          .Call<std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>>(
-              {device, "SubBackward"}, grad_output, a_dims_, b_dims_);
+      CallBinaryBackward("SubBackward", grad_output, a_dims_, b_dims_);
   return {grad_a, grad_b};
 }
 
@@ -579,11 +617,7 @@ std::vector<std::shared_ptr<Tensor>> Mul::Backward(
   CHECK_EQ(grad_outputs.size(), 1);
   const auto &grad_output = grad_outputs[0];
 
-  auto device = grad_output->GetDevice().type();
-  auto [grad_a, grad_b] =
-      Dispatcher::Instance()
-          .Call<std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>>(
-              {device, "MulBackward"}, grad_output, a, b);
+  auto [grad_a, grad_b] = CallBinaryBackward("MulBackward", grad_output, a, b);
   return {grad_a, grad_b};
 }
 
@@ -635,11 +669,7 @@ std::vector<std::shared_ptr<Tensor>> Div::Backward(
   CHECK_EQ(grad_outputs.size(), 1);
   const auto &grad_output = grad_outputs[0];
 
-  auto device = grad_output->GetDevice().type();
-  auto [grad_a, grad_b] =
-      Dispatcher::Instance()
-          .Call<std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>>(
-              {device, "DivBackward"}, grad_output, a, b);
+  auto [grad_a, grad_b] = CallBinaryBackward("DivBackward", grad_output, a, b);
   return {grad_a, grad_b};
 }
 }  // namespace infini_train::autograd

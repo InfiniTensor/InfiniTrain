@@ -280,6 +280,10 @@ endif()
 if(PROJECT_IS_TOP_LEVEL)
 add_subdirectory(tools/infini_run)
 set_target_properties(infini_run PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
+if(USE_CUDA)
+  add_executable(benchmark_binary_backward EXCLUDE_FROM_ALL tools/benchmark_binary_backward.cc)
+  link_infini_train_exe(benchmark_binary_backward)
+endif()
 endif()
 
 # Tests

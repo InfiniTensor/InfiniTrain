@@ -2,8 +2,11 @@
 #include <stdint.h>
 
 #include <cmath>
+#include <functional>
 #include <initializer_list>
 #include <memory>
+#include <numeric>
+#include <unordered_map>
 #include <vector>
 
 #include "gtest/gtest.h"
@@ -20,6 +23,14 @@
 using namespace infini_train;
 
 namespace {
+
+std::shared_ptr<Tensor> MakeBinaryInput(const std::vector<float> &values,
+                                        const std::vector<int64_t> &dims,
+                                        DataType dtype, Device device) {
+  auto fp32 =
+      std::make_shared<Tensor>(values.data(), dims, DataType::kFLOAT32, device);
+  return std::make_shared<Tensor>(fp32->To(dtype));
+}
 
 void ExpectExpGradient(const std::shared_ptr<Tensor> &actual,
                        const std::vector<float> &input_values,
@@ -167,6 +178,206 @@ TEST_P(AutogradElementwiseBackwardTest, MulBackward) {
   EXPECT_EQ(grad_inputs.size(), 2);
 }
 
+TEST_P(AutogradElementwiseBackwardTest, BinaryBroadcastForwardAndBackward) {
+  // Derive offsets explicitly for [batch, 3, 7], independently of the
+  // production broadcast metadata. Padding a leading one needs no reduction.
+  struct BroadcastCase {
+    int batch;
+    std::vector<int64_t> b_dims;
+    int (*b_index)(int);
+  };
+  const BroadcastCase cases[] = {
+      {2, {2, 3, 7}, [](int i) { return i; }},
+      {1, {3, 7}, [](int i) { return i; }},
+      {2, {7}, [](int i) { return i % 7; }},
+      {2, {3, 7}, [](int i) { return i % 21; }},
+      {2, {2, 1, 7}, [](int i) { return i / 21 * 7 + i % 7; }},
+      {2, {2, 3, 1}, [](int i) { return i / 7; }},
+      {2, {1}, [](int) { return 0; }},
+  };
+  struct Reference {
+    float value, dx, dy;
+  };
+  for (auto dtype :
+       {DataType::kFLOAT32, DataType::kFLOAT16, DataType::kBFLOAT16}) {
+    // Reduced-precision coverage targets the CUDA implementation.
+    if (!GetDevice().IsCUDA() && dtype != DataType::kFLOAT32) {
+      continue;
+    }
+    SCOPED_TRACE(kDataTypeToDesc.at(dtype));
+    const float atol = dtype == DataType::kFLOAT32   ? 1e-5f
+                       : dtype == DataType::kFLOAT16 ? 2e-3f
+                                                     : 2e-2f;
+    auto expect = [&](const std::shared_ptr<Tensor> &actual,
+                      const std::vector<int64_t> &dims,
+                      const std::vector<float> &expected) {
+      ASSERT_NE(actual, nullptr);
+      EXPECT_EQ(actual->Dims(), dims);
+      EXPECT_EQ(actual->Dtype(), dtype);
+      EXPECT_EQ(actual->GetDevice(), GetDevice());
+      test::ExpectTensorNear(
+          std::make_shared<Tensor>(actual->To(DataType::kFLOAT32)), expected,
+          atol);
+    };
+    for (const auto &[batch, b_dims, b_index] : cases) {
+      SCOPED_TRACE(::testing::Message() << "batch=" << batch << ", b="
+                                        << ::testing::PrintToString(b_dims));
+      const std::vector<int64_t> a_dims{batch, 3, 7};
+      const int n = batch * 21;
+      const int m = std::accumulate(b_dims.begin(), b_dims.end(), 1,
+                                    std::multiplies<int>());
+      std::vector<float> x(n), y(m), g(n);
+      for (int i = 0; i < n; ++i) {
+        x[i] = (i % 11 - 5) * 0.25f;
+        g[i] = (i % 5 - 1) * 0.25f;
+      }
+      for (int i = 0; i < m; ++i) {
+        y[i] = 1.0f + (i % 4) * 0.5f;
+      }
+      auto a = MakeBinaryInput(x, a_dims, dtype, GetDevice());
+      auto b = MakeBinaryInput(y, b_dims, dtype, GetDevice());
+      auto grad = MakeBinaryInput(g, a_dims, dtype, GetDevice());
+      auto check = [&](const auto &op, Reference (*eval)(float, float)) {
+        SCOPED_TRACE(op->type());
+        std::vector<float> output(n), grad_a(n), grad_b(m, 0.0f);
+        for (int i = 0; i < n; ++i) {
+          const int j = b_index(i);
+          const auto [value, dx, dy] = eval(x[i], y[j]);
+          output[i] = value;
+          grad_a[i] = g[i] * dx;
+          grad_b[j] += g[i] * dy;
+        }
+        auto result = op->Apply({a, b});
+        ASSERT_EQ(result.size(), 1);
+        auto grads = op->Backward({grad});
+        ASSERT_EQ(grads.size(), 2);
+        expect(result[0], a_dims, output);
+        expect(grads[0], a_dims, grad_a);
+        expect(grads[1], b_dims, grad_b);
+      };
+      check(std::make_shared<autograd::Add>(), [](float x, float y) {
+        return Reference{x + y, 1.0f, 1.0f};
+      });
+      check(std::make_shared<autograd::Sub>(), [](float x, float y) {
+        return Reference{x - y, 1.0f, -1.0f};
+      });
+      check(std::make_shared<autograd::Mul>(), [](float x, float y) {
+        return Reference{x * y, y, x};
+      });
+      check(std::make_shared<autograd::Div>(), [](float x, float y) {
+        return Reference{x / y, 1.0f / y, -x / (y * y)};
+      });
+    }
+  }
+}
+
+TEST_P(AutogradElementwiseBackwardTest, HalfDivBackwardLargeDenominator) {
+  if (!GetDevice().IsCUDA()) {
+    GTEST_SKIP() << "CUDA FP16 division";
+  }
+  auto a = MakeBinaryInput({512.0f, 512.0f}, {2, 1}, DataType::kFLOAT16,
+                           GetDevice());
+  auto b = MakeBinaryInput({256.0f}, {1}, DataType::kFLOAT16, GetDevice());
+  auto grad =
+      MakeBinaryInput({1.0f, 1.0f}, {2, 1}, DataType::kFLOAT16, GetDevice());
+  auto op = std::make_shared<autograd::Div>();
+  op->Apply({a, b});
+  auto grads = op->Backward({grad});
+  ASSERT_EQ(grads.size(), 2);
+  // 256^2 overflows FP16 but both gradients are representable.
+  test::ExpectTensorNear(
+      std::make_shared<Tensor>(grads[0]->To(DataType::kFLOAT32)), 1.0f / 256,
+      1e-5f);
+  test::ExpectTensorNear(
+      std::make_shared<Tensor>(grads[1]->To(DataType::kFLOAT32)), -1.0f / 64,
+      1e-5f);
+}
+
+TEST_P(AutogradElementwiseBackwardTest, HalfDivBackwardIntermediatePrecision) {
+  if (!GetDevice().IsCUDA()) {
+    GTEST_SKIP() << "CUDA FP16 division";
+  }
+  auto check = [&](int rows, int cols, float x, float y, float g) {
+    SCOPED_TRACE(::testing::Message()
+                 << "rows=" << rows << ", cols=" << cols << ", x=" << x
+                 << ", y=" << y << ", g=" << g);
+    const std::vector<int64_t> a_dims{rows, cols}, b_dims{cols};
+    auto a = MakeBinaryInput(std::vector<float>(rows * cols, x), a_dims,
+                             DataType::kFLOAT16, GetDevice());
+    auto b = MakeBinaryInput(std::vector<float>(cols, y), b_dims,
+                             DataType::kFLOAT16, GetDevice());
+    auto grad = MakeBinaryInput(std::vector<float>(rows * cols, g), a_dims,
+                                DataType::kFLOAT16, GetDevice());
+    auto op = std::make_shared<autograd::Div>();
+    op->Apply({a, b});
+    auto grads = op->Backward({grad});
+    ASSERT_EQ(grads.size(), 2);
+    ASSERT_NE(grads[0], nullptr);
+    ASSERT_NE(grads[1], nullptr);
+    EXPECT_EQ(grads[0]->Dims(), a_dims);
+    EXPECT_EQ(grads[1]->Dims(), b_dims);
+    EXPECT_EQ(grads[0]->Dtype(), DataType::kFLOAT16);
+    EXPECT_EQ(grads[1]->Dtype(), DataType::kFLOAT16);
+    // All final gradients are exactly representable, including subnormals.
+    test::ExpectTensorNear(
+        std::make_shared<Tensor>(grads[0]->To(DataType::kFLOAT32)), g / y,
+        0.0f);
+    test::ExpectTensorNear(
+        std::make_shared<Tensor>(grads[1]->To(DataType::kFLOAT32)),
+        -rows * (g / y) * (x / y), 0.0f);
+  };
+
+  // Both local derivatives overflow before scaling. Exercise the scalar
+  // kernel and a full FP16 vector followed by one tail element.
+  constexpr float kTiny = 1.0f / 65536;
+  check(1, 1, kTiny, kTiny, 1.0f / 1024);
+  check(1, 9, kTiny, kTiny, 1.0f / 1024);
+  for (int cols : {1, 3}) {  // WarpAtomic and TwoPassHist, respectively.
+    check(2, cols, kTiny, kTiny, 1.0f / 1024);
+    // -x/y^2 overflows or underflows FP16 before multiplication by g.
+    check(2, cols, 1.0f, 1.0f / 256, 1.0f / 1024);
+    check(64, cols, 1.0f, 8192.0f, 4096.0f);
+    // Each scaled contribution is -2^-26, but their sum is -2^-20.
+    check(64, cols, 1.0f, 256.0f, 1.0f / 1024);
+  }
+}
+
+TEST_P(AutogradElementwiseBackwardTest, MulBroadcastBackwardLongReduction) {
+  if (!GetDevice().IsCUDA()) {
+    GTEST_SKIP() << "CUDA reduction paths";
+  }
+  // Each bin sees enough contributions for low-precision atomics to lose
+  // increments. These dyadic inputs and final sums are exactly representable.
+  constexpr int kRows = 8192, kCols = 33;
+  const std::vector<int64_t> a_dims{kRows, kCols}, b_dims{kCols};
+  std::vector<float> x(kRows * kCols), expected(kCols, 0.0f);
+  for (int row = 0; row < kRows; ++row) {
+    for (int col = 0; col < kCols; ++col) {
+      const float value = (1 + col % 5) * (row % 2 == 0 ? 1.0f : 0.5f);
+      x[row * kCols + col] = value;
+      expected[col] += value;
+    }
+  }
+  for (auto dtype :
+       {DataType::kFLOAT32, DataType::kFLOAT16, DataType::kBFLOAT16}) {
+    SCOPED_TRACE(kDataTypeToDesc.at(dtype));
+    auto a = MakeBinaryInput(x, a_dims, dtype, GetDevice());
+    auto b = std::make_shared<Tensor>(b_dims, dtype, GetDevice());
+    b->Fill(2.0f);
+    auto grad = std::make_shared<Tensor>(a_dims, dtype, GetDevice());
+    grad->Fill(1.0f);
+    auto op = std::make_shared<autograd::Mul>();
+    op->Apply({a, b});
+    auto grads = op->Backward({grad});
+    ASSERT_EQ(grads.size(), 2);
+    EXPECT_EQ(grads[1]->Dims(), b_dims);
+    EXPECT_EQ(grads[1]->Dtype(), dtype);
+    test::ExpectTensorNear(
+        std::make_shared<Tensor>(grads[1]->To(DataType::kFLOAT32)), expected,
+        1e-5f);
+  }
+}
+
 TEST_P(AutogradElementwiseBackwardTest,
        Float32MulBroadcastBackwardAcrossLogicalWarps) {
   auto a = std::make_shared<Tensor>(std::vector<int64_t>{2, 64},
@@ -248,9 +459,12 @@ TEST_P(AutogradElementwiseBackwardTest,
                                        DataType::kBFLOAT16, GetDevice(), true);
   grad->Fill(1.0f);
   auto grad_inputs = mul_fn->Backward({grad});
-  EXPECT_EQ(grad_inputs.size(), 2);
+  ASSERT_EQ(grad_inputs.size(), 2);
   EXPECT_EQ(grad_inputs[0]->Dims(), (std::vector<int64_t>{512, 8192}));
   EXPECT_EQ(grad_inputs[1]->Dims(), (std::vector<int64_t>{8192}));
+  test::ExpectTensorNear(
+      std::make_shared<Tensor>(grad_inputs[1]->To(DataType::kFLOAT32)), 1024.0f,
+      1e-5f);
 }
 
 TEST_P(AutogradElementwiseBackwardTest, DivBackward) {

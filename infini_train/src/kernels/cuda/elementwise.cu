@@ -1,4 +1,8 @@
+#include "infini_train/src/kernels/common/elementwise.h"
+
 #include <cstddef>
+#include <cstdlib>
+#include <cstring>
 
 #include <cub/warp/warp_reduce.cuh>
 
@@ -60,6 +64,8 @@ inline BroadcastMeta MakeBroadcastMeta(const std::vector<int64_t> &a_dims,
   CHECK_LE(ndim, kMaxBroadcastDims)
       << "Broadcast ndim exceeds kMaxBroadcastDims (" << kMaxBroadcastDims
       << ")";
+  CHECK_LE(a_dims.size(), out_dims.size());
+  CHECK_LE(b_dims.size(), out_dims.size());
   m.ndim = ndim;
 
   std::vector<int64_t> a_shape(ndim, 1), b_shape(ndim, 1);
@@ -147,6 +153,13 @@ __global__ void BinaryForwardKernelNoBroadcast(T *__restrict__ output, Func fn,
   }
 }
 
+// Scale in the derivative's precision. FP16 Div returns float derivatives
+// that may overflow or underflow half before scaling or broadcast reduction.
+template <typename Out, typename T, typename D>
+__device__ __forceinline__ Out ApplyBinaryDerivative(T grad, D derivative) {
+  return common::cuda::Cast<Out>(Mul(common::cuda::Cast<D>(grad), derivative));
+}
+
 // Fast path backward: no broadcast, contiguous — skip CalcOffset entirely
 template <typename T, typename FuncA, typename FuncB>
 __global__ void BinaryBackwardKernelNoBroadcastFast(
@@ -158,8 +171,8 @@ __global__ void BinaryBackwardKernelNoBroadcastFast(
        idx < numel; idx += grid_stride) {
     const T a = inA ? inA[idx] : T(0);
     const T b = inB ? inB[idx] : T(0);
-    outA[idx] = Mul<T>(grad_out[idx], fn_a(a, b));
-    outB[idx] = Mul<T>(grad_out[idx], fn_b(a, b));
+    outA[idx] = ApplyBinaryDerivative<T>(grad_out[idx], fn_a(a, b));
+    outB[idx] = ApplyBinaryDerivative<T>(grad_out[idx], fn_b(a, b));
   }
 }
 
@@ -202,8 +215,10 @@ __global__ void BinaryBackwardKernelNoBroadcastVectorized(
     VecT outA_vec, outB_vec;
 #pragma unroll
     for (int i = 0; i < VecSize; ++i) {
-      outA_vec.val[i] = Mul<T>(g_vec.val[i], fn_a(a_vec.val[i], b_vec.val[i]));
-      outB_vec.val[i] = Mul<T>(g_vec.val[i], fn_b(a_vec.val[i], b_vec.val[i]));
+      outA_vec.val[i] = ApplyBinaryDerivative<T>(
+          g_vec.val[i], fn_a(a_vec.val[i], b_vec.val[i]));
+      outB_vec.val[i] = ApplyBinaryDerivative<T>(
+          g_vec.val[i], fn_b(a_vec.val[i], b_vec.val[i]));
     }
 
     // 128-bit vectorized stores
@@ -218,8 +233,8 @@ __global__ void BinaryBackwardKernelNoBroadcastVectorized(
        idx < numel; idx += grid_stride) {
     const T a = inA ? inA[idx] : T(0);
     const T b = inB ? inB[idx] : T(0);
-    outA[idx] = Mul<T>(grad_out[idx], fn_a(a, b));
-    outB[idx] = Mul<T>(grad_out[idx], fn_b(a, b));
+    outA[idx] = ApplyBinaryDerivative<T>(grad_out[idx], fn_a(a, b));
+    outB[idx] = ApplyBinaryDerivative<T>(grad_out[idx], fn_b(a, b));
   }
 }
 
@@ -328,22 +343,43 @@ __global__ void UnaryBackwardKernel(T *output, Func fn, size_t num_elements,
   }
 }
 
-enum class BF16Path { NoBroadcast, TwoPassHist, BlockReduce };
+void LogBinaryBackward(const char *path, BinaryBroadcast broadcast) {
+  static const bool enabled = [] {
+    const char *value = std::getenv("INFINITRAIN_LOG_BINARY_BACKWARD");
+    return value && std::strcmp(value, "1") == 0;
+  }();
+  if (enabled) {
+    LOG(INFO) << "BinaryBackward path=" << path
+              << " a_is_broadcasted=" << broadcast.a_is_broadcasted
+              << " b_is_broadcasted=" << broadcast.b_is_broadcasted;
+  }
+}
 
-// Lightweight and stable selector for bf16/half execution paths.
-inline BF16Path DecideBF16Path(const std::vector<int64_t> &b_shape,
-                               const std::vector<int64_t> &out_shape,
-                               size_t b_num_elements) {
-  if (ShapesEqual(b_shape, out_shape)) {
-    return BF16Path::NoBroadcast;
+enum class ReductionMode { kAuto, kHist, kAtomic };
+
+template <typename T>
+bool UseTwoPassHist(size_t numel, size_t bins, bool varies_last) {
+  // Keep the forced benchmark path within 48 KiB of shared memory,
+  // including one padding slot per 32 bins.
+  if (!varies_last || bins > 8192) {
+    return false;
   }
-  const bool varies_last = (b_shape.back() > 1);
-  if (varies_last) {
-    if (b_num_elements <= 4096) {
-      return BF16Path::TwoPassHist;  // shared histogram two-pass path
-    }
+  static const auto mode = [] {
+    const char *value = std::getenv("INFINITRAIN_BINARY_REDUCTION");
+    if (value && std::strcmp(value, "hist") == 0) return ReductionMode::kHist;
+    if (value && std::strcmp(value, "atomic") == 0)
+      return ReductionMode::kAtomic;
+    return ReductionMode::kAuto;
+  }();
+  if (mode != ReductionMode::kAuto) {
+    return mode == ReductionMode::kHist;
   }
-  return BF16Path::BlockReduce;  // fallback to block reduction kernel otherwise
+  // Low-precision atomics also need a workspace and a cast. For FP32
+  // the extra pass only pays off with many updates per bin.
+  if constexpr (std::is_same_v<T, float>) {
+    return bins <= 1024 && numel >= (1u << 20) && numel / bins >= 4096;
+  }
+  return bins <= 4096;
 }
 
 // Each B element is used exactly once, so gradients can be written directly
@@ -365,11 +401,11 @@ __global__ void BinaryBackwardKernelNoBroadcast(
     const T b = inB ? inB[b_off] : T(0);
 
     // Gradient for A has a one-to-one mapping, so we write directly.
-    outA[a_off] = Mul<T>(grad_out[idx], fn_a(a, b));
+    outA[a_off] = ApplyBinaryDerivative<T>(grad_out[idx], fn_a(a, b));
 
     // Gradient for B also maps one-to-one; no atomics or reductions are
     // required.
-    outB[b_off] = common::cuda::Cast<T>(Mul<T>(grad_out[idx], fn_b(a, b)));
+    outB[b_off] = ApplyBinaryDerivative<T>(grad_out[idx], fn_b(a, b));
   }
 }
 
@@ -400,20 +436,15 @@ __global__ void BinaryBackwardBhistPass1Kernel(
     const int bin = static_cast<int>(b_off);  // assume K fits in a 32-bit int
     const int pbin = bin + (bin >> 5);        // apply padding mapping
 
-    // Compute the offset for A under broadcasting.
-    const int64_t a_off = CalcOffset(idx, meta.ndim, meta.a_strides,
-                                     meta.a_shape, meta.out_strides);
-
-    const T a = inA ? inA[a_off] : T(0);
+    const T a = inA ? inA[idx] : T(0);
     const T b = inB ? inB[bin] : T(0);  // B is indexed via the flattened bin
 
     // A is not broadcast, so gradients can be written directly.
-    outA[a_off] = Mul<T>(grad_out[idx], fn_a(a, b));
+    outA[idx] = ApplyBinaryDerivative<T>(grad_out[idx], fn_a(a, b));
 
     // Accumulate B's contribution into the shared histogram using float
     // precision.
-    const float g =
-        common::cuda::Cast<float>(Mul<T>(grad_out[idx], fn_b(a, b)));
+    const float g = ApplyBinaryDerivative<float>(grad_out[idx], fn_b(a, b));
     atomicAdd(&s_hist[pbin], g);
   }
   __syncthreads();
@@ -426,44 +457,18 @@ __global__ void BinaryBackwardBhistPass1Kernel(
   }
 }
 
-// Second pass for histogram path: tile the workspace along CTA dimension and
-// atomically add into float buffer.
-template <typename T>
-__global__ void BinaryBackwardBhistPass2Reduce2D(const float *__restrict__ work,
-                                                 float *__restrict__ outB_accum,
-                                                 size_t numBlocks, int K,
-                                                 int tile_height) {
-  const int k = blockIdx.x * blockDim.x + threadIdx.x;
-  if (k >= K) {
-    return;
-  }
-
-  const size_t begin_row =
-      static_cast<size_t>(blockIdx.y) * static_cast<size_t>(tile_height);
-  const size_t end_row =
-      min(begin_row + static_cast<size_t>(tile_height), numBlocks);
-
-  float acc = 0.0f;
-  for (size_t row = begin_row; row < end_row; ++row) {
-    acc += work[row * static_cast<size_t>(K) + k];
-  }
-
-  atomicAdd(outB_accum + k, acc);
-}
-
 // Convert the accumulated float buffer back to the target type
 // (bf16/half/float).
 template <typename T>
-__global__ void CastFloatToTBhist(const float *__restrict__ src,
-                                  T *__restrict__ dst, int K) {
-  const int k = blockIdx.x * blockDim.x + threadIdx.x;
+__global__ void CastBinaryGradient(const float *__restrict__ src,
+                                   T *__restrict__ dst, size_t K) {
+  const size_t k = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (k < K) {
     dst[k] = common::cuda::Cast<T>(src[k]);
   }
 }
 
-// Legacy single-dimensional reduction fallback for small grids where atomic
-// tiling is unnecessary.
+// One thread per bin sums the partial histograms without atomics.
 template <typename T>
 __global__ void BinaryBackwardBhistPass2Reduce1D(const float *__restrict__ work,
                                                  T *__restrict__ outB,
@@ -480,18 +485,22 @@ __global__ void BinaryBackwardBhistPass2Reduce1D(const float *__restrict__ work,
   outB[k] = common::cuda::Cast<T>(acc);
 }
 
-// Helper that materializes the two-pass histogram path for bf16/half B
-// gradients.
+// The histogram accumulates in FP32 for every input dtype.
 template <typename T, typename FuncA, typename FuncB>
 void BinaryBackwardBhistLaunch(FuncA fn_a, FuncB fn_b, T *outA, T *outB,
                                const T *grad_out, const BroadcastMeta &meta,
                                size_t numel, int K, const T *inA, const T *inB,
                                cudaStream_t stream) {
-  const int kBlockSize = 256;
-  int grid = static_cast<int>((numel + kBlockSize - 1) / kBlockSize);
-  if (grid < 1) {
-    grid = 1;
-  }
+  int dev = 0;
+  int sm_count = 0;
+  CUDA_CHECK(cudaGetDevice(&dev));
+  CUDA_CHECK(
+      cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, dev));
+
+  // Pass 1 is grid-stride. Limit partial histograms to a few waves of
+  // blocks instead of allocating ceil(numel / 256) * K floats.
+  constexpr int kBlockSize = 256;
+  const int grid = std::min<size_t>(CEIL_DIV(numel, kBlockSize), 4 * sm_count);
 
   // Workspace layout: [grid, K] floats.
   float *work = nullptr;
@@ -506,62 +515,16 @@ void BinaryBackwardBhistLaunch(FuncA fn_a, FuncB fn_b, T *outA, T *outB,
                                                  numel, K, grad_out, inA, inB);
   CUDA_CHECK(cudaGetLastError());
 
-  // Pass 2: choose between 1D and 2D reductions depending on workload shape.
-  int dev = 0;
-  int sm_count = 0;
-  CUDA_CHECK(cudaGetDevice(&dev));
-  CUDA_CHECK(
-      cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, dev));
-
-  const int RED_THREADS = 256;
-  const int oneD_blocks = (K + RED_THREADS - 1) / RED_THREADS;
-
-  // Use the 2D path when the 1D kernel underutilizes the SMs and there are many
-  // partial histograms to merge.
-  const bool use2D = (oneD_blocks < sm_count) && (grid > 4 * sm_count);
-
-  if (!use2D) {
-    // Fallback: reuse the legacy 1D kernel without atomics.
-    const dim3 rgrid(oneD_blocks);
-    const dim3 rblock(RED_THREADS);
-    BinaryBackwardBhistPass2Reduce1D<T><<<rgrid, rblock, 0, stream>>>(
-        work, outB, static_cast<size_t>(grid), K);
-    CUDA_CHECK(cudaGetLastError());
-  } else {
-    // 2D tiling path: slice the workspace and accumulate using float atomics.
-    constexpr int kTileHeight =
-        128;  // rows per CTA; tune between 128 and 256 if needed
-    float *outB_accum = nullptr;
-    CUDA_CHECK(cudaMallocAsync(&outB_accum,
-                               static_cast<size_t>(K) * sizeof(float), stream));
-    CUDA_CHECK(cudaMemsetAsync(outB_accum, 0,
-                               static_cast<size_t>(K) * sizeof(float), stream));
-
-    const dim3 rblock(RED_THREADS, 1, 1);
-    const dim3 rgrid2((K + RED_THREADS - 1) / RED_THREADS,
-                      (grid + kTileHeight - 1) / kTileHeight, 1);
-
-    BinaryBackwardBhistPass2Reduce2D<T><<<rgrid2, rblock, 0, stream>>>(
-        work, outB_accum, static_cast<size_t>(grid), K, kTileHeight);
-    CUDA_CHECK(cudaGetLastError());
-
-    // Convert accumulated floats back to the target dtype.
-    const dim3 cgrid((K + RED_THREADS - 1) / RED_THREADS);
-    CastFloatToTBhist<T>
-        <<<cgrid, RED_THREADS, 0, stream>>>(outB_accum, outB, K);
-    CUDA_CHECK(cudaGetLastError());
-
-    CUDA_CHECK(cudaFreeAsync(outB_accum, stream));
-  }
-
+  // Pass 2: sum partials by column, rounding once when writing B.
+  BinaryBackwardBhistPass2Reduce1D<T>
+      <<<CEIL_DIV(K, kBlockSize), kBlockSize, 0, stream>>>(work, outB, grid, K);
+  CUDA_CHECK(cudaGetLastError());
   CUDA_CHECK(cudaFreeAsync(work, stream));
 }
 
-// Backward kernel for binary operators
-// TODO(lzm): determining and passing b_is_broadcasted from the caller; optimize
-// further
+// Warp-uniform offsets (e.g. trailing broadcast) need only one atomic.
 template <typename T, typename FuncA, typename FuncB>
-__global__ void BinaryBackwardKernel(T *output_a, T *output_b, FuncA fn_a,
+__global__ void BinaryBackwardKernel(T *output_a, float *output_b, FuncA fn_a,
                                      FuncB fn_b, BroadcastMeta meta,
                                      size_t num_elements, const T *grad_output,
                                      const T *input_a, const T *input_b) {
@@ -574,23 +537,22 @@ __global__ void BinaryBackwardKernel(T *output_a, T *output_b, FuncA fn_a,
   auto *temp_storage =
       reinterpret_cast<typename WarpReduce::TempStorage *>(shared_memory);
 
-  size_t idx = blockIdx.x * blockDim.x + tid;
-  bool in_bounds = (idx < num_elements);
+  const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + tid;
+  const bool in_bounds = idx < num_elements;
 
-  int64_t a_offset = 0, b_offset = 0;
+  int64_t b_offset = 0;
   T a_val = T(0), b_val = T(0);
   float grad_val = 0.0f;
 
   if (in_bounds) {
-    a_offset = CalcOffset(idx, meta.ndim, meta.a_strides, meta.a_shape,
-                          meta.out_strides);
     b_offset = CalcOffset(idx, meta.ndim, meta.b_strides, meta.b_shape,
                           meta.out_strides);
-    a_val = input_a ? input_a[a_offset] : T(0);
+    a_val = input_a ? input_a[idx] : T(0);
     b_val = input_b ? input_b[b_offset] : T(0);
-    output_a[a_offset] = Mul<T>(grad_output[idx], fn_a(a_val, b_val));
+    output_a[idx] =
+        ApplyBinaryDerivative<T>(grad_output[idx], fn_a(a_val, b_val));
     grad_val =
-        common::cuda::Cast<float>(Mul<T>(grad_output[idx], fn_b(a_val, b_val)));
+        ApplyBinaryDerivative<float>(grad_output[idx], fn_b(a_val, b_val));
   }
 
   using WarpMask = decltype(__ballot_sync(~uint64_t{0}, true));
@@ -615,107 +577,16 @@ __global__ void BinaryBackwardKernel(T *output_a, T *output_b, FuncA fn_a,
   const int64_t common_offset =
       __shfl_sync(logical_lane_mask, b_offset, leader, kLogicalWarpSize);
 
-  bool warp_uniform = true;
-  for (int i = 0; i < kLogicalWarpSize; ++i) {
-    if (!(logical_active_mask & (unsigned{1} << i))) {
-      continue;
-    }
-    const int64_t offset_i =
-        __shfl_sync(logical_lane_mask, b_offset, i, kLogicalWarpSize);
-    if (offset_i != common_offset) {
-      warp_uniform = false;
-      break;
-    }
-  }
-
+  const bool warp_uniform =
+      __all_sync(logical_lane_mask, !in_bounds || b_offset == common_offset);
   if (warp_uniform) {
     const float reduced =
         WarpReduce(temp_storage[logical_warp_id]).Sum(grad_val);
     if (lane_id == leader) {
-      // FIXME(lzm): atomicAdd is much slower for bf16 and half compared to
-      // float, needs further optimization
-      atomicAdd(&output_b[common_offset], common::cuda::Cast<T>(reduced));
+      atomicAdd(&output_b[common_offset], reduced);
     }
   } else if (in_bounds) {
-    // FIXME(lzm): atomicAdd is much slower for bf16 and half compared to float,
-    // needs further optimization
-    atomicAdd(&output_b[b_offset], common::cuda::Cast<T>(grad_val));
-  }
-}
-
-// NOTE(dcj): Specialized BinaryBackwardKernel for low-precision types (__half /
-// bfloat16)
-template <typename T, typename FuncA, typename FuncB>
-__global__ void BinaryBackwardKernel(T *output_a, T *output_b, FuncA fn_a,
-                                     FuncB fn_b, BroadcastMeta meta,
-                                     size_t num_elements, size_t b_num_elements,
-                                     const T *grad_output, const T *input_a,
-                                     const T *input_b, bool fast_atomics) {
-  const int tid = threadIdx.x;
-  const int block_threads = blockDim.x;
-  const int global_idx = blockIdx.x * blockDim.x + tid;
-  bool in_bounds = (global_idx < num_elements);
-
-  // Dynamic shared memory layout: split offsets and gradients into parallel
-  // arrays.
-  extern __shared__ char shared_memory[];
-  int64_t *s_offset = reinterpret_cast<int64_t *>(shared_memory);
-  float *s_grad = reinterpret_cast<float *>(s_offset + block_threads +
-                                            block_threads / kLogicalWarpSize);
-
-  // Padding: insert one slot per 32 threads to avoid bank conflicts.
-  const int padded_tid = tid + (tid >> 5);
-
-  // Each thread calculates its own a_offset and b_offset
-  int64_t a_offset = 0, b_offset = 0;
-  float grad_val = 0.0f;
-  T a_val = T(0), b_val = T(0);
-
-  if (in_bounds) {
-    a_offset = CalcOffset(global_idx, meta.ndim, meta.a_strides, meta.a_shape,
-                          meta.out_strides);
-    b_offset = CalcOffset(global_idx, meta.ndim, meta.b_strides, meta.b_shape,
-                          meta.out_strides);
-
-    a_val = input_a ? input_a[a_offset] : T(0);
-    b_val = input_b ? input_b[b_offset] : T(0);
-
-    // Compute gradient contribution for output_a
-    output_a[a_offset] = Mul<T>(grad_output[global_idx], fn_a(a_val, b_val));
-    // Store gradient contribution for output_b in float for accumulation
-    grad_val = common::cuda::Cast<float>(
-        Mul<T>(grad_output[global_idx], fn_b(a_val, b_val)));
-  }
-
-  // Store partial results in shared memory.
-  s_offset[padded_tid] = in_bounds ? b_offset : -1;
-  s_grad[padded_tid] = grad_val;
-
-  __syncthreads();
-
-  // Perform block-wide reduction with padded indices.
-  for (int stride = 1; stride < block_threads; stride *= 2) {
-    __syncthreads();
-    if ((tid % (2 * stride)) == 0 && (tid + stride) < block_threads) {
-      const int p1 = tid + (tid >> 5);
-      const int p2 = (tid + stride) + ((tid + stride) >> 5);
-
-      if (s_offset[p1] == s_offset[p2] && s_offset[p1] != -1) {
-        s_grad[p1] += s_grad[p2];
-        s_offset[p2] = -1;
-      }
-    }
-  }
-  __syncthreads();
-
-  // Write final result back to global memory
-  if (in_bounds) {
-    const int shared_idx = tid + (tid >> 5);
-    if (s_offset[shared_idx] != -1) {
-      fastAtomicAdd<T, size_t>(output_b, s_offset[shared_idx], b_num_elements,
-                               common::cuda::Cast<T>(s_grad[shared_idx]),
-                               fast_atomics);
-    }
+    atomicAdd(&output_b[b_offset], grad_val);
   }
 }
 
@@ -744,13 +615,11 @@ void LaunchBackward(Func func, const std::shared_ptr<Tensor> &output,
 
 // launch binary operator's backward kernel
 template <typename T, typename FuncA, typename FuncB, typename... Inputs>
-void LaunchBackward(FuncA fun_a, FuncB fun_b,
-                    const std::shared_ptr<Tensor> &output_a,
-                    const std::shared_ptr<Tensor> &output_b,
-                    const std::vector<int64_t> &a_dims,
-                    const std::vector<int64_t> &b_dims,
-                    const std::shared_ptr<Tensor> &grad_output,
-                    const Inputs &...inputs) {
+void LaunchBackward(
+    FuncA fun_a, FuncB fun_b, const std::shared_ptr<Tensor> &output_a,
+    const std::shared_ptr<Tensor> &output_b, const std::vector<int64_t> &a_dims,
+    const std::vector<int64_t> &b_dims, BinaryBroadcast broadcast,
+    const std::shared_ptr<Tensor> &grad_output, const Inputs &...inputs) {
   auto device = output_a->GetDevice();
   const auto &stream = dynamic_cast<infini_train::core::cuda::CudaStream *>(
                            infini_train::core::GetDeviceGuardImpl(device.type())
@@ -764,18 +633,15 @@ void LaunchBackward(FuncA fun_a, FuncB fun_b,
   const auto &out_dims = grad_output->Dims();
   const size_t num_elements = grad_output->NumElements();
 
+  auto [input_a_ptr, input_b_ptr] = std::make_tuple(
+      static_cast<const T *>(inputs ? inputs->DataPtr() : nullptr)...);
+
   // Fast path: no broadcast, contiguous — skip cudaMalloc/Memcpy/CalcOffset.
   // The IsContiguous() guard ensures non-contiguous grad_output falls back to
   // the broadcast path, keeping the fast path correct when non-contiguous
   // support is added later.
-  if (ShapesEqual(a_dims, b_dims) && ShapesEqual(a_dims, out_dims) &&
+  if (!broadcast.a_is_broadcasted && !broadcast.b_is_broadcasted &&
       grad_output->IsContiguous()) {
-    auto extract_ptrs = [](const auto &...ts) {
-      return std::make_tuple(
-          static_cast<const T *>(ts ? ts->DataPtr() : nullptr)...);
-    };
-    auto [input_a_ptr, input_b_ptr] = extract_ptrs(inputs...);
-
     constexpr int VecSize = kVecSize<T>;
     // Use vectorized kernel if all pointers are 16-byte aligned and numel is
     // large enough
@@ -793,6 +659,7 @@ void LaunchBackward(FuncA fun_a, FuncB fun_b,
         (!input_b_ptr ||
          reinterpret_cast<uintptr_t>(input_b_ptr) % (sizeof(T) * VecSize) == 0);
 
+    LogBinaryBackward(can_vectorize ? "Vectorized" : "Direct", broadcast);
     if (can_vectorize) {
       const size_t num_vecs = num_elements / VecSize;
       dim3 block_dims(std::min(static_cast<size_t>(256),
@@ -814,88 +681,50 @@ void LaunchBackward(FuncA fun_a, FuncB fun_b,
     return;
   }
 
-  // Broadcast path: pass strides/shapes by value via kernel parameter memory.
-  // This avoids the per-call cudaMallocAsync/cudaMemcpyAsync/cudaFreeAsync that
-  // previously dominated the host-side jitter floor (especially under LoRA
-  // training).
-  BroadcastMeta meta = MakeBroadcastMeta(a_dims, b_dims, out_dims);
+  const BroadcastMeta meta = MakeBroadcastMeta(a_dims, b_dims, out_dims);
+  const size_t bins = output_b->NumElements();
+  const dim3 block = ChooseBlockDims(num_elements);
+  const dim3 grid(CEIL_DIV(num_elements, block.x));
+  if (!broadcast.b_is_broadcasted) {
+    LogBinaryBackward("DirectIndexed", broadcast);
+    BinaryBackwardKernelNoBroadcast<<<grid, block, 0, stream>>>(
+        output_a_ptr, output_b_ptr, fun_a, fun_b, meta, num_elements,
+        grad_output_ptr, input_a_ptr, input_b_ptr);
+    return;
+  }
 
+  if (UseTwoPassHist<T>(num_elements, bins,
+                        !b_dims.empty() && b_dims.back() > 1)) {
+    LogBinaryBackward("TwoPassHist", broadcast);
+    BinaryBackwardBhistLaunch(
+        fun_a, fun_b, output_a_ptr, output_b_ptr, grad_output_ptr, meta,
+        num_elements, static_cast<int>(bins), input_a_ptr, input_b_ptr, stream);
+    return;
+  }
+
+  // A is written exactly once. Only the atomic destination needs zeroing.
+  // In reduced precision, avoid losing small increments to a rounded partial
+  // sum by casting only after all contributions have been accumulated.
+  LogBinaryBackward("WarpAtomic", broadcast);
+  float *accum;
   if constexpr (std::is_same_v<T, float>) {
-    LaunchKernel<T>(
-        [=](dim3 grid, dim3 block, size_t /*offset*/, auto... ptrs) {
-          const int block_threads = static_cast<int>(block.x);
-          const int num_warps = CEIL_DIV(block_threads, kLogicalWarpSize);
-          const size_t smem_size =
-              num_warps *
-              sizeof(cub::WarpReduce<float, kLogicalWarpSize>::TempStorage);
-          BinaryBackwardKernel<<<grid, block, smem_size, stream>>>(
-              output_a_ptr, output_b_ptr, fun_a, fun_b, meta, num_elements,
-              grad_output_ptr, ptrs...);
-        },
-        output_a, inputs...);
-  } else if constexpr (std::is_same_v<T, __half> ||
-                       std::is_same_v<T, __nv_bfloat16>) {
-    // Dynamically choose the most efficient bf16/half strategy based on
-    // broadcast pattern. Reconstruct right-aligned b_shape (stack-only, no
-    // device allocations) for DecideBF16Path which still operates on
-    // std::vector.
-    const int ndim = meta.ndim;
-    std::vector<int64_t> b_shape(meta.b_shape, meta.b_shape + ndim);
-    const std::vector<int64_t> &out_shape = out_dims;
-
-    size_t b_num_elements = 1;
-    for (auto v : b_shape) {
-      b_num_elements *= static_cast<size_t>(v);
-    }
-    const int K_linear = static_cast<int>(b_num_elements);
-
-    // Select the execution path.
-    const BF16Path path = DecideBF16Path(b_shape, out_shape, b_num_elements);
-
-    if (path == BF16Path::NoBroadcast) {
-      // No broadcast: write gradients directly without shared memory or
-      // atomics.
-      LaunchKernel<T>(
-          [=](dim3 grid, dim3 block, size_t /*offset*/, auto... ptrs) {
-            BinaryBackwardKernelNoBroadcast<T, FuncA, FuncB>
-                <<<grid, block, 0, stream>>>(output_a_ptr, output_b_ptr, fun_a,
-                                             fun_b, meta, num_elements,
-                                             grad_output_ptr, ptrs...);
-          },
-          output_a, inputs...);
-      return;
-    }
-
-    if (path == BF16Path::TwoPassHist) {
-      // Small K with variation in the innermost dimension: use two-pass
-      // histogram strategy.
-      LaunchKernel<T>(
-          [=](dim3 /*grid*/, dim3 /*block*/, size_t /*offset*/,
-              const T *input_a_ptr, const T *input_b_ptr) {
-            BinaryBackwardBhistLaunch<T, FuncA, FuncB>(
-                fun_a, fun_b, output_a_ptr, output_b_ptr, grad_output_ptr, meta,
-                num_elements, K_linear, input_a_ptr, input_b_ptr, stream);
-          },
-          output_a, inputs...);
-
-      return;
-    }
-
-    // Otherwise fall back to the block-reduction kernel with SoA layout and
-    // fast atomics.
-    LaunchKernel<T>(
-        [=](dim3 grid, dim3 block, size_t /*offset*/, auto... ptrs) {
-          const int block_threads = static_cast<int>(block.x);
-          const int padded_block =
-              block_threads + block_threads / kLogicalWarpSize;
-          const size_t smem_size = static_cast<size_t>(padded_block) *
-                                   (sizeof(int64_t) + sizeof(float));
-          BinaryBackwardKernel<<<grid, block, smem_size, stream>>>(
-              output_a_ptr, output_b_ptr, fun_a, fun_b, meta, num_elements,
-              output_b->NumElements(), grad_output_ptr, ptrs...,
-              /*fast_atomics=*/true);
-        },
-        output_a, inputs...);
+    accum = output_b_ptr;
+  } else {
+    CUDA_CHECK(cudaMallocAsync(&accum, bins * sizeof(float), stream));
+  }
+  CUDA_CHECK(cudaMemsetAsync(accum, 0, bins * sizeof(float), stream));
+  const size_t smem_size =
+      CEIL_DIV(block.x, kLogicalWarpSize) *
+      sizeof(cub::WarpReduce<float, kLogicalWarpSize>::TempStorage);
+  BinaryBackwardKernel<<<grid, block, smem_size, stream>>>(
+      output_a_ptr, accum, fun_a, fun_b, meta, num_elements, grad_output_ptr,
+      input_a_ptr, input_b_ptr);
+  CUDA_CHECK(cudaGetLastError());
+  if constexpr (!std::is_same_v<T, float>) {
+    CastBinaryGradient<<<CEIL_DIV(bins, 256), 256, 0, stream>>>(
+        accum, output_b_ptr, bins);
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaFreeAsync(accum, stream));
   }
 }
 
@@ -978,7 +807,7 @@ std::shared_ptr<Tensor> BinaryForward(const std::shared_ptr<Tensor> &a,
                         : std::make_shared<Tensor>(b->To(promoted_type));
   // Currently a and b should have the same data type and only one-way
   // broadcasting from b to a is assumed by default
-  CHECK(a->NumElements() >= b->NumElements() &&
+  CHECK(b->NumElements() > 0 && a->NumElements() >= b->NumElements() &&
         a->NumElements() % b->NumElements() == 0);
 
   auto output =
@@ -988,6 +817,9 @@ std::shared_ptr<Tensor> BinaryForward(const std::shared_ptr<Tensor> &a,
     DISPATCH_CASE(
         WRAP(LaunchForward<float>(binary_fn, output, a_promoted, b_promoted);),
         DataType::kFLOAT32)
+    DISPATCH_CASE(
+        WRAP(LaunchForward<__half>(binary_fn, output, a_promoted, b_promoted);),
+        DataType::kFLOAT16)
     DISPATCH_CASE(WRAP(LaunchForward<nv_bfloat16>(binary_fn, output, a_promoted,
                                                   b_promoted);),
                   DataType::kBFLOAT16)
@@ -1006,11 +838,13 @@ std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> BinaryBackward(
     const std::shared_ptr<Tensor> &grad_output,
     const std::shared_ptr<Tensor> &a, const std::shared_ptr<Tensor> &b,
     const std::vector<int64_t> &a_dims, const std::vector<int64_t> &b_dims,
-    FuncA fn_a, FuncB fn_b) {
-  const auto a_num_elements = std::accumulate(a_dims.begin(), a_dims.end(), 1,
-                                              std::multiplies<int64_t>());
-  const auto b_num_elements = std::accumulate(b_dims.begin(), b_dims.end(), 1,
-                                              std::multiplies<int64_t>());
+    BinaryBroadcast broadcast, FuncA fn_a, FuncB fn_b) {
+  // BinaryForward currently only supports expanding B to A's shape.
+  CHECK(!broadcast.a_is_broadcasted);
+  const auto a_num_elements = std::accumulate(
+      a_dims.begin(), a_dims.end(), int64_t{1}, std::multiplies<int64_t>());
+  const auto b_num_elements = std::accumulate(
+      b_dims.begin(), b_dims.end(), int64_t{1}, std::multiplies<int64_t>());
 
   std::shared_ptr<Tensor> a_promoted = a;
   std::shared_ptr<Tensor> b_promoted = b;
@@ -1025,7 +859,7 @@ std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> BinaryBackward(
   // grad_output
   DataType promoted_type = PromoteDataTypes(a_dtype, b_dtype);
 
-  CHECK(a_num_elements >= b_num_elements &&
+  CHECK(b_num_elements > 0 && a_num_elements >= b_num_elements &&
         a_num_elements % b_num_elements == 0);
 
   auto promote_if_needed = [&](std::shared_ptr<Tensor> &t,
@@ -1047,40 +881,22 @@ std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> BinaryBackward(
   auto grad_a = std::make_shared<Tensor>(a_dims, promoted_type, device);
   auto grad_b = std::make_shared<Tensor>(b_dims, promoted_type, device);
 
-  // Only Fill(0) when broadcast is needed (atomicAdd requires zero-init).
-  // The no-broadcast fast path writes every element directly.
-  const bool needs_broadcast =
-      !ShapesEqual(a_dims, b_dims) || !ShapesEqual(a_dims, grad_output->Dims());
-
   switch (promoted_type) {
-    DISPATCH_CASE(WRAP({
-                    if (needs_broadcast) {
-                      grad_a->Fill(0.0f);
-                      grad_b->Fill(0.0f);
-                    }
-                    LaunchBackward<float>(fn_a, fn_b, grad_a, grad_b, a_dims,
-                                          b_dims, grad_output_promoted,
-                                          a_promoted, b_promoted);
-                  }),
-                  DataType::kFLOAT32)
-    DISPATCH_CASE(WRAP({
-                    if (needs_broadcast) {
-                      grad_a->Fill(0.0f);
-                      grad_b->Fill(0.0f);
-                    }
-                    LaunchBackward<nv_bfloat16>(
-                        fn_a, fn_b, grad_a, grad_b, a_dims, b_dims,
-                        grad_output_promoted, a_promoted, b_promoted);
-                  }),
-                  DataType::kBFLOAT16)
-      // FIXME(zbl): AtomicAdd does not support int64_t
-      // DISPATCH_CASE(WRAP({
-      //                   grad_a->Fill(0.0);
-      //                   grad_b->Fill(0.0);
-      //                   LaunchBackward<int64_t>(fn_a, fn_b, grad_a, grad_b,
-      //                   a_dims, b_dims, grad_output, a, b);
-      //               }),
-      //               DataType::kINT64)
+    DISPATCH_CASE(
+        WRAP(LaunchBackward<float>(fn_a, fn_b, grad_a, grad_b, a_dims, b_dims,
+                                   broadcast, grad_output_promoted, a_promoted,
+                                   b_promoted);),
+        DataType::kFLOAT32)
+    DISPATCH_CASE(
+        WRAP(LaunchBackward<__half>(fn_a, fn_b, grad_a, grad_b, a_dims, b_dims,
+                                    broadcast, grad_output_promoted, a_promoted,
+                                    b_promoted);),
+        DataType::kFLOAT16)
+    DISPATCH_CASE(
+        WRAP(LaunchBackward<nv_bfloat16>(
+                 fn_a, fn_b, grad_a, grad_b, a_dims, b_dims, broadcast,
+                 grad_output_promoted, a_promoted, b_promoted);),
+        DataType::kBFLOAT16)
     default:
       LOG_LOC(FATAL, "CUDA binary backward: 'Unsupported data type'");
   }
@@ -1393,9 +1209,11 @@ std::shared_ptr<Tensor> AddForward(const std::shared_ptr<Tensor> &a,
 
 std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> AddBackward(
     const std::shared_ptr<Tensor> &grad_output,
-    const std::vector<int64_t> &a_dims, const std::vector<int64_t> &b_dims) {
+    const std::vector<int64_t> &a_dims, const std::vector<int64_t> &b_dims,
+    BinaryBroadcast broadcast) {
   auto fn = [] __device__(auto x, auto y) { return decltype(x){1}; };
-  return BinaryBackward(grad_output, nullptr, nullptr, a_dims, b_dims, fn, fn);
+  return BinaryBackward(grad_output, nullptr, nullptr, a_dims, b_dims,
+                        broadcast, fn, fn);
 }
 
 std::shared_ptr<Tensor> AddScalarForward(const std::shared_ptr<Tensor> &a,
@@ -1428,11 +1246,12 @@ std::shared_ptr<Tensor> SubForward(const std::shared_ptr<Tensor> &a,
 
 std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> SubBackward(
     const std::shared_ptr<Tensor> &grad_output,
-    const std::vector<int64_t> &a_dims, const std::vector<int64_t> &b_dims) {
+    const std::vector<int64_t> &a_dims, const std::vector<int64_t> &b_dims,
+    BinaryBroadcast broadcast) {
   auto fn_a = [] __device__(auto x, auto y) { return decltype(x){1}; };
   auto fn_b = [] __device__(auto x, auto y) { return decltype(x){-1}; };
-  return BinaryBackward(grad_output, nullptr, nullptr, a_dims, b_dims, fn_a,
-                        fn_b);
+  return BinaryBackward(grad_output, nullptr, nullptr, a_dims, b_dims,
+                        broadcast, fn_a, fn_b);
 }
 
 std::shared_ptr<Tensor> MulForward(const std::shared_ptr<Tensor> &a,
@@ -1445,17 +1264,19 @@ std::shared_ptr<Tensor> MulForward(const std::shared_ptr<Tensor> &a,
 
 std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> MulBackward(
     const std::shared_ptr<Tensor> &grad_output,
-    const std::shared_ptr<Tensor> &a, const std::shared_ptr<Tensor> &b) {
-  DISPATCH_WITH_DEFAULT(
-      grad_output->Dtype(), return BinaryBackward(
-                                grad_output, a, b, a->Dims(), b->Dims(),
-                                [] __device__(auto, auto y) { return y; },
-                                [] __device__(auto x, auto) { return x; });
-      , WRAP({
-        LOG_LOC(FATAL, "CUDA MulBackward: 'Unsupported data type'");
-        return {nullptr, nullptr};
-      }),
-      INFINI_ALL_FLOATING_TYPES)
+    const std::shared_ptr<Tensor> &a, const std::shared_ptr<Tensor> &b,
+    BinaryBroadcast broadcast) {
+  DISPATCH_WITH_DEFAULT(grad_output->Dtype(),
+                        return BinaryBackward(
+                            grad_output, a, b, a->Dims(), b->Dims(), broadcast,
+                            [] __device__(auto, auto y) { return y; },
+                            [] __device__(auto x, auto) { return x; });
+                        , WRAP({
+                          LOG_LOC(FATAL,
+                                  "CUDA MulBackward: 'Unsupported data type'");
+                          return {nullptr, nullptr};
+                        }),
+                        INFINI_ALL_FLOATING_TYPES)
 }
 
 std::shared_ptr<Tensor> MulScalarForward(const std::shared_ptr<Tensor> &a,
@@ -1488,13 +1309,27 @@ std::shared_ptr<Tensor> DivForward(const std::shared_ptr<Tensor> &a,
 
 std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>> DivBackward(
     const std::shared_ptr<Tensor> &grad_output,
-    const std::shared_ptr<Tensor> &a, const std::shared_ptr<Tensor> &b) {
+    const std::shared_ptr<Tensor> &a, const std::shared_ptr<Tensor> &b,
+    BinaryBroadcast broadcast) {
   DISPATCH_WITH_DEFAULT(
       grad_output->Dtype(),
       return BinaryBackward(
-          grad_output, a, b, a->Dims(), b->Dims(),
-          [] __device__(auto, auto y) { return Reciprocal(y); },
-          [] __device__(auto x, auto y) { return Div(Neg(x), Mul(y, y)); });
+          grad_output, a, b, a->Dims(), b->Dims(), broadcast,
+          [] __device__(auto, auto y) {
+            if constexpr (std::is_same_v<decltype(y), __half>) {
+              return Reciprocal(__half2float(y));
+            } else {
+              return Reciprocal(y);
+            }
+          },
+          [] __device__(auto x, auto y) {
+            if constexpr (std::is_same_v<decltype(x), __half>) {
+              const float yf = __half2float(y);
+              return -__half2float(x) / (yf * yf);
+            } else {
+              return Div(Neg(x), Mul(y, y));
+            }
+          });
       , WRAP({
         LOG_LOC(FATAL, "CUDA DivBackward: 'Unsupported data type'");
         return {nullptr, nullptr};
