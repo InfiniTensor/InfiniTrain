@@ -5,6 +5,7 @@
 
 #include "glog/logging.h"
 
+#include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
@@ -580,6 +581,16 @@ std::vector<std::shared_ptr<Tensor>> Mul::Backward(
   const auto &grad_output = grad_outputs[0];
 
   auto device = grad_output->GetDevice().type();
+  // A constant broadcast factor (e.g. a strided RoPE frequency) needs no
+  // reduction. Its product with the upstream gradient is already grad_a.
+  const auto &needs = ctx_.needs_input_grad();
+  if (device == Device::DeviceType::kCUDA && needs.size() == 2 && needs[0] &&
+      !needs[1] && grad_output->Dims() == a->Dims() &&
+      grad_output->Dtype() == PromoteDataTypes(a->Dtype(), b->Dtype())) {
+    return {Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+                {device, "MulForward"}, grad_output, b),
+            nullptr};
+  }
   auto [grad_a, grad_b] =
       Dispatcher::Instance()
           .Call<std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>>(

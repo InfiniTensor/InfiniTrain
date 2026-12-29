@@ -15,6 +15,7 @@
 
 #include "infini_train/include/autocast.h"
 #include "infini_train/include/autograd/linear.h"
+#include "infini_train/include/autograd/matmul.h"
 #include "infini_train/include/autograd/normalization.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
@@ -383,6 +384,64 @@ TEST_P(TensorOpTest, LinearAcceptsTransposedInputWeightAndBias) {
   test::ExpectTensorFloatEqual(input_base->grad(), {9, 19, 12, 26, 15, 33});
   test::ExpectTensorFloatEqual(weight_base->grad(), {7, 10, 15, 22, 23, 34});
   test::ExpectTensorFloatEqual(bias_base->grad(), {4, 0, 6, 0});
+}
+
+TEST_P(TensorOpTest, BF16GemmBackwardUsesStridedFP32Gradient) {
+  if (!GetDevice().IsCUDA()) {
+    GTEST_SKIP() << "BF16 GEMM gradients require CUDA";
+  }
+
+  constexpr float x[] = {1, 2, 3, 5};
+  constexpr float w[] = {1, 2, 0, 1};
+  // The perturbation rounds away in BF16 but must survive bias reduction.
+  constexpr float delta = 1.0f / 1024;
+  constexpr float dy[] = {1 + delta, 3, 2, 4};
+  const std::vector<int64_t> shape = {2, 2};
+  const auto input =
+      std::make_shared<Tensor>(x, shape, DataType::kFLOAT32, GetDevice());
+  const auto weight =
+      std::make_shared<Tensor>(w, shape, DataType::kFLOAT32, GetDevice());
+  input->set_requires_grad(true);
+  weight->set_requires_grad(true);
+  const auto bias = std::make_shared<Tensor>(
+      std::vector<int64_t>{2}, DataType::kFLOAT32, GetDevice(), true);
+  bias->Fill(0.0f);
+  const auto grad =
+      std::make_shared<Tensor>(dy, shape, DataType::kFLOAT32, GetDevice())
+          ->Transpose(0, 1);
+  ASSERT_FALSE(grad->IsContiguous());
+
+  auto linear = std::make_shared<autograd::Linear>();
+  auto matmul = std::make_shared<autograd::Matmul>();
+  auto input_only = std::make_shared<autograd::Linear>();
+  auto weight_only = std::make_shared<autograd::Matmul>();
+  {
+    AutocastGuard guard(GetDevice().type(), DataType::kBFLOAT16);
+    ASSERT_EQ(linear->Apply({input, weight, bias})[0]->Dtype(),
+              DataType::kBFLOAT16);
+    ASSERT_EQ(matmul->Apply({input, weight})[0]->Dtype(), DataType::kBFLOAT16);
+    input_only->Apply({input, weight->Detach()});
+    weight_only->Apply({input->Detach(), weight});
+  }
+  const auto linear_grads = linear->Backward({grad});
+  ASSERT_EQ(linear_grads.size(), 3);
+  test::ExpectTensorFloatEqual(linear_grads[0], {1, 4, 3, 10});
+  test::ExpectTensorFloatEqual(linear_grads[1], {10, 17, 14, 24});
+  test::ExpectTensorFloatEqual(linear_grads[2], {4 + delta, 6});
+
+  const auto matmul_grads = matmul->Backward({grad});
+  ASSERT_EQ(matmul_grads.size(), 2);
+  test::ExpectTensorFloatEqual(matmul_grads[0], {5, 2, 11, 4});
+  test::ExpectTensorFloatEqual(matmul_grads[1], {10, 14, 17, 24});
+
+  const auto dx = input_only->Backward({grad});
+  const auto dw = weight_only->Backward({grad});
+  ASSERT_EQ(dx.size(), 2);
+  ASSERT_EQ(dw.size(), 2);
+  EXPECT_EQ(dx[1], nullptr);
+  EXPECT_EQ(dw[0], nullptr);
+  test::ExpectTensorFloatEqual(dx[0], {1, 4, 3, 10});
+  test::ExpectTensorFloatEqual(dw[1], {10, 14, 17, 24});
 }
 
 TEST_P(TensorOpTest, LayerNormAcceptsStridedInputAndGradient) {
@@ -1285,6 +1344,33 @@ TEST_P(TensorOpTest,
       test::ExpectTensorNear(gb_mixed, exp_gb, 1e-4f);
     }
   }
+}
+
+TEST_P(TensorOpTest, SplitBackwardWithStridedConstantFactor) {
+  if (!GetDevice().IsCUDA()) {
+    GTEST_SKIP() << "Mixed BF16 strided Mul requires CUDA";
+  }
+  const auto input = std::make_shared<Tensor>(
+      std::vector<int64_t>{2, 6}, DataType::kBFLOAT16, GetDevice(), true);
+  input->Fill(1.0f);
+  const auto parts = input->View({2, 3, 2})->Split(1, -1);
+  ASSERT_EQ(parts.size(), 2);
+  const auto odd = parts[1]->Squeeze(-1);
+  EXPECT_TRUE(odd->SharesStorageWith(*input));
+  constexpr float scales[] = {0, 2, 0, -1, 0, 3};
+  const auto factor =
+      std::make_shared<Tensor>(scales, std::vector<int64_t>{1, 6},
+                               DataType::kFLOAT32, GetDevice())
+          ->Slice(-1, 1, 6, 2);
+  constexpr float seed[] = {1, 2, 3, 4, 5, 6};
+  odd->Mul(factor)->Backward(std::make_shared<Tensor>(
+      seed, odd->Dims(), DataType::kFLOAT32, GetDevice()));
+  EXPECT_EQ(factor->grad(), nullptr);
+  ASSERT_NE(input->grad(), nullptr);
+  ASSERT_EQ(input->grad()->Dtype(), DataType::kBFLOAT16);
+  test::ExpectTensorFloatEqual(
+      std::make_shared<Tensor>(input->grad()->To(DataType::kFLOAT32)),
+      {0, 2, 0, -2, 0, 9, 0, 8, 0, -5, 0, 18});
 }
 
 TEST_P(TensorOpTest, MixedMulBackwardRestoresBF16LeafGradient) {

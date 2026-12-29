@@ -95,4 +95,40 @@ TEST_P(Qwen3ArchitectureTest, RotaryEmbeddingSupportsInterleavedAndHalfSplit) {
       half_split_k, {9.0f, 10.0f, 11.0f, 12.0f, -15.0f, -16.0f, 13.0f, 14.0f});
 }
 
+TEST_P(Qwen3ArchitectureTest, RotaryEmbeddingBackwardOnStridedHeads) {
+  // Identity at the first token, a quarter turn at the second.
+  constexpr float freqs_data[] = {1, 0, 1, 0, 0, 1, 0, 1};
+  constexpr float grad_data[] = {1, 2, 3, 4, 5, 6, 7, 8};
+  const auto freqs =
+      std::make_shared<Tensor>(freqs_data, std::vector<int64_t>{2, 2, 2},
+                               DataType::kFLOAT32, GetDevice());
+  const auto grad =
+      std::make_shared<Tensor>(grad_data, std::vector<int64_t>{1, 2, 1, 4},
+                               DataType::kFLOAT32, GetDevice());
+
+  const auto check = [&](bool interleaved, const std::vector<float> &expected) {
+    const auto heads =
+        std::make_shared<Tensor>(std::vector<int64_t>{1, 2, 3, 4},
+                                 DataType::kFLOAT32, GetDevice(), true);
+    heads->Fill(1.0f);
+    const auto q = heads->Narrow(2, 1, 1);
+    const auto k = heads->Narrow(2, 2, 1);
+    ASSERT_FALSE(q->IsContiguous());
+    ASSERT_FALSE(k->IsContiguous());
+
+    auto [rotated_q, rotated_k] =
+        ApplyRotaryEmbedding(q, k, freqs, interleaved);
+    rotated_q->Sub(rotated_k)->Backward(grad);
+
+    // Head 0 is unused. Q and K receive opposite inverse rotations.
+    ASSERT_NE(heads->grad(), nullptr);
+    EXPECT_EQ(heads->grad()->Dims(), heads->Dims());
+    test::ExpectTensorFloatEqual(heads->grad(), expected);
+  };
+  check(true, {0, 0, 0, 0, 1, 2,  3, 4,  -1, -2, -3, -4,
+               0, 0, 0, 0, 6, -5, 8, -7, -6, 5,  -8, 7});
+  check(false, {0, 0, 0, 0, 1, 2, 3,  4,  -1, -2, -3, -4,
+                0, 0, 0, 0, 7, 8, -5, -6, -7, -8, 5,  6});
+}
+
 INFINI_TRAIN_REGISTER_TEST(Qwen3ArchitectureTest);

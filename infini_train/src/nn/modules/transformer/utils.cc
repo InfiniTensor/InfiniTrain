@@ -57,11 +57,18 @@ ApplyRotaryEmbedding(const std::shared_ptr<Tensor> &xq,
   auto sin = cos_sin->Slice(-1, 1, 2, 1)->Squeeze(-1);  // (1, T, 1, D/2)
 
   auto slice_pair = [rotary_interleaved](const std::shared_ptr<Tensor> &x) {
-    const auto dim = x->Dims().back();
+    CHECK_EQ(x->Dims().back() % 2, 0) << "RoPE needs pairs of channels";
+    // Split both components in one view operation so backward can write
+    // each element once instead of summing two zero-padded slice gradients.
     if (rotary_interleaved) {
-      return std::make_pair(x->Slice(-1, 0, dim, 2), x->Slice(-1, 1, dim, 2));
+      auto shape = x->Dims();
+      shape.back() /= 2;
+      shape.push_back(2);
+      auto pair = x->View(shape)->Chunk(2, -1);
+      return std::make_pair(pair[0]->Squeeze(-1), pair[1]->Squeeze(-1));
     }
-    return std::make_pair(x->Slice(-1, 0, dim / 2), x->Slice(-1, dim / 2, dim));
+    auto halves = x->Chunk(2, -1);
+    return std::make_pair(halves[0], halves[1]);
   };
 
   auto rotate = [&](const std::shared_ptr<Tensor> &x) {
