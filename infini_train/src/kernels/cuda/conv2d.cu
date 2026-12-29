@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -532,6 +533,752 @@ void LaunchAddBiasNCHW(void *y, const void *bias, DataType dtype, int64_t n,
             out_hw);
       },
       "CUDA Conv2dForward AddBias");
+}
+
+// 128-bit / 64-bit vectorized row load/store helpers for FP32, BF16, FP16.
+template <typename T>
+__device__ __forceinline__ void DwLoadRow8(const T *ptr, float dst[8]) {
+  if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+    const uint4 raw = *reinterpret_cast<const uint4 *>(ptr);
+    const auto *h = reinterpret_cast<const __nv_bfloat162 *>(&raw);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const float2 f = __bfloat1622float2(h[i]);
+      dst[2 * i] = f.x;
+      dst[2 * i + 1] = f.y;
+    }
+  } else if constexpr (std::is_same_v<T, __half>) {
+    const uint4 raw = *reinterpret_cast<const uint4 *>(ptr);
+    const auto *h = reinterpret_cast<const __half2 *>(&raw);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const float2 f = __half22float2(h[i]);
+      dst[2 * i] = f.x;
+      dst[2 * i + 1] = f.y;
+    }
+  } else {
+    const float4 v0 = *reinterpret_cast<const float4 *>(ptr);
+    const float4 v1 = *reinterpret_cast<const float4 *>(ptr + 4);
+    dst[0] = v0.x;
+    dst[1] = v0.y;
+    dst[2] = v0.z;
+    dst[3] = v0.w;
+    dst[4] = v1.x;
+    dst[5] = v1.y;
+    dst[6] = v1.z;
+    dst[7] = v1.w;
+  }
+}
+
+template <typename T>
+__device__ __forceinline__ void DwStoreRow8(T *ptr, const float src[8]) {
+  if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+    uint4 raw;
+    auto *h = reinterpret_cast<__nv_bfloat162 *>(&raw);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      h[i] = __floats2bfloat162_rn(src[2 * i], src[2 * i + 1]);
+    }
+    *reinterpret_cast<uint4 *>(ptr) = raw;
+  } else if constexpr (std::is_same_v<T, __half>) {
+    uint4 raw;
+    auto *h = reinterpret_cast<__half2 *>(&raw);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      h[i] = __floats2half2_rn(src[2 * i], src[2 * i + 1]);
+    }
+    *reinterpret_cast<uint4 *>(ptr) = raw;
+  } else {
+    *reinterpret_cast<float4 *>(ptr) =
+        make_float4(src[0], src[1], src[2], src[3]);
+    *reinterpret_cast<float4 *>(ptr + 4) =
+        make_float4(src[4], src[5], src[6], src[7]);
+  }
+}
+
+template <typename T>
+__device__ __forceinline__ void DwLoadRow4(const T *ptr, float dst[4]) {
+  if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+    const uint2 raw = *reinterpret_cast<const uint2 *>(ptr);
+    const auto *h = reinterpret_cast<const __nv_bfloat162 *>(&raw);
+    const float2 f0 = __bfloat1622float2(h[0]);
+    const float2 f1 = __bfloat1622float2(h[1]);
+    dst[0] = f0.x;
+    dst[1] = f0.y;
+    dst[2] = f1.x;
+    dst[3] = f1.y;
+  } else if constexpr (std::is_same_v<T, __half>) {
+    const uint2 raw = *reinterpret_cast<const uint2 *>(ptr);
+    const auto *h = reinterpret_cast<const __half2 *>(&raw);
+    const float2 f0 = __half22float2(h[0]);
+    const float2 f1 = __half22float2(h[1]);
+    dst[0] = f0.x;
+    dst[1] = f0.y;
+    dst[2] = f1.x;
+    dst[3] = f1.y;
+  } else {
+    const float4 v = *reinterpret_cast<const float4 *>(ptr);
+    dst[0] = v.x;
+    dst[1] = v.y;
+    dst[2] = v.z;
+    dst[3] = v.w;
+  }
+}
+
+template <typename T>
+__device__ __forceinline__ void DwStoreRow4(T *ptr, const float src[4]) {
+  if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+    uint2 raw;
+    auto *h = reinterpret_cast<__nv_bfloat162 *>(&raw);
+    h[0] = __floats2bfloat162_rn(src[0], src[1]);
+    h[1] = __floats2bfloat162_rn(src[2], src[3]);
+    *reinterpret_cast<uint2 *>(ptr) = raw;
+  } else if constexpr (std::is_same_v<T, __half>) {
+    uint2 raw;
+    auto *h = reinterpret_cast<__half2 *>(&raw);
+    h[0] = __floats2half2_rn(src[0], src[1]);
+    h[1] = __floats2half2_rn(src[2], src[3]);
+    *reinterpret_cast<uint2 *>(ptr) = raw;
+  } else {
+    *reinterpret_cast<float4 *>(ptr) =
+        make_float4(src[0], src[1], src[2], src[3]);
+  }
+}
+
+template <int kDim>
+__device__ __forceinline__ void DwAccumRowStencil(const float v[kDim], float wa,
+                                                  float wb, float wc,
+                                                  float acc[kDim]) {
+  acc[0] = fmaf(v[0], wb, acc[0]);
+  acc[0] = fmaf(v[1], wc, acc[0]);
+#pragma unroll
+  for (int j = 1; j < kDim - 1; ++j) {
+    acc[j] = fmaf(v[j - 1], wa, acc[j]);
+    acc[j] = fmaf(v[j], wb, acc[j]);
+    acc[j] = fmaf(v[j + 1], wc, acc[j]);
+  }
+  acc[kDim - 1] = fmaf(v[kDim - 2], wa, acc[kDim - 1]);
+  acc[kDim - 1] = fmaf(v[kDim - 1], wb, acc[kDim - 1]);
+}
+
+template <int kDim>
+__device__ __forceinline__ void DwAccumRowCorr(const float dy[kDim],
+                                               const float x_row[kDim],
+                                               float &a0, float &a1,
+                                               float &a2) {
+  a1 = fmaf(dy[0], x_row[0], a1);
+  a2 = fmaf(dy[0], x_row[1], a2);
+#pragma unroll
+  for (int j = 1; j < kDim - 1; ++j) {
+    a0 = fmaf(dy[j], x_row[j - 1], a0);
+    a1 = fmaf(dy[j], x_row[j], a1);
+    a2 = fmaf(dy[j], x_row[j + 1], a2);
+  }
+  a0 = fmaf(dy[kDim - 1], x_row[kDim - 2], a0);
+  a1 = fmaf(dy[kDim - 1], x_row[kDim - 1], a1);
+}
+
+// Zero-SMEM warp-shuffle vectorized 3x3 stride=1 pad=1 depthwise kernel for
+// exact 8x8 (kDim=8, 32 planes/CTA) and 4x4 (kDim=4, 64 planes/CTA) planes.
+// Each thread owns 1 full row (8 or 4 elements) in registers, exchanging
+// top/bottom neighbor rows via sub-warp __shfl_up_sync / __shfl_down_sync
+// with zero shared memory, zero sync barriers, and 128/64-bit coalesced I/O.
+template <typename T, int kDim, bool kRotated>
+__global__ void Depthwise3x3SubWarpVecKernel(const T *__restrict__ x,
+                                             const T *__restrict__ w,
+                                             const T *__restrict__ bias,
+                                             T *__restrict__ y,
+                                             int64_t total_planes, int64_t c,
+                                             ConvFastDivMod c_dm) {
+  static_assert(kDim == 4 || kDim == 8, "kDim must be 4 or 8");
+  constexpr int kPlanesPerBlock = kBlockSize / kDim;
+
+  const int plane_in_block = threadIdx.x / kDim;
+  const int row = threadIdx.x & (kDim - 1);
+  const int64_t plane =
+      static_cast<int64_t>(blockIdx.x) * kPlanesPerBlock + plane_in_block;
+  const bool active = (plane < total_planes);
+
+  float cur[kDim];
+  float w0 = 0.0f;
+  float w1 = 0.0f;
+  float w2 = 0.0f;
+  float w3 = 0.0f;
+  float w4 = 0.0f;
+  float w5 = 0.0f;
+  float w6 = 0.0f;
+  float w7 = 0.0f;
+  float w8 = 0.0f;
+  float bias_v = 0.0f;
+
+  if (active) {
+    int64_t ch = 0;
+    if (plane < (1LL << 31)) {
+      uint32_t dummy_n = 0;
+      uint32_t r_ch = 0;
+      c_dm.DivMod(static_cast<uint32_t>(plane), dummy_n, r_ch);
+      ch = r_ch;
+    } else {
+      ch = plane % c;
+    }
+    const T *x_row = x + (plane * kDim + row) * kDim;
+    if constexpr (kDim == 8) {
+      DwLoadRow8<T>(x_row, cur);
+    } else {
+      DwLoadRow4<T>(x_row, cur);
+    }
+    const T *w_c = w + ch * 9;
+    w0 = common::cuda::Cast<float>(w_c[kRotated ? 8 : 0]);
+    w1 = common::cuda::Cast<float>(w_c[kRotated ? 7 : 1]);
+    w2 = common::cuda::Cast<float>(w_c[kRotated ? 6 : 2]);
+    w3 = common::cuda::Cast<float>(w_c[kRotated ? 5 : 3]);
+    w4 = common::cuda::Cast<float>(w_c[kRotated ? 4 : 4]);
+    w5 = common::cuda::Cast<float>(w_c[kRotated ? 3 : 5]);
+    w6 = common::cuda::Cast<float>(w_c[kRotated ? 2 : 6]);
+    w7 = common::cuda::Cast<float>(w_c[kRotated ? 1 : 7]);
+    w8 = common::cuda::Cast<float>(w_c[kRotated ? 0 : 8]);
+    if (!kRotated && bias != nullptr) {
+      bias_v = common::cuda::Cast<float>(bias[ch]);
+    }
+  } else {
+#pragma unroll
+    for (int j = 0; j < kDim; ++j) {
+      cur[j] = 0.0f;
+    }
+  }
+
+  float acc[kDim];
+#pragma unroll
+  for (int j = 0; j < kDim; ++j) {
+    acc[j] = bias_v;
+  }
+
+  float nbr[kDim];
+#pragma unroll
+  for (int j = 0; j < kDim; ++j) {
+    const float up = __shfl_up_sync(0xffffffffU, cur[j], 1, kDim);
+    nbr[j] = (row > 0) ? up : 0.0f;
+  }
+  DwAccumRowStencil<kDim>(nbr, w0, w1, w2, acc);
+  DwAccumRowStencil<kDim>(cur, w3, w4, w5, acc);
+
+#pragma unroll
+  for (int j = 0; j < kDim; ++j) {
+    const float dn = __shfl_down_sync(0xffffffffU, cur[j], 1, kDim);
+    nbr[j] = (row < kDim - 1) ? dn : 0.0f;
+  }
+  if (!active) {
+    return;
+  }
+  DwAccumRowStencil<kDim>(nbr, w6, w7, w8, acc);
+
+  T *y_row = y + (plane * kDim + row) * kDim;
+  if constexpr (kDim == 8) {
+    DwStoreRow8<T>(y_row, acc);
+  } else {
+    DwStoreRow4<T>(y_row, acc);
+  }
+}
+
+// Vectorized 128-bit SMEM-cached 3x3 stride=1 pad=1 depthwise kernel for exact
+// 32x32 (128 threads/CTA = 1 plane/CTA, 0 bank conflicts via kPadW=35) and
+// 16x16 (256 threads/CTA = 8 warps = 8 planes/CTA, __syncwarp only).
+// Uses a 3-row sliding register window (22 SMEM reads per 8 outputs vs 72).
+template <typename T, int kDim, bool kRotated>
+__global__ void Depthwise3x3PlaneVecKernel(const T *__restrict__ x,
+                                           const T *__restrict__ w,
+                                           const T *__restrict__ bias,
+                                           T *__restrict__ y,
+                                           int64_t total_planes, int64_t c,
+                                           ConvFastDivMod c_dm) {
+  static_assert(kDim == 16 || kDim == 32, "kDim must be 16 or 32");
+  constexpr int kPadH = kDim + 2;
+  constexpr int kPadW = (kDim == 32) ? 35 : 19;
+
+  int64_t plane = 0;
+  int row = 0;
+  int col = 0;
+  float *sx = nullptr;
+
+  if constexpr (kDim == 32) {
+    __shared__ float sx_buf[kPadH * kPadW];
+    sx = sx_buf;
+    plane = blockIdx.x;
+    const int tid = threadIdx.x;  // 0..127
+    row = tid >> 2;               // 0..31
+    col = (tid & 3) << 3;         // 0, 8, 16, 24
+    if (tid < kPadW) {
+      sx[tid] = 0.0f;
+      sx[(kPadH - 1) * kPadW + tid] = 0.0f;
+    }
+    if (tid < kPadH) {
+      sx[tid * kPadW] = 0.0f;
+      sx[tid * kPadW + (kDim + 1)] = 0.0f;
+    }
+  } else {
+    constexpr int kNumWarps = kBlockSize / 32;
+    __shared__ float sx_all[kNumWarps][kPadH * kPadW];
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    plane = static_cast<int64_t>(blockIdx.x) * kNumWarps + warp_id;
+    if (plane >= total_planes) {
+      return;
+    }
+    sx = sx_all[warp_id];
+    row = lane >> 1;        // 0..15
+    col = (lane & 1) << 3;  // 0, 8
+    if (lane < kPadW) {
+      sx[lane] = 0.0f;
+      sx[(kPadH - 1) * kPadW + lane] = 0.0f;
+    }
+    if (lane < kPadH) {
+      sx[lane * kPadW] = 0.0f;
+      sx[lane * kPadW + (kDim + 1)] = 0.0f;
+    }
+  }
+
+  int64_t ch = 0;
+  if (plane < (1LL << 31)) {
+    uint32_t dummy_n = 0;
+    uint32_t r_ch = 0;
+    c_dm.DivMod(static_cast<uint32_t>(plane), dummy_n, r_ch);
+    ch = r_ch;
+  } else {
+    ch = plane % c;
+  }
+
+  float mid_vals[8];
+  const T *x_ptr = x + (plane * kDim + row) * kDim + col;
+  DwLoadRow8<T>(x_ptr, mid_vals);
+  float *sx_mid = sx + (row + 1) * kPadW + col + 1;
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    sx_mid[j] = mid_vals[j];
+  }
+
+  if constexpr (kDim == 32) {
+    __syncthreads();
+  } else {
+    __syncwarp();
+  }
+
+  const T *w_c = w + ch * 9;
+  const float w0 = common::cuda::Cast<float>(w_c[kRotated ? 8 : 0]);
+  const float w1 = common::cuda::Cast<float>(w_c[kRotated ? 7 : 1]);
+  const float w2 = common::cuda::Cast<float>(w_c[kRotated ? 6 : 2]);
+  const float w3 = common::cuda::Cast<float>(w_c[kRotated ? 5 : 3]);
+  const float w4 = common::cuda::Cast<float>(w_c[kRotated ? 4 : 4]);
+  const float w5 = common::cuda::Cast<float>(w_c[kRotated ? 3 : 5]);
+  const float w6 = common::cuda::Cast<float>(w_c[kRotated ? 2 : 6]);
+  const float w7 = common::cuda::Cast<float>(w_c[kRotated ? 1 : 7]);
+  const float w8 = common::cuda::Cast<float>(w_c[kRotated ? 0 : 8]);
+  const float bias_v = (!kRotated && bias != nullptr)
+                           ? common::cuda::Cast<float>(bias[ch])
+                           : 0.0f;
+
+  float acc[8];
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    acc[j] = bias_v;
+  }
+
+  // Top row: 10 SMEM reads for 8 outputs.
+  const float *sx_top = sx + row * kPadW + col;
+  float rbuf[10];
+#pragma unroll
+  for (int j = 0; j < 10; ++j) {
+    rbuf[j] = sx_top[j];
+  }
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    acc[j] = fmaf(rbuf[j], w0, acc[j]);
+    acc[j] = fmaf(rbuf[j + 1], w1, acc[j]);
+    acc[j] = fmaf(rbuf[j + 2], w2, acc[j]);
+  }
+
+  // Middle row: reuse `mid_vals[0..7]` in registers + only 2 SMEM reads!
+  const float mid_left = sx_mid[-1];
+  const float mid_right = sx_mid[8];
+  acc[0] = fmaf(mid_left, w3, acc[0]);
+  acc[0] = fmaf(mid_vals[0], w4, acc[0]);
+  acc[0] = fmaf(mid_vals[1], w5, acc[0]);
+#pragma unroll
+  for (int j = 1; j < 7; ++j) {
+    acc[j] = fmaf(mid_vals[j - 1], w3, acc[j]);
+    acc[j] = fmaf(mid_vals[j], w4, acc[j]);
+    acc[j] = fmaf(mid_vals[j + 1], w5, acc[j]);
+  }
+  acc[7] = fmaf(mid_vals[6], w3, acc[7]);
+  acc[7] = fmaf(mid_vals[7], w4, acc[7]);
+  acc[7] = fmaf(mid_right, w5, acc[7]);
+
+  // Bottom row: 10 SMEM reads for 8 outputs.
+  const float *sx_bot = sx + (row + 2) * kPadW + col;
+#pragma unroll
+  for (int j = 0; j < 10; ++j) {
+    rbuf[j] = sx_bot[j];
+  }
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    acc[j] = fmaf(rbuf[j], w6, acc[j]);
+    acc[j] = fmaf(rbuf[j + 1], w7, acc[j]);
+    acc[j] = fmaf(rbuf[j + 2], w8, acc[j]);
+  }
+
+  T *y_ptr = y + (plane * kDim + row) * kDim + col;
+  DwStoreRow8<T>(y_ptr, acc);
+}
+
+// Zero-SMEM warp-shuffle vectorized 3x3 stride=1 pad=1 Depthwise BackwardWeight
+// Stage 1 for exact 8x8 (32 concurrent samples/CTA) and 4x4 (64 concurrent
+// samples/CTA). Eliminates all SMEM traffic and barriers in the sample loop.
+template <typename T, int kDim>
+__global__ void Depthwise3x3BwdWeightSubWarpVecStage1Kernel(
+    const T *__restrict__ dy, const T *__restrict__ x,
+    float *__restrict__ partial, T *__restrict__ dw, int64_t n, int64_t c) {
+  static_assert(kDim == 4 || kDim == 8, "kDim must be 4 or 8");
+  constexpr int kNumWarps = kBlockSize / 32;
+  constexpr int kSamplesPerBlock = kBlockSize / kDim;
+
+  const int64_t ch = blockIdx.x;
+  const int bx = blockIdx.y;
+  const int n_blocks = gridDim.y;
+
+  const int64_t n_start = (n * bx) / n_blocks;
+  const int64_t n_end = (n * (bx + 1)) / n_blocks;
+  const int64_t n_cnt = n_end - n_start;
+  const int64_t n_iters = (n_cnt + kSamplesPerBlock - 1) / kSamplesPerBlock;
+
+  const int sample_in_block = threadIdx.x / kDim;
+  const int row = threadIdx.x & (kDim - 1);
+
+  float acc[9] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+  for (int64_t iter = 0; iter < n_iters; ++iter) {
+    const int64_t ni = n_start + iter * kSamplesPerBlock + sample_in_block;
+    const bool valid = (ni < n_end);
+    float x_cur[kDim];
+    float dy_cur[kDim];
+    if (valid) {
+      const int64_t off = ((ni * c + ch) * kDim + row) * kDim;
+      if constexpr (kDim == 8) {
+        DwLoadRow8<T>(x + off, x_cur);
+        DwLoadRow8<T>(dy + off, dy_cur);
+      } else {
+        DwLoadRow4<T>(x + off, x_cur);
+        DwLoadRow4<T>(dy + off, dy_cur);
+      }
+    } else {
+#pragma unroll
+      for (int j = 0; j < kDim; ++j) {
+        x_cur[j] = 0.0f;
+        dy_cur[j] = 0.0f;
+      }
+    }
+
+    float x_nbr[kDim];
+#pragma unroll
+    for (int j = 0; j < kDim; ++j) {
+      const float up = __shfl_up_sync(0xffffffffU, x_cur[j], 1, kDim);
+      x_nbr[j] = (row > 0) ? up : 0.0f;
+    }
+    DwAccumRowCorr<kDim>(dy_cur, x_nbr, acc[0], acc[1], acc[2]);
+    DwAccumRowCorr<kDim>(dy_cur, x_cur, acc[3], acc[4], acc[5]);
+
+#pragma unroll
+    for (int j = 0; j < kDim; ++j) {
+      const float dn = __shfl_down_sync(0xffffffffU, x_cur[j], 1, kDim);
+      x_nbr[j] = (row < kDim - 1) ? dn : 0.0f;
+    }
+    DwAccumRowCorr<kDim>(dy_cur, x_nbr, acc[6], acc[7], acc[8]);
+  }
+
+  __shared__ float s_acc[kNumWarps][9];
+  const int lane = threadIdx.x & 31;
+  const int warp_id = threadIdx.x >> 5;
+#pragma unroll
+  for (int k = 0; k < 9; ++k) {
+    float v = acc[k];
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      v += __shfl_down_sync(0xffffffffU, v, offset);
+    }
+    if (lane == 0) {
+      s_acc[warp_id][k] = v;
+    }
+  }
+  __syncthreads();
+
+  if (threadIdx.x < 9) {
+    const int k = threadIdx.x;
+    float sum = 0.0f;
+#pragma unroll
+    for (int w_id = 0; w_id < kNumWarps; ++w_id) {
+      sum += s_acc[w_id][k];
+    }
+    if (n_blocks == 1) {
+      dw[ch * 9 + k] = common::cuda::Cast<T>(sum);
+    } else {
+      partial[(ch * n_blocks + bx) * 9 + k] = sum;
+    }
+  }
+}
+
+// Vectorized 128-bit SMEM-cached 3x3 Depthwise BackwardWeight Stage 1 for exact
+// 32x32 (128 threads/CTA, 0 bank conflicts via kPadW=35) and 16x16 (256
+// threads/CTA = 8 warps processing 8 samples concurrently via __syncwarp).
+// Supports both STRIDE=1 and STRIDE=2 with pad=1.
+template <typename T, int kDim, int STRIDE>
+__global__ void Depthwise3x3BwdWeightPlaneVecStage1Kernel(
+    const T *__restrict__ dy, const T *__restrict__ x,
+    float *__restrict__ partial, T *__restrict__ dw, int64_t n, int64_t c) {
+  static_assert(kDim == 16 || kDim == 32, "kDim must be 16 or 32");
+  static_assert(STRIDE == 1 || STRIDE == 2, "STRIDE must be 1 or 2");
+  constexpr int kOutDim = kDim / STRIDE;
+  constexpr int kPadH = kDim + 2;
+  constexpr int kPadW = (kDim == 32) ? 35 : 19;
+  constexpr int kThreads = (kDim == 32) ? 128 : 256;
+  constexpr int kNumWarps = kThreads / 32;
+
+  const int64_t ch = blockIdx.x;
+  const int bx = blockIdx.y;
+  const int n_blocks = gridDim.y;
+
+  const int64_t n_start = (n * bx) / n_blocks;
+  const int64_t n_end = (n * (bx + 1)) / n_blocks;
+  const int tid = threadIdx.x;
+  const int warp_id = tid >> 5;
+  const int lane = tid & 31;
+
+  float acc[9] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+  if constexpr (kDim == 32) {
+    __shared__ float sx[kPadH * kPadW];
+    const int row = tid >> 2;        // 0..31
+    const int col = (tid & 3) << 3;  // 0, 8, 16, 24
+
+    if (tid < kPadW) {
+      sx[tid] = 0.0f;
+      sx[(kPadH - 1) * kPadW + tid] = 0.0f;
+    }
+    if (tid < kPadH) {
+      sx[tid * kPadW] = 0.0f;
+      sx[tid * kPadW + (kDim + 1)] = 0.0f;
+    }
+    __syncthreads();
+
+    for (int64_t ni = n_start; ni < n_end; ++ni) {
+      const int64_t plane = ni * c + ch;
+      float x_vals[8];
+      DwLoadRow8<T>(x + (plane * kDim + row) * kDim + col, x_vals);
+      float *sx_mid = sx + (row + 1) * kPadW + col + 1;
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        sx_mid[j] = x_vals[j];
+      }
+      __syncthreads();
+
+      if constexpr (STRIDE == 1) {
+        float dy_vals[8];
+        DwLoadRow8<T>(dy + (plane * kDim + row) * kDim + col, dy_vals);
+
+        const float *sx_top = sx + row * kPadW + col;
+        float rbuf[10];
+#pragma unroll
+        for (int j = 0; j < 10; ++j) {
+          rbuf[j] = sx_top[j];
+        }
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          acc[0] = fmaf(dy_vals[j], rbuf[j], acc[0]);
+          acc[1] = fmaf(dy_vals[j], rbuf[j + 1], acc[1]);
+          acc[2] = fmaf(dy_vals[j], rbuf[j + 2], acc[2]);
+        }
+
+        const float mid_left = sx_mid[-1];
+        const float mid_right = sx_mid[8];
+        acc[3] = fmaf(dy_vals[0], mid_left, acc[3]);
+        acc[4] = fmaf(dy_vals[0], x_vals[0], acc[4]);
+        acc[5] = fmaf(dy_vals[0], x_vals[1], acc[5]);
+#pragma unroll
+        for (int j = 1; j < 7; ++j) {
+          acc[3] = fmaf(dy_vals[j], x_vals[j - 1], acc[3]);
+          acc[4] = fmaf(dy_vals[j], x_vals[j], acc[4]);
+          acc[5] = fmaf(dy_vals[j], x_vals[j + 1], acc[5]);
+        }
+        acc[3] = fmaf(dy_vals[7], x_vals[6], acc[3]);
+        acc[4] = fmaf(dy_vals[7], x_vals[7], acc[4]);
+        acc[5] = fmaf(dy_vals[7], mid_right, acc[5]);
+
+        const float *sx_bot = sx + (row + 2) * kPadW + col;
+#pragma unroll
+        for (int j = 0; j < 10; ++j) {
+          rbuf[j] = sx_bot[j];
+        }
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          acc[6] = fmaf(dy_vals[j], rbuf[j], acc[6]);
+          acc[7] = fmaf(dy_vals[j], rbuf[j + 1], acc[7]);
+          acc[8] = fmaf(dy_vals[j], rbuf[j + 2], acc[8]);
+        }
+      } else {
+        // 32x32 -> 16x16 stride=2: 64 chunks of 4 output pixels (tid < 64).
+        if (tid < 64) {
+          const int oh = tid >> 2;        // 0..15
+          const int ow = (tid & 3) << 2;  // 0, 4, 8, 12
+          float dy_vals[4];
+          DwLoadRow4<T>(dy + (plane * kOutDim + oh) * kOutDim + ow, dy_vals);
+#pragma unroll
+          for (int kh = 0; kh < 3; ++kh) {
+            const float *sx_r = sx + (oh * 2 + kh) * kPadW + ow * 2;
+            float xr[9];
+#pragma unroll
+            for (int m = 0; m < 9; ++m) {
+              xr[m] = sx_r[m];
+            }
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+              acc[kh * 3 + 0] =
+                  fmaf(dy_vals[j], xr[2 * j + 0], acc[kh * 3 + 0]);
+              acc[kh * 3 + 1] =
+                  fmaf(dy_vals[j], xr[2 * j + 1], acc[kh * 3 + 1]);
+              acc[kh * 3 + 2] =
+                  fmaf(dy_vals[j], xr[2 * j + 2], acc[kh * 3 + 2]);
+            }
+          }
+        }
+      }
+      __syncthreads();
+    }
+  } else {
+    // kDim == 16: 8 warps process 8 samples concurrently with zero
+    // __syncthreads inside the sample loop.
+    __shared__ float sx_all[kNumWarps][kPadH * kPadW];
+    float *sx = sx_all[warp_id];
+    const int row = lane >> 1;        // 0..15
+    const int col = (lane & 1) << 3;  // 0, 8
+
+    if (lane < kPadW) {
+      sx[lane] = 0.0f;
+      sx[(kPadH - 1) * kPadW + lane] = 0.0f;
+    }
+    if (lane < kPadH) {
+      sx[lane * kPadW] = 0.0f;
+      sx[lane * kPadW + (kDim + 1)] = 0.0f;
+    }
+    __syncwarp();
+
+    for (int64_t ni = n_start + warp_id; ni < n_end; ni += kNumWarps) {
+      const int64_t plane = ni * c + ch;
+      float x_vals[8];
+      DwLoadRow8<T>(x + (plane * kDim + row) * kDim + col, x_vals);
+      float *sx_mid = sx + (row + 1) * kPadW + col + 1;
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        sx_mid[j] = x_vals[j];
+      }
+      __syncwarp();
+
+      if constexpr (STRIDE == 1) {
+        float dy_vals[8];
+        DwLoadRow8<T>(dy + (plane * kDim + row) * kDim + col, dy_vals);
+
+        const float *sx_top = sx + row * kPadW + col;
+        float rbuf[10];
+#pragma unroll
+        for (int j = 0; j < 10; ++j) {
+          rbuf[j] = sx_top[j];
+        }
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          acc[0] = fmaf(dy_vals[j], rbuf[j], acc[0]);
+          acc[1] = fmaf(dy_vals[j], rbuf[j + 1], acc[1]);
+          acc[2] = fmaf(dy_vals[j], rbuf[j + 2], acc[2]);
+        }
+
+        const float mid_left = sx_mid[-1];
+        const float mid_right = sx_mid[8];
+        acc[3] = fmaf(dy_vals[0], mid_left, acc[3]);
+        acc[4] = fmaf(dy_vals[0], x_vals[0], acc[4]);
+        acc[5] = fmaf(dy_vals[0], x_vals[1], acc[5]);
+#pragma unroll
+        for (int j = 1; j < 7; ++j) {
+          acc[3] = fmaf(dy_vals[j], x_vals[j - 1], acc[3]);
+          acc[4] = fmaf(dy_vals[j], x_vals[j], acc[4]);
+          acc[5] = fmaf(dy_vals[j], x_vals[j + 1], acc[5]);
+        }
+        acc[3] = fmaf(dy_vals[7], x_vals[6], acc[3]);
+        acc[4] = fmaf(dy_vals[7], x_vals[7], acc[4]);
+        acc[5] = fmaf(dy_vals[7], mid_right, acc[5]);
+
+        const float *sx_bot = sx + (row + 2) * kPadW + col;
+#pragma unroll
+        for (int j = 0; j < 10; ++j) {
+          rbuf[j] = sx_bot[j];
+        }
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          acc[6] = fmaf(dy_vals[j], rbuf[j], acc[6]);
+          acc[7] = fmaf(dy_vals[j], rbuf[j + 1], acc[7]);
+          acc[8] = fmaf(dy_vals[j], rbuf[j + 2], acc[8]);
+        }
+      } else {
+        // 16x16 -> 8x8 stride=2: 16 chunks of 4 output pixels (lane < 16).
+        if (lane < 16) {
+          const int oh = lane >> 1;        // 0..7
+          const int ow = (lane & 1) << 2;  // 0, 4
+          float dy_vals[4];
+          DwLoadRow4<T>(dy + (plane * kOutDim + oh) * kOutDim + ow, dy_vals);
+#pragma unroll
+          for (int kh = 0; kh < 3; ++kh) {
+            const float *sx_r = sx + (oh * 2 + kh) * kPadW + ow * 2;
+            float xr[9];
+#pragma unroll
+            for (int m = 0; m < 9; ++m) {
+              xr[m] = sx_r[m];
+            }
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+              acc[kh * 3 + 0] =
+                  fmaf(dy_vals[j], xr[2 * j + 0], acc[kh * 3 + 0]);
+              acc[kh * 3 + 1] =
+                  fmaf(dy_vals[j], xr[2 * j + 1], acc[kh * 3 + 1]);
+              acc[kh * 3 + 2] =
+                  fmaf(dy_vals[j], xr[2 * j + 2], acc[kh * 3 + 2]);
+            }
+          }
+        }
+      }
+      __syncwarp();
+    }
+  }
+
+  __shared__ float s_acc[kNumWarps][9];
+#pragma unroll
+  for (int k = 0; k < 9; ++k) {
+    float v = acc[k];
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      v += __shfl_down_sync(0xffffffffU, v, offset);
+    }
+    if (lane == 0) {
+      s_acc[warp_id][k] = v;
+    }
+  }
+  __syncthreads();
+
+  if (tid < 9) {
+    float sum = 0.0f;
+#pragma unroll
+    for (int w_id = 0; w_id < kNumWarps; ++w_id) {
+      sum += s_acc[w_id][tid];
+    }
+    if (n_blocks == 1) {
+      dw[ch * 9 + tid] = common::cuda::Cast<T>(sum);
+    } else {
+      partial[(ch * n_blocks + bx) * 9 + tid] = sum;
+    }
+  }
 }
 
 // Full-plane 3x3 stride=1 depthwise kernel for 16<=h,w<=32 (e.g., 32x32,
@@ -2055,6 +2802,10 @@ std::shared_ptr<Tensor> Conv2dForward(const std::shared_ptr<Tensor> &input,
   // kIm2Col to avoid cuDNN's slow generic grouped_direct_kernel).
   if (groups == c_in && c_out == c_in && k_h == 3 && k_w == 3 && pad_h == 1 &&
       pad_w == 1 && stride_h == stride_w && (stride_h == 1 || stride_h == 2)) {
+    const auto x_addr = reinterpret_cast<uintptr_t>(input->DataPtr());
+    const auto y_addr = reinterpret_cast<uintptr_t>(output->DataPtr());
+    const bool aligned16 = ((x_addr & 15U) == 0U) && ((y_addr & 15U) == 0U);
+    const bool aligned8 = ((x_addr & 7U) == 0U) && ((y_addr & 7U) == 0U);
     const bool use_plane32 =
         (stride_h == 1 && h_in >= 16 && h_in <= 32 && w_in >= 16 && w_in <= 32);
     const bool use_warp_small =
@@ -2063,6 +2814,71 @@ std::shared_ptr<Tensor> Conv2dForward(const std::shared_ptr<Tensor> &input,
     core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
         dtype,
         [=]<typename T>() {
+          constexpr bool kIsVecT = std::is_same_v<T, float> ||
+                                   std::is_same_v<T, __nv_bfloat16> ||
+                                   std::is_same_v<T, __half>;
+          if constexpr (kIsVecT) {
+            if (stride_h == 1 && h_in == 32 && w_in == 32 && aligned16) {
+              const auto c_dm = ConvFastDivMod::Create(
+                  static_cast<uint32_t>(std::max<int64_t>(1, c_in)));
+              Depthwise3x3PlaneVecKernel<T, 32, false>
+                  <<<static_cast<unsigned int>(n * c_in), 128, 0, stream>>>(
+                      static_cast<const T *>(input->DataPtr()),
+                      static_cast<const T *>(w_match->DataPtr()),
+                      b_match ? static_cast<const T *>(b_match->DataPtr())
+                              : nullptr,
+                      static_cast<T *>(output->DataPtr()), n * c_in, c_in,
+                      c_dm);
+              return;
+            }
+            if (stride_h == 1 && h_in == 16 && w_in == 16 && aligned16) {
+              const int64_t total_planes = n * c_in;
+              const int blocks = static_cast<int>((total_planes + 7) / 8);
+              const auto c_dm = ConvFastDivMod::Create(
+                  static_cast<uint32_t>(std::max<int64_t>(1, c_in)));
+              Depthwise3x3PlaneVecKernel<T, 16, false>
+                  <<<blocks, kBlockSize, 0, stream>>>(
+                      static_cast<const T *>(input->DataPtr()),
+                      static_cast<const T *>(w_match->DataPtr()),
+                      b_match ? static_cast<const T *>(b_match->DataPtr())
+                              : nullptr,
+                      static_cast<T *>(output->DataPtr()), total_planes, c_in,
+                      c_dm);
+              return;
+            }
+            if (stride_h == 1 && h_in == 8 && w_in == 8 && aligned16) {
+              const int64_t total_planes = n * c_in;
+              const int blocks = static_cast<int>((total_planes + 31) / 32);
+              const auto c_dm = ConvFastDivMod::Create(
+                  static_cast<uint32_t>(std::max<int64_t>(1, c_in)));
+              Depthwise3x3SubWarpVecKernel<T, 8, false>
+                  <<<blocks, kBlockSize, 0, stream>>>(
+                      static_cast<const T *>(input->DataPtr()),
+                      static_cast<const T *>(w_match->DataPtr()),
+                      b_match ? static_cast<const T *>(b_match->DataPtr())
+                              : nullptr,
+                      static_cast<T *>(output->DataPtr()), total_planes, c_in,
+                      c_dm);
+              return;
+            }
+            const bool aligned4 =
+                std::is_same_v<T, float> ? aligned16 : aligned8;
+            if (stride_h == 1 && h_in == 4 && w_in == 4 && aligned4) {
+              const int64_t total_planes = n * c_in;
+              const int blocks = static_cast<int>((total_planes + 63) / 64);
+              const auto c_dm = ConvFastDivMod::Create(
+                  static_cast<uint32_t>(std::max<int64_t>(1, c_in)));
+              Depthwise3x3SubWarpVecKernel<T, 4, false>
+                  <<<blocks, kBlockSize, 0, stream>>>(
+                      static_cast<const T *>(input->DataPtr()),
+                      static_cast<const T *>(w_match->DataPtr()),
+                      b_match ? static_cast<const T *>(b_match->DataPtr())
+                              : nullptr,
+                      static_cast<T *>(output->DataPtr()), total_planes, c_in,
+                      c_dm);
+              return;
+            }
+          }
           if (use_plane32) {
             const auto w_in_dm =
                 ConvFastDivMod::Create(static_cast<uint32_t>(w_in));
@@ -2413,10 +3229,71 @@ std::shared_ptr<Tensor> Conv2dBackwardInput(
 
   if (groups == c_in && c_out == c_in && k_h == 3 && k_w == 3 && pad_h == 1 &&
       pad_w == 1 && stride_h == stride_w && (stride_h == 1 || stride_h == 2)) {
+    const auto dy_addr = reinterpret_cast<uintptr_t>(grad_output->DataPtr());
+    const auto dx_addr = reinterpret_cast<uintptr_t>(grad_input->DataPtr());
+    const bool aligned16 = ((dy_addr & 15U) == 0U) && ((dx_addr & 15U) == 0U);
+    const bool aligned8 = ((dy_addr & 7U) == 0U) && ((dx_addr & 7U) == 0U);
     core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
         dtype,
         [=]<typename T>() {
           if (stride_h == 1) {
+            constexpr bool kIsVecT = std::is_same_v<T, float> ||
+                                     std::is_same_v<T, __nv_bfloat16> ||
+                                     std::is_same_v<T, __half>;
+            if constexpr (kIsVecT) {
+              if (h_in == 32 && w_in == 32 && aligned16) {
+                const auto c_dm = ConvFastDivMod::Create(
+                    static_cast<uint32_t>(std::max<int64_t>(1, c_in)));
+                Depthwise3x3PlaneVecKernel<T, 32, true>
+                    <<<static_cast<unsigned int>(n * c_in), 128, 0, stream>>>(
+                        static_cast<const T *>(grad_output->DataPtr()),
+                        static_cast<const T *>(w_match->DataPtr()), nullptr,
+                        static_cast<T *>(grad_input->DataPtr()), n * c_in, c_in,
+                        c_dm);
+                return;
+              }
+              if (h_in == 16 && w_in == 16 && aligned16) {
+                const int64_t total_planes = n * c_in;
+                const int blocks = static_cast<int>((total_planes + 7) / 8);
+                const auto c_dm = ConvFastDivMod::Create(
+                    static_cast<uint32_t>(std::max<int64_t>(1, c_in)));
+                Depthwise3x3PlaneVecKernel<T, 16, true>
+                    <<<blocks, kBlockSize, 0, stream>>>(
+                        static_cast<const T *>(grad_output->DataPtr()),
+                        static_cast<const T *>(w_match->DataPtr()), nullptr,
+                        static_cast<T *>(grad_input->DataPtr()), total_planes,
+                        c_in, c_dm);
+                return;
+              }
+              if (h_in == 8 && w_in == 8 && aligned16) {
+                const int64_t total_planes = n * c_in;
+                const int blocks = static_cast<int>((total_planes + 31) / 32);
+                const auto c_dm = ConvFastDivMod::Create(
+                    static_cast<uint32_t>(std::max<int64_t>(1, c_in)));
+                Depthwise3x3SubWarpVecKernel<T, 8, true>
+                    <<<blocks, kBlockSize, 0, stream>>>(
+                        static_cast<const T *>(grad_output->DataPtr()),
+                        static_cast<const T *>(w_match->DataPtr()), nullptr,
+                        static_cast<T *>(grad_input->DataPtr()), total_planes,
+                        c_in, c_dm);
+                return;
+              }
+              const bool aligned4 =
+                  std::is_same_v<T, float> ? aligned16 : aligned8;
+              if (h_in == 4 && w_in == 4 && aligned4) {
+                const int64_t total_planes = n * c_in;
+                const int blocks = static_cast<int>((total_planes + 63) / 64);
+                const auto c_dm = ConvFastDivMod::Create(
+                    static_cast<uint32_t>(std::max<int64_t>(1, c_in)));
+                Depthwise3x3SubWarpVecKernel<T, 4, true>
+                    <<<blocks, kBlockSize, 0, stream>>>(
+                        static_cast<const T *>(grad_output->DataPtr()),
+                        static_cast<const T *>(w_match->DataPtr()), nullptr,
+                        static_cast<T *>(grad_input->DataPtr()), total_planes,
+                        c_in, c_dm);
+                return;
+              }
+            }
             if (h_in >= 16 && h_in <= 32 && w_in >= 16 && w_in <= 32) {
               const auto w_in_dm =
                   ConvFastDivMod::Create(static_cast<uint32_t>(w_in));
@@ -2775,6 +3652,10 @@ std::shared_ptr<Tensor> Conv2dBackwardWeight(
         static_cast<uint32_t>(std::max<int64_t>(1, w_out)));
     const auto hw_dm = ConvFastDivMod::Create(
         static_cast<uint32_t>(std::max<int64_t>(1, out_hw)));
+    const auto dy_addr = reinterpret_cast<uintptr_t>(dy_match->DataPtr());
+    const auto x_addr = reinterpret_cast<uintptr_t>(input->DataPtr());
+    const bool aligned16 = ((dy_addr & 15U) == 0U) && ((x_addr & 15U) == 0U);
+    const bool aligned8 = ((dy_addr & 7U) == 0U) && ((x_addr & 7U) == 0U);
     const bool use_warp_small =
         (h_in <= 8 && w_in <= 8 && h_in > 0 && w_in > 0);
     const bool use_smem32 =
@@ -2783,7 +3664,66 @@ std::shared_ptr<Tensor> Conv2dBackwardWeight(
     core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
         dtype,
         [=]<typename T>() {
-          if (use_warp_small) {
+          constexpr bool kIsVecT = std::is_same_v<T, float> ||
+                                   std::is_same_v<T, __nv_bfloat16> ||
+                                   std::is_same_v<T, __half>;
+          bool dispatched = false;
+          if constexpr (kIsVecT) {
+            const bool aligned4 =
+                std::is_same_v<T, float> ? aligned16 : aligned8;
+            if (stride_h == 1 && h_in == 8 && w_in == 8 && aligned16) {
+              Depthwise3x3BwdWeightSubWarpVecStage1Kernel<T, 8>
+                  <<<grid, kBlockSize, 0, stream>>>(
+                      static_cast<const T *>(dy_match->DataPtr()),
+                      static_cast<const T *>(input->DataPtr()), partial,
+                      static_cast<T *>(grad_weight->DataPtr()), n, c_in);
+              dispatched = true;
+            } else if (stride_h == 1 && h_in == 4 && w_in == 4 && aligned4) {
+              Depthwise3x3BwdWeightSubWarpVecStage1Kernel<T, 4>
+                  <<<grid, kBlockSize, 0, stream>>>(
+                      static_cast<const T *>(dy_match->DataPtr()),
+                      static_cast<const T *>(input->DataPtr()), partial,
+                      static_cast<T *>(grad_weight->DataPtr()), n, c_in);
+              dispatched = true;
+            } else if (h_in == 32 && w_in == 32 && aligned16 &&
+                       ((stride_h == 1 && h_out == 32 && w_out == 32) ||
+                        (stride_h == 2 && h_out == 16 && w_out == 16))) {
+              if (stride_h == 1) {
+                Depthwise3x3BwdWeightPlaneVecStage1Kernel<T, 32, 1>
+                    <<<grid, 128, 0, stream>>>(
+                        static_cast<const T *>(dy_match->DataPtr()),
+                        static_cast<const T *>(input->DataPtr()), partial,
+                        static_cast<T *>(grad_weight->DataPtr()), n, c_in);
+              } else {
+                Depthwise3x3BwdWeightPlaneVecStage1Kernel<T, 32, 2>
+                    <<<grid, 128, 0, stream>>>(
+                        static_cast<const T *>(dy_match->DataPtr()),
+                        static_cast<const T *>(input->DataPtr()), partial,
+                        static_cast<T *>(grad_weight->DataPtr()), n, c_in);
+              }
+              dispatched = true;
+            } else if (h_in == 16 && w_in == 16 && aligned16 &&
+                       ((stride_h == 1 && h_out == 16 && w_out == 16) ||
+                        (stride_h == 2 && h_out == 8 && w_out == 8))) {
+              if (stride_h == 1) {
+                Depthwise3x3BwdWeightPlaneVecStage1Kernel<T, 16, 1>
+                    <<<grid, kBlockSize, 0, stream>>>(
+                        static_cast<const T *>(dy_match->DataPtr()),
+                        static_cast<const T *>(input->DataPtr()), partial,
+                        static_cast<T *>(grad_weight->DataPtr()), n, c_in);
+              } else {
+                Depthwise3x3BwdWeightPlaneVecStage1Kernel<T, 16, 2>
+                    <<<grid, kBlockSize, 0, stream>>>(
+                        static_cast<const T *>(dy_match->DataPtr()),
+                        static_cast<const T *>(input->DataPtr()), partial,
+                        static_cast<T *>(grad_weight->DataPtr()), n, c_in);
+              }
+              dispatched = true;
+            }
+          }
+          if (dispatched) {
+            // Handled by vectorized specialized Stage 1 kernel above.
+          } else if (use_warp_small) {
             if (stride_h == 1) {
               Depthwise3x3BwdWeightWarpSmallStage1Kernel<T, 1>
                   <<<grid, kBlockSize, 0, stream>>>(

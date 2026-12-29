@@ -467,39 +467,61 @@ __global__ void BatchNorm2dEvalStatsKernel(const float *__restrict__ r_mean,
   }
 }
 
-template <bool kHasAct>
-__device__ __forceinline__ float ApplyBnActForward(float v, bool is_relu6) {
-  if constexpr (kHasAct) {
-    if (is_relu6) {
-      return v < 0.0f ? 0.0f : (v > 6.0f ? 6.0f : v);
-    }
+// kActKind: 0 = None, 1 = ReLU, 2 = ReLU6.
+template <int kActKind>
+__device__ __forceinline__ float ApplyBnActForward(float v) {
+  if constexpr (kActKind == 1) {
     return v > 0.0f ? v : 0.0f;
+  } else if constexpr (kActKind == 2) {
+    return fminf(fmaxf(v, 0.0f), 6.0f);
   } else {
     return v;
   }
 }
 
-template <typename T, bool kHasAct>
-__device__ __forceinline__ float MaskBnActGrad(float dy_v, float x_v,
-                                               float fwd_scale,
-                                               float fwd_bias_eff,
-                                               bool is_relu6) {
-  if constexpr (kHasAct) {
-    const float bn_q = common::cuda::Cast<float>(
-        common::cuda::Cast<T>(fmaf(x_v, fwd_scale, fwd_bias_eff)));
-    if (is_relu6) {
-      return (bn_q > 0.0f && bn_q < 6.0f) ? dy_v : 0.0f;
-    }
-    return bn_q > 0.0f ? dy_v : 0.0f;
+// Exact IEEE-754 RNE threshold check without FP32->T->FP32 round-trip casts:
+// For BF16, prev representable value below 6.0 (0x40C0, even) is 5.96875
+// (0x40BF, odd), so midpoint 5.984375f rounds to 6.0 and `bn_v < 5.984375f`
+// is bit-exact to `Cast<float>(Cast<__nv_bfloat16>(bn_v)) < 6.0f`.
+// For FP16, prev value below 6.0 (0x4600) is 5.99609375 (0x45FF), midpoint
+// 5.998046875f; smallest subnormal is 2^-24, midpoint to 0 is 2^-25.
+template <typename T, int kActKind>
+__device__ __forceinline__ bool MaskBnActKeep(float x_v, float fwd_scale,
+                                              float fwd_bias_eff) {
+  if constexpr (kActKind == 0) {
+    return true;
   } else {
-    return dy_v;
+    const float bn_v = fmaf(x_v, fwd_scale, fwd_bias_eff);
+    constexpr float kPosLower =
+        std::is_same_v<T, __half> ? 2.98023223876953125e-8f : 0.0f;
+    if constexpr (kActKind == 1) {
+      return bn_v > kPosLower;
+    } else {
+      constexpr float kRelu6Upper =
+          std::is_same_v<T, __nv_bfloat16>
+              ? 5.984375f
+              : (std::is_same_v<T, __half> ? 5.998046875f : 6.0f);
+      return (bn_v > kPosLower) && (bn_v < kRelu6Upper);
+    }
   }
 }
 
-template <typename T, bool kHasAct>
+template <typename T, int kActKind>
+__device__ __forceinline__ float MaskBnActGrad(float dy_v, float x_v,
+                                               float fwd_scale,
+                                               float fwd_bias_eff) {
+  if constexpr (kActKind == 0) {
+    return dy_v;
+  } else {
+    return MaskBnActKeep<T, kActKind>(x_v, fwd_scale, fwd_bias_eff) ? dy_v
+                                                                    : 0.0f;
+  }
+}
+
+template <typename T, int kActKind>
 __device__ __forceinline__ void ApplyVecPairStream(const T *x_ptr, T *y_ptr,
-                                                   float scale, float bias_eff,
-                                                   bool is_relu6) {
+                                                   float scale,
+                                                   float bias_eff) {
   if constexpr (std::is_same_v<T, __nv_bfloat16>) {
     const uint4 x_raw = *reinterpret_cast<const uint4 *>(x_ptr);
     uint4 y_raw;
@@ -508,10 +530,8 @@ __device__ __forceinline__ void ApplyVecPairStream(const T *x_ptr, T *y_ptr,
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
       const float2 xf = __bfloat1622float2(xh[i]);
-      const float y0 =
-          ApplyBnActForward<kHasAct>(fmaf(xf.x, scale, bias_eff), is_relu6);
-      const float y1 =
-          ApplyBnActForward<kHasAct>(fmaf(xf.y, scale, bias_eff), is_relu6);
+      const float y0 = ApplyBnActForward<kActKind>(fmaf(xf.x, scale, bias_eff));
+      const float y1 = ApplyBnActForward<kActKind>(fmaf(xf.y, scale, bias_eff));
       yh[i] = __floats2bfloat162_rn(y0, y1);
     }
     *reinterpret_cast<uint4 *>(y_ptr) = y_raw;
@@ -523,10 +543,8 @@ __device__ __forceinline__ void ApplyVecPairStream(const T *x_ptr, T *y_ptr,
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
       const float2 xf = __half22float2(xh[i]);
-      const float y0 =
-          ApplyBnActForward<kHasAct>(fmaf(xf.x, scale, bias_eff), is_relu6);
-      const float y1 =
-          ApplyBnActForward<kHasAct>(fmaf(xf.y, scale, bias_eff), is_relu6);
+      const float y0 = ApplyBnActForward<kActKind>(fmaf(xf.x, scale, bias_eff));
+      const float y1 = ApplyBnActForward<kActKind>(fmaf(xf.y, scale, bias_eff));
       yh[i] = __floats2half2_rn(y0, y1);
     }
     *reinterpret_cast<uint4 *>(y_ptr) = y_raw;
@@ -536,17 +554,16 @@ __device__ __forceinline__ void ApplyVecPairStream(const T *x_ptr, T *y_ptr,
     VecTraits<T>::Load(x_ptr, vals);
 #pragma unroll
     for (int i = 0; i < kVec; ++i) {
-      vals[i] =
-          ApplyBnActForward<kHasAct>(fmaf(vals[i], scale, bias_eff), is_relu6);
+      vals[i] = ApplyBnActForward<kActKind>(fmaf(vals[i], scale, bias_eff));
     }
     VecTraits<T>::Store(y_ptr, vals);
   }
 }
 
-template <typename T, bool kHasAct>
+template <typename T, int kActKind>
 __device__ __forceinline__ void BwdReduceVecPairStream(
     const T *dy_ptr, const T *x_ptr, float mean_val, float fwd_scale,
-    float fwd_bias_eff, bool is_relu6, float &local_dy, float &local_dy_xmu) {
+    float fwd_bias_eff, float &local_dy, float &local_dy_xmu) {
   if constexpr (std::is_same_v<T, __nv_bfloat16>) {
     const uint4 dy_raw = *reinterpret_cast<const uint4 *>(dy_ptr);
     const uint4 x_raw = *reinterpret_cast<const uint4 *>(x_ptr);
@@ -556,10 +573,10 @@ __device__ __forceinline__ void BwdReduceVecPairStream(
     for (int i = 0; i < 4; ++i) {
       const float2 dyf = __bfloat1622float2(dyh[i]);
       const float2 xf = __bfloat1622float2(xh[i]);
-      const float m0 = MaskBnActGrad<T, kHasAct>(dyf.x, xf.x, fwd_scale,
-                                                 fwd_bias_eff, is_relu6);
-      const float m1 = MaskBnActGrad<T, kHasAct>(dyf.y, xf.y, fwd_scale,
-                                                 fwd_bias_eff, is_relu6);
+      const float m0 =
+          MaskBnActGrad<T, kActKind>(dyf.x, xf.x, fwd_scale, fwd_bias_eff);
+      const float m1 =
+          MaskBnActGrad<T, kActKind>(dyf.y, xf.y, fwd_scale, fwd_bias_eff);
       local_dy += m0 + m1;
       local_dy_xmu = fmaf(m0, xf.x - mean_val, local_dy_xmu);
       local_dy_xmu = fmaf(m1, xf.y - mean_val, local_dy_xmu);
@@ -573,10 +590,10 @@ __device__ __forceinline__ void BwdReduceVecPairStream(
     for (int i = 0; i < 4; ++i) {
       const float2 dyf = __half22float2(dyh[i]);
       const float2 xf = __half22float2(xh[i]);
-      const float m0 = MaskBnActGrad<T, kHasAct>(dyf.x, xf.x, fwd_scale,
-                                                 fwd_bias_eff, is_relu6);
-      const float m1 = MaskBnActGrad<T, kHasAct>(dyf.y, xf.y, fwd_scale,
-                                                 fwd_bias_eff, is_relu6);
+      const float m0 =
+          MaskBnActGrad<T, kActKind>(dyf.x, xf.x, fwd_scale, fwd_bias_eff);
+      const float m1 =
+          MaskBnActGrad<T, kActKind>(dyf.y, xf.y, fwd_scale, fwd_bias_eff);
       local_dy += m0 + m1;
       local_dy_xmu = fmaf(m0, xf.x - mean_val, local_dy_xmu);
       local_dy_xmu = fmaf(m1, xf.y - mean_val, local_dy_xmu);
@@ -589,22 +606,22 @@ __device__ __forceinline__ void BwdReduceVecPairStream(
     VecTraits<T>::Load(x_ptr, x_vals);
 #pragma unroll
     for (int i = 0; i < kVec; ++i) {
-      const float m = MaskBnActGrad<T, kHasAct>(
-          dy_vals[i], x_vals[i], fwd_scale, fwd_bias_eff, is_relu6);
+      const float m = MaskBnActGrad<T, kActKind>(dy_vals[i], x_vals[i],
+                                                 fwd_scale, fwd_bias_eff);
       local_dy += m;
       local_dy_xmu = fmaf(m, x_vals[i] - mean_val, local_dy_xmu);
     }
   }
 }
 
-template <typename T, bool kHasAct>
+template <typename T, int kActKind>
 __device__ __forceinline__ void BwdInputVecPairStream(
     const T *dy_ptr, const T *x_ptr, T *dx_ptr, float scale, float a_coeff,
-    float b_coeff, float fwd_bias_eff, bool training, bool is_relu6) {
+    float b_coeff, float fwd_bias_eff, bool training) {
   if constexpr (std::is_same_v<T, __nv_bfloat16>) {
     const uint4 dy_raw = *reinterpret_cast<const uint4 *>(dy_ptr);
     uint4 x_raw;
-    if (training || kHasAct) {
+    if (training || kActKind != 0) {
       x_raw = *reinterpret_cast<const uint4 *>(x_ptr);
     }
     uint4 dx_raw;
@@ -616,19 +633,19 @@ __device__ __forceinline__ void BwdInputVecPairStream(
       const float2 dyf = __bfloat1622float2(dyh[i]);
       if (training) {
         const float2 xf = __bfloat1622float2(xh[i]);
-        const float m0 = MaskBnActGrad<T, kHasAct>(dyf.x, xf.x, scale,
-                                                   fwd_bias_eff, is_relu6);
-        const float m1 = MaskBnActGrad<T, kHasAct>(dyf.y, xf.y, scale,
-                                                   fwd_bias_eff, is_relu6);
+        const float m0 =
+            MaskBnActGrad<T, kActKind>(dyf.x, xf.x, scale, fwd_bias_eff);
+        const float m1 =
+            MaskBnActGrad<T, kActKind>(dyf.y, xf.y, scale, fwd_bias_eff);
         const float d0 = fmaf(scale, m0, fmaf(a_coeff, xf.x, b_coeff));
         const float d1 = fmaf(scale, m1, fmaf(a_coeff, xf.y, b_coeff));
         dxh[i] = __floats2bfloat162_rn(d0, d1);
-      } else if constexpr (kHasAct) {
+      } else if constexpr (kActKind != 0) {
         const float2 xf = __bfloat1622float2(xh[i]);
         const float m0 =
-            MaskBnActGrad<T, true>(dyf.x, xf.x, scale, fwd_bias_eff, is_relu6);
+            MaskBnActGrad<T, kActKind>(dyf.x, xf.x, scale, fwd_bias_eff);
         const float m1 =
-            MaskBnActGrad<T, true>(dyf.y, xf.y, scale, fwd_bias_eff, is_relu6);
+            MaskBnActGrad<T, kActKind>(dyf.y, xf.y, scale, fwd_bias_eff);
         dxh[i] = __floats2bfloat162_rn(m0 * scale, m1 * scale);
       } else {
         dxh[i] = __floats2bfloat162_rn(dyf.x * scale, dyf.y * scale);
@@ -638,7 +655,7 @@ __device__ __forceinline__ void BwdInputVecPairStream(
   } else if constexpr (std::is_same_v<T, __half>) {
     const uint4 dy_raw = *reinterpret_cast<const uint4 *>(dy_ptr);
     uint4 x_raw;
-    if (training || kHasAct) {
+    if (training || kActKind != 0) {
       x_raw = *reinterpret_cast<const uint4 *>(x_ptr);
     }
     uint4 dx_raw;
@@ -650,19 +667,19 @@ __device__ __forceinline__ void BwdInputVecPairStream(
       const float2 dyf = __half22float2(dyh[i]);
       if (training) {
         const float2 xf = __half22float2(xh[i]);
-        const float m0 = MaskBnActGrad<T, kHasAct>(dyf.x, xf.x, scale,
-                                                   fwd_bias_eff, is_relu6);
-        const float m1 = MaskBnActGrad<T, kHasAct>(dyf.y, xf.y, scale,
-                                                   fwd_bias_eff, is_relu6);
+        const float m0 =
+            MaskBnActGrad<T, kActKind>(dyf.x, xf.x, scale, fwd_bias_eff);
+        const float m1 =
+            MaskBnActGrad<T, kActKind>(dyf.y, xf.y, scale, fwd_bias_eff);
         const float d0 = fmaf(scale, m0, fmaf(a_coeff, xf.x, b_coeff));
         const float d1 = fmaf(scale, m1, fmaf(a_coeff, xf.y, b_coeff));
         dxh[i] = __floats2half2_rn(d0, d1);
-      } else if constexpr (kHasAct) {
+      } else if constexpr (kActKind != 0) {
         const float2 xf = __half22float2(xh[i]);
         const float m0 =
-            MaskBnActGrad<T, true>(dyf.x, xf.x, scale, fwd_bias_eff, is_relu6);
+            MaskBnActGrad<T, kActKind>(dyf.x, xf.x, scale, fwd_bias_eff);
         const float m1 =
-            MaskBnActGrad<T, true>(dyf.y, xf.y, scale, fwd_bias_eff, is_relu6);
+            MaskBnActGrad<T, kActKind>(dyf.y, xf.y, scale, fwd_bias_eff);
         dxh[i] = __floats2half2_rn(m0 * scale, m1 * scale);
       } else {
         dxh[i] = __floats2half2_rn(dyf.x * scale, dyf.y * scale);
@@ -678,17 +695,17 @@ __device__ __forceinline__ void BwdInputVecPairStream(
       VecTraits<T>::Load(x_ptr, x_vals);
 #pragma unroll
       for (int i = 0; i < kVec; ++i) {
-        const float m = MaskBnActGrad<T, kHasAct>(dy_vals[i], x_vals[i], scale,
-                                                  fwd_bias_eff, is_relu6);
+        const float m = MaskBnActGrad<T, kActKind>(dy_vals[i], x_vals[i], scale,
+                                                   fwd_bias_eff);
         dy_vals[i] = fmaf(scale, m, fmaf(a_coeff, x_vals[i], b_coeff));
       }
-    } else if constexpr (kHasAct) {
+    } else if constexpr (kActKind != 0) {
       float x_vals[kVec];
       VecTraits<T>::Load(x_ptr, x_vals);
 #pragma unroll
       for (int i = 0; i < kVec; ++i) {
-        const float m = MaskBnActGrad<T, true>(dy_vals[i], x_vals[i], scale,
-                                               fwd_bias_eff, is_relu6);
+        const float m = MaskBnActGrad<T, kActKind>(dy_vals[i], x_vals[i], scale,
+                                                   fwd_bias_eff);
         dy_vals[i] = m * scale;
       }
     } else {
@@ -701,14 +718,238 @@ __device__ __forceinline__ void BwdInputVecPairStream(
   }
 }
 
+// Single-pass SMEM-cached BatchNorm2d (+ optional ReLU/ReLU6) Forward kernel
+// for small spatial planes (e.g., 8x8 and 4x4, total_vecs <= 2048 -> <= 32 KB
+// dynamic SMEM). Reads `x` ONCE from global memory into SMEM, computes exact
+// shifted-sum stats + running stat update, and streams normalized+activated
+// output back from SMEM (cuts launches 2-3x -> 1 and global reads 2x -> 1).
+template <typename T, typename TParam, int kActKind>
+__global__ void BatchNorm2dForwardSinglePassSmemKernel(
+    const T *__restrict__ x, const TParam *__restrict__ gamma,
+    const TParam *__restrict__ beta, float *__restrict__ save_mean,
+    float *__restrict__ save_invstd, float *__restrict__ running_mean,
+    float *__restrict__ running_var, T *__restrict__ y, int64_t n, int64_t c,
+    int64_t hw, FastDivMod vec_hw_dm, uint32_t total_vecs, float momentum,
+    float eps) {
+  static_assert(VecTraits<T>::kVec > 1,
+                "Single-pass SMEM BN requires vectorized type");
+  constexpr int kVec = VecTraits<T>::kVec;
+  extern __shared__ uint4 s_x_raw[];
+  __shared__ float s_scale_bias[2];
+
+  const int64_t ch = blockIdx.x;
+  const float ref = common::cuda::Cast<float>(x[ch * hw]);
+  float local_sum = 0.0f;
+  float local_sum_sq = 0.0f;
+
+  for (uint32_t idx = threadIdx.x; idx < total_vecs; idx += kBlockSize) {
+    uint32_t ni = 0;
+    uint32_t v = 0;
+    vec_hw_dm.DivMod(idx, ni, v);
+    const int64_t off = (static_cast<int64_t>(ni) * c + ch) * hw +
+                        static_cast<int64_t>(v) * kVec;
+    const uint4 raw = *reinterpret_cast<const uint4 *>(x + off);
+    s_x_raw[idx] = raw;
+    float vals[kVec];
+    VecTraits<T>::Load(reinterpret_cast<const T *>(&raw), vals);
+#pragma unroll
+    for (int i = 0; i < kVec; ++i) {
+      const float d = vals[i] - ref;
+      local_sum += d;
+      local_sum_sq = fmaf(d, d, local_sum_sq);
+    }
+  }
+
+  const float2 sums = BlockSumFloat2(make_float2(local_sum, local_sum_sq));
+  if (threadIdx.x == 0) {
+    const float total_cnt = static_cast<float>(n * hw);
+    const float mean_d = sums.x / total_cnt;
+    WelfordData total{ref + mean_d, fmaxf(0.0f, sums.y - sums.x * mean_d),
+                      total_cnt};
+    WriteBnStats(ch, total, save_mean, save_invstd, running_mean, running_var,
+                 momentum, eps);
+    const float g =
+        gamma != nullptr ? common::cuda::Cast<float>(gamma[ch]) : 1.0f;
+    const float b =
+        beta != nullptr ? common::cuda::Cast<float>(beta[ch]) : 0.0f;
+    const float invstd = rsqrtf(total.m2 / total_cnt + eps);
+    const float scale = invstd * g;
+    s_scale_bias[0] = scale;
+    s_scale_bias[1] = fmaf(-total.mean, scale, b);
+  }
+  __syncthreads();
+
+  const float scale = s_scale_bias[0];
+  const float bias_eff = s_scale_bias[1];
+
+  for (uint32_t idx = threadIdx.x; idx < total_vecs; idx += kBlockSize) {
+    uint32_t ni = 0;
+    uint32_t v = 0;
+    vec_hw_dm.DivMod(idx, ni, v);
+    const int64_t off = (static_cast<int64_t>(ni) * c + ch) * hw +
+                        static_cast<int64_t>(v) * kVec;
+    const uint4 raw = s_x_raw[idx];
+    ApplyVecPairStream<T, kActKind>(reinterpret_cast<const T *>(&raw), y + off,
+                                    scale, bias_eff);
+  }
+}
+
+// Single-pass SMEM-cached BatchNorm2d (+ optional ReLU/ReLU6) Backward kernel
+// for small spatial planes (total_vecs <= 1024 -> <= 32 KB dynamic SMEM).
+// Pass 1 loads (x, dy) ONCE from global memory, applies activation mask
+// in-place to `dy` before caching in `s_dy_raw`, and reduces sum_dy /
+// sum_dy_xhat. Pass 2 computes `dx` directly from SMEM with zero re-masking!
+template <typename T, typename TParam, int kActKind>
+__global__ void BatchNorm2dBackwardSinglePassSmemKernel(
+    const T *__restrict__ dy, const T *__restrict__ x,
+    const TParam *__restrict__ gamma, const TParam *__restrict__ beta,
+    const float *__restrict__ save_mean, const float *__restrict__ save_invstd,
+    float *__restrict__ sum_dy_out, float *__restrict__ sum_dy_xhat_out,
+    T *__restrict__ dx, int64_t n, int64_t c, int64_t hw, FastDivMod vec_hw_dm,
+    uint32_t total_vecs, bool training) {
+  static_assert(VecTraits<T>::kVec > 1,
+                "Single-pass SMEM BN backward requires vectorized type");
+  constexpr int kVec = VecTraits<T>::kVec;
+  extern __shared__ uint4 s_buf[];
+  __shared__ float s_ab[2];
+
+  uint4 *s_x_raw = s_buf;
+  uint4 *s_dy_raw = s_buf + total_vecs;
+
+  const int64_t ch = blockIdx.x;
+  const float mean_val = save_mean[ch];
+  const float invstd_val = save_invstd[ch];
+  const float g =
+      gamma != nullptr ? common::cuda::Cast<float>(gamma[ch]) : 1.0f;
+  const float scale = g * invstd_val;
+  float fwd_bias_eff = 0.0f;
+  if constexpr (kActKind != 0) {
+    const float b =
+        beta != nullptr ? common::cuda::Cast<float>(beta[ch]) : 0.0f;
+    fwd_bias_eff = fmaf(-mean_val, scale, b);
+  }
+
+  float local_dy = 0.0f;
+  float local_dy_xmu = 0.0f;
+
+  for (uint32_t idx = threadIdx.x; idx < total_vecs; idx += kBlockSize) {
+    uint32_t ni = 0;
+    uint32_t v = 0;
+    vec_hw_dm.DivMod(idx, ni, v);
+    const int64_t off = (static_cast<int64_t>(ni) * c + ch) * hw +
+                        static_cast<int64_t>(v) * kVec;
+    const uint4 x_raw = *reinterpret_cast<const uint4 *>(x + off);
+    uint4 dy_raw = *reinterpret_cast<const uint4 *>(dy + off);
+    s_x_raw[idx] = x_raw;
+
+    if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+      const auto *xh = reinterpret_cast<const __nv_bfloat162 *>(&x_raw);
+      const auto *dyh = reinterpret_cast<const __nv_bfloat162 *>(&dy_raw);
+      auto *dy_u32 = reinterpret_cast<uint32_t *>(&dy_raw);
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const float2 xf = __bfloat1622float2(xh[i]);
+        const float2 dyf = __bfloat1622float2(dyh[i]);
+        if constexpr (kActKind != 0) {
+          const bool k0 = MaskBnActKeep<T, kActKind>(xf.x, scale, fwd_bias_eff);
+          const bool k1 = MaskBnActKeep<T, kActKind>(xf.y, scale, fwd_bias_eff);
+          dy_u32[i] &= (k0 ? 0x0000FFFFU : 0U) | (k1 ? 0xFFFF0000U : 0U);
+          const float m0 = k0 ? dyf.x : 0.0f;
+          const float m1 = k1 ? dyf.y : 0.0f;
+          local_dy += m0 + m1;
+          local_dy_xmu = fmaf(m0, xf.x - mean_val, local_dy_xmu);
+          local_dy_xmu = fmaf(m1, xf.y - mean_val, local_dy_xmu);
+        } else {
+          local_dy += dyf.x + dyf.y;
+          local_dy_xmu = fmaf(dyf.x, xf.x - mean_val, local_dy_xmu);
+          local_dy_xmu = fmaf(dyf.y, xf.y - mean_val, local_dy_xmu);
+        }
+      }
+    } else if constexpr (std::is_same_v<T, __half>) {
+      const auto *xh = reinterpret_cast<const __half2 *>(&x_raw);
+      const auto *dyh = reinterpret_cast<const __half2 *>(&dy_raw);
+      auto *dy_u32 = reinterpret_cast<uint32_t *>(&dy_raw);
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const float2 xf = __half22float2(xh[i]);
+        const float2 dyf = __half22float2(dyh[i]);
+        if constexpr (kActKind != 0) {
+          const bool k0 = MaskBnActKeep<T, kActKind>(xf.x, scale, fwd_bias_eff);
+          const bool k1 = MaskBnActKeep<T, kActKind>(xf.y, scale, fwd_bias_eff);
+          dy_u32[i] &= (k0 ? 0x0000FFFFU : 0U) | (k1 ? 0xFFFF0000U : 0U);
+          const float m0 = k0 ? dyf.x : 0.0f;
+          const float m1 = k1 ? dyf.y : 0.0f;
+          local_dy += m0 + m1;
+          local_dy_xmu = fmaf(m0, xf.x - mean_val, local_dy_xmu);
+          local_dy_xmu = fmaf(m1, xf.y - mean_val, local_dy_xmu);
+        } else {
+          local_dy += dyf.x + dyf.y;
+          local_dy_xmu = fmaf(dyf.x, xf.x - mean_val, local_dy_xmu);
+          local_dy_xmu = fmaf(dyf.y, xf.y - mean_val, local_dy_xmu);
+        }
+      }
+    } else {
+      float xf[kVec];
+      float dyf[kVec];
+      VecTraits<T>::Load(reinterpret_cast<const T *>(&x_raw), xf);
+      VecTraits<T>::Load(reinterpret_cast<const T *>(&dy_raw), dyf);
+#pragma unroll
+      for (int i = 0; i < kVec; ++i) {
+        const float m =
+            MaskBnActGrad<T, kActKind>(dyf[i], xf[i], scale, fwd_bias_eff);
+        dyf[i] = m;
+        local_dy += m;
+        local_dy_xmu = fmaf(m, xf[i] - mean_val, local_dy_xmu);
+      }
+      if constexpr (kActKind != 0) {
+        VecTraits<T>::Store(reinterpret_cast<T *>(&dy_raw), dyf);
+      }
+    }
+    s_dy_raw[idx] = dy_raw;
+  }
+
+  const float2 total = BlockSumFloat2(make_float2(local_dy, local_dy_xmu));
+  if (threadIdx.x == 0) {
+    const float sum_dy_val = total.x;
+    const float sum_dy_xhat_val = total.y * invstd_val;
+    sum_dy_out[ch] = sum_dy_val;
+    sum_dy_xhat_out[ch] = sum_dy_xhat_val;
+    const float inv_m = 1.0f / static_cast<float>(n * hw);
+    const float mean_dy = sum_dy_val * inv_m;
+    const float c_xmu = invstd_val * sum_dy_xhat_val * inv_m;
+    s_ab[0] = -scale * c_xmu;
+    s_ab[1] = scale * fmaf(mean_val, c_xmu, -mean_dy);
+  }
+  __syncthreads();
+
+  const float a_coeff = s_ab[0];
+  const float b_coeff = s_ab[1];
+
+  for (uint32_t idx = threadIdx.x; idx < total_vecs; idx += kBlockSize) {
+    uint32_t ni = 0;
+    uint32_t v = 0;
+    vec_hw_dm.DivMod(idx, ni, v);
+    const int64_t off = (static_cast<int64_t>(ni) * c + ch) * hw +
+                        static_cast<int64_t>(v) * kVec;
+    const uint4 dy_raw = s_dy_raw[idx];
+    const uint4 x_raw = training ? s_x_raw[idx] : make_uint4(0, 0, 0, 0);
+    // `s_dy_raw` is already activation-masked in Pass 1 -> pass kActKind = 0.
+    BwdInputVecPairStream<T, 0>(reinterpret_cast<const T *>(&dy_raw),
+                                reinterpret_cast<const T *>(&x_raw), dx + off,
+                                scale, a_coeff, b_coeff, 0.0f, training);
+  }
+}
+
 // Zero-div warp-per-row vectorized Apply kernel for vec_hw >= 32 and n >= 8.
 // Grid: (ceil(n / kNumWarps), c), Block: kBlockSize (256).
-template <typename T, typename TParam, bool kHasAct>
-__global__ void BatchNorm2dApplyWarpKernel(
-    const T *__restrict__ x, const TParam *__restrict__ gamma,
-    const TParam *__restrict__ beta, const float *__restrict__ mean,
-    const float *__restrict__ invstd, T *__restrict__ y, int64_t n, int64_t c,
-    int64_t hw, bool is_relu6) {
+template <typename T, typename TParam, int kActKind>
+__global__ void BatchNorm2dApplyWarpKernel(const T *__restrict__ x,
+                                           const TParam *__restrict__ gamma,
+                                           const TParam *__restrict__ beta,
+                                           const float *__restrict__ mean,
+                                           const float *__restrict__ invstd,
+                                           T *__restrict__ y, int64_t n,
+                                           int64_t c, int64_t hw) {
   constexpr int kVec = VecTraits<T>::kVec;
   const int64_t ch = blockIdx.y;
   const int warp_id = threadIdx.x >> 5;
@@ -728,20 +969,28 @@ __global__ void BatchNorm2dApplyWarpKernel(
   const int64_t row_off = (ni * c + ch) * hw;
   const T *x_row = x + row_off;
   T *y_row = y + row_off;
-  for (int64_t v = lane; v < vec_hw; v += kWarpSize) {
-    ApplyVecPairStream<T, kHasAct>(x_row + v * kVec, y_row + v * kVec, scale,
-                                   bias_eff, is_relu6);
+  int64_t v = lane;
+  for (; v + kWarpSize < vec_hw; v += 2 * kWarpSize) {
+    ApplyVecPairStream<T, kActKind>(x_row + v * kVec, y_row + v * kVec, scale,
+                                    bias_eff);
+    ApplyVecPairStream<T, kActKind>(x_row + (v + kWarpSize) * kVec,
+                                    y_row + (v + kWarpSize) * kVec, scale,
+                                    bias_eff);
+  }
+  if (v < vec_hw) {
+    ApplyVecPairStream<T, kActKind>(x_row + v * kVec, y_row + v * kVec, scale,
+                                    bias_eff);
   }
 }
 
 // Channel-grouped vectorized Apply kernel: Grid (blocks_per_ch, c).
 // Loads mean/invstd/gamma/beta once per channel block, zero per-element div.
-template <typename T, typename TParam, bool kVectorized, bool kHasAct>
+template <typename T, typename TParam, bool kVectorized, int kActKind>
 __global__ void BatchNorm2dApplyChannelKernel(
     const T *__restrict__ x, const TParam *__restrict__ gamma,
     const TParam *__restrict__ beta, const float *__restrict__ mean,
     const float *__restrict__ invstd, T *__restrict__ y, int64_t n, int64_t c,
-    int64_t hw, FastDivMod vec_hw_dm, bool is_relu6) {
+    int64_t hw, FastDivMod vec_hw_dm) {
   const int64_t ch = blockIdx.y;
   const float mean_val = mean[ch];
   const float g =
@@ -772,7 +1021,7 @@ __global__ void BatchNorm2dApplyChannelKernel(
       v = idx % vec_hw;
     }
     const int64_t off = (ni * c + ch) * hw + v * kVec;
-    ApplyVecPairStream<T, kHasAct>(x + off, y + off, scale, bias_eff, is_relu6);
+    ApplyVecPairStream<T, kActKind>(x + off, y + off, scale, bias_eff);
   } else {
     const int64_t m = n * hw;
     const int64_t idx =
@@ -795,17 +1044,19 @@ __global__ void BatchNorm2dApplyChannelKernel(
     const int64_t off = (ni * c + ch) * hw + s;
     const float xv = common::cuda::Cast<float>(x[off]);
     y[off] = common::cuda::Cast<T>(
-        ApplyBnActForward<kHasAct>(fmaf(xv, scale, bias_eff), is_relu6));
+        ApplyBnActForward<kActKind>(fmaf(xv, scale, bias_eff)));
   }
 }
 
 // Fallback 1D Apply kernel for very large c (> 65535).
-template <typename T, typename TParam, bool kHasAct>
-__global__ void BatchNorm2dApplyFlatKernel(
-    const T *__restrict__ x, const TParam *__restrict__ gamma,
-    const TParam *__restrict__ beta, const float *__restrict__ mean,
-    const float *__restrict__ invstd, T *__restrict__ y, int64_t total,
-    int64_t c, int64_t hw, bool is_relu6) {
+template <typename T, typename TParam, int kActKind>
+__global__ void BatchNorm2dApplyFlatKernel(const T *__restrict__ x,
+                                           const TParam *__restrict__ gamma,
+                                           const TParam *__restrict__ beta,
+                                           const float *__restrict__ mean,
+                                           const float *__restrict__ invstd,
+                                           T *__restrict__ y, int64_t total,
+                                           int64_t c, int64_t hw) {
   const int64_t idx =
       static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx >= total) {
@@ -817,20 +1068,19 @@ __global__ void BatchNorm2dApplyFlatKernel(
   const float g =
       gamma != nullptr ? common::cuda::Cast<float>(gamma[ch]) : 1.0f;
   const float b = beta != nullptr ? common::cuda::Cast<float>(beta[ch]) : 0.0f;
-  y[idx] = common::cuda::Cast<T>(
-      ApplyBnActForward<kHasAct>(fmaf(norm, g, b), is_relu6));
+  y[idx] = common::cuda::Cast<T>(ApplyBnActForward<kActKind>(fmaf(norm, g, b)));
 }
 
 // Multi-CTA vectorized backward reduction: computes sum(dy) and sum(dy * (x -
 // mean)), optionally fusing ReLU/ReLU6 gradient mask in registers.
-template <typename T, typename TParam, bool kVectorized, bool kHasAct>
+template <typename T, typename TParam, bool kVectorized, int kActKind>
 __global__ void BatchNorm2dBackwardReduceStage1Kernel(
     const T *__restrict__ dy, const T *__restrict__ x,
     const TParam *__restrict__ gamma, const TParam *__restrict__ beta,
     const float *__restrict__ mean, const float *__restrict__ invstd,
     float *__restrict__ partial, float *__restrict__ sum_dy_out,
     float *__restrict__ sum_dy_xhat_out, int64_t n, int64_t c, int64_t hw,
-    FastDivMod vec_hw_dm, bool is_relu6) {
+    FastDivMod vec_hw_dm) {
   const int64_t ch = blockIdx.x;
   const int bx = blockIdx.y;
   const int n_blocks = gridDim.y;
@@ -842,7 +1092,7 @@ __global__ void BatchNorm2dBackwardReduceStage1Kernel(
   const float mean_val = mean[ch];
   float fwd_scale = 0.0f;
   float fwd_bias_eff = 0.0f;
-  if constexpr (kHasAct) {
+  if constexpr (kActKind != 0) {
     const float g =
         gamma != nullptr ? common::cuda::Cast<float>(gamma[ch]) : 1.0f;
     const float b =
@@ -863,10 +1113,19 @@ __global__ void BatchNorm2dBackwardReduceStage1Kernel(
         const int64_t base = (ni * c + ch) * hw;
         const T *dy_row = dy + base;
         const T *x_row = x + base;
-        for (int64_t v = lane; v < vec_hw; v += kWarpSize) {
-          BwdReduceVecPairStream<T, kHasAct>(
+        int64_t v = lane;
+        for (; v + kWarpSize < vec_hw; v += 2 * kWarpSize) {
+          BwdReduceVecPairStream<T, kActKind>(
               dy_row + v * kVec, x_row + v * kVec, mean_val, fwd_scale,
-              fwd_bias_eff, is_relu6, local_dy, local_dy_xmu);
+              fwd_bias_eff, local_dy, local_dy_xmu);
+          BwdReduceVecPairStream<T, kActKind>(
+              dy_row + (v + kWarpSize) * kVec, x_row + (v + kWarpSize) * kVec,
+              mean_val, fwd_scale, fwd_bias_eff, local_dy, local_dy_xmu);
+        }
+        if (v < vec_hw) {
+          BwdReduceVecPairStream<T, kActKind>(
+              dy_row + v * kVec, x_row + v * kVec, mean_val, fwd_scale,
+              fwd_bias_eff, local_dy, local_dy_xmu);
         }
       }
     } else {
@@ -879,18 +1138,18 @@ __global__ void BatchNorm2dBackwardReduceStage1Kernel(
           vec_hw_dm.DivMod(idx, ni_rel, v);
           const int64_t off = ((n_start + ni_rel) * c + ch) * hw +
                               static_cast<int64_t>(v) * kVec;
-          BwdReduceVecPairStream<T, kHasAct>(dy + off, x + off, mean_val,
-                                             fwd_scale, fwd_bias_eff, is_relu6,
-                                             local_dy, local_dy_xmu);
+          BwdReduceVecPairStream<T, kActKind>(dy + off, x + off, mean_val,
+                                              fwd_scale, fwd_bias_eff, local_dy,
+                                              local_dy_xmu);
         }
       } else {
         for (int64_t idx = threadIdx.x; idx < total_vecs; idx += kBlockSize) {
           const int64_t ni = n_start + idx / vec_hw;
           const int64_t v = idx % vec_hw;
           const int64_t off = (ni * c + ch) * hw + v * kVec;
-          BwdReduceVecPairStream<T, kHasAct>(dy + off, x + off, mean_val,
-                                             fwd_scale, fwd_bias_eff, is_relu6,
-                                             local_dy, local_dy_xmu);
+          BwdReduceVecPairStream<T, kActKind>(dy + off, x + off, mean_val,
+                                              fwd_scale, fwd_bias_eff, local_dy,
+                                              local_dy_xmu);
         }
       }
     }
@@ -905,8 +1164,8 @@ __global__ void BatchNorm2dBackwardReduceStage1Kernel(
         for (int64_t s = lane; s < hw; s += kWarpSize) {
           const float x_v = common::cuda::Cast<float>(x_row[s]);
           const float dy_v =
-              MaskBnActGrad<T, kHasAct>(common::cuda::Cast<float>(dy_row[s]),
-                                        x_v, fwd_scale, fwd_bias_eff, is_relu6);
+              MaskBnActGrad<T, kActKind>(common::cuda::Cast<float>(dy_row[s]),
+                                         x_v, fwd_scale, fwd_bias_eff);
           local_dy += dy_v;
           local_dy_xmu = fmaf(dy_v, x_v - mean_val, local_dy_xmu);
         }
@@ -921,9 +1180,8 @@ __global__ void BatchNorm2dBackwardReduceStage1Kernel(
           vec_hw_dm.DivMod(idx, ni_rel, s);
           const int64_t off = ((n_start + ni_rel) * c + ch) * hw + s;
           const float x_v = common::cuda::Cast<float>(x[off]);
-          const float dy_v =
-              MaskBnActGrad<T, kHasAct>(common::cuda::Cast<float>(dy[off]), x_v,
-                                        fwd_scale, fwd_bias_eff, is_relu6);
+          const float dy_v = MaskBnActGrad<T, kActKind>(
+              common::cuda::Cast<float>(dy[off]), x_v, fwd_scale, fwd_bias_eff);
           local_dy += dy_v;
           local_dy_xmu = fmaf(dy_v, x_v - mean_val, local_dy_xmu);
         }
@@ -933,9 +1191,8 @@ __global__ void BatchNorm2dBackwardReduceStage1Kernel(
           const int64_t s = idx % hw;
           const int64_t off = (ni * c + ch) * hw + s;
           const float x_v = common::cuda::Cast<float>(x[off]);
-          const float dy_v =
-              MaskBnActGrad<T, kHasAct>(common::cuda::Cast<float>(dy[off]), x_v,
-                                        fwd_scale, fwd_bias_eff, is_relu6);
+          const float dy_v = MaskBnActGrad<T, kActKind>(
+              common::cuda::Cast<float>(dy[off]), x_v, fwd_scale, fwd_bias_eff);
           local_dy += dy_v;
           local_dy_xmu = fmaf(dy_v, x_v - mean_val, local_dy_xmu);
         }
@@ -977,14 +1234,13 @@ __global__ void BatchNorm2dBackwardReduceStage2Kernel(
 
 // Zero-div warp-per-row vectorized BackwardInput kernel for vec_hw >= 32, n
 // >= 8.
-template <typename T, typename TParam, bool kHasAct>
+template <typename T, typename TParam, int kActKind>
 __global__ void BatchNorm2dBackwardInputWarpKernel(
     const T *__restrict__ dy, const T *__restrict__ x,
     const TParam *__restrict__ gamma, const TParam *__restrict__ beta,
     const float *__restrict__ mean, const float *__restrict__ invstd,
     const float *__restrict__ sum_dy, const float *__restrict__ sum_dy_xhat,
-    T *__restrict__ dx, int64_t n, int64_t c, int64_t hw, bool training,
-    bool is_relu6) {
+    T *__restrict__ dx, int64_t n, int64_t c, int64_t hw, bool training) {
   constexpr int kVec = VecTraits<T>::kVec;
   const int64_t ch = blockIdx.y;
   const int warp_id = threadIdx.x >> 5;
@@ -997,10 +1253,11 @@ __global__ void BatchNorm2dBackwardInputWarpKernel(
       gamma != nullptr ? common::cuda::Cast<float>(gamma[ch]) : 1.0f;
   const float invstd_val = invstd[ch];
   const float scale = g * invstd_val;
-  const float mean_val = (training || kHasAct) ? mean[ch] : 0.0f;
-  const float b =
-      (kHasAct && beta != nullptr) ? common::cuda::Cast<float>(beta[ch]) : 0.0f;
-  const float fwd_bias_eff = kHasAct ? fmaf(-mean_val, scale, b) : 0.0f;
+  const float mean_val = (training || kActKind != 0) ? mean[ch] : 0.0f;
+  const float b = (kActKind != 0 && beta != nullptr)
+                      ? common::cuda::Cast<float>(beta[ch])
+                      : 0.0f;
+  const float fwd_bias_eff = (kActKind != 0) ? fmaf(-mean_val, scale, b) : 0.0f;
   const float inv_m = training ? (1.0f / static_cast<float>(n * hw)) : 0.0f;
   const float mean_dy = training ? (sum_dy[ch] * inv_m) : 0.0f;
   const float c_xmu = training ? (invstd_val * sum_dy_xhat[ch] * inv_m) : 0.0f;
@@ -1012,31 +1269,42 @@ __global__ void BatchNorm2dBackwardInputWarpKernel(
   const T *dy_row = dy + row_off;
   const T *x_row = x + row_off;
   T *dx_row = dx + row_off;
-  for (int64_t v = lane; v < vec_hw; v += kWarpSize) {
-    BwdInputVecPairStream<T, kHasAct>(
-        dy_row + v * kVec, x_row + v * kVec, dx_row + v * kVec, scale, a_coeff,
-        b_coeff, fwd_bias_eff, training, is_relu6);
+  int64_t v = lane;
+  for (; v + kWarpSize < vec_hw; v += 2 * kWarpSize) {
+    BwdInputVecPairStream<T, kActKind>(dy_row + v * kVec, x_row + v * kVec,
+                                       dx_row + v * kVec, scale, a_coeff,
+                                       b_coeff, fwd_bias_eff, training);
+    BwdInputVecPairStream<T, kActKind>(
+        dy_row + (v + kWarpSize) * kVec, x_row + (v + kWarpSize) * kVec,
+        dx_row + (v + kWarpSize) * kVec, scale, a_coeff, b_coeff, fwd_bias_eff,
+        training);
+  }
+  if (v < vec_hw) {
+    BwdInputVecPairStream<T, kActKind>(dy_row + v * kVec, x_row + v * kVec,
+                                       dx_row + v * kVec, scale, a_coeff,
+                                       b_coeff, fwd_bias_eff, training);
   }
 }
 
 // Channel-grouped vectorized BackwardInput kernel: Grid (blocks_per_ch, c).
-template <typename T, typename TParam, bool kVectorized, bool kHasAct>
+template <typename T, typename TParam, bool kVectorized, int kActKind>
 __global__ void BatchNorm2dBackwardInputChannelKernel(
     const T *__restrict__ dy, const T *__restrict__ x,
     const TParam *__restrict__ gamma, const TParam *__restrict__ beta,
     const float *__restrict__ mean, const float *__restrict__ invstd,
     const float *__restrict__ sum_dy, const float *__restrict__ sum_dy_xhat,
     T *__restrict__ dx, int64_t n, int64_t c, int64_t hw, FastDivMod vec_hw_dm,
-    bool training, bool is_relu6) {
+    bool training) {
   const int64_t ch = blockIdx.y;
   const float g =
       gamma != nullptr ? common::cuda::Cast<float>(gamma[ch]) : 1.0f;
   const float invstd_val = invstd[ch];
   const float scale = g * invstd_val;
-  const float mean_val = (training || kHasAct) ? mean[ch] : 0.0f;
-  const float b =
-      (kHasAct && beta != nullptr) ? common::cuda::Cast<float>(beta[ch]) : 0.0f;
-  const float fwd_bias_eff = kHasAct ? fmaf(-mean_val, scale, b) : 0.0f;
+  const float mean_val = (training || kActKind != 0) ? mean[ch] : 0.0f;
+  const float b = (kActKind != 0 && beta != nullptr)
+                      ? common::cuda::Cast<float>(beta[ch])
+                      : 0.0f;
+  const float fwd_bias_eff = (kActKind != 0) ? fmaf(-mean_val, scale, b) : 0.0f;
   const float inv_m = training ? (1.0f / static_cast<float>(n * hw)) : 0.0f;
   const float mean_dy = training ? (sum_dy[ch] * inv_m) : 0.0f;
   const float c_xmu = training ? (invstd_val * sum_dy_xhat[ch] * inv_m) : 0.0f;
@@ -1065,9 +1333,9 @@ __global__ void BatchNorm2dBackwardInputChannelKernel(
       v = idx % vec_hw;
     }
     const int64_t off = (ni * c + ch) * hw + v * kVec;
-    BwdInputVecPairStream<T, kHasAct>(dy + off, x + off, dx + off, scale,
-                                      a_coeff, b_coeff, fwd_bias_eff, training,
-                                      is_relu6);
+    BwdInputVecPairStream<T, kActKind>(dy + off, x + off, dx + off, scale,
+                                       a_coeff, b_coeff, fwd_bias_eff,
+                                       training);
   } else {
     const int64_t m = n * hw;
     const int64_t idx =
@@ -1092,13 +1360,13 @@ __global__ void BatchNorm2dBackwardInputChannelKernel(
     if (training) {
       const float x_v = common::cuda::Cast<float>(x[off]);
       const float dy_v =
-          MaskBnActGrad<T, kHasAct>(dy_raw, x_v, scale, fwd_bias_eff, is_relu6);
+          MaskBnActGrad<T, kActKind>(dy_raw, x_v, scale, fwd_bias_eff);
       const float dx_v = fmaf(scale, dy_v, fmaf(a_coeff, x_v, b_coeff));
       dx[off] = common::cuda::Cast<T>(dx_v);
-    } else if constexpr (kHasAct) {
+    } else if constexpr (kActKind != 0) {
       const float x_v = common::cuda::Cast<float>(x[off]);
       const float dy_v =
-          MaskBnActGrad<T, true>(dy_raw, x_v, scale, fwd_bias_eff, is_relu6);
+          MaskBnActGrad<T, kActKind>(dy_raw, x_v, scale, fwd_bias_eff);
       dx[off] = common::cuda::Cast<T>(dy_v * scale);
     } else {
       dx[off] = common::cuda::Cast<T>(dy_raw * scale);
@@ -1107,14 +1375,14 @@ __global__ void BatchNorm2dBackwardInputChannelKernel(
 }
 
 // Fallback 1D BackwardInput kernel for very large c (> 65535).
-template <typename T, typename TParam, bool kHasAct>
+template <typename T, typename TParam, int kActKind>
 __global__ void BatchNorm2dBackwardInputFlatKernel(
     const T *__restrict__ dy, const T *__restrict__ x,
     const TParam *__restrict__ gamma, const TParam *__restrict__ beta,
     const float *__restrict__ mean, const float *__restrict__ invstd,
     const float *__restrict__ sum_dy, const float *__restrict__ sum_dy_xhat,
     T *__restrict__ dx, int64_t total, int64_t c, int64_t hw, int64_t m,
-    bool training, bool is_relu6) {
+    bool training) {
   const int64_t idx =
       static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx >= total) {
@@ -1125,24 +1393,25 @@ __global__ void BatchNorm2dBackwardInputFlatKernel(
       gamma != nullptr ? common::cuda::Cast<float>(gamma[ch]) : 1.0f;
   const float invstd_val = invstd[ch];
   const float scale = g * invstd_val;
-  const float mean_val = (training || kHasAct) ? mean[ch] : 0.0f;
-  const float b =
-      (kHasAct && beta != nullptr) ? common::cuda::Cast<float>(beta[ch]) : 0.0f;
-  const float fwd_bias_eff = kHasAct ? fmaf(-mean_val, scale, b) : 0.0f;
+  const float mean_val = (training || kActKind != 0) ? mean[ch] : 0.0f;
+  const float b = (kActKind != 0 && beta != nullptr)
+                      ? common::cuda::Cast<float>(beta[ch])
+                      : 0.0f;
+  const float fwd_bias_eff = (kActKind != 0) ? fmaf(-mean_val, scale, b) : 0.0f;
   const float dy_raw = common::cuda::Cast<float>(dy[idx]);
   if (training) {
     const float x_v = common::cuda::Cast<float>(x[idx]);
     const float dy_v =
-        MaskBnActGrad<T, kHasAct>(dy_raw, x_v, scale, fwd_bias_eff, is_relu6);
+        MaskBnActGrad<T, kActKind>(dy_raw, x_v, scale, fwd_bias_eff);
     const float inv_m = 1.0f / static_cast<float>(m);
     const float xhat = (x_v - mean_val) * invstd_val;
     const float dx_v =
         scale * (dy_v - sum_dy[ch] * inv_m - xhat * sum_dy_xhat[ch] * inv_m);
     dx[idx] = common::cuda::Cast<T>(dx_v);
-  } else if constexpr (kHasAct) {
+  } else if constexpr (kActKind != 0) {
     const float x_v = common::cuda::Cast<float>(x[idx]);
     const float dy_v =
-        MaskBnActGrad<T, true>(dy_raw, x_v, scale, fwd_bias_eff, is_relu6);
+        MaskBnActGrad<T, kActKind>(dy_raw, x_v, scale, fwd_bias_eff);
     dx[idx] = common::cuda::Cast<T>(dy_v * scale);
   } else {
     dx[idx] = common::cuda::Cast<T>(dy_raw * scale);
@@ -1225,13 +1494,84 @@ BatchNorm2dForwardImpl(const std::shared_ptr<Tensor> &input,
     r_var_fp32 = std::make_shared<Tensor>(running_var->To(DataType::kFLOAT32));
   }
 
+  const DataType param_dtype =
+      weight != nullptr ? weight->Dtype() : DataType::kFLOAT32;
+  const auto x_addr = reinterpret_cast<uintptr_t>(input->DataPtr());
+  const auto y_addr = reinterpret_cast<uintptr_t>(output->DataPtr());
+
+  if (training && c >= 64 && hw > 0 && ((x_addr & 15U) == 0U) &&
+      ((y_addr & 15U) == 0U) &&
+      (dtype == DataType::kFLOAT32 || dtype == DataType::kBFLOAT16 ||
+       dtype == DataType::kFLOAT16)) {
+    const int64_t k_vec = (dtype == DataType::kFLOAT32) ? 4 : 8;
+    if ((hw % k_vec) == 0) {
+      const int64_t vec_hw = hw / k_vec;
+      const int64_t total_vecs = n * vec_hw;
+      if (total_vecs > 0 && total_vecs <= 2048) {
+        const size_t smem_bytes = static_cast<size_t>(total_vecs) * 16U;
+        const auto vec_hw_dm =
+            FastDivMod::Create(static_cast<uint32_t>(vec_hw));
+        auto launch_single_fwd = [&]<int kActKind>() {
+          core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
+              dtype,
+              [=]<typename T>() {
+                if constexpr (VecTraits<T>::kVec > 1) {
+                  core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
+                      param_dtype,
+                      [=]<typename TParam>() {
+                        BatchNorm2dForwardSinglePassSmemKernel<T, TParam,
+                                                               kActKind>
+                            <<<static_cast<unsigned int>(c), kBlockSize,
+                               smem_bytes, stream>>>(
+                                static_cast<const T *>(input->DataPtr()),
+                                weight ? static_cast<const TParam *>(
+                                             weight->DataPtr())
+                                       : nullptr,
+                                bias ? static_cast<const TParam *>(
+                                           bias->DataPtr())
+                                     : nullptr,
+                                static_cast<float *>(save_mean->DataPtr()),
+                                static_cast<float *>(save_invstd->DataPtr()),
+                                r_mean_fp32 ? static_cast<float *>(
+                                                  r_mean_fp32->DataPtr())
+                                            : nullptr,
+                                r_var_fp32 ? static_cast<float *>(
+                                                 r_var_fp32->DataPtr())
+                                           : nullptr,
+                                static_cast<T *>(output->DataPtr()), n, c, hw,
+                                vec_hw_dm, static_cast<uint32_t>(total_vecs),
+                                momentum, eps);
+                      },
+                      "CUDA BatchNorm2dForwardSinglePass Param");
+                }
+              },
+              "CUDA BatchNorm2dForwardSinglePass");
+        };
+        if (act_type == 1) {
+          launch_single_fwd.template operator()<1>();
+        } else if (act_type == 2) {
+          launch_single_fwd.template operator()<2>();
+        } else {
+          launch_single_fwd.template operator()<0>();
+        }
+        if (running_mean != nullptr &&
+            r_mean_fp32.get() != running_mean.get()) {
+          running_mean->CopyFrom(r_mean_fp32->To(running_mean->Dtype()));
+        }
+        if (running_var != nullptr && r_var_fp32.get() != running_var.get()) {
+          running_var->CopyFrom(r_var_fp32->To(running_var->Dtype()));
+        }
+        return {output, save_mean, save_invstd};
+      }
+    }
+  }
+
   if (training) {
     const int n_blocks = ChooseNumNBlocks(n, c, hw);
     float *partial =
         n_blocks > 1
             ? GetBnScratchFloat(device, static_cast<size_t>(c * n_blocks * 3))
             : nullptr;
-    const auto x_addr = reinterpret_cast<uintptr_t>(input->DataPtr());
 
     core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
         dtype,
@@ -1296,14 +1636,7 @@ BatchNorm2dForwardImpl(const std::shared_ptr<Tensor> &input,
         static_cast<float *>(save_invstd->DataPtr()), c, eps);
   }
 
-  const DataType param_dtype =
-      weight != nullptr ? weight->Dtype() : DataType::kFLOAT32;
-  const auto x_addr = reinterpret_cast<uintptr_t>(input->DataPtr());
-  const auto y_addr = reinterpret_cast<uintptr_t>(output->DataPtr());
-  const bool has_act = (act_type == 1 || act_type == 2);
-  const bool is_relu6 = (act_type == 2);
-
-  auto launch_apply = [&]<bool kHasAct>() {
+  auto launch_apply = [&]<int kActKind>() {
     core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
         dtype,
         [=]<typename T>() {
@@ -1320,7 +1653,7 @@ BatchNorm2dForwardImpl(const std::shared_ptr<Tensor> &input,
                         static_cast<int>((n + kNumWarps - 1) / kNumWarps);
                     const dim3 grid(blocks_per_ch,
                                     static_cast<unsigned int>(c));
-                    BatchNorm2dApplyWarpKernel<T, TParam, kHasAct>
+                    BatchNorm2dApplyWarpKernel<T, TParam, kActKind>
                         <<<grid, kBlockSize, 0, stream>>>(
                             static_cast<const T *>(input->DataPtr()),
                             weight
@@ -1330,8 +1663,7 @@ BatchNorm2dForwardImpl(const std::shared_ptr<Tensor> &input,
                                  : nullptr,
                             static_cast<const float *>(save_mean->DataPtr()),
                             static_cast<const float *>(save_invstd->DataPtr()),
-                            static_cast<T *>(output->DataPtr()), n, c, hw,
-                            is_relu6);
+                            static_cast<T *>(output->DataPtr()), n, c, hw);
                   } else if (can_vec) {
                     const int64_t total_vecs = n * (hw / kVec);
                     const int blocks_per_ch = static_cast<int>(
@@ -1340,7 +1672,7 @@ BatchNorm2dForwardImpl(const std::shared_ptr<Tensor> &input,
                                     static_cast<unsigned int>(c));
                     const auto vec_hw_dm =
                         FastDivMod::Create(static_cast<uint32_t>(hw / kVec));
-                    BatchNorm2dApplyChannelKernel<T, TParam, true, kHasAct>
+                    BatchNorm2dApplyChannelKernel<T, TParam, true, kActKind>
                         <<<grid, kBlockSize, 0, stream>>>(
                             static_cast<const T *>(input->DataPtr()),
                             weight
@@ -1351,7 +1683,7 @@ BatchNorm2dForwardImpl(const std::shared_ptr<Tensor> &input,
                             static_cast<const float *>(save_mean->DataPtr()),
                             static_cast<const float *>(save_invstd->DataPtr()),
                             static_cast<T *>(output->DataPtr()), n, c, hw,
-                            vec_hw_dm, is_relu6);
+                            vec_hw_dm);
                   } else {
                     const int64_t m = n * hw;
                     const int blocks_per_ch =
@@ -1360,7 +1692,7 @@ BatchNorm2dForwardImpl(const std::shared_ptr<Tensor> &input,
                                     static_cast<unsigned int>(c));
                     const auto hw_dm = FastDivMod::Create(
                         static_cast<uint32_t>(std::max<int64_t>(1, hw)));
-                    BatchNorm2dApplyChannelKernel<T, TParam, false, kHasAct>
+                    BatchNorm2dApplyChannelKernel<T, TParam, false, kActKind>
                         <<<grid, kBlockSize, 0, stream>>>(
                             static_cast<const T *>(input->DataPtr()),
                             weight
@@ -1371,12 +1703,12 @@ BatchNorm2dForwardImpl(const std::shared_ptr<Tensor> &input,
                             static_cast<const float *>(save_mean->DataPtr()),
                             static_cast<const float *>(save_invstd->DataPtr()),
                             static_cast<T *>(output->DataPtr()), n, c, hw,
-                            hw_dm, is_relu6);
+                            hw_dm);
                   }
                 } else {
                   const int apply_blocks =
                       static_cast<int>((total + kBlockSize - 1) / kBlockSize);
-                  BatchNorm2dApplyFlatKernel<T, TParam, kHasAct>
+                  BatchNorm2dApplyFlatKernel<T, TParam, kActKind>
                       <<<apply_blocks, kBlockSize, 0, stream>>>(
                           static_cast<const T *>(input->DataPtr()),
                           weight
@@ -1386,18 +1718,19 @@ BatchNorm2dForwardImpl(const std::shared_ptr<Tensor> &input,
                                : nullptr,
                           static_cast<const float *>(save_mean->DataPtr()),
                           static_cast<const float *>(save_invstd->DataPtr()),
-                          static_cast<T *>(output->DataPtr()), total, c, hw,
-                          is_relu6);
+                          static_cast<T *>(output->DataPtr()), total, c, hw);
                 }
               },
               "CUDA BatchNorm2dApply Param");
         },
         "CUDA BatchNorm2dApply");
   };
-  if (has_act) {
-    launch_apply.template operator()<true>();
+  if (act_type == 1) {
+    launch_apply.template operator()<1>();
+  } else if (act_type == 2) {
+    launch_apply.template operator()<2>();
   } else {
-    launch_apply.template operator()<false>();
+    launch_apply.template operator()<0>();
   }
 
   return {output, save_mean, save_invstd};
@@ -1446,8 +1779,6 @@ BatchNorm2dBackwardImpl(const std::shared_ptr<Tensor> &grad_output,
   const int64_t hw = shape.h * shape.w;
   const int64_t m = n * hw;
   const int64_t total = n * c * hw;
-  const bool has_act = (act_type == 1 || act_type == 2);
-  const bool is_relu6 = (act_type == 2);
 
   auto dy_match = grad_output->Dtype() == dtype
                       ? grad_output
@@ -1457,131 +1788,95 @@ BatchNorm2dBackwardImpl(const std::shared_ptr<Tensor> &grad_output,
                                          DataType::kFLOAT32, device);
   auto sum_dy_xhat = std::make_shared<Tensor>(std::vector<int64_t>{c},
                                               DataType::kFLOAT32, device);
+  auto grad_input = std::make_shared<Tensor>(input->Dims(), dtype, device);
 
-  const int n_blocks = ChooseNumNBlocks(n, c, hw);
-  float *partial =
-      n_blocks > 1
-          ? GetBnScratchFloat(device, static_cast<size_t>(c * n_blocks * 2))
-          : nullptr;
   const auto dy_addr = reinterpret_cast<uintptr_t>(dy_match->DataPtr());
   const auto x_addr = reinterpret_cast<uintptr_t>(input->DataPtr());
+  const auto dx_addr = reinterpret_cast<uintptr_t>(grad_input->DataPtr());
   const DataType param_dtype =
       weight != nullptr ? weight->Dtype() : DataType::kFLOAT32;
 
-  auto launch_reduce = [&]<bool kHasAct>() {
-    core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
-        dtype,
-        [=]<typename T>() {
+  bool used_single_pass_bwd = false;
+  if (c >= 64 && hw > 0 && ((dy_addr & 15U) == 0U) && ((x_addr & 15U) == 0U) &&
+      ((dx_addr & 15U) == 0U) &&
+      (dtype == DataType::kFLOAT32 || dtype == DataType::kBFLOAT16 ||
+       dtype == DataType::kFLOAT16)) {
+    const int64_t k_vec = (dtype == DataType::kFLOAT32) ? 4 : 8;
+    if ((hw % k_vec) == 0) {
+      const int64_t vec_hw = hw / k_vec;
+      const int64_t total_vecs = n * vec_hw;
+      if (total_vecs > 0 && total_vecs <= 1024) {
+        const size_t smem_bytes = static_cast<size_t>(total_vecs) * 32U;
+        const auto vec_hw_dm =
+            FastDivMod::Create(static_cast<uint32_t>(vec_hw));
+        auto launch_single_bwd = [&]<int kActKind>() {
           core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
-              param_dtype,
-              [=]<typename TParam>() {
-                constexpr int kVec = VecTraits<T>::kVec;
-                const bool can_vec = (kVec > 1) && ((hw % kVec) == 0) &&
-                                     ((dy_addr & 15U) == 0U) &&
-                                     ((x_addr & 15U) == 0U);
-                const dim3 grid(static_cast<unsigned int>(c), n_blocks);
-                if (can_vec) {
-                  const auto vec_hw_dm =
-                      FastDivMod::Create(static_cast<uint32_t>(hw / kVec));
-                  BatchNorm2dBackwardReduceStage1Kernel<T, TParam, true,
-                                                        kHasAct>
-                      <<<grid, kBlockSize, 0, stream>>>(
-                          static_cast<const T *>(dy_match->DataPtr()),
-                          static_cast<const T *>(input->DataPtr()),
-                          weight
-                              ? static_cast<const TParam *>(weight->DataPtr())
-                              : nullptr,
-                          bias ? static_cast<const TParam *>(bias->DataPtr())
-                               : nullptr,
-                          static_cast<const float *>(save_mean->DataPtr()),
-                          static_cast<const float *>(save_invstd->DataPtr()),
-                          partial, static_cast<float *>(sum_dy->DataPtr()),
-                          static_cast<float *>(sum_dy_xhat->DataPtr()), n, c,
-                          hw, vec_hw_dm, is_relu6);
-                } else {
-                  const auto hw_dm = FastDivMod::Create(
-                      static_cast<uint32_t>(std::max<int64_t>(1, hw)));
-                  BatchNorm2dBackwardReduceStage1Kernel<T, TParam, false,
-                                                        kHasAct>
-                      <<<grid, kBlockSize, 0, stream>>>(
-                          static_cast<const T *>(dy_match->DataPtr()),
-                          static_cast<const T *>(input->DataPtr()),
-                          weight
-                              ? static_cast<const TParam *>(weight->DataPtr())
-                              : nullptr,
-                          bias ? static_cast<const TParam *>(bias->DataPtr())
-                               : nullptr,
-                          static_cast<const float *>(save_mean->DataPtr()),
-                          static_cast<const float *>(save_invstd->DataPtr()),
-                          partial, static_cast<float *>(sum_dy->DataPtr()),
-                          static_cast<float *>(sum_dy_xhat->DataPtr()), n, c,
-                          hw, hw_dm, is_relu6);
+              dtype,
+              [=]<typename T>() {
+                if constexpr (VecTraits<T>::kVec > 1) {
+                  core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
+                      param_dtype,
+                      [=]<typename TParam>() {
+                        BatchNorm2dBackwardSinglePassSmemKernel<
+                            T, TParam,
+                            kActKind><<<static_cast<unsigned int>(c),
+                                        kBlockSize, smem_bytes, stream>>>(
+                            static_cast<const T *>(dy_match->DataPtr()),
+                            static_cast<const T *>(input->DataPtr()),
+                            weight
+                                ? static_cast<const TParam *>(weight->DataPtr())
+                                : nullptr,
+                            bias ? static_cast<const TParam *>(bias->DataPtr())
+                                 : nullptr,
+                            static_cast<const float *>(save_mean->DataPtr()),
+                            static_cast<const float *>(save_invstd->DataPtr()),
+                            static_cast<float *>(sum_dy->DataPtr()),
+                            static_cast<float *>(sum_dy_xhat->DataPtr()),
+                            static_cast<T *>(grad_input->DataPtr()), n, c, hw,
+                            vec_hw_dm, static_cast<uint32_t>(total_vecs),
+                            training);
+                      },
+                      "CUDA BatchNorm2dBackwardSinglePass Param");
                 }
               },
-              "CUDA BatchNorm2dBackwardReduce Param");
-        },
-        "CUDA BatchNorm2dBackwardReduce");
-  };
-  if (has_act) {
-    launch_reduce.template operator()<true>();
-  } else {
-    launch_reduce.template operator()<false>();
+              "CUDA BatchNorm2dBackwardSinglePass");
+        };
+        if (act_type == 1) {
+          launch_single_bwd.template operator()<1>();
+        } else if (act_type == 2) {
+          launch_single_bwd.template operator()<2>();
+        } else {
+          launch_single_bwd.template operator()<0>();
+        }
+        used_single_pass_bwd = true;
+      }
+    }
   }
 
-  if (n_blocks > 1) {
-    BatchNorm2dBackwardReduceStage2Kernel<<<static_cast<unsigned int>(c),
-                                            kWarpSize, 0, stream>>>(
-        partial, static_cast<const float *>(save_invstd->DataPtr()),
-        static_cast<float *>(sum_dy->DataPtr()),
-        static_cast<float *>(sum_dy_xhat->DataPtr()), n_blocks);
-  }
+  if (!used_single_pass_bwd) {
+    const int n_blocks = ChooseNumNBlocks(n, c, hw);
+    float *partial =
+        n_blocks > 1
+            ? GetBnScratchFloat(device, static_cast<size_t>(c * n_blocks * 2))
+            : nullptr;
 
-  auto grad_input = std::make_shared<Tensor>(input->Dims(), dtype, device);
-  const auto dx_addr = reinterpret_cast<uintptr_t>(grad_input->DataPtr());
-
-  auto launch_bwd_input = [&]<bool kHasAct>() {
-    core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
-        dtype,
-        [=]<typename T>() {
-          core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
-              param_dtype,
-              [=]<typename TParam>() {
-                if (c <= 65535) {
+    auto launch_reduce = [&]<int kActKind>() {
+      core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
+          dtype,
+          [=]<typename T>() {
+            core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
+                param_dtype,
+                [=]<typename TParam>() {
                   constexpr int kVec = VecTraits<T>::kVec;
                   const bool can_vec = (kVec > 1) && ((hw % kVec) == 0) &&
                                        ((dy_addr & 15U) == 0U) &&
-                                       ((x_addr & 15U) == 0U) &&
-                                       ((dx_addr & 15U) == 0U);
-                  if (can_vec && (hw / kVec >= kWarpSize) && (n >= kNumWarps)) {
-                    const int blocks_per_ch =
-                        static_cast<int>((n + kNumWarps - 1) / kNumWarps);
-                    const dim3 grid(blocks_per_ch,
-                                    static_cast<unsigned int>(c));
-                    BatchNorm2dBackwardInputWarpKernel<T, TParam, kHasAct>
-                        <<<grid, kBlockSize, 0, stream>>>(
-                            static_cast<const T *>(dy_match->DataPtr()),
-                            static_cast<const T *>(input->DataPtr()),
-                            weight
-                                ? static_cast<const TParam *>(weight->DataPtr())
-                                : nullptr,
-                            bias ? static_cast<const TParam *>(bias->DataPtr())
-                                 : nullptr,
-                            static_cast<const float *>(save_mean->DataPtr()),
-                            static_cast<const float *>(save_invstd->DataPtr()),
-                            static_cast<const float *>(sum_dy->DataPtr()),
-                            static_cast<const float *>(sum_dy_xhat->DataPtr()),
-                            static_cast<T *>(grad_input->DataPtr()), n, c, hw,
-                            training, is_relu6);
-                  } else if (can_vec) {
-                    const int64_t total_vecs = n * (hw / kVec);
-                    const int blocks_per_ch = static_cast<int>(
-                        (total_vecs + kBlockSize - 1) / kBlockSize);
-                    const dim3 grid(blocks_per_ch,
-                                    static_cast<unsigned int>(c));
+                                       ((x_addr & 15U) == 0U);
+                  const dim3 grid(static_cast<unsigned int>(c), n_blocks);
+                  if (can_vec) {
                     const auto vec_hw_dm =
                         FastDivMod::Create(static_cast<uint32_t>(hw / kVec));
-                    BatchNorm2dBackwardInputChannelKernel<T, TParam, true,
-                                                          kHasAct>
+                    BatchNorm2dBackwardReduceStage1Kernel<T, TParam, true,
+                                                          kActKind>
                         <<<grid, kBlockSize, 0, stream>>>(
                             static_cast<const T *>(dy_match->DataPtr()),
                             static_cast<const T *>(input->DataPtr()),
@@ -1592,20 +1887,145 @@ BatchNorm2dBackwardImpl(const std::shared_ptr<Tensor> &grad_output,
                                  : nullptr,
                             static_cast<const float *>(save_mean->DataPtr()),
                             static_cast<const float *>(save_invstd->DataPtr()),
-                            static_cast<const float *>(sum_dy->DataPtr()),
-                            static_cast<const float *>(sum_dy_xhat->DataPtr()),
-                            static_cast<T *>(grad_input->DataPtr()), n, c, hw,
-                            vec_hw_dm, training, is_relu6);
+                            partial, static_cast<float *>(sum_dy->DataPtr()),
+                            static_cast<float *>(sum_dy_xhat->DataPtr()), n, c,
+                            hw, vec_hw_dm);
                   } else {
-                    const int blocks_per_ch =
-                        static_cast<int>((m + kBlockSize - 1) / kBlockSize);
-                    const dim3 grid(blocks_per_ch,
-                                    static_cast<unsigned int>(c));
                     const auto hw_dm = FastDivMod::Create(
                         static_cast<uint32_t>(std::max<int64_t>(1, hw)));
-                    BatchNorm2dBackwardInputChannelKernel<T, TParam, false,
-                                                          kHasAct>
+                    BatchNorm2dBackwardReduceStage1Kernel<T, TParam, false,
+                                                          kActKind>
                         <<<grid, kBlockSize, 0, stream>>>(
+                            static_cast<const T *>(dy_match->DataPtr()),
+                            static_cast<const T *>(input->DataPtr()),
+                            weight
+                                ? static_cast<const TParam *>(weight->DataPtr())
+                                : nullptr,
+                            bias ? static_cast<const TParam *>(bias->DataPtr())
+                                 : nullptr,
+                            static_cast<const float *>(save_mean->DataPtr()),
+                            static_cast<const float *>(save_invstd->DataPtr()),
+                            partial, static_cast<float *>(sum_dy->DataPtr()),
+                            static_cast<float *>(sum_dy_xhat->DataPtr()), n, c,
+                            hw, hw_dm);
+                  }
+                },
+                "CUDA BatchNorm2dBackwardReduce Param");
+          },
+          "CUDA BatchNorm2dBackwardReduce");
+    };
+    if (act_type == 1) {
+      launch_reduce.template operator()<1>();
+    } else if (act_type == 2) {
+      launch_reduce.template operator()<2>();
+    } else {
+      launch_reduce.template operator()<0>();
+    }
+
+    if (n_blocks > 1) {
+      BatchNorm2dBackwardReduceStage2Kernel<<<static_cast<unsigned int>(c),
+                                              kWarpSize, 0, stream>>>(
+          partial, static_cast<const float *>(save_invstd->DataPtr()),
+          static_cast<float *>(sum_dy->DataPtr()),
+          static_cast<float *>(sum_dy_xhat->DataPtr()), n_blocks);
+    }
+
+    auto launch_bwd_input = [&]<int kActKind>() {
+      core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
+          dtype,
+          [=]<typename T>() {
+            core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
+                param_dtype,
+                [=]<typename TParam>() {
+                  if (c <= 65535) {
+                    constexpr int kVec = VecTraits<T>::kVec;
+                    const bool can_vec = (kVec > 1) && ((hw % kVec) == 0) &&
+                                         ((dy_addr & 15U) == 0U) &&
+                                         ((x_addr & 15U) == 0U) &&
+                                         ((dx_addr & 15U) == 0U);
+                    if (can_vec && (hw / kVec >= kWarpSize) &&
+                        (n >= kNumWarps)) {
+                      const int blocks_per_ch =
+                          static_cast<int>((n + kNumWarps - 1) / kNumWarps);
+                      const dim3 grid(blocks_per_ch,
+                                      static_cast<unsigned int>(c));
+                      BatchNorm2dBackwardInputWarpKernel<T, TParam, kActKind>
+                          <<<grid, kBlockSize, 0, stream>>>(
+                              static_cast<const T *>(dy_match->DataPtr()),
+                              static_cast<const T *>(input->DataPtr()),
+                              weight ? static_cast<const TParam *>(
+                                           weight->DataPtr())
+                                     : nullptr,
+                              bias
+                                  ? static_cast<const TParam *>(bias->DataPtr())
+                                  : nullptr,
+                              static_cast<const float *>(save_mean->DataPtr()),
+                              static_cast<const float *>(
+                                  save_invstd->DataPtr()),
+                              static_cast<const float *>(sum_dy->DataPtr()),
+                              static_cast<const float *>(
+                                  sum_dy_xhat->DataPtr()),
+                              static_cast<T *>(grad_input->DataPtr()), n, c, hw,
+                              training);
+                    } else if (can_vec) {
+                      const int64_t total_vecs = n * (hw / kVec);
+                      const int blocks_per_ch = static_cast<int>(
+                          (total_vecs + kBlockSize - 1) / kBlockSize);
+                      const dim3 grid(blocks_per_ch,
+                                      static_cast<unsigned int>(c));
+                      const auto vec_hw_dm =
+                          FastDivMod::Create(static_cast<uint32_t>(hw / kVec));
+                      BatchNorm2dBackwardInputChannelKernel<T, TParam, true,
+                                                            kActKind>
+                          <<<grid, kBlockSize, 0, stream>>>(
+                              static_cast<const T *>(dy_match->DataPtr()),
+                              static_cast<const T *>(input->DataPtr()),
+                              weight ? static_cast<const TParam *>(
+                                           weight->DataPtr())
+                                     : nullptr,
+                              bias
+                                  ? static_cast<const TParam *>(bias->DataPtr())
+                                  : nullptr,
+                              static_cast<const float *>(save_mean->DataPtr()),
+                              static_cast<const float *>(
+                                  save_invstd->DataPtr()),
+                              static_cast<const float *>(sum_dy->DataPtr()),
+                              static_cast<const float *>(
+                                  sum_dy_xhat->DataPtr()),
+                              static_cast<T *>(grad_input->DataPtr()), n, c, hw,
+                              vec_hw_dm, training);
+                    } else {
+                      const int blocks_per_ch =
+                          static_cast<int>((m + kBlockSize - 1) / kBlockSize);
+                      const dim3 grid(blocks_per_ch,
+                                      static_cast<unsigned int>(c));
+                      const auto hw_dm = FastDivMod::Create(
+                          static_cast<uint32_t>(std::max<int64_t>(1, hw)));
+                      BatchNorm2dBackwardInputChannelKernel<T, TParam, false,
+                                                            kActKind>
+                          <<<grid, kBlockSize, 0, stream>>>(
+                              static_cast<const T *>(dy_match->DataPtr()),
+                              static_cast<const T *>(input->DataPtr()),
+                              weight ? static_cast<const TParam *>(
+                                           weight->DataPtr())
+                                     : nullptr,
+                              bias
+                                  ? static_cast<const TParam *>(bias->DataPtr())
+                                  : nullptr,
+                              static_cast<const float *>(save_mean->DataPtr()),
+                              static_cast<const float *>(
+                                  save_invstd->DataPtr()),
+                              static_cast<const float *>(sum_dy->DataPtr()),
+                              static_cast<const float *>(
+                                  sum_dy_xhat->DataPtr()),
+                              static_cast<T *>(grad_input->DataPtr()), n, c, hw,
+                              hw_dm, training);
+                    }
+                  } else {
+                    const int apply_blocks =
+                        static_cast<int>((total + kBlockSize - 1) / kBlockSize);
+                    BatchNorm2dBackwardInputFlatKernel<T, TParam, kActKind>
+                        <<<apply_blocks, kBlockSize, 0, stream>>>(
                             static_cast<const T *>(dy_match->DataPtr()),
                             static_cast<const T *>(input->DataPtr()),
                             weight
@@ -1617,37 +2037,21 @@ BatchNorm2dBackwardImpl(const std::shared_ptr<Tensor> &grad_output,
                             static_cast<const float *>(save_invstd->DataPtr()),
                             static_cast<const float *>(sum_dy->DataPtr()),
                             static_cast<const float *>(sum_dy_xhat->DataPtr()),
-                            static_cast<T *>(grad_input->DataPtr()), n, c, hw,
-                            hw_dm, training, is_relu6);
+                            static_cast<T *>(grad_input->DataPtr()), total, c,
+                            hw, m, training);
                   }
-                } else {
-                  const int apply_blocks =
-                      static_cast<int>((total + kBlockSize - 1) / kBlockSize);
-                  BatchNorm2dBackwardInputFlatKernel<T, TParam, kHasAct>
-                      <<<apply_blocks, kBlockSize, 0, stream>>>(
-                          static_cast<const T *>(dy_match->DataPtr()),
-                          static_cast<const T *>(input->DataPtr()),
-                          weight
-                              ? static_cast<const TParam *>(weight->DataPtr())
-                              : nullptr,
-                          bias ? static_cast<const TParam *>(bias->DataPtr())
-                               : nullptr,
-                          static_cast<const float *>(save_mean->DataPtr()),
-                          static_cast<const float *>(save_invstd->DataPtr()),
-                          static_cast<const float *>(sum_dy->DataPtr()),
-                          static_cast<const float *>(sum_dy_xhat->DataPtr()),
-                          static_cast<T *>(grad_input->DataPtr()), total, c, hw,
-                          m, training, is_relu6);
-                }
-              },
-              "CUDA BatchNorm2dBackwardInput Param");
-        },
-        "CUDA BatchNorm2dBackwardInput");
-  };
-  if (has_act) {
-    launch_bwd_input.template operator()<true>();
-  } else {
-    launch_bwd_input.template operator()<false>();
+                },
+                "CUDA BatchNorm2dBackwardInput Param");
+          },
+          "CUDA BatchNorm2dBackwardInput");
+    };
+    if (act_type == 1) {
+      launch_bwd_input.template operator()<1>();
+    } else if (act_type == 2) {
+      launch_bwd_input.template operator()<2>();
+    } else {
+      launch_bwd_input.template operator()<0>();
+    }
   }
 
   std::shared_ptr<Tensor> grad_weight = nullptr;

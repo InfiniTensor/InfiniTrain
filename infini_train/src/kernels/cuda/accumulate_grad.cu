@@ -49,6 +49,40 @@ __global__ void AccumulateGradFloat4Kernel(const float *__restrict__ grad_ptr,
   }
 }
 
+__global__ void AccumulateGradBF16Add1Kernel(
+    const __nv_bfloat16 *__restrict__ grad_ptr,
+    __nv_bfloat16 *__restrict__ tensor_ptr, size_t num_elements) {
+  const size_t gid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const size_t vec_count = num_elements >> 3;
+  if (gid < vec_count) {
+    uint4 t_raw = reinterpret_cast<const uint4 *>(tensor_ptr)[gid];
+    const uint4 g_raw = reinterpret_cast<const uint4 *>(grad_ptr)[gid];
+    auto *t_h = reinterpret_cast<__nv_bfloat162 *>(&t_raw);
+    const auto *g_h = reinterpret_cast<const __nv_bfloat162 *>(&g_raw);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+      t_h[i] = __hadd2(t_h[i], g_h[i]);
+#else
+      const float2 tf = __bfloat1622float2(t_h[i]);
+      const float2 gf = __bfloat1622float2(g_h[i]);
+      t_h[i] = __floats2bfloat162_rn(tf.x + gf.x, tf.y + gf.y);
+#endif
+    }
+    reinterpret_cast<uint4 *>(tensor_ptr)[gid] = t_raw;
+  }
+  const size_t tail = num_elements & 7U;
+  if (gid < tail) {
+    const size_t idx = (vec_count << 3) + gid;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    tensor_ptr[idx] = __hadd(tensor_ptr[idx], grad_ptr[idx]);
+#else
+    tensor_ptr[idx] = __float2bfloat16(__bfloat162float(tensor_ptr[idx]) +
+                                       __bfloat162float(grad_ptr[idx]));
+#endif
+  }
+}
+
 __global__ void AccumulateGradBF16VecKernel(
     const __nv_bfloat16 *__restrict__ grad_ptr, float rate,
     __nv_bfloat16 *__restrict__ tensor_ptr, size_t num_elements) {
@@ -74,6 +108,40 @@ __global__ void AccumulateGradBF16VecKernel(
     tensor_ptr[idx] =
         __float2bfloat16(fmaf(rate, __bfloat162float(grad_ptr[idx]),
                               __bfloat162float(tensor_ptr[idx])));
+  }
+}
+
+__global__ void AccumulateGradFP16Add1Kernel(
+    const __half *__restrict__ grad_ptr, __half *__restrict__ tensor_ptr,
+    size_t num_elements) {
+  const size_t gid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const size_t vec_count = num_elements >> 3;
+  if (gid < vec_count) {
+    uint4 t_raw = reinterpret_cast<const uint4 *>(tensor_ptr)[gid];
+    const uint4 g_raw = reinterpret_cast<const uint4 *>(grad_ptr)[gid];
+    auto *t_h = reinterpret_cast<__half2 *>(&t_raw);
+    const auto *g_h = reinterpret_cast<const __half2 *>(&g_raw);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 530
+      t_h[i] = __hadd2(t_h[i], g_h[i]);
+#else
+      const float2 tf = __half22float2(t_h[i]);
+      const float2 gf = __half22float2(g_h[i]);
+      t_h[i] = __floats2half2_rn(tf.x + gf.x, tf.y + gf.y);
+#endif
+    }
+    reinterpret_cast<uint4 *>(tensor_ptr)[gid] = t_raw;
+  }
+  const size_t tail = num_elements & 7U;
+  if (gid < tail) {
+    const size_t idx = (vec_count << 3) + gid;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 530
+    tensor_ptr[idx] = __hadd(tensor_ptr[idx], grad_ptr[idx]);
+#else
+    tensor_ptr[idx] = __float2half(__half2float(tensor_ptr[idx]) +
+                                   __half2float(grad_ptr[idx]));
+#endif
   }
 }
 
@@ -141,10 +209,17 @@ void AccumulateGrad(const std::shared_ptr<Tensor> &gradient, float rate,
     const int num_blocks = static_cast<int>(
         vec_count > 0 ? ((vec_count + kThreadsPerBlock - 1) / kThreadsPerBlock)
                       : 1);
-    AccumulateGradBF16VecKernel<<<num_blocks, kThreadsPerBlock, 0,
-                                  cuda_stream>>>(
-        static_cast<const __nv_bfloat16 *>(gradient->DataPtr()), rate,
-        static_cast<__nv_bfloat16 *>(tensor->DataPtr()), num_elements);
+    if (rate == 1.0f) {
+      AccumulateGradBF16Add1Kernel<<<num_blocks, kThreadsPerBlock, 0,
+                                     cuda_stream>>>(
+          static_cast<const __nv_bfloat16 *>(gradient->DataPtr()),
+          static_cast<__nv_bfloat16 *>(tensor->DataPtr()), num_elements);
+    } else {
+      AccumulateGradBF16VecKernel<<<num_blocks, kThreadsPerBlock, 0,
+                                    cuda_stream>>>(
+          static_cast<const __nv_bfloat16 *>(gradient->DataPtr()), rate,
+          static_cast<__nv_bfloat16 *>(tensor->DataPtr()), num_elements);
+    }
     return;
   }
   if (aligned && dtype == DataType::kFLOAT16) {
@@ -152,10 +227,17 @@ void AccumulateGrad(const std::shared_ptr<Tensor> &gradient, float rate,
     const int num_blocks = static_cast<int>(
         vec_count > 0 ? ((vec_count + kThreadsPerBlock - 1) / kThreadsPerBlock)
                       : 1);
-    AccumulateGradFP16VecKernel<<<num_blocks, kThreadsPerBlock, 0,
-                                  cuda_stream>>>(
-        static_cast<const __half *>(gradient->DataPtr()), rate,
-        static_cast<__half *>(tensor->DataPtr()), num_elements);
+    if (rate == 1.0f) {
+      AccumulateGradFP16Add1Kernel<<<num_blocks, kThreadsPerBlock, 0,
+                                     cuda_stream>>>(
+          static_cast<const __half *>(gradient->DataPtr()),
+          static_cast<__half *>(tensor->DataPtr()), num_elements);
+    } else {
+      AccumulateGradFP16VecKernel<<<num_blocks, kThreadsPerBlock, 0,
+                                    cuda_stream>>>(
+          static_cast<const __half *>(gradient->DataPtr()), rate,
+          static_cast<__half *>(tensor->DataPtr()), num_elements);
+    }
     return;
   }
 
