@@ -16,6 +16,7 @@
 
 #include "infini_train/include/autocast.h"
 #include "infini_train/include/autograd/accumulate.h"
+#include "infini_train/include/autograd/function.h"
 #include "infini_train/include/autograd/function_hook.h"
 #include "infini_train/include/autograd/linear.h"
 #include "infini_train/include/autograd/loss.h"
@@ -911,6 +912,121 @@ TEST_P(AutogradViewTest, DirectWeightGradAccumulationEmbeddingAndTied) {
   run_tied(ids1, go_tied);
   EXPECT_EQ(tied->grad()->DataPtr(), tied_ptr);
   Check(tied->grad(), {4, 8, 10, 12, 6, 8});
+}
+
+TEST_P(AutogradViewTest, SavedTransposedViewInplaceWriteRejected) {
+  auto device = GetDevice();
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+
+  // 1. Unmodified baseline control: transpose of constant 2s multiplied by w.
+  {
+    auto x = std::make_shared<Tensor>(Shape{2, 2}, DataType::kFLOAT32, device);
+    x->Fill(2.0f);
+    auto w = Samples(device, {1, 2, 3, 4})->View({2, 2})->RequiresGrad();
+    auto loss = x->Transpose(0, 1)->Mul(w)->Sum(0)->Sum(0);
+    loss->Backward();
+    Check(w->grad(), {2, 2, 2, 2});
+  }
+
+  // 2. Write original tensor x after Transpose before Backward.
+  {
+    auto x = std::make_shared<Tensor>(Shape{2, 2}, DataType::kFLOAT32, device);
+    x->Fill(2.0f);
+    auto w = Samples(device, {1, 2, 3, 4})->View({2, 2})->RequiresGrad();
+    auto x_t = x->Transpose(0, 1);
+    auto loss = x_t->Mul(w)->Sum(0)->Sum(0);
+    x->Fill(0.0f);
+    if (x->UseViewPath()) {
+      EXPECT_DEATH(loss->Backward(), "modified by an inplace operation");
+    } else {
+      loss->Backward();
+      Check(w->grad(), {2, 2, 2, 2});
+    }
+  }
+
+  // 3. Write a separate view alias of x after Transpose before Backward.
+  {
+    auto x = std::make_shared<Tensor>(Shape{2, 2}, DataType::kFLOAT32, device);
+    x->Fill(2.0f);
+    auto alias = x->Slice(0, 0, 2);
+    auto w = Samples(device, {1, 2, 3, 4})->View({2, 2})->RequiresGrad();
+    auto x_t = x->Transpose(0, 1);
+    auto loss = x_t->Mul(w)->Sum(0)->Sum(0);
+    alias->Fill(0.0f);
+    if (x->UseViewPath()) {
+      EXPECT_DEATH(loss->Backward(), "modified by an inplace operation");
+    } else {
+      loss->Backward();
+      Check(w->grad(), {2, 2, 2, 2});
+    }
+  }
+
+  // 4. Write directly to the saved transposed view x_t (fails in both modes).
+  {
+    auto x = std::make_shared<Tensor>(Shape{2, 2}, DataType::kFLOAT32, device);
+    x->Fill(2.0f);
+    auto w = Samples(device, {1, 2, 3, 4})->View({2, 2})->RequiresGrad();
+    auto x_t = x->Transpose(0, 1);
+    auto loss = x_t->Mul(w)->Sum(0)->Sum(0);
+    if (x_t->IsContiguous() ||
+        StrideFeedback::Instance().IsStrideAware({device.type(), "Fill"})) {
+      x_t->Fill(0.0f);
+    } else {
+      auto zeros =
+          std::make_shared<Tensor>(Shape{2, 2}, DataType::kFLOAT32, device);
+      zeros->Fill(0.0f);
+      stride::WriteBack(zeros, x_t);
+    }
+    EXPECT_DEATH(loss->Backward(), "modified by an inplace operation");
+  }
+
+  // 5. Storage swap via SetData on a directly saved tensor even when versions
+  // coincide (original version 1 -> replacement buffer bumped from 0 to 1).
+  {
+    auto a = std::make_shared<Tensor>(Shape{2, 2}, DataType::kFLOAT32, device);
+    a->Fill(2.0f);
+    ASSERT_EQ(a->Version(), 1U);
+    auto w = Samples(device, {1, 2, 3, 4})->View({2, 2})->RequiresGrad();
+    auto loss = a->Mul(w)->Sum(0)->Sum(0);
+    auto replacement =
+        std::make_shared<Tensor>(Shape{2, 2}, DataType::kFLOAT32, device);
+    a->SetData(*replacement, 0);
+    ASSERT_EQ(a->Version(), 1U);
+    EXPECT_DEATH(loss->Backward(), "modified by an inplace operation");
+  }
+
+  // 6. Saved output modified inplace before Backward, and passthrough hooks.
+  {
+    auto w = Samples(device, {0, 0, 0, 0})->View({2, 2})->RequiresGrad();
+    auto exp_out = w->Exp();
+    auto loss = exp_out->Sum(0)->Sum(0);
+    exp_out->Fill(0.0f);
+    EXPECT_DEATH(loss->Backward(), "modified by an inplace operation");
+  }
+  {
+    auto x = std::make_shared<Tensor>(Shape{2, 2}, DataType::kFLOAT32, device);
+    x->Fill(2.0f);
+    auto w = Samples(device, {1, 2, 3, 4})->View({2, 2})->RequiresGrad();
+    autograd::FunctionCtx::SavedTensorHooks hooks;
+    hooks.pack = [](const Ptr& tensor) -> std::shared_ptr<void> {
+      return std::static_pointer_cast<void>(tensor);
+    };
+    hooks.unpack = [](const std::shared_ptr<void>& state) -> Ptr {
+      return std::static_pointer_cast<Tensor>(state);
+    };
+    Ptr loss;
+    {
+      autograd::FunctionCtx::SavedTensorHooksGuard guard(std::move(hooks));
+      loss = x->Transpose(0, 1)->Mul(w)->Sum(0)->Sum(0);
+    }
+    x->Fill(0.0f);
+    if (x->UseViewPath()) {
+      EXPECT_DEATH(loss->Backward(), "modified by an inplace operation");
+    } else {
+      loss->Backward();
+      Check(w->grad(), {2, 2, 2, 2});
+    }
+  }
 }
 
 INFINI_TRAIN_REGISTER_TEST(AutogradViewTest);

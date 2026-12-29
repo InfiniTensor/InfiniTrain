@@ -98,6 +98,7 @@ void SGD::Step() {
         {device.type(), "AccumulateGrad"},
         stride::PrepareCopySource(param->grad(), target), -learning_rate_,
         target);
+    if (target.get() == param.get()) param->BumpVersion();
     stride::WriteBack(target, param);
   }
 }
@@ -187,6 +188,7 @@ void Adam::Step() {
                                         target, m, v, learning_rate_, beta1_,
                                         beta2_, eps_, t_);
     }
+    if (target.get() == param.get()) param->BumpVersion();
     stride::WriteBack(target, param);
   }
 }

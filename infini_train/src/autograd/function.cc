@@ -40,6 +40,7 @@ FunctionCtx::SavedTensorHooksGuard::~SavedTensorHooksGuard() {
 }
 
 FunctionCtx::FunctionCtx() = default;
+FunctionCtx::~FunctionCtx() = default;
 
 bool Function::AcceptsMissingOutputGrads() const { return false; }
 
@@ -70,9 +71,29 @@ std::vector<std::shared_ptr<Tensor>> FunctionCtx::GetSavedTensors() const {
   saved_tensors.reserve(saved_tensor_entries_.size());
   for (const auto &entry : saved_tensor_entries_) {
     if (entry.tensor) {
+      if (entry.has_saved_storage) {
+        auto expected_buffer = entry.saved_buffer.lock();
+        CHECK(expected_buffer && entry.tensor->Storage() == expected_buffer &&
+              entry.tensor->Version() == entry.saved_version)
+            << "One of the tensors needed for gradient computation has been "
+               "modified by an inplace operation: saved version "
+            << entry.saved_version << ", current version "
+            << entry.tensor->Version();
+      }
       saved_tensors.push_back(entry.tensor);
     } else if (entry.unpack) {
-      saved_tensors.push_back(entry.unpack(entry.hook_state));
+      auto unpacked = entry.unpack(entry.hook_state);
+      if (entry.has_saved_storage && unpacked) {
+        auto expected_buffer = entry.saved_buffer.lock();
+        if (expected_buffer && unpacked->Storage() == expected_buffer) {
+          CHECK_EQ(unpacked->Version(), entry.saved_version)
+              << "One of the tensors needed for gradient computation has been "
+                 "modified by an inplace operation: saved version "
+              << entry.saved_version << ", current version "
+              << unpacked->Version();
+        }
+      }
+      saved_tensors.push_back(std::move(unpacked));
     } else {
       saved_tensors.push_back(nullptr);
     }
@@ -133,6 +154,11 @@ void FunctionCtx::SaveVariables(
       }
     }
     auto tensor_to_save = is_output ? tensor->Detach() : tensor;
+    if (auto storage = tensor_to_save->Storage()) {
+      entry.saved_buffer = storage;
+      entry.saved_version = tensor_to_save->Version();
+      entry.has_saved_storage = true;
+    }
     if (tls_saved_tensor_hooks.empty()) {
       entry.tensor = std::move(tensor_to_save);
     } else {

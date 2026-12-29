@@ -44,13 +44,15 @@ PR8（1a95b27→a29817c，6 个提交）给 StridedCopy 加 32×32 分块转置�
 
 PR9（a29817c→015be63，2 个提交，2026-12-25）完成两项核心根治优化：一是 `35d32bc` 为 `Dispatcher::WriteBack()` 补齐与 `Copy()` 对称的主机暂存回退路径，并修复外部后端（MACA）上低精度 Adam 的 FP32 动量状态提升逻辑，在未改动 `InfiniTrain-Backends` 的前提下使 C550 MACA 设备测试通过数由 342 升至 349（双模式均 0 失败）；二是 `015be63` 将 `Linear`（CUDA 走 cuBLAS `beta=1`，CPU 走就地累加）与 `Embedding` 反向的叶权重梯度改为直接累加至既有叶梯度槽，消除梯度累积微步中的大型临时 FP32 梯度分配。
 
+PR10（2026-12-29，响应 PR #324 评审意见）完成两项加固：一是补齐非连续 Matmul / Embedding 边界与精度校验、单卡 Llama3 embedding 梯度缓冲复用及 IWYU 头文件清理；二是在 `FunctionCtx::SaveVariables` / `GetSavedTensors` 引入 `std::weak_ptr<TensorBuffer>` 共享存储身份与版本号双重校验（并在非连续 `WriteBack`、`nn::init`、`Optimizer::Step` 与激活检查点输入路径同步补全版本递增与检查），当视图或其共享存储原张量/别名在反向前被原地写入或经 `SetData` 替换存储时立即明确报错，消除静默梯度错误。
+
 来源：s31/range-diff.txt、s3-report.md、s4-design.md、s6-design.md、s18-report.md、s19-report.md、s25-report.md、s69-gpu/、s70-gpu/summary.md。
 
 ### 双模式回归与训练状态
 
 分别设置 INFINI_TRAIN_FORCE_CONTIGUOUS 为 0 和 1，对照视图与强制连续路径。以下 CTest 数量均按单一模式报告，跳过项不计入通过数。
 
-交付版 `015be63` 在 RTX 4090（CUDA 12.8）与 RTX 4060 Laptop（Ada，CUDA 13.0，WSL2）上双模式各 **409/409 全过（0 失败）**（较 `5ce5ccc` 新增 2 项叶梯度直接累加单测）。历史基线对照：5ce5ccc 在 RTX 5090 上每种模式 407 项全过、CPU 上每种模式 397 项全过；S31 的 889778e 在 CPU 上每种模式 337 项（312 通过、25 跳过）；RTX 4090 上三方对照为原版 9df8a0c 320 项、交付基点 889778e 347 项、1a95b27 406 项，均全过。WSL 会把每次 abort 转储给崩溃捕获程序，死亡测试须关闭进程转储后运行。
+最新评审修复提交（PR10，2026-12-29）在 RTX 4060 Laptop（Ada，CUDA 13.0，WSL2）上双模式各 **421/421 全过（0 失败）**（含新增 `SavedTransposedViewInplaceWriteRejected` CPU/CUDA 双模式用例及 11 项 Embedding/Matmul 边界用例），全仓 `clang-format 16.0.6` 与 `black` 均零差异通过；此前交付版 `015be63` 在 RTX 4090（CUDA 12.8）与 RTX 4060 Laptop 上双模式各 **409/409 全过（0 失败）**（较 `5ce5ccc` 新增 2 项叶梯度直接累加单测）。历史基线对照：5ce5ccc 在 RTX 5090 上每种模式 407 项全过、CPU 上每种模式 397 项全过；S31 的 889778e 在 CPU 上每种模式 337 项（312 通过、25 跳过）；RTX 4090 上三方对照为原版 9df8a0c 320 项、交付基点 889778e 347 项、1a95b27 406 项，均全过。WSL 会把每次 abort 转储给崩溃捕获程序，死亡测试须关闭进程转储后运行。
 
 S19 U2 的首步对照覆盖 33 个激活、1 个 loss 和 51 个梯度。S25 在 FP32、BF16 两种精度和两种布局下，首步各 85 项及清单均与参考逐字节一致；1a95b27 在 4090 上复跑这四组快照与 20 步 loss，与 889778e 逐字节相同。减层 1B 两种模式的 20 步 loss 记录逐行匹配 U2，U2 两模式逐位一致。该检查没有比较每一步的全部参数。
 

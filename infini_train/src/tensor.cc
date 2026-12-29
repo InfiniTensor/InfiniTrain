@@ -644,7 +644,15 @@ bool Tensor::SharesStorage(const Tensor &other) const {
 
 bool Tensor::HasUniqueStorage() const { return buffer_.use_count() == 1; }
 
-uint64_t Tensor::Version() const { return buffer_->version.load(); }
+std::shared_ptr<TensorBuffer> Tensor::Storage() const { return buffer_; }
+
+uint64_t Tensor::Version() const {
+  return buffer_ ? buffer_->version.load() : 0;
+}
+
+void Tensor::BumpVersion() {
+  if (buffer_) ++buffer_->version;
+}
 
 bool Tensor::CanCacheCast() const {
   return !buffer_->mutable_pointer_exposed.load();

@@ -42,6 +42,7 @@ class CheckpointFunction : public autograd::Function {
   CheckpointForwardFn forward_fn_;
   std::vector<std::shared_ptr<Tensor>> saved_inputs_;
   std::vector<bool> saved_inputs_requires_grad_;
+  std::vector<uint64_t> saved_inputs_versions_;
 };
 
 struct SavedTensorMeta {
@@ -68,6 +69,7 @@ struct CheckpointFrame {
   CheckpointForwardFn forward_fn;
   std::vector<std::shared_ptr<Tensor>> inputs;
   std::vector<bool> inputs_requires_grad;
+  std::vector<uint64_t> inputs_versions;
   AutocastContext autocast_context;
   std::vector<SavedTensorMeta> forward_metas;
   bool early_stop = true;
@@ -128,6 +130,10 @@ struct CheckpointFrame {
         detached_inputs.push_back(nullptr);
         continue;
       }
+      CHECK_EQ(inputs[i]->Version(), inputs_versions[i])
+          << "One of the tensors needed for gradient computation has been "
+             "modified by an inplace operation: saved version "
+          << inputs_versions[i] << ", current version " << inputs[i]->Version();
       auto detached = inputs[i]->Detach();
       detached->set_requires_grad(inputs_requires_grad[i]);
       detached->set_is_leaf(true);
@@ -207,6 +213,7 @@ struct CheckpointFrame {
     // Break potential reference cycles once recomputation is done.
     inputs.clear();
     inputs_requires_grad.clear();
+    inputs_versions.clear();
     forward_fn = nullptr;
   }
 };
@@ -218,16 +225,20 @@ std::vector<std::shared_ptr<Tensor>> CheckpointFunction::Forward(
     const std::vector<std::shared_ptr<Tensor>> &input_tensors) {
   saved_inputs_.clear();
   saved_inputs_requires_grad_.clear();
+  saved_inputs_versions_.clear();
   saved_inputs_.reserve(input_tensors.size());
   saved_inputs_requires_grad_.reserve(input_tensors.size());
+  saved_inputs_versions_.reserve(input_tensors.size());
   for (const auto &input : input_tensors) {
     if (!input) {
       saved_inputs_requires_grad_.push_back(false);
       saved_inputs_.push_back(nullptr);
+      saved_inputs_versions_.push_back(0);
       continue;
     }
     saved_inputs_requires_grad_.push_back(input->requires_grad());
     saved_inputs_.push_back(input->Detach());
+    saved_inputs_versions_.push_back(input->Version());
   }
 
   // TODO(zbl): RNG state is not captured yet. Dropout or random ops are not
@@ -260,6 +271,11 @@ std::vector<std::shared_ptr<Tensor>> CheckpointFunction::Backward(
       detached_inputs.push_back(nullptr);
       continue;
     }
+    CHECK_EQ(saved_inputs_[i]->Version(), saved_inputs_versions_[i])
+        << "One of the tensors needed for gradient computation has been "
+           "modified by an inplace operation: saved version "
+        << saved_inputs_versions_[i] << ", current version "
+        << saved_inputs_[i]->Version();
     auto detached = saved_inputs_[i]->Detach();
     detached->set_requires_grad(saved_inputs_requires_grad_[i]);
     detached->set_is_leaf(true);
@@ -288,6 +304,7 @@ std::vector<std::shared_ptr<Tensor>> CheckpointFunction::Backward(
 
   saved_inputs_.clear();
   saved_inputs_requires_grad_.clear();
+  saved_inputs_versions_.clear();
   return grad_inputs;
 }
 
@@ -324,13 +341,16 @@ std::vector<std::shared_ptr<Tensor>> Checkpoint(
   frame->determinism_check = determinism_check;
   frame->inputs.reserve(inputs.size());
   frame->inputs_requires_grad.reserve(inputs.size());
+  frame->inputs_versions.reserve(inputs.size());
   for (const auto &input : inputs) {
     if (input) {
       frame->inputs.push_back(input->Detach());
       frame->inputs_requires_grad.push_back(input->requires_grad());
+      frame->inputs_versions.push_back(input->Version());
     } else {
       frame->inputs.push_back(nullptr);
       frame->inputs_requires_grad.push_back(false);
+      frame->inputs_versions.push_back(0);
     }
   }
   frame->autocast_context = GetCurrentAutocastContext();

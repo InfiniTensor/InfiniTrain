@@ -228,6 +228,7 @@ void WriteBack(const TensorPtr &value, const TensorPtr &destination) {
     impl->SynchronizeStream(impl->GetStream(device));
     return;
   }
+  destination->BumpVersion();
   Dispatcher::Instance()
       .GetKernel({device.type(), "StridedCopyInto"})
       .Call<void>(value, destination);

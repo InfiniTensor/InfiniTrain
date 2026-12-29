@@ -16,6 +16,7 @@
 namespace infini_train {
 class Device;
 class Tensor;
+class TensorBuffer;
 enum class DataType : int8_t;
 class HookHandle;
 template <typename HookType>
@@ -49,6 +50,7 @@ class FunctionCtx {
   };
 
   FunctionCtx();
+  ~FunctionCtx();
 
   void SaveForBackward(const std::vector<std::shared_ptr<Tensor>> &tensors);
 
@@ -64,6 +66,9 @@ class FunctionCtx {
  private:
   struct SavedTensorEntry {
     std::shared_ptr<Tensor> tensor;
+    std::weak_ptr<TensorBuffer> saved_buffer;
+    uint64_t saved_version = 0;
+    bool has_saved_storage = false;
     std::shared_ptr<void> hook_state;
     SavedTensorUnpackHook unpack;
   };
