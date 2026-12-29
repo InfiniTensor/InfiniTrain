@@ -717,6 +717,10 @@ bool Tensor::IsContiguous() const {
   return true;
 }
 
+bool Tensor::IsUniqueContiguous() const {
+  return IsContiguous() && offset_ == 0 && buffer_ && buffer_.use_count() == 1;
+}
+
 std::shared_ptr<Tensor> Tensor::Flatten(int64_t start, int64_t end) {
   auto ndim = dims_.size();
   auto start_dim = start >= 0 ? start : start + ndim;

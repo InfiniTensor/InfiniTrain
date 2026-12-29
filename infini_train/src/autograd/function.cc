@@ -326,7 +326,7 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
       if (!dst->IsContiguous()) {
         dst = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
             {device.type(), "ContiguousForward"}, dst);
-      } else {
+      } else if (!(dst.use_count() == 1 && dst->IsUniqueContiguous())) {
         auto fresh =
             std::make_shared<Tensor>(dst->Dims(), dst->Dtype(), device);
         fresh->CopyFrom(dst);
