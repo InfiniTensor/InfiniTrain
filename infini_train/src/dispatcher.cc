@@ -46,12 +46,29 @@ void PreflightCuda(const std::string &name, const TensorPtr &input,
                    const TensorPtr &target) {
   if (name == "CrossEntropyForward")
     kernels::cuda::CheckedCrossEntropyShape(*input, *target);
+  else if (name == "MatmulForward" || name == "AttentionMatmulForward")
+    kernels::cuda::CheckedMatmulShape(*input, *target,
+                                      kernels::cuda::MatmulOp::kForward, {},
+                                      name == "AttentionMatmulForward");
 }
 
 void PreflightCuda(const std::string &name, const TensorPtr &input,
                    const TensorPtr &target, const TensorPtr &grad) {
   if (name == "CrossEntropyBackward")
     kernels::cuda::CheckedCrossEntropyShape(*input, *target, grad.get());
+}
+
+void PreflightCuda(const std::string &name, const TensorPtr &input,
+                   const TensorPtr &grad, const std::vector<int64_t> &saved) {
+  using kernels::cuda::MatmulOp;
+  if (name == "MatmulBackwardInput")
+    kernels::cuda::CheckedMatmulShape(*input, *grad, MatmulOp::kBackwardInput,
+                                      saved);
+  else if (name == "MatmulBackwardOther" ||
+           name == "AttentionMatmulBackwardOther")
+    kernels::cuda::CheckedMatmulShape(*input, *grad, MatmulOp::kBackwardOther,
+                                      saved,
+                                      name == "AttentionMatmulBackwardOther");
 }
 
 const Tensor *FirstNonContiguous(const TensorPtr &tensor, size_t min_rank) {

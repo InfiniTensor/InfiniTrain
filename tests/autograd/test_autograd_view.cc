@@ -747,6 +747,109 @@ TEST_P(AutogradViewTest, DirectWeightGradAccumulationLinear) {
   }
 }
 
+TEST_P(AutogradViewTest, StridedEmbeddingThreeDimensionalIds) {
+  auto device = GetDevice();
+  Tensor host({4}, DataType::kINT64);
+  const int64_t values[] = {2, 0, 1, 2};
+  std::memcpy(host.DataPtr(), values, sizeof(values));
+  auto ids = host.To(device).AsStrided({2, 1, 2}, {1, 0, 2}, 0);
+  auto weight = Samples(device, {1, 3, 5, 2, 4, 6})
+                    ->AsStrided({3, 2}, {1, 3}, 0)
+                    ->RequiresGrad();
+  auto out =
+      std::make_shared<autograd::Embedding>()->Apply({ids, weight}).at(0);
+  ASSERT_EQ(out->Dims(), (Shape{2, 1, 2, 2}));
+  Check(out, {5, 6, 3, 4, 1, 2, 5, 6});
+
+  auto grad = Samples(device, {1, 3, 5, 7, 2, 4, 6, 8})
+                  ->AsStrided(out->Dims(), {2, 0, 1, 4}, 0);
+  out->Backward(grad);
+  Check(weight->grad(), {5, 6, 3, 4, 8, 10});
+}
+
+TEST_P(AutogradViewTest, EmbeddingIgnoresInvalidIds) {
+  auto device = GetDevice();
+  if (device.IsPrivateUse1()) GTEST_SKIP();
+  Tensor host({5}, DataType::kINT64);
+  const int64_t values[] = {1, -1, 2, 1LL << 32, 0};
+  std::memcpy(host.DataPtr(), values, sizeof(values));
+  auto ids = std::make_shared<Tensor>(host.To(device));
+  auto weight = Samples(device, {1, 2, 3, 4})->View({2, 2})->RequiresGrad();
+  auto out =
+      std::make_shared<autograd::Embedding>()->Apply({ids, weight}).at(0);
+  Check(out, {3, 4, 0, 0, 0, 0, 0, 0, 1, 2});
+  out->Backward(Samples(device, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10})->View({5, 2}));
+  Check(weight->grad(), {9, 10, 1, 2});
+}
+
+TEST_P(AutogradViewTest, BroadcastEmbeddingAccumulatesInFloat) {
+  auto device = GetDevice();
+  if (!device.IsCUDA() || StrideFeedback::ForceContiguous()) GTEST_SKIP();
+  Tensor host({2}, DataType::kINT64);
+  const int64_t values[] = {-1, 1};
+  std::memcpy(host.DataPtr(), values, sizeof(values));
+  auto ids = host.To(device).AsStrided({64, 1, 64}, {0, 1, 0}, 1);
+  for (auto type : {DataType::kFLOAT16, DataType::kBFLOAT16}) {
+    auto grad = Converted(Samples(device, {1, -0.5f}), type)
+                    ->AsStrided({64, 1, 64, 2}, {0, 0, 0, 1}, 0);
+    auto target =
+        Converted(Samples(device, {5, 6, 32, 16}), type)->View({2, 2});
+    for (bool overwrite : {false, true}) {
+      Dispatcher::Instance().Call<void>(
+          {device.type(), "EmbeddingBackwardInto"}, ids, grad, target,
+          overwrite);
+      if (overwrite)
+        Check(Converted(target), {0, 0, 4096, -2048});
+      else
+        Check(Converted(target), {5, 6, 4128, -2032});
+    }
+  }
+}
+
+TEST_P(AutogradViewTest, PartialBroadcastEmbeddingCancellation) {
+  auto device = GetDevice();
+  if (!device.IsCUDA() || StrideFeedback::ForceContiguous()) GTEST_SKIP();
+  Tensor host({5}, DataType::kINT64);
+  const int64_t values[] = {-1, 1, 1, 1, 2};
+  std::memcpy(host.DataPtr(), values, sizeof(values));
+  auto ids = host.To(device).AsStrided({4, 512}, {1, 0}, 1);
+  for (auto type : {DataType::kFLOAT16, DataType::kBFLOAT16}) {
+    auto grad =
+        Converted(Samples(device, {16384, 1.f / 1024, -16384, -2}), type)
+            ->AsStrided({4, 512, 1}, {1, 0, 1}, 0);
+    auto target = Converted(Samples(device, {1, 2, 4}), type)->View({3, 1});
+    auto& dispatch = Dispatcher::Instance();
+    dispatch.Call<void>({device.type(), "EmbeddingBackwardInto"}, ids, grad,
+                        target, false);
+    Check(Converted(target), {1, 2.5f, -1020});
+    dispatch.Call<void>({device.type(), "EmbeddingBackwardInto"}, ids, grad,
+                        target, true);
+    Check(Converted(target), {0, 0.5f, -1024});
+  }
+}
+
+TEST_P(AutogradViewTest, EmbeddingRejectsMixedDevices) {
+  if (!GetDevice().IsCUDA()) GTEST_SKIP();
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  auto& dispatch = Dispatcher::Instance();
+  for (auto device : {Device(), GetDevice()}) {
+    auto other = device.IsCPU() ? GetDevice() : Device();
+    auto input = std::make_shared<Tensor>(Shape{1}, DataType::kINT64, device);
+    input->Fill(0);
+    auto local = Samples(device, {1, 2})->View({1, 2});
+    auto remote = Samples(other, {3, 4})->View({1, 2});
+    EXPECT_DEATH(
+        dispatch.Call<Ptr>({device.type(), "EmbeddingForward"}, input, remote),
+        "GetDevice");
+    EXPECT_DEATH(dispatch.Call<Ptr>({device.type(), "EmbeddingBackward"}, input,
+                                    Shape{1, 2}, remote),
+                 "GetDevice");
+    EXPECT_DEATH(dispatch.Call<void>({device.type(), "EmbeddingBackwardInto"},
+                                     input, local, remote, true),
+                 "GetDevice");
+  }
+}
+
 TEST_P(AutogradViewTest, DirectWeightGradAccumulationEmbeddingAndTied) {
   auto device = GetDevice();
   auto weight =

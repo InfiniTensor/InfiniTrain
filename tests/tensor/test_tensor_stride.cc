@@ -287,6 +287,114 @@ TEST_P(TensorStrideTest, CudaHighRank) {
   ExpectTensorFloatEqual(storage.Detach(), {1, 8, 8, 8, 4});
 }
 
+TEST_P(TensorStrideTest, CudaMatmulRejectsMixedDevices) {
+  const auto device = GetDevice();
+  if (!device.IsCUDA()) GTEST_SKIP();
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  const auto local =
+      std::make_shared<Tensor>(Shape{1, 1}, DataType::kFLOAT32, device);
+  const auto host = std::make_shared<Tensor>(Shape{1, 1}, DataType::kFLOAT32);
+  auto &dispatcher = Dispatcher::Instance();
+  EXPECT_DEATH(
+      dispatcher.Call<TensorPtr>({device.type(), "MatmulForward"}, local, host),
+      "GetDevice");
+  for (auto name : {"MatmulBackwardInput", "MatmulBackwardOther"})
+    EXPECT_DEATH(dispatcher.Call<TensorPtr>({device.type(), name}, host, local,
+                                            local->Dims()),
+                 "GetDevice");
+}
+
+TEST_P(TensorStrideTest, CudaPointerBatchedAlignment) {
+  const auto device = GetDevice();
+  if (!device.IsCUDA()) GTEST_SKIP();
+  auto check = [&](float expected, const char *name, const auto &...args) {
+    auto result =
+        Dispatcher::Instance().Call<TensorPtr>({device.type(), name}, args...);
+    ExpectTensorFloatEqual(
+        std::make_shared<Tensor>(result->To(DataType::kFLOAT32)), expected);
+  };
+  for (auto dtype : {DataType::kBFLOAT16, DataType::kFLOAT16}) {
+    auto storage = std::make_shared<Tensor>(Shape{64}, dtype, device);
+    storage->Fill(1);
+    const Shape dims{2, 2, 2, 2};
+    auto dense = storage->AsStrided(dims, {8, 4, 2, 1}, 0);
+    auto shifted = storage->AsStrided(dims, {8, 4, 2, 1}, 1);
+    auto gapped = storage->AsStrided(dims, {10, 5, 2, 1}, 0);
+    check(2, "AttentionMatmulForward", shifted, dense);
+    check(2, "AttentionMatmulForward", dense, shifted);
+    check(2, "AttentionMatmulForward", gapped, dense);
+    // The contraction in dY is odd, but the transposed input is still
+    // misaligned.
+    auto x = storage->AsStrided({2, 2, 3, 8}, {0, 0, 10, 1}, 5);
+    auto g = storage->AsStrided({2, 2, 3, 2}, {12, 6, 2, 1}, 0);
+    check(3, "AttentionMatmulBackwardOther", x, g, Shape{2, 2, 8, 2});
+    const Shape groups{2, 2, 2, 2, 2};
+    auto y = storage->AsStrided(groups, {8, 4, 0, 2, 1}, 1);
+    auto grad = storage->AsStrided(groups, {16, 8, 4, 2, 1}, 0);
+    check(2, "MatmulBackwardInput", y, grad, groups);
+  }
+}
+
+TEST_P(TensorStrideTest, CudaGroupedGemmBroadcast) {
+  const auto device = GetDevice();
+  if (!device.IsCUDA()) GTEST_SKIP();
+  float data[25];
+  for (int i = 0; i < 25; ++i) data[i] = static_cast<float>(i);
+  auto storage =
+      std::make_shared<Tensor>(data, Shape{25}, DataType::kFLOAT32, device);
+  for (auto dtype : {DataType::kBFLOAT16, DataType::kFLOAT16}) {
+    auto half = storage->To(dtype);
+    auto x = half.AsStrided({1, 2, 3, 2, 2}, {24, 12, 4, 2, 1}, 1);
+    auto y = half.AsStrided({1, 2, 3, 2, 1}, {4, 2, 0, 1, 1}, 1);
+    // The zero repeat stride leaves only the two heads eligible for grouping.
+    kernels::cuda::last_gemm_group_size = 0;
+    auto out = Dispatcher::Instance().Call<TensorPtr>(
+        {device.type(), "AttentionMatmulForward"}, x, y);
+    EXPECT_EQ(kernels::cuda::last_gemm_group_size,
+              StrideFeedback::ForceContiguous() ? 0 : 2);
+    ExpectTensorFloatEqual(
+        std::make_shared<Tensor>(out->To(DataType::kFLOAT32)),
+        {5, 11, 17, 23, 29, 35, 95, 109, 123, 137, 151, 165});
+  }
+}
+
+TEST_P(TensorStrideTest, CudaMatmulEmptyAndMixedGradients) {
+  const auto device = GetDevice();
+  if (!device.IsCUDA()) GTEST_SKIP();
+  auto make = [&](Shape dims, DataType dtype) {
+    auto t = std::make_shared<Tensor>(dims, dtype, device);
+    t->Fill(1);
+    return t;
+  };
+  auto call = [&](const char *name, const auto &...args) {
+    return Dispatcher::Instance().Call<TensorPtr>({device.type(), name},
+                                                  args...);
+  };
+  auto check = [](const TensorPtr &result, const Shape &dims, DataType type,
+                  float expected) {
+    ASSERT_EQ(result->Dims(), dims);
+    ASSERT_EQ(result->Dtype(), type);
+    if (result->NumElements())
+      ExpectTensorFloatEqual(
+          std::make_shared<Tensor>(result->To(DataType::kFLOAT32)), expected);
+  };
+  for (auto dtype : {DataType::kFLOAT32, DataType::kBFLOAT16}) {
+    for (int empty : {-1, 0, 1, 2, 3}) {
+      const int b = empty == 0 ? 0 : 1, m = empty == 1 ? 0 : 2,
+                k = empty == 2 ? 0 : 3, n = empty == 3 ? 0 : 4;
+      auto x = make({b, 2, m, k}, dtype);
+      auto y = make({b, 2, k, n}, dtype);
+      auto grad = make({b, 2, m, n}, DataType::kFLOAT32);
+      for (auto name : {"MatmulForward", "AttentionMatmulForward"})
+        check(call(name, x, y), grad->Dims(), dtype, k);
+      check(call("MatmulBackwardInput", y, grad, x->Dims()), x->Dims(),
+            DataType::kFLOAT32, n);
+      for (auto name : {"MatmulBackwardOther", "AttentionMatmulBackwardOther"})
+        check(call(name, x, grad, y->Dims()), y->Dims(), DataType::kFLOAT32, m);
+    }
+  }
+}
+
 template <class... Args>
 TensorPtr CallCpu(const char *name, const Args &...args) {
   return Dispatcher::Instance().Call<TensorPtr>(

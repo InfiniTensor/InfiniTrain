@@ -1,5 +1,6 @@
 #include <cstdint>
 #include <memory>
+#include <ostream>
 #include <vector>
 
 #include "Eigen/Dense"

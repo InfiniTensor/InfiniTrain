@@ -12,11 +12,11 @@
 #include <vector>
 
 #include "infini_train/include/autocast.h"
-#include "infini_train/include/datatype.h"
-#include "infini_train/include/device.h"
 
 namespace infini_train {
+class Device;
 class Tensor;
+enum class DataType : int8_t;
 class HookHandle;
 template <typename HookType>
 class HookHandleImpl;

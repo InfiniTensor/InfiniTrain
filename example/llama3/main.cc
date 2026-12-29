@@ -542,6 +542,23 @@ void Train(const nn::parallel::Rank &rank) {
        .state = state,
        .lr_scheduler = scheduler});
 
+  // On single-GPU Llama the untied input embedding is used once per step.
+  std::shared_ptr<Tensor> embedding;
+  if (device.IsCUDA() && !rank.IsParallel() && !lora_enabled &&
+      grad_accum_steps == 1 && dtype == DataType::kBFLOAT16 &&
+      !FLAGS_activation_recompute && FLAGS_precision_check.empty()) {
+    const auto &weight =
+        model->module(nn::TransformerModel::kTransformerModelName)
+            .module(nn::TransformerFirstStage::kWTELayerName)
+            .parameter(nn::parallel::VocabParallelEmbedding::kParamWeightName);
+    const auto &head =
+        model->module(nn::TransformerLastStage::kLMHeadLayerName)
+            .parameter(nn::parallel::ColumnParallelLinear::kParamWeightName);
+    if (weight->requires_grad() && weight->is_leaf() &&
+        weight->Dtype() == DataType::kFLOAT32 && !weight->SharesStorage(*head))
+      embedding = weight;
+  }
+
   start_step = resume_result.global_step;
   size_t consumed_train_samples = resume_result.consumed_train_samples;
 
@@ -641,7 +658,17 @@ void Train(const nn::parallel::Rank &rank) {
     float lossf = 0.0f;
     if (pp_world_size == 1) {
       // model->Train();
+      auto spare = embedding ? embedding->grad() : nullptr;
       optimizer->ZeroGrad();
+      if (spare && spare.use_count() == 1 && spare->HasUniqueStorage() &&
+          spare->IsContiguous() && !spare->requires_grad() &&
+          !embedding->pre_accumulate_grad_hook() &&
+          !embedding->post_accumulate_grad_hook()) {
+        // Keep the storage private while forward still sees an unset gradient.
+        spare = spare->Detach();
+      } else {
+        spare.reset();
+      }
 
       // if we are trying to overfit a single batch, we reset the loader here
       if (FLAGS_overfit_single_batch) {
@@ -681,7 +708,23 @@ void Train(const nn::parallel::Rank &rank) {
         if (dp_cp_world_size > 1 && micro_step != grad_accum_steps - 1) {
           no_sync_guard = model->no_sync();
         }
-        loss->Backward();
+        if (!spare || embedding->grad() ||
+            embedding->pre_accumulate_grad_hook() ||
+            embedding->post_accumulate_grad_hook()) {
+          loss->Backward();
+        } else {
+          embedding->set_grad(spare);
+          embedding->MarkGradOverwriteOnNextAccum();
+          try {
+            loss->Backward();
+          } catch (...) {
+            embedding->ConsumeGradOverwriteFlag();
+            embedding->ZeroGrad();
+            throw;
+          }
+          // No incoming gradient must still mean no optimizer update.
+          if (embedding->ConsumeGradOverwriteFlag()) embedding->ZeroGrad();
+        }
         // Defer the loss D2H copy until after backward; reading it earlier
         // would synchronize CUDA between forward and backward.
         auto loss_cpu = loss->To(Device());

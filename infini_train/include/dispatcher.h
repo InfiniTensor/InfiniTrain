@@ -36,6 +36,9 @@ void PreflightCuda(const std::string &name, const TensorPtr &input,
 void PreflightCuda(const std::string &name, const TensorPtr &input,
                    const TensorPtr &target, const TensorPtr &grad);
 
+void PreflightCuda(const std::string &name, const TensorPtr &input,
+                   const TensorPtr &grad, const std::vector<int64_t> &saved);
+
 const Tensor *FirstNonContiguous(const TensorPtr &tensor, size_t min_rank = 0);
 const Tensor *FirstNonContiguous(const TensorList &tensors,
                                  size_t min_rank = 0);

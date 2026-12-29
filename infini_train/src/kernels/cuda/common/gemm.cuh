@@ -1,6 +1,7 @@
 #pragma once
 
 #include "infini_train/src/kernels/common/gemm.h"
+#include "infini_train/src/kernels/cuda/common/launch.h"
 #include "infini_train/src/kernels/cuda/common/stride.cuh"
 
 namespace infini_train::kernels::cuda {
@@ -35,13 +36,13 @@ inline MatrixOperand Matrix(const char *kernel, std::shared_ptr<Tensor> tensor,
                               ? 0
                               : stride::FlattenedStride(*tensor, rank - 2, 0);
     if (batch >= 0 && (cols == 1 || col == 1) && (rows == 1 || row >= cols))
-      return {tensor, false, static_cast<int>(rows == 1 ? cols : row), batch};
+      return {tensor, false, CheckedGemmInt(rows == 1 ? cols : row), batch};
     if (batch >= 0 && (rows == 1 || row == 1) && (cols == 1 || col >= rows))
-      return {tensor, true, static_cast<int>(cols == 1 ? rows : col), batch};
+      return {tensor, true, CheckedGemmInt(cols == 1 ? rows : col), batch};
     tensor =
         stride::MaterializeInKernel(kernel, tensor, "non-affine GEMM layout");
   }
-  return {tensor, false, static_cast<int>(cols), rows * cols};
+  return {tensor, false, CheckedGemmInt(cols), rows * cols};
 }
 
 /**

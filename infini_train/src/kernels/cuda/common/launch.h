@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <limits>
 #include <numeric>
+#include <vector>
 
 #include "glog/logging.h"
 
@@ -49,6 +50,69 @@ inline CrossEntropyShape CheckedCrossEntropyShape(
   CHECK_LE(rows, static_cast<size_t>(std::numeric_limits<int>::max()));
   CHECK_EQ(target.NumElements(), rows);
   return {static_cast<int>(rows), static_cast<int>(classes)};
+}
+
+enum class MatmulOp { kForward, kBackwardInput, kBackwardOther };
+
+struct MatmulShape {
+  int64_t m, k, n;
+  int batches;
+};
+
+inline int CheckedGemmInt(int64_t value) {
+  CHECK_GE(value, 0);
+  CHECK_LE(value, std::numeric_limits<int>::max());
+  return static_cast<int>(value);
+}
+
+// In backward the saved shape supplies the missing operand of X @ Y = Z.
+inline MatmulShape CheckedMatmulShape(const Tensor &operand,
+                                      const Tensor &second, MatmulOp op,
+                                      const std::vector<int64_t> &saved = {},
+                                      bool time_major = false) {
+  CHECK(operand.GetDevice() == second.GetDevice());
+  CHECK(operand.Dtype() == DataType::kFLOAT32 ||
+        operand.Dtype() == DataType::kFLOAT16 ||
+        operand.Dtype() == DataType::kBFLOAT16);
+  const bool backward = op != MatmulOp::kForward;
+  if (backward) {
+    CHECK(IsFloatingPointDType(second.Dtype()));
+  } else {
+    CHECK(operand.Dtype() == second.Dtype());
+  }
+  const auto &x = op == MatmulOp::kBackwardInput ? saved : operand.Dims();
+  const auto &y = op == MatmulOp::kBackwardOther
+                      ? saved
+                      : (backward ? operand.Dims() : second.Dims());
+  const auto &z = second.Dims();
+  const auto rank = x.size();
+  CHECK_GE(rank, 2u);
+  CHECK_EQ(y.size(), rank);
+  CHECK_EQ(z.size(), rank);
+  if (time_major) CHECK(rank == 4 || rank == 5);
+  const auto m = x[rank - 2], k = x.back(), n = y.back();
+  CHECK_EQ(k, y[rank - 2]);
+  if (backward) {
+    CHECK_EQ(m, z[rank - 2]);
+    CHECK_EQ(n, z.back());
+  }
+  bool empty = !m || !k || !n;
+  for (size_t i = 0; i < rank - 2; ++i) {
+    CHECK_EQ(x[i], y[i]);
+    if (backward) CHECK_EQ(x[i], z[i]);
+    empty |= x[i] == 0;
+  }
+  if (empty) return {m, k, n, 0};
+  CheckedGemmInt(m);
+  CheckedGemmInt(k);
+  CheckedGemmInt(n);
+  int batches = 1;
+  for (size_t i = 0; i < rank - 2; ++i) {
+    CHECK_LE(x[i], std::numeric_limits<int>::max() / batches);
+    batches *= static_cast<int>(x[i]);
+  }
+  if (time_major) CheckedGemmInt(n * (batches / x[0]));
+  return {m, k, n, batches};
 }
 
 inline constexpr int kFillThreads = 256;

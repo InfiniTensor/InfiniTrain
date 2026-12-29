@@ -94,6 +94,67 @@ TEST(CudaLaunch, CrossEntropyBounds) {
   EXPECT_DEATH(check({2, 4}, 3), "target");
 }
 
+TEST(CudaLaunch, MatmulBoundsAndSavedShapes) {
+  using kernels::cuda::CheckedMatmulShape;
+  using kernels::cuda::MatmulOp;
+  using Shape = std::vector<int64_t>;
+  const Tensor storage({1}, DataType::kFLOAT32);
+  auto view = [&](Shape shape) {
+    return storage.AsStrided(shape, Shape(shape.size(), 0), 0);
+  };
+  const auto forward = MatmulOp::kForward;
+  const auto dx = MatmulOp::kBackwardInput;
+  const auto dy = MatmulOp::kBackwardOther;
+  auto batches = [&](Shape dims) {
+    const auto t = view(dims);
+    return CheckedMatmulShape(*t, *t, forward).batches;
+  };
+  constexpr int64_t limit = std::numeric_limits<int>::max();
+  EXPECT_EQ(batches({limit, 1, 1}), limit);
+  EXPECT_EQ(batches({65536, 65537, 0, 1, 1}), 0);
+  EXPECT_DEATH(batches({65536, 65537, 1, 1}), "batches");
+  EXPECT_DEATH(batches({limit + 1, 1, 1}), "batches");
+  EXPECT_DEATH(
+      CheckedMatmulShape(*view({1, limit + 1}), *view({limit + 1, 1}), forward),
+      "value");
+  EXPECT_DEATH(CheckedMatmulShape(*view({1, 2, 1, 1}), *view({1, 2, 1, limit}),
+                                  forward, {}, true),
+               "value");
+
+  const auto x = view({2, 1, 2}), y = view({2, 2, 3}), grad = view({2, 1, 3});
+  EXPECT_EQ(CheckedMatmulShape(*x, *y, forward).batches, 2);
+  EXPECT_EQ(CheckedMatmulShape(*y, *grad, dx, x->Dims()).m, 1);
+  EXPECT_EQ(CheckedMatmulShape(*x, *grad, dy, y->Dims()).n, 3);
+  EXPECT_DEATH(CheckedMatmulShape(*x, *y, forward, {}, true), "rank");
+  EXPECT_DEATH(CheckedMatmulShape(*y, *grad, dx, {2, 1, 1}), "k");
+  EXPECT_DEATH(CheckedMatmulShape(*y, *grad, dx, {2, 2, 2}), "m");
+  EXPECT_DEATH(CheckedMatmulShape(*y, *grad, dx, {1, 1, 2}), "x");
+  EXPECT_DEATH(CheckedMatmulShape(*x, *grad, dy, {3}), "rank");
+  EXPECT_DEATH(CheckedMatmulShape(*x, *x, dy, y->Dims()), "n");
+  const Tensor half({2, 2, 3}, DataType::kBFLOAT16);
+  EXPECT_DEATH(CheckedMatmulShape(*x, half, forward), "Dtype");
+  EXPECT_EQ(CheckedMatmulShape(half, *grad, dx, x->Dims()).k, 2);
+}
+
+TEST(CudaLaunch, MatmulBeforePacking) {
+  using Ptr = std::shared_ptr<Tensor>;
+  using Shape = std::vector<int64_t>;
+  const Tensor storage({1}, DataType::kFLOAT32);
+  const Shape dims{65536, 65537, 1, 1, 1, 1, 1, 1, 1};
+  auto high = storage.AsStrided(dims, Shape(dims.size(), 0), 0);
+  auto call = [&](const char *name, const auto &...saved) {
+    StrideFeedback::Instance().Reset();
+    google::InstallFailureFunction(ExitWithPackingStatus);
+    Dispatcher::Instance().Call<Ptr>({Device::DeviceType::kCUDA, name}, high,
+                                     high, saved...);
+  };
+  EXPECT_EXIT(call("MatmulForward"), ::testing::ExitedWithCode(42), "batches");
+  EXPECT_EXIT(call("MatmulBackwardInput", dims), ::testing::ExitedWithCode(42),
+              "batches");
+  EXPECT_EXIT(call("MatmulBackwardOther", dims), ::testing::ExitedWithCode(42),
+              "batches");
+}
+
 TEST(CudaLaunch, FillGridBounds) {
   using kernels::cuda::FillBlocks;
   EXPECT_EQ(FillBlocks(0), 0);
