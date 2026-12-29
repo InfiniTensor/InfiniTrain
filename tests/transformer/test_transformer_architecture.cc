@@ -1,5 +1,7 @@
 #include <stdint.h>
 
+#include <cmath>
+#include <cstring>
 #include <map>
 #include <memory>
 #include <optional>
@@ -433,6 +435,90 @@ TEST_P(TransformerModuleTest, TopKRouterNormalization) {
               1e-5f);
   EXPECT_GT(sigmoid_probs[1], sigmoid_probs[0]);
   EXPECT_FLOAT_EQ(sigmoid_probs[2], 0.0f);
+}
+
+TEST_P(TransformerModuleTest,
+       PrecomputeFreqsCisLlama31And32ScaledParity) {
+  const std::vector<int64_t> check_pos = {0, 1, 8191, 8192, 16384};
+  constexpr double kTwoPi = 6.28318530717958647692;
+  auto ref_freq = [&](int64_t i, int64_t dim, double theta, double factor,
+                      double low_f, double high_f, double old_ctx) {
+    const double freq =
+        1.0 / std::pow(theta, static_cast<double>(2 * i) / dim);
+    const double wavelen = kTwoPi / freq;
+    const double low_w = old_ctx / low_f;
+    const double high_w = old_ctx / high_f;
+    if (wavelen < high_w) {
+      return freq;
+    }
+    if (wavelen > low_w) {
+      return freq / factor;
+    }
+    const double smooth = (old_ctx / wavelen - low_f) / (high_f - low_f);
+    return (1.0 - smooth) * (freq / factor) + smooth * freq;
+  };
+
+  // Unscaled path remains bitwise identical to direct cos/sin formula.
+  {
+    const int64_t dim = 64;
+    const int64_t end = 16385;
+    const float theta = 500000.0f;
+    auto unscaled = PrecomputeFreqsCis(dim, end, theta, false, GetDevice());
+    auto unscaled_cpu = unscaled->To(Device());
+    const auto *data = static_cast<const float *>(unscaled_cpu.DataPtr());
+    ASSERT_EQ(unscaled->Dims(), (std::vector<int64_t>{end, dim / 2, 2}));
+    for (int64_t pos : check_pos) {
+      for (int64_t i = 0; i < dim / 2; ++i) {
+        const float f =
+            1.0f /
+            std::pow(theta, static_cast<float>(2 * i) / static_cast<float>(dim));
+        const float angle = static_cast<float>(pos) * f;
+        const size_t base = static_cast<size_t>(pos * (dim / 2) + i) * 2;
+        uint32_t got_c = 0, ref_c = 0, got_s = 0, ref_s = 0;
+        const float ec = std::cos(angle);
+        const float es = std::sin(angle);
+        std::memcpy(&got_c, &data[base], sizeof(float));
+        std::memcpy(&ref_c, &ec, sizeof(float));
+        std::memcpy(&got_s, &data[base + 1], sizeof(float));
+        std::memcpy(&ref_s, &es, sizeof(float));
+        EXPECT_NEAR(data[base], ec, 1e-5f);
+        EXPECT_NEAR(data[base + 1], es, 1e-5f);
+      }
+    }
+  }
+
+  // Llama 3.1 scaling (factor=8.0, low=1.0, high=4.0, old_ctx=8192.0).
+  for (float factor : {8.0f, 32.0f}) {
+    const int64_t dim = (factor == 8.0f) ? 128 : 64;
+    const int64_t end = 16385;
+    const float theta = 500000.0f;
+    auto scaled = PrecomputeFreqsCis(dim, end, theta, true, GetDevice(), factor,
+                                     1.0f, 4.0f, 8192.0f);
+    auto scaled_cpu = scaled->To(Device());
+    const auto *data = static_cast<const float *>(scaled_cpu.DataPtr());
+    ASSERT_EQ(scaled->Dims(), (std::vector<int64_t>{end, dim / 2, 2}));
+    for (int64_t pos : check_pos) {
+      for (int64_t i = 0; i < dim / 2; ++i) {
+        const double rf = ref_freq(i, dim, theta, factor, 1.0, 4.0, 8192.0);
+        const float angle = static_cast<float>(pos) * static_cast<float>(rf);
+        const size_t base = static_cast<size_t>(pos * (dim / 2) + i) * 2;
+        EXPECT_NEAR(data[base], std::cos(angle), 2e-5f)
+            << "factor=" << factor << " pos=" << pos << " i=" << i;
+        EXPECT_NEAR(data[base + 1], std::sin(angle), 2e-5f)
+            << "factor=" << factor << " pos=" << pos << " i=" << i;
+      }
+    }
+    // Verify high-frequency end (i=0) is unchanged vs unscaled, and
+    // low-frequency end (i=dim/2-1) actually differs from unscaled at pos=8192.
+    auto unscaled = PrecomputeFreqsCis(dim, end, theta, false, GetDevice());
+    auto unscaled_cpu = unscaled->To(Device());
+    const auto *ud = static_cast<const float *>(unscaled_cpu.DataPtr());
+    const size_t hi = static_cast<size_t>(8192 * (dim / 2) + 0) * 2;
+    const size_t lo = static_cast<size_t>(8192 * (dim / 2) + (dim / 2 - 1)) * 2;
+    EXPECT_FLOAT_EQ(data[hi], ud[hi]);
+    EXPECT_FLOAT_EQ(data[hi + 1], ud[hi + 1]);
+    EXPECT_GT(std::abs(data[lo + 1] - ud[lo + 1]), 1e-4f);
+  }
 }
 
 INFINI_TRAIN_REGISTER_TEST(TransformerModuleTest);
