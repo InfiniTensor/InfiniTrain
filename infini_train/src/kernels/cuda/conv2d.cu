@@ -400,6 +400,87 @@ void LaunchPackNCHWToCNHW(const void *src, void *dst, DataType dtype,
       "CUDA PackNCHWToCNHW");
 }
 
+template <typename T>
+__global__ void UnpackCNHWToNCHWKernel(const T *__restrict__ src,
+                                       T *__restrict__ dst, int64_t cur_b,
+                                       int64_t c_stride, int64_t c_g,
+                                       int64_t hw) {
+  const int64_t total = cur_b * c_g * hw;
+  const int64_t idx =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total) {
+    return;
+  }
+  const int64_t s = idx % hw;
+  const int64_t tmp = idx / hw;
+  const int64_t b = tmp % cur_b;
+  const int64_t c = tmp / cur_b;
+  dst[(b * c_stride + c) * hw + s] = src[idx];
+}
+
+// 128-bit vectorized CNHW -> NCHW unpack (exact inverse of
+// PackNCHWToCNHWVecKernel). Used by packed single-GEMM 1x1 convs.
+__global__ void UnpackCNHWToNCHWVecKernel(const uint4 *__restrict__ src,
+                                          uint4 *__restrict__ dst,
+                                          int64_t cur_b, int64_t c_stride,
+                                          int64_t vec_hw,
+                                          ConvFastDivMod vec_hw_dm) {
+  const int64_t c = blockIdx.y;
+  const int64_t total_vecs = cur_b * vec_hw;
+  const int64_t idx =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total_vecs) {
+    return;
+  }
+  int64_t b = 0;
+  int64_t v = 0;
+  if (total_vecs < (1LL << 31)) {
+    uint32_t q = 0;
+    uint32_t r = 0;
+    vec_hw_dm.DivMod(static_cast<uint32_t>(idx), q, r);
+    b = q;
+    v = r;
+  } else {
+    b = idx / vec_hw;
+    v = idx % vec_hw;
+  }
+  dst[(b * c_stride + c) * vec_hw + v] = src[(c * cur_b + b) * vec_hw + v];
+}
+
+void LaunchUnpackCNHWToNCHW(const void *src, void *dst, DataType dtype,
+                            int64_t cur_b, int64_t c_stride, int64_t c_g,
+                            int64_t hw, cudaStream_t stream) {
+  const size_t elem_bytes = kDataTypeToSize.at(dtype);
+  const size_t row_bytes = static_cast<size_t>(hw) * elem_bytes;
+  const bool can_vec = (row_bytes > 0) && ((row_bytes & 15U) == 0U) &&
+                       (c_g <= 65535) &&
+                       ((reinterpret_cast<uintptr_t>(src) & 15U) == 0U) &&
+                       ((reinterpret_cast<uintptr_t>(dst) & 15U) == 0U);
+  if (can_vec) {
+    const int64_t vec_hw = static_cast<int64_t>(row_bytes >> 4U);
+    const int64_t total_vecs = cur_b * vec_hw;
+    const int blocks_x =
+        static_cast<int>((total_vecs + kBlockSize - 1) / kBlockSize);
+    const dim3 grid(blocks_x, static_cast<unsigned int>(c_g));
+    const auto vec_hw_dm =
+        ConvFastDivMod::Create(static_cast<uint32_t>(vec_hw));
+    UnpackCNHWToNCHWVecKernel<<<grid, kBlockSize, 0, stream>>>(
+        static_cast<const uint4 *>(src), static_cast<uint4 *>(dst), cur_b,
+        c_stride, vec_hw, vec_hw_dm);
+    return;
+  }
+  const int blocks =
+      static_cast<int>((cur_b * c_g * hw + kBlockSize - 1) / kBlockSize);
+  core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
+      dtype,
+      [=]<typename T>() {
+        UnpackCNHWToNCHWKernel<T><<<blocks, kBlockSize, 0, stream>>>(
+            static_cast<const T *>(src), static_cast<T *>(dst), cur_b, c_stride,
+            c_g, hw);
+      },
+      "CUDA UnpackCNHWToNCHW");
+}
+
 // 128-bit vectorized channel-grouped NCHW bias add (zero per-element div).
 __global__ void AddBiasNCHWFloat4Kernel(float *__restrict__ y,
                                         const float *__restrict__ bias,
@@ -3082,35 +3163,89 @@ std::shared_ptr<Tensor> Conv2dForward(const std::shared_ptr<Tensor> &input,
   const auto *w_bytes = static_cast<const uint8_t *>(w_match->DataPtr());
   auto *y_bytes = static_cast<uint8_t *>(output->DataPtr());
 
-  // Path B: Zero-copy direct 1x1 strided-batched cuBLAS GEMM
+  // Path B: Direct 1x1 cuBLAS GEMM (packed single-GEMM when small HW + large C
+  // avoids N-way weight reloads and tiny 16x16/32x32 WMMA tiles; zero-copy
+  // strided-batched GEMM otherwise).
   if (is_1x1_direct) {
-    for (int64_t g = 0; g < groups; ++g) {
-      const void *x_g = x_bytes + (g * c_in_g * in_hw) * elem_bytes;
-      const void *w_g = w_bytes + (g * c_out_g * c_in_g) * elem_bytes;
-      void *y_g = y_bytes + (g * c_out_g * out_hw) * elem_bytes;
-      Dispatcher::Instance().Call<void>(
-          {device.type(), "Gemm"}, device,
-          GemmParams{
-              .trans_a = GemmTranspose::kNoTranspose,
-              .trans_b = GemmTranspose::kNoTranspose,
-              .m = static_cast<int>(out_hw),
-              .n = static_cast<int>(c_out_g),
-              .k = static_cast<int>(c_in_g),
-              .A = x_g,
-              .lda = static_cast<int>(out_hw),
-              .B = w_g,
-              .ldb = static_cast<int>(c_in_g),
-              .C = y_g,
-              .ldc = static_cast<int>(out_hw),
-              .alpha = 1.0f,
-              .beta = 0.0f,
-              .batch_count = static_cast<int>(n),
-              .stride_a = n > 1 ? c_in * in_hw : 0LL,
-              .stride_b = 0LL,
-              .stride_c = n > 1 ? c_out * out_hw : 0LL,
-              .input_dtype = dtype,
-              .output_dtype = dtype,
-          });
+    const size_t x_pack_bytes =
+        static_cast<size_t>(n * c_in_g * in_hw) * elem_bytes;
+    const size_t y_pack_bytes =
+        static_cast<size_t>(n * c_out_g * out_hw) * elem_bytes;
+    const size_t w_reload_bytes = static_cast<size_t>(n > 1 ? (n - 1) : 0) *
+                                  static_cast<size_t>(c_in_g * c_out_g) *
+                                  elem_bytes;
+    const size_t pack_unpack_traffic = (x_pack_bytes + y_pack_bytes) * 2;
+    const bool use_packed_1x1_fwd =
+        (n > 1) && (out_hw <= 64) &&
+        (dtype == DataType::kBFLOAT16 || dtype == DataType::kFLOAT16) &&
+        (x_pack_bytes <= kMaxCudnnWorkspaceBytes) &&
+        (y_pack_bytes <= kMaxCudnnWorkspaceBytes) &&
+        (w_reload_bytes * 2 > pack_unpack_traffic);
+    if (use_packed_1x1_fwd) {
+      void *x_pack = GetScratchWorkspace(device, x_pack_bytes);
+      void *y_pack = GetAuxWorkspace(device, y_pack_bytes);
+      const int64_t m_total = n * out_hw;
+      for (int64_t g = 0; g < groups; ++g) {
+        const void *x_g = x_bytes + (g * c_in_g * in_hw) * elem_bytes;
+        const void *w_g = w_bytes + (g * c_out_g * c_in_g) * elem_bytes;
+        void *y_g = y_bytes + (g * c_out_g * out_hw) * elem_bytes;
+        LaunchPackNCHWToCNHW(x_g, x_pack, dtype, n, c_in, c_in_g, in_hw,
+                             stream);
+        Dispatcher::Instance().Call<void>(
+            {device.type(), "Gemm"}, device,
+            GemmParams{
+                .trans_a = GemmTranspose::kNoTranspose,
+                .trans_b = GemmTranspose::kNoTranspose,
+                .m = static_cast<int>(m_total),
+                .n = static_cast<int>(c_out_g),
+                .k = static_cast<int>(c_in_g),
+                .A = x_pack,
+                .lda = static_cast<int>(m_total),
+                .B = w_g,
+                .ldb = static_cast<int>(c_in_g),
+                .C = y_pack,
+                .ldc = static_cast<int>(m_total),
+                .alpha = 1.0f,
+                .beta = 0.0f,
+                .batch_count = 1,
+                .stride_a = 0LL,
+                .stride_b = 0LL,
+                .stride_c = 0LL,
+                .input_dtype = dtype,
+                .output_dtype = dtype,
+            });
+        LaunchUnpackCNHWToNCHW(y_pack, y_g, dtype, n, c_out, c_out_g, out_hw,
+                               stream);
+      }
+    } else {
+      for (int64_t g = 0; g < groups; ++g) {
+        const void *x_g = x_bytes + (g * c_in_g * in_hw) * elem_bytes;
+        const void *w_g = w_bytes + (g * c_out_g * c_in_g) * elem_bytes;
+        void *y_g = y_bytes + (g * c_out_g * out_hw) * elem_bytes;
+        Dispatcher::Instance().Call<void>(
+            {device.type(), "Gemm"}, device,
+            GemmParams{
+                .trans_a = GemmTranspose::kNoTranspose,
+                .trans_b = GemmTranspose::kNoTranspose,
+                .m = static_cast<int>(out_hw),
+                .n = static_cast<int>(c_out_g),
+                .k = static_cast<int>(c_in_g),
+                .A = x_g,
+                .lda = static_cast<int>(out_hw),
+                .B = w_g,
+                .ldb = static_cast<int>(c_in_g),
+                .C = y_g,
+                .ldc = static_cast<int>(out_hw),
+                .alpha = 1.0f,
+                .beta = 0.0f,
+                .batch_count = static_cast<int>(n),
+                .stride_a = n > 1 ? c_in * in_hw : 0LL,
+                .stride_b = 0LL,
+                .stride_c = n > 1 ? c_out * out_hw : 0LL,
+                .input_dtype = dtype,
+                .output_dtype = dtype,
+            });
+      }
     }
   } else {
     // Path C: Chunked batched im2col + strided-batched cuBLAS GEMM
@@ -3502,6 +3637,59 @@ std::shared_ptr<Tensor> Conv2dBackwardInput(
   auto *dx_bytes = static_cast<uint8_t *>(grad_input->DataPtr());
 
   if (is_1x1_direct) {
+    const size_t dy_pack_bytes =
+        static_cast<size_t>(n * c_out_g * out_hw) * elem_bytes;
+    const size_t dx_pack_bytes =
+        static_cast<size_t>(n * c_in_g * in_hw) * elem_bytes;
+    const size_t w_reload_bytes = static_cast<size_t>(n > 1 ? (n - 1) : 0) *
+                                  static_cast<size_t>(c_in_g * c_out_g) *
+                                  elem_bytes;
+    const size_t pack_unpack_traffic = (dy_pack_bytes + dx_pack_bytes) * 2;
+    const bool use_packed_1x1_bwd =
+        (n > 1) && (in_hw <= 64) &&
+        (dtype == DataType::kBFLOAT16 || dtype == DataType::kFLOAT16) &&
+        (dy_pack_bytes <= kMaxCudnnWorkspaceBytes) &&
+        (dx_pack_bytes <= kMaxCudnnWorkspaceBytes) &&
+        (w_reload_bytes * 2 > pack_unpack_traffic);
+    if (use_packed_1x1_bwd) {
+      void *dy_pack = GetScratchWorkspace(device, dy_pack_bytes);
+      void *dx_pack = GetAuxWorkspace(device, dx_pack_bytes);
+      const int64_t m_total = n * in_hw;
+      for (int64_t g = 0; g < groups; ++g) {
+        const void *dy_g = dy_bytes + (g * c_out_g * out_hw) * elem_bytes;
+        const void *w_g = w_bytes + (g * c_out_g * c_in_g) * elem_bytes;
+        void *dx_g = dx_bytes + (g * c_in_g * in_hw) * elem_bytes;
+        LaunchPackNCHWToCNHW(dy_g, dy_pack, dtype, n, c_out, c_out_g, out_hw,
+                             stream);
+        Dispatcher::Instance().Call<void>(
+            {device.type(), "Gemm"}, device,
+            GemmParams{
+                .trans_a = GemmTranspose::kNoTranspose,
+                .trans_b = GemmTranspose::kTranspose,
+                .m = static_cast<int>(m_total),
+                .n = static_cast<int>(c_in_g),
+                .k = static_cast<int>(c_out_g),
+                .A = dy_pack,
+                .lda = static_cast<int>(m_total),
+                .B = w_g,
+                .ldb = static_cast<int>(c_in_g),
+                .C = dx_pack,
+                .ldc = static_cast<int>(m_total),
+                .alpha = 1.0f,
+                .beta = 0.0f,
+                .batch_count = 1,
+                .stride_a = 0LL,
+                .stride_b = 0LL,
+                .stride_c = 0LL,
+                .input_dtype = dtype,
+                .output_dtype = dtype,
+            });
+        LaunchUnpackCNHWToNCHW(dx_pack, dx_g, dtype, n, c_in, c_in_g, in_hw,
+                               stream);
+      }
+      return grad_input;
+    }
+
     for (int64_t g = 0; g < groups; ++g) {
       const void *dy_g = dy_bytes + (g * c_out_g * out_hw) * elem_bytes;
       const void *w_g = w_bytes + (g * c_out_g * c_in_g) * elem_bytes;
