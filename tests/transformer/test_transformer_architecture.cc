@@ -1,7 +1,6 @@
 #include <stdint.h>
 
 #include <cmath>
-#include <cstring>
 #include <map>
 #include <memory>
 #include <optional>
@@ -15,6 +14,8 @@
 
 #include "infini_train/include/autograd/topk.h"
 #include "infini_train/include/datatype.h"
+#include "infini_train/include/nn/functional.h"
+#include "infini_train/include/nn/init.h"
 #include "infini_train/include/nn/modules/module.h"
 #include "infini_train/include/nn/modules/normalization.h"
 #include "infini_train/include/nn/modules/sparse.h"
@@ -458,7 +459,9 @@ TEST_P(TransformerModuleTest,
     return (1.0 - smooth) * (freq / factor) + smooth * freq;
   };
 
-  // Unscaled path remains bitwise identical to direct cos/sin formula.
+  // Unscaled path remains identical to the device-side Cos/Sin ops (note:
+  // CUDA float Cos/Sin use fast-math __cosf/__sinf, which diverges from host
+  // std::cos/std::sin at large angles).
   {
     const int64_t dim = 64;
     const int64_t end = 16385;
@@ -467,27 +470,39 @@ TEST_P(TransformerModuleTest,
     auto unscaled_cpu = unscaled->To(Device());
     const auto *data = static_cast<const float *>(unscaled_cpu.DataPtr());
     ASSERT_EQ(unscaled->Dims(), (std::vector<int64_t>{end, dim / 2, 2}));
+
+    auto arange =
+        nn::init::Arange(0, dim, DataType::kFLOAT32, GetDevice())
+            ->Slice(0, 0, dim, 2);
+    auto freqs = 1.0f / nn::function::Pow(theta, arange / float(dim));
+    auto angles =
+        nn::init::Arange(0, end, DataType::kFLOAT32, GetDevice())->Outer(freqs);
+    auto ref_cos_cpu = nn::function::Cos(angles)->To(Device());
+    auto ref_sin_cpu = nn::function::Sin(angles)->To(Device());
+    const auto *rc = static_cast<const float *>(ref_cos_cpu.DataPtr());
+    const auto *rs = static_cast<const float *>(ref_sin_cpu.DataPtr());
+
     for (int64_t pos : check_pos) {
       for (int64_t i = 0; i < dim / 2; ++i) {
-        const float f =
-            1.0f /
-            std::pow(theta, static_cast<float>(2 * i) / static_cast<float>(dim));
-        const float angle = static_cast<float>(pos) * f;
-        const size_t base = static_cast<size_t>(pos * (dim / 2) + i) * 2;
-        uint32_t got_c = 0, ref_c = 0, got_s = 0, ref_s = 0;
-        const float ec = std::cos(angle);
-        const float es = std::sin(angle);
-        std::memcpy(&got_c, &data[base], sizeof(float));
-        std::memcpy(&ref_c, &ec, sizeof(float));
-        std::memcpy(&got_s, &data[base + 1], sizeof(float));
-        std::memcpy(&ref_s, &es, sizeof(float));
-        EXPECT_NEAR(data[base], ec, 1e-5f);
-        EXPECT_NEAR(data[base + 1], es, 1e-5f);
+        const size_t idx = static_cast<size_t>(pos * (dim / 2) + i);
+        EXPECT_FLOAT_EQ(data[idx * 2], rc[idx])
+            << "unscaled pos=" << pos << " i=" << i;
+        EXPECT_FLOAT_EQ(data[idx * 2 + 1], rs[idx])
+            << "unscaled pos=" << pos << " i=" << i;
+        if (pos <= 1) {
+          const float f =
+              1.0f / std::pow(theta, static_cast<float>(2 * i) /
+                                         static_cast<float>(dim));
+          const float angle = static_cast<float>(pos) * f;
+          EXPECT_NEAR(data[idx * 2], std::cos(angle), 1e-5f);
+          EXPECT_NEAR(data[idx * 2 + 1], std::sin(angle), 1e-5f);
+        }
       }
     }
   }
 
-  // Llama 3.1 scaling (factor=8.0, low=1.0, high=4.0, old_ctx=8192.0).
+  // Llama 3.1 (factor=8.0) and Llama 3.2 (factor=32.0) scaling: computed in
+  // fp64 on CPU for exact cross-device parity even at large positions.
   for (float factor : {8.0f, 32.0f}) {
     const int64_t dim = (factor == 8.0f) ? 128 : 64;
     const int64_t end = 16385;
@@ -500,23 +515,31 @@ TEST_P(TransformerModuleTest,
     for (int64_t pos : check_pos) {
       for (int64_t i = 0; i < dim / 2; ++i) {
         const double rf = ref_freq(i, dim, theta, factor, 1.0, 4.0, 8192.0);
-        const float angle = static_cast<float>(pos) * static_cast<float>(rf);
+        const double angle = static_cast<double>(pos) * rf;
         const size_t base = static_cast<size_t>(pos * (dim / 2) + i) * 2;
-        EXPECT_NEAR(data[base], std::cos(angle), 2e-5f)
+        EXPECT_FLOAT_EQ(data[base], static_cast<float>(std::cos(angle)))
             << "factor=" << factor << " pos=" << pos << " i=" << i;
-        EXPECT_NEAR(data[base + 1], std::sin(angle), 2e-5f)
+        EXPECT_FLOAT_EQ(data[base + 1], static_cast<float>(std::sin(angle)))
             << "factor=" << factor << " pos=" << pos << " i=" << i;
       }
     }
-    // Verify high-frequency end (i=0) is unchanged vs unscaled, and
-    // low-frequency end (i=dim/2-1) actually differs from unscaled at pos=8192.
+    // Verify high-frequency end (i=0, unscaled) matches fp64 cos/sin directly
+    // (no __cosf/__sinf drift at pos=8192), and low-frequency end (i=dim/2-1)
+    // actually differs from both unscaled fp64 and unscaled device output.
+    const size_t hi = static_cast<size_t>(8192 * (dim / 2) + 0) * 2;
+    const size_t lo = static_cast<size_t>(8192 * (dim / 2) + (dim / 2 - 1)) * 2;
+    const double lo_unscaled_freq =
+        1.0 / std::pow(static_cast<double>(theta),
+                       static_cast<double>(dim - 2) / dim);
+    EXPECT_FLOAT_EQ(data[hi], static_cast<float>(std::cos(8192.0)));
+    EXPECT_FLOAT_EQ(data[hi + 1], static_cast<float>(std::sin(8192.0)));
+    EXPECT_GT(std::abs(data[lo + 1] -
+                       static_cast<float>(std::sin(8192.0 * lo_unscaled_freq))),
+              1e-4f);
+
     auto unscaled = PrecomputeFreqsCis(dim, end, theta, false, GetDevice());
     auto unscaled_cpu = unscaled->To(Device());
     const auto *ud = static_cast<const float *>(unscaled_cpu.DataPtr());
-    const size_t hi = static_cast<size_t>(8192 * (dim / 2) + 0) * 2;
-    const size_t lo = static_cast<size_t>(8192 * (dim / 2) + (dim / 2 - 1)) * 2;
-    EXPECT_FLOAT_EQ(data[hi], ud[hi]);
-    EXPECT_FLOAT_EQ(data[hi + 1], ud[hi + 1]);
     EXPECT_GT(std::abs(data[lo + 1] - ud[lo + 1]), 1e-4f);
   }
 }
