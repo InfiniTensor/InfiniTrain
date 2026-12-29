@@ -354,7 +354,8 @@ std::vector<std::shared_ptr<Tensor>> Split::Backward(
   // Stacking two equal blocks before the split axis gives the original
   // layout. CUDA can interleave them without allocating a device pointer table.
   if (device.type() == Device::DeviceType::kCUDA && gradients.size() == 2 &&
-      gradients[0]->Dims() == gradients[1]->Dims()) {
+      gradients[0]->Dims() == gradients[1]->Dims() &&
+      gradients[0]->IsContiguous() && gradients[1]->IsContiguous()) {
     const auto stacked = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
         {device.type(), "StackForward"}, gradients, static_cast<int64_t>(dim_));
     return {stacked->ViewStorage(input_dims_)};

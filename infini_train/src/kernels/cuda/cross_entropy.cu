@@ -1,6 +1,8 @@
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <numeric>
+#include <utility>
 
 #include <cub/block/block_reduce.cuh>
 #include <cuda_runtime.h>
@@ -20,11 +22,12 @@ namespace {
 constexpr float kNegativeInfinity = -std::numeric_limits<float>::infinity();
 }
 
-template <size_t BLOCK_SIZE, typename TargetType, typename InputType>
+template <size_t BLOCK_SIZE, typename TargetType, typename InputType,
+          typename LossType>
 __global__ void CrossEntropyForwardKernel(
     const InputType *__restrict__ input_ptr,
-    const TargetType *__restrict__ target_ptr, InputType *__restrict__ loss_ptr,
-    int bs, int num_classes) {
+    const TargetType *__restrict__ target_ptr, LossType *__restrict__ loss_ptr,
+    int bs, int num_classes, float2 *row_stats) {
   __shared__ struct {
     float max_logit;
     float sum_exp;
@@ -38,7 +41,7 @@ __global__ void CrossEntropyForwardKernel(
   }
 
   const int tid = threadIdx.x;
-  const size_t base = sample_idx * num_classes;
+  const size_t base = static_cast<size_t>(sample_idx) * num_classes;
 
   if (tid == 0) {
     shared.target_class = target_ptr[sample_idx];
@@ -68,6 +71,9 @@ __global__ void CrossEntropyForwardKernel(
       cub::BlockReduce<float, BLOCK_SIZE>(shared.reduce).Sum(thread_sum);
   if (tid == 0) {
     shared.sum_exp = block_sum;
+    if (row_stats) {
+      row_stats[sample_idx] = make_float2(shared.max_logit, block_sum);
+    }
   }
   __syncthreads();
 
@@ -79,6 +85,116 @@ __global__ void CrossEntropyForwardKernel(
         shared.max_logit;
     loss_ptr[sample_idx] = logf(shared.sum_exp) - target_val;
   }
+}
+
+// Match the original host reduction: FP64 sum in sample order, one rounding
+// to FP32. Keep it on the current stream instead of synchronizing with the CPU.
+__global__ void MeanLossKernel(const float *losses, float *loss, int rows) {
+  double sum = 0.0;
+  for (int row = 0; row < rows; ++row) {
+    sum += static_cast<double>(losses[row]);
+  }
+  loss[0] = static_cast<float>(sum / static_cast<double>(rows));
+}
+
+std::pair<std::shared_ptr<Tensor>, std::shared_ptr<Tensor>>
+CrossEntropyForwardWithStats(const std::shared_ptr<Tensor> &input,
+                             const std::shared_ptr<Tensor> &target) {
+  CHECK_GE(input->Dims().size(), 2);
+  const auto classes = input->Dims().back();
+  CHECK_GT(classes, 0);
+  CHECK_LE(classes, std::numeric_limits<int>::max());
+  const auto rows = input->NumElements() / classes;
+  CHECK_LE(rows, static_cast<size_t>(std::numeric_limits<int>::max()));
+  CHECK_EQ(target->NumElements(), rows);
+
+  const auto device = input->GetDevice();
+  const auto stream = dynamic_cast<infini_train::core::cuda::CudaStream *>(
+                          infini_train::core::GetDeviceGuardImpl(device.type())
+                              ->GetStream(device))
+                          ->cuda_stream();
+  const int bs = static_cast<int>(rows);
+  Tensor row_loss({bs}, DataType::kFLOAT32, device);
+  auto stats = std::make_shared<Tensor>(std::vector<int64_t>{bs, 2},
+                                        DataType::kFLOAT32, device);
+  auto loss = std::make_shared<Tensor>(std::vector<int64_t>{},
+                                       DataType::kFLOAT32, device);
+  auto *losses = static_cast<float *>(row_loss.DataPtr());
+  if (bs != 0) {
+    core::cuda::DispatchCudaFunc<
+        DataTypeList<DataType::kUINT8, DataType::kINT64>,
+        DataTypeList<DataType::kFLOAT32, DataType::kBFLOAT16>>(
+        {target->Dtype(), input->Dtype()},
+        [=]<typename Target, typename Input>() {
+          CrossEntropyForwardKernel<256, Target, Input><<<bs, 256, 0, stream>>>(
+              static_cast<const Input *>(input->DataPtr()),
+              static_cast<const Target *>(target->DataPtr()), losses, bs,
+              static_cast<int>(classes),
+              static_cast<float2 *>(stats->DataPtr()));
+        },
+        "CUDA CrossEntropyForwardWithStats");
+  }
+  MeanLossKernel<<<1, 1, 0, stream>>>(
+      losses, static_cast<float *>(loss->DataPtr()), bs);
+  return {loss, stats};
+}
+
+// Multiple blocks can process one vocabulary row: its normalization is
+// already known and each thread owns a disjoint range of gradient elements.
+template <typename Target, typename Input>
+__global__ void CrossEntropyGradientFromStatsKernel(
+    const Input *__restrict__ input, const Target *__restrict__ target,
+    const float2 *__restrict__ stats, const float *grad_output,
+    float *__restrict__ grad_input, int rows, int classes) {
+  const int row = blockIdx.x;
+  const float2 norm = stats[row];
+  const float scale = 1.0f / norm.y;
+  const float inv_rows = 1.0f / rows;
+  const int label = static_cast<int>(target[row]);
+  const size_t base = static_cast<size_t>(row) * classes;
+  for (int64_t c = blockIdx.y * blockDim.x + threadIdx.x; c < classes;
+       c += blockDim.x * gridDim.y) {
+    const float val = expf(common::cuda::Cast<float>(input[base + c]) - norm.x);
+    grad_input[base + c] =
+        (val * scale - (c == label)) * inv_rows * grad_output[0];
+  }
+}
+
+std::shared_ptr<Tensor> CrossEntropyBackwardWithStats(
+    const std::shared_ptr<Tensor> &input, const std::shared_ptr<Tensor> &target,
+    const std::shared_ptr<Tensor> &grad_output,
+    const std::shared_ptr<Tensor> &stats) {
+  CHECK(grad_output->Dims().empty());
+  CHECK(grad_output->Dtype() == DataType::kFLOAT32);
+  CHECK(stats->Dtype() == DataType::kFLOAT32);
+  const auto device = input->GetDevice();
+  auto grad =
+      std::make_shared<Tensor>(input->Dims(), DataType::kFLOAT32, device);
+  if (!input->NumElements()) {
+    return grad;
+  }
+  const int classes = static_cast<int>(input->Dims().back());
+  const int rows = static_cast<int>(target->NumElements());
+  CHECK_EQ(stats->NumElements(), 2 * target->NumElements());
+  const auto stream = dynamic_cast<infini_train::core::cuda::CudaStream *>(
+                          infini_train::core::GetDeviceGuardImpl(device.type())
+                              ->GetStream(device))
+                          ->cuda_stream();
+  const dim3 grid(rows, std::min(32, 1 + (classes - 1) / 256));
+  core::cuda::DispatchCudaFunc<
+      DataTypeList<DataType::kUINT8, DataType::kINT64>,
+      DataTypeList<DataType::kFLOAT32, DataType::kBFLOAT16>>(
+      {target->Dtype(), input->Dtype()},
+      [=]<typename Target, typename Input>() {
+        CrossEntropyGradientFromStatsKernel<<<grid, 256, 0, stream>>>(
+            static_cast<const Input *>(input->DataPtr()),
+            static_cast<const Target *>(target->DataPtr()),
+            static_cast<const float2 *>(stats->DataPtr()),
+            static_cast<const float *>(grad_output->DataPtr()),
+            static_cast<float *>(grad->DataPtr()), rows, classes);
+      },
+      "CUDA CrossEntropyBackwardWithStats");
+  return grad;
 }
 
 std::shared_ptr<Tensor> CrossEntropyForward(
@@ -118,7 +234,8 @@ std::shared_ptr<Tensor> CrossEntropyForward(
         // synchronization.
         CrossEntropyForwardKernel<threads_per_block, Ttarget, Tinput>
             <<<num_blocks, threads_per_block, 0, cuda_stream>>>(
-                input_ptr, target_ptr, batched_loss_ptr, bs, num_classes);
+                input_ptr, target_ptr, batched_loss_ptr, bs, num_classes,
+                nullptr);
 
         auto loss_cpu = batched_output->To(Device());
         auto loss = std::make_shared<Tensor>(std::vector<int64_t>{},
@@ -262,6 +379,8 @@ std::shared_ptr<Tensor> CrossEntropyBackward(
   REGISTER_KERNEL(infini_train::Device::DeviceType::kCUDA, kernel_name, \
                   infini_train::kernels::cuda::kernel_name)
 
+REGISTER_CUDA_CROSS_ENTROPY_KERNEL(CrossEntropyForwardWithStats)
+REGISTER_CUDA_CROSS_ENTROPY_KERNEL(CrossEntropyBackwardWithStats)
 REGISTER_CUDA_CROSS_ENTROPY_KERNEL(CrossEntropyForward)
 REGISTER_CUDA_CROSS_ENTROPY_KERNEL(CrossEntropyBackward)
 

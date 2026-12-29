@@ -162,6 +162,14 @@ struct AutocastContext {
           if (is_floating_point(current_dtype)) {
             DataType target_dtype = get_target_dtype();
             if (current_dtype != target_dtype) {
+              // Only values participate in autocast. Tensor::To also converts
+              // an existing leaf gradient, which can be as large as the model
+              // when accumulating several microbatches.
+              if (arg->grad()) {
+                auto values = arg->Detach();
+                values->set_requires_grad(arg->requires_grad());
+                arg = std::move(values);
+              }
               arg = std::make_shared<Tensor>(arg->To(target_dtype));
             }
           }

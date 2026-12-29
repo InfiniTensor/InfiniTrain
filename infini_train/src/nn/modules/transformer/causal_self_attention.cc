@@ -13,6 +13,8 @@
 
 #include "glog/logging.h"
 
+#include "infini_train/include/datatype.h"
+#include "infini_train/include/device.h"
 #include "infini_train/include/nn/functional.h"
 #include "infini_train/include/nn/lora/lora_parallel_linear.h"
 #include "infini_train/include/nn/modules/normalization.h"
@@ -23,6 +25,7 @@
 #include "infini_train/include/nn/parallel/model_parallel_config.h"
 #include "infini_train/include/nn/parallel/tensor_parallel.h"
 #include "infini_train/include/tensor.h"
+#include "infini_train/include/utils/stride_feedback.h"
 
 namespace infini_train::nn {
 
@@ -207,12 +210,30 @@ std::vector<std::shared_ptr<infini_train::Tensor>> CausalSelfAttention::Forward(
   if (use_context_parallel && !mask) {
     mask = parallel::MakeCausalMaskAlongCPRegionFunc(T, x[0]->GetDevice());
   }
-  // Split by head after exposing the head axis. Backpropagation can scatter
-  // the head gradients into QKV before merging the head and channel axes.
+  // One split node joins disjoint head gradients directly. Three separate
+  // narrows would each scatter into a zero-filled full QKV gradient.
   auto heads = qkv->View({B, T, H_local + 2 * KV_local, D});
-  auto q = heads->Narrow(2, 0, H_local);
-  auto k = heads->Narrow(2, H_local, KV_local);
-  auto v = heads->Narrow(2, H_local + KV_local, KV_local);
+  std::shared_ptr<Tensor> q, k, v;
+  if (heads->GetDevice().type() == Device::DeviceType::kCUDA &&
+      heads->Dtype() == DataType::kBFLOAT16 &&
+      utils::StrideFeedback::Instance().fallback_mode() ==
+          utils::StrideFallbackMode::kNone) {
+    const auto parts = heads->Split(static_cast<int>(H_local), 2);
+    q = parts[0];
+    if (H_local == KV_local) {
+      k = parts[1];
+      v = parts[2];
+    } else {
+      // GQA has an integral query/KV head ratio of at least two.
+      const auto kv = parts[1]->Chunk(2, 2);
+      k = kv[0];
+      v = kv[1];
+    }
+  } else {
+    q = heads->Narrow(2, 0, H_local);
+    k = heads->Narrow(2, H_local, KV_local);
+    v = heads->Narrow(2, H_local + KV_local, KV_local);
+  }
   if (config_.qk_layernorm) {
     const auto q_shape = q->Dims();
     q = (*modules_[kQNormLayerName])({q->Reshape({B * T * H_local, D})})[0]

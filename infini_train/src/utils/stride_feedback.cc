@@ -121,7 +121,7 @@ void StrideFeedback::RegisterDefaultCapabilities() {
     RegisterOpSupport(autograd::Expand::kType, device, /*forward=*/true,
                       /*backward=*/false);
     RegisterOpSupport(autograd::Split::kType, device, /*forward=*/true,
-                      /*backward=*/false);
+                      /*backward=*/device == Device::DeviceType::kCUDA);
     RegisterOpSupport(autograd::NoOp::kType, device, /*forward=*/true,
                       /*backward=*/true);
     RegisterOpSupport(autograd::MakeContiguous::kType, device, /*forward=*/true,

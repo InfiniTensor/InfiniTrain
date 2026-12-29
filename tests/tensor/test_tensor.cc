@@ -14,12 +14,16 @@
 #include "gtest/gtest.h"
 
 #include "infini_train/include/autocast.h"
+#include "infini_train/include/autograd/function.h"
 #include "infini_train/include/autograd/linear.h"
 #include "infini_train/include/autograd/matmul.h"
 #include "infini_train/include/autograd/normalization.h"
 #include "infini_train/include/datatype.h"
 #include "infini_train/include/device.h"
 #include "infini_train/include/dispatcher.h"
+#include "infini_train/include/nn/functional.h"
+#include "infini_train/include/nn/modules/activations.h"
+#include "infini_train/include/nn/modules/module.h"
 #include "infini_train/include/nn/modules/normalization.h"
 #include "infini_train/include/optimizer.h"
 #include "infini_train/include/tensor.h"
@@ -1346,6 +1350,143 @@ TEST_P(TensorOpTest,
   }
 }
 
+TEST_P(TensorOpTest, NewGELUMatchesComposedExpression) {
+  if (!GetDevice().IsCUDA()) {
+    GTEST_SKIP() << "Checks CUDA NewGELU fusion";
+  }
+  const std::vector<int64_t> shape{3, 257};
+  std::vector<float> data(3 * 257);
+  for (int i = 0; i < 3 * 257; ++i) {
+    data[i] = static_cast<float>(i % 211 - 105) / 19.f;
+  }
+  const auto source = std::make_shared<Tensor>(data.data(), shape,
+                                               DataType::kFLOAT32, GetDevice());
+  auto compare = [](const std::shared_ptr<Tensor> &actual,
+                    const std::shared_ptr<Tensor> &expected) {
+    ASSERT_EQ(actual->Dtype(), expected->Dtype());
+    ASSERT_EQ(actual->Dims(), expected->Dims());
+    auto host = expected->To(DataType::kFLOAT32).To(Device());
+    const auto *ptr = static_cast<const float *>(host.DataPtr());
+    test::ExpectTensorNear(
+        std::make_shared<Tensor>(actual->To(DataType::kFLOAT32)),
+        std::vector<float>(ptr, ptr + host.NumElements()), 1e-6f);
+  };
+  for (auto dtype : {DataType::kFLOAT32, DataType::kBFLOAT16}) {
+    auto a = std::make_shared<Tensor>(source->To(dtype))->RequiresGrad();
+    auto b = std::make_shared<Tensor>(source->To(dtype))->RequiresGrad();
+    auto gelu = std::make_shared<nn::NewGELU>();
+    auto xa = a->Transpose(0, 1);
+    auto xb = b->Transpose(0, 1);
+    std::shared_ptr<Tensor> actual, expected, upstream_a, upstream_b;
+    auto hook_a = xa->grad_fn()->RegisterBackwardPreHook(
+        [&](autograd::Function *, const auto &g) { upstream_a = g.at(0); });
+    auto hook_b = xb->grad_fn()->RegisterBackwardPreHook(
+        [&](autograd::Function *, const auto &g) { upstream_b = g.at(0); });
+    {
+      AutocastGuard guard(GetDevice().type(), dtype);
+      actual = (*gelu)({xa})[0];
+      expected = 0.5 * xb *
+                 (1.0 + nn::function::Tanh(
+                            std::sqrt(2.0 / M_PI) *
+                            (xb + 0.044715 * nn::function::Pow(xb, 3.0))));
+    }
+    compare(actual, expected);
+    actual->Backward(source->Transpose(0, 1));
+    expected->Backward(source->Transpose(0, 1));
+    ASSERT_NE(upstream_a, nullptr);
+    ASSERT_NE(upstream_b, nullptr);
+    EXPECT_EQ(upstream_a->Dtype(), DataType::kFLOAT32);
+    compare(upstream_a, upstream_b);
+    ASSERT_NE(a->grad(), nullptr);
+    ASSERT_NE(b->grad(), nullptr);
+    compare(a->grad(), b->grad());
+  }
+}
+
+TEST_P(TensorOpTest, SplitBackwardReadsTransposedGradientAndShortTail) {
+  if (!GetDevice().IsCUDA()) {
+    GTEST_SKIP() << "CUDA split gradient layout";
+  }
+  // Two blocks (equal and unequal), three blocks, and the general fallback.
+  for (const int width : {4, 5, 6, 7}) {
+    auto input =
+        std::make_shared<Tensor>(std::vector<int64_t>{3, width, 5},
+                                 DataType::kFLOAT32, GetDevice(), true);
+    const int chunk = width == 5 ? 3 : 2;
+    const auto parts = input->Split(chunk, 1);
+    for (const size_t index : {size_t{0}, parts.size() - 1}) {
+      auto leaf = std::make_shared<Tensor>(input->Dims(), DataType::kFLOAT32,
+                                           GetDevice(), true);
+      auto selected = leaf->Split(chunk, 1)[index];
+      const int64_t span = selected->Dims()[1];
+      std::vector<float> values(5 * span * 3);
+      std::iota(values.begin(), values.end(), 1.f);
+      auto source = std::make_shared<Tensor>(values.data(),
+                                             std::vector<int64_t>{5, span, 3},
+                                             DataType::kFLOAT32, GetDevice());
+      auto seed = source->Transpose(0, 2);
+      ASSERT_FALSE(seed->IsContiguous());
+      selected->Backward(seed);
+      std::vector<float> expected(leaf->NumElements(), 0.f);
+      for (int b = 0; b < 3; ++b) {
+        for (int64_t j = 0; j < span; ++j) {
+          for (int c = 0; c < 5; ++c) {
+            expected[(b * width + index * chunk + j) * 5 + c] =
+                values[(c * span + j) * 3 + b];
+          }
+        }
+      }
+      test::ExpectTensorNear(leaf->grad(), expected, 0.f);
+    }
+  }
+}
+
+TEST_P(TensorOpTest, GroupedQuerySplitZerosMissingGradients) {
+  if (!GetDevice().IsCUDA()) {
+    GTEST_SKIP() << "Checks the CUDA split backward path";
+  }
+  for (const int heads : {2, 4, 8}) {
+    auto input =
+        std::make_shared<Tensor>(std::vector<int64_t>{2, 3, heads + 4, 3},
+                                 DataType::kFLOAT32, GetDevice(), true);
+    const auto parts = input->Split(heads, 2);
+    const auto key = heads == 2 ? parts[1] : parts[1]->Chunk(2, 2)[0];
+    ASSERT_TRUE(key->SharesStorageWith(*input));
+    auto grad =
+        std::make_shared<Tensor>(key->Dims(), DataType::kFLOAT32, GetDevice());
+    grad->Fill(2.0f);
+    key->Backward(grad);
+    std::vector<float> expected(input->NumElements(), 0.0f);
+    for (int row = 0; row < 6; ++row) {
+      for (int i = 0; i < 6; ++i) {
+        expected[(row * (heads + 4) + heads) * 3 + i] = 2.0f;
+      }
+    }
+    test::ExpectTensorNear(input->grad(), expected, 0.0f);
+  }
+}
+
+TEST_P(TensorOpTest, AutocastSkipsAccumulatedLeafGradient) {
+  const auto dims = std::vector<int64_t>{3, 4};
+  auto p =
+      std::make_shared<Tensor>(dims, DataType::kFLOAT32, GetDevice(), true);
+  auto g = std::make_shared<Tensor>(dims, DataType::kFLOAT32, GetDevice());
+  p->Fill(2.0f);
+  g->Fill(3.0f);
+  p->set_grad(g);
+  auto cast = p;
+  AutocastGuard guard(GetDevice().type(), DataType::kBFLOAT16);
+  auto ctx = GetCurrentAutocastContext();
+  ctx.Autocast("Linear", cast);
+  ASSERT_EQ(cast->Dtype(), DataType::kBFLOAT16);
+  EXPECT_TRUE(cast->requires_grad());
+  EXPECT_EQ(cast->grad(), nullptr);
+  EXPECT_EQ(p->grad(), g);
+  test::ExpectTensorNear(p->grad(), 3.f, 0.f);
+  // An explicit public conversion still includes the gradient.
+  EXPECT_NE(p->To(DataType::kBFLOAT16).grad(), nullptr);
+}
+
 TEST_P(TensorOpTest, SplitBackwardWithStridedConstantFactor) {
   if (!GetDevice().IsCUDA()) {
     GTEST_SKIP() << "Mixed BF16 strided Mul requires CUDA";
@@ -1355,7 +1496,7 @@ TEST_P(TensorOpTest, SplitBackwardWithStridedConstantFactor) {
   input->Fill(1.0f);
   const auto parts = input->View({2, 3, 2})->Split(1, -1);
   ASSERT_EQ(parts.size(), 2);
-  const auto odd = parts[1]->Squeeze(-1);
+  auto odd = parts[1]->Squeeze(-1);
   EXPECT_TRUE(odd->SharesStorageWith(*input));
   constexpr float scales[] = {0, 2, 0, -1, 0, 3};
   const auto factor =
@@ -1363,8 +1504,12 @@ TEST_P(TensorOpTest, SplitBackwardWithStridedConstantFactor) {
                                DataType::kFLOAT32, GetDevice())
           ->Slice(-1, 1, 6, 2);
   constexpr float seed[] = {1, 2, 3, 4, 5, 6};
-  odd->Mul(factor)->Backward(std::make_shared<Tensor>(
-      seed, odd->Dims(), DataType::kFLOAT32, GetDevice()));
+  std::weak_ptr<Tensor> saved_view = odd;
+  auto product = odd->Mul(factor);
+  odd.reset();
+  EXPECT_TRUE(saved_view.expired());
+  product->Backward(std::make_shared<Tensor>(seed, product->Dims(),
+                                             DataType::kFLOAT32, GetDevice()));
   EXPECT_EQ(factor->grad(), nullptr);
   ASSERT_NE(input->grad(), nullptr);
   ASSERT_EQ(input->grad()->Dtype(), DataType::kBFLOAT16);

@@ -293,6 +293,10 @@ void Train(const nn::parallel::Rank &rank) {
         auto logits = (*model)({x})[0];
         auto loss =
             (*loss_fn)({logits, y})[0] / static_cast<float>(grad_accum_steps);
+        // The loss node retains logits for its backward. Drop the caller's
+        // reference so the vocabulary buffer can be freed before earlier
+        // layers.
+        logits.reset();
         autocast_guard.Disable();
         loss->Backward();
         // Defer the loss D2H copy until after backward; reading it earlier

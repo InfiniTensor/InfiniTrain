@@ -8,6 +8,7 @@
 #include "infini_train/include/autocast.h"
 #include "infini_train/include/autograd/accumulate.h"
 #include "infini_train/include/autograd/grad_mode.h"
+#include "infini_train/include/autograd/loss.h"
 #include "infini_train/include/autograd/transform.h"
 #include "infini_train/include/common/hook.h"  // IWYU pragma: keep
 #include "infini_train/include/core/runtime/device_guard.h"
@@ -240,8 +241,16 @@ std::vector<std::shared_ptr<Tensor>> Function::Apply(
       }
     }
   }
-  for (auto &t : compute_inputs) {
-    tls_autocast_context.Autocast(type_, t);
+  // CUDA cross entropy widens BF16 logits on load. Avoid materializing
+  // and retaining a full FP32 vocabulary copy in the autocast path.
+  if (tls_autocast_context.enabled) {
+    const bool defer_logits_cast =
+        device.type() == Device::DeviceType::kCUDA &&
+        type_ == CrossEntropy::kType && !compute_inputs.empty() &&
+        compute_inputs[0] && compute_inputs[0]->Dtype() == DataType::kBFLOAT16;
+    for (size_t i = defer_logits_cast ? 1 : 0; i < compute_inputs.size(); ++i) {
+      tls_autocast_context.Autocast(type_, compute_inputs[i]);
+    }
   }
 
   std::vector<std::shared_ptr<Tensor>> output_tensors;
@@ -429,6 +438,8 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
     auto kernel =
         Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
     kernel.Call<void>(grad_output, 1.0f, accumulated);
+    // Do not retain the consumed contribution across recursive backward calls.
+    grad_output.reset();
   }
   ++dependencies_reached_;
   if ((grad_outputs_reached_ == grad_outputs_.size() ||
