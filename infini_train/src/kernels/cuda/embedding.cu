@@ -40,23 +40,34 @@ std::shared_ptr<Tensor> EmbeddingForward(
   CHECK_EQ(weight->Dims().size(), 2);
 
   auto device = input->GetDevice();
+  const auto &input_contig =
+      input->IsContiguous()
+          ? input
+          : Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+                {device.type(), "ContiguousForward"}, input);
+  const auto &weight_contig =
+      weight->IsContiguous()
+          ? weight
+          : Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+                {device.type(), "ContiguousForward"}, weight);
   const auto &cuda_stream =
       dynamic_cast<infini_train::core::cuda::CudaStream *>(
           infini_train::core::GetDeviceGuardImpl(device.type())
               ->GetStream(device))
           ->cuda_stream();
 
-  const int batch_size = input->Dims().size() == 2 ? input->Dims()[0] : 1;
-  const int max_seqlen =
-      input->Dims().size() == 2 ? input->Dims()[1] : input->Dims()[0];
-  const int vocab_size = weight->Dims()[0];
-  const int embed_dim = weight->Dims()[1];
-  auto output_dims = input->Dims();
+  const int batch_size =
+      input_contig->Dims().size() == 2 ? input_contig->Dims()[0] : 1;
+  const int max_seqlen = input_contig->Dims().size() == 2
+                             ? input_contig->Dims()[1]
+                             : input_contig->Dims()[0];
+  const int vocab_size = weight_contig->Dims()[0];
+  const int embed_dim = weight_contig->Dims()[1];
+  auto output_dims = input_contig->Dims();
   output_dims.push_back(embed_dim);
 
-  auto dtype = weight->Dtype();
-  auto output =
-      std::make_shared<Tensor>(output_dims, dtype, input->GetDevice());
+  auto dtype = weight_contig->Dtype();
+  auto output = std::make_shared<Tensor>(output_dims, dtype, device);
   int threads_per_block = 256;
   int num_blocks =
       (batch_size * max_seqlen * embed_dim + threads_per_block - 1) /
@@ -67,10 +78,10 @@ std::shared_ptr<Tensor> EmbeddingForward(
       [=]<typename T>() {
         EmbeddingForwardKernel<<<num_blocks, threads_per_block, 0,
                                  cuda_stream>>>(
-            static_cast<const int64_t *>(input->DataPtr()),
+            static_cast<const int64_t *>(input_contig->DataPtr()),
             static_cast<T *>(output->DataPtr()),
-            static_cast<const T *>(weight->DataPtr()), batch_size, max_seqlen,
-            embed_dim, vocab_size);
+            static_cast<const T *>(weight_contig->DataPtr()), batch_size,
+            max_seqlen, embed_dim, vocab_size);
       },
       "CUDA EmbeddingForward");
 
@@ -105,6 +116,16 @@ std::shared_ptr<Tensor> EmbeddingBackward(
   CHECK(input->Dtype() == DataType::kINT64);
   CHECK_EQ(weight_dims.size(), 2);
   auto device = input->GetDevice();
+  const auto &input_contig =
+      input->IsContiguous()
+          ? input
+          : Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+                {device.type(), "ContiguousForward"}, input);
+  const auto &grad_output_contig =
+      grad_output->IsContiguous()
+          ? grad_output
+          : Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+                {device.type(), "ContiguousForward"}, grad_output);
   const auto &cuda_stream =
       dynamic_cast<infini_train::core::cuda::CudaStream *>(
           infini_train::core::GetDeviceGuardImpl(device.type())
@@ -113,28 +134,32 @@ std::shared_ptr<Tensor> EmbeddingBackward(
 
   const int vocab_size = weight_dims[0];
   const int embedding_dim = weight_dims[1];
-  CHECK_EQ(input->Dims().size() + 1, grad_output->Dims().size());
-  for (int idx = 0; idx < input->Dims().size(); ++idx) {
-    CHECK_EQ(input->Dims()[idx], grad_output->Dims()[idx]);
+  CHECK_EQ(input_contig->Dims().size() + 1, grad_output_contig->Dims().size());
+  for (int idx = 0; idx < input_contig->Dims().size(); ++idx) {
+    CHECK_EQ(input_contig->Dims()[idx], grad_output_contig->Dims()[idx]);
   }
-  CHECK_EQ(*grad_output->Dims().rbegin(), embedding_dim);
+  CHECK_EQ(*grad_output_contig->Dims().rbegin(), embedding_dim);
 
-  auto dtype = grad_output->Dtype();
-  auto grad_weight =
-      std::make_shared<Tensor>(weight_dims, dtype, grad_output->GetDevice());
-  const int num_tokens = input->NumElements();
+  auto dtype = grad_output_contig->Dtype();
+  auto grad_weight = std::make_shared<Tensor>(weight_dims, dtype, device);
+  const int num_tokens = input_contig->NumElements();
   const int threads_per_block = 256;
   const int num_blocks =
       (num_tokens + threads_per_block - 1) / threads_per_block;
 
+#if defined(USE_COREX) || defined(__ILUVATAR__)
+  core::cuda::DispatchCudaFunc<DataType::kFLOAT32, DataType::kBFLOAT16,
+                               DataType::kFLOAT16>(
+#else
   core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
+#endif
       dtype,
       [=]<typename T>() {
         grad_weight->Fill(0.0);
         EmbeddingBackwardKernel<<<num_blocks, threads_per_block, 0,
                                   cuda_stream>>>(
-            static_cast<const int64_t *>(input->DataPtr()),
-            static_cast<const T *>(grad_output->DataPtr()),
+            static_cast<const int64_t *>(input_contig->DataPtr()),
+            static_cast<const T *>(grad_output_contig->DataPtr()),
             static_cast<T *>(grad_weight->DataPtr()), num_tokens, embedding_dim,
             vocab_size);
       },

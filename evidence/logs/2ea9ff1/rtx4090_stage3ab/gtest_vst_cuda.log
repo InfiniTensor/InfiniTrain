@@ -1,0 +1,87 @@
+Note: Google Test filter = *ViewStrideTranspose*
+[==========] Running 18 tests from 3 test suites.
+[----------] Global test environment set-up.
+[----------] 15 tests from CUDA/ViewStrideTransposeTest
+[ RUN      ] CUDA/ViewStrideTransposeTest.ContiguousAndNonContiguousMetadata/0
+[       OK ] CUDA/ViewStrideTransposeTest.ContiguousAndNonContiguousMetadata/0 (94 ms)
+[ RUN      ] CUDA/ViewStrideTransposeTest.Transpose2D3D4DAndNegativeDims/0
+[       OK ] CUDA/ViewStrideTransposeTest.Transpose2D3D4DAndNegativeDims/0 (0 ms)
+[ RUN      ] CUDA/ViewStrideTransposeTest.ViewReshapeAndInvalidViewError/0
+[       OK ] CUDA/ViewStrideTransposeTest.ViewReshapeAndInvalidViewError/0 (0 ms)
+[ RUN      ] CUDA/ViewStrideTransposeTest.ZeroCopySliceStorageOffsetAndErrors/0
+[       OK ] CUDA/ViewStrideTransposeTest.ZeroCopySliceStorageOffsetAndErrors/0 (0 ms)
+[ RUN      ] CUDA/ViewStrideTransposeTest.TransposeViewMatmulForwardBackward/0
+[       OK ] CUDA/ViewStrideTransposeTest.TransposeViewMatmulForwardBackward/0 (70 ms)
+[ RUN      ] CUDA/ViewStrideTransposeTest.ExpandZeroCopyAndGradientAccumulation/0
+[       OK ] CUDA/ViewStrideTransposeTest.ExpandZeroCopyAndGradientAccumulation/0 (0 ms)
+[ RUN      ] CUDA/ViewStrideTransposeTest.MultiHeadAttentionTrainingStepLoop/0
+[       OK ] CUDA/ViewStrideTransposeTest.MultiHeadAttentionTrainingStepLoop/0 (0 ms)
+[ RUN      ] CUDA/ViewStrideTransposeTest.StridedFeedbackCountersAndFallbackSwitch/0
+========== InfiniTrain StridedFeedback Summary ==========
+  [Elementwise] zero_copy_hits=0 contiguous_fallbacks=1 last_reason=elementwise_non_contiguous dims=[2,3] strides=[1,1]
+  [Matmul] zero_copy_hits=2 contiguous_fallbacks=0 dims=[2,3] strides=[3,1]
+  TOTAL hits=2 fallbacks=1
+=========================================================
+========== InfiniTrain StridedFeedback Summary ==========
+  [Elementwise] zero_copy_hits=0 contiguous_fallbacks=1 last_reason=elementwise_non_contiguous dims=[2,3] strides=[1,1]
+  [Matmul] zero_copy_hits=2 contiguous_fallbacks=0 dims=[2,3] strides=[3,1]
+  TOTAL hits=2 fallbacks=1
+=========================================================
+[       OK ] CUDA/ViewStrideTransposeTest.StridedFeedbackCountersAndFallbackSwitch/0 (0 ms)
+[ RUN      ] CUDA/ViewStrideTransposeTest.SharedStorageAndExpandOptimizerUpdate/0
+[       OK ] CUDA/ViewStrideTransposeTest.SharedStorageAndExpandOptimizerUpdate/0 (6 ms)
+[ RUN      ] CUDA/ViewStrideTransposeTest.PackedQKVOuterBatchMatmulAndStridedElementwise/0
+[       OK ] CUDA/ViewStrideTransposeTest.PackedQKVOuterBatchMatmulAndStridedElementwise/0 (6 ms)
+[ RUN      ] CUDA/ViewStrideTransposeTest.StridedFeedbackThreadSafety/0
+[       OK ] CUDA/ViewStrideTransposeTest.StridedFeedbackThreadSafety/0 (23 ms)
+[ RUN      ] CUDA/ViewStrideTransposeTest.ZeroCopyNarrowPermuteChunkSplitSqueezeUnsqueeze/0
+[       OK ] CUDA/ViewStrideTransposeTest.ZeroCopyNarrowPermuteChunkSplitSqueezeUnsqueeze/0 (0 ms)
+[ RUN      ] CUDA/ViewStrideTransposeTest.StridedFillAndCastZeroCorruption/0
+[       OK ] CUDA/ViewStrideTransposeTest.StridedFillAndCastZeroCorruption/0 (0 ms)
+[ RUN      ] CUDA/ViewStrideTransposeTest.StridedLayerNormRMSNormAndLinearParity/0
+[       OK ] CUDA/ViewStrideTransposeTest.StridedLayerNormRMSNormAndLinearParity/0 (2 ms)
+[ RUN      ] CUDA/ViewStrideTransposeTest.NonContiguousRepeatInterleaveMaskSoftmaxAndReduce/0
+[       OK ] CUDA/ViewStrideTransposeTest.NonContiguousRepeatInterleaveMaskSoftmaxAndReduce/0 (2 ms)
+[----------] 15 tests from CUDA/ViewStrideTransposeTest (207 ms total)
+
+[----------] 1 test from CUDA/ViewStrideTransposeBench
+[ RUN      ] CUDA/ViewStrideTransposeBench.ProfileTransposeMatmulAndContiguous/0
+/data/InfiniTrain/tests/tensor/test_view_stride_transpose_bench.cc:74: Skipped
+Set INFINI_TRAIN_RUN_BENCH=1 to run performance profile.
+
+[  SKIPPED ] CUDA/ViewStrideTransposeBench.ProfileTransposeMatmulAndContiguous/0 (0 ms)
+[----------] 1 test from CUDA/ViewStrideTransposeBench (0 ms total)
+
+[----------] 2 tests from CUDA/ViewStrideTransposeGoldenTest
+[ RUN      ] CUDA/ViewStrideTransposeGoldenTest.UnaryForwardBackwardParityVsPyTorch/0
+[       OK ] CUDA/ViewStrideTransposeGoldenTest.UnaryForwardBackwardParityVsPyTorch/0 (0 ms)
+[ RUN      ] CUDA/ViewStrideTransposeGoldenTest.MatmulForwardBackwardParityVsPyTorch/0
+[       OK ] CUDA/ViewStrideTransposeGoldenTest.MatmulForwardBackwardParityVsPyTorch/0 (0 ms)
+[----------] 2 tests from CUDA/ViewStrideTransposeGoldenTest (1 ms total)
+
+[----------] Global test environment tear-down
+[==========] 18 tests from 3 test suites ran. (209 ms total)
+[  PASSED  ] 17 tests.
+[  SKIPPED ] 1 test, listed below:
+[  SKIPPED ] CUDA/ViewStrideTransposeBench.ProfileTransposeMatmulAndContiguous/0
+========== InfiniTrain StridedFeedback Summary ==========
+  [Matmul] zero_copy_hits=26 contiguous_fallbacks=4 last_reason=non_blas_batch_stride dims=[2,4] strides=[16,2]
+  [CudaReduceForward] zero_copy_hits=0 contiguous_fallbacks=1 last_reason=non_contiguous_input dims=[2,2,3,4] strides=[24,4,8,1]
+  [CudaSoftmaxForward] zero_copy_hits=0 contiguous_fallbacks=1 last_reason=non_contiguous_input dims=[2,2,3,4] strides=[24,4,8,1]
+  [CudaLinearBackwardWeight] zero_copy_hits=1 contiguous_fallbacks=0 dims=[2,3,4] strides=[18,6,1]
+  [CudaRepeatInterleaveBackward] zero_copy_hits=0 contiguous_fallbacks=1 last_reason=non_contiguous_grad_output dims=[2,2,2,3,4] strides=[12,48,24,4,1]
+  [CudaLinearBackwardInput] zero_copy_hits=1 contiguous_fallbacks=0 dims=[5,4] strides=[1,5]
+  [CudaRepeatInterleave] zero_copy_hits=1 contiguous_fallbacks=0 dims=[2,2,1,3,4] strides=[24,4,24,8,1]
+  [CudaLinearForward] zero_copy_hits=2 contiguous_fallbacks=0 dims=[2,3,4] strides=[18,6,1]
+  [CudaMaskForward] zero_copy_hits=0 contiguous_fallbacks=2 last_reason=non_contiguous_mask dims=[3,4] strides=[1,3]
+  [CudaElementwise] zero_copy_hits=3 contiguous_fallbacks=2 last_reason=elementwise_non_contiguous dims=[4,2,3,4] strides=[12,48,4,1]
+  [CudaLayerNormBackward] zero_copy_hits=1 contiguous_fallbacks=0 dims=[2,3,4] strides=[18,6,1]
+  [CudaTranspose] zero_copy_hits=47 contiguous_fallbacks=0 dims=[2,3,4,5] strides=[60,1,15,3]
+  [CudaLayerNormForward] zero_copy_hits=1 contiguous_fallbacks=0 dims=[2,3,4] strides=[18,6,1]
+  [CudaFill] zero_copy_hits=1 contiguous_fallbacks=0 dims=[2,2] strides=[4,1]
+  [CudaSplit] zero_copy_hits=5 contiguous_fallbacks=0 dims=[2,1,4] strides=[12,4,1]
+  [CudaPermute] zero_copy_hits=4 contiguous_fallbacks=0 dims=[4,2,3] strides=[1,12,4]
+  [CudaCast] zero_copy_hits=1 contiguous_fallbacks=0 dims=[4,4] strides=[1,4]
+  [CudaSlice] zero_copy_hits=14 contiguous_fallbacks=0 dims=[4,3] strides=[12,2]
+  TOTAL hits=108 fallbacks=11
+=========================================================

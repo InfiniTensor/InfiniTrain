@@ -1,0 +1,3 @@
+ea06751b6f493c3139612f1db503303e07d8bf7d2bcec55dd7d49ba67d682abf  /data/work/train1_stage1/InfiniTrain/build_cuda/tests/tensor/test_tensor_cuda
+d9f879a29a04b42d6568b16d199ff58f8ad57bf0062aeee1df2881707b4fa82b  /data/work/train1_stage1/InfiniTrain/build_cuda/tests/autograd/test_autograd_cuda
+37920b074d38968b80d2c700c5a456cfe8314b24728531abd5f361817b996ec4  /data/work/train1_stage1/InfiniTrain/build_cuda/tests/dtype/test_dtype_cuda

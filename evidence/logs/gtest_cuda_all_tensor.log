@@ -1,0 +1,95 @@
+[==========] Running 28 tests from 8 test suites.
+[----------] Global test environment set-up.
+[----------] 2 tests from CUDA/TensorOpTest
+[ RUN      ] CUDA/TensorOpTest.MatmulAllocatesOutputs/0
+[       OK ] CUDA/TensorOpTest.MatmulAllocatesOutputs/0 (20 ms)
+[ RUN      ] CUDA/TensorOpTest.Detach/0
+[       OK ] CUDA/TensorOpTest.Detach/0 (0 ms)
+[----------] 2 tests from CUDA/TensorOpTest (20 ms total)
+
+[----------] 4 tests from CUDA/TensorAcceleratorCopyTest
+[ RUN      ] CUDA/TensorAcceleratorCopyTest.CopiesCPUToAccelerator/0
+[       OK ] CUDA/TensorAcceleratorCopyTest.CopiesCPUToAccelerator/0 (0 ms)
+[ RUN      ] CUDA/TensorAcceleratorCopyTest.CopiesAcceleratorToCPU/0
+[       OK ] CUDA/TensorAcceleratorCopyTest.CopiesAcceleratorToCPU/0 (0 ms)
+[ RUN      ] CUDA/TensorAcceleratorCopyTest.CopiesWithinAccelerator/0
+[       OK ] CUDA/TensorAcceleratorCopyTest.CopiesWithinAccelerator/0 (0 ms)
+[ RUN      ] CUDA/TensorAcceleratorCopyTest.CopiesAcrossAcceleratorDevices/0
+/data/work/train1_stage1/InfiniTrain/tests/tensor/test_tensor_accelerator_copy.cc:58: Skipped
+requires at least 2 devices (found 1)
+
+[  SKIPPED ] CUDA/TensorAcceleratorCopyTest.CopiesAcrossAcceleratorDevices/0 (0 ms)
+[----------] 4 tests from CUDA/TensorAcceleratorCopyTest (0 ms total)
+
+[----------] 4 tests from CUDA/TensorCopyTest
+[ RUN      ] CUDA/TensorCopyTest.CopiesBetweenSameShape/0
+[       OK ] CUDA/TensorCopyTest.CopiesBetweenSameShape/0 (0 ms)
+[ RUN      ] CUDA/TensorCopyTest.CopiesPreservesDataType/0
+[       OK ] CUDA/TensorCopyTest.CopiesPreservesDataType/0 (0 ms)
+[ RUN      ] CUDA/TensorCopyTest.NoOpConversionsPreserveParameterMetadataAndViews/0
+[       OK ] CUDA/TensorCopyTest.NoOpConversionsPreserveParameterMetadataAndViews/0 (0 ms)
+[ RUN      ] CUDA/TensorCopyTest.NoOpConversionsPreserveFrozenTensorMetadata/0
+[       OK ] CUDA/TensorCopyTest.NoOpConversionsPreserveFrozenTensorMetadata/0 (0 ms)
+[----------] 4 tests from CUDA/TensorCopyTest (0 ms total)
+
+[----------] 5 tests from CUDA/TensorCreateTest
+[ RUN      ] CUDA/TensorCreateTest.CreatesTensorWithShapeAndType/0
+[       OK ] CUDA/TensorCreateTest.CreatesTensorWithShapeAndType/0 (0 ms)
+[ RUN      ] CUDA/TensorCreateTest.TracksRequiresGrad/0
+[       OK ] CUDA/TensorCreateTest.TracksRequiresGrad/0 (0 ms)
+[ RUN      ] CUDA/TensorCreateTest.ProvidesDataPointer/0
+[       OK ] CUDA/TensorCreateTest.ProvidesDataPointer/0 (0 ms)
+[ RUN      ] CUDA/TensorCreateTest.SupportsMultipleShapes/0
+[       OK ] CUDA/TensorCreateTest.SupportsMultipleShapes/0 (0 ms)
+[ RUN      ] CUDA/TensorCreateTest.SupportsMultipleDtypes/0
+[       OK ] CUDA/TensorCreateTest.SupportsMultipleDtypes/0 (0 ms)
+[----------] 5 tests from CUDA/TensorCreateTest (0 ms total)
+
+[----------] 5 tests from CUDA/TensorDeleteTest
+[ RUN      ] CUDA/TensorDeleteTest.ReleasesResourcesOnReset/0
+[       OK ] CUDA/TensorDeleteTest.ReleasesResourcesOnReset/0 (0 ms)
+[ RUN      ] CUDA/TensorDeleteTest.MoveTransferKeepsData/0
+[       OK ] CUDA/TensorDeleteTest.MoveTransferKeepsData/0 (0 ms)
+[ RUN      ] CUDA/TensorDeleteTest.NullifiesPointerOnMove/0
+[       OK ] CUDA/TensorDeleteTest.NullifiesPointerOnMove/0 (0 ms)
+[ RUN      ] CUDA/TensorDeleteTest.SharedPtrRefCountOnCopy/0
+[       OK ] CUDA/TensorDeleteTest.SharedPtrRefCountOnCopy/0 (0 ms)
+[ RUN      ] CUDA/TensorDeleteTest.TensorDestroyedAfterScope/0
+[       OK ] CUDA/TensorDeleteTest.TensorDestroyedAfterScope/0 (0 ms)
+[----------] 5 tests from CUDA/TensorDeleteTest (0 ms total)
+
+[----------] 5 tests from CUDA/ViewStrideTransposeTest
+[ RUN      ] CUDA/ViewStrideTransposeTest.ContiguousAndNonContiguousMetadata/0
+[       OK ] CUDA/ViewStrideTransposeTest.ContiguousAndNonContiguousMetadata/0 (0 ms)
+[ RUN      ] CUDA/ViewStrideTransposeTest.Transpose2D3D4DAndNegativeDims/0
+[       OK ] CUDA/ViewStrideTransposeTest.Transpose2D3D4DAndNegativeDims/0 (0 ms)
+[ RUN      ] CUDA/ViewStrideTransposeTest.ViewReshapeAndInvalidViewError/0
+[       OK ] CUDA/ViewStrideTransposeTest.ViewReshapeAndInvalidViewError/0 (0 ms)
+[ RUN      ] CUDA/ViewStrideTransposeTest.ZeroCopySliceStorageOffsetAndErrors/0
+[       OK ] CUDA/ViewStrideTransposeTest.ZeroCopySliceStorageOffsetAndErrors/0 (0 ms)
+[ RUN      ] CUDA/ViewStrideTransposeTest.TransposeViewMatmulForwardBackward/0
+[       OK ] CUDA/ViewStrideTransposeTest.TransposeViewMatmulForwardBackward/0 (4 ms)
+[----------] 5 tests from CUDA/ViewStrideTransposeTest (4 ms total)
+
+[----------] 1 test from CUDA/ViewStrideTransposeBench
+[ RUN      ] CUDA/ViewStrideTransposeBench.ProfileTransposeMatmulAndContiguous/0
+/data/work/train1_stage1/InfiniTrain/tests/tensor/test_view_stride_transpose_bench.cc:73: Skipped
+Set INFINI_TRAIN_RUN_BENCH=1 to run performance profile.
+
+[  SKIPPED ] CUDA/ViewStrideTransposeBench.ProfileTransposeMatmulAndContiguous/0 (0 ms)
+[----------] 1 test from CUDA/ViewStrideTransposeBench (0 ms total)
+
+[----------] 2 tests from CUDA/ViewStrideTransposeGoldenTest
+[ RUN      ] CUDA/ViewStrideTransposeGoldenTest.UnaryForwardBackwardParityVsPyTorch/0
+[       OK ] CUDA/ViewStrideTransposeGoldenTest.UnaryForwardBackwardParityVsPyTorch/0 (1 ms)
+[ RUN      ] CUDA/ViewStrideTransposeGoldenTest.MatmulForwardBackwardParityVsPyTorch/0
+[       OK ] CUDA/ViewStrideTransposeGoldenTest.MatmulForwardBackwardParityVsPyTorch/0 (1 ms)
+[----------] 2 tests from CUDA/ViewStrideTransposeGoldenTest (2 ms total)
+
+[----------] Global test environment tear-down
+[==========] 28 tests from 8 test suites ran. (28 ms total)
+[  PASSED  ] 26 tests.
+[  SKIPPED ] 2 tests, listed below:
+[  SKIPPED ] CUDA/TensorAcceleratorCopyTest.CopiesAcrossAcceleratorDevices/0
+[  SKIPPED ] CUDA/ViewStrideTransposeBench.ProfileTransposeMatmulAndContiguous/0
+

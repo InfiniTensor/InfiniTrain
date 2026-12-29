@@ -1,0 +1,26 @@
+F20261210 01:34:49.428678 139822906171392 cuda_guard_impl.cc:289] CUDA Error: out of memory at /data/InfiniTrain/infini_train/src/core/runtime/cuda/cuda_guard_impl.cc:289
+    @     0x7f2b1a9442d0  google::LogMessage::Fail()
+    @     0x7f2b1a944c27  google::LogMessageFatal::~LogMessageFatal()
+    @     0x561fb230ab17  infini_train::core::cuda::CudaGuardImpl::MallocAsync(void**, unsigned long, infini_train::core::Stream*)
+    @     0x561fb242448e  infini_train::TensorBuffer::TensorBuffer(infini_train::Device, unsigned long)
+    @     0x561fb2426e79  infini_train::Tensor::Tensor(std::vector<long, std::allocator<long> > const&, infini_train::DataType, infini_train::Device, bool)
+    @     0x561fb25a66dc  infini_train::kernels::cuda::LinearForward(std::shared_ptr<infini_train::Tensor> const&, std::shared_ptr<infini_train::Tensor> const&, bool, std::shared_ptr<infini_train::Tensor> const&)
+    @     0x561fb22aad3a  infini_train::autograd::linear::Forward(std::shared_ptr<infini_train::Tensor> const&, std::shared_ptr<infini_train::Tensor> const&, bool, std::shared_ptr<infini_train::Tensor> const&)
+    @     0x561fb22abd65  infini_train::autograd::Linear::Forward(std::vector<std::shared_ptr<infini_train::Tensor>, std::allocator<std::shared_ptr<infini_train::Tensor> > > const&)
+    @     0x561fb22a434e  infini_train::autograd::Function::Apply(std::vector<std::shared_ptr<infini_train::Tensor>, std::allocator<std::shared_ptr<infini_train::Tensor> > > const&)
+    @     0x561fb2406106  infini_train::nn::parallel::ColumnParallelLinear::Forward(std::vector<std::shared_ptr<infini_train::Tensor>, std::allocator<std::shared_ptr<infini_train::Tensor> > > const&)
+    @     0x561fb2354458  infini_train::nn::Module::operator()(std::vector<std::shared_ptr<infini_train::Tensor>, std::allocator<std::shared_ptr<infini_train::Tensor> > > const&)
+    @     0x561fb23700d0  infini_train::nn::MLP::Forward(std::vector<std::shared_ptr<infini_train::Tensor>, std::allocator<std::shared_ptr<infini_train::Tensor> > > const&)
+    @     0x561fb2354458  infini_train::nn::Module::operator()(std::vector<std::shared_ptr<infini_train::Tensor>, std::allocator<std::shared_ptr<infini_train::Tensor> > > const&)
+    @     0x561fb238a409  infini_train::nn::TransformerLayer::Forward(std::vector<std::shared_ptr<infini_train::Tensor>, std::allocator<std::shared_ptr<infini_train::Tensor> > > const&)
+    @     0x561fb2354458  infini_train::nn::Module::operator()(std::vector<std::shared_ptr<infini_train::Tensor>, std::allocator<std::shared_ptr<infini_train::Tensor> > > const&)
+    @     0x561fb23891e7  infini_train::nn::(anonymous namespace)::RunTransformerLayers(std::shared_ptr<infini_train::nn::ModuleList> const&, unsigned long, unsigned long, std::vector<std::shared_ptr<infini_train::Tensor>, std::allocator<std::shared_ptr<infini_train::Tensor> > > co
+    @     0x561fb238c343  infini_train::nn::TransformerChunk::Forward(std::vector<std::shared_ptr<infini_train::Tensor>, std::allocator<std::shared_ptr<infini_train::Tensor> > > const&)
+    @     0x561fb2354458  infini_train::nn::Module::operator()(std::vector<std::shared_ptr<infini_train::Tensor>, std::allocator<std::shared_ptr<infini_train::Tensor> > > const&)
+    @     0x561fb238b225  infini_train::nn::TransformerModel::Forward(std::vector<std::shared_ptr<infini_train::Tensor>, std::allocator<std::shared_ptr<infini_train::Tensor> > > const&)
+    @     0x561fb2354458  infini_train::nn::Module::operator()(std::vector<std::shared_ptr<infini_train::Tensor>, std::allocator<std::shared_ptr<infini_train::Tensor> > > const&)
+    @     0x561fb226deff  Train(infini_train::nn::parallel::Rank const&)
+    @     0x561fb22237de  main
+    @     0x7f2b0ead51ca  (/usr/lib/x86_64-linux-gnu/libc.so.6+0x2a1c9)
+    @     0x7f2b0ead528b  __libc_start_main
+    @     0x561fb22677b5  _start

@@ -1,0 +1,62 @@
+Note: Google Test filter = *Transform*:*Matmul*:*Slice*
+[==========] Running 20 tests from 5 test suites.
+[----------] Global test environment set-up.
+[----------] 2 tests from CUDA/AutogradForwardTest
+[ RUN      ] CUDA/AutogradForwardTest.MatmulForward/0
+[       OK ] CUDA/AutogradForwardTest.MatmulForward/0 (24 ms)
+[ RUN      ] CUDA/AutogradForwardTest.SliceForward/0
+[       OK ] CUDA/AutogradForwardTest.SliceForward/0 (0 ms)
+[----------] 2 tests from CUDA/AutogradForwardTest (24 ms total)
+
+[----------] 3 tests from CUDA/AutogradMatmulBackwardTest
+[ RUN      ] CUDA/AutogradMatmulBackwardTest.MatmulBackward/0
+[       OK ] CUDA/AutogradMatmulBackwardTest.MatmulBackward/0 (0 ms)
+[ RUN      ] CUDA/AutogradMatmulBackwardTest.MatmulBackwardSquare/0
+[       OK ] CUDA/AutogradMatmulBackwardTest.MatmulBackwardSquare/0 (0 ms)
+[ RUN      ] CUDA/AutogradMatmulBackwardTest.MatmulBackwardDifferentShapes/0
+[       OK ] CUDA/AutogradMatmulBackwardTest.MatmulBackwardDifferentShapes/0 (0 ms)
+[----------] 3 tests from CUDA/AutogradMatmulBackwardTest (0 ms total)
+
+[----------] 4 tests from CUDA/AutogradMatmulForwardTest
+[ RUN      ] CUDA/AutogradMatmulForwardTest.MatmulForward/0
+[       OK ] CUDA/AutogradMatmulForwardTest.MatmulForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradMatmulForwardTest.MatmulDifferentShapes/0
+[       OK ] CUDA/AutogradMatmulForwardTest.MatmulDifferentShapes/0 (0 ms)
+[ RUN      ] CUDA/AutogradMatmulForwardTest.MatmulBatch/0
+[       OK ] CUDA/AutogradMatmulForwardTest.MatmulBatch/0 (0 ms)
+[ RUN      ] CUDA/AutogradMatmulForwardTest.MatmulSquare/0
+[       OK ] CUDA/AutogradMatmulForwardTest.MatmulSquare/0 (0 ms)
+[----------] 4 tests from CUDA/AutogradMatmulForwardTest (0 ms total)
+
+[----------] 4 tests from CUDA/AutogradTransformBackwardTest
+[ RUN      ] CUDA/AutogradTransformBackwardTest.TransposeBackward/0
+[       OK ] CUDA/AutogradTransformBackwardTest.TransposeBackward/0 (0 ms)
+[ RUN      ] CUDA/AutogradTransformBackwardTest.SplitBackwardValues/0
+[       OK ] CUDA/AutogradTransformBackwardTest.SplitBackwardValues/0 (0 ms)
+[ RUN      ] CUDA/AutogradTransformBackwardTest.StackBackwardValues/0
+[       OK ] CUDA/AutogradTransformBackwardTest.StackBackwardValues/0 (0 ms)
+[ RUN      ] CUDA/AutogradTransformBackwardTest.ConcatBackwardValues/0
+[       OK ] CUDA/AutogradTransformBackwardTest.ConcatBackwardValues/0 (0 ms)
+[----------] 4 tests from CUDA/AutogradTransformBackwardTest (2 ms total)
+
+[----------] 7 tests from CUDA/AutogradTransformForwardTest
+[ RUN      ] CUDA/AutogradTransformForwardTest.TransposeForward/0
+[       OK ] CUDA/AutogradTransformForwardTest.TransposeForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradTransformForwardTest.SliceForward/0
+[       OK ] CUDA/AutogradTransformForwardTest.SliceForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradTransformForwardTest.SplitForward/0
+[       OK ] CUDA/AutogradTransformForwardTest.SplitForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradTransformForwardTest.ConcatForward/0
+[       OK ] CUDA/AutogradTransformForwardTest.ConcatForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradTransformForwardTest.StackForward/0
+[       OK ] CUDA/AutogradTransformForwardTest.StackForward/0 (0 ms)
+[ RUN      ] CUDA/AutogradTransformForwardTest.TrilForward/0
+[       OK ] CUDA/AutogradTransformForwardTest.TrilForward/0 (1 ms)
+[ RUN      ] CUDA/AutogradTransformForwardTest.TriuForward/0
+[       OK ] CUDA/AutogradTransformForwardTest.TriuForward/0 (0 ms)
+[----------] 7 tests from CUDA/AutogradTransformForwardTest (2 ms total)
+
+[----------] Global test environment tear-down
+[==========] 20 tests from 5 test suites ran. (29 ms total)
+[  PASSED  ] 20 tests.
+

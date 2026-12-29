@@ -31,42 +31,37 @@ __host__ __device__ DST Cast(SRC &&x) {
 
   // nv_bfloat16 conversions
   if constexpr (std::is_same_v<SRC_base, nv_bfloat16>) {
-    if constexpr (std::is_same_v<DST_base, float>) {
+    if constexpr (std::is_same_v<DST_base, nv_bfloat16>) {
+      return x;
+    } else if constexpr (std::is_same_v<DST_base, float>) {
       return __bfloat162float(x);
-    } else if constexpr (std::is_same_v<DST_base, double>) {
-      return static_cast<double>(__bfloat162float(x));
     } else if constexpr (std::is_same_v<DST_base, half>) {
-      return __half(x);
+      return __float2half(__bfloat162float(x));
+    } else {
+      return static_cast<DST_base>(__bfloat162float(x));
     }
   }
   // half conversions
   else if constexpr (std::is_same_v<SRC_base, half>) {
-    if constexpr (std::is_same_v<DST_base, float>) {
+    if constexpr (std::is_same_v<DST_base, half>) {
+      return x;
+    } else if constexpr (std::is_same_v<DST_base, float>) {
       return __half2float(x);
-    } else if constexpr (std::is_same_v<DST_base, double>) {
-      return static_cast<double>(__half2float(x));
     } else if constexpr (std::is_same_v<DST_base, nv_bfloat16>) {
-      return __nv_bfloat16(x);
+      return __float2bfloat16(__half2float(x));
+    } else {
+      return static_cast<DST_base>(__half2float(x));
     }
   }
-  // float conversions to reduced precision
-  else if constexpr (std::is_same_v<SRC_base, float>) {
-    if constexpr (std::is_same_v<DST_base, nv_bfloat16>) {
-      return __float2bfloat16(x);
-    } else if constexpr (std::is_same_v<DST_base, half>) {
-      return __float2half(x);
-    }
+  // Conversions to reduced precision (route via float for COREX/CUDA parity)
+  else if constexpr (std::is_same_v<DST_base, nv_bfloat16>) {
+    return __float2bfloat16(static_cast<float>(x));
+  } else if constexpr (std::is_same_v<DST_base, half>) {
+    return __float2half(static_cast<float>(x));
+  } else {
+    // Fallback for all other conversions
+    return (DST)(std::forward<SRC>(x));
   }
-  // double conversions to reduced precision
-  else if constexpr (std::is_same_v<SRC_base, double>) {
-    if constexpr (std::is_same_v<DST_base, nv_bfloat16>) {
-      return __double2bfloat16(x);
-    } else if constexpr (std::is_same_v<DST_base, half>) {
-      return __double2half(x);
-    }
-  }
-  // Fallback for all other conversions
-  return (DST)(std::forward<SRC>(x));
 }
 
 template <typename T>
@@ -117,6 +112,17 @@ __device__ __forceinline__ T Cos(const T &x) {
 
 template <typename T>
 __device__ __forceinline__ T Tanh(const T &x) {
+#if defined(USE_COREX) || defined(__ILUVATAR__)
+  if constexpr (std::is_same_v<T, nv_bfloat16>) {
+    return __float2bfloat16(tanhf(__bfloat162float(x)));
+  } else if constexpr (std::is_same_v<T, half>) {
+    return __float2half(tanhf(__half2float(x)));
+  } else if constexpr (std::is_same_v<T, float>) {
+    return tanhf(x);
+  } else {
+    return std::tanh(x);
+  }
+#else
   if constexpr (std::is_same_v<T, nv_bfloat16> || std::is_same_v<T, half>) {
     return htanh(x);
   } else if constexpr (std::is_same_v<T, float>) {
@@ -124,6 +130,7 @@ __device__ __forceinline__ T Tanh(const T &x) {
   } else {
     return std::tanh(x);
   }
+#endif
 }
 
 template <typename T>

@@ -13,9 +13,20 @@
 #include "infini_train/include/tensor.h"
 
 namespace infini_train::kernels::cpu {
+namespace {
+std::shared_ptr<Tensor> EnsureContiguous(const std::shared_ptr<Tensor> &t) {
+  if (t == nullptr || t->IsContiguous()) {
+    return t;
+  }
+  return Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+      {t->GetDevice().type(), "ContiguousForward"}, t);
+}
+}  // namespace
 
-std::shared_ptr<Tensor> MatmulForward(const std::shared_ptr<Tensor> &input,
-                                      const std::shared_ptr<Tensor> &other) {
+std::shared_ptr<Tensor> MatmulForward(const std::shared_ptr<Tensor> &input_in,
+                                      const std::shared_ptr<Tensor> &other_in) {
+  auto input = EnsureContiguous(input_in);
+  auto other = EnsureContiguous(other_in);
   /*
   output[*, m, n] = input[*, m, k] * other[*, k, n]
   */
@@ -60,9 +71,11 @@ std::shared_ptr<Tensor> MatmulForward(const std::shared_ptr<Tensor> &input,
 }
 
 std::shared_ptr<Tensor> MatmulBackwardInput(
-    const std::shared_ptr<Tensor> &other,
-    const std::shared_ptr<Tensor> &grad_output,
+    const std::shared_ptr<Tensor> &other_in,
+    const std::shared_ptr<Tensor> &grad_output_in,
     const std::vector<int64_t> &input_dims) {
+  auto other = EnsureContiguous(other_in);
+  auto grad_output = EnsureContiguous(grad_output_in);
   /*
   grad_input[*, m, k] = grad_output[*, m, n] * other[*, k, n]^T
   */
@@ -104,9 +117,11 @@ std::shared_ptr<Tensor> MatmulBackwardInput(
 }
 
 std::shared_ptr<Tensor> MatmulBackwardOther(
-    const std::shared_ptr<Tensor> &input1,
-    const std::shared_ptr<Tensor> &grad_output,
+    const std::shared_ptr<Tensor> &input1_in,
+    const std::shared_ptr<Tensor> &grad_output_in,
     const std::vector<int64_t> &other_dims) {
+  auto input1 = EnsureContiguous(input1_in);
+  auto grad_output = EnsureContiguous(grad_output_in);
   /*
   grad_other[*, k, n] = input[*, m, k]^T * grad_output[*, m, n]
   */

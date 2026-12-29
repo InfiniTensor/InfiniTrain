@@ -1,0 +1,45 @@
+[==========] Running 17 tests from 2 test suites.
+[----------] Global test environment set-up.
+[----------] 3 tests from CUDA/DtypeDispatchTest
+[ RUN      ] CUDA/DtypeDispatchTest.DispatchFP16/0
+[       OK ] CUDA/DtypeDispatchTest.DispatchFP16/0 (0 ms)
+[ RUN      ] CUDA/DtypeDispatchTest.DispatchBF16/0
+[       OK ] CUDA/DtypeDispatchTest.DispatchBF16/0 (0 ms)
+[ RUN      ] CUDA/DtypeDispatchTest.UnallowedDtypeFatals/0
+[       OK ] CUDA/DtypeDispatchTest.UnallowedDtypeFatals/0 (184 ms)
+[----------] 3 tests from CUDA/DtypeDispatchTest (184 ms total)
+
+[----------] 14 tests from CUDA/ScalarTest
+[ RUN      ] CUDA/ScalarTest.DefaultConstructor/0
+[       OK ] CUDA/ScalarTest.DefaultConstructor/0 (0 ms)
+[ RUN      ] CUDA/ScalarTest.BoolConstructor/0
+[       OK ] CUDA/ScalarTest.BoolConstructor/0 (0 ms)
+[ RUN      ] CUDA/ScalarTest.SignedIntConstructor/0
+[       OK ] CUDA/ScalarTest.SignedIntConstructor/0 (0 ms)
+[ RUN      ] CUDA/ScalarTest.UnsignedIntConstructor/0
+[       OK ] CUDA/ScalarTest.UnsignedIntConstructor/0 (0 ms)
+[ RUN      ] CUDA/ScalarTest.FloatConstructor/0
+[       OK ] CUDA/ScalarTest.FloatConstructor/0 (0 ms)
+[ RUN      ] CUDA/ScalarTest.DoubleConstructor/0
+[       OK ] CUDA/ScalarTest.DoubleConstructor/0 (0 ms)
+[ RUN      ] CUDA/ScalarTest.HalfPrecisionConstructor/0
+[       OK ] CUDA/ScalarTest.HalfPrecisionConstructor/0 (0 ms)
+[ RUN      ] CUDA/ScalarTest.ToNumericConversions/0
+[       OK ] CUDA/ScalarTest.ToNumericConversions/0 (0 ms)
+[ RUN      ] CUDA/ScalarTest.ToBoolConversions/0
+[       OK ] CUDA/ScalarTest.ToBoolConversions/0 (0 ms)
+[ RUN      ] CUDA/ScalarTest.ToUnsignedConversions/0
+[       OK ] CUDA/ScalarTest.ToUnsignedConversions/0 (0 ms)
+[ RUN      ] CUDA/ScalarTest.ToHalfPrecisionConversions/0
+[       OK ] CUDA/ScalarTest.ToHalfPrecisionConversions/0 (0 ms)
+[ RUN      ] CUDA/ScalarTest.NumericLimits/0
+[       OK ] CUDA/ScalarTest.NumericLimits/0 (0 ms)
+[ RUN      ] CUDA/ScalarTest.ZeroValues/0
+[       OK ] CUDA/ScalarTest.ZeroValues/0 (0 ms)
+[ RUN      ] CUDA/ScalarTest.HalfPrecisionRoundtrip/0
+[       OK ] CUDA/ScalarTest.HalfPrecisionRoundtrip/0 (0 ms)
+[----------] 14 tests from CUDA/ScalarTest (0 ms total)
+
+[----------] Global test environment tear-down
+[==========] 17 tests from 2 test suites ran. (184 ms total)
+[  PASSED  ] 17 tests.

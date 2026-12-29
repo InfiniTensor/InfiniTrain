@@ -10,9 +10,12 @@
 #include "infini_train/include/core/runtime/device_guard.h"
 #include "infini_train/include/dispatcher.h"
 #include "infini_train/include/tensor.h"
+#include "infini_train/include/utils/strided_feedback.h"
 
 #include "infini_train/src/core/runtime/cuda/cuda_dispatch.h"
 #include "infini_train/src/core/runtime/cuda/cuda_runtime_common.h"
+#include "infini_train/src/kernels/common/strided_helper.h"
+#include "infini_train/src/kernels/cuda/common/strided_meta.cuh"
 
 namespace infini_train::kernels::cuda {
 template <typename T>
@@ -115,9 +118,43 @@ __global__ void StackBackwardKernel(const T *grad_output, T **grad_inputs,
   }
 }
 
+template <typename T>
+__global__ void StackBackwardStridedKernel(const T *grad_output,
+                                           T **grad_inputs,
+                                           common_strided::CudaStridedMeta meta,
+                                           int64_t N, int64_t D,
+                                           int64_t num_inputs) {
+  int64_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+  int64_t total = N * num_inputs * D;
+  if (idx >= total) {
+    return;
+  }
+  int64_t d = idx % D;
+  int64_t s = (idx / D) % num_inputs;
+  int64_t n = idx / (D * num_inputs);
+  if (s < num_inputs) {
+    const int64_t go_off = common_strided::CalcStridedIndex(idx, meta);
+    grad_inputs[s][n * D + d] = grad_output[go_off];
+  }
+}
+
 std::vector<std::shared_ptr<Tensor>> StackBackward(
     const std::vector<int64_t> &input_dims, int64_t dim,
-    const std::shared_ptr<Tensor> &grad_output) {
+    const std::shared_ptr<Tensor> &grad_output_in) {
+  std::shared_ptr<Tensor> grad_output = grad_output_in;
+  const bool is_strided = !grad_output_in->IsContiguous();
+  const bool can_strided =
+      is_strided && !utils::StridedForceFallback() &&
+      grad_output_in->Dims().size() <= common_strided::kMaxStridedDims;
+  if (is_strided && !can_strided) {
+    grad_output = strided::EnsureContiguousWithFeedback(
+        grad_output_in, "CudaStackBackward",
+        utils::StridedForceFallback() ? "force_contiguous_fallback"
+                                      : "rank_exceeds_limit");
+  } else if (is_strided) {
+    utils::StridedFeedback::Instance().RecordHit(
+        "CudaStackBackward", grad_output_in->Dims(), grad_output_in->Strides());
+  }
   if (dim < 0) {
     dim += input_dims.size() + 1;
   }
@@ -163,9 +200,18 @@ std::vector<std::shared_ptr<Tensor>> StackBackward(
         cudaMemcpyAsync(device_ptrs, host_ptrs.data(), sizeof(T *) * num_inputs,
                         cudaMemcpyHostToDevice, stream);
 
-        StackBackwardKernel<<<num_blocks, threads_per_block, 0, stream>>>(
-            static_cast<const T *>(grad_output->DataPtr()), device_ptrs, N, D,
-            num_inputs);
+        if (can_strided) {
+          const auto meta = common_strided::MakeCudaStridedMeta(
+              grad_output->Dims(), grad_output->Strides());
+          StackBackwardStridedKernel<<<num_blocks, threads_per_block, 0,
+                                       stream>>>(
+              static_cast<const T *>(grad_output->DataPtr()), device_ptrs, meta,
+              N, D, num_inputs);
+        } else {
+          StackBackwardKernel<<<num_blocks, threads_per_block, 0, stream>>>(
+              static_cast<const T *>(grad_output->DataPtr()), device_ptrs, N, D,
+              num_inputs);
+        }
 
         cudaFreeAsync(device_ptrs, stream);
       },

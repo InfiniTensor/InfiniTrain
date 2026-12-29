@@ -253,6 +253,7 @@ std::vector<std::shared_ptr<Tensor>> Function::Apply(
   if (grad_enabled) {
     grad_outputs_reached_ = 0;
     grad_outputs_.resize(output_tensors.size(), nullptr);
+    grad_outputs_owned_.assign(output_tensors.size(), false);
     for (bool differentiable : differentiable_outputs) {
       if (!differentiable) {
         ++grad_outputs_reached_;
@@ -311,14 +312,35 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
   // Temporarily resize the vector to hold one nullptr as a buffer.
   if (grad_outputs_.empty()) {
     grad_outputs_.resize(1, nullptr);
+    grad_outputs_owned_.assign(1, false);
+  } else if (grad_outputs_owned_.size() < grad_outputs_.size()) {
+    grad_outputs_owned_.resize(grad_outputs_.size(), false);
   }
   if (!grad_outputs_.at(grad_output_idx)) {
     grad_outputs_[grad_output_idx] = std::move(grad_output);
+    grad_outputs_owned_[grad_output_idx] = false;
     ++grad_outputs_reached_;
   } else {
+    auto &dst = grad_outputs_.at(grad_output_idx);
+    if (!grad_outputs_owned_[grad_output_idx]) {
+      if (!dst->IsContiguous()) {
+        dst = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+            {device.type(), "ContiguousForward"}, dst);
+      } else if (!(dst.use_count() == 1 && dst->IsUniqueContiguous())) {
+        auto fresh =
+            std::make_shared<Tensor>(dst->Dims(), dst->Dtype(), device);
+        fresh->CopyFrom(dst);
+        dst = std::move(fresh);
+      }
+      grad_outputs_owned_[grad_output_idx] = true;
+    }
+    if (!grad_output->IsContiguous()) {
+      grad_output = Dispatcher::Instance().Call<std::shared_ptr<Tensor>>(
+          {device.type(), "ContiguousForward"}, grad_output);
+    }
     auto kernel =
         Dispatcher::Instance().GetKernel({device.type(), "AccumulateGrad"});
-    kernel.Call<void>(grad_output, 1.0f, grad_outputs_.at(grad_output_idx));
+    kernel.Call<void>(grad_output, 1.0f, dst);
   }
   ++dependencies_reached_;
   if (grad_outputs_reached_ == grad_outputs_.size() &&
@@ -347,6 +369,7 @@ void Function::BackwardPartial(std::shared_ptr<Tensor> grad_output,
 
     ctx_.ReleaseVariables();
     grad_outputs_.clear();
+    grad_outputs_owned_.clear();
     grad_outputs_reached_ = 0;
     dependencies_reached_ = 0;
 

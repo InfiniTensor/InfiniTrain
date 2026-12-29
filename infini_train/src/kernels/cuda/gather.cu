@@ -223,7 +223,12 @@ std::shared_ptr<Tensor> GatherBackward(
   const int threads = 256;
   const int blocks = (int)((total_elements + threads - 1) / threads);
 
+#if defined(USE_COREX) || defined(__ILUVATAR__)
+  core::cuda::DispatchCudaFunc<DataType::kFLOAT32, DataType::kBFLOAT16,
+                               DataType::kFLOAT16>(
+#else
   core::cuda::DispatchCudaFunc<INFINI_ALL_FLOATING_TYPES>(
+#endif
       dtype,
       [=]<typename T>() {
         GatherBackwardKernel<T><<<blocks, threads, 0, stream>>>(

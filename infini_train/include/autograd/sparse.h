@@ -28,5 +28,6 @@ class Embedding : public Function {
 
  private:
   std::vector<int64_t> weight_dims_;
+  std::shared_ptr<Tensor> contiguous_input_;
 };
 }  // namespace infini_train::autograd
