@@ -366,6 +366,77 @@ __global__ void PackNCHWToCNHWVecKernel(const uint4 *__restrict__ src,
   dst[(c * cur_b + b) * vec_hw + v] = src[(b * c_stride + c) * vec_hw + v];
 }
 
+// Bank-conflict-free SMEM-tiled 128-bit transpose between NCHW [N, C, kV] and
+// CNHW [C, N, kV] for kV in {1, 2, 4, 8} (e.g. 4x4 BF16 kV=2, 8x8 BF16 kV=8).
+// Both global reads and global writes are 100% coalesced across warps.
+template <int kV, bool kPack>
+__global__ void __launch_bounds__(kBlockSize)
+    TiledPackUnpackVecKernel(const uint4 *__restrict__ src,
+                             uint4 *__restrict__ dst, int64_t cur_b,
+                             int64_t c_stride, int64_t c_g) {
+  constexpr int kTile = (kV <= 2) ? 16 : 8;
+  constexpr int kRowStride = kTile * kV + 1;  // % 8 == 1 -> 0 bank conflicts
+  constexpr int kTileElems = kTile * kTile * kV;
+  __shared__ uint4 s_tile[kTile][kRowStride];
+
+  const int64_t b0 = static_cast<int64_t>(blockIdx.x) * kTile;
+  const int64_t c0 = static_cast<int64_t>(blockIdx.y) * kTile;
+
+  if constexpr (kPack) {
+    // Phase 1: Coalesced NCHW read along (lc, lv).
+#pragma unroll
+    for (int i = threadIdx.x; i < kTileElems; i += kBlockSize) {
+      const int lv = i & (kV - 1);
+      const int lc = (i / kV) & (kTile - 1);
+      const int lb = i / (kTile * kV);
+      const int64_t b = b0 + lb;
+      const int64_t c = c0 + lc;
+      if (b < cur_b && c < c_g) {
+        s_tile[lb][lc * kV + lv] = src[(b * c_stride + c) * kV + lv];
+      }
+    }
+    __syncthreads();
+    // Phase 2: Coalesced CNHW write along (lb, lv).
+#pragma unroll
+    for (int i = threadIdx.x; i < kTileElems; i += kBlockSize) {
+      const int lv = i & (kV - 1);
+      const int lb = (i / kV) & (kTile - 1);
+      const int lc = i / (kTile * kV);
+      const int64_t b = b0 + lb;
+      const int64_t c = c0 + lc;
+      if (b < cur_b && c < c_g) {
+        dst[(c * cur_b + b) * kV + lv] = s_tile[lb][lc * kV + lv];
+      }
+    }
+  } else {
+    // Phase 1: Coalesced CNHW read along (lb, lv).
+#pragma unroll
+    for (int i = threadIdx.x; i < kTileElems; i += kBlockSize) {
+      const int lv = i & (kV - 1);
+      const int lb = (i / kV) & (kTile - 1);
+      const int lc = i / (kTile * kV);
+      const int64_t b = b0 + lb;
+      const int64_t c = c0 + lc;
+      if (b < cur_b && c < c_g) {
+        s_tile[lb][lc * kV + lv] = src[(c * cur_b + b) * kV + lv];
+      }
+    }
+    __syncthreads();
+    // Phase 2: Coalesced NCHW write along (lc, lv).
+#pragma unroll
+    for (int i = threadIdx.x; i < kTileElems; i += kBlockSize) {
+      const int lv = i & (kV - 1);
+      const int lc = (i / kV) & (kTile - 1);
+      const int lb = i / (kTile * kV);
+      const int64_t b = b0 + lb;
+      const int64_t c = c0 + lc;
+      if (b < cur_b && c < c_g) {
+        dst[(b * c_stride + c) * kV + lv] = s_tile[lb][lc * kV + lv];
+      }
+    }
+  }
+}
+
 void LaunchPackNCHWToCNHW(const void *src, void *dst, DataType dtype,
                           int64_t cur_b, int64_t c_stride, int64_t c_g,
                           int64_t hw, cudaStream_t stream) {
@@ -377,6 +448,24 @@ void LaunchPackNCHWToCNHW(const void *src, void *dst, DataType dtype,
                        ((reinterpret_cast<uintptr_t>(dst) & 15U) == 0U);
   if (can_vec) {
     const int64_t vec_hw = static_cast<int64_t>(row_bytes >> 4U);
+    if (cur_b >= 8 && c_g >= 8) {
+      auto launch_tiled = [&]<int kV>() {
+        constexpr int kTile = 16;
+        const dim3 grid(static_cast<unsigned int>((cur_b + kTile - 1) / kTile),
+                        static_cast<unsigned int>((c_g + kTile - 1) / kTile));
+        TiledPackUnpackVecKernel<kV, true><<<grid, kBlockSize, 0, stream>>>(
+            static_cast<const uint4 *>(src), static_cast<uint4 *>(dst), cur_b,
+            c_stride, c_g);
+      };
+      if (vec_hw == 1) {
+        launch_tiled.template operator()<1>();
+        return;
+      }
+      if (vec_hw == 2) {
+        launch_tiled.template operator()<2>();
+        return;
+      }
+    }
     const int64_t total_vecs = cur_b * vec_hw;
     const int blocks_x =
         static_cast<int>((total_vecs + kBlockSize - 1) / kBlockSize);
@@ -458,6 +547,24 @@ void LaunchUnpackCNHWToNCHW(const void *src, void *dst, DataType dtype,
                        ((reinterpret_cast<uintptr_t>(dst) & 15U) == 0U);
   if (can_vec) {
     const int64_t vec_hw = static_cast<int64_t>(row_bytes >> 4U);
+    if (cur_b >= 8 && c_g >= 8) {
+      auto launch_tiled = [&]<int kV>() {
+        constexpr int kTile = 16;
+        const dim3 grid(static_cast<unsigned int>((cur_b + kTile - 1) / kTile),
+                        static_cast<unsigned int>((c_g + kTile - 1) / kTile));
+        TiledPackUnpackVecKernel<kV, false><<<grid, kBlockSize, 0, stream>>>(
+            static_cast<const uint4 *>(src), static_cast<uint4 *>(dst), cur_b,
+            c_stride, c_g);
+      };
+      if (vec_hw == 1) {
+        launch_tiled.template operator()<1>();
+        return;
+      }
+      if (vec_hw == 2) {
+        launch_tiled.template operator()<2>();
+        return;
+      }
+    }
     const int64_t total_vecs = cur_b * vec_hw;
     const int blocks_x =
         static_cast<int>((total_vecs + kBlockSize - 1) / kBlockSize);
@@ -479,6 +586,36 @@ void LaunchUnpackCNHWToNCHW(const void *src, void *dst, DataType dtype,
             c_g, hw);
       },
       "CUDA UnpackCNHWToNCHW");
+}
+
+// Single-shot zero-copy dy_pack handoff from Conv2dBackwardInput to the
+// immediately following Conv2dBackwardWeight on the exact same grad_output
+// tensor and CUDA stream. Stored in AuxWorkspace (0 extra peak VRAM) and
+// invalidated on any Forward or AuxWorkspace write.
+struct DyPackHandoff {
+  std::weak_ptr<Tensor> owner;
+  const void *dy_ptr = nullptr;
+  void *aux_ptr = nullptr;
+  cudaStream_t stream = nullptr;
+  int device_idx = -1;
+  int64_t n = 0;
+  int64_t c_out = 0;
+  int64_t out_hw = 0;
+  DataType dtype = DataType::kFLOAT32;
+  bool valid = false;
+};
+
+DyPackHandoff &GetDyPackHandoff() {
+  thread_local DyPackHandoff handoff;
+  return handoff;
+}
+
+void InvalidateDyPackHandoff() {
+  auto &h = GetDyPackHandoff();
+  h.valid = false;
+  h.owner.reset();
+  h.dy_ptr = nullptr;
+  h.aux_ptr = nullptr;
 }
 
 // 128-bit vectorized channel-grouped NCHW bias add (zero per-element div).
@@ -3182,6 +3319,7 @@ std::shared_ptr<Tensor> Conv2dForward(const std::shared_ptr<Tensor> &input,
         (y_pack_bytes <= kMaxCudnnWorkspaceBytes) &&
         (w_reload_bytes * 2 > pack_unpack_traffic);
     if (use_packed_1x1_fwd) {
+      InvalidateDyPackHandoff();
       void *x_pack = GetScratchWorkspace(device, x_pack_bytes);
       void *y_pack = GetAuxWorkspace(device, y_pack_bytes);
       const int64_t m_total = n * out_hw;
@@ -3652,8 +3790,11 @@ std::shared_ptr<Tensor> Conv2dBackwardInput(
         (dx_pack_bytes <= kMaxCudnnWorkspaceBytes) &&
         (w_reload_bytes * 2 > pack_unpack_traffic);
     if (use_packed_1x1_bwd) {
-      void *dy_pack = GetScratchWorkspace(device, dy_pack_bytes);
-      void *dx_pack = GetAuxWorkspace(device, dx_pack_bytes);
+      InvalidateDyPackHandoff();
+      // Place dy_pack in AuxWorkspace and dx_pack in ScratchWorkspace so the
+      // immediately following Conv2dBackwardWeight can reuse dy_pack zero-copy.
+      void *dy_pack = GetAuxWorkspace(device, dy_pack_bytes);
+      void *dx_pack = GetScratchWorkspace(device, dx_pack_bytes);
       const int64_t m_total = n * in_hw;
       for (int64_t g = 0; g < groups; ++g) {
         const void *dy_g = dy_bytes + (g * c_out_g * out_hw) * elem_bytes;
@@ -3686,6 +3827,19 @@ std::shared_ptr<Tensor> Conv2dBackwardInput(
             });
         LaunchUnpackCNHWToNCHW(dx_pack, dx_g, dtype, n, c_in, c_in_g, in_hw,
                                stream);
+      }
+      if (groups == 1) {
+        auto &h = GetDyPackHandoff();
+        h.owner = grad_output;
+        h.dy_ptr = grad_output->DataPtr();
+        h.aux_ptr = dy_pack;
+        h.stream = stream;
+        h.device_idx = device.index();
+        h.n = n;
+        h.c_out = c_out;
+        h.out_hw = out_hw;
+        h.dtype = dtype;
+        h.valid = true;
       }
       return grad_input;
     }
@@ -3829,6 +3983,9 @@ std::shared_ptr<Tensor> Conv2dBackwardWeight(
   if (groups == c_in && c_out == c_in && k_h == 3 && k_w == 3 && pad_h == 1 &&
       pad_w == 1 && stride_h == stride_w && (stride_h == 1 || stride_h == 2)) {
     const int n_blocks = ChooseDepthwiseNBlocks(n, c_in, out_hw);
+    if (n_blocks > 1) {
+      InvalidateDyPackHandoff();
+    }
     float *partial =
         n_blocks > 1 ? static_cast<float *>(GetAuxWorkspace(
                            device, static_cast<size_t>(c_in * n_blocks * 9) *
@@ -4140,13 +4297,25 @@ std::shared_ptr<Tensor> Conv2dBackwardWeight(
 
     void *x_pack = GetScratchWorkspace(device, x_pack_bytes);
     void *dy_pack = GetAuxWorkspace(device, dy_pack_bytes);
+    auto &handoff = GetDyPackHandoff();
+    const bool reuse_dy_pack =
+        (groups == 1) && handoff.valid &&
+        (handoff.owner.lock().get() == dy_match.get()) &&
+        (handoff.dy_ptr == dy_match->DataPtr()) &&
+        (handoff.aux_ptr == dy_pack) && (handoff.stream == stream) &&
+        (handoff.device_idx == device.index()) && (handoff.n == n) &&
+        (handoff.c_out == c_out) && (handoff.out_hw == out_hw) &&
+        (handoff.dtype == dtype);
+    InvalidateDyPackHandoff();
     for (int64_t g = 0; g < groups; ++g) {
       const void *x_g = x_bytes + (g * c_in_g * in_hw) * elem_bytes;
       const void *dy_g = dy_bytes + (g * c_out_g * out_hw) * elem_bytes;
       void *dw_g = dw_bytes + (g * c_out_g * c_in_g) * elem_bytes;
       LaunchPackNCHWToCNHW(x_g, x_pack, dtype, n, c_in, c_in_g, in_hw, stream);
-      LaunchPackNCHWToCNHW(dy_g, dy_pack, dtype, n, c_out, c_out_g, out_hw,
-                           stream);
+      if (!reuse_dy_pack) {
+        LaunchPackNCHWToCNHW(dy_g, dy_pack, dtype, n, c_out, c_out_g, out_hw,
+                             stream);
+      }
       Dispatcher::Instance().Call<void>(
           {device.type(), "Gemm"}, device,
           GemmParams{
