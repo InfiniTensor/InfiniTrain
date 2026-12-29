@@ -17,20 +17,15 @@ template <typename T>
 __global__ void SplitForwardKernel(const T *input, T *output, int64_t N,
                                    int64_t H_in, int64_t H_out, int64_t W,
                                    int64_t start_idx) {
-  int idx = blockIdx.x * blockDim.x + threadIdx.x;
-  int total = N * H_out * W;
-
-  if (idx < total) {
-    int w = idx % W;
-    int h = (idx / W) % H_out;
-    int n = idx / (H_out * W);
-
-    int input_h = h + start_idx;
-    int input_idx = n * H_in * W + input_h * W + w;
-    int output_idx = n * H_out * W + h * W + w;
-
-    output[output_idx] = input[input_idx];
+  const int64_t idx =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= N * H_out * W) {
+    return;
   }
+
+  const int64_t row = idx / (H_out * W);
+  const int64_t col = idx % (H_out * W);
+  output[idx] = input[(row * H_in + start_idx) * W + col];
 }
 
 std::vector<std::shared_ptr<Tensor>> SplitForward(
@@ -44,11 +39,11 @@ std::vector<std::shared_ptr<Tensor>> SplitForward(
   auto dtype = input->Dtype();
 
   const int64_t N =
-      std::accumulate(input_dims.begin(), input_dims.begin() + dim, 1,
+      std::accumulate(input_dims.begin(), input_dims.begin() + dim, int64_t{1},
                       std::multiplies<int64_t>());
   const int64_t W =
-      std::accumulate(input_dims.begin() + dim + 1, input_dims.end(), 1,
-                      std::multiplies<int64_t>());
+      std::accumulate(input_dims.begin() + dim + 1, input_dims.end(),
+                      int64_t{1}, std::multiplies<int64_t>());
   const int64_t H_in = input_dims[dim];
 
   for (int64_t start = 0; start < H_in; start += split_size) {
@@ -59,7 +54,12 @@ std::vector<std::shared_ptr<Tensor>> SplitForward(
     auto output =
         std::make_shared<Tensor>(output_dims, dtype, input->GetDevice());
 
-    int64_t total = N * H_out * W;
+    if (output->NumElements() == 0) {
+      outputs.push_back(std::move(output));
+      continue;
+    }
+
+    const int64_t total = N * H_out * W;
     int threads_per_block = 256;
     int num_blocks = (total + threads_per_block - 1) / threads_per_block;
 
@@ -90,7 +90,8 @@ __global__ void SplitBackwardKernel(const T *const *grad_outputs, T *grad_input,
                                     int64_t N, int64_t H_in, int64_t W,
                                     int64_t split_size, int64_t num_splits,
                                     const int64_t *H_outs) {
-  int64_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+  const int64_t idx =
+      static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   int64_t total = N * H_in * W;
   if (idx >= total) {
     return;
@@ -167,10 +168,10 @@ std::shared_ptr<Tensor> LaunchSplitBackward(
     return grad_input;
   }
 
-  int64_t N = std::accumulate(input_dims.begin(), input_dims.begin() + dim, 1,
-                              std::multiplies<int64_t>());
-  int64_t W = std::accumulate(input_dims.begin() + dim + 1, input_dims.end(), 1,
-                              std::multiplies<int64_t>());
+  int64_t N = std::accumulate(input_dims.begin(), input_dims.begin() + dim,
+                              int64_t{1}, std::multiplies<int64_t>());
+  int64_t W = std::accumulate(input_dims.begin() + dim + 1, input_dims.end(),
+                              int64_t{1}, std::multiplies<int64_t>());
   int64_t H_in = input_dims[dim];
   int64_t num_splits = grad_outputs.size();
 
@@ -229,7 +230,7 @@ std::shared_ptr<Tensor> LaunchSplitBackward(
 
   // init H_out for each split
   std::vector<int64_t> H_outs(num_splits);
-  for (int i = 0; i < num_splits; ++i) {
+  for (int64_t i = 0; i < num_splits; ++i) {
     H_outs[i] = std::min(split_size, H_in - i * split_size);
   }
 
